@@ -168,6 +168,8 @@ type restrictInfo struct {
 	// clause applies only at a join one of whose inputs is exactly this
 	// relation (M0146-0127, semiecderive.go).
 	onlyBesideRel RelSet
+	// flipOf is the clause that this one is written the other way round.
+	flipOf *restrictInfo
 
 	// delayed marks a condition written above an outer join whose nullable side
 	// it reads (delayedquals.go): relids has both sides of that join, reads
@@ -470,7 +472,7 @@ func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []le
 // dropVolatileKeys makes an equality with a volatile function an ordinary
 // condition: check_mergejoinable and check_hashjoinable (initsplan.c). As a key
 // it would be computed once for each input row, not for each pair. Such a
-// clause is in no equivalence class (ecMemberIdent takes no function call).
+// clause is in no equivalence class (ecMemberIdent takes no volatile function).
 func (l *restrictInfoList) dropVolatileKeys(cat catalog.Catalog) {
 	for _, ri := range l.all {
 		if ri.isEquijoin && exprListHasVolatileBuiltin([]Expr{ri.clause}, cat) {
@@ -763,6 +765,9 @@ func (l *restrictInfoList) equivClassJoinClause(id int, outer, inner RelSet, bas
 	if len(om) == 0 || len(im) == 0 || !l.allEquated(om) || !l.allEquated(im) {
 		return nil
 	}
+	// A column goes before an expression on each side: best_score of
+	// generate_join_implied_equalities_normal.
+	o, i := preferredMember(om), preferredMember(im)
 	for _, ri := range base {
 		if ri.ecID != id || !ri.isEquijoin {
 			continue
@@ -772,13 +777,29 @@ func (l *restrictInfoList) equivClassJoinClause(id int, outer, inner RelSet, bas
 			continue
 		}
 		switch {
-		case li == om[0] && rid == im[0]:
+		case li == o && rid == i:
 			return ri
-		case li == im[0] && rid == om[0]:
+		case li == i && rid == o:
 			return l.flipped(ri)
 		}
 	}
 	return nil
+}
+
+// preferredMember is the first column among ms, or the first member.
+func preferredMember(ms []columnIdent) columnIdent {
+	if i := slices.IndexFunc(ms, func(m columnIdent) bool { return !m.isExpr() }); i > 0 {
+		return ms[i]
+	}
+	return ms[0]
+}
+
+// written is ri, or the clause that it is another way to write.
+func (ri *restrictInfo) written() *restrictInfo {
+	if ri.flipOf != nil {
+		return ri.flipOf
+	}
+	return ri
 }
 
 // allEquated reports whether every pair of ms is equated by a clause.
@@ -791,6 +812,61 @@ func (l *restrictInfoList) allEquated(ms []columnIdent) bool {
 		}
 	}
 	return true
+}
+
+// oneClausePerEquatedClass is oneClausePerEquivClass for clauses that a join
+// checks: one clause says as much as the others of its class only if the members
+// on each side of the join are equal. Those of the condition of an IN are not
+// always: in `x.a + 1 IN (SELECT k.a FROM k WHERE k.a = x.a)` nothing below the
+// join equates x.a + 1 and x.a. Then all clauses of the class stay.
+func (l *restrictInfoList) oneClausePerEquatedClass(clauses []*restrictInfo, inner RelSet) []*restrictInfo {
+	kept := oneClausePerEquivClass(clauses)
+	if l == nil || len(kept) == len(clauses) {
+		return kept
+	}
+	sides := map[int]*[2][]columnIdent{}
+	for _, ri := range clauses {
+		if ri == nil || ri.ecID == noEquivClass {
+			continue
+		}
+		left, right, ok := ecEqualityIdents(ri.clause)
+		if !ok {
+			continue
+		}
+		if relsOverlap(ri.leftRelids, inner) {
+			left, right = right, left
+		}
+		s := sides[ri.ecID]
+		if s == nil {
+			s = &[2][]columnIdent{}
+			sides[ri.ecID] = s
+		}
+		s[0], s[1] = append(s[0], left), append(s[1], right)
+	}
+	var out []*restrictInfo
+	for _, ri := range clauses {
+		if ri == nil {
+			continue
+		}
+		s := sides[ri.ecID]
+		if slices.Contains(kept, ri) || s != nil && !(l.connected(s[0]) && l.connected(s[1])) {
+			out = append(out, ri)
+		}
+	}
+	return out
+}
+
+// connected reports whether clauses in the list make all of ms equal.
+func (l *restrictInfoList) connected(ms []columnIdent) bool {
+	reached := ms[:1:1]
+	for i := 0; i < len(reached); i++ {
+		for _, m := range ms {
+			if !slices.Contains(reached, m) && l.ecPairs[orderedPair(reached[i], m)] {
+				reached = append(reached, m)
+			}
+		}
+	}
+	return !slices.ContainsFunc(ms, func(m columnIdent) bool { return !slices.Contains(reached, m) })
 }
 
 // flipped returns ri written the other way round (`r = l`), cached so the
@@ -817,6 +893,7 @@ func (l *restrictInfoList) flipped(ri *restrictInfo) *restrictInfo {
 		ecID:        ri.ecID,
 		// M0146-0127: the flipped clause reads the same RHS columns.
 		onlyBesideRel: ri.onlyBesideRel,
+		flipOf:        ri,
 	}
 	if l.flips == nil {
 		l.flips = map[*restrictInfo]*restrictInfo{}

@@ -175,11 +175,15 @@ type FrameWriter struct {
 	hdr [5]byte
 
 	// OnBeforeWrite / OnAfterWrite are optional hooks called before and
-	// after every WriteFrame / WriteRaw / Flush. The server sets these
+	// after every write to the socket, not for each message. The server sets these
 	// from serveConn so the activity package can record ClientWrite
 	// wait events (Stage B wait-event taxonomy).
 	OnBeforeWrite func()
 	OnAfterWrite  func()
+
+	// Terminated, when non-nil, reports that the session is to end, after it has
+	// told the client why.
+	Terminated func() bool
 
 	// TxStatusFn, when non-nil, supplies the 1-byte transaction status that
 	// ReadyForQuery / ReadyForQueryAfterError put in the 'Z' message: 'I'
@@ -254,7 +258,30 @@ func (fw *FrameWriter) PutDataRowScratch(cells [][]byte, valueBuf []byte) error 
 // NewFrameWriter wraps w with a buffered writer sized for typical message
 // volumes during startup (tens of small messages back-to-back).
 func NewFrameWriter(w io.Writer) *FrameWriter {
-	return &FrameWriter{w: bufio.NewWriter(w)}
+	fw := &FrameWriter{}
+	fw.w = bufio.NewWriterSize(&hookedWriter{fw, w}, sendBufferSize)
+	return fw
+}
+
+// sendBufferSize is larger than PQ_SEND_BUFFER_SIZE (8 kB): a write costs a
+// goroutine more than it costs a process.
+const sendBufferSize = 32 << 10
+
+// hookedWriter calls the hooks of fw around the writes to w.
+type hookedWriter struct {
+	fw *FrameWriter
+	w  io.Writer
+}
+
+func (h *hookedWriter) Write(b []byte) (int, error) {
+	if h.fw.OnBeforeWrite != nil {
+		h.fw.OnBeforeWrite()
+	}
+	n, err := h.w.Write(b)
+	if h.fw.OnAfterWrite != nil {
+		h.fw.OnAfterWrite()
+	}
+	return n, err
 }
 
 // WriteFrame emits a complete message: type byte, 4-byte big-endian length
@@ -262,14 +289,6 @@ func NewFrameWriter(w io.Writer) *FrameWriter {
 // callers typically Flush() once after a logical batch (e.g. the full
 // startup reply).
 func (fw *FrameWriter) WriteFrame(typ byte, payload []byte) error {
-	if fw.OnBeforeWrite != nil {
-		fw.OnBeforeWrite()
-	}
-	defer func() {
-		if fw.OnAfterWrite != nil {
-			fw.OnAfterWrite()
-		}
-	}()
 	if len(payload) > MaxRegularMessageLength {
 		return fmt.Errorf("WriteFrame %q: payload %d exceeds %d", typ, len(payload), MaxRegularMessageLength)
 	}
@@ -290,26 +309,13 @@ func (fw *FrameWriter) WriteFrame(typ byte, payload []byte) error {
 // single-byte responses ('N' / 'S'), where the byte is sent before any
 // framed messages exist.
 func (fw *FrameWriter) WriteRaw(b []byte) error {
-	if fw.OnBeforeWrite != nil {
-		fw.OnBeforeWrite()
-	}
 	_, err := fw.w.Write(b)
-	if fw.OnAfterWrite != nil {
-		fw.OnAfterWrite()
-	}
 	return err
 }
 
 // Flush flushes the underlying buffered writer.
 func (fw *FrameWriter) Flush() error {
-	if fw.OnBeforeWrite != nil {
-		fw.OnBeforeWrite()
-	}
-	err := fw.w.Flush()
-	if fw.OnAfterWrite != nil {
-		fw.OnAfterWrite()
-	}
-	return err
+	return fw.w.Flush()
 }
 
 // ParseStartupParameters parses the NUL-terminated key/value pairs that

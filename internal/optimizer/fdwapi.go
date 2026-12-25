@@ -41,6 +41,10 @@ type FdwEnv struct {
 	Cat      catalog.Catalog
 	Session  FdwSession
 	Settings PlannerSettings
+	// Draft is set while a subquery is planned that is likely to become a join, for which
+	// this plan is not used. A wrapper estimates then without its server and sets *Draft, so
+	// that the subquery is planned again if it stays one.
+	Draft *bool
 	// Memo is the wrapper's for as long as the statement is being planned.
 	Memo map[any]any
 }
@@ -98,6 +102,9 @@ type FdwRelContext struct {
 	joinNumber int
 	// localPath computes a join here, for EvalPlanQual.
 	localPath *Path
+	// joinPath is localPath with the conditions that are also checked above it: they
+	// stay below a Sort (postgresGetForeignPlan).
+	joinPath *Path
 }
 
 // ForeignPlan is what GetForeignPlan decides about a ForeignScan.

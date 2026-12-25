@@ -357,11 +357,10 @@ func resolveBaseColumn(idx int, child Node) (baseColumnRef, bool) {
 		if x.Left == nil || x.Right == nil {
 			return baseColumnRef{}, false
 		}
-		lw := len(x.Left.Output())
-		if lw == 0 {
+		if len(x.Left.Output()) == 0 {
 			return baseColumnRef{}, false
 		}
-		if idx >= lw {
+		if lw := x.leftOutputWidth(); idx >= lw {
 			return resolveBaseColumn(idx-lw, x.Right)
 		}
 		return resolveBaseColumn(idx, x.Left)

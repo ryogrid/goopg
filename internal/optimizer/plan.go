@@ -423,6 +423,11 @@ type ExistsExpr struct {
 	// leading NULLs, and PARAM_EXEC lowering subtracts it from the host
 	// arguments it builds. 0 everywhere else.
 	OuterRowPad int
+	draft       bool // Plan was made with FdwEnv.Draft
+	// hashed is the other plan of a correlated EXISTS (planHashedExists), and
+	// HasHashedForm says that it was a choice: PostgreSQL has numbered both.
+	hashed        *InExpr
+	HasHashedForm bool
 }
 
 func (e *ExistsExpr) Pos() int { return e.pos }
@@ -1723,6 +1728,14 @@ func (t JoinType) IsRightSemiAnti() bool {
 	return t == JoinTypeRightSemi || t == JoinTypeRightAnti
 }
 
+// leftOutputWidth is the number of columns of the left side in the output of j.
+func (j *Join) leftOutputWidth() int {
+	if j.Left == nil || j.Type.IsRightSemiAnti() {
+		return 0
+	}
+	return len(j.Left.Output())
+}
+
 // JoinAlgo is the physical algorithm the executor uses for a Join.
 // v0 has three: nested-loop (the universal fallback), hash join
 // (used for INNER/LEFT equality joins with disjoint-side keys),
@@ -2765,31 +2778,19 @@ func (n *CTEScan) DeclSeq() int {
 // two disjoint scopes is two declarations, and keying by "x" made the second
 // replay the first's rows (goopg answered 1,1 where PG answers 1,2).
 //
-// The key is the declaring CommonTableExpr's source offset plus its name, not
-// the plannedCTE pointer, because ONE declaration can legitimately be planned
-// more than once: planSelect re-enters on the head operand of a set-op chain,
-// which yielded two distinct plannedCTEs for the one synthetic `__gs_src_N`
-// AST node M0125-0040's grouping-sets rewrite built. That rewrite is gone
-// (M0125-0048 replaced it with a single-pass aggregate that needs no synthetic
-// CTE), but the re-entry it exposed is not: any declaration reached through a
-// set-op head operand is planned twice and must keep sharing one
-// materialization, and a declaration site is stable across replanning where a
-// pointer is not.
+// Nor is the source offset of the declaration, which it was after that: a view and an
+// inlined function have texts of their own, so `WITH r` in a view and `WITH r` in the
+// query around it could both be at the same offset and share rows. The key is the number
+// of the declaration within the statement (planState.declaration), which stays when a
+// declaration is planned twice.
 //
-// Both producers of a CommonTableExpr give distinct declarations distinct
-// (pos, name) pairs: the parser stamps pos from the declaring identifier token,
-// and the synthetic producer (CREATE RECURSIVE VIEW) leaves pos 0 but generates
-// a name unique within the statement.
-//
-// Falls back to the bare name for a CTEScan built outside preplanWithClause
-// (tests), which is the pre-M0125-0050 behaviour and unambiguous there: such a
-// plan has at most one declaration per name.
+// Falls back to the bare name for a CTEScan built outside preplanWithClause (tests).
 func (n *CTEScan) DeclKey() string {
 	name := n.Name
 	if n.cte == nil {
 		return name
 	}
-	return strconv.Itoa(n.cte.declPos) + ":" + name
+	return strconv.Itoa(n.cte.decl) + ":" + name
 }
 
 // Sort — orders the child's rows by the given keys.
@@ -3215,6 +3216,7 @@ type ProjectSet struct {
 	ChildWidth   int // width of the child schema; base index of wrapped-SRF temp slots
 	EvalRowWidth int // ChildWidth + number of wrapped SRFs (eval-row size)
 	place        *evalPlace // as Project.place, for OtherExprs
+	presorted    bool       // the rows are in the order of ORDER BY
 }
 
 func (n *ProjectSet) Pos() int       { return n.pos }
@@ -4453,7 +4455,32 @@ type RecursiveUnion struct {
 	Recursive Node
 	schema    Schema
 	UnionAll  bool // true = UNION ALL (append all), false = UNION (dedup)
+	Table     *WorkTable
 }
+
+// WorkTable is what the WorkTableScans below a RecursiveUnion read.
+type WorkTable struct{ Name string }
+
+// ReadsWorkTable reports whether a plan reads the working table of a RecursiveUnion around
+// it.
+func ReadsWorkTable(n Node) bool {
+	reads, own := map[*WorkTable]bool{}, map[*WorkTable]bool{}
+	forEachPlanNodeDeep(n, func(x Node) {
+		switch x := x.(type) {
+		case *WorkTableScan:
+			reads[x.Table] = true
+		case *RecursiveUnion:
+			own[x.Table] = true
+		}
+	})
+	for t := range reads {
+		if !own[t] {
+			return true
+		}
+	}
+	return false
+}
+
 
 func (n *RecursiveUnion) Pos() int       { return n.pos }
 func (n *RecursiveUnion) Output() Schema { return n.schema }
@@ -4467,7 +4494,13 @@ type WorkTableScan struct {
 
 	pos    int
 	schema Schema
+	Table  *WorkTable
+	rows   int64 // set_cte_size_estimates
 }
+
+// recursiveWorktableFactor is recursive_worktable_factor, and the rounds that
+// cost_recursive_union counts with.
+const recursiveWorktableFactor = 10
 
 func (n *WorkTableScan) Pos() int       { return n.pos }
 func (n *WorkTableScan) Output() Schema { return n.schema }

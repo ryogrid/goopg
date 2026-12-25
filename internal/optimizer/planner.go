@@ -309,6 +309,37 @@ func hasModifyingCTE(w *parser.WithClause) bool {
 	return w != nil && slices.ContainsFunc(w.CTEs, func(c *parser.CommonTableExpr) bool { return c.DMLBody != nil })
 }
 
+// finishScans gives the scans of a planned tree their conditions, and foreign scans
+// their plans. plain is that of planOnce.
+func finishScans(node Node, plain bool, cat catalog.Catalog, plannerSet PlannerSettings) (Node, error) {
+	st := planStateOf(cat)
+	if !plain {
+		pushQualsThroughSingleRefCTEs(node)
+	}
+	canonicalizeDateTimeLiterals(node, plannerSet)
+	// M0148-0001k: a restriction on an inheritance / partition appendrel
+	// filters at every member scan, as set_append_rel_size gives each
+	// child rel its own translated copy (appendrel_pushdown.go).
+	node = prunePlan(node, cat)
+	if !plain {
+		pushAppendRelRestrictions(node)
+	}
+	if st.fdwErr != nil {
+		return nil, st.fdwErr
+	}
+	if st.foreignLeaves {
+		// Before the passes that rewrite expressions, so that the wrappers'
+		// expressions take part in them.
+		if err := planForeignLeaves(node, cat); err != nil {
+			return nil, err
+		}
+	}
+	// M0148-0001c3: a partial index scan drops the restrictions its
+	// predicate implies (create_indexscan_plan's qpqual; locking and
+	// modifying plans keep them for the EPQ recheck).
+	return dropPartialIndexImpliedQuals(cat, node), nil
+}
+
 func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (Node, int, error) {
 	st := planStateOf(cat)
 	// C-19g's remainder: the STATEMENT-shape half of `statementIsParallelSafe`
@@ -369,31 +400,17 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	// What follows for sublinks, subqueries, sets and joins has nothing to do for a
 	// plan that reads one table.
 	plain := scope.next == 2 && isPlainPlan(node)
+	if node, err = finishScans(node, plain, cat, plannerSet); err != nil {
+		return nil, 0, err
+	}
 	if !plain {
-		pushQualsThroughSingleRefCTEs(node)
-	}
-	canonicalizeDateTimeLiterals(node, plannerSet)
-	// M0148-0001k: a restriction on an inheritance / partition appendrel
-	// filters at every member scan, as set_append_rel_size gives each
-	// child rel its own translated copy (appendrel_pushdown.go).
-	node = prunePlan(node, cat)
-	if !plain {
-		pushAppendRelRestrictions(node)
-	}
-	if st.fdwErr != nil {
-		return nil, 0, st.fdwErr
-	}
-	if st.foreignLeaves {
-		// Before the passes that rewrite expressions, so that the wrappers'
-		// expressions take part in them.
-		if err := planForeignLeaves(node, cat); err != nil {
-			return nil, 0, err
+		for _, h := range hashedExistsIn(node) {
+			if h.Plan, err = finishScans(h.Plan, false, cat, plannerSet); err != nil {
+				return nil, 0, err
+			}
 		}
+		chooseSubPlans(node)
 	}
-	// M0148-0001c3: a partial index scan drops the restrictions its
-	// predicate implies (create_indexscan_plan's qpqual; locking and
-	// modifying plans keep them for the EPQ recheck).
-	node = dropPartialIndexImpliedQuals(cat, node)
 	// M0127-P2.2 RETIRED `reselectDegenerateHashKeys` here. Qual placement
 	// (the two passes above plus the per-scope join pass) can pin a hash
 	// join's key column to a constant on BOTH inputs, which collapsed the
@@ -812,6 +829,8 @@ type resolveContext struct {
 	// is one leaf (searchAboveFrom).
 	pullupModes map[pullupKey]pullupMode
 	opaqueFrom  bool
+	// draftExists are the conditions of WHERE that are an EXISTS, while it is resolved.
+	draftExists []*parser.ExistsExpr
 	// repeatPullup pulls the sublinks up again without the one that the search
 	// refused. false if there is none.
 	repeatPullup func() bool
@@ -833,6 +852,9 @@ type resolveContext struct {
 	// pull_up_sublinks on the subquery before splicing it — because the
 	// body's relations are hidden from the statement's own name lookup.
 	pulledQualCtx map[Expr]*resolveContext
+	// equal are the equalities of the FROM and WHERE clauses with those of the
+	// subqueries that were pulled up into them.
+	equal columnEqualities
 	// cat threads the catalog through so subexpression rewrites
 	// (currently subquery planning) can recurse into Plan() without
 	// every helper taking it as a separate argument. Populated by
@@ -1381,7 +1403,9 @@ func wrapSetOpSortLimit(s *parser.SelectStmt, node Node, cat catalog.Catalog, ps
 			if err != nil {
 				return nil, err
 			}
-			keys = append(keys, k)
+			if !repeatsSortKey(keys, k) {
+				keys = append(keys, k)
+			}
 		}
 		// C-17: the ORDERED upper rel, with the same `limit_tuples` bound the
 		// non-set-op ORDER BY site derives (`limitTuplesForOrderedSort`,
@@ -2379,6 +2403,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// M0146-0094: set_append_rel_size's push of the appendrel's
 		// restrictions into its UNION ALL members.
 		s = pushWhereQualsIntoUnionAllItems(s, cat, scope)
+		s = pushValuesIntoSublinks(s, cat, scope)
 		s = pushWhereQualsIntoSubqueries(s, cat, scope)
 		node, ctx, err = planFromClause(s, cat, plannerSet, scope)
 		if err != nil {
@@ -2470,10 +2495,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		pulledQuals = append(takeInnerOnSublinks(node, 0, ctx), pulledQuals...)
 		ctx.onSublinks = nullableOnSublinks(node, 0, false, ctx)
 	}
-	pullUpSublinks := func(from Node, pred Expr) {
+	pullUpSublinks := func(from Node, pred Expr) error {
 		ctx.groupingSetsWrapAll = statementHasGroupingSets(s)
 		joinlistBefore := ctx.joinlist
 		ctx.jtPullup = pullUpSublinksIntoJointree(pred, ctx, cat, plannerSet)
+		if err := ctx.planDraftsAgain(pred); err != nil {
+			return err
+		}
 		numberPulledSublinks(from, s, ctx)
 		ctx.repeatPullup = func() bool {
 			if ctx.jtPullup == nil || !ctx.demotePullup(ctx.jtPullup.refused) {
@@ -2481,9 +2509,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			}
 			ctx.joinlist = joinlistBefore
 			ctx.jtPullup = pullUpSublinksIntoJointree(pred, ctx, cat, plannerSet)
+			// The draft is a valid plan, too. An error of its foreign server comes again
+			// when the plan runs.
+			_ = ctx.planDraftsAgain(pred)
 			numberPulledSublinks(from, s, ctx)
 			return true
 		}
+		return nil
 	}
 	if s.Where != nil || len(pulledQuals) > 0 {
 		// M0127-P5.6-g-iv: PG's `canonicalize_qual` (prepqual.c), which
@@ -2522,7 +2554,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		var pred Expr
 		if whereQual != nil {
 			var err error
+			ctx.draftExists = existsConjuncts(whereQual)
 			pred, err = resolveExpr(whereQual, ctx)
+			ctx.draftExists = nil
 			if err != nil {
 				return nil, err
 			}
@@ -2626,10 +2660,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// join search. See the comment there.
 		// C-07: `standard_qp_callback` runs here for the same reason
 		// `preprocess_limit` does — before `query_planner` builds a rel.
+		ctx.equal = equalitiesOf(node, cat)
 		ctx.setQueryPathkeys(s)
 		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(change.computedByScan(s), cat), selectListColumns(s)
-		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
-		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
+		ctx.neededCols, ctx.neededColsKnown = withStarColumns(neededColumnNames, s, ctx)
+		ctx.outputCols, ctx.outputColsKnown = withStarColumns(outputColumnNames, s, ctx)
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
@@ -2642,7 +2677,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// pulled sublink keeps its planned body, and is a SubPlan if the
 		// search declines it.
 		if f, okf := node.(*Filter); okf {
-			pullUpSublinks(f.Child, f.Predicate)
+			if err := pullUpSublinks(f.Child, f.Predicate); err != nil {
+				return nil, err
+			}
 			if ctx.jtPullup != nil {
 				// M0145-0007 slice 3 census (nlicensus.go).
 				noteSublinkRoute(spineRouteJointree)
@@ -2650,7 +2687,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				noteSublinkRoute(spineRouteKept)
 			}
 		} else if len(ctx.onSublinks) > 0 {
-			pullUpSublinks(node, nil)
+			if err := pullUpSublinks(node, nil); err != nil {
+				return nil, err
+			}
 		}
 		// R40/K69: a fully-stripped WHERE (stripForcingNullQuals elided
 		// the entire clause) leaves `node` as the bare join tree, never
@@ -2776,16 +2815,19 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// the search reads it. (`tupleFraction` was stamped for both arms at
 		// the convergent block above — C-17.)
 		// C-07: as in the `*Filter` arm above.
+		ctx.equal = equalitiesOf(node, cat)
 		ctx.setQueryPathkeys(s)
 		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(change.computedByScan(s), cat), selectListColumns(s)
-		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
-		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
+		ctx.neededCols, ctx.neededColsKnown = withStarColumns(neededColumnNames, s, ctx)
+		ctx.outputCols, ctx.outputColsKnown = withStarColumns(outputColumnNames, s, ctx)
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
 		annotateForeignLeaves(node, s, ctx, cat)
 		if len(ctx.onSublinks) > 0 {
-			pullUpSublinks(node, nil)
+			if err := pullUpSublinks(node, nil); err != nil {
+				return nil, err
+			}
 		}
 		if n, err := pushForeignSubqueries(node, ctx, cat); err != nil {
 			return nil, err
@@ -2862,6 +2904,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
+	if s, node, ctx, err = expandSetsBelow(s, node, ctx, cat); err != nil {
+		return nil, err
+	}
+
 	// S6 (0134-0001 P2) min/max rewrite, forward half: port
 	// preprocess_minmax_aggregates (planagg.c:73) so a bare `min(<col>)`
 	// aggregate becomes `Result → InitPlan → Limit → IndexOnlyScan|SeqScan`,
@@ -2896,16 +2942,18 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// LIMIT (+ optional constant OFFSET) without WITH TIES; the SRF
 	// post-sort arm always passes -1 (`have_postponed_srfs`, planner.c:1856).
 	orderLimitTuples := limitTuplesForOrderedSort(s, cat)
-	var minmax Node // to be compared with the aggregation
-	if rewritten, byCost, ok, err := rewriteMinMaxAggregates(s, ctx, cat); err != nil {
+	var minmax, minmaxResult Node // to be compared with the aggregation
+	first := scope.nextRTID()
+	if rewritten, ok, err := rewriteMinMaxAggregates(s, ctx, cat); err != nil {
 		return nil, err
 	} else if ok {
 		if wrapped, wrapOK := wrapMinMaxOrderByDistinct(s, rewritten, cat, plannerSet, upper, orderTupleFraction); wrapOK {
-			if !byCost {
-				return wrapped, nil
-			}
-			minmax = wrapped
+			minmax, minmaxResult = wrapped, rewritten
 		}
+	}
+	minmaxRTEs := scope.nextRTID() - first
+	if minmax == nil {
+		dropRTEs(cat, minmaxRTEs)
 	}
 
 	var agg *aggregateSurface
@@ -3156,6 +3204,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	if len(s.OrderBy) > 0 && (selectSrfPending == nil || selectSrfPreSort) {
 		// Normal path OR SRF pre-sort path.
 		keys = make([]SortKey, 0, len(items.OrderBy))
+		var keyClasses []int // of columns that are equal in every row
 		for i, sb := range items.OrderBy {
 			// The names are resolved BEFORE the column resolver, so the
 			// post-aggregate path sees the same parser.Expr that built the
@@ -3186,8 +3235,12 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 					return nil, err
 				}
 			}
-			if i >= written && hasSortKey(keys, k) {
-				continue
+			class, ofClass := itemClass(expr, s, classes, fromCtx)
+			if i >= written && hasSortKey(keys, k) || repeatsSortKey(keys, k) || ofClass && sortsByDefault(k) && slices.Contains(keyClasses, class) {
+				continue // pathkey_is_redundant
+			}
+			if ofClass && sortsByDefault(k) {
+				keyClasses = append(keyClasses, class)
 			}
 			keys = append(keys, k)
 			keyExprs = append(keyExprs, expr)
@@ -3261,7 +3314,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if d := distinctOnBelowSet(items, node, ctx, agg, win); d != nil && selectSrfPreSort {
 			node, distinctDone = d, true
 		}
-		selectSrfPending.Child = node
+		selectSrfPending.Child, selectSrfPending.presorted = node, selectSrfPreSort
 		node = selectSrfPending
 		ps = selectSrfPending
 		ctx = newResolveContext(nil, selectSrfPending.schema, plannerSet)
@@ -3290,7 +3343,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				if err != nil {
 					return nil, err
 				}
-				if i >= written && hasSortKey(keys, k) {
+				if i >= written && hasSortKey(keys, k) || repeatsSortKey(keys, k) {
 					continue
 				}
 				keys = append(keys, k)
@@ -3698,7 +3751,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				if err != nil {
 					return nil, err
 				}
-				outerKeys = append(outerKeys, k)
+				if !repeatsSortKey(outerKeys, k) {
+					outerKeys = append(outerKeys, k)
+				}
 			}
 		}
 		// M0141-S2b-4d: PG plans DISTINCT over the unsorted input
@@ -3763,8 +3818,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	if agg != nil {
 		noteGrouping(out, agg.node)
 	}
-	if minmax != nil && legacyDisplayCostOf(minmax).TotalCost <= legacyDisplayCostOf(out).TotalCost {
+	if minmax != nil && cheaperPlan(minmax, out) {
 		out = minmax
+	} else if minmax != nil && !holdsNode(out, minmaxResult) { // createDistinctPaths can have taken it
+		dropRTEs(cat, minmaxRTEs)
 	}
 	return wrapDMLCTEPrefix(out, dmlPlans), nil
 }
@@ -4976,6 +5033,7 @@ type rtableScope struct {
 	// holders has the relations that each PlaceHolder is computed from, and marks says
 	// that the scan planned now has to return tableoid (chainLeaf.marks).
 	holders [][]string
+	markers []rowMarker
 	marks   bool
 }
 
@@ -5096,6 +5154,51 @@ func newRtableScope() *rtableScope { return &rtableScope{next: 1} }
 // scope (utility contexts and paths cut 2 leaves unthreaded — tablefunc
 // args, DDL helpers, the unexported planStmt entry) yields 0, i.e.
 // today's rendering.
+func holdsNode(root, n Node) bool {
+	found := false
+	forEachPlanNode(root, func(x Node) bool {
+		found = found || x == n
+		return !found
+	})
+	return found
+}
+
+// cheaperPlan compares as add_path does: disabled nodes first. Those of InitPlans
+// count, as in create_minmaxagg_path.
+func cheaperPlan(a, b Node) bool {
+	if da, db := disabledPlanNodes(a), disabledPlanNodes(b); da != db {
+		return da < db
+	}
+	return legacyDisplayCostOf(a).TotalCost <= legacyDisplayCostOf(b).TotalCost
+}
+
+func disabledPlanNodes(root Node) int {
+	n := 0
+	forEachPlanNodeDeep(root, func(x Node) {
+		if c, ok := x.(PlanCostCarrier); ok {
+			if cost, set := c.PlanCostInfo(); set && cost.Disabled {
+				n++
+			}
+		}
+	})
+	return n
+}
+
+func (s *rtableScope) nextRTID() int32 {
+	if s == nil {
+		return 0
+	}
+	return s.next
+}
+
+// dropRTEs takes n relations of a subquery that the plan does not have from the
+// size of the range table.
+func dropRTEs(cat catalog.Catalog, n int32) {
+	if st := planStateOf(cat); st != nil {
+		st.prune.dropped += int(n)
+	}
+}
+
 func (s *rtableScope) Alloc() int32 {
 	if s == nil {
 		return 0
@@ -5391,7 +5494,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 			if owner != nil {
 				lock = owner.lockIn(lock)
 			}
-			if err := checkLockedNullable(it, lock, bindings, owner.catalog(cat)); err != nil {
+			if err := checkLockedNullable(it, lock, bindings, owner.catalog(cat), scope); err != nil {
 				return nil, nil, false, err
 			}
 		}
@@ -7803,9 +7906,12 @@ func derivedSubqueryNeedsScan(s *parser.SelectStmt, inner Node) bool {
 
 func derivedSubqueryComputes(inner Node) bool {
 	return subqueryPlanContains(inner, func(n Node) bool {
-		switch n.(type) {
+		switch x := n.(type) {
 		case *Aggregate, *WindowAgg, *ProjectSet:
 			return true
+		case *ForeignScan:
+			up, _ := x.Grouping()
+			return up != nil
 		}
 		return false
 	})
@@ -8396,7 +8502,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		}
 		castType := u.castType
 		if castType == "" {
-			castType = unnestElementCastType(typeNameWithArray(exprType(arrResolved)))
+			castType = unnestElementCastType(unnestedArrayType(arrResolved))
 		}
 		// M0148-0001i3: a cast the SQL wrote over the unnest that changes the
 		// element type is an expression over the SRF, which PG evaluates in a
@@ -8466,7 +8572,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			}
 			if strings.EqualFold(sl.srfNode.Name, "unnest") {
 				arr := sl.srfNode.Args[0]
-				unnestCols = append(unnestCols, UnnestCol{ColIdx: sl.slotIdx, ArrExpr: arr, CastType: unnestElementCastType(typeNameWithArray(exprType(arr))), Wrapped: true})
+				unnestCols = append(unnestCols, UnnestCol{ColIdx: sl.slotIdx, ArrExpr: arr, CastType: unnestElementCastType(unnestedArrayType(arr)), Wrapped: true})
 				continue
 			}
 			sc := newGenerateSeriesCol(sl.slotIdx, sl.srfNode.Args)
@@ -8506,9 +8612,20 @@ func arrayFuncType(x *FuncCall) catalog.Type {
 	return catalog.Type{Name: "text"}
 }
 
+func unnestedArrayType(arr Expr) string {
+	t := typeNameWithArray(exprType(arr))
+	switch t { // pg_type.typelem
+	case "int2vector":
+		return "int2[]"
+	case "oidvector":
+		return "oid[]"
+	}
+	return t
+}
+
 // unnestElemType is the type of the elements of an array, whatever its dimensions.
 func unnestElemType(arr Expr) catalog.Type {
-	at := typeNameWithArray(exprType(arr))
+	at := unnestedArrayType(arr)
 	base := at
 	for strings.HasSuffix(base, "[]") {
 		base = base[:len(base)-2]
@@ -10370,7 +10487,9 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			order = append(order, k)
+			if !repeatsSortKey(order, k) {
+				order = append(order, k)
+			}
 		}
 
 		outputSchema := append(Schema(nil), currentCtx.schema...)
@@ -11006,18 +11125,8 @@ func uselessGroupByKeyForBinding(groupExprs []Expr, base *rangeBinding, cat cata
 	if bestKey == nil {
 		return nil
 	}
-	// Guard: a partitioned table's unique index is only a safe key if it covers
-	// the ENTIRE partition key. PG enforces this at index creation — "unique
-	// constraint on partitioned table must include all partitioning columns",
-	// SQLSTATE 0A000 (postgres/src/backend/commands/indexcmds.c:1093) — so PG
-	// never sees a partitioned unique index missing a partitioning column. goopg
-	// lacks that DDL enforcement, so a PG-legal-but-goopg-accepted index like
-	// UNIQUE(b) on PARTITION BY LIST(a) would otherwise let pruning collapse two
-	// rows with equal b in different partitions into one. Fail closed instead:
-	// if any partition-key column is absent from the winning key, do not prune.
-	// No-op for all PG-legal DDL, where the partition key is necessarily a prefix
-	// of every unique key (p_t1's PK(a,b) covers partition key a, so the S7
-	// prune there is preserved).
+	// DefineIndex refuses a unique index of a partitioned table without all
+	// partitioning columns. Such a key would not be unique, so check it here too.
 	if len(tbl.PartitionKey) > 0 {
 		inKey := map[string]bool{}
 		for _, c := range bestKey {
@@ -11146,7 +11255,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
-		if targetNumber(g, s.Targets) < 0 && holdsSet(r, cat) {
+		if holdsSet(r, cat) {
 			return nil, nil, nil, nil, setBelow(g.Pos(), "GROUP BY")
 		}
 		// A key that is there already groups nothing more (pathkey_is_redundant).
@@ -14339,7 +14448,7 @@ func trySAOPIndexScan(ix *parser.InExpr, tbl *catalog.Table, ctx *resolveContext
 // ("when unsure, do NOT rewrite", brief invariant) — leaving the ordinary
 // Aggregate path byte-identical. Only min() (ASC sortop) is rewritten; max()
 // (the DESC/Backward half) is Slice 2 and explicitly rejected.
-func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) (node Node, byCost, ok bool, err error) {
+func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) (node Node, ok bool, err error) {
 	// Gating, mirroring planagg.c:87-137. Also reject LIMIT / OFFSET because
 	// planSelect applies those ABOVE the point this hook early-returns; a
 	// rewritten Result would silently skip them. ORDER BY and SELECT DISTINCT
@@ -14352,7 +14461,7 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 	if s.With != nil || len(s.GroupBy) > 0 || s.GroupingSets != nil ||
 		s.Having != nil || len(s.WindowClause) > 0 ||
 		s.Limit != nil || s.Offset != nil {
-		return nil, false, false, nil
+		return nil, false, nil
 	}
 	// M0148-0001c slices (b)/(c): the tlist length is NOT a planagg.c gate. It
 	// loops the min/max aggs of root->agginfos (planagg.c:160-183, one InitPlan
@@ -14371,16 +14480,16 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 	for i, t := range s.Targets {
 		if mm, isMM := strictMinMaxTarget(t.Expr); isMM {
 			if own, err := ownAggCall(mm, ctx, cat); err != nil || own != parser.Expr(mm) {
-				return nil, false, false, err // an outer query's aggregate
+				return nil, false, err // an outer query's aggregate
 			}
 			aggIdx = append(aggIdx, i)
 		} else if fc, isCall := t.Expr.(*parser.FuncCall); isCall &&
 			(strings.EqualFold(fc.Name.Name, "min") || strings.EqualFold(fc.Name.Name, "max")) {
-			return nil, false, false, nil
+			return nil, false, nil
 		}
 	}
 	if len(aggIdx) == 0 {
-		return nil, false, false, nil
+		return nil, false, nil
 	}
 	// planagg.c:121-137: the jointree must collapse to ONE RTE_RELATION. The
 	// FROM must therefore be a single plain relation — NOT a subquery, table
@@ -14390,42 +14499,22 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 	// `catalog.Table{Name: rv.Alias}`) would be mislabelled as a heap relation
 	// and scanned as an empty/incorrect table.
 	if len(s.From) != 1 || s.From[0].Subquery != nil || s.From[0].TableFunc != nil {
-		return nil, false, false, nil
+		return nil, false, nil
 	}
 	rv := s.From[0]
 	if rv.Schema == "" {
 		if ce := lookupPlannedCTE(cat, rv.Name); ce != nil {
-			return nil, false, false, nil
+			return nil, false, nil
 		}
 	}
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 	if !ok || tbl.View != nil || tbl.IsMatView {
-		return nil, false, false, nil
+		return nil, false, nil
 	}
-	// Partitioned parents store no rows (planIndexScanFromWhere:8316), so
-	// the rule arms' fresh scans over tbl would be wrong. The subquery
-	// planned by the path search expands the appendrel itself
-	// (M0148-0001c3a5 (a)): a partitioned parent takes only that route
-	// (searchOnly).
-	searchOnly := len(tbl.PartitionKey) > 0
-	// M0148-0001c slice (c2): a plain `FROM parent` over an inheritance tree
-	// is an appendrel (expand_inherited_rtentry). planagg.c:121-137 accepts
-	// it — the RTE is still one RTE_RELATION — and build_minmax_path's
-	// presorted path over it is the Merge Append of the members' ordered
-	// index paths (generate_orderedappend_paths). `FROM ONLY parent`
-	// (rte->inh = false) stays the plain single-relation shape.
-	var members []*catalog.Table
-	if im := inMemoryCat(cat); im != nil && !rv.Only && !searchOnly {
-		members = im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))
-	}
-	// The rewrite's own scans read local storage.
-	for _, m := range append([]*catalog.Table{tbl}, members...) {
-		searchOnly = searchOnly || m.ForeignServerName != ""
-	}
-	byCost = searchOnly
-	refname := rv.Alias
-	if refname == "" {
-		refname = tbl.Name
+	// plain: the relation is one local table.
+	plain := len(tbl.PartitionKey) == 0 && tbl.ForeignServerName == ""
+	if im := inMemoryCat(cat); im != nil && !rv.Only && plain {
+		plain = len(im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))) == 0
 	}
 
 	// Slice (b): every non-agg target must survive the rewrite's emptied
@@ -14447,7 +14536,7 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		}
 		e, ok := minmaxTListSurvivor(t.Expr, ctx)
 		if !ok {
-			return nil, false, false, nil
+			return nil, false, nil
 		}
 		survivors[i] = e
 	}
@@ -14465,24 +14554,17 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		t := s.Targets[ai]
 		fc, isCall := t.Expr.(*parser.FuncCall)
 		if !isCall {
-			return nil, false, false, nil
+			return nil, false, nil
 		}
-		init, sc, ok, berr := buildMinMaxInitPlan(s, cat, ctx, tbl, members, refname, fc, &t, searchOnly)
+		init, sc, ok, berr := buildMinMaxInitPlan(s, cat, ctx, tbl, plain, fc, &t)
 		if berr != nil {
-			return nil, false, false, berr
+			return nil, false, berr
 		}
 		if !ok {
-			return nil, false, false, nil
+			return nil, false, nil
 		}
 		initExprs = append(initExprs, init)
 		aggCols = append(aggCols, sc)
-		// Without an index for the order the aggregation is usually cheaper, and
-		// the index of an expression has to be read with its table.
-		arg, _ := resolveExpr(fc.Args[0], ctx)
-		_, isCol := arg.(*ColumnRef)
-		if sq, isSub := init.(*SubqueryExpr); isSub && (sq.ParamInitPlan || !minmaxPlanPresorted(sq.Plan) || !isCol && !isConstantExpr(arg)) {
-			byCost = true
-		}
 	}
 	// ---- gate tail: assemble the rewritten top node (createplan.c:2546-2612
 	// create_minmaxagg_plan) ----
@@ -14490,7 +14572,7 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		res := &Result{pos: pos, Targets: []Expr{initExprs[0]},
 			schema: Schema{{Name: aggCols[0].Name, Type: aggCols[0].Type}}}
 		chargeMinMaxResult(res, initExprs)
-		return res, byCost, true, nil
+		return res, true, nil
 	}
 	resTargets := make([]Expr, 0, len(s.Targets))
 	resSchema := make(Schema, 0, len(s.Targets))
@@ -14543,10 +14625,10 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		// Const-only extras: the childless Result emits them in its one row.
 		// PG adds the ProjectSet only when the tlist holds a set-returning
 		// expr (createplan.c's tlist SRF split), so no ProjectSet here.
-		return res, byCost, true, nil
+		return res, true, nil
 	}
 	return &ProjectSet{pos: pos, Child: res, SrfCols: srfCols,
-		OtherExprs: other, schema: psSchema}, byCost, true, nil
+		OtherExprs: other, schema: psSchema}, true, nil
 }
 
 // buildMinMaxInitPlan implements build_minmax_path (planagg.c:316-448) for ONE
@@ -14567,8 +14649,7 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 // members non-empty marks tbl as an inheritance parent whose appendrel the
 // subquery scans (slice (c2)); refname is the parent RTE's alias name the
 // member scans print under (`minmaxtest minmaxtest_1`).
-func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolveContext, tbl *catalog.Table, members []*catalog.Table, refname string, fc *parser.FuncCall, t *parser.ResTarget, searchOnly bool) (Expr, SchemaColumn, bool, error) {
-	// min → forward IOS (isMax=false); max → Backward IOS (isMax=true).
+func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolveContext, tbl *catalog.Table, plain bool, fc *parser.FuncCall, t *parser.ResTarget) (Expr, SchemaColumn, bool, error) {
 	if fc.Name.Schema != "" {
 		return nil, SchemaColumn{}, false, nil
 	}
@@ -14598,13 +14679,13 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 	// (`max(100)`, aggregates.sql block 14). Anything else — e.g. an expression
 	// over a column like min(x + 1) — keeps the ordinary Aggregate path.
 	argCR, isColumn := argExpr.(*ColumnRef)
-	if !isColumn && !isConstantExpr(argExpr) {
+	constant := isConstantExpr(argExpr)
+	if !isColumn && !constant {
 		// An expression can be read in order from an index on it, which the path
 		// search finds.
 		if !slices.ContainsFunc(plannerIndexes(cat, tbl), func(idx *catalog.Index) bool { return slices.Contains(idx.Columns, "") }) {
 			return nil, SchemaColumn{}, false, nil
 		}
-		searchOnly = true
 	}
 	// Hoisted so the column and constant branches (below) can both assign them
 	// and the shared top-level wrap can read them.
@@ -14656,15 +14737,14 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 		}
 	}
 
-	if searchOnly {
-		// A partitioned parent (M0148-0001c3a5 (a)) or a foreign table: only the subquery the
-		// path search plans over the appendrel, presorted, or no rewrite.
+	if !constant {
+		// The presorted path of the subquery, or no rewrite.
 		if isColumn {
 			colType = argCR.Type
 			if col, ok := cat.LookupColumn(tbl, argCR.Name); ok {
 				colType = col.Type
 			}
-		} else if colType = exprType(argExpr); colType.Name == "" || isConstantExpr(argExpr) {
+		} else if colType = exprType(argExpr); colType.Name == "" {
 			return nil, SchemaColumn{}, false, nil
 		}
 		planned, ok := planPresortedMinMaxSubquery(s, ctx, cat, fc.Args[0], isMax)
@@ -14672,323 +14752,6 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 			return nil, SchemaColumn{}, false, nil
 		}
 		inner = planned
-	} else if isColumn {
-		// Column-arg branch (min/max over a column): the index-driven scan
-		// shapes. The const-arg else-branch below needs no index at all.
-		colType = argCR.Type
-		if col, ok := cat.LookupColumn(tbl, argCR.Name); ok {
-			colType = col.Type
-		}
-
-		// `<col> IS NOT NULL`, prepended to the subquery's quals (build_minmax_path).
-		// The executor treats it as a residual filter; functionally redundant at
-		// runtime (ASC NULLS LAST reads the first non-null first) but required for
-		// the EXPLAIN Index Cond / Filter line to match PG. TWO instances are built
-		// because the two scan shapes expose different row widths, and the executor
-		// resolves *ColumnRef by Index only (internal/executor/expr.go): the IOS
-		// output is 1-wide (Covered: [agg col] at Index 0), while the SeqScan decodes
-		// the FULL table row (agg col at argCR.Index). Sharing one instance across
-		// both would be the S6 filtered-cond latent bug: an IOS Cond ref at the table
-		// position is out-of-range on the 1-wide row unless the agg column happens to
-		// be table index 0.
-		//
-		// isNotNull: full-table position — for the SeqScan fallback's Filter.
-		isNotNull := &IsNullExpr{pos: pos, Operand: &ColumnRef{
-			// SourceTableIdx 1: the fresh inner scan is a new single-relation plan
-			// whose own source is source index 1 (tableSchemaWithSource(tbl, 1)),
-			// NOT the outer query's binding.
-			pos: pos, Index: argCR.Index, Name: argCR.Name, Type: argCR.Type,
-			SourceTableIdx: 1,
-		}, Negated: true}
-		// isNotNullIOS: covered-row position (Index 0) — for the IOS Cond.
-		isNotNullIOS := &IsNullExpr{pos: pos, Operand: &ColumnRef{
-			pos: pos, Index: 0, Name: argCR.Name, Type: argCR.Type,
-			SourceTableIdx: 1,
-		}, Negated: true}
-
-		if len(members) > 0 {
-			// Slice (c2): the appendrel's presorted path is a Merge Append of
-			// one ordered index path per member. A WHERE qual would have to be
-			// pushed into every member (set_append_rel_size's per-child
-			// restriction translation) — not built here; it declines.
-			if wherePred != nil || indexOnlyScanRejected(cat) {
-				return nil, SchemaColumn{}, false, nil
-			}
-			merge, ok := buildMinMaxAppendRelMerge(cat, ctx, tbl, members, refname, argCR, colType, isMax, pos)
-			if !ok {
-				return nil, SchemaColumn{}, false, nil
-			}
-			inner = &Limit{pos: pos, Child: merge, Limit: &IntegerConst{pos: pos, Value: 1}}
-		}
-
-		// A btree index whose leading column is the agg column supplies the sorted
-		// path for free (build_minmax_path's cheapest-path-for-pathkeys; the index's
-		// natural ASC order IS min's pathkey). findBTreeIndexForColumn declines
-		// partial indexes — correct, their predicate is unproven here. A WHERE qual
-		// may ride on the IOS Cond ONLY when it references no column other than the
-		// agg column (the IOS decodes just the covered column; any other ref would be
-		// out-of-range on the 1-wide row — e.g. `min(unique1) WHERE ten = 3` stays on
-		// the SeqScan fallback, as PG would leave it a heap-fetch residual).
-		// The index-only shape is off the table when the session disabled it
-		// (review/260831-2 X-8) — the SeqScan+Agg fallback below is what PG
-		// falls back to as well.
-		if idx := findBTreeIndexForColumn(cat, tbl, argCR.Name, nil, wherePred); inner == nil && idx != nil &&
-			!indexOnlyScanRejected(cat) &&
-			(wherePred == nil || wherePredSafeForIOS(wherePred, argCR)) {
-			covered, ok := cat.LookupColumn(tbl, argCR.Name)
-			if !ok {
-				return nil, SchemaColumn{}, false, nil
-			}
-			cond := Expr(isNotNullIOS)
-			if wherePred != nil {
-				// The safe-push check above guarantees every ColumnRef in wherePred is
-				// the agg column, so remapping agg refs argCR.Index -> 0 against the
-				// resolver schema is exact (remapColumnRefsToSchema silently maps a
-				// name missing from newIndex to 0 — the reason the check must run
-				// first). Copy-on-write is fine: wherePred is freshly resolved and not
-				// shared with any other plan fragment.
-				wherePredIOS := remapColumnRefsToSchema(wherePred, ctx.schema,
-					map[string]int{argCR.Name: 0})
-				// andExpr(isNotNullIOS, wherePredIOS): IS NOT NULL is the LEFT
-				// conjunct (planagg.c:385-396 lcons-prepends it; indxpath.c:2764 makes
-				// it a real btree index qual), so formatExprQual renders it in strict
-				// left-then-right tree order as
-				// `((unique1 IS NOT NULL) AND (unique1 < 42))`. The reverse order —
-				// used by the SeqScan Filter's andExpr(pos, wherePred, isNotNull) — is
-				// wrong for the Index Cond line.
-				cond = andExpr(pos, isNotNullIOS, wherePredIOS)
-			}
-			ios := &IndexOnlyScan{
-				pos:      pos,
-				Table:    tbl,
-				Index:    idx,
-				Covered:  []catalog.Column{*covered},
-				Cond:     cond,
-				Backward: minmaxScanBackward(idx, 0, isMax),
-				schema: Schema{{Name: argCR.Name, Type: colType,
-					SourceTableIdx: 1}},
-			}
-			// M0148-0001c1: price the path build_minmax_path takes
-			// (cost_index, index-only), its restriction the NullTest plus
-			// the pushed WHERE, all of it index quals.
-			selExpr := Expr(isNotNull)
-			if wherePred != nil {
-				selExpr = andExpr(pos, isNotNull, wherePred)
-			}
-			stampMinMaxIndexOnlyCost(ios, cat, ctx.settings.costParams(), tbl, idx,
-				clauseSelectivity(selExpr, &SeqScan{Table: tbl, schema: ctx.schema}),
-				len(splitConjuncts(cond, nil)), 0)
-			inner = &Limit{pos: pos, Child: ios, Limit: &IntegerConst{pos: pos, Value: 1}}
-		}
-
-		// Composite-prefix branch (S6 Slice 3c, ledger row 1371): a btree index
-		// whose FIRST columns are bound by WHERE `col = const` equalities and whose
-		// NEXT column is the agg column supplies the sorted path for free —
-		// `min(tenthous) WHERE thousand = 33` over tenk1_thous_tenthous (block 6).
-		// build_minmax_path (planagg.c:316) is generic: the prefix equality makes
-		// the leading pathkey EC_MUST_BE_REDUNDANT (pathkeys.c:158-178,
-		// pathnodes.h:1473), so the ORDER BY pathkeys begin at the agg column — a
-		// non-leading agg column works exactly when a WHERE equality binds the
-		// leading prefix.
-		if inner == nil {
-			if idx, prefixQuals, k, ok := findCompositePrefixIndexForColumn(cat, tbl, argCR.Name, wherePred); ok &&
-				!indexOnlyScanRejected(cat) { // review/260831-2 X-8, as the single-column arm above
-				// Covered + ios.schema in index-column order idx.Columns[0..k] —
-				// the prefix columns then the agg column, each at SourceTableIdx 1
-				// (the fresh inner scan's own single source). The agg column's type
-				// is the already-computed colType; prefix types come from the catalog.
-				coveredCols := make([]catalog.Column, 0, k+1)
-				iosSchema := make(Schema, 0, k+1)
-				remap := make(map[string]int, k+1)
-				for i := 0; i <= k; i++ {
-					name := idx.Columns[i]
-					colTypeForName := colType
-					if name != argCR.Name {
-						col, ok := cat.LookupColumn(tbl, name)
-						if !ok {
-							return nil, SchemaColumn{}, false, nil
-						}
-						colTypeForName = col.Type
-					}
-					coveredCols = append(coveredCols, catalog.Column{Name: name, Type: colTypeForName})
-					iosSchema = append(iosSchema, SchemaColumn{Name: name, Type: colTypeForName, SourceTableIdx: 1})
-					remap[name] = i
-				}
-				// isNotNullIOSAtK: the agg col's `IS NOT NULL` at its covered
-				// position k — NOT the Slice 3b Index-0 isNotNullIOS (the prefix
-				// columns now occupy covered positions 0..k-1).
-				isNotNullIOSAtK := &IsNullExpr{pos: pos, Operand: &ColumnRef{
-					pos: pos, Index: k, Name: argCR.Name, Type: argCR.Type,
-					SourceTableIdx: 1,
-				}, Negated: true}
-				// Remap each prefix qual's ColumnRefs from the resolver-schema
-				// (table-column) positions to the covered-row positions 0..k-1.
-				// findCompositePrefixIndexForColumn's allEq + len(eqs)==k gates
-				// prove every ref is a prefix column, so remapColumnRefsToSchema's
-				// silent-Index-0 fallback (a name missing from the remap) is never
-				// hit.
-				remapped := make([]Expr, len(prefixQuals))
-				for i, q := range prefixQuals {
-					remapped[i] = remapColumnRefsToSchema(q, ctx.schema, remap)
-				}
-				// Conjunct order: prefix quals LEFT, `IS NOT NULL` RIGHT — the
-				// reverse of Slice 3b's single-col order (isNotNull LEFT), matching
-				// the oracle's `Index Cond: ((thousand = 33) AND (tenthous IS NOT
-				// NULL))` (aggregates.out:1052-1057).
-				var cond Expr
-				if k == 1 {
-					cond = andExpr(pos, remapped[0], isNotNullIOSAtK)
-				} else {
-					combined := remapped[0]
-					for _, q := range remapped[1:] {
-						combined = andExpr(pos, combined, q)
-					}
-					cond = andExpr(pos, combined, isNotNullIOSAtK)
-				}
-				ios := &IndexOnlyScan{
-					pos:      pos,
-					Table:    tbl,
-					Index:    idx,
-					Covered:  coveredCols,
-					Cond:     cond,
-					Backward: minmaxScanBackward(idx, k, isMax),
-					schema:   iosSchema,
-				}
-				// M0148-0001c2 arm (3): cost_index over the prefix equalities and
-				// the NullTest, all k+1 of them index quals; the path's tlist is the
-				// agg column alone (the Project above slices it), so that is the width.
-				selExpr := Expr(isNotNull)
-				for _, q := range prefixQuals {
-					selExpr = andExpr(pos, q, selExpr)
-				}
-				stampMinMaxIndexOnlyCost(ios, cat, ctx.settings.costParams(), tbl, idx,
-					clauseSelectivity(selExpr, &SeqScan{Table: tbl, schema: ctx.schema}), k+1, 0)
-				if pc, ok := ios.PlanCostInfo(); ok {
-					pc.PlanWidth = TupleWidth(Schema{{Name: argCR.Name, Type: colType}})
-					ios.setPlanCost(pc)
-				}
-				// The k+1-wide covered row must be sliced down to the agg column so
-				// the InitPlan emits exactly one column. The Project sits ABOVE the
-				// IOS and BELOW the Limit, mirroring the SeqScan fallback's
-				// invisible Project (walkPlanFiltered skips Project wrappers), so
-				// the rendered shape stays `Limit -> Index Only Scan` as upstream.
-				proj := &Project{pos: pos, Child: ios,
-					Targets: []Expr{&ColumnRef{pos: pos, Index: k, Name: argCR.Name,
-						Type: argCR.Type, SourceTableIdx: 1}},
-					schema: Schema{{Name: argCR.Name, Type: colType, SourceTableIdx: 1}}}
-				inner = &Limit{pos: pos, Child: proj, Limit: &IntegerConst{pos: pos, Value: 1}}
-			}
-		}
-
-		if inner == nil && !minmaxPresortedIndexExists(cat, tbl, argCR.Name, wherePred) {
-			// M0146-0005du: no index can order the column. PG's
-			// build_minmax_path only takes a PRESORTED path —
-			// get_cheapest_fractional_path_for_pathkeys over the final rel's
-			// pathlist, with no explicit Sort added (planagg.c:443-448) — and
-			// returns false without one, so preprocess_minmax_aggregates adds
-			// no MinMaxAgg path and the plain Aggregate stands. Declining here
-			// keeps the Aggregate; the Sort fallback below is reached only when
-			// such an index exists but the index-only probe declined (PG would
-			// take that index path — ledgered).
-			//
-			// M0148-0001c slice (d): unless a WHERE conjunct pins the agg
-			// column to a pseudo-constant (`f1 = 5`, or a correlated
-			// `t1.f1 = t0.f1` — an outer Var is a Param in the subquery).
-			// The equality puts the column in an EquivalenceClass with a
-			// constant, so its pathkey is redundant (pathkeys.c
-			// make_pathkey_from_sortinfo / EC_MUST_BE_REDUNDANT) and
-			// query_pathkeys come out empty: every path is "presorted", and
-			// the cheapest — the plain filtered seq scan — is taken with no
-			// Sort (aggregates.out:1308-1316, `Limit → Seq Scan on int4_tbl
-			// t1 / Filter: ((f1 IS NOT NULL) AND (f1 = t0.f1))`).
-			if !minmaxArgPinnedByEquality(wherePred, argCR) {
-				return nil, SchemaColumn{}, false, nil
-			}
-			alias := refname
-			if alias == tbl.Name {
-				alias = ""
-			}
-			seq := &SeqScan{pos: pos, Table: tbl, Alias: alias, schema: tableSchemaWithSource(tbl, 1)}
-			// The scan's restriction list: build_minmax_path's NullTest is
-			// lcons'd first; the EC equalities come back after every other
-			// qual (generate_base_implied_equalities), and order_qual_clauses
-			// keeps cost ties in that order.
-			conj := equivalenceClausesLast(append([]Expr{isNotNull}, splitConjuncts(wherePred, nil)...), nil)
-			pred := conj[0]
-			for _, c := range conj[1:] {
-				pred = andExpr(pos, pred, c)
-			}
-			filt := &Filter{pos: pos, Child: seq, Predicate: pred}
-			// M0148-0001c2 arm (3): the Filter carries the scan's quals, so
-			// it takes cost_seqscan's price — EXPLAIN prints the pair as one
-			// `Seq Scan` line.
-			stampMinMaxSeqScanCost(filt, cat, ctx.settings.costParams(), tbl, pred,
-				clauseSelectivity(andExpr(pos, isNotNull, wherePred), &SeqScan{Table: tbl, schema: ctx.schema}),
-				TupleWidth(Schema{{Name: argCR.Name, Type: colType}}))
-			proj := &Project{pos: pos, Child: filt,
-				Targets: []Expr{&ColumnRef{pos: pos, Index: argCR.Index, Name: argCR.Name,
-					Type: argCR.Type, SourceTableIdx: 1}},
-				schema: Schema{{Name: argCR.Name, Type: colType, SourceTableIdx: 1}}}
-			inner = &Limit{pos: pos, Child: proj, Limit: &IntegerConst{pos: pos, Value: 1}}
-		}
-		if inner == nil && correlated && len(members) == 0 {
-			// The aggregation, which reads the rows of one outer row, is often
-			// cheaper: rewriteMinMaxAggregates has them compared.
-			planned, ok := planPresortedMinMaxSubquery(s, ctx, cat, fc.Args[0], isMax)
-			if !ok {
-				return nil, SchemaColumn{}, false, nil
-			}
-			inner = planned
-		}
-		if inner == nil && !correlated && len(members) == 0 {
-			// M0148-0001c3a5 (a): build_minmax_path plans the subquery
-			// through query_planner — every index path the search knows,
-			// not only the rule arms above (whose IOS arm admits a WHERE
-			// over the agg column alone). `min(a) … WHERE b = 5` over
-			// (a, b) is then PG's `Index Only Scan … Index Cond: ((a IS
-			// NOT NULL) AND (b = 5))`. The Sort fallback below stays for
-			// a body the search declines.
-			planned, presorted, ok := planMinMaxSubqueryViaSearch(s, ctx, cat, fc.Args[0], isMax)
-			if ok && !presorted {
-				// No presorted path: build_minmax_path returns false and
-				// the plain Aggregate stands (planagg.c:443-448).
-				return nil, SchemaColumn{}, false, nil
-			}
-			if ok {
-				inner = planned
-			}
-		}
-		if inner == nil {
-			// SeqScan fallback: no qualifying index — neither the leading-column
-			// findBTreeIndexForColumn (which matches only when idx.Columns[0] is the
-			// agg column) nor the composite findCompositePrefixIndexForColumn
-			// matched — or a WHERE qual referencing a non-covered column. Build the
-			// full sorted plan.
-			seqSchema := tableSchemaWithSource(tbl, 1)
-			seq := &SeqScan{pos: pos, Table: tbl, schema: seqSchema}
-			f := &Filter{pos: pos, Child: seq, Predicate: andExpr(pos, wherePred, isNotNull)}
-			sortKey := &ColumnRef{pos: pos, Index: argCR.Index, Name: argCR.Name,
-				Type: argCR.Type, SourceTableIdx: 1}
-			// sortClause: min is ASC NULLS LAST, max is DESC NULLS FIRST
-			// (fetch_agg_sort_op `<` / `>`, nulls_first=false / true —
-			// planagg.c:163-179).
-			sort := &Sort{pos: pos, Child: f,
-				Keys: []SortKey{{Expr: sortKey, Desc: isMax, NullsFirst: isMax}}}
-			// PG's build_minmax_path subquery targetlist is JUST the min column
-			// (single-TLE tlist), so the InitPlan must emit exactly one column. The
-			// IOS path achieves that by decoding only the covered column; goopg's
-			// SeqScan always decodes the FULL table row (cols = table.Columns), so a
-			// Project slices it down to the target column. The Project sits ABOVE the
-			// Sort (whose key indexes the full row, untouched). It is invisible in
-			// EXPLAIN — walkPlanFiltered skips Project wrappers ("PG has no
-			// Projection plan node", operators_explain.go) — so the rendered shape
-			// stays `Limit -> Sort -> SeqScan` exactly as upstream produces.
-			proj := &Project{pos: pos, Child: sort,
-				Targets: []Expr{&ColumnRef{pos: pos, Index: argCR.Index, Name: argCR.Name,
-					Type: argCR.Type, SourceTableIdx: 1}},
-				schema: Schema{{Name: argCR.Name, Type: colType, SourceTableIdx: 1}}}
-			inner = &Limit{pos: pos, Child: proj, Limit: &IntegerConst{pos: pos, Value: 1}}
-		}
 	} else {
 		// Constant-arg branch (S6 Slice 3d): max(100) has no column to index.
 		// build_minmax_path builds `SELECT 100 … WHERE 100 IS NOT NULL LIMIT 1`;
@@ -14997,7 +14760,7 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 		// Filter. Fail-closed: only when there is no WHERE (a WHERE with a const
 		// arg would need a Filter above the scan — out of scope, stays on the
 		// Aggregate path) and the constant has a resolvable type.
-		if wherePred != nil {
+		if wherePred != nil || !plain {
 			return nil, SchemaColumn{}, false, nil
 		}
 		ct, ok := ExprResultType(argExpr)
@@ -15026,14 +14789,6 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 	return init, SchemaColumn{Name: label, Type: colType}, true, nil
 }
 
-// minmaxScanBackward is the scan direction build_minmax_path's ordered index
-// path takes for the agg column at index key position k: min wants ASC, max
-// DESC (fetch_agg_sort_op), and build_index_pathkeys reads a DESC key column
-// backward for ASC (indxpath.c ForwardScanDirection vs BackwardScanDirection
-// per the index's indoption). The IndexOnlyScan reads its index in natural
-// order and Backward reverses it, so a DESC column flips the flag: `max(x)`
-// over `(x desc)` is a FORWARD scan. (Before M0148-0001c (c2) the flag was
-// isMax alone, and `max(x)` over a DESC index returned the minimum.)
 // planPresortedMinMaxSubquery is the cheapest presorted plan of the search, which
 // build_minmax_path takes also where a sort is cheaper; add_path compares it with
 // the aggregation.
@@ -15042,7 +14797,10 @@ func planPresortedMinMaxSubquery(s *parser.SelectStmt, ctx *resolveContext, cat 
 	if ok && !presorted && ctx.settings.EnableSort {
 		unsorted := *ctx
 		unsorted.settings.EnableSort = false
+		scope := rtableScopeFrom(ctx)
+		before := scope.nextRTID()
 		planned, presorted, ok = planMinMaxSubqueryViaSearch(s, &unsorted, cat, arg, isMax)
+		dropRTEs(cat, scope.nextRTID()-before) // that of the first try
 	}
 	return planned, ok && presorted
 }
@@ -15116,137 +14874,6 @@ func minmaxScanBackward(idx *catalog.Index, k int, isMax bool) bool {
 	return isMax != desc
 }
 
-// buildMinMaxAppendRelMerge builds slice (c2)'s presorted appendrel path for
-// one min/max aggregate over an inheritance parent: generate_orderedappend_paths
-// (allpaths.c) over the members' ordered index paths, merged by a Merge Append
-// on the agg column — ASC NULLS LAST for min, DESC NULLS FIRST for max
-// (planagg.c:163-179's sortop). Members are the parent itself (its own rows,
-// the appendrel's first child) then every descendant in
-// AllInheritors order, the order the inheritance scan fans
-// out in (expand_inherited_rtentry's find_all_inheritors order).
-//
-// Each member is an Index Only Scan over a btree index led by the agg column,
-// read in the direction minmaxScanBackward picks, with the `col IS NOT NULL`
-// NullTest as its Index Cond — except a partial index whose predicate is that
-// very NullTest: check_index_predicates drops a restriction the predicate
-// implies from indrestrictinfo, so the scan prints no Index Cond (the
-// regress `minmaxtest3i ... where f1 is not null` child). A member with no
-// such index declines the whole rewrite: PG would merge a Sort over its
-// cheapest path there instead, which goopg does not build here (ledgered).
-//
-// Naming: every member scan carries the parent's refname as its alias and a
-// fresh RTID, and the chain's top link carries the parent RTE's RTID
-// (allocated FIRST) — so set_rtable_names hands the parent the bare name and
-// the members `_1`…`_N`, continuing across InitPlans (aggregates.out:1225-1246).
-func buildMinMaxAppendRelMerge(cat catalog.Catalog, ctx *resolveContext, parent *catalog.Table, members []*catalog.Table, refname string, argCR *ColumnRef, colType catalog.Type, isMax bool, pos int) (Node, bool) {
-	scope := rtableScopeFrom(ctx)
-	parentRTID := scope.Alloc()
-	mergeKey := SortKey{Expr: &ColumnRef{pos: pos, Index: 0, Name: argCR.Name, Type: colType, SourceTableIdx: 1},
-		Desc: isMax, NullsFirst: isMax}
-	all := append([]*catalog.Table{parent}, members...)
-	// M0148-0001c1: root->total_table_pages over the subquery's relations —
-	// every appendrel member (cost_index's index_pages_fetched input).
-	totalPages := 0.0
-	for _, m := range all {
-		totalPages += float64(baseRelPages(m, minmaxRelTuples(cat, m)))
-	}
-	cp := ctx.settings.costParams()
-	var sumStartup, sumTotal, sumRows float64
-	var chain Node
-	for _, m := range all {
-		col, ok := cat.LookupColumn(m, argCR.Name)
-		if !ok {
-			return nil, false
-		}
-		idx, predNotNull := minmaxMemberIndex(cat, m, argCR.Name)
-		if idx == nil {
-			return nil, false
-		}
-		var cond Expr
-		if !predNotNull {
-			cond = &IsNullExpr{pos: pos, Operand: &ColumnRef{pos: pos, Index: 0, Name: argCR.Name,
-				Type: colType, SourceTableIdx: 1}, Negated: true}
-		}
-		ios := &IndexOnlyScan{
-			pos:      pos,
-			Table:    m,
-			Alias:    refname,
-			Index:    idx,
-			Covered:  []catalog.Column{*col},
-			Cond:     cond,
-			Backward: minmaxScanBackward(idx, 0, isMax),
-			RTID:     scope.Alloc(),
-			schema:   Schema{{Name: argCR.Name, Type: colType, SourceTableIdx: 1}},
-		}
-		// The member's restriction is the translated NullTest; a partial
-		// index whose predicate is that NullTest carries it as its
-		// predicate, not an index qual (genericcostestimate's
-		// add_predicate_to_index_quals keeps it in the selectivity).
-		nq := 1
-		if predNotNull {
-			nq = 0
-		}
-		probe := &SeqScan{Table: m, schema: tableSchemaWithSource(m, 1)}
-		notNull := &IsNullExpr{pos: pos, Operand: &ColumnRef{pos: pos, Index: columnIndexOf(m, argCR.Name),
-			Name: argCR.Name, Type: colType, SourceTableIdx: 1}, Negated: true}
-		stampMinMaxIndexOnlyCost(ios, cat, cp, m, idx, clauseSelectivity(notNull, probe), nq, totalPages)
-		pc, _ := ios.PlanCostInfo()
-		sumStartup += pc.StartupCost
-		sumTotal += pc.TotalCost
-		sumRows += pc.PlanRows
-		if chain == nil {
-			chain = ios
-			continue
-		}
-		chain = &SetOp{pos: pos, Left: chain, Right: ios, Op: parser.SetOpUnion, All: true,
-			MergeKeys: []SortKey{mergeKey}}
-	}
-	top, ok := chain.(*SetOp)
-	if !ok {
-		return nil, false
-	}
-	top.RTID = parentRTID
-	top.AppendRelName = refname
-	// create_merge_append_path over the members' presorted paths: no Sort
-	// is added, so the inputs' costs are summed as they stand
-	// (cost_merge_append, costsize.c).
-	mc := mergeAppendCost(cp, len(all), sumRows, sumStartup, sumTotal)
-	top.setPlanCost(PlanCost{StartupCost: mc.Startup, TotalCost: mc.Total, PlanRows: sumRows,
-		PlanWidth: TupleWidth(top.Output())})
-	return top, true
-}
-
-// minmaxArgPinnedByEquality reports whether a top-level conjunct of where
-// equates the agg column with a pseudo-constant — a plain constant or bind
-// parameter (isPlainConstantBound), or an outer-level column, which the
-// subquery sees as a Param. Such an equality makes the column's pathkey
-// redundant (M0148-0001c slice (d)), so build_minmax_path needs no ordered
-// path at all.
-func minmaxArgPinnedByEquality(where Expr, arg *ColumnRef) bool {
-	if where == nil || arg == nil {
-		return false
-	}
-	for _, c := range splitConjuncts(where, nil) {
-		b, ok := c.(*BinaryOp)
-		if !ok || b.Op != parser.OpEq {
-			continue
-		}
-		for _, side := range [][2]Expr{{b.Left, b.Right}, {b.Right, b.Left}} {
-			cr, ok := side[0].(*ColumnRef)
-			if !ok || cr.Name != arg.Name || cr.Index != arg.Index {
-				continue
-			}
-			if isPlainConstantBound(side[1]) {
-				return true
-			}
-			if _, outer := side[1].(*OuterColumnRef); outer {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // stampMinMaxSeqScanCost prices a min/max InitPlan's sequential scan with
 // cost_seqscan (M0148-0001c2 arm (3)): every page at seq_page_cost, every
 // tuple at cpu_tuple_cost plus its restriction's per-tuple operator cost
@@ -15297,48 +14924,6 @@ func columnIndexOf(tbl *catalog.Table, col string) int {
 	return 0
 }
 
-// stampMinMaxIndexOnlyCost prices one build_minmax_path index-only scan with
-// goopg's cost_index port (costIndexScan, index-only arm) and records it on
-// the node (M0148-0001c1). sel is the relation's restriction selectivity —
-// the `col IS NOT NULL` NullTest and any pushed WHERE — every clause of
-// which is an index qual (nIndexQuals of them; no qpquals remain). The
-// node's rows are the restricted relation's (clamp_row_est), the input
-// build_minmax_path's path_fraction = 1 / final_rel->rows divides, which the
-// Limit above derives (adjust_limit_rows_costs). totalPages 0 means the
-// relation alone (root->total_table_pages of a one-relation subquery).
-func stampMinMaxIndexOnlyCost(ios *IndexOnlyScan, cat catalog.Catalog, cp costParams, tbl *catalog.Table, idx *catalog.Index, sel float64, nIndexQuals int, totalPages float64) {
-	relTuples := minmaxRelTuples(cat, tbl)
-	relPages := baseRelPages(tbl, relTuples)
-	if totalPages <= 0 {
-		totalPages = float64(relPages)
-	}
-	if !(sel > 0) || sel > 1 {
-		sel = 1
-	}
-	indexPages, indexTuples, treeHeight := estimateIndexGeometry(cat, idx, tbl, relTuples)
-	in := indexScanInputs{
-		relPages:        relPages,
-		relTuples:       relTuples,
-		indexPages:      indexPages,
-		indexTuples:     indexTuples,
-		treeHeight:      treeHeight,
-		selectivity:     sel,
-		correlation:     indexCorrelationFor(idx, leadingKeyStats(idx, tbl)),
-		totalTablePages: totalPages,
-		loopCount:       1,
-		indexOnly:       true,
-		allVisFrac:      relAllVisibleFraction(cat, tbl, relPages),
-		numIndexQuals:   float64(nIndexQuals),
-	}
-	c := costIndexScan(cp, in)
-	rows := math.RoundToEven(relTuples * sel)
-	if rows < 1 {
-		rows = 1
-	}
-	ios.setPlanCost(PlanCost{StartupCost: c.Startup, TotalCost: c.Total, PlanRows: rows,
-		PlanWidth: TupleWidth(ios.Output())})
-}
-
 // chargeMinMaxResult is create_minmaxagg_path's cost (pathnode.c): the
 // Result's startup is the sum of its InitPlans' path costs (each
 // build_minmax_path pathcost = the Limit's cost over the presorted path —
@@ -15356,36 +14941,6 @@ func chargeMinMaxResult(res *Result, inits []Expr) {
 	}
 	res.setInitPlanCharge(charge)
 	res.minmaxCharged = true
-}
-
-// minmaxMemberIndex finds an appendrel member's ordered index for
-// buildMinMaxAppendRelMerge: a btree index led by col that
-// findBTreeIndexForColumn accepts, else a single-column partial btree index
-// on col whose predicate is exactly `col IS NOT NULL` — the restriction
-// build_minmax_path adds, so predicate_implied_by proves it (equal clauses)
-// and predNotNull reports that the scan needs no Index Cond.
-func minmaxMemberIndex(cat catalog.Catalog, tbl *catalog.Table, col string) (idx *catalog.Index, predNotNull bool) {
-	if idx := findBTreeIndexForColumn(cat, tbl, col, nil, nil); idx != nil {
-		return idx, false
-	}
-	for _, ix := range plannerIndexes(cat, tbl) {
-		if strings.ToLower(ix.Method) != "btree" || !ix.HasPredicate ||
-			len(ix.Columns) != 1 || ix.Columns[0] != col {
-			continue
-		}
-		pred, err := ResolveIndexPredicateOf(cat, ix, tbl)
-		if err != nil {
-			continue
-		}
-		nt, ok := pred.(*IsNullExpr)
-		if !ok || !nt.Negated {
-			continue
-		}
-		if cr, ok := nt.Operand.(*ColumnRef); ok && cr.Name == col {
-			return ix, true
-		}
-	}
-	return nil, false
 }
 
 // intHas reports whether i appears in the sorted index list xs.
@@ -15646,144 +15201,6 @@ func substituteMinMaxFuncCallSubexpr(e parser.Expr, fc *parser.FuncCall, label s
 	}
 }
 
-// wherePredSafeForIOS reports whether the resolved WHERE qual can be pushed into
-// the IOS Cond. The IOS output row is 1-wide (Covered: [agg col] at Index 0) and
-// the executor resolves *ColumnRef by Index only, so a pushed qual must be a
-// pure expression over the agg column:
-//
-//   - every same-scope *ColumnRef must reference the agg column — same Index,
-//     same SourceTableIdx, same Name — so that after remapping to Index 0 it
-//     reads the covered column and nothing else (the IOS decodes ONLY the
-//     Covered columns; any other ref is out-of-range XX000 or silently reads the
-//     wrong column);
-//   - no *OuterColumnRef (correlation — hasOuter already rejects these before
-//     this check runs, but stay fail-closed);
-//   - no subquery construct (any slotInnerPlan / slotSubqRow child, e.g.
-//     *SubqueryExpr.Plan / *ExistsExpr.Plan / *InExpr.Plan /
-//     *ArraySubqueryExpr.Plan / *MultiAssignSubqRow.Plan). A subplan's inner
-//     refs live in a DIFFERENT coordinate space (its own schema), and a
-//     correlated subplan that references the agg query's own row — e.g. the
-//     subselect.sql `max(unique1) WHERE exists (select 1 ... where
-//     b.thousand = a.unique2)` — would be out-of-range on the 1-wide IOS row.
-//     walkExprTree does NOT descend into subqueries, so a walkExprTree-based
-//     check silently misses these;
-//   - no node type unknown to exprChildSlots (ok == false) — fail-closed, so an
-//     unenumerated 33rd Expr type cannot slip through.
-//
-// Built on exprChildSlots (exprwalk.go:109), the one enumerator that covers
-// every Expr child — including InExpr's Operand/List, which walkExprTree skips
-// (the silent-wrong-index class for `WHERE col IN (other_col)`).
-func wherePredSafeForIOS(wherePred Expr, argCR *ColumnRef) bool {
-	var check func(e Expr) bool
-	check = func(e Expr) bool {
-		// Leaf classification via type ASSERTION (not a switch) — the
-		// exprwalk-inventory census counts `case *T:` arms, and this dispatch is
-		// the surviving-two-arm pattern the converted walkers use.
-		if cr, ok := e.(*ColumnRef); ok {
-			return cr.Name == argCR.Name && cr.Index == argCR.Index &&
-				cr.SourceTableIdx == argCR.SourceTableIdx
-		}
-		if _, ok := e.(*OuterColumnRef); ok {
-			// M0146-0114: an enclosing level's value is a param of the
-			// min/max InitPlan, read from the scope stack or a PARAM_EXEC
-			// slot, never from the 1-wide index row.
-			return true
-		}
-		slots, ok := exprChildSlots(e)
-		if !ok {
-			return false
-		}
-		for _, s := range slots {
-			switch s.kind {
-			case slotSameScope:
-				if !check(*s.expr) {
-					return false
-				}
-			default: // slotInnerPlan / slotSubqRow — a subquery's own row
-				return false
-			}
-		}
-		return true
-	}
-	return check(wherePred)
-}
-
-// findBTreeIndexForColumn locates a B-tree index whose leading column
-// matches `col`. M0053-0001: composite indexes are accepted when their
-// FIRST key column matches; the resulting IndexScan probes only the
-// leading-column value. This is correct because B-tree key encoding is
-// a byte-wise concatenation of column encodings — any leaf key whose
-// leading-column bytes equal the probe value is a candidate. The
-// executor (`indexScanOp.lookupKey`) widens the upper bound with 0xFF
-// padding so the inclusive RangeScan range covers all suffix values.
-//
-// A single-column-only index is preferred when both shapes match the
-// column (cheaper probe — exact equality vs. prefix range) so the
-// search returns a single-column index first when one exists.
-//
-// queryClause is the resolved (planner.Expr) restriction clause the caller
-// has in hand for this scan, or nil when no literal clause is available
-// (e.g. the min/max IOS rewrite, the range-scan and conjunct-absorption
-// callers below). For a partial index (`idx.HasPredicate`), the index is
-// only accepted when `provePartialIndexPredicate` proves queryClause implies
-// the index's predicate — the M0134-0017b narrow `operator_predicate_proof`
-// specialization (both clauses are `Var op Const` over the same column, same
-// operator, equal constant). A nil queryClause can never prove anything, so
-// callers that pass nil keep today's blanket decline exactly as before.
-//
-// quals is the resolved restriction the scan will apply (nil when none is
-// known). It only widens which composite index is complete for the probe:
-// see the NULL-key rule below.
-// minmaxPresortedIndexExists reports whether some index yields a path
-// presorted on col — what build_minmax_path's
-// get_cheapest_fractional_path_for_pathkeys needs (planagg.c:443) for
-// `ORDER BY col LIMIT 1` under the statement's WHERE. A non-partial btree
-// index does when col is at position k and every column before it is bound
-// by an equality conjunct `column = constant` (PG's pathkeys drop the
-// equality-bound EC members, so the index order is col's order). Other
-// conjuncts may sit beside the equalities; they only filter.
-func minmaxPresortedIndexExists(cat catalog.Catalog, tbl *catalog.Table, col string, where Expr) bool {
-	if cat == nil || tbl == nil {
-		return false
-	}
-	bound := map[string]bool{}
-	var walk func(e Expr)
-	walk = func(e Expr) {
-		b, ok := e.(*BinaryOp)
-		if !ok {
-			return
-		}
-		if b.Op == parser.OpAnd {
-			walk(b.Left)
-			walk(b.Right)
-			return
-		}
-		if b.Op != parser.OpEq {
-			return
-		}
-		if c, isCol := b.Left.(*ColumnRef); isCol && isConstantExpr(b.Right) {
-			bound[c.Name] = true
-		} else if c, isCol := b.Right.(*ColumnRef); isCol && isConstantExpr(b.Left) {
-			bound[c.Name] = true
-		}
-	}
-	walk(where)
-	for _, idx := range plannerIndexes(cat, tbl) {
-		if strings.ToLower(idx.Method) != "btree" || idx.HasPredicate {
-			continue
-		}
-		for _, ic := range idx.Columns {
-			if ic == col {
-				return true
-			}
-			if !bound[ic] {
-				break
-			}
-		}
-	}
-	return false
-}
-
 func findBTreeIndexForColumn(cat catalog.Catalog, tbl *catalog.Table, col string, queryClause, quals Expr) *catalog.Index {
 	var composite *catalog.Index
 	for _, idx := range plannerIndexes(cat, tbl) {
@@ -15888,63 +15305,6 @@ func collectEqualityConjuncts(e Expr) (map[string]Expr, bool) {
 		return true
 	}
 	return eqs, walk(e)
-}
-
-// findCompositePrefixIndexForColumn accepts a btree index whose FIRST k columns
-// are each equality-bound by the WHERE qual and whose NEXT column is the agg
-// column — `min(tenthous) WHERE thousand = 33` over tenk1_thous_tenthous. This
-// is build_minmax_path's non-leading agg column case: the prefix equality makes
-// the leading pathkey EC_MUST_BE_REDUNDANT (pathkeys.c:158-178,
-// pathnodes.h:1473), so the index's sort order begins at the agg column. The
-// agg column must be the LAST column (k+1 == len(idx.Columns)); trailing-column
-// indexes are out of scope and fall back to the SeqScan, safe. Mirrors
-// findBTreeIndexForColumn's declensions: non-btree and partial (unproven
-// predicate) indexes are skipped. Returns the index, the prefix quals in
-// index-column order, the prefix length k, and ok.
-func findCompositePrefixIndexForColumn(cat catalog.Catalog, tbl *catalog.Table, aggCol string, wherePred Expr) (*catalog.Index, []Expr, int, bool) {
-	if wherePred == nil {
-		return nil, nil, 0, false
-	}
-	eqs, allEq := collectEqualityConjuncts(wherePred)
-	// allEq=false: a non-equality conjunct references a column the IOS does not
-	// decode. len(eqs)!=k (checked per-index below): an equality on a column
-	// OUTSIDE the bound prefix would be silently dropped from the Cond. Both
-	// decline to the SeqScan fallback (safe).
-	if !allEq {
-		return nil, nil, 0, false
-	}
-	for _, idx := range plannerIndexes(cat, tbl) {
-		if strings.ToLower(idx.Method) != "btree" {
-			continue
-		}
-		if idx.HasPredicate {
-			continue
-		}
-		k := 0
-		for k < len(idx.Columns) && eqs[idx.Columns[k]] != nil {
-			k++
-		}
-		if k < 1 || k >= len(idx.Columns) || idx.Columns[k] != aggCol {
-			continue
-		}
-		// The agg column must be the LAST index column (k+1 == len); a
-		// trailing-column index would decode a column the plan never reads.
-		if k+1 != len(idx.Columns) {
-			continue
-		}
-		// Every conjunct must be a prefix-col = const equality: len(eqs) > k
-		// means an equality on a column outside the bound prefix (a non-index
-		// column or the agg column) whose rows the Cond would not filter.
-		if len(eqs) != k {
-			continue
-		}
-		prefixQuals := make([]Expr, 0, k)
-		for j := 0; j < k; j++ {
-			prefixQuals = append(prefixQuals, eqs[idx.Columns[j]])
-		}
-		return idx, prefixQuals, k, true
-	}
-	return nil, nil, 0, false
 }
 
 // collectAndConjuncts walks an AND chain and returns the leaf conjuncts.
@@ -17814,6 +17174,9 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	ps.KeepAppendRelsWhole = true
 	// A leading WITH (M0146-0085): its CTEs are visible to the USING source,
 	// ON and WHEN clauses; data-modifying ones run first, as for DELETE.
+	if s.With != nil && s.With.Recursive {
+		return nil, &PlanError{Pos: -1, Code: "0A000", Message: "WITH RECURSIVE is not supported for MERGE statement"}
+	}
 	restore, dmlPlans, err := preplanWithClause(s.With, s, cat, ps, scope)
 	if err != nil {
 		return nil, err
@@ -20691,7 +20054,7 @@ func checkAnyAllArrayOperand(x *parser.InExpr, list []Expr) error {
 	if _, resolvable := ExprResultType(list[0]); !resolvable {
 		return nil
 	}
-	if exprIsArrayTyped(list[0]) {
+	if exprIsArrayTyped(list[0]) || unnestedArrayType(list[0]) != typeNameWithArray(exprType(list[0])) {
 		return nil
 	}
 	return &PlanError{Pos: x.Pos(), Code: "42809", Message: "op ANY/ALL (array) requires array on right side"}
@@ -20907,14 +20270,65 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 	}
 	ps := parent.settings
 	ps.existsSublinkBody = true
+	draft := false
+	if st := planStateOf(parent.cat); st != nil && st.draft == nil && slices.Contains(parent.draftExists, x) {
+		st.draft = &draft
+		defer func() { st.draft = nil }()
+	}
 	inner, err := planSelectWithParent(sub, parent.cat, parent, ps, rtableScopeFrom(parent))
 	if err != nil {
 		return nil, err
 	}
 	// Subquery: retain the unplanned body alongside the plan built from it
 	// (M0142-0008a-3i-route-a step 1) — see ExistsExpr.Subquery.
-	return &ExistsExpr{pos: x.Pos(), Negated: x.Negated, Plan: inner,
-		Subquery: sub, IsNonCorrelated: !planHasOuterRef(inner)}, nil
+	ex := &ExistsExpr{pos: x.Pos(), Negated: x.Negated, Plan: inner,
+		Subquery: sub, IsNonCorrelated: !planHasOuterRef(inner), draft: draft}
+	// What may become a join waits for planDraftsAgain.
+	if st := planStateOf(parent.cat); st != nil && st.draft == nil && !ex.IsNonCorrelated && !slices.Contains(parent.draftExists, x) {
+		ex.hashed = planHashedExists(sub, x.Negated, parent)
+	}
+	return ex, nil
+}
+
+// existsConjuncts are the conditions of a WHERE clause that existsPullupConjunct knows.
+func existsConjuncts(where parser.Expr) (list []*parser.ExistsExpr) {
+	for _, c := range splitParserAnd(where) {
+		if u, ok := c.(*parser.UnaryOp); ok && u.Op == parser.OpNot {
+			c = u.Operand
+		}
+		if ex, ok := c.(*parser.ExistsExpr); ok {
+			list = append(list, ex)
+		}
+	}
+	return list
+}
+
+// planDraftsAgain replaces the drafts (FdwEnv.Draft) of the sublinks that were not
+// pulled up.
+func (ctx *resolveContext) planDraftsAgain(pred Expr) error {
+	if pred == nil {
+		return nil
+	}
+	for _, c := range splitAnd(pred) {
+		ex, _, ok := existsPullupConjunct(c)
+		if !ok || ctx.jtPullup != nil && ctx.jtPullup.pulled[c] {
+			continue
+		}
+		if ex.hashed == nil && !ex.IsNonCorrelated {
+			ex.hashed = planHashedExists(ex.Subquery, ex.Negated, ctx)
+		}
+		if !ex.draft {
+			continue
+		}
+		ps := ctx.settings
+		ps.existsSublinkBody = true
+		inner, err := planSelectWithParent(ex.Subquery, ctx.cat, ctx, ps, rtableScopeFrom(ctx))
+		if err != nil {
+			return err
+		}
+		ex.Plan, ex.IsNonCorrelated, ex.draft = inner, !planHasOuterRef(inner), false
+	}
+	return nil
 }
 
 // planHasOuterRef reports whether any expression anywhere in the

@@ -471,6 +471,17 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		return
 	}
 
+	indent, afterResult := reg.appendResult(n, indent, rows, opts, nil, func(at, detail int) {
+		emitCTESections(rows, at, detail, reg, func(body optimizer.Node, bodyIndent int) {
+			walkPlanFiltered(body, bodyIndent, rows, opts, nil, nil, reg)
+		})
+		reg.claimLevelInitPlans(n, attachedFilterNode)
+		emitSubPlanSubtrees(rows, strings.Repeat(" ", detail*2), opts, reg, nil, func(sub optimizer.Node, subIndent int) {
+			walkPlanFiltered(sub, subIndent, rows, opts, nil, nil, reg)
+		})
+	})
+	defer afterResult()
+
 	// PG-faithful cumulative indent (postgres/src/backend/commands/explain.c
 	// ExplainNode, ~1616-1635): `indent` here is `es->indent` as seen on
 	// entry. A node at nonzero incoming indent prints "->  " at `indent*2`
@@ -577,6 +588,7 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 	// (SS_attach_initplans), queued here before any node below references
 	// them.
 	reg.claimLevelInitPlans(n, attachedFilterNode)
+	reg.takePassed(n)
 
 	// Sublinks referenced by this node's detail lines print their
 	// inner plan as an indented `SubPlan N` subtree, as upstream's
@@ -1752,21 +1764,8 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 					}
 				}
 			}
-			for _, sc := range n.SrfCols {
-				if sc.ColIdx != j {
-					continue
-				}
-				if sc.Wrapped || sc.Start == nil || sc.Stop == nil {
-					return nil, false
-				}
-				args := []optimizer.Expr{sc.Start, sc.Stop}
-				if sc.Step != nil {
-					args = append(args, sc.Step)
-				}
-				if sc.Zone != nil {
-					args = append(args, sc.Zone)
-				}
-				return &optimizer.FuncCall{Name: "generate_series", Args: args}, true
+			if columns, _ := n.SetCalls(); columns[j] != nil {
+				return columns[j], true
 			}
 			if j < 0 || j >= len(n.OtherExprs) {
 				return nil, false
@@ -2148,10 +2147,17 @@ func aggGroupKeyText(p *optimizer.Aggregate, gi int, reg *subPlanReg, qualify bo
 		keyExpr = ch
 	}
 	s := collatedText(keyExpr, reg, qualify)
-	if keyChildPassesThrough(p.Child) {
-		if !printsAsVar(keyExpr) {
-			s = forceParen(s)
+	if text, ok := reg.unnamedKeyText(p.GroupExprs[gi], p.Child, s, qualify); ok {
+		// A constant of the subquery is also one in the lists above it.
+		e, _ := optimizer.EntryOfExpr(p.GroupExprs[gi], p.Child)
+		e.Nullable = false
+		if constant := reg.entryText(e, theHash, qualify); !strings.HasPrefix(constant, "(") {
+			return constant
 		}
+		return text
+	}
+	if keyChildPassesThrough(p.Child) && !reg.hasResult(p.Child) {
+		s = reg.keyParen(keyExpr, s)
 	}
 	return s
 }
@@ -2646,9 +2652,7 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 		// Placed BEFORE the DESC/NULLS suffix: PG prints
 		// `Sort Key: ((g % 10000)) DESC`, keeping the decoration
 		// outside the added pair.
-		if !printsAsVar(keyExpr) {
-			s = forceParen(s)
-		}
+		s = reg.keyParen(keyExpr, s)
 		bare = append(bare, s)
 		s += collation
 		if using != nil {
@@ -3055,7 +3059,10 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 	// so the pair still agrees position-by-position by construction.
 	case *optimizer.Sort:
 		if len(p.Keys) > 0 {
+			queued := reg.queued()
 			full, _ := sortKeyParts(p.Child, p.Keys, reg, qualify)
+			reg.nameSortMembers(p, p.Keys, full, nil, qualify)
+			reg.passOn(queued, p.Child)
 			*rows = append(*rows, Row{NewStringDatum(indent + "Sort Key: " + strings.Join(full, ", "))})
 		}
 	case *optimizer.SubqueryScan:
@@ -3085,7 +3092,10 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// the same deparse_expression call as show_sort_group_keys), minus
 		// the sort-order options.
 		if p.Name != "" {
-			*rows = append(*rows, Row{NewStringDatum(indent + "Window: " + windowDefText(p, reg, qualify))})
+			queued := reg.queued()
+			text := windowDefText(p, reg, qualify)
+			reg.passOn(queued, p.Child)
+			*rows = append(*rows, Row{NewStringDatum(indent + "Window: " + text)})
 		}
 		// M0146-0005dn: show_upper_qual(runConditionOrig, "Run Condition").
 		if p.RunCondition != nil {
@@ -3111,21 +3121,22 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// keys too, but explain.c prints no key line for a SetOp node
 		// (M0146-0005bg: TPC-DS Q38/Q87).
 		if len(p.MergeKeys) > 0 && p.Op != parser.SetOpIntersect && p.Op != parser.SetOpExcept {
-			if branches := setOpAppendBranches(p, nil); len(branches) > 0 {
+			full, ok := appendRelMergeKeyParts(p, reg, qualify)
+			if branches := setOpAppendBranches(p, nil); !ok && len(branches) > 0 {
 				keyNode, keys := branches[0], p.MergeKeys
 				if s, ok := keyNode.(*optimizer.Sort); ok && len(s.Keys) == len(keys) {
 					keyNode, keys = s.Child, s.Keys
 				}
-				full, ok := appendRelMergeKeyParts(p, reg, qualify)
-				if !ok {
-					// An expression over the rows of a table's members is one over the
-					// table.
-					if reg != nil {
-						reg.rowMerge = !p.IsUnionAllAppendRel() && !optimizer.GroupsMembers(p)
-						defer func() { reg.rowMerge = false }()
-					}
-					full, _ = sortKeyParts(keyNode, keys, reg, qualify)
+				// An expression over the rows of a table's members is one over the
+				// table.
+				if reg != nil {
+					reg.rowMerge = !p.IsUnionAllAppendRel() && !optimizer.GroupsMembers(p)
+					defer func() { reg.rowMerge = false }()
 				}
+				full, _ = sortKeyParts(keyNode, keys, reg, qualify)
+				ok = true
+			}
+			if ok { // or all the members were removed
 				*rows = append(*rows, Row{NewStringDatum(indent + "Sort Key: " + strings.Join(full, ", "))})
 			}
 		}
@@ -3148,8 +3159,19 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		if len(keys) > 0 {
 			parts := make([]string, 0, len(keys))
 			seen := make(map[string]bool, len(keys))
+			input := optimizer.PrintedNode(p.Child)
+			_, windowed := input.(*optimizer.WindowAgg)
 			for _, k := range keys {
 				keyExpr := k.Expr
+				if reg.names() != nil && (windowed || foreignGroupingBelow(input) != nil) {
+					if e, ok := optimizer.EntryOfExpr(k.Expr, p.Child); ok {
+						if str := reg.entryText(e, input, qualify); !seen[str] {
+							seen[str] = true
+							parts = append(parts, str)
+						}
+						continue
+					}
+				}
 				// M0146-0042: a UNION's dedupe groups on the Append's
 				// output, whose target entries are Vars of its first
 				// branch. show_agg_keys deparses that Var, and get_variable
@@ -3173,7 +3195,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 				}
 				str := collatedText(keyExpr, reg, qualify)
 				if _, isCol := keyExpr.(*optimizer.ColumnRef); crossedSetOp && !isCol {
-					str = "(" + str + ")"
+					str = reg.keyParen(keyExpr, str)
 				} else if isCol && childAggregateThroughFilters(p.Child) != nil || isCol && childProjectThroughFilters(p.Child) != nil {
 					// The input computes it. A Sort on it has one more pair of parentheses.
 					_, bare := sortKeyParts(p.Child, []optimizer.SortKey{k}, reg, qualify)
@@ -3222,7 +3244,10 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// createIncrementalSortPlan panics otherwise — so PG's
 		// `if (nPresortedKeys > 0)` guard (explain.c:2821) always fires here.
 		if len(p.Keys) > 0 {
+			queued := reg.queued()
 			full, bare := sortKeyParts(p.Child, p.Keys, reg, qualify)
+			reg.nameSortMembers(p, p.Keys, full, bare, qualify)
+			reg.passOn(queued, p.Child)
 			*rows = append(*rows, Row{NewStringDatum(indent + "Sort Key: " + strings.Join(full, ", "))})
 			*rows = append(*rows, Row{NewStringDatum(indent + "Presorted Key: " + strings.Join(bare[:p.PresortedCount], ", "))})
 		}
@@ -3696,7 +3721,9 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 				// `supp_nation` → `n1.n_name`); a miss keeps today's
 				// text. aggGroupKeyText also renders a Finalize key
 				// through its Partial (M0146-0042).
+				queued := reg.queued()
 				parts = append(parts, aggGroupKeyText(p, gi, reg, qualify))
+				reg.passOn(queued, p.Child)
 			}
 			*rows = append(*rows, Row{NewStringDatum(indent + "Group Key: " + strings.Join(parts, ", "))})
 		}
@@ -3904,6 +3931,18 @@ func formatJoinKeyCond(p *optimizer.Join, reg *subPlanReg, qualify bool) string 
 			return out
 		}
 		l, r = bareKey(k.Left, l), bareKey(k.Right, r)
+		if p.Left != nil {
+			if text, ok := reg.unnamedKeyText(k.Left, p.Left, l, qualify); ok {
+				l = text
+			}
+			if c, ok := k.Right.(*optimizer.ColumnRef); ok && c.Index >= len(p.Left.Output()) {
+				key := *c
+				key.Index -= len(p.Left.Output())
+				if text, ok := reg.unnamedKeyText(&key, p.Right, r, qualify); ok {
+					r = text
+				}
+			}
+		}
 		// M0146-0005h: a key read from a set-operation input deparses
 		// through the set operation's first branch, as PG's does.
 		if qualify && p.Left != nil {
@@ -4005,6 +4044,7 @@ func formatJoinFilter(p *optimizer.Join, reg *subPlanReg, qualify bool) string {
 	if isLiteralOneTimeFilterConst(residual) {
 		return formatExprQual(residual, reg, qualify)
 	}
+	defer reg.nameComputed(residual, p.Left, p.Right, qualify)()
 	return qualText(residual, reg, qualify)
 }
 
@@ -4831,6 +4871,20 @@ func forceParen(s string) string {
 	return "(" + s + ")"
 }
 
+// keyParen puts parentheses around text, a key of the input of a node, if the
+// input computes it. The row of a relation brings its own.
+func (reg *subPlanReg) keyParen(key optimizer.Expr, text string) string {
+	if printsAsVar(key) {
+		return text
+	}
+	if x, ok := key.(*optimizer.RowExpr); ok {
+		if _, whole := reg.wholeRowText(x); whole {
+			return text
+		}
+	}
+	return forceParen(text)
+}
+
 // isPlaceHolder reports whether e is one; its text comes with parentheses.
 func isPlaceHolder(e optimizer.Expr) bool {
 	c, ok := e.(*optimizer.CaseExpr)
@@ -4916,6 +4970,10 @@ type subPlanReg struct {
 	targets map[optimizer.Node][]optimizer.OutputEntry
 	// rowNames are the texts of references to whole rows.
 	rowNames map[*optimizer.RowExpr]string
+	// resultShown has the Appends whose Result is printed.
+	resultShown map[optimizer.Node]bool
+	// partitionedRows is optimizer.PartitionedRows of the root.
+	partitionedRows map[int32]uint32
 	// passed are sublinks in the Output line of a node that only passes them on
 	// from the node below that computes them (lockRowsOutput).
 	passed []subPlanEntry
@@ -5104,7 +5162,8 @@ func sublinkParams(e optimizer.Expr) ([]int, []optimizer.Expr) {
 }
 
 // forwardedParamNames names the slots a sublink fills from parameters of the
-// sublink around it: a column of a query level further out. reg is still that of
+// sublink around it: a column of a query level further out, or from an aggregate
+// of HAVING. reg is still that of
 // the plan that evaluates e.
 func forwardedParamNames(e optimizer.Expr, reg *subPlanReg) map[int]string {
 	var out map[int]string
@@ -5112,11 +5171,17 @@ func forwardedParamNames(e optimizer.Expr, reg *subPlanReg) map[int]string {
 	defer restore()
 	parParam, args := sublinkParams(e)
 	for i, a := range args {
-		p, ok := a.(*optimizer.ExecParamRef)
-		if !ok || i >= len(parParam) {
+		if i >= len(parParam) {
 			continue
 		}
-		if name := formatExecParamRef(p, reg); !strings.HasPrefix(name, "$") {
+		name := "$"
+		switch a := a.(type) {
+		case *optimizer.ExecParamRef:
+			name = formatExecParamRef(a, reg)
+		case *optimizer.FuncCall: // an aggregate, by expandAggOutputRefsInFilter
+			name = formatExprQual(a, reg, true)
+		}
+		if !strings.HasPrefix(name, "$") {
 			if out == nil {
 				out = map[int]string{}
 			}
@@ -5316,7 +5381,36 @@ func formatExecParamRef(x *optimizer.ExecParamRef, reg *subPlanReg) string {
 	if qualified := resolveExecParamSourceInOwner(reg.rel, owner, source); qualified != "" {
 		return qualified
 	}
+	for _, at := range []optimizer.Node{owner, reg.sublinkHost()} {
+		switch x := at.(type) {
+		case *optimizer.Filter:
+			at = x.Child
+		case *optimizer.ProjectSet:
+			at = x.Child
+		}
+		for ; at != nil; at = passedRow(at) {
+			if !namesRowColumn(at, source) {
+				continue
+			}
+			// An aggregate of the query around the sublink.
+			if e, ok := optimizer.EntryOf(at, source.Index); ok && e.Agg != nil {
+				text := reg.computedText(e, e.Home, true)
+				if e.Home != optimizer.PrintedNode(at) || e.Remote {
+					text = "(" + text + ")"
+				}
+				return text
+			}
+		}
+	}
 	return fallback
+}
+
+// passedRow is the input of a node that does not print, or nil.
+func passedRow(n optimizer.Node) optimizer.Node {
+	if p, ok := n.(*optimizer.Project); ok {
+		return p.Child
+	}
+	return nil
 }
 
 // withFilterRow renders fn with filterRow set to n (nil-receiver safe).
@@ -5699,6 +5793,49 @@ func (r *subPlanReg) assignHashed(e optimizer.Expr, plan optimizer.Node, hashed 
 	}
 	r.pending = append(r.pending, subPlanEntry{n: n, expr: e, plan: plan, paramOwner: owner, paramScope: r.current})
 	return n
+}
+
+// queued is the number of sublinks whose plans are to print.
+func (r *subPlanReg) queued() int {
+	if r == nil {
+		return 0
+	}
+	return len(r.pending)
+}
+
+// passOn leaves the SubPlans queued since from to the node below that computes
+// them: a key of a node with the input child only names them.
+func (r *subPlanReg) passOn(from int, child optimizer.Node) {
+	if r == nil || from == len(r.pending) {
+		return
+	}
+	added := slices.Clone(r.pending[from:])
+	r.pending = r.pending[:from]
+	for _, p := range added {
+		if optimizer.SublinkIsInitPlan(p.expr) {
+			r.pending = append(r.pending, p)
+		} else {
+			p.paramOwner = child
+			r.passed = append(r.passed, p)
+		}
+	}
+}
+
+// takePassed queues what passOn left, if n computes it.
+func (r *subPlanReg) takePassed(n optimizer.Node) {
+	if r == nil || len(r.passed) == 0 {
+		return
+	}
+	switch n.(type) {
+	case *optimizer.Sort, *optimizer.IncrementalSort, *optimizer.Limit, *optimizer.LockRows, *optimizer.Materialize,
+		*optimizer.Gather, *optimizer.GatherMerge, *optimizer.Distinct, *optimizer.WindowAgg:
+		return
+	}
+	for _, p := range r.passed {
+		p.paramScope = n
+		r.pending = append(r.pending, p)
+	}
+	r.passed = nil
 }
 
 // takePending returns the sublinks assigned since the last call
@@ -6416,6 +6553,18 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		return formatInExprPG(x, reg, qualify)
 	case *optimizer.IsNullExpr:
 		// ruleutils.c get_rule_expr, T_NullTest.
+		if row, ok := x.Operand.(*optimizer.RowExpr); ok && reg != nil {
+			if text, ok := reg.wholeRowText(row); ok && strings.HasSuffix(text, ".*") {
+				// It shows the implicit conversion of the row.
+				if _, parent := reg.rowParent(strings.TrimSuffix(text, ".*")); parent != "" {
+					text = "(" + text + ")::" + parent
+				}
+				if x.Negated {
+					return "(" + text + " IS NOT NULL)"
+				}
+				return "(" + text + " IS NULL)"
+			}
+		}
 		if x.Negated {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + " IS NOT NULL)"
 		}
@@ -6502,6 +6651,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 	case *optimizer.RowExpr:
 		if reg != nil && reg.rowNames[x] != "" {
 			return reg.rowNames[x]
+		}
+		if text, ok := reg.wholeRowText(x); ok {
+			return text
 		}
 		elems := make([]string, len(x.Elems))
 		for i, el := range x.Elems {
@@ -6756,6 +6908,13 @@ func formatInExprPG(x *optimizer.InExpr, reg *subPlanReg, qualify bool) string {
 			t.IsArray = true
 			if lit, ok := unknownLiteralText(x.List[0], t); ok {
 				parts[0] = lit
+			}
+			// varchar is compared as text.
+			lit := parts[0]
+			for _, typ := range []string{"text", "character varying"} {
+				if body, ok := strings.CutSuffix(lit, "'::"+typ+"[]"); ok && (t.Name == "varchar" || t.Name == "character varying") {
+					operand, parts[0] = "("+operand+")::text", body+"'::text[]"
+				}
 			}
 		}
 		rhs = strings.Join(parts, ", ")
@@ -7847,6 +8006,14 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 			}
 		}
 	}
+	if name == "varchar" || name == "bpchar" || name == "text" {
+		if t, literals := castLiterals(list); t != "" {
+			if name = t; t == "text" && lt.Name != "text" {
+				cast = "text"
+			}
+			list = literals
+		}
+	}
 	var typ string
 	switch name {
 	case "int2", "int4":
@@ -7862,6 +8029,8 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 	case "numeric":
 		for i, e := range list {
 			switch c := e.(type) {
+			case *optimizer.NullConst:
+				elems[i] = "NULL"
 			case *optimizer.IntegerConst:
 				elems[i] = strconv.FormatInt(c.Value, 10)
 			case *optimizer.NumericConst:
@@ -7941,6 +8110,30 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 	}
 	body := "{" + strings.Join(elems, ",") + "}"
 	return cast, "'" + strings.ReplaceAll(body, "'", "''") + "'::" + typ + "[]", true
+}
+
+// castLiterals are the literals of a list of 'x'::text or 'x'::bpchar, and that type.
+func castLiterals(list []optimizer.Expr) (typ string, literals []optimizer.Expr) {
+	for _, e := range list {
+		if _, isNull := e.(*optimizer.NullConst); isNull {
+			literals = append(literals, e)
+			continue
+		}
+		t := ""
+		lit, isCast := e.(*optimizer.TypedStringLit)
+		if isCast {
+			t = lit.Type
+			literals = append(literals, &optimizer.StringConst{Value: lit.Value})
+		} else if c, ok := e.(*optimizer.CastExpr); ok && c.Typmod == 0 {
+			t = c.TargetType
+			literals = append(literals, c.Operand)
+		}
+		if t != "text" && t != "bpchar" || typ != "" && typ != t {
+			return "", nil
+		}
+		typ = t
+	}
+	return typ, literals
 }
 
 // sameTypeArrayConst renders constants of the type lt as one array Const. The text
@@ -8402,6 +8595,17 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		return
 	}
 
+	indent, afterResult := reg.appendResult(n, indent, rows, opts, hashInputStats(n, stats), func(at, detail int) {
+		emitCTESections(rows, at, detail, reg, func(body optimizer.Node, bodyIndent int) {
+			walkPlanAnalyzeFiltered(body, bodyIndent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, nil, nil, 0, reg)
+		})
+		reg.claimLevelInitPlans(n, attachedFilterNode)
+		emitSubPlanSubtrees(rows, strings.Repeat(" ", detail*2), opts, reg, spStats, func(sub optimizer.Node, subIndent int) {
+			walkPlanAnalyzeFiltered(sub, subIndent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, nil, nil, 0, reg)
+		})
+	})
+	defer afterResult()
+
 	// PG-faithful cumulative indent — see walkPlanFiltered's twin comment
 	// (postgres/src/backend/commands/explain.c:1616-1635, ExplainNode) for
 	// the derivation. Both walkers must agree: a test pinning one proves
@@ -8838,6 +9042,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 
 	// M0146-0104: the level's initPlans, as in walkPlanFiltered.
 	reg.claimLevelInitPlans(n, attachedFilterNode)
+	reg.takePassed(n)
 
 	// Sublink subtrees keep their instrumentation: stats is passed
 	// through so inner nodes still report actual rows / loops.
@@ -9504,8 +9709,12 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// (oracle: `->  WorkTable Scan on t t_1`), never as a CTE Scan, and
 		// gives it no `CTE <name>` section of its own.
 		if isRecursiveSelfRef(p) {
-			if p.Alias != "" && p.Alias != p.Name {
-				return fmt.Sprintf("WorkTable Scan on %s %s", explainIdent(p.Name), explainIdent(p.Alias))
+			alias := p.Alias
+			if name := nm.disambiguatedName(n); name != "" {
+				alias = name
+			}
+			if alias != "" && alias != p.Name {
+				return fmt.Sprintf("WorkTable Scan on %s %s", explainIdent(p.Name), explainIdent(alias))
 			}
 			return fmt.Sprintf("WorkTable Scan on %s", p.Name)
 		}

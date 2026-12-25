@@ -29,7 +29,7 @@ package executor
 //
 //   - CREATED EMPTY: every per-statement cache, stats map, arena, and the
 //     notice/warning buffers. Sharing these is what would actually break.
-//     Two of them — CTERowCache, WorkTableRows — are
+//     Two of them — CTERowCache, workTables — are
 //     written DURING execution, and a concurrent write to a shared Go map is a
 //     fatal runtime throw, not a race-detector report: `go test -race` will not
 //     save you, the process dies.
@@ -291,6 +291,8 @@ func NewPortalContext(stmt *Context) *Context {
 	p.portal = true
 	p.tempFiles = newTempFileRegistry()
 	p.SubPlanHandles = nil
+	p.begunScans = nil
+	p.recursiveCTEs = nil
 	p.Notices = nil
 	p.NoticesWithDetail = nil
 	p.Warnings = nil

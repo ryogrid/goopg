@@ -132,25 +132,12 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 			}
 			return sel
 		}
-		// M0148-0001c3a4 (i): a lone array literal (`< ANY ('{100,300}')`)
-		// is priced per element, as scalararraysel deconstructs the
-		// constant array; the probe splits it the same way
-		// (saopElementsFor).
 		if runtimeArrayOperand(e) {
 			sel := runtimeArraySelectivity(e, cr, child)
 			if e.Negated {
 				return 1 - sel
 			}
 			return sel
-		}
-		if len(e.List) == 1 {
-			// An empty literal (`'{}'`) prices 0, as scalararraysel's merge
-			// over no elements does (M0148-0001c3a4 (i)).
-			if elems, ok := arrayLiteralElements(cr.Type, e.List); ok && (len(elems) != 1 || elems[0] != e.List[0]) {
-				split := *e
-				split.List = elems
-				e = &split
-			}
 		}
 		stats := columnStatsForChild(cr.Index, child)
 		sel := inListSelectivity(e, cr, stats, columnRawRowsForChild(cr.Index, child), child)
@@ -218,7 +205,7 @@ func inListMergeSelectivity(e *InExpr, elemSel func(Expr) float64) float64 {
 		s1 = 1.0
 	}
 	s1disjoint := s1
-	for _, elem := range e.List {
+	for _, elem := range estimatedElements(e) {
 		s2 := elemSel(elem)
 		if useOr {
 			s1 = s1 + s2 - s1*s2
@@ -274,6 +261,9 @@ func inListElementSelectivity(e *InExpr, cr *ColumnRef, elem Expr, stats *catalo
 	// isunique branch (selfuncs.c:338) applies per element exactly as it does
 	// to a scalar `col = const` (uniqueEqSelectivity; sibling twins must
 	// agree), and neqsel inherits it as 1 - eqsel.
+	if _, isNull := elem.(*NullConst); isNull {
+		return 0 // every estimator's constisnull
+	}
 	eq := func() float64 {
 		if sel, ok := uniqueEqSelectivity(cr, elem, child); ok {
 			return sel

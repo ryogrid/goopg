@@ -142,8 +142,8 @@ setup)
 	load lineitem "$lineitem" "l_orderkey <= $MAXKEY"
 	each_shard shard_indexes
 	for i in "${!addresses[@]}"; do
-		mapfile -t tables < <(at "${addresses[$i]}" -At -c "select oid::regclass from pg_class where relnamespace = '$SCHEMA'::regnamespace and relkind = 'r'")
-		for t in "${tables[@]}"; do at "${addresses[$i]}" -c "vacuum analyze $t"; done
+		at "${addresses[$i]}" -At -c "select oid::regclass from pg_class where relnamespace = '$SCHEMA'::regnamespace and relkind = 'r'" |
+			while read -r t; do at "${addresses[$i]}" -c "vacuum analyze $t" </dev/null; done
 	done
 	coordinator_analyze
 	;;

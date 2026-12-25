@@ -39,7 +39,7 @@ func TestPort_AlterSystemWritesAutoConfAndSurvivesRestart(t *testing.T) {
 	if got := queryScalar(t, c, "SHOW work_mem"); got != before {
 		t.Errorf("ALTER SYSTEM changed the running value before a reload: %q", got)
 	}
-	if got := queryScalar(t, c, "SELECT pg_reload_conf()"); got != "t" {
+	if got := queryScalar(t, c, "SELECT pg_reload_conf()"); got != "true" {
 		t.Fatalf("pg_reload_conf() = %q", got)
 	}
 	if got := queryScalar(t, c, "SHOW work_mem"); got != "7MB" {
@@ -69,7 +69,7 @@ func TestPort_AlterSystemWritesAutoConfAndSurvivesRestart(t *testing.T) {
 	if err := runSQLSimple(t, c, "ALTER SYSTEM RESET work_mem"); err != nil {
 		t.Fatalf("ALTER SYSTEM RESET: %v", err)
 	}
-	if got := queryScalar(t, c, "SELECT pg_reload_conf()"); got != "t" {
+	if got := queryScalar(t, c, "SELECT pg_reload_conf()"); got != "true" {
 		t.Fatalf("pg_reload_conf() = %q", got)
 	}
 	if got := queryScalar(t, c, "SHOW work_mem"); got != before {

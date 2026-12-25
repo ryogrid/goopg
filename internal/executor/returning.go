@@ -103,7 +103,7 @@ type contextState struct {
 	outerRows   []Row
 	outerTIDs   []outerTID
 	cteRows     map[string][]Row
-	workTable   []Row
+	workTables  map[*optimizer.WorkTable]*workTable
 	multiAssign map[uintptr][]Datum
 	direct      map[*optimizer.ForeignScan]*foreignChangeOp
 }
@@ -120,7 +120,7 @@ func (s *contextState) swap(ctx *Context) {
 	ctx.OuterRows, s.outerRows = s.outerRows, ctx.OuterRows
 	ctx.outerTIDs, s.outerTIDs = s.outerTIDs, ctx.outerTIDs
 	ctx.CTERowCache, s.cteRows = s.cteRows, ctx.CTERowCache
-	ctx.WorkTableRows, s.workTable = s.workTable, ctx.WorkTableRows
+	ctx.workTables, s.workTables = s.workTables, ctx.workTables
 	ctx.MultiAssignSubqCache, s.multiAssign = s.multiAssign, ctx.MultiAssignSubqCache
 	ctx.directTargets, s.direct = s.direct, ctx.directTargets
 }

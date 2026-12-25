@@ -41,7 +41,7 @@ func (c *needCollector) collect(r *foreignRefs, v reflect.Value) (sublink bool) 
 		nested := len(w.scopes) > 0
 		if x.Column == "*" {
 			if !nested || w.level(x) == len(w.scopes) {
-				r.addStar(x.Table)
+				r.addStar(c.starOf(x.Table))
 			}
 			return
 		}
@@ -80,6 +80,16 @@ func (c *needCollector) collect(r *foreignRefs, v reflect.Value) (sublink bool) 
 		return r.collect(v, false)
 	}
 	return sublink
+}
+
+// starOf is the qualifier of the row of the relation called name. One in a
+// pulled-up subquery can have the same name.
+func (c *needCollector) starOf(name string) string {
+	hidden := slices.ContainsFunc(c.ctx.bindings, func(b rangeBinding) bool { return b.pulledHidden && markedName(b.alias, b.table) == name })
+	if b, ok := findBindingByName(c.ctx.bindings, name); ok && hidden && b.sourceIdx != 0 {
+		return relationKey(b.sourceIdx)
+	}
+	return name
 }
 
 // column adds a reference that is not one of a subquery's own.
@@ -272,7 +282,7 @@ func markForeignOutputsOf(n Node, s *parser.SelectStmt, sourceIdx int16, name st
 					continue
 				}
 				for _, b := range branches {
-					if from := firstInFrom(b); from != nil && l.need.from == from && (!b.Distinct || len(b.DistinctOn) > 0) && len(b.Locking) == 0 {
+					if from := firstInFrom(b); from != nil && l.need.from == from && (!b.Distinct || len(b.DistinctOn) > 0) && len(b.Locking) == 0 && !groups(b) {
 						l.outputs = &subqueryOutputs{sourceIdx: sourceIdx, name: name, names: outputNames(schema), exprs: x.Targets, kept: volatileOutputs(x, kept, cat)}
 					}
 				}
@@ -280,6 +290,12 @@ func markForeignOutputsOf(n Node, s *parser.SelectStmt, sourceIdx int16, name st
 		}
 	}
 	walk(n)
+}
+
+// groups tells that the outputs of s are those of a grouping, not of its scans. The
+// plan does not always show it: a partitionwise grouping is an Append.
+func groups(s *parser.SelectStmt) bool {
+	return len(s.GroupBy) > 0 || s.GroupingSets != nil || s.Having != nil
 }
 
 // narrow applies outer, the need of the query around the subquery of n. The search

@@ -32,7 +32,7 @@ func foreignLeafOf(leaf Node) (*ForeignScan, []Expr) {
 func newFdwEnv(cat catalog.Catalog) *FdwEnv {
 	env := &FdwEnv{Cat: cat, Session: fdwSessionOf(cat)}
 	if st := planStateOf(cat); st != nil {
-		env.Settings = st.settings
+		env.Settings, env.Draft = st.settings, st.draft
 		if st.fdwMemo == nil {
 			st.fdwMemo = map[any]any{}
 		}
@@ -102,7 +102,7 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		return nil, nil, err
 	}
 	if c.localPath != nil {
-		c.localPath = withoutQuals(c.localPath, fp.LocalQuals)
+		c.joinPath, c.localPath = c.localPath, withoutQuals(c.localPath, fp.LocalQuals)
 	}
 	if fp.LocalQuals, err = c.ToOutput(fp.LocalQuals); err != nil {
 		return nil, nil, err

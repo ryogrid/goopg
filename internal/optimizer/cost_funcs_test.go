@@ -339,7 +339,7 @@ func TestHashJoinBucketWalkIsCharged(t *testing.T) {
 		return hashJoinCost(cp, hashJoinInputs{
 			outerRows: 100000, innerRows: 100000, outputRows: 100000,
 			numHashClauses: 1, outerCols: 4, innerCols: 4,
-			innerBucketSize: bucket,
+			innerBuckets: fixedBucket(bucket),
 		})
 	}
 
@@ -426,12 +426,12 @@ func TestCostAggHashSpillChargedAboveThreshold(t *testing.T) {
 func TestHashAggEntrySizeAndLimits(t *testing.T) {
 	// TupleHashEntrySize 16 + MAXALIGN(16 + 100) = 120, plus 2 trans * 16
 	// = 32 -> 168.
-	if got := hashAggEntrySize(2, 100); got != 168 {
-		t.Fatalf("hashAggEntrySize(2,100) = %v, want 168", got)
+	if got := hashAggEntrySize(2, 100, 0); got != 168 {
+		t.Fatalf("hashAggEntrySize(2,100, 0) = %v, want 168", got)
 	}
 	// MAXALIGN(16 + 101) = 120 as well (117 rounds to 120) -> 136.
-	if got := hashAggEntrySize(0, 101); got != 136 {
-		t.Fatalf("hashAggEntrySize(0,101) = %v, want 136", got)
+	if got := hashAggEntrySize(0, 101, 0); got != 136 {
+		t.Fatalf("hashAggEntrySize(0,101, 0) = %v, want 136", got)
 	}
 	cp := defaultCostParams()
 	// Fits: early return hands back the whole budget and no partitions.

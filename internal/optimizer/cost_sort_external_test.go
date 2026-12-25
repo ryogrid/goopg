@@ -33,7 +33,7 @@ func sortRowsFillingBudget(workMem int64, ncols int, factor float64) float64 {
 func TestCostSortRun_InMemorySortChargesNoDiskIO(t *testing.T) {
 	cp := defaultCostParams()
 	const ncols = 8
-	rows := sortRowsFillingBudget(cp.workMem, ncols, 0.5)
+	rows := sortRowsFillingBudget(cp.sortMem(), ncols, 0.5)
 
 	got := costSortRun(cp, rows, ncols, 0, -1)
 	wantStartup := 2 * cp.cpuOperatorCost * rows * math.Log2(rows)

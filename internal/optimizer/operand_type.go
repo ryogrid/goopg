@@ -187,6 +187,9 @@ func coerceInList(in *InExpr) Expr {
 			if mixedOperandType(types[i], elem) != "" {
 				e = asOperandType(e, types[i], elem)
 			}
+			if lit, ok := e.(*StringConst); ok && from == "bpchar" && lit.IsUntyped() { // literals alone are a text[]
+				e = &CastExpr{pos: lit.pos, Operand: lit, TargetType: "text"}
+			}
 			if to != "" && types[i] != "" {
 				e = asOperandType(e, elem, to)
 				if lit, ok := e.(*StringConst); ok && to == "bpchar" { // not one of a text[]

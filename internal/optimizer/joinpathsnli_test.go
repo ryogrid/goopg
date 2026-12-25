@@ -289,7 +289,7 @@ func TestNLIArmDropsClausesMovableIntoTheInner(t *testing.T) {
 	elsewhere := plainClause(b | c) // references a rel the inner cannot see
 
 	probe := &Path{IndexClauses: []indexPathClause{{ri: bound, key: &ColumnRef{}}}}
-	got := nestloopResidualClauses([]*restrictInfo{bound, local, elsewhere}, probe, b, a)
+	got := (*restrictInfoList)(nil).nestloopResidualClauses([]*restrictInfo{bound, local, elsewhere}, probe, b, a)
 	// `local` SURVIVES: it is movable, but goopg's `*IndexScan` has no qual
 	// field and `addParameterizedIndexPaths` only builds over a leaf with no
 	// `*Filter` above it, so nothing below this join applies it. PG would drop
@@ -301,13 +301,13 @@ func TestNLIArmDropsClausesMovableIntoTheInner(t *testing.T) {
 
 	// And the same list at a plain nested loop, where the inner is
 	// unparameterised: nothing has been pushed down, so nothing is dropped.
-	if got := nestloopResidualClauses([]*restrictInfo{bound}, nil, b, 0); len(got) != 1 {
+	if got := (*restrictInfoList)(nil).nestloopResidualClauses([]*restrictInfo{bound}, nil, b, 0); len(got) != 1 {
 		t.Fatal("an unparameterised inner cannot enforce a two-rel clause, so it must stay residual")
 	}
 
 	// A probe that enforces NOTHING drops nothing, even though the clause is
 	// movable — the whole point of the narrowing.
-	if got := nestloopResidualClauses([]*restrictInfo{bound}, &Path{}, b, a); len(got) != 1 {
+	if got := (*restrictInfoList)(nil).nestloopResidualClauses([]*restrictInfo{bound}, &Path{}, b, a); len(got) != 1 {
 		t.Fatal("a probe with no index clauses enforces nothing, so a movable clause must stay residual")
 	}
 
@@ -468,11 +468,11 @@ func TestNLIResidualKeepsOneClausePerEquivClass(t *testing.T) {
 	clauses := []*restrictInfo{written, inferred}
 
 	csProbe := &Path{IndexClauses: []indexPathClause{{ri: written, key: &ColumnRef{}}}}
-	if got := nestloopResidualClauses(clauses, csProbe, item, cs); len(got) != 0 {
+	if got := (*restrictInfoList)(nil).nestloopResidualClauses(clauses, csProbe, item, cs); len(got) != 0 {
 		t.Fatalf("cs-keyed probe left %d residual clauses, want 0: it enforces the class's equality", len(got))
 	}
 	invProbe := &Path{IndexClauses: []indexPathClause{{ri: inferred, key: &ColumnRef{}}}}
-	got := nestloopResidualClauses(clauses, invProbe, item, inv)
+	got := (*restrictInfoList)(nil).nestloopResidualClauses(clauses, invProbe, item, inv)
 	if len(got) != 1 || got[0] != written {
 		t.Fatalf("inv-keyed probe left %d residual clauses, want only the class's equality item = cs", len(got))
 	}

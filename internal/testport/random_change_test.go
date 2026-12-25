@@ -16,14 +16,25 @@ import (
 type changeScript struct {
 	setup []int
 	steps [][]int
+	maker func(*choices) scriptMaker
 }
 
-func newChangeScript(seed int64) changeScript {
+// scriptMaker makes the SQL of a script from choices.
+type scriptMaker interface {
+	step(*choices) string
+	script() *randomChanges
+	inTransaction() bool
+}
+
+func (m *changeMaker) script() *randomChanges { return &m.sql }
+func (m *changeMaker) inTransaction() bool    { return m.open }
+
+func newChangeScript(seed int64, maker func(*choices) scriptMaker) changeScript {
 	rng := rand.New(rand.NewSource(seed))
 	c := &choices{rng: rng}
 	n := 5 + rng.Intn(16)
-	m := newChangeMaker(c)
-	s := changeScript{setup: c.made}
+	m := maker(c)
+	s := changeScript{setup: c.made, maker: maker}
 	for range n {
 		c := &choices{rng: rng}
 		m.step(c)
@@ -37,19 +48,21 @@ type randomChanges struct {
 	coordinator []string    // before the statements
 	shards      [3][]string // on each shard
 	steps       []string
+	tables      []string // queries of what the statements can have changed
 	parts       []string // the leaves of w.t
 	remote      [3][]string
 }
 
 func (s changeScript) render() randomChanges {
-	m := newChangeMaker(&choices{replay: s.setup})
+	m := s.maker(&choices{replay: s.setup})
+	sql := m.script()
 	for _, made := range s.steps {
-		m.sql.steps = append(m.sql.steps, m.step(&choices{replay: made}))
+		sql.steps = append(sql.steps, m.step(&choices{replay: made}))
 	}
-	if m.open {
-		m.sql.steps = append(m.sql.steps, "commit")
+	if m.inTransaction() {
+		sql.steps = append(sql.steps, "commit")
 	}
-	return m.sql
+	return *sql
 }
 
 type changePart struct {
@@ -97,8 +110,9 @@ const changeColumns = "id int not null, k int, v int default 5, s text default '
 
 var changeScope = []sqlColumn{{"id", sqlInt}, {"k", sqlInt}, {"v", sqlInt}, {"s", sqlText}, {"n", sqlInt}}
 
-func newChangeMaker(c *choices) *changeMaker {
+func newChangeMaker(c *choices) scriptMaker {
 	m := &changeMaker{choices: c, nextID: 100}
+	m.sql.tables = []string{"select tableoid::regclass, * from w.t", "select * from w.log"}
 	add := func(s string) { m.sql.coordinator = append(m.sql.coordinator, s) }
 	columns := changeColumns
 	m.x = changeTypes[c.n(len(changeTypes))]

@@ -84,7 +84,7 @@ func TestCostAggHashedFixedWidthChargesSpill(t *testing.T) {
 	cp := defaultCostParams()
 	const ncols, width = 16, 64
 	// Group footprint 4x over budget.
-	groups := math.Ceil(4.0 * float64(cp.workMem) / hashAggEntrySize(1, width))
+	groups := math.Ceil(4.0 * float64(cp.workMem) / hashAggEntrySize(1, width, 0))
 	rows := groups * 10
 	got := costAgg(cp, AggStrategyHashed, rows, 100, 500, ncols, groups, 1, width)
 	trans := cp.cpuOperatorCost * rows

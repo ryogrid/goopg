@@ -276,6 +276,7 @@ func mergeCharge(a, b InitPlanCharge) InitPlanCharge {
 	a.levelTop = a.levelTop || b.levelTop
 	a.queryLevelTop = a.queryLevelTop || b.queryLevelTop
 	a.partialWall = a.partialWall || b.partialWall
+	a.elided = a.elided || b.elided
 	if a.perms == nil {
 		a.perms = b.perms
 	}
@@ -744,6 +745,20 @@ func hasSortKey(keys []SortKey, key SortKey) bool {
 		}
 	}
 	return false
+}
+
+// repeatsSortKey reports whether rows that are equal in keys are equal in key, as
+// it has the expression and the operator family of one (pathkey_is_redundant). The
+// direction does not matter. Equal volatile keys are one target (targetIsInSortList).
+func repeatsSortKey(keys []SortKey, key SortKey) bool {
+	return sortsByDefault(key) &&
+		slices.ContainsFunc(keys, func(k SortKey) bool { return sortsByDefault(k) && exprEqual(k.Expr, key.Expr) })
+}
+
+// sortsByDefault is true for a key without USING of an operator of its own.
+func sortsByDefault(k SortKey) bool {
+	_, using := k.Expr.(*SortUsing)
+	return !using
 }
 
 // resolveKey resolves an item of namedItems below the select list.

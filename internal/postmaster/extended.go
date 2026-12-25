@@ -21,6 +21,7 @@ import (
 
 type extendedState struct {
 	statements   map[string]*preparedStatement
+	prepared     *preparedStatements // the same and those of PREPARE
 	portals      map[string]*portalState
 	syncRequired bool
 	// pendingCopyIn is a COPY FROM STDIN an Execute just started; the
@@ -213,6 +214,9 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 		if t.Name != "" && !t.IsArray && stmt.ParamTypes[i] == "" {
 			stmt.ParamTypes[i] = executor.BindParamInputType(t.Name)
 		}
+	}
+	if state.prepared.has(name) {
+		return &extendedMessageError{Code: errcodes.DuplicatePstatement, Message: fmt.Sprintf("prepared statement %q already exists", name), Routine: "StorePreparedStatement"}
 	}
 	state.statements[name] = stmt
 	if name == "" {
@@ -750,7 +754,11 @@ func (s *Server) handleCloseFrame(state *extendedState, payload []byte) *extende
 
 	switch kind {
 	case 'S':
-		delete(state.statements, name)
+		if name == "" || state.prepared == nil {
+			delete(state.statements, name)
+		} else {
+			state.prepared.Delete(name)
+		}
 		for pname, p := range state.portals {
 			if p.Statement != nil && p.Statement.Name == name {
 				delete(state.portals, pname)

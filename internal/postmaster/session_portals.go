@@ -69,8 +69,8 @@ func (p sessionPortals) Next(ctx *executor.Context, name string, n int) ([]execu
 	if !ok {
 		return nil, nil, undefinedCursor(name)
 	}
-	if cur.Pos == len(cur.Rows) {
-		cur.Rows, cur.madeOf, cur.Pos = cur.Rows[:0:0], cur.madeOf[:0:0], 0
+	if cur.again == nil { // not all rows of a loop are to stay in memory
+		cur.options = cur.options&^parser.CursorScroll | parser.CursorNoScroll
 	}
 	rows, err := cur.run(ctx.Ctx, ctx, true, int64(n))
 	return rows, cur.Schema, err
@@ -84,11 +84,24 @@ func (p sessionPortals) HoldPinned(ctx *executor.Context) error {
 		if cur.whole {
 			return &executor.ExecError{Code: "2D000", Message: "cannot perform transaction commands inside a cursor loop that is not read-only"}
 		}
-		if err := fillCursor(ctx.Ctx, ctx, cur, -1); err != nil {
+		if err := cur.hold(ctx); err != nil {
 			return err
 		}
-		cur.held = true
 	}
+	return nil
+}
+
+// hold is HoldPortal: the cursor reads the rest of its rows.
+func (cur *cursorEntry) hold(stmt *executor.Context) error {
+	if cur.dropped > 0 && cur.options&parser.CursorNoScroll == 0 {
+		if err := cur.recall(stmt.Ctx, cur.Pos); err != nil {
+			return err
+		}
+	}
+	if err := fillCursor(stmt.Ctx, stmt, cur, -1); err != nil {
+		return err
+	}
+	cur.held = true
 	return nil
 }
 

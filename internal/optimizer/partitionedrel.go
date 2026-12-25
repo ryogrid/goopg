@@ -311,6 +311,7 @@ func (b *partitionBuilder) member(tbl *catalog.Table, lo, hi int) *relMember {
 		}
 	}
 	s.addMemberAppends(&rel, part.parents, rels, fills)
+	s.baseRelNarrowedWidths(b.rel).applyToPathsOf(&rel)
 	setCheapest(&rel)
 	return &relMember{rel: &rel, tables: map[int]placeTable{b.i: {table: tbl, rows: tuples, left: int64(rows)}}}
 }
@@ -830,7 +831,7 @@ func (s *searchCtx) addMemberAppends(rel *RelOptInfo, parents []*SetOp, rels []*
 			return best
 		})
 	}
-	for _, keys := range s.childOrderings(rels) {
+	for _, keys := range s.childOrderings(rel, rels) {
 		// An Append in the order of the partitions is for base relations only
 		// (generate_orderedappend_paths).
 		s.addMergeAppendRelChildPaths(rel, parents, rels, fills, keys)

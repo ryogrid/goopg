@@ -74,7 +74,7 @@ func TestPort_TemporarySchemaObjects(t *testing.T) {
 		{session: "A", sql: `SELECT 1 === 2`, want: "ERROR: operator does not exist: integer === integer"},
 		{session: "A", sql: `SELECT 'pg_temp.f(int)'::regprocedure::oid >= 16384, to_regproc('ag'), 'ety'::regtype, NOT pg_function_is_visible('pg_temp.f(int)'::regprocedure), NOT NOT pg_type_is_visible('ety'::regtype)`,
 			want: "true||ety|true|true"},
-		{session: "A", sql: `SELECT count(*) FROM pg_proc WHERE pronamespace = pg_my_temp_schema()`, want: "5"},
+		{session: "A", sql: `SELECT count(*) FROM pg_proc WHERE pronamespace = pg_my_temp_schema()`, want: "10"},
 		{session: "A", sql: `ALTER FUNCTION pg_temp.f(int) SET SCHEMA public`, want: "ERROR: cannot move objects into or out of temporary schemas"},
 		// A temporary table can use all of them.
 		{session: "A", sql: `CREATE TEMP TABLE tt (e ety, d dty CHECK (pg_temp.eq(d, 1)), x int DEFAULT pg_temp.abs(1)); INSERT INTO tt VALUES ('x', 5); SELECT * FROM tt`, want: "x|5|-7"},

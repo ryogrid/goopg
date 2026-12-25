@@ -858,13 +858,18 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			if !lok {
 				return nil, nil, nil, false
 			}
-			if e = lowered; c.holders != nil && c.holders[ti].marker != "" && c.holders[ti].read {
-				b := slices.IndexFunc(bindings, func(b rangeBinding) bool { return b.alias == c.holders[ti].marker })
+			if e = lowered; c.holders != nil && c.holders[ti].marker.table != "" && c.holders[ti].read {
+				m := c.holders[ti].marker
+				b := slices.IndexFunc(bindings, func(b rangeBinding) bool { return b.alias == m.table })
 				if b < 0 {
 					return nil, nil, nil, false
 				}
+				row := resolveTableoidForBinding(bindings[b], 0, e.Pos())
+				if at := slices.IndexFunc(bindings[b].table.Columns, func(c catalog.Column) bool { return c.Name == m.column && !c.Dropped }); at >= 0 {
+					row = &ColumnRef{pos: e.Pos(), Index: bindings[b].offset + at, Name: m.column, Type: bindings[b].table.Columns[at].Type, SourceTableIdx: bindings[b].sourceIdx}
+				}
 				e = &CaseExpr{pos: e.Pos(), PlaceHolder: true, Whens: []CaseWhen{{
-					When: &IsNullExpr{pos: e.Pos(), Operand: resolveTableoidForBinding(bindings[b], 0, e.Pos()), Negated: true}, Then: e}}}
+					When: &IsNullExpr{pos: e.Pos(), Operand: row, Negated: true}, Then: e}}}
 			}
 			name, _ := targetMeta(e, t)
 			if ti < len(c.columns) {
@@ -1067,11 +1072,13 @@ func pulledDerivedTable(r *pulledDerivedRel) *catalog.Table {
 // body's relations are the parent's leaves, and their index-only paths must
 // cover what the body reads. Over-stating is the safe direction there.
 func addPulledBodyColumnNames(ctx *resolveContext) {
-	if ctx.neededColsKnown && ctx.rtScope.hasPlaceHolders() {
-		ctx.neededCols["tableoid"] = true
+	if ctx.neededColsKnown {
+		ctx.rtScope.addMarkerNames(ctx.neededCols)
 	}
+	// The expressions with a placeholder are computed by the scans, read or not.
+	unread := !ctx.rtScope.hasPlaceHolders()
 	for _, r := range ctx.pulledDerived {
-		if ctx.neededColsKnown && !collectPulledColumnNames(r, ctx.neededCols) {
+		if ctx.neededColsKnown && !collectPulledColumnNames(r, ctx.neededCols, unread) {
 			ctx.neededColsKnown = false
 		}
 		if ctx.outputColsKnown {
@@ -1081,6 +1088,18 @@ func addPulledBodyColumnNames(ctx *resolveContext) {
 			}
 		}
 	}
+}
+
+// withoutPulledStars is s without `t.*` for a pulled-up subquery t: what that reads
+// is added with the names of its body.
+func withoutPulledStars(s *parser.SelectStmt, pulled []*pulledDerivedRel) *parser.SelectStmt {
+	cp := *s
+	cp.Targets = slices.DeleteFunc(slices.Clone(s.Targets), func(t parser.ResTarget) bool {
+		star, ok := t.Expr.(*parser.StarExpr)
+		return ok && star.Schema == "" && star.Table != "" &&
+			slices.ContainsFunc(pulled, func(r *pulledDerivedRel) bool { return r.alias == star.Table })
+	})
+	return &cp
 }
 
 // addPulledOutputNames adds the names of the columns that r's outputs read.
@@ -1132,13 +1151,57 @@ func collectPulledSublinkNames(r *pulledDerivedRel, dst map[string]bool) bool {
 
 // collectPulledColumnNames collects the names of r's body and of the bodies
 // pulled up into it: an output that renames a column of an inner body
-// (`SELECT b AS k`) is read by the name k only.
-func collectPulledColumnNames(r *pulledDerivedRel, dst map[string]bool) bool {
-	if !collectStmtColumnNames(r.body, dst) {
+// (`SELECT b AS k`) is read by the name k only. If dst has all that is read of r, and
+// dropUnread, its other outputs do not count.
+func collectPulledColumnNames(r *pulledDerivedRel, dst map[string]bool, dropUnread bool) bool {
+	body := r.body
+	if dropUnread && !dst[neededUnqualKey(r.alias)] && len(body.Targets) == len(r.names) &&
+		!slices.ContainsFunc(body.Targets, func(t parser.ResTarget) bool { _, star := t.Expr.(*parser.StarExpr); return star }) {
+		read := *body
+		read.Targets = nil
+		for i, t := range body.Targets {
+			if neededColumnNamedFor(dst, r.alias, r.names[i]) {
+				read.Targets = append(read.Targets, t)
+			}
+		}
+		body = &read
+	}
+	own := map[string]bool{}
+	if !collectStmtColumnNames(body, own) {
 		return false
 	}
+	// A name without a table is of the body's own relations, unless a sublink has it.
+	var refs []string
+	plain := true
+	if r.left == nil && !parserExprHasNode(reflect.ValueOf(r.body).Elem(), 1, parserNodeIsSelect) {
+		for _, item := range r.body.FromExprs {
+			rels := []parser.RangeVar{item.Base}
+			for _, j := range item.Joins {
+				rels = append(rels, j.Right)
+			}
+			for _, rv := range rels {
+				ref := rv.Alias
+				if ref == "" {
+					ref = rv.Name
+				}
+				if refs = append(refs, ref); ref == "" || rv.InParentheses() {
+					plain = false
+				}
+			}
+		}
+	}
+	for name := range own {
+		col, unqualified := strings.CutPrefix(name, neededUnqualKey(""))
+		if !unqualified || !plain || len(refs) == 0 {
+			dst[name] = true
+			continue
+		}
+		for _, ref := range refs {
+			dst[neededQualKey(ref, col)] = true
+		}
+	}
 	for _, in := range r.inner {
-		if !collectPulledColumnNames(in, dst) {
+		if !collectPulledColumnNames(in, dst, dropUnread) {
 			return false
 		}
 	}

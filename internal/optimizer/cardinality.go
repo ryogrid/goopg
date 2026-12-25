@@ -272,9 +272,11 @@ func EstimateRows(n Node) int64 {
 	case *CTEScan:
 		// Stage-A inlining clones the body per consumer, so Child is this
 		// reference's own subtree — its estimate IS this scan's output.
-		// (A recursive CTE plans as *RecursiveUnion + *WorkTableScan,
-		// neither of which recurses back here.)
 		return EstimateRows(x.Child)
+	case *RecursiveUnion:
+		return EstimateRows(x.Anchor) + recursiveWorktableFactor*EstimateRows(x.Recursive)
+	case *WorkTableScan:
+		return x.rows
 	case *MaterializedCTEScan:
 		return x.rows
 	case *CTEDMLPrefix:
@@ -2547,8 +2549,7 @@ func groupVarSourceNode(idx int, child Node, depth int) Node {
 		if x.Left == nil || x.Right == nil {
 			return nil
 		}
-		lw := len(x.Left.Output())
-		if idx >= lw {
+		if lw := x.leftOutputWidth(); idx >= lw {
 			return groupVarSourceNode(idx-lw, x.Right, depth+1)
 		}
 		return groupVarSourceNode(idx, x.Left, depth+1)

@@ -63,6 +63,8 @@ type targetWalker struct {
 	used map[*SubqueryScan][]OutputEntry
 	// unused are the columns that the next subquery returns as NULL.
 	unused map[int]bool
+	// physicalOf are the subquery scans that return all of the subquery.
+	physicalOf []*SubqueryScan
 }
 
 // targetLevel is what the walk knows of a query level.
@@ -72,6 +74,9 @@ type targetLevel struct {
 	// attrs are the columns in the order in which PostgreSQL enters them in the
 	// target lists of the relations, once a join needs that.
 	attrs map[RelOutput]int
+	// parents are the keys of attrs that stand for the columns of other members of
+	// an Append of partial groups.
+	parents map[RelOutput]RelOutput
 	// labels are the columns that the node above sorts or groups by.
 	labels []OutputEntry
 	// windows are the keys of all windows and groups, below the first WindowAgg.
@@ -101,13 +106,20 @@ func PlanTargets(root Node) map[Node][]OutputEntry {
 			w.unused = nil
 		}
 	})
+	w.sortMembers(root)
+	for _, x := range w.physicalOf {
+		// build_physical_tlist also takes the entries that only sort or group.
+		if below, own := w.lists[PrintedNode(x.Child)], w.lists[x]; x.resjunk && own != nil && len(below) > len(own) {
+			w.lists[x] = append(slices.Clip(own), below[len(own):]...)
+		}
+	}
 	return w.lists
 }
 
 // unusedColumns are the columns of a subquery that remove_unused_subquery_outputs
 // makes NULL.
 func unusedColumns(x *SubqueryScan, used []OutputEntry) map[int]bool {
-	key := map[OutputEntry]bool{}
+	var key []OutputEntry
 	for n := x.Child; ; {
 		var keys []SortKey
 		switch y := n.(type) {
@@ -118,7 +130,7 @@ func unusedColumns(x *SubqueryScan, used []OutputEntry) map[int]bool {
 			for _, k := range y.orderBy {
 				k, ok := relocated(k.Expr, y.Child.Output())
 				if e, found := exprEntry(k, y.Child, nil); ok && found {
-					key[e] = true
+					key = append(key, e)
 				}
 			}
 			n = y.Child
@@ -132,14 +144,14 @@ func unusedColumns(x *SubqueryScan, used []OutputEntry) map[int]bool {
 		case *DistinctOn:
 			for _, i := range y.KeyCols {
 				e, _ := EntryOf(y, i)
-				key[e] = true
+				key = append(key, e)
 			}
 			n = y.Child
 			continue
 		case *Aggregate:
 			for i := range y.GroupExprs {
 				e, _ := EntryOf(y, i)
-				key[e] = true
+				key = append(key, e)
 			}
 			n = y.Child
 			continue
@@ -155,14 +167,17 @@ func unusedColumns(x *SubqueryScan, used []OutputEntry) map[int]bool {
 		}
 		for i := range keys {
 			if e, ok := exprEntry(keys[i].Source(), n, nil); ok {
-				key[e] = true
+				key = append(key, e)
 			}
 		}
 	}
 	out := map[int]bool{}
 	for i, c := range x.schema {
 		e, ok := EntryOf(x.Child, i)
-		if ok && (e.Column.Column != "" || e.Agg != nil && e.Index >= len(e.Agg.GroupExprs) && !volatileAggregate(e)) && !key[e] && !slices.ContainsFunc(used, func(u OutputEntry) bool {
+		if _, null := e.Expr.(*NullConst); null {
+			continue
+		}
+		if ok && (e.Column.Column != "" || e.Expr != nil && !targetIsVolatile(e.Expr, nil) || e.Agg != nil && e.Index >= len(e.Agg.GroupExprs) && !volatileAggregate(e)) && !hasEntry(key, e) && !slices.ContainsFunc(used, func(u OutputEntry) bool {
 			return u.Column.Column == "*" || u.Column.Column == c.Name
 		}) {
 			out[i] = true
@@ -216,6 +231,11 @@ func (w *targetWalker) root(n Node, exists bool) {
 	var list []OutputEntry
 	if !exists || !dropsExistsTargets(n) {
 		list = w.all(n)
+		if isElided(n) {
+			for i := range list {
+				list[i], _ = entryOf(n, i)
+			}
+		}
 		if w.unused != nil {
 			home := computer(n)
 			for d, ok := home.(*DistinctOn); ok; d, ok = home.(*DistinctOn) {
@@ -537,7 +557,103 @@ func exprEntry(e Expr, over, home Node) (OutputEntry, bool) {
 			}
 		}
 	}
+	if h, ok := holderEntry(e, over); ok {
+		return h, true
+	}
 	return OutputEntry{Expr: e, Over: sameRow(over), Home: home}, true
+}
+
+// holderEntry is a PlaceHolder over the rows of over that the scan below the outer
+// join computes, where that is all of the subquery.
+func holderEntry(e Expr, over Node) (OutputEntry, bool) {
+	c, ok := e.(*CaseExpr)
+	if !ok || !c.PlaceHolder || over == nil {
+		return OutputEntry{}, false
+	}
+	marker := -1
+	walkExprTree(c.Whens[0].When, func(x Expr) {
+		if r, ok := x.(*ColumnRef); ok {
+			marker = r.Index
+		}
+	})
+	if marker < 0 {
+		return OutputEntry{}, false
+	}
+	// The input of the lowest outer join that can remove the marker.
+	var home Node
+	for n, i := over, marker; ; {
+		if i >= len(n.Output()) {
+			return OutputEntry{}, false // the row of a member of an Append has not the marker's place
+		}
+		var typ JoinType
+		switch x := n.(type) {
+		case *Project:
+			if r, ok := x.Targets[i].(*ColumnRef); ok {
+				n, i = x.Child, r.Index
+				continue
+			}
+		case *Filter:
+			n = x.Child
+			continue
+		case *Sort:
+			n = x.Child
+			continue
+		case *IncrementalSort:
+			n = x.Child
+			continue
+		case *Materialize:
+			n = x.Child
+			continue
+		case *Memoize:
+			n = x.Child
+			continue
+		case *Join:
+			typ = x.Type
+		case *NestedLoopIndexJoin:
+			typ = x.Type
+		}
+		side, at := Node(nil), 0
+		switch n.(type) {
+		case *Join, *NestedLoopIndexJoin:
+			side, at = joinColumn(n, i)
+		}
+		if side == nil {
+			break
+		}
+		kids, _ := planChildNodes(n)
+		if typ == JoinTypeFull || typ == JoinTypeLeft && side != kids[0] || typ == JoinTypeRight && side == kids[0] {
+			home = side
+		}
+		n, i = side, at
+	}
+	if home == nil {
+		return OutputEntry{}, false
+	}
+	for home = PrintedNode(home); ; home = PrintedNode(home) {
+		switch x := home.(type) {
+		case *Sort:
+			home = x.Child
+			continue
+		case *IncrementalSort:
+			home = x.Child
+			continue
+		case *Materialize:
+			home = x.Child
+			continue
+		case *Memoize:
+			home = x.Child
+			continue
+		}
+		break
+	}
+	own := true
+	walkExprTree(c.Whens[0].Then, func(x Expr) {
+		if r, ok := x.(*ColumnRef); ok {
+			column, found := EntryOf(over, r.Index)
+			own = own && found && returns(home, column)
+		}
+	})
+	return OutputEntry{Expr: c.Whens[0].Then, Over: sameRow(over), Home: home, Nullable: true}, own
 }
 
 // sameRow is the node below n that makes the row n passes on, so that one
@@ -658,6 +774,15 @@ func joinColumn(n Node, i int) (Node, int) {
 // EntryOf finds what output column i of n is: it goes down to the relation that
 // has the column, or to the node that computes it.
 func EntryOf(n Node, i int) (OutputEntry, bool) {
+	e, ok := entryOf(n, i)
+	if e.Expr != nil && isElided(n) {
+		e.Nullable = true // a Var of the subquery, also if it is constant
+	}
+	return e, ok
+}
+
+// entryOf is EntryOf as the query of n itself sees it.
+func entryOf(n Node, i int) (OutputEntry, bool) {
 	none := OutputEntry{}
 	if r, ok := changedRowOf(n); ok {
 		return r.returned(i)
@@ -693,7 +818,9 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 		return EntryOf(x.Child, i)
 	case *CTEScan:
 		if x.Inlined() {
-			return EntryOf(x.Child, i)
+			e, ok := EntryOf(x.Child, i)
+			e.Nullable = e.Nullable || e.Expr != nil
+			return e, ok
 		}
 	case *Sort:
 		return EntryOf(x.Child, i)
@@ -827,7 +954,9 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 			return OutputEntry{Expr: x.Rows[0][i], Home: n}, true
 		}
 		return OutputEntry{Column: leafOutput(n, fmt.Sprintf("column%d", i+1))}, true
-	case *ProjectSet, *Merge, *CTEDMLPrefix:
+	case *ProjectSet:
+		return x.entry(i)
+	case *Merge, *CTEDMLPrefix:
 		return none, false
 	}
 	return OutputEntry{Column: leafOutput(n, n.Output()[i].Name)}, true
@@ -869,7 +998,7 @@ func NestLoopConstant(n Node, i int) bool {
 
 func sameEntry(a, b OutputEntry) bool {
 	a.Nullable, b.Nullable = false, false
-	return a == b || a.Expr != nil && b.Expr != nil && a.Over == b.Over && a.Home == b.Home && exprEqual(a.Expr, b.Expr)
+	return a == b || a.Expr != nil && b.Expr != nil && (a.Over == b.Over || !readsRow(a.Expr)) && a.Home == b.Home && exprEqual(a.Expr, b.Expr)
 }
 
 func hasEntry(list []OutputEntry, e OutputEntry) bool {
@@ -887,15 +1016,26 @@ func addEntries(list []OutputEntry, more ...OutputEntry) []OutputEntry {
 
 // reads adds what e reads from a row of over.
 func (w *targetWalker) reads(list []OutputEntry, e Expr, over Node) []OutputEntry {
-	return w.readsFrom(list, e, func(i int) OutputEntry { return w.source(over, i) })
+	return w.readsFrom(list, e, over, func(i int) OutputEntry { return w.source(over, i) })
 }
 
-func (w *targetWalker) readsFrom(list []OutputEntry, e Expr, column func(int) OutputEntry) []OutputEntry {
+// readsFrom adds what e reads: column gives the columns of over, or of the two sides
+// of the join over.
+func (w *targetWalker) readsFrom(list []OutputEntry, e Expr, over Node, column func(int) OutputEntry) []OutputEntry {
 	if e == nil {
 		return list
 	}
 	var row map[Expr]bool // read as a part of a whole row
 	walkExprTreeDeep(e, 0, func(x Expr, depth int) {
+		if c, ok := x.(*CaseExpr); ok && c.PlaceHolder && depth == 0 {
+			if h, ok := holderEntry(c, over); ok {
+				list = addEntries(list, h)
+				if row == nil {
+					row = map[Expr]bool{}
+				}
+				walkExprTree(c, func(part Expr) { row[part] = true })
+			}
+		}
 		if r, ok := x.(*RowExpr); ok && depth == 0 {
 			if c, ok := wholeRow(r, column); ok {
 				list = addEntries(list, c)
@@ -993,11 +1133,42 @@ func owns(leaf Node, e OutputEntry) bool {
 	return e.Column == leafOutput(leaf, e.Column.Column)
 }
 
+// elided handles the plan n of a subquery that has no Subquery Scan. need and extra
+// are what the query around it reads.
+func (w *targetWalker) elided(n Node, need, extra []OutputEntry) []OutputEntry {
+	var used []OutputEntry
+	for i, c := range n.Output() {
+		if e, ok := EntryOf(n, i); !ok || hasEntry(need, e) || hasEntry(extra, e) {
+			used = append(used, OutputEntry{Column: RelOutput{Column: c.Name}})
+		}
+	}
+	w.unused = unusedColumns(&SubqueryScan{Child: n, schema: n.Output()}, used)
+	w.root(n, false)
+	top := PrintedNode(n)
+	if list := slices.Clone(w.lists[top]); list != nil {
+		for i := range list {
+			list[i].Nullable = list[i].Nullable || list[i].Expr != nil
+		}
+		w.lists[HashAbove{top}] = list
+	}
+	return w.all(n)
+}
+
 // walk sets the lists of n and the nodes below it. need has what is read above
 // n, extra what a condition above the node that n stands for reads. With target,
 // need is the list to return; else it is about more relations than n has, and
 // the order is that of the relations.
 func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target bool) []OutputEntry {
+	if n != w.level.root && isElided(n) {
+		f, ok := n.(*ForeignScan)
+		if ok {
+			up, _ := f.Grouping()
+			ok = up != nil // w.foreign gives its list
+		}
+		if !ok {
+			return w.elided(n, need, extra)
+		}
+	}
 	need = slices.Clip(need)
 	var out []OutputEntry
 	switch n.(type) {
@@ -1078,7 +1249,15 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 	case *Distinct:
 		w.level.labels = w.all(n)
 		out = addEntries(w.all(n), need...)
-		w.walk(x.Child, out, extra, listLabel, true)
+		below := w.walk(x.Child, out, extra, listLabel, true)
+		switch c := PrintedNode(x.Child).(type) {
+		case *WindowAgg:
+			out = addEntries(out, below...) // the target of the input is that of DISTINCT
+		case *ForeignScan:
+			if up, _ := c.Grouping(); up != nil {
+				out = addEntries(out, below...)
+			}
+		}
 		// A sort-group reference makes a Var also of a constant, only here
 		// (set_upper_references).
 		own := slices.Clone(out)
@@ -1132,7 +1311,11 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 		w.root(x.Child, false)
 		return w.all(n)
 	case *ProjectSet:
-		w.level.unknown = true
+		if !isSelectListProjectSet(x) || ProjectSetNeedsResult(x) {
+			w.level.unknown = true
+			break
+		}
+		out = w.setList(x, need, extra)
 	case *ForeignScan:
 		out = w.foreign(x, need, flags, target)
 	default:
@@ -1167,11 +1350,10 @@ func markEntry(c RelOutput) OutputEntry {
 	return OutputEntry{Column: c}
 }
 
-// attr is the key of e in targetLevel.attrs: a row that a UNION ALL returns is a
-// column too.
+// attr is the column that e is: a row that a UNION ALL returns is one, too.
 func (e OutputEntry) attr() RelOutput {
-	if u, ok := e.Home.(*SetOp); ok && e.Expr != nil {
-		return RelOutput{Rel: u, Column: "*"}
+	if _, row := e.Expr.(*RowExpr); row && simpleUnionAll(e.Home) {
+		return RelOutput{Rel: e.Home, Column: "*"}
 	}
 	return e.Column
 }
@@ -1179,28 +1361,34 @@ func (e OutputEntry) attr() RelOutput {
 // sortKeys adds the keys to the list of a node that sorts the rows of child.
 func (w *targetWalker) sortKeys(list []OutputEntry, keys []SortKey, child Node) []OutputEntry {
 	for i := range keys {
-		over := child
-		if keys[i].Input == nil {
-			over = UnplacedInput(child)
-		}
-		e, ok := exprEntry(keys[i].Source(), over, projector(child))
+		e, ok := w.keyEntry(keys[i], child)
 		if !ok {
 			w.level.unknown = true
-		}
-		if c, isCollate := e.Expr.(*CollateExpr); isCollate {
-			// A collation is part of the sort operation. Another one than that
-			// of the operand also needs a RelabelType, which is not the column.
-			// A name has collation "C".
-			t, known := ExprResultType(c.Operand)
-			if !known || t.Name == "name" && c.CollationName == "C" {
-				if e, ok = exprEntry(c.Operand, over, projector(child)); !ok {
-					w.level.unknown = true
-				}
-			}
 		}
 		list = addEntries(list, e)
 	}
 	return list
+}
+
+// keyEntry is the column of child's list by which it is sorted.
+func (w *targetWalker) keyEntry(key SortKey, child Node) (OutputEntry, bool) {
+	over := child
+	if key.Input == nil {
+		over = UnplacedInput(child)
+	}
+	e, ok := exprEntry(key.Source(), over, projector(child))
+	if c, isCollate := e.Expr.(*CollateExpr); isCollate {
+		// A collation is part of the sort operation. Another one than that
+		// of the operand also needs a RelabelType, which is not the column.
+		// A name has collation "C".
+		t, known := ExprResultType(c.Operand)
+		if !known || t.Name == "name" && c.CollationName == "C" {
+			var operand bool
+			e, operand = exprEntry(c.Operand, over, projector(child))
+			ok = ok && operand
+		}
+	}
+	return e, ok
 }
 
 // addedLate notes columns that are in the target list of a relation after all others.
@@ -1222,7 +1410,7 @@ func (w *targetWalker) ordered(list []OutputEntry, joined *ForeignScan, keep fun
 		}
 	}
 	at := func(e OutputEntry) int {
-		if i, ok := w.level.attrs[e.attr()]; ok {
+		if i, ok := w.level.attrs[w.attr(e)]; ok {
 			return i
 		}
 		return len(w.level.attrs)
@@ -1231,6 +1419,9 @@ func (w *targetWalker) ordered(list []OutputEntry, joined *ForeignScan, keep fun
 		attr := at
 		at = func(e OutputEntry) int {
 			rel := slices.IndexFunc(joined.Rels, func(r *ForeignScan) bool { return owns(r, e) })
+			if rel < 0 {
+				rel = len(joined.Rels) // computed from the join
+			}
 			return rel*(len(w.level.attrs)+1) + attr(e)
 		}
 	}
@@ -1275,10 +1466,18 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 		out := w.leaf(x, need, flags, target)
 		if _, all := w.physical(x, out, flags); !all && !target {
 			// attr_needed: also the columns of join clauses that the plan does
-			// not have here.
+			// not have here. Those of a value that is computed here are not above.
+			var own []OutputEntry
+			for _, e := range out {
+				if e.Expr != nil && e.Home == Node(x) {
+					own = w.inputs(own, e, x)
+				}
+			}
 			for i, c := range x.Output() {
 				if i < len(x.Above) && x.Above[i] && !c.Resjunk && !systemColumn(c.Name) {
-					out = addEntries(out, w.source(x, i))
+					if e := w.source(x, i); !hasEntry(own, e) {
+						out = addEntries(out, e)
+					}
 				}
 			}
 		}
@@ -1291,11 +1490,30 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 					fetched = addEntries(fetched, w.source(x, i))
 				}
 			}
-			w.walk(x.localJoin, w.inputsOf(fetched, x), nil, listExact, true)
+			columns := w.inputsOf(fetched, x)
+			if so, ok := PrintedNode(x.localJoin).(*Sort); ok {
+				// The path has the values that the scan computes, but the server
+				// sends only columns: change_plan_targetlist, and a Sort does not
+				// project.
+				list := slices.Clone(fetched)
+				for i, e := range list {
+					if e.Expr != nil && e.Home == Node(x) {
+						list[i].Home = PrintedNode(so.Child)
+					}
+				}
+				if list = addEntries(list, columns...); len(list) > len(columns) {
+					w.level.lists[ResultAbove{Node: so}] = columns
+					columns = list
+				}
+			}
+			w.walk(x.localJoin, columns, nil, listExact, true)
 		}
 		return out
 	}
 	whole := func(e OutputEntry) bool {
+		if _, null := e.Expr.(*NullConst); null && !slices.Contains(up.TargetAt, -1) {
+			return true // a column that is not read
+		}
 		for i := range up.Out {
 			if sameEntry(w.source(x, i), e) {
 				return true
@@ -1305,7 +1523,7 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 	}
 	var out, here []OutputEntry
 	for _, e := range need {
-		if !whole(e) {
+		if !whole(e) && e.Home == Node(x) {
 			here = append(here, e)
 		}
 	}
@@ -1379,6 +1597,9 @@ func (w *targetWalker) physical(n Node, list []OutputEntry, flags int) ([]Output
 		}
 		return w.ordered(list, nil, func(OutputEntry) bool { return true }), true
 	}
+	if sq, ok := n.(*SubqueryScan); ok {
+		w.physicalOf = append(w.physicalOf, sq)
+	}
 	var out []OutputEntry
 	for i, c := range n.Output() {
 		if c.Resjunk || systemColumn(c.Name) {
@@ -1406,6 +1627,7 @@ func returns(n Node, e OutputEntry) bool {
 	found := false
 	forEachPlanNode(n, func(at Node) bool {
 		if so, ok := at.(*SetOp); ok {
+			found = found || e.Home == at
 			if isMemberAppend(so) {
 				for _, p := range appendParents(so) {
 					found = found || p.RTID != 0 && p.RTID == e.Column.RTID
@@ -1637,7 +1859,7 @@ func (w *targetWalker) join(n, left, right Node, need, extra []OutputEntry, targ
 	}
 	below := addEntries(w.inputsOf(need, n), extra...)
 	for _, q := range joinQuals(n) {
-		below = w.readsFrom(below, q, w.pair(left, right))
+		below = w.readsFrom(below, q, n, w.pair(left, right))
 	}
 	below = w.parameters(below, left, right)
 	leftFlags, rightFlags := 0, 0
@@ -1803,13 +2025,58 @@ func tableDropsColumn(t *catalog.Table) bool {
 	return t == nil || t.ForeignDroppedColumn || len(t.DroppedBefore) > 0 || slices.ContainsFunc(t.Columns, func(c catalog.Column) bool { return c.Dropped })
 }
 
+// plain adds the columns of relations that e is computed from.
+func (w *targetWalker) plain(list []OutputEntry, e OutputEntry) []OutputEntry {
+	if e.Home == nil || e.attr() != e.Column {
+		return addEntries(list, e)
+	}
+	for _, r := range w.inputs(nil, e, e.Home) {
+		list = w.plain(list, r)
+	}
+	return list
+}
+
+// sameAttrs makes the columns of the member m of an Append those of its first
+// member for targetLevel.attrs: PostgreSQL translates the target lists of the
+// parents.
+func (w *targetWalker) sameAttrs(m, first Node, columns int) {
+	if w.level.parents == nil {
+		w.level.parents = map[RelOutput]RelOutput{}
+	}
+	for i := range columns {
+		from, to := w.plain(nil, w.source(first, i)), w.plain(nil, w.source(m, i))
+		if len(from) != len(to) {
+			continue
+		}
+		for j := range to {
+			if a, b := w.attr(from[j]), to[j].attr(); a != b {
+				w.level.parents[b] = a
+			}
+		}
+	}
+}
+
+// attr is the key of e in targetLevel.attrs.
+func (w *targetWalker) attr(e OutputEntry) RelOutput {
+	if p, ok := w.level.parents[e.attr()]; ok {
+		return p
+	}
+	return e.attr()
+}
+
 // attrs numbers the columns in the order in which they get into the target lists
 // of their relations: those of the select list, then those of the join clauses
 // as written (build_base_rel_tlists, deconstruct_jointree).
 func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]int {
-	var list []OutputEntry
+	var list, holders []OutputEntry
+	late := false
 	var plain func(OutputEntry)
 	plain = func(e OutputEntry) {
+		if e.Expr != nil && e.Nullable && !late {
+			// fix_placeholder_input_needed_levels comes after all clauses.
+			holders = append(holders, e)
+			return
+		}
 		if e.Home == nil || e.attr() != e.Column {
 			list = addEntries(list, e)
 			return
@@ -1831,43 +2098,53 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 		reads []OutputEntry
 	}
 	var clauses []clause
-	add := func(e Expr, column func(int) OutputEntry) {
+	add := func(e Expr, over Node, column func(int) OutputEntry) {
 		pos := 0
 		walkExprTree(e, func(x Expr) {
 			if c, ok := x.(*ColumnRef); ok && c.pos > 0 && (pos == 0 || c.pos < pos) {
 				pos = c.pos
 			}
 		})
-		clauses = append(clauses, clause{pos, w.readsFrom(nil, e, column)})
+		clauses = append(clauses, clause{pos, w.readsFrom(nil, e, over, column)})
 	}
-	forEachPlanNode(top, func(n Node) bool {
+	var visit func(n Node) bool
+	visit = func(n Node) bool {
 		switch x := n.(type) {
+		case *ForeignScan:
+			if x.localJoin != nil {
+				forEachPlanNode(x.localJoin, visit)
+			}
 		case *Join:
 			for _, q := range joinQuals(x) {
-				add(q, w.pair(x.Left, x.Right))
+				add(q, n, w.pair(x.Left, x.Right))
 			}
 		case *NestedLoopIndexJoin:
 			for _, q := range joinQuals(x) {
-				add(q, w.pair(x.Outer, x.Inner))
+				add(q, n, w.pair(x.Outer, x.Inner))
 			}
 			clauses = append(clauses, clause{reads: w.parameters(nil, x.Outer, x.Inner)})
 		case *Filter:
 			for _, q := range splitConjuncts(x.Predicate, nil) {
-				add(q, func(i int) OutputEntry { return w.source(x.Child, i) })
+				add(q, x.Child, func(i int) OutputEntry { return w.source(x.Child, i) })
 			}
 		}
 		return !isTargetLeaf(n)
-	})
+	}
+	forEachPlanNode(top, visit)
 	slices.SortStableFunc(clauses, func(a, b clause) int { return a.pos - b.pos })
 	for _, c := range clauses {
 		for _, e := range c.reads {
 			plain(e)
 		}
 	}
+	late = true
+	for _, e := range holders {
+		plain(e)
+	}
 	out := map[RelOutput]int{}
 	for _, e := range list {
-		if _, ok := out[e.attr()]; !ok && !w.late[e.Column] {
-			out[e.attr()] = len(out)
+		if _, ok := out[w.attr(e)]; !ok && !w.late[e.Column] {
+			out[w.attr(e)] = len(out)
 		}
 	}
 	return out
@@ -1916,12 +2193,27 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 	} else {
 		out = w.ordered(need, nil, mine)
 	}
-	out = w.sortKeys(out, x.MergeKeys, x)
+	below, result := w.belowResult(x, out, target)
+	if result {
+		w.level.lists[ResultAbove{Node: x}] = out
+	} else {
+		below = w.sortKeys(out, x.MergeKeys, x)
+		out = below
+	}
 	defer func(old bool) { w.joinedMembers = old }(w.joinedMembers)
 	w.joinedMembers = w.joinedMembers || len(x.PartitionwiseParents) > 1
-	for _, m := range AppendMembers(x) {
+	members := AppendMembers(x)
+	if len(members) == 0 {
+		return out
+	}
+	if partial, ok := projector(members[0]).(*Aggregate); ok && partial.Mode == AggModePartial {
+		for _, m := range members[1:] {
+			w.sameAttrs(m, members[0], len(columns))
+		}
+	}
+	for _, m := range members {
 		var list []OutputEntry
-		for _, e := range out {
+		for _, e := range below {
 			if e.Home == Node(x) { // computed by each member
 				list = append(list, OutputEntry{Expr: e.Expr, Over: sameRow(m), Home: PrintedNode(m), Type: e.Type})
 				continue
@@ -1933,7 +2225,7 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 			}
 			// A column that is not in the row.
 			for _, leaf := range RecheckLeaves(m) {
-				if len(x.PartitionwiseParents) == 0 || w.members[leafRTID(leaf)] == e.Column.RTID {
+				if len(x.PartitionwiseParents) < 2 || appendMemberRTIDs(x)[leafRTID(leaf)] == e.Column.RTID {
 					list = addEntries(list, OutputEntry{Column: leafOutput(leaf, e.Column.Column)})
 				}
 			}
@@ -1941,4 +2233,50 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 		w.walk(m, list, nil, listExact, true)
 	}
 	return out
+}
+
+// appendMemberRTIDs has the RTIDs of the partitioned tables of x for those of the
+// scans of their partitions.
+func appendMemberRTIDs(x *SetOp) map[int32]int32 {
+	out := map[int32]int32{}
+	for _, p := range appendParents(x) {
+		forEachPlanNode(p, func(n Node) bool {
+			if isTargetLeaf(n) {
+				out[leafRTID(n)] = p.RTID
+			}
+			return true
+		})
+	}
+	return out
+}
+
+// ResultAbove stands in PlanTargets for the Result above an Append or a Sort.
+type ResultAbove struct{ Node }
+
+// HashAbove stands in PlanTargets for the Hash over a subquery that has no Subquery
+// Scan.
+type HashAbove struct{ Node }
+
+// belowResult is the target list of x if a Result above it computes the list
+// target: an Append does not project (create_projection_plan). For a partitioned
+// table apply_scanjoin_target_to_paths gives target to the partitions.
+func (w *targetWalker) belowResult(x *SetOp, list []OutputEntry, target bool) ([]OutputEntry, bool) {
+	parents := appendParents(x)
+	if !target || !isMemberAppend(x) && !x.IsUnionAllAppendRel() || len(parents) > 1 || x.SubpartitionMerge || parents[0].partitionsTable() {
+		return nil, false
+	}
+	below := w.inputsOf(list, x)
+	if slices.ContainsFunc(list, func(e OutputEntry) bool { return e.Home == Node(x) && e.Expr != nil }) {
+		if w.level.attrs == nil {
+			w.level.attrs = w.attrs(x, list, nil)
+		}
+		below = w.ordered(below, nil, func(OutputEntry) bool { return true })
+	}
+	below = w.sortKeys(below, x.MergeKeys, x)
+	return below, !slices.EqualFunc(below, list, sameEntry)
+}
+
+// partitionsTable says that x has the partitions of a table, not its children.
+func (x *SetOp) partitionsTable() bool {
+	return x.partitioned != nil && len(x.partitioned.root.PartitionKey) > 0
 }

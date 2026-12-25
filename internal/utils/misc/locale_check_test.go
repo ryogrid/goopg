@@ -42,3 +42,12 @@ func TestLocaleAvailable(t *testing.T) {
 		t.Errorf("check message: %v", err)
 	}
 }
+
+// en_US.UTF-8, the LANG of a macOS terminal, is a directory of /usr/share/locale there.
+func TestLocaleDirOf(t *testing.T) {
+	for goos, want := range map[string]string{"linux": "/usr/lib/locale", "darwin": "/usr/share/locale"} {
+		if got := localeDirOf(goos); got != want {
+			t.Errorf("%s: %s", goos, got)
+		}
+	}
+}

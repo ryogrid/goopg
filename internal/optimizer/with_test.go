@@ -194,8 +194,8 @@ func TestPlanRecursiveCTEAggregateInRecursiveMemberRejected(t *testing.T) {
 	if !ok {
 		t.Fatalf("err type=%T, want *PlanError", err)
 	}
-	if pe.Code != "0A000" {
-		t.Errorf("code=%s, want 0A000", pe.Code)
+	if pe.Code != "42P19" {
+		t.Errorf("code=%s, want 42P19", pe.Code)
 	}
 	if !strings.Contains(pe.Message, "aggregate") {
 		t.Errorf("message=%q, want aggregate mention", pe.Message)

@@ -612,6 +612,11 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	for i, it := range items {
 		bindings[i], scans[i], infos[i] = it.binding, it.node, it.info
 		infos[i].trivialTarget = infos[i].localFilter == nil && trivialSubqueryTarget(scans[i], it.binding.alias, prob.selectColumns, prob.neededCols)
+		if sub, ok := scans[i].(*SubqueryScan); ok && infos[i].isSemiAntiSyntheticLeaf {
+			// Of the subquery of an IN or EXISTS only the join clauses read
+			// columns, and not the select list.
+			infos[i].trivialTarget = infos[i].localFilter == nil && !sub.resjunk && sub.appendRel == nil && len(sub.Output()) == 1
+		}
 		if infos[i].trivialTarget {
 			scans[i].(*SubqueryScan).trivial = true
 		}
@@ -745,6 +750,8 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	s.queryPathkeys, s.queryPathkeysCut = prob.queryPathkeys, prob.queryPathkeysCut
 	if lo == 0 && hi == len(prob.bindings) {
 		s.queryPathkeys = s.pathkeyUsefulnessFor(RelSet(1)<<uint(s.nrels) - 1).dropRedundant(s.queryPathkeys)
+	} else {
+		s.partOfQuery = true
 	}
 	s.groupPathkeys, s.distinctPathkeys = prob.groupPathkeys, prob.distinctPathkeys
 	// M0146-0005b: set_cte_pathlist's converted pathkeys on the CTE-scan
