@@ -1,0 +1,83 @@
+Limit
+  ->  Append
+        ->  Merge Append
+              Sort Key: lv_2.t, lv_2.d
+              ->  Index Only Scan using lv_a1_t_d_idx on lv_a1 lv_2
+              ->  Index Only Scan using lv_a2_t_d_idx on lv_a2 lv_3
+        ->  Merge Append
+              Sort Key: lv_5.t, lv_5.d
+              ->  Index Only Scan using lv_b1_t_d_idx on lv_b1 lv_5
+              ->  Index Only Scan using lv_b2_t_d_idx on lv_b2 lv_6
+300|ba5b549826ba54e2ab756b561441a082
+Append
+  ->  Merge Append
+        Sort Key: lv_2.t, lv_2.d
+        ->  Index Only Scan using lv_a1_t_d_idx on lv_a1 lv_2
+        ->  Index Only Scan using lv_a2_t_d_idx on lv_a2 lv_3
+  ->  Merge Append
+        Sort Key: lv_5.t, lv_5.d
+        ->  Index Only Scan using lv_b1_t_d_idx on lv_b1 lv_5
+        ->  Index Only Scan using lv_b2_t_d_idx on lv_b2 lv_6
+20000|769e599b183b72abb450e836397c0b7f
+Limit
+  ->  Append
+        ->  Merge Append
+              Sort Key: rv_2.t, rv_2.d
+              ->  Index Only Scan using rv_a1_t_d_idx on rv_a1 rv_2
+              ->  Index Only Scan using rv_a2_t_d_idx on rv_a2 rv_3
+        ->  Merge Append
+              Sort Key: rv_5.t, rv_5.d
+              ->  Index Only Scan using rv_b1_t_d_idx on rv_b1 rv_5
+              ->  Index Only Scan using rv_b2_t_d_idx on rv_b2 rv_6
+        ->  Index Only Scan using rv_c_t_d_idx on rv_c rv_7
+300|8bfc9713037b257915fa440bc7013594
+Limit
+  ->  Append
+        ->  Index Only Scan Backward using rv_c_t_d_idx on rv_c rv_7
+        ->  Merge Append
+              Sort Key: rv_5.t DESC, rv_5.d DESC
+              ->  Index Only Scan Backward using rv_b1_t_d_idx on rv_b1 rv_5
+              ->  Index Only Scan Backward using rv_b2_t_d_idx on rv_b2 rv_6
+        ->  Merge Append
+              Sort Key: rv_2.t DESC, rv_2.d DESC
+              ->  Index Only Scan Backward using rv_a1_t_d_idx on rv_a1 rv_2
+              ->  Index Only Scan Backward using rv_a2_t_d_idx on rv_a2 rv_3
+300|1ff05d27c56f7f053be1ef9d728406f0
+Limit
+  ->  GroupAggregate
+        Group Key: rv.t, rv.d
+        ->  Append
+              ->  Merge Append
+                    Sort Key: rv_2.t, rv_2.d
+                    ->  Index Only Scan using rv_a1_t_d_idx on rv_a1 rv_2
+                    ->  Index Only Scan using rv_a2_t_d_idx on rv_a2 rv_3
+              ->  Merge Append
+                    Sort Key: rv_5.t, rv_5.d
+                    ->  Index Only Scan using rv_b1_t_d_idx on rv_b1 rv_5
+                    ->  Index Only Scan using rv_b2_t_d_idx on rv_b2 rv_6
+              ->  Index Only Scan using rv_c_t_d_idx on rv_c rv_7
+300|ded5dfbb8f75ceb26f785f004653183f
+Limit
+  ->  Append
+        ->  Merge Append
+              Sort Key: rv_2.t, rv_2.d
+              ->  Index Scan using rv_a1_t_d_idx on rv_a1 rv_2
+                    Filter: (v < 5000)
+              ->  Index Scan using rv_a2_t_d_idx on rv_a2 rv_3
+                    Filter: (v < 5000)
+        ->  Merge Append
+              Sort Key: rv_5.t, rv_5.d
+              ->  Index Scan using rv_b1_t_d_idx on rv_b1 rv_5
+                    Filter: (v < 5000)
+              ->  Index Scan using rv_b2_t_d_idx on rv_b2 rv_6
+                    Filter: (v < 5000)
+        ->  Index Scan using rv_c_t_d_idx on rv_c rv_7
+              Filter: (v < 5000)
+300|086eb1e4c3ed29d598eeef1242c4c602
+300|8bfc9713037b257915fa440bc7013594
+700|8ca258c2208b170016b02ab1bc2b3731
+20000|bdb648085204ac2f5921689f1569fe47
+900|02b3a2bb76b959765ef5ce5e75cfca05
+5000|b9b77ee71c3ea9d657180c890162d37b
+200|c871bb834d26d96d3986d936f1881b7b
+1|d3583b72503a493b09579f9555b408dd

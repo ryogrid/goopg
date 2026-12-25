@@ -609,6 +609,7 @@ var fdwUpstreamReasons = map[string]string{
 	"cte":           "goopg shows a data-modifying WITH as a node of its own",
 	"inherit":       "goopg plans an UPDATE or DELETE of an inheritance tree for every member, and PostgreSQL one join with an Append",
 	"partitionwise": "goopg has no partitionwise aggregation",
+	"decided": "left as it is: another member of an equivalence class is named, or paths of equal cost are taken in another order; the rows and the traffic are the same",
 
 	// Partitioned tables (TestPort_PostgresFdwSharding).
 	"single":    "goopg plans the only partition that is left like a plain foreign table, so it also sends the LIMIT or the aggregate; PostgreSQL's upper relations belong to the parent",

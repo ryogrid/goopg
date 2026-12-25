@@ -153,6 +153,9 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 			plain = append(plain, ri.clause)
 		}
 	}
+	if j.Type == parser.JoinSemi {
+		j.OnSel = s.semiAntiJoinFactorsFor(outer, inner, j.Type, clauses).outerMatchFrac
+	}
 	slices.SortStableFunc(j.On, func(a, b Expr) int { return a.Pos() - b.Pos() })
 	j.On = append(j.On, onEqual...)
 	// build_joinrel_restrictlist appends the clauses of equivalence classes.
