@@ -863,6 +863,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			// statement's es_output_cid.
 			ectx.CommandCounterIncrement()
 			ectx.CmdID = ectx.GetCurrentCommandId(true)
+		ectx.CloseSubPlans()
 		ectx.CTERowCache = nil
 		ectx.CTEStableCache = nil
 		ectx.DeadlockVictim = false

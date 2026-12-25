@@ -9511,8 +9511,12 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// (oracle: `->  WorkTable Scan on t t_1`), never as a CTE Scan, and
 		// gives it no `CTE <name>` section of its own.
 		if isRecursiveSelfRef(p) {
-			if p.Alias != "" && p.Alias != p.Name {
-				return fmt.Sprintf("WorkTable Scan on %s %s", explainIdent(p.Name), explainIdent(p.Alias))
+			alias := p.Alias
+			if name := nm.disambiguatedName(n); name != "" {
+				alias = name
+			}
+			if alias != "" && alias != p.Name {
+				return fmt.Sprintf("WorkTable Scan on %s %s", explainIdent(p.Name), explainIdent(alias))
 			}
 			return fmt.Sprintf("WorkTable Scan on %s", p.Name)
 		}

@@ -390,6 +390,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-52 (done) `1::date`, `true::date`, `1.5::date` returned the number: a cast between built-in types that does not exist is the error 42846 of parse analysis now
 - [x] P17-49 (done) A row that does not belong to the partition it is inserted into was refused with `moving row to another partition during a BEFORE FOR EACH ROW trigger` though the trigger had not changed it
 - [ ] P17-53 `col = ANY ('{a,b}'::type[])` does not use the index if col is `name` or `char(n)`, or a `text` compared with a `bpchar[]` (`varchar` with `text[]`, and elements in quotes, are done)
+- [x] P17-54 (done) WITH RECURSIVE: only one non-recursive arm was accepted, more than 1000 rounds failed, two references to a volatile recursive query read different rows, a self-reference in a wrong place read a table of the same name, and the items had to stand in order
+- [ ] P17-55 `FOR r IN query LOOP` in PL/pgSQL reads the whole query before the first round: an endless query with EXIT in the loop takes all memory, and functions of the query run for rows that the loop never reaches
 - [ ] P17-44 COPY FROM into a partitioned table stops at the first bad row; PostgreSQL finds the partitions of a batch of rows before it stores them and may report the error of a later row (no wrong data)
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts

@@ -358,7 +358,13 @@ func (c *permCollector) with(w *parser.WithClause, sc *permScope) {
 			set(cte, &permOutput{open: true})
 		}
 	}
-	for _, cte := range w.CTEs {
+	ctes := slices.Clone(w.CTEs)
+	if items, err := w.Items(); err == nil {
+		for i, it := range items {
+			ctes[i] = it.CommonTableExpr
+		}
+	}
+	for _, cte := range ctes {
 		if cte.DMLBody != nil {
 			set(cte, c.statement(cte.DMLBody, sc))
 		} else if cte.Query != nil {

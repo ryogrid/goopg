@@ -17736,6 +17736,9 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	ps.KeepAppendRelsWhole = true
 	// A leading WITH (M0146-0085): its CTEs are visible to the USING source,
 	// ON and WHEN clauses; data-modifying ones run first, as for DELETE.
+	if s.With != nil && s.With.Recursive {
+		return nil, &PlanError{Pos: -1, Code: "0A000", Message: "WITH RECURSIVE is not supported for MERGE statement"}
+	}
 	restore, dmlPlans, err := preplanWithClause(s.With, s, cat, ps, scope)
 	if err != nil {
 		return nil, err
