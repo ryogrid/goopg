@@ -69,6 +69,7 @@ func newFdwDemo(t *testing.T, coord, shards tapnode.Flavor, orders int, proxied 
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)
 	d := &fdwDemo{t: t, bin: postgresFdwBin(t, repo), orders: orders, pprof: map[string]string{}, query: map[string]string{}}
+	t.Setenv("GOTMPDIR", t.TempDir()) // a killed "go run" leaves its directory
 	start := func(name string, flavor tapnode.Flavor) *tapnode.Node {
 		var n *tapnode.Node
 		if flavor == tapnode.PG {

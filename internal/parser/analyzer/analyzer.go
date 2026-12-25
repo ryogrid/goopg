@@ -79,6 +79,8 @@ type scope struct {
 	// nil for pre-M0016 callers — every existing test path goes
 	// straight through to lookupTable. See M0016-0001.
 	ctes map[string]*catalog.Table
+	// futureCTEs are those of the WITH clause being analyzed that are not visible yet.
+	futureCTEs []parser.WithItem
 	// hidden are the entries of this level's range table that cannot be
 	// referenced from here. They are for error messages only.
 	hidden []hiddenRel
@@ -608,7 +610,7 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 		}
 	}
 	if s.OnConflict != nil {
-		if err := analyzeOnConflict(s.OnConflict, tbl, cat, s.Target.Alias); err != nil {
+		if err := analyzeOnConflict(s.OnConflict, tbl, cat, s.Target.Alias, cteCtx); err != nil {
 			return err
 		}
 	}
@@ -651,7 +653,7 @@ func checkInsertRowLength(s *parser.InsertStmt, tbl *catalog.Table, cat catalog.
 // inserted-row "view" upstream exposes via the EXCLUDED keyword.
 // The pseudo-table is registered as `qualifiedOnly` so bare column
 // references continue to resolve unambiguously to the target side.
-func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat catalog.Catalog, targetAlias string) error {
+func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat catalog.Catalog, targetAlias string, with *scope) error {
 	// `ON CONFLICT DO UPDATE …` requires a conflict target. Mirrors
 	// upstream's "ON CONFLICT DO UPDATE requires inference
 	// specification or constraint name" diagnostic (42601 there).
@@ -736,7 +738,8 @@ func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat cata
 		primaryRel.blockOriginalName = true
 	}
 	ctx := &scope{
-		cat: cat,
+		cat:    cat,
+		parent: with,
 		rels: []scopeRel{
 			primaryRel,
 			{table: tbl, alias: "excluded", qualifiedOnly: true},
@@ -3040,7 +3043,17 @@ func resolveTable(ctx *scope, rv parser.RangeVar) (*catalog.Table, error) {
 			return &cp, nil
 		}
 	}
-	return lookupTable(ctx.cat, rv)
+	tbl, err := lookupTable(ctx.cat, rv)
+	if ae, ok := err.(*AnalyzeError); ok && ae.Code == "42P01" && rv.Subquery == nil && rv.Schema == "" {
+		for s := ctx; s != nil; s = s.parent {
+			if slices.ContainsFunc(s.futureCTEs, func(it parser.WithItem) bool { return it.Name == rv.Name }) {
+				ae.Detail = fmt.Sprintf("There is a WITH item named %q, but it cannot be referenced from this part of the query.", rv.Name)
+				ae.Hint = "Use WITH RECURSIVE, or re-order the WITH items to remove forward references."
+				break
+			}
+		}
+	}
+	return tbl, err
 }
 
 // cte finds the WITH query called name, the innermost first.
@@ -3053,138 +3066,33 @@ func (s *scope) cte(name string) *catalog.Table {
 	return nil
 }
 
-// analyzeWith populates ctx.ctes from a WITH clause. Each CTE's
-// inner SELECT is recursively analyzed under ctx so a later CTE
-// in the same list can reference an earlier one (left-to-right
-// visibility, matching PostgreSQL). The synthetic *catalog.Table
-// for each CTE mirrors synthesizeSubqueryTable's column-naming
-// chain — explicit alias → derived name → `?column?N` — overridden
-// by the optional `(col, ...)` alias list when present.
-//
-// Stage A restrictions enforced here:
-//   - WITH RECURSIVE → analyzed with the CTE self-reference allowed
-//     (planner enforces UNION ALL requirement).
-//   - Duplicate CTE name within the same WITH list → 42710.
-//   - Column-alias arity mismatch → 42P10 (invalid_column_reference).
-
-// analyzeRecursiveCTE analyzes a WITH RECURSIVE CTE body. It analyzes
-// the anchor (left side of UNION ALL) first to determine the output
-// columns, registers the CTE in the scope, then analyzes the recursive
-// member (right side) with the CTE self-reference visible.
-func analyzeRecursiveCTE(cte *parser.CommonTableExpr, ctx *scope) error {
-	// PostgreSQL rejects DML inside a WITH RECURSIVE body with
-	// "recursive query must not contain data-modifying statements" (42P19).
-	if cte.DMLBody != nil {
-		return analyzeError(cte.Pos(), "42P19",
-			fmt.Sprintf("recursive query %q must not contain data-modifying statements", cte.Name))
-	}
-	body := cte.Query
-	// PostgreSQL allows both UNION and UNION ALL for recursive CTEs.
-	// Only fall back to the non-recursive path when there is no set operation
-	// (body.SetOp == nil) or the set operation is not UNION-family (Intersect/Except).
-	if body.SetOp == nil || body.SetOp.Type != parser.SetOpUnion {
-		// No recursive self-join — just analyse the body as a
-		// regular CTE.
-		if err := analyzeSelectWithParent(body, ctx.cat, ctx); err != nil {
-			return err
-		}
-		return registerAnalyzedCTE(cte, ctx)
-	}
-
-	// Analyze the anchor (left side) without the CTE in scope.
-	saved := body.SetOp
-	body.SetOp = nil
-	if err := analyzeSelectWithParent(body, ctx.cat, ctx); err != nil {
-		body.SetOp = saved
+// analyzeRecursiveCTE is analyzeCTE for a query that refers to itself. Its
+// non-recursive term says which columns the recursive one sees.
+func analyzeRecursiveCTE(item parser.WithItem, ctx *scope) error {
+	inner := &scope{cat: ctx.cat, parent: ctx, ctes: map[string]*catalog.Table{}}
+	if err := analyzeWith(item.With, inner, false); err != nil {
 		return err
 	}
-	body.SetOp = saved
-
-	// Build columns from the anchor's target list. The anchor is the leftmost
-	// branch, which is below the grouping node when the body was written
-	// `((SELECT …) UNION ALL …)`. M0125-0020.
-	anchor := setOpLeftmostBranch(body)
-	innerCtx := &scope{cat: ctx.cat, parent: ctx}
-	var rels []scopeRel
-	if len(anchor.From) > 0 || len(anchor.FromExprs) > 0 {
-		var err error
-		rels, err = buildSelectScopeIn(anchor, innerCtx)
-		if err != nil {
-			return err
-		}
-		innerCtx.rels = rels
-	}
-	var cols []catalog.Column
-	if len(anchor.Targets) == 0 && len(anchor.ValuesRows) > 0 {
-		// VALUES anchor (e.g. VALUES (1) UNION ALL SELECT n+1 ...): no Targets,
-		// so infer columns from the first row. Names are "column1", "column2", ...
-		// and types are "unknown" (the planner resolves exact types). M0097-0062.
-		nCols := len(anchor.ValuesRows[0])
-		cols = make([]catalog.Column, nCols)
-		for i := 0; i < nCols; i++ {
-			cols[i] = catalog.Column{Name: fmt.Sprintf("column%d", i+1), Type: catalog.Type{Name: "unknown"}, Ordinal: i}
-		}
-	} else {
-		cols = make([]catalog.Column, 0, len(anchor.Targets))
-		for _, tgt := range anchor.Targets {
-			// A top-level `*` / `t.*` must be expanded to concrete columns —
-			// analyzeExpr rejects a bare StarExpr. Mirrors registerAnalyzedCTE.
-			if star, ok := tgt.Expr.(*parser.StarExpr); ok {
-				cols = append(cols, expandInnerStarColumns(star, innerCtx)...)
-				continue
-			}
-			name := tgt.Alias
-			if name == "" {
-				name = deriveAnalyzerTargetName(tgt.Expr)
-			}
-			if name == "" {
-				name = fmt.Sprintf("?column?%d", len(cols)+1)
-			}
-			typ, err := analyzeExpr(tgt.Expr, innerCtx)
-			if err != nil {
-				return err
-			}
-			cols = append(cols, catalog.Column{Name: name, Type: typ, Ordinal: len(cols)})
-		}
-	}
-	// Apply explicit column alias list (the `(col, ...)` after the CTE name),
-	// matching what registerAnalyzedCTE does for non-recursive CTEs.
-	// Without this, `WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL ...)` registers
-	// the CTE with column name "?column?1" instead of "n", causing the recursive
-	// member to fail with "column n does not exist".
-	if len(cte.Columns) > 0 {
-		// PG (parse_cte.c analyzeCTE): the alias list must be empty or no
-		// LONGER than the output column set; a SHORTER list is allowed and the
-		// trailing columns keep their query-derived names. Only over-aliasing
-		// is the 42P10 error.
-		if len(cte.Columns) > len(cols) {
-			return analyzeError(cte.Pos(), "42P10",
-				fmt.Sprintf("CTE %q has %d column aliases but inner query produces %d columns", cte.Name, len(cte.Columns), len(cols)))
-		}
-		for i, alias := range cte.Columns {
-			cols[i].Name = alias
-		}
-	}
-	colAliases := make([]string, len(cols))
-	for i, c := range cols {
-		colAliases[i] = c.Name
-	}
-	ctx.ctes[cte.Name] = &catalog.Table{
-		Name:              cte.Name,
-		Columns:           cols,
-		Virtual:           true,
-		ViewColumnAliases: colAliases,
-	}
-
-	// Analyze the recursive member (right side) with the CTE visible.
-	if err := analyzeSelectWithParent(body.SetOp.Right, ctx.cat, ctx); err != nil {
+	if err := analyzeSelectWithParent(item.Left, ctx.cat, inner); err != nil {
 		return err
 	}
-	return nil
+	left := *item.CommonTableExpr
+	left.Query = item.Left
+	if err := registerAnalyzedCTE(&left, inner); err != nil {
+		return err
+	}
+	tbl := inner.ctes[item.Name]
+	delete(inner.ctes, item.Name)
+	tbl.Virtual = true
+	for _, c := range tbl.Columns {
+		tbl.ViewColumnAliases = append(tbl.ViewColumnAliases, c.Name)
+	}
+	ctx.ctes[item.Name] = tbl
+	return analyzeSelectWithParent(item.Right, ctx.cat, inner)
 }
 
-// analyzeWith registers a WITH list in ctx. stmtRoot says whether the
-// clause belongs to the statement being analyzed rather than to a nested
+// analyzeWith registers a WITH list in ctx (transformWithClause). stmtRoot says whether
+// the clause belongs to the statement being analyzed rather than to a nested
 // query level; only a root WITH may contain a data-modifying CTE (see the
 // dataModifyingCTENotTopLevel check below). M0125-0051.
 func analyzeWith(with *parser.WithClause, ctx *scope, stmtRoot bool) error {
@@ -3194,21 +3102,21 @@ func analyzeWith(with *parser.WithClause, ctx *scope, stmtRoot bool) error {
 	if ctx.ctes == nil {
 		ctx.ctes = make(map[string]*catalog.Table, len(with.CTEs))
 	}
-	for _, cte := range with.CTEs {
-		nameKey := cte.Name
-		if _, exists := ctx.ctes[nameKey]; exists {
-			return analyzeError(cte.Pos(), "42710", fmt.Sprintf("duplicate CTE name %q", cte.Name))
-		}
-
-		if with.Recursive {
-			// For WITH RECURSIVE, the CTE body must be UNION ALL.
-			// Register the CTE name before analyzing so the
-			// recursive member's self-reference resolves.
-			if err := analyzeRecursiveCTE(cte, ctx); err != nil {
+	items, err := with.Items()
+	if err != nil {
+		we := err.(*parser.WithError)
+		return analyzeError(we.Pos, we.Code, we.Message)
+	}
+	defer func() { ctx.futureCTEs = nil }()
+	for i, item := range items {
+		cte := item.CommonTableExpr
+		if item.Recursive {
+			if err := analyzeRecursiveCTE(item, ctx); err != nil {
 				return err
 			}
 			continue
 		}
+		ctx.futureCTEs = items[i:]
 
 		if cte.DMLBody != nil {
 			if !stmtRoot {
@@ -3229,9 +3137,6 @@ func analyzeWith(with *parser.WithClause, ctx *scope, stmtRoot bool) error {
 			// the outer query knows the name exists. IsDMLCTE lets
 			// resolveColumnRefTypeAt accept any column ref on this
 			// table without strict validation.
-			if ctx.ctes == nil {
-				ctx.ctes = make(map[string]*catalog.Table)
-			}
 			ctx.ctes[cte.Name] = &catalog.Table{Name: cte.Name, IsDMLCTE: true}
 			continue
 		}
@@ -3301,13 +3206,7 @@ func registerAnalyzedCTE(cte *parser.CommonTableExpr, ctx *scope) error {
 				innerCols = append(innerCols, expandInnerStarColumns(star, innerCtx)...)
 				continue
 			}
-			name := tgt.Alias
-			if name == "" {
-				name = deriveAnalyzerTargetName(tgt.Expr)
-			}
-			if name == "" {
-				name = fmt.Sprintf("?column?%d", len(innerCols)+1)
-			}
+			name := parser.OutputName(tgt)
 			typ, err := analyzeExpr(tgt.Expr, innerCtx)
 			if err != nil {
 				return err
@@ -3323,7 +3222,7 @@ func registerAnalyzedCTE(cte *parser.CommonTableExpr, ctx *scope) error {
 		// NULL, NULL, NULL WHERE false)` empty-pattern CTE (AC-002).
 		if len(cte.Columns) > len(innerCols) {
 			return analyzeError(cte.Pos(), "42P10",
-				fmt.Sprintf("CTE %q has %d column aliases but inner query produces %d columns", cte.Name, len(cte.Columns), len(innerCols)))
+				fmt.Sprintf("WITH query %q has %d columns available but %d columns specified", cte.Name, len(innerCols), len(cte.Columns)))
 		}
 		for i, alias := range cte.Columns {
 			innerCols[i].Name = alias
@@ -3497,7 +3396,7 @@ func applyRangeVarColumnAliases(rv parser.RangeVar, tbl *catalog.Table) *catalog
 // Column naming follows upstream's `transformTargetEntry`
 // fallback chain: explicit `AS alias` first, then derived names
 // (bare ColumnRef → column name; FuncCall → function name);
-// otherwise `?column?N`. Types come from analyzeExpr against an
+// otherwise `?column?`. Types come from analyzeExpr against an
 // inner scope built from the subquery's own FROM clause.
 //
 // v0 does not support full LATERAL analysis, but accepts the LATERAL
@@ -3626,13 +3525,7 @@ func synthesizeSubqueryTable(cat catalog.Catalog, rv parser.RangeVar, outerCtx *
 				}
 			}
 		}
-		name := tgt.Alias
-		if name == "" {
-			name = deriveAnalyzerTargetName(tgt.Expr)
-		}
-		if name == "" {
-			name = fmt.Sprintf("?column?%d", len(cols)+1)
-		}
+		name := parser.OutputName(tgt)
 		typ, err := analyzeExpr(tgt.Expr, innerCtx)
 		if err != nil {
 			return nil, err
@@ -3670,24 +3563,6 @@ func setOpLeftmostBranch(s *parser.SelectStmt) *parser.SelectStmt {
 		s = s.SetOpOperand
 	}
 	return s
-}
-
-// deriveAnalyzerTargetName mirrors executor.deriveTargetName for
-// the analyzer's synthetic-table flow. Bare ColumnRef returns
-// its column name; FuncCall returns its lower-cased function
-// name; everything else returns the empty string and the
-// caller falls back to `?column?N`.
-func deriveAnalyzerTargetName(e parser.Expr) string {
-	switch x := e.(type) {
-	case *parser.ColumnRef:
-		return x.Column
-	case *parser.FuncCall:
-		if x.Operator != nil {
-			return ""
-		}
-		return x.Name.Name
-	}
-	return ""
 }
 
 func buildSelectScope(s *parser.SelectStmt, cat catalog.Catalog) ([]scopeRel, error) {

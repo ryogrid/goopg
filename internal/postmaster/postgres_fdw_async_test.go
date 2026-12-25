@@ -49,9 +49,6 @@ var fdwAsyncDiffers = differs(map[string][]string{
 	"a nested append is opened after the first requests, which completes those on its connections": {
 		`INSERT INTO insert_tbl (SELECT * FROM async_pt WHERE b < 10 UNION ALL SELECT * FROM async_p1 WHERE a < 1010)`,
 	},
-	"a FOR loop reads all rows before the first turn": {
-		`DO $$ DECLARE r record; n int := 0; BEGIN FOR r IN SELECT * FROM async_pt LOOP n := n + 1; IF n > 150 THEN EXIT; END IF; END LOOP; RAISE NOTICE '%', n; END $$`,
-	},
 })
 
 // startFdwAsync connects to goopg, or to the oracle if one is given, with the

@@ -656,9 +656,16 @@ func (o *upsertOp) insertRows() error {
 				if tableHasTrigger(writeTbl, "before", "update", true) {
 					// The trigger has to see the row that is updated after it.
 					t := o.conflictTarget(rel, cols, conflictPtr)
-					latest, gone, err := (*mergeRow)(nil).lockRow(t)
+					st, failed, latest, err := t.lock()
 					if err != nil {
 						return err
+					}
+					gone, err := t.found(st, failed, "updated")
+					if err != nil {
+						return err
+					}
+					if gone && st == tmSelfModified {
+						continue nextSourceRow // as errConflictRowDone
 					}
 					if gone || latest != nil {
 						rowChanged = true
@@ -696,6 +703,9 @@ func (o *upsertOp) insertRows() error {
 				}
 				m := o.member(writeTbl, rel)
 				if err := o.applyUpdate(rel, writeTbl, cols, conflictPtr, conflictRow, updatedForLeaf, updated); err != nil {
+					if errors.Is(err, errConflictRowDone) {
+						continue nextSourceRow
+					}
 					if !errors.Is(err, errConflictRowChanged) {
 						return err
 					}
@@ -832,6 +842,10 @@ type upsertConflict struct {
 // errConflictRowChanged: the row to update was updated or deleted by another
 // transaction since it was read.
 var errConflictRowChanged = errors.New("conflicting row changed")
+
+// errConflictRowDone: a WITH query that the SET list reads has updated the row, and
+// ExecUpdate leaves it alone.
+var errConflictRowDone = errors.New("conflicting row updated by this command")
 
 // insertArbiterEntry files the row's entry in the arbiter index under the
 // key's stripe lock and reports whether another entry for the key may have been
@@ -1372,7 +1386,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 				if _, err := o.conflictTarget(rel, cols, oldPtr).found(st, f, "updated"); err != nil {
 					return err
 				}
-				return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "unexpected self-updated tuple"}
+				return errConflictRowDone
 			}
 			return errConflictRowChanged
 		}

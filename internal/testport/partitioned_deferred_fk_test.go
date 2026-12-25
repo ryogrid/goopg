@@ -383,9 +383,8 @@ func TestPort_PartitionedAddForeignKeySatisfiedSucceeds(t *testing.T) {
 	}
 }
 
-// A partition can have a deferred foreign key of its own. If the table was
-// rewritten in the transaction, all rows of the partition are checked, and none
-// of the other partitions.
+// A partition can have a deferred foreign key of its own: its rows are checked, and
+// none of the other partitions. The table is not altered while a check is due.
 func TestPort_DeferredFKOfOnePartition(t *testing.T) {
 	c := newCluster(t, "partowndeferfk")
 	mustInitStart(t, c)
@@ -400,15 +399,19 @@ func TestPort_DeferredFKOfOnePartition(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		sql  string
-		fail bool
+		want string
 	}{
-		{"insert into pa values (1, 1)", false},
-		{"insert into pa values (1, 1); alter table pa alter v type bigint", false},
-		{"insert into pa values (1, 7)", true},
-		{"insert into pa values (1, 7); alter table pa alter v type int", true},
+		{"insert into pa values (1, 1)", ""},
+		{"insert into pa values (1, 1); alter table pa alter v type bigint", `cannot ALTER TABLE "pa1" because it has pending trigger events`},
+		{"insert into pa values (1, 7)", `violates foreign key constraint "own"`},
+		{"insert into pa values (1, 7); alter table pa alter v type int", `cannot ALTER TABLE "pa1" because it has pending trigger events`},
 	} {
-		if err := runSQLSimple(t, c, "begin; "+tc.sql+"; commit"); isFKErr(err) != tc.fail || !tc.fail && err != nil {
-			t.Errorf("%s: %v", tc.sql, err)
+		err := runSQLSimple(t, c, "begin; "+tc.sql+"; commit")
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: %v, want %q", tc.sql, err, tc.want)
+		}
+		if err != nil {
+			_ = runSQLSimple(t, c, "rollback")
 		}
 	}
 }

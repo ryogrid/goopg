@@ -4457,7 +4457,32 @@ type RecursiveUnion struct {
 	Recursive Node
 	schema    Schema
 	UnionAll  bool // true = UNION ALL (append all), false = UNION (dedup)
+	Table     *WorkTable
 }
+
+// WorkTable is what the WorkTableScans below a RecursiveUnion read.
+type WorkTable struct{ Name string }
+
+// ReadsWorkTable reports whether a plan reads the working table of a RecursiveUnion around
+// it.
+func ReadsWorkTable(n Node) bool {
+	reads, own := map[*WorkTable]bool{}, map[*WorkTable]bool{}
+	forEachPlanNodeDeep(n, func(x Node) {
+		switch x := x.(type) {
+		case *WorkTableScan:
+			reads[x.Table] = true
+		case *RecursiveUnion:
+			own[x.Table] = true
+		}
+	})
+	for t := range reads {
+		if !own[t] {
+			return true
+		}
+	}
+	return false
+}
+
 
 func (n *RecursiveUnion) Pos() int       { return n.pos }
 func (n *RecursiveUnion) Output() Schema { return n.schema }
@@ -4471,7 +4496,13 @@ type WorkTableScan struct {
 
 	pos    int
 	schema Schema
+	Table  *WorkTable
+	rows   int64 // set_cte_size_estimates
 }
+
+// recursiveWorktableFactor is recursive_worktable_factor, and the rounds that
+// cost_recursive_union counts with.
+const recursiveWorktableFactor = 10
 
 func (n *WorkTableScan) Pos() int       { return n.pos }
 func (n *WorkTableScan) Output() Schema { return n.schema }
