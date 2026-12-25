@@ -4037,6 +4037,8 @@ func coerceDatumToType(ctx *Context, v Datum, typ catalog.Type, pos int, subject
 		case KindInt:
 			return numericFromInt(v.Int), nil
 		}
+	case isFloatSourceType(tn) && (v.Kind == KindNumeric || v.Kind == KindInt):
+		return evalCast(v, tn, pos, ctx)
 	case isTextTypeName(tn):
 		switch v.Kind {
 		case KindString:

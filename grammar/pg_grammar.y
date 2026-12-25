@@ -2522,11 +2522,11 @@ a_expr:
 			{
 				$$ = NewIsBoolExpr($<p>2, $1, false, false, true)
 			}
-	| a_expr IS DISTINCT FROM b_expr %prec IS
+	| a_expr IS DISTINCT FROM a_expr %prec IS
 			{
 				$$ = NewIsDistinctFromExpr($<p>2, $1, $5, false)
 			}
-	| a_expr IS NOT DISTINCT FROM b_expr %prec IS
+	| a_expr IS NOT DISTINCT FROM a_expr %prec IS
 			{
 				$$ = NewIsDistinctFromExpr($<p>2, $1, $6, true)
 			}

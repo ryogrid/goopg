@@ -7758,7 +7758,8 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 		name = "varchar"
 	case "char", "character":
 		if len(lt.Args) == 0 {
-			return "", "", false
+			lit, ok = sameTypeArrayConst(lt, list)
+			return "", lit, ok
 		}
 		name = "bpchar"
 	}
@@ -7830,7 +7831,8 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 		}
 		typ = "date"
 	default:
-		return "", "", false
+		lit, ok = sameTypeArrayConst(lt, list)
+		return "", lit, ok
 	}
 	if len(list) == 1 {
 		if _, isNull := list[0].(*optimizer.NullConst); isNull {
@@ -7840,6 +7842,81 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 	}
 	body := "{" + strings.Join(elems, ",") + "}"
 	return cast, "'" + strings.ReplaceAll(body, "'", "''") + "'::" + typ + "[]", true
+}
+
+// sameTypeArrayConst renders constants of the type lt as one array Const. The text
+// of an element and the name of the type are those of the single constant,
+// `'1 day'::interval`.
+func sameTypeArrayConst(lt catalog.Type, list []optimizer.Expr) (string, bool) {
+	pc := parsefunc.NewCatalog(nil)
+	oid := pc.TypeOID(lt)
+	if oid == 0 || len(list) == 0 {
+		return "", false
+	}
+	typ := ""
+	switch lt.Name {
+	case "name", "oid":
+		typ = lt.Name
+	case "char":
+		typ = `"char"`
+	}
+	own := typ
+	elems := make([]string, len(list))
+	for i, e := range list {
+		if _, isNull := e.(*optimizer.NullConst); isNull {
+			elems[i] = "NULL"
+			continue
+		}
+		if own != "" {
+			switch c := literalOf(e).(type) {
+			case *optimizer.IntegerConst:
+				if own != "oid" {
+					return "", false
+				}
+				elems[i] = strconv.FormatInt(c.Value, 10)
+				continue
+			case *optimizer.StringConst:
+				if own != "oid" {
+					elems[i] = arrayOutElem(c.Value)
+					continue
+				}
+			}
+		}
+		text, ok := unknownLiteralText(e, lt)
+		if !ok {
+			switch literalOf(e).(type) {
+			case *optimizer.StringConst, *optimizer.TypedStringLit:
+			default:
+				return "", false
+			}
+			if t, known := optimizer.ExprResultType(e); !known || pc.TypeOID(t) != oid {
+				return "", false
+			}
+			text = formatExprQual(e, nil, false)
+		}
+		at := strings.LastIndex(text, "'::")
+		if at < 1 || text[0] != '\'' {
+			return "", false
+		}
+		if t := text[at+3:]; typ == "" {
+			typ = t
+		} else if typ != t {
+			return "", false
+		}
+		elems[i] = arrayOutElem(strings.ReplaceAll(text[1:at], "''", "'"))
+	}
+	if typ == "" {
+		return "", false
+	}
+	return quoteLiteral("{"+strings.Join(elems, ",")+"}") + "::" + typ + "[]", true
+}
+
+// literalOf is the literal below an implicit cast or that of a typed constant.
+func literalOf(e optimizer.Expr) optimizer.Expr {
+	if c, ok := e.(*optimizer.CastExpr); ok && (!c.Explicit || c.SourceType == optimizer.UnknownTypeName) {
+		return c.Operand
+	}
+	return e
 }
 
 // arrayOutElem quotes one element the way array_out does: double quotes

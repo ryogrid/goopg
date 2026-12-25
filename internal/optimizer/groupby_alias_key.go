@@ -46,6 +46,24 @@ func qualifiedGroupKey(e parser.Expr) string {
 	return b.String()
 }
 
+// boundGroupKey is parserExprKey plus the column of ctx that each ColumnRef in
+// the expression is: two expressions with the same key compute the same.
+func boundGroupKey(e parser.Expr, ctx *resolveContext) string {
+	var b strings.Builder
+	b.WriteString(parserExprKey(e))
+	ParserColumnRefs(e, func(cr *parser.ColumnRef) {
+		b.WriteByte('|')
+		if r, err := resolveColumnRef(cr, ctx); err == nil {
+			if k, ok := exprIdentityKey(r, scopeIgnore); ok {
+				b.WriteString(k)
+				return
+			}
+		}
+		b.WriteString(cr.Schema + "." + cr.Table)
+	})
+	return b.String()
+}
+
 // qualifiedAggregateCallKey is aggregateCallKey plus the table/schema
 // qualifiers of every ColumnRef inside the call — arguments, FILTER, the
 // in-argument ORDER BY — in walk order. aggregateCallKey builds its argument
