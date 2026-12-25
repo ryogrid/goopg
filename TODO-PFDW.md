@@ -380,10 +380,10 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-36 (done) Two conditions of an outer join on one column of its inner side (`a LEFT JOIN b ON a.v = b.x AND a.k = b.x`): one of them was not checked in a nested loop
 - [x] P17-37 (done) Two columns of a subquery, WITH query or VALUES with one type became the same parameter of a remote query
 - [x] P17-38 (done) `lag`, `lead`, `first_value`, `last_value` and `nth_value` had the wrong type; a bigint above 2^53 was compared with a double precision without rounding
-- [x] P17-39 (done) `REINDEX CONCURRENTLY` loses rows that are written during the build, `REINDEX TABLE` of a partitioned table and `REINDEX SCHEMA` leave out the partitions
+- [x] P17-39 (done, P14-99) `REINDEX CONCURRENTLY` loses rows that are written during the build, `REINDEX TABLE` of a partitioned table and `REINDEX SCHEMA` leave out the partitions
 - [x] P17-40 (done) `a FULL JOIN b USING (k) RIGHT JOIN c USING (k)` can lose a condition when the FULL JOIN is reduced
 - [ ] P17-41 A btree index stores one spelling for equal values of `numeric` and `double precision` (1.0 and 1.00, 0 and -0); an index-only scan returns it for all of them
-- [x] P17-42 The length of the elements of `bit(n)[]` and `varbit(n)[]` was not checked
+- [x] P17-42 (done) The length of the elements of `bit(n)[]` and `varbit(n)[]` was not checked
 - [x] P17-43 TRUNCATE, DROP, ALTER TABLE, CREATE INDEX, CLUSTER, REINDEX and REFRESH went ahead on a table that an open cursor or the statement around them reads, or that has pending trigger events
 - [ ] P17-44 COPY FROM into a partitioned table stops at the first bad row; PostgreSQL finds the partitions of a batch of rows before it stores them and may report the error of a later row (no wrong data)
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
@@ -519,6 +519,8 @@ data directories of older versions (P14-22 and the like come last).
 ## Wave 5 — large single pieces
 
 - [ ] P14-94 `VACUUM FULL` removes dead rows but does not write the table and its indexes anew: the pages with rows stay as they are and the indexes keep their size (`cluster_rel`; `CLUSTER` is the same work with an order). Nothing of sharding needs it
+- [x] P14-99 `REINDEX CONCURRENTLY` lost rows: goopg has no second scan of the table (`index_validate`), and rows that other sessions inserted or updated during the build were missing in the new index — wrong answers of index scans, duplicates in unique indexes. The build now holds ShareLock to the commit, as `CREATE INDEX CONCURRENTLY` did already. `REINDEX` of a partitioned table or index did nothing at all; it now rebuilds the indexes of the partitions, and this and the SCHEMA and DATABASE forms commit after each relation
+- [ ] P14-100 Both CONCURRENTLY forms therefore stop writers for the time of the build, where PostgreSQL lets them go on; a transaction that has read by the index and then writes can end in a deadlock with it. Needs: the new index in the catalog, not ready, then ready but not valid and kept up by writers; waits for lockers between the steps; a second scan that adds the TIDs that are missing, with the check of unique keys; a wait for older snapshots; the swap (`DefineIndex`, `ReindexRelationConcurrently`)
 - [ ] P14-18 Before-images for the remaining registries, one commit each (§8)
 - [ ] P14-19 View and expression deparser over the query tree (§14)
 - [ ] P15-14 Text search stage A: catalog, regconfig, default configuration

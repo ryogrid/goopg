@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"reflect"
 	"slices"
 	"strings"
 
@@ -222,19 +221,6 @@ func chargeUpperTarget(cp costParams, rel *RelOptInfo, n Node, t targetCost) {
 		}
 	}
 	chargeNodeTarget(cp, n, t)
-}
-
-func hasParserSublink(e parser.Expr) (found bool) {
-	walkParserColumnRefs(reflect.ValueOf(e), func(*parser.ColumnRef) {}, func(e parser.Expr) bool {
-		switch x := e.(type) {
-		case *parser.SubqueryExpr, *parser.ExistsExpr, *parser.ArraySubqueryExpr:
-			found = true
-		case *parser.InExpr:
-			found = found || x.Subquery != nil
-		}
-		return found
-	}, 0)
-	return found
 }
 
 // applyScanJoinTarget is apply_scanjoin_target_to_paths (planner.c) for the
