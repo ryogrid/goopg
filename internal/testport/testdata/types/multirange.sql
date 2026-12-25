@@ -29,3 +29,4 @@ select max(int4range(a,9)), min(int4range(a,9)) from generate_series(1,3) a; sel
 do $$ declare m int4multirange := '{[1,3),[3,5)}'; r int4range; s text := ''; begin raise notice '% % % %', m, m @> 2, lower(m), isempty(m); r := range_merge(m); m := m - int4multirange(int4range(2,3)); raise notice '% %', r, m; for r in select unnest(m) loop s := s || r; end loop; raise notice '%', s; end $$;
 prepare p as select $1 && int4range(1,9) from (select 1) s where int4range(1,5) @> $2; execute p('{[1,8)}',2); prepare q(int4multirange) as select $1 @> 3; execute q('{[1,8)}');
 drop type fr; drop type tr; drop table mr;
+explain (verbose, costs off) select int4range(1,5)*int4range(2,9), '[1,5)'::int4range && '[2,3)', '{[1,2)}'::int4multirange + '{[2,3)}', upper(int4range(1,5)), '1.1.1.1'::inet + 1, '(1,2)'::point + '(1,1)'::point;
