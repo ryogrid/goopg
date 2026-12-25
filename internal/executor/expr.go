@@ -4220,85 +4220,28 @@ func compareRowElem(a, b string) int {
 // compareRowStrings compares two PostgreSQL composite-type (row) strings.
 // Elements are compared in order; numeric elements use numeric comparison.
 // Returns 0 if not recognizable as row format, falling back to lexicographic.
-// splitArrayElements splits a PostgreSQL array literal "{e1,e2,...}" into elements.
-// Handles nested arrays like "{{1,2},{3,4}}" and quoted elements.
-func splitArrayElements(s string) []string {
-	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
-		return nil
-	}
-	inner := s[1 : len(s)-1]
-	if inner == "" {
-		return []string{}
-	}
-	var elems []string
-	depth := 0
-	inQuote := false
-	start := 0
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if inQuote {
-			if c == '"' {
-				if i+1 < len(inner) && inner[i+1] == '"' {
-					i++
-				} else {
-					inQuote = false
-				}
-			}
-			continue
-		}
-		switch c {
-		case '"':
-			inQuote = true
-		case '{':
-			depth++
-		case '}':
-			depth--
-		case ',':
-			if depth == 0 {
-				elems = append(elems, inner[start:i])
-				start = i + 1
-			}
-		}
-	}
-	elems = append(elems, inner[start:])
-	return elems
-}
-
-// compareArrayStrings compares two PostgreSQL array literals element-wise.
-// Nested arrays are compared recursively; scalar elements use numeric comparison.
+// compareArrayStrings is array_cmp over the texts of two arrays.
 func compareArrayStrings(a, b string) int {
-	ae := splitArrayElements(a)
-	be := splitArrayElements(b)
-	if ae == nil || be == nil {
+	x, ok1 := parseMDArrayText(a, ',')
+	y, ok2 := parseMDArrayText(b, ',')
+	if !ok1 || !ok2 {
 		return strings.Compare(a, b)
 	}
-	n := len(ae)
-	if len(be) < n {
-		n = len(be)
-	}
-	for i := 0; i < n; i++ {
-		ea, eb := ae[i], be[i]
-		var c int
-		// array_cmp puts NULL last too.
-		if an, bn := strings.EqualFold(ea, "null"), strings.EqualFold(eb, "null"); an || bn {
-			switch {
-			case an && !bn:
-				return 1
-			case bn && !an:
-				return -1
-			}
+	for i := 0; i < len(x.elems) && i < len(y.elems); i++ {
+		switch xn, yn := x.elems[i].isNull(), y.elems[i].isNull(); {
+		case xn && yn:
 			continue
+		case xn:
+			return 1
+		case yn:
+			return -1
 		}
-		if len(ea) > 0 && ea[0] == '{' && len(eb) > 0 && eb[0] == '{' {
-			c = compareArrayStrings(ea, eb)
-		} else {
-			c = compareRowElem(ea, eb)
-		}
-		if c != 0 {
+		if c := compareRowElem(x.elems[i].Text, y.elems[i].Text); c != 0 {
 			return c
 		}
 	}
-	return len(ae) - len(be)
+	return cmp.Or(cmp.Compare(len(x.elems), len(y.elems)), cmp.Compare(len(x.dims), len(y.dims)),
+		slices.Compare(x.dims, y.dims), slices.Compare(x.lbounds, y.lbounds))
 }
 
 func compareRowStrings(a, b string) int {
@@ -4464,7 +4407,7 @@ func compareDatum(a, b Datum, pos int) (int, error) {
 		}
 		// Array literal comparison: "{e1,e2,...}" uses element-wise numeric
 		// comparison so min/max over integer arrays work correctly. M0097-0117.
-		if len(as) > 0 && as[0] == '{' && len(bs) > 0 && bs[0] == '{' {
+		if isArrayInput(as) && isArrayInput(bs) {
 			return compareArrayStrings(as, bs), nil
 		}
 		return strings.Compare(as, bs), nil
@@ -5746,9 +5689,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// cast's text is array_out's ('{5, NULL, 3}'::int[] is {5,NULL,3})
 		// and an array compared with a literal compares normalised arrays.
 		// Date-time element arrays keep their own arm above. M0149-0046k.
-		// Multidimensional literals (refused further down) keep their own arm.
-		if sv := strings.TrimSpace(d.StringValue()); isArrTarget && d.Kind == KindString && strings.HasPrefix(sv, "{") &&
-			!arrayLiteralHasNestedBrace(sv[1:len(sv)-1]) {
+		if isArrTarget && isArrayInput(d.StringValue()) {
 			if _, isDT := datetimeArrayElem(targetType); !isDT {
 				if _, isComp := compositeCastTarget(ctx, elemTarget); !isComp {
 					out, err := arrayInElems(ctx, elemTarget, d.StringValue(), pos)
@@ -12702,218 +12643,31 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return NullDatum, nil
 
 	case "array_slice":
-		// Array slice access: arr[lower:upper] (1-based, inclusive, both
-		// bounds optional — the planner stamps an omitted bound as a
-		// NullConst literal). PG's array_ref (arrayfuncs.c) clamps an
-		// out-of-range bound to the array's actual bound rather than
-		// erroring, and lower > upper yields an empty array — never NULL
-		// or an error. M0134-0079.
-		if len(x.Args) == 3 {
-			arr, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			if arr.IsNull() {
-				return NullDatum, nil
-			}
-			sv := arr.StringValue()
-			elems := splitArrayElements(sv)
-			if elems == nil {
-				// Not array-literal text (e.g. a fixed-length pseudo-array
-				// type) — slicing isn't defined for it; fall back to NULL
-				// rather than mis-splitting arbitrary text.
-				return NullDatum, nil
-			}
-			bound := func(argExpr optimizer.Expr, deflt int) (int, error) {
-				if _, isNull := argExpr.(*optimizer.NullConst); isNull {
-					return deflt, nil
-				}
-				d, err := evalExprSlot(argExpr, slot, ctx)
-				if err != nil {
-					return 0, err
-				}
-				if d.IsNull() {
-					return deflt, nil
-				}
-				return int(d.Int), nil
-			}
-			lower, err := bound(x.Args[1], 1)
-			if err != nil {
-				return NullDatum, err
-			}
-			upper, err := bound(x.Args[2], len(elems))
-			if err != nil {
-				return NullDatum, err
-			}
-			if lower < 1 {
-				lower = 1
-			}
-			if upper > len(elems) {
-				upper = len(elems)
-			}
-			if lower > upper {
-				return NewStringDatum("{}"), nil
-			}
-			var sb strings.Builder
-			sb.WriteByte('{')
-			for i := lower; i <= upper; i++ {
-				if i > lower {
-					sb.WriteByte(',')
-				}
-				sb.WriteString(elems[i-1])
-			}
-			sb.WriteByte('}')
-			return NewStringDatum(sb.String()), nil
+		if len(x.Args) >= 3 {
+			return evalArraySlice(x, slot, ctx)
 		}
-		return NullDatum, nil
 
-	case "array_upper":
-		// array_upper(anyarray, int) → int: upper bound of specified dimension (1-based).
-		// For 1-D arrays, returns the number of elements (lower is always 1).
-		// Returns NULL for empty arrays, NULL inputs, or dim != 1.
+	case "array_upper", "array_lower", "array_length":
 		if len(x.Args) == 2 {
-			arr, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			dimDatum, err := evalExprSlot(x.Args[1], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			if arr.IsNull() || dimDatum.IsNull() {
-				return NullDatum, nil
-			}
-			dim := dimDatum.Int
-			if dimDatum.Kind == KindString {
-				dim, _ = strconv.ParseInt(dimDatum.StringValue(), 10, 64)
-			}
-			if dim != 1 {
-				return NullDatum, nil
-			}
-			elems := parseTextArray(arr.StringValue())
-			if len(elems) == 0 {
-				return NullDatum, nil
-			}
-			return NewIntDatum(int64(len(elems))), nil
+			return evalArrayShape(x, strings.ToLower(x.Name), slot, ctx)
 		}
-		return NullDatum, nil
 
-	case "array_lower":
-		// array_lower(anyarray, int) → int: lower bound of specified dimension.
-		// For standard PostgreSQL arrays the lower bound is always 1.
-		// Returns NULL for empty arrays, NULL inputs, or dim != 1.
-		if len(x.Args) == 2 {
-			arr, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			dimDatum, err := evalExprSlot(x.Args[1], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			if arr.IsNull() || dimDatum.IsNull() {
-				return NullDatum, nil
-			}
-			dim := dimDatum.Int
-			if dimDatum.Kind == KindString {
-				dim, _ = strconv.ParseInt(dimDatum.StringValue(), 10, 64)
-			}
-			if dim != 1 {
-				return NullDatum, nil
-			}
-			elems := parseTextArray(arr.StringValue())
-			if len(elems) == 0 {
-				return NullDatum, nil
-			}
-			return NewIntDatum(1), nil
-		}
-		return NullDatum, nil
-
-	case "array_length":
-		// array_length(anyarray, int) → int: number of elements in the specified dimension.
-		// Equivalent to array_upper - array_lower + 1 = upper (since lower=1).
-		// Returns NULL for empty arrays, NULL inputs, or dim != 1.
-		if len(x.Args) == 2 {
-			arr, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			dimDatum, err := evalExprSlot(x.Args[1], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			if arr.IsNull() || dimDatum.IsNull() {
-				return NullDatum, nil
-			}
-			dim := dimDatum.Int
-			if dimDatum.Kind == KindString {
-				dim, _ = strconv.ParseInt(dimDatum.StringValue(), 10, 64)
-			}
-			if dim != 1 {
-				return NullDatum, nil
-			}
-			elems := parseTextArray(arr.StringValue())
-			if len(elems) == 0 {
-				return NullDatum, nil
-			}
-			return NewIntDatum(int64(len(elems))), nil
-		}
-		return NullDatum, nil
-
-	case "cardinality":
-		// cardinality(anyarray) → int: total number of elements across all
-		// dimensions (postgres/src/backend/utils/adt/array_userfuncs.c
-		// array_cardinality → ArrayGetNItems). Unlike array_length, takes no
-		// dimension argument and returns 0 (not NULL) for an empty array;
-		// NULL input still yields NULL. goopg arrays are 1-D only, so this is
-		// just the element count.
+	case "cardinality", "array_dims", "array_ndims":
 		if len(x.Args) == 1 {
-			arr, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			if arr.IsNull() {
-				return NullDatum, nil
-			}
-			elems := parseTextArray(arr.StringValue())
-			return NewIntDatum(int64(len(elems))), nil
+			return evalArrayShape(x, strings.ToLower(x.Name), slot, ctx)
 		}
-		return NullDatum, nil
 
 	case "array_fill":
-		// array_fill(val, dims_array[, lb_array]) → fills an array with val repeated N times.
-		// array_fill(1.0, ARRAY[4]) = {1.0,1.0,1.0,1.0}. Only 1-D supported. M0097-0113.
-		if len(x.Args) >= 2 {
-			val, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			dimsD, err := evalExprSlot(x.Args[1], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			if val.IsNull() || dimsD.IsNull() {
-				return NullDatum, nil
-			}
-			// dimsD is an array like {4} — parse it and get the first dimension.
-			dimElems := parseTextArray(dimsD.StringValue())
-			n := int64(0)
-			if len(dimElems) > 0 {
-				n, _ = strconv.ParseInt(dimElems[0], 10, 64)
-			}
-			valStr := quoteArrayTextElem(fieldText(ctx, optimizer.ExprType(x.Args[0]), val))
-			elems := make([]string, n)
-			for i := range elems {
-				elems[i] = valStr
-			}
-			return NewStringDatum("{" + strings.Join(elems, ",") + "}"), nil
+		if len(x.Args) == 2 || len(x.Args) == 3 {
+			return evalArrayFill(x, slot, ctx)
 		}
-		return NullDatum, nil
 
 	case "array_construct":
 		// array_construct(e1, e2, ...) → text representation of array {v1,v2,...}
 		// Used to evaluate ARRAY[e1, e2, ...] constructors. M0097-0042.
 		var sb strings.Builder
+		var subs []mdArray // the elements, if they are arrays
+		hasNull := false
 		elem := elemType(optimizer.ExprType(x))
 		sb.WriteByte('{')
 		for i, arg := range x.Args {
@@ -12925,12 +12679,17 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, err
 			}
 			switch {
-			case v.IsNull():
-				sb.WriteString("NULL")
 			case arrayConstructElemIsArray(arg, v):
-				// A sub-array (ARRAY[ARRAY[…], …]) is spliced as its own
-				// `{…}` text, never quoted.
-				sb.WriteString(v.Format())
+				var a mdArray
+				if !v.IsNull() {
+					if a, err = arrayArgument(arg, v); err != nil {
+						return NullDatum, err
+					}
+				}
+				subs = append(subs, a)
+			case v.IsNull():
+				hasNull = true
+				sb.WriteString("NULL")
 			default:
 				if name, ok := datetimeElemName(elem.Name); ok {
 					// An untyped element and one of another date or time type take
@@ -12943,6 +12702,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				sb.WriteString(quoteArrayTextElem(fieldText(ctx, elem, v)))
 			}
+		}
+		if len(subs) > 0 {
+			if hasNull {
+				subs = append(subs, mdArray{}) // the NULL is a NULL array
+			}
+			a, err := arrayOfArrays(subs)
+			return NewStringDatum(a.text(array.ElemDelim(elem.Name))), err
 		}
 		sb.WriteByte('}')
 		return NewStringDatum(sb.String()), nil
@@ -15397,9 +15163,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				if verr != nil || arrVal.IsNull() {
 					return NullDatum, verr
 				}
-				// Must be an array (string starting with '{').
 				sv := arrVal.StringValue()
-				if len(sv) == 0 || sv[0] != '{' {
+				if !isArrayInput(sv) {
 					return Datum{}, &ExecError{Code: "42809",
 						Message: "VARIADIC argument must be an array",
 						Pos:     x.Pos()}
@@ -15762,15 +15527,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				if !v.IsNull() {
 					sv := v.StringValue()
-					if len(sv) == 0 || sv[0] != '{' {
+					if !isArrayInput(sv) {
 						return Datum{}, &ExecError{Code: "42809",
 							Message: "VARIADIC argument must be an array",
 							Pos:     x.Pos()}
 					}
-					elems := parseTextArray(sv)
-					for _, e := range elems {
-						args = append(args, NewStringDatum(e))
-					}
+					args = append(args, expandArrayDatum(v)...)
 				}
 				// If v is NULL, args stays empty → format string must not use any args.
 			} else {
@@ -15837,7 +15599,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					return NullDatum, nil
 				}
 				sv := v.StringValue()
-				if len(sv) == 0 || sv[0] != '{' {
+				if !isArrayInput(sv) {
 					return Datum{}, &ExecError{Code: "42809",
 						Message: "VARIADIC argument must be an array", Pos: x.Pos()}
 				}
@@ -16537,37 +16299,21 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if !elemD.IsNull() {
 				target = fieldText(ctx, optimizer.ExprType(x.Args[1]), elemD)
 			}
-			out, nulls := []string{}, []bool{}
-			for _, e := range parseTextArrayElems(arrD.StringValue()) {
-				null := !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL")
-				if null == elemD.IsNull() && (null || e.Text == target) {
-					continue
-				}
-				out, nulls = append(out, e.Text), append(nulls, null)
-			}
-			return NewStringDatum(formatTextArrayWithNulls(out, nulls)), nil
-		}
-
-	case "array_dims":
-		// array_dims(anyarray) → text — returns '[1:N]' for a 1-D array of N elements.
-		if len(x.Args) == 1 {
-			arrD, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || arrD.IsNull() {
+			a, err := arrayArgument(x.Args[0], arrD)
+			if err != nil {
 				return NullDatum, err
 			}
-			elems := parseTextArray(arrD.StringValue())
-			return NewStringDatum(fmt.Sprintf("[1:%d]", len(elems))), nil
-		}
-
-	case "array_ndims":
-		// array_ndims(anyarray) → int — returns 1 for a 1-D array.
-		if len(x.Args) == 1 {
-			arrD, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || arrD.IsNull() {
-				return NullDatum, err
+			if len(a.dims) > 1 {
+				return NullDatum, &ExecError{Code: "0A000", Message: "removing elements from multidimensional arrays is not supported"}
 			}
-			_ = parseTextArray(arrD.StringValue())
-			return NewIntDatum(1), nil
+			kept := slices.DeleteFunc(slices.Clone(a.elems), func(e textArrayElem) bool {
+				return e.isNull() == elemD.IsNull() && (elemD.IsNull() || e.Text == target)
+			})
+			if len(kept) == 0 {
+				return NewStringDatum("{}"), nil
+			}
+			a.dims, a.elems = []int{len(kept)}, kept
+			return NewStringDatum(a.text(array.ElemDelim(elemType(optimizer.ExprType(x.Args[0])).Name))), nil
 		}
 
 	case "string_to_array":
@@ -20121,11 +19867,10 @@ func quoteQualifiedIdentifier(qualifier, ident string) string {
 	return pgQuoteIdent(qualifier) + "." + pgQuoteIdent(ident)
 }
 
-// isArrayLiteralText reports whether s is a PostgreSQL array literal of the
-// canonical `{...}` form. Used to route the @>/<@/&& operators to anyarray
+// isArrayLiteralText reports whether s is a PostgreSQL array literal. Used to route the @>/<@/&& operators to anyarray
 // set semantics rather than geometric box semantics (design 0118-0139).
 func isArrayLiteralText(s string) bool {
-	return len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}'
+	return isArrayInput(s) && strings.HasSuffix(s, "}")
 }
 
 // evalArraySetOp evaluates the anyarray containment/overlap operators on two
@@ -20136,8 +19881,8 @@ func isArrayLiteralText(s string) bool {
 // canonical output form. NULL elements never match (PG: array element equality
 // over NULL is unknown, so they are not considered contained).
 func evalArraySetOp(op parser.OpCode, ls, rs string) bool {
-	le := parseTextArray(ls)
-	re := parseTextArray(rs)
+	le := parseTextArrayElems(ls)
+	re := parseTextArrayElems(rs)
 	switch op {
 	case parser.OpContains:
 		// a @> b: every element of b is present in a.
@@ -20149,7 +19894,7 @@ func evalArraySetOp(op parser.OpCode, ls, rs string) bool {
 		// a && b: a and b share at least one element.
 		for _, x := range le {
 			for _, y := range re {
-				if x == y {
+				if x.Text == y.Text && !x.isNull() && !y.isNull() {
 					return true
 				}
 			}
@@ -20161,13 +19906,15 @@ func evalArraySetOp(op parser.OpCode, ls, rs string) bool {
 
 // arrayElemsSubset reports whether every element of sub is present in super.
 // An empty sub is trivially contained (PG: '{}' <@ anything is true).
-func arrayElemsSubset(sub, super []string) bool {
+func arrayElemsSubset(sub, super []textArrayElem) bool {
 	set := make(map[string]struct{}, len(super))
 	for _, e := range super {
-		set[e] = struct{}{}
+		if !e.isNull() {
+			set[e.Text] = struct{}{}
+		}
 	}
 	for _, e := range sub {
-		if _, ok := set[e]; !ok {
+		if _, ok := set[e.Text]; !ok || e.isNull() {
 			return false
 		}
 	}
@@ -20227,6 +19974,9 @@ func parseTextArrayDelim(s string, delim byte) []string {
 }
 
 func parseTextArrayElemsDelim(s string, delim byte) []textArrayElem {
+	if a, ok := parseMDArrayText(s, delim); ok {
+		return a.elems
+	}
 	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
 		return []textArrayElem{{Text: s}}
 	}

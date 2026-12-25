@@ -95,14 +95,15 @@ func encodeArrayBTreeKey(ctx *Context, v Datum, col *catalog.Column, pos int) ([
 		return nil, &ExecError{Code: "42804", Pos: pos,
 			Message: fmt.Sprintf("column %q is not an array literal at runtime (kind %d)", col.Name, v.Kind)}
 	}
-	s := strings.TrimSpace(v.StringValue())
-	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
-		return nil, &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("malformed array literal: %q", v.StringValue())}
+	a, err := readArray(v.StringValue(), array.ElemDelim(col.Type.Name))
+	if err != nil {
+		ee := err.(*ExecError)
+		ee.Pos = pos
+		return nil, ee
 	}
-	if arrayLiteralHasNestedBrace(s[1 : len(s)-1]) {
+	if len(a.dims) > 1 || len(a.dims) == 1 && a.lbounds[0] != 1 {
 		return nil, &ExecError{Code: "0A000", Pos: pos,
-			Message: fmt.Sprintf("btree v0 cannot index multidimensional array column %q", col.Name)}
+			Message: fmt.Sprintf("a B-tree index of array column %q cannot hold an array with several dimensions or a lower bound other than 1", col.Name)}
 	}
 
 	// The element column: same type name, minus the array-ness, so the scalar
@@ -114,7 +115,7 @@ func encodeArrayBTreeKey(ctx *Context, v Datum, col *catalog.Column, pos int) ([
 	elemCol := catalog.Column{Name: col.Name, Type: catalog.Type{Name: col.Type.Name}}
 
 	out := make([]byte, 0, 8)
-	for _, e := range parseTextArrayElems(s) {
+	for _, e := range a.elems {
 		// An unquoted NULL token is PG's array NULL (case-insensitive,
 		// array_in). goopg's heap codec rejects NULL elements outright
 		// (encodeArrayValuePG), so this arm is reachable only from a probe key
@@ -127,7 +128,7 @@ func encodeArrayBTreeKey(ctx *Context, v Datum, col *catalog.Column, pos int) ([
 		// bytes, so a text[] index could not tell them apart — an equality
 		// probe crossed over and a unique index saw a false duplicate
 		// (review/260831-2 EC-2).
-		if !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL") {
+		if e.isNull() {
 			out = append(out, arrayKeyElemNull)
 			continue
 		}

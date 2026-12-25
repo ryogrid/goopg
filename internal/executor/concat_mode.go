@@ -2,7 +2,6 @@ package executor
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"strings"
 
@@ -315,63 +314,46 @@ func arrayElementText(d Datum, ctx *Context) string {
 
 // evalArrayConcat is array_cat / array_append / array_prepend over the
 // text form goopg carries arrays in. array_cat returns NULL only when both
-// operands are NULL, and otherwise treats a NULL or empty operand as absent.
-// Equal dimension counts concatenate along the first dimension; arrays one
-// dimension apart concatenate the smaller as one element of the larger.
+// arrays are NULL and takes a NULL one as absent; array_append and array_prepend
+// take a NULL array as an empty one and a NULL element as an element.
 func evalArrayConcat(left, right Datum, mode concatMode, ctx *Context) (Datum, error) {
-	switch mode {
-	case concatArrayAppend, concatArrayPrepend:
-		arr, elem := left, right
-		if mode == concatArrayPrepend {
-			arr, elem = right, left
+	read := func(d Datum) (mdArray, error) {
+		if d.IsNull() {
+			return mdArray{}, nil
 		}
-		inner := ""
-		if !arr.IsNull() {
-			s := formatDatumDateStyle(arr, ctx)
-			if isArrayText(s) {
-				inner = s[1 : len(s)-1]
-			}
+		return readArray(formatDatumDateStyle(d, ctx), ',')
+	}
+	if mode == concatArrayCat && (left.IsNull() || right.IsNull()) {
+		if left.IsNull() {
+			return right, nil
 		}
-		e := arrayElementText(elem, ctx)
-		switch {
-		case inner == "":
-			return NewStringDatum("{" + e + "}"), nil
-		case mode == concatArrayAppend:
-			return NewStringDatum("{" + inner + "," + e + "}"), nil
-		default:
-			return NewStringDatum("{" + e + "," + inner + "}"), nil
-		}
-	}
-	if left.IsNull() && right.IsNull() {
-		return NullDatum, nil
-	}
-	if left.IsNull() {
-		return right, nil
-	}
-	if right.IsNull() {
 		return left, nil
 	}
-	ls, rs := formatDatumDateStyle(left, ctx), formatDatumDateStyle(right, ctx)
-	for _, v := range []string{ls, rs} {
-		if !isArrayText(v) {
-			// array_in on an untyped literal that is not an array.
-			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed array literal: %q", v),
-				Detail: `Array value must start with "{" or dimension information.`}
+	arr, elem := left, right
+	if mode == concatArrayPrepend {
+		arr, elem = right, left
+	}
+	a, err := read(arr)
+	if err != nil {
+		return Datum{}, err
+	}
+	var out mdArray
+	if mode == concatArrayCat {
+		b, err := read(right)
+		if err != nil {
+			return Datum{}, err
+		}
+		if out, err = concatArrays(a, b); err != nil {
+			return Datum{}, err
+		}
+	} else {
+		e := newArrayElem("", elem.IsNull())
+		if !elem.IsNull() {
+			e.Text = formatDatumDateStyle(elem, ctx)
+		}
+		if out, err = addArrayElement(a, e, mode == concatArrayPrepend); err != nil {
+			return Datum{}, err
 		}
 	}
-	ld, rd := arrayTextDims(ls), arrayTextDims(rs)
-	switch {
-	case ld == 0:
-		return right, nil
-	case rd == 0:
-		return left, nil
-	case ld == rd:
-		return NewStringDatum("{" + ls[1:len(ls)-1] + "," + rs[1:len(rs)-1] + "}"), nil
-	case ld+1 == rd:
-		return NewStringDatum("{" + ls + "," + rs[1:len(rs)-1] + "}"), nil
-	case ld == rd+1:
-		return NewStringDatum("{" + ls[1:len(ls)-1] + "," + rs + "}"), nil
-	}
-	return Datum{}, &ExecError{Code: "2202E", Message: "cannot concatenate incompatible arrays",
-		Detail: fmt.Sprintf("Arrays of %d and %d dimensions are not compatible for concatenation.", ld, rd)}
+	return NewStringDatum(out.text(',')), nil
 }

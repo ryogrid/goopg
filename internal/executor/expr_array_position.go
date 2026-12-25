@@ -15,34 +15,20 @@ type arrayPositionInput struct {
 	lower int64
 }
 
-// parseArrayPositionInput reads an array value in goopg's text form. An
-// explicit "[lb:ub]=" prefix sets the lower bound; a second dimension in the
-// prefix, or a nested '{', makes it multidimensional, which
-// array_position_common refuses (0A000).
+// parseArrayPositionInput reads an array value in goopg's text form. More than one
+// dimension is what array_position_common refuses (0A000).
 func parseArrayPositionInput(s string) (arrayPositionInput, error) {
-	in := arrayPositionInput{lower: 1}
-	s = strings.TrimSpace(s)
-	if strings.HasPrefix(s, "[") {
-		eq := strings.Index(s, "=")
-		if eq < 0 {
-			return in, nil
-		}
-		dims := s[:eq]
-		if strings.Count(dims, "[") > 1 {
-			return in, errMultiDimSearch()
-		}
-		if colon := strings.Index(dims, ":"); colon > 0 {
-			if lb, err := strconv.ParseInt(strings.TrimSpace(dims[1:colon]), 10, 64); err == nil {
-				in.lower = lb
-			}
-		}
-		s = strings.TrimSpace(s[eq+1:])
+	a, err := readArray(s, ',')
+	if err != nil {
+		return arrayPositionInput{}, err
 	}
-	if len(s) >= 2 && s[0] == '{' && strings.HasPrefix(strings.TrimLeft(s[1:], " "), "{") {
-		return in, errMultiDimSearch()
+	switch len(a.dims) {
+	case 0:
+		return arrayPositionInput{lower: 1}, nil
+	case 1:
+		return arrayPositionInput{elems: a.elems, lower: int64(a.lbounds[0])}, nil
 	}
-	in.elems = parseTextArrayElems(s)
-	return in, nil
+	return arrayPositionInput{}, errMultiDimSearch()
 }
 
 func errMultiDimSearch() error {
@@ -54,7 +40,7 @@ func errMultiDimSearch() error {
 // are text, so numeric elements are compared by value (1.0 = 1) and others
 // by their text.
 func arrayElemMatches(e textArrayElem, target Datum) bool {
-	isNullElem := !e.Quoted && strings.EqualFold(e.Text, "NULL")
+	isNullElem := e.isNull()
 	if target.IsNull() {
 		return isNullElem
 	}

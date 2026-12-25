@@ -2702,13 +2702,21 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			if row[i].Kind == KindString {
 				// A literal has the spelling of the session, the index key and
 				// the output function take the canonical one.
-				if hasInputValue(col.Type.Name) {
-					canonical, cerr := evalCast(row[i], col.Type.Name+"[]", pos, ctx)
-					if cerr != nil {
-						return cerr
+				text := row[i].StringValue()
+				canonical, cerr := row[i], error(nil)
+				if isArrayInput(text) {
+					elem := col.Type.Name
+					if elem == "char" || elem == "character" {
+						elem = "bpchar" // the length comes from the column, not char(1)
 					}
-					row[i] = canonical
+					canonical, cerr = evalCast(row[i], elem+"[]", pos, ctx)
+				} else {
+					_, cerr = readArray(text, array.ElemDelim(col.Type.Name))
 				}
+				if cerr != nil {
+					return cerr
+				}
+				row[i] = canonical
 				coerced, ok, cerr := coerceArrayTextTypmod(col.Type, row[i].StringValue())
 				if cerr != nil {
 					return cerr

@@ -1,8 +1,12 @@
 package executor
 
 import (
+	"fmt"
+	"math"
 	"strconv"
 	"strings"
+
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // M0149-0001h1a78e — element fetch from a multidimensional array.
@@ -24,191 +28,399 @@ type mdArray struct {
 	elems   []textArrayElem
 }
 
-// parseMDArrayText parses an array literal of any dimensionality, with an
-// optional `[lo:hi][lo:hi]=` bounds decoration (array_out writes one when a
-// lower bound is not 1). ok is false for text that is not a well-formed,
-// rectangular array literal.
+// parseMDArrayText is readArray for a value that is known to be an array; ok is
+// false for any other text.
 func parseMDArrayText(s string, delim byte) (mdArray, bool) {
-	s = strings.TrimSpace(s)
-	var decl [][2]int
-	if strings.HasPrefix(s, "[") {
-		eq := strings.IndexByte(s, '=')
-		if eq < 0 {
-			return mdArray{}, false
-		}
-		spec := s[:eq]
-		s = strings.TrimSpace(s[eq+1:])
-		for len(spec) > 0 {
-			if spec[0] != '[' {
-				return mdArray{}, false
-			}
-			end := strings.IndexByte(spec, ']')
-			if end < 0 {
-				return mdArray{}, false
-			}
-			lo, hi, found := strings.Cut(spec[1:end], ":")
-			if !found {
-				return mdArray{}, false
-			}
-			l, err1 := strconv.Atoi(strings.TrimSpace(lo))
-			h, err2 := strconv.Atoi(strings.TrimSpace(hi))
-			if err1 != nil || err2 != nil {
-				return mdArray{}, false
-			}
-			decl = append(decl, [2]int{l, h})
-			spec = spec[end+1:]
-		}
-	}
-	if !strings.HasPrefix(s, "{") {
-		return mdArray{}, false
-	}
-	p := mdParser{s: s, delim: delim}
-	var dims []int
-	if !p.parseLevel(0, &dims) || strings.TrimSpace(p.s[p.i:]) != "" {
-		return mdArray{}, false
-	}
-	if len(p.elems) == 0 {
-		return mdArray{}, true // '{}': zero dimensions
-	}
-	lbounds := make([]int, len(dims))
-	for k := range lbounds {
-		lbounds[k] = 1
-	}
-	if decl != nil {
-		if len(decl) != len(dims) {
-			return mdArray{}, false
-		}
-		for k, d := range decl {
-			if d[1]-d[0]+1 != dims[k] {
-				return mdArray{}, false
-			}
-			lbounds[k] = d[0]
-		}
-	}
-	return mdArray{dims: dims, lbounds: lbounds, elems: p.elems}, true
+	a, err := readArray(s, delim)
+	return a, err == nil
 }
 
-type mdParser struct {
-	s     string
+const maxArraySize = 134217727 // MaxArraySize
+
+// readArray is array_in up to the input of the elements. Element texts are without
+// quotes and escapes, and isNull tells the NULL token from a text.
+func readArray(orig string, delim byte) (mdArray, error) {
+	p := arrayReader{s: orig, delim: delim}
+	a, err := p.read()
+	if err != nil {
+		return mdArray{}, err
+	}
+	return a, nil
+}
+
+type arrayReader struct {
+	s     string // the whole literal
 	i     int
 	delim byte
-	elems []textArrayElem
-	// leafDepth is 1 + the depth of the element levels, 0 until one is seen.
-	leafDepth int
 }
 
-func (p *mdParser) skipSpace() {
-	for p.i < len(p.s) && (p.s[p.i] == ' ' || p.s[p.i] == '\t' || p.s[p.i] == '\n' || p.s[p.i] == '\r') {
+func (p *arrayReader) malformed(detail string) *ExecError {
+	return &ExecError{Code: "22P02", Message: "malformed array literal: \"" + p.s + "\"", Detail: detail}
+}
+
+func tooManyDimensions() *ExecError {
+	return &ExecError{Code: "54000", Message: fmt.Sprintf("number of array dimensions exceeds the maximum allowed (%d)", array.MaxDim)}
+}
+
+func arrayTooLarge() *ExecError {
+	return &ExecError{Code: "54000", Message: fmt.Sprintf("array size exceeds the maximum allowed (%d)", maxArraySize)}
+}
+
+func (p *arrayReader) peek() byte { // 0 at the end
+	if p.i < len(p.s) {
+		return p.s[p.i]
+	}
+	return 0
+}
+
+func isScannerSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+}
+
+func (p *arrayReader) skipSpace() {
+	for p.i < len(p.s) && isScannerSpace(p.s[p.i]) {
 		p.i++
 	}
 }
 
-// parseLevel reads one brace-enclosed level at depth, recording (or
-// checking, for a later sibling) the element count of that dimension.
-func (p *mdParser) parseLevel(depth int, dims *[]int) bool {
-	p.skipSpace()
-	if p.i >= len(p.s) || p.s[p.i] != '{' {
-		return false
+func (p *arrayReader) read() (mdArray, *ExecError) {
+	dims, lbounds, err := p.dimensions()
+	if err != nil {
+		return mdArray{}, err
 	}
-	p.i++
-	count := 0
-	nested := -1 // unknown until the first item: does this level hold sub-arrays?
-	p.skipSpace()
-	if p.i < len(p.s) && p.s[p.i] == '}' {
+	if len(dims) == 0 {
+		if p.peek() != '{' {
+			return mdArray{}, p.malformed(`Array value must start with "{" or dimension information.`)
+		}
+	} else {
+		if p.peek() != '=' {
+			return mdArray{}, p.malformed(`Missing "=" after array dimensions.`)
+		}
 		p.i++
-		return depth == 0 && len(*dims) == 0
+		p.skipSpace()
+		if p.peek() != '{' {
+			return mdArray{}, p.malformed(`Array contents must start with "{".`)
+		}
 	}
+	a, err := p.contents(dims)
+	if err != nil {
+		return mdArray{}, err
+	}
+	if p.skipSpace(); p.i < len(p.s) {
+		return mdArray{}, p.malformed("Junk after closing right brace.")
+	}
+	if len(a.elems) == 0 {
+		return mdArray{}, nil
+	}
+	if a.lbounds = lbounds; lbounds == nil {
+		a.lbounds = make([]int, len(a.dims))
+		for k := range a.lbounds {
+			a.lbounds[k] = 1
+		}
+	}
+	return a, checkArrayBounds(a.dims, a.lbounds)
+}
+
+// checkArrayBounds is ArrayGetNItems and ArrayCheckBounds.
+func checkArrayBounds(dims, lbounds []int) *ExecError {
+	n := 1
+	for k, d := range dims {
+		if n *= d; d < 0 || n > maxArraySize {
+			return arrayTooLarge()
+		}
+		if lbounds[k]+d > math.MaxInt32 {
+			return &ExecError{Code: "54000", Message: fmt.Sprintf("array lower bound is too large: %d", lbounds[k])}
+		}
+	}
+	return nil
+}
+
+// dimensions is ReadArrayDimensions.
+func (p *arrayReader) dimensions() (dims, lbounds []int, err *ExecError) {
 	for {
 		p.skipSpace()
-		if p.i >= len(p.s) {
-			return false
-		}
-		isSub := p.s[p.i] == '{'
-		if nested == -1 {
-			if isSub {
-				nested = 1
-			} else {
-				nested = 0
-			}
-		} else if (nested == 1) != isSub {
-			return false
-		}
-		if isSub {
-			if !p.parseLevel(depth+1, dims) {
-				return false
-			}
-		} else if !p.parseElem() {
-			return false
-		}
-		count++
-		p.skipSpace()
-		if p.i >= len(p.s) {
-			return false
-		}
-		if p.s[p.i] == '}' {
-			p.i++
-			break
-		}
-		if p.s[p.i] != p.delim && p.s[p.i] != ',' {
-			return false
+		if p.peek() != '[' {
+			return dims, lbounds, nil
 		}
 		p.i++
-	}
-	for len(*dims) <= depth {
-		*dims = append(*dims, -1)
-	}
-	if (*dims)[depth] == -1 {
-		(*dims)[depth] = count
-	} else if (*dims)[depth] != count {
-		return false // not rectangular
-	}
-	if nested == 0 {
-		// Every element level must sit at the same depth (array_in's
-		// "multidimensional arrays must have sub-arrays with matching
-		// dimensions").
-		if p.leafDepth == 0 {
-			p.leafDepth = depth + 1
-		} else if p.leafDepth != depth+1 {
-			return false
+		if len(dims) >= array.MaxDim {
+			return nil, nil, tooManyDimensions()
 		}
+		ub, digits, err := p.dimensionInt()
+		if err != nil {
+			return nil, nil, err
+		}
+		if !digits {
+			return nil, nil, p.malformed(`"[" must introduce explicitly-specified array dimensions.`)
+		}
+		lb := 1
+		if p.peek() == ':' {
+			p.i++
+			lb = ub
+			if ub, digits, err = p.dimensionInt(); err != nil {
+				return nil, nil, err
+			}
+			if !digits {
+				return nil, nil, p.malformed("Missing array dimension value.")
+			}
+		}
+		if p.peek() != ']' {
+			return nil, nil, p.malformed(`Missing "]" after array dimensions.`)
+		}
+		p.i++
+		switch {
+		case ub < lb:
+			return nil, nil, &ExecError{Code: "2202E", Message: "upper bound cannot be less than lower bound"}
+		case ub == math.MaxInt32:
+			return nil, nil, &ExecError{Code: "54000", Message: fmt.Sprintf("array upper bound is too large: %d", ub)}
+		case ub-lb+1 > math.MaxInt32:
+			return nil, nil, arrayTooLarge()
+		}
+		dims, lbounds = append(dims, ub-lb+1), append(lbounds, lb)
 	}
-	return true
 }
 
-func (p *mdParser) parseElem() bool {
+// dimensionInt is ReadDimensionInt; digits is false if there is no number.
+func (p *arrayReader) dimensionInt() (n int, digits bool, err *ExecError) {
+	from := p.i
+	if c := p.peek(); c == '-' || c == '+' {
+		p.i++
+	}
+	first := p.i
+	for c := p.peek(); c >= '0' && c <= '9'; c = p.peek() {
+		p.i++
+	}
+	if p.i == first {
+		p.i = from
+		return 0, false, nil
+	}
+	v, perr := strconv.ParseInt(p.s[from:p.i], 10, 32)
+	if perr != nil {
+		return 0, false, &ExecError{Code: "54000", Message: "array bound is out of integer range"}
+	}
+	return int(v), true, nil
+}
+
+// contents is ReadArrayStr from the first brace on. dims are the dimensions the
+// literal gives, or none.
+func (p *arrayReader) contents(dims []int) (mdArray, *ExecError) {
+	specified := len(dims) > 0
+	ndim, frozen := len(dims), specified
+	var dim, nelems [array.MaxDim]int
+	for k := range dim {
+		if dim[k] = -1; k < ndim {
+			dim[k] = dims[k]
+		}
+	}
+	wrongDimensions := func() (mdArray, *ExecError) {
+		if specified {
+			return mdArray{}, p.malformed("Specified array dimensions do not match array contents.")
+		}
+		return mdArray{}, p.malformed("Multidimensional arrays must have sub-arrays with matching dimensions.")
+	}
+	unexpected := func(c byte) (mdArray, *ExecError) {
+		return mdArray{}, p.malformed(`Unexpected "` + string(c) + `" character.`)
+	}
+	var elems []textArrayElem
+	level, expectDelim := 0, false
+	for {
+		p.skipSpace()
+		c := p.peek()
+		switch {
+		case p.i >= len(p.s):
+			return mdArray{}, p.malformed("Unexpected end of input.")
+		case c == '{':
+			p.i++
+			if expectDelim {
+				return unexpected('{')
+			}
+			if level >= array.MaxDim {
+				return mdArray{}, tooManyDimensions()
+			}
+			nelems[level] = 0
+			if level++; level > ndim {
+				if frozen {
+					return wrongDimensions()
+				}
+				ndim = level
+			}
+		case c == '}':
+			p.i++
+			if nelems[level-1] > 0 && !expectDelim {
+				return unexpected('}')
+			}
+			level--
+			if level > 0 {
+				nelems[level-1]++
+			}
+			if dim[level] < 0 {
+				dim[level] = nelems[level]
+			} else if nelems[level] != dim[level] {
+				return wrongDimensions()
+			}
+			expectDelim = true
+			if level == 0 {
+				return mdArray{dims: append([]int(nil), dim[:ndim]...), elems: elems}, nil
+			}
+		case c == p.delim, c == ',' && expectDelim && len(elems) > 0 && elems[len(elems)-1].Quoted:
+			// goopg's own texts have a comma after a quoted element of any type.
+			p.i++
+			if !expectDelim {
+				return unexpected(p.delim)
+			}
+			expectDelim = false
+		default:
+			e, err := p.element()
+			if err != nil {
+				return mdArray{}, err
+			}
+			if expectDelim {
+				return mdArray{}, p.malformed("Unexpected array element.")
+			}
+			if len(elems) >= maxArraySize {
+				return mdArray{}, arrayTooLarge()
+			}
+			elems = append(elems, e)
+			if frozen = true; level != ndim {
+				return wrongDimensions()
+			}
+			nelems[level-1]++
+			expectDelim = true
+		}
+	}
+}
+
+// element is the part of ReadArrayToken that reads an element.
+func (p *arrayReader) element() (textArrayElem, *ExecError) {
+	var b []byte // the text, once it is not a part of the literal
 	if p.s[p.i] == '"' {
 		p.i++
-		var sb strings.Builder
-		for {
-			if p.i >= len(p.s) {
-				return false
-			}
-			c := p.s[p.i]
-			if c == '"' {
-				p.i++
-				break
-			}
-			if c == '\\' && p.i+1 < len(p.s) {
-				sb.WriteByte(p.s[p.i+1])
-				p.i += 2
+		from := p.i
+		for ; p.i < len(p.s) && p.s[p.i] != '"'; p.i++ {
+			if p.s[p.i] != '\\' {
+				if b != nil {
+					b = append(b, p.s[p.i])
+				}
 				continue
 			}
-			sb.WriteByte(c)
-			p.i++
+			if b == nil {
+				b = append(make([]byte, 0, p.i-from+16), p.s[from:p.i]...)
+			}
+			if p.i++; p.i < len(p.s) {
+				b = append(b, p.s[p.i])
+			}
 		}
-		p.elems = append(p.elems, textArrayElem{Text: sb.String(), Quoted: true})
-		return true
-	}
-	start := p.i
-	for p.i < len(p.s) && p.s[p.i] != p.delim && p.s[p.i] != ',' && p.s[p.i] != '}' && p.s[p.i] != '{' {
+		text := string(b)
+		if b == nil && p.i <= len(p.s) {
+			text = p.s[from:p.i]
+		}
 		p.i++
+		p.skipSpace()
+		switch c := p.peek(); {
+		case p.i >= len(p.s):
+			return textArrayElem{}, p.malformed("Unexpected end of input.")
+		case c != p.delim && c != ',' && c != '}' && c != '{':
+			return textArrayElem{}, p.malformed("Incorrectly quoted array element.")
+		}
+		return textArrayElem{Text: text, Quoted: true}, nil
 	}
-	text := strings.TrimRight(p.s[start:p.i], " \t\r\n")
-	if text == "" {
-		return false
+	from, end := p.i, p.i // end is behind the last byte that is not a space
+	for ; p.i < len(p.s); p.i++ {
+		c := p.s[p.i]
+		switch {
+		case c == p.delim || c == '}':
+			if b != nil {
+				return textArrayElem{Text: string(b[:end]), Quoted: true}, nil
+			}
+			return textArrayElem{Text: p.s[from:end]}, nil
+		case c == '{':
+			return textArrayElem{}, p.malformed(`Unexpected "{" character.`)
+		case c == '"':
+			return textArrayElem{}, p.malformed("Incorrectly quoted array element.")
+		case c == '\\':
+			if b == nil {
+				b = append(make([]byte, 0, p.i-from+16), p.s[from:p.i]...)
+			}
+			if p.i++; p.i < len(p.s) {
+				b = append(b, p.s[p.i])
+			}
+			end = len(b)
+		case b != nil:
+			if b = append(b, c); !isScannerSpace(c) {
+				end = len(b)
+			}
+		case !isScannerSpace(c):
+			end = p.i + 1
+		}
 	}
-	p.elems = append(p.elems, textArrayElem{Text: text})
-	return true
+	return textArrayElem{}, p.malformed("Unexpected end of input.")
+}
+
+// isNull says that the element is the NULL token.
+func (e textArrayElem) isNull() bool {
+	return !e.Quoted && len(e.Text) == 4 && strings.EqualFold(e.Text, "NULL")
+}
+
+// mapElems writes the array with the text f gives for each element that is not
+// NULL. A NULL from f is false.
+func (a mdArray) mapElems(delim byte, f func(e textArrayElem) (string, bool, error)) (string, error) {
+	out, err := array.AppendShaped(nil, a.dims, a.lbounds, delim, func(dst []byte, i int) ([]byte, error) {
+		if a.elems[i].isNull() {
+			return append(dst, "NULL"...), nil
+		}
+		text, ok, err := f(a.elems[i])
+		if err != nil {
+			return dst, err
+		}
+		if !ok {
+			return append(dst, "NULL"...), nil
+		}
+		return append(dst, array.QuoteTextElemDelim(text, delim)...), nil
+	})
+	return string(out), err
+}
+
+// slice is array_get_slice: the elements between the bounds of the first
+// len(lower) dimensions, all of the others. A nil bound is that of the array.
+func (a mdArray) slice(lower, upper []*int64) mdArray {
+	if len(a.dims) < len(lower) || len(a.dims) == 0 {
+		return mdArray{}
+	}
+	from, out := make([]int, len(a.dims)), mdArray{}
+	for k, d := range a.dims {
+		lo, hi := int64(a.lbounds[k]), int64(a.lbounds[k]+d-1)
+		if k < len(lower) {
+			if lower[k] != nil {
+				lo = max(lo, *lower[k])
+			}
+			if upper[k] != nil {
+				hi = min(hi, *upper[k])
+			}
+		}
+		if lo > hi {
+			return mdArray{}
+		}
+		from[k] = int(lo) - a.lbounds[k]
+		out.dims, out.lbounds = append(out.dims, int(hi-lo+1)), append(out.lbounds, 1)
+	}
+	var walk func(k, off int)
+	walk = func(k, off int) {
+		if k == len(a.dims) {
+			out.elems = append(out.elems, a.elems[off])
+			return
+		}
+		for i := range out.dims[k] {
+			walk(k+1, off*a.dims[k]+from[k]+i)
+		}
+	}
+	walk(0, 0)
+	return out
+}
+
+// text writes the array as it is.
+func (a mdArray) text(delim byte) string {
+	s, _ := a.mapElems(delim, func(e textArrayElem) (string, bool, error) { return e.Text, true, nil })
+	return s
 }
 
 // element is array_get_element: the element at subs (one subscript per
@@ -234,10 +446,20 @@ func (a mdArray) element(subs []int64) (textArrayElem, bool) {
 func arrayTextIsMultiDim(s string) bool {
 	s = strings.TrimSpace(s)
 	if strings.HasPrefix(s, "[") {
-		return strings.Contains(s, "]={") || strings.Contains(s, "]= {")
+		return isArrayInput(s)
 	}
 	if !strings.HasPrefix(s, "{") {
 		return false
 	}
 	return strings.HasPrefix(strings.TrimLeft(s[1:], " \t\r\n"), "{")
+}
+
+// isArrayInput says that a text starts as an array does, with a brace or with bounds.
+func isArrayInput(s string) bool {
+	s = strings.TrimLeft(s, " \t\r\n\v\f")
+	if strings.HasPrefix(s, "[") {
+		eq := strings.IndexByte(s, '=')
+		return eq > 0 && strings.HasSuffix(strings.TrimRight(s[:eq], " "), "]") && strings.HasPrefix(strings.TrimLeft(s[eq+1:], " \t\r\n"), "{")
+	}
+	return strings.HasPrefix(s, "{")
 }

@@ -160,59 +160,43 @@ func enumIn(ctx *Context, et *catalog.EnumType, label string, pos int) (float64,
 		Message: fmt.Sprintf("invalid input value for enum %s: %q", et.Name, label)}
 }
 
-// arrayInElems is array_in + array_out for a one-dimensional array literal
-// whose elements are elemType: each non-NULL element through the element's
-// input, re-rendered with array_out's quoting; the unquoted NULL token stays
-// NULL. A multidimensional literal is returned unchanged (goopg's array
-// codec stores one dimension only).
+// arrayInElems is array_in + array_out: each element that is not NULL goes through
+// the input function of elemType.
 func arrayInElems(ctx *Context, elemType, text string, pos int) (string, error) {
-	s := strings.TrimSpace(text)
-	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
-		return text, nil
+	delim, typ := array.ElemDelim(elemType), catalog.Type{Name: elemType}
+	a, err := readArray(text, delim)
+	if err != nil {
+		ee := err.(*ExecError)
+		ee.Pos = pos
+		return "", ee
 	}
-	if arrayLiteralHasNestedBrace(s[1 : len(s)-1]) {
-		if uses, err := usesDomain(ctx, catalog.Type{Name: elemType}); !uses || err != nil {
-			return text, err
-		}
-		for _, sub := range splitArrayElements(s) {
-			if _, err := arrayInElems(ctx, elemType, sub, pos); err != nil {
+	for _, e := range a.elems {
+		if e.isNull() {
+			if err := checkNullOf(ctx, typ); err != nil {
 				return "", err
 			}
+			break
 		}
-		return text, nil
 	}
-	delim := array.ElemDelim(elemType)
-	elems := parseTextArrayElemsDelim(s, delim)
-	var b strings.Builder
-	b.WriteByte('{')
-	for i, e := range elems {
-		if i > 0 {
-			b.WriteByte(delim)
+	return a.mapElems(delim, func(e textArrayElem) (string, bool, error) {
+		d, err := typedFieldInput(ctx, typ, e.Text, pos)
+		if err != nil || d.IsNull() {
+			return "", false, err
 		}
-		if !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL") {
-			if err := checkNullOf(ctx, catalog.Type{Name: elemType}); err != nil {
-				return "", err
-			}
-			b.WriteString("NULL")
-			continue
-		}
-		d, err := typedFieldInput(ctx, catalog.Type{Name: elemType}, e.Text, pos)
-		if err != nil {
-			return "", err
-		}
-		if d.IsNull() {
-			b.WriteString("NULL")
-			continue
-		}
-		b.WriteString(quoteArrayTextElem(fieldText(ctx, catalog.Type{Name: elemType}, d)))
-	}
-	b.WriteByte('}')
-	return b.String(), nil
+		return fieldText(ctx, typ, d), true, nil
+	})
 }
 
 // castNeedsElementType tells whether the elements of an array have to be cast
 // from their type, because the text of one means another value in the type to.
 func castNeedsElementType(from, to string) bool {
+	switch canonicalNumberType(to) {
+	case "int2", "int4", "int8", "smallint", "integer", "int", "bigint":
+		switch canonicalNumberType(strings.TrimSuffix(strings.ToLower(from), "[]")) {
+		case "numeric", "decimal", "float4", "float8":
+			return true // rounds
+		}
+	}
 	switch canonicalNumberType(strings.TrimSuffix(strings.ToLower(from), "[]")) {
 	case "float4":
 		return canonicalNumberType(to) == "float8"
@@ -227,36 +211,20 @@ func castNeedsElementType(from, to string) bool {
 
 // castArrayElements is the cast of an array by that of its elements.
 func castArrayElements(ctx *Context, text, from, to string, pos int) (string, error) {
-	s := strings.TrimSpace(text)
-	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+	a, ok := parseMDArrayText(text, array.ElemDelim(from))
+	if !ok {
 		return text, nil
 	}
-	var out []string
-	if arrayLiteralHasNestedBrace(s[1 : len(s)-1]) {
-		for _, sub := range splitArrayElements(s) {
-			c, err := castArrayElements(ctx, sub, from, to, pos)
-			if err != nil {
-				return "", err
-			}
-			out = append(out, c)
-		}
-		return "{" + strings.Join(out, ",") + "}", nil
-	}
-	for _, e := range parseTextArrayElemsDelim(s, ',') {
-		if !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL") {
-			out = append(out, "NULL")
-			continue
-		}
+	return a.mapElems(array.ElemDelim(to), func(e textArrayElem) (string, bool, error) {
 		d, err := typedFieldInput(ctx, catalog.Type{Name: from}, e.Text, pos)
 		if err == nil {
 			d, err = evalCastTyped(d, to, from, pos, ctx)
 		}
-		if err != nil {
-			return "", err
+		if err != nil || d.IsNull() {
+			return "", false, err
 		}
-		out = append(out, quoteArrayTextElem(fieldText(ctx, catalog.Type{Name: to}, d)))
-	}
-	return "{" + strings.Join(out, ",") + "}", nil
+		return fieldText(ctx, catalog.Type{Name: to}, d), true, nil
+	})
 }
 
 // capitalizeDetail turns the record tokenizer's lower-case reason into PG's
@@ -284,14 +252,8 @@ func rangeColumnType(ctx *Context, typeName string) bool {
 	return ok
 }
 
-// evalArrayAssignSubscript is array_set_element for `UPDATE … SET col[i] =
-// v` (M0149-0046i): the old array with element i replaced, padded with
-// NULLs when i is past the end. Elements keep their array_out quoting (a
-// composite element stays "(…)"), a NULL v stores NULL, and a NULL array
-// assigned at i builds a fresh one. PG's out-of-range rules: a subscript
-// below 1 on a non-empty array is 2202E "array subscript out of range"
-// (goopg stores lower bound 1 only), and growing past MaxArraySize is
-// 54000.
+// evalArrayAssignSubscript is `UPDATE … SET col[i] = v` (M0149-0046i). A NULL array
+// is an empty one.
 func evalArrayAssignSubscript(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
 	if len(x.Args) != 3 {
 		return NullDatum, &ExecError{Code: "XX000", Pos: x.Pos(), Message: "malformed array element assignment"}
@@ -318,49 +280,22 @@ func evalArrayAssignSubscript(x *optimizer.FuncCall, slot SlotView, ctx *Context
 		return NullDatum, &ExecError{Code: "42804", Pos: x.Pos(), Message: "array subscript must have type integer"}
 	}
 	elemType, _ := strings.CutSuffix(x.ReturnType, "[]")
-	var elems []string
+	a, delim := mdArray{}, array.ElemDelim(elemType)
 	if !arr.IsNull() {
-		elems = quotedArrayElems(arr.StringValue(), elemType)
-	}
-	const maxArraySize = 134217727
-	i := subD.Int
-	if i < 1 {
-		if len(elems) > 0 || i < -maxArraySize {
-			return NullDatum, &ExecError{Code: "2202E", Pos: x.Pos(), Message: "array subscript out of range"}
+		if a, err = readArray(arr.StringValue(), delim); err != nil {
+			return NullDatum, err
 		}
-		return NullDatum, &ExecError{Code: "0A000", Pos: x.Pos(),
-			Message: "array lower bounds other than 1 are not supported"}
 	}
-	if i > maxArraySize {
-		return NullDatum, &ExecError{Code: "54000", Pos: x.Pos(),
-			Message: fmt.Sprintf("array size exceeds the maximum allowed (%d)", maxArraySize)}
-	}
-	for int64(len(elems)) < i {
-		elems = append(elems, "NULL")
-	}
-	if val.IsNull() {
-		elems[i-1] = "NULL"
-	} else {
+	e := newArrayElem("", val.IsNull())
+	if !val.IsNull() {
 		d, err := typedFieldInput(ctx, catalog.Type{Name: elemType}, string(val.AppendValueText(nil)), x.Pos())
 		if err != nil {
 			return NullDatum, err
 		}
-		elems[i-1] = quoteArrayTextElem(fieldText(ctx, catalog.Type{Name: elemType}, d))
+		e.Text = fieldText(ctx, catalog.Type{Name: elemType}, d)
 	}
-	delim := string(array.ElemDelim(elemType))
-	return NewStringDatum("{" + strings.Join(elems, delim) + "}"), nil
-}
-
-// quotedArrayElems splits the text of an array into the texts of its elements,
-// quoted as they are in the array.
-func quotedArrayElems(text, elemType string) []string {
-	var elems []string
-	for _, e := range parseTextArrayElemsDelim(text, array.ElemDelim(elemType)) {
-		if !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL") {
-			elems = append(elems, "NULL")
-		} else {
-			elems = append(elems, quoteArrayTextElem(e.Text))
-		}
+	if err := a.setElement(subD.Int, e); err != nil {
+		return NullDatum, err
 	}
-	return elems
+	return NewStringDatum(a.text(delim)), nil
 }

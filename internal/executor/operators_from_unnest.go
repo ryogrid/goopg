@@ -150,8 +150,7 @@ func (o *fromUnnestOp) Next() (TupleSlot, error) {
 }
 
 // expandArrayDatum parses a Datum containing an array and returns its scalar elements.
-// For multi-dimensional arrays (e.g. {{1},{2},{3}}), elements are recursively flattened
-// to scalars, matching PostgreSQL's unnest() semantics. M0097-0035.
+// The elements of an array with several dimensions come in storage order, matching PostgreSQL's unnest() semantics. M0097-0035.
 func expandArrayDatum(d Datum) []Datum {
 	var elems []Datum
 	var sv string
@@ -163,16 +162,11 @@ func expandArrayDatum(d Datum) []Datum {
 	default:
 		return elems
 	}
-	parts := parseTextArray(sv)
-	for _, p := range parts {
-		if p == "NULL" {
+	for _, p := range parseTextArrayElems(sv) {
+		if p.isNull() {
 			elems = append(elems, NullDatum)
-		} else if len(p) >= 2 && p[0] == '{' && p[len(p)-1] == '}' {
-			// Nested array element — recursively flatten (PG unnest flattens all dims).
-			inner := expandArrayDatum(NewStringDatum(p))
-			elems = append(elems, inner...)
 		} else {
-			elems = append(elems, NewStringDatum(p))
+			elems = append(elems, NewStringDatum(p.Text))
 		}
 	}
 	return elems

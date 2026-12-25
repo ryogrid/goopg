@@ -70,112 +70,19 @@ func timeTZText(d Datum) string {
 	return text
 }
 
-// normalizeDatetimeArray is array_in for a date or time element type. Text that is
-// not a plain brace literal, such as one with explicit bounds, is returned as is.
+// normalizeDatetimeArray is array_in for a date or time element type.
 func normalizeDatetimeArray(text, elem string, pos int, ctx *Context) (string, error) {
-	s := strings.TrimSpace(text)
-	if !strings.HasPrefix(s, "{") {
-		return text, nil
+	a, err := readArray(text, ',')
+	if err != nil {
+		ee := err.(*ExecError)
+		ee.Pos = pos
+		return "", ee
 	}
-	malformed := func() (string, error) {
-		return "", &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("malformed array literal: %q", text)}
-	}
-	var out strings.Builder
-	i := 0
-	skipSpace := func() {
-		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
-			i++
-		}
-	}
-	writeElem := func(raw string) error {
-		v, err := evalCast(NewStringDatum(raw), elem, pos, ctx)
+	return a.mapElems(',', func(e textArrayElem) (string, bool, error) {
+		v, err := evalCast(NewStringDatum(e.Text), elem, pos, ctx)
 		if err != nil {
-			return err
+			return "", false, err
 		}
-		out.WriteString(quoteArrayTextElem(fieldText(ctx, catalog.Type{Name: elem}, v)))
-		return nil
-	}
-	var level func() bool
-	var elemErr error
-	level = func() bool {
-		i++ // the opening brace
-		out.WriteByte('{')
-		skipSpace()
-		if i < len(s) && s[i] == '}' {
-			i++
-			out.WriteByte('}')
-			return true
-		}
-		for {
-			skipSpace()
-			if i >= len(s) {
-				return false
-			}
-			switch s[i] {
-			case '{':
-				if !level() {
-					return false
-				}
-			case '"':
-				var raw strings.Builder
-				closed := false
-				for i++; i < len(s); i++ {
-					if s[i] == '"' {
-						i++
-						closed = true
-						break
-					}
-					if s[i] == '\\' && i+1 < len(s) {
-						i++
-					}
-					raw.WriteByte(s[i])
-				}
-				if !closed {
-					return false
-				}
-				if elemErr = writeElem(raw.String()); elemErr != nil {
-					return false
-				}
-			default:
-				start := i
-				for i < len(s) && s[i] != ',' && s[i] != '}' && s[i] != '{' && s[i] != '"' {
-					i++
-				}
-				raw := strings.TrimSpace(s[start:i])
-				if raw == "" {
-					return false
-				}
-				if strings.EqualFold(raw, "NULL") {
-					out.WriteString("NULL")
-				} else if elemErr = writeElem(raw); elemErr != nil {
-					return false
-				}
-			}
-			skipSpace()
-			if i >= len(s) {
-				return false
-			}
-			switch s[i] {
-			case ',':
-				i++
-				out.WriteByte(',')
-			case '}':
-				i++
-				out.WriteByte('}')
-				return true
-			default:
-				return false
-			}
-		}
-	}
-	ok := level()
-	if elemErr != nil {
-		return "", elemErr
-	}
-	skipSpace()
-	if !ok || i != len(s) {
-		return malformed()
-	}
-	return out.String(), nil
+		return fieldText(ctx, catalog.Type{Name: elem}, v), true, nil
+	})
 }

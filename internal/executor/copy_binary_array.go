@@ -3,13 +3,12 @@ package executor
 import (
 	"encoding/binary"
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
-// arraySendBinary is array_send (arrayfuncs.c) for a one-dimensional array
+// arraySendBinary is array_send (arrayfuncs.c) for an array
 // column: ndim (int4), the has-nulls flag (int4), the element type OID
 // (int4), then per dimension its length and lower bound (int4 each), then
 // each element as an int4 length (-1 for NULL) followed by the element's
@@ -26,12 +25,11 @@ func arraySendBinary(t catalog.Type, d Datum) ([]byte, error) {
 	if d.Kind == KindString {
 		text = d.StringValue()
 	}
-	text = strings.TrimSpace(text)
-	if strings.HasPrefix(text, "[") || strings.HasPrefix(text, "{{") {
-		// Explicit bounds or more than one dimension: not ported.
-		return nil, &ExecError{Code: "0A000", Message: fmt.Sprintf("binary COPY of multi-dimensional or explicitly bounded %s[] arrays is not supported", t.Name)}
+	a, err := readArray(text, array.ElemDelim(elemType.Name))
+	if err != nil {
+		return nil, err
 	}
-	elems := parseTextArrayElems(text)
+	elems := a.elems
 	out := make([]byte, 0, 20+8*len(elems))
 	if len(elems) == 0 {
 		out = appendInt32(out, 0)
@@ -41,21 +39,23 @@ func arraySendBinary(t catalog.Type, d Datum) ([]byte, error) {
 	}
 	hasNull := false
 	for _, e := range elems {
-		if !e.Quoted && strings.EqualFold(e.Text, "NULL") {
+		if e.isNull() {
 			hasNull = true
 		}
 	}
-	out = appendInt32(out, 1)
+	out = appendInt32(out, int32(len(a.dims)))
 	if hasNull {
 		out = appendInt32(out, 1)
 	} else {
 		out = appendInt32(out, 0)
 	}
 	out = appendInt32(out, int32(elemOID))
-	out = appendInt32(out, int32(len(elems)))
-	out = appendInt32(out, 1) // lower bound
+	for k, d := range a.dims {
+		out = appendInt32(out, int32(d))
+		out = appendInt32(out, int32(a.lbounds[k]))
+	}
 	for _, e := range elems {
-		if !e.Quoted && strings.EqualFold(e.Text, "NULL") {
+		if e.isNull() {
 			out = appendInt32(out, -1)
 			continue
 		}
@@ -78,7 +78,7 @@ func arraySendBinary(t catalog.Type, d Datum) ([]byte, error) {
 	return out, nil
 }
 
-// arrayRecvBinary is array_recv for a one-dimensional array: it checks the
+// arrayRecvBinary is array_recv: it checks the
 // element type OID against the column's element type, as array_recv does
 // ("binary data has array element type %u (%s) instead of expected %u
 // (%s)"), decodes each element with its receive function, and returns
@@ -104,16 +104,35 @@ func arrayRecvBinary(t catalog.Type, payload []byte) (Datum, error) {
 	if ndim == 0 {
 		return NewStringDatum("{}"), nil
 	}
-	if ndim != 1 {
-		return Datum{}, &ExecError{Code: "0A000", Message: fmt.Sprintf("binary COPY of multi-dimensional %s[] arrays is not supported", t.Name)}
+	if ndim < 0 {
+		return Datum{}, &ExecError{Code: "22P03", Message: fmt.Sprintf("invalid number of dimensions: %d", ndim)}
 	}
-	if len(payload) < 20 {
+	if ndim > array.MaxDim {
+		return Datum{}, &ExecError{Code: "54000", Message: fmt.Sprintf("number of array dimensions (%d) exceeds the maximum allowed (%d)", ndim, array.MaxDim)}
+	}
+	off := 12 + 8*int(ndim)
+	if len(payload) < off {
 		return bad()
 	}
-	n := int(int32(binary.BigEndian.Uint32(payload[12:16])))
-	off := 20
-	elems := make([]string, n)
-	nulls := make([]bool, n)
+	a := mdArray{dims: make([]int, ndim), lbounds: make([]int, ndim)}
+	n := 1
+	for k := range a.dims {
+		a.dims[k] = int(int32(binary.BigEndian.Uint32(payload[12+8*k:])))
+		a.lbounds[k] = int(int32(binary.BigEndian.Uint32(payload[16+8*k:])))
+	}
+	if err := checkArrayBounds(a.dims, a.lbounds); err != nil {
+		return Datum{}, err
+	}
+	for _, d := range a.dims {
+		n *= d
+	}
+	if n == 0 {
+		return NewStringDatum("{}"), nil
+	}
+	if n > (len(payload)-off)/4 {
+		return bad()
+	}
+	a.elems = make([]textArrayElem, n)
 	for i := 0; i < n; i++ {
 		if off+4 > len(payload) {
 			return bad()
@@ -121,7 +140,7 @@ func arrayRecvBinary(t catalog.Type, payload []byte) (Datum, error) {
 		l := int(int32(binary.BigEndian.Uint32(payload[off : off+4])))
 		off += 4
 		if l < 0 {
-			nulls[i] = true
+			a.elems[i] = newArrayElem("", true)
 			continue
 		}
 		if off+l > len(payload) {
@@ -134,10 +153,10 @@ func arrayRecvBinary(t catalog.Type, payload []byte) (Datum, error) {
 		off += l
 		// array_out's element output: the element type's text form in the
 		// canonical ISO / hex styles goopg stores arrays in.
-		elems[i] = outputTextStyled(nil, elemType, ed, &CanonicalOutputStyle)
+		a.elems[i] = newArrayElem(outputTextStyled(nil, elemType, ed, &CanonicalOutputStyle), false)
 	}
 	if off != len(payload) {
 		return bad()
 	}
-	return NewStringDatum(formatTextArrayWithNulls(elems, nulls)), nil
+	return NewStringDatum(a.text(array.ElemDelim(elemType.Name))), nil
 }

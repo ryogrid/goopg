@@ -1849,6 +1849,16 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if _, err := analyzeExpr(x.Index, ctx); err != nil {
 			return catalog.Type{}, err
 		}
+		b, _ := x.Base.(*parser.ArraySubscriptExpr)
+		for b != nil && !x.BaseParenthesized {
+			if b.IsSlice {
+				return baseTyp, nil // a slice in one dimension makes one in all
+			}
+			if b.BaseParenthesized {
+				break
+			}
+			b, _ = b.Base.(*parser.ArraySubscriptExpr)
+		}
 		// `a[2][1]` is ONE SubscriptingRef with two subscripts to PG
 		// (transformContainerSubscripts): every subscript of a plain
 		// element fetch indexes one dimension of the same array, and the

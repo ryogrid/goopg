@@ -1798,13 +1798,14 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if !ok {
 			return Datum{}, flowNone, &ExecError{Code: "42703", Pos: s.Pos(), Message: fmt.Sprintf("variable %q does not exist", s.VarName)}
 		}
-		// Evaluate subscript (1-based per PG convention).
 		subD, err := evalPLpgSQLExpr(s.Subscript, frame, ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
-		sub := int(subD.Int) // subscript index (1-based)
-		if subD.Kind != KindInt || sub < 1 {
+		if subD.IsNull() {
+			return Datum{}, flowNone, &ExecError{Code: "22004", Message: "array subscript in assignment must not be null"}
+		}
+		if subD.Kind != KindInt {
 			return Datum{}, flowNone, &ExecError{Code: "2202E", Pos: s.Pos(), Message: "array subscript out of range"}
 		}
 		// Evaluate new value.
@@ -1815,31 +1816,20 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		}
 		// Get the current array datum (stored as KindString "{e1,e2,...}").
 		arrD := frame.values[idx]
-		var elems []string
+		a, delim := mdArray{}, array.ElemDelim(elem.Name)
 		if !arrD.IsNull() {
-			elems = quotedArrayElems(arrD.StringValue(), elem.Name)
+			if a, err = readArray(arrD.StringValue(), delim); err != nil {
+				return Datum{}, flowNone, err
+			}
 		}
-		// PG caps an array at MaxArraySize elements (array.h:
-		// MaxAllocSize / sizeof(Datum)) and raises 54000 when an
-		// assignment would grow one past it. The padding loop below used to
-		// try to build the array, which hung the backend on regress arrays'
-		// `a[2147483647] := 42` (M0146-0080).
-		const maxArraySize = 134217727
-		if sub > maxArraySize {
-			return Datum{}, flowNone, &ExecError{Code: "54000", Pos: s.Pos(),
-				Message: fmt.Sprintf("array size exceeds the maximum allowed (%d)", maxArraySize)}
+		e := newArrayElem("", newVal.IsNull())
+		if !newVal.IsNull() {
+			e.Text = fieldText(ctx, elem, newVal)
 		}
-		// Extend array if necessary.
-		for len(elems) < sub {
-			elems = append(elems, "NULL")
+		if err := a.setElement(subD.Int, e); err != nil {
+			return Datum{}, flowNone, err
 		}
-		// Replace element at 1-based index.
-		if newVal.IsNull() {
-			elems[sub-1] = "NULL"
-		} else {
-			elems[sub-1] = quoteArrayTextElem(fieldText(ctx, elem, newVal))
-		}
-		arrD, _, err = coerceDomains(ctx, NewStringDatum("{"+strings.Join(elems, string(array.ElemDelim(elem.Name)))+"}"), frame.types[idx], false, 0)
+		arrD, _, err = coerceDomains(ctx, NewStringDatum(a.text(delim)), frame.types[idx], false, 0)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -3443,6 +3433,9 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		return &optimizer.IsDistinctFromExpr{Left: left, Right: right, Negated: x.Negated}, nil
 	case *parser.ArraySubscriptExpr:
 		// array[subscript] read in PL/pgSQL (e.g. x[1] on the RHS).
+		if _, ok := x.Base.(*parser.ArraySubscriptExpr); ok {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "several subscripts are not supported here"})
+		}
 		arr, err := lowerPLpgSQLExpr(x.Base, frame)
 		if err != nil {
 			return nil, err

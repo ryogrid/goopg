@@ -19005,7 +19005,7 @@ func exprType(e Expr) catalog.Type {
 			}
 		case "char_length", "character_length", "length", "octet_length",
 			"bit_length", "array_length", "array_upper", "array_lower",
-			"cardinality", "strpos", "position":
+			"cardinality", "array_ndims", "strpos", "position":
 			// String/array length functions return int4. M0097-0003.
 			return catalog.Type{Name: "int4"}
 		case "regexp_instr", "regexp_count":
@@ -20420,6 +20420,59 @@ func (ctx *resolveContext) isByteaColumn(c *parser.ColumnRef) bool {
 	return err == nil && strings.EqualFold(exprType(e).Name, "bytea")
 }
 
+// hasSliceSubscript says that a chain of subscripts has a slice.
+func hasSliceSubscript(x *parser.ArraySubscriptExpr) bool {
+	for {
+		inner, ok := x.Base.(*parser.ArraySubscriptExpr)
+		if x.IsSlice || !ok || x.BaseParenthesized {
+			return x.IsSlice
+		}
+		x = inner
+	}
+}
+
+// resolveArraySlice makes one call of a chain of subscripts with a slice: the array
+// and the two bounds of each dimension. A subscript [n] in it is [1:n]
+// (array_subscript_transform).
+func resolveArraySlice(x *parser.ArraySubscriptExpr, ctx *resolveContext) (Expr, error) {
+	var chain []*parser.ArraySubscriptExpr
+	cur := x
+	for {
+		chain = append(chain, cur)
+		inner, ok := cur.Base.(*parser.ArraySubscriptExpr)
+		if !ok || cur.BaseParenthesized {
+			break
+		}
+		cur = inner
+	}
+	base, err := resolveExpr(cur.Base, ctx)
+	if err != nil {
+		return nil, err
+	}
+	sl := &FuncCall{pos: x.Pos(), Name: "array_slice", Args: []Expr{base}, ReturnType: exprType(base).Name}
+	for _, s := range slices.Backward(chain) {
+		lower, upper := s.Index, s.Upper
+		if !s.IsSlice {
+			lower, upper = &parser.IntegerConst{Value: 1}, s.Index
+		}
+		for _, b := range []parser.Expr{lower, upper} {
+			if b == nil { // omitted: the bound of the array
+				sl.Args = append(sl.Args, &NullConst{pos: x.Pos()})
+				continue
+			}
+			e, err := resolveExpr(b, ctx)
+			if err != nil {
+				return nil, err
+			}
+			if _, null := e.(*NullConst); null { // not an omitted one
+				e = &CastExpr{pos: e.Pos(), Operand: e, TargetType: "int4", SourceType: UnknownTypeName}
+			}
+			sl.Args = append(sl.Args, e)
+		}
+	}
+	return sl, nil
+}
+
 // resolveCaseExpr translates a parser CaseExpr into a planner
 // CaseExpr, recursively resolving each Operand / When / Then /
 // Else expression in `ctx`.
@@ -20959,27 +21012,12 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			// array_slice(base, lower, upper) with either bound possibly
 			// a NullConst literal marking "omitted" (defaults to that
 			// dimension's actual bound at eval time). M0134-0079.
-			base, err := resolveExpr(x.Base, ctx)
-			if err != nil {
-				return nil, err
-			}
-			var lower, upper Expr = Expr(&NullConst{pos: x.Pos()}), Expr(&NullConst{pos: x.Pos()})
-			if x.Index != nil {
-				lower, err = resolveExpr(x.Index, ctx)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if x.Upper != nil {
-				upper, err = resolveExpr(x.Upper, ctx)
-				if err != nil {
-					return nil, err
-				}
-			}
-			sl := &FuncCall{pos: x.Pos(), Name: "array_slice", Args: []Expr{base, lower, upper}}
-			sl.ReturnType = exprType(base).Name
-			return sl, nil
+			return resolveArraySlice(x, ctx)
 		}
+		if inner, ok := x.Base.(*parser.ArraySubscriptExpr); ok && !x.BaseParenthesized && hasSliceSubscript(inner) {
+			return resolveArraySlice(x, ctx)
+		}
+
 		// expr[index] — array element access. Convert to array_subscript(base, index)
 		// so the executor can handle it without a new plan node type. M0097-0003.
 		base, err := resolveExpr(x.Base, ctx)
