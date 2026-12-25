@@ -1361,6 +1361,11 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		leafRanks:    leafRanks(searchJl.nrels(), ctx.joinInfoList, ctx.jtPullup),
 	})
 	if err != nil || searched == nil {
+		// The search has reduced the foreign scans to what is read after their own
+		// conditions. The plan as written can check these again above the joins.
+		if ctx.foreignNeed != nil {
+			ctx.foreignNeed.all = true
+		}
 		return node, pred, false
 	}
 

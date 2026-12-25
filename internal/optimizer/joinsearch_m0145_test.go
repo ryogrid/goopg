@@ -73,6 +73,26 @@ func TestJointreeSearchesAFlatOuterSpine(t *testing.T) {
 	m0145AssertSearchedOuterSpine(t, node, out, residual, used, names)
 }
 
+// A search that fails leaves the plan as written, whose foreign scans have to fetch
+// all columns.
+func TestFailedSearchKeepsForeignColumns(t *testing.T) {
+	names := []string{"a", "b", "c"}
+	node, ctx := m0145LeftSpine(t, names, []int64{100_000, 50_000, 10})
+	ctx.foreignNeed = &foreignNeed{}
+	for i, sj := range ctx.joinInfoList {
+		sj.MinLefthand = RelSet(0b111) &^ sj.MinRighthand // each waits for the other
+		if sj.MinRighthand == 0b111 || len(ctx.joinInfoList) != 2 {
+			t.Fatalf("link %d: %+v", i, sj)
+		}
+	}
+	if _, _, used := tryPGShapedJoinSearch(node, seamLocal(names, 0), ctx, nil); used {
+		t.Fatal("the search found an order")
+	}
+	if !ctx.foreignNeed.all {
+		t.Error("the foreign scans fetch only some columns")
+	}
+}
+
 // TestJointreeDeclinesAFullSpine is the fail-closed pin: a top-level FULL
 // link pins the joinlist and carries no searched producer, so the knob arm
 // must still decline — now via `extractSearchLeaves`'s leaf-count check
