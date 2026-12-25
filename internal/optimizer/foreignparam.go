@@ -253,13 +253,14 @@ func (s *searchCtx) indexedKey(ri *restrictInfo, rel RelSet) bool {
 
 // MergeKeys returns the ascending orders by one key that a merge join of the
 // relation could use (get_useful_ecs_for_relation), except the one the query
-// asks for.
-func (c *FdwRelContext) MergeKeys() []PathKey {
+// asks for. outer has those that only clauses of outer joins need: PostgreSQL
+// takes these also if the key has one value.
+func (c *FdwRelContext) MergeKeys() (keys []PathKey, outer []bool) {
 	s := c.search
 	if s == nil || s.clauses == nil {
-		return nil
+		return nil, nil
 	}
-	var out []PathKey
+	out := keys
 	classes := map[int]bool{}
 	known := func(e Expr) bool {
 		for _, k := range out {
@@ -296,6 +297,7 @@ func (c *FdwRelContext) MergeKeys() []PathKey {
 		}
 		if !known(key) && !(len(c.QueryPathkeys) == 1 && exprEqual(key, c.QueryPathkeys[0].Expr)) {
 			out = append(out, PathKey{Expr: key, SortAsc: true})
+			outer = append(outer, ri.ecID == noEquivClass)
 		}
 	}
 	// `a LEFT JOIN b ON … AND a.x = 1`: a.x has a class of its own there.
@@ -305,12 +307,12 @@ func (c *FdwRelContext) MergeKeys() []PathKey {
 				rels, ok := relidsOfExpr(side[0], s.itemSpans)
 				none, constant := relidsOfExpr(side[1], s.itemSpans)
 				if key := orderedAs(side[0]); ok && constant && none == 0 && rels != 0 && relsSubset(rels, c.Rel.Relids) && !known(key) {
-					out = append(out, PathKey{Expr: key, SortAsc: true})
+					out, outer = append(out, PathKey{Expr: key, SortAsc: true}), append(outer, false)
 				}
 			}
 		}
 	}
-	return out
+	return out, outer
 }
 
 // JoinSelectivity is clauselist_selectivity for join clauses.
