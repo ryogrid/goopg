@@ -6993,6 +6993,26 @@ func planStandaloneValuesSelect(s *parser.SelectStmt, cat catalog.Catalog, ps Pl
 	return node, nil
 }
 
+// checkVarFree is checkExprIsVarFree: r reads no column of its query level.
+func checkVarFree(r Expr, clause string) error {
+	pos := -1
+	WalkExprTree(r, func(sub Expr) {
+		if c, ok := sub.(*ColumnRef); ok && pos < 0 {
+			pos = c.Pos()
+		}
+	})
+	exprsHaveEscapingOuterRef(0, func(o *OuterColumnRef, depth int) bool {
+		if o.Level == depth && pos < 0 {
+			pos = o.Pos()
+		}
+		return pos >= 0
+	}, r)
+	if pos >= 0 {
+		return &PlanError{Pos: pos, Code: "42P10", Message: "argument of " + clause + " must not contain variables"}
+	}
+	return nil
+}
+
 // resolveLimitCount resolves the LIMIT or FETCH count of s.
 func resolveLimitCount(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) (Expr, error) {
 	if _, null := s.Limit.(*parser.NullConst); null && s.WithTies {
@@ -7013,20 +7033,8 @@ func resolveLimit(e parser.Expr, ctx *resolveContext, cat catalog.Catalog, claus
 	if err != nil {
 		return nil, err
 	}
-	pos := -1
-	WalkExprTree(r, func(sub Expr) {
-		if c, ok := sub.(*ColumnRef); ok && pos < 0 {
-			pos = c.Pos()
-		}
-	})
-	exprsHaveEscapingOuterRef(0, func(o *OuterColumnRef, depth int) bool {
-		if o.Level == depth && pos < 0 {
-			pos = o.Pos()
-		}
-		return pos >= 0
-	}, r)
-	if pos >= 0 {
-		return nil, &PlanError{Pos: pos, Code: "42P10", Message: "argument of " + clause + " must not contain variables"}
+	if err := checkVarFree(r, clause); err != nil {
+		return nil, err
 	}
 	switch commonTypeCanonical(exprType(r).Name) {
 	case "numeric", "float4", "float8":
@@ -10080,7 +10088,11 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		for i, g := range groups {
 			defs[i] = g.calls[0].Over
 		}
-		perm := orderWindowDefsLikePG(s, defs)
+		keyCtx := inputCtx
+		if agg != nil {
+			keyCtx = agg.input
+		}
+		perm := orderWindowDefsLikePG(s, defs, keyCtx)
 		sorted := make([]*specGroup, len(groups))
 		for i, j := range perm {
 			sorted[i] = groups[j]
@@ -10327,19 +10339,22 @@ func resolveWindowFrame(fr *parser.WindowFrame, inputCtx *resolveContext, agg *a
 		return nil, nil
 	}
 	out := &WindowFrame{Mode: fr.Mode, StartKind: fr.StartKind, EndKind: fr.EndKind, Exclusion: fr.Exclusion, HasBetween: fr.HasBetween}
-	if fr.StartOffset != nil {
-		r, err := resolveExprForWindowInput(fr.StartOffset, inputCtx, agg)
+	for _, o := range []struct {
+		e  parser.Expr
+		to *Expr
+	}{{fr.StartOffset, &out.StartOffset}, {fr.EndOffset, &out.EndOffset}} {
+		if o.e == nil {
+			continue
+		}
+		r, err := resolveExprForWindowInput(o.e, inputCtx, agg)
 		if err != nil {
 			return nil, err
 		}
-		out.StartOffset = r
-	}
-	if fr.EndOffset != nil {
-		r, err := resolveExprForWindowInput(fr.EndOffset, inputCtx, agg)
-		if err != nil {
+		clause := map[parser.FrameMode]string{parser.FrameModeRows: "ROWS", parser.FrameModeRange: "RANGE", parser.FrameModeGroups: "GROUPS"}[fr.Mode]
+		if err := checkVarFree(r, clause); err != nil {
 			return nil, err
 		}
-		out.EndOffset = r
+		*o.to = r
 	}
 	return out, nil
 }
@@ -10527,6 +10542,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 	}
 }
 
+// windowCallKey is the same for window calls that are written the same, but for the
+// spelling of names. `t1.c` and `c` are two calls: which column c is is not known
+// here, and PostgreSQL compares the windows as written, too.
 func windowCallKey(fc *parser.FuncCall) string {
 	b := strings.Builder{}
 	b.WriteString(fc.Name.String())
@@ -10548,6 +10566,7 @@ func windowCallKey(fc *parser.FuncCall) string {
 	}
 	b.WriteString("over:")
 	b.WriteString(windowSpecKey(fc.Over))
+	appendRefQualifiers(&b, reflect.ValueOf(fc), 0)
 	return b.String()
 }
 
@@ -10583,6 +10602,7 @@ func windowSpecKey(w *parser.WindowDef) string {
 	}
 	b.WriteString("f:")
 	b.WriteString(windowFrameKey(w.Frame))
+	appendRefQualifiers(&b, reflect.ValueOf(w), 0)
 	return b.String()
 }
 
@@ -10925,6 +10945,12 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 			}
 		}
 		bound := boundGroupKey(g, inputCtx)
+		if hasParserSublink(g) {
+			if _, taken := groupByBound[bound]; !taken {
+				groupByBound[bound] = idx
+			}
+			bound = boundSublinkKey(g, inputCtx)
+		}
 		if at, same := groupByBound[bound]; same && s.GroupingSets != nil {
 			// One column under two names is null in the sets that have neither.
 			groupByExpr[key], groupByExprQual[qualifiedGroupKey(g)] = at, at
@@ -11622,7 +11648,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 	}
 	// A column of a relation is not one that a join has merged from it, unless both
 	// are the same variable (flatten_join_alias_vars).
-	if idx, ok := agg.groupByBound[boundGroupKey(e, agg.input)]; ok {
+	if idx, ok := agg.groupSlot(e); ok {
 		return &ColumnRef{pos: e.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
 	}
 	switch x := e.(type) {
@@ -12903,10 +12929,10 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	if fc.Distinct && len(fc.OrderBy) > 0 && len(fc.Args) > 0 {
 		argKeys := make(map[string]bool, len(fc.Args))
 		for _, arg := range fc.Args {
-			argKeys[parserExprKey(arg)] = true
+			argKeys[boundGroupKey(arg, inputCtx)] = true
 		}
 		for _, ob := range fc.OrderBy {
-			if !argKeys[parserExprKey(ob.Expr)] {
+			if !argKeys[boundGroupKey(ob.Expr, inputCtx)] {
 				// PG points at the ORDER BY expression's START (exprLocation),
 				// not the operator/separator of a compound expr (`b+1` → `b`,
 				// `f1::text` → `f1`). M0134-0001 P3b.
