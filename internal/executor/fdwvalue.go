@@ -269,6 +269,22 @@ func isoMicros(text []byte) (int64, bool) {
 	return (int64(days)*86400+int64(h*3600+m*60+s))*1e6 + micros, true
 }
 
+// isoDateTime reads a date or a timestamp without time zone in the form that all
+// settings of DateStyle and TimeZone read alike.
+func isoDateTime(typ string, text []byte) (Datum, bool) {
+	switch {
+	case typ == "timestamp":
+		if micros, ok := isoMicros(text); ok {
+			return Datum{Kind: KindTime, Int: micros}, true
+		}
+	case typ == "date" && len(text) == 10:
+		if days, ok := isoDays(text); ok {
+			return newDateDatumFromPGDays(days)
+		}
+	}
+	return Datum{}, false
+}
+
 // Datum converts a value that is to be assigned to column i, as Value does with
 // text. It needs an input made by newForeignRowInput.
 func (in *ForeignInput) Datum(i int, d Datum) (Datum, error) {

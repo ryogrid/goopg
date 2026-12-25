@@ -2,7 +2,6 @@ package executor
 
 import (
 	"fmt"
-	"sort"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
@@ -604,19 +603,8 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 // are all distinct. The caller can use entries[result].KeyDesc to render PG's
 // "Key (…)=(…) is duplicated." DETAIL. M0134-0002 C3 slice 2.
 func sortBuildEntriesFindDuplicate(desc *nbtree.PGIndexKeyDesc, entries []nbtree.BulkEntry) int {
-	cmp := func(a, b []byte) int { return nbtree.CompareKeys(a, b) }
 	dup := func(a, b []byte) bool { return nbtree.CompareKeys(a, b) == 0 }
 	if desc != nil {
-		cmp = func(a, b []byte) int {
-			res, err := nbtree.ComparePGIndexTuples(desc, a, b)
-			if err != nil {
-				// Same total-order fallback indexFormat.compare makes: a sort
-				// predicate has nowhere to put an error, and an intransitive
-				// one is worse than a wrong one.
-				return nbtree.CompareKeys(a, b)
-			}
-			return res
-		}
 		dup = func(a, b []byte) bool {
 			res, err := nbtree.ComparePGIndexTupleKeyAttrs(desc, a, b)
 			if err != nil {
@@ -625,7 +613,7 @@ func sortBuildEntriesFindDuplicate(desc *nbtree.PGIndexKeyDesc, entries []nbtree
 			return res == 0
 		}
 	}
-	sort.SliceStable(entries, func(i, j int) bool { return cmp(entries[i].Key, entries[j].Key) < 0 })
+	nbtree.SortBulkEntries(desc, entries)
 	for i := 1; i < len(entries); i++ {
 		if dup(entries[i].Key, entries[i-1].Key) {
 			return i

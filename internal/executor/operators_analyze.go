@@ -21,6 +21,7 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
@@ -984,6 +985,7 @@ func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Cat
 	// collapsed toward 0 for every relation bigger than the sample cap.
 	reservoirTID := make([]analyzeSampleTID, 0, sampleCap)
 
+	info := resolveColTypeInfo(tbl.Columns)
 	out := &relationSample{pages: int(nBlocks)}
 	var totalBytes int64
 	// PG: liverows == samplerows. acquire_sample_rows keeps these as two
@@ -1088,7 +1090,7 @@ func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Cat
 			// null bitmap). Single on-disk row format since M0111-0002.
 			row := make(Row, len(tbl.Columns))
 			natts := int(t.Header.Infomask2 & 0x07FF)
-			if derr := DecodeRowIntoMctxPGTuple(row, tbl.Columns, t.Data, t.Bitmap, natts, nil); derr != nil {
+			if _, derr := decodeRowRangeInfo(row, tbl.Columns, info, t.Data, t.Bitmap, natts, nil, array.DefaultOutputStyle(), 0, len(row), 0); derr != nil {
 				return fmt.Errorf("ANALYZE %s slot=%d: %w", tbl.QualifiedName(), s, derr)
 			}
 			reservoir[keep] = row
@@ -1386,15 +1388,12 @@ const pgVarlenaShortMaxBody = 0x7F - 1
 // refute the NUMERIC_HDRSZ-only (long-form, no short-varlena) guess this
 // ticket's ledger row originally floated.
 //
-// Reuses `nodes.NumericBodyFromText` (the same port `codec.go` uses for the
+// Reuses `nodes.NumericBodyFromInt64` (the same port `codec.go` uses for the
 // heap's on-disk numeric column form) rather than re-deriving the base-10000
 // digit grouping here, so the two callers cannot drift on ndigits/weight
 // rules.
 func numericFastPathOnDiskWidth(mantissa int64, scale int16) int {
-	body, err := nodes.NumericBodyFromText(formatNumeric(mantissa, scale))
-	if err != nil {
-		return 0
-	}
+	body := nodes.NumericBodyFromInt64(mantissa, int(scale))
 	if len(body) <= pgVarlenaShortMaxBody {
 		return 1 + len(body)
 	}
@@ -1437,6 +1436,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	type bucket struct {
 		val   Datum
 		count int
+		rank  int // position of its first value among the sorted ones
 	}
 	freq := make(map[string]*bucket, len(sample))
 	var nullCount, nonNull int
@@ -1460,6 +1460,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	type valuePosition struct {
 		d   Datum
 		pos int
+		b   *bucket
 	}
 	var corrPairs []valuePosition
 	compare := statCompare(colType, dsCtx)
@@ -1486,16 +1487,17 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 			kd = trimStringDatum(kd)
 		}
 		key := datumKey(kd)
-		if b, ok := freq[key]; ok {
-			b.count++
-		} else {
-			freq[key] = &bucket{val: d, count: 1}
+		b, ok := freq[key]
+		if !ok {
+			b = &bucket{val: d, rank: -1}
+			freq[key] = b
 		}
+		b.count++
 
 		// Collect for correlation: track original position alongside value.
 		// `nonNull-1` is the contiguous non-null index (PG's `tupno`), not
 		// the raw sample offset — see the comment above.
-		corrPairs = append(corrPairs, valuePosition{d: d, pos: nonNull - 1})
+		corrPairs = append(corrPairs, valuePosition{d: d, pos: nonNull - 1, b: b})
 	}
 
 	stats.NullFrac = float64(nullCount) / float64(len(sample))
@@ -1541,33 +1543,32 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	// sum(x^2)=sum(y^2)=n*(n-1)*(2n-1)/6, so the coefficient reduces to
 	//   corr = (n * Σxy - Σx²) / (n * Σx² - Σx²)
 	// where Σxy is the sum of original_position[i] * sorted_position[i].
-	if len(corrPairs) > 1 && isOrderableKind(corrPairs[0].d.Kind) {
+	orderable := isOrderableKind(corrPairs[0].d.Kind)
+	if orderable {
 		// M0138-0004 / M0138-0001 finding 2: PG's compare_scalars breaks a
 		// tie between equal-valued items by original scan position ---
 		// "for equal datums, sort by tupno" (analyze.c compare_scalars,
 		// `return ta - tb`) --- which is a deterministic total order, not
-		// "whatever qsort happens to do with equal keys". `sort.Slice` is
-		// documented non-stable, so two duplicate values could land in
-		// either relative order run-to-run; `corrPairs` is already built
-		// in ascending original-position order (the loop above appends in
-		// sample scan order), so a STABLE sort reproduces PG's ascending
-		// tupno tie-break exactly instead of leaving it undefined. Live
+		// "whatever qsort happens to do with equal keys". Live
 		// evidence this mattered: 12/23 TPC-DS `store_sales` columns
 		// clustered inside an unrelated [0.12,0.15] correlation band under
 		// the old unstable sort.
-		sort.SliceStable(corrPairs, func(i, j int) bool {
-			cmp, err := compare(corrPairs[i].d, corrPairs[j].d)
+		// It is the only sort of the values: the order of the MCVs with equal
+		// counts and the histogram follow from it.
+		slices.SortFunc(corrPairs, func(a, b valuePosition) int {
+			c, err := compare(a.d, b.d)
 			if err != nil {
-				return false
+				orderable = false
 			}
-			return cmp < 0
+			if err != nil || c == 0 {
+				return a.pos - b.pos
+			}
+			return c
 		})
-		// Verify sort succeeded: if the first pair comparison failed, skip
-		// the correlation (it stays 0).
-		if _, err := compare(corrPairs[0].d, corrPairs[1].d); err == nil {
+		if orderable && len(corrPairs) > 1 {
 			var corrXYSum float64
-			for sortedPos, vp := range corrPairs {
-				corrXYSum += float64(vp.pos) * float64(sortedPos)
+			for sortedPos := range corrPairs {
+				corrXYSum += float64(corrPairs[sortedPos].pos) * float64(sortedPos)
 			}
 			n := float64(len(corrPairs))
 			corrXSum := (n - 1.0) * n / 2.0
@@ -1582,6 +1583,14 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 				// M0142-0005d removes, not a state to propagate.
 				corr := (n*corrXYSum - corrXSum*corrXSum) / denom
 				stats.Correlation = math.Min(1, math.Max(-1, corr))
+			}
+		}
+	}
+
+	if orderable {
+		for i := range corrPairs {
+			if b := corrPairs[i].b; b.rank < 0 {
+				b.rank = i
 			}
 		}
 	}
@@ -1606,19 +1615,11 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	for _, b := range freq {
 		buckets = append(buckets, b)
 	}
-	orderable := len(buckets) > 0 && isOrderableKind(buckets[0].val.Kind)
-	sort.Slice(buckets, func(i, j int) bool {
-		if buckets[i].count != buckets[j].count {
-			return buckets[i].count > buckets[j].count
+	slices.SortFunc(buckets, func(a, b *bucket) int {
+		if a.count != b.count {
+			return b.count - a.count
 		}
-		if !orderable {
-			return false
-		}
-		cmp, err := compare(buckets[i].val, buckets[j].val)
-		if err != nil {
-			return false
-		}
-		return cmp < 0
+		return a.rank - b.rank
 	})
 
 	// MCV split — take2 P1-08, following compute_scalar_stats
@@ -1706,9 +1707,10 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	if len(nonMCV) < 2 {
 		return stats
 	}
-	if !isOrderableKind(nonMCV[0].val.Kind) {
+	if !orderable {
 		return stats
 	}
+	slices.SortFunc(nonMCV, func(a, b *bucket) int { return a.rank - b.rank })
 	// Expand the non-MCV buckets into a sorted slice of values
 	// (each repeated by its sample count) so equi-depth
 	// boundary picking is exact, not weighted-bucket-approximated.
@@ -1721,14 +1723,6 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	if len(expanded) < 2 {
 		return stats
 	}
-	sortErr := sortDatumsAscending(expanded, compare)
-	if sortErr != nil {
-		// Defensive: compareDatum complained about a kind we
-		// thought was orderable. Skip the histogram rather
-		// than return a half-built one.
-		return stats
-	}
-
 	bucketCount := statsTarget
 	maxBuckets := len(nonMCV) - 1
 	if bucketCount > maxBuckets {
@@ -1783,23 +1777,4 @@ func isOrderableKind(k DatumKind) bool {
 		return true
 	}
 	return false
-}
-
-// sortDatumsAscending sorts in place using compare. Returns
-// the first comparison error encountered; on success the slice
-// is in ascending order.
-func sortDatumsAscending(ds []Datum, compare func(a, b Datum) (int, error)) error {
-	var firstErr error
-	sort.Slice(ds, func(i, j int) bool {
-		if firstErr != nil {
-			return false
-		}
-		cmp, err := compare(ds[i], ds[j])
-		if err != nil {
-			firstErr = err
-			return false
-		}
-		return cmp < 0
-	})
-	return firstErr
 }

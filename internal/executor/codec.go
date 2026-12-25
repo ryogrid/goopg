@@ -172,6 +172,12 @@ func isShortVarlenaHeader(buf []byte) bool {
 // must skip alignment on encode — varlena-kind, packable storage, and
 // actually carrying a short header.
 func packableShortColumn(col *catalog.Column, buf []byte) bool {
+	if col.Storage == "" && isShortVarlenaHeader(buf) {
+		switch col.Type.Name {
+		case "numeric", "varchar", "bpchar", "text", "bytea":
+			return true
+		}
+	}
 	return isShortVarlenaHeader(buf) && pgPhysicalTypeIsVarlena(col.Type) && effectiveAttStorage(col) != 'p'
 }
 
@@ -1636,6 +1642,14 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 // deterministically from the tuple header (natts + null bitmap) rather than
 // guessing from the bytes. This is the header-driven replacement for the bare
 // DecodeRowInto on any read path that holds the storage.HeapTuple. M0111-0002.
+// decodeHeapTupleInfo is DecodeHeapTupleRowInto with the resolved types of
+// cols, for a scan: columns marked skip there are left out.
+func decodeHeapTupleInfo(dst Row, cols []catalog.Column, info []colTypeInfo, tuple storage.HeapTuple, sctx *mmgr.Context) error {
+	natts := int(tuple.Header.Infomask2 & storage.HeapNattsMask)
+	_, err := decodeRowRangeInfo(dst, cols, info, tuple.Data, tuple.Bitmap, natts, sctx, array.DefaultOutputStyle(), 0, len(cols), 0)
+	return err
+}
+
 func DecodeHeapTupleRowInto(dst Row, cols []catalog.Column, tuple storage.HeapTuple, sctx *mmgr.Context) error {
 	natts := int(tuple.Header.Infomask2 & storage.HeapNattsMask)
 	return DecodeRowIntoMctxPGTuple(dst, cols, tuple.Data, tuple.Bitmap, natts, sctx)

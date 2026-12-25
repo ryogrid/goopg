@@ -183,7 +183,8 @@ func splitCopyTextFieldsDefault(line []byte, delim byte, nullStr string, def *st
 	// Phase 1: split on delimiters without a backslash before them. The null
 	// and default markers are compared with the raw field, so escapes are
 	// processed in phase 2.
-	var rawFields [][]byte
+	rawFields := make([][]byte, 0, bytes.Count(line, []byte{delim})+1)
+	line = bytes.Clone(line) // the fields stay
 	start := 0
 	for i := 0; i < len(line); i++ {
 		switch line[i] {
@@ -217,13 +218,12 @@ func splitCopyTextFieldsDefault(line []byte, delim byte, nullStr string, def *st
 }
 
 // unescapeCopyTextField processes escape sequences in one COPY TEXT
-// field (no tab separators). Returns the decoded field or an error.
+// field (no tab separators). Returns the decoded field, which can be raw
+// itself, or an error.
 func unescapeCopyTextField(raw []byte) (copyField, error) {
 	// Fast path: no backslash means no escaping needed.
 	if bytes.IndexByte(raw, '\\') < 0 {
-		cp := make([]byte, len(raw))
-		copy(cp, raw)
-		return copyField{bytes: cp}, nil
+		return copyField{bytes: raw[:len(raw):len(raw)]}, nil
 	}
 
 	field := []byte{}
@@ -389,6 +389,9 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 		// time in the session TimeZone GUC, matching `COPY ... FROM` on real PG
 		// (DecodeDateTime, datetime.c:1573-1583) — timeZone is this function's
 		// own parameter, already threaded through for the OUTPUT side above.
+		if v, ok := isoDateTime(t.Name, raw); ok {
+			return v, nil
+		}
 		in := dateInput{zone: timeZone}
 		if len(dateOrder) > 0 {
 			in.order = dateOrder[0]
