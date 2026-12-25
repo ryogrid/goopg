@@ -173,6 +173,7 @@ func (s *searchCtx) examineJoinVar(key Expr, relids RelSet) joinVarStats {
 			v.typeName, v.isBool, v.isUnique = k.typ.Name, k.typ.Name == "bool", k.unique
 			if !info.inhParent {
 				v.stats = k.stats
+				v.probe = actualRangeProbe(exprKeyTable(info.table, []exprKey{*k}), k.name)
 			}
 			return v
 		}

@@ -205,7 +205,7 @@ func nestloopResidualClauses(clauses []*restrictInfo, innerPath *Path, innerReli
 		if ri == nil {
 			continue
 		}
-		if joinClauseIsMovableInto(ri, innerRelids, innerAndOuter) && enforced[ri] {
+		if joinClauseIsMovableInto(ri, innerRelids, innerAndOuter) && enforced[ri.written()] {
 			continue
 		}
 		residual = append(residual, ri)
@@ -220,6 +220,9 @@ func nestloopResidualClauses(clauses []*restrictInfo, innerPath *Path, innerReli
 // turns into `IndexScan.Keys` — so "what the probe enforces" has ONE definition
 // shared by the costing side and the building side, rather than two that could
 // drift into a clause charged twice or enforced never (rule #2).
+//
+// The join's list can have a clause of a class written the other way round
+// (restrictInfoList.flipped), so the members of the set are written() clauses.
 func probeEnforcedClauses(p *Path) map[*restrictInfo]bool {
 	if p != nil && p.Kind == PathAppendMember {
 		return probeEnforcedClauses(p.Children[0])
@@ -257,7 +260,7 @@ func probeEnforcedClauses(p *Path) map[*restrictInfo]bool {
 	if p != nil && p.fdwParam != nil {
 		out := make(map[*restrictInfo]bool, len(p.fdwParam.Clauses))
 		for _, c := range p.fdwParam.Clauses {
-			out[c.ri] = true
+			out[c.ri.written()] = true
 		}
 		return out
 	}
@@ -267,7 +270,7 @@ func probeEnforcedClauses(p *Path) map[*restrictInfo]bool {
 	enforced := make(map[*restrictInfo]bool, len(p.IndexClauses))
 	for _, c := range p.IndexClauses {
 		if c.ri != nil {
-			enforced[c.ri] = true
+			enforced[c.ri.written()] = true
 		}
 	}
 	return enforced

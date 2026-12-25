@@ -2,8 +2,11 @@ package optimizer
 
 import (
 	"sort"
+	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // M0075-0001: equivalence-class inference for transitive
@@ -574,12 +577,18 @@ func ecEqualityIdents(e Expr) (columnIdent, columnIdent, bool) {
 	return li, ri, true
 }
 
+// exprMemberPrefix starts the name of a member that is not a column.
+const exprMemberPrefix = "\x00expr\x00"
+
+// isExpr reports whether the member is not a column.
+func (id columnIdent) isExpr() bool { return strings.HasPrefix(id.name, exprMemberPrefix) }
+
 // ecMemberIdent keys an equivalence-class member. A ColumnRef keys as
 // identOf does. Any other expression is a member only when it is built
-// from this level's columns of ONE relation, constants, operators and
-// casts — no function call (whose volatility the planner cannot always
-// resolve), no sublink, no outer reference — and reads at least one
-// column (a column-free expression is a constant, which the class takes
+// from this level's columns of ONE relation, constants, operators, casts
+// and built-in functions that are not volatile — no user's function (which
+// needs a catalog to tell), no sublink, no outer reference — and reads at
+// least one column (a column-free expression is a constant, which the class takes
 // through its const arm instead). It keys on its identity key.
 func ecMemberIdent(e Expr) (columnIdent, bool) {
 	if cr, ok := e.(*ColumnRef); ok {
@@ -604,6 +613,12 @@ func ecMemberIdent(e Expr) (columnIdent, bool) {
 				src = v.SourceTableIdx
 				cols++
 			case *BinaryOp, *UnaryOp, *CastExpr:
+			case *FuncCall:
+				// ReturnType marks a user's function.
+				if v.ReturnType != "" || v.Op != nil || v.Star || catalog.FuncNameIsVolatile(strings.ToLower(v.Name)) || !parsefunc.IsBuiltinFunction(v.Name) {
+					ok = false
+					return false
+				}
 			default:
 				if !isConstExpr(x) {
 					ok = false
@@ -622,7 +637,7 @@ func ecMemberIdent(e Expr) (columnIdent, bool) {
 		return columnIdent{}, false
 	}
 	return columnIdent{
-		name:           "\x00expr\x00" + key,
+		name:           exprMemberPrefix + key,
 		sourceTableIdx: src,
 		schemaIndex:    -1,
 		typeName:       ecMemberType(e),
