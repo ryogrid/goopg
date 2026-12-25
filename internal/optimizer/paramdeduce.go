@@ -89,6 +89,16 @@ func deduceNode(t ParamTyper, n Expr) {
 				settle(c.Operand, exprType(c))
 			}
 		}
+	case *CaseExpr: // coerceCaseResults
+		results := []Expr{x.Else}
+		for _, w := range x.Whens {
+			results = append(results, w.Then)
+		}
+		for _, r := range results {
+			if c, ok := r.(*CastExpr); ok && !c.Explicit {
+				settle(c.Operand, exprType(c))
+			}
+		}
 	case *FuncCall:
 		if x.Op != nil { // resolved already, with the coercions of its operands
 			for _, a := range x.Args {
@@ -193,5 +203,32 @@ func deduceRow(t ParamTyper, op parser.OpCode, l *RowExpr, right Expr) {
 	}
 	for i := range l.Elems {
 		deduceNode(t, &BinaryOp{Op: op, Left: l.Elems[i], Right: r.Elems[i]})
+	}
+}
+
+// deduceSetOpParams gives a parameter that is a column of one branch of a set
+// operation the type of the other branch, text if that is unknown as well.
+func deduceSetOpParams(cat catalog.Catalog, left, right Node, n int) {
+	t := paramTyper(cat)
+	if t == nil {
+		return
+	}
+	column := func(n Node, i int) (p *ParamRef, typ catalog.Type) {
+		if pr, ok := n.(*Project); ok {
+			if p = openParam(t, pr.Targets[i]); p != nil || isUntypedLiteral(pr.Targets[i]) {
+				return p, catalog.Type{Name: "text"}
+			}
+		}
+		return nil, n.Output()[i].Type
+	}
+	for i := 0; i < n; i++ {
+		lp, lt := column(left, i)
+		rp, rt := column(right, i)
+		if lp != nil {
+			t.Settle(lp.Number, rt)
+		}
+		if rp != nil {
+			t.Settle(rp.Number, lt)
+		}
 	}
 }

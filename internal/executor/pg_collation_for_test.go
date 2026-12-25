@@ -16,13 +16,13 @@ func TestPgCollationForEvalFuncCall(t *testing.T) {
 	ctx := &Context{}
 
 	t.Run("folded StringConst fast path", func(t *testing.T) {
-		call := &optimizer.FuncCall{Name: "pg_collation_for", Args: []optimizer.Expr{&optimizer.StringConst{Value: "default"}}}
+		call := &optimizer.FuncCall{Name: "pg_collation_for", Args: []optimizer.Expr{&optimizer.StringConst{Value: `"default"`}}}
 		got, err := evalFuncCall(call, nil, ctx)
 		if err != nil {
 			t.Fatalf("evalFuncCall: %v", err)
 		}
-		if got.Kind != KindString || got.StringValue() != "default" {
-			t.Errorf("got %#v, want KindString \"default\"", got)
+		if got.Kind != KindString || got.StringValue() != `"default"` {
+			t.Errorf("got %#v, want KindString `\"default\"`", got)
 		}
 	})
 

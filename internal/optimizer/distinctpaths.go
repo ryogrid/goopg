@@ -27,6 +27,7 @@ import (
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // distinctProducer strings for the DPPATH trace (pathtrace.go). With
@@ -198,6 +199,45 @@ func distinctAllColKeys(child Node) []SortKey {
 	return keys
 }
 
+// Keys is the distinct clause without the columns that add nothing to it
+// (root->processed_distinctClause).
+func (n *Distinct) Keys() []SortKey {
+	if len(n.SortKeys) > 0 && len(n.SortKeys)+n.Redundant == len(n.Output()) {
+		return n.SortKeys
+	}
+	return distinctAllColKeys(n)
+}
+
+// redundantDistinctColumns says which of the outputs of a SELECT DISTINCT are equal
+// in all rows that agree in the ones before them in keys (pathkey_is_redundant):
+// constants, and columns that a condition sets equal to a constant or to another
+// output.
+func redundantDistinctColumns(s *parser.SelectStmt, targets []Expr, keys []SortKey, ctx *resolveContext) map[int]bool {
+	exprs, cols := make([]Expr, 0, len(keys)), make([]int, 0, len(keys))
+	out := map[int]bool{}
+	for _, k := range keys {
+		c, ok := k.Expr.(*ColumnRef)
+		if !ok || c.Index >= len(targets) {
+			return nil
+		}
+		if len(s.Targets) == len(targets) && parserPseudoConstant(s.Targets[c.Index].Expr) {
+			out[c.Index] = true
+			continue
+		}
+		exprs, cols = append(exprs, targets[c.Index]), append(cols, c.Index)
+	}
+	keep, _ := redundantConstGroupKeys(exprs, s, ctx)
+	for i, k := range keep {
+		if !k {
+			out[cols[i]] = true
+		}
+	}
+	if len(out) == len(keys) {
+		return nil
+	}
+	return out
+}
+
 // distinctClauseKeys is transformDistinctClause's distinct-clause order
 // (parse_clause.c) for SELECT DISTINCT with an ORDER BY: each ORDER BY item
 // first, keeping its direction and NULLS placement, then every output
@@ -276,10 +316,7 @@ func addDistinctPaths(distinctRel *RelOptInfo, seed *Path, distinctNode *Distinc
 // keys are not reordered to fit a path (enable_distinct_reordering).
 func addPresortedDistinctPaths(rel *RelOptInfo, inputRows float64, distinctNode *Distinct, cp costParams) {
 	child := distinctNode.Child
-	keys := distinctAllColKeys(child)
-	if len(distinctNode.SortKeys) == len(keys) {
-		keys = distinctNode.SortKeys
-	}
+	keys := distinctNode.Keys()
 	want := pathkeysForSortKeys(keys)
 	for _, in := range presortedInputs(rel, child, want, inputRows, cp) {
 		addPath(rel, &Path{
@@ -367,7 +404,7 @@ func distinctCandidates(distinctRel *RelOptInfo, seed *Path, distinctNode *Disti
 		Rel: distinctRel, Rows: numDistinct,
 		DisabledNodes: disabledNodesFor(!ps.EnableHashAgg, seed),
 		Cost: distinctTarget(child).over(cp, costAgg(cp, AggStrategyHashed, inputRows, seed.Cost.Startup, seed.Cost.Total,
-			len(child.Output()), numDistinct, 0, 0), numDistinct),
+			len(distinctNode.Keys()), numDistinct, 0, 0), numDistinct),
 		Children: []*Path{seed},
 	}
 
@@ -384,10 +421,7 @@ func distinctCandidates(distinctRel *RelOptInfo, seed *Path, distinctNode *Disti
 	// as generate_union_paths does (`if (groupList != NIL) path =
 	// create_sort_path(...)`, prepunion.c) — M0141-S2b-4a.
 	sortInput := seed
-	keys := distinctAllColKeys(child)
-	if len(distinctNode.SortKeys) == len(keys) {
-		keys = distinctNode.SortKeys
-	}
+	keys := distinctNode.Keys()
 	if len(keys) > 0 {
 		sortInput = sortPathForBounded(seed, pathkeysForSortKeys(keys), cp, -1)
 	}
@@ -438,10 +472,7 @@ func addPartialDistinctPaths(u *upperRels, distinctRel *RelOptInfo, seed *Path, 
 	// derivation `distinctCandidates` makes for the serial Unique. A
 	// zero-column output is upstream's LIMIT-1 arm — declined here rather
 	// than modelled.
-	keys := distinctAllColKeys(child)
-	if len(distinctNode.SortKeys) == len(keys) {
-		keys = distinctNode.SortKeys
-	}
+	keys := distinctNode.Keys()
 	if len(keys) == 0 {
 		traceUpperGate("distinct-upper", "refused", "gate=keys")
 		return

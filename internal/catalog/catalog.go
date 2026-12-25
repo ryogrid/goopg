@@ -2673,6 +2673,11 @@ type Index struct {
 	// index is invalid until every partition has a valid attached index
 	// (validatePartitionedIndex). M0148-0001c3a8a.
 	Invalid bool
+	// CheckXmin, if not zero, is pg_index.indcheckxmin with the xid of the
+	// transaction that made the index: the build left out versions of rows that
+	// a snapshot from before it can see, so that those must not use the index
+	// (IndexHeldBack).
+	CheckXmin storage.TransactionID
 	// NotReady is pg_index.indisready = false: a failed concurrent build
 	// never reached index_concurrently_build's ready flip.
 	NotReady bool
@@ -3152,6 +3157,7 @@ type catalogCommon struct {
 	storedRowTypes   map[uint32]StoredRowType // see SetStoredRowTypes
 	databaseHorizons atomic.Pointer[func(uint32) (storage.TransactionID, multixact.MultiXactId)]
 	tempLeftovers    []TempLeftover // see TakeTempLeftovers
+	indexHold        indexHold
 
 
 	// relSizer, when installed, returns a relation's LIVE size in blocks —
@@ -8794,7 +8800,7 @@ func (c *InMemory) PGIndexRowsForDBOid(dbOid uint32) [][]string {
 			boolStr(idx.IsImmediate()),       // indimmediate (M0134-0161)
 			boolStr(idx.IsClustered),         // indisclustered (DU-002 slice 320)
 			boolStr(!idx.Invalid),            // indisvalid (M0148-0001c3a8a)
-			"f",                              // indcheckxmin
+			boolStr(idx.CheckXmin != 0),      // indcheckxmin
 			boolStr(!idx.NotReady),           // indisready
 			"t",                              // indislive
 			boolStr(idx.IsReplicaIdentity),   // indisreplident (DU-002 slice 306)
@@ -24149,7 +24155,7 @@ func formatExprForAttrdef(e parser.Expr) string {
 		if v.Operator != nil {
 			return v.OperatorSQL(args)
 		}
-		return FunctionNameSQL(v.Name) + "(" + FunctionArgsSQL(v, args) + ")"
+		return CallSQL(v, args)
 	case *parser.CastExpr:
 		return CastSQL(v, formatExprForAttrdef(v.Operand))
 	case *parser.UnaryOp:
@@ -24676,6 +24682,9 @@ type SearchPathCatalog struct {
 	// Zero for snapshot-less contexts (no filtering). Design 0118-0059
 	// (M0118-0008 detach-partition-concurrently).
 	SnapshotPartitionDetachEpoch uint64
+	// TransactionXmin is the oldest xid that is running for a snapshot of the
+	// transaction. nil stands for the oldest of all transactions.
+	TransactionXmin func() storage.TransactionID
 	// DisableSeqScan mirrors the querying session's `enable_seqscan = off` GUC.
 	// goopg's planner is otherwise rule-based and ignores the planner toggle
 	// GUCs, but the planner reads this one (via SeqScanDisabled) to promote an
@@ -24861,7 +24870,18 @@ func (c *SearchPathCatalog) ParamValue(n int) *ParamValue {
 // the planner can promote an ordered covering index scan to an IndexOnlyScan
 // (dropping the Sort). The planner discovers it via a seqScanToggleCarrier
 // interface walk over the catalog wrapper chain. Design 0118-0103 (horizons).
-func (c *SearchPathCatalog) SeqScanDisabled() bool { return c.DisableSeqScan }
+func (c *SearchPathCatalog) SeqScanDisabled() bool { return c.off("enable_seqscan", c.DisableSeqScan) }
+
+// off is whether the setting name is off now: a function can change it between
+// its statements. start is what it was when the wrapper was made.
+func (c *SearchPathCatalog) off(name string, start bool) bool {
+	if c.Settings != nil {
+		if v, ok := c.Settings(name); ok {
+			return strings.EqualFold(v, "off")
+		}
+	}
+	return start
+}
 
 // ForeignTableRestricted reports RestrictForeignTable to the planner, which
 // finds it by the same carrier walk.
@@ -24872,13 +24892,17 @@ func (c *SearchPathCatalog) ForeignTableRestricted() bool { return c.RestrictFor
 // GUCs so the planner can decline that scan shape. Siblings of
 // SeqScanDisabled, discovered by the same carrier-interface walk over the
 // catalog wrapper chain. review/260831-2 X-8.
-func (c *SearchPathCatalog) IndexScanDisabled() bool { return c.DisableIndexScan }
+func (c *SearchPathCatalog) IndexScanDisabled() bool { return c.off("enable_indexscan", c.DisableIndexScan) }
 
 // BitmapScanDisabled — see IndexScanDisabled.
-func (c *SearchPathCatalog) BitmapScanDisabled() bool { return c.DisableBitmapScan }
+func (c *SearchPathCatalog) BitmapScanDisabled() bool {
+	return c.off("enable_bitmapscan", c.DisableBitmapScan)
+}
 
 // IndexOnlyScanDisabled — see IndexScanDisabled.
-func (c *SearchPathCatalog) IndexOnlyScanDisabled() bool { return c.DisableIndexOnlyScan }
+func (c *SearchPathCatalog) IndexOnlyScanDisabled() bool {
+	return c.off("enable_indexonlyscan", c.DisableIndexOnlyScan)
+}
 
 // CurrentPartitionDetachEpoch returns the querying statement's snapshot
 // partition-detach epoch so the planner's partition-expansion site can apply

@@ -80,7 +80,7 @@ func (w *nameRefWalk) node(v reflect.Value) {
 	case FuncCall:
 		if x.Operator != nil {
 			w.add(NameRef{Kind: OperatorRef, Pos: x.pos, Schema: x.Operator.Schema, Name: x.Operator.Name})
-		} else {
+		} else if !x.SQLSyntax {
 			w.add(NameRef{Kind: FunctionRef, Pos: x.pos, Schema: x.Name.Schema, Name: x.Name.Name})
 			switch strings.ToLower(x.Name.Name) {
 			case "nextval", "currval", "setval":

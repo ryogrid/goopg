@@ -1347,6 +1347,8 @@ func findLateralJoin(n Node) *Join {
 		return findLateralJoin(x.Child)
 	case *Filter:
 		return findLateralJoin(x.Child)
+	case *Sort:
+		return findLateralJoin(x.Child)
 	}
 	return nil
 }

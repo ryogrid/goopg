@@ -50,6 +50,9 @@ type ddlOp struct {
 	// heap scan saw — heapam_index_build_range_scan's return value, which
 	// index_update_stats publishes as the heap's reltuples.
 	buildHeapTuples float64
+	// brokenHotChain is ii_BrokenHotChain of the latest btree build: a snapshot
+	// that is older than the index can want a version of a row that it lacks.
+	brokenHotChain bool
 	// foundRoutines remembers lookupFuncWithArgs' answers for one statement.
 	foundRoutines map[routineName]foundRoutine
 	// addedSchema has the names that qualifyNames gave a schema.
@@ -6402,12 +6405,8 @@ func mergeNotNullEntries(colName string, entries []nnEntry) (name string, noInhe
 // It plans and executes the SELECT, derives column definitions from the result
 // schema, creates the table, and inserts all rows from the SELECT.  M0096-0008.
 // ctasColumnTypmod is the typmod a CREATE TABLE AS column takes from its
-// expression's type. An interval's cast typmod packs its range differently
-// from a column's (parser castType.ivCol), so it is not carried over.
+// expression's type.
 func ctasColumnTypmod(t catalog.Type) []int64 {
-	if len(t.Args) == 0 || strings.EqualFold(t.Name, "interval") {
-		return nil
-	}
 	return append([]int64(nil), t.Args...)
 }
 
@@ -6994,7 +6993,7 @@ func defaultExprToSQL(e parser.Expr) string {
 		if v.Operator != nil {
 			return v.OperatorSQL(args)
 		}
-		return catalog.FunctionNameSQL(v.Name) + "(" + catalog.FunctionArgsSQL(v, args) + ")"
+		return catalog.CallSQL(v, args)
 	case *parser.CastExpr:
 		return catalog.CastSQL(v, defaultExprToSQL(v.Operand))
 	case *parser.UnaryOp:
@@ -8497,6 +8496,19 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 			return statementCanceled(err)
 		}
 	}
+	if s.Concurrently {
+		// Nobody is left who could want what the build left out.
+		for _, t := range relationTree(o.ctx, tbl) {
+			for _, idx := range o.ctx.Catalog.IndexesOnTable(t, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+				if idx.CheckXmin == effectiveWriterXID(o.ctx) && idx.CheckXmin != 0 {
+					idx.CheckXmin = 0
+					if err := resyncIndexHeapRow(o.ctx, idx); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -9944,10 +9956,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// the target table (M0149-0001h1a30): unqualified, the bare
 			// lookup missed a table created in a search_path schema and
 			// ATTACH silently did nothing.
-			childTbl, ok := lookupTableOnSearchPath(o.ctx, poc.Parent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if !ok {
-				// RangeVarGetRelid's miss: 42P01, not a silent no-op.
-				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", poc.Parent.Name)}
+			childTbl, err := o.partitionByName(poc.Parent)
+			if err != nil {
+				return err
 			}
 			kind := "table"
 			if childTbl.ForeignServerName != "" {
@@ -10150,9 +10161,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation \"%s\"", alterActionName(act.Kind), tbl.Name),
 					Detail:  relkindNotSupportedDetail(tbl)}
 			}
-			childTbl, ok := o.lookupTableWithSearch(act.DetachPartitionChild)
-			if !ok {
-				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", act.DetachPartitionChild.String())}
+			childTbl, err := o.partitionByName(act.DetachPartitionChild)
+			if err != nil {
+				return err
 			}
 			if childTbl.PartitionParentOID != tbl.OID {
 				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" is not a partition of relation \"%s\"", childTbl.Name, tbl.Name)}
@@ -11117,9 +11128,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err != nil {
 					return withoutPosition(err)
 				}
-				if n := columnNumber(tbl, act.ColumnName); n >= 0 {
-					def = typedDefault(tbl.Columns[n].Type, def)
-				}
+				def = typedDefault(col.Type, def)
 				act.DefaultExpr = def
 			}
 			if err := o.setColumnDefault(tbl, act.ColumnName, act.DefaultExpr, !s.Only); err != nil {
@@ -14304,6 +14313,12 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 		sess.RecordDDLCreate(DDLUndoEntry{Name: idxName, RelOID: idx.OID, IsIndex: true,
 			StorageScheduled: createdRelationStorage(o.ctx, o.ctx.Catalog.IndexRelFileNode(idx), false)})
 	}
+	if o.brokenHotChain {
+		if err := o.ctx.MaterializeWriterXID(); err != nil {
+			return err
+		}
+		setIndexCheckXmin(o.ctx, idx, effectiveWriterXID(o.ctx))
+	}
 	o.indexUpdateHeapStats(tbl, o.buildHeapTuples)
 	if catalogHeapSyncAvailable(o.ctx) {
 		if syncErr := syncIndexToCatalogHeap(o.ctx, idx); syncErr != nil {
@@ -14453,7 +14468,8 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 		return nil, &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
 	}
 	var entries []nbtree.BulkEntry
-	o.buildHeapTuples = 0
+	o.buildHeapTuples, o.brokenHotChain = 0, false
+	horizon := indexBuildHorizon(o.ctx, tbl)
 	// seenNull dedups null-bearing rows for a NULLS NOT DISTINCT unique index
 	// (NULLs collide). Lazily allocated; nil for every default index so non-NND
 	// builds are byte-for-byte unchanged.
@@ -14463,6 +14479,12 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 	// duplicate walk below (BulkCreate sorts its input, so they are simply
 	// appended afterwards).
 	var nullEntries []nbtree.BulkEntry
+	// deadEntries are those of rows that only older snapshots see. They count for
+	// no uniqueness check.
+	var deadEntries []nbtree.BulkEntry
+	// tupleOf has the place of the heap-only tuple whose entry names its root.
+	tupleOf := map[storage.ItemPointer]storage.ItemPointer{}
+	page := make(storage.Page, storage.BlockSize)
 	var scanRow Row // M0054-0005c: reusable decode buffer (see comment below).
 	// M0074-0004 / M0107-0001: per-page mctx for varchar / char / text payloads.
 	// Reset on page advance; Release on return.
@@ -14479,38 +14501,42 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 		return btreeBuildKeyDescription(idx, cols, row, nullText != "")
 	}
 	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-		slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if err != nil {
-			return nil, &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
+		if err := readPageCopy(o.ctx, rel, blk, page); err != nil {
+			return nil, err
 		}
-		page := slot.Page()
 		if storage.IsNew(page) {
-			o.ctx.Pool.Unpin(slot)
 			continue
 		}
 		count, err := storage.PageLinePointerCount(page)
 		if err != nil {
-			o.ctx.Pool.Unpin(slot)
 			return nil, &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
 		}
+		var chains hotChainRoots
 		for i := uint16(1); i <= uint16(count); i++ {
 			tuple, err := storage.PageGetHeapTuple(page, i)
 			if err != nil {
 				continue
 			}
-			// Abort-aware liveness (not the naive Xmin-valid/Xmax-invalid
-			// structural test): an aborted xmin's tuple is dead even though
-			// Xmin is non-invalid, and a tuple whose xmax belongs to an
-			// aborted transaction is still live. PG oracle:
-			// heapam_visibility.c:1205 HeapTupleSatisfiesVacuumHorizon,
-			// consumed by heapam_handler.c:1415 heapam_index_build_range_scan.
-			// M0134-0005c.
-			if !tupleHoldsUniqueKey(o.ctx, tuple.Header) {
-				continue
-			}
+			build := indexBuildVisibility(o.ctx, tuple.Header, horizon)
 			// Counted before any predicate or decode skip: PG's reltuples is
 			// the heap's live-tuple count, not the index's entry count.
-			o.buildHeapTuples++
+			if build.live {
+				o.buildHeapTuples++
+			}
+			o.brokenHotChain = o.brokenHotChain || build.brokenChain
+			if !build.index {
+				continue
+			}
+			// The entry is for the root of the HOT chain, which keeps its line
+			// pointer. That of a heap-only tuple is given to another row.
+			ptr := storage.ItemPointer{Block: blk, Offset: i}
+			if tuple.Header.IsHeapOnly() {
+				root, ok := chains.root(page, i)
+				if !ok {
+					return nil, &ExecError{Code: "XX001", Message: fmt.Sprintf("failed to find parent tuple for heap-only tuple at (%d,%d) in table \"%s\"", blk, i, tbl.Name)}
+				}
+				ptr.Offset = root
+			}
 			// M0054-0005c: reuse a per-CREATE-INDEX decode buffer to
 			// avoid the per-row `make(Row, len(tbl.Columns))` that
 			// the M0054-0004 idx-window pprof showed at 39 % cum.
@@ -14521,7 +14547,6 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 			// the null bitmap is respected — rows with null non-key columns (e.g. box)
 			// were previously skipped with a "truncated" decode error.
 			if decErr := DecodeHeapTupleRowInto(scanRow, tbl.Columns, tuple, sctxDDL); decErr != nil {
-				o.ctx.Pool.Unpin(slot)
 				return nil, unreadableTuple(rel, storage.ItemPointer{Block: blk, Offset: i}, decErr)
 			}
 			row := scanRow
@@ -14556,21 +14581,18 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 			if predExpr != nil {
 				full, pErr := DetoastRow(o.ctx, rel, tbl.Columns, row)
 				if pErr != nil {
-					o.ctx.Pool.Unpin(slot)
 					return nil, pErr
 				}
 				pv, pErr := evalExpr(predExpr, full, o.ctx)
 				if pErr != nil {
-					o.ctx.Pool.Unpin(slot)
 					return nil, pErr
 				}
 				if pv.IsNull() || pv.Kind != KindBool || !pv.BoolValue() {
 					continue
 				}
 			}
-			key, hasNullKey, encErr := o.ctx.indexBuildEntryKey(idx, cols, keyExprs, row, storage.ItemPointer{Block: blk, Offset: i}, pos)
+			key, hasNullKey, encErr := o.ctx.indexBuildEntryKey(idx, cols, keyExprs, row, ptr, pos)
 			if encErr != nil {
-				o.ctx.Pool.Unpin(slot)
 				return nil, encErr
 			}
 			if hasNullKey {
@@ -14585,17 +14607,15 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 				// dedup null-bearing rows among themselves and raise 23505 on a
 				// duplicate NULL pattern (PG rejects building such an index over
 				// pre-existing duplicate-NULL data). Design 0119-0004 sub (b).
-				if unique && nullsNotDistinct {
+				if unique && nullsNotDistinct && build.unique {
 					ndk, nerr := nndNullKeyDedupKey(o.ctx, row, cols, pos)
 					if nerr != nil {
-						o.ctx.Pool.Unpin(slot)
 						return nil, nerr
 					}
 					if seenNull == nil {
 						seenNull = map[string]struct{}{}
 					}
 					if _, dup := seenNull[string(ndk)]; dup {
-						o.ctx.Pool.Unpin(slot)
 						// NULLS NOT DISTINCT: render the offending key inline from
 						// the still-in-scope row (NULL key columns as the literal
 						// "null", genam.c:246-247). No errposition — Pos stays 0.
@@ -14606,8 +14626,8 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 					}
 					seenNull[string(ndk)] = struct{}{}
 				}
-				if key != nil {
-					nullEntries = append(nullEntries, nbtree.BulkEntry{Key: append([]byte(nil), key...), Ptr: storage.ItemPointer{Block: blk, Offset: i}})
+				if key != nil && chains.first(&tuple.Header, ptr.Offset, key) {
+					nullEntries = append(nullEntries, nbtree.BulkEntry{Key: append([]byte(nil), key...), Ptr: ptr})
 				}
 				continue
 			}
@@ -14619,7 +14639,14 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 				// during bulk build while expression evaluation is unsupported.
 				continue
 			}
-			entry := nbtree.BulkEntry{Key: append([]byte(nil), key...), Ptr: storage.ItemPointer{Block: blk, Offset: i}}
+			if !chains.first(&tuple.Header, ptr.Offset, key) {
+				continue
+			}
+			entry := nbtree.BulkEntry{Key: append([]byte(nil), key...), Ptr: ptr}
+			if !build.unique {
+				deadEntries = append(deadEntries, entry)
+				continue
+			}
 			if checkDup {
 				// Capture the rendered "Key (cols)=(vals)" description now —
 				// after the post-sort duplicate walk below the source row is
@@ -14631,6 +14658,8 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 				// An expression is evaluated again only for the row at fault.
 				if !hasExpr {
 					entry.KeyDesc = describe(row, "")
+				} else if ptr.Offset != i {
+					tupleOf[ptr] = storage.ItemPointer{Block: blk, Offset: i}
 				}
 			}
 			entries = append(entries, entry)
@@ -14640,7 +14669,6 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 		// and the resulting BulkEntry.Key is an explicit append-copy,
 		// so no Datum reference outlives this point.
 		sctxDDL.Reset()
-		o.ctx.Pool.Unpin(slot)
 	}
 	// M0055-0006 Phase E: sorted-stream uniqueness check. The
 	// pre-existing seen map was O(N) memory; the post-sort
@@ -14664,7 +14692,11 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 		if di := sortBuildEntriesFindDuplicate(o.ctx.pgIndexKeyDesc(idx), entries); di >= 0 {
 			if hasExpr {
 				for _, i := range []int{di - 1, di} {
-					row, err := fetchHeapRow(o.ctx, tbl, entries[i].Ptr)
+					tid, ok := tupleOf[entries[i].Ptr]
+					if !ok {
+						tid = entries[i].Ptr
+					}
+					row, err := fetchHeapRow(o.ctx, tbl, tid)
 					if err != nil {
 						return nil, err
 					}
@@ -14686,7 +14718,7 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 				Detail:  entries[di].KeyDesc + " is duplicated."}).aboutConstraint(tbl, indexName)
 		}
 	}
-	return append(entries, nullEntries...), nil
+	return append(append(entries, nullEntries...), deadEntries...), nil
 }
 
 // `sortBulkEntriesByKey` (M0055-0006 Phase E, sort by `string(key)`) and
@@ -16872,7 +16904,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			argModes[i] = "i"
 		}
 		if a.Default != nil {
-			argDefaults[i] = bindExprNames(o.ctx, argDefaultSQL(a.Default, argTypes[i].Name, argTypeOIDs[i]), exprScope{target: scalarTypeName(argTypes[i])})
+			argDefaults[i] = bindExprNames(o.ctx, argDefaultSQL(bindDefaultLiteral(o.ctx, a.Default, argTypes[i]), argTypes[i].Name, argTypeOIDs[i]), exprScope{})
 		}
 	}
 	volatile := s.Volatile
@@ -16908,10 +16940,6 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		return err
 	}
 	retType, retTypeOID := routineType(o.ctx, s.ReturnType)
-	body := s.Body
-	if s.BeginAtomic || s.IsReturnForm {
-		body = bindBodyLiterals(o.ctx, body, &catalog.Routine{Name: s.Name.Name, ArgTypes: argTypes, ArgModes: argModes, ArgNames: argNames})
-	}
 	r := &catalog.Routine{
 		DBOid:          catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid),
 		Schema:         schema,
@@ -16927,7 +16955,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		ReturnsSet:      s.ReturnsSet,
 		ReturnsTable:    s.ReturnsTable,
 		Language:        lang,
-		Body:            body,
+		Body:            s.Body,
 		BeginAtomic:     s.BeginAtomic,
 		IsReturnForm:    s.IsReturnForm,
 		IsWindow:        s.Window,
@@ -16942,6 +16970,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		Config:          catalog.ApplyFunctionConfigOps(nil, configOps),
 		BodyPath:        parsedBodyPath(o.ctx, s.BeginAtomic || s.IsReturnForm),
 	}
+	bindBodyLiterals(o.ctx, r)
 	// Extract dependency information for information_schema views (SQL functions only).
 	if lang == "sql" {
 		ExtractRoutineDeps(r.Body, r.ArgDefaults, schema, r, o.ctx.Catalog)
@@ -17731,7 +17760,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 			argModes[i] = "i"
 		}
 		if a.Default != nil {
-			argDefaults[i] = bindExprNames(o.ctx, defaultExprToSQL(a.Default), exprScope{target: scalarTypeName(argTypes[i])})
+			argDefaults[i] = bindExprNames(o.ctx, defaultExprToSQL(bindDefaultLiteral(o.ctx, a.Default, argTypes[i])), exprScope{})
 		}
 	}
 	procSchema := s.Name.Schema
@@ -17782,10 +17811,6 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, IsProcedure: true, ArgModes: argModes}); err != nil {
 		return err
 	}
-	body := s.Body
-	if s.BeginAtomic {
-		body = bindBodyLiterals(o.ctx, body, &catalog.Routine{Name: s.Name.Name, ArgTypes: argTypes, ArgModes: argModes, ArgNames: argNames})
-	}
 	r := &catalog.Routine{
 		DBOid:           catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid),
 		Schema:          procSchema,
@@ -17797,7 +17822,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 		ArgModes:        argModes,
 		ArgDefaults:     argDefaults,
 		Language:        lang,
-		Body:            body,
+		Body:            s.Body,
 		BeginAtomic:     s.BeginAtomic,
 		IsProcedure:     true,
 		SecurityDefiner: s.SecurityDefiner,
@@ -17806,6 +17831,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 		Config:          catalog.ApplyFunctionConfigOps(nil, configOps),
 		BodyPath:        parsedBodyPath(o.ctx, s.BeginAtomic),
 	}
+	bindBodyLiterals(o.ctx, r)
 	created, replaced, err := o.createRoutine(rs, r, s.OrReplace)
 	if err != nil {
 		var refused *ExecError
@@ -18324,7 +18350,7 @@ func syncDomainTypeToCatalogHeap(ctx *Context, d *catalog.Domain) {
 	// as `public.d[]` rather than the base type's built-in array. DU-002 slice 251
 	// (mirrors syncEnumTypeToCatalogHeap's array-row write). The array takes
 	// makeArrayTypeName's name (M0149-0001h1a36).
-	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForDomain(d), buildUserPGTypeRowForDomainArray(d), false, "", ""); err != nil {
+	if err := writeUserTypeRows(ctx, domainTypeRow(ctx, d), buildUserPGTypeRowForDomainArray(d), false, "", ""); err != nil {
 		return
 	}
 	mirrorTypeCatalogFiles(ctx)
@@ -24768,7 +24794,7 @@ func (o *ddlOp) resyncDomainHeapAfterAlter(cat *catalog.InMemory, name string, d
 	if !ok || d.TempOwner != "" {
 		return
 	}
-	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForDomain(d), buildUserPGTypeRowForDomainArray(d), true, "", ""); err != nil {
+	if err := writeUserTypeRows(o.ctx, domainTypeRow(o.ctx, d), buildUserPGTypeRowForDomainArray(d), true, "", ""); err != nil {
 		return
 	}
 	mirrorTypeCatalogFiles(o.ctx)
@@ -26161,4 +26187,16 @@ func isBuiltinTypeName(name string) bool {
 		return true
 	}
 	return name == "text" || catalog.TypeNameToOID(name) != catalog.OIDText
+}
+
+// partitionByName finds the table of ATTACH or DETACH PARTITION.
+func (o *ddlOp) partitionByName(name parser.ObjectName) (*catalog.Table, error) {
+	if err := o.requireSchema(name.Schema, 0); err != nil {
+		return nil, err
+	}
+	tbl, ok := o.lookupTableWithSearch(name)
+	if !ok {
+		return nil, &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", name)}
+	}
+	return tbl, nil
 }

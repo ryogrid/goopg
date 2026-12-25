@@ -22,15 +22,12 @@ func TestTrimForms(t *testing.T) {
 		"SELECT TRIM(TRAILING 'x' FROM f1) FROM t",
 		"SELECT TRIM('x' FROM f1) FROM t",
 		"SELECT f1 FROM text_tbl UNION SELECT TRIM(TRAILING FROM f1) FROM char_tbl",
+		// trim_list: expr_list
+		"SELECT TRIM(f1) FROM t",
+		"SELECT TRIM(f1, 'x') FROM t",
 	} {
 		assertParity(t, q)
 	}
-	// gram.y's third trim_list alternative (a bare expr_list) makes these legal
-	// upstream. Legacy rejects both, so they are deliberately not ported —
-	// porting them would widen the routed parser past the one it replaces, and
-	// costs a conflict besides.
-	assertBothReject(t, "SELECT TRIM(f1) FROM t")
-	assertBothReject(t, "SELECT TRIM(f1, 'x') FROM t")
 }
 
 // TestInheritanceStar pins `person*`, gram.y relation_expr's inheritance-star

@@ -317,6 +317,11 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 			out.TotalCost = out.StartupCost + (cp.cpuTupleCost+qp*cp.cpuOperatorCost)*in
 			break
 		}
+		if c, ok := filteredSubqueryScanCost(cp, x); ok {
+			init := InitPlanChargeOf(x) // legacyDisplayCostOf adds it
+			out.StartupCost, out.TotalCost = c.Startup-init, c.Total-init
+			break
+		}
 		input := x.Child
 		if p, ok := input.(*Project); ok { // adds the ctid
 			input = p.Child

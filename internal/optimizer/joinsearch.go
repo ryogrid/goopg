@@ -200,6 +200,8 @@ type searchCtx struct {
 	// "no special joins" — a simple inner-join-only FROM clause — which is
 	// the fast path equivalent of an empty list. M0128-P1.2.
 	joinInfoList []*SpecialJoinInfo
+	// itemRank orders the initial rels, by relid (searchOrder); nil if they are in order.
+	itemRank []int
 	// fdwDerived has the side written first of the equivalence-class clauses
 	// that foreign relations have used (FdwRelContext.derive).
 	fdwDerived map[*restrictInfo]RelSet
@@ -914,6 +916,9 @@ func costKeptCTEScanLeaf(cp costParams, ri baseRelInfo, leaf Node) (Cost, bool) 
 // which is what the seq-scan fabrication amounted to.
 func costSubplanLeaf(cp costParams, leaf Node, rows float64) Cost {
 	chargeDerivedLeafLevel(leaf)
+	if c, ok := filteredSubqueryScanCost(cp, leaf); ok {
+		return c
+	}
 	sub := subplanLeafSubpathCost(leaf)
 	if rows < 0 {
 		rows = 0
@@ -922,6 +927,30 @@ func costSubplanLeaf(cp costParams, leaf Node, rows float64) Cost {
 		Startup: sub.StartupCost,
 		Total:   sub.TotalCost + cp.cpuTupleCost*rows,
 	}
+}
+
+// filteredSubqueryScanCost is cost_subqueryscan for a subquery with conditions of
+// its own: they and cpu_tuple_cost are charged for every row of the subpath.
+func filteredSubqueryScanCost(cp costParams, n Node) (Cost, bool) {
+	f, ok := n.(*Filter)
+	if !ok {
+		return Cost{}, false
+	}
+	switch c := f.Child.(type) {
+	case *SubqueryScan:
+	case *CTEScan:
+		if !c.Inlined() {
+			return Cost{}, false
+		}
+	default:
+		return Cost{}, false
+	}
+	sub, rows := subplanLeafSubpathCost(f.Child), float64(EstimateRows(f.Child))
+	startup, perTuple := qualEvalOps(f.Predicate)
+	init := InitPlanChargeOf(f)
+	out := Cost{Startup: sub.StartupCost + startup*cp.cpuOperatorCost + init}
+	out.Total = sub.TotalCost + startup*cp.cpuOperatorCost + init + (cp.cpuTupleCost+perTuple*cp.cpuOperatorCost)*rows
+	return out, true
 }
 
 // costSubproblemLeaf is the cost of a searched sub-problem: make_rel_from_joinlist

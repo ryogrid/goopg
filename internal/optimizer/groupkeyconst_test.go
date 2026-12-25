@@ -110,20 +110,20 @@ func TestOrderItemPinnedByWhere(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := stmts[0].(*parser.SelectStmt)
-	if !orderItemPinnedByWhere(&parser.ColumnRef{Column: "ax"}, s) {
+	if !orderItemPinnedByWhere(&parser.ColumnRef{Column: "ax"}, s, nil) {
 		t.Error("unqualified ax is pinned by a.ax = 1")
 	}
-	if orderItemPinnedByWhere(&parser.ColumnRef{Column: "ay"}, s) {
+	if orderItemPinnedByWhere(&parser.ColumnRef{Column: "ay"}, s, nil) {
 		t.Error("ay > 3 is not an equality")
 	}
-	if orderItemPinnedByWhere(&parser.ColumnRef{Table: "b", Column: "ax"}, s) {
+	if orderItemPinnedByWhere(&parser.ColumnRef{Table: "b", Column: "ax"}, s, nil) {
 		t.Error("a different relation's ax is not pinned")
 	}
 	gs, err := parser.Parse("SELECT ax, ay FROM a WHERE ax = 1 GROUP BY GROUPING SETS (ax, ay) ORDER BY ax, ay")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if orderItemPinnedByWhere(&parser.ColumnRef{Column: "ax"}, gs[0].(*parser.SelectStmt)) {
+	if orderItemPinnedByWhere(&parser.ColumnRef{Column: "ax"}, gs[0].(*parser.SelectStmt), nil) {
 		t.Error("grouping sets null out ax above the WHERE; it is not pinned")
 	}
 	cat := scopeTestCatalog(t)

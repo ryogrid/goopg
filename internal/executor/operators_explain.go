@@ -17,6 +17,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/adt/cash"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -3156,13 +3157,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// M0141-S2b-4d: the hashed DISTINCT's `Group Key:` (explain.c
 		// show_agg_keys) lists the distinct clause in PG's order — the ORDER
 		// BY items first (Distinct.SortKeys), else every output column.
-		keys := p.SortKeys
-		if len(keys) != len(p.Output()) {
-			keys = keys[:0:0]
-			for i, c := range p.Output() {
-				keys = append(keys, optimizer.SortKey{Expr: &optimizer.ColumnRef{Index: i, Name: c.Name, Type: c.Type}})
-			}
-		}
+		keys := p.Keys()
 		// Rendered as the *optimizer.Aggregate arm renders a HashAggregate's
 		// keys: a ColumnRef chases past republishing layers to the source PG
 		// prints, and no OUTER_VAR wrap (the hash sits on its input). A
@@ -4694,7 +4689,7 @@ func nestLoopParamThroughOuter(x *optimizer.OuterColumnRef, reg *subPlanReg, use
 	}
 	if rel := reg.names().resolveLabelInAncestor(anc, x.Name); rel != "" {
 		if useLabel {
-			return rel + "." + x.Name, true
+			return explainIdent(rel) + "." + explainIdent(x.Name), true
 		}
 		return "", false
 	}
@@ -5985,7 +5980,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		defer restore()
 		if reg != nil && reg.paramInner {
 			if rel := reg.names().resolveLabelInAncestor(reg.ancestorNode(), x.Name); rel != "" {
-				return rel + "." + x.Name
+				return explainIdent(rel) + "." + explainIdent(x.Name)
 			}
 			// M0146-0042: an ambiguous name (two relations of the outer
 			// plan expose it) narrows by the reference's binding id before
@@ -5994,7 +5989,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			// branch's `item`).
 			if x.SourceTableIdx != 0 {
 				if rel := reg.names().resolveLabelInAncestorSrc(reg.ancestorNode(), x.Name, x.SourceTableIdx); rel != "" {
-					return rel + "." + x.Name
+					return explainIdent(rel) + "." + explainIdent(x.Name)
 				}
 			}
 		}
@@ -6007,7 +6002,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		// resolve the name against the ancestor plan node
 		// (push_ancestor_plan).
 		if rel := reg.names().resolveInAncestor(reg.ancestorNode(), x.Name); rel != "" {
-			return rel + "." + x.Name
+			return explainIdent(rel) + "." + explainIdent(x.Name)
 		}
 		return x.Name
 	case *optimizer.IntegerConst:
@@ -6333,8 +6328,15 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return "'" + strings.ReplaceAll(typedLiteralValueText(x.Type, x.Value), "'", "''") + "'::" + typedLiteralTypeName(x.Type)
 	case *optimizer.IntervalLit:
-		// `interval 'N' <unit>` (Qualified) folds the unit into the
-		// literal text so the rendering stays a single typed constant.
+		// A Const upstream: the value as interval_out prints it.
+		y := *x
+		if d, err := evalIntervalLit(&y); err == nil {
+			mod := ""
+			if x.Typmod != 0 {
+				mod = datetime.IntervalTypmodSQL(x.Typmod)
+			}
+			return "'" + datetime.FormatInterval(d.IntervalMonthsValue(), d.IntervalDaysValue(), d.IntervalMicrosValue()) + "'::interval" + mod
+		}
 		lit := x.Value
 		if x.Unit != "" {
 			lit += " " + x.Unit

@@ -322,6 +322,20 @@ func (s *searchCtx) buildPathkeyUsefulness(joinrelids RelSet) *pathkeyUsefulness
 				u.newClassMember(left, ri.leftRelids, id), u.newClassMember(right, ri.rightRelids, id))
 		}
 	}
+	// The clause of an outer join has the class of each of its keys
+	// (initialize_mergeclause_eclasses): what is equal to its left key serves it too.
+	for id, ms := range classes {
+		if id < s.clauses.nclasses {
+			continue
+		}
+		for _, m := range ms {
+			for other := 0; other < s.clauses.nclasses; other++ {
+				if relsSubset(m.relids, joinrelids) && slices.ContainsFunc(classes[other], func(o member) bool { return exprEqual(o.expr, m.expr) }) {
+					classes[id] = append(classes[id], slices.DeleteFunc(slices.Clone(classes[other]), func(o member) bool { return !relsSubset(o.relids, joinrelids) })...)
+				}
+			}
+		}
+	}
 	for _, ms := range classes {
 		outside := false
 		for _, m := range ms {

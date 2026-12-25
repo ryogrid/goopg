@@ -33,6 +33,8 @@ type SpecialJoinInfo struct {
 	CommuteBelowR RelSet // commuting OJs in this one's RHS
 
 	LhsStrict bool // join clause is strict for some LHS rel
+	// Exchanged marks a RIGHT JOIN as written: its sides are the exchanged ones.
+	Exchanged bool
 	// NullAware marks an ANTI link built from `x NOT IN (subquery)`
 	// (inUnnestSJInfo): its three-valued NULL semantics live in the
 	// executor's probe-side short-circuits (Join.NullAware), so the link may
@@ -209,7 +211,7 @@ func makeSpecialJoinInfoForSets(jointype parser.JoinType, synL, synR, innerRels 
 	// RIGHT: reduce_outer_joins has exchanged the sides in PostgreSQL.
 	if jointype == parser.JoinRight {
 		jointype, sj.SynLefthand, sj.SynRighthand = reduceRightLink(sj.SynLefthand, sj.SynRighthand)
-		sj.Jointype = jointype
+		sj.Jointype, sj.Exchanged = jointype, true
 	}
 
 	// LEFT/SEMI/ANTI general path. Without a scope there is no resolver, so

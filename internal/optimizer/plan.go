@@ -274,6 +274,7 @@ type IntervalLit struct {
 	// the range truncation (see evalIntervalLit). unimplemented_feat #5(d-iv).
 	HasPrec bool
 	Prec    int
+	Typmod  int64 // of the qualifier
 
 	// PreComputed marks a multi-field / HH:MM:SS embedded body
 	// (`interval '1 day 05:00:00'`, `interval '1 year 2 mons 3 days'`) that
@@ -1391,6 +1392,7 @@ type NestedLoopIndexJoin struct {
 	PlanCost
 	// searchedTree: the parameterised arm of createNestLoopPlan (searchedtree.go).
 	searchedTree
+	joinOrder joinOrder // noteJoinOrder
 	pos       int
 	Type      JoinType
 	Outer     Node
@@ -1851,6 +1853,8 @@ type Join struct {
 	// that is join-METHOD parity work with its own blast radius, not this
 	// round's.
 	FromOuterReduction bool
+	// joinOrder is the order of the inputs in the FROM list (noteJoinOrder).
+	joinOrder joinOrder
 	// AvgVarBytes is the average total variable-width payload of a build-side
 	// row, fed from the build relation's RelOptInfo.AvgVarBytes. Zero means
 	// "unknown" (no ANALYZE stats, or a fixed-width relation) and the geometry
@@ -4059,6 +4063,7 @@ type SetOp struct {
 	// pulledUp says of each side that it is a member of the appendrel without a
 	// query level of its own.
 	pulledUp [2]bool
+	grouping *Aggregate // see noteGrouping
 	// ordered says that the rows of the members one after the other are in an
 	// order that the plan relies on, so that no member can run ahead.
 	ordered bool
@@ -4301,6 +4306,9 @@ type Distinct struct {
 	// candidate's `Group Key:` in it. nil means every column ascending, in
 	// output order.
 	SortKeys []SortKey
+	// Redundant is the number of output columns that SortKeys leaves out
+	// (redundantDistinctColumns).
+	Redundant int
 	// PartialUnique marks this spec's UNIQUE candidate as the per-worker
 	// dedup of the parallel `Unique -> Gather Merge -> Unique -> Sort`
 	// shape (M0146-0027 slice 2): PostgreSQL's `create_upper_unique_path`

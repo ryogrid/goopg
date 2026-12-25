@@ -1,6 +1,10 @@
 package optimizer
 
 import (
+	"encoding/hex"
+	"fmt"
+	"strings"
+
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -91,7 +95,9 @@ func IncrementString(s string) (string, bool) {
 // NOT LIKE predicates are not transformed: a range cannot constrain NOT LIKE.
 // The transformation is gated on C-collation byte ordering, which is correct
 // for all text/varchar/char columns in goopg v0.
-func injectLikeRangePredicates(where parser.Expr) parser.Expr {
+//
+// isBytea says that a column is a bytea: its pattern is one too, not a text.
+func injectLikeRangePredicates(where parser.Expr, isBytea func(*parser.ColumnRef) bool) parser.Expr {
 	if where == nil {
 		return nil
 	}
@@ -111,7 +117,23 @@ func injectLikeRangePredicates(where parser.Expr) parser.Expr {
 		if !ok {
 			continue
 		}
-		prefix, _, ok := ExtractLikePrefix(sc.Value)
+		pattern, constant := sc.Value, func(s string) parser.Expr { return &parser.StringConst{Value: s} }
+		if isBytea(colRef) {
+			// Another spelling than \x is left to the search.
+			digits, isHex := strings.CutPrefix(pattern, `\x`)
+			raw, err := hex.DecodeString(digits)
+			if !isHex && !strings.Contains(pattern, `\`) {
+				raw, err = []byte(pattern), nil
+			} else if !isHex {
+				continue
+			}
+			if err != nil {
+				continue
+			}
+			pattern = string(raw)
+			constant = func(s string) parser.Expr { return &parser.StringConst{Value: fmt.Sprintf(`\x%x`, s)} }
+		}
+		prefix, _, ok := ExtractLikePrefix(pattern)
 		if !ok {
 			continue
 		}
@@ -123,13 +145,13 @@ func injectLikeRangePredicates(where parser.Expr) parser.Expr {
 		extra = append(extra, &parser.BinaryOp{
 			Op:    parser.OpGe,
 			Left:  colRef,
-			Right: &parser.StringConst{Value: prefix},
+			Right: constant(prefix),
 		})
 		if succ, ok := IncrementString(prefix); ok {
 			extra = append(extra, &parser.BinaryOp{
 				Op:    parser.OpLt,
 				Left:  colRef,
-				Right: &parser.StringConst{Value: succ},
+				Right: constant(succ),
 			})
 		}
 	}

@@ -1,0 +1,128 @@
+create schema w; set search_path=w;
+CREATE SCHEMA
+SET
+create table t(a int, b int) partition by list(a);
+CREATE TABLE
+create table t1 partition of t for values in (1);
+CREATE TABLE
+create table td partition of t default;
+CREATE TABLE
+create table t2(a int, b int);
+CREATE TABLE
+insert into t2 values (2,0);
+INSERT 0 1
+begin;
+BEGIN
+alter table t attach partition t2 for values in (2);
+ALTER TABLE
+insert into t values (2,2);
+INSERT 0 1
+select tableoid::regclass,* from t order by 1,2,3;
+ tableoid | a | b 
+----------+---+---
+ t2       | 2 | 0
+ t2       | 2 | 2
+(2 rows)
+
+update t set a = 1 where b = 2 returning tableoid::regclass,*;
+ tableoid | a | b 
+----------+---+---
+ t1       | 1 | 2
+(1 row)
+
+UPDATE 1
+update t2 set a = 1;
+ERROR:  new row for relation "t2" violates partition constraint
+DETAIL:  Failing row contains (1, 0).
+savepoint a;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+alter table t detach partition t2;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+select tableoid::regclass,* from t order by 1,2,3;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+rollback to a;
+ERROR:  savepoint "a" does not exist
+select tableoid::regclass,* from t order by 1,2,3;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+commit;
+ROLLBACK
+select tableoid::regclass,* from t order by 1,2,3;
+ tableoid | a | b 
+----------+---+---
+(0 rows)
+
+begin; alter table t detach partition t2; insert into t values (2,3); rollback;
+BEGIN
+ERROR:  relation "t2" is not a partition of relation "t"
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+select tableoid::regclass,* from t order by 1,2,3;
+ tableoid | a | b 
+----------+---+---
+(0 rows)
+
+insert into t values (2,3);
+INSERT 0 1
+select tableoid::regclass,* from t order by 1,2,3;
+ tableoid | a | b 
+----------+---+---
+ td       | 2 | 3
+(1 row)
+
+begin; alter table t detach partition t2; alter table t attach partition t2 for values in (5); insert into t values (5,5); select tableoid::regclass,* from t order by 1,2,3; rollback;
+BEGIN
+ERROR:  relation "t2" is not a partition of relation "t"
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+begin; alter table t detach partition t2; alter table t attach partition t2 for values in (2); insert into t values (2,5); select tableoid::regclass,* from t order by 1,2,3; commit;
+BEGIN
+ERROR:  relation "t2" is not a partition of relation "t"
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+select tableoid::regclass,* from t order by 1,2,3;
+ tableoid | a | b 
+----------+---+---
+ td       | 2 | 3
+(1 row)
+
+begin; create table t3(like t); alter table t attach partition t3 for values in (3); insert into t values (3,3); drop table t3; insert into t values (3,3); commit;
+BEGIN
+CREATE TABLE
+ALTER TABLE
+INSERT 0 1
+DROP TABLE
+INSERT 0 1
+COMMIT
+select tableoid::regclass,* from t order by 1,2,3;
+ tableoid | a | b 
+----------+---+---
+ td       | 2 | 3
+ td       | 3 | 3
+(2 rows)
+
+-- a trigger that the parent gets after ATTACH is on the partition too
+create function f() returns trigger language plpgsql as $$ begin raise notice '% %', tg_table_name, new; return new; end $$;
+CREATE FUNCTION
+create table t6(b int, a int);
+CREATE TABLE
+begin; alter table t attach partition t6 for values in (6); create trigger tr after insert on t for each row execute function f(); insert into t values (6,6); commit;
+BEGIN
+ALTER TABLE
+CREATE TRIGGER
+NOTICE:  t6 (6,6)
+INSERT 0 1
+COMMIT
+insert into t values (6,7);
+NOTICE:  t6 (7,6)
+INSERT 0 1
+select tableoid::regclass,* from t where a = 6 order by 1,2,3;
+ tableoid | a | b 
+----------+---+---
+ t6       | 6 | 6
+ t6       | 6 | 7
+(2 rows)
+

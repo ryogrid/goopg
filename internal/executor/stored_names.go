@@ -601,7 +601,8 @@ func ViewQueryText(sel *parser.SelectStmt) (string, *parser.SelectStmt, bool) {
 	return text, query, true
 }
 
-// bindExprNames is storeNames, and bindExprLiterals, for an expression over the relations of scope. One
+// bindExprNames is storeNames for an expression over the relations of scope, and
+// replaces its date/time literals by their values. One
 // that the planner cannot resolve stays as it is.
 func bindExprNames(ctx *Context, sql string, scope exprScope) string {
 	sql = bindExprLiterals(ctx, sql, scope)

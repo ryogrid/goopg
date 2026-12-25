@@ -90,6 +90,7 @@ func redundantConstGroupKeys(groupExprs []Expr, s *parser.SelectStmt, ctx *resol
 	}
 	constInput := map[int]bool{}
 	mergeCols := !fromHasOuterJoin(s)
+	pinned := func(e parser.Expr) bool { return readsOuterOnly(e, ctx) }
 	consider := func(conj []parser.Expr, allowConst bool) {
 		for _, c := range conj {
 			b, ok := c.(*parser.BinaryOp)
@@ -97,12 +98,12 @@ func redundantConstGroupKeys(groupExprs []Expr, s *parser.SelectStmt, ctx *resol
 				continue
 			}
 			switch {
-			case allowConst && parserPseudoConstant(b.Right):
-				if cr, ok := resolveCol(b.Left); ok {
+			case allowConst && pinned(b.Right):
+				if cr, ok := resolveCol(b.Left); ok && !castsItsColumn(c, ctx) {
 					constInput[cr.Index] = true
 				}
-			case allowConst && parserPseudoConstant(b.Left):
-				if cr, ok := resolveCol(b.Right); ok {
+			case allowConst && pinned(b.Left):
+				if cr, ok := resolveCol(b.Right); ok && !castsItsColumn(c, ctx) {
 					constInput[cr.Index] = true
 				}
 			case mergeCols:
@@ -207,6 +208,80 @@ func parserPseudoConstant(e parser.Expr) bool {
 	return false
 }
 
+// readsOuterOnly says that e is a parameter, or an expression over parameters and
+// the columns of the queries around this one: a subquery has them as parameters,
+// and em_is_const is set for a member without columns.
+func readsOuterOnly(e parser.Expr, ctx *resolveContext) bool {
+	if c, ok := e.(*parser.CastExpr); ok {
+		return readsOuterOnly(c.Operand, ctx)
+	}
+	if u, ok := e.(*parser.UnaryOp); ok {
+		return readsOuterOnly(u.Operand, ctx)
+	}
+	if b, ok := e.(*parser.BinaryOp); ok {
+		return readsOuterOnly(b.Left, ctx) && readsOuterOnly(b.Right, ctx)
+	}
+	if _, ok := e.(*parser.ParamRef); ok {
+		return true
+	}
+	if _, ok := e.(*parser.ColumnRef); ok && ctx != nil {
+		r, err := resolveExpr(e, ctx)
+		_, outer := r.(*OuterColumnRef)
+		return err == nil && outer
+	}
+	return parserPseudoConstant(e)
+}
+
+// castsItsColumn says that oper() casts the column of the comparison c to the type
+// of the other side, as in `int_column = 5.0`. The member of the equivalence class
+// is then the cast: different integers may be equal as double precision.
+func castsItsColumn(c parser.Expr, ctx *resolveContext) bool {
+	if ctx == nil {
+		return false
+	}
+	r, err := resolveExpr(c, ctx)
+	b, ok := r.(*BinaryOp)
+	return err == nil && ok && castColumn(b.Left, b.Right)
+}
+
+// castColumn is castsItsColumn for the resolved sides, in any order. Numbers of
+// one operator family have operators between them.
+func castColumn(l, r Expr) bool {
+	l, r = BelowComparedCast(l), BelowComparedCast(r)
+	if _, ok := l.(*ColumnRef); !ok {
+		l, r = r, l
+	}
+	rank := func(e Expr) int {
+		switch scalarTypeName(e) {
+		case "int2", "int4", "int8":
+			return 1
+		case "numeric":
+			return 2
+		case "float4", "float8":
+			return 3
+		}
+		return 0
+	}
+	from := rank(l)
+	return from > 0 && rank(r) > from
+}
+
+// isLevelConstant says that e is made of constants, parameters and columns of outer
+// queries by operators and casts.
+func isLevelConstant(e Expr) bool {
+	ok := true
+	walked := walkExprRefs(e, scopeIgnore, exprVisitor{Visit: func(x Expr) bool {
+		_, binary := x.(*BinaryOp)
+		_, unary := x.(*UnaryOp)
+		_, cast := x.(*CastExpr)
+		_, param := x.(*ParamRef)
+		_, outer := x.(*OuterColumnRef)
+		ok = ok && (binary || unary || cast || param || outer || isConstExpr(x))
+		return ok
+	}})
+	return walked && ok
+}
+
 // orderItemPinnedByWhere reports whether an ORDER BY item (after alias and
 // ordinal substitution) is a bare column that a top-level WHERE conjunct
 // `col = const` pins. PG drops such items from sort_pathkeys
@@ -217,7 +292,7 @@ func parserPseudoConstant(e parser.Expr) bool {
 // Matching is on the written column: same column name, and the same
 // qualifier or an unqualified side (an unqualified name that resolved at
 // all is unambiguous, so it names the same column).
-func orderItemPinnedByWhere(item parser.Expr, s *parser.SelectStmt) bool {
+func orderItemPinnedByWhere(item parser.Expr, s *parser.SelectStmt, ctx *resolveContext) bool {
 	oc, ok := item.(*parser.ColumnRef)
 	if !ok || s == nil || s.Where == nil || oc.Column == "" || oc.Column == "*" {
 		return false
@@ -237,9 +312,9 @@ func orderItemPinnedByWhere(item parser.Expr, s *parser.SelectStmt) bool {
 		}
 		var side parser.Expr
 		switch {
-		case parserPseudoConstant(b.Right):
+		case readsOuterOnly(b.Right, ctx):
 			side = b.Left
-		case parserPseudoConstant(b.Left):
+		case readsOuterOnly(b.Left, ctx):
 			side = b.Right
 		default:
 			continue
@@ -248,7 +323,7 @@ func orderItemPinnedByWhere(item parser.Expr, s *parser.SelectStmt) bool {
 		if !ok || wc.Column != oc.Column {
 			continue
 		}
-		if wc.Table == "" || oc.Table == "" || wc.Table == oc.Table {
+		if (wc.Table == "" || oc.Table == "" || wc.Table == oc.Table) && !castsItsColumn(c, ctx) {
 			return true
 		}
 	}
@@ -262,7 +337,7 @@ func orderItemPinnedByWhere(item parser.Expr, s *parser.SelectStmt) bool {
 // — every input row has the same distinct key, so the first one is the answer
 // (`SELECT DISTINCT four, 1 FROM tenk1 WHERE four = 0` → `Limit -> Seq Scan`).
 // Grouped, windowed and set-operation queries keep the distinct step.
-func distinctKeysAllPinned(s *parser.SelectStmt) bool {
+func distinctKeysAllPinned(s *parser.SelectStmt, ctx *resolveContext) bool {
 	if s == nil || !s.Distinct || len(s.DistinctOn) > 0 || len(s.Targets) == 0 ||
 		len(s.GroupBy) > 0 || s.GroupingSets != nil || s.Having != nil ||
 		s.SetOp != nil || s.SetOpOperand != nil {
@@ -272,7 +347,7 @@ func distinctKeysAllPinned(s *parser.SelectStmt) bool {
 		if parserPseudoConstant(t.Expr) {
 			continue
 		}
-		if !orderItemPinnedByWhere(t.Expr, s) {
+		if !orderItemPinnedByWhere(t.Expr, s, ctx) {
 			return false
 		}
 	}
