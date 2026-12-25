@@ -109,7 +109,7 @@ type chainRel struct {
 	markers []string
 	// cand is the pulled subquery.
 	cand *derivedPullupCandidate
-	// full says that it is for the condition of a FULL JOIN (withoutConstants).
+	// full says that it is for the condition of a FULL JOIN (forFullJoin).
 	full bool
 	// inner marks a relation of a pulled body.
 	inner bool
@@ -342,7 +342,7 @@ func (p *chainPullup) chain(item parser.FromExpr, owner *derivedPullupCandidate,
 		}
 		seen := rels[:upTo[i]]
 		if j.Type == parser.JoinFull {
-			seen = withoutConstants(seen)
+			seen = forFullJoin(seen)
 		}
 		on, ok := chainCondition(j.On, seen, cat)
 		if !ok && len(up) > 0 && (j.Type == parser.JoinInner || j.Type == parser.JoinCross) {
@@ -400,15 +400,9 @@ func (p *chainPullup) nullable(rel *chainRel) {
 			continue
 		}
 		h := &rel.cand.holders[i]
-		h.from, h.marker = tablesIn(rel.cols[i]), rel.markers[0]
+		h.from, h.marker = tablesIn(rel.cols[i]), rel.marker(i)
 		if rel.cand.lateral {
 			h.from = slices.DeleteFunc(h.from, func(name string) bool { return !slices.Contains(rel.cand.leaves, name) })
-		}
-		for _, m := range rel.markers {
-			if slices.Contains(h.from, m) {
-				h.marker = m
-				break
-			}
 		}
 		if len(h.from) == 0 {
 			h.from = rel.cand.leaves
@@ -416,6 +410,13 @@ func (p *chainPullup) nullable(rel *chainRel) {
 		rel.cols[i] = placeHolder(rel.cols[i], h.marker)
 	}
 	rel.markers = nil
+}
+
+// marker is the table whose row tells that there is a row for output i, one that the
+// output reads if possible.
+func (r *chainRel) marker(i int) string {
+	from := tablesIn(r.cols[i])
+	return r.markers[max(0, slices.IndexFunc(r.markers, func(m string) bool { return slices.Contains(from, m) }))]
 }
 
 // outputHolder tells about an output of a pulled subquery that is a PlaceHolder above
@@ -439,16 +440,16 @@ func placeHolder(e parser.Expr, marker string) parser.Expr {
 	return c
 }
 
-// withoutConstants is rels for the condition of a FULL JOIN. That has to compare the
-// two sides, so an output that reads no column is made one of its subquery there
-// (REPLACE_WRAP_VARFREE).
-func withoutConstants(rels []chainRel) []chainRel {
+// forFullJoin is rels for the condition of a FULL JOIN. That has to compare the two
+// sides, so an output that reads no column is made one of its subquery there. With
+// REPLACE_WRAP_VARFREE PostgreSQL does the same with all that are not strict.
+func forFullJoin(rels []chainRel) []chainRel {
 	out := slices.Clone(rels)
 	for r := range out {
 		cols := slices.Clone(out[r].cols)
 		for i, holds := range out[r].holds {
-			if holds && cols[i] != nil && out[r].markers != nil && tablesIn(cols[i]) == nil {
-				cols[i] = placeHolder(cols[i], out[r].markers[0])
+			if holds && cols[i] != nil && out[r].markers != nil {
+				cols[i] = placeHolder(cols[i], out[r].marker(i))
 			}
 		}
 		out[r].cols, out[r].full = cols, true
@@ -816,7 +817,7 @@ func chainColumn(cr *parser.ColumnRef, rels []chainRel) (parser.Expr, bool) {
 				if h := r.holder(at); h != nil && h.marker != "" {
 					h.read = true
 				} else if c, ok := out.(*parser.CaseExpr); h != nil && r.full && r.holds[at] && ok && c.PlaceHolder {
-					h.full = r.markers[0]
+					h.full = r.marker(at)
 				}
 				own, ok := substituteParserColumns(out, func(c *parser.ColumnRef) (parser.Expr, bool) { return c, true })
 				if !ok {
