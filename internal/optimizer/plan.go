@@ -2173,6 +2173,9 @@ type Aggregate struct {
 	// aggregate (AGG_PLAIN) returns one. EXPLAIN labels it GroupAggregate
 	// (Group without aggregates) with no Group Key line.
 	GroupedNoKeys bool
+	// DroppedAggs says that the query has aggregates, though none that is read
+	// (dropUnusedAggregates): PostgreSQL's parse->hasAggs.
+	DroppedAggs bool
 
 	// InputTarget / InputTargetKnown is the aggregate's input-column keep list —
 	// B-01c second cut (COMPUTE-ONLY group_input_target): the ascending

@@ -922,6 +922,8 @@ type resolveContext struct {
 	// that arrived carrying plannerSet.appendrelMember; cleared for
 	// deeper scopes by the same one-level bound.
 	appendrelMember bool
+	// droppedAggs is Aggregate.DroppedAggs.
+	droppedAggs bool
 	// appendrelOtherMember narrows appendrelMember to a member PG pulls up
 	// into the parent query, so its one relation is RELOPT_OTHER_MEMBER_REL
 	// and skips compute_parallel_worker's size cutoffs (M0146-0132).
@@ -2297,6 +2299,8 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		!mayNeedAggregateStage(s, cat) && !needsWindowStage(s)
 	plannerSet.appendrelMember = false
 	plannerSet.appendrelLabel = false
+	use := plannerSet.subquery
+	plannerSet.subquery = nil
 	// The same one-scope bound for the mark of an EXISTS body.
 	existsSublinkBody := plannerSet.existsSublinkBody
 	plannerSet.existsSublinkBody = false
@@ -2415,6 +2419,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// the same pure `searchTupleFraction` call, just earlier and
 		// unconditional.
 		ctx.tupleFraction = searchTupleFraction(s.Limit, s.Offset, cat)
+		var err error
+		if s, err = use.dropUnusedAggregates(s, ctx, cat); err != nil {
+			return nil, err
+		}
 		ctx.rootCheapestTotal = needsAggregateStage(s, ctx, cat)
 	}
 
@@ -7392,6 +7400,9 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		subqueryChainIsSimpleUnionAll(rv.Subquery)
 	// M0146-0093: the member wrappers' mark, on both arms below.
 	ps.appendrelLabel = appendrelSubquery
+	if scope != nil {
+		ps.subquery = &subqueryUse{&rv, scope.ctidStmt}
+	}
 	st := mustPlanState(cat)
 	st.passMarks = (len(st.lock.clauses) > 0 || st.lock.marks) && (rv.InParentheses() || isSimpleSubquery(rv.Subquery))
 	if rv.GroupedJoinUnaliased {
@@ -11405,6 +11416,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		GroupingMasks: groupingMasks,
 		// EXPLAIN-only: the GROUPING(...) arguments' group slots.
 		GroupingMaskSlots: groupingMaskSlots,
+		DroppedAggs:       inputCtx.droppedAggs,
 	}
 	if gsSets == nil {
 		aggNode.Written = items

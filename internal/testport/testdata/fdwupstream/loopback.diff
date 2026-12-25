@@ -535,13 +535,13 @@
 +                     Output: ref_3.c3
 +                     Remote SQL: SELECT c3 FROM "S 1"."T 1"
 +(17 rows)
-#### 1126 subquery,output,rtindex,columns
+#### 1126 subquery,output
 # explain (verbose, costs off)
 # select sum(q.a), count(q.b) from ft4 left join (select 13, avg(ft1.c1), sum(ft2.c1) from ft1 right join ft2 on (ft1.c1 = ft2.c1)) q(a, b, c) on (ft4.c1 <= q.b);
 -                                                                        QUERY PLAN                                                                        
 -----------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                                                     QUERY PLAN                                                                      
-+-----------------------------------------------------------------------------------------------------------------------------------------------------
++                                                                     QUERY PLAN                                                                     
++----------------------------------------------------------------------------------------------------------------------------------------------------
   Aggregate
 -   Output: sum(q.a), count(q.b)
 +   Output: sum((13)), count((avg(ft1.c1)))
@@ -563,11 +563,11 @@
 -                           Relations: Aggregate on ((public.ft2) LEFT JOIN (public.ft1))
 -                           Remote SQL: SELECT 13, avg(r1."C 1"), NULL::bigint FROM ("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1"))))
 -(17 rows)
-+               Output: 13, (avg(ft1.c1)), (sum(ft2.c1)), ft4.c1
++               Output: 13, (avg(ft1.c1)), (NULL::bigint), ft4.c1
 +               ->  Foreign Scan
-+                     Output: 13, (avg(ft1.c1)), (sum(ft2.c1)), ft4.c1
++                     Output: 13, (avg(ft1.c1)), (NULL::bigint), ft4.c1
 +                     Relations: Aggregate on ((public.ft2) LEFT JOIN (public.ft1))
-+                     Remote SQL: SELECT 13, avg(r1."C 1"), sum(r2."C 1") FROM ("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1"))))
++                     Remote SQL: SELECT 13, avg(r1."C 1"), NULL::bigint FROM ("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1"))))
 +(15 rows)
 #### 1152 output,columns,names
 # explain (verbose, costs off)

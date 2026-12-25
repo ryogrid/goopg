@@ -9554,7 +9554,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 			// with zero columns — "GroupAggregate", or the Group node when
 			// it computes no aggregate (create_group_path).
 			if p.GroupedNoKeys && p.GroupingSets == nil {
-				if len(p.Aggs) == 0 {
+				if len(p.Aggs) == 0 && !p.DroppedAggs {
 					return "Group"
 				}
 				return prefix + "GroupAggregate"
@@ -9588,7 +9588,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 			// M0146-0023: a sorted grouping with no aggregate is PG's Group
 			// node (create_group_path: GROUP BY without aggregates),
 			// labelled bare "Group" in every split mode (explain.c T_Group).
-			if len(p.Aggs) == 0 {
+			if len(p.Aggs) == 0 && !p.DroppedAggs {
 				return "Group"
 			}
 			return prefix + "GroupAggregate"

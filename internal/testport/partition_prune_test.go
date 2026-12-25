@@ -163,6 +163,12 @@ func TestPort_SubpartitionOrder(t *testing.T) {
 	comparePlans(t, "subpartition_order")
 }
 
+// TestPort_UnusedAggregates: remove_unused_subquery_outputs before the grouping is
+// planned, so that no column is read for an aggregate that nobody reads.
+func TestPort_UnusedAggregates(t *testing.T) {
+	comparePlans(t, "unused_aggregates")
+}
+
 // TestPort_PartitionConstraintExclusion runs random conditions over the tables of
 // constraint_exclusion.sql, which have random CHECK constraints. A line of
 // constraint_exclusion.txt has the setting of constraint_exclusion, the table, the
