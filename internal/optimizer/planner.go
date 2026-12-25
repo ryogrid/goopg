@@ -10512,7 +10512,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if err := checkRangeOffsets(cat, g.calls[0].Over.Frame, order); err != nil {
+		if err := checkRangeOffsets(cat, g.calls[0].Over, order); err != nil {
 			return nil, nil, nil, err
 		}
 

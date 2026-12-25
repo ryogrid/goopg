@@ -2250,25 +2250,8 @@ func validateWindowFrame(fr *parser.WindowFrame, pos int, orderByLen int, ctx *s
 			return analyzeError(pos, "42P20", "GROUPS mode requires an ORDER BY clause")
 		}
 	case parser.FrameModeRange:
-		// RANGE with a value offset bound (RANGE BETWEEN n PRECEDING /
-		// FOLLOWING) compares the ORDER BY column value against
-		// value±offset, which needs type-aware +/-/< operator lookup on
-		// the single ORDER BY column (still deferred — see the ledger).
-		// RANGE with only UNBOUNDED and CURRENT ROW bounds is purely
-		// peer-based (CURRENT ROW means "the current row and all its
-		// ORDER BY peers"), identical to the default frame's semantics
-		// and to GROUPS mode's non-offset behavior, so it is supported.
-		if fr.StartKind == parser.FrameBoundOffsetPreceding || fr.StartKind == parser.FrameBoundOffsetFollowing ||
-			fr.EndKind == parser.FrameBoundOffsetPreceding || fr.EndKind == parser.FrameBoundOffsetFollowing {
-			// A RANGE value offset bound (RANGE BETWEEN n PRECEDING /
-			// FOLLOWING) compares the ORDER BY column value against
-			// value±offset, so the comparison target must be unambiguous:
-			// exactly one ORDER BY column is required. parse_clause.c's
-			// transformFrameOffset enforces the same check (42P20).
-			if orderByLen != 1 {
-				return analyzeError(pos, "42P20", "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column")
-			}
-		}
+		// An offset needs exactly one ORDER BY column: checkRangeOffsets in the
+		// optimizer counts them, a column that is there twice only once.
 	default:
 		return analyzeError(pos, "0A000", "unsupported window frame mode")
 	}

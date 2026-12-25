@@ -1,0 +1,65 @@
+-- EXTRACT, CAST and the other functions with a syntax of their own are index and
+-- partition keys without extra parentheses.
+create table ikf (d date, t text, n numeric, i int);
+CREATE TABLE
+create index ikf1 on ikf (extract(year from d));
+CREATE INDEX
+create index ikf2 on ikf (cast(n as int), substring(t from 1 for 2) desc nulls last, trim(t) collate "C" text_pattern_ops);
+CREATE INDEX
+create index ikf3 on ikf (i, coalesce(t, 'x'), overlay(t placing 'a' from 1));
+CREATE INDEX
+create index ikf4 on ikf (extract(year from d) + 1);
+ERROR:  syntax error at or near "+"
+LINE 1: create index ikf4 on ikf (extract(year from d) + 1);
+                                                       ^
+create index ikf4 on ikf (current_date);
+ERROR:  functions in index expression must be marked IMMUTABLE
+create index ikf4 on ikf (i) where d < current_date;
+ERROR:  functions in index predicate must be marked IMMUTABLE
+create index ikf5 on ikf (position('a' in t)) where cast(n as int) > 3;
+CREATE INDEX
+create index ikf6 on ikf (cast(n as numeric(5, 2)), nullif(i, 3), greatest(i, 4));
+CREATE INDEX
+create unique index ikf7 on ikf (extract(month from d)) include (i);
+CREATE INDEX
+select pg_get_indexdef(indexrelid) from pg_index where indrelid = 'ikf'::regclass order by 1;
+                                                                     pg_get_indexdef                                                                     
+---------------------------------------------------------------------------------------------------------------------------------------------------------
+ CREATE INDEX ikf1 ON public.ikf USING btree (EXTRACT(year FROM d))
+ CREATE INDEX ikf2 ON public.ikf USING btree (((n)::integer), SUBSTRING(t FROM 1 FOR 2) DESC NULLS LAST, TRIM(BOTH FROM t) COLLATE "C" text_pattern_ops)
+ CREATE INDEX ikf3 ON public.ikf USING btree (i, COALESCE(t, 'x'::text), OVERLAY(t PLACING 'a'::text FROM 1))
+ CREATE INDEX ikf5 ON public.ikf USING btree (POSITION(('a'::text) IN (t))) WHERE ((n)::integer > 3)
+ CREATE INDEX ikf6 ON public.ikf USING btree (((n)::numeric(5,2)), NULLIF(i, 3), GREATEST(i, 4))
+ CREATE UNIQUE INDEX ikf7 ON public.ikf USING btree (EXTRACT(month FROM d)) INCLUDE (i)
+(6 rows)
+
+insert into ikf values ('2001-01-01') on conflict (extract(month from d)) do nothing;
+INSERT 0 1
+insert into ikf values ('2002-01-01') on conflict (extract(month from d)) do nothing;
+INSERT 0 0
+select * from ikf;
+     d      | t | n | i 
+------------+---+---+---
+ 2001-01-01 |   |   |  
+(1 row)
+
+create table ikfp (d date, i int, n numeric) partition by range (extract(year from d), cast(n as int));
+CREATE TABLE
+create table ikfp1 partition of ikfp for values from (2000, 1) to (2010, 2);
+CREATE TABLE
+insert into ikfp values ('2005-01-01', 1, 5);
+INSERT 0 1
+select tableoid::regclass, * from ikfp;
+ tableoid |     d      | i | n 
+----------+------------+---+---
+ ikfp1    | 2005-01-01 | 1 | 5
+(1 row)
+
+select pg_get_partkeydef('ikfp'::regclass);
+              pg_get_partkeydef               
+----------------------------------------------
+ RANGE (EXTRACT(year FROM d), ((n)::integer))
+(1 row)
+
+drop table ikf, ikfp;
+DROP TABLE
