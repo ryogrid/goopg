@@ -1961,6 +1961,9 @@ type Options struct {
 	// (dead_purge.go). The executor supplies a heap-verified filter; leaving
 	// it nil keeps the pre-existing behaviour exactly.
 	DeadTIDs DeadTIDFilter
+	// Distinct says that the entries of a bulk build come from SortBulkEntries
+	// and that no two of them have the same key.
+	Distinct bool
 }
 
 // Open returns a handle to an existing B-tree on rel. Validates the

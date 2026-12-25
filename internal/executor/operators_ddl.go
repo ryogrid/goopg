@@ -53,6 +53,9 @@ type ddlOp struct {
 	// brokenHotChain is ii_BrokenHotChain of the latest btree build: a snapshot
 	// that is older than the index can want a version of a row that it lacks.
 	brokenHotChain bool
+	// buildDistinct says that the entries of the latest btree build are in order
+	// and have different keys.
+	buildDistinct bool
 	// foundRoutines remembers lookupFuncWithArgs' answers for one statement.
 	foundRoutines map[routineName]foundRoutine
 	// addedSchema has the names that qualifyNames gave a schema.
@@ -14301,7 +14304,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 		// or REINDEX. The partial storage is replaced by an empty tree.
 		o.ctx.Pool.InvalidateRel(idxRel)
 		_ = o.ctx.Pool.Manager().DropRelation(idxRel)
-		if _, err := bulkCreateIndexBTree(o.ctx, idx, idxRel, nil); err != nil {
+		if _, err := bulkCreateIndexBTree(o.ctx, idx, idxRel, nil, false); err != nil {
 			_ = o.ctx.Catalog.DropIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			return buildErr
 		}
@@ -14415,7 +14418,7 @@ func (o *ddlOp) bulkBuildBTreeFull(idx *catalog.Index, idxRel storage.RelFileNod
 	if err != nil {
 		return err
 	}
-	_, err = bulkCreateIndexBTree(o.ctx, idx, idxRel, entries)
+	_, err = bulkCreateIndexBTree(o.ctx, idx, idxRel, entries, o.buildDistinct)
 	if err != nil {
 		return &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
 	}
@@ -14475,7 +14478,7 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 		return nil, &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
 	}
 	var entries []nbtree.BulkEntry
-	o.buildHeapTuples, o.brokenHotChain = 0, false
+	o.buildHeapTuples, o.brokenHotChain, o.buildDistinct = 0, false, false
 	horizon := indexBuildHorizon(o.ctx, tbl)
 	// seenNull dedups null-bearing rows for a NULLS NOT DISTINCT unique index
 	// (NULLs collide). Lazily allocated; nil for every default index so non-NND
@@ -14505,6 +14508,14 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 	if !hasExpr && predExpr == nil {
 		for i := range info {
 			info[i].skip = !slices.ContainsFunc(cols, func(c *catalog.Column) bool { return c != nil && c.Ordinal == i })
+		}
+	}
+	enums := make([]*catalog.EnumType, len(cols))
+	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+		for i, c := range cols {
+			if c != nil {
+				enums[i], _ = im.LookupEnum(c.Type.Name)
+			}
 		}
 	}
 	var inserter committedInserter
@@ -14570,26 +14581,16 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 			// For enum columns, convert KindString labels to KindEnum (sort order)
 			// so encodeBTreeKeyForColumn can use float64 encoding consistently
 			// with the probe path. M0097-0022.
-			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-				for _, c := range cols {
-					if c == nil {
-						continue
-					}
-					et, isEnum := im.LookupEnum(c.Type.Name)
-					if !isEnum {
-						continue
-					}
-					idx := c.Ordinal
-					if idx < 0 || idx >= len(row) {
-						continue
-					}
-					if row[idx].Kind == KindString {
-						label := row[idx].StringValue()
-						for _, ev := range et.Values {
-							if ev.Label == label {
-								row[idx] = NewEnumDatum(ev.SortOrder, label)
-								break
-							}
+			for i, et := range enums {
+				if et == nil || cols[i].Ordinal < 0 || cols[i].Ordinal >= len(row) {
+					continue
+				}
+				if d := &row[cols[i].Ordinal]; d.Kind == KindString {
+					label := d.StringValue()
+					for _, ev := range et.Values {
+						if ev.Label == label {
+							*d = NewEnumDatum(ev.SortOrder, label)
+							break
 						}
 					}
 				}
@@ -14722,6 +14723,7 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 				Detail:  entries[di].KeyDesc + " is duplicated."}).aboutConstraint(tbl, indexName)
 		}
 	}
+	o.buildDistinct = checkDup && len(entries) > 1 && len(nullEntries)+len(deadEntries) == 0
 	return append(append(entries, nullEntries...), deadEntries...), nil
 }
 
