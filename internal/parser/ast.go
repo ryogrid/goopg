@@ -2572,12 +2572,13 @@ type CreateOpClassStmt struct {
 func (s *CreateOpClassStmt) Pos() int  { return s.pos }
 func (s *CreateOpClassStmt) stmtNode() {}
 
-// AlterOpClassStmt is ALTER OPERATOR CLASS or FAMILY ... RENAME TO, OWNER TO or
-// SET SCHEMA: one of the last three fields is set.
+// AlterOpClassStmt is ALTER OPERATOR, OPERATOR CLASS or OPERATOR FAMILY ... RENAME TO,
+// OWNER TO or SET SCHEMA: one of the last three fields is set.
 type AlterOpClassStmt struct {
 	pos       int
-	Kind      string // "operator class" or "operator family"
+	Kind      string // "operator", "operator class" or "operator family"
 	Name      ObjectName
+	ArgTypes  []string // the operands of an operator, "" for none
 	Method    string
 	NewName   string
 	NewOwner  string // "current_user" for the current role

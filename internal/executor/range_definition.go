@@ -60,8 +60,9 @@ func rangeDefinition(ctx *Context, im *catalog.InMemory, s *parser.CreateTypeStm
 			Hint: "Create the type as a shell type, then create its canonicalization function, then do a full CREATE TYPE."}
 	}
 	if diff := s.RangeSubtypeDiff; diff.Name != "" {
-		if def.SubtypeDiffOID, err = types.LookupFuncName(diff, name, name); err != nil {
-			return def, rangeOptionError(err)
+		var signature string // also if the schema does not exist (missing_ok)
+		if def.SubtypeDiffOID, signature, _ = types.LookupFuncOIDs(diff, []uint32{sub, sub}); def.SubtypeDiffOID == 0 {
+			return def, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s does not exist", signature)}
 		}
 		f := types.Proc(def.SubtypeDiffOID)
 		text := diff.Name

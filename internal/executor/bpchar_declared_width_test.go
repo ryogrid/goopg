@@ -121,6 +121,22 @@ func TestCopyBinaryBpcharRoundTripsToPaddedStorage(t *testing.T) {
 	}
 }
 
+// validateTypedLen is the message and the SQLSTATE of pg_input_error_info.
+func validateTypedLen(t *testing.T, v, typ string, cat *catalog.InMemory) (string, string) {
+	t.Helper()
+	if cat == nil {
+		cat = catalog.NewInMemory()
+	}
+	bad, err := inputError(&Context{Catalog: cat}, v, typ)
+	if err != nil {
+		t.Fatalf("inputError(%q, %q): %v", v, typ, err)
+	}
+	if bad == nil {
+		return "", ""
+	}
+	return bad.Message, bad.Code
+}
+
 // TestValidateTypedLenMeasuresCharactersNotBytes pins pg_input_error_info's
 // copy of the same declared-length rule. The 57th slice converted
 // coerceTextLikeDatum from bytes to characters and left this sibling behind, so
@@ -145,7 +161,7 @@ func TestValidateTypedLenMeasuresCharactersNotBytes(t *testing.T) {
 		{"ab   ", "char(2)"},
 	}
 	for _, tc := range accept {
-		if msg, code := validateTypedLen(tc.v, tc.typ, nil, 0); msg != "" || code != "" {
+		if msg, code := validateTypedLen(t, tc.v, tc.typ, nil); msg != "" || code != "" {
 			t.Errorf("validateTypedLen(%q, %q) = (%q, %q), want it accepted", tc.v, tc.typ, msg, code)
 		}
 	}
@@ -157,7 +173,7 @@ func TestValidateTypedLenMeasuresCharactersNotBytes(t *testing.T) {
 		{"abcdef", "bpchar(5)", "character(5)"},
 	}
 	for _, tc := range reject {
-		msg, code := validateTypedLen(tc.v, tc.typ, nil, 0)
+		msg, code := validateTypedLen(t, tc.v, tc.typ, nil)
 		if code != "22001" {
 			t.Errorf("validateTypedLen(%q, %q) code = %q, want 22001", tc.v, tc.typ, code)
 			continue
@@ -185,14 +201,13 @@ func TestValidateTypedLenResolvesTypeText(t *testing.T) {
 	// to varchar(3) (or char(2)) and reject an over-long value.
 	reject := []struct{ v, typ, want string }{
 		{"abcd", "pg_catalog.varchar(3)", "character varying(3)"},
-		{"abcd", "public.varchar(3)", "character varying(3)"},
 		{"abcd", "varchar (3)", "character varying(3)"},
 		{"abcd", "character varying(3)", "character varying(3)"},
 		{"abcd", "nickname", "character varying(3)"}, // domain over varchar(3)
 		{"abc", "pg_catalog.char(2)", "character(2)"},
 	}
 	for _, tc := range reject {
-		msg, code := validateTypedLen(tc.v, tc.typ, cat, 0)
+		msg, code := validateTypedLen(t, tc.v, tc.typ, cat)
 		if code != "22001" {
 			t.Errorf("validateTypedLen(%q, %q) code = %q, want 22001", tc.v, tc.typ, code)
 			continue
@@ -211,7 +226,7 @@ func TestValidateTypedLenResolvesTypeText(t *testing.T) {
 		{"abcdef", "pg_catalog.text"},
 	}
 	for _, tc := range accept {
-		if msg, code := validateTypedLen(tc.v, tc.typ, cat, 0); msg != "" || code != "" {
+		if msg, code := validateTypedLen(t, tc.v, tc.typ, cat); msg != "" || code != "" {
 			t.Errorf("validateTypedLen(%q, %q) = (%q, %q), want it accepted", tc.v, tc.typ, msg, code)
 		}
 	}

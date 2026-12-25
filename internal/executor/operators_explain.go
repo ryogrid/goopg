@@ -6411,7 +6411,22 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				}
 			}
 		}
-		if x.Name == "array_subscript" && len(x.Args) >= 2 {
+		if (x.Name == "array_assign_subscript" || x.Name == optimizer.HstoreAssignFunc) && len(x.Args) > 2 && !readsCaseTest(x.Args[1]) {
+			ref := &optimizer.FuncCall{Name: "array_subscript", Args: append([]optimizer.Expr{x.Args[0]}, x.Args[2:]...)}
+			if x.Name == optimizer.HstoreAssignFunc {
+				ref.Name = optimizer.HstoreFetchFunc
+			}
+			val := x.Args[1]
+			if lit, ok := val.(*optimizer.StringConst); ok {
+				typ := strings.TrimSuffix(x.ReturnType, "[]")
+				if x.Name == optimizer.HstoreAssignFunc {
+					typ = "text"
+				}
+				val = &optimizer.TypedStringLit{Type: typ, Value: lit.Value}
+			}
+			return formatExprQual(ref, reg, qualify) + " := " + formatExprQual(val, reg, qualify)
+		}
+		if (x.Name == "array_subscript" || x.Name == optimizer.HstoreFetchFunc) && len(x.Args) >= 2 {
 			// A SubscriptingRef: the container is parenthesised unless it is
 			// a plain column reference (ruleutils printSubscripts).
 			// M0149-0001h1a78d.
@@ -6420,7 +6435,11 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				base = "(" + base + ")"
 			}
 			for _, a := range x.Args[1:] {
-				base += "[" + formatExprQual(a, reg, qualify) + "]"
+				sub := formatExprQual(a, reg, qualify)
+				if _, ok := a.(*optimizer.StringConst); ok && x.Name == optimizer.HstoreFetchFunc {
+					sub += "::text"
+				}
+				base += "[" + sub + "]"
 			}
 			return base
 		}
@@ -7884,7 +7903,7 @@ func castTypeName(name string, typmod int64) (string, bool) {
 	case "numeric", "decimal":
 		switch {
 		case typmod >= 1<<16:
-			return fmt.Sprintf("numeric(%d,%d)", typmod>>16, typmod&0xffff), true
+			return fmt.Sprintf("numeric(%d,%d)", typmod>>16, int16(typmod)), true
 		case typmod > 0:
 			return fmt.Sprintf("numeric(%d)", typmod), true
 		}

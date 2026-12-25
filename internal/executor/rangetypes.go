@@ -122,20 +122,6 @@ func isMultirangeTypeName(ctx *Context, name string) bool {
 	return ok
 }
 
-// inputRange checks the text of a value of the type. ok is false if it is neither a range
-// nor a multirange type.
-func inputRange(ctx *Context, typeName, text string) (ok bool, err error) {
-	if isMultirangeTypeName(ctx, typeName) {
-		_, err = multirangeIn(ctx, typeName, text, 0)
-		return true, err
-	}
-	if _, ok := lookupRangeTypeForIO(typeName, ctx); !ok {
-		return false, nil
-	}
-	_, err = rangeIn(typeName, text, 0, ctx)
-	return true, err
-}
-
 // rangeBound mirrors upstream's RangeBound (rangetypes.h:60-66).
 type rangeBound struct {
 	val       Datum

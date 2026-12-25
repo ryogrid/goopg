@@ -1,0 +1,88 @@
+-- A merge join reads its inputs in the order of all its keys, whatever their types.
+create table mk (g int, f float4, d float8, i interval, t time, n inet, m money, b int);
+CREATE TABLE
+insert into mk select g, (array[0.0, '-0.0', 1.5, 'NaN', null]::float4[])[g % 5 + 1],
+  (array['-0.0', 0.0, 2.5, 'Infinity', 'NaN']::float8[])[g % 5 + 1],
+  (array['1 day', '24:00', '1 mon', '30 days', null]::interval[])[g % 5 + 1],
+  (array['10:00', '11:00', null]::time[])[g % 3 + 1],
+  (array['10.0.0.1', '10.0.0.1/32', '10.0.0.0/8']::inet[])[g % 3 + 1], (g % 4)::text::money, g % 7
+from generate_series(1, 60) g;
+INSERT 0 60
+analyze mk;
+ANALYZE
+set enable_hashjoin = off;
+SET
+set enable_nestloop = off;
+SET
+set max_parallel_workers_per_gather = 0;
+SET
+explain (costs off) select count(*) from mk x join mk y on x.b = y.b and x.f = y.f and x.g = y.g;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Aggregate
+   ->  Merge Join
+         Merge Cond: ((x.b = y.b) AND (x.f = y.f) AND (x.g = y.g))
+         ->  Sort
+               Sort Key: x.b, x.f, x.g
+               ->  Seq Scan on mk x
+         ->  Sort
+               Sort Key: y.b, y.f, y.g
+               ->  Seq Scan on mk y
+(9 rows)
+
+select count(*), sum(x.g * y.g) from mk x join mk y on x.b = y.b and x.f = y.f and x.g = y.g;
+ count |  sum  
+-------+-------
+    48 | 58328
+(1 row)
+
+select count(*), sum(x.g * y.g) from mk x join mk y on x.b = y.b and x.f = y.f;
+ count |  sum   
+-------+--------
+   128 | 121478
+(1 row)
+
+select count(*), sum(x.g * y.g) from mk x join mk y on x.b = y.b and x.d = y.d and x.f = y.f;
+ count |  sum   
+-------+--------
+   128 | 121478
+(1 row)
+
+select count(*), sum(x.g * y.g) from mk x join mk y on x.b = y.b and x.i = y.i and x.t = y.t;
+ count |  sum  
+-------+-------
+    50 | 57212
+(1 row)
+
+select count(*), sum(x.g * y.g) from mk x join mk y on x.t = y.t and x.i = y.i;
+ count |  sum   
+-------+--------
+   256 | 245072
+(1 row)
+
+select count(*), sum(x.g * y.g) from mk x join mk y on x.b = y.b and x.n = y.n and x.m = y.m;
+ count |  sum  
+-------+-------
+    84 | 90574
+(1 row)
+
+select count(*), sum(x.g * y.g) from mk x join mk y on x.m = y.m and x.n = y.n and x.f = y.f;
+ count |  sum   
+-------+--------
+   120 | 121260
+(1 row)
+
+select count(*), sum(x.g) from mk x left join mk y on x.b = y.b and x.f = y.f and x.g = y.g + 1;
+ count | sum  
+-------+------
+    60 | 1830
+(1 row)
+
+select count(*), sum(x.g), sum(y.g) from mk x full join mk y on x.b = y.b and x.d = y.d and x.f = y.f and x.g = y.g + 5;
+ count | sum  | sum  
+-------+------+------
+   120 | 1830 | 1830
+(1 row)
+
+drop table mk;
+DROP TABLE

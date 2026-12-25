@@ -38,6 +38,7 @@ type memberObject struct {
 	fdw     *catalog.ForeignDataWrapper
 	server  *catalog.ForeignServer
 	table   *catalog.Table
+	cast    *catalog.Cast
 }
 
 func (d *foreignDDL) typeAddresses(oids ...uint32) (out []catalog.ObjectAddress) {
@@ -311,6 +312,12 @@ func (d *foreignDDL) memberByAddress(a catalog.ObjectAddress) *memberObject {
 	switch a.Class {
 	case pgOperatorRelOID:
 		return d.operatorMember(a.OID)
+	case pgCastRelOID:
+		for _, c := range d.im.ListCasts(d.dbOid) {
+			if c.OID == a.OID {
+				return &memberObject{addr: a, kind: "cast", desc: castDependencyDesc(d.ctx, c), cast: c, owner: catalog.BootstrapSuperuserOID}
+			}
+		}
 	case pgOpclassRelOID, pgOpfamilyRelOID, pgTSConfigRelOID, pgTSDictRelOID:
 		for _, m := range d.matchingMembers(memberKindOfClass[a.Class], func(_ string, oid, _ uint32) bool { return oid == a.OID }) {
 			return m
@@ -389,6 +396,13 @@ func dropKind(stmt parser.Stmt) string {
 	return ""
 }
 
+func castTypesOf(stmt parser.Stmt) []string {
+	if s, ok := stmt.(*parser.DropCompatStmt); ok {
+		return s.CastTypes
+	}
+	return nil
+}
+
 // namedMembers finds the objects a DROP statement names, and whether it can
 // find objects of that kind at all. A missing object is an error if must is
 // set and left out otherwise.
@@ -432,6 +446,14 @@ func (o *ddlOp) namedMembers(d *foreignDDL, stmt parser.Stmt, must bool) (out []
 		names = s.Names
 	default:
 		return nil, false, nil
+	}
+	if types := castTypesOf(stmt); kind == "cast" && len(types) == 2 {
+		var m *memberObject
+		if c := d.im.CastByTypes(types[0], types[1], o.ctx.CurrentDatabaseOid); c != nil {
+			m = d.memberByAddress(catalog.ObjectAddress{Class: pgCastRelOID, OID: c.OID})
+		}
+		err := add(m, undefinedObject("cast from type %s to type %s does not exist", types[0], types[1]))
+		return out, true, err
 	}
 	for _, n := range names {
 		var m *memberObject
@@ -594,15 +616,16 @@ func requiredByExtension(desc, extension string) error {
 }
 
 // moveMember is AlterObjectNamespace_oid.
-func (o *ddlOp) moveMember(m *memberObject, schema string) error {
+func (o *ddlOp) moveMember(d *foreignDDL, m *memberObject, schema string) error {
 	switch {
 	case m.addr.Class == pgTypeRelOID:
 		im, _ := underlyingInMemory(o.ctx.Catalog)
 		return o.renameType(im, typeRenamer{refs: o.typesNamed(im, m.name)}, func() error {
 			return o.setTypeSchema(im, parser.ObjectName{Schema: m.schema, Name: m.name}, schema)
 		})
-	case m.addr.Class == pgOperatorRelOID, m.addr.Class == pgOpclassRelOID,
-		m.addr.Class == pgOpfamilyRelOID, m.addr.Class == pgProcRelOID && m.routine == nil:
+	case m.addr.Class == pgOperatorRelOID:
+		return o.alterOperator(d, m, schema, 0)
+	case m.addr.Class == pgProcRelOID && m.routine == nil:
 		// goopg accepts ALTER ... SET SCHEMA for these without effect.
 		return unsupported("SET SCHEMA is not supported for %s", m.desc)
 	}
@@ -633,6 +656,8 @@ func (d *foreignDDL) memberDropObject(o *ddlOp, m *memberObject, behavior parser
 		obj = d.dropWrapperObject(o, m.fdw)
 	case m.server != nil:
 		obj = d.dropServerObject(o, m.server)
+	case m.cast != nil:
+		obj = &dropObject{class: m.addr.Class, oid: m.addr.OID, desc: m.desc, drop: func() error { return dropCast(o.ctx, d.im, m.cast) }}
 	case m.addr.Class == pgTypeRelOID:
 		types := d.userTypes()
 		i := slices.IndexFunc(types, func(t userType) bool { return t.oid == m.addr.OID })

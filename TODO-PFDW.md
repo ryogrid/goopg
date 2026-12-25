@@ -415,6 +415,9 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-61 (done; found by random statements like Q18 over shards) `integer = ANY (numeric array)` found no rows and `<> ALL` all of them (1 is not the text 1.0); `x = ANY (ARRAY(SELECT c ...))` with a char(n) column compared with the padding; string_agg kept the padding of char(n)
 - [x] P17-64 (done; found by random changes over shards, but local tables have it too) an IN or EXISTS that compares one column of the subquery with two outside (`x.i + 1 IN (SELECT a FROM k WHERE a = x.j)`, `(t.i, u.i) IN (SELECT a, a FROM k)`) lost one of the comparisons below a nested loop with a parameterized scan, and gave rows too many
 - [ ] P17-65 PostgreSQL derives `x.i + 1 = x.j` as a filter of the scan from such a condition (generate_base_implied_equalities); goopg checks it at the join: right rows, more work
+- [x] P17-68 (done) Below a nested loop, a member of an Append without an index compared a date with a timestamptz, or a real with a float8, without the cast of the comparison: rows were missing
+- [x] P17-75 (done) `WITH r AS MATERIALIZED` in a view or an inlined function and `WITH r` in the query around it shared their rows if both stood at the same offset of their texts; two references to a view with a volatile WITH query did, too
+- [x] P17-69 (done) `x.c IN (SELECT …)` in the condition of an outer join, or in NOT EXISTS, tested a column of the other side that had the same name
 - [ ] P17-62 rare forms of char(n) in arrays: `(ARRAY(SELECT c ...))[1]` is not a char(n) for functions of text, and char(6)[] = char(9)[] compares the padding; EXPLAIN VERBOSE prints pg_temp_28.t for pg_temp.t
 - [x] P17-45 (done) Window functions over columns of one name of two tables (`sum(t1.k) OVER w, sum(t2.k) OVER w`) returned the first one twice; `PARTITION BY t1.s` and `t2.s` were one window
 - [x] P17-46 (done) With `enable_partitionwise_aggregate`, HAVING was not applied to a grouping that ends above a Gather
@@ -427,6 +430,10 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P15-83 (done) `extract(...)` was an integer: `extract(year from d)/2` lost its fraction and `date_part('second', ts)` was stored as 4 for 3.5
 - [x] P15-84 (done) `CASE WHEN c THEN numeric ELSE 1 END / 2` divides as integers where the ELSE branch is taken
 - [x] P15-85 (done) PL/pgSQL: a block with DECLARE inside an integer FOR loop inside another loop crashed the server
+- [x] P15-88 (done) Foreign keys and errors of AFTER triggers were ignored for statements inside SQL and PL/pgSQL functions and DO; COMMIT inside DO or a procedure did not run the deferred checks
+- [ ] P15-89 `now()` and `current_timestamp` change inside a transaction block (repaired in the later version)
+- [ ] P15-90 `SET TRANSACTION ISOLATION LEVEL` after `BEGIN` is ignored without an error; `BEGIN ISOLATION LEVEL …` works (repaired in the later version)
+- [ ] P15-91 A function that returns void gives NULL; in PostgreSQL the value is empty, not NULL
 - [ ] S-19 `DISTINCT`, set operations, window functions and recursive CTEs keep all rows in memory, `work_mem` does not limit them (hash aggregation: S-18)
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts

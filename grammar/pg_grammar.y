@@ -144,7 +144,7 @@
 %type <b>	opt_verbose_kw opt_nowait
 %type <lrels>	lock_rel_list
 %type <lrel>	lock_rel
-%type <node>	at_constraint at_constr_tail fn_type fn_return fn_attrs fn_attrs1 fn_attr func_arg fn_drop_item
+%type <node>	at_constraint at_constr_tail fn_type fn_return fn_attrs fn_attrs1 fn_attr func_arg func_arg_plain fn_drop_item
 %type <fargs>	opt_func_args func_arg_list_p aggr_args
 %type <fitems>	fn_drop_extras aggr_drop_list
 %type <str>	fn_param_name fn_number fn_lang_name fn_set_values fn_config_name
@@ -2722,10 +2722,9 @@ a_expr:
 				   One implementation, one behaviour. */
 				$$ = castTo(yylex, $1, $3.withArrays($7), []int64{int64($5)}, $<p>3, $<p>2)
 			}
-	| a_expr TYPECAST cast_typename '(' ICONST ',' ICONST ')' opt_array_tail
+	| a_expr TYPECAST cast_typename '(' ICONST ',' signed_iconst ')' opt_array_tail
 			{
-				tm := typmodsFor($3.name, []int64{int64($5), int64($7)}, 2)
-				$$ = NewCastExpr($<p>2, $1, ObjectName{Schema: $3.schema, Name: $3.withArrays($9).name}, tm)
+				$$ = castTo(yylex, $1, $3.withArrays($9), []int64{int64($5), $7}, $<p>3, $<p>2)
 			}
 
 	/* Subscripts — gram.y :15040ff opt_slice_bound forms: base[i],
@@ -3029,7 +3028,10 @@ c_expr:
 	   expression is expected, so option lists (`OPTIONS (host 'x')`) are
 	   untouched. M0149-0001h1a85. */
 	| IDENT SCONST
-			{ $$ = newTypedLitCast($<p>2, $2, ObjectName{Name: $1}, $<p>1) }
+			{
+				rejectTypeName(yylex, "", $1, nil, $<p>1)
+				$$ = newTypedLitCast($<p>2, $2, ObjectName{Name: $1}, $<p>1)
+			}
 	/* NCHAR Sconst and NATIONAL CHARACTER Sconst — gram.y ConstCharacter
 	   Sconst; both are bpchar. */
 	| NCHAR SCONST
@@ -3146,10 +3148,9 @@ c_expr:
 			{
 				$$ = castTo(yylex, $3, $5.withArrays($9), []int64{int64($7)}, $<p>5, $<p>1)
 			}
-	| CAST '(' a_expr AS cast_typename '(' ICONST ',' ICONST ')' opt_array_tail ')'
+	| CAST '(' a_expr AS cast_typename '(' ICONST ',' signed_iconst ')' opt_array_tail ')'
 			{
-				tm := typmodsFor($5.name, []int64{int64($7), int64($9)}, 2)
-				$$ = NewCastExpr($<p>1, $3, ObjectName{Schema: $5.schema, Name: $5.withArrays($11).name}, tm)
+				$$ = castTo(yylex, $3, $5.withArrays($11), []int64{int64($7), $9}, $<p>5, $<p>1)
 			}
 	| func_expr_common_subexpr
 			{
