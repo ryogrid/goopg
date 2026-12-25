@@ -6106,6 +6106,12 @@ func (v PartitionView) Sees(t *Table) bool {
 	return (t.DetachPendingEpoch == 0 || v.Epoch < t.DetachPendingEpoch) && (t.AttachingSession == "" || t.AttachingSession == v.Session)
 }
 
+// attachedByOther reports a partition that the open transaction of a session other
+// than the given one, or of any session if none is given, has attached.
+func attachedByOther(t *Table, session []string) bool {
+	return t.AttachingSession != "" && !slices.Contains(session, t.AttachingSession)
+}
+
 // VisiblePartitionChildren are the children that v sees, the same slice if it
 // sees all.
 func VisiblePartitionChildren(children []*Table, v PartitionView) []*Table {
@@ -8936,7 +8942,7 @@ func (c *InMemory) PGIndexRowsForDBOid(dbOid uint32) [][]string {
 	return out
 }
 
-func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
+func (c *InMemory) PGClassRowsForDBOid(dbOid uint32, session ...string) [][]string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	partParents := c.partitionParentsLocked()
@@ -9002,16 +9008,17 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 			hasIdx = "t"
 		}
 		isPartition := "f"
-		if t.PartitionParentOID != 0 {
+		hidden := attachedByOther(t, session)
+		if t.PartitionParentOID != 0 && !hidden {
 			isPartition = "t"
-		} else if _, ok := partParents[t.OID]; ok {
+		} else if _, ok := partParents[t.OID]; ok && !hidden {
 			// ATTACH PARTITION registers the link without setting
 			// PartitionParentOID. M0149-0001h1a29.
 			isPartition = "t"
 		}
 		// Build relpartbound: "FOR VALUES ..." string for partition children.
 		partBound := ""
-		if t.PartitionParentOID != 0 && len(t.PartitionBounds) > 0 {
+		if !hidden && t.PartitionParentOID != 0 && len(t.PartitionBounds) > 0 {
 			partBound = t.PartitionBounds[0].Text()
 		}
 		relpers := "p"
@@ -17612,13 +17619,13 @@ func (c *InMemory) pgDependRuntimeRowsForDBOid(dbOid uint32) [][]string {
 // PgInheritsRows wire-up, every test) sees byte-identical behavior; a
 // per-connection dbOid is wired in via executor.Context.PgInheritsRows
 // (internal/server/dispatch.go's wireExtensionRows). M0122-0007 4e follow-up 28.
-func (c *InMemory) PGInheritsRowsForDBOid(dbOid uint32) [][]string {
+func (c *InMemory) PGInheritsRowsForDBOid(dbOid uint32, session ...string) [][]string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	var out [][]string
 	partParentsInh := c.partitionParentsLocked()
 	for _, tbl := range c.ns(dbOid).tables {
-		if tbl.Virtual {
+		if tbl.Virtual || attachedByOther(tbl, session) {
 			continue
 		}
 		// Partition children: one row per child → its partition parent,
