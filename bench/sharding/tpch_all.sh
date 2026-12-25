@@ -30,6 +30,8 @@ environment (an address is host:port/database; a host can be a socket directory)
   SMALL            foreign or local: supplier, nation and region are foreign tables
                    of the first shard or tables of the coordinator (foreign)
   REMOTE_ESTIMATE  use_remote_estimate of the servers (true)
+  SHARD_OPTIONS    settings for the sessions on the shards, for goopg shards only, for
+                   example "-c work_mem=4MB"; see README.md (none)
   PARTITIONWISE    enable_partitionwise_join and _aggregate for the queries (on)
   QUERIES          the numbers of the queries to run (1 to 22)
   PGUSER           the user everywhere (postgres)

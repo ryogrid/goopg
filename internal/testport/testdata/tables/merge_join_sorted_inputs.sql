@@ -1,0 +1,38 @@
+-- merge joins over inputs that are sorted already: each type of join, groups on both sides, NULL keys
+set enable_hashjoin = off; set enable_nestloop = off; set enable_sort = off; set enable_seqscan = off; set enable_bitmapscan = off; set max_parallel_workers_per_gather = 0;
+create table a (k numeric, n int, t text); create table b (k numeric, n int, t text);
+insert into a select nullif(x % 400, 7), x, 'a' || x || repeat('-', x % 40) from generate_series(1, 1200) x;
+insert into b select nullif(x % 500, 9) * 1.0, x, 'b' || x || repeat('+', x % 50) from generate_series(1, 1500) x;
+insert into a select 123456789012345678901234567890 + x % 3, x, 'big' from generate_series(1, 9) x;
+insert into b select 123456789012345678901234567890 + x % 4, x, 'big' from generate_series(1, 9) x;
+create index on a (k); create index on b (k); vacuum analyze a; vacuum analyze b;
+explain (costs off) select * from a join b using (k);
+select count(*), count(a.k), count(b.k), sum(hashtext(a.*::text)::bigint * 3 + hashtext(b.*::text)) from a join b on a.k = b.k ;
+with x as materialized (select a.t at, b.t bt, upper(substr(a.t, 2, 9)) u, a.k from a join b on a.k = b.k ) select count(*), count(distinct at), count(distinct bt), sum(hashtext(coalesce(at, '') || coalesce(bt, '') || coalesce(u, ''))) from x;
+select count(*), count(a.k), count(b.k), sum(hashtext(a.*::text)::bigint * 3 + hashtext(b.*::text)) from a join b on a.k = b.k and a.n % 3 < b.n % 4;
+with x as materialized (select a.t at, b.t bt, upper(substr(a.t, 2, 9)) u, a.k from a join b on a.k = b.k and a.n % 3 < b.n % 4) select count(*), count(distinct at), count(distinct bt), sum(hashtext(coalesce(at, '') || coalesce(bt, '') || coalesce(u, ''))) from x;
+select count(*), count(a.k), count(b.k), sum(hashtext(a.*::text)::bigint * 3 + hashtext(b.*::text)) from a left join b on a.k = b.k ;
+with x as materialized (select a.t at, b.t bt, upper(substr(a.t, 2, 9)) u, a.k from a left join b on a.k = b.k ) select count(*), count(distinct at), count(distinct bt), sum(hashtext(coalesce(at, '') || coalesce(bt, '') || coalesce(u, ''))) from x;
+select count(*), count(a.k), count(b.k), sum(hashtext(a.*::text)::bigint * 3 + hashtext(b.*::text)) from a left join b on a.k = b.k and a.n % 3 < b.n % 4;
+with x as materialized (select a.t at, b.t bt, upper(substr(a.t, 2, 9)) u, a.k from a left join b on a.k = b.k and a.n % 3 < b.n % 4) select count(*), count(distinct at), count(distinct bt), sum(hashtext(coalesce(at, '') || coalesce(bt, '') || coalesce(u, ''))) from x;
+select count(*), count(a.k), count(b.k), sum(hashtext(a.*::text)::bigint * 3 + hashtext(b.*::text)) from a right join b on a.k = b.k ;
+with x as materialized (select a.t at, b.t bt, upper(substr(a.t, 2, 9)) u, a.k from a right join b on a.k = b.k ) select count(*), count(distinct at), count(distinct bt), sum(hashtext(coalesce(at, '') || coalesce(bt, '') || coalesce(u, ''))) from x;
+select count(*), count(a.k), count(b.k), sum(hashtext(a.*::text)::bigint * 3 + hashtext(b.*::text)) from a right join b on a.k = b.k and a.n % 3 < b.n % 4;
+with x as materialized (select a.t at, b.t bt, upper(substr(a.t, 2, 9)) u, a.k from a right join b on a.k = b.k and a.n % 3 < b.n % 4) select count(*), count(distinct at), count(distinct bt), sum(hashtext(coalesce(at, '') || coalesce(bt, '') || coalesce(u, ''))) from x;
+select count(*), count(a.k), count(b.k), sum(hashtext(a.*::text)::bigint * 3 + hashtext(b.*::text)) from a full join b on a.k = b.k ;
+with x as materialized (select a.t at, b.t bt, upper(substr(a.t, 2, 9)) u, a.k from a full join b on a.k = b.k ) select count(*), count(distinct at), count(distinct bt), sum(hashtext(coalesce(at, '') || coalesce(bt, '') || coalesce(u, ''))) from x;
+with x as materialized (select a.*, substr(a.t, 3) s from a where exists (select from b where a.k = b.k )) select count(*), sum(hashtext(x::text)) from x;
+with x as materialized (select a.*, substr(a.t, 3) s from a where exists (select from b where a.k = b.k and a.n < b.n)) select count(*), sum(hashtext(x::text)) from x;
+with x as materialized (select a.*, substr(a.t, 3) s from a where not exists (select from b where a.k = b.k )) select count(*), sum(hashtext(x::text)) from x;
+with x as materialized (select a.*, substr(a.t, 3) s from a where not exists (select from b where a.k = b.k and a.n < b.n)) select count(*), sum(hashtext(x::text)) from x;
+select a.t, b.t from a join b using (k) order by a.k desc, a.n, b.n limit 5;
+select string_agg(a.t, ',' order by a.t) from a join b using (k) where a.k in (3, 5);
+select max(a.t), min(b.t), count(distinct b.t) from a join b using (k);
+-- a group that does not fit into memory
+create table g (k int, t text); insert into g select 1 + x / 3000, x || repeat('g', 100) from generate_series(1, 6500) x; create index on g (k); analyze g;
+create table h (k int, t text); insert into h values (0, 'z'), (1, 'x'), (1, 'y'), (2, 'v'), (3, 'w'), (3, 'u'), (4, 'q'); create index on h (k); analyze h;
+set work_mem = '64kB';
+select h.k, h.t, count(*), sum(hashtext(g.t)) from h left join g on h.k = g.k group by 1, 2 order by 1, 2;
+select h.t, count(*), sum(hashtext(g.t)) from h full join g on h.k = g.k and h.t < 'x' group by 1 order by 1;
+begin; declare c cursor for select h.t, left(g.t, 6) from h join g using (k); move 2990 in c; fetch 12 from c; move 6000 in c; fetch 4 from c; commit;
+drop table a, b, g, h;

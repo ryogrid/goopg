@@ -103,6 +103,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		}
 		ctx.StorageStats, ctx.CTEStorage = make(map[optimizer.Node]*[2]storageStat), make(map[string]*storageStat)
 		ctx.HashAggStats = make(map[optimizer.Node]*hashAggStat)
+		defer UseIndexReadSets(ctx, o.plan.Child)()
 		if err := inner.Open(ctx); err != nil {
 			return err
 		}

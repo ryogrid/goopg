@@ -780,46 +780,80 @@ func deformJoinBounds(p *optimizer.Join, incoming int) (left, right int) {
 	return left, deformUnionBound(rightAbove, deformUnionBound(rightKeys, rightSplit))
 }
 
-// joinLeftConsumers translates the consumers of a join's merged (left++right)
-// output into the expressions that read its LEFT rows, for buildCompleteChild:
-// one ColumnRef per live left column, plus the join's own readers of the left
-// row — the merged-space predicate (folded into the live set) and the left
-// halves of its equi-key pairs, which evaluate positionally against left rows
+// joinConsumers translates the consumers of a join's merged (left++right)
+// output into the expressions that read its left and its right rows, for
+// buildCompleteChild: one ColumnRef per live column of the side, plus the join's
+// own readers of the row — the merged-space predicate (folded into the live set)
+// and the side's halves of the equi-key pairs, which evaluate positionally
 // (deformPositionalKeys). ok is false — build the join normally — for a join
 // type whose output is not that layout, a LATERAL or null-aware join, a
 // layout the side widths do not account for, or consumers whose reads
 // consumerLiveColumns cannot enumerate.
-func joinLeftConsumers(p *optimizer.Join, consumers []optimizer.Expr) ([]optimizer.Expr, bool) {
+func joinConsumers(p *optimizer.Join, consumers []optimizer.Expr) (left, right []optimizer.Expr, ok bool) {
 	switch p.Type {
 	case optimizer.JoinTypeInner, optimizer.JoinTypeLeft, optimizer.JoinTypeCross:
 	default:
-		return nil, false
+		return nil, nil, false
 	}
 	if p.Lateral || p.NullAware {
-		return nil, false
+		return nil, nil, false
 	}
 	leftW, rightW := deformSideWidth(p.Left), deformSideWidth(p.Right)
 	if leftW <= 0 || rightW <= 0 || len(p.Output()) != leftW+rightW {
-		return nil, false
+		return nil, nil, false
 	}
 	live := consumerLiveColumns(append(append([]optimizer.Expr(nil), consumers...), p.Predicate))
 	if live == nil {
-		return nil, false
+		return nil, nil, false
 	}
+	left, right = columnRefs(readSetSlice(live, 0, leftW)), columnRefs(readSetSlice(live, leftW, leftW+rightW))
+	if len(p.HashKeys) > 0 {
+		for _, k := range p.HashKeys {
+			left, right = append(left, k.Left), append(right, k.Right)
+		}
+	} else {
+		left, right = append(left, p.LeftKey), append(right, p.RightKey)
+	}
+	return left, right, true
+}
+
+// columnRefs reads the columns of set.
+func columnRefs(set []bool) []optimizer.Expr {
 	var out []optimizer.Expr
-	for i := range min(len(live), leftW) {
-		if live[i] {
+	for i, read := range set {
+		if read {
 			out = append(out, &optimizer.ColumnRef{Index: i})
 		}
 	}
-	if len(p.HashKeys) > 0 {
-		for _, k := range p.HashKeys {
-			out = append(out, k.Left)
-		}
-	} else {
-		out = append(out, p.LeftKey)
+	return out
+}
+
+// nliReadSets splits what the parent of a NestedLoopIndexJoin reads of its rows over
+// the outer side and the probe. nil is every column. The probe's keys read the
+// outer row.
+func nliReadSets(p *optimizer.NestedLoopIndexJoin, need []bool) (outer, inner []bool) {
+	outerW, innerW := deformSideWidth(p.Outer), deformNLIInnerWidth(p.Inner)
+	if need == nil || outerW <= 0 || innerW <= 0 {
+		return nil, nil
 	}
-	return out, true
+	switch p.Type {
+	case optimizer.JoinTypeInner, optimizer.JoinTypeLeft:
+		if len(p.Output()) != outerW+innerW {
+			return nil, nil
+		}
+	case optimizer.JoinTypeSemi, optimizer.JoinTypeAnti:
+		if len(p.Output()) != outerW || len(p.InnerMarks()) > 0 {
+			return nil, nil
+		}
+	default:
+		return nil, nil
+	}
+	pred, keys := exprReadSet([]optimizer.Expr{p.Predicate}), lateralOuterReadSet(p.Inner)
+	all := readSetFit(readSetUnion(need, pred), outerW+innerW)
+	if all == nil {
+		return nil, nil
+	}
+	return readSetFit(readSetUnion(readSetSlice(all, 0, outerW), keys), outerW), readSetSlice(all, outerW, outerW+innerW)
 }
 
 // deformLateralOuterRefs is the left-side bound a LATERAL join's inner reads
