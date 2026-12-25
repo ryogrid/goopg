@@ -1933,6 +1933,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		flatUnion := !slices.ContainsFunc(segments, func(seg setOpSegment) bool {
 			return seg.cutAt == nil || seg.opType != parser.SetOpUnion || !seg.opAll
 		})
+		if st := planStateOf(cat); st != nil {
+			st.prune.queries = true
+		}
 		savedSetOps := make([]*parser.SetOpClause, len(segments)+1)
 		savedSetOps[0] = s.SetOp
 		s.SetOp = nil
@@ -5993,7 +5996,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		vrv.Columns = cols
 		restoreOwner := setViewOwner(cat, tbl)
 		if st := planStateOf(cat); st != nil {
-			st.prune.views = true
+			st.prune.queries = true
 		}
 		node, vb, err := planSubqueryRangeVar(vrv, ViewCatalog(cat, tbl), sourceIdx, nil, ps, scope)
 		restoreOwner()

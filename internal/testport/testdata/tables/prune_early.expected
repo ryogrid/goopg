@@ -169,3 +169,35 @@ SELECT * FROM pe WHERE id = 5 OR nosuch = 1;
 ERROR:  column "nosuch" does not exist
 LINE 1: SELECT * FROM pe WHERE id = 5 OR nosuch = 1;
                                          ^
+-- the first planning ends in the first branch of a set operation, which has a join
+SELECT pe.id, w FROM pe JOIN pf ON pe.id = pf.id WHERE pe.id = 5 UNION ALL SELECT id, v FROM pe WHERE id = 107 ORDER BY 1;
+ id  | w 
+-----+---
+   5 | 5
+ 107 | 7
+(2 rows)
+
+SELECT pe.id FROM pe JOIN pf ON pe.id = pf.id WHERE pe.id = 5 AND pf.w > 0 UNION SELECT id FROM pf WHERE id IN (7, 207) ORDER BY 1 DESC LIMIT 2;
+ id  
+-----
+ 207
+   7
+(2 rows)
+
+SELECT pe.id FROM pe JOIN pf ON pe.id = pf.id WHERE pe.id = 5 EXCEPT SELECT 5;
+ id 
+----
+(0 rows)
+
+EXPLAIN (COSTS OFF) SELECT pe.id, w FROM pe JOIN pf ON pe.id = pf.id WHERE pe.id = 5 UNION ALL SELECT 1, 2;
+           QUERY PLAN           
+--------------------------------
+ Append
+   ->  Nested Loop
+         ->  Seq Scan on pe1 pe
+               Filter: (id = 5)
+         ->  Seq Scan on pf1 pf
+               Filter: (id = 5)
+   ->  Result
+(7 rows)
+
