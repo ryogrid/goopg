@@ -3074,6 +3074,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		if len(p.Keys) > 0 {
 			queued := reg.queued()
 			full, _ := sortKeyParts(p.Child, p.Keys, reg, qualify)
+			reg.nameSortMembers(p, p.Keys, full, nil, qualify)
 			reg.passOn(queued, p.Child)
 			*rows = append(*rows, Row{NewStringDatum(indent + "Sort Key: " + strings.Join(full, ", "))})
 		}
@@ -3257,6 +3258,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		if len(p.Keys) > 0 {
 			queued := reg.queued()
 			full, bare := sortKeyParts(p.Child, p.Keys, reg, qualify)
+			reg.nameSortMembers(p, p.Keys, full, bare, qualify)
 			reg.passOn(queued, p.Child)
 			*rows = append(*rows, Row{NewStringDatum(indent + "Sort Key: " + strings.Join(full, ", "))})
 			*rows = append(*rows, Row{NewStringDatum(indent + "Presorted Key: " + strings.Join(bare[:p.PresortedCount], ", "))})

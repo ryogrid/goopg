@@ -1,3 +1,6 @@
+create schema unread; set search_path to unread;
+CREATE SCHEMA
+SET
 create table a (id int primary key, v int, w text); create table b (id int primary key, v int, w text);
 CREATE TABLE
 CREATE TABLE
@@ -13,7 +16,7 @@ explain (verbose, costs off) select c from (select count(id) c, sum(v) s from a)
    Output: x.c
    ->  Aggregate
          Output: count(a.id), NULL::bigint
-         ->  Seq Scan on public.a
+         ->  Seq Scan on unread.a
                Output: a.id, a.v, a.w
 (6 rows)
 
@@ -24,7 +27,7 @@ explain (verbose, costs off) select c from (select count(id) c, sum(v) + 1 s fro
    Output: x.c
    ->  Aggregate
          Output: count(a.id), NULL::bigint
-         ->  Seq Scan on public.a
+         ->  Seq Scan on unread.a
                Output: a.id, a.v, a.w
 (6 rows)
 
@@ -36,7 +39,7 @@ explain (verbose, costs off) select c from (select count(id) c, sum(v) s from a 
    ->  Aggregate
          Output: count(a.id), NULL::bigint
          Filter: (sum(a.v) > 1)
-         ->  Seq Scan on public.a
+         ->  Seq Scan on unread.a
                Output: a.id, a.v, a.w
 (7 rows)
 
@@ -57,7 +60,7 @@ explain (verbose, costs off) select v from (select v, count(id) c, sum(v) s from
          ->  HashAggregate
                Output: a.v, NULL::bigint, sum(a.v)
                Group Key: a.v
-               ->  Seq Scan on public.a
+               ->  Seq Scan on unread.a
                      Output: a.id, a.v, a.w
 (10 rows)
 
@@ -82,7 +85,7 @@ explain (verbose, costs off) select v from (select distinct v, count(id) c from 
                ->  HashAggregate
                      Output: a.v, count(a.id)
                      Group Key: a.v
-                     ->  Seq Scan on public.a
+                     ->  Seq Scan on unread.a
                            Output: a.id, a.v, a.w
 (12 rows)
 
@@ -92,7 +95,7 @@ explain (verbose, costs off) select x.v from (select v, count(id) c, max(w) m fr
  Hash Join
    Output: x.v
    Hash Cond: (b.id = x.c)
-   ->  Seq Scan on public.b
+   ->  Seq Scan on unread.b
          Output: b.id, b.v, b.w
    ->  Hash
          Output: x.v, x.c
@@ -101,7 +104,7 @@ explain (verbose, costs off) select x.v from (select v, count(id) c, max(w) m fr
                ->  HashAggregate
                      Output: a.v, count(a.id), NULL::text
                      Group Key: a.v
-                     ->  Seq Scan on public.a
+                     ->  Seq Scan on unread.a
                            Output: a.id, a.v, a.w
 (14 rows)
 
@@ -114,7 +117,7 @@ explain (verbose, costs off) select p from (select v, count(id) c, max(w) m from
          Output: a.v, NULL::bigint, NULL::text
          Group Key: a.v
          Filter: (count(a.id) > 5)
-         ->  Seq Scan on public.a
+         ->  Seq Scan on unread.a
                Output: a.id, a.v, a.w
 (8 rows)
 
@@ -126,7 +129,7 @@ explain (verbose, costs off) select x from (select v, count(id) c, max(w) m from
    ->  HashAggregate
          Output: a.v, count(a.id), max(a.w)
          Group Key: a.v
-         ->  Seq Scan on public.a
+         ->  Seq Scan on unread.a
                Output: a.id, a.v, a.w
 (7 rows)
 
@@ -141,7 +144,7 @@ explain (verbose, costs off) select s.g from (select v g, count(*) n, min(id) fr
    Output: s.g
    Inner Unique: true
    Hash Cond: (b.id = s.g)
-   ->  Seq Scan on public.b
+   ->  Seq Scan on unread.b
          Output: b.id, b.v, b.w
    ->  Hash
          Output: s.g
@@ -150,7 +153,7 @@ explain (verbose, costs off) select s.g from (select v g, count(*) n, min(id) fr
                ->  HashAggregate
                      Output: a.v, NULL::bigint, NULL::integer
                      Group Key: a.v
-                     ->  Seq Scan on public.a
+                     ->  Seq Scan on unread.a
                            Output: a.id, a.v, a.w
 (15 rows)
 
@@ -159,7 +162,7 @@ explain (verbose, costs off) select 1 from a, lateral (select max(b.id), count(*
 ---------------------------------------------------------
  Nested Loop
    Output: 1
-   ->  Seq Scan on public.a
+   ->  Seq Scan on unread.a
          Output: a.id, a.v, a.w
    ->  Memoize
          Cache Key: a.v
@@ -168,7 +171,7 @@ explain (verbose, costs off) select 1 from a, lateral (select max(b.id), count(*
                ->  Aggregate
                      Output: NULL::integer, NULL::bigint
                      Filter: (count(*) > 1)
-                     ->  Seq Scan on public.b
+                     ->  Seq Scan on unread.b
                            Output: b.id, b.v, b.w
                            Filter: (b.v = a.v)
 (14 rows)
@@ -183,7 +186,7 @@ explain (verbose, costs off) select v, n from vv;
    ->  HashAggregate
          Output: a.v, count(*), NULL::text
          Group Key: a.v
-         ->  Seq Scan on public.a
+         ->  Seq Scan on unread.a
                Output: a.id, a.v, a.w
 (7 rows)
 
@@ -203,7 +206,7 @@ explain (verbose, costs off) select v from (select v, count(id) c, sum(id) from 
          Output: a.v, NULL::bigint, NULL::bigint
          Hash Key: a.v
          Group Key: ()
-         ->  Seq Scan on public.a
+         ->  Seq Scan on unread.a
                Output: a.id, a.v, a.w
 (8 rows)
 
@@ -220,7 +223,7 @@ explain (verbose, costs off) select v from (select distinct on (v) v, id, count(
                ->  HashAggregate
                      Output: a.v, a.id, NULL::bigint, count(*)
                      Group Key: a.id
-                     ->  Seq Scan on public.a
+                     ->  Seq Scan on unread.a
                            Output: a.id, a.v, a.w
 (12 rows)
 

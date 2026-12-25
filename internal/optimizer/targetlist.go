@@ -103,6 +103,7 @@ func PlanTargets(root Node) map[Node][]OutputEntry {
 			w.unused = nil
 		}
 	})
+	w.sortMembers(root)
 	for _, x := range w.physicalOf {
 		// build_physical_tlist also takes the entries that only sort or group.
 		if below, own := w.lists[PrintedNode(x.Child)], w.lists[x]; x.resjunk && own != nil && len(below) > len(own) {
@@ -1352,28 +1353,34 @@ func (e OutputEntry) attr() RelOutput {
 // sortKeys adds the keys to the list of a node that sorts the rows of child.
 func (w *targetWalker) sortKeys(list []OutputEntry, keys []SortKey, child Node) []OutputEntry {
 	for i := range keys {
-		over := child
-		if keys[i].Input == nil {
-			over = UnplacedInput(child)
-		}
-		e, ok := exprEntry(keys[i].Source(), over, projector(child))
+		e, ok := w.keyEntry(keys[i], child)
 		if !ok {
 			w.level.unknown = true
-		}
-		if c, isCollate := e.Expr.(*CollateExpr); isCollate {
-			// A collation is part of the sort operation. Another one than that
-			// of the operand also needs a RelabelType, which is not the column.
-			// A name has collation "C".
-			t, known := ExprResultType(c.Operand)
-			if !known || t.Name == "name" && c.CollationName == "C" {
-				if e, ok = exprEntry(c.Operand, over, projector(child)); !ok {
-					w.level.unknown = true
-				}
-			}
 		}
 		list = addEntries(list, e)
 	}
 	return list
+}
+
+// keyEntry is the column of child's list by which it is sorted.
+func (w *targetWalker) keyEntry(key SortKey, child Node) (OutputEntry, bool) {
+	over := child
+	if key.Input == nil {
+		over = UnplacedInput(child)
+	}
+	e, ok := exprEntry(key.Source(), over, projector(child))
+	if c, isCollate := e.Expr.(*CollateExpr); isCollate {
+		// A collation is part of the sort operation. Another one than that
+		// of the operand also needs a RelabelType, which is not the column.
+		// A name has collation "C".
+		t, known := ExprResultType(c.Operand)
+		if !known || t.Name == "name" && c.CollationName == "C" {
+			var operand bool
+			e, operand = exprEntry(c.Operand, over, projector(child))
+			ok = ok && operand
+		}
+	}
+	return e, ok
 }
 
 // addedLate notes columns that are in the target list of a relation after all others.

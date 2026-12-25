@@ -722,3 +722,21 @@ func (reg *subPlanReg) nameComputed(e optimizer.Expr, left, right optimizer.Node
 		}
 	}
 }
+
+// nameSortMembers replaces the texts of the keys of n for which PostgreSQL names
+// another member of the equivalence class.
+func (reg *subPlanReg) nameSortMembers(n optimizer.Node, keys []optimizer.SortKey, full, bare []string, qualify bool) {
+	if reg.names() == nil || reg.root == nil {
+		return
+	}
+	reg.findTargets()
+	for i, e := range reg.targets[optimizer.SortMembers{Node: n}] {
+		if e == (optimizer.OutputEntry{}) {
+			continue
+		}
+		text := reg.entryText(e, n, qualify)
+		if full[i] = text + sortOrderSuffix(keys[i]); bare != nil {
+			bare[i] = text
+		}
+	}
+}
