@@ -166,12 +166,11 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-12 `bench/sharding`: forms of Q18 and Q12 that leave more to the shards, times against one server and against PostgreSQL as coordinator
 - [x] S-16 (done) goopg builds for macOS and Linux on arm64 (`GOOS=darwin|linux GOARCH=arm64 go build ./cmd/goopg`); it has not run there yet
 - [ ] S-17 (first) What compiles for macOS and arm64 but behaves otherwise; the round trips of Q18 and Q12 with the delay of a network
-- [ ] S-13 (first, user 2026-12-25) Loading through goopg into goopg shards: 13.1 s for 60000 rows, PostgreSQL 2.9 s; the shard parses the
-  prepared INSERT of a batch again at each Execute; the whole setup of the demo 450 s against 91 s
-- [ ] S-14 (first) goopg as a shard for Q18 and Q12: the grouped view 0.69 s against 0.42 s with PostgreSQL shards, the join of Q12 0.35 s
-  against 0.27 s
+- [x] S-13 (done) Loading through goopg into goopg shards takes as long as into PostgreSQL shards (was 450 s against 91 s for the whole setup of the demo)
+- [ ] S-14 (first) goopg as a shard for Q18 and Q12: Q12 is as fast as with PostgreSQL shards; the grouped view 0.37 s against 0.28 s, and with
+  `work_mem` 512MB, the default of goopg, a shard chooses a dearer join for Q18
 - [x] S-15 (done) Q18 as written on the coordinator: 5.1 G instead of 12.0 G instructions for 1.2 million fetched rows of scale factor 0.2
-- [ ] S-18 (first) Memory and spilling of Q18 at scale factor 1, on shard and coordinator
+- [x] S-18 (done) Memory and spilling of Q18 at scale factor 1, on shard and coordinator
 - [ ] S-19 COPY FROM and INSERT ... SELECT write one WAL record per row, PostgreSQL one per page (`heap_multi_insert`, XLOG_HEAP2_MULTI_INSERT): 2.5
   of the 12.1 G instructions of a COPY of 400000 rows of lineitem, and the larger part of its WAL
 - [ ] S-11 Custom plans for prepared statements as in `plancache.c` (`choose_custom_plan`, `plan_cache_mode`); goopg has generic
@@ -412,14 +411,11 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P17-65 PostgreSQL derives `x.i + 1 = x.j` as a filter of the scan from such a condition (generate_base_implied_equalities); goopg checks it at the join: right rows, more work
 - [ ] P17-62 rare forms of char(n) in arrays: `(ARRAY(SELECT c ...))[1]` is not a char(n) for functions of text, and char(6)[] = char(9)[] compares the padding; EXPLAIN VERBOSE prints pg_temp_28.t for pg_temp.t
 - [ ] P17-44 COPY FROM into a partitioned table stops at the first bad row; PostgreSQL finds the partitions of a batch of rows before it stores them and may report the error of a later row (no wrong data)
-- [x] P17-61 (done; found by random statements like Q18 over shards) `integer = ANY (numeric array)` found no rows and `<> ALL` all of them (1 is not the text 1.0); `x = ANY (ARRAY(SELECT c ...))` with a char(n) column compared with the padding; string_agg kept the padding of char(n)
-- [x] P17-64 (done; found by random changes over shards, but local tables have it too) an IN or EXISTS that compares one column of the subquery with two outside (`x.i + 1 IN (SELECT a FROM k WHERE a = x.j)`, `(t.i, u.i) IN (SELECT a, a FROM k)`) lost one of the comparisons below a nested loop with a parameterized scan, and gave rows too many
-- [ ] P17-65 PostgreSQL derives `x.i + 1 = x.j` as a filter of the scan from such a condition (generate_base_implied_equalities); goopg checks it at the join: right rows, more work
 - [x] P17-68 (done) Below a nested loop, a member of an Append without an index compared a date with a timestamptz, or a real with a float8, without the cast of the comparison: rows were missing
 - [x] P17-75 (done) `WITH r AS MATERIALIZED` in a view or an inlined function and `WITH r` in the query around it shared their rows if both stood at the same offset of their texts; two references to a view with a volatile WITH query did, too
 - [x] P17-69 (done) `x.c IN (SELECT …)` in the condition of an outer join, or in NOT EXISTS, tested a column of the other side that had the same name
+- [ ] P17-83 (random seed 21172) `createPlan: PathMergeJoin result pathkey ... nulls first` for a LEFT JOIN with `DISTINCT ON` over foreign tables, ordered by a descending column; `enable_mergejoin = off` avoids it
 - [x] P17-82 (done) The hashed form of an EXISTS in an ON clause looked its names up among relations that are joined later
-- [ ] P17-62 rare forms of char(n) in arrays: `(ARRAY(SELECT c ...))[1]` is not a char(n) for functions of text, and char(6)[] = char(9)[] compares the padding; EXPLAIN VERBOSE prints pg_temp_28.t for pg_temp.t
 - [x] P17-45 (done) Window functions over columns of one name of two tables (`sum(t1.k) OVER w, sum(t2.k) OVER w`) returned the first one twice; `PARTITION BY t1.s` and `t2.s` were one window
 - [x] P17-46 (done) With `enable_partitionwise_aggregate`, HAVING was not applied to a grouping that ends above a Gather
 - [x] P17-47 (done) `inet` and `cidr` values are compared as texts (ORDER BY, `<`, BETWEEN, min, max, index ranges), and enum values from arrays are sorted by label
