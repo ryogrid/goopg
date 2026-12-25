@@ -553,7 +553,100 @@ func exprEntry(e Expr, over, home Node) (OutputEntry, bool) {
 			}
 		}
 	}
+	if h, ok := holderEntry(e, over); ok {
+		return h, true
+	}
 	return OutputEntry{Expr: e, Over: sameRow(over), Home: home}, true
+}
+
+// holderEntry is a PlaceHolder over the rows of over that the scan below the outer
+// join computes, where that is all of the subquery.
+func holderEntry(e Expr, over Node) (OutputEntry, bool) {
+	c, ok := e.(*CaseExpr)
+	if !ok || !c.PlaceHolder || over == nil {
+		return OutputEntry{}, false
+	}
+	marker := -1
+	walkExprTree(c.Whens[0].When, func(x Expr) {
+		if r, ok := x.(*ColumnRef); ok {
+			marker = r.Index
+		}
+	})
+	if marker < 0 {
+		return OutputEntry{}, false
+	}
+	// The input of the lowest outer join that can remove the marker.
+	var home Node
+	for n, i := over, marker; ; {
+		var typ JoinType
+		switch x := n.(type) {
+		case *Project:
+			if r, ok := x.Targets[i].(*ColumnRef); ok {
+				n, i = x.Child, r.Index
+				continue
+			}
+		case *Filter:
+			n = x.Child
+			continue
+		case *Sort:
+			n = x.Child
+			continue
+		case *IncrementalSort:
+			n = x.Child
+			continue
+		case *Materialize:
+			n = x.Child
+			continue
+		case *Memoize:
+			n = x.Child
+			continue
+		case *Join:
+			typ = x.Type
+		case *NestedLoopIndexJoin:
+			typ = x.Type
+		}
+		side, at := Node(nil), 0
+		switch n.(type) {
+		case *Join, *NestedLoopIndexJoin:
+			side, at = joinColumn(n, i)
+		}
+		if side == nil {
+			break
+		}
+		kids, _ := planChildNodes(n)
+		if typ == JoinTypeFull || typ == JoinTypeLeft && side != kids[0] || typ == JoinTypeRight && side == kids[0] {
+			home = side
+		}
+		n, i = side, at
+	}
+	if home == nil {
+		return OutputEntry{}, false
+	}
+	for home = PrintedNode(home); ; home = PrintedNode(home) {
+		switch x := home.(type) {
+		case *Sort:
+			home = x.Child
+			continue
+		case *IncrementalSort:
+			home = x.Child
+			continue
+		case *Materialize:
+			home = x.Child
+			continue
+		case *Memoize:
+			home = x.Child
+			continue
+		}
+		break
+	}
+	own := true
+	walkExprTree(c.Whens[0].Then, func(x Expr) {
+		if r, ok := x.(*ColumnRef); ok {
+			column, found := EntryOf(over, r.Index)
+			own = own && found && returns(home, column)
+		}
+	})
+	return OutputEntry{Expr: c.Whens[0].Then, Over: sameRow(over), Home: home, Nullable: true}, own
 }
 
 // sameRow is the node below n that makes the row n passes on, so that one
@@ -896,7 +989,7 @@ func NestLoopConstant(n Node, i int) bool {
 
 func sameEntry(a, b OutputEntry) bool {
 	a.Nullable, b.Nullable = false, false
-	return a == b || a.Expr != nil && b.Expr != nil && a.Over == b.Over && a.Home == b.Home && exprEqual(a.Expr, b.Expr)
+	return a == b || a.Expr != nil && b.Expr != nil && (a.Over == b.Over || !readsRow(a.Expr)) && a.Home == b.Home && exprEqual(a.Expr, b.Expr)
 }
 
 func hasEntry(list []OutputEntry, e OutputEntry) bool {
@@ -914,15 +1007,26 @@ func addEntries(list []OutputEntry, more ...OutputEntry) []OutputEntry {
 
 // reads adds what e reads from a row of over.
 func (w *targetWalker) reads(list []OutputEntry, e Expr, over Node) []OutputEntry {
-	return w.readsFrom(list, e, func(i int) OutputEntry { return w.source(over, i) })
+	return w.readsFrom(list, e, over, func(i int) OutputEntry { return w.source(over, i) })
 }
 
-func (w *targetWalker) readsFrom(list []OutputEntry, e Expr, column func(int) OutputEntry) []OutputEntry {
+// readsFrom adds what e reads: column gives the columns of over, or of the two sides
+// of the join over.
+func (w *targetWalker) readsFrom(list []OutputEntry, e Expr, over Node, column func(int) OutputEntry) []OutputEntry {
 	if e == nil {
 		return list
 	}
 	var row map[Expr]bool // read as a part of a whole row
 	walkExprTreeDeep(e, 0, func(x Expr, depth int) {
+		if c, ok := x.(*CaseExpr); ok && c.PlaceHolder && depth == 0 {
+			if h, ok := holderEntry(c, over); ok {
+				list = addEntries(list, h)
+				if row == nil {
+					row = map[Expr]bool{}
+				}
+				walkExprTree(c, func(part Expr) { row[part] = true })
+			}
+		}
 		if r, ok := x.(*RowExpr); ok && depth == 0 {
 			if c, ok := wholeRow(r, column); ok {
 				list = addEntries(list, c)
@@ -1297,6 +1401,9 @@ func (w *targetWalker) ordered(list []OutputEntry, joined *ForeignScan, keep fun
 		attr := at
 		at = func(e OutputEntry) int {
 			rel := slices.IndexFunc(joined.Rels, func(r *ForeignScan) bool { return owns(r, e) })
+			if rel < 0 {
+				rel = len(joined.Rels) // computed from the join
+			}
 			return rel*(len(w.level.attrs)+1) + attr(e)
 		}
 	}
@@ -1710,7 +1817,7 @@ func (w *targetWalker) join(n, left, right Node, need, extra []OutputEntry, targ
 	}
 	below := addEntries(w.inputsOf(need, n), extra...)
 	for _, q := range joinQuals(n) {
-		below = w.readsFrom(below, q, w.pair(left, right))
+		below = w.readsFrom(below, q, n, w.pair(left, right))
 	}
 	below = w.parameters(below, left, right)
 	leftFlags, rightFlags := 0, 0
@@ -1904,29 +2011,29 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 		reads []OutputEntry
 	}
 	var clauses []clause
-	add := func(e Expr, column func(int) OutputEntry) {
+	add := func(e Expr, over Node, column func(int) OutputEntry) {
 		pos := 0
 		walkExprTree(e, func(x Expr) {
 			if c, ok := x.(*ColumnRef); ok && c.pos > 0 && (pos == 0 || c.pos < pos) {
 				pos = c.pos
 			}
 		})
-		clauses = append(clauses, clause{pos, w.readsFrom(nil, e, column)})
+		clauses = append(clauses, clause{pos, w.readsFrom(nil, e, over, column)})
 	}
 	forEachPlanNode(top, func(n Node) bool {
 		switch x := n.(type) {
 		case *Join:
 			for _, q := range joinQuals(x) {
-				add(q, w.pair(x.Left, x.Right))
+				add(q, n, w.pair(x.Left, x.Right))
 			}
 		case *NestedLoopIndexJoin:
 			for _, q := range joinQuals(x) {
-				add(q, w.pair(x.Outer, x.Inner))
+				add(q, n, w.pair(x.Outer, x.Inner))
 			}
 			clauses = append(clauses, clause{reads: w.parameters(nil, x.Outer, x.Inner)})
 		case *Filter:
 			for _, q := range splitConjuncts(x.Predicate, nil) {
-				add(q, func(i int) OutputEntry { return w.source(x.Child, i) })
+				add(q, x.Child, func(i int) OutputEntry { return w.source(x.Child, i) })
 			}
 		}
 		return !isTargetLeaf(n)
