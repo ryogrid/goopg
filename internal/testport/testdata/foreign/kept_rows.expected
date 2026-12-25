@@ -1,0 +1,433 @@
+-- A foreign scan returns each row in the memory of the one before if the plan
+-- above allows it. Whoever keeps rows has to keep the right ones.
+SET client_min_messages = warning;
+SET
+CREATE EXTENSION postgres_fdw;
+CREATE EXTENSION
+DO $$ BEGIN
+  FOR i IN 1..3 LOOP
+    EXECUTE format('CREATE SERVER s%s FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', port %L, dbname %L, async_capable ''true'', fetch_size ''7'')', i, current_setting('port'), current_database());
+    EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER s%s OPTIONS (user %L, password_required ''false'')', i, current_user);
+  END LOOP;
+END $$;
+DO
+CREATE SCHEMA r;
+CREATE SCHEMA
+create table r.a0(k numeric, v text, ts timestamp, c char(3), extra int); create table r.a1(like r.a0); create table r.a2(like r.a0);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table r.b0(k numeric, q numeric, w varchar(9), extra int); create table r.b1(like r.b0); create table r.b2(like r.b0);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table a(k numeric, v text, ts timestamp, c char(3), extra int) partition by hash(k); create table b(k numeric, q numeric, w varchar(9), extra int) partition by hash(k);
+CREATE TABLE
+CREATE TABLE
+DO $$ BEGIN
+  FOR i IN 0..2 LOOP
+    EXECUTE format('CREATE FOREIGN TABLE a%s PARTITION OF a FOR VALUES WITH (modulus 3, remainder %s) SERVER s%s OPTIONS (schema_name ''r'')', i, i, i+1);
+    EXECUTE format('CREATE FOREIGN TABLE b%s PARTITION OF b FOR VALUES WITH (modulus 3, remainder %s) SERVER s%s OPTIONS (schema_name ''r'')', i, i, i+1);
+  END LOOP;
+END $$;
+DO
+insert into a select g, 'v'||g, timestamp '2020-01-01' + g * interval '1 hour', chr(97+g%5), g from generate_series(1,60) g; insert into a values (null,null,null,null,-1);
+INSERT 0 60
+INSERT 0 1
+insert into b select g%60, g*1.5, 'w'||g, g from generate_series(1,200) g;
+INSERT 0 200
+insert into a select 1000+n, repeat(chr(96+n), s), null, 'z', 1000+n from (values (1,1019),(2,1020),(3,4091),(4,8190),(5,65530),(6,65536),(7,200000),(8,3),(9,1100000),(10,0),(11,1),(12,300000)) v(n,s);
+INSERT 0 12
+create table l(id int, k numeric, t text); insert into l select g, g%7+1, 'l'||g from generate_series(1,70) g; analyze l; analyze a; analyze b; analyze a0; analyze b0;
+CREATE TABLE
+INSERT 0 70
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+\set long 'select count(*), sum(length(v)), md5(string_agg(extra||md5(coalesce(v,\'-\')), \',\' order by extra)) from a'
+:long;
+ count |   sum   |               md5                
+-------+---------+----------------------------------
+    73 | 1745561 | 6a59c2dc5cd39b564b7bba17f17437ca
+(1 row)
+
+alter server s1 options (set fetch_size '1'); alter server s2 options (set fetch_size '1000'); :long;
+ALTER SERVER
+ALTER SERVER
+ count |   sum   |               md5                
+-------+---------+----------------------------------
+    73 | 1745561 | 6a59c2dc5cd39b564b7bba17f17437ca
+(1 row)
+
+begin; declare lc scroll cursor for select extra, length(v), md5(v) from a where extra > 1000 order by extra; fetch all from lc; fetch backward 4 from lc; fetch absolute 9 from lc; commit;
+BEGIN
+DECLARE CURSOR
+ extra | length  |               md5                
+-------+---------+----------------------------------
+  1001 |    1019 | a0ada83d3a8940f751ff096907efd527
+  1002 |    1020 | dc352a24b1661f2d42d3edd54531f781
+  1003 |    4091 | 0f468db4215105e2723cff786fe52f0d
+  1004 |    8190 | 679b6f6ea058a6db5d217e94b71672bf
+  1005 |   65530 | e5eebda4193eaf7cab1bd43006dfaff1
+  1006 |   65536 | 77e3a730e3c75274c9ce310d7e39f938
+  1007 |  200000 | 77ce87e7c4bb2c67f1e24c4dc283165f
+  1008 |       3 | a3aca2964e72000eea4c56cb341002a4
+  1009 | 1100000 | faf2b77997ca7de882591c55a92bf4b8
+  1010 |       0 | d41d8cd98f00b204e9800998ecf8427e
+  1011 |       1 | 8ce4b16b22b58894aa86c421e8759df3
+  1012 |  300000 | b06058d13e82e58a98babd975316396b
+(12 rows)
+
+ extra | length  |               md5                
+-------+---------+----------------------------------
+  1012 |  300000 | b06058d13e82e58a98babd975316396b
+  1011 |       1 | 8ce4b16b22b58894aa86c421e8759df3
+  1010 |       0 | d41d8cd98f00b204e9800998ecf8427e
+  1009 | 1100000 | faf2b77997ca7de882591c55a92bf4b8
+(4 rows)
+
+ extra | length  |               md5                
+-------+---------+----------------------------------
+  1009 | 1100000 | faf2b77997ca7de882591c55a92bf4b8
+(1 row)
+
+COMMIT
+begin; declare nc cursor for select v, extra from a0 where extra between 1 and 30 order by extra; fetch 2 from nc; select count(*) from b0; fetch 3 from nc; commit;
+BEGIN
+DECLARE CURSOR
+ v  | extra 
+----+-------
+ v2 |     2
+ v8 |     8
+(2 rows)
+
+ count 
+-------
+    35
+(1 row)
+
+  v  | extra 
+-----+-------
+ v24 |    24
+(1 row)
+
+COMMIT
+-- parameterized rescans, memoize, material
+set enable_hashjoin = off; set enable_mergejoin = off;
+SET
+SET
+\set lat 'select l.id, l.t, x.* from l, lateral (select k, v, extra from a where a.k = l.k and a.extra < 100 offset 0) x where l.id < 12 order by l.id, x.extra'
+\set lat2 'select count(*), md5(string_agg(l.id||x::text, \',\' order by l.id, x.extra)) from l, lateral (select a.k, a.v, a.extra, b.q, b.extra bx from a join b on a.k = b.k where a.k = l.k order by b.extra limit 2) x'
+\set lat3 'select count(*), md5(string_agg(l.id||a.v||coalesce(b.w,\'-\'), \',\' order by l.id, a.extra, b.extra)) from l join a on a.k = l.k left join b on b.k = a.k and b.extra > l.id where a.extra < 100'
+\set lat4 'select l.id, (select v from a where a.k = l.k and a.extra < 100), (select array_agg(w order by extra) from b where b.k = l.k), exists (select 1 from b where b.k = l.k and b.extra > 100+l.id*2) from l where id <= 16 order by id'
+\set all ':lat; :lat2; :lat3; :lat4;'
+:all
+ id |  t  | k | v  | extra 
+----+-----+---+----+-------
+  1 | l1  | 2 | v2 |     2
+  2 | l2  | 3 | v3 |     3
+  3 | l3  | 4 | v4 |     4
+  4 | l4  | 5 | v5 |     5
+  5 | l5  | 6 | v6 |     6
+  6 | l6  | 7 | v7 |     7
+  7 | l7  | 1 | v1 |     1
+  8 | l8  | 2 | v2 |     2
+  9 | l9  | 3 | v3 |     3
+ 10 | l10 | 4 | v4 |     4
+ 11 | l11 | 5 | v5 |     5
+(11 rows)
+
+ count |               md5                
+-------+----------------------------------
+   140 | 696d564fd7d4ef1a823d48434dfba54d
+(1 row)
+
+ count |               md5                
+-------+----------------------------------
+   208 | 6b099bff02433a265e5b8e71fdd8564f
+(1 row)
+
+ id | v  |     array_agg      | exists 
+----+----+--------------------+--------
+  1 | v2 | {w2,w62,w122,w182} | t
+  2 | v3 | {w3,w63,w123,w183} | t
+  3 | v4 | {w4,w64,w124,w184} | t
+  4 | v5 | {w5,w65,w125,w185} | t
+  5 | v6 | {w6,w66,w126,w186} | t
+  6 | v7 | {w7,w67,w127,w187} | t
+  7 | v1 | {w1,w61,w121,w181} | t
+  8 | v2 | {w2,w62,w122,w182} | t
+  9 | v3 | {w3,w63,w123,w183} | t
+ 10 | v4 | {w4,w64,w124,w184} | t
+ 11 | v5 | {w5,w65,w125,w185} | t
+ 12 | v6 | {w6,w66,w126,w186} | t
+ 13 | v7 | {w7,w67,w127,w187} | t
+ 14 | v1 | {w1,w61,w121,w181} | t
+ 15 | v2 | {w2,w62,w122,w182} | t
+ 16 | v3 | {w3,w63,w123,w183} | t
+(16 rows)
+
+set enable_memoize = off; :all
+SET
+ id |  t  | k | v  | extra 
+----+-----+---+----+-------
+  1 | l1  | 2 | v2 |     2
+  2 | l2  | 3 | v3 |     3
+  3 | l3  | 4 | v4 |     4
+  4 | l4  | 5 | v5 |     5
+  5 | l5  | 6 | v6 |     6
+  6 | l6  | 7 | v7 |     7
+  7 | l7  | 1 | v1 |     1
+  8 | l8  | 2 | v2 |     2
+  9 | l9  | 3 | v3 |     3
+ 10 | l10 | 4 | v4 |     4
+ 11 | l11 | 5 | v5 |     5
+(11 rows)
+
+ count |               md5                
+-------+----------------------------------
+   140 | 696d564fd7d4ef1a823d48434dfba54d
+(1 row)
+
+ count |               md5                
+-------+----------------------------------
+   208 | 6b099bff02433a265e5b8e71fdd8564f
+(1 row)
+
+ id | v  |     array_agg      | exists 
+----+----+--------------------+--------
+  1 | v2 | {w2,w62,w122,w182} | t
+  2 | v3 | {w3,w63,w123,w183} | t
+  3 | v4 | {w4,w64,w124,w184} | t
+  4 | v5 | {w5,w65,w125,w185} | t
+  5 | v6 | {w6,w66,w126,w186} | t
+  6 | v7 | {w7,w67,w127,w187} | t
+  7 | v1 | {w1,w61,w121,w181} | t
+  8 | v2 | {w2,w62,w122,w182} | t
+  9 | v3 | {w3,w63,w123,w183} | t
+ 10 | v4 | {w4,w64,w124,w184} | t
+ 11 | v5 | {w5,w65,w125,w185} | t
+ 12 | v6 | {w6,w66,w126,w186} | t
+ 13 | v7 | {w7,w67,w127,w187} | t
+ 14 | v1 | {w1,w61,w121,w181} | t
+ 15 | v2 | {w2,w62,w122,w182} | t
+ 16 | v3 | {w3,w63,w123,w183} | t
+(16 rows)
+
+set enable_material = off; :all
+SET
+ id |  t  | k | v  | extra 
+----+-----+---+----+-------
+  1 | l1  | 2 | v2 |     2
+  2 | l2  | 3 | v3 |     3
+  3 | l3  | 4 | v4 |     4
+  4 | l4  | 5 | v5 |     5
+  5 | l5  | 6 | v6 |     6
+  6 | l6  | 7 | v7 |     7
+  7 | l7  | 1 | v1 |     1
+  8 | l8  | 2 | v2 |     2
+  9 | l9  | 3 | v3 |     3
+ 10 | l10 | 4 | v4 |     4
+ 11 | l11 | 5 | v5 |     5
+(11 rows)
+
+ count |               md5                
+-------+----------------------------------
+   140 | 696d564fd7d4ef1a823d48434dfba54d
+(1 row)
+
+ count |               md5                
+-------+----------------------------------
+   208 | 6b099bff02433a265e5b8e71fdd8564f
+(1 row)
+
+ id | v  |     array_agg      | exists 
+----+----+--------------------+--------
+  1 | v2 | {w2,w62,w122,w182} | t
+  2 | v3 | {w3,w63,w123,w183} | t
+  3 | v4 | {w4,w64,w124,w184} | t
+  4 | v5 | {w5,w65,w125,w185} | t
+  5 | v6 | {w6,w66,w126,w186} | t
+  6 | v7 | {w7,w67,w127,w187} | t
+  7 | v1 | {w1,w61,w121,w181} | t
+  8 | v2 | {w2,w62,w122,w182} | t
+  9 | v3 | {w3,w63,w123,w183} | t
+ 10 | v4 | {w4,w64,w124,w184} | t
+ 11 | v5 | {w5,w65,w125,w185} | t
+ 12 | v6 | {w6,w66,w126,w186} | t
+ 13 | v7 | {w7,w67,w127,w187} | t
+ 14 | v1 | {w1,w61,w121,w181} | t
+ 15 | v2 | {w2,w62,w122,w182} | t
+ 16 | v3 | {w3,w63,w123,w183} | t
+(16 rows)
+
+reset all; :all
+RESET
+ id |  t  | k | v  | extra 
+----+-----+---+----+-------
+  1 | l1  | 2 | v2 |     2
+  2 | l2  | 3 | v3 |     3
+  3 | l3  | 4 | v4 |     4
+  4 | l4  | 5 | v5 |     5
+  5 | l5  | 6 | v6 |     6
+  6 | l6  | 7 | v7 |     7
+  7 | l7  | 1 | v1 |     1
+  8 | l8  | 2 | v2 |     2
+  9 | l9  | 3 | v3 |     3
+ 10 | l10 | 4 | v4 |     4
+ 11 | l11 | 5 | v5 |     5
+(11 rows)
+
+ count |               md5                
+-------+----------------------------------
+   140 | 696d564fd7d4ef1a823d48434dfba54d
+(1 row)
+
+ count |               md5                
+-------+----------------------------------
+   208 | 6b099bff02433a265e5b8e71fdd8564f
+(1 row)
+
+ id | v  |     array_agg      | exists 
+----+----+--------------------+--------
+  1 | v2 | {w2,w62,w122,w182} | t
+  2 | v3 | {w3,w63,w123,w183} | t
+  3 | v4 | {w4,w64,w124,w184} | t
+  4 | v5 | {w5,w65,w125,w185} | t
+  5 | v6 | {w6,w66,w126,w186} | t
+  6 | v7 | {w7,w67,w127,w187} | t
+  7 | v1 | {w1,w61,w121,w181} | t
+  8 | v2 | {w2,w62,w122,w182} | t
+  9 | v3 | {w3,w63,w123,w183} | t
+ 10 | v4 | {w4,w64,w124,w184} | t
+ 11 | v5 | {w5,w65,w125,w185} | t
+ 12 | v6 | {w6,w66,w126,w186} | t
+ 13 | v7 | {w7,w67,w127,w187} | t
+ 14 | v1 | {w1,w61,w121,w181} | t
+ 15 | v2 | {w2,w62,w122,w182} | t
+ 16 | v3 | {w3,w63,w123,w183} | t
+(16 rows)
+
+-- windows and aggregates that keep their input
+select extra, v, first_value(v) over w, last_value(w2) over w, nth_value(v,3) over w from (select a.extra, a.v, b.w w2 from a join b on a.k = b.k where a.extra < 6) x window w as (partition by extra%2 order by extra, w2 rows between 1 preceding and 1 following) order by extra, w2;
+ extra | v  | first_value | last_value | nth_value 
+-------+----+-------------+------------+-----------
+     1 | v1 | v1          | w121       | 
+     1 | v1 | v1          | w181       | v1
+     1 | v1 | v1          | w61        | v1
+     1 | v1 | v1          | w123       | v3
+     2 | v2 | v2          | w182       | 
+     2 | v2 | v2          | w2         | v2
+     2 | v2 | v2          | w62        | v2
+     2 | v2 | v2          | w124       | v4
+     3 | v3 | v1          | w183       | v3
+     3 | v3 | v3          | w3         | v3
+     3 | v3 | v3          | w63        | v3
+     3 | v3 | v3          | w125       | v5
+     4 | v4 | v2          | w184       | v4
+     4 | v4 | v4          | w4         | v4
+     4 | v4 | v4          | w64        | v4
+     4 | v4 | v4          | w64        | 
+     5 | v5 | v3          | w185       | v5
+     5 | v5 | v5          | w5         | v5
+     5 | v5 | v5          | w65        | v5
+     5 | v5 | v5          | w65        | 
+(20 rows)
+
+select extra%3, array_agg(v order by extra desc), array_agg(a order by a.extra) filter (where extra < 7), min(v), max(ts), (array_agg(distinct c))[1:3], percentile_disc(0.5) within group (order by v) from a where extra between 1 and 20 group by 1 order by 1;
+ ?column? |         array_agg          |                                        array_agg                                        | min |         max         |      array_agg      | percentile_disc 
+----------+----------------------------+-----------------------------------------------------------------------------------------+-----+---------------------+---------------------+-----------------
+        0 | {v18,v15,v12,v9,v6,v3}     | {"(3,v3,\"2020-01-01 03:00:00\",\"d  \",3)","(6,v6,\"2020-01-01 06:00:00\",\"b  \",6)"} | v12 | 2020-01-01 18:00:00 | {"a  ","b  ","c  "} | v18
+        1 | {v19,v16,v13,v10,v7,v4,v1} | {"(1,v1,\"2020-01-01 01:00:00\",\"b  \",1)","(4,v4,\"2020-01-01 04:00:00\",\"e  \",4)"} | v1  | 2020-01-01 19:00:00 | {"a  ","b  ","c  "} | v16
+        2 | {v20,v17,v14,v11,v8,v5,v2} | {"(2,v2,\"2020-01-01 02:00:00\",\"c  \",2)","(5,v5,\"2020-01-01 05:00:00\",\"a  \",5)"} | v11 | 2020-01-01 20:00:00 | {"a  ","b  ","c  "} | v2
+(3 rows)
+
+select md5(string_agg(x::text, ',' order by x::text)) from (select distinct v, c from a where extra < 100 union select w, 'q' from b intersect select w, 'q' from b0 except select 'w3', 'q') x;
+               md5                
+----------------------------------
+ 00113589055c2e874eaea6a5178d48a3
+(1 row)
+
+with recursive r as (select k, v, 1 n from a where extra = 1 union all select a.k, r.v||a.v, n+1 from r join a on a.k = r.k+1 where n < 6 and a.extra < 100) select * from r order by n;
+ k |      v       | n 
+---+--------------+---
+ 1 | v1           | 1
+ 2 | v1v2         | 2
+ 3 | v1v2v3       | 3
+ 4 | v1v2v3v4     | 4
+ 5 | v1v2v3v4v5   | 5
+ 6 | v1v2v3v4v5v6 | 6
+(6 rows)
+
+select md5(string_agg(coalesce(a::text,'-')||coalesce(b::text,'-'), ',' order by a.extra, b.extra)) from a0 a full join b1 b on a.extra = b.extra;
+               md5                
+----------------------------------
+ 9f2df452c22940849a94f2902da18c7a
+(1 row)
+
+do $$ declare r record; q text := ''; begin for r in select a.v, b.w from a join b on a.k = b.k where a.extra < 9 order by a.extra, b.extra loop q := q || r.v || r.w; end loop; raise notice '%', md5(q); end $$;
+NOTICE:  7956236e69a909e05014ed7ae04a64ae
+DO
+insert into l select extra, k, v from a where extra between 100 and 2000; select id, length(t) from l where id > 100 order by id;
+INSERT 0 12
+  id  | length  
+------+---------
+ 1001 |    1019
+ 1002 |    1020
+ 1003 |    4091
+ 1004 |    8190
+ 1005 |   65530
+ 1006 |   65536
+ 1007 |  200000
+ 1008 |       3
+ 1009 | 1100000
+ 1010 |       0
+ 1011 |       1
+ 1012 |  300000
+(12 rows)
+
+create table cp as select * from a; select count(*), sum(length(v)), count(distinct v) from cp;
+SELECT 73
+ count |   sum   | count 
+-------+---------+-------
+    73 | 1745561 |    72
+(1 row)
+
+begin; update a0 set v = v||'!' where extra < 20; update a set v = v||l.t from l where a.k = l.k and l.id < 8 and a.extra < 100; :lat; with d as (delete from b using a where a.k = b.k and a.extra < 4 returning b.extra, a.v) select * from d order by extra, v; rollback;
+BEGIN
+UPDATE 3
+UPDATE 7
+ id |  t  | k |   v   | extra 
+----+-----+---+-------+-------
+  1 | l1  | 2 | v2!l1 |     2
+  2 | l2  | 3 | v3l2  |     3
+  3 | l3  | 4 | v4l3  |     4
+  4 | l4  | 5 | v5l4  |     5
+  5 | l5  | 6 | v6l5  |     6
+  6 | l6  | 7 | v7l6  |     7
+  7 | l7  | 1 | v1l7  |     1
+  8 | l8  | 2 | v2!l1 |     2
+  9 | l9  | 3 | v3l2  |     3
+ 10 | l10 | 4 | v4l3  |     4
+ 11 | l11 | 5 | v5l4  |     5
+(11 rows)
+
+ extra |   v   
+-------+-------
+     1 | v1l7
+     2 | v2!l1
+     3 | v3l2
+    61 | v1l7
+    62 | v2!l1
+    63 | v3l2
+   121 | v1l7
+   122 | v2!l1
+   123 | v3l2
+   181 | v1l7
+   182 | v2!l1
+   183 | v3l2
+(12 rows)
+
+ROLLBACK

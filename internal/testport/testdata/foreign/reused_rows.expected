@@ -1,0 +1,588 @@
+-- A foreign scan returns each row in the memory of the one before if the plan
+-- above allows it. Whoever keeps rows has to keep the right ones.
+SET client_min_messages = warning;
+SET
+CREATE EXTENSION postgres_fdw;
+CREATE EXTENSION
+DO $$ BEGIN
+  FOR i IN 1..3 LOOP
+    EXECUTE format('CREATE SERVER s%s FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', port %L, dbname %L, async_capable ''true'', fetch_size ''7'')', i, current_setting('port'), current_database());
+    EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER s%s OPTIONS (user %L, password_required ''false'')', i, current_user);
+  END LOOP;
+END $$;
+DO
+CREATE SCHEMA r;
+CREATE SCHEMA
+create table r.a0(k numeric, v text, ts timestamp, c char(3), extra int); create table r.a1(like r.a0); create table r.a2(like r.a0);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table r.b0(k numeric, q numeric, w varchar(9), extra int); create table r.b1(like r.b0); create table r.b2(like r.b0);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table a(k numeric, v text, ts timestamp, c char(3), extra int) partition by hash(k); create table b(k numeric, q numeric, w varchar(9), extra int) partition by hash(k);
+CREATE TABLE
+CREATE TABLE
+DO $$ BEGIN
+  FOR i IN 0..2 LOOP
+    EXECUTE format('CREATE FOREIGN TABLE a%s PARTITION OF a FOR VALUES WITH (modulus 3, remainder %s) SERVER s%s OPTIONS (schema_name ''r'')', i, i, i+1);
+    EXECUTE format('CREATE FOREIGN TABLE b%s PARTITION OF b FOR VALUES WITH (modulus 3, remainder %s) SERVER s%s OPTIONS (schema_name ''r'')', i, i, i+1);
+  END LOOP;
+END $$;
+DO
+insert into a select g, case when g%3 = 0 then null else 'v'||g end, timestamp '2020-01-01' + g * interval '1 hour', chr(97+g%5), g from generate_series(1,120) g;
+INSERT 0 120
+insert into a values ('NaN','nan','infinity','n',0), (null,'null',null,null,-1), (7.00,'seven',null,'x',1007);
+INSERT 0 3
+insert into b select g%60 + case when g%2=0 then 0.0 else 0.00 end, case when g%7 = 0 then null when g%11 = 0 then 'NaN' else g*1.50 end, 'w'||g, g from generate_series(1,200) g;
+INSERT 0 200
+insert into b values ('NaN',1,'nan',0), (null,2,'null',-1);
+INSERT 0 2
+analyze a; analyze b; analyze a0; analyze a1; analyze a2; analyze b0; analyze b1; analyze b2;
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+\set q1 'select count(*), sum(b.q) filter (where b.q <> \'NaN\'), md5(string_agg(a::text||b::text, \',\' order by a.extra, b.extra)) from a join b on a.k = b.k'
+\set q2 'select a.k, a.v, a.ts, sum(b.q), count(b.w), max(b.w) from a left join b on a.k = b.k group by a.k, a.v, a.ts order by a.k, a.v limit 12'
+\set q3 'select md5(string_agg(x::text, \',\' order by x.extra)) from (select distinct on (c) * from a order by c, extra) x'
+\set q4 'select count(*), md5(string_agg(coalesce(a::text,\'-\')||coalesce(b::text,\'-\'), \',\' order by a.extra, b.extra)) from a full join (select * from b where extra%2 = 0) b on a.k = b.k'
+\set q5 'select md5(string_agg(v||l::text, \',\' order by extra)) from (select a.v, a.extra, lag(a) over (order by a.extra) l from a) x'
+\set q6 'with m as materialized (select * from b) select count(*), md5(string_agg(m::text, \',\' order by extra)) from m'
+\set q7 'select count(*), min(k), max(k), min(ts), max(v), max(c) from a where exists (select 1 from b where b.k = a.k and b.q > 3)'
+\set q8 'select c, array_agg(v order by extra) from a where extra < 20 group by c order by c'
+\set q9 'select k, extra from a where k in (select k from b where w like \'w1_\') order by k, extra limit 9'
+\set q10 'select count(*), md5(string_agg(a0::text||b0::text, \',\' order by a0.extra, b0.extra)) from a0 left join b0 on a0.k = b0.k'
+\set q11 'select count(*), sum(x) from (select k x from a union all select q from b where q <> \'NaN\') u where x <> \'NaN\''
+\set q12 'select * from (select a.*, row_number() over (partition by c order by extra desc) n from a) x where n = 1 order by c'
+\set all ':q1; :q2; :q3; :q4; :q5; :q6; :q7; :q8; :q9; :q10; :q11; :q12;'
+:all
+ count |   sum    |               md5                
+-------+----------+----------------------------------
+   202 | 23164.00 | f691df3bbfecb272f408b9682fafc33f
+(1 row)
+
+  k   |   v   |         ts          |  sum   | count | max 
+------+-------+---------------------+--------+-------+-----
+    1 | v1    | 2020-01-01 01:00:00 |    NaN |     4 | w61
+    2 | v2    | 2020-01-01 02:00:00 | 279.00 |     4 | w62
+    3 |       | 2020-01-01 03:00:00 | 463.50 |     4 | w63
+    4 | v4    | 2020-01-01 04:00:00 | 564.00 |     4 | w64
+    5 | v5    | 2020-01-01 05:00:00 | 570.00 |     4 | w65
+    6 |       | 2020-01-01 06:00:00 |    NaN |     4 | w66
+ 7.00 | seven |                     |    NaN |     4 | w7
+    7 | v7    | 2020-01-01 07:00:00 |    NaN |     4 | w7
+    8 | v8    | 2020-01-01 08:00:00 | 588.00 |     4 | w8
+    9 |       | 2020-01-01 09:00:00 | 310.50 |     4 | w9
+   10 | v10   | 2020-01-01 10:00:00 | 495.00 |     4 | w70
+   11 | v11   | 2020-01-01 11:00:00 |    NaN |     4 | w71
+(12 rows)
+
+               md5                
+----------------------------------
+ 2a9237801cefa0f6b2d26abe0d515fea
+(1 row)
+
+ count |               md5                
+-------+----------------------------------
+   194 | eddb8e9047804bf6ccbbddbbe082feb5
+(1 row)
+
+               md5                
+----------------------------------
+ a56aadd413b3b39ae7e1204d5491bacf
+(1 row)
+
+ count |               md5                
+-------+----------------------------------
+   202 | d28cf143cc348be461d670e0d9f25cfe
+(1 row)
+
+ count | min | max |         min         | max | max 
+-------+-----+-----+---------------------+-----+-----
+    60 |   1 |  59 | 2020-01-01 01:00:00 | v8  | x  
+(1 row)
+
+  c  |     array_agg      
+-----+--------------------
+ a   | {v5,v10,NULL}
+ b   | {v1,NULL,v11,v16}
+ c   | {v2,v7,NULL,v17}
+ d   | {NULL,v8,v13,NULL}
+ e   | {v4,NULL,v14,v19}
+ n   | {nan}
+     | {"null"}
+(7 rows)
+
+ k  | extra 
+----+-------
+ 10 |    10
+ 11 |    11
+ 12 |    12
+ 13 |    13
+ 14 |    14
+ 15 |    15
+ 16 |    16
+ 17 |    17
+ 18 |    18
+(9 rows)
+
+ count |               md5                
+-------+----------------------------------
+    52 | 7f87571572b81bee03ad8cb8732cebf1
+(1 row)
+
+ count |   sum    
+-------+----------
+   279 | 30682.00
+(1 row)
+
+  k   |   v   |         ts          |  c  | extra | n 
+------+-------+---------------------+-----+-------+---
+  120 |       | 2020-01-06 00:00:00 | a   |   120 | 1
+  116 | v116  | 2020-01-05 20:00:00 | b   |   116 | 1
+  117 |       | 2020-01-05 21:00:00 | c   |   117 | 1
+  118 | v118  | 2020-01-05 22:00:00 | d   |   118 | 1
+  119 | v119  | 2020-01-05 23:00:00 | e   |   119 | 1
+  NaN | nan   | infinity            | n   |     0 | 1
+ 7.00 | seven |                     | x   |  1007 | 1
+      | null  |                     |     |    -1 | 1
+(8 rows)
+
+set enable_partitionwise_join = on; set enable_partitionwise_aggregate = on;
+SET
+SET
+:all
+ count |   sum    |               md5                
+-------+----------+----------------------------------
+   202 | 23164.00 | f691df3bbfecb272f408b9682fafc33f
+(1 row)
+
+  k   |   v   |         ts          |  sum   | count | max 
+------+-------+---------------------+--------+-------+-----
+    1 | v1    | 2020-01-01 01:00:00 |    NaN |     4 | w61
+    2 | v2    | 2020-01-01 02:00:00 | 279.00 |     4 | w62
+    3 |       | 2020-01-01 03:00:00 | 463.50 |     4 | w63
+    4 | v4    | 2020-01-01 04:00:00 | 564.00 |     4 | w64
+    5 | v5    | 2020-01-01 05:00:00 | 570.00 |     4 | w65
+    6 |       | 2020-01-01 06:00:00 |    NaN |     4 | w66
+ 7.00 | seven |                     |    NaN |     4 | w7
+    7 | v7    | 2020-01-01 07:00:00 |    NaN |     4 | w7
+    8 | v8    | 2020-01-01 08:00:00 | 588.00 |     4 | w8
+    9 |       | 2020-01-01 09:00:00 | 310.50 |     4 | w9
+   10 | v10   | 2020-01-01 10:00:00 | 495.00 |     4 | w70
+   11 | v11   | 2020-01-01 11:00:00 |    NaN |     4 | w71
+(12 rows)
+
+               md5                
+----------------------------------
+ 2a9237801cefa0f6b2d26abe0d515fea
+(1 row)
+
+ count |               md5                
+-------+----------------------------------
+   194 | eddb8e9047804bf6ccbbddbbe082feb5
+(1 row)
+
+               md5                
+----------------------------------
+ a56aadd413b3b39ae7e1204d5491bacf
+(1 row)
+
+ count |               md5                
+-------+----------------------------------
+   202 | d28cf143cc348be461d670e0d9f25cfe
+(1 row)
+
+ count | min | max |         min         | max | max 
+-------+-----+-----+---------------------+-----+-----
+    60 |   1 |  59 | 2020-01-01 01:00:00 | v8  | x  
+(1 row)
+
+  c  |     array_agg      
+-----+--------------------
+ a   | {v5,v10,NULL}
+ b   | {v1,NULL,v11,v16}
+ c   | {v2,v7,NULL,v17}
+ d   | {NULL,v8,v13,NULL}
+ e   | {v4,NULL,v14,v19}
+ n   | {nan}
+     | {"null"}
+(7 rows)
+
+ k  | extra 
+----+-------
+ 10 |    10
+ 11 |    11
+ 12 |    12
+ 13 |    13
+ 14 |    14
+ 15 |    15
+ 16 |    16
+ 17 |    17
+ 18 |    18
+(9 rows)
+
+ count |               md5                
+-------+----------------------------------
+    52 | 7f87571572b81bee03ad8cb8732cebf1
+(1 row)
+
+ count |   sum    
+-------+----------
+   279 | 30682.00
+(1 row)
+
+  k   |   v   |         ts          |  c  | extra | n 
+------+-------+---------------------+-----+-------+---
+  120 |       | 2020-01-06 00:00:00 | a   |   120 | 1
+  116 | v116  | 2020-01-05 20:00:00 | b   |   116 | 1
+  117 |       | 2020-01-05 21:00:00 | c   |   117 | 1
+  118 | v118  | 2020-01-05 22:00:00 | d   |   118 | 1
+  119 | v119  | 2020-01-05 23:00:00 | e   |   119 | 1
+  NaN | nan   | infinity            | n   |     0 | 1
+ 7.00 | seven |                     | x   |  1007 | 1
+      | null  |                     |     |    -1 | 1
+(8 rows)
+
+set enable_hashjoin = off; set enable_hashagg = off;
+SET
+SET
+:all
+ count |   sum    |               md5                
+-------+----------+----------------------------------
+   202 | 23164.00 | f691df3bbfecb272f408b9682fafc33f
+(1 row)
+
+  k   |   v   |         ts          |  sum   | count | max 
+------+-------+---------------------+--------+-------+-----
+    1 | v1    | 2020-01-01 01:00:00 |    NaN |     4 | w61
+    2 | v2    | 2020-01-01 02:00:00 | 279.00 |     4 | w62
+    3 |       | 2020-01-01 03:00:00 | 463.50 |     4 | w63
+    4 | v4    | 2020-01-01 04:00:00 | 564.00 |     4 | w64
+    5 | v5    | 2020-01-01 05:00:00 | 570.00 |     4 | w65
+    6 |       | 2020-01-01 06:00:00 |    NaN |     4 | w66
+ 7.00 | seven |                     |    NaN |     4 | w7
+    7 | v7    | 2020-01-01 07:00:00 |    NaN |     4 | w7
+    8 | v8    | 2020-01-01 08:00:00 | 588.00 |     4 | w8
+    9 |       | 2020-01-01 09:00:00 | 310.50 |     4 | w9
+   10 | v10   | 2020-01-01 10:00:00 | 495.00 |     4 | w70
+   11 | v11   | 2020-01-01 11:00:00 |    NaN |     4 | w71
+(12 rows)
+
+               md5                
+----------------------------------
+ 2a9237801cefa0f6b2d26abe0d515fea
+(1 row)
+
+ count |               md5                
+-------+----------------------------------
+   194 | eddb8e9047804bf6ccbbddbbe082feb5
+(1 row)
+
+               md5                
+----------------------------------
+ a56aadd413b3b39ae7e1204d5491bacf
+(1 row)
+
+ count |               md5                
+-------+----------------------------------
+   202 | d28cf143cc348be461d670e0d9f25cfe
+(1 row)
+
+ count | min | max |         min         | max | max 
+-------+-----+-----+---------------------+-----+-----
+    60 |   1 |  59 | 2020-01-01 01:00:00 | v8  | x  
+(1 row)
+
+  c  |     array_agg      
+-----+--------------------
+ a   | {v5,v10,NULL}
+ b   | {v1,NULL,v11,v16}
+ c   | {v2,v7,NULL,v17}
+ d   | {NULL,v8,v13,NULL}
+ e   | {v4,NULL,v14,v19}
+ n   | {nan}
+     | {"null"}
+(7 rows)
+
+ k  | extra 
+----+-------
+ 10 |    10
+ 11 |    11
+ 12 |    12
+ 13 |    13
+ 14 |    14
+ 15 |    15
+ 16 |    16
+ 17 |    17
+ 18 |    18
+(9 rows)
+
+ count |               md5                
+-------+----------------------------------
+    52 | 7f87571572b81bee03ad8cb8732cebf1
+(1 row)
+
+ count |   sum    
+-------+----------
+   279 | 30682.00
+(1 row)
+
+  k   |   v   |         ts          |  c  | extra | n 
+------+-------+---------------------+-----+-------+---
+  120 |       | 2020-01-06 00:00:00 | a   |   120 | 1
+  116 | v116  | 2020-01-05 20:00:00 | b   |   116 | 1
+  117 |       | 2020-01-05 21:00:00 | c   |   117 | 1
+  118 | v118  | 2020-01-05 22:00:00 | d   |   118 | 1
+  119 | v119  | 2020-01-05 23:00:00 | e   |   119 | 1
+  NaN | nan   | infinity            | n   |     0 | 1
+ 7.00 | seven |                     | x   |  1007 | 1
+      | null  |                     |     |    -1 | 1
+(8 rows)
+
+set enable_mergejoin = off;
+SET
+:all
+ count |   sum    |               md5                
+-------+----------+----------------------------------
+   202 | 23164.00 | f691df3bbfecb272f408b9682fafc33f
+(1 row)
+
+  k   |   v   |         ts          |  sum   | count | max 
+------+-------+---------------------+--------+-------+-----
+    1 | v1    | 2020-01-01 01:00:00 |    NaN |     4 | w61
+    2 | v2    | 2020-01-01 02:00:00 | 279.00 |     4 | w62
+    3 |       | 2020-01-01 03:00:00 | 463.50 |     4 | w63
+    4 | v4    | 2020-01-01 04:00:00 | 564.00 |     4 | w64
+    5 | v5    | 2020-01-01 05:00:00 | 570.00 |     4 | w65
+    6 |       | 2020-01-01 06:00:00 |    NaN |     4 | w66
+ 7.00 | seven |                     |    NaN |     4 | w7
+    7 | v7    | 2020-01-01 07:00:00 |    NaN |     4 | w7
+    8 | v8    | 2020-01-01 08:00:00 | 588.00 |     4 | w8
+    9 |       | 2020-01-01 09:00:00 | 310.50 |     4 | w9
+   10 | v10   | 2020-01-01 10:00:00 | 495.00 |     4 | w70
+   11 | v11   | 2020-01-01 11:00:00 |    NaN |     4 | w71
+(12 rows)
+
+               md5                
+----------------------------------
+ 2a9237801cefa0f6b2d26abe0d515fea
+(1 row)
+
+ count |               md5                
+-------+----------------------------------
+   194 | eddb8e9047804bf6ccbbddbbe082feb5
+(1 row)
+
+               md5                
+----------------------------------
+ a56aadd413b3b39ae7e1204d5491bacf
+(1 row)
+
+ count |               md5                
+-------+----------------------------------
+   202 | d28cf143cc348be461d670e0d9f25cfe
+(1 row)
+
+ count | min | max |         min         | max | max 
+-------+-----+-----+---------------------+-----+-----
+    60 |   1 |  59 | 2020-01-01 01:00:00 | v8  | x  
+(1 row)
+
+  c  |     array_agg      
+-----+--------------------
+ a   | {v5,v10,NULL}
+ b   | {v1,NULL,v11,v16}
+ c   | {v2,v7,NULL,v17}
+ d   | {NULL,v8,v13,NULL}
+ e   | {v4,NULL,v14,v19}
+ n   | {nan}
+     | {"null"}
+(7 rows)
+
+ k  | extra 
+----+-------
+ 10 |    10
+ 11 |    11
+ 12 |    12
+ 13 |    13
+ 14 |    14
+ 15 |    15
+ 16 |    16
+ 17 |    17
+ 18 |    18
+(9 rows)
+
+ count |               md5                
+-------+----------------------------------
+    52 | 7f87571572b81bee03ad8cb8732cebf1
+(1 row)
+
+ count |   sum    
+-------+----------
+   279 | 30682.00
+(1 row)
+
+  k   |   v   |         ts          |  c  | extra | n 
+------+-------+---------------------+-----+-------+---
+  120 |       | 2020-01-06 00:00:00 | a   |   120 | 1
+  116 | v116  | 2020-01-05 20:00:00 | b   |   116 | 1
+  117 |       | 2020-01-05 21:00:00 | c   |   117 | 1
+  118 | v118  | 2020-01-05 22:00:00 | d   |   118 | 1
+  119 | v119  | 2020-01-05 23:00:00 | e   |   119 | 1
+  NaN | nan   | infinity            | n   |     0 | 1
+ 7.00 | seven |                     | x   |  1007 | 1
+      | null  |                     |     |    -1 | 1
+(8 rows)
+
+set enable_material = off; set enable_nestloop = on; set enable_memoize = off;
+SET
+SET
+SET
+:all
+ count |   sum    |               md5                
+-------+----------+----------------------------------
+   202 | 23164.00 | f691df3bbfecb272f408b9682fafc33f
+(1 row)
+
+  k   |   v   |         ts          |  sum   | count | max 
+------+-------+---------------------+--------+-------+-----
+    1 | v1    | 2020-01-01 01:00:00 |    NaN |     4 | w61
+    2 | v2    | 2020-01-01 02:00:00 | 279.00 |     4 | w62
+    3 |       | 2020-01-01 03:00:00 | 463.50 |     4 | w63
+    4 | v4    | 2020-01-01 04:00:00 | 564.00 |     4 | w64
+    5 | v5    | 2020-01-01 05:00:00 | 570.00 |     4 | w65
+    6 |       | 2020-01-01 06:00:00 |    NaN |     4 | w66
+ 7.00 | seven |                     |    NaN |     4 | w7
+    7 | v7    | 2020-01-01 07:00:00 |    NaN |     4 | w7
+    8 | v8    | 2020-01-01 08:00:00 | 588.00 |     4 | w8
+    9 |       | 2020-01-01 09:00:00 | 310.50 |     4 | w9
+   10 | v10   | 2020-01-01 10:00:00 | 495.00 |     4 | w70
+   11 | v11   | 2020-01-01 11:00:00 |    NaN |     4 | w71
+(12 rows)
+
+               md5                
+----------------------------------
+ 2a9237801cefa0f6b2d26abe0d515fea
+(1 row)
+
+ count |               md5                
+-------+----------------------------------
+   194 | eddb8e9047804bf6ccbbddbbe082feb5
+(1 row)
+
+               md5                
+----------------------------------
+ a56aadd413b3b39ae7e1204d5491bacf
+(1 row)
+
+ count |               md5                
+-------+----------------------------------
+   202 | d28cf143cc348be461d670e0d9f25cfe
+(1 row)
+
+ count | min | max |         min         | max | max 
+-------+-----+-----+---------------------+-----+-----
+    60 |   1 |  59 | 2020-01-01 01:00:00 | v8  | x  
+(1 row)
+
+  c  |     array_agg      
+-----+--------------------
+ a   | {v5,v10,NULL}
+ b   | {v1,NULL,v11,v16}
+ c   | {v2,v7,NULL,v17}
+ d   | {NULL,v8,v13,NULL}
+ e   | {v4,NULL,v14,v19}
+ n   | {nan}
+     | {"null"}
+(7 rows)
+
+ k  | extra 
+----+-------
+ 10 |    10
+ 11 |    11
+ 12 |    12
+ 13 |    13
+ 14 |    14
+ 15 |    15
+ 16 |    16
+ 17 |    17
+ 18 |    18
+(9 rows)
+
+ count |               md5                
+-------+----------------------------------
+    52 | 7f87571572b81bee03ad8cb8732cebf1
+(1 row)
+
+ count |   sum    
+-------+----------
+   279 | 30682.00
+(1 row)
+
+  k   |   v   |         ts          |  c  | extra | n 
+------+-------+---------------------+-----+-------+---
+  120 |       | 2020-01-06 00:00:00 | a   |   120 | 1
+  116 | v116  | 2020-01-05 20:00:00 | b   |   116 | 1
+  117 |       | 2020-01-05 21:00:00 | c   |   117 | 1
+  118 | v118  | 2020-01-05 22:00:00 | d   |   118 | 1
+  119 | v119  | 2020-01-05 23:00:00 | e   |   119 | 1
+  NaN | nan   | infinity            | n   |     0 | 1
+ 7.00 | seven |                     | x   |  1007 | 1
+      | null  |                     |     |    -1 | 1
+(8 rows)
+
+reset all;
+RESET
+begin; declare cu scroll cursor for select a.k, a.v, b.w from a0 a join b1 b on b.extra = a.extra order by a.extra; fetch 3 from cu; fetch backward 2 from cu; fetch absolute 5 from cu; commit;
+BEGIN
+DECLARE CURSOR
+ k  |  v  |  w  
+----+-----+-----
+ 63 |     | w63
+ 75 |     | w75
+ 92 | v92 | w92
+(3 rows)
+
+ k  | v |  w  
+----+---+-----
+ 75 |   | w75
+ 63 |   | w63
+(2 rows)
+
+ k  |  v  |  w  
+----+-----+-----
+ 98 | v98 | w98
+(1 row)
+
+COMMIT
+begin; update a set v = b.w from b where a.extra = b.extra and b.extra < 9; delete from a using b where a.k = b.k and b.extra between 50 and 55; :q1; select * from a where extra < 9 order by extra; rollback;
+BEGIN
+UPDATE 10
+DELETE 6
+ count |   sum    |               md5                
+-------+----------+----------------------------------
+   184 | 20804.50 | d74eb61ab2b2ebebdacd2a7270e43b12
+(1 row)
+
+  k  |  v   |         ts          |  c  | extra 
+-----+------+---------------------+-----+-------
+     | null |                     |     |    -1
+ NaN | nan  | infinity            | n   |     0
+   1 | w1   | 2020-01-01 01:00:00 | b   |     1
+   2 | w2   | 2020-01-01 02:00:00 | c   |     2
+   3 | w3   | 2020-01-01 03:00:00 | d   |     3
+   4 | w4   | 2020-01-01 04:00:00 | e   |     4
+   5 | w5   | 2020-01-01 05:00:00 | a   |     5
+   6 | w6   | 2020-01-01 06:00:00 | b   |     6
+   7 | w7   | 2020-01-01 07:00:00 | c   |     7
+   8 | w8   | 2020-01-01 08:00:00 | d   |     8
+(10 rows)
+
+ROLLBACK

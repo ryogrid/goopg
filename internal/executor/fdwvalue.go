@@ -112,88 +112,137 @@ func NewForeignInput(ctx *Context, cols []catalog.Column) *ForeignInput {
 }
 
 // Value converts the value of column i; nil is NULL, which a domain can reject.
-func (in *ForeignInput) Value(i int, text []byte) (Datum, error) {
-	col := &in.cols[i]
-	if text == nil {
-		if col.DeclaredTypeName == "" {
-			return NullDatum, nil
+func (in *ForeignInput) Value(i int, text []byte) (d Datum, err error) {
+	err = in.Read(&d, i, text)
+	return d, err
+}
+
+// Read is Value into *d.
+func (in *ForeignInput) Read(d *Datum, i int, text []byte) (err error) {
+	switch {
+	case text == nil:
+		*d = NullDatum
+		if in.cols[i].DeclaredTypeName != "" {
+			err = in.domain(i, NullDatum)
 		}
-		return NullDatum, in.domain(i, NullDatum)
+	case !in.serverText(d, i, text):
+		*d, err = in.store(i, NewStringDatum(string(text)))
 	}
-	if d, ok := in.serverText(i, text); ok {
-		return d, nil
-	}
-	return in.store(i, NewStringDatum(string(text)))
+	return err
 }
 
 // serverText converts text in the spelling that a server's output function gives
 // to a value of the usual size, as store does. Everything else it leaves to store.
-func (in *ForeignInput) serverText(i int, text []byte) (Datum, bool) {
+func (in *ForeignInput) serverText(d *Datum, i int, text []byte) (ok bool) {
 	switch in.kinds[i] {
 	case foreignInputText:
-		return NewStringDatum(string(text)), true
+		*d = NewStringDatum(string(text))
+		return true
 	case foreignInputVarchar:
 		args := in.cols[i].Type.Args
-		if len(args) == 0 || int64(utf8.RuneCount(text)) <= args[0] {
-			return NewStringDatum(string(text)), true
+		if len(args) == 0 || int64(len(text)) <= args[0] || int64(utf8.RuneCount(text)) <= args[0] {
+			*d = NewStringDatum(string(text))
+			return true
 		}
 	case foreignInputBpchar:
 		if int64(utf8.RuneCount(text)) == in.cols[i].Type.Args[0] {
-			return NewStringDatum(string(text)), true
+			*d = NewStringDatum(string(text))
+			return true
 		}
 	case foreignInputBool:
 		if len(text) == 1 && (text[0] == 't' || text[0] == 'f') {
-			return NewBoolDatum(text[0] == 't'), true
+			*d = NewBoolDatum(text[0] == 't')
+			return true
 		}
-	case foreignInputInt2:
-		v, _, ok := parseNumericFastInt(string(text))
-		return NewIntDatum(v), ok && v == int64(int16(v))
-	case foreignInputInt4:
-		v, _, ok := parseNumericFastInt(string(text))
-		return NewIntDatum(v), ok && v == int64(int32(v))
-	case foreignInputInt8:
-		v, _, ok := parseNumericFastInt(string(text))
-		return NewIntDatum(v), ok
+	case foreignInputInt2, foreignInputInt4, foreignInputInt8:
+		v, scale, ok := serverNumber(text)
+		if !ok || scale != 0 || text[len(text)-1] == '.' {
+			return false
+		}
+		*d = NewIntDatum(v)
+		return in.kinds[i] == foreignInputInt8 || v == int64(int32(v)) && (in.kinds[i] == foreignInputInt4 || v == int64(int16(v)))
 	case foreignInputNumeric:
-		v, scale, ok := parseNumericFastScale(string(text), -1)
-		if prec, want, limited := numericColumnTypmod(in.cols[i].Type); ok && limited {
+		v, scale, ok := serverNumber(text)
+		if ok && len(in.cols[i].Type.Args) > 0 {
+			prec, want, _ := numericColumnTypmod(in.cols[i].Type)
 			ok = int(scale) == want && (prec >= len(int64Powers) || max(v, -v) < int64Powers[prec])
 		}
-		return NewNumericInt64Datum(v, scale), ok
+		*d = NewNumericInt64Datum(v, scale)
+		return ok
 	case foreignInputFloat4:
-		return floatServerText(text, 32)
+		*d, ok = floatServerText(text, 32)
+		return ok
 	case foreignInputFloat8:
-		return floatServerText(text, 64)
+		*d, ok = floatServerText(text, 64)
+		return ok
 	case foreignInputDate:
 		if len(text) == 10 {
 			if days, ok := isoDays(text); ok {
-				return newDateDatumFromPGDays(days)
+				*d, ok = newDateDatumFromPGDays(days)
+				return ok
 			}
 		}
 	case foreignInputTimestamp:
 		if micros, ok := isoMicros(text); ok {
-			return Datum{Kind: KindTime, Int: micros}, true
+			*d = Datum{Kind: KindTime, Int: micros}
+			return true
 		}
 	case foreignInputTimestamptz:
 		// The connection has the time zone GMT.
 		if utc, found := bytes.CutSuffix(text, []byte("+00")); found {
 			if micros, ok := isoMicros(utc); ok {
-				return Datum{Kind: KindTime, Int: micros, TimeSub: TimeSubTimestampTZ}, true
+				*d = Datum{Kind: KindTime, Int: micros, TimeSub: TimeSubTimestampTZ}
+				return true
 			}
 		}
 	case foreignInputUUID:
 		if len(text) != 36 {
-			return Datum{}, false
+			return false
 		}
 		for j, c := range text {
 			dash := j == 8 || j == 13 || j == 18 || j == 23
 			if dash != (c == '-') || !dash && !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-				return Datum{}, false
+				return false
 			}
 		}
-		return NewStringDatum(string(text)), true
+		*d = NewStringDatum(string(text))
+		return true
 	}
-	return Datum{}, false
+	return false
+}
+
+// serverNumber reads an integer or a numeric of at most 18 digits, without an
+// exponent, as its digits and its scale.
+func serverNumber(text []byte) (v int64, scale int16, ok bool) {
+	neg := len(text) > 0 && text[0] == '-'
+	if neg {
+		text = text[1:]
+	}
+	if len(text) == 0 || len(text) > 40 { // longer ones are rare, and zeros in front are not counted
+		return 0, 0, false
+	}
+	dot, digits := -1, 0
+	for i, c := range text {
+		if '0' <= c && c <= '9' {
+			if v = v*10 + int64(c-'0'); v != 0 {
+				digits++
+			}
+			if digits > 18 {
+				return 0, 0, false
+			}
+		} else if c == '.' && dot < 0 && len(text) > 1 {
+			dot = i
+		} else {
+			return 0, 0, false
+		}
+	}
+	if dot >= 0 {
+		scale = int16(len(text) - dot - 1)
+	}
+	if neg {
+		v = -v
+	}
+	return v, scale, true
 }
 
 var int64Powers = [...]int64{1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18}

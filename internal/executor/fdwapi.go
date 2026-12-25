@@ -29,6 +29,13 @@ type ForeignScanContinuer interface {
 	Continue(ended ForeignScanState)
 }
 
+// RowReusingScan is a ForeignScanState that can return each row in the memory of
+// the one before. After ReuseRow the row of Next is the caller's only until the
+// next call; its values stay.
+type RowReusingScan interface {
+	ReuseRow()
+}
+
 // ForeignScanState is a running foreign scan.
 type ForeignScanState interface {
 	// Next is IterateForeignScan: the next row, or EOF. The row has a value for
@@ -269,10 +276,11 @@ func (c *Context) FdwUserOID(checkAsUser uint32, set bool) uint32 {
 
 // foreignScanOp is nodeForeignscan.c.
 type foreignScanOp struct {
-	plan  *optimizer.ForeignScan
-	ctx   *Context
-	state ForeignScanState
-	ncols int
+	plan   *optimizer.ForeignScan
+	ctx    *Context
+	state  ForeignScanState
+	ncols  int
+	schema optimizer.Schema
 	// target is what a scan with an Operation changes.
 	target *optimizer.ForeignTarget
 	// member is set if that is a member of a changeTree. The scan then does the
@@ -287,10 +295,14 @@ type foreignScanOp struct {
 	// side of a LATERAL join end their scans before they run them again.
 	ended   ForeignScanState
 	endedIn *Context
+	// borrowRows is set by markScanBorrowChain: whoever reads the scan is done
+	// with a row before it asks for the next one.
+	borrowRows bool
+	slot       MaterializedSlot
 }
 
 func newForeignScanOp(p *optimizer.ForeignScan) *foreignScanOp {
-	return &foreignScanOp{plan: p, ncols: len(p.Table.Columns)}
+	return &foreignScanOp{plan: p, ncols: len(p.Table.Columns), schema: p.Output()}
 }
 
 func (o *foreignScanOp) Schema() optimizer.Schema { return o.plan.Output() }
@@ -351,6 +363,9 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 			s.Continue(o.ended)
 		}
 		o.state = state
+		if r, ok := state.(RowReusingScan); ok && o.borrowRows {
+			r.ReuseRow()
+		}
 		if o.areq != nil {
 			return o.areq.setState(state)
 		}
@@ -446,7 +461,11 @@ func (o *foreignScanOp) next() (TupleSlot, error) {
 		}
 		row = append(row, copies...)
 	}
-	slot := SlotFromRow(o.plan.Output(), row)
+	slot := &o.slot
+	if !o.borrowRows {
+		slot = new(MaterializedSlot)
+	}
+	*slot = MaterializedSlot{schema: o.schema, row: row}
 	if o.plan.NeedCtid {
 		slot.ctidBlock, slot.ctidOff, slot.hasCTID = uint32(tid.Block), tid.Offset, true
 	}

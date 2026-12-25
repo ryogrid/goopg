@@ -70,7 +70,8 @@ func TestForeignInputServerText(t *testing.T) {
 		}
 		in := NewForeignInput(ctx, []catalog.Column{{Name: "c", Type: ct}})
 		check := func(text string, must bool) {
-			short, ok := in.serverText(0, []byte(text))
+			var short Datum
+			ok := in.serverText(&short, 0, []byte(text))
 			if !ok {
 				if must {
 					t.Errorf("%s %q goes the long way", name, text)
