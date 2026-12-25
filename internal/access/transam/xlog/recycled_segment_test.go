@@ -10,8 +10,8 @@ import (
 // M0131-S19 regression suite: goopg must stop trusting a WAL page that does
 // not claim the address it is stored at.
 //
-// Why this class of bug exists at all: goopg zero-fills a recycled segment,
-// so "all-zero page header" has always been a sufficient end-of-WAL sentinel
+// Why this class of bug existed at all: goopg zero-filled a recycled segment
+// until P17-66, so "all-zero page header" has always been a sufficient end-of-WAL sentinel
 // for goopg's OWN directories. PostgreSQL does not zero-fill —
 // `InstallXLogFileSegment` (postgres/src/backend/access/transam/xlog.c:3559)
 // is a bare `durable_rename`, so a real PG's pg_wal holds full-size "future"

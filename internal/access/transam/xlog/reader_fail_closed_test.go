@@ -47,6 +47,29 @@ func encodeTestPGRecordRmid(t *testing.T, rmid Rmgr, info uint8, main []byte) []
 	return rec
 }
 
+// appendLinked appends records with the xl_prev they have at their place in
+// stream, which starts at LSN 0.
+func appendLinked(t *testing.T, stream []byte, recs ...[]byte) []byte {
+	t.Helper()
+	prev := uint64(0)
+	for _, rec := range recs {
+		rec = append([]byte(nil), rec...)
+		h := XLogRecord{
+			TotLen: binary.LittleEndian.Uint32(rec[0:4]),
+			XID:    binary.LittleEndian.Uint32(rec[4:8]),
+			Prev:   prev,
+			Info:   rec[16],
+			Rmid:   Rmgr(rec[17]),
+		}
+		if err := EncodeXLogRecordHeader(rec[:SizeOfXLogRecord], h, rec[SizeOfXLogRecord:h.TotLen]); err != nil {
+			t.Fatal(err)
+		}
+		prev = uint64(len(stream))
+		stream = append(stream, rec...)
+	}
+	return stream
+}
+
 // TestReadAllPageAwareKeepsRecordsAfterPGOnlyRmgr is the S16.1 guard: rmids
 // 12..21 are real PG 18 resource managers (rmgrlist.h:28-49) that goopg never
 // emits but a PG-authored pg_wal routinely contains. They must decode — and
@@ -66,9 +89,7 @@ func TestReadAllPageAwareKeepsRecordsAfterPGOnlyRmgr(t *testing.T) {
 		middle := encodeTestPGRecordRmid(t, rmid, 0x00, []byte{1, 2, 3, 4})
 
 		stream := buildTestLongPageHeader(t)
-		stream = append(stream, first...)
-		stream = append(stream, middle...)
-		stream = append(stream, last...)
+		stream = appendLinked(t, stream, first, middle, last)
 
 		records, err := readAllPageAware(stream, DefaultSegmentSize, 0)
 		if err != nil {
@@ -130,9 +151,7 @@ func TestReadAllPageAwareErrorsOnCRCValidUnknownRmid(t *testing.T) {
 	last, _, _ := encodeTestPGHeapInsertRecord(t)
 
 	stream := buildTestLongPageHeader(t)
-	stream = append(stream, first...)
-	stream = append(stream, middle...)
-	stream = append(stream, last...)
+	stream = appendLinked(t, stream, first, middle, last)
 
 	records, err := readAllPageAware(stream, DefaultSegmentSize, 0)
 	if !errors.Is(err, ErrUnsupportedRecord) {
@@ -199,8 +218,7 @@ func TestReadAllPageAwareErrorsOnCompressedImage(t *testing.T) {
 	compressed := encodeTestPGCompressedImageRecord(t)
 
 	stream := buildTestLongPageHeader(t)
-	stream = append(stream, first...)
-	stream = append(stream, compressed...)
+	stream = appendLinked(t, stream, first, compressed)
 
 	records, err := readAllPageAware(stream, DefaultSegmentSize, 0)
 	if !errors.Is(err, ErrUnsupportedRecord) {

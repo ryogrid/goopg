@@ -259,6 +259,15 @@ func readAllPageAware(stream []byte, segSize int64, baseOffset uint64) ([]Record
 			off = next
 			continue
 		}
+		if len(records) > 0 {
+			if err := prevLinkError(header, records[len(records)-1].StartLSN-1); err != nil {
+				if isPreallocatedTail(stream[off:]) {
+					break
+				}
+				stop(off, "incorrect prev-link", err)
+				break
+			}
+		}
 		h, err := DecodeXLogRecordHeader(header)
 		if err != nil {
 			// M0088-0001: see ReadAll. Page-aware path uses
@@ -347,6 +356,16 @@ func readAllPageAware(stream []byte, segSize int64, baseOffset uint64) ([]Record
 		}
 	}
 	return records, early
+}
+
+// prevLinkError is ValidXLogRecordHeader's check of xl_prev when the previous
+// record, at prev (0-based), was read. An old record of a recycled segment can
+// stand exactly behind the last one and has a valid CRC.
+func prevLinkError(header []byte, prev uint64) error {
+	if got := binary.LittleEndian.Uint64(header[8:16]); got != prev {
+		return fmt.Errorf("record with incorrect prev-link %X/%X, expected %X/%X", uint32(got>>32), uint32(got), uint32(prev>>32), uint32(prev))
+	}
+	return nil
 }
 
 // isXLogSwitchHeader reports whether h is an RM_XLOG_ID / XLOG_SWITCH record

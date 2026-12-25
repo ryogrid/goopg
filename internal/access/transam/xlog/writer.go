@@ -430,6 +430,9 @@ type state struct {
 	// startup (0 = none): XLogCtl->lastRemovedSegNo, which
 	// UpdateLastRemovedPtr sets before each file goes (xlog.c).
 	lastRemovedSeg atomic.Uint64
+	// zeroedPage is 1 + the start of the last page that zeroPageRest zeroed.
+	// writeMu.
+	zeroedPage int64
 
 	writePos   int64
 	writeLSN   uint64
@@ -1601,16 +1604,52 @@ func detectWritePos(walDir string, segSize int64, pageHeaders bool) (int64, uint
 		// append path's `resetPosition(end, start-1)`. Without this, the
 		// first record appended after a restart/boot inherits a +1 xl_prev
 		// and pg_waldump aborts the chain with "incorrect prev-link"
-		// (goopg's own recovery never validates xl_prev, so this was
-		// silently wrong until the pg_waldump oracle surfaced it).
+		// and goopg's own recovery ends there.
 		if lastRecPtr > 0 {
 			prevRecPtr = lastRecPtr - 1
-		} else {
-			prevRecPtr = 0
+		} else if prevRecPtr, scanErr = lastRecordBefore(walDir, firstSegNo, expected, segTLIs, segSize); scanErr != nil {
+			return 0, 0, scanErr
 		}
 	}
 
 	return writePos, prevRecPtr, nil
+}
+
+// lastRecordBefore returns the start of the last record that begins before
+// segment seg, in which no record begins, or 0: the record that continues into
+// seg if there is one.
+func lastRecordBefore(walDir string, firstSeg, seg uint64, tlis map[uint64]uint32, segSize int64) (uint64, error) {
+	continues := func(seg uint64) (bool, error) {
+		f, err := os.Open(filepath.Join(walDir, FormatSegmentNameTLI(seg, tlis[seg])))
+		if err != nil {
+			return false, err
+		}
+		defer f.Close()
+		var buf [SizeOfXLogShortPHD]byte
+		if _, err := f.ReadAt(buf[:], 0); err != nil {
+			return false, nil // a short file of a test
+		}
+		h, err := DecodeXLogPageHeader(buf[:])
+		return err == nil && h.PageAddr == seg*uint64(segSize) && h.Info&XLPFirstIsContRecord != 0, nil
+	}
+	for seg > firstSeg {
+		cont, err := continues(seg)
+		if err != nil {
+			return 0, fmt.Errorf("wal: %w", err)
+		}
+		seg--
+		used, last, err := scanLastSegmentEnd(walDir, seg, tlis[seg], segSize, segSize, true)
+		if err != nil {
+			return 0, err
+		}
+		if cont && used < segSize {
+			return seg*uint64(segSize) + uint64(used), nil
+		}
+		if last > 0 {
+			return last - 1, nil
+		}
+	}
+	return 0, nil
 }
 
 // scanLastSegmentEnd reads the last segment from disk and returns
@@ -1737,6 +1776,9 @@ func scanLastSegmentEnd(walDir string, segNo uint64, tli uint32, segSize int64, 
 		if next, ok := overwritePageWithin(data, off, pos, int(binary.LittleEndian.Uint32(header[0:4])), cfgSegSize); ok {
 			off = next
 			continue
+		}
+		if lastRecPtr != 0 && prevLinkError(header, lastRecPtr-1) != nil {
+			return int64(off), lastRecPtr, nil
 		}
 		h, err := DecodeXLogRecordHeader(header)
 		if err != nil {
@@ -2535,15 +2577,10 @@ func (s *state) flushUpTo(lsn uint64) error {
 //   - Recycling targets the lowest-numbered free segment slot at or
 //     after keepSeg (mirrors upstream InstallXLogFileSegment's
 //     find_free scan), so it never clobbers a segment that already
-//     exists. The recycled file is zero-filled after the rename —
-//     unlike upstream, which leaves the old content in place — because
-//     decodeRecord's graceful-EOS heuristic (docs/design/0007-0001-wal-segment-preallocation.md)
-//     distinguishes "end of valid WAL" from "corruption" by checking
-//     whether the bytes past a bad/absent record are all zero. A
-//     recycled segment's leftover content is a real, well-formed
-//     record from its previous life (valid CRC and all), so leaving
-//     it in place would let recovery misread stale history as live
-//     WAL. See docs/design/0122-0009-wal-segment-recycling.md.
+//     exists. As upstream, a recycled file keeps its old records. A reader
+//     tells them by the page address in each page header and by xl_prev
+//     (xlogPageValidator, prevLinkError); the rest of the page being written
+//     is zeroed by writeAt.
 func (s *state) removeOldSegments(keepLSN uint64, distanceEstimateBytes, completionTarget float64) (removed, recycled int, err error) {
 	if keepLSN == 0 {
 		return 0, 0, nil
@@ -2590,67 +2627,77 @@ func (s *state) removeOldSegments(keepLSN uint64, distanceEstimateBytes, complet
 	// the current end of WAL).
 	sort.Slice(stale, func(i, j int) bool { return stale[i].segNo > stale[j].segNo })
 
-	// Serialise the s.files / s.dirty map mutations below against the backend
-	// flush holder, which iterates s.dirty and opens s.files under writeMu
-	// during xlogWrite (docs/design/wal-backend-flush/ slice 3). Without this,
-	// a concurrent recycle and flush race the maps → fatal concurrent map
-	// access. Recycle is checkpoint-rare, so holding writeMu across the (slow)
-	// file rename/remove I/O here is acceptable; slice 7 may narrow it.
-	s.writeMu.lock()
-	defer s.writeMu.release()
-
 	nextTarget := keepSeg
-	anyRecycled := false
-	for _, o := range stale {
-		if f, open := s.files[o.segNo]; open {
-			_ = f.Close()
-			delete(s.files, o.segNo)
+	changed := false
+	defer func() {
+		// Makes the renames and removals durable. Not under writeMu: it can
+		// take long on a busy disk.
+		if changed {
+			_ = syncDir(s.cfg.WALDir)
 		}
-		delete(s.dirty, o.segNo)
+	}()
+	for _, o := range stale {
 		oldPath := filepath.Join(s.cfg.WALDir, o.name)
 		// UpdateLastRemovedPtr: recorded before the file goes.
 		for cur := s.lastRemovedSeg.Load(); o.segNo > cur && !s.lastRemovedSeg.CompareAndSwap(cur, o.segNo); cur = s.lastRemovedSeg.Load() {
 		}
-
-		if recycled < spares {
-			for existing[nextTarget] {
-				nextTarget++
-			}
-			newPath := filepath.Join(s.cfg.WALDir, FormatSegmentNameTLI(nextTarget, s.tli.Load()))
-			if rerr := recycleSegmentFile(oldPath, newPath, s.cfg.SegmentSize); rerr != nil {
-				if errors.Is(rerr, os.ErrNotExist) {
-					continue
-				}
-				return removed, recycled, rerr
-			}
-			delete(existing, o.segNo)
-			existing[nextTarget] = true
+		for existing[nextTarget] {
 			nextTarget++
-			recycled++
-			anyRecycled = true
-			archiveCleanup(s.cfg.WALDir, o.name)
-			continue
 		}
-
-		if rerr := os.Remove(oldPath); rerr != nil {
+		done, rerr := s.retireSegment(o.segNo, oldPath, &nextTarget, recycled < spares)
+		if rerr != nil {
 			if errors.Is(rerr, os.ErrNotExist) {
 				continue
 			}
-			return removed, recycled, fmt.Errorf("wal: remove %s: %w", oldPath, rerr)
+			return removed, recycled, rerr
 		}
-		removed++
+		changed = true
+		if done {
+			recycled++
+		} else {
+			if rerr := os.Remove(oldPath); rerr != nil {
+				if errors.Is(rerr, os.ErrNotExist) {
+					continue
+				}
+				return removed, recycled, fmt.Errorf("wal: remove %s: %w", oldPath, rerr)
+			}
+			removed++
+		}
 		archiveCleanup(s.cfg.WALDir, o.name)
 	}
-
-	if anyRecycled {
-		// Directory fsync makes the renamed dirents durable, mirroring
-		// openSegment's post-creation fsync for brand-new segments.
-		if dir, derr := os.Open(s.cfg.WALDir); derr == nil {
-			_ = dir.Sync()
-			_ = dir.Close()
-		}
-	}
 	return removed, recycled, nil
+}
+
+// retireSegment closes segment segNo and, if recycle is set, renames it to the
+// first free number from *target on, as InstallXLogFileSegment does with
+// find_free. writeMu keeps the flush holder away from s.files and s.dirty, and
+// from creating the target between the look and the rename; it is held for one
+// segment at a time, because all writers wait for it.
+func (s *state) retireSegment(segNo uint64, oldPath string, target *uint64, recycle bool) (bool, error) {
+	s.writeMu.lock()
+	defer s.writeMu.release()
+	if f, open := s.files[segNo]; open {
+		_ = f.Close()
+		delete(s.files, segNo)
+	}
+	delete(s.dirty, segNo)
+	if !recycle {
+		return false, nil
+	}
+	for {
+		newPath := filepath.Join(s.cfg.WALDir, FormatSegmentNameTLI(*target, s.tli.Load()))
+		if _, err := os.Lstat(newPath); err == nil {
+			*target++
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("wal: stat %s: %w", newPath, err)
+		}
+		if err := os.Rename(oldPath, newPath); err != nil {
+			return false, fmt.Errorf("wal: recycle rename %s -> %s: %w", oldPath, newPath, err)
+		}
+		*target++
+		return true, nil
+	}
 }
 
 // computeSpareSegments decides how many of the newest obsolete WAL
@@ -2708,33 +2755,28 @@ func ceilSegs(n, segmentSize int64) int {
 	return int((n + segmentSize - 1) / segmentSize)
 }
 
-// recycleSegmentFile renames an obsolete WAL segment into a fresh
-// future segment slot and zero-fills it. See removeOldSegments for
-// why the zero-fill (absent from upstream's equivalent
-// InstallXLogFileSegment) is required here.
-func recycleSegmentFile(oldPath, newPath string, size int64) error {
-	// The old records must not be there under the new name, also after a crash.
-	tmpPath := tempSegmentPath(filepath.Dir(newPath))
-	if err := os.Rename(oldPath, tmpPath); err != nil {
-		return fmt.Errorf("wal: recycle rename %s -> %s: %w", oldPath, tmpPath, err)
+// zeroPageRest zeroes the rest of the page that a write ending at stream
+// position end begins or, after a start, goes on with. PostgreSQL writes whole
+// pages with a zeroed rest (AdvanceXLInsertBuffer, StartupXLOG); in a recycled
+// segment old records would follow the new ones otherwise. It runs before the
+// write, so that a crash does not leave the new bytes without it. f is the
+// segment that holds the page.
+func (s *state) zeroPageRest(f *os.File, end int64) error {
+	page := end - end%XLOGBlockSize
+	if page == end || s.zeroedPage == page+1 {
+		return nil
 	}
-	f, err := os.OpenFile(tmpPath, os.O_RDWR, fileperm.File())
-	if err != nil {
-		return fmt.Errorf("wal: recycle open %s: %w", tmpPath, err)
+	n := min(page+XLOGBlockSize-end, s.cfg.SegmentSize-end%s.cfg.SegmentSize)
+	if end%s.cfg.SegmentSize != 0 {
+		if _, err := f.WriteAt(zeroWALPage[:n], end%s.cfg.SegmentSize); err != nil {
+			return fmt.Errorf("wal: write %s at %d: %w", f.Name(), end%s.cfg.SegmentSize, err)
+		}
 	}
-	err = preallocateSegment(f, size)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, newPath); err != nil {
-		return fmt.Errorf("wal: recycle rename %s -> %s: %w", tmpPath, newPath, err)
-	}
+	s.zeroedPage = page + 1
 	return nil
 }
+
+var zeroWALPage [XLOGBlockSize]byte
 
 func (s *state) writeAt(pos int64, buf []byte) error {
 	// NOTE: the IO:WALWrite wait-event window is owned by the Writer level
@@ -2753,6 +2795,10 @@ func (s *state) writeAt(pos int64, buf []byte) error {
 
 		f, err := s.openSegment(segNo)
 		if err != nil {
+			return err
+		}
+
+		if err := s.zeroPageRest(f, pos+int64(chunk)); err != nil {
 			return err
 		}
 
