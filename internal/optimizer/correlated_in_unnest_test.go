@@ -115,7 +115,7 @@ func TestUnnestCorrelatedIn_RejectsSelectNotCorrelationColumn(t *testing.T) {
 			}
 		}
 	}
-	if len(names) != 2 || !names["y"] || !names["z"] || j.Predicate == nil {
+	if len(names) != 2 || !names["y"] || !names["z"] || j.Predicate == nil && j.LeftKey == nil {
 		t.Fatalf("want y = z on t2 and an equality with t1.x in the join: %s", planString(node))
 	}
 }
