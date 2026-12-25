@@ -1,9 +1,11 @@
 package executor
 
 import (
+	"fmt"
 	"io"
 	"math"
 	"math/bits"
+	"os"
 	"unsafe"
 
 	"github.com/goopg/goopg/internal/executor/hashsize"
@@ -43,6 +45,34 @@ type hashAgg struct {
 	keepsRow bool
 	grows    bool // the state of a group keeps its rows, as array_agg does
 	slot     MaterializedSlot
+	stat     *hashAggStat // nil without EXPLAIN ANALYZE
+}
+
+// hashAggStat is what EXPLAIN ANALYZE tells about a hashed aggregation.
+type hashAggStat struct {
+	peak, disk int64 // bytes
+	batches    int
+}
+
+// line is that of show_hashagg_info.
+func (s *hashAggStat) line() string {
+	// An empty table of PostgreSQL has some kB too.
+	line := fmt.Sprintf("Batches: %d  Memory Usage: %dkB", s.batches, 24+(s.peak+1023)/1024)
+	if s.batches > 1 {
+		line += fmt.Sprintf("  Disk Usage: %dkB", (s.disk+1023)/1024)
+	}
+	return line
+}
+
+// measure notes the memory and the files after a pass.
+func (h *hashAgg) measure() {
+	var disk int64
+	for _, f := range h.pending {
+		if st, err := os.Stat(f.path); err == nil {
+			disk += st.Size()
+		}
+	}
+	h.stat.peak, h.stat.disk = max(h.stat.peak, h.used), max(h.stat.disk, disk)
 }
 
 type aggFile struct {
@@ -62,7 +92,8 @@ func (o *aggregateOp) hashesOneSet() bool {
 		o.plan.GroupingSets == nil && len(o.plan.GroupExprs) > 0 && !aggEmitFoundedDisabled
 }
 
-func newHashAgg(o *aggregateOp, ctx *Context) *hashAgg {
+// newHashAgg prepares the aggregation of o for the node p, which EXPLAIN shows.
+func newHashAgg(o *aggregateOp, ctx *Context, p optimizer.Node) *hashAgg {
 	h := &hashAgg{o: o, ctx: ctx, expect: float64(optimizer.EstimateRows(o.plan.Child))}
 	state := unsafe.Sizeof(aggRuntime{})
 	h.keepsRow = !aggregateBorrowsGatherRows(o.plan)
@@ -77,6 +108,13 @@ func newHashAgg(o *aggregateOp, ctx *Context) *hashAgg {
 		h.grows = h.keepsRow
 	}
 	h.reset()
+	if ctx.HashAggStats != nil {
+		h.stat = ctx.HashAggStats[p]
+		if h.stat == nil {
+			h.stat = &hashAggStat{batches: 1}
+			ctx.HashAggStats[p] = h.stat
+		}
+	}
 	return h
 }
 
@@ -182,6 +220,9 @@ func (h *hashAgg) fill(next func() (TupleSlot, error)) error {
 		}
 	}
 	h.files = nil
+	if h.stat != nil {
+		h.measure()
+	}
 	return nil
 }
 
@@ -254,8 +295,20 @@ func (h *hashAgg) numFiles() int {
 	return 1 << min(uint(math.Ceil(math.Log2(n))), 32-h.depth)
 }
 
-// nextRow returns the groups in memory and then those of the files.
+// nextRow returns the row of the next group.
 func (h *hashAgg) nextRow() (Row, error) {
+	gr, err := h.nextGroup()
+	if err != nil {
+		return nil, err
+	}
+	for i := range gr.plain {
+		gr.plain[i].load(&h.scratch[i])
+	}
+	return h.o.finalizeGroup(gr)
+}
+
+// nextGroup returns the groups in memory and then those of the files.
+func (h *hashAgg) nextGroup() (*groupRuntime, error) {
 	for h.next >= len(h.founded) {
 		if len(h.pending) == 0 {
 			h.reset()
@@ -275,10 +328,7 @@ func (h *hashAgg) nextRow() (Row, error) {
 	gr := h.founded[h.next]
 	h.founded[h.next] = nil
 	h.next++
-	for i := range gr.plain {
-		gr.plain[i].load(&h.scratch[i])
-	}
-	return h.o.finalizeGroup(gr)
+	return gr, nil
 }
 
 func (h *hashAgg) load(f aggFile) error {
@@ -292,6 +342,9 @@ func (h *hashAgg) load(f aggFile) error {
 		h.ctx.removeSpillFile(f.path)
 	}()
 	h.reset()
+	if h.stat != nil {
+		h.stat.batches++
+	}
 	h.depth, h.expect = f.depth, float64(f.rows)
 	h.slot.schema = h.o.child.Schema()
 	var row Row

@@ -138,7 +138,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if err != nil {
 			return nil, err
 		}
-		return maybeInstrument(p, newMaterializeOp(child), scope), nil
+		return maybeInstrument(p, &materializeOp{child: child, node: p}, scope), nil
 	case *optimizer.Project:
 		return buildProjectNode(p, bound, nil, scope)
 	case *optimizer.Filter:
@@ -449,6 +449,11 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		child, err := buildNode(p.Child, deformBoundFull, scope)
 		if err != nil {
 			return nil, err
+		}
+		if p.Hashed {
+			unique := newHashedDistinct(p, p.KeyCols, child)
+			unique.unordered = true
+			return maybeInstrument(p, unique, scope), nil
 		}
 		return maybeInstrument(p, newDistinctOnOp(p, child), scope), nil
 	case *optimizer.SetOp:
@@ -1238,7 +1243,7 @@ func RunFast(tree *opTreeSlab, rootIdx int32, ctx *Context) ([]Row, error) {
 }
 
 // stmtCTEScopeOp gives one statement execution its own CTE materialisations
-// (M0146-0059). ctx.CTERowCache and ctx.CTEStableCache are keyed by CTE
+// (M0146-0059). ctx.CTERowCache and ctx.startedCTEs are keyed by CTE
 // declaration, and a routine body's statements run on one Context, so a
 // second statement declaring `x` at the same position replayed the first
 // statement's rows. PG starts every statement with fresh CTE tuplestores.
@@ -1257,11 +1262,9 @@ func RunFast(tree *opTreeSlab, rootIdx int32, ctx *Context) ([]Row, error) {
 type stmtCTEScopeOp struct {
 	Operator
 	ctx    *Context
-	rows   map[string][]Row
-	stable map[string][]Row
+	rows   cteCache
+	ctes   cteCache
 	subs   map[optimizer.Expr]*subPlanHandle
-	// recursive are the statement's recursive WITH queries.
-	recursive map[string]*recursiveCTE
 	trig   stmtAfterTriggers
 	// held are the statement's tables.
 	held HeldTables
@@ -1297,22 +1300,19 @@ func (o *stmtCTEScopeOp) enter() func() {
 	if ctx == nil {
 		return func() {}
 	}
-	savedRows, savedStable := ctx.CTERowCache, ctx.CTEStableCache
+	savedRows, savedCTEs := ctx.CTERowCache, ctx.startedCTEs
 	savedSubs := ctx.SubPlanHandles
-	ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles = o.rows, o.stable, o.subs
-	savedRecursive := ctx.recursiveCTEs
-	ctx.recursiveCTEs = o.recursive
+	ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles = o.rows, o.ctes, o.subs
 	savedTrig := o.trig.swapIn(ctx)
 	return func() {
 		o.trig.swapOut(ctx, savedTrig)
-		o.rows, o.stable, o.subs = ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles
-		ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles = savedRows, savedStable, savedSubs
-		o.recursive, ctx.recursiveCTEs = ctx.recursiveCTEs, savedRecursive
+		o.rows, o.ctes, o.subs = ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles
+		ctx.CTERowCache, ctx.startedCTEs, ctx.SubPlanHandles = savedRows, savedCTEs, savedSubs
 	}
 }
 
 func (o *stmtCTEScopeOp) Open(ctx *Context) error {
-	o.ctx, o.rows, o.stable, o.recursive = ctx, nil, nil, nil
+	o.ctx, o.rows, o.ctes = ctx, nil, nil
 	if o.held.session == nil {
 		o.held = ctx.HoldTables()
 	}

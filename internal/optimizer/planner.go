@@ -3788,11 +3788,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if len(outerKeys) > 0 {
 			// M0141-S2b-1: let the ORDERED rel adjudicate BOTH
 			// `addDistinctPaths` candidates (hashed, unique-over-sorted)
-			// against outerKeys before falling back to the legacy
-			// single-node `distinctOutputSatisfiesOrder` check + always-Sort.
+			// against outerKeys before falling back to a Sort.
 			if built, ok := electOrderedDistinct(upper, spec, outerKeys, s.Pos(), plannerSet.costParams(), orderTupleFraction, orderLimitTuples); ok {
 				out = built
-			} else if !distinctOutputSatisfiesOrder(out, outerKeys) {
+			} else {
 				out = &Sort{pos: s.Pos(), Child: out, Keys: outerKeys}
 			}
 		}
