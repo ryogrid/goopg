@@ -1,0 +1,85 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s0_v s1_local s0_commit s1_commit
+step s0_v: UPDATE l SET v = 3 WHERE i < 3;
+step s1_local: SELECT l.*, ss.* FROM l LEFT JOIN (SELECT 13 k, t.v, coalesce(t.w, 'x') c FROM t WHERE t.i > 0) ss ON l.v = ss.v ORDER BY l.i FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_local: <... completed>
+i|v| k|v|c 
+-+-+--+-+--
+1|3|  | |  
+2|3|  | |  
+3|3|13|3|t3
+(3 rows)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_none s1_local s0_commit s1_commit
+step s0_none: UPDATE l SET v = 100 WHERE i < 3;
+step s1_local: SELECT l.*, ss.* FROM l LEFT JOIN (SELECT 13 k, t.v, coalesce(t.w, 'x') c FROM t WHERE t.i > 0) ss ON l.v = ss.v ORDER BY l.i FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_local: <... completed>
+i|  v| k|v|c 
+-+---+--+-+--
+1|100|  | |  
+2|100|  | |  
+3|  3|13|3|t3
+(3 rows)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_none s1_foreign s0_commit s1_commit
+step s0_none: UPDATE l SET v = 100 WHERE i < 3;
+step s1_foreign: SELECT l.*, ss.* FROM l LEFT JOIN (SELECT 13 k, t.v, coalesce(t.w, 'x') c FROM ft t WHERE t.i > 0) ss ON l.v = ss.v ORDER BY l.i FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_foreign: <... completed>
+i|  v| k|v|c 
+-+---+--+-+--
+1|100|  | |  
+2|100|  | |  
+3|  3|13|3|t3
+(3 rows)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_none s1_join s0_commit s1_commit
+step s0_none: UPDATE l SET v = 100 WHERE i < 3;
+step s1_join: SELECT l.*, ss.* FROM l LEFT JOIN (SELECT 13 k, t.v, coalesce(t.w || u.w, 'x') c FROM ft t JOIN fu u ON t.i = u.i) ss ON l.v = ss.v ORDER BY l.i FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_join: <... completed>
+i|  v| k|v|c   
+-+---+--+-+----
+1|100|  | |    
+2|100|  | |    
+3|  3|13|3|t3u3
+(3 rows)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_none s1_nested s0_commit s1_commit
+step s0_none: UPDATE l SET v = 100 WHERE i < 3;
+step s1_nested: SELECT l.*, ss.* FROM l LEFT JOIN (SELECT 13 k, t.v, b.w FROM t LEFT JOIN (SELECT i, 'q' w FROM u) b ON t.i = b.i AND b.i > 1) ss ON l.v = ss.v ORDER BY l.i FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_nested: <... completed>
+i|  v| k|v|w
+-+---+--+-+-
+1|100|  | | 
+2|100|  | | 
+3|  3|13|3|q
+(3 rows)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_none s1_inside s0_commit s1_commit
+step s0_none: UPDATE l SET v = 100 WHERE i < 3;
+step s1_inside: SELECT * FROM (SELECT 14 n, l.i, l.v FROM l) a LEFT JOIN (SELECT 13 k, t.v, coalesce(t.w, 'x') c FROM ft t) ss ON a.v = ss.v ORDER BY a.i FOR UPDATE OF a; <waiting ...>
+step s0_commit: COMMIT;
+step s1_inside: <... completed>
+ n|i|  v| k|v|c 
+--+-+---+--+-+--
+14|1|100|  | |  
+14|2|100|  | |  
+14|3|  3|13|3|t3
+(3 rows)
+
+step s1_commit: COMMIT;

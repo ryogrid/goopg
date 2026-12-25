@@ -1,0 +1,257 @@
+Nested Loop Semi Join
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  GroupAggregate
+        ->  Index Only Scan using ei_k on ei
+              Index Cond: (l_orderkey = 2)
+Nested Loop Semi Join
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  GroupAggregate
+        Filter: (sum(ei.qty) > '10'::numeric)
+        ->  Index Scan using ei_k on ei
+              Index Cond: (l_orderkey = 2)
+Nested Loop Semi Join
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  GroupAggregate
+        Filter: (sum(ei.qty) > '10'::numeric)
+        ->  Index Scan using ei_k on ei
+              Index Cond: (l_orderkey = 2)
+Nested Loop
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  GroupAggregate
+        ->  Index Scan using ei_k on ei
+              Index Cond: (l_orderkey = 2)
+Nested Loop Left Join
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  GroupAggregate
+        ->  Index Scan using ei_k on ei
+              Index Cond: (l_orderkey = 2)
+Nested Loop Semi Join
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  GroupAggregate
+        ->  Index Only Scan using ei_k on ei
+              Index Cond: (l_orderkey = 2)
+Nested Loop Anti Join
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  GroupAggregate
+        ->  Index Only Scan using ei_k on ei
+              Index Cond: (l_orderkey = 2)
+Sort
+  Sort Key: o_totalprice DESC, o_orderdate, o_orderkey, c
+  ->  Seq Scan on ej
+Sort
+  Sort Key: ej.o_totalprice DESC, ej.o_orderdate, ej.o_orderkey, ej.c
+  ->  HashAggregate
+        Group Key: ej.o_orderkey
+        ->  Hash Join
+              Hash Cond: (ei.l_orderkey = ej.o_orderkey)
+              ->  Seq Scan on ei
+              ->  Hash
+                    ->  Seq Scan on ej
+Hash Join
+  Hash Cond: (ej.o_orderkey = w1v.l_orderkey)
+  ->  Seq Scan on ej
+  ->  Hash
+        ->  Subquery Scan on w1v
+              ->  HashAggregate
+                    Group Key: ei.l_orderkey
+                    Filter: (sum(ei.qty) > '10'::numeric)
+                    ->  Seq Scan on ei
+Hash Join
+  Hash Cond: (ei.l_orderkey = ej.o_orderkey)
+  ->  HashAggregate
+        Group Key: ei.l_orderkey
+        Filter: (sum(ei.qty) > '10'::numeric)
+        ->  Seq Scan on ei
+  ->  Hash
+        ->  Seq Scan on ej
+              Filter: (c < 3)
+Hash Join
+  Hash Cond: (ej.c = w1v.l_orderkey)
+  ->  Seq Scan on ej
+  ->  Hash
+        ->  Subquery Scan on w1v
+              ->  HashAggregate
+                    Group Key: ei.l_orderkey
+                    Filter: (sum(ei.qty) > '90'::numeric)
+                    ->  Seq Scan on ei
+Hash Join
+  Hash Cond: (ei.l_orderkey = ej.o_orderkey)
+  ->  Hash Join
+        Hash Cond: (ei.l_orderkey = w1v.l_orderkey)
+        ->  Seq Scan on ei
+        ->  Hash
+              ->  Subquery Scan on w1v
+                    ->  HashAggregate
+                          Group Key: ei_1.l_orderkey
+                          Filter: (sum(ei_1.qty) > '185'::numeric)
+                          ->  Seq Scan on ei ei_1
+  ->  Hash
+        ->  Seq Scan on ej
+Nested Loop
+  ->  Nested Loop Semi Join
+        ->  Index Scan using ej_pkey on ej a
+              Index Cond: (o_orderkey = 2)
+        ->  GroupAggregate
+              ->  Index Only Scan using ei_k on ei
+                    Index Cond: (l_orderkey = 2)
+  ->  Seq Scan on ej b
+        Filter: (c = 2)
+Nested Loop Semi Join
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  Unique
+        ->  Sort
+              Sort Key: ei.l_orderkey
+              ->  Append
+                    ->  Index Only Scan using ei_k on ei
+                          Index Cond: (l_orderkey = 2)
+                    ->  Index Scan using ej_pkey on ej ej_1
+                          Index Cond: (o_orderkey = 2)
+                          Filter: (c < 3)
+Hash Join
+  Hash Cond: (ei.l_orderkey = ej.o_orderkey)
+  ->  HashAggregate
+        Group Key: ei.l_orderkey
+        ->  Append
+              ->  Seq Scan on ei
+              ->  Seq Scan on ej ej_1
+                    Filter: (c < 3)
+  ->  Hash
+        ->  Seq Scan on ej
+Hash Join
+  Hash Cond: (ej.c = q.l_orderkey)
+  ->  Seq Scan on ej
+  ->  Hash
+        ->  HashAggregate
+              Group Key: q.l_orderkey
+              ->  Subquery Scan on q
+                    ->  HashAggregate
+                          Group Key: ei.l_orderkey, (ei.x % 3)
+                          ->  Seq Scan on ei
+Nested Loop Semi Join
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 3)
+  ->  Nested Loop
+        ->  GroupAggregate
+              Filter: (sum(ei.qty) > '3'::numeric)
+              ->  Index Scan using ei_k on ei
+                    Index Cond: (l_orderkey = 3)
+        ->  Seq Scan on ej e
+              Filter: (c = 3)
+Nested Loop
+  ->  HashAggregate
+        Group Key: ei.l_orderkey
+        ->  Hash Join
+              Hash Cond: (ei.l_orderkey = e.c)
+              ->  HashAggregate
+                    Group Key: ei.l_orderkey
+                    ->  Seq Scan on ei
+              ->  Hash
+                    ->  Index Scan using ej_pkey on ej e
+                          Index Cond: (o_orderkey < 5)
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = ei.l_orderkey)
+1
+1
+0
+1
+5600
+5453
+10000
+10000
+10000
+1
+1
+1
+1
+Aggregate
+  ->  Nested Loop Semi Join
+        ->  Index Only Scan using ej_pkey on ej
+              Index Cond: (o_orderkey = $1)
+        ->  GroupAggregate
+              ->  Index Only Scan using ei_k on ei
+                    Index Cond: (l_orderkey = $1)
+Sort
+  Sort Key: c, d DESC, o_orderkey
+  ->  Seq Scan on ej
+Sort
+  Sort Key: (sum(o_totalprice)), d, c
+  ->  HashAggregate
+        Group Key: c, d
+        ->  Seq Scan on ej
+Sort
+  Sort Key: c, d
+  ->  HashAggregate
+        Group Key: c, d
+        ->  Seq Scan on ej
+Unique
+  ->  Sort
+        Sort Key: c, d, o_orderkey
+        ->  Seq Scan on ej
+Sort
+  Sort Key: (random()), c
+  ->  Seq Scan on ej
+Sort
+  Sort Key: c DESC, d
+  ->  Seq Scan on ej
+WindowAgg
+  Window: w1 AS (ORDER BY d, c ROWS UNBOUNDED PRECEDING)
+  ->  Sort
+        Sort Key: d, c
+        ->  Seq Scan on ej
+Sort
+  Sort Key: (generate_series(1, 2)), c
+  ->  ProjectSet
+        ->  Seq Scan on ej
+Limit
+  ->  Sort
+        Sort Key: c, d
+        ->  Seq Scan on ej
+Sort
+  Sort Key: ((c + d)), d, ((d + c))
+  ->  Seq Scan on ej
+Sort
+  Sort Key: c, d
+  ->  HashAggregate
+        Group Key: c, d
+        ->  Seq Scan on ej
+Sort
+  Sort Key: c, d
+  ->  MixedAggregate
+        Hash Key: c, d
+        Hash Key: c
+        Group Key: ()
+        ->  Seq Scan on ej
+19|19|19
+19|19|19
+19|19|19
+19|19|19
+19|19|19
+76|0
+75|0
+74|0
+73|0
+72|0
+1258065166
+Nested Loop Anti Join
+  Disabled: true
+  ->  Index Scan using ej_pkey on ej
+        Index Cond: (o_orderkey = 2)
+  ->  Nested Loop
+        Disabled: true
+        ->  Seq Scan on ej x
+              Filter: (c = 2)
+        ->  Materialize
+              ->  Index Only Scan using ei_k on ei e
+                    Index Cond: (l_orderkey = 2)
+0
+1
+1
+0

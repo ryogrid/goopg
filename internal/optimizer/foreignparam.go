@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -60,18 +61,19 @@ func (c *FdwRelContext) joinClauses() []FdwJoinClause {
 	nullable := false
 	// The conditions of an outer or anti join make no equivalence class, and
 	// they cannot move into the side whose rows it keeps.
-	var outerJoined, kept RelSet
+	var kept RelSet
+	var outerSides []RelSet
 	for _, sj := range s.joinInfoList {
 		if sj.Jointype == parser.JoinSemi {
 			continue
 		}
-		outerJoined |= sj.SynRighthand
+		outerSides = append(outerSides, sj.SynRighthand)
 		if relsSubset(c.Rel.Relids, sj.SynLefthand) {
 			kept |= sj.SynRighthand
 		}
 		if sj.Jointype == parser.JoinFull {
 			nullable, kept = true, kept|sj.SynLefthand|sj.SynRighthand
-			outerJoined |= sj.SynLefthand
+			outerSides = append(outerSides, sj.SynLefthand)
 		} else if sj.Jointype != parser.JoinAnti && relsSubset(c.Rel.Relids, sj.SynRighthand) {
 			nullable = true
 		}
@@ -87,8 +89,12 @@ func (c *FdwRelContext) joinClauses() []FdwJoinClause {
 		if nullable && c.keyOf(ri) == nil {
 			continue
 		}
+		// A condition between tables of the same side is one of an inner join.
+		crosses := slices.ContainsFunc(outerSides, func(side RelSet) bool {
+			return relsOverlap(ri.relids, side) && !relsSubset(ri.relids, side)
+		})
 		jc := FdwJoinClause{Expr: ri.clause, Outer: ri.relids &^ c.Rel.Relids,
-			Implied: ri.isEquijoin && !relsOverlap(ri.relids, outerJoined), ri: ri, class: ri.ecID}
+			Implied: ri.isEquijoin && !crosses, ri: ri, class: ri.ecID}
 		if ri.ecID == noEquivClass {
 			jc.class = -2 - i // goopg makes no class if the types' names differ
 		}
@@ -253,13 +259,14 @@ func (s *searchCtx) indexedKey(ri *restrictInfo, rel RelSet) bool {
 
 // MergeKeys returns the ascending orders by one key that a merge join of the
 // relation could use (get_useful_ecs_for_relation), except the one the query
-// asks for.
-func (c *FdwRelContext) MergeKeys() []PathKey {
+// asks for. outer has those that only clauses of outer joins need: PostgreSQL
+// takes these also if the key has one value.
+func (c *FdwRelContext) MergeKeys() (keys []PathKey, outer []bool) {
 	s := c.search
 	if s == nil || s.clauses == nil {
-		return nil
+		return nil, nil
 	}
-	var out []PathKey
+	out := keys
 	classes := map[int]bool{}
 	known := func(e Expr) bool {
 		for _, k := range out {
@@ -296,6 +303,7 @@ func (c *FdwRelContext) MergeKeys() []PathKey {
 		}
 		if !known(key) && !(len(c.QueryPathkeys) == 1 && exprEqual(key, c.QueryPathkeys[0].Expr)) {
 			out = append(out, PathKey{Expr: key, SortAsc: true})
+			outer = append(outer, ri.ecID == noEquivClass)
 		}
 	}
 	// `a LEFT JOIN b ON … AND a.x = 1`: a.x has a class of its own there.
@@ -305,12 +313,12 @@ func (c *FdwRelContext) MergeKeys() []PathKey {
 				rels, ok := relidsOfExpr(side[0], s.itemSpans)
 				none, constant := relidsOfExpr(side[1], s.itemSpans)
 				if key := orderedAs(side[0]); ok && constant && none == 0 && rels != 0 && relsSubset(rels, c.Rel.Relids) && !known(key) {
-					out = append(out, PathKey{Expr: key, SortAsc: true})
+					out, outer = append(out, PathKey{Expr: key, SortAsc: true}), append(outer, false)
 				}
 			}
 		}
 	}
-	return out
+	return out, outer
 }
 
 // JoinSelectivity is clauselist_selectivity for join clauses.
@@ -354,7 +362,7 @@ func createNestLoopForeignPlan(p *Path, innerPath *Path) (Node, outputLayout) {
 		Lateral:     true,
 		Left:        in.outer,
 		Right:       in.inner,
-		Predicate:   in.joinPredicate(kind, nil, p.Residual, p.ecClausesLast()),
+		Predicate:   in.joinPredicate(kind, nil, p.Residual, p.Jointype),
 		InnerUnique: p.InnerUnique,
 		NoMatch:     p.noMatch(),
 		schema:      in.publishedSchema(jt),

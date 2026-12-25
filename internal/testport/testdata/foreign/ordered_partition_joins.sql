@@ -1,0 +1,22 @@
+-- The shards sort the join of two partitions by o_c, which is equal to c_id of the ORDER BY.
+create extension postgres_fdw;
+do $$ begin execute format('create server opj foreign data wrapper postgres_fdw options (dbname %L, host %L, port %L)', current_database(), '127.0.0.1', current_setting('port')); end $$;
+create user mapping for current_user server opj options (user 'postgres', password_required 'false');
+create table opj_o0 (o_id int primary key, o_c int); create table opj_o1 (o_id int primary key, o_c int);
+create table opj_l0 (l_id int, qty int); create table opj_l1 (l_id int, qty int);
+create table opj_c (c_id int primary key, name text);
+insert into opj_o0 select i, i % 100 from generate_series(0, 2999) i; insert into opj_o1 select i, i % 100 from generate_series(3000, 5999) i;
+insert into opj_l0 select i % 3000, i % 7 from generate_series(0, 8999) i; insert into opj_l1 select i % 3000 + 3000, i % 7 from generate_series(0, 8999) i;
+insert into opj_c select i, 'name ' || i from generate_series(0, 99) i;
+create table opj_o (o_id int, o_c int) partition by range (o_id);
+create foreign table opj_of0 partition of opj_o for values from (0) to (3000) server opj options (table_name 'opj_o0');
+create foreign table opj_of1 partition of opj_o for values from (3000) to (6000) server opj options (table_name 'opj_o1');
+create table opj_l (l_id int, qty int) partition by range (l_id);
+create foreign table opj_lf0 partition of opj_l for values from (0) to (3000) server opj options (table_name 'opj_l0');
+create foreign table opj_lf1 partition of opj_l for values from (3000) to (6000) server opj options (table_name 'opj_l1');
+analyze opj_o0, opj_o1, opj_l0, opj_l1, opj_c, opj_o, opj_l;
+set enable_partitionwise_join = on; set enable_hashjoin = off; set enable_mergejoin = off; set max_parallel_workers_per_gather = 0;
+explain (costs off) select c_id, name, o_id, qty from opj_c join opj_o on c_id = o_c join opj_l on o_id = l_id order by c_id, o_id, qty limit 5;
+select c_id, name, o_id, qty from opj_c join opj_o on c_id = o_c join opj_l on o_id = l_id order by c_id, o_id, qty limit 5;
+explain (costs off) select c_id, name, o_id, qty from opj_c join opj_o on c_id = o_c join opj_l on o_id = l_id order by c_id desc, o_id, qty limit 5;
+select c_id, name, o_id, qty from opj_c join opj_o on c_id = o_c join opj_l on o_id = l_id order by c_id desc, o_id, qty limit 5;

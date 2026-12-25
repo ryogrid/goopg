@@ -22,8 +22,8 @@ func TestCostMaterialExpression(t *testing.T) {
 	in := Cost{Startup: 3.5, Total: 53.5} // run 50
 
 	// In-memory fit: no spill term.
-	tuples, avgVar, ncols := 1000.0, 64.0, 4
-	got := costMaterial(cp, in, tuples, avgVar, ncols)
+	tuples, width := 1000.0, 64
+	got := costMaterial(cp, in, tuples, width)
 	wantTotal := in.Total + 2*cp.cpuOperatorCost*tuples
 	if got.Startup != in.Startup {
 		t.Errorf("startup: got %v, want %v (pass-through)", got.Startup, in.Startup)
@@ -33,11 +33,11 @@ func TestCostMaterialExpression(t *testing.T) {
 	}
 
 	// Spill arm: nbytes > budget adds seq_page_cost per page.
-	tuples = float64(cp.workMem)/64 + 4096 // comfortably over budget at 64 B/row
-	got = costMaterial(cp, in, tuples, avgVar, ncols)
-	nbytes := relationByteSize(tuples, avgVar, ncols)
-	if nbytes <= float64(cp.workMem) {
-		t.Fatalf("fixture must spill: nbytes %v <= budget %v", nbytes, cp.workMem)
+	tuples = float64(cp.sortMem())/64 + 4096 // comfortably over budget at 64 B/row
+	got = costMaterial(cp, in, tuples, width)
+	nbytes := relationByteSize(tuples, width)
+	if nbytes <= float64(cp.sortMem()) {
+		t.Fatalf("fixture must spill: nbytes %v <= budget %v", nbytes, cp.sortMem())
 	}
 	wantTotal = in.Total + 2*cp.cpuOperatorCost*tuples + cp.seqPageCost*math.Ceil(nbytes/blockSizeBytes)
 	if math.Abs(got.Total-wantTotal) > 1e-9 {
@@ -52,15 +52,15 @@ func TestCostMaterialExpression(t *testing.T) {
 func TestMaterialRescanCostExpression(t *testing.T) {
 	cp := defaultCostParams()
 
-	rows, avgVar, ncols := 500.0, 40.0, 2
-	got := materialRescanCost(cp, rows, avgVar, ncols)
+	rows, width := 500.0, 40
+	got := materialRescanCost(cp, rows, width)
 	if want := cp.cpuOperatorCost * rows; math.Abs(got-want) > 1e-12 {
 		t.Errorf("in-memory rescan: got %v, want %v", got, want)
 	}
 
-	rows = float64(cp.workMem)/32 + 1024
-	nbytes := relationByteSize(rows, 32, 1)
-	got = materialRescanCost(cp, rows, 32, 1)
+	rows = float64(cp.sortMem())/32 + 1024
+	nbytes := relationByteSize(rows, 32)
+	got = materialRescanCost(cp, rows, 32)
 	want := cp.cpuOperatorCost*rows + cp.seqPageCost*math.Ceil(nbytes/blockSizeBytes)
 	if math.Abs(got-want) > 1e-9 {
 		t.Errorf("spilled rescan: got %v, want %v", got, want)
@@ -185,7 +185,7 @@ func TestPathRescanCostTuplestoreArms(t *testing.T) {
 	cteRel := &RelOptInfo{rangeTblEntry: rangeTblEntry{baseLeaf: &Filter{Child: &CTEScan{}}}}
 	cte := &Path{Kind: PathSeqScan, Rel: cteRel, Rows: 200, NCols: 2, Cost: Cost{Startup: 0, Total: 900}}
 	st, tot := pathRescanCost(cte, cp)
-	if want := tuplestoreRescanCost(cp, cte.Rows, pathAvgVarBytes(cte), pathNCols(cte)); st != 0 || math.Abs(tot-want) > 1e-12 {
+	if want := tuplestoreRescanCost(cp, cte.Rows, pathWidth(cte)); st != 0 || math.Abs(tot-want) > 1e-12 {
 		t.Errorf("CTE rescan: got (%v,%v), want (0,%v)", st, tot, want)
 	}
 	if want := cp.cpuTupleCost * 200; math.Abs(tot-want) > 1e-12 {

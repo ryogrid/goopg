@@ -693,8 +693,16 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// A condition above an outer join that reads its nullable side is delayed:
 	// distribute_qual_to_rels puts the outer join into its required_relids.
 	var delayed []delayedCondition
+	places := qualPlaces{}
+	for _, c := range whereConjuncts {
+		if body, ok := ctx.pulledQualCtx[c]; ok {
+			items, _ := scopeOfBindings(body, ctx)
+			places.add(c, items)
+		}
+	}
 	for _, q := range onQuals {
 		for _, c := range splitAnd(q.pred) {
+			places.add(c, q.scope)
 			if q.belowNullable != 0 {
 				rs, attributable := relidsWithSublinks(c, spans)
 				if !attributable || relsOverlap(rs, q.belowNullable) && sublinkReadsRow(c) {
@@ -711,7 +719,11 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	}
 	// deconstruct_distribute goes from the joins at the bottom to the WHERE clause,
 	// which gives the members of the equivalence classes their order.
-	conjuncts = append(conjuncts, whereConjuncts...)
+	conjuncts = places.inOrder(append(conjuncts, whereConjuncts...))
+	conjuncts = slices.DeleteFunc(conjuncts, func(e Expr) bool { // ON TRUE beside others
+		b, ok := e.(*BooleanConst)
+		return ok && b.Value
+	})
 	var stays []Expr
 	for _, c := range heldAbovePrefix {
 		if rs, ok := relidsWithSublinks(c, spans); ok && rs != 0 && !sublinkReadsRow(c) {
@@ -911,6 +923,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		}
 	}
 	if pu := ctx.jtPullup; pu != nil && pu.nLeaves > 0 {
+		pu.places = places
 		if !classifyPulledQuals(pu, nReal, spans, ctx, &conjuncts, &ojHeld, lateral, outerLinks) {
 			traceSeamDecline("pullup-classify", nrels, len(scans))
 			return node, pred, false
@@ -974,8 +987,12 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			links = append(links, lk)
 		}
 		derived, redundant := deriveOuterLinkConstants(links, conjuncts, spans, outerRefs)
+		derived = slices.DeleteFunc(derived, func(d Expr) bool { // pushValuesIntoSublinks
+			return slices.ContainsFunc(conjuncts, func(c Expr) bool { return exprEqual(c, d) })
+		})
 		conjuncts = append(slices.DeleteFunc(conjuncts, func(c Expr) bool { return redundant[c] }), derived...)
 	}
+	conjuncts = places.inOrder(conjuncts)
 	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, !ctx.existsSublinkBody, leafRangeRelSet(nReal, len(scans))|outerNullable)
 	// The join with a lateral leaf pushes its outer row below these conditions.
 	raised := func(from map[int]int) bool {
@@ -1223,6 +1240,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			return node, pred, false
 		}
 		bindings[i] = b
+		locals.byBinding[i] = withoutSubqueryChecks(locals.byBinding[i], b)
 		var local Expr
 		if preds := locals.byBinding[i]; len(preds) > 0 {
 			local = combineAnd(preds)

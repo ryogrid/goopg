@@ -244,12 +244,20 @@ func (s *searchCtx) uniqueKeyPairOf(ri *restrictInfo, outer, inner RelSet) (join
 	if p, ok := s.joinKeyPairOf(ri, outer, inner); ok || ri == nil || !ri.isEquijoin {
 		return p, ok
 	}
-	lr, lcol, lok, rr, rcol, rok := s.joinKeyOperandCols(ri)
-	if rok && relsSubset(ri.rightRelids, inner) && relsSubset(ri.leftRelids, outer) {
-		return joinKeyPair{rel: [2]int{-1, rr}, col: [2]string{"", rcol}, usable: true}, true
+	// The body of a pulled-up IN has no table whose columns the operand could be
+	// looked up in; its name is all that the proof needs.
+	column := func(key Expr) string {
+		if c, ok := BelowComparedCast(key).(*ColumnRef); ok {
+			return c.Name
+		}
+		return ""
 	}
-	if lok && relsSubset(ri.leftRelids, inner) && relsSubset(ri.rightRelids, outer) {
-		return joinKeyPair{rel: [2]int{lr, -1}, col: [2]string{lcol, ""}, usable: true}, true
+	at := bits.TrailingZeros32(uint32(inner))
+	if name := column(ri.rightKey); name != "" && relsSubset(ri.rightRelids, inner) && relsSubset(ri.leftRelids, outer) {
+		return joinKeyPair{rel: [2]int{-1, at}, col: [2]string{"", name}, usable: true}, true
+	}
+	if name := column(ri.leftKey); name != "" && relsSubset(ri.leftRelids, inner) && relsSubset(ri.rightRelids, outer) {
+		return joinKeyPair{rel: [2]int{at, -1}, col: [2]string{name, ""}, usable: true}, true
 	}
 	return joinKeyPair{}, false
 }

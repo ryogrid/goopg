@@ -55,6 +55,7 @@ type FdwUpper struct {
 	// ColumnAt says which column of the scan has an entry of these
 	// three lists, and TargetAt which one has all of a Target; -1 is none.
 	ColumnAt, TargetAt []int
+	above              []Expr // see target
 }
 
 // FdwGroupItem is an item of GROUP BY: column Column in the terms of Target, and
@@ -123,21 +124,28 @@ func (u *FdwUpper) toOutput(list []Expr) ([]Expr, error) {
 	out := make([]Expr, len(list))
 	for i, e := range list {
 		found := true
-		moved, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
-			cr, isCol := x.(*ColumnRef)
-			if !isCol {
-				return x
-			}
-			if cr.Index < 0 || cr.Index >= len(u.ColumnAt) || u.ColumnAt[cr.Index] < 0 {
+		at := func(i int) int {
+			if i < 0 || i >= len(u.ColumnAt) || u.ColumnAt[i] < 0 {
 				found = false
-				return x
+				return 0
 			}
-			return u.column(u.ColumnAt[cr.Index], cr.pos)
-		}})
-		if !ok || !found {
+			return u.ColumnAt[i]
+		}
+		r := newPlanRewriter(func(x Expr, depth int) (Expr, bool) {
+			if c, ok := x.(*ColumnRef); ok && depth == 0 {
+				return u.column(at(c.Index), c.pos), true
+			}
+			if o, ok := x.(*OuterColumnRef); ok && depth > 0 && o.Level == depth { // in a sublink of e
+				c := u.column(at(o.Index), o.pos)
+				o.Index, o.Name, o.Type, o.SourceTableIdx = c.Index, c.Name, c.Type, 0
+				return o, true
+			}
+			return x, false
+		})
+		out[i] = r.expr(e, 0)
+		if r.failed || !found {
 			return nil, &PlanError{Code: "XX000", Message: "an expression above a foreign grouping cannot be rewritten"}
 		}
-		out[i] = moved
 	}
 	return out, nil
 }
@@ -151,11 +159,17 @@ func (u *FdwUpper) target(i int) (Expr, error) {
 	if at := u.TargetAt[i]; at >= 0 {
 		return u.column(at, u.Target[i].Pos()), nil
 	}
-	out, err := u.toOutput(u.Target[i : i+1])
-	if err != nil {
-		return nil, err
+	if u.above == nil {
+		u.above = make([]Expr, len(u.Target))
 	}
-	return out[0], nil
+	if u.above[i] == nil { // once: a sublink is known by its address
+		out, err := u.toOutput(u.Target[i : i+1])
+		if err != nil {
+			return nil, err
+		}
+		u.above[i] = out[0]
+	}
+	return u.above[i], nil
 }
 
 // Grouping returns what the server computes for an upper relation and the node
@@ -390,7 +404,7 @@ func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat cat
 				inside = false
 			}
 		})
-		if !onlyInitPlans(e) || !inside {
+		if sublinkReadsParams(e) || !inside {
 			return nil, nil
 		}
 	}
@@ -736,6 +750,10 @@ func (q *foreignStage) pushGrouped(keys []SortKey, ordered bool, cat catalog.Cat
 	}
 	sortAt := make([]int, len(keys))
 	for i, k := range keys {
+		if q.sort != nil && len(q.sort.Keys) == len(keys) && q.sort.Keys[i].TargetRef > 0 {
+			sortAt[i] = q.sort.Keys[i].TargetRef - 1 // a sublink has no equal
+			continue
+		}
 		sortAt[i] = place(k.Expr)
 	}
 	c, err := groupForeign(q.agg, having, target, groupedLocal, cat)
@@ -941,6 +959,10 @@ func (p *Project) pushGroupingTarget(agg *Aggregate, having []Expr, sorted *Sort
 	}
 	at := make([]int, len(order))
 	for i, k := range order {
+		if sorted != nil && k.TargetRef > 0 {
+			at[i] = k.TargetRef - 1 // a sublink has no equal
+			continue
+		}
 		at[i] = place(k.Expr)
 	}
 	local := upperInputPathCost(p.Child)

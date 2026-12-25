@@ -102,7 +102,7 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		return nil, nil, err
 	}
 	if c.localPath != nil {
-		c.localPath = withoutQuals(c.localPath, fp.LocalQuals)
+		c.joinPath, c.localPath = c.localPath, withoutQuals(c.localPath, fp.LocalQuals)
 	}
 	if fp.LocalQuals, err = c.ToOutput(fp.LocalQuals); err != nil {
 		return nil, nil, err

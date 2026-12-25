@@ -128,7 +128,7 @@ func (s *searchCtx) joinForeignMembers(m, m1, m2 *relMember, clauses []*restrict
 		on = append(on, moved[original])
 	}
 	own.queryPathkeys = nil
-	for _, pk := range s.queryPathkeys {
+	for _, pk := range s.queryPathkeysIn(m.rel) {
 		e, ok := f.translate(pk.Expr)
 		if !ok {
 			own.queryPathkeys = nil

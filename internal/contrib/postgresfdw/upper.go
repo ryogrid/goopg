@@ -200,7 +200,7 @@ func (Routine) GetForeignFinalPath(c *optimizer.FdwRelContext, f *optimizer.FdwF
 		if p.rel.Kind == UpperRel {
 			x.sortKeys, ok = p.groupedSortKeys(f.SortKeys)
 		} else {
-			x.sortKeys, ok = p.remoteSortKeys(c, f.SortKeys)
+			x.sortKeys, ok = p.remoteSortKeys(c, f.SortKeys, false)
 		}
 		if !ok {
 			return nil, nil
