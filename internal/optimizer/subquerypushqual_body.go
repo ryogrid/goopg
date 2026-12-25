@@ -488,6 +488,9 @@ func (x *qualItem) collectArms(s *parser.SelectStmt, cat catalog.Catalog) bool {
 		}
 		a := &qualArm{stmt: s, targets: targets, cat: cat}
 		a.oneRow = len(s.GroupBy) == 0 && mayNeedAggregateStage(s, cat)
+		if a.oneRow && s.Having == nil && !selectHasOwnAgg(s, cat) {
+			return false // its aggregates belong to an outer query: HAVING would make one row of it
+		}
 		if s.With != nil && len(x.arms) == 0 && s.SetOp != nil {
 			return false // its names are visible in the other arms
 		}

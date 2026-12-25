@@ -64,8 +64,8 @@
 # ORDER BY ref_0."C 1";
 -                                               QUERY PLAN                                                
 ----------------------------------------------------------------------------------------------------------
-+                                            QUERY PLAN                                             
-+---------------------------------------------------------------------------------------------------
++                                                               QUERY PLAN                                                                
++-----------------------------------------------------------------------------------------------------------------------------------------
   Nested Loop
 -   Output: ref_0.c2, ref_0."C 1", (ref_0.c2), ref_1.c3, ref_0."C 1"
 -   ->  Nested Loop
@@ -80,28 +80,22 @@
 -               ->  Foreign Scan on public.ft1 ref_1
 -                     Output: ref_1.c3, ref_0.c2
 -                     Remote SQL: SELECT c3 FROM "S 1"."T 1" WHERE ((c3 = '00001'))
--   ->  Materialize
--         Output: ref_3.c3
--         ->  Foreign Scan on public.ft2 ref_3
-+   Output: ref_0.c2, (ref_0."C 1"), (ref_0.c2), ref_1.c3, ref_0."C 1"
++   Output: ref_0.c2, ref_0."C 1", ref_0.c2, ref_1.c3
 +   ->  Index Scan using t1_pkey on "S 1"."T 1" ref_0
 +         Output: ref_0."C 1", ref_0.c2, ref_0.c3, ref_0.c4, ref_0.c5, ref_0.c6, ref_0.c7, ref_0.c8
 +         Index Cond: (ref_0."C 1" < 10)
-+   ->  Hash Right Join
-+         Output: ref_1.c3, (ref_0.c2), ref_0."C 1"
-+         Hash Cond: (ref_1.c3 = ref_3.c3)
-+         Filter: (ref_1.c3 = '00001'::text)
-+         ->  Foreign Scan on public.ft1 ref_1
-+               Output: ref_1.c3, ref_0.c2
-+               Remote SQL: SELECT c3 FROM "S 1"."T 1"
-+         ->  Hash
-                Output: ref_3.c3
+    ->  Materialize
+-         Output: ref_3.c3
+-         ->  Foreign Scan on public.ft2 ref_3
+-               Output: ref_3.c3
 -               Remote SQL: SELECT c3 FROM "S 1"."T 1" WHERE ((c3 = '00001'))
 -(19 rows)
-+               ->  Foreign Scan on public.ft2 ref_3
-+                     Output: ref_3.c3
-+                     Remote SQL: SELECT c3 FROM "S 1"."T 1"
-+(17 rows)
++         Output: ref_1.c3
++         ->  Foreign Scan
++               Output: ref_1.c3
++               Relations: (public.ft1 ref_1) INNER JOIN (public.ft2 ref_3)
++               Remote SQL: SELECT r6.c3 FROM ("S 1"."T 1" r6 INNER JOIN "S 1"."T 1" r4 ON (((r4.c3 = '00001')) AND ((r6.c3 = '00001'))))
++(11 rows)
 #### 1557 epq,decided,output
 #   EXPLAIN (verbose, costs off)
 #   UPDATE ft2 SET c3 = 'bar'

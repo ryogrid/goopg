@@ -15,9 +15,6 @@ var fdwJoinDiffers = differs(map[string][]string{
 	"a hashed subquery is planned before the columns of the outer query are known, and its scan starts later": {
 		`SELECT x.id FROM t1 x WHERE x.id NOT IN (SELECT y.id FROM t2 y)`,
 	},
-	"another order of the conditions, the columns or the relations' numbers": {
-		`SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE EXISTS (SELECT 1 FROM t2 r LEFT JOIN t3 s ON r.a = s.id WHERE r.id = x.id AND s.a = 1)`,
-	},
 	"another plan": {
 		`SELECT x.id, y.id FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.tableoid IS NULL OR y.tableoid IS NULL ORDER BY 1, 2`,
 		`SELECT id, x.a FROM t1 x FULL JOIN t2 y USING (id) FULL JOIN t3 z USING (id) WHERE id > 5`,
