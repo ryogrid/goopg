@@ -79,7 +79,7 @@ func clusterRel(ctx *Context, tbl *catalog.Table, idx *catalog.Index, verbose bo
 	if err := w.swap(); err != nil {
 		return err
 	}
-	if err := o.rebuildAfterRewrite(tbl, int64(st.Live)); err != nil {
+	if err := o.rebuildAfterRewrite(tbl, int64(st.Live), false); err != nil {
 		return err
 	}
 	// Unlike a table that has new contents, this one is counted without an index.

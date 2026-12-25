@@ -493,7 +493,7 @@ func (o *ddlOp) rewriteWithColumn(tbl *catalog.Table, add *addedColumn, value fu
 		return err
 	}
 	tbl.Columns = newCols
-	return o.rebuildAfterRewrite(tbl, rows)
+	return o.rebuildAfterRewrite(tbl, rows, true)
 }
 
 var errRowFound = errors.New("row found")

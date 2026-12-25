@@ -359,10 +359,12 @@ func (o *ddlOp) finishRewrite(w *tableRewrite, rows int64) error {
 	if err := w.swap(); err != nil {
 		return err
 	}
-	return o.rebuildAfterRewrite(w.tbl, rows)
+	return o.rebuildAfterRewrite(w.tbl, rows, true)
 }
 
-func (o *ddlOp) rebuildAfterRewrite(tbl *catalog.Table, rows int64) error {
+// rebuildAfterRewrite makes the indexes again. checkUnique is false when the
+// rows are the ones the table had (finish_heap_swap's check_constraints).
+func (o *ddlOp) rebuildAfterRewrite(tbl *catalog.Table, rows int64, checkUnique bool) error {
 	// What follows reads the rows just written.
 	o.ctx.CommandCounterIncrement()
 	o.ctx.CmdID = o.ctx.GetCurrentCommandId(true)
@@ -370,7 +372,7 @@ func (o *ddlOp) rebuildAfterRewrite(tbl *catalog.Table, rows int64) error {
 	for _, idx := range idxs {
 		delete(o.ctx.pgKeyDescCache, idx.OID)
 	}
-	if err := (&reindexOp{ctx: o.ctx}).rebuildTableIndexes(tbl, 0); err != nil {
+	if err := (&reindexOp{ctx: o.ctx, skipChecks: !checkUnique}).rebuildTableIndexes(tbl, 0); err != nil {
 		return err
 	}
 	if err := setRewriteStats(o.ctx, tbl, len(idxs) > 0 && rows > 0, rows); err != nil {
@@ -386,7 +388,10 @@ func (o *ddlOp) truncateToNewFile(tbl *catalog.Table) error {
 	if err != nil {
 		return err
 	}
-	return o.finishRewrite(w, 0)
+	if err := w.swap(); err != nil {
+		return err
+	}
+	return o.rebuildAfterRewrite(tbl, 0, false)
 }
 
 // moveTable is ATExecSetTableSpace: the pages go to a new file in another
@@ -616,7 +621,7 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 	if err := forgetIndexStatistics(ctx, tbl, col); err != nil {
 		return err
 	}
-	if err := o.rebuildAfterRewrite(tbl, rows); err != nil {
+	if err := o.rebuildAfterRewrite(tbl, rows, true); err != nil {
 		return err
 	}
 	if err := rewriteTableCatalogRows(ctx, tbl); err != nil {
