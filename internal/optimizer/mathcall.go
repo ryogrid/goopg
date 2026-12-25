@@ -156,7 +156,7 @@ func checkBuiltinCall(fc *FuncCall, called parser.ObjectName, variadic bool, cat
 	given := argTyper{c}.args(fc.Args)
 	fn, err := c.ResolveFunction(parsefunc.FuncName{Schema: called.Schema, Name: called.Name, Variadic: variadic}, given)
 	var e *parsefunc.Error
-	if errors.As(err, &e) && e.Code != "42883" && (e.Code != "42725" || called.Name != "extract") {
+	if errors.As(err, &e) && e.Code != "42883" && (e.Code != "42725" || called.Name != "extract" && slices.ContainsFunc(fc.Args, func(a Expr) bool { return !isUntypedLiteral(a) })) {
 		return nil // the types of goopg are not certain enough for these
 	}
 	if err != nil {
@@ -189,7 +189,7 @@ func checkBuiltinCall(fc *FuncCall, called parser.ObjectName, variadic bool, cat
 		if t := exprType(fc).Name; t == UnknownTypeName && !parsefunc.IsPolymorphic(fn.Result) {
 			fc.ResultType = c.GoopgTypeName(fn.Result)
 		}
-		return nil
+		return coerceLiteralArgs(fc, fn, c, given, cat)
 	}
 	if call.Proc != 0 && slices.ContainsFunc(fn.Declared, parsefunc.IsPolymorphic) {
 		actual := make([]uint32, len(given))
@@ -227,6 +227,36 @@ func checkBuiltinCall(fc *FuncCall, called parser.ObjectName, variadic bool, cat
 	}
 	call.Result = c.GoopgTypeName(fn.Result)
 	fc.Args, fc.Math = args, call
+	return nil
+}
+
+// coerceLiteralArgs gives the untyped literals among the arguments of a function that
+// the executor calls by name the types of the parameters. Such a function took '2'
+// for a number that is missing, and returned NULL.
+func coerceLiteralArgs(fc *FuncCall, fn *parsefunc.Function, c *parsefunc.Catalog, given []parsefunc.Arg, cat catalog.Catalog) error {
+	if len(fn.Declared) < len(given) || !slices.ContainsFunc(fc.Args, func(a Expr) bool { return openLiteral(a) != nil }) {
+		return nil
+	}
+	actual := make([]uint32, len(given))
+	for i, g := range given {
+		actual[i] = g.Type
+	}
+	t := newLiteralTyper(cat)
+	args := slices.Clone(fc.Args)
+	for i := range args {
+		want := fn.Declared[i]
+		if parsefunc.IsPolymorphic(want) {
+			want = c.EnforceGenericTypeConsistency(slices.Clone(actual), slices.Clone(fn.Declared[:len(actual)]), want)
+		}
+		info := c.Type(want)
+		if info == nil || info.TypType == 'p' || strings.HasPrefix(info.Name, "reg") {
+			continue // the functions look up the name of a relation themselves
+		}
+		if err := t.coerce(&args[i], want); err != nil {
+			return err
+		}
+	}
+	fc.Args = args
 	return nil
 }
 

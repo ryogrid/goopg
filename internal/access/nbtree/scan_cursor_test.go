@@ -164,9 +164,8 @@ func TestScanCursorExclusiveBounds(t *testing.T) {
 	}
 }
 
-// TestScanCursorEmpty covers ranges that match nothing — both before the
-// first key and past the rightmost leaf — and a leaf filter that declines
-// every block.
+// TestScanCursorEmpty covers ranges that match nothing, before the first
+// key and past the rightmost leaf.
 func TestScanCursorEmpty(t *testing.T) {
 	bt, _, cleanup := newTestTree(t)
 	defer cleanup()
@@ -185,67 +184,5 @@ func TestScanCursorEmpty(t *testing.T) {
 	keys, _, _, _ := drainCursor(t, cur)
 	if len(keys) != 0 {
 		t.Fatalf("out-of-range cursor delivered %v", keys)
-	}
-
-	// Leaf filter declining everything.
-	cur, err = bt.NewScanCursor(EncodeInt4(0), EncodeInt4(499), false, false,
-		func(storage.BlockNumber) bool { return false })
-	if err != nil {
-		t.Fatal(err)
-	}
-	keys, _, _, _ = drainCursor(t, cur)
-	if len(keys) != 0 {
-		t.Fatalf("filter-declined cursor delivered %v", keys)
-	}
-}
-
-// TestScanCursorLeafFilterPartition splits the leaf chain between two
-// cursors via complementary block filters (the Gather leaf-ownership
-// mechanism, C-19c) and checks their union equals the unfiltered scan.
-func TestScanCursorLeafFilterPartition(t *testing.T) {
-	bt, _, cleanup := newTestTree(t)
-	defer cleanup()
-
-	const N = 1200
-	for i := 0; i < N; i++ {
-		if err := bt.Insert(EncodeInt4(int32(i)), storage.ItemPointer{Block: storage.BlockNumber(i + 1), Offset: 1}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	lo, hi := EncodeInt4(0), EncodeInt4(int32(N-1))
-
-	var all []int32
-	if err := bt.RangeScan(lo, hi, func(key []byte, _ storage.ItemPointer) (bool, error) {
-		k, _ := DecodeInt4(key)
-		all = append(all, k)
-		return true, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	even, err := bt.NewScanCursor(lo, hi, false, false, func(b storage.BlockNumber) bool { return b%2 == 0 })
-	if err != nil {
-		t.Fatal(err)
-	}
-	odd, err := bt.NewScanCursor(lo, hi, false, false, func(b storage.BlockNumber) bool { return b%2 == 1 })
-	if err != nil {
-		t.Fatal(err)
-	}
-	eKeys, _, _, _ := drainCursor(t, even)
-	oKeys, _, _, _ := drainCursor(t, odd)
-
-	merged := append(append([]int32{}, eKeys...), oKeys...)
-	// Sort-free check: every key in `all` appears exactly once in merged.
-	got := make(map[int32]int, len(merged))
-	for _, k := range merged {
-		got[k]++
-	}
-	if len(merged) != len(all) {
-		t.Fatalf("partitioned union has %d entries, want %d", len(merged), len(all))
-	}
-	for _, k := range all {
-		if got[k] != 1 {
-			t.Fatalf("key %d appears %d times in partitioned union", k, got[k])
-		}
 	}
 }

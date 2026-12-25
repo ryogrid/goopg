@@ -1,0 +1,107 @@
+-- A column that a data-modifying WITH query does not have is not ambiguous.
+create table a (id int, k int, v int, s text);
+CREATE TABLE
+create table b (id int, k int, w int, s text);
+CREATE TABLE
+create table d (k int, n numeric, s text);
+CREATE TABLE
+insert into b values (1,1,1,'a'); insert into d values (1,1,'a'); insert into a values (1,1,1,'a');
+INSERT 0 1
+INSERT 0 1
+INSERT 0 1
+with w1 as (select id from a) select count(distinct w) from d t6 left join w1 t7 on t6.k = t7.id join b t8 on t6.k = t8.id;
+ count 
+-------
+     1
+(1 row)
+
+select count(distinct w) from d t6 left join a t7 on t6.k = t7.id join b t8 on t6.k = t8.id;
+ count 
+-------
+     1
+(1 row)
+
+select count(distinct w) from d t6 join b t8 on t6.k = t8.id;
+ count 
+-------
+     1
+(1 row)
+
+select count(w) from d t6 left join a t7 on t6.k = t7.id join b t8 on t6.k = t8.id;
+ count 
+-------
+     1
+(1 row)
+
+select t9.m from (select (t8.id)::int as k, count(distinct w) as m, max(t6.s) as u from d t6 left join a t7 on t6.k = t7.id join b t8 on t6.k = t8.id group by 1) t9;
+ m 
+---
+ 1
+(1 row)
+
+update a t5 set v = t5.id from (select (t8.id)::int as k, count(distinct w) as m, max(t6.s) as u from d t6 left join a t7 on t6.k = t7.id join b t8 on t6.k = t8.id group by 1) t9 where t5.k = t9.k;
+UPDATE 1
+with w1 as (select id from a), w2 as (update a t5 set v = t5.id from (select (t8.id)::int as k, count(distinct w) as m from d t6 left join w1 t7 on t6.k = t7.id join b t8 on t6.k = t8.id group by 1) t9 where t5.k = t9.k returning t5.id) select * from w2;
+ id 
+----
+  1
+(1 row)
+
+with w1 as (update a set k = k returning id), w2 as (update a t5 set v = t5.id from (select (t8.id)::int as k, count(distinct w) as m from d t6 left join w1 t7 on t6.k = t7.id join b t8 on t6.k = t8.id group by 1) t9 where t5.k = t9.k returning t5.id) select * from w2;
+ id 
+----
+(0 rows)
+
+with w1 as (update a set k = k returning id) select w from w1 join b on true;
+ w 
+---
+ 1
+(1 row)
+
+with w1 as (update a set k = k returning id) select w1.id, b.id, w from w1, b, d;
+ id | id | w 
+----+----+---
+  1 |  1 | 1
+(1 row)
+
+with w1 as (update a set k = k returning id) select id from w1, b;
+ERROR:  column reference "id" is ambiguous
+LINE 1: ...th w1 as (update a set k = k returning id) select id from w1...
+                                                             ^
+with w1 as (update a set k = k returning id), w2 as (delete from a returning id, k as w) select w from w1, b, w2;
+ERROR:  column reference "w" is ambiguous
+LINE 1: ...w2 as (delete from a returning id, k as w) select w from w1,...
+                                                             ^
+with w1 as (update a set k = k returning id), w2 as (insert into a values (3) returning *) select v from w1, w2;
+ v 
+---
+  
+(1 row)
+
+with w1 as (update a set k = k returning id), w2 as (insert into a values (4) returning *) select id from w1, w2;
+ERROR:  column reference "id" is ambiguous
+LINE 1: ... as (insert into a values (4) returning *) select id from w1...
+                                                             ^
+with w1 as (update a set k = k returning id) select zz from w1, b;
+ERROR:  column "zz" does not exist
+LINE 1: ...th w1 as (update a set k = k returning id) select zz from w1...
+                                                             ^
+with w1 as (update a set k = k returning id) select (select w) from w1, b;
+ w 
+---
+ 1
+ 1
+(2 rows)
+
+with w1 as (update a set k = k returning id) select w, count(*) from w1 join b on true group by w order by w;
+ w | count 
+---+-------
+ 1 |     2
+(1 row)
+
+with w1 as (update a set k = k returning id) select id, w from w1 join b using (id) where w = 1;
+ id | w 
+----+---
+  1 | 1
+(1 row)
+

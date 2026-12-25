@@ -1848,9 +1848,20 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 // its GOOPG_JOINTREE_PIPELINE selection knob were deleted by M0145-0008's
 // legacy-deletion slices.
 func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
+	// The use is that of s: neither that of its WITH queries nor of the operands of a
+	// set operation, which compares all columns, also those that are not read above.
+	use := plannerSet.subquery
+	plannerSet.subquery = nil
+	if s.SetOp != nil || s.SetOpOperand != nil {
+		use = nil
+	}
 	checkInterrupts(plannerSet.ctx)
 	tupleFraction := plannerSet.TupleFraction
 	plannerSet.TupleFraction = 0
+	// The body of a view has not been analyzed.
+	if err := analyzer.ResolveNamedWindows(s); err != nil {
+		return nil, err
+	}
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
 	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || st.passMarks || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
@@ -2349,8 +2360,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		!mayNeedAggregateStage(s, cat) && !needsWindowStage(s)
 	plannerSet.appendrelMember = false
 	plannerSet.appendrelLabel = false
-	use := plannerSet.subquery
-	plannerSet.subquery = nil
 	// The same one-scope bound for the mark of an EXISTS body.
 	existsSublinkBody := plannerSet.existsSublinkBody
 	plannerSet.existsSublinkBody = false
@@ -8103,6 +8112,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	}
 	type unnestEntry struct {
 		colIdx   int
+		pos      int
 		arrExpr  parser.Expr
 		castType string // element-level cast type (e.g. "int4"); empty = no cast. M0097-0035.
 		funcName string // the SQL function the unnest stands in for (string_to_table); "" = unnest
@@ -8154,7 +8164,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				return nil, &PlanError{Pos: fc.Pos(), Code: "42883",
 					Message: "unnest requires exactly 1 argument"}
 			}
-			unnests = append(unnests, unnestEntry{colIdx: i, arrExpr: fc.Args[0], castType: srfCastType})
+			unnests = append(unnests, unnestEntry{colIdx: i, pos: fc.Pos(), arrExpr: fc.Args[0], castType: srfCastType})
 			continue
 		}
 		// regexp_matches(string, pattern[, flags]) → setof text[], one row
@@ -8386,7 +8396,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			}
 			args[j] = r
 		}
-		if err := checkGenerateSeriesArgs(args, e.pos); err != nil {
+		if err := coerceSetFuncArgs(ctx.cat, "generate_series", args, e.pos); err != nil {
 			return nil, err
 		}
 		srfCols[k] = newGenerateSeriesCol(e.colIdx, args)
@@ -8424,6 +8434,11 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		arrResolved, err := resolve(u.arrExpr)
 		if err != nil {
 			return nil, err
+		}
+		if u.funcName == "" {
+			if err := coerceSetFuncArgs(ctx.cat, "unnest", []Expr{arrResolved}, u.pos); err != nil {
+				return nil, err
+			}
 		}
 		castType := u.castType
 		if castType == "" {
@@ -8884,7 +8899,7 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 			return nil, rangeBinding{}, err
 		}
 	}
-	if err := checkGenerateSeriesArgs(seriesArgs, tf.Pos()); err != nil {
+	if err := coerceSetFuncArgs(cat, tf.Name, seriesArgs, tf.Pos()); err != nil {
 		return nil, rangeBinding{}, err
 	}
 	series := newGenerateSeriesCol(0, seriesArgs)
@@ -9001,6 +9016,14 @@ func planGenerateSubscripts(rv parser.RangeVar, cat catalog.Catalog, sourceIdx i
 			return nil, rangeBinding{}, err
 		}
 	}
+	args := []Expr{arrExpr, dimExpr, revExpr}[:len(tf.Args)]
+	if err := coerceSetFuncArgs(cat, tf.Name, args, tf.Pos()); err != nil {
+		return nil, rangeBinding{}, err
+	}
+	arrExpr, dimExpr = args[0], args[1]
+	if len(args) == 3 {
+		revExpr = args[2]
+	}
 	alias := rv.Alias
 	if alias == "" {
 		alias = "generate_subscripts"
@@ -9115,6 +9138,9 @@ func planFromUnnest(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 		// Single-arg form (original behaviour).
 		arrExpr, err := resolveExpr(tf.Args[0], ctx)
 		if err != nil {
+			return nil, rangeBinding{}, err
+		}
+		if err := coerceSetFuncArgs(cat, tf.Name, []Expr{arrExpr}, tf.Pos()); err != nil {
 			return nil, rangeBinding{}, err
 		}
 		colName := alias
@@ -9354,6 +9380,9 @@ func planScalarFuncScan(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16
 		}
 		args = append(args, pa)
 	}
+	if err := coerceSetFuncArgs(cat, tf.Name, args, tf.Pos()); err != nil {
+		return nil, rangeBinding{}, err
+	}
 	fc := &FuncCall{pos: tf.Pos(), Name: strings.ToLower(tf.Name), Args: args}
 	schema := Schema{SchemaColumn{Name: colName, Type: catalog.Type{Name: colType}, SourceTableIdx: sourceIdx}}
 	tbl := &catalog.Table{
@@ -9383,6 +9412,9 @@ func planRecordFuncScan(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16
 			return nil, rangeBinding{}, err
 		}
 		args = append(args, pa)
+	}
+	if err := coerceSetFuncArgs(cat, tf.Name, args, tf.Pos()); err != nil {
+		return nil, rangeBinding{}, err
 	}
 	names := append([]string(nil), colNames...)
 	for i := range names {
@@ -10701,6 +10733,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 		if err != nil {
 			return WindowFunc{}, err
 		}
+		if err := castAggregateArgs(inputCtx.cat, fc.Pos(), fc.Name, &argResolved); err != nil {
+			return WindowFunc{}, err
+		}
 		inputTyp := exprType(argResolved)
 		outTyp, _ := plainAggregateType(inputCtx.cat, name, argResolved)
 		return WindowFunc{pos: fc.Pos(), Name: name, Type: outTyp, Args: []Expr{argResolved}, Filter: filterExpr, InputType: inputTyp}, nil
@@ -10737,6 +10772,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 		}
 		argResolved, err := resolveExprForWindowInput(fc.Args[0], inputCtx, agg)
 		if err != nil {
+			return WindowFunc{}, err
+		}
+		if err := castAggregateArgs(inputCtx.cat, fc.Pos(), fc.Name, &argResolved); err != nil {
 			return WindowFunc{}, err
 		}
 		return WindowFunc{pos: fc.Pos(), Name: name, Type: catalog.Type{Name: "int4"}, Args: []Expr{argResolved}}, nil

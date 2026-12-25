@@ -101,7 +101,7 @@ func attachParallelBitmapScan(op Operator, st *parallelBitmapState) bool {
 }
 
 // attachParallelIndexScan is attachParallelScan for an index or index-only
-// scan: each participant processes the leaf pages it claims.
+// scan: the participants share the position in the index.
 func attachParallelIndexScan(op Operator, st *parallelIndexScanState) bool {
 	if st == nil {
 		return false

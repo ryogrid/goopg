@@ -14,9 +14,11 @@ package executor
 // complete description of the work split.
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 
+	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -262,91 +264,50 @@ func (s *parallelScanState) claimed() uint64 {
 	return s.next.Load()
 }
 
-// parallelIndexScanState is the work queue for one parallel index-only scan.
-//
-// It partitions by index LEAF BLOCK rather than heap block, because that is the
-// unit an index scan walks: `nbtree.ScanPos.Blk` names the leaf every entry
-// came from, so a worker decides "mine or not" per page with no extra I/O.
-//
-// Divergence from PostgreSQL, stated because it is real: PG's parallel btree
-// scan (`_bt_parallel_seize`) hands each worker the NEXT leaf page, so a worker
-// walks only its own. goopg's workers each walk the whole leaf chain and skip
-// blocks another worker claimed — the descent is duplicated N times, while the
-// per-entry work (visibility, decode, materialisation) is partitioned once.
-//
-// The claim is first-come, and that is what makes it CORRECT rather than merely
-// fast: `LoadOrStore` reports loaded=false to exactly one caller per block, so
-// every leaf is processed by exactly one worker. None can be dropped (some
-// worker always reaches it) and none duplicated (only the first claimer
-// proceeds). The seq-scan allocator gets that from an atomic counter; this gets
-// it from the map.
+// parallelIndexScanState is what the participants of one parallel index or
+// index-only scan share: a position (nbtree.ParallelScan) for each range of the
+// index that the scan reads. That is one, or one for each element of an array or
+// each prefix of a skip scan that is looked up by itself.
 type parallelIndexScanState struct {
-	claimed sync.Map // storage.BlockNumber -> struct{}
-	blocks  atomic.Uint64
+	mu     sync.Mutex
+	ranges map[string]*nbtree.ParallelScan
 }
 
 func newParallelIndexScanState() *parallelIndexScanState { return &parallelIndexScanState{} }
 
-// claimLeaf reports whether the calling worker owns leaf block blk. Exactly one
-// worker is told yes for any given block.
-//
-// A nil receiver answers YES for every block — the serial case, which is what
-// leaves every non-parallel caller of the scan loop unchanged.
-func (s *parallelIndexScanState) claimLeaf(blk storage.BlockNumber) bool {
+// scan returns the shared position in the range [lo, hi], nil if the scan is not
+// parallel. The participants do not have to come to the ranges in the same order,
+// and a range that comes twice is read once.
+func (s *parallelIndexScanState) scan(lo, hi []byte, loExcl, hiExcl bool) *nbtree.ParallelScan {
 	if s == nil {
-		return true
+		return nil
 	}
-	if _, loaded := s.claimed.LoadOrStore(blk, struct{}{}); loaded {
-		return false
+	key := fmt.Sprintf("%t %t %t %t %d ", lo == nil, hi == nil, loExcl, hiExcl, len(lo)) + string(lo) + string(hi)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.ranges[key]
+	if p == nil {
+		p = &nbtree.ParallelScan{}
+		if s.ranges == nil {
+			s.ranges = map[string]*nbtree.ParallelScan{}
+		}
+		s.ranges[key] = p
 	}
-	s.blocks.Add(1)
-	return true
+	return p
 }
 
-// claimedBlocks reports how many leaf blocks have been handed out, for tests
-// and instrumentation.
-func (s *parallelIndexScanState) claimedBlocks() uint64 {
+// pages is the number of leaf pages that the participants have read.
+func (s *parallelIndexScanState) pages() uint64 {
 	if s == nil {
 		return 0
 	}
-	return s.blocks.Load()
-}
-
-// leafClaimMemo is one worker's cached view of the shared leaf-claim set: the
-// verdict per leaf, and the most recent one. The shared claim is a sync.Map
-// operation and a range scan visits ~300 entries per leaf, so consulting it
-// per ENTRY made the parallel index-only scan 3.5x SLOWER than serial (q16
-// 1.6s -> 5.7s). A btree scan walks leaves in key order, so the common case
-// is "same block as the last entry" and costs one comparison. The map is kept
-// so revisiting a block reuses this worker's OWN verdict rather than
-// re-asking the shared set, which would answer "already claimed" about our
-// own claim and silently drop rows.
-//
-// C-19c: extracted from indexOnlyScanOp's fields so the plain index scan
-// (indexScanOp) partitions by the same memo rather than a re-typed sibling.
-type leafClaimMemo struct {
-	owned     map[storage.BlockNumber]bool
-	last      storage.BlockNumber
-	lastOwned bool
-	lastValid bool
-}
-
-// owns reports whether this worker processes entries from leaf block blk,
-// memoising the shared claim. A nil st answers YES for every block (serial).
-func (m *leafClaimMemo) owns(st *parallelIndexScanState, blk storage.BlockNumber) bool {
-	if m.lastValid && m.last == blk {
-		return m.lastOwned
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := uint64(0)
+	for _, p := range s.ranges {
+		n += p.Pages()
 	}
-	owned, seen := m.owned[blk]
-	if !seen {
-		owned = st.claimLeaf(blk)
-		if m.owned == nil {
-			m.owned = make(map[storage.BlockNumber]bool, 64)
-		}
-		m.owned[blk] = owned
-	}
-	m.last, m.lastOwned, m.lastValid = blk, owned, true
-	return owned
+	return n
 }
 
 // parallelClaimSet is the COMPLETE set of shared work-claim state a Gather (or
@@ -374,8 +335,7 @@ type parallelClaimSet struct {
 	// Unlike the others it is nil until prebuildBitmap runs, because the leader
 	// must build the TIDBitmap once before fan-out.
 	pbm *parallelBitmapState
-	// pidx is the shared leaf-block claim set for a parallel index or
-	// index-only scan (M0134-0189, C-19c).
+	// pidx is the shared position of a parallel index or index-only scan.
 	pidx *parallelIndexScanState
 
 	// setOpLeft / setOpRight (M0140-0006c) are the INDEPENDENT claim state
