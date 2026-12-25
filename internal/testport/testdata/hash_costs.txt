@@ -95,3 +95,37 @@ Nested Loop  (cost=0.00..902569.69 rows=20046000)
   ->  Seq Scan on l0  (cost=0.00..463.69 rows=30069)
   ->  Materialize  (cost=0.00..41.00 rows=2000)
         ->  Seq Scan on c  (cost=0.00..31.00 rows=2000)
+Sort
+  Output: l.line, (sum((l.qty * o.ck)))
+  Sort Key: (sum((l.qty * o.ck))) DESC
+  ->  Finalize GroupAggregate
+        Output: l.line, sum((l.qty * o.ck))
+        Group Key: l.line
+        ->  Sort
+              Output: l.line, (PARTIAL sum((l.qty * o.ck)))
+              Sort Key: l.line
+              ->  Append
+                    ->  Partial HashAggregate
+                          Output: l.line, PARTIAL sum((l.qty * o.ck))
+                          Group Key: l.line
+                          ->  Hash Join
+                                Output: l.line, l.qty, o.ck
+                                Hash Cond: (l.ok = o.ok)
+                                ->  Seq Scan on public.l0 l
+                                      Output: l.line, l.qty, l.ok
+                                ->  Hash
+                                      Output: o.ck, o.ok
+                                      ->  Seq Scan on public.o0 o
+                                            Output: o.ck, o.ok
+                    ->  Partial HashAggregate
+                          Output: l_1.line, PARTIAL sum((l_1.qty * o_1.ck))
+                          Group Key: l_1.line
+                          ->  Hash Join
+                                Output: l_1.line, l_1.qty, o_1.ck
+                                Hash Cond: (l_1.ok = o_1.ok)
+                                ->  Seq Scan on public.l1 l_1
+                                      Output: l_1.line, l_1.qty, l_1.ok
+                                ->  Hash
+                                      Output: o_1.ck, o_1.ok
+                                      ->  Seq Scan on public.o1 o_1
+                                            Output: o_1.ck, o_1.ok

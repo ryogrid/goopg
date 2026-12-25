@@ -59,3 +59,8 @@ SET hash_mem_multiplier = 8.0;
 SELECT plan('SELECT * FROM l0 ORDER BY qty');
 SET enable_hashjoin = off; SET enable_mergejoin = off;
 SELECT plan('SELECT * FROM c JOIN l0 ON ck < qty');
+RESET ALL; SET max_parallel_workers_per_gather = 0;
+
+-- Every partition returns the columns for its partial groups in the same order.
+SET enable_partitionwise_join = on; SET enable_partitionwise_aggregate = on;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT l.line, sum(l.qty * o.ck) FROM o JOIN l ON l.ok = o.ok GROUP BY l.line ORDER BY 2 DESC;

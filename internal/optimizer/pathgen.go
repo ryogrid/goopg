@@ -138,13 +138,13 @@ func addHashJoinPathPair(joinRel, probe, build *RelOptInfo, p, b *Path, cp costP
 		qualPerTuple: joinQualPerTuple(cp, residual),
 		outer:        p.Cost, inner: b.Cost,
 		outerRows: p.Rows, innerRows: b.Rows,
-		outputRows:      joinRel.Rows,
-		numHashClauses:  len(keys),
-		hashQualCost:    hashClausesPerTuple(cp, keys),
-		innerBuckets:    innerBuckets,
-		final:           final,
-		outerWidth:      pathWidth(p),
-		innerWidth:      pathWidth(b),
+		outputRows:     joinRel.Rows,
+		numHashClauses: len(keys),
+		hashQualCost:   hashClausesPerTuple(cp, keys),
+		innerBuckets:   innerBuckets,
+		final:          final,
+		outerWidth:     pathWidth(p),
+		innerWidth:     pathWidth(b),
 		// take2 P4-01: column counts come from the PATHS, falling back to the
 		// rels. The previous comment here read "Column counts come from the
 		// RELS, not the paths: a parameterised path returns fewer ROWS than
