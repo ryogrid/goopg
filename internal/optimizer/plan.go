@@ -3907,6 +3907,7 @@ type Transaction struct {
 	ReadOnly       bool   // for TxBegin: true when BEGIN/START TRANSACTION READ ONLY
 	ReadWrite      bool   // for TxBegin: true when BEGIN/START TRANSACTION READ WRITE (M0149-0009a)
 	Deferrable     bool   // for TxBegin: true when BEGIN/START TRANSACTION DEFERRABLE
+	Chain          bool   // for TxCommit, TxRollback: AND CHAIN
 }
 
 func (n *Transaction) Pos() int       { return n.pos }

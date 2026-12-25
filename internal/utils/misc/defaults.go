@@ -176,13 +176,18 @@ func BuildDefaultRegistry() *Registry {
 		Scope: ScopeSession | ScopeTransaction,
 	}))
 	r.MustRegister(NewVariable(Variable{
+		Name: "default_transaction_deferrable", Type: TypeBool, BootVal: "off",
+		Context: ContextUserset,
+		Scope:   ScopeSession | ScopeTransaction,
+	}))
+	r.MustRegister(NewVariable(Variable{
 		Name: "application_name", Type: TypeString, BootVal: "",
 		Context: ContextUserset, Flags: FlagReport,
 		Scope: ScopeSession | ScopeTransaction,
 	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "default_transaction_isolation", Type: TypeEnum, BootVal: "read committed",
-		EnumOptions: []string{"read uncommitted", "read committed", "repeatable read", "serializable"},
+		EnumOptions: []string{"serializable", "repeatable read", "read committed", "read uncommitted"},
 		Context:     ContextUserset,
 		Scope:       ScopeSession | ScopeTransaction,
 	}))
@@ -1106,9 +1111,15 @@ func BuildDefaultRegistry() *Registry {
 	// without a separate `SET` path.
 	r.MustRegister(NewVariable(Variable{
 		Name: "transaction_isolation", Type: TypeEnum, BootVal: "read committed",
-		EnumOptions: []string{"read uncommitted", "read committed", "repeatable read", "serializable"},
+		EnumOptions: []string{"serializable", "repeatable read", "read committed", "read uncommitted"},
 		Context:     ContextUserset, Flags: FlagReport,
 		Scope: ScopeSession | ScopeTransaction,
+	}))
+
+	r.MustRegister(NewVariable(Variable{
+		Name: "transaction_deferrable", Type: TypeBool, BootVal: "off",
+		Context: ContextUserset,
+		Scope:   ScopeSession | ScopeTransaction,
 	}))
 
 	// Opportunistic page pruning (M0046-0002). When on, the HOT-update

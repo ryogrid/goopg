@@ -695,7 +695,8 @@ type Context struct {
 	InTransactionBlock func() bool
 
 	// PLpgSQLCommitChain commits (rollback=false) or rolls back (rollback=true)
-	// the current transaction and immediately begins a fresh one, updating
+	// the current transaction and immediately begins a fresh one (with the
+	// same characteristics if keepModes), updating
 	// Tx and Snap of ctx, the context the statement runs in, and of the
 	// client's statement. It backs PL/pgSQL `COMMIT;` / `ROLLBACK;`
 	// transaction-control statements in a non-atomic execution context (a
@@ -703,7 +704,10 @@ type Context struct {
 	// installed by the dispatch ONLY when the statement runs in auto-commit
 	// mode; inside an explicit BEGIN block and in a routine that a query calls
 	// it is nil, so the runtime raises SQLSTATE 2D000 (invalid transaction termination). M0118-0008.
-	PLpgSQLCommitChain func(ctx *Context, rollback bool) error
+	PLpgSQLCommitChain func(ctx *Context, rollback, keepModes bool) error
+
+	// IsolationChanged tells the owner of the transaction its new level.
+	IsolationChanged func(transam.IsolationLevel)
 
 	// CommitBetweenRelations commits and begins the next transaction, for a
 	// VACUUM or ANALYZE outside a transaction block, which handles each

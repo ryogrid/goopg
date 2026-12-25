@@ -253,7 +253,7 @@
 %type <strs>	str_pair_list
 %type <str>	str_pair with_value opt_using_method
 %type <node>	upd_where del_where
-%type <b>	set_scope
+%type <b>	set_scope opt_transaction_chain
 %type <str>	set_eq_to
 %type <strs>
 %type <rvars>	opt_upd_from opt_using_list

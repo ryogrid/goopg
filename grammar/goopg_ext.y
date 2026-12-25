@@ -844,8 +844,8 @@ tx_mode:
 		ISOLATION LEVEL iso_level     { i := &txModes{}; i.iso = $3.(string); $$ = i }
 	| READ ONLY                         { i := &txModes{}; i.ro = true; i.rwSet = true; $$ = i }
 	| READ WRITE                       { i := &txModes{}; i.rwSet = true; $$ = i }
-	| DEFERRABLE                       { i := &txModes{}; i.def = true; $$ = i }
-	| NOT DEFERRABLE                   { $$ = &txModes{} } /* gram.y transaction_mode_item */
+	| DEFERRABLE                       { i := &txModes{}; i.def, i.defSet = true, true; $$ = i }
+	| NOT DEFERRABLE                   { $$ = &txModes{defSet: true} }
 
 iso_level:
 		SERIALIZABLE                    { $$ = "serializable" }
@@ -857,16 +857,21 @@ iso_level:
    lastConsumedPos() here did not even name the leading keyword: these rules
    reduce after their trailing operand, so it pointed at the SCONST. */
 tx_commit:
-		COMMIT opt_transaction  { $$ = NewCommitStmt(0) }
-	| END_P opt_transaction     { $$ = NewCommitStmt(0) }
+		COMMIT opt_transaction opt_transaction_chain  { $$ = NewCommitStmt(0, $3) }
+	| END_P opt_transaction opt_transaction_chain     { $$ = NewCommitStmt(0, $3) }
 	| COMMIT PREPARED SCONST    { $$ = NewCommitPreparedStmt(0, $3) }
 
 tx_rollback:
-		ROLLBACK opt_transaction { $$ = NewRollbackStmt(0) }
-	| ABORT_P opt_transaction    { $$ = NewRollbackStmt(0) }
+		ROLLBACK opt_transaction opt_transaction_chain { $$ = NewRollbackStmt(0, $3) }
+	| ABORT_P opt_transaction opt_transaction_chain    { $$ = NewRollbackStmt(0, $3) }
 	| ROLLBACK PREPARED SCONST   { $$ = NewRollbackPreparedStmt(0, $3) }
 	| ROLLBACK opt_transaction TO opt_savepoint_kw ColId
 			{ $$ = NewRollbackToSavepointStmt(0, $5) }
+
+opt_transaction_chain:
+		AND CHAIN      { $$ = true }
+	| AND NO CHAIN     { $$ = false }
+	| /* empty */      { $$ = false }
 
 /* opt_transaction — gram.y's `opt_transaction: WORK | TRANSACTION | empty`.
    TRANSACTION used to be a tx_mode instead, which made `BEGIN TRANSACTION
@@ -988,14 +993,14 @@ set_value_atom:
 
 /* SET [SESSION|LOCAL] TRANSACTION <modes> — gram.y TransactionStmt. Reuses
    tx_mode_list, so ISOLATION LEVEL / READ ONLY|WRITE / [NOT] DEFERRABLE all
-   parse; the isolation level and READ ONLY / READ WRITE reach the AST
-   (M0149-0009a), DEFERRABLE does not. */
+   parse. */
 set_transaction_stmt:
 		SET set_scope TRANSACTION tx_mode_list
 			{
 				m := $4.(*txModes)
 				st := NewSetTransactionStmt(0, m.iso, $2)
 				st.ReadOnly, st.ReadWrite = m.ro, m.rwSet && !m.ro
+				st.Deferrable, st.NotDeferrable = m.def, m.defSet && !m.def
 				$$ = st
 			}
 

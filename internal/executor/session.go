@@ -96,7 +96,7 @@ type BasicSession struct {
 	subxactMarks        []subxactMark              // parallel to subxactStack
 	usedSubxids         bool                       // the transaction has assigned a subtransaction id
 	txFailed            bool                       // in_failed_sql_transaction (25P02)
-	txnReadOnly         bool                       // true while inside a READ ONLY transaction (M0097-0024)
+	modes               xactModes                  // characteristics of the transaction
 	deferredFKChecks    []DeferredFKCheck          // INITIALLY DEFERRED FK checks (M0096-0011)
 	deferredUniqChecks  []DeferredUniqueCheck      // INITIALLY DEFERRED UNIQUE/PK checks (0119-0004)
 	deferredTrigEvents  []DeferredTriggerEvent     // deferred constraint trigger events (P0-E14)
@@ -152,8 +152,8 @@ func (s *BasicSession) InExplicitTransaction() bool { return s.inTx }
 
 func (s *BasicSession) TracksDDLUndo() bool { return s.inTx || s.autocommitUndoScope }
 
-func (s *BasicSession) IsReadOnlyTxn() bool    { return s.txnReadOnly }
-func (s *BasicSession) SetReadOnlyTxn(v bool)  { s.txnReadOnly = v }
+func (s *BasicSession) IsReadOnlyTxn() bool   { return s.modes.readOnly }
+func (s *BasicSession) SetReadOnlyTxn(v bool) { s.modes.readOnly, s.modes.readOnlySet = v, true }
 
 func (s *BasicSession) CurrentTransaction() (transam.Transaction, transam.Snapshot, bool) {
 	if !s.inTx {
@@ -166,6 +166,7 @@ func (s *BasicSession) BeginExplicitTransaction(tx transam.Transaction, snap tra
 	s.tx = tx
 	s.snap = snap.Clone()
 	s.inTx = true
+	s.modes = xactModes{}
 	s.cmdCounter.Reset() // M0129-S8.3: fresh command counter per transaction
 	s.comboCIDs.Reset()
 	// MyXactFlags is per transaction (StartTransaction clears it); the
@@ -288,6 +289,7 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.tx = transam.Transaction{}
 	s.snap = transam.Snapshot{}
 	s.inTx = false
+	s.modes = xactModes{}
 	s.pendingDDL = nil
 	s.savepointUndos = nil
 	s.cursorCloses = nil

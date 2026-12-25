@@ -50,7 +50,7 @@ func TestPort_PLpgSQLCreateCallProcedure(t *testing.T) {
 	runSQL(t, c, `
 		CREATE PROCEDURE hello() LANGUAGE plpgsql AS $$
 		BEGIN
-			RETURN 1;
+			RETURN;
 		END $$
 	`)
 
@@ -71,7 +71,7 @@ func TestPort_PLpgSQLCreateCallProcedureWithArgs(t *testing.T) {
 	runSQL(t, c, `
 		CREATE PROCEDURE greet(name text) LANGUAGE plpgsql AS $$
 		BEGIN
-			RETURN 1;
+			RETURN;
 		END $$
 	`)
 
@@ -168,12 +168,12 @@ func TestPort_PLpgSQLDuplicateAndMissingProcedure(t *testing.T) {
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
 
 	// Create once — should succeed.
-	runSQL(t, c, "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$")
+	runSQL(t, c, "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$")
 
 	// Duplicate — should fail.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err := c.Query(ctx, "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$")
+	_, err := c.Query(ctx, "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$")
 	if err == nil {
 		t.Fatal("expected duplicate CREATE to fail, but it succeeded")
 	}
@@ -259,7 +259,7 @@ func TestPort_PLpgSQLViaPsql(t *testing.T) {
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
 
 	// CREATE PROCEDURE and CALL via psql.
-	res := runPSQL(t, c, "-Atqc", "CREATE PROCEDURE greet(name text) LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$")
+	res := runPSQL(t, c, "-Atqc", "CREATE PROCEDURE greet(name text) LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$")
 	if res.ExitCode != 0 {
 		t.Fatalf("CREATE PROCEDURE via psql exit=%d stderr=%q", res.ExitCode, res.Stderr)
 	}

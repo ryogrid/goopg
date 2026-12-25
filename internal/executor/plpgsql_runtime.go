@@ -2076,6 +2076,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			at := sqlStatementContext("SELECT " + s.Query)
 			at.shift = len("SELECT ")
 			if err := ctx.inErrContext(at, func() error {
+				if err := ctx.takeSnapshot(); err != nil {
+					return err
+				}
 				_, err := evalPLpgSQLExpr(s.Expr, frame, ctx)
 				return err
 			}); err != nil {
@@ -2120,7 +2123,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				return Datum{}, flowNone, err
 			}
 		}
-		if err := ctx.PLpgSQLCommitChain(ctx, s.Rollback); err != nil {
+		if err := ctx.PLpgSQLCommitChain(ctx, s.Rollback, s.Chain); err != nil {
 			return Datum{}, flowNone, err
 		}
 		return Datum{}, flowNone, nil
@@ -3095,6 +3098,12 @@ func evalPLpgSQLCond(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, e
 // evalPLpgSQLTyped is evalPLpgSQLExpr with the expression that was evaluated or,
 // if a query was run for it, the type of its result.
 func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (d Datum, pe optimizer.Expr, t catalog.Type, err error) {
+	// Any but an immutable expression has a snapshot (exec_eval_simple_expr).
+	if s, ok := ctx.Session.(*BasicSession); ok && !s.modes.snapshotSet && exprHasNonImmutableFunction(e, ctxPlanCatalog(ctx)) {
+		if err := ctx.takeSnapshot(); err != nil {
+			return d, nil, t, err
+		}
+	}
 	// A top-level scalar subquery (`x := (SELECT ...)`) cannot be lowered to a
 	// planner.Expr — it must be planned and executed against the live catalog to
 	// produce its single value. PL/pgSQL treats `(SELECT ...)` in a scalar
@@ -4466,6 +4475,11 @@ func runPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (rows 
 	for _, stmt := range stmts {
 		if isTransactionCommand(stmt) {
 			return 0, last, hasRows, errTransactionCommand
+		}
+		if StmtRequiresSnapshot(stmt) {
+			if err := ctx.takeSnapshot(); err != nil {
+				return 0, last, hasRows, err
+			}
 		}
 		stmt, err := frame.bindStatement(ctx, stmt)
 		if err != nil {

@@ -704,9 +704,9 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 	case *parser.BeginStmt:
 		return &Transaction{pos: s.Pos(), Verb: TxBegin, IsolationLevel: s.IsolationLevel, ReadOnly: s.ReadOnly, ReadWrite: s.ReadWrite, Deferrable: s.Deferrable}, nil
 	case *parser.CommitStmt:
-		return &Transaction{pos: s.Pos(), Verb: TxCommit}, nil
+		return &Transaction{pos: s.Pos(), Verb: TxCommit, Chain: s.Chain}, nil
 	case *parser.RollbackStmt:
-		return &Transaction{pos: s.Pos(), Verb: TxRollback}, nil
+		return &Transaction{pos: s.Pos(), Verb: TxRollback, Chain: s.Chain}, nil
 	case *parser.SavepointStmt:
 		return &Transaction{pos: s.Pos(), Verb: TxSavepoint, Name: s.Name}, nil
 	case *parser.ReleaseSavepointStmt:

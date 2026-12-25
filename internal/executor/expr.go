@@ -12068,6 +12068,14 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					isLocal = localArg.BoolValue()
 				}
 			}
+			if ctx != nil {
+				if ok, err := setXactSetting(ctx, nameArg.StringValue(), newVal.Format()); err != nil {
+					return Datum{}, err
+				} else if ok {
+					v, _ := liveXactSetting(ctx, nameArg.StringValue())
+					return NewStringDatum(v), nil
+				}
+			}
 			if ctx != nil && ctx.SetSetting != nil {
 				if err := ctx.SetSetting(nameArg.StringValue(), newVal.Format(), isLocal); err != nil {
 					// A typed GUC error keeps its SQLSTATE (42501 for a

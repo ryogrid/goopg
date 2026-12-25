@@ -571,6 +571,33 @@ func (m *Manager) FreshSnapshot() Snapshot {
 	return m.captureSnapshot()
 }
 
+// SetIsolation changes the level of tx, which must not have taken a snapshot that a level
+// above READ COMMITTED keeps.
+func (m *Manager) SetIsolation(tx Transaction, level IsolationLevel) error {
+	procNum := int32(tx.Handle) - 1
+	if procNum < 0 || int(procNum) >= len(m.procArray.slots) || m.procArray.slots[procNum].inTxn.Load() == 0 {
+		return ErrUnknownTransaction
+	}
+	s := &m.procArray.slots[procNum]
+	if s.firstSnap != nil {
+		return fmt.Errorf("mvcc: the transaction has a snapshot of its isolation level")
+	}
+	if tx.Isolation == level {
+		return nil
+	}
+	m.ssiMu.Lock()
+	defer m.ssiMu.Unlock()
+	if tx.Isolation == IsolationSerializable {
+		m.releaseSerializableLocked(tx.Handle, false)
+	}
+	if level == IsolationSerializable {
+		sx := m.registerSerializableLocked(tx.Handle)
+		sx.XID = tx.XID
+	}
+	s.isolation = int32(level)
+	return nil
+}
+
 // HasTransactionSnapshot reports whether tx (REPEATABLE READ / SERIALIZABLE)
 // has already pinned its transaction snapshot -- whether a statement has run
 // that took one. PG takes that snapshot at the transaction's first

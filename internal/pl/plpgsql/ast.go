@@ -306,6 +306,7 @@ func (g *GetDiagStmt) plpgsqlStmtNode() {}
 type TxControlStmt struct {
 	pos      int
 	Rollback bool // false = COMMIT, true = ROLLBACK
+	Chain    bool
 }
 
 func (t *TxControlStmt) Pos() int         { return t.pos }

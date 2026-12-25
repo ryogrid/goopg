@@ -710,10 +710,20 @@ func (p *bodyParser) parseStmt() (Stmt, error) {
 		tok := p.cur()
 		rollback := t.Keyword == parser.KwRollback
 		p.advance() // consume COMMIT/ROLLBACK
+		chain := false
+		if p.acceptKeyword(parser.KwAnd) { // opt_transaction_chain
+			if chain = !isWord(p.cur(), "no"); !chain {
+				p.advance()
+			}
+			if !isWord(p.cur(), "chain") {
+				return nil, p.unexpected()
+			}
+			p.advance()
+		}
 		if !p.acceptSymbol(";") {
 			return nil, p.unexpected()
 		}
-		return &TxControlStmt{pos: tok.Pos, Rollback: rollback}, nil
+		return &TxControlStmt{pos: tok.Pos, Rollback: rollback, Chain: chain}, nil
 	case t.Kind == parser.TokenKeyword && (t.Keyword == parser.KwExit || t.Keyword == parser.KwContinue):
 		return p.parseExit()
 	// SQL DML/DDL statements embedded in PL/pgSQL body. M0096-0012.

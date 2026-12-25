@@ -263,11 +263,46 @@ func (s *Server) writeBackConnTxState(ctx *executor.Context, connTx *connTxState
 	}
 }
 
-// applyTransactionVerb drives the per-connection explicit transaction state
+// applyTransactionVerb is applyVerb with AND CHAIN: the next block has the characteristics
+// of the one that ends.
+func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState, txNode *optimizer.Transaction, autoCommitPtr *bool) txnVerbOutcome {
+	if !txNode.Chain {
+		return s.applyVerb(ctx, connTx, txNode, autoCommitPtr)
+	}
+	if connTx == nil || !connTx.InExplicit() {
+		return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: "25P01",
+			Msg: transactionTag(txNode.Verb) + " AND CHAIN can only be used in transaction blocks"}}
+	}
+	ctx.Tx = connTx.Tx()
+	modes := ctx.XactModes()
+	if connTx.IsFailed() && connTx.Session().SavepointDepth() == 0 {
+		// The abort has put the characteristics back (AtEOXact_GUC).
+		modes = ctx.DefaultXactModes()
+	}
+	out := s.applyVerb(ctx, connTx, txNode, autoCommitPtr)
+	if out.Err != nil {
+		return out
+	}
+	tx, err := s.cfg.TxnMgr.Begin(modes.Isolation, ctx.ProcNum)
+	if err != nil {
+		return txnVerbOutcome{Handled: true, Err: newTxnVerbError(err)}
+	}
+	connTx.XactCallbacks.Begin()
+	connTx.Begin(tx)
+	ctx.Tx, ctx.Snap, ctx.Session = tx, s.cfg.TxnMgr.FreshSnapshot(), connTx.Session()
+	ctx.UseCommandIDs(connTx.Session())
+	ctx.SetXactModes(modes)
+	if ctx.BeginLocalTransaction != nil {
+		ctx.BeginLocalTransaction()
+	}
+	return out
+}
+
+// applyVerb drives the per-connection explicit transaction state
 // machine for BEGIN/COMMIT/ROLLBACK (M0096-0005). BEGIN promotes the current
 // auto-commit transaction into a persistent explicit one; COMMIT/ROLLBACK
 // finalise it and release the session-level state.
-func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState, txNode *optimizer.Transaction, autoCommitPtr *bool) txnVerbOutcome {
+func (s *Server) applyVerb(ctx *executor.Context, connTx *connTxState, txNode *optimizer.Transaction, autoCommitPtr *bool) txnVerbOutcome {
 	switch txNode.Verb {
 	case optimizer.TxBegin:
 		if connTx != nil && !connTx.InExplicit() && autoCommitPtr != nil {
@@ -373,17 +408,12 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				}
 				sess.SetOnCommitActions(priorOnCommit)
 			}
-			// Propagate READ ONLY / READ WRITE mode from START TRANSACTION / BEGIN.
-			if connTx.Session() != nil {
-				connTx.Session().SetReadOnlyTxn(readOnly)
-			}
-			// Record the declared READ ONLY / DEFERRABLE modes on the SSI
-			// xact so the snapshot path applies PostgreSQL's GetSafeSnapshot
-			// deferral for a SERIALIZABLE READ ONLY DEFERRABLE transaction.
-			// No-op for RC/RR. M0118-0001 (read-only-anomaly-3).
-			if ctx.Tx.Isolation == transam.IsolationSerializable {
-				s.cfg.TxnMgr.MarkSerializableModes(ctx.Tx.Handle, txNode.ReadOnly, txNode.Deferrable)
-			}
+			// The modes that START TRANSACTION / BEGIN gives, also for the
+			// GetSafeSnapshot deferral of a SERIALIZABLE READ ONLY DEFERRABLE
+			// transaction. M0118-0001 (read-only-anomaly-3).
+			modes := ctx.XactModes()
+			modes.ReadOnly, modes.Deferrable = readOnly, modes.Deferrable || txNode.Deferrable
+			ctx.SetXactModes(modes)
 			if ctx.BeginLocalTransaction != nil {
 				ctx.BeginLocalTransaction()
 			}

@@ -176,7 +176,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// the snapshot. Later statements pin through the stmtTakesSnapshot branch
 	// below. M0095-0004i12.
 	lockEpoch := executor.ExclusiveLockEpoch() // before the snapshot
-	snap, err := s.statementSnapshot(own.tx, len(stmts) > 0 && stmtRequiresSnapshot(stmts[0]))
+	snap, err := s.statementSnapshot(own.tx, len(stmts) > 0 && executor.StmtRequiresSnapshot(stmts[0]))
 	if err != nil {
 		return s.writeQueryError(w, errcodes.SystemError, err.Error())
 	}
@@ -477,6 +477,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// advisory locks survive (only xact-scoped locks are released), matching PG.
 	// M0118-0008 (plpgsql-toast). The implicit block of a multi-statement message
 	// rejects it as well.
+	ectx.IsolationChanged = own.isolationChanged
 	if own.open && len(stmts) == 1 {
 		ectx.PLpgSQLCommitChain = own.chain
 		ectx.CommitBetweenRelations = own.betweenRelations(stmts[0])
@@ -807,6 +808,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// BEGIN-time snapshot for the whole transaction (M0100-0001).
 		// Use ectx.Tx.Isolation (not the outer tx) so execBegin's
 		// promotion of the implicit RC tx to an explicit RR tx is visible.
+		if bs, ok := ectx.Session.(*executor.BasicSession); ok && executor.StmtRequiresSnapshot(stmt) {
+			bs.NoteSnapshot()
+		}
 		if ectx.Tx.Isolation == transam.IsolationReadCommitted {
 			// The pre-loop SnapshotFor(tx) already captured a fresh RC snapshot
 			// (and CAS-lowered the proc-array xmin) into ectx.Snap for this
@@ -1006,7 +1010,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			}
 			ectx.Session = next
 			ectx.UseCommandIDs(next)
-			if err := own.beginNext(ectx); err != nil {
+			if err := own.beginNext(ectx, sessionDefaultIsolation(sess)); err != nil {
 				return s.writeQueryError(w, errcodes.SystemError, err.Error())
 			}
 		}
