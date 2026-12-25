@@ -448,6 +448,31 @@ func computer(n Node) Node {
 	}
 }
 
+// computerOf is computer for the expression e, which a Gather computes if the
+// workers may not.
+func computerOf(e Expr, n Node) Node {
+	if isParallelSafeExpr(e, nil) {
+		return computer(n)
+	}
+	for {
+		n = PrintedNode(n)
+		switch x := n.(type) {
+		case *Sort:
+			n = x.Child
+		case *IncrementalSort:
+			n = x.Child
+		case *Materialize:
+			n = x.Child
+		case *Limit:
+			n = x.Child
+		case *LockRows:
+			n = x.Child
+		default:
+			return n
+		}
+	}
+}
+
 // projector is the node below n that computes what n sorts or groups by.
 func projector(n Node) Node {
 	for {
@@ -644,7 +669,7 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 		if x.isResult() {
 			return exprEntry(x.Targets[i], x.Child, x)
 		}
-		return exprEntry(x.Targets[i], x.Child, computer(x.Child))
+		return exprEntry(x.Targets[i], x.Child, computerOf(x.Targets[i], x.Child))
 	case *Result:
 		if len(x.Targets) == 0 && x.Child != nil {
 			return EntryOf(x.Child, i)

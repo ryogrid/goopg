@@ -354,6 +354,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P15-57 (done) The branches of UNION, INTERSECT and EXCEPT were compared without a conversion to their common type: `text UNION char(n)` kept duplicates, `date UNION integer` was no error; the same for WITH RECURSIVE
 - [x] P15-58 (done) An EXISTS inside IN or = ANY took the table of the outer query if both have the same name: rows were missing
 - [x] P15-59 (done) A merge LEFT or ANTI join returned the rows with a NULL in a key at the end: wrong ORDER BY, groups returned twice
+- [x] P15-62 (done) DROP DATABASE and ALTER DATABASE SET TABLESPACE refused at once a database whose last session was just ending; they wait up to 5 s, and CREATE DATABASE refuses any template in use
 - [x] P18-13 (done) A foreign join below a local join lost its ORDER BY, and a column that only a derived equality reads was fetched as NULL (found by random statements)
 - [x] P18-14 (done) `TestPort_PostgresFdwRandomQueries`: random statements over local, foreign and partitioned foreign tables, compared with PostgreSQL (`GOOPG_RANDOM_QUERIES=<first seed>:<number>`)
 - [x] P18-15 (done) A window function above a semijoin or a right join read other columns
@@ -488,6 +489,7 @@ data directories of older versions (P14-22 and the like come last).
 
 ## Wave 5 — large single pieces
 
+- [ ] P14-94 `VACUUM FULL` removes dead rows but does not write the table and its indexes anew: the pages with rows stay as they are and the indexes keep their size (`cluster_rel`; `CLUSTER` is the same work with an order). Nothing of sharding needs it
 - [ ] P14-18 Before-images for the remaining registries, one commit each (§8)
 - [ ] P14-19 View and expression deparser over the query tree (§14)
 - [ ] P15-14 Text search stage A: catalog, regconfig, default configuration

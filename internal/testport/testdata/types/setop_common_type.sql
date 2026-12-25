@@ -39,6 +39,8 @@ CREATE TABLE q3 AS SELECT c, n, v FROM p UNION SELECT c3, n1, 'x'::varchar(9) FR
 SELECT attrelid::regclass, attname, format_type(atttypid, atttypmod) FROM pg_attribute
   WHERE attrelid IN ('q'::regclass, 'q2'::regclass, 'q3'::regclass) AND attnum > 0 ORDER BY attrelid, attnum;
 SELECT * FROM q ORDER BY 1;
+CREATE TABLE q4 AS SELECT n FROM p UNION SELECT '2.345';
+SELECT * FROM q4 ORDER BY 1;
 -- a length that is missing is not one
 SELECT format_type(1560,-1), format_type(1560,NULL), format_type(1561,-1),format_type(1014,-1),format_type(1014,NULL),format_type(1042,3);
 -- arrays

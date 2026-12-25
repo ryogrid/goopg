@@ -1933,6 +1933,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		flatUnion := !slices.ContainsFunc(segments, func(seg setOpSegment) bool {
 			return seg.cutAt == nil || seg.opType != parser.SetOpUnion || !seg.opAll
 		})
+		if st := planStateOf(cat); st != nil {
+			st.prune.queries = true
+		}
 		savedSetOps := make([]*parser.SetOpClause, len(segments)+1)
 		savedSetOps[0] = s.SetOp
 		s.SetOp = nil
@@ -6023,6 +6026,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		}
 		vrv.Columns = cols
 		restoreOwner := setViewOwner(cat, tbl)
+		if st := planStateOf(cat); st != nil {
+			st.prune.queries = true
+		}
 		node, vb, err := planSubqueryRangeVar(vrv, ViewCatalog(cat, tbl), sourceIdx, nil, ps, scope)
 		restoreOwner()
 		if err != nil {
@@ -6086,7 +6092,8 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			// concurrently detach-pending at or before this statement's
 			// snapshot epoch (snapshot-relative partition visibility).
 			// Design 0118-0059 (M0118-0008).
-			leaves, partitioned := planStateOf(cat).expanded(tbl, &rv, collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat)))
+			leaves, partitioned := planStateOf(cat).expanded(tbl, &rv, collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat)),
+				pruneBeforeScan(tbl, &rv, scope, ctx, cat))
 			// M0148-0001c3a5 (a): one leaf in the parent's column order. PG's
 			// appendrel of one child plans the child as the rel's only member
 			// and drops the single-child Append (setrefs), so EXPLAIN shows the
@@ -6252,7 +6259,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		allDesc := im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))
 
 		if len(allDesc) > 0 {
-			members, inherited := planStateOf(cat).expanded(tbl, &rv, append([]*catalog.Table{tbl}, allDesc...))
+			members, inherited := planStateOf(cat).expanded(tbl, &rv, append([]*catalog.Table{tbl}, allDesc...), nil)
 			// The Append is the parent RTE (apprelids) and every member —
 			// the parent's own scan included — is an expanded child RTE
 			// aliased with the parent's refname, so EXPLAIN prints

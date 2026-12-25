@@ -125,7 +125,7 @@ func matchUnsortedOuterMerge(joinrel, outer, inner *RelOptInfo, cp costParams, j
 	if innerCheapestTotal == nil {
 		return
 	}
-	groups := mergeKeyGroups(keys, outer.Relids)
+	groups := mergeKeyGroups(keys, outer.Relids, relUsefulKeys(outer))
 	if len(groups) == 0 {
 		if jt != parser.JoinFull || len(keys) > 0 {
 			return
@@ -323,7 +323,7 @@ func matchUnsortedOuterMergePartial(s *searchCtx, joinrel, outer, inner *RelOptI
 		tracePVetoCtx(s, "mergeu", traceRelids(joinrel), traceRelids(outer), traceRelids(inner), "M-uniq", "jt="+traceJoinTypeName(jt))
 		return
 	}
-	groups := mergeKeyGroups(keys, outer.Relids)
+	groups := mergeKeyGroups(keys, outer.Relids, relUsefulKeys(outer))
 	if len(groups) == 0 {
 		tracePVetoCtx(s, "mergeu", traceRelids(joinrel), traceRelids(outer), traceRelids(inner), "M2", "sub=no-groups jt="+traceJoinTypeName(jt))
 		return

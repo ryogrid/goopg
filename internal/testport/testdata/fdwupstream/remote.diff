@@ -923,13 +923,3 @@
 +                 Output: base_tbl.a, (random() > '0'::double precision)
 +                 Remote SQL: SELECT NULL FROM public.base_tbl
  (11 rows)
-#### 4428 ?
-# SELECT server_name,
-#   CASE WHEN closed IS NOT false THEN true ELSE false END AS closed,
-#   remote_backend_pid <> 0 AS remote_backend_pid
-#   FROM postgres_fdw_get_connections(true);
-  server_name | closed | remote_backend_pid 
- -------------+--------+--------------------
-- loopback    | t      | t
-+ loopback    | f      | t
- (1 row)

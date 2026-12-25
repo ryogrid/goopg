@@ -784,12 +784,9 @@ func assertParallelAwareJoinIsRunnable(p *Path, j *Join) {
 // was dropped there, so every merge input that needed a sort printed without
 // one (TPC-DS Q44's `Merge Join` directly over two WindowAggs).
 //
-// goopg's `JoinAlgoMerge` operator still sorts both inputs itself into
-// work_mem-bounded runs (`openMergeJoin`); a chunk that arrives already in its
-// order is not re-sorted (`mergeSortedSource.sortChunk`), so the side is
-// sorted once, by the node the plan names. The operator still buffers the
-// side it reads, which PG's nodeMergejoin, streaming its sorted input, does
-// not — ledgered with M0146-0099.
+// The operator reads both inputs row by row in the order they have (Join.InputsSorted).
+// Inputs with text keys, and NULL keys that an outer join has to emit in their place,
+// are still read to the end and sorted by `mergeSortedSource`.
 //
 // Preconditions, each naming the wrong answer it prevents:
 //
@@ -857,6 +854,7 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 		MergeKeyCount: len(pairs),
 		// M0148-0001c3a3 slice 4: their compare directions.
 		MergeKeyDesc: append([]bool(nil), p.MergeDesc...),
+		InputsSorted: true, // by the Sort above or by the pathkeys of the input
 	}
 	if len(pairs) > 0 { // none for a FULL JOIN on a constant
 		j.LeftKey, j.RightKey = pairs[0].Left, pairs[0].Right

@@ -1400,7 +1400,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if err != nil {
 			return catalog.Type{}, err
 		}
-		if !userOperatorNamed(scopeCatalog(ctx), parser.OpEq) {
+		if !userOperatorNamed(scopeCatalog(ctx), parser.OpEq) && !userCastFrom(scopeCatalog(ctx), leftTyp, rightTyp) {
 			if err := checkComparable(ctx, x.Pos(), parser.OpEq, x.Left, x.Right, leftTyp, rightTyp); err != nil {
 				return catalog.Type{}, err
 			}

@@ -1,0 +1,41 @@
+-- partitions are pruned before the plan is made; each use of a table has its own
+CREATE TABLE pe (id int, v int) PARTITION BY RANGE (id);
+CREATE TABLE pe1 PARTITION OF pe FOR VALUES FROM (0) TO (100);
+CREATE TABLE pe2 PARTITION OF pe FOR VALUES FROM (100) TO (200);
+CREATE TABLE pe3 PARTITION OF pe FOR VALUES FROM (200) TO (300);
+CREATE TABLE pf (id int, w int) PARTITION BY RANGE (id);
+CREATE TABLE pf1 PARTITION OF pf FOR VALUES FROM (0) TO (100);
+CREATE TABLE pf2 PARTITION OF pf FOR VALUES FROM (100) TO (200);
+CREATE TABLE pf3 PARTITION OF pf FOR VALUES FROM (200) TO (300);
+INSERT INTO pe SELECT g, g % 10 FROM generate_series(0, 299) g;
+INSERT INTO pf SELECT g, g % 7 FROM generate_series(0, 299) g;
+ANALYZE pe, pf;
+CREATE VIEW pv AS SELECT * FROM pe x;
+CREATE FUNCTION pvol(int) RETURNS int LANGUAGE sql VOLATILE AS 'SELECT $1';
+EXPLAIN (COSTS OFF) SELECT * FROM pe WHERE id = 5;
+EXPLAIN (COSTS OFF) SELECT * FROM pe AS q (a, b) WHERE a = 5 AND b < 9;
+EXPLAIN (COSTS OFF) SELECT * FROM pe WHERE id IN (5, 205) AND v > 1;
+EXPLAIN (COSTS OFF) SELECT * FROM pe WHERE id = 5 AND id = 105;
+EXPLAIN (COSTS OFF) SELECT * FROM pe WHERE id = pvol(5);
+EXPLAIN (COSTS OFF) SELECT * FROM pe WHERE id < 100 AND v = (SELECT max(w) FROM pf WHERE id = 150);
+EXPLAIN (COSTS OFF) SELECT * FROM pe JOIN pf ON pe.v = pf.w WHERE pe.id = 5 AND pf.id = 105;
+-- a view twice, the second time where the first is planned already
+SELECT a.id, b.id FROM pv a, pv b WHERE a.id = 5 AND b.id = 105;
+SELECT id, (SELECT v FROM pv WHERE id = 156) FROM pv WHERE id = 5;
+SELECT a.id, (SELECT v FROM pv WHERE id = 156), (SELECT count(*) FROM pv WHERE id >= a.id) FROM pv a JOIN pf USING (id) WHERE a.id = 5;
+SELECT a.id, b.w, (SELECT v FROM pv WHERE id = 156 + b.w) FROM pv a JOIN pf b ON a.id = b.id WHERE a.id = 5;
+SELECT id, (SELECT sum(v) FROM pv c WHERE c.id = pv.id + 200) FROM pv JOIN pf USING (id) WHERE id = 5 UNION ALL SELECT id, v FROM pv WHERE id = 250 ORDER BY 1;
+WITH c AS (SELECT a.id, b.w FROM pv a JOIN pf b ON a.id = b.id) SELECT x.id, y.w FROM c x, c y WHERE x.id = 5 AND y.id = 105;
+SELECT count(*) FROM pe a LEFT JOIN pf b ON a.id = b.id AND b.id = 5;
+SELECT count(*), count(b.id) FROM pe a LEFT JOIN pf b ON a.id = b.id AND a.id = 5 WHERE a.id < 200;
+PREPARE pj(int, int) AS SELECT a.id, b.w, (SELECT v FROM pv WHERE id = $2) FROM pv a JOIN pf b ON a.id = b.id WHERE a.id = $1;
+EXECUTE pj(5, 156);
+EXECUTE pj(105, 6);
+EXPLAIN (COSTS OFF) UPDATE pe SET v = v + 1 WHERE id = 5;
+UPDATE pe SET v = pf.w FROM pf WHERE pe.id = pf.id AND pe.id = 105 RETURNING pe.*;
+SELECT * FROM pe WHERE id = 5 OR nosuch = 1;
+-- the first planning ends in the first branch of a set operation, which has a join
+SELECT pe.id, w FROM pe JOIN pf ON pe.id = pf.id WHERE pe.id = 5 UNION ALL SELECT id, v FROM pe WHERE id = 107 ORDER BY 1;
+SELECT pe.id FROM pe JOIN pf ON pe.id = pf.id WHERE pe.id = 5 AND pf.w > 0 UNION SELECT id FROM pf WHERE id IN (7, 207) ORDER BY 1 DESC LIMIT 2;
+SELECT pe.id FROM pe JOIN pf ON pe.id = pf.id WHERE pe.id = 5 EXCEPT SELECT 5;
+EXPLAIN (COSTS OFF) SELECT pe.id, w FROM pe JOIN pf ON pe.id = pf.id WHERE pe.id = 5 UNION ALL SELECT 1, 2;
