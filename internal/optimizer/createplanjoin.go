@@ -535,7 +535,7 @@ func (in joinInputs) keyPairs(kind string, keys []*restrictInfo) []JoinKeyPair {
 // (join_hash_keys.go:193), in conjunct order, so a key that is not a conjunct
 // would be dropped from the list this arm just published — and for a merge join
 // that list is the sort order itself.
-func (in joinInputs) joinPredicate(kind string, pairs []JoinKeyPair, residual []*restrictInfo, ecLast bool) Expr {
+func (in joinInputs) joinPredicate(kind string, pairs []JoinKeyPair, residual []*restrictInfo, jt parser.JoinType) Expr {
 	conjuncts := make([]Expr, 0, len(pairs)+len(residual))
 	for _, kp := range pairs {
 		conjuncts = append(conjuncts, &BinaryOp{pos: kp.Left.Pos(), Op: parser.OpEq, Left: kp.Left, Right: kp.Right})
@@ -548,49 +548,37 @@ func (in joinInputs) joinPredicate(kind string, pairs []JoinKeyPair, residual []
 	// M0146-0013: every create_*join_plan runs order_qual_clauses over its
 	// join quals, so a cheap comparison is evaluated before a SubPlan or an
 	// OR the list happens to carry first.
-	// M0146-0042b: build_joinrel_restrictlist (relnode.c) lists an inner
-	// join's joininfo clauses first and generate_join_implied_equalities'
-	// equivalence-class equalities after them; the stable cost sort keeps
-	// that order among equal-cost quals.
+	// The stable cost sort keeps the order of equalitiesLast.
 	// M0146-0224: a pushed-down restriction is priced at this join but is
 	// not one of its join quals — the Filter above the searched tree applies
 	// it after the outer join's null-extension, as PG's otherquals.
 	residual = joinQualsOnly(residual)
-	if ecLast {
-		residual = ecJoinClausesLast(residual)
-	}
+	residual = equalitiesLast(residual, jt)
 	for _, ri := range orderQualRestrictInfos(residual) {
 		conjuncts = append(conjuncts, translateToLayout("join clause", ri.clause, in.lay, in.index))
 	}
 	return combineAnd(conjuncts)
 }
 
-// ecClausesLast reports whether this join's equivalence-class equalities
-// follow its other quals, as build_joinrel_restrictlist orders them: an inner
-// or cross join. An outer join's ON clause is never an EC member in PG
-// (distribute_qual_to_rels keeps it out), so its written order stands; semi
-// and anti joins keep theirs too.
-func (p *Path) ecClausesLast() bool {
-	return p != nil && (p.Jointype == parser.JoinInner || p.Jointype == parser.JoinCross)
-}
-
-// ecJoinClausesLast moves the equivalence-class equalities after the other
-// quals, each group in its own order (M0146-0042b; the scan-qual sibling is
-// equivalenceClausesLast).
-func ecJoinClausesLast(ris []*restrictInfo) []*restrictInfo {
+// equalitiesLast moves the equalities of equivalence classes after the other
+// quals: build_joinrel_restrictlist generates them after joininfo. Those of an
+// outer join's ON clause get into joininfo after the others, since
+// distribute_qual_to_rels leaves them to reconsider_outer_join_clauses.
+func equalitiesLast(ris []*restrictInfo, jt parser.JoinType) []*restrictInfo {
 	if len(ris) < 2 {
 		return ris
 	}
+	outer := jt != parser.JoinInner && jt != parser.JoinCross && jt != parser.JoinSemi
 	rest := make([]*restrictInfo, 0, len(ris))
-	var ec []*restrictInfo
+	var last []*restrictInfo
 	for _, ri := range ris {
-		if ri != nil && ri.isEquijoin && ri.ecID != noEquivClass {
-			ec = append(ec, ri)
+		if ri != nil && ri.isEquijoin && (ri.ecID != noEquivClass || outer && !ri.ojHeld) {
+			last = append(last, ri)
 		} else {
 			rest = append(rest, ri)
 		}
 	}
-	return append(rest, ec...)
+	return append(rest, last...)
 }
 
 // createHashJoinPlan is `create_hashjoin_plan` (createplan.c:4633): recurse into
@@ -660,7 +648,7 @@ func createHashJoinPlan(p *Path) (Node, outputLayout) {
 		// why BuildLeft stays false rather than being re-decided here.
 		Left:        in.outer,
 		Right:       in.inner,
-		Predicate:   in.joinPredicate("PathHashJoin", pairs, p.Residual, p.ecClausesLast()),
+		Predicate:   in.joinPredicate("PathHashJoin", pairs, p.Residual, p.Jointype),
 		InnerUnique: p.InnerUnique,
 		NoMatch:     p.noMatch(),
 		// M0146-0002: the build side is partial and built cooperatively.
@@ -855,7 +843,7 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 		// is meaningless here and stays false.
 		Left:        in.outer,
 		Right:       in.inner,
-		Predicate:   in.joinPredicate("PathMergeJoin", pairs, p.Residual, p.ecClausesLast()),
+		Predicate:   in.joinPredicate("PathMergeJoin", pairs, p.Residual, p.Jointype),
 		InnerUnique: p.InnerUnique,
 		NoMatch:     p.noMatch(),
 		HashKeys:    pairs,

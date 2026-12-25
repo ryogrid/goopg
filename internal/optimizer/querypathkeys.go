@@ -608,6 +608,10 @@ func windowClauseItems(s *parser.SelectStmt, ctx *resolveContext) []presearchSor
 // `resolveExpr` plans subqueries.
 func presearchPathkeys(items []presearchSortItem, s *parser.SelectStmt, ctx *resolveContext) (_ []PathKey, cut bool) {
 	var keys []PathKey
+	var classes *columnClasses
+	if len(items) > 0 && s.GroupingSets == nil && s.SetOp == nil && s.SetOpOperand == nil {
+		classes = newColumnClasses(s, ctx)
+	}
 	for _, it := range items {
 		if parserIsPlainConst(resolveOrderBySubstitution(it.expr, s.Targets)) {
 			continue // orders nothing
@@ -615,6 +619,9 @@ func presearchPathkeys(items []presearchSortItem, s *parser.SelectStmt, ctx *res
 		col, ok := resolvePresearchSortExpr(it.expr, s, ctx)
 		if !ok {
 			return keys, true
+		}
+		if cr, ok := col.(*ColumnRef); ok && classes.isConstant(cr.Index) {
+			continue
 		}
 		pk, ok := it.pathKey(col, ctx)
 		if !ok {

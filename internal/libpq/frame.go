@@ -181,6 +181,10 @@ type FrameWriter struct {
 	OnBeforeWrite func()
 	OnAfterWrite  func()
 
+	// Terminated, when non-nil, reports that the session is to end, after it has
+	// told the client why.
+	Terminated func() bool
+
 	// TxStatusFn, when non-nil, supplies the 1-byte transaction status that
 	// ReadyForQuery / ReadyForQueryAfterError put in the 'Z' message: 'I'
 	// (idle), 'T' (in a transaction block) or 'E' (in a FAILED transaction

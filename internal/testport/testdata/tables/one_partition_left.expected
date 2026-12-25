@@ -1,0 +1,154 @@
+-- Appends of one or no partition.
+create table p1 (a int, b int, c varchar) partition by range (a);
+CREATE TABLE
+create table p1_1 partition of p1 for values from (0) to (250);
+CREATE TABLE
+create table p1_2 partition of p1 for values from (250) to (500) partition by list (c);
+CREATE TABLE
+create table p1_2a partition of p1_2 for values in ('0000', '0001');
+CREATE TABLE
+create table p1_2b partition of p1_2 for values in ('0002', '0003');
+CREATE TABLE
+create table p1_3 partition of p1 for values from (500) to (600) partition by range (b);
+CREATE TABLE
+create table p1_3a partition of p1_3 for values from (0) to (13);
+CREATE TABLE
+create table p1_3b partition of p1_3 for values from (13) to (25);
+CREATE TABLE
+create table p2 (a int, b int, c varchar) partition by range (b);
+CREATE TABLE
+create table p2_1 partition of p2 for values from (0) to (250);
+CREATE TABLE
+create table p2_2 partition of p2 for values from (250) to (500) partition by list (c);
+CREATE TABLE
+create table p2_2a partition of p2_2 for values in ('0000', '0001');
+CREATE TABLE
+create table p2_2b partition of p2_2 for values in ('0002', '0003');
+CREATE TABLE
+create table p2_3 partition of p2 for values from (500) to (600) partition by range (a);
+CREATE TABLE
+create table p2_3a partition of p2_3 for values from (0) to (13);
+CREATE TABLE
+create table p2_3b partition of p2_3 for values from (13) to (25);
+CREATE TABLE
+insert into p1 select i, i % 25, to_char(i % 4, 'FM0000') from generate_series(0, 599, 2) i;
+INSERT 0 300
+insert into p2 select i % 25, i, to_char(i % 4, 'FM0000') from generate_series(0, 599, 3) i;
+INSERT 0 200
+analyze p1; analyze p2;
+ANALYZE
+ANALYZE
+set enable_partitionwise_join = on;
+SET
+set max_parallel_workers_per_gather = 0;
+SET
+explain (costs off) select t1.a, t1.c, t2.b, t2.c from p1 t1, p2 t2 where t1.a = t2.b and t1.b = 0 order by t1.a;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Sort
+   Sort Key: t1.a
+   ->  Append
+         ->  Hash Join
+               Hash Cond: (t2_1.b = t1_1.a)
+               ->  Seq Scan on p2_1 t2_1
+               ->  Hash
+                     ->  Seq Scan on p1_1 t1_1
+                           Filter: (b = 0)
+         ->  Hash Join
+               Hash Cond: (t2_3.b = t1_3.a)
+               ->  Append
+                     ->  Seq Scan on p2_2a t2_3
+                     ->  Seq Scan on p2_2b t2_4
+               ->  Hash
+                     ->  Append
+                           ->  Seq Scan on p1_2a t1_3
+                                 Filter: (b = 0)
+                           ->  Seq Scan on p1_2b t1_4
+                                 Filter: (b = 0)
+         ->  Hash Join
+               Hash Cond: (t2_6.b = t1_5.a)
+               ->  Append
+                     ->  Seq Scan on p2_3a t2_6
+                     ->  Seq Scan on p2_3b t2_7
+               ->  Hash
+                     ->  Seq Scan on p1_3a t1_5
+                           Filter: (b = 0)
+(28 rows)
+
+select t1.a, t1.c, t2.b, t2.c, t1.tableoid::regclass from p1 t1, p2 t2 where t1.a = t2.b and t1.b = 0 order by t1.a;
+  a  |  c   |  b  |  c   | tableoid 
+-----+------+-----+------+----------
+   0 | 0000 |   0 | 0000 | p1_1
+ 150 | 0002 | 150 | 0002 | p1_1
+ 300 | 0000 | 300 | 0000 | p1_2a
+ 450 | 0002 | 450 | 0002 | p1_2b
+(4 rows)
+
+select t1.a, t1.c, t2.b, t2.c, t1.tableoid::regclass from p1 t1 left join p2 t2 on t1.a = t2.b and t1.c = t2.c where t1.b = 0 order by t1.a;
+  a  |  c   |  b  |  c   | tableoid 
+-----+------+-----+------+----------
+   0 | 0000 |   0 | 0000 | p1_1
+  50 | 0002 |     |      | p1_1
+ 100 | 0000 |     |      | p1_1
+ 150 | 0002 | 150 | 0002 | p1_1
+ 200 | 0000 |     |      | p1_1
+ 250 | 0002 |     |      | p1_2b
+ 300 | 0000 | 300 | 0000 | p1_2a
+ 350 | 0002 |     |      | p1_2b
+ 400 | 0000 |     |      | p1_2a
+ 450 | 0002 | 450 | 0002 | p1_2b
+ 500 | 0000 |     |      | p1_3a
+ 550 | 0002 |     |      | p1_3a
+(12 rows)
+
+create table m (a int, b int) partition by range (a);
+CREATE TABLE
+create table m_1 partition of m for values from (0) to (10);
+CREATE TABLE
+create table m_2 partition of m for values from (10) to (20);
+CREATE TABLE
+create index on m (b);
+CREATE INDEX
+insert into m select i, i from generate_series(0, 19) i;
+INSERT 0 20
+analyze m;
+ANALYZE
+set plan_cache_mode = force_generic_plan;
+SET
+set enable_sort = off;
+SET
+prepare o (int) as select * from m where a >= $1 order by b;
+PREPARE
+explain (analyze, verbose, costs off, summary off, timing off, buffers off) execute o (35);
+               QUERY PLAN                
+-----------------------------------------
+ Merge Append (actual rows=0.00 loops=1)
+   Sort Key: m.b
+   Subplans Removed: 2
+(3 rows)
+
+execute o (35);
+ a | b 
+---+---
+(0 rows)
+
+prepare s (int) as select b, a from m where a >= $1;
+PREPARE
+explain (analyze, verbose, costs off, summary off, timing off, buffers off) execute s (35);
+            QUERY PLAN             
+-----------------------------------
+ Append (actual rows=0.00 loops=1)
+   Subplans Removed: 2
+(2 rows)
+
+explain (analyze, verbose, costs off, summary off, timing off, buffers off) execute s (15);
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Append (actual rows=5.00 loops=1)
+   Subplans Removed: 1
+   ->  Seq Scan on public.m_2 m_1 (actual rows=5.00 loops=1)
+         Output: m_1.b, m_1.a
+         Filter: (m_1.a >= $1)
+         Rows Removed by Filter: 5
+(6 rows)
+

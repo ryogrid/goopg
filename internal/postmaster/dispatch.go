@@ -229,7 +229,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			// .../ALTER TYPE ... enum/composite tracking also covers this
 			// batch (root-0024 residual, M0110-0001; see the write-back guard
 			// below for why this must never reach connTx).
-			ectx.Session = executor.NewAutocommitUndoSession()
+			ectx.Session = executor.NewImplicitSession()
 		}
 		// Seed the statement session's ON COMMIT {DELETE ROWS|DROP}
 		// registrations from the connection's persisted list (written back at
@@ -732,8 +732,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			if prepStmts != nil {
 				if ds.Name == "" {
 					prepStmts.DeleteAll()
-				} else {
-					prepStmts.Delete(ds.Name)
+				} else if !prepStmts.Delete(ds.Name) {
+					return s.writeQueryError(w, "26000", fmt.Sprintf("prepared statement %q does not exist", ds.Name))
 				}
 			}
 			if err := w.WriteCommandComplete(tag); err != nil {
@@ -801,6 +801,14 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				return err
 			}
 			continue
+		}
+
+		if bs, ok := ectx.Session.(*executor.BasicSession); ok {
+			switch stmt.(type) {
+			case *parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt, *parser.SetStmt, *parser.ShowStmt:
+			default:
+				bs.NoteSnapshot()
+			}
 		}
 
 		// PG-parity: RC refreshes snapshot per statement; RR/SSI hold the
@@ -1000,7 +1008,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// re-arm here: begin a fresh RC transaction and re-mark the message as
 		// auto-committing, exactly like the PLpgSQLCommitChain closure above.
 		if !own.open && i < len(stmts)-1 && connTx != nil && !connTx.InExplicit() {
-			next := executor.NewAutocommitUndoSession()
+			next := executor.NewImplicitSession()
 			next.SetOnCommitActions(connTx.OnCommitActions)
 			if bs, ok := ectx.Session.(*executor.BasicSession); ok {
 				next.SetOnCommitActions(bs.OnCommitActions())

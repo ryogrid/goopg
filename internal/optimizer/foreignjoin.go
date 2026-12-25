@@ -571,6 +571,9 @@ func (c *FdwRelContext) target() []int {
 	var conds []int // the columns that only conditions read
 	var returned []int
 	needed := c.Needed
+	if c.Join == nil && c.read != nil {
+		needed = c.read // the copy of the row has the others
+	}
 	for _, b := range c.BaseContexts() {
 		if at, whole := b.Scan.need.rowValue(b.Scan); whole {
 			rank[-b.Scan.RTIndex] = at
@@ -709,16 +712,16 @@ func (n *foreignNeed) readsRow(scan *ForeignScan) bool {
 	alias := scan.nameInQuery()
 	reads := func(refs *foreignRefs) bool {
 		return slices.ContainsFunc(refs.seq, func(r foreignRef) bool {
-			return r.col == foreignRowRef && (r.qual == "" || r.qual == alias) ||
+			return r.col == foreignRowRef && (r.qual == "" || r.qual == alias || r.qual == scan.needKey) ||
 				r.qual == "" && r.col == alias && !schemaHasColumn(scan.schema, alias)
 		})
 	}
 	return reads(&n.refs) || slices.ContainsFunc(n.conjuncts, func(c foreignConjunct) bool { return reads(&c.refs) })
 }
 
-// isWholeQuery reports whether a join has all relations of the search.
+// isWholeQuery reports whether a join has all relations of the query.
 func (s *searchCtx) isWholeQuery(relids RelSet) bool {
-	return bits.OnesCount64(uint64(relids)) == len(s.relInfos)
+	return !s.partOfQuery && bits.OnesCount64(uint64(relids)) == len(s.relInfos)
 }
 
 // firstUse orders the output columns by where the query names them first, and

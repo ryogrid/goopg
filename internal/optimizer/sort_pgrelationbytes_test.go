@@ -35,7 +35,7 @@ func TestPGRelationByteSizeAlignmentAndInvalidWidth(t *testing.T) {
 
 func TestCostSortRunPGRelationBytesUsesPGFloorOrdering(t *testing.T) {
 	cp := defaultCostParams()
-	cp.workMem = 31 // one PG width-1 row is 32 bytes
+	cp.workMem, cp.hashMemMultiplier = 31, 1 // one PG width-1 row is 32 bytes
 
 	// PG computes zero input bytes before its two-row CPU floor. If input bytes
 	// were computed after the floor, this would take the disk arm at 31 bytes.

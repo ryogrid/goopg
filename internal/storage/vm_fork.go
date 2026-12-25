@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -88,17 +89,16 @@ func appendVMPage(dst []uint8, p []byte) []uint8 {
 // WriteVMFork writes a PG-compatible VM fork file for one relation.
 // masks is indexed by heap block number holding VMAllVisible/VMAllFrozen
 // bits.
-func WriteVMFork(path string, masks []uint8) error { return writeVMFork(path, masks, true) }
+func WriteVMFork(path string, masks []uint8) error {
+	return writeForkFile(path, vmForkPages(masks), true, true)
+}
 
-func writeVMFork(path string, masks []uint8, sync bool) error {
+func vmForkPages(masks []uint8) [][]byte {
 	var pages [][]byte
 	for i := 0; i < len(masks); i += vmMaxHeapPagesPerPage {
 		pages = append(pages, buildVMPage(masks[i:min(i+vmMaxHeapPagesPerPage, len(masks))]))
 	}
-	// M0146-0063: redo reads these pages back through smgr, which verifies the
-	// data-page checksum when the cluster has them. A cluster without checksums
-	// ignores pd_checksum, so the pages are stamped either way.
-	return writeForkFile(path, pages, true, sync)
+	return pages
 }
 
 // ReadVMFork reads a PG-compatible VM fork file and returns per-block bit
@@ -172,16 +172,24 @@ func (v *VisibilityMap) VMSaveForks(dataDir string) error {
 	v.dirty = nil
 	v.mu.Unlock()
 
-	for key, pages := range snap {
+	// M0146-0063: redo reads these pages back through smgr, which verifies the
+	// data-page checksum when the cluster has them. A cluster without checksums
+	// ignores pd_checksum, so the pages are stamped either way.
+	w := forkWriter{checksums: true, sync: !v.noSync.Load()}
+	var err error
+	for key, masks := range snap {
 		path := RelForkPath(dataDir, RelFileNode{DBOid: key.DBOid, RelOid: key.RelOid, Fork: VisibilityMapFork})
-		if err := writeVMFork(path, pages, !v.noSync.Load()); err != nil {
-			v.mu.Lock()
-			for key := range snap {
-				v.touchLocked(key)
-			}
-			v.mu.Unlock()
-			return fmt.Errorf("vm: %w", err)
+		if err = w.write(path, vmForkPages(masks)); err != nil {
+			break
 		}
+	}
+	if err = errors.Join(err, w.flush()); err != nil {
+		v.mu.Lock()
+		for key := range snap {
+			v.touchLocked(key)
+		}
+		v.mu.Unlock()
+		return fmt.Errorf("vm: %w", err)
 	}
 	return nil
 }

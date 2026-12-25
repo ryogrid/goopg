@@ -388,6 +388,10 @@ func tokenBodySQL(t Token) string {
 			return t.Value
 		}
 		return strings.ToUpper(t.Value)
+	case TokenQuotedIdent:
+		return `"` + strings.ReplaceAll(t.Value, `"`, `""`) + `"`
+	case TokenBitStringLit: // the prefix is part of Value
+		return t.Value[:1] + "'" + t.Value[1:] + "'"
 	default:
 		return t.Value
 	}

@@ -298,7 +298,7 @@ func (x *ExistsExpr) choose(row Schema, times float64) *InExpr {
 	found := true
 	operand, ok := cloneExprRefs(h.Operand, scopeVeto, exprRewriter{Rewrite: func(e Expr) Expr {
 		if c, isCol := e.(*ColumnRef); isCol {
-			i, ok := resolveHostColumnIdx(row, c.Name, c.Index-x.OuterRowPad, c.SourceTableIdx)
+			i, ok := resolveHostColumnIdx(row, c.Name, c.Index-x.OuterRowPad)
 			found = found && ok
 			c.Index = i
 		}

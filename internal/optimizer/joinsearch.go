@@ -242,6 +242,9 @@ type searchCtx struct {
 	// of the query, not of a relation. Read by `hasUsefulPathkeys`. Empty
 	// means "no special ordering requested", which is upstream's NIL.
 	queryPathkeys []PathKey
+	// partOfQuery says that the search is for some of the FROM clause's relations
+	// only: a joinlist inside another one.
+	partOfQuery bool
 	// queryPathkeysCut says that the statement wants more than this. What a wrapper
 	// sorts has to be all of it.
 	queryPathkeysCut bool
@@ -528,6 +531,7 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			// The same widths unsummed, for the build-side narrowing
 			// (see RelOptInfo.ColVarBytes).
 			rel.ColVarBytes = tableColVarBytes(st)
+			rel.Width = columnsWidth(leaf.Output(), rel.ColVarBytes)
 		}
 		// `rel->consider_startup = (root->tuple_fraction > 0)`
 		// (relnode.c:211): a fast start is worth keeping paths for exactly when

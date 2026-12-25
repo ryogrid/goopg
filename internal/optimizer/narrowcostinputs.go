@@ -429,21 +429,21 @@ func (s *searchCtx) narrowBaseRelCostWidths() {
 		if r == nil || r.baseLeaf == nil {
 			continue
 		}
-		narrowed := s.baseRelNarrowedWidths(r)
-		if !narrowed.ok {
-			continue
-		}
-		for _, p := range r.Pathlist {
-			if p == nil || p.NCols > 0 {
-				continue // index-only: already narrower, leave it
+		s.baseRelNarrowedWidths(r).applyToPathsOf(r)
+	}
+}
+
+// applyToPathsOf stamps the triple onto the paths of a rel, but for the
+// index-only ones: they are narrower already.
+func (n narrowedWidths) applyToPathsOf(rel *RelOptInfo) {
+	if !n.ok {
+		return
+	}
+	for _, paths := range [][]*Path{rel.Pathlist, rel.PartialPathlist} {
+		for _, p := range paths {
+			if p != nil && p.NCols == 0 {
+				n.applyTo(p)
 			}
-			narrowed.applyTo(p)
-		}
-		for _, p := range r.PartialPathlist {
-			if p == nil || p.NCols > 0 {
-				continue
-			}
-			narrowed.applyTo(p)
 		}
 	}
 }
@@ -673,7 +673,7 @@ func subqueryVarWidth(idx int, n Node, depth int) (int, bool) {
 		if x.Left == nil || x.Right == nil {
 			return 0, false
 		}
-		if lw := len(x.Left.Output()); idx >= lw {
+		if lw := x.leftOutputWidth(); idx >= lw {
 			return subqueryVarWidth(idx-lw, x.Right, depth+1)
 		}
 		return subqueryVarWidth(idx, x.Left, depth+1)

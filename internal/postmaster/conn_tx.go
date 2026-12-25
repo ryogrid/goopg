@@ -788,10 +788,13 @@ func (ps *preparedStatements) SetLiteralSettings(name string, s *executor.Prepar
 type preparedStatements struct {
 	mu    sync.Mutex
 	stmts map[string]preparedStatementDef
+	// parsed has those of Parse messages (extendedState.statements), which share
+	// the names; the one without a name is not among them for SQL.
+	parsed map[string]*preparedStatement
 }
 
-func newPreparedStatements() *preparedStatements {
-	return &preparedStatements{stmts: make(map[string]preparedStatementDef)}
+func newPreparedStatements(parsed map[string]*preparedStatement) *preparedStatements {
+	return &preparedStatements{stmts: make(map[string]preparedStatementDef), parsed: parsed}
 }
 
 // Store saves the prepared statement. Returns false if a statement with that
@@ -799,7 +802,7 @@ func newPreparedStatements() *preparedStatements {
 func (ps *preparedStatements) Store(name string, stmt parser.Stmt, sql string, paramTypes []string) bool {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	if _, exists := ps.stmts[name]; exists {
+	if _, exists := ps.stmts[name]; exists || ps.parsed[name] != nil {
 		return false
 	}
 	ps.stmts[name] = preparedStatementDef{stmt: stmt, sql: sql, paramTypes: paramTypes, declared: declaredParamTypes(paramTypes), plans: &planSource{}}
@@ -837,6 +840,17 @@ func (ps *preparedStatements) SetResultSchema(name string, names, types []string
 		ps.stmts[name] = def
 	}
 	ps.mu.Unlock()
+}
+
+// typeNames are the names of types as PREPARE has them.
+func typeNames(types []catalog.Type) []string {
+	names := make([]string, len(types))
+	for i, t := range types {
+		if names[i] = t.Name; t.IsArray {
+			names[i] += "[]"
+		}
+	}
+	return names
 }
 
 // typeArray is the text of a regtype[].
@@ -883,6 +897,17 @@ func (ps *preparedStatements) ListRows() [][]string {
 			strconv.FormatInt(def.plans.customPlans, 10),  // 7: custom_plans
 		})
 	}
+	for name, p := range ps.parsed {
+		if name == "" {
+			continue
+		}
+		types := typeNames(p.DeclaredTypes)
+		for i, t := range types {
+			types[i] = formatTypeName(catalog.Type{Name: t})
+		}
+		rows = append(rows, []string{name, p.Query, "", typeArray(types), "", "false",
+			strconv.FormatInt(p.Plans.genericPlans, 10), strconv.FormatInt(p.Plans.customPlans, 10)})
+	}
 	// Sort by name for deterministic output matching pg_prepared_statements ORDER BY name.
 	sort.Slice(rows, func(i, j int) bool { return rows[i][0] < rows[j][0] })
 	return rows
@@ -892,18 +917,49 @@ func (ps *preparedStatements) Lookup(name string) (preparedStatementDef, bool) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	s, ok := ps.stmts[name]
+	if p := ps.parsed[name]; !ok && name != "" && p != nil {
+		stmts, err := parser.Parse(p.Query)
+		if err != nil || len(stmts) != 1 {
+			return s, false
+		}
+		s = preparedStatementDef{stmt: stmts[0], sql: p.Query, declared: p.DeclaredTypes, paramTypes: typeNames(p.DeclaredTypes), plans: &p.Plans}
+		return s, true
+	}
 	return s, ok
 }
 
-func (ps *preparedStatements) Delete(name string) {
+// has reports whether a statement has the name.
+func (ps *preparedStatements) has(name string) bool {
+	if ps == nil || name == "" {
+		return false
+	}
 	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	_, ok := ps.stmts[name]
+	return ok || ps.parsed[name] != nil
+}
+
+// Delete reports whether there was such a statement.
+func (ps *preparedStatements) Delete(name string) bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	_, ok := ps.stmts[name]
 	delete(ps.stmts, name)
-	ps.mu.Unlock()
+	if name != "" && ps.parsed[name] != nil {
+		delete(ps.parsed, name)
+		return true
+	}
+	return ok
 }
 
 func (ps *preparedStatements) DeleteAll() {
 	ps.mu.Lock()
 	ps.stmts = make(map[string]preparedStatementDef)
+	for name := range ps.parsed {
+		if name != "" {
+			delete(ps.parsed, name)
+		}
+	}
 	ps.mu.Unlock()
 }
 

@@ -1,0 +1,32 @@
+-- Scales below zero and above the precision, modifiers before a literal, and names of
+-- types that only the grammar has.
+create table n1(a numeric(3,-1), b numeric(3,5));
+insert into n1 values (1234, 0.00999);
+insert into n1 values (99999, 1);
+select * from n1;
+select attname, atttypmod, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'n1'::regclass and attnum > 0;
+select 1234::numeric(3,-1), 0.00012345::numeric(3,5), cast(1255 as numeric(3,-1));
+select 12345::numeric(3,-1);
+select 1::numeric(3,1001);
+select 1::numeric(3,-1001);
+select 1::numeric(0);
+select numeric(3,-1) '1234', pg_catalog.numeric(3,1) '1.25', "numeric"(3,1) '1.25', decimal(4,1) '1.25';
+select varchar(2) 'abc', char(4) 'ab' || 'x', bpchar(2) 'abc', nchar(2) 'abc', national character varying(2) 'abc';
+select character varying(2) 'abc', bit varying(2) '101', bit(3) '101';
+select bit(3) '1011';
+select "char"(3) 'x';
+select time(0) with time zone '1:2:3.9+00', timestamp(0) without time zone '2020-01-01 1:2:3.9';
+select 1::"int", 2;
+select 1::"integer";
+select 1::"smallint";
+select 1::"bigint";
+select 1::"real";
+select 1::"decimal";
+select 1::"dec";
+select 1::"boolean";
+select 'a'::"character";
+select 1::pg_catalog.integer;
+create table t8(a "dec");
+create function fs(setof int) returns int language sql as 'select 1';
+create function fs(a setof int) returns int language sql as 'select 1';
+create procedure fs(a setof int) language sql as 'select 1';

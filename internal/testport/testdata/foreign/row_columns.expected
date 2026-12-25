@@ -1,0 +1,112 @@
+-- Whole rows of foreign partitions, and the columns of relations with one name.
+create table rco_a (id int primary key, v int, w text); insert into rco_a select i, i % 10, i from generate_series(1, 1000) i;
+CREATE TABLE
+INSERT 0 1000
+create table rco_b (id int primary key, v int, w text); insert into rco_b select i, i % 10, i from generate_series(1, 1000) i; vacuum analyze rco_a, rco_b;
+CREATE TABLE
+INSERT 0 1000
+VACUUM
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server rco_lb foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); end $$;
+DO
+create user mapping for current_user server rco_lb options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create foreign table rco_fa (id int, v int, w text) server rco_lb options (table_name 'rco_a'); create foreign table rco_fb (id int, v int, w text) server rco_lb options (table_name 'rco_b');
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+create table rco_p (id int, v int, w text) partition by range (id);
+CREATE TABLE
+create foreign table rco_p1 partition of rco_p for values from (0) to (500) server rco_lb options (table_name 'rco_a');
+CREATE FOREIGN TABLE
+create foreign table rco_p2 partition of rco_p for values from (500) to (1500) server rco_lb options (table_name 'rco_b');
+CREATE FOREIGN TABLE
+explain (costs off) select t1.wr, t2.wr from (select t1 wr, id from rco_p t1 where id % 25 = 0) t1 full join (select t2 wr, id from rco_p t2 where id % 25 = 0) t2 on t1.id = t2.id order by 1, 2;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Sort
+   Sort Key: ((t1.*)::rco_p), ((t2.*)::rco_p)
+   ->  Hash Full Join
+         Hash Cond: (t1.id = t2.id)
+         ->  Append
+               ->  Foreign Scan on rco_p1 t1_1
+               ->  Foreign Scan on rco_p2 t1_2
+         ->  Hash
+               ->  Append
+                     ->  Foreign Scan on rco_p1 t2_1
+                     ->  Foreign Scan on rco_p2 t2_2
+(11 rows)
+
+explain (costs off, verbose) select t1.wr, t2.wr from (select t1 wr, id from rco_p t1 where id % 25 = 0) t1 full join (select t2 wr, id from rco_p t2 where id % 25 = 0) t2 on t1.id = t2.id order by 1, 2;
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ Sort
+   Output: ((t1.*)::rco_p), ((t2.*)::rco_p)
+   Sort Key: ((t1.*)::rco_p), ((t2.*)::rco_p)
+   ->  Hash Full Join
+         Output: ((t1.*)::rco_p), ((t2.*)::rco_p)
+         Hash Cond: (t1.id = t2.id)
+         ->  Append
+               ->  Foreign Scan on public.rco_p1 t1_1
+                     Output: t1_1.*, t1_1.id
+                     Remote SQL: SELECT id, v, w FROM public.rco_a WHERE (((id % 25) = 0))
+               ->  Foreign Scan on public.rco_p2 t1_2
+                     Output: t1_2.*, t1_2.id
+                     Remote SQL: SELECT id, v, w FROM public.rco_b WHERE (((id % 25) = 0))
+         ->  Hash
+               Output: ((t2.*)::rco_p), t2.id
+               ->  Append
+                     ->  Foreign Scan on public.rco_p1 t2_1
+                           Output: t2_1.*, t2_1.id
+                           Remote SQL: SELECT id, v, w FROM public.rco_a WHERE (((id % 25) = 0))
+                     ->  Foreign Scan on public.rco_p2 t2_2
+                           Output: t2_2.*, t2_2.id
+                           Remote SQL: SELECT id, v, w FROM public.rco_b WHERE (((id % 25) = 0))
+(22 rows)
+
+explain (costs off) select t1 from rco_p t1 order by 1;
+               QUERY PLAN                
+-----------------------------------------
+ Sort
+   Sort Key: ((t1.*)::rco_p)
+   ->  Append
+         ->  Foreign Scan on rco_p1 t1_1
+         ->  Foreign Scan on rco_p2 t1_2
+(5 rows)
+
+explain (costs off, verbose) select t1, t1.id from rco_p t1 order by 1;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Sort
+   Output: ((t1.*)::rco_p), t1.id
+   Sort Key: ((t1.*)::rco_p)
+   ->  Append
+         ->  Foreign Scan on public.rco_p1 t1_1
+               Output: t1_1.*, t1_1.id
+               Remote SQL: SELECT id, v, w FROM public.rco_a
+         ->  Foreign Scan on public.rco_p2 t1_2
+               Output: t1_2.*, t1_2.id
+               Remote SQL: SELECT id, v, w FROM public.rco_b
+(10 rows)
+
+explain (costs off, verbose) select p from rco_p p;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Append
+   ->  Foreign Scan on public.rco_p1 p_1
+         Output: p_1.*
+         Remote SQL: SELECT id, v, w FROM public.rco_a
+   ->  Foreign Scan on public.rco_p2 p_2
+         Output: p_2.*
+         Remote SQL: SELECT id, v, w FROM public.rco_b
+(7 rows)
+
+explain (verbose, costs off) select fb.*, fa.* from rco_fb fb inner join (select * from rco_fa fa where exists (select 1 from rco_fb fb where fb.v = fa.v)) fa on fb.v = fa.id inner join (select * from rco_fb fb where exists (select 1 from rco_fa fa where fb.v = fa.v)) f2 on fb.v = f2.v where fb.id > 900 order by fb.id limit 10;
+                                                                                                                                                                                            QUERY PLAN                                                                                                                                                                                            
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: fb.id, fb.v, fb.w, fa.id, fa.v, fa.w
+   Relations: ((((public.rco_fb fb) INNER JOIN (public.rco_fa fa)) SEMI JOIN (public.rco_fb fb_1)) INNER JOIN (public.rco_fb fb_2)) SEMI JOIN (public.rco_fa fa_1)
+   Remote SQL: SELECT r1.id, r1.v, r1.w, r6.id, r6.v, r6.w FROM ((public.rco_b r1 INNER JOIN public.rco_a r6 ON (((r1.v = r6.id)) AND ((r1.id > 900)))) INNER JOIN public.rco_b r8 ON (((r1.v = r8.v)))) WHERE EXISTS (SELECT NULL FROM public.rco_a r9 WHERE ((r1.v = r9.v))) AND EXISTS (SELECT NULL FROM public.rco_b r7 WHERE ((r6.v = r7.v))) ORDER BY r1.id ASC NULLS LAST LIMIT 10::bigint
+(4 rows)
+

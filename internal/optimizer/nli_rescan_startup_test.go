@@ -49,7 +49,7 @@ func TestNestLoopInnerRescanStartup(t *testing.T) {
 	if st != 0 {
 		t.Errorf("materialised inner rescan startup: got %v, want 0", st)
 	}
-	if want := materialRescanCost(cp, plain.Rows, pathAvgVarBytes(plain), pathNCols(plain)); tot != want {
+	if want := materialRescanCost(cp, plain.Rows, pathWidth(plain)); tot != want {
 		t.Errorf("materialised inner rescan total: got %v, want %v", tot, want)
 	}
 }

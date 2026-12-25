@@ -6,7 +6,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
-	"github.com/goopg/goopg/internal/parser/analyzer"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // TestDomainNotNullConstraint pins M0110-0001e: PG 17+ records a domain's
@@ -313,16 +313,16 @@ func TestDomainBareNameInCastsAndRoutines(t *testing.T) {
 	// The analyzer's cast check reads the path from the session layer.
 	im := ctx.Catalog.(*catalog.InMemory)
 	session := catalog.WithSearchPath(im, func() []string { return searchPathSchemas(ctx) })
-	if analyzer.TypeNameExists(session, "", "cd") || analyzer.TypeNameExists(session, "", "cd[]") {
+	if parsefunc.TypeNameError(session, parser.ObjectName{Name: "cd"}) == nil || parsefunc.TypeNameError(session, parser.ObjectName{Name: "cd[]"}) == nil {
 		t.Fatalf("cast to a domain off search_path must not resolve")
 	}
 	for _, n := range [][2]string{{"ca", "cd"}, {"", "pubd"}, {"", "int4"}} {
-		if !analyzer.TypeNameExists(session, n[0], n[1]) {
+		if parsefunc.TypeNameError(session, parser.ObjectName{Schema: n[0], Name: n[1]}) != nil {
 			t.Fatalf("cast to %v must resolve", n)
 		}
 	}
 	searchPath = "ca, public"
-	if !analyzer.TypeNameExists(session, "", "cd") {
+	if parsefunc.TypeNameError(session, parser.ObjectName{Name: "cd"}) != nil {
 		t.Fatalf("cast to a domain on search_path must resolve")
 	}
 	if err := runDDL(t, ctx, `CREATE DOMAIN cd4 AS cd`); err != nil {
@@ -333,7 +333,7 @@ func TestDomainBareNameInCastsAndRoutines(t *testing.T) {
 	}
 	// Without a session layer the check is skipped.
 	searchPath = `"$user", public`
-	if !analyzer.TypeNameExists(im, "", "cd") {
+	if parsefunc.TypeNameError(im, parser.ObjectName{Name: "cd"}) != nil {
 		t.Fatalf("session-less check must not refuse a domain")
 	}
 }

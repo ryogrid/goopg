@@ -28,6 +28,9 @@ type aggScope struct {
 	// clause is the part of the statement the walk is in, if aggregates are not
 	// allowed there. It completes "aggregate functions are not allowed in".
 	clause string
+	// having: the walk is in HAVING, where only set-returning functions are not
+	// allowed.
+	having bool
 
 	entered bool
 	names   *analyzer.OuterScope
@@ -48,6 +51,9 @@ type aggWalker struct {
 	// enterQuery is called for each subquery, bareStar for a `*` in a select list
 	// or a call.
 	enterQuery, bareStar func()
+	// placeSets refuses set-returning functions where they are not allowed.
+	placeSets bool
+	lastSet   *parser.FuncCall // of the current level (p_last_srf)
 	// field is called for each (x).f, and says whether that was all of it.
 	field func(*parser.FieldSelect) bool
 }
@@ -122,6 +128,9 @@ func (w *aggWalker) walk(v reflect.Value) error {
 			if isAggCall(x, w.cat) {
 				return w.aggregate(x)
 			}
+			if w.placeSets {
+				return w.function(x)
+			}
 		}
 		return w.walk(v.Elem())
 	case reflect.Struct:
@@ -147,8 +156,66 @@ func (w *aggWalker) walk(v reflect.Value) error {
 	return nil
 }
 
-func (w *aggWalker) aggregate(x *parser.FuncCall) error {
+// function is walk for a call that is no aggregate, with check_srf_call_placement
+// (parse_func.c).
+func (w *aggWalker) function(x *parser.FuncCall) error {
+	last := w.lastSet
 	if err := w.exprs(x.Args); err != nil {
+		return err
+	}
+	if x.Over != nil {
+		if err := w.setInCall(last, "window"); err != nil {
+			return err
+		}
+		if f := x.Over.Frame; f != nil {
+			last = w.lastSet
+			if err := w.exprs([]parser.Expr{f.StartOffset, f.EndOffset}); err != nil {
+				return err
+			}
+			if w.lastSet != last {
+				return &PlanError{Pos: w.lastSet.Pos(), Code: "0A000", Message: "set-returning functions are not allowed in window definitions"}
+			}
+		}
+	}
+	if err := w.walk(reflect.ValueOf(x).Elem()); err != nil {
+		return err
+	}
+	if x.Over != nil || x.Operator != nil || !alwaysReturnsSet(x, w.cat) {
+		return nil
+	}
+	w.lastSet = x
+	if len(w.scopes) == 0 {
+		return nil
+	}
+	sc := w.scopes[len(w.scopes)-1]
+	clause := sc.clause
+	if sc.having {
+		clause = "HAVING"
+	}
+	switch clause {
+	case "WHERE", "HAVING", "FILTER", "JOIN conditions", "LIMIT", "OFFSET", "UPDATE", "RETURNING", "MERGE WHEN conditions":
+		return &PlanError{Pos: x.Pos(), Code: "0A000", Message: "set-returning functions are not allowed in " + clause}
+	}
+	return nil
+}
+
+// setInCall refuses a set in the arguments of an aggregate or window function,
+// before which the last one was last.
+func (w *aggWalker) setInCall(last *parser.FuncCall, kind string) error {
+	if !w.placeSets || w.lastSet == last {
+		return nil
+	}
+	return &PlanError{Pos: w.lastSet.Pos(), Code: "0A000",
+		Message: kind + " function calls cannot contain set-returning function calls",
+		Hint:    "You might be able to move the set-returning function into a LATERAL FROM item."}
+}
+
+func (w *aggWalker) aggregate(x *parser.FuncCall) error {
+	last := w.lastSet
+	if err := w.exprs(x.Args); err != nil {
+		return err
+	}
+	if err := w.setInCall(last, "aggregate"); err != nil {
 		return err
 	}
 	for _, by := range [][]parser.SortBy{x.OrderBy, x.WithinGroup} {
@@ -186,7 +253,7 @@ func (w *aggWalker) query(s *parser.SelectStmt) error {
 	}
 	sc := &aggScope{stmt: s}
 	w.scopes = append(w.scopes, sc)
-	defer func() { w.scopes = w.scopes[:len(w.scopes)-1] }()
+	defer func(last *parser.FuncCall) { w.scopes, w.lastSet = w.scopes[:len(w.scopes)-1], last }(w.lastSet)
 	if s.With != nil {
 		sc.hidden = true
 		for _, cte := range s.With.CTEs {
@@ -251,7 +318,9 @@ func (w *aggWalker) query(s *parser.SelectStmt) error {
 	if err := w.in("WHERE", func() error { return w.expr(s.Where) }); err != nil {
 		return err
 	}
-	if err := w.expr(s.Having); err != nil {
+	sc.having = true
+	err := w.expr(s.Having)
+	if sc.having = false; err != nil {
 		return err
 	}
 	for _, sb := range s.OrderBy {
@@ -542,7 +611,7 @@ func aggNotAllowed(e parser.Expr, clause string) error {
 // checkAggLevels reports the calls in a statement whose level does not allow
 // them.
 func checkAggLevels(stmt parser.Stmt, cat catalog.Catalog) error {
-	w := &aggWalker{cat: cat}
+	w := &aggWalker{cat: cat, placeSets: true}
 	w.call = func(e parser.Expr) error {
 		l, err := w.aggLevel(e)
 		if err != nil {

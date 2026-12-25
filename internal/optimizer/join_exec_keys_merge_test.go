@@ -85,17 +85,18 @@ func TestExecMergeKeyPlanAdoptsEveryMergeSafePair(t *testing.T) {
 	}
 }
 
-// TestExecMergeKeyPlanDeclinesUnsafePair pins the conservatism that makes the
-// residual narrowing safe. float8 datums are held as TEXT (`PGFloatOut`), so
-// `compareDatum` orders and equates them lexicographically — `0.0` and `-0.0`
-// are `=`-equal but compare unequal. Such a pair must stay OUT of the key
-// tuple and keep its conjunct in the residual; dropping it from both would
-// make the join emit rows the ON clause rejects.
+// A pair whose key says less than the operator = stays out of the key tuple and
+// keeps its conjunct in the residual, without which the join would return rows that
+// the ON clause rejects. Values of float8 are equal by the comparator if they are
+// by the operator, 0.0 and -0.0 too.
 func TestExecMergeKeyPlanDeclinesUnsafePair(t *testing.T) {
-	j := mkMergeJoin(t, "float8")
+	if mk := mkMergeJoin(t, "float8").ExecMergeKeyPlan(); len(mk.Keys) != 2 || mk.Residual != nil {
+		t.Errorf("float8: keys %+v, residual %v", mk.Keys, mk.Residual)
+	}
+	j := mkMergeJoin(t, "point")
 	mk := j.ExecMergeKeyPlan()
 	if len(mk.Keys) != 1 {
-		t.Fatalf("float8 pair was folded into the merge key tuple: %+v", mk.Keys)
+		t.Fatalf("point pair was folded into the merge key tuple: %+v", mk.Keys)
 	}
 	if mk.Residual == nil {
 		t.Fatal("the declined pair lost its conjunct from the residual — the join would over-emit")
@@ -103,7 +104,7 @@ func TestExecMergeKeyPlanDeclinesUnsafePair(t *testing.T) {
 	// Exactly the declined conjunct survives: the accepted lead pair is
 	// discharged by the key.
 	if got := len(splitAnd(mk.Residual)); got != 1 {
-		t.Errorf("residual holds %d conjunct(s), want only the declined float8 equality: %v",
+		t.Errorf("residual holds %d conjunct(s), want only the declined equality: %v",
 			got, mk.Residual)
 	}
 }

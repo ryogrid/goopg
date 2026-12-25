@@ -65,8 +65,8 @@ func onlyStat(t *testing.T, ctx *Context) *SubPlanSiteStats {
 // possibly two) instrumented sublinks. A non-correlated scalar min/max subquery
 // nests the S6 rewrite's own InitPlan as a second, inner sublink (0134-0001
 // P2): the outer sublink's SubqueryExpr.Plan is the whole rewritten subquery
-// (a Result), while the inner InitPlan's Plan is a Limit (Result → InitPlan →
-// Limit → IOS/Sort), which is what distinguishes the two.
+// (a Result), while the inner InitPlan's Plan is a Limit, perhaps below a
+// Project (Result → InitPlan → Limit → IOS/Sort), which is what distinguishes the two.
 func onlyOuterStat(t *testing.T, ctx *Context) *SubPlanSiteStats {
 	t.Helper()
 	for e, s := range ctx.SubPlanStats {
@@ -74,7 +74,15 @@ func onlyOuterStat(t *testing.T, ctx *Context) *SubPlanSiteStats {
 		if !ok {
 			continue
 		}
-		if _, isLimit := sq.Plan.(*optimizer.Limit); isLimit {
+		plan := sq.Plan
+		for {
+			p, ok := plan.(*optimizer.Project)
+			if !ok {
+				break
+			}
+			plan = p.Child
+		}
+		if _, isLimit := plan.(*optimizer.Limit); isLimit {
 			continue // the inner min/max InitPlan
 		}
 		return s

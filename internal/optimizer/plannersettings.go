@@ -394,6 +394,7 @@ func (ps PlannerSettings) costParams() costParams {
 		// same figure the executor's buildGeometry solves for. Computing it
 		// here rather than at each cost site keeps the two on one expression.
 		workMem: hashsize.HashMemLimit(ps.WorkMem, ps.HashMemMultiplier),
+		hashMemMultiplier: ps.HashMemMultiplier,
 		// P2-05: the producers take costParams, not PlannerSettings, so the
 		// method toggles ride along with the cost inputs they are weighed
 		// against.

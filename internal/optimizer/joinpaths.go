@@ -643,10 +643,10 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 			}
 			final.uniquePathInner = uniq == uniqueSideInner
 			// take2 P2-11: the inner side is the BUILD side here, so the
-			// bucket fraction is measured on its keys. Computed at this site
+			// bucket statistics are taken on its keys. Computed at this site
 			// because the searchCtx — and so the statistics — is in scope,
 			// exactly as mergeTuplesFor is.
-			bucket := s.estimateHashBucketSize(keys, inner.Relids)
+			bucket := s.hashKeyBucketsOf(keys, inner.Relids)
 			addHashJoinPath(joinrel, outer, inner, cp, jt, keys, residual, bucket, final, uniq, sjinfo)
 			// C-19f: `hash_inner_and_outer`'s parallel block (joinpath.c:2418)
 			// sits immediately after the serial `try_hashjoin_path` loop
@@ -737,7 +737,7 @@ func addRightSemiAntiHashPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, c
 			final.matchCount = max(1, sel*inner.Rows/f.outerMatchFrac)
 		}
 	}
-	bucket := s.estimateHashBucketSize(keys, inner.Relids)
+	bucket := s.hashKeyBucketsOf(keys, inner.Relids)
 	addHashJoinPath(joinrel, outer, inner, cp, rjt, keys, residual, bucket, final, uniqueSideNone, sjinfo)
 	// hash_inner_and_outer's parallel block admits JOIN_RIGHT_ANTI as a
 	// Parallel Hash (shared table) only, and never JOIN_RIGHT_SEMI; the
