@@ -3098,10 +3098,6 @@ c_expr:
 			{ $$ = buildIntervalQualified($<p>1, $2, "hour", "second", $7) }
 	| INTERVAL SCONST MINUTE_P TO SECOND_P '(' ICONST ')'
 			{ $$ = buildIntervalQualified($<p>1, $2, "minute", "second", $7) }
-	| EXTRACT '(' extract_field FROM a_expr ')'
-			{
-				$$ = NewExtractExpr($<p>1, $3, $5)
-			}
 	/* Scalar subquery. %prec UMINUS is what lets ')' SHIFT (nested parens,
 	   `((SELECT 1))`) over reducing to c_expr — gram.y :16220 does the same.
 	   No stamp: legacy's scalar-subquery path calls parseSelect inside its own
@@ -3123,24 +3119,6 @@ c_expr:
 	| name_or_call
 			{
 				$$ = $1
-			}
-	| CAST '(' a_expr AS cast_typename ')'
-			{
-				$$ = castTo(yylex, $3, $5, nil, $<p>5, $<p>1)
-			}
-	/* CAST(x AS t(n)) / CAST(x AS t(p,s)) — SIBLING of the `a_expr TYPECAST
-	   cast_typename '(' ... ')'` alternatives, which have carried typmods since
-	   P2.5. Only the '::' spelling did: `CAST(x AS decimal(15,4))` was a syntax
-	   error, and SELECT is routed, so it broke five TPC-DS queries
-	   (Q18/Q49/Q61/Q75/Q90). Float-precision folding is kept identical to the
-	   TYPECAST arm — legacy collapses float(p) into float4/float8. */
-	| CAST '(' a_expr AS cast_typename '(' ICONST ')' opt_array_tail ')'
-			{
-				$$ = castTo(yylex, $3, $5.withArrays($9), []int64{int64($7)}, $<p>5, $<p>1)
-			}
-	| CAST '(' a_expr AS cast_typename '(' ICONST ',' signed_iconst ')' opt_array_tail ')'
-			{
-				$$ = castTo(yylex, $3, $5.withArrays($11), []int64{int64($7), $9}, $<p>5, $<p>1)
 			}
 	| func_expr_common_subexpr
 			{
@@ -3225,6 +3203,28 @@ func_expr_common_subexpr:
 	| NORMALIZE '(' a_expr ',' unicode_normal_form ')'
 			{
 				$$ = specialFormCall($<p>1, "normalize", []Expr{$3, NewStringConst($<p>5, $5)})
+			}
+	| EXTRACT '(' extract_field FROM a_expr ')'
+			{
+				$$ = NewExtractExpr($<p>1, $3, $5)
+			}
+	| CAST '(' a_expr AS cast_typename ')'
+			{
+				$$ = castTo(yylex, $3, $5, nil, $<p>5, $<p>1)
+			}
+	/* CAST(x AS t(n)) / CAST(x AS t(p,s)) — SIBLING of the `a_expr TYPECAST
+	   cast_typename '(' ... ')'` alternatives, which have carried typmods since
+	   P2.5. Only the '::' spelling did: `CAST(x AS decimal(15,4))` was a syntax
+	   error, and SELECT is routed, so it broke five TPC-DS queries
+	   (Q18/Q49/Q61/Q75/Q90). Float-precision folding is kept identical to the
+	   TYPECAST arm — legacy collapses float(p) into float4/float8. */
+	| CAST '(' a_expr AS cast_typename '(' ICONST ')' opt_array_tail ')'
+			{
+				$$ = castTo(yylex, $3, $5.withArrays($9), []int64{int64($7)}, $<p>5, $<p>1)
+			}
+	| CAST '(' a_expr AS cast_typename '(' ICONST ',' signed_iconst ')' opt_array_tail ')'
+			{
+				$$ = castTo(yylex, $3, $5.withArrays($11), []int64{int64($7), $9}, $<p>5, $<p>1)
 			}
 	| sql_value_func_name
 			{

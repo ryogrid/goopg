@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"cmp"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/big"
@@ -889,11 +891,11 @@ func numericDiv(a, b Datum, pos int) (Datum, error) {
 }
 
 // numericDivUint128 is numericDiv for operands whose mantissa magnitudes fit
-// a uint64 — either lane — when the shifted numerator fits 128 bits and the
-// rounded quotient fits the int64 lane: one 128-by-64-bit division, no
-// big.Int, and no big-numeric result payload (M0122-0012 slice 68: TPC-DS
+// a uint64 — either lane — when the shifted numerator fits 128 bits: two
+// divisions by 64 bits and no big.Int (M0122-0012 slice 68: TPC-DS
 // Q39's HAVING divides a 16-decimal stddev by a 16-decimal mean whose
-// mantissa passes int64, so every group took the big.Int path). ok=false
+// mantissa passes int64, and a ratio below 1 has 20 decimals, which pass a
+// uint64). ok=false
 // leaves the case to numericDivBig, including a zero divisor (which raises
 // there) and a zero numerator. The result is numericDivBig's, digit and
 // scale alike: the same select_div_scale rscale and half-away-from-zero
@@ -917,28 +919,114 @@ func numericDivUint128(a, b Datum) (Datum, bool) {
 	rscale := max(numericMinSigDigits-qweight*4, da, db, 0)
 	rscale = min(rscale, numericMaxDisplayScale)
 	shift := rscale + db - da
-	if shift < 0 || shift >= len(pow10Uint64) {
+	if shift < 0 {
 		return Datum{}, false
 	}
-	hi, lo := bits.Mul64(ma, pow10Uint64[shift])
-	if hi >= mb {
-		return Datum{}, false // the quotient needs more than 64 bits
+	hi, lo, ok := scaleUint128(0, ma, shift)
+	if !ok {
+		return Datum{}, false
 	}
-	q, r := bits.Div64(hi, lo, mb)
+	qhi, r := hi/mb, hi%mb
+	q, r := bits.Div64(r, lo, mb)
 	if r >= mb-r { // 2r >= mb: round half away from zero
-		q++
-		if q == 0 {
-			return Datum{}, false
+		var carry uint64
+		q, carry = bits.Add64(q, 1, 0)
+		qhi += carry // below 2^64: with mb = 1 there is no remainder
+	}
+	return newNumericUint128(qhi, q, negA != negB, int16(rscale)), true
+}
+
+// scaleUint128 multiplies hi:lo by 10^k; ok=false when the product passes 128 bits.
+func scaleUint128(hi, lo uint64, k int) (uint64, uint64, bool) {
+	for k > 0 && hi|lo != 0 {
+		p := pow10Uint64[min(k, len(pow10Uint64)-1)]
+		k -= len(pow10Uint64) - 1
+		over, h := bits.Mul64(hi, p)
+		carry, l := bits.Mul64(lo, p)
+		h, c := bits.Add64(h, carry, 0)
+		if over != 0 || c != 0 {
+			return 0, 0, false
+		}
+		hi, lo = h, l
+	}
+	return hi, lo, true
+}
+
+// newNumericUint128 is newNumeric for a magnitude of 128 bits.
+func newNumericUint128(hi, lo uint64, neg bool, scale int16) Datum {
+	if hi == 0 && lo <= math.MaxInt64 {
+		v := int64(lo)
+		if neg {
+			v = -v
+		}
+		return Datum{Kind: KindNumeric, Int: v, Scale: scale}
+	}
+	if hi == 0 && neg && lo == 1<<63 {
+		return Datum{Kind: KindNumeric, Int: math.MinInt64, Scale: scale}
+	}
+	var mag [16]byte
+	binary.BigEndian.PutUint64(mag[:8], hi)
+	binary.BigEndian.PutUint64(mag[8:], lo)
+	zeros := bits.LeadingZeros64(hi) / 8
+	if hi == 0 {
+		zeros = 8 + bits.LeadingZeros64(lo)/8
+	}
+	buf := make([]byte, 1+16-zeros)
+	if neg {
+		buf[0] = 0x80
+	}
+	copy(buf[1:], mag[zeros:])
+	return Datum{Kind: KindNumeric, Flags: flagBigNumeric, Scale: scale, Int: int64(len(buf)), Buf: buf}
+}
+
+// numericCmpUint128 compares numerics whose mantissas fit 128 bits: a quotient with 20
+// decimals does not fit an int64, and to compare it with a constant took a power
+// of ten and a product of big.Int.
+func numericCmpUint128(a, b Datum) (int, bool) {
+	ha, la, negA, okA := numericMagUint128(a)
+	hb, lb, negB, okB := numericMagUint128(b)
+	if !okA || !okB {
+		return 0, false
+	}
+	negA, negB = negA && ha|la != 0, negB && hb|lb != 0
+	if negA != negB {
+		if negA {
+			return -1, true
+		}
+		return 1, true
+	}
+	c, fits := 0, true
+	if up := int(a.Scale) - int(b.Scale); up > 0 {
+		if hb, lb, fits = scaleUint128(hb, lb, up); !fits {
+			c = -1 // b passes 128 bits, a does not
+		}
+	} else if ha, la, fits = scaleUint128(ha, la, -up); !fits {
+		c = 1
+	}
+	if fits {
+		if c = cmp.Compare(ha, hb); c == 0 {
+			c = cmp.Compare(la, lb)
 		}
 	}
-	if q > math.MaxInt64 {
-		return Datum{}, false
+	if negA {
+		c = -c
 	}
-	v := int64(q)
-	if negA != negB {
-		v = -v
+	return c, true
+}
+
+// numericMagUint128 is numericMagUint64 for 128 bits.
+func numericMagUint128(d Datum) (hi, lo uint64, neg bool, ok bool) {
+	if lo, neg, ok = numericMagUint64(d); ok {
+		return 0, lo, neg, true
 	}
-	return Datum{Kind: KindNumeric, Int: v, Scale: int16(rscale)}, true
+	buf := d.bigNumericPayload()
+	if len(buf) == 0 || len(buf) > 17 {
+		return 0, 0, false, false
+	}
+	for _, c := range buf[1:] {
+		hi, lo = hi<<8|lo>>56, lo<<8|uint64(c)
+	}
+	return hi, lo, buf[0]&0x80 != 0, true
 }
 
 // numericMagUint64 returns the magnitude and sign of a numeric's mantissa
@@ -1128,6 +1216,9 @@ func numericCmp(a, b Datum) (int, error) {
 			return cmp, nil
 		}
 		// Fall through to big.Int slow path on overflow.
+	}
+	if cmp, ok := numericCmpUint128(a, b); ok {
+		return cmp, nil
 	}
 	am, bm, _ := alignNumericBig(numericMant(a), a.Scale, numericMant(b), b.Scale)
 	switch am.Cmp(bm) {

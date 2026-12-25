@@ -1,0 +1,131 @@
+-- A subquery with computed outputs on the nullable side of an outer join is pulled up
+-- and its table keeps the paths of its indexes, also without a NOT NULL column.
+create table coa (i int, j int, t text);
+CREATE TABLE
+create table cob (i int, j int, t text);
+CREATE TABLE
+insert into coa select nullif(g % 50, 7), g, 'x' || g from generate_series(1, 60) g;
+INSERT 0 60
+insert into cob select nullif(g, 9), nullif(g % 5, 2), 'x' || g from generate_series(1, 2000) g;
+INSERT 0 2000
+create index on cob (i);
+CREATE INDEX
+create index on cob (t);
+CREATE INDEX
+analyze coa, cob;
+ANALYZE
+explain (costs off) select a.i, s.k from coa a left join (select coalesce(j, 1) as k, i from cob) s on s.i = a.i where a.j < 3;
+               QUERY PLAN                
+-----------------------------------------
+ Merge Right Join
+   Merge Cond: (cob.i = a.i)
+   ->  Index Scan using cob_i_idx on cob
+   ->  Sort
+         Sort Key: a.i
+         ->  Seq Scan on coa a
+               Filter: (j < 3)
+(7 rows)
+
+explain (costs off) select a.i, s.* from (select coalesce(j, 1) as k, true as linked, i from cob) s right join coa a on s.i = a.i where a.j < 3;
+               QUERY PLAN                
+-----------------------------------------
+ Merge Right Join
+   Merge Cond: (cob.i = a.i)
+   ->  Index Scan using cob_i_idx on cob
+   ->  Sort
+         Sort Key: a.i
+         ->  Seq Scan on coa a
+               Filter: (j < 3)
+(7 rows)
+
+explain (costs off) select a.i, s.linked from coa a left join (select true as linked, x.t from cob x join coa y on y.i = x.i) s on s.t = a.t where a.j < 3;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Hash Right Join
+   Hash Cond: (x.t = a.t)
+   ->  Merge Join
+         Merge Cond: (x.i = y.i)
+         ->  Index Scan using cob_i_idx on cob x
+         ->  Sort
+               Sort Key: y.i
+               ->  Seq Scan on coa y
+   ->  Hash
+         ->  Seq Scan on coa a
+               Filter: (j < 3)
+(11 rows)
+
+select a.i, a.j, s.k, s.i from coa a left join (select coalesce(j, 1) as k, i from cob) s on s.i = a.i where a.j < 12 order by 2;
+ i  | j  | k | i  
+----+----+---+----
+  1 |  1 | 1 |  1
+  2 |  2 | 1 |  2
+  3 |  3 | 3 |  3
+  4 |  4 | 4 |  4
+  5 |  5 | 0 |  5
+  6 |  6 | 1 |  6
+    |  7 |   |   
+  8 |  8 | 3 |  8
+  9 |  9 |   |   
+ 10 | 10 | 0 | 10
+ 11 | 11 | 1 | 11
+(11 rows)
+
+select a.i, a.j, s.* from (select coalesce(j, 1) as k, true as linked, i from cob) s right join coa a on s.i = a.i and s.k > 1 where a.j < 12 order by 2;
+ i  | j  | k | linked | i 
+----+----+---+--------+---
+  1 |  1 |   |        |  
+  2 |  2 |   |        |  
+  3 |  3 | 3 | t      | 3
+  4 |  4 | 4 | t      | 4
+  5 |  5 |   |        |  
+  6 |  6 |   |        |  
+    |  7 |   |        |  
+  8 |  8 | 3 | t      | 8
+  9 |  9 |   |        |  
+ 10 | 10 |   |        |  
+ 11 | 11 |   |        |  
+(11 rows)
+
+select a.i, a.j, s.k from coa a left join (select coalesce(j, 1) as k, i from cob) s on s.i = a.i or s.i is null and a.i is null where a.j < 12 order by 2;
+ i  | j  | k 
+----+----+---
+  1 |  1 | 1
+  2 |  2 | 1
+  3 |  3 | 3
+  4 |  4 | 4
+  5 |  5 | 0
+  6 |  6 | 1
+    |  7 | 4
+  8 |  8 | 3
+  9 |  9 |  
+ 10 | 10 | 0
+ 11 | 11 | 1
+(11 rows)
+
+select count(*), count(s.k), count(s.l), count(s.i) from coa a full join (select 1 as k, coalesce(i, 0) as l, i from cob) s on s.i = a.i;
+ count | count | count | count 
+-------+-------+-------+-------
+  2013 |  2008 |  2008 |  2007
+(1 row)
+
+select count(*), count(s.k), count(s.l), count(b.k) from coa a left join (select 1 as k, coalesce(t, '') as l, i from cob) s on s.i = a.i
+  left join (select 2 as k, i, j from cob) b on b.i = s.k + a.j and b.j < 4;
+ count | count | count | count 
+-------+-------+-------+-------
+    60 |    55 |    55 |    31
+(1 row)
+
+select count(*), count(s.k), count(s.m) from coa a left join (select x.k, coalesce(x.k, 5) as m, y.i from coa y left join (select 3 as k, t from cob where j > 1) x on x.t = y.t) s on s.i = a.i;
+ count | count | count 
+-------+-------+-------
+    78 |    32 |    76
+(1 row)
+
+select count(*), count(s.k) from coa a left join (select 1 as k, i, j from cob) s on (s.i, s.j) = (a.i, a.j);
+ count | count 
+-------+-------
+    60 |     3
+(1 row)
+
+drop table coa, cob;
+DROP TABLE

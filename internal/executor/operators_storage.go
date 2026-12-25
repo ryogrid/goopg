@@ -781,6 +781,7 @@ type seqScanOp struct {
 	// construction. pfIdx == noExpr means "use the interpreter", which is what
 	// the non-fast Build path and any compile failure fall back to.
 	pfSlab exprTreeSlab
+	pageQual *pageQual
 	pfIdx  int32
 	// lead is the qual's leading-conjunct stage (scanQualLead), planned in
 	// Open after pfSlab.
@@ -1404,6 +1405,10 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	if o.prefilterSet && o.pfIdx != noExpr && !scanSkipDisabled {
 		o.lead = planScanQualLead(o.pfSlab, o.pfIdx, o.qual, o.colInfo)
 	}
+	o.pageQual = nil
+	if o.pfIdx != noExpr && o.gistSSIIdxOID == 0 && o.ginSSIIdxOID == 0 && !scanSkipDisabled && !pageQualDisabled && !scanPrefilterForceLate.Load() {
+		o.pageQual = planPageQual(ctx, o.pfSlab, o.pfIdx, o.qual, o.cols, o.colInfo)
+	}
 	// M0118-0001: a SERIALIZABLE seq scan takes a relation-level SIREAD
 	// predicate lock so a concurrent writer's INSERT of a matching row forms
 	// the rw-conflict (phantom). Mirrors PredicateLockRelation in upstream
@@ -1745,7 +1750,21 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// row is the invariant; an early attempt that ERRORED produces no
 			// verdict and is retried late.
 			earlyDecided := false
-			if o.prefilterSet {
+			verdict := pageUnknown
+			if o.pageQual != nil {
+				whole := o.pageQual.whole
+				switch verdict = o.pageQualJudges(data, bitmap, storedNatts); {
+				case verdict == pageReject:
+					o.statReturned++
+					if o.filterRemoved != nil {
+						*o.filterRemoved++
+					}
+					continue
+				case verdict == pagePass && whole:
+					earlyDecided = true
+				}
+			}
+			if o.prefilterSet && !earlyDecided {
 				// Two-phase deform, PG's slot_getsomeattrs discipline: decode
 				// only the columns the predicate reads, test it, and pay for
 				// the remaining columns (and the deep copy below) only on the
@@ -1757,7 +1776,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				// values — so it must not escape this block.
 				// The lead conjunct first, on its own columns
 				// (scanQualLead): a FALSE lead is the qual's verdict.
-				if o.lead.idx != noExpr && o.leadRejects(data, bitmap, storedNatts) {
+				if verdict == pageUnknown && o.lead.idx != noExpr && o.leadRejects(data, bitmap, storedNatts) {
 					o.statReturned++
 					if o.filterRemoved != nil {
 						*o.filterRemoved++

@@ -742,9 +742,15 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		if rhs, derived := prob.semiRHSOperand[ri.clause]; derived {
 			if r, ok := relidsOfExpr(rhs, itemSpans); ok && r != 0 {
 				ri.onlyBesideRel = r
+				if li, rid, ok := ecEqualityIdents(ri.clause); ok {
+					if s.clauses.besidePairs == nil {
+						s.clauses.besidePairs = map[[2]columnIdent]*restrictInfo{}
+					}
+					s.clauses.besidePairs[orderedPair(li, rid)] = ri
+				}
 				for _, sj := range sjis {
 					if sj.Jointype == parser.JoinSemi && sj.SynRighthand == r {
-						ri.semiLefthand = sj.MinLefthand
+						ri.semiLeft = sj.MinLefthand
 					}
 				}
 				s.semiDerivedRHS |= r

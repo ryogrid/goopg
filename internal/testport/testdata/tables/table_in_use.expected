@@ -384,3 +384,83 @@ BEGIN
 INSERT 0 1
 CREATE TRIGGER
 ROLLBACK
+-- events of a partition belong to it, also those of a key of the whole table
+create table pr (a int primary key); insert into pr values (1);
+CREATE TABLE
+INSERT 0 1
+create table pa (a int references pr deferrable initially deferred, v int) partition by list (a); create table pa1 partition of pa for values in (1); create table pa2 partition of pa for values in (2);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+begin; insert into pa values (1, 1); alter table pa alter v type bigint; rollback;
+BEGIN
+INSERT 0 1
+ERROR:  cannot ALTER TABLE "pa1" because it has pending trigger events
+ROLLBACK
+begin; insert into pa values (1, 1); alter table pa add w int; rollback;
+BEGIN
+INSERT 0 1
+ERROR:  cannot ALTER TABLE "pa1" because it has pending trigger events
+ROLLBACK
+begin; insert into pa values (1, 1); alter table pa1 set (fillfactor = 50); rollback;
+BEGIN
+INSERT 0 1
+ERROR:  cannot ALTER TABLE "pa1" because it has pending trigger events
+ROLLBACK
+begin; insert into pa values (1, 1); alter table pa2 set (fillfactor = 50); rollback;
+BEGIN
+INSERT 0 1
+ALTER TABLE
+ROLLBACK
+begin; insert into pa values (1, 1); truncate pa; rollback;
+BEGIN
+INSERT 0 1
+ERROR:  cannot TRUNCATE "pa1" because it has pending trigger events
+ROLLBACK
+begin; insert into pa values (1, 1); truncate pa2; rollback;
+BEGIN
+INSERT 0 1
+TRUNCATE TABLE
+ROLLBACK
+begin; insert into pa values (1, 1); drop table pa; rollback;
+BEGIN
+INSERT 0 1
+ERROR:  cannot DROP TABLE "pa1" because it has pending trigger events
+ROLLBACK
+begin; insert into pa values (1, 1); drop table pa1; rollback;
+BEGIN
+INSERT 0 1
+ERROR:  cannot DROP TABLE "pa1" because it has pending trigger events
+ROLLBACK
+begin; insert into pa values (1, 1); drop table pa2; rollback;
+BEGIN
+INSERT 0 1
+DROP TABLE
+ROLLBACK
+begin; insert into pa values (1, 1); create table pa3 partition of pa for values in (3); rollback;
+BEGIN
+INSERT 0 1
+CREATE TABLE
+ROLLBACK
+begin; insert into pa values (1, 1); create index on pa (v); rollback;
+BEGIN
+INSERT 0 1
+ERROR:  cannot CREATE INDEX "pa1" because it has pending trigger events
+ROLLBACK
+begin; insert into pa values (1, 1); alter table pa detach partition pa2; rollback;
+BEGIN
+INSERT 0 1
+ALTER TABLE
+ROLLBACK
+begin; insert into pa values (1, 1); alter table pa detach partition pa1; rollback;
+BEGIN
+INSERT 0 1
+ALTER TABLE
+ROLLBACK
+begin; update pr set a = a; alter table pr alter a type bigint; rollback;
+BEGIN
+UPDATE 1
+ALTER TABLE
+ROLLBACK
+drop table pa, pr;
+DROP TABLE

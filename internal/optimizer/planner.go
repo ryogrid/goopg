@@ -227,6 +227,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	st := planStateOf(cat)
 	defer func(saved PlannerSettings) { st.settings = saved }(st.settings)
 	st.settings = plannerSet
+	st.settings.TupleFraction = 0
 	outermost := !st.permsTaken
 	var perms []RelPermission
 	var schemas []parser.ObjectName
@@ -265,7 +266,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 		return node, size, err
 	}
 	if st.depth == 1 {
-		node = placeTargets(node, cat, plannerSet.FirstRows)
+		node = placeTargets(node, cat, plannerSet.TupleFraction > 0)
 	}
 	if outermost {
 		if err := stampPermissions(node, append(perms, st.perms...), append(schemas, st.schemas...)); err != nil {
@@ -752,10 +753,11 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		// underlying query, mirroring PG's ExplainOneUtility →
 		// ExplainOneQuery dispatch for a DeclareCursorStmt. The cursor
 		// is never created; only its query is planned and rendered.
-		explainInner := s.Inner
+		explainInner, isCursor := s.Inner, false
 		if dc, ok := explainInner.(*parser.DeclareCursorStmt); ok {
 			explainInner = dc.Query
-			plannerSet.FirstRows = true
+			plannerSet = plannerSet.ForCursor()
+			isCursor = true
 		}
 		// take2 P2-02: EXPLAIN must plan its inner statement under the SAME
 		// settings as the statement itself, or `SET random_page_cost = …;
@@ -771,6 +773,9 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 			return nil, err
 		}
 		planningNs := time.Since(planStart).Nanoseconds()
+		if h, ok := inner.(permissionHolder); ok && isCursor {
+			h.setSerial()
+		}
 		if rtableSize == 1 && hasMoreRTEs(explainInner, cat) {
 			rtableSize = 2 // what was pulled up is still in the range table
 		}
@@ -1843,11 +1848,20 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 // its GOOPG_JOINTREE_PIPELINE selection knob were deleted by M0145-0008's
 // legacy-deletion slices.
 func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
+	// The use is that of s: neither that of its WITH queries nor of the operands of a
+	// set operation, which compares all columns, also those that are not read above.
+	use := plannerSet.subquery
+	plannerSet.subquery = nil
+	if s.SetOp != nil || s.SetOpOperand != nil {
+		use = nil
+	}
 	checkInterrupts(plannerSet.ctx)
 	// The body of a view has not been analyzed.
 	if err := analyzer.ResolveNamedWindows(s); err != nil {
 		return nil, err
 	}
+	tupleFraction := plannerSet.TupleFraction
+	plannerSet.TupleFraction = 0
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
 	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || st.passMarks || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
@@ -2014,7 +2028,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// to the chain rather than to a branch. It feeds the SETOP rel below
 		// and the ORDERED rel `wrapSetOpSortLimit` builds at the end, which
 		// were the last two producers still being handed a literal 0.
-		setOpTupleFraction := searchTupleFraction(savedLimit, savedOffset, cat)
+		setOpTupleFraction := searchTupleFraction(savedLimit, savedOffset, tupleFraction, cat)
 		s.OrderBy = nil
 		s.Limit = nil
 		s.Offset = nil
@@ -2305,7 +2319,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 		// C-17: a grouping node's own trailing sort/limit belongs to the
 		// parenthesised operand it wraps; its fraction is this statement's.
-		out, err := wrapSetOpSortLimit(s, operand, cat, plannerSet, scope, upper, searchTupleFraction(s.Limit, s.Offset, cat))
+		out, err := wrapSetOpSortLimit(s, operand, cat, plannerSet, scope, upper, searchTupleFraction(s.Limit, s.Offset, tupleFraction, cat))
 		if err != nil {
 			return nil, err
 		}
@@ -2346,8 +2360,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		!mayNeedAggregateStage(s, cat) && !needsWindowStage(s)
 	plannerSet.appendrelMember = false
 	plannerSet.appendrelLabel = false
-	use := plannerSet.subquery
-	plannerSet.subquery = nil
 	// The same one-scope bound for the mark of an EXISTS body.
 	existsSublinkBody := plannerSet.existsSublinkBody
 	plannerSet.existsSublinkBody = false
@@ -2405,7 +2417,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// restrictions into its UNION ALL members.
 		s = pushWhereQualsIntoUnionAllItems(s, cat, scope)
 		s = pushValuesIntoSublinks(s, cat, scope)
-		s = pushWhereQualsIntoSubqueries(s, cat, scope)
+		s = pushWhereQualsIntoSubqueries(s, cat, plannerSet, scope)
 		node, ctx, err = planFromClause(s, cat, plannerSet, scope)
 		if err != nil {
 			return nil, err
@@ -2466,7 +2478,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// call `tryJoinSearch` already stamped it, and this assignment is
 		// the same pure `searchTupleFraction` call, just earlier and
 		// unconditional.
-		ctx.tupleFraction = searchTupleFraction(s.Limit, s.Offset, cat)
+		ctx.tupleFraction = searchTupleFraction(s.Limit, s.Offset, tupleFraction, cat)
 		var err error
 		if s, err = use.dropUnusedAggregates(s, ctx, cat); err != nil {
 			return nil, err
@@ -5283,6 +5295,9 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 			demoteWhere = andParserConjuncts(append(splitParserConjuncts(owner.body.Where, nil), splitParserConjuncts(above.where(), nil)...))
 		}
 		item, itemAntiCols := reduceOuterJoins(rawItem, demoteWhere, cat)
+		if owner.lateralItem() != nil {
+			item = owner.takeLateralJoinQuals(item)
+		}
 		if owner == nil {
 			written = append(written, item)
 		}
@@ -5292,7 +5307,11 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 			if owner != nil {
 				query = owner.body
 			}
-			if item, chain, _ = pullUpChain(item, query, demoteWhere, owner, owner.catalog(cat), scope.chainNames); chain != nil {
+			var up []outerNames
+			if owner.lateralItem() != nil && !owner.inView() {
+				up = leftOf(bindings, cands)
+			}
+			if item, chain, _ = pullUpChain(item, query, demoteWhere, owner, up, owner.catalog(cat), scope.chainNames); chain != nil {
 				scope.addChain(chain)
 				cands = append(cands, chain.cands...)
 			}
@@ -10428,7 +10447,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if err := checkRangeOffsets(cat, g.calls[0].Over.Frame, order); err != nil {
+		if err := checkRangeOffsets(cat, g.calls[0].Over, order); err != nil {
 			return nil, nil, nil, err
 		}
 

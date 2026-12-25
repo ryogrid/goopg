@@ -1,7 +1,7 @@
 # Functions and tables that tpch_shards.sh and tpch_all.sh have in common.
 
 export PGUSER=${PGUSER:-postgres}
-SCHEMA=${SCHEMA:-tpch_shards} REMOTE_ESTIMATE=${REMOTE_ESTIMATE:-true}
+SCHEMA=${SCHEMA:-tpch_shards} REMOTE_ESTIMATE=${REMOTE_ESTIMATE:-true} SHARD_OPTIONS=${SHARD_OPTIONS:-}
 [[ $SCHEMA =~ ^[a-z_][a-z0-9_]*$ ]] || { echo "SCHEMA has to be a plain lower case name" >&2; exit 2; }
 [[ $REMOTE_ESTIMATE =~ ^(true|false)$ ]] || { echo "REMOTE_ESTIMATE has to be true or false" >&2; exit 2; }
 
@@ -51,9 +51,10 @@ shard_vacuum() {
 	done
 }
 shard_server() { # the server and the user mapping for shard $1
-	local host port db
+	local host port db extra=
 	split "${addresses[$1]}"
-	echo "create server ${SCHEMA}_$1 foreign data wrapper postgres_fdw options (host $(literal "$host"), port '$port', dbname $(literal "$db"), async_capable 'true', use_remote_estimate '$REMOTE_ESTIMATE', fetch_size '1000', batch_size '1000');"
+	[ -z "$SHARD_OPTIONS" ] || extra=", options $(literal "$SHARD_OPTIONS")"
+	echo "create server ${SCHEMA}_$1 foreign data wrapper postgres_fdw options (host $(literal "$host"), port '$port', dbname $(literal "$db"), async_capable 'true', use_remote_estimate '$REMOTE_ESTIMATE', fetch_size '1000', batch_size '1000'$extra);"
 	echo "create user mapping for current_user server ${SCHEMA}_$1 options (user $(literal "$PGUSER"));"
 }
 source_at() { # psql on SOURCE, which is only read

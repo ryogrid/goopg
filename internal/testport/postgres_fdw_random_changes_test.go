@@ -467,7 +467,7 @@ seeds:
 			}
 		}
 		for i, n := range kinds {
-			class, _ := changeDifference(answers[2], answers[i])
+			class, first := changeDifference(answers[2], answers[i])
 			if class == "" {
 				continue
 			}
@@ -487,6 +487,9 @@ seeds:
 			detail := ""
 			if a := run(sql, n, ref); a != nil {
 				_, detail = changeDifference(a[1], a[0])
+			}
+			if detail == "" {
+				detail = "not when it runs again; the first time:\n" + first
 			}
 			t.Errorf("seed %d, shards of %s: %s\n%s;\n\n%s", seed, map[bool]string{true: "goopg", false: "PostgreSQL"}[n.shards != ref.shards], class,
 				sql.text(), detail)

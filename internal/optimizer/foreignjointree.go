@@ -87,7 +87,7 @@ func foreignTreeOf(n Node, ctx *resolveContext, cat catalog.Catalog, onlySubquer
 		scan.rtableLen = b.rtLen
 	}
 	if !b.need.namesRow(ctx.bindings) {
-		t.setRead(b.need, t.otherNames(ctx))
+		t.setRead(b.need, t.otherNames(ctx), t.checked())
 	}
 	return b, t, b.offer(t)
 }
@@ -258,14 +258,35 @@ func (t *foreignTree) otherNames(ctx *resolveContext) map[string]bool {
 	return names
 }
 
+// checked are the references in the conditions of t and of all below it.
+func (t *foreignTree) checked() map[foreignRefPos]bool {
+	out := map[foreignRefPos]bool{}
+	var walk func(x *foreignTree)
+	walk = func(x *foreignTree) {
+		for _, e := range slices.Concat(x.on, x.where, x.quals) {
+			walkForeignExpr(e, func(e Expr) {
+				if cr, ok := e.(*ColumnRef); ok {
+					out[foreignRefPos{cr.Name, cr.Pos()}] = true
+				}
+			})
+		}
+		if x.join != nil {
+			walk(x.left)
+			walk(x.right)
+		}
+	}
+	walk(t)
+	return out
+}
+
 // setRead sets read of the subqueries below t.
-func (t *foreignTree) setRead(need *foreignNeed, others map[string]bool) {
+func (t *foreignTree) setRead(need *foreignNeed, others map[string]bool, checked map[foreignRefPos]bool) {
 	switch {
 	case t.inner:
-		t.read = need.readOf(t.node, t.coords, others)
+		t.read = need.readOf(t.node, t.coords, others, checked)
 	case t.join != nil:
-		t.left.setRead(need, others)
-		t.right.setRead(need, others)
+		t.left.setRead(need, others, checked)
+		t.right.setRead(need, others, checked)
 	}
 }
 
@@ -281,14 +302,16 @@ func (need *foreignNeed) namesRow(bindings []rangeBinding) bool {
 }
 
 // readOf finds the columns of the subquery n that the query reads. others are the
-// names of other relations.
-func (need *foreignNeed) readOf(n Node, coords []int, others map[string]bool) map[int]bool {
+// names of other relations. A condition that is not among those checked in the tree
+// is one of a LATERAL item beside it, which reads the row of the tree.
+func (need *foreignNeed) readOf(n Node, coords []int, others map[string]bool, checked map[foreignRefPos]bool) map[int]bool {
 	if need == nil || need.all || need.rows || need.rowCopies {
 		return nil
 	}
 	refs := []*foreignRefs{&need.refs}
 	for i := range need.conjuncts {
-		if c := &need.conjuncts[i]; c.sublink {
+		c := &need.conjuncts[i]
+		if c.sublink || c.ambiguous || slices.ContainsFunc(c.refs.at, func(r foreignRefPos) bool { return !checked[r] }) {
 			refs = append(refs, &c.refs)
 		}
 	}

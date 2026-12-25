@@ -518,6 +518,8 @@ opt_subpartition_by:
 part_elem:
 		name_or_call opt_index_collate opt_part_opclass
 			{ $$ = newPartKey($1, $<p>1, $2, $3) }
+	| func_expr_common_subexpr opt_index_collate opt_part_opclass
+			{ $$ = newPartKey($1, $<p>1, $2, $3) }
 	| '(' a_expr ')' opt_index_collate opt_part_opclass
 			{ $$ = newPartKey($2, 0, $4, $5) }
 
@@ -745,6 +747,10 @@ index_col_list:
    ColId-vs-expression ambiguity that three explicit alternatives would carry. */
 index_col:
 		name_or_call opt_index_collate opt_index_opclass opt_index_dir opt_index_nulls
+			{
+				$$ = newIndexElem($1, $2, $3.(opClassRef), $4, $5.(*bool))
+			}
+	| func_expr_common_subexpr opt_index_collate opt_index_opclass opt_index_dir opt_index_nulls
 			{
 				$$ = newIndexElem($1, $2, $3.(opClassRef), $4, $5.(*bool))
 			}
