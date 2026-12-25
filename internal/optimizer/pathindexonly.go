@@ -96,7 +96,7 @@ func (s *searchCtx) addIndexOnlyPaths(cat catalog.Catalog) {
 				if !ok {
 					continue
 				}
-			} else if !indexUnboundKeysNotNull(tbl, idx, 0) {
+			} else if idx.HasPredicate || !indexUnboundKeysNotNull(tbl, idx, 0) {
 				// A full scan leaves every key column unbound, so it needs the
 				// same NULL-key rule as indexOnlyLeafClauses: an index without
 				// NULL-keyed entries would drop those rows.
@@ -123,7 +123,7 @@ func (s *searchCtx) addIndexOnlyPaths(cat catalog.Catalog) {
 // allows it) and addOrderedIndexPaths files no plain twin beside it.
 func (s *searchCtx) orderedFullIndexOnlyCovers(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index) bool {
 	if s == nil || cat == nil || rel == nil || tbl == nil || idx == nil || !s.neededColsKnown ||
-		indexOnlyHardDisabled(cat) || !scanLeafIsBare(rel.baseLeaf) || !indexUnboundKeysNotNull(tbl, idx, 0) {
+		idx.HasPredicate || indexOnlyHardDisabled(cat) || !scanLeafIsBare(rel.baseLeaf) || !indexUnboundKeysNotNull(tbl, idx, 0) {
 		return false
 	}
 	needed := s.neededColumnsOfRel(rel, tbl)
@@ -222,6 +222,8 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 	if !ok {
 		return nil, false
 	}
+	all := conjuncts
+	conjuncts = conjunctsNotImplied(cat, tbl, idx, conjuncts)
 	clauses := restrictionEqualityPrefix(cat, tbl, idx, conjuncts)
 	if equalityMergedIntoLeadingSAOP(cat, tbl, idx, conjuncts, clauses) {
 		clauses = nil
@@ -325,7 +327,7 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 		}
 	}
 	var residual []Expr
-	for _, conj := range conjuncts {
+	for _, conj := range all { // dropPartialIndexImpliedQuals removes the implied ones
 		if !used[conj] {
 			residual = append(residual, conj)
 		}
@@ -337,6 +339,55 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 		}
 	}
 	return clauses, true
+}
+
+// conjunctsNotImplied is the indrestrictinfo of a partial index
+// (check_index_predicates): the conditions its predicate does not imply.
+func conjunctsNotImplied(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr) []Expr {
+	if !idx.HasPredicate {
+		return conjuncts
+	}
+	pred, err := ResolveIndexPredicateOf(cat, idx, tbl)
+	if err != nil || pred == nil {
+		return conjuncts
+	}
+	var out []Expr
+	for _, c := range conjuncts {
+		if !predicateImpliedBy(pred, c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// partialIndexOnlyInputs corrects the selectivity and the number of filter
+// operators of a scan of a partial index: the predicate is an index condition for
+// the estimate (add_predicate_to_index_quals), and implied conditions are not
+// tested.
+func partialIndexOnlyInputs(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
+	clauses []indexPathClause, sel, qpquals float64) (float64, float64) {
+	pred, err := ResolveIndexPredicateOf(cat, idx, tbl)
+	if err != nil || pred == nil {
+		return sel, qpquals
+	}
+	var bound []Expr
+	for _, c := range clauses {
+		if c.local != nil {
+			bound = append(bound, c.local)
+		}
+	}
+	for _, p := range splitAnd(pred) {
+		if !partialPredicateProvenBy(p, bound) {
+			sel = clampSelectivity(sel * clauseSelectivity(p, rel.baseLeaf))
+		}
+	}
+	for _, c := range extractFilterConjuncts(rel.baseLeaf) {
+		if predicateImpliedBy(pred, c) {
+			_, ops := qualEvalOps(c)
+			qpquals -= ops
+		}
+	}
+	return sel, qpquals
 }
 
 // plainRestrictionBindsOnlyPrefix reports whether the plain restriction
@@ -466,6 +517,9 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 		sel, unique = restrictionIndexSelectivity(tbl, idx, clauses, relTuples)
 	}
 	qpquals := localQualOpCount(rel.baseLeaf) - indexClausesEvalOps(clauses)
+	if idx.HasPredicate {
+		sel, qpquals = partialIndexOnlyInputs(cat, rel, tbl, idx, clauses, sel, qpquals)
+	}
 	if qpquals < 0 {
 		qpquals = 0
 	}
@@ -554,7 +608,7 @@ func (s *searchCtx) addOneIndexOnlyPath(cat catalog.Catalog, rel *RelOptInfo, tb
 	// goopg filed it keyless and lost it to the ordered plain Index Scan
 	// (addOneOrderedIndexPath), whose guards are repeated here — the caller
 	// already applied the unbound-key NULL rule.
-	if len(clauses) == 0 && len(colExprs) > 0 && indexIsOrderable(idx) && !idx.HasPredicate {
+	if len(clauses) == 0 && len(colExprs) > 0 && indexIsOrderable(idx) {
 		if keys, dir := indexPathOrdering(idx, colExprs, false); len(keys) > 0 {
 			serial.Pathkeys, serial.IndexScanDir = keys, dir
 		}
@@ -630,11 +684,6 @@ func indexCoversColumns(cat catalog.Catalog, idx *catalog.Index, needed []catalo
 				return nil, false
 			}
 		}
-	}
-	// A partial index answers only for the rows its predicate admits — the
-	// same refusal `pickIndexCoveringLeadingPrefix` makes.
-	if idx.HasPredicate {
-		return nil, false
 	}
 	inIndex := make(map[string]bool, len(idx.Columns))
 	for _, c := range idx.Columns {

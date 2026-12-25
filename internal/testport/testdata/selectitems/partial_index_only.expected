@@ -1,0 +1,221 @@
+-- an index-only scan of a partial index does not test what the predicate implies.
+set client_min_messages = warning;
+SET
+create table a (id int primary key, v int, w text, n numeric not null); insert into a select i, nullif(i % 100, 7), i, i from generate_series(1, 3000) i; create index on a(n) where n > 10; create index on a(v) where v is not null; create index a_w on a(w, id) where v = 5;
+CREATE TABLE
+INSERT 0 3000
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+vacuum analyze a;
+VACUUM
+explain (costs off) select n from a where n > 20 order by n limit 3;
+                QUERY PLAN                
+------------------------------------------
+ Limit
+   ->  Index Only Scan using a_n_idx on a
+         Index Cond: (n > '20'::numeric)
+(3 rows)
+
+explain (costs off) select n from a where n > 2900;
+             QUERY PLAN              
+-------------------------------------
+ Index Only Scan using a_n_idx on a
+   Index Cond: (n > '2900'::numeric)
+(2 rows)
+
+explain (costs off) select n from a where n > 10 order by n limit 3;
+                QUERY PLAN                
+------------------------------------------
+ Limit
+   ->  Index Only Scan using a_n_idx on a
+(2 rows)
+
+explain (costs off) select v from a where v is not null order by v limit 3;
+                QUERY PLAN                
+------------------------------------------
+ Limit
+   ->  Index Only Scan using a_v_idx on a
+(2 rows)
+
+explain (costs off) select v from a where v > 98;
+             QUERY PLAN             
+------------------------------------
+ Index Only Scan using a_v_idx on a
+   Index Cond: (v > 98)
+(2 rows)
+
+explain (costs off) select v from a where v = 5;
+             QUERY PLAN             
+------------------------------------
+ Index Only Scan using a_v_idx on a
+   Index Cond: (v = 5)
+(2 rows)
+
+explain (costs off) select count(*) from a where v = 5;
+                QUERY PLAN                
+------------------------------------------
+ Aggregate
+   ->  Index Only Scan using a_v_idx on a
+         Index Cond: (v = 5)
+(3 rows)
+
+explain (costs off) select min(v), max(v) from a;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Result
+   InitPlan 1
+     ->  Limit
+           ->  Index Only Scan using a_v_idx on a
+   InitPlan 2
+     ->  Limit
+           ->  Index Only Scan Backward using a_v_idx on a a_1
+(7 rows)
+
+explain (costs off) select min(n) from a where n > 10;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Result
+   InitPlan 1
+     ->  Limit
+           ->  Index Only Scan using a_n_idx on a
+(4 rows)
+
+create table ch (like a); insert into ch select * from a; create index on ch(v) where v is not null; create index on ch(n) where n > 10; 
+CREATE TABLE
+INSERT 0 3000
+CREATE INDEX
+CREATE INDEX
+create table mp (f int, g int); create table mc () inherits (mp); insert into mc select nullif(i%50,3), i from generate_series(1,3000) i; insert into mp select null, i from generate_series(1,9) i; create index mc_f on mc(f) where f is not null; create index mp_f on mp(f); vacuum analyze mp, mc, ch;
+CREATE TABLE
+CREATE TABLE
+INSERT 0 3000
+INSERT 0 9
+CREATE INDEX
+CREATE INDEX
+VACUUM
+explain (costs off) select min(f), max(f) from mp;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Result
+   InitPlan 1
+     ->  Limit
+           ->  Merge Append
+                 Sort Key: mp.f
+                 ->  Index Only Scan using mp_f on mp mp_1
+                       Index Cond: (f IS NOT NULL)
+                 ->  Index Only Scan using mc_f on mc mp_2
+   InitPlan 2
+     ->  Limit
+           ->  Merge Append
+                 Sort Key: mp_3.f DESC
+                 ->  Index Only Scan Backward using mp_f on mp mp_4
+                       Index Cond: (f IS NOT NULL)
+                 ->  Index Only Scan Backward using mc_f on mc mp_5
+(15 rows)
+
+select min(f), max(f) from mp;
+ min | max 
+-----+-----
+   0 |  49
+(1 row)
+
+explain (costs off) select v from a where v is not null order by v limit 2 for update;
+                QUERY PLAN                 
+-------------------------------------------
+ Limit
+   ->  LockRows
+         ->  Index Scan using a_v_idx on a
+               Index Cond: (v IS NOT NULL)
+(4 rows)
+
+select v from a where v is not null order by v limit 2 for update;
+ v 
+---
+ 0
+ 0
+(2 rows)
+
+explain (costs off) update a set v = v where v = 98 and w > '2999';
+                QUERY PLAN                
+------------------------------------------
+ Update on a
+   ->  Bitmap Heap Scan on a
+         Recheck Cond: (v = 98)
+         Filter: (w > '2999'::text)
+         ->  Bitmap Index Scan on a_v_idx
+               Index Cond: (v = 98)
+(6 rows)
+
+explain (costs off) delete from ch where v > 98 and id < 0;
+                QUERY PLAN                 
+-------------------------------------------
+ Delete on ch
+   ->  Bitmap Heap Scan on ch
+         Recheck Cond: (v > 98)
+         Filter: (id < 0)
+         ->  Bitmap Index Scan on ch_v_idx
+               Index Cond: (v > 98)
+(6 rows)
+
+select count(*) from a; select count(*) from a where v is null; select count(*), sum(v) from a where v is not null; select count(v) from a; select v, count(*) from a where v > 96 group by v order by v;
+ count 
+-------
+  3000
+(1 row)
+
+ count 
+-------
+    30
+(1 row)
+
+ count |  sum   
+-------+--------
+  2970 | 148290
+(1 row)
+
+ count 
+-------
+  2970
+(1 row)
+
+ v  | count 
+----+-------
+ 97 |    30
+ 98 |    30
+ 99 |    30
+(3 rows)
+
+explain (costs off) select a.v from a join ch on a.v = ch.v where a.v > 97 and ch.v > 97;
+                 QUERY PLAN                 
+--------------------------------------------
+ Merge Join
+   Merge Cond: (a.v = ch.v)
+   ->  Index Only Scan using a_v_idx on a
+         Index Cond: (v > 97)
+   ->  Index Only Scan using ch_v_idx on ch
+         Index Cond: (v > 97)
+(6 rows)
+
+select count(*) from a join ch on a.v = ch.v where a.v > 97 and ch.v > 97;
+ count 
+-------
+  1800
+(1 row)
+
+begin; insert into a values (5000, 1000, 'x', 11); update a set v = null where v = 1; select min(v), max(v), count(v) from a; rollback;
+BEGIN
+INSERT 0 1
+UPDATE 30
+ min | max  | count 
+-----+------+-------
+   0 | 1000 |  2941
+(1 row)
+
+ROLLBACK
+select min(v), max(v), count(v) from a;
+ min | max | count 
+-----+-----+-------
+   0 |  99 |  2970
+(1 row)
+
