@@ -21553,41 +21553,6 @@ func domainColumnType(t, base catalog.Type) catalog.Type {
 	return t
 }
 
-// domainOffSearchPath reports a bare type name that names only domains in
-// schemas outside the search path. TypenameGetTypid (namespace.c) looks a bare
-// type name up in pg_catalog and then each schema on search_path, so such a
-// name is 42704 "type does not exist" wherever a type name is written. A
-// built-in type, or an enum, composite, range or table row type of that name,
-// still resolves (those registries do not follow search_path yet; see the
-// deferral ledger, M0110-0001e2d). M0110-0001e2d.
-func domainOffSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, name string) bool {
-	if im == nil {
-		return false
-	}
-	if _, exists := im.LookupDomain(name, dbOid); !exists || isBuiltinTypeName(name) {
-		return false
-	}
-	if domainOnSearchPath(im, schemas, dbOid, name) != nil {
-		return false
-	}
-	if _, ok := im.LookupEnum(name); ok {
-		return false
-	}
-	if im.LookupCompositeType(name) != nil {
-		return false
-	}
-	if _, ok := im.LookupRangeType(name); ok {
-		return false
-	}
-	if _, ok := im.LookupRangeTypeByMultirangeName(name); ok {
-		return false
-	}
-	if _, ok := im.LookupTable(parser.ObjectName{Name: name}, dbOid); ok {
-		return false
-	}
-	return true
-}
-
 // domainOnSearchPath is the domain a bare name denotes along search_path
 // (pg_catalog first, then each schema in order), or nil. Each same-named
 // domain's own schema is compared, so a domain the per-schema registry key
@@ -25012,7 +24977,7 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	}
 	checks := slices.Clone(s.Checks)
 	for i, c := range checks {
-		expr, err := bindCheck(o.ctx, c.Expr, domainValueColumn(baseType))
+		expr, err := bindDomainCheck(o.ctx, cat, c.Expr, baseType)
 		if err != nil {
 			return err
 		}
@@ -25178,7 +25143,7 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		if !found {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
-		expr, err := bindCheck(o.ctx, s.CheckExpr, domainValueColumn(d.Base))
+		expr, err := bindDomainCheck(o.ctx, cat, s.CheckExpr, d.Base)
 		if err != nil {
 			return err
 		}

@@ -1116,64 +1116,7 @@ func lookupTableOnSearchPath(ctx *Context, name parser.ObjectName, dbOid uint32)
 }
 
 func init() {
-	// typenameType for the analyzer's typed-literal check: the regtype input
-	// resolver, which knows built-in, user, array and qualified names.
-	// M0149-0001h1a85.
-	//
-	// The check refuses a name that is no type at all, and a bare domain
-	// name found only off the session's search_path (M0110-0001e2d); other
-	// unqualified user types of that name in any schema are still accepted
-	// (the cast itself resolves them).
-	// Array spellings check their element type; float and dec are the SQL
-	// aliases gram.y rewrites. M0149-0001h1a85a.
 	analyzer.ResolveColumnDefinition = resolveColumnDefinition
-	analyzer.TypeNameExists = func(cat catalog.Catalog, schema, name string) bool {
-		for strings.HasSuffix(name, "[]") {
-			name = strings.TrimSuffix(name, "[]")
-		}
-		if name == "" {
-			return true
-		}
-		if schema == "" {
-			switch name {
-			case "float", "dec":
-				return true
-			}
-		}
-		// A bare domain name resolves along the session's search_path
-		// (TypenameGetTypid): one only in schemas off the path does not
-		// exist. The planner catalog's search-path layer carries the path;
-		// without one (no session) the check is skipped. M0110-0001e2d.
-		if schema == "" {
-			if im, sp := sessionTypeScope(cat); im != nil && sp != nil {
-				if domainOffSearchPath(im, sp.TablePath(), sp.DBOid, name) {
-					return false
-				}
-			}
-		}
-		if schema == "pg_temp" {
-			if im, _ := sessionTypeScope(cat); im != nil {
-				schema = im.RealSchemaName(schema)
-			}
-		}
-		full := quoteRegIdentPart(name)
-		if schema != "" {
-			full = quoteRegIdentPart(schema) + "." + full
-		}
-		if d, err := regIdentifierInput(NewStringDatum(full), "regtype", &Context{Catalog: cat}, 0); err == nil && d.Kind == KindInt {
-			return true
-		}
-		if schema == "" {
-			if oid, ok := userTypeOIDForName(cat, name); ok {
-				_, sp := sessionTypeScope(cat)
-				return sp == nil || !sp.Hides(userTypeSchema(cat, oid), name)
-			}
-			if _, ok := cat.LookupTable(parser.ObjectName{Name: name}); ok {
-				return true // a table's row type
-			}
-		}
-		return false
-	}
 }
 
 // sessionTypeScope peels catalog wrappers down to the in-memory catalog and

@@ -12057,6 +12057,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 					}
 				}
 			}
+			if oid := subqueryDomainTypeOID(agg.cat, x.Args[0]); oid != 0 {
+				return &FuncCall{pos: x.Pos(), Name: "pg_typeof", Args: []Expr{&IntegerConst{pos: x.Pos(), Value: int64(oid)}}}, nil
+			}
 			return foldPgTypeof(x.Pos(), arg), nil
 		}
 		// pg_collation_for(ordered-set-agg(...) WITHIN GROUP (...)): the same
@@ -21423,6 +21426,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			arg, err := resolveExpr(x.Args[0], ctx)
 			if err != nil {
 				return nil, err
+			}
+			if oid := subqueryDomainTypeOID(ctx.cat, x.Args[0]); oid != 0 {
+				return &FuncCall{pos: x.Pos(), Name: "pg_typeof", Args: []Expr{&IntegerConst{pos: x.Pos(), Value: int64(oid)}}}, nil
 			}
 			return foldPgTypeof(x.Pos(), arg), nil
 		}

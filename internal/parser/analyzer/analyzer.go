@@ -1437,17 +1437,13 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		// `::` cast, CAST(... AS ...) and a typed literal alike.
 		// M0149-0001h1a85, widened from typed literals once domains over
 		// arrays and the information_schema domains resolved (h1a85a).
-		if TypeNameExists != nil {
-			if cat := scopeCatalog(ctx); cat != nil && !TypeNameExists(cat, x.Type.Schema, x.Type.Name) {
-				name := x.Type.Name // TypeNameToString keeps the "[]"
-				if x.Type.Schema != "" {
-					name = x.Type.Schema + "." + name
-				}
+		if cat := scopeCatalog(ctx); cat != nil {
+			if e := parsefunc.TypeNameError(cat, x.Type); e != nil {
 				pos := x.TypeNamePos()
 				if pos == 0 {
 					pos = x.Pos()
 				}
-				return catalog.Type{}, analyzeError(pos, "42704", fmt.Sprintf("type \"%s\" does not exist", name))
+				return catalog.Type{}, analyzeError(pos, e.Code, e.Message)
 			}
 		}
 		// v0 treats `expr::type` as a no-op for type-checking. We
@@ -4593,11 +4589,6 @@ func arrayConstructorType(elems []catalog.Type) catalog.Type {
 func isIntervalType(t catalog.Type) bool {
 	return strings.EqualFold(t.Name, "interval") && !t.IsArray
 }
-
-// TypeNameExists reports whether a type name resolves in the catalog
-// (typenameType); the executor registers its regtype resolver. nil skips the
-// check. M0149-0001h1a85.
-var TypeNameExists func(cat catalog.Catalog, schema, name string) bool
 
 // rowFields are the columns that `(e).*` stands for, as ExpandRowReference finds
 // them; false if the type of e is not known here.

@@ -253,6 +253,9 @@ func (c *Catalog) statementType(t parser.ColumnType) (uint32, error) {
 // typeIsVisible reports whether search_path finds the type. Names in goopg's catalog
 // entries mean one that it does not find too.
 func (c *Catalog) typeIsVisible(oid uint32) bool {
+	if c.session == nil || c.session.FindsAnywhere() {
+		return true
+	}
 	t := c.Type(oid)
 	if t != nil && t.Elem != 0 && t.Schema == "" {
 		if elem := c.Type(t.Elem); elem != nil && elem.Array == oid {
@@ -284,6 +287,24 @@ func (c *Catalog) PseudoTypeName(t parser.ColumnType) string {
 // CheckTypeName returns the error of a type name that means no type.
 func (c *Catalog) CheckTypeName(t parser.ColumnType) error {
 	_, err := c.statementType(t)
+	return err
+}
+
+// TypeNameError is the error of a name that means no type, nil for the name of a type.
+// The brackets of an array are part of the name.
+func TypeNameError(cat catalog.Catalog, name parser.ObjectName) *Error {
+	t := parser.ColumnType{Schema: name.Schema, Name: name.Name}
+	for strings.HasSuffix(t.Name, "[]") {
+		t.Name, t.IsArray = strings.TrimSuffix(t.Name, "[]"), true
+	}
+	if _, builtin := catalog.BuiltinTypeOIDByFormatName(t.Name); t.Name == "" || t.Schema == "" && builtin {
+		return nil
+	}
+	c := NewCatalog(cat)
+	if t.Schema == "pg_temp" && c.mem != nil {
+		t.Schema = c.mem.RealSchemaName(t.Schema)
+	}
+	err, _ := c.CheckTypeName(t).(*Error)
 	return err
 }
 

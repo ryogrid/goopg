@@ -83,6 +83,26 @@ func compileDomainChecker(ctx *Context, im *catalog.InMemory, name string) (*dom
 	return c, nil
 }
 
+// bindDomainCheck is bindCheck for a domain. It refuses what cannot be evaluated, as
+// domainAddCheckConstraint does.
+func bindDomainCheck(ctx *Context, im *catalog.InMemory, sql string, base catalog.Type) (string, error) {
+	text, err := bindCheck(ctx, sql, domainValueColumn(base))
+	if err != nil || text == "" {
+		return text, err
+	}
+	if below, ok := im.DomainBaseType(base.Name, ctx.CurrentDatabaseOid); ok && !base.IsArray {
+		base = below
+	}
+	e, err := compileDomainCheck(ctx, base, text)
+	if err != nil {
+		return "", withoutPosition(err)
+	}
+	if t, ok := optimizer.ExprResultType(e); ok && (t.IsArray || t.Name != "" && t.Name != "bool" && t.Name != "boolean" && t.Name != optimizer.UnknownTypeName) {
+		return "", &ExecError{Code: "42804", Message: "argument of CHECK must be type boolean, not type " + formatTypeWithTypmod(ctx, functionCatalog(ctx).TypeOID(t), -1)}
+	}
+	return text, nil
+}
+
 // compileDomainCheck resolves the text of a CHECK over one column, value.
 func compileDomainCheck(ctx *Context, base catalog.Type, text string) (optimizer.Expr, error) {
 	stmts, err := parser.Parse("SELECT " + text)
