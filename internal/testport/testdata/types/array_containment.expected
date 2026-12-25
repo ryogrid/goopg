@@ -15,10 +15,10 @@ select array[1.0,2] @> array[1::numeric], array[1.0] && array[1.00], array[1.0] 
  t        | t        | t        | t        | t        | t        |              1 | {2}          | {3,2}         | {1,2}
 (1 row)
 
-select array['1 day'::interval] && array['24 hours'::interval], array['{"a":1.0}'::jsonb] @> array['{"a":1.00}'::jsonb], array[row(1.0)] @> array[row(1.00)], 1.0 = any(array[1.00]), array[[1.0,2]] @> array[2.0];
- ?column? | ?column? | ?column? | ?column? | ?column? 
-----------+----------+----------+----------+----------
- t        | t        | t        | t        | t
+select array['1 day'::interval] && array['24 hours'::interval], array['{"a":1.0}'::jsonb] @> array['{"a":1.00}'::jsonb], 1.0 = any(array[1.00]), array[[1.0,2]] @> array[2.0];
+ ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------
+ t        | t        | t        | t
 (1 row)
 
 select array[1.0, null] @> array[null::numeric], array_position(array[1.0,null],null), array_remove(array[null,1.0],null);
@@ -83,3 +83,14 @@ select array_position(c,'b '), array_positions(i,'24 hours'), array_remove(i,'24
 
 drop table ar;
 DROP TABLE
+create type ct as (a numeric, b interval); select array[row(1.0,'1 day')::ct] @> array[row(1.00,'24:00')::ct], array_position(array[row(1.0,'1 day')::ct], row(1.00,'24:00')::ct); drop type ct;
+CREATE TYPE
+ ?column? | array_position 
+----------+----------------
+ t        |              1
+(1 row)
+
+DROP TYPE
+select array['[1.0,2)'::numrange] && array['[1.00,2.0)'::numrange], array['(1,2)'::point] <@ array['(1,2)'::point]; select array['1'::json] @> array['1'::json];
+ERROR:  could not identify an equality operator for type point
+ERROR:  could not identify an equality operator for type json

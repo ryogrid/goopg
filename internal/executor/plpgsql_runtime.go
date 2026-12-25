@@ -182,6 +182,8 @@ type plpgsqlTrigCtx struct {
 	TGLevel string // "row" or "statement"
 	TGRel   *catalog.Table
 	TGArgs  []string // trigger function arguments (TG_ARGV)
+	// changed says that a field of NEW was assigned, maybe with the value it had.
+	changed bool
 }
 
 func newPLpgSQLFrame() *plpgsqlFrame {
@@ -2709,6 +2711,8 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		}
 		var collected []forRow
 		outer := ctx.errContexts
+		var held HeldTables
+		defer held.Release() // the loop is over its cursor
 		if err := ctx.inErrContext(at, func() error {
 			// Execute the query and collect rows.
 			parse := frame.parse
@@ -2733,6 +2737,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err != nil {
 				return err
 			}
+			held = ctx.HoldTables()
 			ctx.errContexts = outer // rows are fetched through a cursor
 			op, err := buildStatementScoped(plan)
 			if err != nil {
@@ -3767,6 +3772,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		// every cast inside a PL/pgSQL expression was a no-op and the
 		// expression evaluated at the operand's type ("5::float8 / 2" gave 2,
 		// not 2.5). Lower it the way the planner does.
+		if _, isArray := x.Operand.(*parser.ArrayConstructorExpr); isArray || len(x.Typmods) > 0 && strings.HasSuffix(x.Type.Name, "[]") {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "the planner casts the elements of an array"})
+		}
 		operand, err := lowerPLpgSQLExpr(x.Operand, frame)
 		if err != nil {
 			return nil, err

@@ -608,7 +608,7 @@ func (p *exprPrinter) array(x *parser.ArrayConstructorExpr, typ uint32, typmod i
 
 // in is transformAExprIn, and transformAExprOpAny for ANY and ALL.
 func (p *exprPrinter) in(x *parser.InExpr) (*ruleNode, error) {
-	if x.Subquery != nil || len(x.SplicedCasts) > 0 {
+	if x.Subquery != nil {
 		return nil, errNotPrintable
 	}
 	args, err := p.nodes(append([]parser.Expr{x.Operand}, x.List...))

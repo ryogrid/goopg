@@ -189,6 +189,9 @@ func coerceInList(in *InExpr) Expr {
 			}
 			if to != "" && types[i] != "" {
 				e = asOperandType(e, elem, to)
+				if lit, ok := e.(*StringConst); ok && to == "bpchar" { // not one of a text[]
+					e = &TypedStringLit{pos: lit.pos, Type: to, Value: lit.Value}
+				}
 			}
 			in.List[i] = e
 		}

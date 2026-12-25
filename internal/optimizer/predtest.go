@@ -212,7 +212,7 @@ func (p *prover) classifyArray(x *InExpr) (predClass, []Expr) {
 // arrayElements returns what x.Operand is compared with, one by one. ok is false
 // if that is not known, or the array is NULL.
 func (p *prover) arrayElements(x *InExpr) (elems []Expr, ok bool) {
-	if x.Plan != nil || len(x.SplicedCasts) > 0 {
+	if x.Plan != nil {
 		return nil, false
 	}
 	t, known := ExprResultType(x.Operand)

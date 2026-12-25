@@ -12138,6 +12138,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		}
 		return &UnaryOp{pos: x.Pos(), Op: x.Op, Operand: op}, nil
 	case *parser.CastExpr:
+		if e, err := castArrayConstructor(agg.cat, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); e != nil || err != nil {
+			return e, err
+		}
 		// M0097-0003: emit CastExpr so the executor can coerce at runtime.
 		operand, err := resolveExprAfterAggregate(x.Operand, agg)
 		if err != nil {
@@ -12456,6 +12459,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		}
 		return &UnaryOp{pos: x.Pos(), Op: x.Op, Operand: op}, nil
 	case *parser.CastExpr:
+		if e, err := castArrayConstructor(win.input.cat, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); e != nil || err != nil {
+			return e, err
+		}
 		// M0097-0003: emit CastExpr so the executor can coerce at runtime.
 		operand, err := resolveExprAfterWindow(x.Operand, win)
 		if err != nil {
@@ -12567,11 +12573,11 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if x.Subquery != nil {
 			return planInExpr(x, win.input)
 		}
-		out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}
+		out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray}
 		if err := coerceListLiterals(win.input.cat, out); err != nil {
 			return nil, err
 		}
-		return coerceInList(out), nil
+		return coerceInList(spliceCastArray(x, out)), nil
 	case *parser.IsNullExpr:
 		operand, err := resolveExprAfterWindow(x.Operand, win)
 		if err != nil {
@@ -12708,7 +12714,7 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 		return nil, err
 	}
 	out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp,
-		Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}
+		Quantified: x.Quantified, SplicedArray: x.SplicedArray}
 	out.List = make([]Expr, len(x.List))
 	for i, e := range x.List {
 		r, err := resolveExprAfterAggregate(e, agg)
@@ -12726,7 +12732,7 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 	if err := coerceListLiterals(agg.cat, out); err != nil {
 		return nil, err
 	}
-	return coerceInList(out), nil
+	return coerceInList(spliceCastArray(x, out)), nil
 }
 
 // resolveInSubqueryAfterAggregate is planInExpr's subquery form over the
@@ -18766,6 +18772,7 @@ func EncodeCastTypmod(typeName string, args []int64) int64 {
 // For numeric(P,S), returns (P<<16)|S so the executor can decode both.
 // For other types, returns Typmods[0] if present (existing behaviour).
 func encodeTypmod(typeName string, typmods []int64) int64 {
+	typeName = strings.TrimRight(typeName, "[]")
 	if len(typmods) > 0 && typmods[0] == 0 && isFractionalSecondsType(typeName) {
 		return castTypmodZeroPrecision
 	}
@@ -18817,6 +18824,9 @@ func castTargetLabel(t string) string {
 	}
 	return t
 }
+
+// TypeofName is the name of the type for a message.
+func TypeofName(t catalog.Type) string { return pgTypeofDisplayName(t) }
 
 // pgTypeofDisplayName maps a planner type name to the display name pg_typeof returns.
 // Mirrors PostgreSQL's format_type_be for common types. M0097-0035.
@@ -19099,6 +19109,7 @@ func sumResultType(t catalog.Type) catalog.Type {
 // declared arguments, so a cast's result column keeps its typmod as PG's
 // exprTypmod reports it for a length-coercion. Types with no typmod get none.
 func castTypmodArgs(typeName string, typmod int64) []int64 {
+	typeName = strings.TrimRight(typeName, "[]")
 	if typmod == castTypmodZeroPrecision && isFractionalSecondsType(typeName) {
 		return []int64{0}
 	}
@@ -20511,7 +20522,7 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 		return nil, err
 	}
 	out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp,
-		Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}
+		Quantified: x.Quantified, SplicedArray: x.SplicedArray}
 	if x.Subquery != nil {
 		if ctx == nil || ctx.cat == nil {
 			return nil, &PlanError{Pos: x.Pos(), Code: "0A000", Message: "IN (subquery) not supported in this context"}
@@ -20559,7 +20570,7 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 				return nil, err
 			}
 		}
-		return coerceInList(out), nil
+		return coerceInList(spliceCastArray(x, out)), nil
 	}
 	return out, nil
 }
@@ -21762,6 +21773,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		}
 		return wholeRowOfStar(x, ctx)
 	case *parser.CastExpr:
+		if e, err := castArrayConstructor(ctx.cat, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); e != nil || err != nil {
+			return e, err
+		}
 		// M0097-0003: emit CastExpr so the executor can coerce at runtime.
 		operand, err := resolveExpr(x.Operand, ctx)
 		if err != nil {
@@ -22658,7 +22672,6 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 			List:            list,
 			Quantified:      x.Quantified,
 			SplicedArray:    x.SplicedArray,
-			SplicedCasts:    x.SplicedCasts,
 			IsNonCorrelated: x.IsNonCorrelated,
 		}
 	case *CaseExpr:
@@ -22929,7 +22942,6 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 			List:            list,
 			Quantified:      x.Quantified,
 			SplicedArray:    x.SplicedArray,
-			SplicedCasts:    x.SplicedCasts,
 			IsNonCorrelated: x.IsNonCorrelated,
 		}
 	case *CaseExpr:

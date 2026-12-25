@@ -335,10 +335,6 @@ type InExpr struct {
 	// array-operand check of M0122-0015f — `op ANY (non-array-expr)` is
 	// 42809 — skips these. Only set with the splicing sites.
 	SplicedArray bool
-	// SplicedCasts are the target types of the casts the splice discarded,
-	// `ANY (ARRAY['a']::bpchar[])`, outermost first. The executor does not
-	// need them; a remote server would.
-	SplicedCasts []string `dump:"omitempty"`
 }
 
 func (e *InExpr) Pos() int { return e.pos }

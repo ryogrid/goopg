@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/access/transam"
@@ -102,7 +103,9 @@ type BasicSession struct {
 	deferredExclChecks  []DeferredExclusionCheck   // INITIALLY DEFERRED EXCLUDE checks (0119-0004)
 	constraintsAllMode  int8                       // SET CONSTRAINTS ALL: 0 unset, 1 DEFERRED, 2 IMMEDIATE (0119-0004)
 	constraintDeferral  map[string]bool            // SET CONSTRAINTS <name>: per-constraint override (0119-0004)
-	activeQueryTables   map[uint32]bool            // OIDs of tables currently in active DML (M0097-0023)
+	activeMu            sync.Mutex                 // guards the next two
+	activeUses          [][]TableUse               // the tables of each running statement
+	activeQueryTables   map[uint32]int             // tables that get rows, with the number of statements
 	statsSnapshot       *funcStatSnapshot          // per-txn cumulative-stats snapshot (M0118-0009 stats_fetch_consistency)
 	autocommitUndoScope bool                       // see NewAutocommitUndoSession / TracksDDLUndo (root-0024 residual, M0110-0001)
 	comboCIDs           transam.ComboCIDStore      // combo command ids of the transaction
@@ -302,7 +305,7 @@ func (s *BasicSession) EndExplicitTransaction() {
 	// AfterTriggerEndXact resets the deferral state at every txn boundary). 0119-0004.
 	s.constraintsAllMode = 0
 	s.constraintDeferral = nil
-	s.activeQueryTables = nil
+	s.activeQueryTables, s.activeUses = nil, nil
 	// Discard the per-transaction cumulative-stats snapshot — PG's AtEOXact_PgStat
 	// drops the stats snapshot at every transaction boundary so the next
 	// transaction reads live values again. M0118-0009 (stats_fetch_consistency).
@@ -857,24 +860,47 @@ func (s *BasicSession) RunSavepointUndosToDepth(depth int) bool {
 	return len(run) > 0
 }
 
-// MarkTableActive marks a table OID as currently being mutated by a DML
-// statement. Used by the DDL-during-active-query guard. M0097-0023.
+// MarkTableActive counts a statement that writes to the table, for checkTableNotInUse;
+// HoldTables does it for the tables of a plan. A parallel worker can run a statement of a function, too.
 func (s *BasicSession) MarkTableActive(oid uint32) {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
 	if s.activeQueryTables == nil {
-		s.activeQueryTables = make(map[uint32]bool)
+		s.activeQueryTables = make(map[uint32]int)
 	}
-	s.activeQueryTables[oid] = true
+	s.activeQueryTables[oid]++
 }
 
-// UnmarkTableActive clears the active-DML mark for a table OID.
+// UnmarkTableActive takes back one MarkTableActive.
 func (s *BasicSession) UnmarkTableActive(oid uint32) {
-	delete(s.activeQueryTables, oid)
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if n := s.activeQueryTables[oid]; n > 1 {
+		s.activeQueryTables[oid] = n - 1
+	} else {
+		delete(s.activeQueryTables, oid)
+	}
 }
 
-// IsTableActive reports whether a table OID is currently being mutated
-// by an active DML statement in this session.
-func (s *BasicSession) IsTableActive(oid uint32) bool {
-	return s.activeQueryTables[oid]
+// triggerPendingOn is AfterTriggerPendingOnRel: a deferred trigger or check of a
+// foreign key waits for a row of the table. The queues of the unique and exclusion
+// constraints do not count: PG's have only the rows that may be duplicates.
+func (s *BasicSession) triggerPendingOn(oid uint32) bool {
+	return slices.ContainsFunc(s.deferredFKChecks, func(c DeferredFKCheck) bool {
+		if c.ref != nil {
+			return c.ref.row.OID == oid
+		}
+		return c.ChildOID == oid
+	}) || slices.ContainsFunc(s.deferredTrigEvents, func(e DeferredTriggerEvent) bool { return e.TableOID == oid })
+}
+
+// uses reports whether a running statement of this session uses the table as u says.
+func (s *BasicSession) uses(u TableUse) bool {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	return s.activeQueryTables[u.OID] > 0 || slices.ContainsFunc(s.activeUses, func(uses []TableUse) bool {
+		return slices.ContainsFunc(uses, func(x TableUse) bool { return x.OID == u.OID && (x.Write || !u.Write) })
+	})
 }
 
 // MarkAccessedTempNamespace records that the transaction operated on a

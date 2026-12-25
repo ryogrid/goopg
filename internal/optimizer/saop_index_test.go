@@ -117,6 +117,7 @@ func TestSAOPMovedShapes(t *testing.T) {
 		// The only key is the array itself; the executor takes it apart.
 		{"array parameter", "SELECT i_item_id FROM item WHERE i_item_sk = ANY ($1::integer[])", 1},
 		{"text array parameter on varchar", "SELECT i_item_sk FROM item WHERE i_item_id = ANY ($1::text[])", 1},
+		{"text array literal on varchar", `SELECT i_item_sk FROM item WHERE i_item_id = ANY ('{A,"B 1"}'::text[])`, 2},
 		{"parameter elements", "SELECT i_item_id FROM item WHERE i_item_sk IN ($1, $2)", 2},
 	}
 	for _, tc := range cases {

@@ -719,7 +719,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			return numericMathResult("power", []Datum{left, right})
 		}
 		if comparesArrayElems(x) {
-			return evalTypedArraySetOp(ctx, x, left, right)
+			return arraySetOp(ctx, x, left, right)
 		}
 		if isJSONBContains(x) {
 			if x.Op == parser.OpContainedBy {
@@ -10279,10 +10279,6 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		}
 		if x.SplicedArray && !splicedBpcharArray(x, itemBP) {
 			clear(itemLit)
-		} else if len(x.SplicedCasts) > 0 {
-			for i := range itemBP {
-				itemBP[i] = 1
-			}
 		}
 	case len(x.List) == 1:
 		bp := declaredBpcharTypmod(x.List[0])
@@ -10298,10 +10294,6 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 // splicedBpcharArray tells whether the ARRAY[...] of x is a bpchar[]. One of
 // literals alone is a text[], whatever it is compared with.
 func splicedBpcharArray(x *optimizer.InExpr, itemBP []int64) bool {
-	if len(x.SplicedCasts) > 0 {
-		name, _ := strings.CutSuffix(x.SplicedCasts[0], "[]")
-		return bpcharCatalogType(catalog.Type{Name: name}) || (name == "varchar" || name == "character varying") && declaredBpcharTypmod(x.Operand) > 0
-	}
 	return slices.ContainsFunc(itemBP, func(bp int64) bool { return bp > 0 })
 }
 
@@ -16323,13 +16315,23 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 
 	// array_position(anyarray, anyelement [, int]) / array_positions
-	// (arrayfuncs.c). See expr_array_position.go. M0095-0004i3.
+	// (arrayfuncs.c). See array_sort.go. M0095-0004i3.
 	case "array_position":
-		return evalArrayPosition(x, slot, ctx)
+		if len(x.Args) == 2 || len(x.Args) == 3 {
+			return callBuiltinProc(builtinProcs[3277], x, slot, ctx)
+		}
 	case "array_positions":
-		return evalArrayPositions(x, slot, ctx)
-	case "array_remove", "array_replace":
-		return evalArrayReplace(x, slot, ctx)
+		if len(x.Args) == 2 {
+			return callBuiltinProc(builtinProcs[3279], x, slot, ctx)
+		}
+	case "array_remove":
+		if len(x.Args) == 2 {
+			return callBuiltinProc(builtinProcs[3167], x, slot, ctx)
+		}
+	case "array_replace":
+		if len(x.Args) == 3 {
+			return callBuiltinProc(builtinProcs[3168], x, slot, ctx)
+		}
 
 	case "string_to_array":
 		// string_to_array(string, delimiter [, null_string]) → text[]:

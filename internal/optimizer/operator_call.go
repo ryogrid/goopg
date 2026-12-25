@@ -376,9 +376,6 @@ func checkArrayList(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr) 
 		}
 		if x.SplicedArray {
 			list = []Expr{&FuncCall{pos: x.Pos(), Name: "array_construct", Args: list}}
-			if len(x.SplicedCasts) > 0 {
-				list[0] = NewCastExpr(x.Pos(), list[0], x.SplicedCasts[0], true)
-			}
 		}
 	}
 	for _, e := range list {
