@@ -622,7 +622,7 @@ func localizeExprToLeaf(e Expr, binding rangeBinding) Expr {
 // post-planning EXISTS->ANY pass still converts it there, reading its host
 // row off the leaf's Filter.
 func correlatedScalarSublinkLeaf(c Expr, spans []leafSpan) int {
-	if len(spans) < 2 || anySublinkPullupCandidate(c) {
+	if anySublinkPullupCandidate(c) {
 		return -1
 	}
 	if b := correlatedScalarSublinkBinding(c, spans, 0); b == 0 {
@@ -701,9 +701,13 @@ func correlatedScalarSublinkBinding(c Expr, spans []leafSpan, b int) int {
 				}
 				scalar = true
 			case *InExpr:
-				if x.Plan != nil {
+				if x.Plan == nil {
+					break
+				}
+				if len(spans) > 1 || len(x.Args) != len(x.ParParam) || planEscapesBy(x.Plan, 1, outside) {
 					ok = false
 				}
+				scalar = true
 			case *ExistsExpr:
 				// An offset binding admits scalar sublinks only: the
 				// EXISTS→ANY pass rewrites an EXISTS into an InExpr, which

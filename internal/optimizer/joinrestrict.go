@@ -41,6 +41,9 @@ const noEquivClass = -1
 // restrictInfo is one qual the join search reasons about — PG's RestrictInfo
 // reduced to the fields this search reads.
 type restrictInfo struct {
+	// origin is what forMembers has copied. The parameterized paths of the
+	// members know that one.
+	origin *restrictInfo
 	// clause is the predicate itself, carried whole so P5.4 can attach it to
 	// the join node it places the qual at.
 	clause Expr
@@ -794,10 +797,13 @@ func preferredMember(ms []columnIdent) columnIdent {
 	return ms[0]
 }
 
-// written is ri, or the clause that it is another way to write.
+// written is ri, or the clause that it is another way to write or a copy of.
 func (ri *restrictInfo) written() *restrictInfo {
 	if ri.flipOf != nil {
-		return ri.flipOf
+		ri = ri.flipOf
+	}
+	if ri.origin != nil {
+		ri = ri.origin
 	}
 	return ri
 }

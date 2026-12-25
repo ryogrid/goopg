@@ -114,7 +114,7 @@ func (c *FdwRelContext) joinClauses() []FdwJoinClause {
 // below one more level of outer rows (raiseOuterRefs).
 func (c *FdwRelContext) canBindOuter() bool {
 	for _, q := range c.Restrict {
-		if exprHasSublinkPlan(q) {
+		if _, ok := raiseOuterRefs(q); !ok {
 			return false
 		}
 	}

@@ -361,6 +361,20 @@ func rescansItself(op Operator) bool {
 	return false
 }
 
+// borrowForeignRows lets the foreign scans of an inner side that rescansItself
+// return the same row slice again and again. The nested loop copies the cells of
+// the pairs it returns, and the values of a foreign scan are its own.
+func borrowForeignRows(op Operator) {
+	switch o := belowFilters(op).(type) {
+	case *foreignScanOp:
+		o.borrowRows = !scanBorrowDisabled
+	case *asyncAppendOp:
+		for _, m := range o.members {
+			borrowForeignRows(m.op)
+		}
+	}
+}
+
 // belowFilters is the operator that op reads its rows from, below filters and
 // projections.
 func belowFilters(op Operator) Operator {

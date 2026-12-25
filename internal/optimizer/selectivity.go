@@ -1078,6 +1078,9 @@ func numericValue(s, typeName string) (float64, bool) {
 		// the histogram bounds come through this same function with the same
 		// typeName, so the scale only has to be self-consistent, and mixing
 		// in the timestamp arm's seconds scale would break that.
+		if t, ok := isoTime(s); ok {
+			return float64(t.Unix()) / 86400.0, true
+		}
 		for _, layout := range []string{
 			"2006-01-02",
 			"2006-01-02 15:04:05.999999",
@@ -1093,6 +1096,16 @@ func numericValue(s, typeName string) (float64, bool) {
 		months, days, micros, ok := parser.ParseIntervalBody(s)
 		return float64(micros) + float64(days)*86400e6 + float64(months)*(365.25/12.0*86400e6), ok
 	case "timestamp", "timestamp without time zone", "timestamptz", "timestamp with time zone":
+		// UnixNano wraps outside 1678..2261, so a far date uses seconds.
+		seconds := func(t time.Time) float64 {
+			if y := t.Year(); y < 1678 || y > 2261 {
+				return float64(t.Unix())
+			}
+			return float64(t.UnixNano()) / 1e9
+		}
+		if t, ok := isoTime(s); ok {
+			return seconds(t), true
+		}
 		for _, layout := range []string{
 			"2006-01-02 15:04:05.999999-07",
 			"2006-01-02 15:04:05.999999",
@@ -1100,16 +1113,41 @@ func numericValue(s, typeName string) (float64, bool) {
 			"2006-01-02",
 		} {
 			if t, err := time.Parse(layout, padISODateLiteral(s)); err == nil {
-				// UnixNano wraps outside 1678..2261, so a far date uses seconds.
-				if y := t.Year(); y < 1678 || y > 2261 {
-					return float64(t.Unix()), true
-				}
-				return float64(t.UnixNano()) / 1e9, true
+				return seconds(t), true
 			}
 		}
 		return 0, false
 	}
 	return 0, false
+}
+
+// isoTime reads YYYY-MM-DD and YYYY-MM-DD HH:MM:SS, as the statistics have them.
+// Planning compares a constant with some hundred of these; time.Parse with one
+// layout after the other was a fifth of the time of planning a short query.
+func isoTime(s string) (time.Time, bool) {
+	if len(s) != 10 && len(s) != 19 {
+		return time.Time{}, false
+	}
+	n, bad := [6]int{}, false
+	number := func(at, end int) (v int) {
+		for ; at < end; at++ {
+			d := s[at] - '0'
+			bad = bad || d > 9
+			v = 10*v + int(d)
+		}
+		return v
+	}
+	n[0], n[1], n[2] = number(0, 4), number(5, 7), number(8, 10)
+	bad = bad || s[4] != '-' || s[7] != '-'
+	if len(s) == 19 {
+		n[3], n[4], n[5] = number(11, 13), number(14, 16), number(17, 19)
+		bad = bad || s[10] != ' ' || s[13] != ':' || s[16] != ':' || n[3] > 23 || n[4] > 59 || n[5] > 59
+	}
+	if bad || n[1] < 1 || n[1] > 12 {
+		return time.Time{}, false
+	}
+	t := time.Date(n[0], time.Month(n[1]), n[2], n[3], n[4], n[5], 0, time.UTC)
+	return t, t.Day() == n[2]
 }
 
 // padISODateLiteral zero-pads the month and day of an ISO `YYYY-M-D` date
