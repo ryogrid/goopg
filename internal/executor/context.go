@@ -183,6 +183,10 @@ type Context struct {
 	// inListConsts holds each literal value-list IN's evaluated items for
 	// the statement (inListItems, expr.go).
 	inListConsts map[*optimizer.InExpr]*inListConst
+	// lastInText is the list that was probed last, with its items: a scan has
+	// most often only one.
+	lastInText      *optimizer.InExpr
+	lastInTextItems *inListText
 
 	// inImageTypes holds the results of inOperandImageType.
 	inImageTypes map[*optimizer.InExpr]inImage

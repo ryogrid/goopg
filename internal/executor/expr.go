@@ -9739,6 +9739,16 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	// is bounded by the sublink result caches and, later, the S2 handles.
 	operandNull := operand.IsNull()
 
+	if x.Plan == nil && operand.Kind == KindString && ctx != nil {
+		if ctx.lastInText != x {
+			if c := ctx.inListConsts[x]; c != nil && c.text != nil {
+				ctx.lastInText, ctx.lastInTextItems = x, c.text
+			}
+		}
+		if ctx.lastInText == x {
+			return ctx.lastInTextItems.probe(operand, x.Negated), nil
+		}
+	}
 	values, itemBP, itemLit, litList, err := inListItems(x, slot, ctx)
 	if err != nil {
 		return Datum{}, err
@@ -10151,6 +10161,8 @@ type inListConst struct {
 	// hash is the list as a hash set for the plain-equality loop
 	// (inListConst.hashed, in_list_hash.go).
 	hash inListHash
+	// text answers for a short list on a column of a text type.
+	text *inListText
 }
 
 // inListItems returns an IN's items with the per-item bpchar metadata
@@ -10191,6 +10203,7 @@ func inListItems(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum, []i
 			owned[i] = v.MaterializeArena()
 		}
 		c.values, c.itemBP, c.itemLit = owned, itemBP, itemLit
+		c.text = c.textItems(x)
 		if ctx.inListConsts == nil {
 			ctx.inListConsts = make(map[*optimizer.InExpr]*inListConst)
 		}
