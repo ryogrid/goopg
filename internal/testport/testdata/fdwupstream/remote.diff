@@ -99,22 +99,6 @@
 +                                 Output: ft5.c1, ft5.*
 +                                 Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 4" WHERE ((c1 >= 50)) AND ((c1 <= 60))
 +(22 rows)
-#### 685 sort,output,rtindex
-# EXPLAIN (VERBOSE, COSTS OFF)
-# SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1 AND CURRENT_USER = SESSION_USER) ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10;
-                                                                                            QUERY PLAN                                                                                           
- ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-  Limit
-    Output: t1.c1, t2.c1, t1.c3
-    ->  Result
-          Output: t1.c1, t2.c1, t1.c3
-          One-Time Filter: (CURRENT_USER = SESSION_USER)
-          ->  Foreign Scan
--               Output: t1.c1, t1.c3, t2.c1
-+               Output: t1.c1, t2.c1, t1.c3
-                Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
-                Remote SQL: SELECT r1."C 1", r2."C 1", r1.c3 FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")))) ORDER BY r1.c3 ASC NULLS LAST, r1."C 1" ASC NULLS LAST
- (9 rows)
 #### 696 sort,equivalence,output,rtindex
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT ft4.c1, q.* FROM ft4 LEFT JOIN (SELECT 13, ft1.c1, ft2.c1 FROM ft1 RIGHT JOIN ft2 ON (ft1.c1 = ft2.c1) WHERE ft1.c1 = 12) q(a, b, c) ON (ft4.c1 = q.b) WHERE ft4.c1 BETWEEN 10 AND 15;
@@ -249,21 +233,6 @@
 +                                       Output: ft2.*, ft2.c2, ft2.c1
 +                                       Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
 +(28 rows)
-#### 858 aggregate,output,columns
-# explain (verbose, costs off)
-# select count(*) from (select c5, count(c1) from ft1 group by c5, sqrt(c2) having (avg(c1) / avg(c1)) * random() <= 1 and avg(c1) < 500) x;
-                                                               QUERY PLAN                                                               
- ---------------------------------------------------------------------------------------------------------------------------------------
-  Aggregate
-    Output: count(*)
-    ->  Foreign Scan
--         Output: ft1.c5, NULL::bigint, (sqrt((ft1.c2)::double precision))
-+         Output: ft1.c5, (count(ft1.c1)), (sqrt((ft1.c2)::double precision))
-          Filter: (((((avg(ft1.c1)) / (avg(ft1.c1))))::double precision * random()) <= '1'::double precision)
-          Relations: Aggregate on (public.ft1)
--         Remote SQL: SELECT c5, NULL::bigint, sqrt(c2), avg("C 1") FROM "S 1"."T 1" GROUP BY 1, 3 HAVING ((avg("C 1") < 500::numeric))
-+         Remote SQL: SELECT c5, count("C 1"), sqrt(c2), avg("C 1") FROM "S 1"."T 1" GROUP BY 1, 3 HAVING ((avg("C 1") < 500::numeric))
- (7 rows)
 #### 914 output,names
 # explain (verbose, costs off)
 # select distinct (select count(*) filter (where t2.c2 = 6 and t2.c1 < 10) from ft1 t1 where t1.c1 = 6) from ft2 t2 where t2.c2 % 6 = 0 order by 1;
@@ -495,56 +464,6 @@
                             Output: ft5.*, ft5.c1
                             Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 4"
  (29 rows)
-#### 2722 inherit,output
-# explain (verbose, costs off)
-# update utrtest set a = 1 from (values (1), (2)) s(x) where a = s.x returning *;
-                                            QUERY PLAN                                           
- ------------------------------------------------------------------------------------------------
-  Update on public.utrtest
-    Output: utrtest_1.a, utrtest_1.b, "*VALUES*".column1
-    Foreign Update on public.remp utrtest_1
-      Remote SQL: UPDATE public.loct SET a = $2 WHERE ctid = $1 RETURNING a, b
-    Update on public.locp utrtest_2
-    ->  Hash Join
-          Output: 1, "*VALUES*".*, "*VALUES*".column1, utrtest.tableoid, utrtest.ctid, utrtest.*
--         Hash Cond: (utrtest.a = "*VALUES*".column1)
-+         Hash Cond: (utrtest.a = x)
-          ->  Append
-                ->  Foreign Scan on public.remp utrtest_1
-                      Output: utrtest_1.a, utrtest_1.tableoid, utrtest_1.ctid, utrtest_1.*
-                      Remote SQL: SELECT a, b, ctid FROM public.loct FOR UPDATE
-                ->  Seq Scan on public.locp utrtest_2
-                      Output: utrtest_2.a, utrtest_2.tableoid, utrtest_2.ctid, NULL::record
-          ->  Hash
-                Output: "*VALUES*".*, "*VALUES*".column1
-                ->  Values Scan on "*VALUES*"
-                      Output: "*VALUES*".*, "*VALUES*".column1
- (18 rows)
-#### 2745 inherit,output
-# explain (verbose, costs off)
-# update utrtest set a = 3 from (values (2), (3)) s(x) where a = s.x returning *;
-                                              QUERY PLAN                                              
- -----------------------------------------------------------------------------------------------------
-  Update on public.utrtest
-    Output: utrtest_1.a, utrtest_1.b, "*VALUES*".column1
-    Update on public.locp utrtest_1
-    Foreign Update on public.remp utrtest_2
-      Remote SQL: UPDATE public.loct SET a = $2 WHERE ctid = $1 RETURNING a, b
-    ->  Hash Join
-          Output: 3, "*VALUES*".*, "*VALUES*".column1, utrtest.tableoid, utrtest.ctid, (NULL::record)
--         Hash Cond: (utrtest.a = "*VALUES*".column1)
-+         Hash Cond: (utrtest.a = x)
-          ->  Append
-                ->  Seq Scan on public.locp utrtest_1
-                      Output: utrtest_1.a, utrtest_1.tableoid, utrtest_1.ctid, NULL::record
-                ->  Foreign Scan on public.remp utrtest_2
-                      Output: utrtest_2.a, utrtest_2.tableoid, utrtest_2.ctid, utrtest_2.*
-                      Remote SQL: SELECT a, b, ctid FROM public.loct FOR UPDATE
-          ->  Hash
-                Output: "*VALUES*".*, "*VALUES*".column1
-                ->  Values Scan on "*VALUES*"
-                      Output: "*VALUES*".*, "*VALUES*".column1
- (18 rows)
 #### 3294 join
 # EXPLAIN (COSTS OFF)
 # SELECT t1.wr, t2.wr FROM (SELECT t1 wr, a FROM fprt1 t1 WHERE t1.a % 25 = 0) t1 FULL JOIN (SELECT t2 wr, b FROM fprt2 t2 WHERE t2.b % 25 = 0) t2 ON (t1.a = t2.b) ORDER BY 1,2;

@@ -2709,18 +2709,18 @@ a_expr:
 				// trailing `'(' ICONST ')'` alternatives below.
 				$$ = castTo(yylex, $1, $3, nil, $<p>3, $<p>2)
 			}
-	| a_expr TYPECAST cast_typename '(' ICONST ')'
+	| a_expr TYPECAST cast_typename '(' ICONST ')' opt_array_tail
 			{
 				/* castTo, NOT an inline float fold: this arm carried its own
 				   copy that folded float(p) without opt_float's two range
 				   checks, so `'3'::float(54)` silently became float8 and
 				   `float(0)` became float4 — both hard 22023 errors upstream.
 				   One implementation, one behaviour. */
-				$$ = castTo(yylex, $1, $3, []int64{int64($5)}, $<p>3, $<p>2)
+				$$ = castTo(yylex, $1, $3.withArrays($7), []int64{int64($5)}, $<p>3, $<p>2)
 			}
-	| a_expr TYPECAST cast_typename '(' ICONST ',' signed_iconst ')'
+	| a_expr TYPECAST cast_typename '(' ICONST ',' signed_iconst ')' opt_array_tail
 			{
-				$$ = castTo(yylex, $1, $3, []int64{int64($5), $7}, $<p>3, $<p>2)
+				$$ = castTo(yylex, $1, $3.withArrays($9), []int64{int64($5), $7}, $<p>3, $<p>2)
 			}
 
 	/* Subscripts — gram.y :15040ff opt_slice_bound forms: base[i],
@@ -3140,13 +3140,13 @@ c_expr:
 	   error, and SELECT is routed, so it broke five TPC-DS queries
 	   (Q18/Q49/Q61/Q75/Q90). Float-precision folding is kept identical to the
 	   TYPECAST arm — legacy collapses float(p) into float4/float8. */
-	| CAST '(' a_expr AS cast_typename '(' ICONST ')' ')'
+	| CAST '(' a_expr AS cast_typename '(' ICONST ')' opt_array_tail ')'
 			{
-				$$ = castTo(yylex, $3, $5, []int64{int64($7)}, $<p>5, $<p>1)
+				$$ = castTo(yylex, $3, $5.withArrays($9), []int64{int64($7)}, $<p>5, $<p>1)
 			}
-	| CAST '(' a_expr AS cast_typename '(' ICONST ',' signed_iconst ')' ')'
+	| CAST '(' a_expr AS cast_typename '(' ICONST ',' signed_iconst ')' opt_array_tail ')'
 			{
-				$$ = castTo(yylex, $3, $5, []int64{int64($7), $9}, $<p>5, $<p>1)
+				$$ = castTo(yylex, $3, $5.withArrays($11), []int64{int64($7), $9}, $<p>5, $<p>1)
 			}
 	| func_expr_common_subexpr
 			{

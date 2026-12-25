@@ -32,7 +32,7 @@ func TestExecutorNoticeFrames(t *testing.T) {
 	for i, want := range []struct{ sev, state, msg, detail, hint string }{
 		{"NOTICE", "00000", "n1", "", ""},
 		{"NOTICE", "00000", "n2", "d2", ""},
-		{"WARNING", "55000", "w1", "", ""},
+		{"WARNING", "01000", "w1", "", ""},
 		{"WARNING", "55000", "w2", "", "h2"},
 	} {
 		f := frames[i]

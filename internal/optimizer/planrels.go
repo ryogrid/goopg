@@ -1,6 +1,10 @@
 package optimizer
 
-import "github.com/goopg/goopg/internal/catalog"
+import (
+	"slices"
+
+	"github.com/goopg/goopg/internal/catalog"
+)
 
 // PlanRelation is a stored relation a plan reads or changes.
 type PlanRelation struct {
@@ -15,6 +19,8 @@ type PlanRelation struct {
 	Modify Node
 	// Root is the partitioned table that the plan reads Table, a partition, for.
 	Root uint32
+	// Indexes are those that the plan scans.
+	Indexes []uint32
 }
 
 // PlanRelations lists the relations under root, sublinks included: what
@@ -43,6 +49,16 @@ func PlanRelations(root Node) []PlanRelation {
 		}
 		out = append(out, PlanRelation{Table: t, Write: write, Modify: modify})
 	}
+	index := func(t *catalog.Table, idx *catalog.Index) {
+		if idx == nil {
+			return
+		}
+		for i := range out {
+			if out[i].Table == t && !out[i].Write && !slices.Contains(out[i].Indexes, idx.OID) {
+				out[i].Indexes = append(out[i].Indexes, idx.OID)
+			}
+		}
+	}
 	forEachPlanNodeDeep(root, func(n Node) {
 		switch x := n.(type) {
 		case *SeqScan:
@@ -51,9 +67,11 @@ func PlanRelations(root Node) []PlanRelation {
 		case *IndexScan:
 			add(x.Table, false, nil)
 			read(x.Table, x.LockParentOID)
+			index(x.Table, x.Index)
 		case *IndexOnlyScan:
 			add(x.Table, false, nil)
 			read(x.Table, x.LockParentOID)
+			index(x.Table, x.Index)
 		case *BitmapHeapScan:
 			add(x.Table, false, nil)
 			read(x.Table, x.LockParentOID)
@@ -62,6 +80,7 @@ func PlanRelations(root Node) []PlanRelation {
 			read(x.Table, x.LockParentOID)
 		case *BitmapIndexScan:
 			add(x.Table, false, nil)
+			index(x.Table, x.Index)
 		case *ForeignScan:
 			for _, r := range x.BaseRels() {
 				add(r.Table, false, nil)

@@ -119,7 +119,7 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 		if o.stmt.SkipLocked {
 			if !o.ctx.tryAcquireMaintenanceLock(rel, lmgr.ShareUpdateExclusiveLock) {
 				if at.explicit {
-					o.ctx.AddWarning(fmt.Sprintf("skipping analyze of %q --- lock not available", tbl.Name))
+					o.ctx.AddWarningWithHint("55P03", fmt.Sprintf("skipping analyze of %q --- lock not available", tbl.Name), "")
 				}
 				continue
 			}
@@ -132,7 +132,7 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 		// (vacuum-concurrent-drop).
 		if !relationStillExists(o.ctx, tbl) {
 			if at.explicit {
-				o.ctx.AddWarning(fmt.Sprintf("skipping analyze of %q --- relation no longer exists", tbl.Name))
+				o.ctx.AddWarningWithHint("42P01", fmt.Sprintf("skipping analyze of %q --- relation no longer exists", tbl.Name), "")
 			}
 			continue
 		}
@@ -1170,22 +1170,8 @@ func computeSampleStats(tbl *catalog.Table, sample []Row, target int, totalRows 
 		// (postgres/src/backend/commands/analyze.c:571-581): a manual
 		// n_distinct baked into the stored statistics at ANALYZE time,
 		// so the planner consults it like any other stadistinct value.
-		if nd, ok := columnNDistinctOverride(&tbl.Columns[i], totalRows, inh); ok {
-			columns[i].NDistinct = nd
-			// take2 P1-07: NDistinctFrac must be cleared too, or the override
-			// is silently discarded. ColumnStats.StaDistinct() consults the
-			// FRACTION first whenever it exceeds 0.1 (catalog.go:1884-1886),
-			// and computeColumnStats above has just set it from the sample —
-			// so on any column whose sampled distinct fraction exceeds 10 %,
-			// which is most keys, the manual n_distinct was written into a
-			// field nothing subsequently read.
-			//
-			// Clearing it here rather than teaching StaDistinct about
-			// overrides keeps the precedence rule in ONE place: an explicit
-			// n_distinct REPLACES what ANALYZE measured, which is upstream's
-			// behaviour (analyze.c applies it to stadistinct itself, leaving
-			// no second field to disagree).
-			columns[i].NDistinctFrac = 0
+		if nd, frac, ok := columnNDistinctOverride(&tbl.Columns[i], totalRows, inh); ok {
+			columns[i].NDistinct, columns[i].NDistinctFrac = nd, frac
 		}
 	}
 	return columns
@@ -1193,19 +1179,20 @@ func computeSampleStats(tbl *catalog.Table, sample []Row, target int, totalRows 
 
 // columnNDistinctOverride resolves a per-column `n_distinct` attribute option
 // (set via `ALTER TABLE ... ALTER COLUMN ... SET (n_distinct = <v>)`, stored on
-// catalog.Column.Options) into an absolute distinct-value count for the given
-// row count, mirroring upstream's stadistinct convention
+// catalog.Column.Options) into the fields NDistinct and NDistinctFrac of the
+// statistics, mirroring upstream's stadistinct convention
 // (postgres/src/backend/utils/adt/selfuncs.c get_variable_numdistinct and the
 // override in analyze.c):
 //
 //   - v == 0 (or unset): no override — ok is false.
 //   - v  > 0: absolute number of distinct values (rounded to an integer).
-//   - v  < 0: a fraction, clamped to the valid [-1, 0) range; the estimate is
-//     |v| * rowCount (so -1 ⇒ all rows distinct, -0.5 ⇒ each value twice).
+//   - v  < 0: a fraction, clamped to the valid [-1, 0) range (so -1 ⇒ all rows
+//     distinct, -0.5 ⇒ each value twice). The count is left out where
+//     StaDistinct would prefer it.
 //
 // The statistics of an inheritance tree (inh) take `n_distinct_inherited`
 // instead.
-func columnNDistinctOverride(col *catalog.Column, rowCount int64, inh bool) (int64, bool) {
+func columnNDistinctOverride(col *catalog.Column, rowCount int64, inh bool) (count int64, frac float64, ok bool) {
 	want := "n_distinct"
 	if inh {
 		want = "n_distinct_inherited"
@@ -1217,10 +1204,10 @@ func columnNDistinctOverride(col *catalog.Column, rowCount int64, inh bool) (int
 		}
 		v, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
 		if err != nil || v == 0 {
-			return 0, false
+			return 0, 0, false
 		}
 		if v > 0 {
-			return int64(v + 0.5), true
+			return int64(v + 0.5), 0, true
 		}
 		// Negative: a fraction of the table's rows. PG's validated range
 		// floors at -1; clamp defensively in case an out-of-range value was
@@ -1228,13 +1215,12 @@ func columnNDistinctOverride(col *catalog.Column, rowCount int64, inh bool) (int
 		if v < -1 {
 			v = -1
 		}
-		nd := int64(-v*float64(rowCount) + 0.5)
-		if nd < 1 && rowCount > 0 {
-			nd = 1
+		if -v > 0.1 {
+			count = int64(-v*float64(rowCount) + 0.5)
 		}
-		return nd, true
+		return count, -v, true
 	}
-	return 0, false
+	return 0, 0, false
 }
 
 // columnStatsTarget resolves the effective sampling target for one column,
@@ -1476,6 +1462,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		pos int
 	}
 	var corrPairs []valuePosition
+	compare := statCompare(colType, dsCtx)
 
 	for _, row := range sample {
 		if colIdx >= len(row) {
@@ -1569,7 +1556,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		// clustered inside an unrelated [0.12,0.15] correlation band under
 		// the old unstable sort.
 		sort.SliceStable(corrPairs, func(i, j int) bool {
-			cmp, err := compareDatum(corrPairs[i].d, corrPairs[j].d, 0)
+			cmp, err := compare(corrPairs[i].d, corrPairs[j].d)
 			if err != nil {
 				return false
 			}
@@ -1577,7 +1564,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		})
 		// Verify sort succeeded: if the first pair comparison failed, skip
 		// the correlation (it stays 0).
-		if _, err := compareDatum(corrPairs[0].d, corrPairs[1].d, 0); err == nil {
+		if _, err := compare(corrPairs[0].d, corrPairs[1].d); err == nil {
 			var corrXYSum float64
 			for sortedPos, vp := range corrPairs {
 				corrXYSum += float64(vp.pos) * float64(sortedPos)
@@ -1627,7 +1614,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		if !orderable {
 			return false
 		}
-		cmp, err := compareDatum(buckets[i].val, buckets[j].val, 0)
+		cmp, err := compare(buckets[i].val, buckets[j].val)
 		if err != nil {
 			return false
 		}
@@ -1714,9 +1701,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		}
 	}
 
-	// Histogram boundaries from the non-MCV portion. Sortable
-	// kinds only; non-orderable kinds (bytes, interval) leave
-	// Histogram empty.
+	// Histogram boundaries from the non-MCV portion.
 	nonMCV := buckets[mcvCount:]
 	if len(nonMCV) < 2 {
 		return stats
@@ -1736,7 +1721,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	if len(expanded) < 2 {
 		return stats
 	}
-	sortErr := sortDatumsAscending(expanded)
+	sortErr := sortDatumsAscending(expanded, compare)
 	if sortErr != nil {
 		// Defensive: compareDatum complained about a kind we
 		// thought was orderable. Skip the histogram rather
@@ -1780,27 +1765,36 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	return stats
 }
 
-// isOrderableKind reports whether compareDatum produces a stable
-// total order for kind k. The histogram bucketer needs that;
-// kinds without one (bytes, interval) have empty histograms.
+// statCompare compares values of a column as its type sorts (compare_scalars),
+// not as their texts do.
+func statCompare(colType catalog.Type, ctx *Context) func(a, b Datum) (int, error) {
+	if ctx == nil {
+		ctx = &Context{}
+	}
+	col := &optimizer.ColumnRef{Type: colType}
+	return func(a, b Datum) (int, error) { return compareValues(ctx, a, b, 0, col) }
+}
+
+// isOrderableKind reports whether statCompare produces a stable
+// total order for kind k. The histogram bucketer needs that.
 func isOrderableKind(k DatumKind) bool {
 	switch k {
-	case KindInt, KindBool, KindString, KindTime, KindNumeric:
+	case KindInt, KindBool, KindString, KindTime, KindNumeric, KindInterval, KindBytes, KindEnum:
 		return true
 	}
 	return false
 }
 
-// sortDatumsAscending sorts in place using compareDatum. Returns
+// sortDatumsAscending sorts in place using compare. Returns
 // the first comparison error encountered; on success the slice
 // is in ascending order.
-func sortDatumsAscending(ds []Datum) error {
+func sortDatumsAscending(ds []Datum, compare func(a, b Datum) (int, error)) error {
 	var firstErr error
 	sort.Slice(ds, func(i, j int) bool {
 		if firstErr != nil {
 			return false
 		}
-		cmp, err := compareDatum(ds[i], ds[j], 0)
+		cmp, err := compare(ds[i], ds[j])
 		if err != nil {
 			firstErr = err
 			return false

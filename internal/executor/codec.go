@@ -1374,6 +1374,9 @@ func roundIntervalDatumToTypmod(d Datum, typmod int64) (Datum, error) {
 	if d.IsNull() || typmod < 0 {
 		return d, nil
 	}
+	if d.Kind == KindString {
+		return applyIntervalCastTypmod(nil, d, typmod, 0) // the fields decide what a bare number is
+	}
 	months, days, micros, err := pgIntervalFieldsFromDatum(d)
 	if err != nil {
 		return Datum{}, err

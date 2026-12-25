@@ -14,10 +14,11 @@ import (
 )
 
 // An array, jsonb, range or composite value is a text in a Datum, and two texts
-// can be the same value: {1.0,2} and {1,2.00}, or {"a":1.0} and {"a":1}. The key
+// can be the same value: {1.0,2} and {1,2.00}, or {"a":1.0} and {"a":1}. An inet
+// is a text that sorts in another way, and so is an enum label. The key
 // image of such a value is a bytea with the order and the equality of the type's
 // default operator class: array_cmp, compareJsonbContainers, range_cmp,
-// record_cmp. Row keys, sort keys and comparisons use it in place of the value.
+// record_cmp, network_cmp, enum_cmp. Row keys, sort keys and comparisons use it in place of the value.
 
 // keyEncoder appends the image of a value that is not NULL. What it appends says
 // where it ends.
@@ -35,7 +36,7 @@ func textIsKey(t *catalog.Type) bool {
 	case "", "varchar", "character varying", "bpchar", "char", "character", "name", "unknown",
 		"numeric", "decimal", "float8", "double precision", "float4", "real", "bool", "boolean",
 		"int2", "int4", "int8", "smallint", "integer", "bigint", "oid", "date", "timestamp", "timestamptz",
-		"time", "timetz", "interval", "bytea", "uuid", "inet", "cidr", "bit", "varbit", "json", "record":
+		"time", "timetz", "interval", "bytea", "uuid", "bit", "varbit", "json", "record":
 		return true
 	}
 	return false
@@ -43,7 +44,7 @@ func textIsKey(t *catalog.Type) bool {
 
 // keyImage is the image of d, or d itself if its type compares as the Datum does.
 func keyImage(ctx *Context, t catalog.Type, d Datum) Datum {
-	if d.Kind != KindString || ctx == nil || textIsKey(&t) {
+	if d.Kind != KindString && d.Kind != KindEnum || ctx == nil || textIsKey(&t) {
 		return d
 	}
 	enc := ctx.keyEncoderOf(t)
@@ -67,7 +68,7 @@ func isTextColumn(e optimizer.Expr) bool {
 // two values. The type is that of either side: a literal, or a parameter of the
 // executor, has none.
 func pairImages(ctx *Context, l, r optimizer.Expr, a, b Datum) (Datum, Datum) {
-	if a.Kind != KindString || b.Kind != KindString {
+	if !needImages(a, b) {
 		return a, b
 	}
 	t, ok := pairImageType(l, r)
@@ -79,6 +80,12 @@ func pairImages(ctx *Context, l, r optimizer.Expr, a, b Datum) (Datum, Datum) {
 		return a, b
 	}
 	return x, y
+}
+
+// needImages says that a and b are texts, or an enum value and a label. Two enum
+// values compare as they are.
+func needImages(a, b Datum) bool {
+	return a.Kind == KindString && (b.Kind == KindString || b.Kind == KindEnum) || a.Kind == KindEnum && b.Kind == KindString
 }
 
 func pairImageType(l, r optimizer.Expr) (catalog.Type, bool) {
@@ -278,8 +285,9 @@ func exprsKeyForms(exprs []optimizer.Expr) keyForms {
 }
 
 type keyEncoderName struct {
-	name  string
-	array bool
+	name   string
+	array  bool
+	member bool // of a container: memberKeyEncoder
 }
 
 // keyEncoderCache keeps the encoders that a statement has looked up. Its workers
@@ -290,11 +298,25 @@ func (ctx *Context) keyEncoderOf(t catalog.Type) keyEncoder {
 	if ctx.keyEncoders == nil {
 		ctx.keyEncoders = &keyEncoderCache{}
 	}
-	name := keyEncoderName{t.Name, t.IsArray}
+	name := keyEncoderName{name: t.Name, array: t.IsArray}
 	if v, ok := ctx.keyEncoders.m.Load(name); ok {
 		return v.(keyEncoder)
 	}
 	enc := newKeyEncoder(ctx, t)
+	ctx.keyEncoders.m.Store(name, enc)
+	return enc
+}
+
+// memberKeyEncoderOf is memberKeyEncoder, found once in a statement.
+func (ctx *Context) memberKeyEncoderOf(t catalog.Type) keyEncoder {
+	if ctx.keyEncoders == nil {
+		ctx.keyEncoders = &keyEncoderCache{}
+	}
+	name := keyEncoderName{name: t.Name, member: true}
+	if v, ok := ctx.keyEncoders.m.Load(name); ok {
+		return v.(keyEncoder)
+	}
+	enc := memberKeyEncoder(ctx, t)
 	ctx.keyEncoders.m.Store(name, enc)
 	return enc
 }
@@ -311,6 +333,15 @@ func newKeyEncoder(ctx *Context, t catalog.Type) keyEncoder {
 	switch name {
 	case "jsonb":
 		return jsonbKeyEncoder
+	case "inet", "cidr":
+		col := &catalog.Column{Name: name, Type: t}
+		return func(_ *Context, buf []byte, d Datum) ([]byte, error) {
+			k, err := encodeInetBTreeKey(d, col, -1)
+			if err != nil {
+				return nil, err
+			}
+			return append(buf, k...), nil
+		}
 	case "int2vector", "oidvector":
 		return nil
 	}
@@ -332,11 +363,32 @@ func newKeyEncoder(ctx *Context, t catalog.Type) keyEncoder {
 		return recordKeyEncoder(ctx, fields)
 	}
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		if et, ok := im.LookupEnum(t.Name); ok {
+			return enumKeyEncoder(et)
+		}
 		if base, ok := im.DomainBaseType(t.Name, ctx.CurrentDatabaseOid); ok && (base.IsArray || base.Name != t.Name) {
 			return newKeyEncoder(ctx, base)
 		}
 	}
 	return nil
+}
+
+// enumKeyEncoder is the order of enum_cmp.
+func enumKeyEncoder(et *catalog.EnumType) keyEncoder {
+	order := make(map[string]float64, len(et.Values))
+	for _, v := range et.Values {
+		order[v.Label] = v.SortOrder
+	}
+	return func(_ *Context, buf []byte, d Datum) ([]byte, error) {
+		if d.Kind == KindEnum {
+			return append(buf, nbtree.EncodeFloat8(d.EnumSortOrder())...), nil
+		}
+		o, ok := order[d.StringValue()]
+		if !ok {
+			return nil, &ExecError{Code: "22P02", Message: "invalid input value for enum " + et.Name + ": \"" + d.StringValue() + "\""}
+		}
+		return append(buf, nbtree.EncodeFloat8(o)...), nil
+	}
 }
 
 // memberKeyEncoder encodes the members of a container, whose values are the

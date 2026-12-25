@@ -2523,7 +2523,7 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 					}
 					row[i] = canonical
 				}
-				coerced, ok, cerr := coerceArrayTextTypmod(col.Type, row[i].StringValue())
+				coerced, ok, cerr := coerceArrayTextTypmod(ctx, col.Type, row[i].StringValue())
 				if cerr != nil {
 					return cerr
 				}

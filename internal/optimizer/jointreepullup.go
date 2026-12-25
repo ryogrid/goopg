@@ -1286,6 +1286,8 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 	// (`qual-spans-neither`) — the band's rels are non-emitting and cannot
 	// be named from a sublink body, so the decline is defensive.
 	pos := pu.base
+	type onSide struct{ side, rhs RelSet }
+	var onSides []onSide // of the bodies so far that are sublinks of ON clauses
 	for _, pb := range pu.bodies {
 		n := len(pb.leafScans)
 		rhs := leafRangeRelSet(pos, pos+n)
@@ -1294,7 +1296,13 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 		bodyN[pb] = n
 		outer := emittingBits
 		if pb.side != 0 {
+			// The joins of sublinks deeper in that side belong to it.
 			outer = pb.side
+			for i := range onSides {
+				if side := onSides[i].side; side != pb.side && relsSubset(side, pb.side) {
+					outer |= onSides[i].rhs
+				}
+			}
 		}
 		leftBits := outer
 		for anc := pb.parent; anc != nil; anc = anc.parent {
@@ -1426,12 +1434,13 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 		lower := ctx.joinInfoList
 		if pb.side != 0 {
 			lower = slices.DeleteFunc(slices.Clone(lower), func(o *SpecialJoinInfo) bool {
-				return o != nil && !relsSubset(o.SynLefthand|o.SynRighthand, leftBits)
+				return o != nil && !relsSubset((o.SynLefthand|o.SynRighthand)&emittingBits, leftBits)
 			})
 		}
 		sj := pulledSemiJoinInfo(pb.jointype, sjRhs, sjLeft, spanning, outerOnly, need, spans, lower)
 		if pb.side != 0 {
 			ctx.joinInfoList = growSides(links, ctx.joinInfoList, pb.side, sj.MinLefthand, sjRhs)
+			onSides = append(onSides, onSide{pb.side, sjRhs})
 		}
 		if pb.jointype == parser.JoinAnti {
 			// A condition on the left side of an anti join is one of the join:
@@ -1466,6 +1475,14 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 		pos += n
 	}
 	pu.refused = nil
+	// links have the leaves of all sublinks inside them now, so scopes need them too.
+	for c, scope := range pu.scopes {
+		for _, s := range onSides {
+			if relsSubset(s.side, scope) {
+				pu.scopes[c] |= s.rhs
+			}
+		}
+	}
 	return true
 }
 

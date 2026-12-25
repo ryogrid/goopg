@@ -60,7 +60,20 @@ func CallSQL(v *parser.FuncCall, args []string) string {
 			return s
 		}
 	}
+	if v.Name.Schema == "" && strings.EqualFold(v.Name.Name, "row") {
+		return rowSQL(v.Args, args)
+	}
 	return FunctionNameSQL(v.Name) + "(" + parser.ArgListSQL(args, v.ArgNames, v.ExplicitArray()) + ")"
+}
+
+// rowSQL is a RowExpr: an untyped string in it is text.
+func rowSQL(elems []parser.Expr, args []string) string {
+	for i, e := range elems {
+		if _, ok := e.(*parser.StringConst); ok {
+			args[i] += "::text"
+		}
+	}
+	return "ROW(" + strings.Join(args, ", ") + ")"
 }
 
 // syntaxCallSQL is a call that was written with special syntax, which pg_get_expr
@@ -265,9 +278,6 @@ func OtherExprSQL(e parser.Expr, sql func(parser.Expr) string) (string, bool) {
 		array := list(v.List)
 		if v.SplicedArray || len(v.List) != 1 {
 			array = "ARRAY[" + array + "]"
-			for i := len(v.SplicedCasts) - 1; i >= 0; i-- {
-				array += "::" + v.SplicedCasts[i]
-			}
 		}
 		if all {
 			return "(" + sql(v.Operand) + " " + op + " ALL (" + array + "))", true

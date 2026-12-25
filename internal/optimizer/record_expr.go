@@ -134,6 +134,11 @@ func castRecordTo(cat catalog.Catalog, x *CastExpr, t catalog.Type) (out Expr, e
 			} else if el, err = resolveCast(cat, el.Pos(), el, name, mod); err != nil {
 				return nil, err
 			}
+			if c, ok := el.(*CastExpr); ok {
+				if r, ok := c.Operand.(*RowExpr); ok {
+					r.ImplicitCast = true
+				}
+			}
 		}
 		row.Elems, row.Types = append(row.Elems, el), append(row.Types, col.Type)
 	}

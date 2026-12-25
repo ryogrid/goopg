@@ -767,10 +767,10 @@ type castType struct {
 	args         []int64
 }
 
-// withArrays appends n "[]" pairs the way legacy folds them into Name.
+// withArrays makes the name that of an array if n brackets follow it.
 func (c castType) withArrays(n int) castType {
-	for i := 0; i < n; i++ {
-		c.name += "[]"
+	if n > 0 && !strings.HasSuffix(c.name, "[]") {
+		c.name += "[]" // the type of an array does not depend on its dimensions
 	}
 	return c
 }
@@ -1584,7 +1584,8 @@ func appendCallArg(l yyLexer, acc *callArgs, a callArg) *callArgs {
 		// expansion and re-applied afterwards.
 		elemCast := ""
 		expr := a.expr
-		if ce, ok := expr.(*CastExpr); ok {
+		ce, ok := expr.(*CastExpr)
+		if ok {
 			if _, isArr := ce.Operand.(*ArrayConstructorExpr); isArr {
 				elemCast = strings.TrimSuffix(ce.Type.Name, "[]")
 				expr = ce.Operand
@@ -1594,7 +1595,7 @@ func appendCallArg(l yyLexer, acc *callArgs, a callArg) *callArgs {
 			acc.array = a.expr
 			for _, el := range arr.Elements {
 				if elemCast != "" {
-					el = NewCastExpr(el.Pos(), el, ObjectName{Name: elemCast}, nil)
+					el = NewCastExpr(el.Pos(), el, ObjectName{Schema: ce.Type.Schema, Name: elemCast}, ce.Typmods)
 				}
 				acc.exprs = append(acc.exprs, el)
 				acc.variadic = append(acc.variadic, true)
@@ -2045,11 +2046,11 @@ func quantifiedAny(l yyLexer, pos int, left Expr, op OpCode, sub *SelectStmt, li
 	case OpNe:
 		anyOp, notEq = OpUnknown, true
 	}
-	list, spliced, casts := unwrapAnyArray(l, list, listPos)
+	list, spliced := unwrapAnyArray(l, list, listPos)
 	ie := NewInExpr(pos, left, false, anyOp, false, sub, list)
 	ie.NotEqualAny = notEq
 	ie.Quantified = true
-	ie.SplicedArray, ie.SplicedCasts = spliced, casts
+	ie.SplicedArray = spliced
 	return ie
 }
 
@@ -2060,59 +2061,31 @@ func quantifiedAny(l yyLexer, pos int, left Expr, op OpCode, sub *SelectStmt, li
 // quantifiedAny does, and InExpr.SplicedArray records that so the
 // M0122-0015f array-operand check exempts it.
 func quantifiedAll(l yyLexer, pos int, left Expr, op OpCode, list []Expr, listPos int) Expr {
-	spliced, wasSplice, casts := unwrapAnyArray(l, list, listPos)
+	spliced, wasSplice := unwrapAnyArray(l, list, listPos)
 	ie := NewInExpr(pos, left, false, op, true, nil, spliced)
-	ie.SplicedArray, ie.SplicedCasts = wasSplice, casts
+	ie.SplicedArray = wasSplice
 	return ie
 }
 
-// unwrapAnyArray reproduces parseAnyTail's treatment of `ANY (ARRAY[...])`
-// (select.go:2574-2606): when the right side is a DIRECT array constructor,
-// legacy splices its elements into InExpr.List and DISCARDS any trailing
-// `::type[]` casts. Legacy's test is TOKEN-literal — the two tokens after the
-// '(' are ARRAY and '[' — so `((ARRAY[1]))` stays an ordinary expression
-// there. The AST alone cannot tell those apart (the grammar's `'(' a_expr ')'`
-// leaves no node), which is why the check goes back to the token stream at
-// listPos, the position of the list's first terminal.
-// unwrapAnyArray reproduces parseAnyTail's treatment of `ANY (ARRAY[...])`
-// (select.go:2574-2606): when the right side is a DIRECT array constructor,
-// legacy splices its elements into InExpr.List and DISCARDS any trailing
-// `::type[]` casts. Legacy's test is TOKEN-literal — the two tokens after the
-// '(' are ARRAY and '[' — so `((ARRAY[1]))` stays an ordinary expression
-// there. The AST alone cannot tell those apart (the grammar's `'(' a_expr ')'`
-// leaves no node), which is why the check goes back to the token stream at
-// listPos, the position of the list's first terminal.
+// unwrapAnyArray gives the elements of a direct array constructor, `ANY (ARRAY[...])`,
+// and whether list is one. The test is of tokens, the two after the '(' are ARRAY and
+// '[', so `((ARRAY[1]))` stays an ordinary expression: the grammar's `'(' a_expr ')'`
+// leaves no node, so listPos, the position of the first terminal of the list, is
+// needed. So does a constructor below a cast, which changes the elements.
 //
-// The second result reports whether the splice happened. A spliced list is
-// scalar-element by construction yet is PG's legal `op ANY (ARRAY[...])`
-// (make_scalar_array_op takes the ARRAY syntax), so the caller records it on
-// InExpr.SplicedArray to exempt it from the M0122-0015f non-array rejection. The
-// third result names the discarded casts, outermost first (InExpr.SplicedCasts).
-func unwrapAnyArray(l yyLexer, list []Expr, listPos int) ([]Expr, bool, []string) {
+// The caller records it on InExpr.SplicedArray to exempt the list from the
+// M0122-0015f non-array rejection.
+func unwrapAnyArray(l yyLexer, list []Expr, listPos int) ([]Expr, bool) {
 	if len(list) != 1 {
-		return list, false, nil
+		return list, false
 	}
 	if ls, ok := l.(*lexerState); ok && !ls.directArrayAt(listPos) {
-		return list, false, nil
+		return list, false
 	}
-	e := list[0]
-	var casts []string
-	for {
-		c, ok := e.(*CastExpr)
-		if !ok {
-			break
-		}
-		name := strings.ToLower(c.Type.String())
-		if len(c.Typmods) > 0 {
-			name += "(typmod)" // names no type: the exact cast is not kept
-		}
-		casts = append(casts, name)
-		e = c.Operand
+	if ac, ok := list[0].(*ArrayConstructorExpr); ok && len(ac.Elements) > 0 {
+		return ac.Elements, true
 	}
-	if ac, ok := e.(*ArrayConstructorExpr); ok && len(ac.Elements) > 0 {
-		return ac.Elements, true, casts
-	}
-	return list, false, nil
+	return list, false
 }
 
 // parenExcludeElem reproduces legacy's reading of a PARENTHESISED exclusion

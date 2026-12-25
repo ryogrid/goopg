@@ -6682,11 +6682,8 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 		return &ExecError{Code: "42P01", Pos: s.Pos(),
 			Message: fmt.Sprintf("relation %q does not exist", poc.Parent.String())}
 	}
-	// DDL-during-active-query guard: reject CREATE PARTITION OF while the parent
-	// table is being mutated by an active DML statement in this session. M0097-0023.
-	if bsess, ok2 := o.ctx.Session.(*BasicSession); ok2 && bsess.IsTableActive(parent.OID) {
-		return &ExecError{Code: "55006", Pos: s.Pos(),
-			Message: fmt.Sprintf(`cannot CREATE TABLE .. PARTITION OF %q because it is being used by active queries in this session`, poc.Parent.Name)}
+	if err := checkTableNotInUse(o.ctx, parent, "CREATE TABLE .. PARTITION OF"); err != nil {
+		return err
 	}
 	// Validate the partition.
 	if err := validatePartitionChild(s, parent); err != nil {
@@ -7465,7 +7462,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			if name == "" {
 				name = fmt.Sprintf("?column?%d", i+1)
 			}
-			typ := sc.Type
+			typ := resultColumnType(sc.Type)
 			if typ.Name == "" {
 				typ = catalog.Type{Name: "unknown"}
 			}
@@ -7936,6 +7933,9 @@ func routineCascadeDisplayName(r *catalog.Routine) string {
 // ordinary DROP TABLE keeps its historical non-blocking behaviour, held to
 // COMMIT/ROLLBACK inside an explicit transaction).
 func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table) error {
+	if err := checkTableNotInUse(o.ctx, tbl, "DROP TABLE"); err != nil {
+		return err
+	}
 	// AccessExclusiveLock on the table being dropped (transaction-scoped).
 	if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(tbl), lmgr.AccessExclusiveLock); err != nil {
 		if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
@@ -8130,6 +8130,9 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	switch catalog.TableRelkind(tbl) {
 	case "f", "v", "S":
 		return wrongRelkind(tbl, "cannot create index on relation \"%s\"")
+	}
+	if err := checkTableNotInUse(o.ctx, tbl, "CREATE INDEX"); err != nil {
+		return err
 	}
 	if s.Unique && !s.OnOnly && tbl.PartitionMethod != "" {
 		for _, part := range relationTree(o.ctx, tbl) {
@@ -8763,6 +8766,9 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 			}
 			return err
 		}
+		if err := checkIndexNotInUse(o.ctx, idx, "DROP INDEX"); err != nil {
+			return err
+		}
 		if !withParent[idx.OID] {
 			if err := o.dropIndexDependents(idx, s.Behavior); err != nil {
 				return err
@@ -9288,6 +9294,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			return err
 		}
+		if err := checkTableNotInUse(o.ctx, tbl, "ALTER TABLE"); err != nil {
+			return err
+		}
 		return o.enableDisableTrigger(tbl, s)
 	}
 	// Handle OWNER TO role — record the new owning role on the in-memory table so
@@ -9314,6 +9323,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		}
 		owner, err := o.resolveNewOwnerOID(s.OwnerTo, s.Pos())
 		if err != nil {
+			return err
+		}
+		if err := checkTableNotInUse(o.ctx, tbl, "ALTER TABLE"); err != nil {
 			return err
 		}
 		return o.changeTableOwner(tbl, owner)
@@ -9479,6 +9491,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 	} else if !locked {
 		// Dropped or replaced while the statement waited.
 		return o.execAlterTable(s)
+	}
+	if err := o.checkAlterTableIsSafe(s, tbl); err != nil {
+		return err
 	}
 	// ATSimplePermissions checks every action before the first is executed.
 	if tbl.View != nil && !tbl.IsMatView {
@@ -16111,6 +16126,7 @@ func isSupportedBTreeKeyType(name string) bool {
 		// (encodeInetBTreeKey / decodeScalarBTreeKey). Both share the
 		// btree/inet_ops opclass (cidr binary-coerces to it).
 		isInetType(name) || isCidrType(name) ||
+		name == "jsonb" || // btree_jsonb_key.go
 		// money — M0149-0001k5, the int8 key over the Cash count.
 		isMoneyTypeName(name)
 }
@@ -16265,7 +16281,10 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 			}
 			return &ExecError{Code: "42501", Pos: s.Pos(), Message: fmt.Sprintf("permission denied for %s %s", kind, tbl.Name)}
 		}
-		return checkForeignTruncate(o.ctx, tbl)
+		if err := checkForeignTruncate(o.ctx, tbl); err != nil {
+			return err
+		}
+		return checkTableNotInUse(o.ctx, tbl, "TRUNCATE")
 	}
 
 	var rels []*catalog.Table
@@ -20450,6 +20469,9 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	if !relationStillExists(o.ctx, tbl) {
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" does not exist", s.Name.String())}
 	}
+	if err := checkTableNotInUse(o.ctx, tbl, "REFRESH MATERIALIZED VIEW"); err != nil {
+		return err
+	}
 	// REFRESH without CONCURRENTLY on a non-populated matview is fine (it populates it).
 	// But CONCURRENTLY requires the matview to already be populated.
 	// refreshErrName returns "schema.name" for error messages, using "public"
@@ -22139,9 +22161,9 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			}
 			// "Domains are allowed for historical reasons, but we warn."
 			if castDomainBase(im, s.ArgTypes[0], o.ctx.CurrentDatabaseOid) != "" {
-				o.ctx.AddWarning("cast will be ignored because the source data type is a domain")
+				o.ctx.AddWarningWithHint("42809", "cast will be ignored because the source data type is a domain", "")
 			} else if castDomainBase(im, s.ArgTypes[1], o.ctx.CurrentDatabaseOid) != "" {
-				o.ctx.AddWarning("cast will be ignored because the target data type is a domain")
+				o.ctx.AddWarningWithHint("42809", "cast will be ignored because the target data type is a domain", "")
 			}
 			// Enforce PG's CREATE CAST argument/return-type rules
 			// (functioncmds.c CreateCast) before registering. DU-002 slice 398.
@@ -25044,6 +25066,42 @@ func (o *ddlOp) lockAlteredTable(s *parser.AlterTableStmt, tbl *catalog.Table) (
 	return true, nil
 }
 
+// checkAlterTableIsSafe is CheckAlterTableIsSafe for the table and those below it
+// that the actions reach. RENAME has no such check.
+func (o *ddlOp) checkAlterTableIsSafe(s *parser.AlterTableStmt, tbl *catalog.Table) error {
+	rename, recurse := true, false
+	for _, act := range s.Actions {
+		switch act.Kind {
+		case parser.AlterTableRenameTable, parser.AlterTableRenameColumn, parser.AlterTableRenameConstraint:
+			continue
+		case parser.AlterTableAddColumn, parser.AlterTableDropColumn, parser.AlterTableAlterColumnType,
+			parser.AlterTableAddCheck, parser.AlterTableDropConstraint, parser.AlterTableAddNotNull,
+			parser.AlterTableSetNotNull, parser.AlterTableDropNotNull, parser.AlterTableSetDefault,
+			parser.AlterTableDropDefault, parser.AlterTableSetStatistics, parser.AlterTableSetStorage,
+			parser.AlterTableSetExpression, parser.AlterTableDropExpression,
+			parser.AlterTableAddIdentity, parser.AlterTableSetIdentity, parser.AlterTableDropIdentity:
+			recurse = recurse || !s.Only
+		}
+		rename = false
+	}
+	if rename {
+		return nil
+	}
+	if err := checkTableNotInUse(o.ctx, tbl, "ALTER TABLE"); err != nil {
+		return err
+	}
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !recurse || !ok {
+		return nil
+	}
+	for _, child := range allDescendants(im, tbl, 0) {
+		if err := checkTableNotInUse(o.ctx, child, "ALTER TABLE"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // dropColumn is ALTER TABLE … DROP COLUMN's body. fromDependency marks a
 // column removed by a dependency cascade (DROP TYPE / DROP DOMAIN …
 // CASCADE): PG deletes it through doDeletion → RemoveAttributeById, which
@@ -25201,40 +25259,23 @@ func (o *ddlOp) changeTableOwner(tbl *catalog.Table, owner uint32) error {
 	return nil
 }
 
-// canAssignCast is the static assignment-coercibility gate for ALTER TYPE
-// without USING. PG's ATExecAlterColumnType coerces the old column datum with
-// COERCION_ASSIGNMENT (postgres/src/backend/commands/tablecmds.c:14491-14496);
-// find_coercion_pathway (postgres/src/backend/parser/parse_coerce.c:3152)
-// returns NONE for the pairs rejected here — int2/int4/int8 → bool (int4→bool
-// is castcontext 'e' explicit-only, pg_cast.dat:90-92; int8→bool has no
-// pg_cast row), and text → int2/int4/int8 — so PG raises 42804 at parse time
-// even on an empty table. The shared evalCast is NOT changed: explicit :: casts
-// keep their permissive arms. Classify by the type's canonical name (as
-// isSupportedBTreeKeyType does); array-ness is carried separately in
-// catalog.Type.IsArray. M0134-0002 C10.
-func canAssignCast(src, dst catalog.Type) bool {
-	if (isInt2Type(src.Name) || isInt4Type(src.Name) || isInt8Type(src.Name)) &&
-		isBoolType(dst.Name) {
-		return false
+// checkColumnCoercion is what ATPrepAlterColumnType says if a value of the type from,
+// that of the column or of the USING expression, has no assignment cast to the type to.
+func checkColumnCoercion(cat catalog.Catalog, column string, from, to catalog.Type, using bool) error {
+	c := parsefunc.NewCatalog(cat)
+	source, target := c.TypeOID(from), c.TypeOID(to)
+	if source == 0 || target == 0 || c.CanCoerceType([]uint32{source}, []uint32{target}, parsefunc.CoerceAssignment) {
+		return nil
 	}
-	if isTextType(src.Name) &&
-		(isInt2Type(dst.Name) || isInt4Type(dst.Name) || isInt8Type(dst.Name)) {
-		return false
+	name := c.FormatTypeBE(target)
+	if using {
+		return &ExecError{Code: "42804", Hint: "You might need to add an explicit cast.",
+			Message: fmt.Sprintf("result of USING clause for column \"%s\" cannot be cast automatically to type %s", column, name)}
 	}
-	return true
-}
-
-// noUsingCoercionError builds the WITHOUT-USING 42804 ATPrepAlterColumnType
-// raise (postgres/src/backend/commands/tablecmds.c:14507-14517): no errposition,
-// message `column "x" cannot be cast automatically to type y`, hint
-// `You might need to specify "USING x::y".`. Shared by the static
-// assignment-coercibility gate (C10) and the per-row evalCast failure path.
-func noUsingCoercionError(colName, targetType string) *ExecError {
-	return &ExecError{
-		Code:    "42804",
-		Pos:     0,
-		Message: fmt.Sprintf("column %q cannot be cast automatically to type %s", colName, targetType),
-		Hint:    fmt.Sprintf("You might need to specify \"USING %s::%s\".", colName, targetType),
+	return &ExecError{Code: "42804",
+		Message: fmt.Sprintf("column \"%s\" cannot be cast automatically to type %s", column, name),
+		Hint: fmt.Sprintf("You might need to specify \"USING %s::%s\".", pgQuoteIdent(column),
+			c.FormatTypeVisible(target, c.ColumnTypmod(target, to.Args))),
 	}
 }
 
@@ -25332,19 +25373,16 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	// The type is unchanged only when its typmod is too: numeric(6,3) →
 	// numeric(5,1) rewrites the rows, rounding them to the new scale
 	// (M0146-0087).
-	if oldCatalogType.Name == newCatalogType.Name && act.UsingExpr == nil &&
+	if oldCatalogType.Name == newCatalogType.Name && oldCatalogType.IsArray == newCatalogType.IsArray && act.UsingExpr == nil &&
+		tbl.Columns[colIdx].DeclaredTypeName == newDeclaredType &&
 		int64SlicesEqual(oldCatalogType.Args, newCatalogType.Args) {
 		return nil
 	}
 
-	// Static assignment-coercibility gate (M0134-0002 C10): PG coerces the old
-	// datum with COERCION_ASSIGNMENT (tablecmds.c:14491-14496) before any
-	// storage work, so the 42804 fires even on an empty table (where the
-	// per-row evalCast hook never runs). The WITH-USING path is excluded — its
-	// coercion error is raised per-row with the "result of USING clause"
-	// message.
-	if act.UsingExpr == nil && !canAssignCast(oldCatalogType, newCatalogType) {
-		return noUsingCoercionError(act.ColumnName, newCatalogType.Name)
+	if act.UsingExpr == nil {
+		if err := checkColumnCoercion(o.planCatalog(), act.ColumnName, oldCatalogType, newCatalogType, false); err != nil {
+			return err
+		}
 	}
 
 	change := &columnTypeChange{column: act.ColumnName, newType: newCatalogType, declared: newDeclaredType, using: act.UsingExpr, pos: act.Pos()}

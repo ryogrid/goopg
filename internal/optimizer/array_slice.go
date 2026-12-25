@@ -196,6 +196,9 @@ func subscriptExpr(x *parser.ArraySubscriptExpr, cat catalog.Catalog, resolve fu
 	// M0119-0006.
 	if et := exprType(sub); et.Name != "" {
 		sub.ReturnType = et.Name
+		if (et.Name == "char" || et.Name == "character") && len(et.Args) > 0 {
+			sub.ReturnType = "bpchar"
+		}
 	}
 	if container != nil && container.Subscript == 'a' && container.OID != typeOrZero(c, base) { // a domain
 		sub.ReturnType = c.GoopgTypeName(container.Elem)

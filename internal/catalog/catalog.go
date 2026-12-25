@@ -21032,7 +21032,7 @@ func (c *InMemory) indexesOnTableUntracked(table *Table, dbOid ...uint32) []*Ind
 	for _, idx := range idxs {
 		out = append(out, idx)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].QualifiedName() < out[j].QualifiedName() })
+	sort.Slice(out, func(i, j int) bool { return out[i].OID < out[j].OID }) // RelationGetIndexList
 	return out
 }
 
@@ -24021,13 +24021,13 @@ func (c *InMemory) attrDefRowsLockedForDBOid(dbOid uint32) []attrDefRow {
 			var seqOID uint32
 			switch {
 			case IsSerialTypeName(col.Type.Name):
-				// pg_dump runs with an empty search_path, and pg_get_expr passes
-				// adbin through, so the name is qualified here.
+				// pg_get_expr qualifies a stored name if search_path does not
+				// find it, as in pg_dump.
 				seq := owned[fmt.Sprintf("%d.%s", tbl.OID, col.Name)]
 				if seq == nil {
 					continue
 				}
-				adbin = "nextval(" + StringSQL(&parser.StringConst{Value: QualifiedNameSQL(cmp.Or(seq.Schema, "public"), seq.Name)}) + "::regclass)"
+				adbin = "nextval(" + StringSQL(&parser.StringConst{Value: QualifiedNameSQL(StoredName(seq.OID), seq.Name)}) + "::regclass)"
 				seqOID = seq.OID
 			case col.DefaultExpr != nil:
 				adbin = formatExprForAttrdef(col.DefaultExpr)

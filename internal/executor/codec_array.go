@@ -96,7 +96,7 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 			if isNull[i] {
 				continue
 			}
-			ce, err := applyArrayElemTypmod(t, e)
+			ce, err := applyArrayElemTypmod(ctx, t, e)
 			if err != nil {
 				return nil, err
 			}
@@ -180,14 +180,33 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 // (trailing spaces trimmed first) and char(n) pads; numeric(p,s) rounds and
 // checks the precision (apply_typmod); the types of time round theirs. The scalar arms are the same code the
 // column paths use. M0149-0001h1a46.
-func applyArrayElemTypmod(t catalog.Type, e string) (string, error) {
+func applyArrayElemTypmod(ctx *Context, t catalog.Type, e string) (string, error) {
+	t.IsArray = false
 	switch t.Name {
+	case "interval":
+		d, err := roundIntervalDatumToTypmod(NewStringDatum(e), intervalColumnTypmod(t))
+		if err != nil {
+			return "", err
+		}
+		return fieldText(ctx, t, d), nil
+	case "timestamp", "timestamp without time zone", "timestamptz", "timestamp with time zone":
+		d, err := evalCast(NewStringDatum(e), t.Name, 0, ctx)
+		if err != nil {
+			return "", err
+		}
+		return fieldText(ctx, t, roundTimestampDatumToPrecision(d, timeColumnPrecision(t))), nil
+	case "time", "time without time zone", "timetz", "time with time zone":
+		d, err := evalCast(NewStringDatum(e), t.Name, 0, ctx)
+		if err != nil {
+			return "", err
+		}
+		return fieldText(ctx, t, roundTimeDatumToPrecision(d, timeColumnPrecision(t))), nil
+	case "bit", "varbit", "bit varying":
+		return coerceTextLikeDatum(t, NewStringDatum(e))
 	case "varchar", "character varying":
 		return coerceTextLikeDatum(catalog.Type{Name: "varchar", Args: t.Args}, NewStringDatum(e))
 	case "bpchar", "char", "character":
 		return coerceTextLikeDatum(catalog.Type{Name: "bpchar", Args: t.Args}, NewStringDatum(e))
-	case "bit", "varbit", "bit varying":
-		return coerceTextLikeDatum(t, NewStringDatum(e))
 	case "numeric", "decimal":
 		prec, scale, ok := numericColumnTypmod(t)
 		if !ok {
@@ -228,7 +247,7 @@ func applyArrayElemTypmod(t catalog.Type, e string) (string, error) {
 // holds the rounded / padded elements, as it does in PG (the input function ran with the
 // typmod). It reports ok=false for a value it leaves to the codec, which applies the
 // same typmod again (applyArrayElemTypmod is idempotent). M0149-0001h1a46.
-func coerceArrayTextTypmod(t catalog.Type, text string) (string, bool, error) {
+func coerceArrayTextTypmod(ctx *Context, t catalog.Type, text string) (string, bool, error) {
 	if len(t.Args) == 0 {
 		return "", false, nil
 	}
@@ -240,7 +259,7 @@ func coerceArrayTextTypmod(t catalog.Type, text string) (string, bool, error) {
 	for i := range v.Elems {
 		if e := &v.Elems[i]; !e.Null {
 			var err error
-			if e.Text, err = applyArrayElemTypmod(t, e.Text); err != nil {
+			if e.Text, err = applyArrayElemTypmod(ctx, t, e.Text); err != nil {
 				return "", false, err
 			}
 		}

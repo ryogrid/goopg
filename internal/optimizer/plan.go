@@ -348,12 +348,11 @@ type InExpr struct {
 	List     []Expr
 	// Quantified marks the `op ANY|ALL (...)` spelling and SplicedArray its
 	// direct `ANY (ARRAY[...])` form, whose elements are in List
-	// (parser.InExpr, as SplicedCasts). Both fix how List is typed: an IN list takes the common
+	// (parser.InExpr). Both fix how List is typed: an IN list takes the common
 	// type of the operand and its items (transformAExprIn), ARRAY[...] that of
 	// its elements alone, and any other quantified operand is one array.
 	Quantified      bool
 	SplicedArray    bool
-	SplicedCasts    []string
 	IsNonCorrelated bool
 	// UnknownEqFalse is subplan->unknownEqFalse (subselect.c
 	// build_subplan): the ANY was produced from a two-valued EXISTS, so a
@@ -879,14 +878,20 @@ func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastE
 // The types of cat give the fields of a row constructor theirs.
 func NewCastExprFromParser(cat catalog.Catalog, x *parser.CastExpr, operand Expr) (Expr, error) {
 	typeName := x.Type.Name
-	return castRecord(cat, &CastExpr{
+	c := &CastExpr{
 		pos:        x.Pos(),
 		Operand:    operand,
 		TargetType: typeName,
 		SourceType: exprType(operand).Name,
 		Typmod:     encodeTypmod(typeName, x.Typmods),
 		Explicit:   !x.Assignment,
-	})
+	}
+	if cat != nil && c.Explicit && !HasUserCasts(cat) {
+		if err := builtinCastError(cat, c); err != nil {
+			return nil, err
+		}
+	}
+	return castRecord(cat, c)
 }
 
 // RowExpr is a resolved row constructor `(a, b, c)`. At evaluation time it
@@ -916,6 +921,9 @@ type RowExpr struct {
 	// column, and NULL is unknown (make_row_comparison_op). Any other row is
 	// one value, compared with record_eq, where NULLs are equal.
 	Constructor bool
+	// ImplicitCast marks a constructor that is cast to its type only as a field of
+	// another row; EXPLAIN does not show that cast.
+	ImplicitCast bool
 	// Aliases are the names of the elements of a whole-row reference to a table
 	// whose columns the query named.
 	Aliases []string
@@ -995,6 +1003,8 @@ type FuncCall struct {
 	Cost float64
 	// Recursive says that the call is in the inlined body of the same function.
 	Recursive bool
+	// Identity marks nextval for an identity column, a NextValueExpr.
+	Identity bool
 	// Cast is set for the call of a cast's function (funcformat).
 	Cast *CastForm
 }

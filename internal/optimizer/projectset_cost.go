@@ -192,23 +192,12 @@ func srfCallOps(args []Expr, procost float64) (startup, perTuple float64) {
 	return startup, perTuple
 }
 
-// targetExprOps is qualEvalOps for a target-list expression. An ARRAY[...]
-// constructor is an ArrayExpr (or a folded Const) to PG and a subscript a
-// SubscriptingRef, neither of which cost_qual_eval charges, while goopg
-// resolves them to array_construct and array_subscript calls; those calls are
-// taken back out.
+// targetExprOps is qualEvalOps for a target-list expression, which may be nil.
 func targetExprOps(e Expr) (startup, perTuple float64) {
 	if e == nil {
 		return 0, 0
 	}
-	startup, perTuple = qualEvalOps(e)
-	walkExprRefs(e, scopeSignal, exprVisitor{Visit: func(x Expr) bool {
-		if fc, ok := x.(*FuncCall); ok && (fc.Name == "array_construct" || fc.Name == "array_subscript" || fc.Name == HstoreFetchFunc || fc.Name == "row") {
-			perTuple--
-		}
-		return true
-	}})
-	return startup, perTuple
+	return qualEvalOps(e)
 }
 
 // projectSetSRFOps is the summed cost of the ProjectSet's SRF calls.

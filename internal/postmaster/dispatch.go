@@ -3862,6 +3862,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 		}
 	}
 	cur.tables = executor.FindCursorTables(ectx, op)
+	cur.uses = ectx.TakeLockedTables()
 	mctx := mmgr.Acquire(sessMctx, mmgr.KindStmt)
 	portal := &cursorPortal{op: op, ectx: newCursorContext(ectx, mctx), mctx: mctx}
 	// The portal outlives the DECLARE message, whose query context is
@@ -3918,7 +3919,7 @@ func executorNoticeFrames(ctx *executor.Context) [][]libpq.ErrorField {
 		out = append(out, []libpq.ErrorField{
 			{Code: libpq.FieldSeverity, Value: "WARNING"},
 			{Code: libpq.FieldSeverityNonLocal, Value: "WARNING"},
-			{Code: libpq.FieldSQLState, Value: "55000"},
+			{Code: libpq.FieldSQLState, Value: "01000"},
 			{Code: libpq.FieldMessage, Value: msg},
 		})
 	}

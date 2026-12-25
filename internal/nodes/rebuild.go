@@ -692,6 +692,12 @@ func rebuildConst(c *Const) (parser.Expr, error) {
 		// point); an IntegerConst would resolve via resolveIntLiteral to an int4 Const
 		// and break it. A negative value lives inside the literal, not a unary minus.
 		return &parser.StringConst{Value: strconv.FormatInt(int64FromByvalWord(c.Datum), 10)}, nil
+	case OidRegclass:
+		// The OID, which regclassin reads too; the caller has the names.
+		return &parser.CastExpr{
+			Operand: &parser.StringConst{Value: strconv.FormatUint(uint64(uint32(int64FromByvalWord(c.Datum))), 10)},
+			Type:    parser.ObjectName{Name: "regclass"},
+		}, nil
 	case OidBool:
 		// The by-value word is 0 (false) or 1 (true); see datum.go:NewBoolConst.
 		return &parser.BooleanConst{Value: int64FromByvalWord(c.Datum) != 0}, nil

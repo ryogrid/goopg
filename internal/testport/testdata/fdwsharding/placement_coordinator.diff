@@ -45,12 +45,6 @@
 +                                        ^
 +QUERY:  INSERT INTO h_multirange SELECT int4multirange(int4range(g, g+1), int4range(g+3, null)), g FROM generate_series(1, 12) g
 +CONTEXT:  PL/pgSQL function hashed(text,text,text) line 7 at EXECUTE
-#### 154 output
-# EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO c (k, v) VALUES (1, 'a'), (11, 'b'), (2, 'c');
- Insert on public.c
-   ->  Values Scan on "*VALUES*"
--        Output: "*VALUES*".column1, "*VALUES*".column2, NULL::integer, nextval('c_id_seq')
-+        Output: "*VALUES*".column1, "*VALUES*".column2, NULL::integer, nextval('c_id_seq'::regclass)
 #### 197 route
 # UPDATE t SET k = 1 WHERE v = 'd';
  NOTICE:  s BEFORE UPDATE on t

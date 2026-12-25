@@ -1008,6 +1008,10 @@ func pulledDerivedWholeRow(r *pulledDerivedRel, pos, level int) Expr {
 	row := &RowExpr{pos: pos, Elems: elems, Types: types, NotNullElem: -1, FieldNames: r.names, Pulled: true}
 	if r.view != nil {
 		row.RowTypeOID, row.RowTypeName = r.view.RowTypeOID, r.view.Name
+		row.FieldNames = nil // aliases do not rename the fields of a type
+		for _, c := range r.view.Columns {
+			row.FieldNames = append(row.FieldNames, c.Name)
+		}
 	}
 	return row
 }

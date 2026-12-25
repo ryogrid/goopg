@@ -1124,6 +1124,15 @@ func (c *Catalog) IsDomain(oid uint32) (base uint32, ok bool) {
 	return c.GetBaseType(oid), c.TypType(oid) == 'd'
 }
 
+// IsEnumOrRow says that t is an enum or a composite type made by CREATE TYPE or a table.
+func (c *Catalog) IsEnumOrRow(t catalog.Type) bool {
+	if t.IsArray || t.Name == "" {
+		return false
+	}
+	k := c.TypType(c.TypeOID(t))
+	return k == 'e' || k == 'c'
+}
+
 // ColumnTypmod is atttypmod for a goopg type's arguments.
 func (c *Catalog) ColumnTypmod(oid uint32, args []int64) int32 {
 	if len(args) == 0 {

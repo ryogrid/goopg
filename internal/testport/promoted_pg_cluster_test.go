@@ -23,6 +23,11 @@ func TestPort_PromotedPGCluster(t *testing.T) {
 		CREATE PUBLICATION old_pub;
 		CREATE FOREIGN DATA WRAPPER old_fdw;
 		CREATE SERVER old_srv FOREIGN DATA WRAPPER old_fdw;
+		CREATE TABLE ser (id serial, id2 bigserial, v text);
+		INSERT INTO ser (v) VALUES ('a');
+		CREATE SCHEMA "S"; CREATE SEQUENCE "S"."Q" START 50;
+		CREATE TABLE ser2 (n int DEFAULT nextval('"S"."Q"') + 1, r regclass DEFAULT 'ser', v text);
+		INSERT INTO ser2 (v) VALUES ('a');
 		CREATE SEQUENCE sq;
 		SELECT nextval('sq'), nextval('sq');
 		ALTER SEQUENCE sq INCREMENT 5`)
@@ -61,6 +66,17 @@ func TestPort_PromotedPGCluster(t *testing.T) {
 	nextval("7")
 	node.Restart()
 	nextval("12")
+	const insert = "INSERT INTO ser (v) VALUES ('b') RETURNING id > 1, id2 > 1; INSERT INTO ser2 (v) VALUES ('b') RETURNING n > 51, r"
+	if got, want := node.SafePSQL("postgres", insert), "t|t\nt|ser"; got != want {
+		t.Errorf("defaults: %q, want %q", got, want)
+	}
+	const rename = `ALTER SEQUENCE ser_id_seq RENAME TO "R"; ` + insert + `;
+		SELECT string_agg(pg_get_expr(adbin, adrelid), ' ' ORDER BY oid) FROM pg_attrdef`
+	const renamed = "t|t\nt|ser\n" +
+		`nextval('"R"'::regclass) nextval('ser_id2_seq'::regclass) int4((nextval('"S"."Q"'::regclass) + 1)) 'ser'::regclass`
+	if got := node.SafePSQL("postgres", rename); got != renamed {
+		t.Errorf("renamed: %q, want %q", got, renamed)
+	}
 	if got := node.SafePSQL("postgres", names); got != want {
 		t.Errorf("restarted: %q, want %q", got, want)
 	}
