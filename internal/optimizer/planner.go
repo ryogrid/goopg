@@ -4966,6 +4966,10 @@ type rtableScope struct {
 	// chainNames is the number of those names.
 	chain      map[string]*chainLeaf
 	chainNames int
+	// holders has the relations that each PlaceHolder is computed from, and marks says
+	// that the scan planned now has to return tableoid (chainLeaf.marks).
+	holders [][]string
+	marks   bool
 }
 
 // allocMember is Alloc for a member of the Append that stands for parent.
@@ -8021,7 +8025,7 @@ func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
 		for i, w := range x.Whens {
 			whens[i] = CaseWhen{When: replaceExprNode(w.When, target, repl), Then: replaceExprNode(w.Then, target, repl)}
 		}
-		return &CaseExpr{pos: x.Pos(), Operand: replaceExprNode(x.Operand, target, repl), Whens: whens, Else: replaceExprNode(x.Else, target, repl)}
+		return &CaseExpr{pos: x.Pos(), Operand: replaceExprNode(x.Operand, target, repl), Whens: whens, Else: replaceExprNode(x.Else, target, repl), PlaceHolder: x.PlaceHolder}
 	}
 	return e
 }
@@ -10092,6 +10096,8 @@ type aggregateSurface struct {
 	groupByExprQual map[string]int
 	// groupByBound has the slot of each boundGroupKey.
 	groupByBound   map[string]int
+	// groupByPruned has those of the GROUP BY items that group nothing.
+	groupByPruned map[string]bool
 	aggregateByKey map[string]aggregateBinding
 	// aggregateAmbiguous marks aggregateCallKey values claimed by more than
 	// one distinct aggregate call. The key builds its argument part on
@@ -11087,7 +11093,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	groupByInputCol := map[int]int{}
 	groupByAmbiguous := map[string]bool{}
 	groupByExprQual := map[string]int{}
-	groupByBound := map[string]int{}
+	groupByBound, groupByPruned := map[string]int{}, map[string]bool{}
 	outputSchema := make(Schema, 0, len(s.GroupBy)+len(s.Targets))
 
 	var items []GroupItem
@@ -11295,6 +11301,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 						groupByBound[key] = oldToNew[old]
 					} else {
 						delete(groupByBound, key)
+						groupByPruned[key] = true
 					}
 				}
 				for inputIdx, old := range groupByInputCol {
@@ -11577,6 +11584,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		groupByAmbiguous:       groupByAmbiguous,
 		groupByExprQual:        groupByExprQual,
 		groupByBound:           groupByBound,
+		groupByPruned:          groupByPruned,
 		aggregateByKey:         aggByKey,
 		aggregateAmbiguous:     aggAmbiguous,
 		aggregateByKeyQual:     aggByKeyQual,
@@ -12043,6 +12051,10 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			}
 			return out, nil
 		}
+		if name, ok := pulledOutputName(x, agg.input); ok && !isCol && !agg.groupByPruned[boundGroupKey(x, agg.input)] {
+			return nil, &PlanError{Pos: x.Pos(), Code: "42803",
+				Message: fmt.Sprintf("column %q must appear in the GROUP BY clause or be used in an aggregate function", name)}
+		}
 		if !isCol && !readsOwnRow(resolved) {
 			return resolved, nil // a merged column or a row of an outer query
 		}
@@ -12054,7 +12066,10 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			if idx = agg.dependentSlot(col); idx >= 0 {
 				return &ColumnRef{pos: x.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
 			}
-			colName := agg.columnName(col)
+			colName, ok := pulledOutputName(x, agg.input)
+			if !ok {
+				colName = agg.columnName(col)
+			}
 			return nil, &PlanError{
 				Pos:     x.Pos(),
 				Code:    "42803",
@@ -12472,7 +12487,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		e := &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}
 		return e, checkExtract(e, win.input.cat)
 	case *parser.CaseExpr:
-		out := &CaseExpr{pos: x.Pos()}
+		out := &CaseExpr{pos: x.Pos(), PlaceHolder: x.PlaceHolder}
 		if x.Operand != nil {
 			op, err := resolveExprAfterWindow(x.Operand, win)
 			if err != nil {
@@ -19431,6 +19446,9 @@ func exprType(e Expr) catalog.Type {
 		// take the first branch's type as the representative.
 		if len(x.Whens) > 0 {
 			t := exprType(x.Whens[0].Then)
+			if x.PlaceHolder {
+				return t
+			}
 			if t.Name != "unknown" && t.Name != "" {
 				results := make([]Expr, 0, len(x.Whens)+1)
 				for _, w := range x.Whens {
@@ -21284,7 +21302,7 @@ func (ctx *resolveContext) isByteaColumn(c *parser.ColumnRef) bool {
 // CaseExpr, recursively resolving each Operand / When / Then /
 // Else expression in `ctx`.
 func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
-	out := &CaseExpr{pos: x.Pos()}
+	out := &CaseExpr{pos: x.Pos(), PlaceHolder: x.PlaceHolder}
 	if x.Operand != nil {
 		operand, err := resolveExpr(x.Operand, ctx)
 		if err != nil {
@@ -21332,7 +21350,7 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 // GROUP BY key expressions inside the CASE are remapped to aggregate output
 // ColumnRefs, not re-evaluated against the input schema. M0097-0035.
 func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (Expr, error) {
-	out := &CaseExpr{pos: x.Pos()}
+	out := &CaseExpr{pos: x.Pos(), PlaceHolder: x.PlaceHolder}
 	if x.Operand != nil {
 		operand, err := resolveExprAfterAggregate(x.Operand, agg)
 		if err != nil {
@@ -22674,6 +22692,8 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 			Operand: remapColumnRefsToSchema(x.Operand, oldSchema, newIndex),
 			Whens:   whens,
 			Else:    remapColumnRefsToSchema(x.Else, oldSchema, newIndex),
+
+			PlaceHolder: x.PlaceHolder,
 		}
 	case *ExtractExpr:
 		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: remapColumnRefsToSchema(x.Source, oldSchema, newIndex)}
@@ -22945,6 +22965,8 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 			Operand: shiftColumnRefsBy(x.Operand, delta),
 			Whens:   whens,
 			Else:    shiftColumnRefsBy(x.Else, delta),
+
+			PlaceHolder: x.PlaceHolder,
 		}
 	case *ExtractExpr:
 		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: shiftColumnRefsBy(x.Source, delta)}

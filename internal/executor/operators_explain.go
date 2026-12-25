@@ -2149,7 +2149,7 @@ func aggGroupKeyText(p *optimizer.Aggregate, gi int, reg *subPlanReg, qualify bo
 	}
 	s := collatedText(keyExpr, reg, qualify)
 	if keyChildPassesThrough(p.Child) {
-		if _, isVar := keyExpr.(*optimizer.ColumnRef); !isVar {
+		if !printsAsVar(keyExpr) {
 			s = forceParen(s)
 		}
 	}
@@ -2644,7 +2644,7 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 		// Placed BEFORE the DESC/NULLS suffix: PG prints
 		// `Sort Key: ((g % 10000)) DESC`, keeping the decoration
 		// outside the added pair.
-		if _, isVar := keyExpr.(*optimizer.ColumnRef); !isVar {
+		if !printsAsVar(keyExpr) {
 			s = forceParen(s)
 		}
 		bare = append(bare, s)
@@ -2913,6 +2913,9 @@ func windowKeyText(key optimizer.Expr, w *optimizer.WindowAgg, reg *subPlanReg, 
 	})
 	if !ok || failed {
 		return "", false
+	}
+	if isPlaceHolder(disp) {
+		return formatExprQual(disp, reg, qualify), true
 	}
 	return forceParen(formatExprQual(disp, reg, qualify)), true
 }
@@ -3532,7 +3535,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 					}
 				}
 				s := formatKeyExprQual(keyExpr, reg, qualify)
-				if _, isVar := keyExpr.(*optimizer.ColumnRef); !isVar {
+				if !printsAsVar(keyExpr) {
 					s = forceParen(s)
 				}
 				return s
@@ -4819,6 +4822,19 @@ func wrapParen(s string) string {
 // `((g % 10000))`.
 func forceParen(s string) string {
 	return "(" + s + ")"
+}
+
+// isPlaceHolder reports whether e is one; its text comes with parentheses.
+func isPlaceHolder(e optimizer.Expr) bool {
+	c, ok := e.(*optimizer.CaseExpr)
+	return ok && c.PlaceHolder
+}
+
+// printsAsVar reports whether PostgreSQL has a Var for e above the node that computes
+// it.
+func printsAsVar(e optimizer.Expr) bool {
+	_, isVar := e.(*optimizer.ColumnRef)
+	return isVar || isPlaceHolder(e)
 }
 
 // explainEnv is what the rendering needs to know of the statement's session.
@@ -6424,6 +6440,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return text
 	case *optimizer.CaseExpr:
+		if x.PlaceHolder {
+			return wrapParen(formatExprQual(x.Whens[0].Then, reg, qualify))
+		}
 		// T_CaseExpr. Simple form keeps the operand after CASE.
 		var b strings.Builder
 		b.WriteString("CASE")

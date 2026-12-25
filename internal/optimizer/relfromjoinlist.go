@@ -115,6 +115,9 @@ type joinlistProblem struct {
 	// clause's own join selectivity is divided (M0146-0005 slice 4).
 	orClauseSelDivisor map[Expr]float64
 
+	// holderCols has a column of each relation that a PlaceHolder is computed from.
+	holderCols [][]int
+
 	// semiRHSOperand maps each equality the seam derived through a SEMI
 	// join's qual (M0146-0127, semiRHSImpliedEqualities) to its RHS-side
 	// operand; the clause applies only where that operand's relation is a
@@ -702,6 +705,11 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// M0146-0027: the same item-coordinate windows, published for
 	// `usefulPathkeysForRelation`'s relidsOfExpr attribution.
 	s.itemSpans = itemSpans
+	for _, cols := range prob.holderCols {
+		if at := relsAt(cols, itemSpans); at != 0 {
+			s.holders = append(s.holders, at)
+		}
+	}
 	// `addParameterizedIndexPaths` reads `s.clauses`, and `joinSearch` sets it
 	// — so the list is published here, before the producers that consume it,
 	// and handed to `joinSearch` as well rather than left implicit.

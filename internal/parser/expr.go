@@ -496,6 +496,9 @@ type CaseExpr struct {
 	Operand Expr // nil for the searched form
 	Whens   []CaseWhen
 	Else    Expr // nil if ELSE omitted
+	// PlaceHolder marks what the planner writes for an output of a subquery that an
+	// outer join can replace by NULL.
+	PlaceHolder bool `dump:"omitempty"`
 }
 
 func (e *CaseExpr) Pos() int { return e.pos }

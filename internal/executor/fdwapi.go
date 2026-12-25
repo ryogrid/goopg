@@ -416,6 +416,9 @@ func (o *foreignScanOp) next() (TupleSlot, error) {
 	if o.plan.CtidColumn || o.member != nil {
 		row = append(row[:o.ncols:o.ncols], NewStringDatum(fmt.Sprintf("(%d,%d)", tid.Block, tid.Offset)))
 	}
+	for _, k := range o.plan.Known {
+		row[k.Column] = Datum{Kind: KindInt, Int: int64(k.OID)}
+	}
 	if o.plan.TableoidColumn {
 		row = append(row[:len(row):len(row)], Datum{Kind: KindInt, Int: int64(o.plan.Table.OID)})
 	}
