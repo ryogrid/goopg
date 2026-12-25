@@ -55,6 +55,8 @@ func hotChainContinues(prev, next storage.HeapTupleHeader) bool {
 // ItemIDRedirect line pointers (created by opportunistic pruning when a chain
 // root is freed) are followed transparently — the redirect leads to the live
 // chain tip, skipping the freed slots.
+// Only the start of a chain can be one: further on it is the root of another
+// row, which got the slot after the update that made the link was rolled back.
 func followHOTChain(page storage.Page, startSlot uint16, snap transam.Snapshot, xid storage.TransactionID, mxs *multixact.Store, curcid storage.CommandId, combo *transam.ComboCIDStore, subx transam.SubxactResolver) (storage.HeapTuple, uint16, bool) {
 	// A chain visits distinct slots of ONE page, so MaxHeapTuplesPerPage is
 	// both the tightest correct cycle guard and the only bound PG's
@@ -72,7 +74,7 @@ func followHOTChain(page storage.Page, startSlot uint16, snap transam.Snapshot, 
 		if err != nil {
 			return storage.HeapTuple{}, 0, false
 		}
-		if item.Flags == storage.ItemIDRedirect {
+		if item.Flags == storage.ItemIDRedirect && i == 0 {
 			// Pruning converted this slot to a redirect. Follow it.
 			next := item.Offset // Offset holds the redirect target slot
 			if next == cur {
@@ -123,7 +125,7 @@ func followHOTChainNoCopy(page storage.Page, startSlot uint16, snap transam.Snap
 		if err != nil {
 			return storage.HeapTuple{}, 0, false
 		}
-		if item.Flags == storage.ItemIDRedirect {
+		if item.Flags == storage.ItemIDRedirect && i == 0 {
 			next := item.Offset
 			if next == cur {
 				return storage.HeapTuple{}, 0, false
@@ -159,8 +161,8 @@ func followHOTChainNoCopy(page storage.Page, startSlot uint16, snap transam.Snap
 }
 
 // eachHeapChainMember iterates the same-page update chain rooted at
-// startSlot on an already content-RLocked page: ItemIDRedirect stubs are
-// followed transparently and every ItemIDNormal member is yielded to fn in
+// startSlot on an already content-RLocked page: an ItemIDRedirect at
+// startSlot is followed and every ItemIDNormal member is yielded to fn in
 // chain order. A false return from fn ends the walk; a true return
 // continues to the member's HOT successor (IsHotUpdated → CTID.Offset) when
 // one exists, and ends it otherwise. A missing slot, a non-normal
@@ -180,7 +182,7 @@ func eachHeapChainMember(page storage.Page, startSlot uint16, fn func(t storage.
 		if err != nil {
 			return
 		}
-		if item.Flags == storage.ItemIDRedirect {
+		if item.Flags == storage.ItemIDRedirect && i == 0 {
 			next := item.Offset
 			if next == cur {
 				return
@@ -235,7 +237,7 @@ func heapChainDeadToAll(page storage.Page, startSlot uint16, oldestXmin storage.
 		if err != nil {
 			return false
 		}
-		if item.Flags == storage.ItemIDRedirect {
+		if item.Flags == storage.ItemIDRedirect && i == 0 {
 			next := item.Offset
 			if next == cur {
 				return false
