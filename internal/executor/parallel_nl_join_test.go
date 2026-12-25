@@ -216,8 +216,11 @@ func TestParallelNLInnerTakesNoClaim(t *testing.T) {
 }
 
 // TestParallelNLWalkerRefusals pins the refusal matrix on all three walks:
-// jointype, lateral, nil plan, inner bitmap, and the literal-left rule (a
-// claimable right side alone attaches nothing).
+// jointype, lateral, nil plan, and the literal-left rule (a claimable right
+// side alone attaches nothing).
+//
+// A bitmap scan on the inner side left this matrix (P17-98): the planner takes
+// such a join, and the refusal had each participant read the whole outer side.
 //
 // SEMI left this matrix on 2026-09-21 (it was never a correctness refusal —
 // the planner had admitted it at M0137-0019b and this side was left behind,
@@ -241,9 +244,6 @@ func TestParallelNLWalkerRefusals(t *testing.T) {
 		"full":    mkPlan(optimizer.JoinTypeFull, false, &optimizer.SeqScan{}),
 
 		"lateral": mkPlan(optimizer.JoinTypeInner, true, &optimizer.SeqScan{}),
-		// Bitmap anywhere in the inner: prebuildBitmap shares nothing, so
-		// the outer would go unpartitioned (N+1 copies, silently).
-		"inner-bitmap": mkPlan(optimizer.JoinTypeInner, false, &optimizer.BitmapHeapScan{}),
 	}
 	for name, plan := range refusals {
 		op := &joinOp{plan: plan, left: &seqScanOp{}, right: &seqScanOp{}}
@@ -256,6 +256,11 @@ func TestParallelNLWalkerRefusals(t *testing.T) {
 		if attachParallelIndexScan(op, newParallelIndexScanState()) {
 			t.Errorf("%s: index walk must refuse", name)
 		}
+	}
+	inner := &bitmapHeapScanOp{}
+	outer := &seqScanOp{}
+	if !attachParallelScan(&joinOp{plan: mkPlan(optimizer.JoinTypeInner, false, &optimizer.BitmapHeapScan{}), left: outer, right: inner}, newParallelScanState(0)) || outer.pscan == nil || inner.pbm != nil {
+		t.Error("inner bitmap: the outer scan is divided, the inner one is not")
 	}
 	// Nil plan and nil state fail closed on every walk.
 	nilOp := &joinOp{left: &seqScanOp{}, right: &seqScanOp{}}
