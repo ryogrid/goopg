@@ -1270,6 +1270,7 @@ type PGIndexRow struct {
 	IndIsReplIdent      bool     // indisreplident (M0149-0080h)
 	IndIsClustered      bool     // indisclustered (M0149-0122)
 	IndIsValid          bool     // indisvalid (M0148-0001c3a8a)
+	IndCheckXmin        bool     // indcheckxmin
 	IndIsReady          bool     // indisready (M0148-0001c3a8a)
 	IndCollation        []uint32 // per-key-column indcollation OIDs (M0122-0006 follow-up 3)
 	IndClass            []uint32 // per-key-column indclass (opclass) OIDs (M0122-0006 follow-up 3)
@@ -1295,6 +1296,7 @@ const (
 	pgIndexOffIndIsPrimary        = 14
 	pgIndexOffIndIsClustered      = 17
 	pgIndexOffIndIsValid          = 18
+	pgIndexOffIndCheckXmin        = 19
 	pgIndexOffIndIsReady          = 20
 	pgIndexOffIndIsReplIdent      = 22
 	// indkey int2vector starts at offset 24 after the 1-byte alignment pad.
@@ -1319,6 +1321,7 @@ func DecodePGIndexPhysicalRow(data, bitmap []byte) (PGIndexRow, error) {
 	r.IndIsReplIdent = data[pgIndexOffIndIsReplIdent] != 0
 	r.IndIsClustered = data[pgIndexOffIndIsClustered] != 0
 	r.IndIsValid = data[pgIndexOffIndIsValid] != 0
+	r.IndCheckXmin = data[pgIndexOffIndCheckXmin] != 0
 	r.IndIsReady = data[pgIndexOffIndIsReady] != 0
 
 	// Decode indkey int2vector (ArrayType varlena) at fixed offset 24.

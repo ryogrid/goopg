@@ -464,7 +464,7 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 		wrapAppendRelMembers(node)
 		// M0146-0005df: renumber RTIDs into PG's flattened range-table order
 		// while the SubqueryScan wrappers still mark the levels PG keeps.
-		renumberRTIDsFlatRtableOrder(node, scope.pulledViews())
+		renumberRTIDsFlatRtableOrder(node, scope.pulledViews(), scope.rtableOrder())
 		// M0146-0005dr: SS_charge_for_initplans — each query level's top node
 		// carries its initPlans' cost. Before the strip, while the Subquery Scan
 		// wrappers still mark the levels PG keeps; EXPLAIN's own inner
@@ -823,6 +823,8 @@ type resolveContext struct {
 	foreignRels []fromRel
 	// foreignBodies are the entries of the subqueries of FROM that the query keeps.
 	foreignBodies []foreignRTBody
+	// rtable is what numberRelations made of the statement.
+	rtable *foreignRTable
 
 	pulledQuals   []Expr
 	// pulledQualCtx maps each top-level conjunct of a pulled body's WHERE
@@ -1497,6 +1499,7 @@ func setOpCommonTypeName(l, r string) (string, bool) {
 func setOpUnifyBranches(cat catalog.Catalog, what string, pos int, left, right Node) (Node, Node, error) {
 	ls, rs := left.Output(), right.Output()
 	n := min(len(ls), len(rs))
+	deduceSetOpParams(cat, left, right, n)
 	common := make([]string, n)
 	anyLeft, anyRight := false, false
 	for i := 0; i < n; i++ {
@@ -2712,7 +2715,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// it with a heuristic index scan that never competed on cost.
 		if isSimpleSingle && whereQual != nil && len(ctx.pulledDerived) == 0 && planIsBareSeqScanTree(node) {
 			onlyFrom := len(s.From) == 1 && s.From[0].Only
-			if whereForIndex := injectLikeRangePredicates(whereQual); whereForIndex != whereQual {
+			if whereForIndex := injectLikeRangePredicates(whereQual, ctx.isByteaColumn); whereForIndex != whereQual {
 				if idxNode, ok, err := planIndexScanFromWhere(whereForIndex, ctx, cat, !onlyFrom); err != nil {
 					return nil, err
 				} else if ok {
@@ -4892,6 +4895,8 @@ type rtableScope struct {
 	insertSelect *parser.SelectStmt
 	// rel has the place of each numbered relation, by RTID (numberRelations).
 	rel map[int32]relPlace
+	// order has the relations of the queries that were numbered, by RTID.
+	order map[int32]rtPlace
 	// rowType has the name of the partitioned table for those of its partitions.
 	rowType map[int32]string
 }
@@ -5028,6 +5033,14 @@ func (s *rtableScope) pulledViews() map[Node]bool {
 		return nil
 	}
 	return s.pulledViewRoots
+}
+
+// rtableOrder is order, nil-safe.
+func (s *rtableScope) rtableOrder() map[int32]rtPlace {
+	if s == nil {
+		return nil
+	}
+	return s.order
 }
 
 // rtableScopeFrom returns the statement scope reachable from ctx by
@@ -12369,10 +12382,6 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			}
 			out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
 		}
-		if err := coerceCaseLiterals(win.input.cat, out); err != nil {
-			return nil, err
-		}
-		coerceCaseOperands(out)
 		if x.Else != nil {
 			els, err := resolveExprAfterWindow(x.Else, win)
 			if err != nil {
@@ -12380,6 +12389,10 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			}
 			out.Else = els
 		}
+		if err := coerceCaseLiterals(win.input.cat, out); err != nil {
+			return nil, err
+		}
+		coerceCaseOperands(out)
 		return out, coerceCaseResults(win.input.cat, out)
 	case *parser.FuncCall:
 		if x.Over != nil {
@@ -21105,6 +21118,12 @@ func buildAnalyzerOuterScope(ctx *resolveContext) *analyzer.OuterScope {
 // (planstate.go), read through planParentOf(cat). It was the package-level
 // planParent, which concurrent sessions swapped under each other (P0-E8).
 
+// isByteaColumn says that a column of the query has the type bytea.
+func (ctx *resolveContext) isByteaColumn(c *parser.ColumnRef) bool {
+	e, err := resolveExpr(c, ctx)
+	return err == nil && strings.EqualFold(exprType(e).Name, "bytea")
+}
+
 // resolveCaseExpr translates a parser CaseExpr into a planner
 // CaseExpr, recursively resolving each Operand / When / Then /
 // Else expression in `ctx`.
@@ -21136,10 +21155,6 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 		}
 		out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
 	}
-	if err := coerceCaseLiterals(ctx.cat, out); err != nil {
-		return nil, err
-	}
-	coerceCaseOperands(out)
 	if x.Else != nil {
 		els, err := resolveExpr(x.Else, ctx)
 		if err != nil {
@@ -21147,6 +21162,10 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 		}
 		out.Else = els
 	}
+	if err := coerceCaseLiterals(ctx.cat, out); err != nil {
+		return nil, err
+	}
+	coerceCaseOperands(out)
 	return out, coerceCaseResults(ctx.cat, out)
 }
 
@@ -21181,10 +21200,6 @@ func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (E
 		}
 		out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
 	}
-	if err := coerceCaseLiterals(agg.cat, out); err != nil {
-		return nil, err
-	}
-	coerceCaseOperands(out)
 	if x.Else != nil {
 		els, err := resolveExprAfterAggregate(x.Else, agg)
 		if err != nil {
@@ -21192,6 +21207,10 @@ func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (E
 		}
 		out.Else = els
 	}
+	if err := coerceCaseLiterals(agg.cat, out); err != nil {
+		return nil, err
+	}
+	coerceCaseOperands(out)
 	return out, coerceCaseResults(agg.cat, out)
 }
 

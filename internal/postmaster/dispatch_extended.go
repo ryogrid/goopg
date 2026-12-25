@@ -10,6 +10,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/utils/errcodes"
@@ -195,6 +196,14 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	if stmt != nil && !cursor && !choose {
 		var perr error
 		planCat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
+		if spc, ok := planCat.(*catalog.SearchPathCatalog); ok && s.cfg.TxnMgr != nil {
+			spc.TransactionXmin = func() storage.TransactionID {
+				if own.open {
+					return s.cfg.TxnMgr.TransactionXmin(own.tx)
+				}
+				return s.cfg.TxnMgr.TransactionXmin(connTx.Tx())
+			}
+		}
 		node, perr = optimizer.PlanWithSettings(stmt, planCat, sessionPlannerSettings(sess).WithContext(stmtCtx))
 		if errors.Is(perr, optimizer.ErrFdwSessionRequired) || perr == nil && optimizer.PlanIsPrivate(node) {
 			node, foreignPlanCat = nil, planCat
@@ -495,7 +504,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 
 	if cursor {
 		// PerformCursorOpen plans with the values.
-		ectx.PlanCatalog = executor.WithParamValues(ectx, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared))
+		ectx.PlanCatalog = executor.WithParamValues(ectx, withParamTypes(withTransactionXmin(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), ectx), declared))
 		res, err := s.extendedCursorStmt(stmtCtx, ectx, connTx, stmt, query)
 		if err != nil {
 			return nil, newExtendedQueryError(err)
@@ -568,7 +577,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			}
 			stmt = stmts[0]
 		}
-		cat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
+		cat := withParamTypes(withTransactionXmin(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), ectx), declared)
 		if custom {
 			cat = executor.WithParamValues(ectx, cat)
 		}

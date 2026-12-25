@@ -85,9 +85,6 @@ var fdwScanDiffers = differs(map[string][]string{
 })
 
 var fdwQualsDiffer = differs(map[string][]string{
-	"goopg does not accept the expression, on local tables either": {
-		`\where trim(t) = 'foo'`,
-	},
 	"the literal of a reg* type is read when the statement runs, not when it is planned": {
 		`\where f_regoper_ext('!~~*', c1)`,
 	},

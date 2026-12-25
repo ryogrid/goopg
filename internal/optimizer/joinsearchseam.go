@@ -1358,6 +1358,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// semiAntiJoinInfoList here appended a SECOND, undeduped copy of
 		// each entry on top; deleted as a confirmed duplicate-list bug.
 		joinInfoList: ctx.joinInfoList,
+		leafRanks:    leafRanks(searchJl.nrels(), ctx.joinInfoList, ctx.jtPullup),
 	})
 	if err != nil || searched == nil {
 		return node, pred, false

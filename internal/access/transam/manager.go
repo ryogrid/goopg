@@ -927,6 +927,18 @@ func (m *Manager) runAtEnd(h TxnHandle, kind XactMarker) {
 	}
 }
 
+// TransactionXmin is TransactionXmin of the transaction in tx: the oldest xid that
+// one of its snapshots has as running. Before the first snapshot it is OldestXmin.
+func (m *Manager) TransactionXmin(tx Transaction) storage.TransactionID {
+	procNum := int(tx.Handle) - 1
+	if procNum >= 0 && procNum < len(m.procArray.slots) {
+		if s := &m.procArray.slots[procNum]; s.inTxn.Load() != 0 && s.xmin.Load() != ^uint64(0) {
+			return m.OldestXminForProc(int32(procNum))
+		}
+	}
+	return m.OldestXmin()
+}
+
 func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) error {
 	procNum := int32(tx.Handle) - 1
 	if procNum < 0 || int(procNum) >= len(m.procArray.slots) {

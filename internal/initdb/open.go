@@ -1476,6 +1476,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// as committed and broke sum(pgbench_accounts.abalance) ==
 	// sum(pgbench_history.delta).
 	txnMgr.SetCLog(clog)
+	cat.SetOldestXmin(txnMgr.OldestXmin)
 	// fsync=off (test harnesses only): skip the CLOG store's per-segment
 	// fsyncs; write-through and ordering (including the FlushWAL barrier
 	// above) are unchanged. See ci/design/test-gate-speedups/02.
@@ -5087,6 +5088,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		exprsText        string
 		isValid          bool
 		isReady          bool
+		checkXmin        storage.TransactionID
 	}
 	byIndexRelid := make(map[uint32]recoveredIndex, len(indexRows))
 
@@ -5130,6 +5132,11 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 					exprsText:        row.IndExprs,
 					isValid:          row.IndIsValid,
 					isReady:          row.IndIsReady,
+				}
+				if row.IndCheckXmin {
+					r := byIndexRelid[row.IndexRelid]
+					r.checkXmin = ht.Header.Xmin
+					byIndexRelid[row.IndexRelid] = r
 				}
 			}
 		}
@@ -5383,6 +5390,12 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 			}
 		}
 		if idx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok {
+			if xid := pgIdx.checkXmin; xid != storage.InvalidTransactionID {
+				idx.CheckXmin = xid
+				if xid >= storage.FirstNormalTransactionID {
+					cat.HoldIndexUntil(xid)
+				}
+			}
 			executor.SetStoredIndexExprs(idx, tbl, pgIdx.exprsText, pgIdx.predText)
 		}
 		if colExprs != nil {

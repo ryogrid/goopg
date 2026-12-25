@@ -1710,6 +1710,11 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				(isJSONB(rightTyp) && isUnknownType(leftTyp)) {
 				return catalog.Type{Name: "jsonb"}, nil
 			}
+			// An unknown literal beside bytea is a bytea (byteacat).
+			isBytea := func(t catalog.Type) bool { return !t.IsArray && strings.EqualFold(t.Name, "bytea") }
+			if (isBytea(leftTyp) && isByteaOrUnknown(rightTyp)) || (isBytea(rightTyp) && isUnknownType(leftTyp)) {
+				return catalog.Type{Name: "bytea"}, nil
+			}
 			// bit || bit is bitcat (pg_operator 1683, result bit varying);
 			// an unknown literal beside a bit string resolves to it.
 			// M0149-0001h1a1.
