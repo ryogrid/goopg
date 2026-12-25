@@ -274,7 +274,12 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 	if cat == nil {
 		return nil, false, nil
 	}
-	if slices.ContainsFunc(args, IsTextSearchValue) || slices.ContainsFunc(args, func(e Expr) bool { return hasProcOperators(cat, e, code) }) || mixedRanges(cat, args) {
+	for i, a := range args {
+		if b := overBaseType(cat, a); b != a && isRangeType(cat, exprType(b)) {
+			args[i] = b
+		}
+	}
+	if slices.ContainsFunc(args, IsTextSearchValue) || slices.ContainsFunc(args, func(e Expr) bool { return hasProcOperators(cat, e, code) }) || mixedRanges(cat, args) || containsUnknown(code, args) {
 		if r, err := ResolveOperator(cat, pos, parser.OperatorName{Name: code.String()}, args); err != nil || !r.Builtin {
 			if err != nil {
 				return nil, false, err

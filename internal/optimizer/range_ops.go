@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
@@ -62,6 +63,29 @@ func unnestType(cat catalog.Catalog, e Expr) catalog.Type {
 		return t
 	}
 	return unnestElemType(e)
+}
+
+// containsUnknown tells x @> y and x <@ y where one operand has no type and the other a
+// type without own operators of these names: ranges and multiranges have both.
+func containsUnknown(code parser.OpCode, args []Expr) bool {
+	if len(args) != 2 || code != parser.OpContains && code != parser.OpContainedBy {
+		return false
+	}
+	unknown := func(e Expr) bool {
+		return isUntypedLiteral(e) || exprType(e).Name == UnknownTypeName
+	}
+	a, b := args[0], args[1]
+	if unknown(a) {
+		a, b = b, a
+	}
+	if unknown(a) || !unknown(b) {
+		return false
+	}
+	switch t := exprType(a); t.Name {
+	case "int2", "int4", "int8", "numeric", "float4", "float8", "text", "varchar", "bpchar", "date", "timestamp", "timestamptz", "bool":
+		return !t.IsArray
+	}
+	return false
 }
 
 // mixedRanges tells a range or multirange next to an operand of another type.

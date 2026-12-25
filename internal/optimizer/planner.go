@@ -10634,7 +10634,7 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 			return WindowFunc{}, err
 		}
 		inputTyp := exprType(argResolved)
-		outTyp := plainAggregateType(inputCtx.cat, name, argResolved)
+		outTyp, _ := plainAggregateType(inputCtx.cat, name, argResolved)
 		return WindowFunc{pos: fc.Pos(), Name: name, Type: outTyp, Args: []Expr{argResolved}, Filter: filterExpr, InputType: inputTyp}, nil
 	case "first_value", "last_value":
 		if fc.Star || fc.Distinct || len(fc.Args) != 1 {
@@ -10725,7 +10725,7 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 			if err := castAggregateArgs(inputCtx.cat, fc.Pos(), fc.Name, windowArgPointers(args)...); err != nil {
 				return WindowFunc{}, err
 			}
-			outType = plainAggregateType(inputCtx.cat, name, args[0])
+			outType, _ = plainAggregateType(inputCtx.cat, name, args[0])
 		}
 		if j, ok := JSONAggregate(name); ok {
 			if err := j.args(name, args, false, fc.Pos()); err != nil {
@@ -12868,9 +12868,8 @@ func walkWindowDef(w *parser.WindowDef, fn func(*parser.FuncCall) error) error {
 }
 
 // plainAggregateType is the result type of a built-in aggregate that is no ordered-set
-// aggregate, or unknown.
-func plainAggregateType(cat catalog.Catalog, name string, argExpr Expr) catalog.Type {
-	outType := catalog.Type{Name: "unknown"}
+// aggregate, or unknown and false.
+func plainAggregateType(cat catalog.Catalog, name string, argExpr Expr) (outType catalog.Type, ok bool) {
 	switch name {
 	case "count":
 		outType = catalog.Type{Name: "int8"}
@@ -12936,8 +12935,10 @@ func plainAggregateType(cat catalog.Catalog, name string, argExpr Expr) catalog.
 		"regr_r2", "regr_slope", "regr_intercept",
 		"covar_pop", "covar_samp", "corr":
 		outType = catalog.Type{Name: "float8"}
+	default:
+		return catalog.Type{Name: "unknown"}, false
 	}
-	return outType
+	return outType, true
 }
 
 func windowArgPointers(args []Expr) []*Expr {
@@ -13518,7 +13519,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			}
 		}
 	}
-	outType := plainAggregateType(cat, name, argExpr)
+	outType, plain := plainAggregateType(cat, name, argExpr)
 	switch name {
 	// Ordered-set aggregates (M0097-0035).
 	case "percentile_cont":
@@ -13627,7 +13628,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			}, nil
 		}
 		// Extended aggregates (M0097-0007): accept but return null/stub type.
-		outType = catalog.Type{Name: "numeric"}
+		if !plain {
+			outType = catalog.Type{Name: "numeric"}
+		}
 	}
 	if j, ok := JSONAggregate(name); ok {
 		args := []Expr{argExpr}

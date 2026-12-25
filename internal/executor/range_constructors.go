@@ -88,7 +88,7 @@ func callRangeConstructor(ctx *Context, r *catalog.Routine, args []Datum, pos in
 	}
 	switch r.Body {
 	case "range_constructor2", "range_constructor3":
-		return evalRangeConstructor(c.name, args, pos, ctx)
+		return evalRangeConstructor(c.name, args, 0, ctx)
 	case "multirange_constructor0":
 		return NewStringDatum("{}"), nil
 	}

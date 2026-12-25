@@ -34,6 +34,15 @@ func rangeCalcOf(ctx *Context, x *optimizer.FuncCall) (*rangeCalc, error) {
 			return c, nil
 		}
 	}
+	for _, n := range names {
+		base, err := domainInputType(ctx, n)
+		if err != nil {
+			return nil, err
+		}
+		if c := newRangeCalc(ctx, base); c != nil {
+			return c, nil
+		}
+	}
 	return nil, &ExecError{Code: "XX000", Message: "could not determine the range type of function " + x.Name}
 }
 

@@ -313,6 +313,11 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 				}
 			}
 			out = append(out, d.baseTypesUsing(o, r.OID)...)
+			for _, t := range d.im.ListRangeTypes() {
+				if t.SubtypeDiffOID == r.OID {
+					out = append(out, d.dropTypeObject(o, rangeUserType(t)))
+				}
+			}
 			for _, c := range d.im.ListCasts(d.dbOid) {
 				if c.FuncOID == r.OID {
 					out = append(out, d.dropCastObject(c))
