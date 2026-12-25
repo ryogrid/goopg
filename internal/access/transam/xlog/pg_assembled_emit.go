@@ -168,15 +168,11 @@ func EncodeHeapInsertPGVis(rel storage.RelFileNode, blk storage.BlockNumber, lin
 		mainData[2] |= xlogHeapInsertAllVisibleCleared
 	}
 
-	body, err := assembleXLogRecord(mainData, []BlockRef{block})
-	if err != nil {
-		return nil, err
-	}
 	info := xlogHeapInsert
 	if initPage {
 		info |= xlogHeapInit
 	}
-	return framePGAssembled(RmgrHeap, info, xid, body), nil
+	return framedAssemble(RmgrHeap, info, xid, mainData, []BlockRef{block})
 }
 
 // logicallyLogged is RelationIsLogicallyLogged for the relation file rel:
@@ -485,13 +481,21 @@ const sizeOfXLogBtreeInsertData = 2
 // the slot needs the index's comparison semantics and recovery has no catalog
 // to resolve them from. xl_xid = 0 (btree index changes are not logical
 // user-data events).
-func EncodeBtreeInsertPG(rel storage.RelFileNode, blk storage.BlockNumber, offnum uint16, item []byte, images ...storage.Page) ([]byte, error) {
+//
+// If the item split the posting list before it, postingOff is where, and the record
+// is XLOG_BTREE_INSERT_POST with postingOff before the item (_bt_insertonpg).
+func EncodeBtreeInsertPG(rel storage.RelFileNode, blk storage.BlockNumber, offnum, postingOff uint16, item []byte, images ...storage.Page) ([]byte, error) {
 	if len(item) == 0 {
 		return nil, fmt.Errorf("wal: btree-insert item is empty")
 	}
 	mainData := make([]byte, sizeOfXLogBtreeInsertData)
 	binary.LittleEndian.PutUint16(mainData[0:2], offnum)
-	return framedAssemble(RmgrBtree, xlogBtreeInsertLeaf, 0, mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk, Data: item}}, images))
+	info := xlogBtreeInsertLeaf
+	if postingOff != 0 {
+		info = xlogBtreeInsertPost
+		item = append(binary.LittleEndian.AppendUint16(nil, postingOff), item...)
+	}
+	return framedAssemble(RmgrBtree, info, 0, mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk, Data: item}}, images))
 }
 
 const (

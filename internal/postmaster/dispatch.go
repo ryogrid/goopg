@@ -2643,7 +2643,10 @@ func isIdentByte(c byte) bool {
 // agrees (e.g. both "postgres") AND whose planner fingerprints agree
 // intentionally still share one entry.
 func planCacheKey(sql string, connDBOid uint32, fingerprint string) string {
-	return strconv.FormatUint(uint64(catalog.NamespaceDBOid(connDBOid)), 10) + "\x00" + fingerprint + "\x00" + normalizeCompatSQL(sql)
+	if len(sql) <= 4096 { // a longer text is made by a program, which spells it the same way each time
+		sql = normalizeCompatSQL(sql)
+	}
+	return strconv.FormatUint(uint64(catalog.NamespaceDBOid(connDBOid)), 10) + "\x00" + fingerprint + "\x00" + sql
 }
 
 // normalizeSQLPreservingLiterals lowercases SQL outside string literals and
@@ -3862,6 +3865,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 		}
 	}
 	cur.tables = executor.FindCursorTables(ectx, op)
+	cur.uses = ectx.TakeLockedTables()
 	mctx := mmgr.Acquire(sessMctx, mmgr.KindStmt)
 	portal := &cursorPortal{op: op, ectx: newCursorContext(ectx, mctx), mctx: mctx}
 	// The portal outlives the DECLARE message, whose query context is

@@ -17,6 +17,9 @@ type builtinProc struct {
 	fn func(args []Datum) (Datum, error)
 	// lax is set for a function that is not strict.
 	lax bool
+	// typed takes the place of fn if the function has to know the types of its
+	// arguments or the settings.
+	typed func(ctx *Context, x *optimizer.FuncCall, args []Datum) (Datum, error)
 }
 
 var builtinProcs = map[uint32]builtinProc{
@@ -61,7 +64,7 @@ var builtinProcs = map[uint32]builtinProc{
 
 func init() {
 	registerPointMath()
-	for _, m := range []map[uint32]builtinProc{inetProcs, jsonbProcs, pointProcs, geoProcs} {
+	for _, m := range []map[uint32]builtinProc{inetProcs, jsonbProcs, pointProcs, geoProcs, arrayProcs} {
 		for oid, p := range m {
 			builtinProcs[oid] = p
 		}
@@ -84,6 +87,12 @@ func callBuiltinProc(p builtinProc, x *optimizer.FuncCall, slot SlotView, ctx *C
 	}
 	if !p.lax && slices.ContainsFunc(args, Datum.IsNull) {
 		return NullDatum, nil
+	}
+	if p.typed != nil {
+		if ctx == nil { // a constant expression
+			ctx = &Context{}
+		}
+		return p.typed(ctx, x, args)
 	}
 	return p.fn(args)
 }

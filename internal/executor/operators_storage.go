@@ -2523,7 +2523,7 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 					}
 					row[i] = canonical
 				}
-				coerced, ok, cerr := coerceArrayTextTypmod(col.Type, row[i].StringValue())
+				coerced, ok, cerr := coerceArrayTextTypmod(ctx, col.Type, row[i].StringValue())
 				if cerr != nil {
 					return cerr
 				}
@@ -4265,7 +4265,7 @@ func tryApplyHOTUpdateOut(
 	// Always encode in PG-native physical format (M0111-0002): one on-disk
 	// heap-tuple format for HOT and non-HOT updates alike. goopg reads it back
 	// by selecting the decoder from the tuple header (natts/bitmap).
-	newRow, body, encErr := toastAndEncodeRow(ctx, rel, cols, newRow)
+	newRow, body, encErr := toastAndEncodeRow(ctx, rel, cols, newRow, 0)
 	if encErr != nil {
 		return false, encErr
 	}
@@ -6759,7 +6759,6 @@ func writeHeapRowReturning(ctx *Context, rel storage.RelFileNode, cols []catalog
 // preparedHeapTuple is a row turned into its on-disk heap tuple — toasted,
 // encoded and stamped — but not yet placed on a page.
 type preparedHeapTuple struct {
-	tuple storage.HeapTuple
 	bytes []byte
 }
 
@@ -6787,25 +6786,31 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 	// on-disk heap-tuple format, byte-valid for a PG standby's
 	// heap_deform_tuple. goopg reads it back by selecting the decoder from the
 	// tuple header (natts/bitmap) in DecodeRowIntoMctxPGTuple.
-	row, body, encErr := toastAndEncodeRow(ctx, rel, cols, row)
+	bitmap := NullBitmapPG(row)
+	hoff := (storage.SizeOfHeapTupleHeaderData + len(bitmap) + 7) &^ 7
+	row, tupleBytes, encErr := toastAndEncodeRow(ctx, rel, cols, row, hoff)
 	if encErr != nil {
 		return none, encErr
 	}
-	bitmap := NullBitmapPG(row)
 	// xmin = the effective writer XID: inside an open savepoint this is the
 	// current sub-XID, so a row inserted in a savepoint (incl. an UPDATE's new
 	// version) disappears when that savepoint is rolled back — its sub-XID flips
 	// aborted and the subxact-aware visibility check hides it (aborted-keyrevoke,
 	// M0118-0009). Outside a savepoint it equals ctx.Tx.XID, so this is a no-op.
-	xmin := effectiveWriterXID(ctx)
-	var tuple storage.HeapTuple
+	tuple := storage.HeapTuple{
+		Header: storage.HeapTupleHeader{
+			Xmin:     effectiveWriterXID(ctx),
+			CTID:     storage.ItemPointer{Block: storage.InvalidBlockNumber},
+			Infomask: storage.HeapXmaxInvalid,
+			Hoff:     uint8(hoff),
+		},
+		Bitmap: bitmap,
+		Data:   tupleBytes[hoff:],
+	}
 	if len(bitmap) > 0 {
-		tuple = storage.NewHeapTupleWithNulls(xmin, storage.InvalidTransactionID, bitmap, body)
-	} else {
-		tuple = storage.NewHeapTuple(xmin, storage.InvalidTransactionID, body)
+		tuple.Header.Infomask |= storage.HeapHasNull
 	}
 	tuple.Header.SetNatts(len(cols))
-	tuple.Header.Infomask |= storage.HeapXmaxInvalid
 	// HEAP_HASVARWIDTH: PG18's nocachegetattr fast path crashes when
 	// this bit is missing on a TupleDesc with varlena attrs. Mirrors
 	// PG's heap_fill_tuple (postgres/src/backend/access/common/
@@ -6826,11 +6831,10 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 	// CommandCounterIncrement actually advances, matching PG.s heap_insert
 	// calling GetCurrentCommandId(true) before stamping cmin.
 	tuple.Header.SetCmin(ctx.outputCommandID())
-	tupleBytes, err := tuple.MarshalBinary()
-	if err != nil {
+	if err := tuple.MarshalInto(tupleBytes); err != nil {
 		return none, err
 	}
-	return preparedHeapTuple{tuple: tuple, bytes: tupleBytes}, nil
+	return preparedHeapTuple{bytes: tupleBytes}, nil
 }
 
 // placeHeapTuple is writeHeapRowReturning's second half: choose a page with
@@ -6838,7 +6842,7 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 // it there and WAL-log the insert.
 func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple) (storage.ItemPointer, error) {
 	var ptr storage.ItemPointer
-	tuple, tupleBytes := pt.tuple, pt.bytes
+	tupleBytes := pt.bytes
 
 	// Emits the native RecordKindHeapInsert WAL record so the logical
 	// decoder sees the change.
@@ -6897,7 +6901,7 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 			return false, nil
 		}
 		wasEmpty := int(storage.MustHeader(slot.Page()).Lower()) == storage.SizeOfPageHeaderData
-		if lineSlot, err := storage.PageAddHeapTuple(slot.Page(), tuple); err == nil {
+		if lineSlot, err := storage.PageAddMarshaledTuple(slot.Page(), tupleBytes); err == nil {
 			appendedToEmpty = wasEmpty
 			derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
 			// Update FSM with remaining free space (M0046-0003).
@@ -7049,7 +7053,7 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 		return ptr, err
 	}
 	slot.Lock()
-	lineSlot, err := storage.PageAddHeapTuple(slot.Page(), tuple)
+	lineSlot, err := storage.PageAddMarshaledTuple(slot.Page(), tupleBytes)
 	if err != nil {
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)

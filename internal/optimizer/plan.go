@@ -348,12 +348,11 @@ type InExpr struct {
 	List     []Expr
 	// Quantified marks the `op ANY|ALL (...)` spelling and SplicedArray its
 	// direct `ANY (ARRAY[...])` form, whose elements are in List
-	// (parser.InExpr, as SplicedCasts). Both fix how List is typed: an IN list takes the common
+	// (parser.InExpr). Both fix how List is typed: an IN list takes the common
 	// type of the operand and its items (transformAExprIn), ARRAY[...] that of
 	// its elements alone, and any other quantified operand is one array.
 	Quantified      bool
 	SplicedArray    bool
-	SplicedCasts    []string
 	IsNonCorrelated bool
 	// UnknownEqFalse is subplan->unknownEqFalse (subselect.c
 	// build_subplan): the ANY was produced from a two-valued EXISTS, so a
@@ -883,14 +882,20 @@ func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastE
 // The types of cat give the fields of a row constructor theirs.
 func NewCastExprFromParser(cat catalog.Catalog, x *parser.CastExpr, operand Expr) (Expr, error) {
 	typeName := x.Type.Name
-	return castRecord(cat, &CastExpr{
+	c := &CastExpr{
 		pos:        x.Pos(),
 		Operand:    operand,
 		TargetType: typeName,
 		SourceType: exprType(operand).Name,
 		Typmod:     encodeTypmod(typeName, x.Typmods),
 		Explicit:   !x.Assignment,
-	})
+	}
+	if cat != nil && c.Explicit && !HasUserCasts(cat) {
+		if err := builtinCastError(cat, c); err != nil {
+			return nil, err
+		}
+	}
+	return castRecord(cat, c)
 }
 
 // RowExpr is a resolved row constructor `(a, b, c)`. At evaluation time it
@@ -2042,6 +2047,9 @@ type Aggregate struct {
 	Aggs        []AggregateCall
 	Passthrough []Expr
 	schema      Schema
+	// read are the columns that are read above the grouping (columnsAboveGrouping);
+	// nil: all.
+	read []int
 
 	// Mode splits an aggregate across a parallel boundary (P9). The zero
 	// value is AggModeSimple, so every existing construction site keeps
@@ -2921,6 +2929,21 @@ type Values struct {
 	// Alias and RTID are of the range table entry of a VirtualSource.
 	Alias string
 	RTID  int32
+}
+
+// plain reports rows without anything below a cast, as those of a bulk INSERT.
+func (n *Values) plain() bool {
+	for _, row := range n.Rows {
+		for _, e := range row {
+			if c, ok := e.(*CastExpr); ok && c.Elem == nil {
+				e = c.Operand
+			}
+			if slots, ok := exprChildSlots(e); !ok || len(slots) > 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // IsCatalogScan reports a scan of a catalog that is a table in PostgreSQL, not a

@@ -2,7 +2,6 @@ package executor
 
 import (
 	"fmt"
-	"sort"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
@@ -604,19 +603,8 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 // are all distinct. The caller can use entries[result].KeyDesc to render PG's
 // "Key (…)=(…) is duplicated." DETAIL. M0134-0002 C3 slice 2.
 func sortBuildEntriesFindDuplicate(desc *nbtree.PGIndexKeyDesc, entries []nbtree.BulkEntry) int {
-	cmp := func(a, b []byte) int { return nbtree.CompareKeys(a, b) }
 	dup := func(a, b []byte) bool { return nbtree.CompareKeys(a, b) == 0 }
 	if desc != nil {
-		cmp = func(a, b []byte) int {
-			res, err := nbtree.ComparePGIndexTuples(desc, a, b)
-			if err != nil {
-				// Same total-order fallback indexFormat.compare makes: a sort
-				// predicate has nowhere to put an error, and an intransitive
-				// one is worse than a wrong one.
-				return nbtree.CompareKeys(a, b)
-			}
-			return res
-		}
 		dup = func(a, b []byte) bool {
 			res, err := nbtree.ComparePGIndexTupleKeyAttrs(desc, a, b)
 			if err != nil {
@@ -625,7 +613,7 @@ func sortBuildEntriesFindDuplicate(desc *nbtree.PGIndexKeyDesc, entries []nbtree
 			return res == 0
 		}
 	}
-	sort.SliceStable(entries, func(i, j int) bool { return cmp(entries[i].Key, entries[j].Key) < 0 })
+	nbtree.SortBulkEntries(desc, entries)
 	for i := 1; i < len(entries); i++ {
 		if dup(entries[i].Key, entries[i-1].Key) {
 			return i
@@ -663,6 +651,56 @@ func indexBTreeOptions(ctx *Context, idx *catalog.Index) nbtree.Options {
 	return opts
 }
 
+// indexAllEqualImage is _bt_allequalimage: whether keys that are equal are the
+// same bytes too, so that one of them can stand for all in a posting list. Of
+// the key types that goopg indexes, those named here have no btequalimage.
+func (ctx *Context) indexAllEqualImage(idx *catalog.Index) bool {
+	if idx == nil {
+		return true
+	}
+	if len(idx.IncludeColumns) > 0 {
+		return false
+	}
+	im, _ := underlyingInMemory(ctx.Catalog)
+	for i, name := range idx.Columns {
+		var col *catalog.Column
+		if name == "" {
+			col, _, _ = pgIndexExprKey(idx, i)
+		} else {
+			col = findColumnByName(idx.Table, name)
+		}
+		if col == nil || col.Type.IsArray {
+			return false
+		}
+		typ := col.Type.Name
+		if isNumericType(typ) || isFloat8Type(typ) || isIntervalTypeName(typ) || typ == "jsonb" {
+			return false
+		}
+		if !isSupportedBTreeKeyType(typ) {
+			if im == nil {
+				return false
+			}
+			if _, enum := im.LookupEnum(typ); !enum {
+				return false
+			}
+		}
+		if i < len(idx.ColOpClasses) && idx.ColOpClasses[i] != "" &&
+			ctx.Catalog.ResolveIndexColumnOpclassOID(idx.ColOpClasses[i], typ, catalog.AccessMethodOIDByName(idx.Method)) >= catalog.FirstUserOID {
+			return false
+		}
+		coll := col.Collation
+		if i < len(idx.ColCollations) && idx.ColCollations[i] != "" {
+			coll = idx.ColCollations[i]
+		}
+		if coll != "" && im != nil {
+			if c, ok := im.CollationAttrsByName(coll, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); ok && !c.Deterministic {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // openIndexBTree opens the btree backing a catalog index. It replaces the
 // engine's direct `btree.Open(ctx.Pool, idxRel)` calls: idxRel alone cannot
 // name a descriptor, idx can.
@@ -685,6 +723,7 @@ func openIndexBTree(ctx *Context, idx *catalog.Index, idxRel storage.RelFileNode
 func createIndexBTree(ctx *Context, idx *catalog.Index, idxRel storage.RelFileNode) (*nbtree.BTree, error) {
 	opts := indexBTreeOptions(ctx, idx)
 	opts.CreateXID = ctx.Tx.XID
+	opts.NoDedup = !ctx.indexAllEqualImage(idx)
 	markIndexUnlogged(ctx, idx, idxRel)
 	bt, err := nbtree.CreateWithOptions(ctx.Pool, idxRel, opts)
 	if err == nil {
@@ -739,6 +778,7 @@ func buildEmptyIndexInitFork(ctx *Context, idx *catalog.Index, idxRel storage.Re
 func bulkCreateIndexBTree(ctx *Context, idx *catalog.Index, idxRel storage.RelFileNode, entries []nbtree.BulkEntry) (*nbtree.BTree, error) {
 	opts := indexBTreeOptions(ctx, idx)
 	opts.CreateXID = ctx.Tx.XID
+	opts.NoDedup = !ctx.indexAllEqualImage(idx)
 	markIndexUnlogged(ctx, idx, idxRel)
 	bt, err := nbtree.BulkCreateWithOptions(ctx.Pool, idxRel, entries, opts)
 	if err == nil {

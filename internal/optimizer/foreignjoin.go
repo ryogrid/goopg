@@ -422,8 +422,12 @@ func (c *FdwRelContext) semiJoinRestrictions() (out []Expr) {
 func foreignNeedAbove(c *FdwRelContext, done func(*foreignNeed) []Expr, open []Expr) []bool {
 	out := make([]bool, len(c.Scan.schema))
 	pulled := c.semiJoinRestrictions()
+	var restrict []Expr // an EXISTS can have some of more than one relation
 	for _, b := range c.BaseContexts() {
-		quals := append(slices.Clone(done(b.Scan.need)), b.Restrict...)
+		restrict = append(restrict, b.Restrict...)
+	}
+	for _, b := range c.BaseContexts() {
+		quals := append(slices.Clone(done(b.Scan.need)), restrict...)
 		if b.Scan.need != nil {
 			var scans []*ForeignScan
 			for _, o := range c.BaseContexts() {

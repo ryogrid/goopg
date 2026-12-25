@@ -519,6 +519,14 @@ func castTypmod(typ uint32, m int64) int32 {
 }
 
 func (r *resolver) cast(x *optimizer.CastExpr) Node {
+	if x.IsArrayLength() {
+		c := *x
+		c.Elem = nil
+		if in, ok := x.Operand.(*optimizer.CastExpr); ok && !in.Explicit && in.TargetType == x.TargetType {
+			c.Operand = in.Operand
+		}
+		x = &c
+	}
 	if x.Elem != nil {
 		parsefunc.Fail("array cast that calls a user's function")
 	}
@@ -688,10 +696,8 @@ func (r *resolver) in(x *optimizer.InExpr) Node {
 	if quantified {
 		var right Node
 		switch {
-		case x.SplicedArray && len(x.SplicedCasts) == 0:
-			right = r.arrayExpr(x.List, 0, 0, -1)
 		case x.SplicedArray:
-			right = r.splicedCast(x)
+			right = r.arrayExpr(x.List, 0, 0, -1)
 		case len(x.List) == 1:
 			right = r.expr(x.List[0])
 		default:
@@ -767,21 +773,6 @@ func containsVar(n Node) bool {
 		return !found
 	})
 	return found
-}
-
-// splicedCast rebuilds ARRAY[...]::type under ANY, whose cast the parser took
-// off when it spliced the elements into the list.
-func (r *resolver) splicedCast(x *optimizer.InExpr) Node {
-	if len(x.SplicedCasts) != 1 || strings.Contains(x.SplicedCasts[0], "(") {
-		parsefunc.Fail("ANY over a cast array")
-	}
-	name := x.SplicedCasts[0]
-	typ := r.typeOf(catalog.Type{Name: strings.TrimSuffix(name, "[]"), IsArray: strings.HasSuffix(name, "[]")})
-	elem := r.c.GetElementType(typ)
-	if elem == 0 {
-		parsefunc.Fail("ANY over a cast array")
-	}
-	return r.arrayExpr(x.List, typ, elem, -1)
 }
 
 // arrayExpr is transformArrayExpr; array is 0 without a target type.

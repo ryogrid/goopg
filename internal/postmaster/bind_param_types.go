@@ -3,6 +3,7 @@ package postmaster
 import (
 	"reflect"
 	"strconv"
+	"strings"
 
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/parser"
@@ -33,6 +34,9 @@ func bindParamTypes(query string, declared []uint32) map[int]string {
 		if t, ok := paramInputTypeOIDs[oid]; ok {
 			out[i+1] = t
 		}
+	}
+	if !strings.Contains(query, "::") && !containsFold(query, "cast") {
+		return out
 	}
 	stmts, err := parser.Parse(query)
 	if err != nil || len(stmts) != 1 {
@@ -76,6 +80,16 @@ func bindParamTypes(query string, declared []uint32) map[int]string {
 	}
 	walk(reflect.ValueOf(stmts[0]))
 	return out
+}
+
+// containsFold reports whether s has the word sub, in lower case, in any case.
+func containsFold(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i]|0x20 == sub[0] && strings.EqualFold(s[i:i+len(sub)], sub) {
+			return true
+		}
+	}
+	return false
 }
 
 // bindParamContext is bind_param_error_callback's CONTEXT: the parameter

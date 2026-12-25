@@ -21,10 +21,6 @@ var fdwAsyncDiffers = differs(map[string][]string{
 	},
 	"a scan below an append reads all columns": {
 		`SELECT l.a, x.b, x.c FROM local_tbl l, LATERAL (SELECT * FROM async_p1 WHERE a >= l.a AND b < 510 UNION ALL SELECT * FROM async_p2 WHERE a = l.a) x ORDER BY 1, 2`,
-		`SELECT count(*) FROM (SELECT * FROM async_pt t1 WHERE leq(t1.b, 505) LIMIT 1) x`,
-		`SELECT count(*) FROM (SELECT * FROM async_pt LIMIT 250) x`,
-		`SELECT sum(a) FROM (SELECT * FROM async_p1 UNION ALL SELECT * FROM laterr) x`,
-		`\ext SELECT sum(a) FROM (SELECT * FROM async_p1 UNION ALL SELECT * FROM laterr) x`,
 		`\plan SELECT a FROM base_tbl WHERE (a, random() > 0) IN (SELECT a, random() > 0 FROM foreign_tbl)`,
 	},
 	"cursors are numbered when a scan is opened, which that of an InitPlan is at its first use": {

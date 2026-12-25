@@ -147,6 +147,9 @@ type SublinkRef struct {
 // de-duplication. EXPLAIN's PG plan_id numbering reads the expression
 // (an EXISTS→ANY conversion takes two ids, M0146-0005bv).
 func NodeSublinks(n Node) []SublinkRef {
+	if v, ok := n.(*Values); ok && v.plain() {
+		return nil
+	}
 	exprs := nodeOwnExprs(n)
 	if len(exprs) == 0 {
 		return nil

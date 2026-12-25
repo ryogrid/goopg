@@ -104,6 +104,22 @@ func pgIndexIntWidthForOID(oid uint32, typLen int16) uint8 {
 	return w
 }
 
+// pgIndexAbbrevForOID is the abbreviation that goes with the comparator of
+// pgIndexComparatorForOID, or nil.
+func pgIndexAbbrevForOID(oid uint32) func([]byte) uint64 {
+	switch oid {
+	case catalog.OIDNumeric:
+		return nbtree.PGAbbrevNumeric
+	case catalog.OIDText, catalog.OIDVarChar, catalog.OIDBytea:
+		return nbtree.PGAbbrevText
+	case catalog.OIDBpChar:
+		return nbtree.PGAbbrevBpchar
+	case catalog.OIDUUID:
+		return nbtree.PGAbbrevUUID
+	}
+	return nil
+}
+
 // pgIndexKeyTypeOID resolves a key column's declared type to the built-in type
 // OID whose opclass orders it.
 //
@@ -338,6 +354,7 @@ func buildPGIndexKeyDesc(idx *catalog.Index) (*nbtree.PGIndexKeyDesc, error) {
 			Desc:       desc,
 			NullsFirst: nullsFirst,
 			IntWidth:   pgIndexIntWidthForOID(typOID, ta.TypLen),
+			Abbrev:     pgIndexAbbrevForOID(typOID),
 		})
 	}
 	return &nbtree.PGIndexKeyDesc{Attrs: attrs}, nil

@@ -376,9 +376,6 @@ func checkArrayList(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr) 
 		}
 		if x.SplicedArray {
 			list = []Expr{&FuncCall{pos: x.Pos(), Name: "array_construct", Args: list}}
-			if len(x.SplicedCasts) > 0 {
-				list[0] = NewCastExpr(x.Pos(), list[0], x.SplicedCasts[0], true)
-			}
 		}
 	}
 	for _, e := range list {
@@ -431,12 +428,15 @@ func OtherCategories(op parser.OpCode, l, r Expr) bool {
 	return lc != rc
 }
 
-// NoArithmetic says that an operator of arithmetic has operands for which it may not
-// exist.
+// NoArithmetic says that an operator of arithmetic, or one of patterns, has
+// operands for which it may not exist.
 func NoArithmetic(cat catalog.Catalog, op parser.OpCode, l, r Expr) bool {
 	switch op {
 	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
 		return hasNoArithmetic(cat, l) || hasNoArithmetic(cat, r) || isUntypedLiteral(l) && isUntypedLiteral(r)
+	case parser.OpRegexMatch, parser.OpRegexIMatch, parser.OpRegexNoMatch, parser.OpRegexINoMatch,
+		parser.OpLike, parser.OpNotLike, parser.OpILike, parser.OpNotILike:
+		return isNoText(l) || isNoText(r)
 	}
 	return false
 }
@@ -452,6 +452,17 @@ func hasNoArithmetic(cat catalog.Catalog, e Expr) bool {
 	default:
 		return catalog.TypeNameToOID(t.Name) == catalog.OIDText && parsefunc.NewCatalog(cat).IsEnumOrRow(t)
 	}
+}
+
+func isNoText(e Expr) bool {
+	if isUntypedLiteral(e) {
+		return false
+	}
+	switch exprType(e).Name {
+	case "", UnknownTypeName, "text", "varchar", "bpchar", "name":
+		return false
+	}
+	return true
 }
 
 // unaryOperand is the operand of the built-in prefix operator, coerced if it is a

@@ -469,7 +469,8 @@ Rules of PostgreSQL that decide plans here: an ordered Append starts with the su
 the size of a partition that was never analyzed is guessed for each partition, not divided; the join selectivities of a merge join are those of the partition's own columns. `get_variable` names the column of an Append after
 the topmost parent if that is one of the Append's relations, else after the first child (`Group Key: ev_1.tenant`, `SetOp.SubpartitionMerge`).
 
-Open: aggregates that only HAVING reads are fetched too, and the columns are asked in another order; the names of columns inside an expression over the Append of a sub-partitioned partition; no parameterized paths of sub-partitioned members; no partial (parallel) paths of children.
+A foreign member returns the columns that are read above the grouping, in the order of the select list, ORDER BY and GROUP BY
+(`columnsAboveGrouping`); the others are NULL in the row of the Append. Open: the names of columns inside an expression over the Append of a sub-partitioned partition; no parameterized paths of sub-partitioned members; no partial (parallel) paths of children.
 
 ## 10. Entries that remain
 

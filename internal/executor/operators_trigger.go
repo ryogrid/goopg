@@ -8,6 +8,7 @@ package executor
 
 import (
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -123,13 +124,15 @@ func fireTriggersNamed(ctx *Context, tbl *catalog.Table, timing, event string, o
 				return nil, false, nil // RETURN NULL suppresses the row
 			}
 			// INSERT/UPDATE: use the returned row.
-			if eventLow == "insert" || eventLow == "update" {
-				newRow = retRow
-			}
-			if eventLow == "insert" && trig.ParentOID != 0 {
-				if err := stillInPartition(ctx, trig.Name, tbl, newRow); err != nil {
+			// A row that did not fit before, of an INSERT into the partition itself, is
+			// an error of ExecPartitionCheck later.
+			if eventLow == "insert" && trig.ParentOID != 0 && (trigCtx.changed || !reflect.DeepEqual(newRow, retRow)) {
+				if err := stillInPartition(ctx, trig.Name, tbl, retRow); err != nil {
 					return nil, false, err
 				}
+			}
+			if eventLow == "insert" || eventLow == "update" {
+				newRow = retRow
 			}
 			// DELETE: if trigger returned OLD (non-nil), proceed.
 		}
