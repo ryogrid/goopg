@@ -21620,8 +21620,8 @@ func evalRowFields(x *optimizer.RowExpr, slot SlotView, ctx *Context) (fields []
 	fields = make([]Datum, len(x.Elems))
 	// P0-E28: a whole-row reference whose fields are all an outer join's
 	// null-extension NULLs is the null-extended row: NULL, as PG's whole-row
-	// Var is (varnullingrels). A real row whose fields are NULL keeps "(,)".
-	null = x.NotNullElem >= 0
+	// Var is (varnullingrels). A real row whose fields are NULL and a row constructor keep "(,)".
+	null = x.NotNullElem >= 0 && !x.Constructor
 	for i, elem := range x.Elems {
 		if fields[i], err = evalExprSlot(elem, slot, ctx); err != nil {
 			return nil, false, err
