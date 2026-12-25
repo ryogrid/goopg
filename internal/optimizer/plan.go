@@ -1750,6 +1750,9 @@ const (
 	JoinAlgoMerge
 )
 
+// MergeKeyOrder is the order in which a merge join compares one of its keys.
+type MergeKeyOrder struct{ Desc, NullsFirst bool }
+
 // Join combines two child relations with an optional predicate.
 // Predicate is nil for CROSS JOIN and NATURAL/USING joins with no
 // shared columns.
@@ -1827,10 +1830,9 @@ type Join struct {
 	// predicate lists the merge pairs first, so fillJoinHashKeys keeps this
 	// prefix and the rest stay residual — `Join Filter:` as in PG.
 	MergeKeyCount int
-	// MergeKeyDesc marks the merge keys (HashKeys[:MergeKeyCount]) compared
-	// descending; nil is all ascending. M0148-0001c3a3 slice 4 — PG's
-	// mergestrategies (BTGreaterStrategyNumber for a DESC merge).
-	MergeKeyDesc []bool
+	// MergeKeyOrders is the order of the merge keys (HashKeys[:MergeKeyCount]); nil
+	// is all ascending, nulls last. PG's mergeReversals and mergeNullsFirst.
+	MergeKeyOrders []MergeKeyOrder
 	// InputsSorted says that a merge join gets both inputs in the order of its keys, so
 	// it need not read them to the end before the first row.
 	InputsSorted bool

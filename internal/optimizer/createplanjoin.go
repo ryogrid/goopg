@@ -793,11 +793,8 @@ func assertParallelAwareJoinIsRunnable(p *Path, j *Join) {
 //     one is — `calc_non_nestloop_required_outer` (:1071) propagates rather than
 //     binds — unless a nested loop above binds it (createNestLoopParamJoinPlan);
 //   - a result ordering the operator does not emit is a LIE about the node.
-//     goopg's merge comparator takes each key's direction from the path
-//     (`Path.MergeDesc`, M0148-0001c3a3 slice 4) but files NULL-keyed rows
-//     after every real key (`mergeSortedSource.less`), so a NULLS FIRST
-//     result is refused for a join that emits NULL-keyed outer rows — a merge
-//     one level up would skip a sort it still needs.
+//     The merge comparator takes each key's direction
+//     and the place of its NULLs from the path (`Path.MergeOrder`).
 func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 	if len(p.Children) != 2 {
 		panic(fmt.Sprintf("createPlan: PathMergeJoin with %d children, want exactly 2", len(p.Children)))
@@ -809,20 +806,9 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 		panic(fmt.Sprintf("createPlan: parameterised PathMergeJoin over relset %#08x; a merge join propagates a parameter rather than binding it",
 			uint32(p.Rel.Relids)))
 	}
-	if len(p.MergeDesc) > len(p.HashKeys) {
-		panic(fmt.Sprintf("createPlan: PathMergeJoin carries %d merge directions for %d merge clauses", len(p.MergeDesc), len(p.HashKeys)))
+	if len(p.MergeOrder) > len(p.HashKeys) {
+		panic(fmt.Sprintf("createPlan: PathMergeJoin carries %d merge directions for %d merge clauses", len(p.MergeOrder), len(p.HashKeys)))
 	}
-	for i, pk := range p.Pathkeys {
-		// M0148-0001c3a3 slice 4: the merge compares each key in its path
-		// direction (MergeDesc), so a descending result is delivered; what
-		// it cannot deliver is NULLS FIRST when NULL-keyed outer rows are
-		// emitted — it files them after every real key.
-		if pk.NullsFirst && !mergeNullsFirstDeliverable(p.Jointype) {
-			panic(fmt.Sprintf("createPlan: PathMergeJoin result pathkey %d is %s; goopg's merge operator emits NULL-keyed outer rows last, so this ordering would not be delivered",
-				i, describePathKeyOrder(pk)))
-		}
-	}
-
 	in := joinInputsFor(p, "PathMergeJoin",
 		absorbMergeSort(p.Children[0], "outer"),
 		absorbMergeSort(p.Children[1], "inner"))
@@ -851,7 +837,7 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 		// The path's mergeclauses — its other equalities are joinqual.
 		MergeKeyCount: len(pairs),
 		// M0148-0001c3a3 slice 4: their compare directions.
-		MergeKeyDesc: append([]bool(nil), p.MergeDesc...),
+		MergeKeyOrders: append([]MergeKeyOrder(nil), p.MergeOrder...),
 		InputsSorted: true, // by the Sort above or by the pathkeys of the input
 	}
 	if len(pairs) > 0 { // none for a FULL JOIN on a constant
@@ -894,7 +880,7 @@ func assertPartialMergeJoinIsRunnable(p *Path, j *Join) {
 // once that node is narrowed. See `createMergeJoinPlan`'s doc.
 //
 // A descending sort key is the merge's own direction: `mergeInnerSortKeys`
-// copies it from the outer pathkey and `Path.MergeDesc` makes the operator
+// copies it from the outer pathkey and `Path.MergeOrder` makes the operator
 // compare that key the same way (M0148-0001c3a3 slice 4), so the restored
 // Sort's order is the order the operator merges in.
 func absorbMergeSort(child *Path, side string) *Path {
@@ -905,9 +891,8 @@ func absorbMergeSort(child *Path, side string) *Path {
 		panic(fmt.Sprintf("createPlan: PathMergeJoin %s child is a PathSort with %d children, want exactly 1", side, len(child.Children)))
 	}
 	// M0148-0001c3a3 slice 4: a descending sort key is the merge's own
-	// direction (Path.MergeDesc, mergeInnerSortKeys copies it from the
-	// outer pathkey), so the sort is consumed, not discarded; the operator
-	// still files NULL-keyed rows itself.
+	// direction (Path.MergeOrder, mergeInnerSortKeys copies it from the
+	// outer pathkey), so the sort is consumed, not discarded.
 	return child.Children[0]
 }
 
