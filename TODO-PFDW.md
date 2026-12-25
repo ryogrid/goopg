@@ -384,6 +384,10 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-40 (done) `a FULL JOIN b USING (k) RIGHT JOIN c USING (k)` can lose a condition when the FULL JOIN is reduced
 - [ ] P17-41 A btree index stores one spelling for equal values of `numeric` and `double precision` (1.0 and 1.00, 0 and -0); an index-only scan returns it for all of them
 - [x] P17-42 (done) The length of the elements of `bit(n)[]` and `varbit(n)[]` was not checked
+- [x] P17-45 (done) Window functions over columns of one name of two tables (`sum(t1.k) OVER w, sum(t2.k) OVER w`) returned the first one twice; `PARTITION BY t1.s` and `t2.s` were one window
+- [x] P17-46 (done) With `enable_partitionwise_aggregate`, HAVING was not applied to a grouping that ends above a Gather
+- [x] P17-47 (done) `inet` and `cidr` values are compared as texts (ORDER BY, `<`, BETWEEN, min, max, index ranges), and enum values from arrays are sorted by label
+- [ ] P17-48 `@>`, `<@` and `&&` on arrays of numeric, float, interval and jsonb compare the elements as texts (`array[1.0] @> array[1.00]` is false)
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
 - [x] P16-76 `=`, GROUP BY, DISTINCT, joins and sorts compared the texts of arrays, jsonb, ranges and rows
