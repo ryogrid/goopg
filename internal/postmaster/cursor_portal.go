@@ -145,7 +145,7 @@ func fillCursor(ctx context.Context, stmt *executor.Context, cur *cursorEntry, w
 		ctx = context.Background()
 	}
 	defer forwardPortalNotices(p.ectx, stmt)
-	if p.cancel == nil && (want < 0 || len(cur.Rows) < want) {
+	if p.cancel == nil && (want < 0 || cur.pulled() < want) {
 		if err := p.open(ctx); err != nil {
 			p.close(true)
 			cur.portal = nil
@@ -153,7 +153,7 @@ func fillCursor(ctx context.Context, stmt *executor.Context, cur *cursorEntry, w
 		}
 	}
 	p.ectx.Ctx = ctx
-	for want < 0 || len(cur.Rows) < want {
+	for want < 0 || cur.pulled() < want {
 		slot, err := p.op.Next()
 		if err == executor.EOF {
 			p.close(false)
@@ -186,10 +186,7 @@ func appendCursorRow(cur *cursorEntry, slot executor.TupleSlot) {
 	if slot == nil {
 		return
 	}
-	row := slot.Materialize().Row()
-	cloned := make(executor.Row, len(row))
-	copy(cloned, row)
-	cur.Rows = append(cur.Rows, cloned)
+	cur.Rows = append(cur.Rows, slot.Materialize().Row())
 	cur.madeOf = append(cur.madeOf, cur.tables.Rows())
 }
 
@@ -204,7 +201,7 @@ func (c *connTxState) cursorPosition(name string) (*executor.CursorPosition, err
 	}
 	at := &executor.CursorPosition{Tables: cur.tables, OnRow: cur.Pos > 0 && !cur.AtEnd}
 	if at.OnRow {
-		at.Rows = cur.madeOf[cur.Pos-1]
+		at.Rows = cur.madeOf[cur.Pos-1-cur.dropped]
 	}
 	return at, nil
 }
@@ -269,12 +266,54 @@ func (cur *cursorEntry) fetch(ctx context.Context, stmt *executor.Context, f *pa
 		if !f.Move {
 			err = cur.stepBack()
 		}
-		rows = cur.Rows[cur.Pos-1 : cur.Pos]
+		rows = cur.Rows[cur.Pos-1-cur.dropped : cur.Pos-cur.dropped]
 	}
 	if err != nil {
 		return nil, 0, err
 	}
 	return rows, len(rows), nil
+}
+
+// pulled is the number of rows that the plan has returned.
+func (cur *cursorEntry) pulled() int { return cur.dropped + len(cur.Rows) }
+
+// cursorKeepRows is how far a cursor goes before it gives rows back that it can
+// be sent back to: until then going back does not cost a second run.
+const cursorKeepRows = 10000
+
+// dropPassed gives the rows before the current one back, if the cursor cannot
+// go back to them or can read them again. Otherwise a cursor would hold the whole
+// result, and those of postgres_fdw read whole tables.
+func (cur *cursorEntry) dropPassed() {
+	n := cur.Pos - 1 - cur.dropped
+	if n <= 0 || cur.held || cur.options&parser.CursorNoScroll == 0 && (cur.again == nil || cur.keep || cur.Pos < cursorKeepRows) {
+		return
+	}
+	clear(cur.Rows[:n])
+	clear(cur.madeOf[:n])
+	cur.Rows, cur.madeOf = cur.Rows[n:], cur.madeOf[n:]
+	cur.dropped += n
+}
+
+// recall runs the plan again up to row n, after which the cursor keeps its rows.
+// For n = 0, the cursor starts again and nothing is known of its next steps.
+func (cur *cursorEntry) recall(ctx context.Context, n int) error {
+	closeCursorPortals([]*cursorEntry{cur}, false)
+	cur.Rows, cur.madeOf, cur.dropped = nil, nil, 0
+	if err := cur.again(); err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
+	}
+	cur.keep = true
+	if err := fillCursor(ctx, nil, cur, n); err != nil {
+		return err
+	}
+	if cur.pulled() < n { // the table was truncated or rewritten by this transaction
+		return &executor.ExecError{Code: "55000", Message: "the rows of the cursor cannot be read again"}
+	}
+	return nil
 }
 
 // steps is the number of rows that a forward fetch has passed, with the end as one.
@@ -291,6 +330,12 @@ func (cur *cursorEntry) run(ctx context.Context, stmt *executor.Context, forward
 		if cur.AtEnd {
 			return nil, nil
 		}
+		if cur.Pos < cur.dropped {
+			if err := cur.recall(ctx, cur.Pos); err != nil {
+				return nil, err
+			}
+		}
+		cur.dropPassed()
 		want := -1
 		if count < math.MaxInt-int64(cur.Pos) {
 			want = cur.Pos + int(count)
@@ -298,7 +343,7 @@ func (cur *cursorEntry) run(ctx context.Context, stmt *executor.Context, forward
 		if err := fillCursor(ctx, stmt, cur, want); err != nil {
 			return nil, err
 		}
-		rows = cur.Rows[cur.Pos:]
+		rows = cur.Rows[cur.Pos-cur.dropped:]
 		if int64(len(rows)) > count {
 			rows = rows[:count]
 		}
@@ -308,6 +353,11 @@ func (cur *cursorEntry) run(ctx context.Context, stmt *executor.Context, forward
 	}
 	if err := cur.stepBack(); err != nil {
 		return nil, err
+	}
+	if cur.dropped > 0 {
+		if err := cur.recall(ctx, cur.Pos); err != nil {
+			return nil, err
+		}
 	}
 	at := cur.steps()
 	for at > 1 && int64(len(rows)) < count {

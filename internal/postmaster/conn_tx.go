@@ -40,15 +40,21 @@ import (
 // cursorEntry holds the state of an open SQL cursor. M0097-0042.
 // DECLARE opens the plan (openCursor); each FETCH pulls the rows it
 // needs into Rows and advances/retreats Pos.
-// Pos is the *next* row index for a forward fetch; ranges [0, len(Rows)].
+// Pos is the *next* row index for a forward fetch; ranges [0, pulled()].
 type cursorEntry struct {
 	SQL          string         // the query string with the DECLARE
-	Rows         []executor.Row // rows pulled so far
+	Rows         []executor.Row // rows pulled so far, without the first dropped
 	Schema       optimizer.Schema // output schema from the first execution
 	Pos          int            // current position: 0 = before first row, len(Rows) = past last
 	// AtEnd is portal->atEnd: behind the last row, where Pos is the number of
 	// rows, as it is on the last row.
 	AtEnd bool
+	// dropped counts the rows that dropPassed has given back.
+	dropped int
+	// again opens the plan a second time, with the snapshot of the DECLARE; nil
+	// if that could return other rows. keep is set once the cursor has gone back.
+	again func() error
+	keep  bool
 	// madeOf has the table rows that each of Rows was made of, for WHERE
 	// CURRENT OF, and tables says where to look for them.
 	madeOf [][]executor.CursorRow
@@ -978,6 +984,11 @@ func (c *connTxState) preCommitPortals(stmt *executor.Context, isPrepare bool) (
 			Message: "cannot PREPARE a transaction that has created a cursor WITH HOLD"}
 	}
 	for _, e := range hold {
+		if e.dropped > 0 && e.options&parser.CursorNoScroll == 0 {
+			if err := e.recall(stmt.Ctx, e.Pos); err != nil {
+				return true, err
+			}
+		}
 		if err := fillCursor(stmt.Ctx, stmt, e, -1); err != nil {
 			return true, err
 		}
