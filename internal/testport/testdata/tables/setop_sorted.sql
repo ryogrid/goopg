@@ -1,0 +1,35 @@
+-- INTERSECT and EXCEPT are sorted when enable_hashagg is off, when the hash table
+-- does not look like it fits into hash_mem, and never when a column has no order.
+CREATE TABLE a (x int, y text, z numeric);
+CREATE TABLE b (x int, y text, z int);
+INSERT INTO a SELECT g % 50, 'k' || g % 7, g % 3 FROM generate_series(1, 2000) g;
+INSERT INTO b SELECT g % 40, 'k' || g % 5, g % 4 FROM generate_series(1, 3000) g;
+INSERT INTO a VALUES (NULL, NULL, NULL), (NULL, NULL, NULL), (1, NULL, 0);
+INSERT INTO b VALUES (NULL, NULL, NULL), (1, NULL, 0);
+ANALYZE a, b;
+EXPLAIN (COSTS OFF) SELECT x FROM a INTERSECT SELECT x FROM b;
+SET enable_hashagg = off;
+EXPLAIN (COSTS OFF) SELECT x FROM a INTERSECT SELECT x FROM b;
+EXPLAIN (COSTS OFF) SELECT x, y FROM a INTERSECT ALL SELECT x, y FROM b;
+EXPLAIN (COSTS OFF) SELECT x, y FROM a EXCEPT SELECT x, y FROM b ORDER BY 1, 2;
+EXPLAIN (COSTS OFF) SELECT x, y FROM a EXCEPT ALL SELECT x, y FROM b ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT DISTINCT x FROM a EXCEPT SELECT x FROM b;
+EXPLAIN (COSTS OFF) SELECT x FROM a INTERSECT SELECT x FROM b EXCEPT SELECT z FROM b;
+SELECT count(*), count(x), sum(x) FROM (SELECT x FROM a INTERSECT SELECT x FROM b) s;
+SELECT count(*), count(x), sum(x) FROM (SELECT x FROM a INTERSECT ALL SELECT x FROM b) s;
+SELECT count(*), count(x), sum(x), max(y) FROM (SELECT x, y, z FROM a EXCEPT SELECT x, y, z FROM b) s;
+SELECT count(*), count(x), sum(x), max(y) FROM (SELECT x, y FROM a EXCEPT ALL SELECT x, y FROM b) s;
+SELECT x, y, z FROM b EXCEPT SELECT x, y, z FROM a ORDER BY 1, 2, 3 LIMIT 5;
+CREATE TABLE xids (t xid, n int);
+INSERT INTO xids VALUES ('1', 1), ('2', 2), ('2', 3);
+EXPLAIN (COSTS OFF) SELECT t FROM xids INTERSECT SELECT t FROM xids WHERE n > 1;
+SELECT t FROM xids INTERSECT SELECT t FROM xids WHERE n > 1;
+SET enable_sort = off;
+EXPLAIN (COSTS OFF) SELECT x FROM a INTERSECT SELECT x FROM b;
+RESET ALL;
+SET work_mem = '64kB';
+SET hash_mem_multiplier = 1;
+CREATE TABLE big AS SELECT g AS i, repeat('x', 40) || g AS s FROM generate_series(1, 5000) g;
+ANALYZE big;
+EXPLAIN (COSTS OFF) SELECT i, s FROM big EXCEPT SELECT i, s FROM big WHERE i > 10;
+SELECT count(*) FROM (SELECT i, s FROM big EXCEPT SELECT i, s FROM big WHERE i > 10) t;

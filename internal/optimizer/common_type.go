@@ -175,13 +175,23 @@ func selectCommonType(context string, exprs []Expr) (ptype string, types []strin
 	return ptype, types, true, nil
 }
 
-// exprStartPos is exprLocation for a cast, which reports its operand's start.
+// ExprStartPos is for constants folded by the executor: errors point at the start of
+// the expression that they come from.
+func ExprStartPos(e Expr) int { return exprStartPos(e) }
+
+// exprStartPos is exprLocation for a cast or an operator, which start at their
+// operand.
 func exprStartPos(e Expr) int {
 	if c, ok := e.(*CastExpr); ok {
 		if _, row := anonymousRowElems(c.Operand); row {
 			return c.pos
 		}
 		return exprStartPos(c.Operand)
+	}
+	if b, ok := e.(*BinaryOp); ok && b.Left != nil {
+		if p := exprStartPos(b.Left); p > 0 {
+			return min(p, b.pos)
+		}
 	}
 	return e.Pos()
 }
