@@ -103,3 +103,50 @@ COORD=127.0.0.1:5532/postgres bench/sharding/tpch_all.sh plans | diff goopg.plan
 too. Without remote estimates (`REMOTE_ESTIMATE=false`) Q20 and Q21
 fetch row by row, also with PostgreSQL as coordinator: at scale factor 0.05 Q20 sends 360000 statements (80 s with PostgreSQL, 140 s with
 goopg), and Q21 did not end within 400 s with either.
+
+## What each query costs
+
+`tpch_costs.sh` counts, for each query, the statements that the shards get, the rows that they send and the user instructions of the coordinator
+and of the shards; times say little on a machine that does other work too.
+
+```bash
+export COORD=127.0.0.1:5533/postgres COORD_PID=1234 SHARD_PIDS="2345 2346"   # the server processes, on this machine
+bench/sharding/tpch_costs.sh                                                 # SHARD_LOG=... counts the statements, see its usage
+```
+
+goopg \| PostgreSQL 18.3 in the same roles: coordinator and three shards on one server, scale factor 0.05, by hash, small tables foreign, remote
+estimates, `fetch_size` 1000, partitionwise joins and aggregates on, no parallel workers on the coordinator. `work_mem` was 512 MB on all servers,
+the default of goopg; PostgreSQL's 4 MB alone changes the plan of Q18. Instructions are in millions, the cheapest of 3 runs, and vary by about
+10 % for goopg. The statements of goopg are those of a goopg coordinator over PostgreSQL shards. The PostgreSQL binary was built with assertions, so it is
+faster in a normal build. The last column is the sum of the instructions of goopg divided by that of PostgreSQL.
+
+| Q | statements | rows | coordinator | shards | goopg / PostgreSQL |
+|---|---|---|---|---|---|
+| 1 | 330 \| 330 | 295880 \| 295880 | 3205 \| 5989 | 3183 \| 2583 | 0.75 |
+| 2 | 268 \| 340 | 40372 \| 40452 | 259 \| 373 | 367 \| 342 | 0.88 |
+| 3 | 90 \| 90 | 9080 \| 9080 | 90 \| 137 | 1630 \| 1327 | 1.17 |
+| 4 | 57 \| 57 | 2570 \| 2570 | 42 \| 20 | 1442 \| 854 | 1.70 |
+| 5 | 174 \| 178 | 53258 \| 53258 | 266 \| 502 | 1940 \| 1353 | 1.19 |
+| 6 | 36 \| 36 | 5600 \| 5600 | 38 \| 58 | 1072 \| 599 | 1.69 |
+| 7 | 217 \| 217 | 92524 \| 92524 | 394 \| 1117 | 2674 \| 1893 | 1.02 |
+| 8 | 242 \| 242 | 99674 \| 99674 | 443 \| 1257 | 2588 \| 1905 | 0.96 |
+| 9 | 429 \| 433 | 302816 \| 302816 | 1965 \| 4391 | 4993 \| 3813 | 0.85 |
+| 10 | 99 \| 99 | 13295 \| 13295 | 195 \| 249 | 1242 \| 328 | 2.49 |
+| 11 | 154 \| 164 | 80038 \| 80038 | 264 \| 689 | 512 \| 498 | 0.65 |
+| 12 | 57 \| 57 | 1493 \| 1493 | 45 \| 21 | 1629 \| 1046 | 1.57 |
+| 13 | 132 \| 132 | 81424 \| 81424 | 397 \| 817 | 712 \| 491 | 0.85 |
+| 14 | 69 \| 69 | 13801 \| 13801 | 92 \| 137 | 742 \| 604 | 1.13 |
+| 15 | 69 \| 75 | 22775 \| 22279 | 213 \| 323 | 1441 \| 1164 | 1.11 |
+| 16 | 100 \| 100 | 41381 \| 41381 | 421 \| 485 | 422 \| 258 | 1.13 |
+| 17 | 285 \| 3588 | 773 \| 11895 | 39 \| 117 | 151 \| 895 | 0.19 |
+| 18 | 398 \| 410 | 307576 \| 307576 | 1243 \| 3858 | 5526 \| 5026 | 0.76 |
+| 19 | 264 \| 264 | 35 \| 35 | 100 \| 23 | 391 \| 163 | 2.64 |
+| 20 | 4440 \| 4440 | 1082 \| 1082 | 293 \| 62 | 2901 \| 1347 | 2.27 |
+| 21 | 1518 \| 1527 | 281346 \| 281346 | 860 \| 2167 | 4630 \| 3336 | 1.00 |
+| 22 | 2607 \| 2607 | 1207 \| 1230 | 131 \| 44 | 1155 \| 661 | 1.82 |
+
+- All 22 results are those of the one server.
+- **Q17** is cheap because goopg keeps the results of a correlated subquery by its parameters, and so asks the shards once for each part.
+- **Q19, Q20, Q22** send thousands of short statements. A goopg shard needs about twice the instructions of PostgreSQL to parse, plan and start
+  one, and a goopg coordinator about four times to send one.
+- **Q4, Q6, Q10, Q12** read a whole partition on each shard and keep few rows: that is the cost of a sequential scan in goopg.

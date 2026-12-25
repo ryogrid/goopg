@@ -5,7 +5,7 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 usage() {
 	cat >&2 <<'U'
-usage: tpch_all.sh one | setup | attach | check | plans | rows | drop
+usage: tpch_all.sh one | setup | attach | check | plans | analyze | rows | drop
 
   one     make the tables of the scale factor on one server, with rows of SOURCE
   setup   make the tables on the shards and on the coordinator, load them from
@@ -13,6 +13,7 @@ usage: tpch_all.sh one | setup | attach | check | plans | rows | drop
   attach  give another coordinator the shards that setup has filled
   check   run the queries on the coordinator and on the one server and compare
   plans   EXPLAIN (VERBOSE, COSTS OFF) of the queries on the coordinator
+  analyze EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF) of them
   rows    their rows
   drop    drop the schema and the servers of setup, here and on the shards
 
@@ -231,9 +232,13 @@ check)
 	done
 	exit $bad
 	;;
-plans | rows)
+plans | analyze | rows)
 	: "${COORD:?see README.md}"
-	[ "$1" = rows ] && queries "$COORD" "" || queries "$COORD" "explain (verbose, costs off)"
+	case $1 in
+	plans) queries "$COORD" "explain (verbose, costs off)" ;;
+	analyze) queries "$COORD" "explain (analyze, verbose, costs off, timing off)" ;;
+	rows) queries "$COORD" "" ;;
+	esac
 	show
 	;;
 drop)
