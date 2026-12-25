@@ -1201,7 +1201,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		}
 		// Relations created after the backup started live only in the
 		// replayed catalog heaps (M0149-0021).
-		if rerr := rt.RefreshAllCatalogsAfterReplay(); rerr != nil {
+		if rerr := rt.RefreshCatalogAfterReplay(); rerr != nil {
 			logger.Warn("archive recovery: catalog refresh failed", "err", rerr)
 		}
 		// backup_label has done its job: it is renamed so a later start
@@ -1449,9 +1449,9 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 		rt.Pool.SetHotStandby(true)
 		sr.SetAppliedHook(rt.Pool.RefreshStaleBlocks)
 	}
-	sr.SetCatalogReplayHook(func(dbOid uint32) {
-		if err := rt.RefreshCatalogAfterReplay(dbOid); err != nil {
-			logger.Warn("standby replay: catalog refresh failed", "db", dbOid, "err", err)
+	sr.SetCatalogReplayHook(rt.TxnMgr.NextXID(), func() {
+		if err := rt.RefreshCatalogAfterReplay(); err != nil {
+			logger.Warn("standby replay: catalog refresh failed", "err", err)
 		}
 	})
 	for _, o := range opts {
@@ -1470,6 +1470,17 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 		iter.SetEndOfWALAtInvalidRecord()
 		logger.Info("standby mode: starting continuous WAL replay",
 			"start_lsn", iterStartLSN)
+		if rt.Activity != nil {
+			pid := strconv.Itoa(os.Getpid())
+			activity.SetCurrentGoroutine(rt.Activity, rt.Activity.RegisterBackground(activity.StartupIdx, &activity.Backend{
+				PID:          pid,
+				BackendStart: time.Now().UTC().Format(time.RFC3339Nano),
+				State:        activity.StateUndefined,
+				BackendType:  "startup",
+			}))
+			defer rt.Activity.ReleaseBackground(activity.StartupIdx, pid)
+			defer activity.ClearCurrentGoroutine()
+		}
 		if err := sr.Run(ctx, iter); err != nil {
 			// A FATAL during replay stops the server, as the postmaster
 			// shuts down when the startup process fails (M0149-0020).

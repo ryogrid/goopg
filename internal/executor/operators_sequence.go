@@ -624,6 +624,36 @@ func RestoreSequenceFromWAL(p xlog.SequenceStatePayload) {
 	s.mu.Unlock()
 }
 
+// HasSequence reports whether the registry has the sequence of p, with the same
+// definition; the counter may differ.
+func HasSequence(p xlog.SequenceStatePayload) bool {
+	s := LookupSequence(p.Name, p.DBOid)
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	have := s.payloadLocked(p.Current, p.Called)
+	p.Cache = max(p.Cache, 1)
+	p.DBOid = have.DBOid
+	return have == p
+}
+
+// RetainSequences drops the sequences of all databases that are not in keep, by
+// database and name.
+func RetainSequences(keep map[uint32]map[string]bool) {
+	seqRegistry.Range(func(key, v any) bool {
+		s := v.(*seqState)
+		s.mu.Lock()
+		name := s.payloadLocked(0, false).Name
+		s.mu.Unlock()
+		if !keep[s.dbOid][name] {
+			seqRegistry.CompareAndDelete(key, v)
+		}
+		return true
+	})
+}
+
 // loggedHorizonLocked is the last value a logged page state covers. A page
 // that is not yet called covers nothing: its last_value is the value the
 // next nextval hands out, which must still be logged as called (or a crash

@@ -654,7 +654,7 @@ functions and types are right.
 
 **Cost.** Two passes over the tables of the database for each DDL statement; with 3000 tables an `ALTER TABLE` takes 170 ms instead of 134 ms. Nothing below `wal_level = logical`.
 
-**Not covered.** A change that another transaction makes between a DDL and its commit is decoded with the new definition. A running standby does not see an `ALTER` of a table that it knows (`RefreshCatalogAfterReplay`), so it decodes the changes after the last DDL with the old names until it is restarted.
+**Not covered.** A change that another transaction makes between a DDL and its commit is decoded with the new definition.
 
 ## 22. Objects in pg_temp
 

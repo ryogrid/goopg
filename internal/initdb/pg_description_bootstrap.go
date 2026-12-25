@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/executor"
@@ -102,7 +101,7 @@ func writeDescriptionIndex(dataDir string, dirs []string, file string, rows []pg
 
 // reloadCommentsFromHeap reads pg_description of one database, or the shared
 // pg_shdescription for database 0.
-func reloadCommentsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32, committedOnly bool) error {
+func reloadCommentsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog xidStatus, heapDBOid uint32) error {
 	relOID, name, cols := uint32(2609), "pg_description", executor.PGDescriptionColumnsPG18()
 	if heapDBOid == 0 {
 		relOID, name, cols = 2396, "pg_shdescription", executor.PGShdescriptionColumnsPG18()
@@ -117,7 +116,7 @@ func reloadCommentsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 			if heapDBOid != 0 {
 				r.ObjSubID = int32(d[2].Int)
 			}
-			return r, committedOnly, nil
+			return r, false, nil
 		})
 	if err != nil {
 		return err
