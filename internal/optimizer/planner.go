@@ -1848,6 +1848,13 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 // its GOOPG_JOINTREE_PIPELINE selection knob were deleted by M0145-0008's
 // legacy-deletion slices.
 func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
+	// The use is that of s: neither that of its WITH queries nor of the operands of a
+	// set operation, which compares all columns, also those that are not read above.
+	use := plannerSet.subquery
+	plannerSet.subquery = nil
+	if s.SetOp != nil || s.SetOpOperand != nil {
+		use = nil
+	}
 	checkInterrupts(plannerSet.ctx)
 	tupleFraction := plannerSet.TupleFraction
 	plannerSet.TupleFraction = 0
@@ -2349,8 +2356,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		!mayNeedAggregateStage(s, cat) && !needsWindowStage(s)
 	plannerSet.appendrelMember = false
 	plannerSet.appendrelLabel = false
-	use := plannerSet.subquery
-	plannerSet.subquery = nil
 	// The same one-scope bound for the mark of an EXISTS body.
 	existsSublinkBody := plannerSet.existsSublinkBody
 	plannerSet.existsSublinkBody = false
