@@ -245,12 +245,12 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 			keep(rv, 0)
 		}
 	}
-	expandScope(s, ctx.pulledDerived)
+	expandScope(withoutPulledStars(s, ctx.pulledDerived), ctx.pulledDerived)
 	var expandBodies func([]*pulledDerivedRel)
 	expandBodies = func(pulled []*pulledDerivedRel) {
 		for _, r := range pulled {
 			if r.body != nil {
-				expandScope(r.body, r.inner)
+				expandScope(withoutPulledStars(r.body, r.inner), r.inner)
 			}
 			expandBodies(r.inner)
 		}
@@ -1046,9 +1046,7 @@ func addBareStarOnlyNeededColumns(ctx *resolveContext, s *parser.SelectStmt) {
 			return
 		}
 	}
-	if ctx.rtScope.hasPlaceHolders() {
-		m["tableoid"] = true
-	}
+	ctx.rtScope.addMarkerNames(m)
 	m[neededBareStarOnlyKey] = true
 	ctx.neededCols = m
 }
