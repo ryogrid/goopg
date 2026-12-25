@@ -5,6 +5,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // This file is the Stage-9 (S2c, design bundle D4.2) SubPlan execution
@@ -198,6 +199,16 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 			}
 			walk(x.Left)
 			walk(x.Right)
+		case *optimizer.SetOp:
+			if x.Op != parser.SetOpUnion || !x.All {
+				kind = rescanRebuild
+				return
+			}
+			if kind == rescanReOpen {
+				kind = rescanCloseOpen
+			}
+			walk(x.Left)
+			walk(x.Right)
 		case *optimizer.NestedLoopIndexJoin:
 			if kind == rescanReOpen {
 				kind = rescanCloseOpen
@@ -317,6 +328,7 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 	case rescanCloseOpen:
 		stat.Rescans++
 		if h.opOpen {
+			keepHashTables(h.op, true)
 			_ = h.op.Close()
 			h.opOpen = false
 		}
@@ -353,6 +365,7 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 // close tears down the handle's operator (idempotent).
 func (h *subPlanHandle) close() {
 	if h.built && h.op != nil {
+		keepHashTables(h.op, false)
 		_ = h.op.Close()
 	}
 	h.op = nil
