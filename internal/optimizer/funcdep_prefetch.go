@@ -45,7 +45,7 @@ func prefetchFuncDepPassthroughs(s *parser.SelectStmt, agg *aggregateSurface) {
 	// is a GROUP BY expression, and descending into it would add
 	// `i_item_desc` (determined by the item primary key) for nothing.
 	isGroupKey := func(e parser.Expr) bool {
-		_, ok := agg.groupByBound[boundGroupKey(e, agg.input)]
+		_, ok := agg.groupSlot(e)
 		return ok
 	}
 	for _, t := range s.Targets {
