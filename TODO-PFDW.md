@@ -452,6 +452,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-96 (done) A Gather or Gather Merge on the inner side of a lateral nested loop, which is opened once for each outer row, hung at the second Open (0% CPU, not ended by statement_timeout), with default settings too.
 - [x] P17-99 (done) `SELECT k FROM (SELECT count(*) AS k, max(s) AS s FROM t EXCEPT SELECT …) x`: an aggregate that is not read above was dropped although EXCEPT, INTERSECT or UNION compares it, or the statement of the subquery reads it from its WITH query
 - [x] P17-98 (done) A parallel nested loop whose inner side has a bitmap scan (a join without an equality) returned each row once for each participant, with default settings too: the executor refused to divide the outer scan, the planner did not.
+- [x] P17-97 (done) The leader of a parallel plan or of a cooperative hash build waited for the rows of its workers without looking at the interrupt: when a worker did not end its channel (P17-96), statement_timeout, a cancel, pg_terminate_backend and a fast shutdown did not end the statement either.
 - [x] P17-87 (done) An EXISTS or IN with two equalities lost one of them if its table was joined, made unique, before the tables of the other side: too many rows
 - [x] P15-83 (done) `extract(...)` was an integer: `extract(year from d)/2` lost its fraction and `date_part('second', ts)` was stored as 4 for 3.5
 - [x] P15-84 (done) `CASE WHEN c THEN numeric ELSE 1 END / 2` divides as integers where the ELSE branch is taken

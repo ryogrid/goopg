@@ -8,10 +8,9 @@ package executor
 // path reaches this with no slab changes at all, and each worker builds its own
 // operator tree from the shared (read-only) plan.
 //
-// The three things that are easy to get wrong here, all in Close:
+// The two things that are easy to get wrong here, both in Close
+// (ParallelGroup.Shutdown):
 //
-//   - drain BEFORE joining, or a worker blocked on a channel send never
-//     observes cancellation and Close deadlocks;
 //   - join on EVERY path — early LIMIT, error, cancellation — because worker
 //     lifetime is strictly nested inside the statement (the statement arena is
 //     released by a defer in the dispatcher and cascades to worker arenas);
@@ -116,10 +115,6 @@ type gatherOp struct {
 	closed   bool
 	drainErr error
 	launched int
-
-	// closerStarted records that the goroutine which closes o.ch is running.
-	// Open guarantees it before returning on ANY path — see startChannelCloser.
-	closerStarted bool
 
 	// leaderRuns / leaderChild implement parallel_leader_participation: the
 	// leader executes a share of the partial plan itself before falling back
@@ -286,7 +281,7 @@ func (o *gatherOp) reset() {
 	_ = o.Close()
 	o.group, o.ch, o.parallelClaimSet = nil, nil, nil
 	o.cur, o.curTIDs, o.curIdx = nil, nil, 0
-	o.closed, o.closerStarted, o.selfCancelled, o.leaderRuns = false, false, false, false
+	o.closed, o.selfCancelled, o.leaderRuns = false, false, false
 	o.drainErr, o.workerTables = nil, nil
 }
 
@@ -326,16 +321,12 @@ func (o *gatherOp) Open(ctx *Context) error {
 	// and the goroutine launches (which is the publication edge that makes
 	// unlocked reads of the tables safe).
 	if err := o.prebuildHashJoins(ctx); err != nil {
-		// No worker has been launched yet, so Wait returns at once — but the
-		// closer still has to run, or Close's drain has nothing to end it.
-		o.startChannelCloser()
 		return err
 	}
 
 	// S5.6: pre-build the bitmap scan (if any) so workers share the result
 	// rather than each running their own index scan.
 	if err := o.prebuildBitmap(ctx, o.plan.Child, o.buildChild, o.prebuildScope()); err != nil {
-		o.startChannelCloser()
 		return err
 	}
 
@@ -343,7 +334,6 @@ func (o *gatherOp) Open(ctx *Context) error {
 	// hands them the values (ExecInitParallelPlan's initParam).
 	initPlans, err := prepareWorkerInitPlans(ctx, o.plan.Child)
 	if err != nil {
-		o.startChannelCloser()
 		return err
 	}
 
@@ -387,18 +377,12 @@ func (o *gatherOp) Open(ctx *Context) error {
 	}
 
 	// Close the channel once every worker has finished, so Next() sees a clean
-	// end-of-stream rather than having to count workers.
-	//
-	// This starts HERE — after the last group.Go, before anything that can
-	// still fail — and not at the end of Open, because Close's drain loop
-	// (`for range o.ch`) terminates only when someone closes o.ch. When the
-	// closer was started last, every error return below skipped it and left a
-	// live channel with no closer: the statement then hung forever INSIDE
-	// Close, at 0 % CPU, with the real error never reaching the client. That
-	// is what M0127-P5.9's Q17 "hang" was — >20 min parked in gatherOp.Close
-	// while the workers had all exited. The invariant is now: once o.ch
-	// exists, a closer for it exists on every path out of Open.
-	o.startChannelCloser()
+	// end-of-stream rather than having to count workers. After the last
+	// group.Go: an empty group's Wait returns immediately.
+	go func(group *ParallelGroup, ch chan rowBatch) {
+		_ = group.Wait()
+		close(ch)
+	}(o.group, o.ch)
 
 	if o.leaderRuns {
 		// EX0-03b: leader instrumented site — fresh table into slot n.
@@ -423,26 +407,6 @@ func (o *gatherOp) Open(ctx *Context) error {
 	}
 
 	return nil
-}
-
-// startChannelCloser closes o.ch once every launched worker has finished, so
-// Next() sees a clean end-of-stream rather than having to count workers, and so
-// Close's drain always terminates.
-//
-// Idempotent, and it MUST be called after the last group.Go: an empty group's
-// Wait returns immediately, so starting it earlier would close the channel out
-// from under a worker that has not sent yet (a send on a closed channel panics
-// the process, since the panic happens in a goroutine the connection's
-// recover() does not cover).
-func (o *gatherOp) startChannelCloser() {
-	if o.closerStarted {
-		return
-	}
-	o.closerStarted = true
-	go func() {
-		_ = o.group.Wait()
-		close(o.ch)
-	}()
 }
 
 // runWorker builds this worker's own operator tree and streams materialised
@@ -570,7 +534,10 @@ func (o *gatherOp) Next() (TupleSlot, error) {
 			o.leaderChild = nil
 			continue
 		}
-		batch, ok := <-o.ch
+		batch, ok, err := receiveRow(o.ctx, o.ch)
+		if err != nil {
+			return nil, err
+		}
 		if !ok {
 			// Every worker has finished and the closer has run, so the
 			// group's error is settled.
@@ -606,16 +573,9 @@ func (o *gatherOp) Close() error {
 		o.leaderChild = nil
 	}
 
-	// Order matters and is the whole reason this method is interesting.
-	// 1. Cancel, so workers stop producing.
+	// Worker lifetime is strictly nested inside the statement.
 	o.selfCancelled = true
-	o.group.Cancel()
-	// 2. Drain, so a worker blocked mid-send can observe the cancellation.
-	//    Skipping this is the classic Go shutdown deadlock.
-	for range o.ch { //nolint:revive // draining for shutdown, values discarded
-	}
-	// 3. Join. Worker lifetime is strictly nested inside the statement.
-	err := o.group.Wait()
+	err := o.group.Shutdown()
 
 	// EX0-03b (new): fold the per-site fresh tables post-join (the Wait
 	// above supplies the happens-before edge) into the Context-keyed
@@ -624,9 +584,9 @@ func (o *gatherOp) Close() error {
 	foldPrebuildStats(o.ctx, o.prebuildTable)
 	o.prebuildTable = nil
 
-	// 4. Fold per-worker notices back, then release the arenas the leader
-	//    allocated. Both happen after the join, which supplies the
-	//    happens-before edge.
+	// Fold per-worker notices back, then release the arenas the leader
+	// allocated. Both happen after the join, which supplies the
+	// happens-before edge.
 	for _, w := range o.workers {
 		MergeWorkerContext(o.ctx, w)
 	}
