@@ -11908,6 +11908,13 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 	if idx, ok := agg.groupSlot(e); ok {
 		return &ColumnRef{pos: e.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
 	}
+	if len(agg.groupByPruned) > 0 && agg.groupByPruned[boundGroupKey(e, agg.input)] {
+		// It is grouped (check_ungrouped_columns), but it is a constant since a
+		// subquery has been pulled up.
+		if r, err := resolveExpr(e, agg.input); err == nil && !readsOwnRow(r) {
+			return r, nil
+		}
+	}
 	switch x := e.(type) {
 	case *starItem:
 		out, missing := agg.groupedColumns(x.value, 0)

@@ -1,3 +1,4 @@
+create schema unread; set search_path to unread;
 create table a (id int primary key, v int, w text); create table b (id int primary key, v int, w text);
 insert into a select i, i % 10, i from generate_series(1, 1000) i; insert into b select i, i % 7, i from generate_series(1, 1000) i;
 vacuum analyze a, b;

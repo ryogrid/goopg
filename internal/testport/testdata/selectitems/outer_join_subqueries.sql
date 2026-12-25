@@ -1,5 +1,6 @@
 -- Subqueries and views that are operands of outer joins are pulled up: results.
 set client_min_messages = warning;
+create schema outer_subqueries; set search_path to outer_subqueries;
 create table a(k int, v int); create table b(k int, w int); create table c(k int, x int);
 insert into a values (1,1),(2,null),(3,3),(null,4),(5,5),(5,6);
 insert into b values (1,10),(2,20),(null,30),(5,null),(5,50),(6,60);
@@ -44,7 +45,7 @@ select v, s.w from a left join (select k as sk, w from b where w > 10) s on k = 
 select v, w from a left join (select k, w from b where w > 10) as s(sk) on k = sk order by 1, 2;
 select a.k, b.k, b.w from a left join (select k, w from b where w > 10) b on a.k = b.k order by 1, 2, 3;
 select a.k, b.k from (select k from b) a left join (select k from a) b on a.k = b.k order by 1, 2;
-select public.vb.w from a left join vb on a.k = public.vb.bk order by 1;
+select outer_subqueries.vb.w from a left join vb on a.k = outer_subqueries.vb.bk order by 1;
 select a.k, s from a left join (select k, w from b where w > 10) s on a.k = s.k order by 1, 2;
 select a.k, vb from a left join vb on a.k = vb.bk order by 1, 2;
 select a.k, s.*::text from a left join (select k, w from b where w > 10) s on a.k = s.k order by 1, 2;
