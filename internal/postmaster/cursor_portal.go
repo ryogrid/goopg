@@ -16,7 +16,7 @@ import (
 
 // cursorPortal is the open executor state of a DECLAREd cursor — PG's
 // Portal between PortalStart (DECLARE) and PortalDrop (CLOSE / end of
-// transaction). The plan stays open and each FETCH pulls only the rows it
+// transaction). The first FETCH opens the plan, it stays open and each FETCH pulls only the rows it
 // needs (PortalRunFetch), so the cursor's scan state — its snapshot, its
 // position, the spill files of its tuplestores — lives as long as the cursor,
 // as in PG. Rows already pulled are kept in cursorEntry.Rows (the portal's
@@ -26,8 +26,25 @@ type cursorPortal struct {
 	op   executor.Operator
 	ectx *executor.Context
 	mctx *mmgr.Context
-	// cancel ends the context the plan was opened under.
+	// cancel ends the context the plan was opened under; nil until it is open.
 	cancel context.CancelFunc
+}
+
+// open opens the plan for the statement that needs the first row. An operator
+// here reads the whole input of a hash table, a sort or an aggregate when it is
+// opened, which ExecProcNode does. At the DECLARE that would also keep the
+// shards of a postgres_fdw coordinator from working at the same time: it waits
+// for each DECLARE, and only the FETCH is asynchronous.
+func (p *cursorPortal) open(stmt context.Context) error {
+	// The portal outlives the statement, whose context is cancelled when it
+	// ends; an operator that keeps the context it was opened with keeps the
+	// portal's instead. Until the plan is open a cancel or a timeout of the
+	// statement ends the portal's context too.
+	c := newPortalOpenContext()
+	p.ectx.Ctx, p.cancel = c, c.cancel
+	opened := c.follow(stmt)
+	defer opened()
+	return p.op.Open(p.ectx)
 }
 
 // newCursorContext derives the cursor's executor context from the DECLARE
@@ -98,7 +115,10 @@ func (p *cursorPortal) close(abort bool) {
 		cancel()
 	}
 	p.ectx.Ctx = ctx
-	_ = p.op.Close()
+	if p.cancel != nil {
+		_ = p.op.Close()
+	}
+	p.ectx.EndForeignScans()
 	p.ectx.CloseSubPlans()
 	p.ectx.ReleaseSpillFiles()
 	if p.mctx != nil {
@@ -124,8 +144,15 @@ func fillCursor(ctx context.Context, stmt *executor.Context, cur *cursorEntry, w
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	p.ectx.Ctx = ctx
 	defer forwardPortalNotices(p.ectx, stmt)
+	if p.cancel == nil && (want < 0 || len(cur.Rows) < want) {
+		if err := p.open(ctx); err != nil {
+			p.close(true)
+			cur.portal = nil
+			return err
+		}
+	}
+	p.ectx.Ctx = ctx
 	for want < 0 || len(cur.Rows) < want {
 		slot, err := p.op.Next()
 		if err == executor.EOF {

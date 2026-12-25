@@ -3818,8 +3818,8 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 	return w.WriteCommandComplete(fmt.Sprintf("FETCH %d", n))
 }
 
-// openCursor plans the cursor's SELECT and opens the plan (PortalStart),
-// keeping it as the cursor's portal; FETCH pulls rows from it on demand and
+// openCursor plans the cursor's SELECT and locks its relations (PortalStart),
+// keeping the plan as the cursor's portal, which the first FETCH opens; FETCH pulls rows from it on demand and
 // the end of the transaction runs or drops it (preCommitPortals, dropPortals).
 // M0149-0031b.
 func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query parser.Stmt, sessMctx *mmgr.Context) error {
@@ -3863,23 +3863,13 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 	}
 	cur.tables = executor.FindCursorTables(ectx, op)
 	mctx := mmgr.Acquire(sessMctx, mmgr.KindStmt)
-	portal := &cursorPortal{op: op, ectx: newCursorContext(ectx, mctx), mctx: mctx}
-	// The portal outlives the DECLARE message, whose query context is
-	// cancelled when it ends; an operator that keeps the context it was
-	// opened with keeps the portal's instead. Opening a plan can take long (a
-	// sort or an aggregate reads its input then), so until it is open a cancel
-	// or a timeout of DECLARE ends the portal's context too.
-	open := newPortalOpenContext()
-	portal.ectx.Ctx, portal.cancel = open, open.cancel
-	opened := open.follow(ectx.Ctx)
-	openErr := op.Open(portal.ectx)
-	opened()
-	if openErr != nil {
-		portal.close(true)
-		return openErr
-	}
 	cur.Schema = op.Schema()
-	cur.portal = portal
+	cur.portal = &cursorPortal{op: op, ectx: newCursorContext(ectx, mctx), mctx: mctx}
+	if err := executor.BeginForeignScans(cur.portal.ectx, node); err != nil {
+		cur.portal.close(true)
+		cur.portal = nil
+		return err
+	}
 	return nil
 }
 

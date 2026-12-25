@@ -177,6 +177,9 @@ type Context struct {
 	subqCacheScoped *kvcache.Cache
 	subqCacheScope  int // OuterRows len for subqCacheScoped's entries
 
+	// begunScans are the foreign scans that BeginForeignScans has begun.
+	begunScans map[*optimizer.ForeignScan]ForeignScanState
+
 	// inListConsts holds each literal value-list IN's evaluated items for
 	// the statement (inListItems, expr.go).
 	inListConsts map[*optimizer.InExpr]*inListConst
