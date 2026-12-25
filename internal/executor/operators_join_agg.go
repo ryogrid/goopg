@@ -64,6 +64,10 @@ type joinOp struct {
 	// returns its projected result slot the same way (M0122-0012 slice 37).
 	nlEmitBorrowed bool
 
+	// replayBorrowed is set by the same descent: the probe rows of a spilled batch
+	// are read back into one row (batchReplayOp).
+	replayBorrowed bool
+
 	// M0036 lazy-output state (hash join only)
 	lazyHash     map[string][]Row // build-side hash table
 	// int64 fast-path (cost-model ch.14): when the build-side keys are
@@ -777,6 +781,9 @@ func (o *joinOp) adoptProbeSide(probeIsLeft bool) error {
 	o.probeEOF = false
 	o.fillSweepReset()
 	if o.batches != nil {
+		if err := o.batches.joinBatches(o); err != nil {
+			return err
+		}
 		o.batches.nbatchOutstart = o.batches.nbatch
 	}
 	o.armProbeDefer()
@@ -830,6 +837,9 @@ func (o *joinOp) openProbeSide(ctx *Context, probeIsLeft bool) error {
 	// empty batch from one whose saved rows a later doubling has re-assigned
 	// (PG's nbatch_outstart, nodeHashjoin.c rule 3).
 	if o.batches != nil {
+		if err := o.batches.joinBatches(o); err != nil {
+			return err
+		}
 		o.batches.nbatchOutstart = o.batches.nbatch
 	}
 	o.armProbeDefer()
@@ -2066,7 +2076,7 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 		// pushed it past the current batch. The stored hash settles it
 		// without evaluating a key expression.
 		if bs := o.batches; bs != nil && bs.replaying {
-			routed, rerr := bs.routeProbeRow(bs.replayHash, slotRow(probeSlot))
+			routed, rerr := bs.routeProbeRow(o, bs.replayHash, probeSlot)
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -2134,7 +2144,7 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 					if err := o.finishProbe(); err != nil {
 						return nil, err
 					}
-					routed, rerr := bs.routeProbeRow(joinBatchHash(kd), slotRow(probeSlot))
+					routed, rerr := bs.routeProbeRow(o, joinBatchHash(kd), probeSlot)
 					if rerr != nil {
 						return nil, rerr
 					}
@@ -2161,7 +2171,7 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 				if err := o.finishProbe(); err != nil {
 					return nil, err
 				}
-				routed, rerr := bs.routeProbeRow(hashKeyString(key), slotRow(probeSlot))
+				routed, rerr := bs.routeProbeRow(o, hashKeyString(key), probeSlot)
 				if rerr != nil {
 					return nil, rerr
 				}

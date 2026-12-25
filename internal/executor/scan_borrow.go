@@ -188,6 +188,7 @@ func markScanBorrowChain(op Operator) {
 				op = o.left
 				continue
 			}
+			o.replayBorrowed = true
 			op = joinBorrowProbeChild(o)
 		case *nestedLoopIndexJoinOp:
 			// The parameterised nested loop copies only the outer row's

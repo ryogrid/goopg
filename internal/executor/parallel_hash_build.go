@@ -107,6 +107,9 @@ func (o *joinOp) captureSharedBuild(probeIsLeft bool) (*sharedHashBuild, error) 
 		buildRowsCounted:  o.buildRowsCounted,
 	}
 	if o.batches != nil {
+		if err := o.batches.joinBatches(o); err != nil {
+			return nil, err
+		}
 		d, err := o.batches.freezeForSharing()
 		if err != nil {
 			return nil, err

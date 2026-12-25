@@ -471,6 +471,13 @@ func narrowJoinWidths(p *Path) {
 	if p.NCols > 0 {
 		return
 	}
+	// M0146-0234: the joinrel's own build_joinrel_tlist triple, the same for
+	// every path of the rel (rule 3), when it could be derived. That includes a
+	// partitionwise join's Append and a join on a foreign server.
+	if p.Rel != nil && p.Rel.joinNarrow.ok {
+		p.Rel.joinNarrow.applyTo(p)
+		return
+	}
 	// An explicit WHITELIST, never "has two children" and never "has a
 	// Jointype". `parser.JoinInner` is the ZERO VALUE, and `PathSetOp` has
 	// exactly two children, so either of those tests would read a set-op as an
@@ -481,12 +488,6 @@ func narrowJoinWidths(p *Path) {
 		return
 	}
 	if len(p.Children) != 2 {
-		return
-	}
-	// M0146-0234: the joinrel's own build_joinrel_tlist triple, the same for
-	// every path of the rel (rule 3), when it could be derived.
-	if p.Rel != nil && p.Rel.joinNarrow.ok {
-		p.Rel.joinNarrow.applyTo(p)
 		return
 	}
 	outer, inner := p.Children[0], p.Children[1]
