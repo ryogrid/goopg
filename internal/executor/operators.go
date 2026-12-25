@@ -132,11 +132,8 @@ func (o *valuesOp) Open(ctx *Context) error {
 			} else {
 				o.rows = rematerialiseVirtualRows(ctx, o.plan)
 			}
-		} else if tbl.Name == "pg_extension" && ctx != nil && ctx.ExtensionRows != nil {
-			// pg_extension is per-database: use the per-connection,
-			// database-scoped lister so an extension installed in one database
-			// is invisible in another. M0110-0003 (AC-002 gap #7c).
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.ExtensionRows())
+		} else if rows, ok := databaseRows(ctx, tbl.Name); ok {
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, rows)
 		} else if tbl.Name == "pg_timezone_abbrevs" && tbl.Schema == "pg_catalog" && ctx != nil {
 			// pg_timezone_abbrevs_zone reads the session's TimeZone.
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, catalog.TimezoneAbbrevRows(timeZoneFromCtx(ctx), abbrevSetFromCtx(ctx)))
@@ -208,72 +205,6 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// statistics (pg_statistic), which the static DefaultDBOid VirtualRows
 			// fallback cannot scope. M0122-0003.
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, fetchStatsRows(ctx))
-		} else if tbl.Name == "pg_class" && ctx != nil && ctx.PgClassRows != nil {
-			// pg_class must list the connecting database's own tables/indexes,
-			// not always DefaultDBOid's — use the per-connection, dbOid-scoped
-			// lister. M0122-0007 4e.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgClassRows())
-		} else if tbl.Name == "pg_indexes" && ctx != nil && ctx.PgIndexesRows != nil {
-			// pg_indexes must list the connecting database's own indexes, not
-			// always DefaultDBOid's — mirrors the pg_class branch above.
-			// M0122-0007 4e follow-up 24.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgIndexesRows())
-		} else if tbl.Name == "pg_tables" && ctx != nil && ctx.PgTablesRows != nil {
-			// pg_tables must list the connecting database's own tables, not
-			// always DefaultDBOid's — mirrors the pg_class branch above.
-			// M0122-0007 4e follow-up 24.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgTablesRows())
-		} else if tbl.Name == "pg_constraint" && ctx != nil && ctx.PgConstraintRows != nil {
-			// pg_constraint must list the connecting database's own
-			// tables'/indexes' constraints, not always DefaultDBOid's —
-			// mirrors the pg_class branch above. M0122-0007 4e follow-up 25.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgConstraintRows())
-		} else if tbl.Name == "pg_index" && ctx != nil && ctx.PgIndexRows != nil {
-			// pg_index must list the connecting database's own indexes, not
-			// always DefaultDBOid's — mirrors the pg_constraint branch
-			// above. M0122-0007 4e follow-up 26.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgIndexRows())
-		} else if tbl.Name == "pg_attrdef" && ctx != nil && ctx.PgAttrdefRows != nil {
-			// pg_attrdef must list the connecting database's own tables'
-			// column defaults, not always DefaultDBOid's — mirrors the
-			// pg_index branch above. M0122-0007 4e follow-up 27.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, shownAttrdefRows(ctx, ctx.PgAttrdefRows()))
-		} else if tbl.Name == "pg_depend" && ctx != nil && ctx.PgDependRows != nil {
-			// pg_depend must list the connecting database's own dependency
-			// rows, not always DefaultDBOid's — mirrors the pg_attrdef
-			// branch above. M0122-0007 4e follow-up 27.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, append(ctx.PgDependRows(), typeDependRows(ctx)...))
-		} else if tbl.Name == "pg_inherits" && ctx != nil && ctx.PgInheritsRows != nil {
-			// pg_inherits must list the connecting database's own
-			// inheritance/partition parent-child rows, not always
-			// DefaultDBOid's — mirrors the pg_depend branch above.
-			// M0122-0007 4e follow-up 28.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgInheritsRows())
-		} else if tbl.Name == "pg_policy" && ctx != nil && ctx.PgPolicyRows != nil {
-			// pg_policy must list the connecting database's own tables' RLS
-			// policies, not always DefaultDBOid's — mirrors the pg_inherits
-			// branch above. M0122-0007 4e follow-up 29.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgPolicyRows())
-		} else if tbl.Name == "pg_trigger" && ctx != nil && ctx.PgTriggerRows != nil {
-			// pg_trigger must list the connecting database's own tables'
-			// triggers, not always DefaultDBOid's — mirrors the pg_policy
-			// branch above. M0122-0007 4e follow-up 30.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgTriggerRows())
-		} else if tbl.Name == "pg_rewrite" && ctx != nil && ctx.PgRewriteRows != nil {
-			// pg_rewrite must list the connecting database's own tables'
-			// CREATE RULE DO-NOTHING rules, not always DefaultDBOid's —
-			// mirrors the pg_trigger branch above. M0122-0007 4e follow-up 31.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgRewriteRows())
-		} else if tbl.Name == "pg_foreign_table" && ctx != nil && ctx.PgForeignTableRows != nil {
-			// pg_foreign_table must list the connecting database's own
-			// foreign tables, not always DefaultDBOid's — mirrors the
-			// pg_rewrite branch above. M0122-0007 4e follow-up 32.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgForeignTableRows())
-		} else if tbl.Name == "pg_sequence" && ctx != nil && ctx.PgSequenceRows != nil {
-			// pg_sequence must list the connecting database's own
-			// sequences, not always DefaultDBOid's — mirrors the
-			// pg_foreign_table branch above. M0122-0007 4e follow-up 34.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgSequenceRows())
 		} else if tbl.Name == "pg_sequences" && ctx != nil {
 			// pg_sequences must list the connecting database's own sequences,
 			// not always DefaultDBOid's. Unlike pg_sequence (singular) above,
@@ -287,55 +218,12 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// information_schema.sequences mirrors the pg_sequences branch
 			// above. M0122-0007 4e follow-up 35.
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, InformationSchemaSequencesRows(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), ctx.Catalog))
-		} else if tbl.Name == "pg_foreign_server" && ctx != nil && ctx.PgForeignServerRows != nil {
-			// pg_foreign_server must list the connecting database's own
-			// CREATE SERVER'd servers, not always DefaultDBOid's — mirrors
-			// the pg_foreign_table branch above. M0122-0007 4e follow-up 36.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgForeignServerRows())
 		} else if tbl.Name == "pg_user_mappings" && ctx != nil {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, userMappingsViewRows(ctx))
-		} else if tbl.Name == "pg_collation" && ctx != nil && ctx.PgCollationRows != nil {
-			// pg_collation must list the connecting database's own CREATE
-			// COLLATION'd collations, not always DefaultDBOid's — mirrors
-			// the pg_foreign_server branch above. M0122-0007 4e follow-up
-			// (DU-002 round-trip probe unblock).
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgCollationRows())
-		} else if tbl.Name == "pg_conversion" && ctx != nil && ctx.PgConversionRows != nil {
-			// pg_conversion must list the connecting database's own CREATE
-			// [DEFAULT] CONVERSION'd conversions, not always DefaultDBOid's
-			// — mirrors the pg_collation branch above. M0122-0007 4e
-			// follow-up (DU-002 round-trip probe unblock).
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgConversionRows())
-		} else if tbl.Name == "pg_ts_dict" && ctx != nil && ctx.PgTSDictRows != nil {
-			// pg_ts_dict must list the connecting database's own CREATE TEXT
-			// SEARCH DICTIONARY'd dictionaries, not always DefaultDBOid's —
-			// mirrors the pg_conversion branch above. M0122-0007 4e
-			// follow-up (DU-002 round-trip probe unblock).
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgTSDictRows())
-		} else if tbl.Name == "pg_ts_config" && ctx != nil && ctx.PgTSConfigRows != nil {
-			// pg_ts_config must list the connecting database's own CREATE TEXT
-			// SEARCH CONFIGURATION'd configurations, not always DefaultDBOid's
-			// — mirrors the pg_ts_dict branch above. M0122-0007 4e
-			// follow-up (DU-002 round-trip probe unblock).
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgTSConfigRows())
-		} else if tbl.Name == "pg_ts_config_map" && ctx != nil && ctx.PgTSConfigMapRows != nil {
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgTSConfigMapRows())
-		} else if tbl.Name == "pg_publication" && ctx != nil && ctx.PgPublicationRows != nil {
-			// pg_publication must list the connecting database's own CREATE
-			// PUBLICATION'd publications, not always DefaultDBOid's — mirrors
-			// the pg_ts_config branch above. M0119-0004 (DU-002 per-DB
-			// publication scoping).
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgPublicationRows())
 		} else if rows, ok := publicationViewRows(ctx, tbl.Name); ok {
 			// pg_publication_rel / _namespace / _tables, per database too.
 			// M0149-0115.
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, rows)
-		} else if tbl.Name == "pg_subscription" && ctx != nil && ctx.PgSubscriptionRows != nil {
-			// pg_subscription must list the connecting database's own CREATE
-			// SUBSCRIPTION'd subscriptions, not always DefaultDBOid's —
-			// mirrors the pg_publication branch above. M0119-0004 (DU-002
-			// per-DB subscription scoping).
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgSubscriptionRows())
 		} else if tbl.VirtualRows != nil {
 			o.rows = rematerialiseVirtualRows(ctx, o.plan)
 		}

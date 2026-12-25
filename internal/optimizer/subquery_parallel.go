@@ -151,7 +151,8 @@ func spliceField(e Expr, st *sublinkGraftState, s ParallelSettings, anc bool) (E
 	if !ok {
 		return e, false
 	}
-	slots, ok := exprChildSlots(c)
+	var buf [4]exprSlot
+	slots, ok := exprChildSlots(buf[:0], c)
 	if !ok {
 		return e, false
 	}

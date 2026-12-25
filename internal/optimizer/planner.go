@@ -233,7 +233,10 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	if outermost && !st.schemaOnly { // before anything rewrites the statement
 		sp := searchPathOf(cat)
 		if sp == nil || !sp.Resolved {
-			schemas = parser.SchemaRefs(stmt)
+			var locks bool
+			if schemas, locks = parser.SchemaRefsAndLocks(stmt); !locks {
+				st.unlocked = stmt
+			}
 		}
 		if sp != nil && sp.Usage != nil {
 			defer func(was func(string) bool) { sp.Written = was }(sp.Written)
@@ -363,7 +366,7 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 		// The one shape that keeps the flag, unless it locks rows on any level
 		// (max_parallel_hazard_walker: rowMarks) or has a WITH that changes data
 		// (standard_planner). A Gather would also lose the ctid that LockRows needs.
-		if selectTreeHasLocking(s) || hasModifyingCTE(s.With) {
+		if st.unlocked != stmt && selectTreeHasLocking(s) || hasModifyingCTE(s.With) {
 			plannerSet.ParallelStatementOK, plannerSet.MaxParallelWorkersPerGather = false, 0
 		}
 	case *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt, *parser.MergeStmt:
@@ -513,6 +516,11 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 }
 
 // isPlainPlan says that n reads one table, without sublinks.
+func indexesHaveSublinks(bitmap Node) bool {
+	kids, _ := planChildNodes(bitmap)
+	return slices.ContainsFunc(kids, func(n Node) bool { return len(NodeSublinks(n)) > 0 || indexesHaveSublinks(n) })
+}
+
 func isPlainPlan(n Node) bool {
 	for {
 		if len(NodeSublinks(n)) > 0 {
@@ -546,6 +554,8 @@ func isPlainPlan(n Node) bool {
 			n = x.Child
 		case *SeqScan, *IndexScan, *IndexOnlyScan, *TidScan:
 			return true
+		case *BitmapHeapScan:
+			return !indexesHaveSublinks(x)
 		default:
 			return false
 		}
@@ -4831,7 +4841,8 @@ func rebaseExprRefsSeen(e Expr, remap []int, seen *rebased) {
 		}
 		return
 	}
-	slots, _ := exprChildSlots(e)
+	var buf [4]exprSlot
+	slots, _ := exprChildSlots(buf[:0], e)
 	for _, s := range slots {
 		if s.kind == slotSameScope && s.expr != nil {
 			rebaseExprRefsSeen(*s.expr, remap, seen)
@@ -8030,7 +8041,8 @@ func findFirstNestedSRFWith(e Expr, isSRF func(*FuncCall) bool) *FuncCall {
 	if fc, ok := e.(*FuncCall); ok && isSRF(fc) {
 		return fc
 	}
-	slots, _ := exprChildSlots(e)
+	var buf [4]exprSlot
+	slots, _ := exprChildSlots(buf[:0], e)
 	for _, sl := range slots {
 		if sl.kind == slotSameScope && *sl.expr != nil {
 			if f := findFirstNestedSRFWith(*sl.expr, isSRF); f != nil {
@@ -8047,14 +8059,15 @@ func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
 	if e == target {
 		return repl
 	}
-	if slots, ok := exprChildSlots(e); !ok || len(slots) == 0 {
+	if slots, ok := exprChildSlots(nil, e); !ok || len(slots) == 0 {
 		return e
 	}
 	out, ok := shallowCloneExpr(e)
 	if !ok {
 		return e
 	}
-	slots, _ := exprChildSlots(out)
+	var buf [4]exprSlot
+	slots, _ := exprChildSlots(buf[:0], out)
 	for _, sl := range slots {
 		if sl.kind == slotSameScope && *sl.expr != nil {
 			*sl.expr = replaceExprNode(*sl.expr, target, repl)

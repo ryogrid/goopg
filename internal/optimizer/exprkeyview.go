@@ -170,7 +170,8 @@ func replaceExprKeys(e Expr, keys []exprKey, n int, take func(int) bool) (Expr, 
 			return &ColumnRef{pos: e.Pos(), Index: exprKeyPosition(n) + k, Name: keys[k].name, Type: keys[k].typ, SourceTableIdx: 1}, true
 		}
 	}
-	slots, ok := exprChildSlots(e)
+	var buf [4]exprSlot
+	slots, ok := exprChildSlots(buf[:0], e)
 	if !ok || len(slots) == 0 {
 		return e, false
 	}
@@ -191,7 +192,7 @@ func replaceExprKeys(e Expr, keys []exprKey, n int, take func(int) bool) (Expr, 
 	if !ok {
 		return e, false
 	}
-	slots, _ = exprChildSlots(out)
+	slots, _ = exprChildSlots(buf[:0], out)
 	for i, part := range parts {
 		if part != nil {
 			*slots[i].expr = part

@@ -24,6 +24,9 @@ import "sync"
 // is full of ε-productions (every opt_* clause), so clearing is mandatory, not
 // defensive.
 //
+// goyacc's stack has 16 slots, and Parse throws away the bigger one that it makes for a
+// longer condition: 70 kB. So `make gen-parser` sets 64 slots.
+//
 // This file is hand-written on purpose: `make gen-parser` overwrites
 // yacc_parser.go, so the pool must live outside it.
 var parserPool = sync.Pool{New: func() any { return new(yyParserImpl) }}
@@ -37,7 +40,22 @@ func parsePooled(yylex yyLexer) int {
 	// slots alias parse-produced nodes) and the next Get is a plain hit.
 	p.lval = yySymType{}
 	p.char = 0
-	clear(p.stack[:])
+	// Each slot that was used, except the first, holds a state other than 0.
+	used := 1
+	for used < len(p.stack) && p.stack[used].yys != 0 {
+		used++
+	}
+	clear(p.stack[:used])
 	parserPool.Put(p)
 	return rc
+}
+
+// tok3Index is where yyTok3 has the token char. goyacc searches from the start, where
+// the last keywords of the grammar are far behind.
+func tok3Index(char int) int {
+	i := 2 * (char - int(yyTok3[0]))
+	if i < 0 || i >= len(yyTok3) || int(yyTok3[i]) != char {
+		return 0
+	}
+	return i
 }
