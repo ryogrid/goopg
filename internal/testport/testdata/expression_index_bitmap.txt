@@ -1,0 +1,167 @@
+Bitmap Heap Scan on ei  (cost=4.32..18.24 rows=4)
+  Recheck Cond: ((a * 2) = 20)
+  ->  Bitmap Index Scan on ei_a2  (cost=0.00..4.32 rows=4)
+        Index Cond: ((a * 2) = 20)
+Bitmap Heap Scan on ei  (cost=4.32..18.24 rows=4)
+  Recheck Cond: (20 = (a * 2))
+  ->  Bitmap Index Scan on ei_a2  (cost=0.00..4.32 rows=4)
+        Index Cond: ((a * 2) = 20)
+Bitmap Heap Scan on ei  (cost=8.94..143.94 rows=600)
+  Recheck Cond: ((a * 2) < 300)
+  ->  Bitmap Index Scan on ei_a2  (cost=0.00..8.79 rows=600)
+        Index Cond: ((a * 2) < 300)
+Bitmap Heap Scan on ei  (cost=9.81..147.94 rows=539)
+  Recheck Cond: (((a * 2) >= 100) AND ((a * 2) <= 400))
+  Filter: (id > 5)
+  ->  Bitmap Index Scan on ei_a2  (cost=0.00..9.68 rows=539)
+        Index Cond: (((a * 2) >= 100) AND ((a * 2) <= 400))
+Bitmap Heap Scan on ei  (cost=12.96..50.04 rows=12)
+  Recheck Cond: ((a * 2) = ANY ('{20,40,60}'::integer[]))
+  ->  Bitmap Index Scan on ei_a2  (cost=0.00..12.95 rows=12)
+        Index Cond: ((a * 2) = ANY ('{20,40,60}'::integer[]))
+Bitmap Heap Scan on ei  (cost=8.64..34.75 rows=8)
+  Recheck Cond: (((a * 2) = 20) OR ((a * 2) = 40))
+  ->  Bitmap Index Scan on ei_a2  (cost=0.00..8.63 rows=8)
+        Index Cond: ((a * 2) = ANY ('{20,40}'::integer[]))
+Bitmap Heap Scan on ei  (cost=8.84..85.58 rows=32)
+  Recheck Cond: (((a * 2) = 20) OR (lower(t) = 'n5'::text))
+  ->  BitmapOr  (cost=8.84..8.84 rows=33)
+        ->  Bitmap Index Scan on ei_a2  (cost=0.00..4.32 rows=4)
+              Index Cond: ((a * 2) = 20)
+        ->  Bitmap Index Scan on ei_lt  (cost=0.00..4.50 rows=29)
+              Index Cond: (lower(t) = 'n5'::text)
+Bitmap Heap Scan on ei  (cost=12.93..41.92 rows=9)
+  Recheck Cond: ((((a * 2) = 20) OR ((a * 2) = 44)) OR (id = 7))
+  Filter: (((a * 2) = 20) OR ((a * 2) = 44) OR (id = 7))
+  ->  BitmapOr  (cost=12.93..12.93 rows=9)
+        ->  Bitmap Index Scan on ei_a2  (cost=0.00..8.63 rows=8)
+              Index Cond: ((a * 2) = ANY ('{20,44}'::integer[]))
+        ->  Bitmap Index Scan on ei_pkey  (cost=0.00..4.29 rows=1)
+              Index Cond: (id = 7)
+Bitmap Heap Scan on ei  (cost=14.89..86.05 rows=29)
+  Recheck Cond: ((((a * 2) = 20) AND (b = 3)) OR (lower(t) = 'n5'::text))
+  ->  BitmapOr  (cost=14.89..14.89 rows=29)
+        ->  BitmapAnd  (cost=10.38..10.38 rows=1)
+              ->  Bitmap Index Scan on ei_a2  (cost=0.00..4.32 rows=4)
+                    Index Cond: ((a * 2) = 20)
+              ->  Bitmap Index Scan on ei_b  (cost=0.00..5.79 rows=201)
+                    Index Cond: (b = 3)
+        ->  Bitmap Index Scan on ei_lt  (cost=0.00..4.50 rows=29)
+              Index Cond: (lower(t) = 'n5'::text)
+Bitmap Heap Scan on ei  (cost=4.51..75.45 rows=29)
+  Recheck Cond: (lower(t) = 'n5'::text)
+  ->  Bitmap Index Scan on ei_lt  (cost=0.00..4.50 rows=29)
+        Index Cond: (lower(t) = 'n5'::text)
+Index Scan using ei_lt on ei  (cost=0.29..8.31 rows=1)
+  Index Cond: ((lower(t) = 'n5'::text) AND (b = 5))
+Bitmap Heap Scan on ei  (cost=4.67..100.55 rows=50)
+  Recheck Cond: ((a * 2) IS NULL)
+  ->  Bitmap Index Scan on ei_a2  (cost=0.00..4.66 rows=50)
+        Index Cond: ((a * 2) IS NULL)
+Bitmap Heap Scan on ei  (cost=48.85..119.88 rows=30)
+  Recheck Cond: ((b = 5) AND ((a * 2) < 1500))
+  ->  BitmapAnd  (cost=48.85..48.85 rows=30)
+        ->  Bitmap Index Scan on ei_b  (cost=0.00..5.79 rows=201)
+              Index Cond: (b = 5)
+        ->  Bitmap Index Scan on ei_a2  (cost=0.00..42.79 rows=3000)
+              Index Cond: ((a * 2) < 1500)
+Bitmap Heap Scan on ei  (cost=20.79..180.03 rows=166)
+  Recheck Cond: (lower(t) < 'n15'::text)
+  Filter: ((a * 2) < 1000)
+  ->  Bitmap Index Scan on ei_lt  (cost=0.00..20.75 rows=1662)
+        Index Cond: (lower(t) < 'n15'::text)
+Bitmap Heap Scan on ei  (cost=4.67..100.80 rows=50)
+  Recheck Cond: (((a % 50) = 7) AND (b < 50))
+  ->  Bitmap Index Scan on ei_part  (cost=0.00..4.66 rows=50)
+        Index Cond: ((a % 50) = 7)
+Bitmap Heap Scan on ei  (cost=4.67..100.80 rows=48)
+  Recheck Cond: (((a % 50) = 7) AND (b < 50))
+  Filter: (b < 48)
+  ->  Bitmap Index Scan on ei_part  (cost=0.00..4.66 rows=50)
+        Index Cond: ((a % 50) = 7)
+Seq Scan on ei  (cost=0.00..426.75 rows=100)
+  Filter: ((a % 50) = 7)
+Bitmap Heap Scan on ei  (cost=11.02..144.15 rows=285)
+  Recheck Cond: (((a * 2) < 50) OR ((a * 2) < 70))
+  Filter: (b < 90)
+  ->  Bitmap Index Scan on ei_a2  (cost=0.00..10.95 rows=317)
+        Index Cond: ((a * 2) < ANY ('{50,70}'::integer[]))
+Bitmap Heap Scan on ei  (cost=9.01..109.27 rows=54)
+  Recheck Cond: (((a * 2) = 20) OR ((a * 2) IS NULL))
+  ->  BitmapOr  (cost=9.01..9.01 rows=54)
+        ->  Bitmap Index Scan on ei_a2  (cost=0.00..4.32 rows=4)
+              Index Cond: ((a * 2) = 20)
+        ->  Bitmap Index Scan on ei_a2  (cost=0.00..4.66 rows=50)
+              Index Cond: ((a * 2) IS NULL)
+600|5971300
+12|112960
+32|320100
+9|82919
+28|282940
+50|1001275
+54|1038435
+28|279740
+159|1597203
+200|1990600
+18996|189985500
+12915|129227925
+Update on ei
+  ->  Bitmap Heap Scan on ei
+        Recheck Cond: ((a * 2) = 20)
+        ->  Bitmap Index Scan on ei_a2
+              Index Cond: ((a * 2) = 20)
+1790|10|0|N190
+6790|10|0|N490
+11790|10|0|N90
+16790|10|0|N390
+LockRows
+  ->  Bitmap Heap Scan on ei
+        Recheck Cond: ((a * 2) = 22)
+        ->  Bitmap Index Scan on ei_a2
+              Index Cond: ((a * 2) = 22)
+4469
+9469
+14469
+19469
+655
+1355
+2055
+2755
+3455
+4155
+4855
+5555
+6255
+6955
+7655
+8355
+9055
+9755
+10455
+11155
+11855
+12555
+13255
+13955
+14655
+15355
+16055
+16755
+17455
+18155
+18855
+19555
+1790
+6790
+11790
+16790
+Bitmap Heap Scan on nu  (cost=5.83..97.83 rows=200)
+  Recheck Cond: ((a = 7) AND (b < 50))
+  ->  Bitmap Index Scan on nu_a  (cost=0.00..5.79 rows=200)
+        Index Cond: (a = 7)
+Bitmap Heap Scan on nu  (cost=5.83..97.33 rows=200)
+  Recheck Cond: (b = 3)
+  ->  Bitmap Index Scan on nu_b  (cost=0.00..5.78 rows=200)
+        Index Cond: (b = 3)
+Seq Scan on nu  (cost=0.00..339.00 rows=200)
+  Filter: (b = 3)

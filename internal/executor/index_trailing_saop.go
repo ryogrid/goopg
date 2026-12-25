@@ -19,7 +19,7 @@ import (
 // trailingSAOPPred is `ref = ANY (Elems)` AND each column qual, over ref.
 // With no Elems (M0148-0001c3a5 (a): plain comparisons on the column, no
 // array) it is the column quals alone.
-func trailingSAOPPred(ref *optimizer.ColumnRef, ts *optimizer.TrailingSAOP) optimizer.Expr {
+func trailingSAOPPred(ref optimizer.Expr, ts *optimizer.TrailingSAOP) optimizer.Expr {
 	var pred optimizer.Expr
 	if len(ts.Elems) > 0 {
 		pred = &optimizer.InExpr{Operand: ref, List: append([]optimizer.Expr(nil), ts.Elems...),
@@ -59,8 +59,8 @@ func indexKeyDecodable(ctx *Context, tbl *catalog.Table, idx *catalog.Index) boo
 		return true
 	}
 	blobKey := ctx.pgIndexKeyDesc(idx) == nil
-	for _, colName := range idx.Columns {
-		col, ok := ctx.Catalog.LookupColumn(tbl, colName)
+	for i := range idx.Columns {
+		col, ok := indexKeyColumnAt(ctx, tbl, idx, i)
 		if !ok {
 			continue // the decode path reports this one itself
 		}
@@ -115,7 +115,7 @@ func newIndexColumnCheck(ctx *Context, tbl *catalog.Table, idx *catalog.Index, p
 	}
 	blob := make([]catalog.Column, 0, pos+1)
 	for i := 0; i <= pos; i++ {
-		col, ok := ctx.Catalog.LookupColumn(tbl, idx.Columns[i])
+		col, ok := indexKeyColumnAt(ctx, tbl, idx, i)
 		if !ok {
 			return nil, fmt.Errorf("index column %q not on the table", idx.Columns[i])
 		}

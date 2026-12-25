@@ -35,12 +35,12 @@ type indexProbeForm struct {
 	tried bool
 }
 
-// colAt is ctx.Catalog.LookupColumn(table, name) for key position i, cached.
-func (f *indexProbeForm) colAt(ctx *Context, table *catalog.Table, name string, i int) (*catalog.Column, bool) {
-	if i < len(f.cols) && f.cols[i] != nil && f.cols[i].Name == name {
+// colAt is indexKeyColumnAt(ctx, table, idx, i), cached.
+func (f *indexProbeForm) colAt(ctx *Context, table *catalog.Table, idx *catalog.Index, i int) (*catalog.Column, bool) {
+	if i < len(f.cols) && f.cols[i] != nil && f.cols[i].Name == idx.Columns[i] {
 		return f.cols[i], true
 	}
-	col, ok := ctx.Catalog.LookupColumn(table, name)
+	col, ok := indexKeyColumnAt(ctx, table, idx, i)
 	if !ok {
 		return nil, false
 	}

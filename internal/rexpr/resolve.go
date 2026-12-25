@@ -845,6 +845,10 @@ func commonTypmod(typ uint32, ns []Node) int32 {
 }
 
 func (r *resolver) caseExpr(x *optimizer.CaseExpr) Node {
+	if x.PlaceHolder {
+		n := r.expr(x.Whens[0].Then)
+		return &Other{Base: Base{TypeOID: n.Type(), TypeMod: n.Typmod()}, Kind: "PlaceHolderVar", Args: []Node{n}}
+	}
 	c := &CaseExpr{}
 	if x.Operand != nil {
 		arg := r.expr(x.Operand)

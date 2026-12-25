@@ -123,5 +123,9 @@ Each can be merged alone and is tested against plans of 18.3 (`testdata/expressi
 6. **Local plans**: merge joins over the order of an expression key, ordered paths of partitions, index-only scans of `(a * 2, a)`, `20 = a * 2` printed commuted, equalities implied
    by a class with a function call (`lower(b.t) = a.x AND a.x = 'foo'`; `ecMemberIdent` refuses calls).
 
+State on 2026-12-25: steps 1 to 5 are done, `max(a * 2)` included, and of step 6 the merge joins and the ordered paths of partitions and of the members of
+UNION ALL. Open are index-only scans that return or test an expression key, and the equalities implied by a class with a function call. Neither sends anything
+else to a shard. (An index-only scan that returns only plain columns of such an index, `count(b)` with an index on `(a + b, b)`, exists.)
+
 Not in this task: support functions for `LIKE` on expressions (only if the column case has it already it comes by itself), extended statistics on
 expressions (`CREATE STATISTICS … ON (a * 2)`), skip scans over an expression key.

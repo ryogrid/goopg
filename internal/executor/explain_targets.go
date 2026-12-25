@@ -86,7 +86,11 @@ func (reg *subPlanReg) computedKeyText(key optimizer.Expr, input optimizer.Node,
 	if !known {
 		return "", false
 	}
-	return forceParen(reg.exprText(key, input, theHash, qualify)), true
+	text := reg.exprText(key, input, theHash, qualify)
+	if isPlaceHolder(key) {
+		return text, true
+	}
+	return forceParen(text), true
 }
 
 func emitHashOutput(rows *[]Row, input optimizer.Node, indent int, opts parser.ExplainOptions, reg *subPlanReg) {

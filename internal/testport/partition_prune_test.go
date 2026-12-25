@@ -193,6 +193,15 @@ func TestPort_IndexExpressionStats(t *testing.T) {
 	}
 }
 
+// TestPort_ExpressionIndex: conditions on the expressions of an index use it, with the
+// plans and the rows of PostgreSQL, also after every kind of change of the table.
+func TestPort_ExpressionIndex(t *testing.T) {
+	comparePlans(t, "expression_index")
+	comparePlans(t, "expression_index_bitmap")
+	comparePlans(t, "expression_index_join")
+	comparePlans(t, "expression_index_order")
+}
+
 // TestPort_PartitionConstraintExclusion runs random conditions over the tables of
 // constraint_exclusion.sql, which have random CHECK constraints. A line of
 // constraint_exclusion.txt has the setting of constraint_exclusion, the table, the
