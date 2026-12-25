@@ -88,14 +88,27 @@ func TestPort_PostgresFdwRoundTrips(t *testing.T) {
 		slices.Sort(sent)
 		return rows, sent
 	}
-	// An EXISTS that stays a subquery is not planned without remote estimates.
-	t.Run("kept EXISTS", func(t *testing.T) {
-		query := "select o_orderkey from orders_0 where o_orderkey < 9 and exists (select 1 from lineitem_0 where l_orderkey = o_orderkey and random() < 2) order by 1"
-		_, want := ask(pg, "coordinator", query)
-		if _, sent := ask(goopg, "postgres", query); !slices.Equal(sent, want) {
-			t.Errorf("messages differ from PostgreSQL's:\n%s", scriptDiff(t, strings.Join(want, "\n")+"\n", strings.Join(sent, "\n")+"\n"))
-		}
-	})
+	for name, query := range map[string]string{
+		// An EXISTS that stays a subquery is not planned without remote estimates.
+		"kept EXISTS": "select o_orderkey from orders_0 where o_orderkey < 9 and exists (select 1 from lineitem_0 where l_orderkey = o_orderkey and random() < 2) order by 1",
+		// Read once, not for each order.
+		"OR EXISTS":                 "select count(*) from orders_0 where o_custkey = 7 or exists (select 1 from lineitem_1 where l_orderkey = o_orderkey + 1 and l_quantity > 40)",
+		"OR NOT EXISTS":             "select count(*) from orders where o_custkey = 7 or not exists (select 1 from lineitem where l_orderkey = o_orderkey and l_linenumber = o_custkey and l_shipmode = 'MAIL')",
+		"EXISTS in the target list": "select sum(case when exists (select 1 from orders where o_custkey = c_custkey and o_totalprice > 90000) then 1 else 2 end) from customer",
+	} {
+		t.Run(name, func(t *testing.T) {
+			wantRows, want := ask(pg, "coordinator", query)
+			rows, sent := ask(goopg, "postgres", query)
+			if rows != wantRows {
+				t.Errorf("goopg %s, PostgreSQL %s", rows, wantRows)
+			}
+			t.Logf("%d messages, PostgreSQL %d", len(sent), len(want))
+			// The partitions of a table share the hash table here.
+			if len(sent) > len(want) || name != "OR NOT EXISTS" && !slices.Equal(sent, want) {
+				t.Errorf("messages differ from PostgreSQL's:\n%s", scriptDiff(t, strings.Join(want, "\n")+"\n", strings.Join(sent, "\n")+"\n"))
+			}
+		})
+	}
 	name := ""
 	for _, line := range strings.Split(string(text), "\n") {
 		if n, ok := strings.CutPrefix(line, `\echo === `); ok {
