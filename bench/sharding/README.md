@@ -75,3 +75,29 @@ are one run, the last three another; compare within a run. The rows were equal e
 | 3 shards of 3 partitions, PostgreSQL / goopg coordinator | 2108 / 1905 | 241 / 235 | 608 / 630 | 182 / 201 |
 
 Shards on machines of their own have not been measured. Loading into goopg shards took 450 s in this setup, into PostgreSQL shards 91 s.
+
+# All 22 queries of TPC-H
+
+`tpch_all.sh` puts all eight tables over the shards: `orders` and `lineitem` partitioned by the hash or by ranges of the order key, `part` and
+`partsupp` by the part key, `customer` by its key. `supplier`, `nation` and `region` are not partitioned: they are foreign tables of the first
+shard, or with `SMALL=local` tables of the coordinator. The queries are in `all.sql`, with the parameters of the validation run of the
+specification. The right answers come from one PostgreSQL server (`ONE`) with the same rows.
+
+```bash
+export SOURCE=127.0.0.1:65432/tpch                                  # only read
+export ONE=127.0.0.1:5532/one SHARDS="db1:5432/shard db2:5432/shard db3:5432/shard"
+export SF=0.05                                                      # up to that of SOURCE
+
+bench/sharding/tpch_all.sh one                                      # the one server
+COORD=127.0.0.1:5533/postgres bench/sharding/tpch_all.sh setup      # shards and coordinator
+COORD=127.0.0.1:5533/postgres bench/sharding/tpch_all.sh check      # "Q1 equal, (4 rows)" ..., or a diff and exit status 1
+
+COORD=127.0.0.1:5533/postgres bench/sharding/tpch_all.sh plans > goopg.plans
+COORD=127.0.0.1:5532/postgres bench/sharding/tpch_all.sh attach     # a PostgreSQL coordinator over the same shards
+COORD=127.0.0.1:5532/postgres bench/sharding/tpch_all.sh plans | diff goopg.plans -
+```
+
+`PARTITIONWISE`, `REMOTE_ESTIMATE`, `BY`, `SMALL` and `QUERIES` choose variants; `tpch_all.sh` without an argument lists all settings.
+`BY` and `SMALL` have to be the same for `setup` and `attach`. What the first section says about databases, passwords, locale and `drop` holds here
+too. Without remote estimates (`REMOTE_ESTIMATE=false`) a few queries fetch row by row: at scale factor 0.05 Q21 sends 337000 statements and
+takes 48 s with PostgreSQL as coordinator.
