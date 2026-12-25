@@ -1891,12 +1891,8 @@ func (p *parser) parseRuleAction() (Stmt, error) {
 			depth--
 		}
 	}
-	stmts, err := Parse(p.captureSrcSpan(first.Pos, p.cur()))
-	if se, ok := err.(*SyntaxError); ok {
-		moved := *se
-		moved.Pos += first.Pos
-		return nil, &moved
-	}
+	// The spaces keep the positions.
+	stmts, err := Parse(strings.Repeat(" ", first.Pos) + p.captureSrcSpan(first.Pos, p.cur()))
 	if err != nil {
 		return nil, err
 	}

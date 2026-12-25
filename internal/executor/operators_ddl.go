@@ -3350,6 +3350,12 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 	}
 	o.ctx.loadPLpgSQL()
 	block, err := plpgsql.Parse(s.Body)
+	if err == nil {
+		err = checkCompiled(&catalog.Routine{ReturnType: catalog.Type{Name: "void"}}, block)
+	}
+	if err == nil && checkFunctionBodies(o.ctx) {
+		err = checkQueries(block)
+	}
 	if err != nil {
 		if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" {
 			return compileErrorAtCreate(o.ctx, se, "inline_code_block", s.Body)
@@ -17023,6 +17029,8 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		return err
 	}
 	switch lang { // the language's validator
+	case "sql":
+		return checkSQLBody(o.ctx, created)
 	case "c":
 		return o.checkCFunction(created)
 	case "plpgsql":
@@ -17073,8 +17081,7 @@ func checkFunctionBodies(ctx *Context) bool {
 	return true
 }
 
-// checkPLpgSQLBody raises at CREATE the errors that PostgreSQL's compiler has too. What
-// only goopg's parser cannot read stays an error of the call.
+// checkPLpgSQLBody raises at CREATE the errors that PostgreSQL's compiler has too.
 func (o *ddlOp) checkPLpgSQLBody(lang, body string, r *catalog.Routine) error {
 	if lang != "plpgsql" || !checkFunctionBodies(o.ctx) {
 		return nil
@@ -17082,9 +17089,12 @@ func (o *ddlOp) checkPLpgSQLBody(lang, body string, r *catalog.Routine) error {
 	r.Body = body
 	b, err := parsePLpgSQLBody(body)
 	if err == nil {
-		err = checkReturns(r, b)
+		err = checkCompiled(r, b)
 	}
-	if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" && !se.InExpr {
+	if err == nil {
+		err = checkQueries(b)
+	}
+	if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" {
 		return compileErrorAtCreate(o.ctx, se, r.Name, body)
 	}
 	if err != nil {
@@ -17863,6 +17873,9 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 	}
 	if err := o.recordRoutineMembership(created, replaced); err != nil {
 		return err
+	}
+	if lang == "sql" {
+		return checkSQLBody(o.ctx, created)
 	}
 	return nil
 }
@@ -19720,6 +19733,9 @@ func (o *ddlOp) execCreateRule(s *parser.CreateRuleStmt) error {
 		return err
 	}
 	if err := checkStatementCasts(o.ctx, actions, s.Action); err != nil {
+		return err
+	}
+	if err := checkRule(o.ctx, tbl, s, actions); err != nil {
 		return err
 	}
 	rule := catalog.RuleInfo{Name: s.Name, Event: s.Event, Instead: s.Instead, Qual: qual, Action: s.Action}
