@@ -65,3 +65,23 @@ SELECT count(*), sum(p.c), sum(o.y) FROM t p JOIN u o ON o.x = p.c WHERE NOT EXI
   = 187|520|515
 SELECT count(*), sum(p.c) FROM t p WHERE NOT EXISTS (SELECT 1 FROM u s LEFT JOIN u w ON w.x = s.k WHERE p.b = w.k AND p.a = s.k);
   = 51|114
+CREATE TABLE ord (k int PRIMARY KEY, d int, p text);
+CREATE TABLE li (k int, a int, b int, pad text);
+INSERT INTO ord SELECT i, i % 100, 'priority ' || i % 5 FROM generate_series(1, 6000) i;
+INSERT INTO li SELECT i % 6000 + 1, i % 7, i % 5, repeat('x', 40) FROM generate_series(1, 24000) i;
+ANALYZE ord;
+ANALYZE li;
+SET enable_seqscan = on;
+SET enable_hashjoin = on;
+SET max_parallel_workers_per_gather = 0;
+-- the duplicates of li are not removed before the join: the semijoin finds most rows of ord a match
+EXPLAIN (COSTS OFF) SELECT p FROM ord WHERE d < 4 AND EXISTS (SELECT 1 FROM li WHERE li.k = ord.k AND a < b);
+  = Hash Semi Join
+  =   Hash Cond: (ord.k = li.k)
+  =   ->  Seq Scan on ord
+  =         Filter: (d < 4)
+  =   ->  Hash
+  =         ->  Seq Scan on li
+  =               Filter: (a < b)
+SELECT count(*), min(p), max(p) FROM ord WHERE d < 4 AND EXISTS (SELECT 1 FROM li WHERE li.k = ord.k AND a < b);
+  = 137|priority 0|priority 3

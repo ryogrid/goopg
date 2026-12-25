@@ -35,3 +35,15 @@ SELECT count(*), sum(o.x), sum(t.b) FROM t FULL JOIN u o ON o.x = t.c WHERE (o.y
 SELECT count(*), sum(t.c), sum(o.y) FROM t JOIN u o ON o.x = t.c WHERE EXISTS (SELECT 1 FROM u s JOIN u w ON w.k = s.k WHERE w.y = s.x AND t.c = w.y AND t.c = s.y AND o.k = s.y);
 SELECT count(*), sum(p.c), sum(o.y) FROM t p JOIN u o ON o.x = p.c WHERE NOT EXISTS (SELECT 1 FROM u s LEFT JOIN u w ON w.x = s.k WHERE o.x = w.k AND p.a = s.k);
 SELECT count(*), sum(p.c) FROM t p WHERE NOT EXISTS (SELECT 1 FROM u s LEFT JOIN u w ON w.x = s.k WHERE p.b = w.k AND p.a = s.k);
+CREATE TABLE ord (k int PRIMARY KEY, d int, p text);
+CREATE TABLE li (k int, a int, b int, pad text);
+INSERT INTO ord SELECT i, i % 100, 'priority ' || i % 5 FROM generate_series(1, 6000) i;
+INSERT INTO li SELECT i % 6000 + 1, i % 7, i % 5, repeat('x', 40) FROM generate_series(1, 24000) i;
+ANALYZE ord;
+ANALYZE li;
+SET enable_seqscan = on;
+SET enable_hashjoin = on;
+SET max_parallel_workers_per_gather = 0;
+-- the duplicates of li are not removed before the join: the semijoin finds most rows of ord a match
+EXPLAIN (COSTS OFF) SELECT p FROM ord WHERE d < 4 AND EXISTS (SELECT 1 FROM li WHERE li.k = ord.k AND a < b);
+SELECT count(*), min(p), max(p) FROM ord WHERE d < 4 AND EXISTS (SELECT 1 FROM li WHERE li.k = ord.k AND a < b);

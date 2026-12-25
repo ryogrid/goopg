@@ -99,5 +99,6 @@ COORD=127.0.0.1:5532/postgres bench/sharding/tpch_all.sh plans | diff goopg.plan
 
 `PARTITIONWISE`, `REMOTE_ESTIMATE`, `BY`, `SMALL` and `QUERIES` choose variants; `tpch_all.sh` without an argument lists all settings.
 `BY` and `SMALL` have to be the same for `setup` and `attach`. What the first section says about databases, passwords, locale and `drop` holds here
-too. Without remote estimates (`REMOTE_ESTIMATE=false`) a few queries fetch row by row: at scale factor 0.05 Q21 sends 337000 statements and
-takes 48 s with PostgreSQL as coordinator.
+too. Without remote estimates (`REMOTE_ESTIMATE=false`) Q20 and Q21
+fetch row by row, also with PostgreSQL as coordinator: at scale factor 0.05 Q20 sends 360000 statements (80 s with PostgreSQL, 140 s with
+goopg), and Q21 did not end within 400 s with either.

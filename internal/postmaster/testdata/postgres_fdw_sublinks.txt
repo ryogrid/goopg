@@ -428,3 +428,14 @@ SELECT part, supp, qty FROM ps WHERE part IN (SELECT part FROM p WHERE name LIKE
   = 1480|1|30
   = 1720|1|20
   = 1840|1|40
+EXPLAIN (VERBOSE, COSTS OFF) SELECT supp FROM ps WHERE supp > (SELECT count(*) FROM l WHERE l.need = ps.supp)
+  s1: EXPLAIN SELECT supp FROM r.ps1
+  s2: EXPLAIN SELECT supp FROM r.ps2
+  = Append
+  =   ->  Foreign Scan on public.ps1 ps_1
+  =         Output: ps_1.supp
+  =         Filter: (ps_1.supp > (SubPlan 1))
+  =         Remote SQL: SELECT supp FROM r.ps1
+  =         SubPlan 1
+  (15 lines)
+  =         Remote SQL: SELECT supp FROM r.ps2

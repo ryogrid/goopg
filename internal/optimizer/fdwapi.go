@@ -276,10 +276,13 @@ func AddColumns(exprs []Expr, columns []bool) {
 	}
 }
 
-// sublinkReadsParams reports a sublink in e whose references are lowered to
-// parameters already, which do not say what they stand for.
+// sublinkReadsParams reports a sublink in e that reads parameters and does not say
+// what they stand for. A lowered one does: its arguments are expressions of e.
 func sublinkReadsParams(e Expr) (found bool) {
 	walkForeignExpr(e, func(sub Expr) {
+		if h := handleFor(sub); h != nil && len(h.params()) > 0 {
+			return
+		}
 		slots, _ := exprChildSlots(sub)
 		for _, sl := range slots {
 			switch {
