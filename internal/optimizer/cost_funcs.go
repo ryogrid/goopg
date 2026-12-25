@@ -527,7 +527,7 @@ func costIncrementalSort(cp costParams, inputCost Cost, inputTuples float64, inp
 // path: PG plans GROUP BY ROLLUP / GROUPING SETS through
 // create_groupingsets_path whether or not there are aggregates, so every
 // group pays its cpu_tuple_cost emit.
-func costAggSortedRollup(cp costParams, inputRows, inputStartup, inputTotal float64, numGroupCols int, numGroups float64, nAggs int) Cost {
+func costAggSortedRollup(cp costParams, inputRows, inputStartup, inputTotal float64, numGroupCols int, numGroups float64, ac aggCosts) Cost {
 	tuples := inputRows
 	if tuples < 0 {
 		tuples = 0
@@ -536,9 +536,8 @@ func costAggSortedRollup(cp costParams, inputRows, inputStartup, inputTotal floa
 	if groups < 1 {
 		groups = 1
 	}
-	per := cp.cpuOperatorCost * float64(nAggs)
-	total := inputTotal + per*tuples + cp.cpuOperatorCost*float64(numGroupCols)*tuples +
-		per*groups + cp.cpuTupleCost*groups
+	total := inputTotal + ac.transPerTuple*tuples + cp.cpuOperatorCost*float64(numGroupCols)*tuples +
+		ac.finalPerGroup*groups + cp.cpuTupleCost*groups
 	return Cost{Startup: inputStartup, Total: total}
 }
 

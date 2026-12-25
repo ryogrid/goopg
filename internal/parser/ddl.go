@@ -875,7 +875,7 @@ func (p *parser) parseSimpleTypeName(stopKeywords ...Keyword) string {
 	var parts []string
 	for {
 		tok := p.cur()
-		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
+		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword && tok.Kind != TokenQuotedIdent {
 			break
 		}
 		// A stop keyword separates the type name from what follows (e.g. AS
@@ -892,11 +892,14 @@ func (p *parser) parseSimpleTypeName(stopKeywords ...Keyword) string {
 			break
 		}
 		word := tok.Value
+		if tok.Kind == TokenQuotedIdent && word == "char" {
+			word = `"char"` // not character
+		}
 		p.advance()
 		// schema-qualified: <schema>.<type>
 		if p.cur().Kind == TokenSymbol && p.cur().Value == "." {
 			p.advance()
-			if nt := p.cur(); nt.Kind == TokenIdent || nt.Kind == TokenKeyword {
+			if nt := p.cur(); nt.Kind == TokenIdent || nt.Kind == TokenKeyword || nt.Kind == TokenQuotedIdent {
 				word = word + "." + nt.Value
 				p.advance()
 			}
@@ -1334,7 +1337,7 @@ func (p *parser) parseAggregateOptions(stmt *CreateAggregateStmt) error {
 			if stmt.BaseType = typ; stmt.NewStyle {
 				break // an error later
 			}
-			if stmt.Args = []FunctionArg{}; !strings.EqualFold(typ.Name, "any") {
+			if stmt.Args = []FunctionArg{}; typ.Name != "any" {
 				stmt.Args = append(stmt.Args, FunctionArg{pos: typ.pos, Type: *typ})
 			}
 		case "stype", "stype1":
@@ -1494,7 +1497,7 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 		return parseSkipToSemicolonHelper(p, stmt)
 	}
 	typeObj, _ := p.parseTypeNameAfterCast()
-	stmt.ForType = strings.ToLower(typeObj.String())
+	stmt.ForType = typeObj.String()
 	// USING method (USING is a reserved keyword).
 	if !p.acceptKeyword(KwUsing) {
 		return parseSkipToSemicolonHelper(p, stmt)
@@ -1531,7 +1534,7 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 		if isStorage {
 			p.advance() // consume "storage"
 			storageType, _ := p.parseTypeNameAfterCast()
-			stmt.StorageType = strings.ToLower(storageType.String())
+			stmt.StorageType = storageType.String()
 		} else if isOperator {
 			p.advance() // consume "operator"
 			strategyNum := 0
@@ -1553,10 +1556,10 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
 				p.advance()
 				lt, _ := p.parseTypeNameAfterCast()
-				member.LeftType = strings.ToLower(lt.String())
+				member.LeftType = lt.String()
 				if p.acceptSymbol(",") {
 					rt, _ := p.parseTypeNameAfterCast()
-					member.RightType = strings.ToLower(rt.String())
+					member.RightType = rt.String()
 				}
 				p.acceptSymbol(")")
 			}
@@ -1597,10 +1600,10 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
 				p.advance()
 				lt, _ := p.parseTypeNameAfterCast()
-				member.LeftType = strings.ToLower(lt.String())
+				member.LeftType = lt.String()
 				if p.acceptSymbol(",") {
 					rt, _ := p.parseTypeNameAfterCast()
-					member.RightType = strings.ToLower(rt.String())
+					member.RightType = rt.String()
 				}
 				p.acceptSymbol(")")
 			}
@@ -1742,10 +1745,10 @@ func (p *parser) parseAlterOpFamilyTail(pos int) (Stmt, error) {
 			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
 				p.advance()
 				lt, _ := p.parseTypeNameAfterCast()
-				member.LeftType = strings.ToLower(lt.String())
+				member.LeftType = lt.String()
 				if p.acceptSymbol(",") {
 					rt, _ := p.parseTypeNameAfterCast()
-					member.RightType = strings.ToLower(rt.String())
+					member.RightType = rt.String()
 				}
 				p.acceptSymbol(")")
 				member.HasExplicitArgTypes = true
@@ -1775,10 +1778,10 @@ func (p *parser) parseAlterOpFamilyTail(pos int) (Stmt, error) {
 			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
 				p.advance()
 				lt, _ := p.parseTypeNameAfterCast()
-				member.LeftType = strings.ToLower(lt.String())
+				member.LeftType = lt.String()
 				if p.acceptSymbol(",") {
 					rt, _ := p.parseTypeNameAfterCast()
-					member.RightType = strings.ToLower(rt.String())
+					member.RightType = rt.String()
 				}
 				p.acceptSymbol(")")
 			}
@@ -1834,14 +1837,14 @@ func (p *parser) parseAlterOpFamilyDropTail(pos int, name ObjectName, method str
 		if lterr != nil {
 			return parseSkipToSemicolonHelper(p, stmt)
 		}
-		member.LeftType = strings.ToLower(lt.String())
+		member.LeftType = lt.String()
 		member.RightType = member.LeftType // opclass_drop defaults righttype = lefttype (processTypesSpec)
 		if p.acceptSymbol(",") {
 			rt, rterr := p.parseTypeNameAfterCast()
 			if rterr != nil {
 				return parseSkipToSemicolonHelper(p, stmt)
 			}
-			member.RightType = strings.ToLower(rt.String())
+			member.RightType = rt.String()
 		}
 		p.acceptSymbol(")")
 		member.HasExplicitArgTypes = true
@@ -5047,7 +5050,7 @@ func resolveColumnNotNull(col *ColumnDef, occurrences []colNotNullOccurrence) er
 // (parse_utilcmd.c:751-753, disallow_noinherit_notnull = true for is_serial).
 // M0134-0005k.
 func isSerialTypeName(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "serial", "serial4", "bigserial", "serial8", "smallserial", "serial2":
 		return true
 	default:
@@ -5083,7 +5086,7 @@ func (p *parser) parseColumnType() (ColumnType, error) {
 	// INTERVAL_TYPMOD is stored in Args[0]; it keeps the FULL range mask so
 	// pg_attribute.atttypmod round-trips the declared spelling.
 	// unimplemented_feat #5(d-iv).
-	if ct.Schema == "" && strings.EqualFold(ct.Name, "interval") {
+	if ct.Schema == "" && ct.Name == "interval" {
 		if tm, matched, terr := p.parseIntervalColumnQualifier(); terr != nil {
 			return ColumnType{}, terr
 		} else if matched {
@@ -8616,9 +8619,7 @@ func (p *parser) parseAlter() (Stmt, error) {
 			// ALTER DOMAIN name ADD [CONSTRAINT constraint_name] CHECK (expr)
 			// [NOT VALID] — the only DomainConstraintElem real PG's grammar
 			// allows (CHECK; a domain NOT NULL constraint is set via SET NOT
-			// NULL, not ADD). Reuses tryParseCheckInValues/parseDomainCheckExpr,
-			// the same helpers CREATE DOMAIN's CHECK clause uses, so the stored
-			// Expr/InValues shape matches exactly. M0122-0005 domain follow-up.
+			// NULL, not ADD).
 			var cname string
 			if p.acceptKeyword(KwConstraint) {
 				nameTok, err := p.parseIdent()
@@ -8631,15 +8632,11 @@ func (p *parser) parseAlter() (Stmt, error) {
 				return nil, err
 			}
 			addStmt := &AlterDomainStmt{pos: t.Pos, Name: name.Name, Action: "addconstraint", ConstraintName: cname}
-			if vals := p.tryParseCheckInValues(); vals != nil {
-				addStmt.CheckInValues = vals
-			} else {
-				expr, err := p.parseDomainCheckExpr()
-				if err != nil {
-					return nil, err
-				}
-				addStmt.CheckExpr = expr
+			expr, err := p.parseDomainCheckExpr()
+			if err != nil {
+				return nil, err
 			}
+			addStmt.CheckExpr = expr
 			if p.acceptKeyword(KwNot) {
 				addStmt.NotValid = true
 				p.acceptIdentKeyword("valid")
@@ -10559,10 +10556,11 @@ func (p *parser) parseOneAttrCmd() (AlterTypeAttrCmd, bool, error) {
 	// ADD ATTRIBUTE name type [COLLATE name] [CASCADE|RESTRICT]. DU-002 slice 253/258.
 	if p.acceptKeyword(KwAdd) {
 		if p.acceptIdentKeyword("attribute") {
-			if p.cur().Kind != TokenIdent {
-				return AlterTypeAttrCmd{}, false, p.errAtCur("expected attribute name after ADD ATTRIBUTE")
+			name, err := p.parseIdent()
+			if err != nil {
+				return AlterTypeAttrCmd{}, false, err
 			}
-			cmd := AlterTypeAttrCmd{Kind: "add", Name: strings.ToLower(p.advance().Value)}
+			cmd := AlterTypeAttrCmd{Kind: "add", Name: identText(name)}
 			cmd.Type = p.parseAttrTypeTokens()
 			if p.acceptIdentKeyword("collate") {
 				cmd.Collation, _ = p.parseCollationName()
@@ -10583,10 +10581,11 @@ func (p *parser) parseOneAttrCmd() (AlterTypeAttrCmd, bool, error) {
 				}
 				cmd.IfExists = true
 			}
-			if p.cur().Kind != TokenIdent {
-				return AlterTypeAttrCmd{}, false, p.errAtCur("expected attribute name after DROP ATTRIBUTE")
+			name, err := p.parseIdent()
+			if err != nil {
+				return AlterTypeAttrCmd{}, false, err
 			}
-			cmd.Name = strings.ToLower(p.advance().Value)
+			cmd.Name = identText(name)
 			p.consumeAttrCmdTrailer()
 			return cmd, true, nil
 		}
@@ -10597,10 +10596,11 @@ func (p *parser) parseOneAttrCmd() (AlterTypeAttrCmd, bool, error) {
 	// DU-002 slice 256/259.
 	if p.acceptKeyword(KwAlter) {
 		if p.acceptIdentKeyword("attribute") {
-			if p.cur().Kind != TokenIdent {
-				return AlterTypeAttrCmd{}, false, p.errAtCur("expected attribute name after ALTER ATTRIBUTE")
+			name, err := p.parseIdent()
+			if err != nil {
+				return AlterTypeAttrCmd{}, false, err
 			}
-			cmd := AlterTypeAttrCmd{Kind: "alter", Name: strings.ToLower(p.advance().Value)}
+			cmd := AlterTypeAttrCmd{Kind: "alter", Name: identText(name)}
 			if p.acceptKeyword(KwSet) {
 				if !p.acceptIdentKeyword("data") {
 					return AlterTypeAttrCmd{}, false, p.errAtCur("expected DATA after SET in ALTER ATTRIBUTE")
@@ -10844,35 +10844,20 @@ func (p *parser) parseCreateDomain(pos int) (Stmt, error) {
 				// Fall through to CHECK handling below.
 				if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwCheck {
 					p.advance()
-					if vals := p.tryParseCheckInValues(); vals != nil {
-						// Preserve the explicit CONSTRAINT name so the deparsed
-						// `= ANY (ARRAY[...])` round-trips with the right conname
-						// through pg_dump. DU-002 slice 97.
-						stmt.Checks = append(stmt.Checks, DomainCheckClause{Name: cname.Value, InValues: vals})
-					} else {
-						// Generic CHECK expression: capture the raw predicate text
-						// (e.g. `VALUE > 0`) so it round-trips through pg_dump via
-						// pg_get_constraintdef. DU-002 slice 96.
-						expr, err := p.parseDomainCheckExpr()
-						if err != nil {
-							return nil, err
-						}
-						stmt.Checks = append(stmt.Checks, DomainCheckClause{Name: cname.Value, Expr: expr})
-					}
-				}
-				continue
-			case KwCheck:
-				p.advance()
-				if vals := p.tryParseCheckInValues(); vals != nil {
-					stmt.Checks = append(stmt.Checks, DomainCheckClause{InValues: vals})
-				} else {
-					// Generic CHECK expression (auto-named <domain>_check). DU-002 slice 96.
 					expr, err := p.parseDomainCheckExpr()
 					if err != nil {
 						return nil, err
 					}
-					stmt.Checks = append(stmt.Checks, DomainCheckClause{Expr: expr})
+					stmt.Checks = append(stmt.Checks, DomainCheckClause{Name: cname.Value, Expr: expr})
 				}
+				continue
+			case KwCheck:
+				p.advance()
+				expr, err := p.parseDomainCheckExpr()
+				if err != nil {
+					return nil, err
+				}
+				stmt.Checks = append(stmt.Checks, DomainCheckClause{Expr: expr})
 				continue
 			}
 		}
@@ -10886,82 +10871,6 @@ func (p *parser) parseCreateDomain(pos int) (Stmt, error) {
 		break
 	}
 	return stmt, nil
-}
-
-// tryParseCheckInValues tries to parse a CHECK (VALUE IN ('a','b','c')) pattern.
-// Returns the list of allowed string values if the pattern matches, or nil if
-// the expression does not follow the VALUE IN (...) form (caller should fall back
-// to skipParenExpr). M0097-domain-check.
-func (p *parser) tryParseCheckInValues() []string {
-	// Save position so we can revert if the pattern doesn't match.
-	start := p.idx
-	if !p.acceptSymbol("(") {
-		return nil
-	}
-	// Expect the keyword VALUE (as identifier).
-	if p.cur().Kind != TokenIdent || !strings.EqualFold(p.cur().Value, "value") {
-		p.idx = start
-		return nil
-	}
-	p.advance() // consume VALUE
-	// Optionally accept a cast on the VALUE left-hand side, e.g.
-	// `CHECK (VALUE::text IN (...))`. Types without an equality operator (json)
-	// cannot use the bare `VALUE IN (...)` form, so the domain definition casts
-	// VALUE to a comparable type (text). The cast type itself is not retained —
-	// the deparse shape is decided from the domain's base type — but it must be
-	// consumed here so the pattern still matches. DU-002 slice 105 (json).
-	if p.cur().Kind == TokenOperator && p.cur().Value == "::" {
-		p.advance() // consume "::"
-		if _, err := p.parseTypeNameAfterCast(); err != nil {
-			p.idx = start
-			return nil
-		}
-	}
-	// Expect IN keyword.
-	if !p.acceptKeyword(KwIn) {
-		p.idx = start
-		return nil
-	}
-	// Expect opening paren for the IN list.
-	if !p.acceptSymbol("(") {
-		p.idx = start
-		return nil
-	}
-	// Parse the membership list. Accept string literals (text/varchar/bpchar/date
-	// domains), integer and numeric literals (integer/numeric/bigint domains), and
-	// the boolean keyword literals true/false (boolean domains). The raw token
-	// value is stored verbatim; whether to quote/cast it on deparse is decided
-	// later from the domain's base type. DU-002 slices 99, 100.
-	var vals []string
-	for {
-		switch {
-		case p.cur().Kind == TokenStringLit, p.cur().Kind == TokenIntLit, p.cur().Kind == TokenNumericLit:
-			vals = append(vals, p.cur().Value)
-		case p.cur().Kind == TokenKeyword && (p.cur().Keyword == KwTrue || p.cur().Keyword == KwFalse):
-			// Boolean domain: CHECK (VALUE IN (true, false)). Store the canonical
-			// lowercase literal; deparse renders it verbatim (no quotes/cast).
-			vals = append(vals, string(p.cur().Keyword))
-		default:
-			p.idx = start
-			return nil
-		}
-		p.advance()
-		if p.acceptSymbol(",") {
-			continue
-		}
-		break
-	}
-	// Expect closing paren for IN list.
-	if !p.acceptSymbol(")") {
-		p.idx = start
-		return nil
-	}
-	// Expect closing paren for CHECK(...).
-	if !p.acceptSymbol(")") {
-		p.idx = start
-		return nil
-	}
-	return vals
 }
 
 // parseDropDomain picks up after DROP DOMAIN has been detected.

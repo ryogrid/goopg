@@ -1118,8 +1118,8 @@ func pgoDecodePhysicalValue(t catalog.Type, data []byte, regOut func(string, uin
 		return []byte(cash.Out(int64(binary.LittleEndian.Uint64(data[:8])))), 8, nil
 	}
 	if catalog.FixedLengthGeoTid() {
-		if _, _, ok := fixedgeo.Width(strings.ToLower(t.Name)); ok {
-			txt, n, err := fixedgeo.Decode(strings.ToLower(t.Name), data)
+		if _, _, ok := fixedgeo.Width(t.Name); ok {
+			txt, n, err := fixedgeo.Decode(t.Name, data)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -1154,7 +1154,7 @@ func pgoDecodePhysicalValue(t catalog.Type, data []byte, regOut func(string, uin
 		return out, n, nil
 	}
 	// These are stored as the digits of the OID.
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "regnamespace", "regoper", "regoperator", "regconfig", "regdictionary":
 		if oid, err := strconv.ParseUint(string(payload), 10, 32); err == nil && regOut != nil {
 			return []byte(regOut(t.Name, uint32(oid))), n, nil
@@ -1293,7 +1293,7 @@ func newTupleConv(leaf, root *RelationDef) (*tupleConv, bool) {
 	for i, rc := range root.Columns {
 		perm[i] = -1
 		for j, lc := range leaf.Columns {
-			if lc.Name == rc.Name && lc.Type.IsArray == rc.Type.IsArray && strings.EqualFold(lc.Type.Name, rc.Type.Name) {
+			if lc.Name == rc.Name && lc.Type.IsArray == rc.Type.IsArray && lc.Type.Name == rc.Type.Name {
 				perm[i] = j
 				break
 			}
@@ -1391,7 +1391,7 @@ func sameTupleLayout(a, b *RelationDef) bool {
 	}
 	for i := range a.Columns {
 		x, y := a.Columns[i], b.Columns[i]
-		if x.Name != y.Name || x.Dropped != y.Dropped || x.Typmod != y.Typmod || x.Type.IsArray != y.Type.IsArray || !strings.EqualFold(x.Type.Name, y.Type.Name) {
+		if x.Name != y.Name || x.Dropped != y.Dropped || x.Typmod != y.Typmod || x.Type.IsArray != y.Type.IsArray || x.Type.Name != y.Type.Name {
 			return false
 		}
 	}

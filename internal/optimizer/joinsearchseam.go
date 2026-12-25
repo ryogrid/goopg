@@ -655,10 +655,10 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			outerLinks[i].pred = combineAnd(joinableEqualities(splitAnd(outerLinks[i].pred), spans))
 		}
 	}
-	var conjuncts, heldAbovePrefix []Expr
+	var conjuncts, whereConjuncts, heldAbovePrefix []Expr
 	switch {
 	case len(outerLinks) == 0:
-		conjuncts = predConjuncts
+		whereConjuncts = predConjuncts
 	default:
 		var nullable RelSet
 		for _, lk := range outerLinks {
@@ -675,7 +675,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 				heldAbovePrefix = append(heldAbovePrefix, c)
 				continue
 			}
-			conjuncts = append(conjuncts, c)
+			whereConjuncts = append(whereConjuncts, c)
 		}
 	}
 	// A condition above an outer join that reads its nullable side is delayed:
@@ -697,6 +697,9 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			conjuncts = append(conjuncts, c)
 		}
 	}
+	// deconstruct_distribute goes from the joins at the bottom to the WHERE clause,
+	// which gives the members of the equivalence classes their order.
+	conjuncts = append(conjuncts, whereConjuncts...)
 	var stays []Expr
 	for _, c := range heldAbovePrefix {
 		if rs, ok := relidsWithSublinks(c, spans); ok && rs != 0 && !sublinkReadsRow(c) {
@@ -734,7 +737,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		conjuncts = append(conjuncts, synth...)
 	}
 	foreign := planStateOf(cat).hasForeignLeaves()
-	outerRefs := !ctx.existsSublinkBody || foreign
+	outerRefs := !ctx.existsSublinkBody
 	conjuncts = constantClasses(conjuncts, scans, outerRefs)
 	// M0146-0127: the closure's own input, kept for the semijoin pass below
 	// (outer ON quals join the list after this point and must stay out).
@@ -1269,7 +1272,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		bindings:  bindings,
 		scans:     leaves,
 		relInfos:  relInfos,
-		conjuncts: searchConjuncts,
+		conjuncts: withScanEqualities(conjuncts, searchConjuncts),
 		// M0147-0053: outer-join ON conjuncts on the preserved side only.
 		ojHeldQuals: ojHeld,
 		delayedQuals: delayedQuals,
@@ -1311,6 +1314,8 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// truncate_useless_pathkeys' grouping and distinct arms.
 		groupPathkeys:    ctx.groupPathkeys,
 		distinctPathkeys: ctx.distinctPathkeys,
+		target:           ctx.target,
+		selectColumns:    ctx.selectColumns,
 		// The statement's needed-column set (pathindexonlyneed.go), computed
 		// once in `planSelect` — the only frame holding the
 		// *parser.SelectStmt; the search boundary sees resolved nodes only.
@@ -2763,10 +2768,10 @@ func chainCarriesLateral(n Node) bool {
 		return false
 	}
 	// C-04a/b: it descends exactly the links `extractSearchLeaves` flattens,
-	// which now includes LEFT and RIGHT. An admitted LATERAL outer link must
+	// which now includes LEFT, RIGHT and FULL. An admitted LATERAL outer link must
 	// not reorder across its dependency any more than an inner one may, and
 	// the marker lives on the chain node the flattening discards.
-	if j, ok := n.(*Join); ok && (j.Type == JoinTypeCross || j.Type == JoinTypeInner || j.Type == JoinTypeLeft || j.Type == JoinTypeRight) {
+	if j, ok := n.(*Join); ok && (j.Type == JoinTypeCross || j.Type == JoinTypeInner || j.Type == JoinTypeLeft || j.Type == JoinTypeRight || j.Type == JoinTypeFull) {
 		return j.Lateral || chainCarriesLateral(j.Left) || chainCarriesLateral(j.Right)
 	}
 	// M0142-0008a-3i-plumbing-c14 (design doc §48/§49): `extractSearchLeaves`

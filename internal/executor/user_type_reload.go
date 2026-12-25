@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -117,7 +116,6 @@ func DomainColumnType(im *catalog.InMemory, d *catalog.Domain, isArray bool) cat
 		d = base
 	}
 	t := d.Base
-	t.Name = strings.ToLower(t.Name)
 	t.Args = append([]int64(nil), t.Args...)
 	return domainColumnType(catalog.Type{IsArray: isArray}, t.SplitArray())
 }

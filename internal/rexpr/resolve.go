@@ -337,7 +337,7 @@ func (r *resolver) column(x *optimizer.ColumnRef) Node {
 		col := rel.Table.Columns[i]
 		// A reference of another type is not to this column: the caller's
 		// coordinates are wrong.
-		if col.Dropped || x.Type.Name != "" && (!strings.EqualFold(x.Type.Name, col.Type.Name) || x.Type.IsArray != col.Type.IsArray) {
+		if col.Dropped || x.Type.Name != "" && (x.Type.Name != col.Type.Name || x.Type.IsArray != col.Type.IsArray) {
 			parsefunc.Fail("column reference does not match the relation")
 		}
 		if col.GeneratedVirtual && col.GeneratedExpr != "" {

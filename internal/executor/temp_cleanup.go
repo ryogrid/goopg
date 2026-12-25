@@ -51,10 +51,10 @@ func DropSessionTempRelations(ctx *Context) error {
 			DropSequence(seq, dbOid)
 			o.dropOwnedSequenceRelation(seq)
 		case t.View != nil && !t.IsMatView:
-			rowtypes[strings.ToLower(t.Name)] = t.OID
+			rowtypes[t.Name] = t.OID
 			err = o.dropView(t)
 		default:
-			rowtypes[strings.ToLower(t.Name)] = t.OID
+			rowtypes[t.Name] = t.OID
 			err = o.dropTableByRef(name, t)
 		}
 		if err != nil {

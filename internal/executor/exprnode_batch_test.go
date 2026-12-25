@@ -135,7 +135,7 @@ func benchStoreSalesQual() (exprTreeSlab, int32, []Row, []SlotView) {
 	var slab exprTreeSlab
 	idx := slab.buildExpr(e)
 	rng := rand.New(rand.NewSource(1))
-	rows := make([]Row, filterBatchSize)
+	rows := make([]Row, 64)
 	views := make([]SlotView, len(rows))
 	for i := range rows {
 		rows[i] = Row{NewIntDatum(int64(1 + rng.Intn(100))),

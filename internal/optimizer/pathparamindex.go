@@ -1245,7 +1245,7 @@ func columnTypeByName(tbl *catalog.Table, name string) string {
 	}
 	for i := range tbl.Columns {
 		if tbl.Columns[i].Name == name {
-			return tbl.Columns[i].Type.Name
+			return statTypeName(tbl.Columns[i].Type)
 		}
 	}
 	return ""

@@ -16,9 +16,6 @@ var fdwUtilityDiffers = differs(map[string][]string{
 		`SELECT attname, inherited, n_distinct FROM pg_stats WHERE tablename = 'inh' ORDER BY 1, 2`,
 	},
 	"on local tables too: the SQLSTATE of the warning": {`ANALYZE bobs`},
-	"on local tables too: timestamp has no typmod, names of types have no case": {
-		`SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull FROM pg_attribute a WHERE a.attrelid = 'kinds.k'::regclass AND attnum > 0 ORDER BY attnum`,
-	},
 })
 
 func TestPostgresFdwUtility(t *testing.T) {

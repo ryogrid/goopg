@@ -45,7 +45,7 @@ func isRecordExpr(cat catalog.Catalog, e Expr) bool {
 	if t.IsArray || t.Name == "" {
 		return false
 	}
-	return strings.EqualFold(t.Name, "record") || catalog.RowTypeColumns(cat, t) != nil
+	return t.Name == "record" || catalog.RowTypeColumns(cat, t) != nil
 }
 
 // recordElems are the columns of `(a, b)`, ROW(a, b) or a reference to a row; typed says
@@ -72,7 +72,7 @@ func castRecordTo(cat catalog.Catalog, x *CastExpr, t catalog.Type) (out Expr, e
 	if cat == nil {
 		return x, nil
 	}
-	if s, ok := x.Operand.(*StringConst); ok && s.IsUntyped() && strings.EqualFold(x.TargetType, "record") {
+	if s, ok := x.Operand.(*StringConst); ok && s.IsUntyped() && x.TargetType == "record" {
 		return nil, anonymousRecordInput(s.Pos())
 	}
 	elems, typed, ok := recordElems(x.Operand)
@@ -114,7 +114,7 @@ func castRecordTo(cat catalog.Catalog, x *CastExpr, t catalog.Type) (out Expr, e
 			return nil, refuse(exprStartPos(elems[i]), fmt.Sprintf("Cannot cast type %s to %s in column %d.", c.FormatTypeBE(from), c.FormatTypeBE(to), i+1))
 		}
 		name := c.GoopgTypeName(to)
-		mod := encodeTypmod(strings.ToLower(col.Type.Name), col.Type.Args)
+		mod := encodeTypmod(col.Type.Name, col.Type.Args)
 		el := elems[i]
 		if from != to || mod != 0 {
 			if from == parsefunc.UnknownOID {
@@ -152,7 +152,7 @@ func unhashableRecords(l, r Expr) bool {
 	le, _, lok := recordElems(l)
 	re, _, rok := recordElems(r)
 	if !lok && !rok {
-		return strings.EqualFold(exprType(l).Name, "record") || strings.EqualFold(exprType(r).Name, "record")
+		return exprType(l).Name == "record" || exprType(r).Name == "record"
 	}
 	if !lok || !rok {
 		return true

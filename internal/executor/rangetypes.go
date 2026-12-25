@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
@@ -93,7 +94,7 @@ var builtinRangeTypes = map[string]builtinRangeType{
 // goopg writes pg_range.rngcanonical = 0 for them (see sys_pg_range.go), so
 // applying one here would diverge from what the catalog advertises.
 func lookupRangeTypeForIO(name string, ctx *Context) (builtinRangeType, bool) {
-	lower := strings.ToLower(strings.TrimSpace(name))
+	lower := strings.TrimSpace(name)
 	if after, ok := strings.CutPrefix(lower, "pg_catalog."); ok {
 		lower = after
 	}
@@ -110,11 +111,11 @@ func lookupRangeTypeForIO(name string, ctx *Context) (builtinRangeType, bool) {
 }
 
 func isMultirangeTypeName(ctx *Context, name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int4multirange", "int8multirange", "nummultirange", "datemultirange", "tsmultirange", "tstzmultirange":
 		return true
 	}
-	if ctx == nil || ctx.Catalog == nil || parsefunc.IsBuiltinType(strings.ToLower(name)) {
+	if ctx == nil || ctx.Catalog == nil || parsefunc.IsBuiltinType(name) {
 		return false
 	}
 	_, ok := ctx.Catalog.LookupRangeTypeByMultirangeName(name)
@@ -463,7 +464,15 @@ func rangeBoundStep(kind rangeCanonicalKind, d Datum, pos int) (Datum, error) {
 // Its errors are the SUBTYPE's errors, verbatim — `'[a,4)'::int4range` is
 // `invalid input syntax for type integer: "a"` in PG, not a range error.
 func rangeBoundIn(info builtinRangeType, s string, pos int, ctx *Context) (Datum, error) {
-	return evalCast(NewStringDatum(s), info.subtype, pos, ctx)
+	return rangeElement(info, NewStringDatum(s), pos, ctx)
+}
+
+// rangeElement is d as a value of the subtype.
+func rangeElement(info builtinRangeType, d Datum, pos int, ctx *Context) (Datum, error) {
+	if d.Kind != KindString || ctx == nil {
+		return evalCast(d, info.subtype, pos, ctx)
+	}
+	return evalCastValue(ctx, optimizer.NewCastExpr(pos, nil, info.subtype, false), d)
 }
 
 // rangeIn is range_in (rangetypes.c:90): parse, run the subtype's input

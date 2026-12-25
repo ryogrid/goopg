@@ -560,13 +560,13 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 	case *parser.DoStmt:
 		return nil, o.execDoBlock(s)
 	case *parser.CreateTypeStmt:
-		return nil, o.execCreateType(s)
+		return nil, o.createMemberType(s.Name, o.execCreateType(s))
 	case *parser.AlterTypeStmt:
 		return nil, o.execAlterType(s)
 	case *parser.DropTypeStmt:
 		return nil, o.execDropType(s)
 	case *parser.CreateDomainStmt:
-		return nil, o.execCreateDomain(s)
+		return nil, o.createMemberType(s.Name, o.execCreateDomain(s))
 	case *parser.DropDomainStmt:
 		return nil, o.execDropDomain(s)
 	case *parser.AlterDomainStmt:
@@ -3094,7 +3094,7 @@ func (o *ddlOp) execCreateEventTrigger(s *parser.CreateEventTriggerStmt) error {
 	if err != nil {
 		return err
 	}
-	if !strings.EqualFold(fn.ReturnType.Name, "event_trigger") {
+	if fn.ReturnType.Name != "event_trigger" {
 		return &ExecError{Code: "42P17", Message: fmt.Sprintf("function %s must return type event_trigger", s.FuncName.String())}
 	}
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
@@ -3284,7 +3284,7 @@ func resolveAccessMethodHandlerFunc(ctx *Context, funcName parser.ObjectName, am
 	if err != nil {
 		return 0, err
 	}
-	if !strings.EqualFold(r.ReturnType.Name, expectedRet) {
+	if r.ReturnType.Name != expectedRet {
 		return 0, &ExecError{Code: "42809", Message: fmt.Sprintf("function %s must return type %s", funcName.String(), expectedRet)}
 	}
 	return r.OID, nil
@@ -3523,7 +3523,7 @@ func columnTypeStorageCode(cat catalog.Catalog, col catalog.Column) byte {
 	if typOID == catalog.OIDBpChar && col.Type.Name == "char" && len(col.Type.Args) == 0 {
 		typOID = catalog.OIDChar
 	}
-	switch strings.ToLower(col.Type.Name) {
+	switch col.Type.Name {
 	case "serial", "serial4":
 		typOID = catalog.OIDInt4
 	case "bigserial", "serial8":
@@ -3863,7 +3863,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		for _, f := range ct.Fields {
 			derived = append(derived, parser.ColumnDef{
 				Name:      f.Name,
-				Type:      compositeFieldColumnType(f.ColType),
+				Type:      splitTypeName(compositeFieldColumnType(f.ColType)),
 				Collation: f.Collation,
 			})
 		}
@@ -4338,7 +4338,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 				}
 				continue
 			}
-			typeName := strings.ToLower(c.Type.Name)
+			typeName := c.Type.Name
 			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 				if base, ok := im.DomainBaseType(typeName, o.ctx.CurrentDatabaseOid); ok {
 					typeName, c.Type.IsArray = base.Name, c.Type.IsArray || base.IsArray
@@ -6341,7 +6341,7 @@ func appendLikeChecks(dst []catalog.NamedCheckConstraint, src *catalog.Table) []
 // Mirrors internal/parser's isSerialTypeName (parse_utilcmd.c:751-753,
 // disallow_noinherit_notnull for is_serial). M0134-0005k.
 func isSerialTypeName(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "serial", "serial4", "bigserial", "serial8", "smallserial", "serial2":
 		return true
 	default:
@@ -6447,7 +6447,7 @@ func checkAttributeNamesTypes(cols []catalog.Column, view bool) error {
 		return &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", name)}
 	}
 	for _, c := range cols {
-		if strings.EqualFold(c.Type.Name, "record") {
+		if c.Type.Name == "record" {
 			return &ExecError{Code: "42P16", Message: fmt.Sprintf("column \"%s\" has pseudo-type %s", c.Name, map[bool]string{false: "record", true: "record[]"}[c.Type.IsArray])}
 		}
 	}
@@ -6536,7 +6536,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 		// its length — must not lose the length that tells it from the
 		// one-byte "char". M0149-0001h1a46.
 		cols[i] = catalog.Column{
-			Name: colName, Type: catalog.Type{Name: strings.ToLower(typeName), Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray, RowTypeOID: sc.Type.RowTypeOID},
+			Name: colName, Type: catalog.Type{Name: typeName, Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray, RowTypeOID: sc.Type.RowTypeOID},
 		}
 	}
 	o.declareResultDomains(cols)
@@ -7843,11 +7843,11 @@ func functionsDependingOnTable(cat catalog.Catalog, dbOid uint32, tableName pars
 	if rs == nil {
 		return nil
 	}
-	tblLower := strings.ToLower(tableName.Name)
+	tblLower := tableName.Name
 	var result []*catalog.Routine
 	for _, r := range rs.ListInDB(dbOid) {
 		for _, td := range r.TableDeps {
-			if strings.ToLower(td.Name) == tblLower {
+			if td.Name == tblLower {
 				// Match if schema is unspecified on either side or schemas agree.
 				if tableName.Schema == "" || td.Schema == "" || td.Schema == tableName.Schema {
 					result = append(result, r)
@@ -7900,7 +7900,7 @@ func functionsDependingOnRoutineOID(cat catalog.Catalog, oid uint32) []*catalog.
 // routineCascadeDisplayName formats a routine's name and arg types for DROP CASCADE NOTICE messages.
 // Format: "funcname(argtype1,argtype2,...)" using canonical type names.
 func routineCascadeDisplayName(r *catalog.Routine) string {
-	name := strings.ToLower(r.Name)
+	name := r.Name
 	parts := make([]string, 0, len(r.ArgTypes))
 	for i, t := range r.ArgTypes {
 		mode := ""
@@ -7912,7 +7912,7 @@ func routineCascadeDisplayName(r *catalog.Routine) string {
 		}
 		canon := dropCompatCanonicalType(t.Name)
 		if canon == "" {
-			canon = strings.ToLower(t.Name)
+			canon = t.Name
 		}
 		parts = append(parts, canon)
 	}
@@ -11582,9 +11582,9 @@ func (o *ddlOp) execAlterTableAddOf(tbl *catalog.Table, act parser.AlterTableAct
 		// (operators_ddl.go:1917-1961): split the field's ColType string via
 		// compositeFieldColumnType and resolve any domain to its base type.
 		ctt := compositeFieldColumnType(f.ColType)
-		typeName := strings.ToLower(ctt.Name)
+		typeName := ctt.Name
 		if base, ok := im.DomainBaseType(typeName, o.ctx.CurrentDatabaseOid); ok && !ctt.IsArray {
-			typeName, ctt.IsArray = strings.ToLower(base.Name), base.IsArray
+			typeName, ctt.IsArray = base.Name, base.IsArray
 		} else if ok {
 			typeName = im.ResolveColumnType(typeName)
 		}
@@ -15025,7 +15025,7 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 		if rerr != nil {
 			return nil, keyExecError(rerr, pos)
 		}
-		oid, rerr := regIdentifierOIDFromDatum(d, strings.ToLower(col.Type.Name))
+		oid, rerr := regIdentifierOIDFromDatum(d, col.Type.Name)
 		if rerr != nil {
 			return nil, keyExecError(rerr, pos)
 		}
@@ -15132,13 +15132,13 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 			return nil, &ExecError{Code: "42804", Pos: pos, Message: fmt.Sprintf("column %q is not a date at runtime", col.Name)}
 		}
 		return nbtree.EncodeInt4(pgDaysOfDatum(v)), nil
-	case strings.ToLower(col.Type.Name) == "uuid":
+	case col.Type.Name == "uuid":
 		// uuid stored as canonical lowercase-dashes text; sort order matches byte order.
 		if v.Kind != KindString {
 			return nil, &ExecError{Code: "42804", Pos: pos, Message: fmt.Sprintf("column %q is not uuid at runtime", col.Name)}
 		}
 		return nbtree.EncodeVarchar([]byte(v.StringValue())), nil
-	case strings.ToLower(col.Type.Name) == "text":
+	case col.Type.Name == "text":
 		// text type: encode as varchar bytes. M0096-0008.
 		var s string
 		switch v.Kind {
@@ -15150,7 +15150,7 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 			return nil, &ExecError{Code: "42804", Pos: pos, Message: fmt.Sprintf("column %q is not text at runtime", col.Name)}
 		}
 		return nbtree.EncodeVarchar([]byte(s)), nil
-	case strings.ToLower(col.Type.Name) == "name":
+	case col.Type.Name == "name":
 		// name type: encode as varchar bytes (max 63 chars).
 		if v.Kind != KindString {
 			return nil, &ExecError{Code: "42804", Pos: pos, Message: fmt.Sprintf("column %q is not a string at runtime", col.Name)}
@@ -15881,7 +15881,7 @@ func (o *ddlOp) autoIndexNameWithIncludes(tbl *catalog.Table, keyColumns, includ
 }
 
 func isInt4Type(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int4", "integer", "int", "serial", "serial4": // serial/serial4 maps to int4 (M0096-0006)
 		return true
 	default:
@@ -15890,7 +15890,7 @@ func isInt4Type(name string) bool {
 }
 
 func isInt8Type(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int8", "bigint", "bigserial", "serial8": // bigserial/serial8 maps to int8 (M0096-0006)
 		return true
 	default:
@@ -15899,7 +15899,7 @@ func isInt8Type(name string) bool {
 }
 
 func isNumericType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "numeric", "decimal":
 		return true
 	default:
@@ -15910,7 +15910,7 @@ func isNumericType(name string) bool {
 // isVarcharType returns true for the variable-length character types
 // accepted by M0044-0001 B-tree key encoding.
 func isVarcharType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "varchar", "character varying":
 		return true
 	default:
@@ -15921,7 +15921,7 @@ func isVarcharType(name string) bool {
 // isCharType returns true for the fixed-length blank-padded character
 // types accepted by M0044-0002 B-tree key encoding.
 func isCharType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "char", "character", "bpchar":
 		return true
 	default:
@@ -15932,7 +15932,7 @@ func isCharType(name string) bool {
 // isTimestampType returns true for timestamp (without time zone) types
 // accepted by M0044-0003 B-tree key encoding.
 func isTimestampType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "timestamp", "timestamp without time zone":
 		return true
 	default:
@@ -15944,7 +15944,7 @@ func isTimestampType(name string) bool {
 // A date is stored as int32 days since the PG epoch (2000-01-01), so the key
 // is encoded order-preservingly via the int4 path. M0118-0001.
 func isDateType(name string) bool {
-	return strings.ToLower(name) == "date"
+	return name == "date"
 }
 
 // isTimestamptzType returns true for the timestamp-with-time-zone type accepted
@@ -15953,7 +15953,7 @@ func isDateType(name string) bool {
 // timestamp without time zone — so it reuses the timestamp key path
 // (EncodeTimestamp). M0118-0001 (classroom-scheduling).
 func isTimestamptzType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "timestamptz", "timestamp with time zone":
 		return true
 	default:
@@ -15997,7 +15997,7 @@ func datumToFloat64ForKey(v Datum) (f float64, badSyntax, ok bool) {
 }
 
 func isFloat8Type(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "float8", "float4", "real", "double precision", "double", "float":
 		return true
 	default:
@@ -16006,18 +16006,18 @@ func isFloat8Type(name string) bool {
 }
 
 func isTextType(name string) bool {
-	return strings.ToLower(name) == "text"
+	return name == "text"
 }
 
 func isNameType(name string) bool {
-	return strings.ToLower(name) == "name"
+	return name == "name"
 }
 
 // isInetType returns true for the inet network-address type. inet is the base
 // type of the btree/inet_ops opfamily (IntypeOID OIDInet, catalog.go:21907);
 // cidr binary-coerces to the same opclass.
 func isInetType(name string) bool {
-	return strings.ToLower(name) == "inet"
+	return name == "inet"
 }
 
 // isCidrType returns true for the cidr network-address type. cidr's default
@@ -16025,7 +16025,7 @@ func isInetType(name string) bool {
 // the same order-preserving key as inet — only the no-/mask input default
 // differs (cidr's classful mask).
 func isCidrType(name string) bool {
-	return strings.ToLower(name) == "cidr"
+	return name == "cidr"
 }
 
 // isSupportedBTreeKeyType lists the column types accepted by
@@ -16051,7 +16051,7 @@ func isSupportedBTreeKeyType(name string) bool {
 		// interval — M0119-0006, the lossy 128-bit comparison span
 		// (btree_interval_key.go).
 		isIntervalTypeName(name) ||
-		strings.ToLower(name) == "uuid" ||
+		name == "uuid" ||
 		// inet / cidr — M0134-0002 C5, the order-preserving network key
 		// (encodeInetBTreeKey / decodeScalarBTreeKey). Both share the
 		// btree/inet_ops opclass (cidr binary-coerces to it).
@@ -16709,7 +16709,7 @@ func resolveOutParamReturnType(s *parser.CreateFunctionStmt) error {
 // sameRoutineType reports whether two parsed type names denote the same type,
 // by pg_type OID when both resolve and by name otherwise.
 func sameRoutineType(a, b parser.ColumnType) bool {
-	an, bn := strings.ToLower(routineArgTypeName(a)), strings.ToLower(routineArgTypeName(b))
+	an, bn := routineArgTypeName(a), routineArgTypeName(b)
 	ao, bo := catalog.TypeNameToOID(an), catalog.TypeNameToOID(bn)
 	if co := charTypeOID(a); co != 0 {
 		ao = co
@@ -16755,6 +16755,15 @@ func checkRoutineTypes(ctx *Context, args []parser.FunctionArg, ret *parser.Colu
 }
 
 func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
+	args, err := columnTypeReferences(o.ctx, s.Args)
+	if err != nil {
+		return err
+	}
+	c := *s
+	if c.ReturnType, err = columnTypeReference(o.ctx, s.ReturnType); err != nil {
+		return err
+	}
+	c.Args, s = args, &c
 	// interpret_function_parameter_list / compute_return_type: USAGE on
 	// every argument type, then the result type (M0148-0001j3).
 	for _, a := range s.Args {
@@ -16996,7 +17005,7 @@ func canonReturnTypeName(name string) string {
 // isPolymorphicTypeName returns true if the given SQL type name is polymorphic
 // (anyarray, anyelement, anynonarray, anyrange, anycompatible, etc.).
 func isPolymorphicTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "anyarray", "anyelement", "anynonarray", "anyrange", "anycompatible",
 		"anycompatiblearray", "anycompatiblenonarray", "anycompatiblerange":
 		return true
@@ -17012,7 +17021,7 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 	}
 
 	funcName := s.Name.Name
-	retTypeRaw := strings.ToLower(s.ReturnType.Name)
+	retTypeRaw := s.ReturnType.Name
 	// Canonicalize type name to PG display form for error messages.
 	retTypeName := canonReturnTypeName(retTypeRaw)
 
@@ -17076,6 +17085,17 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 
 	if err := checkStatementCasts(o.ctx, stmts, body); err != nil {
 		return err
+	}
+	if strings.Contains(body, "'") {
+		for _, stmt := range stmts {
+			switch stmt.(type) {
+			case *parser.SelectStmt, *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt:
+				_, err := optimizer.Plan(stmt, ctxPlanCatalog(o.ctx))
+				if pe := (*optimizer.PlanError)(nil); optimizer.IsLiteralError(err) && errors.As(err, &pe) {
+					return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
+				}
+			}
+		}
 	}
 
 	// Check for unsupported operator combinations (e.g. date > integer).
@@ -17258,7 +17278,7 @@ func checkBodyOperatorTypes(stmts []parser.Stmt, args []parser.FunctionArg, func
 	paramType := make(map[string]string, len(args))
 	for _, a := range args {
 		if a.Name != "" {
-			paramType[a.Name] = strings.ToLower(a.Type.Name)
+			paramType[a.Name] = a.Type.Name
 		}
 	}
 
@@ -17278,7 +17298,7 @@ func checkBodyOperatorTypes(stmts []parser.Stmt, args []parser.FunctionArg, func
 		case *parser.ParamRef:
 			// Positional parameter reference ($1, $2, ...).
 			if n.Number >= 1 && n.Number <= len(args) {
-				return strings.ToLower(args[n.Number-1].Type.Name)
+				return args[n.Number-1].Type.Name
 			}
 		case *parser.IntegerConst:
 			return "integer"
@@ -17286,7 +17306,7 @@ func checkBodyOperatorTypes(stmts []parser.Stmt, args []parser.FunctionArg, func
 			return "text"
 		case *parser.CastExpr:
 			// Type cast: return the target type.
-			return strings.ToLower(n.Type.Name)
+			return n.Type.Name
 		}
 		return ""
 	}
@@ -17585,6 +17605,12 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 // Routines() registry (M0015 Stage B). Mirror of execCreateFunction
 // but without RETURNS — procedures use OUT/INOUT params instead.
 func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
+	args, err := columnTypeReferences(o.ctx, s.Args)
+	if err != nil {
+		return err
+	}
+	c := *s
+	c.Args, s = args, &c
 	for _, a := range s.Args {
 		if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), a.Type.Name); err != nil {
 			return err
@@ -19375,7 +19401,7 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 			return err
 		}
 	}
-	if !strings.EqualFold(fn.ReturnType.Name, "trigger") {
+	if fn.ReturnType.Name != "trigger" {
 		return &ExecError{Code: "42P17", Message: fmt.Sprintf("function %s must return type trigger", s.FuncName.String())}
 	}
 	trig.FuncOID = fn.OID
@@ -21156,7 +21182,7 @@ func castTypeOIDMatch(im *catalog.InMemory, a, b string, dbOid ...uint32) bool {
 		if oa == ob {
 			return true
 		}
-	} else if strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b)) {
+	} else if strings.TrimSpace(a) == strings.TrimSpace(b) {
 		return true
 	}
 	return castUserBinaryCoercible(im, a, b, dbOid...)
@@ -21173,7 +21199,7 @@ func castSameTypeOID(im *catalog.InMemory, a, b string, dbOid ...uint32) bool {
 	if oa != 0 && ob != 0 {
 		return oa == ob
 	}
-	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+	return strings.TrimSpace(a) == strings.TrimSpace(b)
 }
 
 // castUserBinaryCoercible reports whether a registered user CREATE CAST …
@@ -21209,7 +21235,7 @@ func castResolveTypeOID(im *catalog.InMemory, name string, dbOid ...uint32) uint
 		}
 	}
 	oid := catalog.TypeNameToOID(name)
-	if oid != catalog.OIDText || strings.EqualFold(strings.TrimSpace(name), "text") {
+	if oid != catalog.OIDText || strings.TrimSpace(name) == "text" {
 		return oid
 	}
 	return 0
@@ -21416,7 +21442,7 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 	if !ok {
 		return t, "", nil
 	}
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	schema = im.RealSchemaName(schema)
 	// A domain column records its domain as catalog.DomainReference (bare in
 	// public, else `schema.name`), so every later DeclaredTypeName lookup
@@ -21482,7 +21508,7 @@ func domainColumnType(t, base catalog.Type) catalog.Type {
 	if t.IsArray && base.IsArray {
 		base.Name += "[]"
 	}
-	t.Name, t.IsArray = strings.ToLower(base.Name), t.IsArray || base.IsArray
+	t.Name, t.IsArray = base.Name, t.IsArray || base.IsArray
 	if len(t.Args) == 0 {
 		t.Args = append([]int64(nil), base.Args...)
 	}
@@ -21500,7 +21526,6 @@ func domainOffSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, n
 	if im == nil {
 		return false
 	}
-	name = strings.ToLower(name)
 	if _, exists := im.LookupDomain(name, dbOid); !exists || isBuiltinTypeName(name) {
 		return false
 	}
@@ -21533,13 +21558,12 @@ func domainOnSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, na
 	if dbOid == 0 {
 		dbOid = catalog.DefaultDBOid
 	}
-	name = strings.ToLower(name)
 	if d, ok := im.LookupDomain(name, dbOid); ok && d.TempOwner != "" {
 		return d // of this session, before all others
 	}
 	var cands []*catalog.Domain
 	for _, d := range im.AllDomains() {
-		if d.DBOid == dbOid && d.TempOwner == "" && strings.EqualFold(d.Name, name) {
+		if d.DBOid == dbOid && d.TempOwner == "" && d.Name == name {
 			cands = append(cands, d)
 		}
 	}
@@ -22276,7 +22300,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		// CREATE TEXT SEARCH TEMPLATE stays unimplemented (a C-function-loading
 		// feature with no analog here), so no user-defined template can ever be
 		// named.
-		tmplName := strings.ToLower(s.TSDictTemplate.Name)
+		tmplName := s.TSDictTemplate.Name
 		templOID, ok := catalog.BuiltinTSTemplateOID[tmplName]
 		if !ok || tmplName == "" {
 			return &ExecError{Code: "42704", Message: "text search template is required"}
@@ -22332,7 +22356,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		// resolves the one real built-in parser (BuiltinTSParserOID); CREATE TEXT
 		// SEARCH PARSER is unimplemented (a C-function-loading feature with no
 		// analog here), so no user-defined parser can ever be named.
-		parserName := strings.ToLower(s.TSConfigParser.Name)
+		parserName := s.TSConfigParser.Name
 		copySourceName := s.TSConfigCopySource.Name
 		if parserName != "" && copySourceName != "" {
 			return &ExecError{Code: "42601", Message: "cannot specify both PARSER and COPY options"}
@@ -22341,7 +22365,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		var copySource *catalog.UserTSConfig
 		if copySourceName != "" {
 			for _, existing := range im.ListUserTSConfigs(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-				if strings.EqualFold(existing.Name, copySourceName) {
+				if existing.Name == copySourceName {
 					copySource = existing
 					break
 				}
@@ -22612,12 +22636,12 @@ func (o *ddlOp) execAlterTSConfigAddMapping(im *catalog.InMemory, s *parser.Alte
 // execAlterTSConfigReplaceDict's old/new dictionary lookups. DU-002 slice
 // 446 (M0119-0004); factored out as a replacedict follow-up.
 func resolveTSDictOID(im *catalog.InMemory, dn parser.ObjectName) (uint32, error) {
-	dictNameLower := strings.ToLower(dn.Name)
+	dictNameLower := dn.Name
 	if oid, ok := catalog.BuiltinTSDictOID[dictNameLower]; ok {
 		return oid, nil
 	}
 	for _, ud := range im.ListUserTSDicts() {
-		if strings.EqualFold(ud.Name, dn.Name) {
+		if ud.Name == dn.Name {
 			return ud.OID, nil
 		}
 	}
@@ -22798,7 +22822,7 @@ func (o *ddlOp) resolveTransformFunc(fn parser.ObjectName, args []string, isFrom
 	}
 	routine := procRow(functionCatalog(o.ctx), f.oid)
 	if isFromSQL {
-		if !strings.EqualFold(routine.ReturnType.Name, "internal") {
+		if routine.ReturnType.Name != "internal" {
 			return 0, &ExecError{Code: "42P17", Message: "return data type of FROM SQL function must be internal"}
 		}
 	} else if catalog.TypeNameToOID(routine.ReturnType.Name) != catalog.TypeNameToOID(transformType) {
@@ -23677,7 +23701,7 @@ func dropCompatPGCatalogType(canonical string) string {
 // dropCompatFuncTypeCanon maps type names to function-signature canonical form
 // (e.g. int → int4) as PG uses in error messages. M0097-drop_if_exists.
 func dropCompatFuncTypeCanon(typeName string) string {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "int", "int4", "integer", "serial", "serial4":
 		return "int4"
 	case "int2", "smallint", "smallserial", "serial2":
@@ -23696,9 +23720,9 @@ func dropCompatFuncTypeCanon(typeName string) string {
 
 func dropCompatCanonicalType(typeName string) string {
 	if isPolymorphicTypeName(typeName) {
-		return strings.ToLower(typeName)
+		return typeName
 	}
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "int4", "integer", "int", "serial", "serial4":
 		return "integer"
 	case "int2", "smallint", "smallserial", "serial2":
@@ -24184,7 +24208,8 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if err := o.checkRangeTypeNames(s); err != nil {
 				return err
 			}
-			if err := attributeTypeName(o.ctx, s.RangeSubtype, 0); err != nil {
+			def, err := rangeDefinition(o.ctx, cat, s)
+			if err != nil {
 				return err
 			}
 			// Resolve the type's schema to a namespace OID so pg_type
@@ -24199,19 +24224,8 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if nsOID == 0 {
 				nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			}
-			rt, err := cat.RegisterRangeTypeIn(s.Name, s.RangeSubtype, s.RangeMultirangeName, s.RangeOpclassName, s.RangeCollationName, nsOID, o.ctx.CurrentDatabaseOid)
-			if err != nil {
-				// RegisterRangeType reports option-resolution failures (missing
-				// default/named opclass, datatype mismatch, unsupported/missing
-				// collation) via *catalog.RangeTypeOptionError carrying PG's own
-				// SQLSTATE; fall back to 42704 for anything else. DU-002
-				// (M0110-0001, slice 429 follow-up sub-item (a)).
-				code := "42704"
-				if rte, ok := err.(*catalog.RangeTypeOptionError); ok {
-					code = rte.Code
-				}
-				return &ExecError{Code: code, Pos: s.Pos(), Message: err.Error()}
-			}
+			def.NamespaceOID = nsOID
+			rt := cat.RegisterRange(def, o.ctx.CurrentDatabaseOid)
 			rt.Owner = o.currentDDLOwnerOID()
 			if err := applyTypeDefaultACL(o.ctx, rt.OID, rt.Owner, rt.NamespaceOID); err != nil {
 				return err
@@ -24292,7 +24306,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if o.ctx.PendingCreatedEnums == nil {
 				o.ctx.PendingCreatedEnums = make(map[string]bool)
 			}
-			o.ctx.PendingCreatedEnums[strings.ToLower(s.Name)] = true
+			o.ctx.PendingCreatedEnums[s.Name] = true
 		}
 		return nil
 	}
@@ -24327,7 +24341,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		if o.ctx.PendingCreatedEnums == nil {
 			o.ctx.PendingCreatedEnums = make(map[string]bool)
 		}
-		o.ctx.PendingCreatedEnums[strings.ToLower(s.Name)] = true
+		o.ctx.PendingCreatedEnums[s.Name] = true
 	}
 	return nil
 }
@@ -24595,7 +24609,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 			}
 			o.resyncEnumHeapAfterAlter(cat, s.RenameTo)
 			if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
-				oldK := strings.ToLower(s.Name)
+				oldK := s.Name
 				newK := strings.ToLower(s.RenameTo)
 				// Update PendingCreatedEnums to track the current name so that
 				// isUnsafeEnumValue uses the right key.
@@ -24663,7 +24677,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 			// the type was NOT created in the same transaction (newly-created enum values
 			// are immediately safe — only pre-existing-type additions need the guard).
 			// M0097-0022.
-			typeName := strings.ToLower(s.Name)
+			typeName := s.Name
 			if !o.ctx.PendingCreatedEnums[typeName] {
 				if o.ctx.PendingEnumValues == nil {
 					o.ctx.PendingEnumValues = make(map[string]map[string]bool)
@@ -24960,13 +24974,11 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	}
 	checks := slices.Clone(s.Checks)
 	for i, c := range checks {
-		if len(c.InValues) == 0 {
-			expr, err := bindCheck(o.ctx, c.Expr, domainValueColumn(baseType))
-			if err != nil {
-				return err
-			}
-			checks[i].Expr = expr
+		expr, err := bindCheck(o.ctx, c.Expr, domainValueColumn(baseType))
+		if err != nil {
+			return err
 		}
+		checks[i].Expr = expr
 	}
 	def, err := bindDefault(o.ctx, s.Default)
 	if err != nil {
@@ -25022,19 +25034,8 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// getDomainConstraints surfaces each and dumpDomain re-emits the inline
 	// `CONSTRAINT <name> CHECK ((<expr>))` clauses, `ORDER BY conname`. A domain
 	// may declare several CHECKs. DU-002 slice 96 (single) / slice 385 (multi).
-	//
-	// A `CHECK (VALUE IN (...))` form keeps its allowed-value list on the catalog
-	// check (used at runtime for membership validation). PG deparses it to a
-	// ScalarArrayOpExpr — `VALUE = ANY (ARRAY['a'::text, ...])` — so we synthesize
-	// the same text here and store it as the constraint's conbin, making it
-	// round-trip through pg_dump too. DU-002 slice 97.
 	for _, clause := range checks {
-		if len(clause.InValues) > 0 {
-			expr := domainInValuesCheckExpr(s.BaseType, clause.InValues, cat)
-			cat.AddDomainCheck(d, clause.Name, expr, clause.InValues)
-		} else {
-			cat.AddDomainCheck(d, clause.Name, clause.Expr, nil)
-		}
+		cat.AddDomainCheck(d, clause.Name, clause.Expr)
 	}
 	// Write a pg_type heap row (typtype='d') so pg_dump's getTypes discovers the
 	// domain and a column of the domain type round-trips as its declared type.
@@ -25139,23 +25140,16 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		if !found {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
-		expr := s.CheckExpr
-		if len(s.CheckInValues) > 0 {
-			// Synthesize the deparsed ScalarArrayOpExpr text, same as CREATE
-			// DOMAIN's CHECK (VALUE IN (...)) shortcut form.
-			expr = domainInValuesCheckExpr(d.Base.Name, s.CheckInValues, cat)
-		} else {
-			var err error
-			if expr, err = bindCheck(o.ctx, expr, domainValueColumn(d.Base)); err != nil {
-				return err
-			}
+		expr, err := bindCheck(o.ctx, s.CheckExpr, domainValueColumn(d.Base))
+		if err != nil {
+			return err
 		}
 		if !s.NotValid {
 			if err := o.validateDomainCheck(cat, name, expr, dbOid); err != nil {
 				return err
 			}
 		}
-		if err := cat.AddDomainConstraint(name, s.ConstraintName, expr, s.CheckInValues, dbOid); err != nil {
+		if err := cat.AddDomainConstraint(name, s.ConstraintName, expr, dbOid); err != nil {
 			code := "42704" // ERRCODE_UNDEFINED_OBJECT — missing domain, matches real PG's typenameTypeId
 			if strings.Contains(err.Error(), "already exists") {
 				code = "42710" // ERRCODE_DUPLICATE_OBJECT, matches real PG's domainAddCheckConstraint
@@ -25373,330 +25367,6 @@ func (o *ddlOp) resyncDomainConstraintRow(cat *catalog.InMemory, domainName, con
 		}
 		return
 	}
-}
-
-// domainInValuesCheckExpr renders a `CHECK (VALUE IN (...))` domain constraint as
-// PG's deparsed ScalarArrayOpExpr text, so it round-trips through pg_dump via
-// pg_get_constraintdef. The exact deparse depends on the string base type's
-// equality operator (verified against real pg_dump 18.3):
-//
-//	text       VALUE = ANY (ARRAY['red'::text, 'green'::text])
-//	char(n)    VALUE = ANY (ARRAY['a'::bpchar, 'b'::bpchar])
-//	varchar    (VALUE)::text = ANY ((ARRAY['a'::character varying, ...])::text[])
-//	smallint   VALUE = ANY (ARRAY[10, 20, 30])
-//	integer    VALUE = ANY (ARRAY[1, 2, 3])
-//	numeric    VALUE = ANY (ARRAY[1.5, 2.5])
-//	bigint     VALUE = ANY (ARRAY[(100)::bigint, (200)::bigint])
-//	bytea      VALUE = ANY (ARRAY['\xdeadbeef'::bytea, '\xcafe'::bytea])
-//	inet       VALUE = ANY (ARRAY['192.168.0.1'::inet, '10.0.0.0/8'::inet])
-//	real       VALUE = ANY (ARRAY[(1.5)::real, (2.5)::real])
-//	float8     VALUE = ANY (ARRAY[(1.5)::double precision, (3.0)::double precision])
-//	boolean    VALUE = ANY (ARRAY[true, false])
-//	date       VALUE = ANY (ARRAY['2020-01-01'::date, '2021-06-15'::date])
-//	timestamp  VALUE = ANY (ARRAY['2020-01-01 00:00:00'::timestamp without time zone, ...])
-//	time       VALUE = ANY (ARRAY['12:00:00'::time without time zone, ...])
-//	uuid       VALUE = ANY (ARRAY['a0ee…'::uuid, 'b0ee…'::uuid])
-//	name       VALUE = ANY (ARRAY['alice'::name, 'bob'::name])
-//	jsonb      VALUE = ANY (ARRAY['1'::jsonb, '"hello"'::jsonb])
-//	json       (VALUE)::text = ANY (ARRAY['1'::text, '{"a": 1}'::text])
-//	xml        (VALUE)::text = ANY (ARRAY['<a/>'::text, '<b>1</b>'::text])
-//	oid        VALUE = ANY (ARRAY[(1)::oid, (2)::oid, (3)::oid])
-//	bit(n)     VALUE = ANY (ARRAY['1010'::"bit", '0101'::"bit"])
-//	varbit     VALUE = ANY (ARRAY['101'::bit varying, '110'::bit varying])
-//	pg_lsn     VALUE = ANY (ARRAY['16/B374D848'::pg_lsn, '0/0'::pg_lsn])
-//	tid        VALUE = ANY (ARRAY['(0,1)'::tid, '(1,2)'::tid])
-//	xid        VALUE = ANY (ARRAY['100'::xid, '200'::xid])
-//	cid        VALUE = ANY (ARRAY['5'::cid, '10'::cid])
-//	interval   VALUE = ANY (ARRAY['1 day'::interval, '02:00:00'::interval])
-//	money      VALUE = ANY (ARRAY['$1.00'::money, '$2.50'::money])
-//
-// text and bpchar have native equality operators, so PG emits a bare per-element
-// cast with no coercion wrapper. character varying has no varchar-eq operator and
-// reuses text's, so PG coerces both sides to text — hence the `(VALUE)::text` /
-// `(...)::text[]` envelope. The per-element cast always uses the base type's bare
-// name (no typmod, even for varchar(20)/char(4)).
-//
-// integer and numeric domains store integer/numeric literals whose own type
-// already matches the base type, so PG emits the literal verbatim — no quotes
-// and no per-element cast (verified against real pg_dump 18.3). boolean is the
-// same verbatim shape (the IN-list keyword literals already have type bool).
-// bigint/real/float8 differ: the IN-list literals parse as int4/numeric constants
-// and PG coerces each to the base type, so every element is wrapped
-// `(N)::<basetype>`. date/timestamp/time/uuid mirror the string-with-cast shape
-// (`'…'::<basetype>`). bytea/inet also use the string-with-cast shape; their
-// canonical input forms (bytea `\x` hex, inet dotted-quad/CIDR) round-trip
-// verbatim. smallint joins the verbatim integer branch — small integer literals
-// const-fold to int2 with no cast wrapper. macaddr/macaddr8 use the bare
-// string-with-cast shape (their canonical colon-form round-trips). cidr is special:
-// it has no cidr-eq operator and reuses inet's, so PG coerces both sides to inet —
-// the element cast stays `::cidr` but the envelope is `(VALUE)::inet = ANY
-// ((ARRAY[...])::inet[])` (same envelope mechanism as varchar→text). name and
-// jsonb both have native equality operators, so they use the bare string-with-cast
-// shape (`'alice'::name`, `'1'::jsonb`); name is a plain string and jsonb scalars
-// (numbers, quoted strings) round-trip verbatim through jsonb's output function.
-// json and xml have no equality operator (their CHECK must be `VALUE::text IN
-// (...)`, the cast-on-VALUE parse shape) so they use the `(VALUE)::text` lhsCast
-// form; both round-trip verbatim through `::text`. oid joins the per-element
-// coercion shape (`(N)::oid`). bit/varbit use the bare string-with-cast shape;
-// bit's cast type is quoted (`::"bit"`) by the deparser. pg_lsn/tid/xid/cid all
-// have native equality operators and canonical input forms that round-trip
-// verbatim through the bare string-with-cast shape (`'16/B374D848'::pg_lsn`,
-// `'(0,1)'::tid`, `'100'::xid`, `'5'::cid`). interval and money also have native
-// equality operators and use the bare string-with-cast shape, but only their
-// canonical-output forms round-trip byte-identically: interval's output function
-// normalizes ('2 hours'→'02:00:00') and money's output depends on lc_monetary
-// (the default C/POSIX locale yields '$1.00'), so the fixtures use already-canonical
-// values ('1 day'/'02:00:00'/'1 year 2 mons', '$1.00'/'$2.50') — the same
-// canonical-only contract as jsonb scalars. timestamptz, tsvector and tsquery
-// remain deliberately excluded — timestamptz re-renders the stored constant in the
-// session timezone, and tsvector/tsquery re-render their lexemes with single quotes
-// ('a b'→”'a” ”b”'; bareword 'cat'→”'cat”'). The internal "char" type
-// (OID 18) is also excluded: TypeNameToOID maps "char" to bpchar (OID 1042), so
-// the quoted-vs-unquoted distinction needed to emit `::"char"` is not tracked. Note jsonb byte-identity holds
-// only for already-canonical values — non-scalar jsonb (e.g. objects) is
-// re-rendered with key reordering / whitespace normalization, so the fixtures use
-// canonical scalars.
-// Other non-string base types return "".
-// DU-002 slices 97 (text), 98 (char/varchar), 99 (integer/numeric),
-// 100 (bigint/boolean/date), 101 (real/float8/timestamp/time/uuid),
-// 102 (smallint/bytea/inet), 103 (macaddr/macaddr8/cidr), 104 (name/jsonb),
-// 105 (json), 106 (xml/oid/bit/varbit), 107 (pg_lsn/tid/xid/cid),
-// 108 (interval/money), 109 (user-defined enum base type).
-func domainInValuesCheckExpr(baseType string, vals []string, cat *catalog.InMemory) string {
-	if len(vals) == 0 {
-		return ""
-	}
-	var castType string
-	// coerceTo holds the target type of PG's coercion envelope for base types
-	// that lack a direct equality operator: PG rewrites `VALUE IN (...)` as
-	// `(VALUE)::T = ANY ((ARRAY[...])::T[])`. Empty means no envelope (the base
-	// type's own eq operator is used directly).
-	var coerceTo string
-	// lhsCast handles the `VALUE::text IN (...)` source form (base types with no
-	// equality operator AND whose IN-list literals are already untyped string
-	// constants typed as the cast target). PG deparses `(VALUE)::T = ANY
-	// (ARRAY['...'::T, ...])` — the LHS is cast but the array is NOT re-cast,
-	// since each element literal already has type T. Empty means not used.
-	var lhsCast string
-	// A user-defined enum base type must be detected before the switch:
-	// TypeNameToOID falls back to OIDText for an enum name, which would
-	// mis-render the cast as `::text`. Enums have a native equality operator, so
-	// PG emits the bare string-with-cast shape with the schema-qualified enum
-	// type name, e.g. `VALUE = ANY (ARRAY['red'::public.rgb, ...])`. pg_dump sets
-	// an empty search_path so the type is qualified; all goopg enums live in the
-	// public schema (see expr.go format_type). Each label round-trips verbatim
-	// (no normalization). DU-002 slice 109.
-	if et, ok := enumForDomainBaseType(cat, baseType); ok {
-		parts := make([]string, len(vals))
-		for i, v := range vals {
-			parts[i] = "'" + strings.ReplaceAll(v, "'", "''") + "'::public." + et.Name
-		}
-		return "VALUE = ANY (ARRAY[" + strings.Join(parts, ", ") + "])"
-	}
-	switch catalog.TypeNameToOID(baseType) {
-	case catalog.OIDText:
-		castType = "text"
-	case catalog.OIDBpChar:
-		castType = "bpchar"
-	case catalog.OIDDate:
-		castType = "date"
-	case catalog.OIDTimestamp:
-		castType = "timestamp without time zone"
-	case catalog.OIDTimestampTZ:
-		// timestamp with time zone has a native equality operator, so PG emits
-		// the bare string-with-cast shape. The output function renders the value
-		// in the session TimeZone, so byte-identity holds only for inputs already
-		// in the session-TZ canonical form; the fixtures pin UTC (`+00` offset)
-		// against a UTC-session pg_dump so the literals round-trip verbatim
-		// through `::timestamp with time zone`. goopg stores the IN-list literals
-		// verbatim (no re-render), so its deparse is TZ-independent. DU-002 slice 110.
-		castType = "timestamp with time zone"
-	case catalog.OIDTime:
-		castType = "time without time zone"
-	case catalog.OIDTimeTZ:
-		// time with time zone has a native equality operator, so PG emits the
-		// bare string-with-cast shape. Unlike timestamptz, timetz's output
-		// function preserves the stored zone offset verbatim (it does NOT
-		// re-render in the session TimeZone), so the canonical
-		// 'HH:MM:SS±HH[:MM]' form round-trips byte-identically through `::time
-		// with time zone` regardless of session TZ. DU-002 slice 111.
-		castType = "time with time zone"
-	case catalog.OIDUUID:
-		castType = "uuid"
-	case catalog.OIDBytea:
-		castType = "bytea"
-	case catalog.OIDInet:
-		castType = "inet"
-	case catalog.OIDMacaddr:
-		castType = "macaddr"
-	case catalog.OIDMacaddr8:
-		castType = "macaddr8"
-	case catalog.OIDName:
-		castType = "name"
-	case catalog.OIDJsonb:
-		castType = "jsonb"
-	case catalog.OIDJSON:
-		// json has no equality operator, so the CHECK casts VALUE to text
-		// (`CHECK (VALUE::text IN (...))`). PG deparses `(VALUE)::text = ANY
-		// (ARRAY['...'::text, ...])`: the LHS is cast but the array is not
-		// re-cast, because each IN-list literal is an untyped string constant
-		// already typed as text. Unlike jsonb, json preserves the input text
-		// verbatim (no key reordering / whitespace normalization), so even
-		// object/array values round-trip byte-identically through `::text`.
-		castType = "text"
-		lhsCast = "text"
-	case catalog.OIDXML:
-		// xml has no equality operator either, so the CHECK casts VALUE to text
-		// (`CHECK (VALUE::text IN (...))`) — identical deparse shape to json:
-		// `(VALUE)::text = ANY (ARRAY['...'::text, ...])`. xml is stored and
-		// re-emitted verbatim, so the text round-trips byte-identically.
-		castType = "text"
-		lhsCast = "text"
-	case catalog.OIDBit:
-		// bit(n) has a native equality operator, so PG emits the bare
-		// string-with-cast shape. The cast type name is quoted (`::"bit"`)
-		// because `bit` is a non-standard type-name token in the deparser.
-		castType = `"bit"`
-	case catalog.OIDVarbit:
-		// bit varying has a native equality operator; the canonical bit-string
-		// form round-trips verbatim through `::bit varying`.
-		castType = "bit varying"
-	case catalog.OIDPgLsn:
-		// pg_lsn has a native equality operator; the canonical uppercase-hex
-		// form ('16/B374D848') round-trips verbatim through `::pg_lsn`.
-		castType = "pg_lsn"
-	case catalog.OIDTid:
-		// tid has a native equality operator; the canonical '(block,offset)'
-		// form round-trips verbatim through `::tid`.
-		castType = "tid"
-	case catalog.OIDXid:
-		// xid has a native equality operator; the decimal txid form round-trips
-		// verbatim through `::xid`.
-		castType = "xid"
-	case catalog.OIDCid:
-		// cid has a native equality operator; the decimal command-id form
-		// round-trips verbatim through `::cid`.
-		castType = "cid"
-	case catalog.OIDXid8:
-		// xid8 (full 64-bit transaction id) has a native equality operator; the
-		// decimal form round-trips verbatim through `::xid8`. Same simplest render
-		// mode as xid/cid (slice 107). DU-002 slice 112.
-		castType = "xid8"
-	case catalog.OIDInt2vector:
-		// int2vector (the legacy space-separated int2 list, e.g. pg_index.indkey)
-		// has a native equality operator (int2vectoreq), so PG emits the bare
-		// string-with-cast shape. The output function renders the canonical
-		// space-separated form, so an already-canonical input ('1 2') round-trips
-		// verbatim through `::int2vector`. DU-002 slice 113.
-		castType = "int2vector"
-	case catalog.OIDOidvector:
-		// oidvector (the legacy space-separated oid list, e.g. pg_proc.proargtypes)
-		// likewise has a native equality operator (oidvectoreq) and renders the
-		// canonical space-separated form, round-tripping verbatim through
-		// `::oidvector`. DU-002 slice 113.
-		castType = "oidvector"
-	case catalog.OIDTsvector:
-		// tsvector has a native equality operator (tsvector_eq), so PG emits the
-		// bare string-with-cast shape. Its output function renders lexemes in the
-		// canonical form (single-quoted, sorted, deduplicated, positions stripped
-		// when absent), so byte-identity holds only for already-canonical inputs
-		// (e.g. the lexeme set `'a' 'b'`), which round-trip verbatim through
-		// `::tsvector` — the same canonical-only contract as jsonb scalars /
-		// interval. DU-002 slice 114.
-		castType = "tsvector"
-	case catalog.OIDTsquery:
-		// tsquery has a native equality operator (tsquery_eq); the bare
-		// string-with-cast shape applies. Its output normalizes operator spacing
-		// and single-quotes lexemes, so the fixtures pin already-canonical forms
-		// (`'a' & 'b'`) that round-trip verbatim through `::tsquery`. DU-002 slice 114.
-		castType = "tsquery"
-	case catalog.OIDInterval:
-		// interval has a native equality operator. Its output function
-		// normalizes the stored value (e.g. '2 hours'→'02:00:00'), so byte
-		// identity holds only for already-canonical inputs ('1 day',
-		// '02:00:00', '1 year 2 mons'), which round-trip verbatim through
-		// `::interval` — the same canonical-only contract as jsonb scalars.
-		castType = "interval"
-	case catalog.OIDMoney:
-		// money has a native equality operator. Its output depends on
-		// lc_monetary; under the default C/POSIX locale the canonical form is
-		// '$1.00', which round-trips verbatim through `::money`. Non-canonical
-		// inputs or a non-C lc_monetary would re-render, so the fixtures use
-		// the canonical C-locale form.
-		castType = "money"
-	case catalog.OIDCidr:
-		// cidr has no cidr-eq operator, so PG coerces both sides to inet
-		// (the element cast stays ::cidr, the envelope is ::inet / ::inet[]).
-		castType = "cidr"
-		coerceTo = "inet"
-	case catalog.OIDVarChar:
-		castType = "character varying"
-		coerceTo = "text"
-	case catalog.OIDInt2, catalog.OIDInt4, catalog.OIDNumeric, catalog.OIDBool:
-		// smallint/integer/numeric literals and boolean keyword literals already
-		// carry (or const-fold to) the base type, so PG renders them verbatim (no
-		// quotes, no cast).
-		arr := "ARRAY[" + strings.Join(vals, ", ") + "]"
-		return "VALUE = ANY (" + arr + ")"
-	case catalog.OIDInt8:
-		// bigint: the IN-list int4 literals are coerced per element to bigint.
-		return domainInValuesCoerced(vals, "bigint")
-	case catalog.OIDOID:
-		// oid: the IN-list int4 literals are coerced per element to oid
-		// (`(1)::oid`), the same per-element coercion shape bigint/real use.
-		return domainInValuesCoerced(vals, "oid")
-	case catalog.OIDFloat4:
-		// real: the IN-list numeric literals are coerced per element to real.
-		return domainInValuesCoerced(vals, "real")
-	case catalog.OIDFloat8:
-		// double precision: numeric literals coerced per element.
-		return domainInValuesCoerced(vals, "double precision")
-	default:
-		return ""
-	}
-	parts := make([]string, len(vals))
-	for i, v := range vals {
-		// PG quotes string literals with single quotes and doubles any embedded
-		// quote; mirror that so the deparse is byte-identical.
-		parts[i] = "'" + strings.ReplaceAll(v, "'", "''") + "'::" + castType
-	}
-	arr := "ARRAY[" + strings.Join(parts, ", ") + "]"
-	if lhsCast != "" {
-		return "(VALUE)::" + lhsCast + " = ANY (" + arr + ")"
-	}
-	if coerceTo != "" {
-		return "(VALUE)::" + coerceTo + " = ANY ((" + arr + ")::" + coerceTo + "[])"
-	}
-	return "VALUE = ANY (" + arr + ")"
-}
-
-// enumForDomainBaseType resolves a domain's base-type name to a user-defined
-// enum, if one exists. The parser stores the base type as either a bare name
-// (`rgb`) or schema-qualified (`public.rgb`); enums are keyed by bare name in
-// the catalog, so we strip any leading schema component before the lookup.
-// Returns nil,false for built-in base types or when no enum matches.
-func enumForDomainBaseType(cat *catalog.InMemory, baseType string) (*catalog.EnumType, bool) {
-	if cat == nil {
-		return nil, false
-	}
-	name := baseType
-	if i := strings.LastIndex(name, "."); i >= 0 {
-		name = name[i+1:]
-	}
-	return cat.LookupEnum(name)
-}
-
-// domainInValuesCoerced renders the per-element coercion shape used by base types
-// whose IN-list literals parse as a different (narrower) numeric type than the
-// base, so PG wraps each literal `(N)::<castType>`: bigint (int4 → bigint), real
-// and double precision (numeric → float). DU-002 slices 100, 101.
-func domainInValuesCoerced(vals []string, castType string) string {
-	parts := make([]string, len(vals))
-	for i, v := range vals {
-		parts[i] = "(" + v + ")::" + castType
-	}
-	arr := "ARRAY[" + strings.Join(parts, ", ") + "]"
-	return "VALUE = ANY (" + arr + ")"
 }
 
 func (o *ddlOp) execDropDomain(s *parser.DropDomainStmt) error {
@@ -26085,7 +25755,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	if err := o.checkTypeFor(tbl.Temp, act.NewType.Name); err != nil {
 		return err
 	}
-	declaredCatalogType := catalog.Type{Name: strings.ToLower(act.NewType.Name), Args: append([]int64(nil), act.NewType.Args...), IsArray: act.NewType.IsArray}
+	declaredCatalogType := catalog.Type{Name: act.NewType.Name, Args: append([]int64(nil), act.NewType.Args...), IsArray: act.NewType.IsArray}
 	newCatalogType, newDeclaredType, rerr := resolveDomainColumnType(o.ctx, declaredCatalogType, act.NewType.Schema, act.NewType.Pos())
 	if rerr != nil {
 		return rerr
@@ -26101,7 +25771,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	// The type is unchanged only when its typmod is too: numeric(6,3) →
 	// numeric(5,1) rewrites the rows, rounding them to the new scale
 	// (M0146-0087).
-	if strings.EqualFold(oldCatalogType.Name, newCatalogType.Name) && act.UsingExpr == nil &&
+	if oldCatalogType.Name == newCatalogType.Name && act.UsingExpr == nil &&
 		int64SlicesEqual(oldCatalogType.Args, newCatalogType.Args) {
 		return nil
 	}
@@ -26544,7 +26214,7 @@ func buildFunctionArgsList(r *catalog.Routine) string {
 		if mode == "o" {
 			continue // OUT params excluded from signature
 		}
-		typeName := strings.ToLower(t.Name)
+		typeName := t.Name
 		if canon := dropCompatCanonicalType(typeName); canon != "" {
 			typeName = canon
 		}
@@ -26695,7 +26365,7 @@ func ExtractRoutineDeps(body string, argDefaults []string, schema string, r *cat
 		localFrom := map[string]string{}
 		for _, rv := range sel.From {
 			if rv.Name != "" {
-				tblName := strings.ToLower(rv.Name)
+				tblName := rv.Name
 				tblSchema := rv.Schema
 				if tblSchema == "" {
 					tblSchema = schema
@@ -26745,7 +26415,7 @@ func ExtractRoutineDeps(body string, argDefaults []string, schema string, r *cat
 				case *parser.InsertStmt:
 					// Record INSERT INTO table as a table dependency.
 					if s.Target.Name != "" {
-						tblName := strings.ToLower(s.Target.Name)
+						tblName := s.Target.Name
 						tblSchema := s.Target.Schema
 						if tblSchema == "" {
 							tblSchema = schema

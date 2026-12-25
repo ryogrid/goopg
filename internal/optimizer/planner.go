@@ -17,6 +17,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/parser/analyzer"
 )
 
@@ -41,6 +42,8 @@ type PlanError struct {
 	Hint    string // optional hint message (emitted as 'H' field in wire protocol)
 	Detail  string // optional detail message (emitted as 'D' field in wire protocol)
 	Context string // of an input function that ran while planning
+
+	literal bool // see IsLiteralError
 }
 
 func (e *PlanError) Error() string {
@@ -974,6 +977,10 @@ type resolveContext struct {
 	// context that is not a top-level FROM clause.
 	queryPathkeys    []PathKey
 	queryPathkeysCut bool // the statement wants more (queryPathkeySets.cut)
+	target           targetCost // of the scan or join (scanJoinTarget)
+	selectColumns    []*parser.ColumnRef
+	lateTarget       targetCost // what it leaves for the sorted rows
+	resolved         map[parser.Expr]Expr // select-list entries with sublinks (selectListTarget)
 	// groupPathkeys / distinctPathkeys are `PlannerInfo.group_pathkeys` and
 	// `distinct_pathkeys`, from the same derivation (M0146-0223):
 	// truncate_useless_pathkeys keeps a join ordering that either can use,
@@ -1432,7 +1439,7 @@ func setOpNeedsCast(lname, rname string) bool {
 //
 // Returns 0 for anything outside the category, including `unknown`.
 func setOpNumericRank(name string) int {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "smallint", "smallserial", "serial2":
 		return 1
 	case "int4", "integer", "int", "serial", "serial4":
@@ -1449,46 +1456,13 @@ func setOpNumericRank(name string) int {
 	return 0
 }
 
-// setOpDateTimeRank does it for date, timestamp and timestamptz.
-func setOpDateTimeRank(name string) int {
-	switch commonTypeCanonical(name) {
-	case "date":
-		return 1
-	case "timestamp":
-		return 2
-	case "timestamptz":
-		return 3
-	}
-	return 0
-}
-
-// setOpCommonTypeName is the subset of PostgreSQL's select_common_type
-// (postgres/src/backend/parser/parse_coerce.c:1342) that goopg models for set
-// operations, returning the resolved type name and whether the pair is modelled
-// at all.
-//
-// goopg used to resolve a set operation's output type to the FIRST member's,
-// and coerce only the RIGHT branch to it. That is not what PostgreSQL does, and
-// the consequence reached the wire: `SELECT 1 UNION ALL SELECT 2.5` was
-// described as `bigint` while carrying a row of 2.5, so a typed client (JDBC,
-// psycopg) was told int8 for a numeric column. The values were right; only the
-// declared type was wrong, which is why no row-count gate could see it.
-//
-// Modelled here: the all-same fast path (upstream's own first loop, and the
-// only way a domain survives unsmashed), the numeric category and the dates. Outside that
-// the pair is declined and the caller keeps its previous behaviour, so this
-// narrows the divergence rather than trading it for a new one. Cross-category
-// pairs, which upstream REJECTS with 42804 "types %s and %s cannot be matched",
-// are among the declined set — goopg still accepts them, and that is recorded
-// in the deferral ledger rather than silently fixed here.
+// setOpCommonTypeName is select_common_type for two equal types and for two numeric
+// ones. setOpCommonType asks the catalog about all others.
 func setOpCommonTypeName(l, r string) (string, bool) {
 	if l == r {
 		return l, true
 	}
 	lr, rr := setOpNumericRank(l), setOpNumericRank(r)
-	if lr == 0 && rr == 0 {
-		lr, rr = setOpDateTimeRank(l), setOpDateTimeRank(r)
-	}
 	if lr == 0 || rr == 0 {
 		return "", false
 	}
@@ -1507,26 +1481,46 @@ func setOpCommonTypeName(l, r string) (string, bool) {
 // made the first member win. With both sides coerced, `SetOp.Output()` needs no
 // change to become correct.
 //
-// Columns whose pair `setOpCommonTypeName` declines are left exactly as they
-// were, so the existing generic-string validation path (setOpNeedsCast) still
-// runs for them unchanged.
-func setOpUnifyBranches(pos int, left, right Node) (Node, Node) {
+// A literal takes the type of the other side. One on the right is left to
+// wrapSetOpBranchWithCasts.
+func setOpUnifyBranches(cat catalog.Catalog, what string, pos int, left, right Node) (Node, Node, error) {
 	ls, rs := left.Output(), right.Output()
 	n := min(len(ls), len(rs))
 	common := make([]string, n)
 	anyLeft, anyRight := false, false
 	for i := 0; i < n; i++ {
-		c, ok := setOpCommonTypeName(ls[i].Type.Name, rs[i].Type.Name)
+		lt, rt := ls[i].Type, rs[i].Type
+		c, ok := setOpTypeName(lt), sameSetOpType(lt, rt)
+		le, re := setOpLiteral(left, i), setOpLiteral(right, i)
+		switch {
+		case le != nil && re != nil:
+			// A later branch meets text. The literal itself may stay as it is.
+			if ls[i].Type.Name == UnknownTypeName {
+				common[i], anyLeft = "text", true
+			}
+			continue
+		case le != nil && !ok:
+			c, ok = setOpTypeName(rt), true
+		case re != nil && !ok:
+			if !lt.IsArray {
+				continue
+			}
+			ok = true
+		case !ok && !lt.IsArray && !rt.IsArray:
+			c, ok = setOpCommonTypeName(lt.Name, rt.Name)
+		}
 		if !ok {
+			var err error
+			if c, err = setOpCommonType(cat, what, left, right, i); err != nil {
+				return nil, nil, err
+			}
+		}
+		if c == "" {
 			continue
 		}
 		common[i] = c
-		if !strings.EqualFold(c, ls[i].Type.Name) {
-			anyLeft = true
-		}
-		if !strings.EqualFold(c, rs[i].Type.Name) {
-			anyRight = true
-		}
+		anyLeft = anyLeft || c != setOpTypeName(lt)
+		anyRight = anyRight || c != setOpTypeName(rt)
 	}
 	if anyLeft {
 		left = setOpCastBranchTo(pos, left, common)
@@ -1534,7 +1528,97 @@ func setOpUnifyBranches(pos int, left, right Node) (Node, Node) {
 	if anyRight {
 		right = setOpCastBranchTo(pos, right, common)
 	}
-	return left, right
+	return left, right, nil
+}
+
+func sameSetOpType(l, r catalog.Type) bool {
+	return setOpTypeName(l) == setOpTypeName(r)
+}
+
+// setOpTypeName is the name of a type as in a cast, with [] for an array.
+func setOpTypeName(t catalog.Type) string {
+	if t.IsArray && !strings.HasSuffix(t.Name, "[]") {
+		return t.Name + "[]"
+	}
+	return t.Name
+}
+
+// setOpLiteral returns the untyped literal or NULL that a branch has as column i.
+func setOpLiteral(n Node, i int) Expr {
+	if p, ok := n.(*Project); ok && i < len(p.Targets) && isUntypedLiteral(p.Targets[i]) {
+		return p.Targets[i]
+	}
+	return nil
+}
+
+// setOpCommonType is select_common_type for column i of the two branches, "" if goopg
+// does not know one of the types.
+func setOpCommonType(cat catalog.Catalog, what string, left, right Node, i int) (string, error) {
+	c := parsefunc.NewCatalog(cat)
+	types := []uint32{setOpColumnType(c, left, i), setOpColumnType(c, right, i)}
+	if types[0] == 0 || types[1] == 0 || types[0] == types[1] {
+		return "", nil
+	}
+	common := c.SelectCommonType(types)
+	if common == 0 {
+		return "", &PlanError{Pos: setOpColumnPos(right, i), Code: "42804", Message: fmt.Sprintf("%s types %s and %s cannot be matched",
+			what, c.FormatTypeBE(types[0]), c.FormatTypeBE(types[1]))}
+	}
+	for side, n := range []Node{left, right} {
+		if !c.CanCoerceType(types[side:side+1], []uint32{common}, parsefunc.CoerceImplicit) {
+			return "", &PlanError{Pos: setOpColumnPos(n, i), Code: "42846", Message: fmt.Sprintf("%s could not convert type %s to %s",
+				what, c.FormatTypeBE(types[side]), c.FormatTypeBE(common))}
+		}
+	}
+	return c.GoopgTypeName(common), nil
+}
+
+func setOpColumnType(c *parsefunc.Catalog, n Node, i int) (oid uint32) {
+	defer func() {
+		if p := recover(); p != nil {
+			if _, ok := p.(parsefunc.Unresolved); !ok {
+				panic(p)
+			}
+			oid = 0
+		}
+	}()
+	if p, ok := n.(*Project); ok && !isUntypedLiteral(p.Targets[i]) {
+		return argTyper{c}.typeOf(p.Targets[i])
+	}
+	return argTyper{c}.typeOf(columnRefsOf(n.Output())[i])
+}
+
+// setOpColumnPos is the position of column i in the first query of a branch, 0 if it
+// is a column of a VALUES list.
+func setOpColumnPos(n Node, i int) int {
+	for {
+		switch x := n.(type) {
+		case *Project:
+			if _, values := x.Child.(*Values); values {
+				if _, col := x.Targets[i].(*ColumnRef); col {
+					return 0
+				}
+			}
+			return exprStartPos(x.Targets[i])
+		case *SetOp:
+			n = x.Left
+		case *Distinct:
+			n = x.Child
+		case *DistinctOn:
+			n = x.Child
+		case *Sort:
+			n = x.Child
+		case *Limit:
+			n = x.Child
+		case *Values:
+			if len(x.Rows) == 1 {
+				return exprStartPos(x.Rows[0][i])
+			}
+			return 0
+		default:
+			return n.Pos()
+		}
+	}
 }
 
 // setOpBranchTypesDiffer is `!tlist_same_datatypes(member_tlist, colTypes)`
@@ -1609,11 +1693,14 @@ func setOpCastBranchTo(pos int, branch Node, common []string) Node {
 		var e Expr = &ColumnRef{pos: pos, Index: i, Name: sch[i].Name,
 			Type: sch[i].Type, SourceTableIdx: sch[i].SourceTableIdx}
 		out[i] = sch[i]
-		if i < len(common) && common[i] != "" && !strings.EqualFold(common[i], sch[i].Type.Name) {
-			e = &CastExpr{pos: pos, Operand: e,
-				TargetType: common[i], SourceType: sch[i].Type.Name}
+		if i < len(common) && common[i] != "" && common[i] != setOpTypeName(sch[i].Type) {
+			x := &CastExpr{pos: pos, Operand: e, TargetType: common[i], SourceType: setOpTypeName(sch[i].Type)}
+			if lit := setOpLiteral(branch, i); lit != nil {
+				x.pos, x.SourceType = lit.Pos(), "unknown"
+			}
+			e = x
 			out[i] = SchemaColumn{Name: sch[i].Name,
-				Type:           catalog.Type{Name: common[i]},
+				Type:           catalog.Type{Name: strings.TrimSuffix(common[i], "[]"), IsArray: strings.HasSuffix(common[i], "[]")},
 				SourceTableIdx: sch[i].SourceTableIdx,
 				Resjunk:        sch[i].Resjunk}
 		}
@@ -1652,8 +1739,8 @@ func wrapSetOpBranchWithCasts(pos int, leftSchema Schema, right Node) Node {
 		rc := rightSchema[i]
 		if setOpNeedsCast(lc.Type.Name, rc.Type.Name) {
 			at := pos
-			if p, ok := right.(*Project); ok && isUnknownTypedArg(p.Targets[i]) {
-				at = p.Targets[i].Pos()
+			if lit := setOpLiteral(right, i); lit != nil {
+				at = lit.Pos()
 			}
 			expr = &CastExpr{
 				pos:        at,
@@ -1664,6 +1751,7 @@ func wrapSetOpBranchWithCasts(pos int, leftSchema Schema, right Node) Node {
 		}
 		targets[i] = expr
 		outSchema[i] = SchemaColumn{Name: rc.Name, Type: lc.Type}
+		outSchema[i].Type.Args = nil // the cast is to the type without a typmod
 	}
 	return &Project{pos: pos, Child: right, Targets: targets, schema: outSchema}
 }
@@ -1995,7 +2083,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			if acc, right, castErr = setOpUserCasts(cat, setOpKeyword(seg.opType), acc, right); castErr != nil {
 				return nil, castErr
 			}
-			acc, right = setOpUnifyBranches(seg.opPos, acc, right)
+			if acc, right, castErr = setOpUnifyBranches(cat, setOpKeyword(seg.opType), seg.opPos, acc, right); castErr != nil {
+				return nil, castErr
+			}
 			right = wrapSetOpBranchWithCasts(seg.opPos, acc.Output(), right)
 			// A deduplicating set operation compares its columns for
 			// equality (get_sort_group_operators). M0149-0001h1a41.
@@ -2488,6 +2578,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// C-07: `standard_qp_callback` runs here for the same reason
 		// `preprocess_limit` does — before `query_planner` builds a rel.
 		ctx.setQueryPathkeys(s)
+		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(change.computedByScan(s), cat), selectListColumns(s)
 		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
 		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
 		addPulledBodyColumnNames(ctx)
@@ -2647,6 +2738,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// the convergent block above — C-17.)
 		// C-07: as in the `*Filter` arm above.
 		ctx.setQueryPathkeys(s)
+		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(change.computedByScan(s), cat), selectListColumns(s)
 		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
 		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
 		addPulledBodyColumnNames(ctx)
@@ -2719,6 +2811,8 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// (populate_joinrel_with_paths' JOIN_LEFT arm).
 	node = dummyConstantFalseOuterJoinSides(node)
 	memoizeLaterals(node, cat, plannerSet.costParams())
+
+	ctx.chargeScanJoinTarget(node)
 
 	if change == nil { // the RETURNING list has names of its own
 		if s, err = expandStars(s, ctx); err != nil {
@@ -2842,7 +2936,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				return nil, &PlanError{Pos: is.Pos(), Code: "0A000",
 					Message: "(expr).* requires a function-call source"}
 			}
-			compName := strings.ToLower(fc.Name.Name)
+			compName := fc.Name.Name
 			compSchema := projectSetCompositeSchema(compName)
 			if compSchema == nil {
 				return nil, &PlanError{Pos: fc.Pos(), Code: "0A000",
@@ -2938,6 +3032,49 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			selectSrfPreSort = written > 0 && !s.Distinct && !sortsBySet(items, srfPS, ctx, agg, win, cat)
 		}
 	}
+
+	// The target of the last stage is computed below the Sort.
+	var (
+		targets    []Expr
+		schema     Schema
+		targetsErr error
+		resolved   bool
+	)
+	if late := ctx.lateTarget; agg != nil || win != nil {
+		if change == nil && ps == nil && selectSrfPending == nil {
+			if resolved = true; win != nil {
+				targets, schema, targetsErr = resolveTargetsAfterWindow(s.Targets, win)
+			} else {
+				targets, schema, targetsErr = resolveTargetsAfterAggregate(s.Targets, agg)
+			}
+			if targetsErr != nil {
+				return nil, targetsErr
+			}
+			entries := slices.Clone(targets)
+			if len(targets) == len(s.Targets) {
+				for _, o := range s.OrderBy {
+					if e := resolveOrderBySubstitution(o.Expr, s.Targets); targetNumber(e, s.Targets) < 0 && !hasParserSublink(e) {
+						if r, err := resolveKey(e, ctx, agg, win); err == nil {
+							entries = append(entries, r)
+						}
+					}
+				}
+			}
+			var grouped *Aggregate
+			kind := UpperWindow
+			if agg != nil {
+				grouped = agg.node
+			}
+			if win == nil {
+				kind = UpperGroupAgg
+			}
+			now, wait := sortInputTarget(s, entries, orderTupleFraction > 0, cat, aggOutputOps(grouped))
+			chargeUpperTarget(plannerSet.costParams(), fetchUpperRel(upper, kind, 0, orderTupleFraction), node, now)
+			late = wait
+		}
+		ctx.lateTarget = late
+	}
+	lateTarget := ctx.lateTarget
 
 	// Build ORDER BY sort keys.  For SRF mode:
 	//   - Pre-sort (selectSrfPreSort): resolve against child schema (ctx unchanged).
@@ -3181,11 +3318,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
-	var (
-		targets []Expr
-		schema  Schema
-	)
-	if change != nil {
+	if resolved {
+		// above
+	} else if change != nil {
 		if ps != nil || win != nil || agg != nil {
 			return nil, change.misplaced(agg != nil, win != nil)
 		}
@@ -3327,6 +3462,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		constants = constantTargets(s, targets, classes, fromCtx, agg != nil || win != nil)
 	}
 	proj := &Project{pos: s.Pos(), Child: node, Targets: targets, schema: schema}
+	if lateTarget != (targetCost{}) {
+		proj.ownTarget = lateTarget.asResult(plannerSet.costParams())
+	}
 	if proj, err = pushForeignUpper(proj, s, keys, cat); err != nil {
 		return nil, err
 	}
@@ -6776,7 +6914,7 @@ func TypedVirtualCell(pos int, value, colType string) Expr {
 	if value == catalog.VirtualNull {
 		return &NullConst{pos: pos}
 	}
-	switch strings.ToLower(colType) {
+	switch colType {
 	case "int2", "int4", "int8", "integer", "bigint", "smallint",
 		"oid", "xid", "cid", "regproc", "regprocedure":
 		if n, err := strconv.ParseInt(value, 10, 64); err == nil {
@@ -7426,7 +7564,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// shared.
 		inner = projectWithSchema(p, schema)
 		if !appendrelSubquery {
-			markForeignLeavesOf(p, sourceIdx, schema)
+			markForeignLeavesOf(p, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema)
 		}
 	} else if !appendrelSubquery && !sameNames(inner.Output(), schema) {
 		inner = &Project{pos: rv.Pos(), Child: inner, Targets: columnRefsOf(inner.Output()), schema: schema}
@@ -8131,7 +8269,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	// canonicalScalarTypeName folds a scalar type's spellings (int/integer/
 	// int4, bigint/int8, …) to one name; other names are lower-cased as is.
 	canonicalScalarTypeName := func(t string) string {
-		switch t = strings.ToLower(strings.TrimSpace(t)); t {
+		switch t = strings.TrimSpace(t); t {
 		case "int", "integer":
 			return "int4"
 		case "bigint":
@@ -8171,7 +8309,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		// no-op coercion the parser drops), is not.
 		explicitCast := false
 		if u.castType != "" {
-			elem := strings.ToLower(exprType(arrResolved).Name)
+			elem := exprType(arrResolved).Name
 			for strings.HasSuffix(elem, "[]") {
 				elem = elem[:len(elem)-2]
 			}
@@ -8291,7 +8429,7 @@ func unnestElemType(arr Expr) catalog.Type {
 // array of one of those scalars. Strips every [] suffix, since unnest
 // flattens all dimensions. M0097-0035, M0097-0125.
 func unnestElementCastType(arrayType string) string {
-	at := strings.ToLower(arrayType)
+	at := arrayType
 	base := at
 	for strings.HasSuffix(base, "[]") {
 		base = base[:len(base)-2]
@@ -9861,12 +9999,6 @@ type aggregateSurface struct {
 	output          *resolveContext
 	groupByExpr     map[string]int
 	groupByInputCol map[int]int
-	// groupByMergedByName tracks column names (lowercase) that were grouped via
-	// an unqualified USING-join column. When SELECT has a table-qualified reference
-	// t.f1 but GROUP BY had the USING-merged unqualified f1, PostgreSQL requires
-	// t.f1 to also appear in GROUP BY — unlike non-USING GROUP BY c which satisfies
-	// SELECT t.c. M0097-0155.
-	groupByMergedByName map[string]bool
 	// groupByAmbiguous marks parserExprKey values claimed by more than one
 	// GROUP BY item. parserExprKey deliberately drops the table qualifier, so
 	// every alias of a self-joined table hashes to the same key and only the
@@ -9877,9 +10009,9 @@ type aggregateSurface struct {
 	// ColumnRef qualifiers, so d1.d_year and d2.d_year occupy separate
 	// entries. Consulted only for a contested key. M0125-0044.
 	groupByExprQual map[string]int
-	// groupByBound has the boundGroupKey of every GROUP BY item.
-	groupByBound map[string]bool
-	aggregateByKey  map[string]aggregateBinding
+	// groupByBound has the slot of each boundGroupKey.
+	groupByBound   map[string]int
+	aggregateByKey map[string]aggregateBinding
 	// aggregateAmbiguous marks aggregateCallKey values claimed by more than
 	// one distinct aggregate call. The key builds its argument part on
 	// parserExprKey, so count(d1.y) and count(d2.y) over a self-joined table
@@ -10097,11 +10229,13 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 	// single stack of paths.
 	var windowChain []*WindowAgg
 
+	// The input columns come first in the output of each window, so everything is
+	// resolved in inputCtx: only that has the names of the relations.
 	for gi, g := range groups {
 		partition := make([]Expr, 0, len(g.calls[0].Over.PartitionBy))
 		written := make([]Expr, 0, cap(partition))
 		for _, p := range g.calls[0].Over.PartitionBy {
-			r, err := resolveExprForWindowInput(p, currentCtx, agg)
+			r, err := resolveExprForWindowInput(p, inputCtx, agg)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -10116,7 +10250,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		}
 		order := make([]SortKey, 0, len(g.calls[0].Over.OrderBy))
 		for _, ob := range g.calls[0].Over.OrderBy {
-			r, err := resolveExprForWindowInput(ob.Expr, currentCtx, agg)
+			r, err := resolveExprForWindowInput(ob.Expr, inputCtx, agg)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -10131,6 +10265,10 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		}
 
 		outputSchema := append(Schema(nil), currentCtx.schema...)
+		if below := currentChild.Output(); len(below) > len(outputSchema) {
+			// The rows also have the columns of a subquery that became a semi join.
+			outputSchema = append(Schema(nil), below...)
+		}
 		funcs := make([]WindowFunc, 0, len(g.calls))
 		byKey := make(map[string]windowBinding, len(g.calls))
 		for _, fc := range g.calls {
@@ -10138,7 +10276,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			if _, exists := byKey[k]; exists {
 				continue
 			}
-			wf, err := buildWindowFunc(fc, currentCtx, agg)
+			wf, err := buildWindowFunc(fc, inputCtx, agg)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -10148,7 +10286,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			byKey[k] = windowBinding{index: idx, typ: wf.Type}
 		}
 
-		frame, err := resolveWindowFrame(g.calls[0].Over.Frame, currentCtx, agg)
+		frame, err := resolveWindowFrame(g.calls[0].Over.Frame, inputCtx, agg)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -10212,6 +10350,9 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		relKeep, relKnown := deriveWindowRelNarrowKeep(windowChain[len(windowChain)-1], aboveNames, aboveKnown)
 		if !relKnown {
 			relKeep = nil
+		}
+		if agg != nil {
+			chargeUpperTarget(ps.costParams(), nil, child, windowKeysTarget(windowChain, agg.node))
 		}
 		built, werr := createWindowPaths(upper, windowChain, child, ps, tupleFraction, chainKeep, relKeep)
 		if werr != nil {
@@ -10878,8 +11019,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	groupByInputCol := map[int]int{}
 	groupByAmbiguous := map[string]bool{}
 	groupByExprQual := map[string]int{}
-	groupByBound := map[string]bool{}
-	var groupByMergedByName map[string]bool // populated only when USING-join cols appear in GROUP BY
+	groupByBound := map[string]int{}
 	outputSchema := make(Schema, 0, len(s.GroupBy)+len(s.Targets))
 
 	var items []GroupItem
@@ -10899,9 +11039,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		// FROM-clause input column — including a JOIN USING merged
 		// pseudo-column — outranks a target-list alias/output-name
 		// match. Skip the substitution when the bare name is already
-		// visible as an input column, so it resolves as one below and
-		// the groupByMergedByName tracking a few lines down actually
-		// sees the unqualified ColumnRef.
+		// visible as an input column, so it resolves as one below.
 		if cr, isColRef := g.(*parser.ColumnRef); !(isColRef && cr.Table == "" && cr.Schema == "" && groupByNameIsInputColumn(cr.Column, inputCtx)) {
 			names := selectListNames{s.Targets, func(ts []parser.ResTarget) ([]Expr, Schema, error) { return resolveTargets(ts, inputCtx) }}
 			syntax, _, err := names.find(g, "GROUP BY")
@@ -10958,26 +11096,17 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 				groupByAmbiguous[key] = true
 			}
 		}
+		bound := boundGroupKey(g, inputCtx)
+		if at, same := groupByBound[bound]; same && s.GroupingSets != nil {
+			// One column under two names is null in the sets that have neither.
+			groupByExpr[key], groupByExprQual[qualifiedGroupKey(g)] = at, at
+			continue
+		}
 		groupByExpr[key] = idx
 		groupByExprQual[qualifiedGroupKey(g)] = idx
-		groupByBound[boundGroupKey(g, inputCtx)] = true
+		groupByBound[bound] = idx
 		if c, ok := r.(*ColumnRef); ok {
 			groupByInputCol[c.Index] = idx
-		}
-		// Track if this GROUP BY column was an unqualified USING-join merged column.
-		// Used by resolveExprAfterAggregate to reject qualified SELECT refs. M0097-0155.
-		if cr, isColRef := g.(*parser.ColumnRef); isColRef && !namesTable(cr, inputCtx) {
-			colLower := cr.Column
-			for _, b := range inputCtx.bindings {
-				for _, uh := range b.usingHidden {
-					if uh == cr.Column {
-						if groupByMergedByName == nil {
-							groupByMergedByName = make(map[string]bool)
-						}
-						groupByMergedByName[colLower] = true
-					}
-				}
-			}
 		}
 		if err := checkEqualityType(r, written.Pos()); err != nil {
 			return nil, nil, nil, nil, err
@@ -11085,6 +11214,13 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 						groupByExprQual[key] = oldToNew[old]
 					} else {
 						delete(groupByExprQual, key)
+					}
+				}
+				for key, old := range groupByBound {
+					if old >= 0 && old < len(oldToNew) && oldToNew[old] >= 0 {
+						groupByBound[key] = oldToNew[old]
+					} else {
+						delete(groupByBound, key)
 					}
 				}
 				for inputIdx, old := range groupByInputCol {
@@ -11232,7 +11368,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 			}
 			sk := stateKey{
 				sfunc:     pa.UserAgg.SFuncOID,
-				stype:     strings.ToLower(pa.UserAgg.SType),
+				stype:     pa.UserAgg.SType,
 				argKey:    argK,
 				distinct:  pa.Distinct,
 				filterKey: filterK,
@@ -11363,7 +11499,6 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		output:                 outputCtx,
 		groupByExpr:            groupByExpr,
 		groupByInputCol:        groupByInputCol,
-		groupByMergedByName:    groupByMergedByName,
 		groupByAmbiguous:       groupByAmbiguous,
 		groupByExprQual:        groupByExprQual,
 		groupByBound:           groupByBound,
@@ -11458,7 +11593,7 @@ func evalConstantBool(e Expr) (bool, bool) {
 // isTextLikePlannerType returns true for string-like types that can be compared
 // with name type (implicitly cast to name for truncation). M0097-0003.
 func isTextLikePlannerType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "text", "varchar", "char", "bpchar", "character varying", "name", "unknown", "":
 		return true
 	}
@@ -11472,7 +11607,7 @@ func isUserDefinedPlannerType(name string) bool {
 	if name == "" || name == "unknown" {
 		return false
 	}
-	switch strings.ToLower(name) {
+	switch name {
 	case "text", "varchar", "char", "bpchar", "character varying",
 		"name", "citext",
 		"int2", "smallint", "int4", "integer", "int", "int8", "bigint",
@@ -11685,43 +11820,10 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 	if err != nil {
 		return nil, err
 	}
-	key := parserExprKey(e)
-	if idx, ok := agg.groupByExpr[key]; ok {
-		// M0097-0155: if SELECT expression is table-qualified (e.g. t1.f1) and the
-		// GROUP BY entry was an unqualified USING-join merged column (GROUP BY f1),
-		// the two are semantically different — PostgreSQL requires the qualified column
-		// to also appear in GROUP BY. Skip this match; fall through to the ColumnRef
-		// case which will emit the proper "must appear in GROUP BY" error.
-		skipMatch := false
-		if cr, isColRef := e.(*parser.ColumnRef); isColRef && namesTable(cr, agg.input) {
-			skipMatch = agg.groupByMergedByName[cr.Column]
-		} else if isColRef && isMergedColumn(cr, agg.input) {
-			// GROUP BY t1.f1 of a FULL JOIN does not group COALESCE(t1.f1, t2.f1).
-			_, grouped := agg.groupByExprQual[qualifiedGroupKey(e)]
-			skipMatch = !grouped
-		}
-		// The key does not say which relation a column is of.
-		skipMatch = skipMatch || !agg.groupByBound[boundGroupKey(e, agg.input)]
-		// M0125-0044: when several GROUP BY items share this key, the key names
-		// no slot in particular — a self-joined table's aliases all hash to it,
-		// and the map holds only the last one written. Re-resolve the expression
-		// and take the slot its *binding* owns.
-		if !skipMatch && agg.groupByAmbiguous[key] {
-			if bound, found := groupBySlotContested(e, agg); found {
-				idx = bound
-			} else {
-				// The key is contested and this expression is none of the
-				// contenders — SELECT d3.y under GROUP BY d1.y, d2.y. Keeping
-				// the name-keyed slot would project a different alias's value,
-				// so fall through and let the expression be resolved on its own
-				// terms: a functionally-determined column becomes a passthrough,
-				// and anything else raises the 42803 PostgreSQL raises here.
-				skipMatch = true
-			}
-		}
-		if !skipMatch {
-			return &ColumnRef{pos: e.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
-		}
+	// A column of a relation is not one that a join has merged from it, unless both
+	// are the same variable (flatten_join_alias_vars).
+	if idx, ok := agg.groupByBound[boundGroupKey(e, agg.input)]; ok {
+		return &ColumnRef{pos: e.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
 	}
 	switch x := e.(type) {
 	case *starItem:
@@ -11807,6 +11909,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := checkArrayOperator(agg.cat, x.Pos(), parser.OpEq, lv, rv); err != nil {
 			return nil, err
 		}
+		if err := coerceLiterals(agg.cat, x.Pos(), "=", &lv, &rv); err != nil {
+			return nil, err
+		}
 		lv, rv = coerceComparisonOperands(lv, rv)
 		return newIsDistinct(x.Pos(), lv, rv, x.Negated), nil
 	case *parser.RowExpr:
@@ -11856,7 +11961,8 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			// Its two columns may be grouped (flatten_join_alias_vars).
 			out, missing := agg.groupedColumns(resolved, 0)
 			if missing != nil {
-				return nil, &PlanError{Pos: x.Pos(), Code: "42803",
+				// The columns of the merged one have no position.
+				return nil, &PlanError{Code: "42803",
 					Message: fmt.Sprintf("column %q must appear in the GROUP BY clause or be used in an aggregate function", agg.columnName(missing))}
 			}
 			return out, nil
@@ -11868,11 +11974,6 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return agg.groupedWholeRow(x.Pos(), resolved, x.Column)
 		}
 		idx, ok := agg.groupByInputCol[col.Index]
-		// M0097-0155: reject USING-merge GROUP BY match for qualified SELECT refs.
-		// GROUP BY f1 (USING-merged) does NOT satisfy SELECT t1.f1 (qualified).
-		if ok && namesTable(x, agg.input) && agg.groupByMergedByName[x.Column] {
-			ok = false
-		}
 		if !ok {
 			if idx = agg.dependentSlot(col); idx >= 0 {
 				return &ColumnRef{pos: x.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
@@ -11912,6 +12013,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}, nil
 		}
 		l, r = overBaseType(agg.cat, l), overBaseType(agg.cat, r)
+		if err := coerceLiterals(agg.cat, x.Pos(), operatorName(x.Op), &l, &r); err != nil {
+			return nil, err
+		}
 		if isDateTimeComparison(x.Op) {
 			l, r = coerceComparisonOperands(l, r)
 		}
@@ -11931,7 +12035,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(x.Pos(), x.Op, l, r); ok {
+		if e, ok := rangeOpCall(agg.cat, x.Pos(), x.Op, l, r); ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
@@ -12068,7 +12172,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := resolveMathCall(fc, x.Name, agg.cat); err != nil {
 			return nil, err
 		}
-		if err := coerceCommonTypeArgs(fc); err != nil {
+		if err := coerceCommonArgs(agg.cat, fc); err != nil {
 			return nil, err
 		}
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
@@ -12090,7 +12194,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			args[i] = r
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: "array_construct", Args: args}
-		return fc, coerceCommonTypeArgs(fc)
+		return fc, coerceCommonArgs(agg.cat, fc)
 	case *parser.StarExpr:
 		if x.Table == "" && x.Schema == "" {
 			return nil, &PlanError{Pos: x.Pos(), Code: "42601", Message: "'*' is not allowed here"}
@@ -12226,6 +12330,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}, nil
 		}
 		l, r = overBaseType(win.input.cat, l), overBaseType(win.input.cat, r)
+		if err := coerceLiterals(win.input.cat, x.Pos(), operatorName(x.Op), &l, &r); err != nil {
+			return nil, err
+		}
 		if isDateTimeComparison(x.Op) {
 			l, r = coerceComparisonOperands(l, r)
 		}
@@ -12245,7 +12352,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(x.Pos(), x.Op, l, r); ok {
+		if e, ok := rangeOpCall(win.input.cat, x.Pos(), x.Op, l, r); ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
@@ -12311,6 +12418,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			}
 			out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
 		}
+		if err := coerceCaseLiterals(win.input.cat, out); err != nil {
+			return nil, err
+		}
 		coerceCaseOperands(out)
 		if x.Else != nil {
 			els, err := resolveExprAfterWindow(x.Else, win)
@@ -12349,7 +12459,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err := resolveMathCall(fc, x.Name, win.input.cat); err != nil {
 			return nil, err
 		}
-		if err := coerceCommonTypeArgs(fc); err != nil {
+		if err := coerceCommonArgs(win.input.cat, fc); err != nil {
 			return nil, err
 		}
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
@@ -12375,7 +12485,11 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if x.Subquery != nil {
 			return planInExpr(x, win.input)
 		}
-		return coerceInList(&InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}), nil
+		out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}
+		if err := coerceListLiterals(win.input.cat, out); err != nil {
+			return nil, err
+		}
+		return coerceInList(out), nil
 	case *parser.IsNullExpr:
 		operand, err := resolveExprAfterWindow(x.Operand, win)
 		if err != nil {
@@ -12400,6 +12514,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		}
 		rv, err := resolveExprAfterWindow(x.Right, win)
 		if err != nil {
+			return nil, err
+		}
+		if err := coerceLiterals(win.input.cat, x.Pos(), "=", &lv, &rv); err != nil {
 			return nil, err
 		}
 		lv, rv = coerceComparisonOperands(lv, rv)
@@ -12522,6 +12639,9 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 		return nil, err
 	}
 	if err := checkArrayList(agg.cat, x, op, out.List); err != nil {
+		return nil, err
+	}
+	if err := coerceListLiterals(agg.cat, out); err != nil {
 		return nil, err
 	}
 	return coerceInList(out), nil
@@ -13130,7 +13250,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		if ac, ok := argExpr.(*CollateExpr); ok {
 			for _, wk := range withinGroupKeys {
 				if wc, ok2 := wk.Expr.(*CollateExpr); ok2 {
-					if !strings.EqualFold(ac.CollationName, wc.CollationName) {
+					if ac.CollationName != wc.CollationName {
 						// PG's caret points at the offending WITHIN GROUP ORDER BY
 						// key's CollateExpr (x collate "POSIX"), not the funcall head.
 						return AggregateCall{}, &PlanError{
@@ -13271,7 +13391,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	case "avg":
 		// avg(float4/float8) returns float8; avg(integer types) returns numeric. M0097-0020.
 		argType := exprType(argExpr)
-		if strings.EqualFold(argType.Name, "interval") && !argType.IsArray {
+		if argType.Name == "interval" && !argType.IsArray {
 			outType = catalog.Type{Name: "interval"} // interval_avg. M0149-0001h1a79.
 		} else if isFloatTypeName(argType.Name) {
 			outType = catalog.Type{Name: "float8"}
@@ -13311,7 +13431,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	case "percentile_cont":
 		// (float8, float8) or (float8, interval), or an array of fractions.
 		outType = catalog.Type{Name: "float8"}
-		if len(withinGroupKeys) > 0 && strings.EqualFold(exprType(withinGroupKeys[0].Expr).Name, "interval") {
+		if len(withinGroupKeys) > 0 && exprType(withinGroupKeys[0].Expr).Name == "interval" {
 			outType = catalog.Type{Name: "interval"}
 		}
 		if directArgIsArray(argExpr) {
@@ -13886,7 +14006,7 @@ func planIndexScanFromWhereShape(where parser.Expr, ctx *resolveContext, cat cat
 			// (coerceArrayLiterals): '{1, 2, 3}' must probe and
 			// recheck as {1,2,3}. M0149-0046k.
 			resolvedKey = &CastExpr{pos: keyExpr.Pos(), Operand: resolvedKey,
-				TargetType: strings.ToLower(col.Type.Name) + "[]", SourceType: "unknown"}
+				TargetType: col.Type.Name + "[]", SourceType: "unknown"}
 		} else if col2 := inMemoryCat(cat); col2 != nil {
 			if _, isEnum := col2.LookupEnum(col.Type.Name); isEnum {
 				resolvedKey = &CastExpr{pos: keyExpr.Pos(), Operand: resolvedKey, TargetType: col.Type.Name}
@@ -17827,8 +17947,10 @@ func resolveTargets(targets []parser.ResTarget, ctx *resolveContext) ([]Expr, Sc
 			schema = append(schema, cols...)
 			continue
 		}
-		expr, err := resolveExpr(t.Expr, ctx)
-		if err != nil {
+		expr, err := ctx.resolved[t.Expr], error(nil)
+		if expr != nil {
+			delete(ctx.resolved, t.Expr)
+		} else if expr, err = resolveExpr(t.Expr, ctx); err != nil {
 			return nil, nil, err
 		}
 		name, typ := targetMeta(expr, t)
@@ -17959,7 +18081,7 @@ func (b *rangeBinding) wholeRow(pos int, ctx *resolveContext, level int) (Expr, 
 // a relation's row type or the composite type that a function returns. The row of
 // a derived table is a record (0), and the name is empty if it means another type.
 func (b *rangeBinding) rowTypeOf() (uint32, string) {
-	oid, name := b.table.RowTypeOID, strings.ToLower(b.table.Name)
+	oid, name := b.table.RowTypeOID, b.table.Name
 	if b.returns != "" {
 		oid, name = b.returnsOID, b.returns
 	}
@@ -18321,6 +18443,9 @@ func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	// TypedStringLit `int2 'value'`: column name is the type name.
 	// Matches PostgreSQL's FigureColname() for `type 'string'` syntax. M0097-0003.
 	if tsl, ok := e.(*TypedStringLit); ok {
+		if strings.EqualFold(tsl.Type, "decimal") {
+			return "numeric", exprType(e)
+		}
 		return tsl.Type, exprType(e)
 	}
 	// IntervalLit `interval '1 day'` (SQL-standard `interval 'N' unit` syntax,
@@ -18477,7 +18602,7 @@ const castTypmodZeroPrecision = -1
 // isFractionalSecondsType reports the types whose typmod is a fractional-second
 // precision.
 func isFractionalSecondsType(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "time", "timetz", "timestamp", "timestamptz",
 		"time without time zone", "time with time zone",
 		"timestamp without time zone", "timestamp with time zone":
@@ -18514,7 +18639,7 @@ func encodeTypmod(typeName string, typmods []int64) int64 {
 	if len(typmods) > 0 && typmods[0] == 0 && isFractionalSecondsType(typeName) {
 		return castTypmodZeroPrecision
 	}
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "numeric", "decimal":
 		if len(typmods) >= 2 {
 			return (typmods[0] << 16) | typmods[1]
@@ -18574,7 +18699,7 @@ func pgTypeofDisplayName(t catalog.Type) string {
 		elem.IsArray = false
 		return pgTypeofDisplayName(elem) + "[]"
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "int4", "int", "integer", "serial":
 		return "integer"
 	case "int2", "smallint", "smallserial":
@@ -18673,12 +18798,12 @@ func foldPgCollationFor(arg Expr, cat catalog.Catalog, ctx *resolveContext, pos 
 	if _, ok := arg.(*StringConst); ok {
 		return &NullConst{pos: pos}, nil
 	}
-	baseName := strings.ToLower(exprType(arg).Name)
+	baseName := exprType(arg).Name
 	// A domain over a collatable base type is exactly as collatable as its
 	// base type (PostgreSQL's type_is_collatable follows typbasetype).
 	if cat != nil {
 		if dom, ok := cat.LookupDomain(exprType(arg).Name); ok {
-			baseName = strings.ToLower(dom.Base.Name)
+			baseName = dom.Base.Name
 		}
 	}
 	// An array type is exactly as collatable as its element type
@@ -18779,7 +18904,7 @@ func (ctx *resolveContext) explicitColumnCollationName(cr *ColumnRef) string {
 // compatibleTypeRank returns a numeric rank for anycompatible type resolution.
 // Higher rank wins (numeric > float8 > float4 > int8 > int4 > int2 > text).
 func compatibleTypeRank(name string) int {
-	switch strings.ToLower(name) {
+	switch name {
 	case "numeric", "decimal":
 		return 10
 	case "float8", "double precision", "float":
@@ -18829,7 +18954,7 @@ func commonCompatibleType(exprs []Expr) catalog.Type {
 // `CREATE TABLE sums_1_100 AS ... sum(n)` an integer column). sum(int8)
 // keeps int8 here, where PG returns numeric (ledgered).
 func sumResultType(t catalog.Type) catalog.Type {
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "", "unknown":
 		return catalog.Type{Name: "int8"}
 	case "int2", "smallint", "int4", "integer", "int":
@@ -18853,7 +18978,7 @@ func castTypmodArgs(typeName string, typmod int64) []int64 {
 	if isFractionalSecondsType(typeName) {
 		return []int64{typmod}
 	}
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "numeric", "decimal":
 		if typmod >= 1<<16 {
 			return []int64{typmod >> 16, typmod & 0xffff}
@@ -18888,7 +19013,7 @@ func typeWithoutTypmod(t catalog.Type) catalog.Type {
 
 // minMaxType: the reg* types have no min and max of their own, they use those of oid.
 func minMaxType(arg catalog.Type) catalog.Type {
-	switch t := strings.ToLower(arg.Name); {
+	switch t := arg.Name; {
 	case arg.IsArray, !strings.HasPrefix(t, "reg"):
 	case catalog.TypeNameToOID(t) != catalog.OIDText:
 		return catalog.Type{Name: "oid"}
@@ -19000,7 +19125,7 @@ func exprType(e Expr) catalog.Type {
 			// the bare form and leaves it 0 for the quoted form, so Typmod's
 			// presence is the signal for disambiguating downstream (wire
 			// TypeOID in typeOIDFor, pg_typeof's pgTypeofDisplayName).
-			if strings.EqualFold(x.TargetType, "char") && x.Typmod > 0 {
+			if x.TargetType == "char" && x.Typmod > 0 {
 				t.Args = []int64{x.Typmod}
 			} else {
 				t.Args = castTypmodArgs(x.TargetType, x.Typmod)
@@ -19028,7 +19153,7 @@ func exprType(e Expr) catalog.Type {
 			rt := exprType(x.Right)
 			// Float types dominate: float8 > float4 > numeric > int*. M0097-0003.
 			isFloat := func(n string) bool {
-				s := strings.ToLower(n)
+				s := n
 				return s == "float8" || s == "double precision" || s == "double" ||
 					s == "float4" || s == "real" || s == "float"
 			}
@@ -19048,7 +19173,7 @@ func exprType(e Expr) catalog.Type {
 			// before the numeric-dominance check below, which would otherwise
 			// misreport the wire TypeOID as numeric (right-aligning the
 			// interval text in psql instead of left-aligning it). M0134-0035.
-			if strings.EqualFold(lt.Name, "interval") && strings.EqualFold(rt.Name, "interval") &&
+			if lt.Name == "interval" && rt.Name == "interval" &&
 				(x.Op == parser.OpAdd || x.Op == parser.OpSub) {
 				return catalog.Type{Name: "interval"}
 			}
@@ -19058,7 +19183,7 @@ func exprType(e Expr) catalog.Type {
 				(commonTypeCanonical(lt.Name) == "timestamp" || commonTypeCanonical(lt.Name) == "timestamptz") {
 				return catalog.Type{Name: "interval"}
 			}
-			if strings.EqualFold(lt.Name, "interval") && (x.Op == parser.OpMul || x.Op == parser.OpDiv) {
+			if lt.Name == "interval" && (x.Op == parser.OpMul || x.Op == parser.OpDiv) {
 				return catalog.Type{Name: "interval"}
 			}
 			// date ± integer → date (date_pli / date_mii), integer + date →
@@ -19077,19 +19202,19 @@ func exprType(e Expr) catalog.Type {
 			}
 			// timestamp[tz] ± interval / interval + timestamp[tz] keep the
 			// timestamp type (timestamp_pl_interval, timestamptz_pl_interval).
-			if isTimestampResultName(lt.Name) && strings.EqualFold(rt.Name, "interval") && (x.Op == parser.OpAdd || x.Op == parser.OpSub) {
-				return catalog.Type{Name: strings.ToLower(lt.Name)}
+			if isTimestampResultName(lt.Name) && rt.Name == "interval" && (x.Op == parser.OpAdd || x.Op == parser.OpSub) {
+				return catalog.Type{Name: lt.Name}
 			}
-			if strings.EqualFold(lt.Name, "interval") && isTimestampResultName(rt.Name) && x.Op == parser.OpAdd {
-				return catalog.Type{Name: strings.ToLower(rt.Name)}
+			if lt.Name == "interval" && isTimestampResultName(rt.Name) && x.Op == parser.OpAdd {
+				return catalog.Type{Name: rt.Name}
 			}
 			// date ± interval / interval + date → timestamp
 			// (date_pl_interval / date_mi_interval / interval_pl_date),
 			// the analyzer arm's twin.
-			if isDateTypeName(lt.Name) && strings.EqualFold(rt.Name, "interval") && (x.Op == parser.OpAdd || x.Op == parser.OpSub) {
+			if isDateTypeName(lt.Name) && rt.Name == "interval" && (x.Op == parser.OpAdd || x.Op == parser.OpSub) {
 				return catalog.Type{Name: "timestamp"}
 			}
-			if strings.EqualFold(lt.Name, "interval") && isDateTypeName(rt.Name) && x.Op == parser.OpAdd {
+			if lt.Name == "interval" && isDateTypeName(rt.Name) && x.Op == parser.OpAdd {
 				return catalog.Type{Name: "timestamp"}
 			}
 			if isFloat(lt.Name) || isFloat(rt.Name) {
@@ -19130,7 +19255,7 @@ func exprType(e Expr) catalog.Type {
 			// returns a KindBytes datum for that shape, so advertising text
 			// here would make the wire layer print the raw payload instead of
 			// the `\x…` hex form. M0125-0021.
-			if strings.EqualFold(lt.Name, "bytea") || strings.EqualFold(rt.Name, "bytea") {
+			if lt.Name == "bytea" || rt.Name == "bytea" {
 				return catalog.Type{Name: "bytea"}
 			}
 			return catalog.Type{Name: "text"}
@@ -19143,7 +19268,7 @@ func exprType(e Expr) catalog.Type {
 		case parser.OpOverlap:
 			// && is boolean overlap except tsquery && tsquery, which builds a
 			// tsquery (tsquery_and).
-			if strings.EqualFold(exprType(x.Left).Name, "tsquery") {
+			if exprType(x.Left).Name == "tsquery" {
 				return catalog.Type{Name: "tsquery"}
 			}
 			return catalog.Type{Name: "bool"}
@@ -19295,7 +19420,7 @@ func exprType(e Expr) catalog.Type {
 		// this arm `pg_typeof(int4range(1,4))` answered `unknown`. M0134-0173.
 		case "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange":
 			if len(x.Args) == 2 || len(x.Args) == 3 {
-				return catalog.Type{Name: strings.ToLower(x.Name)}
+				return catalog.Type{Name: x.Name}
 			}
 		// Type-cast functions: single-arg calls like float8(expr) act as explicit casts.
 		// Return the target type so downstream type inference (BinaryOp, wire) is correct.
@@ -19342,14 +19467,14 @@ func exprType(e Expr) catalog.Type {
 			// executor keys off the argument's Kind, so the advertised type
 			// must key off the argument's type or the wire layer prints a
 			// bytea slice as raw bytes. M0125-0021.
-			if len(x.Args) > 0 && strings.EqualFold(exprType(x.Args[0]).Name, "bytea") {
+			if len(x.Args) > 0 && exprType(x.Args[0]).Name == "bytea" {
 				return catalog.Type{Name: "bytea"}
 			}
 			return catalog.Type{Name: "text"}
 		case "overlay":
 			// text_overlay/bytea_overlay (varlena.c): same argument-typed
 			// dispatch as substr/substring above. M0134-0070.
-			if len(x.Args) > 0 && strings.EqualFold(exprType(x.Args[0]).Name, "bytea") {
+			if len(x.Args) > 0 && exprType(x.Args[0]).Name == "bytea" {
 				return catalog.Type{Name: "bytea"}
 			}
 			return catalog.Type{Name: "text"}
@@ -19360,7 +19485,7 @@ func exprType(e Expr) catalog.Type {
 			// Kind, so the advertised type must match or the wire layer
 			// renders a raw (unescaped) byte slice instead of `\x…`/escape
 			// form and truncates at an embedded 0x00. M0134-0070.
-			if len(x.Args) > 0 && strings.EqualFold(exprType(x.Args[0]).Name, "bytea") {
+			if len(x.Args) > 0 && exprType(x.Args[0]).Name == "bytea" {
 				return catalog.Type{Name: "bytea"}
 			}
 			return catalog.Type{Name: "text"}
@@ -19370,7 +19495,7 @@ func exprType(e Expr) catalog.Type {
 			// the argument's Kind, so the advertised type must match or the
 			// wire layer renders the byte-reversed bytea as raw UTF-8 text
 			// instead of `\x…`/escape form. M0134-0070.
-			if len(x.Args) > 0 && strings.EqualFold(exprType(x.Args[0]).Name, "bytea") {
+			if len(x.Args) > 0 && exprType(x.Args[0]).Name == "bytea" {
 				return catalog.Type{Name: "bytea"}
 			}
 			return catalog.Type{Name: "text"}
@@ -19466,7 +19591,7 @@ func exprType(e Expr) catalog.Type {
 			// → interval, and (text, timestamptz [, text]) → timestamptz, which a
 			// date or an untyped literal resolves to. M0149-0001h1a75.
 			if len(x.Args) == 2 {
-				switch strings.ToLower(exprType(x.Args[1]).Name) {
+				switch exprType(x.Args[1]).Name {
 				case "timestamp", "timestamp without time zone":
 					return catalog.Type{Name: "timestamp"}
 				case "interval":
@@ -19643,7 +19768,7 @@ func exprType(e Expr) catalog.Type {
 				t := exprType(inputArg)
 				// A time resolves to the timetz form; a date or an untyped
 				// literal to the timestamptz one, PG's preferred type.
-				switch strings.ToLower(t.Name) {
+				switch t.Name {
 				case "timetz", "time with time zone", "time", "time without time zone":
 					return catalog.Type{Name: "timetz"}
 				case "timestamptz", "timestamp with time zone", "date", "unknown", "text":
@@ -19670,7 +19795,7 @@ func exprType(e Expr) catalog.Type {
 			if len(x.Args) > 0 {
 				t := exprType(x.Args[0])
 				if !t.IsArray {
-					switch strings.ToLower(t.Name) {
+					switch t.Name {
 					case "varchar", "character varying":
 						return catalog.Type{Name: "text"}
 					case "cidr":
@@ -19750,7 +19875,7 @@ func exprType(e Expr) catalog.Type {
 			// is a timestamptz; otherwise the preferred type timestamptz wins.
 			plain, zoned := false, false
 			for _, a := range x.Args[min(1, len(x.Args)):] {
-				switch strings.ToLower(exprType(a).Name) {
+				switch exprType(a).Name {
 				case "timestamp", "timestamp without time zone":
 					plain = true
 				case "timestamptz", "timestamp with time zone":
@@ -19824,7 +19949,7 @@ func exprType(e Expr) catalog.Type {
 
 // isFloatTypeName reports whether name is a floating-point type (float4/float8).
 func isFloatTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "float4", "float8", "real", "double precision", "double", "float":
 		return true
 	}
@@ -19833,7 +19958,7 @@ func isFloatTypeName(name string) bool {
 
 // isFloat4TypeName returns true for float4/real (single-precision) types.
 func isFloat4TypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "float4", "real":
 		return true
 	}
@@ -19903,7 +20028,7 @@ func isHypotheticalSetAggName(name string) bool {
 // withinGroupTypeName converts internal type names to PG-compatible display names
 // for WITHIN GROUP type mismatch error messages.
 func withinGroupTypeName(t string) string {
-	switch strings.ToLower(t) {
+	switch t {
 	case "int4", "int", "serial":
 		return "integer"
 	case "int8", "bigint", "bigserial":
@@ -19930,7 +20055,7 @@ func isOrderedSetFinalFunc(finalFunc string) bool {
 }
 
 func isNumericTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "numeric", "decimal":
 		return true
 	}
@@ -19968,7 +20093,7 @@ func resolveValuesColumnType(planRows [][]Expr, col int) catalog.Type {
 		}
 		typ = unifyValueTypes(typ, valuesCandidateType(planRows[r][col]))
 	}
-	if n := strings.ToLower(typ.Name); n == "" || n == "unknown" {
+	if n := typ.Name; n == "" || n == "unknown" {
 		return catalog.Type{Name: "text"}
 	}
 	return typ
@@ -19977,7 +20102,7 @@ func resolveValuesColumnType(planRows [][]Expr, col int) catalog.Type {
 // valuesNumericRank orders the numeric types as unifyValueTypes does; 0 means the
 // type is not numeric.
 func valuesNumericRank(name string) int {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "smallint", "smallserial":
 		return 1
 	case "int4", "integer", "int", "serial":
@@ -20018,7 +20143,7 @@ func coerceValuesColumn(planRows [][]Expr, col int, typ catalog.Type) (catalog.T
 			typ = catalog.Type{Name: common}
 		}
 	}
-	target := strings.ToLower(typ.Name)
+	target := typ.Name
 	if typ.IsArray && !strings.HasSuffix(target, "[]") {
 		target += "[]"
 	}
@@ -20049,8 +20174,8 @@ func coerceValuesColumn(planRows [][]Expr, col int, typ catalog.Type) (catalog.T
 // to numeric when a non-integer numeric appears, and numeric/float types dominate.
 // M0097-0049.
 func unifyValueTypes(a, b catalog.Type) catalog.Type {
-	an := strings.ToLower(a.Name)
-	bn := strings.ToLower(b.Name)
+	an := a.Name
+	bn := b.Name
 	if an == bn {
 		return a
 	}
@@ -20085,7 +20210,7 @@ func isDateTypeName(name string) bool {
 }
 
 func isIntegerLikeType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "smallint", "int4", "integer", "int", "int8", "bigint",
 		// SERIAL family resolve to int2/int4/int8 (see analyzer.isNumericTypeName).
 		"smallserial", "serial2", "serial", "serial4", "bigserial", "serial8":
@@ -20099,8 +20224,6 @@ func isIntegerLikeType(name string) bool {
 // int2 op int2 → int2, int4 op int4 → int4, int2 op int4 → int4.
 // M0097-0003.
 func promoteIntType(a, b string) catalog.Type {
-	a = strings.ToLower(a)
-	b = strings.ToLower(b)
 	// SERIAL family promote as their integer base (serial→int4, etc.).
 	aIsSmall := a == "int2" || a == "smallint" || a == "smallserial" || a == "serial2"
 	bIsSmall := b == "int2" || b == "smallint" || b == "smallserial" || b == "serial2"
@@ -20180,6 +20303,9 @@ func planRowExprIn(row *parser.RowExpr, valuesRows [][]parser.Expr, negated bool
 			}
 			rhs, err := resolveExpr(vrow[j], ctx)
 			if err != nil {
+				return nil, err
+			}
+			if err := coerceLiterals(ctx.cat, pos, "=", &lhs, &rhs); err != nil {
 				return nil, err
 			}
 			lhs, rhs = coerceComparisonOperands(lhs, rhs)
@@ -20281,6 +20407,9 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 		}
 		if ctx != nil {
 			if err := checkArrayList(ctx.cat, x, op, out.List); err != nil {
+				return nil, err
+			}
+			if err := coerceListLiterals(ctx.cat, out); err != nil {
 				return nil, err
 			}
 		}
@@ -21030,6 +21159,9 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 		}
 		out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
 	}
+	if err := coerceCaseLiterals(ctx.cat, out); err != nil {
+		return nil, err
+	}
 	coerceCaseOperands(out)
 	if x.Else != nil {
 		els, err := resolveExpr(x.Else, ctx)
@@ -21071,6 +21203,9 @@ func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (E
 			return nil, err
 		}
 		out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
+	}
+	if err := coerceCaseLiterals(agg.cat, out); err != nil {
+		return nil, err
 	}
 	coerceCaseOperands(out)
 	if x.Else != nil {
@@ -21243,6 +21378,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}, nil
 		}
 		l, r = overBaseType(ctx.cat, l), overBaseType(ctx.cat, r)
+		if err := coerceLiterals(ctx.cat, x.Pos(), operatorName(x.Op), &l, &r); err != nil {
+			return nil, err
+		}
 		// For comparisons involving a `name` type, coerce the non-name side
 		// to "name" so the executor truncates it to 63 chars (NAMEDATALEN-1),
 		// matching PostgreSQL's namecmp() semantics. M0097-0003.
@@ -21259,20 +21397,23 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 			l, r = coerceComparisonOperands(l, r)
 			lt, rt := exprType(l), exprType(r)
-			if strings.EqualFold(lt.Name, "name") && !strings.EqualFold(rt.Name, "name") && isTextLikePlannerType(rt.Name) && commonTypeCanonical(rt.Name) != "bpchar" {
+			if isArrayType(lt) || isArrayType(rt) {
+				// The analyzer has converted the literal; its type is not text and
+				// not a user's, and a cast of the column would hide its indexes.
+			} else if lt.Name == "name" && rt.Name != "name" && isTextLikePlannerType(rt.Name) && commonTypeCanonical(rt.Name) != "bpchar" {
 				r = &CastExpr{pos: x.Pos(), Operand: r, TargetType: "name"}
-			} else if strings.EqualFold(rt.Name, "name") && !strings.EqualFold(lt.Name, "name") && isTextLikePlannerType(lt.Name) && commonTypeCanonical(lt.Name) != "bpchar" {
+			} else if rt.Name == "name" && lt.Name != "name" && isTextLikePlannerType(lt.Name) && commonTypeCanonical(lt.Name) != "bpchar" {
 				l = &CastExpr{pos: x.Pos(), Operand: l, TargetType: "name"}
-			} else if strings.EqualFold(lt.Name, "money") && !strings.EqualFold(rt.Name, "money") && isTextLikePlannerType(rt.Name) {
+			} else if lt.Name == "money" && rt.Name != "money" && isTextLikePlannerType(rt.Name) {
 				// A literal compared with a money column is cash_in'd, as PG
 				// resolves the unknown literal to money. M0149-0001k1.
 				r = &CastExpr{pos: x.Pos(), Operand: r, TargetType: "money"}
-			} else if strings.EqualFold(rt.Name, "money") && !strings.EqualFold(lt.Name, "money") && isTextLikePlannerType(lt.Name) {
+			} else if rt.Name == "money" && lt.Name != "money" && isTextLikePlannerType(lt.Name) {
 				l = &CastExpr{pos: x.Pos(), Operand: l, TargetType: "money"}
 			} else if isUserDefinedPlannerType(lt.Name) && isTextLikePlannerType(rt.Name) {
-				r = &CastExpr{pos: x.Pos(), Operand: r, TargetType: strings.ToLower(lt.Name)}
+				r = &CastExpr{pos: x.Pos(), Operand: r, TargetType: lt.Name}
 			} else if isTextLikePlannerType(lt.Name) && isUserDefinedPlannerType(rt.Name) {
-				l = &CastExpr{pos: x.Pos(), Operand: l, TargetType: strings.ToLower(rt.Name)}
+				l = &CastExpr{pos: x.Pos(), Operand: l, TargetType: rt.Name}
 			}
 		}
 		if fc, ok := bitStringOpCall(x.Pos(), x.Op, l, r); ok {
@@ -21291,7 +21432,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(x.Pos(), x.Op, l, r); ok {
+		if e, ok := rangeOpCall(ctx.cat, x.Pos(), x.Op, l, r); ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
@@ -21439,7 +21580,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := resolveMathCall(fc, x.Name, ctx.cat); err != nil {
 			return nil, err
 		}
-		if err := coerceCommonTypeArgs(fc); err != nil {
+		if err := coerceCommonArgs(ctx.cat, fc); err != nil {
 			return nil, err
 		}
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
@@ -21532,6 +21673,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := checkArrayOperator(ctx.cat, x.Pos(), parser.OpEq, lv, rv); err != nil {
 			return nil, err
 		}
+		if err := coerceLiterals(ctx.cat, x.Pos(), "=", &lv, &rv); err != nil {
+			return nil, err
+		}
 		lv, rv = coerceComparisonOperands(lv, rv)
 		return newIsDistinct(x.Pos(), lv, rv, x.Negated), nil
 	case *parser.ArraySubscriptExpr:
@@ -21548,7 +21692,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			args[i] = r
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: "array_construct", Args: args}
-		return fc, coerceCommonTypeArgs(fc)
+		return fc, coerceCommonArgs(ctx.cat, fc)
 	case *parser.GroupingCall:
 		if r, err := resolveOuterAgg(x, ctx); r != nil || err != nil {
 			return r, err
@@ -22907,7 +23051,7 @@ func absResultType(args []Expr) catalog.Type {
 		}
 		return catalog.Type{Name: "int8"}
 	}
-	switch t := exprType(args[0]); strings.ToLower(t.Name) {
+	switch t := exprType(args[0]); t.Name {
 	case "int2", "smallint":
 		return catalog.Type{Name: "int2"}
 	case "int4", "int", "integer":
@@ -22972,13 +23116,13 @@ func modResultType(args []Expr) catalog.Type {
 // call it. M0149-0001k1.
 func moneyArithCall(pos int, op parser.OpCode, l, r Expr) (*FuncCall, bool) {
 	lt, rt := exprType(l), exprType(r)
-	lm := strings.EqualFold(lt.Name, "money") && !lt.IsArray
-	rm := strings.EqualFold(rt.Name, "money") && !rt.IsArray
+	lm := lt.Name == "money" && !lt.IsArray
+	rm := rt.Name == "money" && !rt.IsArray
 	if !lm && !rm {
 		return nil, false
 	}
 	suffix := func(t catalog.Type) string {
-		switch strings.ToLower(t.Name) {
+		switch t.Name {
 		case "int2", "smallint":
 			return "int2"
 		case "int4", "integer", "int":
@@ -22999,7 +23143,7 @@ func moneyArithCall(pos int, op parser.OpCode, l, r Expr) (*FuncCall, bool) {
 		if isMoney {
 			return e, true
 		}
-		if isTextLikePlannerType(t.Name) || t.Name == "" || strings.EqualFold(t.Name, "unknown") {
+		if isTextLikePlannerType(t.Name) || t.Name == "" || t.Name == "unknown" {
 			return &CastExpr{pos: pos, Operand: e, TargetType: "money"}, true
 		}
 		return nil, false
@@ -23057,7 +23201,7 @@ func isBitStringType(t catalog.Type) bool {
 	if t.IsArray {
 		return false
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "bit", "varbit", "bit varying":
 		return true
 	}

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -65,29 +66,48 @@ func AppendCopyBinaryTrailer(dst []byte) []byte {
 	return appendInt16(dst, -1)
 }
 
-// ParseCopyBinaryHeader checks that data starts with the correct PGCOPY
-// signature. Returns the number of bytes consumed (19) or an error.
+// ParseCopyBinaryHeader is ReceiveCopyBinaryHeader: it returns the length of the
+// header with its extension, or 0 if data does not have all of it yet.
 func ParseCopyBinaryHeader(data []byte) (int, error) {
-	if len(data) < 19 {
-		return 0, fmt.Errorf("binary COPY header too short: %d bytes", len(data))
+	bad := func(message string) (int, error) { return 0, &ExecError{Code: "22P04", Message: message} }
+	signature := copyBinarySignature[:]
+	if !bytes.HasPrefix(data, signature[:min(len(data), len(signature))]) {
+		return bad("COPY file signature not recognized")
 	}
-	for i, b := range copyBinarySignature {
-		if data[i] != b {
-			return 0, fmt.Errorf("binary COPY: invalid signature byte %d: got %#02x want %#02x", i, data[i], b)
-		}
+	rest := data[min(len(data), len(signature)):]
+	if len(rest) < 4 {
+		return 0, nil
 	}
-	// flags and extension area are ignored (always 0 for us).
-	return 19, nil
+	flags := binary.BigEndian.Uint32(rest)
+	if flags&(1<<16) != 0 {
+		return bad("invalid COPY file header (WITH OIDS)")
+	}
+	if flags>>16 != 0 {
+		return bad("unrecognized critical flags in COPY file header")
+	}
+	if len(rest) < 8 {
+		return 0, nil
+	}
+	extension := int32(binary.BigEndian.Uint32(rest[4:]))
+	if extension < 0 {
+		return bad("invalid COPY file header (missing length)")
+	}
+	if len(rest)-8 < int(extension) {
+		return 0, nil
+	}
+	return len(signature) + 8 + int(extension), nil
 }
 
 // ParseCopyBinaryRows parses all complete binary COPY rows from data
 // and returns them. data must start at the first row (after the header).
 //
 // Returns (rows, trailerFound, bytesConsumed, error). trailerFound is
-// true when the int16(-1) trailer was present in data.
+// true when the int16(-1) trailer was present in data. A row that is not
+// complete is not consumed, so that the caller parses it again with the rest.
 func ParseCopyBinaryRows(data []byte, cols []catalog.Column) (rows []Row, trailerFound bool, consumed int, err error) {
 	pos := 0
 	for pos < len(data) {
+		start := pos
 		if pos+2 > len(data) {
 			break // incomplete int16 — wait for more data
 		}
@@ -97,14 +117,13 @@ func ParseCopyBinaryRows(data []byte, cols []catalog.Column) (rows []Row, traile
 			return rows, true, pos, nil
 		}
 		if int(fieldCount) != len(cols) {
-			return nil, false, 0, fmt.Errorf("binary COPY: row has %d fields, expected %d", fieldCount, len(cols))
+			return nil, false, 0, &ExecError{Code: "22P04", Message: fmt.Sprintf("row field count is %d, expected %d", fieldCount, len(cols))}
 		}
 		pos += 2
 		row := make(Row, fieldCount)
 		for i := range row {
 			if pos+4 > len(data) {
-				// incomplete row — return what we have and the partial position
-				return rows, false, pos - 2, nil
+				return rows, false, start, nil
 			}
 			length := int32(binary.BigEndian.Uint32(data[pos:]))
 			pos += 4
@@ -112,9 +131,11 @@ func ParseCopyBinaryRows(data []byte, cols []catalog.Column) (rows []Row, traile
 				row[i] = NullDatum
 				continue
 			}
-			if int(length) < 0 || pos+int(length) > len(data) {
-				// incomplete field data — back up to the start of this row
-				return rows, false, pos - 2 - 4, nil
+			if length < 0 {
+				return nil, false, 0, &ExecError{Code: "22P04", Message: "invalid field size"}
+			}
+			if pos+int(length) > len(data) {
+				return rows, false, start, nil
 			}
 			payload := data[pos : pos+int(length)]
 			pos += int(length)
@@ -169,7 +190,14 @@ func datumToCopyBinary(t catalog.Type, d Datum) ([]byte, error) {
 	if t.IsArray {
 		return arraySendBinary(t, d)
 	}
-	switch strings.ToLower(t.Name) {
+	if isHstoreTypeName(t.Name) {
+		s, ok := datumAsString(d)
+		if !ok {
+			return nil, fmt.Errorf("expected string for hstore, got kind %d", d.Kind)
+		}
+		return hstoreSend(s)
+	}
+	switch t.Name {
 	case "point", "lseg", "box", "line", "circle", "tid":
 		// point_send / lseg_send / box_send / line_send / circle_send /
 		// tidsend (geo_ops.c, tid.c): the struct fields big-endian. Before
@@ -178,7 +206,7 @@ func datumToCopyBinary(t catalog.Type, d Datum) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		return fixedgeo.Send(strings.ToLower(t.Name), s)
+		return fixedgeo.Send(t.Name, s)
 	case "money":
 		// cash_send (cash.c): pq_sendint64 of the Cash count. M0149-0001k4.
 		c, err := moneyCents(d)
@@ -263,7 +291,7 @@ func datumToCopyBinary(t catalog.Type, d Datum) ([]byte, error) {
 		// upstream — pq_sendint32 over the 4-byte OID — the same pairing the heap
 		// codec already uses (Hard-won Rule #2). M0119-0006 (reg* family + cid
 		// 4-byte storage, 67th slice regrole/regcollation).
-		v, err := regIdentifierOIDFromDatum(d, strings.ToLower(t.Name))
+		v, err := regIdentifierOIDFromDatum(d, t.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -506,11 +534,15 @@ func copyBinaryToDatum(t catalog.Type, payload []byte) (Datum, error) {
 	if t.IsArray {
 		return arrayRecvBinary(t, payload)
 	}
-	switch strings.ToLower(t.Name) {
+	if isHstoreTypeName(t.Name) {
+		s, err := hstoreRecv(payload)
+		return NewStringDatum(s), err
+	}
+	switch t.Name {
 	case "point", "lseg", "box", "line", "circle", "tid":
 		// Twin of the send arm: point_recv … tidrecv, with box_recv's corner
 		// reordering and circle_recv / line_recv's rejections. M0149-0001k4.
-		s, err := fixedgeo.Recv(strings.ToLower(t.Name), payload)
+		s, err := fixedgeo.Recv(t.Name, payload)
 		if err != nil {
 			var re *fixedgeo.RecvError
 			if errors.As(err, &re) {

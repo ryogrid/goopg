@@ -198,14 +198,16 @@ func splitCopyTextFields(line []byte, delim byte, nullStr string) ([]copyField, 
 // marker: a raw field (before backslash processing, as
 // CopyReadAttributesText compares it) equal to *def is marked isDefault.
 func splitCopyTextFieldsDefault(line []byte, delim byte, nullStr string, def *string) ([]copyField, error) {
-	// Phase 1: split on unescaped tabs. Backslash escapes are NOT
-	// processed here — we first find tab boundaries, then unescape
-	// each field in phase 2. This prevents a trailing `\` in a
-	// field from consuming the tab separator as `\t`.
+	// Phase 1: split on delimiters without a backslash before them. The null
+	// and default markers are compared with the raw field, so escapes are
+	// processed in phase 2.
 	var rawFields [][]byte
 	start := 0
 	for i := 0; i < len(line); i++ {
-		if line[i] == delim {
+		switch line[i] {
+		case '\\':
+			i++
+		case delim:
 			rawFields = append(rawFields, line[start:i])
 			start = i + 1
 		}
@@ -242,8 +244,7 @@ func unescapeCopyTextField(raw []byte) (copyField, error) {
 		return copyField{bytes: cp}, nil
 	}
 
-	var field []byte
-	isNull := false
+	field := []byte{}
 	i := 0
 	for i < len(raw) {
 		b := raw[i]
@@ -254,16 +255,11 @@ func unescapeCopyTextField(raw []byte) (copyField, error) {
 		}
 		// Escape sequence
 		if i+1 >= len(raw) {
-			return copyField{}, fmt.Errorf("COPY: trailing backslash")
+			break // the end of the data
 		}
 		c := raw[i+1]
 		i += 2
 		switch c {
-		case 'N':
-			if len(field) == 0 && !isNull {
-				isNull = true
-			}
-			field = append(field, 'N')
 		case 'b':
 			field = append(field, 0x08)
 		case 'f':
@@ -278,7 +274,7 @@ func unescapeCopyTextField(raw []byte) (copyField, error) {
 			field = append(field, 0x0b)
 		case '\\':
 			field = append(field, '\\')
-		case 'x', 'X':
+		case 'x':
 			v, n := decodeHexEscape(raw[i:])
 			if n == 0 {
 				field = append(field, c)
@@ -303,12 +299,7 @@ func unescapeCopyTextField(raw []byte) (copyField, error) {
 			field = append(field, c)
 		}
 	}
-	if isNull && len(field) == 1 && field[0] == 'N' {
-		return copyField{isNull: true}, nil
-	}
-	cp := make([]byte, len(field))
-	copy(cp, field)
-	return copyField{bytes: cp}, nil
+	return copyField{bytes: field}, nil
 }
 
 func decodeHexEscape(rest []byte) (byte, int) {
@@ -691,7 +682,7 @@ func tsZoneModeForType(typeName string) tsZoneMode {
 // applied the zone on the way in while rendering zone-less on the way out would
 // silently relabel the instant — which is exactly the defect that slice fixed.
 func isTimestampTZTypeName(typeName string) bool {
-	switch strings.ToLower(strings.TrimSpace(typeName)) {
+	switch strings.TrimSpace(typeName) {
 	case "timestamptz", "timestamp with time zone":
 		return true
 	}
@@ -764,7 +755,7 @@ func checkTimeCarrierRange(t time.Time) error {
 func dateTimeInputError(err error, typeName, input string, pos int) *ExecError {
 	if errors.Is(err, errTimeCarrierRange) {
 		kind := "timestamp"
-		if strings.EqualFold(typeName, "date") {
+		if typeName == "date" {
 			kind = "date"
 		}
 		return &ExecError{Code: "22008", Pos: pos,

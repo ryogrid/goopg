@@ -1125,6 +1125,8 @@ func tableRows(tbl *catalog.Table) int64 {
 // `dpEntry.rows` from `filteredRows`, and Slice C's 3-part
 // hash-join cost reads the same field for build / probe inputs.
 type baseRelInfo struct {
+	// trivialTarget: a scan of a subquery that does nothing (cost_subqueryscan).
+	trivialTarget bool
 	// lateral are the relations whose columns the leaf reads: leaves of the
 	// statement, or items of the problem once searchOneProblem has the info.
 	lateral    RelSet
@@ -2255,6 +2257,7 @@ func estimateNumGroups(groupExprs []Expr, child Node, inputRows int64) int64 {
 	if len(groupExprs) == 0 {
 		return 1
 	}
+	groupExprs, child = belowProjects(groupExprs, child)
 
 	var varinfos []groupVarInfo
 	seen := make(map[groupVarKey]bool)
@@ -2391,6 +2394,26 @@ func groupVarsOfExpr(e Expr) ([]*ColumnRef, bool) {
 		},
 	})
 	return out, enumerated
+}
+
+// belowProjects returns the columns exprs of child as the expressions that its
+// projections compute, over what is below them.
+func belowProjects(exprs []Expr, child Node) ([]Expr, Node) {
+	for {
+		p, ok := child.(*Project)
+		if !ok {
+			return exprs, child
+		}
+		below := make([]Expr, len(exprs))
+		for i, e := range exprs {
+			cr, ok := e.(*ColumnRef)
+			if !ok || cr.Index < 0 || cr.Index >= len(p.Targets) {
+				return exprs, child
+			}
+			below[i] = p.Targets[cr.Index]
+		}
+		exprs, child = below, p.Child
+	}
 }
 
 // examineGroupVar is `examine_variable` + `get_variable_numdistinct` for one
@@ -2535,30 +2558,7 @@ func setOpExpandsTableHierarchy(so *SetOp) bool {
 	}
 	collect(so, 0)
 	for _, m := range members {
-		// Each member is the child scan, often under the appendrel's
-		// column-translation Project.
-		for {
-			if pr, ok := m.(*Project); ok && pr.Child != nil {
-				m = pr.Child
-				continue
-			}
-			break
-		}
-		var tbl *catalog.Table
-		switch sc := leafBaseScan(m).(type) {
-		case *SeqScan:
-			tbl = sc.Table
-		case *IndexScan:
-			tbl = sc.Table
-		case *IndexOnlyScan:
-			tbl = sc.Table
-		case *BitmapHeapScan:
-			tbl = sc.Table
-		case *TidScan:
-			tbl = sc.Table
-		case *ForeignScan:
-			tbl = sc.Table
-		}
+		tbl := memberTable(m)
 		if tbl != nil && (tbl.PartitionParentOID != 0 || len(tbl.InheritsParentOIDs) > 0) {
 			return true
 		}

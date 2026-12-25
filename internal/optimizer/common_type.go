@@ -13,7 +13,7 @@ import (
 // aliases included: integer, bigint, double precision, character varying,
 // timestamp with time zone, ...) to the internal type name.
 func commonTypeCanonical(name string) string {
-	switch n := strings.ToLower(strings.TrimSpace(name)); n {
+	switch n := strings.TrimSpace(name); n {
 	case "smallint", "smallserial", "serial2":
 		return "int2"
 	case "integer", "int", "serial", "serial4":
@@ -48,7 +48,7 @@ func commonTypeCanonical(name string) string {
 // commonTypeCategory is pg_type.typcategory for the types select_common_type
 // is modelled over here, with the category's preferred type.
 func commonTypeCategory(name string) (category byte, preferred bool, ok bool) {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "int4", "int8", "numeric", "float4":
 		return 'N', false, true
 	case "float8":
@@ -72,7 +72,6 @@ func commonTypeCategory(name string) (category byte, preferred bool, ok bool) {
 // implicitlyCoercible reports pg_cast's implicit (or binary-coercible)
 // conversions among the modelled types — can_coerce_type(..., COERCION_IMPLICIT).
 func implicitlyCoercible(from, to string) bool {
-	from, to = strings.ToLower(from), strings.ToLower(to)
 	if from == to {
 		return true
 	}
@@ -96,7 +95,7 @@ func implicitlyCoercible(from, to string) bool {
 
 // commonTypeDisplayName is format_type_be's spelling for the error text.
 func commonTypeDisplayName(name string) string {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2":
 		return "smallint"
 	case "int4":
@@ -122,7 +121,7 @@ func commonTypeDisplayName(name string) string {
 	case "timetz":
 		return "time with time zone"
 	}
-	return strings.ToLower(name)
+	return name
 }
 
 // isUnknownTypedArg reports a NULL or an untyped string literal — the
@@ -176,13 +175,19 @@ func selectCommonType(context string, exprs []Expr) (ptype string, types []strin
 	return ptype, types, true, nil
 }
 
-// exprStartPos is exprLocation for a cast, which reports its operand's start.
+// exprStartPos is exprLocation for a cast or an operator, which start at their
+// operand.
 func exprStartPos(e Expr) int {
 	if c, ok := e.(*CastExpr); ok {
 		if _, row := anonymousRowElems(c.Operand); row {
 			return c.pos
 		}
 		return exprStartPos(c.Operand)
+	}
+	if b, ok := e.(*BinaryOp); ok && b.Left != nil {
+		if p := exprStartPos(b.Left); p > 0 {
+			return min(p, b.pos)
+		}
 	}
 	return e.Pos()
 }
@@ -242,7 +247,12 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 	default:
 		return nil
 	}
-	ptype, types, modelled, err := selectCommonType(context, fc.Args)
+	return coerceCommonType(context, fc.Args)
+}
+
+// coerceCommonType casts the expressions to their common type.
+func coerceCommonType(context string, args []Expr) error {
+	ptype, types, modelled, err := selectCommonType(context, args)
 	if err != nil || !modelled {
 		return err
 	}
@@ -251,21 +261,21 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 		// NULLs there is no literal to cast, so the first NULL carries it.
 		ptype = "text"
 		onlyNulls := true
-		for _, a := range fc.Args {
+		for _, a := range args {
 			if _, isNull := a.(*NullConst); !isNull {
 				onlyNulls = false
 				break
 			}
 		}
-		if onlyNulls && len(fc.Args) > 0 {
-			fc.Args[0] = &CastExpr{pos: fc.Args[0].Pos(), Operand: fc.Args[0], TargetType: "text", SourceType: "unknown"}
+		if onlyNulls && len(args) > 0 {
+			args[0] = &CastExpr{pos: args[0].Pos(), Operand: args[0], TargetType: "text", SourceType: "unknown"}
 			return nil
 		}
 		if context == "ARRAY" {
 			return nil // text, which is also what untyped literals are
 		}
 	}
-	for i, a := range fc.Args {
+	for i, a := range args {
 		if _, isNull := a.(*NullConst); isNull {
 			continue
 		}
@@ -279,7 +289,7 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 		if source == "" {
 			source = "unknown"
 		}
-		fc.Args[i] = &CastExpr{pos: a.Pos(), Operand: a, TargetType: ptype, SourceType: source}
+		args[i] = &CastExpr{pos: a.Pos(), Operand: a, TargetType: ptype, SourceType: source}
 	}
 	return nil
 }
@@ -405,7 +415,7 @@ func coerceLiteralOperand(e, other Expr) Expr {
 	if !ok || t.IsArray {
 		return e
 	}
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	switch name {
 	case "cidr":
 		name = "inet"

@@ -119,7 +119,7 @@ func newColumnClasses(s *parser.SelectStmt, ctx *resolveContext) *columnClasses 
 				r, _ = resolve(pc).(*ColumnRef)
 			}
 			if l != nil && r != nil {
-				same := strings.EqualFold(l.Type.Name, r.Type.Name) && l.Type.IsArray == r.Type.IsArray
+				same := l.Type.Name == r.Type.Name && l.Type.IsArray == r.Type.IsArray
 				if f := keyFamily(l.Type); mergeCols && (same || f != "" && f == keyFamily(r.Type)) {
 					if a, z := c.find(l.Index), c.find(r.Index); a != z {
 						c.parent[a] = z

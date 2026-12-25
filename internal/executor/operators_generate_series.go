@@ -8,7 +8,6 @@ package executor
 
 import (
 	"math"
-	"strings"
 
 	"github.com/goopg/goopg/internal/optimizer"
 )
@@ -194,7 +193,7 @@ func (o *generateSeriesOp) emit(val Datum) TupleSlot {
 }
 
 func seriesIsInteger(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "numeric", "timestamp", "timestamptz":
 		return false
 	}
@@ -249,7 +248,7 @@ func seriesFiniteNumeric(d Datum, what string, ctx *Context) (Datum, error) {
 func newDatumSeries(typeName string, args [4]Datum, hasStep, hasZone bool, ctx *Context) (*datumSeries, error) {
 	s := &datumSeries{}
 	var err error
-	if strings.EqualFold(typeName, "numeric") {
+	if typeName == "numeric" {
 		s.numeric = true
 		if s.current, err = seriesFiniteNumeric(args[0], "start value", ctx); err != nil {
 			return nil, err
@@ -273,7 +272,7 @@ func newDatumSeries(typeName string, args [4]Datum, hasStep, hasZone bool, ctx *
 		s.descending = sign < 0
 		return s, nil
 	}
-	target := strings.ToLower(typeName)
+	target := typeName
 	if s.current, err = evalCast(args[0], target, 0, ctx); err != nil {
 		return nil, err
 	}

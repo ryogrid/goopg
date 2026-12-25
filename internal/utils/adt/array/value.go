@@ -300,7 +300,7 @@ func (r *reader) element() (Elem, *InputError) {
 
 // Text is array_out.
 func (v Value) Text(delim byte) string {
-	return v.render(delim, func(b *strings.Builder, i int) {
+	return v.Render(delim, func(b *strings.Builder, i int) {
 		if e := v.Elems[i]; e.Null {
 			b.WriteString("NULL")
 		} else {
@@ -309,8 +309,8 @@ func (v Value) Text(delim byte) string {
 	})
 }
 
-// render writes the bounds and braces around the elements that elem writes.
-func (v Value) render(delim byte, elem func(*strings.Builder, int)) string {
+// Render writes the bounds and braces around the elements that elem writes.
+func (v Value) Render(delim byte, elem func(*strings.Builder, int)) string {
 	if len(v.Dims) == 0 {
 		return "{}"
 	}

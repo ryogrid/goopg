@@ -76,7 +76,7 @@ func resolveCast(cat catalog.Catalog, pos int, operand Expr, typeName string, ty
 
 // castTypeName is goopg's name of the type that a cast names.
 func castTypeName(cat catalog.Catalog, n parser.ObjectName) string {
-	name := strings.ToLower(n.Name)
+	name := n.Name
 	if cat == nil || n.Schema == "" || n.Schema == "pg_catalog" {
 		return name
 	}
@@ -88,7 +88,7 @@ func castTypeName(cat catalog.Catalog, n parser.ObjectName) string {
 }
 
 func isUserTypeName(name string) bool {
-	return name != "" && name != UnknownTypeName && name != "record" && !parsefunc.IsBuiltinType(strings.ToLower(strings.TrimSuffix(name, "[]")))
+	return name != "" && name != UnknownTypeName && name != "record" && !parsefunc.IsBuiltinType(strings.TrimSuffix(name, "[]"))
 }
 
 // coerceCast is ApplyCast for a cast that the planner adds.
@@ -408,7 +408,7 @@ func castBuiltinOperator(cat catalog.Catalog, pos int, code parser.OpCode, args 
 	if len(in) == 1 {
 		return &UnaryOp{pos: pos, Op: code, Operand: in[0]}, nil
 	}
-	if e := builtinOperatorImpl(pos, code, in[0], in[1]); e != nil {
+	if e := builtinOperatorImpl(cat, pos, code, in[0], in[1]); e != nil {
 		return e, nil
 	}
 	b := &BinaryOp{pos: pos, Op: code, Left: in[0], Right: in[1]}

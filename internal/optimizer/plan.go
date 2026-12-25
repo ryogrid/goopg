@@ -6,7 +6,6 @@ package optimizer
 import (
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -878,7 +877,7 @@ func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastE
 // expression evaluated at the operand's own type.
 // The types of cat give the fields of a row constructor theirs.
 func NewCastExprFromParser(cat catalog.Catalog, x *parser.CastExpr, operand Expr) (Expr, error) {
-	typeName := strings.ToLower(x.Type.Name)
+	typeName := x.Type.Name
 	return castRecord(cat, &CastExpr{
 		pos:        x.Pos(),
 		Operand:    operand,
@@ -2320,6 +2319,7 @@ func (w WindowFunc) Pos() int { return w.pos }
 // Stage A uses one shared PARTITION BY / ORDER BY spec for all
 // funcs in the node.
 type WindowAgg struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -2537,6 +2537,8 @@ type Project struct {
 	place *evalPlace
 	// late says that this is the select list and computes something.
 	late bool
+	// ownTarget is what the projection itself computes, for the costs.
+	ownTarget targetCost
 	// orderBy are the keys of the level's ORDER BY as they were over Child when
 	// the select list was made, also those that no Sort has since they are
 	// Constant. For EXPLAIN only: later changes of the plan do not renumber them.
@@ -2569,6 +2571,7 @@ func (n *Project) Output() Schema { return n.schema }
 //
 // See docs/design/0016-0004-cte-observability-and-compat-tests.md.
 type CTEScan struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -2631,6 +2634,10 @@ type SubqueryScan struct {
 	// (stripTrivialSubqueryScans) reads it to compute which output
 	// positions the consumer actually references. M0146-0005w.
 	src int16
+	// trivial is set if the query reads the columns of Child as they are, which
+	// costs nothing; ownTarget is what it computes on the way.
+	trivial   bool
+	ownTarget targetCost
 	// resjunk records that PG's subquery target list carries a resjunk
 	// entry (a GROUP BY / ORDER BY / DISTINCT ON / window key the select
 	// list does not name): its subplan tlist is longer than any
@@ -2887,6 +2894,7 @@ func (n *Limit) Output() Schema { return n.Child.Output() }
 // made re-planning a catalog query cost O(catalog size) after every DDL
 // (M-NIGHTLY regress/suite-wedge, `inherit`'s \d after DDL).
 type Values struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -2928,6 +2936,7 @@ func (n *Values) Output() Schema { return n.schema }
 // generate_series(start, stop[, step]) in the FROM clause.
 // M0096-0006.
 type GenerateSeries struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -2953,6 +2962,7 @@ type GenerateSeries struct {
 // column definition list. Such a function need not return a set; json_to_record
 // and the like have a routine without a body.
 type UserSrfScan struct {
+	PlanCost
 	RecordColumns []catalog.Column
 	RTID          int32 // as in GenerateSeries
 
@@ -2997,6 +3007,7 @@ func (n *GenerateSubscripts) Output() Schema { return n.schema }
 // For multi-arg unnest: `FROM unnest(arr1, arr2, ...)`, ArrExprs holds each
 // array and the schema has one column per array (NULL-padded ZIP semantics).
 type FromUnnest struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -3296,6 +3307,7 @@ func (n *PgGetCatalogForeignKeys) Output() Schema { return n.schema }
 // the FROM clause (e.g. `FROM parse_ident(...) AS a`). The function result
 // is returned as a single column named ColName with type ColType. M0097-0003.
 type ScalarFuncScan struct {
+	PlanCost
 	pos    int
 	Func   Expr
 	schema Schema
@@ -3533,6 +3545,7 @@ type LockedRel struct {
 // Output schema is the child's schema with resjunk ctid columns
 // stripped — callers see only the user-visible columns.
 type LockRows struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -4163,7 +4176,29 @@ func (n *SetOp) Output() Schema {
 	if n.pinnedSchema != nil {
 		return n.pinnedSchema
 	}
-	return n.Left.Output()
+	if n.Right == nil {
+		return n.Left.Output()
+	}
+	return withCommonTypmods(n.Left.Output(), n.Right.Output())
+}
+
+// withCommonTypmods is select_common_typmod: a column keeps its typmod only if both
+// branches have the same.
+func withCommonTypmods(l, r Schema) Schema {
+	out := l
+	for i := range min(len(l), len(r)) {
+		if len(l[i].Type.Args) == 0 || slices.Equal(l[i].Type.Args, r[i].Type.Args) {
+			continue
+		}
+		if &out[0] == &l[0] {
+			out = slices.Clone(l)
+		}
+		out[i].Type.Args = nil
+		if n := out[i].Type.Name; n == "char" || n == "character" {
+			out[i].Type.Name = "bpchar" // without a length these are other types
+		}
+	}
+	return out
 }
 
 // Distinct eliminates duplicate rows from its child, implementing
@@ -4545,6 +4580,7 @@ func (n *BitmapOr) Output() Schema { return n.schema }
 // name, which also labels EXPLAIN's "Function Scan on <func>". Used for
 // genfile.c's pg_ls_dir and pg_stat_file (M0149-0016c).
 type BuiltinSRFScan struct {
+	PlanCost
 	pos    int
 	Func   string
 	Args   []Expr

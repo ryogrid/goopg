@@ -511,8 +511,13 @@ func pushForeignUpper(proj *Project, s *parser.SelectStmt, keys []SortKey, cat c
 	if l, ok := n.(*Limit); ok && !l.WithTies {
 		q.limit, n = l, l.Child
 	}
-	if x, ok := n.(*Sort); ok {
+	switch x := n.(type) {
+	case *Sort:
 		q.sort, n = x, x.Child
+	case *IncrementalSort:
+		// The part that is sorted already is so in the local plan only.
+		q.sort, n = &Sort{pos: x.pos, Child: x.Child, Keys: x.Keys}, x.Child
+		stampPlanCost(q.sort, &Path{Cost: Cost{Startup: x.StartupCost, Total: x.TotalCost}, Rows: x.PlanRows})
 	}
 	below := n
 	if f, ok := n.(*Filter); ok {
@@ -849,7 +854,7 @@ func pushForeignGroupingBelow(n Node, order []SortKey, needs *windowNeeds, cat c
 	case *Sort:
 		child, order = &x.Child, nil
 	case *IncrementalSort:
-		child, order = &x.Child, nil
+		child, order = &x.Child, x.Keys[:x.PresortedCount]
 	case *Filter:
 		child = &x.Child
 	case *WindowAgg:

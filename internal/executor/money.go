@@ -145,7 +145,7 @@ func MoneyTextConv(d Datum, conv cash.Conv) string {
 }
 
 // isMoneyTypeName reports whether a lowered type name is money.
-func isMoneyTypeName(name string) bool { return strings.EqualFold(name, "money") }
+func isMoneyTypeName(name string) bool { return name == "money" }
 
 // isCashBuiltin reports whether name is one of cash.c's money operator /
 // aggregate-support functions implemented by evalCashBuiltin.

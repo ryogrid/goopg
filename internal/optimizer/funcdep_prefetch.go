@@ -45,8 +45,8 @@ func prefetchFuncDepPassthroughs(s *parser.SelectStmt, agg *aggregateSurface) {
 	// is a GROUP BY expression, and descending into it would add
 	// `i_item_desc` (determined by the item primary key) for nothing.
 	isGroupKey := func(e parser.Expr) bool {
-		_, ok := agg.groupByExpr[parserExprKey(e)]
-		return ok && agg.groupByBound[boundGroupKey(e, agg.input)]
+		_, ok := agg.groupByBound[boundGroupKey(e, agg.input)]
+		return ok
 	}
 	for _, t := range s.Targets {
 		if _, isStar := t.Expr.(*parser.StarExpr); isStar {
@@ -74,6 +74,20 @@ func prefetchFuncDepPassthroughs(s *parser.SelectStmt, agg *aggregateSurface) {
 // subqueries, such as that of an index or a constraint.
 func ParserColumnRefs(e parser.Expr, visit func(*parser.ColumnRef)) {
 	walkParserColumnRefs(reflect.ValueOf(&e), visit, func(parser.Expr) bool { return false }, 0)
+}
+
+// collectParserColumns visits the columns of a query level that e reads, also in
+// aggregates.
+func collectParserColumns(e parser.Expr, visit func(*parser.ColumnRef)) {
+	walkParserColumnRefs(reflect.ValueOf(&e), visit, func(x parser.Expr) bool {
+		if fc, ok := x.(*parser.FuncCall); ok && isAggregateFunc(fc) {
+			for _, a := range fc.Args {
+				collectParserColumns(a, visit)
+			}
+			return true
+		}
+		return false
+	}, 0)
 }
 
 // walkParserColumnRefs visits every *parser.ColumnRef reachable from v through

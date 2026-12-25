@@ -209,3 +209,64 @@ select max(b) over (partition by c), sum(max(a)) over (order by b) from fgk_f gr
    3 | 222
 (12 rows)
 
+-- The order that the local grouping would have had is not that of the remote one.
+create table fgk_s (id int, v int, s text);
+CREATE TABLE
+insert into fgk_s values (7, 1, 'a'), (3, 9, null), (5, 2, 'a'), (4, 1, 'c'), (3, 1, 'b'), (9, 9, 'x');
+INSERT 0 6
+create foreign table fgk_g (id int, v int, s text) server fgk_lb options (table_name 'fgk_s', use_remote_estimate 'true');
+CREATE FOREIGN TABLE
+analyze fgk_s;
+ANALYZE
+explain (verbose, costs off) select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3;
+                                                                             QUERY PLAN                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: id, (count(*)), (max(s))
+   Relations: Aggregate on (public.fgk_g)
+   Remote SQL: SELECT id, count(*), max(s) FROM public.fgk_s WHERE ((id <> v)) GROUP BY 1 ORDER BY id ASC NULLS LAST, count(*) ASC NULLS LAST, max(s) ASC NULLS LAST
+(4 rows)
+
+select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3;
+ id | count | max 
+----+-------+-----
+  3 |     2 | b
+  4 |     1 | c
+  5 |     1 | a
+  7 |     1 | a
+(4 rows)
+
+explain (verbose, costs off) select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3 limit 2;
+                                                                                     QUERY PLAN                                                                                      
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: id, (count(*)), (max(s))
+   Relations: Aggregate on (public.fgk_g)
+   Remote SQL: SELECT id, count(*), max(s) FROM public.fgk_s WHERE ((id <> v)) GROUP BY 1 ORDER BY id ASC NULLS LAST, count(*) ASC NULLS LAST, max(s) ASC NULLS LAST LIMIT 2::bigint
+(4 rows)
+
+select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3 limit 2;
+ id | count | max 
+----+-------+-----
+  3 |     2 | b
+  4 |     1 | c
+(2 rows)
+
+select distinct on (id, count(*)) id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3;
+ id | count | max 
+----+-------+-----
+  3 |     2 | b
+  4 |     1 | c
+  5 |     1 | a
+  7 |     1 | a
+(4 rows)
+
+select id, count(*), max(s), row_number() over (order by id) from fgk_g where id <> v group by id order by 1, 2, 3;
+ id | count | max | row_number 
+----+-------+-----+------------
+  3 |     2 | b   |          1
+  4 |     1 | c   |          2
+  5 |     1 | a   |          3
+  7 |     1 | a   |          4
+(4 rows)
+

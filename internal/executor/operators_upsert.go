@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
@@ -2126,7 +2125,7 @@ func exprKeyDecodeType(t catalog.Type) (surrogate catalog.Type, allowRoutine boo
 	if t.IsArray {
 		return catalog.Type{}, false, false
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "int2", "smallint", "int4", "int", "integer", "int8", "bigint", "oid":
 		// KindInt → EncodeInt8, regardless of the declared width.
 		return catalog.Type{Name: "int8"}, true, true

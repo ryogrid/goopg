@@ -214,8 +214,8 @@ func (s *searchCtx) addLocalMemberPaths(parent, scan *RelOptInfo, base Node, m *
 	info.localFilter = memberLocalFilter(base)
 	info.hasLocalFilter = info.localFilter != nil
 	p := newPrebuiltPath(scan, base)
-	_, _, qualOps := baseSeqScanCostInputs(info, base, scan.Rows, parent.Width)
-	pages, tuples := memberSeqScanSize(base, tbl)
+	_, qualOps := conjunctsEvalOps(splitConjuncts(info.localFilter, nil))
+	pages, tuples := memberSeqScanSize(base, tbl, s.hasInheritors(tbl))
 	p.Cost = costSeqscan(s.cp, pages, tuples, qualOps)
 	p.DisabledNodes = prebuiltLeafDisabledNodes(s.cp, base)
 	addPath(scan, p, "append-member.seqscan")
@@ -307,6 +307,12 @@ func (s *searchCtx) foreignMember(parent, scan *RelOptInfo, fs *ForeignScan, qua
 		pk.Expr = e
 		c.QueryPathkeys = append(c.QueryPathkeys, pk)
 	}
+	for _, at := range joinedColumns(s.conjuncts, parent.baseOffset, len(m.targets)) {
+		if e, ok := m.column(at); ok {
+			c.joined = append(c.joined, referencedColumns(e, c.Offset, len(c.Needed))...)
+		}
+	}
+	c.setNeeded(quals)
 	if err := c.setForeignSize(); err != nil {
 		return nil, err
 	}

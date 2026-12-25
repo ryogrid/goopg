@@ -88,6 +88,13 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 		Fail("its operand types or function")
 	}
 	if oid < FirstGenbkiObjectID {
+		if op.Quantifier != "" && input[1] == UnknownOID { // else the array is there
+			declared := []uint32{o.Left, o.Right}
+			c.EnforceGenericTypeConsistency(input, declared, o.Result)
+			if err := c.arrayTypeError(declared[1]); err != nil {
+				return &Operator{Builtin: true}, err
+			}
+		}
 		return &Operator{Builtin: true, OperInfo: o}, nil
 	}
 
@@ -110,11 +117,10 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 		if IsPolymorphic(declared[1]) {
 			res.Elem, declared[1] = input[1], types[1]
 		} else {
-			t := c.Type(declared[1])
-			if t == nil || t.Array == 0 {
-				return &Operator{}, &Error{Code: "42704", Message: "could not find array type for data type " + c.FormatTypeBE(declared[1])}
+			if err := c.arrayTypeError(declared[1]); err != nil {
+				return &Operator{}, err
 			}
-			declared[1] = t.Array
+			declared[1] = c.Type(declared[1]).Array
 		}
 	}
 	for i, d := range declared {
@@ -130,6 +136,29 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 		}
 	}
 	return res, nil
+}
+
+// OperandTypes resolves a built-in or user-defined operator for operands of the
+// given types: the types that make_op coerces them to, and the type of the result.
+func (c *Catalog) OperandTypes(op parser.OperatorName, types []uint32) (operands []uint32, ret uint32, err error) {
+	defer recoverUnresolved("operator "+op.String(), &err)
+	oid, ambiguous := c.selectOperator(op, types)
+	if oid == 0 {
+		return nil, 0, c.operatorError(op, types, ambiguous)
+	}
+	o := c.Oper(oid)
+	if o == nil {
+		Fail("its operand types or function")
+	}
+	operands = []uint32{o.Left, o.Right}
+	if len(types) == 1 {
+		operands = operands[1:]
+	}
+	ret, e := c.enforceGenericTypeConsistency(types, operands, o.Result, false)
+	if e != nil {
+		return nil, 0, e
+	}
+	return operands, ret, nil
 }
 
 // OperatorOfFunction is the name of a built-in operator that calls the built-in
@@ -285,4 +314,12 @@ var BinaryOpNames = map[parser.OpCode]string{
 	parser.OpContainedBy: "<@", parser.OpContains: "@>", parser.OpOverlap: "&&",
 	parser.OpJSONGet: "->", parser.OpJSONGetText: "->>", parser.OpJSONPathGet: "#>", parser.OpJSONPathGetText: "#>>",
 	parser.OpOverLeft: "&<", parser.OpOverRight: "&>", parser.OpAdjacent: "-|-",
+}
+
+// arrayTypeError is the error of make_scalar_array_op for a type without an array type.
+func (c *Catalog) arrayTypeError(elem uint32) error {
+	if t := c.Type(elem); t != nil && t.Array != 0 || IsPolymorphic(elem) {
+		return nil
+	}
+	return &Error{Code: "42704", Message: "could not find array type for data type " + c.FormatTypeBE(elem)}
 }

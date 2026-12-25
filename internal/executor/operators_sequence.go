@@ -184,7 +184,7 @@ func SetSequenceDataType(name, dataType string, dbOid ...uint32) {
 	}
 	s := v.(*seqState)
 	s.mu.Lock()
-	s.dataType = strings.ToLower(dataType)
+	s.dataType = dataType
 	s.mu.Unlock()
 }
 

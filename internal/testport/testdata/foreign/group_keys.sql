@@ -24,3 +24,14 @@ explain (verbose, costs off) select sum(a), rank() over (partition by b % 2 orde
 select sum(a), rank() over (partition by b % 2 order by sum(a) desc), b + 1 from fgk_f group by b, c order by 1;
 explain (verbose, costs off) select max(b) over (partition by c), sum(max(a)) over (order by b) from fgk_f group by b, c order by 1, 2;
 select max(b) over (partition by c), sum(max(a)) over (order by b) from fgk_f group by b, c order by 1, 2;
+-- The order that the local grouping would have had is not that of the remote one.
+create table fgk_s (id int, v int, s text);
+insert into fgk_s values (7, 1, 'a'), (3, 9, null), (5, 2, 'a'), (4, 1, 'c'), (3, 1, 'b'), (9, 9, 'x');
+create foreign table fgk_g (id int, v int, s text) server fgk_lb options (table_name 'fgk_s', use_remote_estimate 'true');
+analyze fgk_s;
+explain (verbose, costs off) select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3;
+select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3;
+explain (verbose, costs off) select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3 limit 2;
+select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3 limit 2;
+select distinct on (id, count(*)) id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3;
+select id, count(*), max(s), row_number() over (order by id) from fgk_g where id <> v group by id order by 1, 2, 3;

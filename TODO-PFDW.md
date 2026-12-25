@@ -350,7 +350,22 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-42 PL/pgSQL has no FOREACH and no EXECUTE ... INTO with several targets; `DO` fails for a variable declared `r text := ''`
 - [x] P15-43 `int[] = array[1,2]` failed with "operator does not exist: integer = int8[]"
 - [ ] P16-77 A condition `a = '{1,2}'` on an `int[]` column with an index does not use the index; PREPARE of a comparison without an operator fails at EXECUTE only
-- [ ] P15-51 A literal that is not valid for the type of the other side of a comparison raises no error and is compared as text: `DELETE FROM t WHERE id <> 'x'` deletes every row
+- [x] P15-51 (done) A literal that is not valid for the type of the other side of a comparison raises no error and is compared as text: `DELETE FROM t WHERE id <> 'x'` deletes every row
+- [x] P15-57 (done) The branches of UNION, INTERSECT and EXCEPT were compared without a conversion to their common type: `text UNION char(n)` kept duplicates, `date UNION integer` was no error; the same for WITH RECURSIVE
+- [x] P15-58 (done) An EXISTS inside IN or = ANY took the table of the outer query if both have the same name: rows were missing
+- [x] P15-59 (done) A merge LEFT or ANTI join returned the rows with a NULL in a key at the end: wrong ORDER BY, groups returned twice
+- [x] P18-13 (done) A foreign join below a local join lost its ORDER BY, and a column that only a derived equality reads was fetched as NULL (found by random statements)
+- [x] P18-14 (done) `TestPort_PostgresFdwRandomQueries`: random statements over local, foreign and partitioned foreign tables, compared with PostgreSQL (`GOOPG_RANDOM_QUERIES=<first seed>:<number>`)
+- [x] P18-15 (done) A window function above a semijoin or a right join read other columns
+- [x] P18-16 (done) `a IS DISTINCT FROM b + 1` and other expressions on the right were syntax errors
+- [x] P18-17 (done) DISTINCT ON with an expression of the select list was refused with ORDER BY
+- [x] P18-18 (done) UPDATE of a partitioned table ran an uncorrelated subquery once for each foreign partition, which saw the rows changed before
+- [x] P18-19 (done) The merged column of JOIN USING and NATURAL JOIN had the type of one side: `id / 2` of an integer and a numeric column divided integers
+- [x] P18-20 (done) `GROUP BY t1.id, id` after `USING (id)` was refused
+- [x] P18-21 (done) Conditions of a view inside of a subquery, and a hashed EXISTS with a class of several columns, compared columns that were not fetched
+- [x] P18-22 (done) DELETE or UPDATE of a foreign table with a subquery over foreign tables in USING or FROM took a scan of the subquery for the target and changed nothing
+- [x] P18-23 (done) A subquery with LATERAL in a condition sent as a parameter: "scan of foreign table was not planned"; LATERAL below a full join: "outer column ref out of range"
+- [x] P18-24 (done) DELETE or UPDATE of a partitioned table with foreign partitions changed nothing if the plan had an Incremental Sort
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
 - [x] P16-76 `=`, GROUP BY, DISTINCT, joins and sorts compared the texts of arrays, jsonb, ranges and rows
@@ -363,11 +378,21 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-48 Accepted, but errors in PostgreSQL: `INSERT ... SELECT row(...)` into a column of a composite type, `row(1,2) = row(1,'x'::text)`, DISTINCT and GROUP BY of a composite type with a json column
 - [ ] P15-49 `CREATE TABLE`, `CREATE DOMAIN`, `CREATE TYPE` and `CREATE FUNCTION` accept types that do not exist and make text of them; with a schema the name loses its case in the message
 - [ ] P15-50 Of two composite types with the same name in different schemas, a ROW constructor, a cast and the argument of a function take the wrong one, also in a domain or a field (TestPort_RoutineTypesBySchema, TestPort_RowTypeColumns and TestPort_TypeReferencesFollowRename fail since af828079b)
+- [ ] P15-52 An error in the body of a function, DO or rule has no position in the statement, and shows the whole body as QUERY where PostgreSQL shows the statement or expression with a caret
+- [ ] P15-53 Ranges: no `isempty`, `lower_inc`, `upper_inc`, `lower_inf`, `upper_inf`, `range_merge`; a range type of a user has no constructor function and no btree index; `subtype_diff` and `canonical` of CREATE TYPE are ignored
+- [ ] P15-54 A numeric with a negative scale (`numeric(3,-1)`) is a syntax error, and so is SETOF before the type of an argument
+- [ ] P15-55 hstore has only its type: the operators, the other functions, the casts and the operator classes are missing; COPY in binary format refuses arrays of types of users
+- [ ] P15-56 A cast accepts a type of a user that search_path does not find: `'a'::ee` with only `x.ee`
+- [ ] P15-70 Accepted, but errors in PostgreSQL: `a @> 1` for a range over a domain (operator does not exist), the quoted type name `"dec"`, `ALTER DOMAIN ... ADD CHECK` with a condition that cannot be evaluated
+- [ ] P15-71 `%TYPE`: the second NOTICE for a column of RETURNS TABLE is missing, one error points two characters off, and a table named by an unreserved keyword is refused (`begin.a%type`)
+- [ ] P15-72 A cast to a type of a missing schema says that the type does not exist, PostgreSQL that the schema does not; `pg_typeof` of a domain column read through a subquery in the select list gives the base type
+- [ ] P15-73 COPY FROM: an error in an array or `varchar(n)` value has no `column x` in its CONTEXT (part of P15-11 c)
 - [x] P15-33 `json_build_object`, `json_build_array` and the jsonb ones
 - [x] P15-34 Window functions and aggregates inside `ARRAY[]`, `ROW()` and subscripts
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`
 - [x] P16-70 `SELECT ... FOR UPDATE` over a parallel hash join or below a Gather returned rows without a lock on them; a query with row marks is serial now, as in PostgreSQL
 - [x] P16-71 `SELECT ... FOR UPDATE` gave wrong rows when a join condition in FROM had a correlated subquery
+- [ ] P16-78 `parent p LEFT JOIN (SELECT c.*, true AS linked FROM child c) ss ON p.k = ss.k`: the subquery is not pulled up below an outer join (no PlaceHolderVar), so child.k is not known to be unique
 - [x] P14-90 `DROP TABLE` of a table that a foreign key refers to succeeds and leaves the key; `DROP SCHEMA ... CASCADE` misses foreign keys, defaults and views outside the schema (both by `performDeletions`)
 - [x] P14-91 A subscriber did not find rows by keys (or whole rows, REPLICA IDENTITY FULL) with numeric, float, date, time or bytea columns: UPDATE and DELETE were skipped with a log line, and a NULL in the old row matched any value
 - [x] P14-92 A publisher sent `timestamptz` without a zone; a subscriber in another time zone stored another instant
@@ -468,6 +493,8 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-14 Text search stage A: catalog, regconfig, default configuration
 - [ ] P15-15 Stage B: types, parser, simple dictionary, functions, `@@`
 - [ ] P15-16 Stage C: generated stemmers, stop words
+- [x] P15-60 (done) An integer, smallint or decimal column times an interval was refused; IN lists of all types print as one array constant
+- [ ] P15-61 `t IN (constants, expression)` prints as one list; PostgreSQL makes an array of the constants and ORs of the rest. The number of `number * interval` lacks its cast `::double precision`. The error of `text * interval` over a VALUES list has another text
 - [ ] G-W5 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
 
 ## Open differences

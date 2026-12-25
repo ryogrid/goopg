@@ -141,7 +141,7 @@ func quotedLiteralAt(s string, pos int) (start, end int, value string, ok bool) 
 }
 
 func isDateTimeLiteralType(t string) bool {
-	switch strings.ToLower(t) {
+	switch t {
 	case "date", "time", "timetz", "timestamp", "timestamptz", "interval",
 		"time without time zone", "time with time zone",
 		"timestamp without time zone", "timestamp with time zone":

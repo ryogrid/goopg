@@ -218,6 +218,9 @@ type Catalog struct {
 	session      *catalog.SearchPathCatalog // nil without a session
 }
 
+// Source is the catalog that c reads, nil if it knows only built-in objects.
+func (c *Catalog) Source() catalog.Catalog { return c.cat }
+
 // NewCatalog wraps a session's catalog. A nil cat knows only built-in objects.
 func NewCatalog(cat catalog.Catalog) *Catalog {
 	c := &Catalog{syscat: builtins(), cat: cat, db: catalog.DefaultDBOid, path: []string{"public"}}
@@ -475,14 +478,14 @@ func (c *Catalog) TypeOID(t catalog.Type) uint32 {
 		name, isArray = strings.TrimSpace(strings.TrimSuffix(name, "[]")), true
 	}
 	name = strings.TrimPrefix(name, "pg_catalog.")
-	if a, ok := typeAliases[strings.ToLower(name)]; ok {
+	if a, ok := typeAliases[name]; ok {
 		name = a
 	}
 	if name == "char" && len(t.Args) > 0 {
 		name = "bpchar" // char(n); "char" alone is the type of one byte
 	}
 	oid := uint32(0)
-	if b := c.typeByName[strings.ToLower(name)]; b != nil && !strings.HasPrefix(name, "_") {
+	if b := c.typeByName[name]; b != nil && !strings.HasPrefix(name, "_") {
 		if isArray {
 			return b.Array
 		}
@@ -616,7 +619,7 @@ func (c *Catalog) paramType(t catalog.Type, oids []uint32, i int, schemas []stri
 			return o
 		}
 	}
-	if o := pseudoTypes[strings.ToLower(t.Name)]; o != 0 && !t.IsArray {
+	if o := pseudoTypes[t.Name]; o != 0 && !t.IsArray {
 		return o
 	}
 	return c.TypeOID(t)
@@ -890,7 +893,7 @@ func (c *Catalog) rangeByMultirange(oid uint32) (rangeInfo, bool) {
 }
 
 func (c *Catalog) userRange(r *catalog.RangeType) (rangeInfo, bool) {
-	sub := c.TypeOID(catalog.Type{Name: r.SubtypeName})
+	sub := r.SubtypeOID
 	return rangeInfo{oid: r.OID, sub: sub, multi: r.MultirangeOID, coll: r.CollationOID}, sub != 0
 }
 
@@ -898,29 +901,35 @@ func (c *Catalog) userRange(r *catalog.RangeType) (rangeInfo, bool) {
 // btree operator class of the type or of what it is binary-coercible to
 // (GetDefaultOpClass).
 func (c *Catalog) defaultBtreeOps(typeOID uint32) (btreeOps, bool) {
+	in, ok := c.defaultBtreeInput(typeOID)
+	return c.btree[in], ok
+}
+
+// defaultBtreeInput is the input type of the default btree operator class of a type.
+func (c *Catalog) defaultBtreeInput(typeOID uint32) (uint32, bool) {
 	typeOID = c.GetBaseType(typeOID)
-	if b, ok := c.btree[typeOID]; ok {
-		return b, true
+	if _, ok := c.btree[typeOID]; ok {
+		return typeOID, true
 	}
 	cat, _ := c.Category(typeOID)
-	var found btreeOps
+	var found uint32
 	n, preferred := 0, 0
-	for in, b := range c.btree {
+	for in := range c.btree {
 		if !c.IsBinaryCoercible(typeOID, in) {
 			continue
 		}
 		if c.isPreferred(cat, in) {
 			if preferred++; preferred == 1 {
-				found, n = b, 1
+				found, n = in, 1
 			}
 		} else if preferred == 0 {
 			if n++; n == 1 {
-				found = b
+				found = in
 			}
 		}
 	}
 	if preferred > 1 || preferred == 0 && n != 1 {
-		return btreeOps{}, false
+		return 0, false
 	}
 	return found, true
 }
@@ -996,7 +1005,7 @@ func (c *Catalog) InternalInputFunctions(t uint32) (out []string) {
 // BuiltinTypeName is the typname behind goopg's name for a built-in type that
 // can have values; "" for the others.
 func BuiltinTypeName(name string) string {
-	name = strings.ToLower(strings.TrimPrefix(name, "pg_catalog."))
+	name = strings.TrimPrefix(name, "pg_catalog.")
 	if a, ok := typeAliases[name]; ok {
 		name = a
 	}
@@ -1042,7 +1051,7 @@ func (c *Catalog) StoredTypeOID(name string) uint32 {
 	if t := c.TypeOID(catalog.Type{Name: strings.TrimSuffix(name, "[]"), IsArray: strings.HasSuffix(name, "[]")}); t != 0 {
 		return t
 	}
-	return pseudoTypes[strings.ToLower(name)]
+	return pseudoTypes[name]
 }
 
 // userAggregate converts a CREATE AGGREGATE entry; nil when a type is not
@@ -1127,4 +1136,42 @@ func relSchema(t *catalog.Table) string {
 		return "public"
 	}
 	return t.Schema
+}
+
+// BtreeOpclass is findRangeSubOpclass (typecmds.c): the btree operator class for a
+// range over a type, the default one if name is empty.
+func (c *Catalog) BtreeOpclass(name string, typeOID uint32) (uint32, error) {
+	const btree = 403
+	var user []*catalog.UserOperatorClass
+	if c.mem != nil {
+		user = c.mem.ListUserOperatorClasses()
+	}
+	if name == "" {
+		base := c.GetBaseType(typeOID)
+		for _, u := range user {
+			if u.Method == btree && u.IsDefault && u.InTypeOID == base {
+				return u.OID, nil
+			}
+		}
+		if in, ok := c.defaultBtreeInput(base); ok {
+			if oid := catalog.DefaultOpclassOID(btree, in); oid != 0 {
+				return oid, nil
+			}
+		}
+		return 0, &Error{Code: "42704", Message: `data type ` + c.FormatTypeBE(typeOID) + ` has no default operator class for access method "btree"`,
+			Hint: "You must specify an operator class for the range type or define a default operator class for the subtype."}
+	}
+	oid, in := catalog.BuiltinOpclass(name, btree)
+	for _, u := range user {
+		if oid == 0 && u.Method == btree && u.Name == name {
+			oid, in = u.OID, u.InTypeOID
+		}
+	}
+	switch {
+	case oid == 0:
+		return 0, &Error{Code: "42704", Message: `operator class "` + name + `" does not exist for access method "btree"`}
+	case !c.IsBinaryCoercible(typeOID, in):
+		return 0, &Error{Code: "42804", Message: `operator class "` + name + `" does not accept data type ` + c.FormatTypeBE(typeOID)}
+	}
+	return oid, nil
 }
