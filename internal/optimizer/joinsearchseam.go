@@ -2880,12 +2880,12 @@ func chainCarriesLateral(n Node) bool {
 // reordering: `resolveExpr` on a `LIMIT (SELECT …)` plans a subquery, and doing
 // that twice would plan it twice. So the clause is read at the PARSE level and
 // only what limitParseConst can compute is treated as known.
-func searchTupleFraction(limit, offset parser.Expr, cat catalog.Catalog) float64 {
+func searchTupleFraction(limit, offset parser.Expr, tupleFraction float64, cat catalog.Catalog) float64 {
 	l, o := limitParseConst(limit, cat), limitParseConst(offset, cat)
 	if l == nil && o == nil {
-		return 0
+		return tupleFraction
 	}
-	tf, _ := preprocessLimit(&Limit{Limit: l, Offset: o}, 0)
+	tf, _ := preprocessLimit(&Limit{Limit: l, Offset: o}, tupleFraction)
 	return tf
 }
 

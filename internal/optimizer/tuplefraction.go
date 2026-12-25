@@ -132,11 +132,7 @@ func unwrapLimitConst(e Expr) Expr {
 // `tupleFraction` is what the CALLER already wanted, and it is not always 0:
 // upstream's `standard_planner` starts from `cursor_tuple_fraction` for a
 // declared cursor (planner.c:401), and a subquery inherits a fraction from the
-// query above it. goopg has no such caller yet — every call site passes 0 —
-// but the merge logic below is upstream's whole function precisely because the
-// caller-supplied case is what the arms are about, and reconstructing them
-// later from a simplified version is how the "use the smaller of the two"
-// asymmetries get lost.
+// query above it, which goopg does not do.
 func preprocessLimit(lim *Limit, tupleFraction float64) (float64, limitEstimates) {
 	est := limitEstimates{}
 	if lim == nil {

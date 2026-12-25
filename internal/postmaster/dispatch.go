@@ -1593,6 +1593,7 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 	readFloat("parallel_setup_cost", &ps.ParallelSetupCost)
 	readFloat("parallel_tuple_cost", &ps.ParallelTupleCost)
 	readFloat("hash_mem_multiplier", &ps.HashMemMultiplier)
+	readFloat("cursor_tuple_fraction", &ps.CursorTupleFraction)
 	if v, ok := get("timezone"); ok {
 		ps.TimeZone = v
 	}
@@ -1833,6 +1834,7 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		// candidate, so these must key sessions apart or one session's
 		// `max_parallel_workers_per_gather` leaks into another's execution.
 		strconv.Itoa(ps.MaxParallelWorkersPerGather),
+		float(ps.CursorTupleFraction),
 		strconv.FormatInt(ps.MinParallelTableScanSize, 10),
 		strconv.FormatInt(ps.MinParallelIndexScanSize, 10),
 		bit(ps.ParallelLeaderParticipation),
@@ -3834,15 +3836,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 	// A cursor's plan is not parallel: DECLARE plans without
 	// CURSOR_OPT_PARALLEL_OK (PerformCursorOpen), since a portal can be
 	// suspended between FETCHes.
-	ps := ctxPlannerSettings(ectx)
-	ps.MaxParallelWorkersPerGather = 0
-	ps.FirstRows = true
-	if ectx.GetSetting != nil {
-		if v, ok := ectx.GetSetting("cursor_tuple_fraction"); ok {
-			f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-			ps.FirstRows = err != nil || f < 1 // standard_planner
-		}
-	}
+	ps := ctxPlannerSettings(ectx).ForCursor()
 	planNow := func() (optimizer.Node, error) {
 		return optimizer.PlanWithSettings(query, ctxPlanCatalog(ectx, s.cfg.Catalog), ps)
 	}
