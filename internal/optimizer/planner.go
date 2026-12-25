@@ -4921,6 +4921,10 @@ type rtableScope struct {
 	ctidPulled bool
 	// ctidStmt is that statement, for foreignCtidWants.
 	ctidStmt parser.Stmt
+	// readOutputs has the outputs without those of unreadAggregates for select
+	// lists of subqueries, by the first entry: a copy of the subquery with
+	// conditions from outside shares the list.
+	readOutputs map[*parser.ResTarget][]parser.ResTarget
 	// tableoid is what tableoidWants found in tableoidStmt.
 	tableoid     *ctidNeed
 	tableoidStmt parser.Stmt
@@ -7456,6 +7460,14 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	// resolve correlated references to outer-scope columns. M0097-0064.
 	// buildAnalyzerOuterScope checks ctx.cat != nil; copy lateralCtx with
 	// cat set so the analyzer outer-scope chain is built correctly.
+	if scope != nil {
+		if kept := unreadAggregates(&rv, scope.ctidStmt, cat); kept != nil {
+			if scope.readOutputs == nil {
+				scope.readOutputs = map[*parser.ResTarget][]parser.ResTarget{}
+			}
+			scope.readOutputs[&rv.Subquery.Targets[0]] = kept
+		}
+	}
 	var inner Node
 	var err error
 	// M0145-0004: `is_simple_union_all` (prepjointree.c:2214) on the
@@ -10091,8 +10103,9 @@ func mapJoinType(t parser.JoinType) JoinType {
 }
 
 type aggregateBinding struct {
-	index int
-	typ   catalog.Type
+	index  int
+	typ    catalog.Type
+	unread bool // not computed, NULL
 }
 
 type aggregateSurface struct {
@@ -11102,6 +11115,22 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
+	unread := map[*parser.FuncCall]bool{}
+	if inputCtx.rtScope != nil && len(s.Targets) > 0 {
+		if kept := inputCtx.rtScope.readOutputs[&s.Targets[0]]; kept != nil {
+			rest := *s
+			rest.Targets = kept
+			read, _, err := ownAggCalls(&rest, inputCtx, cat)
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
+			if len(s.GroupBy) > 0 || len(read) > 0 { // or nothing would aggregate
+				for _, fc := range aggCalls {
+					unread[fc] = !slices.ContainsFunc(read, func(r *parser.FuncCall) bool { return aggregateCallKey(r) == aggregateCallKey(fc) })
+				}
+			}
+		}
+	}
 	groupExprs := make([]Expr, 0, len(s.GroupBy))
 	groupByExpr := map[string]int{}
 	groupByInputCol := map[int]int{}
@@ -11409,6 +11438,10 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 					}
 				}
 			}
+		}
+		if unread[fc] {
+			aggByKey[k], aggByKeyQual[qk] = aggregateBinding{typ: pa.Type, unread: true}, aggregateBinding{typ: pa.Type, unread: true}
+			continue
 		}
 		idx := len(outputSchema)
 		aggByKey[k] = aggregateBinding{index: idx, typ: pa.Type}
@@ -12194,6 +12227,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			if strings.ToLower(x.Name.String()) == "pg_typeof" {
 				typName := pgTypeofDisplayName(b.typ)
 				return &FuncCall{pos: x.Pos(), Name: "pg_typeof", Args: []Expr{&StringConst{Value: typName}}}, nil
+			}
+			if b.unread {
+				return &NullConst{pos: x.Pos(), Type: b.typ}, nil
 			}
 			return &ColumnRef{pos: x.Pos(), Index: b.index, Name: agg.output.schema[b.index].Name, Type: b.typ}, nil
 		}

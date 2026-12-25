@@ -1299,6 +1299,11 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 				return ""
 			}
 			n, idx = p.Child, cr.Index
+		case *optimizer.Values:
+			if !crossed || idx >= len(p.Output()) || p.Output()[idx].Resjunk {
+				return ""
+			}
+			return relOutputNames([]optimizer.RelOutput{{Rel: p, Column: fmt.Sprintf("column%d", idx+1)}}, nm)[0]
 		default:
 			if !crossed {
 				return ""

@@ -15,11 +15,7 @@ import (
 // PostgreSQL does it before it plans the subquery, and so for plain columns too.
 func removeUnusedOutputs(n Node, names []string, rv *parser.RangeVar, stmt parser.Stmt, cat catalog.Catalog) Node {
 	s := rv.Subquery
-	// UPDATE, DELETE, MERGE and a locking clause read the row (preprocess_rowmarks).
-	if sel, ok := stmt.(*parser.SelectStmt); !ok || sel == nil || len(sel.Locking) > 0 {
-		return n
-	}
-	if s == nil || s.SetOp != nil || s.SetOpOperand != nil || s.Distinct && len(s.DistinctOn) == 0 || s.GroupingSets != nil {
+	if !losesOutputs(s, stmt) {
 		return n
 	}
 	keys := sortGroupKeys(s)
@@ -78,6 +74,73 @@ func removeUnusedOutputs(n Node, names []string, rv *parser.RangeVar, stmt parse
 		}
 	}
 	return n
+}
+
+// losesOutputs reports whether stmt can leave outputs of its subquery s away.
+func losesOutputs(s *parser.SelectStmt, stmt parser.Stmt) bool {
+	// UPDATE, DELETE, MERGE and a locking clause read the row (preprocess_rowmarks).
+	if sel, ok := stmt.(*parser.SelectStmt); !ok || sel == nil || len(sel.Locking) > 0 {
+		return false
+	}
+	return s != nil && s.SetOp == nil && s.SetOpOperand == nil && !(s.Distinct && len(s.DistinctOn) == 0) && s.GroupingSets == nil
+}
+
+// unreadAggregates is the part of removeUnusedOutputs that has to be done before
+// the subquery is planned: its aggregates that only outputs contain which stmt
+// does not read. It returns the outputs that are left.
+func unreadAggregates(rv *parser.RangeVar, stmt parser.Stmt, cat catalog.Catalog) []parser.ResTarget {
+	s := rv.Subquery
+	if !losesOutputs(s, stmt) {
+		return nil
+	}
+	var u *outputUses
+	kept := []parser.ResTarget{}
+	keys := sortGroupKeys(s)
+	for i, t := range s.Targets {
+		aggregates, stays := false, false
+		var call func(fc *parser.FuncCall) error
+		call = func(fc *parser.FuncCall) error {
+			stays = stays || fc.Over != nil || parserFuncVolatile(fc, cat)
+			if isAggregateFunc(fc) || isUserAggregateFunc(fc, cat) {
+				aggregates = true
+				inputs := append(slices.Clone(fc.Args), fc.Filter) // walkExpr leaves them out
+				for _, o := range slices.Concat(fc.OrderBy, fc.WithinGroup) {
+					inputs = append(inputs, o.Expr)
+				}
+				for _, e := range inputs {
+					stays = stays || hasParserSublink(e)
+					if err := walkExpr(e, call); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		if err := walkExpr(t.Expr, call); err != nil {
+			return nil
+		}
+		name, ok := targetOutputName(t)
+		if !ok {
+			return nil // the outputs have no numbers here
+		}
+		if i < len(rv.Columns) && rv.Columns[i] != "" {
+			name = rv.Columns[i]
+		}
+		if aggregates && !stays && !hasParserSublink(t.Expr) && !isSortGroupKey(keys, i, len(s.Targets), s.Targets) {
+			if u == nil {
+				u = &outputUses{rv: rv, words: map[string]bool{}, seen: map[uintptr]bool{}}
+				u.walk(reflect.ValueOf(stmt), 0)
+			}
+			if u.found && !u.all && !u.words[name] {
+				continue
+			}
+		}
+		kept = append(kept, t)
+	}
+	if len(kept) == len(s.Targets) {
+		return nil
+	}
+	return kept
 }
 
 // replacesOnly reports whether by is n with other outputs replaced than those
@@ -176,6 +239,7 @@ var (
 	starType            = reflect.TypeOf(parser.StarExpr{})
 	indirectionStarType = reflect.TypeOf(parser.IndirectionStar{})
 	columnRefType       = reflect.TypeOf(parser.ColumnRef{})
+	funcCallType        = reflect.TypeOf(parser.FuncCall{})
 	rangeVarType        = reflect.TypeOf(parser.RangeVar{})
 )
 
@@ -223,7 +287,12 @@ func (u *outputUses) walk(v reflect.Value, depth int) {
 			u.all = true
 			return
 		}
+		// count(*) cannot be column count of a row.
+		call := v.Type() == funcCallType && (v.FieldByName("Star").Bool() || v.FieldByName("Args").Len() != 1)
 		for i := 0; i < v.NumField(); i++ {
+			if call && v.Type().Field(i).Name == "Name" {
+				continue
+			}
 			u.walk(v.Field(i), depth+1)
 		}
 	case reflect.Slice, reflect.Array:

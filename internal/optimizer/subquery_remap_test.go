@@ -115,7 +115,8 @@ func TestSubqueryRemapControlMatrix(t *testing.T) {
 		{"explicit column list", "select * from (select sum(d_dom), sum(d_year) from date_dim) d(x, y)", []int{0, 1}},
 		// Selecting one column of the pair: the defect returned column a's
 		// value for b, so the inner plan — not outer resolution — is at fault.
-		{"single column of pair", "select d.b from (select sum(d_dom) a, sum(d_year) b from date_dim) d", []int{0, 1}},
+		// The column that nothing reads is NULL.
+		{"single column of pair", "select d.b from (select sum(d_dom) a, sum(d_year) b from date_dim) d", []int{-1, 0}},
 		// Distinct function names produce distinct child names, so the old
 		// first-match search happened to be right here.
 		{"distinct function names", "select * from (select sum(d_dom) a, avg(d_year) b from date_dim) d", []int{0, 1}},

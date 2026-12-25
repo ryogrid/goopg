@@ -162,13 +162,19 @@ func unusedColumns(x *SubqueryScan, used []OutputEntry) map[int]bool {
 	out := map[int]bool{}
 	for i, c := range x.schema {
 		e, ok := EntryOf(x.Child, i)
-		if ok && (e.Column.Column != "" || e.Agg != nil && e.Index >= len(e.Agg.GroupExprs)) && !key[e] && !slices.ContainsFunc(used, func(u OutputEntry) bool {
+		if ok && (e.Column.Column != "" || e.Agg != nil && e.Index >= len(e.Agg.GroupExprs) && !volatileAggregate(e)) && !key[e] && !slices.ContainsFunc(used, func(u OutputEntry) bool {
 			return u.Column.Column == "*" || u.Column.Column == c.Name
 		}) {
 			out[i] = true
 		}
 	}
 	return out
+}
+
+// volatileAggregate reports an aggregate that has to be computed.
+func volatileAggregate(e OutputEntry) bool {
+	i := e.Index - len(e.Agg.GroupExprs)
+	return i < len(e.Agg.Aggs) && slices.ContainsFunc(aggregateArgExprs(&e.Agg.Aggs[i]), func(a Expr) bool { return targetIsVolatile(a, nil) })
 }
 
 // root handles the plan n of a query level.
@@ -1102,7 +1108,9 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 		if !target {
 			out = w.ordered(need, nil, func(e OutputEntry) bool { return returns(x.Child, e) || e.Home == n })
 		}
-		w.walk(x.Child, w.inputsOf(out, n), extra, 0, target)
+		// The plan below a gating Result keeps the target of its relation
+		// (create_gating_plan).
+		w.walk(x.Child, w.inputsOf(out, n), extra, 0, target && x.OneTimeFilter == nil)
 	case *SetOp:
 		out = w.setOp(x, need, target)
 	case *RecursiveUnion:

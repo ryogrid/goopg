@@ -137,7 +137,7 @@ func TestSubqueryPushQualDeclines(t *testing.T) {
 // columns is checked before the rows are grouped.
 func TestSubqueryPushQualIntoWhere(t *testing.T) {
 	plan := planSQL(t, subqueryScanFixture(t),
-		"select u.a, t1.b from t1, (select a, a + 1 s, count(a) c from t1 group by a) u where t1.a = u.a and u.s > 0")
+		"select u.a, u.c, t1.b from t1, (select a, a + 1 s, count(a) c from t1 group by a) u where t1.a = u.a and u.s > 0")
 	if len(cipBodyLeafFilters(plan)) != 1 || findFilterOnAgg(plan) != nil {
 		t.Errorf("the condition is not on the scan below the aggregation")
 	}
