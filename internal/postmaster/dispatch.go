@@ -336,7 +336,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if connTx != nil {
 			connDBName = connTx.DBName
 		}
-		ectx.PlanCatalog = withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, resolveConnDBOid(s.cfg.Catalog, connDBName)), connTx)
+		ectx.PlanCatalog = withTransactionXmin(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, resolveConnDBOid(s.cfg.Catalog, connDBName)), connTx), ectx)
 	}
 	// Match advisorySessionIDFromContext's preference order: the per-connection
 	// AdvisorySessionIdentity (SessionRegistry) is the stable advisory owner, so
@@ -491,7 +491,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	planPrepared := func(stmt parser.Stmt, declared []catalog.Type) (optimizer.Node, error) {
 		stmtCtx, _, cancel := statementContext(ctx, sess)
 		defer cancel()
-		cat := withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx)
+		cat := withTransactionXmin(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), ectx)
 		return planForSchema(stmt, withParamTypes(cat, declared), sessionPlannerSettings(sess).WithContext(stmtCtx))
 	}
 	for i, stmt := range stmts {
@@ -900,7 +900,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				precached, ectx.PlanRels = cached, rels
 			} else {
 				// Cache miss: plan now so we can store it.
-				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), sessionPlannerSettings(sess).WithContext(ectx.Ctx))
+				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTransactionXmin(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), ectx), sessionPlannerSettings(sess).WithContext(ectx.Ctx))
 				if perr != nil {
 					stmtCancel()
 					return s.writePlanError(w, perr)
@@ -1909,6 +1909,15 @@ func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid 
 	return wrapped
 }
 
+// withTransactionXmin tells a plan catalog which indexes are too new for the
+// statement's transaction (indcheckxmin).
+func withTransactionXmin(cat catalog.Catalog, ctx *executor.Context) catalog.Catalog {
+	if spc, ok := cat.(*catalog.SearchPathCatalog); ok && ctx.TxnMgr != nil {
+		spc.TransactionXmin = func() storage.TransactionID { return ctx.TxnMgr.TransactionXmin(ctx.Tx) }
+	}
+	return cat
+}
+
 // withTempAccessHook makes a plan catalog record, in connTx's transaction
 // block, that the statement resolved a temporary relation (relation.c
 // relation_open sets XACT_FLAGS_ACCESSEDTEMPNAMESPACE), so PREPARE
@@ -1992,6 +2001,7 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	// while any detach is pending (partitionDetachPending), so this re-plans
 	// per statement against the live snapshot epoch. Design 0118-0059.
 	wrapped.SnapshotPartitionDetachEpoch = ctx.Snap.PartitionDetachEpoch
+	withTransactionXmin(wrapped, ctx)
 	// Carry the session's enable_seqscan toggle (matches sessionPlanCatalog) so
 	// the planner promotes an ordered covering index scan to an IndexOnlyScan
 	// when seqscan is disabled. Design 0118-0103 (horizons).

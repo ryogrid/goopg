@@ -10,6 +10,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/utils/errcodes"
@@ -184,6 +185,14 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	if stmt != nil && !cursor {
 		var perr error
 		planCat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
+		if spc, ok := planCat.(*catalog.SearchPathCatalog); ok && s.cfg.TxnMgr != nil {
+			spc.TransactionXmin = func() storage.TransactionID {
+				if own.open {
+					return s.cfg.TxnMgr.TransactionXmin(own.tx)
+				}
+				return s.cfg.TxnMgr.TransactionXmin(connTx.Tx())
+			}
+		}
 		node, perr = optimizer.PlanWithSettings(stmt, planCat, sessionPlannerSettings(sess).WithContext(stmtCtx))
 		if errors.Is(perr, optimizer.ErrFdwSessionRequired) {
 			node, foreignPlanCat = nil, planCat
@@ -482,7 +491,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	ectx.Params = datums
 
 	if cursor {
-		ectx.PlanCatalog = withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
+		ectx.PlanCatalog = withParamTypes(withTransactionXmin(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), ectx), declared)
 		res, err := s.extendedCursorStmt(stmtCtx, ectx, connTx, stmt, query)
 		if err != nil {
 			return nil, newExtendedQueryError(err)
@@ -545,7 +554,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			}
 			stmt = stmts[0]
 		}
-		cat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
+		cat := withParamTypes(withTransactionXmin(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), ectx), declared)
 		n, err := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(cat, ectx), sessionPlannerSettings(sess).WithContext(stmtCtx))
 		if err != nil {
 			return nil, err

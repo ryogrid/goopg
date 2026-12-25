@@ -45,6 +45,8 @@ const (
 // planCache is the server-level cross-session plan cache. M0098-0005.
 type planCache struct {
 	params paramTypeCache
+	// personal, if set, reports that a plan is not for all sessions now.
+	personal func() bool
 	shards [planCacheNumShards]planCacheShard
 	// doorkeeper is the admission filter (perf-optimize-take3/06 candidate H).
 	// Lock-free: one atomic Swap per Put.
@@ -134,6 +136,9 @@ func (pc *planCache) admit(key string) bool {
 // or a table may have been altered since it was made: an entry can be stored
 // after the Invalidate of a statement whose change it does not have yet.
 func (pc *planCache) Get(key string) (optimizer.Node, []optimizer.PlanRelation, bool) {
+	if pc.personal != nil && pc.personal() {
+		return nil, nil, false
+	}
 	s := &pc.shards[shardIndex(key)]
 	s.mu.RLock()
 	e, ok := s.entries[key]
@@ -151,7 +156,7 @@ func (pc *planCache) Put(key string, node optimizer.Node, epoch uint64) {
 	// the shard write lock is taken. Skipping a Put is always safe — the key
 	// maps deterministically to the same plan, so a skipped store loses at
 	// most one cache hit, never correctness.
-	if !pc.admit(key) {
+	if pc.personal != nil && pc.personal() || !pc.admit(key) {
 		return
 	}
 	e := cachedPlan{node, optimizer.PlanRelations(node), epoch}
