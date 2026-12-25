@@ -12574,10 +12574,11 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return planInExpr(x, win.input)
 		}
 		out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray}
+		spliceCastArray(x, out)
 		if err := coerceListLiterals(win.input.cat, out); err != nil {
 			return nil, err
 		}
-		return coerceInList(spliceCastArray(x, out)), nil
+		return coerceInList(out), nil
 	case *parser.IsNullExpr:
 		operand, err := resolveExprAfterWindow(x.Operand, win)
 		if err != nil {
@@ -12729,10 +12730,11 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 	if err := checkArrayList(agg.cat, x, op, out.List); err != nil {
 		return nil, err
 	}
+	spliceCastArray(x, out)
 	if err := coerceListLiterals(agg.cat, out); err != nil {
 		return nil, err
 	}
-	return coerceInList(spliceCastArray(x, out)), nil
+	return coerceInList(out), nil
 }
 
 // resolveInSubqueryAfterAggregate is planInExpr's subquery form over the
@@ -20566,11 +20568,12 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 			if err := checkArrayList(ctx.cat, x, op, out.List); err != nil {
 				return nil, err
 			}
+			spliceCastArray(x, out)
 			if err := coerceListLiterals(ctx.cat, out); err != nil {
 				return nil, err
 			}
 		}
-		return coerceInList(spliceCastArray(x, out)), nil
+		return coerceInList(out), nil
 	}
 	return out, nil
 }

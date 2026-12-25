@@ -113,28 +113,27 @@ func (x *CastExpr) IsArrayLength() bool {
 
 // spliceCastArray puts the elements of `op ANY (ARRAY[...]::type[])` into the list, as
 // the parser does without a cast: each of them can be the key of an index.
-func spliceCastArray(x *parser.InExpr, in *InExpr) *InExpr {
+func spliceCastArray(x *parser.InExpr, in *InExpr) {
 	if !x.Quantified || x.SplicedArray || len(x.List) != 1 || len(in.List) != 1 {
-		return in
+		return
 	}
 	cast, ok := x.List[0].(*parser.CastExpr)
 	if !ok {
-		return in
+		return
 	}
 	if _, ok = cast.Operand.(*parser.ArrayConstructorExpr); !ok {
-		return in
+		return
 	}
 	array, ok := in.List[0].(*FuncCall)
 	if !ok || array.Name != "array_construct" || len(array.Args) == 0 {
-		return in // the array of a domain
+		return // the array of a domain
 	}
 	for _, e := range array.Args {
 		if t := exprType(e); t.IsArray || strings.HasSuffix(t.Name, "[]") {
-			return in
+			return
 		}
 	}
 	in.List, in.SplicedArray = array.Args, true
-	return in
 }
 
 // certainType is the type of e, or 0 if it is a guess.
