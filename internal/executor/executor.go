@@ -1261,8 +1261,8 @@ type stmtCTEScopeOp struct {
 	stable map[string][]Row
 	subs   map[optimizer.Expr]*subPlanHandle
 	trig   stmtAfterTriggers
-	// release ends the use of the statement's tables.
-	release func()
+	// held are the statement's tables.
+	held HeldTables
 }
 
 // scopeStatementCTEs wraps op, the root of one statement's operator tree.
@@ -1304,8 +1304,8 @@ func (o *stmtCTEScopeOp) enter() func() {
 func (o *stmtCTEScopeOp) Open(ctx *Context) error {
 	o.ctx, o.rows, o.stable = ctx, nil, nil
 	o.trig = stmtAfterTriggers{}
-	if o.release == nil {
-		o.release = ctx.HoldTables()
+	if o.held.session == nil {
+		o.held = ctx.HoldTables()
 	}
 	defer o.enter()()
 	err := o.Operator.Open(ctx)
@@ -1322,9 +1322,7 @@ func (o *stmtCTEScopeOp) Next() (TupleSlot, error) {
 }
 
 func (o *stmtCTEScopeOp) Close() error {
-	if o.release != nil {
-		defer func() { o.release(); o.release = nil }()
-	}
+	defer o.held.Release()
 	defer o.enter()()
 	defer o.ctx.CloseSubPlans()
 	return o.trig.finish(o.ctx, o.Operator.Close())

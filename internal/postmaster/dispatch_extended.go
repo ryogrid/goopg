@@ -590,7 +590,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	if err != nil {
 		return nil, newPlannerExtendedQueryError(err)
 	}
-	defer ectx.HoldTables()()
+	held := ectx.HoldTables()
+	defer held.Release()
 	op, err := executor.Build(node)
 	if err != nil {
 		return nil, newExtendedQueryError(err)

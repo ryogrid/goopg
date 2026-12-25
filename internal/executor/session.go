@@ -103,8 +103,9 @@ type BasicSession struct {
 	deferredExclChecks  []DeferredExclusionCheck   // INITIALLY DEFERRED EXCLUDE checks (0119-0004)
 	constraintsAllMode  int8                       // SET CONSTRAINTS ALL: 0 unset, 1 DEFERRED, 2 IMMEDIATE (0119-0004)
 	constraintDeferral  map[string]bool            // SET CONSTRAINTS <name>: per-constraint override (0119-0004)
-	activeMu            sync.Mutex                 // guards activeQueryTables
-	activeQueryTables   map[uint32]int             // running statements that use a table, by its OID
+	activeMu            sync.Mutex                 // guards the next two
+	activeUses          [][]TableUse               // the tables of each running statement
+	activeQueryTables   map[uint32]int             // tables that get rows, with the number of statements
 	statsSnapshot       *funcStatSnapshot          // per-txn cumulative-stats snapshot (M0118-0009 stats_fetch_consistency)
 	autocommitUndoScope bool                       // see NewAutocommitUndoSession / TracksDDLUndo (root-0024 residual, M0110-0001)
 	comboCIDs           transam.ComboCIDStore      // combo command ids of the transaction
@@ -304,7 +305,7 @@ func (s *BasicSession) EndExplicitTransaction() {
 	// AfterTriggerEndXact resets the deferral state at every txn boundary). 0119-0004.
 	s.constraintsAllMode = 0
 	s.constraintDeferral = nil
-	s.activeQueryTables = nil
+	s.activeQueryTables, s.activeUses = nil, nil
 	// Discard the per-transaction cumulative-stats snapshot — PG's AtEOXact_PgStat
 	// drops the stats snapshot at every transaction boundary so the next
 	// transaction reads live values again. M0118-0009 (stats_fetch_consistency).
@@ -859,8 +860,8 @@ func (s *BasicSession) RunSavepointUndosToDepth(depth int) bool {
 	return len(run) > 0
 }
 
-// MarkTableActive counts a running statement that uses the table (rd_refcnt), for
-// checkTableNotInUse. A parallel worker can run a statement of a function, too.
+// MarkTableActive counts a statement that writes to the table, for checkTableNotInUse;
+// HoldTables does it for the tables of a plan. A parallel worker can run a statement of a function, too.
 func (s *BasicSession) MarkTableActive(oid uint32) {
 	s.activeMu.Lock()
 	defer s.activeMu.Unlock()
@@ -893,11 +894,13 @@ func (s *BasicSession) triggerPendingOn(oid uint32) bool {
 	}) || slices.ContainsFunc(s.deferredTrigEvents, func(e DeferredTriggerEvent) bool { return e.TableOID == oid })
 }
 
-// IsTableActive reports whether a running statement of this session uses the table.
-func (s *BasicSession) IsTableActive(oid uint32) bool {
+// uses reports whether a running statement of this session uses the table as u says.
+func (s *BasicSession) uses(u TableUse) bool {
 	s.activeMu.Lock()
 	defer s.activeMu.Unlock()
-	return s.activeQueryTables[oid] > 0
+	return s.activeQueryTables[u.OID] > 0 || slices.ContainsFunc(s.activeUses, func(uses []TableUse) bool {
+		return slices.ContainsFunc(uses, func(x TableUse) bool { return x.OID == u.OID && (x.Write || !u.Write) })
+	})
 }
 
 // MarkAccessedTempNamespace records that the transaction operated on a

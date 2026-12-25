@@ -54,7 +54,7 @@ type cursorEntry struct {
 	madeOf [][]executor.CursorRow
 	tables *executor.CursorTables
 	// uses has the OIDs of the tables that the plan opens.
-	uses []uint32
+	uses []executor.TableUse
 	// portal is the cursor's open plan while it still has rows to give
 	// (nil once exhausted, closed, or for a cursor materialised eagerly).
 	// FETCH pulls from it on demand (fillCursor). M0149-0031b.

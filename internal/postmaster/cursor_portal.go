@@ -333,7 +333,7 @@ func (c *connTxState) cursorUses(oid uint32) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, cur := range c.Cursors {
-		if !cur.held && slices.Contains(cur.uses, oid) {
+		if !cur.held && slices.ContainsFunc(cur.uses, func(u executor.TableUse) bool { return u.OID == oid }) {
 			return true
 		}
 	}

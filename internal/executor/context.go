@@ -552,7 +552,7 @@ type Context struct {
 	LockEpoch uint64
 	// lockedTables are the tables that the statement LockPlan was last called for
 	// opens; the statement's root takes them when it starts.
-	lockedTables []uint32
+	lockedTables []TableUse
 	// CursorUses says whether an open cursor of the session reads the table.
 	CursorUses func(oid uint32) bool
 	// PlanRels are the relations of the cached plan about to run.

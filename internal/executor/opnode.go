@@ -477,8 +477,8 @@ type OpIterator struct {
 	ctx     *Context
 	// trig is the statement's AFTER trigger query level (M0146-0076).
 	trig stmtAfterTriggers
-	// release ends the use of the statement's tables.
-	release func()
+	// held are the statement's tables.
+	held HeldTables
 	// readSets is the plan's index-scan read sets, computed on the first
 	// Open (M0122-0012 C34); prevReadSets is the Context's value it
 	// replaced, restored at Close so a nested statement leaves its caller's
@@ -506,8 +506,8 @@ func (it *OpIterator) Open(ctx *Context) error {
 	}
 	it.prevReadSets, ctx.indexReadSets = ctx.indexReadSets, it.readSets
 	it.trig = stmtAfterTriggers{}
-	if it.release == nil {
-		it.release = ctx.HoldTables()
+	if it.held.session == nil {
+		it.held = ctx.HoldTables()
 	}
 	saved := it.trig.swapIn(ctx)
 	err := opOpen(it.tree, it.rootIdx, ctx)
@@ -535,9 +535,7 @@ func (it *OpIterator) Next() (TupleSlot, error) {
 
 // Close implements Operator.
 func (it *OpIterator) Close() error {
-	if it.release != nil {
-		defer func() { it.release(); it.release = nil }()
-	}
+	defer it.held.Release()
 	if it.ctx != nil {
 		it.ctx.indexReadSets = it.prevReadSets
 	}
