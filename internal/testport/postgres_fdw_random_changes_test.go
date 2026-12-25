@@ -125,9 +125,8 @@ func (n changeNodes) run(s randomChanges) []changeAnswer {
 	for _, sql := range slices.Concat(s.coordinator, s.steps) {
 		ask(sql, "")
 	}
-	if len(s.coordinator) > 0 {
-		ask("select tableoid::regclass, * from w.t", "")
-		ask("select * from w.log", "")
+	for _, sql := range s.tables {
+		ask(sql, "")
 	}
 	for _, p := range s.parts {
 		ask("select * from w."+p, "")
@@ -154,7 +153,9 @@ func (n changeNodes) run(s randomChanges) []changeAnswer {
 			if cur.sql = asked[i]; cur.code == "00000" {
 				cur.message = ""
 			}
-			slices.Sort(cur.lines)
+			if !strings.HasSuffix(asked[i], orderedRows) {
+				slices.Sort(cur.lines)
+			}
 			answers[i], cur = cur, changeAnswer{}
 			at++
 		} else if m := changeFailed.FindStringSubmatch(line); m != nil {
@@ -184,6 +185,9 @@ func changeDifference(want, got []changeAnswer) (class, detail string) {
 		case w.code != g.code:
 			class = w.code + " as " + g.code + " " + randomDigits.ReplaceAllString(g.message, "N")
 		case !slices.Equal(w.lines, g.lines):
+			if strings.Contains(w.sql, anyOfEqual) && slices.Equal(withoutForm(w), withoutForm(g)) {
+				continue
+			}
 			class = "rows of " + changeVerb.FindString(w.sql)
 		default:
 			continue
@@ -191,6 +195,27 @@ func changeDifference(want, got []changeAnswer) (class, detail string) {
 		return class, fmt.Sprintf("%s\ngoopg: %s\nPostgreSQL: %s", w.sql, g, w)
 	}
 	return "", ""
+}
+
+// Marks at the end of a statement: its rows have an order, and it shows one of several
+// values that are equal, such as 1 and 1.0 or char(n) with and without padding.
+const orderedRows, anyOfEqual = "/*ordered*/", "/*any of equal*/"
+
+var changeScale = regexp.MustCompile(`(\.\d*?)0+\b`)
+
+func withoutForm(a changeAnswer) []string {
+	lines := make([]string, len(a.lines))
+	for i, l := range a.lines {
+		fields := strings.Split(changeScale.ReplaceAllString(l, "$1"), "|")
+		for j, f := range fields {
+			fields[j] = strings.TrimRight(f, ". ")
+		}
+		lines[i] = strings.Join(fields, "|")
+	}
+	if !strings.HasSuffix(a.sql, orderedRows) {
+		slices.Sort(lines)
+	}
+	return lines
 }
 
 // text is the script without what every script has and this one does not need.
@@ -216,7 +241,7 @@ func (s changeScript) smallest(same func(changeScript) bool, limit time.Duration
 					return s
 				}
 				end := min(at+size, len(s.steps))
-				try := changeScript{s.setup, append(slices.Clone(s.steps[:at]), s.steps[end:]...)}
+				try := changeScript{s.setup, append(slices.Clone(s.steps[:at]), s.steps[end:]...), s.maker}
 				if same(try) {
 					s, again = try, true
 				} else {
@@ -239,7 +264,7 @@ func (s changeScript) smallest(same func(changeScript) bool, limit time.Duration
 					if slices.Equal(zero, made) {
 						continue
 					}
-					try := changeScript{s.setup, slices.Clone(s.steps)}
+					try := changeScript{s.setup, slices.Clone(s.steps), s.maker}
 					if part < 0 {
 						try.setup = zero
 					} else {
@@ -319,19 +344,26 @@ func TestPort_PostgresFdwChangeCases(t *testing.T) {
 // of all servers with those of PostgreSQL 18.3 in the same places.
 // GOOPG_RANDOM_CHANGES=<first seed>:<number> runs other ones.
 func TestPort_PostgresFdwRandomChanges(t *testing.T) {
+	compareRandomScripts(t, "GOOPG_RANDOM_CHANGES", 30, newChangeMaker)
+}
+
+// compareRandomScripts runs the scripts of maker for count seeds, or for those that the
+// variable env tells.
+func compareRandomScripts(t *testing.T, env string, count int, maker func(*choices) scriptMaker) {
 	if testing.Short() {
 		t.Skip("skipping server test in short mode")
 	}
-	first, count := 1, 30
-	if v := os.Getenv("GOOPG_RANDOM_CHANGES"); v != "" {
+	first := 1
+	if v := os.Getenv(env); v != "" {
 		if _, err := fmt.Sscanf(v, "%d:%d", &first, &count); err != nil {
-			t.Fatalf("GOOPG_RANDOM_CHANGES: %v", err)
+			t.Fatalf("%s: %v", env, err)
 		}
 	}
 	ref, kinds := startChangeNodes(t)
 	// run gives nil if a defect of PostgreSQL 18.3 shows: some asynchronous plans
 	// end a server with assertions, "wholerow is NULL", and after DETACH the leaves
 	// below a partitioned default partition keep their old constraint.
+	var failure changeAnswer
 	run := func(s randomChanges, nodes ...changeNodes) [][]changeAnswer {
 		out := make([][]changeAnswer, len(nodes))
 		var wg sync.WaitGroup
@@ -345,26 +377,27 @@ func TestPort_PostgresFdwRandomChanges(t *testing.T) {
 				time.Sleep(100 * time.Millisecond)
 			}
 		}
-		if slices.ContainsFunc(out[len(out)-1], func(a changeAnswer) bool {
+		if i := slices.IndexFunc(out[len(out)-1], func(a changeAnswer) bool {
 			// ExecInitModifyTable of 18.3 takes the SQL of another partition if the
 			// executor has pruned one before it: relation "w.t2" does not exist.
 			return a.code == "gone" || a.code == "XX000" || strings.HasPrefix(a.message, "moving row to another partition") ||
 				a.code == "42P01" && strings.HasPrefix(a.message, `relation "w.`)
-		}) {
+		}); i >= 0 {
+			failure = out[len(out)-1][i]
 			return nil
 		}
 		return out
 	}
 	seen, failed, asked := map[string]int{}, 0, 0
 	for seed := first; seed < first+count; seed++ {
-		script := newChangeScript(int64(seed))
+		script := newChangeScript(int64(seed), maker)
 		sql := script.render()
 		answers := run(sql, append(kinds, ref)...)
 		if answers == nil {
-			t.Logf("seed %d: PostgreSQL fails", seed)
+			t.Logf("seed %d: PostgreSQL fails: %s\n%s", seed, failure.sql, failure)
 			continue
 		}
-		before := len(answers[2]) - 2 - len(sql.parts) - len(sql.steps) - len(slices.Concat(sql.remote[:]...))
+		before := len(answers[2]) - len(sql.tables) - len(sql.parts) - len(sql.steps) - len(slices.Concat(sql.remote[:]...))
 		for i, a := range answers[2] {
 			if i < before && a.code != "00000" {
 				t.Fatalf("seed %d: PostgreSQL: %s\n%s", seed, a.sql, a)
