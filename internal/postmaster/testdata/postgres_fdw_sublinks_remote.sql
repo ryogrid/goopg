@@ -1,0 +1,10 @@
+CREATE SCHEMA r;
+CREATE TABLE r.p1 (part int PRIMARY KEY, name text);
+CREATE TABLE r.p2 (part int PRIMARY KEY, name text);
+CREATE TABLE r.ps1 (part int, supp int, qty int, PRIMARY KEY (part, supp));
+CREATE TABLE r.ps2 (qty int, part int, supp int, PRIMARY KEY (part, supp));
+INSERT INTO r.p1 SELECT g, CASE WHEN g % 40 = 0 THEN 'forest ' ELSE 'steel ' END || g FROM generate_series(1, 999) g;
+INSERT INTO r.p2 SELECT g, CASE WHEN g % 40 = 0 THEN 'forest ' ELSE 'steel ' END || g FROM generate_series(1000, 1999) g;
+INSERT INTO r.ps1 SELECT g, s, nullif((g * s) % 50, 7) FROM generate_series(1, 999) g, generate_series(1, 4) s;
+INSERT INTO r.ps2 SELECT nullif((g * s) % 50, 7), g, s FROM generate_series(1000, 1999) g, generate_series(1, 4) s;
+ANALYZE;

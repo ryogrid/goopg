@@ -208,7 +208,7 @@ func (l *restrictInfoList) nestloopResidualClauses(clauses []*restrictInfo, inne
 		if ri == nil {
 			continue
 		}
-		if joinClauseIsMovableInto(ri, innerRelids, innerAndOuter) && enforced[ri] {
+		if joinClauseIsMovableInto(ri, innerRelids, innerAndOuter) && (enforced[ri] || ri.origin != nil && enforced[ri.origin]) {
 			continue
 		}
 		residual = append(residual, ri)

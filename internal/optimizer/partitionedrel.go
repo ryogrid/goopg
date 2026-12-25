@@ -669,6 +669,9 @@ func (s *searchCtx) forMembers(tables map[int]placeTable, clauses []*restrictInf
 		if ri != nil {
 			cp := *ri
 			cp.normSelecValid, cp.scanSelValid = false, false
+			if cp.origin == nil {
+				cp.origin = ri
+			}
 			copies[i] = &cp
 		}
 	}

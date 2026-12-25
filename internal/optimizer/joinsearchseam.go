@@ -1299,6 +1299,15 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	for i, need := range lateral {
 		relInfos[i].lateral = need
 	}
+	for i := range leaves {
+		if f, ok := leaves[i].(*Filter); ok {
+			if _, isAppend := f.Child.(*SetOp); isAppend {
+				cp := *f
+				cp.Predicate = lowerMemberSublinks(f.Predicate, planStateOf(cat))
+				leaves[i] = &cp
+			}
+		}
+	}
 
 	// R21 slice 1 (plan-parity-fix-take2, K24): the search's own RelOptInfo
 	// now comes back instead of being discarded. Slice 1 CARRIES it only —

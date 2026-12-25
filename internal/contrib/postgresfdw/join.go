@@ -134,11 +134,7 @@ func foreignJoinOK(c *optimizer.FdwRelContext) *relPrivate {
 			// A row that has several partners must not come more than once.
 			return nil
 		default:
-			p.localConds = append(p.localConds, e)
-			if unit := c.Env.Settings.CPUOperatorCost; unit > 0 {
-				_, cost := c.QualCost([]optimizer.Expr{e})
-				p.localOps += cost / unit
-			}
+			p.addLocalCond(c, e)
 		}
 	}
 
@@ -297,7 +293,7 @@ func (p *relPrivate) joinCosts(c *optimizer.FdwRelContext, ps *optimizer.Planner
 		}
 		return cost
 	}
-	p.relStartup = outer.relStartup + inner.relStartup
+	p.relStartup = outer.relStartup + inner.relStartup + p.localStart
 	run := outer.relTotal - outer.relStartup + inner.relTotal - inner.relStartup
 	run += nrows * perTuple(p.rel.JoinClauses)
 	joinSel := c.Join.OnSel
