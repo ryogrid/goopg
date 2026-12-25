@@ -839,9 +839,12 @@ type WindowDef struct {
 	// clause entry, both of which go through mergeWindowDef's SQL:2008
 	// override rules even when they add no clauses of their own.
 	IsBareRef bool
+	// Resolved says that the definition named by RefName has been copied in. A
+	// statement can be analyzed more than once.
+	Resolved bool `dump:"omitempty"`
 }
 
-// Pos returns the position of the leading `OVER` keyword.
+// Pos returns the position of the specification or, for a bare name, of the name.
 func (w *WindowDef) Pos() int { return w.pos }
 
 // ArraySubscriptExpr is `expr[index]` — array element access — or, when

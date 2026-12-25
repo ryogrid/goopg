@@ -1,0 +1,348 @@
+-- A condition with a scalar or array sublink that reads nothing outside goes into a
+-- grouped subquery, a view or a CTE, and is planned where it stood: names, rights.
+create table l15 (sk int, price numeric, pk int);
+CREATE TABLE
+insert into l15 select g%100, g%977, g%2000 from generate_series(1,30000) g;
+INSERT 0 30000
+create table s15 (sk int primary key, name text);
+CREATE TABLE
+insert into s15 select g, 's'||g from generate_series(0,99) g;
+INSERT 0 100
+vacuum analyze l15; vacuum analyze s15;
+VACUUM
+VACUUM
+create temp table s16(sk int, tot int); insert into s16 values (3,1),(5,2),(5,3);
+CREATE TABLE
+INSERT 0 3
+create view v16 as select sk, count(*) as c, max(price) as m from l15 group by sk;
+CREATE VIEW
+select * from v16 where c = (select max(c) from v16) and sk < 5 order by 1;
+ sk |  c  |  m  
+----+-----+-----
+  0 | 300 | 976
+  1 | 300 | 976
+  2 | 300 | 971
+  3 | 300 | 972
+  4 | 300 | 973
+(5 rows)
+
+select * from v16 where sk = (select sk from s15 where s15.sk = 7);
+ sk |  c  |  m  
+----+-----+-----
+  7 | 300 | 976
+(1 row)
+
+select * from v16 where sk = (select max(sk) from s16);
+ sk |  c  |  m  
+----+-----+-----
+  5 | 300 | 974
+(1 row)
+
+select s15.sk, (select c from v16 where sk = (select max(tot) from s16 where s16.sk = s15.sk)) from s15 where s15.sk < 6 order by 1;
+ sk |  c  
+----+-----
+  0 |    
+  1 |    
+  2 |    
+  3 | 300
+  4 |    
+  5 | 300
+(6 rows)
+
+select s15.sk, (select c from v16 where v16.sk = (select s15.sk)) from s15 where s15.sk < 4 order by 1;
+ sk |  c  
+----+-----
+  0 | 300
+  1 | 300
+  2 | 300
+  3 | 300
+(4 rows)
+
+with a as (select 4 as k) select * from v16 where sk = (select k from a);
+ sk |  c  |  m  
+----+-----+-----
+  4 | 300 | 973
+(1 row)
+
+with a as (select 4 as k) select * from (select sk, count(*) from l15 group by sk) x where sk = (select k from a);
+ sk | count 
+----+-------
+  4 |   300
+(1 row)
+
+with a as (select 4 as k), b as (select sk, count(*) as c from l15 group by sk) select * from b where sk = (select k from a) and c > (select count(*) from a);
+ sk |  c  
+----+-----
+  4 | 300
+(1 row)
+
+with a as (select 4 as k) select * from (with a as (select 5 as k) select l15.sk, count(*) from l15, a where l15.sk <= a.k group by l15.sk) x where sk = (select k from a);
+ sk | count 
+----+-------
+  4 |   300
+(1 row)
+
+select * from v16 where sk = (select sk from s16);
+ERROR:  more than one row returned by a subquery used as an expression
+select * from v16 where sk = (select sk from s16 where false);
+ sk | c | m 
+----+---+---
+(0 rows)
+
+select * from v16 where sk = (select 1/0);
+ERROR:  division by zero
+select * from v16 where sk = (select sk from nope);
+ERROR:  relation "nope" does not exist
+LINE 1: select * from v16 where sk = (select sk from nope);
+                                                     ^
+select * from v16 where (sk, c) = (select 3, 300) order by 1;
+ sk |  c  |  m  
+----+-----+-----
+  3 | 300 | 972
+(1 row)
+
+select * from v16 where sk = any(array(select tot from s16)) order by 1;
+ sk |  c  |  m  
+----+-----+-----
+  1 | 300 | 976
+  2 | 300 | 971
+  3 | 300 | 972
+(3 rows)
+
+select * from v16 where sk + (select 1) = 4 or c < (select 0) order by 1;
+ sk |  c  |  m  
+----+-----+-----
+  3 | 300 | 972
+(1 row)
+
+select * from v16 where c > (select avg(c) from v16) and m > (select min(sk) from s16) order by 1 limit 3;
+ sk | c | m 
+----+---+---
+(0 rows)
+
+select * from (select distinct on (sk) sk, price from l15 order by sk, price) x where sk = (select max(sk) from s16);
+ sk | price 
+----+-------
+  5 |     3
+(1 row)
+
+select * from (select sk, pk, row_number() over (partition by sk order by pk) r from l15) x where sk = (select max(sk) from s16) and r = (select 2) order by 1,2;
+ sk | pk | r 
+----+----+---
+  5 |  5 | 2
+(1 row)
+
+select * from (select sk from s15 intersect select sk from s16) x where sk > (select min(sk) from s16);
+ sk 
+----
+  5
+(1 row)
+
+select * from (select sk from s15 except select sk from s16) x where sk < (select min(sk) from s16) order by 1;
+ sk 
+----
+  0
+  1
+  2
+(3 rows)
+
+select * from s15 left join v16 on v16.sk = s15.sk and v16.c > (select 1000) where s15.sk < 3 order by 1;
+ sk | name | sk | c | m 
+----+------+----+---+---
+  0 | s0   |    |   |  
+  1 | s1   |    |   |  
+  2 | s2   |    |   |  
+(3 rows)
+
+select * from s15 join v16 using (sk) where sk = (select max(sk) from s16);
+ sk | name |  c  |  m  
+----+------+-----+-----
+  5 | s5   | 300 | 974
+(1 row)
+
+select * from s15 left join v16 using (sk) where sk = (select max(sk) from s16);
+ sk | name |  c  |  m  
+----+------+-----+-----
+  5 | s5   | 300 | 974
+(1 row)
+
+prepare p16(int) as select * from v16 where sk = (select $1 + max(tot) from s16) and c > (select $1 - 1);
+PREPARE
+execute p16(3); execute p16(4); set plan_cache_mode = force_generic_plan; execute p16(3); execute p16(4); reset plan_cache_mode;
+ sk |  c  |  m  
+----+-----+-----
+  6 | 300 | 975
+(1 row)
+
+ sk |  c  |  m  
+----+-----+-----
+  7 | 300 | 976
+(1 row)
+
+SET
+ sk |  c  |  m  
+----+-----+-----
+  6 | 300 | 975
+(1 row)
+
+ sk |  c  |  m  
+----+-----+-----
+  7 | 300 | 976
+(1 row)
+
+RESET
+create function f16(a int) returns bigint language sql stable as 'select c from v16 where sk = (select max(sk) from s15 where sk < a)';
+CREATE FUNCTION
+select f16(5), f16(9), f16(0);
+ f16 | f16 | f16 
+-----+-----+-----
+ 300 | 300 |    
+(1 row)
+
+do $$ declare a int := 3; r record; begin for r in select * from v16 where sk in (a, (select max(sk) from s15 where sk < a)) order by 1 loop raise notice '%', r; end loop; end $$;
+NOTICE:  (2,300,971)
+NOTICE:  (3,300,972)
+DO
+select count(*) from (select sk from l15 union all select sk from s15) x where sk = (select max(sk) from s15);
+ count 
+-------
+   301
+(1 row)
+
+select * from (select sk, count(*) c from (select sk, pk, count(*) from l15 group by sk, pk) y group by sk) x where sk = (select max(sk) from s16);
+ sk | c  
+----+----
+  5 | 20
+(1 row)
+
+update s16 set tot = (select c from v16 where sk = (select max(tot) from s16)) where sk = 3; select * from s16 order by 1,2;
+UPDATE 1
+ sk | tot 
+----+-----
+  3 | 300
+  5 |   2
+  5 |   3
+(3 rows)
+
+delete from s16 using v16 where v16.sk = s16.sk and v16.sk = (select max(sk) from s16); select * from s16;
+DELETE 2
+ sk | tot 
+----+-----
+  3 | 300
+(1 row)
+
+create role r16; create table secret16(a int); insert into secret16 values (4); grant select on v16 to r16; set role r16;
+CREATE ROLE
+CREATE TABLE
+INSERT 0 1
+GRANT
+SET
+select * from v16 where sk = (select a from secret16); reset role; drop table secret16; revoke all on v16 from r16; drop role r16;
+ERROR:  permission denied for table secret16
+RESET
+DROP TABLE
+REVOKE
+DROP ROLE
+-- The conditions of the grouped side get the parameter, also by an equal column.
+explain (costs off) select * from v16 where sk = (select sk from s15 where s15.sk = 7);
+                QUERY PLAN                
+------------------------------------------
+ GroupAggregate
+   InitPlan 1
+     ->  Seq Scan on s15
+           Filter: (sk = 7)
+   ->  Seq Scan on l15
+         Filter: (sk = (InitPlan 1).col1)
+(6 rows)
+
+explain (costs off) select * from v16 where c = (select 5);
+                QUERY PLAN                
+------------------------------------------
+ HashAggregate
+   Group Key: l15.sk
+   Filter: (count(*) = (InitPlan 1).col1)
+   InitPlan 1
+     ->  Result
+   ->  Seq Scan on l15
+(6 rows)
+
+explain (costs off) select * from v16, s15 where s15.sk = v16.sk and s15.sk = (select 5);
+                   QUERY PLAN                   
+------------------------------------------------
+ Nested Loop
+   InitPlan 1
+     ->  Result
+   ->  GroupAggregate
+         ->  Seq Scan on l15
+               Filter: (sk = (InitPlan 1).col1)
+   ->  Seq Scan on s15
+         Filter: (sk = (InitPlan 1).col1)
+(8 rows)
+
+explain (costs off) select * from v16 where sk = any (array(select 3));
+                   QUERY PLAN                   
+------------------------------------------------
+ HashAggregate
+   Group Key: l15.sk
+   InitPlan 1
+     ->  Result
+   ->  Seq Scan on l15
+         Filter: (sk = ANY ((InitPlan 1).col1))
+(6 rows)
+
+explain (costs off) select * from (select distinct sk, pk from l15) x where pk = (select 3);
+                   QUERY PLAN                   
+------------------------------------------------
+ Unique
+   InitPlan 1
+     ->  Result
+   ->  Sort
+         Sort Key: l15.sk
+         ->  Seq Scan on l15
+               Filter: (pk = (InitPlan 1).col1)
+(7 rows)
+
+explain (costs off) select * from (select sk from l15 limit 10) x where sk = (select 3);
+              QUERY PLAN              
+--------------------------------------
+ Subquery Scan on x
+   Filter: (x.sk = (InitPlan 1).col1)
+   InitPlan 1
+     ->  Result
+   ->  Limit
+         ->  Seq Scan on l15
+(6 rows)
+
+-- The names in the sublink stay those of its own FROM list.
+create table n16 (a int, b int); insert into n16 select g % 7, g from generate_series(1, 50) g;
+CREATE TABLE
+INSERT 0 50
+create view nv16 as select a, sum(b) as total from n16 group by a;
+CREATE VIEW
+select * from nv16 where total = (select max(total) from nv16);
+ a | total 
+---+-------
+ 1 |   204
+(1 row)
+
+select * from nv16 where total = (select total from nv16 order by a limit 1);
+ a | total 
+---+-------
+ 0 |   196
+(1 row)
+
+select n16.b, total from n16, nv16 where nv16.a = n16.b and total = (select min(total) from nv16);
+ b | total 
+---+-------
+ 2 |   161
+(1 row)
+
+select * from nv16 where (select max(a) from nv16) = a;
+ a | total 
+---+-------
+ 6 |   189
+(1 row)
+
+drop view nv16; drop table n16;
+DROP VIEW
+DROP TABLE

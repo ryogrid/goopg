@@ -16,6 +16,8 @@ import (
 // lead that is NULL for some rows, a lead that errors, and a later conjunct
 // that would error on exactly the rows the lead rejects. Tail poison is armed.
 func TestScanQualLeadMatchesWholeQual(t *testing.T) {
+	pageQualDisabled = true // it would take the rows before the lead
+	defer func() { pageQualDisabled = false }()
 	ctx := scanQualLeadFixture(t)
 	for _, q := range []string{
 		"SELECT i4, n, last FROM ql WHERE i2 >= 5 AND i2 <= 60 AND (n > 100000000000000000000000000000000 OR f8 < 100 OR last % 3 = 0)",
@@ -62,6 +64,8 @@ func TestScanQualLeadMatchesWholeQual(t *testing.T) {
 // for the rest of the scan, and a selective one stays on. Either way the rows
 // are the whole qual's.
 func TestScanQualLeadProbeSwitchesOff(t *testing.T) {
+	pageQualDisabled = true // it would take the rows before the lead
+	defer func() { pageQualDisabled = false }()
 	ctx := scanQualLeadFixture(t)
 	for _, c := range []struct {
 		q      string

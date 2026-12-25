@@ -24,8 +24,8 @@ func TestProcArrayWriters(t *testing.T) {
 		if !slices.Equal(got, want) || len(all) != len(want) {
 			t.Fatalf("%s: writers %v, in the slots %v, want %v", what, got, all, want)
 		}
-		for i, w := range m.procArray.writing {
-			if n := w.Load(); len(want) == 0 && n != 0 {
+		for i := range m.procArray.writing {
+			if n := m.procArray.writing[i].Load(); len(want) == 0 && n != 0 {
 				t.Fatalf("%s: bits %x of word %d are left", what, n, i)
 			}
 		}

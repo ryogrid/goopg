@@ -58,7 +58,7 @@ func TestCompatWindowRowNumberPartitionOrder(t *testing.T) {
 // end to end: a trailing `WINDOW w AS (...)` clause plus a bare
 // `OVER w` reference on two different functions must produce exactly
 // the same rows as writing the same PARTITION BY/ORDER BY spec out
-// twice inline — the analyzer's resolveNamedWindowRefs copies the
+// twice inline — the analyzer's ResolveNamedWindows copies the
 // definition into each reference before the planner ever groups
 // window functions by spec.
 func TestCompatWindowNamedWindowClause(t *testing.T) {

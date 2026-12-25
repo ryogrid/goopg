@@ -18,9 +18,12 @@ package executor
 // at other bytea operator sites (M0125-0021).
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 func TestStringAggByteaUntypedDelimiter(t *testing.T) {
@@ -107,11 +110,7 @@ func TestStringAggByteaHexEscapeDelimiter(t *testing.T) {
 	}
 }
 
-// TestStringAggByteaNullOrInvalidDelimiter pins criterion 4: a NULL
-// delimiter or a delimiter whose text fails byteain (invalid hex digits)
-// must keep today's behaviour — empty separator, no error/panic — matching
-// byteaOperand's documented contract of never turning a working query into
-// an error.
+// A NULL delimiter is an empty separator; one that byteain refuses is an error.
 func TestStringAggByteaNullOrInvalidDelimiter(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
@@ -133,14 +132,15 @@ func TestStringAggByteaNullOrInvalidDelimiter(t *testing.T) {
 	})
 
 	t.Run("invalid bytea input delimiter", func(t *testing.T) {
-		// '\xZZ' is not valid hex — byteain rejects it, byteaOperand reports
-		// false, and the delimiter must fall back to empty (no panic/error).
-		const sql = `select string_agg(b, '\xZZ') from ` +
-			`(values ('\x01'::bytea),('\x02'::bytea)) v(b)`
-		d, _ := byteaExprResult(t, ctx, sql)
-		const want = `\x0102`
-		if byteaText(ctx, d) != want {
-			t.Errorf("string_agg(bytea, invalid delim) = %q, want %q", byteaText(ctx, d), want)
+		// PostgreSQL reads the literal with byteain while it analyses the call.
+		stmts, err := parser.Parse(`select string_agg(b, '\xZZ') from (values ('\x01'::bytea)) v(b)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = optimizer.Plan(stmts[0], ctx.Catalog)
+		var pe *optimizer.PlanError
+		if !errors.As(err, &pe) || pe.Code != "22023" {
+			t.Errorf("err = %v, want 22023", err)
 		}
 	})
 }

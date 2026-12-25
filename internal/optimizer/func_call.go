@@ -436,6 +436,12 @@ func coerceArgument(cat catalog.Catalog, c *parsefunc.Catalog, e Expr, from, to 
 	if n, ok := e.(*NullConst); ok {
 		return &NullConst{pos: n.pos, Type: catalog.Type{Name: name}}, nil
 	}
+	if openLiteral(e) != nil && !strings.HasPrefix(name, "reg") {
+		lit := e
+		if err := newLiteralTyper(cat).coerce(&lit, to); err != nil || lit != e {
+			return lit, err
+		}
+	}
 	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: name, SourceType: exprType(e).Name}, nil
 }
 

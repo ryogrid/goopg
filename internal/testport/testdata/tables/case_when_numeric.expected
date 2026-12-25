@@ -1,0 +1,90 @@
+-- CASE x WHEN n with a numeric x compares numerics
+create table cw (i int, q int, n numeric(8,2), b bigint); insert into cw select x % 40, x * 13 % 21 - 10, x % 5 - 2, x % 3 from generate_series(1, 400) x;
+CREATE TABLE
+INSERT 0 400
+analyze cw;
+ANALYZE
+explain (verbose, costs off) select case n when 0 then 1 when -1 then 2 when 2.0 then 3 when i then 4 when b then 5 else 6 end from cw;
+                                                         QUERY PLAN                                                         
+----------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.cw
+   Output: CASE n WHEN '0'::numeric THEN 1 WHEN '-1'::numeric THEN 2 WHEN 2.0 THEN 3 WHEN i THEN 4 WHEN b THEN 5 ELSE 6 END
+(2 rows)
+
+select case n when 0 then 'zero' when -1 then 'minus' when 2.0 then 'two' when i then 'i' when b then 'b' else 'none' end c, count(*) from cw group by 1 order by 1;
+   c   | count 
+-------+-------
+ b     |    26
+ minus |    80
+ none  |   134
+ two   |    80
+ zero  |    80
+(5 rows)
+
+set enable_sort = off;
+SET
+explain (verbose, costs off) select i, stddev_samp(q) from cw group by i having case avg(q) when 0 then 0 else stddev_samp(q) / avg(q) end > 1;
+                                                       QUERY PLAN                                                       
+------------------------------------------------------------------------------------------------------------------------
+ HashAggregate
+   Output: i, stddev_samp(q)
+   Group Key: cw.i
+   Filter: (CASE avg(cw.q) WHEN '0'::numeric THEN '0'::numeric ELSE (stddev_samp(cw.q) / avg(cw.q)) END > '1'::numeric)
+   ->  Seq Scan on public.cw
+         Output: i, q, n, b
+(6 rows)
+
+select i, stddev_samp(q), avg(q), case avg(q) when 0 then null else stddev_samp(q) / avg(q) end cov from cw group by i having case avg(q) when 0 then 0 else stddev_samp(q) / avg(q) end > 1 order by i;
+ i  |    stddev_samp     |          avg           |           cov           
+----+--------------------+------------------------+-------------------------
+  0 | 6.0745370193949761 | 0.30000000000000000000 | 20.24845673131658700000
+  1 | 5.7590508477236652 |     1.5000000000000000 |      3.8393672318157768
+  3 | 6.0745370193949761 |     2.3000000000000000 |      2.6411030519108592
+  5 | 6.7823299831252681 | 1.00000000000000000000 |  6.78232998312526810000
+  8 | 6.9354163537598808 | 0.10000000000000000000 | 69.35416353759880800000
+  9 | 5.7590508477236652 | 0.50000000000000000000 | 11.51810169544733040000
+ 11 | 6.0745370193949761 |     1.3000000000000000 |      4.6727207841499816
+ 14 | 6.1318838867023567 | 0.40000000000000000000 | 15.32970971675589175000
+ 16 | 6.7131711334261893 |     1.2000000000000000 |      5.5943092778551578
+ 19 | 6.0745370193949761 | 0.30000000000000000000 | 20.24845673131658700000
+ 20 | 6.0745370193949761 | 0.70000000000000000000 |  8.67791002770710871429
+ 22 | 5.7590508477236652 |     1.5000000000000000 |      3.8393672318157768
+ 24 | 6.0745370193949761 |     2.3000000000000000 |      2.6411030519108592
+ 26 | 6.7823299831252681 | 1.00000000000000000000 |  6.78232998312526810000
+ 29 | 6.9354163537598808 | 0.10000000000000000000 | 69.35416353759880800000
+ 30 | 5.7590508477236652 | 0.50000000000000000000 | 11.51810169544733040000
+ 32 | 6.0745370193949761 |     1.3000000000000000 |      4.6727207841499816
+ 35 | 6.1318838867023567 | 0.40000000000000000000 | 15.32970971675589175000
+ 37 | 6.7131711334261893 |     1.2000000000000000 |      5.5943092778551578
+(19 rows)
+
+select i from cw group by i having case avg(q) when 0 then 1 when 1 then 2 else 0 end > 0 order by i;
+ i  
+----
+  5
+ 13
+ 26
+ 34
+(4 rows)
+
+select case 1 when 1.0 then 'same' end, case 1.0 when 1 then 'same' end, case 'a' when 'a' then 1 end;
+ case | case | case 
+------+------+------
+ same | same |    1
+(1 row)
+
+-- a grouped subquery without columns
+select count(*) from (select from cw group by i) z;
+ count 
+-------
+    40
+(1 row)
+
+select count(*) from (select from cw group by i having count(*) > 5) z;
+ count 
+-------
+    40
+(1 row)
+
+drop table cw;
+DROP TABLE

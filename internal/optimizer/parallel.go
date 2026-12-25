@@ -1015,8 +1015,8 @@ func drivingScan(n Node) Node {
 		// the IOS is — it materialises its TID list through one leaf-chain
 		// walk (operators_index.go, M0092-0001) — so the IOS's leaf-block
 		// partition applies to it unchanged: attachParallelIndexScan hands
-		// the worker the shared claim set and RangeScanWithPosLeafFilter
-		// keeps only the leaves it owns. PG's counterpart is a Parallel
+		// the worker the shared position (nbtree.ParallelScan), from which it
+		// takes one leaf after the other. PG's counterpart is a Parallel
 		// Index Scan, which is `amcanparallel` (btree only) and never a
 		// bitmap input (build_index_paths, indxpath.c).
 		//
@@ -1026,9 +1026,7 @@ func drivingScan(n Node) Node {
 		// on what the probe fetches — PG's cost_index passes the fetched
 		// heap pages to compute_parallel_worker, which is what stops a
 		// 1-row probe on a large relation from gathering. Until C-19d makes
-		// that price the decider, the shape rule stands in for it. A SAOP
-		// scan is also the one site (rescanSAOP) that does not consult the
-		// leaf filter, so refusing it here is what keeps that site serial.
+		// that price the decider, the shape rule stands in for it.
 		// The NLI inner probe is not reached at all: terminatesPartial
 		// stops at *NestedLoopIndexJoin.
 		if !plainIndexScanIsPartialCapable(x) {
@@ -1454,6 +1452,11 @@ func joinProbeSideIsLeft(p *Join) bool {
 	return !buildLeft
 }
 
+// HashJoinIsPartialCapable is hashJoinIsPartialCapable for the executor: the
+// producers of a cooperative hash build (coopDrivingScan) share the probe side of
+// the joins below in the same way.
+func HashJoinIsPartialCapable(p *Join) bool { return hashJoinIsPartialCapable(p) }
+
 // hashJoinIsPartialCapable states which hash joins may run with a partial
 // probe side.
 //
@@ -1580,9 +1583,7 @@ func mergeJoinIsPartialCapable(p *Join) bool {
 
 // lateralProbeIsPartialProbe reports whether n is the bare parameterized
 // index probe R95 admits under a lateral join: an equality probe (Key or
-// Keys) with no SAOP multi-descent and no range bounds. SAOP is refused
-// because the `pidx` leaf filter is consulted only at the single-range
-// site (operators_index.go); range bounds are refused as
+// Keys) with no SAOP multi-descent and no range bounds; both are refused as
 // scope-minimization (Q96's probe is equality). Both halves apply to an
 // IndexOnlyScan as well.
 //
@@ -1621,12 +1622,29 @@ func lateralProbeIsPartialProbe(n Node) bool {
 		return paramAppendIsPartialProbe(x)
 	case *Memoize:
 		// Each worker has its own cache.
-		if b, isBitmap := x.Child.(*BitmapHeapScan); isBitmap {
+		probe := memoizedProbe(x)
+		if b, isBitmap := probe.(*BitmapHeapScan); isBitmap {
 			return nliBitmapProbeIsPartialProbe(b)
 		}
-		return lateralProbeIsPartialProbe(x.Child)
+		return lateralProbeIsPartialProbe(probe)
 	}
 	return false
+}
+
+// memoizedProbe returns what m keeps the rows of, without the Project that
+// drops the columns nothing above reads and the Filter of the scan.
+func memoizedProbe(m *Memoize) Node {
+	n := m.Child
+	for {
+		switch x := n.(type) {
+		case *Project:
+			n = x.Child
+		case *Filter:
+			n = x.Child
+		default:
+			return n
+		}
+	}
 }
 
 // paramAppendIsPartialProbe reports whether n is a UNION ALL tree whose
@@ -1656,14 +1674,22 @@ func paramAppendIsPartialProbe(so *SetOp) bool {
 }
 
 // LateralParamAppendProbe reports whether j is an admitted partial lateral
-// nested loop whose inner is a parameterised Append. Its inner may hold
-// bitmap probes: they are worker-private (no claim, no shared bitmap), so the
-// executor's claim walks admit them for this shape (M0146-0049e).
+// nested loop whose inner is a parameterised Append, or a Memoize over one or
+// over a bitmap probe. Its inner may hold bitmap probes: they are
+// worker-private (no claim, no shared bitmap), so the executor's claim walks
+// admit them for this shape (M0146-0049e).
 func LateralParamAppendProbe(j *Join) bool {
 	if !lateralProbeJoinIsPartialCapable(j) {
 		return false
 	}
-	_, ok := j.Right.(*SetOp)
+	right := j.Right
+	if m, ok := right.(*Memoize); ok {
+		right = memoizedProbe(m)
+		if _, isBitmap := right.(*BitmapHeapScan); isBitmap {
+			return true
+		}
+	}
+	_, ok := right.(*SetOp)
 	return ok
 }
 

@@ -1,0 +1,23 @@
+-- A column that a data-modifying WITH query does not have is not ambiguous.
+create table a (id int, k int, v int, s text);
+create table b (id int, k int, w int, s text);
+create table d (k int, n numeric, s text);
+insert into b values (1,1,1,'a'); insert into d values (1,1,'a'); insert into a values (1,1,1,'a');
+with w1 as (select id from a) select count(distinct w) from d t6 left join w1 t7 on t6.k = t7.id join b t8 on t6.k = t8.id;
+select count(distinct w) from d t6 left join a t7 on t6.k = t7.id join b t8 on t6.k = t8.id;
+select count(distinct w) from d t6 join b t8 on t6.k = t8.id;
+select count(w) from d t6 left join a t7 on t6.k = t7.id join b t8 on t6.k = t8.id;
+select t9.m from (select (t8.id)::int as k, count(distinct w) as m, max(t6.s) as u from d t6 left join a t7 on t6.k = t7.id join b t8 on t6.k = t8.id group by 1) t9;
+update a t5 set v = t5.id from (select (t8.id)::int as k, count(distinct w) as m, max(t6.s) as u from d t6 left join a t7 on t6.k = t7.id join b t8 on t6.k = t8.id group by 1) t9 where t5.k = t9.k;
+with w1 as (select id from a), w2 as (update a t5 set v = t5.id from (select (t8.id)::int as k, count(distinct w) as m from d t6 left join w1 t7 on t6.k = t7.id join b t8 on t6.k = t8.id group by 1) t9 where t5.k = t9.k returning t5.id) select * from w2;
+with w1 as (update a set k = k returning id), w2 as (update a t5 set v = t5.id from (select (t8.id)::int as k, count(distinct w) as m from d t6 left join w1 t7 on t6.k = t7.id join b t8 on t6.k = t8.id group by 1) t9 where t5.k = t9.k returning t5.id) select * from w2;
+with w1 as (update a set k = k returning id) select w from w1 join b on true;
+with w1 as (update a set k = k returning id) select w1.id, b.id, w from w1, b, d;
+with w1 as (update a set k = k returning id) select id from w1, b;
+with w1 as (update a set k = k returning id), w2 as (delete from a returning id, k as w) select w from w1, b, w2;
+with w1 as (update a set k = k returning id), w2 as (insert into a values (3) returning *) select v from w1, w2;
+with w1 as (update a set k = k returning id), w2 as (insert into a values (4) returning *) select id from w1, w2;
+with w1 as (update a set k = k returning id) select zz from w1, b;
+with w1 as (update a set k = k returning id) select (select w) from w1, b;
+with w1 as (update a set k = k returning id) select w, count(*) from w1 join b on true group by w order by w;
+with w1 as (update a set k = k returning id) select id, w from w1 join b using (id) where w = 1;

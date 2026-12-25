@@ -595,6 +595,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}
 	held := ectx.HoldTables()
 	defer held.Release()
+	defer executor.UseIndexReadSets(ectx, node)()
 	op, err := executor.Build(node)
 	if err != nil {
 		return nil, newExtendedQueryError(err)

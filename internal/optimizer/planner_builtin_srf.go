@@ -79,6 +79,9 @@ func planBuiltinSRF(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 		}
 		args[i] = e
 	}
+	if err := coerceSetFuncArgs(cat, name, args, tf.Pos()); err != nil {
+		return nil, rangeBinding{}, err
+	}
 	alias := rv.Alias
 	if alias == "" {
 		alias = name
