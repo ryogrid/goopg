@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -60,18 +61,19 @@ func (c *FdwRelContext) joinClauses() []FdwJoinClause {
 	nullable := false
 	// The conditions of an outer or anti join make no equivalence class, and
 	// they cannot move into the side whose rows it keeps.
-	var outerJoined, kept RelSet
+	var kept RelSet
+	var outerSides []RelSet
 	for _, sj := range s.joinInfoList {
 		if sj.Jointype == parser.JoinSemi {
 			continue
 		}
-		outerJoined |= sj.SynRighthand
+		outerSides = append(outerSides, sj.SynRighthand)
 		if relsSubset(c.Rel.Relids, sj.SynLefthand) {
 			kept |= sj.SynRighthand
 		}
 		if sj.Jointype == parser.JoinFull {
 			nullable, kept = true, kept|sj.SynLefthand|sj.SynRighthand
-			outerJoined |= sj.SynLefthand
+			outerSides = append(outerSides, sj.SynLefthand)
 		} else if sj.Jointype != parser.JoinAnti && relsSubset(c.Rel.Relids, sj.SynRighthand) {
 			nullable = true
 		}
@@ -87,8 +89,12 @@ func (c *FdwRelContext) joinClauses() []FdwJoinClause {
 		if nullable && c.keyOf(ri) == nil {
 			continue
 		}
+		// A condition between tables of the same side is one of an inner join.
+		crosses := slices.ContainsFunc(outerSides, func(side RelSet) bool {
+			return relsOverlap(ri.relids, side) && !relsSubset(ri.relids, side)
+		})
 		jc := FdwJoinClause{Expr: ri.clause, Outer: ri.relids &^ c.Rel.Relids,
-			Implied: ri.isEquijoin && !relsOverlap(ri.relids, outerJoined), ri: ri, class: ri.ecID}
+			Implied: ri.isEquijoin && !crosses, ri: ri, class: ri.ecID}
 		if ri.ecID == noEquivClass {
 			jc.class = -2 - i // goopg makes no class if the types' names differ
 		}

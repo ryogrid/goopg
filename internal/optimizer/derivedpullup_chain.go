@@ -30,6 +30,7 @@ type chainLeaf struct {
 	rv   parser.RangeVar // as written
 	cat  catalog.Catalog // for the names in rv
 	view *catalog.Table  // the innermost view it is in
+	body *derivedPullupCandidate
 	// quals are the conditions that are checked by its scan.
 	quals []parser.Expr
 	// marks says that its tableoid is needed to see whether there is a row.
@@ -52,9 +53,14 @@ func planFromLeaf(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, late
 	if leaf.view != nil {
 		defer setViewOwner(cat, leaf.view)()
 	}
+	st := mustPlanState(cat)
+	lock := st.lock
+	st.lock = leaf.body.lockIn(lock)
 	scope.marks = leaf.marks
 	n, b, err := planScanRangeVar(leaf.rv, leaf.cat, sourceIdx, nil, ps, scope)
 	scope.marks = false
+	b.pulledLock = st.lock.inherited
+	st.lock = lock
 	if fs, ok := n.(*ForeignScan); ok && leaf.marks {
 		fs.marker = fs.TableoidColumn && !scope.tableoidWants(leaf.rv.Alias, leaf.rv.Name)
 	}
@@ -539,7 +545,7 @@ func (p *chainPullup) operand(rv parser.RangeVar, owner *derivedPullupCandidate,
 	}
 	if inner {
 		name := p.newName(rel.alias)
-		p.leaves[name] = &chainLeaf{rv: rv, cat: cat, view: owner.innermostView()}
+		p.leaves[name] = &chainLeaf{rv: rv, cat: cat, view: owner.innermostView(), body: owner}
 		for _, c := range rel.names {
 			rel.cols = append(rel.cols, &parser.ColumnRef{Table: name, Column: c})
 		}
@@ -941,9 +947,7 @@ func namesRowOf(s *parser.SelectStmt, alias string) bool {
 
 // admitsChainPullup is what the statement itself must fulfil.
 func admitsChainPullup(s *parser.SelectStmt, cat catalog.Catalog) bool {
-	st := planStateOf(cat)
-	return st != nil && st.lock.inherited.strength == 0 && !st.lock.marks && len(st.lock.clauses) == 0 &&
-		len(s.Locking) == 0 && changeOf(cat, s) == nil && parentFromAdmitsDerivedPullup(s)
+	return planStateOf(cat) != nil && changeOf(cat, s) == nil && parentFromAdmitsDerivedPullup(s)
 }
 
 // bindChain hides the relations of the pulled bodies among bindings, those of the

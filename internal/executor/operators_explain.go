@@ -4979,7 +4979,7 @@ type subPlanReg struct {
 	// rowNames are the texts of references to whole rows.
 	rowNames map[*optimizer.RowExpr]string
 	// resultShown has the Appends whose Result is printed.
-	resultShown map[*optimizer.SetOp]bool
+	resultShown map[optimizer.Node]bool
 	// partitionedRows is optimizer.PartitionedRows of the root.
 	partitionedRows map[int32]uint32
 	// passed are sublinks in the Output line of a node that only passes them on

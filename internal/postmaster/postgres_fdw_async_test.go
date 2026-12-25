@@ -25,7 +25,6 @@ var fdwAsyncDiffers = differs(map[string][]string{
 		`SELECT count(*) FROM (SELECT * FROM async_pt LIMIT 250) x`,
 		`SELECT sum(a) FROM (SELECT * FROM async_p1 UNION ALL SELECT * FROM laterr) x`,
 		`\ext SELECT sum(a) FROM (SELECT * FROM async_p1 UNION ALL SELECT * FROM laterr) x`,
-		`\plan SELECT a FROM base_tbl WHERE (a, random() > 0) IN (SELECT a, random() > 0 FROM foreign_tbl)`,
 	},
 	"cursors are numbered when a scan is opened, which that of an InitPlan is at its first use": {
 		`SELECT * FROM local_tbl t1 LEFT JOIN (SELECT *, (SELECT count(*) FROM async_pt WHERE a < 3000) FROM async_pt WHERE a < 3000) t2 ON t1.a = t2.a`,

@@ -627,16 +627,21 @@ func (reg *subPlanReg) findTargets() {
 	}
 }
 
-// appendResult prints the Result that PostgreSQL has above the Append n and
+// appendResult prints the Result that PostgreSQL has above the Append or Sort n and
 // returns the node line's indent for n and what is to be done after n. subtrees
 // prints the subplans of the Result.
 func (reg *subPlanReg) appendResult(n optimizer.Node, indent int, rows *[]Row, opts parser.ExplainOptions, s *nodeStats, subtrees func(indent, detail int)) (int, func()) {
-	so, ok := n.(*optimizer.SetOp)
-	if !ok || reg.names() == nil || reg.root == nil || reg.resultShown[so] {
+	so := n
+	switch n.(type) {
+	case *optimizer.SetOp, *optimizer.Sort:
+	default:
+		return indent, func() {}
+	}
+	if reg.names() == nil || reg.root == nil || reg.resultShown[so] {
 		return indent, func() {}
 	}
 	reg.findTargets()
-	list, ok := reg.targets[optimizer.ResultAbove{SetOp: so}]
+	list, ok := reg.targets[optimizer.ResultAbove{Node: so}]
 	if !ok {
 		return indent, func() {}
 	}
@@ -667,20 +672,20 @@ func (reg *subPlanReg) appendResult(n optimizer.Node, indent int, rows *[]Row, o
 	}
 }
 
-// hasResult says that n is an Append with a Result above it, which is not in the plan.
+// hasResult says that n is an Append or a Sort with a Result above it, which is not in the plan.
 func (reg *subPlanReg) hasResult(n optimizer.Node) bool {
-	so, ok := optimizer.PrintedNode(n).(*optimizer.SetOp)
-	if !ok || reg.names() == nil || reg.root == nil {
+	so := optimizer.PrintedNode(n)
+	if reg.names() == nil || reg.root == nil {
 		return false
 	}
 	reg.findTargets()
-	_, ok = reg.targets[optimizer.ResultAbove{SetOp: so}]
+	_, ok := reg.targets[optimizer.ResultAbove{Node: so}]
 	return ok
 }
 
-func (reg *subPlanReg) noteAppendResult(so *optimizer.SetOp) {
+func (reg *subPlanReg) noteAppendResult(so optimizer.Node) {
 	if reg.resultShown == nil {
-		reg.resultShown = map[*optimizer.SetOp]bool{}
+		reg.resultShown = map[optimizer.Node]bool{}
 	}
 	reg.resultShown[so] = true
 }

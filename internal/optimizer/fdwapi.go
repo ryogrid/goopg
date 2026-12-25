@@ -98,6 +98,9 @@ type FdwRelContext struct {
 	joinNumber int
 	// localPath computes a join here, for EvalPlanQual.
 	localPath *Path
+	// joinPath is localPath with the conditions that are also checked above it: they
+	// stay below a Sort (postgresGetForeignPlan).
+	joinPath *Path
 }
 
 // ForeignPlan is what GetForeignPlan decides about a ForeignScan.

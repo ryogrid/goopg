@@ -578,6 +578,9 @@ func holderEntry(e Expr, over Node) (OutputEntry, bool) {
 	// The input of the lowest outer join that can remove the marker.
 	var home Node
 	for n, i := over, marker; ; {
+		if i >= len(n.Output()) {
+			return OutputEntry{}, false // the row of a member of an Append has not the marker's place
+		}
 		var typ JoinType
 		switch x := n.(type) {
 		case *Project:
@@ -1448,10 +1451,18 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 		out := w.leaf(x, need, flags, target)
 		if _, all := w.physical(x, out, flags); !all && !target {
 			// attr_needed: also the columns of join clauses that the plan does
-			// not have here.
+			// not have here. Those of a value that is computed here are not above.
+			var own []OutputEntry
+			for _, e := range out {
+				if e.Expr != nil && e.Home == Node(x) {
+					own = w.inputs(own, e, x)
+				}
+			}
 			for i, c := range x.Output() {
 				if i < len(x.Above) && x.Above[i] && !c.Resjunk && !systemColumn(c.Name) {
-					out = addEntries(out, w.source(x, i))
+					if e := w.source(x, i); !hasEntry(own, e) {
+						out = addEntries(out, e)
+					}
 				}
 			}
 		}
@@ -1464,7 +1475,23 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 					fetched = addEntries(fetched, w.source(x, i))
 				}
 			}
-			w.walk(x.localJoin, w.inputsOf(fetched, x), nil, listExact, true)
+			columns := w.inputsOf(fetched, x)
+			if so, ok := PrintedNode(x.localJoin).(*Sort); ok {
+				// The path has the values that the scan computes, but the server
+				// sends only columns: change_plan_targetlist, and a Sort does not
+				// project.
+				list := slices.Clone(fetched)
+				for i, e := range list {
+					if e.Expr != nil && e.Home == Node(x) {
+						list[i].Home = PrintedNode(so.Child)
+					}
+				}
+				if list = addEntries(list, columns...); len(list) > len(columns) {
+					w.level.lists[ResultAbove{Node: so}] = columns
+					columns = list
+				}
+			}
+			w.walk(x.localJoin, columns, nil, listExact, true)
 		}
 		return out
 	}
@@ -1987,9 +2014,15 @@ func tableDropsColumn(t *catalog.Table) bool {
 // of their relations: those of the select list, then those of the join clauses
 // as written (build_base_rel_tlists, deconstruct_jointree).
 func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]int {
-	var list []OutputEntry
+	var list, holders []OutputEntry
+	late := false
 	var plain func(OutputEntry)
 	plain = func(e OutputEntry) {
+		if e.Expr != nil && e.Nullable && !late {
+			// fix_placeholder_input_needed_levels comes after all clauses.
+			holders = append(holders, e)
+			return
+		}
 		if e.Home == nil || e.attr() != e.Column {
 			list = addEntries(list, e)
 			return
@@ -2020,8 +2053,13 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 		})
 		clauses = append(clauses, clause{pos, w.readsFrom(nil, e, over, column)})
 	}
-	forEachPlanNode(top, func(n Node) bool {
+	var visit func(n Node) bool
+	visit = func(n Node) bool {
 		switch x := n.(type) {
+		case *ForeignScan:
+			if x.localJoin != nil {
+				forEachPlanNode(x.localJoin, visit)
+			}
 		case *Join:
 			for _, q := range joinQuals(x) {
 				add(q, n, w.pair(x.Left, x.Right))
@@ -2037,12 +2075,17 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 			}
 		}
 		return !isTargetLeaf(n)
-	})
+	}
+	forEachPlanNode(top, visit)
 	slices.SortStableFunc(clauses, func(a, b clause) int { return a.pos - b.pos })
 	for _, c := range clauses {
 		for _, e := range c.reads {
 			plain(e)
 		}
+	}
+	late = true
+	for _, e := range holders {
+		plain(e)
 	}
 	out := map[RelOutput]int{}
 	for _, e := range list {
@@ -2098,7 +2141,7 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 	}
 	below, result := w.belowResult(x, out, target)
 	if result {
-		w.level.lists[ResultAbove{x}] = out
+		w.level.lists[ResultAbove{Node: x}] = out
 	} else {
 		below = w.sortKeys(out, x.MergeKeys, x)
 		out = below
@@ -2144,8 +2187,8 @@ func appendMemberRTIDs(x *SetOp) map[int32]int32 {
 	return out
 }
 
-// ResultAbove stands in PlanTargets for the Result above an Append.
-type ResultAbove struct{ *SetOp }
+// ResultAbove stands in PlanTargets for the Result above an Append or a Sort.
+type ResultAbove struct{ Node }
 
 // HashAbove stands in PlanTargets for the Hash over a subquery that has no Subquery
 // Scan.

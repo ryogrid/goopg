@@ -5384,7 +5384,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 			if owner != nil {
 				lock = owner.lockIn(lock)
 			}
-			if err := checkLockedNullable(it, lock, bindings, owner.catalog(cat)); err != nil {
+			if err := checkLockedNullable(it, lock, bindings, owner.catalog(cat), scope); err != nil {
 				return nil, nil, false, err
 			}
 		}
