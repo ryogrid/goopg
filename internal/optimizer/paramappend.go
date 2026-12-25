@@ -579,6 +579,7 @@ func createNestLoopParamAppendPlan(p *Path, innerPath *Path) (Node, outputLayout
 				if c.memberFirst {
 					eq.Left, eq.Right = eq.Right, eq.Left
 				}
+				eq.Left, eq.Right = coerceMixedOperands(eq.Left, eq.Right) // key is below the column's cast
 				conds = append(conds, eq)
 			}
 			f.Predicate = combineAnd(conds)
