@@ -134,15 +134,11 @@ func allowStarSchemaJoin(outerRelids, innerParam RelSet) bool {
 //   - every relation it references must be available there — the rel itself
 //     plus whatever the parameterisation supplies.
 //
-// PG's other two tests are about outer joins (`rinfo->outer_relids`, and
-// `required_relids` exceeding `clause_relids` when an OJ must be below the
-// clause). Both are vacuous while 03 §4.4 pins every outer join outside the
-// search: goopg's `restrictInfo.relids` IS `required_relids`, and it equals the
-// clause's own relids because no clause in the searched shape has an
-// outer-join delay. They become expressible with the same event that relaxes
-// the pin.
+// A clause above an outer join that reads its nullable side has the join among PG's
+// clause_relids, which no scan below has; one of an ON clause that reads the preserved
+// side alone is kept from that side by outer_relids.
 func joinClauseIsMovableInto(ri *restrictInfo, currentRelids, currentAndOuter RelSet) bool {
-	if ri == nil {
+	if ri == nil || ri.delayed || ri.ojHeld {
 		return false
 	}
 	if !relsOverlap(currentRelids, ri.relids) {
