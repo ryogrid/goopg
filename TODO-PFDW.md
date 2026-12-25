@@ -418,6 +418,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-68 (done) Below a nested loop, a member of an Append without an index compared a date with a timestamptz, or a real with a float8, without the cast of the comparison: rows were missing
 - [x] P17-75 (done) `WITH r AS MATERIALIZED` in a view or an inlined function and `WITH r` in the query around it shared their rows if both stood at the same offset of their texts; two references to a view with a volatile WITH query did, too
 - [x] P17-69 (done) `x.c IN (SELECT …)` in the condition of an outer join, or in NOT EXISTS, tested a column of the other side that had the same name
+- [x] P17-82 (done) The hashed form of an EXISTS in an ON clause looked its names up among relations that are joined later
 - [ ] P17-62 rare forms of char(n) in arrays: `(ARRAY(SELECT c ...))[1]` is not a char(n) for functions of text, and char(6)[] = char(9)[] compares the padding; EXPLAIN VERBOSE prints pg_temp_28.t for pg_temp.t
 - [x] P17-45 (done) Window functions over columns of one name of two tables (`sum(t1.k) OVER w, sum(t2.k) OVER w`) returned the first one twice; `PARTITION BY t1.s` and `t2.s` were one window
 - [x] P17-46 (done) With `enable_partitionwise_aggregate`, HAVING was not applied to a grouping that ends above a Gather

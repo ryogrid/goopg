@@ -424,6 +424,7 @@ type ExistsExpr struct {
 	// arguments it builds. 0 everywhere else.
 	OuterRowPad int
 	draft       bool // Plan was made with FdwEnv.Draft
+	waits       bool // a condition of WHERE: planDraftsAgain makes hashed
 	// hashed is the other plan of a correlated EXISTS (planHashedExists), and
 	// HasHashedForm says that it was a choice: PostgreSQL has numbered both.
 	hashed        *InExpr
