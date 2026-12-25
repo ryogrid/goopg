@@ -22,6 +22,8 @@ environment (an address is host:port/database; a host can be a socket directory)
   MAXKEY           orders up to this o_orderkey; 6000000 is scale factor 1 (300000)
   SCHEMA           schema of the tables, everywhere (tpch_shards)
   REMOTE_ESTIMATE  use_remote_estimate of the servers (true)
+  SHARD_OPTIONS    settings for the sessions on the shards, the server option "options",
+                   for example "-c cursor_tuple_fraction=1"; setup and attach (none)
   PGUSER           the user everywhere (postgres)
   SOURCE_USER      the user of SOURCE (PGUSER)
 Passwords come from ~/.pgpass or the environment, never from an argument.
@@ -32,7 +34,7 @@ U
 [ $# = 1 ] || usage
 : "${COORD:?see README.md}"
 export PGUSER=${PGUSER:-postgres}
-SCHEMA=${SCHEMA:-tpch_shards} MAXKEY=${MAXKEY:-300000} REMOTE_ESTIMATE=${REMOTE_ESTIMATE:-true}
+SCHEMA=${SCHEMA:-tpch_shards} MAXKEY=${MAXKEY:-300000} REMOTE_ESTIMATE=${REMOTE_ESTIMATE:-true} SHARD_OPTIONS=${SHARD_OPTIONS:-}
 [[ $SCHEMA =~ ^[a-z_][a-z0-9_]*$ ]] || { echo "SCHEMA has to be a plain lower case name" >&2; exit 2; }
 [[ $MAXKEY =~ ^[0-9]+$ ]] || { echo "MAXKEY has to be a number" >&2; exit 2; }
 [[ $REMOTE_ESTIMATE =~ ^(true|false)$ ]] || { echo "REMOTE_ESTIMATE has to be true or false" >&2; exit 2; }
@@ -98,11 +100,12 @@ coordinator_tables() {
 	echo "create table orders ($orders) partition by hash (o_orderkey);"
 	echo "create table lineitem ($lineitem) partition by hash (l_orderkey);"
 	echo "create table order_qty (l_orderkey numeric not null, qty numeric) partition by hash (l_orderkey);" # over the views
-	local i r first=0 host port db server
+	local i r first=0 host port db server extra=
+	[ -z "$SHARD_OPTIONS" ] || extra=", options $(literal "$SHARD_OPTIONS")"
 	for i in "${!addresses[@]}"; do
 		split "${addresses[$i]}"
 		server=${SCHEMA}_$i
-		echo "create server $server foreign data wrapper postgres_fdw options (host $(literal "$host"), port '$port', dbname $(literal "$db"), async_capable 'true', use_remote_estimate '$REMOTE_ESTIMATE', fetch_size '1000', batch_size '1000');"
+		echo "create server $server foreign data wrapper postgres_fdw options (host $(literal "$host"), port '$port', dbname $(literal "$db"), async_capable 'true', use_remote_estimate '$REMOTE_ESTIMATE', fetch_size '1000', batch_size '1000'$extra);"
 		echo "create user mapping for current_user server $server options (user $(literal "$PGUSER"));"
 		for ((r = first; r < first + weights[i]; r++)); do
 			echo "create foreign table orders_$r partition of orders for values with (modulus $modulus, remainder $r) server $server;"

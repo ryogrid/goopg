@@ -74,4 +74,24 @@ are one run, the last three another; compare within a run. The rows were equal e
 | 3 shards of 1 partition, PostgreSQL / goopg coordinator | 3103 / 2384 | 302 / 314 | 478 / 482 | 207 / 226 |
 | 3 shards of 3 partitions, PostgreSQL / goopg coordinator | 2108 / 1905 | 241 / 235 | 608 / 630 | 182 / 201 |
 
-Shards on machines of their own have not been measured. Loading into goopg shards took 450 s in this setup, into PostgreSQL shards 91 s.
+Shards on machines of their own have not been measured. The whole `setup` at this scale factor took 142 s with goopg shards and 121 s with PostgreSQL shards.
+
+## The plan on a shard
+
+`postgres_fdw` reads through a cursor, and a cursor is planned for the first `cursor_tuple_fraction` (0.1) of its rows, by PostgreSQL and by goopg. For Q18,
+which reads all rows, this can be the wrong plan. The coordinator can change it without touching the shard, by the server option `options` of
+libpq: `SHARD_OPTIONS="-c cursor_tuple_fraction=1"` for `setup` or `attach`, or `ALTER SERVER ... OPTIONS (ADD options '-c cursor_tuple_fraction=1')`.
+Any other setting of the session, `work_mem` for example, can be given in the same way.
+
+3 shards, scale factor 0.2, the fraction 0.1 / 1. Instructions (thousand millions, user mode) are those of all shards together, with PostgreSQL as
+coordinator, and hardly vary. The milliseconds are the best of 6 runs with goopg as coordinator, on a busy machine, where differences below a third
+mean little. `work_mem` is the default, 512 MB in goopg and 4 MB in PostgreSQL. The rows were equal everywhere.
+
+| | Q18 | Q18 by `order_qty` | Q12 | Q12 with CTE |
+|---|---|---|---|---|
+| goopg shards, instructions | 39.0 / 23.9 | 9.4 / 6.9 | 3.7 / 3.7 | 2.4 / 3.6 |
+| goopg shards, ms | 2132 / 1838 | 485 / 452 | 370 / 523 | 140 / 187 |
+| PostgreSQL shards, instructions | 20.5 / 25.6 | 6.7 / 11.1 | 3.7 / 3.7 | 3.5 / 3.7 |
+| PostgreSQL shards, ms | 1551 / 1672 | 392 / 575 | 476 / 538 | 187 / 233 |
+
+The option helps Q18 on goopg shards only, and Q12 with the CTE gets slower. With PostgreSQL shards leave it out.
