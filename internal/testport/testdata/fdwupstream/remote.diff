@@ -66,18 +66,6 @@
 +ERROR:  function to_tsvector does not exist
 +LINE 1: SELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ...
 +                   ^
-#### 548 join
-# EXPLAIN (VERBOSE, COSTS OFF)
-# SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 RIGHT JOIN ft2 t2 ON (t1.c1 = t2.c1) RIGHT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10;
-                                                                                                    QUERY PLAN                                                                                                    
- -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-  Foreign Scan
-    Output: t1.c1, t2.c2, t3.c3
--   Relations: ((public.ft4 t3) LEFT JOIN (public.ft2 t2)) LEFT JOIN (public.ft2 t1)
--   Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM (("S 1"."T 3" r4 LEFT JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r4.c1)))) LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) LIMIT 10::bigint OFFSET 10::bigint
-+   Relations: (public.ft4 t3) LEFT JOIN ((public.ft2 t2) LEFT JOIN (public.ft2 t1))
-+   Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM ("S 1"."T 3" r4 LEFT JOIN ("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
- (4 rows)
 #### 569 join,output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT t1.c1, ss.a, ss.b FROM (SELECT c1 FROM ft4 WHERE c1 between 50 and 60) t1 FULL JOIN (SELECT t2.c1, t3.c1 FROM (SELECT c1 FROM ft4 WHERE c1 between 50 and 60) t2 FULL JOIN (SELECT c1 FROM ft5 WHERE c1 between 50 and 60) t3 ON (t2.c1 = t3.c1) WHERE t2.c1 IS NULL OR t2.c1 IS NOT NULL) ss(a, b) ON (t1.c1 = ss.a) ORDER BY t1.c1, ss.a, ss.b;
@@ -158,18 +146,6 @@
 +                                 Output: ft5.c1, ft5.*
 +                                 Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 4" WHERE ((c1 >= 50)) AND ((c1 <= 60))
 +(22 rows)
-#### 585 join
-# EXPLAIN (VERBOSE, COSTS OFF)
-# SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 FULL JOIN ft2 t2 ON (t1.c1 = t2.c1) RIGHT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10;
-                                                                                                    QUERY PLAN                                                                                                    
- -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-  Foreign Scan
-    Output: t1.c1, t2.c2, t3.c3
--   Relations: ((public.ft4 t3) LEFT JOIN (public.ft2 t2)) LEFT JOIN (public.ft2 t1)
--   Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM (("S 1"."T 3" r4 LEFT JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r4.c1)))) LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) LIMIT 10::bigint OFFSET 10::bigint
-+   Relations: (public.ft4 t3) LEFT JOIN ((public.ft2 t2) LEFT JOIN (public.ft2 t1))
-+   Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM ("S 1"."T 3" r4 LEFT JOIN ("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
- (4 rows)
 #### 681 param,join,output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT t1."C 1" FROM "S 1"."T 1" t1, LATERAL (SELECT DISTINCT t2.c1, t3.c1 FROM ft1 t2, ft2 t3 WHERE t2.c1 = t3.c1 AND t2.c2 = t1.c2) q ORDER BY t1."C 1" OFFSET 10 LIMIT 10;
@@ -749,10 +725,9 @@
  -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
   Foreign Scan
     Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3
--   Relations: ((((public.ft2) INNER JOIN (public.ft4)) SEMI JOIN (public.ft5)) INNER JOIN (public.ft5 ft5_1)) SEMI JOIN (public.ft4 ft4_1)
+    Relations: ((((public.ft2) INNER JOIN (public.ft4)) SEMI JOIN (public.ft5)) INNER JOIN (public.ft5 ft5_1)) SEMI JOIN (public.ft4 ft4_1)
 -   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 4" r8 ON (((r1.c2 <= r8.c1)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r8.c1 = r9.c1))) AND EXISTS (SELECT NULL FROM "S 1"."T 4" r7 WHERE ((r6.c1 = r7.c1))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
-+   Relations: ((((public.ft2) INNER JOIN (public.ft4)) INNER JOIN (public.ft5)) SEMI JOIN (public.ft5 ft5_1)) SEMI JOIN (public.ft4 ft4_1)
-+   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 4" r7 ON (((r1.c2 <= r7.c1)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r7.c1 = r9.c1))) AND EXISTS (SELECT NULL FROM "S 1"."T 4" r8 WHERE ((r1.c2 = r8.c1))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
++   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 4" r8 ON (((r1.c2 <= r8.c1)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r8.c1 = r9.c1))) AND EXISTS (SELECT NULL FROM "S 1"."T 4" r7 WHERE ((r1.c2 = r7.c1))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
  (4 rows)
 #### 1449 join,rtindex,columns
 # EXPLAIN (verbose, costs off)
@@ -772,10 +747,9 @@
 +---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
   Foreign Scan
     Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3
--   Relations: ((((public.ft2) INNER JOIN (public.ft4)) SEMI JOIN (public.ft2 ft2_1)) INNER JOIN (public.ft2 ft2_2)) SEMI JOIN (public.ft4 ft4_1)
+    Relations: ((((public.ft2) INNER JOIN (public.ft4)) SEMI JOIN (public.ft2 ft2_1)) INNER JOIN (public.ft2 ft2_2)) SEMI JOIN (public.ft4 ft4_1)
 -   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 1" r8 ON (((r1.c2 = r8.c2)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r1.c2 = r9.c2))) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r7 WHERE ((r7.c2 = r6.c2))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
-+   Relations: ((((public.ft2) INNER JOIN (public.ft4)) INNER JOIN (public.ft2 ft2_1)) SEMI JOIN (public.ft2 ft2_2)) SEMI JOIN (public.ft4 ft4_1)
-+   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r7."C 1", r7.c2, r7.c3, r7.c4, r7.c5, r7.c6, r7.c7, r7.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 1" r7 ON (((r1.c2 = r7.c2)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r1.c2 = r9.c2))) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r8 WHERE ((r8.c2 = r6.c2))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
++   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r8."C 1", r8.c2, r8.c3, r8.c4, r8.c5, r8.c6, r8.c7, r8.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 1" r8 ON (((r1.c2 = r8.c2)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r1.c2 = r9.c2))) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r7 WHERE ((r7.c2 = r6.c2))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
  (4 rows)
 #### 1473 join,output
 # EXPLAIN (verbose, costs off)
@@ -837,75 +811,6 @@
                             Output: ft5.*, ft5.c1
                             Remote SQL: SELECT c1, c2, c3 FROM "S 1"."T 4"
  (29 rows)
-#### 2452 rowmark,join,output,columns
-# explain (verbose, costs off)
-# select * from bar where f1 in (select f1 from foo2) for share;
-                                       QUERY PLAN                                      
- --------------------------------------------------------------------------------------
-  LockRows
-    Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.tableoid
-    ->  Hash Join
-          Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.tableoid
-          Inner Unique: true
-          Hash Cond: (bar.f1 = foo2.f1)
-          ->  Append
-                ->  Seq Scan on public.bar bar_1
-                      Output: bar_1.f1, bar_1.f2, bar_1.ctid, bar_1.*, bar_1.tableoid
-                ->  Foreign Scan on public.bar2 bar_2
-                      Output: bar_2.f1, bar_2.f2, bar_2.ctid, bar_2.*, bar_2.tableoid
-                      Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR SHARE
-          ->  Hash
--               Output: foo2.*, foo2.f1, foo2.tableoid
-+               Output: foo2.f1, foo2.*, foo2.tableoid
-                ->  HashAggregate
--                     Output: foo2.*, foo2.f1, foo2.tableoid
-+                     Output: foo2.f1, foo2.*, foo2.tableoid
-                      Group Key: foo2.f1
-                      ->  Append
-                            ->  Foreign Scan on public.foo2 foo2_1
--                                 Output: foo2_1.*, foo2_1.f1, foo2_1.tableoid
-+                                 Output: foo2_1.f1, foo2_1.*, foo2_1.tableoid
-                                  Remote SQL: SELECT f1, f2, f3 FROM public.loct1
-                            ->  Foreign Scan on public.foo2child foo2_2
--                                 Output: foo2_2.*, foo2_2.f1, foo2_2.tableoid
-+                                 Output: foo2_2.f1, foo2_2.*, foo2_2.tableoid
-                                  Remote SQL: SELECT f1, f2, f3 FROM public.loct4
- (24 rows)
-#### 2461 rowmark,join,output,columns
-# explain (verbose, costs off)
-# select * from bar where f1 in (select f1 from foo2) for share;
-                                            QUERY PLAN                                            
- -------------------------------------------------------------------------------------------------
-  LockRows
--   Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.ctid, foo2.tableoid
-+   Output: bar.f1, bar.f2, bar.ctid, foo2.ctid, bar.*, bar.tableoid, foo2.*, foo2.tableoid
-    ->  Hash Join
--         Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.ctid, foo2.tableoid
-+         Output: bar.f1, bar.f2, bar.ctid, foo2.ctid, bar.*, bar.tableoid, foo2.*, foo2.tableoid
-          Inner Unique: true
-          Hash Cond: (bar.f1 = foo2.f1)
-          ->  Append
-                ->  Seq Scan on public.bar bar_1
-                      Output: bar_1.f1, bar_1.f2, bar_1.ctid, bar_1.*, bar_1.tableoid
-                ->  Foreign Scan on public.bar2 bar_2
-                      Output: bar_2.f1, bar_2.f2, bar_2.ctid, bar_2.*, bar_2.tableoid
-                      Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR SHARE
-          ->  Hash
--               Output: foo2.*, foo2.f1, foo2.ctid, foo2.tableoid
-+               Output: foo2.ctid, foo2.f1, foo2.*, foo2.tableoid
-                ->  HashAggregate
--                     Output: foo2.*, foo2.f1, foo2.ctid, foo2.tableoid
-+                     Output: foo2.ctid, foo2.f1, foo2.*, foo2.tableoid
-                      Group Key: foo2.f1
-                      ->  Append
-                            ->  Foreign Scan on public.foo2 foo2_1
--                                 Output: foo2_1.*, foo2_1.f1, foo2_1.ctid, foo2_1.tableoid
-+                                 Output: foo2_1.ctid, foo2_1.f1, foo2_1.*, foo2_1.tableoid
-                                  Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
-                            ->  Seq Scan on public.foo2child foo2_2
--                                 Output: foo2_2.*, foo2_2.f1, foo2_2.ctid, foo2_2.tableoid
-+                                 Output: foo2_2.ctid, foo2_2.f1, foo2_2.*, foo2_2.tableoid
- (23 rows)
 #### 2722 inherit,output
 # explain (verbose, costs off)
 # update utrtest set a = 1 from (values (1), (2)) s(x) where a = s.x returning *;
