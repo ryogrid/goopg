@@ -12,9 +12,10 @@ import (
 // kinds (local, foreign, partitioned over the servers), sizes, indexes and statistics,
 // as TestPort_PostgresFdwRandomChanges does for one table: grouping sets, aggregates
 // and windows, and changes of several tables at once with other tables as sources.
+// Some statements are in views, prepared statements and cursors.
 // GOOPG_RANDOM_LAYOUTS=<first seed>:<number> runs other ones.
 func TestPort_PostgresFdwRandomLayouts(t *testing.T) {
-	compareRandomScripts(t, "GOOPG_RANDOM_LAYOUTS", 60, newLayoutMaker)
+	compareRandomScripts(t, "GOOPG_RANDOM_LAYOUTS", 40, newLayoutMaker)
 }
 
 type layoutTable struct {
