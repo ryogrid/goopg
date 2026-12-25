@@ -26,9 +26,9 @@ type arrayPositionInput struct {
 func parseArrayPositionInput(s string) (arrayPositionInput, error) {
 	in := arrayPositionInput{lower: 1}
 	s = strings.TrimSpace(s)
-	v, perr := array.Parse(s, ',')
-	if perr != nil {
-		return in, arrayInputError(perr, 0)
+	v, err := arrayValueOf(s, ',')
+	if err != nil {
+		return in, err
 	}
 	if len(v.Dims) > 1 {
 		return in, errMultiDimSearch()

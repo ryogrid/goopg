@@ -394,6 +394,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-55 (done) `FOR r IN query LOOP` in PL/pgSQL read the whole query before the first round: an endless query with EXIT in the loop took all memory, functions of the query ran for rows that the loop never reached; a loop without rows did not set its target to NULL
 - [x] P17-56 (done) INSERT ... VALUES ... ON CONFLICT DO UPDATE did not see the queries of its WITH clause (`relation does not exist`), and failed with `unexpected self-updated tuple` if such a query updates the same row; `WITH ordinality AS (...)` was a syntax error
 - [ ] P17-57 `WITH RECURSIVE ... SEARCH DEPTH|BREADTH FIRST BY` and `CYCLE` are syntax errors (rewriteSearchCycle.c)
+- [x] P17-58 (done) `unnest(indkey)`, `attnum = ANY (indkey)` and `array_position(indkey, attnum)` took an `int2vector` or `oidvector` for one text: the usual queries for the columns of a key returned nothing. `pg_input_is_valid('{1,x}', 'int[]')` was true
 - [ ] P17-44 COPY FROM into a partitioned table stops at the first bad row; PostgreSQL finds the partitions of a batch of rows before it stores them and may report the error of a later row (no wrong data)
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts

@@ -10501,7 +10501,11 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		v := rawOut[0]
 		if v.Kind == KindString {
 			s := v.StringValue()
-			if len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' {
+			vector := x.Quantified && !x.SplicedArray && (s == "" || isVectorText(s))
+			if vector && s == "" {
+				return nil, nil
+			}
+			if vector || len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' {
 				elems := parseTextArrayElems(s)
 				out := make([]Datum, len(elems))
 				for i, el := range elems {
@@ -12730,6 +12734,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			v := strings.TrimSpace(val.StringValue())
 			t := inputTypeName(typName.StringValue())
+			if strings.HasSuffix(t, "[]") {
+				message, _, _, err := inputError(ctx, val.StringValue(), t)
+				return NewBoolDatum(message == ""), err
+			}
 			switch t {
 			case "bool", "boolean":
 				return NewBoolDatum(isValidBoolInput(v)), nil
@@ -19874,6 +19882,13 @@ func parseTextArrayElemsDelim(s string, delim byte) []textArrayElem {
 		}
 	}
 	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+		if isVectorText(s) {
+			var elems []textArrayElem
+			for _, f := range strings.Fields(s) {
+				elems = append(elems, textArrayElem{Text: f})
+			}
+			return elems
+		}
 		return []textArrayElem{{Text: s}}
 	}
 	inner := s[1 : len(s)-1]
@@ -20225,12 +20240,15 @@ func castSourceVector(x *optimizer.CastExpr, v Datum) string {
 		return "oid[]"
 	case "int2", "int2[]", "oid", "oid[]":
 		// Such vectors as pg_index.indkey are declared as arrays.
-		if s := v.StringValue(); s != "" && strings.Trim(s, "0123456789 ") == "" {
+		if isVectorText(v.StringValue()) {
 			return strings.TrimSuffix(from, "[]") + "[]"
 		}
 	}
 	return ""
 }
+
+// isVectorText tells whether s is the text of an int2vector or oidvector.
+func isVectorText(s string) bool { return s != "" && strings.Trim(s, "-0123456789 ") == "" }
 
 // vectorArrayText is the array with the elements of an int2vector or oidvector; they
 // count from 0.
