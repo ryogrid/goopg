@@ -743,7 +743,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 				ri.onlyBesideRel = r
 				for _, sj := range sjis {
 					if sj.Jointype == parser.JoinSemi && sj.SynRighthand == r {
-						ri.semiLefthand = sj.MinLefthand
+						ri.semiLeft = sj.MinLefthand
 					}
 				}
 				s.semiDerivedRHS |= r

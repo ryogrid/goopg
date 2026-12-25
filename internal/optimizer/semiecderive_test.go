@@ -77,7 +77,7 @@ func TestSemiJoinEqualityJoinsEquivalenceClass(t *testing.T) {
 	const relOther = RelSet(8)
 	for _, ri := range l.all {
 		if ri.clause == Expr(d) {
-			ri.semiLefthand = relA
+			ri.semiLeft = relA
 		}
 	}
 	if !has(l.clausesFor(relOther|relR, relB)) {
