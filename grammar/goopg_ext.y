@@ -1906,7 +1906,7 @@ fn_type:
 	| column_type_ref '%' TYPE_P   { $$ = &typeWithArgs{ct: castType{name: typeOfColumn($1)}, column: $1} }
 
 /* func_type's type_function_name attrs, of a column. An unreserved keyword as the first
-   name, which PostgreSQL takes, conflicts with the attributes after the last type. */
+   name conflicts with the attributes after the last type: columnTypeRef makes it an IDENT. */
 column_type_ref:
 		IDENT '.' ColId                             { $$ = []string{$1, $3} }
 	| IDENT '.' ColId '.' ColId                     { $$ = []string{$1, $3, $5} }
