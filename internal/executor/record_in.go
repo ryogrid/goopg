@@ -32,7 +32,7 @@ func compositeCastTarget(ctx *Context, targetType string) ([]catalog.Column, boo
 	if oid := catalog.TypeNameToOID(base); oid != catalog.OIDText || base == "text" {
 		return nil, false
 	}
-	return catalog.CompositeColumns(ctxPlanCatalogBase(ctx), catalog.Type{Name: targetType})
+	return catalog.OwnCompositeColumns(ctxPlanCatalogBase(ctx), catalog.Type{Name: targetType})
 }
 
 // columnTypeName is the name by which the functions here find the type of a column. The

@@ -1,0 +1,23 @@
+-- a function that returns a domain over a composite type gives columns in FROM
+create type ct as (a int, b text); create domain cd as ct check ((value).a > 0); create domain cd2 as cd;
+create function f1() returns cd language plpgsql as 'begin return row(1,''x''::text); end'; create function f2() returns setof cd language plpgsql as 'begin return next row(1,''x''::text)::cd; return next null; return next row(2,null::text)::cd; end';
+create function f3() returns cd2 language sql as 'select row(3,''z''::text)::cd2'; create function f4() returns setof cd language sql as 'select 1, ''q''::text union all select 2, ''r''';
+create function f5(cd) returns text language sql as 'select ($1).b'; create function f6() returns cd language plpgsql as 'begin return row(-1,''x''::text); end'; create function f7() returns cd language plpgsql as 'begin return null; end';
+select * from f1(); select * from f2(); select * from f3(); select * from f4(); select f1(), f2(); select (f1()).*; select (f1()).b;
+select x from f1() x; select x, x.a from f2() x; select f.b, count(*) from f2() f group by 1 order by 1; select * from f1() as t(u, v); select * from f1() with ordinality; select * from f6(); select * from f7(); select * from f2() with ordinality as z(p,q,r);
+select pg_typeof(x), pg_typeof(f1()), pg_typeof((f1()).a) from f1() x; select f5(x) from f1() x; select f5(f1()); create view v as select * from f1(); select * from v;
+create table t(c cd); insert into t select f1(); insert into t values (row(-1,'n')); select (c).a, (c).* from t; select t.c, u.* from t, lateral f1() u; select a from f1() where b = 'x';
+drop view v; drop table t; drop domain cd cascade; drop type ct cascade;
+create type ct as (a int, b text); create domain cd as ct check ((value).a > 0); create domain cn as ct not null check ((value).b <> 'q');
+create function n1() returns cn language plpgsql as 'begin return null; end'; create function n2() returns cn language plpgsql as 'declare r cn := row(1,''x''::text); begin r.b := ''q''; return r; end';
+create function n3() returns setof cd language plpgsql as 'begin return next row(-1,''x''::text); end'; create function n4() returns setof cn language plpgsql as 'begin return next null; end'; create function n5() returns setof cd language plpgsql as 'declare r ct; begin r.a := -4; return next r; end';
+create function n6() returns setof cd language plpgsql as 'begin return query select -4, ''x''::text; end'; create function n7() returns cn language plpgsql as 'declare r ct; begin return r; end'; create function n8() returns cn language plpgsql as 'declare r record; begin select 1 as a, ''q''::text as b into r; return r; end';
+create function n9(out x cd) language plpgsql as 'begin x := row(1,''z''::text); end'; create function n10(out x cd, out y int) language plpgsql as 'begin x := row(1,''z''::text); y := 3; end'; create function n11(cd) returns cd language plpgsql as 'begin $1.a := $1.a - 5; return $1; end'; create function n12() returns cd language plpgsql as 'declare r ct; begin r := row(-3, ''w''); return r; end';
+select * from n1(); select n1(); select * from n2(); select * from n3(); select * from n4(); select * from n5(); select * from n6(); select * from n7(); select n7(); select * from n8(); select n8();
+select * from n9(); select * from n10(); select n10(); select n11(row(9,'c')::cd); select n11(row(1,'c')::cd); select * from n12(); select n3(); select n5(); select n6();
+do $$ declare r record; d cd; begin for r in select * from n9() loop raise notice '% %', r.a, r.b; end loop; select * into d from n9(); raise notice '%', d; for d in select * from n9() loop raise notice '%', d.b; end loop; end $$;
+create function m1() returns cd language sql as 'select 1, ''q''::text'; create function m2() returns cd language sql as 'select row(1, ''q''::text)'; create function m3() returns cd language sql as 'select row(1, ''q'')::ct'; create function m4() returns cd language sql as 'select row(-1, ''q'')::ct'; create function m5() returns setof cd language sql as 'select null::cd';
+select * from m2(); select * from m3(); select m3(); select * from m5();
+select row_to_json(row(1,'x')::cd), to_jsonb(row(1,'x')::cd); select row(1,'x')::cd = row(1,'x')::ct, row(1,'x')::cd is null; select (row(1,'x')::cd).b;
+drop type ct cascade;
+create function s1() returns setof int language sql as 'select 1, 2'; create function s2() returns setof text language sql as 'select 1'; create function s3() returns table(a int) language sql as 'select 1'; drop function s3;

@@ -1231,7 +1231,7 @@ func sqlResultIsRecord(ctx *Context, r *catalog.Routine, sch optimizer.Schema) b
 		return false
 	}
 	n := 0
-	if cols, ok := catalog.CompositeColumns(ctxPlanCatalog(ctx), r.ReturnType); ok {
+	if cols, ok := catalog.OwnCompositeColumns(ctxPlanCatalog(ctx), r.ReturnType); ok {
 		n = len(cols)
 	}
 	if n == 0 || len(sch) != n {
@@ -1252,7 +1252,7 @@ func castSQLResult(ctx *Context, r *catalog.Routine, node optimizer.Node) (optim
 	types := []catalog.Type{normalizeCatalogType(r.ReturnType)}
 	if out := routineOutTypes(r); len(out) > 1 {
 		types = out
-	} else if cols, ok := catalog.CompositeColumns(ctxPlanCatalog(ctx), r.ReturnType); ok && len(cols) == n {
+	} else if cols, ok := catalog.OwnCompositeColumns(ctxPlanCatalog(ctx), r.ReturnType); ok && len(cols) == n {
 		types = types[:0]
 		for _, c := range cols {
 			types = append(types, c.Type)
@@ -1269,7 +1269,7 @@ func castSQLResult(ctx *Context, r *catalog.Routine, node optimizer.Node) (optim
 // sqlResultRecord is the text of a row for which sqlResultIsRecord holds.
 func sqlResultRecord(ctx, child *Context, r *catalog.Routine, sch optimizer.Schema, row Row) (string, error) {
 	if routineOutParamCount(r) <= 1 {
-		if cols, ok := catalog.CompositeColumns(ctxPlanCatalog(child), r.ReturnType); ok && len(cols) == len(row) {
+		if cols, ok := catalog.OwnCompositeColumns(ctxPlanCatalog(child), r.ReturnType); ok && len(cols) == len(row) {
 			if err := checkDomainConstraintsForRow(ctx, cols, row); err != nil {
 				return "", err
 			}
@@ -2194,6 +2194,15 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			return ctx.withErrContext(err)
 		}
 		if v, done, err := frame.returnedRow(ctx, r, s.Expr, "returned record type does not match expected record type", casting); done {
+			if err == nil {
+				var dom *domainChecker
+				if dom, err = domainOfType(ctx, r.ReturnType.Name); dom != nil {
+					err = dom.check(ctx, v)
+				}
+				if err != nil {
+					err = casting(err)
+				}
+			}
 			return v, flowReturn, err
 		}
 		v, err := evalPLpgSQLAssigned(s.Expr, r.ReturnType, frame, ctx, true)
@@ -2341,13 +2350,8 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 					}
 					frame.returnNextRows = append(frame.returnNextRows, v)
 				} else if len(row) > 0 {
-					// The row is a record.
-					v, _, rerr := coerceDomains(ctx, NewStringDatum(recordOf(ctx, schemaTypes(op.Schema()), row)), r.ReturnType, false, 0)
-					if rerr != nil {
-						op.Close()
-						return rerr
-					}
-					frame.returnNextRows = append(frame.returnNextRows, v)
+					// The row is a record. PostgreSQL does not check a domain over it.
+					frame.returnNextRows = append(frame.returnNextRows, NewStringDatum(recordOf(ctx, schemaTypes(op.Schema()), row)))
 				}
 			}
 			op.Close()

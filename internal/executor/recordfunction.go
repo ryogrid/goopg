@@ -249,7 +249,7 @@ func (f *plpgsqlFrame) returnedRow(ctx *Context, r *catalog.Routine, e parser.Ex
 		return NullDatum, false, nil
 	}
 	if rec == nil {
-		cols, ok := compositeCastTarget(ctx, columnTypeName(ctx, r.ReturnType))
+		cols, ok := catalog.CompositeColumns(ctxPlanCatalogBase(ctx), r.ReturnType)
 		if !ok {
 			return NullDatum, false, nil
 		}

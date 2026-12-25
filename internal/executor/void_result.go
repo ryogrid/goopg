@@ -12,9 +12,9 @@ var voidDatum = NewStringDatum("")
 
 // returnsVoid reports whether the built-in call x, which gave NULL, stands for a function
 // that returns void. A strict one gives NULL for a NULL argument.
-func returnsVoid(x *optimizer.FuncCall, slot SlotView, ctx *Context) bool {
+func returnsVoid(x *optimizer.FuncCall, slot SlotView, ctx *Context) (bool, error) {
 	if x.RoutineOID != 0 {
-		return false
+		return false, nil
 	}
 	name := strings.TrimPrefix(x.Name, "pg_catalog.")
 	// ExprType is slow for the many NULLs of other functions.
@@ -22,16 +22,16 @@ func returnsVoid(x *optimizer.FuncCall, slot SlotView, ctx *Context) bool {
 		switch name {
 		case "setseed", "lo_put", "brin_desummarize_range", "bt_index_check", "bt_index_parent_check":
 		default:
-			return false
+			return false, nil
 		}
 	}
 	if x.ResultType != "void" && optimizer.ExprType(x).Name != "void" {
-		return false
+		return false, nil
 	}
 	switch name {
 	case "pg_notify", "pg_clear_attribute_stats", "pg_clear_relation_stats", "pg_stat_reset_replication_slot",
 		"pg_stat_reset_shared", "pg_stat_reset_slru", "pg_stat_reset_subscription_stats":
-		return true // not strict
+		return true, nil // not strict
 	}
 	for _, a := range x.Args {
 		for {
@@ -44,11 +44,11 @@ func returnsVoid(x *optimizer.FuncCall, slot SlotView, ctx *Context) bool {
 		switch a.(type) {
 		case *optimizer.NullConst, *optimizer.ParamRef, *optimizer.ColumnRef: // others may not be evaluated twice
 			if d, err := evalExprSlot(a, slot, ctx); err != nil || d.IsNull() {
-				return false
+				return false, err
 			}
 		}
 	}
-	return true
+	return true, nil
 }
 
 // sleepUntil is pg_sleep_for(interval) and pg_sleep_until(timestamptz).

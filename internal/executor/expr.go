@@ -869,8 +869,10 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		return result, nil
 	case *optimizer.FuncCall:
 		d, err := evalFuncCall(x, slot, ctx)
-		if d.Kind == KindNull && err == nil && returnsVoid(x, slot, ctx) {
-			return voidDatum, nil
+		if d.Kind == KindNull && err == nil {
+			if void, err := returnsVoid(x, slot, ctx); err != nil || void {
+				return voidDatum, err
+			}
 		}
 		return d, err
 	case *optimizer.IsNullExpr:

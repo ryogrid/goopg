@@ -17273,8 +17273,14 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 		case *parser.SelectStmt:
 			// A record or composite result takes several columns
 			// (check_sql_fn_retval); only a scalar result is checked here.
-			rowResult := o.ctx.Catalog != nil && isRowType(o.ctx, catalog.Type{Name: retTypeRaw})
-			if !s.ReturnsSet && !rowResult {
+			rowResult := strings.EqualFold(retTypeRaw, "record")
+			if o.ctx.Catalog != nil && !rowResult {
+				_, rowResult = catalog.OwnCompositeColumns(ctxPlanCatalogBase(o.ctx), catalog.Type{Name: retTypeRaw})
+			}
+			for _, a := range s.Args {
+				rowResult = rowResult || s.ReturnsSet && (a.Mode == parser.FuncArgOut || a.Mode == parser.FuncArgInout)
+			}
+			if !rowResult {
 				// Check column count for scalar returns.
 				nTargets := len(l.Targets)
 				if l.ValuesRows != nil && len(l.Targets) == 0 {

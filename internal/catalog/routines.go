@@ -1357,8 +1357,26 @@ func (rs *Routines) LookupDropCandidates(name parser.ObjectName, args []parser.F
 }
 
 // CompositeColumns lists the fields of a composite type: CREATE TYPE ... AS (...),
-// or the row type of a table or view.
+// or the row type of a table or view. A domain has those of its base type.
 func CompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
+	if cols, ok := OwnCompositeColumns(cat, typ); ok || cat == nil || typ.IsArray || typ.Name == "" {
+		return cols, ok
+	}
+	im := BaseInMemory(cat)
+	if im == nil {
+		return nil, false
+	}
+	if _, ok := BuiltinTypeOIDByFormatName(typ.Name); ok {
+		return nil, false
+	}
+	if d, ok := im.LookupDomain(typ.Name); ok && !d.Base.IsArray && d.Base.Name != typ.Name {
+		return CompositeColumns(cat, d.Base)
+	}
+	return nil, false
+}
+
+// OwnCompositeColumns is CompositeColumns for a composite type itself, not for a domain.
+func OwnCompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
 	if cat == nil || typ.IsArray || typ.Name == "" {
 		return nil, false
 	}
@@ -1386,7 +1404,7 @@ func CompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
 	}
 	if rel.Schema != "" { // the registry of CREATE TYPE has names without a schema
 		if fs := cat.LookupCompositeTypeFields(rel.Name); len(fs) > 0 {
-			return CompositeColumns(cat, Type{Name: rel.Name})
+			return OwnCompositeColumns(cat, Type{Name: rel.Name})
 		}
 	}
 	return nil, false
