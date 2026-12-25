@@ -49,7 +49,9 @@ type planCache struct {
 	// results has the columns of statements whose plan is not cached
 	// (resultDesc of CachedPlanSource), for Describe.
 	results statementCache[resultFields]
-	shards [planCacheNumShards]planCacheShard
+	// personal, if set, reports that a plan is not for all sessions now.
+	personal func() bool
+	shards   [planCacheNumShards]planCacheShard
 	// doorkeeper is the admission filter (perf-optimize-take3/06 candidate H).
 	// Lock-free: one atomic Swap per Put.
 	doorkeeper [planCacheDoorkeeperSize]atomic.Uint64
@@ -154,6 +156,9 @@ func (pc *planCache) Get(key string) (optimizer.Node, []optimizer.PlanRelation, 
 }
 
 func (pc *planCache) lookup(key string) (cachedPlan, bool) {
+	if pc.personal != nil && pc.personal() {
+		return cachedPlan{}, false
+	}
 	s := &pc.shards[shardIndex(key)]
 	s.mu.RLock()
 	e, ok := s.entries[key]
@@ -189,6 +194,9 @@ func (pc *planCache) Put(key string, node optimizer.Node, epoch uint64) {
 
 // store is Put for a key that is known to come again.
 func (pc *planCache) store(key string, node optimizer.Node, epoch uint64) {
+	if pc.personal != nil && pc.personal() {
+		return
+	}
 	e := cachedPlan{node, optimizer.PlanRelations(node), epoch, optimizer.PlanIgnoresValues(node)}
 	s := &pc.shards[shardIndex(key)]
 	s.mu.Lock()
