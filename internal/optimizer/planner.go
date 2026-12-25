@@ -2554,7 +2554,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// it with a heuristic index scan that never competed on cost.
 		if isSimpleSingle && whereQual != nil && len(ctx.pulledDerived) == 0 && planIsBareSeqScanTree(node) {
 			onlyFrom := len(s.From) == 1 && s.From[0].Only
-			if whereForIndex := injectLikeRangePredicates(whereQual); whereForIndex != whereQual {
+			if whereForIndex := injectLikeRangePredicates(whereQual, ctx.isByteaColumn); whereForIndex != whereQual {
 				if idxNode, ok, err := planIndexScanFromWhere(whereForIndex, ctx, cat, !onlyFrom); err != nil {
 					return nil, err
 				} else if ok {
@@ -11975,10 +11975,6 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 			}
 			out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
 		}
-		if err := coerceCaseLiterals(win.input.cat, out); err != nil {
-			return nil, err
-		}
-		coerceCaseOperands(out)
 		if x.Else != nil {
 			els, err := resolveExprAfterWindow(x.Else, win)
 			if err != nil {
@@ -11986,6 +11982,10 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 			}
 			out.Else = els
 		}
+		if err := coerceCaseLiterals(win.input.cat, out); err != nil {
+			return nil, err
+		}
+		coerceCaseOperands(out)
 		return out, nil
 	case *parser.FuncCall:
 		if x.Over != nil {
@@ -20414,6 +20414,12 @@ func buildAnalyzerOuterScope(ctx *resolveContext) *analyzer.OuterScope {
 // (planstate.go), read through planParentOf(cat). It was the package-level
 // planParent, which concurrent sessions swapped under each other (P0-E8).
 
+// isByteaColumn says that a column of the query has the type bytea.
+func (ctx *resolveContext) isByteaColumn(c *parser.ColumnRef) bool {
+	e, err := resolveExpr(c, ctx)
+	return err == nil && strings.EqualFold(exprType(e).Name, "bytea")
+}
+
 // resolveCaseExpr translates a parser CaseExpr into a planner
 // CaseExpr, recursively resolving each Operand / When / Then /
 // Else expression in `ctx`.
@@ -20445,10 +20451,6 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 		}
 		out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
 	}
-	if err := coerceCaseLiterals(ctx.cat, out); err != nil {
-		return nil, err
-	}
-	coerceCaseOperands(out)
 	if x.Else != nil {
 		els, err := resolveExpr(x.Else, ctx)
 		if err != nil {
@@ -20456,6 +20458,10 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 		}
 		out.Else = els
 	}
+	if err := coerceCaseLiterals(ctx.cat, out); err != nil {
+		return nil, err
+	}
+	coerceCaseOperands(out)
 	return out, nil
 }
 
@@ -20490,10 +20496,6 @@ func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (E
 		}
 		out.Whens = append(out.Whens, CaseWhen{When: when, Then: then})
 	}
-	if err := coerceCaseLiterals(agg.cat, out); err != nil {
-		return nil, err
-	}
-	coerceCaseOperands(out)
 	if x.Else != nil {
 		els, err := resolveExprAfterAggregate(x.Else, agg)
 		if err != nil {
@@ -20501,6 +20503,10 @@ func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (E
 		}
 		out.Else = els
 	}
+	if err := coerceCaseLiterals(agg.cat, out); err != nil {
+		return nil, err
+	}
+	coerceCaseOperands(out)
 	return out, nil
 }
 

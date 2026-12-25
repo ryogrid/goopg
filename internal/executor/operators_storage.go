@@ -2779,7 +2779,9 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			// apply AdjustIntervalForTypmod exactly as interval_in does at input.
 			v := row[i]
 			if v.Kind == KindString {
-				v = NewStringDatum(intervalBody(ctx, v.StringValue()))
+				if v, cerr = evalCast(v, "interval", pos, ctx); cerr != nil {
+					return cerr
+				}
 			}
 			coerced, cerr = roundIntervalDatumToTypmod(v, intervalColumnTypmod(col.Type))
 		case "numeric", "decimal":
@@ -2807,7 +2809,7 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			var text string
 			text, cerr = coerceTextLikeDatum(col.Type, row[i])
 			coerced = NewStringDatum(text)
-		case "uuid", "jsonb":
+		case "uuid", "jsonb", "bytea":
 			if row[i].Kind != KindString {
 				continue
 			}

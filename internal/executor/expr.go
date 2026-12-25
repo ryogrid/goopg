@@ -15278,6 +15278,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e1 != nil || e2 != nil || s.IsNull() || sub.IsNull() {
 				return NullDatum, cmp.Or(e1, e2)
 			}
+			if s.Kind == KindBytes && sub.Kind == KindBytes { // byteapos
+				return NewIntDatum(int64(bytes.Index(s.BytesValue(), sub.BytesValue()) + 1)), nil
+			}
 			idx := strings.Index(s.StringValue(), sub.StringValue())
 			if idx < 0 {
 				return Datum{Kind: KindInt, Int: 0}, nil
