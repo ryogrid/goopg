@@ -1061,6 +1061,9 @@ type rangeBinding struct {
 	// base, if set, is the table that table shows under other names. Plans use
 	// the names of base.
 	base *catalog.Table
+	// rowNames is the view under column aliases, whose plan has the aliases: they do not
+	// rename the fields of its rows.
+	rowNames *catalog.Table
 	// star, if set, lists the columns of `*` and of the whole row, which are
 	// in another order than table's.
 	star []int
@@ -6090,6 +6093,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		restoreOwner()
 		if err != nil {
 			return nil, rangeBinding{}, err
+		}
+		if len(rv.Columns) > 0 {
+			vb.rowNames = tbl
 		}
 		// PostgreSQL runs a view's underlying-table reads as the view owner
 		// (security-definer-like), not the querying role, unless the view
@@ -18276,6 +18282,8 @@ func (b *rangeBinding) wholeRow(pos int, ctx *resolveContext, level int) (Expr, 
 		if b.base != nil {
 			row.Aliases = append(row.Aliases, c.Name)
 			name = b.base.Columns[i].Name // a composite type keeps its names
+		} else if b.rowNames != nil {
+			name = b.rowNames.Columns[i].Name
 		}
 		row.FieldNames = append(row.FieldNames, name)
 	}
@@ -18560,7 +18568,11 @@ func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	if called || callsRoutine(t.Expr) { // e may be its body
 		return cmp.Or(parser.FigureIndexColname(t.Expr), "?column?"), exprType(e)
 	}
-	switch t.Expr.(type) {
+	switch x := t.Expr.(type) {
+	case *parser.FuncCall: // a user's function with the name of a built-in one: e can be its body
+		if _, same := e.(*FuncCall); !same && x.Operator == nil && x.Name.Name != "" {
+			return parser.FigureIndexColname(t.Expr), exprType(e)
+		}
 	case *parser.ParamRef: // e is its value in a custom plan
 		return "?column?", exprType(e)
 	case *parser.CaseExpr, *parser.CollateExpr:
