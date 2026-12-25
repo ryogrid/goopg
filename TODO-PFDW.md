@@ -172,6 +172,8 @@ table); joins and aggregates are done above the Append, not per shard.
   against 0.27 s
 - [x] S-15 (done) Q18 as written on the coordinator: 5.1 G instead of 12.0 G instructions for 1.2 million fetched rows of scale factor 0.2
 - [ ] S-18 (first) Memory and spilling of Q18 at scale factor 1, on shard and coordinator
+- [ ] S-19 COPY FROM and INSERT ... SELECT write one WAL record per row, PostgreSQL one per page (`heap_multi_insert`, XLOG_HEAP2_MULTI_INSERT): 2.5
+  of the 12.1 G instructions of a COPY of 400000 rows of lineitem, and the larger part of its WAL
 - [ ] S-11 Custom plans for prepared statements as in `plancache.c` (`choose_custom_plan`, `plan_cache_mode`); goopg has generic
   plans only, so with `enable_partitionwise_join = on` a prepared join with `key = $1` asks all shards; before S-9
 
@@ -555,6 +557,7 @@ data directories of older versions (P14-22 and the like come last).
 
 - [ ] P14-94 `VACUUM FULL` removes dead rows but does not write the table and its indexes anew: the pages with rows stay as they are and the indexes keep their size (`cluster_rel`; `CLUSTER` is the same work with an order). Nothing of sharding needs it
 - [x] P14-99 `REINDEX CONCURRENTLY` lost rows: goopg has no second scan of the table (`index_validate`), and rows that other sessions inserted or updated during the build were missing in the new index — wrong answers of index scans, duplicates in unique indexes. The build now holds ShareLock to the commit, as `CREATE INDEX CONCURRENTLY` did already. `REINDEX` of a partitioned table or index did nothing at all; it now rebuilds the indexes of the partitions, and this and the SCHEMA and DATABASE forms commit after each relation
+- [ ] P14-110 `CREATE TABLE x (a int REFERENCES nowhere)` succeeds and leaves a constraint without a table; PostgreSQL: 42P01
 - [ ] P14-100 Both CONCURRENTLY forms therefore stop writers for the time of the build, where PostgreSQL lets them go on; a transaction that has read by the index and then writes can end in a deadlock with it. Needs: the new index in the catalog, not ready, then ready but not valid and kept up by writers; waits for lockers between the steps; a second scan that adds the TIDs that are missing, with the check of unique keys; a wait for older snapshots; the swap (`DefineIndex`, `ReindexRelationConcurrently`)
 - [x] P14-101 btree indexes merged keys that are equal but not the same into one posting list. They follow `_bt_allequalimage` now: `numeric`, `double precision`, `real`, `jsonb`, nondeterministic collations and the like have no posting lists, as in PostgreSQL (`index_equal_not_same`)
 - [ ] P14-18 Before-images for the remaining registries, one commit each (§8)

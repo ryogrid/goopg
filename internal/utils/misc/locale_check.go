@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -20,8 +21,16 @@ import (
 // locale-archive — with the codeset normalised the way glibc's
 // _nl_normalize_codeset does ("UTF-8" → "utf8").
 
-// localeDir is glibc's compiled-locale directory (LOCALEDIR /usr/lib/locale).
-var localeDir = "/usr/lib/locale"
+var localeDir = localeDirOf(runtime.GOOS)
+
+// localeDirOf is the directory setlocale reads: glibc's compiled locales, or macOS's and the
+// BSDs' /usr/share/locale, which has a directory with the full name (en_US.UTF-8).
+func localeDirOf(goos string) string {
+	if goos == "linux" {
+		return "/usr/lib/locale"
+	}
+	return "/usr/share/locale"
+}
 
 var (
 	archiveOnce  sync.Once

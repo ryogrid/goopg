@@ -1,0 +1,133 @@
+-- The key of a remote semi join is only fetched if something above reads it, also if the
+-- subquery has conditions of its own, and for the partitions of a join.
+SET client_min_messages = warning;
+SET
+CREATE EXTENSION postgres_fdw;
+CREATE EXTENSION
+DO $$ BEGIN
+  EXECUTE format('CREATE SERVER s FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', port %L, dbname %L, use_remote_estimate ''true'')', current_setting('port'), current_database());
+  EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER s OPTIONS (user %L, password_required ''false'')', current_user);
+END $$;
+DO
+CREATE SCHEMA r;
+CREATE SCHEMA
+create table r.o0 as select g as k, g % 5 as p, g % 7 as d from generate_series(1,2000) g where g % 2 = 0; create table r.o1 as select g as k, g % 5 as p, g % 7 as d from generate_series(1,2000) g where g % 2 = 1;
+SELECT 1000
+SELECT 1000
+create table r.l0 as select o.k, n, (o.k + n) % 11 as a, (o.k * n) % 13 as b from r.o0 o, generate_series(1,4) n; create table r.l1 as select o.k, n, (o.k + n) % 11 as a, (o.k * n) % 13 as b from r.o1 o, generate_series(1,4) n;
+SELECT 4000
+SELECT 4000
+create index on r.l0(k); create index on r.l1(k); create index on r.o0(k); create index on r.o1(k); analyze r.o0, r.o1, r.l0, r.l1;
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+ANALYZE
+create table o(k int, p int, d int) partition by range (k); create table l(k int, n int, a int, b int) partition by range (k);
+CREATE TABLE
+CREATE TABLE
+create foreign table o0 partition of o for values from (minvalue) to (100000) server s options (schema_name 'r', table_name 'o0'); create foreign table o1 partition of o for values from (100000) to (maxvalue) server s options (schema_name 'r', table_name 'o1');
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+create foreign table l0 partition of l for values from (minvalue) to (100000) server s options (schema_name 'r', table_name 'l0'); create foreign table l1 partition of l for values from (100000) to (maxvalue) server s options (schema_name 'r', table_name 'l1');
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE
+analyze o, l;
+ANALYZE
+explain (verbose, costs off) select p from o0 where exists (select * from l0 where l0.k = o0.k and a < b);
+                                                        QUERY PLAN                                                        
+--------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: o0.p
+   Relations: (public.o0) SEMI JOIN (public.l0)
+   Remote SQL: SELECT r1.p FROM r.o0 r1 WHERE EXISTS (SELECT NULL FROM r.l0 r2 WHERE ((r2.a < r2.b)) AND ((r1.k = r2.k)))
+(4 rows)
+
+explain (verbose, costs off) select p from o0 where k in (select k from l0 where a < b and n > 1);
+                                                                QUERY PLAN                                                                 
+-------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: o0.p
+   Relations: (public.o0) SEMI JOIN (public.l0)
+   Remote SQL: SELECT r1.p FROM r.o0 r1 WHERE EXISTS (SELECT NULL FROM r.l0 r3 WHERE ((r3.a < r3.b)) AND ((r3.n > 1)) AND ((r1.k = r3.k)))
+(4 rows)
+
+explain (verbose, costs off) select p, k from o0 where exists (select 1 from l0 where l0.k = o0.k and a < b);
+                                                           QUERY PLAN                                                           
+--------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: o0.p, o0.k
+   Relations: (public.o0) SEMI JOIN (public.l0)
+   Remote SQL: SELECT r1.p, r1.k FROM r.o0 r1 WHERE EXISTS (SELECT NULL FROM r.l0 r2 WHERE ((r2.a < r2.b)) AND ((r1.k = r2.k)))
+(4 rows)
+
+explain (verbose, costs off) select p from o0 where exists (select 1 from l0 where l0.k = o0.k and a < b) and d < 3 order by k;
+                                                                                  QUERY PLAN                                                                                  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: o0.p, o0.k
+   Relations: (public.o0) SEMI JOIN (public.l0)
+   Remote SQL: SELECT r1.p, r1.k FROM r.o0 r1 WHERE ((r1.d < 3)) AND EXISTS (SELECT NULL FROM r.l0 r2 WHERE ((r2.a < r2.b)) AND ((r1.k = r2.k))) ORDER BY r1.k ASC NULLS LAST
+(4 rows)
+
+explain (verbose, costs off) select p from o0 where exists (select 1 from l0 where l0.k = o0.k and a < b) and k + random() > 0;
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------------------------
+ Hash Right Semi Join
+   Output: o0.p
+   Hash Cond: (l0.k = o0.k)
+   ->  Foreign Scan on public.l0
+         Output: l0.k, l0.n, l0.a, l0.b
+         Remote SQL: SELECT k FROM r.l0 WHERE ((a < b))
+   ->  Hash
+         Output: o0.p, o0.k
+         ->  Foreign Scan on public.o0
+               Output: o0.p, o0.k
+               Filter: (((o0.k)::double precision + random()) > '0'::double precision)
+               Remote SQL: SELECT k, p FROM r.o0
+(12 rows)
+
+select count(*), sum(p) from o0 where exists (select * from l0 where l0.k = o0.k and a < b);
+ count | sum  
+-------+------
+   847 | 1688
+(1 row)
+
+select p, count(*) from (select p from o0 where k in (select k from l0 where a < b and n > 1) offset 0) x group by p order by p;
+ p | count 
+---+-------
+ 0 |   164
+ 1 |   164
+ 2 |   164
+ 3 |   163
+ 4 |   164
+(5 rows)
+
+set enable_partitionwise_join = on;
+SET
+explain (verbose, costs off) select p from o where exists (select * from l where l.k = o.k and a < b);
+                                                           QUERY PLAN                                                           
+--------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Foreign Scan
+         Output: o_1.p
+         Relations: (public.o0 o_1) SEMI JOIN (public.l0 l_1)
+         Remote SQL: SELECT r3.p FROM r.o0 r3 WHERE EXISTS (SELECT NULL FROM r.l0 r5 WHERE ((r5.a < r5.b)) AND ((r3.k = r5.k)))
+   ->  Foreign Scan
+         Output: o_2.p
+         Relations: (public.o1 o_2) SEMI JOIN (public.l1 l_2)
+         Remote SQL: SELECT r4.p FROM r.o1 r4 WHERE EXISTS (SELECT NULL FROM r.l1 r6 WHERE ((r6.a < r6.b)) AND ((r4.k = r6.k)))
+(9 rows)
+
+select sum(p), count(*) from (select p from o where exists (select * from l where l.k = o.k and a < b) offset 0) x;
+ sum  | count 
+------+-------
+ 3386 |  1693
+(1 row)
+
+select sum(p), count(*) from (select p from o0 where not exists (select * from l0 where l0.k = o0.k and a < b) offset 0) x;
+ sum | count 
+-----+-------
+ 312 |   153
+(1 row)
+

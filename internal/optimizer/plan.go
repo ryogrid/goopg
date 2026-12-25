@@ -423,6 +423,7 @@ type ExistsExpr struct {
 	// leading NULLs, and PARAM_EXEC lowering subtracts it from the host
 	// arguments it builds. 0 everywhere else.
 	OuterRowPad int
+	draft       bool // Plan was made with FdwEnv.Draft
 }
 
 func (e *ExistsExpr) Pos() int { return e.pos }

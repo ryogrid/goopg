@@ -5002,14 +5002,15 @@ func roundFloatToInt(d Datum, pos int) (int64, error) {
 		return 0, &ExecError{Code: "22P02", Pos: pos,
 			Message: fmt.Sprintf("invalid float value for integer cast: %s", text)}
 	}
-	// Check for NaN and out-of-range before converting to int64.
-	if math.IsNaN(f) || math.IsInf(f, 0) || f > float64(math.MaxInt64) || f < float64(math.MinInt64) {
+	// Check for NaN and out-of-range before converting to int64: what the conversion gives
+	// for 2^63, which is what MaxInt64 is as a float64, depends on the processor.
+	if math.IsNaN(f) || math.IsInf(f, 0) || f >= float64(math.MaxInt64) || f < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	// Banker's rounding: round half to nearest even.
 	rounded := math.RoundToEven(f)
 	// Re-check after rounding (the rounded value could edge over MaxInt64).
-	if rounded > float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
+	if rounded >= float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	return int64(rounded), nil
@@ -5033,11 +5034,11 @@ func roundFloat4ToInt(d Datum, pos int) (int64, error) {
 			Message: fmt.Sprintf("invalid float value for integer cast: %s", text)}
 	}
 	f := float64(float32(f32))
-	if math.IsNaN(f) || math.IsInf(f, 0) || f > float64(math.MaxInt64) || f < float64(math.MinInt64) {
+	if math.IsNaN(f) || math.IsInf(f, 0) || f >= float64(math.MaxInt64) || f < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	rounded := math.RoundToEven(f)
-	if rounded > float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
+	if rounded >= float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	return int64(rounded), nil
