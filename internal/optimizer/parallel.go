@@ -1572,6 +1572,8 @@ func partialHashJoinNeedsSharedTable(jt parser.JoinType) bool {
 //     refuses. Refused rather than approximated.
 //
 // LATERAL is excluded on the same ground as the hash twin.
+func MergeJoinIsPartialCapable(p *Join) bool { return mergeJoinIsPartialCapable(p) }
+
 func mergeJoinIsPartialCapable(p *Join) bool {
 	if p == nil || p.Algo != JoinAlgoMerge || p.Lateral {
 		return false

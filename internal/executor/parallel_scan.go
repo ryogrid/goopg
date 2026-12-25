@@ -262,256 +262,6 @@ func (s *parallelScanState) claimed() uint64 {
 	return s.next.Load()
 }
 
-// attachParallelScan wires op's driving sequential scan to the shared block
-// allocator, making that tree scan a PARTITION of the relation rather than all
-// of it.
-//
-// This is the step whose absence produced N copies of every row the first time
-// the Gather and the allocator were connected: each worker built an ordinary
-// serial seqScanOp, and every one of them read the whole table. The
-// serial-vs-parallel identity check caught it immediately — 240298 rows where
-// serial returned 120149 — which is precisely why that check exists.
-//
-// The walk is deliberately narrow. It descends only through the row-wise
-// wrappers a partial subtree may contain, and stops at the first scan. A node
-// it does not model is left alone, which means the tree simply stays serial —
-// duplicating rows is a wrong-results bug, whereas declining to parallelise is
-// merely a missed optimisation, so the ambiguous case must fail toward serial.
-func attachParallelScan(op Operator, st *parallelScanState) bool {
-	if st == nil {
-		return false
-	}
-	switch x := op.(type) {
-	case *seqScanOp:
-		x.pscan = st
-		return true
-	case *filterOp:
-		return attachParallelScan(x.child, st)
-	case *projectOp:
-		return attachParallelScan(x.child, st)
-	case *instrumentedOp:
-		return attachParallelScan(x.inner, st)
-	case *joinOp:
-		// R94 (plan-parity-fix-take2). An approved ordinary INNER nested
-		// loop is partial through its OUTER (left) side only: each worker
-		// joins its outer partition against the WHOLE inner, which it
-		// materializes and replays itself (`openNestedLoop`). The side is
-		// named literally — never via probeSideIsLeft, which answers from
-		// BuildLeft, a field a nested loop leaves false by construction
-		// (the same trap the merge arm documents below). The inner
-		// receives no claim state; a bitmap scan anywhere in it is a
-		// refusal (prebuildBitmap shares nothing with >1 bitmap scan, so
-		// the outer would go unpartitioned — N+1 copies, silently).
-		// Seq/index inners are safe: they hold no shared state and this
-		// walk never descends right, so every worker reads the whole
-		// inner independently.
-		if x.plan != nil && x.plan.Algo == optimizer.JoinAlgoNestedLoop {
-			// R95: the lateral probe shares the literal-left rule — it
-			// re-opens per worker-local outer row and takes no claim.
-			if !ordinaryInnerNestedLoopPartial(x.plan) && !lateralProbeJoinPartial(x.plan, x.right) {
-				return false
-			}
-			// M0146-0049e: a parameterised Append's bitmap probes are
-			// worker-private (no claim, no shared bitmap), so only the
-			// other inner shapes keep the refusal.
-			if optimizer.HasBitmapScan(x.plan.Right) && !optimizer.LateralParamAppendProbe(x.plan) {
-				return false
-			}
-			return attachParallelScan(x.left, st)
-		}
-		// P8. Only the PROBE side is partial: the build side was drained once
-		// by the leader before fan-out. Attaching the allocator to the build
-		// side instead would give each worker a PARTITION of the build input,
-		// so every worker's hash table would be missing most of its rows and
-		// the join would silently drop matches.
-		//
-		// FAIL CLOSED on anything but a HASH join (2026-09-07). `joinOp` runs
-		// all three algorithms, and `probeSideIsLeft` answers from `BuildLeft`
-		// — a field a merge join leaves false by construction
-		// (`createMergeJoinPlan`: "a merge join has no build side, so BuildLeft
-		// is meaningless here and stays false"). So for a merge or nested-loop
-		// join this arm used to answer "left" not because left is the partial
-		// side but because the field it reads is unset, and the walk would
-		// descend a subtree whose per-worker semantics nothing here models.
-		//
-		// It is unreachable today: the planner's own twin refuses first —
-		// `drivingScan`'s `*Join` arm is gated on `hashJoinIsPartialCapable`
-		// (Algo == JoinAlgoHash) and the path model's `partialPathDrivingKind`
-		// has an arm for `PathHashJoin` only. That is exactly why the guard is
-		// worth writing: this walk is the LAST line of defence, `runWorker`
-		// IGNORES the return value, and the failure mode of a wrong answer here
-		// is N copies of every row rather than an error. Declining leaves the
-		// subtree serial, which is the direction an ambiguous case must fail.
-		//
-		// A partial merge join (`try_partial_mergejoin_path`, joinpath.c:1218)
-		// is a real PG shape and goopg has no producer for it; when one is
-		// written, this arm gains a `JoinAlgoMerge` case that descends the
-		// OUTER (left) side explicitly, together with its own serial-vs-parallel
-		// identity test.
-		//
-		// E-20 Cut 3 wrote that producer (`addPartialMergeJoinPath`). Each
-		// worker merge-joins ITS partition of the outer against the WHOLE
-		// inner, so the walk descends the OUTER (left) side explicitly —
-		// never `probeSideIsLeft`, which answers from `BuildLeft`, a field
-		// a merge join leaves false by construction. The inner is left
-		// alone: every worker sorts and reads it whole, which is why the
-		// planner prices it undivided.
-		if x.plan == nil || x.plan.Algo != optimizer.JoinAlgoHash {
-			if x.plan != nil && x.plan.Algo == optimizer.JoinAlgoMerge {
-				return attachParallelScan(x.left, st)
-			}
-			return false
-		}
-		if probeSideIsLeft(x.plan) {
-			return attachParallelScan(x.left, st)
-		}
-		return attachParallelScan(x.right, st)
-	case *aggregateOp:
-		// P9. A Partial aggregate inside the partial subtree must read only
-		// its worker's PARTITION. Without this the walk stops at the aggregate,
-		// every worker aggregates the WHOLE relation, and the Finalize node
-		// combines N full results into an N-times overcount — arithmetically
-		// plausible output with nothing to flag it.
-		return attachParallelScan(x.child, st)
-	case *distinctOnOp:
-		// M0146-0027 slice 2: the `Unique -> Gather Merge -> Unique` shape's
-		// per-worker dedup — each worker dedups its own partition and the
-		// leader-side Unique re-dedups the merge. Only the producer-marked
-		// node may be descended: an unmarked Unique under a Gather would
-		// emit each cross-partition duplicate once per worker, the same
-		// over-count the planner's drivingScan arm refuses on.
-		if x.plan == nil || !x.plan.PartialUnique {
-			return false
-		}
-		return attachParallelScan(x.child, st)
-	case *sortOp:
-		// P7. A Sort inside the partial subtree is legal ONLY under Gather
-		// Merge: each worker sorts its own partition and the leader merges the
-		// already-ordered streams. Plain Gather over per-worker Sorts would
-		// interleave them and lose the ordering, so the planner never builds
-		// that shape — see findPartialSubtree, which returns a Sort as the
-		// partial root only together with the GatherMerge it requires.
-		return attachParallelScan(x.child, st)
-	case *incrementalSortOp:
-		// M0146-0214: the same per-worker pass-through as a Sort —
-		// generate_useful_gather_paths' incremental-sort arm puts an
-		// Incremental Sort under a Gather Merge, each worker sorting its own
-		// partition's presorted groups.
-		return attachParallelScan(x.child, st)
-	case *nestedLoopIndexJoinOp:
-		// M0142-0005a: the fused NLI is partial through its OUTER only —
-		// each worker joins its outer partition and re-opens the inner
-		// probe per outer row (nliInner's BindOuter/Rescan), exactly like
-		// R95's lateral probe and PG's try_partial_nestloop_path. The
-		// inner takes NO claim: it is a parameterized probe, not a
-		// partitioned scan — and a memoizeOp inner needs no shared state
-		// either, since every worker already built its own
-		// memoizeOp/kvcache over the read-only plan (executor.go's "each
-		// worker builds its OWN operator tree"), matching real PG's
-		// per-worker MemoizeState.
-		//
-		// Re-runs the planner's own verdict (parallel.go's
-		// NestedLoopIndexJoinIsPartialCapable — literal agreement, no
-		// twin to drift): INNER only, bare keyed probe, no bitmap inner
-		// (a re-probed bitmap has no claim-set story — the same refusal
-		// the *joinOp arm states for x.plan.Right).
-		if !optimizer.NestedLoopIndexJoinIsPartialCapable(x.plan) {
-			return false
-		}
-		return attachParallelScan(x.outer, st)
-	}
-	return false
-}
-
-// attachParallelBitmapScan wires op's driving bitmap heap scan to the shared
-// bitmap state, so each worker claims disjoint pages from the pre-built
-// TIDBitmap. (S5.6)
-//
-// The walk mirrors attachParallelScan: it descends through row-wise wrappers
-// and stops at the first bitmapHeapScanOp. An unmodelled node is left alone,
-// which declines to parallelise rather than risk a wrong result.
-func attachParallelBitmapScan(op Operator, st *parallelBitmapState) bool {
-	if st == nil {
-		return false
-	}
-	switch x := op.(type) {
-	case *bitmapHeapScanOp:
-		x.pbm = st
-		return true
-	case *filterOp:
-		return attachParallelBitmapScan(x.child, st)
-	case *projectOp:
-		return attachParallelBitmapScan(x.child, st)
-	case *instrumentedOp:
-		return attachParallelBitmapScan(x.inner, st)
-	case *joinOp:
-		// R94: an approved ordinary INNER nested loop descends the OUTER
-		// (left) side literally; the inner never takes bitmap claim
-		// state (same guard as the sequential arm above). Every other
-		// nested loop is refused — the probeSideIsLeft fallthrough below
-		// must never answer for it, since BuildLeft is meaningless here.
-		if x.plan != nil && x.plan.Algo == optimizer.JoinAlgoNestedLoop {
-			if !ordinaryInnerNestedLoopPartial(x.plan) && !lateralProbeJoinPartial(x.plan, x.right) {
-				return false
-			}
-			// M0146-0049e: a parameterised Append's bitmap probes are
-			// worker-private (no claim, no shared bitmap), so only the
-			// other inner shapes keep the refusal.
-			if optimizer.HasBitmapScan(x.plan.Right) && !optimizer.LateralParamAppendProbe(x.plan) {
-				return false
-			}
-			return attachParallelBitmapScan(x.left, st)
-		}
-		// E-20 Cut 3 (M0140-0006c-2 slice B): a merge join is likewise
-		// partial through its OUTER (left) side — each worker merge-joins
-		// its partition of the outer against the whole inner, which it
-		// sorts and reads itself; the inner takes no claim. Literal left
-		// like the NL arm above and attachParallelScan's own merge arm —
-		// never probeSideIsLeft, which would answer "left" only because
-		// BuildLeft stays false by construction (createMergeJoinPlan):
-		// the right answer for the wrong reason.
-		if x.plan != nil && x.plan.Algo == optimizer.JoinAlgoMerge {
-			return attachParallelBitmapScan(x.left, st)
-		}
-		// R95: nil plan refuses rather than panicking in
-		// probeSideIsLeft below — the walk is the last line of defence
-		// and its failure mode must be serial, never a throw.
-		if x.plan == nil {
-			return false
-		}
-		// P8: only the PROBE side is partial.
-		if probeSideIsLeft(x.plan) {
-			return attachParallelBitmapScan(x.left, st)
-		}
-		return attachParallelBitmapScan(x.right, st)
-	case *aggregateOp:
-		// P9: Partial aggregate must read only its worker's partition.
-		return attachParallelBitmapScan(x.child, st)
-	case *distinctOnOp:
-		// M0146-0027 slice 2: same producer-marked gate as the sequential
-		// sibling — the per-worker Unique of `Unique -> Gather Merge ->
-		// Unique`; an unmarked dedup refuses.
-		if x.plan == nil || !x.plan.PartialUnique {
-			return false
-		}
-		return attachParallelBitmapScan(x.child, st)
-	case *sortOp:
-		// P7: per-worker Sort under Gather Merge.
-		return attachParallelBitmapScan(x.child, st)
-	case *incrementalSortOp:
-		return attachParallelBitmapScan(x.child, st)
-	case *nestedLoopIndexJoinOp:
-		// M0142-0005a: mirror of the sequential arm above — the fused
-		// NLI is partial through its OUTER only, so a driving bitmap
-		// scan there must be reachable through it. Same guard.
-		if !optimizer.NestedLoopIndexJoinIsPartialCapable(x.plan) {
-			return false
-		}
-		return attachParallelBitmapScan(x.outer, st)
-	}
-	return false
-}
-
 // parallelIndexScanState is the work queue for one parallel index-only scan.
 //
 // It partitions by index LEAF BLOCK rather than heap block, because that is the
@@ -597,97 +347,6 @@ func (m *leafClaimMemo) owns(st *parallelIndexScanState, blk storage.BlockNumber
 	}
 	m.last, m.lastOwned, m.lastValid = blk, owned, true
 	return owned
-}
-
-// attachParallelIndexScan wires op's driving index scan — index-only or, since
-// C-19c, a plain index scan — to the shared leaf-block claim set. The walk
-// mirrors attachParallelScan's — row-wise wrappers only, stopping at the first
-// index scan — and an unmodelled node is left alone, leaving the tree serial.
-// Declining to parallelise is a missed optimisation; attaching in the wrong
-// place is duplicated or dropped rows.
-//
-// The plain index scan partitions the SAME way the index-only scan does: both
-// are eager at Open/Rescan (the IOS materialises rows, the plain scan its TID
-// list — operators_index.go's M0092-0001 note), both walk the leaf chain
-// through nbtree.RangeScanWithPosLeafFilter, and the leaf filter decides per
-// leaf block which worker's list an entry lands in. Exactly one worker owns
-// each leaf, so the union over workers is the whole scan exactly once, and the
-// per-Next heap fetch then runs only over that worker's TIDs.
-func attachParallelIndexScan(op Operator, st *parallelIndexScanState) bool {
-	if st == nil {
-		return false
-	}
-	switch x := op.(type) {
-	case *indexOnlyScanOp:
-		x.pidx = st
-		return true
-	case *indexScanOp:
-		x.pidx = st
-		return true
-	case *filterOp:
-		return attachParallelIndexScan(x.child, st)
-	case *projectOp:
-		return attachParallelIndexScan(x.child, st)
-	case *instrumentedOp:
-		return attachParallelIndexScan(x.inner, st)
-	case *joinOp:
-		// R94: same literal-left rule as the two siblings above; the
-		// inner never takes index claim state.
-		if x.plan != nil && x.plan.Algo == optimizer.JoinAlgoNestedLoop {
-			if !ordinaryInnerNestedLoopPartial(x.plan) && !lateralProbeJoinPartial(x.plan, x.right) {
-				return false
-			}
-			// M0146-0049e: a parameterised Append's bitmap probes are
-			// worker-private (no claim, no shared bitmap), so only the
-			// other inner shapes keep the refusal.
-			if optimizer.HasBitmapScan(x.plan.Right) && !optimizer.LateralParamAppendProbe(x.plan) {
-				return false
-			}
-			return attachParallelIndexScan(x.left, st)
-		}
-		// E-20 Cut 3 (M0140-0006c-2 slice B): a merge join is likewise
-		// partial through its OUTER (left) side — each worker merge-joins
-		// its partition of the outer against the whole inner; the inner
-		// takes no index claim. Literal left like the NL arm and the
-		// sequential sibling's merge arm — never probeSideIsLeft, which
-		// would answer "left" only because BuildLeft stays false by
-		// construction (createMergeJoinPlan): the right answer for the
-		// wrong reason.
-		if x.plan != nil && x.plan.Algo == optimizer.JoinAlgoMerge {
-			return attachParallelIndexScan(x.left, st)
-		}
-		// R95: same nil-plan refusal as the bitmap sibling above.
-		if x.plan == nil {
-			return false
-		}
-		// Probe side only, for the reason attachParallelScan's joinOp arm states.
-		if probeSideIsLeft(x.plan) {
-			return attachParallelIndexScan(x.left, st)
-		}
-		return attachParallelIndexScan(x.right, st)
-	case *aggregateOp:
-		return attachParallelIndexScan(x.child, st)
-	case *distinctOnOp:
-		// M0146-0027 slice 2: same producer-marked gate as the sequential
-		// sibling — the per-worker Unique of `Unique -> Gather Merge ->
-		// Unique`; an unmarked dedup refuses.
-		if x.plan == nil || !x.plan.PartialUnique {
-			return false
-		}
-		return attachParallelIndexScan(x.child, st)
-	case *sortOp:
-		return attachParallelIndexScan(x.child, st)
-	case *incrementalSortOp:
-		return attachParallelIndexScan(x.child, st)
-	case *nestedLoopIndexJoinOp:
-		// M0142-0005a: same literal-outer rule as the two siblings
-		// above; the probe inner never takes index claim state.
-		if !optimizer.NestedLoopIndexJoinIsPartialCapable(x.plan) {
-			return false
-		}
-		return attachParallelIndexScan(x.outer, st)
-	}
-	return false
 }
 
 // parallelClaimSet is the COMPLETE set of shared work-claim state a Gather (or
@@ -792,77 +451,6 @@ func (cs *parallelClaimSet) hashBuildBranch(j *optimizer.Join) *parallelClaimSet
 	return kid
 }
 
-// attachParallelHashBuildSides wires every Parallel Hash join's build side on
-// op's probe path to that join's own claim set (hashBuildBranch). It walks
-// exactly what attachParallelScan walks, which never descends a hash join's
-// build side itself — the leader-prebuilt build is complete, but a Parallel
-// Hash build is partial and must be claimed.
-func (cs *parallelClaimSet) attachParallelHashBuildSides(op Operator) bool {
-	switch x := op.(type) {
-	case *distinctOnOp:
-		// A partial Unique (PG's per-worker `Gather Merge → Unique`) passes
-		// its rows through, as it does for the three scan attachers. Without
-		// this arm the walk stopped above it and a Parallel Hash join below
-		// went unclaimed: every participant fed the whole build relation into
-		// the shared table and the join returned (participants) copies of
-		// every match — TPC-DS Q87's and Q38's catalog branch (M0122-0012
-		// slice 73; the per-worker Unique hid the copies from the result).
-		// Only the producer-marked node is descended, as attachParallelScan
-		// requires.
-		if x.plan == nil || !x.plan.PartialUnique {
-			return false
-		}
-		return cs.attachParallelHashBuildSides(x.child)
-	case *filterOp:
-		return cs.attachParallelHashBuildSides(x.child)
-	case *projectOp:
-		return cs.attachParallelHashBuildSides(x.child)
-	case *instrumentedOp:
-		return cs.attachParallelHashBuildSides(x.inner)
-	case *aggregateOp:
-		return cs.attachParallelHashBuildSides(x.child)
-	case *sortOp:
-		return cs.attachParallelHashBuildSides(x.child)
-	case *incrementalSortOp:
-		return cs.attachParallelHashBuildSides(x.child)
-	case *nestedLoopIndexJoinOp:
-		if !optimizer.NestedLoopIndexJoinIsPartialCapable(x.plan) {
-			return false
-		}
-		return cs.attachParallelHashBuildSides(x.outer)
-	case *joinOp:
-		if x.plan == nil {
-			return false
-		}
-		switch x.plan.Algo {
-		case optimizer.JoinAlgoNestedLoop:
-			// Partial through the literal left, as attachParallelScan.
-			if ordinaryInnerNestedLoopPartial(x.plan) || lateralProbeJoinPartial(x.plan, x.right) {
-				return cs.attachParallelHashBuildSides(x.left)
-			}
-			return false
-		case optimizer.JoinAlgoMerge:
-			return cs.attachParallelHashBuildSides(x.left)
-		case optimizer.JoinAlgoHash:
-		default:
-			return false
-		}
-		probe, build := x.right, x.left
-		if probeSideIsLeft(x.plan) {
-			probe, build = x.left, x.right
-		}
-		attached := false
-		if x.plan.ParallelHash {
-			// attachAll also wires a Parallel Hash nested on this build
-			// side (it runs attachParallelHashBuildSides itself), over the
-			// build side's own claims.
-			attached = cs.hashBuildBranch(x.plan).attachAll(build)
-		}
-		return cs.attachParallelHashBuildSides(probe) || attached
-	}
-	return false
-}
-
 // newParallelClaimSet builds the claim state that needs no pre-pass. pbm is
 // filled in later by prebuildBitmap, when the plan contains a bitmap scan.
 func newParallelClaimSet() *parallelClaimSet {
@@ -915,84 +503,19 @@ func (cs *parallelClaimSet) setOpBranch(right bool) *parallelClaimSet {
 	return cs.setOpLeft
 }
 
-// unwrapToSetOp walks the SAME wrapper kinds attachParallelScan's own
-// recursion sees (Filter/Project/instrumentedOp/Sort/Aggregate) looking for
-// a *setOp, so attachAll finds one wrapped by EXPLAIN instrumentation or a
-// residual predicate/projection the same way a bare one is found.
-//
-// M0145-0004: also descends the PARTIAL side of a join — the one
-// multi-child kind a partial spine may contain. The appendrel hoist lets
-// a PathSetOp sit as a join's probe input (`Gather → HashJoin → probe
-// SetOp`), where before M0140-0006c a setOp could only sit at/near the
-// subtree root. Without this arm attachAll fell through to the flat
-// walk, which has no *setOp arm: the member scans stayed unclaimed and
-// every worker returned the whole union — N+1 copies of every row.
-// The side rules mirror attachParallelScan's *joinOp arm exactly
-// (nested loop / merge / lateral → literal left, hash → probeSideIsLeft);
-// a shape the planner refused partial-capability for is not descended.
-func unwrapToSetOp(op Operator) (*setOp, bool) {
-	switch x := op.(type) {
-	case *setOp:
-		return x, true
-	case *filterOp:
-		return unwrapToSetOp(x.child)
-	case *projectOp:
-		return unwrapToSetOp(x.child)
-	case *instrumentedOp:
-		return unwrapToSetOp(x.inner)
-	case *distinctOnOp:
-		// The scan attachers' pass-through set (M0122-0012 slice 73): a
-		// partial Unique over a partial SetOp leaves the branches to claim.
-		// Only the producer-marked node, as attachParallelScan requires.
-		if x.plan == nil || !x.plan.PartialUnique {
-			return nil, false
-		}
-		return unwrapToSetOp(x.child)
-	case *sortOp:
-		return unwrapToSetOp(x.child)
-	case *incrementalSortOp:
-		return unwrapToSetOp(x.child)
-	case *aggregateOp:
-		return unwrapToSetOp(x.child)
-	case *joinOp:
-		if x.plan == nil {
-			return nil, false
-		}
-		switch x.plan.Algo {
-		case optimizer.JoinAlgoNestedLoop:
-			if !ordinaryInnerNestedLoopPartial(x.plan) && !lateralProbeJoinPartial(x.plan, x.right) {
-				return nil, false
-			}
-			return unwrapToSetOp(x.left)
-		case optimizer.JoinAlgoMerge:
-			return unwrapToSetOp(x.left)
-		case optimizer.JoinAlgoHash:
-			if probeSideIsLeft(x.plan) {
-				return unwrapToSetOp(x.left)
-			}
-			return unwrapToSetOp(x.right)
-		}
-		return nil, false
-	case *nestedLoopIndexJoinOp:
-		if !optimizer.NestedLoopIndexJoinIsPartialCapable(x.plan) {
-			return nil, false
-		}
-		return unwrapToSetOp(x.outer)
+// divide hands the shared claims to one participant's tree. A tree without a
+// scan to divide would return all of its rows in each participant: an error,
+// not wrong rows.
+func (cs *parallelClaimSet) divide(op Operator) error {
+	if cs.attachAll(op) {
+		return nil
 	}
-	return nil, false
+	return &ExecError{Code: "XX000", Message: "the participants of a parallel plan have no scan to divide"}
 }
 
 // attachAll wires every claim kind into op's driving scan. It reports whether
-// ANY kind attached.
-//
-// The return value is NOT a safe-fallback signal, and no caller treats it as
-// one. A tree with an unattached driving scan does not "stay serial": each
-// participant runs a complete scan and the node returns N copies of every row.
-// What actually keeps that from happening is the planner's producer, which
-// refuses to build a partial subtree whose driving scan it cannot model
-// (createGatherPlan). The executor cannot re-derive that here, because an
-// injected child tree may legitimately be a non-scan source. So: precondition
-// owned by the planner, reported (not enforced) here.
+// the participants divide all of op: its scan, or both inputs of a UNION ALL,
+// and the build side of each Parallel Hash join above them.
 func (cs *parallelClaimSet) attachAll(op Operator) bool {
 	if cs == nil {
 		return false
@@ -1012,7 +535,7 @@ func (cs *parallelClaimSet) attachAll(op Operator) bool {
 		// losers skip it. Wiring counts as attached — the flag IS the
 		// claim state for that branch. A planless *setOp (synthetic
 		// trees) takes the partial path on both sides, as before.
-		left, right := false, false
+		var left, right bool
 		// M0145-0004a: both sides go through setOpBranch — the accessor is
 		// what grows the next claim level when the branch op is itself a
 		// nested partial *setOp (a multi-link UNION ALL chain). Reading the
@@ -1042,13 +565,10 @@ func (cs *parallelClaimSet) attachAll(op Operator) bool {
 		// the setOp (no arm), so a non-join wrapper chain is a harmless
 		// no-op here.
 		builds := cs.attachParallelHashBuildSides(op)
-		return left || right || builds
+		return left && right && builds
 	}
-	attached := attachParallelScan(op, cs.pscan)
-	attached = attachParallelBitmapScan(op, cs.pbm) || attached
-	attached = attachParallelIndexScan(op, cs.pidx) || attached
-	attached = cs.attachParallelHashBuildSides(op) || attached
-	return attached
+	attached := attachParallelScan(op, cs.pscan) || attachParallelBitmapScan(op, cs.pbm) || attachParallelIndexScan(op, cs.pidx)
+	return attached && cs.attachParallelHashBuildSides(op)
 }
 
 // prebuildBitmap builds the TIDBitmap once before fan-out so workers
