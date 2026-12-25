@@ -1,0 +1,56 @@
+-- sum and avg of int8 are computed as numeric; money has the range of int8.
+create table s8 (g int, x int8, m money);
+CREATE TABLE
+insert into s8 values (1, 9223372036854775807, '92233720368547758.07'), (1, 1, '0.01'),
+  (2, -9223372036854775808, '-92233720368547758.08'), (2, -9223372036854775808, '-1');
+INSERT 0 4
+select sum(x), avg(x) from s8;
+         sum          |         avg          
+----------------------+----------------------
+ -9223372036854775808 | -2305843009213693952
+(1 row)
+
+select g, sum(x), avg(x) from s8 group by g order by g;
+ g |          sum          |         avg          
+---+-----------------------+----------------------
+ 1 |   9223372036854775808 |  4611686018427387904
+ 2 | -18446744073709551616 | -9223372036854775808
+(2 rows)
+
+select g, sum(x) over (order by x), avg(x) over (partition by g) from s8 order by x, g;
+ g |          sum          |         avg          
+---+-----------------------+----------------------
+ 2 | -18446744073709551616 | -9223372036854775808
+ 2 | -18446744073709551616 | -9223372036854775808
+ 1 | -18446744073709551615 |  4611686018427387904
+ 1 |  -9223372036854775808 |  4611686018427387904
+(4 rows)
+
+select sum(m) from s8 where x < 0;
+ERROR:  money out of range
+select sum(m) from s8 where x > 0;
+ERROR:  money out of range
+insert into s8 select 3, 9223372036854775807 - i, null from generate_series(1, 20000) i;
+INSERT 0 20000
+analyze s8;
+ANALYZE
+set parallel_setup_cost = 0;
+SET
+set parallel_tuple_cost = 0;
+SET
+set min_parallel_table_scan_size = 0;
+SET
+select sum(x), avg(x) from s8;
+           sum            |         avg         
+--------------------------+---------------------
+ 184458217365058461354192 | 9221066654921938680
+(1 row)
+
+select g, sum(x), avg(x) from s8 group by g order by g;
+ g |           sum            |         avg          
+---+--------------------------+----------------------
+ 1 |      9223372036854775808 |  4611686018427387904
+ 2 |    -18446744073709551616 | -9223372036854775808
+ 3 | 184467440737095316130000 |  9223372036854765807
+(3 rows)
+
