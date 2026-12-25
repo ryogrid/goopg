@@ -1851,6 +1851,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		use = nil
 	}
 	checkInterrupts(plannerSet.ctx)
+	// The body of a view has not been analyzed.
+	if err := analyzer.ResolveNamedWindows(s); err != nil {
+		return nil, err
+	}
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
 	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || st.passMarks || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {

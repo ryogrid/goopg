@@ -2257,7 +2257,7 @@ window_definition_list:
 window_definition:
 		ColId AS '(' opt_window_spec ')'
 			{
-				$$ = NamedWindowDef{Name: $1, Def: windowAt($4, $<p>1)}
+				$$ = NamedWindowDef{Name: $1, Def: windowAt($4, $<p>3)}
 			}
 
 /* Upstream's window_specification shape, verbatim (gram.y :16417): ONE rule
@@ -3446,7 +3446,7 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, nil, true)
 				fc.Filter = $5.(Expr)
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $7)
+				fc.Over = NewBareWindowRef($<p>7, $7)
 				$$ = fc
 			}
 	| qualified_name '(' '*' ')' filter_clause OVER '(' opt_window_spec ')'
@@ -3454,21 +3454,21 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, nil, true)
 				fc.Filter = $5.(Expr)
-				fc.Over = windowAt($8, $<p>6)
+				fc.Over = windowAt($8, $<p>7)
 				$$ = fc
 			}
 	| qualified_name '(' '*' ')' OVER ColId
 			{
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, nil, true)
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $6)
+				fc.Over = NewBareWindowRef($<p>6, $6)
 				$$ = fc
 			}
 	| qualified_name '(' '*' ')' OVER '(' opt_window_spec ')'
 			{
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, nil, true)
-				fc.Over = windowAt($7, $<p>5)
+				fc.Over = windowAt($7, $<p>6)
 				$$ = fc
 			}
 	| qualified_name '(' DISTINCT expr_list ')' OVER '(' opt_window_spec ')'
@@ -3476,7 +3476,7 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $4, false)
 				fc.Distinct = true
-				fc.Over = windowAt($8, $<p>6)
+				fc.Over = windowAt($8, $<p>7)
 				$$ = fc
 			}
 	| qualified_name '(' DISTINCT expr_list ')'
@@ -3500,14 +3500,14 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $4, false)
 				fc.Distinct = true
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $7)
+				fc.Over = NewBareWindowRef($<p>7, $7)
 				$$ = fc
 			}
 	| qualified_name '(' opt_call_args ')' OVER ColId
 			{
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $6)
+				fc.Over = NewBareWindowRef($<p>6, $6)
 				$$ = fc
 			}
 	/* ONE arm over opt_window_spec, replacing six hand-inlined spellings of
@@ -3519,7 +3519,7 @@ name_or_call:
 			{
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
-				fc.Over = windowAt($7, $<p>5)
+				fc.Over = windowAt($7, $<p>6)
 				$$ = fc
 			}
 	| qualified_name '(' call_arg_list ORDER BY sort_by_list ')'
@@ -3538,7 +3538,7 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
 				fc.OrderBy = $6
-				fc.Over = windowAt($10, $<p>8)
+				fc.Over = windowAt($10, $<p>9)
 				$$ = fc
 			}
 	| qualified_name '(' call_arg_list ORDER BY sort_by_list ')' OVER ColId
@@ -3546,7 +3546,7 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
 				fc.OrderBy = $6
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $9)
+				fc.Over = NewBareWindowRef($<p>9, $9)
 				$$ = fc
 			}
 	/* expr_list, like the other DISTINCT alternatives — a call_arg_list here
@@ -3581,7 +3581,7 @@ name_or_call:
 				fc.Distinct = true
 				fc.OrderBy = $7
 				fc.Filter = $9.(Expr)
-				fc.Over = NewBareWindowRef($<p>10, $11)
+				fc.Over = NewBareWindowRef($<p>11, $11)
 				$$ = fc
 			}
 	| qualified_name '(' DISTINCT expr_list ORDER BY sort_by_list ')' filter_clause OVER '(' opt_window_spec ')'
@@ -3591,7 +3591,7 @@ name_or_call:
 				fc.Distinct = true
 				fc.OrderBy = $7
 				fc.Filter = $9.(Expr)
-				fc.Over = windowAt($12, $<p>10)
+				fc.Over = windowAt($12, $<p>11)
 				$$ = fc
 			}
 	| qualified_name '(' opt_call_args ')' filter_clause
@@ -3608,7 +3608,7 @@ name_or_call:
 				_ = ft
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
 				fc.Filter = $5.(Expr)
-				fc.Over = NewBareWindowRef($<p>6, $7)
+				fc.Over = NewBareWindowRef($<p>7, $7)
 				$$ = fc
 			}
 	| qualified_name '(' opt_call_args ')' filter_clause OVER '(' opt_window_spec ')'
@@ -3617,7 +3617,7 @@ name_or_call:
 				_ = ft
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
 				fc.Filter = $5.(Expr)
-				fc.Over = windowAt($8, $<p>6)
+				fc.Over = windowAt($8, $<p>7)
 				$$ = fc
 			}
 	/* args-ORDER-BY × FILTER (+OVER) cells — `sum(two order by two) filter
@@ -3636,7 +3636,7 @@ name_or_call:
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
 				fc.OrderBy = $6
 				fc.Filter = $8.(Expr)
-				fc.Over = NewBareWindowRef($<p>9, $10)
+				fc.Over = NewBareWindowRef($<p>10, $10)
 				$$ = fc
 			}
 	| qualified_name '(' call_arg_list ORDER BY sort_by_list ')' filter_clause OVER '(' opt_window_spec ')'
@@ -3645,7 +3645,7 @@ name_or_call:
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
 				fc.OrderBy = $6
 				fc.Filter = $8.(Expr)
-				fc.Over = windowAt($11, $<p>9)
+				fc.Over = windowAt($11, $<p>10)
 				$$ = fc
 			}
 	| qualified_name '(' opt_call_args ')' within_group_clause
