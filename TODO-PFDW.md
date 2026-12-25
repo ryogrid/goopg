@@ -427,6 +427,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-60 (done) numeric in binary format: values of PostgreSQL with trailing zero digits, NaN and the infinities were read wrongly (10000 became 1), NaN and the infinities sent wrongly; COPY BINARY, subscriptions with binary = true, binary parameters
 - [x] P15-82 (done) PL/pgSQL: `i > ALL (a)`, `i <> ALL (a)` and `i < ANY (a)` in an expression were evaluated as `i = ANY (a)`
 - [ ] P15-87 Extended protocol: a bad value of a domain, timestamp or array parameter fails at Execute and not at Bind, without `CONTEXT: unnamed portal parameter $1`; `insert into t(int4col, int2col) values ($1, $1)` is accepted (42P08 inconsistent types deduced for parameter $1); a parameter number that the statement does not use is accepted without a type (42P18 could not determine data type of parameter $1)
+- [x] P17-90 (done) A hash join whose hashed side is itself a RIGHT, FULL, right anti or left-hashed LEFT join over a table of 8 MB or more returned the rows without a match once for each producer of the build
 - [x] P17-87 (done) An EXISTS or IN with two equalities lost one of them if its table was joined, made unique, before the tables of the other side: too many rows
 - [x] P15-83 (done) `extract(...)` was an integer: `extract(year from d)/2` lost its fraction and `date_part('second', ts)` was stored as 4 for 3.5
 - [x] P15-84 (done) `CASE WHEN c THEN numeric ELSE 1 END / 2` divides as integers where the ELSE branch is taken

@@ -504,7 +504,11 @@ func coopDrivingScan(node optimizer.Node) *optimizer.SeqScan {
 		case *optimizer.Project:
 			node = n.Child
 		case *optimizer.Join:
-			if n.Algo != optimizer.JoinAlgoHash || n.Lateral {
+			// No producer knows what the others matched: a join that emits the
+			// rows of its hashed side by themselves (RIGHT, FULL, right semi and
+			// anti, LEFT with the left side hashed) would return them once for
+			// each producer.
+			if n.ParallelHash || !optimizer.HashJoinIsPartialCapable(n) {
 				return nil
 			}
 			if probeSideIsLeft(n) {

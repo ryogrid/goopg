@@ -1454,6 +1454,11 @@ func joinProbeSideIsLeft(p *Join) bool {
 	return !buildLeft
 }
 
+// HashJoinIsPartialCapable is hashJoinIsPartialCapable for the executor: the
+// producers of a cooperative hash build (coopDrivingScan) share the probe side of
+// the joins below in the same way.
+func HashJoinIsPartialCapable(p *Join) bool { return hashJoinIsPartialCapable(p) }
+
 // hashJoinIsPartialCapable states which hash joins may run with a partial
 // probe side.
 //
