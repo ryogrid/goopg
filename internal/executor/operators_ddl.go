@@ -17148,11 +17148,7 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 	// type-check and execution errors). So we omit the Context field here.
 	stmts, parseErr := parser.Parse(body)
 	if parseErr != nil {
-		return &ExecError{
-			Code:    "42601",
-			Pos:     s.Pos(),
-			Message: parseErr.Error(),
-		}
+		return errorInBody(o.ctx, body, syntaxError(parseErr))
 	}
 
 	// Empty parse result for a non-void function.
