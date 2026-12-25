@@ -108,11 +108,11 @@ func TestIndexableJoinClausesForRejectsNonSingleRelOperand(t *testing.T) {
 		isEquijoin:  true,
 		ecID:        noEquivClass,
 	}
-	if got := indexableJoinClausesFor(b, []*restrictInfo{ri}); len(got) != 0 {
+	if got := indexableJoinClausesFor(b, []*restrictInfo{ri}, nil); len(got) != 0 {
 		t.Fatalf("rel {b} accepted a clause whose operand spans {b,c}: %+v", got)
 	}
 	// The same clause DOES parameterise {a}: its operand is exactly {a}.
-	got := indexableJoinClausesFor(a, []*restrictInfo{ri})
+	got := indexableJoinClausesFor(a, []*restrictInfo{ri}, nil)
 	if len(got) != 1 || got[0].innerCol != "x" || got[0].outerRels != b|c {
 		t.Fatalf("rel {a} = %+v; want one clause on x parameterised by {b,c}", got)
 	}
@@ -122,7 +122,7 @@ func TestIndexableJoinClausesForRejectsNonSingleRelOperand(t *testing.T) {
 // two-sided operand split, so it can neither key a hash join nor probe an index.
 func TestIndexableJoinClausesForRejectsNonEquijoin(t *testing.T) {
 	a, b := relsetOf(0), relsetOf(1)
-	if got := indexableJoinClausesFor(b, []*restrictInfo{plainClause(a | b)}); len(got) != 0 {
+	if got := indexableJoinClausesFor(b, []*restrictInfo{plainClause(a | b)}, nil); len(got) != 0 {
 		t.Fatalf("an inequality join qual produced %d index candidates; want 0", len(got))
 	}
 }

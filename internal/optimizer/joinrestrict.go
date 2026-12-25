@@ -557,7 +557,9 @@ func (l *restrictInfoList) hasNoJoinClauseAtAll(rel *RelOptInfo) bool {
 		return true
 	}
 	for _, ri := range l.all {
-		if relsOverlap(ri.connects(), rel.Relids) {
+		// One inside the relation is already applied (build_joinrel_joinlist,
+		// has_relevant_eclass_joinclause).
+		if rels := ri.connects(); relsOverlap(rels, rel.Relids) && !relsSubset(rels, rel.Relids) {
 			return false
 		}
 	}

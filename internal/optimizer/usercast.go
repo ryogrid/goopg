@@ -610,6 +610,9 @@ func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error
 }
 
 func castCase(cat catalog.Catalog, x *CaseExpr) (Expr, error) {
+	if x.PlaceHolder {
+		return x, nil
+	}
 	results := make([]Expr, 0, len(x.Whens)+1) // ELSE comes first in transformCaseExpr
 	if x.Else != nil {
 		results = append(results, x.Else)

@@ -293,7 +293,7 @@ func TestMergeableColumnExprsForKeepsTheClauseOperand(t *testing.T) {
 	ri := ppiEquiClause(outer, "l_orderkey", inner, "o_orderkey")
 	want := ri.rightKey
 
-	got := mergeableColumnExprsFor(inner, []*restrictInfo{ri})
+	got := mergeableColumnExprsFor(inner, []*restrictInfo{ri}, nil)
 	if len(got) != 1 {
 		t.Fatalf("got %d mergeable columns; want one", len(got))
 	}
@@ -301,7 +301,7 @@ func TestMergeableColumnExprsForKeepsTheClauseOperand(t *testing.T) {
 		t.Fatalf("mergeable expr is %#v; want the clause's own operand %#v", got["o_orderkey"], want)
 	}
 	// The OUTER rel sees its own operand off the same clause.
-	if outerGot := mergeableColumnExprsFor(outer, []*restrictInfo{ri}); outerGot["l_orderkey"] != ri.leftKey {
+	if outerGot := mergeableColumnExprsFor(outer, []*restrictInfo{ri}, nil); outerGot["l_orderkey"] != ri.leftKey {
 		t.Fatalf("outer rel's mergeable expr is %#v; want %#v", outerGot["l_orderkey"], ri.leftKey)
 	}
 }

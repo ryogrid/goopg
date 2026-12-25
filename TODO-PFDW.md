@@ -163,6 +163,13 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
 - [ ] S-9 Parallel shards: async Append with joins and aggregates; time of the statements against PostgreSQL as coordinator and against one server
 - [x] S-10 User documentation: a sharded setup step by step, what is sent, limits
+- [x] S-12 `bench/sharding`: forms of Q18 and Q12 that leave more to the shards, times against one server and against PostgreSQL as coordinator
+- [ ] S-13 (first, user 2026-12-25) Loading through goopg into goopg shards: 13.1 s for 60000 rows, PostgreSQL 2.9 s; the shard parses the
+  prepared INSERT of a batch again at each Execute; the whole setup of the demo 450 s against 91 s
+- [ ] S-14 (first) goopg as a shard for Q18 and Q12: the grouped view 0.69 s against 0.42 s with PostgreSQL shards, the join of Q12 0.35 s
+  against 0.27 s
+- [ ] S-15 (first) Q18 as written on the coordinator: the time per row of 1.2 million fetched rows; memory and spilling at scale factor 1, on
+  shard and coordinator
 - [ ] S-11 Custom plans for prepared statements as in `plancache.c` (`choose_custom_plan`, `plan_cache_mode`); goopg has generic
   plans only, so with `enable_partitionwise_join = on` a prepared join with `key = $1` asks all shards; before S-9
 
@@ -390,12 +397,17 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-52 (done) `1::date`, `true::date`, `1.5::date` returned the number: a cast between built-in types that does not exist is the error 42846 of parse analysis now
 - [x] P17-49 (done) A row that does not belong to the partition it is inserted into was refused with `moving row to another partition during a BEFORE FOR EACH ROW trigger` though the trigger had not changed it
 - [ ] P17-53 `col = ANY ('{a,b}'::type[])` does not use the index if col is `name` or `char(n)`, or a `text` compared with a `bpchar[]` (`varchar` with `text[]`, and elements in quotes, are done)
-- [x] P17-54 (done) WITH RECURSIVE: only one non-recursive arm was accepted, more than 1000 rounds failed, two references to a volatile recursive query read different rows, a self-reference in a wrong place read a table of the same name, and the items had to stand in order
+- [x] P17-59 (done) WITH RECURSIVE: only one non-recursive arm was accepted, more than 1000 rounds failed, two references to a volatile recursive query read different rows, a self-reference in a wrong place read a table of the same name, and the items had to stand in order
 - [x] P17-55 (done) `FOR r IN query LOOP` in PL/pgSQL read the whole query before the first round: an endless query with EXIT in the loop took all memory, functions of the query ran for rows that the loop never reached; a loop without rows did not set its target to NULL
 - [x] P17-56 (done) INSERT ... VALUES ... ON CONFLICT DO UPDATE did not see the queries of its WITH clause (`relation does not exist`), and failed with `unexpected self-updated tuple` if such a query updates the same row; `WITH ordinality AS (...)` was a syntax error
 - [ ] P17-57 `WITH RECURSIVE ... SEARCH DEPTH|BREADTH FIRST BY` and `CYCLE` are syntax errors (rewriteSearchCycle.c)
 - [x] P17-58 (done) `unnest(indkey)`, `attnum = ANY (indkey)` and `array_position(indkey, attnum)` took an `int2vector` or `oidvector` for one text: the usual queries for the columns of a key returned nothing. `pg_input_is_valid('{1,x}', 'int[]')` was true
 - [ ] P17-44 COPY FROM into a partitioned table stops at the first bad row; PostgreSQL finds the partitions of a batch of rows before it stores them and may report the error of a later row (no wrong data)
+- [x] P17-45 (done) Window functions over columns of one name of two tables (`sum(t1.k) OVER w, sum(t2.k) OVER w`) returned the first one twice; `PARTITION BY t1.s` and `t2.s` were one window
+- [x] P17-46 (done) With `enable_partitionwise_aggregate`, HAVING was not applied to a grouping that ends above a Gather
+- [x] P17-47 (done) `inet` and `cidr` values are compared as texts (ORDER BY, `<`, BETWEEN, min, max, index ranges), and enum values from arrays are sorted by label
+- [x] P17-48 (done) `@>`, `<@` and `&&` on arrays of numeric, float, interval and jsonb compare the elements as texts (`array[1.0] @> array[1.00]` is false)
+- [x] P17-54 (done) `char(n) = varchar` kept the trailing blanks of the varchar value, so joins and IN lost rows; the remote server compared as PostgreSQL does
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
 - [x] P16-76 `=`, GROUP BY, DISTINCT, joins and sorts compared the texts of arrays, jsonb, ranges and rows
@@ -429,10 +441,12 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`
 - [x] P16-70 `SELECT ... FOR UPDATE` over a parallel hash join or below a Gather returned rows without a lock on them; a query with row marks is serial now, as in PostgreSQL
 - [x] P16-71 `SELECT ... FOR UPDATE` gave wrong rows when a join condition in FROM had a correlated subquery
-- [ ] P16-78 `parent p LEFT JOIN (SELECT c.*, true AS linked FROM child c) ss ON p.k = ss.k`: the subquery is not pulled up below an outer join (no PlaceHolderVar), so child.k is not known to be unique **Done: operands whose outputs are plain columns, on every side and with joins in the body (design 12, section 8).** **EXISTS and IN in the body and in ON clauses, if they read the nullable side only.** Left: constants and expressions (PlaceHolderVars); views with a sublink in WHERE; bodies with a sublink below a FULL JOIN
+- [ ] P16-78 `parent p LEFT JOIN (SELECT c.*, true AS linked FROM child c) ss ON p.k = ss.k`: the subquery is not pulled up below an outer join (no PlaceHolderVar), so child.k is not known to be unique **Done: operands whose outputs are plain columns, on every side and with joins in the body (design 12, section 8).** **EXISTS and IN in the body and in ON clauses, if they read the nullable side only.** **Constants and expressions as outputs.** Left: views with a sublink in WHERE; bodies with a sublink below a FULL JOIN
 - [ ] P16-79 A join of a table with itself on a unique column is not removed (`enable_self_join_elimination`, `remove_useless_self_joins` in analyzejoins.c): `select * from (select * from l1) s, l1 where s.a = l1.a` stays a hash join.
 - [x] P16-80 `a LEFT JOIN b ON a.k = b.k AND b.w > 10 WHERE b.k IS NULL`, an anti join in PostgreSQL (reduce_outer_joins): goopg kept the left join if another column of b was read, checked `b.w > 10` at the join and not in the scan of b, planned a join on the right side alone, and never joined partitionwise. Also for RIGHT and FULL joins, joins in parentheses, USING, and IS NULL above a view (design 12, section 8)
 - [ ] P16-81 no Merge Right Anti Join, neither for NOT EXISTS nor for P16-80: with an index on the nullable side goopg sorts both sides
+- [x] P16-82 `FROM local, b, c WHERE b.k = c.k`: b and c were never joined first, since a join with its own condition inside did not count as unconnected (joinrels.c); with b and c on one server, or partitioned the same way, no join was sent
+- [x] P16-83 a LATERAL subquery that is an operand of JOIN (`pa a CROSS JOIN LATERAL (SELECT b.w FROM pb b WHERE b.k = a.k) s`, and LEFT JOIN LATERAL ... ON true) is pulled up, and joins of shards with it are sent. Left: a condition of an outer join inside it that reads an operand outside; with a comma, a RIGHT JOIN in the body is not reduced by the WHERE clause above; columns that only the pulled subquery reads are fetched from a join too
 - [x] P14-90 `DROP TABLE` of a table that a foreign key refers to succeeds and leaves the key; `DROP SCHEMA ... CASCADE` misses foreign keys, defaults and views outside the schema (both by `performDeletions`)
 - [x] P14-91 A subscriber did not find rows by keys (or whole rows, REPLICA IDENTITY FULL) with numeric, float, date, time or bytea columns: UPDATE and DELETE were skipped with a log line, and a NULL in the old row matched any value
 - [x] P14-92 A publisher sent `timestamptz` without a zone; a subscriber in another time zone stored another instant
@@ -509,7 +523,10 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-21 Composite fields lose their typmod; float4 arithmetic keeps text digits; `ALTER COLUMN TYPE x[]` ignores the brackets
 - [ ] P15-22 A column-level `CONSTRAINT name` is lost for REFERENCES and PRIMARY KEY; CHECK, DEFAULT and CREATE AGGREGATE accept unknown functions; the position of a bad literal in a UNION branch points at the first branch
 - [ ] P15-23 `FOREACH` in PL/pgSQL; `array_replace`, `range_agg`, `to_jsonb`; `COPY ... WITH ;`
-- [ ] P15-24 Seen by the P15-20 work: `f * '1e200'` gives Infinity instead of an overflow error; `pg_typeof` prints a number inside PL/pgSQL; `'101'::bit` is not cut to one bit; `char(n)[]` elements compare with their padding; a user's function named like a built-in is not considered for every argument type; width_bucket with an array; `@`, `|/`, `||/`; nondeterministic collations
+- [ ] P15-24 Seen by the P15-20 work: `f * '1e200'` gives Infinity instead of an overflow error; `pg_typeof` prints a number inside PL/pgSQL; `'101'::bit` is not cut to one bit; `char(n)[]` elements compare with their padding; a user's function named like a built-in is not considered for every argument type; width_bucket with an array; `@`, `|/`, `||/`
+- [ ] P15-81 `deterministic = false` of a collation is stored and ignored: values are compared by their bytes, so rows are missing without an error.
+  `create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false); create table n1 (t text collate ci); insert into n1 values ('abc'), ('ABC');`
+  `select * from n1 where t = 'aBc'` gives 2 rows in PostgreSQL and none here; `group by t` and `distinct` give 1 group and 2 here; `create unique index on n1 (t)` fails and is accepted here. LIKE, hash and merge joins and the keys of indexes are concerned as well
 - [x] P15-25 `(1::numeric/1) * 3e-05::float8 <= 1` is false: numeric times float8 below 1e-4 compares wrongly
 - [ ] P15-27 Under DateStyle DMY a date literal in `SELECT`, `UPDATE ... SET` or `WHERE` inside a function is read as MDY (fixed on pfdw3-types, fb7f64a9c)
 - [ ] P15-28 PL/pgSQL replaces a variable's name in the column list of INSERT: `declare d date; ... insert into z(d) values (...)` is a syntax error

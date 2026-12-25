@@ -5,13 +5,14 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
-// The functions of array_userfuncs.c and arrayfuncs.c that order or select the
+// The functions of array_userfuncs.c and arrayfuncs.c that order, select or search the
 // items of an array: its elements, or its subarrays if it has more dimensions.
 
 var arrayProcs = map[uint32]builtinProc{
@@ -45,11 +46,11 @@ var arrayProcs = map[uint32]builtinProc{
 	}},
 	3218: {typed: widthBucketArray},
 
-	3277: {eval: evalArrayPosition},
-	3278: {eval: evalArrayPosition}, // array_position_start
-	3279: {eval: evalArrayPositions},
-	3167: {eval: evalArrayReplace}, // array_remove
-	3168: {eval: evalArrayReplace},
+	3277: {typed: arrayPosition, lax: true},
+	3278: {typed: arrayPosition, lax: true}, // array_position_start
+	3279: {typed: arrayPositions, lax: true},
+	3167: {typed: arrayRemove, lax: true},
+	3168: {typed: arrayReplace, lax: true},
 }
 
 // arrayArgument reads an array argument.
@@ -218,4 +219,132 @@ func widthBucketArray(ctx *Context, x *optimizer.FuncCall, args []Datum) (Datum,
 		}
 	}
 	return NewIntDatum(int64(left)), nil
+}
+
+// arraySearch finds the elements of an array that are equal to a value, NULL being equal
+// to NULL.
+type arraySearch struct {
+	keys   [][]byte
+	target []byte
+}
+
+func newArraySearch(ctx *Context, elem catalog.Type, elems []array.Elem, target Datum) (*arraySearch, error) {
+	if optimizer.TypeLacksEquality(elem) {
+		return nil, &ExecError{Code: "42883", Message: "could not identify an equality operator for type " + optimizer.TypeofName(elem)}
+	}
+	s := &arraySearch{}
+	keys, err := arrayKeys(ctx, elem, elems)
+	if err == nil && !target.IsNull() {
+		var k [][]byte
+		if k, err = arrayKeys(ctx, elem, []array.Elem{{Text: fieldText(ctx, elem, target)}}); err == nil {
+			s.target = k[0]
+		}
+	}
+	s.keys = keys
+	return s, err
+}
+
+func (s *arraySearch) matches(i int) bool {
+	return (s.keys[i] == nil) == (s.target == nil) && bytes.Equal(s.keys[i], s.target)
+}
+
+// searchArray is what array_position_common and array_positions do first; s is nil if the
+// array is NULL.
+func searchArray(ctx *Context, x *optimizer.FuncCall, args []Datum) (v array.Value, s *arraySearch, err error) {
+	if args[0].IsNull() {
+		return v, nil, nil
+	}
+	v, elem, err := arrayArgument(x.Args[0], args[0])
+	if err != nil {
+		return v, nil, err
+	}
+	if len(v.Dims) > 1 {
+		return v, nil, &ExecError{Code: "0A000", Message: "searching for elements in multidimensional arrays is not supported"}
+	}
+	if len(args) == 3 && args[2].IsNull() {
+		return v, nil, &ExecError{Code: "22004", Message: "initial position must not be null"}
+	}
+	s, err = newArraySearch(ctx, elem, v.Elems, args[1])
+	return v, s, err
+}
+
+func arrayPosition(ctx *Context, x *optimizer.FuncCall, args []Datum) (Datum, error) {
+	v, s, err := searchArray(ctx, x, args)
+	if err != nil || s == nil {
+		return NullDatum, err
+	}
+	for i := range v.Elems {
+		at := int64(v.Lower[0] + i)
+		if len(args) == 3 && at < args[2].Int {
+			continue
+		}
+		if s.matches(i) {
+			return NewIntDatum(at), nil
+		}
+	}
+	return NullDatum, nil
+}
+
+func arrayPositions(ctx *Context, x *optimizer.FuncCall, args []Datum) (Datum, error) {
+	v, s, err := searchArray(ctx, x, args)
+	if err != nil || s == nil {
+		return NullDatum, err
+	}
+	var at []string
+	for i := range v.Elems {
+		if s.matches(i) {
+			at = append(at, strconv.Itoa(v.Lower[0]+i))
+		}
+	}
+	return NewStringDatum("{" + strings.Join(at, ",") + "}"), nil
+}
+
+func arrayRemove(ctx *Context, x *optimizer.FuncCall, args []Datum) (Datum, error) {
+	return replaceInArray(ctx, x, args, true)
+}
+
+func arrayReplace(ctx *Context, x *optimizer.FuncCall, args []Datum) (Datum, error) {
+	return replaceInArray(ctx, x, args, false)
+}
+
+// replaceInArray is array_replace_internal.
+func replaceInArray(ctx *Context, x *optimizer.FuncCall, args []Datum, remove bool) (Datum, error) {
+	if args[0].IsNull() {
+		return NullDatum, nil
+	}
+	v, elem, err := arrayArgument(x.Args[0], args[0])
+	if err != nil || len(v.Elems) == 0 {
+		return args[0], err
+	}
+	if remove && len(v.Dims) > 1 {
+		return NullDatum, &ExecError{Code: "0A000", Message: "removing elements from multidimensional arrays is not supported"}
+	}
+	s, err := newArraySearch(ctx, elem, v.Elems, args[1])
+	if err != nil {
+		return NullDatum, err
+	}
+	var by array.Elem
+	if !remove {
+		if by.Null = args[2].IsNull(); !by.Null {
+			by.Text = fieldText(ctx, optimizer.ExprType(x.Args[2]), args[2])
+		}
+	}
+	elems := make([]array.Elem, 0, len(v.Elems))
+	for i, e := range v.Elems {
+		if s.matches(i) {
+			if remove {
+				continue
+			}
+			e = by
+		}
+		elems = append(elems, e)
+	}
+	if len(elems) == 0 {
+		return NewStringDatum("{}"), nil
+	}
+	if remove {
+		v.Dims = []int{len(elems)}
+	}
+	v.Elems = elems
+	return NewStringDatum(v.Text(array.ElemDelim(elem.Name))), nil
 }

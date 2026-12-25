@@ -53,6 +53,10 @@ type ForeignScan struct {
 	localMembers bool
 	// TableoidColumn says that the output has a column tableoid, the last one.
 	TableoidColumn bool
+	// marker says that tableoid is only read to see whether there is a row, and Known
+	// has such columns of a join that has a row of the table in each of its own.
+	marker bool
+	Known  []KnownColumn
 	// RowMark is the strongest FOR UPDATE/SHARE clause on the table, or zero.
 	RowMark LockStrength
 	// Operation is what the scan does instead of reading if the wrapper runs an
@@ -187,6 +191,13 @@ func (n *ForeignScan) addCtidColumn(sourceIdx int16) {
 	n.CtidColumn, n.NeedCtid = true, true
 	n.schema = append(n.schema[:len(n.schema):len(n.schema)],
 		SchemaColumn{Name: "ctid", Type: catalog.Type{Name: "tid"}, SourceTableIdx: sourceIdx})
+}
+
+// KnownColumn is an output column of a join that is always OID, and that the remote
+// query leaves out.
+type KnownColumn struct {
+	Column int
+	OID    uint32
 }
 
 func (n *ForeignScan) addTableoidColumn(sourceIdx int16) {

@@ -49,7 +49,7 @@ func schemaInPath(ctx *Context, schema string) bool {
 }
 
 func checkSchemaUsage(ctx *Context, schema string, pos int) error {
-	if schema == "" || schemaInPath(ctx, schema) {
+	if schema == "" || catalog.IsStoredName(schema) || schemaInPath(ctx, schema) {
 		return nil
 	}
 	return &ExecError{Code: "42501", Pos: pos, Message: "permission denied for schema " + schema}

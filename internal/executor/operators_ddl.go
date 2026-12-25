@@ -7456,7 +7456,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			if name == "" {
 				name = fmt.Sprintf("?column?%d", i+1)
 			}
-			typ := sc.Type
+			typ := resultColumnType(sc.Type)
 			if typ.Name == "" {
 				typ = catalog.Type{Name: "unknown"}
 			}
@@ -25240,40 +25240,23 @@ func (o *ddlOp) changeTableOwner(tbl *catalog.Table, owner uint32) error {
 	return nil
 }
 
-// canAssignCast is the static assignment-coercibility gate for ALTER TYPE
-// without USING. PG's ATExecAlterColumnType coerces the old column datum with
-// COERCION_ASSIGNMENT (postgres/src/backend/commands/tablecmds.c:14491-14496);
-// find_coercion_pathway (postgres/src/backend/parser/parse_coerce.c:3152)
-// returns NONE for the pairs rejected here — int2/int4/int8 → bool (int4→bool
-// is castcontext 'e' explicit-only, pg_cast.dat:90-92; int8→bool has no
-// pg_cast row), and text → int2/int4/int8 — so PG raises 42804 at parse time
-// even on an empty table. The shared evalCast is NOT changed: explicit :: casts
-// keep their permissive arms. Classify by the type's canonical name (as
-// isSupportedBTreeKeyType does); array-ness is carried separately in
-// catalog.Type.IsArray. M0134-0002 C10.
-func canAssignCast(src, dst catalog.Type) bool {
-	if (isInt2Type(src.Name) || isInt4Type(src.Name) || isInt8Type(src.Name)) &&
-		isBoolType(dst.Name) {
-		return false
+// checkColumnCoercion is what ATPrepAlterColumnType says if a value of the type from,
+// that of the column or of the USING expression, has no assignment cast to the type to.
+func checkColumnCoercion(cat catalog.Catalog, column string, from, to catalog.Type, using bool) error {
+	c := parsefunc.NewCatalog(cat)
+	source, target := c.TypeOID(from), c.TypeOID(to)
+	if source == 0 || target == 0 || c.CanCoerceType([]uint32{source}, []uint32{target}, parsefunc.CoerceAssignment) {
+		return nil
 	}
-	if isTextType(src.Name) &&
-		(isInt2Type(dst.Name) || isInt4Type(dst.Name) || isInt8Type(dst.Name)) {
-		return false
+	name := c.FormatTypeBE(target)
+	if using {
+		return &ExecError{Code: "42804", Hint: "You might need to add an explicit cast.",
+			Message: fmt.Sprintf("result of USING clause for column \"%s\" cannot be cast automatically to type %s", column, name)}
 	}
-	return true
-}
-
-// noUsingCoercionError builds the WITHOUT-USING 42804 ATPrepAlterColumnType
-// raise (postgres/src/backend/commands/tablecmds.c:14507-14517): no errposition,
-// message `column "x" cannot be cast automatically to type y`, hint
-// `You might need to specify "USING x::y".`. Shared by the static
-// assignment-coercibility gate (C10) and the per-row evalCast failure path.
-func noUsingCoercionError(colName, targetType string) *ExecError {
-	return &ExecError{
-		Code:    "42804",
-		Pos:     0,
-		Message: fmt.Sprintf("column %q cannot be cast automatically to type %s", colName, targetType),
-		Hint:    fmt.Sprintf("You might need to specify \"USING %s::%s\".", colName, targetType),
+	return &ExecError{Code: "42804",
+		Message: fmt.Sprintf("column \"%s\" cannot be cast automatically to type %s", column, name),
+		Hint: fmt.Sprintf("You might need to specify \"USING %s::%s\".", pgQuoteIdent(column),
+			c.FormatTypeVisible(target, c.ColumnTypmod(target, to.Args))),
 	}
 }
 
@@ -25371,19 +25354,16 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	// The type is unchanged only when its typmod is too: numeric(6,3) →
 	// numeric(5,1) rewrites the rows, rounding them to the new scale
 	// (M0146-0087).
-	if oldCatalogType.Name == newCatalogType.Name && act.UsingExpr == nil &&
+	if oldCatalogType.Name == newCatalogType.Name && oldCatalogType.IsArray == newCatalogType.IsArray && act.UsingExpr == nil &&
+		tbl.Columns[colIdx].DeclaredTypeName == newDeclaredType &&
 		int64SlicesEqual(oldCatalogType.Args, newCatalogType.Args) {
 		return nil
 	}
 
-	// Static assignment-coercibility gate (M0134-0002 C10): PG coerces the old
-	// datum with COERCION_ASSIGNMENT (tablecmds.c:14491-14496) before any
-	// storage work, so the 42804 fires even on an empty table (where the
-	// per-row evalCast hook never runs). The WITH-USING path is excluded — its
-	// coercion error is raised per-row with the "result of USING clause"
-	// message.
-	if act.UsingExpr == nil && !canAssignCast(oldCatalogType, newCatalogType) {
-		return noUsingCoercionError(act.ColumnName, newCatalogType.Name)
+	if act.UsingExpr == nil && tbl.ForeignServerName == "" { // a foreign table has no rows to convert
+		if err := checkColumnCoercion(o.planCatalog(), act.ColumnName, oldCatalogType, newCatalogType, false); err != nil {
+			return err
+		}
 	}
 
 	change := &columnTypeChange{column: act.ColumnName, newType: newCatalogType, declared: newDeclaredType, using: act.UsingExpr, pos: act.Pos()}

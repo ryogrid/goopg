@@ -767,10 +767,10 @@ type castType struct {
 	args         []int64
 }
 
-// withArrays appends n "[]" pairs the way legacy folds them into Name.
+// withArrays makes the name that of an array if n brackets follow it.
 func (c castType) withArrays(n int) castType {
-	for i := 0; i < n; i++ {
-		c.name += "[]"
+	if n > 0 && !strings.HasSuffix(c.name, "[]") {
+		c.name += "[]" // the type of an array does not depend on its dimensions
 	}
 	return c
 }

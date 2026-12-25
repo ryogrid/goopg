@@ -137,7 +137,7 @@ func (s *searchCtx) addOrderedIndexPaths(cat catalog.Catalog) {
 		if _, _, ok := scanLeafFor(rel.baseLeaf); !ok {
 			continue
 		}
-		colExprs := mergeableColumnExprsFor(rel.Relids, s.clausesAll())
+		colExprs := mergeableColumnExprsFor(rel.Relids, s.clausesAll(), leafExprKeyOf(rel.baseLeaf))
 		// C-07 (P3-06) second half, landed 2026-09-07: the union with
 		// `pathkeys_useful_for_ordering`. Unblocked by the seam half
 		// (upperorderedinput.go): the ORDERED upper rel can now RECEIVE an
@@ -385,7 +385,7 @@ func (s *searchCtx) addPartialIndexPath(rel *RelOptInfo, tbl *catalog.Table, ser
 // Only equijoins qualify, which is PG's `mergeopfamilies != NIL`: a
 // non-equality join clause (`a.x < b.y`) is a join clause but not a
 // mergeclause, and no ordering helps it.
-func mergeableColumnExprsFor(relids RelSet, clauses []*restrictInfo) map[string]Expr {
+func mergeableColumnExprsFor(relids RelSet, clauses []*restrictInfo, exprKeyOf func(Expr) *exprKey) map[string]Expr {
 	out := make(map[string]Expr)
 	for _, ri := range clauses {
 		// M0146-0207: a SubPlan key is never a mergeclause.
@@ -399,6 +399,12 @@ func mergeableColumnExprsFor(relids RelSet, clauses []*restrictInfo) map[string]
 		case ri.rightRelids == relids:
 			_, key = ri.mergeKeys()
 		default:
+			continue
+		}
+		if _, isCol := key.(*ColumnRef); !isCol && key != nil && exprKeyOf != nil {
+			if k := exprKeyOf(key); k != nil && out[k.name] == nil && sameBtreeFamily(exprType(BelowComparedCast(ri.leftKey)), exprType(BelowComparedCast(ri.rightKey))) {
+				out[k.name] = key
+			}
 			continue
 		}
 		col, isCol := key.(*ColumnRef)
@@ -508,10 +514,23 @@ func baseRelPages(tbl *catalog.Table, relTuples float64) int64 {
 // which is the only column `btcost_correlation` (selfuncs.c:7305) looks at.
 // nil when the index leads with an expression or the table was never analysed.
 func leadingKeyStats(idx *catalog.Index, tbl *catalog.Table) *catalog.ColumnStats {
-	if idx == nil || len(idx.Columns) == 0 || idx.Columns[0] == "" {
+	if idx == nil || len(idx.Columns) == 0 {
 		return nil
 	}
-	return columnStatsByName(tbl, idx.Columns[0])
+	if name := idx.Columns[0]; name != "" && !isExprKeyColumn(name) {
+		return columnStatsByName(tbl, name)
+	}
+	return indexExprStats(idx, 0)
+}
+
+// indexExprStats is what ANALYZE found for expression key i of idx, of the rows in
+// the index.
+func indexExprStats(idx *catalog.Index, i int) *catalog.ColumnStats {
+	rel := idx.KeyRelation
+	if rel == nil || rel.Stats == nil || i >= len(rel.Stats.Columns) || !rel.Stats.Columns[i].Collected() {
+		return nil
+	}
+	return &rel.Stats.Columns[i]
 }
 
 // usefulBackwardIndexPathkeys is build_index_paths' backward arm

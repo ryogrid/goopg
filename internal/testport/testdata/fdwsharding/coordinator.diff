@@ -698,47 +698,6 @@
                      ->  Foreign Scan on public.orders_3 o_3
                            Output: o_3.oid, o_3.amount
                            Remote SQL: SELECT oid, amount FROM public.orders WHERE ((region = $1::text)) ORDER BY amount DESC NULLS FIRST, oid ASC NULLS LAST
-#### 425 names,columns,output
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT r.id, s.* FROM ref1 r, LATERAL (SELECT i.line, sum(i.qty * o.cust) FROM orders o JOIN items i ON i.oid = o.oid WHERE o.oid = r.id GROUP BY i.line ORDER BY 2 DESC LIMIT 1) s WHERE r.id < 6 ORDER BY 1;
- Nested Loop
-   Output: r.id, i.line, (sum((i.qty * o.cust)))
-   ->  Foreign Scan on public.ref1 r
-         Output: r.id, r.name
-         Remote SQL: SELECT id FROM public.ref WHERE ((id < 6)) ORDER BY id ASC NULLS LAST
-   ->  Limit
-         Output: i.line, (sum((i.qty * o.cust)))
-         ->  Sort
-               Output: i.line, (sum((i.qty * o.cust)))
--              Sort Key: (sum((i.qty * o.cust))) DESC
-+              Sort Key: (sum((i.qty * cust))) DESC
-               ->  Finalize GroupAggregate
-                     Output: i.line, sum((i.qty * o.cust))
-                     Group Key: i.line
-                     ->  Sort
-                           Output: i.line, (PARTIAL sum((i.qty * o.cust)))
-                           Sort Key: i.line
-                           ->  Append
-                                 ->  Partial HashAggregate
-                                       Output: i.line, PARTIAL sum((i.qty * o.cust))
-                                       Group Key: i.line
-                                       ->  Foreign Scan
-                                             Output: i.line, i.qty, o.cust
-                                             Relations: (public.orders_1 o) INNER JOIN (public.items_1 i)
-                                             Remote SQL: SELECT r8.line, r8.qty, r5.cust FROM (public.orders r5 INNER JOIN public.items r8 ON (((r8.oid = $1::integer)) AND ((r5.oid = $1::integer))))
-                                 ->  Partial HashAggregate
-                                       Output: i_1.line, PARTIAL sum((i_1.qty * o_1.cust))
-                                       Group Key: i_1.line
-                                       ->  Foreign Scan
-                                             Output: i_1.line, i_1.qty, o_1.cust
-                                             Relations: (public.orders_2 o_1) INNER JOIN (public.items_2 i_1)
-                                             Remote SQL: SELECT r9.line, r9.qty, r6.cust FROM (public.orders r6 INNER JOIN public.items r9 ON (((r9.oid = $1::integer)) AND ((r6.oid = $1::integer))))
-                                 ->  Partial HashAggregate
-                                       Output: i_2.line, PARTIAL sum((i_2.qty * o_2.cust))
-                                       Group Key: i_2.line
-                                       ->  Foreign Scan
-                                             Output: i_2.line, i_2.qty, o_2.cust
-                                             Relations: (public.orders_3 o_2) INNER JOIN (public.items_3 i_2)
-                                             Remote SQL: SELECT r10.line, r10.qty, r7.cust FROM (public.orders r7 INNER JOIN public.items r10 ON (((r10.oid = $1::integer)) AND ((r7.oid = $1::integer))))
 #### 427 traffic
 # SELECT r.id, (SELECT max(o.oid) FROM orders o WHERE o.cust = r.id) FROM ref1 r ORDER BY 1;
  1|3001

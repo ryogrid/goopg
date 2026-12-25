@@ -995,7 +995,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 	if np >= len(sp.index.Columns) {
 		return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("SAOP probe on %q: an equality prefix of %d keys leaves no array column", sp.index.Name, np)}
 	}
-	col, ok := ctx.Catalog.LookupColumn(sp.table, sp.index.Columns[np])
+	col, ok := indexKeyColumnAt(ctx, sp.table, sp.index, np)
 	if !ok {
 		return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("indexed column %q not found on table %q", sp.index.Columns[np], sp.table.Name)}
 	}
@@ -1005,7 +1005,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 	}
 	prefixParts := make([]indexProbeKeyPart, 0, np)
 	for i, pe := range sp.prefix {
-		pcol, pfound := ctx.Catalog.LookupColumn(sp.table, sp.index.Columns[i])
+		pcol, pfound := indexKeyColumnAt(ctx, sp.table, sp.index, i)
 		if !pfound {
 			return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("indexed column %q not found on table %q", sp.index.Columns[i], sp.table.Name)}
 		}
@@ -1788,7 +1788,7 @@ func (o *indexScanOp) lookupKeys() ([]byte, bool, error) {
 			return nil, false, nil
 		}
 		colName := o.plan.Index.Columns[i]
-		col, found := o.probeForm.colAt(o.ctx, o.plan.Table, colName, i)
+		col, found := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index, i)
 		if !found {
 			return nil, false, &ExecError{
 				Code: "XX000", Pos: o.plan.Pos(),
@@ -1820,7 +1820,7 @@ func (o *indexScanOp) lookupKey() ([]byte, bool, error) {
 	// probe encoding matches what backfill stored. The index is
 	// always single-column in v0 (createSingleColumnBTreeIndex
 	// enforces this).
-	col, ok := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index.Columns[0], 0)
+	col, ok := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index, 0)
 	if !ok {
 		return nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf("indexed column %q not found on table %q", o.plan.Index.Columns[0], o.plan.Table.Name)}
 	}

@@ -2523,7 +2523,7 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 					}
 					row[i] = canonical
 				}
-				coerced, ok, cerr := coerceArrayTextTypmod(col.Type, row[i].StringValue())
+				coerced, ok, cerr := coerceArrayTextTypmod(ctx, col.Type, row[i].StringValue())
 				if cerr != nil {
 					return cerr
 				}
@@ -3382,22 +3382,22 @@ func extractScan(child optimizer.Node) (seq *optimizer.SeqScan, pred optimizer.E
 	return nil, nil, nil, &ExecError{Code: "XX000", Pos: child.Pos(), Message: "Update/Delete: unsupported child plan"}
 }
 
-// indexScanCondition is indexScanPredicate for a change, which must not go on
-// without the condition: it would change every row.
+// indexScanCondition is indexScanPredicate for a change or a row lock, which must
+// not go on without the condition: it would take every row.
 func indexScanCondition(ix *optimizer.IndexScan) (optimizer.Expr, error) {
 	pred := indexScanPredicate(ix)
-	if pred == nil && (ix.Key != nil || len(ix.Keys) > 0 || len(ix.SAOPKeys) > 0 || ix.LowKey != nil || ix.HighKey != nil) {
+	if pred == nil && (indexScanCompares(ix) || ix.LeadingNullTest != optimizer.IndexNullTestNone) {
 		return nil, &ExecError{Code: "XX000", Message: fmt.Sprintf("index \"%s\" does not match the columns of its scan", ix.Index.Name)}
 	}
 	return pred, nil
 }
 
-// indexScanColumnRef resolves the given index-column name against the
-// IndexScan's output schema, returning a ColumnRef bound to the correct
-// table-output ordinal. Factored out of indexScanPredicate because every
-// bound-reconstruction branch (equality, multi-key equality, range) needs
-// the same lookup. Returns ok=false on catalog inconsistency (index
-// references a column not on the table's output schema).
+// indexScanCompares reports whether a key of the index is compared with a value.
+func indexScanCompares(ix *optimizer.IndexScan) bool {
+	return ix.Key != nil || len(ix.Keys) > 0 || len(ix.SAOPKeys) > 0 || ix.LowKey != nil || ix.HighKey != nil
+}
+
+// indexScanColumnRef is the output column of ix with the given name.
 func indexScanColumnRef(ix *optimizer.IndexScan, col string) (*optimizer.ColumnRef, bool) {
 	out := ix.Output()
 	for i, sc := range out {
@@ -3406,6 +3406,31 @@ func indexScanColumnRef(ix *optimizer.IndexScan, col string) (*optimizer.ColumnR
 		}
 	}
 	return nil, false
+}
+
+// indexScanKey is key column i of the index over the output of ix: a column or
+// the expression of the index. ok is false when the output lacks a column of it.
+func indexScanKey(ix *optimizer.IndexScan, i int) (key optimizer.Expr, ok bool) {
+	if i >= len(ix.Index.Columns) {
+		return nil, false
+	}
+	if ix.Index.Columns[i] != "" {
+		return indexScanColumnRef(ix, ix.Index.Columns[i])
+	}
+	_, e, ok := pgIndexExprKey(ix.Index, i)
+	if !ok {
+		return nil, false
+	}
+	found := true
+	key, ok = optimizer.CloneExprReplacingColumnRefs(e, func(cr *optimizer.ColumnRef) optimizer.Expr {
+		ref, ok := indexScanColumnRef(ix, cr.Name)
+		if !ok {
+			found = false
+			return cr
+		}
+		return ref
+	})
+	return key, ok && found
 }
 
 // indexScanPredicate synthesises a predicate from a planner.IndexScan
@@ -3436,10 +3461,33 @@ func indexScanColumnRef(ix *optimizer.IndexScan, col string) (*optimizer.ColumnR
 // scanMatching with NO predicate — i.e. it matches every row — so new
 // IndexScan bound shapes must be added here, not left to fall through.
 func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
+	pred := indexScanBounds(ix)
+	if ix.LeadingNullTest == optimizer.IndexNullTestNone || pred == nil && indexScanCompares(ix) {
+		return pred
+	}
+	key, ok := indexScanKey(ix, len(ix.RangePrefix))
+	if !ok {
+		return nil
+	}
+	kinds := []optimizer.IndexNullTest{ix.LeadingNullTest}
+	for _, t := range ix.ExtraNullTests {
+		kinds = append(kinds, t.Kind)
+	}
+	for _, kind := range kinds {
+		var test optimizer.Expr = &optimizer.IsNullExpr{Operand: key, Negated: kind == optimizer.IndexNullTestIsNotNull}
+		if pred != nil {
+			test = &optimizer.BinaryOp{Op: parser.OpAnd, Left: pred, Right: test}
+		}
+		pred = test
+	}
+	return pred
+}
+
+// indexScanBounds is the part of indexScanPredicate that compares with keys.
+func indexScanBounds(ix *optimizer.IndexScan) optimizer.Expr {
 	switch {
 	case ix.Key != nil:
-		col := ix.Index.Columns[0]
-		ref, ok := indexScanColumnRef(ix, col)
+		ref, ok := indexScanKey(ix, 0)
 		if !ok {
 			return nil
 		}
@@ -3455,7 +3503,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 				// columns) — conservative: drop the predicate.
 				return nil
 			}
-			ref, ok := indexScanColumnRef(ix, ix.Index.Columns[at])
+			ref, ok := indexScanKey(ix, at)
 			if !ok {
 				return nil
 			}
@@ -3484,7 +3532,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 		}
 		var combined optimizer.Expr
 		for i, key := range ix.RangePrefix {
-			pref, pok := indexScanColumnRef(ix, ix.Index.Columns[i])
+			pref, pok := indexScanKey(ix, i)
 			if !pok {
 				return nil
 			}
@@ -3495,8 +3543,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 				combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: eq}
 			}
 		}
-		col := ix.Index.Columns[np]
-		ref, ok := indexScanColumnRef(ix, col)
+		ref, ok := indexScanKey(ix, np)
 		if !ok {
 			return nil
 		}
@@ -3526,7 +3573,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 		}
 		// M0145-0029: a SAOP probe's bounds sit on the index column after it.
 		if (ix.LowKey != nil || ix.HighKey != nil) && len(ix.Index.Columns) > np+1 {
-			ref2, ok2 := indexScanColumnRef(ix, ix.Index.Columns[np+1])
+			ref2, ok2 := indexScanKey(ix, np+1)
 			if !ok2 {
 				return nil
 			}
@@ -3561,10 +3608,9 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 		if np >= len(ix.Index.Columns) {
 			return nil
 		}
-		col := ix.Index.Columns[np]
 		var combined optimizer.Expr
 		for i, key := range ix.RangePrefix {
-			ref, ok := indexScanColumnRef(ix, ix.Index.Columns[i])
+			ref, ok := indexScanKey(ix, i)
 			if !ok {
 				return nil
 			}
@@ -3576,7 +3622,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 			}
 		}
 		if ix.LowKey != nil {
-			ref, ok := indexScanColumnRef(ix, col)
+			ref, ok := indexScanKey(ix, np)
 			if !ok {
 				return nil
 			}
@@ -3592,7 +3638,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 			}
 		}
 		if ix.HighKey != nil {
-			ref, ok := indexScanColumnRef(ix, col)
+			ref, ok := indexScanKey(ix, np)
 			if !ok {
 				return nil
 			}
@@ -3610,7 +3656,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 		// M0148-0001c3a4 (i): the array on the second column behind the
 		// range.
 		if ts := ix.TrailingSAOP; ts != nil && combined != nil && len(ix.Index.Columns) > 1 {
-			ref, ok := indexScanColumnRef(ix, ix.Index.Columns[1])
+			ref, ok := indexScanKey(ix, 1)
 			if !ok {
 				return nil
 			}
