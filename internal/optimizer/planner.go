@@ -956,6 +956,9 @@ type resolveContext struct {
 	// every context that is not a top-level FROM clause, same convention
 	// as joinlist/joinInfoList above.
 	antiForcedNullCols map[string]bool
+	// usedTests are conjuncts of WHERE clauses that a join of a pulled body has used
+	// up in the same way.
+	usedTests map[parser.Expr]bool
 	// reducedFrom is the statement's FROM list with reduce_outer_joins'
 	// verdicts applied (planFromClauseItems), for readers that need the
 	// joins as the deconstruction sees them. The AST keeps the written
@@ -2473,16 +2476,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		//
 		// R40/K69: same discipline, same reason — a reduceOuterJoins LEFT->
 		// ANTI transplant (planFromClause, reduce_outer_joins.go) needs the
-		// specific WHERE conjunct that forced it stripped before the qual
-		// reaches resolveExpr, since the ANTI join's Output() no longer
-		// carries that table's columns (plan.go's Semi/Anti special case).
-		// PG drops the identical conjunct for the identical reason
+		// specific WHERE conjunct that forced it stripped, as PG does
 		// (prepjointree.c: "must be removed to prevent bogus selectivity
 		// calculations"). `whereClause` is a local rewrite; `s.Where` is
 		// untouched, same as `whereQual` below.
 		whereClause := s.Where
-		if whereClause != nil && len(ctx.antiForcedNullCols) > 0 {
-			whereClause = stripForcingNullQuals(s.Where, ctx.antiForcedNullCols, buildTableMap(s.FromExprs, cat), cat)
+		if whereClause = withoutConjuncts(whereClause, ctx.usedTests); whereClause != nil && len(ctx.antiForcedNullCols) > 0 {
+			whereClause = stripForcingNullQuals(whereClause, ctx.antiForcedNullCols, buildTableMap(s.FromExprs, cat), cat)
 		}
 		var whereQual parser.Expr
 		if whereClause != nil {
@@ -5184,17 +5184,19 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 	// Counter starts at 1; zero is reserved as the "unknown /
 	// derived" sentinel for SchemaColumn.SourceTableIdx.
 	nextSourceIdx := int16(1)
-	ownWhere := antiJoinWhere(s, s.Where, cat)
+	usedTests := map[parser.Expr]bool{} // see resolveContext
 	reduced := make([]parser.FromExpr, len(items)) // as the joins are planned
 	var written []parser.FromExpr                  // those of the statement, before pullUpChain
 	for itemIdx, rawItem := range items {
-		// M0146-0028d: an item of a pulled-up body is demoted against the
-		// BODY's WHERE — the quals that stood above its outer joins before
-		// the pull-up — never the statement's.
-		demoteWhere := ownWhere
+		// An item of a pulled-up body has the conditions of the body above it, and
+		// those of the queries above on the columns of the body.
+		demoteWhere := s.Where
+		var above aboveConditions
 		owner := pulledCandidateOwning(cands, itemIdx)
 		if owner != nil {
-			demoteWhere = antiJoinWhere(owner.body, owner.body.Where, cat)
+			owner.usedTests = usedTests
+			above = owner.conditionsAbove(s)
+			demoteWhere = andParserConjuncts(append(splitParserConjuncts(owner.body.Where, nil), splitParserConjuncts(above.where(), nil)...))
 		}
 		item, itemAntiCols := reduceOuterJoins(rawItem, demoteWhere, cat)
 		if owner == nil {
@@ -5212,17 +5214,23 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 			}
 		}
 		reduced[itemIdx] = item
-		if owner != nil && len(itemAntiCols) > 0 {
-			// A LEFT->ANTI demotion drops the nullable side's columns from
-			// the join's output, which a body target may still name; the
-			// body stays an ordinary derived leaf.
-			return nil, nil, false, nil
+		for _, c := range above.usedTests(itemAntiCols, cat) {
+			usedTests[c] = true
 		}
-		for key := range itemAntiCols {
-			if antiForcedNullCols == nil {
-				antiForcedNullCols = make(map[string]bool)
+		if chain != nil {
+			for _, c := range chain.usedTests {
+				usedTests[c] = true
+				for _, up := range above {
+					if up.in == c {
+						usedTests[up.written] = true
+					}
+				}
 			}
-			antiForcedNullCols[key] = true
+		}
+		if owner != nil {
+			owner.antiForced = mergeSets(owner.antiForced, itemAntiCols)
+		} else {
+			antiForcedNullCols = mergeSets(antiForcedNullCols, itemAntiCols)
 		}
 		// LATERAL semantics for FROM-clause SRFs (M0103-0008):
 		// the partial FROM-list context is threaded down so each
@@ -5338,7 +5346,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 		}
 	}
 	// R40/K69: see antiForcedNullCols' declaration above.
-	rctx.antiForcedNullCols = antiForcedNullCols
+	rctx.antiForcedNullCols, rctx.usedTests = antiForcedNullCols, usedTests
 	// M0127-P5.8: decide what enters one search problem HERE, where the FROM
 	// walk that numbered these bindings is still the current walk (collapse.go).
 	// Inert until P5.9 — nothing reads `joinlist` yet.
@@ -5676,27 +5684,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			Predicate: pred,
 			schema:    mergedCtx.schema,
 			Lateral:   lateral,
-		}
-		// R40 §4d / K69: Semi/Anti publish only the left (outer/probe)
-		// side — `Join.Output()` (plan.go) already special-cases this at
-		// read time, but the STORED `.schema` field here was still the
-		// unconditional merged width, and any FURTHER join in this SAME
-		// chain reads column offsets from `leftCtx.schema`/`leftCtx.
-		// bindings`, not from `Output()`. Left un-narrowed, a join
-		// chained after this one (Q78's `... JOIN date_dim` following the
-		// ANTI-demoted `web_returns` link) would place its columns at
-		// offsets that still budget space for the now-invisible right
-		// side — silently wrong data or an out-of-range panic.
-		if joinType == JoinTypeSemi || joinType == JoinTypeAnti {
-			jn.schema = append(Schema(nil), leftCtx.schema...)
-			// R40/K69: every SEMI/ANTI reaching planFromItem comes from the
-			// outer-join reduction. See Join.FromOuterReduction for why
-			// the NLI cost gate needs to tell the two populations apart.
-			jn.FromOuterReduction = true
-			// M0142-0008a-3i-plumbing-c19 (design doc §55): a
-			// placeholder `.SJInfo` — see `demotedAntiSJInfo`'s doc comment (specialjoin.go) for why
-			// `ctx.joinInfoList` cannot supply one instead.
-			jn.SJInfo = demotedAntiSJInfo(joinType)
+			NoMatch:   j.Type == parser.JoinAnti || j.NoMatch,
 		}
 		// Pick a specialised equality join algorithm when the
 		// predicate decomposes into disjoint-side keys:
@@ -5747,22 +5735,6 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 				switch jn.Type {
 				case JoinTypeInner, JoinTypeLeft:
 					jn.Algo = JoinAlgoHash
-				case JoinTypeAnti:
-					// R40/K69: ANTI became reachable here when reduceOuterJoins
-					// started transplanting the S9.3 LEFT->ANTI verdict. This
-					// switch had no ANTI arm, so the join kept the nested-loop
-					// default and probed the inner index once per outer row —
-					// 1.4M descents on TPC-DS Q78's store_sales arm, measured at
-					// 16s -> 54s. Hash is the same algorithm the search
-					// builds its own SEMI/ANTI joins with (JoinAlgoHash), so this
-					// is an exercised executor path, not a new one. PG picks a
-					// Merge Anti Join for this shape; choosing between hash and
-					// merge on cost is join-METHOD parity and stays out of scope
-					// here — what this arm fixes is the absence of any choice.
-					// SEMI is deliberately absent: mapJoinType never emits it
-					// (reduceOuterJoins produces no SEMI verdict), so an arm for it
-					// would be unreachable.
-					jn.Algo = JoinAlgoHash
 				case JoinTypeRight, JoinTypeFull:
 					// RIGHT and FULL take merge. M0127-P4.2's hash-or-merge
 					// choice for them sat behind GOOPG_HASH_OUTER_JOIN (default
@@ -5797,16 +5769,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		// table to one opaque leaf for a non-descendable join type).
 		tab.addJoin(jn, rightTab)
 		leftNode = jn
-		// R40 §4d / K69: for Semi/Anti, `jn`'s Output() (plan.go) and its
-		// now-narrowed `.schema` (set above) equal exactly what `leftCtx`
-		// already described BEFORE this join — the right/nullable side
-		// never appears past this point, so there is nothing to adopt.
-		// Adopting `mergedCtx` here (the pre-R40 behaviour) is what let a
-		// later join in the SAME chain resolve columns at offsets that
-		// still budgeted space for the invisible right side.
-		if joinType != JoinTypeSemi && joinType != JoinTypeAnti {
-			leftCtx = mergedCtx
-		}
+		leftCtx = mergedCtx
 	}
 	return leftNode, leftCtx.bindings, tab, nil
 }
@@ -10076,9 +10039,11 @@ func mergeSides(a, b joinSide) joinSide {
 	return sideMixed
 }
 
+// mapJoinType: an anti join of the FROM list comes from reduceOuterJoins and is a
+// LEFT join with Join.NoMatch.
 func mapJoinType(t parser.JoinType) JoinType {
 	switch t {
-	case parser.JoinLeft:
+	case parser.JoinLeft, parser.JoinAnti:
 		return JoinTypeLeft
 	case parser.JoinRight:
 		return JoinTypeRight
@@ -10086,16 +10051,6 @@ func mapJoinType(t parser.JoinType) JoinType {
 		return JoinTypeFull
 	case parser.JoinCross:
 		return JoinTypeCross
-	case parser.JoinAnti:
-		// R40/K69: reduceOuterJoins now transplants the LEFT->ANTI verdict
-		// (reduce_outer_joins.go's S9.3 rule) onto the plan tree; before
-		// this case existed it silently fell to JoinTypeInner below,
-		// which would have been wrong rows, not a no-op — the guard was
-		// never exercised because no ANTI verdict reached here until now.
-		// JoinTypeSemi is deliberately NOT added: reduceOuterJoins never
-		// produces one (grep-confirmed), so mapping it would be
-		// speculative code with no caller.
-		return JoinTypeAnti
 	default:
 		return JoinTypeInner
 	}

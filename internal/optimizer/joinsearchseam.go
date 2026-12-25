@@ -1396,6 +1396,11 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		leafRanks:    leafRanks(searchJl.nrels(), ctx.joinInfoList, ctx.jtPullup),
 	})
 	if err != nil || searched == nil {
+		// The search has reduced the foreign scans to what is read after their own
+		// conditions. The plan as written can check these again above the joins.
+		if ctx.foreignNeed != nil {
+			ctx.foreignNeed.all = true
+		}
 		return node, pred, false
 	}
 
@@ -1479,7 +1484,7 @@ func outerLinkSJInfo(lk outerChainLink, list []*SpecialJoinInfo) *SpecialJoinInf
 // like left joins.
 func antiLinks(list []*SpecialJoinInfo, quals []Expr, spans []leafSpan) (out []outerChainLink) {
 	for _, sj := range list {
-		if sj == nil || sj.Jointype != parser.JoinAnti || sj.NullAware {
+		if sj == nil || sj.Jointype != parser.JoinAnti || sj.NullAware || sj.NullsInner {
 			continue
 		}
 		var on []Expr
@@ -2340,10 +2345,17 @@ func extractScopeLeaves(tab *jtScopeTable, sjis []*SpecialJoinInfo) (scans []Nod
 				pred:      pred,
 			}
 			switch lk.jn.Type {
+			case JoinTypeLeft:
+				if lk.jn.NoMatch {
+					lk2.jointype = parser.JoinAnti
+				}
 			case JoinTypeFull:
 				lk2.jointype = parser.JoinFull
 			case JoinTypeRight:
 				lk2.jointype, lk2.preserved, lk2.nullable = reduceRightLink(lk2.preserved, lk2.nullable)
+				if lk.jn.NoMatch {
+					lk2.jointype = parser.JoinAnti
+				}
 			}
 			outer = append(outer, lk2)
 			outerSubs = append(outerSubs, outerSub{members: members(lk.loLeft, lk.hiRight), nullable: lk2.nulls()})
