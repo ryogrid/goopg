@@ -24,3 +24,8 @@ select count(*), sum(e.w) from a left join e on a.k=e.k;
 select count(*), sum(e.w) from a left join e on a.k=e.k and e.v in (select v from c where w < 3);
 begin; select a.w, b.w from a left join b on a.k=b.k and exists (select from c where c.k=b.k and c.v=1) where a.w < 5 order by 1, 2 limit 5 for update of a; rollback;
 with u as (update a set v = b.w from c left join b on c.k=b.k and b.k in (select v from c) where a.w = c.w and c.w < 9 returning a.w, a.v, b.w as bw) select w, count(*) from u group by w order by w;
+-- a sublink of an ON clause reads the nullable side of a join whose subquery has a sublink of its own
+create table t1(k int, w int); create table t2(k int, v int, w int); insert into t1 values (1,1),(2,2),(3,3); insert into t2 values (1,5,2),(2,6,1);
+select x.k, y.k, s.k, s.w from t1 x left join (t1 y left join (select k, w from t2 where not exists (select 1 from t1 e where e.k = t2.v)) s on y.k = s.k) on x.k = y.k and y.k in (select e.k from t1 e where s.w = 2) order by 1;
+select x.k, y.k, s.k, s.w from t1 x left join (t1 y left join (select k, w from t2 where not exists (select 1 from t1 e where e.k = t2.v)) s on y.k = s.k) on x.k = y.k and exists (select e.k from t1 e where e.k = y.k and s.w is null) order by 1;
+select x.k, y.k, s.k, s.w from t1 x left join (t1 y left join (select k, w from t2 where exists (select 1 from t1 e where e.k = t2.k)) s on y.k = s.k and not exists (select 1 from t1 e where e.k = s.w and s.k = 2)) on x.k = y.k and exists (select e.k from t1 e where e.k = y.k and s.w is null) order by 1;
