@@ -4,6 +4,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 )
 
 // PGStatsRowsForDBOid builds the pg_stats view row set for the tables in the
@@ -50,9 +51,23 @@ func (c *InMemory) PGStatsRowsForDBOid(dbOid uint32) [][]string {
 	}
 	sort.Strings(keys)
 
-	out := make([][]string, 0, len(keys))
+	relations := make([]*Table, 0, len(keys))
 	for _, k := range keys {
-		t := c.ns(dbOid).tables[k]
+		relations = append(relations, c.ns(dbOid).tables[k])
+	}
+	// The statistics of index expressions stand under the index's name.
+	var indexes []*Table
+	for _, idx := range c.ns(dbOid).indexes {
+		if idx.KeyRelation != nil {
+			t := *idx.KeyRelation
+			t.Schema, t.Name = idx.Schema, idx.Name
+			indexes = append(indexes, &t)
+		}
+	}
+	slices.SortFunc(indexes, func(a, b *Table) int { return strings.Compare(a.Schema+"."+a.Name, b.Schema+"."+b.Name) })
+
+	out := make([][]string, 0, len(keys))
+	for _, t := range append(relations, indexes...) {
 		if t == nil || t.Stats == nil || len(t.Stats.Columns)+len(t.Stats.InhColumns) == 0 {
 			continue
 		}

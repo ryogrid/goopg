@@ -1025,7 +1025,7 @@ func TestAnalyzeSeesOwnUncommittedInserts(t *testing.T) {
 	// No commit: ANALYZE runs at a later command of the same transaction,
 	// mirroring the wire path's per-statement CommandCounterIncrement.
 	advanceStmtCounter(ctx)
-	stats, _, err := analyzeRelationCtx(ctx, tbl)
+	stats, _, _, err := analyzeRelationCtx(ctx, tbl, nil)
 	if err != nil {
 		t.Fatalf("analyzeRelationCtx: %v", err)
 	}

@@ -96,6 +96,7 @@ type scanIdentity struct {
 	// for the same reason smallDim is: it is a property of the RELATION, so
 	// a leaf rebuilt as a different physical scan must not lose it.
 	uniqueKeys            [][]string
+	exprKeys              []exprKey
 	privilegeCheckRole    uint32
 	privilegeCheckRoleSet bool
 
@@ -263,6 +264,7 @@ func scanIdentityOf(n Node) *scanIdentity {
 			schema:                s.Output(),
 			smallDim:              s.SmallDim,
 			uniqueKeys:            s.UniqueKeys,
+			exprKeys:              s.exprKeys,
 			privilegeCheckRole:    s.PrivilegeCheckRole,
 			privilegeCheckRoleSet: s.PrivilegeCheckRoleSet,
 			estRelRows:            s.EstRelRows,
@@ -283,6 +285,7 @@ func scanIdentityOf(n Node) *scanIdentity {
 			schema:                s.Output(),
 			smallDim:              s.SmallDim,
 			uniqueKeys:            s.UniqueKeys,
+			exprKeys:              s.exprKeys,
 			privilegeCheckRole:    s.PrivilegeCheckRole,
 			privilegeCheckRoleSet: s.PrivilegeCheckRoleSet,
 			lockParentOID:         s.LockParentOID,
@@ -742,6 +745,7 @@ func createIndexScanPlan(p *Path) Node {
 		schema:        id.schema,
 		SmallDim:      id.smallDim,
 		UniqueKeys:    id.uniqueKeys,
+		exprKeys:      id.exprKeys,
 		// Carried although `mhj_input_rewrite`'s equivalent substitution does
 		// not: the check role is what a view-owner scan is authorised AS
 		// (M0122-0008), and a scan that loses it is checked against the wrong
@@ -846,6 +850,7 @@ func createRangeIndexScanPlan(p *Path, id *scanIdentity, rewrap scanLeafRewrap) 
 		schema:                id.schema,
 		SmallDim:              id.smallDim,
 		UniqueKeys:            id.uniqueKeys,
+		exprKeys:              id.exprKeys,
 		PrivilegeCheckRole:    id.privilegeCheckRole,
 		PrivilegeCheckRoleSet: id.privilegeCheckRoleSet,
 	}
@@ -1051,6 +1056,7 @@ func createSAOPIndexScanPlan(p *Path, id *scanIdentity, rewrap scanLeafRewrap) N
 		schema:                id.schema,
 		SmallDim:              id.smallDim,
 		UniqueKeys:            id.uniqueKeys,
+		exprKeys:              id.exprKeys,
 		PrivilegeCheckRole:    id.privilegeCheckRole,
 		PrivilegeCheckRoleSet: id.privilegeCheckRoleSet,
 	}

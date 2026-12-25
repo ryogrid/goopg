@@ -2262,6 +2262,21 @@ func estimateNumGroups(groupExprs []Expr, child Node, inputRows int64) int64 {
 	var varinfos []groupVarInfo
 	seen := make(map[groupVarKey]bool)
 	for i, ge := range groupExprs {
+		// "If examine_variable is able to deduce anything about the GROUP BY
+		// expression, treat it as a single variable even if it's really more
+		// complicated."
+		if ref, k, ok := exprKeyVariable(ge, child); ok && (k.stats != nil || k.unique) {
+			nd := ref.rawRows
+			if !k.unique {
+				nd = float64(k.stats.ResolvedNDistinct(ref.rawRows))
+			}
+			key := groupVarKey{rel: ref.scan, col: k.name}
+			if !seen[key] {
+				seen[key] = true
+				varinfos = append(varinfos, groupVarInfo{rel: ref.scan, ndistinct: groupVarNDistinct(nd, ref.rawRows), rawRows: ref.rawRows, tableOID: ref.table.OID})
+			}
+			continue
+		}
 		vars, enumerated := groupVarsOfExpr(ge)
 		if len(vars) == 0 && !enumerated {
 			// An expression this package cannot decompose is still a

@@ -35,6 +35,7 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 	if expr == nil {
 		return 1.0
 	}
+	expr, child = bindExprKeys(expr, child)
 	switch e := expr.(type) {
 	case *FuncCall:
 		if sel, ok := operatorSelectivity(e, child); ok {
@@ -1616,6 +1617,7 @@ func clauseSelectivityWithSource(expr Expr, child Node) selectivityEstimate {
 	if expr == nil {
 		return selectivityEstimate{value: 1.0, reliable: true}
 	}
+	expr, child = bindExprKeys(expr, child)
 	switch e := expr.(type) {
 	case *FuncCall:
 		if sel, ok := operatorSelectivity(e, child); ok {
