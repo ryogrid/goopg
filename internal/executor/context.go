@@ -331,6 +331,10 @@ type Context struct {
 	// SortWorkerStats below. EX0-03c.
 	SortStats map[*optimizer.Sort]SortStat
 
+	// StorageStats is the size of the tuplestores of a node, for EXPLAIN ANALYZE;
+	// only a recursive union has two.
+	StorageStats map[optimizer.Node]*[2]storageStat
+
 	// SortWorkerStats carries one entry per worker per executed Sort node,
 	// folded post-join in MergeWorkerContext with each worker's explicit
 	// fan-out slot (never bare call order). Rendered as

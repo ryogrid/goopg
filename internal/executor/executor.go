@@ -138,7 +138,7 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if err != nil {
 			return nil, err
 		}
-		return maybeInstrument(p, newMaterializeOp(child), scope), nil
+		return maybeInstrument(p, &materializeOp{child: child, node: p}, scope), nil
 	case *optimizer.Project:
 		return buildProjectNode(p, bound, nil, scope)
 	case *optimizer.Filter:

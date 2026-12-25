@@ -101,6 +101,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		if err != nil {
 			return err
 		}
+		ctx.StorageStats = make(map[optimizer.Node]*[2]storageStat)
 		if err := inner.Open(ctx); err != nil {
 			return err
 		}
@@ -4912,6 +4913,7 @@ type explainEnv struct {
 	// regText is what the output function writes for such a literal.
 	regText func(typ, text string) string
 	catalog catalog.Catalog
+	storage map[optimizer.Node]*[2]storageStat // Context.StorageStats
 }
 
 func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
@@ -4937,7 +4939,7 @@ func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
 			return text
 		}
 		return OutputText(ctx, catalog.Type{Name: typ}, v)
-	}, ctx.Catalog}
+	}, ctx.Catalog, ctx.StorageStats}
 }
 
 // subPlanReg assigns PG-style "SubPlan N" numbers to the sublink
@@ -8976,6 +8978,17 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 			for _, w := range ordered {
 				wblocks.add(w.Worker, formatSortStatLine(w))
 			}
+		}
+	}
+
+	if reg != nil {
+		if st := reg.storage[n]; st != nil && st[0].used > 0 {
+			sum := st[0] // show_recursive_union_info
+			if st[1].used > sum.used {
+				sum.disk = st[1].disk
+			}
+			sum.used += st[1].used
+			*rows = append(*rows, Row{NewStringDatum(detailIndent + sum.line())})
 		}
 	}
 

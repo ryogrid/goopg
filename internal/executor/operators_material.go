@@ -33,9 +33,6 @@ package executor
 // plan node is P5.4's (deferral ledger, 2026-08-04 M0127-P4.3).
 
 import (
-	"fmt"
-	"io"
-
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
@@ -51,144 +48,21 @@ type rescannable interface {
 	Rescan() error
 }
 
-// materialBuffer is a replayable row cache bounded by work_mem: the prefix
-// that fits stays resident, the overflow lives in one spill file that is
-// replayed sequentially.
-//
-// This is the mechanism `mergeJoinStream.bufferGroup` grew by hand in P4.1 —
-// its ledger row #3 scheduled the extraction for whichever slice needed it
-// second, and Materialize is that slice. Callers walk `rowAt` upward from 0,
-// so the overflow portion is a single sequential pass per replay; asking for
-// the first overflow row rewinds the reader, which is PG's ExecRestrPos in the
-// only form goopg's spill files support.
+// materialBuffer is a tupleStore with one reader.
 type materialBuffer struct {
-	ctx   *Context
-	limit int64 // work_mem in bytes; <= 0 means unlimited
-
-	mem   []Row
-	bytes int64
-	count int // total rows appended, resident + spilled
-
-	w     *spillWriter
-	path  string
-	r     *spillReader
-	dirty bool // rows written since the last Flush
+	tupleStore
+	r tupleReader
 }
 
-func (b *materialBuffer) reset(ctx *Context) {
-	b.close()
-	b.ctx = ctx
-	b.limit = 0
-	if ctx != nil {
-		b.limit = ctx.WorkMem
-	}
-	b.mem = b.mem[:0]
-	b.bytes = 0
-	b.count = 0
-	b.dirty = false
-}
+func (b *materialBuffer) reset(ctx *Context) { b.tupleStore.reset(ctx, nil) }
 
-// append stores one row. The row must already be owned by the caller (the
-// buffer retains it).
-func (b *materialBuffer) append(row Row) error {
-	b.count++
-	size := estimatedRowBytes(row)
-	// Always keep at least one row resident: a budget smaller than a single
-	// row must still make progress rather than spill every row.
-	if b.w == nil && (b.limit <= 0 || len(b.mem) == 0 || b.bytes+size <= b.limit) {
-		b.mem = append(b.mem, row)
-		b.bytes += size
-		return nil
-	}
-	if b.w == nil {
-		w, err := newSpillWriter(b.ctx)
-		if err != nil {
-			return err
-		}
-		b.w = w
-		b.path = w.Path()
-		// The reader is opened HERE, with the file still empty, rather than
-		// lazily at the first overflow read. P3.3's ledger row named the
-		// hazard: the temp-file registry's release point is the statement,
-		// PG's is the resource owner, and a Materialize is the first operator
-		// whose cache can outlive the pull that filled it. An fd opened up
-		// front survives an unlink; a path resolved later does not.
-		r, err := newSpillReader(b.path)
-		if err != nil {
-			return err
-		}
-		b.r = r
-	}
-	if err := b.w.WriteRow(row); err != nil {
-		return err
-	}
-	b.dirty = true
-	return nil
-}
-
-// rowAt returns the i-th appended row. i must be < count and callers must walk
-// upward; i == len(mem) rewinds the overflow reader.
-func (b *materialBuffer) rowAt(i int) (Row, error) {
-	if i < len(b.mem) {
-		return b.mem[i], nil
-	}
-	if b.w == nil {
-		return nil, fmt.Errorf("internal error: materialize buffer has no overflow file for row %d of %d", i, b.count)
-	}
-	// The writer stays OPEN across replays: unlike the merge join's group
-	// buffer, a Materialize can be rescanned and then asked to grow (a
-	// short-circuited first pass, see the file header). So the reader is a
-	// second descriptor on the same path and the writer is flushed whenever
-	// rows have been added since the last read.
-	if b.dirty {
-		if err := b.w.Flush(); err != nil {
-			return nil, err
-		}
-		b.dirty = false
-	}
-	if i == len(b.mem) {
-		if err := b.r.rewind(); err != nil {
-			return nil, err
-		}
-	}
-	row, err := b.r.ReadRow()
-	if err == io.EOF {
-		// count tracks what append wrote, so running out of file early is a
-		// bookkeeping bug, not the end of anything. (io.EOF is NOT the
-		// executor's EOF sentinel, so it could never have been mistaken for
-		// the end of the operator's output.)
-		return nil, fmt.Errorf("internal error: materialize overflow file ended at row %d of %d", i, b.count)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return row, nil
-}
-
-func (b *materialBuffer) close() {
-	b.mem = nil
-	b.bytes = 0
-	if b.r != nil {
-		b.r.Close()
-		b.r = nil
-	}
-	if b.w != nil {
-		b.w.Close()
-		b.w = nil
-	}
-	if b.path != "" {
-		if b.ctx != nil {
-			b.ctx.removeSpillFile(b.path)
-		}
-		b.path = ""
-	}
-	b.count = 0
-	b.dirty = false
-}
+// rowAt returns the i-th appended row. i must be < count.
+func (b *materialBuffer) rowAt(i int) (Row, error) { return b.at(&b.r, i) }
 
 // materializeOp caches its child's output so the subtree can be replayed.
 type materializeOp struct {
 	child  Operator
+	node   optimizer.Node // nil for one that is not in the plan
 	ctx    *Context
 	schema optimizer.Schema
 
@@ -215,7 +89,7 @@ func newMaterializeOp(child Operator) *materializeOp {
 
 func (o *materializeOp) Open(ctx *Context) error {
 	o.ctx = ctx
-	o.buf.reset(ctx)
+	o.resetCache(ctx)
 	o.pos = 0
 	o.eofUnderlying = false
 	o.schema = o.child.Schema()
@@ -235,10 +109,18 @@ func (o *materializeOp) Open(ctx *Context) error {
 // of joinOp's children). Pair it with releaseCache, never with Close.
 func (o *materializeOp) openCached(ctx *Context) {
 	o.ctx = ctx
-	o.buf.reset(ctx)
+	o.resetCache(ctx)
 	o.pos = 0
 	o.eofUnderlying = false
 	o.schema = o.child.Schema()
+}
+
+func (o *materializeOp) resetCache(ctx *Context) {
+	if o.node == nil {
+		o.buf.reset(ctx)
+		return
+	}
+	o.buf.tupleStore.reset(ctx, ctx.storageStat(o.node, 0))
 }
 
 // releaseCache frees the cache and its spill file without closing the child.
@@ -261,6 +143,7 @@ func (o *materializeOp) Next() (TupleSlot, error) {
 	slot, err := o.child.Next()
 	if err == EOF {
 		o.eofUnderlying = true
+		o.buf.stat.add(0, false)
 		return nil, EOF
 	}
 	if err != nil {
