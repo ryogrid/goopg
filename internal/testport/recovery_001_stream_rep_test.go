@@ -107,6 +107,11 @@ func runStreamRep(t *testing.T, nodePrimary *tapnode.Node, standbyFromBackup fun
 		// wal_buffers; PG has none, so there they read the segment files,
 		// which the pg_stat_io poll below waits for. M0149-0111.
 		nodePrimary.AppendConf("goopg.wal_sender_memory_buffer = 0")
+	} else {
+		// What Cluster.pm's shared_buffers = 1MB gives: the WAL of CREATE TABLE
+		// tab_int does not fit, so the walsender has to read a file after the
+		// reset of pg_stat_io. With 4MB it reads none.
+		nodePrimary.AppendConf("wal_buffers = 64kB")
 	}
 	nodePrimary.Start()
 	backupName := "my_backup"
