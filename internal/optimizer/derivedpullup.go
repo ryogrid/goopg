@@ -182,7 +182,10 @@ func parentFromAdmitsDerivedPullup(s *parser.SelectStmt) bool {
 			return false
 		}
 		for _, j := range it.Joins {
-			if j.Right.Lateral || j.Right.TableFunc != nil {
+			// Only pullUpChain takes a LATERAL one. If it does not, a name of another
+			// pulled-up subquery in it cannot be resolved, and planFromClause tries
+			// again without them.
+			if j.Right.TableFunc != nil || j.Right.Lateral && j.Right.Subquery == nil {
 				return false
 			}
 		}
@@ -245,7 +248,11 @@ func simpleDerivedPullupBody(it parser.FromExpr, cat catalog.Catalog) (*parser.S
 			default:
 				return nil, false
 			}
-			if j.Natural || len(j.Using) > 0 || !operand(j.Right) {
+			right := j.Right
+			if j.Type != parser.JoinRight && j.Type != parser.JoinFull && right.Subquery != nil {
+				right.Lateral = false
+			}
+			if j.Natural || len(j.Using) > 0 || !operand(right) {
 				return nil, false
 			}
 			if j.On != nil && (!collectExprColumnNames(j.On, map[string]bool{}) ||
