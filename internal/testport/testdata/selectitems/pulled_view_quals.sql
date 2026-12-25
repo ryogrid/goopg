@@ -25,3 +25,10 @@ select x2.k, x3.k, x3.v from v3 x2 full join t3 x3 on x2.k = x3.k where x2.w <> 
 select x2.k, x3.k, x3.v from v3 x2 full join t3 x3 on x2.k = x3.k where x2.w > 1 and x3.k is null order by 1, 2, 3;
 select x1.k, x1.v, x4.w from (select x3.k, x3.v from v3 x2 full join t3 x3 on x2.k = x3.k where x2.w <> x2.v) x1 left join t4 x4 on x1.k = x4.k where x1.k is null order by 1, 2, 3;
 explain (costs off) select x.k, y.k, y.v from t1 x left join v2 y on x.k = y.k where y.v > 1;
+-- an equality of two columns of the side that is kept says nothing about its rows
+create table t5(k int, v int, w int); insert into t5 values (1,1,3),(3,3,3),(3,4,1),(null,5,3);
+select x2.*, x1.k, x3.k from (select k, v, w from t5 i) x1 right join (select k, v, w from t5 i) x2 on x1.k = x2.k and x2.k = x2.w left join (select k, v from t5) x3 on x1.k = x3.k where x2.w = 3 order by 1, 2, 4, 5;
+select x2.*, x1.k from (select k, v, w from t5 i where v is not null) x1 right join (select k, v, w from t5 i) x2 on x1.k = x2.k and x2.k = x2.w where x2.w = 3 order by 1, 2, 4;
+select x2.*, x1.k from (select k, v, w from t5 i) x2 left join (select k, v, w from t5 i) x1 on x1.k = x2.k and x2.k = x2.w where x2.w = 3 order by 1, 2, 4;
+select x2.*, x1.k from (select k, v, w from t5 i) x2 left join (select k, v, w from t5 i) x1 on x1.k = x2.k and x1.w = x2.k where x2.w = 3 order by 1, 2, 4;
+select x2.*, x1.k from (select k, v, w from t5 i) x2 left join (select k, v, w from t5 i) x1 on x1.k = x2.k and x2.k = 3 order by 1, 2, 4;

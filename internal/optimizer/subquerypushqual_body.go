@@ -80,6 +80,9 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 	}
 	var eqs []equality
 	equate := func(l, r itemColumn, t parser.JoinType, right int) {
+		if right >= 0 && t != parser.JoinInner && t != parser.JoinCross && (l.item == right) == (r.item == right) {
+			return // not an outer join clause: it says nothing about rows without a match
+		}
 		e := equality{l, r, -1}
 		switch t {
 		case parser.JoinInner, parser.JoinCross:
