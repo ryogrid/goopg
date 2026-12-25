@@ -306,3 +306,19 @@ busy with other work, so only large differences mean anything.
 against 0.32 million), nearly half of them for planning, spread over many passes. A Merge Append copies each row once; PostgreSQL does not copy it.
 
 `bench/sharding/tpch_shards.sh` sets up TPC-H `orders` and `lineitem` over any number of servers and shows what Q18, Q12 and Q4 send to them.
+
+**Over a network.** Round trips (changes from request to reply on the connections to the three shards) of the second run in a session, scale
+factor 0.05, `use_remote_estimate`, a relay between coordinator and shards that delays each direction and passes 1 Gbit/s:
+
+| query | goopg | PostgreSQL | bytes received | ms with 20 ms delay, goopg | PostgreSQL |
+|---|---|---|---|---|---|
+| Q18 | 417 | 429 | 25.2 M | 9919 | 10350 |
+| Q18 without customer | 143 | 155 | 4.6 M | 6285 | 6925 |
+| Q12 | 42 | 42 | 72 k | 1960 | 1919 |
+| Q4 | 42 | 42 | 78 k | 1878 | 1888 |
+| Q18 by `order_qty` | 94 | 94 | 2.0 M | 4004 | 3959 |
+| Q12 with the join in a CTE | 36 | 36 | 68 k | 1614 | 1642 |
+
+The delay of 20 ms shows which trips wait for each other: the time divided by 40 ms, whatever else the host does. Most are the EXPLAINs of remote
+estimates, which both send one shard after the other. A new connection takes 7 more per shard. `TestPort_PostgresFdwRoundTrips` keeps the numbers from
+exceeding PostgreSQL's.

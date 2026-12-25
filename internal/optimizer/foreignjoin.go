@@ -382,6 +382,10 @@ func (c *FdwRelContext) subproblems() []*searchCtx {
 // conditions that are done reads, by the query they are in.
 func foreignNeedAbove(c *FdwRelContext, done func(*foreignNeed) []Expr, open []Expr) []bool {
 	out := make([]bool, len(c.Scan.schema))
+	var restrict []Expr
+	for _, b := range c.BaseContexts() {
+		restrict = append(restrict, b.Restrict...)
+	}
 	for _, b := range c.BaseContexts() {
 		quals := append(slices.Clone(done(b.Scan.need)), b.Restrict...)
 		if b.Scan.need != nil {
@@ -393,7 +397,7 @@ func foreignNeedAbove(c *FdwRelContext, done func(*foreignNeed) []Expr, open []E
 			}
 			quals = append(quals, b.Scan.need.impliedIn(scans...)...)
 		}
-		read := b.Scan.need.columnsAbove(b.Scan, quals)
+		read := b.Scan.need.columnsAbove(b.Scan, quals, restrict)
 		for i := range read {
 			if at := c.OutputColumn(b.Offset + i); at >= 0 && read[i] {
 				out[at] = true
@@ -420,29 +424,34 @@ func foreignNeedAbove(c *FdwRelContext, done func(*foreignNeed) []Expr, open []E
 // columnsAbove is columns for a relation under a join that checked quals. The
 // planner's clause and the conjunct as written are only taken for the same if
 // they name the same columns: a clause derived from others has the position of
-// one of them.
-func (n *foreignNeed) columnsAbove(scan *ForeignScan, quals []Expr) []bool {
+// one of them. restrict are the restrictions of all relations of the join: a sublink
+// that became a join is done if they check what it says of its own tables.
+func (n *foreignNeed) columnsAbove(scan *ForeignScan, quals, restrict []Expr) []bool {
 	if n == nil {
 		return n.columns(scan, quals)
 	}
 	// A condition can also come back changed, or as several (an IN). It is done
 	// if everything it reads is read by those of quals.
-	covered := map[foreignRefPos]bool{}
-	for _, q := range quals {
-		walkForeignExpr(q, func(e Expr) {
-			if x, ok := e.(*ColumnRef); ok {
-				covered[foreignRefPos{x.Name, x.Pos()}] = true
-			}
-			if x, ok := e.(*OuterColumnRef); ok {
-				covered[foreignRefPos{x.Name, x.Pos()}] = true
-			}
-		})
+	covered, inSublink := map[foreignRefPos]bool{}, map[foreignRefPos]bool{}
+	cover := func(in map[foreignRefPos]bool, list []Expr) {
+		for _, q := range list {
+			walkForeignExpr(q, func(e Expr) {
+				if x, ok := e.(*ColumnRef); ok {
+					in[foreignRefPos{x.Name, x.Pos()}] = true
+				}
+				if x, ok := e.(*OuterColumnRef); ok {
+					in[foreignRefPos{x.Name, x.Pos()}] = true
+				}
+			})
+		}
 	}
+	cover(covered, quals)
+	cover(inSublink, restrict)
 	done := map[*foreignConjunct]bool{}
 	for i := range n.conjuncts {
 		c := &n.conjuncts[i]
 		done[c] = !c.ambiguous && len(c.refs.at) > 0 && !slices.ContainsFunc(c.refs.at, func(r foreignRefPos) bool {
-			return r.pos <= 0 || !covered[r]
+			return r.pos <= 0 || !covered[r] && !(c.sublink && inSublink[r])
 		})
 	}
 	var same []Expr

@@ -790,6 +790,8 @@ type resolveContext struct {
 	// is one leaf (searchAboveFrom).
 	pullupModes map[pullupKey]pullupMode
 	opaqueFrom  bool
+	// draftExists are the conditions of WHERE that are an EXISTS, while it is resolved.
+	draftExists []*parser.ExistsExpr
 	// repeatPullup pulls the sublinks up again without the one that the search
 	// refused. false if there is none.
 	repeatPullup func() bool
@@ -2460,7 +2462,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		var pred Expr
 		if whereQual != nil {
 			var err error
+			ctx.draftExists = existsConjuncts(whereQual)
 			pred, err = resolveExpr(whereQual, ctx)
+			ctx.draftExists = nil
 			if err != nil {
 				return nil, err
 			}
@@ -2582,6 +2586,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			ctx.groupingSetsWrapAll = statementHasGroupingSets(s)
 			joinlistBefore := ctx.joinlist
 			ctx.jtPullup = pullUpSublinksIntoJointree(f.Predicate, ctx, cat, plannerSet)
+			if err := ctx.planDraftsAgain(f.Predicate); err != nil {
+				return nil, err
+			}
 			numberPulledSublinks(f.Child, s, ctx)
 			ctx.repeatPullup = func() bool {
 				if ctx.jtPullup == nil || !ctx.demotePullup(ctx.jtPullup.refused) {
@@ -2589,6 +2596,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				}
 				ctx.joinlist = joinlistBefore
 				ctx.jtPullup = pullUpSublinksIntoJointree(f.Predicate, ctx, cat, plannerSet)
+				// The draft is a valid plan, too. An error of its foreign server comes again
+				// when the plan runs.
+				_ = ctx.planDraftsAgain(f.Predicate)
 				numberPulledSublinks(f.Child, s, ctx)
 				return true
 			}
@@ -20447,6 +20457,11 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 	}
 	ps := parent.settings
 	ps.existsSublinkBody = true
+	draft := false
+	if st := planStateOf(parent.cat); st != nil && st.draft == nil && slices.Contains(parent.draftExists, x) {
+		st.draft = &draft
+		defer func() { st.draft = nil }()
+	}
 	inner, err := planSelectWithParent(sub, parent.cat, parent, ps, rtableScopeFrom(parent))
 	if err != nil {
 		return nil, err
@@ -20454,7 +20469,39 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 	// Subquery: retain the unplanned body alongside the plan built from it
 	// (M0142-0008a-3i-route-a step 1) — see ExistsExpr.Subquery.
 	return &ExistsExpr{pos: x.Pos(), Negated: x.Negated, Plan: inner,
-		Subquery: sub, IsNonCorrelated: !planHasOuterRef(inner)}, nil
+		Subquery: sub, IsNonCorrelated: !planHasOuterRef(inner), draft: draft}, nil
+}
+
+// existsConjuncts are the conditions of a WHERE clause that existsPullupConjunct knows.
+func existsConjuncts(where parser.Expr) (list []*parser.ExistsExpr) {
+	for _, c := range splitParserAnd(where) {
+		if u, ok := c.(*parser.UnaryOp); ok && u.Op == parser.OpNot {
+			c = u.Operand
+		}
+		if ex, ok := c.(*parser.ExistsExpr); ok {
+			list = append(list, ex)
+		}
+	}
+	return list
+}
+
+// planDraftsAgain replaces the drafts (FdwEnv.Draft) of the sublinks that were not
+// pulled up.
+func (ctx *resolveContext) planDraftsAgain(pred Expr) error {
+	for _, c := range splitAnd(pred) {
+		ex, _, ok := existsPullupConjunct(c)
+		if !ok || !ex.draft || ctx.jtPullup != nil && ctx.jtPullup.pulled[c] {
+			continue
+		}
+		ps := ctx.settings
+		ps.existsSublinkBody = true
+		inner, err := planSelectWithParent(ex.Subquery, ctx.cat, ctx, ps, rtableScopeFrom(ctx))
+		if err != nil {
+			return err
+		}
+		ex.Plan, ex.IsNonCorrelated, ex.draft = inner, !planHasOuterRef(inner), false
+	}
+	return nil
 }
 
 // planHasOuterRef reports whether any expression anywhere in the

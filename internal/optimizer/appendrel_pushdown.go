@@ -241,7 +241,11 @@ func pushFilterIntoMembers(f *Filter, out Schema, members []appendRelMember) {
 					if c.Index < 0 || c.Index >= len(p.Targets) {
 						return nil, false
 					}
-					return cloneExprRefs(p.Targets[c.Index], scopeVeto, exprRewriter{})
+					e, ok := cloneExprRefs(p.Targets[c.Index], scopeVeto, exprRewriter{})
+					if r, isCol := e.(*ColumnRef); ok && isCol {
+						r.pos = c.pos // foreignNeedAbove knows a condition by it
+					}
+					return e, ok
 				}); !tok {
 					ok = false
 					break
