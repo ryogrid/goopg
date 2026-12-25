@@ -145,7 +145,7 @@ func (n *frameNames) param(x *parser.ColumnRef) parser.Expr {
 }
 
 func (n *frameNames) field(pos int, table, column string) parser.Expr {
-	if fi, ok := n.f.lookup("_" + table + "_" + column); ok {
+	if fi, ok := n.f.cell(table, column); ok {
 		return n.literal(pos, fi)
 	}
 	if le, err := lowerPLpgSQLExpr(&parser.ColumnRef{Table: table, Column: column}, n.f); err == nil {
@@ -173,7 +173,7 @@ func (n *frameNames) fields(x *parser.StarExpr) (out []parser.ResTarget) {
 			}
 		}
 	} else {
-		for _, c := range n.f.compositeVarFields[table] {
+		for _, c := range n.f.fieldsOf(table) {
 			names = append(names, c.Name)
 		}
 	}

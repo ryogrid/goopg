@@ -130,7 +130,8 @@ type plpgsqlFrame struct {
 	// parsed are the queries that ran once, for a loop. They are not shared by
 	// sessions: planning may write to them.
 	parsed map[string][]parser.Stmt
-	indexByName    map[string]int
+	// names are the variables that can be seen, by name.
+	names map[string]*plVariable
 	types          []catalog.Type
 	values         Row
 	// trig is non-nil when this frame is for a trigger function body.
@@ -141,17 +142,12 @@ type plpgsqlFrame struct {
 	returnNextRows []Datum
 	// record takes the rows of a function that returns record.
 	record *recordResult
-	// compositeVarFields maps lower-case variable name → ordered field list
-	// for variables declared as composite types.  Populated at DECLARE time
-	// (and for function arguments) so that field access / assignment works
-	// inside the PL/pgSQL body. M0097-composite.
-	compositeVarFields map[string][]catalog.CompositeField
 	// referenced are the types that %TYPE and %ROWTYPE mean.
 	referenced map[*plpgsql.Declaration]catalog.Type
 	// parts are the parts of variables that statements assign to.
 	parts map[*plpgsql.PartAssignStmt]*optimizer.Part
-	// blockSlots has the slots of the variables of nested blocks.
-	blockSlots map[blockVariable]int
+	// locals are the variables of nested blocks and of loops, by their declaration or loop.
+	locals map[any]*plVariable
 	// found is the PL/pgSQL special FOUND boolean for this frame. It is set
 	// by SQL-issuing statements (PERFORM, SELECT INTO, embedded DML, …) to
 	// whether the underlying query produced at least one row, and read via a
@@ -165,9 +161,8 @@ type plpgsqlFrame struct {
 	// (estate->cur_error), read by GET STACKED DIAGNOSTICS; nil outside a
 	// handler.
 	caughtErr *ExecError
-	// hiddenParams are the slots of the parameters whose names variables of the
-	// outermost block have.
-	hiddenParams map[string]int
+	// hiddenParams are the parameters whose names variables in the body have.
+	hiddenParams map[string]*plVariable
 }
 
 // plpgsqlTrigCtx holds the trigger execution context injected into
@@ -187,10 +182,7 @@ type plpgsqlTrigCtx struct {
 }
 
 func newPLpgSQLFrame() *plpgsqlFrame {
-	return &plpgsqlFrame{
-		indexByName:        make(map[string]int),
-		compositeVarFields: make(map[string][]catalog.CompositeField),
-	}
+	return &plpgsqlFrame{names: make(map[string]*plVariable)}
 }
 
 // enter puts the function on the error context stack of the context it runs in.
@@ -204,15 +196,9 @@ func (f *plpgsqlFrame) declareAll(ctx *Context, block *plpgsql.Block) error {
 	if err := f.resolveTypes(ctx, block); err != nil {
 		return err
 	}
-	f.errState.stmt, f.errState.text = block, errTextLocals
-	for _, d := range block.Declarations {
-		f.errState.declared = d
-		if err := f.declare(d, ctx); err != nil {
-			return ctx.withErrContext(err)
-		}
-	}
-	f.errState.declared, f.errState.text = nil, ""
-	return nil
+	f.errState.stmt = block
+	_, err := f.enterBlock(block, ctx)
+	return err
 }
 
 // resolveTypes finds the types that the declarations of the body refer to, when only the
@@ -267,18 +253,17 @@ func (f *plpgsqlFrame) parse(sql string) ([]parser.Stmt, error) {
 	return stmts, nil
 }
 
+// add adds a parameter or a variable that exists in the whole function.
 func (f *plpgsqlFrame) add(name string, typ catalog.Type, value Datum) error {
 	key := strings.TrimSpace(name)
 	if key == "" {
 		return nil
 	}
-	if _, exists := f.indexByName[key]; exists {
+	if _, exists := f.names[key]; exists {
 		return fmt.Errorf("duplicate PL/pgSQL variable %q", name)
 	}
-	idx := len(f.values)
-	f.indexByName[key] = idx
-	f.types = append(f.types, normalizeCatalogType(typ))
-	f.values = append(f.values, value)
+	f.names[key] = f.newVariable(typ, value)
+	f.names[key].param = true
 	return nil
 }
 
@@ -305,14 +290,16 @@ func (f *plpgsqlFrame) noteNotNull(d *plpgsql.Declaration, idx int) error {
 }
 
 func (f *plpgsqlFrame) lookup(name string) (int, bool) {
-	idx, ok := f.indexByName[strings.TrimSpace(name)]
-	return idx, ok
+	if v := f.names[strings.TrimSpace(name)]; v != nil {
+		return v.slot, true
+	}
+	return 0, false
 }
 
 // param is lookup for a parameter.
 func (f *plpgsqlFrame) param(name string) (int, bool) {
-	if idx, ok := f.hiddenParams[name]; ok {
-		return idx, true
+	if v := f.hiddenParams[name]; v != nil {
+		return v.slot, true
 	}
 	return f.lookup(name)
 }
@@ -328,42 +315,6 @@ func setPlpgsqlFrameVar(f *plpgsqlFrame, name string, value Datum) {
 	_ = f.add(name, catalog.Type{Name: "text"}, value)
 }
 
-// isRecordVar reports whether the named PL/pgSQL variable is a record or
-// composite-type variable (as opposed to a plain scalar). Such a variable, when
-// bound from a query row, must hold a `(c0,c1,…)` composite value — even for a
-// single-column query — so that `var::text` reassembles the composite framing
-// the way PostgreSQL's expanded-record representation does. M0118-0008
-// (plpgsql-toast assign5/6).
-func (f *plpgsqlFrame) isRecordVar(name string) bool {
-	key := strings.TrimSpace(name)
-	if idx, ok := f.indexByName[key]; ok &&
-		(f.types[idx].Name == "record" || f.cat != nil && len(catalog.RowTypeColumns(f.cat, f.types[idx])) > 0) {
-		return true
-	}
-	return len(f.compositeVarFields[key]) > 0
-}
-
-// declare evaluates a declaration of the outermost block and adds its variable.
-func (f *plpgsqlFrame) declare(d *plpgsql.Declaration, ctx *Context) error {
-	typ, value, err := f.initialValue(d, ctx)
-	if err != nil {
-		return err
-	}
-	if slot, ok := f.lookup(d.Name); ok {
-		if f.hiddenParams == nil {
-			f.hiddenParams = map[string]int{}
-		}
-		f.hiddenParams[d.Name] = slot
-		delete(f.indexByName, d.Name)
-		delete(f.compositeVarFields, d.Name)
-	}
-	if err := f.add(d.Name, typ, value); err != nil {
-		return &ExecError{Code: "42P13", Pos: d.Pos(), Message: err.Error()}
-	}
-	f.setFields(d.Name, typ, ctx)
-	return f.noteNotNull(d, f.indexByName[d.Name])
-}
-
 func (f *plpgsqlFrame) initialValue(d *plpgsql.Declaration, ctx *Context) (catalog.Type, Datum, error) {
 	typ, value := catalogTypeFromColumnType(d.Type), NullDatum
 	if d.TypeOf != nil {
@@ -377,15 +328,6 @@ func (f *plpgsqlFrame) initialValue(d *plpgsql.Declaration, ctx *Context) (catal
 	}
 	value, err := plpgsqlAssignCoerce(value, typ, d.Pos(), fmt.Sprintf("variable %q", d.Name), ctx)
 	return typ, value, err
-}
-
-// setFields records the fields of a variable of a composite type.
-func (f *plpgsqlFrame) setFields(name string, typ catalog.Type, ctx *Context) {
-	key := strings.TrimSpace(name)
-	delete(f.compositeVarFields, key)
-	if fields := fieldsOfType(ctx, typ); len(fields) > 0 {
-		f.compositeVarFields[key] = fields
-	}
 }
 
 // fieldsOfType are the fields of a composite type or of the rows of a table.
@@ -415,113 +357,25 @@ func fieldTypeText(t catalog.Type) string {
 	return text
 }
 
-// blockVariable identifies a variable of a nested block.
-type blockVariable struct {
-	block *plpgsql.Block
-	n     int
-}
-
-// enterBlock declares the variables of a nested block, which hide those of the
-// same name outside until leave is called. Each has one slot in the frame,
-// initialized at every entry.
+// enterBlock declares the variables of a block, which hide those of the same name
+// outside until leave is called.
 func (f *plpgsqlFrame) enterBlock(b *plpgsql.Block, ctx *Context) (leave func(), err error) {
-	type hidden struct {
-		name   string
-		slot   int
-		exists bool
-		fields []catalog.CompositeField
+	if len(b.Declarations) == 0 {
+		return func() {}, nil
 	}
-	var outer []hidden
-	leave = func() {
-		for i := len(outer) - 1; i >= 0; i-- {
-			h := outer[i]
-			delete(f.indexByName, h.name)
-			delete(f.compositeVarFields, h.name)
-			if h.exists {
-				f.indexByName[h.name] = h.slot
-			}
-			if h.fields != nil {
-				f.compositeVarFields[h.name] = h.fields
-			}
-		}
-	}
-	defer func() {
-		if err != nil {
-			err = ctx.withErrContext(err)
-		}
-		f.errState.text, f.errState.declared = "", nil
-	}()
+	names := make([]shown, 0, len(b.Declarations))
 	f.errState.text = errTextLocals
-	for i, d := range b.Declarations {
+	defer func() { f.errState.text, f.errState.declared = "", nil }()
+	for _, d := range b.Declarations {
 		f.errState.declared = d
-		typ, value, err := f.initialValue(d, ctx)
+		s, err := f.declare(d, ctx)
 		if err != nil {
-			leave()
-			return nil, err
+			f.hide(names)
+			return nil, ctx.withErrContext(err)
 		}
-		key := strings.TrimSpace(d.Name)
-		h := hidden{name: key, fields: f.compositeVarFields[key]}
-		h.slot, h.exists = f.indexByName[key]
-		outer = append(outer, h)
-		delete(f.indexByName, key)
-		if slot, ok := f.blockSlots[blockVariable{b, i}]; ok {
-			f.indexByName[key], f.types[slot], f.values[slot] = slot, typ, value
-		} else {
-			if err := f.add(key, typ, value); err != nil {
-				leave()
-				return nil, err
-			}
-			if f.blockSlots == nil {
-				f.blockSlots = map[blockVariable]int{}
-			}
-			f.blockSlots[blockVariable{b, i}] = f.indexByName[key]
-		}
-		if err := f.noteNotNull(d, f.indexByName[key]); err != nil {
-			leave()
-			return nil, err
-		}
-		f.setFields(key, typ, ctx)
+		names = append(names, s)
 	}
-	return leave, nil
-}
-
-// bindRecordRowComposite binds a query result row to a record/composite PL/pgSQL
-// variable. It (1) registers the per-column `_<var>_<col>` sub-fields used for
-// field access (r.a), (2) binds the variable itself to a single `(c0,c1,…)`
-// composite Datum, and (3) records its field schema, so that `r.field` reads,
-// `r.field := …` field assignment, and `r::text` reassembly all observe the row.
-// Mirrors PostgreSQL's expanded-record representation; shared by SELECT … INTO
-// (bindSelectIntoRow) and the record FOR-loop binding. M0118-0008
-// (plpgsql-toast assign3/4/5/6).
-func bindRecordRowComposite(varName string, row Row, schema optimizer.Schema, frame *plpgsqlFrame, ctx *Context) {
-	name := varName
-	for i, sc := range schema {
-		colKey := "_" + name + "_" + sc.Name
-		val := NullDatum
-		if i < len(row) {
-			val = row[i]
-		}
-		if idx, ok := frame.indexByName[colKey]; ok {
-			// A record takes the types of the row it is assigned.
-			frame.values[idx], frame.types[idx] = val, normalizeCatalogType(sc.Type)
-		} else {
-			_ = frame.add(colKey, sc.Type, val)
-		}
-	}
-	idx, ok := frame.indexByName[name]
-	if !ok {
-		return
-	}
-	parts := make([]string, len(schema))
-	cf := make([]catalog.CompositeField, len(schema))
-	for i, sc := range schema {
-		if i < len(row) && !row[i].IsNull() {
-			parts[i] = recordFieldQuote(recordFieldText(ctx, sc.Type, row[i]))
-		}
-		cf[i] = catalog.CompositeField{Name: sc.Name, ColType: fieldTypeText(sc.Type)}
-	}
-	frame.values[idx] = NewStringDatum("(" + strings.Join(parts, ",") + ")")
-	frame.compositeVarFields[name] = cf
+	return func() { f.hide(names) }, nil
 }
 
 // coerceOutColumns converts the row of a function with several output
@@ -635,11 +489,11 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 		// field stays addressable (r.field) even when the query has only one
 		// column — `SELECT INTO r reltoastrelid::regclass::text AS table_name`
 		// then `r.table_name`. Route such a target to the composite binder, which
-		// registers the `_<var>_<col>` sub-field and compositeVarFields entry that
+		// registers the cells and fields that
 		// the qualified-name expression path reads. M0118-0008
 		// (reindex-concurrently-toast setup).
 		if len(schema) == 1 && !frame.isRecordVar(name) {
-			if idx, ok := frame.indexByName[name]; ok {
+			if idx, ok := frame.lookup(name); ok {
 				if len(row) > 0 {
 					frame.values[idx] = intoVariable(0, idx)
 				} else {
@@ -657,7 +511,7 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 		if i < len(row) {
 			val = row[i]
 		}
-		if idx, ok := frame.indexByName[name]; ok {
+		if idx, ok := frame.lookup(name); ok {
 			if i < len(row) {
 				val = intoVariable(i, idx)
 			}
@@ -1896,7 +1750,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 			}
 			// If this argument is a composite type, record its field schema.
 			if fields := fieldsOfType(child, declared); len(fields) > 0 {
-				frame.compositeVarFields[argName] = fields
+				frame.names[argName].fields = fields
 			}
 		}
 	}
@@ -2145,25 +1999,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		}
 		l, u := lower.Int, upper.Int
 
-		// FOR loop variable shadowing: save previous state if any.
-		key := s.Var
-		prevIdx, exists := frame.indexByName[key]
-		
-		// Always push a new slot for the loop variable.
-		idx := len(frame.values)
-		frame.indexByName[key] = idx
-		frame.types = append(frame.types, catalog.Type{Name: "integer"})
-		frame.values = append(frame.values, NullDatum)
-		defer func() {
-			// Restore frame state.
-			frame.values = frame.values[:idx]
-			frame.types = frame.types[:idx]
-			if exists {
-				frame.indexByName[key] = prevIdx
-			} else {
-				delete(frame.indexByName, key)
-			}
-		}()
+		v := frame.local(s, catalog.Type{Name: "int4"}, NullDatum)
+		idx := v.slot
+		defer frame.hide([]shown{frame.show(s.Var, v)})
 
 		looped := false // the loop sets FOUND when it ends
 		if s.Reverse {
@@ -2790,56 +2628,8 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				if err := frame.assignRow(ctx, s.Targets, fr.row, fr.schema); err != nil {
 					return Datum{}, flowNone, err
 				}
-			} else if fr.row != nil && fr.schema != nil {
-				varName, row, schema := s.Targets[0], fr.row, fr.schema
-				// Record/composite loop variable: bind the whole row as a
-				// `(c0,c1,…)` composite Datum (plus `_<var>_<col>` sub-fields for
-				// field access) so `r::text` reassembles the composite framing —
-				// even for a single-column query. Without this a single-column
-				// record loop var held the raw column value, so `length(r::text)`
-				// was the value length, not the composite length. M0118-0008
-				// (plpgsql-toast assign5/6).
-				if frame.isRecordVar(varName) {
-					bindRecordRowComposite(varName, row, schema, frame, ctx)
-				} else if len(schema) == 1 {
-					if idx, ok := frame.indexByName[varName]; ok {
-						if len(row) > 0 {
-							frame.values[idx] = row[0]
-						}
-					} else {
-						// Fall through to sub-field naming below.
-						colKey := "_" + varName + "_" + schema[0].Name
-						if idx2, ok2 := frame.indexByName[colKey]; ok2 {
-							if len(row) > 0 {
-								frame.values[idx2] = row[0]
-							}
-						} else {
-							_ = frame.add(colKey, schema[0].Type, NullDatum)
-							if len(row) > 0 {
-								if idx3, ok3 := frame.indexByName[colKey]; ok3 {
-									frame.values[idx3] = row[0]
-								}
-							}
-						}
-					}
-				} else {
-					for i, sc := range schema {
-						colKey := "_" + varName + "_" + sc.Name
-						if idx, ok := frame.indexByName[colKey]; ok {
-							if i < len(row) {
-								frame.values[idx] = row[i]
-							}
-						} else {
-							// Auto-register new column variable.
-							_ = frame.add(colKey, sc.Type, NullDatum)
-							if i < len(row) {
-								if idx2, ok2 := frame.indexByName[colKey]; ok2 {
-									frame.values[idx2] = row[i]
-								}
-							}
-						}
-					}
-				}
+			} else {
+				return Datum{}, flowNone, &ExecError{Code: "42601", Message: "loop variable of loop over rows must be a record variable or list of scalar variables"}
 			}
 			v, flow, err := executePLpgSQLStmtList(s.Body, r, frame, ctx)
 			if err != nil {
@@ -3491,7 +3281,7 @@ func expandRecordStar(e parser.Expr, frame *plpgsqlFrame) ([]optimizer.Expr, boo
 	}
 	rec := st.Table
 	var names []string
-	if fields := frame.compositeVarFields[rec]; len(fields) > 0 {
+	if fields := frame.fieldsOf(rec); len(fields) > 0 {
 		for _, f := range fields {
 			names = append(names, f.Name)
 		}
@@ -3507,8 +3297,7 @@ func expandRecordStar(e parser.Expr, frame *plpgsqlFrame) ([]optimizer.Expr, boo
 	}
 	out := make([]optimizer.Expr, 0, len(names))
 	for _, n := range names {
-		key := "_" + rec + "_" + n
-		idx, ok := frame.lookup(key)
+		idx, ok := frame.cell(rec, n)
 		if !ok {
 			// A row the event lacks (OLD in an INSERT): its fields are NULL.
 			out = append(out, &optimizer.NullConst{})
@@ -3639,7 +3428,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		// variable's datum), so route it through the qualified-name arm
 		// below. M0148-0001j4 item (3).
 		if cr, ok := x.Arg.(*parser.ColumnRef); ok && cr.Table == "" && cr.Schema == "" {
-			if _, isComposite := frame.compositeVarFields[cr.Column]; isComposite {
+			if len(frame.fieldsOf(cr.Column)) > 0 {
 				return lowerPLpgSQLExpr(&parser.ColumnRef{Table: cr.Column, Column: x.Field}, frame)
 			}
 		}
@@ -3676,7 +3465,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			// M0097-composite.
 			if x.Schema == "" {
 				varName := x.Table
-				if fields, ok := frame.compositeVarFields[varName]; ok {
+				if fields := frame.fieldsOf(varName); len(fields) > 0 {
 					colName := x.Column
 					for i, f := range fields {
 						if f.Name == colName {
@@ -3714,8 +3503,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			// binder's frameVarLiteral uses (M0146-0080: RAISE arguments
 			// now reach this path instead of printing empty).
 			if x.Schema == "" && frame.isRecordVar(x.Table) {
-				key := "_" + x.Table + "_" + x.Column
-				if idx, ok := frame.lookup(key); ok {
+				if idx, ok := frame.cell(x.Table, x.Column); ok {
 					return &optimizer.ColumnRef{Index: idx, Name: x.Column, Type: frame.types[idx]}, nil
 				}
 			}
@@ -3939,7 +3727,7 @@ func (f *plpgsqlFrame) lowerArgument(e parser.Expr) (optimizer.Expr, error) {
 		}
 	case *parser.ColumnRef:
 		if _, isColumn := le.(*optimizer.ColumnRef); !isColumn && x.Table != "" {
-			for _, field := range f.compositeVarFields[x.Table] {
+			for _, field := range f.fieldsOf(x.Table) {
 				if field.Name == x.Column {
 					return &optimizer.CastExpr{Operand: le, TargetType: field.ColType}, nil
 				}

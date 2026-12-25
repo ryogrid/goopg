@@ -63,7 +63,7 @@ func (f *plpgsqlFrame) fieldOf(ctx *Context, name, field string, pos int) (idx, 
 	if !ok {
 		return 0, 0, typ, &ExecError{Code: "42601", Pos: pos, Message: fmt.Sprintf("\"%s.%s\" is not a known variable", name, field)}
 	}
-	fields := f.compositeVarFields[name]
+	fields := f.fieldsOf(name)
 	i = slices.IndexFunc(fields, func(c catalog.CompositeField) bool { return c.Name == field })
 	if i < 0 {
 		return 0, 0, typ, f.noField(name, field)
@@ -85,12 +85,9 @@ func (f *plpgsqlFrame) setRecordFields(ctx *Context, idx int, name string, e par
 			cols = append(cols, catalog.Column{Name: c.Name, Type: declaredFieldType(ctx, c)})
 		}
 	}
-	for _, c := range f.compositeVarFields[name] {
-		delete(f.indexByName, "_"+name+"_"+c.Name)
-	}
 	v := f.values[idx]
 	if v.IsNull() || cols == nil {
-		f.setFields(name, f.types[idx], ctx)
+		f.names[name].fields, f.names[name].cells = fieldsOfType(ctx, f.types[idx]), nil
 		return nil
 	}
 	vals, nulls, err := recordFields(v.StringValue(), len(cols))
@@ -112,7 +109,7 @@ func (f *plpgsqlFrame) setRecordFields(ctx *Context, idx int, name string, e par
 
 // noField is the error for a field that the record variable name does not have.
 func (f *plpgsqlFrame) noField(name, field string) error {
-	if idx, ok := f.lookup(name); ok && f.compositeVarFields[name] == nil && f.values[idx].IsNull() && f.types[idx].Name == "record" {
+	if idx, ok := f.lookup(name); ok && f.fieldsOf(name) == nil && f.values[idx].IsNull() && f.types[idx].Name == "record" {
 		return &ExecError{Code: "55000", Message: fmt.Sprintf("record \"%s\" is not assigned yet", name),
 			Detail: "The tuple structure of a not-yet-assigned record is indeterminate."}
 	}
@@ -121,13 +118,13 @@ func (f *plpgsqlFrame) noField(name, field string) error {
 
 // setField stores v in a field that fieldOf found.
 func (f *plpgsqlFrame) setField(ctx *Context, idx, i int, name, field string, typ catalog.Type, v Datum) error {
-	whole, err := updateCompositeField(f.values[idx], i, len(f.compositeVarFields[name]), fieldText(ctx, typ, v), v.IsNull())
+	whole, err := updateCompositeField(f.values[idx], i, len(f.fieldsOf(name)), fieldText(ctx, typ, v), v.IsNull())
 	if err != nil {
 		return err
 	}
 	f.values[idx] = whole
 	// The field's own binding of a variable filled from a query.
-	if sub, ok := f.lookup("_" + name + "_" + field); ok {
+	if sub, ok := f.cell(name, field); ok {
 		f.values[sub] = v
 	}
 	return nil
@@ -144,7 +141,7 @@ func assignPart(s *plpgsql.PartAssignStmt, frame *plpgsqlFrame, ctx *Context) er
 		}
 		old := NullDatum
 		if whole := frame.values[idx]; !whole.IsNull() {
-			vals, nulls, err := recordFields(whole.StringValue(), len(frame.compositeVarFields[s.Target]))
+			vals, nulls, err := recordFields(whole.StringValue(), len(frame.fieldsOf(s.Target)))
 			if err != nil {
 				return err
 			}
