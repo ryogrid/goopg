@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"slices"
 	"errors"
 	"strings"
 
@@ -67,6 +68,10 @@ type jtPullup struct {
 	// conjuncts stay in the predicate and the legacy tail handles
 	// them exactly as before.
 	pulled map[Expr]bool
+	// onPulled has the bodies of the sublinks in ON clauses of outer joins.
+	onPulled map[*parser.SelectStmt]bool
+	// scopes are the relations below the outer join for the conditions of these.
+	scopes map[Expr]RelSet
 	// base is the leaf-item index of the first pulled leaf — the
 	// joinlist's relation count at pull-up time, when the bodies'
 	// leaf items were appended to ctx.joinlist (M0145-0005 slice 2).
@@ -192,6 +197,9 @@ type jtPulledBody struct {
 	scope RelSet
 	// query is that subquery.
 	query *parser.SelectStmt
+	// side is the side of an outer join whose ON clause has the sublink, 0 if there
+	// is none.
+	side RelSet
 	// opaque marks the leaves that are no scan of a relation, by leaf.
 	opaque []bool
 	// subquery is the sublink's body, the key of resolveContext.pullupModes.
@@ -257,7 +265,7 @@ func takeInnerOnSublinks(n Node, at int, ctx *resolveContext) []Expr {
 		scope.bindings = nil
 		for _, b := range ctx.bindings {
 			if b.offset >= at && b.offset < at+len(j.Output()) {
-				scope.bindings = append(scope.bindings, b)
+				scope.bindings = append(scope.bindings, b.inChain())
 			}
 		}
 		if ctx.pulledQualCtx == nil {
@@ -315,10 +323,31 @@ func shiftScopeColumns(e Expr, by int) (Expr, bool) {
 // keeps its already-planned body and flows to the same downstream
 // machinery it always has.
 func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Catalog, ps PlannerSettings) *jtPullup {
-	if pred == nil || ctx == nil || cat == nil {
+	if ctx == nil || cat == nil || pred == nil && len(ctx.onSublinks) == 0 {
 		return nil
 	}
 	var pu *jtPullup
+	for _, s := range ctx.onSublinks {
+		s.ctx.pullupModes = ctx.pullupModes
+		var body *jtPulledBody
+		var reason string
+		var ok bool
+		if in, isAny := anyPullupConjunct(s.cond); isAny {
+			body, reason, ok = pullUpAnyBody(in, s.ctx, cat, ps, 0)
+		} else if ex, negated, isExists := existsPullupConjunct(s.cond); isExists {
+			body, reason, ok = pullUpExistsBody(ex, negated, s.ctx, cat, ps, 0)
+		}
+		notePullupDecline(reason)
+		if !ok {
+			continue
+		}
+		if pu == nil {
+			pu = &jtPullup{pulled: make(map[Expr]bool), onPulled: map[*parser.SelectStmt]bool{}, scopes: map[Expr]RelSet{}}
+		}
+		body.scope, body.side, body.query = s.side, s.side, queryOfSublink(s.cond, ctx.pulledDerived)
+		pu.bodies = append(pu.bodies, body)
+		pu.onPulled[sublinkBodyOf(s.cond)] = true
+	}
 	for _, c := range splitAnd(pred) {
 		checkInterrupts(ps.ctx)
 		// M0146-0028f: a conjunct of a pulled-up FROM subquery's WHERE binds
@@ -402,7 +431,8 @@ func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Cata
 		}
 		return pullUpSublinksIntoJointree(pred, ctx, cat, ps)
 	}
-	pu.base = ctx.joinlist.nrels()
+	written := ctx.joinlist
+	pu.base = written.nrels()
 	pos := pu.base
 	// M0146-0227 slice 2: pull_up_sublinks nests each converted sublink's
 	// JoinExpr over the previous one (j->larg = *jtlink; *jtlink = j), and
@@ -416,6 +446,12 @@ func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Cata
 	// body's rarg, which this fold does not model.
 	ctx.joinlist, pos = foldPulledBodyLeaves(ctx.joinlist, pos, pu.bodies, defaultCollapseLimits().joinCollapseLimit)
 	pu.nLeaves = pos - pu.base
+	if _, _, ok := ctx.joinlist.leafRange(); !ok && len(pu.onPulled) > 0 {
+		// The leaves of a part of the list have to follow each other. Those of
+		// sublinks come last, so only the last part can have some.
+		ctx.joinlist, ctx.onSublinks = written, nil
+		return pullUpSublinksIntoJointree(pred, ctx, cat, ps)
+	}
 	return pu
 }
 
@@ -527,10 +563,13 @@ func flattenPulledBodies(bodies []*jtPulledBody, parent *jtPulledBody) []*jtPull
 		// are left on `pb.largChildren` afterwards: classifyPulledQuals
 		// needs the list to widen the parent's sjLeft.
 		for _, lc := range pb.largChildren {
-			lc.scope, lc.query = pb.scope, pb.query
+			lc.scope, lc.query, lc.side = pb.scope, pb.query, pb.side
 		}
 		out = append(out, flattenPulledBodies(pb.largChildren, parent)...)
 		out = append(out, pb)
+		for _, k := range kids {
+			k.side = pb.side
+		}
 		sub := flattenPulledBodies(kids, pb)
 		pb.subtreeLeaves = len(pb.leafScans)
 		for _, k := range sub {
@@ -1224,7 +1263,7 @@ func shiftRelSetAbove(rs RelSet, base, delta int) RelSet {
 // spans is the problem's own leaf-span table — pulled leaves sit at
 // [pu.base, pu.base+nLeaves) in it, the positions splicePulledLeaves
 // assigned and the joinlist items name.
-func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolveContext, searchQuals *[]Expr, held *[]ojHeldQual, lateral map[int]RelSet) bool {
+func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolveContext, searchQuals *[]Expr, held *[]ojHeldQual, lateral map[int]RelSet, links []outerChainLink) bool {
 	if pu == nil || pu.nLeaves == 0 {
 		return true
 	}
@@ -1253,7 +1292,11 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 		pullSpans := spans[pos : pos+n]
 		bodyBase[pb] = pos
 		bodyN[pb] = n
-		leftBits := emittingBits
+		outer := emittingBits
+		if pb.side != 0 {
+			outer = pb.side
+		}
+		leftBits := outer
 		for anc := pb.parent; anc != nil; anc = anc.parent {
 			ab, okA := bodyBase[anc]
 			an, okN := bodyN[anc]
@@ -1291,6 +1334,13 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 			if !attributable || rs == 0 {
 				notePullupClassify("unattributable")
 				return false
+			}
+			if pb.side != 0 {
+				if sublinkReadsRow(rebased) {
+					notePullupClassify("on-qual-reads-row")
+					return false
+				}
+				pu.scopes[rebased] = leftBits | rhs
 			}
 			switch {
 			case relsOverlap(rs, leftBits) && relsOverlap(rs, rhs):
@@ -1353,7 +1403,7 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 			// recurses the quals with `available_rels = child_rels`
 			// (prepjointree.c:682-693), so the child semijoin is ordered
 			// INSIDE the parent's right-hand side.
-			sjLeft = leftBits &^ emittingBits
+			sjLeft = leftBits &^ outer
 		}
 		// M0145-0008ae: `reduce_unique_semijoins` — a semijoin to a single
 		// rel that is unique for the join clauses gets no SpecialJoinInfo,
@@ -1365,7 +1415,7 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 		if pb.lateral {
 			for _, idx := range lateralColumns(pb.leafScans[0]) {
 				rs, ok := relidsOfExpr(&ColumnRef{Index: idx}, spans)
-				if !ok || !relsSubset(rs, emittingBits) {
+				if !ok || !relsSubset(rs, outer) {
 					notePullupClassify("lateral-column")
 					return false
 				}
@@ -1373,7 +1423,16 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 			}
 			lateral[pos] = need
 		}
-		sj := pulledSemiJoinInfo(pb.jointype, sjRhs, sjLeft, spanning, outerOnly, need, spans, ctx.joinInfoList)
+		lower := ctx.joinInfoList
+		if pb.side != 0 {
+			lower = slices.DeleteFunc(slices.Clone(lower), func(o *SpecialJoinInfo) bool {
+				return o != nil && !relsSubset(o.SynLefthand|o.SynRighthand, leftBits)
+			})
+		}
+		sj := pulledSemiJoinInfo(pb.jointype, sjRhs, sjLeft, spanning, outerOnly, need, spans, lower)
+		if pb.side != 0 {
+			ctx.joinInfoList = growSides(links, ctx.joinInfoList, pb.side, sj.MinLefthand, sjRhs)
+		}
 		if pb.jointype == parser.JoinAnti {
 			// A condition on the left side of an anti join is one of the join:
 			// rows that fail it are kept.
@@ -1392,7 +1451,17 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 			// M0145-0008ab: a derived ANY_subquery proven distinct on its
 			// output unique-ifies for free — see SpecialJoinInfo.SemiRhsDistinct.
 			sj.SemiRhsDistinct = pb.derived && pb.distinct && pb.subtreeLeaves == 1 && !ctx.groupingSetsWrapAll
-			ctx.joinInfoList = append(ctx.joinInfoList, sj)
+			at := len(ctx.joinInfoList)
+			if pb.side != 0 {
+				// The lower join comes first.
+				at = slices.IndexFunc(ctx.joinInfoList, func(o *SpecialJoinInfo) bool {
+					return o != nil && relsSubset(sjRhs, o.SynLefthand|o.SynRighthand)
+				})
+				if at < 0 {
+					return false
+				}
+			}
+			ctx.joinInfoList = slices.Insert(slices.Clip(ctx.joinInfoList), at, sj)
 		}
 		pos += n
 	}
@@ -2282,6 +2351,10 @@ func foldPulledBodyLeaves(jl joinlist, pos int, bodies []*jtPulledBody, joinLimi
 		for range pb.leafScans {
 			right = append(right, leafItem(pos))
 			pos++
+		}
+		if pb.side != 0 {
+			jl = jl.onSide(pb.side, right)
+			continue
 		}
 		if nested {
 			jl = append(jl, right...)

@@ -653,6 +653,14 @@ func substituteParserColumns(e parser.Expr, repl func(*parser.ColumnRef) (parser
 				}
 				f.Set(rewrite(f, depth+1))
 			}
+			if was, isTarget := v.Interface().(parser.ResTarget); isTarget && was.Alias == "" {
+				// The output keeps its name.
+				if cr, isCol := was.Expr.(*parser.ColumnRef); isCol {
+					if now, isCol := cp.FieldByName("Expr").Interface().(*parser.ColumnRef); !isCol || now.Column != cr.Column {
+						cp.FieldByName("Alias").SetString(cr.Column)
+					}
+				}
+			}
 			return cp
 		case reflect.Slice:
 			if v.IsNil() {

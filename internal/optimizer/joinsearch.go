@@ -204,6 +204,9 @@ type searchCtx struct {
 	// joinRelsBefore is the number of join relations of the other searches of the
 	// query so far.
 	joinRelsBefore int
+	// memberJoins counts the joins of members (build_child_join_rel), which are in
+	// join_rel_list too.
+	memberJoins *int
 	// itemRank orders the initial rels, by relid (searchOrder); nil if they are in order.
 	itemRank []int
 	// fdwDerived has the side written first of the equivalence-class clauses
@@ -303,6 +306,7 @@ func newSearchCtx(nrels int, cp costParams, joinInfoList []*SpecialJoinInfo) (*s
 	}
 	s := &searchCtx{
 		joinrels:     make([][]*RelOptInfo, nrels+1),
+		memberJoins:  new(int),
 		relMap:       make(map[RelSet]*RelOptInfo),
 		nrels:        nrels,
 		cp:           cp,
@@ -316,8 +320,12 @@ func newSearchCtx(nrels int, cp costParams, joinInfoList []*SpecialJoinInfo) (*s
 	return s, nil
 }
 
+// joinRelCount is the length of join_rel_list.
 func (s *searchCtx) joinRelCount() int {
 	n := 0
+	if s.memberJoins != nil {
+		n = *s.memberJoins
+	}
 	for lev := 2; lev < len(s.joinrels); lev++ {
 		n += len(s.joinrels[lev])
 	}

@@ -726,6 +726,9 @@ func (s *searchCtx) joinMembers(joinrel *RelOptInfo, at int, m1, m2 *relMember, 
 	m := joinrel.part.members[at]
 	if m == nil {
 		// build_child_join_rel
+		if s.memberJoins != nil {
+			*s.memberJoins++
+		}
 		rows, width := own.builder.sizeJoinRel(c1, c2, ownClauses, sj)
 		if !(rows >= 1) {
 			rows = 1
