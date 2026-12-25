@@ -84,6 +84,9 @@ func coerceLiterals(cat catalog.Catalog, pos int, op string, l, r *Expr) error {
 		}
 		return nil
 	}
+	if err := checkComparisonExists(cat, pos, op, *l, *r); err != nil {
+		return err
+	}
 	lit, other := l, *r
 	left := openLiteral(*l) != nil
 	if left == (openLiteral(*r) != nil) {
@@ -108,6 +111,17 @@ func coerceLiterals(cat catalog.Catalog, pos int, op string, l, r *Expr) error {
 	}
 	typ := t.literalType(op, t.operandType(other), left)
 	return t.coerce(lit, typ)
+}
+
+// coerceDistinct is coerceLiterals for IS DISTINCT FROM, which is a null test and no
+// comparison if one side is NULL.
+func coerceDistinct(cat catalog.Catalog, pos int, l, r *Expr) error {
+	for _, e := range []Expr{*l, *r} {
+		if _, null := e.(*NullConst); null {
+			return nil
+		}
+	}
+	return coerceLiterals(cat, pos, "=", l, r)
 }
 
 // isBytea says that e has the type bytea or a domain over it.
@@ -323,9 +337,14 @@ func coerceListLiterals(cat catalog.Catalog, in *InExpr) error {
 		}
 	}
 	if common != 0 {
-		return t.coerce(&in.Operand, t.literalType(op, common, true))
+		if err := t.coerce(&in.Operand, t.literalType(op, common, true)); err != nil {
+			return err
+		}
 	}
-	return nil
+	if row {
+		return nil
+	}
+	return checkComparisonExists(cat, in.pos, op, in.Operand, in.List[0])
 }
 
 // commonType is select_common_type, 0 if there is none or only literals.
@@ -522,6 +541,39 @@ func rowElements(e Expr) []Expr {
 		return x.Args
 	}
 	return nil
+}
+
+// checkComparisonExists looks up the comparison of a type that has not every one.
+func checkComparisonExists(cat catalog.Catalog, pos int, op string, l, r Expr) error {
+	switch op {
+	case "=", "<>", "<", "<=", ">", ">=":
+	default:
+		return nil
+	}
+	if !hasNoComparison(op, exprType(l)) && !hasNoComparison(op, exprType(r)) {
+		return nil
+	}
+	return arrayOperatorError(cat, pos, parser.OperatorName{Name: op}, l, r)
+}
+
+// hasNoComparison says that no built-in operator op takes the type.
+func hasNoComparison(op string, t catalog.Type) bool {
+	if t.IsArray {
+		return false
+	}
+	switch t.Name {
+	case "json", "xml", "jsonpath", "polygon", "refcursor", "txid_snapshot":
+		return true
+	case "point":
+		return op != "<>"
+	case "aclitem", "cid", "line":
+		return op != "="
+	case "xid":
+		return op != "=" && op != "<>"
+	case "box", "path":
+		return op == "<>"
+	}
+	return false
 }
 
 // checkTextOperand looks up the operator of a text and a value of another type,
