@@ -775,10 +775,7 @@ func (c *FdwRelContext) RelationIndex() int {
 	if c.search == nil {
 		return n + c.joinNumber
 	}
-	for lev := 2; lev < len(c.search.joinrels); lev++ {
-		n += len(c.search.joinrels[lev])
-	}
-	return n
+	return n + c.search.joinRelsBefore + c.search.joinRelCount()
 }
 
 // foreignPathOf looks through sorts for a foreign path that is all of p.

@@ -200,6 +200,9 @@ type searchCtx struct {
 	// "no special joins" — a simple inner-join-only FROM clause — which is
 	// the fast path equivalent of an empty list. M0128-P1.2.
 	joinInfoList []*SpecialJoinInfo
+	// joinRelsBefore is the number of join relations of the other searches of the
+	// query so far.
+	joinRelsBefore int
 	// itemRank orders the initial rels, by relid (searchOrder); nil if they are in order.
 	itemRank []int
 	// fdwDerived has the side written first of the equivalence-class clauses
@@ -304,6 +307,14 @@ func newSearchCtx(nrels int, cp costParams, joinInfoList []*SpecialJoinInfo) (*s
 		cp:           cp,
 		joinInfoList: joinInfoList,
 	}, nil
+}
+
+func (s *searchCtx) joinRelCount() int {
+	n := 0
+	for lev := 2; lev < len(s.joinrels); lev++ {
+		n += len(s.joinrels[lev])
+	}
+	return n
 }
 
 // levelRels returns the rels at the given level, or nil when the level is out

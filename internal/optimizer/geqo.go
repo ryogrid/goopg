@@ -503,6 +503,7 @@ func (s *searchCtx) freshEvalCtx() *searchCtx {
 		clauses:         s.clauses,
 		builder:         s.builder,
 		joinInfoList:    s.joinInfoList,
+		joinRelsBefore:  s.joinRelsBefore,
 		itemRank:        s.itemRank,
 		neededCols:      s.neededCols,
 		neededColsKnown: s.neededColsKnown,
