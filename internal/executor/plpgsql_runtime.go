@@ -1418,11 +1418,6 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	if len(stmts) == 0 {
 		return nil, nil
 	}
-	// SETOF VOID returns an empty set (no columns, no rows).
-	retTypeName := r.ReturnType.Name
-	if retTypeName == "void" {
-		return nil, nil
-	}
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
@@ -1445,6 +1440,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	level := &sqlFunctionContext{routine: r}
 	child.pushErrContext(level)
 	// Execute all statements except the last as side effects; collect rows from last.
+	void := r.ReturnType.Name == "void" // which gives no rows
 	for i, stmt := range stmts {
 		level.query = i + 1
 		routineCommandCounterIncrement(child, r)
@@ -1457,7 +1453,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 				return nil, child.withErrContext(err)
 			}
 		}
-		if i == len(stmts)-1 {
+		if i == len(stmts)-1 && !void {
 			if node, err = castSQLResult(child, r, node); err != nil {
 				return nil, child.withErrContext(err)
 			}
@@ -1470,7 +1466,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 			_ = op.Close()
 			return nil, child.withErrContext(err)
 		}
-		if i < len(stmts)-1 {
+		if i < len(stmts)-1 || void {
 			for {
 				_, nextErr := op.Next()
 				if nextErr == EOF {
@@ -1835,6 +1831,9 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 		return Datum{}, err
 	}
 	if flow == flowReturn {
+		if r.ReturnType.Name == "void" {
+			return voidDatum, nil
+		}
 		return res, nil
 	}
 	// A function with output parameters returns them on reaching the end of its
@@ -1844,7 +1843,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	}
 	// VOID functions may fall off the end without an explicit RETURN. M0097-0025.
 	if r.ReturnType.Name == "void" {
-		return NullDatum, nil
+		return voidDatum, nil
 	}
 	frame.errState.stmt = nil
 	return Datum{}, child.withErrContext(&ExecError{Code: "2F005", Message: "control reached end of function without RETURN"})

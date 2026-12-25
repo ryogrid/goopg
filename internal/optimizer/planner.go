@@ -8113,6 +8113,15 @@ func findFirstNestedSRFWith(e Expr, isSRF func(*FuncCall) bool) *FuncCall {
 			}
 		}
 		return findFirstNestedSRF(x.Else)
+	default:
+		slots, _ := exprChildSlots(e)
+		for _, s := range slots {
+			if s.kind == slotSameScope {
+				if f := findFirstNestedSRF(*s.expr); f != nil {
+					return f
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -8151,7 +8160,17 @@ func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
 		}
 		return &CaseExpr{pos: x.Pos(), Operand: replaceExprNode(x.Operand, target, repl), Whens: whens, Else: replaceExprNode(x.Else, target, repl), PlaceHolder: x.PlaceHolder}
 	}
-	return e
+	c, ok := shallowCloneExpr(e)
+	if !ok {
+		return e
+	}
+	slots, _ := exprChildSlots(c)
+	for _, s := range slots {
+		if s.kind == slotSameScope {
+			*s.expr = replaceExprNode(*s.expr, target, repl)
+		}
+	}
+	return c
 }
 
 // buildSelectSrfProjectSet detects generate_series(...) and user-defined SETOF

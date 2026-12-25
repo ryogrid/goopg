@@ -868,7 +868,11 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		}
 		return result, nil
 	case *optimizer.FuncCall:
-		return evalFuncCall(x, slot, ctx)
+		d, err := evalFuncCall(x, slot, ctx)
+		if d.Kind == KindNull && err == nil && returnsVoid(x, slot, ctx) {
+			return voidDatum, nil
+		}
+		return d, err
 	case *optimizer.IsNullExpr:
 		// IS [NOT] NULL never propagates NULL — it always returns a boolean.
 		// A row-valued operand follows SQL/PG row null semantics: `row IS NULL`
@@ -11977,6 +11981,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return NullDatum, nil
 	case "pg_sleep":
 		return evalPgSleep(x, slot, ctx)
+	case "pg_sleep_for", "pg_sleep_until":
+		return sleepUntil(x, slot, ctx)
 	case "to_timestamp":
 		return evalToTimestamp(x, slot, ctx)
 	case "to_date":
@@ -18856,6 +18862,10 @@ func evalPgSleep(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, err
 	default:
 		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "pg_sleep argument must be numeric"}
 	}
+	return sleepFor(d, ctx)
+}
+
+func sleepFor(d time.Duration, ctx *Context) (Datum, error) {
 	if d < 0 {
 		d = 0
 	}
@@ -20886,8 +20896,8 @@ func pgTypeofOIDForName(cat catalog.Catalog, name string) uint32 {
 	// `record` is what pg_typeof(ROW(…)) reports (RECORDOID); TypeNameToOID
 	// does not map it. Polymorphic pseudo-types are not resolved here: PG
 	// reports the actual argument type there (M0150-0119). M0149-0001h1a36.
-	if strings.EqualFold(name, "record") {
-		if oid, ok := catalog.BuiltinTypeOIDByFormatName("record"); ok {
+	if strings.EqualFold(name, "record") || name == "void" {
+		if oid, ok := catalog.BuiltinTypeOIDByFormatName(name); ok {
 			return oid
 		}
 	}

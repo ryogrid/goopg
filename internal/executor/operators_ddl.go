@@ -6454,8 +6454,11 @@ func checkAttributeNamesTypes(cols []catalog.Column, view bool) error {
 		return &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", name)}
 	}
 	for _, c := range cols {
-		if c.Type.Name == "record" {
-			return &ExecError{Code: "42P16", Message: fmt.Sprintf("column \"%s\" has pseudo-type %s", c.Name, map[bool]string{false: "record", true: "record[]"}[c.Type.IsArray])}
+		if name := c.Type.Name; name == "record" || name == "void" {
+			if c.Type.IsArray {
+				name += "[]"
+			}
+			return &ExecError{Code: "42P16", Message: fmt.Sprintf("column \"%s\" has pseudo-type %s", c.Name, name)}
 		}
 	}
 	return nil
