@@ -471,7 +471,7 @@ type foreignStage struct {
 // columns of the grouping or of the FROM list. In a query with a stage in
 // between, such as DISTINCT or window functions, only the grouping is pushed.
 func pushForeignUpper(proj *Project, s *parser.SelectStmt, keys []SortKey, cat catalog.Catalog) (*Project, error) {
-	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
+	if st := planStateOf(cat); st == nil || !st.foreignLeaves || st.localFinal == s {
 		return proj, nil
 	}
 	q := foreignStage{proj: proj, locks: len(s.Locking) > 0}

@@ -156,6 +156,13 @@ func TestPort_OuterJoinKeys(t *testing.T) {
 	comparePlans(t, "outer_join_keys")
 }
 
+// TestPort_SubpartitionOrder: an Append of partitions in the order of the keys, where
+// a partition that is partitioned itself is a Merge Append below it. Three levels are
+// compared by their rows only: the plan here lacks the Append of the second level.
+func TestPort_SubpartitionOrder(t *testing.T) {
+	comparePlans(t, "subpartition_order")
+}
+
 // TestPort_PartitionConstraintExclusion runs random conditions over the tables of
 // constraint_exclusion.sql, which have random CHECK constraints. A line of
 // constraint_exclusion.txt has the setting of constraint_exclusion, the table, the

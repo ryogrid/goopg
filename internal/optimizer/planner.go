@@ -14859,6 +14859,9 @@ func planMinMaxSubqueryViaSearch(s *parser.SelectStmt, ctx *resolveContext, cat 
 		OrderBy:   []parser.SortBy{{Expr: arg, Desc: isMax}},
 		Limit:     &parser.IntegerConst{Value: 1},
 	}
+	if st := planStateOf(cat); st != nil {
+		st.localFinal = sub
+	}
 	n, err := planSelectWithParent(sub, cat, ctx, ctx.settings, rtableScopeFrom(ctx))
 	if err != nil || n == nil || len(n.Output()) != 1 {
 		return nil, false, false

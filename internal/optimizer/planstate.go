@@ -81,6 +81,9 @@ type planState struct {
 	// the first error of a wrapper: the join search cannot return it, its
 	// caller falls back to another plan on any error.
 	foreignLeaves bool
+	// localFinal is a query whose ORDER BY and LIMIT stay here: build_minmax_path
+	// asks no wrapper for upper paths.
+	localFinal *parser.SelectStmt
 	// virtualMembers says that a projection has virtualMember.
 	virtualMembers bool
 	fdwErr        error

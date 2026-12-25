@@ -300,7 +300,11 @@ func (p *relPrivate) joinCosts(c *optimizer.FdwRelContext, ps *optimizer.Planner
 	p.relStartup = outer.relStartup + inner.relStartup
 	run := outer.relTotal - outer.relStartup + inner.relTotal - inner.relStartup
 	run += nrows * perTuple(p.rel.JoinClauses)
-	run += clampRowEst(nrows*c.Join.OnSel) * perTuple(p.rel.RemoteConds)
+	joinSel := c.Join.OnSel
+	if t := c.Join.Inner.Tuples; p.rel.JoinType != JoinInner && c.Join.Inner.Join == nil && len(inner.rel.RemoteConds) > 0 && t > 0 {
+		joinSel *= math.Min(1, c.Join.Inner.Rel.Rows/t) // foreign_join_ok added them to the join's
+	}
+	run += clampRowEst(nrows*joinSel) * perTuple(p.rel.RemoteConds)
 	run += p.localOps * ps.CPUOperatorCost * p.retrievedRows
 	p.relTotal = p.relStartup + run
 }

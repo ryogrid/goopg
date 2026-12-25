@@ -20,7 +20,6 @@ var fdwUpperDiffers = differs(map[string][]string{
 		`SELECT a, generate_series(1, 2) FROM t1 GROUP BY a ORDER BY a, 2 LIMIT 3`,
 		`\plan SELECT a, count(*) FROM t1 GROUP BY a ORDER BY a LIMIT 2`,
 		`SELECT a, count(*) FROM t1 GROUP BY a ORDER BY a LIMIT 2`,
-		`SELECT max(n) FROM bad`,
 		`EXECUTE p(1, 2)`,
 	},
 	"the columns that only ORDER BY needs are fetched differently": {
