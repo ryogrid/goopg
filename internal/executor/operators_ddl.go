@@ -10838,9 +10838,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// clustering index (pg_index.indisclustered), clearing the flag on
 			// every other index. This is the exact clause pg_dump EMITS for a
 			// clustered table, so accepting it lets goopg restore its own dumps.
-			// Shares markTableClusterIndex with `CLUSTER <t> USING <idx>` (slice
-			// 320). Dump-fidelity only — no physical heap reorder. DU-002 slice 321.
-			if err := markTableClusterIndex(o.ctx, tbl, act.ClusterIndexName, s.Pos()); err != nil {
+			// Nothing is moved before the next CLUSTER. DU-002 slice 321.
+			if err := markTableClusterIndex(o.ctx, tbl, act.ClusterIndexName); err != nil {
 				return err
 			}
 		case parser.AlterTableSetWithoutCluster:

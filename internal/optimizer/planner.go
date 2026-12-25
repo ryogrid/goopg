@@ -2941,6 +2941,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// aggregate joins the Passthrough list BEFORE the election, so no
 		// candidate that narrows the aggregate's input can omit it.
 		prefetchFuncDepPassthroughs(s, agg)
+		agg.node.read = columnsAboveGrouping(s, agg)
 		grouped, gerr := createGroupingPaths(upper, agg.node, having, cat, plannerSet, orderTupleFraction)
 		if gerr != nil {
 			return nil, gerr
@@ -3440,6 +3441,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 
 	if agg != nil && agg.appended != nil && len(agg.appended.Output()) != len(agg.node.Output()) {
 		return nil, &PlanError{Pos: s.Pos(), Code: "XX000", Message: "a column was added to a partitionwise grouping"}
+	}
+	if agg != nil && win == nil && ps == nil && selectSrfPending == nil && !agg.node.readsOnly(targets, keys) {
+		return nil, &PlanError{Pos: s.Pos(), Code: "XX000", Message: "a column that the grouping does not have is read above it"}
 	}
 	entries := targets
 	if selectSrfPending != nil {
@@ -7621,7 +7625,11 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	if !appendrelSubquery && subqueryHasNoPartialPaths(rv.Subquery) {
 		markPartialWall(inner)
 	}
-	if !appendrelSubquery && derivedSubqueryNeedsScan(rv.Subquery, inner) {
+	needsScan := !appendrelSubquery && derivedSubqueryNeedsScan(rv.Subquery, inner)
+	if needsScan || appendrelSubquery {
+		markForeignOutputsOf(inner, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema, cat)
+	}
+	if needsScan {
 		inner = &SubqueryScan{pos: rv.Pos(), Alias: rv.Alias, Child: inner, schema: schema, src: sourceIdx,
 			resjunk: selectHasResjunk(rv.Subquery)}
 		if partialWallAt(inner.(*SubqueryScan).Child) {
@@ -7640,7 +7648,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// shared.
 		inner = projectWithSchema(p, schema)
 		if !appendrelSubquery {
-			markForeignLeavesOf(p, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema)
+			markForeignLeavesOf(p, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema, cat)
 		}
 	} else if !appendrelSubquery && !sameNames(inner.Output(), schema) {
 		inner = &Project{pos: rv.Pos(), Child: inner, Targets: columnRefsOf(inner.Output()), schema: schema}
@@ -7784,6 +7792,10 @@ func derivedSubqueryNeedsScan(s *parser.SelectStmt, inner Node) bool {
 		s.With != nil || len(s.Locking) > 0 {
 		return true
 	}
+	return derivedSubqueryComputes(inner)
+}
+
+func derivedSubqueryComputes(inner Node) bool {
 	return subqueryPlanContains(inner, func(n Node) bool {
 		switch n.(type) {
 		case *Aggregate, *WindowAgg, *ProjectSet:

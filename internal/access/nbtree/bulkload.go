@@ -118,7 +118,7 @@ func BulkCreateNoDedup(pool *storage.Pool, rel storage.RelFileNode, entries []Bu
 			Prev: storage.InvalidBlockNumber, Next: storage.InvalidBlockNumber,
 			Level: 0, Flags: BTLeaf | BTRoot,
 		})
-		if err := initMetaPage(metaSlot.Page(), rootBlk, 0); err != nil {
+		if err := bt.initMetaPage(metaSlot.Page(), rootBlk, 0); err != nil {
 			rootSlot.Unlock()
 			pool.Unpin(rootSlot)
 			metaSlot.Unlock()
@@ -177,7 +177,7 @@ func BulkCreateNoDedup(pool *storage.Pool, rel storage.RelFileNode, entries []Bu
 	writeOpaque(rootSlot2.Page(), rootOp)
 	_ = bt.markDirtyWithPageRecord(rootSlot2, rootBlk)
 	bt.unpinW(rootSlot2)
-	if err := initMetaPage(metaSlot.Page(), rootBlk, rootLevel); err != nil {
+	if err := bt.initMetaPage(metaSlot.Page(), rootBlk, rootLevel); err != nil {
 		metaSlot.Unlock()
 		pool.Unpin(metaSlot)
 		return nil, err
@@ -196,7 +196,7 @@ func sortBulkItems(f indexFormat, items []item) {
 
 // BulkCreateWithOptions is BulkCreate with explicit Options.
 func BulkCreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, entries []BulkEntry, opts Options) (*BTree, error) {
-	bt := &BTree{pool: pool, rel: rel, logSplit: opts.LogSplit, keyFmt: indexFormat{desc: opts.KeyDesc}}
+	bt := &BTree{pool: pool, rel: rel, logSplit: opts.LogSplit, keyFmt: indexFormat{desc: opts.KeyDesc, noDedup: opts.NoDedup}}
 
 	// Ensure the relation file starts at block 0.  A previous failed
 	// bulk build or WAL replay (recovery after a crash that left WAL
@@ -237,7 +237,7 @@ func BulkCreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, entries 
 			Level: 0,
 			Flags: BTLeaf | BTRoot,
 		})
-		if err := initMetaPage(metaSlot.Page(), rootBlk, 0); err != nil {
+		if err := bt.initMetaPage(metaSlot.Page(), rootBlk, 0); err != nil {
 			rootSlot.Unlock()
 			pool.Unpin(rootSlot)
 			metaSlot.Unlock()
@@ -322,7 +322,7 @@ func BulkCreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, entries 
 	bt.unpinW(rootSlot2)
 
 	// Write metapage with the final root.
-	if err := initMetaPage(metaSlot.Page(), rootBlk, rootLevel); err != nil {
+	if err := bt.initMetaPage(metaSlot.Page(), rootBlk, rootLevel); err != nil {
 		metaSlot.Unlock()
 		pool.Unpin(metaSlot)
 		return nil, err

@@ -60,6 +60,9 @@ package nbtree
 type indexFormat struct {
 	// desc is the index's key descriptor, or nil for bytewise ordering.
 	desc *PGIndexKeyDesc
+	// noDedup is !btm_allequalimage: equal keys may differ (1.0 and 1.00, -0
+	// and 0, or in their INCLUDE columns), so each keeps an item of its own.
+	noDedup bool
 }
 
 // compare is the seam. It returns the usual <0 / 0 / >0.

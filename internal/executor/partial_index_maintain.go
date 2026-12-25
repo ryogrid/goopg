@@ -17,11 +17,16 @@ import (
 // the predicate returned rows outside it.
 
 // partialIndexAdmits reports whether row, laid out as cols, belongs in idx.
-// A plain index admits everything. A predicate that cannot be resolved admits
+// An index that a failed concurrent build left not ready gets no entries and
+// checks nothing (ii_ReadyForInserts). Any other plain index admits everything.
+// A predicate that cannot be resolved admits
 // too — the index then holds a superset, which every reader that cannot prove
 // the predicate already treats as unusable. Its evaluation error is the
 // statement's.
 func partialIndexAdmits(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols []catalog.Column, row Row) (bool, error) {
+	if idx != nil && idx.NotReady {
+		return false, nil
+	}
 	if idx == nil || !idx.HasPredicate || tbl == nil {
 		return true, nil
 	}
