@@ -277,10 +277,10 @@ func (c *Context) FdwUserOID(checkAsUser uint32, set bool) uint32 {
 
 // foreignScanOp is nodeForeignscan.c.
 type foreignScanOp struct {
-	plan  *optimizer.ForeignScan
-	ctx   *Context
-	state ForeignScanState
-	ncols int
+	plan   *optimizer.ForeignScan
+	ctx    *Context
+	state  ForeignScanState
+	ncols  int
 	schema optimizer.Schema
 	// target is what a scan with an Operation changes.
 	target *optimizer.ForeignTarget

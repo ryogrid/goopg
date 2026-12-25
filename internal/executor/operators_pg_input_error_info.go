@@ -16,6 +16,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 type pgInputErrorInfoOp struct {
@@ -59,21 +60,72 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 		return nil, EOF
 	}
 
-	v := strings.TrimSpace(valDatum.StringValue())
-	t := inputTypeName(typDatum.StringValue())
+	message, sqlCode, detail, err := inputError(o.ctx, valDatum.StringValue(), inputTypeName(typDatum.StringValue()))
+	if err != nil {
+		return nil, err
+	}
+
+	if message == "" {
+		// Valid input — return one row whose four columns are all NULL, exactly
+		// as upstream's misc.c:731-733 memsets isnull[0..3] before heap_forming
+		// the single tuple. A caller that counts rows (rather than testing
+		// `message IS NULL`) would otherwise see the opposite answer from PG.
+		row := Row{
+			NullDatum, // message
+			NullDatum, // detail
+			NullDatum, // hint
+			NullDatum, // sql_error_code
+		}
+		return SlotFromRow(nil, row), nil
+	}
+
+	// Return 1 row with the error info.
+	row := Row{
+		NewStringDatum(message),
+		detail,
+		NullDatum, // hint
+		NewStringDatum(sqlCode),
+	}
+	return SlotFromRow(nil, row), nil
+}
+
+// inputError is what the input function of the type t reports about value.
+func inputError(ctx *Context, value, t string) (message, sqlCode string, detail Datum, err error) {
+	v := strings.TrimSpace(value)
 
 	// Validate the input against the type.
-	var message, sqlCode string
-	detail := NullDatum
+	detail = NullDatum
+	if elem := strings.TrimSuffix(t, "[]"); elem != t { // array_in
+		for strings.HasSuffix(elem, "[]") {
+			elem = strings.TrimSuffix(elem, "[]")
+		}
+		a, perr := array.Parse(value, array.ElemDelim(elem))
+		if perr != nil {
+			e := arrayInputError(perr, 0).(*ExecError)
+			if e.Detail != "" {
+				detail = NewStringDatum(e.Detail)
+			}
+			return e.Message, e.Code, detail, nil
+		}
+		for _, x := range a.Elems {
+			if x.Null {
+				continue
+			}
+			if message, sqlCode, detail, err = inputError(ctx, x.Text, elem); err != nil || message != "" {
+				break
+			}
+		}
+		return message, sqlCode, detail, err
+	}
 
 	switch t {
 	case "aclitem":
-		if _, e := aclitemIn(v, o.ctx); e != nil {
+		if _, e := aclitemIn(v, ctx); e != nil {
 			message, sqlCode = e.Message, e.Code
 		}
 	case "regclass", "regtype", "regrole", "regnamespace", "regcollation", "regproc", "regprocedure", "regoper", "regoperator", "regconfig", "regdictionary":
 		// reg* input functions, soft errors (M0149-0001h1a13)
-		if _, e := regIdentifierInput(NewStringDatum(v), t, o.ctx, 0); e != nil {
+		if _, e := regIdentifierInput(NewStringDatum(v), t, ctx, 0); e != nil {
 			if ee, ok := e.(*ExecError); ok {
 				message, sqlCode = ee.Message, ee.Code
 			} else {
@@ -264,7 +316,7 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 	case "xml":
 		// xml: agrees with the ::xml cast path, same xmlValidate
 		// (xmltypes.go). M0134-0188.
-		if ee := xmlValidate(v, xmlOptionFromCtx(o.ctx)); ee != nil {
+		if ee := xmlValidate(v, xmlOptionFromCtx(ctx)); ee != nil {
 			message = ee.Message
 			sqlCode = ee.Code
 		}
@@ -284,14 +336,14 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 	default:
 		// varchar(N) / character varying(N) / char(N) — length validation. M0097-0003.
 		var im *catalog.InMemory
-		if c, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+		if c, ok := ctx.Catalog.(*catalog.InMemory); ok {
 			im = c
 		}
-		message, sqlCode = validateTypedLen(v, t, im, o.ctx.CurrentDatabaseOid)
-		ok, err := inputRange(o.ctx, t, valDatum.StringValue())
-		if fields, isRow := compositeCastTarget(o.ctx, t); isRow {
+		message, sqlCode = validateTypedLen(v, t, im, ctx.CurrentDatabaseOid)
+		ok, err := inputRange(ctx, t, value)
+		if fields, isRow := compositeCastTarget(ctx, t); isRow {
 			ok = true
-			_, err = recordIn(o.ctx, t, valDatum.StringValue(), fields, 0)
+			_, err = recordIn(ctx, t, value, fields, 0)
 		}
 		if ok {
 			if ee, ok := err.(*ExecError); ok {
@@ -299,12 +351,12 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 					detail = NewStringDatum(ee.Detail)
 				}
 			} else if err != nil {
-				return nil, err
+				return "", "", detail, err
 			}
 		}
 		// Check if it's a registered enum type. M0097-0071.
 		if message == "" {
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+			if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 				if et, isEnum := im.LookupEnum(t); isEnum {
 					valid := false
 					for _, ev := range et.Values {
@@ -321,29 +373,7 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 			}
 		}
 	}
-
-	if message == "" {
-		// Valid input — return one row whose four columns are all NULL, exactly
-		// as upstream's misc.c:731-733 memsets isnull[0..3] before heap_forming
-		// the single tuple. A caller that counts rows (rather than testing
-		// `message IS NULL`) would otherwise see the opposite answer from PG.
-		row := Row{
-			NullDatum, // message
-			NullDatum, // detail
-			NullDatum, // hint
-			NullDatum, // sql_error_code
-		}
-		return SlotFromRow(nil, row), nil
-	}
-
-	// Return 1 row with the error info.
-	row := Row{
-		NewStringDatum(message),
-		detail,
-		NullDatum, // hint
-		NewStringDatum(sqlCode),
-	}
-	return SlotFromRow(nil, row), nil
+	return message, sqlCode, detail, nil
 }
 
 // validateOidDecimal parses a single OID string using decimal-only parsing,

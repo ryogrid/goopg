@@ -2261,6 +2261,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			return Datum{}, flowNone, &ExecError{Code: "2D000", Message: "cannot " + verb + " while a subtransaction is active"}
 		}
+		if err := ctx.holdQueryLoops(); err != nil {
+			return Datum{}, flowNone, err
+		}
 		if err := ctx.PLpgSQLCommitChain(ctx, s.Rollback); err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2715,11 +2718,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			restore = hideParams(ctx)
 			defer func() { restore() }()
 		}
-		type forRow struct {
-			row    Row
-			schema optimizer.Schema
-		}
-		var collected []forRow
+		var loop *queryLoop
 		outer := ctx.errContexts
 		var held HeldTables
 		defer held.Release() // the loop is over its cursor
@@ -2749,46 +2748,35 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			held = ctx.HoldTables()
 			ctx.errContexts = outer // rows are fetched through a cursor
-			op, err := buildStatementScoped(plan)
-			if err != nil {
-				return err
-			}
-			if err := op.Open(ctx); err != nil {
-				op.Close()
-				return err
-			}
-			// Materialize every row up front, then close the operator, before
-			// running any loop-body statement. This mirrors PostgreSQL, where a
-			// PL/pgSQL FOR-query cursor holds its snapshot across a COMMIT issued
-			// inside the loop body (the implicit portal is made holdable on
-			// commit), so the loop iterates over the rows fetched at loop start
-			// regardless of DELETE/COMMIT side effects in the body. Streaming row
-			// by row from a live operator would instead see the body's deletes and
-			// truncate the loop after the first iteration. M0118-0008
-			// (plpgsql-toast assign6).
-			for {
-				slot, err := op.Next()
-				if err == EOF {
-					break
-				}
-				if err != nil {
-					op.Close()
-					return err
-				}
-				var fr forRow
-				if slot != nil && slot.Schema() != nil {
-					fr.schema = slot.Schema()
-					fr.row = cloneRowOwned(slotRow(slot))
-				}
-				collected = append(collected, fr)
-			}
-			op.Close()
-			return nil
+			loop, err = openQueryLoop(ctx, r, stmts[0], plan)
+			return err
 		}); err != nil {
 			return Datum{}, flowNone, err
 		}
 		restore()
-		for _, fr := range collected {
+		if loop == nil {
+			frame.found = false
+			return Datum{}, flowNone, nil
+		}
+		defer loop.close()
+		loops := ctx.queryLoops
+		ctx.queryLoops = append(slices.Clip(loops), loop)
+		defer func() { ctx.queryLoops = loops }()
+		found := false
+		for {
+			fr, more, err := loop.next()
+			if err != nil {
+				return Datum{}, flowNone, err
+			}
+			if !more {
+				if !found {
+					if err := frame.assignRow(ctx, s.Targets, nil, loop.schema); err != nil {
+						return Datum{}, flowNone, err
+					}
+				}
+				break
+			}
+			found = true
 			// Bind row columns to the loop variable.
 			// - For record/row variables: assign to _<var>_<colname> sub-fields.
 			// - For scalar variables: if the loop var exists directly in frame
@@ -2859,7 +2847,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				break
 			}
 		}
-		frame.found = len(collected) > 0
+		frame.found = found
 		return Datum{}, flowNone, nil
 
 	case *plpgsql.Block:
