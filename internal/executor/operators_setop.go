@@ -13,9 +13,8 @@ import (
 //
 // UNION ALL is streamed: the left child is drained, then the right, so the
 // per-row currentTID provider keeps working for partition/inheritance scans
-// under SELECT … FOR UPDATE (M0100-0005). Every other variant — UNION
-// (DISTINCT), INTERSECT [ALL], EXCEPT [ALL] — buffers both inputs at Open and
-// applies the appropriate multiset semantics. M0097-0024.
+// under SELECT … FOR UPDATE (M0100-0005). INTERSECT and EXCEPT are nodeSetOp.c, hashed
+// or sorted. M0097-0024. A UNION (DISTINCT) is a distinctOp above.
 type setOp struct {
 	plan  *optimizer.SetOp
 	left  Operator
@@ -53,9 +52,9 @@ type setOp struct {
 	leftClaimed  bool
 	rightClaimed bool
 
-	// buffered output (non-streaming variants) produced at Open.
-	rows []Row
-	idx  int
+	// groups is the hash table of the hashed form, and next the group to return.
+	groups []setOpGroup
+	next   int
 
 	// M0141-S2b-4c: ordered merge (plan.MergeKeys). Each side's front row
 	// and its evaluated keys, and whether the side is exhausted.
@@ -87,14 +86,11 @@ type setOp struct {
 
 	// sorted is the SETOP_SORTED form of INTERSECT / EXCEPT (M0146-0005q):
 	// both inputs arrive sorted on plan.MergeKeys and are merged group by
-	// group. pendingRow / pendingN are the current group's output copies.
-	sorted     bool
+	// group.
+	sorted bool
+	// pendingN is how often the present group's row pendingRow is still to return.
 	pendingRow Row
 	pendingN   int
-
-	// lForms / rForms are those of the columns of each input in dedup keys: by
-	// the type of the arm, or else of the result. M0146.
-	lForms, rForms keyForms
 }
 
 type mergeBorrow uint8
@@ -123,8 +119,7 @@ func (o *setOp) Schema() optimizer.Schema {
 func (o *setOp) Open(ctx *Context) error {
 	// Reset buffered state so the operator can be re-opened (e.g. as a
 	// recursive member of WITH RECURSIVE that is opened every iteration).
-	o.rows = nil
-	o.idx = 0
+	o.groups, o.next, o.pendingN = nil, 0, 0
 	o.mergeInit, o.mergeErr, o.mergeDue = false, nil, -1
 	if o.plan.Prune != nil && o.pruning != nil {
 		o.pruning.start(ctx)
@@ -137,7 +132,8 @@ func (o *setOp) Open(ctx *Context) error {
 			return err
 		}
 	}
-	if !o.rightDone {
+	// Without a row on the left an INTERSECT or EXCEPT does not need the right input.
+	if o.streaming && !o.rightDone {
 		if err := o.right.Open(ctx); err != nil {
 			o.left.Close()
 			return err
@@ -151,14 +147,9 @@ func (o *setOp) Open(ctx *Context) error {
 	o.sorted = len(o.plan.MergeKeys) > 0 &&
 		(o.plan.Op == parser.SetOpIntersect || o.plan.Op == parser.SetOpExcept)
 	if o.sorted {
-		o.mergeInit = false
-		o.pendingN = 0
 		return nil
 	}
-	if err := o.computeBuffered(); err != nil {
-		return err
-	}
-	return nil
+	return o.fillGroups()
 }
 
 func (o *setOp) Close() error {
@@ -169,6 +160,7 @@ func (o *setOp) Close() error {
 	if o.right != nil {
 		rErr = o.right.Close()
 	}
+	o.groups = nil
 	if lErr != nil {
 		return lErr
 	}
@@ -185,15 +177,17 @@ func (o *setOp) Next() (TupleSlot, error) {
 	if o.sorted {
 		return o.nextSorted()
 	}
-	if o.idx >= len(o.rows) {
-		return nil, EOF
+	for o.pendingN == 0 {
+		if o.next == len(o.groups) {
+			return nil, EOF
+		}
+		g := o.groups[o.next]
+		o.groups[o.next].row = nil
+		o.next++
+		o.pendingRow, o.pendingN = g.row, o.outputs(g)
 	}
-	row := o.rows[o.idx]
-	o.idx++
-	if row == nil {
-		return SlotFromRow(o.plan.Output(), Row{}), nil
-	}
-	return SlotFromRow(o.plan.Output(), row), nil
+	o.pendingN--
+	return SlotFromRow(o.plan.Output(), o.pendingRow), nil
 }
 
 // nextStreaming yields the left child to exhaustion, then the right child
@@ -381,9 +375,31 @@ func closeDrained(op Operator) error {
 	return op.Close()
 }
 
-// computeBuffered drains both children and materialises the output rows for
-// every non-UNION-ALL variant.
-func (o *setOp) computeBuffered() error {
+// setOpGroup is a distinct row of the left input and how often each input has it.
+type setOpGroup struct {
+	row         Row
+	left, right int
+}
+
+// outputs is set_output_count: how often the set operation returns the row of g.
+func (o *setOp) outputs(g setOpGroup) int {
+	switch {
+	case o.plan.Op == parser.SetOpIntersect && o.plan.All:
+		return min(g.left, g.right)
+	case o.plan.Op == parser.SetOpIntersect:
+		return min(g.left, g.right, 1)
+	case o.plan.All:
+		return max(g.left-g.right, 0)
+	case g.right == 0:
+		return 1
+	}
+	return 0
+}
+
+// fillGroups is setop_fill_hash_table. The table has only rows of the left input, and
+// keeps them in memory: the planner takes the sorted form if they do not look like
+// they fit (setOpHashDisabled).
+func (o *setOp) fillGroups() error {
 	out := o.plan.Output()
 	forms := func(in optimizer.Schema) keyForms {
 		f := schemaKeyForms(out)
@@ -397,157 +413,51 @@ func (o *setOp) computeBuffered() error {
 		}
 		return f
 	}
-	o.lForms, o.rForms = forms(o.left.Schema()), forms(o.right.Schema())
-	leftRows, _, err := drainSetOpInput(o.ctx, o.left, o.lForms, false)
-	if err != nil {
+	index := make(map[string]int)
+	var key []byte
+	count := func(in Operator, forms keyForms, found func(slot TupleSlot)) error {
+		for {
+			slot, err := in.Next()
+			if err == EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if o.ctx != nil && o.ctx.Ctx != nil {
+				if err := o.ctx.Ctx.Err(); err != nil {
+					return statementCanceled(err)
+				}
+			}
+			key = appendRowKeyTrimmed(o.ctx, key[:0], slotRow(slot), nil, forms)
+			found(slot)
+		}
+	}
+	err := count(o.left, forms(o.left.Schema()), func(slot TupleSlot) {
+		i, ok := index[string(key)]
+		if !ok {
+			i = len(o.groups)
+			index[string(key)] = i
+			o.groups = append(o.groups, setOpGroup{row: cloneRowOwned(slotRow(slot))})
+		}
+		o.groups[i].left++
+	})
+	if err != nil || len(o.groups) == 0 {
 		return err
 	}
-	rightRows, rightCount, err := drainSetOpInput(o.ctx, o.right, o.rForms, true)
-	if err != nil {
+	if err := o.right.Open(o.ctx); err != nil {
 		return err
 	}
-
-	switch o.plan.Op {
-	case parser.SetOpIntersect:
-		o.computeIntersect(leftRows, rightCount)
-	case parser.SetOpExcept:
-		o.computeExcept(leftRows, rightCount)
-	default: // UNION (DISTINCT) — UNION ALL never reaches here.
-		o.computeUnionDistinct(leftRows, rightRows)
-	}
-	return nil
-}
-
-// computeUnionDistinct emits each distinct row once, preserving first-seen
-// order (left rows before right rows).
-func (o *setOp) computeUnionDistinct(leftRows, rightRows []Row) {
-	seen := make(map[string]struct{})
-	for _, r := range leftRows {
-		k := rowKeyTrimmed(o.ctx, r, nil, o.lForms)
-		if _, dup := seen[k]; dup {
-			continue
+	return count(o.right, forms(o.right.Schema()), func(TupleSlot) {
+		if i, ok := index[string(key)]; ok {
+			o.groups[i].right++
 		}
-		seen[k] = struct{}{}
-		o.rows = append(o.rows, r)
-	}
-	for _, r := range rightRows {
-		k := rowKeyTrimmed(o.ctx, r, nil, o.rForms)
-		if _, dup := seen[k]; dup {
-			continue
-		}
-		seen[k] = struct{}{}
-		o.rows = append(o.rows, r)
-	}
-}
-
-// computeIntersect emits rows present in both inputs. INTERSECT keeps each
-// distinct row once; INTERSECT ALL keeps min(leftCount, rightCount) copies.
-func (o *setOp) computeIntersect(leftRows []Row, rightCount map[string]int) {
-	emitted := make(map[string]int)
-	for _, r := range leftRows {
-		k := rowKeyTrimmed(o.ctx, r, nil, o.lForms)
-		rc := rightCount[k]
-		if rc == 0 {
-			continue
-		}
-		if o.plan.All {
-			if emitted[k] >= rc {
-				continue
-			}
-		} else if emitted[k] >= 1 {
-			continue
-		}
-		emitted[k]++
-		o.rows = append(o.rows, r)
-	}
-}
-
-// computeExcept emits rows of the left input not cancelled by the right.
-// EXCEPT keeps each surviving distinct row once; EXCEPT ALL keeps
-// max(0, leftCount-rightCount) copies.
-func (o *setOp) computeExcept(leftRows []Row, rightCount map[string]int) {
-	emitted := make(map[string]int)
-	for _, r := range leftRows {
-		k := rowKeyTrimmed(o.ctx, r, nil, o.lForms)
-		rc := rightCount[k]
-		if o.plan.All {
-			// Each of the first rc left occurrences is cancelled.
-			if emitted[k] < rc {
-				emitted[k]++
-				continue
-			}
-			emitted[k]++
-			o.rows = append(o.rows, r)
-		} else {
-			if rc > 0 {
-				continue
-			}
-			if _, done := emitted[k]; done {
-				continue
-			}
-			emitted[k] = 1
-			o.rows = append(o.rows, r)
-		}
-	}
-}
-
-// drainSetOpInput fully consumes an operator, returning the cloned rows in
-// order plus a multiset count keyed by rowKey.
-func drainSetOpInput(ctx *Context, op Operator, forms keyForms, wantCounts bool) ([]Row, map[string]int, error) {
-	var rows []Row
-	// The duplicate counts are keyed by the row key, formed in one reused
-	// buffer and looked up without a conversion (M0122-0012 slice 81): a key
-	// string is allocated once per distinct key, not once per row. TPC-DS
-	// Q14's INTERSECT of three ~190 k-row inputs has 3.8 k distinct keys.
-	// The left input's counts are never read (computeBuffered), so it forms
-	// no keys at all.
-	var (
-		keyBuf []byte
-		slots  map[string]int
-		counts []int
-	)
-	if wantCounts {
-		slots = make(map[string]int)
-	}
-	for {
-		slot, err := op.Next()
-		if err == EOF {
-			break
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		if slot == nil {
-			continue
-		}
-		// The caller closes op, which frees what a hash table holds.
-		owned := cloneRowOwned(slot.Row())
-		rows = append(rows, owned)
-		if !wantCounts {
-			continue
-		}
-		keyBuf = appendRowKeyTrimmed(ctx, keyBuf[:0], owned, nil, forms)
-		if i, ok := slots[string(keyBuf)]; ok {
-			counts[i]++
-			continue
-		}
-		slots[string(keyBuf)] = len(counts)
-		counts = append(counts, 1)
-	}
-	if !wantCounts {
-		return rows, nil, nil
-	}
-	out := make(map[string]int, len(slots))
-	for k, i := range slots {
-		out[k] = counts[i]
-	}
-	return rows, out, nil
+	})
 }
 
 // currentTID implements currentTIDProvider for partition UNION ALL scans
-// (M0100-0005 follow-up). Only meaningful while streaming; buffered variants
-// (INTERSECT/EXCEPT/UNION DISTINCT) have already closed their children and do
-// not participate in row locking.
+// (M0100-0005 follow-up). Only meaningful while streaming; INTERSECT and EXCEPT
+// do not participate in row locking.
 func (o *setOp) currentTID() (storage.RelFileNode, storage.ItemPointer, bool) {
 	if !o.streaming {
 		return storage.RelFileNode{}, storage.ItemPointer{}, false
@@ -576,8 +486,15 @@ func (o *setOp) currentTID() (storage.RelFileNode, storage.ItemPointer, bool) {
 func (o *setOp) nextSorted() (TupleSlot, error) {
 	if !o.mergeInit {
 		o.mergeInit = true
-		for side := 0; side < 2; side++ {
-			if err := o.mergeAdvance(side); err != nil {
+		o.mergeLive = [2]bool{}
+		if err := o.mergeAdvance(0); err != nil {
+			return nil, err
+		}
+		if o.mergeLive[0] {
+			if err := o.right.Open(o.ctx); err != nil {
+				return nil, err
+			}
+			if err := o.mergeAdvance(1); err != nil {
 				return nil, err
 			}
 		}
@@ -618,22 +535,7 @@ func (o *setOp) nextSorted() (TupleSlot, error) {
 		if o.mergeErr != nil {
 			return nil, o.mergeErr
 		}
-		n := 0
-		switch {
-		case o.plan.Op == parser.SetOpIntersect && o.plan.All:
-			n = min(nLeft, nRight)
-		case o.plan.Op == parser.SetOpIntersect:
-			if nLeft > 0 && nRight > 0 {
-				n = 1
-			}
-		case o.plan.All:
-			n = max(nLeft-nRight, 0)
-		default:
-			if nRight == 0 {
-				n = 1
-			}
-		}
-		o.pendingRow, o.pendingN = row, n
+		o.pendingRow, o.pendingN = row, o.outputs(setOpGroup{left: nLeft, right: nRight})
 	}
 }
 
