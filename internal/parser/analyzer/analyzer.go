@@ -2391,20 +2391,14 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 	}
 
 	var found *catalog.Type
+	unknown := false // a data-modifying WITH query has no columns here; the planner knows them
 	for _, rel := range ctx.rels {
 		if rel.qualifiedOnly {
 			continue
 		}
 		col, ok := lookupColumn(rel.table, x.Column)
 		if !ok {
-			// DML CTE tables have no columns registered; accept any unqualified column ref.
-			if rel.table.IsDMLCTE {
-				if found != nil {
-					return catalog.Type{}, false, analyzeError(x.Pos(), "42702", fmt.Sprintf("column reference %q is ambiguous", x.Column))
-				}
-				t := catalog.Type{}
-				found = &t
-			}
+			unknown = unknown || rel.table.IsDMLCTE
 			continue
 		}
 		// Skip USING-hidden columns from right side of JOIN USING. M0097-0003.
@@ -2426,6 +2420,9 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 		}
 		t := col.Type
 		found = &t
+	}
+	if found == nil && unknown {
+		found = &catalog.Type{}
 	}
 	if found == nil {
 		// Unqualified system column: ambiguous if more than one relation of
