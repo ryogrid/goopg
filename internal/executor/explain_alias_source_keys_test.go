@@ -182,31 +182,26 @@ func TestExplainSortKeySubqueryGroupBy(t *testing.T) {
 		}
 	}
 
-	// End-to-end sublink guard: GROUP BY a scalar subquery. The Sort key is
-	// a reference to the sublink that the aggregate's input computes, and
-	// does not give it another number.
-	rows := runExplainRows(t, ctx,
-		"EXPLAIN (COSTS OFF) SELECT (SELECT max(x) FROM r66q2) AS s, sum(x) FROM r66q1 GROUP BY (SELECT max(x) FROM r66q2) ORDER BY s")
-	var sortLine string
-	for _, r := range rows {
-		if strings.Contains(r, "Sort Key:") {
-			sortLine = strings.TrimSpace(r)
-			break // the top Sort; deeper subplan Sorts are not this pin
-		}
+	// End-to-end sublink guard: GROUP BY a scalar subquery. An InitPlan is a
+	// constant key, for which PG 18.3 neither groups nor sorts. The second key
+	// refers to the sublink without another number.
+	const query = "EXPLAIN (COSTS OFF) SELECT (SELECT max(x) FROM r66q2) AS s, sum(x) FROM r66q1 GROUP BY (SELECT max(x) FROM r66q2)"
+	got := strings.Join(runExplainRows(t, ctx, query+" ORDER BY s"), "\n")
+	want := strings.Join([]string{
+		"GroupAggregate",
+		"  InitPlan 1",
+		"    ->  Aggregate",
+		"          ->  Seq Scan on r66q2",
+		"  ->  Seq Scan on r66q1",
+	}, "\n")
+	if got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
-	if sortLine != "Sort Key: ((InitPlan 1).col1)" {
-		t.Errorf("expected `Sort Key: ((InitPlan 1).col1)`; got:\n%s", strings.Join(rows, "\n"))
+	got = strings.Join(runExplainRows(t, ctx, strings.Replace(query, "max(x) FROM r66q2) AS s", "max(x) FROM r66q2) + x AS s", 1)+" + x ORDER BY s"), "\n")
+	if !strings.Contains(got, "Sort Key: (((InitPlan 1).col1 + r66q1.x))") {
+		t.Errorf("the key is not shown with its sublink:\n%s", got)
 	}
-	joined := strings.Join(rows, "\n")
-	// r66q2.x has no index, so the MIN/MAX rewrite does not fire
-	// (M0146-0005du) and the sublink is InitPlan 1, as in PG 18.3. (PG
-	// drops the constant GROUP BY key and the ORDER BY over it entirely —
-	// GroupAggregate with no Group Key and no Sort; goopg keeps both,
-	// ledgered.)
-	if !strings.Contains(joined, "Group Key: (InitPlan 1).col1") {
-		t.Errorf("expected Group Key InitPlan numbering intact; got:\n%s", joined)
-	}
-	assertNoOpaqueExpr(t, joined)
+	assertNoOpaqueExpr(t, got)
 }
 
 func TestSynthAggCallDeclinesTableZeroArg(t *testing.T) {

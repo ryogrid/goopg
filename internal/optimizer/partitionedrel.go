@@ -175,23 +175,32 @@ type partitionBuilder struct {
 	leaves []*catalog.Table
 }
 
-// level is the partitioning of parent, whose leaves are those from lo to hi.
-func (b *partitionBuilder) level(parent *catalog.Table, lo, hi int) *relPartition {
-	s := b.s
-	live, ends := []*catalog.Table{}, []int{}
+// children are the partitions of parent that have the leaves from lo to hi, and
+// where the leaves of each end; nil if a leaf is not one of parent.
+func (b *partitionBuilder) children(parent *catalog.Table, lo, hi int) (live []*catalog.Table, ends []int) {
 	for at := lo; at < hi; at++ {
 		child := b.leaves[at]
 		for child != nil && child.PartitionParentOID != parent.OID {
-			child = partitionParentOf(s.cat, child)
+			child = partitionParentOf(b.s.cat, child)
 		}
 		if child == nil {
-			return nil
+			return nil, nil
 		}
 		if n := len(live); n > 0 && live[n-1].OID == child.OID {
 			ends[n-1] = at + 1
 			continue
 		}
 		live, ends = append(live, child), append(ends, at+1)
+	}
+	return live, ends
+}
+
+// level is the partitioning of parent, whose leaves are those from lo to hi.
+func (b *partitionBuilder) level(parent *catalog.Table, lo, hi int) *relPartition {
+	s := b.s
+	live, ends := b.children(parent, lo, hi)
+	if live == nil {
+		return nil
 	}
 	desc := describePartitions(s.cat, parent)
 	ps := newPartScheme(desc, parent, live, visiblePartitions(s.cat, desc, parent))
@@ -373,7 +382,7 @@ func (s *searchCtx) tableoidBelowJoin(rel *RelOptInfo, i int) bool {
 	}
 	for _, sj := range s.joinInfoList {
 		switch sj.Jointype {
-		case parser.JoinLeft:
+		case parser.JoinLeft, parser.JoinAnti:
 			if relsOverlap(sj.SynRighthand, rel.Relids) {
 				return true
 			}
@@ -729,6 +738,7 @@ func (s *searchCtx) joinMembers(joinrel *RelOptInfo, at int, m1, m2 *relMember, 
 		child.OutputCols, child.OutputColsKnown = joinrel.OutputCols, joinrel.OutputColsKnown
 		child.usefulKeys, child.pathkeyClass = joinrel.usefulKeys, joinrel.pathkeyClass
 		child.joinNarrow = joinrel.joinNarrow
+		child.nullsInner = joinrel.nullsInner
 		child.memberRels = slices.Concat(c1.baseMembers(), c2.baseMembers())
 		child.publishedMembers = slices.Clone(c1.publishedBaseMembers())
 		child.colVarFrom, child.colVarPending = [2]*RelOptInfo{c1, nil}, true
@@ -746,13 +756,14 @@ func (s *searchCtx) joinMembers(joinrel *RelOptInfo, at int, m1, m2 *relMember, 
 	if err := own.builder.addPaths(m.rel, c1, c2, ownClauses, sj); err != nil {
 		return err
 	}
+	// A wrapper can set the rows, for the paths that follow.
+	if err := own.joinForeignMembers(m, m1, m2, ownClauses, sj); err != nil {
+		return err
+	}
 	if err := own.builder.addPaths(m.rel, c2, c1, ownClauses, sj); err != nil {
 		return err
 	}
-	if err := own.tryPartitionwiseJoin(m.rel, c1, c2, ownClauses, sj); err != nil {
-		return err
-	}
-	return own.joinForeignMembers(m, m1, m2, ownClauses, sj)
+	return own.tryPartitionwiseJoin(m.rel, c1, c2, ownClauses, sj)
 }
 
 // addPartitionwiseJoinPaths is generate_partitionwise_join_paths: the appends of

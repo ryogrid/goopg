@@ -166,6 +166,19 @@ func (s *searchCtx) examineJoinVar(key Expr, relids RelSet) joinVarStats {
 		// the operand rather than on the statistics.
 		v.isBool = cr.Type.Name == "bool"
 	}
+	if s != nil && cr == nil && relids != 0 && relids&(relids-1) == 0 {
+		// An expression over one relation has no statistics, but
+		// examine_variable knows the relation and so its size.
+		if j := bits.TrailingZeros32(uint32(relids)); j < len(s.relInfos) {
+			info := &s.relInfos[j]
+			v.tuples, v.rows = float64(info.baseRows), float64(info.filteredRows)
+			if info.leafTuples > 0 {
+				v.tuples, v.rows = info.leafTuples, info.leafRows
+			}
+		}
+		v.isBool = exprType(key).Name == "bool"
+		return v
+	}
 	if !ok {
 		// M0145-0008ab: `examine_simple_variable`'s RTE_SUBQUERY arm. A
 		// derived leaf has no catalog table to read statistics from, but PG
