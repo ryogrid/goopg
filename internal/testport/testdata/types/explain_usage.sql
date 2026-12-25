@@ -52,3 +52,6 @@ select usage('select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000)');
 set enable_bitmapscan = on; set enable_indexscan = off; set enable_indexonlyscan = off; set enable_seqscan = off;
 select usage('select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000)');
 select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000) order by k;
+create temp table et (x int);
+explain (verbose, costs off) select x from et;
+explain (verbose, costs off, format json) select x from et;

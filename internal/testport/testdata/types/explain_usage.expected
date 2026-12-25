@@ -254,3 +254,32 @@ select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000) order by k;
  9001
 (6 rows)
 
+create temp table et (x int);
+CREATE TABLE
+explain (verbose, costs off) select x from et;
+       QUERY PLAN       
+------------------------
+ Seq Scan on pg_temp.et
+   Disabled: true
+   Output: x
+(3 rows)
+
+explain (verbose, costs off, format json) select x from et;
+           QUERY PLAN           
+--------------------------------
+ [                             +
+   {                           +
+     "Plan": {                 +
+       "Node Type": "Seq Scan",+
+       "Parallel Aware": false,+
+       "Async Capable": false, +
+       "Relation Name": "et",  +
+       "Schema": "pg_temp",    +
+       "Alias": "et",          +
+       "Disabled": true,       +
+       "Output": ["x"]         +
+     }                         +
+   }                           +
+ ]
+(1 row)
+

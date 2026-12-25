@@ -9231,7 +9231,11 @@ func explainRelName(t *catalog.Table, verbose bool) string {
 	}
 	name := pgQuoteIdent(t.Name)
 	if verbose && t.Schema != "" {
-		name = pgQuoteIdent(t.Schema) + "." + name
+		schema := t.Schema
+		if strings.HasPrefix(schema, "pg_temp_") {
+			schema = "pg_temp" // get_namespace_name_or_temp
+		}
+		name = pgQuoteIdent(schema) + "." + name
 	}
 	return name
 }
