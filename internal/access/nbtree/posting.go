@@ -3,6 +3,7 @@ package nbtree
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/goopg/goopg/internal/storage"
@@ -75,6 +76,9 @@ func (f indexFormat) postingOffsetFor(key []byte) int {
 // class of bug `itemEncodedSize` was introduced to close for plain items
 // (root-0040), and it gets the same treatment: one function, two callers.
 func (f indexFormat) postingChunkLens(key []byte, n int) []int {
+	if f.noDedup {
+		return slices.Repeat([]int{1}, n)
+	}
 	if n <= 1 {
 		return []int{n}
 	}
@@ -114,6 +118,9 @@ func (f indexFormat) runFootprint(key []byte, n int) int {
 		return 0
 	}
 	const itemIDSize = 4 // matches storage.itemIDSize
+	if f.noDedup {
+		return n * (itemIDSize + MaxAlign(f.bodySize(key)))
+	}
 	total := 0
 	for _, c := range f.postingChunkLens(key, n) {
 		if c == 1 {

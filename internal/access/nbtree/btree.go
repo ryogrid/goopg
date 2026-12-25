@@ -1957,6 +1957,9 @@ type Options struct {
 	// Supplying one switches the tree to `_bt_compare` over PG binary
 	// datums and REQUIRES the tuple-shaped key operands 3b-2c-ii writes.
 	KeyDesc *PGIndexKeyDesc
+	// NoDedup makes an index without posting lists. Only for making one: an
+	// existing index says so in its metapage.
+	NoDedup bool
 	// DeadTIDs, when non-nil, enables the split-path dead-entry purge
 	// (dead_purge.go). The executor supplies a heap-verified filter; leaving
 	// it nil keeps the pre-existing behaviour exactly.
@@ -1987,6 +1990,7 @@ func OpenWithOptions(pool *storage.Pool, rel storage.RelFileNode, opts Options) 
 	if meta.Magic != BTreeMagicPG || meta.Version < BTreeMinVersionPG || meta.Version > BTreeVersionPG {
 		return nil, ErrNotABTree
 	}
+	bt.keyFmt.noDedup = !meta.AllEqualImage
 	return bt, nil
 }
 
@@ -2025,7 +2029,7 @@ func adaptPoolLogSplit(pool *storage.Pool) LogSplitFunc {
 
 // CreateWithOptions is the wired-up Create variant.
 func CreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, opts Options) (*BTree, error) {
-	bt := &BTree{pool: pool, rel: rel, logSplit: opts.LogSplit, keyFmt: indexFormat{desc: opts.KeyDesc}, deadTIDs: opts.DeadTIDs}
+	bt := &BTree{pool: pool, rel: rel, logSplit: opts.LogSplit, keyFmt: indexFormat{desc: opts.KeyDesc, noDedup: opts.NoDedup}, deadTIDs: opts.DeadTIDs}
 
 	// Ensure the relation file starts at block 0 (see
 	// BulkCreateWithOptions for rationale).
@@ -2077,7 +2081,7 @@ func CreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, opts Options
 	// Initialise the metapage (_bt_initmetapage: BTP_META opaque, the
 	// 48-byte BTMetaPageData at PageGetContents, pd_lower advanced past it).
 	metaSlot.Lock()
-	if err := initMetaPage(metaSlot.Page(), rootBlk, 0); err != nil {
+	if err := bt.initMetaPage(metaSlot.Page(), rootBlk, 0); err != nil {
 		metaSlot.Unlock()
 		pool.Unpin(rootSlot)
 		pool.Unpin(metaSlot)
@@ -2177,20 +2181,10 @@ func (bt *BTree) unpinW(s *storage.Slot) {
 // opening the tree. See ParseOpaque for the single-source-of-truth rationale.
 func ParseMeta(p storage.Page) PGBTMetaPage { return ReadPGMetaPage(p) }
 
-// initMetaPage builds block 0 from scratch: upstream's _bt_initmetapage with
-// the one goopg-specific decision baked in, namely allequalimage.
-//
-// goopg deduplicates unconditionally at build time (deduplicateToRawItems in
-// bulkload.go) and on insert, so the metapage MUST advertise allequalimage —
-// upstream's amcheck errors with "index %s has posting list tuples but
-// metapage indicates !allequalimage" otherwise, and a real PG would refuse to
-// add to an existing posting list. The faithful computation is per-opclass
-// (_bt_allequalimage in nbtutils.c, opclass support function 4, false for e.g.
-// numeric and nondeterministic collations); goopg has no equalimage support
-// functions yet, so the flag is unconditional here and the per-opclass
-// computation is a deferral-ledger row (M0130-S11.3).
-func initMetaPage(p storage.Page, root storage.BlockNumber, level uint32) error {
-	return InitPGMetaPage(p, root, level, true /* allequalimage */)
+// initMetaPage is _bt_initmetapage. allequalimage is what _bt_allequalimage
+// answered when the index was made (Options.NoDedup); later opens read it here.
+func (bt *BTree) initMetaPage(p storage.Page, root storage.BlockNumber, level uint32) error {
+	return InitPGMetaPage(p, root, level, !bt.keyFmt.noDedup)
 }
 
 // markDirtyWithPageRecord logs a metadata-page change (metapage, root flag,
