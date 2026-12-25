@@ -210,6 +210,12 @@ func TestPort_GroupedSubqueryConstant(t *testing.T) {
 	comparePlans(t, "grouped_subquery_constant")
 }
 
+// TestPort_IndexOnlyStar: a table beside `*` or `t.*`, or below a view of which not all
+// columns are read, can be read from its index only.
+func TestPort_IndexOnlyStar(t *testing.T) {
+	comparePlans(t, "index_only_star")
+}
+
 // TestPort_PartitionConstraintExclusion runs random conditions over the tables of
 // constraint_exclusion.sql, which have random CHECK constraints. A line of
 // constraint_exclusion.txt has the setting of constraint_exclusion, the table, the

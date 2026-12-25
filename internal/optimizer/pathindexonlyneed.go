@@ -50,6 +50,72 @@ func neededColumnNames(s *parser.SelectStmt) (map[string]bool, bool) {
 	return dst, true
 }
 
+// withStarColumns is collect(s), neededColumnNames or outputColumnNames, with `*` and
+// `t.*` of the select list as the columns of the tables that they are for, if other
+// relations take part: those of IN and EXISTS, or tables that no star is for.
+func withStarColumns(collect func(*parser.SelectStmt) (map[string]bool, bool), s *parser.SelectStmt, ctx *resolveContext) (map[string]bool, bool) {
+	plain := withoutStarTargets(s, true)
+	if plain == s {
+		return collect(s)
+	}
+	names, ok := collect(plain)
+	if !ok {
+		return nil, false
+	}
+	unread := false // a table that no star is for
+	stars := make([]*parser.StarExpr, 0, len(s.Targets))
+	for _, t := range s.Targets {
+		if star, ok := t.Expr.(*parser.StarExpr); ok {
+			stars = append(stars, star)
+		}
+	}
+	found := map[*parser.StarExpr]bool{}
+	for _, rv := range groupedFromItems(s.From) {
+		qual := rv.Alias
+		if qual == "" {
+			qual = rv.Name
+		}
+		read := false
+		for _, star := range stars {
+			if star.Table == "" || star.Table == qual {
+				found[star], read = true, true
+			}
+		}
+		if !read {
+			unread = true
+			continue
+		}
+		if at := slices.IndexFunc(ctx.pulledDerived, func(r *pulledDerivedRel) bool { return r.alias == qual }); at >= 0 {
+			unread = true // addPulledBodyColumnNames has what the body reads
+			for _, name := range ctx.pulledDerived[at].names {
+				names[name], names[neededQualKey(qual, name)] = true, true
+			}
+			continue
+		}
+		known := false
+		for i := range ctx.bindings {
+			b := &ctx.bindings[i]
+			if b.alias != qual && (b.alias != "" || b.table == nil || b.table.Name != qual) {
+				continue
+			}
+			if b.table == nil || b.base != nil || len(b.star)+len(b.viewCols) > 0 {
+				return nil, false
+			}
+			known = true
+			for _, c := range b.table.Columns {
+				names[c.Name], names[neededQualKey(qual, c.Name)] = true, true
+			}
+		}
+		if !known {
+			return nil, false
+		}
+	}
+	if len(found) < len(stars) || !unread && !hasParserSublink(s.Where) {
+		return nil, false // a star of an outer query or of a join, or everything is read
+	}
+	return names, true
+}
+
 // M0146-0005bq-b — per-relation attribution for the qualified references.
 //
 // The name set over-states on purpose (file header), but for a table read
@@ -198,7 +264,7 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 		}
 		written := make(map[string]bool, 16)
 		written[neededMarkersKey] = true
-		if !collectStmtColumnNames(stmt, written) {
+		if !collectStmtColumnNames(withoutStarTargets(stmt, true), written) { // a star is no name of a relation
 			// Unaccounted references: assume every relation is read whole.
 			written = nil
 		}
@@ -1042,7 +1108,7 @@ func addBareStarOnlyNeededColumns(ctx *resolveContext, s *parser.SelectStmt) {
 		return
 	}
 	for _, r := range ctx.pulledDerived {
-		if !collectPulledColumnNames(r, m) {
+		if !collectPulledColumnNames(r, m, false) {
 			return
 		}
 	}

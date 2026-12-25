@@ -1070,8 +1070,10 @@ func addPulledBodyColumnNames(ctx *resolveContext) {
 	if ctx.neededColsKnown && ctx.rtScope.hasPlaceHolders() {
 		ctx.neededCols["tableoid"] = true
 	}
+	// The expressions with a placeholder are computed by the scans, read or not.
+	unread := !ctx.rtScope.hasPlaceHolders()
 	for _, r := range ctx.pulledDerived {
-		if ctx.neededColsKnown && !collectPulledColumnNames(r, ctx.neededCols) {
+		if ctx.neededColsKnown && !collectPulledColumnNames(r, ctx.neededCols, unread) {
 			ctx.neededColsKnown = false
 		}
 		if ctx.outputColsKnown {
@@ -1132,13 +1134,26 @@ func collectPulledSublinkNames(r *pulledDerivedRel, dst map[string]bool) bool {
 
 // collectPulledColumnNames collects the names of r's body and of the bodies
 // pulled up into it: an output that renames a column of an inner body
-// (`SELECT b AS k`) is read by the name k only.
-func collectPulledColumnNames(r *pulledDerivedRel, dst map[string]bool) bool {
-	if !collectStmtColumnNames(r.body, dst) {
+// (`SELECT b AS k`) is read by the name k only. If dst has all that is read of r, and
+// dropUnread, its other outputs do not count.
+func collectPulledColumnNames(r *pulledDerivedRel, dst map[string]bool, dropUnread bool) bool {
+	body := r.body
+	if dropUnread && !dst[neededUnqualKey(r.alias)] && len(body.Targets) == len(r.names) &&
+		!slices.ContainsFunc(body.Targets, func(t parser.ResTarget) bool { _, star := t.Expr.(*parser.StarExpr); return star }) {
+		read := *body
+		read.Targets = nil
+		for i, t := range body.Targets {
+			if neededColumnNamedFor(dst, r.alias, r.names[i]) {
+				read.Targets = append(read.Targets, t)
+			}
+		}
+		body = &read
+	}
+	if !collectStmtColumnNames(body, dst) {
 		return false
 	}
 	for _, in := range r.inner {
-		if !collectPulledColumnNames(in, dst) {
+		if !collectPulledColumnNames(in, dst, dropUnread) {
 			return false
 		}
 	}
