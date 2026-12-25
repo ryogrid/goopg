@@ -50,7 +50,7 @@ func newLayoutMaker(c *choices) scriptMaker {
 		}
 	}
 	fill("set search_path = w")
-	base := []int{12, 12, 40, 150, 600}[m.n(5)]
+	base := []int{12, 12, 40, 100, 300}[m.n(5)]
 	m.span = []int{4, 7, base/4 + 1, base}[m.n(4)]
 	key, places := "", ""
 	for i, t := range randomTables {

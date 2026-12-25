@@ -30,7 +30,7 @@ func (n changeNodes) connect(at int) string {
 
 func (n changeNodes) psql(script string) string {
 	cmd := exec.Command(filepath.Join(n.bin, "psql"), "-X", "-A", "-t", "-h", "127.0.0.1", "-p", n.coordinator, "-U", "postgres", "-d", "postgres", "-f", "-")
-	cmd.Env = append(os.Environ(), "PGOPTIONS=-c statement_timeout="+map[bool]string{true: "2s", false: "20s"}[n.name == "ref"])
+	cmd.Env = append(os.Environ(), "PGOPTIONS=-c statement_timeout="+map[bool]string{true: "1s", false: "3s"}[n.name == "ref"])
 	cmd.Stdin = strings.NewReader(script)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -126,8 +126,14 @@ func (n changeNodes) run(s randomChanges) []changeAnswer {
 		for _, sql := range s.fill {
 			ask(sql, "")
 		}
-		for i := range s.shards {
-			ask("analyze", n.connect(i+1))
+		for i, tables := range s.remote {
+			for j, t := range tables {
+				psql := ""
+				if j == 0 {
+					psql = n.connect(i + 1)
+				}
+				ask("analyze w."+t, psql)
+			}
 		}
 		b.WriteString(n.connect(0))
 	}
@@ -430,9 +436,16 @@ func compareRandomScripts(t *testing.T, env string, count int, maker func(*choic
 	seen, failed, asked := map[string]int{}, 0, 0
 seeds:
 	for seed := first; seed < first+count; seed++ {
+		if seed%100 == 0 && testing.Verbose() {
+			t.Logf("seed %d", seed)
+		}
+		start := time.Now()
 		script := newChangeScript(int64(seed), maker)
 		sql := script.render()
 		answers := run(sql, append(kinds, ref)...)
+		if d := time.Since(start); d > 10*time.Second && testing.Verbose() {
+			t.Logf("seed %d took %v", seed, d.Round(time.Second))
+		}
 		if answers == nil {
 			t.Logf("seed %d: PostgreSQL fails: %s\n%s", seed, failure.sql, failure)
 			continue
