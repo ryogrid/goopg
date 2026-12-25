@@ -1,6 +1,9 @@
 package executor
 
 import (
+	"slices"
+
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -30,6 +33,60 @@ type inListHash struct {
 	// trimOperand: comparisonOperandsAsBpchar trims the operand's trailing
 	// blanks against every item (a bpchar operand).
 	trimOperand bool
+}
+
+// inListText is a short literal IN list on a column of a text type: what each
+// row's value is compared with, after the trimming of inListHash.
+type inListText struct {
+	items       []string
+	hasNull     bool
+	trimOperand bool
+}
+
+// textItems prepares x for probeText, nil if the loop has to decide.
+func (c *inListConst) textItems(x *optimizer.InExpr) *inListText {
+	col, ok := x.Operand.(*optimizer.ColumnRef)
+	if !ok || x.AnyOp != 0 || x.NotEqualAny || len(c.values) >= minHashedInListItems {
+		return nil
+	}
+	switch col.Type.Name {
+	case "text", "varchar", "character varying", "bpchar", "char", "character":
+	default:
+		return nil
+	}
+	opBP := declaredBpcharTypmod(col)
+	if col.Type.IsArray || opBP <= 0 && slices.ContainsFunc(c.itemBP, func(bp int64) bool { return bp > 0 }) {
+		return nil
+	}
+	t := &inListText{trimOperand: opBP > 0}
+	for i, v := range c.values {
+		if v.IsNull() {
+			t.hasNull = true
+			continue
+		}
+		if v.Kind != KindString {
+			return nil
+		}
+		_, v = comparisonOperandsAsBpchar(parser.OpEq, NullDatum, v, opBP, c.itemBP[i], false, c.itemLit[i])
+		t.items = append(t.items, v.StringValue())
+	}
+	return t
+}
+
+func (t *inListText) probe(operand Datum, negated bool) Datum {
+	key := operand.StringValue()
+	if t.trimOperand {
+		key = bcTrimRight(key)
+	}
+	for _, item := range t.items {
+		if item == key {
+			return NewBoolDatum(!negated)
+		}
+	}
+	if t.hasNull {
+		return NullDatum
+	}
+	return NewBoolDatum(negated)
 }
 
 // hashed returns the list's hash set, building it on first use. The bpchar

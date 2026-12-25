@@ -51,8 +51,12 @@ func TestInListHashMatchesLinear(t *testing.T) {
 		"ints+null":     ints(12, &optimizer.NullConst{}),
 		"mixed":         ints(10, &optimizer.StringConst{Value: "k3"}),
 		"short-strings": strs(8),
+		"short+null":    strs(4, &optimizer.NullConst{}),
+		"short-padded":  strs(2, &optimizer.StringConst{Value: "k3  "}, &optimizer.StringConst{Value: "  "}),
+		"short-cast":    strs(2, &optimizer.CastExpr{Operand: &optimizer.StringConst{Value: "k3 "}, TargetType: "bpchar", Typmod: 5}),
+		"short-ints":    ints(4),
 	}
-	hashedLists := 0
+	hashedLists, textLists := 0, 0
 	for _, op := range []optimizer.Expr{txt, bp, in} {
 		for name, list := range lists {
 			for _, neg := range []bool{false, true} {
@@ -69,6 +73,8 @@ func TestInListHashMatchesLinear(t *testing.T) {
 				}
 				if c := ctx.inListConsts[x]; c != nil && c.hash.ok {
 					hashedLists++
+				} else if c != nil && c.text != nil {
+					textLists++
 				}
 			}
 		}
@@ -77,5 +83,8 @@ func TestInListHashMatchesLinear(t *testing.T) {
 	// operand each: the fixture must reach the hash, not only the loop.
 	if hashedLists < 10 {
 		t.Fatalf("only %d lists were hashed; the fixture never reaches the hash set", hashedLists)
+	}
+	if textLists < 10 {
+		t.Fatalf("only %d short lists were compared by inListText", textLists)
 	}
 }

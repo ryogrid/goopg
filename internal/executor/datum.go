@@ -999,7 +999,10 @@ func (d Datum) AppendValueText(dst []byte) []byte {
 		}
 		return t.AppendFormat(dst, "2006-01-02 15:04:05.000000")
 	}
-	// Fallback for KindInterval / KindNumeric / unknown kinds.
+	if d.Kind == KindNumeric && d.Flags&(flagFloatExp|flagBigNumeric|flagNegativeZero) == 0 {
+		return appendFormatNumeric(dst, d.Int, d.Scale)
+	}
+	// Fallback for KindInterval / the other KindNumeric / unknown kinds.
 	return append(dst, d.Format()...)
 }
 

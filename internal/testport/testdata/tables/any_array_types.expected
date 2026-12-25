@@ -1,0 +1,136 @@
+-- op ANY ('{...}'::type[]) uses an index for every type, not only for integers
+-- and text: postgres_fdw sends every IN list in this form
+CREATE TABLE a (id int, c char(5), v varchar(5), n numeric, d date, ts timestamp, u uuid);
+CREATE TABLE
+INSERT INTO a SELECT i, chr(65 + i % 26) || ' x', chr(65 + i % 26), i, date '2020-01-01' + i, timestamp '2020-01-01' + i * interval '1 hour', lpad(i::text, 32, '0')::uuid FROM generate_series(1, 5000) i;
+INSERT 0 5000
+CREATE INDEX ON a (c); CREATE INDEX ON a (v); CREATE INDEX ON a (n); CREATE INDEX ON a (d); CREATE INDEX ON a (ts); CREATE INDEX ON a (u);
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+VACUUM ANALYZE a;
+VACUUM
+SET enable_bitmapscan = off;
+SET
+EXPLAIN (COSTS OFF) SELECT id FROM a WHERE n = ANY ('{-1,3,7.0,NULL}'::numeric[]);
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Index Scan using a_n_idx on a
+   Index Cond: (n = ANY ('{-1,3,7.0,NULL}'::numeric[]))
+(2 rows)
+
+SELECT id FROM a WHERE n = ANY ('{-1,3,7.0,NULL}'::numeric[]);
+ id 
+----
+  3
+  7
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT id FROM a WHERE d = ANY ('{2020-01-02,2020-01-04}'::date[]);
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Index Scan using a_d_idx on a
+   Index Cond: (d = ANY ('{2020-01-02,2020-01-04}'::date[]))
+(2 rows)
+
+SELECT id FROM a WHERE d = ANY ('{2020-01-02,2020-01-04}'::date[]);
+ id 
+----
+  1
+  3
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT id FROM a WHERE ts = ANY ('{"2020-01-01 03:00:00","2020-01-02 00:00:00"}'::timestamp[]);
+                                                QUERY PLAN                                                 
+-----------------------------------------------------------------------------------------------------------
+ Index Scan using a_ts_idx on a
+   Index Cond: (ts = ANY ('{"2020-01-01 03:00:00","2020-01-02 00:00:00"}'::timestamp without time zone[]))
+(2 rows)
+
+SELECT id FROM a WHERE ts = ANY ('{"2020-01-01 03:00:00","2020-01-02 00:00:00"}'::timestamp[]);
+ id 
+----
+  3
+ 24
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT id FROM a WHERE u = ANY ('{00000000-0000-0000-0000-000000000012}'::uuid[]);
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Index Scan using a_u_idx on a
+   Index Cond: (u = ANY ('{00000000-0000-0000-0000-000000000012}'::uuid[]))
+(2 rows)
+
+SELECT id FROM a WHERE u = ANY ('{00000000-0000-0000-0000-000000000012}'::uuid[]);
+ id 
+----
+ 12
+(1 row)
+
+SET enable_seqscan = off;
+SET
+EXPLAIN (COSTS OFF) SELECT id FROM a WHERE c = ANY ('{"B x","C x"}'::bpchar[]) AND id < 30;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Index Scan using a_c_idx on a
+   Index Cond: (c = ANY ('{"B x","C x"}'::bpchar[]))
+   Filter: (id < 30)
+(3 rows)
+
+SELECT id FROM a WHERE c = ANY ('{"B x","C x"}'::bpchar[]) AND id < 30 ORDER BY id;
+ id 
+----
+  1
+  2
+ 27
+ 28
+(4 rows)
+
+SELECT id FROM a WHERE v = ANY ('{B,"C"}'::text[]) AND id < 30 ORDER BY id;
+ id 
+----
+  1
+  2
+ 27
+ 28
+(4 rows)
+
+RESET enable_seqscan;
+RESET
+RESET enable_bitmapscan;
+RESET
+-- the number of rows is that of the elements: the side with few rows is hashed
+SET enable_nestloop = off; SET enable_mergejoin = off;
+SET
+SET
+EXPLAIN (COSTS OFF) SELECT 1 FROM a x JOIN a y ON x.id = y.id WHERE x.v = ANY ('{B,C,D}'::text[]) AND y.id < 300;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Hash Join
+   Hash Cond: (x.id = y.id)
+   ->  Bitmap Heap Scan on a x
+         Recheck Cond: ((v)::text = ANY ('{B,C,D}'::text[]))
+         ->  Bitmap Index Scan on a_v_idx
+               Index Cond: ((v)::text = ANY ('{B,C,D}'::text[]))
+   ->  Hash
+         ->  Seq Scan on a y
+               Filter: (id < 300)
+(9 rows)
+
+EXPLAIN (COSTS OFF) SELECT 1 FROM a x JOIN a y ON x.id = y.id WHERE x.c = ANY ('{"B x","C x","D x"}'::bpchar[]) AND y.id < 300;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Hash Join
+   Hash Cond: (x.id = y.id)
+   ->  Bitmap Heap Scan on a x
+         Recheck Cond: (c = ANY ('{"B x","C x","D x"}'::bpchar[]))
+         ->  Bitmap Index Scan on a_c_idx
+               Index Cond: (c = ANY ('{"B x","C x","D x"}'::bpchar[]))
+   ->  Hash
+         ->  Seq Scan on a y
+               Filter: (id < 300)
+(9 rows)
+
