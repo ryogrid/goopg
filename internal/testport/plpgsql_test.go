@@ -50,7 +50,7 @@ func TestPort_PLpgSQLCreateCallProcedure(t *testing.T) {
 	runSQL(t, c, `
 		CREATE PROCEDURE hello() LANGUAGE plpgsql AS $$
 		BEGIN
-			RETURN 1;
+			RETURN;
 		END $$
 	`)
 
@@ -71,7 +71,7 @@ func TestPort_PLpgSQLCreateCallProcedureWithArgs(t *testing.T) {
 	runSQL(t, c, `
 		CREATE PROCEDURE greet(name text) LANGUAGE plpgsql AS $$
 		BEGIN
-			RETURN 1;
+			RETURN;
 		END $$
 	`)
 
