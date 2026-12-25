@@ -104,6 +104,9 @@ type BasicSession struct {
 	constraintDeferral  map[string]bool            // SET CONSTRAINTS <name>: per-constraint override (0119-0004)
 	activeQueryTables   map[uint32]bool            // OIDs of tables currently in active DML (M0097-0023)
 	statsSnapshot       *funcStatSnapshot          // per-txn cumulative-stats snapshot (M0118-0009 stats_fetch_consistency)
+	// implicitXact is set for the transaction of a message without BEGIN.
+	implicitXact        bool
+	snapshotSet         bool // a statement of it has run
 	autocommitUndoScope bool                       // see NewAutocommitUndoSession / TracksDDLUndo (root-0024 residual, M0110-0001)
 	comboCIDs           transam.ComboCIDStore      // combo command ids of the transaction
 	cmdCounter          CommandCounter             // per-transaction command counter (M0129-S8.3)
@@ -130,6 +133,37 @@ func NewAutocommitUndoSession() *BasicSession {
 	s := NewBasicSession()
 	s.autocommitUndoScope = true
 	return s
+}
+
+// NewImplicitSession is NewAutocommitUndoSession for a transaction whose commit runs the
+// deferred constraint checks of the session.
+func NewImplicitSession() *BasicSession {
+	s := NewAutocommitUndoSession()
+	s.implicitXact = true
+	return s
+}
+
+// defersChecks reports whether ctx's transaction runs deferred constraint checks when it
+// commits.
+func (ctx *Context) defersChecks() bool {
+	s, ok := ctx.Session.(*BasicSession)
+	return ok && (s.inTx || s.implicitXact)
+}
+
+// NoteSnapshot says that a statement of an implicit transaction runs, after which the
+// isolation level is fixed.
+func (s *BasicSession) NoteSnapshot() { s.snapshotSet = true }
+
+func (s *BasicSession) SnapshotSet() bool { return s.snapshotSet }
+
+// AdoptDeferred takes over the deferred checks of the statements before a BEGIN.
+func (s *BasicSession) AdoptDeferred(from *BasicSession) {
+	if s == from {
+		return
+	}
+	s.deferredFKChecks, s.deferredUniqChecks = from.deferredFKChecks, from.deferredUniqChecks
+	s.deferredExclChecks, s.deferredTrigEvents = from.deferredExclChecks, from.deferredTrigEvents
+	s.constraintsAllMode, s.constraintDeferral = from.constraintsAllMode, from.constraintDeferral
 }
 
 // SetIsolationLevel updates the default isolation level used by BEGIN.

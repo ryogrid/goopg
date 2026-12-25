@@ -20,19 +20,26 @@ import (
 // queue triggers, so the two repeat until neither has work left. isPrepare is PREPARE TRANSACTION. An error must
 // abort the transaction.
 func (s *Server) preCommit(ctx *executor.Context, connTx *connTxState, isPrepare bool) error {
-	if connTx == nil {
+	if ctx == nil {
 		return nil
 	}
-	if sess := connTx.Session(); sess != nil {
+	sess, _ := ctx.Session.(*executor.BasicSession)
+	if connTx != nil && connTx.Session() != nil {
+		sess = connTx.Session()
+	}
+	if sess != nil && sess.InExplicitTransaction() {
 		if err := executor.CommitSubxacts(ctx, sess, 0); err != nil {
 			return err
 		}
 	}
 	for {
-		if sess := connTx.Session(); sess != nil {
+		if sess != nil {
 			if err := runDeferredConstraints(ctx, sess); err != nil {
 				return err
 			}
+		}
+		if connTx == nil {
+			return nil
 		}
 		changed, err := connTx.preCommitPortals(ctx, isPrepare)
 		if err != nil {
