@@ -1260,6 +1260,8 @@ type stmtCTEScopeOp struct {
 	rows   map[string][]Row
 	stable map[string][]Row
 	subs   map[optimizer.Expr]*subPlanHandle
+	// recursive are the statement's recursive WITH queries.
+	recursive map[string]*recursiveCTE
 	trig   stmtAfterTriggers
 	// held are the statement's tables.
 	held HeldTables
@@ -1293,16 +1295,19 @@ func (o *stmtCTEScopeOp) enter() func() {
 	savedRows, savedStable := ctx.CTERowCache, ctx.CTEStableCache
 	savedSubs := ctx.SubPlanHandles
 	ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles = o.rows, o.stable, o.subs
+	savedRecursive := ctx.recursiveCTEs
+	ctx.recursiveCTEs = o.recursive
 	savedTrig := o.trig.swapIn(ctx)
 	return func() {
 		o.trig.swapOut(ctx, savedTrig)
 		o.rows, o.stable, o.subs = ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles
 		ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles = savedRows, savedStable, savedSubs
+		o.recursive, ctx.recursiveCTEs = ctx.recursiveCTEs, savedRecursive
 	}
 }
 
 func (o *stmtCTEScopeOp) Open(ctx *Context) error {
-	o.ctx, o.rows, o.stable = ctx, nil, nil
+	o.ctx, o.rows, o.stable, o.recursive = ctx, nil, nil, nil
 	o.trig = stmtAfterTriggers{}
 	if o.held.session == nil {
 		o.held = ctx.HoldTables()

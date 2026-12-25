@@ -147,6 +147,36 @@ func TestPort_TypeSchemaRestart(t *testing.T) {
 	userTypeWant(t, c, "drop", [][2]string{{wants[0][0], ""}, {wants[3][0], ""}, wants[2]})
 }
 
+// The constructors of a range type and its subtype_diff function belong to it after a
+// restart, too.
+func TestPort_RangeTypeRestart(t *testing.T) {
+	c := userTypeCluster(t, "range_type")
+	userTypeSteps(t, c, [][2]string{
+		{`create schema rs; create function rs.di(text, text) returns float8 immutable language sql as 'select 1.0::float8'`, ""},
+		{`create type rs.tr as range (subtype = text, multirange_type_name = mtr, subtype_diff = rs.di, collation = "C")`, ""},
+		{`create type rs.gone as range (subtype = int4); drop type rs.gone`, ""},
+		{`create domain rs.dr as rs.tr`, ""},
+		{`create table rs.t (a rs.tr, b rs.mtr, c rs.tr[], d rs.dr default rs.tr('d', 'e'))`, ""},
+		{`insert into rs.t values (rs.tr('a', 'b'), rs.mtr(rs.tr('B', 'a'), rs.tr('x', 'y')), array[rs.tr('p', 'q', '[]')])`, ""},
+		{`create view rs.v as select rs.mtr(a) + b as m, b @> 'a'::text as e from rs.t`, ""},
+	})
+	wants := [][2]string{
+		{`select a, b, c, d, a = rs.tr('a', 'b') from rs.t`, `[a,b)|{[B,a),[x,y)}|{"[p,q]"}|[d,e)|t`},
+		{`select * from rs.v`, "{[B,b),[x,y)}|f"},
+		{`select rngsubdiff, rngcollation::regcollation from pg_range where rngtypid = 'rs.tr'::regtype`, `rs.di|"C"`},
+		{`select proname, pronargs from pg_proc where pronamespace = 'rs'::regnamespace order by 1, 2`, "di|2\nmtr|0\nmtr|1\nmtr|1\ntr|2\ntr|3"},
+		{`select attcollation from pg_attribute where attrelid = 'rs.t'::regclass and attname = 'd'`, "0"},
+	}
+	userTypeRestarts(t, c, func(when string) { userTypeWant(t, c, when, wants) })
+	userTypeSteps(t, c, [][2]string{
+		{`drop function rs.di`, "cannot drop function rs.di(text,text) because other objects depend on it"},
+		{`drop function rs.tr(text, text)`, "cannot drop function rs.tr(text,text) because type rs.tr requires it"},
+		{`drop type rs.mtr`, "cannot drop type rs.mtr because type rs.tr requires it"},
+		{`drop type rs.tr cascade`, ""},
+	})
+	userTypeWant(t, c, "drop", [][2]string{{wants[3][0], "di|2"}})
+}
+
 // What uses a type follows its new name. It used to keep the old one: the
 // columns became text with the next ALTER TABLE, and DROP TYPE took no notice
 // of them.

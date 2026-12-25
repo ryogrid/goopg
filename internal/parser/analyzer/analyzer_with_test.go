@@ -52,12 +52,12 @@ func TestAnalyzeWithRecursivePasses(t *testing.T) {
 }
 
 // TestAnalyzeWithDuplicateCTEName: two CTEs with the same
-// name in one WITH list error with 42710 (duplicate_alias).
+// name in one WITH list error with 42712 (duplicate_alias).
 func TestAnalyzeWithDuplicateCTEName(t *testing.T) {
 	cat := analyzerCatalog(t)
 	expectAnalyzeCode(t, cat,
 		"WITH a AS (SELECT aid FROM pgbench_accounts), a AS (SELECT bid FROM pgbench_accounts) SELECT aid FROM a",
-		"42710")
+		"42712")
 }
 
 // TestAnalyzeWithColumnAliasArityMismatch: declaring N column

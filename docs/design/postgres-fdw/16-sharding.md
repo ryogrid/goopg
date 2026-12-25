@@ -333,3 +333,21 @@ factor 0.05, `use_remote_estimate`, a relay between coordinator and shards that 
 The delay of 20 ms shows which trips wait for each other: the time divided by 40 ms, whatever else the host does. Most are the EXPLAINs of remote
 estimates, which both send one shard after the other. A new connection takes 7 more per shard. `TestPort_PostgresFdwRoundTrips` keeps the numbers from
 exceeding PostgreSQL's.
+
+An `EXISTS` that cannot become a join (`o_custkey = 7 OR EXISTS (SELECT … FROM lineitem WHERE l_orderkey = o_orderkey AND …)`, `NOT EXISTS` in an OR,
+one in a target list) has two plans as in PostgreSQL: the query for each outer row, and one that fetches the inner side once and hashes it
+(`exists_hashed.go`; `make_subplan`, `convert_EXISTS_to_ANY`, `fix_alternative_subplan`). 36 round trips for one partition instead of 24845, 111 for all
+three where PostgreSQL has 137: the partitions of a table share the hash table here, there each has its own.
+
+## 11. goopg as a shard (S-14)
+
+A coordinator reads a shard with `DECLARE`, then `FETCH` 100 or more rows at a time. Only the FETCH is asynchronous, so what a shard does at DECLARE
+adds up over the shards.
+
+- **DECLARE** plans, locks, checks permissions, keeps the snapshot and begins the foreign scans (`BeginForeignScans`). The first FETCH or MOVE opens
+  the plan (`cursorPortal.open`), because `Open` of a goopg operator does work that `ExecInitNode` leaves to `ExecProcNode`: hash tables, sorts, aggregates.
+  A cursor WITH HOLD that was not read yet is opened by the COMMIT.
+- **Memory** (`cursorEntry.dropPassed`). A cursor with NO SCROLL keeps its current row. One that can scroll over a scan of a single local table without
+  volatile functions and sublinks (`RepeatsRows`) keeps 10000 rows; sent back further, it runs the plan again under the snapshot of the DECLARE and
+  keeps its rows from then on. PostgreSQL scans backwards instead. All other cursors keep every row they have returned.
+- The scans below a cursor may return their own row (`BorrowRows`), since the cursor copies what it keeps.

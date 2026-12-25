@@ -3136,12 +3136,26 @@ func applyRangeOpts(st *CreateTypeStmt, v any) {
 		switch o.key {
 		case "subtype":
 			st.RangeSubtype = o.val
+		case "subtype_diff", "canonical":
+			name := ObjectName{Name: o.val}
+			if i := strings.LastIndexByte(o.val, '.'); i >= 0 {
+				name = ObjectName{Schema: o.val[:i], Name: o.val[i+1:]}
+			}
+			if o.key == "canonical" {
+				st.RangeCanonical = name
+			} else {
+				st.RangeSubtypeDiff = name
+			}
 		case "multirange_type_name":
 			st.RangeMultirangeName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		case "subtype_opclass":
 			st.RangeOpclassName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		case "collation":
 			st.RangeCollationName = o.val[strings.LastIndexByte(o.val, '.')+1:]
+		default:
+			if st.RangeUnknownOption == "" {
+				st.RangeUnknownOption = o.key
+			}
 		}
 	}
 }

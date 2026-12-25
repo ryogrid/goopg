@@ -101,6 +101,16 @@ func markGatherMergeBorrow(op Operator) {
 	}
 }
 
+// BorrowRows lets the scans under op, which is not open yet, return rows that are
+// valid only until the next one. The caller has to copy what it keeps
+// (TupleSlot.Materialize).
+func BorrowRows(op Operator) {
+	if it, ok := op.(*OpIterator); ok {
+		op = it.tree.borrowBelow(it.rootIdx)
+	}
+	markScanBorrowChain(op)
+}
+
 // givesOwnValues tells whether op is a foreign scan or a Merge Append.
 func givesOwnValues(op Operator) bool {
 	if io, ok := op.(*instrumentedOp); ok {
@@ -319,6 +329,8 @@ func (tree *opTreeSlab) borrowBelow(idx int32) Operator {
 			idx = n.childA
 		case *seqScanOp:
 			return s
+		case *joinOpState:
+			return s.op
 		case *opAdapterState:
 			return s.op
 		default:

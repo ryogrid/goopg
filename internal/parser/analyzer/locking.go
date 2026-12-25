@@ -72,7 +72,7 @@ func isAnalyzerAggregateName(name string) bool {
 		"json_agg_strict", "jsonb_agg_strict",
 		"json_object_agg", "json_object_agg_strict", "json_object_agg_unique", "json_object_agg_unique_strict",
 		"jsonb_object_agg", "jsonb_object_agg_strict", "jsonb_object_agg_unique", "jsonb_object_agg_unique_strict",
-		"xmlagg", "any_value",
+		"xmlagg", "any_value", "range_agg", "range_intersect_agg",
 		"percentile_cont", "percentile_disc", "mode",
 		"rank", "dense_rank", "cume_dist", "percent_rank":
 		return true

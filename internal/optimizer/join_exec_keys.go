@@ -254,7 +254,7 @@ func unpadded(e Expr) Expr {
 //
 //   - float4/float8: `-0.0 = 0.0` is true and NaN's behaviour is operator-
 //     specific, but their datumKey forms differ.
-//   - json, arrays, composites, ranges: no equality operator at all, or one
+//   - json, arrays, composites: no equality operator at all, or one
 //     that is structural rather than byte-wise.
 //   - domains: need base-type resolution first.
 //
@@ -282,10 +282,10 @@ func isHashSafeTypeName(name string) bool {
 		"date",
 		"timestamp", "timestamp without time zone",
 		"timestamptz", "timestamp with time zone",
-		"bytea", "uuid":
+		"bytea", "uuid", "jsonb": // jsonb and ranges by their key image
 		return true
 	}
-	return false
+	return catalog.IsBuiltinRangeType(name)
 }
 
 // keyExprType resolves a key expression's static type in the MERGED

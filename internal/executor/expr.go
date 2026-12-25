@@ -6693,6 +6693,13 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			}
 			return NewStringDatum(out), nil
 		}
+		if isMultirangeTypeName(ctx, targetType) {
+			out, err := multirangeIn(ctx, targetType, s, pos)
+			if err != nil {
+				return Datum{}, err
+			}
+			return NewStringDatum(out), nil
+		}
 	}
 	return d, nil // pass-through for unknown types
 }
@@ -9761,6 +9768,16 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	// is bounded by the sublink result caches and, later, the S2 handles.
 	operandNull := operand.IsNull()
 
+	if x.Plan == nil && operand.Kind == KindString && ctx != nil {
+		if ctx.lastInText != x {
+			if c := ctx.inListConsts[x]; c != nil && c.text != nil {
+				ctx.lastInText, ctx.lastInTextItems = x, c.text
+			}
+		}
+		if ctx.lastInText == x {
+			return ctx.lastInTextItems.probe(operand, x.Negated), nil
+		}
+	}
 	values, itemBP, itemLit, litList, err := inListItems(x, slot, ctx)
 	if err != nil {
 		return Datum{}, err
@@ -10176,6 +10193,8 @@ type inListConst struct {
 	// fraction is that of fractionElem.
 	fraction      string
 	fractionKnown bool
+	// text answers for a short list on a column of a text type.
+	text *inListText
 }
 
 // inListItems returns an IN's items with the per-item bpchar metadata
@@ -10216,6 +10235,7 @@ func inListItems(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum, []i
 			owned[i] = v.MaterializeArena()
 		}
 		c.values, c.itemBP, c.itemLit = owned, itemBP, itemLit
+		c.text = c.textItems(x)
 		if ctx.inListConsts == nil {
 			ctx.inListConsts = make(map[*optimizer.InExpr]*inListConst)
 		}
@@ -10560,11 +10580,15 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		v := rawOut[0]
 		if v.Kind == KindString {
 			s := v.StringValue()
-			if len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' {
+			vector := x.Quantified && !x.SplicedArray && (s == "" || isVectorText(s))
+			if vector && s == "" {
+				return nil, nil
+			}
+			if vector || len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' {
 				elems := parseTextArrayElems(s)
 				out := make([]Datum, len(elems))
 				fraction := ""
-				if x.Quantified {
+				if x.Quantified && !vector {
 					fraction = fractionElem(x, ctx)
 				}
 				for i, el := range elems {
@@ -11741,9 +11765,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return d, err
 		}
 	}
-	if fn, typ, ok := strings.Cut(x.Name, optimizer.RangeOpTypeSep); ok {
-		return evalRangeOperator(fn, typ, x, slot, ctx)
-	}
 	name := strings.ToLower(x.Name)
 	// Strip pg_catalog. prefix for matching — these are schema-qualified
 	// versions of the same built-in functions.
@@ -11851,7 +11872,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			args = append(args, v)
 		}
-		return evalRangeConstructor(name, args, x.Pos(), ctx)
+		return evalRangeConstructor(name, args, 0, ctx)
 	case "bt_index_check":
 		// amcheck B-tree structural verification (slice S4 of 0110-0008).
 		return evalBtIndexCheck(x, slot, ctx, false)
@@ -12799,6 +12820,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			v := strings.TrimSpace(val.StringValue())
 			t := inputTypeName(typName.StringValue())
+			if strings.HasSuffix(t, "[]") {
+				message, _, _, err := inputError(ctx, val.StringValue(), t)
+				return NewBoolDatum(message == ""), err
+			}
 			switch t {
 			case "bool", "boolean":
 				return NewBoolDatum(isValidBoolInput(v)), nil
@@ -12945,6 +12970,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				// varchar(N) / character varying(N) / char(N) / bpchar(N). M0097-0003.
 				if valid, ok := pgInputIsValidTypedLen(v, t); ok {
 					return NewBoolDatum(valid), nil
+				}
+				if ok, err := inputRange(ctx, t, val.StringValue()); ok {
+					return NewBoolDatum(err == nil), nil
 				}
 				if fields, ok := compositeCastTarget(ctx, t); ok {
 					_, err := recordIn(ctx, t, val.StringValue(), fields, 0)
@@ -14862,8 +14890,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			// PL/pgSQL calls the function by its name.
 			if t := optimizer.ExprType(x.Args[0]); !t.IsArray && t.Name != "text" {
-				if _, ok := lookupRangeTypeForIO(t.Name, ctx); ok {
-					return rangeBoundValue(name == "lower", t.Name, s, x.Pos(), ctx)
+				if c := newRangeCalc(ctx, t.Name); c != nil {
+					return c.outerBound(s, name == "lower")
 				}
 			}
 			return NewStringDatum(strings.ToUpper(
@@ -14877,8 +14905,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			// PL/pgSQL calls the function by its name.
 			if t := optimizer.ExprType(x.Args[0]); !t.IsArray && t.Name != "text" {
-				if _, ok := lookupRangeTypeForIO(t.Name, ctx); ok {
-					return rangeBoundValue(name == "lower", t.Name, s, x.Pos(), ctx)
+				if c := newRangeCalc(ctx, t.Name); c != nil {
+					return c.outerBound(s, name == "lower")
 				}
 			}
 			return NewStringDatum(strings.ToLower(
@@ -19953,6 +19981,13 @@ func parseTextArrayElemsDelim(s string, delim byte) []textArrayElem {
 		}
 	}
 	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+		if isVectorText(s) {
+			var elems []textArrayElem
+			for _, f := range strings.Fields(s) {
+				elems = append(elems, textArrayElem{Text: f})
+			}
+			return elems
+		}
 		return []textArrayElem{{Text: s}}
 	}
 	inner := s[1 : len(s)-1]
@@ -20304,12 +20339,15 @@ func castSourceVector(x *optimizer.CastExpr, v Datum) string {
 		return "oid[]"
 	case "int2", "int2[]", "oid", "oid[]":
 		// Such vectors as pg_index.indkey are declared as arrays.
-		if s := v.StringValue(); s != "" && strings.Trim(s, "0123456789 ") == "" {
+		if isVectorText(v.StringValue()) {
 			return strings.TrimSuffix(from, "[]") + "[]"
 		}
 	}
 	return ""
 }
+
+// isVectorText tells whether s is the text of an int2vector or oidvector.
+func isVectorText(s string) bool { return s != "" && strings.Trim(s, "-0123456789 ") == "" }
 
 // vectorArrayText is the array with the elements of an int2vector or oidvector; they
 // count from 0.

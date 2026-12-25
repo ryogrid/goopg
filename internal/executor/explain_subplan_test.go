@@ -124,8 +124,9 @@ func TestExplainSubPlanNotExists(t *testing.T) {
 	ctx, cleanup := explainSubPlanFixture(t)
 	defer cleanup()
 
+	// With an equality it would be hashed (exists_hashed.go).
 	plan, _ := joinedPlan(t, ctx,
-		"EXPLAIN SELECT * FROM t1 WHERE t1.a = 1 OR NOT EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a)")
+		"EXPLAIN SELECT * FROM t1 WHERE t1.a = 1 OR NOT EXISTS (SELECT 1 FROM t2 WHERE t2.a < t1.a)")
 
 	if !strings.Contains(plan, "NOT EXISTS(SubPlan 1)") {
 		t.Errorf("want NOT EXISTS(SubPlan 1) in plan:\n%s", plan)

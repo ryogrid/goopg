@@ -1,0 +1,142 @@
+-- WITH queries in the DO UPDATE part of INSERT, and names that the lexer looks at behind WITH
+create table z(k int primary key, v text); insert into z values (1,'one'),(2,'two');
+CREATE TABLE
+INSERT 0 2
+with aa as (select 1 a, 2 b) insert into z values(1,'insert') on conflict (k) do update set v = (select b||' update' from aa where a = 1 limit 1) returning *;
+ k |    v     
+---+----------
+ 1 | 2 update
+(1 row)
+
+INSERT 0 1
+with aa as (select 1 a, 2 b) insert into z values(1,'insert') on conflict (k) do update set v = ' update' where z.k = (select a from aa) returning *;
+ k |    v    
+---+---------
+ 1 |  update
+(1 row)
+
+INSERT 0 1
+with aa as (select 1 a, 2 b) insert into z values(1,(select b||' insert' from aa)) on conflict (k) do update set v = excluded.v||(select b from aa) returning *, (select count(*) from aa);
+ k |     v     | count 
+---+-----------+-------
+ 1 | 2 insert2 |     1
+(1 row)
+
+INSERT 0 1
+with aa as (delete from z where k = 2 returning *) insert into z values(1,'i') on conflict (k) do update set v = (select v from aa) returning *;
+ k |  v  
+---+-----
+ 1 | two
+(1 row)
+
+INSERT 0 1
+select * from z; insert into z values (2, 'two');
+ k |  v  
+---+-----
+ 1 | two
+(1 row)
+
+INSERT 0 1
+with s as (select 2 k, 'Green' v), u as (insert into z values(2,'Blue') on conflict (k) do update set (k,v) = (select k, v from s where s.k = z.k) returning k, v)
+insert into z values(2,'Red') on conflict (k) do update set (k,v) = (select k, v from u where u.k = z.k) returning k, v;
+ k | v 
+---+---
+(0 rows)
+
+INSERT 0 0
+select * from z order by 1;
+ k |   v   
+---+-------
+ 1 | two
+ 2 | Green
+(2 rows)
+
+with u as (update z set v = 'a' where k = 1 returning k) insert into z values(1,'Red') on conflict (k) do update set v = 'b' returning *;
+ k | v 
+---+---
+ 1 | b
+(1 row)
+
+INSERT 0 1
+with u as (update z set v = 'a' where k = 1 returning k) insert into z values(1,'Red') on conflict (k) do update set v = (select k from u) returning *;
+ k | v 
+---+---
+(0 rows)
+
+INSERT 0 0
+select * from z order by 1;
+ k |   v   
+---+-------
+ 1 | a
+ 2 | Green
+(2 rows)
+
+with ordinality as (select 1 as x) select * from ordinality;
+ x 
+---
+ 1
+(1 row)
+
+with time as (select 1 as x) select * from time;
+ x 
+---
+ 1
+(1 row)
+
+with recursive ordinality as (select 1 as x) select * from ordinality;
+ x 
+---
+ 1
+(1 row)
+
+create table foo (with ordinality);
+ERROR:  syntax error at or near "with"
+LINE 1: create table foo (with ordinality);
+                          ^
+delete from z; insert into z values (1,'one'),(2,'two'); create function tr() returns trigger language plpgsql as $$ begin raise notice '% -> %', old, new; return new; end $$; create trigger tr before update on z for each row execute function tr();
+DELETE 2
+INSERT 0 2
+CREATE FUNCTION
+CREATE TRIGGER
+with s as (select 2 k, 'Green' v), u as (insert into z values(2,'Blue') on conflict (k) do update set (k,v) = (select k, v from s where s.k = z.k) returning k, v)
+insert into z values(2,'Red') on conflict (k) do update set (k,v) = (select k, v from u where u.k = z.k) returning k, v;
+NOTICE:  (2,two) -> (2,Green)
+ k | v 
+---+---
+(0 rows)
+
+INSERT 0 0
+select * from z order by 1;
+ k |   v   
+---+-------
+ 1 | one
+ 2 | Green
+(2 rows)
+
+with u as (update z set v = 'a' returning *) insert into z values(1,'Red') on conflict (k) do update set v = excluded.v where z.v <> (select v from u where k = 1) returning *;
+NOTICE:  (1,one) -> (1,a)
+NOTICE:  (2,Green) -> (2,a)
+ k | v 
+---+---
+(0 rows)
+
+INSERT 0 0
+select * from z order by 1;
+ k | v 
+---+---
+ 1 | a
+ 2 | a
+(2 rows)
+
+insert into z values (1,'x'),(1,'y') on conflict (k) do update set v = excluded.v;
+NOTICE:  (1,a) -> (1,x)
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+with u as (select 1 k) insert into z select 1, 'q' from u on conflict (k) do update set v = (select 'k'||k from u) returning *;
+NOTICE:  (1,a) -> (1,k1)
+ k | v  
+---+----
+ 1 | k1
+(1 row)
+
+INSERT 0 1

@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -183,24 +184,10 @@ func eachReferenceInlineGate(owner parser.Stmt, cte *parser.CommonTableExpr, bod
 	if cte.Materialized != "not materialized" || volatile {
 		return false
 	}
-	if planHasWorkTableScan(body) || planHasOuterRef(body) {
+	if ReadsWorkTable(body) || planHasOuterRef(body) {
 		return false
 	}
 	return countCTEReferences(owner, cte.Name) > 1
-}
-
-// planHasWorkTableScan is contain_outer_selfref over a non-recursive body:
-// any WorkTableScan in it reads an enclosing recursive CTE's worktable.
-// A recursive CTE nested inside the body also has one, so this over-reports,
-// which only keeps the body shared.
-func planHasWorkTableScan(n Node) bool {
-	found := false
-	forEachPlanNodeDeep(n, func(x Node) {
-		if _, ok := x.(*WorkTableScan); ok {
-			found = true
-		}
-	})
-	return found
 }
 
 // planHasVolatileExpr is contain_volatile_functions over a planned body,
@@ -253,47 +240,30 @@ func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.C
 		return func() {}, nil, nil
 	}
 	st := mustPlanState(cat)
-	if with.Recursive {
-		// WITH RECURSIVE: each CTE body must be a UNION ALL.
-		// Second line of defence — the analyzer already rejects
-		// non-UNION-ALL forms.
-		prev := st.ctes
-		cur := make(map[string]*plannedCTE, len(with.CTEs))
-		for k, v := range prev {
-			cur[k] = v
-		}
-		st.ctes = cur
-		restore = func() { st.ctes = prev }
+	items, err := with.Items()
+	if err != nil { // the analyzer has said it already
+		we := err.(*parser.WithError)
+		return nil, nil, &PlanError{Pos: we.Pos, Code: we.Code, Message: we.Message}
+	}
+	prev := st.ctes
+	cur := make(map[string]*plannedCTE, len(with.CTEs))
+	// Outer-scope CTEs stay visible — a nested WITH inherits but
+	// its own names shadow on conflict. Mirrors PG.
+	for k, v := range prev {
+		cur[k] = v
+	}
+	st.ctes = cur
+	restore = func() { st.ctes = prev }
 
-		for _, cte := range with.CTEs {
-			body, err := planRecursiveCTE(cte, cat, ps, scope)
+	for _, item := range items {
+		cte := item.CommonTableExpr
+		if item.Recursive {
+			body, err := planRecursiveCTE(item, cat, ps, scope)
 			if err != nil {
 				restore()
 				return nil, nil, err
 			}
 			schema := body.Output()
-			if len(cte.Columns) > 0 {
-				// PG (parse_cte.c analyzeCTE) allows an alias list shorter than
-				// the inner query's output — trailing columns keep their query
-				// names; only over-aliasing is the 42P10 error.
-				if len(cte.Columns) > len(schema) {
-					restore()
-					return nil, nil, &PlanError{
-						Pos:     cte.Pos(),
-						Code:    "42P10",
-						Message: fmt.Sprintf("CTE %q has %d column aliases but inner query produces %d columns", cte.Name, len(cte.Columns), len(schema)),
-					}
-				}
-				renamed := make(Schema, len(schema))
-				for i, c := range schema {
-					name := c.Name
-					if i < len(cte.Columns) {
-						name = cte.Columns[i]
-					}
-					renamed[i] = SchemaColumn{Name: name, Type: c.Type}
-				}
-				schema = renamed
-			}
 			cols := make([]catalog.Column, len(schema))
 			for i, c := range schema {
 				cols[i] = catalog.Column{Name: c.Name, Type: c.Type}
@@ -307,20 +277,8 @@ func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.C
 				declLevel: queryLevel(st.parent),
 				declPos:   cte.Pos(),
 			}
+			continue
 		}
-		return restore, nil, nil
-	}
-	prev := st.ctes
-	cur := make(map[string]*plannedCTE, len(with.CTEs))
-	// Outer-scope CTEs stay visible — a nested WITH inherits but
-	// its own names shadow on conflict. Mirrors PG.
-	for k, v := range prev {
-		cur[k] = v
-	}
-	st.ctes = cur
-	restore = func() { st.ctes = prev }
-
-	for _, cte := range with.CTEs {
 		// Data-modifying CTE (INSERT/UPDATE/DELETE/MERGE body).
 		if cte.DMLBody != nil {
 			body, dmlErr := planDMLCTEBody(cte.DMLBody, cat, ps, scope)
@@ -329,12 +287,9 @@ func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.C
 				return nil, nil, dmlErr
 			}
 			schema := body.Output()
-			if len(cte.Columns) > 0 && len(cte.Columns) == len(schema) {
-				renamed := make(Schema, len(schema))
-				for i, c := range schema {
-					renamed[i] = SchemaColumn{Name: cte.Columns[i], Type: c.Type}
-				}
-				schema = renamed
+			if schema, dmlErr = renameCTEColumns(cte, schema); dmlErr != nil {
+				restore()
+				return nil, nil, dmlErr
 			}
 			cols := make([]catalog.Column, len(schema))
 			for i, c := range schema {
@@ -378,27 +333,9 @@ func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.C
 			return nil, nil, err
 		}
 		schema := body.Output()
-		if len(cte.Columns) > 0 {
-			// PG (parse_cte.c analyzeCTE) allows an alias list shorter than the
-			// inner query's output — trailing columns keep their query names;
-			// only over-aliasing is the 42P10 error.
-			if len(cte.Columns) > len(schema) {
-				restore()
-				return nil, nil, &PlanError{
-					Pos:     cte.Pos(),
-					Code:    "42P10",
-					Message: fmt.Sprintf("CTE %q has %d column aliases but inner query produces %d columns", cte.Name, len(cte.Columns), len(schema)),
-				}
-			}
-			renamed := make(Schema, len(schema))
-			for i, c := range schema {
-				name := c.Name
-				if i < len(cte.Columns) {
-					name = cte.Columns[i]
-				}
-				renamed[i] = SchemaColumn{Name: name, Type: c.Type}
-			}
-			schema = renamed
+		if schema, err = renameCTEColumns(cte, schema); err != nil {
+			restore()
+			return nil, nil, err
 		}
 		cols := make([]catalog.Column, len(schema))
 		for i, c := range schema {
@@ -447,189 +384,126 @@ func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.C
 	return restore, dmlPlans, nil
 }
 
-// planRecursiveCTE plans a WITH RECURSIVE CTE body as a RecursiveUnion.
-// The CTE must have a UNION ALL body; the left side is the anchor
-// and the right side is the recursive member.
+// planRecursiveCTE plans a query that refers to itself as a RecursiveUnion.
 //
-// scope is the statement's rtableScope (A-01(ii) cut 2): anchor and
-// recursive member allocate from it like any other nested SELECT.
-// EX3-03 cut 1: ps is the enclosing statement's settings — anchor and
-// recursive member both price under it.
-func planRecursiveCTE(cte *parser.CommonTableExpr, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, error) {
+// scope is the statement's rtableScope (A-01(ii) cut 2): both terms allocate from it like
+// any other nested SELECT. EX3-03 cut 1: ps is the enclosing statement's settings.
+func planRecursiveCTE(cte parser.WithItem, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, error) {
 	st := mustPlanState(cat)
-	key := cte.Name
-
-	// PostgreSQL allows WITH RECURSIVE CTEs whose bodies don't actually
-	// recurse (no UNION self-reference). In that case, treat the CTE as a
-	// regular non-recursive CTE — plan it directly and register it.
-	if cte.Query.SetOp == nil || countCTEReferences(cte.Query, cte.Name) == 0 {
-		body, err := planSelectWithSettings(cte.Query, cat, ps, scope)
-		if err != nil {
-			return nil, err
-		}
-		schema := body.Output()
-		if len(cte.Columns) > 0 {
-			// Under-aliasing is allowed (PG parse_cte.c); only over-aliasing
-			// is the 42P10 error. Trailing columns keep their query names.
-			if len(cte.Columns) > len(schema) {
-				return nil, &PlanError{
-					Pos:     cte.Pos(),
-					Code:    "42P10",
-					Message: fmt.Sprintf("CTE %q has %d column aliases but inner query produces %d columns", cte.Name, len(cte.Columns), len(schema)),
-				}
-			}
-			renamed := make(Schema, len(schema))
-			for i, c := range schema {
-				name := c.Name
-				if i < len(cte.Columns) {
-					name = cte.Columns[i]
-				}
-				renamed[i] = SchemaColumn{Name: name, Type: c.Type}
-			}
-			schema = renamed
-		}
-		cols := make([]catalog.Column, len(schema))
-		for i, c := range schema {
-			cols[i] = catalog.Column{Name: c.Name, Type: c.Type}
-		}
-		st.ctes[key] = &plannedCTE{
-			declLevel: queryLevel(st.parent),
-			name:      cte.Name,
-			body:      body,
-			schema:    schema,
-			table:     &catalog.Table{Name: cte.Name, Columns: cols},
-		}
-		return body, nil
-	}
-	// PostgreSQL rejects several constructs in the CTE body of a WITH RECURSIVE.
-	if len(cte.Query.OrderBy) > 0 {
-		return nil, &PlanError{
-			Pos:     cte.Pos(),
-			Code:    "0A000",
-			Message: "ORDER BY in a recursive query is not implemented",
-		}
-	}
-	if cte.Query.Offset != nil {
-		return nil, &PlanError{
-			Pos:     cte.Pos(),
-			Code:    "0A000",
-			Message: "OFFSET in a recursive query is not implemented",
-		}
-	}
-	if len(cte.Query.Locking) > 0 {
-		return nil, &PlanError{
-			Pos:     cte.Pos(),
-			Code:    "0A000",
-			Message: "FOR UPDATE/SHARE in a recursive query is not implemented",
-		}
-	}
-	unionAll := cte.Query.SetOp.All // false = UNION (dedup), true = UNION ALL
-
-	// Save and clear SetOp so planSelect for the anchor does NOT
-	// enter the UNION ALL handler (which would try to plan the
-	// recursive member before the WorkTableScan is registered).
-	savedEntry, hadEntry := st.ctes[key]
-	if hadEntry {
-		delete(st.ctes, key)
-	}
-	savedSetOp := cte.Query.SetOp
-	cte.Query.SetOp = nil
-	// A-01(ii) cut 2: the anchor shares the statement scope.
-	// EX3-03 cut 1: anchor prices under ps.
-	anchor, err := planSelectWithSettings(cte.Query, cat, ps, scope)
-	cte.Query.SetOp = savedSetOp
+	// Its own WITH clause is of both terms.
+	restore, dml, err := preplanWithClause(cte.With, cte.Query, cat, ps, scope)
 	if err != nil {
-		if hadEntry {
-			st.ctes[key] = savedEntry
-		}
 		return nil, err
 	}
-
-	anchorSchema := anchor.Output()
-	// Apply explicit column alias list (the `(col, ...)` after the CTE name).
-	// Without this, the WorkTableScan and the CTE catalog entry use the raw
-	// planner output names (e.g. "?column?1"), causing the recursive member to
-	// fail with "column n does not exist" when the query uses aliases like
-	// `WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL ...)`. Mirror the renaming
-	// that the non-recursive CTE path does at lines 165-178.
-	if len(cte.Columns) > 0 {
-		// Under-aliasing is allowed (PG parse_cte.c); only over-aliasing is the
-		// 42P10 error. Trailing columns keep their query-derived names.
-		if len(cte.Columns) > len(anchorSchema) {
-			if hadEntry {
-				st.ctes[key] = savedEntry
-			}
-			return nil, &PlanError{
-				Pos:     cte.Pos(),
-				Code:    "42P10",
-				Message: fmt.Sprintf("CTE %q has %d column aliases but inner query produces %d columns", cte.Name, len(cte.Columns), len(anchorSchema)),
-			}
-		}
-		renamed := make(Schema, len(anchorSchema))
-		for i, c := range anchorSchema {
-			name := c.Name
-			if i < len(cte.Columns) {
-				name = cte.Columns[i]
-			}
-			renamed[i] = SchemaColumn{Name: name, Type: c.Type}
-		}
-		anchorSchema = renamed
+	defer restore()
+	if len(dml) > 0 {
+		return nil, &PlanError{Pos: cte.Pos(), Code: "0A000", Message: "WITH clause containing a data-modifying statement must be at the top level"}
 	}
-	wts := &WorkTableScan{pos: cte.Pos(), schema: anchorSchema}
-	wtCols := make([]catalog.Column, len(anchorSchema))
-	for i, c := range anchorSchema {
-		wtCols[i] = catalog.Column{Name: c.Name, Type: c.Type}
+	anchor, err := planSelectWithSettings(cte.Left, cat, ps, scope)
+	if err != nil {
+		return nil, err
 	}
-	st.ctes[key] = &plannedCTE{
+	schema, err := renameCTEColumns(cte.CommonTableExpr, anchor.Output())
+	if err != nil {
+		return nil, err
+	}
+	table := &WorkTable{Name: cte.Name}
+	cols := make([]catalog.Column, len(schema))
+	for i, c := range schema {
+		cols[i] = catalog.Column{Name: c.Name, Type: c.Type}
+	}
+	outer, hidden := st.ctes[cte.Name]
+	ctes := st.ctes
+	ctes[cte.Name] = &plannedCTE{
 		declLevel: queryLevel(st.parent),
 		name:      cte.Name,
-		body:      wts,
-		schema:    anchorSchema,
-		table:     &catalog.Table{Name: cte.Name, Columns: wtCols},
+		body:      &WorkTableScan{pos: cte.Pos(), schema: schema, Table: table, rows: recursiveWorktableFactor * max(EstimateRows(anchor), 1)},
+		schema:    schema,
+		table:     &catalog.Table{Name: cte.Name, Columns: cols},
 	}
-
-	// Validate the recursive member for structural constraints before planning.
-	if err := validateRecursiveMember(key, cte.Name, cte.Pos(), cte.Query.SetOp.Right); err != nil {
-		if hadEntry {
-			st.ctes[key] = savedEntry
-		} else {
-			delete(st.ctes, key)
+	defer func() {
+		if delete(ctes, cte.Name); hidden {
+			ctes[cte.Name] = outer
 		}
+	}()
+	if err := checkRecursiveAggregates(cte.Level, cat); err != nil {
 		return nil, err
 	}
-
-	// EX3-03 cut 1: recursive member prices under ps.
-	rec, err := planSelectWithSettings(cte.Query.SetOp.Right, cat, ps, scope)
+	rec, err := planSelectWithSettings(cte.Right, cat, ps, scope)
 	if err != nil {
-		if hadEntry {
-			st.ctes[key] = savedEntry
-		} else {
-			delete(st.ctes, key)
-		}
 		return nil, err
 	}
-
-	castAnchor, castRec, err := setOpUnifyBranches(cat, "UNION", cte.Pos(), anchor, rec)
-	if err == nil {
-		err = checkRecursiveTypes(cat, cte.Name, anchor, rec)
-	}
+	castAnchor, castRec, err := setOpUnifyBranches(cat, "UNION", cte.UnionPos, anchor, rec)
 	if err != nil {
-		if hadEntry {
-			st.ctes[key] = savedEntry
-		} else {
-			delete(st.ctes, key)
-		}
+		return nil, err
+	}
+	if err := checkRecursiveTypes(cat, cte.Name, anchor, rec); err != nil {
 		return nil, err
 	}
 	anchor, rec = castAnchor, wrapSetOpBranchWithCasts(cte.Pos(), castAnchor.Output(), castRec)
+	if !cte.UnionAll { // generate_recursion_path
+		for _, c := range schema {
+			if groupingUnhashableTypes[strings.TrimPrefix(strings.TrimSuffix(groupingTypeName(c.Type), "[]"), "_")] {
+				return nil, &PlanError{Pos: -1, Code: "0A000", Message: "could not implement recursive UNION", Detail: "All column datatypes must be hashable."}
+			}
+		}
+	}
 
 	return &RecursiveUnion{
 		pos:       cte.Pos(),
 		Anchor:    anchor,
 		Recursive: rec,
-		schema:    anchorSchema,
-		UnionAll:  unionAll,
+		schema:    schema,
+		UnionAll:  cte.UnionAll,
+		Table:     table,
 	}, nil
+}
+
+// renameCTEColumns gives the columns of a WITH query the names in its list, which can be
+// shorter (analyzeCTETargetList).
+func renameCTEColumns(cte *parser.CommonTableExpr, schema Schema) (Schema, error) {
+	if len(cte.Columns) == 0 {
+		return schema, nil
+	}
+	if len(cte.Columns) > len(schema) {
+		return nil, &PlanError{
+			Pos:     cte.Pos(),
+			Code:    "42P10",
+			Message: fmt.Sprintf("WITH query %q has %d columns available but %d columns specified", cte.Name, len(schema), len(cte.Columns)),
+		}
+	}
+	renamed := make(Schema, len(schema))
+	for i, c := range schema {
+		name := c.Name
+		if i < len(cte.Columns) {
+			name = cte.Columns[i]
+		}
+		renamed[i] = SchemaColumn{Name: name, Type: c.Type}
+	}
+	return renamed, nil
+}
+
+// checkRecursiveAggregates is the last check of parseCheckAggregates, for the query s that
+// has the reference to itself in FROM.
+func checkRecursiveAggregates(s *parser.SelectStmt, cat catalog.Catalog) error {
+	w := &aggWalker{cat: cat}
+	w.call = func(e parser.Expr) error {
+		if _, grouping := e.(*parser.GroupingCall); grouping || len(w.scopes) > 0 {
+			return nil
+		}
+		return &PlanError{Pos: e.Pos(), Code: "42P19", Message: "aggregate functions are not allowed in a recursive query's recursive term"}
+	}
+	for _, t := range s.Targets {
+		if err := w.expr(t.Expr); err != nil {
+			return err
+		}
+	}
+	for _, sb := range s.OrderBy {
+		if err := w.expr(sb.Expr); err != nil {
+			return err
+		}
+	}
+	return w.expr(s.Having)
 }
 
 // checkRecursiveTypes is the check of analyzeCTE: the recursive term must not change the
@@ -674,147 +548,6 @@ func lookupPlannedCTE(cat catalog.Catalog, name string) *plannedCTE {
 		return nil
 	}
 	return ctes[name]
-}
-
-// validateRecursiveMember checks that the recursive member of a WITH RECURSIVE
-// CTE satisfies PostgreSQL's structural constraints (PostgreSQL 14+ checks).
-// Returns a PlanError with SQLSTATE 0A000 if any constraint is violated.
-// cteNameLower is the lowercase CTE name; ctePos is used for error position.
-func validateRecursiveMember(cteNameLower string, cteName string, ctePos int, rec *parser.SelectStmt) error {
-	w := &recRefWalker{name: cteNameLower, origName: cteName, pos: ctePos}
-	w.walkSelect(rec, false, false, false)
-	if w.err != nil {
-		return w.err
-	}
-	return validateNoAggregatesInRecursiveMember(rec, ctePos)
-}
-
-// validateNoAggregatesInRecursiveMember walks the SELECT targets and SetOp chain
-// of the recursive member for aggregate function calls. PostgreSQL rejects these
-// with "aggregate functions are not allowed in a recursive query's recursive term".
-func validateNoAggregatesInRecursiveMember(sel *parser.SelectStmt, ctePos int) error {
-	if sel == nil {
-		return nil
-	}
-	for _, tgt := range sel.Targets {
-		if _, ok := tgt.Expr.(*parser.FuncCall); ok {
-			fc := tgt.Expr.(*parser.FuncCall)
-			if isAggregateFunc(fc) {
-				return &PlanError{Pos: ctePos, Code: "0A000",
-					Message: "aggregate functions are not allowed in a recursive query's recursive term"}
-			}
-		}
-	}
-	if sel.SetOp != nil {
-		return validateNoAggregatesInRecursiveMember(sel.SetOp.Right, ctePos)
-	}
-	// A grouping node holds its parenthesised operand below itself. M0125-0020.
-	if sel.SetOpOperand != nil {
-		return validateNoAggregatesInRecursiveMember(sel.SetOpOperand, ctePos)
-	}
-	return nil
-}
-
-// recRefWalker walks a recursive member's AST counting references to the
-// recursive CTE name and detecting structural constraint violations.
-type recRefWalker struct {
-	name     string // lowercase CTE name
-	origName string // original (display) name
-	pos      int    // position for error reporting
-	refs     int    // total references found so far
-	err      error  // first error found
-}
-
-func (w *recRefWalker) setErr(err error) {
-	if w.err == nil {
-		w.err = err
-	}
-}
-
-func (w *recRefWalker) walkSelect(sel *parser.SelectStmt, inSub, inExceptRight, inOuter bool) {
-	if sel == nil || w.err != nil {
-		return
-	}
-	if sel.SetOp != nil {
-		if sel.SetOp.Type == parser.SetOpExcept {
-			sub := &recRefWalker{name: w.name, origName: w.origName, pos: w.pos}
-			sub.walkSelect(sel.SetOp.Right, inSub, true, false)
-			if sub.refs > 0 {
-				w.setErr(&PlanError{Pos: w.pos, Code: "0A000",
-					Message: fmt.Sprintf("recursive reference to query %q must not appear within EXCEPT", w.origName)})
-				return
-			}
-		} else {
-			w.walkSelect(sel.SetOp.Right, inSub, inExceptRight, inOuter)
-		}
-	}
-	// A grouping node's parenthesised operand is its left branch, and inherits
-	// the same EXCEPT / subquery context as the node itself. M0125-0020.
-	if sel.SetOpOperand != nil {
-		w.walkSelect(sel.SetOpOperand, inSub, inExceptRight, inOuter)
-	}
-	if len(sel.FromExprs) > 0 {
-		for _, fexpr := range sel.FromExprs {
-			w.walkFromExpr(fexpr, inSub, inExceptRight)
-			if w.err != nil {
-				return
-			}
-		}
-	} else {
-		for _, rv := range sel.From {
-			w.walkRangeVar(rv, inSub, inExceptRight, inOuter)
-			if w.err != nil {
-				return
-			}
-		}
-	}
-}
-
-func (w *recRefWalker) walkRangeVar(rv parser.RangeVar, inSub, inExceptRight, inOuter bool) {
-	if w.err != nil {
-		return
-	}
-	if rv.Subquery != nil {
-		sub := &recRefWalker{name: w.name, origName: w.origName, pos: w.pos}
-		sub.walkSelect(rv.Subquery, true, inExceptRight, false)
-		if sub.refs > 0 {
-			w.setErr(&PlanError{Pos: w.pos, Code: "0A000",
-				Message: fmt.Sprintf("recursive reference to query %q must not appear within a subquery", w.origName)})
-		}
-		w.refs += sub.refs
-		return
-	}
-	if rv.Name != w.name {
-		return
-	}
-	w.refs++
-	if inExceptRight {
-		w.setErr(&PlanError{Pos: w.pos, Code: "0A000",
-			Message: fmt.Sprintf("recursive reference to query %q must not appear within EXCEPT", w.origName)})
-	} else if inSub {
-		w.setErr(&PlanError{Pos: w.pos, Code: "0A000",
-			Message: fmt.Sprintf("recursive reference to query %q must not appear within a subquery", w.origName)})
-	} else if inOuter {
-		w.setErr(&PlanError{Pos: w.pos, Code: "0A000",
-			Message: fmt.Sprintf("recursive reference to query %q must not appear within an outer join", w.origName)})
-	} else if w.refs > 1 {
-		w.setErr(&PlanError{Pos: w.pos, Code: "0A000",
-			Message: fmt.Sprintf("recursive reference to query %q must not appear more than once", w.origName)})
-	}
-}
-
-func (w *recRefWalker) walkFromExpr(fexpr parser.FromExpr, inSub, inExceptRight bool) {
-	if w.err != nil {
-		return
-	}
-	w.walkRangeVar(fexpr.Base, inSub, inExceptRight, false)
-	for _, j := range fexpr.Joins {
-		if w.err != nil {
-			return
-		}
-		isOuter := j.Type == parser.JoinLeft || j.Type == parser.JoinRight || j.Type == parser.JoinFull
-		w.walkRangeVar(j.Right, inSub, inExceptRight, isOuter)
-	}
 }
 
 // dmlCTEPlan holds a single data-modifying CTE plan and its output schema.

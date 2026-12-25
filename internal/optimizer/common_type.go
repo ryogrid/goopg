@@ -425,7 +425,8 @@ func coerceLiteralOperand(e, other Expr) Expr {
 		name = "inet"
 	case "inet", "uuid", "macaddr", "macaddr8", "interval", "bytea", "bool", "money", "jsonb", "pg_lsn",
 		"int2", "int4", "int8", "numeric", "float4", "float8", "oid",
-		"int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange":
+		"int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange",
+		"int4multirange", "int8multirange", "nummultirange", "datemultirange", "tsmultirange", "tstzmultirange":
 	default:
 		return e
 	}

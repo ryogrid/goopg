@@ -280,7 +280,7 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 }
 
 func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObject {
-	return &dropObject{class: depClassProc, oid: r.OID, desc: "function " + d.visibleRoutine(r),
+	return &dropObject{class: depClassProc, oid: r.OID, desc: "function " + d.visibleRoutine(r), auto: isRangeConstructor(r),
 		deps: func() (out []*dropObject) {
 			for _, f := range d.im.ListForeignDataWrappers(d.dbOid) {
 				if f.HandlerOID == r.OID || f.ValidatorOID == r.OID {
@@ -313,6 +313,11 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 				}
 			}
 			out = append(out, d.baseTypesUsing(o, r.OID)...)
+			for _, t := range d.im.ListRangeTypes() {
+				if t.SubtypeDiffOID == r.OID {
+					out = append(out, d.dropTypeObject(o, rangeUserType(t)))
+				}
+			}
 			for _, c := range d.im.ListCasts(d.dbOid) {
 				if c.FuncOID == r.OID {
 					out = append(out, d.dropCastObject(c))

@@ -177,9 +177,16 @@ type Context struct {
 	subqCacheScoped *kvcache.Cache
 	subqCacheScope  int // OuterRows len for subqCacheScoped's entries
 
+	// begunScans are the foreign scans that BeginForeignScans has begun.
+	begunScans map[*optimizer.ForeignScan]ForeignScanState
+
 	// inListConsts holds each literal value-list IN's evaluated items for
 	// the statement (inListItems, expr.go).
 	inListConsts map[*optimizer.InExpr]*inListConst
+	// lastInText is the list that was probed last, with its items: a scan has
+	// most often only one.
+	lastInText      *optimizer.InExpr
+	lastInTextItems *inListText
 
 	// inImageTypes holds the results of inOperandImageType.
 	inImageTypes map[*optimizer.InExpr]inImage
@@ -566,10 +573,11 @@ type Context struct {
 	// operators that call TxnMgr.Begin (e.g. execBegin) can supply it.
 	ProcNum int32
 
-	// WorkTableRows is set by RecursiveUnionOp during fixpoint
-	// iteration and read by WorkTableScanOp to produce rows from
-	// the current working table. M0016-0004 (recursive CTE).
-	WorkTableRows []Row
+	// workTables are those of the recursive queries whose recursive term is running.
+	workTables map[*optimizer.WorkTable]*workTable
+	// recursiveCTEs are the recursive WITH queries that the statement has started, by
+	// DeclKey. CloseSubPlans closes them.
+	recursiveCTEs map[string]*recursiveCTE
 
 	// WorkMem is the per-operator memory budget in bytes for
 	// spill-to-disk. Zero means unlimited (no spill). Defaults to
@@ -704,6 +712,8 @@ type Context struct {
 	// mode; inside an explicit BEGIN block and in a routine that a query calls
 	// it is nil, so the runtime raises SQLSTATE 2D000 (invalid transaction termination). M0118-0008.
 	PLpgSQLCommitChain func(ctx *Context, rollback bool) error
+
+	queryLoops []*queryLoop // the FOR loops of PL/pgSQL that ctx is in
 
 	// CommitBetweenRelations commits and begins the next transaction, for a
 	// VACUUM or ANALYZE outside a transaction block, which handles each

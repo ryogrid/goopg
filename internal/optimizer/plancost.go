@@ -272,6 +272,10 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 	case *MaterializedCTEScan:
 		out.TotalCost = 2 * perRow
 		return out
+	case *RecursiveUnion: // cost_recursive_union
+		anchor, term := legacyDisplayCostOf(x.Anchor), legacyDisplayCostOf(x.Recursive)
+		out.StartupCost = anchor.StartupCost
+		out.TotalCost = anchor.TotalCost + recursiveWorktableFactor*term.TotalCost + perRow
 	case *IncrementalSort:
 		// M0146-0005bx: cost_incremental_sort over the child's costs, with
 		// the presorted prefix's group count — the node the window path

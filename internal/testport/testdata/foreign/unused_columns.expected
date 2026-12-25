@@ -378,3 +378,51 @@ NOTICE:  note 2
  2 |     1
 (2 rows)
 
+-- The outputs of a grouping by partitions are not columns of the scans below it.
+SET enable_partitionwise_aggregate = on;
+SET
+SELECT * FROM remote('SELECT sum(x.s) FROM (SELECT a, sum(b) AS s FROM pt WHERE odd(a) GROUP BY a) x');
+                 remote                 
+----------------------------------------
+ Remote SQL: SELECT a, b FROM public.b1
+ Remote SQL: SELECT a, b FROM public.b2
+ (15000)
+(3 rows)
+
+SELECT * FROM remote('SELECT sum(x.s) FROM (SELECT a, sum(b) AS s FROM pt WHERE odd(a) GROUP BY a LIMIT 1000) x');
+                 remote                 
+----------------------------------------
+ Remote SQL: SELECT a, b FROM public.b1
+ Remote SQL: SELECT a, b FROM public.b2
+ (15000)
+(3 rows)
+
+SELECT * FROM remote('SELECT sum(x.s) FROM (SELECT a, sum(b) AS s FROM pt WHERE odd(a) GROUP BY a UNION ALL SELECT a, b FROM f1) x');
+                 remote                 
+----------------------------------------
+ Remote SQL: SELECT a, b FROM public.b1
+ Remote SQL: SELECT a, b FROM public.b2
+ Remote SQL: SELECT a, b FROM public.b1
+ (24900)
+(4 rows)
+
+SELECT * FROM remote('SELECT x.s, loc.b FROM loc LEFT JOIN (SELECT a, b % 7 AS m, max(c) AS s FROM pt WHERE odd(a) GROUP BY a, b % 7) x ON x.a = loc.a ORDER BY 2');
+                  remote                   
+-------------------------------------------
+ Remote SQL: SELECT a, b, c FROM public.b1
+ Remote SQL: SELECT a, b, c FROM public.b2
+ (x3,4)
+ (x9,9)
+ (,9)
+(5 rows)
+
+SELECT * FROM remote('SELECT sum(x.s) FROM (SELECT DISTINCT ON (a) a, sum(b) AS s FROM pt WHERE odd(a) GROUP BY a) x');
+                 remote                 
+----------------------------------------
+ Remote SQL: SELECT a, b FROM public.b1
+ Remote SQL: SELECT a, b FROM public.b2
+ (15000)
+(3 rows)
+
+RESET enable_partitionwise_aggregate;
+RESET
