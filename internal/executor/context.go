@@ -184,6 +184,9 @@ type Context struct {
 	// inImageTypes holds the results of inOperandImageType.
 	inImageTypes map[*optimizer.InExpr]inImage
 
+	// concatOps holds the results of concatOpOf.
+	concatOps map[*optimizer.BinaryOp]*concatOp
+
 	// inListPlanMeta holds each subquery IN's per-item comparison metadata
 	// (inListItemsEval): uniform across the items, so it is built once and
 	// resliced per row instead of allocated at the subquery's result size
