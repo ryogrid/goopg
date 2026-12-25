@@ -1,0 +1,379 @@
+\set SHOW_CONTEXT always
+create table ec (a int primary key check (a < 100), b text);
+CREATE TABLE
+create function ec1(x int) returns int language plpgsql as $$
+declare
+  v int := x / 0;
+begin
+  return v;
+end $$;
+CREATE FUNCTION
+select ec1(1);
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL function ec1(integer) line 3 during statement block local variable initialization
+create function ec2(x int) returns int language plpgsql as $$
+declare v int;
+begin
+  raise notice 'in ec2';
+  if x = 1 then
+    v := 1 / (x - 1);
+  elsif x = 2 then
+    insert into ec values (200, 'a');
+  elsif x = 3 then
+    select a / 0 into v from (values (1)) t(a);
+  elsif x = 4 then
+    execute 'select 1/0';
+  elsif x = 5 then
+    perform 1/0;
+  elsif x = 6 then
+    for v in select 1/0 loop null; end loop;
+  elsif x = 7 then
+    raise exception 'e7';
+  elsif x = 8 then
+    v := (select 1/0);
+  elsif x = 9 then
+    v := nosuch;
+  elsif x = 10 then
+    select nosuch from ec;
+  elsif x = 11 then
+    execute 'select nosuch from ec';
+  elsif x = 12 then
+    v := 'abc';
+  elsif x = 13 then
+    for i in 1 .. 1/0 loop null; end loop;
+  elsif x = 14 then
+    return 'abc';
+  elsif x = 15 then
+    insert into ec values (1, 'a'), (1, 'b');
+  elsif x = 16 then
+    v := ec2(7);
+  elsif x = 17 then
+    perform ec2(7) from (values (1)) t;
+  elsif x = 18 then
+    begin v := 1/0; exception when division_by_zero then raise; end;
+  elsif x = 19 then
+    begin v := 1/0; exception when division_by_zero then raise exception 'again'; end;
+  elsif x = 20 then
+    v := 1 + 'x'::text;
+  elsif x = 21 then
+    execute 'syntax';
+  elsif x = 22 then
+    while 1/0 loop null; end loop;
+  elsif x = 23 then
+    declare w int := 1/0; begin null; end;
+  elsif x = 24 then
+    execute 'select ' || (1/0);
+  elsif x = 25 then
+    select 1, 2 into strict v from generate_series(1, 2);
+  elsif x = 26 then
+    v := 1/x + (select 1/0);
+  elsif x = 27 then
+    if (select 1/0) then null; end if;
+  end if;
+end $$;
+CREATE FUNCTION
+select ec2(1); select ec2(2); select ec2(3); select ec2(4); select ec2(5); select ec2(6); select ec2(7); select ec2(8); select ec2(9); select ec2(10);
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL function ec2(integer) line 6 at assignment
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  new row for relation "ec" violates check constraint "ec_a_check"
+DETAIL:  Failing row contains (200, a).
+CONTEXT:  SQL statement "insert into ec values (200, 'a')"
+PL/pgSQL function ec2(integer) line 8 at SQL statement
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  division by zero
+CONTEXT:  SQL statement "select a / 0        from (values (1)) t(a)"
+PL/pgSQL function ec2(integer) line 10 at SQL statement
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  division by zero
+CONTEXT:  SQL statement "select 1/0"
+PL/pgSQL function ec2(integer) line 12 at EXECUTE
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  division by zero
+CONTEXT:  SQL statement "SELECT 1/0"
+PL/pgSQL function ec2(integer) line 14 at PERFORM
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  division by zero
+CONTEXT:  SQL statement "select 1/0"
+PL/pgSQL function ec2(integer) line 16 at FOR over SELECT rows
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  e7
+CONTEXT:  PL/pgSQL function ec2(integer) line 18 at RAISE
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL assignment "v := (select 1/0)"
+PL/pgSQL function ec2(integer) line 20 at assignment
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  column "nosuch" does not exist
+LINE 1: v := nosuch
+             ^
+QUERY:  v := nosuch
+CONTEXT:  PL/pgSQL function ec2(integer) line 22 at assignment
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  column "nosuch" does not exist
+LINE 1: select nosuch from ec
+               ^
+QUERY:  select nosuch from ec
+CONTEXT:  PL/pgSQL function ec2(integer) line 24 at SQL statement
+select ec2(11); select ec2(12); select ec2(13); select ec2(14); select ec2(15); select ec2(16); select ec2(17); select ec2(18); select ec2(19); select ec2(20);
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  column "nosuch" does not exist
+LINE 1: select nosuch from ec
+               ^
+QUERY:  select nosuch from ec
+CONTEXT:  PL/pgSQL function ec2(integer) line 26 at EXECUTE
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  invalid input syntax for type integer: "abc"
+LINE 1: v := 'abc'
+             ^
+QUERY:  v := 'abc'
+CONTEXT:  PL/pgSQL function ec2(integer) line 28 at assignment
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL expression "1/0"
+PL/pgSQL function ec2(integer) line 30 at FOR with integer loop variable
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  invalid input syntax for type integer: "abc"
+CONTEXT:  PL/pgSQL function ec2(integer) while casting return value to function's return type
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  duplicate key value violates unique constraint "ec_pkey"
+DETAIL:  Key (a)=(1) already exists.
+CONTEXT:  SQL statement "insert into ec values (1, 'a'), (1, 'b')"
+PL/pgSQL function ec2(integer) line 34 at SQL statement
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+PL/pgSQL function ec2(integer) line 36 at assignment
+ERROR:  e7
+CONTEXT:  PL/pgSQL function ec2(integer) line 18 at RAISE
+PL/pgSQL function ec2(integer) line 36 at assignment
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+SQL statement "SELECT ec2(7) from (values (1)) t"
+PL/pgSQL function ec2(integer) line 38 at PERFORM
+ERROR:  e7
+CONTEXT:  PL/pgSQL function ec2(integer) line 18 at RAISE
+SQL statement "SELECT ec2(7) from (values (1)) t"
+PL/pgSQL function ec2(integer) line 38 at PERFORM
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL assignment "v := 1/0"
+PL/pgSQL function ec2(integer) line 40 at assignment
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  again
+CONTEXT:  PL/pgSQL function ec2(integer) line 42 at RAISE
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  operator does not exist: integer + text
+LINE 1: v := 1 + 'x'::text
+               ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  v := 1 + 'x'::text
+CONTEXT:  PL/pgSQL function ec2(integer) line 44 at assignment
+select ec2(21); select ec2(22); select ec2(23); select ec2(24); select ec2(25); select ec2(26); select ec2(27); select ec2(99);
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  syntax error at or near "syntax"
+LINE 1: syntax
+        ^
+QUERY:  syntax
+CONTEXT:  PL/pgSQL function ec2(integer) line 46 at EXECUTE
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL expression "1/0"
+PL/pgSQL function ec2(integer) line 48 at WHILE
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL expression "1/0"
+PL/pgSQL function ec2(integer) line 50 during statement block local variable initialization
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL expression "'select ' || (1/0)"
+PL/pgSQL function ec2(integer) line 52 at EXECUTE
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  query returned more than one row
+HINT:  Make sure the query returns a single row, or use LIMIT 1.
+CONTEXT:  PL/pgSQL function ec2(integer) line 54 at SQL statement
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL assignment "v := 1/x + (select 1/0)"
+PL/pgSQL function ec2(integer) line 56 at assignment
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL expression "(select 1/0)"
+PL/pgSQL function ec2(integer) line 58 at IF
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+ERROR:  control reached end of function without RETURN
+CONTEXT:  PL/pgSQL function ec2(integer)
+create function ec3(x int) returns int language sql as 'select ec2(x); select 1/(x - x)';
+CREATE FUNCTION
+select ec3(7); select ec3(2);
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+SQL function "ec3" statement 1
+ERROR:  e7
+CONTEXT:  PL/pgSQL function ec2(integer) line 18 at RAISE
+SQL function "ec3" statement 1
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+SQL function "ec3" statement 1
+ERROR:  new row for relation "ec" violates check constraint "ec_a_check"
+DETAIL:  Failing row contains (200, a).
+CONTEXT:  SQL statement "insert into ec values (200, 'a')"
+PL/pgSQL function ec2(integer) line 8 at SQL statement
+SQL function "ec3" statement 1
+create function ec4(x int) returns int language sql volatile as 'select x; select ec2(x)'; select ec4(7); select * from ec4(1);
+CREATE FUNCTION
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+SQL function "ec4" statement 2
+ERROR:  e7
+CONTEXT:  PL/pgSQL function ec2(integer) line 18 at RAISE
+SQL function "ec4" statement 2
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+SQL function "ec4" statement 2
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL function ec2(integer) line 6 at assignment
+SQL function "ec4" statement 2
+do $$ begin
+  perform ec4(1);
+end $$;
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+SQL function "ec4" statement 2
+SQL statement "SELECT ec4(1)"
+PL/pgSQL function inline_code_block line 2 at PERFORM
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL function ec2(integer) line 6 at assignment
+SQL function "ec4" statement 2
+SQL statement "SELECT ec4(1)"
+PL/pgSQL function inline_code_block line 2 at PERFORM
+do $$begin raise notice 'x'; raise warning 'w'; insert into ec values ('q', 1); end$$;
+NOTICE:  x
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+WARNING:  w
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR:  invalid input syntax for type integer: "q"
+LINE 1: insert into ec values ('q', 1)
+                               ^
+QUERY:  insert into ec values ('q', 1)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$
+declare s text; begin
+get diagnostics s = pg_context; raise notice '[%]', s;
+begin perform ec2(1); exception when others then get stacked diagnostics s = pg_exception_context; raise notice '[%]', s; end;
+end $$;
+NOTICE:  [PL/pgSQL function inline_code_block line 3 at GET DIAGNOSTICS]
+CONTEXT:  PL/pgSQL function inline_code_block line 3 at RAISE
+NOTICE:  in ec2
+CONTEXT:  PL/pgSQL function ec2(integer) line 4 at RAISE
+SQL statement "SELECT ec2(1)"
+PL/pgSQL function inline_code_block line 4 at PERFORM
+NOTICE:  [PL/pgSQL function ec2(integer) line 6 at assignment
+SQL statement "SELECT ec2(1)"
+PL/pgSQL function inline_code_block line 4 at PERFORM]
+CONTEXT:  PL/pgSQL function inline_code_block line 4 at RAISE
+DO
+create function trg() returns trigger language plpgsql as $$ begin raise notice 't %', new.a; new.a := 1 / (new.a - 5); return new; end $$;
+CREATE FUNCTION
+create trigger t before insert on ec for each row execute function trg();
+CREATE TRIGGER
+insert into ec values (5); insert into ec values (6); 
+NOTICE:  t 5
+CONTEXT:  PL/pgSQL function trg() line 1 at RAISE
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL function trg() line 1 at assignment
+NOTICE:  t 6
+CONTEXT:  PL/pgSQL function trg() line 1 at RAISE
+INSERT 0 1
+create function tr2() returns trigger language plpgsql as $$ begin insert into ec values (5); return null; end $$;
+CREATE FUNCTION
+create table ec5 (a int); create trigger t after insert on ec5 for each row execute function tr2(); insert into ec5 values (1);
+CREATE TABLE
+CREATE TRIGGER
+NOTICE:  t 5
+CONTEXT:  PL/pgSQL function trg() line 1 at RAISE
+SQL statement "insert into ec values (5)"
+PL/pgSQL function tr2() line 1 at SQL statement
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL function trg() line 1 at assignment
+SQL statement "insert into ec values (5)"
+PL/pgSQL function tr2() line 1 at SQL statement
+create function noret() returns int language plpgsql as $$ begin end $$; select noret();
+CREATE FUNCTION
+ERROR:  control reached end of function without RETURN
+CONTEXT:  PL/pgSQL function noret()
+create function "Q u"("A b" numeric(5,2), text[]) returns int language plpgsql as $$ begin raise notice 'q'; return 1/0; end $$; select "Q u"(1, null);
+CREATE FUNCTION
+NOTICE:  q
+CONTEXT:  PL/pgSQL function "Q u"(numeric,text[]) line 1 at RAISE
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL expression "1/0"
+PL/pgSQL function "Q u"(numeric,text[]) line 1 at RETURN
+create function argd(x int[]) returns int language plpgsql as $$ begin return x[1]; end $$; 
+CREATE FUNCTION
+create domain posd as int check (value > 0); create function argd2(x posd) returns posd language plpgsql as $$ begin return x - 1; end $$; select argd2(1);
+CREATE DOMAIN
+CREATE FUNCTION
+ERROR:  value for domain posd violates check constraint "posd_check"
+CONTEXT:  PL/pgSQL function argd2(posd) while casting return value to function's return type
+create procedure pr1(x int) language plpgsql as $$ begin raise notice 'p'; perform 1/x; end $$; call pr1(0);
+CREATE PROCEDURE
+NOTICE:  p
+CONTEXT:  PL/pgSQL function pr1(integer) line 1 at RAISE
+ERROR:  division by zero
+CONTEXT:  SQL statement "SELECT 1/x"
+PL/pgSQL function pr1(integer) line 1 at PERFORM
+create function setf() returns setof int language plpgsql as $$ begin return next 1; return next 1/0; end $$; select * from setf(); select setf();
+CREATE FUNCTION
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL expression "1/0"
+PL/pgSQL function setf() line 1 at RETURN NEXT
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL expression "1/0"
+PL/pgSQL function setf() line 1 at RETURN NEXT
+create function rq() returns setof int language plpgsql as $$ begin return query select 1/0; end $$; select * from rq();
+CREATE FUNCTION
+ERROR:  division by zero
+CONTEXT:  SQL statement "select 1/0"
+PL/pgSQL function rq() line 1 at RETURN QUERY
+create function rqe() returns setof int language plpgsql as $$ begin return query execute 'select 1/$1' using 0; end $$; select * from rqe();
+CREATE FUNCTION
+ERROR:  division by zero
+CONTEXT:  SQL statement "select 1/$1"
+PL/pgSQL function rqe() line 1 at RETURN QUERY
+create function sqs(x int) returns setof int language sql as 'select 1/x'; select * from sqs(0); select sqs(0);
+CREATE FUNCTION
+ERROR:  division by zero
+CONTEXT:  SQL function "sqs" statement 1
+ERROR:  division by zero
+CONTEXT:  SQL function "sqs" statement 1

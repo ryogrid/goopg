@@ -46,7 +46,7 @@ func TestInitTextSearchConfig(t *testing.T) {
 	// upstream replace_guc_value does the same (initdb.c: "now append the
 	// original comment if any"). Before S1 there was no template line to
 	// match and the assignment was appended bare.
-	want := "default_text_search_config = 'pg_catalog.german' # accepted; goopg has no"
+	want := "default_text_search_config = 'pg_catalog.german'"
 	if got != want {
 		t.Errorf("default_text_search_config line = %q, want %q", got, want)
 	}
@@ -72,7 +72,7 @@ func TestInitSuccessfulCreationOptions(t *testing.T) {
 	// "german" is a bare identifier, so it is written unquoted. The
 	// trailing comment comes from the shipped template entry (see
 	// TestInitTextSearchConfig).
-	want := "default_text_search_config = german # accepted; goopg has no"
+	want := "default_text_search_config = german"
 	if got != want {
 		t.Errorf("default_text_search_config line = %q, want %q", got, want)
 	}
@@ -137,15 +137,21 @@ func TestInitExtraGUCAppendsUnknown(t *testing.T) {
 	}
 }
 
-// TestInitNoSeedingLeavesTemplateUntouched confirms that without either
-// option the postgresql.conf bytes equal the embedded sample verbatim.
-func TestInitNoSeedingLeavesTemplateUntouched(t *testing.T) {
+// TestInitTextSearchConfigOfLocale: without -T the configuration follows from lc_ctype
+// (find_matching_ts_config in initdb.c); C stands for english.
+func TestInitTextSearchConfigOfLocale(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	if err := Init(Options{DataDir: dir, NoSync: true}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if got := confLine(t, dir, "default_text_search_config"); got != "" {
-		t.Errorf("default_text_search_config seeded without -T: %q", got)
+	if got := confLine(t, dir, "default_text_search_config"); !strings.HasPrefix(got, "default_text_search_config = 'pg_catalog.english'") {
+		t.Errorf("default_text_search_config of the C locale: %q", got)
+	}
+	for ctype, want := range map[string]string{"POSIX": "english", "C.UTF-8": "english", "en_US.UTF-8": "english", "de_DE@euro": "german",
+		"pt-BR": "portuguese", "French_France.1252": "french", "ja_JP.UTF-8": "simple", "": "simple", "nn_NO": "simple"} {
+		if got := textSearchConfigOf(ctype); got != want {
+			t.Errorf("%s: %s, want %s", ctype, got, want)
+		}
 	}
 }
 

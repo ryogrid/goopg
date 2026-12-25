@@ -166,10 +166,7 @@ func checkStatementCasts(ctx *Context, stmts []parser.Stmt, body string) error {
 			continue // not analyzed before it runs
 		}
 		if err := castTypesIn(ctx, reflect.ValueOf(st)); err != nil {
-			if e, ok := err.(*ExecError); ok {
-				e.InternalQuery, e.InternalPos, e.Pos = body, e.Pos, 0
-			}
-			return err
+			return errorInBody(ctx, body, err)
 		}
 	}
 	return nil
@@ -203,39 +200,10 @@ func isRowTypeOf(table, typ parser.ObjectName) bool {
 func checkDeclaredTypes(ctx *Context, b *plpgsql.Block, body string) error {
 	for _, d := range b.Declared {
 		if err := typenameType(ctx, d.Type, d.TypePos()); err != nil {
-			if e, ok := err.(*ExecError); ok {
-				e.InternalQuery, e.InternalPos, e.Pos = body, e.Pos, 0
-			}
-			return err
+			return errorInBody(ctx, body, err)
 		}
 	}
 	return nil
-}
-
-// checkPLpgSQLBody is the part of plpgsql_validator that goopg has. A body that goopg's
-// parser does not read fails when it is called.
-func (o *ddlOp) checkPLpgSQLBody(body string) error {
-	if !o.checksFunctionBodies() {
-		return nil
-	}
-	b, err := parsePLpgSQLBody(body)
-	if err != nil {
-		return nil
-	}
-	return checkDeclaredTypes(o.ctx, b, body)
-}
-
-// checksFunctionBodies is the setting check_function_bodies.
-func (o *ddlOp) checksFunctionBodies() bool {
-	if o.ctx.GetSetting == nil {
-		return true
-	}
-	v, _ := o.ctx.GetSetting("check_function_bodies")
-	switch strings.ToLower(v) {
-	case "off", "false", "0", "no":
-		return false
-	}
-	return true
 }
 
 // pgTypeofOID is pgTypeofOIDForName, which does not know a name with a schema.

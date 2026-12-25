@@ -581,7 +581,6 @@ var fdwUpstreamReasons = map[string]string{
 	"order":      "the same rows in another order, for which the query does not ask",
 	"textsearch": "goopg has no text search functions, so to_tsvector is an error or cannot be sent",
 	"wholerow":   "goopg fetches a whole row as its columns, so the error names the column",
-	"opclass":    "goopg does not take the sort operator of the user",
 
 	// Lines of plans that say the same in another way.
 	"output":  "goopg's nodes pass on the rows of their inputs, so Output lists those columns and not PostgreSQL's target list, with its order, expressions, whole rows and row marks",

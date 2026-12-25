@@ -107,8 +107,8 @@ func pgAttributeColumnsPG18() []catalog.Column {
 		{Name: "attcollation", Type: catalog.Type{Name: "oid"}},
 		{Name: "attstattarget", Type: catalog.Type{Name: "int2"}},
 		{Name: "attacl", Type: catalog.Type{Name: "aclitem[]"}},
-		{Name: "attoptions", Type: catalog.Type{Name: "text"}},
-		{Name: "attfdwoptions", Type: catalog.Type{Name: "text"}},
+		{Name: "attoptions", Type: catalog.Type{Name: "text[]"}},
+		{Name: "attfdwoptions", Type: catalog.Type{Name: "text[]"}},
 		// attmissingval is `anyarray` (OID 2277), NOT text: PG stores the
 		// fast-default value as a one-element ArrayType built by
 		// StoreAttrMissingVal (postgres/src/backend/catalog/heap.c:2030) and
@@ -1118,7 +1118,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// DU-002 slice 185.
 	attOptionsDatum := NullDatum
 	if len(col.Options) > 0 {
-		attOptionsDatum = NewStringDatum("{" + strings.Join(col.Options, ",") + "}")
+		attOptionsDatum = NewBytesDatum(pgTextArrayBytes(col.Options))
 	}
 	// Per-column foreign-table options (`CREATE FOREIGN TABLE (col type
 	// OPTIONS (name 'value', …))`) are stored in pg_attribute.attfdwoptions
@@ -1126,7 +1126,10 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// getTableAttrs expands it via pg_options_to_table(attfdwoptions) and
 	// dumpTableSchema emits `ALTER FOREIGN TABLE ONLY ... ALTER COLUMN ...
 	// OPTIONS (...)` whenever it is non-empty. DU-002 slice 418.
-	attFDWOptionsDatum := optionsDatum(col.FDWOptions)
+	attFDWOptionsDatum := NullDatum
+	if len(col.FDWOptions) > 0 {
+		attFDWOptionsDatum = NewBytesDatum(pgTextArrayBytes(col.FDWOptions))
+	}
 	// A per-column explicit collation (`COLLATE <name>`) shadows the type's
 	// typcollation in pg_attribute.attcollation. pg_dump's getTableAttrs query
 	// reports attcollation only when `a.attcollation <> t.typcollation`, and

@@ -138,6 +138,18 @@ func ResolveExprOver(e parser.Expr, cat catalog.Catalog, construct string, table
 	return r, err
 }
 
+// CheckExprOver analyzes the expression as a statement would be: it finds the errors
+// about types that ResolveExprOver leaves to the analyzer.
+func CheckExprOver(e parser.Expr, cat catalog.Catalog, tables []*catalog.Table, aliases []string) error {
+	rels := make([]analyzer.OuterRelation, len(tables))
+	for i, t := range tables {
+		if rels[i] = (analyzer.OuterRelation{Table: t, Alias: aliases[i]}); aliases[i] == "" {
+			rels[i].Alias = t.Name
+		}
+	}
+	return toPlanError(analyzer.NewOuterScope(cat, rels, nil).CheckExpr(e))
+}
+
 // planPanicAsError makes a panic of the planner an error of the statement, as
 // elog(ERROR) is for PostgreSQL's planner, and logs where it came from.
 // Planning changes no data, so the session can go on.
@@ -161,14 +173,13 @@ func planPanicAsError(err *error) {
 // param-slot space for the whole statement (nested planSelect calls
 // must not each run it, or slot IDs would collide across levels).
 func Plan(stmt parser.Stmt, cat catalog.Catalog) (Node, error) {
-	return PlanWithSettings(stmt, cat, NestedPlannerSettings(cat))
+	return PlanWithSettings(stmt, cat, NestedPlannerSettings(cat, DefaultPlannerSettings()))
 }
 
-// NestedPlannerSettings are the settings for a statement without a session's
-// planner settings, such as one in a function: the defaults, but literals are
-// read as the session of cat does.
-func NestedPlannerSettings(cat catalog.Catalog) PlannerSettings {
-	settings := DefaultPlannerSettings()
+// NestedPlannerSettings are the settings for a statement that the client did not
+// send, such as one in a function: its session's. It is never parallel.
+func NestedPlannerSettings(cat catalog.Catalog, settings PlannerSettings) PlannerSettings {
+	settings.ParallelStatementOK = false
 	settings.readLiteralSettings(cat)
 	return settings
 }
@@ -6975,6 +6986,11 @@ func TypedVirtualCell(pos int, value, colType string) Expr {
 			return &NullConst{pos: pos}
 		}
 		return &CastExpr{pos: pos, Operand: &StringConst{pos: pos, Value: value}, TargetType: "timestamptz", SourceType: "text"}
+	case "pg_lsn", "interval", "inet":
+		if value == "" {
+			return &NullConst{pos: pos}
+		}
+		return &CastExpr{pos: pos, Operand: &StringConst{pos: pos, Value: value}, TargetType: colType, SourceType: "text"}
 	case "pg_node_tree":
 		// Decompiled-expression catalog columns (relpartbound, pg_attrdef.adbin,
 		// pg_constraint.conbin, pg_index.indexprs/indpred, …). PostgreSQL stores
@@ -7855,6 +7871,8 @@ func foldPgTypeof(pos int, arg Expr) *FuncCall {
 	// argument carries the type OID itself (M0149-0001h1a36).
 	if row, ok := arg.(*RowExpr); ok && row.RowTypeOID != 0 {
 		args[0] = &IntegerConst{pos: pos, Value: int64(row.RowTypeOID)}
+	} else if typ.RowTypeOID != 0 && !typ.IsArray {
+		args[0] = &IntegerConst{pos: pos, Value: int64(typ.RowTypeOID)}
 	}
 	// A column declared over a domain is of the domain type, not its base
 	// (the Var's vartype is the attribute's atttypid). M0149-0001h1a41.
@@ -8609,19 +8627,19 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 		return planPgGetCatalogForeignKeys(rv, sourceIdx)
 	}
 	if strings.EqualFold(tf.Name, "pg_get_sequence_data") {
-		return planPgGetSequenceData(rv, cat, sourceIdx, lateralCtx)
+		return planPgGetSequenceData(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "pg_wal_summary_contents") {
-		return planPgWalSummaryContents(rv, cat, sourceIdx, lateralCtx)
+		return planPgWalSummaryContents(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "pg_sequence_parameters") {
-		return planPgSequenceParameters(rv, cat, sourceIdx, lateralCtx)
+		return planPgSequenceParameters(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "ts_token_type") {
-		return planTSTokenType(rv, cat, sourceIdx, lateralCtx)
+		return planTSTokenType(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "verify_heapam") {
-		return planVerifyHeapam(rv, cat, sourceIdx, lateralCtx)
+		return planVerifyHeapam(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "pg_partition_tree") || strings.EqualFold(tf.Name, "pg_partition_ancestors") {
 		// pg_partition_tree / pg_partition_ancestors — multi-row SRF that traverses
@@ -9640,6 +9658,21 @@ func planPgSequenceParameters(rv parser.RangeVar, cat catalog.Catalog, sourceIdx
 	return node, b, nil
 }
 
+// typedText tells a character string from a literal, which can still be of any type.
+func typedText(e Expr) bool {
+	c, literal := e.(*StringConst)
+	return isTextLikeType(exprType(e).Name) && !(literal && c.IsUntyped())
+}
+
+// funcArgContext is the context of the arguments of a function in FROM: without siblings
+// they can still use the outer query.
+func funcArgContext(cat catalog.Catalog, lateralCtx *resolveContext) *resolveContext {
+	if lateralCtx != nil {
+		return lateralCtx
+	}
+	return &resolveContext{cat: cat, parent: planParentOf(cat)}
+}
+
 // planTSTokenType routes a FROM-clause invocation of ts_token_type(oid) into
 // a TSTokenType plan node. pg_dump's dumpTSConfig calls it with a literal
 // `'%u'::pg_catalog.oid` argument (not lateral), but the arg is still
@@ -9654,7 +9687,7 @@ func planTSTokenType(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, l
 	}
 	ctx := lateralCtx
 	if ctx == nil {
-		ctx = &resolveContext{cat: cat}
+		ctx = &resolveContext{cat: cat, parent: planParentOf(cat)}
 	}
 	arg, err := resolveExpr(tf.Args[0], ctx)
 	if err != nil {
@@ -11876,7 +11909,8 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}, nil
+		e := &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}
+		return e, checkExtract(e, agg.cat)
 	case *parser.NullConst:
 		return &NullConst{pos: x.Pos(), Type: unknownType()}, nil
 	case *parser.BooleanConst:
@@ -12116,12 +12150,13 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		rangeBoundCall(fc, agg.cat)
-		if err := resolveMathCall(fc, x.Name, agg.cat); err != nil {
+		if err := resolveMathCall(fc, x, agg.cat); err != nil {
 			return nil, err
 		}
 		if err := coerceCommonArgs(agg.cat, fc); err != nil {
 			return nil, err
 		}
+		regconfigArg(fc)
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
 			return nil, err
 		}
@@ -12339,7 +12374,8 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}, nil
+		e := &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}
+		return e, checkExtract(e, win.input.cat)
 	case *parser.CaseExpr:
 		out := &CaseExpr{pos: x.Pos()}
 		if x.Operand != nil {
@@ -12406,12 +12442,13 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star}
 		rangeBoundCall(fc, win.input.cat)
-		if err := resolveMathCall(fc, x.Name, win.input.cat); err != nil {
+		if err := resolveMathCall(fc, x, win.input.cat); err != nil {
 			return nil, err
 		}
 		if err := coerceCommonArgs(win.input.cat, fc); err != nil {
 			return nil, err
 		}
+		regconfigArg(fc)
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
 			return nil, err
 		}
@@ -13193,6 +13230,12 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 				return AggregateCall{}, err
 			}
 			withinGroupKeys = append(withinGroupKeys, k)
+		}
+		if (name == "percentile_cont" || name == "percentile_disc") && argExpr != nil && argExpr2 == nil && len(withinGroupKeys) == 1 {
+			call := &FuncCall{pos: fc.Pos(), Args: []Expr{argExpr, withinGroupKeys[0].Expr}}
+			if err := checkBuiltinCall(call, fc.Name, false, cat); err != nil {
+				return AggregateCall{}, err
+			}
 		}
 		// Validate: collation mismatch between direct arg and WITHIN GROUP ORDER BY key.
 		// PostgreSQL rejects "rank('adam'::text collate "C") within group (order by x collate "POSIX")".
@@ -19214,6 +19257,9 @@ func exprType(e Expr) catalog.Type {
 			if lt.Name == "bytea" || rt.Name == "bytea" {
 				return catalog.Type{Name: "bytea"}
 			}
+			if lt.Name == "tsvector" && !typedText(x.Right) || rt.Name == "tsvector" && !typedText(x.Left) {
+				return catalog.Type{Name: "tsvector"}
+			}
 			return catalog.Type{Name: "text"}
 		case parser.OpAnd, parser.OpOr, parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe, parser.OpLike, parser.OpNotLike,
 			parser.OpILike, parser.OpNotILike, parser.OpRegexMatch, parser.OpRegexIMatch, parser.OpRegexNoMatch, parser.OpRegexINoMatch,
@@ -19294,6 +19340,9 @@ func exprType(e Expr) catalog.Type {
 		// container's typmod). M0149-0001h1a41.
 		if x.Math != nil {
 			return catalog.Type{Name: x.Math.Result}
+		}
+		if x.ResultType != "" {
+			return catalog.Type{Name: x.ResultType}
 		}
 		if x.ReturnType != "" && x.Name != "array_subscript" && x.Name != "array_slice" {
 			return catalog.Type{Name: x.ReturnType}
@@ -19412,12 +19461,7 @@ func exprType(e Expr) catalog.Type {
 		case "current_date", "to_date":
 			return catalog.Type{Name: "date"}
 		case "to_timestamp":
-			// to_timestamp(double precision) is float8_timestamptz (pg_proc
-			// 1158, prorettype 1184). M0149-0078d.
-			if len(x.Args) == 1 {
-				return catalog.Type{Name: "timestamptz"}
-			}
-			return catalog.Type{Name: "timestamp"}
+			return catalog.Type{Name: "timestamptz"}
 		case "substr", "substring":
 			// bytea_substr returns bytea; text_substring returns text. The
 			// executor keys off the argument's Kind, so the advertised type
@@ -19519,6 +19563,21 @@ func exprType(e Expr) catalog.Type {
 		case "array_cat", "array_append", "array_prepend", "array_remove", "array_replace", "array_larger",
 			"array_smaller", "trim_array", "array_sample", "array_shuffle", "array_reverse", "array_sort", "array_fill":
 			return arrayFuncType(x)
+		case "get_current_ts_config":
+			return catalog.Type{Name: "regconfig"}
+		case "to_tsvector", "strip", "setweight", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter":
+			return catalog.Type{Name: "tsvector"}
+		case "to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery",
+			"tsquery_and", "tsquery_or", "tsquery_not", "tsquery_phrase":
+			return catalog.Type{Name: "tsquery"}
+		case "numnode", "tsquery_cmp", "tsvector_cmp":
+			return catalog.Type{Name: "int4"}
+		case "tsvector_to_array":
+			return catalog.Type{Name: "text[]"}
+		case "tsq_mcontains", "tsq_mcontained", "ts_match_vq", "ts_match_qv", "ts_match_tq", "ts_match_tt",
+			"tsquery_lt", "tsquery_le", "tsquery_eq", "tsquery_ne", "tsquery_ge", "tsquery_gt",
+			"tsvector_lt", "tsvector_le", "tsvector_eq", "tsvector_ne", "tsvector_ge", "tsvector_gt":
+			return catalog.Type{Name: "bool"}
 		case "array_position":
 			// array_position(anycompatiblearray, anycompatible [, int4]) -> int4
 			// (pg_proc.dat oids 3277/3278). M0095-0004i3.
@@ -21296,7 +21355,8 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}, nil
+		e := &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}
+		return e, checkExtract(e, ctx.cat)
 	case *parser.NullConst:
 		return &NullConst{pos: x.Pos(), Type: unknownType()}, nil
 	case *parser.BooleanConst:
@@ -21539,12 +21599,13 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		bitStringFuncOverload(fc)
 		rangeBoundCall(fc, ctx.cat)
-		if err := resolveMathCall(fc, x.Name, ctx.cat); err != nil {
+		if err := resolveMathCall(fc, x, ctx.cat); err != nil {
 			return nil, err
 		}
 		if err := coerceCommonArgs(ctx.cat, fc); err != nil {
 			return nil, err
 		}
+		regconfigArg(fc)
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
 			return nil, err
 		}

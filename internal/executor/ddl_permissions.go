@@ -572,9 +572,9 @@ func (p *ddlPermissions) check(stmt parser.Stmt) error {
 	case *parser.AlterOpFamilyAddStmt, *parser.AlterOpFamilyDropStmt:
 		return mustBeSuperuser("must be superuser to alter an operator family")
 	case *parser.AlterTSConfigStmt:
-		return p.alter(p.named("text search configuration", s.ConfigName, nil, ""), s.NewName, "", s.NewSchema)
+		return p.alter(p.named("text search configuration", s.ConfigName, nil, ""), s.NewName, s.NewOwner, s.NewSchema)
 	case *parser.AlterTSDictStmt:
-		return p.alter(p.named("text search dictionary", s.DictName, nil, ""), s.NewName, "", s.NewSchema)
+		return p.alter(p.named("text search dictionary", s.DictName, nil, ""), s.NewName, s.NewOwner, s.NewSchema)
 
 	case *parser.AlterSchemaStmt:
 		return p.alterSchema(s)

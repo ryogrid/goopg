@@ -7,12 +7,21 @@ import (
 
 	"github.com/goopg/goopg/internal/libm"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // The mathematical functions of float.c, numeric.c and int.c. The planner has
 // cast the arguments to the types of the overload that it chose.
 
 func evalMathCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	switch m := x.Math; {
+	case m.Proc != 0:
+		return callBuiltinProc(builtinProcs[m.Proc], x, slot, ctx)
+	case m.CastFrom != "":
+		return evalExprSlot(x.CastForm(), slot, ctx)
+	case m.Operator != parser.OpUnknown:
+		return evalExprSlot(x.OperatorForm(), slot, ctx)
+	}
 	var buf [4]Datum
 	args := buf[:len(x.Args)]
 	null := false

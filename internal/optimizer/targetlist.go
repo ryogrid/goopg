@@ -447,6 +447,7 @@ func EntryOfExpr(e Expr, n Node) (OutputEntry, bool) { return exprEntry(e, n, Pr
 
 // exprEntry is e over the rows of over, computed by home.
 func exprEntry(e Expr, over, home Node) (OutputEntry, bool) {
+	e = SortOperand(e) // the operator is a part of the sort operation
 	if c, ok := e.(*CastExpr); ok && c.Assigned != nil {
 		e = c.Operand // the node above has the assignment
 	}

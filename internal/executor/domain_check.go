@@ -278,6 +278,7 @@ func columnDeclaredType(ctx *Context, c catalog.Column) catalog.Type {
 func forgetDomains(ctx *Context) {
 	clear(ctx.domainCheckers)
 	clear(ctx.domainColumns)
+	clear(ctx.tableChecks)
 }
 
 // declaredFieldType is the type of a field of a composite type. A domain keeps

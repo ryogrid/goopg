@@ -122,10 +122,9 @@ func (o *callOp) Next() (TupleSlot, error) {
 		return asSlot(sch, result), nil
 	}
 
-	block, err := parsePLpgSQLBody(r.Body)
+	block, err := compilePLpgSQL(o.ctx, r, o.plan.Stmt.Pos())
 	if err != nil {
-		return nil, &ExecError{Code: "P0000", Pos: o.plan.Stmt.Pos(),
-			Message: fmt.Sprintf("invalid PL/pgSQL body for procedure %s: %v", r.QualifiedName(), err)}
+		return nil, err
 	}
 
 	child := NewContext()
@@ -209,10 +208,9 @@ func (o *callOp) Next() (TupleSlot, error) {
 		}
 	}
 
-	for _, d := range block.Declarations {
-		if err := frame.declare(d, child); err != nil {
-			return nil, err
-		}
+	frame.enter(child, r, block)
+	if err := frame.declareAll(child, block); err != nil {
+		return nil, err
 	}
 
 	_, _, err = executePLpgSQLStmtList(block.Statements, r, frame, child)
@@ -236,7 +234,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 				name = r.ArgNames[i]
 			}
 			if name != "" {
-				if idx, ok := frame.lookup(name); ok {
+				if idx, ok := frame.param(name); ok {
 					outRow = append(outRow, frame.values[idx])
 				} else {
 					outRow = append(outRow, NullDatum)

@@ -57,7 +57,7 @@ func inputLiteral(env partition.Env, typ, text string, pos int) (out string, ok 
 
 // checkLiterals refuses a condition kept as text that has a literal which is not
 // valid for its type.
-func checkLiterals(ctx *Context, sql string, cols []catalog.Column) error {
+func checkLiterals(ctx *Context, sql, name string, cols []catalog.Column) error {
 	if !strings.Contains(sql, "'") {
 		return nil
 	}
@@ -65,7 +65,7 @@ func checkLiterals(ctx *Context, sql string, cols []catalog.Column) error {
 	if err != nil {
 		return nil
 	}
-	s := tableScope("CHECK", cols)
+	s := tableScope("CHECK", name, cols)
 	_, err = optimizer.ResolveExprOver(e, ctxPlanCatalog(ctx), s.construct, s.tables, s.aliases)
 	var pe *optimizer.PlanError
 	if optimizer.IsLiteralError(err) && errors.As(err, &pe) {

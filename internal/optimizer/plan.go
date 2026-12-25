@@ -975,6 +975,9 @@ type FuncCall struct {
 	Op *OperatorCall
 	// Math is the overload of a mathematical function (resolveMathCall).
 	Math *MathFunction
+	// ResultType is the declared type of a built-in function for which exprType has no
+	// rule. ReturnType marks a user's function.
+	ResultType string
 	// SQLName is the function's SQL name when Name is the resolved variant
 	// of an overloaded builtin (bit_length(bit) → bitlength): the column
 	// label and EXPLAIN print it, as PG prints proname. M0149-0001h1a1.
@@ -3248,7 +3251,7 @@ func (n *PgSequenceParameters) Output() Schema { return n.schema }
 // `FROM pg_catalog.ts_token_type('%u'::oid) AS t` (a literal argument, not
 // lateral) to resolve a pg_ts_config_map row's maptokentype back to its
 // alias. goopg models only the one built-in "default" parser
-// (catalog.BuiltinTSParserOID), so the operator returns
+// (catalog.DefaultTSParserOID), so the operator returns
 // catalog.DefaultParserTokenTypes when Args[0] evaluates to that parser's
 // OID, and 0 rows for any other input (including a user-defined parser,
 // which cannot exist — CREATE TEXT SEARCH PARSER is unimplemented). DU-002
