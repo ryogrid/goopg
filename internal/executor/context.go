@@ -703,6 +703,8 @@ type Context struct {
 	// it is nil, so the runtime raises SQLSTATE 2D000 (invalid transaction termination). M0118-0008.
 	PLpgSQLCommitChain func(ctx *Context, rollback bool) error
 
+	queryLoops []*queryLoop // the FOR loops of PL/pgSQL that ctx is in
+
 	// CommitBetweenRelations commits and begins the next transaction, for a
 	// VACUUM or ANALYZE outside a transaction block, which handles each
 	// relation in a transaction of its own (vacuum.c). nil for others.
