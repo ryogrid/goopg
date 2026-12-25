@@ -357,7 +357,6 @@ var exprSwitchInventory = map[string]walkerRole{
 
 	"planner.go:exprSideUnder":                   nonRecursiveClassifier,
 	"planner.go:exprType":                        walkerPending, // 22 of 32 arms
-	"planner.go:findFirstNestedSRFWith":          walkerPending, // 6 of 32 arms
 	"planner.go:isConstantExpr":                  walkerPending, // 25 of 32 arms
 	"planner.go:isConstantPlanExpr":              walkerPending, // 12 of 32 arms
 	// Added by M0134-0001 S4 (class 8): top-level "plain literal/param?"
@@ -375,7 +374,6 @@ var exprSwitchInventory = map[string]walkerRole{
 	// wrapper that applies the enable_indexscan/indexonlyscan toggles.
 	"planner.go:planIndexScanFromWhereShape":     nonRecursiveClassifier,
 	"planner.go:remapColumnRefsToSchema":         walkerPending, // 13 of 32 arms
-	"planner.go:replaceExprNode":                 walkerPending, // 6 of 32 arms
 	"planner.go:shiftColumnRefsBy":               walkerPending, // 13 of 32 arms
 	"planner.go:withinGroupDirectArgColumnName":  walkerPending, // 2 of 32 arms
 	// Added by take2 P1-14b (patternsel slice): a 2-arm shape recogniser

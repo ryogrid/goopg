@@ -1765,6 +1765,9 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 				}
 			}
 			if columns, _ := n.SetCalls(); columns[j] != nil {
+				if reg != nil {
+					return nameSetsBelow(n, columns[j], reg, reg.names().qualify()), true
+				}
 				return columns[j], true
 			}
 			if j < 0 || j >= len(n.OtherExprs) {

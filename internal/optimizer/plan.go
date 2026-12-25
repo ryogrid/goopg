@@ -3229,6 +3229,7 @@ type ProjectSet struct {
 	EvalRowWidth int // ChildWidth + number of wrapped SRFs (eval-row size)
 	place        *evalPlace // as Project.place, for OtherExprs
 	presorted    bool       // the rows are in the order of ORDER BY
+	overSet      bool       // Child has the sets in the arguments of these (selectListSets)
 }
 
 func (n *ProjectSet) Pos() int       { return n.pos }

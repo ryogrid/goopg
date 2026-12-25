@@ -76,48 +76,19 @@ func expandSetsBelow(s *parser.SelectStmt, node Node, ctx *resolveContext, cat c
 		return s, node, ctx, nil
 	}
 
-	set, err := buildSelectSrfProjectSet(&parser.SelectStmt{Targets: sets}, node, ctx, nil, nil)
+	set, err := selectListSets(&parser.SelectStmt{Targets: sets}, node, ctx, nil, nil, cat)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	if set == nil { // the types of the arguments tell that they are no sets
 		return s, node, ctx, nil
 	}
-	input := node.Output()
-	width := len(input)
-	for i := range set.SrfCols {
-		if c := &set.SrfCols[i]; !c.Wrapped {
-			c.ColIdx += width
-		}
-	}
-	for i := range set.UnnestCols {
-		if c := &set.UnnestCols[i]; !c.Wrapped {
-			c.ColIdx += width
-		}
-	}
-	for i := range set.RegexpMatchesCols {
-		if c := &set.RegexpMatchesCols[i]; !c.Wrapped {
-			c.ColIdx += width
-		}
-	}
-	for i := range set.UserSrfCols {
-		if c := &set.UserSrfCols[i]; !c.Wrapped {
-			c.ColIdx += width
-		}
-	}
-	for i := range set.Wrappers {
-		set.Wrappers[i].OutCol += width
-	}
-	others := make([]Expr, width, width+len(sets))
-	for i, c := range input {
-		others[i] = &ColumnRef{Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx}
-	}
-	set.OtherExprs = append(others, set.OtherExprs...)
+	width := len(node.Output())
 	columns := make([]catalog.Column, len(set.schema))
 	for i, c := range set.schema {
 		columns[i] = catalog.Column{Name: c.Name, Type: c.Type, Ordinal: i}
 	}
-	set.schema = append(input[:width:width], set.schema...)
+	set.keepInput(node.Output())
 
 	below := *ctx
 	below.schema = set.schema

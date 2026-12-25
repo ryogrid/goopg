@@ -3078,7 +3078,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	hidden := 0 // the ORDER BY items at the end of the list
 	if ps == nil {
 		with, n := withSetKeys(s, items, written, cat)
-		srfPS, srfErr := buildSelectSrfProjectSet(with, node, ctx, agg, win)
+		srfPS, srfErr := selectListSets(with, node, ctx, agg, win, cat)
 		if srfErr != nil {
 			return nil, srfErr
 		}
@@ -3284,7 +3284,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if d := distinctOnBelowSet(items, node, ctx, agg, win); d != nil && selectSrfPreSort {
 			node, distinctDone = d, true
 		}
-		selectSrfPending.Child, selectSrfPending.presorted = node, selectSrfPreSort
+		selectSrfPending.setInput(node, selectSrfPreSort)
 		node = selectSrfPending
 		ps = selectSrfPending
 		ctx = newResolveContext(nil, selectSrfPending.schema, plannerSet)
@@ -8015,8 +8015,7 @@ func foldPgTypeof(pos int, arg Expr) *FuncCall {
 }
 
 // findFirstNestedSRF returns the first set-returning FuncCall (DFS) inside a
-// resolved SELECT-list target expression, or nil when none is present. It walks
-// the same node kinds as replaceExprNode so the two stay in lockstep. M0118-0008.
+// resolved SELECT-list target expression, or nil when none is present. M0118-0008.
 func findFirstNestedSRF(e Expr) *FuncCall {
 	return findFirstNestedSRFWith(e, func(fc *FuncCall) bool { return isNestedSRFName(fc.Name) })
 }
@@ -8025,82 +8024,40 @@ func findFirstNestedSRF(e Expr) *FuncCall {
 // supplied by the caller, so buildSelectSrfProjectSet can also recognise
 // regexp_matches and the catalog's SETOF routines. M0149-0001h1a78.
 func findFirstNestedSRFWith(e Expr, isSRF func(*FuncCall) bool) *FuncCall {
-	findFirstNestedSRF := func(e Expr) *FuncCall { return findFirstNestedSRFWith(e, isSRF) }
-	switch x := e.(type) {
-	case *FuncCall:
-		if isSRF(x) {
-			return x
-		}
-		for _, a := range x.Args {
-			if f := findFirstNestedSRF(a); f != nil {
+	if fc, ok := e.(*FuncCall); ok && isSRF(fc) {
+		return fc
+	}
+	slots, _ := exprChildSlots(e)
+	for _, sl := range slots {
+		if sl.kind == slotSameScope && *sl.expr != nil {
+			if f := findFirstNestedSRFWith(*sl.expr, isSRF); f != nil {
 				return f
 			}
 		}
-	case *BinaryOp:
-		if f := findFirstNestedSRF(x.Left); f != nil {
-			return f
-		}
-		return findFirstNestedSRF(x.Right)
-	case *UnaryOp:
-		return findFirstNestedSRF(x.Operand)
-	case *CastExpr:
-		return findFirstNestedSRF(x.Operand)
-	case *CollateExpr:
-		return findFirstNestedSRF(x.Operand)
-	case *SortUsing:
-		return findFirstNestedSRF(x.Operand)
-	case *CaseExpr:
-		if f := findFirstNestedSRF(x.Operand); f != nil {
-			return f
-		}
-		for _, w := range x.Whens {
-			if f := findFirstNestedSRF(w.When); f != nil {
-				return f
-			}
-			if f := findFirstNestedSRF(w.Then); f != nil {
-				return f
-			}
-		}
-		return findFirstNestedSRF(x.Else)
 	}
 	return nil
 }
 
 // replaceExprNode returns a copy of e with the node target (matched by pointer
-// identity) replaced by repl. Mirrors findFirstNestedSRF's node coverage and
-// shiftColumnRefsBy's rebuild discipline. M0118-0008.
+// identity) replaced by repl. M0118-0008.
 func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
-	if e == nil {
-		return nil
-	}
 	if e == target {
 		return repl
 	}
-	switch x := e.(type) {
-	case *FuncCall:
-		args := make([]Expr, len(x.Args))
-		for i, a := range x.Args {
-			args[i] = replaceExprNode(a, target, repl)
-		}
-		return x.withArgs(args)
-	case *BinaryOp:
-		return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: replaceExprNode(x.Left, target, repl), Right: replaceExprNode(x.Right, target, repl), ResultType: x.ResultType}
-	case *UnaryOp:
-		return &UnaryOp{pos: x.Pos(), Op: x.Op, Operand: replaceExprNode(x.Operand, target, repl)}
-	case *CastExpr:
-		return x.withOperand(replaceExprNode(x.Operand, target, repl))
-	case *CollateExpr:
-		return &CollateExpr{pos: x.Pos(), Operand: replaceExprNode(x.Operand, target, repl), CollationName: x.CollationName}
-	case *SortUsing:
-		return x.withOperand(replaceExprNode(x.Operand, target, repl))
-	case *CaseExpr:
-		whens := make([]CaseWhen, len(x.Whens))
-		for i, w := range x.Whens {
-			whens[i] = CaseWhen{When: replaceExprNode(w.When, target, repl), Then: replaceExprNode(w.Then, target, repl)}
-		}
-		return &CaseExpr{pos: x.Pos(), Operand: replaceExprNode(x.Operand, target, repl), Whens: whens, Else: replaceExprNode(x.Else, target, repl), PlaceHolder: x.PlaceHolder}
+	if slots, ok := exprChildSlots(e); !ok || len(slots) == 0 {
+		return e
 	}
-	return e
+	out, ok := shallowCloneExpr(e)
+	if !ok {
+		return e
+	}
+	slots, _ := exprChildSlots(out)
+	for _, sl := range slots {
+		if sl.kind == slotSameScope && *sl.expr != nil {
+			*sl.expr = replaceExprNode(*sl.expr, target, repl)
+		}
+	}
+	return out
 }
 
 // buildSelectSrfProjectSet detects generate_series(...) and user-defined SETOF
@@ -8109,7 +8066,7 @@ func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
 // (each step advances all SRFs in lockstep; NULL-pads the shorter ones).
 // Non-SRF targets are evaluated once per child row and repeated for each step.
 // Returns nil, nil when no SRF is present in the target list. M0097-0045/0020.
-func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveContext, agg *aggregateSurface, win *windowSurface) (*ProjectSet, error) {
+func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveContext, agg *aggregateSurface, win *windowSurface, cat catalog.Catalog) (*ProjectSet, error) {
 	resolve := func(e parser.Expr) (Expr, error) { return resolveKey(e, ctx, agg, win) }
 	type srfEntry struct {
 		colIdx int
@@ -8210,13 +8167,13 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			continue
 		}
 		// Check if the function is a user-defined SETOF SQL function. M0097-0020.
-		if ctx != nil {
-			e, ok, err := resolveRoutineCall(ctx.cat, fc, resolve)
+		if cat != nil && fc.Over == nil && !isAggCall(fc, cat) {
+			e, err := resolve(fc) // may be a GROUP BY expression
 			if err != nil {
 				return nil, err
 			}
-			if call, isCall := e.(*FuncCall); ok && isCall {
-				if r := call.Routine(ctx.cat); r != nil && expandsAsUserSRF(r) {
+			if call, isCall := e.(*FuncCall); isCall {
+				if r := call.Routine(cat); r != nil && expandsAsUserSRF(r) {
 					userSrfs = append(userSrfs, userSrfEntry{colIdx: i, pos: fc.Pos(), args: call.Args, routine: r})
 				}
 			}
@@ -8256,10 +8213,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	// nestedUserSRF is the SETOF sql/plpgsql routine a resolved call names, or
 	// nil — the routines the bare-target scan above expands as UserSrfCols.
 	nestedUserSRF := func(fc *FuncCall) *catalog.Routine {
-		if ctx == nil {
-			return nil
-		}
-		if r := fc.Routine(ctx.cat); r != nil && expandsAsUserSRF(r) {
+		if r := fc.Routine(cat); r != nil && expandsAsUserSRF(r) {
 			return r
 		}
 		return nil
@@ -8365,7 +8319,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 					}
 					if fc2, ok := innerExpr.(*parser.FuncCall); ok && len(fc2.Args) == 1 {
 						if resolved, err2 := resolve(fc2.Args[0]); err2 == nil {
-							arrType = unnestType(ctx.cat, resolved).Name
+							arrType = unnestType(cat, resolved).Name
 						}
 					}
 					retType = catalog.Type{Name: arrType}
@@ -11932,6 +11886,9 @@ func (agg *aggregateSurface) columnName(col *ColumnRef) string {
 }
 
 func resolveExprAfterAggregate(e parser.Expr, agg *aggregateSurface) (Expr, error) {
+	if c, ok := e.(*levelColumn); ok {
+		return c.value, nil
+	}
 	n, err := resolveExprAfterAggregateNode(e, agg)
 	if err == nil {
 		n, err = castNode(agg.cat, n)
@@ -12452,6 +12409,9 @@ func resolveExprForWindowInput(e parser.Expr, inputCtx *resolveContext, agg *agg
 }
 
 func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
+	if c, ok := e.(*levelColumn); ok {
+		return c.value, nil
+	}
 	n, err := resolveExprAfterWindowNode(e, win)
 	if err != nil {
 		return nil, err
@@ -20228,6 +20188,9 @@ func castTargetTakesStringLiteral(typeName string) bool {
 }
 
 func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
+	if c, ok := e.(*levelColumn); ok {
+		return c.value, nil
+	}
 	if HasUserCasts(ctx.cat) {
 		noteCatalogs(ctx)
 	}

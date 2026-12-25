@@ -1,0 +1,891 @@
+-- Set-returning functions beside aggregates and window functions, in the arguments of others, and in all kinds of expressions.
+create table a (id int primary key, v int, arr int[]); insert into a values (1, 1, '{7,8}'), (2, 5, '{9}');
+CREATE TABLE
+INSERT 0 2
+create function os(int) returns setof int language sql as 'select $1 union all select 1';
+CREATE FUNCTION
+select count(*), generate_series(1, 2) from a; select count(*), os(3) from a; select generate_series(1, count(*)::int) from a; select os(count(*)::int) from a;
+ count | generate_series 
+-------+-----------------
+     2 |               1
+     2 |               2
+(2 rows)
+
+ count | os 
+-------+----
+     2 |  3
+     2 |  1
+(2 rows)
+
+ generate_series 
+-----------------
+               1
+               2
+(2 rows)
+
+ os 
+----
+  2
+  1
+(2 rows)
+
+select v, os(v) from a group by v order by 1, 2; select v, os(max(id)) + 1 from a group by v order by 1, 2;
+ v | os 
+---+----
+ 1 |  1
+ 1 |  1
+ 5 |  1
+ 5 |  5
+(4 rows)
+
+ v | ?column? 
+---+----------
+ 1 |        2
+ 1 |        2
+ 5 |        2
+ 5 |        3
+(4 rows)
+
+select generate_series(1, 2), row_number() over () from a; select os(id), row_number() over (order by id) from a; select os(row_number() over (order by id)::int) from a;
+ generate_series | row_number 
+-----------------+------------
+               1 |          1
+               2 |          1
+               1 |          2
+               2 |          2
+(4 rows)
+
+ os | row_number 
+----+------------
+  1 |          1
+  1 |          1
+  2 |          2
+  1 |          2
+(4 rows)
+
+ os 
+----
+  1
+  1
+  2
+  1
+(4 rows)
+
+select generate_series(1, generate_series(1, 3)); select os(generate_series(1, 2)); select generate_series(1, os(2)); select os(os(2)); select os(os(id)) + 1, id from a; select os(id), os(os(id)) from a;
+ generate_series 
+-----------------
+               1
+               1
+               2
+               1
+               2
+               3
+(6 rows)
+
+ os 
+----
+  1
+  1
+  2
+  1
+(4 rows)
+
+ generate_series 
+-----------------
+               1
+               2
+               1
+(3 rows)
+
+ os 
+----
+  2
+  1
+  1
+  1
+(4 rows)
+
+ ?column? | id 
+----------+----
+        2 |  1
+        2 |  1
+        2 |  1
+        2 |  1
+        3 |  2
+        2 |  2
+        2 |  2
+        2 |  2
+(8 rows)
+
+ os | os 
+----+----
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  2 |  2
+  2 |  1
+  1 |  1
+  1 |  1
+(8 rows)
+
+select generate_series(1, 2) is null, os(1) is null; select generate_series(1, 3) in (1, 2); select os(2) in (1, 5); select 1 in (os(2), 3);
+ ?column? | ?column? 
+----------+----------
+ f        | f
+ f        | f
+(2 rows)
+
+ ?column? 
+----------
+ t
+ t
+ f
+(3 rows)
+
+ ?column? 
+----------
+ f
+ t
+(2 rows)
+
+ ?column? 
+----------
+ f
+ t
+(2 rows)
+
+select row(generate_series(1, 2), 'x'); select row(os(1), 'x'); select array[generate_series(1, 2), 5]; select array[os(2)];
+  row  
+-------
+ (1,x)
+ (2,x)
+(2 rows)
+
+  row  
+-------
+ (1,x)
+ (1,x)
+(2 rows)
+
+ array 
+-------
+ {1,5}
+ {2,5}
+(2 rows)
+
+ array 
+-------
+ {2}
+ {1}
+(2 rows)
+
+select (arr)[generate_series(1, 2)] from a; select (arr)[os(1)] from a; select os(2) is distinct from 1;
+ arr 
+-----
+   7
+   8
+   9
+    
+(4 rows)
+
+ arr 
+-----
+   7
+   7
+   9
+   9
+(4 rows)
+
+ ?column? 
+----------
+ t
+ f
+(2 rows)
+
+select os(2) = any (array[1]); select greatest(os(2), 1); select os(2)::text || 'x'; select (os(1), os(2)); select os(2) like '1';
+ ?column? 
+----------
+ f
+ t
+(2 rows)
+
+ greatest 
+----------
+        2
+        1
+(2 rows)
+
+ ?column? 
+----------
+ 2x
+ 1x
+(2 rows)
+
+  row  
+-------
+ (1,2)
+ (1,1)
+(2 rows)
+
+ERROR:  operator does not exist: integer ~~ unknown
+LINE 1: select os(2) like '1';
+                     ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select greatest(generate_series(1, 2), 1); select nullif(generate_series(1, 2), 1); select nullif(os(2), 1); select os(id) from a union all select os(9); select id, unnest(arr) in (7, 9) from a;
+ greatest 
+----------
+        1
+        2
+(2 rows)
+
+ nullif 
+--------
+       
+      2
+(2 rows)
+
+ nullif 
+--------
+      2
+       
+(2 rows)
+
+ os 
+----
+  1
+  1
+  2
+  1
+  9
+  1
+(6 rows)
+
+ id | ?column? 
+----+----------
+  1 | t
+  1 | f
+  2 | t
+(3 rows)
+
+select unnest(array[os(2), 5]); select unnest(arr) + os(id) from a; select os(unnest(arr)) from a; select sum(id) + os(1) from a; select os(sum(id)::int) from a; select sum(id) over () + os(1) from a;
+ unnest 
+--------
+      2
+      5
+      1
+      5
+(4 rows)
+
+ ?column? 
+----------
+        8
+        9
+       11
+         
+(4 rows)
+
+ os 
+----
+  7
+  1
+  8
+  1
+  9
+  1
+(6 rows)
+
+ ?column? 
+----------
+        4
+        4
+(2 rows)
+
+ os 
+----
+  3
+  1
+(2 rows)
+
+ ?column? 
+----------
+        4
+        4
+        4
+        4
+(4 rows)
+
+select distinct os(id), id from a order by 2, 1; select os(id) x from a order by x desc limit 2;
+ os | id 
+----+----
+  1 |  1
+  1 |  2
+  2 |  2
+(3 rows)
+
+ x 
+---
+ 2
+ 1
+(2 rows)
+
+select count(*) from (select os(id) from a) q; select count(*) from (select os(id) is null from a) q; select os(1) as x where false; select os(generate_series(1, 0)); select generate_series(1, 0) + 1, os(1);
+ count 
+-------
+     4
+(1 row)
+
+ count 
+-------
+     4
+(1 row)
+
+ x 
+---
+(0 rows)
+
+ os 
+----
+(0 rows)
+
+ ?column? | os 
+----------+----
+          |  1
+          |  1
+(2 rows)
+
+select extract(epoch from os(1) * interval '1 s'); select position('1' in os(1)::text); select (os(1)::text collate "C"); select exists (select os(1)), os(2); select os((select max(id) from a));
+ extract  
+----------
+ 1.000000
+ 1.000000
+(2 rows)
+
+ position 
+----------
+        1
+        1
+(2 rows)
+
+ os 
+----
+ 1
+ 1
+(2 rows)
+
+ exists | os 
+--------+----
+ t      |  2
+ t      |  1
+(2 rows)
+
+ os 
+----
+  2
+  1
+(2 rows)
+
+insert into a (id) select os(20) + generate_series(1, 2) * 10; select id from a order by 1; create table c1 as select os(1) is null as b, os(2) as q; select * from c1;
+INSERT 0 2
+ id 
+----
+  1
+  2
+ 21
+ 30
+(4 rows)
+
+SELECT 2
+ b | q 
+---+---
+ f | 2
+ f | 1
+(2 rows)
+
+select case when true then 1 else 2 end + os(1); select os(case when id = 1 then 5 else 6 end) from a where id < 3; explain (verbose, costs off) select os(os(id)) from a; explain (verbose, costs off) select count(*), os(3) from a; explain (verbose, costs off) select os(id) is null from a;
+ ?column? 
+----------
+        2
+        2
+(2 rows)
+
+ os 
+----
+  5
+  1
+  6
+  1
+(4 rows)
+
+            QUERY PLAN            
+----------------------------------
+ ProjectSet
+   Output: os((os(id)))
+   ->  ProjectSet
+         Output: os(id)
+         ->  Seq Scan on public.a
+               Output: id, v, arr
+(6 rows)
+
+            QUERY PLAN            
+----------------------------------
+ ProjectSet
+   Output: (count(*)), os(3)
+   ->  Aggregate
+         Output: count(*)
+         ->  Seq Scan on public.a
+               Output: id, v, arr
+(6 rows)
+
+            QUERY PLAN            
+----------------------------------
+ Result
+   Output: ((os(id)) IS NULL)
+   ->  ProjectSet
+         Output: os(id)
+         ->  Seq Scan on public.a
+               Output: id, v, arr
+(6 rows)
+
+analyze a;
+ANALYZE
+explain (verbose, costs off) select os(os(id)) from a;
+            QUERY PLAN            
+----------------------------------
+ ProjectSet
+   Output: os((os(id)))
+   ->  ProjectSet
+         Output: os(id)
+         ->  Seq Scan on public.a
+               Output: id, v, arr
+(6 rows)
+
+explain (verbose, costs off) select count(*), os(3) from a;
+            QUERY PLAN            
+----------------------------------
+ ProjectSet
+   Output: (count(*)), os(3)
+   ->  Aggregate
+         Output: count(*)
+         ->  Seq Scan on public.a
+               Output: id, v, arr
+(6 rows)
+
+explain (verbose, costs off) select os(count(*)::int) from a;
+             QUERY PLAN              
+-------------------------------------
+ ProjectSet
+   Output: os(((count(*)))::integer)
+   ->  Aggregate
+         Output: count(*)
+         ->  Seq Scan on public.a
+               Output: id, v, arr
+(6 rows)
+
+explain (verbose, costs off) select os(id), row_number() over () from a;
+                    QUERY PLAN                    
+--------------------------------------------------
+ ProjectSet
+   Output: os(id), (row_number() OVER w1)
+   ->  WindowAgg
+         Output: id, row_number() OVER w1
+         Window: w1 AS (ROWS UNBOUNDED PRECEDING)
+         ->  Seq Scan on public.a
+               Output: id
+(7 rows)
+
+explain (verbose, costs off) select v, os(os(id)) from a order by 2;
+               QUERY PLAN               
+----------------------------------------
+ Sort
+   Output: v, (os((os(id))))
+   Sort Key: (os((os(a.id))))
+   ->  ProjectSet
+         Output: v, os((os(id)))
+         ->  ProjectSet
+               Output: os(id), v
+               ->  Seq Scan on public.a
+                     Output: id, v, arr
+(9 rows)
+
+explain (verbose, costs off) select distinct os(os(id)) from a;
+               QUERY PLAN               
+----------------------------------------
+ HashAggregate
+   Output: (os((os(id))))
+   Group Key: os((os(a.id)))
+   ->  ProjectSet
+         Output: os((os(id)))
+         ->  ProjectSet
+               Output: os(id)
+               ->  Seq Scan on public.a
+                     Output: id, v, arr
+(9 rows)
+
+explain (verbose, costs off) select generate_series(1, generate_series(1,3)), generate_series(1, 2);
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ ProjectSet
+   Output: generate_series(1, (generate_series(1, 3))), (generate_series(1, 2))
+   ->  ProjectSet
+         Output: generate_series(1, 3), generate_series(1, 2)
+         ->  Result
+(5 rows)
+
+explain (verbose, costs off) select os(id) is null, v from a;
+            QUERY PLAN            
+----------------------------------
+ Result
+   Output: ((os(id)) IS NULL), v
+   ->  ProjectSet
+         Output: os(id), v
+         ->  Seq Scan on public.a
+               Output: id, v, arr
+(6 rows)
+
+select v, os(os(id)) from a order by v desc; select v, os(os(id)) from a order by v desc limit 3; select os(os(id)) x, v from a order by x desc, v;
+ v | os 
+---+----
+   | 30
+   |  1
+   |  1
+   |  1
+   | 21
+   |  1
+   |  1
+   |  1
+ 5 |  2
+ 5 |  1
+ 5 |  1
+ 5 |  1
+ 1 |  1
+ 1 |  1
+ 1 |  1
+ 1 |  1
+(16 rows)
+
+ v | os 
+---+----
+   | 30
+   |  1
+   |  1
+(3 rows)
+
+ x  | v 
+----+---
+ 30 |  
+ 21 |  
+  2 | 5
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 5
+  1 | 5
+  1 | 5
+  1 |  
+  1 |  
+  1 |  
+  1 |  
+  1 |  
+  1 |  
+(16 rows)
+
+select distinct on (v) v, os(os(id)) from a order by v, id; select os(os(id)), count(*) from a group by id order by id; select os(sum(v)::int), os(os(max(id))) from a;
+ v | os 
+---+----
+ 1 |  1
+ 1 |  1
+ 1 |  1
+ 1 |  1
+ 5 |  2
+ 5 |  1
+ 5 |  1
+ 5 |  1
+   | 21
+   |  1
+   |  1
+   |  1
+(12 rows)
+
+ os | count 
+----+-------
+  1 |     1
+  1 |     1
+  1 |     1
+  1 |     1
+  2 |     1
+  1 |     1
+  1 |     1
+  1 |     1
+ 21 |     1
+  1 |     1
+  1 |     1
+  1 |     1
+ 30 |     1
+  1 |     1
+  1 |     1
+  1 |     1
+(16 rows)
+
+ os | os 
+----+----
+  6 | 30
+  6 |  1
+  1 |  1
+  1 |  1
+(4 rows)
+
+select generate_series(1, generate_series(1,3)), generate_series(1, 2); select os(os(os(id))) from a where id = 2;
+ generate_series | generate_series 
+-----------------+-----------------
+               1 |               1
+               1 |               2
+               2 |               2
+               1 |                
+               2 |                
+               3 |                
+(6 rows)
+
+ os 
+----
+  2
+  1
+  1
+  1
+  1
+  1
+  1
+  1
+(8 rows)
+
+select unnest(array[id, unnest(array[7,8])]) from a; select unnest(array[array[1,2],array[os(1),3]]);
+ unnest 
+--------
+      1
+      7
+      1
+      8
+      2
+      7
+      2
+      8
+     30
+      7
+     30
+      8
+     21
+      7
+     21
+      8
+(16 rows)
+
+ unnest 
+--------
+      1
+      2
+      1
+      3
+      1
+      2
+      1
+      3
+(8 rows)
+
+select os(rank() over (order by v)::int), id from a; select x, os(x) from (select os(os(id)) x from a) q order by 1, 2;
+ os | id 
+----+----
+  1 |  1
+  1 |  1
+  2 |  2
+  1 |  2
+  3 | 30
+  1 | 30
+  3 | 21
+  1 | 21
+(8 rows)
+
+ x  | os 
+----+----
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  2 |  1
+  2 |  2
+ 21 |  1
+ 21 | 21
+ 30 |  1
+ 30 | 30
+(32 rows)
+
+select a.id, q.x from a, lateral (select os(os(a.id)) x) q order by 1, 2; select extract(epoch from interval '1 s'), extract(epoch from os(1) * interval '1 s');
+ id | x  
+----+----
+  1 |  1
+  1 |  1
+  1 |  1
+  1 |  1
+  2 |  1
+  2 |  1
+  2 |  1
+  2 |  2
+ 21 |  1
+ 21 |  1
+ 21 |  1
+ 21 | 21
+ 30 |  1
+ 30 |  1
+ 30 |  1
+ 30 | 30
+(16 rows)
+
+ extract  | extract  
+----------+----------
+ 1.000000 | 1.000000
+ 1.000000 | 1.000000
+(2 rows)
+
+select case when true then 1 end, os(id) from a; select sum(os(1)) from a; select os(id) from a group by os(os(id)), id order by 1;
+ case | os 
+------+----
+    1 |  1
+    1 |  1
+    1 |  2
+    1 |  1
+    1 | 30
+    1 |  1
+    1 | 21
+    1 |  1
+(8 rows)
+
+ERROR:  aggregate function calls cannot contain set-returning function calls
+LINE 1: select sum(os(1)) from a;
+                   ^
+HINT:  You might be able to move the set-returning function into a LATERAL FROM item.
+ os 
+----
+  1
+  1
+  1
+  1
+  1
+  1
+  1
+  1
+  2
+  2
+ 21
+ 21
+ 30
+ 30
+(14 rows)
+
+insert into a values (os(os(7)) + 40, 2) ; select id, os(os(id)) from a where false; select array(select os(os(id)) from a order by 1);
+ERROR:  duplicate key value violates unique constraint "a_pkey"
+DETAIL:  Key (id)=(41) already exists.
+ id | os 
+----+----
+(0 rows)
+
+                array                
+-------------------------------------
+ {1,1,1,1,1,1,1,1,1,1,1,1,1,2,21,30}
+(1 row)
+
+prepare p(int) as select os(os($1)), $1; execute p(4); select id from a order by os(os(id)), id; select os(id), os(os(id)) from a union select 1, 2 order by 1, 2;
+PREPARE
+ os | ?column? 
+----+----------
+  4 |        4
+  1 |        4
+  1 |        4
+  1 |        4
+(4 rows)
+
+ id 
+----
+  1
+  1
+  1
+  1
+  2
+  2
+  2
+ 21
+ 21
+ 21
+ 30
+ 30
+ 30
+  2
+ 21
+ 30
+(16 rows)
+
+ os | os 
+----+----
+  1 |  1
+  1 |  2
+  2 |  1
+  2 |  2
+ 21 |  1
+ 21 | 21
+ 30 |  1
+ 30 | 30
+(8 rows)
+
+select os(os(id)) filter (where true) from a; select v, os(os(id)) from a for update; select os(os(id)) from a offset 1; select (select os(os(a.id)) limit 1) from a;
+ERROR:  FILTER specified, but os is not an aggregate function
+LINE 1: select os(os(id)) filter (where true) from a;
+               ^
+ERROR:  FOR UPDATE is not allowed with set-returning functions in the target list
+ os 
+----
+  1
+  1
+  1
+  2
+  1
+  1
+  1
+ 30
+  1
+  1
+  1
+ 21
+  1
+  1
+  1
+(15 rows)
+
+ os 
+----
+  1
+  2
+ 30
+ 21
+(4 rows)
+
