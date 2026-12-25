@@ -32,7 +32,7 @@ func minmaxRewriteCatalog(t *testing.T) (catalog.Catalog, *catalog.Table) {
 // inner plan, failing the test on any shape that is not the expected rewrite.
 func digMinMaxInner(t *testing.T, n Node) (*Result, *SubqueryExpr, *Limit, Node) {
 	t.Helper()
-	res, ok := n.(*Result)
+	res, ok := minmaxNode(n).(*Result)
 	if !ok {
 		t.Fatalf("plan root is %T, want *Result", n)
 	}
@@ -539,7 +539,7 @@ func TestRewriteMinMaxAggCompositePrefixDuplicateEqualityFallback(t *testing.T) 
 // InitPlan, and the plain Aggregate is in the plan.
 func assertMinMaxDeclined(t *testing.T, plan Node) {
 	t.Helper()
-	if r, ok := plan.(*Result); ok && len(r.Targets) == 1 {
+	if r, ok := minmaxNode(plan).(*Result); ok && len(r.Targets) == 1 {
 		if _, isSub := r.Targets[0].(*SubqueryExpr); isSub {
 			t.Fatalf("min/max rewrote to an InitPlan with no presorted path; PG keeps the Aggregate")
 		}
@@ -570,7 +570,7 @@ func assertMinMaxDeclined(t *testing.T, plan Node) {
 // presorted path under the Limit (M0148-0001c3a5 (a)).
 func assertMinMaxNoSortFallback(t *testing.T, plan Node) {
 	t.Helper()
-	res, ok := plan.(*Result)
+	res, ok := minmaxNode(plan).(*Result)
 	if !ok {
 		assertMinMaxDeclined(t, plan)
 		return
