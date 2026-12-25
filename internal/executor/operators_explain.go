@@ -17,6 +17,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/adt/cash"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -6298,8 +6299,15 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return "'" + strings.ReplaceAll(typedLiteralValueText(x.Type, x.Value), "'", "''") + "'::" + typedLiteralTypeName(x.Type)
 	case *optimizer.IntervalLit:
-		// `interval 'N' <unit>` (Qualified) folds the unit into the
-		// literal text so the rendering stays a single typed constant.
+		// A Const upstream: the value as interval_out prints it.
+		y := *x
+		if d, err := evalIntervalLit(&y); err == nil {
+			mod := ""
+			if x.Typmod != 0 {
+				mod = datetime.IntervalTypmodSQL(x.Typmod)
+			}
+			return "'" + datetime.FormatInterval(d.IntervalMonthsValue(), d.IntervalDaysValue(), d.IntervalMicrosValue()) + "'::interval" + mod
+		}
 		lit := x.Value
 		if x.Unit != "" {
 			lit += " " + x.Unit

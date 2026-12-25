@@ -1561,6 +1561,28 @@ EXPLAIN SELECT * FROM ft1 ORDER BY c3
   s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c2 = 7)) ORDER BY "C 1" ASC NULLS LAST
   s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer))) AND ((c2 = 7))
   s1: COMMIT TRANSACTION
+\sql SELECT * FROM (SELECT b, a FROM few OFFSET 0) x, ft1 WHERE x.b = ft1.c1 AND x.a = ft1.c2
+  Nested Loop
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) AND (($2::integer = c2))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY c2 ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer))) AND ((((SELECT null::integer)::integer) = c2))
+  s1: COMMIT TRANSACTION
+SELECT ft1.c1, ft1.c2 FROM (SELECT b, a FROM few UNION ALL SELECT 48, 8 OFFSET 0) x, ft1 WHERE x.b = ft1.c1 AND x.a = ft1.c2
+  = 48|8
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2 FROM "S 1"."T 1" ORDER BY c2 ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer))) AND ((((SELECT null::integer)::integer) = c2))
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1"
+  s1: FETCH 100 FROM c1
+  (11 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
 \sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c3 = few.t
   Nested Loop
   Foreign Scan on public.ft1

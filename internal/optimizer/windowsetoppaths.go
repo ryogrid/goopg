@@ -833,11 +833,24 @@ func addSortedSetOpPath(setOpRel *RelOptInfo, lseed, rseed *Path, setOpNode *Set
 // sortedSetOpArm returns the arm a sorted SetOp reads and its seed path: the
 // arm itself when its plan is already sorted on every output column, or,
 // for a hashed DISTINCT arm, the Sort + Unique candidate distinctCandidates
-// prices over the same input (createDistinctPaths' seed, rebuilt). Any other
-// arm gets a Sort; nil when a column has no order.
+// prices over the same input (createDistinctPaths' seed, rebuilt), or the sorted
+// form of a hashed INTERSECT or EXCEPT. Any other arm gets a Sort; nil when a
+// column has no order.
 func sortedSetOpArm(setOpRel *RelOptInfo, arm Node, seed *Path, cp costParams) (Node, *Path) {
 	if setOpArmSortedAllCols(arm) {
 		return arm, seed
+	}
+	if below, ok := arm.(*SetOp); ok {
+		// get_cheapest_path_for_pathkeys: the sorted form of the INTERSECT or EXCEPT
+		// below comes first, also where a Sort over the hashed one costs less.
+		if rel := setOpBranchRelOf(below); rel != nil {
+			sorted := getCheapestPathForPathkeys(rel.Pathlist, pathkeysForSortKeys(distinctAllColKeys(arm)), totalCost)
+			if sorted != nil && sorted.Kind == PathSetOp {
+				if node, _ := createPlanNode(sorted); node != nil && setOpArmSortedAllCols(node) {
+					return node, seedPathForNode(setOpRel, node)
+				}
+			}
+		}
 	}
 	d, ok := arm.(*Distinct)
 	if !ok || d.Child == nil {
