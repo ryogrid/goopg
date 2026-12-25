@@ -1,0 +1,506 @@
+create type mood as enum ('sad', 'ok', 'happy', 'b', 'a');
+CREATE TYPE
+create table t (n inet, c cidr, e mood, m macaddr);
+CREATE TABLE
+insert into t values ('10.0.2.0', '10.0.2.0', 'a', '08:00:2b:01:02:03'), ('10.0.10.0', '10.0.10.0', 'b', '08:00:2b:01:02:0a'), ('9.0.0.0', '9.0.0.0', 'sad', '08-00-2c-01-02-03'), ('::1', '::1', 'ok', '07:00:2b:01:02:03'), (null, null, null, null), ('10.0.2.0/16', '10.0.0.0/16', 'happy', null);
+INSERT 0 6
+select n from t order by n;
+      n      
+-------------
+ 9.0.0.0
+ 10.0.2.0/16
+ 10.0.2.0
+ 10.0.10.0
+ ::1
+ 
+(6 rows)
+
+select n from t order by n desc nulls last limit 2;
+     n     
+-----------
+ ::1
+ 10.0.10.0
+(2 rows)
+
+select c from t order by c;
+      c       
+--------------
+ 9.0.0.0/32
+ 10.0.0.0/16
+ 10.0.2.0/32
+ 10.0.10.0/32
+ ::1/128
+ 
+(6 rows)
+
+select e from t order by e;
+   e   
+-------
+ sad
+ ok
+ happy
+ b
+ a
+ 
+(6 rows)
+
+select m from t order by m;
+         m         
+-------------------
+ 07:00:2b:01:02:03
+ 08:00:2b:01:02:03
+ 08:00:2b:01:02:0a
+ 08:00:2c:01:02:03
+ 
+ 
+(6 rows)
+
+select min(n), max(n), min(e), max(e) from t;
+   min   | max | min | max 
+---------+-----+-----+-----
+ 9.0.0.0 | ::1 | sad | a
+(1 row)
+
+select n, row_number() over (order by n), rank() over (order by e) from t order by 2;
+      n      | row_number | rank 
+-------------+------------+------
+ 9.0.0.0     |          1 |    1
+ 10.0.2.0/16 |          2 |    3
+ 10.0.2.0    |          3 |    5
+ 10.0.10.0   |          4 |    4
+ ::1         |          5 |    2
+             |          6 |    6
+(6 rows)
+
+select array_agg(n order by n), array_agg(e order by e desc) from t;
+                     array_agg                     |        array_agg        
+---------------------------------------------------+-------------------------
+ {9.0.0.0,10.0.2.0/16,10.0.2.0,10.0.10.0,::1,NULL} | {NULL,a,b,happy,ok,sad}
+(1 row)
+
+select n from t where n < '10.0.10.0' order by n;
+      n      
+-------------
+ 9.0.0.0
+ 10.0.2.0/16
+ 10.0.2.0
+(3 rows)
+
+select n from t where n between '9.0.0.0' and '10.0.9.0' order by n;
+      n      
+-------------
+ 9.0.0.0
+ 10.0.2.0/16
+ 10.0.2.0
+(3 rows)
+
+select greatest(n, '10.0.3.0'), least(e, 'ok') from t order by n;
+ greatest  | least 
+-----------+-------
+ 10.0.3.0  | sad
+ 10.0.3.0  | ok
+ 10.0.3.0  | ok
+ 10.0.10.0 | ok
+ ::1       | ok
+ 10.0.3.0  | ok
+(6 rows)
+
+select distinct n from t order by n;
+      n      
+-------------
+ 9.0.0.0
+ 10.0.2.0/16
+ 10.0.2.0
+ 10.0.10.0
+ ::1
+ 
+(6 rows)
+
+select n from t union select '10.0.5.0' order by n;
+      n      
+-------------
+ 9.0.0.0
+ 10.0.2.0/16
+ 10.0.2.0
+ 10.0.5.0
+ 10.0.10.0
+ ::1
+ 
+(7 rows)
+
+select e, n from t order by e, n;
+   e   |      n      
+-------+-------------
+ sad   | 9.0.0.0
+ ok    | ::1
+ happy | 10.0.2.0/16
+ b     | 10.0.10.0
+ a     | 10.0.2.0
+       | 
+(6 rows)
+
+select x from (select e as x from t) s order by x;
+   x   
+-------
+ sad
+ ok
+ happy
+ b
+ a
+ 
+(6 rows)
+
+select x from (select max(e) as x from t group by e) s order by x;
+   x   
+-------
+ sad
+ ok
+ happy
+ b
+ a
+ 
+(6 rows)
+
+select coalesce(e, 'ok') as x from t order by x;
+   x   
+-------
+ sad
+ ok
+ ok
+ happy
+ b
+ a
+(6 rows)
+
+select coalesce(e, 'ok') as x from t order by coalesce(e, 'ok');
+   x   
+-------
+ sad
+ ok
+ ok
+ happy
+ b
+ a
+(6 rows)
+
+select n from t where n > all (select c from t where c < '10.0.0.0') order by n;
+      n      
+-------------
+ 10.0.2.0/16
+ 10.0.2.0
+ 10.0.10.0
+ ::1
+(4 rows)
+
+select percentile_disc(0.5) within group (order by n), percentile_disc(0.5) within group (order by e) from t;
+ percentile_disc | percentile_disc 
+-----------------+-----------------
+ 10.0.2.0        | happy
+(1 row)
+
+set enable_hashjoin = off; set enable_nestloop = off;
+SET
+SET
+select a.n from t a join t b on a.n = b.n order by 1;
+      n      
+-------------
+ 9.0.0.0
+ 10.0.2.0/16
+ 10.0.2.0
+ 10.0.10.0
+ ::1
+(5 rows)
+
+select a.e from t a join t b on a.e = b.e order by 1;
+   e   
+-------
+ sad
+ ok
+ happy
+ b
+ a
+(5 rows)
+
+reset all;
+RESET
+select count(*), n from t group by n order by n;
+ count |      n      
+-------+-------------
+     1 | 9.0.0.0
+     1 | 10.0.2.0/16
+     1 | 10.0.2.0
+     1 | 10.0.10.0
+     1 | ::1
+     1 | 
+(6 rows)
+
+select n, count(*) from (select n from t union all select c from t) s group by n order by n;
+      n      | count 
+-------------+-------
+ 9.0.0.0     |     2
+ 10.0.0.0/16 |     1
+ 10.0.2.0/16 |     1
+ 10.0.2.0    |     2
+ 10.0.10.0   |     2
+ ::1         |     2
+             |     2
+(7 rows)
+
+select t.n, u.c from t join t u on t.n = u.c order by 1, 2;
+     n     |      c       
+-----------+--------------
+ 9.0.0.0   | 9.0.0.0/32
+ 10.0.2.0  | 10.0.2.0/32
+ 10.0.10.0 | 10.0.10.0/32
+ ::1       | ::1/128
+(4 rows)
+
+select t.n, u.c from t left join t u on t.n < u.c order by 1, 2;
+      n      |      c       
+-------------+--------------
+ 9.0.0.0     | 10.0.0.0/16
+ 9.0.0.0     | 10.0.2.0/32
+ 9.0.0.0     | 10.0.10.0/32
+ 9.0.0.0     | ::1/128
+ 10.0.2.0/16 | 10.0.2.0/32
+ 10.0.2.0/16 | 10.0.10.0/32
+ 10.0.2.0/16 | ::1/128
+ 10.0.2.0    | 10.0.10.0/32
+ 10.0.2.0    | ::1/128
+ 10.0.10.0   | ::1/128
+ ::1         | 
+             | 
+(12 rows)
+
+select n from t where n in ('10.0.2.0', '::1', '9.0.0.0/32') order by n;
+    n     
+----------
+ 9.0.0.0
+ 10.0.2.0
+ ::1
+(3 rows)
+
+select n from t where n = any (array['10.0.2.0', '::1']::inet[]) order by n;
+    n     
+----------
+ 10.0.2.0
+ ::1
+(2 rows)
+
+select n from t where n in (select c from t) order by n;
+     n     
+-----------
+ 9.0.0.0
+ 10.0.2.0
+ 10.0.10.0
+ ::1
+(4 rows)
+
+select n from t where n not in (select c from t where c is not null) order by n;
+      n      
+-------------
+ 10.0.2.0/16
+(1 row)
+
+select n, e from t where (n, e) > ('10.0.2.0', 'ok') order by n;
+     n     | e  
+-----------+----
+ 10.0.2.0  | a
+ 10.0.10.0 | b
+ ::1       | ok
+(3 rows)
+
+select n, e from t where row(n, e) = row('10.0.2.0'::inet, 'a'::mood);
+    n     | e 
+----------+---
+ 10.0.2.0 | a
+(1 row)
+
+select e from t where e > 'ok' order by e;
+   e   
+-------
+ happy
+ b
+ a
+(3 rows)
+
+select e from t where e in ('ok', 'a') order by e;
+ e  
+----
+ ok
+ a
+(2 rows)
+
+select e, count(*) from (select e from t union all select 'ok') s group by e order by e;
+   e   | count 
+-------+-------
+ sad   |     1
+ ok    |     2
+ happy |     1
+ b     |     1
+ a     |     1
+       |     1
+(6 rows)
+
+select e from t union select 'happy' order by 1;
+   e   
+-------
+ sad
+ ok
+ happy
+ b
+ a
+ 
+(6 rows)
+
+select a.e from t a join (select 'ok'::mood as x union all select 'a') b on a.e = b.x order by 1;
+ e  
+----
+ ok
+ a
+(2 rows)
+
+select a.e, b.x from t a join (select max(e) as x from t group by e) b on a.e >= b.x order by 1, 2;
+   e   |   x   
+-------+-------
+ sad   | sad
+ ok    | sad
+ ok    | ok
+ happy | sad
+ happy | ok
+ happy | happy
+ b     | sad
+ b     | ok
+ b     | happy
+ b     | b
+ a     | sad
+ a     | ok
+ a     | happy
+ a     | b
+ a     | a
+(15 rows)
+
+select first_value(e) over (order by e desc nulls last), e from t order by e;
+ first_value |   e   
+-------------+-------
+ a           | sad
+ a           | ok
+ a           | happy
+ a           | b
+ a           | a
+ a           | 
+(6 rows)
+
+select max(e) filter (where e < 'a'), min(n) filter (where n > '9.0.0.0') from t;
+ max |     min     
+-----+-------------
+ b   | 10.0.2.0/16
+(1 row)
+
+select nullif(e, 'ok') is null as a, e is distinct from 'ok' as b, e = 'ok'::mood as c, n is distinct from '10.0.2.0'::cidr as d from t order by e;
+ a | b | c | d 
+---+---+---+---
+ f | t | f | t
+ t | f | t | t
+ f | t | f | t
+ f | t | f | t
+ f | t | f | f
+ t | t |   | t
+(6 rows)
+
+select case n when '10.0.2.0/32' then 1 else 2 end as x from t order by n;
+ x 
+---
+ 2
+ 2
+ 1
+ 2
+ 2
+ 2
+(6 rows)
+
+create table tp (n inet, i int) partition by range (n);
+CREATE TABLE
+create table tp1 partition of tp for values from ('9.0.0.0') to ('10.0.9.0');
+CREATE TABLE
+create table tp2 partition of tp for values from ('10.0.9.0') to ('::1');
+CREATE TABLE
+insert into tp select n, row_number() over (order by n) from t where n < '::1';
+INSERT 0 4
+select tableoid::regclass, * from tp order by n;
+ tableoid |      n      | i 
+----------+-------------+---
+ tp1      | 9.0.0.0     | 1
+ tp1      | 10.0.2.0/16 | 2
+ tp1      | 10.0.2.0    | 3
+ tp2      | 10.0.10.0   | 4
+(4 rows)
+
+create index on t (n); create index on t (e);
+CREATE INDEX
+CREATE INDEX
+set enable_seqscan = off; set enable_sort = off;
+SET
+SET
+select n from t order by n;
+      n      
+-------------
+ 9.0.0.0
+ 10.0.2.0/16
+ 10.0.2.0
+ 10.0.10.0
+ ::1
+ 
+(6 rows)
+
+select n from t where n > '9.0.0.0' order by n;
+      n      
+-------------
+ 10.0.2.0/16
+ 10.0.2.0
+ 10.0.10.0
+ ::1
+(4 rows)
+
+select max(n), min(e) from t;
+ max | min 
+-----+-----
+ ::1 | sad
+(1 row)
+
+select e from t order by e desc;
+   e   
+-------
+ 
+ a
+ b
+ happy
+ ok
+ sad
+(6 rows)
+
+select greatest(e, 'ok'::mood), least(n, c) from t order by e;
+ greatest |    least    
+----------+-------------
+ ok       | 9.0.0.0
+ ok       | ::1
+ happy    | 10.0.0.0/16
+ b        | 10.0.10.0
+ a        | 10.0.2.0
+ ok       | 
+(6 rows)
+
+select array_agg(e order by e) = array['sad', 'ok', 'happy', 'b', 'a', null]::mood[] from t;
+ ?column? 
+----------
+ t
+(1 row)
+
+update t set e = 'b' where e > 'happy' returning e;
+ e 
+---
+ b
+ b
+(2 rows)
+
+UPDATE 2
