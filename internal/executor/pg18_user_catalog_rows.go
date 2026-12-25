@@ -1622,7 +1622,7 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		NewBoolDatum(idx.IsImmediate()),                   // indimmediate (M0134-0161)
 		NewBoolDatum(idx.IsClustered),                     // indisclustered (DU-002 slice 320)
 		NewBoolDatum(!idx.Invalid),                        // indisvalid (M0148-0001c3a8a)
-		NewBoolDatum(false),                               // indcheckxmin
+		NewBoolDatum(idx.CheckXmin != 0),                  // indcheckxmin
 		NewBoolDatum(!idx.NotReady),                       // indisready
 		NewBoolDatum(true),                                // indislive
 		NewBoolDatum(idx.IsReplicaIdentity),               // indisreplident (DU-002 slice 306)
