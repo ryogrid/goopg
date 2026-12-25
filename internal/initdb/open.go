@@ -112,6 +112,8 @@ type Runtime struct {
 	// immediate`), mirroring upstream's immediate (SIGQUIT) shutdown.
 	// (M0110-0004 / RW-002 b.)
 	immediateShutdown bool
+
+	replayWritesForks *atomic.Bool
 	// shutdownCheckpointDone records that ShutdownCheckpoint already wrote
 	// the final checkpoint, so Close does not write a second one.
 	shutdownCheckpointDone bool
@@ -829,6 +831,10 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// heap_delete, heap_update test PageIsAllVisible under the same buffer
 	// lock). Redo then clears them too.
 	vm := storage.NewVisibilityMap()
+	// replayWritesForks: the server runs in recovery, and redo writes the _vm and
+	// _fsm files through the storage manager. A save replaces the file, and redo
+	// would go on writing to the old one.
+	replayWritesForks := new(atomic.Bool)
 	visibleCleared := func(rel storage.RelFileNode, blk storage.BlockNumber) bool {
 		return vm.AllVisible(rel, blk)
 	}
@@ -1191,6 +1197,19 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	}
 	mgr.OnBlockWritten = func(rel storage.RelFileNode, blk storage.BlockNumber) {
 		pool.InvalidateBlock(storage.BufferTag{Rel: rel, Block: blk})
+		if rel.Fork == storage.VisibilityMapFork { // only replay writes the fork this way
+			page := make(storage.Page, storage.BlockSize)
+			if err := mgr.ReadBlock(rel, blk, page); err != nil {
+				clear(page) // no bits: the queries look at the heap
+			}
+			vm.ReplayPage(rel, blk, page)
+		}
+	}
+	mgr.OnForkTruncated = func(rel storage.RelFileNode, n storage.BlockNumber) {
+		pool.ReplayTruncated(rel, n)
+		if rel.Fork == storage.VisibilityMapFork {
+			vm.ReplayTruncate(rel, n)
+		}
 	}
 	// M0092-0005 / M0107-0005 / probe-audit 2026-08-26: BufferPin wait-event
 	// hook. Wired unconditionally so a runtime `SET track_io_timing` takes
@@ -2791,8 +2810,10 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			// covers: replay starts at the redo pointer and applies only the
 			// map changes logged after it. A failed save fails the
 			// checkpoint, which then leaves the redo pointer where it was.
-			if err := vm.VMSaveForks(abs, nil); err != nil {
-				return err
+			if !replayWritesForks.Load() {
+				if err := vm.VMSaveForks(abs, nil); err != nil {
+					return err
+				}
 			}
 			if vmLogging.Load() && !vmCapability.Load() {
 				if err := addGoopgFeature(abs, storage.VMWALLoggedFeature); err != nil {
@@ -3380,6 +3401,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// The promotion leaves recovery mode before its end-of-recovery
 	// checkpoint.
 	cp.SetRecoveryMode(standby || recovery)
+	replayWritesForks.Store(standby || recovery)
 	// CheckPointGuts: CheckPointReplicationOrigin, then CheckPointTwoPhase.
 	// The origin file names no commit that is not flushed (XLogFlush of each
 	// origin's local_lsn). M0149-0056d.
@@ -3412,6 +3434,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		MultiXact:      mxStore,
 		FSM:            storage.NewFSM(),
 		VM:             vm,
+
+		replayWritesForks: replayWritesForks,
 	}
 	rt.RecoveredPrepared = recoveredPrepared
 	xlog.NewDecodingHistory(cat, pubsub, walWriter, slotsReg)
@@ -4714,6 +4738,30 @@ func (r *Runtime) SaveCatalog() error {
 	return nil
 }
 
+func (r *Runtime) recoveryOwnsForks() bool {
+	return r.replayWritesForks != nil && r.replayWritesForks.Load()
+}
+
+// ReloadForkMaps reads the visibility and free space maps again at the end of a
+// recovery that ran with the server up: replay kept the forks up to date, and
+// from now on a change that the maps do not know would not reach them (a
+// database copied by CREATE DATABASE, for example).
+func (r *Runtime) ReloadForkMaps() error {
+	if r.VM == nil || r.FSM == nil || r.StorageMgr == nil {
+		return nil
+	}
+	if err := r.VM.VMLoadForks(r.DataDir, r.StorageMgr.ChecksumsEnabled()); err != nil {
+		return err
+	}
+	if err := r.FSM.FSMLoadForks(r.DataDir); err != nil {
+		return err
+	}
+	if r.replayWritesForks != nil {
+		r.replayWritesForks.Store(false)
+	}
+	return nil
+}
+
 // SaveVM writes the runtime's VisibilityMap state to
 // `<DataDir>/global/pg_vm_state.bin` atomically (temp file +
 // rename). Callers — typically the graceful-shutdown defer in
@@ -4721,7 +4769,7 @@ func (r *Runtime) SaveCatalog() error {
 // VM bits survive a clean restart. Returns nil when r or VM
 // is nil, mirroring SaveCatalog's nil-safety. (M0080-0003.)
 func (r *Runtime) SaveVM() error {
-	if r == nil || r.VM == nil {
+	if r == nil || r.VM == nil || r.recoveryOwnsForks() {
 		return nil
 	}
 	return r.VM.VMSaveForks(r.DataDir, nil)
@@ -4731,7 +4779,7 @@ func (r *Runtime) SaveVM() error {
 // files under base/<dbOid>/ (PG-compatible format). Same shape
 // as SaveVM. (M0130-S1.)
 func (r *Runtime) SaveFSM() error {
-	if r == nil || r.FSM == nil {
+	if r == nil || r.FSM == nil || r.recoveryOwnsForks() {
 		return nil
 	}
 	return r.FSM.FSMSaveForks(r.DataDir, nil)
