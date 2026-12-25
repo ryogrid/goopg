@@ -3288,6 +3288,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		node = selectSrfPending
 		ps = selectSrfPending
 		ctx = newResolveContext(nil, selectSrfPending.schema, plannerSet)
+		ctx.parent = planParentOf(cat)
 		ctx.cat = cat
 		ctx.upper = upper
 		// A-01(ii) cut 2: rebuilt contexts keep the statement scope.
@@ -7271,6 +7272,9 @@ func resolveLimit(e parser.Expr, ctx *resolveContext, cat catalog.Catalog, claus
 	if ctx.cat == nil { // above an aggregate or a window function
 		c := *ctx
 		c.cat = cat
+		if c.parent == nil {
+			c.parent = planParentOf(cat)
+		}
 		ctx = &c
 	}
 	r, err := resolveExpr(e, ctx)
