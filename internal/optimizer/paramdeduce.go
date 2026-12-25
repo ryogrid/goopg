@@ -205,3 +205,30 @@ func deduceRow(t ParamTyper, op parser.OpCode, l *RowExpr, right Expr) {
 		deduceNode(t, &BinaryOp{Op: op, Left: l.Elems[i], Right: r.Elems[i]})
 	}
 }
+
+// deduceSetOpParams gives a parameter that is a column of one branch of a set
+// operation the type of the other branch, text if that is unknown as well.
+func deduceSetOpParams(cat catalog.Catalog, left, right Node, n int) {
+	t := paramTyper(cat)
+	if t == nil {
+		return
+	}
+	column := func(n Node, i int) (p *ParamRef, typ catalog.Type) {
+		if pr, ok := n.(*Project); ok {
+			if p = openParam(t, pr.Targets[i]); p != nil || isUntypedLiteral(pr.Targets[i]) {
+				return p, catalog.Type{Name: "text"}
+			}
+		}
+		return nil, n.Output()[i].Type
+	}
+	for i := 0; i < n; i++ {
+		lp, lt := column(left, i)
+		rp, rt := column(right, i)
+		if lp != nil {
+			t.Settle(lp.Number, rt)
+		}
+		if rp != nil {
+			t.Settle(rp.Number, lt)
+		}
+	}
+}

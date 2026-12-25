@@ -1486,6 +1486,7 @@ func setOpCommonTypeName(l, r string) (string, bool) {
 func setOpUnifyBranches(cat catalog.Catalog, what string, pos int, left, right Node) (Node, Node, error) {
 	ls, rs := left.Output(), right.Output()
 	n := min(len(ls), len(rs))
+	deduceSetOpParams(cat, left, right, n)
 	common := make([]string, n)
 	anyLeft, anyRight := false, false
 	for i := 0; i < n; i++ {
