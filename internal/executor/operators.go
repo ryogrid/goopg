@@ -389,6 +389,12 @@ type projectOp struct {
 	// colRef[i] is target i's input column when the target is a bare
 	// ColumnRef, else -1 (projectColRefs; filled on first Next).
 	colRef []int
+	// varying are the targets that can differ from row to row. The others,
+	// constants and columns that a foreign scan leaves NULL, are evaluated for
+	// the first row after Open only: the row of a partition's foreign join has
+	// all columns of its tables, of which the query needs a few.
+	varying []int
+	first   bool
 	// fast holds the targets compiled for evalFastExpr, target i rooted at
 	// fastIdx[i] (filled on first Next, kept across re-Opens). Before
 	// M0122-0012 slice 70 every non-column target ran evalExprSlot per
@@ -430,6 +436,30 @@ func projectColRefs(targets []optimizer.Expr) []int {
 	return refs
 }
 
+// projectVarying lists the targets for projectOp.varying.
+func projectVarying(targets []optimizer.Expr, child Operator) []int {
+	if io, ok := child.(*instrumentedOp); ok {
+		child = io.inner
+	}
+	var needed []bool
+	if scan, ok := child.(*foreignScanOp); ok && scan.plan.Operation == optimizer.ForeignSelect && len(scan.plan.Virtual) == 0 {
+		needed = scan.plan.Needed
+	}
+	out := make([]int, 0, len(targets))
+	for i, t := range targets {
+		switch x := t.(type) {
+		case *optimizer.IntegerConst, *optimizer.NumericConst, *optimizer.StringConst, *optimizer.BooleanConst, *optimizer.NullConst:
+			continue
+		case *optimizer.ColumnRef:
+			if x.Index >= 0 && x.Index < len(needed) && !needed[x.Index] {
+				continue
+			}
+		}
+		out = append(out, i)
+	}
+	return out
+}
+
 func newProjectOp(plan *optimizer.Project, child Operator) *projectOp {
 	return &projectOp{child: child, targets: plan.Targets, schema: plan.Output(), ownNulls: plan.OwnNulls}
 }
@@ -442,6 +472,7 @@ func (o *projectOp) Open(ctx *Context) error {
 	if exprTreeUsesCTID(o.targets...) {
 		markSortWantCTIDs(o.child)
 	}
+	o.first = true
 	if cap(o.out) < len(o.targets) {
 		o.out = acquireRow(len(o.targets))
 	} else {
@@ -481,12 +512,22 @@ func (o *projectOp) Next() (TupleSlot, error) {
 		for i, t := range o.targets {
 			o.fastIdx[i] = o.fast.buildExprCtx(t, o.ctx)
 		}
+		o.varying = projectVarying(o.targets, o.child)
+		o.first = true
 	}
 	var inRow Row
 	if ms, ok := inSlot.(*MaterializedSlot); ok {
 		inRow = ms.row
 	}
-	for i := range o.targets {
+	n := len(o.varying)
+	if o.first {
+		n = len(o.targets)
+	}
+	for k := range n {
+		i := k
+		if !o.first {
+			i = o.varying[k]
+		}
 		if o.live != nil && !o.live[i] {
 			continue
 		}
@@ -508,6 +549,7 @@ func (o *projectOp) Next() (TupleSlot, error) {
 		}
 		o.out[i] = v
 	}
+	o.first = false
 	if o.ownNulls {
 		for i := range o.out {
 			if o.out[i].IsNullExtended() {

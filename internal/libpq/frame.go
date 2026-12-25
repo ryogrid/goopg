@@ -55,6 +55,9 @@ func NewFrameReader(r io.Reader) *FrameReader {
 	}
 }
 
+// Reader gives what follows the last frame, for a caller that reads the rest itself.
+func (fr *FrameReader) Reader() io.Reader { return fr.r }
+
 // NewFrameReaderWithLimit wraps r with a custom regular-message payload limit.
 // Use in tests to exercise the overflow path without sending multi-MiB messages.
 func NewFrameReaderWithLimit(r io.Reader, maxPayload int) *FrameReader {
