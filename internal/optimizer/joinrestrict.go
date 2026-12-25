@@ -168,6 +168,8 @@ type restrictInfo struct {
 	// clause applies only at a join one of whose inputs is exactly this
 	// relation (M0146-0127, semiecderive.go).
 	onlyBesideRel RelSet
+	// flipOf is the clause that this one is written the other way round.
+	flipOf *restrictInfo
 
 	// delayed marks a condition written above an outer join whose nullable side
 	// it reads (delayedquals.go): relids has both sides of that join, reads
@@ -470,7 +472,7 @@ func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []le
 // dropVolatileKeys makes an equality with a volatile function an ordinary
 // condition: check_mergejoinable and check_hashjoinable (initsplan.c). As a key
 // it would be computed once for each input row, not for each pair. Such a
-// clause is in no equivalence class (ecMemberIdent takes no function call).
+// clause is in no equivalence class (ecMemberIdent takes no volatile function).
 func (l *restrictInfoList) dropVolatileKeys(cat catalog.Catalog) {
 	for _, ri := range l.all {
 		if ri.isEquijoin && exprListHasVolatileBuiltin([]Expr{ri.clause}, cat) {
@@ -763,6 +765,9 @@ func (l *restrictInfoList) equivClassJoinClause(id int, outer, inner RelSet, bas
 	if len(om) == 0 || len(im) == 0 || !l.allEquated(om) || !l.allEquated(im) {
 		return nil
 	}
+	// A column goes before an expression on each side: best_score of
+	// generate_join_implied_equalities_normal.
+	o, i := preferredMember(om), preferredMember(im)
 	for _, ri := range base {
 		if ri.ecID != id || !ri.isEquijoin {
 			continue
@@ -772,13 +777,29 @@ func (l *restrictInfoList) equivClassJoinClause(id int, outer, inner RelSet, bas
 			continue
 		}
 		switch {
-		case li == om[0] && rid == im[0]:
+		case li == o && rid == i:
 			return ri
-		case li == im[0] && rid == om[0]:
+		case li == i && rid == o:
 			return l.flipped(ri)
 		}
 	}
 	return nil
+}
+
+// preferredMember is the first column among ms, or the first member.
+func preferredMember(ms []columnIdent) columnIdent {
+	if i := slices.IndexFunc(ms, func(m columnIdent) bool { return !m.isExpr() }); i > 0 {
+		return ms[i]
+	}
+	return ms[0]
+}
+
+// written is ri, or the clause that it is another way to write.
+func (ri *restrictInfo) written() *restrictInfo {
+	if ri.flipOf != nil {
+		return ri.flipOf
+	}
+	return ri
 }
 
 // allEquated reports whether every pair of ms is equated by a clause.
@@ -872,6 +893,7 @@ func (l *restrictInfoList) flipped(ri *restrictInfo) *restrictInfo {
 		ecID:        ri.ecID,
 		// M0146-0127: the flipped clause reads the same RHS columns.
 		onlyBesideRel: ri.onlyBesideRel,
+		flipOf:        ri,
 	}
 	if l.flips == nil {
 		l.flips = map[*restrictInfo]*restrictInfo{}

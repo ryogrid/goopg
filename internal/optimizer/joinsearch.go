@@ -528,6 +528,7 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			// The same widths unsummed, for the build-side narrowing
 			// (see RelOptInfo.ColVarBytes).
 			rel.ColVarBytes = tableColVarBytes(st)
+			rel.Width = columnsWidth(leaf.Output(), rel.ColVarBytes)
 		}
 		// `rel->consider_startup = (root->tuple_fraction > 0)`
 		// (relnode.c:211): a fast start is worth keeping paths for exactly when

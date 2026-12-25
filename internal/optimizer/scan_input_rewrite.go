@@ -451,12 +451,12 @@ func findSeqScanOfColumn(n Node, col *ColumnRef, topParent *Filter) (*SeqScan, s
 			n, at = x.Child, c.Index
 		case *Join:
 			nullable := x.Type == JoinTypeFull
-			if left := len(x.Left.Output()); at < left {
+			if left := x.leftOutputWidth(); at < left {
 				n, below.field = x.Left, "Left"
 				nullable = nullable || x.Type == JoinTypeRight
 			} else {
 				n, at, below.field = x.Right, at-left, "Right"
-				nullable = nullable || x.Type != JoinTypeInner && x.Type != JoinTypeCross && x.Type != JoinTypeRight
+				nullable = nullable || x.Type != JoinTypeInner && x.Type != JoinTypeCross && x.Type != JoinTypeRight && !x.Type.IsRightSemiAnti()
 			}
 			if nullable {
 				return nil, scanParentRef{}, false

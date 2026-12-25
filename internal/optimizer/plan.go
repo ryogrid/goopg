@@ -1728,6 +1728,14 @@ func (t JoinType) IsRightSemiAnti() bool {
 	return t == JoinTypeRightSemi || t == JoinTypeRightAnti
 }
 
+// leftOutputWidth is the number of columns of the left side in the output of j.
+func (j *Join) leftOutputWidth() int {
+	if j.Left == nil || j.Type.IsRightSemiAnti() {
+		return 0
+	}
+	return len(j.Left.Output())
+}
+
 // JoinAlgo is the physical algorithm the executor uses for a Join.
 // v0 has three: nested-loop (the universal fallback), hash join
 // (used for INNER/LEFT equality joins with disjoint-side keys),

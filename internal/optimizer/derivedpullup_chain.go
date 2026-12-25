@@ -1048,6 +1048,8 @@ func (s *rtableScope) addChain(p *chainPullup) {
 	s.chainNames = p.next
 }
 
+func (s *rtableScope) hasPlaceHolders() bool { return s != nil && len(s.holders) > 0 }
+
 // addMarkerNames adds the columns that the PlaceHolders are made with to those that
 // the query reads.
 func (s *rtableScope) addMarkerNames(needed map[string]bool) {

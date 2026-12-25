@@ -72,6 +72,9 @@ type targetLevel struct {
 	// attrs are the columns in the order in which PostgreSQL enters them in the
 	// target lists of the relations, once a join needs that.
 	attrs map[RelOutput]int
+	// parents are the keys of attrs that stand for the columns of other members of
+	// an Append of partial groups.
+	parents map[RelOutput]RelOutput
 	// labels are the columns that the node above sorts or groups by.
 	labels []OutputEntry
 	// windows are the keys of all windows and groups, below the first WindowAgg.
@@ -1167,8 +1170,7 @@ func markEntry(c RelOutput) OutputEntry {
 	return OutputEntry{Column: c}
 }
 
-// attr is the key of e in targetLevel.attrs: a row that a UNION ALL returns is a
-// column too.
+// attr is the column that e is: a row that a UNION ALL returns is one, too.
 func (e OutputEntry) attr() RelOutput {
 	if u, ok := e.Home.(*SetOp); ok && e.Expr != nil {
 		return RelOutput{Rel: u, Column: "*"}
@@ -1222,7 +1224,7 @@ func (w *targetWalker) ordered(list []OutputEntry, joined *ForeignScan, keep fun
 		}
 	}
 	at := func(e OutputEntry) int {
-		if i, ok := w.level.attrs[e.attr()]; ok {
+		if i, ok := w.level.attrs[w.attr(e)]; ok {
 			return i
 		}
 		return len(w.level.attrs)
@@ -1803,21 +1805,51 @@ func tableDropsColumn(t *catalog.Table) bool {
 	return t == nil || t.ForeignDroppedColumn || len(t.DroppedBefore) > 0 || slices.ContainsFunc(t.Columns, func(c catalog.Column) bool { return c.Dropped })
 }
 
+// plain adds the columns of relations that e is computed from.
+func (w *targetWalker) plain(list []OutputEntry, e OutputEntry) []OutputEntry {
+	if e.Home == nil || e.attr() != e.Column {
+		return addEntries(list, e)
+	}
+	for _, r := range w.inputs(nil, e, e.Home) {
+		list = w.plain(list, r)
+	}
+	return list
+}
+
+// sameAttrs makes the columns of the member m of an Append those of its first
+// member for targetLevel.attrs: PostgreSQL translates the target lists of the
+// parents.
+func (w *targetWalker) sameAttrs(m, first Node, columns int) {
+	if w.level.parents == nil {
+		w.level.parents = map[RelOutput]RelOutput{}
+	}
+	for i := range columns {
+		from, to := w.plain(nil, w.source(first, i)), w.plain(nil, w.source(m, i))
+		if len(from) != len(to) {
+			continue
+		}
+		for j := range to {
+			if a, b := w.attr(from[j]), to[j].attr(); a != b {
+				w.level.parents[b] = a
+			}
+		}
+	}
+}
+
+// attr is the key of e in targetLevel.attrs.
+func (w *targetWalker) attr(e OutputEntry) RelOutput {
+	if p, ok := w.level.parents[e.attr()]; ok {
+		return p
+	}
+	return e.attr()
+}
+
 // attrs numbers the columns in the order in which they get into the target lists
 // of their relations: those of the select list, then those of the join clauses
 // as written (build_base_rel_tlists, deconstruct_jointree).
 func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]int {
 	var list []OutputEntry
-	var plain func(OutputEntry)
-	plain = func(e OutputEntry) {
-		if e.Home == nil || e.attr() != e.Column {
-			list = addEntries(list, e)
-			return
-		}
-		for _, r := range w.inputs(nil, e, e.Home) {
-			plain(r)
-		}
-	}
+	plain := func(e OutputEntry) { list = w.plain(list, e) }
 	if row, ok := changedRowOf(w.level.root); !ok || row.rows == nil { // or need has all of them
 		for _, e := range w.all(w.level.root) {
 			plain(e)
@@ -1866,8 +1898,8 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 	}
 	out := map[RelOutput]int{}
 	for _, e := range list {
-		if _, ok := out[e.attr()]; !ok && !w.late[e.Column] {
-			out[e.attr()] = len(out)
+		if _, ok := out[w.attr(e)]; !ok && !w.late[e.Column] {
+			out[w.attr(e)] = len(out)
 		}
 	}
 	return out
@@ -1919,7 +1951,16 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 	out = w.sortKeys(out, x.MergeKeys, x)
 	defer func(old bool) { w.joinedMembers = old }(w.joinedMembers)
 	w.joinedMembers = w.joinedMembers || len(x.PartitionwiseParents) > 1
-	for _, m := range AppendMembers(x) {
+	members := AppendMembers(x)
+	if len(members) == 0 {
+		return out
+	}
+	if partial, ok := projector(members[0]).(*Aggregate); ok && partial.Mode == AggModePartial {
+		for _, m := range members[1:] {
+			w.sameAttrs(m, members[0], len(columns))
+		}
+	}
+	for _, m := range members {
 		var list []OutputEntry
 		for _, e := range out {
 			if e.Home == Node(x) { // computed by each member

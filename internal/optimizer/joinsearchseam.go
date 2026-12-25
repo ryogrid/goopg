@@ -974,6 +974,9 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			links = append(links, lk)
 		}
 		derived, redundant := deriveOuterLinkConstants(links, conjuncts, spans, outerRefs)
+		derived = slices.DeleteFunc(derived, func(d Expr) bool { // pushValuesIntoSublinks
+			return slices.ContainsFunc(conjuncts, func(c Expr) bool { return exprEqual(c, d) })
+		})
 		conjuncts = append(slices.DeleteFunc(conjuncts, func(c Expr) bool { return redundant[c] }), derived...)
 	}
 	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, !ctx.existsSublinkBody, leafRangeRelSet(nReal, len(scans))|outerNullable)
@@ -1223,6 +1226,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			return node, pred, false
 		}
 		bindings[i] = b
+		locals.byBinding[i] = withoutSubqueryChecks(locals.byBinding[i], b)
 		var local Expr
 		if preds := locals.byBinding[i]; len(preds) > 0 {
 			local = combineAnd(preds)

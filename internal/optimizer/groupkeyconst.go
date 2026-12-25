@@ -371,6 +371,20 @@ func itemPinned(item parser.Expr, s *parser.SelectStmt, classes *columnClasses, 
 	return err == nil && classes.constantKey(r, ctx.cat)
 }
 
+// itemClass has the number of the columns that equal the column item of ORDER BY in
+// every row of the relations of ctx.
+func itemClass(item parser.Expr, s *parser.SelectStmt, classes *columnClasses, ctx *resolveContext) (int, bool) {
+	if classes == nil || !parserPseudoConstant(item) || s.GroupingSets != nil || s.SetOp != nil || s.SetOpOperand != nil {
+		return 0, false
+	}
+	r, err := resolveExpr(item, ctx)
+	col, ok := r.(*ColumnRef)
+	if err != nil || !ok {
+		return 0, false
+	}
+	return classes.find(col.Index), true
+}
+
 // constantTargets says which entries of the select list of s are redundant as
 // distinct keys: constants, and columns that a condition pins to one. If they all
 // are, PG's distinct_pathkeys is empty and

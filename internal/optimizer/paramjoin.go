@@ -160,7 +160,7 @@ func addParameterizedHashJoinPaths(s *searchCtx, joinrel, outer, inner *RelOptIn
 	outers := append([]*Path{outer.CheapestTotal}, outer.CheapestParameterized...)
 	inners := append([]*Path{inner.CheapestTotal}, inner.CheapestParameterized...)
 	var final *hashJoinFinalCostInput
-	bucket := -1.0
+	var bucket hashKeyBuckets
 	for _, o := range outers {
 		if o == nil || pathParamByRel(o, inner) || !paramJoinLeafOK(o) {
 			continue
@@ -180,7 +180,7 @@ func addParameterizedHashJoinPaths(s *searchCtx, joinrel, outer, inner *RelOptIn
 			if final == nil {
 				f := s.hashJoinFinalCostInputFor(joinrel, outer, inner, jt, keys, clauses)
 				final = &f
-				bucket = s.estimateHashBucketSize(keys, inner.Relids)
+				bucket = s.hashKeyBucketsOf(keys, inner.Relids)
 			}
 			rows := s.parameterizedJoinrelSize(joinrel, outer, inner, o, i, req, clauses, sjinfo)
 			// M0146-0135: the ppi clauses join the restrict list the
@@ -198,7 +198,7 @@ func addParameterizedHashJoinPaths(s *searchCtx, joinrel, outer, inner *RelOptIn
 				outputRows:       rows,
 				numHashClauses:   len(keys),
 				hashQualCost:     hashClausesPerTuple(cp, keys),
-				innerBucketSize:  bucket,
+				innerBuckets:     bucket,
 				final:            *final,
 				outerWidth:       pathWidth(o),
 				innerWidth:       pathWidth(i),
