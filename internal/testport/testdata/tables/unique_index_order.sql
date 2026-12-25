@@ -1,0 +1,10 @@
+create table t (a int, b int);
+create unique index z on t (a); create unique index b on t (a, b); create unique index c on t (b);
+insert into t values (1, 1);
+insert into t values (1, 1);
+insert into t values (2, 1);
+drop index z;
+insert into t values (1, 1);
+update t set a = 1 where false;
+insert into t values (3, 3);
+update t set a = 1, b = 1 where a = 3;

@@ -11984,7 +11984,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := checkArrayOperator(agg.cat, x.Pos(), parser.OpEq, lv, rv); err != nil {
 			return nil, err
 		}
-		if err := coerceLiterals(agg.cat, x.Pos(), "=", &lv, &rv); err != nil {
+		if err := coerceDistinct(agg.cat, x.Pos(), &lv, &rv); err != nil {
 			return nil, err
 		}
 		lv, rv = coerceComparisonOperands(lv, rv)
@@ -12082,7 +12082,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := checkArrayOperator(agg.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		}
-		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
+		if ok, err := markRowCompareSublink(agg.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		} else if ok {
 			// No operand coercion: the row is compared element by element.
@@ -12400,7 +12400,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if e, ok, err := resolveOverloadedOperator(win.input.cat, x.Pos(), x.Op, l, r); ok || err != nil {
 			return e, err
 		}
-		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
+		if ok, err := markRowCompareSublink(win.input.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		} else if ok {
 			// No operand coercion: the row is compared element by element.
@@ -12598,7 +12598,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		if err := coerceLiterals(win.input.cat, x.Pos(), "=", &lv, &rv); err != nil {
+		if err := coerceDistinct(win.input.cat, x.Pos(), &lv, &rv); err != nil {
 			return nil, err
 		}
 		lv, rv = coerceComparisonOperands(lv, rv)
@@ -21491,7 +21491,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := checkArrayOperator(ctx.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		}
-		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
+		if ok, err := markRowCompareSublink(ctx.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		} else if ok {
 			// No operand coercion: the row is compared element by element.
@@ -21794,7 +21794,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := checkArrayOperator(ctx.cat, x.Pos(), parser.OpEq, lv, rv); err != nil {
 			return nil, err
 		}
-		if err := coerceLiterals(ctx.cat, x.Pos(), "=", &lv, &rv); err != nil {
+		if err := coerceDistinct(ctx.cat, x.Pos(), &lv, &rv); err != nil {
 			return nil, err
 		}
 		lv, rv = coerceComparisonOperands(lv, rv)
