@@ -121,6 +121,36 @@ func TestSubscriptionApplyLocksHeld(t *testing.T) {
 	}
 }
 
+// waitWhileApplying waits until the subscriber has applied all WAL. How fast it
+// does depends on the host, so only a stop of the progress is a failure.
+func waitWhileApplying(t *testing.T, pub, sub *tapnode.Node) {
+	t.Helper()
+	const stalled = 90 * time.Second
+	target := pub.SafePSQL("postgres", "SELECT pg_current_wal_lsn()")
+	last, start, moved, shown := "", time.Now(), time.Now(), time.Now()
+	for {
+		// No row while the worker restarts.
+		got := pub.SafePSQL("postgres", "SELECT replay_lsn >= '"+target+"', replay_lsn FROM pg_stat_replication WHERE application_name = 'sub' AND replay_lsn IS NOT NULL")
+		if strings.HasPrefix(got, "t|") {
+			t.Logf("caught up after %v", time.Since(start).Round(time.Second))
+			return
+		}
+		if got != "" && got != last {
+			last, moved = got, time.Now()
+		}
+		if time.Since(shown) > 20*time.Second {
+			t.Logf("%v: replayed %s of %s", time.Since(start).Round(time.Second), got, target)
+			shown = time.Now()
+		}
+		if time.Since(moved) > stalled {
+			t.Fatalf("no progress for %v at %q, target %s; workers: %s; locks: %s", stalled, last, target,
+				sub.SafePSQL("postgres", "SELECT backend_type, state, wait_event_type, wait_event FROM pg_stat_activity WHERE backend_type LIKE 'logical replication%'"),
+				sub.SafePSQL("postgres", "SELECT pid, relation::regclass, locktype, mode, granted FROM pg_locks"))
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
 // A worker that waits for a lock shows it, can be stopped, obeys lock_timeout,
 // and sees a table as it is after the wait.
 func TestSubscriptionApplyLockWait(t *testing.T) {
@@ -337,10 +367,10 @@ func TestSubscriptionApplyLocksUnderLoad(t *testing.T) {
 					w.QuerySafe("TRUNCATE tr")
 				}
 			}
-			waitForSubCatchup(t, pub, "sub")
+			t.Logf("%d rounds", i)
+			waitWhileApplying(t, pub, sub)
 			close(stop)
 			load.Wait()
-			t.Logf("%d rounds", i)
 			for _, tbl := range []string{"q", "p", "r", "tr"} {
 				q := "SELECT count(*), coalesce(sum(a), 0), coalesce(sum(length(b)), 0) FROM " + tbl
 				if got, want := sub.SafePSQL("postgres", q), pub.SafePSQL("postgres", q); got != want {
