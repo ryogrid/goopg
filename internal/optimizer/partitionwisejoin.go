@@ -1181,8 +1181,12 @@ func (p *Path) pwFillSchema() map[int]SchemaColumn {
 	if p.Rel == nil {
 		return out
 	}
-	for _, rel := range p.Rel.baseMembers() {
+	members := p.Rel.baseMembers()
+	for _, rel := range members {
 		so, _ := appendRelLeaf(rel)
+		if so == nil && len(members) == 1 && len(p.pwParents) == 1 {
+			so = p.pwParents[0] // a partition of which one partition remains
+		}
 		if so == nil {
 			continue
 		}

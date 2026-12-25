@@ -1952,6 +1952,9 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 	defer func(old bool) { w.joinedMembers = old }(w.joinedMembers)
 	w.joinedMembers = w.joinedMembers || len(x.PartitionwiseParents) > 1
 	members := AppendMembers(x)
+	if len(members) == 0 {
+		return out
+	}
 	if partial, ok := projector(members[0]).(*Aggregate); ok && partial.Mode == AggModePartial {
 		for _, m := range members[1:] {
 			w.sameAttrs(m, members[0], len(columns))

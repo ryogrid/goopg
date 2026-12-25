@@ -3111,21 +3111,22 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// keys too, but explain.c prints no key line for a SetOp node
 		// (M0146-0005bg: TPC-DS Q38/Q87).
 		if len(p.MergeKeys) > 0 && p.Op != parser.SetOpIntersect && p.Op != parser.SetOpExcept {
-			if branches := setOpAppendBranches(p, nil); len(branches) > 0 {
+			full, ok := appendRelMergeKeyParts(p, reg, qualify)
+			if branches := setOpAppendBranches(p, nil); !ok && len(branches) > 0 {
 				keyNode, keys := branches[0], p.MergeKeys
 				if s, ok := keyNode.(*optimizer.Sort); ok && len(s.Keys) == len(keys) {
 					keyNode, keys = s.Child, s.Keys
 				}
-				full, ok := appendRelMergeKeyParts(p, reg, qualify)
-				if !ok {
-					// An expression over the rows of a table's members is one over the
-					// table.
-					if reg != nil {
-						reg.rowMerge = !p.IsUnionAllAppendRel() && !optimizer.GroupsMembers(p)
-						defer func() { reg.rowMerge = false }()
-					}
-					full, _ = sortKeyParts(keyNode, keys, reg, qualify)
+				// An expression over the rows of a table's members is one over the
+				// table.
+				if reg != nil {
+					reg.rowMerge = !p.IsUnionAllAppendRel() && !optimizer.GroupsMembers(p)
+					defer func() { reg.rowMerge = false }()
 				}
+				full, _ = sortKeyParts(keyNode, keys, reg, qualify)
+				ok = true
+			}
+			if ok { // or all the members were removed
 				*rows = append(*rows, Row{NewStringDatum(indent + "Sort Key: " + strings.Join(full, ", "))})
 			}
 		}
