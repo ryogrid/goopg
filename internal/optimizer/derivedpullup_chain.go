@@ -35,10 +35,12 @@ type chainLeaf struct {
 	quals []parser.Expr
 	// marks says that its tableoid is needed to see whether there is a row.
 	marks bool
+	// plain is its table if a column can be better than tableoid as a marker.
+	plain *catalog.Table
 }
 
 // rowMarker is a column that is not NULL in each row of a relation: a column of the
-// table that is NOT NULL, or tableoid.
+// table that is NOT NULL or that the nulling join compares, or tableoid.
 type rowMarker struct{ table, column string }
 
 const tableoidColumn = "tableoid"
@@ -48,7 +50,7 @@ const tableoidColumn = "tableoid"
 // better. A foreign table or a child of a table can have NULL in one that is NOT NULL.
 func markerOf(name string, item *qualItem, body *parser.SelectStmt, cat catalog.Catalog) rowMarker {
 	out, tbl := rowMarker{name, tableoidColumn}, item.table
-	if tbl.ForeignServerName != "" || len(tbl.PartitionKey) > 0 || len(item.rv.Columns) > 0 || hasInheritanceChildren(cat, tbl) {
+	if !plainForMarker(item, cat) {
 		return out
 	}
 	for _, c := range tbl.Columns {
@@ -69,6 +71,32 @@ func markerOf(name string, item *qualItem, body *parser.SelectStmt, cat catalog.
 		}
 	}
 	return out
+}
+
+func plainForMarker(item *qualItem, cat catalog.Catalog) bool {
+	tbl := item.table
+	return tbl.ForeignServerName == "" && len(tbl.PartitionKey) == 0 && len(item.rv.Columns) == 0 && !hasInheritanceChildren(cat, tbl)
+}
+
+// markedBy replaces tableoid as a marker of rel by a column that on, the condition of
+// the LEFT or RIGHT JOIN that can replace rel by NULLs, compares by a strict operator:
+// the column is not NULL in a row that has a partner.
+func (p *chainPullup) markedBy(rel *chainRel, on parser.Expr, cat catalog.Catalog) {
+	for i, m := range rel.markers {
+		tbl := p.leaves[m.table].plain
+		if tbl == nil || m.column != tableoidColumn {
+			continue
+		}
+		strict := collectNonNullableColumnKeys(on, map[string]*catalog.Table{m.table: tbl}, cat)
+		for _, c := range tbl.Columns {
+			// IS NOT NULL of a row looks at its columns.
+			if t := c.Type; strict[makeColKey(m.table, c.Name)] && !c.Dropped && !c.GeneratedVirtual && !t.IsArray && (isMachineIntTypeName(t.Name) || isHashSafeTypeName(t.Name)) {
+				rel.markers = slices.Clone(rel.markers)
+				rel.markers[i].column = c.Name
+				break
+			}
+		}
+	}
 }
 
 func (s *rtableScope) chainLeaf(rv parser.RangeVar) *chainLeaf {
@@ -391,6 +419,13 @@ func (p *chainPullup) chain(item parser.FromExpr, owner *derivedPullupCandidate,
 		if j.On = on; on == nil {
 			j.Type = parser.JoinCross
 		}
+		if j.Type == parser.JoinLeft || j.Type == parser.JoinRight {
+			for r := range seen {
+				if nullsAt[r] == i {
+					p.markedBy(&rels[r], on, cat)
+				}
+			}
+		}
 	}
 	for r := range rels {
 		if nullsAt[r] < len(joins) {
@@ -601,6 +636,9 @@ func (p *chainPullup) operand(rv parser.RangeVar, owner *derivedPullupCandidate,
 		}
 		if item.table != nil && item.table.View == nil && !item.table.Virtual {
 			rel.markers = []rowMarker{markerOf(name, item, owner.body, cat)}
+			if plainForMarker(item, cat) {
+				p.leaves[name].plain = item.table
+			}
 		}
 		owner.leaves = append(owner.leaves, name)
 		rv = parser.RangeVar{Schema: rv.Schema, Name: rv.Name, Alias: name, Subquery: rv.Subquery, Only: rv.Only}
