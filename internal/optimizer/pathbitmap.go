@@ -215,6 +215,10 @@ func (s *searchCtx) buildBitmapIndexChild(
 	if partialPredicate != nil && !partialPredicateProvenBy(partialPredicate, conjuncts) {
 		return nil
 	}
+	view := newExprKeyView(s.cat, tbl, idx, leaf, conjuncts)
+	if view != nil {
+		tbl, idx, conjuncts = view.table, view.index, view.conjuncts
+	}
 	indexClauses, qualSelectivity := matchBitmapIndexQuals(s.cat, idx, tbl, conjuncts, id)
 	// M0148-0001c3a6 (i): an equality the leading array merges belongs to
 	// the array's clause set (one path per index in PG).
@@ -325,7 +329,11 @@ func (s *searchCtx) buildBitmapIndexChild(
 	// Index geometry — same as the regular index scan cost model.
 	indexPages, indexTuples, treeHeight := estimateIndexGeometry(s.cat, idx, tbl, relTuples)
 
-	selectivity := qualSelectivity
+	clauses, named := indexClauses, idx
+	if view != nil {
+		clauses, named = view.leave(indexClauses), view.of
+	}
+	selectivity := withPartialPredicate(partialPredicate, clauses, leaf, qualSelectivity)
 	// The skip scan's descents and a reverted estimate's whole-index index
 	// side (btcostestimate's skip-array arm, as the plain skip path).
 	boundSel := 0.0
@@ -345,6 +353,8 @@ func (s *searchCtx) buildBitmapIndexChild(
 		selectivity:     selectivity,
 		correlation:     indexCorrelationFor(idx, leadingKeyStats(idx, tbl)),
 		totalTablePages: totalPages,
+
+		predicateInSelectivity: partialPredicate != nil,
 		// R1 (plan-parity-fix-take2): PG's cost_bitmap_heap_scan charges
 		// "the full freight for all the scan clauses" (assume-rechecked-
 		// always), so every local conjunct counts — not minus
@@ -366,9 +376,9 @@ func (s *searchCtx) buildBitmapIndexChild(
 		Cost:               idxCost,
 		IndexPathTotalCost: costIndexScan(s.cp, in).Total,
 		BitmapSelectivity:  selectivity,
-		IndexInfo:          idx,
+		IndexInfo:          named,
 		IndexScanDir:       NoMovementScanDirection,
-		IndexClauses:       indexClauses,
+		IndexClauses:       clauses,
 		PartialPredicate:   partialPredicate,
 		RequiredOuter:      0,
 		// create_bitmap_index_path: `rel->consider_parallel`. C-19a.

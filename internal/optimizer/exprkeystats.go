@@ -210,3 +210,19 @@ func (s *searchCtx) joinExprKey(e Expr, relids RelSet) (int, *exprKey) {
 	}
 	return i, findExprKey(keys, e, scanTable(leaf), func(cr *ColumnRef) string { return cr.Name })
 }
+
+// IsExprKeyColumn reports whether column stands for an expression that is a key of
+// an index of its table.
+func IsExprKeyColumn(column string) bool { return isExprKeyColumn(column) }
+
+// IsLeadingExprKey reports whether the first key of idx, an index of tbl, is the
+// expression that column stands for.
+func IsLeadingExprKey(cat catalog.Catalog, idx *catalog.Index, tbl *catalog.Table, column string) bool {
+	if len(idx.Columns) == 0 || idx.Columns[0] != "" {
+		return false
+	}
+	id, ok := indexExprID(cat, idx, 0, tbl)
+	keys := exprKeysOf(cat, tbl)
+	k := exprKeyByID(keys, id)
+	return ok && k >= 0 && keys[k].name == column
+}

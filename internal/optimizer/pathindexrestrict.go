@@ -28,6 +28,7 @@ package optimizer
 // range or SAOP column is not built yet — ledgered.
 
 import (
+	"slices"
 	"maps"
 	"sort"
 	"strings"
@@ -1007,6 +1008,12 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 	if view != nil {
 		clauses, named = view.leave(clauses), view.of
 	}
+	withPredicate := false
+	if named.HasPredicate {
+		if pred, err := ResolveIndexPredicateOf(cat, named, tbl); err == nil {
+			sel, withPredicate = withPartialPredicate(pred, clauses, rel.baseLeaf, sel), true
+		}
+	}
 	qpquals := localQualOpCount(rel.baseLeaf) - indexClausesEvalOps(clauses)
 	if qpquals < 0 {
 		qpquals = 0
@@ -1027,6 +1034,8 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 		numIndexQuals:    indexQualCount(clauses),
 		numSAScans:       numSAScans,
 		boundSelectivity: boundSel,
+
+		predicateInSelectivity: withPredicate && boundSel == 0,
 	}
 	cost := costIndexScan(s.cp, in)
 	tgt, tgtKnown := scanPathTarget(rel)
@@ -1060,6 +1069,44 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 		}
 	}
 	return true
+}
+
+// withPartialPredicate is add_predicate_to_index_quals (selfuncs.c): sel, the
+// selectivity of the clauses, with that of the conditions of the index's predicate
+// that the clauses do not imply.
+func withPartialPredicate(pred Expr, clauses []indexPathClause, leaf Node, sel float64) float64 {
+	if pred == nil {
+		return sel
+	}
+	var quals []Expr
+	for _, c := range clauses {
+		if c.local != nil {
+			quals = append(quals, c.local)
+		}
+		for _, q := range c.saopColQuals {
+			if q.local != nil {
+				quals = append(quals, q.local)
+			}
+		}
+	}
+	all := slices.Clone(quals)
+	for _, p := range flattenExprAnd(pred) {
+		if len(quals) == 0 || !predicateImpliedBy(combineAnd(quals), p) {
+			all = append(all, p)
+		}
+	}
+	if len(all) == len(quals) {
+		return sel
+	}
+	// Two bounds of one column are one range, also when one is the predicate's.
+	own := 1.0
+	if len(quals) > 0 {
+		own = conjunctionSelectivity(quals, leaf)
+	}
+	if own <= 0 {
+		return sel
+	}
+	return clampSelectivity(sel * conjunctionSelectivity(all, leaf) / own)
 }
 
 // boundIndexColumns is how many leading index columns the clauses bind: one

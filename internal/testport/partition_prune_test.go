@@ -197,6 +197,7 @@ func TestPort_IndexExpressionStats(t *testing.T) {
 // plans and the rows of PostgreSQL, also after every kind of change of the table.
 func TestPort_ExpressionIndex(t *testing.T) {
 	comparePlans(t, "expression_index")
+	comparePlans(t, "expression_index_bitmap")
 }
 
 // TestPort_PartitionConstraintExclusion runs random conditions over the tables of
