@@ -200,8 +200,9 @@ type pruneState struct {
 	// then stopped is set.
 	first   parser.Stmt
 	stopped bool
-	// views says that a view was replaced by its query.
-	views bool
+	// queries says that a view was replaced by its query or that the statement has
+	// set operations, which are cut out of it while the branches are planned.
+	queries bool
 }
 
 // prunedScan names a FROM item in both passes. Two of one name, in different
@@ -388,7 +389,7 @@ type planningStopped struct{}
 // query level only: another one that is not planned yet can use the same FROM item
 // of a view with other partitions.
 func (st *planState) stopWhenPruned() {
-	if st == nil || st.prune.first == nil || st.prune.views || st.inView {
+	if st == nil || st.prune.first == nil || st.prune.queries || st.inView {
 		return
 	}
 	for _, rel := range st.prune.rels {
