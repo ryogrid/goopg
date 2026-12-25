@@ -4364,6 +4364,34 @@ func (n *Distinct) Keys() []SortKey {
 	return slices.DeleteFunc(slices.Clone(keys), func(k SortKey) bool { return n.isRedundant(k.Expr) })
 }
 
+// DistinctAggregate is the HashAggregate that makes the output of n unique by the
+// columns keys: it returns these, and then the others from the first row of each group.
+// n is a Distinct or a DistinctOn.
+func DistinctAggregate(n Node, keys []int) *Aggregate {
+	agg := &Aggregate{pos: n.Pos(), Strategy: AggStrategyHashed}
+	switch n := n.(type) {
+	case *Distinct:
+		agg.Child = n.Child
+	case *DistinctOn:
+		agg.Child = n.Child
+	}
+	cols := n.Output()
+	column := func(i int) Expr {
+		c := cols[i]
+		agg.schema = append(agg.schema, c)
+		return &ColumnRef{Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx}
+	}
+	for _, i := range keys {
+		agg.GroupExprs = append(agg.GroupExprs, column(i))
+	}
+	for i := range cols {
+		if !slices.Contains(keys, i) {
+			agg.Passthrough = append(agg.Passthrough, column(i))
+		}
+	}
+	return agg
+}
+
 func (n *Distinct) isRedundant(key Expr) bool {
 	c, ok := key.(*ColumnRef)
 	return ok && c.Index < len(n.Redundant) && n.Redundant[c.Index]

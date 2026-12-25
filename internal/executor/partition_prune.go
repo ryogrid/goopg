@@ -225,6 +225,8 @@ func explainPruned(root optimizer.Node, ctx *Context, stats nodeStatsTable) opti
 	carryOver(ctx.HashJoinStats, moved)
 	carryOver(ctx.GatherLaunched, moved)
 	carryOver(ctx.SortStats, moved)
+	carryOver(ctx.StorageStats, moved)
+	carryOver(ctx.HashAggStats, moved)
 	carryOver(ctx.SortWorkerStats, moved)
 	return out
 }

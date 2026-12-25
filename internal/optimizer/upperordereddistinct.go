@@ -10,8 +10,7 @@ import (
 // `electOrderedGrouping` (upperorderedgrouping.go) already runs for
 // GROUP_AGG, mirrored here. Before this, the caller (planner.go, the
 // `s.Distinct` arm) picked createDistinctPaths' own ORDER-BY-blind cheapest
-// winner and then asked only whether THAT ONE node's static shape
-// (`distinctOutputSatisfiesOrder`, *Distinct only) happened to already
+// winner and then asked only whether THAT ONE node happened to already
 // deliver the requested order — a Unique-over-sorted winner that matched
 // could never be recognized, and a query where Hashed wins the ORDER-BY-blind
 // contest but Unique would avoid a whole extra top-level Sort could never be
@@ -39,8 +38,7 @@ func traceDistinctDecline(reason string, cand *Path) {
 // distinctEmissionPathkeys is the emission order a PathDistinct candidate
 // delivers its deduplicated rows in, expressed in the DISTINCT node's own
 // output coordinates (identical to its input coordinates — see above). nil
-// means "untranslatable": the caller falls through to the legacy
-// `distinctOutputSatisfiesOrder` + unconditional-Sort behavior.
+// means "untranslatable": the caller stacks a Sort.
 //
 // The two candidates `addDistinctPaths` builds:
 //
@@ -101,9 +99,7 @@ func distinctEmissionPathkeys(distinctNode *Distinct, cand *Path) []PathKey {
 // order already delivers the ORDER BY, under a `create_sort_path` otherwise —
 // through the same `addOrderedPaths` + `setCheapest`/
 // `getCheapestFractionalPath` tournament grouping uses. It returns
-// (winner, true), or (nil, false) to run the legacy
-// `distinctOutputSatisfiesOrder` + unconditional-Sort fallback at the call
-// site.
+// (winner, true), or (nil, false) for a Sort at the call site.
 //
 // Unlike grouping there is no aliasing to preserve on decline or on election:
 // `distinctNode` (the caller's local `spec`) is never referenced again after

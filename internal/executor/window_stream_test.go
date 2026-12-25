@@ -11,10 +11,10 @@ import (
 
 // M0122-0012 slice 74 guards: a presorted, partitioned window consumes its
 // input one partition at a time (nodeWindowAgg.c spool_tuples), so a LIMIT
-// above stops the input early, and every window function answers exactly as
-// the whole-input evaluation does.
+// above stops the input early, and every window function answers in the same
+// way when the rows of a partition do not fit in work_mem.
 
-func TestWindowStreamingMatchesWholeInput(t *testing.T) {
+func TestWindowOnDiskMatchesMemory(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
 	if err := runDDL(t, ctx, "CREATE TABLE ws (grp int, ord int, v int, n numeric)"); err != nil {
@@ -45,17 +45,17 @@ func TestWindowStreamingMatchesWholeInput(t *testing.T) {
 		"SELECT grp, ord, v, row_number() " + over + " FROM ws ORDER BY grp, ord, v, n LIMIT 5",
 	}
 	for _, q := range queries {
-		windowStreamPartitions = false
+		ctx.WorkMem = 0
 		want := runQuery(t, ctx, q)
-		windowStreamPartitions = true
+		ctx.WorkMem = 600
 		got := runQuery(t, ctx, q)
 		if len(got) != len(want) {
-			t.Fatalf("%s: %d rows streaming, %d whole-input", q, len(got), len(want))
+			t.Fatalf("%s: %d rows on disk, %d in memory", q, len(got), len(want))
 		}
 		for i := range want {
 			for c := range want[i] {
 				if g, w := got[i][c].Format(), want[i][c].Format(); g != w {
-					t.Fatalf("%s row %d col %d: streaming %s, whole-input %s", q, i, c, g, w)
+					t.Fatalf("%s row %d col %d: on disk %s, in memory %s", q, i, c, g, w)
 				}
 			}
 		}
@@ -95,9 +95,9 @@ func TestWindowStreamingStopsAtThePartitionItNeeds(t *testing.T) {
 			t.Fatalf("row %d = %v (%v), want partition 0", i, s, err)
 		}
 	}
-	// The first partition plus the one row that showed where it ended.
-	if child.pulled != 6 {
-		t.Fatalf("pulled %d input rows after the first partition, want 6", child.pulled)
+	// No function has asked whether the partition goes on.
+	if child.pulled != 5 {
+		t.Fatalf("pulled %d input rows after the first partition, want 5", child.pulled)
 	}
 	n := 5
 	for {

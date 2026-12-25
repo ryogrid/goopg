@@ -120,7 +120,9 @@ func (o *cteDMLPrefixOp) Open(ctx *Context) error {
 	o.ctx = ctx
 	o.ctes = make([]dmlCTE, len(o.plan.DMls))
 	for i := range o.ctes {
-		o.ctes[i] = dmlCTE{i: i, state: queryState(ctx)}
+		c := &o.ctes[i]
+		c.i, c.state = i, queryState(ctx)
+		c.rows.reset(ctx, ctx.cteStorage(dmlCTEKey(o.plan.Names[i])))
 	}
 	o.prevPending = ctx.pendingDMLCTEs
 	ctx.pendingDMLCTEs = o
@@ -145,13 +147,16 @@ type dmlCTE struct {
 	i       int
 	op      Operator
 	state   *contextState
-	rows    []Row
+	rows    tupleStore
 	eof     bool
 	running bool // guards against a CTE that reads itself
 }
 
-// pull gets the next row of c, which is false at the end.
-func (o *cteDMLPrefixOp) pull(c *dmlCTE) (ok bool, err error) {
+// dmlCTEKey is the key of a CTE that changes data in Context.CTEStorage.
+func dmlCTEKey(name string) string { return "dml:" + name }
+
+// pull gets the next row of c, which is false at the end, and stores it if keep is set.
+func (o *cteDMLPrefixOp) pull(c *dmlCTE, keep bool) (ok bool, err error) {
 	if c.eof {
 		return false, nil
 	}
@@ -188,8 +193,10 @@ func (o *cteDMLPrefixOp) pull(c *dmlCTE) (ok bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	c.rows = append(c.rows, cloneRowOwned(slotRow(slot)))
-	return true, nil
+	if !keep {
+		return true, nil
+	}
+	return true, c.rows.append(cloneRowOwned(slotRow(slot)))
 }
 
 // steppedOp is an operator that embeds returned.
@@ -223,10 +230,9 @@ func (o *cteDMLPrefixOp) runPending() error {
 	for i := len(o.ctes) - 1; i >= 0; i-- {
 		for ok := true; ok; {
 			var err error
-			if ok, err = o.pull(&o.ctes[i]); err != nil {
+			if ok, err = o.pull(&o.ctes[i], false); err != nil {
 				return err
 			}
-			o.ctes[i].rows = nil // nobody reads them any more
 		}
 	}
 	return nil
@@ -248,6 +254,7 @@ func (o *cteDMLPrefixOp) Close() error {
 			}
 			c.op.Close()
 		}
+		o.ctes[i].rows.close()
 	}
 	if o.ctx != nil {
 		o.ctx.pendingDMLCTEs = o.prevPending
@@ -284,6 +291,7 @@ type materializedCTEScanOp struct {
 	from *cteDMLPrefixOp
 	cte  *dmlCTE
 	idx  int
+	rows tupleReader
 	// slot is the one slot Next returns, re-pointed at each row (the
 	// cteScanOp twin; M0122-0012 slice 38).
 	slot MaterializedSlot
@@ -293,36 +301,26 @@ func newMaterializedCTEScanOp(p *optimizer.MaterializedCTEScan) *materializedCTE
 	return &materializedCTEScanOp{plan: p}
 }
 
-// cteScanOp executes a regular (SELECT) CTE with two modes:
-//
-//   - Streaming mode: passes rows from child directly, for a self-reference in a
-//     recursive term. The rows of a recursive CTE itself are kept (recursiveCTE).
-//
-//   - Materializing mode (non-recursive CTEs): buffers all rows on first
-//     Open(), replays from ctx.CTERowCache on subsequent Open()s. This
-//     implements PostgreSQL's CTE optimization-fence: volatile CTEs
-//     (e.g. random()) produce the same rows every reference. M0097-0099.
+// cteScanOp is CteScan: it returns the rows of a WITH query, which all scans of the
+// query share, so that a volatile function in it is called once for each row
+// (M0097-0099). A scan streams the rows of its own plan if there is nothing to share:
+// for the self-reference in a recursive term and for a query that was inlined.
 type cteScanOp struct {
 	plan      *optimizer.CTEScan
 	child     Operator
-	streaming bool // true = don't cache; stream from child
-	// stable: the body reads no outer value, so its rows live in
-	// ctx.CTEStableCache, which no LATERAL re-binding swaps (M0146-0049d2).
+	streaming bool
+	// stable: the query reads no outer value, so it runs once in the statement
+	// (M0146-0049d2).
 	stable bool
-	// readsWorkTable: the body depends on the round of a recursive query around it.
+	// readsWorkTable: it depends on the round of a recursive query around it.
 	readsWorkTable bool
-	// shared has the rows of a recursive query.
-	shared *recursiveCTE
-	rows   []Row
-	idx    int
-	// slot is the one slot Next returns, re-pointed at each cached row —
-	// PG's CteScan stores every tuple into its single ss_ScanTupleSlot
-	// (nodeCtescan.c CteScanNext). The rows themselves live in the CTE
-	// cache and outlive the call; only the slot is reused, under the
-	// standard per-Next contract the stack-aliased slots of projectOp and
-	// indexScanOp already follow. A fresh slot per row was 21 % of TPC-DS
-	// Q81's correlated SubPlan, which rescans its CTE once per outer row
-	// (M0122-0012 slice 38).
+
+	from *cteRows
+	idx  int
+	rows tupleReader
+	// slot is the one slot Next returns, as PG's ss_ScanTupleSlot. A fresh slot per
+	// row was 21 % of TPC-DS Q81's correlated SubPlan, which rescans its CTE once
+	// per outer row (M0122-0012 slice 38).
 	slot MaterializedSlot
 }
 
@@ -338,147 +336,108 @@ func newCteScanOp(p *optimizer.CTEScan, scope *instrumenter) (*cteScanOp, error)
 	return &cteScanOp{plan: p, child: child, stable: !optimizer.PlanHasOuterRef(p.Child), readsWorkTable: optimizer.ReadsWorkTable(p.Child)}, nil
 }
 
-// cache returns the map this scan's materialisation lives in, creating it
-// when create is set: ctx.CTEStableCache for a body that reads no outer
-// value, ctx.CTERowCache — which a LATERAL join swaps per outer tuple — for
-// one that does.
-func (o *cteScanOp) cache(ctx *Context, create bool) map[string][]Row {
-	if o.readsWorkTable && o.stable && len(ctx.workTables) > 0 { // until the innermost recursion has its next round
-		var t *workTable
-		for _, x := range ctx.workTables {
-			if t == nil || x.depth > t.depth {
-				t = x
-			}
-		}
-		if t.ctes == nil && create {
-			t.ctes = make(map[string][]Row)
-		}
-		return t.ctes
-	}
-	if o.stable {
-		if ctx.CTEStableCache == nil && create {
-			ctx.CTEStableCache = make(map[string][]Row)
-		}
-		return ctx.CTEStableCache
-	}
-	if ctx.CTERowCache == nil && create {
-		ctx.CTERowCache = make(map[string][]Row)
-	}
-	return ctx.CTERowCache
-}
-
 func (o *cteScanOp) Schema() optimizer.Schema { return o.plan.Output() }
 
-// recursiveCTE is a WITH query that calls itself, whose rows are computed when the first
-// of its scans needs them (CteScanNext): there may be no end of them.
-type recursiveCTE struct {
-	op   Operator
-	rows []Row
-	done bool
+// cteRows are the rows of a WITH query as far as some scan has asked for them
+// (CteScanNext).
+type cteRows struct {
+	op    Operator // nil when it has returned all rows
+	store tupleStore
 }
 
-// row is the i-th row, if there are so many.
-func (c *recursiveCTE) row(i int) (Row, bool, error) {
-	for i >= len(c.rows) {
-		if c.done {
-			return nil, false, nil
-		}
-		slot, err := c.op.Next()
-		if err == EOF {
-			if err := c.finish(); err != nil {
-				return nil, false, err
-			}
-			continue
-		}
-		if err != nil {
-			return nil, false, err
-		}
-		c.rows = append(c.rows, cloneRowOwned(slotRow(slot)))
+// newCTERows opens op for the WITH query with the given key.
+func newCTERows(ctx *Context, key string, op Operator) (*cteRows, error) {
+	if err := op.Open(ctx); err != nil {
+		return nil, err
 	}
-	return c.rows[i], true, nil
+	c := &cteRows{op: op}
+	c.store.reset(ctx, ctx.cteStorage(key))
+	return c, nil
 }
 
-func (c *recursiveCTE) finish() error {
-	if c.done {
+// pull stores one more row, if there is one.
+func (c *cteRows) pull() (bool, error) {
+	if c.op == nil {
+		return false, nil
+	}
+	slot, err := c.op.Next()
+	if err == EOF {
+		return false, c.finish()
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, c.store.append(cloneRowOwned(slotRow(slot)))
+}
+
+func (c *cteRows) finish() error {
+	op := c.op
+	if op == nil {
 		return nil
 	}
-	c.done = true
-	return c.op.Close()
+	c.op = nil
+	return op.Close()
+}
+
+// cteCache has the WITH queries of one scope by their declaration (CTEScan.DeclKey):
+// `WITH x` in two scopes is two queries (M0125-0050).
+type cteCache map[string]*cteRows
+
+// close ends the queries that are not in keep too, which is the enclosing scope.
+func (c cteCache) close(keep cteCache) {
+	for key, r := range c {
+		if keep[key] != r {
+			_ = r.finish()
+			r.store.close()
+		}
+	}
 }
 
 func (o *cteScanOp) Open(ctx *Context) error {
-	o.shared, o.idx = nil, 0
-	switch o.plan.Child.(type) {
-	case *optimizer.WorkTableScan:
-		o.streaming = true
+	o.idx = 0
+	o.slot.schema = o.plan.Output()
+	_, self := o.plan.Child.(*optimizer.WorkTableScan)
+	_, recursive := o.plan.Child.(*optimizer.RecursiveUnion)
+	once := o.stable && !o.readsWorkTable
+	// An inlined CTE (PG's inline_cte: one reference, no MATERIALIZED, no volatile
+	// function) is an ordinary subquery in PG. M0146-0007.
+	o.streaming = self || recursive && !once || !recursive && o.plan.Inlined()
+	if o.streaming {
 		return o.child.Open(ctx)
-	case *optimizer.RecursiveUnion:
-		if !o.stable || o.readsWorkTable {
-			o.streaming = true
-			return o.child.Open(ctx)
-		}
-		key := o.plan.DeclKey()
-		if o.shared = ctx.recursiveCTEs[key]; o.shared == nil {
-			if err := o.child.Open(ctx); err != nil {
-				return err
-			}
-			o.shared = &recursiveCTE{op: o.child}
-			if ctx.recursiveCTEs == nil {
-				ctx.recursiveCTEs = map[string]*recursiveCTE{}
-			}
-			ctx.recursiveCTEs[key] = o.shared
-		}
+	}
+	key := o.plan.DeclKey()
+	cache := &ctx.CTERowCache // which a LATERAL join swaps for each outer row
+	if once {
+		cache = &ctx.startedCTEs
+	} else if t := ctx.innermostWorkTable(); o.stable && t != nil {
+		cache = &t.ctes // until the recursion has its next round
+	}
+	if o.from = (*cache)[key]; o.from != nil {
 		return nil
 	}
-	// An inlined CTE (PG's inline_cte: one reference, no MATERIALIZED, no
-	// volatile function) is an ordinary subquery in PG, which runs its body
-	// in-line — there is no second reference to replay for, and a rescan
-	// re-executes it. Stream it the same way. M0146-0007.
-	if o.plan.Inlined() {
-		o.streaming = true
-		return o.child.Open(ctx)
-	}
-
-	// Key by DECLARATION, not by name: `WITH x` in two disjoint scopes is two
-	// declarations that must materialize separately, and keying by "x" made
-	// the second replay the first's rows (M0125-0050 — goopg answered 1,1
-	// where PG answers 1,2). See planner.CTEScan.DeclKey for why the key is
-	// the declaration site rather than the plannedCTE pointer.
-	key := o.plan.DeclKey()
-	if c := o.cache(ctx, false); c != nil {
-		if cached, ok := c[key]; ok {
-			// Replay from cache (second or later reference to this CTE).
-			o.rows = cached
-			o.idx = 0
-			return nil
-		}
-	}
-	// First reference: run the child plan and buffer all rows.
-	if err := o.child.Open(ctx); err != nil {
+	from, err := newCTERows(ctx, key, o.child)
+	if err != nil {
 		return err
 	}
-	var rows []Row
-	for {
-		slot, err := o.child.Next()
-		if err == EOF {
-			break
+	if !once {
+		// The next scan may run where the outer values are others.
+		for more := true; more; {
+			if more, err = from.pull(); err != nil {
+				_ = from.finish()
+				from.store.close()
+				return err
+			}
 		}
-		if err != nil {
-			o.child.Close()
-			return err
-		}
-		// Clone the row so it survives after child is closed.
-		rows = append(rows, cloneRowOwned(slotRow(slot)))
 	}
-	o.child.Close()
-	// Store in cache so subsequent scans can replay.
-	o.cache(ctx, true)[key] = rows
-	o.rows = rows
-	o.idx = 0
+	if *cache == nil {
+		*cache = cteCache{}
+	}
+	(*cache)[key], o.from = from, from
 	return nil
 }
 
 func (o *cteScanOp) Close() error {
+	o.from = nil
 	if o.streaming {
 		return o.child.Close()
 	}
@@ -489,21 +448,19 @@ func (o *cteScanOp) Next() (TupleSlot, error) {
 	if o.streaming {
 		return o.child.Next()
 	}
-	var row Row
-	more := o.idx < len(o.rows)
-	if o.shared != nil {
-		var err error
-		if row, more, err = o.shared.row(o.idx); err != nil {
+	if o.idx >= o.from.store.count {
+		if ok, err := o.from.pull(); err != nil {
 			return nil, err
+		} else if !ok {
+			return nil, EOF
 		}
-	} else if more {
-		row = o.rows[o.idx]
 	}
-	if !more {
-		return nil, EOF
+	row, err := o.from.store.at(&o.rows, o.idx)
+	if err != nil {
+		return nil, err
 	}
 	o.idx++
-	o.slot = MaterializedSlot{schema: o.plan.Output(), row: row}
+	o.slot.row = row
 	return &o.slot, nil
 }
 
@@ -525,14 +482,17 @@ func (o *materializedCTEScanOp) Open(ctx *Context) error {
 func (o *materializedCTEScanOp) Close() error { return nil }
 
 func (o *materializedCTEScanOp) Next() (TupleSlot, error) {
-	if o.idx >= len(o.cte.rows) {
-		if ok, err := o.from.pull(o.cte); err != nil {
+	if o.idx >= o.cte.rows.count {
+		if ok, err := o.from.pull(o.cte, true); err != nil {
 			return nil, err
 		} else if !ok {
 			return nil, EOF
 		}
 	}
-	row := o.cte.rows[o.idx]
+	row, err := o.cte.rows.at(&o.rows, o.idx)
+	if err != nil {
+		return nil, err
+	}
 	o.idx++
 	o.slot = MaterializedSlot{schema: o.plan.Output(), row: row}
 	return &o.slot, nil

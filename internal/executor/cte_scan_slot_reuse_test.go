@@ -43,12 +43,22 @@ func TestCTEScanReusesOneSlot(t *testing.T) {
 			t.Fatalf("after the last row: %v, want EOF", err)
 		}
 	}
+	fill := func(s *tupleStore) {
+		s.reset(nil, nil)
+		for _, row := range rows {
+			if err := s.append(row); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	t.Run("cte-scan", func(t *testing.T) {
-		op := &cteScanOp{plan: &optimizer.CTEScan{}, rows: rows}
+		op := &cteScanOp{plan: &optimizer.CTEScan{}, from: &cteRows{}}
+		fill(&op.from.store)
 		drain(t, op.Next)
 	})
 	t.Run("materialized-cte-scan", func(t *testing.T) {
-		op := &materializedCTEScanOp{plan: &optimizer.MaterializedCTEScan{}, from: &cteDMLPrefixOp{}, cte: &dmlCTE{rows: rows, eof: true}}
+		op := &materializedCTEScanOp{plan: &optimizer.MaterializedCTEScan{}, from: &cteDMLPrefixOp{}, cte: &dmlCTE{eof: true}}
+		fill(&op.cte.rows)
 		drain(t, op.Next)
 	})
 }

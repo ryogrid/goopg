@@ -63,18 +63,19 @@ As written, Q18 and Q12 are slower over shards than on one server, with PostgreS
   are several servers: `SHARDS="db1:5432/a db1:5432/b db2:5432/a db2:5432/b"`. Each partition then has its own process.
 
 Milliseconds, the best of 3 or 4 runs in turns, scale factor 0.2, all servers on one machine that was busy with other work. The first three rows
-are one run, the last three another; compare within a run. The rows were equal everywhere.
+are one run, the last three another with an older goopg; compare within a run. The rows were equal everywhere.
 
 | | Q18 | Q18 by `order_qty` | Q12 | Q12 with CTE |
 |---|---|---|---|---|
-| one PostgreSQL, not partitioned | 1284 | | 233 | 270 |
-| 3 PostgreSQL shards, PostgreSQL / goopg coordinator | 4187 / 3245 | 442 / 417 | 601 / 601 | 233 / 274 |
-| 3 goopg shards, goopg coordinator | 3099 | 691 | 426 | 346 |
+| one PostgreSQL, not partitioned | 1264 | | 181 | 155 |
+| 3 PostgreSQL shards, PostgreSQL / goopg coordinator | 3582 / 1967 | 399 / 282 | 525 / 513 | 176 / 212 |
+| 3 goopg shards, goopg coordinator | 1402 | 372 | 196 | 155 |
 | one PostgreSQL, not partitioned | 1135 | | 155 | 163 |
 | 3 shards of 1 partition, PostgreSQL / goopg coordinator | 3103 / 2384 | 302 / 314 | 478 / 482 | 207 / 226 |
 | 3 shards of 3 partitions, PostgreSQL / goopg coordinator | 2108 / 1905 | 241 / 235 | 608 / 630 | 182 / 201 |
 
-Shards on machines of their own have not been measured. Loading into goopg shards took 450 s in this setup, into PostgreSQL shards 91 s.
+Shards on machines of their own have not been measured. Loading 1.2 million rows of `lineitem` through goopg took
+about as long into goopg shards as into PostgreSQL shards (102 s and 106 s, one run each); the indexes took 19 s and 9 s.
 
 # All 22 queries of TPC-H
 

@@ -1657,7 +1657,7 @@ func (o *joinOp) joinPredicateMatch(row Row) (bool, error) {
 	// TPC-DS Q35, whose nested loop filters 5.7 M pairs (slice 45).
 	if !o.predCompiled {
 		o.predExprs = o.predExprs[:0]
-		o.predIdx = o.predExprs.buildExpr(o.plan.Predicate)
+		o.predIdx = o.predExprs.buildQual(o.plan.Predicate, nil)
 		o.predCompiled = true
 	}
 	o.predSlot.row = row
@@ -2840,7 +2840,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 	}
 
 	if o.hashesOneSet() {
-		o.hashed = newHashAgg(o, ctx)
+		o.hashed = newHashAgg(o, ctx, o.plan)
 		return o.hashed.fill(o.child.Next)
 	}
 

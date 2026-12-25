@@ -22272,22 +22272,25 @@ func topLevelXID(ctx *Context) storage.TransactionID {
 // of the enclosing scope's entries, so a CTE that scope already
 // materialised is still shared; what the execution adds is dropped when it
 // ends, as the LATERAL join does per outer tuple (join_lateral_stream.go).
-// A CTE whose body reads no outer value lives in ctx.CTEStableCache and is
+// A CTE whose body reads no outer value lives in ctx.startedCTEs and is
 // untouched. Uncorrelated sublinks get no window.
 func enterSublinkCTEWindow(ctx *Context, correlated bool) func() {
 	if !correlated || ctx == nil {
 		return func() {}
 	}
 	saved := ctx.CTERowCache
-	var window map[string][]Row
+	var window cteCache
 	if len(saved) > 0 {
-		window = make(map[string][]Row, len(saved))
+		window = make(cteCache, len(saved))
 		for k, v := range saved {
 			window[k] = v
 		}
 	}
 	ctx.CTERowCache = window
-	return func() { ctx.CTERowCache = saved }
+	return func() {
+		ctx.CTERowCache.close(saved)
+		ctx.CTERowCache = saved
+	}
 }
 
 // evalConcat evaluates `||` (M0146-0074 split it out of evalBinary). mode is
