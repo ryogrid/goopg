@@ -563,7 +563,7 @@ func builtinOperatorImpl(cat catalog.Catalog, pos int, code parser.OpCode, l, r 
 	if e, ok, err := timeArithCall(pos, code, l, r); ok || err != nil {
 		return same(e)
 	}
-	if e, ok := rangeOpCall(cat, pos, code, l, r); ok {
+	if e, ok := rangeOperatorCall(cat, pos, code, l, r); ok {
 		return same(e)
 	}
 	return &BinaryOp{pos: pos, Op: code, Left: l, Right: r}

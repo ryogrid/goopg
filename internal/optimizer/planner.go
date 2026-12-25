@@ -11963,7 +11963,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(agg.cat, x.Pos(), x.Op, l, r); ok {
+		if e, ok, err := rangeOpCall(agg.cat, x.Pos(), x.Op, l, r); err != nil {
+			return nil, err
+		} else if ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
@@ -12283,7 +12285,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(win.input.cat, x.Pos(), x.Op, l, r); ok {
+		if e, ok, err := rangeOpCall(win.input.cat, x.Pos(), x.Op, l, r); err != nil {
+			return nil, err
+		} else if ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
@@ -21372,7 +21376,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(ctx.cat, x.Pos(), x.Op, l, r); ok {
+		if e, ok, err := rangeOpCall(ctx.cat, x.Pos(), x.Op, l, r); err != nil {
+			return nil, err
+		} else if ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
