@@ -354,6 +354,8 @@ adds up over the shards.
 - **Plan of a cursor** (`PlannerSettings.ForCursor`). It is planned for `cursor_tuple_fraction` of the rows, as in PostgreSQL, so a shard prefers index
   scans, merge joins and sorted aggregation. A `work_mem` of 512 MB, the default of goopg, then gives a nested loop with Memoize where 4 MB, the default
   of PostgreSQL, gives a hash join; PostgreSQL chooses the same with that setting. A subquery and the arms of UNION ALL are still planned for all rows.
+- **Rows of a merge join.** Over sorted inputs it copies each row into the memory of a row it has released, and it builds the joined row in the same
+  memory each time. A consumer that keeps the row must copy it, which is the rule for every slot.
 - **Conditions on the page** (`pageQual`). A sequential scan evaluates the leading conditions that compare columns of integers, `numeric`, dates,
   timestamps and character strings with constants or each other (also a short IN list, IS NULL) on the bytes in the page, before it decodes the
   row. A value it cannot judge there (out of line, compressed, NaN, a wide `numeric`) leaves the row to the ordinary qual.
