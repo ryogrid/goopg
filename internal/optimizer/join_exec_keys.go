@@ -206,7 +206,14 @@ func (n *Join) pairIsHashSafe(p JoinKeyPair) bool {
 	if isMachineIntTypeName(ln) && isMachineIntTypeName(rn) {
 		return true
 	}
+	if isBlankPaddedType(lt) && isBlankPaddedType(rt) {
+		return true
+	}
 	return ln == rn && isHashSafeTypeName(ln)
+}
+
+func isBlankPaddedType(t catalog.Type) bool {
+	return t.Name == "bpchar" || t.Name == "character" || t.Name == "char" && len(t.Args) > 0
 }
 
 // isHashSafeTypeName whitelists the types whose datumKey encoding is a

@@ -715,6 +715,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if isNumericPower(x) {
 			return numericMathResult("power", []Datum{left, right})
 		}
+		if comparesArrayElems(x) {
+			return evalTypedArraySetOp(ctx, x, left, right)
+		}
 		if isJSONBContains(x) {
 			if x.Op == parser.OpContainedBy {
 				left, right = right, left
@@ -4045,7 +4048,9 @@ func arraySubscriptElemDatumCtx(elemType, elem string, ctx *Context) (Datum, boo
 
 func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
 	switch elemType {
-	case "text", "varchar", "character varying", "bpchar", "name":
+	case "bpchar":
+		return NewStringDatum(strings.TrimRight(elem, " ")), true
+	case "text", "varchar", "character varying", "name", "char", "bit", "varbit", "bit varying", "json", "jsonb":
 		// '02001' is not the integer the fallback would make of it.
 		return NewStringDatum(elem), true
 	case "interval":
@@ -10328,7 +10333,7 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 func splicedBpcharArray(x *optimizer.InExpr, itemBP []int64) bool {
 	if len(x.SplicedCasts) > 0 {
 		name, _ := strings.CutSuffix(x.SplicedCasts[0], "[]")
-		return bpcharCatalogType(catalog.Type{Name: name})
+		return bpcharCatalogType(catalog.Type{Name: name}) || (name == "varchar" || name == "character varying") && declaredBpcharTypmod(x.Operand) > 0
 	}
 	return slices.ContainsFunc(itemBP, func(bp int64) bool { return bp > 0 })
 }
@@ -11668,6 +11673,13 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 		case "coalesce", "greatest", "least", "nullif":
 			if len(n.Args) > 0 {
 				return declaredBpcharTypmod(n.Args[0])
+			}
+		case "array_subscript":
+			if t, ok := optimizer.ExprResultType(n); ok && n.ReturnType == "bpchar" {
+				if len(t.Args) > 0 {
+					return t.Args[0]
+				}
+				return 1
 			}
 		}
 		return 0

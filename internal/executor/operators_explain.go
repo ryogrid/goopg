@@ -6004,6 +6004,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && x.Explicit && (mayBeRecord(nil, x) || x.Typmod == 0 && sc.IsUntyped()) {
 			return quoteLiteral(sc.Value) + "::" + literalTypeName(x.TargetType)
 		}
+		if belowRelabel(x) != optimizer.Expr(x) {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::bpchar"
+		}
 		return formatExprQual(x.Operand, reg, qualify)
 	case *optimizer.CaseTestExpr:
 		return "CASE_TEST_EXPR"
@@ -6264,7 +6267,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		b.WriteString("CASE")
 		if x.Operand != nil {
 			b.WriteString(" ")
-			b.WriteString(formatExprQual(x.Operand, reg, qualify))
+			b.WriteString(formatExprQual(belowRelabel(x.Operand), reg, qualify))
 		}
 		// M0146-0005ct: a NULL result is coerced to the CASE's type, and
 		// get_const_expr labels a typed NULL Const (`ELSE NULL::numeric`);
@@ -6282,7 +6285,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		for _, w := range x.Whens {
 			b.WriteString(" WHEN ")
-			b.WriteString(formatExprQual(w.When, reg, qualify))
+			b.WriteString(formatExprQual(belowRelabel(w.When), reg, qualify))
 			b.WriteString(" THEN ")
 			b.WriteString(result(w.Then))
 		}
@@ -6362,6 +6365,15 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		return fmt.Sprintf("(%s).col%d", subPlanName(reg, x, x.Row.Plan), x.ColIdx+1)
 	}
 	return fmt.Sprintf("<%T>", e)
+}
+
+// belowRelabel is e without the cast that a comparison of varchar with bpchar has
+// added: CASE prints no implicit casts.
+func belowRelabel(e optimizer.Expr) optimizer.Expr {
+	if c, ok := e.(*optimizer.CastExpr); ok && !c.Explicit && c.Assigned == nil && c.SourceType == "varchar" && c.TargetType == "bpchar" {
+		return c.Operand
+	}
+	return e
 }
 
 // formatSubPlanInExprPG renders an ANY / ALL sublink as get_rule_expr's

@@ -1,0 +1,138 @@
+select 'a '::bpchar = 'a'::bpchar, 'a '::bpchar = 'a  '::varchar, 'a '::bpchar = 'a  '::text, 'a'::bpchar = 'a  ', 'a '::bpchar < 'a'::bpchar, 'a '::bpchar in ('a','b'), 'a '::bpchar||'x', 'a '::bpchar::text||'x', length('a '::bpchar), 'a'::char(3) = 'a '::varchar, octet_length('a '::bpchar), 'a '::bpchar is distinct from 'a'::varchar, nullif('a '::bpchar,'a'), case 'a '::bpchar when 'a' then 1 end, greatest('a '::bpchar,'a'::bpchar) ;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | length | ?column? | octet_length | ?column? | nullif | case | greatest 
+----------+----------+----------+----------+----------+----------+----------+----------+--------+----------+--------------+----------+--------+------+----------
+ t        | t        | f        | t        | f        | t        | ax       | ax       |      1 | t        |            2 | f        |        |    1 | a 
+(1 row)
+
+create table b1(c bpchar, d char(3), v varchar, t text); insert into b1 values ('a','a','a ','a'),('a ','a','a','a '),('b','b','b','b');
+CREATE TABLE
+INSERT 0 3
+select c, count(*) from b1 group by c order by c; select count(distinct c) from b1; select distinct d from b1;
+ c | count 
+---+-------
+ a |     2
+ b |     1
+(2 rows)
+
+ count 
+-------
+     2
+(1 row)
+
+  d  
+-----
+ a  
+ b  
+(2 rows)
+
+select x.c||'|', y.v||'|' from b1 x, b1 y where x.c = y.v order by 1,2;select x.d, y.v||'|' from b1 x, b1 y where x.d = y.v order by 1,2;
+ ?column? | ?column? 
+----------+----------
+ a|       | a |
+ a|       | a |
+ a|       | a|
+ a|       | a|
+ b|       | b|
+(5 rows)
+
+  d  | ?column? 
+-----+----------
+ a   | a |
+ a   | a |
+ a   | a|
+ a   | a|
+ b   | b|
+(5 rows)
+
+set enable_hashjoin=off; select x.d, y.v||'|' from b1 x join b1 y on x.d = y.v order by 1,2; set enable_mergejoin=off;select x.d, y.v||'|' from b1 x join b1 y on x.d = y.v order by 1,2; select x.d, y.t||'|' from b1 x join b1 y on x.d = y.t order by 1,2;
+SET
+  d  | ?column? 
+-----+----------
+ a   | a |
+ a   | a |
+ a   | a|
+ a   | a|
+ b   | b|
+(5 rows)
+
+SET
+  d  | ?column? 
+-----+----------
+ a   | a |
+ a   | a |
+ a   | a|
+ a   | a|
+ b   | b|
+(5 rows)
+
+  d  | ?column? 
+-----+----------
+ a   | a|
+ a   | a|
+ b   | b|
+(3 rows)
+
+create index on b1(d); create index on b1(v); create index on b1(c); set enable_seqscan=off; reset enable_hashjoin; 
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+SET
+RESET
+select v||'|' from b1 where v = 'a'::bpchar order by 1; select d from b1 where d = 'a '::varchar;select c||'|' from b1 where c = 'a   ' order by 1;
+ ?column? 
+----------
+ a |
+ a|
+(2 rows)
+
+  d  
+-----
+ a  
+ a  
+(2 rows)
+
+ ?column? 
+----------
+ a|
+ a|
+(2 rows)
+
+select d in (select v from b1), v in (select d from b1), d = any(array['a ']::varchar[]) from b1 order by 1,2; select v from b1 union select d from b1 order by 1;
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ t        | t        | t
+ t        | t        | t
+ t        | t        | f
+(3 rows)
+
+ v  
+----
+ a
+ a 
+ b
+(3 rows)
+
+select v||'|' from b1 where v in (select d from b1) order by 1; select v||'|' from b1 where v not in (select d from b1) order by 1;
+ ?column? 
+----------
+ a |
+ a|
+ b|
+(3 rows)
+
+ ?column? 
+----------
+(0 rows)
+
+drop table b1;
+DROP TABLE
+create table k(c char(4), e varchar(3), d char(4)[]); insert into k values('a','a ','{a}');
+CREATE TABLE
+INSERT 0 1
+select c = e, c < 'a   ', c='a   ', c>=e, lower(c)=e, c::bpchar = e, d[1]=e, d[1] = 'a  ', d[1] < 'a   ', d[1]=c, coalesce(c,'x')=e from k; drop table k;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------
+ t        | f        | t        | t        | f        | t        | t        | t        | f        | t        | t
+(1 row)
+
+DROP TABLE
