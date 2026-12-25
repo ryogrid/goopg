@@ -425,6 +425,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-76 (done) `(s.a, s.b)` above an outer join was NULL and not a row of NULLs if s is a subquery that is not pulled up
 - [x] P17-77 (done) `x.a IN (SELECT … FROM b LEFT JOIN c … WHERE b.j = x.j)` ran the body for each outer row; the outer joins in the body of a sublink are reduced by its WHERE clause and by the comparison of IN, and what is left is one input of the semi join
 - [x] P17-78 (done) The index scan on the inner side of an outer join was estimated with the selectivity of a condition above that join
+- [x] P17-82 (done) The hashed form of an EXISTS in an ON clause looked its names up among relations that are joined later
 - [ ] P17-62 rare forms of char(n) in arrays: `(ARRAY(SELECT c ...))[1]` is not a char(n) for functions of text, and char(6)[] = char(9)[] compares the padding; EXPLAIN VERBOSE prints pg_temp_28.t for pg_temp.t
 - [x] P17-45 (done) Window functions over columns of one name of two tables (`sum(t1.k) OVER w, sum(t2.k) OVER w`) returned the first one twice; `PARTITION BY t1.s` and `t2.s` were one window
 - [x] P17-46 (done) With `enable_partitionwise_aggregate`, HAVING was not applied to a grouping that ends above a Gather
