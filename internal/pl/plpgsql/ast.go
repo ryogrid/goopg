@@ -53,6 +53,15 @@ type Block struct {
 	Numbered bool
 	// Returns are the RETURN statements of the whole body, for its outermost block.
 	Returns []Return
+	// Queries are the SQL statements of the whole body, for its outermost block.
+	Queries []Query
+}
+
+// Query is an SQL statement whose text begins at Pos.
+type Query struct {
+	Text   string
+	Pos    int
+	Select bool // of PERFORM: SELECT stands for that word
 }
 
 // Return is a RETURN, to check against the result type of the routine.

@@ -644,7 +644,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 							}
 							prepStmts.SetResultSchema(ps.Name, resultNames, resultTypes)
 						}
-					} else if code, msg := planErrorFields(planErr); analysisErrorCode(string(code)) && analyzableStmt(ps.Query) != nil {
+					} else if code, msg := planErrorFields(planErr); (analysisErrorCode(string(code)) || optimizer.IsSetPlacementError(planErr)) && analyzableStmt(ps.Query) != nil {
 						prepStmts.Delete(ps.Name)
 						return s.writeQueryError(w, code, msg, planErrorHintFields(planErr)...)
 					}
@@ -869,7 +869,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			ectx.CmdID = ectx.GetCurrentCommandId(true)
 		ectx.CloseSubPlans()
 		ectx.CTERowCache = nil
-		ectx.CTEStableCache = nil
 		ectx.DeadlockVictim = false
 
 		stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess) // M0097-0059, M0118-0009
@@ -1599,6 +1598,7 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 	readFloat("parallel_setup_cost", &ps.ParallelSetupCost)
 	readFloat("parallel_tuple_cost", &ps.ParallelTupleCost)
 	readFloat("hash_mem_multiplier", &ps.HashMemMultiplier)
+	readFloat("cursor_tuple_fraction", &ps.CursorTupleFraction)
 	if v, ok := get("timezone"); ok {
 		ps.TimeZone = v
 	}
@@ -1839,6 +1839,7 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		// candidate, so these must key sessions apart or one session's
 		// `max_parallel_workers_per_gather` leaks into another's execution.
 		strconv.Itoa(ps.MaxParallelWorkersPerGather),
+		float(ps.CursorTupleFraction),
 		strconv.FormatInt(ps.MinParallelTableScanSize, 10),
 		strconv.FormatInt(ps.MinParallelIndexScanSize, 10),
 		bit(ps.ParallelLeaderParticipation),
@@ -3840,7 +3841,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 	// A cursor's plan is not parallel: DECLARE plans without
 	// CURSOR_OPT_PARALLEL_OK (PerformCursorOpen), since a portal can be
 	// suspended between FETCHes.
-	ps := executor.CursorSettings(ectx, ctxPlannerSettings(ectx))
+	ps := ctxPlannerSettings(ectx).ForCursor()
 	planNow := func() (optimizer.Node, error) {
 		return optimizer.PlanWithSettings(query, ctxPlanCatalog(ectx, s.cfg.Catalog), ps)
 	}

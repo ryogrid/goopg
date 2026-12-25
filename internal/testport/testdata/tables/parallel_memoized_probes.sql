@@ -1,0 +1,16 @@
+create table po (id int, k int); create table pi (id int, v int) partition by range (id);
+create table pi1 partition of pi for values from (0) to (50); create table pi2 partition of pi for values from (50) to (201); create table pu (id int, v int);
+insert into po select g, g % 20 from generate_series(1, 20000) g; insert into pi select g, g from generate_series(1, 200) g; insert into pu select g, g from generate_series(1, 20000) g;
+create index on pi (id); create index on pu (id); analyze po; analyze pi; analyze pu;
+set min_parallel_table_scan_size = 0; set min_parallel_index_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 1;
+set enable_hashjoin = off; set enable_mergejoin = off; set enable_material = off;
+select count(*) from po join pi on pi.id = po.k;
+select count(*), count(v) from po left join pi on pi.id = po.k;
+select count(*) from po where exists (select from pi where pi.id = po.k);
+select count(*) from po where not exists (select from pi where pi.id = po.k);
+select count(*) from po join pu on pu.id = po.k;
+set enable_indexscan = off; set enable_indexonlyscan = off;
+select count(*) from po join pi on pi.id = po.k;
+select count(*), count(v) from po left join pi on pi.id = po.k;
+select count(*) from po join pu on pu.id = po.k;
+drop table po, pi, pu;

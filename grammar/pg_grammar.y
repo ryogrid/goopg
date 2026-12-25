@@ -144,7 +144,7 @@
 %type <b>	opt_verbose_kw opt_nowait
 %type <lrels>	lock_rel_list
 %type <lrel>	lock_rel
-%type <node>	at_constraint at_constr_tail fn_type fn_return fn_attrs fn_attrs1 fn_attr func_arg fn_drop_item
+%type <node>	at_constraint at_constr_tail fn_type fn_return fn_attrs fn_attrs1 fn_attr func_arg func_arg_plain fn_drop_item
 %type <fargs>	opt_func_args func_arg_list_p aggr_args
 %type <fitems>	fn_drop_extras aggr_drop_list
 %type <str>	fn_param_name fn_number fn_lang_name fn_set_values fn_config_name
@@ -2257,7 +2257,7 @@ window_definition_list:
 window_definition:
 		ColId AS '(' opt_window_spec ')'
 			{
-				$$ = NamedWindowDef{Name: $1, Def: windowAt($4, $<p>1)}
+				$$ = NamedWindowDef{Name: $1, Def: windowAt($4, $<p>3)}
 			}
 
 /* Upstream's window_specification shape, verbatim (gram.y :16417): ONE rule
@@ -2722,10 +2722,9 @@ a_expr:
 				   One implementation, one behaviour. */
 				$$ = castTo(yylex, $1, $3.withArrays($7), []int64{int64($5)}, $<p>3, $<p>2)
 			}
-	| a_expr TYPECAST cast_typename '(' ICONST ',' ICONST ')' opt_array_tail
+	| a_expr TYPECAST cast_typename '(' ICONST ',' signed_iconst ')' opt_array_tail
 			{
-				tm := typmodsFor($3.name, []int64{int64($5), int64($7)}, 2)
-				$$ = NewCastExpr($<p>2, $1, ObjectName{Schema: $3.schema, Name: $3.withArrays($9).name}, tm)
+				$$ = castTo(yylex, $1, $3.withArrays($9), []int64{int64($5), $7}, $<p>3, $<p>2)
 			}
 
 	/* Subscripts — gram.y :15040ff opt_slice_bound forms: base[i],
@@ -3029,7 +3028,10 @@ c_expr:
 	   expression is expected, so option lists (`OPTIONS (host 'x')`) are
 	   untouched. M0149-0001h1a85. */
 	| IDENT SCONST
-			{ $$ = newTypedLitCast($<p>2, $2, ObjectName{Name: $1}, $<p>1) }
+			{
+				rejectTypeName(yylex, "", $1, nil, $<p>1)
+				$$ = newTypedLitCast($<p>2, $2, ObjectName{Name: $1}, $<p>1)
+			}
 	/* NCHAR Sconst and NATIONAL CHARACTER Sconst — gram.y ConstCharacter
 	   Sconst; both are bpchar. */
 	| NCHAR SCONST
@@ -3106,10 +3108,6 @@ c_expr:
 			{ $$ = buildIntervalQualified($<p>1, $2, "hour", "second", $7) }
 	| INTERVAL SCONST MINUTE_P TO SECOND_P '(' ICONST ')'
 			{ $$ = buildIntervalQualified($<p>1, $2, "minute", "second", $7) }
-	| EXTRACT '(' extract_field FROM a_expr ')'
-			{
-				$$ = NewExtractExpr($<p>1, $3, $5)
-			}
 	/* Scalar subquery. %prec UMINUS is what lets ')' SHIFT (nested parens,
 	   `((SELECT 1))`) over reducing to c_expr — gram.y :16220 does the same.
 	   No stamp: legacy's scalar-subquery path calls parseSelect inside its own
@@ -3131,25 +3129,6 @@ c_expr:
 	| name_or_call
 			{
 				$$ = $1
-			}
-	| CAST '(' a_expr AS cast_typename ')'
-			{
-				$$ = castTo(yylex, $3, $5, nil, $<p>5, $<p>1)
-			}
-	/* CAST(x AS t(n)) / CAST(x AS t(p,s)) — SIBLING of the `a_expr TYPECAST
-	   cast_typename '(' ... ')'` alternatives, which have carried typmods since
-	   P2.5. Only the '::' spelling did: `CAST(x AS decimal(15,4))` was a syntax
-	   error, and SELECT is routed, so it broke five TPC-DS queries
-	   (Q18/Q49/Q61/Q75/Q90). Float-precision folding is kept identical to the
-	   TYPECAST arm — legacy collapses float(p) into float4/float8. */
-	| CAST '(' a_expr AS cast_typename '(' ICONST ')' opt_array_tail ')'
-			{
-				$$ = castTo(yylex, $3, $5.withArrays($9), []int64{int64($7)}, $<p>5, $<p>1)
-			}
-	| CAST '(' a_expr AS cast_typename '(' ICONST ',' ICONST ')' opt_array_tail ')'
-			{
-				tm := typmodsFor($5.name, []int64{int64($7), int64($9)}, 2)
-				$$ = NewCastExpr($<p>1, $3, ObjectName{Schema: $5.schema, Name: $5.withArrays($11).name}, tm)
 			}
 	| func_expr_common_subexpr
 			{
@@ -3234,6 +3213,28 @@ func_expr_common_subexpr:
 	| NORMALIZE '(' a_expr ',' unicode_normal_form ')'
 			{
 				$$ = specialFormCall($<p>1, "normalize", []Expr{$3, NewStringConst($<p>5, $5)})
+			}
+	| EXTRACT '(' extract_field FROM a_expr ')'
+			{
+				$$ = NewExtractExpr($<p>1, $3, $5)
+			}
+	| CAST '(' a_expr AS cast_typename ')'
+			{
+				$$ = castTo(yylex, $3, $5, nil, $<p>5, $<p>1)
+			}
+	/* CAST(x AS t(n)) / CAST(x AS t(p,s)) — SIBLING of the `a_expr TYPECAST
+	   cast_typename '(' ... ')'` alternatives, which have carried typmods since
+	   P2.5. Only the '::' spelling did: `CAST(x AS decimal(15,4))` was a syntax
+	   error, and SELECT is routed, so it broke five TPC-DS queries
+	   (Q18/Q49/Q61/Q75/Q90). Float-precision folding is kept identical to the
+	   TYPECAST arm — legacy collapses float(p) into float4/float8. */
+	| CAST '(' a_expr AS cast_typename '(' ICONST ')' opt_array_tail ')'
+			{
+				$$ = castTo(yylex, $3, $5.withArrays($9), []int64{int64($7)}, $<p>5, $<p>1)
+			}
+	| CAST '(' a_expr AS cast_typename '(' ICONST ',' signed_iconst ')' opt_array_tail ')'
+			{
+				$$ = castTo(yylex, $3, $5.withArrays($11), []int64{int64($7), $9}, $<p>5, $<p>1)
 			}
 	| sql_value_func_name
 			{
@@ -3445,7 +3446,7 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, nil, true)
 				fc.Filter = $5.(Expr)
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $7)
+				fc.Over = NewBareWindowRef($<p>7, $7)
 				$$ = fc
 			}
 	| qualified_name '(' '*' ')' filter_clause OVER '(' opt_window_spec ')'
@@ -3453,21 +3454,21 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, nil, true)
 				fc.Filter = $5.(Expr)
-				fc.Over = windowAt($8, $<p>6)
+				fc.Over = windowAt($8, $<p>7)
 				$$ = fc
 			}
 	| qualified_name '(' '*' ')' OVER ColId
 			{
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, nil, true)
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $6)
+				fc.Over = NewBareWindowRef($<p>6, $6)
 				$$ = fc
 			}
 	| qualified_name '(' '*' ')' OVER '(' opt_window_spec ')'
 			{
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, nil, true)
-				fc.Over = windowAt($7, $<p>5)
+				fc.Over = windowAt($7, $<p>6)
 				$$ = fc
 			}
 	| qualified_name '(' DISTINCT expr_list ')' OVER '(' opt_window_spec ')'
@@ -3475,7 +3476,7 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $4, false)
 				fc.Distinct = true
-				fc.Over = windowAt($8, $<p>6)
+				fc.Over = windowAt($8, $<p>7)
 				$$ = fc
 			}
 	| qualified_name '(' DISTINCT expr_list ')'
@@ -3499,14 +3500,14 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $4, false)
 				fc.Distinct = true
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $7)
+				fc.Over = NewBareWindowRef($<p>7, $7)
 				$$ = fc
 			}
 	| qualified_name '(' opt_call_args ')' OVER ColId
 			{
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $6)
+				fc.Over = NewBareWindowRef($<p>6, $6)
 				$$ = fc
 			}
 	/* ONE arm over opt_window_spec, replacing six hand-inlined spellings of
@@ -3518,7 +3519,7 @@ name_or_call:
 			{
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
-				fc.Over = windowAt($7, $<p>5)
+				fc.Over = windowAt($7, $<p>6)
 				$$ = fc
 			}
 	| qualified_name '(' call_arg_list ORDER BY sort_by_list ')'
@@ -3537,7 +3538,7 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
 				fc.OrderBy = $6
-				fc.Over = windowAt($10, $<p>8)
+				fc.Over = windowAt($10, $<p>9)
 				$$ = fc
 			}
 	| qualified_name '(' call_arg_list ORDER BY sort_by_list ')' OVER ColId
@@ -3545,7 +3546,7 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
 				fc.OrderBy = $6
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $9)
+				fc.Over = NewBareWindowRef($<p>9, $9)
 				$$ = fc
 			}
 	/* expr_list, like the other DISTINCT alternatives — a call_arg_list here
@@ -3580,7 +3581,7 @@ name_or_call:
 				fc.Distinct = true
 				fc.OrderBy = $7
 				fc.Filter = $9.(Expr)
-				fc.Over = NewBareWindowRef($<p>10, $11)
+				fc.Over = NewBareWindowRef($<p>11, $11)
 				$$ = fc
 			}
 	| qualified_name '(' DISTINCT expr_list ORDER BY sort_by_list ')' filter_clause OVER '(' opt_window_spec ')'
@@ -3590,7 +3591,7 @@ name_or_call:
 				fc.Distinct = true
 				fc.OrderBy = $7
 				fc.Filter = $9.(Expr)
-				fc.Over = windowAt($12, $<p>10)
+				fc.Over = windowAt($12, $<p>11)
 				$$ = fc
 			}
 	| qualified_name '(' opt_call_args ')' filter_clause
@@ -3607,7 +3608,7 @@ name_or_call:
 				_ = ft
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
 				fc.Filter = $5.(Expr)
-				fc.Over = NewBareWindowRef($<p>6, $7)
+				fc.Over = NewBareWindowRef($<p>7, $7)
 				$$ = fc
 			}
 	| qualified_name '(' opt_call_args ')' filter_clause OVER '(' opt_window_spec ')'
@@ -3616,7 +3617,7 @@ name_or_call:
 				_ = ft
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
 				fc.Filter = $5.(Expr)
-				fc.Over = windowAt($8, $<p>6)
+				fc.Over = windowAt($8, $<p>7)
 				$$ = fc
 			}
 	/* args-ORDER-BY × FILTER (+OVER) cells — `sum(two order by two) filter
@@ -3635,7 +3636,7 @@ name_or_call:
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
 				fc.OrderBy = $6
 				fc.Filter = $8.(Expr)
-				fc.Over = NewBareWindowRef($<p>9, $10)
+				fc.Over = NewBareWindowRef($<p>10, $10)
 				$$ = fc
 			}
 	| qualified_name '(' call_arg_list ORDER BY sort_by_list ')' filter_clause OVER '(' opt_window_spec ')'
@@ -3644,7 +3645,7 @@ name_or_call:
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
 				fc.OrderBy = $6
 				fc.Filter = $8.(Expr)
-				fc.Over = windowAt($11, $<p>9)
+				fc.Over = windowAt($11, $<p>10)
 				$$ = fc
 			}
 	| qualified_name '(' opt_call_args ')' within_group_clause

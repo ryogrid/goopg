@@ -245,6 +245,8 @@ type searchCtx struct {
 	// partOfQuery says that the search is for some of the FROM clause's relations
 	// only: a joinlist inside another one.
 	partOfQuery bool
+	// outsideKeys are the sides of equalities with relations outside the search.
+	outsideKeys []outsideKey
 	// queryPathkeysCut says that the statement wants more than this. What a wrapper
 	// sorts has to be all of it.
 	queryPathkeysCut bool

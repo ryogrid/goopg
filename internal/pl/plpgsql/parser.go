@@ -18,9 +18,6 @@ type SyntaxError struct {
 	Message string
 	Code    string
 	Hint    string
-	// InExpr is set for an error of the SQL parser in an expression, which may also be
-	// something that only goopg's parser cannot read.
-	InExpr bool
 	// NoPos is set if PostgreSQL gives no position.
 	NoPos bool
 	// Context is a line of the context.
@@ -97,6 +94,7 @@ func ParseFunction(src string, outer *Outer) (*Block, error) {
 	}
 	b.Numbered = slices.ContainsFunc(toks, func(t parser.Token) bool { return t.Kind == parser.TokenParam })
 	b.VariableConflict, b.Declared, b.Sources, b.Returns = conflict, p.declared, p.sources, p.returns
+	b.Queries = p.queries
 	return b, nil
 }
 
@@ -166,6 +164,7 @@ type bodyParser struct {
 	declared []*Declaration
 	sources  map[parser.Expr]Source
 	returns  []Return
+	queries  []Query
 	// latest is the position of the last declaration or completed statement
 	// (plpgsql_latest_lineno).
 	latest int
@@ -352,7 +351,7 @@ func (p *bodyParser) exprError(pos, textLen int, err error) error {
 	} else {
 		pos += se.Pos
 	}
-	return &SyntaxError{Pos: pos, Code: code, Message: msg, InExpr: true}
+	return &SyntaxError{Pos: pos, Code: code, Message: msg}
 }
 
 func (p *bodyParser) acceptKeyword(kw parser.Keyword) bool {
@@ -978,9 +977,12 @@ func (p *bodyParser) parseFor(label string) (Stmt, error) {
 				}
 			}
 		} else {
-			if _, loop.SQL, err = p.scanSQL("LOOP", true, atLoop); err != nil {
+			start, sql, err := p.scanSQL("LOOP", true, atLoop)
+			if err != nil {
 				return nil, err
 			}
+			loop.SQL = sql
+			p.queries = append(p.queries, Query{Text: sql, Pos: start})
 		}
 		if _, err := p.expectKeyword(parser.KwLoop); err != nil {
 			return nil, err
@@ -1047,11 +1049,12 @@ func (p *bodyParser) parsePerform() (*PerformStmt, error) {
 		p.advance()
 		return &PerformStmt{pos: perfTok.Pos}, nil // SELECT without columns
 	}
-	_, raw, err := p.scanSQL(";", false, isSemicolon)
+	start, raw, err := p.scanSQL(";", false, isSemicolon)
 	if err != nil {
 		return nil, err
 	}
 	p.advance() // ;
+	p.queries = append(p.queries, Query{Text: raw, Pos: start, Select: true})
 	stmt := &PerformStmt{pos: perfTok.Pos, Query: raw}
 	// Scalar fast path: keep the parsed expression when the source is a plain
 	// expression. A query form (FROM/WHERE/…) fails ParseExpr and is executed
@@ -1745,9 +1748,11 @@ func (p *bodyParser) parseSQLStmt() (Stmt, error) {
 				}
 				// As make_execsql_stmt does, so that positions stay right.
 				query := strings.TrimSpace(p.src[startPos:intoByteStart] + strings.Repeat(" ", targetsEndByte-intoByteStart) + p.src[targetsEndByte:endPos])
+				p.queries = append(p.queries, Query{Text: query, Pos: startPos})
 				return &SelectIntoStmt{pos: startPos, SQL: query, Targets: targets, Strict: strict, DML: isDML}, nil
 			}
 			sql := strings.TrimSpace(p.src[startPos:endPos])
+			p.queries = append(p.queries, Query{Text: sql, Pos: startPos})
 			return &SQLStmt{pos: startPos, SQL: sql}, nil
 		}
 		prev = t
@@ -2104,11 +2109,12 @@ func (p *bodyParser) parseReturn() (Stmt, error) {
 			}
 			return &ReturnQueryStmt{pos: retTok.Pos, Dynamic: dyn}, nil
 		}
-		_, querySrc, err := p.scanSQL(";", false, isSemicolon)
+		start, querySrc, err := p.scanSQL(";", false, isSemicolon)
 		if err != nil {
 			return nil, err
 		}
 		p.advance() // ;
+		p.queries = append(p.queries, Query{Text: querySrc, Pos: start})
 		return &ReturnQueryStmt{pos: retTok.Pos, QuerySrc: querySrc}, nil
 	}
 	ret.HasValue = true

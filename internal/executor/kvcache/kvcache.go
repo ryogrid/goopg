@@ -89,6 +89,16 @@ func (c *Cache) Get(key string) (any, bool) {
 	return el.Value.(*entry).val, true
 }
 
+// GetBytes is Get for a key that is not a string yet.
+func (c *Cache) GetBytes(key []byte) (any, bool) {
+	el, ok := c.m[string(key)]
+	if !ok {
+		return nil, false
+	}
+	c.ll.MoveToFront(el)
+	return el.Value.(*entry).val, true
+}
+
 // Put stores val under key, charging sizeBytes to the budget. When the
 // budget is exceeded it evicts this cache's LRU entries until the new
 // entry fits; if it still cannot fit (larger than the whole remaining

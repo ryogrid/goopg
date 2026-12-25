@@ -213,10 +213,14 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 		}
 		if part, err = optimizer.NewPart(ctxPlanCatalog(ctx), name, typ, path); err != nil {
 			var ee *ExecError
-			if err = planErrorAsExec(err); src == nil || !errors.As(err, &ee) || !strings.HasPrefix(ee.Message, "cannot ") {
+			if err = planErrorAsExec(err); src == nil || !errors.As(err, &ee) {
 				return NullDatum, err
 			}
-			ee.Pos, ee.AtStart = -src.shift, true
+			if strings.HasPrefix(ee.Message, "cannot ") {
+				ee.Pos, ee.AtStart = -src.shift, true
+			} else if !strings.HasPrefix(ee.Message, "hstore ") {
+				return NullDatum, err
+			}
 			return NullDatum, ctx.inErrContext(src, func() error { return ee })
 		}
 		if frame.parts == nil {
@@ -226,18 +230,23 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 	}
 	row := Row{old, NullDatum}
 	for i, e := range part.Subscripts {
-		int4 := catalog.Type{Name: "int4"}
-		if part.InJSONB[i] {
+		typ := part.SubscriptTypes[i]
+		if typ.Name == "" {
 			v, err := jsonbSubscript(e, frame, ctx)
+			var ee *ExecError
+			if src := frame.exprContext(e); src != nil && errors.As(err, &ee) && strings.HasPrefix(ee.Message, "subscript type ") {
+				ee.Pos, ee.AtStart = e.Pos(), e.Pos() == 0
+				return NullDatum, ctx.inErrContext(src, func() error { return ee })
+			}
 			if err != nil {
 				return NullDatum, frame.assignError(ctx, e, err)
 			}
 			row = append(row, v)
 			continue
 		}
-		v, err := evalPLpgSQLAssigned(e, int4, frame, ctx, false)
+		v, err := evalPLpgSQLAssigned(e, typ, frame, ctx, false)
 		if err == nil {
-			v, err = plpgsqlAssignCoerce(v, int4, 0, "array subscript", ctx)
+			v, err = plpgsqlAssignCoerce(v, typ, 0, "array subscript", ctx)
 		}
 		if err != nil {
 			return NullDatum, frame.assignError(ctx, e, err)

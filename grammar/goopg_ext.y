@@ -339,7 +339,7 @@ col_type_name:
 	/* `interval(3)` is not a plain typmod: legacy packs the precision together
 	   with the full range mask (packIntervalTypmod). */
 	| col_type_name '(' ICONST ')' opt_array_tail               { tw := $1.(*typeWithArgs); tw.args = colTypmodArgs(tw, int64($3)); tw.ct = tw.ct.withArrays($5); $$ = tw }
-	| col_type_name '(' ICONST ',' ICONST ')' opt_array_tail    { tw := $1.(*typeWithArgs); tw.args = []int64{int64($3), int64($5)}; tw.ct = tw.ct.withArrays($7); $$ = tw }
+	| col_type_name '(' ICONST ',' signed_iconst ')' opt_array_tail    { tw := $1.(*typeWithArgs); tw.args = []int64{int64($3), int64($5)}; tw.ct = tw.ct.withArrays($7); $$ = tw }
 	/* The array brackets come AFTER the typmod (`char(10)[]`), which
 	   cast_typename's own opt_array_tail cannot reach — it has already been
 	   reduced by the time the typmod is seen. */
@@ -517,6 +517,8 @@ opt_subpartition_by:
    MethodPos and KeyColPos came out one token early. */
 part_elem:
 		name_or_call opt_index_collate opt_part_opclass
+			{ $$ = newPartKey($1, $<p>1, $2, $3) }
+	| func_expr_common_subexpr opt_index_collate opt_part_opclass
 			{ $$ = newPartKey($1, $<p>1, $2, $3) }
 	| '(' a_expr ')' opt_index_collate opt_part_opclass
 			{ $$ = newPartKey($2, 0, $4, $5) }
@@ -745,6 +747,10 @@ index_col_list:
    ColId-vs-expression ambiguity that three explicit alternatives would carry. */
 index_col:
 		name_or_call opt_index_collate opt_index_opclass opt_index_dir opt_index_nulls
+			{
+				$$ = newIndexElem($1, $2, $3.(opClassRef), $4, $5.(*bool))
+			}
+	| func_expr_common_subexpr opt_index_collate opt_index_opclass opt_index_dir opt_index_nulls
 			{
 				$$ = newIndexElem($1, $2, $3.(opClassRef), $4, $5.(*bool))
 			}
@@ -1868,6 +1874,19 @@ func_arg_list_p:
    either behind an optional nonterminal would reduce an empty rule right after
    `(` and decide one token too early. */
 func_arg:
+		func_arg_plain       { $$ = $1 }
+	| SETOF fn_type opt_arg_default
+			{
+				$$ = NewFunctionArgAt($<p>1, "", FuncArgIn, false, colTypeOf(yylex, $2.(*typeWithArgs), $<p>2), $3)
+				rejectSetofArgument(yylex, $<p>1)
+			}
+	| fn_param_name SETOF fn_type opt_arg_default
+			{
+				$$ = NewFunctionArgAt($<p>1, $1, FuncArgIn, false, colTypeOf(yylex, $3.(*typeWithArgs), $<p>3), $4)
+				rejectSetofArgument(yylex, $<p>1)
+			}
+
+func_arg_plain:
 		fn_type opt_arg_default
 			{ $$ = NewFunctionArgAt($<p>1, "", FuncArgIn, false, colTypeOf(yylex, $1.(*typeWithArgs), $<p>1), $2) }
 	| fn_param_name fn_type opt_arg_default
@@ -1898,7 +1917,7 @@ fn_type:
 	| column_type_ref '%' TYPE_P   { $$ = &typeWithArgs{ct: castType{name: typeOfColumn($1)}, column: $1} }
 
 /* func_type's type_function_name attrs, of a column. An unreserved keyword as the first
-   name, which PostgreSQL takes, conflicts with the attributes after the last type. */
+   name conflicts with the attributes after the last type: columnTypeRef makes it an IDENT. */
 column_type_ref:
 		IDENT '.' ColId                             { $$ = []string{$1, $3} }
 	| IDENT '.' ColId '.' ColId                     { $$ = []string{$1, $3, $5} }
@@ -2517,7 +2536,7 @@ create_type_stmt:
 			{
 				st := NewCreateTypeStmt($<p>1, objectNameFromQn($3))
 				st.IsRange = true
-				applyRangeOpts(st, $7)
+				applyRangeOpts(yylex, st, $7)
 				$$ = st
 			}
 
@@ -2586,11 +2605,11 @@ range_opt_list:
    other three are object names of which legacy keeps only the last part. */
 range_opt:
 		ColId '=' range_opt_value
-			{ $$ = &kvPair{key: lowerIdent($1), val: $3} }
+			{ $$ = &kvPair{key: lowerIdent($1), val: $3, pos: $<p>1} }
 	/* COLLATION is a type_func_name keyword, not a ColId, so it needs its own
 	   alternative; the other three option names are ordinary identifiers. */
 	| COLLATION '=' range_opt_value
-			{ $$ = &kvPair{key: "collation", val: $3} }
+			{ $$ = &kvPair{key: "collation", val: $3, pos: $<p>1} }
 
 /* `SUBTYPE = int4[]` is a real spelling, so the value takes an array tail;
    the three name-valued options never carry one and ignore it. */

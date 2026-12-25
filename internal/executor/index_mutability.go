@@ -98,7 +98,7 @@ func funcCallIsNonImmutable(fc *parser.FuncCall, cat catalog.Catalog) bool {
 	if fc.Name.Schema != "" && fc.Name.Schema != "pg_catalog" {
 		return false
 	}
-	return nonImmutableBuiltinNames[strings.ToLower(fc.Name.Name)] ||
+	return nonImmutableBuiltinNames[strings.ToLower(fc.Name.Name)] || parser.IsNoParenFuncName(fc.Name.Name) ||
 		nonImmutableBuiltinNames[fc.Name.Name]
 }
 

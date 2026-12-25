@@ -154,6 +154,17 @@ func evalCFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context) ([]Row, 
 	return []Row{{d}}, nil
 }
 
+// setCallArgs keeps the expressions of the arguments for the C functions that need the
+// type of one (get_fn_expr_argtype), until the returned function is called.
+func (ctx *Context) setCallArgs(args []optimizer.Expr) func() {
+	if ctx == nil {
+		return func() {}
+	}
+	saved := ctx.callArgs
+	ctx.callArgs = args
+	return func() { ctx.callArgs = saved }
+}
+
 // coerceCArgs converts the arguments to the parameter types: an untyped literal
 // arrives as text.
 func coerceCArgs(r *catalog.Routine, args []Datum, pos int, ctx *Context) ([]Datum, error) {

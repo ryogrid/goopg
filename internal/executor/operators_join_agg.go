@@ -212,9 +212,9 @@ type joinOp struct {
 	// strings: they order as plain text whatever the values look like
 	// (M0146-0053). Filled by compileMergeExprs.
 	mergeKeyText []bool
-	// mergeKeyDesc marks the merge keys compared descending
-	// (JoinExecKeys.Desc, M0148-0001c3a3 slice 4); nil is all ascending.
-	mergeKeyDesc []bool
+	// mergeKeyOrder is the order of the merge keys
+	// (JoinExecKeys.Order); nil is all ascending, nulls last.
+	mergeKeyOrder []optimizer.MergeKeyOrder
 
 	// M0127-P4.1 (07 §2): the streaming merge join. Non-nil for the whole
 	// life of a JoinAlgoMerge Open, and the reason Next has a third arm:
@@ -1641,7 +1641,7 @@ func (o *joinOp) joinPredicateMatch(row Row) (bool, error) {
 	// TPC-DS Q35, whose nested loop filters 5.7 M pairs (slice 45).
 	if !o.predCompiled {
 		o.predExprs = o.predExprs[:0]
-		o.predIdx = o.predExprs.buildExpr(o.plan.Predicate)
+		o.predIdx = o.predExprs.buildQual(o.plan.Predicate, nil)
 		o.predCompiled = true
 	}
 	o.predSlot.row = row
@@ -2820,7 +2820,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 	}
 
 	if o.hashesOneSet() {
-		o.hashed = newHashAgg(o, ctx)
+		o.hashed = newHashAgg(o, ctx, o.plan)
 		return o.hashed.fill(o.child.Next)
 	}
 
@@ -4086,15 +4086,13 @@ func (o *aggregateOp) nextSorted() (TupleSlot, error) {
 			}
 			// The group's values leave the scratch vector here, detached
 			// from the input arena (the M0073-0004 retention boundary), and
-			// its per-column keys are kept in sCurKey for sameSortedGroup.
+			// sameSortedGroup makes its per-column keys if it needs them.
 			var gv Row
 			o.sCurKey, o.sCurEnds = o.sCurKey[:0], o.sCurEnds[:0]
 			if nGroupCols > 0 {
 				gv = reuseRowLen(gr.groupValues, nGroupCols)
 				for i, v := range allVals {
 					gv[i] = o.retain(v)
-					o.sCurKey = o.appendGroupColKey(o.sCurKey, i, gv[i])
-					o.sCurEnds = append(o.sCurEnds, len(o.sCurKey))
 				}
 			}
 			gr.setIdx, gr.groupValues, gr.passthroughVals = 0, gv, ptVals
@@ -4134,7 +4132,31 @@ func (o *aggregateOp) emitSorted(row Row) TupleSlot {
 // reused buffer and an allocation-free string comparison per column, where
 // the per-row values row, parts slice and key strings were allocated for
 // every input row of a sorted Group (M0122-0012 slice 58, TPC-DS Q97).
+//
+// Numbers in the same form are compared as they are, and the group's parts are made
+// only for the first row with anything else.
 func (o *aggregateOp) sameSortedGroup(vals Row) bool {
+	if o.sCur != nil && len(o.sCurEnds) == 0 {
+		cur := o.sCur.groupValues
+		if len(vals) != len(cur) {
+			return false
+		}
+		plain := true
+		for i, v := range vals {
+			same, known := sameNumber(cur[i], v)
+			if known && !same {
+				return false
+			}
+			plain = plain && known
+		}
+		if plain {
+			return true
+		}
+		for i, v := range cur {
+			o.sCurKey = o.appendGroupColKey(o.sCurKey, i, v)
+			o.sCurEnds = append(o.sCurEnds, len(o.sCurKey))
+		}
+	}
 	if len(vals) != len(o.sCurEnds) {
 		return false
 	}
@@ -4148,6 +4170,18 @@ func (o *aggregateOp) sameSortedGroup(vals Row) bool {
 		start = end
 	}
 	return true
+}
+
+// sameNumber compares two numbers as datumKey does. It knows the answer if both are
+// integers, or both numerics with the same scale and a mantissa in the Datum.
+func sameNumber(a, b Datum) (same, known bool) {
+	switch {
+	case a.Kind == KindInt && b.Kind == KindInt:
+		return a.Int == b.Int, true
+	case a.Kind == KindNumeric && b.Kind == KindNumeric && a.Scale == b.Scale && (a.Flags|b.Flags)&flagBigNumeric == 0:
+		return a.NumericMantissaValue() == b.NumericMantissaValue(), true
+	}
+	return false, false
 }
 
 // sameGroupKey reports whether two per-column key vectors denote the same

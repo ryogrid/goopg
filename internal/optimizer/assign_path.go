@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -26,7 +27,7 @@ type pathTarget struct {
 type pathStep struct {
 	typ, domain   uint32
 	subs          []*parser.ArraySubscriptExpr // or a field
-	slice         bool
+	slice, hstore bool
 	field, fields int
 	fieldName     string // for EXPLAIN
 	args          []Expr // the subscripts, for a slice the pairs of bounds
@@ -110,6 +111,11 @@ func (a *assigner) path(ord, pos int, path []parser.Indirection) (t *pathTarget,
 			if elem = ti.Elem; ti.Subscript == 'r' && ti.Name != "point" {
 				parsefunc.Fail("subscripts of type " + ti.Name)
 			}
+		case 'h':
+			if st.slice || len(st.subs) != 1 {
+				return nil, errHstoreOneSubscript()
+			}
+			st.hstore, elem = true, parsefunc.TextOID
 		case 0, '-':
 		default:
 			if st.typ == catalog.OIDJsonb {
@@ -167,7 +173,12 @@ func (a *assigner) subscripts(t *pathTarget, ctx *resolveContext) error {
 					st.args = append(st.args, &CastExpr{pos: b.Pos(), Operand: e, TargetType: typ, SourceType: exprType(e).Name})
 					continue
 				}
-				if e, err = a.subscript(typedNull(e, "int4")); err != nil {
+				if st.hstore {
+					e, err = hstoreSubscript(a.c, e, a.cat)
+				} else {
+					e, err = a.subscript(typedNull(e, "int4"))
+				}
+				if err != nil {
 					return err
 				}
 			}
@@ -247,6 +258,8 @@ func (a *assigner) storeSteps(t *pathTarget, i int, base, val Expr) Expr {
 		f.Name = assignJSONBFunc
 	case st.slice:
 		f.Name = assignSliceFunc
+	case st.hstore:
+		f.Name = HstoreAssignFunc
 	default:
 		f.Name = assignElementFunc
 	}
@@ -445,12 +458,12 @@ func AssignedType(cat catalog.Catalog, tbl *catalog.Table, ord int, path []parse
 // Part is the part at a path of a value of some type.
 type Part struct {
 	Type catalog.Type
-	// Subscripts are those in the path.
-	Subscripts []parser.Expr
-	// InJSONB tells the subscripts of jsonb, which are int4 or text.
-	InJSONB []bool
+	// Subscripts are those in the path, SubscriptTypes what each must be: no type for
+	// one of jsonb, which is int4 or text.
+	Subscripts     []parser.Expr
+	SubscriptTypes []catalog.Type
 	// Store makes the new value of a row of the old value, one for the part and the
-	// subscripts, else as int4.
+	// subscripts.
 	Store Expr
 }
 
@@ -468,8 +481,14 @@ func NewPart(cat catalog.Catalog, name string, typ catalog.Type, path []parser.I
 			var e Expr = &NullConst{} // left out
 			if b != nil {
 				p.Subscripts = append(p.Subscripts, b)
-				p.InJSONB = append(p.InJSONB, st.typ == catalog.OIDJsonb)
-				e = &ColumnRef{Index: 1 + len(p.Subscripts), Type: catalog.Type{Name: "int4"}}
+				typ := catalog.Type{Name: "int4"}
+				if st.hstore {
+					typ.Name = "text"
+				} else if st.typ == catalog.OIDJsonb {
+					typ.Name = ""
+				}
+				p.SubscriptTypes = append(p.SubscriptTypes, typ)
+				e = &ColumnRef{Index: 1 + len(p.Subscripts), Type: catalog.Type{Name: cmp.Or(typ.Name, "int4")}}
 			}
 			st.args = append(st.args, e)
 		}

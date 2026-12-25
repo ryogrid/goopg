@@ -136,9 +136,10 @@ func (p *bodyParser) parseCursor(d *Declaration) error {
 
 // cursorQuery is read_sql_stmt.
 func (p *bodyParser) cursorQuery() (string, error) {
-	_, text, err := p.scanSQL(";", false, isSemicolon)
+	start, text, err := p.scanSQL(";", false, isSemicolon)
 	if err == nil {
 		p.advance()
+		p.queries = append(p.queries, Query{Text: text, Pos: start})
 	}
 	return text, err
 }

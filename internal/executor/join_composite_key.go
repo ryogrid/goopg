@@ -131,7 +131,7 @@ func (o *joinOp) compileExecExprs() {
 		o.probeKeyNodes[i] = o.execExprs.buildExpr(o.probeKeyExprs[i])
 		o.probeKeyForm[i] = exprKeyForm(o.probeKeyExprs[i], exprAt(o.buildKeyExprs, i))
 	}
-	o.execResidualNode = o.execExprs.buildExpr(o.execResidual)
+	o.execResidualNode = o.execExprs.buildQual(o.execResidual, nil)
 	o.execCompiled = true
 }
 

@@ -101,6 +101,9 @@ func (o *explainOp) Open(ctx *Context) error {
 		if err != nil {
 			return err
 		}
+		ctx.StorageStats, ctx.CTEStorage = make(map[optimizer.Node]*[2]storageStat), make(map[string]*storageStat)
+		ctx.HashAggStats = make(map[optimizer.Node]*hashAggStat)
+		defer UseIndexReadSets(ctx, o.plan.Child)()
 		if err := inner.Open(ctx); err != nil {
 			return err
 		}
@@ -1588,7 +1591,7 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 			}
 			t := n.Targets[col.Index]
 			// M0148-0001c slice (a): the min/max-rewrite Result's target
-			// (rewriteMinMaxAggregates, planner.go) is a scalar InitPlan
+			// (minmaxGrouping, minmaxagg.go) is a scalar InitPlan
 			// sublink, and PG's targetlist entry there is the initplan
 			// Param, which get_variable/get_special_variable prints
 			// `(InitPlan N).col1`. Hand the sublink to the caller:
@@ -1765,6 +1768,9 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 				}
 			}
 			if columns, _ := n.SetCalls(); columns[j] != nil {
+				if reg != nil {
+					return nameSetsBelow(n, columns[j], reg, reg.names().qualify()), true
+				}
 				return columns[j], true
 			}
 			if j < 0 || j >= len(n.OtherExprs) {
@@ -3023,6 +3029,16 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 				otf = wrapParen(otf)
 			}
 			*rows = append(*rows, Row{NewStringDatum(indent + "One-Time Filter: " + otf)})
+		}
+		if attachedFilter != nil {
+			label, filter := "Filter: ", attachedFilter
+			if p.ComputesMinMax() {
+				label = "One-Time Filter: "
+				if e, ok := optimizer.CloneExprReplacingColumnRefs(filter, func(cr *optimizer.ColumnRef) optimizer.Expr { return p.Targets[cr.Index] }); ok {
+					filter = e
+				}
+			}
+			*rows = append(*rows, Row{NewStringDatum(indent + label + qualText(filter, reg, qualify))})
 		}
 	case *optimizer.Gather:
 		// M0146-0005ai: a Filter folded onto the Gather is the node's own
@@ -4912,6 +4928,9 @@ type explainEnv struct {
 	// regText is what the output function writes for such a literal.
 	regText func(typ, text string) string
 	catalog catalog.Catalog
+	storage    map[optimizer.Node]*[2]storageStat // Context.StorageStats
+	cteStorage map[string]*storageStat            // Context.CTEStorage
+	hashAggs   map[optimizer.Node]*hashAggStat    // Context.HashAggStats
 }
 
 func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
@@ -4937,7 +4956,7 @@ func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
 			return text
 		}
 		return OutputText(ctx, catalog.Type{Name: typ}, v)
-	}, ctx.Catalog}
+	}, ctx.Catalog, ctx.StorageStats, ctx.CTEStorage, ctx.HashAggStats}
 }
 
 // subPlanReg assigns PG-style "SubPlan N" numbers to the sublink
@@ -5180,6 +5199,8 @@ func forwardedParamNames(e optimizer.Expr, reg *subPlanReg) map[int]string {
 			name = formatExecParamRef(a, reg)
 		case *optimizer.FuncCall: // an aggregate, by expandAggOutputRefsInFilter
 			name = formatExprQual(a, reg, true)
+		case *optimizer.SubqueryExpr: // min or max of an index, in the same place
+			name = formatExprQual(a, reg, true)
 		}
 		if !strings.HasPrefix(name, "$") {
 			if out == nil {
@@ -5391,6 +5412,11 @@ func formatExecParamRef(x *optimizer.ExecParamRef, reg *subPlanReg) string {
 		for ; at != nil; at = passedRow(at) {
 			if !namesRowColumn(at, source) {
 				continue
+			}
+			if r, ok := at.(*optimizer.Result); ok && r.Child == nil && source.Index < len(r.Targets) {
+				if init, ok := r.Targets[source.Index].(*optimizer.SubqueryExpr); ok && optimizer.SublinkIsInitPlan(init) {
+					return formatExprQual(init, reg, true) // min or max of an index
+				}
 			}
 			// An aggregate of the query around the sublink.
 			if e, ok := optimizer.EntryOf(at, source.Index); ok && e.Agg != nil {
@@ -6385,7 +6411,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				}
 			}
 		}
-		if x.Name == "array_subscript" && len(x.Args) >= 2 {
+		if (x.Name == "array_subscript" || x.Name == optimizer.HstoreFetchFunc) && len(x.Args) >= 2 {
 			// A SubscriptingRef: the container is parenthesised unless it is
 			// a plain column reference (ruleutils printSubscripts).
 			// M0149-0001h1a78d.
@@ -7855,7 +7881,7 @@ func castTypeName(name string, typmod int64) (string, bool) {
 	case "numeric", "decimal":
 		switch {
 		case typmod >= 1<<16:
-			return fmt.Sprintf("numeric(%d,%d)", typmod>>16, typmod&0xffff), true
+			return fmt.Sprintf("numeric(%d,%d)", typmod>>16, int16(typmod)), true
 		case typmod > 0:
 			return fmt.Sprintf("numeric(%d)", typmod), true
 		}
@@ -8788,6 +8814,9 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		} else if s, ok := stats[n]; ok && s != nil {
 			filterRowsRemoved += s.filterRejected
 		}
+		if reg != nil && reg.hashAggs[n] != nil {
+			*rows = append(*rows, Row{NewStringDatum(detailIndent + reg.hashAggs[n].line())})
+		}
 		if filterRowsRemoved > 0 {
 			// Same source as the actuals above: dividing the filter's
 			// reject count by the CHILD's loops mixed two operators again.
@@ -8949,6 +8978,10 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 				wblocks.add(w.Worker, formatSortStatLine(w))
 			}
 		}
+	}
+
+	if line := storageLine(n, reg); line != "" {
+		*rows = append(*rows, Row{NewStringDatum(detailIndent + line)})
 	}
 
 	// EXPLAIN (ANALYZE, BUFFERS) emits a "Buffers: shared hit=N read=N"
@@ -9555,6 +9588,9 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 				}
 			}
 			if groupingSetsHaveEmpty(p.GroupingSets) {
+				if len(p.GroupingSets) == 1 {
+					return prefix + "Aggregate" // GROUP BY (): AGG_PLAIN
+				}
 				return prefix + "MixedAggregate"
 			}
 			return prefix + "HashAggregate"

@@ -324,7 +324,7 @@ type projectState struct {
 	ctx       *Context
 	srcSlot   Slot         // temp slot for the child's output
 	outCells  []Datum      // persistent output buffer, reused across Next calls
-	targExprs []int32      // root indices into exprs slab (one per target)
+	targExprs []int32      // root indices into exprs slab (one per target), or deadTarget
 	exprs     exprTreeSlab // set at Open time from the shared opTreeSlab.exprs
 	// needsCTID is set at build time when any target contains a
 	// *optimizer.CTIDExpr (`SELECT ctid ... ORDER BY ...`). Same contract
@@ -335,6 +335,9 @@ type projectState struct {
 	// ownNulls is optimizer.Project.OwnNulls.
 	ownNulls bool
 }
+
+// deadTarget stands for a target that no reader of the projection needs.
+const deadTarget int32 = -2
 
 // limitState is the per-node state for OpLimit.
 // WITH TIES support added M0097-0042: when withTies is true, continue emitting
@@ -930,6 +933,13 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 	}
 	s.outCells = s.outCells[:ntargets]
 	for i, predIdx := range s.targExprs {
+		if predIdx == deadTarget {
+			s.outCells[i] = NullDatum
+			if seqScanDeformPoison {
+				s.outCells[i] = deformPoisonDatum()
+			}
+			continue
+		}
 		// evalFastExpr would return the Datum in memory for every column. An
 		// index out of range is left to it.
 		if predIdx != noExpr && !s.ownNulls && !seqScanDeformPoison {

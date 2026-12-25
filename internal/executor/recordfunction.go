@@ -10,7 +10,6 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
-	"github.com/goopg/goopg/internal/parser/analyzer"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 )
@@ -539,17 +538,8 @@ func resolveColumnDefinition(cat catalog.Catalog, d parser.ColumnDefinition) (ca
 	if sp != nil {
 		ctx.CurrentDatabaseOid, schemas = sp.DBOid, sp.TablePath()
 	}
-	shown := d.Type.Name
-	if d.Type.Schema != "" {
-		shown = d.Type.Schema + "." + shown
-	}
-	missing := &ExecError{Code: "42704", Pos: d.Type.Pos(), Message: fmt.Sprintf("type \"%s\" does not exist", shown)}
-	switch c.Type.Name {
-	case "serial", "serial2", "serial4", "serial8", "smallserial", "bigserial":
-		return c, missing // known to CREATE TABLE only
-	}
-	if !analyzer.TypeNameExists(cat, d.Type.Schema, d.Type.Name) {
-		return c, missing
+	if e := parsefunc.TypeNameError(cat, parser.ObjectName{Schema: d.Type.Schema, Name: d.Type.Name}); e != nil {
+		return c, &ExecError{Code: e.Code, Pos: d.Type.Pos(), Message: e.Message}
 	}
 	if pseudoTypeName(c.Type.Name) {
 		return c, &ExecError{Code: "42P16", Message: fmt.Sprintf("column \"%s\" has pseudo-type %s", d.Name, c.Type.Name)}

@@ -13,11 +13,15 @@ func formatSubscripts(subs []optimizer.Expr, slice bool, reg *subPlanReg, qualif
 		if c, ok := e.(*optimizer.NullConst); ok && c.Type.Name == "" {
 			return "" // left out
 		}
-		return formatExprQual(e, reg, qualify)
+		s := formatExprQual(e, reg, qualify)
+		if _, ok := e.(*optimizer.StringConst); ok {
+			s += "::text" // of hstore
+		}
+		return s
 	}
 	for i := 0; i < len(subs); i++ {
 		if !slice {
-			b.WriteString("[" + formatExprQual(subs[i], reg, qualify) + "]")
+			b.WriteString("[" + bound(subs[i]) + "]")
 		} else if i+1 < len(subs) {
 			b.WriteString("[" + bound(subs[i]) + ":" + bound(subs[i+1]) + "]")
 			i++
@@ -44,7 +48,7 @@ func formatPartAssign(x *optimizer.FuncCall, reg *subPlanReg, qualify bool) (str
 			return vals[0], true
 		}
 		return "ROW(" + strings.Join(vals, ", ") + ")", true
-	case "array_assign_subscript", "array_assign_slice", "jsonb_assign_subscript":
+	case "array_assign_subscript", "array_assign_slice", "jsonb_assign_subscript", optimizer.HstoreAssignFunc:
 	default:
 		return "", false
 	}
@@ -70,7 +74,7 @@ func formatPartAssign(x *optimizer.FuncCall, reg *subPlanReg, qualify bool) (str
 		case "field_store":
 			name, _ := f.Args[4].(*optimizer.StringConst)
 			out += "." + pgQuoteIdent(name.Value)
-		case "array_assign_subscript", "jsonb_assign_subscript":
+		case "array_assign_subscript", "jsonb_assign_subscript", optimizer.HstoreAssignFunc:
 			out += formatSubscripts(f.Args[2:], false, reg, qualify)
 		case "array_assign_slice":
 			out += formatSubscripts(f.Args[2:], true, reg, qualify)
@@ -82,5 +86,10 @@ func formatPartAssign(x *optimizer.FuncCall, reg *subPlanReg, qualify bool) (str
 		}
 		node = f.Args[1]
 	}
-	return out + " := " + formatExprQual(node, reg, qualify), true
+	if out += " := " + formatExprQual(node, reg, qualify); x.Name == optimizer.HstoreAssignFunc {
+		if _, ok := node.(*optimizer.StringConst); ok {
+			out += "::text"
+		}
+	}
+	return out, true
 }

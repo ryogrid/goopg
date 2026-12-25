@@ -1,75 +1,150 @@
 package executor
 
 import (
+	"bytes"
 	"fmt"
-	"sort"
+	"math"
 	"strings"
 
-	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 )
 
-// windowOp is the Stage-A WindowAgg executor skeleton. It drains
-// child rows, sorts by PARTITION BY/ORDER BY, and appends one
-// placeholder column per planned window function.
+// windowOp is nodeWindowAgg.c: it returns the rows of its input, which is sorted by
+// PARTITION BY and ORDER BY, with the results of the window functions behind them. The
+// rows of the current partition are in a tupleStore from the first one that some
+// function still needs, and are read no further than the functions ask for.
 type windowOp struct {
 	plan   *optimizer.WindowAgg
 	child  Operator
 	schema optimizer.Schema
-
-	ctx  *Context
-	rows []Row
-	idx  int
-
-	// frameStartOff/frameEndOff are o.plan.Frame's offset expressions
-	// evaluated once (mirroring LIMIT/OFFSET's once-per-query
-	// evaluation, not per-row — PG disallows column/aggregate/window
-	// references in a frame offset for exactly this reason). Only
-	// meaningful when the corresponding bound kind is
-	// FrameBoundOffsetPreceding/Following.
-	frameStartOff int64
-	frameEndOff   int64
-
-	// frameStartOffDatum/frameEndOffDatum are the RANGE-mode value offsets
-	// (numeric/float/interval, not just int), evaluated once alongside
-	// frameStartOff/frameEndOff. Only meaningful when Frame.Mode is
-	// FrameModeRange and the corresponding bound is
-	// FrameBoundOffsetPreceding/Following; see frameBoundsRange.
-	frameStartOffDatum Datum
-	frameEndOffDatum   Datum
+	ctx    *Context
 
 	// pForms / obForms are those of the PARTITION BY and ORDER BY keys, in
 	// which partitions are hashed and peers compared. M0146.
 	pForms, obForms keyForms
 
 	// wantCTIDs is the TID side-channel's request flag (markSortWantCTIDs):
-	// a consumer above evaluates `ctid` against this operator's slots. The
-	// window buffers its input, so each row's TID is kept in ctids, in step
-	// with rows through the partition sort, and re-attached on output — as
-	// sortOp does. PG computes the Var below the WindowAgg and passes it up as
-	// a column (make_window_input_target); goopg's ctid rides the slot
-	// (M0146-0236).
+	// a consumer above evaluates `ctid` against this operator's slots. The TID of
+	// a row is kept in one more cell of it (M0146-0236).
 	wantCTIDs bool
-	ctids     []sortCTID
 
-	// streaming is set for a presorted, partitioned window (streamsPartitions):
-	// rows holds ONE partition at a time and Next spools the next one when it
-	// runs out, as nodeWindowAgg.c's spool_tuples / begin_partition do, so a
-	// LIMIT above stops the input after the partitions it needed (M0122-0012
-	// slice 74: TPC-DS Q51's Sort emitted all 169 297 rows into the window
-	// where PG's emitted 506). pending is the next partition's first row,
-	// read while finding this one's end; childDone marks the input's end.
-	streaming  bool
-	pending    Row
-	pendingTID sortCTID
-	childDone  bool
-	// offsetsResolved marks the frame offsets evaluated for this scan, and
-	// aggHelper is the frame-aggregate accumulator reused across partitions.
-	offsetsResolved bool
-	aggHelper       *aggregateOp
+	frame optimizer.WindowFrame
+	// frameStartOff/frameEndOff are the offsets of a ROWS or GROUPS frame,
+	// evaluated once for the scan.
+	frameStartOff int64
+	frameEndOff   int64
+	// frameStartOffDatum/frameEndOffDatum are those of a RANGE frame, in their own type.
+	frameStartOffDatum Datum
+	frameEndOffDatum   Datum
+
+	funcs []windowFunc
+	aggs  []windowAggregate
+	// aggHelper is the accumulator of plain aggregation, which only needs its ctx.
+	aggHelper   *aggregateOp
+	headMoves   bool // aggregation may start again at a later frame head
+	frameNeeded bool // some function reads the frame
+	groupNeeded bool // some function or the frame needs the peers of the row
+
+	started bool // the offsets are known and the first partition has begun
+	done    bool
+	eof     bool // of the child
+	pending Row  // the first row of the next partition
+	width   int  // of an input row
+
+	// The current partition: its rows as far as spooled, all if partDone.
+	store    tupleStore
+	spooled  int
+	partDone bool
+	partKey  []byte
+	keyBuf   []byte
+
+	pos int // of the current row
+	row Row
+	cur tupleReader
+
+	// The peers of the current row are groupHead to groupTail, which is -1 as long
+	// as it is not known; group counts the peer groups.
+	group, groupHead, groupTail int
+	groupRows                   tupleReader
+
+	head, tail frameEdge
+
+	aggBase, aggUpto int // the rows that the aggregates contain
+	aggRows          tupleReader
+
+	argSlot MaterializedSlot
+	out     MaterializedSlot
+}
+
+// windowFunc is a window function that is no aggregate.
+type windowFunc struct {
+	kind windowFuncKind
+	fn   *optimizer.WindowFunc
+	cell int
+	rows tupleReader
+	// mark is the first row that the function may still read.
+	mark int
+	// fixed: the offset argument is the same for each row, so mark can move.
+	fixed bool
+
+	rank int64 // of rank_context
+	ntile
+}
+
+// ntile is ntile_context of windowfuncs.c.
+type ntile struct {
+	bucket, inBucket, boundary, remainder int64
+}
+
+type windowFuncKind uint8
+
+const (
+	windowRowNumber windowFuncKind = iota
+	windowRank
+	windowDenseRank
+	windowPercentRank
+	windowCumeDist
+	windowNtile
+	windowLag
+	windowLead
+	windowFirstValue
+	windowLastValue
+	windowNthValue
+)
+
+var windowFuncKinds = map[string]windowFuncKind{
+	"row_number": windowRowNumber, "rank": windowRank, "dense_rank": windowDenseRank,
+	"percent_rank": windowPercentRank, "cume_dist": windowCumeDist, "ntile": windowNtile,
+	"lag": windowLag, "lead": windowLead,
+	"first_value": windowFirstValue, "last_value": windowLastValue, "nth_value": windowNthValue,
+}
+
+type windowAggregate struct {
+	call   optimizer.AggregateCall
+	state  aggRuntime
+	result Datum
+	cell   int
+}
+
+// frameEdge is the head or the tail of the frame. In the modes that need to look at
+// the rows it moves on from where it was for the row before.
+type frameEdge struct {
+	pos   int
+	valid bool // for the current row
+	group int
+	rows  tupleReader
 }
 
 func newWindowOp(plan *optimizer.WindowAgg, child Operator) *windowOp {
+	if !plan.Presorted && len(plan.PartitionBy)+len(plan.OrderBy) > 0 {
+		// The planner has put no Sort below the node.
+		keys := make([]optimizer.SortKey, 0, len(plan.PartitionBy)+len(plan.OrderBy))
+		for _, e := range plan.PartitionBy {
+			keys = append(keys, optimizer.SortKey{Expr: e})
+		}
+		child = newSortOp(&optimizer.Sort{Child: plan.Child, Keys: append(keys, plan.OrderBy...)}, child)
+	}
 	o := &windowOp{plan: plan, child: child, schema: plan.Output()}
 	o.pForms = exprsKeyForms(plan.PartitionBy)
 	orderBy := make([]optimizer.Expr, len(plan.OrderBy))
@@ -77,541 +152,925 @@ func newWindowOp(plan *optimizer.WindowAgg, child Operator) *windowOp {
 		orderBy[i] = k.Expr
 	}
 	o.obForms = exprsKeyForms(orderBy)
+	if plan.Frame != nil {
+		o.frame = *plan.Frame
+	} else {
+		o.frame = optimizer.WindowFrame{Mode: parser.FrameModeRange,
+			StartKind: parser.FrameBoundUnboundedPreceding, EndKind: parser.FrameBoundCurrentRow}
+	}
 	return o
 }
 
+func (o *windowOp) Schema() optimizer.Schema { return o.schema }
+
 func (o *windowOp) Open(ctx *Context) error {
 	o.ctx = ctx
-	if err := o.child.Open(ctx); err != nil {
+	o.started, o.done, o.eof, o.pending = false, false, false, nil
+	o.store.reset(ctx, ctx.storageStat(o.plan, 0))
+	o.aggHelper = &aggregateOp{ctx: ctx}
+	o.argSlot.schema, o.out.schema = o.schema, o.schema
+	if err := o.setFuncs(); err != nil {
 		return err
 	}
-	if o.streamsPartitions() {
-		o.streaming = true
-		o.rows, o.ctids, o.idx = nil, nil, 0
-		o.pending, o.childDone, o.offsetsResolved = nil, false, false
-		// The first partition is spooled here, so an empty input still runs
-		// evalWindowFuncs once: ExecWindowAgg evaluates the frame offsets on
-		// its first call (calculate_frame_offsets) before it looks for a
-		// partition, and raises their errors over empty input too.
-		return o.spoolPartition(true)
+	return o.child.Open(ctx)
+}
+
+func (o *windowOp) setFuncs() error {
+	o.funcs, o.aggs = o.funcs[:0], o.aggs[:0]
+	o.frameNeeded, o.groupNeeded = false, false
+	for i := range o.plan.Funcs {
+		fn := &o.plan.Funcs[i]
+		name := strings.ToLower(fn.Name)
+		kind, ok := windowFuncKinds[name]
+		if !ok {
+			if !isFrameAggWindowFunc(name) {
+				return &ExecError{Code: "0A000", Pos: fn.Pos(), Message: "window function is not supported in v0 executor"}
+			}
+			o.aggs = append(o.aggs, windowAggregate{call: windowFuncToAggregateCall(*fn), cell: i})
+			o.frameNeeded = true
+			continue
+		}
+		f := windowFunc{kind: kind, fn: fn, cell: i, fixed: true}
+		switch kind {
+		case windowRank, windowDenseRank, windowPercentRank, windowCumeDist:
+			o.groupNeeded = true
+		case windowLag, windowLead, windowNthValue:
+			if len(fn.Args) > 1 {
+				_, param := fn.Args[1].(*optimizer.ParamRef)
+				f.fixed = param || optimizer.IsConst(fn.Args[1])
+			}
+			o.frameNeeded = o.frameNeeded || kind == windowNthValue
+		case windowFirstValue, windowLastValue:
+			o.frameNeeded = true
+		}
+		o.funcs = append(o.funcs, f)
+	}
+	fr := &o.frame
+	o.headMoves = fr.StartKind != parser.FrameBoundUnboundedPreceding ||
+		fr.Exclusion != parser.FrameExcludeNone || !frameAggIncremental
+	if o.frameNeeded && (fr.Mode != parser.FrameModeRows &&
+		(fr.StartKind == parser.FrameBoundCurrentRow || fr.EndKind == parser.FrameBoundCurrentRow) ||
+		fr.Mode == parser.FrameModeGroups ||
+		fr.Exclusion == parser.FrameExcludeGroup || fr.Exclusion == parser.FrameExcludeTies) {
+		o.groupNeeded = true
+	}
+	if len(o.plan.OrderBy) == 0 {
+		o.groupNeeded = false // all rows are peers
+	}
+	return nil
+}
+
+func (o *windowOp) Close() error {
+	o.store.close()
+	o.funcs, o.aggs = nil, nil
+	o.pending, o.row = nil, nil
+	o.out.row, o.argSlot.row = nil, nil
+	o.ctx = nil
+	return o.child.Close()
+}
+
+// frameAggIncremental: the state of an aggregate is kept as long as the frame only
+// grows. A test turns it off to compute each frame on its own.
+var frameAggIncremental = true
+
+// Next is ExecWindowAgg.
+func (o *windowOp) Next() (TupleSlot, error) {
+	if o.done {
+		return nil, EOF
+	}
+	var ok bool
+	var err error
+	if !o.started {
+		o.started = true
+		if err := o.resolveFrameOffsets(); err != nil {
+			return nil, err
+		}
+		if o.pending, err = o.pull(); err != nil {
+			return nil, err
+		}
+		ok, err = o.beginPartition()
+	} else {
+		ok, err = o.advance()
 	}
 	for {
-		slot, err := o.child.Next()
-		if err == EOF {
-			break
-		}
 		if err != nil {
-			return err
+			return nil, err
 		}
-		// Materialize at retention boundary: windowOp holds rows
-		// across many Next() calls. (M0071-0010 Stage B.)
-		if o.wantCTIDs {
-			b, off, ok := slot.TID()
-			o.ctids = append(o.ctids, sortCTID{block: b, off: off, has: ok})
+		if !ok {
+			o.done = true
+			o.store.close()
+			return nil, EOF
 		}
-		row := slot.Materialize().Row()
-		dup := make(Row, len(row))
-		copy(dup, row)
-		o.rows = append(o.rows, dup)
-	}
-
-	// R6 (plan-parity-fix-take2): when the PLAN carries the Sort (PG's
-	// `create_one_window_path` shape), the input already arrives ordered by
-	// PARTITION BY ++ ORDER BY and sorting it again is pure duplicated work.
-	// Fail-closed on the zero value: a WindowAgg built without that Sort
-	// still sorts here, which is what keeps every pre-R6 construction and
-	// every hand-built node correct.
-	if !o.plan.Presorted && (len(o.plan.PartitionBy) > 0 || len(o.plan.OrderBy) > 0) {
-		// review/260831 EO2-2: the comparator used to call evalExpr twice per
-		// key per comparison, so a window over n rows evaluated the PARTITION
-		// BY / ORDER BY expressions O(n log n) times each instead of once per
-		// row. Evaluate them once up front and sort a permutation over the
-		// precomputed keys, the way sortOp.sortChunk already does. The
-		// comparison rule below is the old one verbatim; only the evaluation
-		// moved.
-		nkeys := len(o.plan.PartitionBy) + len(o.plan.OrderBy)
-		keys := make([][]Datum, len(o.rows))
-		flat := make([]Datum, len(o.rows)*nkeys)
-		for i, row := range o.rows {
-			kv := flat[i*nkeys : (i+1)*nkeys : (i+1)*nkeys]
-			for j, pe := range o.plan.PartitionBy {
-				v, err := evalExpr(pe, row, ctx)
-				if err != nil {
-					return err
-				}
-				kv[j] = o.pForms.of(ctx, j, v)
-			}
-			for j, ok := range o.plan.OrderBy {
-				v, err := evalExpr(ok.Expr, row, ctx)
-				if err != nil {
-					return err
-				}
-				kv[len(o.plan.PartitionBy)+j] = o.obForms.of(ctx, j, v)
-			}
-			keys[i] = kv
-		}
-
-		var sortErr error
-		perm := make([]int, len(o.rows))
-		for i := range perm {
-			perm[i] = i
-		}
-		sort.SliceStable(perm, func(x, y int) bool {
-			if sortErr != nil {
-				return false
-			}
-			a, b := keys[perm[x]], keys[perm[y]]
-			for j, pe := range o.plan.PartitionBy {
-				cmp, decided, err := compareSortDatums(o.ctx, a[j], b[j], pe.Pos(), false, false, pe)
-				if err != nil {
-					sortErr = err
-					return false
-				}
-				if decided {
-					return cmp < 0
-				}
-			}
-			off := len(o.plan.PartitionBy)
-			for j, ok := range o.plan.OrderBy {
-				cmp, decided, err := compareSortDatums(o.ctx, a[off+j], b[off+j], ok.Expr.Pos(), ok.Desc, ok.NullsFirst, ok.Expr)
-				if err != nil {
-					sortErr = err
-					return false
-				}
-				if decided {
-					if ok.Desc {
-						return cmp > 0
-					}
-					return cmp < 0
-				}
-			}
-			return false
-		})
-		if sortErr != nil {
-			return sortErr
-		}
-		sorted := make([]Row, len(perm))
-		for i, p := range perm {
-			sorted[i] = o.rows[p]
-		}
-		o.rows = sorted
-		if len(o.ctids) == len(perm) {
-			ctids := make([]sortCTID, len(perm))
-			for i, p := range perm {
-				ctids[i] = o.ctids[p]
-			}
-			o.ctids = ctids
-		}
-	}
-
-	if n := len(o.plan.Funcs); n > 0 {
-		for i := range o.rows {
-			out := make(Row, 0, len(o.rows[i])+n)
-			out = append(out, o.rows[i]...)
-			for j := 0; j < n; j++ {
-				out = append(out, NullDatum)
-			}
-			o.rows[i] = out
-		}
-		if err := o.evalWindowFuncs(); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// streamsPartitions reports whether the window can consume its input one
-// partition at a time: the plan delivers it sorted by PARTITION BY ++ ORDER BY
-// (Presorted — no in-operator sort, which needs every row first) and there is
-// a PARTITION BY to split it on.
-func (o *windowOp) streamsPartitions() bool {
-	return windowStreamPartitions && o.plan.Presorted && len(o.plan.PartitionBy) > 0
-}
-
-// windowStreamPartitions turns partition streaming off for tests comparing it
-// with the whole-input evaluation.
-var windowStreamPartitions = true
-
-// spoolPartition replaces rows with the next partition of the sorted input —
-// the pending row and every following row with its partition key — appends
-// the window-function columns and evaluates them over it (evalWindowFuncs
-// splits whatever rows hold into partitions, here exactly one). first runs the
-// evaluation even when the input is empty (see Open).
-func (o *windowOp) spoolPartition(first bool) error {
-	rows := make([]Row, 0, 64)
-	var ctids []sortCTID
-	var key string
-	if o.pending != nil {
-		k, err := o.partitionKey(o.pending)
-		if err != nil {
-			return err
-		}
-		key = k
-		rows = append(rows, o.pending)
-		if o.wantCTIDs {
-			ctids = append(ctids, o.pendingTID)
-		}
-		o.pending = nil
-	}
-	for !o.childDone {
-		slot, err := o.child.Next()
-		if err == EOF {
-			o.childDone = true
-			break
-		}
-		if err != nil {
-			return err
-		}
-		var tid sortCTID
-		if o.wantCTIDs {
-			b, off, ok := slot.TID()
-			tid = sortCTID{block: b, off: off, has: ok}
-		}
-		row := slot.Materialize().Row()
-		dup := make(Row, len(row))
-		copy(dup, row)
-		k, err := o.partitionKey(dup)
-		if err != nil {
-			return err
-		}
-		if len(rows) > 0 && k != key {
-			o.pending, o.pendingTID = dup, tid
-			break
-		}
-		key = k
-		rows = append(rows, dup)
-		if o.wantCTIDs {
-			ctids = append(ctids, tid)
-		}
-	}
-	o.rows, o.ctids, o.idx = rows, ctids, 0
-	if len(rows) == 0 && !first {
-		return nil
-	}
-	if n := len(o.plan.Funcs); n > 0 {
-		for i := range o.rows {
-			out := make(Row, 0, len(o.rows[i])+n)
-			out = append(out, o.rows[i]...)
-			for j := 0; j < n; j++ {
-				out = append(out, NullDatum)
-			}
-			o.rows[i] = out
-		}
-		return o.evalWindowFuncs()
-	}
-	return nil
-}
-
-func (o *windowOp) evalWindowFuncs() error {
-	if len(o.plan.Funcs) == 0 {
-		return nil
-	}
-	colBase := 0
-	if len(o.rows) > 0 {
-		colBase = len(o.rows[0]) - len(o.plan.Funcs)
-	}
-
-	// Find partition start indices (rows are already sorted by partition key).
-	// A streaming window's buffer is exactly one partition: spoolPartition
-	// already compared every row's key, so they are not compared again.
-	pStarts := []int{0}
-	if len(o.rows) > 0 && !o.streaming {
-		prevKey, err := o.partitionKey(o.rows[0])
-		if err != nil {
-			return err
-		}
-		for i := 1; i < len(o.rows); i++ {
-			key, err := o.partitionKey(o.rows[i])
+		for i := range o.funcs {
+			f := &o.funcs[i]
+			v, err := o.eval(f)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			if key != prevKey {
-				pStarts = append(pStarts, i)
-				prevKey = key
+			o.row[o.width+f.cell] = v
+		}
+		if len(o.aggs) > 0 {
+			if err := o.evalAggregates(); err != nil {
+				return nil, err
 			}
 		}
+		if err := o.trim(); err != nil {
+			return nil, err
+		}
+		if o.plan.RunCondition == nil {
+			break
+		}
+		// The functions of a run condition are monotonic, so once it is false it is
+		// so for the rest of the partition (M0146-0005dn). Only the topmost WindowAgg
+		// of a query has one, so nobody needs these rows.
+		v, err := evalExpr(o.plan.RunCondition, o.row, o.ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !v.IsNull() && v.BoolValue() {
+			break
+		}
+		if len(o.plan.PartitionBy) == 0 {
+			ok = false
+			continue
+		}
+		o.store.clear()
+		for !o.partDone && err == nil {
+			_, err = o.nextOfPartition()
+		}
+		if err == nil {
+			ok, err = o.beginPartition()
+		}
 	}
-	pStarts = append(pStarts, len(o.rows)) // sentinel
-
-	// aggHelper reuses the ordinary GROUP BY aggregate accumulator
-	// (numeric-exact sums, float4/float8 formatting, NULL-skipping,
-	// FILTER support) for frame-consuming window aggregates. Its
-	// methods only touch o.ctx, so a bare instance is safe to share.
-	if o.aggHelper == nil || o.aggHelper.ctx != o.ctx {
-		o.aggHelper = &aggregateOp{ctx: o.ctx}
+	n := o.width + len(o.plan.Funcs)
+	o.out.row, o.out.hasCTID = o.row[:n:n], false
+	if o.wantCTIDs && !o.row[n].IsNull() {
+		o.out.hasCTID = true
+		o.out.ctidBlock, o.out.ctidOff = uint32(o.row[n].Int>>16), uint16(o.row[n].Int)
 	}
-	aggHelper := o.aggHelper
+	return &o.out, nil
+}
 
-	// A frame's offset expressions are evaluated once per query, not
-	// per row or per partition (PG forbids column/aggregate/window
-	// references in them for exactly this reason) — mirrors
-	// limitOp.Open's once-per-query LIMIT/OFFSET evaluation.
-	// A streaming window calls this once per partition; the offsets are
-	// resolved on the first call only (ExecWindowAgg's all_first).
-	if fr := o.plan.Frame; fr != nil && !o.offsetsResolved {
-		o.offsetsResolved = o.streaming
-		if fr.Mode == parser.FrameModeRange {
-			// RANGE value offsets are compared against the ORDER BY column
-			// value (value±offset), so the offset keeps its native type
-			// (numeric/float/interval) rather than being coerced to an int
-			// row count. resolveRangeOffset null/negative-checks it.
-			if fr.StartOffset != nil {
-				v, err := o.resolveRangeOffset(fr.StartOffset, "starting")
-				if err != nil {
-					return err
-				}
-				o.frameStartOffDatum = v
-			}
-			if fr.EndOffset != nil {
-				v, err := o.resolveRangeOffset(fr.EndOffset, "ending")
-				if err != nil {
-					return err
-				}
-				o.frameEndOffDatum = v
-			}
+// pull is the next row of the child with room for the results, or nil.
+func (o *windowOp) pull() (Row, error) {
+	if o.eof {
+		return nil, nil
+	}
+	slot, err := o.child.Next()
+	if err == EOF {
+		o.eof = true
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	o.width = slot.Width()
+	n := o.width + len(o.plan.Funcs)
+	if o.wantCTIDs {
+		n++
+	}
+	row := appendSlotCells(acquireRow(n)[:0], slot)
+	for i := range row {
+		if row[i].ArenaID != 0 {
+			row[i] = row[i].MaterializeArena()
+		}
+	}
+	row = row[:n]
+	if o.wantCTIDs {
+		if b, off, ok := slot.TID(); ok {
+			row[n-1] = NewIntDatum(int64(b)<<16 | int64(off))
+		}
+	}
+	return row, nil
+}
+
+// beginPartition makes the pending row the current one. It is false if there is none.
+func (o *windowOp) beginPartition() (bool, error) {
+	if o.pending == nil {
+		return false, nil
+	}
+	first := o.pending
+	o.pending = nil
+	if len(o.plan.PartitionBy) > 0 {
+		key, err := o.appendPartitionKey(o.partKey[:0], first)
+		if err != nil {
+			return false, err
+		}
+		o.partKey = key
+	}
+	o.store.clear()
+	if err := o.store.append(first); err != nil {
+		return false, err
+	}
+	o.spooled, o.partDone = 1, false
+	o.pos, o.row = 0, first
+	o.group, o.groupHead, o.groupTail = 0, 0, -1
+	o.head.pos, o.head.group, o.head.valid = 0, 0, false
+	o.tail.pos, o.tail.group, o.tail.valid = 0, 0, false
+	o.aggBase, o.aggUpto = 0, 0
+	for i := range o.funcs {
+		f := &o.funcs[i]
+		f.mark, f.rank, f.ntile = 0, 0, ntile{}
+	}
+	return true, nil
+}
+
+// advance goes to the next row, in this partition or the next one.
+func (o *windowOp) advance() (bool, error) {
+	pos := o.pos + 1
+	if ok, err := o.spool(pos); err != nil {
+		return false, err
+	} else if !ok {
+		return o.beginPartition()
+	}
+	row, err := o.store.at(&o.cur, pos)
+	if err != nil {
+		return false, err
+	}
+	if o.groupNeeded {
+		var next bool
+		if o.groupTail >= 0 {
+			next = pos >= o.groupTail
+		} else if same, err := o.samePeer(o.row, row); err != nil {
+			return false, err
 		} else {
-			if fr.StartOffset != nil {
-				v, err := o.resolveFrameOffset(fr.StartOffset, "starting")
-				if err != nil {
-					return err
-				}
-				o.frameStartOff = v
-			}
-			if fr.EndOffset != nil {
-				v, err := o.resolveFrameOffset(fr.EndOffset, "ending")
-				if err != nil {
-					return err
-				}
-				o.frameEndOff = v
+			next = !same
+		}
+		if next {
+			o.group++
+			o.groupHead, o.groupTail = pos, -1
+		}
+	}
+	o.pos, o.row = pos, row
+	o.head.valid, o.tail.valid = false, false
+	return true, nil
+}
+
+// spool reads the partition up to row pos and tells whether there is one.
+func (o *windowOp) spool(pos int) (bool, error) {
+	for o.spooled <= pos && !o.partDone {
+		if err := o.spoolOne(); err != nil {
+			return false, err
+		}
+		if o.store.onDisk() {
+			// Reading and writing in turn would write the buffer out each time.
+			if err := o.spoolAll(); err != nil {
+				return false, err
 			}
 		}
 	}
+	return pos < o.spooled, nil
+}
 
-	// Evaluate each partition independently.
-	for p := 0; p < len(pStarts)-1; p++ {
-		pStart := pStarts[p]
-		pEnd := pStarts[p+1]
-		rowNum := int64(0)
-		rank := int64(1)
-		denseRank := int64(1)
-
-		if err := o.evalFrameAggFuncs(aggHelper, colBase, pStart, pEnd); err != nil {
+func (o *windowOp) spoolAll() error {
+	for !o.partDone {
+		if err := o.spoolOne(); err != nil {
 			return err
-		}
-		if err := o.evalNtileFuncs(colBase, pStart, pEnd); err != nil {
-			return err
-		}
-
-		// frameEnd[i-pStart] is the exclusive end of the peer group
-		// containing row i — the default-frame end (RANGE UNBOUNDED
-		// PRECEDING AND CURRENT ROW) that first_value/last_value/
-		// nth_value/cume_dist fall back to. cume_dist always uses this
-		// array even under an explicit frame clause: per PG spec,
-		// cume_dist (like row_number/rank/lag/lead/ntile/percent_rank)
-		// is frame-independent — only aggregates and first_value/
-		// last_value/nth_value respect an explicit frame. Only
-		// computed when one of those functions is actually present.
-		var frameEnd []int
-		var valueGroupBounds []int
-		needsValueGroupBounds := o.plan.Frame != nil &&
-			(o.plan.Frame.Exclusion != parser.FrameExcludeNone ||
-				o.plan.Frame.Mode == parser.FrameModeGroups ||
-				o.plan.Frame.Mode == parser.FrameModeRange) &&
-			hasFrameValueWindowFunc(o.plan.Funcs)
-		if hasFrameValueWindowFunc(o.plan.Funcs) {
-			groupBounds, err := o.peerGroupBounds(pStart, pEnd)
-			if err != nil {
-				return err
-			}
-			frameEnd = make([]int, pEnd-pStart)
-			for g := 0; g < len(groupBounds)-1; g++ {
-				gStart, gEnd := groupBounds[g], groupBounds[g+1]
-				for i := gStart; i < gEnd; i++ {
-					frameEnd[i-pStart] = gEnd
-				}
-			}
-			if needsValueGroupBounds {
-				valueGroupBounds = groupBounds
-			}
-		}
-
-		for i := pStart; i < pEnd; i++ {
-			rowNum++
-			if i > pStart {
-				peer, err := o.samePeer(o.rows[i-1], o.rows[i])
-				if err != nil {
-					return err
-				}
-				if !peer {
-					rank = rowNum
-					denseRank++
-				}
-			}
-			localIdx := i - pStart // 0-based position within this partition
-
-			for j, fn := range o.plan.Funcs {
-				colIdx := colBase + j
-				switch strings.ToLower(fn.Name) {
-				case "row_number":
-					o.rows[i][colIdx] = Datum{Kind: KindInt, Int: rowNum}
-				case "rank":
-					o.rows[i][colIdx] = Datum{Kind: KindInt, Int: rank}
-				case "dense_rank":
-					o.rows[i][colIdx] = Datum{Kind: KindInt, Int: denseRank}
-				case "lag", "lead":
-					offset := int64(1)
-					if len(fn.Args) >= 2 {
-						v, err := evalExpr(fn.Args[1], o.rows[i], o.ctx)
-						if err != nil {
-							return err
-						}
-						if v.Kind == KindInt {
-							offset = v.Int
-						}
-					}
-					var targetLocal int
-					if strings.ToLower(fn.Name) == "lag" {
-						targetLocal = localIdx - int(offset)
-					} else {
-						targetLocal = localIdx + int(offset)
-					}
-					targetGlobal := pStart + targetLocal
-					if targetGlobal < pStart || targetGlobal >= pEnd {
-						// Out of partition — return default or NULL.
-						if len(fn.Args) >= 3 {
-							v, err := evalExpr(fn.Args[2], o.rows[i], o.ctx)
-							if err != nil {
-								return err
-							}
-							o.rows[i][colIdx] = v
-						} else {
-							o.rows[i][colIdx] = NullDatum
-						}
-					} else {
-						v, err := evalExpr(fn.Args[0], o.rows[targetGlobal], o.ctx)
-						if err != nil {
-							return err
-						}
-						o.rows[i][colIdx] = v
-					}
-				case "ntile":
-					// Already computed per-partition in evalNtileFuncs above.
-				case "percent_rank":
-					total := int64(pEnd - pStart)
-					if total <= 1 {
-						o.rows[i][colIdx] = NewStringDatum("0")
-					} else {
-						result := float64(rank-1) / float64(total-1)
-						o.rows[i][colIdx] = floatAggDatum(result)
-					}
-				case "cume_dist":
-					total := int64(pEnd - pStart)
-					np := int64(frameEnd[localIdx] - pStart)
-					result := float64(np) / float64(total)
-					o.rows[i][colIdx] = floatAggDatum(result)
-				case "first_value":
-					start, end := pStart, frameEnd[localIdx]
-					if o.plan.Frame != nil {
-						var err error
-						start, end, err = o.frameBounds(pStart, pEnd, i, valueGroupBounds)
-						if err != nil {
-							return err
-						}
-					}
-					idx := start
-					if o.plan.Frame != nil && o.plan.Frame.Exclusion != parser.FrameExcludeNone {
-						peerStart, peerEnd := peerBoundsOf(valueGroupBounds, i)
-						idx = firstInFrame(start, end, i, peerStart, peerEnd, o.plan.Frame.Exclusion)
-					}
-					if idx < 0 || idx >= end {
-						o.rows[i][colIdx] = NullDatum
-						continue
-					}
-					v, err := evalExpr(fn.Args[0], o.rows[idx], o.ctx)
-					if err != nil {
-						return err
-					}
-					o.rows[i][colIdx] = v
-				case "last_value":
-					start, end := pStart, frameEnd[localIdx]
-					if o.plan.Frame != nil {
-						var err error
-						start, end, err = o.frameBounds(pStart, pEnd, i, valueGroupBounds)
-						if err != nil {
-							return err
-						}
-					}
-					idx := end - 1
-					if o.plan.Frame != nil && o.plan.Frame.Exclusion != parser.FrameExcludeNone {
-						peerStart, peerEnd := peerBoundsOf(valueGroupBounds, i)
-						idx = lastInFrame(start, end, i, peerStart, peerEnd, o.plan.Frame.Exclusion)
-					}
-					if idx < start {
-						o.rows[i][colIdx] = NullDatum
-						continue
-					}
-					v, err := evalExpr(fn.Args[0], o.rows[idx], o.ctx)
-					if err != nil {
-						return err
-					}
-					o.rows[i][colIdx] = v
-				case "nth_value":
-					nVal, err := evalExpr(fn.Args[1], o.rows[i], o.ctx)
-					if err != nil {
-						return err
-					}
-					if nVal.IsNull() {
-						o.rows[i][colIdx] = NullDatum
-						continue
-					}
-					if nVal.Kind != KindInt || nVal.Int <= 0 {
-						return &ExecError{Code: "22016", Pos: fn.Pos(), Message: "argument of nth_value must be greater than zero"}
-					}
-					start, end := pStart, frameEnd[localIdx]
-					if o.plan.Frame != nil {
-						var err error
-						start, end, err = o.frameBounds(pStart, pEnd, i, valueGroupBounds)
-						if err != nil {
-							return err
-						}
-					}
-					var target int
-					if o.plan.Frame != nil && o.plan.Frame.Exclusion != parser.FrameExcludeNone {
-						peerStart, peerEnd := peerBoundsOf(valueGroupBounds, i)
-						target = nthInFrame(start, end, i, peerStart, peerEnd, o.plan.Frame.Exclusion, int(nVal.Int))
-					} else {
-						target = start + int(nVal.Int) - 1 // offset from frame head
-						if target >= end {
-							target = -1
-						}
-					}
-					if target < 0 {
-						o.rows[i][colIdx] = NullDatum
-						continue
-					}
-					v, err := evalExpr(fn.Args[0], o.rows[target], o.ctx)
-					if err != nil {
-						return err
-					}
-					o.rows[i][colIdx] = v
-				default:
-					if isFrameAggWindowFunc(fn.Name) {
-						// Already computed per-frame by evalFrameAggFuncs /
-						// evalExplicitFrameAggFuncs above (called before this
-						// per-row loop), which are name-agnostic: they route
-						// through windowFuncToAggregateCall (operators_window.go)
-						// into the same aggHelper.applyAgg/finishAgg machinery
-						// every ordinary aggregate call uses. Nothing further
-						// to compute per row here. M0134-0022b.
-						continue
-					}
-					return &ExecError{Code: "0A000", Pos: fn.Pos(), Message: "window function is not supported in v0 executor"}
-				}
-			}
 		}
 	}
 	return nil
+}
+
+func (o *windowOp) spoolOne() error {
+	row, err := o.nextOfPartition()
+	if row == nil || err != nil {
+		return err
+	}
+	o.spooled++
+	return o.store.append(row)
+}
+
+// nextOfPartition is the next row of the child if it belongs to the partition.
+func (o *windowOp) nextOfPartition() (Row, error) {
+	row, err := o.pull()
+	if err != nil {
+		return nil, err
+	}
+	if row == nil {
+		o.partDone = true
+		return nil, nil
+	}
+	if len(o.plan.PartitionBy) > 0 {
+		if o.keyBuf, err = o.appendPartitionKey(o.keyBuf[:0], row); err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(o.keyBuf, o.partKey) {
+			o.pending, o.partDone = row, true
+			return nil, nil
+		}
+	}
+	return row, nil
+}
+
+func (o *windowOp) appendPartitionKey(key []byte, row Row) ([]byte, error) {
+	for i, pe := range o.plan.PartitionBy {
+		v, err := evalExpr(pe, row, o.ctx)
+		if err != nil {
+			return nil, err
+		}
+		if i > 0 {
+			key = append(key, 0)
+		}
+		key = appendDatumKey(key, o.pForms.of(o.ctx, i, v))
+	}
+	return key, nil
+}
+
+// trim gives up the rows that no function reads again.
+func (o *windowOp) trim() error {
+	keep := o.pos
+	for i := range o.funcs {
+		keep = min(keep, o.funcs[i].mark)
+	}
+	if len(o.aggs) > 0 {
+		if o.headMoves {
+			keep = min(keep, o.aggBase)
+		} else {
+			keep = min(keep, o.aggUpto)
+		}
+	}
+	if o.frameNeeded && o.frame.Mode != parser.FrameModeRows {
+		// The edges must keep up, or nothing could be given up.
+		if o.frame.StartKind != parser.FrameBoundUnboundedPreceding {
+			head, err := o.frameHead()
+			if err != nil {
+				return err
+			}
+			keep = min(keep, head)
+		}
+		if o.frame.EndKind != parser.FrameBoundUnboundedFollowing && o.frame.EndKind != parser.FrameBoundCurrentRow {
+			tail, err := o.frameTail()
+			if err != nil {
+				return err
+			}
+			keep = min(keep, tail)
+		}
+	}
+	o.store.trim(keep)
+	return nil
+}
+
+// eval computes f for the current row, as its C function in windowfuncs.c.
+func (o *windowOp) eval(f *windowFunc) (Datum, error) {
+	switch f.kind {
+	case windowRowNumber:
+		f.mark = o.pos
+		return NewIntDatum(int64(o.pos) + 1), nil
+	case windowRank:
+		o.rankUp(f)
+		return NewIntDatum(f.rank), nil
+	case windowDenseRank:
+		f.mark = o.pos
+		return NewIntDatum(int64(o.group) + 1), nil
+	case windowPercentRank:
+		if err := o.spoolAll(); err != nil {
+			return Datum{}, err
+		}
+		o.rankUp(f)
+		if o.spooled <= 1 {
+			return floatAggDatum(0), nil
+		}
+		return floatAggDatum(float64(f.rank-1) / float64(o.spooled-1)), nil
+	case windowCumeDist:
+		if err := o.spoolAll(); err != nil {
+			return Datum{}, err
+		}
+		tail, err := o.groupEnd()
+		if err != nil {
+			return Datum{}, err
+		}
+		f.mark = o.pos
+		return floatAggDatum(float64(tail) / float64(o.spooled)), nil
+	case windowNtile:
+		return o.evalNtile(f)
+	case windowLag, windowLead:
+		return o.evalLagLead(f)
+	case windowFirstValue:
+		return o.argInFrame(f, 0, false)
+	case windowLastValue:
+		return o.argInFrame(f, 0, true)
+	}
+	n, err := evalExpr(f.fn.Args[1], o.row, o.ctx)
+	if err != nil || n.IsNull() {
+		return NullDatum, err
+	}
+	if n.Kind != KindInt || n.Int <= 0 {
+		return Datum{}, &ExecError{Code: "22016", Message: "argument of nth_value must be greater than zero"}
+	}
+	return o.argInFrame(f, n.Int-1, false)
+}
+
+func (o *windowOp) rankUp(f *windowFunc) {
+	if o.pos == 0 || o.groupNeeded && o.pos == o.groupHead {
+		f.rank = int64(o.pos) + 1
+	}
+	f.mark = o.pos
+}
+
+func (o *windowOp) evalNtile(f *windowFunc) (Datum, error) {
+	if f.bucket == 0 {
+		if err := o.spoolAll(); err != nil {
+			return Datum{}, err
+		}
+		n, err := evalExpr(f.fn.Args[0], o.row, o.ctx)
+		if err != nil || n.IsNull() {
+			return NullDatum, err
+		}
+		if n.Kind != KindInt || n.Int <= 0 {
+			return Datum{}, &ExecError{Code: "22014", Message: "argument of ntile must be greater than zero"}
+		}
+		total := int64(o.spooled)
+		f.bucket, f.boundary = 1, total/n.Int
+		if f.boundary <= 0 {
+			f.boundary = 1
+		} else if f.remainder = total % n.Int; f.remainder != 0 {
+			f.boundary++
+		}
+	}
+	f.inBucket++
+	if f.boundary < f.inBucket {
+		if f.remainder != 0 && f.bucket == f.remainder {
+			f.remainder = 0
+			f.boundary--
+		}
+		f.bucket++
+		f.inBucket = 1
+	}
+	return NewIntDatum(f.bucket), nil
+}
+
+func (o *windowOp) evalLagLead(f *windowFunc) (Datum, error) {
+	args := f.fn.Args
+	offset := int64(1)
+	if len(args) >= 2 {
+		v, err := evalExpr(args[1], o.row, o.ctx)
+		if err != nil || v.IsNull() {
+			return NullDatum, err
+		}
+		offset = v.Int
+	}
+	if f.kind == windowLag {
+		offset = -offset
+	}
+	at := int64(o.pos) + offset
+	ok := at >= 0
+	if ok {
+		var err error
+		if ok, err = o.spool(int(at)); err != nil {
+			return Datum{}, err
+		}
+	}
+	if !ok {
+		if len(args) >= 3 {
+			return evalExpr(args[2], o.row, o.ctx)
+		}
+		return NullDatum, nil
+	}
+	row, err := o.store.at(&f.rows, int(at))
+	if err != nil {
+		return Datum{}, err
+	}
+	if f.fixed {
+		f.mark = int(at)
+	}
+	return evalExpr(args[0], row, o.ctx)
+}
+
+// argInFrame is WinGetFuncArgInFrame: the first argument of f for the row that is n
+// rows behind the first one of the frame, or n before the last one. Rows that the
+// frame excludes do not count.
+func (o *windowOp) argInFrame(f *windowFunc, n int64, fromTail bool) (Datum, error) {
+	head, err := o.frameHead()
+	if err != nil {
+		return Datum{}, err
+	}
+	excl := o.frame.Exclusion
+	groupTail := 0
+	if excl == parser.FrameExcludeGroup || excl == parser.FrameExcludeTies {
+		if groupTail, err = o.groupEnd(); err != nil {
+			return Datum{}, err
+		}
+	}
+	var at, mark int
+	if !fromTail {
+		if n > int64(math.MaxInt-head)/2 {
+			return NullDatum, nil
+		}
+		at = head + int(n)
+		mark = at
+		switch excl {
+		case parser.FrameExcludeCurrentRow:
+			if at >= o.pos && o.pos >= head {
+				at++
+			}
+		case parser.FrameExcludeGroup, parser.FrameExcludeTies:
+			if at >= o.groupHead && groupTail > head {
+				start := max(o.groupHead, head)
+				if excl == parser.FrameExcludeGroup {
+					at += groupTail - start
+				} else if at == start {
+					at = o.pos
+				} else {
+					at += groupTail - start - 1
+				}
+			}
+		}
+	} else {
+		tail, err := o.frameTail()
+		if err != nil {
+			return Datum{}, err
+		}
+		at = tail - 1 - int(n)
+		mark = head
+		switch excl {
+		case parser.FrameExcludeNone:
+			mark = at
+		case parser.FrameExcludeCurrentRow:
+			if at <= o.pos && o.pos < tail {
+				at--
+			}
+		case parser.FrameExcludeGroup, parser.FrameExcludeTies:
+			if at < groupTail && o.groupHead < tail {
+				end := min(groupTail, tail)
+				if excl == parser.FrameExcludeGroup {
+					at -= end - o.groupHead
+				} else if at == end-1 {
+					at = o.pos
+				} else {
+					at -= end - 1 - o.groupHead
+				}
+			}
+		}
+		if at < head {
+			return NullDatum, nil
+		}
+	}
+	if ok, err := o.spool(at); !ok || err != nil {
+		return NullDatum, err
+	}
+	row, err := o.store.at(&f.rows, at)
+	if err != nil {
+		return Datum{}, err
+	}
+	if in, err := o.inFrame(at, row); in <= 0 || err != nil {
+		return NullDatum, err
+	}
+	if f.fixed {
+		f.mark = max(f.mark, mark)
+	}
+	return evalExpr(f.fn.Args[0], row, o.ctx)
+}
+
+// inFrame is row_is_in_frame: 1 if row number at is in the frame, 0 if it is not but a
+// later one may be, and -1 if neither it nor a later one is.
+func (o *windowOp) inFrame(at int, row Row) (int, error) {
+	head, err := o.frameHead()
+	if err != nil || at < head {
+		return 0, err
+	}
+	switch fr := &o.frame; {
+	case fr.EndKind == parser.FrameBoundUnboundedFollowing:
+	case fr.EndKind == parser.FrameBoundCurrentRow && fr.Mode == parser.FrameModeRows:
+		if at > o.pos {
+			return -1, nil
+		}
+	case fr.EndKind == parser.FrameBoundCurrentRow:
+		if at <= o.pos || len(o.plan.OrderBy) == 0 {
+			break
+		}
+		if o.groupTail >= 0 {
+			if at >= o.groupTail {
+				return -1, nil
+			}
+		} else if same, err := o.samePeer(row, o.row); err != nil {
+			return 0, err
+		} else if !same {
+			return -1, nil
+		}
+	case fr.Mode == parser.FrameModeRows:
+		off := o.frameEndOff
+		if fr.EndKind == parser.FrameBoundOffsetPreceding {
+			off = -off
+		}
+		if int64(at-o.pos) > off {
+			return -1, nil
+		}
+	default:
+		tail, err := o.frameTail()
+		if err != nil {
+			return 0, err
+		}
+		if at >= tail {
+			return -1, nil
+		}
+	}
+	switch o.frame.Exclusion {
+	case parser.FrameExcludeCurrentRow:
+		if at == o.pos {
+			return 0, nil
+		}
+	case parser.FrameExcludeGroup, parser.FrameExcludeTies:
+		if at == o.pos && o.frame.Exclusion == parser.FrameExcludeTies {
+			break
+		}
+		if at >= o.groupHead {
+			tail, err := o.groupEnd()
+			if err != nil {
+				return 0, err
+			}
+			if at < tail {
+				return 0, nil
+			}
+		}
+	}
+	return 1, nil
+}
+
+// groupEnd is the first row behind the peers of the current one.
+func (o *windowOp) groupEnd() (int, error) {
+	if len(o.plan.OrderBy) == 0 {
+		err := o.spoolAll()
+		return o.spooled, err
+	}
+	for at := o.pos + 1; o.groupTail < 0; at++ {
+		ok, err := o.spool(at)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			row, err := o.store.at(&o.groupRows, at)
+			if err != nil {
+				return 0, err
+			}
+			if ok, err = o.samePeer(row, o.row); err != nil {
+				return 0, err
+			}
+		}
+		if !ok {
+			o.groupTail = at
+		}
+	}
+	return o.groupTail, nil
+}
+
+// frameHead is update_frameheadpos.
+func (o *windowOp) frameHead() (int, error) {
+	e := &o.head
+	if e.valid {
+		return e.pos, nil
+	}
+	fr := &o.frame
+	switch {
+	case fr.StartKind == parser.FrameBoundUnboundedPreceding:
+		e.pos = 0
+	case fr.StartKind == parser.FrameBoundCurrentRow:
+		e.pos = o.groupHead
+		if fr.Mode == parser.FrameModeRows {
+			e.pos = o.pos
+		}
+	default:
+		following := fr.StartKind == parser.FrameBoundOffsetFollowing
+		var err error
+		if fr.Mode == parser.FrameModeRows {
+			err = o.edgeAtRow(e, o.frameStartOff, following, 0)
+		} else if fr.Mode == parser.FrameModeGroups {
+			err = o.edgeAtGroup(e, o.frameStartOff, following, 0)
+		} else {
+			err = o.edgeInRange(e, o.rangeStartReached)
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+	e.valid = true
+	return e.pos, nil
+}
+
+// frameTail is update_frametailpos: the first row behind the frame.
+func (o *windowOp) frameTail() (int, error) {
+	e := &o.tail
+	if e.valid {
+		return e.pos, nil
+	}
+	fr := &o.frame
+	var err error
+	switch {
+	case fr.EndKind == parser.FrameBoundUnboundedFollowing:
+		err = o.spoolAll()
+		e.pos = o.spooled
+	case fr.EndKind == parser.FrameBoundCurrentRow:
+		if fr.Mode == parser.FrameModeRows {
+			e.pos = o.pos + 1
+		} else {
+			e.pos, err = o.groupEnd()
+		}
+	default:
+		following := fr.EndKind == parser.FrameBoundOffsetFollowing
+		if fr.Mode == parser.FrameModeRows {
+			err = o.edgeAtRow(e, o.frameEndOff, following, 1)
+		} else if fr.Mode == parser.FrameModeGroups {
+			err = o.edgeAtGroup(e, o.frameEndOff, following, 1)
+		} else {
+			err = o.edgeInRange(e, o.rangeEndReached)
+		}
+	}
+	if err != nil {
+		return 0, err
+	}
+	e.valid = true
+	return e.pos, nil
+}
+
+// edgeAtRow moves e off rows away from the current one, plus behind, but not out of
+// the partition.
+func (o *windowOp) edgeAtRow(e *frameEdge, off int64, following bool, behind int) error {
+	if !following {
+		e.pos = int(max(int64(o.pos)-off+int64(behind), 0))
+		return nil
+	}
+	at := math.MaxInt
+	if off < int64(math.MaxInt-o.pos-behind) {
+		at = o.pos + int(off) + behind
+	}
+	if at > o.pos+1 {
+		if _, err := o.spool(at - 1); err != nil {
+			return err
+		}
+		at = min(at, o.spooled)
+	}
+	e.pos = at
+	return nil
+}
+
+// edgeAtGroup moves e on to the peer group off groups away from the current one, plus
+// behind.
+func (o *windowOp) edgeAtGroup(e *frameEdge, off int64, following bool, behind int64) error {
+	group := int64(o.group) + behind
+	if !following {
+		group -= off
+	} else if group > math.MaxInt64-off {
+		group = math.MaxInt64
+	} else {
+		group += off
+	}
+	for int64(e.group) < group {
+		ok, err := o.spool(e.pos)
+		if !ok || err != nil {
+			return err
+		}
+		before, err := o.store.at(&e.rows, e.pos)
+		if err != nil {
+			return err
+		}
+		e.pos++
+		if ok, err = o.spool(e.pos); !ok || err != nil {
+			return err
+		}
+		row, err := o.store.at(&e.rows, e.pos)
+		if err != nil {
+			return err
+		}
+		same, err := o.samePeer(before, row)
+		if err != nil {
+			return err
+		}
+		if !same {
+			e.group++
+		}
+	}
+	return nil
+}
+
+// edgeInRange moves e on to the first row that reached accepts for the current one.
+func (o *windowOp) edgeInRange(e *frameEdge, reached func(val, cur Datum, desc, nullsFirst bool) (bool, error)) error {
+	key := &o.plan.OrderBy[0]
+	cur, err := evalExpr(key.Expr, o.row, o.ctx)
+	if err != nil {
+		return err
+	}
+	for ; ; e.pos++ {
+		ok, err := o.spool(e.pos)
+		if !ok || err != nil {
+			return err
+		}
+		row, err := o.store.at(&e.rows, e.pos)
+		if err != nil {
+			return err
+		}
+		val, err := evalExpr(key.Expr, row, o.ctx)
+		if err != nil {
+			return err
+		}
+		if ok, err = reached(val, cur, key.Desc, key.NullsFirst); ok || err != nil {
+			return err
+		}
+	}
+}
+
+// evalAggregates is eval_windowaggregates, without the inverse transition functions:
+// an aggregate starts again when the frame head moves.
+func (o *windowOp) evalAggregates() error {
+	head, err := o.frameHead()
+	if err != nil {
+		return err
+	}
+	fr := &o.frame
+	restart := o.pos == 0 || !frameAggIncremental || head != o.aggBase ||
+		fr.Exclusion != parser.FrameExcludeNone || o.aggUpto <= head
+	// The frame of the row before is this one's too if it contains the row and ends
+	// with the partition or with the peers.
+	if restart || o.aggUpto <= o.pos ||
+		fr.EndKind != parser.FrameBoundUnboundedFollowing && fr.EndKind != parser.FrameBoundCurrentRow {
+		if restart {
+			for i := range o.aggs {
+				o.aggs[i].state = aggRuntime{}
+			}
+			o.aggUpto = head
+		}
+		o.aggBase = head
+		if err := o.aggregateFrame(restart); err != nil {
+			return err
+		}
+	}
+	for i := range o.aggs {
+		o.row[o.width+o.aggs[i].cell] = o.aggs[i].result
+	}
+	return nil
+}
+
+// aggregateFrame adds the rows from aggUpto to the end of the frame.
+func (o *windowOp) aggregateFrame(changed bool) error {
+	for ; ; o.aggUpto++ {
+		if o.aggUpto&1023 == 1023 && o.ctx.Ctx != nil {
+			if err := o.ctx.Ctx.Err(); err != nil {
+				return statementCanceled(err)
+			}
+		}
+		ok, err := o.spool(o.aggUpto)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		row, err := o.store.at(&o.aggRows, o.aggUpto)
+		if err != nil {
+			return err
+		}
+		in, err := o.inFrame(o.aggUpto, row)
+		if err != nil {
+			return err
+		}
+		if in < 0 {
+			break
+		}
+		if in == 0 {
+			continue
+		}
+		changed = true
+		o.argSlot.row = row
+		for i := range o.aggs {
+			a := &o.aggs[i]
+			if err := o.aggHelper.applyAgg(&a.state, &a.call, &o.argSlot, -1); err != nil {
+				return err
+			}
+		}
+	}
+	if o.frame.EndKind == parser.FrameBoundCurrentRow && o.frame.Mode != parser.FrameModeRows && o.aggUpto > o.pos {
+		o.groupTail = o.aggUpto // the loop has looked at all peers
+	}
+	if !changed {
+		return nil
+	}
+	for i := range o.aggs {
+		a := &o.aggs[i]
+		var err error
+		if a.result, err = o.aggHelper.finishAgg(&a.state, &a.call); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// resolveFrameOffsets is calculate_frame_offsets. It runs also for an empty input, as
+// ExecWindowAgg does it before it looks for a row.
+func (o *windowOp) resolveFrameOffsets() (err error) {
+	fr := &o.frame
+	if fr.StartOffset != nil {
+		if fr.Mode == parser.FrameModeRange {
+			o.frameStartOffDatum, err = o.resolveRangeOffset(fr.StartOffset, "starting")
+		} else {
+			o.frameStartOff, err = o.resolveFrameOffset(fr.StartOffset, "starting")
+		}
+	}
+	if fr.EndOffset != nil && err == nil {
+		if fr.Mode == parser.FrameModeRange {
+			o.frameEndOffDatum, err = o.resolveRangeOffset(fr.EndOffset, "ending")
+		} else {
+			o.frameEndOff, err = o.resolveFrameOffset(fr.EndOffset, "ending")
+		}
+	}
+	return err
 }
 
 // isFrameAggWindowFunc reports whether name is an ordinary aggregate
@@ -625,241 +1084,6 @@ func (o *windowOp) evalWindowFuncs() error {
 // M0134-0022b.
 func isFrameAggWindowFunc(name string) bool {
 	return isKnownAggregate(strings.ToLower(name))
-}
-
-// hasFrameValueWindowFunc reports whether fns contains first_value,
-// last_value, nth_value, or cume_dist — functions that need the
-// default-frame end (peer-group boundary) computed per row.
-func hasFrameValueWindowFunc(fns []optimizer.WindowFunc) bool {
-	for _, fn := range fns {
-		switch strings.ToLower(fn.Name) {
-		case "first_value", "last_value", "nth_value", "cume_dist":
-			return true
-		}
-	}
-	return false
-}
-
-// evalNtileFuncs computes ntile() bucket numbers for every ntile() call in
-// o.plan.Funcs across one partition, writing results directly into o.rows —
-// mirroring how evalFrameAggFuncs pre-computes sum/count/avg/min/max so the
-// per-row switch in evalWindowFuncs only has to skip already-filled columns.
-func (o *windowOp) evalNtileFuncs(colBase, pStart, pEnd int) error {
-	for j, fn := range o.plan.Funcs {
-		if strings.ToLower(fn.Name) != "ntile" {
-			continue
-		}
-		if err := o.evalNtileFunc(fn, colBase+j, pStart, pEnd); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// evalNtileFunc computes ntile()'s bucket assignment for one partition,
-// reproducing window_ntile's exact bucket-sizing algorithm
-// (postgres/src/backend/utils/adt/windowfuncs.c): the first `total %
-// nbuckets` buckets get one extra row so the remainder isn't concentrated
-// in the last bucket. The bucket-count argument is evaluated once, from the
-// partition's first row, matching PostgreSQL's WinGetFuncArgCurrent-on-
-// first-call semantics.
-func (o *windowOp) evalNtileFunc(fn optimizer.WindowFunc, colIdx, pStart, pEnd int) error {
-	total := int64(pEnd - pStart)
-	if total == 0 {
-		return nil
-	}
-	nArg, err := evalExpr(fn.Args[0], o.rows[pStart], o.ctx)
-	if err != nil {
-		return err
-	}
-	if nArg.IsNull() {
-		for i := pStart; i < pEnd; i++ {
-			o.rows[i][colIdx] = NullDatum
-		}
-		return nil
-	}
-	if nArg.Kind != KindInt || nArg.Int <= 0 {
-		return &ExecError{Code: "22014", Pos: fn.Pos(), Message: "argument of ntile must be greater than zero"}
-	}
-	nbuckets := nArg.Int
-
-	ntile := int64(1)
-	rowsPerBucket := int64(0)
-	boundary := total / nbuckets
-	remainder := int64(0)
-	if boundary <= 0 {
-		boundary = 1
-	} else {
-		remainder = total % nbuckets
-		if remainder != 0 {
-			boundary++
-		}
-	}
-	for i := pStart; i < pEnd; i++ {
-		rowsPerBucket++
-		if boundary < rowsPerBucket {
-			if remainder != 0 && ntile == remainder {
-				remainder = 0
-				boundary--
-			}
-			ntile++
-			rowsPerBucket = 1
-		}
-		o.rows[i][colIdx] = NewIntDatum(ntile)
-	}
-	return nil
-}
-
-// evalFrameAggFuncs computes sum/count/avg/min/max window functions for
-// one partition ([pStart, pEnd) of o.rows) and writes the results
-// directly into o.rows. It reuses aggHelper (a bare *aggregateOp) to
-// share the ordinary GROUP BY accumulator, so formatting/NULL handling
-// matches non-window aggregates exactly.
-//
-// Frame semantics match PostgreSQL's default when no frame clause is
-// given: RANGE UNBOUNDED PRECEDING (cumulative, peer-inclusive) when
-// ORDER BY is present, otherwise the entire partition. Peer-group
-// boundaries are the same ones rank() uses, so peerGroupBounds
-// naturally collapses to a single group (the whole partition) when
-// there is no ORDER BY, since samePeer always returns true in that case.
-func (o *windowOp) evalFrameAggFuncs(aggHelper *aggregateOp, colBase, pStart, pEnd int) error {
-	hasAggFunc := false
-	for _, fn := range o.plan.Funcs {
-		if isFrameAggWindowFunc(fn.Name) {
-			hasAggFunc = true
-			break
-		}
-	}
-	if !hasAggFunc {
-		return nil
-	}
-
-	if o.plan.Frame != nil {
-		return o.evalExplicitFrameAggFuncs(aggHelper, colBase, pStart, pEnd)
-	}
-
-	groupBounds, err := o.peerGroupBounds(pStart, pEnd)
-	if err != nil {
-		return err
-	}
-
-	for j, fn := range o.plan.Funcs {
-		if !isFrameAggWindowFunc(fn.Name) {
-			continue
-		}
-		colIdx := colBase + j
-		call := windowFuncToAggregateCall(fn)
-		var running aggRuntime
-		for g := 0; g < len(groupBounds)-1; g++ {
-			gStart, gEnd := groupBounds[g], groupBounds[g+1]
-			for i := gStart; i < gEnd; i++ {
-				if err := aggHelper.applyAgg(&running, &call, asSlot(o.schema, o.rows[i]), -1); err != nil {
-					return err
-				}
-			}
-			val, ferr := aggHelper.finishAgg(&running, &call)
-			if ferr != nil {
-				return ferr
-			}
-			for i := gStart; i < gEnd; i++ {
-				o.rows[i][colIdx] = val
-			}
-		}
-	}
-	return nil
-}
-
-// evalExplicitFrameAggFuncs computes sum/count/avg/min/max for an
-// explicit ROWS or GROUPS frame clause. Unlike the default-frame path
-// above (one running total per peer group, since the default frame
-// only ever grows), an explicit frame's bounds can both grow and
-// shrink from one row to the next (e.g. `ROWS BETWEEN 1 PRECEDING AND
-// 1 FOLLOWING` slides rather than accumulates), so there is no valid
-// single running total to share across rows — each row's frame is
-// recomputed from scratch via the same aggregate accumulator. This is
-// a new feature with no prior consumer, so correctness-first O(partition
-// size × average frame size) is the deliberate v0 tradeoff; TPC-H
-// doesn't use frame clauses, so this doesn't touch the spot-check gate.
-func (o *windowOp) evalExplicitFrameAggFuncs(aggHelper *aggregateOp, colBase, pStart, pEnd int) error {
-	var groupBounds []int
-	if o.plan.Frame.Exclusion != parser.FrameExcludeNone ||
-		o.plan.Frame.Mode == parser.FrameModeGroups ||
-		o.plan.Frame.Mode == parser.FrameModeRange {
-		gb, err := o.peerGroupBounds(pStart, pEnd)
-		if err != nil {
-			return err
-		}
-		groupBounds = gb
-	}
-
-	for j, fn := range o.plan.Funcs {
-		if !isFrameAggWindowFunc(fn.Name) {
-			continue
-		}
-		colIdx := colBase + j
-		call := windowFuncToAggregateCall(fn)
-		// eval_windowaggregates (nodeWindowAgg.c): while the frame head
-		// stays where it was and the tail does not move back, the running
-		// transition state is kept and only the rows the tail newly covers
-		// are fed to it — rows [aggStart, aggEnd) are already aggregated.
-		// An EXCLUDE clause restarts every row, as upstream's does.
-		incremental := frameAggIncremental && o.plan.Frame.Exclusion == parser.FrameExcludeNone &&
-			frameAggReusesState(call.Name)
-		aggStart, aggEnd := -1, -1
-		var running aggRuntime
-		for i := pStart; i < pEnd; i++ {
-			start, end, err := o.frameBounds(pStart, pEnd, i, groupBounds)
-			if err != nil {
-				return err
-			}
-			peerStart, peerEnd := 0, 0
-			if o.plan.Frame.Exclusion != parser.FrameExcludeNone {
-				peerStart, peerEnd = peerBoundsOf(groupBounds, i)
-			}
-			from := start
-			if incremental && start == aggStart && end >= aggEnd {
-				from = aggEnd
-			} else {
-				running = aggRuntime{}
-			}
-			for k := from; k < end; k++ {
-				if frameRowExcluded(o.plan.Frame.Exclusion, k, i, peerStart, peerEnd) {
-					continue
-				}
-				if err := aggHelper.applyAgg(&running, &call, asSlot(o.schema, o.rows[k]), -1); err != nil {
-					return err
-				}
-			}
-			if incremental {
-				aggStart, aggEnd = start, max(end, start)
-			}
-			val, ferr := aggHelper.finishAgg(&running, &call)
-			if ferr != nil {
-				return ferr
-			}
-			o.rows[i][colIdx] = val
-		}
-	}
-	return nil
-}
-
-// frameAggIncremental gates evalExplicitFrameAggFuncs' reuse of the running
-// aggregate state across rows whose frame head stays put (M0122-0012 slice
-// 62); the equivalence test turns it off to compute every frame from scratch.
-var frameAggIncremental = true
-
-// frameAggReusesState reports the aggregates whose running state may be
-// finalized and then fed further rows: sum, count, avg, min and max keep only
-// value fields (finishAgg receives the state by value and the numeric sums are
-// replaced, never updated in place), so a finalized value never aliases state
-// a later row changes. Aggregates holding slices or maps (string_agg,
-// array_agg, ordered-set and DISTINCT accumulators) recompute each frame.
-func frameAggReusesState(name string) bool {
-	switch strings.ToLower(name) {
-	case "sum", "count", "avg", "min", "max":
-		return true
-	}
-	return false
 }
 
 // windowFuncToAggregateCall adapts a planner.WindowFunc (sum/count/avg/
@@ -884,26 +1108,6 @@ func windowFuncToAggregateCall(fn optimizer.WindowFunc) optimizer.AggregateCall 
 	return call
 }
 
-// peerGroupBounds returns the peer-group start indices within
-// [pStart, pEnd), plus the pEnd sentinel — mirroring the transitions
-// evalWindowFuncs already tracks inline for rank(). When there is no
-// ORDER BY, samePeer always returns true, so this collapses to a
-// single group spanning the whole partition.
-func (o *windowOp) peerGroupBounds(pStart, pEnd int) ([]int, error) {
-	bounds := []int{pStart}
-	for i := pStart + 1; i < pEnd; i++ {
-		peer, err := o.samePeer(o.rows[i-1], o.rows[i])
-		if err != nil {
-			return nil, err
-		}
-		if !peer {
-			bounds = append(bounds, i)
-		}
-	}
-	bounds = append(bounds, pEnd)
-	return bounds, nil
-}
-
 // resolveFrameOffset evaluates a frame's PRECEDING/FOLLOWING offset
 // expression once (mirrors limitOp.Open's LIMIT/OFFSET evaluation —
 // PG disallows column/aggregate/window-function references in a frame
@@ -916,157 +1120,15 @@ func (o *windowOp) resolveFrameOffset(expr optimizer.Expr, label string) (int64,
 		return 0, err
 	}
 	if v.IsNull() {
-		return 0, &ExecError{Code: "22004", Pos: expr.Pos(), Message: fmt.Sprintf("frame %s offset must not be null", label)}
+		return 0, &ExecError{Code: "22004", Message: fmt.Sprintf("frame %s offset must not be null", label)}
 	}
 	if v.Kind != KindInt {
-		return 0, &ExecError{Code: "42804", Pos: expr.Pos(), Message: fmt.Sprintf("frame %s offset must be integer", label)}
+		return 0, &ExecError{Code: "42804", Message: fmt.Sprintf("frame %s offset must be integer", label)}
 	}
 	if v.Int < 0 {
-		return 0, &ExecError{Code: "22013", Pos: expr.Pos(), Message: fmt.Sprintf("frame %s offset must not be negative", label)}
+		return 0, &ExecError{Code: "22013", Message: fmt.Sprintf("frame %s offset must not be negative", label)}
 	}
 	return v.Int, nil
-}
-
-// frameBounds returns the absolute [start, end) row-index bounds of
-// row i's window frame within partition [pStart, pEnd). groupBounds is
-// the partition's peer-group boundary array (as returned by
-// peerGroupBounds) and is only consulted for GROUPS mode — ROWS-mode
-// callers may pass nil. Dispatches to frameBoundsGroups for GROUPS
-// mode; otherwise reproduces update_frameheadpos/update_frametailpos's
-// ROWS-mode arithmetic (postgres/src/backend/executor/nodeWindowAgg.c)
-// exactly: both bounds are clamped to the partition, and an
-// out-of-order result (e.g. a FOLLOWING start past a PRECEDING end)
-// collapses to an empty frame rather than erroring, matching upstream.
-func (o *windowOp) frameBounds(pStart, pEnd, i int, groupBounds []int) (int, int, error) {
-	fr := o.plan.Frame
-	if fr.Mode == parser.FrameModeRange && frameHasValueOffset(fr) {
-		// RANGE with a value offset bound compares each row's ORDER BY
-		// value against currentValue±offset (PostgreSQL's in_range), so it
-		// cannot use the physical-index arithmetic below.
-		return o.frameBoundsRange(pStart, pEnd, i)
-	}
-	if fr.Mode == parser.FrameModeGroups || fr.Mode == parser.FrameModeRange {
-		// RANGE mode reaches here only with UNBOUNDED/CURRENT ROW bounds.
-		// For those bound kinds RANGE is peer-based — CURRENT ROW means
-		// "the current row's whole ORDER BY peer group" — which is exactly
-		// what frameBoundsGroups computes for the non-offset bound kinds,
-		// so the two modes share this path.
-		s, e := o.frameBoundsGroups(i, groupBounds)
-		return s, e, nil
-	}
-	local := i - pStart
-	n := pEnd - pStart
-	clamp := func(v int) int {
-		if v < 0 {
-			return 0
-		}
-		if v > n {
-			return n
-		}
-		return v
-	}
-	var start, end int
-	switch fr.StartKind {
-	case parser.FrameBoundUnboundedPreceding:
-		start = 0
-	case parser.FrameBoundCurrentRow:
-		start = local
-	case parser.FrameBoundOffsetPreceding:
-		start = clamp(local - int(o.frameStartOff))
-	case parser.FrameBoundOffsetFollowing:
-		start = clamp(local + int(o.frameStartOff))
-	}
-	switch fr.EndKind {
-	case parser.FrameBoundUnboundedFollowing:
-		end = n
-	case parser.FrameBoundCurrentRow:
-		end = local + 1
-	case parser.FrameBoundOffsetPreceding:
-		end = clamp(local - int(o.frameEndOff) + 1)
-	case parser.FrameBoundOffsetFollowing:
-		end = clamp(local + int(o.frameEndOff) + 1)
-	}
-	if end < start {
-		end = start
-	}
-	return pStart + start, pStart + end, nil
-}
-
-// frameHasValueOffset reports whether either frame bound is a value
-// offset (n PRECEDING / n FOLLOWING).
-func frameHasValueOffset(fr *optimizer.WindowFrame) bool {
-	return fr.StartKind == parser.FrameBoundOffsetPreceding ||
-		fr.StartKind == parser.FrameBoundOffsetFollowing ||
-		fr.EndKind == parser.FrameBoundOffsetPreceding ||
-		fr.EndKind == parser.FrameBoundOffsetFollowing
-}
-
-// frameBoundsRange computes the [start, end) frame for row i in RANGE mode
-// with a value offset bound. It mirrors nodeWindowAgg.c's update_frameheadpos
-// / update_frametailpos RANGE START_OFFSET / END_OFFSET scans: rows are
-// already sorted by the single ORDER BY column, so the frame head is the
-// first row satisfying the start in_range predicate and the frame tail is
-// the first row that fails the end predicate. The boundary value
-// currentValue±offset reuses evalBinary (numeric/interval/date arithmetic)
-// and the value comparison reuses compareDatum, so a column/offset type
-// combination evalBinary cannot add/subtract surfaces as 0A000 here (goopg
-// has no per-type in_range catalog). NULL handling matches PG: a non-null
-// current row never frames a null-valued row; a null current row frames
-// exactly its null peer block (UNBOUNDED extends that side to the edge).
-func (o *windowOp) frameBoundsRange(pStart, pEnd, i int) (int, int, error) {
-	ok := o.plan.OrderBy[0]
-	desc := ok.Desc
-	nullsFirst := ok.NullsFirst
-	cur, err := evalExpr(ok.Expr, o.rows[i], o.ctx)
-	if err != nil {
-		return 0, 0, err
-	}
-	fr := o.plan.Frame
-
-	// head: first index that is the frame start.
-	head := pStart
-	if fr.StartKind != parser.FrameBoundUnboundedPreceding {
-		for head < pEnd {
-			val, err := evalExpr(ok.Expr, o.rows[head], o.ctx)
-			if err != nil {
-				return 0, 0, err
-			}
-			stop, err := o.rangeStartReached(val, cur, desc, nullsFirst)
-			if err != nil {
-				return 0, 0, err
-			}
-			if stop {
-				break
-			}
-			head++
-		}
-	}
-
-	// tail: the exclusive frame end — the first row that no longer
-	// satisfies the end predicate.
-	tail := pStart
-	if fr.EndKind == parser.FrameBoundUnboundedFollowing {
-		tail = pEnd
-	} else {
-		for tail < pEnd {
-			val, err := evalExpr(ok.Expr, o.rows[tail], o.ctx)
-			if err != nil {
-				return 0, 0, err
-			}
-			stop, err := o.rangeEndReached(val, cur, desc, nullsFirst)
-			if err != nil {
-				return 0, 0, err
-			}
-			if stop {
-				break
-			}
-			tail++
-		}
-	}
-	if tail < head {
-		tail = head
-	}
-	return head, tail, nil
 }
 
 // rangeStartReached reports whether the candidate row's ORDER BY value val
@@ -1082,7 +1144,7 @@ func (o *windowOp) rangeStartReached(val, cur Datum, desc, nullsFirst bool) (boo
 	}
 	// sub = START_OFFSET_PRECEDING (CURRENT ROW == offset 0 preceding);
 	// less = false; flip both if DESC.
-	sub := o.plan.Frame.StartKind != parser.FrameBoundOffsetFollowing
+	sub := o.frame.StartKind != parser.FrameBoundOffsetFollowing
 	less := false
 	if desc {
 		sub = !sub
@@ -1104,7 +1166,7 @@ func (o *windowOp) rangeEndReached(val, cur Datum, desc, nullsFirst bool) (bool,
 	}
 	// sub = END_OFFSET_PRECEDING (CURRENT ROW == offset 0 preceding);
 	// less = true; flip both if DESC.
-	sub := o.plan.Frame.EndKind != parser.FrameBoundOffsetFollowing
+	sub := o.frame.EndKind != parser.FrameBoundOffsetFollowing
 	less := true
 	if desc {
 		sub = !sub
@@ -1149,13 +1211,11 @@ func (o *windowOp) inRange(val, base, offset Datum, sub, less bool) (bool, error
 // messages: the offset expression's position when present, else the single
 // ORDER BY expression's, else 0.
 func (o *windowOp) rangePos() int {
-	if fr := o.plan.Frame; fr != nil {
-		if fr.StartOffset != nil {
-			return fr.StartOffset.Pos()
-		}
-		if fr.EndOffset != nil {
-			return fr.EndOffset.Pos()
-		}
+	if o.frame.StartOffset != nil {
+		return o.frame.StartOffset.Pos()
+	}
+	if o.frame.EndOffset != nil {
+		return o.frame.EndOffset.Pos()
 	}
 	if len(o.plan.OrderBy) > 0 {
 		return o.plan.OrderBy[0].Expr.Pos()
@@ -1172,10 +1232,10 @@ func (o *windowOp) resolveRangeOffset(expr optimizer.Expr, label string) (Datum,
 		return Datum{}, err
 	}
 	if v.IsNull() {
-		return Datum{}, &ExecError{Code: "22004", Pos: expr.Pos(), Message: fmt.Sprintf("frame %s offset must not be null", label)}
+		return Datum{}, &ExecError{Code: "22004", Message: fmt.Sprintf("frame %s offset must not be null", label)}
 	}
 	if rangeOffsetNegative(v) {
-		return Datum{}, &ExecError{Code: "22013", Pos: expr.Pos(), Message: "invalid preceding or following size in window function"}
+		return Datum{}, &ExecError{Code: "22013", Message: "invalid preceding or following size in window function"}
 	}
 	return v, nil
 }
@@ -1212,146 +1272,6 @@ func rangeOffsetNegative(v Datum) bool {
 	return false
 }
 
-// frameBoundsGroups returns the absolute [start, end) row-index bounds
-// of row i's GROUPS-mode window frame, given groupBounds — the
-// partition's peer-group boundary array (ascending absolute
-// group-start row indices plus a trailing partition-end sentinel, as
-// returned by peerGroupBounds). GROUPS-mode bounds are counted in
-// peer groups rather than rows (an offset PRECEDING/FOLLOWING moves N
-// whole peer groups, and CURRENT ROW means the current row's own peer
-// group), mirroring update_frameheadpos/update_frametailpos's GROUPS
-// branch exactly — the row-index arithmetic above is otherwise
-// identical, just performed on group indices and then translated back
-// to row indices via groupBounds.
-func (o *windowOp) frameBoundsGroups(i int, groupBounds []int) (int, int) {
-	fr := o.plan.Frame
-	numGroups := len(groupBounds) - 1
-	curGroup := groupIndexOf(groupBounds, i)
-	clamp := func(v int) int {
-		if v < 0 {
-			return 0
-		}
-		if v > numGroups {
-			return numGroups
-		}
-		return v
-	}
-	var startG, endG int
-	switch fr.StartKind {
-	case parser.FrameBoundUnboundedPreceding:
-		startG = 0
-	case parser.FrameBoundCurrentRow:
-		startG = curGroup
-	case parser.FrameBoundOffsetPreceding:
-		startG = clamp(curGroup - int(o.frameStartOff))
-	case parser.FrameBoundOffsetFollowing:
-		startG = clamp(curGroup + int(o.frameStartOff))
-	}
-	switch fr.EndKind {
-	case parser.FrameBoundUnboundedFollowing:
-		endG = numGroups
-	case parser.FrameBoundCurrentRow:
-		endG = curGroup + 1
-	case parser.FrameBoundOffsetPreceding:
-		endG = clamp(curGroup - int(o.frameEndOff) + 1)
-	case parser.FrameBoundOffsetFollowing:
-		endG = clamp(curGroup + int(o.frameEndOff) + 1)
-	}
-	if endG < startG {
-		endG = startG
-	}
-	return groupBounds[startG], groupBounds[endG]
-}
-
-// groupIndexOf returns the index k of the peer group containing
-// absolute row index i, given groupBounds as returned by
-// peerGroupBounds (ascending group-start indices plus a trailing
-// partition-end sentinel) — i.e. the k such that
-// groupBounds[k] <= i < groupBounds[k+1].
-func groupIndexOf(groupBounds []int, i int) int {
-	return sort.Search(len(groupBounds)-1, func(k int) bool { return groupBounds[k+1] > i })
-}
-
-// peerBoundsOf returns the [start, end) peer-group bounds containing
-// absolute row index i, given groupBounds as returned by
-// peerGroupBounds (ascending group-start indices plus a trailing pEnd
-// sentinel).
-func peerBoundsOf(groupBounds []int, i int) (int, int) {
-	k := groupIndexOf(groupBounds, i)
-	return groupBounds[k], groupBounds[k+1]
-}
-
-// frameRowExcluded reports whether row k is excluded from row i's
-// frame by an EXCLUDE clause, given i's peer-group bounds
-// [peerStart, peerEnd) — mirrors nodeWindowAgg.c's row_is_in_frame
-// exclusion check (frame bounds themselves are computed without
-// regard to EXCLUDE; only membership within those bounds is filtered
-// here).
-func frameRowExcluded(excl parser.FrameExclusion, k, i, peerStart, peerEnd int) bool {
-	switch excl {
-	case parser.FrameExcludeCurrentRow:
-		return k == i
-	case parser.FrameExcludeGroup:
-		return k >= peerStart && k < peerEnd
-	case parser.FrameExcludeTies:
-		return k != i && k >= peerStart && k < peerEnd
-	default:
-		return false
-	}
-}
-
-// firstInFrame/lastInFrame/nthInFrame return the absolute row index of
-// the first/last/nth row in [start, end) that isn't excluded by excl
-// relative to current row i (peer bounds peerStart/peerEnd), or -1 if
-// there is no such row (an all-excluded or empty frame — first_value/
-// last_value/nth_value return NULL in that case).
-func firstInFrame(start, end, i, peerStart, peerEnd int, excl parser.FrameExclusion) int {
-	for k := start; k < end; k++ {
-		if !frameRowExcluded(excl, k, i, peerStart, peerEnd) {
-			return k
-		}
-	}
-	return -1
-}
-
-func lastInFrame(start, end, i, peerStart, peerEnd int, excl parser.FrameExclusion) int {
-	for k := end - 1; k >= start; k-- {
-		if !frameRowExcluded(excl, k, i, peerStart, peerEnd) {
-			return k
-		}
-	}
-	return -1
-}
-
-func nthInFrame(start, end, i, peerStart, peerEnd int, excl parser.FrameExclusion, n int) int {
-	count := 0
-	for k := start; k < end; k++ {
-		if frameRowExcluded(excl, k, i, peerStart, peerEnd) {
-			continue
-		}
-		count++
-		if count == n {
-			return k
-		}
-	}
-	return -1
-}
-
-func (o *windowOp) partitionKey(row Row) (string, error) {
-	if len(o.plan.PartitionBy) == 0 {
-		return "__all__", nil
-	}
-	parts := make([]string, 0, len(o.plan.PartitionBy))
-	for i, pe := range o.plan.PartitionBy {
-		v, err := evalExpr(pe, row, o.ctx)
-		if err != nil {
-			return "", err
-		}
-		parts = append(parts, datumKey(o.pForms.of(o.ctx, i, v)))
-	}
-	return strings.Join(parts, "\x00"), nil
-}
-
 func (o *windowOp) samePeer(prev, cur Row) (bool, error) {
 	if len(o.plan.OrderBy) == 0 {
 		return true, nil
@@ -1382,117 +1302,3 @@ func (o *windowOp) samePeer(prev, cur Row) (bool, error) {
 	}
 	return true, nil
 }
-
-// compareSortDatums compares two datums for sort purposes.
-// nullsFirst determines whether NULLs sort before or after non-NULLs.
-// The returned cmp is in "natural" order; the caller applies direction (desc).
-// NULLs vs non-NULLs: the sign is chosen so that after applying the desc
-// direction test (cmp < 0 for ASC, cmp > 0 for DESC) we get the correct
-// "comes first" answer.
-//
-// Formula for NULL vs non-null:
-//   cmp = 1  when nullsFirst == desc  (both true or both false)
-//   cmp = -1 when nullsFirst != desc
-func compareSortDatums(ctx *Context, a, b Datum, pos int, desc bool, nullsFirst bool, e optimizer.Expr) (cmp int, decided bool, err error) {
-	if a.IsNull() && !b.IsNull() {
-		if nullsFirst == desc {
-			return 1, true, nil
-		}
-		return -1, true, nil
-	}
-	if !a.IsNull() && b.IsNull() {
-		if nullsFirst == desc {
-			return -1, true, nil
-		}
-		return 1, true, nil
-	}
-	if a.IsNull() && b.IsNull() {
-		return 0, false, nil
-	}
-	c, err := compareSortValues(ctx, e, a, b, pos)
-	if err != nil {
-		return 0, false, err
-	}
-	if c == 0 {
-		return 0, false, nil
-	}
-	return c, true, nil
-}
-
-func (o *windowOp) Next() (TupleSlot, error) {
-	for {
-		if o.idx >= len(o.rows) {
-			if !o.streaming || (o.childDone && o.pending == nil) {
-				return nil, EOF
-			}
-			if err := o.spoolPartition(false); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		row := o.rows[o.idx]
-		o.idx++
-		if o.plan.RunCondition == nil {
-			return o.emit(row, o.idx-1), nil
-		}
-		// M0146-0005dn: nodeWindowAgg.c's run condition on the top-level
-		// WindowAgg. A false or NULL result stays so for the rest of the
-		// partition (the function is monotonic), so without PARTITION BY
-		// the scan is done (WINDOWAGG_DONE) and with it the partition's
-		// remaining rows are skipped (WINDOWAGG_PASSTHROUGH_STRICT).
-		v, err := evalExpr(o.plan.RunCondition, row, o.ctx)
-		if err != nil {
-			return nil, err
-		}
-		if !v.IsNull() && v.BoolValue() {
-			return o.emit(row, o.idx-1), nil
-		}
-		if len(o.plan.PartitionBy) == 0 {
-			o.idx = len(o.rows)
-			return nil, EOF
-		}
-		if o.streaming {
-			// The buffer is this partition: its remaining rows are skipped
-			// (WINDOWAGG_PASSTHROUGH_STRICT) and the next one is spooled.
-			o.idx = len(o.rows)
-			continue
-		}
-		key, err := o.partitionKey(row)
-		if err != nil {
-			return nil, err
-		}
-		for o.idx < len(o.rows) {
-			k, err := o.partitionKey(o.rows[o.idx])
-			if err != nil {
-				return nil, err
-			}
-			if k != key {
-				break
-			}
-			o.idx++
-		}
-	}
-}
-
-// emit is the output slot for row i, with its input row's TID re-attached
-// when a consumer asked for the side-channel.
-func (o *windowOp) emit(row Row, i int) TupleSlot {
-	slot := SlotFromRow(o.schema, row)
-	if o.wantCTIDs && i < len(o.ctids) && o.ctids[i].has {
-		slot.hasCTID = true
-		slot.ctidBlock = o.ctids[i].block
-		slot.ctidOff = o.ctids[i].off
-	}
-	return slot
-}
-
-func (o *windowOp) Close() error {
-	o.rows = nil
-	o.ctids = nil
-	o.pending = nil
-	o.childDone = false
-	o.ctx = nil
-	o.idx = 0
-	return o.child.Close()
-}
-func (o *windowOp) Schema() optimizer.Schema { return o.schema }

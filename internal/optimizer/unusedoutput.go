@@ -147,7 +147,7 @@ func (u *subqueryUse) dropUnusedAggregates(s *parser.SelectStmt, ctx *resolveCon
 		}
 		targets[i].Expr, targets[i].Alias = null, name
 	}
-	if &targets[0] == &s.Targets[0] {
+	if len(targets) == 0 || &targets[0] == &s.Targets[0] {
 		return s, nil
 	}
 	c := *s

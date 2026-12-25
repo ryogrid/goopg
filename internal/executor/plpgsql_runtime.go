@@ -117,6 +117,34 @@ func compileError(se *plpgsql.SyntaxError, name, body string) *ExecError {
 		Context: fmt.Sprintf("compilation of PL/pgSQL function \"%s\" near line %d", name, bodyLine(body, se.Near))}
 }
 
+// textDDL are the first words of statements of which some are read as text only.
+var textDDL = map[string]bool{"create": true, "alter": true, "drop": true, "grant": true, "revoke": true, "comment": true, "reassign": true, "security": true}
+
+// checkQueries is check_sql_expr for the SQL statements of the body.
+func checkQueries(ctx *Context, b *plpgsql.Block, r *catalog.Routine) error {
+	for _, q := range b.Queries {
+		word, _, _ := strings.Cut(strings.ToLower(q.Text), " ")
+		text, at := q.Text, q.Pos
+		if q.Select {
+			const verb = "SELECT "
+			text, at = verb+text, at-len(verb)
+		} else if textDDL[strings.TrimSpace(word)] {
+			continue
+		}
+		var se *parser.SyntaxError
+		if _, err := parser.Parse(text); errors.As(err, &se) {
+			ee := syntaxError(err).(*ExecError)
+			if strings.HasSuffix(ee.Message, "at end of input") {
+				at += len(text)
+			} else {
+				at += se.Pos
+			}
+			return compileErrorAtCreate(ctx, &plpgsql.SyntaxError{Code: ee.Code, Message: ee.Message, Hint: ee.Hint, Pos: max(at, 0), Near: q.Pos}, r.Name, r.Body)
+		}
+	}
+	return nil
+}
+
 // checkReturns has the checks of make_return_stmt, make_return_next_stmt and
 // make_return_query_stmt.
 func checkReturns(r *catalog.Routine, b *plpgsql.Block) error {
@@ -682,6 +710,9 @@ func callBoundRoutine(r *catalog.Routine, x *optimizer.FuncCall, slot SlotView, 
 		return Datum{}, err
 	}
 	ctx.setRecordArgs(r, x.Args)
+	if r.Language == "c" {
+		defer ctx.setCallArgs(x.Args)()
+	}
 	return executeStoredRoutine(r, args, ctx, x.Pos())
 }
 
@@ -3743,6 +3774,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 					args = append(args, bound)
 				}
 			}
+			if isHstoreTypeName(optimizer.ExprType(base).Name) {
+				return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "hstore allows only one subscript"})
+			}
 			return &optimizer.FuncCall{Name: "array_slice", Args: args}, nil
 		}
 		baseExpr, indexes := optimizer.SubscriptChain(x)
@@ -3756,6 +3790,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		}
 		if t := optimizer.ExprType(args[0]); t.Name == "jsonb" && !t.IsArray {
 			return optimizer.NewJSONBSubscript(frame.cat, x.Pos(), args[0], args[1:])
+		}
+		if isHstoreTypeName(optimizer.ExprType(args[0]).Name) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "hstore subscript"})
 		}
 		fc := &optimizer.FuncCall{Name: "array_subscript", Args: args}
 		fc.ReturnType = optimizer.ExprType(fc).Name

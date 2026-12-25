@@ -981,6 +981,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	conjuncts = append(conjuncts, reduced...)
 	semiDerivedList, semiDerived := semiRHSImpliedEqualities(ecInner, append(slices.Clip(semiQuals), reduced...), spans, ctx.joinInfoList, outerNullable)
 	conjuncts = append(conjuncts, semiDerivedList...)
+	conjuncts = append(conjuncts, semiClassEqualities(append(slices.Clip(ecInner), reduced...), semiQuals, spans, ctx.joinInfoList, outerNullable)...)
 	if links := antiLinks(ctx.joinInfoList, semiQuals, spans); len(links) > 0 {
 		for _, lk := range outerLinks {
 			lk.pred = nil // done above
@@ -1316,6 +1317,15 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 
 	for i, need := range lateral {
 		relInfos[i].lateral = need
+	}
+	for i := range leaves {
+		if f, ok := leaves[i].(*Filter); ok {
+			if _, isAppend := f.Child.(*SetOp); isAppend {
+				cp := *f
+				cp.Predicate = lowerMemberSublinks(f.Predicate, planStateOf(cat))
+				leaves[i] = &cp
+			}
+		}
 	}
 
 	// R21 slice 1 (plan-parity-fix-take2, K24): the search's own RelOptInfo
@@ -2898,12 +2908,12 @@ func chainCarriesLateral(n Node) bool {
 // reordering: `resolveExpr` on a `LIMIT (SELECT …)` plans a subquery, and doing
 // that twice would plan it twice. So the clause is read at the PARSE level and
 // only what limitParseConst can compute is treated as known.
-func searchTupleFraction(limit, offset parser.Expr, cat catalog.Catalog) float64 {
+func searchTupleFraction(limit, offset parser.Expr, tupleFraction float64, cat catalog.Catalog) float64 {
 	l, o := limitParseConst(limit, cat), limitParseConst(offset, cat)
 	if l == nil && o == nil {
-		return 0
+		return tupleFraction
 	}
-	tf, _ := preprocessLimit(&Limit{Limit: l, Offset: o}, 0)
+	tf, _ := preprocessLimit(&Limit{Limit: l, Offset: o}, tupleFraction)
 	return tf
 }
 

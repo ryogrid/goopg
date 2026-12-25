@@ -233,19 +233,34 @@ func (s *searchCtx) queryPathkeysIn(rel *RelOptInfo) []PathKey {
 		if !ok || rs == 0 || relsSubset(rs, rel.Relids) {
 			continue
 		}
-		at := slices.IndexFunc(u.ecMembers, func(m classMember) bool {
-			if m.relids == 0 || !relsSubset(m.relids, rel.Relids) || !u.sameClass(m.expr, out[i].Expr) {
-				return false
-			}
-			// The clause of an outer join makes its sides no members of one class.
-			_, sameSide := s.nullableSidesOf(m.relids | rs)
-			return sameSide
-		})
-		if at >= 0 {
-			out[i].Expr = u.ecMembers[at].expr
+		if m := s.firstMemberIn(u, out[i].Expr, rel.Relids, nil); m != nil {
+			out[i].Expr = m
 		}
 	}
 	return out
+}
+
+// firstMemberIn is the first member of the class of key that is in rels and that
+// takes, if not nil, accepts. It is nil if there is none. The right side of a semijoin
+// inside rels is not seen above it.
+func (s *searchCtx) firstMemberIn(u *pathkeyUsefulness, key Expr, rels RelSet, takes func(Expr) bool) Expr {
+	rs, ok := relidsOfExpr(key, s.itemSpans)
+	if !ok {
+		return nil
+	}
+	for _, m := range u.ecMembers {
+		if m.relids == 0 || !relsSubset(m.relids, rels) || !u.sameClass(m.expr, key) || takes != nil && !takes(m.expr) ||
+			slices.ContainsFunc(s.joinInfoList, func(sj *SpecialJoinInfo) bool {
+				return sj != nil && sj.dropsInner() && relsOverlap(m.relids, sj.SynRighthand) && relsSubset(sj.MinLefthand|sj.MinRighthand, rels)
+			}) {
+			continue
+		}
+		// The clause of an outer join makes its sides no members of one class.
+		if _, sameSide := s.nullableSidesOf(m.relids | rs); sameSide {
+			return m.expr
+		}
+	}
+	return nil
 }
 
 // nulledAbove says whether an outer join that is not part of the join of rels has

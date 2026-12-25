@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"cmp"
 	"maps"
 	"reflect"
 	"slices"
@@ -128,6 +129,89 @@ type derivedPullupCandidate struct {
 // where is the WHERE clause of the body without these conditions.
 func (c *derivedPullupCandidate) where(cat catalog.Catalog) parser.Expr {
 	return stripForcingNullQuals(withoutConjuncts(c.body.Where, c.usedTests), c.antiForced, buildTableMap(c.body.FromExprs, cat), cat)
+}
+
+// lateralItem is the LATERAL item of the statement that c is or stands in, if any:
+// its body can read the items to the left of that one.
+func (c *derivedPullupCandidate) lateralItem() *derivedPullupCandidate {
+	for ; c != nil; c = c.parent {
+		if c.lateral {
+			return c
+		}
+	}
+	return nil
+}
+
+// readsOutside returns the test for a qualified column of a relation that is not in item.
+func readsOutside(item parser.FromExpr) func(any) bool {
+	own := map[string]bool{}
+	add := func(rv parser.RangeVar) {
+		if own[rv.Alias] = true; rv.Alias == "" {
+			own[rv.Name] = true
+		}
+	}
+	add(item.Base)
+	for _, j := range item.Joins {
+		add(j.Right)
+	}
+	return func(x any) bool {
+		cr, ok := x.(*parser.ColumnRef)
+		return ok && cr.Table != "" && !own[cr.Table]
+	}
+}
+
+// lateralUnderOuterJoin says that a join clause in the FROM list of a LATERAL subquery,
+// of an outer join or below one, reads a relation outside of it. PostgreSQL does not
+// pull such a subquery up (jointree_contains_lateral_outer_refs).
+func lateralUnderOuterJoin(body *parser.SelectStmt) bool {
+	for _, item := range body.FromExprs {
+		outside, outer := readsOutside(item), false
+		for i := len(item.Joins) - 1; i >= 0; i-- {
+			j := item.Joins[i]
+			outer = outer || j.Type != parser.JoinInner && j.Type != parser.JoinCross
+			if outer && j.On != nil && parserExprHasNode(reflect.ValueOf(j.On), 0, outside) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// takeLateralJoinQuals moves the join clauses of item that read a relation outside of it
+// into the WHERE clause of c's body, if all of its joins are inner ones. An item of the
+// FROM list is planned by itself, and only the WHERE clause sees the LATERAL references.
+func (c *derivedPullupCandidate) takeLateralJoinQuals(item parser.FromExpr) parser.FromExpr {
+	if slices.ContainsFunc(item.Joins, func(j parser.JoinExpr) bool {
+		return j.Type != parser.JoinInner && j.Type != parser.JoinCross || j.Natural || len(j.Using) > 0
+	}) {
+		return item
+	}
+	outside := readsOutside(item)
+	var quals []parser.Expr
+	joins := slices.Clone(item.Joins)
+	for i := range joins {
+		var keep []parser.Expr
+		for _, q := range splitParserConjuncts(joins[i].On, nil) {
+			v := reflect.ValueOf(q)
+			if parserExprHasNode(v, 0, parserNodeIsUnqualifiedColumn) || !parserExprHasNode(v, 0, outside) {
+				keep = append(keep, q)
+			} else {
+				quals = append(quals, q)
+			}
+		}
+		if on := joins[i].On; len(quals) > 0 && on != nil {
+			if joins[i].On = andParserConjuncts(keep); keep == nil {
+				joins[i].On = parser.NewBooleanConst(on.Pos(), true)
+			}
+		}
+	}
+	if len(quals) == 0 {
+		return item
+	}
+	body := *c.body
+	body.Where = andParserConjuncts(append(quals, splitParserConjuncts(body.Where, nil)...))
+	c.body, item.Joins = &body, joins
+	return item
 }
 
 // inView says whether c is a view, or stands in the body of one.
@@ -656,10 +740,13 @@ func expandDerivedPullups(s *parser.SelectStmt, mode derivedPullupMode, cat cata
 				probe.Base.Lateral = false
 			}
 			body, ok := simpleDerivedPullupBody(probe, cat)
-			if ok && lateral && body.Where != nil &&
+			if ok && (lateral || parent.lateralItem() != nil) && body.Where != nil &&
 				parserExprHasNode(reflect.ValueOf(body.Where), 0, parserNodeIsSelect) {
 				// A sublink in a LATERAL body would need its own outer
 				// references re-levelled inside its plan; not carried.
+				ok = false
+			}
+			if ok && (lateral || parent.lateralItem() != nil) && lateralUnderOuterJoin(body) {
 				ok = false
 			}
 			if !ok || depth > maxDerivedPullupDepth {
@@ -779,7 +866,16 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 	// name resolution; every level's WHERE joins the scope's quals.
 	order := make([]*derivedPullupCandidate, len(cands))
 	copy(order, cands)
-	sort.SliceStable(order, func(i, j int) bool { return order[i].depth > order[j].depth })
+	// A LATERAL one also sees the items of the statement to its left.
+	item := func(c *derivedPullupCandidate) int {
+		for c.parent != nil {
+			c = c.parent
+		}
+		return slices.Index(cands, c)
+	}
+	slices.SortStableFunc(order, func(a, b *derivedPullupCandidate) int {
+		return cmp.Or(cmp.Compare(item(a), item(b)), cmp.Compare(b.depth, a.depth))
+	})
 	relOf := make(map[*derivedPullupCandidate]*pulledDerivedRel, len(cands))
 	qualOf := make(map[*derivedPullupCandidate]Expr, len(cands))
 	st, uses := planStateOf(cat), (*Uses)(nil)
@@ -813,25 +909,29 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 		if !c.inView() {
 			bodyCtx.parent = planParentOf(cat)
 		}
-		if c.lateral {
+		item := c.lateralItem()
+		if c.inView() && !c.lateral {
+			item = nil
+		}
+		if item != nil {
 			// The items to the left are the LATERAL body's enclosing scope,
 			// searched after its own (PG's namespace order); they share the
 			// parent's coordinates, so a reference resolved there is
 			// rewritten to a plain column below (pullup_replace_vars
 			// lowering varlevelsup).
-			left := make([]rangeBinding, c.bindLo)
-			copy(left, bindings[:c.bindLo])
+			left := make([]rangeBinding, item.bindLo)
+			copy(left, bindings[:item.bindLo])
 			leftCtx := newResolveContext(left, schema, ps)
 			leftCtx.cat, leftCtx.rtScope, leftCtx.parent = cat, scope, planParentOf(cat)
 			for _, prev := range cands {
-				if prev.parent == nil && prev.bindHi <= c.bindLo && relOf[prev] != nil {
+				if prev.parent == nil && prev.bindHi <= item.bindLo && relOf[prev] != nil {
 					leftCtx.pulledDerived = append(leftCtx.pulledDerived, relOf[prev])
 				}
 			}
 			bodyCtx.parent = leftCtx
 		}
 		lower := func(e Expr) (Expr, bool) {
-			if !c.lateral {
+			if item == nil {
 				return e, true
 			}
 			return lowerLateralRefs(e)
@@ -842,7 +942,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			}
 		}
 		rel := &pulledDerivedRel{alias: c.alias, view: c.view, schema: c.viewSchema, firstBinding: c.bindLo, body: c.body, inner: bodyCtx.pulledDerived, scope: bodyCtx}
-		if c.lateral {
+		if item != nil {
 			rel.left = bodyCtx.parent
 		}
 		seen := map[string]bool{}
@@ -1099,6 +1199,27 @@ func withoutPulledStars(s *parser.SelectStmt, pulled []*pulledDerivedRel) *parse
 		return ok && star.Schema == "" && star.Table != "" &&
 			slices.ContainsFunc(pulled, func(r *pulledDerivedRel) bool { return r.alias == star.Table })
 	})
+	return &cp
+}
+
+// withoutPulledLateral is s with its pulled-up LATERAL subqueries like others: what they
+// read is added with the names of their bodies.
+func withoutPulledLateral(s *parser.SelectStmt, pulled []*pulledDerivedRel) *parser.SelectStmt {
+	isPulled := func(rv *parser.RangeVar) bool {
+		return rv.Lateral && rv.Subquery != nil && slices.ContainsFunc(pulled, func(r *pulledDerivedRel) bool { return r.alias == rv.Alias })
+	}
+	if !slices.ContainsFunc(s.From, func(rv parser.RangeVar) bool { return isPulled(&rv) }) {
+		return s
+	}
+	cp := *s
+	cp.From, cp.FromExprs = slices.Clone(s.From), slices.Clone(s.FromExprs)
+	for i := range cp.From {
+		cp.From[i].Lateral = cp.From[i].Lateral && !isPulled(&cp.From[i])
+	}
+	for i := range cp.FromExprs {
+		b := &cp.FromExprs[i].Base
+		b.Lateral = b.Lateral && !isPulled(b)
+	}
 	return &cp
 }
 

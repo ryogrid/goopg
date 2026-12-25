@@ -37,9 +37,7 @@ func TestDistinctOpenAbortsOnCancel(t *testing.T) {
 	child := &genRowsOp{schema: schema}
 	child.slot = SlotFromRow(schema, nil)
 
-	// Construct directly (same package): a zero-value planner.Distinct has
-	// no child wired for Output(), and only plan/child/schema matter here.
-	op := &distinctOp{plan: &optimizer.Distinct{}, child: child, schema: schema}
+	op := newHashedDistinct(optimizer.SeqScanWithSchemaForTest(deformTable(1), optimizer.Schema{{Name: "n"}}), []int{0}, child)
 
 	cctx, cancel := context.WithCancel(context.Background())
 	ctx := &Context{Ctx: cctx}

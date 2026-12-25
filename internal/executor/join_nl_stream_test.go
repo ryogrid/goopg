@@ -128,7 +128,7 @@ func TestMaterializeReplaysWithoutReExecutingChild(t *testing.T) {
 			if child.opens != 1 {
 				t.Errorf("child opened %d times, want 1", child.opens)
 			}
-			if spilled := mat.buf.path != ""; spilled != tc.spills {
+			if spilled := mat.buf.onDisk(); spilled != tc.spills {
 				t.Errorf("spilled=%v, want %v (work_mem=%d)", spilled, tc.spills, tc.workMem)
 			}
 		})
@@ -417,7 +417,7 @@ func TestNestedLoopInnerCacheSpillsByDefault(t *testing.T) {
 	}
 	want, _ := run(0)
 	got, mat := run(512)
-	if mat.buf.w == nil && mat.buf.path == "" {
+	if !mat.buf.onDisk() {
 		t.Fatalf("work_mem=512 bytes over %d inner rows did not spill: the inner cache is unbounded by default", innerN)
 	}
 	assertSameMultiset(t, "default-bounded inner cache", got, want)

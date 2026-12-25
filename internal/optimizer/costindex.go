@@ -170,23 +170,35 @@ func relQualOpCount(rel *RelOptInfo) float64 {
 	return localQualOpCount(rel.baseLeaf)
 }
 
-// paramIndexQualOpCount is the qpqual count for a PARAMETERISED index path
-// (R1, plan-parity-fix-take2). PG's qpquals are the clauses evaluated on the
-// heap tuple: `baserestrictinfo + ppi_clauses` minus the index quals
-// (costsize.c:806-820). Here that is every local conjunct (none is an index
-// qual on this path — the index quals come from the join clauses) plus the
-// movable join clauses the probe does not bind (`nBound - nIndexQuals`).
-//
-// The two populations are ADDED, never subtracted from one another:
-// `nIndexQuals` is drawn from the `nBound` set, so the second term cannot go
-// negative. The floor is belt-and-braces — a negative count would CREDIT the
-// index path, i.e. re-create the asymmetry R1 exists to remove.
-func paramIndexQualOpCount(leaf Node, nBound, nIndexQuals int) float64 {
-	unbound := nBound - nIndexQuals
-	if unbound < 0 {
-		unbound = 0
+// paramQualOps is the qpqual cost per heap tuple of a scan of rel with the parameters
+// req, in operators: the conditions of rel alone, and the join clauses movable into it
+// (ppi_clauses, one of each equivalence class) that the index does not enforce
+// (extract_nonindex_conditions).
+func (s *searchCtx) paramQualOps(rel *RelOptInfo, req RelSet, index []indexPathClause) float64 {
+	ops := relQualOpCount(rel)
+	if s == nil || s.clauses == nil || rel == nil {
+		return ops
 	}
-	return localQualOpCount(leaf) + float64(unbound)
+	enforced := map[*restrictInfo]bool{}
+	classes := map[int]bool{}
+	for _, c := range index {
+		if c.ri != nil {
+			enforced[c.ri.written()] = true
+			classes[c.ri.ecID] = c.ri.ecID != noEquivClass
+		}
+	}
+	var movable []*restrictInfo
+	for _, ri := range s.clauses.all {
+		if ri != nil && ri.relids != rel.Relids && joinClauseIsMovableInto(ri, rel.Relids, rel.Relids|req) &&
+			!enforced[ri.written()] && !classes[ri.ecID] {
+			movable = append(movable, ri)
+		}
+	}
+	for _, ri := range oneClausePerEquivClass(movable) {
+		_, per := qualEvalOpsPriced(ri.clause, false)
+		ops += per + subPlanJoinQualOps(ri.clause)
+	}
+	return ops
 }
 
 // costIndexScan is `cost_index` (costsize.c:520) for a single, non-parallel,

@@ -12630,6 +12630,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return evalArrayAssign(x, slot, ctx)
 	case "jsonb_assign_subscript":
 		return evalJSONBAssign(x, slot, ctx)
+	case optimizer.HstoreFetchFunc:
+		return evalHstoreFetch(x, slot, ctx)
+	case optimizer.HstoreAssignFunc:
+		return evalHstoreAssign(x, slot, ctx)
 	case "field_store":
 		return evalFieldStore(x, slot, ctx)
 	case "array_subscript":
@@ -12843,10 +12847,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			v := strings.TrimSpace(val.StringValue())
 			t := inputTypeName(typName.StringValue())
-			if strings.HasSuffix(t, "[]") {
-				message, _, _, err := inputError(ctx, val.StringValue(), t)
-				return NewBoolDatum(message == ""), err
-			}
 			switch t {
 			case "bool", "boolean":
 				return NewBoolDatum(isValidBoolInput(v)), nil
@@ -12990,28 +12990,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				// xmlValidate (xmltypes.go).
 				return NewBoolDatum(xmlValidate(v, xmlOptionFromCtx(ctx)) == nil), nil
 			default:
-				// varchar(N) / character varying(N) / char(N) / bpchar(N). M0097-0003.
-				if valid, ok := pgInputIsValidTypedLen(v, t); ok {
-					return NewBoolDatum(valid), nil
-				}
-				if ok, err := inputRange(ctx, t, val.StringValue()); ok {
-					return NewBoolDatum(err == nil), nil
-				}
-				if fields, ok := compositeCastTarget(ctx, t); ok {
-					_, err := recordIn(ctx, t, val.StringValue(), fields, 0)
-					return NewBoolDatum(err == nil), nil
-				}
-				// Check if it's a registered enum type. M0097-0071.
-				if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-					if et, isEnum := im.LookupEnum(t); isEnum {
-						for _, ev := range et.Values {
-							if ev.Label == v {
-								return NewBoolDatum(true), nil
-							}
-						}
-						return NewBoolDatum(false), nil
-					}
-				}
+				bad, err := inputError(ctx, val.StringValue(), typName.StringValue())
+				return NewBoolDatum(bad == nil), err
 			}
 		}
 		return NewBoolDatum(true), nil
@@ -19175,37 +19155,6 @@ func nonCorrelatedCacheKey(x optimizer.Expr, plan optimizer.Node) string {
 	return fmt.Sprintf("\x00nc:%T:%p", x, plan)
 }
 
-// isValidBoolInput reports whether v is a valid PostgreSQL boolean literal.
-// Used by pg_input_is_valid('...', 'bool'). Mirrors evalTypedStringLit bool case.
-// pgInputIsValidTypedLen checks validity for varchar(N)/char(N)/character varying(N)
-// type strings as used in pg_input_is_valid. Returns (valid, handled). M0097-0003.
-func pgInputIsValidTypedLen(v, typStr string) (bool, bool) {
-	// Match "varchar(N)", "character varying(N)", "char(N)" etc.
-	var base string
-	var n int
-	for _, pfx := range []string{"character varying(", "varchar(", "character(", "char(", "bpchar("} {
-		if strings.HasPrefix(typStr, pfx) && strings.HasSuffix(typStr, ")") {
-			mid := typStr[len(pfx) : len(typStr)-1]
-			if parsed, err := strconv.Atoi(mid); err == nil && parsed > 0 {
-				base = pfx[:len(pfx)-1]
-				n = parsed
-				break
-			}
-		}
-	}
-	if n == 0 {
-		return false, false
-	}
-	// PostgreSQL's input functions check raw length (NO trailing space stripping).
-	if strings.Contains(base, "char") && !strings.Contains(base, "varying") {
-		// char(N): fixed-width; check stripped length
-		stripped := bcTrimRight(v)
-		return len(stripped) <= n, true
-	}
-	// varchar(N): raw length check (varcharin does not strip trailing spaces).
-	return len(v) <= n, true
-}
-
 // parseIdentString parses a qualified SQL identifier string (like "schema.table")
 // into its components. Returns (components, errMsg, detail). If errMsg != "", an error occurred.
 // Matches PostgreSQL's parse_ident() behavior. M0097-0003.
@@ -21253,7 +21202,7 @@ func formatTypeOID(typeOID, typmod int64) string {
 		if typmod >= 4 {
 			m := typmod - 4
 			precision := (m >> 16) & 0xffff
-			scale := m & 0xffff
+			scale := m&0x7ff ^ 1024 - 1024 // 11 bits with sign
 			return fmt.Sprintf("numeric(%d,%d)", precision, scale)
 		}
 		return "numeric"
@@ -21698,8 +21647,8 @@ func evalRowFields(x *optimizer.RowExpr, slot SlotView, ctx *Context) (fields []
 	fields = make([]Datum, len(x.Elems))
 	// P0-E28: a whole-row reference whose fields are all an outer join's
 	// null-extension NULLs is the null-extended row: NULL, as PG's whole-row
-	// Var is (varnullingrels). A real row whose fields are NULL keeps "(,)".
-	null = x.NotNullElem >= 0
+	// Var is (varnullingrels). A real row whose fields are NULL and a row constructor keep "(,)".
+	null = x.NotNullElem >= 0 && !x.Constructor
 	for i, elem := range x.Elems {
 		if fields[i], err = evalExprSlot(elem, slot, ctx); err != nil {
 			return nil, false, err
@@ -22350,22 +22299,25 @@ func topLevelXID(ctx *Context) storage.TransactionID {
 // of the enclosing scope's entries, so a CTE that scope already
 // materialised is still shared; what the execution adds is dropped when it
 // ends, as the LATERAL join does per outer tuple (join_lateral_stream.go).
-// A CTE whose body reads no outer value lives in ctx.CTEStableCache and is
+// A CTE whose body reads no outer value lives in ctx.startedCTEs and is
 // untouched. Uncorrelated sublinks get no window.
 func enterSublinkCTEWindow(ctx *Context, correlated bool) func() {
 	if !correlated || ctx == nil {
 		return func() {}
 	}
 	saved := ctx.CTERowCache
-	var window map[string][]Row
+	var window cteCache
 	if len(saved) > 0 {
-		window = make(map[string][]Row, len(saved))
+		window = make(cteCache, len(saved))
 		for k, v := range saved {
 			window[k] = v
 		}
 	}
 	ctx.CTERowCache = window
-	return func() { ctx.CTERowCache = saved }
+	return func() {
+		ctx.CTERowCache.close(saved)
+		ctx.CTERowCache = saved
+	}
 }
 
 // evalConcat evaluates `||` (M0146-0074 split it out of evalBinary). mode is

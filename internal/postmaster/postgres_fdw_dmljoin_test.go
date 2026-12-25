@@ -28,8 +28,6 @@ var fdwDMLJoinDiffers = differs(map[string][]string{
 	},
 	"another plan or way to write it, of local tables too": {
 		`\plan DELETE FROM t1 USING t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id AND localf(t3.a) = t1.a + 1`,
-		`\plan DELETE FROM gen USING t2 WHERE gen.a = t2.w AND t2.w = 1 RETURNING gen.*, t2.w`,
-		`DELETE FROM gen USING t2 WHERE gen.a = t2.w AND t2.w = 1 RETURNING gen.*, t2.w`,
 		`\plan DELETE FROM loc USING t1, t2 WHERE t1.id = t2.id AND t2.w = loc.a RETURNING loc.*, t2.c, t1.b`,
 		`DELETE FROM loc USING t1, t2 WHERE t1.id = t2.id AND t2.w = loc.a RETURNING loc.*, t2.c, t1.b`,
 		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id RETURNING t2.w`,

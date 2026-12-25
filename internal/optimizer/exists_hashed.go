@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -282,11 +283,11 @@ func chooseSubPlansOf(e Expr, row Schema, times float64) Expr {
 // of rows.
 func (x *ExistsExpr) choose(row Schema, times float64) *InExpr {
 	h := x.hashed
-	if h == nil || len(x.ParParam) > 0 || !inSubPlanHashed(h) {
+	if h == nil || len(x.Args) != len(x.ParParam) || !inSubPlanHashed(h) {
 		return nil
 	}
 	x.HasHashedForm = true
-	startup, each := subPlanCostOps(x.Plan, sublinkExists, false)
+	startup, each := subPlanCostOps(x.Plan, sublinkExists, len(x.ParParam) > 0)
 	pc := legacyDisplayCostOf(h.Plan)
 	hashStartup, hashEach := pc.TotalCost/pgBootCPUOperatorCost+pc.PlanRows, 1.0
 	if r, ok := h.Operand.(*RowExpr); ok {
@@ -298,9 +299,18 @@ func (x *ExistsExpr) choose(row Schema, times float64) *InExpr {
 	found := true
 	operand, ok := cloneExprRefs(h.Operand, scopeVeto, exprRewriter{Rewrite: func(e Expr) Expr {
 		if c, isCol := e.(*ColumnRef); isCol {
-			i, ok := resolveHostColumnIdx(row, c.Name, c.Index-x.OuterRowPad, c.SourceTableIdx)
+			i, ok := resolveHostColumnIdx(row, c.Name, c.Index-x.OuterRowPad)
 			found = found && ok
 			c.Index = i
+		}
+		if p, isParam := e.(*ExecParamRef); isParam { // hashedByParams
+			i := slices.Index(x.ParParam, p.ID)
+			if i >= 0 {
+				if arg, ok := cloneExprRefs(x.Args[i], scopeIgnore, exprRewriter{Rewrite: func(a Expr) Expr { return a }}); ok {
+					return arg
+				}
+			}
+			found = false
 		}
 		return e
 	}})

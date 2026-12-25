@@ -912,7 +912,10 @@ func stampSortTargets(n Node, keys []SortKey, output func(int) int) {
 }
 
 // holdsSet reports a set-returning function in e.
-func holdsSet(e Expr, cat catalog.Catalog) bool {
+func holdsSet(e Expr, cat catalog.Catalog) bool { return SetCall(e, cat) != nil }
+
+// SetCall returns a set-returning function in e, or nil.
+func SetCall(e Expr, cat catalog.Catalog) *FuncCall {
 	return findFirstNestedSRFWith(e, func(fc *FuncCall) bool {
 		if isNestedSRFName(fc.Name) || strings.EqualFold(fc.Name, "regexp_matches") {
 			return true
@@ -921,7 +924,7 @@ func holdsSet(e Expr, cat catalog.Catalog) bool {
 			return true
 		}
 		return false
-	}) != nil
+	})
 }
 
 // sortsBySet reports whether ORDER BY has a set-returning function, or

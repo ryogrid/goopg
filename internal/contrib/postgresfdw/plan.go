@@ -55,6 +55,8 @@ type relPrivate struct {
 	localCondsSel  float64
 	restrictOps    float64 // to evaluate all conditions, and
 	localOps       float64 // localConds, in cpu_operator_cost
+	restrictStart  float64 // once, for both: a hashed SubPlan
+	localStart     float64
 	rows           float64
 	width          int
 	startup, total float64
@@ -258,6 +260,10 @@ func (p *relPrivate) estimatePathCostSize(c *optimizer.FdwRelContext, joins *joi
 			ops += joins.localOps
 		}
 		total = e.total + ops*ps.CPUOperatorCost*e.rows
+		e.startup += p.localStart
+		if joins != nil {
+			e.startup += joins.localStart
+		}
 		if joins == nil && x.plain() {
 			p.retrievedRows, p.relStartup, p.relTotal = e.rows, e.startup, total
 		}
@@ -273,8 +279,8 @@ func (p *relPrivate) estimatePathCostSize(c *optimizer.FdwRelContext, joins *joi
 			// Cost as though this were a sequential scan. It is in the local
 			// costs of evaluating the conditions too, which is fine for a guess.
 			qualPerTuple := p.restrictOps * ps.CPUOperatorCost
-			p.relStartup = 0
-			p.relTotal = ps.SeqPageCost*float64(c.Pages) + (ps.CPUTupleCost+qualPerTuple)*c.Tuples
+			p.relStartup = p.restrictStart
+			p.relTotal = p.relStartup + ps.SeqPageCost*float64(c.Pages) + (ps.CPUTupleCost+qualPerTuple)*c.Tuples
 		case JoinRel:
 			p.joinCosts(c, ps)
 		case UpperRel:
@@ -394,10 +400,13 @@ func (p *relPrivate) usefulPathkeys(c *optimizer.FdwRelContext) []sortOrder {
 	if !p.useRemoteEstimate {
 		return out
 	}
-	merge, outer := c.MergeKeys()
+	merge, sorted, outer := c.MergeKeys(func(k optimizer.PathKey) bool {
+		_, ok := p.remoteSortKeys(c, []optimizer.PathKey{k}, true)
+		return ok
+	})
 	for i, k := range merge {
 		keys := []optimizer.PathKey{k}
-		if remote, ok := p.remoteSortKeys(c, keys, outer[i]); ok && len(remote) > 0 {
+		if remote, ok := p.remoteSortKeys(c, sorted[i:i+1], outer[i]); ok && len(remote) > 0 {
 			out = append(out, sortOrder{keys, remote})
 		}
 	}

@@ -107,6 +107,11 @@ func runStreamRep(t *testing.T, nodePrimary *tapnode.Node, standbyFromBackup fun
 		// wal_buffers; PG has none, so there they read the segment files,
 		// which the pg_stat_io poll below waits for. M0149-0111.
 		nodePrimary.AppendConf("goopg.wal_sender_memory_buffer = 0")
+	} else {
+		// What Cluster.pm's shared_buffers = 1MB gives: the WAL of CREATE TABLE
+		// tab_int does not fit, so the walsender has to read a file after the
+		// reset of pg_stat_io. With 4MB it reads none.
+		nodePrimary.AppendConf("wal_buffers = 64kB")
 	}
 	nodePrimary.Start()
 	backupName := "my_backup"
@@ -237,7 +242,10 @@ ALTER EVENT TRIGGER on_login_trigger ENABLE ALWAYS;
 	ok(regexp.MustCompile(`^physical\|[^|]*\|1$`).MatchString(stdout), "READ_REPLICATION_SLOT returns tuple with slot information", stdout)
 	nodePrimary.PSQLConnstr(connstrRep, "DROP_REPLICATION_SLOT "+slotname+";", false)
 
-	// Wait for the walsender to update its IO statistics.
+	// Wait for the walsender to update its IO statistics. The walsender of PostgreSQL reads
+	// WAL from files only when a standby connects again, which one does every 5 seconds. This
+	// probably explains a timeout seen on a busy host: the standby came back before the
+	// statistics were reset above, and nothing was read after that.
 	if !nodePrimary.PollQueryUntil("postgres", `SELECT sum(reads) > 0
        FROM pg_catalog.pg_stat_io
        WHERE backend_type = 'walsender'

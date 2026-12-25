@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -31,6 +30,8 @@ type colOrigin struct {
 	// replaces only a domain by its base, and a domain's array type is an
 	// array type. 0 otherwise. M0149-0001h1a41.
 	domArray uint32
+	// domain is the domain type or array of a domain that the column is declared as.
+	domain uint32
 	// rowType is the relation's rowtype when the target is a whole-row
 	// reference to a FROM-clause relation (`SELECT t FROM t`), which PG
 	// types as that rowtype rather than record. 0 otherwise.
@@ -129,6 +130,20 @@ func targetOrigins(s *parser.SelectStmt, cat catalog.Catalog, ctes map[string][]
 	return out
 }
 
+// subqueryDomainTypeOID is the domain that the column of a scalar subquery is declared
+// as, 0 for another type.
+func subqueryDomainTypeOID(cat catalog.Catalog, e parser.Expr) uint32 {
+	sub, ok := e.(*parser.SubqueryExpr)
+	if !ok {
+		return 0
+	}
+	cols := targetOrigins(sub.Inner, cat, nil)
+	if len(cols) != 1 {
+		return 0
+	}
+	return cols[0].domain
+}
+
 // withCTEOrigins adds the WITH clause's CTEs (SELECT bodies) to ctes.
 func withCTEOrigins(w *parser.WithClause, cat catalog.Catalog, ctes map[string][]colOrigin) map[string][]colOrigin {
 	if w == nil || len(w.CTEs) == 0 {
@@ -190,7 +205,8 @@ func fromItemOrigins(rv parser.RangeVar, cat catalog.Catalog, ctes map[string][]
 			continue
 		}
 		o := colOrigin{name: c.Name, tbl: tbl.OID, col: int16(c.Ordinal + 1)}
-		if typ, elem := columnDomainTypeOID(cat, tbl, c); elem != 0 {
+		typ, elem := columnDomainTypeOID(cat, tbl, c)
+		if o.domain = typ; elem != 0 {
 			o.domArray = typ
 		}
 		cols = append(cols, o)

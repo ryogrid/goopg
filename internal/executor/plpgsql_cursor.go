@@ -3,8 +3,6 @@ package executor
 import (
 	"fmt"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -226,7 +224,7 @@ func planCursor(ctx *Context, stmt parser.Stmt) (optimizer.Node, error) {
 		if ctx.PlannerSettings != nil {
 			ps = ctx.PlannerSettings()
 		}
-		return CursorSettings(ctx, ps)
+		return ps.ForCursor()
 	}
 	node, err := planNested(&c, stmt)
 	ctx.Snap, ctx.lockedTables = c.Snap, c.lockedTables
@@ -296,6 +294,7 @@ func (f *plpgsqlFrame) forQuery(s *plpgsql.ForSelectStmt, r *catalog.Routine, ct
 			f.found = found
 			return Datum{}, flowNone, nil
 		}
+		routineCommandCounterIncrement(ctx, r) // the body sees what functions of the query did
 		for _, row := range rows {
 			found = true
 			if err := f.assignRow(ctx, s.Targets, row, cols); err != nil {
@@ -458,18 +457,4 @@ func (f *plpgsqlFrame) bindCurrentOf(stmt parser.Stmt) (parser.Stmt, error) {
 		return &out, err
 	}
 	return stmt, nil
-}
-
-// CursorSettings are the planner's settings for the query of a cursor: a portal can be
-// suspended between two FETCHes, so its plan is not parallel (PerformCursorOpen).
-func CursorSettings(ctx *Context, ps optimizer.PlannerSettings) optimizer.PlannerSettings {
-	ps.MaxParallelWorkersPerGather = 0
-	ps.FirstRows = true
-	if ctx.GetSetting != nil {
-		if v, ok := ctx.GetSetting("cursor_tuple_fraction"); ok {
-			fraction, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-			ps.FirstRows = err != nil || fraction < 1 // standard_planner
-		}
-	}
-	return ps
 }

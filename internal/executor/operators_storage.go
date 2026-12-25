@@ -781,6 +781,7 @@ type seqScanOp struct {
 	// construction. pfIdx == noExpr means "use the interpreter", which is what
 	// the non-fast Build path and any compile failure fall back to.
 	pfSlab exprTreeSlab
+	pageQual *pageQual
 	pfIdx  int32
 	// lead is the qual's leading-conjunct stage (scanQualLead), planned in
 	// Open after pfSlab.
@@ -1396,13 +1397,17 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	o.pfSlab, o.pfIdx = nil, noExpr
 	if o.qualSet && o.qual != nil {
 		var slab exprTreeSlab
-		if idx := slab.buildExprCtx(o.qual, ctx); idx != noExpr {
+		if idx := slab.buildQual(o.qual, ctx); idx != noExpr {
 			o.pfSlab, o.pfIdx = slab, idx
 		}
 	}
 	o.lead = scanQualLead{idx: noExpr}
 	if o.prefilterSet && o.pfIdx != noExpr && !scanSkipDisabled {
 		o.lead = planScanQualLead(o.pfSlab, o.pfIdx, o.qual, o.colInfo)
+	}
+	o.pageQual = nil
+	if o.pfIdx != noExpr && o.gistSSIIdxOID == 0 && o.ginSSIIdxOID == 0 && !scanSkipDisabled && !pageQualDisabled && !scanPrefilterForceLate.Load() {
+		o.pageQual = planPageQual(ctx, o.pfSlab, o.pfIdx, o.qual, o.cols, o.colInfo)
 	}
 	// M0118-0001: a SERIALIZABLE seq scan takes a relation-level SIREAD
 	// predicate lock so a concurrent writer's INSERT of a matching row forms
@@ -1745,7 +1750,21 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// row is the invariant; an early attempt that ERRORED produces no
 			// verdict and is retried late.
 			earlyDecided := false
-			if o.prefilterSet {
+			verdict := pageUnknown
+			if o.pageQual != nil {
+				whole := o.pageQual.whole
+				switch verdict = o.pageQualJudges(data, bitmap, storedNatts); {
+				case verdict == pageReject:
+					o.statReturned++
+					if o.filterRemoved != nil {
+						*o.filterRemoved++
+					}
+					continue
+				case verdict == pagePass && whole:
+					earlyDecided = true
+				}
+			}
+			if o.prefilterSet && !earlyDecided {
 				// Two-phase deform, PG's slot_getsomeattrs discipline: decode
 				// only the columns the predicate reads, test it, and pay for
 				// the remaining columns (and the deep copy below) only on the
@@ -1757,7 +1776,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				// values — so it must not escape this block.
 				// The lead conjunct first, on its own columns
 				// (scanQualLead): a FALSE lead is the qual's verdict.
-				if o.lead.idx != noExpr && o.leadRejects(data, bitmap, storedNatts) {
+				if verdict == pageUnknown && o.lead.idx != noExpr && o.leadRejects(data, bitmap, storedNatts) {
 					o.statReturned++
 					if o.filterRemoved != nil {
 						*o.filterRemoved++
@@ -2453,14 +2472,14 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 		// A composite column (or an array of one) takes record_in per field
 		// (M0149-0046c): ROW(1.0,'a',1) into a (float8, text, int) column is
 		// stored as (1,a,1), as PG's assignment coercion stores it.
-		if row[i].Kind == KindString && !col.Type.IsArray && isHstoreTypeName(col.Type.Name) {
+		if row[i].Kind == KindString && isHstoreTypeName(col.Type.Name) {
 			// hstore_in: an hstore column stores the canonical pair text
 			// (sorted, deduplicated, quoted). M0149-0046f.
-			out, herr := hstoreIn(row[i].StringValue(), pos)
+			out, herr := typedFieldInput(ctx, col.Type, row[i].StringValue(), pos)
 			if herr != nil {
 				return herr
 			}
-			row[i] = NewStringDatum(out)
+			row[i] = out
 			continue
 		}
 		if row[i].Kind == KindString {
@@ -4700,7 +4719,7 @@ func (o *updateOp) updateVirtualPgDatabase() error {
 			row[j] = v
 		}
 		if o.pred != nil {
-			v, err := evalExpr(o.pred, row, o.ctx)
+			v, err := evalQual(o.pred, rowSlotView(row), o.ctx)
 			if err != nil {
 				return err
 			}
@@ -4793,7 +4812,7 @@ func (o *updateOp) updateVirtualPgAmproc() error {
 			row[j] = v
 		}
 		if o.pred != nil {
-			v, err := evalExpr(o.pred, row, o.ctx)
+			v, err := evalQual(o.pred, rowSlotView(row), o.ctx)
 			if err != nil {
 				return err
 			}
@@ -5284,7 +5303,7 @@ func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols 
 					ctidBlock: uint32(blk),
 					ctidOff:   vt.slot,
 				}
-				v, err := evalExprSlot(pred, predSlot, ctx)
+				v, err := evalQual(pred, predSlot, ctx)
 				if err != nil {
 					return err
 				}

@@ -85,6 +85,8 @@ type joinConds struct {
 	local    []optimizer.Expr
 	localSel float64
 	localOps float64
+	// localStart is their cost before the first row.
+	localStart float64
 }
 
 func (j *joinConds) sent() []rexpr.Node {
@@ -130,7 +132,8 @@ func (p *relPrivate) addParamPaths(c *optimizer.FdwRelContext) error {
 			}
 			local = append(local, jc)
 			joins.local = append(joins.local, jc.Expr)
-			_, cost := c.QualCost([]optimizer.Expr{jc.Expr})
+			start, cost := c.QualCost([]optimizer.Expr{jc.Expr})
+			joins.localStart += start
 			if unit := c.Env.Settings.CPUOperatorCost; unit > 0 {
 				joins.localOps += cost / unit
 			}

@@ -114,7 +114,7 @@ func (c *FdwRelContext) joinClauses() []FdwJoinClause {
 // below one more level of outer rows (raiseOuterRefs).
 func (c *FdwRelContext) canBindOuter() bool {
 	for _, q := range c.Restrict {
-		if exprHasSublinkPlan(q) {
+		if _, ok := raiseOuterRefs(q); !ok {
 			return false
 		}
 	}
@@ -260,11 +260,12 @@ func (s *searchCtx) indexedKey(ri *restrictInfo, rel RelSet) bool {
 // MergeKeys returns the ascending orders by one key that a merge join of the
 // relation could use (get_useful_ecs_for_relation), except the one the query
 // asks for. outer has those that only clauses of outer joins need: PostgreSQL
-// takes these also if the key has one value.
-func (c *FdwRelContext) MergeKeys() (keys []PathKey, outer []bool) {
+// takes these also if the key has one value. sorted is the member of the class of
+// each key to sort by, the first one that ships accepts (find_em_for_rel).
+func (c *FdwRelContext) MergeKeys(ships func(PathKey) bool) (keys, sorted []PathKey, outer []bool) {
 	s := c.search
 	if s == nil || s.clauses == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	out := keys
 	classes := map[int]bool{}
@@ -318,7 +319,24 @@ func (c *FdwRelContext) MergeKeys() (keys []PathKey, outer []bool) {
 			}
 		}
 	}
-	return out, outer
+	for _, k := range s.outsideKeys {
+		if relsSubset(k.relids, c.Rel.Relids) && !known(k.expr) && !(len(c.QueryPathkeys) == 1 && exprEqual(k.expr, c.QueryPathkeys[0].Expr)) {
+			out, outer = append(out, PathKey{Expr: k.expr, SortAsc: true}), append(outer, true)
+		}
+	}
+	sorted = slices.Clone(out)
+	u := s.pathkeyUsefulnessFor(c.Rel.Relids)
+	for i := range sorted {
+		takes := func(e Expr) bool {
+			k := sorted[i]
+			k.Expr = e
+			return ships(k)
+		}
+		if m := s.firstMemberIn(u, sorted[i].Expr, c.Rel.Relids, takes); m != nil {
+			sorted[i].Expr = m
+		}
+	}
+	return out, sorted, outer
 }
 
 // JoinSelectivity is clauselist_selectivity for join clauses.

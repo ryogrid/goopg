@@ -121,6 +121,9 @@ func subscriptExpr(x *parser.ArraySubscriptExpr, cat catalog.Catalog, resolve fu
 			}
 			return nil, &PlanError{Pos: at.Pos(), Code: "42804", Message: "jsonb subscript does not support slices"}
 		}
+		if t := c.Type(c.GetBaseType(typeOrZero(c, base))); t != nil && t.Subscript == 'h' {
+			return nil, errHstoreOneSubscript()
+		}
 		if err := checkSubscripts(cat, base, baseExpr, len(steps)); err != nil {
 			return nil, err
 		}
@@ -157,6 +160,19 @@ func subscriptExpr(x *parser.ArraySubscriptExpr, cat catalog.Catalog, resolve fu
 	container := c.Type(c.GetBaseType(typeOrZero(c, base)))
 	if container != nil && container.OID == parsefunc.JSONBOID {
 		return jsonbSubscript(x, c, base, idxExprs, resolve)
+	}
+	if container != nil && container.Subscript == 'h' {
+		if len(idxExprs) != 1 {
+			return nil, errHstoreOneSubscript()
+		}
+		idx, err := resolve(idxExprs[0])
+		if err == nil {
+			idx, err = hstoreSubscript(c, idx, cat)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &FuncCall{pos: x.Pos(), Name: HstoreFetchFunc, Args: []Expr{base, idx}, ReturnType: "text"}, nil
 	}
 	if err := checkSubscripts(cat, base, baseExpr, len(idxExprs)); err != nil {
 		return nil, err
@@ -214,6 +230,28 @@ func jsonbSubscriptType(c *parsefunc.Catalog, t uint32, pos int) (string, error)
 func JSONBSubscriptType(cat catalog.Catalog, t catalog.Type) (string, error) {
 	c := parsefunc.NewCatalog(cat)
 	return jsonbSubscriptType(c, c.TypeOID(t), 0)
+}
+
+// The subscripts of hstore (hstore_subs.c).
+const (
+	HstoreFetchFunc  = "hstore_subscript"
+	HstoreAssignFunc = "hstore_assign_subscript"
+)
+
+func errHstoreOneSubscript() error {
+	return &PlanError{Code: "0A000", Message: "hstore allows only one subscript"}
+}
+
+// hstoreSubscript coerces a subscript of hstore.
+func hstoreSubscript(c *parsefunc.Catalog, e Expr, cat catalog.Catalog) (Expr, error) {
+	t := typeOrZero(c, e)
+	if t == parsefunc.TextOID {
+		return e, nil
+	}
+	if t != 0 && t != parsefunc.UnknownOID && !c.CanCoerceType([]uint32{t}, []uint32{parsefunc.TextOID}, parsefunc.CoerceAssignment) {
+		return nil, &PlanError{Pos: exprStartPos(e), Code: "42804", Message: "hstore subscript must have type text"}
+	}
+	return (&assigner{cat: cat, tbl: &catalog.Table{}, c: c}).assignTo(&catalog.Column{Type: catalog.Type{Name: "text"}}, e, 0, true)
 }
 
 // jsonbSubscript is jsonb_subscript_transform; the element is that of

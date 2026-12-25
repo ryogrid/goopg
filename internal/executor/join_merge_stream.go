@@ -107,6 +107,34 @@ type mergeSortedSource struct {
 	// streaming: the child has the order of the keys and is read row by row.
 	streaming bool
 	prevKeys  []Datum
+	// The rows and keys of a streaming source are in memory that is used again:
+	// free has the rows that the join released, keyBufs the keys of the last row
+	// and of the one before it.
+	free    []Row
+	keyBufs [2][]Datum
+}
+
+// release gives a row back that next returned.
+func (s *mergeSortedSource) release(row Row) {
+	if s.streaming {
+		s.free = append(s.free, row)
+	}
+}
+
+// ownedRow copies the row of slot into a released one. Only the slice is used again:
+// the strings can be in the result, so they are new.
+func (s *mergeSortedSource) ownedRow(slot TupleSlot) Row {
+	var row Row
+	if n := len(s.free); n > 0 {
+		row, s.free = s.free[n-1][:0], s.free[:n-1]
+	}
+	row = appendSlotCells(row, slot)
+	for i := range row {
+		if row[i].ArenaID != 0 {
+			row[i] = row[i].MaterializeArena()
+		}
+	}
+	return row
 }
 
 // canStream says whether the plan's promise about the input's order is enough: the
@@ -143,6 +171,11 @@ func (s *mergeSortedSource) canStream() bool {
 	return true
 }
 
+func (s *mergeSortedSource) nullsFirst(key int) bool {
+	order := s.o.mergeKeyOrder
+	return key < len(order) && order[key].NullsFirst
+}
+
 func (s *mergeSortedSource) emitsUnmatched() bool {
 	switch s.o.plan.Type {
 	case optimizer.JoinTypeFull:
@@ -170,13 +203,14 @@ func (s *mergeSortedSource) nextSorted() (mergeStreamRow, error) {
 			if s.emitsUnmatched() {
 				return mergeStreamRow{row: row, keys: keys, nullKey: true}, nil
 			}
-			if s.prevKeys != nil && keys[0].IsNull() {
+			if s.prevKeys != nil && keys[0].IsNull() && !s.nullsFirst(0) {
 				return mergeStreamRow{}, EOF // the NULLs are last
 			}
+			s.release(row)
 			continue
 		}
 		if s.prevKeys != nil {
-			cmp, err := compareMergeKeys(s.prevKeys, keys, s.o.plan.Pos(), s.o.mergeKeyText, s.o.mergeKeyDesc)
+			cmp, err := compareMergeKeys(s.prevKeys, keys, s.o.plan.Pos(), s.o.mergeKeyText, s.o.mergeKeyOrder)
 			if err != nil {
 				return mergeStreamRow{}, err
 			}
@@ -270,6 +304,9 @@ func (s *mergeSortedSource) pull() (Row, error) {
 	}
 	// Retention boundary: the run outlives the pull, so the row must be
 	// owned (the sortOp contract, M0071-0010 Stage B).
+	if s.streaming {
+		return s.ownedRow(slot), nil
+	}
 	return slot.Materialize().Row(), nil
 }
 
@@ -337,11 +374,22 @@ func (s *mergeSortedSource) keyRow(row Row) ([]Datum, bool, error) {
 	}
 	s.rowSlot.row = row
 	slot := s.keySlot.rebind(s.rowSlot, self, s.otherWidth, s.isLeft)
-	if len(s.keyBlock) < s.nkeys {
-		s.keyBlock = make([]Datum, mergeKeyBlockRows*s.nkeys)
+	var keys []Datum
+	if s.streaming {
+		if s.keyBufs[0] == nil {
+			s.keyBufs[0], s.keyBufs[1] = make([]Datum, s.nkeys), make([]Datum, s.nkeys)
+		}
+		keys = s.keyBufs[0]
+		if len(s.prevKeys) > 0 && &keys[0] == &s.prevKeys[0] {
+			keys = s.keyBufs[1]
+		}
+	} else {
+		if len(s.keyBlock) < s.nkeys {
+			s.keyBlock = make([]Datum, mergeKeyBlockRows*s.nkeys)
+		}
+		keys = s.keyBlock[:s.nkeys:s.nkeys]
+		s.keyBlock = s.keyBlock[s.nkeys:]
 	}
-	keys := s.keyBlock[:s.nkeys:s.nkeys]
-	s.keyBlock = s.keyBlock[s.nkeys:]
 	// E-05: compiled twin of the key evaluators (nodes compiled at
 	// source construction from the same keyExprs). Wrapper logic below
 	// (NULL → nullKey) is untouched; only dispatch changes. The length
@@ -379,9 +427,9 @@ func (s *mergeSortedSource) keyRow(row Row) ([]Datum, bool, error) {
 
 // less is the run comparator: the key tuple lexicographically (compareMergeKeys — the
 // same comparator the group boundary uses, so the order the sides merge on and the
-// equality that closes a group cannot disagree), NULLS LAST in each key.
+// equality that closes a group cannot disagree), the NULLs of each key in their place.
 func (s *mergeSortedSource) less(a, b mergeStreamRow) bool {
-	from, text, desc := 0, s.o.mergeKeyText, s.o.mergeKeyDesc
+	from, text, order := 0, s.o.mergeKeyText, s.o.mergeKeyOrder
 	for i := range a.keys {
 		if !a.nullKey && !b.nullKey {
 			break
@@ -390,7 +438,7 @@ func (s *mergeSortedSource) less(a, b mergeStreamRow) bool {
 		if !an && !bn {
 			continue
 		}
-		cmp, err := compareMergeKeys(a.keys[from:i], b.keys[from:i], s.o.plan.Pos(), text[min(from, len(text)):], desc[min(from, len(desc)):])
+		cmp, err := compareMergeKeys(a.keys[from:i], b.keys[from:i], s.o.plan.Pos(), text[min(from, len(text)):], order[min(from, len(order)):])
 		if err != nil && s.sortErr == nil {
 			s.sortErr = err
 		}
@@ -398,11 +446,11 @@ func (s *mergeSortedSource) less(a, b mergeStreamRow) bool {
 			return cmp < 0
 		}
 		if an != bn {
-			return bn
+			return bn != s.nullsFirst(i)
 		}
 		from = i + 1
 	}
-	cmp, err := compareMergeKeys(a.keys[from:], b.keys[from:], s.o.plan.Pos(), text[min(from, len(text)):], desc[min(from, len(desc)):])
+	cmp, err := compareMergeKeys(a.keys[from:], b.keys[from:], s.o.plan.Pos(), text[min(from, len(text)):], order[min(from, len(order)):])
 	if err != nil {
 		if s.sortErr == nil {
 			s.sortErr = err
@@ -600,6 +648,22 @@ type mergeJoinStream struct {
 	// residual rejects a whole large group makes progress without emitting
 	// anything, and that is exactly the case a cancel has to interrupt.
 	steps int
+
+	joined  Row // the pair that next returns, valid until the next call
+	emitted Row // an outer row that next returned as it is
+}
+
+func (m *mergeJoinStream) pair(a, b Row) Row {
+	m.joined = append(append(m.joined[:0], a...), b...)
+	return m.joined
+}
+
+// dropLeft lets go of the current outer row, which the caller can still return.
+func (m *mergeJoinStream) dropLeft() {
+	if m.emitted != nil { // of a step that returned nothing
+		m.left.release(m.emitted)
+	}
+	m.haveL, m.emitted = false, m.lr.row
 }
 
 func newMergeJoinStream(o *joinOp, leftWidth, rightWidth int,
@@ -619,6 +683,10 @@ func newMergeJoinStream(o *joinOp, leftWidth, rightWidth int,
 
 // next returns the join's next output row, or EOF.
 func (m *mergeJoinStream) next() (Row, error) {
+	if m.emitted != nil {
+		m.left.release(m.emitted)
+		m.emitted = nil
+	}
 	for {
 		// M0058-0005: the array implementation checked cancellation every
 		// 256 left rows; a streaming join checks every 256 state-machine
@@ -661,7 +729,7 @@ func (m *mergeJoinStream) unmatchedLeft() Row {
 	if m.leftOnly {
 		return m.lr.row
 	}
-	return concatRows(m.lr.row, m.nullRight)
+	return m.pair(m.lr.row, m.nullRight)
 }
 
 // loadLeft / loadRight keep the one-tuple-per-side lookahead filled.
@@ -719,7 +787,7 @@ func (m *mergeJoinStream) stepMerge() (Row, bool, error) {
 		m.phase = mjPhaseTail
 		return nil, false, nil
 	}
-	cmp, err := compareMergeKeys(m.lr.keys, m.rr.keys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyDesc)
+	cmp, err := compareMergeKeys(m.lr.keys, m.rr.keys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyOrder)
 	if err != nil {
 		return nil, false, err
 	}
@@ -760,7 +828,7 @@ func (m *mergeJoinStream) bufferGroup() error {
 		if !m.haveR || m.rr.nullKey {
 			break
 		}
-		cmp, err := compareMergeKeys(m.groupKeys, m.rr.keys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyDesc)
+		cmp, err := compareMergeKeys(m.groupKeys, m.rr.keys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyOrder)
 		if err != nil {
 			return err
 		}
@@ -773,6 +841,8 @@ func (m *mergeJoinStream) bufferGroup() error {
 			if err := m.appendGroupRow(m.rr.row, limit); err != nil {
 				return err
 			}
+		} else {
+			m.right.release(m.rr.row)
 		}
 		m.haveR = false
 		if m.o.mergeResidual == nil && (m.o.plan.InnerUnique || m.leftOnly) {
@@ -824,7 +894,9 @@ func (m *mergeJoinStream) appendGroupRow(row Row, limit int64) error {
 		m.groupWriter = w
 		m.groupPath = w.Path()
 	}
-	return m.groupWriter.WriteRow(row)
+	err := m.groupWriter.WriteRow(row)
+	m.right.release(row)
+	return err
 }
 
 // groupRowAt returns the group's i-th inner row. Callers walk i upward, so the
@@ -868,7 +940,7 @@ func (m *mergeJoinStream) stepGroup() (Row, bool, error) {
 		m.groupIdx++
 		var joined Row
 		if !m.leftOnly || m.o.mergeResidual != nil {
-			joined = concatRows(m.lr.row, g)
+			joined = m.pair(m.lr.row, g)
 		}
 		ok, err := m.o.mergeResidualMatch(joined)
 		if err != nil {
@@ -920,12 +992,12 @@ func (m *mergeJoinStream) stepGroup() (Row, bool, error) {
 // advanceOuterInGroup pulls the next outer row and decides whether the group
 // continues with it or is finished.
 func (m *mergeJoinStream) advanceOuterInGroup() error {
-	m.haveL = false
+	m.dropLeft()
 	if err := m.loadLeft(); err != nil {
 		return err
 	}
 	if m.haveL && !m.lr.nullKey {
-		cmp, err := compareMergeKeys(m.lr.keys, m.groupKeys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyDesc)
+		cmp, err := compareMergeKeys(m.lr.keys, m.groupKeys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyOrder)
 		if err != nil {
 			return err
 		}
@@ -958,7 +1030,7 @@ func (m *mergeJoinStream) stepGroupFill() (Row, bool, error) {
 		if m.groupMatched[i] {
 			continue
 		}
-		return concatRows(m.nullLeft, g), true, nil
+		return m.pair(m.nullLeft, g), true, nil
 	}
 	return nil, false, m.endGroup()
 }
@@ -966,6 +1038,9 @@ func (m *mergeJoinStream) stepGroupFill() (Row, bool, error) {
 // endGroup releases the group's overflow file and returns to the merge.
 func (m *mergeJoinStream) endGroup() error {
 	m.releaseGroupFile()
+	for _, r := range m.groupMem {
+		m.right.release(r.row)
+	}
 	m.groupMem = m.groupMem[:0]
 	m.groupCount = 0
 	m.phase = mjPhaseMerge
@@ -989,7 +1064,7 @@ func (m *mergeJoinStream) releaseGroupFile() {
 
 // skipLeft and skipRight pass a row that has no match.
 func (m *mergeJoinStream) skipLeft() (Row, bool, error) {
-	m.haveL = false
+	m.dropLeft()
 	if m.fillLeft {
 		return m.unmatchedLeft(), true, nil
 	}
@@ -998,10 +1073,12 @@ func (m *mergeJoinStream) skipLeft() (Row, bool, error) {
 
 func (m *mergeJoinStream) skipRight() (Row, bool, error) {
 	m.haveR = false
+	var out Row
 	if m.fillRight {
-		return concatRows(m.nullLeft, m.rr.row), true, nil
+		out = m.pair(m.nullLeft, m.rr.row)
 	}
-	return nil, false, nil
+	m.right.release(m.rr.row)
+	return out, m.fillRight, nil
 }
 
 // stepTail emits the rest of the side that has rows, if they belong to the result

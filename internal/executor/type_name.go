@@ -8,7 +8,6 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
-	"github.com/goopg/goopg/internal/parser/analyzer"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/pl/plpgsql"
 )
@@ -199,14 +198,18 @@ func castTypesIn(ctx *Context, v reflect.Value) (err error) {
 	cat := ctxPlanCatalogBase(ctx)
 	rewriteExprValue(v, func(x parser.Expr) (parser.Expr, bool) {
 		c, ok := x.(*parser.CastExpr)
-		if !ok || err != nil || isRowTypeOf(ctx.creating, c.Type) || analyzer.TypeNameExists == nil || analyzer.TypeNameExists(cat, c.Type.Schema, c.Type.Name) {
+		if !ok || err != nil || isRowTypeOf(ctx.creating, c.Type) {
+			return nil, false
+		}
+		e := parsefunc.TypeNameError(cat, c.Type)
+		if e == nil {
 			return nil, false
 		}
 		pos := c.TypeNamePos()
 		if pos == 0 {
 			pos = c.Pos()
 		}
-		err = &ExecError{Code: "42704", Message: fmt.Sprintf("type \"%s\" does not exist", typeNameText(parser.ColumnType{Schema: c.Type.Schema, Name: c.Type.Name})), Pos: pos}
+		err = &ExecError{Code: e.Code, Message: e.Message, Pos: pos}
 		return nil, false
 	}, 0)
 	return err

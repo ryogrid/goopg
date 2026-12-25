@@ -83,6 +83,24 @@ func compileDomainChecker(ctx *Context, im *catalog.InMemory, name string) (*dom
 	return c, nil
 }
 
+// bindDomainCheck is bindCheck for a domain. It refuses what cannot be evaluated, as
+// domainAddCheckConstraint does.
+func bindDomainCheck(ctx *Context, sql string, base catalog.Type) (string, error) {
+	value := domainValueColumn(ctx, base)
+	text, err := bindCheck(ctx, sql, "", value)
+	if err != nil || text == "" {
+		return text, err
+	}
+	e, err := compileDomainCheck(ctx, value[0].Type, text)
+	if err != nil {
+		return "", withoutPosition(err)
+	}
+	if t, ok := optimizer.ExprResultType(e); ok && (t.IsArray || t.Name != "" && t.Name != "bool" && t.Name != "boolean" && t.Name != optimizer.UnknownTypeName) {
+		return "", &ExecError{Code: "42804", Message: "argument of CHECK must be type boolean, not type " + formatTypeWithTypmod(ctx, functionCatalog(ctx).TypeOID(t), -1)}
+	}
+	return text, nil
+}
+
 // compileDomainCheck resolves the text of a CHECK over one column, value.
 func compileDomainCheck(ctx *Context, base catalog.Type, text string) (optimizer.Expr, error) {
 	stmts, err := parser.Parse("SELECT " + text)
@@ -262,7 +280,7 @@ func domainColumns(ctx *Context, cols []catalog.Column) ([]domainColumn, error) 
 // columnDeclaredType is the type a column was declared with: Column.Type has
 // the type below a domain.
 func columnDeclaredType(ctx *Context, c catalog.Column) catalog.Type {
-	if c.DeclaredTypeName == "" {
+	if c.DeclaredTypeName == "" || ctx == nil {
 		return c.Type
 	}
 	t := catalog.Type{Name: strings.TrimSuffix(c.DeclaredTypeName, "[]"), IsArray: c.Type.IsArray}
@@ -302,14 +320,15 @@ func (o *ddlOp) validateDomainCheck(cat *catalog.InMemory, name, check string, d
 	if !ok {
 		return nil
 	}
-	var e optimizer.Expr
+	// Its constants are evaluated even if there are no rows.
+	e, err := compileDomainCheck(o.ctx, base, check)
+	if err == nil {
+		e, err = optimizer.FoldConstantsIn(ctxPlanCatalog(o.ctx), e)
+	}
+	if err != nil {
+		return withoutPosition(err)
+	}
 	return o.scanDomainColumns(cat, name, dbOid, func(v Datum) (bool, error) {
-		if e == nil {
-			var err error
-			if e, err = compileDomainCheck(o.ctx, base, check); err != nil {
-				return false, err
-			}
-		}
 		res, err := evalExpr(e, Row{v}, o.ctx)
 		return err == nil && (res.IsNull() || res.Kind == KindBool && res.BoolValue()), err
 	}, "23514", "column %q of table %q contains values that violate the new constraint")

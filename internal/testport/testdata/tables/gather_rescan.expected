@@ -1,0 +1,51 @@
+create table ga (id int, k int);
+CREATE TABLE
+insert into ga select g, g % 20 from generate_series(1, 400) g; analyze ga;
+INSERT 0 400
+ANALYZE
+set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
+SET
+SET
+SET
+set enable_material = off; set enable_memoize = off;
+SET
+SET
+select count(*), sum(n) from (select o.id, s.n from ga o, lateral (select count(*) n from (select k, id from ga offset 0) x where x.k = o.k) s where o.id < 30) z;
+ count | sum 
+-------+-----
+    29 | 580
+(1 row)
+
+select count(*), sum(n) from (select o.id, s.n from ga o, lateral (select count(*) n from (select k, id from ga order by k, id offset 0) x where x.k = o.k) s where o.id < 30) z;
+ count | sum 
+-------+-----
+    29 | 580
+(1 row)
+
+select count(*), sum(n) from (select o.id, s.n from ga o, lateral (select count(*) n from (select distinct k, id from ga offset 0) x where x.k = o.k) s where o.id < 30) z;
+ count | sum 
+-------+-----
+    29 | 580
+(1 row)
+
+select o.id, s.id from ga o, lateral (select k, id from (select k, id from ga order by k, id offset 0) x where x.k = o.k limit 2) s where o.id < 4 order by 1, 2;
+ id | id 
+----+----
+  1 |  1
+  1 | 21
+  2 |  2
+  2 | 22
+  3 |  3
+  3 | 23
+(6 rows)
+
+set enable_hashagg = off;
+SET
+select count(*), sum(n) from (select o.id, s.n from ga o, lateral (select count(*) n from (select distinct k, id from ga offset 0) x where x.k = o.k) s where o.id < 30) z;
+ count | sum 
+-------+-----
+    29 | 580
+(1 row)
+
+drop table ga;
+DROP TABLE

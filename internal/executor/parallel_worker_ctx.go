@@ -292,7 +292,7 @@ func NewPortalContext(stmt *Context) *Context {
 	p.tempFiles = newTempFileRegistry()
 	p.SubPlanHandles = nil
 	p.begunScans = nil
-	p.recursiveCTEs = nil
+	p.startedCTEs = nil
 	p.Notices = nil
 	p.NoticesWithDetail = nil
 	p.Warnings = nil

@@ -194,7 +194,7 @@ var exprSwitchInventory = map[string]walkerRole{
 	// The switch of a cloneExprRefs or rewrite callback: which column references
 	// become outer references of the lateral body.
 	"createplannl.go:createNestLoopLateralPlan":  nonRecursiveClassifier,
-	"jointreepullup.go:pullUpDerivedExistsBody": nonRecursiveClassifier,
+	"jointreepullup.go:pullUpDerivedLinks": nonRecursiveClassifier,
 	"jointreepullup.go:shiftScopeColumns":        nonRecursiveClassifier,
 	// M0145-0014. The traversal is `walkExprTree`, not hand-written; the two
 	// arms are a CLASSIFICATION of which sublink kinds
@@ -357,7 +357,6 @@ var exprSwitchInventory = map[string]walkerRole{
 
 	"planner.go:exprSideUnder":                   nonRecursiveClassifier,
 	"planner.go:exprType":                        walkerPending, // 22 of 32 arms
-	"planner.go:findFirstNestedSRFWith":          walkerPending, // 6 of 32 arms
 	"planner.go:isConstantExpr":                  walkerPending, // 25 of 32 arms
 	"planner.go:isConstantPlanExpr":              walkerPending, // 12 of 32 arms
 	// Added by M0134-0001 S4 (class 8): top-level "plain literal/param?"
@@ -375,7 +374,6 @@ var exprSwitchInventory = map[string]walkerRole{
 	// wrapper that applies the enable_indexscan/indexonlyscan toggles.
 	"planner.go:planIndexScanFromWhereShape":     nonRecursiveClassifier,
 	"planner.go:remapColumnRefsToSchema":         walkerPending, // 13 of 32 arms
-	"planner.go:replaceExprNode":                 walkerPending, // 6 of 32 arms
 	"planner.go:shiftColumnRefsBy":               walkerPending, // 13 of 32 arms
 	"planner.go:withinGroupDirectArgColumnName":  walkerPending, // 2 of 32 arms
 	// Added by take2 P1-14b (patternsel slice): a 2-arm shape recogniser

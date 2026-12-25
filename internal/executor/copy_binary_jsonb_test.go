@@ -227,7 +227,7 @@ func TestCopyBinaryJsonbRowFraming(t *testing.T) {
 	const s = `{"a": [1, 2], "b": null}`
 	in := Row{NewStringDatum(s), NullDatum}
 
-	buf, err := AppendCopyBinaryRow(nil, in, cols)
+	buf, err := AppendCopyBinaryRow(nil, nil, in, cols)
 	if err != nil {
 		t.Fatalf("AppendCopyBinaryRow: %v", err)
 	}
@@ -236,7 +236,7 @@ func TestCopyBinaryJsonbRowFraming(t *testing.T) {
 	}
 	buf = AppendCopyBinaryTrailer(buf)
 
-	rows, trailer, _, err := ParseCopyBinaryRows(buf, cols)
+	rows, trailer, _, err := ParseCopyBinaryRows(nil, buf, cols)
 	if err != nil {
 		t.Fatalf("ParseCopyBinaryRows: %v", err)
 	}

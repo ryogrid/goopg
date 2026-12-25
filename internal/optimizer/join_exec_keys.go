@@ -42,9 +42,9 @@ type JoinExecKeys struct {
 	// per-column datumKey strings.
 	Int64Keys bool
 
-	// Desc marks the merge keys compared descending, aligned with Keys
-	// (ExecMergeKeyPlan only; nil is all ascending).
-	Desc []bool
+	// Order is the order of the merge keys, aligned with Keys; nil is all
+	// ascending, nulls last. ExecMergeKeyPlan only.
+	Order []MergeKeyOrder
 }
 
 // ExecHashKeyPlan derives the executor's key/residual split for this join.
@@ -128,10 +128,9 @@ func (n *Join) ExecHashKeyPlan() JoinExecKeys {
 // scalar type, with the machine-integer family treated as one — is exactly the
 // set for which `compareDatum` returns 0 iff the operator is true: numeric goes
 // through `numericCmp`, the int lane through `Int`, bytea through
-// `bytes.Compare`, timestamps through the `KindTime` arm. The types that would
-// break it (float's `-0.0`, bpchar's trailing spaces, arrays, composites) are
-// already excluded there for the identical reason, so a second whitelist would
-// be a second thing to keep in sync rather than a sharper rule.
+// `bytes.Compare`, timestamps through the `KindTime` arm. The types whose equal
+// values can have different hash keys (float's `-0.0`) compare as equal, so
+// that sameKeyIsEqual admits them here.
 //
 // `Int64Keys` is left false: it selects the hash path's fixed-width packing,
 // which has no analogue in a comparator-driven merge.
@@ -158,27 +157,21 @@ func (n *Join) ExecMergeKeyPlan() JoinExecKeys {
 	keys := make([]JoinKeyPair, 0, len(pairs))
 	safe := make([]JoinKeyPair, 0, len(pairs))
 	for i, p := range pairs {
-		mergeSafe := p.Enum || n.pairIsHashSafe(p)
-		if i == 0 || mergeSafe {
-			// Keys[0] leads unconditionally: it is the pair goopg has
-			// sorted on since M0003, and an exotic-typed lead key keeps
-			// its per-pair residual re-check exactly as today.
-			keys = append(keys, p)
-			// M0148-0001c3a3 slice 4: the key's merge direction.
-			if i < len(n.MergeKeyDesc) && n.MergeKeyDesc[i] {
-				if out.Desc == nil {
-					out.Desc = make([]bool, len(keys)-1, len(pairs))
-				}
-				out.Desc = append(out.Desc, true)
-			} else if out.Desc != nil {
-				out.Desc = append(out.Desc, false)
-			}
+		mergeSafe := p.Enum || n.pairIsHashSafe(p) || n.sameKeyIsEqual(p)
+		if i > 0 && !mergeSafe {
+			// The inputs have the order of all pairs: without this one, they have
+			// no order by those after it.
+			break
 		}
-		if mergeSafe || i == 0 && n.sameKeyIsEqual(p) {
+		// Keys[0] leads unconditionally: an exotic-typed lead key keeps its
+		// per-pair residual re-check.
+		keys = append(keys, p)
+		if mergeSafe {
 			safe = append(safe, p)
 		}
 	}
 	out.Keys = keys
+	out.Order = n.MergeKeyOrders[:min(len(keys), len(n.MergeKeyOrders))]
 	out.Residual = n.residualExcluding(safe)
 	return out
 }

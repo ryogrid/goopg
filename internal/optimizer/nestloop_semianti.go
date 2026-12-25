@@ -66,6 +66,19 @@ func (s *searchCtx) semiAntiJoinFactorsFor(outer, inner *RelOptInfo, jt parser.J
 	return semiAntiJoinFactors{apply: true, outerMatchFrac: jselec, matchCount: avgmatch}
 }
 
+// commutedSemiFactors is compute_semi_anti_join_factors for a pair whose inner
+// rel is unique and is the left side of the semi or anti join jt: the
+// selectivity is that of the special join, so it is of the inner's rows.
+func (s *searchCtx) commutedSemiFactors(outer, inner *RelOptInfo, jt parser.JoinType, clauses []*restrictInfo) semiAntiJoinFactors {
+	f := s.semiAntiJoinFactorsFor(inner, outer, jt, clauses)
+	f.matchCount = 1
+	if f.outerMatchFrac > 0 {
+		sel, _ := s.innerUniqueMatchFactors(inner, clauses)
+		f.matchCount = math.Max(1, sel*inner.Rows/f.outerMatchFrac)
+	}
+	return f
+}
+
 // nestloopCostSemiAnti is `initial_cost_nestloop` + `final_cost_nestloop`
 // (costsize.c) for a SEMI or ANTI join: the executor stops scanning the inner
 // at the first match, so the inner is not charged in full for every outer row.

@@ -500,12 +500,15 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 	// a pair whose inner rel is proven unique (extra->inner_unique; INNER and,
 	// since M0146-0183, the outer joins — innerUniqueJoinType),
 	// with the inner-join factors (outer_match_frac = the clause selectivity,
-	// match_count = the inner's rows). A unique-ified pair is left alone: PG
-	// computes its factors with the SEMI SpecialJoinInfo.
-	if !semi.apply && innerUniqueJoinType(jt) && uniq == uniqueSideNone &&
-		s.innerRelProvenUnique(outer, inner, joinQuals, true) {
-		frac, matchCount := s.innerUniqueMatchFactors(inner, joinQuals)
-		semi = semiAntiJoinFactors{apply: true, outerMatchFrac: frac, matchCount: matchCount}
+	// match_count = the inner's rows). When the outer side is the unique-ified
+	// RHS, PG passes the semi join's own SpecialJoinInfo, whose LHS is the inner.
+	if !semi.apply && innerUniqueJoinType(jt) && uniq != uniqueSideInner && mu.innerUnique {
+		if uniq == uniqueSideOuter && sjinfo != nil {
+			semi = s.commutedSemiFactors(outer, inner, sjinfo.Jointype, joinQuals)
+		} else {
+			frac, matchCount := s.innerUniqueMatchFactors(inner, joinQuals)
+			semi = semiAntiJoinFactors{apply: true, outerMatchFrac: frac, matchCount: matchCount}
+		}
 	}
 
 	// 03 §9 rule 2 — PATH_PARAM_BY_REL (joinpath.c:43-47). The two directions
@@ -637,7 +640,7 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 		keys, residual := splitJoinClauses(outer.Relids, inner.Relids, clauses, true)
 		if len(keys) > 0 {
 			final := s.hashJoinFinalCostInputFor(joinrel, outer, inner, jt, keys, clauses)
-			if uniqInnerUnique && semi.apply {
+			if (uniqInnerUnique || uniq == uniqueSideOuter && mu.innerUnique) && semi.apply {
 				final.innerUnique = true
 				final.outerMatchFrac, final.matchCount = semi.outerMatchFrac, semi.matchCount
 			}
@@ -728,14 +731,8 @@ func addRightSemiAntiHashPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, c
 	joinQuals := joinQualsOnly(clauses)
 	cp.innerUnique = s.innerRelProvenUnique(outer, inner, joinQuals, true)
 	if cp.innerUnique {
-		// compute_semi_anti_join_factors with the special join's selectivity,
-		// whose left side is the inner relation here.
-		f := s.semiAntiJoinFactorsFor(inner, outer, sjinfo.Jointype, joinQuals)
-		final.innerUnique, final.outerMatchFrac, final.matchCount = true, f.outerMatchFrac, 1
-		if f.outerMatchFrac > 0 {
-			sel, _ := s.innerUniqueMatchFactors(inner, joinQuals)
-			final.matchCount = max(1, sel*inner.Rows/f.outerMatchFrac)
-		}
+		f := s.commutedSemiFactors(outer, inner, sjinfo.Jointype, joinQuals)
+		final.innerUnique, final.outerMatchFrac, final.matchCount = true, f.outerMatchFrac, f.matchCount
 	}
 	bucket := s.hashKeyBucketsOf(keys, inner.Relids)
 	addHashJoinPath(joinrel, outer, inner, cp, rjt, keys, residual, bucket, final, uniqueSideNone, sjinfo)

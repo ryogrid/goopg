@@ -60,10 +60,10 @@ func figureColnameInternal(e Expr) (string, int) {
 		return name, strength
 	case *CollateExpr:
 		return figureColnameInternal(x.Operand)
-	case *GroupingCall:
-		return "grouping", 2
 	case *ExtractExpr:
 		return "extract", 2
+	case *GroupingCall:
+		return "grouping", 2
 	case *ExistsExpr:
 		return "exists", 2
 	case *ArraySubqueryExpr, *ArrayConstructorExpr:

@@ -88,7 +88,8 @@ func TestExistsToAnyConvertsOrEXISTS(t *testing.T) {
 // two-valued; `IN` is three-valued, and the two differ exactly when the
 // operand does not match a value set that contains a NULL (FALSE vs NULL).
 // Under a qual that difference is invisible — but `NOT FALSE` is TRUE while
-// `NOT NULL` is NULL, so a negated EXISTS must keep its SubPlan.
+// `NOT NULL` is NULL, so a negated EXISTS must keep its SubPlan, or become the
+// hashed one, which takes unknown for false.
 func TestExistsToAnyDeclinesNotExists(t *testing.T) {
 	cat := threeTablesCatalog(t)
 	sql := "SELECT x FROM t1 WHERE x = -1 OR NOT EXISTS (SELECT 1 FROM t2 WHERE t2.z = t1.x)"
@@ -96,7 +97,7 @@ func TestExistsToAnyDeclinesNotExists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if findExistsExprIn(node) == nil {
+	if in := findInExprIn(node); findExistsExprIn(node) == nil && (in == nil || !in.UnknownEqFalse) {
 		t.Fatalf("NOT EXISTS was converted — `NOT NULL` is NULL, not TRUE:\n%s", planString(node))
 	}
 }
@@ -121,7 +122,8 @@ func TestExistsToAnyDeclinesTopLevelConjunct(t *testing.T) {
 
 // TestExistsToAnyDeclinesCompositeCorrelation: goopg's IN test expression is
 // single-column (executor/subplan_hash.go), so a two-equality correlation has
-// no operand to become. Upstream expresses the same shape as a ROW testexpr.
+// no operand to become. Upstream expresses the same shape as a ROW testexpr, as the
+// hashed SubPlan does here.
 func TestExistsToAnyDeclinesCompositeCorrelation(t *testing.T) {
 	cat := threeTablesCatalog(t)
 	sql := "SELECT a FROM t3 WHERE a = -1 OR EXISTS (SELECT 1 FROM t2 WHERE t2.z = t3.a AND t2.y = t3.b)"
@@ -130,7 +132,13 @@ func TestExistsToAnyDeclinesCompositeCorrelation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if findExistsExprIn(node) == nil {
-		t.Fatalf("a composite correlation was converted to a single-column IN:\n%s", planString(node))
+		in := findInExprIn(node)
+		if in == nil {
+			t.Fatalf("no sublink is left:\n%s", planString(node))
+		}
+		if row, ok := in.Operand.(*RowExpr); !ok || len(row.Elems) != 2 {
+			t.Fatalf("a composite correlation was converted to a single-column IN:\n%s", planString(node))
+		}
 	}
 }
 
@@ -183,158 +191,23 @@ func TestExistsToAnyKillSwitch(t *testing.T) {
 	}
 }
 
-// M0125-0042. A hand-written OR-ed `col IN (subquery)` cannot unnest, so its
-// operand ColumnRef keeps whatever Index the binder assigned against a
-// partial join layout — nothing else re-resolves it by Name the way an
-// unnested single IN's semi-join keys are (rebind/predRebind). Reaching this
-// naturally needs a specific binding history through a MultiHashJoin OID
-// re-sort; the design doc's synthetic 6-table case reaches the same plan
-// SHAPE without that history and still answers correctly, so this pins the
-// resolution mechanism (fixInExprOperandIndex) directly rather than a query
-// result that could pass for the wrong reason.
-func stubSubqueryPlan(t *testing.T) Node {
-	t.Helper()
-	tbl := &catalog.Table{Name: "t2", Columns: []catalog.Column{
-		{Name: "z", Type: catalog.Type{Name: "int4"}, Ordinal: 0},
-	}}
-	return &SeqScan{Table: tbl, schema: Schema{{Name: "z", Type: catalog.Type{Name: "int4"}}}}
-}
-
-func TestFixInExprOperandIndexReResolvesStaleIndex(t *testing.T) {
-	// hostRow mirrors the filed defect: index 0 is a same-typed DIFFERENT
-	// column left behind by an earlier partial-layout binding (goopg's
-	// ca_zip), index 1 is c_customer_sk's real, final position.
-	hostRow := Schema{
-		{Name: "other_col", Type: catalog.Type{Name: "text"}},
-		{Name: "c_customer_sk", Type: catalog.Type{Name: "int4"}},
-	}
-	in := &InExpr{
-		Operand: &ColumnRef{Name: "c_customer_sk", Index: 0, Type: catalog.Type{Name: "int4"}},
-		Plan:    stubSubqueryPlan(t),
-	}
-	fixInExprOperandIndex(in, hostRow)
-	op := in.Operand.(*ColumnRef)
-	if op.Index != 1 {
-		t.Fatalf("Operand.Index = %d, want 1 (c_customer_sk's position in hostRow); "+
-			"a stale index left at 0 reads other_col instead", op.Index)
-	}
-}
-
-// An ambiguous name must decline, not guess: M0125-0039 recorded that a
-// confidently wrong index is worse than a stale one left alone.
-func TestFixInExprOperandIndexDeclinesAmbiguousName(t *testing.T) {
-	hostRow := Schema{
-		{Name: "c_customer_sk", Type: catalog.Type{Name: "int4"}, SourceTableIdx: 1},
-		{Name: "c_customer_sk", Type: catalog.Type{Name: "int4"}, SourceTableIdx: 2},
-	}
-	in := &InExpr{
-		Operand: &ColumnRef{Name: "c_customer_sk", Index: 5, Type: catalog.Type{Name: "int4"}},
-		Plan:    stubSubqueryPlan(t),
-	}
-	fixInExprOperandIndex(in, hostRow)
-	op := in.Operand.(*ColumnRef)
-	if op.Index != 5 {
-		t.Fatalf("Operand.Index = %d, want unchanged 5 — an ambiguous Name-only match must decline", op.Index)
-	}
-}
-
-// SourceTableIdx must disambiguate a self-join before falling back to Name
-// alone, matching resolveHostOperandIdx / resolveSide.
-func TestFixInExprOperandIndexDisambiguatesSelfJoinBySourceTableIdx(t *testing.T) {
-	hostRow := Schema{
-		{Name: "c_customer_sk", Type: catalog.Type{Name: "int4"}, SourceTableIdx: 1},
-		{Name: "c_customer_sk", Type: catalog.Type{Name: "int4"}, SourceTableIdx: 2},
-	}
-	in := &InExpr{
-		Operand: &ColumnRef{Name: "c_customer_sk", Index: 5, Type: catalog.Type{Name: "int4"}, SourceTableIdx: 2},
-		Plan:    stubSubqueryPlan(t),
-	}
-	fixInExprOperandIndex(in, hostRow)
-	op := in.Operand.(*ColumnRef)
-	if op.Index != 1 {
-		t.Fatalf("Operand.Index = %d, want 1 (SourceTableIdx=2's position)", op.Index)
-	}
-}
-
-// TestRewriteExistsToAnyNodeFixesOrEdInOperandUnderFilter wires the fix into
-// the actual walk: a Filter's hostRow is n.Child.Output(), and an OR-ed
-// InExpr (which cannot unnest and so is never visited by rewriteExistsToAny's
-// own conversion) must still have its operand re-resolved by the fallback
-// branch of rewriteExistsToAnyQual.
-func TestRewriteExistsToAnyNodeFixesOrEdInOperandUnderFilter(t *testing.T) {
-	tbl := &catalog.Table{Name: "t1", Columns: []catalog.Column{
-		{Name: "other_col", Type: catalog.Type{Name: "text"}, Ordinal: 0},
-		{Name: "x", Type: catalog.Type{Name: "int4"}, Ordinal: 1},
-	}}
-	child := &SeqScan{Table: tbl, schema: Schema{
-		{Name: "other_col", Type: catalog.Type{Name: "text"}},
-		{Name: "x", Type: catalog.Type{Name: "int4"}},
-	}}
-	filt := &Filter{
-		Child: child,
-		Predicate: &BinaryOp{
-			Op: parser.OpOr,
-			Left: &InExpr{
-				Operand: &ColumnRef{Name: "x", Index: 0, Type: catalog.Type{Name: "int4"}},
-				Plan:    stubSubqueryPlan(t),
-			},
-			Right: &InExpr{
-				Operand: &ColumnRef{Name: "x", Index: 0, Type: catalog.Type{Name: "int4"}},
-				Plan:    stubSubqueryPlan(t),
-			},
-		},
-	}
-	rewriteExistsToAnyNode(filt)
-	bin := filt.Predicate.(*BinaryOp)
-	for _, side := range []Expr{bin.Left, bin.Right} {
-		in, ok := side.(*InExpr)
-		if !ok {
-			t.Fatalf("side = %T, want *InExpr", side)
-		}
-		op := in.Operand.(*ColumnRef)
-		if op.Index != 1 {
-			t.Errorf("Operand.Index = %d, want 1 (x's position in child.Output())", op.Index)
-		}
-	}
-}
-
-// TestRewriteExistsToAnyNodeDescendsPassThroughWrappers is M0146-0131: the
-// walker is fail-open per node kind, so a wrapper it does not know hides every
-// qual below it. TPC-DS Q35's customer probe sat under `Incremental Sort ->
-// Nested Loop -> Materialize` once the LIMIT fraction elected that order, and
-// its OR of EXISTS kept the per-row SubPlan (684 ms -> >600 s). The operand
-// re-resolution runs at every Filter the walk reaches, so a fixed index proves
-// the walk got there.
+// The conversion runs at every Filter that the walk reaches, below any wrapper: TPC-DS
+// Q35's customer probe sat under `Incremental Sort -> Nested Loop -> Materialize`, and
+// its OR of EXISTS kept the per-row SubPlan (684 ms -> >600 s).
 func TestRewriteExistsToAnyNodeDescendsPassThroughWrappers(t *testing.T) {
-	tbl := &catalog.Table{Name: "t1", Columns: []catalog.Column{
-		{Name: "other_col", Type: catalog.Type{Name: "text"}, Ordinal: 0},
-		{Name: "x", Type: catalog.Type{Name: "int4"}, Ordinal: 1},
-	}}
-	mkFilter := func() *Filter {
-		child := &SeqScan{Table: tbl, schema: Schema{
-			{Name: "other_col", Type: catalog.Type{Name: "text"}},
-			{Name: "x", Type: catalog.Type{Name: "int4"}},
-		}}
-		return &Filter{Child: child, Predicate: &BinaryOp{
-			Op: parser.OpOr,
-			Left: &InExpr{Operand: &ColumnRef{Name: "x", Index: 0, Type: catalog.Type{Name: "int4"}},
-				Plan: stubSubqueryPlan(t)},
-			Right: &InExpr{Operand: &ColumnRef{Name: "x", Index: 0, Type: catalog.Type{Name: "int4"}},
-				Plan: stubSubqueryPlan(t)},
-		}}
-	}
+	int4 := catalog.Type{Name: "int4"}
 	for name, wrap := range map[string]func(Node) Node{
 		"incremental sort": func(c Node) Node { return &IncrementalSort{Child: c} },
 		"memoize":          func(c Node) Node { return &Memoize{Child: c} },
 		"result":           func(c Node) Node { return &Result{Child: c} },
 	} {
-		filt := mkFilter()
+		body := &Filter{Child: &SeqScan{schema: Schema{{Name: "z", Type: int4}}}, Predicate: &BinaryOp{Op: parser.OpEq,
+			Left: &ColumnRef{Name: "z", Type: int4}, Right: &OuterColumnRef{Name: "x", Index: 1, Level: 1, Type: int4}}}
+		filt := &Filter{Child: &SeqScan{schema: Schema{{Name: "w", Type: int4}, {Name: "x", Type: int4}}},
+			Predicate: &BinaryOp{Op: parser.OpOr, Left: &BooleanConst{}, Right: &ExistsExpr{Plan: body}}}
 		rewriteExistsToAnyNode(wrap(filt))
-		bin := filt.Predicate.(*BinaryOp)
-		for _, side := range []Expr{bin.Left, bin.Right} {
-			if op := side.(*InExpr).Operand.(*ColumnRef); op.Index != 1 {
-				t.Errorf("%s: Operand.Index = %d, want 1 — the walk did not reach the Filter", name, op.Index)
-			}
+		if in, ok := filt.Predicate.(*BinaryOp).Right.(*InExpr); !ok || in.Operand.(*ColumnRef).Index != 1 {
+			t.Errorf("%s: the walk did not reach the Filter: %T", name, filt.Predicate.(*BinaryOp).Right)
 		}
 	}
 }

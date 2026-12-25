@@ -794,7 +794,7 @@ func typmodsFor(name string, given []int64, _ int) []int64 {
 	return given
 }
 
-// rejectOneByteCharTypmod raises PG's typenameTypeMod error for a type
+// rejectTypeName raises PG's typenameTypeMod error for a type
 // modifier on the one-byte "char" type: the quoted name `"char"` or any
 // pg_catalog-qualified `char`, which name pg_type "char" (typmodin 0), not the
 // CHAR keyword's bpchar. goopg folds both into Name "char" and tells them
@@ -802,21 +802,70 @@ func typmodsFor(name string, given []int64, _ int) []int64 {
 // column or cast into bpchar(n). PG reports TypeNameToString's spelling at the
 // type name (parse_type.c typenameTypeMod, ERRCODE_SYNTAX_ERROR).
 // M0149-0001h1a37.
-func rejectOneByteCharTypmod(l yyLexer, quoted bool, schema, name string, args []int64, pos int) {
-	if len(args) == 0 || (!quoted && schema == "") {
-		return
-	}
+//
+// Neither is a spelling that only gram.y's keywords have the name of a type.
+func rejectTypeName(l yyLexer, schema, name string, args []int64, pos int) {
 	if schema != "" && schema != "pg_catalog" {
-		return
-	}
-	if elem, _ := trimArrayTail(name); elem != "char" {
 		return
 	}
 	shown := name
 	if schema != "" {
 		shown = schema + "." + name
 	}
+	elem, _ := trimArrayTail(name)
+	switch elem {
+	case "int", "integer", "smallint", "bigint", "real", "decimal", "dec", "boolean", "character", "nchar":
+		raiseErr(l, &SyntaxError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type \"%s\" does not exist", shown), Raw: true})
+		return
+	}
+	if len(args) == 0 || elem != "char" {
+		checkNumericTypmod(l, elem, args, pos)
+		return
+	}
 	raiseErr(l, &SyntaxError{Pos: pos, Message: fmt.Sprintf("type modifier is not allowed for type %q", shown), Raw: true})
+}
+
+func checkNumericTypmod(l yyLexer, name string, args []int64, pos int) {
+	if err := numericTypmodError(name, args, pos); err != nil {
+		raiseErr(l, err)
+	}
+}
+
+// numericTypmodError is numerictypmodin.
+func numericTypmodError(name string, args []int64, pos int) *SyntaxError {
+	if elem, _ := trimArrayTail(name); elem != "numeric" && elem != "decimal" || len(args) == 0 {
+		return nil
+	}
+	var msg string
+	switch {
+	case len(args) > 2:
+		msg = "invalid NUMERIC type modifier"
+	case args[0] < 1 || args[0] > 1000:
+		msg = fmt.Sprintf("NUMERIC precision %d must be between 1 and 1000", args[0])
+	case len(args) == 2 && (args[1] < -1000 || args[1] > 1000):
+		msg = fmt.Sprintf("NUMERIC scale %d must be between -1000 and 1000", args[1])
+	default:
+		return nil
+	}
+	return &SyntaxError{Code: "22023", Pos: pos, Message: msg, Raw: true}
+}
+
+// rejectSetofArgument is interpret_function_parameter_list's error; the
+// statement's first words say what is created.
+func rejectSetofArgument(l yyLexer, pos int) {
+	ls, ok := l.(*lexerState)
+	if !ok {
+		return
+	}
+	kind := "functions"
+	for _, t := range ls.toks {
+		if w := strings.ToLower(t.Value); w == "procedure" || w == "aggregate" {
+			kind = w + "s"
+		} else if w != "create" && w != "or" && w != "replace" {
+			break
+		}
+	}
+	raiseErr(l, &SyntaxError{Code: "42P13", Pos: pos, Message: kind + " cannot accept set arguments", Raw: true})
 }
 
 // tzJoin appends the tz suffix for cast targets: "time"+"tz" -> "timetz",
@@ -892,9 +941,12 @@ func typedLitExpr(l yyLexer, raw string, typePos, strPos int) Expr {
 	}
 	if schema == "" && !isQuotedIdentAt(l, typePos) {
 		name, args = floatNormalized(l, name, args)
-	}
-	if name == "character" {
-		name = "bpchar"
+		if name == "character" || name == "nchar" || name == "char" && args != nil {
+			name = "bpchar"
+		}
+		checkNumericTypmod(l, name, args, typePos)
+	} else if args != nil {
+		rejectTypeName(l, schema, name, args, typePos)
 	}
 	if schema != "" && schema != "pg_catalog" && args == nil {
 		// A user schema's type: typenameType checks it exists (M0149-0001h1a85).
@@ -2741,7 +2793,11 @@ func colTypeOf(l yyLexer, tw *typeWithArgs, pos int) ColumnType {
 		// qualifier means a user type that merely happens to be called float.
 		name, args = floatNormalized(l, name, args)
 	}
-	rejectOneByteCharTypmod(l, tw.quoted, tw.ct.schema, name, args, pos)
+	if tw.quoted || tw.ct.schema != "" {
+		rejectTypeName(l, tw.ct.schema, name, args, pos)
+	} else {
+		checkNumericTypmod(l, name, args, pos)
+	}
 	elem, isArray := trimArrayTail(name)
 	if !tw.quoted && tw.ct.schema == "" && len(args) == 0 && hasLengthOne(elem) {
 		// gram.y CharacterWithoutLength -> bpchar with typmod 1. ddl.go:5195
@@ -3121,6 +3177,7 @@ func mergeNotMatchedBy(word string) *MergeWhenClause {
 type kvPair struct {
 	key  string
 	val  string
+	pos  int
 }
 
 func appendRangeOpt(list any, one *kvPair) []any {
@@ -3128,13 +3185,18 @@ func appendRangeOpt(list any, one *kvPair) []any {
 	return append(l, any(one))
 }
 
-func applyRangeOpts(st *CreateTypeStmt, v any) {
+func applyRangeOpts(l yyLexer, st *CreateTypeStmt, v any) {
 	opts, _ := v.([]any)
+	seen := map[string]bool{}
 	for _, raw := range opts {
 		o, ok := raw.(*kvPair)
 		if !ok {
 			continue
 		}
+		if seen[o.key] {
+			raiseErr(l, &SyntaxError{Code: "42601", Pos: o.pos, Message: "conflicting or redundant options", Raw: true})
+		}
+		seen[o.key] = true
 		switch o.key {
 		case "subtype":
 			st.RangeSubtype = o.val
@@ -4195,7 +4257,11 @@ func castTo(l yyLexer, operand Expr, ct castType, extra []int64, pos, castPos in
 	if ct.schema == "" && !quoted {
 		name, args = floatNormalized(l, name, args)
 	}
-	rejectOneByteCharTypmod(l, quoted, ct.schema, name, args, pos)
+	if quoted || ct.schema != "" {
+		rejectTypeName(l, ct.schema, name, args, pos)
+	} else {
+		checkNumericTypmod(l, name, args, pos)
+	}
 	if !quoted && ct.schema == "" {
 		// Only the CHAR keyword is bpchar (gram.y CharacterWithoutLength);
 		// a qualified name — pg_catalog.char, pg_catalog."char" — is a
@@ -4291,9 +4357,8 @@ func topLevelSelect(st Stmt) Stmt {
 	return st
 }
 
-// windowAt stamps an inline window specification with the OVER keyword's
-// offset, which is where select.go anchors it. opt_window_spec reduces before
-// OVER is on the stack, so the position has to be applied by the caller.
+// windowAt stamps a window specification with the offset of its parenthesis, which
+// opt_window_spec does not see.
 func windowAt(v any, pos int) *WindowDef {
 	wd, _ := v.(*WindowDef)
 	if wd != nil {
