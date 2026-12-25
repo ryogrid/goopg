@@ -89,7 +89,7 @@ type BasicSession struct {
 	pendingDDL          []DDLUndoEntry             // DDL creates pending rollback
 	savepointUndos      []savepointUndo            // undo for ROLLBACK TO and ROLLBACK, by savepoint depth (M0149-0006)
 	undoing             bool                       // RunSavepointUndosToDepth is running
-	cursorCloses        []savepointUndo            // see RecordCursorClose (M0146-0205)
+	cursorCloses        []*savepointUndo           // see RecordCursorClose (M0146-0205)
 	subxactStack        transam.SubxactStack          // savepoint stack (M0050-0004)
 	currentSubXid       storage.TransactionID      // 0 = use top-level tx.XID
 	subXidPending       bool                       // the innermost subtransaction has no id yet; see assignSubXids
@@ -814,9 +814,19 @@ func (s *BasicSession) AdoptCatalogUndos(prior *BasicSession) {
 }
 
 // RecordCursorClose queues fn, which closes a cursor declared in the current
-// (sub)transaction, for when that is rolled back. M0146-0205.
-func (s *BasicSession) RecordCursorClose(fn func()) {
-	s.cursorCloses = append(s.cursorCloses, savepointUndo{depth: s.SavepointDepth(), fn: fn})
+// (sub)transaction, for when that is rolled back. forget is to be called when the
+// cursor has been closed before. M0146-0205.
+func (s *BasicSession) RecordCursorClose(fn func()) (forget func()) {
+	c := &savepointUndo{depth: s.SavepointDepth(), fn: fn}
+	s.cursorCloses = append(s.cursorCloses, c)
+	return func() {
+		for i := len(s.cursorCloses) - 1; i >= 0; i-- {
+			if s.cursorCloses[i] == c {
+				s.cursorCloses = slices.Delete(s.cursorCloses, i, i+1)
+				return
+			}
+		}
+	}
 }
 
 // runCursorClosesToDepth closes the cursors declared at savepoint depth >=
@@ -824,8 +834,10 @@ func (s *BasicSession) RecordCursorClose(fn func()) {
 // AtSubAbort_Portals do: an open cursor pins a page of the relation it reads,
 // and the undo of a TRUNCATE could not discard that page.
 func (s *BasicSession) runCursorClosesToDepth(depth int) {
-	var keep []savepointUndo
-	for _, c := range s.cursorCloses {
+	var keep []*savepointUndo
+	closes := s.cursorCloses
+	s.cursorCloses = nil // the functions forget theirs
+	for _, c := range closes {
 		if c.depth >= depth {
 			c.fn()
 		} else {

@@ -32,13 +32,14 @@ type plpgsqlCached struct {
 	block *plpgsql.Block
 	// What plpgsql.Outer was made of.
 	function, returns string
-	args              []string
+	args, refcursors  []string
 }
 
 func parsePLpgSQLBody(r *catalog.Routine) (*plpgsql.Block, error) {
 	if v, ok := plpgsqlBlockCache.Load(r.Body); ok {
 		c := v.(*plpgsqlCached)
-		if c.function == r.Name && c.returns == r.ReturnType.Name && slices.Equal(c.args, r.ArgNames) {
+		if c.function == r.Name && c.returns == r.ReturnType.Name &&
+			slices.Equal(c.args, r.ArgNames) && slices.Equal(c.refcursors, refcursorParams(r)) {
 			return c.block, nil
 		}
 	}
@@ -46,7 +47,7 @@ func parsePLpgSQLBody(r *catalog.Routine) (*plpgsql.Block, error) {
 	if err != nil {
 		return nil, err
 	}
-	plpgsqlBlockCache.Store(r.Body, &plpgsqlCached{blk, r.Name, r.ReturnType.Name, slices.Clone(r.ArgNames)})
+	plpgsqlBlockCache.Store(r.Body, &plpgsqlCached{blk, r.Name, r.ReturnType.Name, slices.Clone(r.ArgNames), refcursorParams(r)})
 	return blk, nil
 }
 
@@ -62,6 +63,7 @@ func outerNames(r *catalog.Routine) *plpgsql.Outer {
 			out.Vars = append(out.Vars, name)
 		}
 	}
+	out.Refcursors = refcursorParams(r)
 	switch r.ReturnType.Name {
 	case "trigger":
 		out.Vars = append(out.Vars, "new", "old", "tg_name", "tg_when", "tg_level", "tg_op", "tg_relid",
@@ -70,6 +72,19 @@ func outerNames(r *catalog.Routine) *plpgsql.Outer {
 		out.Vars = append(out.Vars, "tg_event", "tg_tag")
 	}
 	return out
+}
+
+// refcursorParams are the names of the parameters that are cursors.
+func refcursorParams(r *catalog.Routine) (names []string) {
+	for i, t := range r.ArgTypes {
+		if t.Name == "refcursor" && !t.IsArray {
+			names = append(names, fmt.Sprintf("$%d", i+1))
+			if i < len(r.ArgNames) {
+				names = append(names, r.ArgNames[i])
+			}
+		}
+	}
+	return names
 }
 
 // compilePLpgSQL parses the body of r for a call at pos.
@@ -536,7 +551,7 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 		// registers the cells and fields that
 		// the qualified-name expression path reads. M0118-0008
 		// (reindex-concurrently-toast setup).
-		if len(schema) == 1 && !frame.isRecordVar(name) {
+		if len(schema) > 0 && !frame.isRecordVar(name) {
 			if idx, ok := frame.lookup(name); ok {
 				if len(row) > 0 {
 					frame.values[idx] = intoVariable(0, idx)
@@ -1168,7 +1183,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			}
 			// The first row is the result. A change goes on to its end, a SELECT
 			// stops here (lazyEval in fmgr_sql).
-			for nextErr == nil && changesRows(stmt) {
+			for nextErr == nil && ChangesRows(stmt) {
 				if _, nextErr = op.Next(); nextErr != nil && nextErr != EOF {
 					return Datum{}, child.withErrContext(nextErr)
 				}
@@ -1263,7 +1278,7 @@ func sqlResultRecord(ctx, child *Context, r *catalog.Routine, sch optimizer.Sche
 
 // changesRows reports INSERT, UPDATE, DELETE and MERGE, and a SELECT that has one
 // of them in its WITH clause.
-func changesRows(stmt parser.Stmt) bool {
+func ChangesRows(stmt parser.Stmt) bool {
 	s, ok := stmt.(*parser.SelectStmt)
 	if !ok {
 		return true
@@ -1494,7 +1509,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 					}
 					return nil, child.withErrContext(err)
 				}
-				if !r.ReturnsSet && !changesRows(stmt) {
+				if !r.ReturnsSet && !ChangesRows(stmt) {
 					break // the first row is the result
 				}
 				continue
@@ -2100,6 +2115,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			return Datum{}, flowNone, &ExecError{Code: "2D000", Message: "cannot " + verb + " while a subtransaction is active"}
 		}
+		if ctx.Portals != nil {
+			if err := ctx.Portals.HoldPinned(ctx); err != nil {
+				return Datum{}, flowNone, err
+			}
+		}
 		if err := ctx.PLpgSQLCommitChain(ctx, s.Rollback); err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2541,114 +2561,19 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		return Datum{}, flowNone, nil
 
 	case *plpgsql.ForSelectStmt:
-		// FOR rec IN query LOOP ... END LOOP — query cursor loop. M0097-0012.
-		sql, at := s.SQL, sqlStatementContext(s.SQL)
-		frame.bindCatalog(ctx)
-		dynamic, restore := s.Execute != nil, func() {}
-		if dynamic {
-			var err error
-			if sql, at, err = dynamicSQL(ctx, s.Execute, frame); err != nil {
-				return Datum{}, flowNone, err
-			}
-			restore = hideParams(ctx)
-			defer func() { restore() }()
+		return frame.forQuery(s, r, ctx)
+	case *plpgsql.ForCursorStmt:
+		return frame.forCursor(s, r, ctx)
+	case *plpgsql.OpenStmt:
+		return Datum{}, flowNone, frame.openCursor(s, ctx)
+	case *plpgsql.FetchStmt:
+		return Datum{}, flowNone, frame.fetch(s, ctx)
+	case *plpgsql.CloseStmt:
+		name, err := frame.cursorName(ctx, s.Cursor)
+		if err == nil {
+			err = ctx.Portals.Close(name)
 		}
-		type forRow struct {
-			row    Row
-			schema optimizer.Schema
-		}
-		var collected []forRow
-		outer := ctx.errContexts
-		var held HeldTables
-		defer held.Release() // the loop is over its cursor
-		if err := ctx.inErrContext(at, func() error {
-			// Execute the query and collect rows.
-			parse := frame.parse
-			if dynamic {
-				parse = func(sql string) ([]parser.Stmt, error) { return parser.Parse(sql) }
-			}
-			stmts, err := parse(sql)
-			if err != nil {
-				return syntaxError(err)
-			}
-			if len(stmts) == 0 {
-				return nil
-			}
-			if dynamic {
-				if err := refuseParams(stmts[0], sql); err != nil {
-					return err
-				}
-			} else if stmts[0], err = frame.bindStatement(ctx, stmts[0]); err != nil {
-				return err
-			}
-			plan, err := planNested(ctx, stmts[0])
-			if err != nil {
-				return err
-			}
-			held = ctx.HoldTables()
-			ctx.errContexts = outer // rows are fetched through a cursor
-			op, err := buildStatementScoped(plan)
-			if err != nil {
-				return err
-			}
-			if err := op.Open(ctx); err != nil {
-				op.Close()
-				return err
-			}
-			// Materialize every row up front, then close the operator, before
-			// running any loop-body statement. This mirrors PostgreSQL, where a
-			// PL/pgSQL FOR-query cursor holds its snapshot across a COMMIT issued
-			// inside the loop body (the implicit portal is made holdable on
-			// commit), so the loop iterates over the rows fetched at loop start
-			// regardless of DELETE/COMMIT side effects in the body. Streaming row
-			// by row from a live operator would instead see the body's deletes and
-			// truncate the loop after the first iteration. M0118-0008
-			// (plpgsql-toast assign6).
-			for {
-				slot, err := op.Next()
-				if err == EOF {
-					break
-				}
-				if err != nil {
-					op.Close()
-					return err
-				}
-				var fr forRow
-				if slot != nil && slot.Schema() != nil {
-					fr.schema = slot.Schema()
-					fr.row = cloneRowOwned(slotRow(slot))
-				}
-				collected = append(collected, fr)
-			}
-			op.Close()
-			return nil
-		}); err != nil {
-			return Datum{}, flowNone, err
-		}
-		restore()
-		for _, fr := range collected {
-			// Bind row columns to the loop variable.
-			// - For record/row variables: assign to _<var>_<colname> sub-fields.
-			// - For scalar variables: if the loop var exists directly in frame
-			//   and the query returns exactly 1 column, assign to it directly.
-			if _, known := frame.lookup(s.Targets[0]); known || len(s.Targets) > 1 || strings.Contains(s.Targets[0], ".") {
-				if err := frame.assignRow(ctx, s.Targets, fr.row, fr.schema); err != nil {
-					return Datum{}, flowNone, err
-				}
-			} else {
-				return Datum{}, flowNone, &ExecError{Code: "42601", Message: "loop variable of loop over rows must be a record variable or list of scalar variables"}
-			}
-			v, flow, err := executePLpgSQLStmtList(s.Body, r, frame, ctx)
-			if err != nil {
-				return Datum{}, flowNone, err
-			}
-			if leave, out := frame.loopFlow(s.Label, flow); leave {
-				frame.found = true
-				return v, out, nil
-			}
-		}
-		frame.found = len(collected) > 0
-		return Datum{}, flowNone, nil
+		return Datum{}, flowNone, err
 
 	case *plpgsql.Block:
 		// Nested BEGIN...END sub-block. Execute declarations + statements.

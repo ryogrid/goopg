@@ -28,6 +28,10 @@ func (f *plpgsqlFrame) bindStatement(ctx *Context, stmt parser.Stmt) (parser.Stm
 	switch x := stmt.(type) {
 	case *parser.SelectStmt, *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt, *parser.MergeStmt, *parser.CallStmt:
 		names := &frameNames{f: f}
+		stmt, err := f.bindCurrentOf(stmt)
+		if err != nil {
+			return nil, err
+		}
 		if len(f.params) > 0 {
 			v, _ := rewriteExprValue(reflect.ValueOf(stmt), func(e parser.Expr) (parser.Expr, bool) {
 				if x, ok := e.(*parser.ParamRef); ok && x.Number >= 1 && x.Number <= len(f.params) {

@@ -777,6 +777,9 @@ type Context struct {
 	// CURRENT OF; nil if there is no such cursor.
 	Cursor func(name string) (*CursorPosition, error)
 
+	// Portals are the cursors of the session, nil if it has none.
+	Portals Portals
+
 	// CursorRows returns the rows of pg_cursors.
 	CursorRows func() [][]string
 	LastSeqVal  int64

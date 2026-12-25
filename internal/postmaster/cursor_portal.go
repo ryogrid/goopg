@@ -125,6 +125,10 @@ func fillCursor(ctx context.Context, stmt *executor.Context, cur *cursorEntry, w
 		ctx = context.Background()
 	}
 	p.ectx.Ctx = ctx
+	if cur.whole && want != 0 {
+		want = -1
+	}
+	p.ectx.CalledFrom(stmt)
 	defer forwardPortalNotices(p.ectx, stmt)
 	for want < 0 || len(cur.Rows) < want {
 		slot, err := p.op.Next()
@@ -343,6 +347,9 @@ func (c *connTxState) cursorUses(oid uint32) bool {
 // closeCursorPortals drops the portals of the given cursors.
 func closeCursorPortals(entries []*cursorEntry, abort bool) {
 	for _, e := range entries {
+		if e.forget != nil {
+			e.forget()
+		}
 		if e.portal != nil {
 			e.portal.close(abort)
 			e.portal = nil

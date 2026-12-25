@@ -22,6 +22,8 @@ type plVariable struct {
 	// cells are the slots with the fields of a row that a query gave, by name; slots are
 	// all that were made for them.
 	cells map[string]int
+	// cursor is set for a bound cursor.
+	cursor *plCursor
 	slots []int
 }
 
@@ -59,7 +61,7 @@ func (f *plpgsqlFrame) local(key any, typ catalog.Type, value Datum) *plVariable
 		return v
 	}
 	f.types[v.slot], f.values[v.slot] = normalizeCatalogType(typ), value
-	v.fields, v.cells = nil, nil
+	v.fields, v.cells, v.cursor = nil, nil, nil
 	return v
 }
 
@@ -244,7 +246,12 @@ func (f *plpgsqlFrame) declare(d *plpgsql.Declaration, ctx *Context) error {
 	if err != nil {
 		return err
 	}
+	var cursor *plCursor
+	if d.Cursor != nil {
+		cursor = f.declareCursor(d, ctx)
+	}
 	v := f.local(d, typ, value)
+	v.cursor = cursor
 	v.constant = d.Constant
 	if err := f.noteNotNull(d, v.slot); err != nil {
 		return err

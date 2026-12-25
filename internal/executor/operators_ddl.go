@@ -16959,7 +16959,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			return err
 		}
 	}
-	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, ReturnType: catalog.Type{Name: s.ReturnType.Name}, ReturnsSet: s.ReturnsSet, ArgModes: argModes, ArgNames: functionArgNames(s.Args)}); err != nil {
+	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, ReturnType: catalog.Type{Name: s.ReturnType.Name}, ReturnsSet: s.ReturnsSet, ArgTypes: argTypes, ArgModes: argModes, ArgNames: functionArgNames(s.Args)}); err != nil {
 		return err
 	}
 	retType, retTypeOID := routineType(o.ctx, s.ReturnType)
@@ -17832,7 +17832,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 			}
 		}
 	}
-	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, IsProcedure: true, ArgModes: argModes, ArgNames: functionArgNames(s.Args)}); err != nil {
+	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, IsProcedure: true, ArgTypes: argTypes, ArgModes: argModes, ArgNames: functionArgNames(s.Args)}); err != nil {
 		return err
 	}
 	r := &catalog.Routine{

@@ -38,6 +38,15 @@ func (c *Context) inErrContext(e errContexter, run func() error) error {
 	return c.withErrContext(run())
 }
 
+// CalledFrom gives c, the context of a cursor, the error contexts of the statement that
+// reads it, nil if there is none.
+func (c *Context) CalledFrom(stmt *Context) {
+	c.errContexts = nil
+	if stmt != nil {
+		c.errContexts = stmt.errContexts
+	}
+}
+
 // withErrContext gives err the CONTEXT of errfinish. The first call takes the whole stack,
 // so it must come before the state that the entries report changes; later ones do nothing.
 func (c *Context) withErrContext(err error) error {
@@ -198,6 +207,17 @@ func plpgsqlStmtTypename(stmt plpgsql.Stmt) string {
 			return "FOR over EXECUTE statement"
 		}
 		return "FOR over SELECT rows"
+	case *plpgsql.ForCursorStmt:
+		return "FOR over cursor"
+	case *plpgsql.OpenStmt:
+		return "OPEN"
+	case *plpgsql.FetchStmt:
+		if s.Move {
+			return "MOVE"
+		}
+		return "FETCH"
+	case *plpgsql.CloseStmt:
+		return "CLOSE"
 	case *plpgsql.ForeachStmt:
 		return "FOREACH over array"
 	case *plpgsql.ExitStmt:

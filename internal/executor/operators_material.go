@@ -92,6 +92,11 @@ func (b *materialBuffer) reset(ctx *Context) {
 // buffer retains it).
 func (b *materialBuffer) append(row Row) error {
 	b.count++
+	if b.count&0x3ff == 0 { // what fills it may never return to the caller
+		if err := checkInterrupts(b.ctx); err != nil {
+			return err
+		}
+	}
 	size := estimatedRowBytes(row)
 	// Always keep at least one row resident: a budget smaller than a single
 	// row must still make progress rather than spill every row.

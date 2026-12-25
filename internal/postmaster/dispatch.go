@@ -3829,15 +3829,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 	// A cursor's plan is not parallel: DECLARE plans without
 	// CURSOR_OPT_PARALLEL_OK (PerformCursorOpen), since a portal can be
 	// suspended between FETCHes.
-	ps := ctxPlannerSettings(ectx)
-	ps.MaxParallelWorkersPerGather = 0
-	ps.FirstRows = true
-	if ectx.GetSetting != nil {
-		if v, ok := ectx.GetSetting("cursor_tuple_fraction"); ok {
-			f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-			ps.FirstRows = err != nil || f < 1 // standard_planner
-		}
-	}
+	ps := executor.CursorSettings(ectx, ctxPlannerSettings(ectx))
 	planNow := func() (optimizer.Node, error) {
 		return optimizer.PlanWithSettings(query, ctxPlanCatalog(ectx, s.cfg.Catalog), ps)
 	}
@@ -3853,6 +3845,11 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 		code, msg := planErrorFields(planErr)
 		return &executor.ExecError{Code: string(code), Message: msg}
 	}
+	return startPortal(ectx, cur, node, query, sessMctx)
+}
+
+// startPortal opens the plan node of query as the cursor's portal (PortalStart).
+func startPortal(ectx *executor.Context, cur *cursorEntry, node optimizer.Node, query parser.Stmt, sessMctx *mmgr.Context) error {
 	op, buildErr := executor.BuildFastIterator(node)
 	if buildErr != nil {
 		return buildErr

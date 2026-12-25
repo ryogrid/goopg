@@ -68,6 +68,12 @@ type cursorEntry struct {
 	// createSubid == InvalidSubTransactionId): it holds all its rows and no
 	// later transaction end touches it.
 	held bool
+	// pinned: a loop of PL/pgSQL reads it.
+	pinned bool
+	// whole: the first FETCH runs the plan to its end (FillPortalStore).
+	whole bool
+	// forget drops what closes the cursor on ROLLBACK TO; may be nil.
+	forget func()
 }
 
 // connTxState is the per-connection explicit-transaction holder.
@@ -119,6 +125,8 @@ type connTxState struct {
 	// M0097-0042: cursor entries track materialized rows and position for
 	// FETCH FORWARD/BACKWARD support.
 	Cursors map[string]*cursorEntry
+	// unnamedPortals counts the cursors that got a name (unnamed_portal_count).
+	unnamedPortals int
 	// SeqCurrVals holds per-sequence last nextval values for currval().
 	// Session-scoped: persists across statements and transactions. M0097-0042.
 	SeqCurrVals map[string]int64
@@ -905,6 +913,11 @@ func (ps *preparedStatements) DeleteAll() {
 // transaction block goes when the (sub)transaction is rolled back; one without
 // hold also goes when the transaction commits.
 func (c *connTxState) cursorDeclare(name, sql string, options parser.CursorOptions) {
+	c.cursorCreate(name, sql, options, c.Session())
+}
+
+// cursorCreate is cursorDeclare for a cursor that goes with a subtransaction of sess.
+func (c *connTxState) cursorCreate(name, sql string, options parser.CursorOptions, sess *executor.BasicSession) *cursorEntry {
 	entry := &cursorEntry{SQL: sql, options: options, declared: time.Now()}
 	c.mu.Lock()
 	if c.Cursors == nil {
@@ -912,13 +925,14 @@ func (c *connTxState) cursorDeclare(name, sql string, options parser.CursorOptio
 	}
 	c.Cursors[name] = entry
 	c.mu.Unlock()
-	if sess := c.Session(); sess != nil {
-		sess.RecordCursorClose(func() {
-			if cur, ok := c.cursorLookup(name); ok && cur == entry {
+	if sess != nil {
+		entry.forget = sess.RecordCursorClose(func() {
+			if cur, ok := c.cursorLookup(name); ok && cur == entry && !entry.held {
 				c.cursorsDrop(name, true)
 			}
 		})
 	}
+	return entry
 }
 
 // cursorLookup returns the cursor entry for a named cursor.

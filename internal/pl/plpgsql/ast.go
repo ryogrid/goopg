@@ -92,6 +92,8 @@ type Declaration struct {
 	IsRow    bool
 	// AliasFor is the variable for which this is another name; there is no type then.
 	AliasFor []string
+	// Cursor is set for a bound cursor.
+	Cursor *CursorDecl
 	alias    *Declaration
 	outer    bool // it stands for a name of Outer
 	Default  parser.Expr // nil when no DEFAULT / := initializer

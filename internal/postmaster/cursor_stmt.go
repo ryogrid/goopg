@@ -85,11 +85,18 @@ func undefinedCursor(name string) error {
 // closeCursor is PerformPortalClose; it returns the command tag.
 func closeCursor(connTx *connTxState, name string) (string, error) {
 	if name == "" {
+		if err := connTx.pinnedCursors(); err != nil {
+			return "", err
+		}
 		connTx.cursorClose("")
 		return "CLOSE CURSOR ALL", nil
 	}
-	if _, found := connTx.cursorLookup(name); !found {
+	cur, found := connTx.cursorLookup(name)
+	if !found {
 		return "", undefinedCursor(name)
+	}
+	if err := pinnedCursor(name, cur); err != nil {
+		return "", err
 	}
 	connTx.cursorClose(name)
 	return "CLOSE CURSOR", nil

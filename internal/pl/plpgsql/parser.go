@@ -80,7 +80,11 @@ func ParseFunction(src string, outer *Outer) (*Block, error) {
 	if outer != nil {
 		s := scope{label: outer.Function}
 		for _, name := range outer.Vars {
-			s.vars = append(s.vars, &Declaration{Name: name, outer: true})
+			d := &Declaration{Name: name, outer: true}
+			if slices.Contains(outer.Refcursors, name) {
+				d.Type.Name = refcursor
+			}
+			s.vars = append(s.vars, d)
 		}
 		p.scopes = []scope{s}
 	}
@@ -760,6 +764,12 @@ func (p *bodyParser) parseStmt() (Stmt, error) {
 	// M0146-0081.
 	case isWord(t, "foreach"):
 		return p.parseForeach("")
+	case isWord(t, "open") && !p.identStartsAssignment():
+		return p.parseOpen()
+	case (isWord(t, "fetch") || isWord(t, "move")) && !p.identStartsAssignment():
+		return p.parseFetch()
+	case isWord(t, "close") && !p.identStartsAssignment():
+		return p.parseClose()
 	case t.Kind == parser.TokenIdent && strings.EqualFold(t.Value, "get") && !p.identStartsAssignment():
 		return p.parseGetDiag()
 	case t.Kind == parser.TokenIdent:
@@ -915,6 +925,17 @@ func (p *bodyParser) parseFor(label string) (Stmt, error) {
 	if _, err := p.expectKeyword(parser.KwIn); err != nil {
 		return nil, err
 	}
+	targets := make([]string, len(vars))
+	if len(vars) > 1 {
+		for i, names := range vars {
+			if targets[i], err = p.targetName(positions[i], names); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if d, used := p.cursorHere(); d != nil {
+		return p.parseForCursor(forTok.Pos, label, vars, varPos, d, used)
+	}
 	isReverse := p.acceptKeyword(parser.KwReverse)
 
 	// As in for_control of pl_gram.y: whatever has no `..` before LOOP is a query.
@@ -924,17 +945,16 @@ func (p *bodyParser) parseFor(label string) (Stmt, error) {
 			return nil, &SyntaxError{Pos: varPos, Code: "42601", Message: "cannot specify REVERSE in query FOR loop"}
 		}
 		loop := &ForSelectStmt{pos: forTok.Pos, Label: label}
-		for i, names := range vars {
-			if d, _ := p.variable(names); d == nil && p.outer != nil && len(vars) == 1 {
+		if len(vars) == 1 {
+			if d, _ := p.variable(vars[0]); d == nil && p.outer != nil {
 				return nil, &SyntaxError{Pos: varPos, Code: "42601",
 					Message: "loop variable of loop over rows must be a record variable or list of scalar variables"}
 			}
-			t, err := p.targetName(positions[i], names)
-			if err != nil {
+			if targets[0], err = p.targetName(varPos, vars[0]); err != nil {
 				return nil, err
 			}
-			loop.Targets = append(loop.Targets, t)
 		}
+		loop.Targets = targets
 		atLoop := func(t parser.Token) bool { return t.Kind == parser.TokenKeyword && t.Keyword == parser.KwLoop }
 		if execute {
 			loop.Execute = &ExecuteStmt{pos: p.advance().Pos}
@@ -1367,29 +1387,17 @@ func (p *bodyParser) parseDeclaration() (*Declaration, error) {
 	if isWord(p.cur(), "alias") && !p.isQuoted(p.cur()) && p.peek(1).Kind == parser.TokenKeyword && p.peek(1).Keyword == parser.KwFor {
 		return d, p.parseAlias(d)
 	}
+	if p.atCursor() {
+		return d, p.parseCursor(d)
+	}
 	if isWord(p.cur(), "constant") && !p.isQuoted(p.cur()) {
 		p.advance()
 		d.Constant = true
 	}
-	d.typePos = p.cur().Pos
-	var err error
-	if d.TypeOf, d.IsRow = p.typeOf(); d.TypeOf != nil {
-		isArray := p.arrayDecoration()
-		if v, used := p.variable(d.TypeOf); used == len(d.TypeOf) && !d.IsRow {
-			switch {
-			case v.outer:
-				d.TypeOf = []string{v.Name}
-			case v.AliasFor != nil:
-				d.TypeOf = v.AliasFor
-			default:
-				d.Type, d.TypeOf, d.IsRow = v.Type, v.TypeOf, v.IsRow
-			}
-		}
-		d.Type.IsArray = d.Type.IsArray || isArray
-	} else if d.Type, err = p.parseTypeRef(); err != nil {
+	err := p.declaredType(d)
+	if err != nil {
 		return nil, err
 	}
-	p.declared = append(p.declared, d)
 	notNullPos := p.cur().Pos
 	if p.acceptKeyword(parser.KwNot) {
 		if _, err := p.expectKeyword(parser.KwNull); err != nil {
@@ -1413,6 +1421,29 @@ func (p *bodyParser) parseDeclaration() (*Declaration, error) {
 			Message: fmt.Sprintf("variable \"%s\" must have a default value, since it's declared NOT NULL", d.Name)}
 	}
 	return d, nil
+}
+
+// declaredType reads the type of d (decl_datatype).
+func (p *bodyParser) declaredType(d *Declaration) (err error) {
+	d.typePos = p.cur().Pos
+	if d.TypeOf, d.IsRow = p.typeOf(); d.TypeOf != nil {
+		isArray := p.arrayDecoration()
+		if v, used := p.variable(d.TypeOf); used == len(d.TypeOf) && !d.IsRow {
+			switch {
+			case v.outer:
+				d.TypeOf = []string{v.Name}
+			case v.AliasFor != nil:
+				d.TypeOf = v.AliasFor
+			default:
+				d.Type, d.TypeOf, d.IsRow = v.Type, v.TypeOf, v.IsRow
+			}
+		}
+		d.Type.IsArray = d.Type.IsArray || isArray
+	} else if d.Type, err = p.parseTypeRef(); err != nil {
+		return err
+	}
+	p.declared = append(p.declared, d)
+	return nil
 }
 
 // parseAlias parses the rest of `name ALIAS FOR variable;`.

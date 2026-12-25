@@ -12,6 +12,8 @@ type Outer struct {
 	Function string
 	Vars     []string
 	Params   int
+	// Refcursors are those of Vars with that type.
+	Refcursors []string
 }
 
 // labelSep stands between a label and a variable in the name of a target.
