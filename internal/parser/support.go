@@ -370,10 +370,46 @@ type groupItem struct {
 	flat      []Expr
 	alts      [][]Expr
 	construct bool
+	set       *GroupingSet
 }
 
 func plainGroupItem(e Expr) *groupItem {
-	return &groupItem{flat: []Expr{e}, alts: [][]Expr{{e}}}
+	return &groupItem{flat: []Expr{e}, alts: [][]Expr{{e}}, set: &GroupingSet{Exprs: []Expr{e}}}
+}
+
+// groupingSetItem is a grouping set over units; a simple one has one at most.
+func groupingSetItem(kind GroupingSetKind, units [][]Expr) *groupItem {
+	it := &groupItem{flat: flattenUnits(units), construct: true, set: &GroupingSet{Kind: kind}}
+	switch kind {
+	case GroupingSetRollup:
+		it.alts = rollupAlternatives(units)
+	case GroupingSetCube:
+		it.alts = cubeAlternatives(units)
+	default:
+		it.alts = [][]Expr{it.flat}
+		it.set.Exprs = it.flat
+		return it
+	}
+	for _, u := range units {
+		it.set.Items = append(it.set.Items, &GroupingSet{Exprs: u})
+	}
+	return it
+}
+
+// groupingSetsItem is GROUPING SETS (items). One in another is part of it, as in
+// flatten_grouping_sets.
+func groupingSetsItem(items []*groupItem) *groupItem {
+	out := &groupItem{construct: true, set: &GroupingSet{Kind: GroupingSetSets}}
+	for _, it := range items {
+		out.flat = append(out.flat, it.flat...)
+		out.alts = append(out.alts, it.alts...)
+		if it.set.Kind == GroupingSetSets {
+			out.set.Items = append(out.set.Items, it.set.Items...)
+		} else {
+			out.set.Items = append(out.set.Items, it.set)
+		}
+	}
+	return out
 }
 
 // groupingUnits reads a ROLLUP / CUBE / GROUPING SETS operand list the way
@@ -433,6 +469,15 @@ func buildGroupClause(pos int, items []*groupItem) *groupClause {
 	}
 	if construct {
 		gc.sets = NewGroupingSetsSpec(pos, cartesianGroupingSets(comps))
+		for _, it := range items {
+			if it.construct && it.set.Kind == GroupingSetSimple { // () adds nothing
+				continue
+			}
+			gc.sets.Items = append(gc.sets.Items, it.set)
+		}
+		if gc.sets.Items == nil {
+			gc.sets.Items = []*GroupingSet{{}}
+		}
 	}
 	return gc
 }
