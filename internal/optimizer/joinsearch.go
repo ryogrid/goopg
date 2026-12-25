@@ -200,6 +200,7 @@ type searchCtx struct {
 	// "no special joins" — a simple inner-join-only FROM clause — which is
 	// the fast path equivalent of an empty list. M0128-P1.2.
 	joinInfoList []*SpecialJoinInfo
+	nullsInner   []*SpecialJoinInfo // those with NullsInner
 	// joinRelsBefore is the number of join relations of the other searches of the
 	// query so far.
 	joinRelsBefore int
@@ -300,13 +301,19 @@ func newSearchCtx(nrels int, cp costParams, joinInfoList []*SpecialJoinInfo) (*s
 	if nrels > maxSearchRels {
 		return nil, fmt.Errorf("join search: %d base relations exceeds the %d-relation relset width", nrels, maxSearchRels)
 	}
-	return &searchCtx{
+	s := &searchCtx{
 		joinrels:     make([][]*RelOptInfo, nrels+1),
 		relMap:       make(map[RelSet]*RelOptInfo),
 		nrels:        nrels,
 		cp:           cp,
 		joinInfoList: joinInfoList,
-	}, nil
+	}
+	for _, sj := range joinInfoList {
+		if sj != nil && sj.NullsInner {
+			s.nullsInner = append(s.nullsInner, sj)
+		}
+	}
+	return s, nil
 }
 
 func (s *searchCtx) joinRelCount() int {

@@ -95,7 +95,7 @@ func immovableRels(links []outerChainLink, sjis []*SpecialJoinInfo) func(Expr, R
 		rels := of[c]
 		for _, sj := range sjis {
 			// Only its own condition reads the right side of an anti join.
-			if sj != nil && sj.Jointype == parser.JoinAnti && relsOverlap(relids, sj.SynRighthand) {
+			if sj.dropsInner() && sj.Jointype == parser.JoinAnti && relsOverlap(relids, sj.SynRighthand) {
 				rels |= sj.SynLefthand
 			}
 		}

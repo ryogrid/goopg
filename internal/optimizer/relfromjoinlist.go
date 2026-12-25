@@ -858,7 +858,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	for i := range items {
 		bit := RelSet(1) << uint(i)
 		for _, sj := range sjis {
-			if sj != nil && (sj.Jointype == parser.JoinSemi || sj.Jointype == parser.JoinAnti) &&
+			if sj.dropsInner() &&
 				sj.SynRighthand&bit != 0 {
 				semiAntiRHSItem[i] = true
 				break
@@ -969,7 +969,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 // none of them null-extends a relation visible above it (M0146-0200).
 func onlySemiOrAntiJoins(sjis []*SpecialJoinInfo) bool {
 	for _, sj := range sjis {
-		if sj == nil || (sj.Jointype != parser.JoinSemi && sj.Jointype != parser.JoinAnti) {
+		if !sj.dropsInner() {
 			return false
 		}
 	}
@@ -980,7 +980,7 @@ func onlySemiOrAntiJoins(sjis []*SpecialJoinInfo) bool {
 func antiRighthands(sjis []*SpecialJoinInfo) RelSet {
 	var r RelSet
 	for _, sj := range sjis {
-		if sj != nil && sj.Jointype == parser.JoinAnti {
+		if sj.dropsInner() && sj.Jointype == parser.JoinAnti {
 			r |= sj.SynRighthand
 		}
 	}
@@ -993,7 +993,7 @@ func nullableSides(sjis []*SpecialJoinInfo) (sides []RelSet) {
 		if sj == nil {
 			continue
 		}
-		if sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull {
+		if sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull || sj.NullsInner {
 			sides = append(sides, sj.SynRighthand)
 		}
 		if sj.Jointype == parser.JoinFull {

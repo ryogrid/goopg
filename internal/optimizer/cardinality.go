@@ -643,7 +643,7 @@ func estimateNLIndexJoin(j *NestedLoopIndexJoin) int64 {
 			return scaleByFloat(l, clauseSelectivity(cond, j.Inner))
 		}
 	}
-	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti {
+	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti && !j.NoMatch {
 		return l
 	}
 	// SEMI/ANTI: the output is a subset of the OUTER, sized by match
@@ -663,7 +663,7 @@ func estimateNLIndexJoin(j *NestedLoopIndexJoin) int64 {
 	if sel > 1 {
 		sel = 1
 	}
-	if j.Type == JoinTypeAnti {
+	if j.Type == JoinTypeAnti || j.NoMatch {
 		sel = 1 - sel
 	}
 	return scaleByFloat(l, sel)
@@ -796,7 +796,7 @@ func estimateLateralIndexJoin(j *Join) int64 {
 			return scaleByFloat(l, clauseSelectivity(cond, j.Right))
 		}
 	}
-	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti {
+	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti && !j.NoMatch {
 		return l
 	}
 	sel := lateralNLIMatchFraction(j)
@@ -804,7 +804,7 @@ func estimateLateralIndexJoin(j *Join) int64 {
 	if sel > 1 {
 		sel = 1
 	}
-	if j.Type == JoinTypeAnti {
+	if j.Type == JoinTypeAnti || j.NoMatch {
 		sel = 1 - sel
 	}
 	return scaleByFloat(l, sel)
@@ -1539,12 +1539,13 @@ func estimateJoin(j *Join) int64 {
 	// costsize.c's JOIN_SEMI / JOIN_ANTI arms; the residual is folded
 	// into `jselec` because a row only counts as matched when the whole
 	// join condition holds.
-	if j.Type == JoinTypeSemi || j.Type == JoinTypeAnti {
+	leftAnti := j.Type == JoinTypeAnti || j.Type == JoinTypeLeft && j.NoMatch
+	if j.Type == JoinTypeSemi || leftAnti {
 		sel := semiJoinMatchFraction(j, r) * joinResidualSelectivity(j)
 		if sel > 1 {
 			sel = 1
 		}
-		if j.Type == JoinTypeAnti {
+		if leftAnti {
 			sel = 1 - sel
 		}
 		return scaleByFloat(l, sel)

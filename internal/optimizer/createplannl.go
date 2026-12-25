@@ -172,6 +172,7 @@ func createNestLoopPlan(p *Path) (Node, outputLayout) {
 		// (`Join.Predicate` is documented nil for CROSS JOIN, plan.go:812).
 		Predicate:   in.joinPredicate("PathNestLoop", nil, p.Residual, p.ecClausesLast()),
 		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
 		schema:      in.publishedSchema(jt),
 		SJInfo:      p.SJInfo,
 	}
@@ -232,6 +233,7 @@ func createNestLoopLateralPlan(p *Path, innerPath *Path) (Node, outputLayout) {
 		Left:        in.outer,
 		Right:       inner,
 		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
 		schema:      in.publishedSchema(jt),
 		SJInfo:      p.SJInfo,
 	}, in.publishedLayout(jt)
@@ -486,6 +488,7 @@ func createNestLoopIndexJoinPlan(p *Path, innerPath *Path) (Node, outputLayout) 
 		Right:       moveBelowParamLoop("NLI", is),
 		Predicate:   in.joinPredicate("PathNestLoop(NLI)", nil, p.Residual, p.ecClausesLast()),
 		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
 		schema:      in.publishedSchema(jtNLI),
 	}
 	return j, in.publishedLayout(jtNLI)
@@ -534,6 +537,7 @@ func createNestLoopIndexJoinPlanFused(p *Path, innerPath *Path, memoPath *Path, 
 		Inner:       is,
 		Predicate:   in.joinPredicate("PathNestLoop(NLI)", nil, p.Residual, p.ecClausesLast()),
 		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
 		schema:      in.publishedSchema(jtNLI),
 	}
 	nli.InnerMemo = memoizeNodeFor(memoPath, is, keys, p.InnerUnique)
@@ -661,6 +665,7 @@ func createNestLoopBitmapJoinPlan(p *Path, innerPath *Path) (Node, outputLayout)
 		// is nil and combineAnd(nil) is nil, so the join line vanishes.
 		Predicate:   in.joinPredicate("PathNestLoop(NLI-bitmap)", nil, p.Residual, p.ecClausesLast()),
 		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
 		schema:      in.publishedSchema(jt),
 	}, in.publishedLayout(jt)
 }

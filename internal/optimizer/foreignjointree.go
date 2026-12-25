@@ -543,7 +543,7 @@ func (b *foreignTreeBuilder) offer(t *foreignTree) error {
 
 func (b *foreignTreeBuilder) offerJoin(t *foreignTree) error {
 	x, left, right := t.join, t.left.ctx, t.right.ctx
-	if left == nil || right == nil || !sameForeignServer(left, right) || x.Lateral || x.NullAware {
+	if left == nil || right == nil || !sameForeignServer(left, right) || x.Lateral || x.NullAware || x.NoMatch {
 		return nil
 	}
 	j := &FdwJoin{Outer: left, Inner: right}

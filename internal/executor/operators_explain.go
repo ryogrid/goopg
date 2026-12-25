@@ -9502,9 +9502,9 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// complete-inner partial hash join (leader-prebuilt table, R7's
 		// earlier reason for the prefix) is PG's plain `Hash Join`.
 		if p.ParallelHash && p.Algo == optimizer.JoinAlgoHash {
-			return "Parallel " + joinLabel(algo, p.Type)
+			return "Parallel " + outerJoinLabel(algo, p.Type, p.NoMatch)
 		}
-		return joinLabel(algo, p.Type)
+		return outerJoinLabel(algo, p.Type, p.NoMatch)
 	case *optimizer.Gather:
 		return "Gather"
 	case *optimizer.GatherMerge:
@@ -9808,7 +9808,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// (0134-0001 P2) applies the same PG label rule as the
 		// parameterised Join above. The inner IndexScan node renders
 		// its own label (`Index Scan using <idx> on <table>`) below.
-		return joinLabel("Nested Loop", p.Type)
+		return outerJoinLabel("Nested Loop", p.Type, p.NoMatch)
 	case *optimizer.Memoize:
 		return "Memoize"
 	case *optimizer.Materialize:
@@ -10149,6 +10149,17 @@ func joinLabel(algo string, t optimizer.JoinType) string {
 		return algo + " Right Anti Join"
 	}
 	return "?"
+}
+
+// outerJoinLabel is joinLabel for a join that may be a NoMatch one.
+func outerJoinLabel(algo string, t optimizer.JoinType, noMatch bool) string {
+	switch {
+	case noMatch && t == optimizer.JoinTypeRight:
+		t = optimizer.JoinTypeRightAnti
+	case noMatch:
+		t = optimizer.JoinTypeAnti
+	}
+	return joinLabel(algo, t)
 }
 
 // planChildren returns the child plan nodes EXPLAIN should
