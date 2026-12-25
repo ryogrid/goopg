@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/utils/errcodes"
 )
 
 // synchronized_standby_slots (slot.c, PG 17+): a logical failover slot may
@@ -55,7 +56,19 @@ func (s *Handler) synchronizedStandbySlots() []string {
 type standbySlotsWaiter struct {
 	s           *Handler
 	oldestFlush uint64
+	// problem is why the last caughtUp said no, other than a standby that is
+	// only behind.
+	problem *standbySlotError
 }
+
+// standbySlotError ends a walsender that is to stop: the slot's standby cannot
+// confirm anything (NeedToWaitForStandbys, elevel = ERROR).
+type standbySlotError struct {
+	code errcodes.Code
+	msg  string
+}
+
+func (e *standbySlotError) Error() string { return e.msg }
 
 // caughtUp is StandbySlotsHaveCaughtup(waitFor, WARNING): whether every slot
 // in synchronized_standby_slots has a restart_lsn at or past waitFor. On the
@@ -63,6 +76,7 @@ type standbySlotsWaiter struct {
 // logical, invalidated, or behind with no active walsender) and stops.
 func (w *standbySlotsWaiter) caughtUp(waitFor uint64) bool {
 	s := w.s
+	w.problem = nil
 	names := s.synchronizedStandbySlots()
 	if len(names) == 0 || s.inRecovery() || s.cfg.Slots == nil {
 		return true
@@ -76,23 +90,23 @@ func (w *standbySlotsWaiter) caughtUp(waitFor uint64) bool {
 		slot, err := s.cfg.Slots.Get(name)
 		switch {
 		case err != nil:
-			w.warn(fmt.Sprintf("replication slot \"%s\" specified in parameter \"%s\" does not exist", name, guc),
+			w.warn(errcodes.InvalidParameterValue, fmt.Sprintf("replication slot \"%s\" specified in parameter \"%s\" does not exist", name, guc),
 				fmt.Sprintf("Logical replication is waiting on the standby associated with replication slot \"%s\".", name),
 				fmt.Sprintf("Create the replication slot \"%s\" or amend parameter \"%s\".", name, guc))
 			return false
 		case slot.Kind == xlog.SlotLogical:
-			w.warn(fmt.Sprintf("cannot specify logical replication slot \"%s\" in parameter \"%s\"", name, guc),
+			w.warn(errcodes.InvalidParameterValue, fmt.Sprintf("cannot specify logical replication slot \"%s\" in parameter \"%s\"", name, guc),
 				fmt.Sprintf("Logical replication is waiting for correction on replication slot \"%s\".", name),
 				fmt.Sprintf("Remove the logical replication slot \"%s\" from parameter \"%s\".", name, guc))
 			return false
 		case slot.Invalidated:
-			w.warn(fmt.Sprintf("physical replication slot \"%s\" specified in parameter \"%s\" has been invalidated", name, guc),
+			w.warn(errcodes.ObjectNotInPrerequisiteState, fmt.Sprintf("physical replication slot \"%s\" specified in parameter \"%s\" has been invalidated", name, guc),
 				fmt.Sprintf("Logical replication is waiting on the standby associated with replication slot \"%s\".", name),
 				fmt.Sprintf("Drop and recreate the replication slot \"%s\", or amend parameter \"%s\".", name, guc))
 			return false
 		case slot.RestartLSN == 0 || slot.RestartLSN < waitFor:
 			if !slot.Active() {
-				w.warn(fmt.Sprintf("replication slot \"%s\" specified in parameter \"%s\" does not have active_pid", name, guc),
+				w.warn(errcodes.ObjectNotInPrerequisiteState, fmt.Sprintf("replication slot \"%s\" specified in parameter \"%s\" does not have active_pid", name, guc),
 					fmt.Sprintf("Logical replication is waiting on the standby associated with replication slot \"%s\".", name),
 					fmt.Sprintf("Start the standby associated with the replication slot \"%s\", or amend parameter \"%s\".", name, guc))
 			}
@@ -106,7 +120,8 @@ func (w *standbySlotsWaiter) caughtUp(waitFor uint64) bool {
 	return true
 }
 
-func (w *standbySlotsWaiter) warn(msg, detail, hint string) {
+func (w *standbySlotsWaiter) warn(code errcodes.Code, msg, detail, hint string) {
+	w.problem = &standbySlotError{code, msg}
 	l := w.s.cfg.Logger
 	if l == nil {
 		l = slog.Default()
@@ -120,6 +135,13 @@ func (w *standbySlotsWaiter) warn(msg, detail, hint string) {
 // re-read on every pass, so a reload that empties the list ends the wait.
 func (w *standbySlotsWaiter) wait(ctx context.Context, waitFor uint64) error {
 	for !w.caughtUp(waitFor) {
+		select {
+		case <-w.s.cfg.LogicalStopping:
+			if w.problem != nil {
+				return w.problem
+			}
+		default:
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

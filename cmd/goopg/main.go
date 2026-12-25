@@ -1320,6 +1320,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		// A primary writes its shutdown checkpoint before its walsenders
 		// finish, so standbys receive it (M0149-0015). A standby keeps the
 		// restartpoint in Close, after its replay has stopped.
+		cfg.BeforeShutdownCheckpoint = rt.WriteSequenceCounters
 		cfg.ShutdownCheckpoint = func() {
 			if !rt.Standby {
 				rt.WriteSequenceCounters() // before the last segment is rotated

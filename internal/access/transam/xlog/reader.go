@@ -355,6 +355,18 @@ func isXLogSwitchHeader(h XLogRecord) bool {
 	return h.Rmid == RmgrXLog && h.Info&0xF0 == xlogXLogSwitch
 }
 
+// endOfRecord is EndRecPtr. XLogDecodeNextRecord on XLOG_SWITCH: "Pretend it
+// extends to end of segment".
+func endOfRecord(rec Record, segSize int64) uint64 {
+	end := rec.EndLSN
+	if rec.XLog != nil && isXLogSwitchHeader(rec.XLog.Header) && segSize > 0 {
+		if off := end % uint64(segSize); off != 0 {
+			end += uint64(segSize) - off
+		}
+	}
+	return end
+}
+
 // (afterCorruptIsZeroTail was removed in A9 with the legacy ReadAll walk; the
 // PG-frame page-aware walk uses isPreallocatedTail directly.)
 

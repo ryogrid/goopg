@@ -75,6 +75,12 @@ type Config struct {
 	// wait for the standby to confirm its flush, end the stream
 	// (WalSndDone). nil never closes.
 	Stopping <-chan struct{}
+	// LogicalStopping, when closed, tells logical walsenders to send the
+	// remaining WAL, wait until the subscriber has it, and end. The server
+	// closes it before its shutdown checkpoint, which logical walsenders do
+	// not send (ShutdownXLOG: WalSndInitStopping, WalSndWaitStopping). nil
+	// never closes.
+	LogicalStopping <-chan struct{}
 	// Catalog and PubSub scope the logical walsender's relation lookups and
 	// publication membership. nil PubSub disables logical replication.
 	Catalog catalog.Catalog
@@ -146,6 +152,8 @@ type Handler struct {
 	// already waiting, and WaitGroup forbids an Add from zero concurrent
 	// with Wait (the race detector reports it; AI-20261209-094030-001).
 	streams atomic.Int64
+	// logicalStreams counts the logical ones (WaitLogicalStreams).
+	logicalStreams atomic.Int64
 }
 
 // ErrWalSndDone is returned once WalSndDone has sent the end of the stream
@@ -167,6 +175,19 @@ func (s *Handler) WaitStreams(timeout time.Duration) bool {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return true
+}
+
+// WaitLogicalStreams waits until no logical walsender streams, or until giveUp
+// is closed. As in PG only wal_sender_timeout limits the wait: a subscriber that
+// answers is waited for.
+func (s *Handler) WaitLogicalStreams(giveUp <-chan struct{}) {
+	for s.logicalStreams.Load() > 0 {
+		select {
+		case <-giveUp:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 // NewHandler returns a Handler. werr must be non-nil in production; see
