@@ -299,22 +299,13 @@ func attachParallelScan(op Operator, st *parallelScanState) bool {
 		// named literally — never via probeSideIsLeft, which answers from
 		// BuildLeft, a field a nested loop leaves false by construction
 		// (the same trap the merge arm documents below). The inner
-		// receives no claim state; a bitmap scan anywhere in it is a
-		// refusal (prebuildBitmap shares nothing with >1 bitmap scan, so
-		// the outer would go unpartitioned — N+1 copies, silently).
-		// Seq/index inners are safe: they hold no shared state and this
-		// walk never descends right, so every worker reads the whole
-		// inner independently.
+		// receives no claim state, a bitmap scan in it neither: this walk
+		// and collectBitmapScans never descend right, so every worker reads
+		// the whole inner independently.
 		if x.plan != nil && x.plan.Algo == optimizer.JoinAlgoNestedLoop {
 			// R95: the lateral probe shares the literal-left rule — it
 			// re-opens per worker-local outer row and takes no claim.
 			if !ordinaryInnerNestedLoopPartial(x.plan) && !lateralProbeJoinPartial(x.plan, x.right) {
-				return false
-			}
-			// M0146-0049e: a parameterised Append's bitmap probes are
-			// worker-private (no claim, no shared bitmap), so only the
-			// other inner shapes keep the refusal.
-			if optimizer.HasBitmapScan(x.plan.Right) && !optimizer.LateralParamAppendProbe(x.plan) {
 				return false
 			}
 			return attachParallelScan(x.left, st)
@@ -452,12 +443,6 @@ func attachParallelBitmapScan(op Operator, st *parallelBitmapState) bool {
 		// must never answer for it, since BuildLeft is meaningless here.
 		if x.plan != nil && x.plan.Algo == optimizer.JoinAlgoNestedLoop {
 			if !ordinaryInnerNestedLoopPartial(x.plan) && !lateralProbeJoinPartial(x.plan, x.right) {
-				return false
-			}
-			// M0146-0049e: a parameterised Append's bitmap probes are
-			// worker-private (no claim, no shared bitmap), so only the
-			// other inner shapes keep the refusal.
-			if optimizer.HasBitmapScan(x.plan.Right) && !optimizer.LateralParamAppendProbe(x.plan) {
 				return false
 			}
 			return attachParallelBitmapScan(x.left, st)
@@ -643,12 +628,6 @@ func attachParallelIndexScan(op Operator, st *parallelIndexScanState) bool {
 		// inner never takes index claim state.
 		if x.plan != nil && x.plan.Algo == optimizer.JoinAlgoNestedLoop {
 			if !ordinaryInnerNestedLoopPartial(x.plan) && !lateralProbeJoinPartial(x.plan, x.right) {
-				return false
-			}
-			// M0146-0049e: a parameterised Append's bitmap probes are
-			// worker-private (no claim, no shared bitmap), so only the
-			// other inner shapes keep the refusal.
-			if optimizer.HasBitmapScan(x.plan.Right) && !optimizer.LateralParamAppendProbe(x.plan) {
 				return false
 			}
 			return attachParallelIndexScan(x.left, st)

@@ -1,0 +1,58 @@
+create table bo (id int, v int); create table bi (id int, lo int);
+CREATE TABLE
+CREATE TABLE
+insert into bo select g, g % 100 from generate_series(1, 20000) g; insert into bi select g, (g * 7919::bigint) % 20000 from generate_series(1, 20000) g;
+INSERT 0 20000
+INSERT 0 20000
+create index on bi (lo); create index on bo (id); analyze bo; analyze bi;
+CREATE INDEX
+CREATE INDEX
+ANALYZE
+ANALYZE
+set min_parallel_table_scan_size = 0; set min_parallel_index_scan_size = 0; set parallel_setup_cost = 0;
+SET
+SET
+SET
+set enable_indexscan = off; set enable_indexonlyscan = off;
+SET
+SET
+select count(*) from bo, bi where bi.lo between 100 and 140 and bo.v > bi.id % 100;
+ count  
+--------
+ 415800
+(1 row)
+
+select count(*), count(bi.id) from bo left join bi on bi.lo between 100 and 140 and bo.v > bi.id % 100;
+ count  | count  
+--------+--------
+ 416000 | 415800
+(1 row)
+
+select count(*) from bo where exists (select from bi where bi.lo between 100 and 140 and bo.v > bi.id % 100);
+ count 
+-------
+ 19800
+(1 row)
+
+select count(*) from bo where not exists (select from bi where bi.lo between 100 and 140 and bo.v > bi.id % 100);
+ count 
+-------
+   200
+(1 row)
+
+set enable_seqscan = off;
+SET
+select count(*) from bo, bi where bi.lo between 100 and 140 and bo.v > bi.id % 100 and bo.id < 9000;
+ count  
+--------
+ 187110
+(1 row)
+
+select count(*), count(bi.id) from bo left join bi on bi.lo between 100 and 140 and bo.v > bi.id % 100 where bo.id < 9000;
+ count  | count  
+--------+--------
+ 187199 | 187110
+(1 row)
+
+drop table bo, bi;
+DROP TABLE

@@ -292,6 +292,7 @@ func NewPortalContext(stmt *Context) *Context {
 	p.portal = true
 	p.tempFiles = newTempFileRegistry()
 	p.SubPlanHandles = nil
+	p.scanOwners = nil
 	p.begunScans = nil
 	p.startedCTEs = nil
 	p.Notices = nil

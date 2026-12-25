@@ -3438,6 +3438,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	if err != nil {
 		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 	}
+	executor.BorrowRows(op) // the loop below writes each row before the next
 	if err := op.Open(ctx); err != nil {
 		_ = op.Close()
 		if errors.Is(err, executor.ErrSelfTerminate) {
