@@ -56,6 +56,12 @@ func sendValue(ctx *Context, t catalog.Type, d Datum) ([]byte, error) {
 	if _, ok := lookupRangeTypeForIO(name, ctx); ok {
 		return rangeSend(ctx, name, d)
 	}
+	if ct := baseTypeNamed(ctx, name); ct != nil {
+		if err := checkBinaryText(ctx, ct, ct.Base.Send, "output", "send"); err != nil {
+			return nil, err
+		}
+		return []byte(d.StringValue()), nil
+	}
 	if !hasBinaryForm(ctx, name) {
 		return nil, noBinaryForm(t)
 	}
@@ -109,10 +115,45 @@ func recvValue(ctx *Context, t catalog.Type, payload []byte) (Datum, error) {
 		_, err := enumIn(ctx, et, string(payload), 0)
 		return NewStringDatum(string(payload)), err
 	}
+	if ct := baseTypeNamed(ctx, name); ct != nil {
+		if err := checkBinaryText(ctx, ct, ct.Base.Receive, "input", "recv"); err != nil {
+			return NullDatum, err
+		}
+		return copyBinaryToDatum(catalog.Type{Name: "text"}, payload)
+	}
 	if !hasBinaryForm(ctx, name) {
 		return NullDatum, noBinaryForm(t)
 	}
 	return copyBinaryToDatum(t, payload)
+}
+
+// baseTypeNamed is the base type a user made with name, or nil. hstore is one with values of
+// its own.
+func baseTypeNamed(ctx *Context, name string) *catalog.CompositeType {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || isHstoreTypeName(name) {
+		return nil
+	}
+	if ct := im.LookupCompositeType(name, ctx.CurrentDatabaseOid); ct != nil && ct.Base != nil {
+		return ct
+	}
+	return nil
+}
+
+// checkBinaryText checks that fn, the send or receive function of ct (getTypeBinaryOutputInfo,
+// getTypeBinaryInputInfo), is one of a string type, whose binary form is the text. goopg keeps
+// the values of a user's base type as text and cannot run another one.
+func checkBinaryText(ctx *Context, ct *catalog.CompositeType, fn uint32, direction, suffix string) error {
+	if fn == 0 {
+		return &ExecError{Code: "42883", Message: fmt.Sprintf("no binary %s function available for type %s", direction, formatTypeWithTypmod(ctx, ct.OID, -1))}
+	}
+	if r := routineRegistry(ctx).LookupByOID(fn); r != nil && r.Language == "internal" {
+		switch strings.TrimSuffix(strings.TrimSpace(r.Body), suffix) {
+		case "varchar", "text", "bpchar", "unknown":
+			return nil
+		}
+	}
+	return noBinaryForm(catalog.Type{Name: ct.Name})
 }
 
 // hasBinaryForm reports a type that datumToCopyBinary and copyBinaryToDatum know, or an enum.

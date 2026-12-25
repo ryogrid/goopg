@@ -67,6 +67,34 @@ func TestPort_CopyBinaryTypes(t *testing.T) {
 			t.Errorf("%s: read %s, want %s", query, got, want)
 		}
 	}
+	// A base type of a user is sent by the function it names.
+	for _, q := range []string{
+		`create type mv`,
+		`create function mvin(cstring, oid, integer) returns mv language internal immutable strict as 'varcharin'`,
+		`create function mvout(mv) returns cstring language internal immutable strict as 'varcharout'`,
+		`create type mv (input = mvin, output = mvout)`,
+		`create table of_mv (a mv)`,
+		`insert into of_mv values ('a')`,
+	} {
+		exec(q)
+	}
+	fails := func(q, want string) {
+		t.Helper()
+		if _, err := db.Exec(q); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %s", q, err, want)
+		}
+	}
+	fails(`copy of_mv to '`+file+`' (format binary)`, "no binary output function available for type mv")
+	exec(`copy (select 'a'::text) to '` + file + `' (format binary)`)
+	fails(`copy of_mv from '`+file+`' (format binary)`, "no binary input function available for type mv")
+	for _, q := range []string{
+		`create function mvsend(mv) returns bytea language internal stable strict as 'varcharsend'`,
+		`create function mvrecv(internal, oid, integer) returns mv language internal stable strict as 'varcharrecv'`,
+		`alter type mv set (send = mvsend, receive = mvrecv)`,
+	} {
+		exec(q)
+	}
+	roundTrip(`a mv, b mv`, `select 'a'::mv, null::mv`, "00020000000161ffffffff")
 	for _, tc := range []struct{ columns, query, want string }{
 		{`c c2`,
 			`select row(1,'x',null,'2020-01-01')::c2`,
