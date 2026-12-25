@@ -257,7 +257,13 @@ func hideStatementScope(cat catalog.Catalog) func() {
 	}
 	ctes, parent, analyzerScope := st.ctes, st.parent, st.analyzerOuterScope
 	st.ctes, st.parent, st.analyzerOuterScope = nil, nil, nil
-	return func() { st.ctes, st.parent, st.analyzerOuterScope = ctes, parent, analyzerScope }
+	// Each reference to a view has WITH queries of its own; the parsed query is shared.
+	declarations := st.declarations
+	st.declarations = nil
+	return func() {
+		st.ctes, st.parent, st.analyzerOuterScope = ctes, parent, analyzerScope
+		st.declarations = declarations
+	}
 }
 
 // HasForeignCtid reports whether rows under root can carry the identity of a
