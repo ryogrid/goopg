@@ -359,13 +359,7 @@ func (h *gmHeap) Pop() any {
 
 func (o *gatherMergeOp) runWorker(idx int, wctx *Context) error {
 	// EX0-03b: worker instrumented site — fresh table into slot idx.
-	// The channel MUST be closed on EVERY exit path, and therefore before the
-	// first `return`: Close drains with `for range ch`, which ends only when
-	// someone closes it. With the close deferred after the build and Open
-	// below, a failure in either left a live channel with no closer and the
-	// statement parked forever inside Close at 0% CPU with the real error
-	// never reaching the client. That is exactly M0127-P5.9's Q17 "hang",
-	// which gatherOp fixed (startChannelCloser) and this sibling did not.
+	// Closed on every exit path: the leader waits for rows of this worker.
 	defer close(o.chans[idx])
 	child, err := o.buildChildForSlot(idx, wctx)
 	if err != nil {
@@ -497,7 +491,10 @@ func (o *gatherMergeOp) advanceRow(src *gmSource) (bool, error) {
 		return true, nil
 	}
 	for len(src.pending) == 0 {
-		batch, ok := <-src.ch
+		batch, ok, err := receiveRow(o.ctx, src.ch)
+		if err != nil {
+			return false, err
+		}
 		if !ok {
 			src.live = false
 			return false, nil
@@ -645,9 +642,7 @@ func (o *gatherMergeOp) Close() error {
 		}
 	}
 
-	// Same ordering as gatherOp.Close, and for the same reason: cancel, then
-	// DRAIN so a worker blocked mid-send can observe it, then join. The
-	// group==nil guard is gatherOp.Close's: a Merge that was never Opened
+	// As in gatherOp.Close: a Merge that was never Opened
 	// (e.g. a child of a shared hash build's build side, Closed but never
 	// Opened by a cooperative producer) launched nothing, and cancelling a
 	// nil group is a nil-pointer panic that then cancels sibling producers
@@ -656,12 +651,7 @@ func (o *gatherMergeOp) Close() error {
 		return nil
 	}
 	o.selfCancelled = true
-	o.group.Cancel()
-	for _, ch := range o.chans {
-		for range ch { //nolint:revive // draining for shutdown
-		}
-	}
-	err := o.group.Wait()
+	err := o.group.Shutdown()
 
 	// EX0-03b (new): fold the per-site fresh tables post-join (the Wait
 	// above supplies the happens-before edge) into the Context-keyed
