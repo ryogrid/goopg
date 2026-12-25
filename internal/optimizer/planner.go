@@ -7521,7 +7521,11 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	if !appendrelSubquery && subqueryHasNoPartialPaths(rv.Subquery) {
 		markPartialWall(inner)
 	}
-	if !appendrelSubquery && derivedSubqueryNeedsScan(rv.Subquery, inner) {
+	needsScan := !appendrelSubquery && derivedSubqueryNeedsScan(rv.Subquery, inner)
+	if needsScan || appendrelSubquery {
+		markForeignOutputsOf(inner, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema, cat)
+	}
+	if needsScan {
 		inner = &SubqueryScan{pos: rv.Pos(), Alias: rv.Alias, Child: inner, schema: schema, src: sourceIdx,
 			resjunk: selectHasResjunk(rv.Subquery)}
 		if partialWallAt(inner.(*SubqueryScan).Child) {
@@ -7540,7 +7544,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// shared.
 		inner = projectWithSchema(p, schema)
 		if !appendrelSubquery {
-			markForeignLeavesOf(p, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema)
+			markForeignLeavesOf(p, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema, cat)
 		}
 	} else if !appendrelSubquery && !sameNames(inner.Output(), schema) {
 		inner = &Project{pos: rv.Pos(), Child: inner, Targets: columnRefsOf(inner.Output()), schema: schema}
@@ -7684,6 +7688,10 @@ func derivedSubqueryNeedsScan(s *parser.SelectStmt, inner Node) bool {
 		s.With != nil || len(s.Locking) > 0 {
 		return true
 	}
+	return derivedSubqueryComputes(inner)
+}
+
+func derivedSubqueryComputes(inner Node) bool {
 	return subqueryPlanContains(inner, func(n Node) bool {
 		switch n.(type) {
 		case *Aggregate, *WindowAgg, *ProjectSet:

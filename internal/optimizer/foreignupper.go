@@ -226,8 +226,9 @@ func foreignInputOf(n Node) *upperInput {
 		}
 		cols := make([]Expr, len(x.Targets))
 		for i, t := range x.Targets {
+			// PostgreSQL does not pull up a subquery with a volatile output.
 			moved, ok := replaceColumns(t, in.cols)
-			if !ok {
+			if !ok || targetIsVolatile(t, in.ctx.Env.Cat) {
 				return nil
 			}
 			cols[i] = moved
