@@ -129,8 +129,8 @@ func minmaxInitPlan(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catal
 		// An index on it is what gives the order.
 		indexed := false
 		forEachPlanNode(child, func(n Node) bool {
-			if id := scanIdentityOf(n); id != nil && id.table != nil {
-				indexed = indexed || slices.ContainsFunc(plannerIndexes(cat, id.table), func(idx *catalog.Index) bool {
+			if table := scanTable(n); table != nil {
+				indexed = indexed || slices.ContainsFunc(plannerIndexes(cat, table), func(idx *catalog.Index) bool {
 					return slices.Contains(idx.Columns, "")
 				})
 			}
