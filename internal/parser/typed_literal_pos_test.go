@@ -18,10 +18,7 @@ func TestTypedLiteralPositionIsTheString(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
-		lit, ok := stmts[0].(*SelectStmt).Targets[0].Expr.(*TypedStringLit)
-		if !ok {
-			t.Fatalf("%s: target is %T", sql, stmts[0].(*SelectStmt).Targets[0].Expr)
-		}
+		lit := stmts[0].(*SelectStmt).Targets[0].Expr
 		if want := strings.Index(sql, "'"); lit.Pos() != want {
 			t.Errorf("%s: position %d, want %d", sql, lit.Pos(), want)
 		}

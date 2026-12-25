@@ -18573,7 +18573,7 @@ func encodeTypmod(typeName string, typmods []int64) int64 {
 	switch typeName {
 	case "numeric", "decimal":
 		if len(typmods) >= 2 {
-			return (typmods[0] << 16) | typmods[1]
+			return (typmods[0] << 16) | typmods[1]&0xffff
 		} else if len(typmods) == 1 {
 			// numeric(p) is scale 0 (numerictypmodin): pack (p<<16)|0, the
 			// layout every reader decodes. A bare p read back as the
@@ -18912,7 +18912,7 @@ func castTypmodArgs(typeName string, typmod int64) []int64 {
 	switch typeName {
 	case "numeric", "decimal":
 		if typmod >= 1<<16 {
-			return []int64{typmod >> 16, typmod & 0xffff}
+			return []int64{typmod >> 16, int64(int16(typmod))}
 		}
 		return []int64{typmod}
 	case "interval":

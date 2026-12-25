@@ -4532,10 +4532,7 @@ type CreateTypeStmt struct {
 	CompositeFields []TypeField
 	// IsRange marks `CREATE TYPE name AS RANGE (subtype = ..., ...)`. `subtype`,
 	// `multirange_type_name`, `subtype_opclass`, and `collation` are captured
-	// and applied; `canonical`/`subtype_diff` are parsed (so they don't break
-	// the statement) but not yet applied — they require pre-created shell-type
-	// + function-signature validation support goopg doesn't have yet. DU-002
-	// (M0110-0001, slice 429 follow-up sub-item (a)).
+	// and applied. DU-002 (M0110-0001).
 	IsRange bool
 	// RangeSubtype is the space-joined subtype type-name tokens as written
 	// (e.g. "int4", "timestamp with time zone").
@@ -4554,6 +4551,9 @@ type CreateTypeStmt struct {
 	// qualification dropped). Empty means "use the subtype's own default
 	// collation" (or InvalidOid for a non-collatable subtype).
 	RangeCollationName string
+	// RangeCanonical and RangeSubtypeDiff are names of functions.
+	RangeCanonical   string `dump:"omitempty"`
+	RangeSubtypeDiff string `dump:"omitempty"`
 	// HasOptions marks the "base type" stub form `CREATE TYPE name (opt =
 	// val, ...)` — as opposed to the bare shell form `CREATE TYPE name;`
 	// with no parenthesized option list. PG's DefineType (typecmds.c

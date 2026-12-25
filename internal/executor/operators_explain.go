@@ -7591,7 +7591,7 @@ func castTypeName(name string, typmod int64) (string, bool) {
 	case "numeric", "decimal":
 		switch {
 		case typmod >= 1<<16:
-			return fmt.Sprintf("numeric(%d,%d)", typmod>>16, typmod&0xffff), true
+			return fmt.Sprintf("numeric(%d,%d)", typmod>>16, int16(typmod)), true
 		case typmod > 0:
 			return fmt.Sprintf("numeric(%d)", typmod), true
 		}

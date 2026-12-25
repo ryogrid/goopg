@@ -2552,7 +2552,7 @@ func pgTypeArgsFromTypmod(baseOID uint32, typmod int64) []int64 {
 		}
 		raw := typmod - 4
 		precision := (raw >> 16) & 0xffff
-		scale := raw & 0xffff
+		scale := raw&0x7ff ^ 1024 - 1024 // 11 bits with sign
 		if scale != 0 {
 			return []int64{precision, scale}
 		}

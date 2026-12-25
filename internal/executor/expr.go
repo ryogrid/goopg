@@ -21169,7 +21169,7 @@ func formatTypeOID(typeOID, typmod int64) string {
 		if typmod >= 4 {
 			m := typmod - 4
 			precision := (m >> 16) & 0xffff
-			scale := m & 0xffff
+			scale := m&0x7ff ^ 1024 - 1024 // 11 bits with sign
 			return fmt.Sprintf("numeric(%d,%d)", precision, scale)
 		}
 		return "numeric"
