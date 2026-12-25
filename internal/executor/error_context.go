@@ -298,7 +298,8 @@ func (f *plpgsqlFrame) assignError(ctx *Context, e parser.Expr, err error) error
 	var ee *ExecError
 	src := f.exprContext(e)
 	if src == nil || src.what != "PL/pgSQL assignment" || !errors.As(err, &ee) || ee.contextDone ||
-		ee.Code == "23514" || ee.Code == "23502" { // a domain is not checked in planning
+		ee.Code == "23514" || ee.Code == "23502" || // a domain is not checked in planning
+		rowElements(e) != nil {
 		return ctx.withErrContext(err)
 	}
 	pe, lerr := lowerPLpgSQLExpr(e, f)

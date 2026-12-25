@@ -3155,7 +3155,12 @@ func evalExprWithCatalog(e parser.Expr, ctx *Context, cat catalog.Catalog, plann
 // float8. whole is false for a field or an element.
 func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, ctx *Context, whole bool) (Datum, error) {
 	frame.bindCatalog(ctx)
-	v, pe, from, err := evalPLpgSQLTyped(castRowAssigned(e, typ, ctx), frame, ctx)
+	if elems := rowElements(e); elems != nil && !typ.IsArray {
+		if fields, ok := compositeCastTarget(ctx, typ.Name); ok {
+			return assignRowConstructor(elems, fields, frame, ctx)
+		}
+	}
+	v, pe, from, err := evalPLpgSQLTyped(e, frame, ctx)
 	if err != nil {
 		return v, err
 	}
@@ -3175,28 +3180,57 @@ func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, c
 	return assignNested(pe, v, typ, ctx)
 }
 
-// castRowAssigned casts a ROW constructor to the composite type typ, if it has as
-// many fields: the types of the fields are known here only.
-func castRowAssigned(e parser.Expr, typ catalog.Type, ctx *Context) parser.Expr {
+// rowElements are the elements of a ROW constructor, nil for any other expression.
+func rowElements(e parser.Expr) []parser.Expr {
 	var elems []parser.Expr
 	switch x := e.(type) {
 	case *parser.RowExpr:
 		elems = x.Elems
 	case *parser.FuncCall:
 		if x.Name.Schema != "" || !strings.EqualFold(x.Name.Name, "row") {
-			return e
+			return nil
 		}
 		elems = x.Args
-	default:
-		return e
-	}
-	if fields, ok := compositeCastTarget(ctx, typ.Name); !ok || typ.IsArray || len(fields) != len(elems) {
-		return e
 	}
 	for _, x := range elems {
 		if _, star := x.(*parser.StarExpr); star {
-			return e
+			return nil
 		}
+	}
+	return elems
+}
+
+// assignRowConstructor assigns ROW(elems) to a variable with the given fields one by one,
+// as exec_move_row: a field that is missing is NULL, one too many is dropped.
+func assignRowConstructor(elems []parser.Expr, fields []catalog.Column, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
+	parts := make([]string, len(fields))
+	for i, e := range elems {
+		if i >= len(fields) {
+			if _, err := evalPLpgSQLExpr(e, frame, ctx); err != nil {
+				return NullDatum, err
+			}
+			continue
+		}
+		v, err := evalPLpgSQLAssigned(e, fields[i].Type, frame, ctx, false)
+		if err == nil {
+			v, err = plpgsqlAssignCoerce(v, fields[i].Type, e.Pos(), "assignment", ctx)
+		}
+		if err != nil {
+			return NullDatum, err
+		}
+		if !v.IsNull() {
+			parts[i] = recordFieldQuote(recordFieldText(ctx, fields[i].Type, v))
+		}
+	}
+	return NewStringDatum("(" + strings.Join(parts, ",") + ")"), nil
+}
+
+// castRowAssigned casts a ROW constructor to the composite type typ, if it has as
+// many fields: the types of the fields are known here only.
+func castRowAssigned(e parser.Expr, typ catalog.Type, ctx *Context) parser.Expr {
+	elems := rowElements(e)
+	if fields, ok := compositeCastTarget(ctx, typ.Name); !ok || typ.IsArray || elems == nil || len(fields) != len(elems) {
+		return e
 	}
 	cast := parser.NewCastExpr(e.Pos(), e, parser.ObjectName{Name: typ.Name}, nil)
 	cast.Assignment = true
