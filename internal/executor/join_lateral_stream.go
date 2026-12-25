@@ -148,6 +148,14 @@ func (o *joinOp) openLateral(ctx *Context) error {
 		m.outerSlot = SlotFromRow(o.left.Schema(), nil)
 		bindable.BindLateralOuter(m.outerSlot)
 	}
+	if !m.keepRight {
+		if o.latScans == nil {
+			o.latScans = appendForeignScans([]*optimizer.ForeignScan{}, o.plan.Right)
+		}
+		o.latForeign.end()
+		o.latForeign.begin(ctx, o.latScans)
+		keepHashTables(o.right, true)
+	}
 	o.latStream = m
 	return nil
 }

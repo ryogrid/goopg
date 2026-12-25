@@ -1815,7 +1815,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if err != nil {
 				return catalog.Type{}, err
 			}
-			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
+			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !isMoneyType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
 				return catalog.Type{}, noFunction(x, scopeCatalog(ctx), argTyp)
 			}
 			if argTyp.Name == "unknown" {
@@ -2040,7 +2040,7 @@ func analyzeWindowFuncCall(x *parser.FuncCall, ctx *scope) (catalog.Type, error)
 		case "count":
 			retType = catalog.Type{Name: "int8"}
 		case "sum":
-			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
+			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !isMoneyType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
 				return catalog.Type{}, noFunction(x, scopeCatalog(ctx), argTyp)
 			}
 			if argTyp.Name == "unknown" {
@@ -4493,6 +4493,7 @@ func arrayConstructorType(elems []catalog.Type) catalog.Type {
 func isIntervalType(t catalog.Type) bool {
 	return strings.EqualFold(t.Name, "interval") && !t.IsArray
 }
+func isMoneyType(t catalog.Type) bool { return strings.EqualFold(t.Name, "money") && !t.IsArray }
 
 // rowFields are the columns that `(e).*` stands for, as ExpandRowReference finds
 // them; false if the type of e is not known here.
