@@ -30,7 +30,7 @@ select sum(extract(year from d)),avg(extract(year from d)), pg_typeof(sum(extrac
  4041 | 2020.5000000000000000 | numeric
 (1 row)
 
-select extract(year from d)%7, -extract(year from d), extract(year from d)*1.5, extract(year from d)=2021, extract(year from d)::int/2, case when d>'2020-5-5' then extract(year from d) else 1 end/2, coalesce(extract(year from d),1)/2 from (values(date '2021-3-4'),(date '2020-3-4')) v(d);
+select extract(year from d)%7, -extract(year from d), extract(year from d)*1.5, extract(year from d)=2021, extract(year from d)::int/2, case when d>'2020-5-5' then extract(year from d) else 1.0 end/2, coalesce(extract(year from d),1)/2 from (values(date '2021-3-4'),(date '2020-3-4')) v(d);
  ?column? | ?column? | ?column? | ?column? | ?column? |        ?column?        |       ?column?        
 ----------+----------+----------+----------+----------+------------------------+-----------------------
         5 |    -2021 |   3031.5 | t        |     1010 |  1010.5000000000000000 | 1010.5000000000000000

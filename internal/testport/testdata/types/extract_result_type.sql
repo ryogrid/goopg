@@ -5,7 +5,7 @@ create table xx as select extract(year from d) y, extract(second from d::timesta
 select attname, atttypid::regtype from pg_attribute where attrelid='xx'::regclass and attnum>0 order by attnum;
 select * from xx;
 select sum(extract(year from d)),avg(extract(year from d)), pg_typeof(sum(extract(year from d))) from (values(date '2021-3-4'),(date '2020-3-4')) v(d);
-select extract(year from d)%7, -extract(year from d), extract(year from d)*1.5, extract(year from d)=2021, extract(year from d)::int/2, case when d>'2020-5-5' then extract(year from d) else 1 end/2, coalesce(extract(year from d),1)/2 from (values(date '2021-3-4'),(date '2020-3-4')) v(d);
+select extract(year from d)%7, -extract(year from d), extract(year from d)*1.5, extract(year from d)=2021, extract(year from d)::int/2, case when d>'2020-5-5' then extract(year from d) else 1.0 end/2, coalesce(extract(year from d),1)/2 from (values(date '2021-3-4'),(date '2020-3-4')) v(d);
 select extract(year from d)/2, count(*) from (values(date '2021-3-4'),(date '2020-3-4')) v(d) group by 1 order by 1;
 select extract(year from d) as y from (values(date '2021-3-4'),(date '2020-3-4')) v(d) union select 5 order by 1;
 select extract(year from d)||'a', extract(year from d) in (2021,5), extract(year from d) between 2020.5 and 2022, array[extract(year from d)] from (values(date '2021-3-4'),(null)) v(d);
