@@ -256,6 +256,9 @@ func absorbableLeafCond(n Node) (Node, Expr, bool) {
 func scanIdentityOf(n Node) *scanIdentity {
 	switch s := n.(type) {
 	case *SeqScan:
+		if s.TableSample != nil {
+			return nil // a sample is read only by its own scan (set_tablesample_rel_pathlist)
+		}
 		return &scanIdentity{
 			pos:                   s.Pos(),
 			table:                 s.Table,

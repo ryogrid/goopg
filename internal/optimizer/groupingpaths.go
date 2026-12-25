@@ -1341,7 +1341,7 @@ func indexOrderedAggInput(aggNode *Aggregate, child Node, cat catalog.Catalog) (
 		clone.Child = filtClone
 	}
 	seqScan, ok := scanChild.(*SeqScan)
-	if !ok || seqScan.Table == nil {
+	if !ok || seqScan.Table == nil || seqScan.TableSample != nil {
 		return nil, nil, false
 	}
 	for _, idx := range plannerIndexes(cat, seqScan.Table) {

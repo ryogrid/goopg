@@ -14098,7 +14098,7 @@ func seqWinsEqualityProbe(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.
 func planIsBareSeqScanTree(n Node) bool {
 	switch x := n.(type) {
 	case *SeqScan:
-		return true
+		return x.TableSample == nil
 	case *Filter:
 		return planIsBareSeqScanTree(x.Child)
 	case *Project:
@@ -22247,7 +22247,7 @@ func tryPromoteOrderedIndexOnlyScan(proj *Project, cat catalog.Catalog) Node {
 		return proj
 	}
 	seqScan, ok := sort.Child.(*SeqScan)
-	if !ok || seqScan.Table == nil {
+	if !ok || seqScan.Table == nil || seqScan.TableSample != nil {
 		return proj
 	}
 	// Every ORDER BY key must be a plain column reference, ascending, NULLS LAST.
