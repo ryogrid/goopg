@@ -3790,7 +3790,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	if agg != nil {
 		noteGrouping(out, agg.node)
 	}
-	if minmax != nil && legacyDisplayCostOf(minmax).TotalCost <= legacyDisplayCostOf(out).TotalCost {
+	if minmax != nil && cheaperPlan(minmax, out) {
 		out = minmax
 	} else if minmax != nil && !holdsNode(out, minmaxResult) { // createDistinctPaths can have taken it
 		dropRTEs(cat, minmaxRTEs)
@@ -5133,6 +5133,27 @@ func holdsNode(root, n Node) bool {
 		return !found
 	})
 	return found
+}
+
+// cheaperPlan compares as add_path does: disabled nodes first. Those of InitPlans
+// count, as in create_minmaxagg_path.
+func cheaperPlan(a, b Node) bool {
+	if da, db := disabledPlanNodes(a), disabledPlanNodes(b); da != db {
+		return da < db
+	}
+	return legacyDisplayCostOf(a).TotalCost <= legacyDisplayCostOf(b).TotalCost
+}
+
+func disabledPlanNodes(root Node) int {
+	n := 0
+	forEachPlanNodeDeep(root, func(x Node) {
+		if c, ok := x.(PlanCostCarrier); ok {
+			if cost, set := c.PlanCostInfo(); set && cost.Disabled {
+				n++
+			}
+		}
+	})
+	return n
 }
 
 func (s *rtableScope) nextRTID() int32 {
