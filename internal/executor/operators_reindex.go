@@ -391,7 +391,7 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	if err := o.setIndexRelfilenode(idx, idxRel, newRel, scheduled); err != nil {
 		return err
 	}
-	return o.markRebuiltIndexValid(idx)
+	return o.markRebuiltIndexValid(idx, dop.brokenHotChain)
 }
 
 // setIndexRelfilenode points idx at the file newRel REINDEX just built and
@@ -426,14 +426,26 @@ func (o *reindexOp) setIndexRelfilenode(idx *catalog.Index, oldRel, newRel stora
 // markRebuiltIndexValid is reindex_index's flag repair: an index rebuilt in
 // full is ready and valid again, whatever a failed CREATE INDEX CONCURRENTLY
 // left it as (index_set_state_flags). M0148-0001c3a8a.
-func (o *reindexOp) markRebuiltIndexValid(idx *catalog.Index) error {
-	if !idx.Invalid && !idx.NotReady && !idx.OutdatedRow {
+//
+// An index that was maintained had the same key for all versions in a HOT chain,
+// so brokenChain only matters for one that was not.
+func (o *reindexOp) markRebuiltIndexValid(idx *catalog.Index, brokenChain bool) error {
+	bad := idx.Invalid || idx.NotReady || idx.OutdatedRow
+	if !bad && (idx.CheckXmin == 0 || brokenChain) {
 		return nil
 	}
-	invalid, notReady, outdated, order := idx.Invalid, idx.NotReady, idx.OutdatedRow, idx.Order
+	invalid, notReady, outdated, order, checkXmin := idx.Invalid, idx.NotReady, idx.OutdatedRow, idx.Order, idx.CheckXmin
 	recordCatalogUndo(o.ctx, func() {
-		idx.Invalid, idx.NotReady, idx.OutdatedRow, idx.Order = invalid, notReady, outdated, order
+		idx.Invalid, idx.NotReady, idx.OutdatedRow, idx.Order, idx.CheckXmin = invalid, notReady, outdated, order, checkXmin
 	})
+	if !brokenChain {
+		idx.CheckXmin = 0
+	} else {
+		if err := o.ctx.MaterializeWriterXID(); err != nil {
+			return err
+		}
+		setIndexCheckXmin(o.ctx, idx, effectiveWriterXID(o.ctx))
+	}
 	idx.Invalid, idx.NotReady, idx.OutdatedRow, idx.Order = false, false, false, nil
 	if !catalogHeapSyncAvailable(o.ctx) {
 		return nil
@@ -595,7 +607,7 @@ func (o *reindexOp) adoptShadow(idx *catalog.Index, idxRel storage.RelFileNode, 
 		if err := o.setIndexRelfilenode(idx, idxRel, shadow.rel, shadow.scheduled); err != nil {
 			return err
 		}
-		return o.markRebuiltIndexValid(idx)
+		return o.markRebuiltIndexValid(idx, shadow.brokenHotChain)
 	}
 	oldOID := idx.OID
 	var constraints []Row
@@ -653,7 +665,7 @@ func (o *reindexOp) adoptShadow(idx *catalog.Index, idxRel storage.RelFileNode, 
 	if o.ctx.TxnMgr != nil {
 		o.ctx.TxnMgr.SetRelcacheInvalPending()
 	}
-	return o.markRebuiltIndexValid(idx)
+	return o.markRebuiltIndexValid(idx, shadow.brokenHotChain)
 }
 
 // stampIndexRowsForIndexOID deletes the pg_index heap row of index oid in
@@ -869,16 +881,17 @@ func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (indexShadow, 
 			return indexShadow{}, &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
 		}
 	}
-	return indexShadow{rel: shadowRel, built: true, scheduled: scheduled}, nil
+	return indexShadow{rel: shadowRel, built: true, scheduled: scheduled, brokenHotChain: dop.brokenHotChain}, nil
 }
 
 // indexShadow is one REINDEX CONCURRENTLY copy: the file it was built into,
 // whether one was built at all (non-btree indexes have no file), and whether
 // its removal at abort is scheduled (createdRelationStorage).
 type indexShadow struct {
-	rel       storage.RelFileNode
-	built     bool
-	scheduled bool
+	rel            storage.RelFileNode
+	built          bool
+	scheduled      bool
+	brokenHotChain bool
 }
 
 // removeShadowFile best-effort removes a shadow file built by

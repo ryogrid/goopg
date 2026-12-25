@@ -522,6 +522,12 @@ func New(cfg Config) *Server {
 	// Initialize plan cache when storage handles are present (M0098-0005).
 	if cfg.hasStorage() {
 		s.pc = newPlanCache()
+		if im, ok := cfg.Catalog.(*catalog.InMemory); ok {
+			s.pc.personal = im.IndexesHeldBack
+		}
+		if im, ok := cfg.Catalog.(*catalog.InMemory); ok {
+			s.pc.personal = im.IndexesHeldBack
+		}
 	}
 	// M0100-0006b: wire spec-insert registry cleanup on transaction end.
 	if cfg.TxnMgr != nil {
