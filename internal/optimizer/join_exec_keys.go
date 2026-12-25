@@ -216,6 +216,17 @@ func isBlankPaddedType(t catalog.Type) bool {
 	return t.Name == "bpchar" || t.Name == "character" || t.Name == "char" && len(t.Args) > 0
 }
 
+// unpadded casts an argument of type char(n) to the text that the function takes.
+func unpadded(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	if t := exprType(e); t.IsArray || !isBlankPaddedType(t) {
+		return e
+	}
+	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: "text", SourceType: "bpchar", Explicit: true}
+}
+
 // isHashSafeTypeName whitelists the types whose datumKey encoding is a
 // faithful equality encoding.
 //
