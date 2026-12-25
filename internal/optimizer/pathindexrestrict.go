@@ -183,6 +183,10 @@ func restrictionSkipRun(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.In
 	return clauses, skip
 }
 
+// lossyKeyType says that the index key of the type does not give the value back
+// (indexKeyColumnIsDecodable in the executor).
+func lossyKeyType(name string) bool { return name == "interval" || name == "jsonb" }
+
 // restrictionSkipRange is PG 18's skip scan with a RANGE on a non-leading
 // column (M0148-0001c3a4 (j)): `tenthous < 2` on (thousand, tenthous) is an
 // index qual, with a skip array over thousand (nbtpreprocesskeys.c
@@ -201,7 +205,7 @@ func restrictionSkipRange(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.
 		if idx.Columns[pos] == "" {
 			return nil, 0
 		}
-		if col, ok := tableColumnByName(tbl, idx.Columns[pos]); !ok || col.Type.Name == "interval" {
+		if col, ok := tableColumnByName(tbl, idx.Columns[pos]); !ok || lossyKeyType(col.Type.Name) {
 			return nil, 0
 		}
 		if restrictionEqualityOn(cat, tbl, idx, pos, conjuncts) != nil ||
