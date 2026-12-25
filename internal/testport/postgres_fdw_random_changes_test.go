@@ -165,6 +165,9 @@ func (n changeNodes) run(s randomChanges) []changeAnswer {
 			continue
 		}
 		if _, err := fmt.Sscanf(line, "#%d %s", &i, &cur.code); err == nil && i == at {
+			if strings.Contains(cur.message, "statement timeout") {
+				cur.code = "57014" // of one statement of a step
+			}
 			if cur.sql = asked[i]; cur.code == "00000" {
 				cur.message = ""
 			}

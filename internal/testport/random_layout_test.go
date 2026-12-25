@@ -213,20 +213,45 @@ func (m *layoutMaker) step(c *choices) string {
 	case kind < 12:
 		return m.setting()
 	case kind < 32:
-		return m.groups()
+		return m.wrapped(m.groups())
 	case kind < 48:
-		return m.windows()
+		return m.wrapped(m.windows())
 	case kind < 62:
 		q := m.maker()
 		q.budget = 6
 		sql, _ := q.query(nil, 1+c.n(3), nil, true)
-		return sql
+		return m.wrapped(sql)
 	case kind < 82:
 		q := m.maker()
 		sql, _ := m.change(q, m.target(q), true)
+		if m.rare(10) {
+			sql = prepared(sql)
+		}
 		return sql
 	}
 	return m.changes()
+}
+
+// wrapped is the query sql, or a view, prepared statement or cursor of it. If one
+// cannot be made, the last statement fails, too.
+func (m *layoutMaker) wrapped(sql string) string {
+	query, mark, _ := strings.Cut(sql, "/*")
+	if mark != "" {
+		mark = "/*" + mark
+	}
+	switch kind := m.n(10); {
+	case kind < 5:
+		return sql
+	case kind < 7:
+		return "drop view if exists qv; create view qv as " + query + "; select * from qv" + mark
+	case kind < 9:
+		return prepared(query) + mark
+	}
+	return "declare qc cursor with hold for " + query + "; fetch 3 from qc; fetch all from qc; close qc" + mark
+}
+
+func prepared(sql string) string {
+	return "deallocate all; prepare qp as " + sql + "; execute qp; execute qp"
 }
 
 func (m *layoutMaker) setting() string {
