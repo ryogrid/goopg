@@ -138,3 +138,11 @@ INSERT INTO empty VALUES (1);
 DELETE FROM empty;
 VACUUM FULL empty;
 SELECT pg_relation_size('empty'), count(*) FROM empty;
+-- the options that leave out the table or its TOAST relation
+CREATE TABLE vt (a int, b text); INSERT INTO vt VALUES (1, 'x');
+SELECT relfilenode AS f FROM pg_class WHERE relname = 'vt' \gset
+VACUUM (PROCESS_MAIN FALSE, FULL) vt;
+SELECT relfilenode = :f AS same FROM pg_class WHERE relname = 'vt';
+VACUUM (PROCESS_TOAST FALSE, FULL) vt;
+VACUUM (FULL) vt;
+SELECT relfilenode = :f AS same FROM pg_class WHERE relname = 'vt';
