@@ -30,11 +30,11 @@ type compiledCond struct {
 // eval evaluates cond against row.
 func (c *compiledCond) eval(cond optimizer.Expr, row Row, ctx *Context) (Datum, error) {
 	if compiledCondDisabled {
-		return evalExpr(cond, row, ctx)
+		return evalQual(cond, rowSlotView(row), ctx)
 	}
 	if !c.done {
 		c.exprs = c.exprs[:0]
-		c.idx = c.exprs.buildExpr(cond)
+		c.idx = c.exprs.buildQual(cond, nil)
 		c.done = true
 	}
 	c.slot.row = row

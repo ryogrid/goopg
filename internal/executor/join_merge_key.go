@@ -116,7 +116,7 @@ func (o *joinOp) compileMergeExprs() {
 	for i, e := range right {
 		o.mergeKeyNodesR[i] = o.mergeExprs.buildExpr(e)
 	}
-	o.mergeResidualNode = o.mergeExprs.buildExpr(o.mergeResidual)
+	o.mergeResidualNode = o.mergeExprs.buildQual(o.mergeResidual, nil)
 	if o.mergeResidSlot == nil {
 		o.mergeResidSlot = &MaterializedSlot{}
 	}

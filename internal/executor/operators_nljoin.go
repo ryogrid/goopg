@@ -380,7 +380,7 @@ func (o *nestedLoopIndexJoinOp) evalPredicateSlot() (bool, error) {
 	if o.plan.Predicate == nil {
 		return true, nil
 	}
-	v, err := evalExprSlot(o.plan.Predicate, o.virtualOut, o.ctx)
+	v, err := evalQual(o.plan.Predicate, o.virtualOut, o.ctx)
 	if err != nil {
 		return false, err
 	}
