@@ -1223,6 +1223,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			return node, pred, false
 		}
 		bindings[i] = b
+		locals.byBinding[i] = withoutSubqueryChecks(locals.byBinding[i], b)
 		var local Expr
 		if preds := locals.byBinding[i]; len(preds) > 0 {
 			local = combineAnd(preds)

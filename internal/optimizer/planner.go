@@ -1378,7 +1378,9 @@ func wrapSetOpSortLimit(s *parser.SelectStmt, node Node, cat catalog.Catalog, ps
 			if err != nil {
 				return nil, err
 			}
-			keys = append(keys, k)
+			if !repeatsSortKey(keys, k) {
+				keys = append(keys, k)
+			}
 		}
 		// C-17: the ORDERED upper rel, with the same `limit_tuples` bound the
 		// non-set-op ORDER BY site derives (`limitTuplesForOrderedSort`,
@@ -2376,6 +2378,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// M0146-0094: set_append_rel_size's push of the appendrel's
 		// restrictions into its UNION ALL members.
 		s = pushWhereQualsIntoUnionAllItems(s, cat, scope)
+		s = pushValuesIntoSublinks(s, cat, scope)
 		s = pushWhereQualsIntoSubqueries(s, cat, scope)
 		node, ctx, err = planFromClause(s, cat, plannerSet, scope)
 		if err != nil {
@@ -3152,6 +3155,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	if len(s.OrderBy) > 0 && (selectSrfPending == nil || selectSrfPreSort) {
 		// Normal path OR SRF pre-sort path.
 		keys = make([]SortKey, 0, len(items.OrderBy))
+		var keyClasses []int // of columns that are equal in every row
 		for i, sb := range items.OrderBy {
 			// The names are resolved BEFORE the column resolver, so the
 			// post-aggregate path sees the same parser.Expr that built the
@@ -3182,8 +3186,12 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 					return nil, err
 				}
 			}
-			if i >= written && hasSortKey(keys, k) {
-				continue
+			class, ofClass := itemClass(expr, s, classes, fromCtx)
+			if i >= written && hasSortKey(keys, k) || repeatsSortKey(keys, k) || ofClass && sortsByDefault(k) && slices.Contains(keyClasses, class) {
+				continue // pathkey_is_redundant
+			}
+			if ofClass && sortsByDefault(k) {
+				keyClasses = append(keyClasses, class)
 			}
 			keys = append(keys, k)
 			keyExprs = append(keyExprs, expr)
@@ -3286,7 +3294,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				if err != nil {
 					return nil, err
 				}
-				if i >= written && hasSortKey(keys, k) {
+				if i >= written && hasSortKey(keys, k) || repeatsSortKey(keys, k) {
 					continue
 				}
 				keys = append(keys, k)
@@ -3691,7 +3699,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				if err != nil {
 					return nil, err
 				}
-				outerKeys = append(outerKeys, k)
+				if !repeatsSortKey(outerKeys, k) {
+					outerKeys = append(outerKeys, k)
+				}
 			}
 		}
 		// M0141-S2b-4d: PG plans DISTINCT over the unsorted input
@@ -10352,7 +10362,9 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			order = append(order, k)
+			if !repeatsSortKey(order, k) {
+				order = append(order, k)
+			}
 		}
 
 		outputSchema := append(Schema(nil), currentCtx.schema...)

@@ -714,6 +714,7 @@ func simplifyExistsQuery(s *parser.SelectStmt, cat catalog.Catalog) (*parser.Sel
 // pullUpFlatExistsBody makes the relations of a simplified EXISTS body leaves of
 // the search.
 func pullUpFlatExistsBody(sub *parser.SelectStmt, negated bool, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
+	sub = pushBodyQuals(sub, parent, cat)
 	bodyCtx, leafScans, leafWidths, onQuals, why, ok := bindPulledBodyScope(sub, parent, cat, ps)
 	if !ok {
 		return nil, "exists-" + why, false
@@ -1024,6 +1025,12 @@ func (ctx *resolveContext) demotePullup(pb *jtPulledBody) bool {
 		ctx.pullupModes[key] = pullupDerived
 	}
 	return true
+}
+
+// pushBodyQuals moves conditions of a body that is pulled up into the views and
+// subqueries of its FROM clause, as planSelect does for a body that is not.
+func pushBodyQuals(sub *parser.SelectStmt, parent *resolveContext, cat catalog.Catalog) *parser.SelectStmt {
+	return pushWhereQualsIntoSubqueries(pushWhereQualsIntoUnionAllItems(sub, cat, parent.rtScope), cat, parent.rtScope)
 }
 
 // bindPulledBodyScope builds the provisional resolve scope for a pulled
@@ -2127,7 +2134,7 @@ func pullUpAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, ps P
 }
 
 func pullUpFlatAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
-	sub := in.Subquery
+	sub := pushBodyQuals(in.Subquery, parent, cat)
 	bodyCtx, leafScans, leafWidths, onQuals, why, ok := bindPulledBodyScope(sub, parent, cat, ps)
 	if !ok {
 		return nil, "any-" + why, false
@@ -2184,7 +2191,7 @@ func pullUpFlatAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, 
 	}
 	return &jtPulledBody{
 		expr:         in,
-		subquery:     sub,
+		subquery:     in.Subquery,
 		jointype:     parser.JoinSemi,
 		leafScans:    leafScans,
 		leafWidths:   leafWidths,

@@ -203,6 +203,13 @@ func TestPort_ExpressionIndex(t *testing.T) {
 	comparePlans(t, "minmax_correlated")
 }
 
+// TestPort_GroupedSubqueryConstant: a constant that WHERE has for a column reaches
+// the grouped subquery of IN, EXISTS and NOT EXISTS, which is not made unique again,
+// and a key of ORDER BY that repeats an earlier one is dropped.
+func TestPort_GroupedSubqueryConstant(t *testing.T) {
+	comparePlans(t, "grouped_subquery_constant")
+}
+
 // TestPort_PartitionConstraintExclusion runs random conditions over the tables of
 // constraint_exclusion.sql, which have random CHECK constraints. A line of
 // constraint_exclusion.txt has the setting of constraint_exclusion, the table, the

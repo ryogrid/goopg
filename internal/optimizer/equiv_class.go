@@ -506,10 +506,19 @@ func isColumnRefEquality(e Expr) (*ColumnRef, *ColumnRef, bool) {
 	// int4 = int8 via implicit cast) stays as a literal
 	// predicate; the join graph still picks it up via the
 	// existing edge-building path.
-	if commonTypeCanonical(l.Type.Name) != commonTypeCanonical(r.Type.Name) {
+	if equalityType(l.Type.Name) != equalityType(r.Type.Name) {
 		return nil, nil, false
 	}
 	return l, r, true
+}
+
+// equalityType is commonTypeCanonical, with text for varchar: PostgreSQL has no
+// other = for it than that of text.
+func equalityType(name string) string {
+	if t := commonTypeCanonical(name); t != "varchar" {
+		return t
+	}
+	return "text"
 }
 
 // ecEquality is isColumnRefEquality widened to the members PG's
@@ -539,7 +548,7 @@ func ecEquality(e Expr) (Expr, Expr, bool) {
 	if lt == "" || rt == "" {
 		return nil, nil, false
 	}
-	if commonTypeCanonical(lt) != commonTypeCanonical(rt) {
+	if equalityType(lt) != equalityType(rt) {
 		// process_equivalence takes members of different types when the
 		// operator belongs to one btree family: int2/int4/int8 share
 		// integer_ops. goopg types an integer literal int8, so Q59's
@@ -612,7 +621,7 @@ func ecMemberIdent(e Expr) (columnIdent, bool) {
 				}
 				src = v.SourceTableIdx
 				cols++
-			case *BinaryOp, *UnaryOp, *CastExpr:
+			case *BinaryOp, *UnaryOp, *CastExpr, *ExtractExpr:
 			case *FuncCall:
 				// ReturnType marks a user's function.
 				if v.ReturnType != "" || v.Op != nil || v.Star || catalog.FuncNameIsVolatile(strings.ToLower(v.Name)) || !parsefunc.IsBuiltinFunction(v.Name) {
