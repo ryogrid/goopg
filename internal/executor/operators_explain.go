@@ -1764,21 +1764,8 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 					}
 				}
 			}
-			for _, sc := range n.SrfCols {
-				if sc.ColIdx != j {
-					continue
-				}
-				if sc.Wrapped || sc.Start == nil || sc.Stop == nil {
-					return nil, false
-				}
-				args := []optimizer.Expr{sc.Start, sc.Stop}
-				if sc.Step != nil {
-					args = append(args, sc.Step)
-				}
-				if sc.Zone != nil {
-					args = append(args, sc.Zone)
-				}
-				return &optimizer.FuncCall{Name: "generate_series", Args: args}, true
+			if columns, _ := n.SetCalls(); columns[j] != nil {
+				return columns[j], true
 			}
 			if j < 0 || j >= len(n.OtherExprs) {
 				return nil, false

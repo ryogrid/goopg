@@ -2864,6 +2864,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
+	if s, node, ctx, err = expandSetsBelow(s, node, ctx, cat); err != nil {
+		return nil, err
+	}
+
 	// S6 (0134-0001 P2) min/max rewrite, forward half: port
 	// preprocess_minmax_aggregates (planagg.c:73) so a bare `min(<col>)`
 	// aggregate becomes `Result → InitPlan → Limit → IndexOnlyScan|SeqScan`,
@@ -3263,7 +3267,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if d := distinctOnBelowSet(items, node, ctx, agg, win); d != nil && selectSrfPreSort {
 			node, distinctDone = d, true
 		}
-		selectSrfPending.Child = node
+		selectSrfPending.Child, selectSrfPending.presorted = node, selectSrfPreSort
 		node = selectSrfPending
 		ps = selectSrfPending
 		ctx = newResolveContext(nil, selectSrfPending.schema, plannerSet)
@@ -11160,7 +11164,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
-		if targetNumber(g, s.Targets) < 0 && holdsSet(r, cat) {
+		if holdsSet(r, cat) {
 			return nil, nil, nil, nil, setBelow(g.Pos(), "GROUP BY")
 		}
 		// A key that is there already groups nothing more (pathkey_is_redundant).

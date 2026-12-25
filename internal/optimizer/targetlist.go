@@ -951,7 +951,9 @@ func entryOf(n Node, i int) (OutputEntry, bool) {
 			return OutputEntry{Expr: x.Rows[0][i], Home: n}, true
 		}
 		return OutputEntry{Column: leafOutput(n, fmt.Sprintf("column%d", i+1))}, true
-	case *ProjectSet, *Merge, *CTEDMLPrefix:
+	case *ProjectSet:
+		return x.entry(i)
+	case *Merge, *CTEDMLPrefix:
 		return none, false
 	}
 	return OutputEntry{Column: leafOutput(n, n.Output()[i].Name)}, true
@@ -1306,7 +1308,11 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 		w.root(x.Child, false)
 		return w.all(n)
 	case *ProjectSet:
-		w.level.unknown = true
+		if !isSelectListProjectSet(x) || ProjectSetNeedsResult(x) {
+			w.level.unknown = true
+			break
+		}
+		out = w.setList(x, need, extra)
 	case *ForeignScan:
 		out = w.foreign(x, need, flags, target)
 	default:

@@ -3215,6 +3215,7 @@ type ProjectSet struct {
 	ChildWidth   int // width of the child schema; base index of wrapped-SRF temp slots
 	EvalRowWidth int // ChildWidth + number of wrapped SRFs (eval-row size)
 	place        *evalPlace // as Project.place, for OtherExprs
+	presorted    bool       // the rows are in the order of ORDER BY
 }
 
 func (n *ProjectSet) Pos() int       { return n.pos }

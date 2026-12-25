@@ -29,7 +29,8 @@ func (w *targetWalker) sortMembers(root Node) {
 		}
 		classes := entryClasses{}
 		w.equalBelow(child, &classes)
-		if len(classes) == 0 {
+		sets := makesSets(child)
+		if len(classes) == 0 && !sets {
 			return
 		}
 		var out []OutputEntry
@@ -39,7 +40,7 @@ func (w *targetWalker) sortMembers(root Node) {
 				continue
 			}
 			at := slices.IndexFunc(list, func(l OutputEntry) bool { return sameEntry(l, e) || classes.equal(l, e) })
-			if at >= 0 && !sameEntry(list[at], e) {
+			if at >= 0 && (sets || !sameEntry(list[at], e)) {
 				if out == nil {
 					out = make([]OutputEntry, len(keys))
 				}
@@ -186,4 +187,18 @@ func (w *targetWalker) equalOnServer(x *ForeignScan, c *FdwRelContext, classes *
 	if j.Type == parser.JoinInner {
 		w.equalOnServer(x, j.Inner, classes)
 	}
+}
+
+// makesSets reports a ProjectSet of the level of n. A key can then be a column of
+// it that sortKeyParts knows no name for.
+func makesSets(n Node) bool {
+	found := false
+	forEachPlanNode(n, func(c Node) bool {
+		if s, ok := c.(*ProjectSet); ok {
+			found = found || !ProjectSetNeedsResult(s)
+		}
+		_, query := c.(*SubqueryScan)
+		return !query && !found
+	})
+	return found
 }
