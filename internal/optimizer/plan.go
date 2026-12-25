@@ -2509,7 +2509,7 @@ func (n *Filter) Output() Schema { return n.Child.Output() }
 // NULL/false result short-circuits the node to emit no rows at all (PG's
 // rs_checkqual latch). Both Child and OneTimeFilter are nil for the plain
 // childless Result (the min/max InitPlan hangs off a SubqueryExpr target, not a
-// child scan — see rewriteMinMaxAggregates); the const-arg rewrite
+// child scan — see minmaxGrouping); the const-arg rewrite
 // (`SELECT max(100) FROM t`) sets both.
 type Result struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
@@ -3218,6 +3218,7 @@ type ProjectSet struct {
 	EvalRowWidth int // ChildWidth + number of wrapped SRFs (eval-row size)
 	place        *evalPlace // as Project.place, for OtherExprs
 	presorted    bool       // the rows are in the order of ORDER BY
+	overSet      bool       // Child has the sets in the arguments of these (selectListSets)
 }
 
 func (n *ProjectSet) Pos() int       { return n.pos }

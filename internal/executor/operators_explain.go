@@ -1590,7 +1590,7 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 			}
 			t := n.Targets[col.Index]
 			// M0148-0001c slice (a): the min/max-rewrite Result's target
-			// (rewriteMinMaxAggregates, planner.go) is a scalar InitPlan
+			// (minmaxGrouping, minmaxagg.go) is a scalar InitPlan
 			// sublink, and PG's targetlist entry there is the initplan
 			// Param, which get_variable/get_special_variable prints
 			// `(InitPlan N).col1`. Hand the sublink to the caller:
@@ -1767,6 +1767,9 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 				}
 			}
 			if columns, _ := n.SetCalls(); columns[j] != nil {
+				if reg != nil {
+					return nameSetsBelow(n, columns[j], reg, reg.names().qualify()), true
+				}
 				return columns[j], true
 			}
 			if j < 0 || j >= len(n.OtherExprs) {
@@ -3025,6 +3028,16 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 				otf = wrapParen(otf)
 			}
 			*rows = append(*rows, Row{NewStringDatum(indent + "One-Time Filter: " + otf)})
+		}
+		if attachedFilter != nil {
+			label, filter := "Filter: ", attachedFilter
+			if p.ComputesMinMax() {
+				label = "One-Time Filter: "
+				if e, ok := optimizer.CloneExprReplacingColumnRefs(filter, func(cr *optimizer.ColumnRef) optimizer.Expr { return p.Targets[cr.Index] }); ok {
+					filter = e
+				}
+			}
+			*rows = append(*rows, Row{NewStringDatum(indent + label + qualText(filter, reg, qualify))})
 		}
 	case *optimizer.Gather:
 		// M0146-0005ai: a Filter folded onto the Gather is the node's own
@@ -5185,6 +5198,8 @@ func forwardedParamNames(e optimizer.Expr, reg *subPlanReg) map[int]string {
 			name = formatExecParamRef(a, reg)
 		case *optimizer.FuncCall: // an aggregate, by expandAggOutputRefsInFilter
 			name = formatExprQual(a, reg, true)
+		case *optimizer.SubqueryExpr: // min or max of an index, in the same place
+			name = formatExprQual(a, reg, true)
 		}
 		if !strings.HasPrefix(name, "$") {
 			if out == nil {
@@ -5396,6 +5411,11 @@ func formatExecParamRef(x *optimizer.ExecParamRef, reg *subPlanReg) string {
 		for ; at != nil; at = passedRow(at) {
 			if !namesRowColumn(at, source) {
 				continue
+			}
+			if r, ok := at.(*optimizer.Result); ok && r.Child == nil && source.Index < len(r.Targets) {
+				if init, ok := r.Targets[source.Index].(*optimizer.SubqueryExpr); ok && optimizer.SublinkIsInitPlan(init) {
+					return formatExprQual(init, reg, true) // min or max of an index
+				}
 			}
 			// An aggregate of the query around the sublink.
 			if e, ok := optimizer.EntryOf(at, source.Index); ok && e.Agg != nil {
@@ -9595,6 +9615,9 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 				}
 			}
 			if groupingSetsHaveEmpty(p.GroupingSets) {
+				if len(p.GroupingSets) == 1 {
+					return prefix + "Aggregate" // GROUP BY (): AGG_PLAIN
+				}
 				return prefix + "MixedAggregate"
 			}
 			return prefix + "HashAggregate"

@@ -225,7 +225,7 @@ body of `planSelect` plus the tail of `Plan`. Verified call order at HEAD:
 | 17 | `remapWithBindings(node, ctx.bindings)` (`:1298`) | `joinlayout.go:285` | — (coordinate repair) | Node |
 | 18 | `pushSingleSideQualsIntoInnerJoinInputs(node)` (`:1314`) | `inner_join_qual_pushdown.go:84` | `distribute_restrictinfo_to_rels` | Node |
 | 19 | `tryPromoteAggSublink(s, node, ctx, cat)` (`:1322`) | `planner.go` | — | parse + Node |
-| 20 | `rewriteMinMaxAggregates(s, ctx, cat)` (`:1347`) | `planner.go:9508` | `preprocess_minmax_aggregates` | parse + Node |
+| 20 | `minmaxGrouping(s, ctx, cat, agg, having)`, compared with the finished grouping plan | `minmaxagg.go` | `preprocess_minmax_aggregates` | parse + Node |
 | 21 | `buildAggregateStage` (`:1361`), then `remapAggExprsWithBindings` | `planner.go:7027` | `create_grouping_paths` (as a rule, not paths) | Node |
 | 22 | `applyIndexOrderedGroupingRule(agg.node, cat)` (`:1387`) | `groupagg_indexorder.go:63` | `get_useful_group_keys_orderings` (sorted-input half) | Node |
 | 23 | `applyPresortedAggregateRule(agg.node)` (`:1397`) | `groupagg_presorted.go:41` | `adjust_group_pathkeys_for_groupagg` | Node |

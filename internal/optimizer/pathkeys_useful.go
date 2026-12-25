@@ -354,7 +354,56 @@ func (s *searchCtx) buildPathkeyUsefulness(joinrelids RelSet) *pathkeyUsefulness
 			}
 		}
 	}
+	// A join above the search can merge by these, and by what is equal to them.
+	for _, k := range s.outsideKeys {
+		if !relsSubset(k.relids, joinrelids) {
+			continue
+		}
+		u.mergeExprs = append(u.mergeExprs, k.expr)
+		for id, ms := range classes {
+			if id < s.clauses.nclasses && slices.ContainsFunc(ms, func(m member) bool { return exprEqual(m.expr, k.expr) }) {
+				for _, m := range ms {
+					if m.relids != 0 && relsSubset(m.relids, joinrelids) && !exprEqual(m.expr, k.expr) {
+						u.mergeExprs = append(u.mergeExprs, m.expr)
+					}
+				}
+			}
+		}
+	}
 	return u
+}
+
+type outsideKey struct {
+	expr   Expr
+	relids RelSet
+}
+
+// outsideKeysOf returns the sides that are of the items of those equalities whose
+// other side is of leaves that are in no item. PostgreSQL's sub-problems of a FULL
+// JOIN or of join_collapse_limit see all clauses of the query.
+func outsideKeysOf(conjuncts []Expr, items, leaves []leafSpan) (out []outsideKey) {
+	if len(items) < 2 {
+		return nil
+	}
+	for _, c := range conjuncts {
+		eq, ok := c.(*BinaryOp)
+		if !ok || eq.Op != parser.OpEq || exprCarriesSublink(eq) {
+			continue
+		}
+		for _, side := range [][2]Expr{{eq.Left, eq.Right}, {eq.Right, eq.Left}} {
+			own, ok := relidsOfExpr(side[0], items)
+			if !ok || own == 0 {
+				continue
+			}
+			if _, inside := relidsOfExpr(side[1], items); inside {
+				continue
+			}
+			if other, ok := relidsOfExpr(side[1], leaves); ok && other != 0 {
+				out = append(out, outsideKey{orderedAs(side[0]), own})
+			}
+		}
+	}
+	return out
 }
 
 // linkClassMembers gives the members of a class, which come as the two sides of

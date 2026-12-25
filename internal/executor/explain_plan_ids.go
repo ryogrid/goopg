@@ -45,9 +45,8 @@ import (
 // after every sublink of the enclosing level, in plan order.
 //
 // Deliberately not modelled (deferral ledger): a CTE declared inside a sublink body is
-// planned during that sublink (goopg hoists every section to the root); the
-// MIN/MAX InitPlans planagg.c makes during grouping_planner come after the
-// level's quals; and a sublink goopg decorrelated still consumed an id in PG.
+// planned during that sublink (goopg hoists every section to the root);
+// and a sublink goopg decorrelated still consumed an id in PG.
 func (r *subPlanReg) reservePGPlanIDs(root optimizer.Node) {
 	if r == nil || root == nil {
 		return
@@ -94,8 +93,12 @@ func (r *subPlanReg) reservePGPlanIDs(root optimizer.Node) {
 			}
 			own := optimizer.NodeSublinks(x)
 			refs = append(refs, own...)
+			rank := preprocessRank(x)
+			if r, ok := x.(*optimizer.Result); ok && r.ComputesMinMax() {
+				rank = minmaxRank
+			}
 			for range own {
-				ranks = append(ranks, preprocessRank(x))
+				ranks = append(ranks, rank)
 			}
 			for _, c := range renderChildren(x, r.cte) {
 				collect(c)
@@ -103,8 +106,8 @@ func (r *subPlanReg) reservePGPlanIDs(root optimizer.Node) {
 		}
 		collect(n)
 		known := true
-		for _, ref := range refs {
-			if ref.Expr == nil || ref.Expr.Pos() <= 0 {
+		for i, ref := range refs {
+			if ranks[i] != minmaxRank && (ref.Expr == nil || ref.Expr.Pos() <= 0) {
 				known = false
 				break
 			}
@@ -118,6 +121,9 @@ func (r *subPlanReg) reservePGPlanIDs(root optimizer.Node) {
 				i, j := idx[a], idx[b]
 				if ranks[i] != ranks[j] {
 					return ranks[i] < ranks[j]
+				}
+				if ranks[i] == minmaxRank {
+					return false
 				}
 				return refs[i].Expr.Pos() < refs[j].Expr.Pos()
 			})
@@ -202,6 +208,10 @@ func (r *subPlanReg) nestedLevelsInPlanningOrder(nested []optimizer.Node) []opti
 	return out
 }
 
+// minmaxRank is the rank of the plans that preprocess_minmax_aggregates makes, in
+// their order: all other sublinks of the level are planned by then.
+const minmaxRank = 4
+
 // preprocessRank is the part of the query a node's expressions come from, in
 // the order subquery_planner runs preprocess_expression over them
 // (planner.c): the targetlist first — projections, and the ORDER BY, GROUP
@@ -221,8 +231,13 @@ func preprocessRank(n optimizer.Node) int {
 			}
 			c = f.Child
 		}
-		if _, ok := c.(*optimizer.Aggregate); ok {
+		switch c := c.(type) {
+		case *optimizer.Aggregate:
 			return 2
+		case *optimizer.Result:
+			if c.ComputesMinMax() {
+				return 2
+			}
 		}
 		return 1
 	case *optimizer.Limit:
