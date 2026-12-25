@@ -27,6 +27,9 @@ type foreignTree struct {
 	need *foreignNeed
 	// inner marks the relations of a subquery, whose plan is node.
 	inner bool
+	// searched says that node is a join of the query itself, which the join search
+	// has planned.
+	searched bool
 	// read are the coordinates that the query reads of a subquery, other than in
 	// the conditions of its joins; nil if that is not known.
 	read map[int]bool
@@ -209,7 +212,7 @@ func (b *foreignTreeBuilder) leaf(n Node) *foreignTree {
 		if slices.ContainsFunc(b.scans[scans:], func(s *ForeignScan) bool { return s.need.sameQuery(b.need) }) {
 			// A join of this query that the join search planned: it has its numbers.
 			b.bodies = bodies
-			t.node, t.inner, b.subqueries = n, true, true
+			t.node, t.inner, t.searched, b.subqueries = n, true, true, true
 			return t
 		}
 		// The scans are copies: node keeps its own.
@@ -679,11 +682,14 @@ func (b *foreignTreeBuilder) finish(t *foreignTree) (Node, error) {
 	if t.join == nil {
 		return t.node, nil
 	}
-	if t.inner {
-		return t.node, nil // planned, perhaps with an order that is needed
+	if t.searched || t.inner && len(inputNodePathkeys(t.node)) > 0 {
+		return t.node, nil // with an order that is needed, or with its numbers
 	}
 	if t.cheaper() {
 		return t.pushed()
+	}
+	if t.inner {
+		return t.node, nil // planned on its own
 	}
 	left, err := b.finish(t.left)
 	if err != nil {
