@@ -4518,7 +4518,14 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				st.numericSum = s
 			}
 		case KindInt:
-			st.sum += arg.Int
+			r := st.sum + arg.Int
+			if (st.sum^r)&(arg.Int^r) < 0 { // the sum has a sign that neither has
+				if err := st.spillIntSum(call); err != nil {
+					return err
+				}
+				r = arg.Int
+			}
+			st.sum = r
 		case KindNumeric:
 			if !st.hasValue || st.numericSum.Kind != KindNumeric {
 				st.numericSum = Datum{Kind: KindNumeric, Scale: arg.Scale}
@@ -4538,6 +4545,9 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			s, err := numericAdd(st.numericSum, arg)
 			if err != nil {
 				return &ExecError{Code: "22003", Pos: call.Pos(), Message: err.Error()}
+			}
+			if isBigNumeric(s) && call.InputType.Name == "money" { // cash_pl
+				return &ExecError{Code: "22003", Message: "money out of range"}
 			}
 			st.numericSum = s
 		case KindString:
@@ -5780,6 +5790,20 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 	}
 	d := o.finishBuiltinAgg(st, call)
 	return d, o.sortErr
+}
+
+// spillIntSum moves the sum of integers to numericSum, as the next one does not fit:
+// sum and avg of int8 are numeric.
+func (st *aggRuntime) spillIntSum(call *optimizer.AggregateCall) error {
+	s := numericFromInt(st.sum)
+	if st.numericSum.Kind == KindNumeric {
+		var err error
+		if s, err = numericAdd(st.numericSum, s); err != nil {
+			return &ExecError{Code: "22003", Pos: call.Pos(), Message: err.Error()}
+		}
+	}
+	st.numericSum, st.sum = s, 0
+	return nil
 }
 
 // foldIntLaneIntoNumeric merges the int-lane running sum into the numeric lane

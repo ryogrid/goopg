@@ -76,7 +76,7 @@ func combineAggRuntime(call optimizer.AggregateCall, dst, src *aggRuntime, ctx *
 			if err := dst.combineFloat(src); err != nil {
 				return err
 			}
-		} else if err := combineNumericSum(dst, src); err != nil {
+		} else if err := combineNumericSum(dst, src, &call); err != nil {
 			return err
 		}
 		dst.count += src.count
@@ -213,7 +213,7 @@ func combineAggRuntime(call optimizer.AggregateCall, dst, src *aggRuntime, ctx *
 
 // combineNumericSum adds src's running sum into dst, honouring the int and
 // numeric lanes the transition function picks between.
-func combineNumericSum(dst, src *aggRuntime) error {
+func combineNumericSum(dst, src *aggRuntime, call *optimizer.AggregateCall) error {
 	// interval_combine (timestamp.c): the finite sums add; the infinity
 	// counts travel in floatSpecial, which the caller combines.
 	// M0149-0001h1a79.
@@ -229,7 +229,14 @@ func combineNumericSum(dst, src *aggRuntime) error {
 		dst.numericSum = s
 		return nil
 	}
-	dst.sum += src.sum
+	sum, ok := addInt64Overflow(dst.sum, src.sum)
+	if !ok {
+		if err := dst.spillIntSum(call); err != nil {
+			return err
+		}
+		sum = src.sum
+	}
+	dst.sum = sum
 	if src.numericSum.Kind == KindNumeric {
 		if dst.numericSum.Kind != KindNumeric {
 			dst.numericSum = src.numericSum
@@ -238,6 +245,9 @@ func combineNumericSum(dst, src *aggRuntime) error {
 		s, err := numericAdd(dst.numericSum, src.numericSum)
 		if err != nil {
 			return &ExecError{Code: "22003", Message: err.Error()}
+		}
+		if isBigNumeric(s) && call.InputType.Name == "money" {
+			return &ExecError{Code: "22003", Message: "money out of range"}
 		}
 		dst.numericSum = s
 	}
