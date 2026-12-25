@@ -3000,7 +3000,7 @@ func (s *scope) cte(name string) *catalog.Table {
 // in the same list can reference an earlier one (left-to-right
 // visibility, matching PostgreSQL). The synthetic *catalog.Table
 // for each CTE mirrors synthesizeSubqueryTable's column-naming
-// chain — explicit alias → derived name → `?column?N` — overridden
+// chain — explicit alias → derived name → `?column?` — overridden
 // by the optional `(col, ...)` alias list when present.
 //
 // Stage A restrictions enforced here:
@@ -3075,13 +3075,7 @@ func analyzeRecursiveCTE(cte *parser.CommonTableExpr, ctx *scope) error {
 				cols = append(cols, expandInnerStarColumns(star, innerCtx)...)
 				continue
 			}
-			name := tgt.Alias
-			if name == "" {
-				name = deriveAnalyzerTargetName(tgt.Expr)
-			}
-			if name == "" {
-				name = fmt.Sprintf("?column?%d", len(cols)+1)
-			}
+			name := parser.OutputName(tgt)
 			typ, err := analyzeExpr(tgt.Expr, innerCtx)
 			if err != nil {
 				return err
@@ -3243,13 +3237,7 @@ func registerAnalyzedCTE(cte *parser.CommonTableExpr, ctx *scope) error {
 				innerCols = append(innerCols, expandInnerStarColumns(star, innerCtx)...)
 				continue
 			}
-			name := tgt.Alias
-			if name == "" {
-				name = deriveAnalyzerTargetName(tgt.Expr)
-			}
-			if name == "" {
-				name = fmt.Sprintf("?column?%d", len(innerCols)+1)
-			}
+			name := parser.OutputName(tgt)
 			typ, err := analyzeExpr(tgt.Expr, innerCtx)
 			if err != nil {
 				return err
@@ -3439,7 +3427,7 @@ func applyRangeVarColumnAliases(rv parser.RangeVar, tbl *catalog.Table) *catalog
 // Column naming follows upstream's `transformTargetEntry`
 // fallback chain: explicit `AS alias` first, then derived names
 // (bare ColumnRef → column name; FuncCall → function name);
-// otherwise `?column?N`. Types come from analyzeExpr against an
+// otherwise `?column?`. Types come from analyzeExpr against an
 // inner scope built from the subquery's own FROM clause.
 //
 // v0 does not support full LATERAL analysis, but accepts the LATERAL
@@ -3568,13 +3556,7 @@ func synthesizeSubqueryTable(cat catalog.Catalog, rv parser.RangeVar, outerCtx *
 				}
 			}
 		}
-		name := tgt.Alias
-		if name == "" {
-			name = deriveAnalyzerTargetName(tgt.Expr)
-		}
-		if name == "" {
-			name = fmt.Sprintf("?column?%d", len(cols)+1)
-		}
+		name := parser.OutputName(tgt)
 		typ, err := analyzeExpr(tgt.Expr, innerCtx)
 		if err != nil {
 			return nil, err
@@ -3612,24 +3594,6 @@ func setOpLeftmostBranch(s *parser.SelectStmt) *parser.SelectStmt {
 		s = s.SetOpOperand
 	}
 	return s
-}
-
-// deriveAnalyzerTargetName mirrors executor.deriveTargetName for
-// the analyzer's synthetic-table flow. Bare ColumnRef returns
-// its column name; FuncCall returns its lower-cased function
-// name; everything else returns the empty string and the
-// caller falls back to `?column?N`.
-func deriveAnalyzerTargetName(e parser.Expr) string {
-	switch x := e.(type) {
-	case *parser.ColumnRef:
-		return x.Column
-	case *parser.FuncCall:
-		if x.Operator != nil {
-			return ""
-		}
-		return x.Name.Name
-	}
-	return ""
 }
 
 func buildSelectScope(s *parser.SelectStmt, cat catalog.Catalog) ([]scopeRel, error) {
