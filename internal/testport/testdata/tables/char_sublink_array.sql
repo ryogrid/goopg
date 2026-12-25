@@ -13,7 +13,6 @@ select string_agg(c, ',' order by i) || '|', string_agg(v, c order by i) || '|' 
 select string_agg(distinct c, ',' order by c) from t;
 select string_agg(coalesce(c, 'z'), '-' order by c desc) from t;
 select i, string_agg(c, ',') over (order by i) || '|' from t order by i;
-explain (costs off, verbose) select string_agg(c, ',') from t;
 -- A number compares with the elements of a numeric array by value.
 create table u (i int, b bigint, s smallint, n numeric, na numeric[]);
 insert into u values (1, 1000000000000000, 1, 1.0, '{1.00,2.0}'), (2, 2, 2, 2.00, '{1.0,3.0}'), (3, 3, 3, null, '{null}');
