@@ -18,53 +18,6 @@
  s2 < FETCH 100 FROM c1
  s2 < CLOSE c1
  s2 < COMMIT TRANSACTION
-#### 166 output,partitionwise
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.line, n.note FROM orders o JOIN items i USING (oid) LEFT JOIN notes n USING (oid) WHERE o.cust = 10 ORDER BY 1, 2;
- Merge Append
--  Sort Key: o.oid, i.line
-+  Sort Key: i.oid, i.line
-   ->  Merge Join
--        Output: o_1.oid, i_1.line, n_1.note
-+        Output: o_1.oid, i_1.line, n_1.note, i_1.oid
-         Merge Cond: (i_1.oid = o_1.oid)
-         ->  Foreign Scan on public.items_1 i_1
-               Output: i_1.line, i_1.oid
-               Remote SQL: SELECT oid, line FROM public.items ORDER BY oid ASC NULLS LAST, line ASC NULLS LAST
-         ->  Sort
-               Output: o_1.oid, n_1.note
-               Sort Key: o_1.oid
-               ->  Foreign Scan
-                     Output: o_1.oid, n_1.note
-                     Relations: (public.orders_1 o_1) LEFT JOIN (public.notes_1 n_1)
-                     Remote SQL: SELECT r6.oid, r12.note FROM (public.orders r6 LEFT JOIN public.notes r12 ON (((r6.oid = r12.oid)))) WHERE ((r6.cust = 10))
-   ->  Merge Join
--        Output: o_2.oid, i_2.line, n_2.note
-+        Output: o_2.oid, i_2.line, n_2.note, i_2.oid
-         Merge Cond: (i_2.oid = o_2.oid)
-         ->  Foreign Scan on public.items_2 i_2
-               Output: i_2.line, i_2.oid
-               Remote SQL: SELECT oid, line FROM public.items ORDER BY oid ASC NULLS LAST, line ASC NULLS LAST
-         ->  Sort
-               Output: o_2.oid, n_2.note
-               Sort Key: o_2.oid
-               ->  Foreign Scan
-                     Output: o_2.oid, n_2.note
-                     Relations: (public.orders_2 o_2) LEFT JOIN (public.notes_2 n_2)
-                     Remote SQL: SELECT r7.oid, r13.note FROM (public.orders r7 LEFT JOIN public.notes r13 ON (((r7.oid = r13.oid)))) WHERE ((r7.cust = 10))
-   ->  Merge Join
--        Output: o_3.oid, i_3.line, n_3.note
-+        Output: o_3.oid, i_3.line, n_3.note, i_3.oid
-         Merge Cond: (i_3.oid = o_3.oid)
-         ->  Foreign Scan on public.items_3 i_3
-               Output: i_3.line, i_3.oid
-               Remote SQL: SELECT oid, line FROM public.items ORDER BY oid ASC NULLS LAST, line ASC NULLS LAST
-         ->  Sort
-               Output: o_3.oid, n_3.note
-               Sort Key: o_3.oid
-               ->  Foreign Scan
-                     Output: o_3.oid, n_3.note
-                     Relations: (public.orders_3 o_3) LEFT JOIN (public.notes_3 n_3)
-                     Remote SQL: SELECT r8.oid, r14.note FROM (public.orders r8 LEFT JOIN public.notes r14 ON (((r8.oid = r14.oid)))) WHERE ((r8.cust = 10))
 #### 173 partitionwise
 # SELECT count(*) FROM orders o WHERE cust = 10 AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.oid = o.oid);
  5
@@ -456,56 +409,6 @@
                      Relations: (public.ev_c2 ev_5) INNER JOIN (public.ev2_c2 ev2_5)
 -                    Remote SQL: SELECT r12.v, r21.w FROM (public.ev_2 r12 INNER JOIN public.ev2_2 r21 ON (((r12.tenant = r21.tenant)) AND ((r21.day = r12.day))))
 +                    Remote SQL: SELECT r12.v, r21.w FROM (public.ev_2 r12 INNER JOIN public.ev2_2 r21 ON (((r12.tenant = r21.tenant)) AND ((r12.day = r21.day))))
- s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s1 < COMMIT TRANSACTION
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s2 < COMMIT TRANSACTION
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
- s3 < COMMIT TRANSACTION
-#### 381 output,partitionwise
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.line FROM orders o JOIN items i USING (oid) ORDER BY o.oid, i.line LIMIT 5;
- Limit
--  Output: o.oid, i.line
-+  Output: o.oid, i.line, i.oid
-   ->  Merge Append
--        Sort Key: o.oid, i.line
-+        Sort Key: i.oid, i.line
-         ->  Merge Join
--              Output: o_1.oid, i_1.line
-+              Output: o_1.oid, i_1.line, i_1.oid
-               Merge Cond: (i_1.oid = o_1.oid)
-               ->  Foreign Scan on public.items_1 i_1
-                     Output: i_1.line, i_1.oid
-                     Remote SQL: SELECT oid, line FROM public.items ORDER BY oid ASC NULLS LAST, line ASC NULLS LAST
-               ->  Materialize
-                     Output: o_1.oid
-                     ->  Foreign Scan on public.orders_1 o_1
-                           Output: o_1.oid
-                           Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
-         ->  Merge Join
--              Output: o_2.oid, i_2.line
-+              Output: o_2.oid, i_2.line, i_2.oid
-               Merge Cond: (i_2.oid = o_2.oid)
-               ->  Foreign Scan on public.items_2 i_2
-                     Output: i_2.line, i_2.oid
-                     Remote SQL: SELECT oid, line FROM public.items ORDER BY oid ASC NULLS LAST, line ASC NULLS LAST
-               ->  Materialize
-                     Output: o_2.oid
-                     ->  Foreign Scan on public.orders_2 o_2
-                           Output: o_2.oid
-                           Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
-         ->  Merge Join
--              Output: o_3.oid, i_3.line
-+              Output: o_3.oid, i_3.line, i_3.oid
-               Merge Cond: (i_3.oid = o_3.oid)
-               ->  Foreign Scan on public.items_3 i_3
-                     Output: i_3.line, i_3.oid
-                     Remote SQL: SELECT oid, line FROM public.items ORDER BY oid ASC NULLS LAST, line ASC NULLS LAST
-               ->  Materialize
-                     Output: o_3.oid
-                     ->  Foreign Scan on public.orders_3 o_3
-                           Output: o_3.oid
-                           Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s1 < COMMIT TRANSACTION
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
