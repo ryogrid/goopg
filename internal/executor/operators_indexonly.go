@@ -58,6 +58,8 @@ type indexOnlyScanOp struct {
 	// (q16 1.6s -> 5.7s otherwise). Shared with the plain index scan since
 	// C-19c so the two partitions cannot drift.
 	leafMemo leafClaimMemo
+
+	searches *int64 // EXPLAIN ANALYZE's count of descents
 	// arrayStyle is the session DateStyle/TimeZone an array element's output
 	// function reads, resolved once in Open. M0119-0006.
 	arrayStyle array.OutputStyle
@@ -110,6 +112,8 @@ type indexOnlyScanOp struct {
 func (o *indexOnlyScanOp) setHeapFetchCounter(c *int64) { o.heapFetchCount = c }
 
 // setFilterRemoveCounter implements filterRemoveCounter (see indexScanOp's).
+func (o *indexOnlyScanOp) setIndexSearchCounter(n *int64) { o.searches = n }
+
 func (o *indexOnlyScanOp) setFilterRemoveCounter(p *int64) { o.filterRemoved = p }
 
 func newIndexOnlyScanOp(p *optimizer.IndexOnlyScan) *indexOnlyScanOp {
@@ -217,6 +221,9 @@ func (o *indexOnlyScanOp) openPrep(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
 	o.tree = tree
+	if o.pidx.searchesHere() {
+		tree.CountSearches(o.searches)
+	}
 	return nil
 
 }

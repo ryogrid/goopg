@@ -533,9 +533,17 @@ func attachParallelBitmapScan(op Operator, st *parallelBitmapState) bool {
 type parallelIndexScanState struct {
 	claimed sync.Map // storage.BlockNumber -> struct{}
 	blocks  atomic.Uint64
+
+	searched atomic.Bool // see searchesHere
 }
 
 func newParallelIndexScanState() *parallelIndexScanState { return &parallelIndexScanState{} }
+
+// searchesHere says that the caller's descents count as the scan's Index Searches. All
+// participants descend, but PostgreSQL's divide one search among them.
+func (s *parallelIndexScanState) searchesHere() bool {
+	return s == nil || !s.searched.Swap(true)
+}
 
 // claimLeaf reports whether the calling worker owns leaf block blk. Exactly one
 // worker is told yes for any given block.

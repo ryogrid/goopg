@@ -238,6 +238,7 @@ func MergeWorkerContext(leader, worker *Context) {
 		if ws.BuildTimeNs > ls.BuildTimeNs {
 			ls.BuildTimeNs = ws.BuildTimeNs
 		}
+		ls.BuildTempWritten += ws.BuildTempWritten
 	}
 
 	// EX0-03c: fold the worker's sort instrumentation into the leader

@@ -58,6 +58,7 @@ import (
 	"math/bits"
 	"strconv"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/goopg/goopg/internal/executor/hashsize"
@@ -248,6 +249,18 @@ type HashJoinStats struct {
 	// this implicitly as its (actual time=…) line; goopg has no Hash
 	// node, so the measurement hangs here. M0128-P2.1.
 	BuildTimeNs int64
+	// BuildTempWritten are the blocks of the batch files that the builds wrote.
+	BuildTempWritten int64
+}
+
+// hashBuildStart is what recordBuildTime measures a build from.
+type hashBuildStart struct {
+	at          time.Time
+	tempWritten int64
+}
+
+func startHashBuild() hashBuildStart {
+	return hashBuildStart{time.Now(), tempBlocks.written.Load()}
 }
 
 // hashJoinStat returns the instrumentation sink for one hash-join plan node,

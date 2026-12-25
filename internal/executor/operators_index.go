@@ -426,6 +426,8 @@ type indexScanOp struct {
 	pidx     *parallelIndexScanState
 	leafMemo leafClaimMemo
 
+	searches *int64 // EXPLAIN ANALYZE's count of descents
+
 	// M0054-0006a: state captured at Open() time and reused across
 	// Rescan() calls when the index probe is driven by an outer row
 	// from a parent NestedLoopIndexJoin.
@@ -488,6 +490,8 @@ type indexScanOp struct {
 // setFilterRemoveCounter implements filterRemoveCounter: the probe owns its
 // Cond, so it owns the rejection count, as seqScanOp does for its absorbed
 // qual.
+func (o *indexScanOp) setIndexSearchCounter(n *int64) { o.searches = n }
+
 func (o *indexScanOp) setFilterRemoveCounter(p *int64) { o.filterRemoved = p }
 
 func newIndexScanOp(p *optimizer.IndexScan) *indexScanOp {
@@ -625,6 +629,9 @@ func (o *indexScanOp) openPrep(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
 	o.tree = tree
+	if o.pidx.searchesHere() {
+		tree.CountSearches(o.searches)
+	}
 	return nil
 }
 

@@ -26,7 +26,6 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
-	"time"
 
 	"github.com/goopg/goopg/internal/utils/mmgr"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -729,6 +728,9 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 	if nestedScope != nil {
 		// The nested builds ran once, in the leader (M0122-0021 slice 4).
 		foldCoopBuildStats(ctx.explainScope, []nodeStatsTable{nestedScope.table})
+		for node, st := range nestedScope.table {
+			scopeStats(node, ctx.explainScope).addUsage(st)
+		}
 	}
 	defer func() {
 		for _, sb := range nested {
@@ -777,6 +779,11 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 	var siteTables []nodeStatsTable
 	if mainScope != nil {
 		siteTables = make([]nodeStatsTable, maxProducers)
+	}
+
+	var produced nodeStats
+	if mainScope != nil {
+		produced.startUsage(ctx.Pool, nil)
 	}
 
 	// Launch producers.
@@ -891,7 +898,7 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 	source := &channelSource{ch: ch, schema: buildSchema, free: free}
 
 	// Run the SAME build loop as the serial path, but from the channel.
-	buildStart := time.Now()
+	buildStart := startHashBuild()
 	var loopErr error
 	var probeIsLeft bool
 	if buildLeft {
@@ -949,6 +956,12 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 		arenas[i].Release()
 	}
 	foldCoopBuildStats(mainScope, siteTables)
+	if mainScope != nil {
+		produced.stopUsage(ctx.Pool, nil)
+		// The consumer wrote the temporary blocks, for the Hash node.
+		produced.tempRead, produced.tempWritten = 0, 0
+		addCoopBuildUsage(mainScope, buildPlan, produced)
+	}
 
 	if loopErr != nil {
 		o.releaseBatches()
@@ -963,6 +976,31 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 	}
 	o.recordBuildTime(ctx, buildStart)
 	return probeIsLeft, nil
+}
+
+// addCoopBuildUsage gives the blocks that all producers of a cooperative build used to
+// the nodes from the scan up, whose own counts overlap: the counters are the pool's.
+// A join on the way has those of its hashed side, too. It returns the sum.
+func addCoopBuildUsage(scope *instrumenter, node optimizer.Node, produced nodeStats) nodeStats {
+	switch n := node.(type) {
+	case *optimizer.Filter:
+		produced = addCoopBuildUsage(scope, n.Child, produced)
+	case *optimizer.Project:
+		produced = addCoopBuildUsage(scope, n.Child, produced)
+	case *optimizer.Join:
+		probe, build := n.Left, n.Right
+		if !probeSideIsLeft(n) {
+			probe, build = build, probe
+		}
+		produced = addCoopBuildUsage(scope, probe, produced)
+		if s := hashInputStats(build, scope.table); s != nil {
+			produced.addUsage(s)
+		}
+	}
+	if s := scope.table[node]; s != nil {
+		s.addUsage(&produced)
+	}
+	return produced
 }
 
 // coopBatchCells returns a block of n cells for a producer batch of rows of
@@ -1033,7 +1071,7 @@ func foldCoopBuildStats(scope *instrumenter, sites []nodeStatsTable) {
 		return
 	}
 	type agg struct {
-		rows, filtered, joinFiltered, probeFiltered, heap int64
+		rows, filtered, joinFiltered, probeFiltered, heap, searches int64
 		exactPages, lossyPages, recheck                   int64
 		startup, total                                    int64
 		looped                                            bool
@@ -1054,6 +1092,7 @@ func foldCoopBuildStats(scope *instrumenter, sites []nodeStatsTable) {
 			a.joinFiltered += st.joinFilterRejected
 			a.probeFiltered += st.probeFilterRejected
 			a.heap += st.heapFetches
+			a.searches += st.indexSearches
 			a.exactPages += st.exactPages
 			a.lossyPages += st.lossyPages
 			a.recheck += st.recheckRejected
@@ -1075,6 +1114,7 @@ func foldCoopBuildStats(scope *instrumenter, sites []nodeStatsTable) {
 		s.joinFilterRejected += a.joinFiltered
 		s.probeFilterRejected += a.probeFiltered
 		s.heapFetches += a.heap
+		s.indexSearches += a.searches
 		s.exactPages += a.exactPages
 		s.lossyPages += a.lossyPages
 		s.recheckRejected += a.recheck

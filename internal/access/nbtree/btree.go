@@ -993,6 +993,7 @@ type BTree struct {
 	pool     *storage.Pool
 	rel      storage.RelFileNode
 	logSplit LogSplitFunc
+	searches *int64 // see CountSearches
 
 	// deadTIDs, when non-nil, lets the split path reclaim index entries whose
 	// heap tuple is dead to all (dead_purge.go). nil = disabled, no behaviour
@@ -4748,6 +4749,16 @@ type ScanPos struct {
 	PageLSN storage.LSN
 }
 
+// CountSearches lets the scans of this handle add their descents to n, as _bt_first
+// does to IndexScanInstrumentation.nsearches.
+func (bt *BTree) CountSearches(n *int64) { bt.searches = n }
+
+func (bt *BTree) countSearch() {
+	if bt.searches != nil {
+		*bt.searches++
+	}
+}
+
 // RangeScanWithPos is RangeScan carrying a ScanPos per callback (C3-S2,
 // additive — the plain RangeScan signature and its callers are untouched;
 // both share one implementation).
@@ -4817,6 +4828,7 @@ func (bt *BTree) RangeScanWithPosLeafFilter(lo, hi []byte, loExclusive, hiExclus
 }
 
 func (bt *BTree) rangeScanPosLeaf(lo, hi []byte, loExclusive, hiExclusive bool, leafFilter func(storage.BlockNumber) bool, fn func(key []byte, ptr storage.ItemPointer, pos ScanPos) (bool, error)) error {
+	bt.countSearch()
 	cur, err := bt.descendToLowerBound(lo, loExclusive)
 	if err != nil {
 		return err
@@ -5197,6 +5209,7 @@ func (bt *BTree) NewScanCursor(lo, hi []byte, loExclusive, hiExclusive bool, lea
 // c must not be in use: a Next call on it has returned. On an error c is left
 // unchanged.
 func (bt *BTree) ResetScanCursor(c *ScanCursor, lo, hi []byte, loExclusive, hiExclusive bool, leafFilter func(storage.BlockNumber) bool) error {
+	bt.countSearch()
 	cur, err := bt.descendToLowerBound(lo, loExclusive)
 	if err != nil {
 		return err

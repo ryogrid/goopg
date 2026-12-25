@@ -12,12 +12,18 @@ import (
 // fakeIOTimingOp is a minimal Operator stub for
 // TestInstrumentedOpAccountsIOTime: it produces zero rows, existing purely
 // so instrumentedOp has something to wrap while exercising the real
-// Open/Next/Close accountBuffers diffing path.
-type fakeIOTimingOp struct{}
+// Open/Next/Close stopUsage diffing path.
+type fakeIOTimingOp struct{ next func() }
 
 func (fakeIOTimingOp) Schema() optimizer.Schema  { return nil }
 func (fakeIOTimingOp) Open(*Context) error     { return nil }
-func (fakeIOTimingOp) Next() (TupleSlot, error) { return nil, EOF }
+func (o fakeIOTimingOp) Next() (TupleSlot, error) {
+	if o.next != nil {
+		o.next()
+	}
+	return nil, EOF
+}
+
 func (fakeIOTimingOp) Close() error            { return nil }
 
 // TestExplainBuffersAnalyzeTextLine pins the M0122-0003 BUFFERS slice: under
@@ -383,8 +389,8 @@ func TestExplainIOTimingsOffByDefault(t *testing.T) {
 }
 
 // TestInstrumentedOpAccountsIOTime exercises the real
-// instrumentedOp.accountBuffers diffing added for I/O Timings: adding
-// wall-clock time to a Pool between a node's Open and Close — mirroring what
+// nodeStats.stopUsage diffing added for I/O Timings: adding
+// wall-clock time to a Pool in a call of a node — mirroring what
 // a real track_io_timing-gated wait-event hook (OnPinDone/OnFlushDone/
 // OnExtendDone) would do mid-execution — must roll into that node's
 // bufReadTimeNs/bufWriteTimeNs, and formatIOTimingsLine must render it. This
@@ -403,14 +409,18 @@ func TestInstrumentedOpAccountsIOTime(t *testing.T) {
 	defer func() { _ = pool.Close(); _ = mgr.Close() }()
 
 	stats := &nodeStats{}
-	op := &instrumentedOp{inner: fakeIOTimingOp{}, plan: &optimizer.Values{}, stats: stats}
+	op := &instrumentedOp{inner: fakeIOTimingOp{next: func() {
+		pool.AddReadTimeNanos(3_000_000)
+		pool.AddWriteTimeNanos(1_000_000)
+	}}, plan: &optimizer.Values{}, stats: stats}
 
 	if err := op.Open(&Context{Pool: pool}); err != nil {
 		t.Fatal(err)
 	}
 
-	pool.AddReadTimeNanos(3_000_000)
-	pool.AddWriteTimeNanos(1_000_000)
+	// What others do between two calls is not the node's.
+	pool.AddReadTimeNanos(5_000_000)
+	pool.AddWriteTimeNanos(5_000_000)
 
 	if _, err := op.Next(); err != EOF {
 		t.Fatalf("Next() err = %v, want EOF", err)

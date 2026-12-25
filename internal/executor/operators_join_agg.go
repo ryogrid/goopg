@@ -955,7 +955,7 @@ func (o *joinOp) buildLazyHashTable(ctx *Context) (bool, error) {
 		return o.parallelBuildLazyHashTable(ctx, buildLeft)
 	}
 
-	buildStart := time.Now()
+	buildStart := startHashBuild()
 	if buildLeft {
 		if err := o.left.Open(ctx); err != nil {
 			return false, err
@@ -1008,11 +1008,12 @@ func (o *joinOp) buildLazyHashTable(ctx *Context) (bool, error) {
 // recordBuildTime records the wall-clock build time in the per-plan-node
 // hash-join instrumentation. Merged by MAXIMUM across re-Opens (PG rule).
 // M0128-P2.1.
-func (o *joinOp) recordBuildTime(ctx *Context, start time.Time) {
+func (o *joinOp) recordBuildTime(ctx *Context, start hashBuildStart) {
 	st := ctx.hashJoinStat(o.plan)
-	if ns := time.Since(start).Nanoseconds(); ns > st.BuildTimeNs {
+	if ns := time.Since(start.at).Nanoseconds(); ns > st.BuildTimeNs {
 		st.BuildTimeNs = ns
 	}
+	st.BuildTempWritten += tempBlocks.written.Load() - start.tempWritten
 }
 
 // releaseBatches drops the batch files a failed or finished join still owns.

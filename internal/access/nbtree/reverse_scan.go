@@ -49,6 +49,7 @@ type ReverseScanCursor struct {
 // below hi.
 func (bt *BTree) NewReverseScanCursor(lo, hi []byte, loExclusive, hiExclusive bool) (*ReverseScanCursor, error) {
 	c := &ReverseScanCursor{bt: bt, lo: lo, hi: hi, loExclusive: loExclusive, hiExclusive: hiExclusive}
+	bt.countSearch()
 	var start storage.BlockNumber
 	var err error
 	if hi == nil {
