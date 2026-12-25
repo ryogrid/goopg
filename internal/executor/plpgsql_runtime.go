@@ -95,6 +95,8 @@ type plpgsqlFrame struct {
 	parts map[*plpgsql.PartAssignStmt]*optimizer.Part
 	// blockSlots has the slots of the variables of nested blocks.
 	blockSlots map[blockVariable]int
+	// loopSlots has those of the variables of integer FOR loops.
+	loopSlots map[*plpgsql.ForStmt]int
 	// found is the PL/pgSQL special FOUND boolean for this frame. It is set
 	// by SQL-issuing statements (PERFORM, SELECT INTO, embedded DML, …) to
 	// whether the underlying query produced at least one row, and read via a
@@ -1931,15 +1933,20 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		key := s.Var
 		prevIdx, exists := frame.indexByName[key]
 		
-		// Always push a new slot for the loop variable.
-		idx := len(frame.values)
+		// The loop variable has one slot in the frame. It stays there after the loop, as the
+		// variables of blocks and the records inside the loop have theirs behind it.
+		idx, ok := frame.loopSlots[s]
+		if !ok {
+			idx = len(frame.values)
+			frame.types = append(frame.types, catalog.Type{Name: "integer"})
+			frame.values = append(frame.values, NullDatum)
+			if frame.loopSlots == nil {
+				frame.loopSlots = map[*plpgsql.ForStmt]int{}
+			}
+			frame.loopSlots[s] = idx
+		}
 		frame.indexByName[key] = idx
-		frame.types = append(frame.types, catalog.Type{Name: "integer"})
-		frame.values = append(frame.values, NullDatum)
 		defer func() {
-			// Restore frame state.
-			frame.values = frame.values[:idx]
-			frame.types = frame.types[:idx]
 			if exists {
 				frame.indexByName[key] = prevIdx
 			} else {
