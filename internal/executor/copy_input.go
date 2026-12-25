@@ -152,7 +152,7 @@ func (c *CopyFromExecutor) input(in *copyInput, f copyField, zone, dateOrder str
 		d, err = evalCast(NewStringDatum(string(f.bytes)), in.cast, 0, c.ctx)
 	} else {
 		d, err = copyTextToDatum(typ, f.bytes, zone, dateOrder)
-		if err == nil && typ.Name == "interval" && d.Kind == KindString { // without a type modifier it is not read yet
+		if err == nil && typ.Name == "interval" && !typ.IsArray && d.Kind == KindString { // without a type modifier it is not read yet
 			d, err = evalCast(d, "interval", 0, c.ctx)
 		}
 	}

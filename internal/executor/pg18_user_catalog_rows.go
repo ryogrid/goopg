@@ -2237,17 +2237,26 @@ func buildUserPGTypeRowForCompositeArray(ct *catalog.CompositeType) Row {
 // type so the caller can remap to the array OID (built-in via ArrayOIDForBase,
 // enum via et.ArrayOID) and stamp attndims=1. DU-002 slice 246.
 func parseCompositeFieldType(colType string) (uint32, int64, string, bool) {
+	base, args, isArray := splitCompositeFieldType(colType)
+	typOID := catalog.TypeNameToOID(base)
+	if base == "char" && len(args) == 0 {
+		typOID = 18 // "char"; the parser gives char the modifier 1
+	}
+	return typOID, pgAttTypmod(typOID, args), base, isArray
+}
+
+// splitCompositeFieldType separates the type of a field into the name of its base type, the
+// modifiers and whether it is an array.
+func splitCompositeFieldType(colType string) (base string, args []int64, isArray bool) {
 	s := strings.TrimSpace(colType)
 	// Strip any array suffix before parsing the element type. The suffix appears
 	// after the optional type modifier, e.g. "numeric ( 10 , 2 ) [ ]", so the
 	// first '[' marks the start of the array brackets regardless of typmod.
-	isArray := false
 	if i := strings.IndexByte(s, '['); i >= 0 {
 		isArray = true
 		s = strings.TrimSpace(s[:i])
 	}
-	base := s
-	var args []int64
+	base = s
 	if i := strings.IndexByte(base, '('); i >= 0 {
 		inner := base[i+1:]
 		base = strings.TrimSpace(base[:i])
@@ -2268,12 +2277,7 @@ func parseCompositeFieldType(colType string) (uint32, int64, string, bool) {
 	// "character varying", "timestamp with time zone") to a single-spaced form
 	// TypeNameToOID recognises.
 	base = strings.ReplaceAll(strings.Join(strings.Fields(base), " "), " . ", ".")
-	base = strings.TrimPrefix(base, "pg_catalog.")
-	typOID := catalog.TypeNameToOID(base)
-	if base == "char" && len(args) == 0 {
-		typOID = 18 // "char"; the parser gives char the modifier 1
-	}
-	return typOID, pgAttTypmod(typOID, args), base, isArray
+	return strings.TrimPrefix(base, "pg_catalog."), args, isArray
 }
 
 // buildUserPGClassRowForComposite builds the 34-column PG18-canonical pg_class

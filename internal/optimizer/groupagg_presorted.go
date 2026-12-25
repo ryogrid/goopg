@@ -78,7 +78,7 @@ func aggregateSortlist(a *AggregateCall) []SortKey {
 	}
 	var out []SortKey
 	out = append(out, a.OrderBy...)
-	for _, arg := range aggregateArgExprs(a) {
+	for i, arg := range aggregateArgExprs(a) {
 		dup := false
 		for _, k := range out {
 			if exprEqual(k.Expr, arg) {
@@ -89,7 +89,7 @@ func aggregateSortlist(a *AggregateCall) []SortKey {
 		if dup {
 			continue
 		}
-		out = append(out, SortKey{Expr: arg, Desc: false, NullsFirst: false})
+		out = append(out, SortKey{Expr: arg, Constant: i < len(a.constantArgs) && a.constantArgs[i]})
 	}
 	return out
 }

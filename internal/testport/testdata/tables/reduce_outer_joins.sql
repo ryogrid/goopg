@@ -44,5 +44,17 @@ EXECUTE p('{}');
 EXECUTE p('{1}');
 PREPARE q(int[]) AS SELECT a.x, b.y FROM a LEFT JOIN b ON a.x = b.x WHERE NOT (b.y = ANY ($1) AND a.x > 0) ORDER BY 1;
 EXECUTE q('{1}');
+-- k stays COALESCE(c1.k, c2.k) when the FULL JOIN becomes a LEFT JOIN
+CREATE TABLE c1 (id int, k int, s int);
+CREATE TABLE c2 (id int, k int);
+CREATE TABLE c3 (k int, s int);
+INSERT INTO c1 SELECT i, i, i FROM generate_series(1, 3000) i;
+INSERT INTO c2 SELECT i, i FROM generate_series(1, 3000) i;
+INSERT INTO c3 VALUES (1, 1), (1, 2), (500, 1), (NULL, 1), (7, NULL);
+ANALYZE c1, c2, c3;
+EXPLAIN (COSTS OFF) SELECT c1.id, c3.k, c3.s FROM c1 FULL JOIN c2 USING (id, k) RIGHT JOIN c3 USING (k, s);
+SELECT c1.id, c3.k, c3.s FROM c1 FULL JOIN c2 USING (id, k) RIGHT JOIN c3 USING (k, s) ORDER BY 1, 2, 3;
+SELECT c1.id, c3.k, c3.s FROM c1 NATURAL FULL JOIN c2 NATURAL RIGHT JOIN c3 ORDER BY 1, 2, 3;
+DROP TABLE c1, c2, c3;
 DROP TABLE a, b;
 DROP FUNCTION strictf, laxf;

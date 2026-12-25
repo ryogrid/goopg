@@ -1036,3 +1036,28 @@ DELETE 2
 (2 rows)
 
 ROLLBACK
+-- a LATERAL item in the sublink that reads only the outer query
+select * from t where not (a in (select u.b - 4 from u join lateral (select a + 4 as k from v) s on u.b = s.k and t.b = s.k)) order by a, b;
+ a | b 
+---+---
+ 1 | 6
+ 2 | 7
+ 3 |  
+(3 rows)
+
+select * from t where not (a in (select v.a from v join lateral (select c as k from v) s on v.c = s.k and t.b = s.k)) order by a, b;
+ a | b 
+---+---
+ 1 | 6
+ 2 | 7
+ 3 |  
+(3 rows)
+
+select * from t where not (a in (select v.a from v join lateral (select x.c as k from v x join u on x.c = u.b) s on v.c = s.k and t.b = s.k)) order by a, b;
+ a | b 
+---+---
+ 1 | 6
+ 2 | 7
+ 3 |  
+(3 rows)
+

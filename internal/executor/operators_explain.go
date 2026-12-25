@@ -1502,6 +1502,14 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 			if !ok {
 				return nil, false
 			}
+			if fs, ok := node.(*optimizer.ForeignScan); ok {
+				if u, agg := fs.Grouping(); u != nil {
+					if crossedJoin || col.Index < 0 || col.Index >= len(u.Out) {
+						return nil, false
+					}
+					return groupedExpr(u.Out[col.Index].Expr, agg, reg, true, false)
+				}
+			}
 			out := n.Output()
 			if col.Index < 0 || col.Index >= len(out) || out[col.Index].Name != col.Name ||
 				out[col.Index].SourceTableIdx == 0 ||
@@ -1711,6 +1719,11 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 				return nil, false
 			}
 			if tc.SourceTableIdx == 0 {
+				if fs, ok := c.(*optimizer.ForeignScan); ok {
+					if u, _ := fs.Grouping(); u != nil {
+						depth-- // together they are the Aggregate
+					}
+				}
 				cur = tc
 				node = c
 				continue
@@ -3460,6 +3473,9 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			// row, so they resolve positionally as the Join Filter does.
 			loop := memoizeParentLoop(reg, p)
 			for _, ke := range p.KeyExprs {
+				if c, ok := ke.(*optimizer.CastExpr); ok && c.IsOperandCast() { // upstream the parameter is below it
+					ke = c.Operand
+				}
 				var txt string
 				if loop != nil {
 					reg.withJoinRow(loop, func() { txt = formatExprQual(ke, reg, qualify) })
@@ -6130,6 +6146,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && x.Explicit && (mayBeRecord(nil, x) || x.Typmod == 0 && sc.IsUntyped()) {
 			return quoteLiteral(sc.Value) + "::" + literalTypeName(x.TargetType)
 		}
+		if x.IsOperandCast() && !x.Compared {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::double precision"
+		}
 		if !x.Explicit && x.SourceType == "cidr" && x.TargetType == "inet" {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::inet"
 		}
@@ -6874,7 +6893,7 @@ func coercibleLiteral(e optimizer.Expr) (optimizer.Expr, bool) {
 		// operator's own coercion of it too (`n > cast(7 as bigint)` prints
 		// `'7'::numeric`), so it is coerced like the bare literal
 		// (M0146-0005cw).
-		if x.Explicit && x.Typmod == 0 {
+		if x.Explicit && x.Typmod == 0 || x.TargetType == "float8" {
 			if inner, ok := coercibleLiteral(x.Operand); ok {
 				return inner, true
 			}
@@ -7167,7 +7186,7 @@ func coerceLiteralText(lit optimizer.Expr, t catalog.Type) (otherCast, text stri
 		// float4 has operators with float8, the preferred type of numbers.
 		switch c := lit.(type) {
 		case *optimizer.IntegerConst:
-			return "", "'" + strconv.FormatInt(c.Value, 10) + "'::double precision", true
+			return "", "'" + PGFloatOut(float64(c.Value), 64) + "'::double precision", true
 		case *optimizer.NumericConst:
 			if f, err := strconv.ParseFloat(c.Value, 64); err == nil {
 				return "", "'" + PGFloatOut(f, 64) + "'::double precision", true
@@ -7799,6 +7818,31 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 			}
 		}
 		typ = "numeric"
+	case "float4", "float8", "real", "double precision":
+		bits := 64
+		if typ = "double precision"; name == "float4" || name == "real" {
+			typ, bits = "real", 32
+		}
+		for i, e := range list {
+			value := ""
+			if lit, isLit := coercibleLiteral(e); isLit {
+				switch c := lit.(type) {
+				case *optimizer.IntegerConst:
+					value = strconv.FormatInt(c.Value, 10)
+				case *optimizer.NumericConst:
+					value = c.Value
+				}
+			}
+			if t, typed := e.(*optimizer.TypedStringLit); typed && (t.Type == "float8" || t.Type == "float4") {
+				value = t.Value
+			}
+			f, err := strconv.ParseFloat(value, bits)
+			if err != nil {
+				lit, ok = sameTypeArrayConst(lt, list)
+				return "", lit, ok
+			}
+			elems[i] = PGFloatOut(f, bits)
+		}
 	case "text":
 		if !strs() {
 			return "", "", false
@@ -9536,9 +9580,9 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// complete-inner partial hash join (leader-prebuilt table, R7's
 		// earlier reason for the prefix) is PG's plain `Hash Join`.
 		if p.ParallelHash && p.Algo == optimizer.JoinAlgoHash {
-			return "Parallel " + joinLabel(algo, p.Type)
+			return "Parallel " + outerJoinLabel(algo, p.Type, p.NoMatch)
 		}
-		return joinLabel(algo, p.Type)
+		return outerJoinLabel(algo, p.Type, p.NoMatch)
 	case *optimizer.Gather:
 		return "Gather"
 	case *optimizer.GatherMerge:
@@ -9842,7 +9886,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// (0134-0001 P2) applies the same PG label rule as the
 		// parameterised Join above. The inner IndexScan node renders
 		// its own label (`Index Scan using <idx> on <table>`) below.
-		return joinLabel("Nested Loop", p.Type)
+		return outerJoinLabel("Nested Loop", p.Type, p.NoMatch)
 	case *optimizer.Memoize:
 		return "Memoize"
 	case *optimizer.Materialize:
@@ -10183,6 +10227,17 @@ func joinLabel(algo string, t optimizer.JoinType) string {
 		return algo + " Right Anti Join"
 	}
 	return "?"
+}
+
+// outerJoinLabel is joinLabel for a join that may be a NoMatch one.
+func outerJoinLabel(algo string, t optimizer.JoinType, noMatch bool) string {
+	switch {
+	case noMatch && t == optimizer.JoinTypeRight:
+		t = optimizer.JoinTypeRightAnti
+	case noMatch:
+		t = optimizer.JoinTypeAnti
+	}
+	return joinLabel(algo, t)
 }
 
 // planChildren returns the child plan nodes EXPLAIN should

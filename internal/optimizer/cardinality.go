@@ -197,7 +197,7 @@ func EstimateRows(n Node) int64 {
 		if r, ok := stampedUpperRows(&x.PlanCost); ok {
 			return r
 		}
-		return estimateDistinctRows(x.schema, x.Child)
+		return estimateDistinctRows(x)
 	case *DistinctOn:
 		// M0127-P5.6-g-ii: another of the pass-through wrappers whose absence
 		// zeroes every estimate above it (the M0125-0038 class documented
@@ -643,7 +643,7 @@ func estimateNLIndexJoin(j *NestedLoopIndexJoin) int64 {
 			return scaleByFloat(l, clauseSelectivity(cond, j.Inner))
 		}
 	}
-	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti {
+	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti && !j.NoMatch {
 		return l
 	}
 	// SEMI/ANTI: the output is a subset of the OUTER, sized by match
@@ -663,7 +663,7 @@ func estimateNLIndexJoin(j *NestedLoopIndexJoin) int64 {
 	if sel > 1 {
 		sel = 1
 	}
-	if j.Type == JoinTypeAnti {
+	if j.Type == JoinTypeAnti || j.NoMatch {
 		sel = 1 - sel
 	}
 	return scaleByFloat(l, sel)
@@ -796,7 +796,7 @@ func estimateLateralIndexJoin(j *Join) int64 {
 			return scaleByFloat(l, clauseSelectivity(cond, j.Right))
 		}
 	}
-	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti {
+	if j.Type != JoinTypeSemi && j.Type != JoinTypeAnti && !j.NoMatch {
 		return l
 	}
 	sel := lateralNLIMatchFraction(j)
@@ -804,7 +804,7 @@ func estimateLateralIndexJoin(j *Join) int64 {
 	if sel > 1 {
 		sel = 1
 	}
-	if j.Type == JoinTypeAnti {
+	if j.Type == JoinTypeAnti || j.NoMatch {
 		sel = 1 - sel
 	}
 	return scaleByFloat(l, sel)
@@ -1539,12 +1539,13 @@ func estimateJoin(j *Join) int64 {
 	// costsize.c's JOIN_SEMI / JOIN_ANTI arms; the residual is folded
 	// into `jselec` because a row only counts as matched when the whole
 	// join condition holds.
-	if j.Type == JoinTypeSemi || j.Type == JoinTypeAnti {
+	leftAnti := j.Type == JoinTypeAnti || j.Type == JoinTypeLeft && j.NoMatch
+	if j.Type == JoinTypeSemi || leftAnti {
 		sel := semiJoinMatchFraction(j, r) * joinResidualSelectivity(j)
 		if sel > 1 {
 			sel = 1
 		}
-		if j.Type == JoinTypeAnti {
+		if leftAnti {
 			sel = 1 - sel
 		}
 		return scaleByFloat(l, sel)
@@ -2943,13 +2944,15 @@ func constInt(e Expr) (int64, bool) {
 // take2 P1-25. Upstream's create_distinct_paths calls estimate_num_groups over
 // the distinct clause; goopg returned the child count unchanged, which made a
 // DISTINCT look free and left every node above it sized on the ungrouped count.
-func estimateDistinctRows(schema Schema, child Node) int64 {
+func estimateDistinctRows(d *Distinct) int64 {
+	child := d.Child
 	in := EstimateRows(child)
-	if len(schema) == 0 {
+	if len(d.schema) == 0 {
 		return in
 	}
-	exprs := make([]Expr, 0, len(schema))
-	for i, c := range schema {
+	exprs := make([]Expr, 0, len(d.schema))
+	for _, i := range d.keyCols() {
+		c := d.schema[i]
 		exprs = append(exprs, &ColumnRef{Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx})
 	}
 	return estimateNumGroups(exprs, child, in)
