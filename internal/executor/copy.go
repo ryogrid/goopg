@@ -245,6 +245,7 @@ type CopyFromExecutor struct {
 	at     copyPosition
 	entry  errContextEntry
 	inputs []copyInput // of the listed columns
+	fields []copyField // of the last record, for their memory
 	// omitted has the columns that are not listed.
 	omitted map[*catalog.Column]bool
 	binary  bool
@@ -285,6 +286,7 @@ type CopyFromExecutor struct {
 	// not "missing"). Computed once per statement since plan.ColumnIndex
 	// is immutable across rows. M0134-0005l.
 	missing []bool
+	omits   bool // it has a true
 	// needsConstraints is the fast-path guard: true only when the target
 	// table actually has DEFAULTs, NOT NULL columns, CHECK constraints, or
 	// domain-typed columns to enforce. COPY is the bulk-load path, so a
@@ -501,6 +503,7 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		format:           format,
 		headerPending:    format.hasHeader(),
 		missing:          missing,
+		omits:            slices.Contains(missing, true),
 		needsConstraints: needsConstraints,
 		srcEnc:           srcEnc,
 		multiInsert:      !plan.WhereVolatile && copyUsesMultiInsert(ctx, plan.Table, cols, missing),
@@ -807,8 +810,10 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		// (autoGenerateSerialValues), so COPY t (a, b) left the column NULL
 		// and failed its NOT NULL. Serial and identity columns are NOT NULL,
 		// so this sits inside the needsConstraints gate. M0149-0044a.
-		if err := autoGenerateSerialValues(c.ctx, c.plan.Table, c.cols, row, c.missing); err != nil {
-			return err
+		if c.omits {
+			if err := autoGenerateSerialValues(c.ctx, c.plan.Table, c.cols, row, c.missing); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -872,8 +877,8 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	if c.needsConstraints && c.plan.Table.PartitionMethod == "" {
 
 		// NOT NULL constraint enforcement.
-		for i, col := range c.cols {
-			if col.NotNull && i < len(row) && row[i].IsNull() {
+		for i := range c.cols {
+			if col := &c.cols[i]; col.NotNull && i < len(row) && row[i].IsNull() {
 				return (&ExecError{
 					Code:    "23502",
 					Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, c.plan.Table.Name),
@@ -1031,6 +1036,13 @@ func (c *CopyFromExecutor) bulkState() (storage.RelFileNode, *bulkInsertState) {
 	return rel, c.bulk
 }
 
+// followsRows reports whether a stored row has index entries, triggers or foreign keys.
+func (c *CopyFromExecutor) followsRows() bool {
+	tbl := c.plan.Table
+	return len(tbl.Triggers) > 0 || len(tbl.ForeignKeys) > 0 || tbl.PartitionParentOID != 0 ||
+		len(c.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(c.ctx.CurrentDatabaseOid))) > 0
+}
+
 // flushBatch is CopyMultiInsertBufferFlush (copyfrom.c): heap_multi_insert
 // the buffered rows — prepare every tuple, then place them in order through
 // the bulk insert state, whose extensions are sized by what the rest of the
@@ -1088,6 +1100,9 @@ func (c *CopyFromExecutor) flushBatch() error {
 	// semantics: folded into pending immediately in autocommit, staged until
 	// COMMIT in an explicit block.
 	recordRelInsert(c.ctx, tableOIDFromCatalog(c.plan.Table), int64(len(batch)))
+	if !c.followsRows() {
+		return nil
+	}
 	for i, row := range batch {
 		// CopyMultiInsertBufferFlush: ExecInsertIndexTuples per buffered
 		// tuple, in order, after heap_multi_insert — each row's unique check

@@ -43,6 +43,11 @@ func NumericBodyFromText(text string) ([]byte, error) {
 
 // NumericBodyFromInt64 is NumericBodyFromText for mant / 10^scale, scale >= 0.
 func NumericBodyFromInt64(mant int64, scale int) []byte {
+	return AppendNumericBody(nil, mant, scale)
+}
+
+// AppendNumericBody appends NumericBodyFromInt64 to out.
+func AppendNumericBody(out []byte, mant int64, scale int) []byte {
 	v := numericVar{negative: mant < 0, dscale: scale}
 	u := uint64(mant)
 	if mant < 0 {
@@ -72,7 +77,7 @@ func NumericBodyFromInt64(mant int64, scale int) []byte {
 	v.digits = buf[n:]
 	v.weight = len(v.digits) - 1 - (scale+numericDecDigits-1)/numericDecDigits
 	v.strip()
-	return v.varlena()[4:]
+	return v.appendBody(out)
 }
 
 // NumericTextFromBody inverts NumericBodyFromText, rendering the canonical
