@@ -667,7 +667,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 						}
 						if planErr == nil {
 							// RevalidateCachedQuery has the locks here.
-							if plan, planErr = executor.LockPlan(ectx, plan, nil, s.snapshotRefresher(ectx), replan); planErr != nil {
+							lockCtx, _, cancel := statementContext(ctx, sess)
+							ectx.Ctx = lockCtx
+							plan, planErr = executor.LockPlan(ectx, plan, nil, s.snapshotRefresher(ectx), replan)
+							cancel()
+							ectx.Ctx = ctx
+							if planErr != nil {
 								return s.writeQueryError(w, execErrCode(planErr), execErrMsg(planErr), execErrDetailFields(planErr)...)
 							}
 						}
@@ -2993,7 +2998,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// legacy behavior for embedded/test contexts with no real connection).
 	if pc, ok := s.cfg.Catalog.(pgClassRowLister); ok {
 		ectx.PgClassRows = func() [][]string {
-			return pc.PGClassRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
+			return pc.PGClassRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid), ectx.TempOwner())
 		}
 	}
 	// pg_indexes / pg_tables must likewise reflect the connecting database's
@@ -3047,7 +3052,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// Mirrors the pg_depend wiring above. M0122-0007 4e follow-up 28.
 	if pih, ok := s.cfg.Catalog.(pgInheritsRowLister); ok {
 		ectx.PgInheritsRows = func() [][]string {
-			return pih.PGInheritsRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
+			return pih.PGInheritsRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid), ectx.TempOwner())
 		}
 	}
 	// pg_policy must likewise reflect the connecting database's own tables'
@@ -3159,7 +3164,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 // per-database pg_class row-set (M0122-0007 4e), mirroring extensionLister
 // above.
 type pgClassRowLister interface {
-	PGClassRowsForDBOid(dbOid uint32) [][]string
+	PGClassRowsForDBOid(dbOid uint32, session ...string) [][]string
 }
 
 // pgIndexesRowLister / pgTablesRowLister are implemented by catalog.InMemory
@@ -3202,7 +3207,7 @@ type pgDependRowLister interface {
 // per-database pg_inherits row-set, mirroring pgDependRowLister above.
 // M0122-0007 4e follow-up 28.
 type pgInheritsRowLister interface {
-	PGInheritsRowsForDBOid(dbOid uint32) [][]string
+	PGInheritsRowsForDBOid(dbOid uint32, session ...string) [][]string
 }
 
 // pgPolicyRowLister is implemented by catalog.InMemory to expose a

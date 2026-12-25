@@ -2580,6 +2580,9 @@ func sessionTempOwner(ctx *Context) string {
 	return ""
 }
 
+// TempOwner names the session in catalog.Table: TempOwner and AttachingSession.
+func (c *Context) TempOwner() string { return sessionTempOwner(c) }
+
 // PreparedLiteralSettings is the TimeZone and DateStyle a prepared statement
 // was parsed under.
 type PreparedLiteralSettings struct {
