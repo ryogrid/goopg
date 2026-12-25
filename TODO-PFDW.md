@@ -435,6 +435,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-88 (done) `createPlan: merge append key references binding column 11 …`: the paths of a partitionwise join of foreign tables were sorted by a query key of a relation that is not joined there, whose column number was taken for one of the partitions (foreign/partitionwise_foreign_order). Found by `GOOPG_RANDOM_QUERIES=31655:1`.
 - [x] P17-85 (done) A member of a UNION ALL subquery whose columns are converted to the type of another member (`SELECT id AS k FROM ft UNION ALL SELECT 1::bigint`) fetched the column that is called as the output, or none: the needs were told by the names above the conversion (foreign/union_all_conversions).
 - [x] P17-84 (done) A condition after one that is NULL was evaluated (`WHERE a > 1 AND 1/b = 1`): it could fail, and subplans ran for rows that were already rejected.
+- [x] P17-92 (done) A condition after one that is NULL was evaluated (`WHERE a > 1 AND 1/b = 1`): it could fail, and subplans ran for rows that were already rejected.
 - [x] P17-45 (done) Window functions over columns of one name of two tables (`sum(t1.k) OVER w, sum(t2.k) OVER w`) returned the first one twice; `PARTITION BY t1.s` and `t2.s` were one window
 - [x] P17-46 (done) With `enable_partitionwise_aggregate`, HAVING was not applied to a grouping that ends above a Gather
 - [x] P17-47 (done) `inet` and `cidr` values are compared as texts (ORDER BY, `<`, BETWEEN, min, max, index ranges), and enum values from arrays are sorted by label
@@ -457,6 +458,10 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-98 (done) A parallel nested loop whose inner side has a bitmap scan (a join without an equality) returned each row once for each participant, with default settings too: the executor refused to divide the outer scan, the planner did not.
 - [x] P17-97 (done) The leader of a parallel plan or of a cooperative hash build waited for the rows of its workers without looking at the interrupt: when a worker did not end its channel (P17-96), statement_timeout, a cancel, pg_terminate_backend and a fast shutdown did not end the statement either.
 - [x] P17-87 (done) An EXISTS or IN with two equalities lost one of them if its table was joined, made unique, before the tables of the other side: too many rows
+- [x] P17-93 (done) A statement of a remote cursor was parsed four times on the shard; a plain SELECT copied each scanned row
+- [x] P17-94 (done) A hash join in a correlated subplan built its table for each outer row, with a remote statement each time
+- [x] P17-95 (done) A correlated subplan sent its remote query again for each outer row where PostgreSQL keeps the rows or rewinds the cursor (foreign scans were ended with the subplan's operators)
+- [x] P17-96 (done) The same for the inner side of a LATERAL join, which also built its hash tables again for each outer row
 - [x] P15-83 (done) `extract(...)` was an integer: `extract(year from d)/2` lost its fraction and `date_part('second', ts)` was stored as 4 for 3.5
 - [x] P15-84 (done) `CASE WHEN c THEN numeric ELSE 1 END / 2` divides as integers where the ELSE branch is taken
 - [x] P15-85 (done) PL/pgSQL: a block with DECLARE inside an integer FOR loop inside another loop crashed the server

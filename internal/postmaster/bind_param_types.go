@@ -28,18 +28,34 @@ var paramInputTypeOIDs = map[uint32]string{
 // bindParamTypes returns the input type per parameter number (1-based) for
 // query: a declared OID first, else the first explicit $N::type cast.
 // Parameters with neither, or of other types, are absent.
-func bindParamTypes(query string, declared []uint32) map[int]string {
+func bindParamTypes(query string, declared []uint32, casts map[int]string) map[int]string {
+	if casts == nil && hasCast(query) {
+		if stmts, err := parser.Parse(query); err == nil && len(stmts) == 1 {
+			casts = castParamTypes(stmts[0], query)
+		}
+	}
 	out := map[int]string{}
 	for i, oid := range declared {
 		if t, ok := paramInputTypeOIDs[oid]; ok {
 			out[i+1] = t
 		}
 	}
-	if !strings.Contains(query, "::") && !containsFold(query, "cast") {
-		return out
+	for n, t := range casts {
+		if _, done := out[n]; !done {
+			out[n] = t
+		}
 	}
-	stmts, err := parser.Parse(query)
-	if err != nil || len(stmts) != 1 {
+	return out
+}
+
+func hasCast(query string) bool {
+	return strings.Contains(query, "::") || containsFold(query, "cast")
+}
+
+// castParamTypes returns the types to which the statement casts parameters, by number.
+func castParamTypes(stmt parser.Stmt, query string) map[int]string {
+	out := map[int]string{}
+	if !hasCast(query) {
 		return out
 	}
 	seen := map[uintptr]bool{}
@@ -78,7 +94,7 @@ func bindParamTypes(query string, declared []uint32) map[int]string {
 			}
 		}
 	}
-	walk(reflect.ValueOf(stmts[0]))
+	walk(reflect.ValueOf(stmt))
 	return out
 }
 

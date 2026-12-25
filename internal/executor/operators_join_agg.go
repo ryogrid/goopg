@@ -39,6 +39,10 @@ type joinRowCTID struct {
 // back Next left the struct entirely — see the four `*Stream` fields below,
 // exactly one of which is non-nil between Open and Close.
 type joinOp struct {
+	// See join_keep_table.go. tableBuilt: by this operator alone, and complete.
+	keepTable, tableBuilt bool
+	stableBuild           int8 // 1 yes, -1 no, 0 not known
+
 	plan   *optimizer.Join
 	left   Operator
 	right  Operator
@@ -408,6 +412,10 @@ type joinOp struct {
 	// `rows`/`idx` pair (and the never-repopulated `leftCTIDs`/`rowSourceLeft`
 	// side-channel that rode along with it) leave joinOp entirely.
 	latStream *lateralJoinStream
+	// latScans are the foreign scans of the right side of a LATERAL join, and
+	// latForeign ends them.
+	latScans   []*optimizer.ForeignScan
+	latForeign foreignScanOwner
 
 	// joinFilterRemoved is the stats.joinFilterRejected pointer handed by
 	// maybeInstrument; nil when EXPLAIN ANALYZE is not active. Incremented
@@ -701,6 +709,17 @@ func (o *joinOp) openLazyHashJoin(ctx *Context) error {
 		}
 		return o.openProbeSide(ctx, sb.probeIsLeft)
 	}
+	if o.tableBuilt {
+		// Kept by the Close before. The outer side is not tried first then.
+		if o.keepsTable() {
+			o.outerNotEmpty = false
+			if o.emptyBuildEndsJoin() {
+				return nil
+			}
+			return o.openProbeSide(ctx, !o.hashBuildIsLeft())
+		}
+		o.tableBuilt = false
+	}
 	o.firstProbe = nil
 	probeOpened := false
 	if o.wantOuterPrefetch() {
@@ -731,6 +750,7 @@ func (o *joinOp) openLazyHashJoin(ctx *Context) error {
 	if err != nil {
 		return err
 	}
+	o.tableBuilt = o.buildRowsCounted && !o.buildMatchTracked() && o.preserveCTIDRel == nil
 	// "Reset OuterNotEmpty for scan" (nodeHashjoin.c): the probe loop sets
 	// it again from the first tuple it reads, the prefetched one included.
 	o.outerNotEmpty = false
@@ -2332,6 +2352,10 @@ func closeBuildInput(ctx *Context, input Operator, plan optimizer.Node) {
 }
 
 func (o *joinOp) Close() error {
+	if o.keepsTable() {
+		return o.closeProbe()
+	}
+	o.tableBuilt = false
 	o.releaseBatches()
 	o.closeMergeStream()
 	o.closeNLStream()
@@ -2371,6 +2395,10 @@ func (o *joinOp) Close() error {
 	}
 	if o.plan.Algo == optimizer.JoinAlgoMerge {
 		outer, inner = inner, outer // ExecEndMergeJoin ends the inner one first
+	}
+	if o.plan.Lateral {
+		keepHashTables(o.right, false)
+		defer o.latForeign.end()
 	}
 	return cmp.Or(outer.Close(), inner.Close())
 }
