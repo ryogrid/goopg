@@ -14,9 +14,8 @@ import (
 // declined lists conditions postgres_fdw sends and this package evaluates
 // locally. The result is the same, so an entry here is lost speed, not a bug.
 var declined = map[string]string{
-	"trim(t) = 'foo'":       "goopg's grammar",
-	"f_ext(1) = c1":         "constant call of a user function",
-	"f_over_ext('a') = c1":  "constant call of a user function",
+	"f_ext(1) = c1":        "constant call of a user function",
+	"f_over_ext('a') = c1": "constant call of a user function",
 }
 
 // planned lists conditions PostgreSQL's planner rewrites through an equivalence

@@ -73,7 +73,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 	if node == nil {
-		stmts, err := parser.Parse(query)
+		stmts, err := plans.parse(query)
 		if err != nil {
 			// CREATE/DROP/ALTER DATABASE and CREATE/DROP/ALTER ROLE are not
 			// parser grammar (same string-prefix wire-dispatch bypass the
@@ -268,6 +268,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	defer ectx.ReleaseSpillFiles()
 	ectx.Ctx = stmtCtx
 	wireNotices(ectx, w)
+	ectx.QueryText = query
 	// What the operators queued goes out before the ErrorResponse too.
 	sendQueued := func() {
 		for _, fields := range executorNoticeFrames(ectx) {
@@ -320,13 +321,12 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			_, eff, ok := sess.Get(name)
 			return eff, ok
 		}
+		ectx.PlannerSettings = func() optimizer.PlannerSettings { return sessionPlannerSettings(sess) }
 		ectx.GetSettingDisplay = func(name string) (string, bool) {
 			_, eff, ok := sess.GetDisplay(name)
 			return eff, ok
 		}
-		ectx.SetSetting = func(name, value string, isLocal bool) error {
-			return sess.Set(name, value, isLocal)
-		}
+		ectx.SetSetting = sessionSetSetting(ectx, sess)
 		ectx.PushFunctionConfig = sessionPushFunctionConfig(sess)
 		ectx.PushSessionRole = func(role string) func() {
 			sess.PushRole(role)
@@ -590,6 +590,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	if err != nil {
 		return nil, newPlannerExtendedQueryError(err)
 	}
+	held := ectx.HoldTables()
+	defer held.Release()
 	op, err := executor.Build(node)
 	if err != nil {
 		return nil, newExtendedQueryError(err)

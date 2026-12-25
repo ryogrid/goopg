@@ -14,14 +14,6 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// whileLocking is the error of a row lock wait that lock_timeout,
-// statement_timeout or a cancel has ended, with the row's place
-// (XactLockTableWaitErrorCb).
-func (o *lockRowsOp) whileLocking(err *ExecError, what string, ptr storage.ItemPointer) *ExecError {
-	err.Context = fmt.Sprintf("while locking "+what+" in relation \"%s\"", ptr.Block, ptr.Offset, o.lockRelName)
-	return err
-}
-
 // lockRowsOp is the runtime for `SELECT … FOR UPDATE / FOR SHARE`
 // (M0021-0003 — Stage A). Acquires the upstream-canonical
 // relation-level lock on each LockedRel.Table at Open time and
@@ -491,80 +483,6 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 	}
 }
 
-// disableFilterReadAhead pins every filterOp between a currentTID consumer and
-// its scan leaves to the per-row path.
-//
-// A currentTIDProvider reports the position of the row its scan leaf produced
-// MOST RECENTLY. Every consumer (LockRows, the streaming NL join's ctid capture,
-// the hash join's preserved build-side ctids, setOp's delegation) reads it right
-// after pulling a row, and relies on nothing having been pulled since. The
-// filterOp batch path (M0122-0012) breaks that: it pulls up to filterBatchSize
-// rows before emitting the first, so the leaf's position belongs to a later row
-// — for a partitioned table possibly in another partition. The witness is
-// isolation spec insert-conflict-do-update-4: `SELECT … FOR UPDATE` over a
-// partitioned table locked the wrong (relation, ctid) pair and failed with
-// "short read at block".
-//
-// The descent mirrors findScanLeaf/findScanLeafForRel (single-child spine,
-// both setOp branches, both join sides, the NLI outer) so every
-// filterOp either walker can pass through is covered. It has to be called
-// before the child's Open: a hash join reads its first probe row there, and a
-// filter that read ahead for it would lose the rest of the batch. A call after
-// it panics.
-func disableFilterReadAhead(op Operator) {
-	for op != nil {
-		switch v := op.(type) {
-		case *filterOp:
-			if v.opened && !v.noReadAhead {
-				panic("disableFilterReadAhead: the filter is open")
-			}
-			v.noReadAhead = true
-			op = v.child
-		case *projectOp:
-			op = v.child
-		case *resultOp: // a one-time filter
-			op = v.child
-		case *sortOp:
-			op = v.child
-		case *limitOp:
-			op = v.child
-		case *distinctOp:
-			op = v.child
-		case *distinctOnOp:
-			op = v.child
-		case *ordinalityOp:
-			op = v.child
-		case *windowOp:
-			op = v.child
-		case *projectSetOp:
-			op = v.child
-		case *materializeOp:
-			op = v.child
-		case *instrumentedOp:
-			op = v.inner
-		case *setOp:
-			disableFilterReadAhead(v.left)
-			op = v.right
-		case *asyncAppendOp:
-			for _, m := range v.members {
-				disableFilterReadAhead(m.op)
-			}
-			return
-		case *joinOp:
-			disableFilterReadAhead(v.left)
-			op = v.right
-		case *nestedLoopIndexJoinOp:
-			// The inner is an index probe (nliInner), not an operator tree —
-			// no filterOp can sit there.
-			op = v.outer
-		case *memoizeScanOp:
-			op = v.child
-		default:
-			return
-		}
-	}
-}
-
 // findScanLeafForRel finds the currentTIDProvider for a specific relation
 // (identified by its storage.RelFileNode), preferring the leftmost occurrence.
 // Called after o.child.Open so seqScanOp.rel and indexScanOp.ctx are set.
@@ -916,9 +834,6 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 	if !o.plan.Recheck {
 		markSortWantCTIDs(o.child)
 	}
-	// This operator reads the scan leaf's currentTID after every row it
-	// pulls; no filter below may read ahead of it.
-	disableFilterReadAhead(o.child)
 	if err := o.child.Open(ctx); err != nil {
 		return err
 	}
@@ -1087,8 +1002,11 @@ func (o *lockRowsOp) findLockedScan(ctx *Context) error {
 			}
 		}
 		if probeRowLocal {
-			if idxPred := indexScanPredicate(ix.plan); idxPred != nil &&
-				filterPredMaxColRef(idxPred) < len(o.filterCols) {
+			idxPred, err := indexScanCondition(ix.plan)
+			if err != nil {
+				return err
+			}
+			if idxPred != nil && filterPredMaxColRef(idxPred) < len(o.filterCols) {
 				if o.filterPred == nil {
 					o.filterPred = idxPred
 				} else {
@@ -1627,7 +1545,7 @@ func (o *lockRowsOp) lockVersion(rel storage.RelFileNode, ptr storage.ItemPointe
 	case optimizer.LockWaitNoWait:
 		return lockSkip, none, noXID, &ExecError{
 			Code:    "55P03",
-			Pos:     o.plan.Pos(),
+			Pos:     -1,
 			Message: fmt.Sprintf(`could not obtain lock on row in relation "%s"`, o.lockRelName),
 		}
 	}
@@ -1639,8 +1557,8 @@ func (o *lockRowsOp) lockVersion(rel storage.RelFileNode, ptr storage.ItemPointe
 		return lockSkip, none, noXID, err
 	}
 	for _, xid := range wait {
-		if err := waitForXact(o.ctx, xid); err != nil {
-			return lockSkip, none, noXID, o.whileLocking(err, "tuple (%d,%d)", ptr)
+		if err := waitForXact(o.ctx, xid, &lockWait{waitLock, ptr, rel}); err != nil {
+			return lockSkip, none, noXID, err
 		}
 	}
 	return lockAgain, none, noXID, nil
@@ -2382,8 +2300,8 @@ func (o *lockRowsOp) propagateLockForward(rel storage.RelFileNode, start storage
 			if needWait {
 				slot.Unlock()
 				o.ctx.Pool.Unpin(slot)
-				if err := waitForXact(o.ctx, waitXID); err != nil {
-					return chainLockOK, o.whileLocking(err, "updated version (%d,%d) of tuple", cur)
+				if err := waitForXact(o.ctx, waitXID, &lockWait{waitLockUpdated, cur, rel}); err != nil {
+					return chainLockOK, err
 				}
 				continue // re-read the same version (cur/px unchanged) — goto l4
 			}

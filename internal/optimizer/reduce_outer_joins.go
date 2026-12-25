@@ -2,26 +2,26 @@ package optimizer
 
 import (
 	"maps"
-	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // reduceOuterJoins is reduce_outer_joins (prepjointree.c) for one FROM item: an
 // outer join whose nullable side a strict condition above it reads becomes an
-// inner join, FULL becomes LEFT or RIGHT, and LEFT becomes ANTI. It returns a
-// copy, so that the statement can be planned again.
+// inner join, FULL becomes LEFT or RIGHT, and LEFT becomes ANTI (RIGHT gets
+// NoMatch). It returns a copy, so that the statement can be planned again.
 //
 // RIGHT stays RIGHT here, where PostgreSQL exchanges the sides: the relations
 // are numbered in the order written, in the plan and in the special joins
 // (makeSpecialJoinInfoForSets makes a LEFT join of it).
 //
 // The second result is the set of "table\x00column" keys whose IS NULL conjunct
-// made a LEFT join an ANTI join. PostgreSQL drops the conjunct; the caller strips
-// it from WHERE, because the output of an anti join has no nullable side.
+// made a LEFT join an ANTI join. PostgreSQL drops the conjunct, which is true for
+// every row then, and so does the caller.
 func reduceOuterJoins(item parser.FromExpr, where parser.Expr, cat catalog.Catalog) (parser.FromExpr, map[string]bool) {
 	if len(item.Joins) == 0 {
 		return item, nil
@@ -61,7 +61,7 @@ func (r *outerJoinReducer) reduce(item *parser.FromExpr, nonnull, forced map[str
 				to = parser.JoinInner
 			}
 		case parser.JoinRight:
-			if anyNameIn(left[i], nonnull) {
+			if !j.NoMatch && anyNameIn(left[i], nonnull) {
 				to = parser.JoinInner
 			}
 		case parser.JoinFull:
@@ -74,15 +74,25 @@ func (r *outerJoinReducer) reduce(item *parser.FromExpr, nonnull, forced map[str
 				to = parser.JoinRight
 			}
 		}
-		if to == parser.JoinLeft && !nested {
-			// The condition cannot be true for a row whose column is NULL. As in
-			// PostgreSQL this compares columns, not relations.
-			for key := range antiForcingColumns(forced, collectNonNullableColumnKeys(j.On, r.tableMap, r.cat), right) {
+		var nullable []string
+		switch {
+		case to == parser.JoinLeft:
+			nullable = right
+		case to == parser.JoinRight && !j.NoMatch:
+			nullable = left[i]
+		}
+		// The condition cannot be true for a row whose column is NULL. As in
+		// PostgreSQL this compares columns, not relations.
+		if len(antiForcingColumns(forced, r.nonNullColumns(*j, nullable), nullable)) > 0 {
+			if to != parser.JoinRight {
 				to = parser.JoinAnti
-				if r.antiForced == nil {
-					r.antiForced = map[string]bool{}
+			}
+			j.NoMatch = to == parser.JoinRight
+			changed = true
+			for key := range forced { // each of these columns is NULL
+				if slices.Contains(nullable, colKeyTable(key)) {
+					r.antiForced = mergeSets(r.antiForced, map[string]bool{key: true})
 				}
-				r.antiForced[key] = true
 			}
 		}
 		if to != j.Type {
@@ -124,6 +134,18 @@ func (r *outerJoinReducer) reduce(item *parser.FromExpr, nonnull, forced map[str
 	return changed
 }
 
+// nonNullColumns are the columns that must not be NULL for the condition of j to be
+// true. side are the relations that the caller asks for.
+func (r *outerJoinReducer) nonNullColumns(j parser.JoinExpr, side []string) map[string]bool {
+	out := collectNonNullableColumnKeys(j.On, r.tableMap, r.cat)
+	for _, col := range j.Using {
+		if owner, ok := r.usingOwner(col, side); ok {
+			out = mergeSets(out, map[string]bool{makeColKey(owner, col): true})
+		}
+	}
+	return out
+}
+
 // nonNullIn are the relations that must not be NULL for the condition of j to
 // be true.
 func (r *outerJoinReducer) nonNullIn(j parser.JoinExpr, left, right []string) map[string]bool {
@@ -133,24 +155,29 @@ func (r *outerJoinReducer) nonNullIn(j parser.JoinExpr, left, right []string) ma
 	out := map[string]bool{}
 	for _, col := range j.Using {
 		for _, side := range [][]string{left, right} {
-			owner, n := "", 0
-			for _, name := range side {
-				tbl := r.tableMap[name]
-				if tbl == nil && len(side) > 1 {
-					n = 2 // it may have the column
-				} else if tbl == nil {
-					owner, n = name, 1
-				} else if _, ok := r.cat.LookupColumn(tbl, col); ok {
-					owner = name
-					n++
-				}
-			}
-			if n == 1 {
+			if owner, ok := r.usingOwner(col, side); ok {
 				out[owner] = true
 			}
 		}
 	}
 	return out
+}
+
+// usingOwner is the one relation of side that has the USING column col.
+func (r *outerJoinReducer) usingOwner(col string, side []string) (string, bool) {
+	owner, n := "", 0
+	for _, name := range side {
+		tbl := r.tableMap[name]
+		if tbl == nil && len(side) > 1 {
+			n = 2 // it may have the column
+		} else if tbl == nil {
+			owner, n = name, 1
+		} else if _, ok := r.cat.LookupColumn(tbl, col); ok {
+			owner = name
+			n++
+		}
+	}
+	return owner, n == 1
 }
 
 // containsName reports whether name is present in names.
@@ -408,7 +435,7 @@ func strictFunction(x *parser.FuncCall, cat catalog.Catalog) bool {
 // isStrictOp reports whether a binary operator is strict — that is, it returns
 // NULL (not TRUE or FALSE) when any operand is NULL.
 //
-// Comparison operators (=, <>, <, <=, >, >=) are always strict in PG (every
+// PG's comparison operators (=, <>, <, <=, >, >=) are always strict (every
 // btree operator class member must be strict). For these we take the fast path
 // without consulting the catalog.
 //
@@ -417,6 +444,16 @@ func strictFunction(x *parser.FuncCall, cat catalog.Catalog) bool {
 // proisstrict flag via catalog.IsStrictProc. When operand types can't be
 // resolved, we return false (conservative).
 func isStrictOp(op parser.OpCode, left, right parser.Expr, tableMap map[string]*catalog.Table, cat catalog.Catalog) bool {
+	if name, ok := parsefunc.BinaryOpNames[op]; ok && catalog.NonStrictUserOperatorNamed(cat, name) {
+		// The operands could be of that operator, unless PostgreSQL's fits exactly.
+		if tableMap == nil {
+			return false
+		}
+		l, r := operandTypes(left, right, tableMap, cat)
+		if _, ok := catalog.LookupOperatorForNode(name, l, r); !ok || l == 0 || r == 0 {
+			return false
+		}
+	}
 	// Fast path: comparison operators are always strict.
 	if isStrictCompareOp(op) {
 		return true
@@ -434,8 +471,7 @@ func isStrictOp(op parser.OpCode, left, right parser.Expr, tableMap map[string]*
 		return false
 	}
 
-	leftType := resolveExprType(left, tableMap, cat)
-	rightType := resolveExprType(right, tableMap, cat)
+	leftType, rightType := operandTypes(left, right, tableMap, cat)
 	if leftType == 0 || rightType == 0 {
 		return false // can't resolve types; conservative
 	}
@@ -454,10 +490,29 @@ func isStrictOp(op parser.OpCode, left, right parser.Expr, tableMap map[string]*
 	return catalog.IsStrictProc(opEntry.Code)
 }
 
+// operandTypes are the types of the operands of an operator, 0 if not known. A literal
+// takes that of the other side.
+func operandTypes(left, right parser.Expr, tableMap map[string]*catalog.Table, cat catalog.Catalog) (l, r uint32) {
+	l, r = resolveExprType(left, tableMap, cat), resolveExprType(right, tableMap, cat)
+	if _, ok := left.(*parser.StringConst); ok && l == 0 {
+		l = r
+	}
+	if _, ok := right.(*parser.StringConst); ok && r == 0 {
+		r = l
+	}
+	return l, r
+}
+
 // resolveExprType tries to determine the OID type of a parser expression by
 // looking up the column's type in tableMap. Returns 0 if the type can't be
 // resolved.
 func resolveExprType(e parser.Expr, tableMap map[string]*catalog.Table, cat catalog.Catalog) uint32 {
+	if x, ok := e.(*parser.CastExpr); ok {
+		return catalog.TypeNameToOID(x.Type.Name)
+	}
+	if x, ok := e.(*parser.IntegerConst); ok && x.Value == int64(int32(x.Value)) {
+		return catalog.TypeNameToOID("int4")
+	}
 	colRef, ok := e.(*parser.ColumnRef)
 	if !ok {
 		return 0
@@ -888,86 +943,27 @@ func antiForcingColumns(accumulatedFNCols, localNNCols map[string]bool, rightNam
 	return out
 }
 
-// antiJoinWhere is where for the LEFT -> ANTI rule: without the IS NULL tests
-// on a table that s reads elsewhere: an anti join here returns no columns of
-// its nullable side, where PostgreSQL's returns nulls. The nullable side of a
-// RIGHT join, and a LEFT join below a RIGHT or FULL one, cannot be tested by
-// WHERE this way either.
-func antiJoinWhere(s *parser.SelectStmt, where parser.Expr, cat catalog.Catalog) parser.Expr {
-	tableMap := buildTableMap(s.FromExprs, cat)
-	drop := map[string]bool{}
-	for key := range collectForcedNullColumnKeys(where, tableMap, cat) {
-		if on := ownJoinClause(s, colKeyTable(key)); !collectNonNullableColumnKeys(on, tableMap, cat)[key] ||
-			readsBeside(s, key, on, tableMap, cat) {
-			drop[key] = true
-		}
+// mergeSets adds the members of from to a set that can be nil.
+func mergeSets(to, from map[string]bool) map[string]bool {
+	if len(from) == 0 {
+		return to
 	}
-	return stripForcingNullQuals(where, drop, tableMap, cat)
+	if to == nil {
+		to = map[string]bool{}
+	}
+	maps.Copy(to, from)
+	return to
 }
 
-// ownJoinClause is the ON clause of the join that has name on its right, or nil
-// if a later join may add rows without that side.
-func ownJoinClause(s *parser.SelectStmt, name string) parser.Expr {
-	for _, fe := range s.FromExprs {
-		for i, j := range fe.Joins {
-			if rangeVarPrimaryName(j.Right) != name {
-				continue
-			}
-			for _, later := range fe.Joins[i+1:] {
-				if later.Type == parser.JoinRight || later.Type == parser.JoinFull {
-					return nil
-				}
-			}
-			return j.On
-		}
+// withoutConjuncts is e without the conjuncts in drop.
+func withoutConjuncts(e parser.Expr, drop map[parser.Expr]bool) parser.Expr {
+	if len(drop) == 0 {
+		return e
 	}
-	return nil
-}
-
-// readsBeside reports whether s reads the table of the column key anywhere but
-// in on and in IS NULL tests of that column that WHERE requires.
-func readsBeside(s *parser.SelectStmt, key string, on parser.Expr, tableMap map[string]*catalog.Table, cat catalog.Catalog) bool {
-	name := colKeyTable(key)
-	hasColumn := func(column string) bool {
-		tbl := tableMap[name]
-		if tbl == nil {
-			return true // not known
-		}
-		_, ok := cat.LookupColumn(tbl, column)
-		return ok
+	all := splitParserConjuncts(e, nil)
+	keep := slices.DeleteFunc(slices.Clone(all), func(c parser.Expr) bool { return drop[c] })
+	if len(keep) == len(all) {
+		return e
 	}
-	reads := func(node any) bool {
-		return parserExprHasNode(reflect.ValueOf(node), 0, func(n any) bool {
-			switch x := n.(type) {
-			case *parser.ColumnRef:
-				return x.Table == name || x.Table == "" && (x.Column == name || hasColumn(x.Column))
-			case *parser.StarExpr:
-				return x.Table == "" || x.Table == name
-			}
-			return false
-		})
-	}
-	rest := *s
-	rest.With, rest.From, rest.FromExprs, rest.SetOp = nil, nil, nil, nil
-	rest.Where = stripForcingNullQuals(s.Where, map[string]bool{key: true}, tableMap, cat)
-	if reads(&rest) {
-		return true
-	}
-	for _, l := range s.Locking {
-		if len(l.Targets) == 0 || slices.Contains(l.Targets, name) {
-			return true
-		}
-	}
-	for _, fe := range s.FromExprs {
-		if fe.Base.Lateral && reads(fe.Base.Subquery) || fe.Base.TableFunc != nil && reads(fe.Base.TableFunc) {
-			return true
-		}
-		for _, j := range fe.Joins {
-			if j.On != on && reads(j.On) || j.Natural || slices.ContainsFunc(j.Using, hasColumn) ||
-				j.Right.Subquery != nil && j.Right.MayBeLateral() && reads(j.Right.Subquery) || j.Right.TableFunc != nil && reads(j.Right.TableFunc) {
-				return true
-			}
-		}
-	}
-	return false
+	return andParserConjuncts(keep)
 }

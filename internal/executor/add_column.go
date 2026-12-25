@@ -149,10 +149,10 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 	if err := checkDefaultStorable(col.DefaultExpr); err != nil {
 		return nil, err
 	}
-	if col.DefaultExpr, err = bindDefault(o.ctx, col.DefaultExpr); err != nil {
-		return nil, err
+	if col.DefaultExpr, err = bindDefault(o.ctx, col.DefaultExpr, col); err != nil {
+		return nil, withoutPosition(err)
 	}
-	if col.GeneratedExpr, err = bindGenerated(o.ctx, col, append(slices.Clone(tbl.Columns), col)); err != nil {
+	if col.GeneratedExpr, err = bindGenerated(o.ctx, col, tbl.Name, append(slices.Clone(tbl.Columns), col)); err != nil {
 		return nil, err
 	}
 	col.FDWOptions = nil
@@ -493,7 +493,7 @@ func (o *ddlOp) rewriteWithColumn(tbl *catalog.Table, add *addedColumn, value fu
 		return err
 	}
 	tbl.Columns = newCols
-	return o.rebuildAfterRewrite(tbl, rows)
+	return o.rebuildAfterRewrite(tbl, rows, true)
 }
 
 var errRowFound = errors.New("row found")

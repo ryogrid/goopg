@@ -1,0 +1,164 @@
+select '1'::json = '1'::json;
+ERROR:  operator does not exist: json = json
+LINE 1: select '1'::json = '1'::json;
+                         ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+create table js (j json, p point, i int);
+CREATE TABLE
+select row(j, i) = row(j, i) from js;
+ERROR:  operator does not exist: json = json
+LINE 1: select row(j, i) = row(j, i) from js;
+                         ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select row(i, j) < row(i, j) from js;
+ERROR:  operator does not exist: json < json
+LINE 1: select row(i, j) < row(i, j) from js;
+                         ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select row(i, p) <> row(i, p) from js;
+ERROR:  could not determine interpretation of row comparison operator <>
+LINE 1: select row(i, p) <> row(i, p) from js;
+                         ^
+HINT:  Row comparison operators must be associated with btree operator families.
+select (i, j) in ((1, '2')) from js;
+ERROR:  operator does not exist: json = unknown
+LINE 1: select (i, j) in ((1, '2')) from js;
+                      ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select row(i, 1) = row('a'::text, 1) from js;
+ERROR:  operator does not exist: integer = text
+LINE 1: select row(i, 1) = row('a'::text, 1) from js;
+                         ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select row(1, date '2000-01-01') = row(1, 5);
+ERROR:  operator does not exist: date = integer
+LINE 1: select row(1, date '2000-01-01') = row(1, 5);
+                                         ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select (i, j) = (select i, j from js) from js;
+ERROR:  operator does not exist: json = json
+LINE 1: select (i, j) = (select i, j from js) from js;
+                      ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select row(i, j) is distinct from row(i, j) from js;
+ERROR:  operator does not exist: json = json
+LINE 1: select row(i, j) is distinct from row(i, j) from js;
+                         ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select row(1, true) = row(1, 1);
+ERROR:  operator does not exist: boolean = integer
+LINE 1: select row(1, true) = row(1, 1);
+                            ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select row('{"a":1}'::jsonb, 1) = row('{"a":1}'::jsonb, 1);
+ ?column? 
+----------
+ t
+(1 row)
+
+select row(1, null) = row(1, 2), row(1, 'a') = row(1, 'a'), row(1::int8, 2.5) = row(1, 2.5::float8);
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+          | t        | t
+(1 row)
+
+select j = '1' from js;
+ERROR:  operator does not exist: json = unknown
+LINE 1: select j = '1' from js;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select '1' <> j from js;
+ERROR:  operator does not exist: unknown <> json
+LINE 1: select '1' <> j from js;
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select j in ('1', '2') from js;
+ERROR:  operator does not exist: json = json
+LINE 1: select j in ('1', '2') from js;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select j in ('1'::json) from js;
+ERROR:  operator does not exist: json = json
+LINE 1: select j in ('1'::json) from js;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select j = any (array['1']::json[]) from js;
+ERROR:  operator does not exist: json = json
+LINE 1: select j = any (array['1']::json[]) from js;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select j in (select j from js) from js;
+ERROR:  operator does not exist: json = json
+LINE 1: select j in (select j from js) from js;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select p = p from js;
+ERROR:  operator does not exist: point = point
+LINE 1: select p = p from js;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select p <> p, p ~= p from js;
+ ?column? | ?column? 
+----------+----------
+(0 rows)
+
+select '(1,2)'::point = '(1,2)'::point;
+ERROR:  operator does not exist: point = point
+LINE 1: select '(1,2)'::point = '(1,2)'::point;
+                              ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select '1'::xid < '2'::xid;
+ERROR:  operator does not exist: xid < xid
+LINE 1: select '1'::xid < '2'::xid;
+                        ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select '1'::xid = '1'::xid, '1'::xid <> '1'::xid, '1'::xid = 1;
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ t        | f        | t
+(1 row)
+
+select nullif(j, j) from js;
+ERROR:  operator does not exist: json = json
+LINE 1: select nullif(j, j) from js;
+               ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select j is distinct from null from js;
+ ?column? 
+----------
+(0 rows)
+
+select * from js a join js b on a.j = b.j;
+ERROR:  operator does not exist: json = json
+LINE 1: select * from js a join js b on a.j = b.j;
+                                            ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select * from js a join js b using (j);
+ERROR:  operator does not exist: json = json
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select count(*) from js group by i having max(i) = 1 and min(j::text) = '1' and (array_agg(j))[1] = '1'::json;
+ERROR:  operator does not exist: json = json
+LINE 1: ... = 1 and min(j::text) = '1' and (array_agg(j))[1] = '1'::jso...
+                                                             ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+create function jeq(json, json) returns bool language sql as 'select $1::text = $2::text';
+CREATE FUNCTION
+create operator = (leftarg = json, rightarg = json, function = jeq);
+CREATE OPERATOR
+select '1'::json = '1'::json, j = '1' from js;
+ ?column? | ?column? 
+----------+----------
+(0 rows)
+
+select '1'::json = '1'::json;
+ ?column? 
+----------
+ t
+(1 row)
+
+select row('1'::json) = row('2'::json);
+ ?column? 
+----------
+ f
+(1 row)
+

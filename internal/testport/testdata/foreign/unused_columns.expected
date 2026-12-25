@@ -1,0 +1,380 @@
+-- Scans below a UNION ALL or a LIMIT fetch only the columns that are read.
+CREATE EXTENSION postgres_fdw;
+CREATE EXTENSION
+DO $$ BEGIN EXECUTE format('CREATE SERVER lo FOREIGN DATA WRAPPER postgres_fdw OPTIONS (dbname %L, host %L, port %L)', current_database(), '127.0.0.1', current_setting('port')); END $$;
+DO
+CREATE USER MAPPING FOR CURRENT_USER SERVER lo OPTIONS (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+CREATE TABLE b1 (a int, b int, c text);
+CREATE TABLE
+CREATE TABLE b2 (LIKE b1);
+CREATE TABLE
+INSERT INTO b1 SELECT g, g % 100, 'x' || g FROM generate_series(1, 200) g;
+INSERT 0 200
+INSERT INTO b2 SELECT 1000 + g, g, CASE WHEN g % 3 > 0 THEN 'y' || g END FROM generate_series(1, 200) g;
+INSERT 0 200
+CREATE FOREIGN TABLE f1 (a int, b int, c text) SERVER lo OPTIONS (table_name 'b1');
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE f2 (a int, b int, c text) SERVER lo OPTIONS (table_name 'b2');
+CREATE FOREIGN TABLE
+CREATE TABLE pt (a int, b int, c text) PARTITION BY RANGE (a);
+CREATE TABLE
+CREATE FOREIGN TABLE p1 PARTITION OF pt FOR VALUES FROM (0) TO (1000) SERVER lo OPTIONS (table_name 'b1');
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE p2 PARTITION OF pt FOR VALUES FROM (1000) TO (2000) SERVER lo OPTIONS (table_name 'b2');
+CREATE FOREIGN TABLE
+CREATE TABLE loc (a int, b int, c text);
+CREATE TABLE
+INSERT INTO loc VALUES (3, 1, 'l'), (5, 2, NULL);
+INSERT 0 2
+ANALYZE loc;
+ANALYZE
+CREATE FUNCTION odd(int) RETURNS bool LANGUAGE plpgsql AS 'BEGIN RETURN $1 % 2 = 1; END';
+CREATE FUNCTION
+-- The remote statements, and the result.
+CREATE FUNCTION remote(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$
+DECLARE l text;
+BEGIN
+  FOR l IN EXECUTE 'EXPLAIN (VERBOSE, COSTS OFF) ' || q LOOP
+    IF l ~ 'Remote SQL' THEN l := btrim(l); RETURN NEXT l; END IF;
+  END LOOP;
+  FOR l IN EXECUTE 'SELECT r::text FROM (' || q || ') r' LOOP RETURN NEXT l; END LOOP;
+END $$;
+CREATE FUNCTION
+EXPLAIN (VERBOSE, COSTS OFF) SELECT sum(a) FROM (SELECT * FROM f1 UNION ALL SELECT * FROM f2) x;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Aggregate
+   Output: sum(f1.a)
+   ->  Append
+         ->  Foreign Scan on public.f1
+               Output: f1.a
+               Remote SQL: SELECT a FROM public.b1
+         ->  Foreign Scan on public.f2
+               Output: f2.a
+               Remote SQL: SELECT a FROM public.b2
+(9 rows)
+
+SELECT * FROM remote('SELECT sum(a) FROM (SELECT * FROM f1 UNION ALL SELECT * FROM f2) x');
+               remote                
+-------------------------------------
+ Remote SQL: SELECT a FROM public.b1
+ Remote SQL: SELECT a FROM public.b2
+ (240200)
+(3 rows)
+
+SELECT * FROM remote('SELECT count(*) FROM (SELECT * FROM f1 UNION ALL SELECT * FROM f2) x');
+                 remote                 
+----------------------------------------
+ Remote SQL: SELECT NULL FROM public.b1
+ Remote SQL: SELECT NULL FROM public.b2
+ (400)
+(3 rows)
+
+SELECT * FROM remote('SELECT count(*), count(x) FROM (SELECT * FROM f1 UNION ALL SELECT * FROM f2) x');
+                  remote                   
+-------------------------------------------
+ Remote SQL: SELECT a, b, c FROM public.b1
+ Remote SQL: SELECT a, b, c FROM public.b2
+ (400,400)
+(3 rows)
+
+SELECT * FROM remote('SELECT sum(a) FROM (SELECT * FROM f1 UNION ALL SELECT * FROM loc UNION ALL SELECT * FROM f2) x WHERE c <> ''x3''');
+                         remote                          
+---------------------------------------------------------
+ Remote SQL: SELECT a FROM public.b1 WHERE ((c <> 'x3'))
+ Remote SQL: SELECT a FROM public.b2 WHERE ((c <> 'x3'))
+ (167567)
+(3 rows)
+
+SELECT * FROM remote('SELECT sum(a) FROM (SELECT * FROM f1 UNION ALL SELECT * FROM f2) x WHERE odd(b)');
+                 remote                 
+----------------------------------------
+ Remote SQL: SELECT a, b FROM public.b1
+ Remote SQL: SELECT a, b FROM public.b2
+ (120000)
+(3 rows)
+
+SELECT * FROM remote('SELECT sum(b), max(d) FROM (SELECT a, b, c AS d FROM f1 UNION ALL SELECT b, a, c || ''q'' FROM f2) x');
+                 remote                 
+----------------------------------------
+ Remote SQL: SELECT b, c FROM public.b1
+ Remote SQL: SELECT a, c FROM public.b2
+ (230000,y98q)
+(3 rows)
+
+SELECT sum(a), max(b) FROM (SELECT * FROM f1 UNION ALL SELECT * FROM f2) x (b, a, r);
+  sum  | max  
+-------+------
+ 30000 | 1200
+(1 row)
+
+SELECT sum(p) FROM (SELECT * FROM f1 UNION ALL SELECT * FROM f2) x (p);
+  sum   
+--------
+ 240200
+(1 row)
+
+SELECT sum(p) FROM (SELECT * FROM pt OFFSET 0) x (p);
+  sum   
+--------
+ 240200
+(1 row)
+
+SELECT * FROM remote('SELECT sum(a) FROM (SELECT * FROM f1 UNION ALL SELECT * FROM f2 ORDER BY b, a LIMIT 10) x');
+                                        remote                                         
+---------------------------------------------------------------------------------------
+ Remote SQL: SELECT a, b, c FROM public.b1 ORDER BY b ASC NULLS LAST, a ASC NULLS LAST
+ Remote SQL: SELECT a, b, c FROM public.b2 ORDER BY b ASC NULLS LAST, a ASC NULLS LAST
+ (2615)
+(3 rows)
+
+SELECT * FROM remote('SELECT l.a, x.b FROM loc l, LATERAL (SELECT * FROM f1 WHERE a >= l.a AND a < 6 UNION ALL SELECT * FROM f2 WHERE a = l.a) x ORDER BY 1, 2');
+                                    remote                                    
+------------------------------------------------------------------------------
+ Remote SQL: SELECT b FROM public.b1 WHERE ((a >= $1::integer)) AND ((a < 6))
+ Remote SQL: SELECT b FROM public.b2 WHERE ((a = $1::integer))
+ (3,3)
+ (3,4)
+ (3,5)
+ (5,5)
+(6 rows)
+
+SELECT * FROM remote('SELECT count(*) FROM (SELECT * FROM pt LIMIT 250) x');
+                 remote                 
+----------------------------------------
+ Remote SQL: SELECT NULL FROM public.b1
+ Remote SQL: SELECT NULL FROM public.b2
+ (250)
+(3 rows)
+
+SELECT * FROM remote('SELECT count(*) FROM (SELECT * FROM pt WHERE odd(b) LIMIT 50) x');
+               remote                
+-------------------------------------
+ Remote SQL: SELECT b FROM public.b1
+ Remote SQL: SELECT b FROM public.b2
+ (50)
+(3 rows)
+
+SELECT * FROM remote('SELECT sum(a) FROM (SELECT * FROM pt OFFSET 0) x');
+               remote                
+-------------------------------------
+ Remote SQL: SELECT a FROM public.b1
+ Remote SQL: SELECT a FROM public.b2
+ (240200)
+(3 rows)
+
+SELECT * FROM remote('SELECT x.a FROM (SELECT * FROM pt OFFSET 0) x JOIN loc USING (a) ORDER BY 1');
+               remote                
+-------------------------------------
+ Remote SQL: SELECT a FROM public.b1
+ Remote SQL: SELECT a FROM public.b2
+ (3)
+ (5)
+(4 rows)
+
+SELECT * FROM remote('SELECT sum(a) FROM (SELECT a, b, c FROM pt ORDER BY 2 DESC, 1 LIMIT 7) x');
+                                        remote                                        
+--------------------------------------------------------------------------------------
+ Remote SQL: SELECT a, b FROM public.b1 ORDER BY b DESC NULLS FIRST, a ASC NULLS LAST
+ Remote SQL: SELECT a, b FROM public.b2 ORDER BY b DESC NULLS FIRST, a ASC NULLS LAST
+ (8379)
+(3 rows)
+
+SELECT * FROM remote('SELECT sum(a) FROM (SELECT a, -b AS d, c FROM pt ORDER BY d, a LIMIT 7) x');
+                                         remote                                         
+----------------------------------------------------------------------------------------
+ Remote SQL: SELECT a, b FROM public.b1 ORDER BY (- b) ASC NULLS LAST, a ASC NULLS LAST
+ Remote SQL: SELECT a, b FROM public.b2 ORDER BY (- b) ASC NULLS LAST, a ASC NULLS LAST
+ (8379)
+(3 rows)
+
+SELECT * FROM remote('SELECT sum(a) FROM (SELECT a, c FROM pt ORDER BY c NULLS FIRST, a LIMIT 7) x');
+                                       remote                                        
+-------------------------------------------------------------------------------------
+ Remote SQL: SELECT a, c FROM public.b1 ORDER BY c ASC NULLS FIRST, a ASC NULLS LAST
+ Remote SQL: SELECT a, c FROM public.b2 ORDER BY c ASC NULLS FIRST, a ASC NULLS LAST
+ (7084)
+(3 rows)
+
+SELECT * FROM remote('SELECT sum(a) FROM (SELECT DISTINCT ON (b % 10) a, b, c FROM pt ORDER BY b % 10, a) x');
+                                          remote                                           
+-------------------------------------------------------------------------------------------
+ Remote SQL: SELECT a, b FROM public.b1 ORDER BY (b % 10) ASC NULLS LAST, a ASC NULLS LAST
+ Remote SQL: SELECT a, b FROM public.b2 ORDER BY (b % 10) ASC NULLS LAST, a ASC NULLS LAST
+ (55)
+(3 rows)
+
+SELECT * FROM remote('SELECT count(*) FROM (SELECT DISTINCT b, c FROM pt OFFSET 0) x');
+                 remote                 
+----------------------------------------
+ Remote SQL: SELECT b, c FROM public.b1
+ Remote SQL: SELECT b, c FROM public.b2
+ (400)
+(3 rows)
+
+SELECT * FROM remote('SELECT sum(n) FROM (SELECT b, count(c) AS n FROM pt GROUP BY b OFFSET 0) x');
+                 remote                 
+----------------------------------------
+ Remote SQL: SELECT b, c FROM public.b1
+ Remote SQL: SELECT b, c FROM public.b2
+ (334)
+(3 rows)
+
+SELECT * FROM remote('SELECT a FROM (SELECT * FROM f1 UNION ALL SELECT * FROM f2) x WHERE EXISTS (SELECT FROM loc WHERE loc.b = x.b AND x.a < 10)');
+                         remote                          
+---------------------------------------------------------
+ Remote SQL: SELECT a, b FROM public.b1 WHERE ((a < 10))
+ Remote SQL: SELECT a, b FROM public.b2 WHERE ((a < 10))
+ (1)
+ (2)
+(4 rows)
+
+SELECT * FROM remote('SELECT a FROM loc WHERE a IN (SELECT a FROM (SELECT * FROM f1 UNION ALL SELECT * FROM f2) x) ORDER BY 1');
+               remote                
+-------------------------------------
+ Remote SQL: SELECT a FROM public.b1
+ Remote SQL: SELECT a FROM public.b2
+ (3)
+ (5)
+(4 rows)
+
+SELECT * FROM remote('WITH x AS (SELECT * FROM f1 UNION ALL SELECT * FROM f2) SELECT max(b) FROM x');
+               remote                
+-------------------------------------
+ Remote SQL: SELECT b FROM public.b1
+ Remote SQL: SELECT b FROM public.b2
+ (200)
+(3 rows)
+
+CREATE VIEW v AS SELECT * FROM f1 UNION ALL SELECT * FROM f2;
+CREATE VIEW
+SELECT * FROM remote('SELECT x.b, y.a FROM v x JOIN v y ON x.a = y.b WHERE y.a < 4 ORDER BY 1, 2');
+                         remote                         
+--------------------------------------------------------
+ Remote SQL: SELECT a, b FROM public.b1 WHERE ((a < 4))
+ Remote SQL: SELECT a, b FROM public.b2 WHERE ((a < 4))
+ Remote SQL: SELECT a, b FROM public.b1
+ Remote SQL: SELECT a, b FROM public.b2
+ (1,1)
+ (2,2)
+ (3,3)
+(7 rows)
+
+SELECT * FROM remote('SELECT x FROM v x WHERE a = 7');
+                          remote                           
+-----------------------------------------------------------
+ Remote SQL: SELECT a, b, c FROM public.b1 WHERE ((a = 7))
+ Remote SQL: SELECT a, b, c FROM public.b2 WHERE ((a = 7))
+ ("(7,7,x7)")
+(3 rows)
+
+-- A volatile output is computed though nothing reads it.
+CREATE FUNCTION note(int) RETURNS int LANGUAGE plpgsql VOLATILE AS 'BEGIN RAISE NOTICE ''note %'', $1; RETURN $1; END';
+CREATE FUNCTION
+SELECT count(*) FROM (SELECT a, note(b) FROM f1 WHERE a < 3) x;
+NOTICE:  note 1
+NOTICE:  note 2
+ count 
+-------
+     2
+(1 row)
+
+SELECT sum(a) FROM (SELECT a, note(b) AS n FROM f1 WHERE a < 3 OFFSET 0) x;
+NOTICE:  note 1
+NOTICE:  note 2
+ sum 
+-----
+   3
+(1 row)
+
+SELECT sum(a) FROM (SELECT a, note(b) AS n FROM f1 WHERE a < 3 UNION ALL SELECT b, note(a) FROM f2 WHERE b < 3) x;
+NOTICE:  note 1
+NOTICE:  note 2
+NOTICE:  note 1001
+NOTICE:  note 1002
+ sum 
+-----
+   6
+(1 row)
+
+SELECT sum(a) FROM (SELECT a, generate_series(1, b) FROM f1 WHERE a < 4 OFFSET 0) x;
+ sum 
+-----
+  14
+(1 row)
+
+-- Row marks read the whole row.
+EXPLAIN (VERBOSE, COSTS OFF) SELECT x.a FROM loc, (SELECT * FROM f1 OFFSET 0) x WHERE x.a = loc.a FOR UPDATE OF loc;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ LockRows
+   Output: x.a, loc.ctid, x.*
+   ->  Hash Join
+         Output: x.a, loc.ctid, x.*
+         Hash Cond: (x.a = loc.a)
+         ->  Subquery Scan on x
+               Output: x.a, x.*
+               ->  Foreign Scan on public.f1
+                     Output: f1.a, f1.b, f1.c
+                     Remote SQL: SELECT a, b, c FROM public.b1
+         ->  Hash
+               Output: loc.ctid, loc.a
+               ->  Seq Scan on public.loc
+                     Output: loc.ctid, loc.a
+(14 rows)
+
+SELECT x.a FROM loc, (SELECT * FROM f1 OFFSET 0) x WHERE x.a = loc.a ORDER BY 1 FOR UPDATE OF loc;
+ a 
+---
+ 3
+ 5
+(2 rows)
+
+UPDATE loc SET b = x.b + 1 FROM (SELECT * FROM f1 UNION ALL SELECT * FROM f2) x WHERE x.a = loc.a RETURNING loc.*;
+ a | b | c 
+---+---+---
+ 3 | 4 | l
+ 5 | 6 | 
+(2 rows)
+
+UPDATE 2
+DELETE FROM loc USING (SELECT * FROM pt OFFSET 0) x WHERE x.a = loc.a AND x.a = 5 RETURNING loc.*;
+ a | b | c 
+---+---+---
+ 5 | 6 | 
+(1 row)
+
+DELETE 1
+INSERT INTO loc SELECT a, 9 FROM (SELECT * FROM f1 UNION ALL SELECT * FROM f2) x WHERE a % 1000 = 9 RETURNING *;
+  a   | b | c 
+------+---+---
+    9 | 9 | 
+ 1009 | 9 | 
+(2 rows)
+
+INSERT 0 2
+SELECT * FROM remote('SELECT count(*) FROM (SELECT a, random() FROM f1 WHERE a < 3) x');
+                         remote                         
+--------------------------------------------------------
+ Remote SQL: SELECT NULL FROM public.b1 WHERE ((a < 3))
+ (2)
+(2 rows)
+
+SELECT * FROM remote('SELECT a FROM (SELECT a, random() FROM f1) x ORDER BY a LIMIT 2');
+               remote                
+-------------------------------------
+ Remote SQL: SELECT a FROM public.b1
+ (1)
+ (2)
+(3 rows)
+
+SELECT a, count(*) FROM (SELECT a, note(b) FROM f1 WHERE a < 3) x GROUP BY a ORDER BY a;
+NOTICE:  note 1
+NOTICE:  note 2
+ a | count 
+---+-------
+ 1 |     1
+ 2 |     1
+(2 rows)
+

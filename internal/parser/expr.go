@@ -281,6 +281,8 @@ type IntervalLit struct {
 	// unimplemented_feat #5(d-iv, interval typmod range/precision grammar).
 	HasPrec bool
 	Prec    int
+	// Typmod is that of the qualifier as in pg_attribute.atttypmod, 0 without one.
+	Typmod int64 `dump:"omitempty"`
 
 	// PreComputed marks a multi-field / HH:MM:SS embedded body
 	// (`interval '1 day 05:00:00'`, `interval '1 year 2 mons 3 days'`) that
@@ -333,10 +335,6 @@ type InExpr struct {
 	// array-operand check of M0122-0015f — `op ANY (non-array-expr)` is
 	// 42809 — skips these. Only set with the splicing sites.
 	SplicedArray bool
-	// SplicedCasts are the target types of the casts the splice discarded,
-	// `ANY (ARRAY['a']::bpchar[])`, outermost first. The executor does not
-	// need them; a remote server would.
-	SplicedCasts []string `dump:"omitempty"`
 }
 
 func (e *InExpr) Pos() int { return e.pos }
@@ -494,6 +492,9 @@ type CaseExpr struct {
 	Operand Expr // nil for the searched form
 	Whens   []CaseWhen
 	Else    Expr // nil if ELSE omitted
+	// PlaceHolder marks what the planner writes for an output of a subquery that an
+	// outer join can replace by NULL.
+	PlaceHolder bool `dump:"omitempty"`
 }
 
 func (e *CaseExpr) Pos() int { return e.pos }
@@ -655,6 +656,8 @@ type CastExpr struct {
 	// is dumped omitempty so the other casts' goldens are unchanged.
 	// M0149-0001h1a85, M0149-0001h1a85a.
 	typedLiteral bool `dump:"omitempty"`
+	// Assignment is set by PL/pgSQL for a value that is assigned to a variable.
+	Assignment bool `dump:"omitempty"`
 	typePos      int
 }
 
@@ -717,6 +720,9 @@ type FuncCall struct {
 	// ArgNames is parallel to Args if an argument was written `name => value`,
 	// with "" for the positional ones before it; else nil.
 	ArgNames []string `dump:"omitempty"`
+	// SQLSyntax is COERCE_SQL_SYNTAX: the call was written with keywords, as
+	// x AT TIME ZONE z.
+	SQLSyntax bool `dump:"omitempty"`
 }
 
 // ExplicitArray reports whether the last argument was marked VARIADIC and is

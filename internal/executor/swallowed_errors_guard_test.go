@@ -15,7 +15,7 @@ import (
 // evalCallees are the functions whose error is an error of the user's statement:
 // PostgreSQL reports it, so dropping it changes a result.
 var evalCallees = regexp.MustCompile(`^(evalExpr\w*|evalFastExpr\w*|aggEvalList\w*|evalSortKeyValue\w*|evalGroup\w+|evalAggOrderByKeys|` +
-	`evalFilterBatch|evalReturning|evalPredicateSlot|evalPartitionKeyExpr|` +
+	`evalReturning|evalPredicateSlot|evalPartitionKeyExpr|` +
 	`computeStoredGenerated|fillMissingDefaults|partialIndexAdmits|tiesRowMatches|mergeClauseCondMatches|epqRecheckFilter|` +
 	`coerceDatumToType|evalScalarSubquery|evalPLpgSQL\w+)$`)
 
@@ -23,6 +23,7 @@ var evalCallees = regexp.MustCompile(`^(evalExpr\w*|evalFastExpr\w*|aggEvalList\
 var allowedSwallows = map[string]string{
 	"fold_func.go:constOf":                        "a value without a literal stays an expression",
 	"exprnode.go:foldConstant":                    "an expression that fails is not folded and fails when it runs",
+	"operators_explain.go:explicitCastText":       "text of a constant in EXPLAIN; the statement reports it",
 	"explain_targets.go:regclassText":             "text of a constant in EXPLAIN; the call reports it",
 	"operators.go:evalSortKeyValueSlot":           "the whole key is evaluated next and reports it",
 	"operators_lockrows.go:pgClassFilterOID":      "recognizes a shape; the filter itself reports it",

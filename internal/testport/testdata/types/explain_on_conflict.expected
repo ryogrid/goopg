@@ -1,0 +1,90 @@
+create table t1(a int primary key, b int, c text); create unique index t1b on t1(b); create unique index t1c on t1 (lower(c)) where b > 0;
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+\pset format unaligned
+Output format is unaligned.
+explain (costs off) insert into t1 values (1,2,'z') on conflict (a) do update set b = 3 where t1.b = 1 and excluded.c = 'x';
+QUERY PLAN
+Insert on t1
+  Conflict Resolution: UPDATE
+  Conflict Arbiter Indexes: t1_pkey
+  Conflict Filter: ((t1.b = 1) AND (excluded.c = 'x'::text))
+  ->  Result
+(5 rows)
+explain (costs off,verbose) insert into t1 values (1,2,'z') on conflict (a) do update set b = 3 where t1.b = 1 and excluded.c = 'x';
+QUERY PLAN
+Insert on public.t1
+  Conflict Resolution: UPDATE
+  Conflict Arbiter Indexes: t1_pkey
+  Conflict Filter: ((t1.b = 1) AND (excluded.c = 'x'::text))
+  ->  Result
+        Output: 1, 2, 'z'::text
+(6 rows)
+explain (costs off) insert into t1 as q values (1,2,'z') on conflict (a) do update set b = 3 where q.b = 1 or excluded.c = 'x';
+QUERY PLAN
+Insert on t1 q
+  Conflict Resolution: UPDATE
+  Conflict Arbiter Indexes: t1_pkey
+  Conflict Filter: ((q.b = 1) OR (excluded.c = 'x'::text))
+  ->  Result
+(5 rows)
+explain (costs off) insert into t1 values (1,2,'z') on conflict do nothing;
+QUERY PLAN
+Insert on t1
+  Conflict Resolution: NOTHING
+  ->  Result
+(3 rows)
+explain (costs off) insert into t1 values (1,2,'z') on conflict (lower(c)) where b > 0 do nothing;
+QUERY PLAN
+Insert on t1
+  Conflict Resolution: NOTHING
+  Conflict Arbiter Indexes: t1c
+  ->  Result
+(4 rows)
+explain (costs off) insert into t1 values (1,2,'z') on conflict on constraint t1_pkey do nothing;
+QUERY PLAN
+Insert on t1
+  Conflict Resolution: NOTHING
+  Conflict Arbiter Indexes: t1_pkey
+  ->  Result
+(4 rows)
+explain (analyze, costs off, timing off, summary off, buffers off) insert into t1 values (1,2,'z') on conflict do nothing;
+QUERY PLAN
+Insert on t1 (actual rows=0.00 loops=1)
+  Conflict Resolution: NOTHING
+  Tuples Inserted: 1
+  Conflicting Tuples: 0
+  ->  Result (actual rows=1.00 loops=1)
+(5 rows)
+explain (analyze, costs off, timing off, summary off, buffers off) insert into t1 values (1,2,'z') on conflict do nothing;
+QUERY PLAN
+Insert on t1 (actual rows=0.00 loops=1)
+  Conflict Resolution: NOTHING
+  Tuples Inserted: 0
+  Conflicting Tuples: 1
+  ->  Result (actual rows=1.00 loops=1)
+(5 rows)
+explain (analyze, costs off, timing off, summary off, buffers off) insert into t1 values (1,2,'z') on conflict (a) do update set c = 'y' where t1.a = 2;
+QUERY PLAN
+Insert on t1 (actual rows=0.00 loops=1)
+  Conflict Resolution: UPDATE
+  Conflict Arbiter Indexes: t1_pkey
+  Conflict Filter: (t1.a = 2)
+  Rows Removed by Conflict Filter: 1
+  Tuples Inserted: 0
+  Conflicting Tuples: 1
+  ->  Result (actual rows=1.00 loops=1)
+(8 rows)
+explain select 1; explain select 1, 'a'::text, 2::int8; explain select 'a';
+QUERY PLAN
+Result  (cost=0.00..0.01 rows=1 width=4)
+(1 row)
+QUERY PLAN
+Result  (cost=0.00..0.01 rows=1 width=44)
+(1 row)
+QUERY PLAN
+Result  (cost=0.00..0.01 rows=1 width=32)
+(1 row)
+drop table t1;
+DROP TABLE

@@ -3,6 +3,7 @@ package optimizer
 import (
 	"fmt"
 	"reflect"
+	"slices"
 )
 
 // A nested loop that binds a parameter pushes its outer row on the executor's
@@ -126,13 +127,30 @@ func (r *planRewriter) node(n Node, depth int) Node {
 	} else {
 		changed = r.fields(cp.Elem(), depth)
 	}
-	if fs, ok := cp.Interface().(*ForeignScan); ok {
-		// The unexported part, which reflection does not set.
+	// The unexported parts, which reflection does not set.
+	switch x := cp.Interface().(type) {
+	case *Project:
+		keys := slices.Clone(x.orderBy)
+		for i := range keys {
+			if e := r.expr(keys[i].Expr, depth); e != keys[i].Expr {
+				keys[i].Expr = e
+				x.orderBy, changed = keys, true
+			}
+		}
+	case *WindowAgg:
+		if es, ch := r.exprs(x.partition, depth); ch {
+			x.partition, changed = es, true
+		}
+	case *ForeignScan:
+		fs := x
 		if es, ch := r.exprs(fs.recheck, depth); ch {
 			fs.recheck, changed = es, true
 		}
 		if lj := r.node(fs.localJoin, depth); lj != fs.localJoin {
 			fs.localJoin, changed = lj, true
+		}
+		if c := r.foreignContext(fs.ctx, depth); c != fs.ctx {
+			fs.ctx, changed = c, true
 		}
 	}
 	out := n
@@ -156,6 +174,31 @@ func (r *planRewriter) exprs(es []Expr, depth int) ([]Expr, bool) {
 		return es, false
 	}
 	return out, true
+}
+
+// foreignContext rewrites the conditions that a scan was planned with: a join with
+// foreign tables of the query around it is planned from them.
+func (r *planRewriter) foreignContext(c *FdwRelContext, depth int) *FdwRelContext {
+	if c == nil || c.Upper != nil {
+		return c
+	}
+	cp := *c
+	var changed bool
+	cp.Restrict, changed = r.exprs(c.Restrict, depth)
+	if j := c.Join; j != nil {
+		join := *j
+		on, onChanged := r.exprs(j.On, depth)
+		filters, filtersChanged := r.exprs(j.Filters, depth)
+		join.On, join.Filters = on, filters
+		join.Outer, join.Inner = r.foreignContext(j.Outer, depth), r.foreignContext(j.Inner, depth)
+		if onChanged || filtersChanged || join.Outer != j.Outer || join.Inner != j.Inner {
+			cp.Join, changed = &join, true
+		}
+	}
+	if !changed {
+		return c
+	}
+	return &cp
 }
 
 // fields replaces the plans and expressions in the exported fields of the

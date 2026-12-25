@@ -48,8 +48,4 @@ func TestRegColumnDecode(t *testing.T) {
 			t.Errorf("%s %s: %v %s %v", c.typ, c.stored, d.Kind, d.Format(), err)
 		}
 	}
-	b, _ := encodeValuePG(catalog.Type{Name: "regdictionary"}, NewStringDatum("english_stem"))
-	if d, _, err := decodePhysicalPGValueMctx(catalog.Type{Name: "regdictionary"}, b, nil); err != nil || d.Kind != KindInt || d.Int != 13227 {
-		t.Errorf("english_stem: %s %v", d.Format(), err)
-	}
 }

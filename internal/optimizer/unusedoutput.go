@@ -3,6 +3,7 @@ package optimizer
 import (
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -78,6 +79,84 @@ func removeUnusedOutputs(n Node, names []string, rv *parser.RangeVar, stmt parse
 		}
 	}
 	return n
+}
+
+// subqueryUse is a subquery in the FROM list of stmt.
+type subqueryUse struct {
+	rv   *parser.RangeVar
+	stmt parser.Stmt
+}
+
+// dropUnusedAggregates replaces the aggregates in the select list of s, the
+// subquery of u, that the statement does not read, so that nobody computes them:
+// removeUnusedOutputs comes when the grouping is planned.
+func (u *subqueryUse) dropUnusedAggregates(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) (*parser.SelectStmt, error) {
+	if u == nil || s.SetOp != nil || s.SetOpOperand != nil || s.Distinct && len(s.DistinctOn) == 0 || s.GroupingSets != nil ||
+		slices.ContainsFunc(s.Targets, isStarTarget) || !mayNeedAggregateStage(s, cat) {
+		return s, nil
+	}
+	if sel, ok := u.stmt.(*parser.SelectStmt); !ok || sel == nil || len(sel.Locking) > 0 {
+		return s, nil
+	}
+	own := func(e parser.Expr) (*parser.FuncCall, error) {
+		if fc, ok := e.(*parser.FuncCall); ok && fc.Over == nil {
+			agg, err := ownAggCall(fc, ctx, cat)
+			if agg == parser.Expr(fc) || err != nil {
+				return fc, err
+			}
+		}
+		return nil, nil
+	}
+	var uses *outputUses
+	keys, targets := sortGroupKeys(s), s.Targets
+	for i, t := range s.Targets {
+		fc, err := own(t.Expr)
+		if err != nil {
+			return nil, err
+		} else if fc == nil || isSortGroupKey(keys, i, len(s.Targets), s.Targets) {
+			continue
+		}
+		name := t.Alias
+		if name == "" {
+			name = strings.ToLower(fc.Name.Name)
+		}
+		as := name
+		if i < len(u.rv.Columns) && u.rv.Columns[i] != "" {
+			as = u.rv.Columns[i]
+		}
+		if uses == nil {
+			uses = &outputUses{rv: u.rv, words: map[string]bool{}, seen: map[uintptr]bool{}}
+			uses.walk(reflect.ValueOf(u.stmt), 0)
+		}
+		if !uses.found || uses.all || uses.words[as] {
+			continue
+		}
+		agg, err := buildAggregateCall(fc, ctx, cat)
+		if err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(append(aggregateArgExprs(&agg), agg.Filter), func(e Expr) bool { return e != nil && targetIsVolatile(e, cat) }) {
+			continue
+		}
+		null := parser.NewCastExpr(fc.Pos(), parser.NewNullConst(fc.Pos()), parser.ObjectName{Name: agg.Type.Name}, nil)
+		if as, err := resolveExpr(null, ctx); err != nil || !reflect.DeepEqual(exprType(as), agg.Type) {
+			continue
+		}
+		if &targets[0] == &s.Targets[0] {
+			targets = slices.Clone(targets)
+		}
+		targets[i].Expr, targets[i].Alias = null, name
+	}
+	if &targets[0] == &s.Targets[0] {
+		return s, nil
+	}
+	c := *s
+	c.Targets = targets
+	if !needsAggregateStage(&c, ctx, cat) {
+		return s, nil // still one row
+	}
+	ctx.droppedAggs = true
+	return &c, nil
 }
 
 // replacesOnly reports whether by is n with other outputs replaced than those
@@ -176,6 +255,7 @@ var (
 	starType            = reflect.TypeOf(parser.StarExpr{})
 	indirectionStarType = reflect.TypeOf(parser.IndirectionStar{})
 	columnRefType       = reflect.TypeOf(parser.ColumnRef{})
+	funcCallType        = reflect.TypeOf(parser.FuncCall{})
 	rangeVarType        = reflect.TypeOf(parser.RangeVar{})
 )
 
@@ -223,7 +303,12 @@ func (u *outputUses) walk(v reflect.Value, depth int) {
 			u.all = true
 			return
 		}
+		// count(*) cannot be column count of a row.
+		call := v.Type() == funcCallType && (v.FieldByName("Star").Bool() || v.FieldByName("Args").Len() != 1)
 		for i := 0; i < v.NumField(); i++ {
+			if call && v.Type().Field(i).Name == "Name" {
+				continue
+			}
 			u.walk(v.Field(i), depth+1)
 		}
 	case reflect.Slice, reflect.Array:

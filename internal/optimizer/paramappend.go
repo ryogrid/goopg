@@ -145,7 +145,17 @@ func (s *searchCtx) addParamAppends(rel *RelOptInfo, so *SetOp, members []Node, 
 	if s.clauses == nil {
 		return false
 	}
-	cands := indexableJoinClausesFor(rel.Relids, s.clauses.all)
+	// A clause is taken if some member has an index for it.
+	cands := indexableJoinClausesFor(rel.Relids, s.clauses.all, func(e Expr) *exprKey {
+		for _, m := range members {
+			if base, _, cols, ok := paramAppendMember(m, len(so.Output())); ok {
+				if k := memberExprKey(base, e, so.Output(), cols); k != nil {
+					return k
+				}
+			}
+		}
+		return nil
+	})
 	reqs := consideredParameterizations(cands)
 	for _, f := range foreign {
 		if f == nil {
@@ -233,19 +243,26 @@ func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Nod
 		for _, c := range cands {
 			lc, isCol := c.innerKey.(*ColumnRef)
 			if !isCol {
+				if k := memberExprKey(base, c.innerKey, leafOut, cols); k != nil {
+					mc := c
+					mc.innerCol = k.name
+					mcands = append(mcands, mc)
+				}
 				continue
 			}
-			pos := -1
-			for j, sc := range leafOut {
-				if sc.Name == lc.Name {
-					if pos >= 0 {
-						pos = -2 // ambiguous output name
-						break
-					}
-					pos = j
-				}
+			pos := outputNamed(leafOut, lc.Name)
+			if pos < 0 {
+				continue
 			}
-			if pos < 0 || cols[pos] == "" {
+			if cols[pos] == "" { // computed by the member
+				if keyOf := leafExprKeyOf(base); keyOf != nil {
+					if k := keyOf(proj.Targets[pos]); k != nil && sameBtreeFamily(k.typ, lc.Type) {
+						mc := c
+						mc.innerCol = k.name
+						mc.innerKey = proj.Targets[pos]
+						mcands = append(mcands, mc)
+					}
+				}
 				continue
 			}
 			mc := c
@@ -292,12 +309,13 @@ func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Nod
 			T = 1
 		}
 		maxEntries := bitmapMaxEntries(s.cp.workMem)
-		for _, idx := range plannerIndexes(cat, tbl) {
+		seenTbl, idxs := probeIndexes(cat, tbl, base, mcands)
+		for _, idx := range idxs {
 			// A catalog-only index (gist/spgist/gin/brin) has nothing to scan (M0146-0069).
-			if !idx.HasStorage() {
+			if !idx.of.HasStorage() {
 				continue
 			}
-			if pth := s.buildOneParameterizedBitmapPath(member, tbl, idx, mcands, req,
+			if pth := s.buildOneParameterizedBitmapPath(member, seenTbl, idx.seen, idx.of, mcands, req,
 				relPages, relTuples, T, totalPages, maxEntries); pth != nil {
 				addPath(member, pth, "param-append.bitmap")
 			}
@@ -348,6 +366,37 @@ func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Nod
 	return p
 }
 
+// outputNamed is the position of the only column of out with the name, or below 0.
+func outputNamed(out Schema, name string) int {
+	pos := -1
+	for j, sc := range out {
+		if sc.Name == name {
+			if pos >= 0 {
+				return -2
+			}
+			pos = j
+		}
+	}
+	return pos
+}
+
+// memberExprKey finds the key of an index of the member that base scans which e, an
+// expression over the output of the appendrel, is. cols are the member's columns
+// behind that output.
+func memberExprKey(base Node, e Expr, out Schema, cols []string) *exprKey {
+	leaf := belowFilters(base)
+	keys := scanExprKeys(leaf)
+	if len(keys) == 0 {
+		return nil
+	}
+	return findExprKey(keys, withoutRelabel(BelowComparedCast(e)), scanTable(leaf), func(cr *ColumnRef) string {
+		if pos := outputNamed(out, cr.Name); pos >= 0 {
+			return cols[pos]
+		}
+		return ""
+	})
+}
+
 // filteredMemberPath is reparameterize_path for a member no index path of which
 // takes the parameters: a sequential scan that checks the clauses.
 func (s *searchCtx) filteredMemberPath(member *RelOptInfo, tbl *catalog.Table, cands []paramIndexClause, req RelSet) *Path {
@@ -380,9 +429,8 @@ func (s *searchCtx) filteredMemberPath(member *RelOptInfo, tbl *catalog.Table, c
 		return nil
 	}
 	p.Rows = clampRowEst(p.Rows)
-	info := baseRelInfo{table: tbl, baseRows: childRelTuples(member.baseLeaf, tbl), localFilter: memberLocalFilter(member.baseLeaf)}
-	_, _, qualOps := baseSeqScanCostInputs(info, member.baseLeaf, member.Rows, member.Width)
-	pages, tuples := memberSeqScanSize(member.baseLeaf, tbl)
+	_, qualOps := conjunctsEvalOps(splitConjuncts(memberLocalFilter(member.baseLeaf), nil))
+	pages, tuples := memberSeqScanSize(member.baseLeaf, tbl, s.hasInheritors(tbl))
 	p.Cost = costSeqscan(s.cp, pages, tuples, qualOps+float64(len(p.IndexClauses)))
 	p.DisabledNodes = prebuiltLeafDisabledNodes(s.cp, member.baseLeaf)
 	return p
@@ -554,6 +602,7 @@ func createNestLoopParamAppendPlan(p *Path, innerPath *Path) (Node, outputLayout
 		Right:       moveBelowParamLoop(kind, in.inner),
 		Predicate:   in.joinPredicate(kind, nil, p.Residual, p.ecClausesLast()),
 		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
 		schema:      in.publishedSchema(jt),
 	}
 	return j, in.publishedLayout(jt)

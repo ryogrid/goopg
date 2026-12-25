@@ -79,24 +79,6 @@ func DecodeCopyTextRowDelim(line []byte, cols []catalog.Column, delim byte, null
 	return datumsFromCopyFields(fields, cols, timeZone, dateOrder...)
 }
 
-// decodeCopyTextRowDefaults is DecodeCopyTextRowDelim with COPY FROM's
-// DEFAULT marker def; it also reports which fields matched it.
-func decodeCopyTextRowDefaults(line []byte, cols []catalog.Column, delim byte, nullStr, def string, timeZone string, dateOrder ...string) (Row, []bool, error) {
-	if len(cols) == 0 {
-		row, err := decodeZeroColumnCopyRow(trimCopyLineCR(line))
-		return row, nil, err
-	}
-	fields, err := splitCopyTextFieldsDefault(line, delim, nullStr, &def)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := checkCopyFieldCount(fields, cols); err != nil {
-		return nil, nil, err
-	}
-	row, err := datumsFromCopyFields(fields, cols, timeZone, dateOrder...)
-	return row, copyDefaultMask(fields), err
-}
-
 // copyDefaultMask reports which fields matched the DEFAULT marker; nil when
 // none did.
 func copyDefaultMask(fields []copyField) []bool {
@@ -191,57 +173,55 @@ type copyField struct {
 // distinct from the literal two-byte string "\N", which would have
 // to be written `\\N` on the wire.
 func splitCopyTextFields(line []byte, delim byte, nullStr string) ([]copyField, error) {
-	return splitCopyTextFieldsDefault(line, delim, nullStr, nil)
+	return splitCopyTextFieldsDefault(nil, line, delim, nullStr, nil)
 }
 
 // splitCopyTextFieldsDefault is splitCopyTextFields with COPY FROM's DEFAULT
 // marker: a raw field (before backslash processing, as
 // CopyReadAttributesText compares it) equal to *def is marked isDefault.
-func splitCopyTextFieldsDefault(line []byte, delim byte, nullStr string, def *string) ([]copyField, error) {
-	// Phase 1: split on delimiters without a backslash before them. The null
-	// and default markers are compared with the raw field, so escapes are
-	// processed in phase 2.
-	var rawFields [][]byte
-	start := 0
-	for i := 0; i < len(line); i++ {
-		switch line[i] {
-		case '\\':
-			i++
-		case delim:
-			rawFields = append(rawFields, line[start:i])
-			start = i + 1
+//
+// The fields go to the memory of out. Their text is a copy that nothing changes later.
+func splitCopyTextFieldsDefault(out []copyField, line []byte, delim byte, nullStr string, def *string) ([]copyField, error) {
+	// The markers are compared with the raw field, before the escapes are read.
+	out = out[:0]
+	line = bytes.Clone(line)
+	for start, i := 0, 0; ; i++ {
+		if i < len(line) {
+			if line[i] == '\\' {
+				i++
+				continue
+			}
+			if line[i] != delim {
+				continue
+			}
 		}
-	}
-	rawFields = append(rawFields, line[start:])
-
-	nullBytes := []byte(nullStr)
-	out := make([]copyField, 0, len(rawFields))
-	for _, raw := range rawFields {
-		if bytes.Equal(raw, nullBytes) {
+		raw := line[start:min(i, len(line))]
+		switch {
+		case string(raw) == nullStr:
 			out = append(out, copyField{isNull: true})
-			continue
-		}
-		if def != nil && string(raw) == *def {
+		case def != nil && string(raw) == *def:
 			out = append(out, copyField{isDefault: true})
-			continue
+		default:
+			cf, err := unescapeCopyTextField(raw)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, cf)
 		}
-		cf, err := unescapeCopyTextField(raw)
-		if err != nil {
-			return nil, err
+		if i >= len(line) {
+			return out, nil
 		}
-		out = append(out, cf)
+		start = i + 1
 	}
-	return out, nil
 }
 
 // unescapeCopyTextField processes escape sequences in one COPY TEXT
-// field (no tab separators). Returns the decoded field or an error.
+// field (no tab separators). Returns the decoded field, which can be raw
+// itself, or an error.
 func unescapeCopyTextField(raw []byte) (copyField, error) {
 	// Fast path: no backslash means no escaping needed.
 	if bytes.IndexByte(raw, '\\') < 0 {
-		cp := make([]byte, len(raw))
-		copy(cp, raw)
-		return copyField{bytes: cp}, nil
+		return copyField{bytes: raw[:len(raw):len(raw)]}, nil
 	}
 
 	field := []byte{}
@@ -376,6 +356,12 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 	// blob), so — like the INSERT path — this returns the unescaped text
 	// unchanged and lets the encoder do the element work. M0119-0006.
 	if t.IsArray {
+		if t.Name == "interval" { // its fields decide what a bare number is
+			text, ok, err := coerceArrayTextTypmod(nil, t, string(raw))
+			if ok || err != nil {
+				return NewStringDatum(text), err
+			}
+		}
 		return NewStringDatum(string(raw)), nil
 	}
 	switch t.Name {
@@ -407,6 +393,9 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 		// time in the session TimeZone GUC, matching `COPY ... FROM` on real PG
 		// (DecodeDateTime, datetime.c:1573-1583) — timeZone is this function's
 		// own parameter, already threaded through for the OUTPUT side above.
+		if v, ok := isoDateTime(t.Name, raw); ok {
+			return v, nil
+		}
 		in := dateInput{zone: timeZone}
 		if len(dateOrder) > 0 {
 			in.order = dateOrder[0]
@@ -465,10 +454,8 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 		return roundTimeDatumToPrecision(NewTimeTZDatum(ts, offsetSecs), timeColumnPrecision(t)), nil
 	case "numeric", "decimal":
 		text := string(raw)
-		// M0058-0003: int64 fast path for integer-valued NUMERIC. The
-		// HammerDB COPY stream is overwhelmingly small integers since
-		// all integer columns are typed NUMERIC.
-		if v, scale, ok := parseNumericFast(text); ok {
+		// M0058-0003: int64 fast path for NUMERIC of a usual size.
+		if v, scale, ok := parseNumericFastScale(text, -1); ok {
 			return Datum{Kind: KindNumeric, Int: v, Scale: scale}, nil
 		}
 		// Validate the text is a valid numeric literal before
@@ -627,7 +614,7 @@ func wrapTimeTZError(err error, orig string) error {
 		return ee
 	}
 	return &ExecError{Code: "22007",
-		Message: fmt.Sprintf("invalid input syntax for type time with time zone: %q", orig)}
+		Message: fmt.Sprintf("invalid input syntax for type time with time zone: \"%s\"", orig)}
 }
 
 // tsZoneMode says what a timestamp text-input path must do with a time zone
@@ -777,7 +764,7 @@ func dateTimeInputError(err error, typeName, input string, pos int) *ExecError {
 			Message: fmt.Sprintf("date/time field value out of range: %q", input)}
 	}
 	return &ExecError{Code: "22007", Pos: pos,
-		Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, input)}
+		Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, input)}
 }
 
 // timestampInputTypeName is the type name PG's input errors use.

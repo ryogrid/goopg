@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -52,6 +53,23 @@ func (c *needCollector) collect(r *foreignRefs, v reflect.Value) (sublink bool) 
 		}
 		c.column(r, x)
 	}
+	w.field = func(x *parser.FieldSelect) bool {
+		// (rel).f is rel.f (eval_const_expressions).
+		name, ok := x.Arg.(*parser.ColumnRef)
+		if !ok || name.Table != "" || len(w.scopes) > 0 {
+			return false
+		}
+		at := *name
+		if _, ok, err := resolveColumnRefAt(&at, c.ctx, 0); ok || err != nil {
+			return false
+		}
+		if _, row, err := resolveWholeRowAt(&at, c.ctx, 0); !row || err != nil {
+			return false
+		}
+		at.Table, at.Column = name.Column, x.Field
+		c.column(r, &at)
+		return true
+	}
 	w.bareStar = func() {
 		if len(w.scopes) == 0 {
 			r.addStar("")
@@ -97,6 +115,7 @@ func (c *needCollector) column(r *foreignRefs, x *parser.ColumnRef) {
 				return
 			}
 		}
+		r = r.of(e)
 		for _, cr := range cols {
 			r.add(relationKey(cr.SourceTableIdx), cr.Name)
 			r.at = append(r.at, foreignRefPos{cr.Name, cr.Pos()})
@@ -166,4 +185,234 @@ func namesOutput(e parser.Expr, targets []parser.ResTarget) bool {
 		c, ok := t.Expr.(*parser.ColumnRef)
 		return ok && c.Column == name.Column
 	})
+}
+
+// subqueryOutputs are the columns of a subquery in FROM over the scans of its FROM
+// list, and the number of the subquery there. Its name is what a reference has that
+// is not resolved, as one to the right side of an anti join.
+type subqueryOutputs struct {
+	sourceIdx int16
+	name      string
+	names     []string
+	exprs     []Expr
+	kept      []bool // computed even if the query around does not read them
+}
+
+// firstInFrom is the first item of the FROM list, which copies of s share.
+func firstInFrom(s *parser.SelectStmt) *parser.RangeVar {
+	if len(s.From) == 0 {
+		return nil
+	}
+	return &s.From[0]
+}
+
+// markForeignLeavesOf notes for the foreign scans of the simple subquery s, whose
+// select list is p, how the query around it names their columns. The scans of
+// subqueries below s have their own level: a column of theirs can have the name
+// and the number of one of s.
+func markForeignLeavesOf(p *Project, s *parser.SelectStmt, sourceIdx int16, name string, schema Schema, cat catalog.Catalog) {
+	if from := firstInFrom(s); sourceIdx == 0 || len(schema) != len(p.Targets) || from == nil {
+		return
+	}
+	for _, l := range foreignLeavesOf(p.Child) {
+		if l.need != nil && l.need.from == firstInFrom(s) && l.Operation == ForeignSelect {
+			l.outputs = &subqueryOutputs{sourceIdx: sourceIdx, name: name, names: outputNames(schema), exprs: p.Targets, kept: volatileOutputs(p, nil, cat)}
+		}
+	}
+}
+
+// volatileOutputs adds to kept the outputs of p that are volatile.
+func volatileOutputs(p *Project, kept []bool, cat catalog.Catalog) []bool {
+	out := make([]bool, len(p.Targets))
+	copy(out, kept)
+	for i, t := range p.Targets {
+		out[i] = out[i] || targetIsVolatile(t, cat)
+	}
+	return out
+}
+
+// markForeignOutputsOf is markForeignLeavesOf for a subquery that is not pulled up:
+// one with ORDER BY or LIMIT, or a simple UNION ALL. n is its plan.
+// remove_unused_subquery_outputs leaves other set operations alone.
+func markForeignOutputsOf(n Node, s *parser.SelectStmt, sourceIdx int16, name string, schema Schema, cat catalog.Catalog) {
+	if sourceIdx == 0 || s.SetOpOperand != nil || s.SetOp != nil && !subqueryChainIsSimpleUnionAll(s) || !sameNames(n.Output(), schema) {
+		return
+	}
+	branches := []*parser.SelectStmt{s}
+	for b := s; b.SetOp != nil; {
+		if b.SetOp.Type != parser.SetOpUnion || !b.SetOp.All || b.SetOp.Right == nil || b.SetOp.Right.SetOpOperand != nil {
+			return
+		}
+		b = b.SetOp.Right
+		branches = append(branches, b)
+	}
+	keys := sortGroupKeys(s)
+	kept := make([]bool, len(schema))
+	for i := range kept {
+		kept[i] = isSortGroupKey(keys, i, len(schema), s.Targets)
+	}
+	var walk func(Node)
+	walk = func(n Node) {
+		switch x := n.(type) {
+		case *Limit:
+			walk(x.Child)
+		case *Sort:
+			walk(x.Child)
+		case *DistinctOn:
+			walk(x.Child)
+		case *SetOp:
+			walk(x.Left)
+			walk(x.Right)
+		case *Project:
+			if len(x.Targets) != len(schema) || derivedSubqueryComputes(x) {
+				return
+			}
+			for _, l := range foreignLeavesOf(x.Child) {
+				if l.need == nil || l.Operation != ForeignSelect || l.outputs != nil {
+					continue
+				}
+				for _, b := range branches {
+					if from := firstInFrom(b); from != nil && l.need.from == from && (!b.Distinct || len(b.DistinctOn) > 0) && len(b.Locking) == 0 {
+						l.outputs = &subqueryOutputs{sourceIdx: sourceIdx, name: name, names: outputNames(schema), exprs: x.Targets, kept: volatileOutputs(x, kept, cat)}
+					}
+				}
+			}
+		}
+	}
+	walk(n)
+}
+
+// narrow applies outer, the need of the query around the subquery of n. The search
+// of the subquery has planned the scan already when that is known.
+func (n *ForeignScan) narrow(outer *foreignNeed) error {
+	c := n.ctx
+	if n.Planned && (c == nil || c.Join != nil || c.Upper != nil || n.limited || n.path == nil || n.path.RequiredOuter != 0) {
+		return nil
+	}
+	need := n.need.readBy(outer, n)
+	n.outputs = nil
+	if need == n.need {
+		return nil
+	}
+	if !n.Planned {
+		n.need = need
+		return nil
+	}
+	scan := *c.Scan
+	scan.need, scan.outputs = need, nil
+	rel := newRelOptInfo(c.Rel.Relids, float64(scan.EstRelRows), tupleWidth(scan.schema))
+	rel.NCols, rel.baseLeaf, rel.baseOffset = len(scan.schema), c.Rel.baseLeaf, c.Rel.baseOffset
+	again := newFdwRelContext(c.Env.Cat, rel, &scan, c.Restrict)
+	again.search, again.Offset, again.QueryPathkeys, again.joined = c.search, c.Offset, c.QueryPathkeys, c.joined
+	again.setNeeded(c.Restrict)
+	rel.foreign = again
+	if err := again.setForeignSize(); err != nil {
+		return err
+	}
+	if err := again.setForeignPathlist(); err != nil {
+		return err
+	}
+	// The plan of the subquery can rely on the order of the first path.
+	var path *Path
+	for _, p := range rel.Pathlist {
+		if p.RequiredOuter == 0 && pathkeysContainedIn(p.Pathkeys, n.path.Pathkeys) && (path == nil || p.Cost.Total < path.Cost.Total) {
+			path = p
+		}
+	}
+	if path == nil {
+		return nil
+	}
+	// The conditions checked here are those of the first plan, in the filter above.
+	planned, _, err := again.plan(path)
+	if err != nil {
+		return err
+	}
+	stampPlanCost(planned, path)
+	planned.searchedTree = n.searchedTree
+	if planned.searchRel == c.Rel {
+		planned.searchRel = rel // the joins above take their estimates from it
+	}
+	*n = *planned
+	return nil
+}
+
+// readBy is the need of a subquery's scan when outer is that of the query around
+// it. A column of the select list that outer does not read is not needed
+// (remove_unused_subquery_outputs, or the pull-up of the subquery).
+func (n *foreignNeed) readBy(outer *foreignNeed, scan *ForeignScan) *foreignNeed {
+	if n.all || n.rows || n.wholeRow || n.rowCopies || len(n.implied) > 0 || n.withoutList == nil ||
+		outer.all || outer.rows || outer.wholeRow || outer.rowCopies {
+		return n
+	}
+	o := scan.outputs
+	known := true
+	reads := func(out *foreignRefs, i int) {
+		known = WalkExprHostScope(o.exprs[i], func(e Expr) {
+			if c, ok := e.(*ColumnRef); ok {
+				key := ""
+				if c.SourceTableIdx != 0 {
+					key = relationKey(c.SourceTableIdx)
+				}
+				out.add(key, c.Name)
+			}
+		}) && known && !exprHasSublinkPlan(o.exprs[i])
+	}
+	through := func(refs *foreignRefs) (out foreignRefs) {
+		for _, r := range refs.seq {
+			mine := r.qual == "" || r.qual == o.name || r.qual == relationKey(o.sourceIdx)
+			switch {
+			case mine && (r.col == "*" || r.col == foreignRowRef):
+				known = false
+			case !mine:
+				out.n++
+			case !slices.Contains(o.names, r.col):
+				// A name that is not one of the select list can be that of the
+				// subquery, whose row is read then.
+				known = false
+			default:
+				for i, name := range o.names {
+					if name == r.col {
+						reads(&out, i)
+					}
+				}
+			}
+		}
+		out.n += refs.n - len(refs.seq) // those of other levels
+		out.at = refs.at
+		return out
+	}
+	list := through(&outer.refs)
+	for i, k := range o.kept {
+		if k {
+			reads(&list, i)
+		}
+	}
+	conjuncts := slices.Clone(outer.conjuncts)
+	for i := range conjuncts {
+		c := &conjuncts[i]
+		c.refs, c.opaque, c.ambiguous, c.twins = through(&c.refs), false, false, 0
+		c.nrefs = c.refs.n
+	}
+	if !known {
+		return n
+	}
+	need := n.withoutList()
+	for name, by := range list.cols {
+		for key := range by {
+			if need.refs.cols[name] == nil {
+				if need.refs.cols == nil {
+					need.refs.cols = map[string]map[string]bool{}
+				}
+				need.refs.cols[name] = map[string]bool{}
+			}
+			need.refs.cols[name][key] = true
+		}
+	}
+	need.refs.seq = append(list.seq, need.refs.seq...)
+	need.refs.n += list.n
+	need.refs.at = append(slices.Clone(list.at), need.refs.at...)
+	for _, c := range conjuncts {
+		need.addConjunct(c)
+	}
+	return need
 }

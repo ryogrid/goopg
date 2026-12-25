@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/goopg/goopg/internal/parser"
@@ -257,16 +258,24 @@ func TestRebaseChainQualShiftsEveryColumnRef(t *testing.T) {
 	}
 }
 
-// TestRebaseChainQualDeclinesASublink pins the fail-closed half: a qual
-// carrying an inner plan is DECLINED, not shifted, because the inner plan's
-// coordinate space is not the one being shifted and no driver in this package
-// descends a subplan.
-func TestRebaseChainQualDeclinesASublink(t *testing.T) {
-	e := &BinaryOp{Op: parser.OpEq,
-		Left:  &ColumnRef{Name: "x", Index: 0},
-		Right: &SubqueryExpr{Plan: &SeqScan{}}}
-	if _, ok := rebaseChainQual(e, 3); ok {
-		t.Fatal("rebaseChainQual shifted a qual containing a sublink; the inner plan is a different coordinate space")
+// TestRebaseChainQualShiftsASublink: the columns that the plan of a sublink reads of
+// this scope are shifted too, those of its own are not.
+func TestRebaseChainQualShiftsASublink(t *testing.T) {
+	plan := func(outer int) Node {
+		return &Filter{Child: &SeqScan{}, Predicate: &BinaryOp{Op: parser.OpEq,
+			Left: &ColumnRef{Name: "y", Index: 1}, Right: &OuterColumnRef{Name: "x", Level: 1, Index: outer}}}
+	}
+	e := &BinaryOp{Op: parser.OpEq, Left: &ColumnRef{Name: "x", Index: 0}, Right: &SubqueryExpr{Plan: plan(2)}}
+	out, ok := rebaseChainQual(e, 3)
+	if !ok {
+		t.Fatal("declined")
+	}
+	got := out.(*BinaryOp)
+	if got.Left.(*ColumnRef).Index != 3 || !reflect.DeepEqual(got.Right.(*SubqueryExpr).Plan, plan(5)) {
+		t.Errorf("wrong columns: %+v, %+v", got.Left, got.Right.(*SubqueryExpr).Plan.(*Filter).Predicate)
+	}
+	if e.Left.(*ColumnRef).Index != 0 || !reflect.DeepEqual(e.Right.(*SubqueryExpr).Plan, plan(2)) {
+		t.Error("the original was changed")
 	}
 }
 

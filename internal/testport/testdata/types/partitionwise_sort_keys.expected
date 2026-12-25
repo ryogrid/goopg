@@ -1,0 +1,104 @@
+create table o(oid int, cust int) partition by hash(oid); create table o1 partition of o for values with (modulus 2, remainder 0);create table o2 partition of o for values with (modulus 2, remainder 1);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table i(oid int, line int, qty int) partition by hash(oid); create table i1 partition of i for values with (modulus 2, remainder 0);create table i2 partition of i for values with (modulus 2, remainder 1);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+insert into o select g, g%7 from generate_series(1,5000) g; insert into i select g%5000, g%3, g from generate_series(1,20000) g; analyze o; analyze i;
+INSERT 0 5000
+INSERT 0 20000
+ANALYZE
+ANALYZE
+set enable_partitionwise_join=on; set enable_partitionwise_aggregate=on; set max_parallel_workers_per_gather=0;
+SET
+SET
+SET
+explain (costs off) SELECT i.line, sum(i.qty * o.cust) FROM o JOIN i ON i.oid = o.oid GROUP BY i.line ORDER BY 2 DESC;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Sort
+   Sort Key: (sum((i.qty * o.cust))) DESC
+   ->  Finalize GroupAggregate
+         Group Key: i.line
+         ->  Sort
+               Sort Key: i.line
+               ->  Append
+                     ->  Partial HashAggregate
+                           Group Key: i.line
+                           ->  Hash Join
+                                 Hash Cond: (i.oid = o.oid)
+                                 ->  Seq Scan on i1 i
+                                 ->  Hash
+                                       ->  Seq Scan on o1 o
+                     ->  Partial HashAggregate
+                           Group Key: i_1.line
+                           ->  Hash Join
+                                 Hash Cond: (i_1.oid = o_1.oid)
+                                 ->  Seq Scan on i2 i_1
+                                 ->  Hash
+                                       ->  Seq Scan on o2 o_1
+(21 rows)
+
+explain (costs off) SELECT i.line, sum(i.qty * o.cust), max(o.cust) m FROM o JOIN i ON i.oid = o.oid GROUP BY i.line having count(*) > 3 ORDER BY 3, sum(i.qty * o.cust), 1;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Sort
+   Sort Key: (max(o.cust)), (sum((i.qty * o.cust))), i.line
+   ->  Finalize GroupAggregate
+         Group Key: i.line
+         Filter: (count(*) > 3)
+         ->  Sort
+               Sort Key: i.line
+               ->  Append
+                     ->  Partial HashAggregate
+                           Group Key: i.line
+                           ->  Hash Join
+                                 Hash Cond: (i.oid = o.oid)
+                                 ->  Seq Scan on i1 i
+                                 ->  Hash
+                                       ->  Seq Scan on o1 o
+                     ->  Partial HashAggregate
+                           Group Key: i_1.line
+                           ->  Hash Join
+                                 Hash Cond: (i_1.oid = o_1.oid)
+                                 ->  Seq Scan on i2 i_1
+                                 ->  Hash
+                                       ->  Seq Scan on o2 o_1
+(22 rows)
+
+SELECT i.line, sum(i.qty * o.cust), max(o.cust) m FROM o JOIN i ON i.oid = o.oid GROUP BY i.line having count(*) > 3 ORDER BY 3, sum(i.qty * o.cust), 1;
+ line |    sum    | m 
+------+-----------+---
+    0 | 199920003 | 6
+    2 | 199934999 | 6
+    1 | 199944998 | 6
+(3 rows)
+
+create table t1(a int); create table t2(a int); insert into t1 select g%300 from generate_series(1,3000) g; insert into t2 select g%200 from generate_series(1,2000) g; analyze t1; analyze t2;
+CREATE TABLE
+CREATE TABLE
+INSERT 0 3000
+INSERT 0 2000
+ANALYZE
+ANALYZE
+explain select * from t1,t2 where t1.a is not distinct from t2.a; explain select * from t1,t2 where t1.a is distinct from t2.a;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Nested Loop  (cost=0.00..90078.00 rows=20000 width=8)
+   Join Filter: (NOT (t1.a IS DISTINCT FROM t2.a))
+   ->  Seq Scan on t1  (cost=0.00..44.00 rows=3000 width=4)
+   ->  Materialize  (cost=0.00..39.00 rows=2000 width=4)
+         ->  Seq Scan on t2  (cost=0.00..29.00 rows=2000 width=4)
+(5 rows)
+
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Nested Loop  (cost=0.00..90078.00 rows=5980000 width=8)
+   Join Filter: (t1.a IS DISTINCT FROM t2.a)
+   ->  Seq Scan on t1  (cost=0.00..44.00 rows=3000 width=4)
+   ->  Materialize  (cost=0.00..39.00 rows=2000 width=4)
+         ->  Seq Scan on t2  (cost=0.00..29.00 rows=2000 width=4)
+(5 rows)
+

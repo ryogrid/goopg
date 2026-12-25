@@ -79,7 +79,7 @@ func (s *searchCtx) addIndexOnlyPaths(cat catalog.Catalog) {
 		// M0146-0188: the full-index shape needs them too, for its ordering.
 		var colExprs map[string]Expr
 		if s.hasUsefulPathkeys(rel) {
-			colExprs = mergeableColumnExprsFor(rel.Relids, s.clausesAll())
+			colExprs = mergeableColumnExprsFor(rel.Relids, s.clausesAll(), leafExprKeyOf(rel.baseLeaf))
 			addQueryPathkeyColumnExprs(colExprs, s.queryPathkeys, s.relInfos[i].sourceIdx)
 			addConstEquatedColumns(colExprs, rel)
 		}
@@ -215,7 +215,7 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 	// PG's hash AM cannot return index tuples (amcanreturn is NULL,
 	// hashhandler in hash.c), so a `USING hash` index never drives an Index
 	// Only Scan (M0146-0060).
-	if idx == nil || idx.DeclaredHash || !partialIndexUsable(cat, tbl, idx, conjuncts) {
+	if idx == nil || idx.DeclaredHash || hasExprKeyColumn(idx) || !partialIndexUsable(cat, tbl, idx, conjuncts) {
 		return nil, false
 	}
 	covered, ok := indexCoversColumns(cat, idx, needed)
@@ -788,7 +788,7 @@ func trailingSAOPOnRange(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.I
 	// interval key (a lossy comparison span) cannot be decoded.
 	for _, name := range idx.Columns[:2] {
 		col, ok := tableColumnByName(tbl, name)
-		if !ok || col.Type.Name == "interval" {
+		if !ok || lossyKeyType(col.Type.Name) {
 			return nil
 		}
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/adt/cash"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -123,32 +124,13 @@ func (o *explainOp) Open(ctx *Context) error {
 		stats = aggregateWorkerInstrumentation(stats, ctx.GatherWorkerStats, timing)
 		shown := explainPruned(o.plan.Child, ctx, stats)
 
-		if opts.Format == parser.ExplainFormatJSON || opts.Format == parser.ExplainFormatXML || opts.Format == parser.ExplainFormatYAML {
-			// Upstream nests the plan tree under a top-level "Plan" key, with
-			// Planning Time / Execution Time as its siblings:
-			//   [ { "Plan": {...}, "Planning Time": .., "Execution Time": .. } ]
-			// horizons.spec reads ...->0->'Plan'->'Heap Fetches', so the
-			// wrapper is load-bearing (design 0118-0102).
-			trackIOTiming := ctx.Activity != nil && ctx.Activity.TrackIOTiming(ctx.ProcNum)
-			root := map[string]any{"Plan": planToJSONWithStats(shown, opts, stats, trackIOTiming, o.plan.RtableSize, explainStatementEnv(shown, ctx))}
-			if opts.Buffers {
-				root["Planning"] = planningBufferUsageJSON(trackIOTiming)
-			}
-			if summary {
-				root["Planning Time"] = nsToMs(planNs)
-				root["Execution Time"] = nsToMs(execNs)
-			}
-			addExplainSettingsGroup(ctx, opts, root)
-			out, err := renderExplainTree(opts.Format, explainShown(ctx, root))
-			if err != nil {
-				return err
-			}
-			o.rows = []Row{{NewStringDatum(out)}}
-			return nil
-		}
 		var b strings.Builder
 		walkPlanAnalyze(&b, shown, 0, &o.rows, opts, stats, ctx.SubPlanStats, ctx.MemoizeStats, ctx.HashJoinStats, ctx.GatherLaunched, ctx.GatherWorkerStats, ctx.SortStats, ctx.SortWorkerStats, ctx.MemoizeWorkerStats, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(shown, ctx))
 		o.showNames(ctx)
+		if explainStructuredFormat(opts.Format) {
+			o.structure(ctx, opts, summary, planNs, execNs)
+			return nil
+		}
 		appendExplainSettingsRow(ctx, opts, &o.rows)
 		if summary {
 			o.rows = append(o.rows,
@@ -167,30 +149,13 @@ func (o *explainOp) Open(ctx *Context) error {
 	// prints the planner's time alone (ExplainQuery: es->summary =
 	// summary_set ? summary : analyze; ExplainOnePlan, explain.c:624).
 	plainSummary := opts.Set.Summary && opts.Summary
-	if opts.Format == parser.ExplainFormatJSON || opts.Format == parser.ExplainFormatXML || opts.Format == parser.ExplainFormatYAML {
-		// FORMAT JSON/XML/YAML: emit one row whose cell is the
-		// serialized plan tree, nested under a top-level "Plan" key
-		// inside the single-element array, matching upstream's
-		// `[ { "Plan": {root} } ]` shape (design 0118-0102).
-		root := map[string]any{"Plan": planToJSON(shown, opts, o.plan.RtableSize, explainStatementEnv(shown, ctx))}
-		if opts.Buffers {
-			trackIOTiming := ctx.Activity != nil && ctx.Activity.TrackIOTiming(ctx.ProcNum)
-			root["Planning"] = planningBufferUsageJSON(trackIOTiming)
-		}
-		addExplainSettingsGroup(ctx, opts, root)
-		if plainSummary {
-			root["Planning Time"] = nsToMs(o.plan.PlanningNs)
-		}
-		out, err := renderExplainTree(opts.Format, explainShown(ctx, root))
-		if err != nil {
-			return err
-		}
-		o.rows = []Row{{NewStringDatum(out)}}
-		return nil
-	}
 	var b strings.Builder
 	walkPlan(&b, shown, 0, &o.rows, opts, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(shown, ctx))
 	o.showNames(ctx)
+	if explainStructuredFormat(opts.Format) {
+		o.structure(ctx, opts, plainSummary, o.plan.PlanningNs, 0)
+		return nil
+	}
 	appendExplainSettingsRow(ctx, opts, &o.rows)
 	if plainSummary {
 		o.rows = append(o.rows,
@@ -218,24 +183,6 @@ func appendExplainSettingsRow(ctx *Context, opts parser.ExplainOptions, rows *[]
 		parts[i] = fmt.Sprintf("%s = '%s'", v.Name, v.Value)
 	}
 	*rows = append(*rows, Row{NewStringDatum("Settings: " + strings.Join(parts, ", "))})
-}
-
-// addExplainSettingsGroup adds the "Settings" object that PG's structured
-// (JSON/XML/YAML) formats always include once SETTINGS is requested — unlike
-// TEXT, the group is present (as an empty object) even with zero modified
-// GUCs, mirroring ExplainPrintSettings's format != EXPLAIN_FORMAT_TEXT branch
-// which has no early return.
-func addExplainSettingsGroup(ctx *Context, opts parser.ExplainOptions, root map[string]any) {
-	if !opts.Settings {
-		return
-	}
-	settings := map[string]any{}
-	if ctx != nil && ctx.ExplainSettings != nil {
-		for _, v := range ctx.ExplainSettings() {
-			settings[v.Name] = v.Value
-		}
-	}
-	root["Settings"] = settings
 }
 
 func nsToMs(ns int64) float64 { return float64(ns) / 1e6 }
@@ -268,14 +215,6 @@ func rowsPerLoop(rowsOut, loops int64) float64 {
 	}
 	return float64(rowsOut) / float64(loops)
 }
-
-// round2 matches PG's `ExplainPropertyFloat(qlabel, unit, value, 2, es)`
-// (explain_format.c:250, `psprintf("%.*f", ndigits, value)`) for
-// structured (JSON/XML/YAML) output: the text renderer gets this for
-// free from fmt's own "%.2f" verb, but a `map[string]any` value handed
-// to encoding/json prints at full float64 precision unless rounded
-// before insertion.
-func round2(v float64) float64 { return math.Round(v*100) / 100 }
 
 // formatBuffersLine renders the upstream "Buffers: shared hit=N read=N
 // dirtied=N written=N" text (show_buffer_usage's has_shared/shared-buffer
@@ -340,57 +279,6 @@ func formatBuffersLine(s *nodeStats) string {
 		parts = append(parts, fmt.Sprintf("written=%d", s.bufWritten))
 	}
 	return "Buffers: shared " + strings.Join(parts, " ")
-}
-
-// planningBufferUsageJSON builds the non-TEXT-format "Planning" group
-// upstream's ExplainOnePlan always emits once BUFFERS is requested,
-// independent of ANALYZE (explain.c's peek_buffer_usage: for any
-// non-EXPLAIN_FORMAT_TEXT format it returns true whenever `bufusage` is
-// non-NULL, i.e. whenever es->buffers is set, even when every counter is
-// zero — unlike TEXT's show_buffer_usage, which suppresses the whole
-// "Planning:\n  Buffers: ..." block when nothing was touched).
-//
-// Upstream's BufferUsage here reflects I/O the *planner* itself performed
-// (catalog/relcache/statistics lookups during pg_plan_query). goopg's
-// planner (internal/planner) resolves everything against the in-memory
-// catalog and never calls into storage.Pool, so these counters are always
-// zero — that's a real architectural fact, not a stub: there is currently
-// no planning-phase code path that could produce a nonzero value here.
-//
-// The Local/Temp terms are likewise always zero: goopg has no
-// local-buffer-manager or temp-buffer concept at all (every relation,
-// including temp tables, goes through the one shared storage.Pool), so
-// there is no counter to accumulate into in the first place — a real
-// architectural fact mirroring the Shared comment above, not a narrower
-// stub than the Shared fields.
-func planningBufferUsageJSON(trackIOTiming bool) map[string]any {
-	m := map[string]any{
-		"Shared Hit Blocks":     int64(0),
-		"Shared Read Blocks":    int64(0),
-		"Shared Dirtied Blocks": int64(0),
-		"Shared Written Blocks": int64(0),
-		"Local Hit Blocks":      int64(0),
-		"Local Read Blocks":     int64(0),
-		"Local Dirtied Blocks":  int64(0),
-		"Local Written Blocks":  int64(0),
-		"Temp Read Blocks":      int64(0),
-		"Temp Written Blocks":   int64(0),
-	}
-	// Mirrors show_buffer_usage's non-text branch: once track_io_timing
-	// is on, all six *_blk_read/write_time properties are emitted even
-	// when zero (peek_buffer_usage: "we print even if the counters are
-	// all zeroes"). goopg's planner never touches the buffer pool during
-	// cost estimation, so these are architecturally-zero constants, not
-	// a narrower stub (same rationale as the Blocks fields above).
-	if trackIOTiming {
-		m["Shared I/O Read Time"] = float64(0)
-		m["Shared I/O Write Time"] = float64(0)
-		m["Local I/O Read Time"] = float64(0)
-		m["Local I/O Write Time"] = float64(0)
-		m["Temp I/O Read Time"] = float64(0)
-		m["Temp I/O Write Time"] = float64(0)
-	}
-	return m
 }
 
 // formatIOTimingsLine renders the upstream "I/O Timings: shared read=X.XXX
@@ -465,35 +353,9 @@ func (o *explainOp) Next() (TupleSlot, error) {
 func (o *explainOp) showNames(ctx *Context) {
 	for _, r := range o.rows {
 		if r[0].Kind == KindString {
-			r[0] = NewStringDatum(explainShown(ctx, r[0].StringValue()))
+			r[0] = NewStringDatum(displayCalls(ctx, r[0].StringValue()))
 		}
 	}
-}
-
-// explainShown is a value of the output with the functions of stored
-// expressions under their names.
-func explainShown[T any](ctx *Context, v T) T {
-	switch x := any(v).(type) {
-	case string:
-		return any(displayCalls(ctx, x)).(T)
-	case map[string]any:
-		for k := range x {
-			x[k] = explainShown(ctx, x[k])
-		}
-	case []any:
-		for i := range x {
-			x[i] = explainShown(ctx, x[i])
-		}
-	case []map[string]any:
-		for i := range x {
-			explainShown(ctx, x[i])
-		}
-	case []string:
-		for i := range x {
-			x[i] = explainShown(ctx, x[i])
-		}
-	}
-	return v
 }
 
 func (o *explainOp) Close() error { return nil }
@@ -552,6 +414,7 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 	// Skip Project wrappers: PG has no "Projection" plan node;
 	// the projection is part of the parent / scan's render.
 	if p, ok := n.(*optimizer.Project); ok {
+		reg.noteResult(p)
 		// R32 (K42): a Project's targets can carry sublinks (Q9's
 		// fifteen targetlist CASE subqueries) with no detail line to
 		// visit them — the Result-arm precedent in
@@ -563,7 +426,7 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		for _, t := range p.Targets {
 			formatExprQual(t, reg, reg.names().qualify())
 		}
-		walkPlanFiltered(p.Child, indent, rows, opts, attachedFilter, attachedFilterNode, reg)
+		walkPlanFiltered(p.Child, indent, rows, opts, reg.filterBelow(attachedFilter, p), attachedFilterNode, reg)
 		return
 	}
 	// Skip Filter wrappers and push their predicate down to be
@@ -591,6 +454,9 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		// already scales through every inner wrapper below it.
 		if attachedFilter != nil {
 			next = &optimizer.BinaryOp{Op: parser.OpAnd, Left: f.Predicate, Right: attachedFilter}
+			if reg != nil && reg.movedFilter == attachedFilter {
+				reg.movedFilter = next // the rows of f have the same columns
+			}
 			nextNode = attachedFilterNode
 		}
 		walkPlanFiltered(f.Child, indent, rows, opts, next, nextNode, reg)
@@ -648,7 +514,7 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		// instrument for the DS05 `plans` channel and estimate-audit)
 		// disagree with PG by one selectivity factor on every filtered
 		// scan and every HAVING.
-		rowSrc := n
+		rowSrc := reg.costSource(n)
 		if attachedFilterNode != nil {
 			rowSrc = attachedFilterNode
 		}
@@ -660,6 +526,9 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		// `rows=` comes from the SAME carrier since C-20a's successor, so the
 		// line no longer states one estimator's costs beside another's rows.
 		est, startup, total, width := explainNodeCostFields(rowSrc, est)
+		if v, ok := n.(*optimizer.Values); ok && attachedFilterNode != nil && reg.results[v] != nil {
+			width = optimizer.TupleWidth(reg.results[v].Output())
+		}
 		label += fmt.Sprintf("  (cost=%.2f..%.2f rows=%d width=%d)", startup, total, est, width)
 	}
 	*rows = append(*rows, Row{NewStringDatum(label)})
@@ -684,13 +553,14 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 			*rows = append(*rows, Row{NewStringDatum(detailIndent + "Output: " + strings.Join(cols, ", "))})
 		}
 	}
-	if unique, _ := explainInnerUnique(n); unique && opts.Verbose {
-		*rows = append(*rows, Row{NewStringDatum(detailIndent + "Inner Unique: true")})
+	if unique, join := explainInnerUnique(n); unique && opts.Verbose || join && explainStructuredFormat(opts.Format) {
+		*rows = append(*rows, Row{NewStringDatum(fmt.Sprintf("%sInner Unique: %t", detailIndent, unique))})
 	}
 	reg.withFilterSrc(attachedFilterNode, func() {
 		emitNodeDetailLines(n, detailIndent, opts.Verbose, rows, attachedFilter, reg)
 	})
 	foreignExplainLines(n, detailIndent, opts.Verbose, rows, reg.names())
+	conflictExplainLines(n, detailIndent, nil, rows, reg)
 
 	if so, ok := n.(*optimizer.SetOp); ok && so.SubplansRemoved > 0 {
 		*rows = append(*rows, Row{NewStringDatum(fmt.Sprintf("%sSubplans Removed: %d", detailIndent, so.SubplansRemoved))})
@@ -762,6 +632,50 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		walkPlanFiltered(c, ci, rows, opts, nil, nil, reg)
 		restore()
 	}
+}
+
+// noteResult remembers the target list of a Result without a FROM item, for costSource.
+func (reg *subPlanReg) noteResult(p *optimizer.Project) {
+	if v, ok := p.Child.(*optimizer.Values); ok && reg != nil && optimizer.Node(p) != reg.existsBody && v.VirtualSource == nil && len(v.Output()) == 0 {
+		if reg.results == nil {
+			reg.results = map[*optimizer.Values]*optimizer.Project{}
+		}
+		reg.results[v] = p
+	}
+}
+
+// collatedKey is a column with a COLLATE clause as the key of a sort over input: the
+// column itself if the target list has that first (find_ec_member_matching_expr).
+func (reg *subPlanReg) collatedKey(c *optimizer.CollateExpr, input optimizer.Node) optimizer.Expr {
+	col, ok := c.Operand.(*optimizer.ColumnRef)
+	if !ok || reg == nil {
+		return c
+	}
+	plain, ok := optimizer.EntryOfExpr(col, input)
+	if _, known := reg.targetList(reg.currentNode(), false); !ok || !known {
+		return c
+	}
+	for _, e := range reg.targets[reg.currentNode()] {
+		if e == plain {
+			return col
+		}
+		if in, ok := e.Expr.(*optimizer.CollateExpr); ok {
+			if of, ok := in.Operand.(*optimizer.ColumnRef); ok && of.Name == col.Name {
+				break
+			}
+		}
+	}
+	return c
+}
+
+// costSource is the node that has the estimates for the line of n.
+func (reg *subPlanReg) costSource(n optimizer.Node) optimizer.Node {
+	if v, ok := n.(*optimizer.Values); ok && reg != nil {
+		if p := reg.results[v]; p != nil {
+			return p
+		}
+	}
+	return n
 }
 
 // srfNeedsResultAbove reports whether the node printed for c is a
@@ -952,6 +866,9 @@ func emitSubPlanSubtrees(rows *[]Row, detailIndent string, opts parser.ExplainOp
 			line := detailIndent + fmt.Sprintf("%s %d", kind, sp.n)
 			*rows = append(*rows, Row{NewStringDatum(line)})
 			if sp.plan != nil {
+				if _, ok := sp.expr.(*optimizer.ExistsExpr); ok {
+					reg.existsBody = sp.plan
+				}
 				// A PARAM_EXEC inside this body is supplied by this exact
 				// owning sublink. Keep the source map active only while the
 				// body renders; nested sublinks install their own map and then
@@ -1121,9 +1038,18 @@ func synthAggCall(call *optimizer.AggregateCall) (optimizer.Expr, bool) {
 	}
 	args = append(args, call.ExtraArgs...)
 	if call.Distinct {
-		return &optimizer.FuncCall{Name: call.Name, Args: args, Distinct: true}, true
+		return &optimizer.FuncCall{Name: call.Name, Args: args, Distinct: true, Variadic: call.ExplicitArray}, true
 	}
-	return &optimizer.FuncCall{Name: call.Name, Args: args}, true
+	return &optimizer.FuncCall{Name: call.Name, Args: args, Variadic: call.ExplicitArray}, true
+}
+
+// isArrayExpr reports a VARIADIC array that was not split into its elements.
+func isArrayExpr(e optimizer.Expr) bool {
+	if f, ok := e.(*optimizer.FuncCall); ok && f.Name == "array_construct" {
+		return true
+	}
+	t := optimizer.ExprType(e)
+	return t.IsArray || strings.HasSuffix(t.Name, "[]")
 }
 
 // groupingMaskCall rebuilds the GROUPING(...) call an Aggregate's grouping-
@@ -1489,6 +1415,14 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 			if !ok {
 				return nil, false
 			}
+			if fs, ok := node.(*optimizer.ForeignScan); ok {
+				if u, agg := fs.Grouping(); u != nil {
+					if crossedJoin || col.Index < 0 || col.Index >= len(u.Out) {
+						return nil, false
+					}
+					return groupedExpr(u.Out[col.Index].Expr, agg, reg, true, false)
+				}
+			}
 			out := n.Output()
 			if col.Index < 0 || col.Index >= len(out) || out[col.Index].Name != col.Name ||
 				out[col.Index].SourceTableIdx == 0 ||
@@ -1698,6 +1632,11 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 				return nil, false
 			}
 			if tc.SourceTableIdx == 0 {
+				if fs, ok := c.(*optimizer.ForeignScan); ok {
+					if u, _ := fs.Grouping(); u != nil {
+						depth-- // together they are the Aggregate
+					}
+				}
 				cur = tc
 				node = c
 				continue
@@ -1907,6 +1846,9 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 				if g == nil || exprHasSubplanOrOuterRef(g) {
 					return nil, false
 				}
+				if gc, isCol := g.(*optimizer.ColumnRef); isCol && n.FinishesPartitions() {
+					return reg.partitionKey(gc, j, n)
+				}
 				if gc, isCol := g.(*optimizer.ColumnRef); isCol && gc.SourceTableIdx != 0 {
 					if qualifierNamesCTE(reg, gc, cteNames) {
 						return nil, false
@@ -2070,6 +2012,22 @@ func pinKeyExprNames(e optimizer.Expr, ctx optimizer.Node, reg *subPlanReg) (opt
 	return out, true
 }
 
+// partitionKey is key, column i of the partial groups that final finishes, with the
+// name of the first partition.
+func (reg *subPlanReg) partitionKey(key *optimizer.ColumnRef, i int, final *optimizer.Aggregate) (optimizer.Expr, bool) {
+	named := *key
+	named.Index = i
+	text, ok := reg.keyEntryText(&named, final.Child, true)
+	if !ok {
+		return nil, false
+	}
+	if reg.pinnedKeyName == nil {
+		reg.pinnedKeyName = map[*optimizer.ColumnRef]string{}
+	}
+	reg.pinnedKeyName[&named] = text
+	return &named, true
+}
+
 // chaseAggregateResultArgs deparses an aggregate call whose argument is
 // another aggregate's RESULT (M0146-0042). PG prints the inner Var through
 // the child Agg's target list, parenthesised as get_variable prints any
@@ -2164,6 +2122,11 @@ func aggGroupKeyText(p *optimizer.Aggregate, gi int, reg *subPlanReg, qualify bo
 	keyExpr := p.GroupExprs[gi]
 	if p.Mode == optimizer.AggModeFinal {
 		if partial := partialAggregateBelow(p.Child); finalizeGroupPairs(p, partial, gi) {
+			if col, ok := partial.GroupExprs[gi].(*optimizer.ColumnRef); ok && p.FinishesPartitions() {
+				if named, ok := reg.partitionKey(col, gi, p); ok {
+					return collatedText(named, reg, qualify)
+				}
+			}
 			s := aggGroupKeyText(partial, gi, reg, qualify)
 			_, column := partial.GroupExprs[gi].(*optimizer.ColumnRef)
 			if !column && keyChildPassesThrough(p.Child) && !keyChildPassesThrough(partial.Child) {
@@ -2184,9 +2147,9 @@ func aggGroupKeyText(p *optimizer.Aggregate, gi int, reg *subPlanReg, qualify bo
 		// into the CTE's `sum(...)`).
 		keyExpr = ch
 	}
-	s := formatKeyExprQual(keyExpr, reg, qualify)
+	s := collatedText(keyExpr, reg, qualify)
 	if keyChildPassesThrough(p.Child) {
-		if _, isVar := keyExpr.(*optimizer.ColumnRef); !isVar {
+		if !printsAsVar(keyExpr) {
 			s = forceParen(s)
 		}
 	}
@@ -2601,8 +2564,11 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				}
 			}
 		}
+		resolved := false
 		if col, ok := optimizer.SortOperand(k.Expr).(*optimizer.ColumnRef); ok {
-			if agg := childAggregateThroughFilters(child); agg != nil {
+			if agg := childAggregateThroughFilters(child); agg != nil && agg.FinishesPartitions() && col.Index >= len(agg.GroupExprs) {
+				// keyEntryText: the aggregate has the names of the first partition.
+			} else if agg != nil {
 				// Entry (i) — Sort above agg (aggOutputKeyExpr).
 				if e, hit := aggOutputKeyExpr(col, agg, reg, qualify); hit {
 					keyExpr = e
@@ -2615,14 +2581,14 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				cout := proj.Output()
 				if j := col.Index; j >= 0 && j < len(cout) && cout[j].Name == col.Name {
 					if chased, ok := resolveKeySource(col, proj, reg); ok {
-						keyExpr = chased
+						keyExpr, resolved = chased, true
 					}
 				}
 			} else if chased, ok := resolveKeySource(col, child, reg); ok {
 				// Entry (iii) — M0146-0005bz: any other child (a join, a
 				// scan): the same OUTER_VAR chase, which now crosses joins
 				// down to the relation or aggregate that computes the key.
-				keyExpr = chased
+				keyExpr, resolved = chased, true
 			}
 		}
 		if w, wkey, isWin := windowUnderNarrowing(child, k.Expr); isWin {
@@ -2632,6 +2598,11 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				full = append(full, txt+sortOrderSuffix(k))
 				continue
 			}
+		}
+		if txt, ok := reg.keyEntryText(k.Expr, child, qualify); ok && !resolved && keyExpr == k.Expr {
+			bare = append(bare, txt)
+			full = append(full, txt+sortOrderSuffix(k))
+			continue
 		}
 		if _, isCol := keyExpr.(*optimizer.ColumnRef); !isCol {
 			if chased, ok := chaseJoinKeyExprColumns(keyExpr, child, reg, qualify); ok {
@@ -2650,14 +2621,24 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				// printing `(((InitPlan 1).col1 + 1))`.
 				keyExpr = ch
 			}
+			if _, collated := keyExpr.(*optimizer.CollateExpr); !collated && keyExpr == k.Expr {
+				if txt, ok := reg.computedKeyText(keyExpr, child, qualify); ok {
+					bare = append(bare, txt)
+					full = append(full, txt+sortOrderSuffix(k))
+					continue
+				}
+			}
 		}
 		using, _ := k.Expr.(*optimizer.SortUsing)
 		keyExpr = optimizer.SortOperand(keyExpr)
 		collation := ""
 		if c, ok := keyExpr.(*optimizer.CollateExpr); ok {
-			keyExpr, collation = c.Operand, " COLLATE "+pgQuoteIdent(c.CollationName)
+			collation = " COLLATE " + pgQuoteIdent(c.CollationName)
+			if k.Expr == keyExpr {
+				keyExpr = reg.collatedKey(c, child)
+			}
 		}
-		s := formatKeyExprQual(keyExpr, reg, qualify)
+		s := collatedText(keyExpr, reg, qualify)
 		// S18: a Sort never evaluates expressions — its key is
 		// always PG's OUTER_VAR reference into the child's target
 		// list, so get_special_variable's "force parentheses for a
@@ -2665,7 +2646,7 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 		// Placed BEFORE the DESC/NULLS suffix: PG prints
 		// `Sort Key: ((g % 10000)) DESC`, keeping the decoration
 		// outside the added pair.
-		if _, isVar := keyExpr.(*optimizer.ColumnRef); !isVar {
+		if !printsAsVar(keyExpr) {
 			s = forceParen(s)
 		}
 		bare = append(bare, s)
@@ -2716,6 +2697,29 @@ func formatKeyExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		return quoteLiteral(c.Value) + "::text"
 	}
 	return formatExprQual(e, reg, qualify)
+}
+
+// collatedText is the text of an expression with a COLLATE clause that no operator or
+// function converts further: a RelabelType to its own type. Other expressions are
+// written as formatKeyExprQual does it.
+func collatedText(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
+	c, ok := e.(*optimizer.CollateExpr)
+	if !ok {
+		return formatKeyExprQual(e, reg, qualify)
+	}
+	t, ok := optimizer.ExprResultType(c.Operand)
+	if !ok || t.IsArray {
+		return formatExprQual(c, reg, qualify)
+	}
+	typmod := int64(0)
+	if len(t.Args) == 1 {
+		typmod = t.Args[0]
+	}
+	typ, ok := castTypeName(t.Name, typmod)
+	if !ok {
+		return formatExprQual(c, reg, qualify)
+	}
+	return "(" + formatExprQual(c.Operand, reg, qualify) + ")::" + typ
 }
 
 // chaseJoinKeyExprColumns rewrites the column references inside an
@@ -2911,6 +2915,9 @@ func windowKeyText(key optimizer.Expr, w *optimizer.WindowAgg, reg *subPlanReg, 
 	})
 	if !ok || failed {
 		return "", false
+	}
+	if isPlaceHolder(disp) {
+		return formatExprQual(disp, reg, qualify), true
 	}
 	return forceParen(formatExprQual(disp, reg, qualify)), true
 }
@@ -3111,6 +3118,12 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 				}
 				full, ok := appendRelMergeKeyParts(p, reg, qualify)
 				if !ok {
+					// An expression over the rows of a table's members is one over the
+					// table.
+					if reg != nil {
+						reg.rowMerge = !p.IsUnionAllAppendRel() && !optimizer.GroupsMembers(p)
+						defer func() { reg.rowMerge = false }()
+					}
 					full, _ = sortKeyParts(keyNode, keys, reg, qualify)
 				}
 				*rows = append(*rows, Row{NewStringDatum(indent + "Sort Key: " + strings.Join(full, ", "))})
@@ -3125,13 +3138,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// M0141-S2b-4d: the hashed DISTINCT's `Group Key:` (explain.c
 		// show_agg_keys) lists the distinct clause in PG's order — the ORDER
 		// BY items first (Distinct.SortKeys), else every output column.
-		keys := p.SortKeys
-		if len(keys) != len(p.Output()) {
-			keys = keys[:0:0]
-			for i, c := range p.Output() {
-				keys = append(keys, optimizer.SortKey{Expr: &optimizer.ColumnRef{Index: i, Name: c.Name, Type: c.Type}})
-			}
-		}
+		keys := p.Keys()
 		// Rendered as the *optimizer.Aggregate arm renders a HashAggregate's
 		// keys: a ColumnRef chases past republishing layers to the source PG
 		// prints, and no OUTER_VAR wrap (the hash sits on its input). A
@@ -3164,9 +3171,16 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 						reg.chaseCrossedLevel = prev
 					}
 				}
-				str := formatKeyExprQual(keyExpr, reg, qualify)
+				str := collatedText(keyExpr, reg, qualify)
 				if _, isCol := keyExpr.(*optimizer.ColumnRef); crossedSetOp && !isCol {
 					str = "(" + str + ")"
+				} else if isCol && childAggregateThroughFilters(p.Child) != nil || isCol && childProjectThroughFilters(p.Child) != nil {
+					// The input computes it. A Sort on it has one more pair of parentheses.
+					_, bare := sortKeyParts(p.Child, []optimizer.SortKey{k}, reg, qualify)
+					str = strings.TrimPrefix(bare[0], "(")
+					if len(str) < len(bare[0]) {
+						str = strings.TrimSuffix(str, ")")
+					}
 				}
 				if seen[str] {
 					continue
@@ -3254,7 +3268,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			}
 			if s := p.SkipPrefix; s > 0 && s < len(p.Index.Columns) && (p.LowKey != nil || p.HighKey != nil) {
 				// M0148-0001c3a4 (j): a skip scan's range, under its column.
-				cond = indexCondAndText(rangeColumnCondParts(p.Table, p.Index, s, indexCondColumnPrefix(verbose, n, p.Table, p.Alias, reg)+indexColumnShown(reg, p.Index, s),
+				cond = indexCondAndText(rangeColumnCondParts(p.Table, p.Index, s, indexColumnShown(reg, p.Index, s, indexCondColumnPrefix(verbose, n, p.Table, p.Alias, reg)),
 					p.IndexCondOrder, p.LowKey, p.HighKey, p.LowOp, p.HighOp, optimizer.IndexNullTestNone, false, nil, reg))
 			} else if len(p.SAOPKeys) > 0 {
 				cond = formatBitmapSAOPIndexCond(p, reg, indexCondColumnPrefix(verbose, n, p.Table, p.Alias, reg))
@@ -3434,6 +3448,9 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			// row, so they resolve positionally as the Join Filter does.
 			loop := memoizeParentLoop(reg, p)
 			for _, ke := range p.KeyExprs {
+				if c, ok := ke.(*optimizer.CastExpr); ok && c.IsOperandCast() { // upstream the parameter is below it
+					ke = c.Operand
+				}
 				var txt string
 				if loop != nil {
 					reg.withJoinRow(loop, func() { txt = formatExprQual(ke, reg, qualify) })
@@ -3520,7 +3537,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 					}
 				}
 				s := formatKeyExprQual(keyExpr, reg, qualify)
-				if _, isVar := keyExpr.(*optimizer.ColumnRef); !isVar {
+				if !printsAsVar(keyExpr) {
 					s = forceParen(s)
 				}
 				return s
@@ -3700,7 +3717,7 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// (`select 1 where false` → `One-Time Filter: false`). A multi-row
 		// Values Scan prints its scan qual as `Filter:`.
 		if attachedFilter != nil {
-			if len(p.Rows) <= 1 {
+			if len(p.Rows) <= 1 && !p.IsCatalogScan() {
 				otf := formatExprQual(attachedFilter, reg, qualify)
 				if !isLiteralOneTimeFilterConst(attachedFilter) {
 					otf = wrapParen(otf)
@@ -3879,7 +3896,7 @@ func formatJoinKeyCond(p *optimizer.Join, reg *subPlanReg, qualify bool) string 
 		// qualified stays (TPC-DS Q97's FULL join keys print right by name,
 		// and the positional walk misreads that join's merged columns).
 		bareKey := func(e optimizer.Expr, txt string) string {
-			if _, isCol := e.(*optimizer.ColumnRef); !isCol || !qualify || strings.Contains(txt, ".") {
+			if !qualify {
 				return txt
 			}
 			out := txt
@@ -3915,6 +3932,9 @@ func formatJoinKeyCond(p *optimizer.Join, reg *subPlanReg, qualify bool) string 
 				r = "(" + r + ")::text"
 			}
 		}
+		if p.Algo == optimizer.JoinAlgoMerge {
+			l, r = sortedKeyText(k.Left, p.Left, l), sortedKeyText(k.Right, p.Right, r)
+		}
 		parts = append(parts, "("+l+" = "+r+")")
 	}
 	if len(parts) == 0 {
@@ -3924,6 +3944,25 @@ func formatJoinKeyCond(p *optimizer.Join, reg *subPlanReg, qualify bool) string 
 		return parts[0]
 	}
 	return "(" + strings.Join(parts, " AND ") + ")"
+}
+
+// sortedKeyText puts parentheses around a key that the Sort below a merge join has
+// computed, as get_special_variable does.
+func sortedKeyText(key optimizer.Expr, input optimizer.Node, text string) string {
+	if m, ok := input.(*optimizer.Materialize); ok {
+		input = m.Child
+	}
+	switch key.(type) {
+	case *optimizer.ColumnRef, *optimizer.OuterColumnRef:
+		return text
+	}
+	switch input.(type) {
+	case *optimizer.Sort, *optimizer.IncrementalSort:
+		if !isConstExpr(key) {
+			return "(" + text + ")"
+		}
+	}
+	return text
 }
 
 // formatJoinFilter renders the conjuncts of a join's Predicate that the
@@ -3992,30 +4031,24 @@ func formatIndexCondPrefixed(p *optimizer.IndexScan, reg *subPlanReg, prefix str
 	if np := len(p.RangePrefix); len(p.SAOPKeys) > 0 && np < len(p.Index.Columns) {
 		var clauses []string
 		for i, k := range p.RangePrefix {
-			clauses = append(clauses, indexCondClause(prefix+indexColumnShown(reg, p.Index, i), "=", k, reg, indexKeyColumnType(p.Table, p.Index, i)))
+			clauses = append(clauses, indexCondClause(indexColumnShown(reg, p.Index, i, prefix), "=", k, reg, indexKeyColumnType(p.Table, p.Index, i)))
 		}
 		parts := make([]string, 0, len(p.SAOPKeys))
 		for _, k := range p.SAOPKeys {
 			parts = append(parts, formatIndexCondKey(k, reg))
 		}
-		arrCol := indexColumnShown(reg, p.Index, np)
+		arrCol := indexColumnShown(reg, p.Index, np, prefix)
 		anyOp := saopOpText(p.SAOPOp)
-		cond := prefix + arrCol + " " + anyOp + " ANY (" + strings.Join(parts, ", ") + ")"
+		cond := arrCol + " " + anyOp + " ANY (" + strings.Join(parts, ", ") + ")"
 		// M0146-0005ch: the same folded array Const the Filter-side
 		// formatInExprPG prints (sibling renderers of one SAOP).
-		if p.Table != nil {
-			for _, c := range p.Table.Columns {
-				if c.Name != arrCol {
-					continue
+		if t := indexKeyColumnType(p.Table, p.Index, np); t != nil {
+			if cast, lit, ok := inListArrayConst(*t, p.SAOPKeys); ok {
+				col := arrCol
+				if cast != "" {
+					col = "(" + col + ")::" + cast
 				}
-				if cast, lit, ok := inListArrayConst(c.Type, p.SAOPKeys); ok {
-					col := prefix + arrCol
-					if cast != "" {
-						col = "(" + col + ")::" + cast
-					}
-					cond = col + " " + anyOp + " ANY (" + lit + ")"
-				}
-				break
+				cond = col + " " + anyOp + " ANY (" + lit + ")"
 			}
 		}
 		// M0148-0001c3a4 (i): the column quals merged into the array, in
@@ -4024,17 +4057,17 @@ func formatIndexCondPrefixed(p *optimizer.IndexScan, reg *subPlanReg, prefix str
 			if q.ArrayText != "" {
 				// M0148-0001c3a6 (i): a cross-type literal prints as its
 				// own Const — `(unique1 = ANY ('{33,44}'::bigint[]))`.
-				return prefix + arrCol + " = ANY (" + q.ArrayText + ")"
+				return arrCol + " = ANY (" + q.ArrayText + ")"
 			}
 			if q.Array != nil {
 				keys := make([]string, 0, len(q.Array))
 				for _, k := range q.Array {
 					keys = append(keys, formatIndexCondKey(k, reg))
 				}
-				text := prefix + arrCol + " = ANY (" + strings.Join(keys, ", ") + ")"
+				text := arrCol + " = ANY (" + strings.Join(keys, ", ") + ")"
 				if t := indexKeyColumnType(p.Table, p.Index, np); t != nil {
 					if cast, lit, ok := inListArrayConst(*t, q.Array); ok {
-						c := prefix + arrCol
+						c := arrCol
 						if cast != "" {
 							c = "(" + c + ")::" + cast
 						}
@@ -4043,7 +4076,7 @@ func formatIndexCondPrefixed(p *optimizer.IndexScan, reg *subPlanReg, prefix str
 				}
 				return text
 			}
-			return indexCondClause(prefix+arrCol, saopOpText(q.Op), q.Key, reg, indexKeyColumnType(p.Table, p.Index, np))
+			return indexCondClause(arrCol, saopOpText(q.Op), q.Key, reg, indexKeyColumnType(p.Table, p.Index, np))
 		}
 		for _, q := range p.SAOPColQuals {
 			if q.BeforeArray {
@@ -4059,7 +4092,7 @@ func formatIndexCondPrefixed(p *optimizer.IndexScan, reg *subPlanReg, prefix str
 		// M0145-0029: bounds on the column after the array (PG
 		// `Index Cond: ((a = ANY (...)) AND (b > 1))`).
 		if (p.LowKey != nil || p.HighKey != nil) && len(p.Index.Columns) > np+1 {
-			col := prefix + indexColumnShown(reg, p.Index, np+1)
+			col := indexColumnShown(reg, p.Index, np+1, prefix)
 			if p.LowKey != nil {
 				op := ">="
 				if p.LowOp == parser.OpGt {
@@ -4097,13 +4130,13 @@ func formatIndexCondPrefixed(p *optimizer.IndexScan, reg *subPlanReg, prefix str
 	// M0148-0001c3a4 (j): a skip scan's range on a later column prints
 	// only the bounds, under that column.
 	if s := p.SkipPrefix; s > 0 && len(p.Keys) == 0 && s < len(p.Index.Columns) && (p.LowKey != nil || p.HighKey != nil) {
-		return indexCondAndText(rangeColumnCondParts(p.Table, p.Index, s, prefix+indexColumnShown(reg, p.Index, s), p.IndexCondOrder,
+		return indexCondAndText(rangeColumnCondParts(p.Table, p.Index, s, indexColumnShown(reg, p.Index, s, prefix), p.IndexCondOrder,
 			p.LowKey, p.HighKey, p.LowOp, p.HighOp, optimizer.IndexNullTestNone, false, nil, reg))
 	}
 	if s := p.SkipPrefix; s > 0 && len(p.Keys) > 0 && s+len(p.Keys) <= len(p.Index.Columns) {
 		parts := make([]string, len(p.Keys))
 		for i, k := range p.Keys {
-			parts[i] = indexCondClause(prefix+indexColumnShown(reg, p.Index, s+i), "=", k, reg, indexKeyColumnType(p.Table, p.Index, s+i))
+			parts[i] = indexCondClause(indexColumnShown(reg, p.Index, s+i, prefix), "=", k, reg, indexKeyColumnType(p.Table, p.Index, s+i))
 		}
 		return indexCondAndText(parts)
 	}
@@ -4155,7 +4188,7 @@ func indexOnlyCondDropRelabel(cond string, idx *catalog.Index, reg *subPlanReg, 
 		if c == "" {
 			continue
 		}
-		col := prefix + indexColumnShown(reg, idx, i) // the renderer's own spelling (indexCondClause)
+		col := indexColumnShown(reg, idx, i, prefix) // the renderer's own spelling (indexCondClause)
 		open := "(" + col + ")::"
 		for {
 			at := strings.Index(cond, open)
@@ -4185,7 +4218,7 @@ func formatIndexOnlyCondRelabeled(p *optimizer.IndexOnlyScan, reg *subPlanReg, p
 	// M0148-0001c3a4 (j): a skip scan's range on a later column prints
 	// only the bounds, under that column (`Index Cond: (tenthous < 2)`).
 	if s := p.SkipPrefix; s > 0 && len(p.Keys) == 0 && s < len(p.Index.Columns) && (p.LowKey != nil || p.HighKey != nil) {
-		return indexCondAndText(rangeColumnCondParts(p.Table, p.Index, s, prefix+indexColumnShown(reg, p.Index, s), p.IndexCondOrder,
+		return indexCondAndText(rangeColumnCondParts(p.Table, p.Index, s, indexColumnShown(reg, p.Index, s, prefix), p.IndexCondOrder,
 			p.LowKey, p.HighKey, p.LowOp, p.HighOp, optimizer.IndexNullTestNone, false, nil, reg))
 	}
 	// M0146-0005bt: the index-only skip probe, rendered as the index scan's
@@ -4193,7 +4226,7 @@ func formatIndexOnlyCondRelabeled(p *optimizer.IndexOnlyScan, reg *subPlanReg, p
 	if s := p.SkipPrefix; s > 0 && len(p.Keys) > 0 && s+len(p.Keys) <= len(p.Index.Columns) {
 		parts := make([]string, len(p.Keys))
 		for i, k := range p.Keys {
-			parts[i] = indexCondClause(prefix+indexColumnShown(reg, p.Index, s+i), "=", k, reg, indexKeyColumnType(p.Table, p.Index, s+i))
+			parts[i] = indexCondClause(indexColumnShown(reg, p.Index, s+i, prefix), "=", k, reg, indexKeyColumnType(p.Table, p.Index, s+i))
 		}
 		return indexCondAndText(parts)
 	}
@@ -4225,12 +4258,12 @@ func withTrailingSAOPCond(rng string, nRange int, tbl *catalog.Table, idx *catal
 		// `((a IS NOT NULL) AND (b = 5))`.
 		parts := make([]string, 0, len(ts.ColQuals))
 		for _, q := range ts.ColQuals {
-			parts = append(parts, indexCondClause(prefix+indexColumnShown(reg, idx, 1), saopOpText(q.Op), q.Key, reg, indexKeyColumnType(tbl, idx, 1)))
+			parts = append(parts, indexCondClause(indexColumnShown(reg, idx, 1, prefix), saopOpText(q.Op), q.Key, reg, indexKeyColumnType(tbl, idx, 1)))
 		}
 		arr, nArr = indexCondAndText(parts), len(parts)
 	} else {
 		shifted := *idx
-		shifted.Columns = idx.Columns[1:]
+		shiftIndexKeys(&shifted, 1)
 		arr = formatIndexCondPrefixed(&optimizer.IndexScan{Table: tbl, Index: &shifted, SAOPKeys: ts.Elems,
 			SAOPColQuals: ts.ColQuals}, reg, prefix)
 	}
@@ -4299,10 +4332,10 @@ func formatPrefixRangeIndexCond(tbl *catalog.Table, index *catalog.Index, prefix
 	np := len(prefixKeys)
 	parts := make([]string, 0, np+2)
 	for i, k := range prefixKeys {
-		parts = append(parts, indexCondClause(prefix+indexColumnShown(reg, index, i), "=", k, reg, indexKeyColumnType(tbl, index, i)))
+		parts = append(parts, indexCondClause(indexColumnShown(reg, index, i, prefix), "=", k, reg, indexKeyColumnType(tbl, index, i)))
 	}
 	// M0148-0001c3a slice 3 / c3a2: the range column's bounds and NullTests.
-	parts = append(parts, rangeColumnCondParts(tbl, index, np, prefix+indexColumnShown(reg, index, np), order,
+	parts = append(parts, rangeColumnCondParts(tbl, index, np, indexColumnShown(reg, index, np, prefix), order,
 		lowKey, highKey, lowOp, highOp, nullTest, nullTestAfterBounds, extras, reg)...)
 	return indexCondAndText(parts)
 }
@@ -4318,9 +4351,9 @@ func formatBitmapSAOPIndexCond(p *optimizer.BitmapIndexScan, reg *subPlanReg, pr
 	}
 	parts := make([]string, 0, np+1)
 	for i, k := range p.Keys {
-		parts = append(parts, indexCondClause(prefix+indexColumnShown(reg, p.Index, i), "=", k, reg, indexKeyColumnType(p.Table, p.Index, i)))
+		parts = append(parts, indexCondClause(indexColumnShown(reg, p.Index, i, prefix), "=", k, reg, indexKeyColumnType(p.Table, p.Index, i)))
 	}
-	col := prefix + indexColumnShown(reg, p.Index, np)
+	col := indexColumnShown(reg, p.Index, np, prefix)
 	elems := make([]string, 0, len(p.SAOPKeys))
 	for _, k := range p.SAOPKeys {
 		elems = append(elems, formatIndexCondKey(k, reg))
@@ -4343,7 +4376,7 @@ func formatBitmapSAOPIndexCond(p *optimizer.BitmapIndexScan, reg *subPlanReg, pr
 	// them (shared through formatIndexCondPrefixed over the index shifted to
 	// the array's column).
 	shifted := *p.Index
-	shifted.Columns = p.Index.Columns[np:]
+	shiftIndexKeys(&shifted, np)
 	arr := formatIndexCondPrefixed(&optimizer.IndexScan{Table: p.Table, Index: &shifted, SAOPKeys: p.SAOPKeys,
 		SAOPOp: p.SAOPOp, SAOPColQuals: p.SAOPColQuals}, reg, prefix)
 	if np == 0 {
@@ -4382,9 +4415,9 @@ func formatBitmapNullTestIndexCond(p *optimizer.BitmapIndexScan, reg *subPlanReg
 	}
 	parts := make([]string, 0, np+1)
 	for i, k := range p.Keys {
-		parts = append(parts, indexCondClause(prefix+indexColumnShown(reg, p.Index, i), "=", k, reg, indexKeyColumnType(p.Table, p.Index, i)))
+		parts = append(parts, indexCondClause(indexColumnShown(reg, p.Index, i, prefix), "=", k, reg, indexKeyColumnType(p.Table, p.Index, i)))
 	}
-	before, after := nullTestIndexCondTexts(prefix+indexColumnShown(reg, p.Index, np), p.LeadingNullTest, p.NullTestAfterBounds, p.ExtraNullTests)
+	before, after := nullTestIndexCondTexts(indexColumnShown(reg, p.Index, np, prefix), p.LeadingNullTest, p.NullTestAfterBounds, p.ExtraNullTests)
 	return indexCondAndText(append(append(parts, before...), after...))
 }
 
@@ -4396,7 +4429,7 @@ func formatNullTestIndexCond(tbl *catalog.Table, index *catalog.Index, nullTest 
 	if index == nil || len(index.Columns) == 0 {
 		return ""
 	}
-	return indexCondAndText(rangeColumnCondParts(tbl, index, 0, prefix+indexColumnShown(reg, index, 0), order,
+	return indexCondAndText(rangeColumnCondParts(tbl, index, 0, indexColumnShown(reg, index, 0, prefix), order,
 		lowKey, highKey, lowOp, highOp, nullTest, afterBounds, extras, reg))
 }
 
@@ -4513,11 +4546,22 @@ func indexCondColumnPrefix(verbose bool, n optimizer.Node, tbl *catalog.Table, a
 	return ""
 }
 
+// shiftIndexKeys drops the first n key columns of a copy of an index.
+func shiftIndexKeys(idx *catalog.Index, n int) {
+	idx.Columns = idx.Columns[n:]
+	if len(idx.ColExprs) > 0 {
+		idx.ColExprs = idx.ColExprs[min(n, len(idx.ColExprs)):]
+	}
+}
+
 // indexKeyColumnType is the catalog type of idx's key column pos on tbl, or
-// nil when it cannot be resolved (an expression column, no table).
+// nil when it cannot be resolved.
 func indexKeyColumnType(tbl *catalog.Table, idx *catalog.Index, pos int) *catalog.Type {
-	if tbl == nil || idx == nil || pos < 0 || pos >= len(idx.Columns) || idx.Columns[pos] == "" {
+	if tbl == nil || idx == nil || pos < 0 || pos >= len(idx.Columns) {
 		return nil
+	}
+	if col, _, ok := pgIndexExprKey(idx, pos); ok {
+		return &col.Type
 	}
 	for i := range tbl.Columns {
 		if tbl.Columns[i].Name == idx.Columns[pos] {
@@ -4641,7 +4685,7 @@ func nestLoopParamThroughOuter(x *optimizer.OuterColumnRef, reg *subPlanReg, use
 	}
 	if rel := reg.names().resolveLabelInAncestor(anc, x.Name); rel != "" {
 		if useLabel {
-			return rel + "." + x.Name, true
+			return explainIdent(rel) + "." + explainIdent(x.Name), true
 		}
 		return "", false
 	}
@@ -4666,7 +4710,7 @@ func formatIndexCondPartsPrefixed(tbl *catalog.Table, index *catalog.Index, keys
 	}{keys, key, lowKey, highKey, lowOp, highOp}
 	cols := make([]string, len(index.Columns))
 	for i := range index.Columns {
-		cols[i] = prefix + indexColumnShown(reg, index, i)
+		cols[i] = indexColumnShown(reg, index, i, prefix)
 	}
 	// Multi-column equality probe.
 	if len(p.Keys) > 0 && len(cols) >= len(p.Keys) {
@@ -4787,6 +4831,19 @@ func forceParen(s string) string {
 	return "(" + s + ")"
 }
 
+// isPlaceHolder reports whether e is one; its text comes with parentheses.
+func isPlaceHolder(e optimizer.Expr) bool {
+	c, ok := e.(*optimizer.CaseExpr)
+	return ok && c.PlaceHolder
+}
+
+// printsAsVar reports whether PostgreSQL has a Var for e above the node that computes
+// it.
+func printsAsVar(e optimizer.Expr) bool {
+	_, isVar := e.(*optimizer.ColumnRef)
+	return isVar || isPlaceHolder(e)
+}
+
 // explainEnv is what the rendering needs to know of the statement's session.
 type explainEnv struct {
 	// currentTimeText is the EXPLAIN text of each current-time literal
@@ -4798,6 +4855,9 @@ type explainEnv struct {
 	regOID func(typ, text string) (uint32, bool)
 	// constant prints a constant that is coerced to a type.
 	constant func(e optimizer.Expr, t catalog.Type) (string, bool)
+	// regText is what the output function writes for such a literal.
+	regText func(typ, text string) string
+	catalog catalog.Catalog
 }
 
 func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
@@ -4817,7 +4877,13 @@ func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
 		}
 		oid, err := regIdentifierOIDFromDatum(v, typ)
 		return oid, err == nil
-	}, func(e optimizer.Expr, t catalog.Type) (string, bool) { return constText(ctx, e, t) }}
+	}, func(e optimizer.Expr, t catalog.Type) (string, bool) { return constText(ctx, e, t) }, func(typ, text string) string {
+		v, err := regIdentifierInput(NewStringDatum(text), typ, ctx, 0)
+		if err != nil {
+			return text
+		}
+		return OutputText(ctx, catalog.Type{Name: typ}, v)
+	}, ctx.Catalog}
 }
 
 // subPlanReg assigns PG-style "SubPlan N" numbers to the sublink
@@ -4836,6 +4902,10 @@ func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
 // nothing, so callers without a registry (JSON rendering, direct
 // formatExprPG users) keep working unchanged.
 type subPlanReg struct {
+	// results has the Project over a node without columns, a Result in PostgreSQL.
+	results map[*optimizer.Values]*optimizer.Project
+	// existsBody is the plan of an EXISTS, whose target list is empty in PostgreSQL.
+	existsBody optimizer.Node
 	explainEnv
 
 	num     map[optimizer.Expr]int
@@ -4896,6 +4966,12 @@ type subPlanReg struct {
 	// subquery scans).
 	filterSrc optimizer.Node
 	filterRow optimizer.Node
+	// movedFilter is a filter that filterBelow moved, and movedRow the node whose
+	// row its columns index.
+	movedFilter optimizer.Expr
+	movedRow    optimizer.Node
+	// rowMerge: the keys are those of a Merge Append of a table's members.
+	rowMerge bool
 	// inChase is set while an expression a chase returned is rendered: its
 	// columns belong to the node the chase landed on and are never chased
 	// again from the line's own row.
@@ -5287,6 +5363,38 @@ func namesRowColumn(row optimizer.Node, x *optimizer.ColumnRef) bool {
 	return x.Index < len(out) && out[x.Index].Name == x.Name
 }
 
+// filterBelow is the condition filter on the rows of p in the columns of its child,
+// as it is after the pull-up of the subquery that p was. It prints below p. One
+// with a sublink stays as it is: those are known by their address.
+func (r *subPlanReg) filterBelow(filter optimizer.Expr, p *optimizer.Project) optimizer.Expr {
+	if filter == nil || r == nil {
+		return filter
+	}
+	plain := optimizer.WalkExprHostScope(filter, func(optimizer.Expr) {}) && !exprHasSubplan(filter)
+	if !plain {
+		return filter
+	}
+	inside := true
+	out, ok := optimizer.CloneExprReplacingColumnRefs(filter, func(c *optimizer.ColumnRef) optimizer.Expr {
+		if c.Index < 0 || c.Index >= len(p.Targets) || exprHasSubplan(p.Targets[c.Index]) {
+			inside = false
+			return c
+		}
+		return p.Targets[c.Index]
+	})
+	if !ok || !inside {
+		return filter
+	}
+	r.movedFilter, r.movedRow = out, p.Child
+	return out
+}
+
+func exprHasSubplan(e optimizer.Expr) bool {
+	found := false
+	optimizer.WalkExprHostScope(e, func(x optimizer.Expr) { found = found || len(optimizer.ExprSubplans(x)) > 0 })
+	return found
+}
+
 // formatAttachedJoinFilter renders a join's attached Filter with filterRow set
 // to the collapsed Filter's child, the row its columns index.
 func formatAttachedJoinFilter(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
@@ -5295,6 +5403,9 @@ func formatAttachedJoinFilter(e optimizer.Expr, reg *subPlanReg, qualify bool) s
 		if f, ok := reg.filterSrc.(*optimizer.Filter); ok {
 			row = f.Child
 		}
+	}
+	if reg != nil && reg.movedFilter == e {
+		row = reg.movedRow
 	}
 	if row == nil {
 		return formatExprQual(e, reg, qualify)
@@ -5782,6 +5893,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 					return out
 				}
 			}
+			if text, ok := reg.computedInJoin(join, x.Index); ok {
+				return text
+			}
 		}
 		if !qualify || reg == nil || reg.names() == nil {
 			return reg.names().columnIn(reg.currentNode(), x.SourceTableIdx, x.Name, qualify)
@@ -5796,6 +5910,15 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		// computed target is parenthesised.
 		if reg.joinRow == nil && reg.filterRow != nil && !reg.inChase && namesRowColumn(reg.filterRow, x) {
 			row := reg.filterRow
+			below := row
+			for f, ok := below.(*optimizer.Filter); ok; f, ok = below.(*optimizer.Filter) {
+				below = f.Child
+			}
+			if join, ok := below.(*optimizer.Join); ok {
+				if s := reg.names().joinResidualColumn(join, x.Index); s != "" {
+					return s
+				}
+			}
 			if chased, hit := resolveKeySourceDepth(x, row, reg, false, 8); hit {
 				var out string
 				reg.withFilterRow(nil, func() { out = reg.formatChased(chased, qualify) })
@@ -5870,7 +5993,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		defer restore()
 		if reg != nil && reg.paramInner {
 			if rel := reg.names().resolveLabelInAncestor(reg.ancestorNode(), x.Name); rel != "" {
-				return rel + "." + x.Name
+				return explainIdent(rel) + "." + explainIdent(x.Name)
 			}
 			// M0146-0042: an ambiguous name (two relations of the outer
 			// plan expose it) narrows by the reference's binding id before
@@ -5879,7 +6002,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			// branch's `item`).
 			if x.SourceTableIdx != 0 {
 				if rel := reg.names().resolveLabelInAncestorSrc(reg.ancestorNode(), x.Name, x.SourceTableIdx); rel != "" {
-					return rel + "." + x.Name
+					return explainIdent(rel) + "." + explainIdent(x.Name)
 				}
 			}
 		}
@@ -5892,7 +6015,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		// resolve the name against the ancestor plan node
 		// (push_ancestor_plan).
 		if rel := reg.names().resolveInAncestor(reg.ancestorNode(), x.Name); rel != "" {
-			return rel + "." + x.Name
+			return explainIdent(rel) + "." + explainIdent(x.Name)
 		}
 		return x.Name
 	case *optimizer.IntegerConst:
@@ -5956,7 +6079,16 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if l, r, ok := formatConvertedOperands(x, reg, qualify); ok {
 			return "(" + l + " " + x.Op.String() + " " + r + ")"
 		}
-		return "(" + formatExprQual(x.Left, reg, qualify) + " " + x.Op.String() + " " + formatExprQual(x.Right, reg, qualify) + ")"
+		right := formatExprQual(x.Right, reg, qualify)
+		if _, ok := x.Right.(*optimizer.StringConst); ok {
+			switch x.Op {
+			case parser.OpJSONGet, parser.OpJSONGetText:
+				right += "::text"
+			case parser.OpJSONPathGet, parser.OpJSONPathGetText:
+				right += "::text[]"
+			}
+		}
+		return "(" + formatExprQual(x.Left, reg, qualify) + " " + x.Op.String() + " " + right + ")"
 	case *optimizer.UnaryOp:
 		// M0146-0005ch: negate_clause pushes NOT into a literal-list
 		// ScalarArrayOpExpr (`NOT (b IN (3, 4))` plans as
@@ -5973,6 +6105,19 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		// even when the operator resolution added it implicitly.
 		if isTimeOfDaySource(x.SourceType) && x.TargetType == "interval" {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::interval"
+		}
+		if lit, ok := x.Operand.(*optimizer.StringConst); ok && isRegIdentifierTypeName(x.TargetType) {
+			text := lit.Value
+			if reg != nil && reg.regText != nil {
+				text = reg.regText(x.TargetType, text)
+			}
+			return quoteLiteral(text) + "::" + x.TargetType
+		}
+		if row, ok := x.Operand.(*optimizer.RowExpr); ok && row.Constructor && (reg == nil || reg.rowNames[row] == "") {
+			if row.ImplicitCast {
+				return formatExprQual(row, reg, qualify)
+			}
+			return formatExprQual(row, reg, qualify) + "::" + literalTypeName(x.TargetType)
 		}
 		if x.Explicit {
 			if txt, ok := explicitCastText(x, reg, qualify); ok {
@@ -6004,6 +6149,12 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && x.Explicit && (mayBeRecord(nil, x) || x.Typmod == 0 && sc.IsUntyped()) {
 			return quoteLiteral(sc.Value) + "::" + literalTypeName(x.TargetType)
 		}
+		if x.IsOperandCast() && !x.Compared {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::double precision"
+		}
+		if !x.Explicit && x.SourceType == "cidr" && x.TargetType == "inet" {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::inet"
+		}
 		if belowRelabel(x) != optimizer.Expr(x) {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::bpchar"
 		}
@@ -6011,6 +6162,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 	case *optimizer.CaseTestExpr:
 		return "CASE_TEST_EXPR"
 	case *optimizer.FuncCall:
+		if x.Math != nil && x.Math.Coercion {
+			return formatExprQual(x.CastForm(), reg, qualify)
+		}
 		if x.Cast != nil {
 			// get_func_expr with showimplicit; see explainScanProjectionOutput.
 			typ, ok := castTypeName(x.Cast.TargetType, 0)
@@ -6018,6 +6172,16 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				typ = x.Cast.TargetType
 			}
 			return "(" + formatExprQual(x.Args[0], reg, qualify) + ")::" + typ
+		}
+		if x.Math != nil && x.Math.Name == "overlaps" && len(x.Args) == 4 {
+			parts := make([]any, 4)
+			for i, a := range x.Args {
+				if c, ok := a.(*optimizer.CastExpr); ok && !c.Explicit {
+					a = c.Operand
+				}
+				parts[i] = formatExprQual(a, reg, qualify)
+			}
+			return fmt.Sprintf("((%s, %s) OVERLAPS (%s, %s))", parts...)
 		}
 		// An operator implemented as a call (money arithmetic → cash_*) is an
 		// OpExpr upstream and prints infix. M0149-0001k1.
@@ -6027,6 +6191,13 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if x.Operator != "" && len(x.Args) == 1 {
 			// A prefix operator (~ on a bit string, M0149-0001h1a1).
 			return "(" + x.Operator + " " + formatExprQual(x.Args[0], reg, qualify) + ")"
+		}
+		if x.Name == "row" && x.RoutineOID == 0 && !x.Star {
+			parts := make([]string, len(x.Args))
+			for i, a := range x.Args {
+				parts[i] = rowFieldText(a, reg, qualify)
+			}
+			return "ROW(" + strings.Join(parts, ", ") + ")"
 		}
 		if x.Name == "array_construct" {
 			// An ARRAY[...] constructor is an ArrayExpr to PG, folded to an
@@ -6073,6 +6244,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			switch x.Name {
 			case "nextval", "currval", "setval":
 				if seq, ok := reg.constant(x.Args[0], catalog.Type{Name: "regclass"}); ok {
+					if x.Identity {
+						seq = strings.TrimSuffix(seq, "::regclass")
+					}
 					for _, a := range x.Args[1:] {
 						seq += ", " + formatExprQual(a, reg, qualify)
 					}
@@ -6140,22 +6314,22 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if x.Star && len(x.Args) == 0 && !x.Distinct {
 			return x.Name + "(*)"
 		}
-		args := make([]string, len(x.Args))
+		name := strings.ToLower(x.Name)
+		if x.RoutineOID != 0 {
+			name = "" // its arguments have the casts
+		}
+		args := reg.argTexts(name, x.Args, nil, func(a optimizer.Expr) string { return formatExprQual(a, reg, qualify) })
 		for i, a := range x.Args {
-			args[i] = formatExprQual(a, reg, qualify)
 			// M0148-0001f3: a string literal is an unknown-type Const that
 			// parse analysis coerces to the parameter's type, and
 			// get_const_expr labels a text Const: `string_agg((x)::text,
 			// ','::text)`, `regexp_split_to_array(t, ','::text)`.
 			if sc, isStr := a.(*optimizer.StringConst); isStr && literalArgIsText(x, i) {
-				args[i] = "'" + strings.ReplaceAll(sc.Value, "'", "''") + "'::text"
+				args[i] = quoteLiteral(sc.Value) + "::text"
 			}
-			// M0146-0005cn: a text-only function's string argument is
-			// coerced to text, and get_func_expr shows argument coercions
-			// (`substr((ca_zip)::text, 1, 5)`, `upper((ca_country)::text)`).
-			if i == 0 && textOnlyFuncs[strings.ToLower(x.Name)] && isCharOrVarchar(a) {
-				args[i] = "(" + args[i] + ")::text"
-			}
+		}
+		if n := len(args); x.Variadic && n > 0 && isArrayExpr(x.Args[n-1]) {
+			args[n-1] = "VARIADIC " + args[n-1]
 		}
 		if x.Distinct {
 			return x.Name + "(DISTINCT " + strings.Join(args, ", ") + ")"
@@ -6167,7 +6341,11 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if kw, ok := explainKeywordFuncs[strings.ToLower(x.Name)]; ok {
 			return kw + "(" + strings.Join(args, ", ") + ")"
 		}
-		return x.Name + "(" + strings.Join(args, ", ") + ")"
+		fn := x.Name
+		if !strings.Contains(fn, ".") && fn != "GROUPING" {
+			fn = pgQuoteIdent(fn) // "left"(...)
+		}
+		return fn + "(" + strings.Join(args, ", ") + ")"
 	case *optimizer.ParamRef:
 		return fmt.Sprintf("$%d", x.Number)
 	case *optimizer.ExecParamRef:
@@ -6185,11 +6363,21 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return "'" + strings.ReplaceAll(typedLiteralValueText(x.Type, x.Value), "'", "''") + "'::" + typedLiteralTypeName(x.Type)
 	case *optimizer.IntervalLit:
-		// `interval 'N' <unit>` (Qualified) folds the unit into the
-		// literal text so the rendering stays a single typed constant.
+		// A Const upstream: the value as interval_out prints it.
+		y := *x
+		if d, err := evalIntervalLit(&y); err == nil {
+			mod := ""
+			if x.Typmod != 0 {
+				mod = datetime.IntervalTypmodSQL(x.Typmod)
+			}
+			return "'" + datetime.FormatInterval(d.IntervalMonthsValue(), d.IntervalDaysValue(), d.IntervalMicrosValue()) + "'::interval" + mod
+		}
 		lit := x.Value
 		if x.Unit != "" {
 			lit += " " + x.Unit
+		}
+		if d, err := evalIntervalLit(x); err == nil {
+			lit = d.Format()
 		}
 		return "'" + strings.ReplaceAll(lit, "'", "''") + "'::interval"
 	case *optimizer.ExistsExpr:
@@ -6256,12 +6444,15 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return "(" + formatExprQual(x.Operand, reg, qualify) + " IS " + not + what + ")"
 	case *optimizer.IsDistinctFromExpr:
-		op := " IS DISTINCT FROM "
+		text := "(" + formatExprQual(x.Left, reg, qualify) + " IS DISTINCT FROM " + formatExprQual(x.Right, reg, qualify) + ")"
 		if x.Negated {
-			op = " IS NOT DISTINCT FROM "
+			return "(NOT " + text + ")"
 		}
-		return "(" + formatExprQual(x.Left, reg, qualify) + op + formatExprQual(x.Right, reg, qualify) + ")"
+		return text
 	case *optimizer.CaseExpr:
+		if x.PlaceHolder {
+			return wrapParen(formatExprQual(x.Whens[0].Then, reg, qualify))
+		}
 		// T_CaseExpr. Simple form keeps the operand after CASE.
 		var b strings.Builder
 		b.WriteString("CASE")
@@ -6323,7 +6514,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		elems := make([]string, len(x.Elems))
 		for i, el := range x.Elems {
-			elems[i] = formatExprQual(el, reg, qualify)
+			elems[i] = rowFieldText(el, reg, qualify)
 		}
 		return "ROW(" + strings.Join(elems, ", ") + ")"
 	case *optimizer.TableOidExpr:
@@ -6730,7 +6921,7 @@ func coercibleLiteral(e optimizer.Expr) (optimizer.Expr, bool) {
 		// operator's own coercion of it too (`n > cast(7 as bigint)` prints
 		// `'7'::numeric`), so it is coerced like the bare literal
 		// (M0146-0005cw).
-		if x.Explicit && x.Typmod == 0 {
+		if x.Explicit && x.Typmod == 0 || x.TargetType == "float8" {
 			if inner, ok := coercibleLiteral(x.Operand); ok {
 				return inner, true
 			}
@@ -7023,7 +7214,7 @@ func coerceLiteralText(lit optimizer.Expr, t catalog.Type) (otherCast, text stri
 		// float4 has operators with float8, the preferred type of numbers.
 		switch c := lit.(type) {
 		case *optimizer.IntegerConst:
-			return "", "'" + strconv.FormatInt(c.Value, 10) + "'::double precision", true
+			return "", "'" + PGFloatOut(float64(c.Value), 64) + "'::double precision", true
 		case *optimizer.NumericConst:
 			if f, err := strconv.ParseFloat(c.Value, 64); err == nil {
 				return "", "'" + PGFloatOut(f, 64) + "'::double precision", true
@@ -7243,11 +7434,6 @@ func stringTypeName(e optimizer.Expr) string {
 	return ""
 }
 
-func isCharOrVarchar(e optimizer.Expr) bool {
-	k := stringTypeName(e)
-	return k == "varchar" || k == "bpchar"
-}
-
 // formatConvertedOperands renders an operator the way make_op resolves it: an
 // operand of another type than the operator's input type is converted, and
 // get_oper_expr shows that (`((ss_quantity)::numeric * ss_sales_price)`,
@@ -7324,9 +7510,11 @@ func relabeledText(e optimizer.Expr, s string) string {
 // its NULL `NULL::numeric` (TPC-DS Q43, M0146-0042).
 func nullConstTypeLabel(t catalog.Type) string {
 	if t.IsArray {
-		return ""
+		return literalTypeName(strings.TrimSuffix(t.Name, "[]") + "[]")
 	}
 	switch t.Name {
+	case "", optimizer.UnknownTypeName:
+		return ""
 	case "numeric", "decimal":
 		return "numeric"
 	case "int", "int4", "integer":
@@ -7357,7 +7545,7 @@ func nullConstTypeLabel(t catalog.Type) string {
 	case "timestamptz", "timestamp with time zone":
 		return "timestamp with time zone"
 	}
-	return ""
+	return literalTypeName(t.Name)
 }
 
 // explicitCastText is get_coercion_expr for a cast written in the query
@@ -7367,6 +7555,26 @@ func nullConstTypeLabel(t catalog.Type) string {
 // the operand's own type with no modifier is no node in PG (coerce_type
 // returns the input), so it prints nothing. ok is false for a target this
 // does not name, and the caller prints the operand as before.
+// rowFieldText is the text of an element of ROW(...), whose constants show their types.
+func rowFieldText(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
+	text := formatExprQual(e, reg, qualify)
+	typ := ""
+	switch x := e.(type) {
+	case *optimizer.TypedStringLit:
+		typ = x.Type
+	case *optimizer.StringConst:
+		typ = x.Type.Name
+	case *optimizer.CastExpr:
+		if _, ok := x.Operand.(*optimizer.StringConst); ok {
+			typ = x.TargetType
+		}
+	}
+	if typ == "text" && strings.HasSuffix(text, "'") {
+		text += "::text"
+	}
+	return text
+}
+
 func explicitCastText(x *optimizer.CastExpr, reg *subPlanReg, qualify bool) (string, bool) {
 	typ, ok := castTypeName(x.TargetType, x.Typmod)
 	if !ok {
@@ -7376,6 +7584,13 @@ func explicitCastText(x *optimizer.CastExpr, reg *subPlanReg, qualify bool) (str
 		if src, ok := optimizer.ExprResultType(x.Operand); ok && !src.IsArray && len(src.Args) == 0 {
 			if same, ok2 := castTypeName(src.Name, 0); ok2 && same == typ {
 				return formatExprQual(x.Operand, reg, qualify), true
+			}
+		}
+	}
+	if in, ok := x.Operand.(*optimizer.CastExpr); ok && x.IsArrayLength() {
+		if _, isLit := coercibleLiteral(in.Operand); isLit {
+			if v, err := evalExpr(x, nil, &Context{}); err == nil { // the planner has folded it
+				return quoteLiteral(v.StringValue()) + "::" + typ, true
 			}
 		}
 	}
@@ -7482,6 +7697,10 @@ func fractionalCastTypeName(name string, typmod int64) (string, bool) {
 // TPC-DS and the regress plans use. numeric's typmod is goopg's
 // encodeTypmod packing: precision<<16|scale, or a bare precision.
 func castTypeName(name string, typmod int64) (string, bool) {
+	if elem, isArray := strings.CutSuffix(name, "[]"); isArray && typmod != 0 {
+		t, ok := castTypeName(elem, typmod)
+		return t + "[]", ok
+	}
 	switch name {
 	case "numeric", "decimal":
 		switch {
@@ -7660,6 +7879,31 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 			}
 		}
 		typ = "numeric"
+	case "float4", "float8", "real", "double precision":
+		bits := 64
+		if typ = "double precision"; name == "float4" || name == "real" {
+			typ, bits = "real", 32
+		}
+		for i, e := range list {
+			value := ""
+			if lit, isLit := coercibleLiteral(e); isLit {
+				switch c := lit.(type) {
+				case *optimizer.IntegerConst:
+					value = strconv.FormatInt(c.Value, 10)
+				case *optimizer.NumericConst:
+					value = c.Value
+				}
+			}
+			if t, typed := e.(*optimizer.TypedStringLit); typed && (t.Type == "float8" || t.Type == "float4") {
+				value = t.Value
+			}
+			f, err := strconv.ParseFloat(value, bits)
+			if err != nil {
+				lit, ok = sameTypeArrayConst(lt, list)
+				return "", lit, ok
+			}
+			elems[i] = PGFloatOut(f, bits)
+		}
 	case "text":
 		if !strs() {
 			return "", "", false
@@ -8113,13 +8357,14 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		return
 	}
 	if p, ok := n.(*optimizer.Project); ok {
+		reg.noteResult(p)
 		// R32 (K42) twin of the walkPlanFiltered Project visit: target
 		// sublinks must assign here or the ANALYZE text path silently
 		// diverges from plain EXPLAIN. Both walkers must agree.
 		for _, t := range p.Targets {
 			formatExprQual(t, reg, reg.names().qualify())
 		}
-		walkPlanAnalyzeFiltered(p.Child, indent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, attachedFilter, attachedFilterNode, filterRowsRemoved, reg)
+		walkPlanAnalyzeFiltered(p.Child, indent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, reg.filterBelow(attachedFilter, p), attachedFilterNode, filterRowsRemoved, reg)
 		return
 	}
 	if f, ok := n.(*optimizer.Filter); ok {
@@ -8141,7 +8386,10 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		next := f.Predicate
 		nextNode := optimizer.Node(f)
 		if attachedFilter != nil {
-			next = attachedFilter
+			next = &optimizer.BinaryOp{Op: parser.OpAnd, Left: f.Predicate, Right: attachedFilter}
+			if reg != nil && reg.movedFilter == attachedFilter {
+				reg.movedFilter = next // the rows of f have the same columns
+			}
 			nextNode = attachedFilterNode
 		}
 		// A Filter node wraps a scan/join to apply qual(s). Its own
@@ -8187,7 +8435,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		// filtered one. The two modes therefore disagreed on rows= for the
 		// same scan, and every EXPLAIN ANALYZE artefact overstated the
 		// planner's estimate on exactly the nodes where it matters most.
-		rowSrc := n
+		rowSrc := reg.costSource(n)
 		if attachedFilterNode != nil {
 			rowSrc = attachedFilterNode
 		}
@@ -8196,6 +8444,9 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 			est = 1
 		}
 		est, startup, total, width := explainNodeCostFields(rowSrc, est)
+		if v, ok := n.(*optimizer.Values); ok && attachedFilterNode != nil && reg.results[v] != nil {
+			width = optimizer.TupleWidth(reg.results[v].Output())
+		}
 		label += fmt.Sprintf("  (cost=%.2f..%.2f rows=%d width=%d)", startup, total, est, width)
 	}
 	// A collapsed Filter is rendered as part of THIS line, so the line's
@@ -8291,8 +8542,8 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 			*rows = append(*rows, Row{NewStringDatum(detailIndent + "Output: " + strings.Join(cols, ", "))})
 		}
 	}
-	if unique, _ := explainInnerUnique(n); unique && opts.Verbose {
-		*rows = append(*rows, Row{NewStringDatum(detailIndent + "Inner Unique: true")})
+	if unique, join := explainInnerUnique(n); unique && opts.Verbose || join && explainStructuredFormat(opts.Format) {
+		*rows = append(*rows, Row{NewStringDatum(fmt.Sprintf("%sInner Unique: %t", detailIndent, unique))})
 	}
 	reg.withFilterSrc(attachedFilterNode, func() {
 		emitNodeDetailLines(n, detailIndent, opts.Verbose, rows, attachedFilter, reg)
@@ -8359,6 +8610,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		}
 
 		foreignExplainLines(n, detailIndent, opts.Verbose, rows, reg.names())
+		conflictExplainLines(n, detailIndent, stats, rows, reg)
 
 		// M0122-0021: a Bitmap Heap Scan's `Heap Blocks:` line, after its
 		// Recheck Cond / Filter / Rows Removed lines (explain.c
@@ -8657,343 +8909,6 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 	}
 }
 
-// planToJSONWithStats is the ANALYZE variant of planToJSON: each
-// node object grows Actual Rows / Actual Loops / Actual Startup
-// Time / Actual Total Time fields keyed by the instrumented
-// node's identity. Mirrors upstream's JSON ANALYZE shape.
-//
-// trackIOTiming is the caller's track_io_timing GUC snapshot (see the
-// "Shared I/O Read/Write Time" gating below) and is threaded unchanged
-// through the recursive Plans re-render.
-func planToJSONWithStats(n optimizer.Node, opts parser.ExplainOptions, stats nodeStatsTable, trackIOTiming bool, rtableSize int, env ...explainEnv) map[string]any {
-	// P0-04e: one name table for the whole plan, as in planToJSON.
-	nm := newExplainNamesSized(n, rtableSize, opts.Verbose)
-	reg := &subPlanReg{rel: nm}
-	if len(env) > 0 {
-		reg.explainEnv = env[0]
-	}
-	return planToJSONWithStatsNamed(n, opts, stats, trackIOTiming, reg)
-}
-
-// planToJSONWithStatsNamed is planToJSONWithStats with the shared render
-// state threaded through, so collapsed Filter predicates qualify exactly
-// like the text walker's.
-func planToJSONWithStatsNamed(n optimizer.Node, opts parser.ExplainOptions, stats nodeStatsTable, trackIOTiming bool, reg *subPlanReg) map[string]any {
-	if d, ok := n.(*optimizer.CTEDMLPrefix); ok {
-		return withDMLCTEs(d, func(n optimizer.Node) map[string]any {
-			return planToJSONWithStatsNamed(n, opts, stats, trackIOTiming, reg)
-		})
-	}
-	obj := planToJSONNamed(n, opts, reg)
-	// P0-04e: stats follow VISIBLE nodes. The text walker never prints
-	// wrapper lines, so wrapper stats were invisible there too; stating
-	// the surviving child's numbers is what makes the two walkers agree.
-	surviving, _, _ := jsonCollapse(n)
-	if s, ok := stats[surviving]; ok && s != nil {
-		// Per-loop average, matching the text renderer — see the comment
-		// on rowsPerLoop and M0142-0004a.
-		obj["Actual Rows"] = round2(rowsPerLoop(s.rowsOut, s.loops))
-		obj["Actual Loops"] = s.loops
-		if s.timing {
-			obj["Actual Startup Time"] = msPerLoop(s.startupNs, s.loops)
-			obj["Actual Total Time"] = msPerLoop(s.totalNs, s.loops)
-		}
-		// "Heap Fetches" is an IndexOnlyScan-only field upstream emits under
-			// ANALYZE (design 0118-0102). horizons.spec reads it via
-			// ...->'Plan'->'Heap Fetches'.
-			if _, isIOS := surviving.(*optimizer.IndexOnlyScan); isIOS {
-				obj["Heap Fetches"] = s.heapFetches
-			}
-			// M0128-P5.2: "Rows Removed by Filter" and "Rows Removed by Join
-			// Filter" per-loop averages, mirroring PG's non-text
-			// show_instrumentation_count (emitted unconditionally in structured
-			// formats regardless of zero, matching PG's EXPLAIN_FORMAT_TEXT gate).
-			if s.loops > 0 {
-				obj["Rows Removed by Filter"] = float64(s.filterRejected) / float64(s.loops)
-				obj["Rows Removed by Join Filter"] = float64(s.joinFilterRejected) / float64(s.loops)
-			}
-			// EXPLAIN (ANALYZE, BUFFERS, FORMAT {JSON,XML,YAML}): unlike TEXT's
-		// "Buffers:" line (formatBuffersLine, only printed when non-zero),
-		// upstream's non-text show_buffer_usage() prints these properties
-		// unconditionally once BUFFERS is requested, even when zero
-		// (explain.c's peek_buffer_usage: "when format is anything other
-		// than text, we print even if the counters are all zeroes"). The
-		// shared hit/read/dirtied/written counters goopg actually tracks
-		// are emitted from live nodeStats; Local/Temp Blocks are emitted
-		// as constant zeros (mirrors planningBufferUsageJSON's own
-		// Local/Temp comment — goopg has no local-buffer-manager or
-		// temp-buffer concept, so there is no counter to read). Shared/
-		// Local/Temp I/O timing remain deferred (ledger, M0122-0003).
-		if opts.Buffers {
-			obj["Shared Hit Blocks"] = s.bufHit
-			obj["Shared Read Blocks"] = s.bufRead
-			obj["Shared Dirtied Blocks"] = s.bufDirtied
-			obj["Shared Written Blocks"] = s.bufWritten
-			obj["Local Hit Blocks"] = int64(0)
-			obj["Local Read Blocks"] = int64(0)
-			obj["Local Dirtied Blocks"] = int64(0)
-			obj["Local Written Blocks"] = int64(0)
-			obj["Temp Read Blocks"] = int64(0)
-			obj["Temp Written Blocks"] = int64(0)
-			// "Shared/Local/Temp I/O Read/Write Time" (upstream's
-			// show_buffer_usage non-text branch, ExplainPropertyFloat calls
-			// gated on the live track_io_timing GUC — emitted even when the
-			// accumulated value is zero, matching explain.c's
-			// peek_buffer_usage comment: "when format is anything other
-			// than text, we print even if the counters are all zeroes").
-			// Shared is real (nsToMs of the live counters); Local/Temp are
-			// constant zeros for the same reason the Blocks fields above
-			// are — no local-buffer-manager/temp-buffer concept to time.
-			// TEXT's formatIOTimingsLine keeps its own nonzero gate (a line
-			// with nothing to report is simply omitted; there's no upstream
-			// text-format precedent for an explicit "I/O Timings: " line at
-			// all-zero).
-			if trackIOTiming {
-				obj["Shared I/O Read Time"] = nsToMs(s.bufReadTimeNs)
-				obj["Shared I/O Write Time"] = nsToMs(s.bufWriteTimeNs)
-				obj["Local I/O Read Time"] = float64(0)
-				obj["Local I/O Write Time"] = float64(0)
-				obj["Temp I/O Read Time"] = float64(0)
-				obj["Temp I/O Write Time"] = float64(0)
-			}
-		}
-		// EXPLAIN (ANALYZE, MEMORY): per-node memory counters
-		// in kB, matching PG's show_memory_counters JSON output.
-		// Outside the opts.Buffers block — memory is independent
-		// of buffer tracking. M0122-0003.
-		if opts.Memory {
-			obj["Memory Used"] = s.memPeak / 1024
-			obj["Memory Allocated"] = s.memAllocated / 1024
-		}
-	}
-	// Re-render Plans recursively with stats, replacing the
-	// stats-free children that planToJSONNamed installed. Children come
-	// from the SURVIVING node (wrappers collapsed above must not reappear
-	// as entries) through the same shared table.
-	children := explainedChildren(surviving)
-	if len(children) > 0 {
-		plans := make([]map[string]any, 0, len(children))
-		for _, c := range children {
-			child := planToJSONWithStatsNamed(c, opts, stats, trackIOTiming, reg)
-			if lbl, ok := hashBuildChild(surviving, c); ok {
-				child = hashNodeJSON(lbl, c, child, opts, reg)
-			}
-			plans = append(plans, child)
-		}
-		obj["Plans"] = plans
-	}
-	return obj
-}
-
-// jsonCollapse skips Project/Filter wrapper nodes exactly like
-// walkPlanFiltered does, so FORMAT JSON emits the same TREE as the text
-// walker (and as PG, which has neither node): a Project vanishes, and the
-// OUTERMOST Filter's predicate is carried to be rendered as the surviving
-// node's "Filter" property. filterNode is the wrapper the predicate came
-// from — the text walker's rowSrc rule reports that node's estimate, and
-// the JSON costs below do the same. A nil node (or one that is only
-// wrappers above nil) collapses to nils; callers must handle that as the
-// text walker does by rendering nothing.
-func jsonCollapse(n optimizer.Node) (surviving optimizer.Node, filter optimizer.Expr, filterNode optimizer.Node) {
-	for {
-		if p, ok := n.(*optimizer.Project); ok {
-			n = p.Child
-			continue
-		}
-		if f, ok := n.(*optimizer.Filter); ok {
-			// As in the text walkers, a constant true is no qual.
-			if b, ok := f.Predicate.(*optimizer.BooleanConst); filter == nil && !(ok && b.Value) {
-				filter, filterNode = f.Predicate, f
-			}
-			n = f.Child
-			continue
-		}
-		return n, filter, filterNode
-	}
-}
-
-// planToJSON renders n as the upstream-style JSON object an
-// `EXPLAIN (FORMAT JSON)` row carries. Recursive — children land
-// in a `Plans` array. The Output column-name array is emitted
-// only when opts.Verbose is set (matches upstream's behaviour
-// where columns are part of VERBOSE output, not the default
-// JSON shape).
-func planToJSON(n optimizer.Node, opts parser.ExplainOptions, rtableSize int, env ...explainEnv) map[string]any {
-	// P0-04e: one name table for the whole plan, shared down the
-	// recursion — a per-node table would count only that subtree's
-	// relations and qualify differently from the text walker.
-	nm := newExplainNamesSized(n, rtableSize, opts.Verbose)
-	reg := &subPlanReg{rel: nm}
-	if len(env) > 0 {
-		reg.explainEnv = env[0]
-	}
-	return planToJSONNamed(n, opts, reg)
-}
-
-// withDMLCTEs renders the main plan of d, with the data-modifying CTEs as its
-// first subplans.
-func withDMLCTEs(d *optimizer.CTEDMLPrefix, render func(optimizer.Node) map[string]any) map[string]any {
-	obj := render(d.Body)
-	var plans []map[string]any
-	for i, body := range d.DMls {
-		p := render(body)
-		p["Parent Relationship"], p["Subplan Name"] = "InitPlan", "CTE "+d.Names[i]
-		plans = append(plans, p)
-	}
-	own, _ := obj["Plans"].([]map[string]any)
-	obj["Plans"] = append(plans, own...)
-	return obj
-}
-
-// planToJSONNamed is planToJSON with the shared render state threaded
-// through. Wrapper collapse happens here (not in the caller) so every
-// level — including planToJSONWithStats' re-rendered children below —
-// sees the same tree the text walker does.
-func planToJSONNamed(n optimizer.Node, opts parser.ExplainOptions, reg *subPlanReg) map[string]any {
-	if d, ok := n.(*optimizer.CTEDMLPrefix); ok {
-		return withDMLCTEs(d, func(n optimizer.Node) map[string]any { return planToJSONNamed(n, opts, reg) })
-	}
-	if reg.root == nil {
-		reg.root = n
-	}
-	orig := n
-	n, filter, filterNode := jsonCollapse(n)
-	if n == nil {
-		// Degenerate wrapper-over-nil: no surviving node to render.
-		// Fall back to the old behaviour (the single type-name
-		// fallthrough arm) rather than inventing a node type PG
-		// has no word for.
-		n = orig
-		filter, filterNode = nil, nil
-	}
-	obj := map[string]any{
-		"Node Type": describePlan(n, nil),
-	}
-	// M0125-0037(i): upstream's non-text formats do NOT fold the set-op
-	// command into the node name the way the text format does. Verified
-	// against PG 18.3 `EXPLAIN (FORMAT JSON)` on an INTERSECT ALL:
-	// "Node Type": "SetOp", "Strategy": "Hashed", "Command": "Intersect All"
-	// (explain.c uses `sname` for the property and `pname` for the text
-	// line). A UNION ALL has no SetOp node upstream at all, so it keeps
-	// the plain "Append" describePlan gives it.
-	if p, ok := n.(*optimizer.SetOp); ok && !setOpRendersAsAppend(p) {
-		obj["Node Type"] = "SetOp"
-		obj["Strategy"] = "Hashed"
-		obj["Command"] = setOpCommandName(p)
-	}
-	if p, ok := n.(*optimizer.SetOp); ok && setOpRendersAsAppend(p) {
-		obj["Subplans Removed"] = p.SubplansRemoved
-	}
-	est := optimizer.EstimateRows(n)
-	// P0-04e: when a Filter wrapper collapsed above, the text walker
-	// reports the WRAPPER's post-qual estimate on this line (its rowSrc
-	// rule) — the child's pre-qual count would overstate by exactly the
-	// filter's selectivity. Mirror it so the two walkers agree.
-	costNode := n
-	if filterNode != nil {
-		costNode = filterNode
-		est = optimizer.EstimateRows(costNode)
-	}
-	// `Plan Rows` is set from the carrier below, together with the three cost
-	// fields, so FORMAT JSON and the text walkers cannot state different rows
-	// for the same node (C-20a's successor).
-	estFromCarrier, startup, total, width := explainCostFields(costNode, est)
-	if estFromCarrier > 0 {
-		est = estFromCarrier
-	}
-	if est > 0 {
-		obj["Plan Rows"] = est
-	}
-	// take2 P0-02: PG's non-text formats carry Startup Cost, Total Cost and
-	// Plan Width alongside Plan Rows (explain.c). goopg emitted only Plan
-	// Rows, so FORMAT JSON stated no cost at all — and once the text walkers
-	// print real costs, a silent JSON would DISAGREE with text rather than
-	// merely lag it.
-	obj["Startup Cost"] = startup
-	obj["Total Cost"] = total
-	obj["Plan Width"] = width
-	// explain.c: non-text formats always carry the Disabled property.
-	obj["Disabled"] = explainNodeDisabled(n)
-	// P0-04e: the collapsed Filter's predicate rides as PG's "Filter"
-	// property on the surviving node. Same outermost-only rule and same
-	// qualify decision as the text walker's `Filter:` detail line, so the
-	// two walkers state the same qual.
-	if filter != nil {
-		fqual := reg.names().qualify()
-		if explainIsScanNode(n) {
-			fqual = reg.names().qualifyScan()
-		}
-		obj["Filter"] = qualText(filter, reg, fqual)
-	}
-	if unique, isJoin := explainInnerUnique(n); isJoin {
-		obj["Inner Unique"] = unique
-	}
-	foreignExplainObject(n, opts.Verbose, obj, reg.names())
-	if opts.Verbose {
-		if cols := explainOutputNames(n, reg); len(cols) > 0 {
-			obj["Output"] = cols
-		}
-	}
-	children := explainedChildren(n)
-	if len(children) > 0 {
-		plans := make([]map[string]any, 0, len(children))
-		for _, c := range children {
-			// Same shared name table (P0-04e header comment): a fresh
-			// per-child table would qualify differently from text.
-			child := planToJSONNamed(c, opts, reg)
-			if lbl, ok := hashBuildChild(n, c); ok {
-				child = hashNodeJSON(lbl, c, child, opts, reg)
-			}
-			plans = append(plans, child)
-		}
-		obj["Plans"] = plans
-	}
-	return obj
-}
-
-// explainInnerUnique is the inner_unique of a join node: explain.c prints it in
-// text only with VERBOSE and if it is true.
-func explainInnerUnique(n optimizer.Node) (unique, isJoin bool) {
-	switch j := n.(type) {
-	case *optimizer.Join:
-		return j.InnerUnique, true
-	case *optimizer.NestedLoopIndexJoin:
-		return j.InnerUnique, true
-	}
-	return false, false
-}
-
-// hashNodeJSON wraps a hash join's rendered build input in the Hash node PG
-// plans over it (the JSON twin of emitHashNodeLine). Under ANALYZE it copies
-// the input's actual rows and loops and states the input's total time as
-// both ends.
-func hashNodeJSON(label string, c optimizer.Node, child map[string]any, opts parser.ExplainOptions, reg *subPlanReg) map[string]any {
-	est, cost, width := hashNodeCost(c)
-	h := map[string]any{
-		"Node Type":    label,
-		"Startup Cost": cost,
-		"Total Cost":   cost,
-		"Plan Rows":    est,
-		"Plan Width":   width,
-		"Plans":        []map[string]any{child},
-	}
-	if opts.Verbose {
-		if cols, ok := reg.hashOutput(c, reg.names().qualifyTlist()); ok && len(cols) > 0 {
-			h["Output"] = cols
-		}
-	}
-	if t, ok := child["Actual Total Time"]; ok {
-		h["Actual Startup Time"] = t
-		h["Actual Total Time"] = t
-	}
-	for _, k := range []string{"Actual Rows", "Actual Loops"} {
-		if v, ok := child[k]; ok {
-			h[k] = v
-		}
-	}
-	return h
-}
-
 // describePlan renders the v0 single-line label for a plan node.
 // Format mirrors upstream's `<NodeType> [details]` pattern; the
 // details portion captures algorithm hints (hash vs. nested-loop
@@ -9063,6 +8978,9 @@ func explainCostFields(n optimizer.Node, rows int64) (est int64, startup, total 
 		}
 	}
 	d := optimizer.DeriveLegacyDisplayCost(n, rows)
+	if optimizer.ModifiesWithoutRows(n) {
+		return 0, d.StartupCost + ch, d.TotalCost + ch, 0
+	}
 	return planCostRows(d.PlanRows, rows), d.StartupCost + ch, d.TotalCost + ch, d.PlanWidth
 }
 
@@ -9354,6 +9272,9 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// with several rows; a single row is a plain targetlist), and a
 		// multi-row VALUES as `Values Scan on "*VALUES*"`, the RTE's name
 		// as set_rtable_names numbers it (`"*VALUES*_1"` for the next).
+		if p.IsCatalogScan() {
+			return catalogScanLabel(p, verbose, nm)
+		}
 		if len(p.Rows) <= 1 {
 			return "Result"
 		}
@@ -9388,9 +9309,9 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// complete-inner partial hash join (leader-prebuilt table, R7's
 		// earlier reason for the prefix) is PG's plain `Hash Join`.
 		if p.ParallelHash && p.Algo == optimizer.JoinAlgoHash {
-			return "Parallel " + joinLabel(algo, p.Type)
+			return "Parallel " + outerJoinLabel(algo, p.Type, p.NoMatch)
 		}
-		return joinLabel(algo, p.Type)
+		return outerJoinLabel(algo, p.Type, p.NoMatch)
 	case *optimizer.Gather:
 		return "Gather"
 	case *optimizer.GatherMerge:
@@ -9446,7 +9367,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 			// with zero columns — "GroupAggregate", or the Group node when
 			// it computes no aggregate (create_group_path).
 			if p.GroupedNoKeys && p.GroupingSets == nil {
-				if len(p.Aggs) == 0 {
+				if len(p.Aggs) == 0 && !p.DroppedAggs {
 					return "Group"
 				}
 				return prefix + "GroupAggregate"
@@ -9480,7 +9401,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 			// M0146-0023: a sorted grouping with no aggregate is PG's Group
 			// node (create_group_path: GROUP BY without aggregates),
 			// labelled bare "Group" in every split mode (explain.c T_Group).
-			if len(p.Aggs) == 0 {
+			if len(p.Aggs) == 0 && !p.DroppedAggs {
 				return "Group"
 			}
 			return prefix + "GroupAggregate"
@@ -9694,7 +9615,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// (0134-0001 P2) applies the same PG label rule as the
 		// parameterised Join above. The inner IndexScan node renders
 		// its own label (`Index Scan using <idx> on <table>`) below.
-		return joinLabel("Nested Loop", p.Type)
+		return outerJoinLabel("Nested Loop", p.Type, p.NoMatch)
 	case *optimizer.Memoize:
 		return "Memoize"
 	case *optimizer.Materialize:
@@ -10037,6 +9958,17 @@ func joinLabel(algo string, t optimizer.JoinType) string {
 	return "?"
 }
 
+// outerJoinLabel is joinLabel for a join that may be a NoMatch one.
+func outerJoinLabel(algo string, t optimizer.JoinType, noMatch bool) string {
+	switch {
+	case noMatch && t == optimizer.JoinTypeRight:
+		t = optimizer.JoinTypeRightAnti
+	case noMatch:
+		t = optimizer.JoinTypeAnti
+	}
+	return joinLabel(algo, t)
+}
+
 // planChildren returns the child plan nodes EXPLAIN should
 // recurse into. Limited to the subset of node types whose
 // children are public Node fields. Update/Delete additionally
@@ -10221,6 +10153,18 @@ func seqScanLabel(p *optimizer.SeqScan) string {
 		return "Tid Scan"
 	}
 	return "Seq Scan"
+}
+
+// catalogScanLabel is the label of a scan of a catalog that goopg makes.
+func catalogScanLabel(p *optimizer.Values, verbose bool, nm *explainNames) string {
+	rel := explainRelName(p.VirtualSource, verbose)
+	if name := nm.disambiguatedName(p); name != "" {
+		return "Seq Scan on " + scanTargetRef(rel, name)
+	}
+	if p.Alias != "" && p.Alias != p.VirtualSource.Name {
+		return "Seq Scan on " + rel + " " + explainIdent(p.Alias)
+	}
+	return "Seq Scan on " + rel
 }
 
 // formatTableSample renders the `Sampling:` line's payload —
@@ -10903,7 +10847,7 @@ func rangeCondWithExtraBounds(tbl *catalog.Table, idx *catalog.Index, keys []opt
 	if len(extras) == 0 || len(keys) > 0 || key != nil || len(idx.Columns) == 0 {
 		return formatIndexCondPartsPrefixed(tbl, idx, keys, key, lowKey, highKey, lowOp, highOp, reg, prefix, order...), boundCount(lowKey, highKey)
 	}
-	col := prefix + indexColumnShown(reg, idx, 0)
+	col := indexColumnShown(reg, idx, 0, prefix)
 	var base []optimizer.IndexCondItem
 	for _, it := range order {
 		if it != optimizer.IndexCondExtraBound {
@@ -10953,7 +10897,7 @@ func rangeCondWithRowCompare(tbl *catalog.Table, idx *catalog.Index, lowKey, hig
 	}
 	var baseParts []string
 	if lowKey != nil || highKey != nil {
-		baseParts = rangeColumnCondParts(tbl, idx, 0, prefix+indexColumnShown(reg, idx, 0), base, lowKey, highKey, lowOp, highOp,
+		baseParts = rangeColumnCondParts(tbl, idx, 0, indexColumnShown(reg, idx, 0, prefix), base, lowKey, highKey, lowOp, highOp,
 			optimizer.IndexNullTestNone, false, nil, reg)
 	}
 	if len(order) == 0 {
@@ -10999,7 +10943,7 @@ func rowCompareCondText(tbl *catalog.Table, idx *catalog.Index, rc *optimizer.Bi
 	cols := make([]string, len(lr.Elems))
 	vals := make([]string, len(rr.Elems))
 	for i := range lr.Elems {
-		cols[i] = prefix + indexColumnShown(reg, idx, i)
+		cols[i] = indexColumnShown(reg, idx, i, prefix)
 		t := indexKeyColumnType(tbl, idx, i)
 		if _, isNull := rr.Elems[i].(*optimizer.NullConst); isNull && t != nil {
 			if name, ok := castTypeName(t.Name, 0); ok {

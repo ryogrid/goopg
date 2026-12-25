@@ -16,25 +16,10 @@ const fdwModifyFile = "testdata/postgres_fdw_modify.txt"
 
 // fdwModifyDiffers is like fdwScanDiffers. What the server stores is the same.
 var fdwModifyDiffers = differs(map[string][]string{
-	"EXPLAIN writes INSERT, Result and target lists differently for local tables too": {
-		`EXPLAIN INSERT INTO t (a) VALUES (1)`,
-		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) UPDATE t2 SET c = 7 WHERE a = 3`,
-		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) INSERT INTO batch VALUES (1, 'x')`,
-	},
-	"the scans end in another order": {
-		`UPDATE t2 SET c = o.a FROM t2 AS o WHERE t2.a = o.a AND o.a > 299 RETURNING t2.a, t2.c, o.a, o.c`,
-	},
-	"a view's table has another number, and the join condition is sent although constants imply it": {
-		`UPDATE v SET vb = t2.b || 'x' FROM t2 WHERE v.va = t2.a AND t2.a = 300 RETURNING t2.a, v.va, vb, t2.b`,
-		`DELETE FROM v USING t2 WHERE v.va = t2.a AND t2.a = 301 RETURNING v.*, t2.b`,
-	},
 	"the columns of a row are fetched, not the row": {
 		`UPDATE other.t2 SET c = o.c + localf(1) FROM public.t2 o WHERE t2.a = 300 AND o.a = t2.a RETURNING t2.c`,
 	},
-	"refused before the scan starts":                                  {`UPDATE t2 SET a = 1 WHERE CURRENT OF c`},
-	"notices have no context, for local tables too": {
-		"\\copy trg FROM STDIN | 20\tcopy | 13\tgone | -1\tnull", "\\copy trg FROM STDIN | 21\tcopy | -1\tnull | 22\tx",
-	},
+	"refused before the scan starts": {`UPDATE t2 SET a = 1 WHERE CURRENT OF c`},
 })
 
 // TestPostgresFdwModify runs testdata/postgres_fdw_modify.sql; see

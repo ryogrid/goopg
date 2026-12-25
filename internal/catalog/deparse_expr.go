@@ -6,6 +6,7 @@ import (
 
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
+	"github.com/goopg/goopg/internal/utils/adt/datetime"
 )
 
 // Expressions of the catalogs are stored as text where goopg cannot write a node
@@ -52,9 +53,81 @@ func StringSQL(v *parser.StringConst) string {
 	return s
 }
 
-// FunctionArgsSQL is the list of arguments, already text.
-func FunctionArgsSQL(v *parser.FuncCall, args []string) string {
-	return parser.ArgListSQL(args, v.ArgNames, v.ExplicitArray())
+// CallSQL is a function call with its arguments, already text.
+func CallSQL(v *parser.FuncCall, args []string) string {
+	if v.SQLSyntax {
+		if s := syntaxCallSQL(v, args); s != "" {
+			return s
+		}
+	}
+	if v.Name.Schema == "" && strings.EqualFold(v.Name.Name, "row") {
+		return rowSQL(v.Args, args)
+	}
+	return FunctionNameSQL(v.Name) + "(" + parser.ArgListSQL(args, v.ArgNames, v.ExplicitArray()) + ")"
+}
+
+// rowSQL is a RowExpr: an untyped string in it is text.
+func rowSQL(elems []parser.Expr, args []string) string {
+	for i, e := range elems {
+		if _, ok := e.(*parser.StringConst); ok {
+			args[i] += "::text"
+		}
+	}
+	return "ROW(" + strings.Join(args, ", ") + ")"
+}
+
+// syntaxCallSQL is a call that was written with special syntax, which pg_get_expr
+// shows again.
+func syntaxCallSQL(v *parser.FuncCall, args []string) string {
+	n := len(args)
+	with := func(words ...string) string { // the words before the arguments
+		if n > len(words) {
+			return ""
+		}
+		var b strings.Builder
+		for i, a := range args {
+			b.WriteString(words[i] + a)
+		}
+		return b.String() + ")"
+	}
+	form := "" // of a normalization, a keyword
+	if n == 2 {
+		if c, ok := v.Args[1].(*parser.StringConst); ok {
+			form = c.Value
+		}
+	}
+	switch name := strings.ToLower(v.Name.Name); {
+	case name == "timezone" && n == 1:
+		return "(" + args[0] + " AT LOCAL)"
+	case name == "timezone" && n == 2:
+		return "(" + args[1] + " AT TIME ZONE " + args[0] + ")"
+	case name == "is_normalized" && n == 1:
+		return "(" + args[0] + " IS NORMALIZED)"
+	case name == "is_normalized" && form != "":
+		return "(" + args[0] + " IS " + form + " NORMALIZED)"
+	case name == "normalize" && n == 1:
+		return "NORMALIZE(" + args[0] + ")"
+	case name == "normalize" && form != "":
+		return "NORMALIZE(" + args[0] + ", " + form + ")"
+	case name == "pg_collation_for" && n == 1:
+		return "COLLATION FOR (" + args[0] + ")"
+	case name == "overlay" && n >= 3:
+		return with("OVERLAY(", " PLACING ", " FROM ", " FOR ")
+	case name == "position" && n == 2:
+		return "POSITION((" + args[1] + ") IN (" + args[0] + "))"
+	case name == "substring" && n >= 2:
+		return with("SUBSTRING(", " FROM ", " FOR ")
+	case n == 1 || n == 2:
+		side := map[string]string{"btrim": "BOTH", "ltrim": "LEADING", "rtrim": "TRAILING"}[name]
+		if side == "" {
+			return ""
+		}
+		if n == 2 {
+			side += " " + args[1]
+		}
+		return "TRIM(" + side + " FROM " + args[0] + ")"
+	}
+	return ""
 }
 
 // CastSQL is operand::type for the operand's text.
@@ -112,6 +185,13 @@ func IntervalSQL(v *parser.IntervalLit) string {
 	}
 	if !v.Qualified && strings.Trim(v.Value, "+-0123456789") != "" {
 		return "INTERVAL " + quote(v.Value+" "+v.Unit)
+	}
+	if v.Typmod != 0 {
+		if fields := datetime.IntervalTypmodSQL(v.Typmod); fields[0] != '(' {
+			return "INTERVAL " + quote(v.Value) + fields
+		} else {
+			return "INTERVAL" + fields + " " + quote(v.Value)
+		}
 	}
 	s := "INTERVAL " + quote(v.Value) + " " + v.Unit
 	if v.HasPrec {
@@ -198,9 +278,6 @@ func OtherExprSQL(e parser.Expr, sql func(parser.Expr) string) (string, bool) {
 		array := list(v.List)
 		if v.SplicedArray || len(v.List) != 1 {
 			array = "ARRAY[" + array + "]"
-			for i := len(v.SplicedCasts) - 1; i >= 0; i-- {
-				array += "::" + v.SplicedCasts[i]
-			}
 		}
 		if all {
 			return "(" + sql(v.Operand) + " " + op + " ALL (" + array + "))", true

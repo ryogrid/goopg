@@ -1,6 +1,6 @@
 # M0122-0012: vector filter pipeline scope reconciliation
 
-status: accepted (corrected 2026-09-23 — read-ahead disabled under currentTID consumers, `ffe1d020f`)
+status: superseded for `filterOp` (its batch path was removed 2026-12-25: copying every row made it slower than evaluating row by row); accepted 2026-09-22, corrected 2026-09-23 — read-ahead disabled under currentTID consumers, `ffe1d020f`
 date: 2026-09-22
 supersedes: none
 

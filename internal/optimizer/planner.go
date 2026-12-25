@@ -138,6 +138,18 @@ func ResolveExprOver(e parser.Expr, cat catalog.Catalog, construct string, table
 	return r, err
 }
 
+// CheckExprOver analyzes the expression as a statement would be: it finds the errors
+// about types that ResolveExprOver leaves to the analyzer.
+func CheckExprOver(e parser.Expr, cat catalog.Catalog, tables []*catalog.Table, aliases []string) error {
+	rels := make([]analyzer.OuterRelation, len(tables))
+	for i, t := range tables {
+		if rels[i] = (analyzer.OuterRelation{Table: t, Alias: aliases[i]}); aliases[i] == "" {
+			rels[i].Alias = t.Name
+		}
+	}
+	return toPlanError(analyzer.NewOuterScope(cat, rels, nil).CheckExpr(e))
+}
+
 // planPanicAsError makes a panic of the planner an error of the statement, as
 // elog(ERROR) is for PostgreSQL's planner, and logs where it came from.
 // Planning changes no data, so the session can go on.
@@ -161,14 +173,13 @@ func planPanicAsError(err *error) {
 // param-slot space for the whole statement (nested planSelect calls
 // must not each run it, or slot IDs would collide across levels).
 func Plan(stmt parser.Stmt, cat catalog.Catalog) (Node, error) {
-	return PlanWithSettings(stmt, cat, NestedPlannerSettings(cat))
+	return PlanWithSettings(stmt, cat, NestedPlannerSettings(cat, DefaultPlannerSettings()))
 }
 
-// NestedPlannerSettings are the settings for a statement without a session's
-// planner settings, such as one in a function: the defaults, but literals are
-// read as the session of cat does.
-func NestedPlannerSettings(cat catalog.Catalog) PlannerSettings {
-	settings := DefaultPlannerSettings()
+// NestedPlannerSettings are the settings for a statement that the client did not
+// send, such as one in a function: its session's. It is never parallel.
+func NestedPlannerSettings(cat catalog.Catalog, settings PlannerSettings) PlannerSettings {
+	settings.ParallelStatementOK = false
 	settings.readLiteralSettings(cat)
 	return settings
 }
@@ -453,7 +464,7 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 		wrapAppendRelMembers(node)
 		// M0146-0005df: renumber RTIDs into PG's flattened range-table order
 		// while the SubqueryScan wrappers still mark the levels PG keeps.
-		renumberRTIDsFlatRtableOrder(node, scope.pulledViews())
+		renumberRTIDsFlatRtableOrder(node, scope.pulledViews(), scope.rtableOrder())
 		// M0146-0005dr: SS_charge_for_initplans — each query level's top node
 		// carries its initPlans' cost. Before the strip, while the Subquery Scan
 		// wrappers still mark the levels PG keeps; EXPLAIN's own inner
@@ -528,6 +539,44 @@ func planStmt(stmt parser.Stmt, cat catalog.Catalog) (Node, error) {
 	return planStmtWithSettings(stmt, cat, DefaultPlannerSettings(), nil)
 }
 
+// withInsertDefaults puts the columns' defaults in the place of DEFAULT in VALUES
+// and in ON CONFLICT DO UPDATE (rewriteValuesRTE), and fills up short rows. It
+// changes a copy: a prepared statement is planned again, and then the defaults can
+// be others.
+func withInsertDefaults(s *parser.InsertStmt, cat catalog.Catalog) (*parser.InsertStmt, error) {
+	copied := *s
+	copied.Rows = slices.Clone(s.Rows)
+	copied.Columns = slices.Clip(s.Columns)
+	s = &copied
+	if err := rewriteInsertDefaultMarkers(s, cat); err != nil {
+		return nil, err
+	}
+	if target, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name}); ok && s.OnConflict != nil {
+		oc := *s.OnConflict
+		var err error
+		if oc.UpdateSet, err = defaultAssignments(oc.UpdateSet, target, cat); err != nil {
+			return nil, err
+		}
+		s.OnConflict = &oc
+	}
+	return s, nil
+}
+
+// withUpdateDefaults does so for SET.
+func withUpdateDefaults(s *parser.UpdateStmt, cat catalog.Catalog) (*parser.UpdateStmt, error) {
+	target, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})
+	if !ok {
+		return s, nil
+	}
+	set, err := defaultAssignments(s.Set, target, cat)
+	if err != nil {
+		return nil, err
+	}
+	copied := *s
+	copied.Set = set
+	return &copied, nil
+}
+
 func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	switch s := stmt.(type) {
@@ -549,29 +598,11 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		}
 		return planSelectWithSettings(s, cat, plannerSet, scope)
 	case *parser.InsertStmt:
-		// M0103-0007 rung 15: substitute bare DEFAULT cells in VALUES rows
-		// with the target column's catalog DefaultExpr (or NULL) before the
-		// analyzer runs — the analyzer has no DefaultMarker handler and the
-		// substituted expression flows through cleanly. Mirrors upstream's
-		// rewriteValuesRTE pass.
-		// In a copy: a prepared statement is planned again, and then the
-		// defaults can be others.
-		copied := *s
-		copied.Rows = slices.Clone(s.Rows)
-		copied.Columns = slices.Clip(s.Columns)
-		s = &copied
-		if err := rewriteInsertDefaultMarkers(s, cat); err != nil {
+		s, err := withInsertDefaults(s, cat)
+		if err != nil {
 			return nil, err
 		}
-		if target, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name}); ok && s.OnConflict != nil {
-			oc := *s.OnConflict
-			var err error
-			if oc.UpdateSet, err = defaultAssignments(oc.UpdateSet, target, cat); err != nil {
-				return nil, err
-			}
-			s.OnConflict = &oc
-		}
-		s, err := analyzeStmt(s, cat)
+		s, err = analyzeStmt(s, cat)
 		if err != nil {
 			return nil, err
 		}
@@ -585,20 +616,11 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		// are why threading won.
 		return planInsert(s, cat, plannerSet, scope)
 	case *parser.UpdateStmt:
-		// M0103-0007 rung 16: substitute bare DEFAULT cells on the RHS of
-		// SET assignments with the target column's catalog DefaultExpr (or
-		// NULL) before the analyzer runs — symmetric to rung 15's INSERT
-		// VALUES handling.
-		if target, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name}); ok {
-			set, err := defaultAssignments(s.Set, target, cat)
-			if err != nil {
-				return nil, err
-			}
-			copied := *s
-			copied.Set = set
-			s = &copied
+		s, err := withUpdateDefaults(s, cat)
+		if err != nil {
+			return nil, err
 		}
-		s, err := analyzeStmt(s, cat)
+		s, err = analyzeStmt(s, cat)
 		if err != nil {
 			return nil, err
 		}
@@ -803,6 +825,8 @@ type resolveContext struct {
 	foreignRels []fromRel
 	// foreignBodies are the entries of the subqueries of FROM that the query keeps.
 	foreignBodies []foreignRTBody
+	// rtable is what numberRelations made of the statement.
+	rtable *foreignRTable
 
 	pulledQuals   []Expr
 	// pulledQualCtx maps each top-level conjunct of a pulled body's WHERE
@@ -889,6 +913,8 @@ type resolveContext struct {
 	// — the seam reads it inside tryPGShapedJoinSearch, where the
 	// emitting prefix's real leaf count is known.
 	jtPullup *jtPullup
+	// onSublinks are the sublinks in ON clauses that it can take.
+	onSublinks []onSublink
 
 	// jtScope is the jointree pipeline's leaf/link record table
 	// (M0145-0005 slice 3, jointreescope.go): what planFromItem
@@ -911,6 +937,8 @@ type resolveContext struct {
 	// that arrived carrying plannerSet.appendrelMember; cleared for
 	// deeper scopes by the same one-level bound.
 	appendrelMember bool
+	// droppedAggs is Aggregate.DroppedAggs.
+	droppedAggs bool
 	// appendrelOtherMember narrows appendrelMember to a member PG pulls up
 	// into the parent query, so its one relation is RELOPT_OTHER_MEMBER_REL
 	// and skips compute_parallel_worker's size cutoffs (M0146-0132).
@@ -932,6 +960,9 @@ type resolveContext struct {
 	// every context that is not a top-level FROM clause, same convention
 	// as joinlist/joinInfoList above.
 	antiForcedNullCols map[string]bool
+	// usedTests are conjuncts of WHERE clauses that a join of a pulled body has used
+	// up in the same way.
+	usedTests map[parser.Expr]bool
 	// reducedFrom is the statement's FROM list with reduce_outer_joins'
 	// verdicts applied (planFromClauseItems), for readers that need the
 	// joins as the deconstruction sees them. The AST keeps the written
@@ -968,6 +999,10 @@ type resolveContext struct {
 	// context that is not a top-level FROM clause.
 	queryPathkeys    []PathKey
 	queryPathkeysCut bool // the statement wants more (queryPathkeySets.cut)
+	target           targetCost // of the scan or join (scanJoinTarget)
+	selectColumns    []*parser.ColumnRef
+	lateTarget       targetCost // what it leaves for the sorted rows
+	resolved         map[parser.Expr]Expr // select-list entries with sublinks (selectListTarget)
 	// groupPathkeys / distinctPathkeys are `PlannerInfo.group_pathkeys` and
 	// `distinct_pathkeys`, from the same derivation (M0146-0223):
 	// truncate_useless_pathkeys keeps a join ordering that either can use,
@@ -1138,6 +1173,11 @@ type rangeBinding struct {
 	// reachable by name from the parent query. Name resolution skips it;
 	// the derived alias resolves through resolveContext.pulledDerived.
 	pulledHidden bool
+	// chainName is the name of the relation in the ON clauses of a chain that has
+	// taken in a subquery (derivedpullup_chain.go).
+	chainName string
+	// pulledLock is then the lock on the subquery.
+	pulledLock inheritedLock
 }
 
 func tableSchema(t *catalog.Table) Schema {
@@ -1471,6 +1511,7 @@ func setOpCommonTypeName(l, r string) (string, bool) {
 func setOpUnifyBranches(cat catalog.Catalog, what string, pos int, left, right Node) (Node, Node, error) {
 	ls, rs := left.Output(), right.Output()
 	n := min(len(ls), len(rs))
+	deduceSetOpParams(cat, left, right, n)
 	common := make([]string, n)
 	anyLeft, anyRight := false, false
 	for i := 0; i < n; i++ {
@@ -1836,10 +1877,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		return nil, err
 	}
 	defer restore()
-	markSelectOwnedCTEs(s.With, cat)
-	// M0146-0007e: parse analysis' cterefcount, for the reference-site
-	// pull-up that must decide before planning finishes counting.
-	stampCTEReferenceCounts(s, cat)
 
 	if s.SetOp != nil {
 		// Flatten the right-associative parse tree into a flat list of
@@ -1922,6 +1959,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		flatUnion := !slices.ContainsFunc(segments, func(seg setOpSegment) bool {
 			return seg.cutAt == nil || seg.opType != parser.SetOpUnion || !seg.opAll
 		})
+		if st := planStateOf(cat); st != nil {
+			st.prune.queries = true
+		}
 		savedSetOps := make([]*parser.SetOpClause, len(segments)+1)
 		savedSetOps[0] = s.SetOp
 		s.SetOp = nil
@@ -2280,6 +2320,8 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		!mayNeedAggregateStage(s, cat) && !needsWindowStage(s)
 	plannerSet.appendrelMember = false
 	plannerSet.appendrelLabel = false
+	use := plannerSet.subquery
+	plannerSet.subquery = nil
 	// The same one-scope bound for the mark of an EXISTS body.
 	existsSublinkBody := plannerSet.existsSublinkBody
 	plannerSet.existsSublinkBody = false
@@ -2398,6 +2440,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// the same pure `searchTupleFraction` call, just earlier and
 		// unconditional.
 		ctx.tupleFraction = searchTupleFraction(s.Limit, s.Offset, cat)
+		var err error
+		if s, err = use.dropUnusedAggregates(s, ctx, cat); err != nil {
+			return nil, err
+		}
 		ctx.rootCheapestTotal = needsAggregateStage(s, ctx, cat)
 	}
 
@@ -2421,6 +2467,29 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	}
 	if ctx != nil {
 		pulledQuals = append(takeInnerOnSublinks(node, 0, ctx), pulledQuals...)
+		ctx.onSublinks = nullableOnSublinks(node, 0, false, ctx)
+	}
+	pullUpSublinks := func(from Node, pred Expr) error {
+		ctx.groupingSetsWrapAll = statementHasGroupingSets(s)
+		joinlistBefore := ctx.joinlist
+		ctx.jtPullup = pullUpSublinksIntoJointree(pred, ctx, cat, plannerSet)
+		if err := ctx.planDraftsAgain(pred); err != nil {
+			return err
+		}
+		numberPulledSublinks(from, s, ctx)
+		ctx.repeatPullup = func() bool {
+			if ctx.jtPullup == nil || !ctx.demotePullup(ctx.jtPullup.refused) {
+				return false
+			}
+			ctx.joinlist = joinlistBefore
+			ctx.jtPullup = pullUpSublinksIntoJointree(pred, ctx, cat, plannerSet)
+			// The draft is a valid plan, too. An error of its foreign server comes again
+			// when the plan runs.
+			_ = ctx.planDraftsAgain(pred)
+			numberPulledSublinks(from, s, ctx)
+			return true
+		}
+		return nil
 	}
 	if s.Where != nil || len(pulledQuals) > 0 {
 		// M0127-P5.6-g-iv: PG's `canonicalize_qual` (prepqual.c), which
@@ -2437,16 +2506,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		//
 		// R40/K69: same discipline, same reason — a reduceOuterJoins LEFT->
 		// ANTI transplant (planFromClause, reduce_outer_joins.go) needs the
-		// specific WHERE conjunct that forced it stripped before the qual
-		// reaches resolveExpr, since the ANTI join's Output() no longer
-		// carries that table's columns (plan.go's Semi/Anti special case).
-		// PG drops the identical conjunct for the identical reason
+		// specific WHERE conjunct that forced it stripped, as PG does
 		// (prepjointree.c: "must be removed to prevent bogus selectivity
 		// calculations"). `whereClause` is a local rewrite; `s.Where` is
 		// untouched, same as `whereQual` below.
 		whereClause := s.Where
-		if whereClause != nil && len(ctx.antiForcedNullCols) > 0 {
-			whereClause = stripForcingNullQuals(s.Where, ctx.antiForcedNullCols, buildTableMap(s.FromExprs, cat), cat)
+		if whereClause = withoutConjuncts(whereClause, ctx.usedTests); whereClause != nil && len(ctx.antiForcedNullCols) > 0 {
+			whereClause = stripForcingNullQuals(whereClause, ctx.antiForcedNullCols, buildTableMap(s.FromExprs, cat), cat)
 		}
 		var whereQual parser.Expr
 		if whereClause != nil {
@@ -2569,6 +2635,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// C-07: `standard_qp_callback` runs here for the same reason
 		// `preprocess_limit` does — before `query_planner` builds a rel.
 		ctx.setQueryPathkeys(s)
+		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(change.computedByScan(s), cat), selectListColumns(s)
 		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
 		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
 		addPulledBodyColumnNames(ctx)
@@ -2583,30 +2650,18 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// pulled sublink keeps its planned body, and is a SubPlan if the
 		// search declines it.
 		if f, okf := node.(*Filter); okf {
-			ctx.groupingSetsWrapAll = statementHasGroupingSets(s)
-			joinlistBefore := ctx.joinlist
-			ctx.jtPullup = pullUpSublinksIntoJointree(f.Predicate, ctx, cat, plannerSet)
-			if err := ctx.planDraftsAgain(f.Predicate); err != nil {
+			if err := pullUpSublinks(f.Child, f.Predicate); err != nil {
 				return nil, err
-			}
-			numberPulledSublinks(f.Child, s, ctx)
-			ctx.repeatPullup = func() bool {
-				if ctx.jtPullup == nil || !ctx.demotePullup(ctx.jtPullup.refused) {
-					return false
-				}
-				ctx.joinlist = joinlistBefore
-				ctx.jtPullup = pullUpSublinksIntoJointree(f.Predicate, ctx, cat, plannerSet)
-				// The draft is a valid plan, too. An error of its foreign server comes again
-				// when the plan runs.
-				_ = ctx.planDraftsAgain(f.Predicate)
-				numberPulledSublinks(f.Child, s, ctx)
-				return true
 			}
 			if ctx.jtPullup != nil {
 				// M0145-0007 slice 3 census (nlicensus.go).
 				noteSublinkRoute(spineRouteJointree)
 			} else if countSublinksInExpr(f.Predicate) > 0 {
 				noteSublinkRoute(spineRouteKept)
+			}
+		} else if len(ctx.onSublinks) > 0 {
+			if err := pullUpSublinks(node, nil); err != nil {
+				return nil, err
 			}
 		}
 		// R40/K69: a fully-stripped WHERE (stripForcingNullQuals elided
@@ -2734,12 +2789,18 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// the convergent block above — C-17.)
 		// C-07: as in the `*Filter` arm above.
 		ctx.setQueryPathkeys(s)
+		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(change.computedByScan(s), cat), selectListColumns(s)
 		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
 		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
 		annotateForeignLeaves(node, s, ctx, cat)
+		if len(ctx.onSublinks) > 0 {
+			if err := pullUpSublinks(node, nil); err != nil {
+				return nil, err
+			}
+		}
 		if n, err := pushForeignSubqueries(node, ctx, cat); err != nil {
 			return nil, err
 		} else if n != nil {
@@ -2807,6 +2868,8 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	node = dummyConstantFalseOuterJoinSides(node)
 	memoizeLaterals(node, cat, plannerSet.costParams())
 
+	ctx.chargeScanJoinTarget(node)
+
 	if change == nil { // the RETURNING list has names of its own
 		if s, err = expandStars(s, ctx); err != nil {
 			return nil, err
@@ -2839,6 +2902,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// the SRF arm each replace `ctx` with one over their own output schema,
 	// and the ORDER BY sites below would read a zero off any of those.
 	orderTupleFraction := ctx.tupleFraction
+	fromCtx := ctx
 	// C-13b: `cost_tuplesort`'s `limit_tuples` as the ORDERED upper rel will
 	// see it, read HERE beside the fraction for the same reason — resolved
 	// against the FROM-clause context, before the aggregate/window/SRF
@@ -2846,11 +2910,15 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// LIMIT (+ optional constant OFFSET) without WITH TIES; the SRF
 	// post-sort arm always passes -1 (`have_postponed_srfs`, planner.c:1856).
 	orderLimitTuples := limitTuplesForOrderedSort(s, cat)
-	if rewritten, ok, err := rewriteMinMaxAggregates(s, ctx, cat); err != nil {
+	var minmax Node // to be compared with the aggregation
+	if rewritten, byCost, ok, err := rewriteMinMaxAggregates(s, ctx, cat); err != nil {
 		return nil, err
 	} else if ok {
 		if wrapped, wrapOK := wrapMinMaxOrderByDistinct(s, rewritten, cat, plannerSet, upper, orderTupleFraction); wrapOK {
-			return wrapped, nil
+			if !byCost {
+				return wrapped, nil
+			}
+			minmax = wrapped
 		}
 	}
 
@@ -2890,6 +2958,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// aggregate joins the Passthrough list BEFORE the election, so no
 		// candidate that narrows the aggregate's input can omit it.
 		prefetchFuncDepPassthroughs(s, agg)
+		agg.node.read = columnsAboveGrouping(s, agg)
 		grouped, gerr := createGroupingPaths(upper, agg.node, having, cat, plannerSet, orderTupleFraction)
 		if gerr != nil {
 			return nil, gerr
@@ -3026,6 +3095,49 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
+	// The target of the last stage is computed below the Sort.
+	var (
+		targets    []Expr
+		schema     Schema
+		targetsErr error
+		resolved   bool
+	)
+	if late := ctx.lateTarget; agg != nil || win != nil {
+		if change == nil && ps == nil && selectSrfPending == nil {
+			if resolved = true; win != nil {
+				targets, schema, targetsErr = resolveTargetsAfterWindow(s.Targets, win)
+			} else {
+				targets, schema, targetsErr = resolveTargetsAfterAggregate(s.Targets, agg)
+			}
+			if targetsErr != nil {
+				return nil, targetsErr
+			}
+			entries := slices.Clone(targets)
+			if len(targets) == len(s.Targets) {
+				for _, o := range s.OrderBy {
+					if e := resolveOrderBySubstitution(o.Expr, s.Targets); targetNumber(e, s.Targets) < 0 && !hasParserSublink(e) {
+						if r, err := resolveKey(e, ctx, agg, win); err == nil {
+							entries = append(entries, r)
+						}
+					}
+				}
+			}
+			var grouped *Aggregate
+			kind := UpperWindow
+			if agg != nil {
+				grouped = agg.node
+			}
+			if win == nil {
+				kind = UpperGroupAgg
+			}
+			now, wait := sortInputTarget(s, entries, orderTupleFraction > 0, cat, aggOutputOps(grouped))
+			chargeUpperTarget(plannerSet.costParams(), fetchUpperRel(upper, kind, 0, orderTupleFraction), node, now)
+			late = wait
+		}
+		ctx.lateTarget = late
+	}
+	lateTarget := ctx.lateTarget
+
 	// Build ORDER BY sort keys.  For SRF mode:
 	//   - Pre-sort (selectSrfPreSort): resolve against child schema (ctx unchanged).
 	//   - Post-sort (default SRF): resolve against PS output schema.
@@ -3043,6 +3155,12 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 	unsorted, targetCtx := node, ctx
+	// orderBy has the keys that the Sort does without, too.
+	var orderBy []SortKey
+	var classes *columnClasses
+	if ps == nil && (len(s.OrderBy) > 0 || s.Distinct || len(s.DistinctOn) > 0) {
+		classes = newColumnClasses(s, fromCtx)
+	}
 	// B-01c Slice 1: the ORDER BY Sort node built below (normal/pre-sort arm
 	// and SRF post-sort arm), for the finalized above-aware re-stamp just
 	// before return. Construction-time stamping is keys-only (above unknown
@@ -3059,12 +3177,19 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			expr := sb.Expr
 			// M0146-0005ak: an item a WHERE constant pins sorts nothing
 			// (PG's redundant sort pathkey, groupkeyconst.go).
-			if orderItemPinnedByWhere(expr, s) {
-				continue
-			}
 			e, err := resolveKey(expr, ctx, agg, win)
 			if err != nil {
 				return nil, err
+			}
+			constant := itemPinned(expr, s, classes, fromCtx) || isConstantKey(e, cat)
+			if !constant || targetNumber(expr, s.Targets) < 0 {
+				orderBy = append(orderBy, SortKey{Expr: e, Constant: constant})
+			}
+			if constant {
+				if _, err := sortKey(cat, sb, e); err != nil {
+					return nil, err
+				}
+				continue
 			}
 			k, err := sortKey(cat, sb, e)
 			if err != nil {
@@ -3248,11 +3373,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
-	var (
-		targets []Expr
-		schema  Schema
-	)
-	if change != nil {
+	if resolved {
+		// above
+	} else if change != nil {
 		if ps != nil || win != nil || agg != nil {
 			return nil, change.misplaced(agg != nil, win != nil)
 		}
@@ -3336,6 +3459,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	if agg != nil && agg.appended != nil && len(agg.appended.Output()) != len(agg.node.Output()) {
 		return nil, &PlanError{Pos: s.Pos(), Code: "XX000", Message: "a column was added to a partitionwise grouping"}
 	}
+	if agg != nil && win == nil && ps == nil && selectSrfPending == nil && !agg.node.readsOnly(targets, keys) {
+		return nil, &PlanError{Pos: s.Pos(), Code: "XX000", Message: "a column that the grouping does not have is read above it"}
+	}
 	entries := targets
 	if selectSrfPending != nil {
 		entries = selectSrfPending.OtherExprs
@@ -3351,6 +3477,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	visible := schema
 	var distinctCols []int
 	var distinctTies []Expr
+	onePerDistinct := ps == nil && selectSrfPending == nil && len(s.Locking) == 0
 	if len(s.DistinctOn) > 0 && !distinctDone {
 		column := func(written parser.Expr, e Expr) int {
 			list := entries
@@ -3374,6 +3501,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				return nil, err
 			}
 			distinctCols = append(distinctCols, column(d, e))
+			onePerDistinct = onePerDistinct && (itemPinned(d, s, classes, fromCtx) || isConstantKey(e, cat))
 		}
 		if s.WithTies {
 			for i, k := range keys[:keysWritten] {
@@ -3387,13 +3515,21 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
+	var constants []bool
+	if s.Distinct && ps == nil && selectSrfPending == nil {
+		constants = constantTargets(s, targets, classes, fromCtx, agg != nil || win != nil)
+	}
 	proj := &Project{pos: s.Pos(), Child: node, Targets: targets, schema: schema}
+	if lateTarget != (targetCost{}) {
+		proj.ownTarget = lateTarget.asResult(plannerSet.costParams())
+	}
 	if proj, err = pushForeignUpper(proj, s, keys, cat); err != nil {
 		return nil, err
 	}
-	for _, k := range keys {
-		proj.orderBy = append(proj.orderBy, k.Expr)
+	if len(orderBy) == 0 {
+		orderBy = keys
 	}
+	proj.orderBy = orderBy
 	if change == nil {
 		proj.place = &evalPlace{limited: s.Limit != nil || orderTupleFraction > 0, refs: distinctCols, all: s.Distinct}
 		if selectSrfPending != nil {
@@ -3514,7 +3650,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	}
 	// DISTINCT ON (expr [, ...]): implement ordered deduplication. The Sort is
 	// by these keys first (orderByDistinctOn). M0097-0005.
-	if distinctCols != nil {
+	if distinctCols != nil && onePerDistinct {
+		out = &Limit{pos: s.Pos(), Child: out, Limit: &IntegerConst{pos: s.Pos(), Value: 1}}
+	} else if distinctCols != nil {
 		out = &DistinctOn{pos: s.Pos(), Child: out, KeyCols: distinctCols, schema: out.Output()}
 	}
 	// SELECT DISTINCT: the DISTINCT upper rel's path now (C-16) — hashed
@@ -3552,7 +3690,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			distinctOrder = append(distinctOrder, j)
 		}
 	}
-	if s.Distinct && len(s.DistinctOn) == 0 && agg == nil && win == nil && selectSrfPending == nil && distinctKeysAllPinned(s) {
+	if len(constants) > 0 && !slices.Contains(constants, false) {
 		// M0146-0113: every distinct key is constant or WHERE-pinned, so
 		// PG's distinct_pathkeys is empty and the DISTINCT is a LIMIT 1
 		// (create_final_distinct_paths).
@@ -3565,6 +3703,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			distinctOut := out.Output()
 			outerKeys = make([]SortKey, 0, len(s.OrderBy))
 			for i, sb := range items.OrderBy {
+				if distinctOrder[i] < len(constants) && constants[distinctOrder[i]] {
+					continue
+				}
 				sc := distinctOut[distinctOrder[i]]
 				e := &ColumnRef{pos: sb.Expr.Pos(), Index: distinctOrder[i], Name: sc.Name, Type: sc.Type}
 				k, err := sortKey(cat, sb, e)
@@ -3594,6 +3735,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			distinctTies = append(distinctTies, k.Expr)
 		}
 		spec := &Distinct{pos: s.Pos(), Child: child, schema: child.Output(), SortKeys: clauseKeys}
+		spec.Redundant = constants
+		if agg == nil && win == nil && constants != nil {
+			spec.markRepeated(targets, classes)
+			outerKeys = slices.DeleteFunc(outerKeys, func(k SortKey) bool { return spec.isRedundant(k.Expr) })
+		}
 		// The registry is this scope's function-local `upper` (C-11), as
 		// the ORDER BY and aggregate sites read it.
 		dnode, derr := createDistinctPaths(upper, spec, cat, plannerSet, orderTupleFraction)
@@ -3627,6 +3773,12 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// ordered-index-only promotion) simply re-stamps keys-only-or-unknown.
 	if orderSort != nil {
 		stampSortInputTarget(orderSort, out)
+	}
+	if agg != nil {
+		noteGrouping(out, agg.node)
+	}
+	if minmax != nil && legacyDisplayCostOf(minmax).TotalCost <= legacyDisplayCostOf(out).TotalCost {
+		out = minmax
 	}
 	return wrapDMLCTEPrefix(out, dmlPlans), nil
 }
@@ -3797,7 +3949,7 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 			for _, b := range ctx.bindings {
 				// transformLockingClause's all-rels loop ignores RTE_CTE:
 				// a WITH query's rows are not locked. M0146-0007g.
-				if b.cteRef {
+				if b.cteRef || b.pulledHidden {
 					continue
 				}
 				emit(b, strength, policy)
@@ -3810,6 +3962,12 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 			if b, ok := findBindingByName(ctx.bindings, name); ok {
 				emit(b, strength, policy)
 			}
+		}
+	}
+	// pull_up_simple_subquery appends the row marks of the subquery.
+	for _, b := range ctx.bindings {
+		if b.pulledHidden && b.pulledLock.strength != 0 && !b.cteRef {
+			emit(b, b.pulledLock.strength, lockWaitPolicyFromParser(b.pulledLock.wait))
 		}
 	}
 	return out, nil
@@ -3849,7 +4007,7 @@ func lockWaitPolicyFromParser(p parser.LockWaitPolicy) LockWaitPolicy {
 
 func findBindingByName(bindings []rangeBinding, name string) (rangeBinding, bool) {
 	for _, b := range bindings {
-		if b.qualifiedOnly {
+		if b.qualifiedOnly || b.pulledHidden {
 			continue
 		}
 		if b.alias != "" {
@@ -4821,8 +4979,18 @@ type rtableScope struct {
 	insertSelect *parser.SelectStmt
 	// rel has the place of each numbered relation, by RTID (numberRelations).
 	rel map[int32]relPlace
+	// order has the relations of the queries that were numbered, by RTID.
+	order map[int32]rtPlace
 	// rowType has the name of the partitioned table for those of its partitions.
 	rowType map[int32]string
+	// chain has the relations of pulled bodies by their names in join chains, and
+	// chainNames is the number of those names.
+	chain      map[string]*chainLeaf
+	chainNames int
+	// holders has the relations that each PlaceHolder is computed from, and marks says
+	// that the scan planned now has to return tableoid (chainLeaf.marks).
+	holders [][]string
+	marks   bool
 }
 
 // allocMember is Alloc for a member of the Append that stands for parent.
@@ -4874,10 +5042,10 @@ func (s *rtableScope) markedRel(rtid int32) int32 {
 	return rtid
 }
 
-// memberOfLocal reports whether scan is of a member of an inheritance tree whose
-// root is a table of this server.
+// memberOfLocal reports whether scan is of a member of an inheritance tree with
+// tables of this server.
 func (s *rtableScope) memberOfLocal(scan *ForeignScan) bool {
-	return s != nil && s.appendParent[scan.RTID] != 0 && !scan.foreignRoot
+	return s != nil && s.appendParent[scan.RTID] != 0 && (!scan.foreignRoot || scan.localMembers)
 }
 
 func (s *rtableScope) setRowType(id int32, parent *catalog.Table) {
@@ -4959,6 +5127,14 @@ func (s *rtableScope) pulledViews() map[Node]bool {
 	return s.pulledViewRoots
 }
 
+// rtableOrder is order, nil-safe.
+func (s *rtableScope) rtableOrder() map[int32]rtPlace {
+	if s == nil {
+		return nil
+	}
+	return s.order
+}
+
 // rtableScopeFrom returns the statement scope reachable from ctx by
 // walking the resolveContext parent chain, or nil when no scope is in
 // reach. A-01(ii) cut 2: this is how the Expr-level sublink planners
@@ -4990,15 +5166,20 @@ func planFromClause(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSetting
 	// search (derivedpullup.go). A pull-up attempt that fails to resolve
 	// leaves no trace — the scope's RTID counter and derived-subtree registry
 	// are restored — and the FROM clause is planned exactly as before.
-	if items, cands, onQuals := expandDerivedPullups(s, derivedPullupOn, cat); cands != nil {
+	items, cands, onQuals := expandDerivedPullups(s, derivedPullupOn, cat)
+	for _, inChain := range []bool{true, false} {
+		if inChain && !mayPullUpChain(s, items, scope, cat) || !inChain && cands == nil {
+			continue
+		}
 		var next int32
 		var nDerived int
 		if scope != nil {
 			next, nDerived = scope.next, len(scope.derivedSubtrees)
 		}
-		node, rctx, ok, err := planFromClauseItems(s, items, cands, onQuals, cat, ps, scope)
+		pulled := &fromPullups{cands: slices.Clip(cands), onQuals: onQuals, inChain: inChain}
+		node, rctx, ok, err := planFromClauseItems(s, items, pulled, cat, ps, scope)
 		if err == nil && ok {
-			for _, c := range cands {
+			for _, c := range pulled.cands {
 				takeBackPulledBodyRefs(c.cte)
 			}
 			return node, rctx, nil
@@ -5008,15 +5189,24 @@ func planFromClause(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSetting
 			scope.derivedSubtrees = scope.derivedSubtrees[:nDerived]
 		}
 	}
-	node, rctx, _, err := planFromClauseItems(s, s.FromExprs, nil, nil, cat, ps, scope)
+	node, rctx, _, err := planFromClauseItems(s, s.FromExprs, &fromPullups{}, cat, ps, scope)
 	return node, rctx, err
+}
+
+// fromPullups are the subqueries of FROM that are pulled up.
+type fromPullups struct {
+	cands   []*derivedPullupCandidate
+	onQuals []parser.Expr
+	// inChain asks for the operands of join chains, too. They are added to cands.
+	inChain bool
 }
 
 // planFromClauseItems is planFromClause's FROM walk over `items` — the
 // statement's FROM list, or its expansion with pulled-up subquery bodies
 // (M0146-0028) described by `cands`. ok=false reports a pull-up that did not
 // resolve; the caller then re-plans without it.
-func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []*derivedPullupCandidate, onQuals []parser.Expr, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, *resolveContext, bool, error) {
+func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *fromPullups, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, *resolveContext, bool, error) {
+	cands, onQuals := pulled.cands, pulled.onQuals
 	var root Node
 	var bindings []rangeBinding
 	// M0145-0005 slice 3: the accumulated leaf/link table — each item's
@@ -5033,30 +5223,53 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 	// Counter starts at 1; zero is reserved as the "unknown /
 	// derived" sentinel for SchemaColumn.SourceTableIdx.
 	nextSourceIdx := int16(1)
-	ownWhere := antiJoinWhere(s, s.Where, cat)
-	reduced := make([]parser.FromExpr, len(items))
+	usedTests := map[parser.Expr]bool{} // see resolveContext
+	reduced := make([]parser.FromExpr, len(items)) // as the joins are planned
+	var written []parser.FromExpr                  // those of the statement, before pullUpChain
 	for itemIdx, rawItem := range items {
-		// M0146-0028d: an item of a pulled-up body is demoted against the
-		// BODY's WHERE — the quals that stood above its outer joins before
-		// the pull-up — never the statement's.
-		demoteWhere := ownWhere
+		// An item of a pulled-up body has the conditions of the body above it, and
+		// those of the queries above on the columns of the body.
+		demoteWhere := s.Where
+		var above aboveConditions
 		owner := pulledCandidateOwning(cands, itemIdx)
 		if owner != nil {
-			demoteWhere = antiJoinWhere(owner.body, owner.body.Where, cat)
+			owner.usedTests = usedTests
+			above = owner.conditionsAbove(s)
+			demoteWhere = andParserConjuncts(append(splitParserConjuncts(owner.body.Where, nil), splitParserConjuncts(above.where(), nil)...))
 		}
 		item, itemAntiCols := reduceOuterJoins(rawItem, demoteWhere, cat)
-		reduced[itemIdx] = item
-		if owner != nil && len(itemAntiCols) > 0 {
-			// A LEFT->ANTI demotion drops the nullable side's columns from
-			// the join's output, which a body target may still name; the
-			// body stays an ordinary derived leaf.
-			return nil, nil, false, nil
+		if owner == nil {
+			written = append(written, item)
 		}
-		for key := range itemAntiCols {
-			if antiForcedNullCols == nil {
-				antiForcedNullCols = make(map[string]bool)
+		var chain *chainPullup
+		if pulled.inChain {
+			query := s
+			if owner != nil {
+				query = owner.body
 			}
-			antiForcedNullCols[key] = true
+			if item, chain, _ = pullUpChain(item, query, demoteWhere, owner, owner.catalog(cat), scope.chainNames); chain != nil {
+				scope.addChain(chain)
+				cands = append(cands, chain.cands...)
+			}
+		}
+		reduced[itemIdx] = item
+		for _, c := range above.usedTests(itemAntiCols, cat) {
+			usedTests[c] = true
+		}
+		if chain != nil {
+			for _, c := range chain.usedTests {
+				usedTests[c] = true
+				for _, up := range above {
+					if up.in == c {
+						usedTests[up.written] = true
+					}
+				}
+			}
+		}
+		if owner != nil {
+			owner.antiForced = mergeSets(owner.antiForced, itemAntiCols)
+		} else {
+			antiForcedNullCols = mergeSets(antiForcedNullCols, itemAntiCols)
 		}
 		// LATERAL semantics for FROM-clause SRFs (M0103-0008):
 		// the partial FROM-list context is threaded down so each
@@ -5077,7 +5290,14 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 		if owner != nil && owner.view != nil {
 			restoreOwner = setViewOwner(cat, owner.view)
 		}
+		st := mustPlanState(cat)
+		lock := st.lock
+		if owner != nil {
+			st.lock = owner.lockIn(lock)
+		}
 		itemNode, itemBindings, itemScope, err := planFromItem(item, owner.catalog(cat), &nextSourceIdx, lateralCtx, ps, scope)
+		bodyLock := st.lock.inherited
+		st.lock = lock
 		restoreOwner()
 		if err != nil {
 			return nil, nil, false, err
@@ -5086,6 +5306,9 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 			tagViewOwnerScans(itemNode, owner.view.Owner)
 		}
 		jtTab.appendTable(itemScope)
+		if chain != nil {
+			chain.bindChain(itemBindings, len(bindings))
+		}
 		// M0146-0028: a pulled-up body's leaves are this scope's leaves but
 		// not nameable from it; record where each body's bindings land.
 		for _, c := range cands {
@@ -5095,6 +5318,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 			if itemIdx >= c.itemLo && itemIdx < c.itemHi {
 				for i := range itemBindings {
 					itemBindings[i].pulledHidden = true
+					itemBindings[i].pulledLock = bodyLock
 				}
 			}
 			if itemIdx == c.itemHi-1 {
@@ -5132,6 +5356,8 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 	if root == nil {
 		return nil, nil, false, &PlanError{Pos: s.Pos(), Code: "42601", Message: "SELECT FROM requires at least one relation"}
 	}
+	pulled.cands = cands
+	markNeverNull(bindings, reduced)
 	rctx := newResolveContext(bindings, root.Output(), ps)
 	// A-01(ii) cut 2: carry the statement scope (see lateralCtx above).
 	rctx.rtScope = scope
@@ -5159,27 +5385,27 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 		}
 	}
 	// R40/K69: see antiForcedNullCols' declaration above.
-	rctx.antiForcedNullCols = antiForcedNullCols
+	rctx.antiForcedNullCols, rctx.usedTests = antiForcedNullCols, usedTests
 	// M0127-P5.8: decide what enters one search problem HERE, where the FROM
 	// walk that numbered these bindings is still the current walk (collapse.go).
 	// Inert until P5.9 — nothing reads `joinlist` yet.
 	items = reduced
-	rctx.reducedFrom = items
-	markNeverNull(rctx.bindings, items)
-	if len(cands) > 0 {
-		// A pulled derived item stood in the written list as a join-free
-		// Base, so the statement's own items are what an inner-only test
-		// over the written list would have seen reduced.
+	for i := range rctx.bindings {
+		scope.writtenAlias(&rctx.bindings[i])
+	}
+	// A pulled derived item stood in the written list as a join-free Base, so
+	// the statement's own items are what an inner-only test over the written
+	// list would have seen reduced.
+	if rctx.reducedFrom = written; written == nil {
 		rctx.reducedFrom = []parser.FromExpr{}
-		for i, it := range items {
-			if pulledCandidateOwning(cands, i) == nil {
-				rctx.reducedFrom = append(rctx.reducedFrom, it)
-			}
-		}
 	}
 	if lock := mustPlanState(cat).lock; lock.inherited.strength != 0 || len(lock.clauses) > 0 {
-		for _, it := range items {
-			if err := checkLockedNullable(it, lock, bindings, cat); err != nil {
+		for i, it := range items {
+			lock, owner := lock, pulledCandidateOwning(cands, i)
+			if owner != nil {
+				lock = owner.lockIn(lock)
+			}
+			if err := checkLockedNullable(it, lock, bindings, owner.catalog(cat)); err != nil {
 				return nil, nil, false, err
 			}
 		}
@@ -5341,7 +5567,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		scope.nullable = nullable || nullableFrom > 0
 	}
 	onParent := withoutSiblings(lateralCtx, cat)
-	leftNode, leftBinding, err := planScanRangeVar(item.Base, cat, *nextSourceIdx, lateralCtx, ps, scope)
+	leftNode, leftBinding, err := planFromLeaf(item.Base, cat, *nextSourceIdx, lateralCtx, ps, scope)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -5399,7 +5625,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			rightNode, rightBindings, rightTab, err = planFromItem(inner, cat, nextSourceIdx, joinLateralCtx, ps, scope)
 		} else {
 			rightBindings = make([]rangeBinding, 1)
-			rightNode, rightBindings[0], err = planScanRangeVar(j.Right, cat, *nextSourceIdx, joinLateralCtx, ps, scope)
+			rightNode, rightBindings[0], err = planFromLeaf(j.Right, cat, *nextSourceIdx, joinLateralCtx, ps, scope)
 			*nextSourceIdx++
 		}
 		if err != nil {
@@ -5497,27 +5723,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			Predicate: pred,
 			schema:    mergedCtx.schema,
 			Lateral:   lateral,
-		}
-		// R40 §4d / K69: Semi/Anti publish only the left (outer/probe)
-		// side — `Join.Output()` (plan.go) already special-cases this at
-		// read time, but the STORED `.schema` field here was still the
-		// unconditional merged width, and any FURTHER join in this SAME
-		// chain reads column offsets from `leftCtx.schema`/`leftCtx.
-		// bindings`, not from `Output()`. Left un-narrowed, a join
-		// chained after this one (Q78's `... JOIN date_dim` following the
-		// ANTI-demoted `web_returns` link) would place its columns at
-		// offsets that still budget space for the now-invisible right
-		// side — silently wrong data or an out-of-range panic.
-		if joinType == JoinTypeSemi || joinType == JoinTypeAnti {
-			jn.schema = append(Schema(nil), leftCtx.schema...)
-			// R40/K69: every SEMI/ANTI reaching planFromItem comes from the
-			// outer-join reduction. See Join.FromOuterReduction for why
-			// the NLI cost gate needs to tell the two populations apart.
-			jn.FromOuterReduction = true
-			// M0142-0008a-3i-plumbing-c19 (design doc §55): a
-			// placeholder `.SJInfo` — see `demotedAntiSJInfo`'s doc comment (specialjoin.go) for why
-			// `ctx.joinInfoList` cannot supply one instead.
-			jn.SJInfo = demotedAntiSJInfo(joinType)
+			NoMatch:   j.Type == parser.JoinAnti || j.NoMatch,
 		}
 		// Pick a specialised equality join algorithm when the
 		// predicate decomposes into disjoint-side keys:
@@ -5568,22 +5774,6 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 				switch jn.Type {
 				case JoinTypeInner, JoinTypeLeft:
 					jn.Algo = JoinAlgoHash
-				case JoinTypeAnti:
-					// R40/K69: ANTI became reachable here when reduceOuterJoins
-					// started transplanting the S9.3 LEFT->ANTI verdict. This
-					// switch had no ANTI arm, so the join kept the nested-loop
-					// default and probed the inner index once per outer row —
-					// 1.4M descents on TPC-DS Q78's store_sales arm, measured at
-					// 16s -> 54s. Hash is the same algorithm the search
-					// builds its own SEMI/ANTI joins with (JoinAlgoHash), so this
-					// is an exercised executor path, not a new one. PG picks a
-					// Merge Anti Join for this shape; choosing between hash and
-					// merge on cost is join-METHOD parity and stays out of scope
-					// here — what this arm fixes is the absence of any choice.
-					// SEMI is deliberately absent: mapJoinType never emits it
-					// (reduceOuterJoins produces no SEMI verdict), so an arm for it
-					// would be unreachable.
-					jn.Algo = JoinAlgoHash
 				case JoinTypeRight, JoinTypeFull:
 					// RIGHT and FULL take merge. M0127-P4.2's hash-or-merge
 					// choice for them sat behind GOOPG_HASH_OUTER_JOIN (default
@@ -5618,16 +5808,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		// table to one opaque leaf for a non-descendable join type).
 		tab.addJoin(jn, rightTab)
 		leftNode = jn
-		// R40 §4d / K69: for Semi/Anti, `jn`'s Output() (plan.go) and its
-		// now-narrowed `.schema` (set above) equal exactly what `leftCtx`
-		// already described BEFORE this join — the right/nullable side
-		// never appears past this point, so there is nothing to adopt.
-		// Adopting `mergedCtx` here (the pre-R40 behaviour) is what let a
-		// later join in the SAME chain resolve columns at offsets that
-		// still budgeted space for the invisible right side.
-		if joinType != JoinTypeSemi && joinType != JoinTypeAnti {
-			leftCtx = mergedCtx
-		}
+		leftCtx = mergedCtx
 	}
 	return leftNode, leftCtx.bindings, tab, nil
 }
@@ -5773,7 +5954,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			// increments too), never an undercount. Overcounting declines
 			// inlining, which is the safe direction. M0125-0035.
 			ce.refs++
-			if scope != nil && ce.astRefs == 1 && ce.inlineEligible && ce.selectOwned && ce.materialized != "materialized" && !ce.volatile {
+			if scope != nil && ce.astRefs == 1 && ce.inlineEligible && ce.materialized != "materialized" && !ce.volatile {
 				// Like a subquery in FROM: this is the only reference.
 				ref := rv
 				ref.Alias, ref.Subquery = alias, ce.query
@@ -5919,6 +6100,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		}
 		vrv.Columns = cols
 		restoreOwner := setViewOwner(cat, tbl)
+		if st := planStateOf(cat); st != nil {
+			st.prune.queries = true
+		}
 		node, vb, err := planSubqueryRangeVar(vrv, ViewCatalog(cat, tbl), sourceIdx, nil, ps, scope)
 		restoreOwner()
 		if err != nil {
@@ -5963,7 +6147,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		return node, vb, nil
 	}
 	if tbl.Virtual {
-		node := buildVirtualValues(rv.Pos(), tbl, ctx.schema)
+		values := buildVirtualValues(rv.Pos(), tbl, ctx.schema)
+		values.Alias, values.RTID = rv.Alias, rtid
+		var node Node = values
 		if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
 			node = addTableoidColumn(node, &b, sourceIdx, rv.Pos())
 		}
@@ -5980,7 +6166,8 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			// concurrently detach-pending at or before this statement's
 			// snapshot epoch (snapshot-relative partition visibility).
 			// Design 0118-0059 (M0118-0008).
-			leaves, partitioned := planStateOf(cat).expanded(tbl, &rv, collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat)))
+			leaves, partitioned := planStateOf(cat).expanded(tbl, &rv, collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat)),
+				pruneBeforeScan(tbl, &rv, scope, ctx, cat))
 			// M0148-0001c3a5 (a): one leaf in the parent's column order. PG's
 			// appendrel of one child plans the child as the rel's only member
 			// and drops the single-child Append (setrefs), so EXPLAIN shows the
@@ -6007,7 +6194,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					alias = tbl.Name
 				}
 				leafScan := &SeqScan{pos: rv.Pos(), Table: leaf, Alias: alias, schema: memberSchema(rv, tbl, leaf, sourceIdx), LockParentOID: tbl.OID, TableSample: tsSpec, RTID: rtid,
-					EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf)}
+					EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf), exprKeys: exprKeysOf(cat, leaf)}
 				for _, p := range slices.Backward(partitionedBetween(im, tbl, leaf)) {
 					scope.expand(rtid, 0, p, partitioned)
 				}
@@ -6092,8 +6279,8 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					// that reorders to the root table's logical schema.
 					leafPhysSchema := memberSchema(rv, tbl, leaf, sourceIdx)
 					leafScan := &SeqScan{pos: rv.Pos(), Table: leaf, Alias: memberAlias, schema: leafPhysSchema, LockParentOID: tbl.OID, TableSample: tsSpec, RTID: leafRTID,
-						EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf)}
-					leafNode, err := memberLeaf(cat, leafScan, rv, scope)
+						EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf), exprKeys: exprKeysOf(cat, leaf)}
+					leafNode, err := memberLeaf(cat, leafScan, tbl, rv, scope)
 					if err != nil {
 						return nil, rangeBinding{}, err
 					}
@@ -6146,7 +6333,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		allDesc := im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))
 
 		if len(allDesc) > 0 {
-			members, inherited := planStateOf(cat).expanded(tbl, &rv, append([]*catalog.Table{tbl}, allDesc...))
+			members, inherited := planStateOf(cat).expanded(tbl, &rv, append([]*catalog.Table{tbl}, allDesc...), nil)
 			// The Append is the parent RTE (apprelids) and every member —
 			// the parent's own scan included — is an expanded child RTE
 			// aliased with the parent's refname, so EXPLAIN prints
@@ -6158,6 +6345,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				memberAlias = tbl.Name
 			}
 			single := len(members) == 1
+			localMembers := slices.ContainsFunc(members, func(m *catalog.Table) bool { return m.ForeignServerName == "" })
 			var root Node
 			memberCtid := scope != nil && scope.ctid.wants(memberAlias)
 			for _, m := range members {
@@ -6176,7 +6364,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					memberRTID = scope.allocMember(rtid, m, inherited)
 				}
 				memberScan := &SeqScan{pos: rv.Pos(), Table: m, Alias: memberAlias, schema: ctx.schema, TableSample: tsSpec, RTID: memberRTID,
-					EstRelRows: stage1RelSizeRows(cat, m), SmallDim: smallDimensionTag(cat, m), UniqueKeys: uniqueKeyColumnSets(cat, m)}
+					EstRelRows: stage1RelSizeRows(cat, m), SmallDim: smallDimensionTag(cat, m), UniqueKeys: uniqueKeyColumnSets(cat, m), exprKeys: exprKeysOf(cat, m)}
 				if m != tbl {
 					// SkipIfVanished: this child was identified before locking it; if a
 					// concurrent DROP of the child commits while the scan waits on its
@@ -6204,12 +6392,12 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					ctx.schema = n.Output()
 					return n, b, nil
 				}
-				n, err := memberLeaf(cat, memberScan, rv, scope)
+				n, err := memberLeaf(cat, memberScan, tbl, rv, scope)
 				if err != nil {
 					return nil, rangeBinding{}, err
 				}
 				if fs, ok := n.(*ForeignScan); ok {
-					fs.foreignRoot = tbl.ForeignServerName != ""
+					fs.foreignRoot, fs.localMembers = tbl.ForeignServerName != "", localMembers
 				}
 				if m != tbl {
 					// If the child has a different column order than the parent,
@@ -6241,7 +6429,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		}
 	}
 	scan := &SeqScan{pos: rv.Pos(), Table: tbl, Alias: rv.Alias, schema: ctx.schema, TableSample: tsSpec, RTID: rtid,
-		EstRelRows: stage1RelSizeRows(cat, tbl), SmallDim: smallDimensionTag(cat, tbl), UniqueKeys: uniqueKeyColumnSets(cat, tbl)}
+		EstRelRows: stage1RelSizeRows(cat, tbl), SmallDim: smallDimensionTag(cat, tbl), UniqueKeys: uniqueKeyColumnSets(cat, tbl), exprKeys: exprKeysOf(cat, tbl)}
 	ref := rv.Alias
 	if ref == "" {
 		ref = tbl.Name
@@ -6864,6 +7052,11 @@ func TypedVirtualCell(pos int, value, colType string) Expr {
 			return &NullConst{pos: pos}
 		}
 		return &CastExpr{pos: pos, Operand: &StringConst{pos: pos, Value: value}, TargetType: "timestamptz", SourceType: "text"}
+	case "pg_lsn", "interval", "inet":
+		if value == "" {
+			return &NullConst{pos: pos}
+		}
+		return &CastExpr{pos: pos, Operand: &StringConst{pos: pos, Value: value}, TargetType: colType, SourceType: "text"}
 	case "pg_node_tree":
 		// Decompiled-expression catalog columns (relpartbound, pg_attrdef.adbin,
 		// pg_constraint.conbin, pg_index.indexprs/indpred, …). PostgreSQL stores
@@ -6881,7 +7074,7 @@ func TypedVirtualCell(pos int, value, colType string) Expr {
 	return &StringConst{pos: pos, Value: value}
 }
 
-func buildVirtualValues(pos int, tbl *catalog.Table, schema Schema) Node {
+func buildVirtualValues(pos int, tbl *catalog.Table, schema Schema) *Values {
 	n := 0
 	if tbl.VirtualRows != nil {
 		n = len(tbl.VirtualRows())
@@ -7289,6 +7482,9 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		subqueryChainIsSimpleUnionAll(rv.Subquery)
 	// M0146-0093: the member wrappers' mark, on both arms below.
 	ps.appendrelLabel = appendrelSubquery
+	if scope != nil {
+		ps.subquery = &subqueryUse{&rv, scope.ctidStmt}
+	}
 	st := mustPlanState(cat)
 	st.passMarks = (len(st.lock.clauses) > 0 || st.lock.marks) && (rv.InParentheses() || isSimpleSubquery(rv.Subquery))
 	if rv.GroupedJoinUnaliased {
@@ -7446,7 +7642,11 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	if !appendrelSubquery && subqueryHasNoPartialPaths(rv.Subquery) {
 		markPartialWall(inner)
 	}
-	if !appendrelSubquery && derivedSubqueryNeedsScan(rv.Subquery, inner) {
+	needsScan := !appendrelSubquery && derivedSubqueryNeedsScan(rv.Subquery, inner)
+	if needsScan || appendrelSubquery {
+		markForeignOutputsOf(inner, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema, cat)
+	}
+	if needsScan {
 		inner = &SubqueryScan{pos: rv.Pos(), Alias: rv.Alias, Child: inner, schema: schema, src: sourceIdx,
 			resjunk: selectHasResjunk(rv.Subquery)}
 		if partialWallAt(inner.(*SubqueryScan).Child) {
@@ -7464,6 +7664,9 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// on a genuine ambiguity. A copy, because the planned root can be
 		// shared.
 		inner = projectWithSchema(p, schema)
+		if !appendrelSubquery {
+			markForeignLeavesOf(p, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema, cat)
+		}
 	} else if !appendrelSubquery && !sameNames(inner.Output(), schema) {
 		inner = &Project{pos: rv.Pos(), Child: inner, Targets: columnRefsOf(inner.Output()), schema: schema}
 	}
@@ -7606,6 +7809,10 @@ func derivedSubqueryNeedsScan(s *parser.SelectStmt, inner Node) bool {
 		s.With != nil || len(s.Locking) > 0 {
 		return true
 	}
+	return derivedSubqueryComputes(inner)
+}
+
+func derivedSubqueryComputes(inner Node) bool {
 	return subqueryPlanContains(inner, func(n Node) bool {
 		switch n.(type) {
 		case *Aggregate, *WindowAgg, *ProjectSet:
@@ -7749,6 +7956,8 @@ func foldPgTypeof(pos int, arg Expr) *FuncCall {
 	// argument carries the type OID itself (M0149-0001h1a36).
 	if row, ok := arg.(*RowExpr); ok && row.RowTypeOID != 0 {
 		args[0] = &IntegerConst{pos: pos, Value: int64(row.RowTypeOID)}
+	} else if typ.RowTypeOID != 0 && !typ.IsArray {
+		args[0] = &IntegerConst{pos: pos, Value: int64(typ.RowTypeOID)}
 	}
 	// A column declared over a domain is of the domain type, not its base
 	// (the Var's vartype is the attribute's atttypid). M0149-0001h1a41.
@@ -7845,7 +8054,7 @@ func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
 		for i, w := range x.Whens {
 			whens[i] = CaseWhen{When: replaceExprNode(w.When, target, repl), Then: replaceExprNode(w.Then, target, repl)}
 		}
-		return &CaseExpr{pos: x.Pos(), Operand: replaceExprNode(x.Operand, target, repl), Whens: whens, Else: replaceExprNode(x.Else, target, repl)}
+		return &CaseExpr{pos: x.Pos(), Operand: replaceExprNode(x.Operand, target, repl), Whens: whens, Else: replaceExprNode(x.Else, target, repl), PlaceHolder: x.PlaceHolder}
 	}
 	return e
 }
@@ -8503,19 +8712,19 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 		return planPgGetCatalogForeignKeys(rv, sourceIdx)
 	}
 	if strings.EqualFold(tf.Name, "pg_get_sequence_data") {
-		return planPgGetSequenceData(rv, cat, sourceIdx, lateralCtx)
+		return planPgGetSequenceData(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "pg_wal_summary_contents") {
-		return planPgWalSummaryContents(rv, cat, sourceIdx, lateralCtx)
+		return planPgWalSummaryContents(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "pg_sequence_parameters") {
-		return planPgSequenceParameters(rv, cat, sourceIdx, lateralCtx)
+		return planPgSequenceParameters(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "ts_token_type") {
-		return planTSTokenType(rv, cat, sourceIdx, lateralCtx)
+		return planTSTokenType(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "verify_heapam") {
-		return planVerifyHeapam(rv, cat, sourceIdx, lateralCtx)
+		return planVerifyHeapam(rv, cat, sourceIdx, funcArgContext(cat, lateralCtx))
 	}
 	if strings.EqualFold(tf.Name, "pg_partition_tree") || strings.EqualFold(tf.Name, "pg_partition_ancestors") {
 		// pg_partition_tree / pg_partition_ancestors — multi-row SRF that traverses
@@ -9534,6 +9743,21 @@ func planPgSequenceParameters(rv parser.RangeVar, cat catalog.Catalog, sourceIdx
 	return node, b, nil
 }
 
+// typedText tells a character string from a literal, which can still be of any type.
+func typedText(e Expr) bool {
+	c, literal := e.(*StringConst)
+	return isTextLikeType(exprType(e).Name) && !(literal && c.IsUntyped())
+}
+
+// funcArgContext is the context of the arguments of a function in FROM: without siblings
+// they can still use the outer query.
+func funcArgContext(cat catalog.Catalog, lateralCtx *resolveContext) *resolveContext {
+	if lateralCtx != nil {
+		return lateralCtx
+	}
+	return &resolveContext{cat: cat, parent: planParentOf(cat)}
+}
+
 // planTSTokenType routes a FROM-clause invocation of ts_token_type(oid) into
 // a TSTokenType plan node. pg_dump's dumpTSConfig calls it with a literal
 // `'%u'::pg_catalog.oid` argument (not lateral), but the arg is still
@@ -9548,7 +9772,7 @@ func planTSTokenType(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, l
 	}
 	ctx := lateralCtx
 	if ctx == nil {
-		ctx = &resolveContext{cat: cat}
+		ctx = &resolveContext{cat: cat, parent: planParentOf(cat)}
 	}
 	arg, err := resolveExpr(tf.Args[0], ctx)
 	if err != nil {
@@ -9862,9 +10086,11 @@ func mergeSides(a, b joinSide) joinSide {
 	return sideMixed
 }
 
+// mapJoinType: an anti join of the FROM list comes from reduceOuterJoins and is a
+// LEFT join with Join.NoMatch.
 func mapJoinType(t parser.JoinType) JoinType {
 	switch t {
-	case parser.JoinLeft:
+	case parser.JoinLeft, parser.JoinAnti:
 		return JoinTypeLeft
 	case parser.JoinRight:
 		return JoinTypeRight
@@ -9872,16 +10098,6 @@ func mapJoinType(t parser.JoinType) JoinType {
 		return JoinTypeFull
 	case parser.JoinCross:
 		return JoinTypeCross
-	case parser.JoinAnti:
-		// R40/K69: reduceOuterJoins now transplants the LEFT->ANTI verdict
-		// (reduce_outer_joins.go's S9.3 rule) onto the plan tree; before
-		// this case existed it silently fell to JoinTypeInner below,
-		// which would have been wrong rows, not a no-op — the guard was
-		// never exercised because no ANTI verdict reached here until now.
-		// JoinTypeSemi is deliberately NOT added: reduceOuterJoins never
-		// produces one (grep-confirmed), so mapping it would be
-		// speculative code with no caller.
-		return JoinTypeAnti
 	default:
 		return JoinTypeInner
 	}
@@ -9909,6 +10125,8 @@ type aggregateSurface struct {
 	groupByExprQual map[string]int
 	// groupByBound has the slot of each boundGroupKey.
 	groupByBound   map[string]int
+	// groupByPruned has those of the GROUP BY items that group nothing.
+	groupByPruned map[string]bool
 	aggregateByKey map[string]aggregateBinding
 	// aggregateAmbiguous marks aggregateCallKey values claimed by more than
 	// one distinct aggregate call. The key builds its argument part on
@@ -10115,6 +10333,14 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 	}
 	nameUnnamedWindows(groupNames)
 
+	fromCtx := inputCtx
+	if agg != nil {
+		fromCtx = agg.input
+	}
+	var classes *columnClasses
+	if starPS == nil {
+		classes = newColumnClasses(s, fromCtx)
+	}
 	currentChild := child
 	currentCtx := inputCtx
 	combinedByKey := make(map[string]windowBinding)
@@ -10127,6 +10353,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 	// resolved in inputCtx: only that has the names of the relations.
 	for gi, g := range groups {
 		partition := make([]Expr, 0, len(g.calls[0].Over.PartitionBy))
+		written := make([]Expr, 0, cap(partition))
 		for _, p := range g.calls[0].Over.PartitionBy {
 			r, err := resolveExprForWindowInput(p, inputCtx, agg)
 			if err != nil {
@@ -10134,6 +10361,10 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			}
 			if holdsSet(r, cat) {
 				return nil, nil, nil, setBelow(p.Pos(), "PARTITION BY")
+			}
+			written = append(written, r)
+			if itemPinned(p, s, classes, fromCtx) || isConstantKey(r, cat) {
+				continue // make_pathkeys_for_window
 			}
 			partition = append(partition, r)
 		}
@@ -10188,6 +10419,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			Name:        groupNames[gi],
 			Child:       currentChild,
 			PartitionBy: partition,
+			partition:   written,
 			OrderBy:     order,
 			Funcs:       funcs,
 			Frame:       frame,
@@ -10238,6 +10470,9 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		relKeep, relKnown := deriveWindowRelNarrowKeep(windowChain[len(windowChain)-1], aboveNames, aboveKnown)
 		if !relKnown {
 			relKeep = nil
+		}
+		if agg != nil {
+			chargeUpperTarget(ps.costParams(), nil, child, windowKeysTarget(windowChain, agg.node))
 		}
 		built, werr := createWindowPaths(upper, windowChain, child, ps, tupleFraction, chainKeep, relKeep)
 		if werr != nil {
@@ -10887,10 +11122,14 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	groupByInputCol := map[int]int{}
 	groupByAmbiguous := map[string]bool{}
 	groupByExprQual := map[string]int{}
-	groupByBound := map[string]int{}
+	groupByBound, groupByPruned := map[string]int{}, map[string]bool{}
 	outputSchema := make(Schema, 0, len(s.GroupBy)+len(s.Targets))
 
-	for _, g := range s.GroupBy {
+	var items []GroupItem
+	// groupOrigIdx[k] is the s.GroupBy index GroupExprs[k] came from, so that
+	// buildGroupClause can match each key against ORDER BY by its written form.
+	var groupOrigIdx []int
+	for at, g := range s.GroupBy {
 		written := g
 		// GROUP BY accepts target-list aliases and positional
 		// indices (PG extension; TPC-H Q7 leans on it). Run the
@@ -10933,7 +11172,13 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		if targetNumber(g, s.Targets) < 0 && holdsSet(r, cat) {
 			return nil, nil, nil, nil, setBelow(g.Pos(), "GROUP BY")
 		}
+		// A key that is there already groups nothing more (pathkey_is_redundant).
 		idx := len(outputSchema)
+		if s.GroupingSets == nil && !targetIsVolatile(r, cat) {
+			if same := slices.IndexFunc(groupExprs, func(e Expr) bool { return exprEqual(e, r) }); same >= 0 {
+				idx = same
+			}
+		}
 		key := parserExprKey(g)
 		// M0125-0044: two GROUP BY items can collide on one qualifier-blind key
 		// — d1.d_year and d2.d_year over a self-joined date_dim both hash to
@@ -10975,7 +11220,19 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		if err := checkEqualityType(r, written.Pos()); err != nil {
 			return nil, nil, nil, nil, err
 		}
+		item := GroupItem{Key: idx, Input: -1, Target: targetNumber(g, s.Targets), Expr: r}
+		if slices.ContainsFunc(s.Targets[:max(item.Target, 0)], func(t parser.ResTarget) bool { _, star := t.Expr.(*parser.StarExpr); return star }) {
+			item.Target = -1
+		}
+		if c, ok := r.(*ColumnRef); ok {
+			item.Input = c.Index
+		}
+		items = append(items, item)
+		if idx < len(groupExprs) {
+			continue
+		}
 		groupExprs = append(groupExprs, r)
+		groupOrigIdx = append(groupOrigIdx, at)
 		outputSchema = append(outputSchema, SchemaColumn{Name: groupExprName(r), Type: exprType(r)})
 	}
 
@@ -10994,21 +11251,12 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	// (src/backend/parser/parse_agg.c) validates the target list before this
 	// pruning runs — a key column that pruning dropped still proves the
 	// dependency.
-	// M0145-0008d: groupOrigIdx[k] is the s.GroupBy index GroupExprs[k] came
-	// from, carried through the pruning below so buildGroupClause can match
-	// each surviving key against ORDER BY by its written form.
-	var groupOrigIdx []int
-	if len(groupExprs) == len(s.GroupBy) {
-		groupOrigIdx = make([]int, len(groupExprs))
-		for i := range groupOrigIdx {
-			groupOrigIdx[i] = i
-		}
-	}
 	originalGroupInputCols := map[int]bool{}
 	for inputIdx := range groupByInputCol {
 		originalGroupInputCols[inputIdx] = true
 	}
 	prunedInputCols := map[int]bool{}
+	classes := newColumnClasses(s, inputCtx)
 	// GROUPING(...) calls and grouping sets both depend on the full column set,
 	// so neither can coexist with pruning (initsplan.c:426).
 	if s.GroupingSets == nil && len(groupingCalls) == 0 {
@@ -11022,7 +11270,13 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 			if pass == 0 {
 				keep, pruned = pruneUselessGroupByColumns(groupExprs, inputCtx, cat)
 			} else {
-				keep, pruned = redundantConstGroupKeys(groupExprs, s, inputCtx)
+				shown := make([]bool, len(groupExprs))
+				for _, it := range items {
+					if it.Key >= 0 && it.Target >= 0 {
+						shown[it.Key] = true
+					}
+				}
+				keep, pruned = redundantConstGroupKeys(groupExprs, classes, shown, cat)
 			}
 			if keep != nil {
 				// Remap slot indices: kept item i moves to slot oldToNew[i]. PG
@@ -11076,6 +11330,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 						groupByBound[key] = oldToNew[old]
 					} else {
 						delete(groupByBound, key)
+						groupByPruned[key] = true
 					}
 				}
 				for inputIdx, old := range groupByInputCol {
@@ -11087,6 +11342,11 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 				}
 				for k := range pruned {
 					prunedInputCols[k] = true
+				}
+				for i := range items {
+					if items[i].Key >= 0 {
+						items[i].Key = oldToNew[items[i].Key]
+					}
 				}
 			}
 		}
@@ -11297,10 +11557,14 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		GroupingMasks: groupingMasks,
 		// EXPLAIN-only: the GROUPING(...) arguments' group slots.
 		GroupingMaskSlots: groupingMaskSlots,
+		DroppedAggs:       inputCtx.droppedAggs,
+	}
+	if gsSets == nil {
+		aggNode.Written = items
 	}
 	// M0146-0102: every GROUP BY key was constant-pinned and pruned — PG's
 	// keyless grouped aggregate, which emits no row over empty input.
-	if len(groupExprs) == 0 && len(s.GroupBy) > 0 && gsSets == nil && len(prunedInputCols) > 0 {
+	if len(groupExprs) == 0 && len(s.GroupBy) > 0 && gsSets == nil {
 		aggNode.GroupedNoKeys = true
 	}
 	// M0146-0101: the GROUP BY items pruned above, for the uniqueness proof.
@@ -11326,6 +11590,17 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	// unknown). Assert-only, no plan mutation.
 	stampAggregateInputTarget(aggNode, nil)
 
+	for i := range plannedAggs {
+		a := &plannedAggs[i]
+		for j := range a.OrderBy {
+			a.OrderBy[j].Constant = classes.constantKey(a.OrderBy[j].Expr, cat)
+		}
+		if a.Distinct {
+			for _, arg := range aggregateArgExprs(a) {
+				a.constantArgs = append(a.constantArgs, classes.constantKey(arg, cat))
+			}
+		}
+	}
 	outputCtx := newResolveContext(nil, outputSchema, inputCtx.settings)
 	// A-01(ii) cut 2: derived stage contexts inherit the statement scope
 	// (see buildWindowStage).
@@ -11338,6 +11613,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		groupByAmbiguous:       groupByAmbiguous,
 		groupByExprQual:        groupByExprQual,
 		groupByBound:           groupByBound,
+		groupByPruned:          groupByPruned,
 		aggregateByKey:         aggByKey,
 		aggregateAmbiguous:     aggAmbiguous,
 		aggregateByKeyQual:     aggByKeyQual,
@@ -11661,6 +11937,13 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 	if idx, ok := agg.groupSlot(e); ok {
 		return &ColumnRef{pos: e.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
 	}
+	if len(agg.groupByPruned) > 0 && agg.groupByPruned[boundGroupKey(e, agg.input)] {
+		// It is grouped (check_ungrouped_columns), but it is a constant since a
+		// subquery has been pulled up.
+		if r, err := resolveExpr(e, agg.input); err == nil && !readsOwnRow(r) {
+			return r, nil
+		}
+	}
 	switch x := e.(type) {
 	case *starItem:
 		out, missing := agg.groupedColumns(x.value, 0)
@@ -11678,7 +11961,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 	case *parser.TypedStringLit:
 		return &TypedStringLit{pos: x.Pos(), Type: x.Type, Value: x.Value}, nil
 	case *parser.IntervalLit:
-		return &IntervalLit{pos: x.Pos(), Value: x.Value, Unit: x.Unit, Qualified: x.Qualified, HasPrec: x.HasPrec, Prec: x.Prec, PreComputed: x.PreComputed, PreMonths: x.PreMonths, PreDays: x.PreDays, PreMicros: x.PreMicros}, nil
+		return &IntervalLit{pos: x.Pos(), Value: x.Value, Unit: x.Unit, Qualified: x.Qualified, HasPrec: x.HasPrec, Prec: x.Prec, Typmod: x.Typmod, PreComputed: x.PreComputed, PreMonths: x.PreMonths, PreDays: x.PreDays, PreMicros: x.PreMicros}, nil
 	case *parser.SubqueryExpr:
 		return planSubqueryExpr(x, buildHavingParentCtx(agg))
 	case *parser.ArraySubqueryExpr:
@@ -11745,11 +12028,11 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := checkArrayOperator(agg.cat, x.Pos(), parser.OpEq, lv, rv); err != nil {
 			return nil, err
 		}
-		if err := coerceLiterals(agg.cat, x.Pos(), "=", &lv, &rv); err != nil {
+		if err := coerceDistinct(agg.cat, x.Pos(), &lv, &rv); err != nil {
 			return nil, err
 		}
 		lv, rv = coerceComparisonOperands(lv, rv)
-		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
+		return newIsDistinct(x.Pos(), lv, rv, x.Negated), nil
 	case *parser.RowExpr:
 		row := &RowExpr{pos: x.Pos(), Constructor: true}
 		for _, elem := range x.Elems {
@@ -11765,7 +12048,8 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}, nil
+		e := &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}
+		return e, checkExtract(e, agg.cat)
 	case *parser.NullConst:
 		return &NullConst{pos: x.Pos(), Type: unknownType()}, nil
 	case *parser.BooleanConst:
@@ -11803,6 +12087,10 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			}
 			return out, nil
 		}
+		if name, ok := pulledOutputName(x, agg.input); ok && !isCol && !agg.groupByPruned[boundGroupKey(x, agg.input)] {
+			return nil, &PlanError{Pos: x.Pos(), Code: "42803",
+				Message: fmt.Sprintf("column %q must appear in the GROUP BY clause or be used in an aggregate function", name)}
+		}
 		if !isCol && !readsOwnRow(resolved) {
 			return resolved, nil // a merged column or a row of an outer query
 		}
@@ -11814,7 +12102,10 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			if idx = agg.dependentSlot(col); idx >= 0 {
 				return &ColumnRef{pos: x.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
 			}
-			colName := agg.columnName(col)
+			colName, ok := pulledOutputName(x, agg.input)
+			if !ok {
+				colName = agg.columnName(col)
+			}
 			return nil, &PlanError{
 				Pos:     x.Pos(),
 				Code:    "42803",
@@ -11842,7 +12133,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := checkArrayOperator(agg.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		}
-		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
+		if ok, err := markRowCompareSublink(agg.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		} else if ok {
 			// No operand coercion: the row is compared element by element.
@@ -11871,7 +12162,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(x.Pos(), x.Op, l, r); ok {
+		if e, ok := rangeOpCall(agg.cat, x.Pos(), x.Op, l, r); ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
@@ -11898,6 +12189,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		}
 		return &UnaryOp{pos: x.Pos(), Op: x.Op, Operand: op}, nil
 	case *parser.CastExpr:
+		if e, err := castArrayConstructor(agg.cat, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); e != nil || err != nil {
+			return e, err
+		}
 		// M0097-0003: emit CastExpr so the executor can coerce at runtime.
 		operand, err := resolveExprAfterAggregate(x.Operand, agg)
 		if err != nil {
@@ -12005,12 +12299,13 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		rangeBoundCall(fc, agg.cat)
-		if err := resolveMathCall(fc, x.Name, agg.cat); err != nil {
+		if err := resolveMathCall(fc, x, agg.cat); err != nil {
 			return nil, err
 		}
 		if err := coerceCommonArgs(agg.cat, fc); err != nil {
 			return nil, err
 		}
+		regconfigArg(fc)
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
 			return nil, err
 		}
@@ -12159,7 +12454,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if e, ok, err := resolveOverloadedOperator(win.input.cat, x.Pos(), x.Op, l, r); ok || err != nil {
 			return e, err
 		}
-		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
+		if ok, err := markRowCompareSublink(win.input.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		} else if ok {
 			// No operand coercion: the row is compared element by element.
@@ -12188,7 +12483,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(x.Pos(), x.Op, l, r); ok {
+		if e, ok := rangeOpCall(win.input.cat, x.Pos(), x.Op, l, r); ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
@@ -12215,6 +12510,9 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		}
 		return &UnaryOp{pos: x.Pos(), Op: x.Op, Operand: op}, nil
 	case *parser.CastExpr:
+		if e, err := castArrayConstructor(win.input.cat, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); e != nil || err != nil {
+			return e, err
+		}
 		// M0097-0003: emit CastExpr so the executor can coerce at runtime.
 		operand, err := resolveExprAfterWindow(x.Operand, win)
 		if err != nil {
@@ -12228,9 +12526,10 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}, nil
+		e := &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}
+		return e, checkExtract(e, win.input.cat)
 	case *parser.CaseExpr:
-		out := &CaseExpr{pos: x.Pos()}
+		out := &CaseExpr{pos: x.Pos(), PlaceHolder: x.PlaceHolder}
 		if x.Operand != nil {
 			op, err := resolveExprAfterWindow(x.Operand, win)
 			if err != nil {
@@ -12265,7 +12564,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			return nil, err
 		}
 		coerceCaseOperands(out)
-		return out, nil
+		return out, coerceCaseResults(win.input.cat, out)
 	case *parser.FuncCall:
 		if x.Over != nil {
 			k := windowCallKey(x)
@@ -12295,12 +12594,13 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star}
 		rangeBoundCall(fc, win.input.cat)
-		if err := resolveMathCall(fc, x.Name, win.input.cat); err != nil {
+		if err := resolveMathCall(fc, x, win.input.cat); err != nil {
 			return nil, err
 		}
 		if err := coerceCommonArgs(win.input.cat, fc); err != nil {
 			return nil, err
 		}
+		regconfigArg(fc)
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
 			return nil, err
 		}
@@ -12324,7 +12624,8 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if x.Subquery != nil {
 			return planInExpr(x, win.input)
 		}
-		out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}
+		out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray}
+		spliceCastArray(x, out)
 		if err := coerceListLiterals(win.input.cat, out); err != nil {
 			return nil, err
 		}
@@ -12355,11 +12656,11 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		if err != nil {
 			return nil, err
 		}
-		if err := coerceLiterals(win.input.cat, x.Pos(), "=", &lv, &rv); err != nil {
+		if err := coerceDistinct(win.input.cat, x.Pos(), &lv, &rv); err != nil {
 			return nil, err
 		}
 		lv, rv = coerceComparisonOperands(lv, rv)
-		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
+		return newIsDistinct(x.Pos(), lv, rv, x.Negated), nil
 	}
 	if c, err := resolvedOperands(e, func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) }); c != nil || err != nil {
 		if err != nil {
@@ -12465,7 +12766,7 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 		return nil, err
 	}
 	out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp,
-		Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}
+		Quantified: x.Quantified, SplicedArray: x.SplicedArray}
 	out.List = make([]Expr, len(x.List))
 	for i, e := range x.List {
 		r, err := resolveExprAfterAggregate(e, agg)
@@ -12480,6 +12781,7 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 	if err := checkArrayList(agg.cat, x, op, out.List); err != nil {
 		return nil, err
 	}
+	spliceCastArray(x, out)
 	if err := coerceListLiterals(agg.cat, out); err != nil {
 		return nil, err
 	}
@@ -13083,6 +13385,12 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			}
 			withinGroupKeys = append(withinGroupKeys, k)
 		}
+		if (name == "percentile_cont" || name == "percentile_disc") && argExpr != nil && argExpr2 == nil && len(withinGroupKeys) == 1 {
+			call := &FuncCall{pos: fc.Pos(), Args: []Expr{argExpr, withinGroupKeys[0].Expr}}
+			if err := checkBuiltinCall(call, fc.Name, false, cat); err != nil {
+				return AggregateCall{}, err
+			}
+		}
 		// Validate: collation mismatch between direct arg and WITHIN GROUP ORDER BY key.
 		// PostgreSQL rejects "rank('adam'::text collate "C") within group (order by x collate "POSIX")".
 		// M0097-0127.
@@ -13335,6 +13643,24 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 				}
 				extraArgs = append(extraArgs, ea)
 			}
+			collected := false
+			if len(withinGroupKeys) == 0 {
+				args := make([]Expr, 0, len(fc.Args))
+				for _, a := range append([]Expr{argExpr, argExpr2}, extraArgs...) {
+					if a != nil {
+						args = append(args, a)
+					}
+				}
+				if args, collected, err = collectVariadic(ua, args, fc.ExplicitArray(), fc.Pos()); err != nil {
+					return AggregateCall{}, err
+				}
+				if collected {
+					argExpr, argExpr2, extraArgs = args[0], nil, nil
+					if len(args) > 1 {
+						argExpr2, extraArgs = args[1], args[2:]
+					}
+				}
+			}
 			transOps, finalOps := userAggOps(ua, cat)
 			return AggregateCall{
 				userTransOps:       transOps,
@@ -13344,7 +13670,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 				Arg:                argExpr,
 				Arg2:               argExpr2,
 				ExtraArgs:          extraArgs,
-				ExplicitArray:      fc.ExplicitArray(),
+				ExplicitArray:      collected || fc.ExplicitArray(),
 				Distinct:           fc.Distinct,
 				Type:               outType,
 				Filter:             filterExpr,
@@ -13869,7 +14195,7 @@ func planIndexScanFromWhereShape(where parser.Expr, ctx *resolveContext, cat cat
 		Key:        resolvedKey,
 		schema:     ctx.schema,
 		SmallDim:   smallDimensionTag(cat, tbl),
-		UniqueKeys: uniqueKeyColumnSets(cat, tbl),
+		UniqueKeys: uniqueKeyColumnSets(cat, tbl), exprKeys: exprKeysOf(cat, tbl),
 	}, true, nil
 }
 
@@ -13988,7 +14314,7 @@ func trySAOPIndexScan(ix *parser.InExpr, tbl *catalog.Table, ctx *resolveContext
 		SAOPKeys:   keys,
 		schema:     ctx.schema,
 		SmallDim:   smallDimensionTag(cat, tbl),
-		UniqueKeys: uniqueKeyColumnSets(cat, tbl),
+		UniqueKeys: uniqueKeyColumnSets(cat, tbl), exprKeys: exprKeysOf(cat, tbl),
 	}, true, nil
 }
 
@@ -14016,7 +14342,7 @@ func trySAOPIndexScan(ix *parser.InExpr, tbl *catalog.Table, ctx *resolveContext
 // ("when unsure, do NOT rewrite", brief invariant) — leaving the ordinary
 // Aggregate path byte-identical. Only min() (ASC sortop) is rewritten; max()
 // (the DESC/Backward half) is Slice 2 and explicitly rejected.
-func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) (Node, bool, error) {
+func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) (node Node, byCost, ok bool, err error) {
 	// Gating, mirroring planagg.c:87-137. Also reject LIMIT / OFFSET because
 	// planSelect applies those ABOVE the point this hook early-returns; a
 	// rewritten Result would silently skip them. ORDER BY and SELECT DISTINCT
@@ -14029,7 +14355,7 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 	if s.With != nil || len(s.GroupBy) > 0 || s.GroupingSets != nil ||
 		s.Having != nil || len(s.WindowClause) > 0 ||
 		s.Limit != nil || s.Offset != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	// M0148-0001c slices (b)/(c): the tlist length is NOT a planagg.c gate. It
 	// loops the min/max aggs of root->agginfos (planagg.c:160-183, one InitPlan
@@ -14048,16 +14374,16 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 	for i, t := range s.Targets {
 		if mm, isMM := strictMinMaxTarget(t.Expr); isMM {
 			if own, err := ownAggCall(mm, ctx, cat); err != nil || own != parser.Expr(mm) {
-				return nil, false, err // an outer query's aggregate
+				return nil, false, false, err // an outer query's aggregate
 			}
 			aggIdx = append(aggIdx, i)
 		} else if fc, isCall := t.Expr.(*parser.FuncCall); isCall &&
 			(strings.EqualFold(fc.Name.Name, "min") || strings.EqualFold(fc.Name.Name, "max")) {
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 	}
 	if len(aggIdx) == 0 {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	// planagg.c:121-137: the jointree must collapse to ONE RTE_RELATION. The
 	// FROM must therefore be a single plain relation — NOT a subquery, table
@@ -14067,17 +14393,17 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 	// `catalog.Table{Name: rv.Alias}`) would be mislabelled as a heap relation
 	// and scanned as an empty/incorrect table.
 	if len(s.From) != 1 || s.From[0].Subquery != nil || s.From[0].TableFunc != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	rv := s.From[0]
 	if rv.Schema == "" {
 		if ce := lookupPlannedCTE(cat, rv.Name); ce != nil {
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 	}
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 	if !ok || tbl.View != nil || tbl.IsMatView {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	// Partitioned parents store no rows (planIndexScanFromWhere:8316), so
 	// the rule arms' fresh scans over tbl would be wrong. The subquery
@@ -14097,10 +14423,9 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 	}
 	// The rewrite's own scans read local storage.
 	for _, m := range append([]*catalog.Table{tbl}, members...) {
-		if m.ForeignServerName != "" {
-			return nil, false, nil
-		}
+		searchOnly = searchOnly || m.ForeignServerName != ""
 	}
+	byCost = searchOnly
 	refname := rv.Alias
 	if refname == "" {
 		refname = tbl.Name
@@ -14125,7 +14450,7 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		}
 		e, ok := minmaxTListSurvivor(t.Expr, ctx)
 		if !ok {
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 		survivors[i] = e
 	}
@@ -14143,17 +14468,24 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		t := s.Targets[ai]
 		fc, isCall := t.Expr.(*parser.FuncCall)
 		if !isCall {
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 		init, sc, ok, berr := buildMinMaxInitPlan(s, cat, ctx, tbl, members, refname, fc, &t, searchOnly)
 		if berr != nil {
-			return nil, false, berr
+			return nil, false, false, berr
 		}
 		if !ok {
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 		initExprs = append(initExprs, init)
 		aggCols = append(aggCols, sc)
+		// Without an index for the order the aggregation is usually cheaper, and
+		// the index of an expression has to be read with its table.
+		arg, _ := resolveExpr(fc.Args[0], ctx)
+		_, isCol := arg.(*ColumnRef)
+		if sq, isSub := init.(*SubqueryExpr); isSub && (sq.ParamInitPlan || !minmaxPlanPresorted(sq.Plan) || !isCol && !isConstantExpr(arg)) {
+			byCost = true
+		}
 	}
 	// ---- gate tail: assemble the rewritten top node (createplan.c:2546-2612
 	// create_minmaxagg_plan) ----
@@ -14161,7 +14493,7 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		res := &Result{pos: pos, Targets: []Expr{initExprs[0]},
 			schema: Schema{{Name: aggCols[0].Name, Type: aggCols[0].Type}}}
 		chargeMinMaxResult(res, initExprs)
-		return res, true, nil
+		return res, byCost, true, nil
 	}
 	resTargets := make([]Expr, 0, len(s.Targets))
 	resSchema := make(Schema, 0, len(s.Targets))
@@ -14214,10 +14546,10 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		// Const-only extras: the childless Result emits them in its one row.
 		// PG adds the ProjectSet only when the tlist holds a set-returning
 		// expr (createplan.c's tlist SRF split), so no ProjectSet here.
-		return res, true, nil
+		return res, byCost, true, nil
 	}
 	return &ProjectSet{pos: pos, Child: res, SrfCols: srfCols,
-		OtherExprs: other, schema: psSchema}, true, nil
+		OtherExprs: other, schema: psSchema}, byCost, true, nil
 }
 
 // buildMinMaxInitPlan implements build_minmax_path (planagg.c:316-448) for ONE
@@ -14270,7 +14602,12 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 	// over a column like min(x + 1) — keeps the ordinary Aggregate path.
 	argCR, isColumn := argExpr.(*ColumnRef)
 	if !isColumn && !isConstantExpr(argExpr) {
-		return nil, SchemaColumn{}, false, nil
+		// An expression can be read in order from an index on it, which the path
+		// search finds.
+		if !slices.ContainsFunc(plannerIndexes(cat, tbl), func(idx *catalog.Index) bool { return slices.Contains(idx.Columns, "") }) {
+			return nil, SchemaColumn{}, false, nil
+		}
+		searchOnly = true
 	}
 	// Hoisted so the column and constant branches (below) can both assign them
 	// and the shared top-level wrap can read them.
@@ -14323,17 +14660,18 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 	}
 
 	if searchOnly {
-		// A partitioned parent (M0148-0001c3a5 (a)): only the subquery the
+		// A partitioned parent (M0148-0001c3a5 (a)) or a foreign table: only the subquery the
 		// path search plans over the appendrel, presorted, or no rewrite.
-		if !isColumn || correlated {
+		if isColumn {
+			colType = argCR.Type
+			if col, ok := cat.LookupColumn(tbl, argCR.Name); ok {
+				colType = col.Type
+			}
+		} else if colType = exprType(argExpr); colType.Name == "" || isConstantExpr(argExpr) {
 			return nil, SchemaColumn{}, false, nil
 		}
-		colType = argCR.Type
-		if col, ok := cat.LookupColumn(tbl, argCR.Name); ok {
-			colType = col.Type
-		}
-		planned, presorted, ok := planMinMaxSubqueryViaSearch(s, ctx, cat, fc.Args[0], isMax)
-		if !ok || !presorted {
+		planned, ok := planPresortedMinMaxSubquery(s, ctx, cat, fc.Args[0], isMax)
+		if !ok {
 			return nil, SchemaColumn{}, false, nil
 		}
 		inner = planned
@@ -14596,6 +14934,15 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 				schema: Schema{{Name: argCR.Name, Type: colType, SourceTableIdx: 1}}}
 			inner = &Limit{pos: pos, Child: proj, Limit: &IntegerConst{pos: pos, Value: 1}}
 		}
+		if inner == nil && correlated && len(members) == 0 {
+			// The aggregation, which reads the rows of one outer row, is often
+			// cheaper: rewriteMinMaxAggregates has them compared.
+			planned, ok := planPresortedMinMaxSubquery(s, ctx, cat, fc.Args[0], isMax)
+			if !ok {
+				return nil, SchemaColumn{}, false, nil
+			}
+			inner = planned
+		}
 		if inner == nil && !correlated && len(members) == 0 {
 			// M0148-0001c3a5 (a): build_minmax_path plans the subquery
 			// through query_planner — every index path the search knows,
@@ -14690,6 +15037,19 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 // order and Backward reverses it, so a DESC column flips the flag: `max(x)`
 // over `(x desc)` is a FORWARD scan. (Before M0148-0001c (c2) the flag was
 // isMax alone, and `max(x)` over a DESC index returned the minimum.)
+// planPresortedMinMaxSubquery is the cheapest presorted plan of the search, which
+// build_minmax_path takes also where a sort is cheaper; add_path compares it with
+// the aggregation.
+func planPresortedMinMaxSubquery(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog, arg parser.Expr, isMax bool) (Node, bool) {
+	planned, presorted, ok := planMinMaxSubqueryViaSearch(s, ctx, cat, arg, isMax)
+	if ok && !presorted && ctx.settings.EnableSort {
+		unsorted := *ctx
+		unsorted.settings.EnableSort = false
+		planned, presorted, ok = planMinMaxSubqueryViaSearch(s, &unsorted, cat, arg, isMax)
+	}
+	return planned, ok && presorted
+}
+
 // planMinMaxSubqueryViaSearch is build_minmax_path's subquery planned by the
 // path search: `SELECT <arg> FROM <from> WHERE <arg> IS NOT NULL [AND
 // <where>] ORDER BY <arg> [DESC] LIMIT 1` (planagg.c:362-420: the NullTest
@@ -14714,6 +15074,9 @@ func planMinMaxSubqueryViaSearch(s *parser.SelectStmt, ctx *resolveContext, cat 
 		Where:     where,
 		OrderBy:   []parser.SortBy{{Expr: arg, Desc: isMax}},
 		Limit:     &parser.IntegerConst{Value: 1},
+	}
+	if st := planStateOf(cat); st != nil {
+		st.localFinal = sub
 	}
 	n, err := planSelectWithParent(sub, cat, ctx, ctx.settings, rtableScopeFrom(ctx))
 	if err != nil || n == nil || len(n.Output()) != 1 {
@@ -15836,7 +16199,7 @@ func tryRangeIndexScan(where parser.Expr, tbl *catalog.Table, ctx *resolveContex
 		HighOp:     hiOp,
 		schema:     ctx.schema,
 		SmallDim:   smallDimensionTag(cat, tbl),
-		UniqueKeys: uniqueKeyColumnSets(cat, tbl),
+		UniqueKeys: uniqueKeyColumnSets(cat, tbl), exprKeys: exprKeysOf(cat, tbl),
 	}
 	// M0134-0001 S4 (class 8): the range scan now implements its bound with the
 	// ORIGINAL operator — strict bounds stop EXCLUSIVELY (see btree
@@ -15898,6 +16261,8 @@ func defaultMarkerReplacement(cat catalog.Catalog, tbl *catalog.Table, ordinal i
 			return &parser.FuncCall{
 				Name: parser.ObjectName{Name: "nextval"},
 				Args: []parser.Expr{&parser.IntegerConst{Value: int64(seq.OID)}},
+				// tells a NextValueExpr from the default of a serial column
+				SQLSyntax: col.IdentityColumn,
 			}
 		}
 	}
@@ -16026,6 +16391,15 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 			colIndex = append(colIndex, i)
 		}
 	}
+	limit := len(colIndex)
+	if len(s.Columns) > 0 {
+		limit = explicitColCount
+	}
+	for _, r := range s.Rows {
+		if len(r) > limit {
+			return &PlanError{Pos: r[limit].Pos(), Code: "42601", Message: "INSERT has more expressions than target columns"}
+		}
+	}
 	// M0103-0007 rung 17: expand `INSERT … DEFAULT VALUES` into a
 	// single row of DefaultMarkers sized to colIndex so the existing
 	// substitution loop below handles it uniformly with the explicit
@@ -16100,10 +16474,39 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 	return nil
 }
 
+// insertValuesCost is the estimate for the VALUES of an INSERT: they have all columns
+// of the table, a dropped one as an int4.
+func insertValuesCost(n *Values, tbl *catalog.Table, ps PlannerSettings) PlanCost {
+	schema := make(Schema, len(tbl.Columns))
+	for i, c := range tbl.Columns {
+		if schema[i].Type = c.Type; c.Dropped {
+			schema[i].Type = catalog.Type{Name: "int4"}
+		}
+	}
+	cost := DeriveLegacyDisplayCost(n, int64(len(n.Rows)))
+	cp := ps.costParams()
+	// The defaults are in the target list, and all values if there is only one row.
+	from := n.defaultsFrom
+	if len(n.Rows) == 1 {
+		from = 0
+	} else if from == 0 {
+		from = math.MaxInt
+	}
+	for _, r := range n.Rows {
+		for i := from; i < len(r); i++ {
+			s, p := targetExprOps(r[i])
+			cost.StartupCost += s * cp.cpuOperatorCost
+			cost.TotalCost += (s + p) * cp.cpuOperatorCost
+		}
+	}
+	cost.PlanWidth, cost.CostSet = TupleWidth(schema), true
+	return cost
+}
+
 func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, error) {
 	// A-01(ii) cut 2: the WITH list, the SELECT source, and every VALUES
 	// cell sublink allocate from the statement scope.
-	restore, dmlPlans, err := preplanWithClause(s.With, nil, cat, ps, scope)
+	restore, dmlPlans, err := preplanWithClause(s.With, s, cat, ps, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -16340,12 +16743,21 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		if len(s.Rows) == 0 {
 			return nil, &PlanError{Pos: s.Pos(), Code: "42601", Message: "INSERT requires at least one row"}
 		}
+		// The analyzer has refused such rows, except in WITH, where it does not run.
+		for _, r := range s.Rows {
+			if len(r) != len(s.Rows[0]) && len(r) > 0 {
+				return nil, &PlanError{Pos: r[0].Pos(), Code: "42601", Message: "VALUES lists must all be the same length"}
+			}
+		}
 		rows := make([][]Expr, 0, len(s.Rows))
 		joined := colIndex
 		for _, r := range s.Rows {
 			// Short rows padded with DefaultMarker in rewriteInsertDefaultMarkers.
-			if len(r) != len(colIndex) {
-				return nil, &PlanError{Pos: s.Pos(), Code: "42601", Message: "VALUES lists must all be the same length"}
+			switch n := len(colIndex); {
+			case len(r) > n:
+				return nil, &PlanError{Pos: r[n].Pos(), Code: "42601", Message: "INSERT has more expressions than target columns"}
+			case len(r) < n:
+				return nil, &PlanError{Pos: posOf(s.ColumnPos, len(r), s.Pos()), Code: "42601", Message: "INSERT has more target columns than expressions"}
 			}
 			row := make([]Expr, 0, len(r))
 			for i, e := range r {
@@ -16388,7 +16800,9 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 				rows[i] = append(rows[i], pe)
 			}
 		}
-		source = &Values{pos: s.Pos(), Rows: rows, schema: insertValuesSchema(tbl, colIndex), defaultsFrom: written}
+		values := &Values{pos: s.Pos(), Rows: rows, schema: insertValuesSchema(tbl, colIndex), defaultsFrom: written}
+		values.PlanCost = insertValuesCost(values, tbl, ps)
+		source = values
 	}
 	insert := &Insert{pos: s.Pos(), Table: tbl, RTID: targetRTID, Source: source, ColumnIndex: colIndex, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames, Foreign: foreign, Uncertain: values.uncertain}
 	insert.CheckRole, insert.CheckRoleSet = viewCheckRole(d.chain)
@@ -17002,7 +17416,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	// A-01(ii) cut 2 (F5): the WITH list, the FROM list, the target
 	// scan, and every SET / WHERE / RETURNING sublink allocate from
 	// the statement scope.
-	restore, dmlPlans, err := preplanWithClause(s.With, nil, cat, ps, scope)
+	restore, dmlPlans, err := preplanWithClause(s.With, s, cat, ps, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -17212,7 +17626,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	ps.KeepAppendRelsWhole = true
 	// A-01(ii) cut 2 (F5): same scope treatment as planUpdate (see it for
 	// the target-scan note).
-	restore, dmlPlans, err := preplanWithClause(s.With, nil, cat, ps, scope)
+	restore, dmlPlans, err := preplanWithClause(s.With, s, cat, ps, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -17403,7 +17817,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	ps.KeepAppendRelsWhole = true
 	// A leading WITH (M0146-0085): its CTEs are visible to the USING source,
 	// ON and WHEN clauses; data-modifying ones run first, as for DELETE.
-	restore, dmlPlans, err := preplanWithClause(s.With, nil, cat, ps, scope)
+	restore, dmlPlans, err := preplanWithClause(s.With, s, cat, ps, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -17750,8 +18164,10 @@ func resolveTargets(targets []parser.ResTarget, ctx *resolveContext) ([]Expr, Sc
 			schema = append(schema, cols...)
 			continue
 		}
-		expr, err := resolveExpr(t.Expr, ctx)
-		if err != nil {
+		expr, err := ctx.resolved[t.Expr], error(nil)
+		if expr != nil {
+			delete(ctx.resolved, t.Expr)
+		} else if expr, err = resolveExpr(t.Expr, ctx); err != nil {
 			return nil, nil, err
 		}
 		name, typ := targetMeta(expr, t)
@@ -18244,6 +18660,9 @@ func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	// TypedStringLit `int2 'value'`: column name is the type name.
 	// Matches PostgreSQL's FigureColname() for `type 'string'` syntax. M0097-0003.
 	if tsl, ok := e.(*TypedStringLit); ok {
+		if strings.EqualFold(tsl.Type, "decimal") {
+			return "numeric", exprType(e)
+		}
 		return tsl.Type, exprType(e)
 	}
 	// IntervalLit `interval '1 day'` (SQL-standard `interval 'N' unit` syntax,
@@ -18434,6 +18853,7 @@ func EncodeCastTypmod(typeName string, args []int64) int64 {
 // For numeric(P,S), returns (P<<16)|S so the executor can decode both.
 // For other types, returns Typmods[0] if present (existing behaviour).
 func encodeTypmod(typeName string, typmods []int64) int64 {
+	typeName = strings.TrimRight(typeName, "[]")
 	if len(typmods) > 0 && typmods[0] == 0 && isFractionalSecondsType(typeName) {
 		return castTypmodZeroPrecision
 	}
@@ -18485,6 +18905,9 @@ func castTargetLabel(t string) string {
 	}
 	return t
 }
+
+// TypeofName is the name of the type for a message.
+func TypeofName(t catalog.Type) string { return pgTypeofDisplayName(t) }
 
 // pgTypeofDisplayName maps a planner type name to the display name pg_typeof returns.
 // Mirrors PostgreSQL's format_type_be for common types. M0097-0035.
@@ -18618,7 +19041,7 @@ func foldPgCollationFor(arg Expr, cat catalog.Catalog, ctx *resolveContext, pos 
 	case "text", "varchar", "character varying", "bpchar", "character":
 		// Every collatable base type goopg models seeds pg_type.typcollation
 		// as "default" (postgres/src/include/catalog/pg_type.dat).
-		return &StringConst{Value: "default"}, nil
+		return &StringConst{Value: `"default"`}, nil
 	case "name":
 		// pg_type.dat pins name's typcollation to "C" specifically.
 		return &StringConst{Value: "C"}, nil
@@ -18767,6 +19190,7 @@ func sumResultType(t catalog.Type) catalog.Type {
 // declared arguments, so a cast's result column keeps its typmod as PG's
 // exprTypmod reports it for a length-coercion. Types with no typmod get none.
 func castTypmodArgs(typeName string, typmod int64) []int64 {
+	typeName = strings.TrimRight(typeName, "[]")
 	if typmod == castTypmodZeroPrecision && isFractionalSecondsType(typeName) {
 		return []int64{0}
 	}
@@ -18905,7 +19329,7 @@ func exprType(e Expr) catalog.Type {
 	case *ReturningExpr:
 		return exprType(x.Arg)
 	case *IntervalLit:
-		return catalog.Type{Name: "interval"}
+		return x.resultType()
 	case *TypedStringLit:
 		// Typed string literals carry their explicit type (e.g. int2 '2').
 		// Return it so downstream type inference (BinaryOp etc.) can use it.
@@ -19056,6 +19480,9 @@ func exprType(e Expr) catalog.Type {
 			if lt.Name == "bytea" || rt.Name == "bytea" {
 				return catalog.Type{Name: "bytea"}
 			}
+			if lt.Name == "tsvector" && !typedText(x.Right) || rt.Name == "tsvector" && !typedText(x.Left) {
+				return catalog.Type{Name: "tsvector"}
+			}
 			return catalog.Type{Name: "text"}
 		case parser.OpAnd, parser.OpOr, parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe, parser.OpLike, parser.OpNotLike,
 			parser.OpILike, parser.OpNotILike, parser.OpRegexMatch, parser.OpRegexIMatch, parser.OpRegexNoMatch, parser.OpRegexINoMatch,
@@ -19096,6 +19523,9 @@ func exprType(e Expr) catalog.Type {
 		// take the first branch's type as the representative.
 		if len(x.Whens) > 0 {
 			t := exprType(x.Whens[0].Then)
+			if x.PlaceHolder {
+				return t
+			}
 			if t.Name != "unknown" && t.Name != "" {
 				results := make([]Expr, 0, len(x.Whens)+1)
 				for _, w := range x.Whens {
@@ -19113,7 +19543,7 @@ func exprType(e Expr) catalog.Type {
 		}
 		return catalog.Type{Name: "unknown"}
 	case *ExtractExpr:
-		return catalog.Type{Name: "int8"}
+		return catalog.Type{Name: "numeric"}
 	case *InExpr, *ExistsExpr, *IsNullExpr, *IsBoolExpr, *IsDistinctFromExpr:
 		// IN / ANY / ALL, EXISTS, IS [NOT] NULL, IS [NOT] TRUE/FALSE/UNKNOWN
 		// and IS [NOT] DISTINCT FROM are boolean predicates (ScalarArrayOpExpr,
@@ -19136,6 +19566,9 @@ func exprType(e Expr) catalog.Type {
 		// container's typmod). M0149-0001h1a41.
 		if x.Math != nil {
 			return catalog.Type{Name: x.Math.Result}
+		}
+		if x.ResultType != "" {
+			return catalog.Type{Name: x.ResultType}
 		}
 		if x.ReturnType != "" && x.Name != "array_subscript" && x.Name != "array_slice" {
 			return catalog.Type{Name: x.ReturnType}
@@ -19254,12 +19687,7 @@ func exprType(e Expr) catalog.Type {
 		case "current_date", "to_date":
 			return catalog.Type{Name: "date"}
 		case "to_timestamp":
-			// to_timestamp(double precision) is float8_timestamptz (pg_proc
-			// 1158, prorettype 1184). M0149-0078d.
-			if len(x.Args) == 1 {
-				return catalog.Type{Name: "timestamptz"}
-			}
-			return catalog.Type{Name: "timestamp"}
+			return catalog.Type{Name: "timestamptz"}
 		case "substr", "substring":
 			// bytea_substr returns bytea; text_substring returns text. The
 			// executor keys off the argument's Kind, so the advertised type
@@ -19361,6 +19789,21 @@ func exprType(e Expr) catalog.Type {
 		case "array_cat", "array_append", "array_prepend", "array_remove", "array_replace", "array_larger",
 			"array_smaller", "trim_array", "array_sample", "array_shuffle", "array_reverse", "array_sort", "array_fill":
 			return arrayFuncType(x)
+		case "get_current_ts_config":
+			return catalog.Type{Name: "regconfig"}
+		case "to_tsvector", "strip", "setweight", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter":
+			return catalog.Type{Name: "tsvector"}
+		case "to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery",
+			"tsquery_and", "tsquery_or", "tsquery_not", "tsquery_phrase":
+			return catalog.Type{Name: "tsquery"}
+		case "numnode", "tsquery_cmp", "tsvector_cmp":
+			return catalog.Type{Name: "int4"}
+		case "tsvector_to_array":
+			return catalog.Type{Name: "text[]"}
+		case "tsq_mcontains", "tsq_mcontained", "ts_match_vq", "ts_match_qv", "ts_match_tq", "ts_match_tt",
+			"tsquery_lt", "tsquery_le", "tsquery_eq", "tsquery_ne", "tsquery_ge", "tsquery_gt",
+			"tsvector_lt", "tsvector_le", "tsvector_eq", "tsvector_ne", "tsvector_ge", "tsvector_gt":
+			return catalog.Type{Name: "bool"}
 		case "array_position":
 			// array_position(anycompatiblearray, anycompatible [, int4]) -> int4
 			// (pg_proc.dat oids 3277/3278). M0095-0004i3.
@@ -19383,7 +19826,7 @@ func exprType(e Expr) catalog.Type {
 			// M0134-0070.
 			return catalog.Type{Name: "int8"}
 		case "date_part":
-			return catalog.Type{Name: "int8"}
+			return catalog.Type{Name: "float8"}
 		case "date_trunc":
 			// pg_proc: date_trunc(text, timestamp) → timestamp, (text, interval)
 			// → interval, and (text, timestamptz [, text]) → timestamptz, which a
@@ -20163,7 +20606,7 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 		return nil, err
 	}
 	out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp,
-		Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}
+		Quantified: x.Quantified, SplicedArray: x.SplicedArray}
 	if x.Subquery != nil {
 		if ctx == nil || ctx.cat == nil {
 			return nil, &PlanError{Pos: x.Pos(), Code: "0A000", Message: "IN (subquery) not supported in this context"}
@@ -20207,6 +20650,7 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 			if err := checkArrayList(ctx.cat, x, op, out.List); err != nil {
 				return nil, err
 			}
+			spliceCastArray(x, out)
 			if err := coerceListLiterals(ctx.cat, out); err != nil {
 				return nil, err
 			}
@@ -20488,6 +20932,9 @@ func existsConjuncts(where parser.Expr) (list []*parser.ExistsExpr) {
 // planDraftsAgain replaces the drafts (FdwEnv.Draft) of the sublinks that were not
 // pulled up.
 func (ctx *resolveContext) planDraftsAgain(pred Expr) error {
+	if pred == nil {
+		return nil
+	}
 	for _, c := range splitAnd(pred) {
 		ex, _, ok := existsPullupConjunct(c)
 		if !ok || !ex.draft || ctx.jtPullup != nil && ctx.jtPullup.pulled[c] {
@@ -20973,7 +21420,7 @@ func (ctx *resolveContext) isByteaColumn(c *parser.ColumnRef) bool {
 // CaseExpr, recursively resolving each Operand / When / Then /
 // Else expression in `ctx`.
 func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
-	out := &CaseExpr{pos: x.Pos()}
+	out := &CaseExpr{pos: x.Pos(), PlaceHolder: x.PlaceHolder}
 	if x.Operand != nil {
 		operand, err := resolveExpr(x.Operand, ctx)
 		if err != nil {
@@ -21011,7 +21458,7 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 		return nil, err
 	}
 	coerceCaseOperands(out)
-	return out, nil
+	return out, coerceCaseResults(ctx.cat, out)
 }
 
 // resolveExpr walks a parser.Expr and replaces ColumnRef nodes with
@@ -21021,7 +21468,7 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 // GROUP BY key expressions inside the CASE are remapped to aggregate output
 // ColumnRefs, not re-evaluated against the input schema. M0097-0035.
 func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (Expr, error) {
-	out := &CaseExpr{pos: x.Pos()}
+	out := &CaseExpr{pos: x.Pos(), PlaceHolder: x.PlaceHolder}
 	if x.Operand != nil {
 		operand, err := resolveExprAfterAggregate(x.Operand, agg)
 		if err != nil {
@@ -21056,7 +21503,7 @@ func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (E
 		return nil, err
 	}
 	coerceCaseOperands(out)
-	return out, nil
+	return out, coerceCaseResults(agg.cat, out)
 }
 
 // castTargetTakesStringLiteral says whether `cast('<string>' as T)` may be
@@ -21129,7 +21576,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 	case *parser.TypedStringLit:
 		return &TypedStringLit{pos: x.Pos(), Type: x.Type, Value: x.Value}, nil
 	case *parser.IntervalLit:
-		return &IntervalLit{pos: x.Pos(), Value: x.Value, Unit: x.Unit, Qualified: x.Qualified, HasPrec: x.HasPrec, Prec: x.Prec, PreComputed: x.PreComputed, PreMonths: x.PreMonths, PreDays: x.PreDays, PreMicros: x.PreMicros}, nil
+		return &IntervalLit{pos: x.Pos(), Value: x.Value, Unit: x.Unit, Qualified: x.Qualified, HasPrec: x.HasPrec, Prec: x.Prec, Typmod: x.Typmod, PreComputed: x.PreComputed, PreMonths: x.PreMonths, PreDays: x.PreDays, PreMicros: x.PreMicros}, nil
 	case *parser.SubqueryExpr:
 		return planSubqueryExpr(x, ctx)
 	case *parser.ArraySubqueryExpr:
@@ -21175,7 +21622,8 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}, nil
+		e := &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}
+		return e, checkExtract(e, ctx.cat)
 	case *parser.NullConst:
 		return &NullConst{pos: x.Pos(), Type: unknownType()}, nil
 	case *parser.BooleanConst:
@@ -21212,7 +21660,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := checkArrayOperator(ctx.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		}
-		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
+		if ok, err := markRowCompareSublink(ctx.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		} else if ok {
 			// No operand coercion: the row is compared element by element.
@@ -21238,7 +21686,10 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 			l, r = coerceComparisonOperands(l, r)
 			lt, rt := exprType(l), exprType(r)
-			if lt.Name == "name" && rt.Name != "name" && isTextLikePlannerType(rt.Name) && commonTypeCanonical(rt.Name) != "bpchar" {
+			if isArrayType(lt) || isArrayType(rt) {
+				// The analyzer has converted the literal; its type is not text and
+				// not a user's, and a cast of the column would hide its indexes.
+			} else if lt.Name == "name" && rt.Name != "name" && isTextLikePlannerType(rt.Name) && commonTypeCanonical(rt.Name) != "bpchar" {
 				r = &CastExpr{pos: x.Pos(), Operand: r, TargetType: "name"}
 			} else if rt.Name == "name" && lt.Name != "name" && isTextLikePlannerType(lt.Name) && commonTypeCanonical(lt.Name) != "bpchar" {
 				l = &CastExpr{pos: x.Pos(), Operand: l, TargetType: "name"}
@@ -21270,7 +21721,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		} else if ok {
 			return e, nil
 		}
-		if e, ok := rangeOpCall(x.Pos(), x.Op, l, r); ok {
+		if e, ok := rangeOpCall(ctx.cat, x.Pos(), x.Op, l, r); ok {
 			return e, nil
 		}
 		if x.Op == parser.OpConcat {
@@ -21293,12 +21744,24 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if e, ok, err := resolveOverloadedOperator(ctx.cat, x.Pos(), x.Op, op); ok || err != nil {
 			return e, err
 		}
+		if op, err = unaryOperand(ctx.cat, x.Pos(), x.Op, op); err != nil {
+			return nil, err
+		}
 		op = overBaseType(ctx.cat, op)
 		if x.Op == parser.OpBitNot && isBitStringType(exprType(op)) {
 			return &FuncCall{pos: x.Pos(), Name: "bitnot", Args: []Expr{op}, ReturnType: "bit", Operator: "~"}, nil
 		}
 		return &UnaryOp{pos: x.Pos(), Op: x.Op, Operand: op}, nil
 	case *parser.FuncCall:
+		if x.SQLSyntax && x.Name.Name == "nextval" {
+			call := *x
+			call.SQLSyntax = false
+			n, err := resolveExprNode(&call, ctx)
+			if next, ok := n.(*FuncCall); ok {
+				next.Identity = true
+			}
+			return n, err
+		}
 		// merge_action() is only valid in MERGE RETURNING context. M0100-0007.
 		if strings.EqualFold(x.Name.String(), "merge_action") && len(x.Args) == 0 && !x.Star && ctx.inMergeReturning() {
 			return &MergeActionExpr{pos: x.Pos()}, nil
@@ -21415,12 +21878,13 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		bitStringFuncOverload(fc)
 		rangeBoundCall(fc, ctx.cat)
-		if err := resolveMathCall(fc, x.Name, ctx.cat); err != nil {
+		if err := resolveMathCall(fc, x, ctx.cat); err != nil {
 			return nil, err
 		}
 		if err := coerceCommonArgs(ctx.cat, fc); err != nil {
 			return nil, err
 		}
+		regconfigArg(fc)
 		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
 			return nil, err
 		}
@@ -21434,6 +21898,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		}
 		return wholeRowOfStar(x, ctx)
 	case *parser.CastExpr:
+		if e, err := castArrayConstructor(ctx.cat, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); e != nil || err != nil {
+			return e, err
+		}
 		// M0097-0003: emit CastExpr so the executor can coerce at runtime.
 		operand, err := resolveExpr(x.Operand, ctx)
 		if err != nil {
@@ -21511,11 +21978,11 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := checkArrayOperator(ctx.cat, x.Pos(), parser.OpEq, lv, rv); err != nil {
 			return nil, err
 		}
-		if err := coerceLiterals(ctx.cat, x.Pos(), "=", &lv, &rv); err != nil {
+		if err := coerceDistinct(ctx.cat, x.Pos(), &lv, &rv); err != nil {
 			return nil, err
 		}
 		lv, rv = coerceComparisonOperands(lv, rv)
-		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
+		return newIsDistinct(x.Pos(), lv, rv, x.Negated), nil
 	case *parser.ArraySubscriptExpr:
 		return subscriptExpr(x, ctx.cat, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) })
 	case *parser.ArrayConstructorExpr:
@@ -21977,7 +22444,7 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 	}
 	if u, at := usingAliasOf(ctx, x.Column, ""); u != nil {
 		// The alias of a join is a row of its columns, no relation's (flatten_join_alias_vars).
-		row := &RowExpr{pos: x.Pos(), NotNullElem: -1}
+		row := &RowExpr{pos: x.Pos(), NotNullElem: -1, Pulled: true}
 		for i, c := range u.table.Columns {
 			row.FieldNames = append(row.FieldNames, c.Name)
 			row.Elems = append(row.Elems, shiftMergedColumn(u.cols[i], at, level))
@@ -22126,6 +22593,11 @@ func tryPromoteIndexOnlyScan(proj *Project) Node {
 	// the S6 max rewrite's materialised reverse, not a reverse leaf walk;
 	// promoting would trade a lazy backward scan for a full materialisation.
 	if idxScan.Backward {
+		return proj
+	}
+	// check_index_only: a condition on an expression key reads the columns of the
+	// expression, which the index does not have.
+	if boundExprKey(idxScan) {
 		return proj
 	}
 	// M0134-0001 S4 (class 8): an EXCLUSIVE bound used to block promotion,
@@ -22330,7 +22802,6 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 			List:            list,
 			Quantified:      x.Quantified,
 			SplicedArray:    x.SplicedArray,
-			SplicedCasts:    x.SplicedCasts,
 			IsNonCorrelated: x.IsNonCorrelated,
 		}
 	case *CaseExpr:
@@ -22346,9 +22817,11 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 			Operand: remapColumnRefsToSchema(x.Operand, oldSchema, newIndex),
 			Whens:   whens,
 			Else:    remapColumnRefsToSchema(x.Else, oldSchema, newIndex),
+
+			PlaceHolder: x.PlaceHolder,
 		}
 	case *ExtractExpr:
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: remapColumnRefsToSchema(x.Source, oldSchema, newIndex)}
+		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: remapColumnRefsToSchema(x.Source, oldSchema, newIndex), SourceTypeName: x.SourceTypeName}
 	case *IsNullExpr:
 		return &IsNullExpr{pos: x.Pos(), Operand: remapColumnRefsToSchema(x.Operand, oldSchema, newIndex), Negated: x.Negated}
 	case *IsBoolExpr:
@@ -22364,7 +22837,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 		for i, el := range x.Elems {
 			elems[i] = remapColumnRefsToSchema(el, oldSchema, newIndex)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor}
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor, ImplicitCast: x.ImplicitCast, Pulled: x.Pulled}
 	default:
 		return e
 	}
@@ -22601,7 +23074,6 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 			List:            list,
 			Quantified:      x.Quantified,
 			SplicedArray:    x.SplicedArray,
-			SplicedCasts:    x.SplicedCasts,
 			IsNonCorrelated: x.IsNonCorrelated,
 		}
 	case *CaseExpr:
@@ -22617,9 +23089,11 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 			Operand: shiftColumnRefsBy(x.Operand, delta),
 			Whens:   whens,
 			Else:    shiftColumnRefsBy(x.Else, delta),
+
+			PlaceHolder: x.PlaceHolder,
 		}
 	case *ExtractExpr:
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: shiftColumnRefsBy(x.Source, delta)}
+		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: shiftColumnRefsBy(x.Source, delta), SourceTypeName: x.SourceTypeName}
 	case *IsNullExpr:
 		// `expr IS [NOT] NULL`. The operand can hold inner-side ColumnRefs
 		// (e.g. pg_amcheck's `ep.nsp_regex IS NULL` in the exclude-pattern
@@ -22642,7 +23116,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 		for i, el := range x.Elems {
 			elems[i] = shiftColumnRefsBy(el, delta)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor}
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor, ImplicitCast: x.ImplicitCast, Pulled: x.Pulled}
 	default:
 		return e
 	}

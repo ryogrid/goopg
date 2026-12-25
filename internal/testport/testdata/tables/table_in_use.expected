@@ -1,0 +1,386 @@
+-- CheckTableNotInUse
+create table t (a int); insert into t values (1), (2); create index ti on t (a);
+CREATE TABLE
+INSERT 0 2
+CREATE INDEX
+create table u (a int) partition by list (a); create table u1 partition of u for values in (1); create table u2 partition of u for values in (2); insert into u values (1), (2);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 2
+begin; declare c cursor for select * from t; fetch c; truncate t; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+ERROR:  cannot TRUNCATE "t" because it is being used by active queries in this session
+ROLLBACK
+begin; declare c cursor for select * from t; truncate t; rollback;
+BEGIN
+DECLARE CURSOR
+ERROR:  cannot TRUNCATE "t" because it is being used by active queries in this session
+ROLLBACK
+begin; declare c cursor for select * from t; fetch all c; truncate t; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+ERROR:  cannot TRUNCATE "t" because it is being used by active queries in this session
+ROLLBACK
+begin; declare c cursor for select * from t; fetch c; drop table t; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+ERROR:  cannot DROP TABLE "t" because it is being used by active queries in this session
+ROLLBACK
+begin; declare c cursor for select * from t; fetch c; alter table t add b int; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+ERROR:  cannot ALTER TABLE "t" because it is being used by active queries in this session
+ROLLBACK
+begin; declare c cursor for select * from t; fetch c; alter table t owner to postgres; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+ERROR:  cannot ALTER TABLE "t" because it is being used by active queries in this session
+ROLLBACK
+begin; declare c cursor for select * from t; fetch c; create index on t (a); rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+ERROR:  cannot CREATE INDEX "t" because it is being used by active queries in this session
+ROLLBACK
+begin; declare c cursor for select * from t; fetch c; cluster t using ti; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+ERROR:  cannot CLUSTER "t" because it is being used by active queries in this session
+ROLLBACK
+cluster t;
+ERROR:  there is no previously clustered index for table "t"
+begin; declare c cursor for select * from t; fetch c; lock table t; alter table t rename a to b; alter table t rename to tt; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+LOCK TABLE
+ALTER TABLE
+ALTER TABLE
+ROLLBACK
+begin; declare c cursor for select * from t; fetch c; close c; truncate t; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+CLOSE CURSOR
+TRUNCATE TABLE
+ROLLBACK
+begin; declare c cursor with hold for select * from t; fetch c; commit; truncate t; fetch c; close c;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+COMMIT
+TRUNCATE TABLE
+ a 
+---
+ 2
+(1 row)
+
+CLOSE CURSOR
+insert into t values (1), (2);
+INSERT 0 2
+begin; declare c cursor for select * from t; savepoint s; truncate t; rollback to s; fetch c; rollback;
+BEGIN
+DECLARE CURSOR
+SAVEPOINT
+ERROR:  cannot TRUNCATE "t" because it is being used by active queries in this session
+ROLLBACK
+ a 
+---
+ 1
+(1 row)
+
+ROLLBACK
+begin; savepoint s; declare c cursor for select * from t; rollback to s; truncate t; rollback;
+BEGIN
+SAVEPOINT
+DECLARE CURSOR
+ROLLBACK
+TRUNCATE TABLE
+ROLLBACK
+-- an index is in use where the plan scans it, or the table is written
+set enable_seqscan = off; set enable_bitmapscan = off;
+SET
+SET
+begin; declare c cursor for select * from t where a = 1; fetch c; drop index ti; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+ERROR:  cannot DROP INDEX "ti" because it is being used by active queries in this session
+ROLLBACK
+begin; declare c cursor for select * from t where a = 1; fetch c; reindex index ti; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+ERROR:  cannot REINDEX INDEX "ti" because it is being used by active queries in this session
+ROLLBACK
+reset enable_seqscan; reset enable_bitmapscan;
+RESET
+RESET
+begin; declare c cursor for select * from t where a + 1 = 2; fetch c; drop index ti; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+DROP INDEX
+ROLLBACK
+-- partitions
+begin; declare c cursor for select * from u; fetch c; truncate u; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+ERROR:  cannot TRUNCATE "u1" because it is being used by active queries in this session
+ROLLBACK
+begin; declare c cursor for select * from u; fetch c; alter table u add b int; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+ERROR:  cannot ALTER TABLE "u1" because it is being used by active queries in this session
+ROLLBACK
+begin; declare c cursor for select * from u; fetch c; drop table u2; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+ERROR:  cannot DROP TABLE "u2" because it is being used by active queries in this session
+ROLLBACK
+begin; declare c cursor for select * from u; fetch c; drop table u; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+ERROR:  cannot DROP TABLE "u2" because it is being used by active queries in this session
+ROLLBACK
+begin; declare c cursor for select * from u where a = 1; fetch c; drop table u2; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+DROP TABLE
+ROLLBACK
+-- the statement around a function
+create function f() returns int language plpgsql as $$ begin truncate t; return 1; end $$;
+CREATE FUNCTION
+select f() from t;
+ERROR:  cannot TRUNCATE "t" because it is being used by active queries in this session
+CONTEXT:  SQL statement "truncate t"
+PL/pgSQL function f() line 1 at SQL statement
+select f() from t \bind \g
+ERROR:  cannot TRUNCATE "t" because it is being used by active queries in this session
+CONTEXT:  SQL statement "truncate t"
+PL/pgSQL function f() line 1 at SQL statement
+insert into t select 1 where f() = 1;
+ERROR:  cannot TRUNCATE "t" because it is being used by active queries in this session
+CONTEXT:  SQL statement "truncate t"
+PL/pgSQL function f() line 1 at SQL statement
+do $$ declare r record; begin for r in select * from t loop truncate t; end loop; end $$;
+ERROR:  cannot TRUNCATE "t" because it is being used by active queries in this session
+CONTEXT:  SQL statement "truncate t"
+PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ declare r record; begin for r in select * from t loop alter table t add z int; end loop; end $$;
+ERROR:  cannot ALTER TABLE "t" because it is being used by active queries in this session
+CONTEXT:  SQL statement "alter table t add z int"
+PL/pgSQL function inline_code_block line 1 at SQL statement
+create function g() returns trigger language plpgsql as $$ begin execute tg_argv[0]; return null; end $$;
+CREATE FUNCTION
+create trigger x after insert on t for each row execute function g('truncate t');
+CREATE TRIGGER
+insert into t values (3);
+ERROR:  cannot TRUNCATE "t" because it is being used by active queries in this session
+CONTEXT:  SQL statement "truncate t"
+PL/pgSQL function g() line 1 at EXECUTE
+drop trigger x on t;
+DROP TRIGGER
+create trigger x after insert on t for each statement execute function g('drop index ti');
+CREATE TRIGGER
+insert into t values (3);
+ERROR:  cannot DROP INDEX "ti" because it is being used by active queries in this session
+CONTEXT:  SQL statement "drop index ti"
+PL/pgSQL function g() line 1 at EXECUTE
+drop trigger x on t;
+DROP TRIGGER
+create materialized view m as select * from t;
+SELECT 2
+begin; declare c cursor for select * from m; fetch c; refresh materialized view m; rollback;
+BEGIN
+DECLARE CURSOR
+ a 
+---
+ 1
+(1 row)
+
+ERROR:  cannot REFRESH MATERIALIZED VIEW "m" because it is being used by active queries in this session
+ROLLBACK
+select f();
+ f 
+---
+ 1
+(1 row)
+
+select count(*) from t;
+ count 
+-------
+     0
+(1 row)
+
+-- pending trigger events
+create table p (a int primary key); create table c (a int references p deferrable initially deferred, b int); insert into p values (1), (2);
+CREATE TABLE
+CREATE TABLE
+INSERT 0 2
+begin; insert into c values (1); alter table c add x int; rollback;
+BEGIN
+INSERT 0 1
+ERROR:  cannot ALTER TABLE "c" because it has pending trigger events
+ROLLBACK
+begin; insert into c values (1); truncate c; rollback;
+BEGIN
+INSERT 0 1
+ERROR:  cannot TRUNCATE "c" because it has pending trigger events
+ROLLBACK
+begin; insert into c values (1); truncate c, p; rollback;
+BEGIN
+INSERT 0 1
+ERROR:  cannot TRUNCATE "c" because it has pending trigger events
+ROLLBACK
+begin; insert into c values (1); drop table c; rollback;
+BEGIN
+INSERT 0 1
+ERROR:  cannot DROP TABLE "c" because it has pending trigger events
+ROLLBACK
+begin; insert into c values (1); create index on c (b); rollback;
+BEGIN
+INSERT 0 1
+ERROR:  cannot CREATE INDEX "c" because it has pending trigger events
+ROLLBACK
+begin; insert into c values (1); alter table p add x int; rollback;
+BEGIN
+INSERT 0 1
+ALTER TABLE
+ROLLBACK
+begin; insert into c values (1); set constraints all immediate; alter table c add x int; rollback;
+BEGIN
+INSERT 0 1
+SET CONSTRAINTS
+ALTER TABLE
+ROLLBACK
+begin; insert into c values (1); alter table c rename b to bb; rollback;
+BEGIN
+INSERT 0 1
+ALTER TABLE
+ROLLBACK
+insert into c values (1);
+INSERT 0 1
+begin; delete from p where a = 1; alter table p add x int; rollback;
+BEGIN
+DELETE 1
+ERROR:  cannot ALTER TABLE "p" because it has pending trigger events
+ROLLBACK
+begin; update c set b = 1; alter table c add x int; rollback;
+BEGIN
+UPDATE 1
+ALTER TABLE
+ROLLBACK
+begin; update c set a = 2; alter table c add x int; rollback;
+BEGIN
+UPDATE 1
+ERROR:  cannot ALTER TABLE "c" because it has pending trigger events
+ROLLBACK
+create function tf() returns trigger language plpgsql as $$ begin return null; end $$;
+CREATE FUNCTION
+create table r (a int unique deferrable initially deferred); create constraint trigger ct after insert on r deferrable initially deferred for each row execute function tf();
+CREATE TABLE
+CREATE TRIGGER
+begin; insert into r values (1); alter table r add x int; rollback;
+BEGIN
+INSERT 0 1
+ERROR:  cannot ALTER TABLE "r" because it has pending trigger events
+ROLLBACK
+begin; savepoint s; insert into r values (1); rollback to s; alter table r add x int; rollback;
+BEGIN
+SAVEPOINT
+INSERT 0 1
+ROLLBACK
+ALTER TABLE
+ROLLBACK
+begin; insert into r values (1); create trigger y before insert on r for each row execute function tf(); rollback;
+BEGIN
+INSERT 0 1
+CREATE TRIGGER
+ROLLBACK

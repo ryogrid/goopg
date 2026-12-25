@@ -14,6 +14,7 @@ import (
 // setVariable stores v in the variable name, which has the slot idx.
 func (frame *plpgsqlFrame) setVariable(ctx *Context, idx int, name string, v Datum) error {
 	if strings.HasPrefix(name, "_new_") && frame.trig != nil && frame.trig.NewRow != nil {
+		frame.trig.changed = true
 		for i, c := range frame.trig.Cols {
 			if c.DeclaredTypeName != "" && c.Name == name[len("_new_"):] {
 				if err := frame.trig.checkDomain(ctx, i, v); err != nil {
@@ -21,6 +22,9 @@ func (frame *plpgsqlFrame) setVariable(ctx *Context, idx int, name string, v Dat
 				}
 			}
 		}
+	}
+	if err := frame.checkNotNull(idx, v); err != nil {
+		return err
 	}
 	frame.values[idx] = v
 	// Propagate OLD.<col>/NEW.<col> writes back to the trigger row so
@@ -62,9 +66,57 @@ func (f *plpgsqlFrame) fieldOf(ctx *Context, name, field string, pos int) (idx, 
 	fields := f.compositeVarFields[name]
 	i = slices.IndexFunc(fields, func(c catalog.CompositeField) bool { return c.Name == field })
 	if i < 0 {
-		return 0, 0, typ, &ExecError{Code: "42703", Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", name, field)}
+		return 0, 0, typ, f.noField(name, field)
 	}
 	return idx, i, declaredFieldType(ctx, fields[i]), nil
+}
+
+// setRecordFields sets the fields of the variable name, if it is a record, to those of its
+// new value, which e gave.
+func (f *plpgsqlFrame) setRecordFields(ctx *Context, idx int, name string, e parser.Expr) error {
+	if !f.isRecordVar(name) || f.types[idx].IsArray {
+		return nil
+	}
+	var cols []catalog.Column
+	if f.types[idx].Name == "record" {
+		cols = f.recordTypes(e) // before the fields of the old value go, as e may name the variable
+	} else {
+		for _, c := range fieldsOfType(ctx, f.types[idx]) {
+			cols = append(cols, catalog.Column{Name: c.Name, Type: declaredFieldType(ctx, c)})
+		}
+	}
+	for _, c := range f.compositeVarFields[name] {
+		delete(f.indexByName, "_"+name+"_"+c.Name)
+	}
+	v := f.values[idx]
+	if v.IsNull() || cols == nil {
+		f.setFields(name, f.types[idx], ctx)
+		return nil
+	}
+	vals, nulls, err := recordFields(v.StringValue(), len(cols))
+	if err != nil {
+		return err
+	}
+	row, schema := make(Row, len(cols)), make(optimizer.Schema, len(cols))
+	for i, c := range cols {
+		row[i], schema[i] = NullDatum, optimizer.SchemaColumn{Name: c.Name, Type: c.Type}
+		if !nulls[i] {
+			if row[i], err = typedFieldInput(ctx, c.Type, vals[i], 0); err != nil {
+				return err
+			}
+		}
+	}
+	bindRecordRowComposite(name, row, schema, f, ctx)
+	return nil
+}
+
+// noField is the error for a field that the record variable name does not have.
+func (f *plpgsqlFrame) noField(name, field string) error {
+	if idx, ok := f.lookup(name); ok && f.compositeVarFields[name] == nil && f.values[idx].IsNull() && f.types[idx].Name == "record" {
+		return &ExecError{Code: "55000", Message: fmt.Sprintf("record \"%s\" is not assigned yet", name),
+			Detail: "The tuple structure of a not-yet-assigned record is indeterminate."}
+	}
+	return &ExecError{Code: "42703", Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", name, field)}
 }
 
 // setField stores v in a field that fieldOf found.
@@ -143,7 +195,7 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 			v, err = plpgsqlAssignCoerce(v, int4, 0, "array subscript", ctx)
 		}
 		if err != nil {
-			return NullDatum, err
+			return NullDatum, frame.assignError(ctx, e, err)
 		}
 		row = append(row, v)
 	}
@@ -152,7 +204,7 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 		v, err = plpgsqlAssignCoerce(v, part.Type, 0, "field "+name, ctx)
 	}
 	if err != nil {
-		return NullDatum, err
+		return NullDatum, frame.assignError(ctx, s.Value, err)
 	}
 	row[1] = v
 	out, err := evalExpr(part.Store, row, ctx)

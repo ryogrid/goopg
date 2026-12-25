@@ -1,0 +1,226 @@
+create table a (id int primary key, v int, w text); create table b (id int primary key, v int, w text);
+CREATE TABLE
+CREATE TABLE
+insert into a select i, i % 10, i from generate_series(1, 1000) i; insert into b select i, i % 7, i from generate_series(1, 1000) i;
+INSERT 0 1000
+INSERT 0 1000
+vacuum analyze a, b;
+VACUUM
+explain (verbose, costs off) select c from (select count(id) c, sum(v) s from a) x;
+                QUERY PLAN                 
+-------------------------------------------
+ Subquery Scan on x
+   Output: x.c
+   ->  Aggregate
+         Output: count(a.id), NULL::bigint
+         ->  Seq Scan on public.a
+               Output: a.id, a.v, a.w
+(6 rows)
+
+explain (verbose, costs off) select c from (select count(id) c, sum(v) + 1 s from a) x;
+                QUERY PLAN                 
+-------------------------------------------
+ Subquery Scan on x
+   Output: x.c
+   ->  Aggregate
+         Output: count(a.id), NULL::bigint
+         ->  Seq Scan on public.a
+               Output: a.id, a.v, a.w
+(6 rows)
+
+explain (verbose, costs off) select c from (select count(id) c, sum(v) s from a having sum(v) > 1) x;
+                QUERY PLAN                 
+-------------------------------------------
+ Subquery Scan on x
+   Output: x.c
+   ->  Aggregate
+         Output: count(a.id), NULL::bigint
+         Filter: (sum(a.v) > 1)
+         ->  Seq Scan on public.a
+               Output: a.id, a.v, a.w
+(7 rows)
+
+select c from (select count(id) c, sum(v) s from a having sum(v) > 1) x;
+  c   
+------
+ 1000
+(1 row)
+
+explain (verbose, costs off) select v from (select v, count(id) c, sum(v) s from a group by v order by s) x;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Subquery Scan on x
+   Output: x.v
+   ->  Sort
+         Output: a.v, NULL::bigint, (sum(a.v))
+         Sort Key: (sum(a.v))
+         ->  HashAggregate
+               Output: a.v, NULL::bigint, sum(a.v)
+               Group Key: a.v
+               ->  Seq Scan on public.a
+                     Output: a.id, a.v, a.w
+(10 rows)
+
+select v from (select v, count(id) c, sum(id) s from a group by v order by s limit 3) x;
+ v 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+explain (verbose, costs off) select v from (select distinct v, count(id) c from a group by v) x;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Subquery Scan on x
+   Output: x.v
+   ->  Unique
+         Output: a.v, (count(a.id))
+         ->  Sort
+               Output: a.v, (count(a.id))
+               Sort Key: a.v, (count(a.id))
+               ->  HashAggregate
+                     Output: a.v, count(a.id)
+                     Group Key: a.v
+                     ->  Seq Scan on public.a
+                           Output: a.id, a.v, a.w
+(12 rows)
+
+explain (verbose, costs off) select x.v from (select v, count(id) c, max(w) m from a group by v) x join b on b.id = x.c;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Hash Join
+   Output: x.v
+   Hash Cond: (b.id = x.c)
+   ->  Seq Scan on public.b
+         Output: b.id, b.v, b.w
+   ->  Hash
+         Output: x.v, x.c
+         ->  Subquery Scan on x
+               Output: x.v, x.c
+               ->  HashAggregate
+                     Output: a.v, count(a.id), NULL::text
+                     Group Key: a.v
+                     ->  Seq Scan on public.a
+                           Output: a.id, a.v, a.w
+(14 rows)
+
+explain (verbose, costs off) select p from (select v, count(id) c, max(w) m from a group by v) x(p, q, r) where q > 5;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Subquery Scan on x
+   Output: x.p
+   ->  HashAggregate
+         Output: a.v, NULL::bigint, NULL::text
+         Group Key: a.v
+         Filter: (count(a.id) > 5)
+         ->  Seq Scan on public.a
+               Output: a.id, a.v, a.w
+(8 rows)
+
+explain (verbose, costs off) select x from (select v, count(id) c, max(w) m from a group by v) x;
+                 QUERY PLAN                 
+--------------------------------------------
+ Subquery Scan on x
+   Output: x.*
+   ->  HashAggregate
+         Output: a.v, count(a.id), max(a.w)
+         Group Key: a.v
+         ->  Seq Scan on public.a
+               Output: a.id, a.v, a.w
+(7 rows)
+
+explain (verbose, costs off) select v, (select max(c) from b where b.id = x.c) from (select v, count(id) c, max(w) m from a group by v) x;
+ERROR:  column "x.v" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: explain (verbose, costs off) select v, (select max(c) from b...
+                                            ^
+explain (verbose, costs off) select s.g from (select v g, count(*) n, min(id) from a group by v offset 0) s, b where b.id = s.g;
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Hash Join
+   Output: s.g
+   Inner Unique: true
+   Hash Cond: (b.id = s.g)
+   ->  Seq Scan on public.b
+         Output: b.id, b.v, b.w
+   ->  Hash
+         Output: s.g
+         ->  Subquery Scan on s
+               Output: s.g
+               ->  HashAggregate
+                     Output: a.v, NULL::bigint, NULL::integer
+                     Group Key: a.v
+                     ->  Seq Scan on public.a
+                           Output: a.id, a.v, a.w
+(15 rows)
+
+explain (verbose, costs off) select 1 from a, lateral (select max(b.id), count(*) c from b where b.v = a.v) s where s.c > 1;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Nested Loop
+   Output: 1
+   ->  Seq Scan on public.a
+         Output: a.id, a.v, a.w
+   ->  Memoize
+         Cache Key: a.v
+         Cache Mode: binary
+         ->  Subquery Scan on s
+               ->  Aggregate
+                     Output: NULL::integer, NULL::bigint
+                     Filter: (count(*) > 1)
+                     ->  Seq Scan on public.b
+                           Output: b.id, b.v, b.w
+                           Filter: (b.v = a.v)
+(14 rows)
+
+create view vv as select v, count(*) as n, max(w) as mw from a group by v;
+CREATE VIEW
+explain (verbose, costs off) select v, n from vv;
+                QUERY PLAN                 
+-------------------------------------------
+ Subquery Scan on vv
+   Output: vv.v, vv.n
+   ->  HashAggregate
+         Output: a.v, count(*), NULL::text
+         Group Key: a.v
+         ->  Seq Scan on public.a
+               Output: a.id, a.v, a.w
+(7 rows)
+
+select * from (select v, n from vv) x order by 1 limit 2;
+ v |  n  
+---+-----
+ 0 | 100
+ 1 | 100
+(2 rows)
+
+explain (verbose, costs off) select v from (select v, count(id) c, sum(id) from a group by grouping sets ((v), ())) x;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Subquery Scan on x
+   Output: x.v
+   ->  MixedAggregate
+         Output: a.v, NULL::bigint, NULL::bigint
+         Hash Key: a.v
+         Group Key: ()
+         ->  Seq Scan on public.a
+               Output: a.id, a.v, a.w
+(8 rows)
+
+explain (verbose, costs off) select v from (select distinct on (v) v, id, count(id) c from a group by v, id order by v, count(*)) x;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Subquery Scan on x
+   Output: x.v
+   ->  Unique
+         Output: a.v, a.id, NULL::bigint, (count(*))
+         ->  Sort
+               Output: a.v, a.id, NULL::bigint, (count(*))
+               Sort Key: a.v, (count(*))
+               ->  HashAggregate
+                     Output: a.v, a.id, NULL::bigint, count(*)
+                     Group Key: a.id
+                     ->  Seq Scan on public.a
+                           Output: a.id, a.v, a.w
+(12 rows)
+

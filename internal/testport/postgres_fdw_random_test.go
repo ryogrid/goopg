@@ -244,6 +244,14 @@ func (r *randomRunner) smallest(kind, class string, made []int) []int {
 	return made
 }
 
+// randomSeed is a seed with the GOOPG_RANDOM_LATERAL that it is for.
+type randomSeed struct{ seed, lateral int }
+
+// foundSeeds are outside the usual range and have found a defect.
+var foundSeeds = []randomSeed{
+	{1011, 45}, // GROUP BY with an expression of a constant output of a subquery
+}
+
 // TestPort_PostgresFdwRandomQueries runs random statements over the same small
 // tables as local tables, foreign tables and partitioned tables with foreign
 // partitions of goopg, and compares the rows with those of PostgreSQL 18.3 on
@@ -289,7 +297,17 @@ func TestPort_PostgresFdwRandomQueries(t *testing.T) {
 	r.gDB, r.g = open(g, onGoopg)
 
 	refused, same := 0, map[string]int{}
+	seeds := make([]randomSeed, 0, count)
 	for seed := first; seed < first+count; seed++ {
+		seeds = append(seeds, randomSeed{seed, lateralItems})
+	}
+	if os.Getenv("GOOPG_RANDOM_QUERIES") == "" {
+		seeds = append(seeds, foundSeeds...)
+	}
+	defer func(n int) { lateralItems = n }(lateralItems)
+	for _, s := range seeds {
+		seed := s.seed
+		lateralItems = s.lateral
 		c := &choices{rng: rand.New(rand.NewSource(int64(seed)))}
 		stmts, settings := randomStatement(c)
 		if want, err := randomRun(r.ref, "l", stmts, nil); err == nil && want.code != "" {

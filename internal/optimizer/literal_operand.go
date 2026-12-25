@@ -84,6 +84,9 @@ func coerceLiterals(cat catalog.Catalog, pos int, op string, l, r *Expr) error {
 		}
 		return nil
 	}
+	if err := checkComparisonExists(cat, pos, op, *l, *r); err != nil {
+		return err
+	}
 	lit, other := l, *r
 	left := openLiteral(*l) != nil
 	if left == (openLiteral(*r) != nil) {
@@ -108,6 +111,17 @@ func coerceLiterals(cat catalog.Catalog, pos int, op string, l, r *Expr) error {
 	}
 	typ := t.literalType(op, t.operandType(other), left)
 	return t.coerce(lit, typ)
+}
+
+// coerceDistinct is coerceLiterals for IS DISTINCT FROM, which is a null test and no
+// comparison if one side is NULL.
+func coerceDistinct(cat catalog.Catalog, pos int, l, r *Expr) error {
+	for _, e := range []Expr{*l, *r} {
+		if _, null := e.(*NullConst); null {
+			return nil
+		}
+	}
+	return coerceLiterals(cat, pos, "=", l, r)
 }
 
 // isBytea says that e has the type bytea or a domain over it.
@@ -276,9 +290,6 @@ func coerceListLiterals(cat catalog.Catalog, in *InExpr) error {
 		}
 		return err
 	}
-	if in.SplicedArray && len(in.SplicedCasts) > 0 {
-		return nil
-	}
 	// The constants are one array of their common type.
 	var constants []Expr
 	if !in.SplicedArray {
@@ -323,9 +334,14 @@ func coerceListLiterals(cat catalog.Catalog, in *InExpr) error {
 		}
 	}
 	if common != 0 {
-		return t.coerce(&in.Operand, t.literalType(op, common, true))
+		if err := t.coerce(&in.Operand, t.literalType(op, common, true)); err != nil {
+			return err
+		}
 	}
-	return nil
+	if row {
+		return nil
+	}
+	return checkComparisonExists(cat, in.pos, op, in.Operand, in.List[0])
 }
 
 // commonType is select_common_type, 0 if there is none or only literals.
@@ -409,6 +425,58 @@ func coerceCaseLiterals(cat catalog.Catalog, c *CaseExpr) error {
 	return nil
 }
 
+// coerceCaseResults casts the results of a CASE to their common type.
+func coerceCaseResults(cat catalog.Catalog, c *CaseExpr) error {
+	results := []*Expr{}
+	if c.Else != nil {
+		results = append(results, &c.Else) // comes first in transformCaseExpr
+	}
+	for i := range c.Whens {
+		results = append(results, &c.Whens[i].Then)
+	}
+	if cat == nil || c.PlaceHolder {
+		return nil
+	}
+	t := newLiteralTyper(cat)
+	es := make([]Expr, len(results))
+	for i, r := range results {
+		es[i] = *r
+	}
+	typ := t.commonType(es)
+	if typ == 0 || t.c.GetBaseType(typ) != typ {
+		return nil
+	}
+	name := t.c.GoopgTypeName(typ)
+	for _, r := range results {
+		if _, null := (*r).(*NullConst); null {
+			continue
+		}
+		if err := t.coerce(r, typ); err != nil {
+			return err
+		}
+		from := UnknownTypeName
+		if openLiteral(*r) == nil {
+			have := t.operandType(*r)
+			if have == typ {
+				continue
+			}
+			from = t.c.GoopgTypeName(have)
+		} else if typ != parsefunc.Int2OID { // coerce leaves that to an operator
+			continue // a string
+		}
+		if n, ok := (*r).(*IntegerConst); ok && name == "numeric" {
+			*r = &NumericConst{pos: n.pos, Value: strconv.FormatInt(n.Value, 10)}
+			continue
+		}
+		cast, err := coerceCast(cat, &CastExpr{pos: (*r).Pos(), Operand: *r, TargetType: name, SourceType: from}, parsefunc.CoerceImplicit)
+		if err != nil {
+			return err
+		}
+		*r = cast
+	}
+	return nil
+}
+
 // coerceCommonArgs is coerceCommonTypeArgs with the values of the literals read.
 func coerceCommonArgs(cat catalog.Catalog, fc *FuncCall) error {
 	if strings.EqualFold(fc.Name, "nullif") && len(fc.Args) == 2 {
@@ -470,6 +538,39 @@ func rowElements(e Expr) []Expr {
 		return x.Args
 	}
 	return nil
+}
+
+// checkComparisonExists looks up the comparison of a type that has not every one.
+func checkComparisonExists(cat catalog.Catalog, pos int, op string, l, r Expr) error {
+	switch op {
+	case "=", "<>", "<", "<=", ">", ">=":
+	default:
+		return nil
+	}
+	if !hasNoComparison(op, exprType(l)) && !hasNoComparison(op, exprType(r)) {
+		return nil
+	}
+	return arrayOperatorError(cat, pos, parser.OperatorName{Name: op}, l, r)
+}
+
+// hasNoComparison says that no built-in operator op takes the type.
+func hasNoComparison(op string, t catalog.Type) bool {
+	if t.IsArray {
+		return false
+	}
+	switch t.Name {
+	case "json", "xml", "jsonpath", "polygon", "refcursor", "txid_snapshot":
+		return true
+	case "point":
+		return op != "<>"
+	case "aclitem", "cid", "line":
+		return op != "="
+	case "xid":
+		return op != "=" && op != "<>"
+	case "box", "path":
+		return op == "<>"
+	}
+	return false
 }
 
 // checkTextOperand looks up the operator of a text and a value of another type,

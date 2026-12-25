@@ -84,7 +84,7 @@ func TestRunCatalogReloadsOrderAndFatality(t *testing.T) {
 	mk := func(name string, slot int, fatal bool, fail error) catalogReloadDesc {
 		return catalogReloadDesc{
 			Name: name, Slot: slot, Fatal: fatal,
-			Reload: func(*storage.Manager, *catalog.InMemory, *transam.CLog, uint32, uint32) error {
+			Reload: func(*storage.Manager, *catalog.InMemory, xidStatus, uint32, uint32) error {
 				ran = append(ran, name)
 				return fail
 			},

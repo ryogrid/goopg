@@ -74,7 +74,7 @@ func TestExplainSettingsJSONAlwaysIncludesGroup(t *testing.T) {
 
 	lines := runExplainRows(t, ctx, "EXPLAIN (SETTINGS, FORMAT JSON) SELECT 1")
 	out := lines[0]
-	if !strings.Contains(out, `"Settings": {}`) {
+	if !strings.Contains(out, "\"Settings\": {\n    }") {
 		t.Fatalf("expected empty Settings object in JSON output:\n%s", out)
 	}
 }

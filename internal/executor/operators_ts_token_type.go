@@ -1,23 +1,14 @@
 package executor
 
-// operators_ts_token_type.go — ts_token_type(parser_oid) SRF.
-//
-// Returns (tokid int4, alias text, description text), one row per token type
-// the given parser recognizes. pg_dump's dumpTSConfig calls it with a literal
-// argument (`FROM pg_catalog.ts_token_type('%u'::pg_catalog.oid) AS t`, where
-// %u is the configuration's cfgparser) to resolve a pg_ts_config_map row's
-// maptokentype back to its alias for the ADD MAPPING re-emission. goopg
-// models only the one built-in "default" parser
-// (catalog.BuiltinTSParserOID); an OID that doesn't match it (a real PG
-// would only ever see this for a user-defined parser, which goopg cannot
-// create — CREATE TEXT SEARCH PARSER is unimplemented) yields 0 rows rather
-// than erroring, since a mismatched OID never occurs in practice here.
-//
-// M0110-0001 (DU-002 slice 446).
+// ts_token_type(oid) and ts_token_type(text): the token types of a parser, a row each.
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 type tsTokenTypeOp struct {
@@ -48,12 +39,13 @@ func (o *tsTokenTypeOp) Open(ctx *Context) error {
 	if err != nil {
 		return err
 	}
-	if argVal.IsNull() || argVal.Kind != KindInt {
+	if argVal.IsNull() {
 		return nil
 	}
-	if uint32(argVal.Int) == catalog.BuiltinTSParserOID["default"] {
-		o.rows = catalog.DefaultParserTokenTypes
+	if err := checkTSParser(ctx, argVal); err != nil {
+		return err
 	}
+	o.rows = catalog.DefaultParserTokenTypes
 	return nil
 }
 
@@ -68,3 +60,25 @@ func (o *tsTokenTypeOp) Next() (TupleSlot, error) {
 }
 
 func (o *tsTokenTypeOp) Close() error { return nil }
+
+// checkTSParser reports a parser that does not exist, by its OID or its name.
+func checkTSParser(ctx *Context, v Datum) error {
+	if v.Kind == KindInt {
+		if _, ok := catalog.TSParserByOID(uint32(v.Int)); !ok {
+			return &ExecError{Code: "XX000", Message: fmt.Sprintf("cache lookup failed for text search parser %d", v.Int)}
+		}
+		return nil
+	}
+	names, ok := splitRegIdentifiers(v.StringValue())
+	if !ok {
+		return &ExecError{Code: "42602", Message: "invalid name syntax"}
+	}
+	name := parser.ObjectName{Name: names[len(names)-1]}
+	if len(names) == 2 {
+		name.Schema = names[0]
+	} else if len(names) > 2 {
+		return &ExecError{Code: "42601", Message: "improper qualified name (too many dotted names): " + strings.Join(names, ".")}
+	}
+	_, err := lookupTSBuiltin(ctx, "parser", name, catalog.TSParserByName)
+	return err
+}

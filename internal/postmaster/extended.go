@@ -52,14 +52,15 @@ type preparedStatement struct {
 	Name       string
 	Query      string
 	ParamCount int
-	// ParamTypes is the input type Bind runs per parameter number
+	// ParamTypes is the input type Bind runs per parameter, $1 first
 	// (bindParamTypes). M0095-0004i4d.
-	ParamTypes map[int]string
+	ParamTypes []string
 	// DeclaredTypes are the Parse message's type OIDs as planner types
 	// (paramTypesFromOIDs), completed by deduceParamTypes. An entry without a
 	// name is a parameter whose use gives it no type.
 	DeclaredTypes []catalog.Type
 	ParamOIDs     []uint32 // what ParameterDescription reports
+	NoResult      bool     // returnsNothing; if false it is not known
 	Plans         planSource
 }
 
@@ -75,8 +76,8 @@ type boundParam struct {
 	IsNull bool
 	Text   string
 	Type   catalog.Type // preparedStatement.DeclaredTypes; zero when it has none
-	// Received says that the value came in binary format; Datum is what the
-	// receive function made of it.
+	// Received says that Bind has converted the value: Datum is what the input or
+	// the receive function made of it.
 	Received bool
 	Datum    executor.Datum
 }
@@ -191,7 +192,7 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 	// or Execute — and is not stored (an unnamed one replaces nothing).
 	// M0095-0004c1.
 	nparams := max(inferParamCount(query), len(declaredOIDs))
-	declaredTypes, deducedOIDs, em := s.analyzeAtParse(state.ctx, query, sess, state.DBName, paramTypesFromOIDs(s.cfg.Catalog, declaredOIDs), nparams)
+	a, em := s.analyzeAtParse(state.ctx, query, sess, state.DBName, paramTypesFromOIDs(s.cfg.Catalog, declaredOIDs), nparams)
 	if em != nil {
 		return em
 	}
@@ -201,11 +202,16 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 			s.logExtendedDuration(start, "parse", name, "", query, nil, false, sess)
 		}
 	}()
-	stmt := &preparedStatement{Name: name, Query: query, ParamCount: nparams, ParamTypes: bindParamTypes(query, declaredOIDs), DeclaredTypes: declaredTypes,
-		ParamOIDs: paramTypeOIDs(declaredOIDs, deducedOIDs, nparams)}
-	for i, t := range declaredTypes {
-		if t.Name != "" && !t.IsArray && stmt.ParamTypes[i+1] == "" {
-			stmt.ParamTypes[i+1] = executor.BindParamInputType(t.Name)
+	stmt := &preparedStatement{Name: name, Query: query, ParamCount: nparams, ParamTypes: make([]string, nparams), DeclaredTypes: a.types,
+		ParamOIDs: paramTypeOIDs(declaredOIDs, a.oids, nparams), NoResult: a.noResult, Plans: planSource{tree: a.tree, paramRows: a.paramRows}}
+	for n, t := range bindParamTypes(query, declaredOIDs) {
+		if n >= 1 && n <= nparams {
+			stmt.ParamTypes[n-1] = t
+		}
+	}
+	for i, t := range a.types {
+		if t.Name != "" && !t.IsArray && stmt.ParamTypes[i] == "" {
+			stmt.ParamTypes[i] = executor.BindParamInputType(t.Name)
 		}
 	}
 	state.statements[name] = stmt
@@ -234,12 +240,13 @@ func interruptedMessage(ctx context.Context) *extendedMessageError {
 // statements the parser does not take (the string-prefix fast paths handle
 // some of them), utility statements, other planning failures — is left to
 // Execute, as before.
-func (s *Server) analyzeAtParse(ctx context.Context, query string, sess *misc.SessionRegistry, dbName string, declared []catalog.Type, nparams int) (types []catalog.Type, oids []uint32, em *extendedMessageError) {
+func (s *Server) analyzeAtParse(ctx context.Context, query string, sess *misc.SessionRegistry, dbName string, declared []catalog.Type, nparams int) (a analyzedStmt, em *extendedMessageError) {
+	a.types = declared
 	if !s.cfg.hasStorage() {
-		return declared, oids, nil
+		return a, nil
 	}
 	if _, _, _, empty := normalizeSimpleQuery(query); empty {
-		return declared, oids, nil
+		return a, nil
 	}
 	connDBOid := resolveConnDBOid(s.cfg.Catalog, dbName)
 	open := openParams(declared, nparams)
@@ -247,17 +254,17 @@ func (s *Server) analyzeAtParse(ctx context.Context, query string, sess *misc.Se
 	paramKey := ""
 	if open && s.pc != nil {
 		paramKey = planCacheKey(query, connDBOid, s.extendedFingerprint(sess, declared))
-		if types, ok := s.pc.params.get(paramKey); ok {
-			declared, oids, open = types.types, types.oids, false
+		if known, ok := s.pc.params.get(paramKey); ok {
+			a, open = known, false
 			if cacheable { // it has been analysed, and no DDL ran since
-				return declared, oids, nil
+				return a, nil
 			}
 		}
 	}
 	if cacheable && !open {
-		cacheFP := s.extendedFingerprint(sess, declared)
+		cacheFP := s.extendedFingerprint(sess, a.types)
 		if _, _, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
-			return declared, oids, nil
+			return a, nil
 		}
 	}
 	stmts, err := parser.Parse(query)
@@ -283,37 +290,48 @@ func (s *Server) analyzeAtParse(ctx context.Context, query string, sess *misc.Se
 					em.Hint = f.Value
 				}
 			}
-			return nil, nil, em
+			return analyzedStmt{}, em
 		}
-		return declared, oids, nil
+		return a, nil
 	}
 	if len(stmts) != 1 {
-		return declared, oids, nil
+		return a, nil
 	}
 	planCat := sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid)
 	query1 := analyzableStmt(stmts[0])
 	if query1 == nil {
-		return declared, oids, nil
+		return a, nil
 	}
+	a.noResult = returnsNothing(stmts[0])
 	var perr error
 	if open {
-		declared, oids, perr = deduceParamTypes(query1, planCat, connDBOid, declared, nparams, sessionPlannerSettings(sess).WithContext(ctx))
-		if perr == nil && paramKey != "" {
-			s.pc.params.put(paramKey, paramTypes{declared, oids})
+		settings := sessionPlannerSettings(sess).WithContext(ctx)
+		if first, ok := firstRowOnly(query1); ok {
+			if a.types, a.oids, perr = deduceParamTypes(first, planCat, connDBOid, declared, nparams, settings); perr == nil {
+				rowParamTypes(query1.(*parser.InsertStmt), a.types, a.oids)
+				if query1 == stmts[0] {
+					a.tree, a.paramRows = query1, true
+				}
+			}
+		} else {
+			a.types, a.oids, perr = deduceParamTypes(query1, planCat, connDBOid, declared, nparams, settings)
+		}
+		if perr == nil && paramKey != "" && a.tree == nil { // what has a tree is soon found out again
+			s.pc.params.put(paramKey, a)
 		}
 	} else if query1 == stmts[0] {
-		_, perr = planForSchema(query1, withParamTypes(planCat, declared), sessionPlannerSettings(sess).WithContext(ctx))
+		_, perr = planForSchema(query1, withParamTypes(planCat, a.types), sessionPlannerSettings(sess).WithContext(ctx))
 	}
 	if em := interruptedMessage(ctx); em != nil {
-		return nil, nil, em
+		return analyzedStmt{}, em
 	}
 	if perr != nil && query1 == stmts[0] {
 		var pe *optimizer.PlanError
 		if !errors.As(perr, &pe) || !strings.HasPrefix(pe.Code, "42") {
-			return declared, oids, nil
+			return a, nil
 		}
 		qe := newPlannerExtendedQueryError(perr)
-		return nil, nil, &extendedMessageError{
+		return analyzedStmt{}, &extendedMessageError{
 			Code:     qe.Code,
 			Message:  qe.Message,
 			Detail:   qe.Detail,
@@ -326,7 +344,7 @@ func (s *Server) analyzeAtParse(ctx context.Context, query string, sess *misc.Se
 	// The plan is not cached here: Execute plans through withTempAccessHook,
 	// which records temp-namespace access for PREPARE TRANSACTION's check, and
 	// a plan cached at Parse would let Execute skip that.
-	return declared, oids, nil
+	return a, nil
 }
 
 func (s *Server) handleBindFrame(state *extendedState, payload []byte, sess *misc.SessionRegistry) *extendedMessageError {
@@ -379,6 +397,7 @@ func (s *Server) handleBindFrame(state *extendedState, payload []byte, sess *mis
 			"postmaster.handleBindFrame",
 		)
 	}
+	var inputCtx executor.Context // the input functions run here need no session
 	params := make([]boundParam, 0, nParams)
 	for i := 0; i < int(nParams); i++ {
 		var declared catalog.Type
@@ -420,8 +439,12 @@ func (s *Server) handleBindFrame(state *extendedState, payload []byte, sess *mis
 		// exec_bind_message's OidInputFunctionCall: a value its type's input
 		// function rejects fails here, at Bind, with
 		// bind_param_error_callback's context. M0095-0004i4d.
-		if t := stmt.ParamTypes[i+1]; t != "" {
-			if verr := executor.ValidateBindParamInput(string(b), t); verr != nil {
+		if t := stmt.ParamTypes[i]; t != "" {
+			d, verr := executor.BindParamInput(&inputCtx, params[i].Text, t)
+			if verr == nil && (declared.Name == t || executor.BindParamInputType(declared.Name) == t) && !declared.IsArray && !d.IsNull() {
+				params[i].Received, params[i].Datum = true, d
+			}
+			if verr != nil {
 				em := &extendedMessageError{Code: errcodes.InvalidTextRepresentation, Message: verr.Error(), Routine: "postmaster.handleBindFrame"}
 				if ee, ok := verr.(*executor.ExecError); ok {
 					em.Code, em.Message, em.Detail, em.Hint = errcodes.Code(ee.Code), ee.Message, ee.Detail, ee.Hint
@@ -494,7 +517,7 @@ func (s *Server) handleDescribeFrame(state *extendedState, payload []byte, w *li
 		if err := w.WriteParameterDescription(stmt.ParamOIDs); err != nil {
 			return nil, err
 		}
-		fields := s.describeExtendedQuery(state.ctx, stmt.Query, sess, state.DBName, stmt.DeclaredTypes, connTx)
+		fields := s.describeStatement(state, stmt, sess, connTx)
 		if em := interruptedMessage(state.ctx); em != nil {
 			return em, nil
 		}
@@ -520,7 +543,7 @@ func (s *Server) handleDescribeFrame(state *extendedState, payload []byte, w *li
 				Routine: "postmaster.handleDescribeFrame",
 			}, nil
 		}
-		fields := s.describeExtendedQuery(state.ctx, portal.Statement.Query, sess, state.DBName, portal.Statement.DeclaredTypes, connTx)
+		fields := s.describeStatement(state, portal.Statement, sess, connTx)
 		if em := interruptedMessage(state.ctx); em != nil {
 			return em, nil
 		}
@@ -955,7 +978,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 		}
 	}
 	if s.cfg.hasStorage() {
-		return s.executeExtendedQueryViaExecutor(ctx, w, sess, trimmed, plans, params, procNum, dbName, connTx)
+		return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, plans, params, procNum, dbName, connTx)
 	}
 
 	if len(params) > 0 {
@@ -966,6 +989,13 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 		Message: fmt.Sprintf("query not supported by goopg v0: %q "+
 			"(only SELECT 1 / SHOW / SET / RESET are recognised until storage is wired via -D)", trimmed),
 	}
+}
+
+func (s *Server) describeStatement(state *extendedState, stmt *preparedStatement, sess *misc.SessionRegistry, connTx *connTxState) []libpq.FieldDescription {
+	if stmt.NoResult {
+		return nil
+	}
+	return s.describeExtendedQuery(state.ctx, stmt.Query, sess, state.DBName, stmt.DeclaredTypes, connTx)
 }
 
 func (s *Server) describeExtendedQuery(ctx context.Context, query string, sess *misc.SessionRegistry, dbName string, declared []catalog.Type, connTx *connTxState) []libpq.FieldDescription {
@@ -1134,7 +1164,8 @@ func normalizeSimpleQuery(query string) (trimmed string, matchable string, upper
 		return "", "", "", true
 	}
 	matchable = strings.TrimSpace(strings.TrimRight(trimmed, ";"))
-	upper = strings.ToUpper(matchable)
+	// Only the first words are looked at, or all of a short text.
+	upper = strings.ToUpper(matchable[:min(len(matchable), 1024)])
 	return trimmed, matchable, upper, false
 }
 

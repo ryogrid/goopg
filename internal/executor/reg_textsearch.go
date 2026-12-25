@@ -2,24 +2,20 @@ package executor
 
 import (
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
-// The input and output of regconfig and regdictionary. pg_ts_config and pg_ts_dict do
-// not show what initdb makes, but its names and OIDs are known.
+// The input and output of regconfig and regdictionary.
 
 func isTextSearchRegType(name string) bool {
-	return strings.EqualFold(name, "regconfig") || strings.EqualFold(name, "regdictionary")
+	return name == "regconfig" || name == "regdictionary"
 }
 
-// textSearchObject is one that a user made.
 type textSearchObject struct {
 	oid, schema uint32
 	name        string
@@ -27,109 +23,63 @@ type textSearchObject struct {
 
 func textSearchObjects(im *catalog.InMemory, typeName string, dbOid uint32) (out []textSearchObject) {
 	if typeName == "regconfig" {
-		for _, c := range im.ListUserTSConfigs(dbOid) {
+		for _, c := range im.TSConfigs(dbOid) {
 			out = append(out, textSearchObject{c.OID, c.NamespaceOID, c.Name})
 		}
 		return out
 	}
-	for _, d := range im.ListUserTSDictsForDBOid(dbOid) {
+	for _, d := range im.TSDicts(dbOid) {
 		out = append(out, textSearchObject{d.OID, d.NamespaceOID, d.Name})
 	}
 	return out
 }
 
-const (
-	simpleTSConfigOID = 3748
-	simpleTSDictOID   = 3765
-)
-
-// builtinTextSearchObject is the OID that initdb of PostgreSQL 18.3 gives this one. The
-// snowball script makes a dictionary and a configuration for each language in turn.
-func builtinTextSearchObject(typeName, name string) (oid uint32, ok bool) {
-	config := typeName == "regconfig"
-	if name == "simple" {
-		if config {
-			return simpleTSConfigOID, true
-		}
-		return simpleTSDictOID, true
-	}
-	lang := name
-	if !config {
-		if lang, ok = strings.CutSuffix(name, "_stem"); !ok {
-			return 0, false
-		}
-	}
-	i, ok := slices.BinarySearch(snowballLanguages(), lang)
-	if !ok {
-		return 0, false
-	}
-	oid = firstSnowballOID + 2*uint32(i)
-	if config {
-		oid++
-	}
-	return oid, true
-}
-
-const firstSnowballOID = 13215
-
-var snowballLanguages = sync.OnceValue(func() []string {
-	return slices.Sorted(maps.Keys(catalog.BuiltinTSConfigLanguages))
-})
-
-// builtinTextSearchName is the reverse of builtinTextSearchObject.
-func builtinTextSearchName(typeName string, oid uint32) (string, bool) {
-	config, langs := typeName == "regconfig", snowballLanguages()
-	switch n := int(oid) - firstSnowballOID; {
-	case config && oid == simpleTSConfigOID, !config && oid == simpleTSDictOID:
-		return "simple", true
-	case n < 0 || n >= 2*len(langs) || (n%2 == 1) != config:
-		return "", false
-	case config:
-		return langs[n/2], true
-	default:
-		return langs[n/2] + "_stem", true
-	}
-}
-
 // textSearchIn is regconfigin and regdictionaryin for a name.
 func textSearchIn(ctx *Context, typeName, text string, pos int) (Datum, error) {
-	im, _ := ctx.Catalog.(*catalog.InMemory)
-	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
 	names, ok := splitRegIdentifiers(text)
 	if !ok {
 		return NullDatum, &ExecError{Code: "42602", Pos: pos, Message: "invalid name syntax"}
 	}
+	oid, err := lookupTextSearch(ctx, typeName, names, pos, true)
+	if err != nil {
+		return NullDatum, err
+	}
+	return NewIntDatum(int64(oid)), nil
+}
+
+// lookupTextSearch is get_ts_config_oid and get_ts_dict_oid. The input functions ask with
+// missing_ok and then name the object also when its schema is missing.
+func lookupTextSearch(ctx *Context, typeName string, names []string, pos int, input bool) (uint32, error) {
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
 	full := strings.Join(names, ".")
 	switch len(names) {
 	case 1, 2:
 	case 3:
 		if names[0] != ctx.CurrentDatabase {
-			return NullDatum, &ExecError{Code: "0A000", Pos: pos, Message: "cross-database references are not implemented: " + full}
+			return 0, &ExecError{Code: "0A000", Pos: pos, Message: "cross-database references are not implemented: " + full}
 		}
 		names = names[1:]
 	default:
-		return NullDatum, &ExecError{Code: "42601", Pos: pos, Message: "improper qualified name (too many dotted names): " + full}
+		return 0, &ExecError{Code: "42601", Pos: pos, Message: "improper qualified name (too many dotted names): " + full}
 	}
-	name, schemas := names[len(names)-1], append([]string{"pg_catalog"}, searchPathSchemas(ctx)...)
+	name, schemas := names[len(names)-1], textSearchPath(ctx)
 	if len(names) == 2 {
 		if err := checkSchemaUsage(ctx, names[0], pos); err != nil {
-			return NullDatum, err
+			return 0, err
 		}
 		schemas = names[:1]
 	}
-	for _, schema := range schemas {
-		if schema == "pg_catalog" {
-			if oid, ok := builtinTextSearchObject(typeName, name); ok {
-				return NewIntDatum(int64(oid)), nil
-			}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		if !input && len(names) == 2 && im.SchemaOID(names[0], dbOid) == 0 {
+			return 0, &ExecError{Code: "3F000", Pos: pos, Message: fmt.Sprintf("schema \"%s\" does not exist", names[0])}
 		}
-		if im == nil {
-			continue
-		}
-		ns := im.SchemaOID(schema, dbOid)
-		for _, o := range textSearchObjects(im, typeName, dbOid) {
-			if ns != 0 && o.schema == ns && o.name == name {
-				return NewIntDatum(int64(o.oid)), nil
+		all := textSearchObjects(im, typeName, dbOid)
+		for _, schema := range schemas {
+			ns := im.SchemaOID(schema, dbOid)
+			for _, o := range all {
+				if ns != 0 && o.schema == ns && o.name == name {
+					return o.oid, nil
+				}
 			}
 		}
 	}
@@ -137,14 +87,36 @@ func textSearchIn(ctx *Context, typeName, text string, pos int) (Datum, error) {
 	if typeName == "regdictionary" {
 		kind = "dictionary"
 	}
-	return NullDatum, &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("text search %s \"%s\" does not exist", kind, full)}
+	return 0, &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("text search %s \"%s\" does not exist", kind, full)}
+}
+
+// textSearchPath is the search path with the pg_catalog that is searched first if it is not
+// in it.
+func textSearchPath(ctx *Context) []string {
+	schemas := searchPathSchemas(ctx)
+	if !slices.Contains(schemas, "pg_catalog") {
+		schemas = append([]string{"pg_catalog"}, schemas...)
+	}
+	return schemas
+}
+
+// textSearchVisible is TSConfigIsVisibleExt and TSDictionaryIsVisibleExt.
+func textSearchVisible(ctx *Context, typeName string, oid uint32) (visible, exists bool) {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return false, false
+	}
+	for _, o := range textSearchObjects(im, typeName, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+		if o.oid == oid {
+			found, err := lookupTextSearch(ctx, typeName, []string{o.name}, 0, true)
+			return err == nil && found == oid, true
+		}
+	}
+	return false, false
 }
 
 // textSearchName finds the name that regconfigout or regdictionaryout writes.
 func textSearchName(im *catalog.InMemory, typeName string, oid uint32, qualify func(schema string) bool, dbOid uint32) (string, bool) {
-	if name, ok := builtinTextSearchName(typeName, oid); ok {
-		return pgQuoteIdent(name), true
-	}
 	if im == nil {
 		return "", false
 	}

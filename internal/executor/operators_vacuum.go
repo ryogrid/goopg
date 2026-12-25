@@ -92,6 +92,10 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		}
 	}
 
+	if vs.Full && vs.NoProcessToast {
+		return nil, &ExecError{Code: "0A000", Message: "PROCESS_TOAST required with VACUUM FULL"}
+	}
+
 	o.ctx.VacuumDelay = commandDelay(o.ctx)
 
 	// SKIP_LOCKED governs the per-relation lock taken to begin vacuuming.
@@ -149,7 +153,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 				// skipped silently (vacuum.c get_all_vacuum_rels / expand_vacuum_rel
 				// passes a log-skip flag only for explicitly listed relations).
 				if vt.explicit {
-					o.ctx.AddWarning(fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name))
+					o.ctx.AddWarningWithHint("55P03", fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name), "")
 				}
 				continue
 			}
@@ -166,7 +170,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		// for an expanded partition child). M0118-0008 (vacuum-concurrent-drop).
 		if !vt.idsOnly && !relationStillExists(o.ctx, tbl) {
 			if vt.explicit {
-				o.ctx.AddWarning(fmt.Sprintf("skipping vacuum of %q --- relation no longer exists", tbl.Name))
+				o.ctx.AddWarningWithHint("42P01", fmt.Sprintf("skipping vacuum of %q --- relation no longer exists", tbl.Name), "")
 			}
 			continue
 		}
@@ -176,6 +180,26 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		}
 		if tbl.PartitionMethod != "" {
 			// It has no storage. ANALYZE takes the statistics of the tree.
+			if vs.Analyze {
+				if err := analyzeRel(o.ctx, tbl, vt.cols, vs.Verbose); err != nil {
+					return nil, analyzeError(err, vs.Pos())
+				}
+			}
+			continue
+		}
+		// The catalogs that goopg reads are not rewritten: they get a VACUUM. So does
+		// a table whose TOAST relation alone is to be written: its file has a
+		// number that follows from the table's.
+		if vs.Full && !vs.NoProcessMain && vt.heapRel == nil && tbl.OID >= firstNormalObjectOID {
+			if err := o.ctx.lockForRewrite(tbl); err != nil {
+				return nil, err
+			}
+			if !vt.idsOnly && !relationStillExists(o.ctx, tbl) {
+				continue
+			}
+			if err := clusterRel(o.ctx, tbl, nil, vs.Verbose); err != nil {
+				return nil, err
+			}
 			if vs.Analyze {
 				if err := analyzeRel(o.ctx, tbl, vt.cols, vs.Verbose); err != nil {
 					return nil, analyzeError(err, vs.Pos())
@@ -197,7 +221,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 				return nil, err
 			} else if !ok {
 				if vt.explicit {
-					o.ctx.AddWarning(fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name))
+					o.ctx.AddWarningWithHint("55P03", fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name), "")
 				}
 				continue
 			}

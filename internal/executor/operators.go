@@ -318,6 +318,8 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// — mirrors the pg_ts_dict branch above. M0122-0007 4e
 			// follow-up (DU-002 round-trip probe unblock).
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgTSConfigRows())
+		} else if tbl.Name == "pg_ts_config_map" && ctx != nil && ctx.PgTSConfigMapRows != nil {
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgTSConfigMapRows())
 		} else if tbl.Name == "pg_publication" && ctx != nil && ctx.PgPublicationRows != nil {
 			// pg_publication must list the connecting database's own CREATE
 			// PUBLICATION'd publications, not always DefaultDBOid's — mirrors
@@ -389,6 +391,12 @@ type projectOp struct {
 	// colRef[i] is target i's input column when the target is a bare
 	// ColumnRef, else -1 (projectColRefs; filled on first Next).
 	colRef []int
+	// varying are the targets that can differ from row to row. The others,
+	// constants and columns that a foreign scan leaves NULL, are evaluated for
+	// the first row after Open only: the row of a partition's foreign join has
+	// all columns of its tables, of which the query needs a few.
+	varying []int
+	first   bool
 	// fast holds the targets compiled for evalFastExpr, target i rooted at
 	// fastIdx[i] (filled on first Next, kept across re-Opens). Before
 	// M0122-0012 slice 70 every non-column target ran evalExprSlot per
@@ -430,6 +438,30 @@ func projectColRefs(targets []optimizer.Expr) []int {
 	return refs
 }
 
+// projectVarying lists the targets for projectOp.varying.
+func projectVarying(targets []optimizer.Expr, child Operator) []int {
+	if io, ok := child.(*instrumentedOp); ok {
+		child = io.inner
+	}
+	var needed []bool
+	if scan, ok := child.(*foreignScanOp); ok && scan.plan.Operation == optimizer.ForeignSelect && len(scan.plan.Virtual) == 0 {
+		needed = scan.plan.Needed
+	}
+	out := make([]int, 0, len(targets))
+	for i, t := range targets {
+		switch x := t.(type) {
+		case *optimizer.IntegerConst, *optimizer.NumericConst, *optimizer.StringConst, *optimizer.BooleanConst, *optimizer.NullConst:
+			continue
+		case *optimizer.ColumnRef:
+			if x.Index >= 0 && x.Index < len(needed) && !needed[x.Index] {
+				continue
+			}
+		}
+		out = append(out, i)
+	}
+	return out
+}
+
 func newProjectOp(plan *optimizer.Project, child Operator) *projectOp {
 	return &projectOp{child: child, targets: plan.Targets, schema: plan.Output(), ownNulls: plan.OwnNulls}
 }
@@ -442,6 +474,7 @@ func (o *projectOp) Open(ctx *Context) error {
 	if exprTreeUsesCTID(o.targets...) {
 		markSortWantCTIDs(o.child)
 	}
+	o.first = true
 	if cap(o.out) < len(o.targets) {
 		o.out = acquireRow(len(o.targets))
 	} else {
@@ -481,12 +514,22 @@ func (o *projectOp) Next() (TupleSlot, error) {
 		for i, t := range o.targets {
 			o.fastIdx[i] = o.fast.buildExprCtx(t, o.ctx)
 		}
+		o.varying = projectVarying(o.targets, o.child)
+		o.first = true
 	}
 	var inRow Row
 	if ms, ok := inSlot.(*MaterializedSlot); ok {
 		inRow = ms.row
 	}
-	for i := range o.targets {
+	n := len(o.varying)
+	if o.first {
+		n = len(o.targets)
+	}
+	for k := range n {
+		i := k
+		if !o.first {
+			i = o.varying[k]
+		}
 		if o.live != nil && !o.live[i] {
 			continue
 		}
@@ -508,6 +551,7 @@ func (o *projectOp) Next() (TupleSlot, error) {
 		}
 		o.out[i] = v
 	}
+	o.first = false
 	if o.ownNulls {
 		for i := range o.out {
 			if o.out[i].IsNullExtended() {
@@ -696,24 +740,8 @@ type filterOp struct {
 	pred          optimizer.Expr
 	ctx           *Context
 	filterRemoved *int64 // set by maybeInstrument; nil when not instrumented
-	batchEnabled  bool
-	batchRows     []*MaterializedSlot
-	batchLeft     []Datum
-	batchRight    []Datum
-	batchResults  []Datum
-	batchPos      int
-	batchRejected int
-	batchErr      error
-	batchNil      bool
-	// noReadAhead pins the per-row path: set by disableFilterReadAhead when a
-	// consumer above reads the scan leaf's CURRENT position (currentTID) in
-	// lockstep with the rows this operator emits. The batch path pulls up to
-	// filterBatchSize child rows before emitting the first, which moves that
-	// position past the row being emitted.
-	noReadAhead bool
-	opened      bool
 	// predExprs / predIdx are pred compiled once into an exprTreeSlab, the
-	// form the slab path's OpFilter evaluates (filterOpNext). nextPerRow
+	// form the slab path's OpFilter evaluates (filterOpNext). Next
 	// runs it through evalFastExpr instead of re-walking pred with the
 	// interpreted evaluator, which re-derives every static decision per row
 	// (the operands' declared bpchar widths and character-string types).
@@ -735,18 +763,7 @@ func newFilterOp(plan *optimizer.Filter, child Operator) *filterOp {
 }
 
 func (o *filterOp) Open(ctx *Context) error {
-	o.ctx, o.opened = ctx, true
-	// A row of a data-modifying WITH query is not made before it is asked for:
-	// triggers and the main query see what was changed so far.
-	o.batchEnabled = !o.noReadAhead && ctx.pendingDMLCTEs == nil && batchFilterEligible(o.pred)
-	o.batchRows = o.batchRows[:0]
-	o.batchLeft = o.batchLeft[:0]
-	o.batchRight = o.batchRight[:0]
-	o.batchResults = o.batchResults[:0]
-	o.batchPos = 0
-	o.batchRejected = 0
-	o.batchErr = nil
-	o.batchNil = false
+	o.ctx = ctx
 	// EX3-05 Cut A: same consumer contract as projectOp — a ctid predicate
 	// above a sort (`WHERE ctid = ...` over an ORDER BY subquery) reads the
 	// side-channel. The planner pushes quals below sorts, so this rarely
@@ -756,26 +773,11 @@ func (o *filterOp) Open(ctx *Context) error {
 	}
 	return o.child.Open(ctx)
 }
-func (o *filterOp) Schema() optimizer.Schema  { return o.child.Schema() }
-func (o *filterOp) Close() error {
-	o.opened = false
-	o.batchRows = o.batchRows[:0]
-	o.batchLeft = o.batchLeft[:0]
-	o.batchRight = o.batchRight[:0]
-	o.batchResults = o.batchResults[:0]
-	return o.child.Close()
-}
-
+func (o *filterOp) Schema() optimizer.Schema        { return o.child.Schema() }
+func (o *filterOp) Close() error                    { return o.child.Close() }
 func (o *filterOp) setFilterRemoveCounter(p *int64) { o.filterRemoved = p }
 
 func (o *filterOp) Next() (TupleSlot, error) {
-	if o.batchEnabled {
-		return o.nextBatch()
-	}
-	return o.nextPerRow()
-}
-
-func (o *filterOp) nextPerRow() (TupleSlot, error) {
 	rejected := 0
 	for {
 		// M0062-followup: a highly-selective filter can drain millions
@@ -811,91 +813,6 @@ func (o *filterOp) nextPerRow() (TupleSlot, error) {
 			*o.filterRemoved++
 		}
 		rejected++
-	}
-}
-
-const filterBatchSize = 64
-
-// reserveBatchDatums retains the three same-length vectors for the operator's
-// lifetime. batchRows must still be copied because child slots are borrowed;
-// Datum operands are evaluator-owned scratch and are safe to overwrite on the
-// next refill once all surviving rows have been emitted.
-func (o *filterOp) reserveBatchDatums(n int) {
-	if cap(o.batchLeft) < n {
-		o.batchLeft = make([]Datum, n)
-	} else {
-		o.batchLeft = o.batchLeft[:n]
-	}
-	if cap(o.batchRight) < n {
-		o.batchRight = make([]Datum, n)
-	} else {
-		o.batchRight = o.batchRight[:n]
-	}
-	if cap(o.batchResults) < n {
-		o.batchResults = make([]Datum, n)
-	} else {
-		o.batchResults = o.batchResults[:n]
-	}
-}
-
-func (o *filterOp) nextBatch() (TupleSlot, error) {
-	for {
-		if o.batchPos < len(o.batchRows) {
-			slot := o.batchRows[o.batchPos]
-			o.batchPos++
-			return slot, nil
-		}
-		if o.batchErr != nil {
-			err := o.batchErr
-			o.batchErr = nil
-			return nil, err
-		}
-		if o.batchNil {
-			o.batchNil = false
-			return nil, nil
-		}
-
-		o.batchRows = o.batchRows[:0]
-		o.batchLeft = o.batchLeft[:0]
-		o.batchRight = o.batchRight[:0]
-		o.batchResults = o.batchResults[:0]
-		o.batchPos = 0
-		for len(o.batchRows) < filterBatchSize {
-			if o.batchRejected&0xFFF == 0 && o.ctx != nil && o.ctx.Ctx != nil {
-				if err := o.ctx.Ctx.Err(); err != nil {
-					return nil, statementCanceled(err)
-				}
-			}
-			slot, err := o.child.Next()
-			if err != nil {
-				o.batchErr = err
-				break
-			}
-			if slot == nil {
-				o.batchNil = true
-				break
-			}
-			o.batchRows = append(o.batchRows, snapshotBatchSlot(slot))
-		}
-		if len(o.batchRows) == 0 {
-			continue
-		}
-		o.reserveBatchDatums(len(o.batchRows))
-		if err := evalFilterBatch(o.pred, o.batchRows, o.ctx, o.batchLeft, o.batchRight, o.batchResults); err != nil {
-			return nil, err
-		}
-		kept := o.batchRows[:0]
-		for i, result := range o.batchResults {
-			if !result.IsNull() && result.Kind == KindBool && result.BoolValue() {
-				kept = append(kept, o.batchRows[i])
-				continue
-			}
-			if o.filterRemoved != nil {
-				*o.filterRemoved++
-			}
-			o.batchRejected++
-		}
-		o.batchRows = kept
 	}
 }
 

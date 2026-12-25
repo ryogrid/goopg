@@ -77,14 +77,30 @@ func aggregateBorrowsGatherRows(agg *optimizer.Aggregate) bool {
 	return true
 }
 
-// markGatherMergeBorrow sets borrowOut on a Gather Merge that is op itself.
+// markGatherMergeBorrow sets borrowOut on a Gather Merge that is op itself, and
+// does the same for a foreign scan, which can have a projection.
 func markGatherMergeBorrow(op Operator) {
 	if io, ok := op.(*instrumentedOp); ok {
 		op = io.inner
 	}
-	if gm, ok := op.(*gatherMergeOp); ok {
-		gm.borrowOut = true
+	switch o := op.(type) {
+	case *gatherMergeOp:
+		o.borrowOut = true
+	case *foreignScanOp: // its values are its own, too
+		o.borrowRows = true
+	case *projectOp:
+		if scansForeign(o.child) {
+			markGatherMergeBorrow(o.child)
+		}
 	}
+}
+
+func scansForeign(op Operator) bool {
+	if io, ok := op.(*instrumentedOp); ok {
+		op = io.inner
+	}
+	_, ok := op.(*foreignScanOp)
+	return ok
 }
 
 // markScanBorrowChain hands the seq scan at the bottom of op the borrow
@@ -105,8 +121,8 @@ func markGatherMergeBorrow(op Operator) {
 //     probe row emits build rows only (PG's HJ_FILL_INNER_TUPLES).
 //
 // A parameterised nested loop (NestedLoopIndexJoin) passes its outer rows
-// through the same way. Anything else stops the descent, a Filter included
-// (its batch path reads ahead). A Gather ends it too, after marking its leader tree (see
+// through the same way. Anything else stops the descent, a Filter included.
+// A Gather ends it too, after marking its leader tree (see
 // gatherOp.borrowLeader).
 //
 // Besides a borrowing aggregate, two roots start a descent: a hash join's
@@ -134,6 +150,10 @@ func markScanBorrowChain(op Operator) {
 			// a later Next(). TPC-H Q17's SubPlan, Aggregate(avg) over a
 			// Bitmap Heap Scan on lineitem, cloned every fetched row
 			// (M0122-0012 C21).
+			o.borrowRows = true
+			return
+		case *foreignScanOp:
+			// Only the row is reused, its values are memory of their own.
 			o.borrowRows = true
 			return
 		case *projectOp:
@@ -200,9 +220,7 @@ func markScanBorrowChain(op Operator) {
 			return
 		case *asyncAppendOp:
 			for _, m := range o.members {
-				if m.areq == nil {
-					markScanBorrowChain(m.op)
-				}
+				markScanBorrowChain(m.op) // a member is asked again only when its row is used up
 			}
 			return
 		default:

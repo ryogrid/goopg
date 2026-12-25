@@ -31,8 +31,8 @@ goopg change:
   `base/<db>/<relfilenode>_fsm`.
 - `internal/storage/smgr.go`: add `FSM_FORKNUM` fork constant; extend
   `ForkNumber` enum and `relPath` to append `_fsm` suffix.
-- Checkpoint: `SaveFSM()` in `internal/initdb/open.go` iterates all tracked
-  FSMs and calls `WriteFSMFork` per relation.
+- Checkpoint: `FlushCLOGFn` in `internal/initdb/open.go` calls `FSMSaveForks`,
+  which writes the forks of the relations whose map changed.
 - Startup: replace the aggregate-bin load with a scan of `_fsm` fork files.
 - BASE_BACKUP: `emitBaseBackupTar` in `internal/server/basebackup.go` includes
   `_fsm` files as fork tar entries.

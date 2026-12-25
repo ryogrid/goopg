@@ -60,18 +60,42 @@ func HasUserCasts(cat catalog.Catalog) bool { return userCasts(cat) != nil }
 
 // resolveCast is transformTypeCast.
 func resolveCast(cat catalog.Catalog, pos int, operand Expr, typeName string, typmod int64) (Expr, error) {
+	if elem, isArray := strings.CutSuffix(typeName, "[]"); isArray && typmod != 0 {
+		return castArrayTypmod(cat, pos, operand, strings.TrimRight(elem, "[]"), typmod)
+	}
 	x := &CastExpr{pos: pos, Operand: operand, TargetType: typeName, SourceType: exprType(operand).Name, Typmod: typmod, Explicit: true}
 	if row, err := castRecord(cat, x); err != nil || row != Expr(x) {
 		return row, err
 	}
 	c := userCasts(cat)
 	if c == nil {
-		if cat == nil || !isUserTypeName(typeName) && !isUserTypeName(x.SourceType) {
+		if cat == nil {
 			return x, nil
+		}
+		if err := builtinCastError(cat, x); err != nil || !isUserTypeName(typeName) && !isUserTypeName(x.SourceType) {
+			return x, err
 		}
 		c = parsefunc.NewCatalog(cat)
 	}
 	return ApplyCast(cat, c, x, parsefunc.CoerceExplicit)
+}
+
+// builtinCastError is the error of transformTypeCast if no cast between the two built-in
+// types exists.
+func builtinCastError(cat catalog.Catalog, x *CastExpr) error {
+	c := parsefunc.NewCatalog(cat)
+	target := c.TypeOID(catalog.Type{Name: x.TargetType})
+	if target == 0 {
+		return nil
+	}
+	if x.TargetType == "char" && x.Typmod != 0 {
+		target = parsefunc.BpcharOID
+	}
+	from := certainType(c, x.Operand)
+	if from == 0 || from == target || max(from, target) >= parsefunc.FirstGenbkiObjectID || c.CanCoerceType([]uint32{from}, []uint32{target}, parsefunc.CoerceExplicit) {
+		return nil
+	}
+	return &PlanError{Pos: x.pos, Code: "42846", Message: fmt.Sprintf("cannot cast type %s to %s", c.FormatTypeBE(from), c.FormatTypeBE(target))}
 }
 
 // castTypeName is goopg's name of the type that a cast names.
@@ -101,7 +125,7 @@ func coerceCast(cat catalog.Catalog, x *CastExpr, cc parsefunc.CoercionContext) 
 
 // ApplyCast is coerce_to_target_type for the cast x: where a user's cast decides, it
 // returns the expression that computes it, else x. An explicit cast that does not exist
-// is an error if a type of a user is involved; the executor finds the others.
+// is an error, for built-in types see builtinCastError.
 func ApplyCast(cat catalog.Catalog, c *parsefunc.Catalog, x *CastExpr, cc parsefunc.CoercionContext) (out Expr, err error) {
 	defer func() {
 		if p := recover(); p != nil {
@@ -127,8 +151,7 @@ func ApplyCast(cat catalog.Catalog, c *parsefunc.Catalog, x *CastExpr, cc parsef
 	}
 	path, fn, user := c.UserCastPathway(target, from, cc)
 	if !user {
-		if cc == parsefunc.CoerceExplicit && (from >= parsefunc.FirstGenbkiObjectID || target >= parsefunc.FirstGenbkiObjectID) &&
-			isTypeKnown(t, x.Operand) && !c.CastsUncertain() && !c.CanCoerceType([]uint32{from}, []uint32{target}, cc) {
+		if cc == parsefunc.CoerceExplicit && isTypeKnown(t, x.Operand) && !c.CastsUncertain() && !c.CanCoerceType([]uint32{from}, []uint32{target}, cc) {
 			return nil, &PlanError{Pos: x.pos, Code: "42846", Message: fmt.Sprintf("cannot cast type %s to %s", c.FormatTypeBE(from), c.FormatTypeBE(target))}
 		}
 		return x, nil
@@ -408,7 +431,7 @@ func castBuiltinOperator(cat catalog.Catalog, pos int, code parser.OpCode, args 
 	if len(in) == 1 {
 		return &UnaryOp{pos: pos, Op: code, Operand: in[0]}, nil
 	}
-	if e := builtinOperatorImpl(pos, code, in[0], in[1]); e != nil {
+	if e := builtinOperatorImpl(cat, pos, code, in[0], in[1]); e != nil {
 		return e, nil
 	}
 	b := &BinaryOp{pos: pos, Op: code, Left: in[0], Right: in[1]}
@@ -527,7 +550,7 @@ func castAggregateArgs(cat catalog.Catalog, pos int, name parser.ObjectName, arg
 	}
 	c := implicitUserCasts(cat, in...)
 	if c == nil {
-		return nil
+		return checkBuiltinCall(&FuncCall{pos: pos, Args: in}, name, false, cat)
 	}
 	out, err := castArguments(cat, c, pos, parsefunc.FuncName{Schema: name.Schema, Name: name.Name}, in)
 	if out == nil || err != nil {
@@ -587,6 +610,9 @@ func castToCommon(cat catalog.Catalog, context string, es []Expr) ([]Expr, error
 }
 
 func castCase(cat catalog.Catalog, x *CaseExpr) (Expr, error) {
+	if x.PlaceHolder {
+		return x, nil
+	}
 	results := make([]Expr, 0, len(x.Whens)+1) // ELSE comes first in transformCaseExpr
 	if x.Else != nil {
 		results = append(results, x.Else)

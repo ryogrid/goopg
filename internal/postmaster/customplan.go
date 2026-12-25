@@ -11,10 +11,23 @@ import (
 // planSource is what CachedPlanSource (plancache.c) knows of the plans of one
 // prepared statement. Generic plans themselves are in the cache of the server.
 type planSource struct {
+	// tree is the parsed statement until it is planned, which rewrites it.
+	tree parser.Stmt
+	// paramRows is that of analyzedStmt: such a statement needs no custom plan.
+	paramRows                 bool
 	customPlans, genericPlans int64
 	totalCustomCost           float64
 	genericCost               float64
 	genericCosted             bool
+}
+
+// parse returns the tree of the statement, whose text is query, for one use.
+func (p *planSource) parse(query string) ([]parser.Stmt, error) {
+	if tree := p.tree; tree != nil {
+		p.tree = nil
+		return []parser.Stmt{tree}, nil
+	}
+	return parser.Parse(query)
 }
 
 // planOptions are the cursor options that force the choice.
@@ -122,14 +135,14 @@ func (s *Server) planExtended(ctx *executor.Context, sess *misc.SessionRegistry,
 		return p.node, nil, true, err
 	}
 	caching := s.pc != nil && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog)
-	if caching && mode != "force_custom_plan" && s.pc.isValueFree(key) {
+	if caching && mode != "force_custom_plan" && (src.paramRows || s.pc.isValueFree(key)) {
 		p, err := plan(false)
 		if err != nil {
 			return nil, nil, false, err
 		}
 		if optimizer.PlanIgnoresValues(p.node) && planCacheIsCacheable(p.node) {
 			src.genericPlans++
-			s.pc.store(key, p.node, epoch)
+			s.pc.Put(key, p.node, epoch) // a bulk INSERT may never come again
 			return p.node, nil, false, nil
 		}
 	}

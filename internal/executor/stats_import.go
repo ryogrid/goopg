@@ -226,19 +226,19 @@ func statsRequireArg(a statsArgs, spec []statsArg, i int, pos int) error {
 func statsFloat4Array(d Datum, argName string, ctx *Context) ([]float64, bool) {
 	s := strings.TrimSpace(d.Format())
 	if strings.HasPrefix(s, "{{") {
-		ctx.AddWarning(fmt.Sprintf("argument \"%s\" must not be a multidimensional array", argName))
+		ctx.AddWarningWithHint("22023", fmt.Sprintf("argument \"%s\" must not be a multidimensional array", argName), "")
 		return nil, false
 	}
 	elems := parseTextArrayElems(s)
 	out := make([]float64, 0, len(elems))
 	for _, e := range elems {
 		if !e.Quoted && strings.EqualFold(e.Text, "NULL") {
-			ctx.AddWarning(fmt.Sprintf("argument \"%s\" array must not contain null values", argName))
+			ctx.AddWarningWithHint("22023", fmt.Sprintf("argument \"%s\" array must not contain null values", argName), "")
 			return nil, false
 		}
 		f, err := strconv.ParseFloat(strings.TrimSpace(e.Text), 32)
 		if err != nil {
-			ctx.AddWarning(fmt.Sprintf("invalid input syntax for type real: \"%s\"", e.Text))
+			ctx.AddWarningWithHint("22P02", fmt.Sprintf("invalid input syntax for type real: \"%s\"", e.Text), "")
 			return nil, false
 		}
 		out = append(out, float64(float32(f)))
@@ -266,16 +266,16 @@ func statsColumnValues(d Datum, staname string, col catalog.Column, ctx *Context
 	out := make([]string, 0, len(elems))
 	for _, e := range elems {
 		if !e.Quoted && strings.EqualFold(e.Text, "NULL") {
-			ctx.AddWarning(fmt.Sprintf("\"%s\" array must not contain null values", staname))
+			ctx.AddWarningWithHint("22023", fmt.Sprintf("\"%s\" array must not contain null values", staname), "")
 			return nil, false
 		}
 		v, err := statsColumnValueText(e.Text, col, ctx)
 		if err != nil {
-			msg := err.Error()
+			code, msg := "", err.Error()
 			if ee, isExec := err.(*ExecError); isExec {
-				msg = ee.Message
+				code, msg = ee.Code, ee.Message
 			}
-			ctx.AddWarning(msg)
+			ctx.AddWarningWithHint(code, msg, "")
 			return nil, false
 		}
 		out = append(out, v)
@@ -324,30 +324,28 @@ func statsTypeIsRange(t catalog.Type) bool {
 }
 
 // statsResolveRelation resolves schemaname.relname, as RangeVarGetRelidExtended
-// with RangeVarCallbackForStats does. It returns the table, or isIndex for
-// an index name; goopg keeps no statistics for indexes, so callers accept
-// those and change nothing.
-func statsResolveRelation(ctx *Context, schema, rel string, pos int) (tbl *catalog.Table, isIndex bool, err error) {
+// with RangeVarCallbackForStats does. It returns the table or the index.
+func statsResolveRelation(ctx *Context, schema, rel string, pos int) (tbl *catalog.Table, idx *catalog.Index, err error) {
 	cat := ctxPlanCatalog(ctx)
 	name := parser.ObjectName{Schema: schema, Name: rel}
 	if t, ok := cat.LookupTable(name); ok {
 		if t.Virtual {
-			return nil, false, &ExecError{Code: "42809", Pos: pos,
+			return nil, nil, &ExecError{Code: "42809", Pos: pos,
 				Message: fmt.Sprintf("cannot modify statistics for relation \"%s\"", t.Name)}
 		}
 		if !vacuumPermitted(ctx, t) {
-			return nil, false, &ExecError{Code: "42501", Pos: pos,
+			return nil, nil, &ExecError{Code: "42501", Pos: pos,
 				Message: fmt.Sprintf("permission denied for table %s", t.Name)}
 		}
 		if err := ctx.acquireRelLockMaybeTransient(ctx.Catalog.RelFileNode(t), lmgr.ShareUpdateExclusiveLock); err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
-		return t, false, nil
+		return t, nil, nil
 	}
-	if _, ok := cat.LookupIndex(name); ok {
-		return nil, true, nil
+	if idx, ok := cat.LookupIndex(name); ok {
+		return nil, idx, nil
 	}
-	return nil, false, &ExecError{Code: "42P01", Pos: pos,
+	return nil, nil, &ExecError{Code: "42P01", Pos: pos,
 		Message: fmt.Sprintf("relation \"%s.%s\" does not exist", schema, rel)}
 }
 
@@ -366,15 +364,16 @@ func evalPgRestoreAttributeStats(x *optimizer.FuncCall, slot SlotView, ctx *Cont
 		return Datum{}, err
 	}
 	relname := a.vals[attRelName].Format()
-	tbl, isIndex, err := statsResolveRelation(ctx, a.vals[attRelSchema].Format(), relname, pos)
+	tbl, idx, err := statsResolveRelation(ctx, a.vals[attRelSchema].Format(), relname, pos)
 	if err != nil {
 		return Datum{}, err
 	}
 
 	// The column: attname or attnum, never both.
-	if isIndex {
-		// Expression-index column statistics are not kept (ledger, M0146-0215).
-		return NewBoolDatum(result), nil
+	if idx != nil {
+		if tbl = idx.KeyRelation; tbl == nil {
+			tbl, _ = IndexKeyRelation(idx)
+		}
 	}
 	colIdx := -1
 	var attname string
@@ -460,8 +459,8 @@ func evalPgRestoreAttributeStats(x *optimizer.FuncCall, slot SlotView, ctx *Cont
 		if a.has(i) {
 			nullArg, otherArg = j, i
 		}
-		ctx.AddWarning(fmt.Sprintf("argument \"%s\" must be specified when argument \"%s\" is specified",
-			attStatsArgs[nullArg].name, attStatsArgs[otherArg].name))
+		ctx.AddWarningWithHint("22023", fmt.Sprintf("argument \"%s\" must be specified when argument \"%s\" is specified",
+			attStatsArgs[nullArg].name, attStatsArgs[otherArg].name), "")
 		return false
 	}
 	if !checkPair(attMCVals, attMCFreqs) {
@@ -478,11 +477,11 @@ func evalPgRestoreAttributeStats(x *optimizer.FuncCall, slot SlotView, ctx *Cont
 		doMCElem, doDecHist, result = false, false, false
 	}
 	if (doHistogram || doCorrelation) && !statsTypeHasLessThan(col.Type) {
-		ctx.AddWarning(fmt.Sprintf("could not determine less-than operator for column \"%s\"", attname))
+		ctx.AddWarningWithHint("22023", fmt.Sprintf("could not determine less-than operator for column \"%s\"", attname), "")
 		doHistogram, doCorrelation, result = false, false, false
 	}
 	if (doRangeLength || doBoundsHist) && !statsTypeIsRange(col.Type) {
-		ctx.AddWarning(fmt.Sprintf("column \"%s\" is not a range type", attname))
+		ctx.AddWarningWithHint("22023", fmt.Sprintf("column \"%s\" is not a range type", attname), "")
 		doRangeLength, doBoundsHist, result = false, false, false
 	}
 
@@ -543,6 +542,16 @@ func evalPgRestoreAttributeStats(x *optimizer.FuncCall, slot SlotView, ctx *Cont
 		stats.Analyzed = true
 	}
 	stats.Columns[colIdx] = cs
+	if idx != nil {
+		if col.StatTarget == nil { // an expression; the planner reads no others
+			keys := *tbl
+			keys.Stats = stats
+			if err := setIndexKeyRelation(ctx, idx, &keys); err != nil {
+				return Datum{}, err
+			}
+		}
+		return NewBoolDatum(result), nil
+	}
 	ctx.Catalog.SetTableStats(tbl, stats)
 	if werr := persistColumnStats(ctx, tbl, col, cs); werr != nil {
 		// Non-fatal, as for ANALYZE: the statistics are installed in memory.
@@ -565,7 +574,7 @@ func evalPgRestoreRelationStats(x *optimizer.FuncCall, slot SlotView, ctx *Conte
 	if err := statsRequireArg(a, relStatsArgs, relRelName, pos); err != nil {
 		return Datum{}, err
 	}
-	tbl, isIndex, err := statsResolveRelation(ctx, a.vals[relRelSchema].Format(), a.vals[relRelName].Format(), pos)
+	tbl, idx, err := statsResolveRelation(ctx, a.vals[relRelSchema].Format(), a.vals[relRelName].Format(), pos)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -574,13 +583,13 @@ func evalPgRestoreRelationStats(x *optimizer.FuncCall, slot SlotView, ctx *Conte
 	if a.has(relTuples) {
 		tuples = statsFloat4(a.vals[relTuples])
 		if tuples < -1.0 {
-			ctx.AddWarning("argument \"reltuples\" must not be less than -1.0")
+			ctx.AddWarningWithHint("22023", "argument \"reltuples\" must not be less than -1.0", "")
 			result = false
 		} else {
 			updTuples = true
 		}
 	}
-	if isIndex {
+	if idx != nil {
 		// goopg's planner reads index size physically, as plancat.c does; it
 		// keeps no index relation statistics to set (ledger, M0146-0215).
 		return NewBoolDatum(result), nil

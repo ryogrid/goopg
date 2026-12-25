@@ -94,7 +94,7 @@ func (s *searchCtx) convertLeafPathkeys(rel *RelOptInfo, relIdx int, bodyKeys []
 	if len(bodyKeys) == 0 {
 		return nil
 	}
-	colExprs := mergeableColumnExprsFor(rel.Relids, s.clausesAll())
+	colExprs := mergeableColumnExprsFor(rel.Relids, s.clausesAll(), leafExprKeyOf(rel.baseLeaf))
 	if relIdx < len(s.relInfos) {
 		addQueryPathkeyColumnExprs(colExprs, s.queryPathkeys, s.relInfos[relIdx].sourceIdx)
 	}
@@ -237,7 +237,11 @@ func (s *searchCtx) addSubqueryAltPaths(rel *RelOptInfo) {
 		leaf := rebuild(&alt)
 		pp := newPrebuiltPath(rel, leaf)
 		pp.ParallelSafe = rel.ParallelSafeForPath() && p.ParallelSafe && !planHasGatherNode(leaf)
-		pp.Cost = costSubplanLeaf(s.cp, leaf, rel.Rows)
+		if i := relIndexOf(s, rel); i >= 0 && s.relInfos[i].trivialTarget {
+			pp.Cost = costSubproblemLeaf(leaf)
+		} else {
+			pp.Cost = costSubplanLeaf(s.cp, leaf, rel.Rows)
+		}
 		// convert_subquery_pathkeys is a function of the subquery path's
 		// pathkeys: an alternative ordered as the winner is converts to the
 		// winner's leaf ordering.

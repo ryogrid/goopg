@@ -1,0 +1,415 @@
+-- Which columns a foreign scan fetches: not those that only a subquery or view lists,
+-- also the members of an equivalence class that is joined later. GROUP BY is sent as written.
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server fdwc_lb foreign data wrapper postgres_fdw options (dbname %L, host %L, port %L)', current_database(), '127.0.0.1', current_setting('port')); end $$;
+DO
+create user mapping for current_user server fdwc_lb options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create table fdwc_l1 (c1 int, c2 int, c3 text);
+CREATE TABLE
+create foreign table fdwc_f1 (c1 int, c2 int, c3 text) server fdwc_lb options (table_name 'fdwc_l1');
+CREATE FOREIGN TABLE
+create foreign table fdwc_f2 (c1 int, c2 int, c3 text) server fdwc_lb options (table_name 'fdwc_l1');
+CREATE FOREIGN TABLE
+create view fdwc_va as select * from fdwc_f1;
+CREATE VIEW
+create view fdwc_vb as select c1, c2, c3 from fdwc_f2;
+CREATE VIEW
+explain (verbose, costs off) select t1.c1, t2.c2 from fdwc_va t1 left join fdwc_vb t2 on t1.c1 = t2.c1;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Merge Right Join
+   Output: fdwc_f1.c1, fdwc_f2.c2
+   Merge Cond: (fdwc_f2.c1 = fdwc_f1.c1)
+   ->  Sort
+         Output: fdwc_f2.c2, fdwc_f2.c1
+         Sort Key: fdwc_f2.c1
+         ->  Foreign Scan on public.fdwc_f2
+               Output: fdwc_f2.c2, fdwc_f2.c1
+               Remote SQL: SELECT c1, c2 FROM public.fdwc_l1
+   ->  Sort
+         Output: fdwc_f1.c1
+         Sort Key: fdwc_f1.c1
+         ->  Foreign Scan on public.fdwc_f1
+               Output: fdwc_f1.c1
+               Remote SQL: SELECT c1 FROM public.fdwc_l1
+(15 rows)
+
+explain (verbose, costs off) select t1.c1, t2.c2 from (select * from fdwc_f1) t1 left join (select c1, c2, c3 from fdwc_f2) t2 on t1.c1 = t2.c1;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Merge Right Join
+   Output: fdwc_f1.c1, fdwc_f2.c2
+   Merge Cond: (fdwc_f2.c1 = fdwc_f1.c1)
+   ->  Sort
+         Output: fdwc_f2.c2, fdwc_f2.c1
+         Sort Key: fdwc_f2.c1
+         ->  Foreign Scan on public.fdwc_f2
+               Output: fdwc_f2.c2, fdwc_f2.c1
+               Remote SQL: SELECT c1, c2 FROM public.fdwc_l1
+   ->  Sort
+         Output: fdwc_f1.c1
+         Sort Key: fdwc_f1.c1
+         ->  Foreign Scan on public.fdwc_f1
+               Output: fdwc_f1.c1
+               Remote SQL: SELECT c1 FROM public.fdwc_l1
+(15 rows)
+
+explain (verbose, costs off) select 1 from (select c1 from fdwc_f1 where c1 between 5 and 6) t1 full join (select c1 from fdwc_f2 where c1 between 5 and 6) t2 on true;
+                                                                                             QUERY PLAN                                                                                             
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: 1
+   Relations: (public.fdwc_f1) FULL JOIN (public.fdwc_f2)
+   Remote SQL: SELECT NULL FROM ((SELECT NULL FROM public.fdwc_l1 WHERE ((c1 >= 5)) AND ((c1 <= 6))) s4 FULL JOIN (SELECT NULL FROM public.fdwc_l1 WHERE ((c1 >= 5)) AND ((c1 <= 6))) s5 ON (TRUE))
+(4 rows)
+
+explain (verbose, costs off) select c1 from fdwc_va where c2 > 4;
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Foreign Scan on public.fdwc_f1
+   Output: fdwc_f1.c1
+   Remote SQL: SELECT c1 FROM public.fdwc_l1 WHERE ((c2 > 4))
+(3 rows)
+
+explain (verbose, costs off) select c2, c2 from fdwc_f1 where c2 > 6 group by 1, 2 order by sum(c1);
+                                                       QUERY PLAN                                                        
+-------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: c2, c2, (sum(c1))
+   Relations: Aggregate on (public.fdwc_f1)
+   Remote SQL: SELECT c2, c2, sum(c1) FROM public.fdwc_l1 WHERE ((c2 > 6)) GROUP BY 1, 2 ORDER BY sum(c1) ASC NULLS LAST
+(4 rows)
+
+explain (verbose, costs off) select c1, rank(c1, c2) within group (order by c1, c2) from fdwc_f1 group by c1, c2 having c1 = 6 order by 1;
+                                                                        QUERY PLAN                                                                         
+-----------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: c1, (rank(c1, c2) WITHIN GROUP (ORDER BY c1, c2)), c2
+   Relations: Aggregate on (public.fdwc_f1)
+   Remote SQL: SELECT c1, rank(c1, c2) WITHIN GROUP (ORDER BY c1 ASC NULLS LAST, c2 ASC NULLS LAST), c2 FROM public.fdwc_l1 WHERE ((c1 = 6)) GROUP BY 1, 3
+(4 rows)
+
+explain (verbose, costs off) select distinct sum(c1)/1000 s from fdwc_f1 where c2 < 6 group by c2 order by 1;
+                                              QUERY PLAN                                               
+-------------------------------------------------------------------------------------------------------
+ Unique
+   Output: ((sum(c1) / 1000)), c2
+   ->  Sort
+         Output: ((sum(c1) / 1000)), c2
+         Sort Key: ((sum(fdwc_f1.c1) / 1000))
+         ->  Foreign Scan
+               Output: ((sum(c1) / 1000)), c2
+               Relations: Aggregate on (public.fdwc_f1)
+               Remote SQL: SELECT (sum(c1) / 1000), c2 FROM public.fdwc_l1 WHERE ((c2 < 6)) GROUP BY 2
+(9 rows)
+
+insert into fdwc_l1 select i, i % 3, 'x' || i from generate_series(1, 6) i;
+INSERT 0 6
+explain (verbose, costs off) select x.a from (select c1 a, c2 b, c3 from fdwc_f1 where c2 < 5) x join (select c1 b, c3 a from fdwc_f2) y on x.a = y.b;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Merge Join
+   Output: fdwc_f1.c1
+   Merge Cond: (fdwc_f1.c1 = fdwc_f2.c1)
+   ->  Sort
+         Output: fdwc_f1.c1
+         Sort Key: fdwc_f1.c1
+         ->  Foreign Scan on public.fdwc_f1
+               Output: fdwc_f1.c1
+               Remote SQL: SELECT c1 FROM public.fdwc_l1 WHERE ((c2 < 5))
+   ->  Sort
+         Output: fdwc_f2.c1
+         Sort Key: fdwc_f2.c1
+         ->  Foreign Scan on public.fdwc_f2
+               Output: fdwc_f2.c1
+               Remote SQL: SELECT c1 FROM public.fdwc_l1
+(15 rows)
+
+select x.a, x from (select c1 a, c2 b, c3 from fdwc_f1 where c2 < 5) x join (select c1 b, c3 a from fdwc_f2) y on x.a = y.b order by 1;
+ a |    x     
+---+----------
+ 1 | (1,1,x1)
+ 2 | (2,2,x2)
+ 3 | (3,0,x3)
+ 4 | (4,1,x4)
+ 5 | (5,2,x5)
+ 6 | (6,0,x6)
+(6 rows)
+
+select x.s, y.b from (select c1 + c2 s, c1, c3 from fdwc_f1) x left join (select c1 b, c3 || 'q' a from fdwc_f2 where c2 = 1) y on x.c1 = y.b and y.a <> 'x4q' order by 1;
+ s | b 
+---+---
+ 2 | 1
+ 3 |  
+ 4 |  
+ 5 |  
+ 6 |  
+ 7 |  
+(6 rows)
+
+select t1.*, (select max(u.c1) from fdwc_f1 u where u.c2 = t2.c2) from fdwc_va t1 join fdwc_vb t2 on t1.c1 = t2.c1 where exists (select 1 from fdwc_f2 w where w.c3 = t1.c3) order by 1;
+ c1 | c2 | c3 | max 
+----+----+----+-----
+  1 |  1 | x1 |   4
+  2 |  2 | x2 |   5
+  3 |  0 | x3 |   6
+  4 |  1 | x4 |   4
+  5 |  2 | x5 |   5
+  6 |  0 | x6 |   6
+(6 rows)
+
+select t1.c1, l.c from fdwc_va t1 join fdwc_vb t2 on t1.c1 = t2.c1 cross join lateral (select t2.c3 || t1.c2 c offset 0) l order by 1;
+ c1 |  c  
+----+-----
+  1 | x11
+  2 | x22
+  3 | x30
+  4 | x41
+  5 | x52
+  6 | x60
+(6 rows)
+
+select t1 from fdwc_va t1 join fdwc_vb t2 using (c1, c2) order by 1;
+    t1    
+----------
+ (1,1,x1)
+ (2,2,x2)
+ (3,0,x3)
+ (4,1,x4)
+ (5,2,x5)
+ (6,0,x6)
+(6 rows)
+
+select c1, c2, t2.c3 from fdwc_va t1 natural join fdwc_vb t2 order by 1;
+ c1 | c2 | c3 
+----+----+----
+  1 |  1 | x1
+  2 |  2 | x2
+  3 |  0 | x3
+  4 |  1 | x4
+  5 |  2 | x5
+  6 |  0 | x6
+(6 rows)
+
+update fdwc_l1 set c3 = 'n' || t2.c2 from fdwc_va t1 join fdwc_vb t2 on t1.c1 = t2.c1 where fdwc_l1.c1 = t1.c1 returning fdwc_l1.*, t2.c3;
+ c1 | c2 | c3 | c3 
+----+----+----+----
+  1 |  1 | n1 | x1
+  2 |  2 | n2 | x2
+  3 |  0 | n0 | x3
+  4 |  1 | n1 | x4
+  5 |  2 | n2 | x5
+  6 |  0 | n0 | x6
+(6 rows)
+
+UPDATE 6
+select t1.c1, t2.c2 from fdwc_va t1 join fdwc_vb t2 on t1.c1 = t2.c1 where t1.c1 < 3 order by 1 for update;
+ c1 | c2 
+----+----
+  1 |  1
+  2 |  2
+(2 rows)
+
+do $$ begin execute format('create server fdwe_lb foreign data wrapper postgres_fdw options (dbname %L, host %L, port %L, use_remote_estimate ''true'')', current_database(), '127.0.0.1', current_setting('port')); end $$;
+DO
+create user mapping for current_user server fdwe_lb options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create table fdwe_l1 (c1 int primary key, c2 int, c3 text);
+CREATE TABLE
+insert into fdwe_l1 select i, i % 3, 'x' || i from generate_series(1, 3000) i; analyze fdwe_l1;
+INSERT 0 3000
+ANALYZE
+create foreign table fdwe_f1 (c1 int, c2 int, c3 text) server fdwe_lb options (table_name 'fdwe_l1');
+CREATE FOREIGN TABLE
+create foreign table fdwe_f2 (c1 int, c2 int, c3 text) server fdwe_lb options (table_name 'fdwe_l1');
+CREATE FOREIGN TABLE
+create table fdwe_loc (c1 int primary key, c3 text); insert into fdwe_loc select i, 'y' from generate_series(1, 5) i; analyze fdwe_loc;
+CREATE TABLE
+INSERT 0 5
+ANALYZE
+explain (verbose, costs off) select fdwe_f1.c1 from fdwe_f1 join fdwe_f2 on fdwe_f1.c1 = fdwe_f2.c1 where fdwe_f1.c1 in (select a.c1 from fdwe_f2 a join fdwe_f1 b on a.c1 = b.c1) order by 1 limit 5;
+                                                                        QUERY PLAN                                                                        
+----------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit
+   Output: fdwe_f1.c1
+   ->  Merge Semi Join
+         Output: fdwe_f1.c1
+         Merge Cond: (fdwe_f1.c1 = a.c1)
+         ->  Foreign Scan
+               Output: fdwe_f1.c1, fdwe_f2.c1
+               Relations: (public.fdwe_f1) INNER JOIN (public.fdwe_f2)
+               Remote SQL: SELECT r1.c1, r2.c1 FROM (public.fdwe_l1 r1 INNER JOIN public.fdwe_l1 r2 ON (((r1.c1 = r2.c1)))) ORDER BY r1.c1 ASC NULLS LAST
+         ->  Foreign Scan
+               Output: a.c1, b.c1
+               Relations: (public.fdwe_f2 a) INNER JOIN (public.fdwe_f1 b)
+               Remote SQL: SELECT r5.c1, r6.c1 FROM (public.fdwe_l1 r5 INNER JOIN public.fdwe_l1 r6 ON (((r5.c1 = r6.c1)))) ORDER BY r5.c1 ASC NULLS LAST
+(13 rows)
+
+explain (verbose, costs off) select fdwe_f1.c2 from fdwe_f1 join fdwe_f2 on fdwe_f1.c1 = fdwe_f2.c1 join fdwe_loc on fdwe_loc.c1 = fdwe_f2.c1;
+                                                         QUERY PLAN                                                          
+-----------------------------------------------------------------------------------------------------------------------------
+ Hash Join
+   Output: fdwe_f1.c2
+   Inner Unique: true
+   Hash Cond: (fdwe_f1.c1 = fdwe_loc.c1)
+   ->  Foreign Scan
+         Output: fdwe_f1.c2, fdwe_f1.c1, fdwe_f2.c1
+         Relations: (public.fdwe_f1) INNER JOIN (public.fdwe_f2)
+         Remote SQL: SELECT r1.c2, r1.c1, r2.c1 FROM (public.fdwe_l1 r1 INNER JOIN public.fdwe_l1 r2 ON (((r1.c1 = r2.c1))))
+   ->  Hash
+         Output: fdwe_loc.c1
+         ->  Seq Scan on public.fdwe_loc
+               Output: fdwe_loc.c1
+(12 rows)
+
+explain (verbose, costs off) select fdwe_f1.c2 from fdwe_f1 join fdwe_f2 on fdwe_f1.c1 = fdwe_f2.c1 left join fdwe_loc on fdwe_loc.c1 = fdwe_f2.c1;
+                                               QUERY PLAN                                                
+---------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: fdwe_f1.c2
+   Relations: (public.fdwe_f1) INNER JOIN (public.fdwe_f2)
+   Remote SQL: SELECT r1.c2 FROM (public.fdwe_l1 r1 INNER JOIN public.fdwe_l1 r2 ON (((r1.c1 = r2.c1))))
+(4 rows)
+
+explain (verbose, costs off) select fdwe_f1.c2 from fdwe_f1 join fdwe_f2 on fdwe_f1.c1 = fdwe_f2.c1 join fdwe_loc on fdwe_loc.c1 = fdwe_f2.c1 where fdwe_f1.c1 = 7;
+                                                             QUERY PLAN                                                             
+------------------------------------------------------------------------------------------------------------------------------------
+ Nested Loop
+   Output: fdwe_f1.c2
+   ->  Foreign Scan
+         Output: fdwe_f1.c2, fdwe_f2.c1
+         Relations: (public.fdwe_f1) INNER JOIN (public.fdwe_f2)
+         Remote SQL: SELECT r1.c2, r2.c1 FROM (public.fdwe_l1 r1 INNER JOIN public.fdwe_l1 r2 ON (((r2.c1 = 7)) AND ((r1.c1 = 7))))
+   ->  Seq Scan on public.fdwe_loc
+         Output: fdwe_loc.c1, fdwe_loc.c3
+         Filter: (fdwe_loc.c1 = 7)
+(9 rows)
+
+explain (verbose, costs off) select fdwe_f1.c2 from fdwe_f1 left join fdwe_f2 on fdwe_f1.c1 = fdwe_f2.c1 join fdwe_loc on fdwe_loc.c1 = fdwe_f1.c1;
+                                                     QUERY PLAN                                                      
+---------------------------------------------------------------------------------------------------------------------
+ Hash Join
+   Output: fdwe_f1.c2
+   Inner Unique: true
+   Hash Cond: (fdwe_f1.c1 = fdwe_loc.c1)
+   ->  Foreign Scan
+         Output: fdwe_f1.c2, fdwe_f1.c1
+         Relations: (public.fdwe_f1) LEFT JOIN (public.fdwe_f2)
+         Remote SQL: SELECT r1.c2, r1.c1 FROM (public.fdwe_l1 r1 LEFT JOIN public.fdwe_l1 r2 ON (((r1.c1 = r2.c1))))
+   ->  Hash
+         Output: fdwe_loc.c1
+         ->  Seq Scan on public.fdwe_loc
+               Output: fdwe_loc.c1
+(12 rows)
+
+create table fdwg_l1 (c1 int, c2 int, c3 text);
+CREATE TABLE
+insert into fdwg_l1 select i, i % 3, 'x' || i % 4 from generate_series(1, 30) i; analyze fdwg_l1;
+INSERT 0 30
+ANALYZE
+create foreign table fdwg_f1 (c1 int, c2 int, c3 text) server fdwc_lb options (table_name 'fdwg_l1');
+CREATE FOREIGN TABLE
+explain (verbose, costs off) select c2, c2 from fdwg_f1 where c2 > 0 group by 1, 2;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Foreign Scan
+   Output: c2, c2
+   Relations: Aggregate on (public.fdwg_f1)
+   Remote SQL: SELECT c2, c2 FROM public.fdwg_l1 WHERE ((c2 > 0)) GROUP BY 1, 2
+(4 rows)
+
+explain (verbose, costs off) select c2, c2 from fdwg_f1 where c2 > 0 group by c2, 2;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Foreign Scan
+   Output: c2, c2
+   Relations: Aggregate on (public.fdwg_f1)
+   Remote SQL: SELECT c2, c2 FROM public.fdwg_l1 WHERE ((c2 > 0)) GROUP BY 1, 2
+(4 rows)
+
+explain (verbose, costs off) select c2, c2 from fdwg_f1 where c2 > 0 group by c2;
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Foreign Scan
+   Output: c2, c2
+   Relations: Aggregate on (public.fdwg_f1)
+   Remote SQL: SELECT c2 FROM public.fdwg_l1 WHERE ((c2 > 0)) GROUP BY 1
+(4 rows)
+
+select c2, c2, count(*) from fdwg_f1 where c2 > 0 group by 1, 2 having c2 < 4 order by 1;
+ c2 | c2 | count 
+----+----+-------
+  1 |  1 |    10
+  2 |  2 |    10
+(2 rows)
+
+explain (verbose, costs off) select c3, c2, count(*) from fdwg_f1 group by c2, c3;
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Foreign Scan
+   Output: c3, c2, (count(*))
+   Relations: Aggregate on (public.fdwg_f1)
+   Remote SQL: SELECT c3, c2, count(*) FROM public.fdwg_l1 GROUP BY 2, 1
+(4 rows)
+
+explain (verbose, costs off) select c3, c2, count(*) from fdwg_f1 group by c2, c3 order by c3;
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: c3, c2, (count(*))
+   Relations: Aggregate on (public.fdwg_f1)
+   Remote SQL: SELECT c3, c2, count(*) FROM public.fdwg_l1 GROUP BY 2, 1 ORDER BY c3 ASC NULLS LAST
+(4 rows)
+
+explain (verbose, costs off) select c3, c2, count(*) from fdwg_f1 group by c3, c2 order by c2;
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: c3, c2, (count(*))
+   Relations: Aggregate on (public.fdwg_f1)
+   Remote SQL: SELECT c3, c2, count(*) FROM public.fdwg_l1 GROUP BY 1, 2 ORDER BY c2 ASC NULLS LAST
+(4 rows)
+
+explain (verbose, costs off) select c1, count(*) from fdwg_f1 group by c1, c2 having c1 = 6 order by 1;
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: c1, (count(*)), c2
+   Relations: Aggregate on (public.fdwg_f1)
+   Remote SQL: SELECT c1, count(*), c2 FROM public.fdwg_l1 WHERE ((c1 = 6)) GROUP BY 1, 3
+(4 rows)
+
+explain (verbose, costs off) select c1, count(*) from fdwg_f1 where c1 = 6 group by c1, c2;
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: c1, (count(*)), c2
+   Relations: Aggregate on (public.fdwg_f1)
+   Remote SQL: SELECT c1, count(*), c2 FROM public.fdwg_l1 WHERE ((c1 = 6)) GROUP BY 1, 3
+(4 rows)
+
+explain (verbose, costs off) select c1, count(*) from fdwg_f1 where c1 = 6 group by c1;
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Foreign Scan
+   Output: c1, (count(*))
+   Relations: Aggregate on (public.fdwg_f1)
+   Remote SQL: SELECT c1, count(*) FROM public.fdwg_l1 WHERE ((c1 = 6)) GROUP BY 1
+(4 rows)
+
+drop extension postgres_fdw cascade;
+NOTICE:  drop cascades to 11 other objects
+DETAIL:  drop cascades to server fdwc_lb
+drop cascades to user mapping for postgres on server fdwc_lb
+drop cascades to foreign table fdwc_f1
+drop cascades to view fdwc_va
+drop cascades to foreign table fdwc_f2
+drop cascades to view fdwc_vb
+drop cascades to foreign table fdwg_f1
+drop cascades to server fdwe_lb
+drop cascades to user mapping for postgres on server fdwe_lb
+drop cascades to foreign table fdwe_f1
+drop cascades to foreign table fdwe_f2
+DROP EXTENSION

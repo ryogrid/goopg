@@ -41,21 +41,10 @@
 -s3 < bind: 
 -s3 < COMMIT TRANSACTION
 +ERROR:  function int4multirange does not exist
-+LINE 1: SELECT * FROM hashed('h_multirange', 'int4multirange', 'int4...
++LINE 1: INSERT INTO h_multirange SELECT int4multirange(int4range(g, ...
 +                                        ^
-+CONTEXT:  SQL statement "INSERT INTO h_multirange SELECT int4multirange(int4range(g, g+1), int4range(g+3, null)), g FROM generate_series(1, 12) g"
-#### 61 context
-# SELECT * FROM hashed('h_money', 'money', 'g::int::money');
- ERROR:  data type money has no default operator class for access method "hash"
- HINT:  You must specify a hash operator class or define a default hash operator class for the data type.
- CONTEXT:  SQL statement "CREATE TABLE h_money (k money, n int) PARTITION BY HASH (k)"
--PL/pgSQL function hashed(text,text,text) line 3 at EXECUTE
-#### 154 output
-# EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO c (k, v) VALUES (1, 'a'), (11, 'b'), (2, 'c');
- Insert on public.c
-   ->  Values Scan on "*VALUES*"
--        Output: "*VALUES*".column1, "*VALUES*".column2, NULL::integer, nextval('c_id_seq')
-+        Output: "*VALUES*".column1, "*VALUES*".column2, NULL::integer, nextval('c_id_seq'::regclass)
++QUERY:  INSERT INTO h_multirange SELECT int4multirange(int4range(g, g+1), int4range(g+3, null)), g FROM generate_series(1, 12) g
++CONTEXT:  PL/pgSQL function hashed(text,text,text) line 7 at EXECUTE
 #### 197 route
 # UPDATE t SET k = 1 WHERE v = 'd';
  NOTICE:  s BEFORE UPDATE on t

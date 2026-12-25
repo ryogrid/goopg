@@ -51,6 +51,8 @@ package optimizer
 
 import (
 	"math"
+	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -186,86 +188,95 @@ func seedRowsForNode(n Node) float64 {
 	return r
 }
 
-// costWindow is `cost_windowagg` (costsize.c:3098) with the two goopg
-// adaptations this file's header names.
-//
-// Upstream's terms, transcribed:
-//
-//   - per window function, `argcosts.per_tuple × input_tuples`
-//     (costsize.c:3151). goopg's catalog HAS `procost` but the planner never
-//     reads it (the F3 finding C-15's `costAgg` recorded), so each function is
-//     charged a flat `cpu_operator_cost` per input row — upstream's
-//     per-function/per-input-row SHAPE with a flat rate, which is what lets a
-//     real `procost` plug in later without re-plumbing.
-//   - `cpu_operator_cost × (numPartCols + numOrderCols) × input_tuples` for
-//     the grouping comparisons (costsize.c:3161).
-//   - `cpu_tuple_cost × input_tuples` general overhead (costsize.c:3162).
-//
-// The goopg-specific term is the SORT. Upstream's input is already sorted —
-// `create_one_window_path` stacks a `create_sort_path` above the input and
-// prices it as a separate path (planner.c:4676) because `nodeWindowAgg`
-// assumes sorted input. goopg's `windowOp` drains its child and sorts
-// internally (`operators_window.go` Open), so the sort is part of THIS node's
-// price or it is charged nowhere at all.
-//
-// It is priced with `costSortRun` over the INPUT's column count and
-// variable-width payload — never over the key count, which is a different
-// quantity: `ncols` sizes one ROW through `hashsize.EntryBytes` for the
-// external-merge arm, so passing the key count there would model a 2-column
-// row and silently suppress the disk charge for a wide one.
-//
-// Because the executor sorts before emitting anything, the node BLOCKS:
-// startup is the input's whole total plus the sort's comparison work, not the
-// input's startup. Upstream's `get_windowclause_startup_tuples` proration
-// (costsize.c:3178) has no analogue and is deliberately absent — it exists to
-// reward a streaming WindowAgg that can stop early, and goopg's cannot.
-//
-// M0141-S2b-3a: `presortedCount` is the number of LEADING `windowSortKeys`
-// columns the input already delivers in order (0 when nothing is known about
-// the input's ordering, which is every caller today — `addWindowPaths` still
-// sees one collapsed input Node, not a Pathlist to check; wiring a real value
-// is S2b-3b). Two credits fall out of it, mirroring
-// `addIncrementalSortPaths`'s own full-match/partial-match split
-// (incrementalsortpaths.go):
-//
-//   - a FULL match (`presortedCount >= numPartCols+numOrderCols`, and there is
-//     at least one sort key) charges no sort at all — `createWindowPlan`
-//     (createplansimple.go) stacks no Sort node in this case
-//     (`childDeliversSortKeys`), so there is nothing here to price;
-//   - a PARTIAL match reuses `costIncrementalSort`'s per-group formula, called
-//     with a ZERO input `Cost` rather than this input's real one: unlike
-//     `addIncrementalSortPaths`'s ORDERED-rel caller, where the returned Cost
-//     IS the candidate's whole price, `costWindow` still needs to add the
-//     input's real total on top of the sort afterward for the BLOCKING reason
-//     above, so the call here must return only the sort's OWN marginal
-//     work — exactly the role `costSortRunWithWidth` plays in the no-credit
-//     branch below, and exactly why passing the real input cost through
-//     `costIncrementalSort` here would double-count it.
-func costWindow(cp costParams, inputTotal, inputRows float64,
-	numPartCols, numOrderCols, numFuncs, inNcols int, inAvgVarBytes float64, inWidth int,
-	presortedCount int, presortedGroups float64) Cost {
-	tuples := inputRows
-	if tuples < 0 {
-		tuples = 0
-	}
-	var sortRun Cost
+// windowInputCost is the cost of the input of a window once it is sorted
+// (create_one_window_path): presorted of the keys it has in order already, in
+// groups groups.
+func windowInputCost(cp costParams, input Cost, tuples float64, keys, presorted int, groups float64, ncols int, avgVarBytes float64, width int) Cost {
 	switch {
-	case presortedCount <= 0:
-		sortRun = costSortRunWithWidth(cp, tuples, inNcols, inAvgVarBytes, -1, inWidth, "window")
-	case numPartCols+numOrderCols > 0 && presortedCount >= numPartCols+numOrderCols:
-		sortRun = Cost{}
-	default:
-		sortRun = costIncrementalSort(cp, Cost{}, tuples, presortedGroups, inNcols, inAvgVarBytes, -1, inWidth)
+	case presorted >= keys:
+		return input
+	case presorted > 0:
+		return costIncrementalSort(cp, input, tuples, groups, ncols, avgVarBytes, -1, width)
 	}
-	// The sort consumes the input in full, so the input's TOTAL is the
-	// blocking node's startup floor; the sort term above prices only the
-	// sort's own work, split the same way it splits it for a `PathSort`.
-	startup := inputTotal + sortRun.Startup
-	total := startup + (sortRun.Total - sortRun.Startup)
-	total += cp.cpuOperatorCost * float64(numFuncs) * tuples
-	total += cp.cpuOperatorCost * float64(numPartCols+numOrderCols) * tuples
-	total += cp.cpuTupleCost * tuples
-	return Cost{Startup: startup, Total: total}
+	run := costSortRunWithWidth(cp, tuples, ncols, avgVarBytes, -1, width, "window")
+	return Cost{Startup: input.Total + run.Startup, Total: input.Total + run.Total}
+}
+
+// costWindowAgg is cost_windowagg (costsize.c) over the sorted input.
+func costWindowAgg(cp costParams, w *WindowAgg, input Cost, tuples float64, child Node) Cost {
+	c := input
+	for _, f := range w.Funcs {
+		ops := 1.0 // the function itself
+		for _, e := range append([]Expr{f.Filter}, f.Args...) {
+			s, p := targetExprOps(e)
+			c.Startup += s * cp.cpuOperatorCost
+			ops += p
+		}
+		c.Total += ops * cp.cpuOperatorCost * tuples
+	}
+	c.Total += cp.cpuOperatorCost*float64(len(w.PartitionBy)+len(w.OrderBy))*tuples + cp.cpuTupleCost*tuples
+	if first := windowStartupTuples(w, tuples, child); first > 1 {
+		c.Startup += (c.Total - c.Startup) / tuples * (first - 1)
+	}
+	return c
+}
+
+// windowStartupTuples is get_windowclause_startup_tuples: how many rows of the
+// input are read before the first one can be returned.
+func windowStartupTuples(w *WindowAgg, tuples float64, child Node) float64 {
+	partition, peers := tuples, 1.0
+	if len(w.PartitionBy) > 0 {
+		partition = tuples / float64(estimateNumGroups(w.PartitionBy, child, int64(tuples)))
+	}
+	if len(w.OrderBy) > 0 {
+		order := make([]Expr, len(w.OrderBy))
+		for i, k := range w.OrderBy {
+			order[i] = k.Expr
+		}
+		peers = partition / float64(estimateNumGroups(order, child, int64(math.Max(1, partition))))
+	}
+	mode, end := parser.FrameModeRange, parser.FrameBoundCurrentRow
+	switch {
+	case !slices.ContainsFunc(w.Funcs, func(f WindowFunc) bool { return !frameless(f.Name) }):
+		mode = parser.FrameModeRows // optimize_window_clauses
+	case w.Frame != nil:
+		mode, end = w.Frame.Mode, w.Frame.EndKind
+	}
+	rows := 1.0
+	switch end {
+	case parser.FrameBoundUnboundedFollowing:
+		rows = partition
+	case parser.FrameBoundCurrentRow:
+		if mode != parser.FrameModeRows {
+			if rows = peers; len(w.OrderBy) == 0 {
+				rows = partition
+			}
+		}
+	case parser.FrameBoundOffsetFollowing:
+		offset := partition / peers * defaultIneqSelectivity
+		if c, ok := w.Frame.EndOffset.(*IntegerConst); ok {
+			offset = float64(c.Value)
+		} else if _, ok := w.Frame.EndOffset.(*NullConst); ok {
+			offset = 1
+		}
+		if rows = offset + 1; mode != parser.FrameModeRows {
+			rows *= peers
+		}
+	}
+	if len(w.PartitionBy)+len(w.OrderBy) > 0 {
+		rows++ // the row that ends the partition or the group of peers
+	}
+	return clampRowEst(math.Min(rows, partition))
+}
+
+// frameless says that a window function does not depend on the frame, and has a
+// support function that chooses ROWS UNBOUNDED PRECEDING.
+func frameless(name string) bool {
+	switch strings.ToLower(name) {
+	case "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile":
+		return true
+	}
+	return false
 }
 
 // addWindowPaths is `create_one_window_path`'s body: stack ONE `PathWindow`
@@ -297,6 +308,7 @@ func addWindowPaths(winRel *RelOptInfo, seed *Path, windows []*WindowAgg, input 
 	}
 	below := seed
 	belowNode := input
+	keysTarget := windowKeysTarget(windows, groupingBelow(input))
 	var top *Path
 	// M0146-0005ay: create_one_window_path sorts a level's input only when
 	// the ordering already there does not contain the level's
@@ -318,7 +330,7 @@ func addWindowPaths(winRel *RelOptInfo, seed *Path, windows []*WindowAgg, input 
 		var presortedGroups float64
 		if required := pathkeysForSortKeys(windowSortKeys(w)); len(required) > 0 {
 			if contained, nCommon := pathkeysCountContainedIn(have, required); contained {
-				presortedCount = len(required)
+				presortedCount = len(w.PartitionBy) + len(w.OrderBy)
 			} else {
 				// M0146-0005bx: create_one_window_path's other arm — a
 				// partially presorted input gets an Incremental Sort when
@@ -338,18 +350,23 @@ func addWindowPaths(winRel *RelOptInfo, seed *Path, windows []*WindowAgg, input 
 				have = required
 			}
 		}
+		sorted := windowInputCost(cp, below.Cost, below.Rows, len(w.PartitionBy)+len(w.OrderBy), presortedCount, presortedGroups,
+			len(cols), nodeAvgVarBytes(cols), nodeTupleWidth(belowNode))
 		p := &Path{
 			Kind: PathWindow, Window: w,
 			Rel: winRel, Rows: winRel.Rows,
 			DisabledNodes: below.DisabledNodes,
-			Cost: costWindow(cp, below.Cost.Total, below.Rows,
-				len(w.PartitionBy), len(w.OrderBy), len(w.Funcs),
-				len(cols), nodeAvgVarBytes(cols), nodeTupleWidth(belowNode),
-				presortedCount, presortedGroups),
+			Cost:          costWindowAgg(cp, w, sorted, below.Rows, belowNode),
+			WindowInput:   sorted,
 			// Read by createWindowPlan: the prefix the stacked Incremental
 			// Sort is told is already ordered (0 = a full Sort).
 			PresortedCount: incremental,
 			Children:       []*Path{below},
+		}
+		if i < len(windows)-1 {
+			// The targets between have the keys of the windows; the last has the
+			// final one (chargeUpperTarget).
+			p.Cost = keysTarget.over(cp, p.Cost, p.Rows)
 		}
 		below = p
 		belowNode = w
@@ -384,6 +401,15 @@ func addPresortedWindowPaths(winRel *RelOptInfo, inputRows float64, windows []*W
 		in.DisabledNodes, in.disabledBelow = p.DisabledNodes, true
 		addWindowPaths(winRel, in, windows, n, cp, chainKeep)
 	}
+}
+
+// groupingBelow is the Aggregate that n is, under its HAVING.
+func groupingBelow(n Node) *Aggregate {
+	if f, ok := n.(*Filter); ok {
+		n = f.Child
+	}
+	agg, _ := n.(*Aggregate)
+	return agg
 }
 
 // narrowedWindowCols returns the columns of cols at the positions named by
@@ -470,7 +496,7 @@ func createSetOpPaths(u *upperRels, setOpNode *SetOp, ps PlannerSettings, tupleF
 	// only) placement rule.
 	addPartialSetOpPath(setOpRel, setOpNode, cp, ps.ParallelStatementOK || setOpNode.UnionDistinctInput)
 
-	addSetOpPaths(setOpRel, lseed, rseed, setOpNode, cp)
+	addSetOpPaths(setOpRel, lseed, rseed, setOpNode, cp, ps.EnableHashAgg)
 	// M0140-0006b-2: the upper-rel Gather reader — the live site. Reads the
 	// PartialPathlist addPartialSetOpPath files above (which also stamps
 	// ConsiderParallel, the flag the reader gates on, so this must run
@@ -695,12 +721,7 @@ func setOpStreams(n *SetOp) bool {
 // qual-checking or projection", pathnode.c:3862). Every output column is a
 // comparison column here: goopg's `computeBuffered` keys on the whole row.
 //
-// PG's SETOP_SORTED strategy has no goopg counterpart (one executor form) and
-// therefore no candidate; PG's two hash-arm `disabled_nodes` bumps
-// (`enable_hashagg` off, and the hash table not fitting `hash_mem`) are also
-// omitted — with a single candidate a disabled-node count cannot change a
-// selection, and inventing one would only leak into `DisabledNodes` sums
-// above. Both are resume points for the day a sorted set-op form exists.
+// The sorted form of INTERSECT and EXCEPT is addSortedSetOpPath's.
 func costSetOp(cp costParams, streaming bool, leftStartup, leftTotal, leftRows,
 	rightStartup, rightTotal, rightRows, outputRows float64, numCols int) Cost {
 	_ = rightStartup
@@ -712,8 +733,33 @@ func costSetOp(cp costParams, streaming bool, leftStartup, leftTotal, leftRows,
 	return Cost{Startup: startup, Total: startup + cp.cpuOperatorCost*outputRows}
 }
 
-// addSetOpPaths offers the one candidate the executor can run for this node.
-func addSetOpPaths(setOpRel *RelOptInfo, lseed, rseed *Path, setOpNode *SetOp, cp costParams) {
+// setOpHashDisabled says that create_setop_path (pathnode.c) counts the hashed form
+// of an INTERSECT or EXCEPT as disabled: enable_hashagg is off, or the hash table
+// does not look like it fits into hash_mem. These are two disabled nodes if both hold.
+func setOpHashDisabled(setOpRel *RelOptInfo, n *SetOp, cp costParams, enableHashAgg bool) (disabled int) {
+	if n.Op != parser.SetOpIntersect && n.Op != parser.SetOpExcept {
+		return 0
+	}
+	if !enableHashAgg {
+		disabled++
+	}
+	const sizeofMinimalTupleHeader = 16
+	entry := float64((nodeTupleWidth(n.Left)+7)&^7 + sizeofMinimalTupleHeader)
+	groups := setOpRel.Rows
+	if n.All {
+		distinct := *n
+		distinct.All = false
+		groups = float64(estimateSetOp(&distinct))
+	}
+	if cp.workMem > 0 && entry*groups > float64(cp.workMem) {
+		disabled++
+	}
+	return disabled
+}
+
+// addSetOpPaths offers what the executor can run for this node: the sorted form of
+// an INTERSECT or EXCEPT beside the hashed one.
+func addSetOpPaths(setOpRel *RelOptInfo, lseed, rseed *Path, setOpNode *SetOp, cp costParams, enableHashAgg bool) {
 	streaming := setOpStreams(setOpNode)
 	producer := setOpHashedProducer
 	if streaming {
@@ -722,7 +768,7 @@ func addSetOpPaths(setOpRel *RelOptInfo, lseed, rseed *Path, setOpNode *SetOp, c
 	addPath(setOpRel, &Path{
 		Kind: PathSetOp, SetOp: setOpNode,
 		Rel: setOpRel, Rows: setOpRel.Rows,
-		DisabledNodes: lseed.DisabledNodes + rseed.DisabledNodes,
+		DisabledNodes: lseed.DisabledNodes + rseed.DisabledNodes + setOpHashDisabled(setOpRel, setOpNode, cp, enableHashAgg),
 		Cost: costSetOp(cp, streaming,
 			lseed.Cost.Startup, lseed.Cost.Total, lseed.Rows,
 			rseed.Cost.Startup, rseed.Cost.Total, rseed.Rows,
@@ -750,9 +796,8 @@ func addSetOpPaths(setOpRel *RelOptInfo, lseed, rseed *Path, setOpNode *SetOp, c
 // TPC-DS Q38/Q87's first arm elects HashAggregate once the arm's date range
 // is estimated PG's way (M0146-0005s), and PG still plans SetOp over Unique.
 //
-// Not ported (ledgered): PG also offers the sorted arm over an explicitly
-// Sorted cheapest input when the arm has no presorted path; that candidate
-// only wins under a LIMIT's fractional election.
+// An arm without a sorted path gets a Sort, as in PG. That candidate wins when the
+// hashed one is disabled or under a LIMIT's fractional election.
 func addSortedSetOpPath(setOpRel *RelOptInfo, lseed, rseed *Path, setOpNode *SetOp, cp costParams) {
 	if setOpNode.Op != parser.SetOpIntersect && setOpNode.Op != parser.SetOpExcept {
 		return
@@ -788,15 +833,28 @@ func addSortedSetOpPath(setOpRel *RelOptInfo, lseed, rseed *Path, setOpNode *Set
 // sortedSetOpArm returns the arm a sorted SetOp reads and its seed path: the
 // arm itself when its plan is already sorted on every output column, or,
 // for a hashed DISTINCT arm, the Sort + Unique candidate distinctCandidates
-// prices over the same input (createDistinctPaths' seed, rebuilt). nil when
-// the arm has no sorted form.
+// prices over the same input (createDistinctPaths' seed, rebuilt), or the sorted
+// form of a hashed INTERSECT or EXCEPT. Any other arm gets a Sort; nil when a
+// column has no order.
 func sortedSetOpArm(setOpRel *RelOptInfo, arm Node, seed *Path, cp costParams) (Node, *Path) {
 	if setOpArmSortedAllCols(arm) {
 		return arm, seed
 	}
+	if below, ok := arm.(*SetOp); ok {
+		// get_cheapest_path_for_pathkeys: the sorted form of the INTERSECT or EXCEPT
+		// below comes first, also where a Sort over the hashed one costs less.
+		if rel := setOpBranchRelOf(below); rel != nil {
+			sorted := getCheapestPathForPathkeys(rel.Pathlist, pathkeysForSortKeys(distinctAllColKeys(arm)), totalCost)
+			if sorted != nil && sorted.Kind == PathSetOp {
+				if node, _ := createPlanNode(sorted); node != nil && setOpArmSortedAllCols(node) {
+					return node, seedPathForNode(setOpRel, node)
+				}
+			}
+		}
+	}
 	d, ok := arm.(*Distinct)
 	if !ok || d.Child == nil {
-		return nil, nil
+		return sortedArm(setOpRel, arm, seed, cp)
 	}
 	distinctRel := &RelOptInfo{}
 	sizeDistinctRelFromNode(distinctRel, d)
@@ -805,9 +863,23 @@ func sortedSetOpArm(setOpRel *RelOptInfo, arm Node, seed *Path, cp costParams) (
 	_, unique := distinctCandidates(distinctRel, child, d, d.Child, cp, PlannerSettings{EnableHashAgg: true})
 	node, _ := createPlanNode(unique)
 	if node == nil || !setOpArmSortedAllCols(node) {
-		return nil, nil
+		return sortedArm(setOpRel, arm, seed, cp)
 	}
 	return node, seedPathForNode(setOpRel, node)
+}
+
+// sortedArm puts a Sort over all columns above arm.
+func sortedArm(setOpRel *RelOptInfo, arm Node, seed *Path, cp costParams) (Node, *Path) {
+	keys := distinctAllColKeys(arm)
+	if len(keys) == 0 || slices.ContainsFunc(keys, func(k SortKey) bool { return !groupingExprSortable(k.Expr) }) {
+		return nil, nil
+	}
+	sp := sortPathForBounded(seed, pathkeysForSortKeys(keys), cp, -1)
+	srt := &Sort{pos: arm.Pos(), Child: arm, Keys: keys}
+	srt.setPlanCost(PlanCost{StartupCost: sp.Cost.Startup, TotalCost: sp.Cost.Total, PlanRows: sp.Rows, PlanWidth: TupleWidth(arm.Output())})
+	p := newPrebuiltPath(setOpRel, srt)
+	p.Rows, p.Cost, p.DisabledNodes = sp.Rows, sp.Cost, sp.DisabledNodes
+	return srt, p
 }
 
 // setOpArmSortedAllCols reports whether a set-operation arm's finished plan
@@ -1305,6 +1377,15 @@ func setOpBranchPick(setOpRel, branch *RelOptInfo, branchNode Node, chainOK, kep
 		if serial := StripGather(branchNode); serial != nil && statementIsParallelSafe(serial) {
 			if seed := seedPathForNode(setOpRel, serial); seed.ParallelSafe {
 				bnp = seed
+				if serial != branchNode && branch != nil {
+					// What is left has the costs of one worker.
+					if p := cheapestParallelSafePath(branch); p != nil {
+						bnp.Cost, bnp.Rows = p.Cost, p.Rows
+					} else if bp != nil {
+						// nppath == NULL
+						return bp, nil
+					}
+				}
 			}
 		}
 	}
@@ -1312,6 +1393,18 @@ func setOpBranchPick(setOpRel, branch *RelOptInfo, branchNode Node, chainOK, kep
 		return bp, nil
 	}
 	return nil, bnp
+}
+
+// cheapestParallelSafePath is get_cheapest_parallel_safe_total_inner over the
+// serial paths of rel.
+func cheapestParallelSafePath(rel *RelOptInfo) (best *Path) {
+	for _, p := range rel.Pathlist {
+		if p != nil && p.ParallelSafe && p.RequiredOuter == 0 &&
+			(best == nil || p.DisabledNodes < best.DisabledNodes || p.DisabledNodes == best.DisabledNodes && p.Cost.Total < best.Cost.Total) {
+			best = p
+		}
+	}
+	return best
 }
 
 // cheapestRunnableSetOpBranchPartial is the executor-capable form of the

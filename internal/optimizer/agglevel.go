@@ -48,6 +48,8 @@ type aggWalker struct {
 	// enterQuery is called for each subquery, bareStar for a `*` in a select list
 	// or a call.
 	enterQuery, bareStar func()
+	// field is called for each (x).f, and says whether that was all of it.
+	field func(*parser.FieldSelect) bool
 }
 
 func isAggCall(e parser.Expr, cat catalog.Catalog) bool {
@@ -95,6 +97,10 @@ func (w *aggWalker) walk(v reflect.Value) error {
 				w.column(x)
 			}
 			return nil
+		case *parser.FieldSelect:
+			if w.field != nil && w.field(x) {
+				return nil
+			}
 		case *parser.StarExpr:
 			if w.column != nil && x.Table != "" {
 				w.column(&parser.ColumnRef{Schema: x.Schema, Table: x.Table, Column: "*"})

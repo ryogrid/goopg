@@ -61,7 +61,7 @@ func semiQualScope(c Expr, nullable RelSet, sjis []*SpecialJoinInfo, spans []lea
 	}
 	var of *SpecialJoinInfo
 	for _, sj := range sjis {
-		if (sj.Jointype == parser.JoinSemi || sj.Jointype == parser.JoinAnti) && relsOverlap(rels, sj.SynLefthand) &&
+		if sj.dropsInner() && relsOverlap(rels, sj.SynLefthand) &&
 			relsOverlap(rels, sj.SynRighthand) && (of == nil || relsSubset(sj.SynRighthand, of.SynRighthand)) {
 			of = sj
 		}

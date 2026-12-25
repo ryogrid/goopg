@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -26,6 +27,29 @@ type assigner struct {
 	gaveUp    bool
 	// parts has the values so far of the columns that got values for parts of them.
 	parts map[int]Expr
+	// params has, by column, what became of the last parameter assigned to it: a
+	// bulk INSERT has as many as rows for each.
+	params []assignedParam
+}
+
+// assignedParam says how a parameter of type typ is assigned: with cast, or as it is
+// if that is nil.
+type assignedParam struct {
+	known bool
+	typ   catalog.Type
+	cast  *CastExpr
+}
+
+func (p *assignedParam) of(x *ParamRef) (Expr, bool) {
+	if !p.known || p.typ.Name != x.Type.Name || p.typ.IsArray != x.Type.IsArray || p.typ.RowTypeOID != x.Type.RowTypeOID || !slices.Equal(p.typ.Args, x.Type.Args) {
+		return nil, false
+	}
+	if p.cast == nil {
+		return x, true
+	}
+	c := *p.cast
+	c.Operand = x
+	return &c, true
 }
 
 func newAssigner(cat catalog.Catalog, tbl *catalog.Table) *assigner {
@@ -44,15 +68,48 @@ func (a *assigner) assignFrom(ord int, e Expr, from uint32, sure bool) (Expr, er
 	if col.GeneratedExpr != "" {
 		return e, nil // DEFAULT, and the executor computes it
 	}
+	param, isParam := e.(*ParamRef)
+	if isParam = isParam && from == 0 && sure && param.Type.Name != UnknownTypeName && param.Type.Name != ""; isParam {
+		if a.params == nil {
+			a.params = make([]assignedParam, len(a.tbl.Columns))
+		}
+		if out, ok := a.params[ord].of(param); ok {
+			return out, nil
+		}
+	}
 	a.gaveUp = false
 	out, err := a.assignTo(col, e, from, sure)
+	gaveUp := a.gaveUp
 	if a.gaveUp && !slices.Contains(a.uncertain, ord) {
 		a.uncertain = append(a.uncertain, ord)
 	}
 	if err == nil {
 		out, err = foldValue(out, a.cat)
 	}
+	if isParam && err == nil && !gaveUp {
+		if c, ok := out.(*CastExpr); ok && c.Operand == e {
+			a.params[ord] = assignedParam{true, param.Type, c}
+		} else if out == e {
+			a.params[ord] = assignedParam{true, param.Type, nil}
+		}
+	}
 	return out, err
+}
+
+// CheckDefault is what cookDefault does with the resolved default e of col: it has to
+// have an assignment cast to the type of the column.
+func CheckDefault(cat catalog.Catalog, e Expr, col *catalog.Column) error {
+	if col.Type.Name == "" {
+		return nil
+	}
+	_, err := newAssigner(cat, &catalog.Table{}).assignTo(col, e, 0, true)
+	var pe *PlanError
+	if errors.As(err, &pe) && pe.Code == "42804" {
+		out := *pe
+		out.Pos, out.Message = 0, strings.Replace(pe.Message, " but expression is", " but default expression is", 1)
+		return &out
+	}
+	return err
 }
 
 // assignTo is assignFrom for a column that need not be in the table.
@@ -153,6 +210,9 @@ func (a *assigner) changesLength(target uint32, col *catalog.Column, e Expr) boo
 // literal without a type, whose input function runs at once, or the cast of a
 // constant that does not depend on settings.
 func (a *assigner) foldable(from, target uint32, e Expr) bool {
+	if _, param := e.(*ParamRef); param {
+		return false
+	}
 	if strings.HasPrefix(a.c.FormatTypeBE(target), "reg") {
 		return false // needs the catalogs of the session
 	}

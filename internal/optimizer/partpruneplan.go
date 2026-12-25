@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"reflect"
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -195,6 +196,13 @@ type pruneState struct {
 	// excluded is the number of tables that the second pass does not see, though
 	// PostgreSQL has range table entries for them.
 	excluded int
+	// first is the statement in its first planning, which stopWhenPruned can end;
+	// then stopped is set.
+	first   parser.Stmt
+	stopped bool
+	// queries says that a view was replaced by its query or that the statement has
+	// set operations, which are cut out of it while the branches are planned.
+	queries bool
 }
 
 // prunedScan names a FROM item in both passes. Two of one name, in different
@@ -218,6 +226,8 @@ type partitionedRel struct {
 	// live has the leaves that were not pruned and the partitioned tables above
 	// them. It is nil before the pruning.
 	live partitionSet
+	// single says that the scan was made for the only partition left.
+	single bool
 	// excluded is how many the constraints have excluded.
 	excluded int
 }
@@ -234,12 +244,15 @@ func (p *pruneState) key(tbl *catalog.Table, rv *parser.RangeVar) prunedScan {
 }
 
 // expanded returns the leaves of tbl to scan for rv.
-func (st *planState) expanded(tbl *catalog.Table, rv *parser.RangeVar, leaves []*catalog.Table) ([]*catalog.Table, *partitionedRel) {
+func (st *planState) expanded(tbl *catalog.Table, rv *parser.RangeVar, leaves []*catalog.Table, early partitionSet) ([]*catalog.Table, *partitionedRel) {
 	if st == nil {
 		return leaves, nil
 	}
 	rel := &partitionedRel{root: tbl, scan: st.prune.key(tbl, rv), all: leaves}
-	if keep := st.prune.keep[rel.scan]; keep != nil {
+	for _, keep := range []partitionSet{st.prune.keep[rel.scan], early} {
+		if keep == nil {
+			continue
+		}
 		var left []*catalog.Table
 		for _, l := range leaves {
 			if keep[l.OID] {
@@ -252,7 +265,12 @@ func (st *planState) expanded(tbl *catalog.Table, rv *parser.RangeVar, leaves []
 	}
 	if len(leaves) > 1 {
 		st.prune.rels = append(st.prune.rels, rel)
-	} else if len(leaves) == 1 && len(tbl.PartitionKey) > 0 {
+	} else if len(leaves) == 1 && len(rel.all) > 1 {
+		// Another use of the table can have other partitions.
+		rel.left, rel.single = partitionSet{leaves[0].OID: true}, true
+		st.prune.rels = append(st.prune.rels, rel)
+	}
+	if len(leaves) == 1 && len(tbl.PartitionKey) > 0 {
 		if st.prune.only == nil {
 			st.prune.only = map[uint32]*catalog.Table{}
 		}
@@ -261,13 +279,46 @@ func (st *planState) expanded(tbl *catalog.Table, rv *parser.RangeVar, leaves []
 	return leaves, rel
 }
 
+// pruneBeforeScan prunes the partitions of rv, which ctx is for, by the WHERE
+// clause of a query that reads nothing else. This saves the second planning.
+func pruneBeforeScan(tbl *catalog.Table, rv *parser.RangeVar, scope *rtableScope, ctx *resolveContext, cat catalog.Catalog) partitionSet {
+	st := planStateOf(cat)
+	if scope == nil || st == nil || st.schemaOnlyPlan() || !ctx.settings.EnablePartitionPruning {
+		return nil
+	}
+	s, ok := scope.ctidStmt.(*parser.SelectStmt)
+	if !ok || s.Where == nil || len(s.FromExprs) > 1 || len(s.From) > 1 ||
+		len(s.FromExprs) == 1 && (len(s.FromExprs[0].Joins) > 0 || s.FromExprs[0].Base.Pos() != rv.Pos()) ||
+		len(s.FromExprs) == 0 && (len(s.From) == 0 || s.From[0].Pos() != rv.Pos()) {
+		return nil
+	}
+	at := *ctx
+	at.cat = cat
+	var clauses []Expr
+	for _, c := range splitParserAnd(s.Where) {
+		// Resolving a sublink would plan it, and a function can be inlined.
+		if parserExprHasNode(reflect.ValueOf(c), 0, func(x any) bool {
+			_, call := x.(*parser.FuncCall)
+			return call || parserNodeIsSelect(x)
+		}) {
+			continue
+		}
+		// An error is found again where all of WHERE is resolved.
+		if e, err := resolveExpr(c, &at); err == nil {
+			clauses = append(clauses, splitAnd(e)...)
+		}
+	}
+	return prunePartitions(cat, nil, tbl, clauses, pruneInPlanner)
+}
+
 // second returns what is left of each FROM item if a table is left with one
 // table. PostgreSQL prunes before it makes paths; here the scan is made
 // first, and a single partition, which is scanned without an Append, is another
 // kind of leaf. So the statement is planned again.
 func (p *pruneState) second() map[prunedScan]partitionSet {
-	keep := map[prunedScan]partitionSet{}
+	keep, open := map[prunedScan]partitionSet{}, map[prunedScan]bool{}
 	for _, rel := range p.rels {
+		open[rel.scan] = open[rel.scan] || !rel.single
 		scan, found := rel.scan, rel.left
 		old, seen := keep[scan]
 		switch {
@@ -285,8 +336,8 @@ func (p *pruneState) second() map[prunedScan]partitionSet {
 			keep[scan] = all
 		}
 	}
-	for _, k := range keep {
-		if len(k) == 1 {
+	for scan, k := range keep {
+		if len(k) == 1 && open[scan] {
 			return keep
 		}
 	}
@@ -301,17 +352,25 @@ func planPruned(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSetting
 	}
 	before := *st
 	defer func() { st.prune = before.prune }()
-	st.prune = pruneState{nested: true}
-	node, size, err := planOnce(stmt, cat, plannerSet)
+	st.prune = pruneState{nested: true, first: stmt}
+	node, size, err := planUntilPruned(stmt, cat, plannerSet)
+	if st.prune.stopped {
+		keep, excluded := st.prune.second(), st.prune.excludedMembers()
+		*st = before
+		st.prune = pruneState{nested: true, keep: keep, excluded: excluded}
+		node, size, err = planOnce(stmt, cat, plannerSet)
+		if err != nil {
+			*st = before
+			st.prune = pruneState{nested: true}
+			node, size, err = planOnce(stmt, cat, plannerSet)
+		}
+	}
 	keep := st.prune.second()
 	if err != nil || keep == nil {
 		return node, size, err
 	}
 	first := *st
-	excluded := 0
-	for _, rel := range st.prune.rels {
-		excluded += rel.excluded
-	}
+	excluded := st.prune.excluded + st.prune.excludedMembers()
 	*st = before
 	st.prune = pruneState{nested: true, keep: keep, excluded: excluded}
 	again, sizeAgain, err := planOnce(stmt, cat, plannerSet)
@@ -320,6 +379,44 @@ func planPruned(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSetting
 		return node, size, nil
 	}
 	return again, sizeAgain, nil
+}
+
+// planningStopped is the panic of stopWhenPruned.
+type planningStopped struct{}
+
+// stopWhenPruned ends the first planning before paths are made if a table is left
+// with one partition, since the statement is planned again then. It must have one
+// query level only: another one that is not planned yet can use the same FROM item
+// of a view with other partitions.
+func (st *planState) stopWhenPruned() {
+	if st == nil || st.prune.first == nil || st.prune.queries || st.inView {
+		return
+	}
+	for _, rel := range st.prune.rels {
+		if len(rel.left) == 1 && !rel.single && !parser.HasSubquery(st.prune.first) {
+			st.prune.stopped = true
+			panic(planningStopped{})
+		}
+	}
+}
+
+// planUntilPruned is planOnce, which stopWhenPruned can end.
+func planUntilPruned(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (node Node, size int, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(planningStopped); !ok {
+				panic(r)
+			}
+		}
+	}()
+	return planOnce(stmt, cat, plannerSet)
+}
+
+func (p *pruneState) excludedMembers() (n int) {
+	for _, rel := range p.rels {
+		n += rel.excluded
+	}
+	return n
 }
 
 // pruneAppendRel leaves out the partitions of an append relation that preds,

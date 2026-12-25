@@ -71,12 +71,10 @@ type plannedCTE struct {
 	aliasColumns []string
 	// materialized is the declaration's MATERIALIZED / NOT MATERIALIZED
 	// keyword ("" when absent), volatile whether the planned body calls a
-	// volatile function, and selectOwned whether the WITH belongs to a
-	// SELECT (PG's cmdType == CMD_SELECT). Together with refs they are
-	// SS_process_ctes' inline_cte gate — see inlinable. M0146-0007.
+	// volatile function. Together with refs they are SS_process_ctes'
+	// inline_cte gate — see inlinable. M0146-0007.
 	materialized string
 	volatile     bool
-	selectOwned  bool
 	// declScope is the CTE-name scope the body was declared in: the outer
 	// statements' entries and this WITH list's earlier siblings, but not
 	// this CTE or a later sibling. A body re-planned at a reference site
@@ -135,7 +133,7 @@ func (e *plannedCTE) outputStats() *cteOutputStats {
 
 // inlinable is SS_process_ctes' inline_cte gate (postgres/src/backend/
 // optimizer/plan/subselect.c) for the cases goopg can express: a plain
-// non-recursive SELECT body, owned by a SELECT, referenced exactly once,
+// non-recursive SELECT body (its cmdType), referenced exactly once,
 // not written MATERIALIZED, with no volatile function. PG then plans the
 // reference as an ordinary subquery. goopg keeps the CTEScan so the body's
 // single consumer can take pushed-down quals, but runs it without the
@@ -145,7 +143,7 @@ func (e *plannedCTE) outputStats() *cteOutputStats {
 //
 // NOT MATERIALIZED on a multiply-referenced CTE is inlinesEachReference.
 func (e *plannedCTE) inlinable() bool {
-	return e != nil && e.inlineEligible && e.selectOwned && e.refs == 1 &&
+	return e != nil && e.inlineEligible && e.refs == 1 &&
 		e.materialized != "materialized" && !e.volatile
 }
 
@@ -172,18 +170,17 @@ func (e *plannedCTE) inlinesEachReference() bool {
 // The gates are cteAsDerivedItem's single-reference ones; a correlated body
 // stays shared for inlinesEachReference's reason.
 func (e *plannedCTE) inlinesAsUnionAll() bool {
-	return e != nil && e.astRefs == 1 && e.inlineEligible && e.selectOwned &&
+	return e != nil && e.astRefs == 1 && e.inlineEligible &&
 		e.materialized != "materialized" && !e.volatile && !e.isDML &&
 		e.query != nil && len(e.aliasColumns) == 0 &&
 		subqueryChainIsSimpleUnionAll(e.query) && !planHasOuterRef(e.body)
 }
 
 // eachReferenceInlineGate computes plannedCTE.eachRef for a non-recursive
-// SELECT body as preplanWithClause registers it. owner is the SELECT that
-// owns the WITH (nil for INSERT/UPDATE/DELETE/MERGE, whose CTEs PG never
-// inlines: cmdType != CMD_SELECT).
-func eachReferenceInlineGate(owner *parser.SelectStmt, cte *parser.CommonTableExpr, body Node, volatile bool) bool {
-	if owner == nil || cte.Materialized != "not materialized" || volatile {
+// SELECT body as preplanWithClause registers it. owner is the
+// statement that the WITH belongs to.
+func eachReferenceInlineGate(owner parser.Stmt, cte *parser.CommonTableExpr, body Node, volatile bool) bool {
+	if cte.Materialized != "not materialized" || volatile {
 		return false
 	}
 	if planHasWorkTableScan(body) || planHasOuterRef(body) {
@@ -213,19 +210,6 @@ func planHasVolatileExpr(n Node, cat catalog.Catalog) bool {
 	var exprs []Expr
 	walkPlanExprsDeep(n, 0, func(e Expr, _ int) { exprs = append(exprs, e) })
 	return exprListHasVolatileBuiltin(exprs, cat)
-}
-
-// markSelectOwnedCTEs flags the entries `with` declared as owned by a
-// SELECT, after preplanWithClause registered them.
-func markSelectOwnedCTEs(with *parser.WithClause, cat catalog.Catalog) {
-	if with == nil || with.Recursive {
-		return
-	}
-	for _, cte := range with.CTEs {
-		if e := plannedCTEsOf(cat)[cte.Name]; e != nil && e.declPos == cte.Pos() {
-			e.selectOwned = true
-		}
-	}
 }
 
 // cteDeclSeq stamps plannedCTE.declSeq. Package-global but atomic: sessions
@@ -264,7 +248,7 @@ func nextCTEDeclSeq() int {
 // EX3-03 cut 1: ps is the enclosing statement's settings. CTE bodies
 // routinely contain the join tree (the Q9 pattern), so these are the
 // highest-value conversions — every body below prices under ps.
-func preplanWithClause(with *parser.WithClause, owner *parser.SelectStmt, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (restore func(), dmlPlans []dmlCTEPlan, err error) {
+func preplanWithClause(with *parser.WithClause, owner parser.Stmt, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (restore func(), dmlPlans []dmlCTEPlan, err error) {
 	if with == nil {
 		return func() {}, nil, nil
 	}
@@ -454,16 +438,10 @@ func preplanWithClause(with *parser.WithClause, owner *parser.SelectStmt, cat ca
 			entry.declScope[k] = v
 		}
 		entry.eachRef = entry.inlineEligible && eachReferenceInlineGate(owner, cte, body, entry.volatile)
-		// M0146-0065: the single-reference gate's inputs are stamped here
-		// too, not only after the whole list is preplanned
-		// (markSelectOwnedCTEs / stampCTEReferenceCounts), so a later
-		// sibling's body already inlines its reference to this CTE — PG's
+		// M0146-0065: counted before the later siblings are planned, so that
+		// their bodies already inline their reference to this CTE — PG's
 		// inline_cte runs on the whole WITH list before any body is planned.
-		// owner is non-nil exactly when the WITH belongs to a SELECT.
-		if owner != nil {
-			entry.selectOwned = true
-			entry.astRefs = countCTEReferences(owner, cte.Name)
-		}
+		entry.astRefs = countCTEReferences(owner, cte.Name)
 		cur[cte.Name] = entry
 	}
 	return restore, dmlPlans, nil
@@ -857,11 +835,19 @@ type dmlCTEPlan struct {
 func planDMLCTEBody(stmt parser.Stmt, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, error) {
 	switch s := stmt.(type) {
 	case *parser.InsertStmt:
+		s, err := withInsertDefaults(s, cat)
+		if err != nil {
+			return nil, err
+		}
 		return planInsert(s, cat, ps, scope)
 	case *parser.UpdateStmt:
 		// EX3-03 cut 1: preplanWithClause now carries the enclosing
 		// statement's settings, so the CTE-body UPDATE prices under
 		// them instead of the hard-wired defaults (B-12f's note).
+		s, err := withUpdateDefaults(s, cat)
+		if err != nil {
+			return nil, err
+		}
 		return planUpdate(s, cat, ps, scope)
 	case *parser.DeleteStmt:
 		return planDelete(s, cat, ps, scope)

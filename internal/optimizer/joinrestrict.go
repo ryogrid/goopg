@@ -288,6 +288,31 @@ func buildRestrictInfos(conjuncts []Expr, inferredCount int, spans []leafSpan) *
 	return buildRestrictInfosExcluding(conjuncts, inferredCount, spans, 0)
 }
 
+// withScanEqualities is joins, those of all that are no conditions of one relation,
+// with the equalities between two columns of one relation at their places: these
+// make members of an equivalence class too.
+func withScanEqualities(all, joins []Expr) []Expr {
+	isJoin := make(map[Expr]bool, len(joins))
+	for _, e := range joins {
+		isJoin[e] = true
+	}
+	out := make([]Expr, 0, len(joins))
+	for _, e := range all {
+		if isJoin[e] {
+			delete(isJoin, e)
+			out = append(out, e)
+		} else if _, _, ok := ecEqualityIdents(e); ok {
+			out = append(out, e)
+		}
+	}
+	for _, e := range joins {
+		if isJoin[e] {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 // buildRestrictInfosExcluding is buildRestrictInfos with `noEC` naming the
 // relations whose clauses are never equivalence-class sources: the RHS of an
 // ANTI join (M0146-0200). PG's distribute_qual_to_rels hands an outer join's
@@ -330,9 +355,38 @@ func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []le
 	// all unions are done (a root chosen mid-build can be superseded).
 	classKey := make([]*columnIdent, 0, len(conjuncts))
 
+	equate := func(li, rid columnIdent) {
+		l.ecPairs[orderedPair(li, rid)] = true
+		i, lin := orderOf[li]
+		j, rin := orderOf[rid]
+		switch {
+		case !lin && !rin:
+			orderOf[li], orderOf[rid] = len(order), len(order)
+			order = append(order, []columnIdent{li, rid})
+		case lin && !rin:
+			orderOf[rid] = i
+			order[i] = append(order[i], rid)
+		case !lin && rin:
+			orderOf[li] = j
+			order[j] = append(order[j], li)
+		case i != j:
+			for _, m := range order[j] {
+				orderOf[m] = i
+			}
+			order[i] = append(order[i], order[j]...)
+			order[j] = nil
+		}
+	}
 	add := func(e Expr, inferred bool) {
 		relids, ok := relidsOfExpr(e, spans)
-		if !ok || relLevel(relids) < 2 || sublinkReadsRow(e) {
+		if !ok || sublinkReadsRow(e) {
+			return
+		}
+		if relLevel(relids) < 2 {
+			// The scan checks it, so these members are equal in every join.
+			if li, rid, isECEq := ecEqualityIdents(e); isECEq && li != rid && isMember(relids) {
+				equate(li, rid)
+			}
 			return
 		}
 		ri := &restrictInfo{clause: e, relids: relids, inferred: inferred, ecID: noEquivClass}
@@ -368,26 +422,7 @@ func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []le
 		var key *columnIdent
 		if li, rid, isECEq := ecEqualityIdents(e); isECEq && ri.isEquijoin && isMember(relids) {
 			ec.union(li, rid)
-			l.ecPairs[orderedPair(li, rid)] = true
-			i, lin := orderOf[li]
-			j, rin := orderOf[rid]
-			switch {
-			case !lin && !rin:
-				orderOf[li], orderOf[rid] = len(order), len(order)
-				order = append(order, []columnIdent{li, rid})
-			case lin && !rin:
-				orderOf[rid] = i
-				order[i] = append(order[i], rid)
-			case !lin && rin:
-				orderOf[li] = j
-				order[j] = append(order[j], li)
-			case i != j:
-				for _, m := range order[j] {
-					orderOf[m] = i
-				}
-				order[i] = append(order[i], order[j]...)
-				order[j] = nil
-			}
+			equate(li, rid)
 			k := li
 			key = &k
 		}
@@ -522,7 +557,9 @@ func (l *restrictInfoList) hasNoJoinClauseAtAll(rel *RelOptInfo) bool {
 		return true
 	}
 	for _, ri := range l.all {
-		if relsOverlap(ri.connects(), rel.Relids) {
+		// One inside the relation is already applied (build_joinrel_joinlist,
+		// has_relevant_eclass_joinclause).
+		if rels := ri.connects(); relsOverlap(rels, rel.Relids) && !relsSubset(rels, rel.Relids) {
 			return false
 		}
 	}
@@ -644,10 +681,9 @@ func (l *restrictInfoList) buildJoinRelRestrictList(outer, inner RelSet, sjinfo 
 // clause (TPC-DS Q74's Join Filter carried three equalities where PG's
 // has one).
 //
-// Fail-closed: a class keeps all its clauses unless every member on
-// each side comes from a distinct input rel, every pair of same-side
-// members is equated by some clause in the list (so a lower join already
-// applied it; the seam's transitive closure supplies these), and a
+// Fail-closed: a class keeps all its clauses unless every pair of same-side
+// members is equated by some clause in the list (so a lower join or the scan
+// already applied it; the seam's transitive closure supplies these), and a
 // clause for the chosen pair exists. Classes with a single applicable
 // clause are left as written.
 func (l *restrictInfoList) reduceEquivClassJoinClauses(outer, inner RelSet, base []*restrictInfo) []*restrictInfo {
@@ -710,7 +746,6 @@ func (l *restrictInfoList) equivClassJoinClause(id int, outer, inner RelSet, bas
 		relOf[rid] = ri.rightRelids
 	}
 	var om, im []columnIdent
-	seenRel := RelSet(0)
 	for _, m := range members {
 		r, ok := relOf[m]
 		if !ok || relLevel(r) != 1 {
@@ -719,10 +754,6 @@ func (l *restrictInfoList) equivClassJoinClause(id int, outer, inner RelSet, bas
 		if !relsSubset(r, outer|inner) {
 			continue
 		}
-		if relsOverlap(r, seenRel) {
-			return nil
-		}
-		seenRel |= r
 		if relsSubset(r, outer) {
 			om = append(om, m)
 		} else {

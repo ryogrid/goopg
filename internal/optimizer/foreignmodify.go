@@ -92,7 +92,9 @@ type ForeignTarget struct {
 	// OldNewAt is as in Insert.
 	OldNewAt int
 	// returnedOrder has the FROM list's columns that RETURNING reads.
+	// -n is returnedRows[n-1], the columns of a row that it names.
 	returnedOrder []int
+	returnedRows  [][]int
 
 	// tree is set for the description of a target with members, which stands for
 	// them while the statement is planned.
@@ -272,6 +274,7 @@ type foreignChange struct {
 	returning []parser.ResTarget
 	options   []parser.ReturningOption
 	cursor    string // of WHERE CURRENT OF
+	views     int    // see foreignRTable
 
 	bound     bool
 	outExprs  []Expr // of RETURNING
@@ -290,6 +293,17 @@ func changeOf(cat catalog.Catalog, s *parser.SelectStmt) *foreignChange {
 // whose description can be that of readThrough.
 func (c *foreignChange) isTarget(rv *parser.RangeVar, tbl *catalog.Table) bool {
 	return c.target.tree == nil && rv.Only && c.names(rv, tbl)
+}
+
+// computedByScan is s, the subplan of c, with the targets that the scan computes:
+// those of SET. RETURNING reads the changed row, where the ctid is another.
+func (c *foreignChange) computedByScan(s *parser.SelectStmt) *parser.SelectStmt {
+	if c == nil {
+		return s
+	}
+	set := *s
+	set.Targets = s.Targets[:len(c.set)]
+	return &set
 }
 
 // changesTree says that rv, which is tbl, is a table with foreign members that is
@@ -326,7 +340,7 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 	}
 	t.setViewChain(in.chain)
 	ch := &foreignChange{target: t, proxy: in.proxy, star: in.star, viewCols: in.cols, alias: in.target.Alias, explicit: in.target.Alias != "",
-		viewQual: in.qual, checkQual: in.check, set: in.set, returning: in.returning, options: in.options, cursor: in.cursor}
+		viewQual: in.qual, checkQual: in.check, set: in.set, returning: in.returning, options: in.options, cursor: in.cursor, views: len(in.chain)}
 	if ch.alias == "" {
 		ch.alias = t.Table.Name
 		if t.View != nil {
@@ -446,7 +460,7 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		need := statementNeed(&s, ctx)
 		scan.setNeed(need)
 		need.refs.add(cmp.Or(scan.needKey, scan.nameInQuery()), "ctid")
-		need.rowCopies = t.OldRowCopied
+		need.rowCopies, need.change = t.OldRowCopied, ch
 		scan.setNeed(need)
 		if ch.proxy != nil {
 			need.renameColumns(ch, scan, t.Table.Columns)
@@ -463,6 +477,7 @@ func (ch *foreignChange) needOfOthers(ctx *resolveContext) *foreignNeed {
 	n := len(statementNeed(&s, ctx).refs.seq)
 	s.Targets = slices.Concat(s.Targets, ch.stmt.Targets[len(ch.stmt.Targets)-len(ch.returning):])
 	need := statementNeed(&s, ctx)
+	need.change = ch
 	if len(ch.returning) > 0 {
 		need.returned = n + 1
 	}
@@ -731,6 +746,20 @@ func (t *ForeignTarget) directScan(child *Node) *ForeignDirect {
 	p, ok := (*child).(*Project)
 	if !ok {
 		return nil
+	}
+	for { // a subquery that was pulled up leaves one for its columns
+		below, ok := p.Child.(*Project)
+		if !ok {
+			break
+		}
+		over := *p
+		over.Child, over.Targets = below.Child, slices.Clone(p.Targets)
+		for i, e := range p.Targets {
+			if over.Targets[i], ok = replaceColumns(e, below.Targets); !ok {
+				return nil
+			}
+		}
+		p = &over
 	}
 	n := p.Child
 	if f, ok := n.(*Filter); ok {

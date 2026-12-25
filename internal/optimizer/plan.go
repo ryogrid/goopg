@@ -274,6 +274,7 @@ type IntervalLit struct {
 	// the range truncation (see evalIntervalLit). unimplemented_feat #5(d-iv).
 	HasPrec bool
 	Prec    int
+	Typmod  int64 // of the qualifier
 
 	// PreComputed marks a multi-field / HH:MM:SS embedded body
 	// (`interval '1 day 05:00:00'`, `interval '1 year 2 mons 3 days'`) that
@@ -347,12 +348,11 @@ type InExpr struct {
 	List     []Expr
 	// Quantified marks the `op ANY|ALL (...)` spelling and SplicedArray its
 	// direct `ANY (ARRAY[...])` form, whose elements are in List
-	// (parser.InExpr, as SplicedCasts). Both fix how List is typed: an IN list takes the common
+	// (parser.InExpr). Both fix how List is typed: an IN list takes the common
 	// type of the operand and its items (transformAExprIn), ARRAY[...] that of
 	// its elements alone, and any other quantified operand is one array.
 	Quantified      bool
 	SplicedArray    bool
-	SplicedCasts    []string
 	IsNonCorrelated bool
 	// UnknownEqFalse is subplan->unknownEqFalse (subselect.c
 	// build_subplan): the ANY was produced from a two-valued EXISTS, so a
@@ -594,6 +594,10 @@ type CaseExpr struct {
 	Operand Expr // nil for searched form
 	Whens   []CaseWhen
 	Else    Expr // nil if absent
+	// PlaceHolder marks the value of an output E of a pulled-up subquery above an
+	// outer join that can replace it by NULL, a PlaceHolderVar. The one WHEN tells
+	// whether the row of the subquery is there; THEN is E.
+	PlaceHolder bool
 }
 
 func (e *CaseExpr) Pos() int { return e.pos }
@@ -879,14 +883,20 @@ func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastE
 // The types of cat give the fields of a row constructor theirs.
 func NewCastExprFromParser(cat catalog.Catalog, x *parser.CastExpr, operand Expr) (Expr, error) {
 	typeName := x.Type.Name
-	return castRecord(cat, &CastExpr{
+	c := &CastExpr{
 		pos:        x.Pos(),
 		Operand:    operand,
 		TargetType: typeName,
 		SourceType: exprType(operand).Name,
 		Typmod:     encodeTypmod(typeName, x.Typmods),
-		Explicit:   true,
-	})
+		Explicit:   !x.Assignment,
+	}
+	if cat != nil && c.Explicit && !HasUserCasts(cat) {
+		if err := builtinCastError(cat, c); err != nil {
+			return nil, err
+		}
+	}
+	return castRecord(cat, c)
 }
 
 // RowExpr is a resolved row constructor `(a, b, c)`. At evaluation time it
@@ -916,6 +926,9 @@ type RowExpr struct {
 	// column, and NULL is unknown (make_row_comparison_op). Any other row is
 	// one value, compared with record_eq, where NULLs are equal.
 	Constructor bool
+	// ImplicitCast marks a constructor that is cast to its type only as a field of
+	// another row; EXPLAIN does not show that cast.
+	ImplicitCast bool
 	// Aliases are the names of the elements of a whole-row reference to a table
 	// whose columns the query named.
 	Aliases []string
@@ -924,6 +937,9 @@ type RowExpr struct {
 	FieldNames []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
+	// Pulled marks the row of a subquery or view that was pulled up, or of a join
+	// with an alias: it is not that of the relation that its columns come from.
+	Pulled bool
 }
 
 // RowConstructor returns e if it is a row constructor `(a, b)`.
@@ -972,6 +988,9 @@ type FuncCall struct {
 	Op *OperatorCall
 	// Math is the overload of a mathematical function (resolveMathCall).
 	Math *MathFunction
+	// ResultType is the declared type of a built-in function for which exprType has no
+	// rule. ReturnType marks a user's function.
+	ResultType string
 	// SQLName is the function's SQL name when Name is the resolved variant
 	// of an overloaded builtin (bit_length(bit) → bitlength): the column
 	// label and EXPLAIN print it, as PG prints proname. M0149-0001h1a1.
@@ -989,6 +1008,8 @@ type FuncCall struct {
 	Cost float64
 	// Recursive says that the call is in the inlined body of the same function.
 	Recursive bool
+	// Identity marks nextval for an identity column, a NextValueExpr.
+	Identity bool
 	// Cast is set for the call of a cast's function (funcformat).
 	Cast *CastForm
 }
@@ -1101,6 +1122,8 @@ type SeqScan struct {
 	// Same cached-plan exposure as EstRelRows: a plan carries the index set
 	// that was live when it was planned. M0127-P5.6-f.
 	UniqueKeys [][]string
+	// exprKeys are the expressions that are keys of its indexes (exprkeystats.go).
+	exprKeys []exprKey
 	// LockParentOID, when non-zero, is the OID of a partitioned parent that was
 	// expanded into this leaf scan. Scanning a partitioned table THROUGH the
 	// parent takes AccessShare on the parent relation too (PostgreSQL locks the
@@ -1350,6 +1373,8 @@ type IndexScan struct {
 	// a SeqScan: the relation's uniqueness evidence is a property of the
 	// relation, not of how this plan chose to read it.
 	UniqueKeys [][]string
+	// exprKeys are the expressions that are keys of its indexes (exprkeystats.go).
+	exprKeys []exprKey
 	// RTID is the statement-unique range-table identity (A-01(ii) cut 1).
 	// Field exists for the §4 minimal set; stamping of IndexScan nodes is
 	// a later cut, so this stays 0 (today's rendering) throughout cut 1.
@@ -1386,6 +1411,7 @@ type NestedLoopIndexJoin struct {
 	PlanCost
 	// searchedTree: the parameterised arm of createNestLoopPlan (searchedtree.go).
 	searchedTree
+	joinOrder joinOrder // noteJoinOrder
 	pos       int
 	Type      JoinType
 	Outer     Node
@@ -1416,6 +1442,7 @@ type NestedLoopIndexJoin struct {
 	InnerMemo *Memoize
 	// InnerUnique is that of a Join.
 	InnerUnique bool
+	NoMatch     bool  // that of a Join
 	marks       []int // as those of a Join
 }
 
@@ -1748,6 +1775,11 @@ type Join struct {
 	// satisfies Predicate for an outer row, so the executor reads no further
 	// after the first.
 	InnerUnique bool
+	// NoMatch makes an anti join of a LEFT or RIGHT join: it returns only the rows
+	// without a match, with NULLs for the other side. That is an outer join under
+	// IS NULL (reduceOuterJoins), whose nullable side can be read above, where
+	// JoinTypeAnti returns the outer side alone.
+	NoMatch bool
 
 	// ParallelAware is PG's `Plan.parallel_aware` for this node: the join
 	// participates in parallelism itself rather than merely sitting under a
@@ -1786,6 +1818,9 @@ type Join struct {
 	// descending; nil is all ascending. M0148-0001c3a3 slice 4 — PG's
 	// mergestrategies (BTGreaterStrategyNumber for a DESC merge).
 	MergeKeyDesc []bool
+	// InputsSorted says that a merge join gets both inputs in the order of its keys, so
+	// it need not read them to the end before the first row.
+	InputsSorted bool
 	BuildLeft bool // hash join: build on left input instead of right
 	// ParallelHash marks PG's `parallel_hash = true` hash join
 	// (try_partial_hashjoin_path, joinpath.c:1290-1297): the build side is a
@@ -1815,34 +1850,8 @@ type Join struct {
 	// nextLazy/openLazyHashJoin special-case this flag instead of
 	// reusing the NOT-EXISTS-shaped default.
 	NullAware bool
-	// FromOuterReduction marks a JoinTypeAnti produced by the LEFT->ANTI
-	// outer-join reduction (reduce_outer_joins.go's S9.3 rule, transplanted
-	// to the plan by reduceOuterJoins) rather than by the unnest rewrite.
-	// R40/K69.
-	//
-	// It exists because the NLI cost gate's SEMI/ANTI arm
-	// (nl_index_join.go's nliCostGateAccepts) was calibrated on ONE
-	// population — unnest-sourced joins, whose outer is "the small side by
-	// construction of the unnest rewrite", as that file's own comment
-	// records. The reduction is a SECOND population that breaks the premise:
-	// TPC-DS Q78 hands the gate a 1,439,608-row store_sales outer, and the
-	// gate accepts by a hair (1,439,608 < 1,583,094) only because it charges
-	// a B-tree descent as 1 unit — the same as a hash probe. Measured, that
-	// NLI ran Q78 at 54s against 14s for the hash plan PG's own shape implies
-	// (PG picks Merge Anti Join here).
-	//
-	// Capping the gate by outer size instead was tried and REJECTED by
-	// measurement: it also catches unnest-sourced semi joins, where the
-	// premise fails in the other direction — TPC-H Q4's EXISTS has a 385k
-	// outer but a 6M-row lineitem inner, so NLI is genuinely right there and
-	// the cap made it 1.5s -> 13.1s (8.6x). The two populations need
-	// different answers, so the marker distinguishes them rather than a
-	// threshold pretending they are one.
-	//
-	// Retire this flag when the gate learns a real index-descent probe cost;
-	// that is join-METHOD parity work with its own blast radius, not this
-	// round's.
-	FromOuterReduction bool
+	// joinOrder is the order of the inputs in the FROM list (noteJoinOrder).
+	joinOrder joinOrder
 	// AvgVarBytes is the average total variable-width payload of a build-side
 	// row, fed from the build relation's RelOptInfo.AvgVarBytes. Zero means
 	// "unknown" (no ANALYZE stats, or a fixed-width relation) and the geometry
@@ -1958,6 +1967,9 @@ type AggregateCall struct {
 	ExplicitArray bool
 	Star          bool
 	Distinct      bool
+	// constantArgs says which arguments of a DISTINCT aggregate have one value for
+	// all rows, by aggregateArgExprs.
+	constantArgs []bool
 	Type      catalog.Type
 	// InputType is the type of the primary argument expression, used for
 	// precision-sensitive aggregates (e.g. float4 sum/variance use float32 semantics).
@@ -2001,6 +2013,15 @@ type AggregateCall struct {
 
 func (a AggregateCall) Pos() int { return a.pos }
 
+// GroupItem is one item of GROUP BY: key Key of the Aggregate, or if that is -1
+// its input column Input. Target is the entry of the select list that it stands
+// for, or -1. Expr is the item over the input of the Aggregate as it was when the
+// query was planned; later changes of the plan do not renumber it.
+type GroupItem struct {
+	Key, Input, Target int
+	Expr               Expr
+}
+
 // Aggregate groups rows by GroupExprs and computes Aggs.
 // Output columns are [group exprs..., aggregate calls..., passthrough cols...].
 // Passthrough holds expressions for columns that are functionally determined
@@ -2019,6 +2040,9 @@ type Aggregate struct {
 	Aggs        []AggregateCall
 	Passthrough []Expr
 	schema      Schema
+	// read are the columns that are read above the grouping (columnsAboveGrouping);
+	// nil: all.
+	read []int
 
 	// Mode splits an aggregate across a parallel boundary (P9). The zero
 	// value is AggModeSimple, so every existing construction site keeps
@@ -2138,6 +2162,10 @@ type Aggregate struct {
 	// carry it (PG forces the rollup order there).
 	GroupClause []GroupClauseKey
 
+	// Written is GROUP BY as written (parse->groupClause), which has the keys
+	// that are left out of GroupExprs and those that are there twice. It is nil
+	// for grouping sets.
+	Written []GroupItem
 	// PrunedGroupInputs are the input-column indices of the GROUP BY items
 	// that remove_useless_groupby_columns and the redundant-pathkey filter
 	// (groupkeyconst.go) dropped from GroupExprs, ascending. The aggregate
@@ -2155,6 +2183,9 @@ type Aggregate struct {
 	// aggregate (AGG_PLAIN) returns one. EXPLAIN labels it GroupAggregate
 	// (Group without aggregates) with no Group Key line.
 	GroupedNoKeys bool
+	// DroppedAggs says that the query has aggregates, though none that is read
+	// (dropUnusedAggregates): PostgreSQL's parse->hasAggs.
+	DroppedAggs bool
 
 	// InputTarget / InputTargetKnown is the aggregate's input-column keep list —
 	// B-01c second cut (COMPUTE-ONLY group_input_target): the ascending
@@ -2301,6 +2332,7 @@ func (w WindowFunc) Pos() int { return w.pos }
 // Stage A uses one shared PARTITION BY / ORDER BY spec for all
 // funcs in the node.
 type WindowAgg struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -2317,6 +2349,10 @@ type WindowAgg struct {
 	RunCondition Expr
 	PartitionBy []Expr
 	OrderBy     []SortKey
+	// partition is PARTITION BY as written, with the constant items that
+	// PartitionBy is without. For EXPLAIN only: later changes of the plan do not
+	// renumber it.
+	partition   []Expr
 	Funcs       []WindowFunc
 	// Presorted says the plan has ALREADY ordered this node's input by
 	// PartitionBy ++ OrderBy, so `windowOp` must not sort again.
@@ -2514,10 +2550,12 @@ type Project struct {
 	place *evalPlace
 	// late says that this is the select list and computes something.
 	late bool
+	// ownTarget is what the projection itself computes, for the costs.
+	ownTarget targetCost
 	// orderBy are the keys of the level's ORDER BY as they were over Child when
-	// the select list was made. For EXPLAIN only: later changes of the plan do
-	// not renumber them.
-	orderBy []Expr
+	// the select list was made, also those that no Sort has since they are
+	// Constant. For EXPLAIN only: later changes of the plan do not renumber them.
+	orderBy []SortKey
 	// virtual is set on the projection of a child table until dropUnusedVirtual
 	// has seen it.
 	virtual *virtualMember
@@ -2546,6 +2584,7 @@ func (n *Project) Output() Schema { return n.schema }
 //
 // See docs/design/0016-0004-cte-observability-and-compat-tests.md.
 type CTEScan struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -2608,6 +2647,10 @@ type SubqueryScan struct {
 	// (stripTrivialSubqueryScans) reads it to compute which output
 	// positions the consumer actually references. M0146-0005w.
 	src int16
+	// trivial is set if the query reads the columns of Child as they are, which
+	// costs nothing; ownTarget is what it computes on the way.
+	trivial   bool
+	ownTarget targetCost
 	// resjunk records that PG's subquery target list carries a resjunk
 	// entry (a GROUP BY / ORDER BY / DISTINCT ON / window key the select
 	// list does not name): its subplan tlist is longer than any
@@ -2770,6 +2813,10 @@ type SortKey struct {
 	// Input is the input column that has the key's value already. Expr still
 	// says what the key is, for the comparison and for EXPLAIN.
 	Input *ColumnRef
+	// Constant is set for a key that has one value for all rows
+	// (pathkey_is_redundant), in the ORDER BY of an aggregate: its input need not
+	// be sorted by it.
+	Constant bool
 }
 
 // Source is the expression whose value is the key.
@@ -2860,6 +2907,7 @@ func (n *Limit) Output() Schema { return n.Child.Output() }
 // made re-planning a catalog query cost O(catalog size) after every DDL
 // (M-NIGHTLY regress/suite-wedge, `inherit`'s \d after DDL).
 type Values struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -2871,7 +2919,34 @@ type Values struct {
 	// defaultsFrom is the first column that the VALUES of an INSERT do not
 	// have: from there on the rows have defaults. 0 if this is not such a list.
 	defaultsFrom int
+	// Alias and RTID are of the range table entry of a VirtualSource.
+	Alias string
+	RTID  int32
 }
+
+// plain reports rows without anything below a cast, as those of a bulk INSERT.
+func (n *Values) plain() bool {
+	for _, row := range n.Rows {
+		for _, e := range row {
+			if c, ok := e.(*CastExpr); ok && c.Elem == nil {
+				e = c.Operand
+			}
+			if slots, ok := exprChildSlots(e); !ok || len(slots) > 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// IsCatalogScan reports a scan of a catalog that is a table in PostgreSQL, not a
+// system view: the OIDs of the views come from initdb.
+func (n *Values) IsCatalogScan() bool {
+	return n.VirtualSource != nil && n.RTID != 0 && n.VirtualSource.Schema == "pg_catalog" &&
+		n.VirtualSource.OID > 0 && n.VirtualSource.OID < firstGenbkiObjectID
+}
+
+const firstGenbkiObjectID = 10000
 
 // RowCount is the number of rows the node produces as planned: the literal
 // rows, or a virtual catalog's row count at plan time.
@@ -2889,6 +2964,7 @@ func (n *Values) Output() Schema { return n.schema }
 // generate_series(start, stop[, step]) in the FROM clause.
 // M0096-0006.
 type GenerateSeries struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -2914,6 +2990,7 @@ type GenerateSeries struct {
 // column definition list. Such a function need not return a set; json_to_record
 // and the like have a routine without a body.
 type UserSrfScan struct {
+	PlanCost
 	RecordColumns []catalog.Column
 	RTID          int32 // as in GenerateSeries
 
@@ -2958,6 +3035,7 @@ func (n *GenerateSubscripts) Output() Schema { return n.schema }
 // For multi-arg unnest: `FROM unnest(arr1, arr2, ...)`, ArrExprs holds each
 // array and the schema has one column per array (NULL-padded ZIP semantics).
 type FromUnnest struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -3206,7 +3284,7 @@ func (n *PgSequenceParameters) Output() Schema { return n.schema }
 // `FROM pg_catalog.ts_token_type('%u'::oid) AS t` (a literal argument, not
 // lateral) to resolve a pg_ts_config_map row's maptokentype back to its
 // alias. goopg models only the one built-in "default" parser
-// (catalog.BuiltinTSParserOID), so the operator returns
+// (catalog.DefaultTSParserOID), so the operator returns
 // catalog.DefaultParserTokenTypes when Args[0] evaluates to that parser's
 // OID, and 0 rows for any other input (including a user-defined parser,
 // which cannot exist — CREATE TEXT SEARCH PARSER is unimplemented). DU-002
@@ -3257,6 +3335,7 @@ func (n *PgGetCatalogForeignKeys) Output() Schema { return n.schema }
 // the FROM clause (e.g. `FROM parse_ident(...) AS a`). The function result
 // is returned as a single column named ColName with type ColType. M0097-0003.
 type ScalarFuncScan struct {
+	PlanCost
 	pos    int
 	Func   Expr
 	schema Schema
@@ -3494,6 +3573,7 @@ type LockedRel struct {
 // Output schema is the child's schema with resjunk ctid columns
 // stripped — callers see only the user-visible columns.
 type LockRows struct {
+	PlanCost
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
@@ -4016,6 +4096,7 @@ type SetOp struct {
 	// pulledUp says of each side that it is a member of the appendrel without a
 	// query level of its own.
 	pulledUp [2]bool
+	grouping *Aggregate // see noteGrouping
 	// ordered says that the rows of the members one after the other are in an
 	// order that the plan relies on, so that no member can run ahead.
 	ordered bool
@@ -4258,6 +4339,10 @@ type Distinct struct {
 	// candidate's `Group Key:` in it. nil means every column ascending, in
 	// output order.
 	SortKeys []SortKey
+	// Redundant says which output columns need not be compared, because they are
+	// constant or equal to an earlier one of the clause (pathkey_is_redundant).
+	// nil if there are none.
+	Redundant []bool
 	// PartialUnique marks this spec's UNIQUE candidate as the per-worker
 	// dedup of the parallel `Unique -> Gather Merge -> Unique -> Sort`
 	// shape (M0146-0027 slice 2): PostgreSQL's `create_upper_unique_path`
@@ -4266,6 +4351,43 @@ type Distinct struct {
 	// the merge. The emitted *DistinctOn carries the flag; see its comment
 	// for the walk contract.
 	PartialUnique bool
+}
+
+// Keys is the distinct clause without redundant items: processed_distinctClause.
+func (n *Distinct) Keys() []SortKey {
+	keys := n.SortKeys
+	if len(keys) != len(n.schema) {
+		keys = distinctAllColKeys(n)
+	}
+	return slices.DeleteFunc(slices.Clone(keys), func(k SortKey) bool { return n.isRedundant(k.Expr) })
+}
+
+func (n *Distinct) isRedundant(key Expr) bool {
+	c, ok := key.(*ColumnRef)
+	return ok && c.Index < len(n.Redundant) && n.Redundant[c.Index]
+}
+
+// markRepeated makes the columns redundant that classes has with an earlier one of
+// the clause. targets are the output columns, over the relations of classes.
+func (n *Distinct) markRepeated(targets []Expr, classes *columnClasses) {
+	if classes == nil || len(targets) != len(n.schema) {
+		return
+	}
+	redundant := make([]bool, len(targets))
+	copy(redundant, n.Redundant)
+	seen := map[int]bool{}
+	for _, k := range n.Keys() {
+		at, ok := k.Expr.(*ColumnRef)
+		if !ok || at.Index >= len(targets) {
+			return
+		}
+		if c, ok := targets[at.Index].(*ColumnRef); ok {
+			class := classes.find(c.Index)
+			redundant[at.Index] = seen[class]
+			seen[class] = true
+		}
+	}
+	n.Redundant = redundant
 }
 
 func (n *Distinct) Pos() int       { return n.pos }
@@ -4431,6 +4553,8 @@ type BitmapHeapScan struct {
 	BitmapQual []Expr
 	// Outer is the bitmap-producing subtree (BitmapIndexScan / BitmapAnd / BitmapOr).
 	Outer Node
+	// exprKeys: as in SeqScan.
+	exprKeys []exprKey
 	// Cond is a residual filter evaluated per heap tuple — PostgreSQL's
 	// `Filter:` line on a Bitmap Heap Scan, which sits alongside
 	// `Recheck Cond:` rather than in a separate node. ColumnRefs are in the
@@ -4513,6 +4637,7 @@ func (n *BitmapOr) Output() Schema { return n.schema }
 // name, which also labels EXPLAIN's "Function Scan on <func>". Used for
 // genfile.c's pg_ls_dir and pg_stat_file (M0149-0016c).
 type BuiltinSRFScan struct {
+	PlanCost
 	pos    int
 	Func   string
 	Args   []Expr

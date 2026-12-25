@@ -281,6 +281,8 @@ type PlannerSettings struct {
 	// through the lateral-context arm, and is the same appendrel in PG.
 	// The fold reads it; planSelectImpl clears it in every member scope.
 	appendrelLabel bool
+	// subquery is set for a subquery in FROM, and only for its own level.
+	subquery *subqueryUse
 
 	// existsSublinkBody marks the settings handed to the body of an EXISTS
 	// (planExistsExpr). PG makes a reference to an outer query a Param without

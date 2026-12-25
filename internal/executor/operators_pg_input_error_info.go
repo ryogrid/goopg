@@ -225,6 +225,18 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 			message = perr.Message
 			sqlCode = perr.Code
 		}
+	case "tsvector":
+		if _, err := tsvectorIn(v, 0); err != nil {
+			if ee, ok := err.(*ExecError); ok {
+				message, sqlCode = ee.Message, ee.Code
+			}
+		}
+	case "tsquery":
+		if _, err := tsqueryIn(nil, v, 0); err != nil {
+			if ee, ok := err.(*ExecError); ok {
+				message, sqlCode = ee.Message, ee.Code
+			}
+		}
 	case "polygon":
 		// polygon: agrees with the column-coercion path, same
 		// parsePolygonLiteral. M0134-0151.
@@ -298,7 +310,7 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 						}
 					}
 					if !valid {
-						message = fmt.Sprintf("invalid input value for enum %s: %q", et.Name, v)
+						message = fmt.Sprintf("invalid input value for enum %s: \"%s\"", et.Name, v)
 						sqlCode = "22P02"
 					}
 				}

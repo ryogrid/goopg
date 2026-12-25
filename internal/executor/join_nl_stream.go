@@ -152,8 +152,6 @@ func (o *joinOp) openNestedLoop(ctx *Context, captureCTID bool) error {
 		// own findScanLeaf walker at Open time.
 		if sl, err := findScanLeaf(o.left); err == nil {
 			scanLeaf = sl
-			// The capture reads sl.currentTID after each outer row.
-			disableFilterReadAhead(o.left)
 		}
 	}
 	if err := o.left.Open(ctx); err != nil {
@@ -493,6 +491,14 @@ func (m *nlJoinStream) stepInner() (Row, bool, error) {
 		return nil, false, nil
 	}
 	m.outerMatched = true
+	if m.o.plan.NoMatch {
+		if m.fillInner {
+			m.markInner(j)
+		} else {
+			m.phase = nlPhaseOuter
+		}
+		return nil, false, nil
+	}
 	if !m.semiAnti {
 		// C38: the pair is used beyond the predicate.
 		if err := m.finishOuterRow(); err != nil {

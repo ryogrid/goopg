@@ -20,7 +20,7 @@ func TestVisibilityMapSaveLoadRoundTrip(t *testing.T) {
 	src.SetAllVisible(relA, 5)
 	src.SetAllVisible(relB, 0)
 
-	if err := src.VMSaveForks(dir, nil); err != nil {
+	if err := src.VMSaveForks(dir); err != nil {
 		t.Fatalf("VMSaveForks: %v", err)
 	}
 
@@ -83,19 +83,20 @@ func TestVisibilityMapSaveDeterministicOrdering(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
 
-	src := NewVisibilityMap()
-	for _, rel := range []RelFileNode{
-		{DBOid: 16384, RelOid: 16405, Fork: MainFork},
-		{DBOid: 16384, RelOid: 16402, Fork: MainFork},
-		{DBOid: 5, RelOid: 99, Fork: MainFork},
-	} {
-		src.SetAllVisible(rel, 1)
-	}
-	if err := src.VMSaveForks(dirA, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := src.VMSaveForks(dirB, nil); err != nil {
-		t.Fatal(err)
+	// A save writes only what changed since the last one, so each directory gets
+	// a map of its own.
+	for _, dir := range []string{dirA, dirB} {
+		src := NewVisibilityMap()
+		for _, rel := range []RelFileNode{
+			{DBOid: 16384, RelOid: 16405, Fork: MainFork},
+			{DBOid: 16384, RelOid: 16402, Fork: MainFork},
+			{DBOid: 5, RelOid: 99, Fork: MainFork},
+		} {
+			src.SetAllVisible(rel, 1)
+		}
+		if err := src.VMSaveForks(dir); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Compare the fork files — same state should produce identical files.
@@ -130,7 +131,7 @@ func TestVisibilityMapLoadTornPage(t *testing.T) {
 		dir := t.TempDir()
 		src := NewVisibilityMap()
 		src.SetAllVisible(rel, 1)
-		if err := src.VMSaveForks(dir, nil); err != nil {
+		if err := src.VMSaveForks(dir); err != nil {
 			t.Fatal(err)
 		}
 		path := filepath.Join(dir, "base", "5", "99_vm")

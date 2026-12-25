@@ -69,7 +69,11 @@ func TestMergeKeyGroups_DedupesByEquivalenceClass(t *testing.T) {
 	bc := equiClauseOn(b, c, 11, 12)
 	ac.ecID, bc.ecID = 7, 7
 
-	groups := mergeKeyGroups([]*restrictInfo{ac, bc}, a|b)
+	if groups := mergeKeyGroups([]*restrictInfo{ac, bc}, a|b, nil); len(groups) != 2 {
+		t.Fatalf("a class that the outer rel does not enforce gave %d sort keys, want 2", len(groups))
+	}
+	u := &pathkeyUsefulness{classMembers: []classMember{{expr: col(10), relids: a, id: 7}, {expr: col(11), relids: b, id: 7}}}
+	groups := mergeKeyGroups([]*restrictInfo{ac, bc}, a|b, u)
 	if len(groups) != 1 {
 		t.Fatalf("two clauses of one equivalence class produced %d sort keys, want 1", len(groups))
 	}
@@ -88,7 +92,7 @@ func TestMergeKeyGroups_DedupesByEquivalenceClass(t *testing.T) {
 // per-EC by construction.
 func TestMergeKeyGroups_DedupesIdenticalExpressions(t *testing.T) {
 	a, b := relsetOf(0), relsetOf(1)
-	groups := mergeKeyGroups([]*restrictInfo{equiClause(a, b), equiClause(a, b)}, a)
+	groups := mergeKeyGroups([]*restrictInfo{equiClause(a, b), equiClause(a, b)}, a, nil)
 	if len(groups) != 1 {
 		t.Fatalf("two clauses on the same expression produced %d sort keys, want 1", len(groups))
 	}
@@ -106,11 +110,11 @@ func TestMergeKeyGroups_OrientationFollowsThePair(t *testing.T) {
 	a, b := relsetOf(0), relsetOf(1)
 	ri := equiClauseOn(a, b, 3, 9)
 
-	fwd := mergeKeyGroups([]*restrictInfo{ri}, a)
+	fwd := mergeKeyGroups([]*restrictInfo{ri}, a, nil)
 	if len(fwd) != 1 || !exprEqual(fwd[0].outerKey.Expr, col(3)) || !exprEqual(fwd[0].innerKey.Expr, col(9)) {
 		t.Fatalf("outer={a}: keys oriented wrongly: %+v", fwd)
 	}
-	rev := mergeKeyGroups([]*restrictInfo{ri}, b)
+	rev := mergeKeyGroups([]*restrictInfo{ri}, b, nil)
 	if len(rev) != 1 || !exprEqual(rev[0].outerKey.Expr, col(9)) || !exprEqual(rev[0].innerKey.Expr, col(3)) {
 		t.Fatalf("outer={b}: keys must swap with the pair: %+v", rev)
 	}
@@ -125,7 +129,7 @@ func TestMergeKeyGroups_MissingOperandsRefuseTheWholeArm(t *testing.T) {
 	a, b := relsetOf(0), relsetOf(1)
 	broken := equiClause(a, b)
 	broken.rightKey = nil
-	if groups := mergeKeyGroups([]*restrictInfo{equiClause(a, b), broken}, a); groups != nil {
+	if groups := mergeKeyGroups([]*restrictInfo{equiClause(a, b), broken}, a, nil); groups != nil {
 		t.Fatalf("a clause with no operand split must refuse the arm, got %d groups", len(groups))
 	}
 }

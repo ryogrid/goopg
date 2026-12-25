@@ -33,6 +33,7 @@ import (
 
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/tsearch"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -66,6 +67,8 @@ type ExecError struct {
 	InternalPos   int    // the position of the error in it, 0-based; 0 = unset
 	ErrorObject          // what the error is about
 	noPartition   bool   // no partition takes a row (findLeafPartition)
+	AtStart       bool   // Pos, or InternalPos if there is an InternalQuery, is set though it is 0
+	contextDone   bool   // Context has the lines of the error context stack
 }
 
 func (e *ExecError) Error() string {
@@ -716,7 +719,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			return numericMathResult("power", []Datum{left, right})
 		}
 		if comparesArrayElems(x) {
-			return evalTypedArraySetOp(ctx, x, left, right)
+			return arraySetOp(ctx, x, left, right)
 		}
 		if isJSONBContains(x) {
 			if x.Op == parser.OpContainedBy {
@@ -2287,12 +2290,12 @@ func parseLineLiteral(s string) (a, b, c float64, errOut *ExecError) {
 	orig := s
 	syntaxErr := func() (float64, float64, float64, *ExecError) {
 		return 0, 0, 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type line: %q", orig)}
+			Message: fmt.Sprintf("invalid input syntax for type line: \"%s\"", orig)}
 	}
 	fillMsg := func(e *ExecError) *ExecError {
 		if e != nil && e.Message == "" {
 			return &ExecError{Code: e.Code,
-				Message: fmt.Sprintf("invalid input syntax for type line: %q", orig)}
+				Message: fmt.Sprintf("invalid input syntax for type line: \"%s\"", orig)}
 		}
 		return e
 	}
@@ -2429,7 +2432,7 @@ func parseLsegLiteral(s string) (x1, y1, x2, y2 float64, errOut *ExecError) {
 	if derr != nil {
 		msg := derr.Message
 		if msg == "" {
-			msg = fmt.Sprintf("invalid input syntax for type lseg: %q", orig)
+			msg = fmt.Sprintf("invalid input syntax for type lseg: \"%s\"", orig)
 		}
 		return 0, 0, 0, 0, &ExecError{Code: derr.Code, Message: msg}
 	}
@@ -2462,7 +2465,7 @@ func parsePathLiteral(s string) (points [][2]float64, closed bool, errOut *ExecE
 	orig := s
 	syntaxErr := func() ([][2]float64, bool, *ExecError) {
 		return nil, false, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type path: %q", orig)}
+			Message: fmt.Sprintf("invalid input syntax for type path: \"%s\"", orig)}
 	}
 
 	// pair_count returns -1 (npts<=0, i.e. invalid) unless the total comma
@@ -2582,13 +2585,13 @@ func parsePointLiteral(s string) (x, y float64, errOut *ExecError) {
 	if derr != nil {
 		if derr.Message == "" {
 			return 0, 0, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type point: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type point: \"%s\"", s)}
 		}
 		return 0, 0, derr
 	}
 	if rest != "" {
 		return 0, 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type point: %q", s)}
+			Message: fmt.Sprintf("invalid input syntax for type point: \"%s\"", s)}
 	}
 	return x, y, nil
 }
@@ -2623,7 +2626,7 @@ func parsePolygonLiteral(s string) (points [][2]float64, errOut *ExecError) {
 	orig := s
 	syntaxErr := func() ([][2]float64, *ExecError) {
 		return nil, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type polygon: %q", orig)}
+			Message: fmt.Sprintf("invalid input syntax for type polygon: \"%s\"", orig)}
 	}
 
 	// pair_count: even (including zero) comma count is rejected up front.
@@ -2805,7 +2808,7 @@ func parseMacaddrLiteral(str string) (a, b, c, d, e, f int, errOut *ExecError) {
 		return vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], nil
 	}
 	return 0, 0, 0, 0, 0, 0, &ExecError{Code: "22P02",
-		Message: fmt.Sprintf("invalid input syntax for type macaddr: %q", str)}
+		Message: fmt.Sprintf("invalid input syntax for type macaddr: \"%s\"", str)}
 }
 
 // macaddrCanonicalText formats a MAC address exactly as macaddr_out does —
@@ -2835,7 +2838,7 @@ func macaddrTruncOctets(a, b, c, _, _, _ int) (int, int, int, int, int, int) {
 func parseMacaddr8Literal(str string) (a, b, c, d, e, f, g, h int, errOut *ExecError) {
 	fail := func() (int, int, int, int, int, int, int, int, *ExecError) {
 		return 0, 0, 0, 0, 0, 0, 0, 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type macaddr8: %q", str)}
+			Message: fmt.Sprintf("invalid input syntax for type macaddr8: \"%s\"", str)}
 	}
 	n := len(str)
 	p := 0
@@ -4597,7 +4600,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 			return NewBoolDatum(b), nil
 		}
 		return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-			Message: fmt.Sprintf("invalid input syntax for type boolean: %q", x.Value)}
+			Message: fmt.Sprintf("invalid input syntax for type boolean: \"%s\"", x.Value)}
 
 	case "int2", "smallint":
 		n, err := parseIntegerInput(x.Value, "smallint", 16)
@@ -4681,7 +4684,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		n, err := parseXid(v)
 		if err != nil {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type xid: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type xid: \"%s\"", x.Value)}
 		}
 		return Datum{Kind: KindInt, Int: int64(n)}, nil
 
@@ -4695,7 +4698,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		n, err := parseXid8(v)
 		if err != nil {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type xid8: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type xid8: \"%s\"", x.Value)}
 		}
 		return Datum{Kind: KindInt, Int: int64(n)}, nil
 
@@ -4731,7 +4734,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 				ee.Pos = x.Pos()
 				return Datum{}, ee
 			}
-			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type time: %q", x.Value)}
+			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type time: \"%s\"", x.Value)}
 		}
 		return NewTimeOfDayDatum(ts), nil
 	case "timetz":
@@ -4741,7 +4744,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 				ee.Pos = x.Pos()
 				return Datum{}, ee
 			}
-			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type time with time zone: %q", x.Value)}
+			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type time with time zone: \"%s\"", x.Value)}
 		}
 		return NewTimeTZDatum(ts, offsetSecs), nil
 	case "timestamp", "timestamptz":
@@ -4810,7 +4813,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		norm, ok := parsePgSnapshot(x.Value)
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: \"%s\"", x.Value)}
 		}
 		return NewStringDatum(norm), nil
 	case "box":
@@ -4820,7 +4823,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		hx, hy, lx, ly, ok := parseBoxLiteral(x.Value)
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type box: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type box: \"%s\"", x.Value)}
 		}
 		return NewStringDatum(boxCanonicalText(hx, hy, lx, ly)), nil
 	case "circle":
@@ -4830,7 +4833,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		cx, cy, r, ok := parseCircleLiteral(x.Value)
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type circle: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type circle: \"%s\"", x.Value)}
 		}
 		return NewStringDatum(circleCanonicalText(cx, cy, r)), nil
 	case "line":
@@ -4882,6 +4885,10 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 			return Datum{}, &ee
 		}
 		return NewStringDatum(pointCanonicalText(px, py)), nil
+	case "tsvector":
+		return tsvectorIn(x.Value, x.Pos())
+	case "tsquery":
+		return tsqueryIn(ctx, x.Value, x.Pos())
 	case "polygon":
 		// M0134-0151: `polygon '...'` shares the same validate+canonicalize
 		// chokepoint as a polygon column's assignment coercion
@@ -5363,6 +5370,19 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 			return evalCast(NewStringDatum(timeTZText(d)), targetType, pos, ctx)
 		}
 	}
+	switch {
+	case d.Kind == KindInterval && targetType == "time":
+		return intervalToTime(d)
+	case sourceType == "jsonb" && d.Kind == KindString:
+		if out, ok, err := castJSONBScalar(d, targetType, pos, ctx); ok {
+			return out, err
+		}
+	case d.Kind == KindInt && targetType == "char": // i4tochar
+		if d.Int < math.MinInt8 || d.Int > math.MaxInt8 {
+			return NullDatum, &ExecError{Code: "22003", Message: `"char" out of range`}
+		}
+		return NewStringDatum(charTypeDisplayForm(byte(d.Int))), nil
+	}
 	if isTimeOfDaySource(sourceType) && targetType == "interval" && !d.IsNull() {
 		return timeToInterval(d)
 	}
@@ -5754,7 +5774,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewBoolDatum(b), nil
 			}
 			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type boolean: %q", d.StringValue())}
+				Message: fmt.Sprintf("invalid input syntax for type boolean: \"%s\"", d.StringValue())}
 		case KindInt:
 			return NewBoolDatum(d.Int != 0), nil
 		default:
@@ -6110,7 +6130,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			}
 			if err != nil {
 				return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, d.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, d.StringValue())}
 			}
 			return Datum{Kind: KindInt, Int: int64(n)}, nil
 		default:
@@ -6192,6 +6212,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 	case "date":
 		// Cast to date: truncate KindTime to midnight UTC, parse strings as dates. M0097-0004.
 		if d.Kind == KindString {
+			if v, ok := isoDateTime(targetType, d.BytesValue()); ok {
+				return v, nil
+			}
 			s := d.StringValue()
 			// 'infinity' / '-infinity' → DATEVAL_NOEND / NOBEGIN (#5(d-iv)).
 			if inf, ok := parseDateSpecialLiteral(s, nowFromCtx(ctx), timeZoneFromCtx(ctx)); ok {
@@ -6288,6 +6311,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// Cast to timestamp: parse strings, retag KindTime. M0097-0004.
 		tz := isTimestampTZTypeName(targetType)
 		if d.Kind == KindString {
+			if v, ok := isoDateTime(targetType, d.BytesValue()); ok {
+				return v, nil
+			}
 			// 'infinity' / '-infinity' have no finite time.Time (#5(d-iv)).
 			if inf, ok := parseTimestampSpecialLiteral(d.StringValue(), nowFromCtx(ctx), tz, timeZoneFromCtx(ctx)); ok {
 				return inf, nil
@@ -6386,7 +6412,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			block, offset, ok := parseTidInput(d.StringValue())
 			if !ok {
 				return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type tid: %q", d.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type tid: \"%s\"", d.StringValue())}
 			}
 			return NewStringDatum(fmt.Sprintf("(%d,%d)", block, offset)), nil
 		}
@@ -6401,7 +6427,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			norm, ok := parsePgSnapshot(d.StringValue())
 			if !ok {
 				return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: %q", d.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: \"%s\"", d.StringValue())}
 			}
 			return NewStringDatum(norm), nil
 		}
@@ -6417,6 +6443,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			return numericFromInt(d.Int), nil
 		case KindString:
 			s := strings.TrimSpace(d.StringValue())
+			if v, scale, ok := parseNumericFastScale(s, -1); ok {
+				return NewNumericInt64Datum(v, scale), nil
+			}
 			// NaN and Infinity (including abbreviated forms) are valid numeric special values.
 			if special, ok := numericSpecialDatum(s); ok {
 				return special, nil
@@ -6424,7 +6453,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			mantissa, scale, err := parseNumeric(s)
 			if err != nil {
 				return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type numeric: %q", d.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", d.StringValue())}
 			}
 			// numeric_in's value, so '4.2e9' prints as 4200000000.
 			return newNumeric(mantissa, int(scale)), nil
@@ -6442,7 +6471,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewStringDatum(circleCanonicalText(cx, cy, r)), nil
 			}
 			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type %s: %q", targetType, s)}
+				Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", targetType, s)}
 		}
 		return d, nil
 	case "point":
@@ -6488,6 +6517,16 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return Datum{}, &ee
 			}
 			return NewStringDatum(pathCanonicalText(pts, closed)), nil
+		}
+		return d, nil
+	case "tsvector":
+		if s, ok := datumAsString(d); ok {
+			return tsvectorIn(s, pos)
+		}
+		return d, nil
+	case "tsquery":
+		if s, ok := datumAsString(d); ok {
+			return tsqueryIn(ctx, s, pos)
 		}
 		return d, nil
 	case "polygon":
@@ -6556,7 +6595,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewStringDatum(macaddrCanonicalText(ra, rb, rc, rd, re, rf)), nil
 			}
 			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type macaddr: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type macaddr: \"%s\"", s)}
 		}
 		return d, nil
 	case "macaddr8":
@@ -6577,7 +6616,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewStringDatum(macaddr8CanonicalText(a, b, c, dd, e, f, g, h)), nil
 			}
 			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type macaddr8: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type macaddr8: \"%s\"", s)}
 		}
 		return d, nil
 	case "jsonpath":
@@ -7539,12 +7578,18 @@ func timeOfDayMicros(t time.Time) int64 {
 		int64(t.Nanosecond())/1000
 }
 
-// evalExtract implements `EXTRACT(field FROM source)` for the
-// timestamp-component fields TPC-H Q7/Q8/Q9 use (year), plus
-// the obvious neighbours (month, day, hour, minute, dow, doy,
-// epoch). Returns int8 for most fields; float8 for fractional-second
-// fields (second, millisecond, epoch). M0097-0004.
+// evalExtract implements `EXTRACT(field FROM source)`, which is numeric for
+// every field.
 func evalExtract(x *optimizer.ExtractExpr, row Row, ctx *Context) (Datum, error) {
+	d, err := extractField(x, row, ctx)
+	if err == nil && d.Kind == KindInt {
+		d = int64DivFastToNumeric(d.Int, 0)
+	}
+	return d, err
+}
+
+// extractField is evalExtract with an integer for the fields that are whole numbers.
+func extractField(x *optimizer.ExtractExpr, row Row, ctx *Context) (Datum, error) {
 	src, err := evalExpr(x.Source, row, ctx)
 	if err != nil {
 		return Datum{}, err
@@ -8781,7 +8826,7 @@ func evalMakeTimestamp(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 		name := args[6].StringValue()
 		if name != "" && name[0] >= '0' && name[0] <= '9' {
 			return Datum{}, &ExecError{Code: "22023",
-				Message: fmt.Sprintf("invalid input syntax for type numeric time zone: %q", name),
+				Message: fmt.Sprintf("invalid input syntax for type numeric time zone: \"%s\"", name),
 				Hint:    `Numeric time zones must have "-" or "+" as first character.`}
 		}
 		west, derr := datetime.DecodeTimezone(name)
@@ -9585,15 +9630,12 @@ func evalIntervalLit(x *optimizer.IntervalLit) (Datum, error) {
 		// applied below exactly as for the bare-magnitude case.
 		// unimplemented_feat #5(d-iv) complex-body-under-range.
 		var st parser.IntervalStatus
-		months, days, micros, st = parser.ParseIntervalBodyStatus(x.Value, x.Unit)
-		if st == parser.IntervalFieldOverflow || st == parser.IntervalOutOfRange {
+		months, days, micros, st = parser.ParseIntervalBodyStatus(x.Value, parser.IntervalBodyUnit(x.Typmod, x.Unit))
+		if st != parser.IntervalOK {
 			return Datum{}, intervalInputExecError(x.Value, x.Unit, x.Pos())
 		}
-		if st != parser.IntervalOK {
-			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid interval count %q", x.Value)}
-		}
 	} else {
-		return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid interval count %q", x.Value)}
+		return Datum{}, intervalInputExecError(x.Value, x.Unit, x.Pos())
 	}
 	// Form 1 `interval 'N' <unit>`: the trailing unit is an SQL typmod
 	// field that truncates the value to that field's granularity. For a range
@@ -9601,10 +9643,11 @@ func evalIntervalLit(x *optimizer.IntervalLit) (Datum, error) {
 	// the range to it), and a SECOND(p) qualifier additionally rounds the
 	// fractional seconds — both mirror AdjustIntervalForTypmod.
 	if x.Qualified {
-		months, days, micros = truncIntervalToUnit(months, days, micros, x.Unit)
-		if x.HasPrec {
-			micros = roundIntervalMicrosToPrec(micros, x.Prec)
+		d, err := adjustedInterval(months, days, micros, x.Typmod, x.Pos())
+		if err != nil {
+			return Datum{}, err
 		}
+		months, days, micros = d.IntervalMonthsValue(), d.IntervalDaysValue(), d.IntervalMicrosValue()
 	}
 	x.CachedMonths, x.CachedDays, x.CachedMicros = months, days, micros
 	x.CacheValid = true
@@ -9627,18 +9670,15 @@ func applyIntervalCastTypmod(ctx *Context, v Datum, typmod int64, pos int) (Datu
 	if v.IsNull() {
 		return NullDatum, nil
 	}
-	lowField, hasPrec, prec := parser.DecodeIntervalCastTypmod(typmod)
 	// Precision-only typmod (`interval(2)`) has no low field, so a bare
 	// magnitude still defaults to seconds (the typmod-free interval default).
-	unit := lowField
-	if unit == "" {
-		unit = "second"
-	}
+	unit := cmp.Or(parser.IntervalTypmodUnit(typmod), "second")
 	var months, days int32
 	var micros int64
 	switch v.Kind {
 	case KindInterval:
 		months, days, micros = v.IntervalMonthsValue(), v.IntervalDaysValue(), v.IntervalMicrosValue()
+		pos = 0 // interval_scale has no position
 	case KindString:
 		s := intervalBody(ctx, v.StringValue())
 		// interval 'infinity' / '-infinity' carries through unchanged (the
@@ -9652,7 +9692,7 @@ func applyIntervalCastTypmod(ctx *Context, v Datum, typmod int64, pos int) (Datu
 			if !ok {
 				return Datum{}, intervalInputExecError(s, unit, pos)
 			}
-		} else if mo, d, mu, ok := parser.ParseIntervalBodyWithDefault(s, unit); ok {
+		} else if mo, d, mu, ok := parser.ParseIntervalBodyWithDefault(s, parser.IntervalBodyUnit(typmod, unit)); ok {
 			months, days, micros = mo, d, mu
 		} else {
 			return Datum{}, intervalInputExecError(s, unit, pos)
@@ -9660,65 +9700,7 @@ func applyIntervalCastTypmod(ctx *Context, v Datum, typmod int64, pos int) (Datu
 	default:
 		return Datum{}, &ExecError{Code: "22P02", Pos: pos, Message: "cannot cast to interval"}
 	}
-	if lowField != "" {
-		months, days, micros = truncIntervalToUnit(months, days, micros, lowField)
-	}
-	if hasPrec {
-		micros = roundIntervalMicrosToPrec(micros, prec)
-	}
-	return NewIntervalDatumFull(months, days, micros), nil
-}
-
-// truncIntervalToUnit applies SQL interval typmod truncation for the
-// trailing-qualifier form `interval 'N' <unit>`: the qualifier restricts
-// the interval to that field's granularity, discarding (toward zero) every
-// component below it — mirroring PostgreSQL's AdjustIntervalForTypmod
-// (postgres/src/backend/utils/adt/timestamp.c). e.g. `interval '1.5' hour`
-// = 01:00:00 (the 30 minutes below HOUR are dropped), whereas the
-// typmod-free `interval '1.5 hours'` keeps them (01:30:00). Integer-valued
-// literals are unaffected (nothing below the field to drop). Go's truncated
-// integer division gives the toward-zero behavior PG uses for negatives.
-func truncIntervalToUnit(months, days int32, micros int64, unit string) (int32, int32, int64) {
-	switch unit {
-	case "year":
-		return (months / 12) * 12, 0, 0
-	case "month":
-		return months, 0, 0
-	case "day":
-		return months, days, 0
-	case "hour":
-		return months, days, (micros / usecsPerHour) * usecsPerHour
-	case "minute":
-		return months, days, (micros / usecsPerMinute) * usecsPerMinute
-	default:
-		// "second" (and any non-standard unit): no sub-field to drop.
-		return months, days, micros
-	}
-}
-
-// intervalPrecScales[p] = 10^(6-p) microseconds: the quantum a SECOND(p) typmod
-// rounds the interval time field to. Mirrors IntervalScales in PostgreSQL's
-// AdjustIntervalForTypmod (postgres/src/backend/utils/adt/timestamp.c).
-var intervalPrecScales = [7]int64{1000000, 100000, 10000, 1000, 100, 10, 1}
-
-// roundIntervalMicrosToPrec rounds the time (micros) field of an interval to a
-// fractional-seconds precision p (0..6 digits), mirroring the precision arm of
-// PostgreSQL's AdjustIntervalForTypmod: round-half-away-from-zero to 10^(6-p)
-// microseconds (`interval '1.23456789' second(2)` → 00:00:01.23,
-// `interval '1.999999' second(2)` → 00:00:02). p==6 (full precision) is a
-// no-op. Go's truncated `%` matches C for the negative-time branch.
-func roundIntervalMicrosToPrec(micros int64, p int) int64 {
-	if p < 0 || p >= 6 {
-		return micros
-	}
-	scale := intervalPrecScales[p]
-	offset := scale / 2 // == IntervalOffsets[p]
-	if micros >= 0 {
-		micros += offset
-	} else {
-		micros -= offset
-	}
-	return micros - micros%scale
+	return adjustedInterval(months, days, micros, typmod, pos)
 }
 
 // evalInExpr evaluates `expr [NOT] IN (subquery | val_list)`.
@@ -10313,10 +10295,6 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		}
 		if x.SplicedArray && !splicedBpcharArray(x, itemBP) {
 			clear(itemLit)
-		} else if len(x.SplicedCasts) > 0 {
-			for i := range itemBP {
-				itemBP[i] = 1
-			}
 		}
 	case len(x.List) == 1:
 		bp := declaredBpcharTypmod(x.List[0])
@@ -10332,10 +10310,6 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 // splicedBpcharArray tells whether the ARRAY[...] of x is a bpchar[]. One of
 // literals alone is a text[], whatever it is compared with.
 func splicedBpcharArray(x *optimizer.InExpr, itemBP []int64) bool {
-	if len(x.SplicedCasts) > 0 {
-		name, _ := strings.CutSuffix(x.SplicedCasts[0], "[]")
-		return bpcharCatalogType(catalog.Type{Name: name}) || (name == "varchar" || name == "character varying") && declaredBpcharTypmod(x.Operand) > 0
-	}
 	return slices.ContainsFunc(itemBP, func(bp int64) bool { return bp > 0 })
 }
 
@@ -12040,7 +12014,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, err
 			}
 			if v.Kind == KindString {
-				return NewStringDatum("default"), nil
+				return NewStringDatum(`"default"`), nil
 			}
 		}
 		return NullDatum, nil
@@ -12332,9 +12306,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if err != nil {
 				return NullDatum, err
 			}
-			if !v.IsNull() {
-				includeImplicit = v.BoolValue()
+			if v.IsNull() {
+				return NullDatum, nil
 			}
+			includeImplicit = v.BoolValue()
 		}
 		return currentSchemasArray(ctx, includeImplicit)
 
@@ -12888,6 +12863,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				// parsePointLiteral.
 				_, _, perr := parsePointLiteral(v)
 				return NewBoolDatum(perr == nil), nil
+			case "tsvector":
+				_, err := tsvectorIn(v, 0)
+				return NewBoolDatum(err == nil), nil
+			case "tsquery":
+				_, err := tsqueryIn(ctx, v, 0)
+				return NewBoolDatum(err == nil), nil
 			case "polygon":
 				// M0134-0151: agrees with the column-coercion path, same
 				// parsePolygonLiteral.
@@ -14100,6 +14081,20 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// Returns the relation for a given filenode. Stub: returns NULL.
 		return NullDatum, nil
 
+	case "get_current_ts_config":
+		oid, err := defaultTextSearchConfig(ctx)
+		if err != nil {
+			return NullDatum, err
+		}
+		return NewIntDatum(int64(oid)), nil
+	case "to_tsvector", "strip", "setweight", "tsvector_to_array", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter",
+		"to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery",
+		"tsquery_and", "tsquery_or", "tsquery_not", "tsquery_phrase", "numnode", "querytree",
+		"tsq_mcontains", "tsq_mcontained", "ts_match_vq", "ts_match_qv", "ts_match_tq", "ts_match_tt",
+		"tsquery_lt", "tsquery_le", "tsquery_eq", "tsquery_ne", "tsquery_ge", "tsquery_gt", "tsquery_cmp",
+		"tsvector_lt", "tsvector_le", "tsvector_eq", "tsvector_ne", "tsvector_ge", "tsvector_gt", "tsvector_cmp":
+		return evalTextSearchFunc(name, x, slot, ctx)
+
 	case "macaddr8_set7bit":
 		// macaddr8_set7bit(macaddr8) → macaddr8 (mac8.c:499-521): sets the
 		// 2nd-lowest bit of the first octet, converting a MAC address to the
@@ -14704,6 +14699,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// Only valid for text/varchar/char/bytea — integer/numeric/etc. must error
 		// because PostgreSQL does not define length(integer). M0097-0063.
 		if len(x.Args) == 1 {
+			if optimizer.ExprType(x.Args[0]).Name == "tsvector" {
+				return evalTextSearchFunc(name, x, slot, ctx)
+			}
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
 				return NullDatum, err
@@ -14766,11 +14764,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					Hint:    "No function matches the given name and argument types. You might need to add explicit type casts.",
 					Pos:     x.Pos()}
 			}
-			// bpchar: PG's bpcharoctetlen returns the raw datum size, and PG
-			// stores bpchar blank-padded — octet_length('ab'::char(10)) is 10,
-			// not 2 — and so does the datum since M0143-0007b. Contrast
-			// `length` above, which STRIPS: bpcharlen and bpcharoctetlen are
-			// deliberately different. M0119-0006 (65th slice).
+			// A char(n) value has its blanks already (bpcharoctetlen), and bpchar
+			// has no length to pad to.
 			return Datum{Kind: KindInt, Int: int64(len(s.StringValue()))}, nil
 		}
 	case "bit_length":
@@ -15606,10 +15601,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if e != nil {
 						return Datum{}, e
 					}
-					if !v.IsNull() && v.Kind != KindInt { // an integer can be a width
+					// An integer can be a width.
+					if !v.IsNull() && (v.Kind != KindInt || !isIntegerTypeName(optimizer.ExprType(a).Name)) {
 						v = NewStringDatum(exprText(ctx, a, v))
-					} else {
-						v = regArgText(a, v, ctx)
 					}
 					args = append(args, v)
 				}
@@ -15782,7 +15776,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			d, ok := evalRounding(name, x.Args[0], v, scale)
 			if !ok {
-				return NullDatum, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type numeric: %q", v.Format())}
+				return NullDatum, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", v.Format())}
 			}
 			return d, nil
 		}
@@ -16337,13 +16331,23 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 
 	// array_position(anyarray, anyelement [, int]) / array_positions
-	// (arrayfuncs.c). See expr_array_position.go. M0095-0004i3.
+	// (arrayfuncs.c). See array_sort.go. M0095-0004i3.
 	case "array_position":
-		return evalArrayPosition(x, slot, ctx)
+		if len(x.Args) == 2 || len(x.Args) == 3 {
+			return callBuiltinProc(builtinProcs[3277], x, slot, ctx)
+		}
 	case "array_positions":
-		return evalArrayPositions(x, slot, ctx)
-	case "array_remove", "array_replace":
-		return evalArrayReplace(x, slot, ctx)
+		if len(x.Args) == 2 {
+			return callBuiltinProc(builtinProcs[3279], x, slot, ctx)
+		}
+	case "array_remove":
+		if len(x.Args) == 2 {
+			return callBuiltinProc(builtinProcs[3167], x, slot, ctx)
+		}
+	case "array_replace":
+		if len(x.Args) == 3 {
+			return callBuiltinProc(builtinProcs[3168], x, slot, ctx)
+		}
 
 	case "string_to_array":
 		// string_to_array(string, delimiter [, null_string]) → text[]:
@@ -16723,19 +16727,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 
 	// ── Type conversion functions (M0097-0005) ────────────────────────────
 	case "to_number":
-		// to_number(text, fmt) → numeric — simplified: parse as numeric
-		if len(x.Args) >= 1 {
-			s, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || s.IsNull() {
-				return NullDatum, err
-			}
-			cleaned := strings.TrimSpace(strings.ReplaceAll(s.StringValue(), ",", ""))
-			m, sc, perr := parseNumeric(cleaned)
-			if perr != nil {
-				return NewStringDatum(cleaned), nil
-			}
-			return newNumeric(m, int(sc)), nil
+		text, format, ok, err := fromCharArgs(x, slot, ctx)
+		if err != nil || !ok {
+			return NullDatum, err
 		}
+		return toNumber(text, format, localeConvFromCtx(ctx))
 	case "to_hex":
 		// to_hex32/to_hex64 zero-extend the argument's two's-complement bit
 		// pattern rather than sign-formatting it (PG oracle:
@@ -17363,7 +17359,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				if ctx != nil {
 					cat = ctx.Catalog
 				}
-				return NewIntDatum(int64(pgTypeofOIDForName(cat, sc.Value))), nil
+				return NewIntDatum(int64(pgTypeofOID(ctx, cat, sc.Value))), nil
 			}
 		}
 		if len(x.Args) == 1 {
@@ -17385,7 +17381,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// holding the pre-computed type name — resolve it without
 			// evaluating. M0097-0035.
 			if sc, ok := x.Args[0].(*optimizer.StringConst); ok {
-				return NewIntDatum(int64(pgTypeofOIDForName(cat, sc.Value))), nil
+				return NewIntDatum(int64(pgTypeofOID(ctx, cat, sc.Value))), nil
 			}
 			// foldPgTypeof of a whole-row reference: the relation rowtype's
 			// OID. M0149-0001h1a36.
@@ -17547,7 +17543,7 @@ case "pg_char_to_encoding":
 		xmin, xmax, _, ok := parsePgSnapshotParts(argD.StringValue())
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: %q", argD.StringValue())}
+				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: \"%s\"", argD.StringValue())}
 		}
 		if name == "txid_snapshot_xmin" || name == "pg_snapshot_xmin" {
 			return Datum{Kind: KindInt, Int: int64(xmin)}, nil
@@ -17571,7 +17567,7 @@ case "pg_char_to_encoding":
 		xmin, xmax, xips, ok := parsePgSnapshotParts(snapD.StringValue())
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: %q", snapD.StringValue())}
+				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: \"%s\"", snapD.StringValue())}
 		}
 		value := uint64(valD.Int)
 		var visible bool
@@ -17753,7 +17749,7 @@ case "pg_char_to_encoding":
 		if v.Kind == KindString {
 			p, perr := strconv.ParseInt(strings.TrimSpace(v.StringValue()), 10, 64)
 			if perr != nil {
-				return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type integer: %q", v.StringValue())}
+				return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type integer: \"%s\"", v.StringValue())}
 			}
 			n = p
 		}
@@ -18361,7 +18357,7 @@ func evalCurrtid2(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	block, offset, ok := parseTidInput(tidStr)
 	if !ok {
 		return NullDatum, &ExecError{Code: "22P02", Pos: x.Pos(),
-			Message: fmt.Sprintf("invalid input syntax for type tid: %q", tidStr)}
+			Message: fmt.Sprintf("invalid input syntax for type tid: \"%s\"", tidStr)}
 	}
 
 	// Sequence: in-memory only; treat TID as always valid. M0097-0038.
@@ -18708,43 +18704,6 @@ func datumInt64(d Datum) (int64, bool) {
 	return 0, false
 }
 
-// evalToDate implements PostgreSQL's `to_date(text, text)` for the
-// format codes HammerDB TPC-H Q15 uses (`YYYY-MM-DD`). It reuses
-// `pgFormatToGoLayout` from to_timestamp and truncates the result
-// to midnight UTC so the value behaves like a DATE rather than a
-// timestamp. Real upstream parity (timezone, era handling, locale
-// month names) waits on the type system; this is scoped to "make
-// Q15 plan and run without rejecting the conversion".
-func evalToDate(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
-	if len(x.Args) != 2 {
-		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "to_date(text, text) requires exactly 2 arguments"}
-	}
-	src, err := evalExprSlot(x.Args[0], slot, ctx)
-	if err != nil {
-		return Datum{}, err
-	}
-	fmtArg, err := evalExprSlot(x.Args[1], slot, ctx)
-	if err != nil {
-		return Datum{}, err
-	}
-	if src.IsNull() || fmtArg.IsNull() {
-		return NullDatum, nil
-	}
-	if (src.Kind != KindString) || (fmtArg.Kind != KindString) {
-		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "to_date arguments must be text"}
-	}
-	goLayout := pgFormatToGoLayout(fmtArg.StringValue())
-	t, perr := time.Parse(goLayout, src.StringValue())
-	if perr != nil {
-		return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("to_date: %v (format=%q value=%q)", perr, fmtArg.StringValue(), src.StringValue())}
-	}
-	year, month, day := t.UTC().Date()
-	out := time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
-	d := NewTimeDatum(out)
-	d.TimeSub = TimeSubDate // mark as DATE type for Postgres MDY display. M0097-0063.
-	return d, nil
-}
-
 // evalSubstr implements PostgreSQL's `substr(string, from [, count])`
 // (alias `substring`) using 1-based byte indexing — matches upstream's
 // `text_substr` semantics for ASCII/single-byte text. HammerDB TPC-H
@@ -19053,42 +19012,6 @@ func evalSubstrRegex(src, pattern string, pos int) (Datum, error) {
 	return NewStringDatum(src[so:eo]), nil
 }
 
-// evalToTimestamp implements PostgreSQL's `to_timestamp(text,
-// text)` for the format specifiers HammerDB's TPC-H loader uses
-// (`YYYY`, `Mon`, `MM`, `DD`, plus optional time-of-day pieces).
-// Real upstream parity (timezone handling, locale-aware month
-// names, fractional seconds) waits on the type system; this is
-// deliberately scoped to "make the loader work without rejecting
-// rows".
-func evalToTimestamp(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
-	if len(x.Args) == 1 {
-		return evalFloat8Timestamptz(x, slot, ctx)
-	}
-	if len(x.Args) != 2 {
-		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "to_timestamp(text, text) requires exactly 2 arguments"}
-	}
-	src, err := evalExprSlot(x.Args[0], slot, ctx)
-	if err != nil {
-		return Datum{}, err
-	}
-	fmtArg, err := evalExprSlot(x.Args[1], slot, ctx)
-	if err != nil {
-		return Datum{}, err
-	}
-	if src.IsNull() || fmtArg.IsNull() {
-		return NullDatum, nil
-	}
-	if (src.Kind != KindString) || (fmtArg.Kind != KindString) {
-		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "to_timestamp arguments must be text"}
-	}
-	goLayout := pgFormatToGoLayout(fmtArg.StringValue())
-	t, perr := time.Parse(goLayout, src.StringValue())
-	if perr != nil {
-		return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("to_timestamp: %v (format=%q value=%q)", perr, fmtArg.StringValue(), src.StringValue())}
-	}
-	return NewTimeDatum(t.UTC()), nil
-}
-
 // evalFloat8Timestamptz is to_timestamp(double precision), PG's
 // float8_timestamptz (postgres/src/backend/utils/adt/timestamp.c): Unix-epoch
 // seconds to a timestamptz, rounded to the microsecond; NaN is an error, the
@@ -19105,7 +19028,7 @@ func evalFloat8Timestamptz(x *optimizer.FuncCall, slot SlotView, ctx *Context) (
 	}
 	seconds, ok := datumToFloat64(src)
 	if !ok {
-		return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type double precision: %q", src.Format())}
+		return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type double precision: \"%s\"", src.Format())}
 	}
 	if math.IsNaN(seconds) {
 		return Datum{}, &ExecError{Code: "22008", Message: "timestamp cannot be NaN"}
@@ -19124,46 +19047,6 @@ func evalFloat8Timestamptz(x *optimizer.FuncCall, slot SlotView, ctx *Context) (
 	const pgEpochUnixSecs = (2451545 - 2440588) * 86400
 	usecs := int64(math.RoundToEven((seconds-pgEpochUnixSecs)*1e6)) + pgEpochUnixSecs*1e6
 	return NewTimestampTZDatum(time.UnixMicro(usecs).UTC()), nil
-}
-
-// pgFormatToGoLayout translates a v0 subset of upstream PG's
-// to_timestamp() format codes into a Go time-package layout.
-// Codes are matched longest-first inside a left-to-right scan;
-// any character that isn't a recognised code passes through as a
-// literal separator. Unknown codes are kept verbatim — Go's
-// time.Parse will error if they don't match the input.
-func pgFormatToGoLayout(s string) string {
-	codes := []struct {
-		from, to string
-	}{
-		{"YYYY", "2006"},
-		{"YY", "06"},
-		{"MON", "Jan"},
-		{"Mon", "Jan"},
-		{"MM", "01"},
-		{"DD", "02"},
-		{"HH24", "15"},
-		{"HH", "03"},
-		{"MI", "04"},
-		{"SS", "05"},
-	}
-	var b strings.Builder
-	for i := 0; i < len(s); {
-		matched := false
-		for _, c := range codes {
-			if i+len(c.from) <= len(s) && s[i:i+len(c.from)] == c.from {
-				b.WriteString(c.to)
-				i += len(c.from)
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			b.WriteByte(s[i])
-			i++
-		}
-	}
-	return b.String()
 }
 
 // subqueryCacheKey builds a deterministic string key from an
@@ -20133,17 +20016,16 @@ func charTypeParseOctalEscape(s string) (byte, bool) {
 
 // charTypeDisplayForm returns the PostgreSQL charout() display form for a byte value:
 // - Byte 0 → "" (null byte → empty, matching PostgreSQL's chartotext behavior)
-// - Printable ASCII (32-126) → single character
-// - Non-printable → \NNN (3-digit octal escape)
+// - ASCII → single character
+// - with the high bit → \NNN (3-digit octal escape)
 // M0097-0003.
 func charTypeDisplayForm(b byte) string {
 	if b == 0 {
 		return ""
 	}
-	if b >= 32 && b <= 126 {
+	if b < 0x80 {
 		return string([]byte{b})
 	}
-	// Non-printable: format as \NNN octal.
 	return fmt.Sprintf("\\%03o", b)
 }
 
@@ -20157,6 +20039,13 @@ func charTypeDisplayForm(b byte) string {
 // user; built-in schemas (pg_catalog/information_schema/public) always exist,
 // user schemas are confirmed via the schema registry (empty schemas included).
 func searchPathSchemas(ctx *Context) []string {
+	out, _ := searchPathWithTemp(ctx, "")
+	return out
+}
+
+// searchPathWithTemp is preprocessNamespacePath: temp stands for pg_temp in the
+// path; tempMissing reports pg_temp as the first schema when temp is "".
+func searchPathWithTemp(ctx *Context, temp string) (out []string, tempMissing bool) {
 	searchPath := `"$user", public` // default
 	if ctx != nil && ctx.GetSetting != nil {
 		if v, ok := ctx.GetSetting("search_path"); ok {
@@ -20164,8 +20053,14 @@ func searchPathSchemas(ctx *Context) []string {
 		}
 	}
 	user := "postgres"
-	var out []string
 	for _, s := range misc.SearchPath(searchPath) {
+		if s == "pg_temp" {
+			if temp == "" {
+				tempMissing = tempMissing || len(out) == 0
+				continue
+			}
+			s = temp
+		}
 		if s == "$user" {
 			s = user
 		}
@@ -20176,7 +20071,7 @@ func searchPathSchemas(ctx *Context) []string {
 			continue
 		}
 		switch s {
-		case "pg_catalog", "information_schema", "public":
+		case "pg_catalog", "information_schema", "public", temp:
 			out = append(out, s)
 			continue
 		}
@@ -20187,7 +20082,31 @@ func searchPathSchemas(ctx *Context) []string {
 			}
 		}
 	}
-	return out
+	return out, tempMissing
+}
+
+// fetchSearchPath is fetch_search_path. It makes the temporary schema of the
+// session when new objects would go there, which PREPARE TRANSACTION refuses.
+func fetchSearchPath(ctx *Context, includeImplicit bool) []string {
+	temp := ownTempSchema(ctx)
+	path, missing := searchPathWithTemp(ctx, temp)
+	if missing {
+		if im, ok := underlyingInMemory(ctx.Catalog); ok && im.EnsureTempNamespace(sessionTempOwner(ctx)) != 0 {
+			MarkSessionAccessedTempNamespace(ctx)
+			temp = ownTempSchema(ctx)
+			path, _ = searchPathWithTemp(ctx, temp)
+		}
+	}
+	if !includeImplicit {
+		return path
+	}
+	if !slices.Contains(path, "pg_catalog") {
+		path = append([]string{"pg_catalog"}, path...)
+	}
+	if temp != "" && !slices.Contains(path, temp) {
+		path = append([]string{temp}, path...)
+	}
+	return path
 }
 
 // RegObjectSchemaVisible reports whether schema is visible for reg*-cast
@@ -20246,7 +20165,7 @@ func currentDatabaseName(ctx *Context) string {
 }
 
 func currentSchemaFromSearchPath(ctx *Context) (Datum, error) {
-	schemas := searchPathSchemas(ctx)
+	schemas := fetchSearchPath(ctx, false)
 	if len(schemas) == 0 {
 		return NullDatum, nil
 	}
@@ -20257,19 +20176,7 @@ func currentSchemaFromSearchPath(ctx *Context) (Datum, error) {
 // text array literal (name[]). When includeImplicit is true, the implicitly
 // searched pg_catalog is prepended unless already explicitly present.
 func currentSchemasArray(ctx *Context, includeImplicit bool) (Datum, error) {
-	schemas := searchPathSchemas(ctx)
-	if includeImplicit {
-		hasPgCatalog := false
-		for _, s := range schemas {
-			if s == "pg_catalog" {
-				hasPgCatalog = true
-				break
-			}
-		}
-		if !hasPgCatalog {
-			schemas = append([]string{"pg_catalog"}, schemas...)
-		}
-	}
+	schemas := fetchSearchPath(ctx, includeImplicit)
 	if len(schemas) == 0 {
 		return NewStringDatum("{}"), nil
 	}
@@ -20437,7 +20344,11 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	// cannot be applied as a post-hoc truncation of an already-parsed value.
 	// unimplemented_feat #5(d-iv).
 	if x.Typmod != 0 && x.TargetType == "interval" {
-		return applyIntervalCastTypmod(ctx, v, x.Typmod, x.Pos())
+		pos := x.Pos()
+		if lit, ok := x.Operand.(*optimizer.StringConst); ok {
+			pos = lit.Pos() // interval_in reports the literal
+		}
+		return applyIntervalCastTypmod(ctx, v, x.Typmod, pos)
 	}
 	if strings.HasSuffix(x.TargetType, "[]") && v.Kind == KindString {
 		if from := strings.ToLower(castSourceVector(x, v)); from != "" {
@@ -20594,6 +20505,12 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	if to, isArray := strings.CutSuffix(castTargetType, "[]"); isArray && !v.IsNull() && castNeedsElementType(x.SourceType, to) {
 		text, err := castArrayElements(ctx, string(v.AppendValueText(nil)), strings.TrimSuffix(x.SourceType, "[]"), to, x.Pos())
 		return NewStringDatum(text), err
+	}
+	if x.SourceType == "char" && int4TypeName(castTargetType) && v.Kind == KindString {
+		in, isCast := x.Operand.(*optimizer.CastExpr) // char(n) has a length
+		if t, _ := optimizer.ExprResultType(x.Operand); len(t.Args) == 0 && !(isCast && in.Typmod > 0) {
+			return charToInt4(v), nil
+		}
 	}
 	result, err := evalCastTyped(v, castTargetType, x.SourceType, castErrPos(x), ctx)
 	if ee, ok := err.(*ExecError); ok && x.Compared && ee.Code == "22008" {
@@ -20914,56 +20831,6 @@ func RegtypeName(cat catalog.Catalog, oid uint32, qualify func(schema string) bo
 	return strconv.FormatUint(uint64(oid), 10)
 }
 
-// formatIntervalTypmod renders the suffix intervaltypmodout produces for a
-// packed INTERVAL_TYPMOD (timestamp.c:1065): the range spelling with a leading
-// space (" year to month", " second") plus the precision "(p)" when a SECOND(p)
-// precision is declared, or "" for a bare/full-range interval. The field bit
-// positions are datetime.h's MONTH=1, YEAR=2, DAY=3, HOUR=10, MINUTE=11,
-// SECOND=12 — the same values pgdatetime.AdjustIntervalForTypmod and the
-// parser's intervalFieldTypmodBit use. M0119-0006 (63rd slice).
-func formatIntervalTypmod(typmod int64) string {
-	if typmod < 0 {
-		return ""
-	}
-	fields := int((typmod >> 16) & 0x7FFF)
-	precision := int(typmod & 0xFFFF)
-	fieldstr := ""
-	switch fields {
-	case 1 << 2:
-		fieldstr = " year"
-	case 1 << 1:
-		fieldstr = " month"
-	case 1 << 3:
-		fieldstr = " day"
-	case 1 << 10:
-		fieldstr = " hour"
-	case 1 << 11:
-		fieldstr = " minute"
-	case 1 << 12:
-		fieldstr = " second"
-	case (1 << 2) | (1 << 1):
-		fieldstr = " year to month"
-	case (1 << 3) | (1 << 10):
-		fieldstr = " day to hour"
-	case (1 << 3) | (1 << 10) | (1 << 11):
-		fieldstr = " day to minute"
-	case (1 << 3) | (1 << 10) | (1 << 11) | (1 << 12):
-		fieldstr = " day to second"
-	case (1 << 10) | (1 << 11):
-		fieldstr = " hour to minute"
-	case (1 << 10) | (1 << 11) | (1 << 12):
-		fieldstr = " hour to second"
-	case (1 << 11) | (1 << 12):
-		fieldstr = " minute to second"
-	case 0x7FFF:
-		fieldstr = ""
-	}
-	if precision != 0xFFFF {
-		return fmt.Sprintf("%s(%d)", fieldstr, precision)
-	}
-	return fieldstr
-}
-
 // typeNamesWithTypmodMinusOne are the types that format_type(oid, -1) names
 // otherwise than format_type(oid, NULL), as "character" means character(1).
 var typeNamesWithTypmodMinusOne = map[int64]string{
@@ -21257,7 +21124,7 @@ func formatTypeOID(typeOID, typmod int64) string {
 		// interval: atttypmod is the packed INTERVAL_TYPMOD. A bare interval
 		// (typmod -1) is just "interval"; otherwise append the range/precision
 		// qualifier intervaltypmodout renders. M0119-0006 (63rd slice).
-		return "interval" + formatIntervalTypmod(typmod)
+		return "interval" + datetime.IntervalTypmodSQL(typmod)
 	case 1187:
 		// _interval: a bare interval[] column has typmod -1, so this is the
 		// bare element name with the [] suffix. DU-002 slice 70.
@@ -21877,7 +21744,7 @@ func buildFunctionArguments(ctx *Context, r *catalog.Routine, printDefaults bool
 		// deparse-canonical default expression positionally in ArgDefaults.
 		if printDefaults && i < len(r.ArgDefaults) && r.ArgDefaults[i] != "" && argIsInput(r.ArgModes, i) {
 			part.WriteString(" DEFAULT ")
-			part.WriteString(displayOperators(ctx, r.ArgDefaults[i]))
+			part.WriteString(argDefaultText(ctx, r, i))
 		}
 		parts = append(parts, part.String())
 	}
@@ -21998,7 +21865,7 @@ func buildFunctionDef(ctx *Context, r *catalog.Routine) string {
 		// of buildFunctionArguments; output args never have a default).
 		if i < len(r.ArgDefaults) && r.ArgDefaults[i] != "" && argIsInput(r.ArgModes, i) {
 			sb.WriteString(" DEFAULT ")
-			sb.WriteString(displayOperators(ctx, r.ArgDefaults[i]))
+			sb.WriteString(argDefaultText(ctx, r, i))
 		}
 	}
 	sb.WriteString(")\n")
@@ -22400,6 +22267,20 @@ func evalConcat(left, right Datum, pos int, ctx *Context, mode concatMode) (Datu
 	// "operator does not exist" — match that behaviour. M0097-0063.
 	if left.IsNull() || right.IsNull() {
 		return NullDatum, nil
+	}
+	if mode == concatTSVector {
+		v, err := tsearch.ParseVector(left.StringValue())
+		if err != nil {
+			return NullDatum, tsError(err, pos)
+		}
+		w, err := tsearch.ParseVector(right.StringValue())
+		if err != nil {
+			return NullDatum, tsError(err, pos)
+		}
+		if v, err = v.Concat(w); err != nil {
+			return NullDatum, tsError(err, pos)
+		}
+		return NewStringDatum(v.String()), nil
 	}
 	leftIsStr := left.Kind == KindString || left.Kind == KindBytes
 	rightIsStr := right.Kind == KindString || right.Kind == KindBytes

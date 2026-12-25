@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -112,6 +113,9 @@ func (a argTyper) expr(e Expr) uint32 {
 			return a.operator(name, a.typeOf(x.Left), a.typeOf(x.Right))
 		}
 	case *CaseExpr:
+		if x.PlaceHolder {
+			return a.typeOf(x.Whens[0].Then)
+		}
 		rest := make([]Expr, 0, len(x.Whens)+1)
 		if x.Else != nil {
 			rest = append(rest, x.Else)
@@ -210,9 +214,27 @@ func (a argTyper) call(x *FuncCall) uint32 {
 			return t.OID
 		}
 	}
-	cd, p := a.c.FuncCandidate(schema, name, types)
+	cd, p := a.c.FuncCandidate(schema, name, types, false)
 	if cd == nil {
 		return 0
 	}
 	return a.c.EnforceGenericTypeConsistency(types, cd.Args[:len(types)], p.RetType)
+}
+
+// collectVariadic makes one array of the last arguments of a call of ua, as
+// ParseFuncOrColumn does, unless they are given as an array or the parameter is
+// VARIADIC "any".
+func collectVariadic(ua *catalog.UserAggregate, args []Expr, given bool, pos int) ([]Expr, bool, error) {
+	n := len(ua.ArgTypes)
+	if !ua.Variadic || n == 0 || strings.Trim(ua.ArgTypes[n-1], `"`) == "any" || len(args) < n {
+		return args, false, nil
+	}
+	if given {
+		return args, true, nil
+	}
+	array := &FuncCall{pos: pos, Name: "array_construct", Args: slices.Clone(args[n-1:])}
+	if err := coerceCommonTypeArgs(array); err != nil {
+		return nil, false, err
+	}
+	return append(slices.Clone(args[:n-1]), array), true, nil
 }

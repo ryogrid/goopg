@@ -322,7 +322,7 @@ func evalPgReplicationSlotAdvance(x *optimizer.FuncCall, slot SlotView, ctx *Con
 	target, err := parsePgLSN(lsnD.StringValue())
 	if err != nil {
 		return Datum{}, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type pg_lsn: %q", lsnD.StringValue())}
+			Message: fmt.Sprintf("invalid input syntax for type pg_lsn: \"%s\"", lsnD.StringValue())}
 	}
 	if target == 0 {
 		return Datum{}, &ExecError{Code: "22023", Message: "invalid target WAL LSN"}

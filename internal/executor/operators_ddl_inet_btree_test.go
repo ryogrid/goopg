@@ -136,13 +136,13 @@ var inetKeyOrderCorpus = []string{
 // btreeKeyTypeRejectionError, and the pre-existing scalar types must stay
 // accepted (the corpus below would regress them if the allow-list shrank).
 func TestSupportedBTreeKeyTypeAcceptsInet(t *testing.T) {
-	for _, typ := range []string{"inet", "cidr", "int4", "int8", "numeric", "text", "int2", "bool", "bytea"} {
+	for _, typ := range []string{"inet", "cidr", "int4", "int8", "numeric", "text", "int2", "bool", "bytea", "jsonb"} {
 		if !isSupportedBTreeKeyType(typ) {
 			t.Errorf("isSupportedBTreeKeyType(%q) = false, want true", typ)
 		}
 	}
 	// Non-vacuity: types with no btree opclass in PG must stay rejected.
-	for _, typ := range []string{"box", "point", "json", "jsonb"} {
+	for _, typ := range []string{"box", "point", "json"} {
 		if isSupportedBTreeKeyType(typ) {
 			t.Errorf("isSupportedBTreeKeyType(%q) = true, want false", typ)
 		}

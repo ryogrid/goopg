@@ -1,0 +1,433 @@
+-- Text search: configurations, dictionaries, the default parser and tsvector.
+select 'b:3a a:1,2B,2 ''c d'':4* e\ f'::tsvector, tsvector 'x y x', '  '::tsvector;
+            tsvector            | tsvector | tsvector 
+--------------------------------+----------+----------
+ 'a':1,2B 'b':3A 'c d':4A 'e f' | 'x' 'y'  | 
+(1 row)
+
+select 'a:0'::tsvector;
+ERROR:  wrong position info in tsvector: "a:0"
+LINE 1: select 'a:0'::tsvector;
+               ^
+select 'a:'::tsvector;
+ERROR:  syntax error in tsvector: "a:"
+LINE 1: select 'a:'::tsvector;
+               ^
+select 'a\'::tsvector;
+ERROR:  there is no escaped character: "a\"
+LINE 1: select 'a\'::tsvector;
+               ^
+select ':1'::tsvector;
+ tsvector 
+----------
+ ':1'
+(1 row)
+
+select 'a b'::tsvector || 'b:1 c:2A'::tsvector, 'a:3 b:2'::tsvector || 'b:1 c:2A', pg_typeof('a b'::tsvector || 'c');
+     ?column?     |       ?column?       | pg_typeof 
+------------------+----------------------+-----------
+ 'a' 'b':1 'c':2A | 'a':3 'b':2,4 'c':5A | tsvector
+(1 row)
+
+select to_tsvector('english', 'The quick brown foxes jumped over 2 lazy dogs''s'), to_tsvector('Cats and dogs'), to_tsvector('simple','The Cats');
+                         to_tsvector                         |   to_tsvector   |   to_tsvector    
+-------------------------------------------------------------+-----------------+------------------
+ '2':7 'brown':3 'dog':9 'fox':4 'jump':5 'lazi':8 'quick':2 | 'cat':1 'dog':3 | 'cats':2 'the':1
+(1 row)
+
+select to_tsvector('nosuch','a');
+ERROR:  text search configuration "nosuch" does not exist
+LINE 1: select to_tsvector('nosuch','a');
+                           ^
+select to_tsvector('english'::regconfig, null), length(to_tsvector('english','a b cats'));
+ to_tsvector | length 
+-------------+--------
+             |      2
+(1 row)
+
+select length('a b c'::tsvector), strip('a:1 b'::tsvector), setweight('a:1,2B b'::tsvector,'A'), setweight('a:1 b:2'::tsvector,'c','{b,NULL}');
+ length |  strip  |   setweight   |  setweight   
+--------+---------+---------------+--------------
+      3 | 'a' 'b' | 'a':1A,2A 'b' | 'a':1 'b':2C
+(1 row)
+
+select setweight('a:1'::tsvector,'x');
+ERROR:  unrecognized weight: 120
+select ts_delete('a:1 b:2 c'::tsvector,'b'), ts_delete('a:1 b:2 c'::tsvector,array['a','c']), ts_filter('a:1A b:2 c:3C,4A'::tsvector,'{a,c}'), tsvector_to_array('b a:1'::tsvector), array_to_tsvector(array['b','a','b']);
+ ts_delete | ts_delete |    ts_filter     | tsvector_to_array | array_to_tsvector 
+-----------+-----------+------------------+-------------------+-------------------
+ 'a':1 'c' | 'b':2     | 'a':1A 'c':3C,4A | {a,b}             | 'a' 'b'
+(1 row)
+
+select array_to_tsvector(array['b',null]);
+ERROR:  lexeme array may not contain nulls
+select array_to_tsvector(array['b','']);
+ERROR:  lexeme array may not contain empty strings
+create temp table t(id int, c char(10), v varchar, d text, tv tsvector);
+CREATE TABLE
+insert into t values (1,'running ','runs','ran', 'zz a:1'),(2,'00642','00642','00642', to_tsvector('english','the runner''s running shoes'));
+INSERT 0 2
+select id, to_tsvector('english',c), to_tsvector('english',v), to_tsvector(d), tv, length(tv) from t;
+ id | to_tsvector | to_tsvector | to_tsvector |             tv              | length 
+----+-------------+-------------+-------------+-----------------------------+--------
+  1 | 'run':1     | 'run':1     | 'ran':1     | 'a':1 'zz'                  |      2
+  2 | '00642':1   | '00642':1   | '00642':1   | 'run':4 'runner':2 'shoe':5 |      3
+(2 rows)
+
+insert into t(tv) values ('a:0');
+ERROR:  wrong position info in tsvector: "a:0"
+LINE 1: insert into t(tv) values ('a:0');
+                                  ^
+select * from t where tv = 'a:1 zz';
+ id |     c      |  v   |  d  |     tv     
+----+------------+------+-----+------------
+  1 | running    | runs | ran | 'a':1 'zz'
+(1 row)
+
+create text search configuration public.custom (copy = pg_catalog.english);
+CREATE TEXT SEARCH CONFIGURATION
+create text search configuration c2 (copy = nosuch);
+ERROR:  text search configuration "nosuch" does not exist
+create text search configuration c2 (copy = nosuch.english);
+ERROR:  schema "nosuch" does not exist
+create text search dictionary sd (template = snowball, language = 'nosuch');
+ERROR:  no Snowball stemmer available for language "nosuch" and encoding "UTF8"
+create text search dictionary sd (template = snowball);
+ERROR:  missing Language parameter
+create text search dictionary sd (template = snowball, language = english, foo = bar);
+ERROR:  unrecognized Snowball parameter: "foo"
+create text search dictionary sd (template = simple, accept = maybe);
+ERROR:  accept requires a Boolean value
+create text search dictionary sd (template = snowball, language = german, stopwords = german);
+CREATE TEXT SEARCH DICTIONARY
+create text search dictionary sd2 (template = simple, accept = false, stopwords = english);
+CREATE TEXT SEARCH DICTIONARY
+alter text search configuration custom alter mapping for asciiword with sd2, sd;
+ALTER TEXT SEARCH CONFIGURATION
+select to_tsvector('custom','Die Häuser and the Katzen'), to_tsvector('public.custom'::regconfig,'laufen');
+     to_tsvector     | to_tsvector 
+---------------------+-------------
+ 'häuser':2 'katz':5 | 'lauf':1
+(1 row)
+
+select 'custom'::regconfig, 'public.custom'::regconfig, 'sd'::regdictionary, 'english_stem'::regdictionary;
+ regconfig | regconfig | regdictionary | regdictionary 
+-----------+-----------+---------------+---------------
+ custom    | custom    | sd            | english_stem
+(1 row)
+
+set default_text_search_config = custom; show default_text_search_config;
+SET
+ default_text_search_config 
+----------------------------
+ public.custom
+(1 row)
+
+select to_tsvector('gehen Bücher');
+    to_tsvector     
+--------------------
+ 'bücher':2 'geh':1
+(1 row)
+
+set default_text_search_config = nosuch;
+ERROR:  invalid value for parameter "default_text_search_config": "nosuch"
+set default_text_search_config to 'pg_catalog.french';
+SET
+select to_tsvector('les chevaux'), set_config('default_text_search_config','german',false), current_setting('default_text_search_config');
+    to_tsvector    |    set_config     |  current_setting  
+-------------------+-------------------+-------------------
+ 'cheval':2 'le':1 | pg_catalog.german | pg_catalog.german
+(1 row)
+
+select oid, cfgname, cfgnamespace::regnamespace, cfgparser from pg_ts_config where oid < 16384 order by 1 limit 4;
+  oid  | cfgname  | cfgnamespace | cfgparser 
+-------+----------+--------------+-----------
+  3748 | simple   | pg_catalog   |      3722
+ 13216 | arabic   | pg_catalog   |      3722
+ 13218 | armenian | pg_catalog   |      3722
+ 13220 | basque   | pg_catalog   |      3722
+(4 rows)
+
+select count(*), sum(oid::int8) from pg_ts_config where oid < 16384;
+ count |  sum   
+-------+--------
+    30 | 387824
+(1 row)
+
+select count(*), sum(mapcfg::int8*maptokentype+mapseqno*mapdict::int8) from pg_ts_config_map where mapcfg < 16384;
+ count |   sum    
+-------+----------
+   570 | 86789426
+(1 row)
+
+select * from pg_ts_dict where oid < 16384 order by oid limit 9;
+  oid  |   dictname    | dictnamespace | dictowner | dicttemplate |               dictinitoption                
+-------+---------------+---------------+-----------+--------------+---------------------------------------------
+  3765 | simple        |            11 |        10 |         3727 | 
+ 13215 | arabic_stem   |            11 |        10 |        13214 | language = 'arabic'
+ 13217 | armenian_stem |            11 |        10 |        13214 | language = 'armenian'
+ 13219 | basque_stem   |            11 |        10 |        13214 | language = 'basque'
+ 13221 | catalan_stem  |            11 |        10 |        13214 | language = 'catalan'
+ 13223 | danish_stem   |            11 |        10 |        13214 | language = 'danish', stopwords = 'danish'
+ 13225 | dutch_stem    |            11 |        10 |        13214 | language = 'dutch', stopwords = 'dutch'
+ 13227 | english_stem  |            11 |        10 |        13214 | language = 'english', stopwords = 'english'
+ 13229 | estonian_stem |            11 |        10 |        13214 | language = 'estonian'
+(9 rows)
+
+select m.maptokentype, m.mapseqno, m.mapdict::regdictionary from pg_ts_config_map m where mapcfg='custom'::regconfig and maptokentype<4 order by 1,2;
+ maptokentype | mapseqno |   mapdict    
+--------------+----------+--------------
+            1 |        1 | sd2
+            1 |        2 | sd
+            2 |        1 | english_stem
+            3 |        1 | simple
+(4 rows)
+
+\dF
+               List of text search configurations
+   Schema   |    Name    |              Description              
+------------+------------+---------------------------------------
+ pg_catalog | arabic     | configuration for arabic language
+ pg_catalog | armenian   | configuration for armenian language
+ pg_catalog | basque     | configuration for basque language
+ pg_catalog | catalan    | configuration for catalan language
+ pg_catalog | danish     | configuration for danish language
+ pg_catalog | dutch      | configuration for dutch language
+ pg_catalog | english    | configuration for english language
+ pg_catalog | estonian   | configuration for estonian language
+ pg_catalog | finnish    | configuration for finnish language
+ pg_catalog | french     | configuration for french language
+ pg_catalog | german     | configuration for german language
+ pg_catalog | greek      | configuration for greek language
+ pg_catalog | hindi      | configuration for hindi language
+ pg_catalog | hungarian  | configuration for hungarian language
+ pg_catalog | indonesian | configuration for indonesian language
+ pg_catalog | irish      | configuration for irish language
+ pg_catalog | italian    | configuration for italian language
+ pg_catalog | lithuanian | configuration for lithuanian language
+ pg_catalog | nepali     | configuration for nepali language
+ pg_catalog | norwegian  | configuration for norwegian language
+ pg_catalog | portuguese | configuration for portuguese language
+ pg_catalog | romanian   | configuration for romanian language
+ pg_catalog | russian    | configuration for russian language
+ pg_catalog | serbian    | configuration for serbian language
+ pg_catalog | simple     | simple configuration
+ pg_catalog | spanish    | configuration for spanish language
+ pg_catalog | swedish    | configuration for swedish language
+ pg_catalog | tamil      | configuration for tamil language
+ pg_catalog | turkish    | configuration for turkish language
+ pg_catalog | yiddish    | configuration for yiddish language
+ public     | custom     | 
+(31 rows)
+
+\dF+ custom
+Text search configuration "public.custom"
+Parser: "pg_catalog.default"
+      Token      | Dictionaries 
+-----------------+--------------
+ asciihword      | english_stem
+ asciiword       | sd2,sd
+ email           | simple
+ file            | simple
+ float           | simple
+ host            | simple
+ hword           | english_stem
+ hword_asciipart | english_stem
+ hword_numpart   | simple
+ hword_part      | english_stem
+ int             | simple
+ numhword        | simple
+ numword         | simple
+ sfloat          | simple
+ uint            | simple
+ url             | simple
+ url_path        | simple
+ version         | simple
+ word            | english_stem
+
+\dFd *simple*
+                        List of text search dictionaries
+   Schema   |  Name  |                        Description                        
+------------+--------+-----------------------------------------------------------
+ pg_catalog | simple | simple dictionary: just lower case and check for stopword
+(1 row)
+
+\dFp
+        List of text search parsers
+   Schema   |  Name   |     Description     
+------------+---------+---------------------
+ pg_catalog | default | default word parser
+(1 row)
+
+\dFt
+                           List of text search templates
+   Schema   |   Name    |                        Description                        
+------------+-----------+-----------------------------------------------------------
+ pg_catalog | ispell    | ispell dictionary
+ pg_catalog | simple    | simple dictionary: just lower case and check for stopword
+ pg_catalog | snowball  | snowball stemmer
+ pg_catalog | synonym   | synonym dictionary: replace word by its synonym
+ pg_catalog | thesaurus | thesaurus dictionary: phrase by phrase substitution
+(5 rows)
+
+select pg_input_is_valid('a:0','tsvector'), pg_input_is_valid('a','tsvector'), * from pg_input_error_info('a:','tsvector');
+ pg_input_is_valid | pg_input_is_valid |            message             | detail | hint | sql_error_code 
+-------------------+-------------------+--------------------------------+--------+------+----------------
+ f                 | t                 | syntax error in tsvector: "a:" |        |      | 42601
+(1 row)
+
+select f, to_tsvector(f, 'cats and dogs') from unnest(array['english','simple']::regconfig[]) f;
+    f    |        to_tsvector        
+---------+---------------------------
+ english | 'cat':1 'dog':3
+ simple  | 'and':2 'cats':1 'dogs':3
+(2 rows)
+
+create function ff(text) returns tsvector language plpgsql immutable as $$ begin return to_tsvector('english', $1); end $$;
+CREATE FUNCTION
+select ff('running dogs'), length(ff('a b dogs cats'));
+       ff        | length 
+-----------------+--------
+ 'dog':2 'run':1 |      3
+(1 row)
+
+copy t(tv) to stdout; 
+'a':1 'zz'
+'run':4 'runner':2 'shoe':5
+drop text search dictionary sd2;
+ERROR:  cannot drop text search dictionary sd2 because other objects depend on it
+DETAIL:  text search configuration custom depends on text search dictionary sd2
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+drop text search dictionary sd;
+ERROR:  cannot drop text search dictionary sd because other objects depend on it
+DETAIL:  text search configuration custom depends on text search dictionary sd
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+select * from pg_ts_parser;
+ oid  | prsname | prsnamespace |  prsstart  |    prstoken    |  prsend  |  prsheadline  |  prslextype  
+------+---------+--------------+------------+----------------+----------+---------------+--------------
+ 3722 | default |           11 | prsd_start | prsd_nexttoken | prsd_end | prsd_headline | prsd_lextype
+(1 row)
+
+select oid, tmplname, tmplnamespace from pg_ts_template order by oid;
+  oid  | tmplname  | tmplnamespace 
+-------+-----------+---------------
+  3727 | simple    |            11
+  3730 | synonym   |            11
+  3733 | ispell    |            11
+  3742 | thesaurus |            11
+ 13214 | snowball  |            11
+(5 rows)
+
+create schema s1; create table s1.tt(a int); create table "Tt"(a int);
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+create text search configuration s1."Cc" (copy = english);
+CREATE TEXT SEARCH CONFIGURATION
+create table w(d text);
+CREATE TABLE
+explain (verbose, costs off) select 'english'::regconfig, 'pg_catalog.pg_class'::regclass, 's1.tt'::regclass, '"Tt"'::regclass, 'english_stem'::regdictionary, 'int4'::regtype, to_tsvector('s1."Cc"'::regconfig, d) from w where to_tsvector('pg_catalog.english'::regconfig, d) is not null;
+                                                                                     QUERY PLAN                                                                                     
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.w
+   Output: 'english'::regconfig, 'pg_class'::regclass, 's1.tt'::regclass, '"Tt"'::regclass, 'english_stem'::regdictionary, 'integer'::regtype, to_tsvector('s1."Cc"'::regconfig, d)
+   Filter: (to_tsvector('english'::regconfig, w.d) IS NOT NULL)
+(3 rows)
+
+set default_text_search_config = english;
+SET
+select set_config('default_text_search_config', 's1."Cc"', false);
+ set_config 
+------------
+ s1."Cc"
+(1 row)
+
+show default_text_search_config;
+ default_text_search_config 
+----------------------------
+ s1."Cc"
+(1 row)
+
+select 's1.nosuch'::regconfig;
+ERROR:  text search configuration "s1.nosuch" does not exist
+LINE 1: select 's1.nosuch'::regconfig;
+               ^
+select 's2.nosuch'::regconfig;
+ERROR:  text search configuration "s2.nosuch" does not exist
+LINE 1: select 's2.nosuch'::regconfig;
+               ^
+select 'a b'::tsvector = 'b a', 'a:1'::tsvector || 'b' || 'c:1';
+ ?column? |    ?column?     
+----------+-----------------
+ t        | 'a':1 'b' 'c':2
+(1 row)
+
+select unnest(array['a b','c:1']::tsvector[]);
+ unnest  
+---------
+ 'a' 'b'
+ 'c':1
+(2 rows)
+
+alter text search configuration custom drop mapping for asciiword;
+ALTER TEXT SEARCH CONFIGURATION
+select to_tsvector('custom', 'cats 2 über');
+  to_tsvector   
+----------------
+ '2':1 'über':2
+(1 row)
+
+alter text search dictionary sd2 (accept = true);
+ALTER TEXT SEARCH DICTIONARY
+alter text search configuration custom add mapping for asciiword with sd2;
+ALTER TEXT SEARCH CONFIGURATION
+select to_tsvector('custom', 'The cats 2 über');
+       to_tsvector       
+-------------------------
+ '2':3 'cats':2 'über':4
+(1 row)
+
+explain (verbose, costs off) select to_tsvector('english', d) from w;
+                   QUERY PLAN                   
+------------------------------------------------
+ Seq Scan on public.w
+   Output: to_tsvector('english'::regconfig, d)
+(2 rows)
+
+select to_tsvector('nosuch', 'x');
+ERROR:  text search configuration "nosuch" does not exist
+LINE 1: select to_tsvector('nosuch', 'x');
+                           ^
+drop text search dictionary sd2;
+ERROR:  cannot drop text search dictionary sd2 because other objects depend on it
+DETAIL:  text search configuration custom depends on text search dictionary sd2
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+drop text search configuration if exists custom, nosuch, nosch.x;
+NOTICE:  text search configuration "nosuch" does not exist, skipping
+NOTICE:  schema "nosch" does not exist, skipping
+DROP TEXT SEARCH CONFIGURATION
+drop text search dictionary simple;
+ERROR:  cannot drop text search dictionary simple because it is required by the database system
+drop text search dictionary nosch.x;
+ERROR:  schema "nosch" does not exist
+create text search dictionary dd (template = simple); create text search configuration c1 (parser = default);
+CREATE TEXT SEARCH DICTIONARY
+CREATE TEXT SEARCH CONFIGURATION
+alter text search configuration c1 add mapping for word, int with dd; create text search configuration c2 (copy = c1);
+ALTER TEXT SEARCH CONFIGURATION
+CREATE TEXT SEARCH CONFIGURATION
+drop text search dictionary dd;
+ERROR:  cannot drop text search dictionary dd because other objects depend on it
+DETAIL:  text search configuration c1 depends on text search dictionary dd
+text search configuration c2 depends on text search dictionary dd
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+drop text search dictionary dd cascade;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to text search configuration c1
+drop cascades to text search configuration c2
+DROP TEXT SEARCH DICTIONARY
+select cfgname from pg_ts_config where cfgname in ('c1', 'c2', 'custom');
+ cfgname 
+---------
+(0 rows)
+

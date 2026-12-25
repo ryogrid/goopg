@@ -57,7 +57,7 @@ func typeDependRows(ctx *Context) (out [][]string) {
 	}
 	for _, r := range im.ListRangeTypes() {
 		if catalog.NamespaceDBOid(r.DBOid) == db {
-			add(typ(r.OID), named(0, r.SubtypeName), 'n')
+			add(typ(r.OID), typ(r.SubtypeOID), 'n')
 			add(typ(r.ArrayOID), typ(r.OID), 'i')
 			add(typ(r.MultirangeOID), typ(r.OID), 'i')
 			add(typ(r.MultirangeArrayOID), typ(r.MultirangeOID), 'i')

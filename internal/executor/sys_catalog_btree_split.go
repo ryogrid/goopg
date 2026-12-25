@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -518,9 +519,50 @@ func mergeSortedSlice(existing [][]byte, newTuple []byte, cmp keyCompareFn) ([][
 	}
 	merged := make([][]byte, 0, len(existing)+1)
 	merged = append(merged, existing[:insertIdx]...)
+	if insertIdx > 0 {
+		merged[insertIdx-1], newTuple = splitSysPosting(existing[insertIdx-1], newTuple, cmp)
+	}
 	merged = append(merged, newTuple)
 	merged = append(merged, existing[insertIdx:]...)
 	return merged, insertIdx
+}
+
+// splitSysPosting splits the posting list prev if the heap TID of newTuple, which
+// comes behind it, belongs inside (_bt_swap_posting). It returns the tuple for the
+// place of prev and the one to insert.
+func splitSysPosting(prev, newTuple []byte, cmp keyCompareFn) (list, item []byte) {
+	if len(prev) <= sysIndexTupleHoff || !nbtree.BTreeTupleIsPosting(prev) || cmp(newTuple[sysIndexTupleHoff:], prev[sysIndexTupleHoff:]) != 0 {
+		return prev, newTuple
+	}
+	off, found, err := nbtree.PostingListOffset(prev, nbtree.PGIndexTupleTID(newTuple))
+	if err != nil || off == 0 || found {
+		return prev, newTuple
+	}
+	list, item, err = nbtree.SwapPosting(newTuple, prev, off)
+	if err != nil {
+		return prev, newTuple
+	}
+	return list, item
+}
+
+// insertSysTupleAt inserts tuple at slot of a catalog index leaf whose data starts
+// at first. The page has a full image in the WAL.
+func insertSysTupleAt(page storage.Page, first, slot uint16, tuple []byte, cmp keyCompareFn) error {
+	var list, prev []byte
+	if slot > first {
+		var err error
+		if prev, err = storage.PageGetItemRawAllowDead(page, slot-1); err != nil {
+			return err
+		}
+		list, tuple = splitSysPosting(prev, tuple, cmp)
+	}
+	if _, err := storage.PageInsertItemRawAt(page, slot, tuple); err != nil {
+		return err
+	}
+	if !bytes.Equal(list, prev) {
+		return storage.PageReplaceItemRaw(page, slot-1, list)
+	}
+	return nil
 }
 
 // errPGBuiltLeaf says that a leaf has tuples of a PostgreSQL server that

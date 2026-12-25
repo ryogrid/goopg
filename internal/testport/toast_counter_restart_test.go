@@ -11,7 +11,7 @@ import (
 const (
 	toastTable  = "CREATE TABLE b (i int, v text); ALTER TABLE b ALTER v SET STORAGE EXTERNAL"
 	toastInsert = "INSERT INTO b SELECT i, repeat(chr(64 + i), 5000) FROM generate_series(%, %+2) i"
-	toastRight  = "SELECT count(*) || ' of ' || (SELECT count(*) FROM b) FROM b WHERE v = repeat(chr(64 + i), 5000)"
+	toastRight  = "SELECT count(*) || ' of ' || (SELECT count(*) FROM b) FROM b WHERE v = repeat(chr((64 + i)::int), 5000)"
 )
 
 // addToastValues stores three more large values and checks all of them.

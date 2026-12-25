@@ -543,10 +543,9 @@ func (c *Conn) startSession(ctx context.Context, enc *encryptionChoice, sendAppn
 		return how
 	}
 
-	fr.PayloadBuffer = alloc.payload
 	c.inbox = newInbox()
 	c.batch, c.next, c.readErr = nil, 0, nil
-	go readLoop(fr, c.inbox)
+	go readLoop(fr.Reader(), c.inbox)
 	c.status, c.async = StatusOK, asyncBusy
 
 	r, err := c.getResult(ctx)

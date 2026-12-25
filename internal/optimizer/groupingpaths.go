@@ -103,6 +103,11 @@ func createGroupingPaths(u *upperRels, aggNode *Aggregate, having Expr, cat cata
 	// when the rel carries rows.
 	if sr := searchedJoinInputRelOf(child); sr != nil && sr.Rows > 0 {
 		seed.Rows = sr.Rows
+		// The rows of the path: an Append of joins of partitions has those of
+		// its members, which are not the estimate of the rel.
+		if pc := upperInputPathCost(child); pc.CostSet && pc.PlanRows > 0 {
+			seed.Rows = pc.PlanRows
+		}
 	}
 
 	// M0146-0005u: `input_rel->cheapest_total_path` (planner.c:7122 — the
@@ -953,7 +958,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 						}
 						cs := newPrebuiltPath(grouped, cNode)
 						cs.ParallelSafe = grouped.ParallelSafeForPath() && cand.ParallelSafe
-						cs.Rows = inputRows
+						cs.Rows = cand.Rows
 						cs.Cost = cand.Cost
 						cs.Pathkeys = candKeys[i]
 						in := cs
@@ -968,7 +973,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 						addAggPath(grouped, &Path{
 							Kind: PathAgg, AggStrategy: AggStrategySorted, Agg: &candSpec,
 							Rel: grouped, Rows: numGroups,
-							Cost: costAggClause(cp, AggStrategySorted, inputRows, in.Cost.Startup, in.Cost.Total,
+							Cost: costAggClause(cp, AggStrategySorted, cs.Rows, in.Cost.Startup, in.Cost.Total,
 								len(candSpec.GroupExprs), numGroups, len(candSpec.Aggs), inWidth, aggClauseCosts(cp, &candSpec, split)),
 							Pathkeys: groupPathkeys, Children: []*Path{in},
 						}, groupAggSearchProducer)
@@ -1208,7 +1213,7 @@ func groupingSetsHashedCost(cp costParams, a *Aggregate, inputRows, inputStartup
 	if !ok {
 		return Cost{}, false
 	}
-	nAggs := len(a.Aggs)
+	nAggs, ac := len(a.Aggs), aggClauseCosts(cp, a, aggSplitSimple)
 	empty := 0
 	for _, set := range a.GroupingSets {
 		if len(set) == 0 {
@@ -1224,19 +1229,19 @@ func groupingSetsHashedCost(cp costParams, a *Aggregate, inputRows, inputStartup
 		}
 		g := float64(perSet[i])
 		if first {
-			cost = costAgg(cp, AggStrategyHashed, inputRows, inputStartup, inputTotal, len(set), g, nAggs, inWidth)
+			cost = costAggClause(cp, AggStrategyHashed, inputRows, inputStartup, inputTotal, len(set), g, nAggs, inWidth, ac)
 			if mixed {
 				// cost_agg AGG_MIXED: the sorted arm's startup plus the
 				// spill tail's startup share (the hashed arm's startup less
 				// its blocking CPU part).
-				blocking := inputTotal + cp.cpuOperatorCost*float64(nAggs)*inputRows +
+				blocking := inputTotal + ac.transPerTuple*inputRows +
 					cp.cpuOperatorCost*float64(len(set))*inputRows
 				cost.Startup = inputStartup + (cost.Startup - blocking)
 			}
 			first = false
 			continue
 		}
-		c := costAgg(cp, AggStrategyHashed, inputRows, 0, 0, len(set), g, nAggs, inWidth)
+		c := costAggClause(cp, AggStrategyHashed, inputRows, 0, 0, len(set), g, nAggs, inWidth, ac)
 		cost.Total += c.Total
 	}
 	if first {
@@ -1245,7 +1250,7 @@ func groupingSetsHashedCost(cp costParams, a *Aggregate, inputRows, inputStartup
 		return Cost{}, false
 	}
 	if empty > 0 {
-		c := costAggSortedRollup(cp, inputRows, 0, 0, 0, float64(empty), nAggs)
+		c := costAggSortedRollup(cp, inputRows, 0, 0, 0, float64(empty), ac)
 		cost.Total += c.Total
 	}
 	return cost, true

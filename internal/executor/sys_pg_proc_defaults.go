@@ -31,6 +31,28 @@ func argDefaultSQL(e parser.Expr, typeName string, typeOID uint32) string {
 	return sql
 }
 
+// argDefaultText is the default of parameter i as pg_get_functiondef shows it.
+func argDefaultText(ctx *Context, r *catalog.Routine, i int) string {
+	sql := r.ArgDefaults[i]
+	e, err := parser.ParseExpr(sql)
+	if err != nil {
+		return displayOperators(ctx, sql)
+	}
+	if c, ok := e.(*parser.CastExpr); ok && i < len(r.ArgTypeOIDs) {
+		// The constant is one of the base type of a domain.
+		funcs := functionCatalog(ctx)
+		if _, constant := c.Operand.(*parser.StringConst); constant && funcs.GetBaseType(r.ArgTypeOIDs[i]) != r.ArgTypeOIDs[i] {
+			cp := *c
+			cp.Type = parser.ObjectName{Name: funcs.GoopgTypeName(funcs.GetBaseType(r.ArgTypeOIDs[i]))}
+			e = &cp
+		}
+	}
+	if text, _, ok := tableExprPrinter(ctx, nil, false).print(e); ok {
+		sql = text
+	}
+	return displayOperators(ctx, sql)
+}
+
 // argDefaultsDatum is proargdefaults. A C function's defaults are stored as
 // PostgreSQL stores them when they are simple constants, so that a PostgreSQL
 // standby can call it; anything else is goopg's own record of the routine.

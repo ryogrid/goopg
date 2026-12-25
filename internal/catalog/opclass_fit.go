@@ -37,3 +37,23 @@ func OpclassAcceptsType(classOID uint32, typeName string) bool {
 	}
 	return true
 }
+
+// DefaultOpclassOID is the built-in default operator class whose input type is typeOID, or 0.
+func DefaultOpclassOID(am, typeOID uint32) uint32 {
+	m, in := strconv.FormatUint(uint64(am), 10), strconv.FormatUint(uint64(typeOID), 10)
+	return seedRowOID(seedPgOpclassRows, func(r []string) bool { return r[1] == m && r[6] == in && r[7] == "t" })
+}
+
+// BuiltinOpclass is a built-in operator class and its input type, or 0.
+func BuiltinOpclass(name string, am uint32) (oid, inType uint32) {
+	m := strconv.FormatUint(uint64(am), 10)
+	oid = seedRowOID(seedPgOpclassRows, func(r []string) bool {
+		if r[1] != m || r[2] != name {
+			return false
+		}
+		in, _ := strconv.ParseUint(r[6], 10, 32)
+		inType = uint32(in)
+		return true
+	})
+	return oid, inType
+}

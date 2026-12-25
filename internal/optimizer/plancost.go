@@ -214,6 +214,19 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 		return out
 	}
 	switch x := n.(type) {
+	case *Values:
+		if len(x.Rows) > 1 { // cost_valuesscan; a single row is a Result
+			perRow += cp.cpuOperatorCost * float64(rows)
+		}
+		out.TotalCost = perRow
+	case *SeqScan:
+		if x.Table == nil || x.Table.Virtual {
+			out.TotalCost = perRow
+			break
+		}
+		pages, tuples := memberSeqScanSize(x, x.Table, false)
+		c := costSeqscan(cp, pages, tuples, 0)
+		out.StartupCost, out.TotalCost = c.Startup, c.Total
 	case *Project:
 		// M0149-0001h1a78a: a Project returning a SELECT-list ProjectSet's
 		// columns unchanged is the ProjectSet's own target list to PG — no
@@ -223,8 +236,17 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 			pc.CostSet = false
 			return pc
 		}
-		out.StartupCost = childStartup
-		out.TotalCost = childTotal + perRow
+		// The level below has computed the target (scanJoinTarget), or this
+		// node has it as its own.
+		c := x.ownTarget.over(cp, Cost{Startup: childStartup, Total: childTotal}, float64(rows))
+		out.StartupCost, out.TotalCost = c.Startup, c.Total
+	case *SubqueryScan:
+		// cost_subqueryscan
+		c := x.ownTarget.over(cp, Cost{Startup: childStartup, Total: childTotal}, float64(rows))
+		if !x.trivial {
+			c.Total += perRow
+		}
+		out.StartupCost, out.TotalCost = c.Startup, c.Total
 	case *ProjectSet:
 		if isSelectListProjectSet(x) {
 			// M0149-0001h1a78a: create_set_projection_path, plus the Result
@@ -267,7 +289,7 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 		// emerges until the input is consumed, so startup is the child's
 		// total (costsize.c, cost_tuplesort).
 		out.StartupCost = childTotal + sortComparisonDisplayCost(cp, rows)
-		out.TotalCost = out.StartupCost + perRow
+		out.TotalCost = out.StartupCost + cp.cpuOperatorCost*float64(rows)
 	case *Aggregate:
 		// Charge cpu_operator_cost per aggregate per input row, as cost_agg
 		// does. A hashed or plain aggregate is blocking; a sorted one streams,
@@ -298,6 +320,23 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 			in := float64(EstimateRows(x.Child))
 			out.StartupCost = st + qs*cp.cpuOperatorCost
 			out.TotalCost = out.StartupCost + (cp.cpuTupleCost+qp*cp.cpuOperatorCost)*in
+			break
+		}
+		if c, ok := filteredSubqueryScanCost(cp, x); ok {
+			init := InitPlanChargeOf(x) // legacyDisplayCostOf adds it
+			out.StartupCost, out.TotalCost = c.Startup-init, c.Total-init
+			break
+		}
+		input := x.Child
+		if p, ok := input.(*Project); ok { // adds the ctid
+			input = p.Child
+		}
+		if scan, ok := input.(*SeqScan); ok && scan.Table != nil && !scan.Table.Virtual {
+			// cost_seqscan charges the qual on every tuple.
+			tuples := float64(EstimateRows(x.Child))
+			qs, qp := qualEvalOps(x.Predicate)
+			out.StartupCost = childStartup + qs*cp.cpuOperatorCost
+			out.TotalCost = childTotal + (qs+qp*tuples)*cp.cpuOperatorCost
 			break
 		}
 		if agg, ok := x.Child.(*Aggregate); ok {
@@ -454,4 +493,20 @@ func legacyDisplayChildren(n Node) []Node {
 		}
 	}
 	return nil
+}
+
+// ModifiesWithoutRows says that n is an INSERT, UPDATE, DELETE or MERGE without
+// RETURNING, which PostgreSQL expects to return no rows.
+func ModifiesWithoutRows(n Node) bool {
+	switch p := n.(type) {
+	case *Insert:
+		return p.Returning == nil
+	case *Update:
+		return p.Returning == nil
+	case *Delete:
+		return p.Returning == nil
+	case *Merge:
+		return p.Returning == nil
+	}
+	return false
 }

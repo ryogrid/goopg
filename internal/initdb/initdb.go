@@ -18,6 +18,7 @@
 package initdb
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -381,8 +382,8 @@ type Options struct {
 	// TextSearchConfig, when non-empty, seeds
 	// default_text_search_config in postgresql.conf as
 	// 'pg_catalog.<value>', mirroring upstream initdb's
-	// -T/--text-search-config (initdb.c:1343-1346, 3347). When empty the
-	// template's commented-out default is left untouched.
+	// -T/--text-search-config (initdb.c:1343-1346, 3347). When empty it
+	// follows from lc_ctype.
 	TextSearchConfig string
 
 	// AllowGroupAccess, when true, relaxes the data directory so the
@@ -1145,12 +1146,11 @@ func Init(opts Options) error {
 	if err := os.WriteFile(hbaPath, buildPgHBAConf(authHost, authLocal), fileperm.File()); err != nil {
 		return fmt.Errorf("goopg init: write %q: %w", hbaPath, err)
 	}
-	// Seed any --text-search-config / --set GUC overrides into the
+	// Seed the text search configuration and any --set GUC overrides into the
 	// just-written postgresql.conf, mirroring upstream initdb's
 	// setup_config (initdb.c). password_encryption is seeded to md5 when an
-	// md5 auth method was chosen (initdb.c:1402-1413). No-op when no
-	// relevant option was given.
-	if err := seedPostgresqlConf(abs, opts.TextSearchConfig, passwordEncryption, opts.AllowGroupAccess, locale.localeGUCSettings(), opts.ExtraGUC); err != nil {
+	// md5 auth method was chosen (initdb.c:1402-1413).
+	if err := seedPostgresqlConf(abs, cmp.Or(opts.TextSearchConfig, textSearchConfigOf(locale.ctype)), passwordEncryption, opts.AllowGroupAccess, locale.localeGUCSettings(), opts.ExtraGUC); err != nil {
 		return fmt.Errorf("goopg init: seed postgresql.conf: %w", err)
 	}
 	// The bootstrap backend initdb runs next reads this postgresql.conf, so a

@@ -334,14 +334,10 @@ col_type_name:
 				   path. `bpchar` spelled directly stays unbounded. A following
 				   typmod alternative simply overwrites Args. */
 				ct := $1
-				if len(ct.ivCol) > 0 {
-					$$ = &typeWithArgs{ct: ct, args: ct.ivCol}
-				} else {
-					$$ = &typeWithArgs{ct: ct, args: implicitCharLen(yylex, $<p>1, ct), quoted: isQuotedIdentAt(yylex, $<p>1)}
-				}
+				$$ = &typeWithArgs{ct: ct, args: implicitCharLen(yylex, $<p>1, ct), quoted: isQuotedIdentAt(yylex, $<p>1)}
 			}
 	/* `interval(3)` is not a plain typmod: legacy packs the precision together
-	   with the full range mask (packIntervalColumnTypmod). */
+	   with the full range mask (packIntervalTypmod). */
 	| col_type_name '(' ICONST ')' opt_array_tail               { tw := $1.(*typeWithArgs); tw.args = colTypmodArgs(tw, int64($3)); tw.ct = tw.ct.withArrays($5); $$ = tw }
 	| col_type_name '(' ICONST ',' ICONST ')' opt_array_tail    { tw := $1.(*typeWithArgs); tw.args = []int64{int64($3), int64($5)}; tw.ct = tw.ct.withArrays($7); $$ = tw }
 	/* The array brackets come AFTER the typmod (`char(10)[]`), which
@@ -1894,6 +1890,13 @@ fn_param_name:
 fn_type:
 		col_type_name   { $$ = $1 }
 	| TRIGGER           { $$ = &typeWithArgs{ct: castType{name: "trigger"}} }
+	| column_type_ref '%' TYPE_P   { $$ = &typeWithArgs{ct: castType{name: typeOfColumn($1)}, column: $1} }
+
+/* func_type's type_function_name attrs, of a column. An unreserved keyword as the first
+   name, which PostgreSQL takes, conflicts with the attributes after the last type. */
+column_type_ref:
+		IDENT '.' ColId                             { $$ = []string{$1, $3} }
+	| IDENT '.' ColId '.' ColId                     { $$ = []string{$1, $3, $5} }
 
 fn_arg_mode:
 		IN_P        { $$ = int(FuncArgIn) }
@@ -2529,7 +2532,7 @@ type_field_list:
    parseCreateType's inner scan does. */
 type_field:
 		ColId col_type_name opt_field_collate
-			{ $$ = NewTypeField($1, rawTypeSpan(yylex, $<p>2), $3) }
+			{ $$ = NewTypeField($1, typeSpelling(yylex, $2, $<p>2), $3) }
 
 opt_field_collate:
 		/* empty */          { $$ = "" }
@@ -2562,6 +2565,7 @@ type_opt_name:
 type_opt_value:
 		ColId                           { $$ = []TypeOption{{Kind: 'n', Value: lowerIdent($1)}} }
 	| ColId '(' opt_func_args ')'       { $$ = []TypeOption{{Kind: 'n', Value: rawTypeSpan(yylex, $<p>1)}} }
+	| words_type_name                   { $$ = []TypeOption{{Kind: 'n', Value: rawTypeSpan(yylex, $<p>1)}} }
 	| ColId '.' ColId                   { $$ = []TypeOption{{Kind: 'n', Schema: lowerIdent($1), Value: lowerIdent($3)}} }
 	| SCONST                            { $$ = []TypeOption{{Kind: 's', Value: $1}} }
 	| signed_iconst                     { $$ = []TypeOption{{Kind: 'i', Value: strconv.FormatInt($1, 10)}} }
@@ -2577,16 +2581,38 @@ range_opt_list:
    other three are object names of which legacy keeps only the last part. */
 range_opt:
 		ColId '=' range_opt_value
-			{ $$ = &kvPair{key: lowerIdent($1), val: rawTypeSpan(yylex, $<p>3), last: $3} }
+			{ $$ = &kvPair{key: lowerIdent($1), val: $3} }
 	/* COLLATION is a type_func_name keyword, not a ColId, so it needs its own
 	   alternative; the other three option names are ordinary identifiers. */
 	| COLLATION '=' range_opt_value
-			{ $$ = &kvPair{key: "collation", val: rawTypeSpan(yylex, $<p>3), last: $3} }
+			{ $$ = &kvPair{key: "collation", val: $3} }
 
 /* `SUBTYPE = int4[]` is a real spelling, so the value takes an array tail;
    the three name-valued options never carry one and ignore it. */
 range_opt_value:
-		qualified_name opt_array_tail    { $$ = qnLastPart($1) }
+		col_type_name    { $$ = typeSpelling(yylex, $1, $<p>1) }
+
+/* The type names of gram.y that are more than one word. */
+type_zone:
+		WITH_LA TIME ZONE       { $$ = "" }
+	| WITHOUT_LA TIME ZONE      { $$ = "" }
+
+typmod_list:
+		ICONST                   { $$ = "" }
+	| typmod_list ',' ICONST     { $$ = "" }
+
+words_type_name:
+		DOUBLE_P PRECISION                 { $$ = "" }
+	| BIT VARYING opt_typmod_p             { $$ = "" }
+	| character_word VARYING opt_typmod_p  { $$ = "" }
+	| NATIONAL character_word opt_typmod_p { $$ = "" }
+	| NATIONAL character_word VARYING opt_typmod_p  { $$ = "" }
+	| TIME type_zone                       { $$ = "" }
+	| TIMESTAMP type_zone                  { $$ = "" }
+
+opt_typmod_p:
+		/* empty */             { $$ = "" }
+	| '(' typmod_list ')'       { $$ = "" }
 
 drop_type_stmt:
 		DROP TYPE_P opt_if_exists_drop drop_name_list opt_drop_behavior
@@ -3447,7 +3473,7 @@ alter_type_action:
 		ADD_P VALUE_P opt_if_not_exists SCONST opt_enum_pos
 			{ $$ = altTypeAddValue($3, $4, $5.(*enumPos)) }
 	| RENAME VALUE_P SCONST TO SCONST      { $$ = altTypeRenameValue($3, $5) }
-	| RENAME ATTRIBUTE attr_name TO attr_name opt_drop_behavior
+	| RENAME ATTRIBUTE ColId TO ColId opt_drop_behavior
 			{ $$ = altTypeRenameAttr($3, $5) }
 	| RENAME TO ColId                      { $$ = altTypeRenameTo($3) }
 	| OWNER TO alter_fn_owner              { $$ = altTypeOwner($3) }
@@ -3480,19 +3506,16 @@ attr_cmd_list:
 	| attr_cmd_list ',' attr_cmd       { $$ = append($1, $3) }
 
 attr_cmd:
-		ADD_P ATTRIBUTE attr_name fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("add", $3, rawTypeSpan(yylex, $<p>4), $<p>4, $5, false) }
-	| DROP ATTRIBUTE opt_if_exists_drop attr_name opt_drop_behavior
+		ADD_P ATTRIBUTE ColId fn_type opt_field_collate opt_drop_behavior
+			{ $$ = NewAlterTypeAttrCmd("add", $3, typeSpelling(yylex, $4, $<p>4), $<p>4, $5, false) }
+	| DROP ATTRIBUTE opt_if_exists_drop ColId opt_drop_behavior
 			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", 0, "", $3) }
-	| ALTER ATTRIBUTE attr_name opt_set_data TYPE_P fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("alter", $3, rawTypeSpan(yylex, $<p>6), $<p>6, $7, false) }
+	| ALTER ATTRIBUTE ColId opt_set_data TYPE_P fn_type opt_field_collate opt_drop_behavior
+			{ $$ = NewAlterTypeAttrCmd("alter", $3, typeSpelling(yylex, $6, $<p>6), $<p>6, $7, false) }
 
-/* Legacy reads an attribute name with parseIdent, which takes any TokenIdent —
-   and goopg's lexer emits ONLY as one, so `ADD ATTRIBUTE only int` is legal
-   there while a plain ColId would refuse it. */
+/* ColLabel in gram.y: every keyword can name a column after a dot. */
 attr_name:
-		ColId      { $$ = $1 }
-	| ONLY         { $$ = "only" }
+		as_col_label  { $$ = $1 }
 
 opt_set_data:
 		/* empty */   { }
@@ -3605,6 +3628,7 @@ opt_copy_opts:
 	| WITH '(' copy_opt_list ')'           { $$ = $3 }
 	| '(' copy_opt_list ')'                { $$ = $2 }
 	| WITH copy_trail_list                 { $$ = $2 }
+	| WITH                                 { $$ = []CopyOption(nil) }
 	| copy_trail_list                      { $$ = $1 }
 
 copy_opt_list:

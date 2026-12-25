@@ -278,12 +278,13 @@ func columnDeclaredType(ctx *Context, c catalog.Column) catalog.Type {
 func forgetDomains(ctx *Context) {
 	clear(ctx.domainCheckers)
 	clear(ctx.domainColumns)
+	clear(ctx.tableChecks)
 }
 
 // declaredFieldType is the type of a field of a composite type. A domain keeps
 // its schema: several may have the name.
 func declaredFieldType(ctx *Context, f catalog.CompositeField) catalog.Type {
-	_, _, base, isArray := parseCompositeFieldType(f.ColType)
+	base, args, isArray := splitCompositeFieldType(f.ColType)
 	if ctx != nil && strings.Contains(base, ".") {
 		if im, ok := underlyingInMemory(ctx.Catalog); ok {
 			if _, ok := im.LookupDomain(base, ctx.CurrentDatabaseOid); ok {
@@ -291,7 +292,7 @@ func declaredFieldType(ctx *Context, f catalog.CompositeField) catalog.Type {
 			}
 		}
 	}
-	return catalog.Type{Name: compositeFieldBaseTypeName(base), IsArray: isArray}
+	return catalog.Type{Name: compositeFieldBaseTypeName(base), Args: args, IsArray: isArray}
 }
 
 // validateDomainCheck is validateDomainCheckConstraint: the rows that exist

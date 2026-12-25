@@ -1,0 +1,26 @@
+set default_text_search_config='english';
+select tsquery 'a & (b | !c)', '''foo bar'':AB & x:*'::tsquery;
+create table q(id int, v tsvector, q tsquery, t text);
+insert into q values (1, to_tsvector('The quick brown foxes jumped'), 'fox & jump', 'The quick brown foxes'), (2, 'a:1 b:2', 'a <-> b', 'a b'), (3, null, null, null), (4,'cat:3A','cat:A|dog','cats');
+select id, v @@ q, q @@ v, t @@ q, t @@ 'fox', v @@ 'fox'::tsquery, v @@ to_tsquery('foxes | cats'), t @@ t from q order by id;
+select id from q where v @@ to_tsquery('english','jumping') order by 1;
+select q && 'x', q || 'x', !!q, q <-> 'x', tsquery_phrase(q,'x',3), numnode(q), querytree(q), querytree('!a'::tsquery), numnode('a & b & c') from q order by id;
+select 'a & b'::tsquery @> 'a', 'a'::tsquery <@ 'a & b', 'a & b'::tsquery <@ 'a';
+select 'a'::tsquery < 'b'::tsquery, 'a'::tsquery = 'a', 'a & b'::tsquery > 'a', 'a'::tsquery <> 'b', 'a'::tsquery <= 'a', 'a'::tsvector < 'b'::tsvector, 'a:1'::tsvector >= 'b'::tsvector, tsquery_cmp('a','b'), tsvector_cmp('a','b:1');
+select to_tsquery('the'), plainto_tsquery('The Fat Rats'), phraseto_tsquery('english','The Fat Rats'), websearch_to_tsquery('"fat rats" -cat or dog');
+select to_tsquery('english', 'fat rats');
+select 'a' @@ 'a', 'cats' @@ 'cat'; select 1 @@ 2; select 'a'::tsquery || 1; select !!'a'; select !! 'a & b'::tsquery; select 'a'::tsquery & 'b'::tsquery;
+select to_tsvector('a fat cat') @@@ to_tsquery('cat');
+select to_tsvector('simple','a b') @@ any(array['a'::tsquery,'c']), to_tsvector('simple','a b') @@ all(array['a'::tsquery,'c']);
+prepare s(tsquery) as select id from q where v @@ $1; execute s('cat'); 
+create view vq as select v @@ q as m, !!q as n, q && 'x'::tsquery as o from q; select * from vq;
+select pg_input_is_valid('a b','tsquery'); select * from pg_input_error_info('a b','tsquery');
+insert into q(q) values ('a b'); insert into q(id,q) values (9,'a&b&!c<2>d'); select q from q where id=9; select q::text, q::text::tsquery = q from q where id = 9;
+select id,q from q order by v @@ 'fox', id; select count(*) from q a join q b on a.v @@ b.q;
+create function mt(tsvector, tsquery) returns bool language sql immutable as 'select $1 @@ $2'; select mt('a b','b'), mt('a b','c'); explain (costs off) select mt(v,q) from q where mt(v,'a');
+do $$ declare a tsquery := 'a & b'; r bool; begin r := 'a b'::tsvector @@ a; raise notice '% % %', r, a && 'c', numnode(a); end $$;
+explain (verbose, costs off) select * from q where v @@ 'fox | cat:*' and to_tsvector('english',t) @@ to_tsquery('english','cats');
+explain select * from q where v @@ 'fox | cat:*' and to_tsvector('english',t) @@ to_tsquery('english','cats');
+select 'a'::tsquery is null, coalesce(null, 'b'::tsquery), pg_typeof(numnode('a')), pg_typeof(to_tsquery('x')), pg_typeof(strip('a'));
+select v @@ $1, $2 @@ q from q order by id \bind 'a & b' 'a b' \g
+create table e(q tsquery); insert into e select plainto_tsquery('simple', ''); select *, q && 'x' as a, numnode(q) from e;

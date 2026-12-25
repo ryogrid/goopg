@@ -165,6 +165,17 @@ type lexResult struct {
 // ParseOneSrc parses one fragment with the ORIGINAL SQL text available for
 // raw-span capture (CHECK constraint bodies etc.).
 func ParseOneSrc(src string, toks []Token) ([]Stmt, error) {
+	if short, rows := cutParamRows(toks); rows != nil {
+		if stmts, err := parseTokens(src, short); err != nil {
+			return nil, err
+		} else if addParamRows(stmts, rows) {
+			return stmts, nil
+		}
+	}
+	return parseTokens(src, toks)
+}
+
+func parseTokens(src string, toks []Token) ([]Stmt, error) {
 	l := &lexerState{toks: toks, src: src}
 	l.lastPos = eofPos(toks)
 	l.fragEnd = fragEndPos(src, toks)
@@ -442,6 +453,8 @@ func (l *lexerState) next() lexResult {
 	lower := strings.ToLower(cur.str)
 	if cur.term > 0 && l.i > 0 && l.i <= len(l.toks) && l.toks[l.i-1].Kind == TokenQuotedIdent {
 		lower = l.toks[l.i-1].Value // "Date" is not date
+	} else if lower == "dec" {
+		lower = "decimal"
 	}
 	// gram.y's other typed-literal forms (AexprConst: ConstTypename Sconst,
 	// func_name Sconst, func_name '(' func_arg_list ')' Sconst): a type with

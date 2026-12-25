@@ -249,21 +249,18 @@ func parseExplainJSON(jsonStr string) (planShape, error) {
 }
 
 // walkExplainNode visits every node in the plan tree, recording any
-// Seq Scan / Index Scan / Index Only Scan it encounters. goopg's
-// EXPLAIN JSON renders `Node Type` as a single descriptive string
-// like `"Seq Scan on lineitem"` or
-// `"Index Scan using lineitem_pk on lineitem"` (see
-// `internal/executor/operators_explain.go::describePlan`), so this
-// walker parses that string rather than reading separate
-// `Relation Name` / `Index Name` fields.
+// Seq Scan / Index Scan / Index Only Scan it encounters.
 func walkExplainNode(node map[string]interface{}, out *[]scanEntry) {
 	if node == nil {
 		return
 	}
-	if nt, ok := node["Node Type"].(string); ok {
-		if e, hit := classifyNodeType(nt); hit {
-			*out = append(*out, e)
-		}
+	text := func(key string) string {
+		v, _ := node[key].(string)
+		return v
+	}
+	switch nt := text("Node Type"); nt {
+	case "Seq Scan", "Index Scan", "Index Only Scan":
+		*out = append(*out, scanEntry{NodeType: nt, Table: text("Relation Name"), IndexName: text("Index Name")})
 	}
 	if children, ok := node["Plans"].([]interface{}); ok {
 		for _, ch := range children {
@@ -272,35 +269,6 @@ func walkExplainNode(node map[string]interface{}, out *[]scanEntry) {
 			}
 		}
 	}
-}
-
-// classifyNodeType pattern-matches goopg's `Node Type` strings.
-func classifyNodeType(label string) (scanEntry, bool) {
-	const seqPrefix = "Seq Scan on "
-	if strings.HasPrefix(label, seqPrefix) {
-		rest := label[len(seqPrefix):]
-		// Trailing " (stats)" decoration is harmless metadata.
-		rest = strings.TrimSuffix(rest, " (stats)")
-		return scanEntry{NodeType: "Seq Scan", Table: rest}, true
-	}
-	const idxPrefix = "Index Scan using "
-	if strings.HasPrefix(label, idxPrefix) {
-		rest := label[len(idxPrefix):]
-		// "<idx> on <table>"
-		if onIdx := strings.Index(rest, " on "); onIdx > 0 {
-			return scanEntry{NodeType: "Index Scan", IndexName: rest[:onIdx], Table: rest[onIdx+4:]}, true
-		}
-		return scanEntry{NodeType: "Index Scan", IndexName: rest}, true
-	}
-	const ioPrefix = "Index Only Scan using "
-	if strings.HasPrefix(label, ioPrefix) {
-		rest := label[len(ioPrefix):]
-		if onIdx := strings.Index(rest, " on "); onIdx > 0 {
-			return scanEntry{NodeType: "Index Only Scan", IndexName: rest[:onIdx], Table: rest[onIdx+4:]}, true
-		}
-		return scanEntry{NodeType: "Index Only Scan", IndexName: rest}, true
-	}
-	return scanEntry{}, false
 }
 
 // writeExplainBaselineReport renders the M0054-0002 markdown summary

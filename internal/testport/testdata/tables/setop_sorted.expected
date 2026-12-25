@@ -1,0 +1,197 @@
+-- INTERSECT and EXCEPT are sorted when enable_hashagg is off, when the hash table
+-- does not look like it fits into hash_mem, and never when a column has no order.
+CREATE TABLE a (x int, y text, z numeric);
+CREATE TABLE
+CREATE TABLE b (x int, y text, z int);
+CREATE TABLE
+INSERT INTO a SELECT g % 50, 'k' || g % 7, g % 3 FROM generate_series(1, 2000) g;
+INSERT 0 2000
+INSERT INTO b SELECT g % 40, 'k' || g % 5, g % 4 FROM generate_series(1, 3000) g;
+INSERT 0 3000
+INSERT INTO a VALUES (NULL, NULL, NULL), (NULL, NULL, NULL), (1, NULL, 0);
+INSERT 0 3
+INSERT INTO b VALUES (NULL, NULL, NULL), (1, NULL, 0);
+INSERT 0 2
+ANALYZE a, b;
+ANALYZE
+EXPLAIN (COSTS OFF) SELECT x FROM a INTERSECT SELECT x FROM b;
+     QUERY PLAN      
+---------------------
+ HashSetOp Intersect
+   ->  Seq Scan on b
+   ->  Seq Scan on a
+(3 rows)
+
+SET enable_hashagg = off;
+SET
+EXPLAIN (COSTS OFF) SELECT x FROM a INTERSECT SELECT x FROM b;
+        QUERY PLAN         
+---------------------------
+ SetOp Intersect
+   ->  Sort
+         Sort Key: b.x
+         ->  Seq Scan on b
+   ->  Sort
+         Sort Key: a.x
+         ->  Seq Scan on a
+(7 rows)
+
+EXPLAIN (COSTS OFF) SELECT x, y FROM a INTERSECT ALL SELECT x, y FROM b;
+         QUERY PLAN         
+----------------------------
+ SetOp Intersect All
+   ->  Sort
+         Sort Key: a.x, a.y
+         ->  Seq Scan on a
+   ->  Sort
+         Sort Key: b.x, b.y
+         ->  Seq Scan on b
+(7 rows)
+
+EXPLAIN (COSTS OFF) SELECT x, y FROM a EXCEPT SELECT x, y FROM b ORDER BY 1, 2;
+         QUERY PLAN         
+----------------------------
+ SetOp Except
+   ->  Sort
+         Sort Key: a.x, a.y
+         ->  Seq Scan on a
+   ->  Sort
+         Sort Key: b.x, b.y
+         ->  Seq Scan on b
+(7 rows)
+
+EXPLAIN (COSTS OFF) SELECT x, y FROM a EXCEPT ALL SELECT x, y FROM b ORDER BY 1;
+         QUERY PLAN         
+----------------------------
+ SetOp Except All
+   ->  Sort
+         Sort Key: a.x, a.y
+         ->  Seq Scan on a
+   ->  Sort
+         Sort Key: b.x, b.y
+         ->  Seq Scan on b
+(7 rows)
+
+EXPLAIN (COSTS OFF) SELECT DISTINCT x FROM a EXCEPT SELECT x FROM b;
+           QUERY PLAN            
+---------------------------------
+ SetOp Except
+   ->  Unique
+         ->  Sort
+               Sort Key: a.x
+               ->  Seq Scan on a
+   ->  Sort
+         Sort Key: b.x
+         ->  Seq Scan on b
+(8 rows)
+
+EXPLAIN (COSTS OFF) SELECT x FROM a INTERSECT SELECT x FROM b EXCEPT SELECT z FROM b;
+           QUERY PLAN            
+---------------------------------
+ SetOp Except
+   ->  SetOp Intersect
+         ->  Sort
+               Sort Key: b.x
+               ->  Seq Scan on b
+         ->  Sort
+               Sort Key: a.x
+               ->  Seq Scan on a
+   ->  Sort
+         Sort Key: b_1.z
+         ->  Seq Scan on b b_1
+(11 rows)
+
+SELECT count(*), count(x), sum(x) FROM (SELECT x FROM a INTERSECT SELECT x FROM b) s;
+ count | count | sum 
+-------+-------+-----
+    41 |    40 | 780
+(1 row)
+
+SELECT count(*), count(x), sum(x) FROM (SELECT x FROM a INTERSECT ALL SELECT x FROM b) s;
+ count | count |  sum  
+-------+-------+-------
+  1602 |  1601 | 31201
+(1 row)
+
+SELECT count(*), count(x), sum(x), max(y) FROM (SELECT x, y, z FROM a EXCEPT SELECT x, y, z FROM b) s;
+ count | count |  sum  | max 
+-------+-------+-------+-----
+  1020 |  1020 | 25155 | k6
+(1 row)
+
+SELECT count(*), count(x), sum(x), max(y) FROM (SELECT x, y FROM a EXCEPT ALL SELECT x, y FROM b) s;
+ count | count |  sum  | max 
+-------+-------+-------+-----
+  1772 |  1771 | 44565 | k6
+(1 row)
+
+SELECT x, y, z FROM b EXCEPT SELECT x, y, z FROM a ORDER BY 1, 2, 3 LIMIT 5;
+ x  | y  | z 
+----+----+---
+  3 | k3 | 3
+  7 | k2 | 3
+ 11 | k1 | 3
+ 15 | k0 | 3
+ 19 | k4 | 3
+(5 rows)
+
+CREATE TABLE xids (t xid, n int);
+CREATE TABLE
+INSERT INTO xids VALUES ('1', 1), ('2', 2), ('2', 3);
+INSERT 0 3
+EXPLAIN (COSTS OFF) SELECT t FROM xids INTERSECT SELECT t FROM xids WHERE n > 1;
+          QUERY PLAN           
+-------------------------------
+ HashSetOp Intersect
+   Disabled: true
+   ->  Seq Scan on xids
+         Filter: (n > 1)
+   ->  Seq Scan on xids xids_1
+(5 rows)
+
+SELECT t FROM xids INTERSECT SELECT t FROM xids WHERE n > 1;
+ t 
+---
+ 2
+(1 row)
+
+SET enable_sort = off;
+SET
+EXPLAIN (COSTS OFF) SELECT x FROM a INTERSECT SELECT x FROM b;
+     QUERY PLAN      
+---------------------
+ HashSetOp Intersect
+   Disabled: true
+   ->  Seq Scan on b
+   ->  Seq Scan on a
+(4 rows)
+
+RESET ALL;
+RESET
+SET work_mem = '64kB';
+SET
+SET hash_mem_multiplier = 1;
+SET
+CREATE TABLE big AS SELECT g AS i, repeat('x', 40) || g AS s FROM generate_series(1, 5000) g;
+SELECT 5000
+ANALYZE big;
+ANALYZE
+EXPLAIN (COSTS OFF) SELECT i, s FROM big EXCEPT SELECT i, s FROM big WHERE i > 10;
+             QUERY PLAN             
+------------------------------------
+ SetOp Except
+   ->  Sort
+         Sort Key: big.i, big.s
+         ->  Seq Scan on big
+   ->  Sort
+         Sort Key: big_1.i, big_1.s
+         ->  Seq Scan on big big_1
+               Filter: (i > 10)
+(8 rows)
+
+SELECT count(*) FROM (SELECT i, s FROM big EXCEPT SELECT i, s FROM big WHERE i > 10) t;
+ count 
+-------
+    10
+(1 row)
+

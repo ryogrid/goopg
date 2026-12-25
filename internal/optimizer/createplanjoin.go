@@ -345,6 +345,8 @@ func (in joinInputs) publishedLayout(jt JoinType) outputLayout {
 // this is the single place they meet, so a jointype that reaches a plan through
 // one route and not another is impossible by construction.
 //
+// A noMatch path becomes a LEFT or RIGHT join with Join.NoMatch.
+//
 // The refusal is a producer bug in createplan.go's sense:
 //
 //   - CROSS never reaches a path: `joinIsLegal` builds no SpecialJoinInfo for
@@ -369,10 +371,16 @@ func planJoinTypeFor(p *Path, kind string) JoinType {
 	case parser.JoinSemi:
 		return JoinTypeSemi
 	case parser.JoinAnti:
+		if p.noMatch() {
+			return JoinTypeLeft
+		}
 		return JoinTypeAnti
 	case parser.JoinRightSemi:
 		return JoinTypeRightSemi
 	case parser.JoinRightAnti:
+		if p.noMatch() {
+			return JoinTypeRight
+		}
 		return JoinTypeRightAnti
 	default:
 		var relids uint32
@@ -654,6 +662,7 @@ func createHashJoinPlan(p *Path) (Node, outputLayout) {
 		Right:       in.inner,
 		Predicate:   in.joinPredicate("PathHashJoin", pairs, p.Residual, p.ecClausesLast()),
 		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
 		// M0146-0002: the build side is partial and built cooperatively.
 		ParallelHash: p.ParallelHash,
 		// `HashKeys[0] IS (LeftKey, RightKey), by pointer` (plan.go:840) — the
@@ -784,12 +793,9 @@ func assertParallelAwareJoinIsRunnable(p *Path, j *Join) {
 // was dropped there, so every merge input that needed a sort printed without
 // one (TPC-DS Q44's `Merge Join` directly over two WindowAggs).
 //
-// goopg's `JoinAlgoMerge` operator still sorts both inputs itself into
-// work_mem-bounded runs (`openMergeJoin`); a chunk that arrives already in its
-// order is not re-sorted (`mergeSortedSource.sortChunk`), so the side is
-// sorted once, by the node the plan names. The operator still buffers the
-// side it reads, which PG's nodeMergejoin, streaming its sorted input, does
-// not — ledgered with M0146-0099.
+// The operator reads both inputs row by row in the order they have (Join.InputsSorted).
+// Inputs with text keys, and NULL keys that an outer join has to emit in their place,
+// are still read to the end and sorted by `mergeSortedSource`.
 //
 // Preconditions, each naming the wrong answer it prevents:
 //
@@ -851,12 +857,14 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 		Right:       in.inner,
 		Predicate:   in.joinPredicate("PathMergeJoin", pairs, p.Residual, p.ecClausesLast()),
 		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
 		HashKeys:    pairs,
 		schema:      in.publishedSchema(jt),
 		// The path's mergeclauses — its other equalities are joinqual.
 		MergeKeyCount: len(pairs),
 		// M0148-0001c3a3 slice 4: their compare directions.
 		MergeKeyDesc: append([]bool(nil), p.MergeDesc...),
+		InputsSorted: true, // by the Sort above or by the pathkeys of the input
 	}
 	if len(pairs) > 0 { // none for a FULL JOIN on a constant
 		j.LeftKey, j.RightKey = pairs[0].Left, pairs[0].Right
