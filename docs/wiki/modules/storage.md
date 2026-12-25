@@ -212,7 +212,7 @@ func (f *FSM) DropRelation(rel)
 func RelForkPath(dataDir string, rfn RelFileNode) string
 func WriteFSMFork(path string, freeSpace []uint16) error
 func ReadFSMFork(path string) ([]uint16, error)
-func (f *FSM) FSMSaveForks(dataDir, prevKeys) error / FSMLoadForks(dataDir) error
+func (f *FSM) FSMSaveForks(dataDir) error / FSMLoadForks(dataDir) error
 ```
 
 ### VM (`vm.go`, `vm_fork.go`, `vm_redo.go`)

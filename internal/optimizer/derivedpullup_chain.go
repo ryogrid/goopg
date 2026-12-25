@@ -5,6 +5,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -14,9 +15,9 @@ import (
 // (pull_up_simple_subquery below an outer join). The joins of the body take the
 // place of the operand, after reduce_outer_joins has run over the item as written.
 //
-// Only bodies whose outputs are plain columns are taken: such a column is NULL
-// where its relation is, so that no PlaceHolderVar is needed. For the same reason
-// the row of a subquery on a nullable side is not taken.
+// An output that is not NULL by itself in a row that an outer join has filled with
+// NULLs, such as a constant, is a PlaceHolder above that join (placeHolder). The row of
+// a subquery on a nullable side is not taken.
 //
 // PostgreSQL keeps the WHERE clause of the body in a FromExpr below the join. Here
 // it becomes a part of the condition of the lowest join above it for which that
@@ -31,6 +32,8 @@ type chainLeaf struct {
 	view *catalog.Table  // the innermost view it is in
 	// quals are the conditions that are checked by its scan.
 	quals []parser.Expr
+	// marks says that its tableoid is needed to see whether there is a row.
+	marks bool
 }
 
 func (s *rtableScope) chainLeaf(rv parser.RangeVar) *chainLeaf {
@@ -49,7 +52,12 @@ func planFromLeaf(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, late
 	if leaf.view != nil {
 		defer setViewOwner(cat, leaf.view)()
 	}
+	scope.marks = leaf.marks
 	n, b, err := planScanRangeVar(leaf.rv, leaf.cat, sourceIdx, nil, ps, scope)
+	scope.marks = false
+	if fs, ok := n.(*ForeignScan); ok && leaf.marks {
+		fs.marker = fs.TableoidColumn && !scope.tableoidWants(leaf.rv.Alias, leaf.rv.Name)
+	}
 	if err != nil {
 		return nil, b, err
 	}
@@ -92,8 +100,17 @@ func (c *derivedPullupCandidate) innermostView() *catalog.Table {
 type chainRel struct {
 	alias string
 	names []string // nil if not known
-	// cols are the columns of a pulled subquery in the relations of its body.
-	cols []*parser.ColumnRef
+	// cols are the outputs of a pulled subquery over the relations of its body; nil
+	// for one that the query does not read and that would need a PlaceHolderVar.
+	cols []parser.Expr
+	// holds has the outputs that are not NULL where the relations are.
+	holds []bool
+	// markers are the tables of the body that have a row wherever the body has one.
+	markers []string
+	// cand is the pulled subquery.
+	cand *derivedPullupCandidate
+	// full says that it is for the condition of a FULL JOIN (withoutConstants).
+	full bool
 	// inner marks a relation of a pulled body.
 	inner bool
 }
@@ -169,6 +186,16 @@ func pullUpChain(item parser.FromExpr, query *parser.SelectStmt, where parser.Ex
 	above := conditionsOn(splitParserConjuncts(where, nil), rels)
 	out, anti := reduceOuterJoins(out, above.where(), cat)
 	p.usedTests = above.usedTests(anti, cat)
+	for _, c := range p.cands {
+		for _, h := range c.holders {
+			if h.marker != "" && h.read {
+				p.leaves[h.marker].marks = true
+			}
+			if h.full != "" {
+				p.leaves[h.full].marks = true
+			}
+		}
+	}
 	return out, p, pulled
 }
 
@@ -210,7 +237,7 @@ func (cs aboveConditions) usedTests(anti map[string]bool, cat catalog.Catalog) (
 // conditionsAbove are the conditions on the body c in the WHERE clauses of the
 // queries above it. s is the statement.
 func (c *derivedPullupCandidate) conditionsAbove(s *parser.SelectStmt) aboveConditions {
-	rel := chainRel{alias: c.alias, cols: []*parser.ColumnRef{}}
+	rel := chainRel{alias: c.alias, cols: []parser.Expr{}}
 	for i, t := range c.body.Targets {
 		name, ok := targetOutputName(t)
 		if i < len(c.columns) {
@@ -219,11 +246,7 @@ func (c *derivedPullupCandidate) conditionsAbove(s *parser.SelectStmt) aboveCond
 		if !ok {
 			return nil
 		}
-		cr, isColumn := t.Expr.(*parser.ColumnRef)
-		if !isColumn {
-			name, cr = "", &parser.ColumnRef{}
-		}
-		rel.names, rel.cols = append(rel.names, name), append(rel.cols, cr)
+		rel.names, rel.cols = append(rel.names, name), append(rel.cols, t.Expr)
 	}
 	rels := []chainRel{rel}
 	if c.parent == nil {
@@ -253,6 +276,7 @@ func (p *chainPullup) chain(item parser.FromExpr, owner *derivedPullupCandidate,
 	var rels []chainRel
 	var pulled []int
 	upTo := make([]int, len(joins)) // the relations that the join sees
+	nullsAt := []int{}              // the lowest join that can replace the relation by NULLs
 	for pos := range len(joins) + 1 {
 		rv := item.Base
 		if pos > 0 {
@@ -267,6 +291,9 @@ func (p *chainPullup) chain(item parser.FromExpr, owner *derivedPullupCandidate,
 			pulled = append(pulled, pos)
 		}
 		rels = append(rels, own...)
+		for range own {
+			nullsAt = append(nullsAt, nullingJoin(joins, pos))
+		}
 		if pos == 0 {
 			base = sub
 			continue
@@ -278,14 +305,30 @@ func (p *chainPullup) chain(item parser.FromExpr, owner *derivedPullupCandidate,
 		}
 	}
 	for i, j := range joins {
+		// The condition of the nulling join itself reads the values as they are.
+		for r := range rels[:upTo[i]] {
+			if nullsAt[r] < i {
+				p.nullable(&rels[r])
+				nullsAt[r] = len(joins)
+			}
+		}
 		if j.On == nil {
 			continue
 		}
-		on, ok := chainCondition(j.On, rels[:upTo[i]], cat)
+		seen := rels[:upTo[i]]
+		if j.Type == parser.JoinFull {
+			seen = withoutConstants(seen)
+		}
+		on, ok := chainCondition(j.On, seen, cat)
 		if !ok {
 			return fail()
 		}
 		j.On = on
+	}
+	for r := range rels {
+		if nullsAt[r] < len(joins) {
+			p.nullable(&rels[r])
+		}
 	}
 	out := parser.FromExpr{Base: base.Base, Joins: slices.Clone(base.Joins)}
 	for _, j := range joins {
@@ -302,6 +345,100 @@ func (p *chainPullup) chain(item parser.FromExpr, owner *derivedPullupCandidate,
 		out.Joins = append(out.Joins, *j)
 	}
 	return out, rels, pulled, true
+}
+
+// nullingJoin is the lowest of joins that can replace the operand pos by NULLs, or
+// their number.
+func nullingJoin(joins []*parser.JoinExpr, pos int) int {
+	for i := max(pos-1, 0); i < len(joins); i++ {
+		if operandAt(joins[i:i+1], min(max(pos-i, 0), 1), whereTo{}).nullable {
+			return i
+		}
+	}
+	return len(joins)
+}
+
+// nullable makes the outputs of rel those above an outer join that can replace it by
+// NULLs.
+func (p *chainPullup) nullable(rel *chainRel) {
+	for i, holds := range rel.holds {
+		if !holds || rel.cols[i] == nil {
+			continue
+		}
+		if rel.holds[i] = false; !rel.cand.holders[i].named {
+			rel.cols[i] = nil
+			continue
+		}
+		h := &rel.cand.holders[i]
+		h.from, h.marker = tablesIn(rel.cols[i]), rel.markers[0]
+		for _, m := range rel.markers {
+			if slices.Contains(h.from, m) {
+				h.marker = m
+				break
+			}
+		}
+		if h.from == nil {
+			h.from = rel.cand.leaves
+		}
+		rel.cols[i] = placeHolder(rel.cols[i], h.marker)
+	}
+	rel.markers = nil
+}
+
+// outputHolder tells about an output of a pulled subquery that is a PlaceHolder above
+// an outer join.
+type outputHolder struct {
+	marker string   // the table that tells whether there is a row, "" if it is none
+	from   []string // the relations that it is computed from, ph_eval_at
+	named  bool     // in the query
+	read   bool     // there above the join
+	full   string   // marker for the condition of a FULL JOIN that reads it
+}
+
+// placeHolder is the output e of a subquery above an outer join that can replace it
+// by NULL, a PlaceHolderVar. marker is a table that has a row if the subquery has one.
+func placeHolder(e parser.Expr, marker string) parser.Expr {
+	c := parser.NewCaseExpr(e.Pos(), nil, []parser.CaseWhen{{
+		When: parser.NewIsNullExpr(e.Pos(), parser.NewColumnRef(e.Pos(), []string{marker, "tableoid"}), true),
+		Then: e,
+	}}, nil)
+	c.PlaceHolder = true
+	return c
+}
+
+// withoutConstants is rels for the condition of a FULL JOIN. That has to compare the
+// two sides, so an output that reads no column is made one of its subquery there
+// (REPLACE_WRAP_VARFREE).
+func withoutConstants(rels []chainRel) []chainRel {
+	out := slices.Clone(rels)
+	for r := range out {
+		cols := slices.Clone(out[r].cols)
+		for i, holds := range out[r].holds {
+			if holds && cols[i] != nil && out[r].markers != nil && tablesIn(cols[i]) == nil {
+				cols[i] = placeHolder(cols[i], out[r].markers[0])
+			}
+		}
+		out[r].cols, out[r].full = cols, true
+	}
+	return out
+}
+
+func (r *chainRel) holder(at int) *outputHolder {
+	if r.cand == nil {
+		return nil
+	}
+	return &r.cand.holders[at]
+}
+
+// tablesIn are the relations whose columns e reads, without the markers.
+func tablesIn(e parser.Expr) (out []string) {
+	parserExprHasNode(reflect.ValueOf(e), 0, func(x any) bool {
+		if c, ok := x.(*parser.ColumnRef); ok && c.Column != "tableoid" && !slices.Contains(out, c.Table) {
+			out = append(out, c.Table)
+		}
+		return false
+	})
+	return out
 }
 
 // relationsWritten counts the relations in the FROM list of s, in its subqueries and
@@ -359,7 +496,8 @@ func (p *chainPullup) operand(rv parser.RangeVar, owner *derivedPullupCandidate,
 		return out, []chainRel{rel}, true
 	}
 	p.cands, p.added, p.next = p.cands[:cands], p.added[:added], next
-	rel := chainRel{alias: rv.Alias, names: newQualItem(rv, 0, 0, false, cat).names, inner: inner}
+	item := newQualItem(rv, 0, 0, false, cat)
+	rel := chainRel{alias: rv.Alias, names: item.names, inner: inner}
 	if rel.alias == "" {
 		rel.alias = rv.Name
 	}
@@ -368,6 +506,9 @@ func (p *chainPullup) operand(rv parser.RangeVar, owner *derivedPullupCandidate,
 		p.leaves[name] = &chainLeaf{rv: rv, cat: cat, view: owner.innermostView()}
 		for _, c := range rel.names {
 			rel.cols = append(rel.cols, &parser.ColumnRef{Table: name, Column: c})
+		}
+		if item.table != nil && item.table.View == nil && !item.table.Virtual {
+			rel.markers = []string{name}
 		}
 		owner.leaves = append(owner.leaves, name)
 		rv = parser.RangeVar{Schema: rv.Schema, Name: rv.Name, Alias: name, Subquery: rv.Subquery, Only: rv.Only}
@@ -430,13 +571,17 @@ func (p *chainPullup) subquery(rv parser.RangeVar, owner *derivedPullupCandidate
 	if !ok {
 		return fail()
 	}
-	rel := chainRel{alias: c.alias, inner: inner, cols: []*parser.ColumnRef{}}
+	rel := chainRel{alias: c.alias, inner: inner, cols: []parser.Expr{}, cand: c}
+	for _, r := range rels {
+		rel.markers = append(rel.markers, r.markers...)
+	}
+	tables := buildTableMap(body.FromExprs, cat)
 	for i, t := range body.Targets {
-		cr, isCol := t.Expr.(*parser.ColumnRef)
-		if !isCol {
+		out, ok := asTypedOutput(t.Expr)
+		if !ok {
 			return fail()
 		}
-		col, ok := chainColumn(cr, rels)
+		col, ok := chainCondition(out, rels, nil)
 		if !ok {
 			return fail()
 		}
@@ -447,7 +592,14 @@ func (p *chainPullup) subquery(rv parser.RangeVar, owner *derivedPullupCandidate
 		if !ok {
 			return fail()
 		}
-		rel.names, rel.cols = append(rel.names, name), append(rel.cols, col)
+		holds := !onlyStrict(t.Expr, tables, cat) || !readsNullable(t.Expr, rels)
+		h := outputHolder{named: at.nullable && holds && readsOutput(query, body, c.alias, name, true)}
+		if h.named && rel.markers == nil {
+			return fail()
+		}
+		h.read = h.named && readsOutput(query, body, c.alias, name, false)
+		rel.names, rel.cols, rel.holds = append(rel.names, name), append(rel.cols, col), append(rel.holds, holds)
+		c.holders = append(c.holders, h)
 	}
 	if owner != nil && inner {
 		owner.leaves = append(owner.leaves, c.leaves...)
@@ -539,8 +691,8 @@ func ownColumnRefs(e parser.Expr, cat catalog.Catalog) (map[*parser.ColumnRef]bo
 }
 
 // chainColumn finds the one relation of rels that has the column cr.
-func chainColumn(cr *parser.ColumnRef, rels []chainRel) (*parser.ColumnRef, bool) {
-	var found *parser.ColumnRef
+func chainColumn(cr *parser.ColumnRef, rels []chainRel) (parser.Expr, bool) {
+	var found parser.Expr
 	for _, r := range rels {
 		if cr.Schema != "" {
 			return nil, false
@@ -564,10 +716,116 @@ func chainColumn(cr *parser.ColumnRef, rels []chainRel) (*parser.ColumnRef, bool
 		if r.cols == nil {
 			found = parser.NewColumnRef(cr.Pos(), []string{r.alias, cr.Column})
 		} else {
-			found = parser.NewColumnRef(cr.Pos(), []string{r.cols[at].Table, r.cols[at].Column})
+			switch out := r.cols[at].(type) {
+			case nil:
+				return nil, false
+			case *parser.ColumnRef:
+				found = parser.NewColumnRef(cr.Pos(), []string{out.Table, out.Column})
+			default:
+				if h := r.holder(at); h != nil && h.marker != "" {
+					h.read = true
+				} else if c, ok := out.(*parser.CaseExpr); h != nil && r.full && r.holds[at] && ok && c.PlaceHolder {
+					h.full = r.markers[0]
+				}
+				own, ok := substituteParserColumns(out, func(c *parser.ColumnRef) (parser.Expr, bool) { return c, true })
+				if !ok {
+					return nil, false
+				}
+				found = own
+			}
 		}
 	}
-	return found, found != nil && found.Column != "" && found.Column != "*"
+	if c, ok := found.(*parser.ColumnRef); ok && (c.Column == "" || c.Column == "*") {
+		return nil, false
+	}
+	return found, found != nil
+}
+
+// asTypedOutput is the output e of a subquery as an expression that means the same
+// elsewhere: a literal is text there (resolveTargetListUnknowns).
+func asTypedOutput(e parser.Expr) (parser.Expr, bool) {
+	switch x := e.(type) {
+	case *parser.ParamRef:
+		return nil, false
+	case *parser.StringConst:
+		if x.BitString {
+			return e, true
+		}
+	case *parser.NullConst:
+	default:
+		return e, true
+	}
+	return parser.NewCastExpr(e.Pos(), e, parser.ObjectName{Schema: "pg_catalog", Name: "text"}, nil), true
+}
+
+// onlyStrict is !contain_nonstrict_functions: e is NULL if one of its columns is.
+func onlyStrict(e parser.Expr, tables map[string]*catalog.Table, cat catalog.Catalog) bool {
+	all := func(list ...parser.Expr) bool {
+		return !slices.ContainsFunc(list, func(e parser.Expr) bool { return !onlyStrict(e, tables, cat) })
+	}
+	switch x := e.(type) {
+	case *parser.ColumnRef, *parser.IntegerConst, *parser.NumericConst, *parser.StringConst, *parser.NullConst, *parser.BooleanConst:
+		return true
+	case *parser.BinaryOp:
+		return isStrictOp(x.Op, x.Left, x.Right, tables, cat) && all(x.Left, x.Right)
+	case *parser.UnaryOp:
+		name := map[parser.OpCode]string{parser.OpUnaryNeg: "-", parser.OpUnaryPos: "+", parser.OpBitNot: "~"}[x.Op]
+		return !catalog.NonStrictUserOperatorNamed(cat, name) && all(x.Operand)
+	case *parser.CollateExpr:
+		return all(x.Operand)
+	case *parser.CastExpr:
+		// A domain can refuse NULL, and the function of a user's cast can be not strict.
+		if cat == nil || catalog.TypeNameToOID(x.Type.Name) == 0 {
+			return false
+		}
+		_, isDomain := cat.LookupDomain(x.Type.Name)
+		return !isDomain && all(x.Operand)
+	case *parser.FuncCall:
+		return !strings.Contains(x.Name.Name, "_extract_path") && strictFunction(x, cat) && all(x.Args...)
+	}
+	return false
+}
+
+// readsNullable reports whether e reads a column of rels that is NULL where the
+// relations are.
+func readsNullable(e parser.Expr, rels []chainRel) bool {
+	return parserExprHasNode(reflect.ValueOf(e), 0, func(x any) bool {
+		c, ok := x.(*parser.ColumnRef)
+		if !ok {
+			return false
+		}
+		for _, r := range rels {
+			if at := slices.Index(r.names, c.Column); at >= 0 && (c.Table == "" || c.Table == r.alias) {
+				return r.holds == nil || !r.holds[at]
+			}
+		}
+		return true // a system column
+	})
+}
+
+// readsOutput reports whether the query s, apart from body, a subquery in its FROM
+// list with the given alias, may read the output name of that. With on the ON clauses
+// count too.
+func readsOutput(s, body *parser.SelectStmt, alias, name string, on bool) bool {
+	reads := func(x any) bool {
+		return parserExprHasNode(reflect.ValueOf(x), 0, func(x any) bool {
+			switch x := x.(type) {
+			case *parser.ColumnRef:
+				return (x.Table == "" || x.Table == alias) && (x.Column == name || x.Column == "*" || x.Column == alias)
+			case *parser.StarExpr:
+				return x.Table == "" || x.Table == alias
+			}
+			return false
+		})
+	}
+	item := func(rv parser.RangeVar) bool { return rv.Subquery != nil && rv.Subquery != body && reads(rv.Subquery) }
+	cp := *s
+	cp.From, cp.FromExprs = nil, nil
+	return reads(&cp) || slices.ContainsFunc(s.FromExprs, func(f parser.FromExpr) bool {
+		return item(f.Base) || slices.ContainsFunc(f.Joins, func(j parser.JoinExpr) bool {
+			return item(j.Right) || on && j.On != nil && reads(j.On) || j.Natural || slices.Contains(j.Using, name)
+		})
+	})
 }
 
 // namesRowOf reports whether s may use the row of the relation alias as a value.
@@ -637,7 +895,51 @@ func (s *rtableScope) addChain(p *chainPullup) {
 		s.chain = map[string]*chainLeaf{}
 	}
 	maps.Copy(s.chain, p.leaves)
+	for _, c := range p.cands {
+		for _, h := range c.holders {
+			if h.marker != "" && h.read || h.full != "" {
+				s.holders = append(s.holders, h.from)
+			}
+		}
+	}
 	s.chainNames = p.next
+}
+
+// hasPlaceHolders reports whether a scan returns tableoid for a PlaceHolder.
+func (s *rtableScope) hasPlaceHolders() bool { return s != nil && len(s.holders) > 0 }
+
+// holderCols has a column of each relation that a PlaceHolder is computed from, for
+// those of the query that has bindings.
+func (s *rtableScope) holderCols(bindings []rangeBinding) (out [][]int) {
+	if s == nil {
+		return nil
+	}
+holder:
+	for _, from := range s.holders {
+		var cols []int
+		for _, name := range from {
+			at := slices.IndexFunc(bindings, func(b rangeBinding) bool { return b.chainName == name })
+			if at < 0 {
+				continue holder
+			}
+			cols = append(cols, bindings[at].offset)
+		}
+		out = append(out, cols)
+	}
+	return out
+}
+
+// relsAt are the relations that have the columns cols, or none if one has no relation.
+func relsAt(cols []int, spans []leafSpan) RelSet {
+	var out RelSet
+	for _, c := range cols {
+		at := slices.IndexFunc(spans, func(sp leafSpan) bool { return c >= sp.lo && c < sp.hi })
+		if at < 0 || at >= maxSearchRels {
+			return 0
+		}
+		out |= RelSet(1) << uint(at)
+	}
+	return out
 }
 
 // mayPullUpChain reports whether one of items, what the FROM list of s is planned

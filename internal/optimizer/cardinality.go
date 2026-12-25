@@ -2411,14 +2411,23 @@ func estimateNumGroups(groupExprs []Expr, child Node, inputRows int64) int64 {
 // `pull_var_clause` does not descend into.
 func groupVarsOfExpr(e Expr) ([]*ColumnRef, bool) {
 	var out []*ColumnRef
+	var value []Expr
 	enumerated := walkExprRefs(e, scopeIgnore, exprVisitor{
 		Visit: func(n Expr) bool {
 			if cr, ok := n.(*ColumnRef); ok {
 				out = append(out, cr)
 			}
+			if c, ok := n.(*CaseExpr); ok && c.PlaceHolder {
+				value = append(value, c.Whens[0].Then) // PVC_RECURSE_PLACEHOLDERS
+				return false
+			}
 			return true
 		},
 	})
+	for _, v := range value {
+		vars, all := groupVarsOfExpr(v)
+		out, enumerated = append(out, vars...), enumerated && all
+	}
 	return out, enumerated
 }
 

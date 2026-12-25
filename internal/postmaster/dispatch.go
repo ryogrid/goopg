@@ -3918,7 +3918,7 @@ func executorNoticeFrames(ctx *executor.Context) [][]libpq.ErrorField {
 		out = append(out, []libpq.ErrorField{
 			{Code: libpq.FieldSeverity, Value: "WARNING"},
 			{Code: libpq.FieldSeverityNonLocal, Value: "WARNING"},
-			{Code: libpq.FieldSQLState, Value: "55000"},
+			{Code: libpq.FieldSQLState, Value: "01000"},
 			{Code: libpq.FieldMessage, Value: msg},
 		})
 	}

@@ -493,48 +493,42 @@ func TestForeignScanExplain(t *testing.T) {
 	explain("(COSTS OFF, FORMAT JSON)", "SELECT t FROM a x WHERE id > 3", `[
   {
     "Plan": {
-      "Alias": "x",
-      "Disabled": false,
-      "Memory Conds": "id",
       "Node Type": "Foreign Scan",
       "Operation": "Select",
-      "Plan Rows": 333,
-      "Plan Width": 32,
+      "Parallel Aware": false,
+      "Async Capable": false,
       "Relation Name": "a",
-      "Startup Cost": 100,
-      "Total Cost": 200
+      "Alias": "x",
+      "Disabled": false,
+      "Memory Conds": "id"
     }
   }
 ]`)
-	explain("(COSTS OFF, VERBOSE, FORMAT YAML)", "SELECT t FROM a WHERE id > 3 AND t IS NULL", `- Plan:
-    Alias: "a"
-    Disabled: false
-    Filter: "(a.t IS NULL)"
-    Memory Conds: "id"
-    Memory Rows: 5
+	explain("(COSTS OFF, VERBOSE, FORMAT YAML)", "SELECT t FROM a WHERE id > 3 AND t IS NULL", `- Plan: 
     Node Type: "Foreign Scan"
     Operation: "Select"
-    Output:
-      - "t"
-    Plan Rows: 2
-    Plan Width: 32
+    Parallel Aware: false
+    Async Capable: false
     Relation Name: "a"
     Schema: "rem"
-    Startup Cost: 100
-    Total Cost: 200`)
+    Alias: "a"
+    Disabled: false
+    Output: 
+      - "t"
+    Filter: "(a.t IS NULL)"
+    Memory Conds: "id"
+    Memory Rows: 5`)
 	explain("(COSTS OFF, FORMAT XML)", "SELECT t FROM a WHERE id > 3", `<explain xmlns="http://www.postgresql.org/2009/explain">
   <Query>
     <Plan>
+      <Node-Type>Foreign Scan</Node-Type>
+      <Operation>Select</Operation>
+      <Parallel-Aware>false</Parallel-Aware>
+      <Async-Capable>false</Async-Capable>
+      <Relation-Name>a</Relation-Name>
       <Alias>a</Alias>
       <Disabled>false</Disabled>
       <Memory-Conds>id</Memory-Conds>
-      <Node-Type>Foreign Scan</Node-Type>
-      <Operation>Select</Operation>
-      <Plan-Rows>333</Plan-Rows>
-      <Plan-Width>32</Plan-Width>
-      <Relation-Name>a</Relation-Name>
-      <Startup-Cost>100</Startup-Cost>
-      <Total-Cost>200</Total-Cost>
     </Plan>
   </Query>
 </explain>`)

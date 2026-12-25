@@ -113,6 +113,9 @@ type searchCtx struct {
 	// parameterised inner that needs one of them may sit only under an
 	// outer path that kept its columns (paramOuterKeepsRHS).
 	semiDerivedRHS RelSet
+	// holders has the relations that each PlaceHolder is computed from, ph_eval_at
+	// without outer joins.
+	holders []RelSet
 
 	// joinrels is PG's `root->join_rel_level`: `joinrels[lev]` holds every
 	// RelOptInfo whose relset has exactly `lev` base rels. Index 0 is unused

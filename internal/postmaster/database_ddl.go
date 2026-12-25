@@ -973,7 +973,12 @@ func (s *Server) createDatabaseByFileCopy(oid, srcDB, srcSpc, dstSpc uint32) err
 			return err
 		}
 	}
-	return initdb.CopyDatabaseDirectory(s.cfg.Pool.Manager().DataDir(), srcDB, srcSpc, oid, dstSpc)
+	if err := initdb.CopyDatabaseDirectory(s.cfg.Pool.Manager().DataDir(), srcDB, srcSpc, oid, dstSpc); err != nil {
+		return err
+	}
+	s.cfg.VM.CopyDatabase(srcDB, oid)
+	s.cfg.FSM.CopyDatabase(srcDB, oid)
+	return nil
 }
 
 // registerSystemCatalogsForNewDB registers pg_type/pg_attribute (M0143-0002e,
@@ -1135,6 +1140,8 @@ func (s *Server) removeDatabasePhysicalDirectory(oid uint32) {
 	if dataDir == "" {
 		return
 	}
+	s.cfg.VM.DropDatabase(oid) // the next checkpoint must not write forks there
+	s.cfg.FSM.DropDatabase(oid)
 	_ = initdb.RemovePerDatabaseScaffolding(dataDir, oid)
 }
 

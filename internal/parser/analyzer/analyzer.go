@@ -1553,7 +1553,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				if err := noUnaryOperator(scopeCatalog(ctx), x, opTyp); err != nil {
 					return catalog.Type{}, err
 				}
-				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s requires a numeric operand", x.Op))
+				return catalog.Type{Name: "unknown"}, nil // unaryOperand
 			}
 			return opTyp, nil
 		case parser.OpUnaryPos:
@@ -1561,7 +1561,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				if err := noUnaryOperator(scopeCatalog(ctx), x, opTyp); err != nil {
 					return catalog.Type{}, err
 				}
-				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s requires a numeric operand", x.Op))
+				return catalog.Type{Name: "unknown"}, nil // unaryOperand
 			}
 			return opTyp, nil
 		case parser.OpNot:
@@ -1712,7 +1712,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if l, r := domainBase(scopeCatalog(ctx), leftTyp), domainBase(scopeCatalog(ctx), rightTyp); isNumericLike(l) && isNumericLike(r) {
 				leftTyp, rightTyp = l, r
 			}
-			if hasOwnArithmetic(leftTyp) || hasOwnArithmetic(rightTyp) || isUnknownType(leftTyp) && x.Op == parser.OpSub && (rightTyp.IsArray || strings.HasSuffix(rightTyp.Name, "[]")) {
+			if hasOwnArithmetic(leftTyp) || hasOwnArithmetic(rightTyp) || leftTyp.IsArray || rightTyp.IsArray || strings.HasSuffix(leftTyp.Name, "[]") || strings.HasSuffix(rightTyp.Name, "[]") {
 				return catalog.Type{Name: "unknown"}, nil
 			}
 			if !isNumericLike(leftTyp) || !isNumericLike(rightTyp) {
@@ -1726,7 +1726,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 					ae.Hint = "No operator matches the given name and argument types. You might need to add explicit type casts."
 					return catalog.Type{}, ae
 				}
-				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s requires numeric operands", x.Op))
+				return catalog.Type{Name: "unknown"}, nil // checkArrayOperator
 			}
 			// Return the wider type per the coercion lattice
 			// (int2→int4→int8→numeric→float4→float8), so that

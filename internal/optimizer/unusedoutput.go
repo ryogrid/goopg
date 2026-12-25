@@ -255,6 +255,7 @@ var (
 	starType            = reflect.TypeOf(parser.StarExpr{})
 	indirectionStarType = reflect.TypeOf(parser.IndirectionStar{})
 	columnRefType       = reflect.TypeOf(parser.ColumnRef{})
+	funcCallType        = reflect.TypeOf(parser.FuncCall{})
 	rangeVarType        = reflect.TypeOf(parser.RangeVar{})
 )
 
@@ -302,7 +303,12 @@ func (u *outputUses) walk(v reflect.Value, depth int) {
 			u.all = true
 			return
 		}
+		// count(*) cannot be column count of a row.
+		call := v.Type() == funcCallType && (v.FieldByName("Star").Bool() || v.FieldByName("Args").Len() != 1)
 		for i := 0; i < v.NumField(); i++ {
+			if call && v.Type().Field(i).Name == "Name" {
+				continue
+			}
 			u.walk(v.Field(i), depth+1)
 		}
 	case reflect.Slice, reflect.Array:

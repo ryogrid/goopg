@@ -43,7 +43,9 @@ func sysBtreeAttrLayouts(indexOID uint32) ([]keyAttrLayout, bool) {
 	switch indexOID {
 	case pgProcPronameArgsNspIndexOID: // (proname, proargtypes oidvector, pronamespace)
 		return []keyAttrLayout{{name: true}, {varlena: true, align: 4}, {length: 4, align: 4}}, true
-	case pgNamespaceNspnameIndexOID, pgAuthidRolnameIndexOID, pgDatabaseDatnameIndexOID:
+	case pgNamespaceNspnameIndexOID, pgAuthidRolnameIndexOID, pgDatabaseDatnameIndexOID,
+		pgExtensionNameIndexOID, pgEventTriggerEvtnameIndexOID, pgFdwNameIndexOID, pgForeignServerNameIdx,
+		pgLanguageNameIndexOID, pgPublicationPubnameIndexOID, pgTablespaceSpcnameIndexID:
 		return []keyAttrLayout{{name: true}}, true
 	}
 	types, ok := sysBtreeKeyTypes(indexOID)
