@@ -1894,7 +1894,7 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 			return hasEntry(columns, e)
 		}
 		if !member {
-			return returns(x, e)
+			return returns(x, e) || hasEntry(columns, e)
 		}
 		return slices.ContainsFunc(appendParents(x), func(p *SetOp) bool { return p.RTID == e.Column.RTID && p.RTID != 0 })
 	}
