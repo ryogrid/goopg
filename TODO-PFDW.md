@@ -456,6 +456,13 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P17-105 A Parallel Index Scan or Parallel Index Only Scan returns rows twice while another session inserts into the table, also if that is rolled back: the participants claim leaves by block number, so the right page of a split is claimed again. PostgreSQL has one shared position (`_bt_parallel_seize`)
 - [x] P18-67 (done) Quoted numbers as arguments of built-in functions were not converted: `repeat('ab', '2')` was NULL, `make_date('2020', '1', '1')` another date
 - [x] P18-65 (done) The WINDOW clause was ignored in a view and in expressions such as `ORDER BY array[row_number() OVER w]`
+- [x] P18-63 (done) A LATERAL item could not name a table on the other side of a parenthesized join
+- [x] P18-64 (done) Names in FROM and USING of an UPDATE or DELETE in WITH were not checked
+- [x] P18-66 (done) LATERAL items in FROM and USING of UPDATE and DELETE of foreign tables
+- [x] P18-68 (done) A view over a FULL JOIN whose condition cannot be merged or hashed got wrong or missing columns
+- [x] P18-69 (done) Invalid literals in DEFAULT, generated columns, policies, WHEN and defaults of parameters were accepted, and the statement that used them failed
+- [x] P18-70 (done) `WITH w1 AS (UPDATE ... RETURNING id) SELECT w FROM w1, b` was refused: column reference "w" is ambiguous
+- [ ] P18-71 Built-in functions that goopg does not have (not part of postgres_fdw): `jsonb_set`, `jsonb_insert`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_path_query`, `json_object`, `json(b)_array_elements(_text)`, `json(b)_each(_text)`, `json(b)_object_keys`, `json(b)_populate_record`, `ts_rank`, `area`, `quote_nullable`; the list is not complete. Checked with 20 statements over a foreign table that is stored in goopg (conditions, lists, joins, UPDATE, DELETE, INSERT ... SELECT): each fails with "does not exist" or "not supported", from the coordinator or from the shard, no condition is left out and no row is changed
 - [x] P17-106 (done) `sum` and `avg` of bigint wrapped around at 64 bits without an error
 - [x] P17-100 (done) A pushed-down join under a subquery or view did not fetch a column that only a condition of the query reads which is checked in a LATERAL subquery beside it: the column was NULL there and rows were lost
 - [x] P17-99 (done) `SELECT k FROM (SELECT count(*) AS k, max(s) AS s FROM t EXCEPT SELECT …) x`: an aggregate that is not read above was dropped although EXCEPT, INTERSECT or UNION compares it, or the statement of the subquery reads it from its WITH query
