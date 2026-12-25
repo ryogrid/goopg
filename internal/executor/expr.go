@@ -15095,6 +15095,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e1 != nil || e2 != nil || s.IsNull() || sub.IsNull() {
 				return NullDatum, cmp.Or(e1, e2)
 			}
+			if s.Kind == KindBytes && sub.Kind == KindBytes { // byteapos
+				return NewIntDatum(int64(bytes.Index(s.BytesValue(), sub.BytesValue()) + 1)), nil
+			}
 			idx := strings.Index(s.StringValue(), sub.StringValue())
 			if idx < 0 {
 				return Datum{Kind: KindInt, Int: 0}, nil
@@ -15576,15 +15579,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				if !v.IsNull() {
 					sv := v.StringValue()
-					if len(sv) == 0 || sv[0] != '{' {
+					if !isArrayLiteralText(sv) {
 						return Datum{}, &ExecError{Code: "42809",
 							Message: "VARIADIC argument must be an array",
 							Pos:     x.Pos()}
 					}
-					elems := parseTextArray(sv)
-					for _, e := range elems {
-						args = append(args, NewStringDatum(e))
-					}
+					args = append(args, expandArrayDatum(v)...)
 				}
 				// If v is NULL, args stays empty → format string must not use any args.
 			} else {
@@ -19893,11 +19893,11 @@ func quoteQualifiedIdentifier(qualifier, ident string) string {
 	return pgQuoteIdent(qualifier) + "." + pgQuoteIdent(ident)
 }
 
-// isArrayLiteralText reports whether s is a PostgreSQL array literal of the
-// canonical `{...}` form. Used to route the @>/<@/&& operators to anyarray
+// isArrayLiteralText reports whether s is a PostgreSQL array literal. Used to route
+// the @>/<@/&& operators to anyarray
 // set semantics rather than geometric box semantics (design 0118-0139).
 func isArrayLiteralText(s string) bool {
-	return len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}'
+	return len(s) >= 2 && (s[0] == '{' || arrayTextIsMultiDim(s)) && s[len(s)-1] == '}'
 }
 
 // evalArraySetOp evaluates the anyarray containment/overlap operators on two
@@ -19908,8 +19908,8 @@ func isArrayLiteralText(s string) bool {
 // canonical output form. NULL elements never match (PG: array element equality
 // over NULL is unknown, so they are not considered contained).
 func evalArraySetOp(op parser.OpCode, ls, rs string) bool {
-	le := parseTextArray(ls)
-	re := parseTextArray(rs)
+	le := parseTextArrayElems(ls)
+	re := parseTextArrayElems(rs)
 	switch op {
 	case parser.OpContains:
 		// a @> b: every element of b is present in a.
@@ -19921,7 +19921,7 @@ func evalArraySetOp(op parser.OpCode, ls, rs string) bool {
 		// a && b: a and b share at least one element.
 		for _, x := range le {
 			for _, y := range re {
-				if x == y {
+				if x.Text == y.Text && !x.isNull() && !y.isNull() {
 					return true
 				}
 			}
@@ -19933,13 +19933,15 @@ func evalArraySetOp(op parser.OpCode, ls, rs string) bool {
 
 // arrayElemsSubset reports whether every element of sub is present in super.
 // An empty sub is trivially contained (PG: '{}' <@ anything is true).
-func arrayElemsSubset(sub, super []string) bool {
+func arrayElemsSubset(sub, super []textArrayElem) bool {
 	set := make(map[string]struct{}, len(super))
 	for _, e := range super {
-		set[e] = struct{}{}
+		if !e.isNull() {
+			set[e.Text] = struct{}{}
+		}
 	}
 	for _, e := range sub {
-		if _, ok := set[e]; !ok {
+		if _, ok := set[e.Text]; !ok || e.isNull() {
 			return false
 		}
 	}
@@ -19975,6 +19977,8 @@ type textArrayElem struct {
 	Text   string
 	Quoted bool
 }
+
+func (e textArrayElem) isNull() bool { return !e.Quoted && strings.EqualFold(e.Text, "NULL") }
 
 // parseTextArrayElems is parseTextArray's quoted-ness-preserving twin; the two
 // must stay in sync because they are the same scan.
