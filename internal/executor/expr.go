@@ -6132,6 +6132,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// Integer → float8: promote to KindNumeric so float arithmetic applies.
 		// Without this, float8(count(*)) / scalar_int uses integer division (→ 0).
 		if d.Kind == KindInt {
+			if d.Int > 1<<53 || d.Int < -1<<53 { // i8tod rounds
+				return floatTextDatum(PGFloatOut(float64(d.Int), 64)), nil
+			}
 			return numericFromInt(d.Int), nil
 		}
 		return d, nil
