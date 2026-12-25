@@ -1,0 +1,223 @@
+-- The members of an equivalence class are in the order of the FROM items that have the conditions.
+create table eoa (id int, v int); create table eob (id int, v int); create table eoc (id int, v int);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+insert into eoa select i, i % 10 from generate_series(1, 100) i; insert into eob select i, i % 10 from generate_series(1, 100) i; insert into eoc select i, i % 10 from generate_series(1, 100) i; vacuum analyze eoa, eob, eoc;
+INSERT 0 100
+INSERT 0 100
+INSERT 0 100
+VACUUM
+set max_parallel_workers_per_gather = 0; set enable_hashjoin = off; set enable_mergejoin = off; set enable_memoize = off;
+SET
+SET
+SET
+SET
+explain (costs off) select 1 from eoa a join (select b.v from eob b, eoc c where b.v = c.v) s on a.v = s.v;
+             QUERY PLAN              
+-------------------------------------
+ Nested Loop
+   Join Filter: (b.v = c.v)
+   ->  Nested Loop
+         Join Filter: (a.v = b.v)
+         ->  Seq Scan on eoa a
+         ->  Materialize
+               ->  Seq Scan on eob b
+   ->  Materialize
+         ->  Seq Scan on eoc c
+(9 rows)
+
+explain (costs off) select 1 from eoa a, (select b.v from eob b join eoc c on b.v = c.v) s where a.v = s.v;
+             QUERY PLAN              
+-------------------------------------
+ Nested Loop
+   Join Filter: (b.v = c.v)
+   ->  Nested Loop
+         Join Filter: (a.v = b.v)
+         ->  Seq Scan on eoa a
+         ->  Materialize
+               ->  Seq Scan on eob b
+   ->  Materialize
+         ->  Seq Scan on eoc c
+(9 rows)
+
+explain (costs off) select 1 from eoa a join eob b on a.v = b.v join eoc c on c.v = b.v;
+             QUERY PLAN              
+-------------------------------------
+ Nested Loop
+   Join Filter: (a.v = c.v)
+   ->  Nested Loop
+         Join Filter: (a.v = b.v)
+         ->  Seq Scan on eoa a
+         ->  Materialize
+               ->  Seq Scan on eob b
+   ->  Materialize
+         ->  Seq Scan on eoc c
+(9 rows)
+
+explain (costs off) select 1 from eoa a join (eob b join eoc c on c.v = b.v) on a.v = b.v;
+             QUERY PLAN              
+-------------------------------------
+ Nested Loop
+   Join Filter: (b.v = c.v)
+   ->  Nested Loop
+         Join Filter: (a.v = b.v)
+         ->  Seq Scan on eoa a
+         ->  Materialize
+               ->  Seq Scan on eob b
+   ->  Materialize
+         ->  Seq Scan on eoc c
+(9 rows)
+
+explain (costs off) select 1 from eoa a join eob b on true join eoc c on a.v = b.v where c.v = b.v;
+             QUERY PLAN              
+-------------------------------------
+ Nested Loop
+   Join Filter: (a.v = c.v)
+   ->  Nested Loop
+         Join Filter: (a.v = b.v)
+         ->  Seq Scan on eoa a
+         ->  Materialize
+               ->  Seq Scan on eob b
+   ->  Materialize
+         ->  Seq Scan on eoc c
+(9 rows)
+
+explain (costs off) select 1 from eoa a join (select b.v from eob b where exists (select 1 from eoc c where b.v = c.v and b.id > c.id)) s on a.v = s.v join eoc d on d.v = a.v where a.id = 3;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Nested Loop
+   Join Filter: (b.v = d.v)
+   ->  Seq Scan on eoc d
+   ->  Materialize
+         ->  Nested Loop Semi Join
+               Join Filter: ((b.id > c.id) AND (b.v = c.v))
+               ->  Nested Loop
+                     Join Filter: (a.v = b.v)
+                     ->  Seq Scan on eoa a
+                           Filter: (id = 3)
+                     ->  Seq Scan on eob b
+               ->  Materialize
+                     ->  Seq Scan on eoc c
+(13 rows)
+
+explain (costs off) select 1 from eoa a join (select b.v, b.id from eob b where exists (select 1 from eoc c where b.v = c.v and b.id > c.id)) s on a.v = s.v where a.id = 3 and s.id < 5;
+                   QUERY PLAN                   
+------------------------------------------------
+ Nested Loop Semi Join
+   Join Filter: ((b.id > c.id) AND (b.v = c.v))
+   ->  Nested Loop
+         Join Filter: (a.v = b.v)
+         ->  Seq Scan on eoa a
+               Filter: (id = 3)
+         ->  Seq Scan on eob b
+               Filter: (id < 5)
+   ->  Seq Scan on eoc c
+(9 rows)
+
+-- The equalities follow the other conditions of a join.
+explain (costs off) select 1 from eoa a join eob b on a.v = b.v and a.id > b.id;
+                   QUERY PLAN                   
+------------------------------------------------
+ Nested Loop
+   Join Filter: ((a.id > b.id) AND (a.v = b.v))
+   ->  Seq Scan on eoa a
+   ->  Materialize
+         ->  Seq Scan on eob b
+(5 rows)
+
+explain (costs off) select 1 from eoa a join eob b on a.id > b.id and a.v = b.v;
+                   QUERY PLAN                   
+------------------------------------------------
+ Nested Loop
+   Join Filter: ((a.id > b.id) AND (a.v = b.v))
+   ->  Seq Scan on eoa a
+   ->  Materialize
+         ->  Seq Scan on eob b
+(5 rows)
+
+explain (costs off) select 1 from eoa a where exists (select 1 from eob b where a.v = b.v and a.id > b.id);
+                   QUERY PLAN                   
+------------------------------------------------
+ Nested Loop Semi Join
+   Join Filter: ((a.id > b.id) AND (a.v = b.v))
+   ->  Seq Scan on eoa a
+   ->  Materialize
+         ->  Seq Scan on eob b
+(5 rows)
+
+explain (costs off) select 1 from eoa a left join eob b on a.v = b.v and a.id > b.id;
+                   QUERY PLAN                   
+------------------------------------------------
+ Nested Loop Left Join
+   Join Filter: ((a.id > b.id) AND (a.v = b.v))
+   ->  Seq Scan on eoa a
+   ->  Materialize
+         ->  Seq Scan on eob b
+(5 rows)
+
+explain (costs off) select 1 from eoa a full join eob b on a.v = b.v and a.id = b.id;
+                  QUERY PLAN                  
+----------------------------------------------
+ Hash Full Join
+   Disabled: true
+   Hash Cond: ((a.v = b.v) AND (a.id = b.id))
+   ->  Seq Scan on eoa a
+   ->  Hash
+         ->  Seq Scan on eob b
+(6 rows)
+
+explain (costs off) select 1 from eoa a left join eob b on a.v = b.v and a.id > b.id and a.id = b.id and a.v < 5;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Nested Loop Left Join
+   Join Filter: ((a.id > b.id) AND (a.v < 5) AND (a.v = b.v) AND (a.id = b.id))
+   ->  Seq Scan on eoa a
+   ->  Materialize
+         ->  Seq Scan on eob b
+(5 rows)
+
+explain (costs off) select 1 from eoa a where not exists (select 1 from eob b where a.v = b.v and a.id > b.id);
+                   QUERY PLAN                   
+------------------------------------------------
+ Nested Loop Anti Join
+   Join Filter: ((a.id > b.id) AND (a.v = b.v))
+   ->  Seq Scan on eoa a
+   ->  Materialize
+         ->  Seq Scan on eob b
+(5 rows)
+
+explain (costs off) select 1 from eoa a left join eob b on a.v = b.v and a.id > b.id where b.id is null;
+                   QUERY PLAN                   
+------------------------------------------------
+ Nested Loop Anti Join
+   Join Filter: ((a.id > b.id) AND (a.v = b.v))
+   ->  Seq Scan on eoa a
+   ->  Materialize
+         ->  Seq Scan on eob b
+(5 rows)
+
+reset enable_hashjoin;
+RESET
+explain (costs off) select 1 from eoa a left join eob b on a.v = b.v and a.id > b.id;
+          QUERY PLAN           
+-------------------------------
+ Hash Left Join
+   Hash Cond: (a.v = b.v)
+   Join Filter: (a.id > b.id)
+   ->  Seq Scan on eoa a
+   ->  Hash
+         ->  Seq Scan on eob b
+(6 rows)
+
+explain (costs off) select 1 from eoa a left join eob b on a.v = b.v and a.id > b.id and a.id + b.v = b.id;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Hash Left Join
+   Hash Cond: (a.v = b.v)
+   Join Filter: ((a.id > b.id) AND ((a.id + b.v) = b.id))
+   ->  Seq Scan on eoa a
+   ->  Hash
+         ->  Seq Scan on eob b
+(6 rows)
+
