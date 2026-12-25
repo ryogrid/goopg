@@ -60,6 +60,9 @@ func HasUserCasts(cat catalog.Catalog) bool { return userCasts(cat) != nil }
 
 // resolveCast is transformTypeCast.
 func resolveCast(cat catalog.Catalog, pos int, operand Expr, typeName string, typmod int64) (Expr, error) {
+	if elem, isArray := strings.CutSuffix(typeName, "[]"); isArray && typmod != 0 {
+		return castArrayTypmod(cat, pos, operand, strings.TrimRight(elem, "[]"), typmod)
+	}
 	x := &CastExpr{pos: pos, Operand: operand, TargetType: typeName, SourceType: exprType(operand).Name, Typmod: typmod, Explicit: true}
 	if row, err := castRecord(cat, x); err != nil || row != Expr(x) {
 		return row, err

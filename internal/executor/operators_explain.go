@@ -7640,6 +7640,10 @@ func fractionalCastTypeName(name string, typmod int64) (string, bool) {
 // TPC-DS and the regress plans use. numeric's typmod is goopg's
 // encodeTypmod packing: precision<<16|scale, or a bare precision.
 func castTypeName(name string, typmod int64) (string, bool) {
+	if elem, isArray := strings.CutSuffix(name, "[]"); isArray && typmod != 0 {
+		t, ok := castTypeName(elem, typmod)
+		return t + "[]", ok
+	}
 	switch name {
 	case "numeric", "decimal":
 		switch {

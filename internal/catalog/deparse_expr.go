@@ -265,9 +265,6 @@ func OtherExprSQL(e parser.Expr, sql func(parser.Expr) string) (string, bool) {
 		array := list(v.List)
 		if v.SplicedArray || len(v.List) != 1 {
 			array = "ARRAY[" + array + "]"
-			for i := len(v.SplicedCasts) - 1; i >= 0; i-- {
-				array += "::" + v.SplicedCasts[i]
-			}
 		}
 		if all {
 			return "(" + sql(v.Operand) + " " + op + " ALL (" + array + "))", true

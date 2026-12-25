@@ -3769,6 +3769,9 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		// every cast inside a PL/pgSQL expression was a no-op and the
 		// expression evaluated at the operand's type ("5::float8 / 2" gave 2,
 		// not 2.5). Lower it the way the planner does.
+		if _, isArray := x.Operand.(*parser.ArrayConstructorExpr); isArray || len(x.Typmods) > 0 && strings.HasSuffix(x.Type.Name, "[]") {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "the planner casts the elements of an array"})
+		}
 		operand, err := lowerPLpgSQLExpr(x.Operand, frame)
 		if err != nil {
 			return nil, err

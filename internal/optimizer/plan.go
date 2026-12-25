@@ -348,12 +348,11 @@ type InExpr struct {
 	List     []Expr
 	// Quantified marks the `op ANY|ALL (...)` spelling and SplicedArray its
 	// direct `ANY (ARRAY[...])` form, whose elements are in List
-	// (parser.InExpr, as SplicedCasts). Both fix how List is typed: an IN list takes the common
+	// (parser.InExpr). Both fix how List is typed: an IN list takes the common
 	// type of the operand and its items (transformAExprIn), ARRAY[...] that of
 	// its elements alone, and any other quantified operand is one array.
 	Quantified      bool
 	SplicedArray    bool
-	SplicedCasts    []string
 	IsNonCorrelated bool
 	// UnknownEqFalse is subplan->unknownEqFalse (subselect.c
 	// build_subplan): the ANY was produced from a two-valued EXISTS, so a

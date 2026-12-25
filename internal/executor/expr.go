@@ -10274,10 +10274,6 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		}
 		if x.SplicedArray && !splicedBpcharArray(x, itemBP) {
 			clear(itemLit)
-		} else if len(x.SplicedCasts) > 0 {
-			for i := range itemBP {
-				itemBP[i] = 1
-			}
 		}
 	case len(x.List) == 1:
 		bp := declaredBpcharTypmod(x.List[0])
@@ -10293,10 +10289,6 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 // splicedBpcharArray tells whether the ARRAY[...] of x is a bpchar[]. One of
 // literals alone is a text[], whatever it is compared with.
 func splicedBpcharArray(x *optimizer.InExpr, itemBP []int64) bool {
-	if len(x.SplicedCasts) > 0 {
-		name, _ := strings.CutSuffix(x.SplicedCasts[0], "[]")
-		return bpcharCatalogType(catalog.Type{Name: name})
-	}
 	return slices.ContainsFunc(itemBP, func(bp int64) bool { return bp > 0 })
 }
 
