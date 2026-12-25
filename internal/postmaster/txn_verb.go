@@ -382,6 +382,7 @@ func (s *Server) applyVerb(ctx *executor.Context, connTx *connTxState, txNode *o
 				}
 				if priorSess != nil {
 					sess.AdoptCatalogUndos(priorSess)
+					sess.AdoptDeferred(priorSess)
 				}
 				sess.SetOnCommitActions(priorOnCommit)
 			}

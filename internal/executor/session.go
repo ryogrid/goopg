@@ -107,6 +107,8 @@ type BasicSession struct {
 	activeUses          [][]TableUse               // the tables of each running statement
 	activeQueryTables   map[uint32]int             // tables that get rows, with the number of statements
 	statsSnapshot       *funcStatSnapshot          // per-txn cumulative-stats snapshot (M0118-0009 stats_fetch_consistency)
+	// implicitXact is set for the transaction of a message without BEGIN.
+	implicitXact        bool
 	autocommitUndoScope bool                       // see NewAutocommitUndoSession / TracksDDLUndo (root-0024 residual, M0110-0001)
 	comboCIDs           transam.ComboCIDStore      // combo command ids of the transaction
 	cmdCounter          CommandCounter             // per-transaction command counter (M0129-S8.3)
@@ -133,6 +135,31 @@ func NewAutocommitUndoSession() *BasicSession {
 	s := NewBasicSession()
 	s.autocommitUndoScope = true
 	return s
+}
+
+// NewImplicitSession is NewAutocommitUndoSession for a transaction whose commit runs the
+// deferred constraint checks of the session.
+func NewImplicitSession() *BasicSession {
+	s := NewAutocommitUndoSession()
+	s.implicitXact = true
+	return s
+}
+
+// defersChecks reports whether ctx's transaction runs deferred constraint checks when it
+// commits.
+func (ctx *Context) defersChecks() bool {
+	s, ok := ctx.Session.(*BasicSession)
+	return ok && (s.inTx || s.implicitXact)
+}
+
+// AdoptDeferred takes over the deferred checks of the statements before a BEGIN.
+func (s *BasicSession) AdoptDeferred(from *BasicSession) {
+	if s == from {
+		return
+	}
+	s.deferredFKChecks, s.deferredUniqChecks = from.deferredFKChecks, from.deferredUniqChecks
+	s.deferredExclChecks, s.deferredTrigEvents = from.deferredExclChecks, from.deferredTrigEvents
+	s.constraintsAllMode, s.constraintDeferral = from.constraintsAllMode, from.constraintDeferral
 }
 
 // SetIsolationLevel updates the default isolation level used by BEGIN.

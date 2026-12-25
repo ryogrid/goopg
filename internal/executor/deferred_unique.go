@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
@@ -77,9 +78,8 @@ func uniqueCheckDeferToCommit(ctx *Context, idx *catalog.Index) bool {
 	if !ok {
 		return idx.InitiallyDeferred
 	}
-	// Outside a transaction block the statement's end is the COMMIT: nothing
-	// runs the queued checks after it. M0149-0124.
-	if !sess.InExplicitTransaction() {
+	// Nothing else runs the queued checks after the statement. M0149-0124.
+	if !ctx.defersChecks() {
 		return false
 	}
 	// M0134-0005g: SET CONSTRAINTS <name> DEFERRED keys BasicSession's
@@ -209,6 +209,31 @@ func RunStmtEndDeferredUniqueChecks(ctx *Context, sess *BasicSession) error {
 		return nil
 	}
 	checks := sess.TakeDeferredUniqueChecksStmtEnd()
+	if len(checks) == 0 {
+		return nil
+	}
+	return runAllDeferredUniqueChecks(ctx, checks)
+}
+
+// QueuedUniqueChecks is the number of unique checks that wait.
+func (ctx *Context) QueuedUniqueChecks() int {
+	if s, ok := ctx.Session.(*BasicSession); ok {
+		return len(s.deferredUniqChecks)
+	}
+	return 0
+}
+
+// CheckQueuedUnique is RunStmtEndDeferredUniqueChecks for a statement inside a function,
+// which found the first from checks in the queue.
+func (ctx *Context) CheckQueuedUnique(from int) error {
+	s, ok := ctx.Session.(*BasicSession)
+	if !ok || len(s.deferredUniqChecks) <= from || ctx.Pool == nil {
+		return nil
+	}
+	before := slices.Clip(s.deferredUniqChecks[:from])
+	s.deferredUniqChecks = slices.Clone(s.deferredUniqChecks[from:])
+	checks := s.TakeDeferredUniqueChecksStmtEnd()
+	s.deferredUniqChecks = append(before, s.deferredUniqChecks...)
 	if len(checks) == 0 {
 		return nil
 	}

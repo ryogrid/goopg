@@ -408,7 +408,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		// can only be used in transaction blocks". InExplicitTransaction()
 		// stays false on this throwaway, so the executor's own 25P01 guard is
 		// what fires. M0132-S10.
-		ectx.Session = executor.NewAutocommitUndoSession()
+		ectx.Session = executor.NewImplicitSession()
 	}
 	ectx.CommandCounterIncrement()
 	ectx.CmdID = ectx.GetCurrentCommandId(true)

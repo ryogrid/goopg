@@ -329,7 +329,9 @@ func (f *plpgsqlFrame) openLoop(s *plpgsql.ForSelectStmt, ctx *Context) (next ne
 	if err != nil {
 		return nil, nil, err
 	}
-	if ctx.Portals == nil {
+	// A statement that changes rows runs to its end, triggers included, before the first
+	// row is seen (PORTAL_ONE_RETURNING).
+	if ctx.Portals == nil || ChangesRows(stmt) {
 		return allRows(ctx, plan)
 	}
 	name, err := ctx.Portals.Open(ctx, "", plan, stmt, sql, 0)
