@@ -51,7 +51,7 @@ func qualifiedGroupKey(e parser.Expr) string {
 func boundGroupKey(e parser.Expr, ctx *resolveContext) string {
 	var b strings.Builder
 	b.WriteString(parserExprKey(e))
-	ParserColumnRefs(e, func(cr *parser.ColumnRef) {
+	collectParserColumns(e, func(cr *parser.ColumnRef) {
 		b.WriteByte('|')
 		if r, err := resolveColumnRef(cr, ctx); err == nil {
 			if k, ok := exprIdentityKey(r, scopeIgnore); ok {
@@ -62,6 +62,23 @@ func boundGroupKey(e parser.Expr, ctx *resolveContext) string {
 		b.WriteString(cr.Schema + "." + cr.Table)
 	})
 	return b.String()
+}
+
+// boundSublinkKey is boundGroupKey for an expression with a subquery, whose columns
+// have the names that they are written with.
+func boundSublinkKey(e parser.Expr, ctx *resolveContext) string {
+	return boundGroupKey(e, ctx) + qualifiedGroupKey(e)
+}
+
+// groupSlot is the output column of the aggregation that has e as its key.
+func (agg *aggregateSurface) groupSlot(e parser.Expr) (int, bool) {
+	if hasParserSublink(e) {
+		if idx, ok := agg.groupByBound[boundSublinkKey(e, agg.input)]; ok {
+			return idx, true
+		}
+	}
+	idx, ok := agg.groupByBound[boundGroupKey(e, agg.input)]
+	return idx, ok
 }
 
 // qualifiedAggregateCallKey is aggregateCallKey plus the table/schema

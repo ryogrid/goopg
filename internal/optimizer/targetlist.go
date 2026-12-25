@@ -64,8 +64,8 @@ type targetLevel struct {
 	attrs map[RelOutput]int
 	// labels are the columns that the node above sorts or groups by.
 	labels []OutputEntry
-	// windows says that the walk is below the first WindowAgg.
-	windows bool
+	// windows are the keys of all windows and groups, below the first WindowAgg.
+	windows []OutputEntry
 	// unknown says that the level has a node that is not handled here.
 	unknown bool
 }
@@ -1252,8 +1252,6 @@ func (w *targetWalker) aggregate(x *Aggregate, need, extra []OutputEntry) []Outp
 	return list
 }
 
-// window is make_window_input_target: the keys of the windows and the columns
-// of the select list, then what else is needed.
 // windowKeys are the columns of ORDER BY and PARTITION BY.
 func (w *targetWalker) windowKeys(x *WindowAgg) []OutputEntry {
 	keys := w.sortKeys(nil, x.OrderBy, x.Child)
@@ -1264,25 +1262,10 @@ func (w *targetWalker) windowKeys(x *WindowAgg) []OutputEntry {
 	return keys
 }
 
-func (w *targetWalker) window(x *WindowAgg, need, extra []OutputEntry) []OutputEntry {
-	keys := w.windowKeys(x)
-	if up := w.level.windows; !up {
-		// The keys of all windows are in the query's list (transformWindowDefinitions).
-		w.level.windows = true
-		defer func() { w.level.windows = up }()
-		need = addEntries(need, keys...)
-		for below := projector(x.Child); ; {
-			b, ok := below.(*WindowAgg)
-			if !ok {
-				break
-			}
-			need = addEntries(need, w.windowKeys(b)...)
-			below = projector(b.Child)
-		}
-	}
-	// make_window_input_target: first the keys of windows and groups, in the
-	// order of the query's list.
-	first := slices.Clone(keys)
+// allWindowKeys are the keys of x, the first window, of those below it and of the
+// groups.
+func (w *targetWalker) allWindowKeys(x *WindowAgg) []OutputEntry {
+	first := w.windowKeys(x)
 	for below := projector(x.Child); ; {
 		if b, ok := below.(*WindowAgg); ok {
 			first = append(first, w.windowKeys(b)...)
@@ -1302,11 +1285,33 @@ func (w *targetWalker) window(x *WindowAgg, need, extra []OutputEntry) []OutputE
 				}
 			}
 		}
-		break
+		return first
 	}
+}
+
+// window is make_window_input_target: the keys of the windows and the columns
+// of the select list, then what else is needed.
+func (w *targetWalker) window(x *WindowAgg, need, extra []OutputEntry) []OutputEntry {
+	keys := w.windowKeys(x)
+	if w.level.windows == nil {
+		// The keys of all windows are in the query's list (transformWindowDefinitions).
+		w.level.windows = append([]OutputEntry{}, w.allWindowKeys(x)...) // not nil for OVER ()
+		defer func() { w.level.windows = nil }()
+		need = addEntries(need, keys...)
+		for below := projector(x.Child); ; {
+			b, ok := below.(*WindowAgg)
+			if !ok {
+				break
+			}
+			need = addEntries(need, w.windowKeys(b)...)
+			below = projector(b.Child)
+		}
+	}
+	// make_window_input_target: first the keys of windows and groups, in the
+	// order of the query's list.
 	var input []OutputEntry
 	for _, e := range need {
-		if hasEntry(first, e) {
+		if hasEntry(w.level.windows, e) {
 			input = append(input, e)
 		}
 	}
