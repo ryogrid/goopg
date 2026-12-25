@@ -342,7 +342,13 @@ func (reg *subPlanReg) computedText(e optimizer.OutputEntry, at optimizer.Node, 
 			}
 			return expr(call, e.Agg.Child)
 		}
-		call := &e.Agg.Aggs[i]
+		call, input := &e.Agg.Aggs[i], e.Agg.Input()
+		if e.Agg.Mode == optimizer.AggModeFinal {
+			// PartialSource is not in the plan: its columns have other numbers.
+			if p := partialAggregateBelow(e.Agg.Child); p != nil && i < len(p.Aggs) {
+				call, input = &p.Aggs[i], p.Child
+			}
+		}
 		if t, ok := optimizer.ExprResultType(call.Arg); ok && t.Name == "bytea" && strings.EqualFold(call.Name, "string_agg") && reg.constant != nil {
 			// The delimiter is of the type of the values.
 			if text, ok := reg.constant(call.Arg2, t); ok {
@@ -365,7 +371,7 @@ func (reg *subPlanReg) computedText(e optimizer.OutputEntry, at optimizer.Node, 
 			folded.Filter = optimizer.FoldConstants(call.Filter)
 			call = &folded
 		}
-		return partialAggPrefix(e.Agg, e.Index) + reg.aggregateText(call, e.Agg.Input(), expr)
+		return partialAggPrefix(e.Agg, e.Index) + reg.aggregateText(call, input, expr)
 	case e.Window != nil:
 		f := &e.Window.Funcs[e.Index]
 		args := reg.argTexts(strings.ToLower(f.Name), f.Args, nil, func(a optimizer.Expr) string { return expr(a, e.Window.Child) })
