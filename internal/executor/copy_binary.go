@@ -118,7 +118,7 @@ func ParseCopyBinaryRows(data []byte, cols []catalog.Column) (rows []Row, traile
 			return rows, true, pos, nil
 		}
 		if int(fieldCount) != len(cols) {
-			return nil, false, 0, &ExecError{Code: "22P04", Message: fmt.Sprintf("row field count is %d, expected %d", fieldCount, len(cols))}
+			return rows, false, start, &ExecError{Code: "22P04", Message: fmt.Sprintf("row field count is %d, expected %d", fieldCount, len(cols))}
 		}
 		pos += 2
 		row := make(Row, fieldCount)
@@ -133,7 +133,7 @@ func ParseCopyBinaryRows(data []byte, cols []catalog.Column) (rows []Row, traile
 				continue
 			}
 			if length < 0 {
-				return nil, false, 0, &ExecError{Code: "22P04", Message: "invalid field size"}
+				return rows, false, start, &copyColumnError{cols[i].Name, nil, &ExecError{Code: "22P04", Message: "invalid field size"}}
 			}
 			if pos+int(length) > len(data) {
 				return rows, false, start, nil
@@ -142,13 +142,7 @@ func ParseCopyBinaryRows(data []byte, cols []catalog.Column) (rows []Row, traile
 			pos += int(length)
 			d, err := copyBinaryToDatum(cols[i].Type, payload)
 			if err != nil {
-				var ee *ExecError
-				if errors.As(err, &ee) {
-					// A receive function's own SQLSTATE and message reach
-					// the client as PG reports them.
-					return nil, false, 0, err
-				}
-				return nil, false, 0, fmt.Errorf("column %q: %w", cols[i].Name, err)
+				return rows, false, start, &copyColumnError{cols[i].Name, payload, err}
 			}
 			row[i] = d
 		}
