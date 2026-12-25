@@ -14987,14 +14987,17 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			return NewStringDatum(string(rune(n.Int))), nil
 		}
-	case "quote_literal":
+	case "quote_literal", "quote_nullable":
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
 				return NullDatum, err
 			}
 			if s.IsNull() {
-				return NullDatum, nil // strict, unlike quote_nullable
+				if name == "quote_nullable" {
+					return NewStringDatum("NULL"), nil
+				}
+				return NullDatum, nil
 			}
 			return NewStringDatum(pgQuoteLiteral(castText(ctx, optimizer.ExprType(x.Args[0]), s))), nil
 		}

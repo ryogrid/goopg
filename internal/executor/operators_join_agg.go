@@ -5287,6 +5287,12 @@ func (a *int128) addUint64(v uint64) {
 	a.hi += int64(c)
 }
 
+func (a *int128) subUint64(v uint64) {
+	var b uint64
+	a.lo, b = bits.Sub64(a.lo, v, 0)
+	a.hi -= int64(b)
+}
+
 func (a int128) big() *big.Int {
 	b := new(big.Int).SetInt64(a.hi)
 	b.Lsh(b, 64)
