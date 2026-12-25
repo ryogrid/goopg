@@ -197,6 +197,7 @@ type pgProxy struct {
 	conns    map[net.Conn]bool
 	breakAt  string // the connection breaks at a statement that begins so
 	answered bool   // but the server gets it
+	bytes    int64  // with answered: that much of the reply arrives
 }
 
 func startPGProxy(t *testing.T, target string) *pgProxy {
@@ -243,10 +244,23 @@ func (p *pgProxy) serve() {
 		var silent atomic.Bool // the next reply is lost
 		go func() {
 			buf := make([]byte, 32<<10)
+			left := int64(-1)
 			for {
 				n, err := server.Read(buf)
-				if err != nil || silent.Load() {
+				if err != nil {
 					break
+				}
+				if silent.Load() {
+					if left < 0 {
+						p.mu.Lock()
+						left = p.bytes
+						p.mu.Unlock()
+					}
+					if left <= int64(n) {
+						client.Write(buf[:left])
+						break
+					}
+					left -= int64(n)
 				}
 				if _, err := client.Write(buf[:n]); err != nil {
 					break
@@ -285,7 +299,21 @@ func (p *pgProxy) take() []string {
 func (p *pgProxy) breakAtNext(text string, answered bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.breakAt, p.answered = text, answered
+	p.breakAt, p.answered, p.bytes = text, answered, 0
+}
+
+// breakInReply has the connection break after so many bytes of the reply to a
+// statement that begins with text, and of the next replies if it is shorter.
+func (p *pgProxy) breakInReply(text string, bytes int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.breakAt, p.answered, p.bytes = text, true, bytes
+}
+
+func (p *pgProxy) losesAll() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.bytes == 0
 }
 
 var errReplyLost = errors.New("the reply is lost")
@@ -324,11 +352,13 @@ func (p *pgProxy) requests(client, server net.Conn, silent *atomic.Bool) error {
 				if breaks && !answered {
 					return typ, nil, io.ErrUnexpectedEOF
 				}
-				silent.Store(breaks)
+				if breaks {
+					silent.Store(true)
+				}
 			}
 		}
 		_, err = server.Write(append(append([]byte(nil), h...), body...))
-		if err == nil && silent.Load() {
+		if err == nil && silent.Load() && p.losesAll() {
 			err = errReplyLost
 		}
 		return typ, body, err

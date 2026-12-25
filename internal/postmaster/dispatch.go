@@ -732,8 +732,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			if prepStmts != nil {
 				if ds.Name == "" {
 					prepStmts.DeleteAll()
-				} else {
-					prepStmts.Delete(ds.Name)
+				} else if !prepStmts.Delete(ds.Name) {
+					return s.writeQueryError(w, "26000", fmt.Sprintf("prepared statement %q does not exist", ds.Name))
 				}
 			}
 			if err := w.WriteCommandComplete(tag); err != nil {
