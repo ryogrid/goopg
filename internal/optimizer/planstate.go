@@ -132,6 +132,9 @@ type planState struct {
 	// subqueryChecks are the conditions that a subquery in FROM has got from the
 	// query above it, which still has them (pushWhereQualsIntoSubqueries).
 	subqueryChecks map[*parser.SelectStmt][]pushedQual
+	// values are planned sublinks that conditions moved into subqueries read as $-1,
+	// $-2 (withoutValueSublinks).
+	values []Expr
 }
 
 // inheritedLock is the strongest lock that the query levels further out ask for

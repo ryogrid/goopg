@@ -2401,7 +2401,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// restrictions into its UNION ALL members.
 		s = pushWhereQualsIntoUnionAllItems(s, cat, scope)
 		s = pushValuesIntoSublinks(s, cat, scope)
-		s = pushWhereQualsIntoSubqueries(s, cat, scope)
+		s = pushWhereQualsIntoSubqueries(s, cat, plannerSet, scope)
 		node, ctx, err = planFromClause(s, cat, plannerSet, scope)
 		if err != nil {
 			return nil, err
@@ -5279,6 +5279,9 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 			demoteWhere = andParserConjuncts(append(splitParserConjuncts(owner.body.Where, nil), splitParserConjuncts(above.where(), nil)...))
 		}
 		item, itemAntiCols := reduceOuterJoins(rawItem, demoteWhere, cat)
+		if owner.lateralItem() != nil {
+			item = owner.takeLateralJoinQuals(item)
+		}
 		if owner == nil {
 			written = append(written, item)
 		}
@@ -5288,7 +5291,11 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 			if owner != nil {
 				query = owner.body
 			}
-			if item, chain, _ = pullUpChain(item, query, demoteWhere, owner, owner.catalog(cat), scope.chainNames); chain != nil {
+			var up []outerNames
+			if owner.lateralItem() != nil && !owner.inView() {
+				up = leftOf(bindings, cands)
+			}
+			if item, chain, _ = pullUpChain(item, query, demoteWhere, owner, up, owner.catalog(cat), scope.chainNames); chain != nil {
 				scope.addChain(chain)
 				cands = append(cands, chain.cands...)
 			}
@@ -10424,7 +10431,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if err := checkRangeOffsets(cat, g.calls[0].Over.Frame, order); err != nil {
+		if err := checkRangeOffsets(cat, g.calls[0].Over, order); err != nil {
 			return nil, nil, nil, err
 		}
 

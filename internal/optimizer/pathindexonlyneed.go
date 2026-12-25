@@ -54,6 +54,7 @@ func neededColumnNames(s *parser.SelectStmt) (map[string]bool, bool) {
 // `t.*` of the select list as the columns of the tables that they are for, if other
 // relations take part: those of IN and EXISTS, or tables that no star is for.
 func withStarColumns(collect func(*parser.SelectStmt) (map[string]bool, bool), s *parser.SelectStmt, ctx *resolveContext) (map[string]bool, bool) {
+	s = withoutPulledLateral(s, ctx.pulledDerived)
 	if names, ok := starColumns(collect, s, ctx); ok {
 		return names, true
 	}
@@ -292,6 +293,17 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 			// Unaccounted references: assume every relation is read whole.
 			written = nil
 		}
+		// The bodies of LATERAL ones can name the relations here too.
+		var lateral func([]*pulledDerivedRel)
+		lateral = func(pulled []*pulledDerivedRel) {
+			for _, r := range pulled {
+				if r.left != nil && r.body != nil && written != nil && !collectStmtColumnNames(withoutStarTargets(r.body, true), written) {
+					written = nil
+				}
+				lateral(r.inner)
+			}
+		}
+		lateral(pulled)
 		rels := groupedFromItems(stmt.From)
 		visible := map[string]bool{}
 		for _, rv := range rels {
@@ -335,7 +347,7 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 			keep(rv, 0)
 		}
 	}
-	expandScope(withoutPulledStars(s, ctx.pulledDerived), ctx.pulledDerived)
+	expandScope(withoutPulledStars(withoutPulledLateral(s, ctx.pulledDerived), ctx.pulledDerived), ctx.pulledDerived)
 	var expandBodies func([]*pulledDerivedRel)
 	expandBodies = func(pulled []*pulledDerivedRel) {
 		for _, r := range pulled {
