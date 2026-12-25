@@ -7538,12 +7538,18 @@ func timeOfDayMicros(t time.Time) int64 {
 		int64(t.Nanosecond())/1000
 }
 
-// evalExtract implements `EXTRACT(field FROM source)` for the
-// timestamp-component fields TPC-H Q7/Q8/Q9 use (year), plus
-// the obvious neighbours (month, day, hour, minute, dow, doy,
-// epoch). Returns int8 for most fields; float8 for fractional-second
-// fields (second, millisecond, epoch). M0097-0004.
+// evalExtract implements `EXTRACT(field FROM source)`, which is numeric for
+// every field.
 func evalExtract(x *optimizer.ExtractExpr, row Row, ctx *Context) (Datum, error) {
+	d, err := extractField(x, row, ctx)
+	if err == nil && d.Kind == KindInt {
+		d = int64DivFastToNumeric(d.Int, 0)
+	}
+	return d, err
+}
+
+// extractField is evalExtract with an integer for the fields that are whole numbers.
+func extractField(x *optimizer.ExtractExpr, row Row, ctx *Context) (Datum, error) {
 	src, err := evalExpr(x.Source, row, ctx)
 	if err != nil {
 		return Datum{}, err

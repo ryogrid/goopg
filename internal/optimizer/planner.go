@@ -19103,7 +19103,7 @@ func exprType(e Expr) catalog.Type {
 		}
 		return catalog.Type{Name: "unknown"}
 	case *ExtractExpr:
-		return catalog.Type{Name: "int8"}
+		return catalog.Type{Name: "numeric"}
 	case *InExpr, *ExistsExpr, *IsNullExpr, *IsBoolExpr, *IsDistinctFromExpr:
 		// IN / ANY / ALL, EXISTS, IS [NOT] NULL, IS [NOT] TRUE/FALSE/UNKNOWN
 		// and IS [NOT] DISTINCT FROM are boolean predicates (ScalarArrayOpExpr,
@@ -19373,7 +19373,7 @@ func exprType(e Expr) catalog.Type {
 			// M0134-0070.
 			return catalog.Type{Name: "int8"}
 		case "date_part":
-			return catalog.Type{Name: "int8"}
+			return catalog.Type{Name: "float8"}
 		case "date_trunc":
 			// pg_proc: date_trunc(text, timestamp) → timestamp, (text, interval)
 			// → interval, and (text, timestamptz [, text]) → timestamptz, which a
@@ -22301,7 +22301,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 			Else:    remapColumnRefsToSchema(x.Else, oldSchema, newIndex),
 		}
 	case *ExtractExpr:
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: remapColumnRefsToSchema(x.Source, oldSchema, newIndex)}
+		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: remapColumnRefsToSchema(x.Source, oldSchema, newIndex), SourceTypeName: x.SourceTypeName}
 	case *IsNullExpr:
 		return &IsNullExpr{pos: x.Pos(), Operand: remapColumnRefsToSchema(x.Operand, oldSchema, newIndex), Negated: x.Negated}
 	case *IsBoolExpr:
@@ -22572,7 +22572,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 			Else:    shiftColumnRefsBy(x.Else, delta),
 		}
 	case *ExtractExpr:
-		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: shiftColumnRefsBy(x.Source, delta)}
+		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: shiftColumnRefsBy(x.Source, delta), SourceTypeName: x.SourceTypeName}
 	case *IsNullExpr:
 		// `expr IS [NOT] NULL`. The operand can hold inner-side ColumnRefs
 		// (e.g. pg_amcheck's `ep.nsp_regex IS NULL` in the exclude-pattern
