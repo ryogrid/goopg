@@ -518,12 +518,12 @@ type Path struct {
 	// expressions and its residual predicate.
 	HashKeys []*restrictInfo
 	Residual []*restrictInfo
-	// MergeDesc marks, per HashKeys clause of a merge path, a descending
-	// merge — PG's per-mergeclause sort strategy (MergePath's
+	// MergeOrder gives, per HashKeys clause of a merge path, the direction and
+	// the place of the NULLs — PG's per-mergeclause sort strategy (MergePath's
 	// path_mergeclauses with the outer pathkey's pk_cmptype). Nil is all
-	// ascending. M0148-0001c3a3 slice 4: an outer ordered DESC (a backward
+	// ascending, nulls last. M0148-0001c3a3 slice 4: an outer ordered DESC (a backward
 	// index scan, a DESC index) merges in its own direction.
-	MergeDesc []bool
+	MergeOrder []MergeKeyOrder
 
 	// IndexInfo / IndexScanDir are `IndexPath.indexinfo` and
 	// `IndexPath.indexscandir` (pathnodes.h:1845/1849), the two facts
