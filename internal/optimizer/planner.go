@@ -7537,7 +7537,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// shared.
 		inner = projectWithSchema(p, schema)
 		if !appendrelSubquery {
-			markForeignLeavesOf(p, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema)
+			markForeignLeavesOf(p, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema)
 		}
 	} else if !appendrelSubquery && !sameNames(inner.Output(), schema) {
 		inner = &Project{pos: rv.Pos(), Child: inner, Targets: columnRefsOf(inner.Output()), schema: schema}
@@ -9972,12 +9972,6 @@ type aggregateSurface struct {
 	output          *resolveContext
 	groupByExpr     map[string]int
 	groupByInputCol map[int]int
-	// groupByMergedByName tracks column names (lowercase) that were grouped via
-	// an unqualified USING-join column. When SELECT has a table-qualified reference
-	// t.f1 but GROUP BY had the USING-merged unqualified f1, PostgreSQL requires
-	// t.f1 to also appear in GROUP BY — unlike non-USING GROUP BY c which satisfies
-	// SELECT t.c. M0097-0155.
-	groupByMergedByName map[string]bool
 	// groupByAmbiguous marks parserExprKey values claimed by more than one
 	// GROUP BY item. parserExprKey deliberately drops the table qualifier, so
 	// every alias of a self-joined table hashes to the same key and only the
@@ -9988,7 +9982,9 @@ type aggregateSurface struct {
 	// ColumnRef qualifiers, so d1.d_year and d2.d_year occupy separate
 	// entries. Consulted only for a contested key. M0125-0044.
 	groupByExprQual map[string]int
-	aggregateByKey  map[string]aggregateBinding
+	// groupByBound has the slot of each boundGroupKey.
+	groupByBound   map[string]int
+	aggregateByKey map[string]aggregateBinding
 	// aggregateAmbiguous marks aggregateCallKey values claimed by more than
 	// one distinct aggregate call. The key builds its argument part on
 	// parserExprKey, so count(d1.y) and count(d2.y) over a self-joined table
@@ -10198,10 +10194,12 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 	// single stack of paths.
 	var windowChain []*WindowAgg
 
+	// The input columns come first in the output of each window, so everything is
+	// resolved in inputCtx: only that has the names of the relations.
 	for gi, g := range groups {
 		partition := make([]Expr, 0, len(g.calls[0].Over.PartitionBy))
 		for _, p := range g.calls[0].Over.PartitionBy {
-			r, err := resolveExprForWindowInput(p, currentCtx, agg)
+			r, err := resolveExprForWindowInput(p, inputCtx, agg)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -10212,7 +10210,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		}
 		order := make([]SortKey, 0, len(g.calls[0].Over.OrderBy))
 		for _, ob := range g.calls[0].Over.OrderBy {
-			r, err := resolveExprForWindowInput(ob.Expr, currentCtx, agg)
+			r, err := resolveExprForWindowInput(ob.Expr, inputCtx, agg)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -10227,6 +10225,10 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		}
 
 		outputSchema := append(Schema(nil), currentCtx.schema...)
+		if below := currentChild.Output(); len(below) > len(outputSchema) {
+			// The rows also have the columns of a subquery that became a semi join.
+			outputSchema = append(Schema(nil), below...)
+		}
 		funcs := make([]WindowFunc, 0, len(g.calls))
 		byKey := make(map[string]windowBinding, len(g.calls))
 		for _, fc := range g.calls {
@@ -10234,7 +10236,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			if _, exists := byKey[k]; exists {
 				continue
 			}
-			wf, err := buildWindowFunc(fc, currentCtx, agg)
+			wf, err := buildWindowFunc(fc, inputCtx, agg)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -10244,7 +10246,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			byKey[k] = windowBinding{index: idx, typ: wf.Type}
 		}
 
-		frame, err := resolveWindowFrame(g.calls[0].Over.Frame, currentCtx, agg)
+		frame, err := resolveWindowFrame(g.calls[0].Over.Frame, inputCtx, agg)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -10976,7 +10978,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	groupByInputCol := map[int]int{}
 	groupByAmbiguous := map[string]bool{}
 	groupByExprQual := map[string]int{}
-	var groupByMergedByName map[string]bool // populated only when USING-join cols appear in GROUP BY
+	groupByBound := map[string]int{}
 	outputSchema := make(Schema, 0, len(s.GroupBy)+len(s.Targets))
 
 	var items []GroupItem
@@ -10996,9 +10998,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		// FROM-clause input column — including a JOIN USING merged
 		// pseudo-column — outranks a target-list alias/output-name
 		// match. Skip the substitution when the bare name is already
-		// visible as an input column, so it resolves as one below and
-		// the groupByMergedByName tracking a few lines down actually
-		// sees the unqualified ColumnRef.
+		// visible as an input column, so it resolves as one below.
 		if cr, isColRef := g.(*parser.ColumnRef); !(isColRef && cr.Table == "" && cr.Schema == "" && groupByNameIsInputColumn(cr.Column, inputCtx)) {
 			names := selectListNames{s.Targets, func(ts []parser.ResTarget) ([]Expr, Schema, error) { return resolveTargets(ts, inputCtx) }}
 			syntax, _, err := names.find(g, "GROUP BY")
@@ -11055,25 +11055,17 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 				groupByAmbiguous[key] = true
 			}
 		}
+		bound := boundGroupKey(g, inputCtx)
+		if at, same := groupByBound[bound]; same && s.GroupingSets != nil {
+			// One column under two names is null in the sets that have neither.
+			groupByExpr[key], groupByExprQual[qualifiedGroupKey(g)] = at, at
+			continue
+		}
 		groupByExpr[key] = idx
 		groupByExprQual[qualifiedGroupKey(g)] = idx
+		groupByBound[bound] = idx
 		if c, ok := r.(*ColumnRef); ok {
 			groupByInputCol[c.Index] = idx
-		}
-		// Track if this GROUP BY column was an unqualified USING-join merged column.
-		// Used by resolveExprAfterAggregate to reject qualified SELECT refs. M0097-0155.
-		if cr, isColRef := g.(*parser.ColumnRef); isColRef && !namesTable(cr, inputCtx) {
-			colLower := cr.Column
-			for _, b := range inputCtx.bindings {
-				for _, uh := range b.usingHidden {
-					if uh == cr.Column {
-						if groupByMergedByName == nil {
-							groupByMergedByName = make(map[string]bool)
-						}
-						groupByMergedByName[colLower] = true
-					}
-				}
-			}
 		}
 		if err := checkEqualityType(r, written.Pos()); err != nil {
 			return nil, nil, nil, nil, err
@@ -11174,6 +11166,13 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 						groupByExprQual[key] = oldToNew[old]
 					} else {
 						delete(groupByExprQual, key)
+					}
+				}
+				for key, old := range groupByBound {
+					if old >= 0 && old < len(oldToNew) && oldToNew[old] >= 0 {
+						groupByBound[key] = oldToNew[old]
+					} else {
+						delete(groupByBound, key)
 					}
 				}
 				for inputIdx, old := range groupByInputCol {
@@ -11441,9 +11440,9 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		output:                 outputCtx,
 		groupByExpr:            groupByExpr,
 		groupByInputCol:        groupByInputCol,
-		groupByMergedByName:    groupByMergedByName,
 		groupByAmbiguous:       groupByAmbiguous,
 		groupByExprQual:        groupByExprQual,
+		groupByBound:           groupByBound,
 		aggregateByKey:         aggByKey,
 		aggregateAmbiguous:     aggAmbiguous,
 		aggregateByKeyQual:     aggByKeyQual,
@@ -11762,41 +11761,10 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 	if err != nil {
 		return nil, err
 	}
-	key := parserExprKey(e)
-	if idx, ok := agg.groupByExpr[key]; ok {
-		// M0097-0155: if SELECT expression is table-qualified (e.g. t1.f1) and the
-		// GROUP BY entry was an unqualified USING-join merged column (GROUP BY f1),
-		// the two are semantically different — PostgreSQL requires the qualified column
-		// to also appear in GROUP BY. Skip this match; fall through to the ColumnRef
-		// case which will emit the proper "must appear in GROUP BY" error.
-		skipMatch := false
-		if cr, isColRef := e.(*parser.ColumnRef); isColRef && namesTable(cr, agg.input) {
-			skipMatch = agg.groupByMergedByName[cr.Column]
-		} else if isColRef && isMergedColumn(cr, agg.input) {
-			// GROUP BY t1.f1 of a FULL JOIN does not group COALESCE(t1.f1, t2.f1).
-			_, grouped := agg.groupByExprQual[qualifiedGroupKey(e)]
-			skipMatch = !grouped
-		}
-		// M0125-0044: when several GROUP BY items share this key, the key names
-		// no slot in particular — a self-joined table's aliases all hash to it,
-		// and the map holds only the last one written. Re-resolve the expression
-		// and take the slot its *binding* owns.
-		if !skipMatch && agg.groupByAmbiguous[key] {
-			if bound, found := groupBySlotContested(e, agg); found {
-				idx = bound
-			} else {
-				// The key is contested and this expression is none of the
-				// contenders — SELECT d3.y under GROUP BY d1.y, d2.y. Keeping
-				// the name-keyed slot would project a different alias's value,
-				// so fall through and let the expression be resolved on its own
-				// terms: a functionally-determined column becomes a passthrough,
-				// and anything else raises the 42803 PostgreSQL raises here.
-				skipMatch = true
-			}
-		}
-		if !skipMatch {
-			return &ColumnRef{pos: e.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
-		}
+	// A column of a relation is not one that a join has merged from it, unless both
+	// are the same variable (flatten_join_alias_vars).
+	if idx, ok := agg.groupByBound[boundGroupKey(e, agg.input)]; ok {
+		return &ColumnRef{pos: e.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
 	}
 	switch x := e.(type) {
 	case *starItem:
@@ -11934,7 +11902,8 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			// Its two columns may be grouped (flatten_join_alias_vars).
 			out, missing := agg.groupedColumns(resolved, 0)
 			if missing != nil {
-				return nil, &PlanError{Pos: x.Pos(), Code: "42803",
+				// The columns of the merged one have no position.
+				return nil, &PlanError{Code: "42803",
 					Message: fmt.Sprintf("column %q must appear in the GROUP BY clause or be used in an aggregate function", agg.columnName(missing))}
 			}
 			return out, nil
@@ -11946,11 +11915,6 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return agg.groupedWholeRow(x.Pos(), resolved, x.Column)
 		}
 		idx, ok := agg.groupByInputCol[col.Index]
-		// M0097-0155: reject USING-merge GROUP BY match for qualified SELECT refs.
-		// GROUP BY f1 (USING-merged) does NOT satisfy SELECT t1.f1 (qualified).
-		if ok && namesTable(x, agg.input) && agg.groupByMergedByName[x.Column] {
-			ok = false
-		}
 		if !ok {
 			if idx = agg.dependentSlot(col); idx >= 0 {
 				return &ColumnRef{pos: x.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil

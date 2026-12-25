@@ -44,6 +44,8 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 			return catalog.Type{}, false
 		}
 		return x.Type, true
+	case *CTIDExpr:
+		return catalog.Type{Name: "tid"}, true
 	case *ParamRef:
 		return x.Type, x.Type.Name != "" && x.Type.Name != UnknownTypeName
 	case *CastExpr:

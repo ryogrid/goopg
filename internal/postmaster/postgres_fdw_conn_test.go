@@ -492,12 +492,10 @@ func runFdwSequences(t *testing.T, addr string, remote *pgcluster.Cluster, oracl
 	if oracle {
 		l.must("CREATE ROLE alice")
 	}
-	// Always in this order: the OIDs of the user mappings decide which connection
-	// commits first, and p2 is closed only if p1 fails before it.
-	for _, s := range [][2]string{
-		{"s1", ""}, {"gone", ""}, {"k", ", keep_connections 'off'"},
-		{"p1", ", parallel_commit 'true', parallel_abort 'true'"}, {"p2", ", parallel_commit 'true', parallel_abort 'true'"},
-	} {
+	// In this order: connections are committed in the order of their hash table, which
+	// comes from the OIDs of the user mappings, and p1 has to fail before p2 is done.
+	const parallel = ", parallel_commit 'true', parallel_abort 'true'"
+	for _, s := range [][2]string{{"s1"}, {"gone"}, {"k", ", keep_connections 'off'"}, {"p1", parallel}, {"p2", parallel}} {
 		createServer(l, remote.Port(), s[0], s[1], oracle)
 	}
 	createServer(l, remote.Port(), "nodb", "", oracle)
