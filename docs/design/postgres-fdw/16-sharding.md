@@ -224,3 +224,5 @@ S-6 and S-8 depend on nothing and can start now.
 
 Differences in `Output` lines and names (P18-6 to P18-12) are cosmetic and come last. The costs of goopg must follow PostgreSQL's closely enough to send the same
 joins with the three settings that the script uses: defaults, `fdw_startup_cost` 1000 with `fdw_tuple_cost` 10, and `use_remote_estimate`.
+
+`bench/sharding/tpch_shards.sh` sets up TPC-H `orders` and `lineitem` over any number of servers and shows what Q18, Q12 and Q4 send to them.
