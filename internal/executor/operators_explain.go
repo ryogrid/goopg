@@ -3473,6 +3473,9 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			// row, so they resolve positionally as the Join Filter does.
 			loop := memoizeParentLoop(reg, p)
 			for _, ke := range p.KeyExprs {
+				if c, ok := ke.(*optimizer.CastExpr); ok && c.IsOperandCast() { // upstream the parameter is below it
+					ke = c.Operand
+				}
 				var txt string
 				if loop != nil {
 					reg.withJoinRow(loop, func() { txt = formatExprQual(ke, reg, qualify) })
@@ -6143,6 +6146,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && x.Explicit && (mayBeRecord(nil, x) || x.Typmod == 0 && sc.IsUntyped()) {
 			return quoteLiteral(sc.Value) + "::" + literalTypeName(x.TargetType)
 		}
+		if x.IsOperandCast() && !x.Compared {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::double precision"
+		}
 		if !x.Explicit && x.SourceType == "cidr" && x.TargetType == "inet" {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::inet"
 		}
@@ -6887,7 +6893,7 @@ func coercibleLiteral(e optimizer.Expr) (optimizer.Expr, bool) {
 		// operator's own coercion of it too (`n > cast(7 as bigint)` prints
 		// `'7'::numeric`), so it is coerced like the bare literal
 		// (M0146-0005cw).
-		if x.Explicit && x.Typmod == 0 {
+		if x.Explicit && x.Typmod == 0 || x.TargetType == "float8" {
 			if inner, ok := coercibleLiteral(x.Operand); ok {
 				return inner, true
 			}
@@ -7180,7 +7186,7 @@ func coerceLiteralText(lit optimizer.Expr, t catalog.Type) (otherCast, text stri
 		// float4 has operators with float8, the preferred type of numbers.
 		switch c := lit.(type) {
 		case *optimizer.IntegerConst:
-			return "", "'" + strconv.FormatInt(c.Value, 10) + "'::double precision", true
+			return "", "'" + PGFloatOut(float64(c.Value), 64) + "'::double precision", true
 		case *optimizer.NumericConst:
 			if f, err := strconv.ParseFloat(c.Value, 64); err == nil {
 				return "", "'" + PGFloatOut(f, 64) + "'::double precision", true
@@ -7812,6 +7818,31 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 			}
 		}
 		typ = "numeric"
+	case "float4", "float8", "real", "double precision":
+		bits := 64
+		if typ = "double precision"; name == "float4" || name == "real" {
+			typ, bits = "real", 32
+		}
+		for i, e := range list {
+			value := ""
+			if lit, isLit := coercibleLiteral(e); isLit {
+				switch c := lit.(type) {
+				case *optimizer.IntegerConst:
+					value = strconv.FormatInt(c.Value, 10)
+				case *optimizer.NumericConst:
+					value = c.Value
+				}
+			}
+			if t, typed := e.(*optimizer.TypedStringLit); typed && (t.Type == "float8" || t.Type == "float4") {
+				value = t.Value
+			}
+			f, err := strconv.ParseFloat(value, bits)
+			if err != nil {
+				lit, ok = sameTypeArrayConst(lt, list)
+				return "", lit, ok
+			}
+			elems[i] = PGFloatOut(f, bits)
+		}
 	case "text":
 		if !strs() {
 			return "", "", false

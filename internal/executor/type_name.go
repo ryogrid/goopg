@@ -55,7 +55,19 @@ func columnTypeReference(ctx *Context, t parser.ColumnType) (parser.ColumnType, 
 	if t.OfColumn == nil {
 		return t, nil
 	}
-	of := t.OfColumn
+	out, oid, err := typeOfColumn(ctx, t.OfColumn)
+	if ee, ok := err.(*ExecError); ok && ee.Code == "42703" {
+		ee.Pos = t.Pos()
+	}
+	if err != nil {
+		return t, err
+	}
+	ctx.AddNotice(fmt.Sprintf("type reference %s converted to %s", t.Name, functionCatalog(ctx).FormatTypeBE(oid)))
+	return out, nil
+}
+
+// typeOfColumn is the type of the column with the name of, after that of its relation.
+func typeOfColumn(ctx *Context, of []string) (out parser.ColumnType, oid uint32, err error) {
 	n := len(of)
 	rel := parser.ObjectName{Name: of[n-2]}
 	if n > 2 {
@@ -63,21 +75,27 @@ func columnTypeReference(ctx *Context, t parser.ColumnType) (parser.ColumnType, 
 	}
 	tbl, ok := ctxPlanCatalogBase(ctx).LookupTable(rel, ctx.CurrentDatabaseOid)
 	if !ok {
-		return t, &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", rel)}
+		return out, 0, &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", rel)}
 	}
 	at := columnNumber(tbl, of[n-1])
 	if at < 0 || tbl.Columns[at].Dropped {
-		return t, &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", of[n-1], rel.Name), Pos: t.Pos()}
+		return out, 0, &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", of[n-1], rel.Name)}
 	}
 	c := tbl.Columns[at]
-	oid := uint32(buildUserPGAttributeRow(ctx.Catalog, tbl, c)[2].Int)
-	types := functionCatalog(ctx)
-	ctx.AddNotice(fmt.Sprintf("type reference %s converted to %s", t.Name, types.FormatTypeBE(oid)))
-	out := parser.NewColumnType("", c.Type.Name, c.Type.Args, c.Type.IsArray)
+	oid = uint32(buildUserPGAttributeRow(ctx.Catalog, tbl, c)[2].Int)
+	out = parser.NewColumnType("", c.Type.Name, c.Type.Args, c.Type.IsArray)
 	if oid >= catalog.FirstUserOID {
-		out = parser.NewColumnType("", types.GoopgTypeName(oid), nil, false)
+		out = parser.NewColumnType("", functionCatalog(ctx).GoopgTypeName(oid), nil, false)
 	}
-	return splitTypeName(out), nil
+	return splitTypeName(out), oid, nil
+}
+
+func functionArgNames(args []parser.FunctionArg) []string {
+	names := make([]string, len(args))
+	for i, a := range args {
+		names[i] = a.Name
+	}
+	return names
 }
 
 // splitTypeName gives the schema and the brackets of a name their own fields.
@@ -196,14 +214,65 @@ func isRowTypeOf(table, typ parser.ObjectName) bool {
 	return table.Name != "" && strings.TrimSuffix(typ.Name, "[]") == table.Name && (typ.Schema == "" || typ.Schema == table.Schema)
 }
 
-// checkDeclaredTypes is the check of the variables' types when PL/pgSQL compiles body.
-func checkDeclaredTypes(ctx *Context, b *plpgsql.Block, body string) error {
+// checkDeclaredTypes is the check of the variables' types when PL/pgSQL compiles the body
+// of r, which has the names of its parameters.
+func checkDeclaredTypes(ctx *Context, b *plpgsql.Block, r *catalog.Routine) error {
+	param := func(name string) (catalog.Type, bool) {
+		if r.ReturnType.Name == "trigger" && (strings.HasPrefix(name, "tg_") || name == "new" || name == "old") {
+			return catalog.Type{Name: "text"}, true
+		}
+		return catalog.Type{Name: "text"}, slices.Contains(r.ArgNames, name)
+	}
 	for _, d := range b.Declared {
-		if err := typenameType(ctx, d.Type, d.TypePos()); err != nil {
-			return errorInBody(ctx, body, err)
+		var err error
+		if d.TypeOf == nil {
+			err = typenameType(ctx, d.Type, d.TypePos())
+		} else if _, err := referencedType(ctx, d, param); err != nil {
+			return compileErrorAtCreate(ctx, err, r.Name, r.Body)
+		}
+		if err != nil {
+			return errorInBody(ctx, r.Body, err)
 		}
 	}
 	return nil
+}
+
+// referencedType is the type of a variable declared with %TYPE or %ROWTYPE (the functions
+// plpgsql_parse_*type). param finds the parameters and other variables outside the body.
+func referencedType(ctx *Context, d *plpgsql.Declaration, param func(name string) (catalog.Type, bool)) (t catalog.Type, _ *plpgsql.SyntaxError) {
+	fail := func(code, format string, args ...any) (catalog.Type, *plpgsql.SyntaxError) {
+		return t, &plpgsql.SyntaxError{Code: code, Message: fmt.Sprintf(format, args...), NoPos: true, Near: d.Pos()}
+	}
+	n := len(d.TypeOf)
+	switch {
+	case d.IsRow:
+		rel := parser.ObjectName{Name: d.TypeOf[n-1]}
+		if n > 1 {
+			rel.Schema = d.TypeOf[n-2]
+		}
+		tbl, ok := ctxPlanCatalogBase(ctx).LookupTable(rel, ctx.CurrentDatabaseOid)
+		if !ok {
+			return fail("42P01", "relation \"%s\" does not exist", rel)
+		}
+		t.Name = rowTypeName(tbl)
+	case n == 1:
+		var ok bool
+		if t, ok = param(d.TypeOf[0]); !ok {
+			return fail("42704", "variable \"%s\" does not exist", d.TypeOf[0])
+		}
+	default:
+		col, _, err := typeOfColumn(ctx, d.TypeOf)
+		if ee, ok := err.(*ExecError); ok {
+			return fail(ee.Code, "%s", ee.Message)
+		}
+		if t = catalogTypeFromColumnType(col); col.Schema != "" {
+			t.Name = col.Schema + "." + col.Name
+		}
+	}
+	if d.Type.IsArray {
+		t.IsArray = true
+	}
+	return t, nil
 }
 
 // pgTypeofOID is pgTypeofOIDForName, which does not know a name with a schema.

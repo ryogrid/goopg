@@ -1478,9 +1478,9 @@ func pulledSemiJoinInfo(jointype parser.JoinType, rhs, emittingBits RelSet, span
 		rightRs, rok := relidsOfExpr(b.Right, allSpans)
 		switch {
 		case rok && relsSubset(rightRs, rhs) && (!lok || !relsOverlap(leftRs, rhs)):
-			rhsExprs = append(rhsExprs, b.Right)
+			rhsExprs = append(rhsExprs, uniqueOperand(b.Right))
 		case lok && relsSubset(leftRs, rhs) && (!rok || !relsOverlap(rightRs, rhs)):
-			rhsExprs = append(rhsExprs, b.Left)
+			rhsExprs = append(rhsExprs, uniqueOperand(b.Left))
 		default:
 			allEq = false
 		}
@@ -1495,6 +1495,14 @@ func pulledSemiJoinInfo(jointype parser.JoinType, rhs, emittingBits RelSet, span
 		sj.SemiRhsProblemSpace = true
 	}
 	return sj
+}
+
+// uniqueOperand is e without a cast that keeps different values different.
+func uniqueOperand(e Expr) Expr {
+	if c, ok := e.(*CastExpr); ok && c.IsOperandCast() && (c.SourceType == "int2" || c.SourceType == "int4" || c.SourceType == "float4") {
+		return c.Operand
+	}
+	return e
 }
 
 // rebasePulledQual moves one bound body conjunct into problem space:

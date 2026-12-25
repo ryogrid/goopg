@@ -885,7 +885,7 @@ func NewCastExprFromParser(cat catalog.Catalog, x *parser.CastExpr, operand Expr
 		TargetType: typeName,
 		SourceType: exprType(operand).Name,
 		Typmod:     encodeTypmod(typeName, x.Typmods),
-		Explicit:   true,
+		Explicit:   !x.Assignment,
 	})
 }
 

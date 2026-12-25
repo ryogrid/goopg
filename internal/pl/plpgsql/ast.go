@@ -84,6 +84,10 @@ type Declaration struct {
 	typePos  int
 	Name     string
 	Type     parser.ColumnType
+	// TypeOf is what stands before %TYPE, unless that is a variable declared in the body, or
+	// before %ROWTYPE, for which IsRow is set. Type then only tells whether it is an array.
+	TypeOf   []string
+	IsRow    bool
 	Default  parser.Expr // nil when no DEFAULT / := initializer
 	Constant bool
 	NotNull  bool

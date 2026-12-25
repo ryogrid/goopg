@@ -30,7 +30,7 @@ func mixedOperandType(l, r string) string {
 		return "timestamptz"
 	case (l == "float4" || r == "float4") && number(l) && number(r):
 		return "float8"
-	case l == "float8" && (r == "numeric" || r == "int8"), r == "float8" && (l == "numeric" || l == "int8"):
+	case l == "float8" && number(r), r == "float8" && number(l):
 		return "float8"
 	}
 	return ""
@@ -44,6 +44,12 @@ func BelowComparedCast(e Expr) Expr {
 		return c.Operand
 	}
 	return e
+}
+
+// IsOperandCast tells whether asOperandType, or oper() for the preferred type
+// of numbers, has added the cast.
+func (c *CastExpr) IsOperandCast() bool {
+	return c.Compared || !c.Explicit && c.Assigned == nil && c.TargetType == "float8"
 }
 
 // orderedAs is e without the cast that asOperandType has added if a sort by one is
@@ -88,7 +94,8 @@ func asOperandType(e Expr, from, to string) Expr {
 	if c, ok := e.(*NumericConst); ok && len(c.Value) <= 15 {
 		return e
 	}
-	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from, Compared: true}
+	// An integer or numeric is cast by oper(): no operator takes it with a float8.
+	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from, Compared: to != "float8" || from == "float4"}
 }
 
 // coerceMixedOperands casts the operands of a comparison, or of a calculation
@@ -196,13 +203,14 @@ func coerceInList(in *InExpr) Expr {
 		return in
 	}
 	compare, combine := parser.OpEq, parser.OpOr
+	single := len(constants) < 2
 	if in.Negated {
 		compare, combine = parser.OpNe, parser.OpAnd
 	}
 	var out Expr
-	if len(constants) == 1 {
-		columns = append(constants, columns...)
-	} else if len(constants) > 1 {
+	if single {
+		columns = in.List
+	} else {
 		rest := *in
 		rest.List = constants
 		out = coerceInList(&rest)
