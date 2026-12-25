@@ -388,6 +388,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-71 `%TYPE`: the second NOTICE for a column of RETURNS TABLE is missing, one error points two characters off, and a table named by an unreserved keyword is refused (`begin.a%type`)
 - [ ] P15-72 A cast to a type of a missing schema says that the type does not exist, PostgreSQL that the schema does not; `pg_typeof` of a domain column read through a subquery in the select list gives the base type
 - [ ] P15-73 COPY FROM: an error in an array or `varchar(n)` value has no `column x` in its CONTEXT (part of P15-11 c)
+- [ ] P15-74 PL/pgSQL has no `FOREACH ... IN ARRAY` (syntax error at its END).
 - [x] P15-33 `json_build_object`, `json_build_array` and the jsonb ones
 - [x] P15-34 Window functions and aggregates inside `ARRAY[]`, `ROW()` and subscripts
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`
