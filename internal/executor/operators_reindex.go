@@ -32,6 +32,9 @@ type reindexOp struct {
 	stmt *parser.ReindexStmt
 	ctx  *Context
 	done bool
+	// skipChecks: rows that were in the table before are not checked for
+	// duplicates again (reindex_index's skip_constraint_checks).
+	skipChecks bool
 }
 
 func newReindexOp(s *parser.ReindexStmt) *reindexOp { return &reindexOp{stmt: s} }
@@ -329,6 +332,9 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	if err := checkForeignDroppedColumn(idx.Table); err != nil {
 		return err
 	}
+	if err := checkIndexNotInUse(o.ctx, idx, "REINDEX INDEX"); err != nil {
+		return err
+	}
 	if idx == nil || idx.Method != "btree" || idx.Table == nil {
 		return nil
 	}
@@ -372,7 +378,9 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	newRel.RelOid = o.ctx.Catalog.AllocOID()
 	scheduled := createdRewriteStorage(o.ctx, newRel, false)
 	dop := &ddlOp{ctx: o.ctx}
-	if err := dop.bulkBuildBTreeFull(idx, newRel, tbl, cols, resolveIndexKeyExprs(storedPlanCatalog(o.ctx), tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
+	skipped := o.skipChecks && (idx.Unique || idx.IsExclusion)
+	unique := idx.Unique && !skipped
+	if err := dop.bulkBuildBTreeFull(idx, newRel, tbl, cols, resolveIndexKeyExprs(storedPlanCatalog(o.ctx), tbl, idx), unique, unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
 		if !scheduled {
 			_ = removeRelationStorage(o.ctx.Pool, o.ctx.FSM, o.ctx.VM, newRel, false)
 		}
@@ -380,6 +388,10 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	}
 	if err := o.setIndexRelfilenode(idx, idxRel, newRel, scheduled); err != nil {
 		return err
+	}
+	if skipped {
+		// An invalid index can have duplicates, so it stays invalid.
+		return nil
 	}
 	return o.markRebuiltIndexValid(idx, dop.brokenHotChain)
 }

@@ -3628,6 +3628,7 @@ opt_copy_opts:
 	| WITH '(' copy_opt_list ')'           { $$ = $3 }
 	| '(' copy_opt_list ')'                { $$ = $2 }
 	| WITH copy_trail_list                 { $$ = $2 }
+	| WITH                                 { $$ = []CopyOption(nil) }
 	| copy_trail_list                      { $$ = $1 }
 
 copy_opt_list:

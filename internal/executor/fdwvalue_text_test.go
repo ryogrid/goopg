@@ -83,7 +83,8 @@ func TestForeignInputServerText(t *testing.T) {
 			} else if d, err := evalCast(NewStringDatum(text), ct.Name, 0, ctx); err == nil {
 				assigned(d)
 			}
-			short, ok := in.serverText(0, []byte(text))
+			var short Datum
+			ok := in.serverText(&short, 0, []byte(text))
 			if !ok {
 				if must {
 					t.Errorf("%s %q goes the long way", name, text)

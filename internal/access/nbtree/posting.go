@@ -3,6 +3,8 @@ package nbtree
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
+	"sort"
 
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -74,6 +76,9 @@ func (f indexFormat) postingOffsetFor(key []byte) int {
 // class of bug `itemEncodedSize` was introduced to close for plain items
 // (root-0040), and it gets the same treatment: one function, two callers.
 func (f indexFormat) postingChunkLens(key []byte, n int) []int {
+	if f.noDedup {
+		return slices.Repeat([]int{1}, n)
+	}
 	if n <= 1 {
 		return []int{n}
 	}
@@ -113,6 +118,9 @@ func (f indexFormat) runFootprint(key []byte, n int) int {
 		return 0
 	}
 	const itemIDSize = 4 // matches storage.itemIDSize
+	if f.noDedup {
+		return n * (itemIDSize + MaxAlign(f.bodySize(key)))
+	}
 	total := 0
 	for _, c := range f.postingChunkLens(key, n) {
 		if c == 1 {
@@ -328,6 +336,22 @@ func (f indexFormat) appendTIDToPosting(raw []byte, tid storage.ItemPointer) ([]
 		return nil, fmt.Errorf("btree posting: %d TIDs exceeds BT_OFFSET_MASK %d", len(tids), BTPostingMaxTIDs)
 	}
 	return f.marshalPosting(key, tids), nil
+}
+
+// PostingListOffset finds the place of tid in a posting list (_bt_binsrch_posting).
+// off is 0 if tid is outside of the list, and found says that the list has it.
+func PostingListOffset(posting []byte, tid storage.ItemPointer) (off int, found bool, err error) {
+	start, n, err := postingBounds(posting)
+	if err != nil {
+		return 0, false, err
+	}
+	off, found = sort.Find(n, func(i int) int {
+		return compareItemPointers(tid, PGItemPointerAt(posting[start+i*SizeOfItemPointerData:]))
+	})
+	if off == n {
+		off = 0
+	}
+	return off, found, nil
 }
 
 // SwapPosting is upstream's `_bt_swap_posting` (nbtdedup.c), the posting-list

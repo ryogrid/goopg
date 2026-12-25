@@ -170,8 +170,11 @@ func ToastLargeColumnsIfNeeded(ctx *Context, rel storage.RelFileNode, cols []cat
 		return row, nil
 	}
 	out := row
-	for i, col := range cols {
-		d, _, err := toastDatum(ctx, rel, col, row[i], ToastThreshold)
+	for i := range cols {
+		if fitsInline(&cols[i], &row[i]) {
+			continue
+		}
+		d, _, err := toastDatum(ctx, rel, cols[i], row[i], ToastThreshold)
 		if err != nil {
 			return nil, err
 		}
@@ -183,6 +186,21 @@ func ToastLargeColumnsIfNeeded(ctx *Context, rel storage.RelFileNode, cols []cat
 		}
 	}
 	return out, nil
+}
+
+// fitsInline reports the usual values that toastDatum would leave as they are, but for the
+// blanks of a bpchar, which the encoder adds too.
+func fitsInline(col *catalog.Column, d *Datum) bool {
+	switch d.Kind {
+	case KindBytes:
+		return false
+	case KindNumeric:
+		return !isBigNumeric(*d)
+	case KindString:
+		const short = ToastThreshold / 32
+		return !col.Type.IsArray && len(d.StringValue()) <= short && (len(col.Type.Args) == 0 || col.Type.Args[0] <= short)
+	}
+	return true
 }
 
 // toastDatum stores a value that takes more than limit bytes in the TOAST
@@ -370,8 +388,9 @@ func toastWidest(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, r
 }
 
 // toastAndEncodeRow gives the data area of the tuple that stores row, with long
-// values out of line, and the row with the pointers to them.
-func toastAndEncodeRow(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, row Row) (Row, []byte, error) {
+// values out of line, and the row with the pointers to them. The data area begins at
+// position room of the buffer.
+func toastAndEncodeRow(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, row Row, room int) (Row, []byte, error) {
 	fail := func(err error) (Row, []byte, error) {
 		// Keep an ExecError (22P02 invalid input, 22003 out of range) as it is.
 		var ee *ExecError
@@ -385,11 +404,11 @@ func toastAndEncodeRow(ctx *Context, rel storage.RelFileNode, cols []catalog.Col
 		return fail(err)
 	}
 	for {
-		body, err := EncodeRowPGCtx(cols, row, ctx, 0)
+		body, err := appendRowPGCtx(make([]byte, room, room+256), cols, row, ctx, 0)
 		if err != nil {
 			return fail(err)
 		}
-		size := (23+len(NullBitmapPG(row))+7)&^7 + len(body)
+		size := (23+len(NullBitmapPG(row))+7)&^7 + len(body) - room
 		if size <= storage.MaxHeapTupleSize {
 			return row, body, nil
 		}

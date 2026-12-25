@@ -163,6 +163,15 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
 - [ ] S-9 Parallel shards: async Append with joins and aggregates; time of the statements against PostgreSQL as coordinator and against one server
 - [x] S-10 User documentation: a sharded setup step by step, what is sent, limits
+- [x] S-12 `bench/sharding`: forms of Q18 and Q12 that leave more to the shards, times against one server and against PostgreSQL as coordinator
+- [x] S-16 (done) goopg builds for macOS and Linux on arm64 (`GOOS=darwin|linux GOARCH=arm64 go build ./cmd/goopg`); it has not run there yet
+- [ ] S-17 (first) What compiles for macOS and arm64 but behaves otherwise; the round trips of Q18 and Q12 with the delay of a network
+- [ ] S-13 (first, user 2026-12-25) Loading through goopg into goopg shards: 13.1 s for 60000 rows, PostgreSQL 2.9 s; the shard parses the
+  prepared INSERT of a batch again at each Execute; the whole setup of the demo 450 s against 91 s
+- [ ] S-14 (first) goopg as a shard for Q18 and Q12: the grouped view 0.69 s against 0.42 s with PostgreSQL shards, the join of Q12 0.35 s
+  against 0.27 s
+- [x] S-15 (done) Q18 as written on the coordinator: 5.1 G instead of 12.0 G instructions for 1.2 million fetched rows of scale factor 0.2
+- [ ] S-18 (first) Memory and spilling of Q18 at scale factor 1, on shard and coordinator
 - [ ] S-11 Custom plans for prepared statements as in `plancache.c` (`choose_custom_plan`, `plan_cache_mode`); goopg has generic
   plans only, so with `enable_partitionwise_join = on` a prepared join with `key = $1` asks all shards; before S-9
 
@@ -375,19 +384,33 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-31 (done) COALESCE, GREATEST, LEAST, ARRAY and CASE returned an untyped literal beside a value of bytea, uuid, jsonb, inet, a range, an array, an enum or a composite type as it was written and did not check it; RETURNING did so for interval and bytea
 - [ ] P17-32 COALESCE and CASE accept values of types that do not match (uuid and inet, `text[]` and `int[]`), PostgreSQL refuses them; `standard_conforming_strings = off` has no effect
 - [x] P17-33 Arrays with several dimensions or a lower bound other than 1 lost their shape when they were stored, sent in binary form, sliced, joined or read by a function
-- [ ] P17-34 `array_sort`, `array_reverse`, `array_shuffle`, `array_sample`, `trim_array` and `width_bucket` over an array do not exist
+- [x] P17-34 (done) `array_sort`, `array_reverse`, `array_shuffle`, `array_sample`, `trim_array` and `width_bucket` over an array do not exist
 - [x] P17-35 (done) An index built over updated rows named the wrong tuple of a HOT chain and led to other rows later. Indexes built before by CREATE INDEX or REINDEX after an UPDATE need `REINDEX DATABASE` once in each database
 - [x] P17-36 (done) Two conditions of an outer join on one column of its inner side (`a LEFT JOIN b ON a.v = b.x AND a.k = b.x`): one of them was not checked in a nested loop
 - [x] P17-37 (done) Two columns of a subquery, WITH query or VALUES with one type became the same parameter of a remote query
 - [x] P17-38 (done) `lag`, `lead`, `first_value`, `last_value` and `nth_value` had the wrong type; a bigint above 2^53 was compared with a double precision without rounding
 - [x] P17-39 (done, P14-99) `REINDEX CONCURRENTLY` loses rows that are written during the build, `REINDEX TABLE` of a partitioned table and `REINDEX SCHEMA` leave out the partitions
 - [x] P17-40 (done) `a FULL JOIN b USING (k) RIGHT JOIN c USING (k)` can lose a condition when the FULL JOIN is reduced
-- [ ] P17-41 A btree index stores one spelling for equal values of `numeric` and `double precision` (1.0 and 1.00, 0 and -0); an index-only scan returns it for all of them
+- [x] P17-41 (done, P14-101) A btree index stores one spelling for equal values of `numeric` and `double precision` (1.0 and 1.00, 0 and -0); an index-only scan returns it for all of them
 - [x] P17-42 (done) The length of the elements of `bit(n)[]` and `varbit(n)[]` was not checked
+- [x] P17-43 TRUNCATE, DROP, ALTER TABLE, CREATE INDEX, CLUSTER, REINDEX and REFRESH went ahead on a table that an open cursor or the statement around them reads, or that has pending trigger events
+- [x] P17-50 (done) `array_position`, `array_positions`, `array_remove` and `array_replace` compared the texts of the elements (`'24:00'` and `1 day`, dates with another DateStyle, `jsonb`, ranges)
+- [x] P17-51 (done) `ARRAY[1,'NaN']::float8[]` brought the elements to a common type before the cast, `= ANY (ARRAY[1.5,'3']::int[])` did not cast them at all, `x::varchar(1)[]` and `x::numeric(3,1)[]` were syntax errors, `x::timestamp(0)[]` ignored the precision
+- [x] P17-52 (done) `1::date`, `true::date`, `1.5::date` returned the number: a cast between built-in types that does not exist is the error 42846 of parse analysis now
+- [x] P17-49 (done) A row that does not belong to the partition it is inserted into was refused with `moving row to another partition during a BEFORE FOR EACH ROW trigger` though the trigger had not changed it
+- [ ] P17-53 `col = ANY ('{a,b}'::type[])` does not use the index if col is `name` or `char(n)`, or a `text` compared with a `bpchar[]` (`varchar` with `text[]`, and elements in quotes, are done)
+- [ ] P17-44 COPY FROM into a partitioned table stops at the first bad row; PostgreSQL finds the partitions of a batch of rows before it stores them and may report the error of a later row (no wrong data)
 - [x] P17-45 (done) Window functions over columns of one name of two tables (`sum(t1.k) OVER w, sum(t2.k) OVER w`) returned the first one twice; `PARTITION BY t1.s` and `t2.s` were one window
 - [x] P17-46 (done) With `enable_partitionwise_aggregate`, HAVING was not applied to a grouping that ends above a Gather
 - [x] P17-47 (done) `inet` and `cidr` values are compared as texts (ORDER BY, `<`, BETWEEN, min, max, index ranges), and enum values from arrays are sorted by label
-- [ ] P17-48 `@>`, `<@` and `&&` on arrays of numeric, float, interval and jsonb compare the elements as texts (`array[1.0] @> array[1.00]` is false)
+- [x] P17-48 (done) `@>`, `<@` and `&&` on arrays of numeric, float, interval and jsonb compare the elements as texts (`array[1.0] @> array[1.00]` is false)
+- [x] P17-54 (done) `char(n) = varchar` kept the trailing blanks of the varchar value, so joins and IN lost rows; the remote server compared as PostgreSQL does
+- [x] P17-60 (done) numeric in binary format: values of PostgreSQL with trailing zero digits, NaN and the infinities were read wrongly (10000 became 1), NaN and the infinities sent wrongly; COPY BINARY, subscriptions with binary = true, binary parameters
+- [x] P15-82 (done) PL/pgSQL: `i > ALL (a)`, `i <> ALL (a)` and `i < ANY (a)` in an expression were evaluated as `i = ANY (a)`
+- [ ] P15-83 Extended protocol: a bad value of a domain, timestamp or array parameter fails at Execute and not at Bind, without `CONTEXT: unnamed portal parameter $1`; `insert into t(int4col, int2col) values ($1, $1)` is accepted (42P08 inconsistent types deduced for parameter $1); a parameter number that the statement does not use is accepted without a type (42P18 could not determine data type of parameter $1)
+- [x] P15-83 (done) `extract(...)` was an integer: `extract(year from d)/2` lost its fraction and `date_part('second', ts)` was stored as 4 for 3.5
+- [x] P15-84 (done) `CASE WHEN c THEN numeric ELSE 1 END / 2` divides as integers where the ELSE branch is taken
+- [ ] S-19 `DISTINCT`, set operations, window functions and recursive CTEs keep all rows in memory, `work_mem` does not limit them (hash aggregation: S-18)
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
 - [x] P16-76 `=`, GROUP BY, DISTINCT, joins and sorts compared the texts of arrays, jsonb, ranges and rows
@@ -426,7 +449,9 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P16-80 `a LEFT JOIN b ON a.k = b.k AND b.w > 10 WHERE b.k IS NULL`, an anti join in PostgreSQL (reduce_outer_joins): goopg kept the left join if another column of b was read, checked `b.w > 10` at the join and not in the scan of b, planned a join on the right side alone, and never joined partitionwise. Also for RIGHT and FULL joins, joins in parentheses, USING, and IS NULL above a view (design 12, section 8)
 - [ ] P16-81 no Merge Right Anti Join, neither for NOT EXISTS nor for P16-80: with an index on the nullable side goopg sorts both sides
 - [x] P16-82 `FROM local, b, c WHERE b.k = c.k`: b and c were never joined first, since a join with its own condition inside did not count as unconnected (joinrels.c); with b and c on one server, or partitioned the same way, no join was sent
-- [ ] P16-83 a LATERAL subquery that is an operand of JOIN (`pa a CROSS JOIN LATERAL (SELECT b.w FROM pb b WHERE b.k = a.k) s`, and LEFT JOIN LATERAL ... ON true) is not pulled up: all of pa and pb is fetched, PostgreSQL sends a join per shard. The form with a comma works, but not if the body has an outer join
+- [x] P16-83 a LATERAL subquery that is an operand of JOIN (`pa a CROSS JOIN LATERAL (SELECT b.w FROM pb b WHERE b.k = a.k) s`, and LEFT JOIN LATERAL ... ON true) is pulled up, and joins of shards with it are sent. Left: a condition of an outer join inside it that reads an operand outside; with a comma, a RIGHT JOIN in the body is not reduced by the WHERE clause above; columns that only the pulled subquery reads are fetched from a join too
+- [x] P16-86 (done) PRIMARY KEY, UNIQUE, EXCLUDE and CREATE UNIQUE INDEX of a partitioned table were accepted without the columns of the partition key, so rows with equal keys in two partitions were stored; now the errors of DefineIndex, also for ATTACH PARTITION and sub-partitioned tables
+- [ ] P16-87 (later, performance) Each shift and reduce of the parser copies a `yySymType` of 2224 bytes: a general cost of all statements that are parsed
 - [x] P14-90 `DROP TABLE` of a table that a foreign key refers to succeeds and leaves the key; `DROP SCHEMA ... CASCADE` misses foreign keys, defaults and views outside the schema (both by `performDeletions`)
 - [x] P14-91 A subscriber did not find rows by keys (or whole rows, REPLICA IDENTITY FULL) with numeric, float, date, time or bytea columns: UPDATE and DELETE were skipped with a log line, and a NULL in the old row matched any value
 - [x] P14-92 A publisher sent `timestamptz` without a zone; a subscriber in another time zone stored another instant
@@ -503,7 +528,10 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-21 Composite fields lose their typmod; float4 arithmetic keeps text digits; `ALTER COLUMN TYPE x[]` ignores the brackets
 - [ ] P15-22 A column-level `CONSTRAINT name` is lost for REFERENCES and PRIMARY KEY; CHECK, DEFAULT and CREATE AGGREGATE accept unknown functions; the position of a bad literal in a UNION branch points at the first branch
 - [ ] P15-23 `FOREACH` in PL/pgSQL; `array_replace`, `range_agg`, `to_jsonb`; `COPY ... WITH ;`
-- [ ] P15-24 Seen by the P15-20 work: `f * '1e200'` gives Infinity instead of an overflow error; `pg_typeof` prints a number inside PL/pgSQL; `'101'::bit` is not cut to one bit; `char(n)[]` elements compare with their padding; a user's function named like a built-in is not considered for every argument type; width_bucket with an array; `@`, `|/`, `||/`; nondeterministic collations
+- [ ] P15-24 Seen by the P15-20 work: `f * '1e200'` gives Infinity instead of an overflow error; `pg_typeof` prints a number inside PL/pgSQL; `'101'::bit` is not cut to one bit; `char(n)[]` elements compare with their padding; a user's function named like a built-in is not considered for every argument type; width_bucket with an array; `@`, `|/`, `||/`
+- [ ] P15-81 `deterministic = false` of a collation is stored and ignored: values are compared by their bytes, so rows are missing without an error.
+  `create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false); create table n1 (t text collate ci); insert into n1 values ('abc'), ('ABC');`
+  `select * from n1 where t = 'aBc'` gives 2 rows in PostgreSQL and none here; `group by t` and `distinct` give 1 group and 2 here; `create unique index on n1 (t)` fails and is accepted here. LIKE, hash and merge joins and the keys of indexes are concerned as well
 - [x] P15-25 `(1::numeric/1) * 3e-05::float8 <= 1` is false: numeric times float8 below 1e-4 compares wrongly
 - [ ] P15-27 Under DateStyle DMY a date literal in `SELECT`, `UPDATE ... SET` or `WHERE` inside a function is read as MDY (fixed on pfdw3-types, fb7f64a9c)
 - [ ] P15-28 PL/pgSQL replaces a variable's name in the column list of INSERT: `declare d date; ... insert into z(d) values (...)` is a syntax error
@@ -529,6 +557,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P14-94 `VACUUM FULL` removes dead rows but does not write the table and its indexes anew: the pages with rows stay as they are and the indexes keep their size (`cluster_rel`; `CLUSTER` is the same work with an order). Nothing of sharding needs it
 - [x] P14-99 `REINDEX CONCURRENTLY` lost rows: goopg has no second scan of the table (`index_validate`), and rows that other sessions inserted or updated during the build were missing in the new index — wrong answers of index scans, duplicates in unique indexes. The build now holds ShareLock to the commit, as `CREATE INDEX CONCURRENTLY` did already. `REINDEX` of a partitioned table or index did nothing at all; it now rebuilds the indexes of the partitions, and this and the SCHEMA and DATABASE forms commit after each relation
 - [ ] P14-100 Both CONCURRENTLY forms therefore stop writers for the time of the build, where PostgreSQL lets them go on; a transaction that has read by the index and then writes can end in a deadlock with it. Needs: the new index in the catalog, not ready, then ready but not valid and kept up by writers; waits for lockers between the steps; a second scan that adds the TIDs that are missing, with the check of unique keys; a wait for older snapshots; the swap (`DefineIndex`, `ReindexRelationConcurrently`)
+- [x] P14-101 btree indexes merged keys that are equal but not the same into one posting list. They follow `_bt_allequalimage` now: `numeric`, `double precision`, `real`, `jsonb`, nondeterministic collations and the like have no posting lists, as in PostgreSQL (`index_equal_not_same`)
 - [ ] P14-18 Before-images for the remaining registries, one commit each (§8)
 - [ ] P14-19 View and expression deparser over the query tree (§14)
 - [ ] P15-14 Text search stage A: catalog, regconfig, default configuration

@@ -19,6 +19,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // flattenExprOr flattens a planner Expr's top-level OR tree into its arms, as
@@ -60,31 +61,47 @@ func combineOr(arms []Expr) Expr {
 // M0148-0001c3a4 (a)); ok is kept for the callers' contract and is always
 // true. The operand type part of PG's key (opno, inputcollid) is
 // approximated by the key's literal kind (keyTypeTag).
-func groupSimilarOrArgs(tbl *catalog.Table, indexes []*catalog.Index, arms []Expr) ([]Expr, bool) {
+func groupSimilarOrArgs(cat catalog.Catalog, tbl *catalog.Table, indexes []*catalog.Index, leaf Node, arms []Expr) ([]Expr, bool) {
 	type armKey struct {
 		col, typ string
 		op       parser.OpCode
 	}
 	keyCols := map[string]bool{}
+	exprKeys := scanExprKeys(belowFilters(leaf))
+	seen := tbl // with a column for each expression key
+	if len(exprKeys) > 0 {
+		seen = exprKeyTable(tbl, exprKeys)
+	}
 	for _, idx := range indexes {
 		if !idx.HasStorage() || idx.DeclaredHash {
 			continue
 		}
-		for _, c := range idx.Columns {
+		for i, c := range idx.Columns {
+			if c == "" {
+				id, _ := indexExprID(cat, idx, i, tbl)
+				k := exprKeyByID(exprKeys, id)
+				if k < 0 {
+					continue
+				}
+				c = exprKeys[k].name
+			}
 			keyCols[c] = true
 		}
 	}
 	keys := make([]*armKey, len(arms))
 	for i, arm := range arms {
+		if len(exprKeys) > 0 {
+			arm, _ = replaceExprKeys(arm, exprKeys, len(tbl.Columns), func(int) bool { return true })
+		}
 		bin, ok := arm.(*BinaryOp)
 		if !ok {
 			continue
 		}
 		cr, val, colOnRight, ok := normalizeColumnIndexKey(bin.Left, bin.Right)
-		if !ok || cr.Index < 0 || cr.Index >= len(tbl.Columns) {
+		if !ok || cr.Index < 0 || cr.Index >= len(seen.Columns) {
 			continue
 		}
-		name := tbl.Columns[cr.Index].Name
+		name := seen.Columns[cr.Index].Name
 		if !keyCols[name] {
 			continue
 		}
@@ -339,11 +356,11 @@ func arrayLiteralElements(typ catalog.Type, list []Expr) ([]Expr, bool) {
 	if !isStr || !isArrayLiteralString(sc.Value) {
 		return list, true
 	}
-	body := strings.TrimSpace(sc.Value[1 : len(sc.Value)-1])
-	if strings.ContainsAny(body, "{}\"\\") {
+	v, perr := array.Parse(sc.Value, ',')
+	if perr != nil {
 		return nil, false
 	}
-	if body == "" {
+	if len(v.Elems) == 0 {
 		// An empty array matches nothing. The primary-array producers keep
 		// it a Filter (a zero-element probe has no shape here); a column
 		// qual or the selectivity estimator takes it as is.
@@ -355,21 +372,18 @@ func arrayLiteralElements(typ catalog.Type, list []Expr) ([]Expr, bool) {
 		intCol = !typ.IsArray
 	}
 	var out []Expr
-	for _, tok := range strings.Split(body, ",") {
-		tok = strings.TrimSpace(tok)
+	for _, e := range v.Elems {
 		switch {
-		case strings.EqualFold(tok, "NULL"):
+		case e.Null:
 			out = append(out, &NullConst{pos: sc.pos})
-		case tok == "":
-			return nil, false
 		case intCol:
-			v, err := strconv.ParseInt(tok, 10, 64)
+			v, err := strconv.ParseInt(strings.TrimSpace(e.Text), 10, 64)
 			if err != nil {
 				return nil, false
 			}
 			out = append(out, &IntegerConst{pos: sc.pos, Value: v})
 		default:
-			out = append(out, &StringConst{pos: sc.pos, Value: tok})
+			out = append(out, &StringConst{pos: sc.pos, Value: e.Text})
 		}
 	}
 	return out, true
@@ -477,7 +491,7 @@ func castIsColumnArrayType(target string, typ catalog.Type) bool {
 	}
 	elem := strings.TrimSpace(strings.TrimSuffix(t, "[]"))
 	canon := map[string]string{"int": "int4", "integer": "int4", "int4": "int4", "smallint": "int2", "int2": "int2",
-		"bigint": "int8", "int8": "int8", "text": "text"}
+		"bigint": "int8", "int8": "int8", "text": "text", "varchar": "text", "character varying": "text"}
 	ce, ok1 := canon[elem]
 	cc, ok2 := canon[typ.Name]
 	return ok1 && ok2 && ce == cc
@@ -604,7 +618,7 @@ func (s *searchCtx) bitmapOrPathsFor(
 		if bin, ok := conj.(*BinaryOp); !ok || bin.Op != parser.OpOr || bin.Nested {
 			continue
 		}
-		arms, ok := groupSimilarOrArgs(tbl, indexes, flattenExprOr(conj))
+		arms, ok := groupSimilarOrArgs(s.cat, tbl, indexes, leaf, flattenExprOr(conj))
 		if !ok {
 			continue
 		}
@@ -1010,7 +1024,7 @@ func predicateImpliedBy(clause, predicate Expr) bool {
 			return false
 		default:
 			return exprEqual(clause, predicate) || provePartialIndexPredicate(predicate, clause) ||
-				operatorPredicateProof(clause, predicate)
+				operatorPredicateProof(clause, predicate) || atomImplies(clause, predicate)
 		}
 	}
 }

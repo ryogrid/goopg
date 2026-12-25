@@ -225,7 +225,7 @@ func checkRoutedRow(ctx *Context, root, part *catalog.Table, row Row) error {
 }
 
 // stillInPartition is the check of ExecBRInsertTriggers after a copy of a trigger
-// of the partitioned table has run.
+// of the partitioned table has changed the row.
 func stillInPartition(ctx *Context, trigger string, tbl *catalog.Table, row Row) error {
 	err := checkPartitionConstraint(ctx, tbl, tbl.Columns, row, nil)
 	if e, ok := err.(*ExecError); !ok || e.Code != "23514" {

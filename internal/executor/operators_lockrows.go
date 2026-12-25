@@ -1002,8 +1002,11 @@ func (o *lockRowsOp) findLockedScan(ctx *Context) error {
 			}
 		}
 		if probeRowLocal {
-			if idxPred := indexScanPredicate(ix.plan); idxPred != nil &&
-				filterPredMaxColRef(idxPred) < len(o.filterCols) {
+			idxPred, err := indexScanCondition(ix.plan)
+			if err != nil {
+				return err
+			}
+			if idxPred != nil && filterPredMaxColRef(idxPred) < len(o.filterCols) {
 				if o.filterPred == nil {
 					o.filterPred = idxPred
 				} else {

@@ -718,6 +718,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if isNumericPower(x) {
 			return numericMathResult("power", []Datum{left, right})
 		}
+		if comparesArrayElems(x) {
+			return arraySetOp(ctx, x, left, right)
+		}
 		if isJSONBContains(x) {
 			if x.Op == parser.OpContainedBy {
 				left, right = right, left
@@ -4048,7 +4051,9 @@ func arraySubscriptElemDatumCtx(elemType, elem string, ctx *Context) (Datum, boo
 
 func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
 	switch elemType {
-	case "text", "varchar", "character varying", "bpchar", "name":
+	case "bpchar":
+		return NewStringDatum(strings.TrimRight(elem, " ")), true
+	case "text", "varchar", "character varying", "name", "char", "bit", "varbit", "bit varying", "json", "jsonb":
 		// '02001' is not the integer the fallback would make of it.
 		return NewStringDatum(elem), true
 	case "interval":
@@ -7572,12 +7577,18 @@ func timeOfDayMicros(t time.Time) int64 {
 		int64(t.Nanosecond())/1000
 }
 
-// evalExtract implements `EXTRACT(field FROM source)` for the
-// timestamp-component fields TPC-H Q7/Q8/Q9 use (year), plus
-// the obvious neighbours (month, day, hour, minute, dow, doy,
-// epoch). Returns int8 for most fields; float8 for fractional-second
-// fields (second, millisecond, epoch). M0097-0004.
+// evalExtract implements `EXTRACT(field FROM source)`, which is numeric for
+// every field.
 func evalExtract(x *optimizer.ExtractExpr, row Row, ctx *Context) (Datum, error) {
+	d, err := extractField(x, row, ctx)
+	if err == nil && d.Kind == KindInt {
+		d = int64DivFastToNumeric(d.Int, 0)
+	}
+	return d, err
+}
+
+// extractField is evalExtract with an integer for the fields that are whole numbers.
+func extractField(x *optimizer.ExtractExpr, row Row, ctx *Context) (Datum, error) {
 	src, err := evalExpr(x.Source, row, ctx)
 	if err != nil {
 		return Datum{}, err
@@ -10283,10 +10294,6 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		}
 		if x.SplicedArray && !splicedBpcharArray(x, itemBP) {
 			clear(itemLit)
-		} else if len(x.SplicedCasts) > 0 {
-			for i := range itemBP {
-				itemBP[i] = 1
-			}
 		}
 	case len(x.List) == 1:
 		bp := declaredBpcharTypmod(x.List[0])
@@ -10302,10 +10309,6 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 // splicedBpcharArray tells whether the ARRAY[...] of x is a bpchar[]. One of
 // literals alone is a text[], whatever it is compared with.
 func splicedBpcharArray(x *optimizer.InExpr, itemBP []int64) bool {
-	if len(x.SplicedCasts) > 0 {
-		name, _ := strings.CutSuffix(x.SplicedCasts[0], "[]")
-		return bpcharCatalogType(catalog.Type{Name: name})
-	}
 	return slices.ContainsFunc(itemBP, func(bp int64) bool { return bp > 0 })
 }
 
@@ -11644,6 +11647,13 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 		case "coalesce", "greatest", "least", "nullif":
 			if len(n.Args) > 0 {
 				return declaredBpcharTypmod(n.Args[0])
+			}
+		case "array_subscript":
+			if t, ok := optimizer.ExprResultType(n); ok && n.ReturnType == "bpchar" {
+				if len(t.Args) > 0 {
+					return t.Args[0]
+				}
+				return 1
 			}
 		}
 		return 0
@@ -16320,13 +16330,23 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 
 	// array_position(anyarray, anyelement [, int]) / array_positions
-	// (arrayfuncs.c). See expr_array_position.go. M0095-0004i3.
+	// (arrayfuncs.c). See array_sort.go. M0095-0004i3.
 	case "array_position":
-		return evalArrayPosition(x, slot, ctx)
+		if len(x.Args) == 2 || len(x.Args) == 3 {
+			return callBuiltinProc(builtinProcs[3277], x, slot, ctx)
+		}
 	case "array_positions":
-		return evalArrayPositions(x, slot, ctx)
-	case "array_remove", "array_replace":
-		return evalArrayReplace(x, slot, ctx)
+		if len(x.Args) == 2 {
+			return callBuiltinProc(builtinProcs[3279], x, slot, ctx)
+		}
+	case "array_remove":
+		if len(x.Args) == 2 {
+			return callBuiltinProc(builtinProcs[3167], x, slot, ctx)
+		}
+	case "array_replace":
+		if len(x.Args) == 3 {
+			return callBuiltinProc(builtinProcs[3168], x, slot, ctx)
+		}
 
 	case "string_to_array":
 		// string_to_array(string, delimiter [, null_string]) → text[]:

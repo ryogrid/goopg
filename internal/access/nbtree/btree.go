@@ -1237,7 +1237,7 @@ type fastPathItemIdent struct {
 // pageItems()-snapshot check described by FastPathViolation. A no-op
 // wrapper (falls straight through to insertItemSorted) when
 // DebugVerifyFastPathInserts is false.
-func (bt *BTree) insertItemSortedVerified(site string, blk storage.BlockNumber, p storage.Page, it item) (int, error) {
+func (bt *BTree) insertItemSortedVerified(site string, blk storage.BlockNumber, p storage.Page, it item) (insertedAt, error) {
 	if !bt.DebugVerifyFastPathInserts {
 		return insertItemSorted(bt.format(), p, it)
 	}
@@ -1246,16 +1246,16 @@ func (bt *BTree) insertItemSortedVerified(site string, blk storage.BlockNumber, 
 		panic(err)
 	}
 	preSnap := append([]item(nil), pre...)
-	lineIdx, err := insertItemSorted(bt.format(), p, it)
+	at, err := insertItemSorted(bt.format(), p, it)
 	if err != nil {
-		return 0, err
+		return insertedAt{}, err
 	}
 	post, err := bt.format().pageItems(p)
 	if err != nil {
 		panic(err)
 	}
 	bt.checkFastPathSurvivors(site, blk, it, preSnap, post)
-	return lineIdx, nil
+	return at, nil
 }
 
 // checkFastPathSurvivors is the pre/post survivor-set comparison behind
@@ -1957,6 +1957,9 @@ type Options struct {
 	// Supplying one switches the tree to `_bt_compare` over PG binary
 	// datums and REQUIRES the tuple-shaped key operands 3b-2c-ii writes.
 	KeyDesc *PGIndexKeyDesc
+	// NoDedup makes an index without posting lists. Only for making one: an
+	// existing index says so in its metapage.
+	NoDedup bool
 	// DeadTIDs, when non-nil, enables the split-path dead-entry purge
 	// (dead_purge.go). The executor supplies a heap-verified filter; leaving
 	// it nil keeps the pre-existing behaviour exactly.
@@ -1990,6 +1993,7 @@ func OpenWithOptions(pool *storage.Pool, rel storage.RelFileNode, opts Options) 
 	if meta.Magic != BTreeMagicPG || meta.Version < BTreeMinVersionPG || meta.Version > BTreeVersionPG {
 		return nil, ErrNotABTree
 	}
+	bt.keyFmt.noDedup = !meta.AllEqualImage
 	return bt, nil
 }
 
@@ -2028,7 +2032,7 @@ func adaptPoolLogSplit(pool *storage.Pool) LogSplitFunc {
 
 // CreateWithOptions is the wired-up Create variant.
 func CreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, opts Options) (*BTree, error) {
-	bt := &BTree{pool: pool, rel: rel, logSplit: opts.LogSplit, keyFmt: indexFormat{desc: opts.KeyDesc}, deadTIDs: opts.DeadTIDs}
+	bt := &BTree{pool: pool, rel: rel, logSplit: opts.LogSplit, keyFmt: indexFormat{desc: opts.KeyDesc, noDedup: opts.NoDedup}, deadTIDs: opts.DeadTIDs}
 
 	// Ensure the relation file starts at block 0 (see
 	// BulkCreateWithOptions for rationale).
@@ -2080,7 +2084,7 @@ func CreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, opts Options
 	// Initialise the metapage (_bt_initmetapage: BTP_META opaque, the
 	// 48-byte BTMetaPageData at PageGetContents, pd_lower advanced past it).
 	metaSlot.Lock()
-	if err := initMetaPage(metaSlot.Page(), rootBlk, 0); err != nil {
+	if err := bt.initMetaPage(metaSlot.Page(), rootBlk, 0); err != nil {
 		metaSlot.Unlock()
 		pool.Unpin(rootSlot)
 		pool.Unpin(metaSlot)
@@ -2180,20 +2184,10 @@ func (bt *BTree) unpinW(s *storage.Slot) {
 // opening the tree. See ParseOpaque for the single-source-of-truth rationale.
 func ParseMeta(p storage.Page) PGBTMetaPage { return ReadPGMetaPage(p) }
 
-// initMetaPage builds block 0 from scratch: upstream's _bt_initmetapage with
-// the one goopg-specific decision baked in, namely allequalimage.
-//
-// goopg deduplicates unconditionally at build time (deduplicateToRawItems in
-// bulkload.go) and on insert, so the metapage MUST advertise allequalimage —
-// upstream's amcheck errors with "index %s has posting list tuples but
-// metapage indicates !allequalimage" otherwise, and a real PG would refuse to
-// add to an existing posting list. The faithful computation is per-opclass
-// (_bt_allequalimage in nbtutils.c, opclass support function 4, false for e.g.
-// numeric and nondeterministic collations); goopg has no equalimage support
-// functions yet, so the flag is unconditional here and the per-opclass
-// computation is a deferral-ledger row (M0130-S11.3).
-func initMetaPage(p storage.Page, root storage.BlockNumber, level uint32) error {
-	return InitPGMetaPage(p, root, level, true /* allequalimage */)
+// initMetaPage is _bt_initmetapage. allequalimage is what _bt_allequalimage
+// answered when the index was made (Options.NoDedup); later opens read it here.
+func (bt *BTree) initMetaPage(p storage.Page, root storage.BlockNumber, level uint32) error {
+	return InitPGMetaPage(p, root, level, !bt.keyFmt.noDedup)
 }
 
 // markDirtyWithPageRecord logs a metadata-page change (metapage, root flag,
@@ -2903,20 +2897,28 @@ func (bt *BTree) tryInsertNoSplit(it item) error {
 		return errNeedsSplit
 	}
 
-	lineIdx, err := bt.insertItemSortedVerified("tryInsertNoSplit", leafBlk, slot.Page(), it)
+	at, err := bt.insertItemSortedVerified("tryInsertNoSplit", leafBlk, slot.Page(), it)
 	if err != nil {
 		return errNeedsSplit
 	}
-	bt.traceInsert(leafBlk, lineIdx, it)
-	if logIns := bt.pool.LogBtreeInsert(); logIns != nil {
-		itemBytes := bt.format().marshal(it)
-		offnum := pgPhysOffnum(slot.Page(), lineIdx)
-		return bt.pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
-			return logIns(bt.rel, leafBlk, offnum, itemBytes, image)
-		})
+	return bt.logInsert(slot, leafBlk, at, it)
+}
+
+// logInsert marks the page changed by insertItemSorted and writes the record of
+// the insertion. Without a WAL hook (test helpers) the page is only marked.
+func (bt *BTree) logInsert(slot *storage.Slot, blk storage.BlockNumber, at insertedAt, it item) error {
+	bt.traceInsert(blk, at.slotOfTID(), it)
+	logIns := bt.pool.LogBtreeInsert()
+	if logIns == nil {
+		bt.pool.MarkDirty(slot)
+		return nil
 	}
-	bt.pool.MarkDirty(slot)
-	return nil
+	// The item as it was before a posting list split: redo repeats the split.
+	itemBytes := bt.format().marshal(it)
+	offnum := pgPhysOffnum(slot.Page(), at.lineIdx)
+	return bt.pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logIns(bt.rel, blk, offnum, at.postingOff, itemBytes, image)
+	})
 }
 
 // insertIntoBlock inserts `it` into the page at blk. If the page
@@ -3025,39 +3027,25 @@ func (bt *BTree) insertIntoBlock(blk storage.BlockNumber, path []storage.BlockNu
 	}
 
 	if bt.format().pageHasSpaceFor(slot.Page(), it) {
-		lineIdx, err := bt.insertItemSortedVerified("insertIntoBlock-nosplit", blk, slot.Page(), it)
+		at, err := bt.insertItemSortedVerified("insertIntoBlock-nosplit", blk, slot.Page(), it)
 		if err != nil {
 			// pageHasSpaceFor and PageInsertItemRawAt disagreed
-			// (root-0040). Fall through to the split path instead
+			// (root-0040), or the page has to be rewritten
+			// (errPostingNeedsRewrite). Fall through to the split path instead
 			// of panicking — the space budget is restated from a
 			// single source (itemEncodedSize), but a residual
 			// disagreement must not strand the latch.
 		} else {
-			bt.traceInsert(blk, lineIdx, it)
 			if childBlk != storage.InvalidBlockNumber && !op.IsLeaf() {
 				// A downlink into an internal page finishes the child's
 				// split: clear its flag in the same record
 				// (_bt_insertonpg, XLOG_BTREE_INSERT_UPPER).
-				derr := bt.insertUpperFinishChild(slot, blk, lineIdx, it, childBlk, child.take())
+				bt.traceInsert(blk, at.lineIdx, it)
+				derr := bt.insertUpperFinishChild(slot, blk, at.lineIdx, it, childBlk, child.take())
 				held.release()
 				return derr
 			}
-			// Logical-record path (M0002 redo-records): if the pool
-			// has a btree-insert hook configured, emit a small
-			// change record, with the page's image attached on its
-			// first change since the checkpoint.
-			// Falls back to plain MarkDirty when the hook isn't
-			// wired (test helpers, pre-runtime callers).
-			var derr error
-			if logIns := bt.pool.LogBtreeInsert(); logIns != nil {
-				itemBytes := bt.format().marshal(it)
-				offnum := pgPhysOffnum(slot.Page(), lineIdx)
-				derr = bt.pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
-					return logIns(bt.rel, blk, offnum, itemBytes, image)
-				})
-			} else {
-				bt.pool.MarkDirty(slot)
-			}
+			derr := bt.logInsert(slot, blk, at, it)
 			held.release()
 			return derr
 		}
@@ -3942,12 +3930,14 @@ func (bt *BTree) newRootLocked(leftSlot *storage.Slot, leftBlk, rightBlk storage
 // hotspot per the M0055 baseline pprof (analysis/btree-baseline-
 // 2026-05-06.md) — this rewrite eliminates the O(n) re-encode.
 //
-// Returns the 0-based line-pointer index (used by BTree.traceInsert) and
-// any error from PageInsertItemRawAt. Callers that have pre-verified space
+// A heap TID inside the TIDs of a posting list with the same key splits that
+// list (_bt_swap_posting): it takes the new TID, and the new item its last one.
+//
+// Returns where the item went and any error from PageInsertItemRawAt. Callers that have pre-verified space
 // via pageHasSpaceFor should use mustInsertItemSorted; callers on the
 // no-split fast path should route storage.ErrNoSpaceInPage to the split
 // path instead of panicking (root-0040).
-func insertItemSorted(f indexFormat, p storage.Page, it item) (int, error) {
+func insertItemSorted(f indexFormat, p storage.Page, it item) (insertedAt, error) {
 	count, err := PGDataItemCount(p)
 	if err != nil {
 		panic(err)
@@ -3976,10 +3966,90 @@ func insertItemSorted(f indexFormat, p storage.Page, it item) (int, error) {
 	raw := f.marshal(it)
 	// PageInsertItemRawAt is 1-based, line-pointer index lo is
 	// 0-based; convert.
-	if _, err := pgInsertItemRawAt(p, uint16(lo+1), raw); err != nil {
-		return 0, err
+	at := insertedAt{lineIdx: lo}
+	var nposting []byte
+	if lo > 0 && f.tupleKeys() && !it.pivot {
+		var err error
+		if nposting, raw, at.postingOff, err = f.splitPostingBefore(p, lo, it, raw); err != nil {
+			return insertedAt{}, err
+		}
 	}
-	return lo, nil
+	if _, err := pgInsertItemRawAt(p, uint16(lo+1), raw); err != nil {
+		return insertedAt{}, err
+	}
+	if nposting != nil {
+		if err := pgReplaceItemRaw(p, uint16(lo), nposting); err != nil {
+			panic(err) // it has the size of the list it replaces
+		}
+	}
+	return at, nil
+}
+
+// insertedAt says where insertItemSorted put an item: its 0-based line pointer,
+// and the offset in the posting list before it that the item split, or 0
+// (insertstate.postingoff).
+type insertedAt struct {
+	lineIdx    int
+	postingOff uint16
+}
+
+// slotOfTID is the line pointer that has the heap TID of the item now.
+func (at insertedAt) slotOfTID() int {
+	if at.postingOff != 0 {
+		return at.lineIdx - 1
+	}
+	return at.lineIdx
+}
+
+// errPostingNeedsRewrite says that the posting list the new item belongs in
+// cannot be split where it is. The page is rewritten without its dead items then.
+var errPostingNeedsRewrite = errors.New("btree: posting list cannot be split in place")
+
+// splitPostingBefore splits the posting list at line pointer lo-1 if the heap TID
+// of the new item belongs inside it (_bt_binsrch_posting). It returns the list that
+// replaces it, or nil, the item to insert at lo, and the offset of the split.
+func (f indexFormat) splitPostingBefore(p storage.Page, lo int, it item, raw []byte) ([]byte, []byte, uint16, error) {
+	prev, err := pgGetItemRawAllowDeadNoCopy(p, uint16(lo))
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if !isPostingRaw(prev) {
+		return nil, raw, 0, nil
+	}
+	off, found, err := PostingListOffset(prev, it.ptr)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if off == 0 && !found {
+		return nil, raw, 0, nil
+	}
+	key, _, err := f.parsePostingRaw(prev)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if f.compareKeyAttrs(key, it.key) != 0 {
+		return nil, raw, 0, nil
+	}
+	// A dead list is deleted first (postingoff -1), and one with this TID or another
+	// image of the key is no list the item can be in.
+	if dead, err := pgItemIsDead(p, uint16(lo)); err != nil {
+		return nil, nil, 0, err
+	} else if dead || found || !samePostingKey(key, raw) {
+		return nil, nil, 0, errPostingNeedsRewrite
+	}
+	nposting, raw, err := SwapPosting(raw, prev, off)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return nposting, raw, uint16(off), nil
+}
+
+// samePostingKey compares the attributes of two leaf tuples byte by byte. The key
+// of a posting list is padded.
+func samePostingKey(posting, plain []byte) bool {
+	return len(posting) == MaxAlign(len(plain)) &&
+		bytes.Equal(posting[SizeOfIndexTupleData:len(plain)], plain[SizeOfIndexTupleData:]) &&
+		(pgTInfo(posting)^pgTInfo(plain))&^IndexSizeMask == 0
 }
 
 // refillDeduplicated writes `items` — sorted, and in the EXPANDED one-entry-
@@ -4027,7 +4097,7 @@ func mustInsertItemSorted(f indexFormat, p storage.Page, it item) int {
 	if err != nil {
 		panic(err)
 	}
-	return idx
+	return idx.lineIdx
 }
 
 // tryInsertOnCachedRightmost (M0055-0002-followup-rightmost-cache)
@@ -4098,24 +4168,14 @@ func (bt *BTree) tryInsertOnCachedRightmost(blk storage.BlockNumber, it item) (b
 		bt.unpinW(slot)
 		return false, nil
 	}
-	lineIdx, err := bt.insertItemSortedVerified("tryInsertOnCachedRightmost", blk, slot.Page(), it)
+	at, err := bt.insertItemSortedVerified("tryInsertOnCachedRightmost", blk, slot.Page(), it)
 	if err != nil {
 		bt.unpinW(slot)
 		return false, nil
 	}
-	bt.traceInsert(blk, lineIdx, it)
-	if logIns := bt.pool.LogBtreeInsert(); logIns != nil {
-		itemBytes := bt.format().marshal(it)
-		offnum := pgPhysOffnum(slot.Page(), lineIdx)
-		err := bt.pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
-			return logIns(bt.rel, blk, offnum, itemBytes, image)
-		})
-		bt.unpinW(slot)
-		return true, err
-	}
-	bt.pool.MarkDirty(slot)
+	err = bt.logInsert(slot, blk, at, it)
 	bt.unpinW(slot)
-	return true, nil
+	return true, err
 }
 
 // dedupConsolidate (M0055-0003 Phase B) walks a sorted item list

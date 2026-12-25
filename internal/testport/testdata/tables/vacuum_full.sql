@@ -1,0 +1,148 @@
+-- VACUUM FULL and CLUSTER write the table into a new file.
+SET client_min_messages = warning;
+CREATE TABLE t (id int, v int, gone text, big text, n int) WITH (autovacuum_enabled = off);
+ALTER TABLE t ALTER big SET STORAGE EXTERNAL;
+INSERT INTO t SELECT g, g % 7, repeat('g', 100), CASE WHEN g % 50 = 0 THEN repeat('b' || g, 3000) END, nullif(g % 3, 0) FROM generate_series(1, 1000) g;
+CREATE UNIQUE INDEX ti ON t (id);
+CREATE INDEX tv ON t (v DESC, n NULLS FIRST);
+CREATE INDEX tp ON t (id) WHERE id < 10;
+CREATE INDEX th ON t USING hash (id);
+CREATE INDEX te ON t ((-id));
+CREATE TABLE files AS SELECT oid, relfilenode FROM pg_class WHERE relname IN ('t', 'ti', 'tv', 'tp', 'te');
+CREATE VIEW now AS SELECT c.relname, c.relfilenode <> f.relfilenode AS moved FROM files f JOIN pg_class c USING (oid) ORDER BY 1;
+UPDATE t SET v = v + 1 WHERE id % 2 = 0;
+DELETE FROM t WHERE id % 10 BETWEEN 1 AND 6;
+ALTER TABLE t DROP gone;
+VACUUM FULL t;
+SELECT * FROM now;
+SELECT ctid, id, v, length(big), n FROM t ORDER BY ctid LIMIT 5;
+SELECT count(*), sum(id), sum(v), sum(length(big)), md5(string_agg(big, ',' ORDER BY id)) FROM t;
+SELECT pg_relation_size('t') AS bytes, relpages, reltuples FROM pg_class WHERE relname = 't';
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname IN ('ti', 'tv', 'te') ORDER BY 1;
+SELECT count(DISTINCT xmin::text) > 1 AS transactions_stay FROM t;
+SET enable_seqscan = off;
+SELECT id, v FROM t WHERE id = 500;
+SELECT count(*) FROM t WHERE -id = -500;
+SELECT count(*) FROM t WHERE v = 3;
+RESET enable_seqscan;
+
+-- The order of an index
+SELECT indexrelid::regclass, indisclustered FROM pg_index WHERE indrelid = 't'::regclass ORDER BY indexrelid::regclass::text;
+CLUSTER t USING tv;
+SELECT ctid, v, n FROM t ORDER BY ctid LIMIT 6;
+SELECT bool_and(ordered) FROM (SELECT (v, coalesce(n, -1)) IS NOT NULL AND v <= lag(v, 1, 99) OVER (ORDER BY ctid) AS ordered FROM t) s;
+SELECT indexrelid::regclass, indisclustered FROM pg_index WHERE indrelid = 't'::regclass ORDER BY indexrelid::regclass::text;
+UPDATE t SET v = 100 WHERE id = 7;
+CLUSTER t;
+SELECT ctid, v FROM t ORDER BY ctid LIMIT 2;
+CLUSTER t USING te;
+SELECT ctid, id FROM t ORDER BY ctid LIMIT 3;
+ALTER TABLE t CLUSTER ON ti;
+SELECT ctid, id FROM t ORDER BY ctid LIMIT 1;
+CLUSTER;
+SELECT ctid, id FROM t ORDER BY ctid LIMIT 1;
+SELECT count(*), sum(id), sum(v), sum(length(big)), md5(string_agg(big, ',' ORDER BY id)) FROM t;
+
+-- In a transaction
+BEGIN;
+DELETE FROM t WHERE id > 500;
+UPDATE t SET v = -1 WHERE id < 20;
+INSERT INTO t VALUES (5000, 5000, NULL, 1);
+CLUSTER t USING ti;
+SELECT count(*), sum(v), max(id) FROM t;
+ROLLBACK;
+SELECT count(*), sum(v), max(id) FROM t;
+BEGIN;
+SAVEPOINT s;
+CLUSTER t USING tv;
+SELECT ctid, v FROM t ORDER BY ctid LIMIT 1;
+ROLLBACK TO s;
+SELECT ctid, id, v FROM t ORDER BY ctid LIMIT 1;
+SELECT indexrelid::regclass FROM pg_index WHERE indrelid = 't'::regclass AND indisclustered;
+COMMIT;
+BEGIN;
+VACUUM FULL t;
+ROLLBACK;
+BEGIN;
+CLUSTER;
+ROLLBACK;
+
+-- What cannot be clustered on
+CREATE TABLE other (id int);
+CREATE INDEX oi ON other (id);
+CLUSTER other;
+CLUSTER t USING none;
+CLUSTER t USING oi;
+CLUSTER t USING tp;
+CLUSTER t USING th;
+CLUSTER none;
+CLUSTER now;
+ALTER TABLE t CLUSTER ON oi;
+ALTER TABLE t CLUSTER ON tp;
+ALTER TABLE t CLUSTER ON none;
+ALTER TABLE t SET WITHOUT CLUSTER;
+CLUSTER t;
+
+-- Partitions
+CREATE TABLE p (a int, b int) PARTITION BY RANGE (a);
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100);
+CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200) PARTITION BY LIST (b);
+CREATE TABLE p21 PARTITION OF p2 DEFAULT;
+INSERT INTO p SELECT g, g FROM generate_series(199, 0, -1) g;
+CREATE INDEX pi ON p (a);
+SELECT ctid, a FROM p1 ORDER BY ctid LIMIT 1;
+BEGIN;
+CLUSTER p USING pi;
+ROLLBACK;
+CLUSTER p;
+CLUSTER p USING pi;
+SELECT ctid, a FROM p1 ORDER BY ctid LIMIT 1;
+SELECT ctid, a FROM p21 ORDER BY ctid LIMIT 1;
+SELECT indexrelid::regclass FROM pg_index WHERE indisclustered AND indrelid::regclass::text LIKE 'p%' ORDER BY indexrelid::regclass::text;
+ALTER TABLE p CLUSTER ON pi;
+ALTER TABLE p SET WITHOUT CLUSTER;
+DELETE FROM p WHERE a % 2 = 0;
+VACUUM FULL p;
+SELECT count(*), pg_relation_size('p1') AS p1, max(ctid) FROM p1;
+
+-- Other kinds
+CREATE MATERIALIZED VIEW m AS SELECT id, v FROM t ORDER BY id DESC;
+CREATE INDEX mi ON m (id);
+CLUSTER m USING mi;
+SELECT ctid, id FROM m ORDER BY ctid LIMIT 1;
+CREATE MATERIALIZED VIEW m0 AS SELECT id FROM t WITH NO DATA;
+VACUUM FULL m0;
+SELECT * FROM m0;
+CREATE TEMP TABLE tt (a int);
+INSERT INTO tt SELECT generate_series(1, 1000);
+DELETE FROM tt WHERE a > 10;
+VACUUM FULL tt;
+SELECT count(*), pg_relation_size('tt') FROM tt;
+CREATE UNLOGGED TABLE u (a int);
+INSERT INTO u SELECT generate_series(1, 1000);
+DELETE FROM u WHERE a <= 990;
+VACUUM (FULL, ANALYZE) u;
+SELECT ctid, a FROM u LIMIT 1;
+SELECT reltuples, relpages FROM pg_class WHERE relname = 'u';
+CREATE TABLE f (a int) WITH (fillfactor = 50);
+INSERT INTO f SELECT generate_series(1, 1000);
+VACUUM FULL f;
+SELECT relpages FROM pg_class WHERE relname = 'f';
+CREATE TABLE added (a int);
+INSERT INTO added VALUES (1), (2);
+ALTER TABLE added ADD b int DEFAULT 5;
+VACUUM FULL added;
+SELECT * FROM added;
+CREATE TABLE empty (a int);
+INSERT INTO empty VALUES (1);
+DELETE FROM empty;
+VACUUM FULL empty;
+SELECT pg_relation_size('empty'), count(*) FROM empty;
+-- the options that leave out the table or its TOAST relation
+CREATE TABLE vt (a int, b text); INSERT INTO vt VALUES (1, 'x');
+SELECT relfilenode AS f FROM pg_class WHERE relname = 'vt' \gset
+VACUUM (PROCESS_MAIN FALSE, FULL) vt;
+SELECT relfilenode = :f AS same FROM pg_class WHERE relname = 'vt';
+VACUUM (PROCESS_TOAST FALSE, FULL) vt;
+VACUUM (FULL) vt;
+SELECT relfilenode = :f AS same FROM pg_class WHERE relname = 'vt';

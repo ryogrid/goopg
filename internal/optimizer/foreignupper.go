@@ -228,8 +228,9 @@ func foreignInputOf(n Node) *upperInput {
 		}
 		cols := make([]Expr, len(x.Targets))
 		for i, t := range x.Targets {
+			// PostgreSQL does not pull up a subquery with a volatile output.
 			moved, ok := replaceColumns(t, in.cols)
-			if !ok {
+			if !ok || targetIsVolatile(t, in.ctx.Env.Cat) {
 				return nil
 			}
 			cols[i] = moved
@@ -981,12 +982,21 @@ func (p *Project) pushGroupingTarget(agg *Aggregate, having []Expr, sorted *Sort
 // nil if the server cannot, or if the plan that costs local is better.
 func foreignGrouping(agg *Aggregate, having, first []Expr, local PlanCost, cat catalog.Catalog) (Node, *FdwRelContext, error) {
 	schema := agg.Output()
+	read := agg.read
+	if read == nil {
+		for i := range schema {
+			read = append(read, i)
+		}
+	}
 	target := slices.Clip(first)
-	at := make([]int, len(schema))
-	for i, col := range schema {
+	at := make([]int, len(schema)) // -1: nothing reads the column
+	for i := range at {
 		at[i] = slices.IndexFunc(target, func(e Expr) bool { c, ok := e.(*ColumnRef); return ok && c.Index == i })
+	}
+	for _, i := range read {
 		if at[i] < 0 {
 			at[i] = len(target)
+			col := schema[i]
 			target = append(target, &ColumnRef{pos: agg.pos, Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx})
 		}
 	}
@@ -995,7 +1005,11 @@ func foreignGrouping(agg *Aggregate, having, first []Expr, local PlanCost, cat c
 		return nil, nil, err
 	}
 	targets := make([]Expr, len(schema))
-	for i := range targets {
+	for i, col := range schema {
+		if at[i] < 0 {
+			targets[i] = &NullConst{pos: agg.pos, Type: col.Type}
+			continue
+		}
 		targets[i] = above[at[i]]
 	}
 	return &Project{pos: agg.pos, Child: n, Targets: targets, schema: schema}, c, nil

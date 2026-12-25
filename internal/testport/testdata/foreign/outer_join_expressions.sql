@@ -79,3 +79,5 @@ select * from remote_sql('select a.k, sum(s.w0) from pa a left join vb s on a.k 
 select * from remote_sql('select a.k, s.w0 from a left join (select k, coalesce(w,0) w0 from b) s on a.k = s.k');
 select * from remote_sql('select s.w0, a.k from vb s left join pa a on a.k = s.k');
 select * from remote_sql('select a.k, s.w0 from a left join (select b.k, coalesce(b.w,c.x) w0 from b join c on b.k = c.k) s on a.k = s.k');
+-- the condition of a full join reads an output that is not strict: such a join is not sent
+select t.w, count(*) from (select (i.k is null)::int as n from (select * from a where k = v) i left join c on c.k = i.k) s full join ((select k, w from b where exists (select 1 from c where c.k = b.k)) t left join c c2 on t.k = c2.k) on c2.k = s.n group by 1 order by 1;

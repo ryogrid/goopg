@@ -783,7 +783,9 @@ type LogHeapInsertFunc func(rel RelFileNode, blk BlockNumber, lineSlot uint16, t
 // slice 3b-2c-ii-B2-b-ii). It is not a convenience: recovery cannot re-derive
 // the slot by key, because that needs the index's comparison semantics and
 // recovery holds a relfilenode with no catalog to resolve them from.
-type LogBtreeInsertFunc func(rel RelFileNode, blk BlockNumber, offnum uint16, item []byte, images ...Page) (LSN, error)
+// A postingOff other than 0 says that the item, given as it was before, split
+// the posting list at offnum-1 there (XLOG_BTREE_INSERT_POST).
+type LogBtreeInsertFunc func(rel RelFileNode, blk BlockNumber, offnum, postingOff uint16, item []byte, images ...Page) (LSN, error)
 
 // LogBtreeInsertUpperFunc emits the record for a downlink inserted into an
 // internal page without a split: the parent insert at offnum plus clearing

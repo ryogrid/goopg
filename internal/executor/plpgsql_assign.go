@@ -14,6 +14,7 @@ import (
 // setVariable stores v in the variable name, which has the slot idx.
 func (frame *plpgsqlFrame) setVariable(ctx *Context, idx int, name string, v Datum) error {
 	if strings.HasPrefix(name, "_new_") && frame.trig != nil && frame.trig.NewRow != nil {
+		frame.trig.changed = true
 		for i, c := range frame.trig.Cols {
 			if c.DeclaredTypeName != "" && c.Name == name[len("_new_"):] {
 				if err := frame.trig.checkDomain(ctx, i, v); err != nil {
