@@ -332,6 +332,9 @@ func validatePartKeyExpr(e parser.Expr, pos int, keyColNum int, ctx *Context) er
 		return err
 	}
 	if !anyColumnRef(reflect.ValueOf(e), func(*parser.ColumnRef) bool { return true }) {
+		if x, err := optimizer.ResolveExprOver(e, ctxPlanCatalog(ctx), "", nil, nil); err == nil && optimizer.SetCall(x, ctxPlanCatalog(ctx)) != nil {
+			return &ExecError{Code: "0A000", Message: "set-returning functions are not allowed in partition key expressions"}
+		}
 		return &ExecError{Code: "42P17", Pos: pos, Message: "cannot use constant expression as partition key"}
 	}
 	return nil

@@ -258,6 +258,7 @@ var setsRefused = map[string]string{
 	"a partition key":         "partition key expressions",
 	"an index expression":     "index expressions",
 	"an index predicate":      "index predicates",
+	"a statistics expression": "statistics expressions",
 }
 
 // bindExprOperators qualifies the user-defined operators of an expression, and
