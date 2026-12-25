@@ -333,3 +333,8 @@ factor 0.05, `use_remote_estimate`, a relay between coordinator and shards that 
 The delay of 20 ms shows which trips wait for each other: the time divided by 40 ms, whatever else the host does. Most are the EXPLAINs of remote
 estimates, which both send one shard after the other. A new connection takes 7 more per shard. `TestPort_PostgresFdwRoundTrips` keeps the numbers from
 exceeding PostgreSQL's.
+
+An `EXISTS` that cannot become a join (`o_custkey = 7 OR EXISTS (SELECT … FROM lineitem WHERE l_orderkey = o_orderkey AND …)`, `NOT EXISTS` in an OR,
+one in a target list) has two plans as in PostgreSQL: the query for each outer row, and one that fetches the inner side once and hashes it
+(`exists_hashed.go`; `make_subplan`, `convert_EXISTS_to_ANY`, `fix_alternative_subplan`). 36 round trips for one partition instead of 24845, 111 for all
+three where PostgreSQL has 137: the partitions of a table share the hash table here, there each has its own.

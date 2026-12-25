@@ -309,6 +309,37 @@ func hasModifyingCTE(w *parser.WithClause) bool {
 	return w != nil && slices.ContainsFunc(w.CTEs, func(c *parser.CommonTableExpr) bool { return c.DMLBody != nil })
 }
 
+// finishScans gives the scans of a planned tree their conditions, and foreign scans
+// their plans. plain is that of planOnce.
+func finishScans(node Node, plain bool, cat catalog.Catalog, plannerSet PlannerSettings) (Node, error) {
+	st := planStateOf(cat)
+	if !plain {
+		pushQualsThroughSingleRefCTEs(node)
+	}
+	canonicalizeDateTimeLiterals(node, plannerSet)
+	// M0148-0001k: a restriction on an inheritance / partition appendrel
+	// filters at every member scan, as set_append_rel_size gives each
+	// child rel its own translated copy (appendrel_pushdown.go).
+	node = prunePlan(node, cat)
+	if !plain {
+		pushAppendRelRestrictions(node)
+	}
+	if st.fdwErr != nil {
+		return nil, st.fdwErr
+	}
+	if st.foreignLeaves {
+		// Before the passes that rewrite expressions, so that the wrappers'
+		// expressions take part in them.
+		if err := planForeignLeaves(node, cat); err != nil {
+			return nil, err
+		}
+	}
+	// M0148-0001c3: a partial index scan drops the restrictions its
+	// predicate implies (create_indexscan_plan's qpqual; locking and
+	// modifying plans keep them for the EPQ recheck).
+	return dropPartialIndexImpliedQuals(cat, node), nil
+}
+
 func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (Node, int, error) {
 	st := planStateOf(cat)
 	// C-19g's remainder: the STATEMENT-shape half of `statementIsParallelSafe`
@@ -369,31 +400,17 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	// What follows for sublinks, subqueries, sets and joins has nothing to do for a
 	// plan that reads one table.
 	plain := scope.next == 2 && isPlainPlan(node)
+	if node, err = finishScans(node, plain, cat, plannerSet); err != nil {
+		return nil, 0, err
+	}
 	if !plain {
-		pushQualsThroughSingleRefCTEs(node)
-	}
-	canonicalizeDateTimeLiterals(node, plannerSet)
-	// M0148-0001k: a restriction on an inheritance / partition appendrel
-	// filters at every member scan, as set_append_rel_size gives each
-	// child rel its own translated copy (appendrel_pushdown.go).
-	node = prunePlan(node, cat)
-	if !plain {
-		pushAppendRelRestrictions(node)
-	}
-	if st.fdwErr != nil {
-		return nil, 0, st.fdwErr
-	}
-	if st.foreignLeaves {
-		// Before the passes that rewrite expressions, so that the wrappers'
-		// expressions take part in them.
-		if err := planForeignLeaves(node, cat); err != nil {
-			return nil, 0, err
+		for _, h := range hashedExistsIn(node) {
+			if h.Plan, err = finishScans(h.Plan, false, cat, plannerSet); err != nil {
+				return nil, 0, err
+			}
 		}
+		chooseSubPlans(node)
 	}
-	// M0148-0001c3: a partial index scan drops the restrictions its
-	// predicate implies (create_indexscan_plan's qpqual; locking and
-	// modifying plans keep them for the EPQ recheck).
-	node = dropPartialIndexImpliedQuals(cat, node)
 	// M0127-P2.2 RETIRED `reselectDegenerateHashKeys` here. Qual placement
 	// (the two passes above plus the per-scope join pass) can pin a hash
 	// join's key column to a constant on BOTH inputs, which collapsed the
@@ -20912,8 +20929,13 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 	}
 	// Subquery: retain the unplanned body alongside the plan built from it
 	// (M0142-0008a-3i-route-a step 1) — see ExistsExpr.Subquery.
-	return &ExistsExpr{pos: x.Pos(), Negated: x.Negated, Plan: inner,
-		Subquery: sub, IsNonCorrelated: !planHasOuterRef(inner), draft: draft}, nil
+	ex := &ExistsExpr{pos: x.Pos(), Negated: x.Negated, Plan: inner,
+		Subquery: sub, IsNonCorrelated: !planHasOuterRef(inner), draft: draft}
+	// What may become a join waits for planDraftsAgain.
+	if st := planStateOf(parent.cat); st != nil && st.draft == nil && !ex.IsNonCorrelated && !slices.Contains(parent.draftExists, x) {
+		ex.hashed = planHashedExists(sub, x.Negated, parent)
+	}
+	return ex, nil
 }
 
 // existsConjuncts are the conditions of a WHERE clause that existsPullupConjunct knows.
@@ -20937,7 +20959,13 @@ func (ctx *resolveContext) planDraftsAgain(pred Expr) error {
 	}
 	for _, c := range splitAnd(pred) {
 		ex, _, ok := existsPullupConjunct(c)
-		if !ok || !ex.draft || ctx.jtPullup != nil && ctx.jtPullup.pulled[c] {
+		if !ok || ctx.jtPullup != nil && ctx.jtPullup.pulled[c] {
+			continue
+		}
+		if ex.hashed == nil && !ex.IsNonCorrelated {
+			ex.hashed = planHashedExists(ex.Subquery, ex.Negated, ctx)
+		}
+		if !ex.draft {
 			continue
 		}
 		ps := ctx.settings

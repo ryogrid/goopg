@@ -424,6 +424,10 @@ type ExistsExpr struct {
 	// arguments it builds. 0 everywhere else.
 	OuterRowPad int
 	draft       bool // Plan was made with FdwEnv.Draft
+	// hashed is the other plan of a correlated EXISTS (planHashedExists), and
+	// HasHashedForm says that it was a choice: PostgreSQL has numbered both.
+	hashed        *InExpr
+	HasHashedForm bool
 }
 
 func (e *ExistsExpr) Pos() int { return e.pos }
