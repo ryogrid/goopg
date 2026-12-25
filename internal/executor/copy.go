@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -106,10 +105,9 @@ func RunCopyToFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 	if plan.Endpoint != optimizer.CopyEndpointFile || plan.Filename == "" {
 		return 0, &ExecError{Code: "XX000", Message: "RunCopyToFile: not a file endpoint"}
 	}
-	f, err := os.Create(plan.Filename)
+	f, err := openCopyFile(plan)
 	if err != nil {
-		return 0, &ExecError{Code: "58P01", Pos: plan.Pos(),
-			Message: fmt.Sprintf("could not open file \"%s\" for writing: %s", plan.Filename, err)}
+		return 0, err
 	}
 	defer f.Close()
 
@@ -214,7 +212,6 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 // Text path: the wire layer splits CopyData payloads on '\n' and calls PushLine.
 // Binary path: the wire layer accumulates CopyData payloads and calls PushBinaryData.
 type CopyFromExecutor struct {
-	coerced []bool // the columns insertSourceRow coerces
 	ignore  *copyIgnore
 	leaves routedLeaves
 	ctx    *Context
@@ -245,11 +242,14 @@ type CopyFromExecutor struct {
 	stmtBegun       bool
 	stmtEnded       bool
 	after           afterTriggerQuery
-	// lineNo is the 1-based physical line counter PG's CONTEXT message
-	// reports ("COPY tbl, line N", copyfromparse.c CopyFromErrorCallback).
-	// Incremented once per PushLine call, matching cur_lineno's per-line
-	// bump — HEADER's discarded first line counts too, same as upstream.
-	lineNo int64
+	at     copyPosition
+	entry  errContextEntry
+	inputs []copyInput // of the listed columns
+	// omitted has the columns that are not listed.
+	omitted map[*catalog.Column]bool
+	binary  bool
+	eol     byte // the last byte of the first line end, 0 before it
+
 	// format carries the text/CSV knobs (delimiter, quote, escape, NULL
 	// string, header) parsed from the option list. The same struct drives
 	// COPY TO; input and output MUST read the option list identically or a
@@ -259,10 +259,9 @@ type CopyFromExecutor struct {
 	// headerPending is set while the first line of the stream is still the
 	// column-name header that HEADER asked us to discard.
 	headerPending bool
-	// csvPartial holds a CSV record whose quoted field was cut in half by
-	// the wire layer's split on '\n'. textPartial is the same for a line of
-	// the text format that ends with a backslash.
-	csvPartial, textPartial []byte
+	// partial is the part of a record before a line end that belongs to it: in a
+	// quoted CSV field, or after a backslash of the text format.
+	partial []byte
 
 	// binary path state
 	binaryBuf        []byte
@@ -307,8 +306,6 @@ type CopyFromExecutor struct {
 	// the size CopyMultiInsertInfoStore counts (cstate->line_buf.len); 0 for
 	// binary input.
 	lineLen int
-	line    []byte // the current record of a text format, for error messages
-
 	batchLines []int64 // the line of each row of batch
 	bulk    *bulkInsertState
 
@@ -492,6 +489,7 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 	}
 
 	c := &CopyFromExecutor{
+		binary:           IsBinaryFormat(plan.Options),
 		foreign:          foreign,
 		ctx:              ctx,
 		plan:             plan,
@@ -518,66 +516,86 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 // so PushLine can legitimately insert nothing and buffer instead; call
 // Finish at end-of-stream to catch a record left unterminated.
 func (c *CopyFromExecutor) PushLine(line []byte) error {
-	c.lineNo++
-	if err := c.refuseFreeze(); err != nil {
+	if err := c.begin(); err != nil {
 		return err
+	}
+	return c.inContext(func() error { return c.pushLine(line) })
+}
+
+func (c *CopyFromExecutor) pushLine(line []byte) error {
+	c.at.line = nil
+	if c.partial == nil {
+		c.at.lineNo++
 	}
 	if c.srcEnc >= 0 {
 		converted, err := mb.DoEncodingConversion(line, c.srcEnc, mb.PG_UTF8, mb.BuiltinLookup)
 		if err != nil {
-			return &ExecError{Code: "22021", Pos: c.plan.Pos(), Message: err.Error(), Context: c.copyContext()}
+			return &ExecError{Code: "22021", Message: err.Error()}
 		}
 		line = converted
 	}
-	if c.headerPending {
-		return c.pushHeader(line)
+	if c.partial != nil {
+		line = append(append(c.partial, '\n'), line...)
+		c.partial = nil
 	}
-	if c.format.csv {
-		return c.pushCsvLine(line)
+	if !c.format.csv && !c.headerPending && endsWithBackslash(line) {
+		c.partial = slices.Clone(line)
+		return nil
 	}
-	if len(c.textPartial) > 0 || endsWithBackslash(line) {
-		c.textPartial = append(c.textPartial, line...)
-		if endsWithBackslash(c.textPartial) {
-			c.textPartial = append(c.textPartial, '\n')
-			c.lineNo-- // cur_lineno counts records
-			return nil
-		}
-		line, c.textPartial = c.textPartial, nil
-	}
-	return c.pushTextRecord(line)
-}
-
-// pushHeader reads the line that HEADER announces. HEADER match compares it with the
-// names of the columns.
-func (c *CopyFromExecutor) pushHeader(line []byte) error {
-	if len(c.csvPartial) > 0 {
-		line = append(append(c.csvPartial, '\n'), line...)
-	}
-	c.line = trimCopyLineCR(line)
+	record := trimCopyLineCR(line)
+	c.at.line, c.lineLen = record, len(record)
+	header := c.headerPending
 	var fields []copyField
 	var err error
-	if c.format.csv {
-		format := c.format
-		format.forceNotNull, format.forceNull = nil, nil
-		fields, err = parseCopyCsvFields(c.line, format)
-		if errors.Is(err, errCsvIncompleteRecord) {
-			c.csvPartial = slices.Clone(line)
-			c.lineNo--
-			return nil
+	switch {
+	case header:
+		fields, err = c.splitHeader(record)
+	default:
+		fields, err = c.splitRecord(record)
+	}
+	if errors.Is(err, errCsvIncompleteRecord) {
+		c.partial = slices.Clone(line)
+		// CopyReadLineText counts line feeds only when it knows the line end.
+		if c.eol == '\n' || c.eol != '\n' && isCRLF(line) {
+			c.at.lineNo++
 		}
-		c.csvPartial = nil
-	} else if c.format.headerMatch {
-		fields, err = splitCopyTextFields(c.line, cmp.Or(c.format.delim, '\t'), c.format.nullStr)
+		return nil
+	}
+	if c.eol == 0 {
+		if c.eol = '\n'; isCRLF(line) {
+			c.eol = '\r'
+		}
 	}
 	c.headerPending = false
+	if err != nil {
+		return copyFormatError(err)
+	}
+	if header {
+		return c.checkHeader(fields)
+	}
+	return c.pushFields(fields)
+}
+
+// splitHeader splits the line that HEADER announces.
+func (c *CopyFromExecutor) splitHeader(line []byte) ([]copyField, error) {
+	switch {
+	case c.format.csv:
+		format := c.format
+		format.forceNotNull, format.forceNull = nil, nil
+		return parseCopyCsvFields(line, format)
+	case c.format.headerMatch:
+		return splitCopyTextFields(line, cmp.Or(c.format.delim, '\t'), c.format.nullStr)
+	}
+	return nil, nil
+}
+
+// checkHeader is HEADER match: the header has the names of the columns.
+func (c *CopyFromExecutor) checkHeader(fields []copyField) error {
 	if !c.format.headerMatch {
 		return nil
 	}
-	if err != nil {
-		return c.decodeError(err)
-	}
 	bad := func(format string, args ...any) error {
-		return c.atRow(&ExecError{Code: "22P04", Message: fmt.Sprintf(format, args...)})
+		return &ExecError{Code: "22P04", Message: fmt.Sprintf(format, args...)}
 	}
 	columns := c.listedColumns()
 	if len(fields) != len(columns) {
@@ -603,79 +621,6 @@ func endsWithBackslash(line []byte) bool {
 	return (len(line)-n)%2 == 1
 }
 
-func (c *CopyFromExecutor) pushTextRecord(line []byte) error {
-	c.line = trimCopyLineCR(line)
-	c.lineLen = len(c.line)
-	delim := c.format.delim
-	if delim == 0 {
-		delim = '\t'
-	}
-	var src Row
-	var defMask []bool
-	var err error
-	if c.ignore != nil {
-		def := (*string)(nil)
-		if c.format.hasDefault {
-			def = &c.format.defaultStr
-		}
-		var fields []copyField
-		if len(c.plan.ColumnIndex) > 0 {
-			fields, err = splitCopyTextFieldsDefault(line, delim, c.format.nullStr, def)
-		}
-		if err == nil {
-			return c.pushFields(fields)
-		}
-	} else if c.format.hasDefault {
-		src, defMask, err = decodeCopyTextRowDefaults(line, c.listedColumns(), delim, c.format.nullStr, c.format.defaultStr, timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order)
-	} else {
-		src, err = DecodeCopyTextRowDelim(line, c.listedColumns(), delim, c.format.nullStr, timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order)
-	}
-	if err != nil {
-		return c.decodeError(err)
-	}
-	return c.atRow(c.insertSourceRow(src, defMask))
-}
-
-// copyContext renders PG's CONTEXT line for a COPY FROM error —
-// "COPY <table>, line <N>" (copyfromparse.c CopyFromErrorCallback, the
-// no-column-name-known case; a column-specific variant exists upstream
-// but nothing in this executor identifies which column failed yet).
-func (c *CopyFromExecutor) copyContext() string {
-	name := ""
-	if c.plan != nil && c.plan.Table != nil {
-		name = c.plan.Table.Name
-	}
-	return fmt.Sprintf("COPY %s, line %d", name, c.lineNo)
-}
-
-// atRow adds the context of CopyFromErrorCallback to an error about the
-// current row, unless the error has the one of a batch.
-func (c *CopyFromExecutor) atRow(err error) error {
-	var ee *ExecError
-	if err == nil || !errors.As(err, &ee) {
-		return err
-	}
-	if strings.HasPrefix(ee.Context[strings.LastIndexByte(ee.Context, '\n')+1:], "COPY "+c.plan.Table.Name) {
-		return err
-	}
-	at := c.copyContext()
-	if c.line != nil {
-		at += ": \"" + copyDisplay(c.line) + "\""
-	}
-	return WithErrorContext(err, at)
-}
-
-// decodeError is for an error of splitting the current line or of a column's
-// input function.
-func (c *CopyFromExecutor) decodeError(err error) error {
-	var col *copyColumnError
-	var ee *ExecError
-	if errors.As(err, &col) && errors.As(err, &ee) {
-		return WithErrorContext(ee, fmt.Sprintf("%s, column %s: \"%s\"", c.copyContext(), col.column, copyDisplay(col.value)))
-	}
-	return c.atRow(&ExecError{Code: "22P04", Message: err.Error()})
-}
-
 // copyDisplay is CopyLimitPrintoutLength.
 func copyDisplay(text []byte) string {
 	const maxDisplay = 100 // MAX_COPY_DATA_DISPLAY
@@ -689,75 +634,52 @@ func copyDisplay(text []byte) string {
 	return string(text[:n]) + "..."
 }
 
-// pushCsvLine feeds one physical line into the CSV reader, re-joining a
-// record whose quoted field the wire layer's split on '\n' cut in half.
-// The embedded newline is restored as the '\n' that was removed; a '\r'
-// that preceded it survives inside the quotes, which is what upstream
-// does too (CopyReadLineText only folds CR/LF when NOT in a quoted
-// field).
-func (c *CopyFromExecutor) pushCsvLine(line []byte) error {
-	if len(c.csvPartial) > 0 {
-		c.csvPartial = append(c.csvPartial, '\n')
-		c.csvPartial = append(c.csvPartial, line...)
-		line = c.csvPartial
-	}
-	src, defMask, err := decodeCopyCsvRowDefaults(trimCopyLineCR(line), c.listedColumns(), c.format, timeZoneFromCtx(c.ctx))
-	if errors.Is(err, errCsvIncompleteRecord) {
-		if len(c.csvPartial) == 0 {
-			c.csvPartial = append(c.csvPartial, line...)
-		}
-		c.lineNo-- // cur_lineno counts records
-		return nil
-	}
-	c.csvPartial = c.csvPartial[:0]
-	if c.ignore != nil && len(c.plan.ColumnIndex) > 0 {
-		c.line = trimCopyLineCR(line)
-		c.lineLen = len(c.line)
-		fields, err := parseCopyCsvFields(c.line, c.format)
-		if err != nil {
-			return c.decodeError(err)
-		}
-		return c.pushFields(fields)
-	}
-	if err != nil {
-		c.line = trimCopyLineCR(line)
-		return c.decodeError(err)
-	}
-	c.line = trimCopyLineCR(line)
-	c.lineLen = len(c.line)
-	return c.atRow(c.insertSourceRow(src, defMask))
-}
-
-// Finish reports an end-of-stream condition the per-line path cannot see.
-// Today that is only a CSV record still inside a quoted field, which
-// upstream raises as `unterminated CSV quoted field`.
+// Finish ends the COPY after the last line.
 func (c *CopyFromExecutor) Finish() error {
 	if err := checkInterrupts(c.ctx); err != nil {
 		return err
 	}
-	if err := c.refuseFreeze(); err != nil {
+	if c.binary && !c.binaryHeaderSeen {
+		return c.binaryHeaderMissing()
+	}
+	if err := c.begin(); err != nil {
 		return err
 	}
-	if line := c.textPartial; len(line) > 0 {
-		c.textPartial = nil
-		c.lineNo++
-		if err := c.pushTextRecord(line); err != nil {
-			return err
-		}
+	if err := c.inContext(c.atEnd); err != nil {
+		return err
 	}
-	if c.IsBinary() {
+	return c.endStatement()
+}
+
+// atEnd is the end of the data: an incomplete record, and the rows of the last batch.
+func (c *CopyFromExecutor) atEnd() error {
+	if c.binary {
 		if err := c.binaryAtEnd(); err != nil {
 			return err
 		}
 	}
-	if len(c.csvPartial) > 0 {
-		c.csvPartial = c.csvPartial[:0]
-		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: "unterminated CSV quoted field"}
+	if line := c.partial; line != nil {
+		c.partial = nil
+		line = append(line, '\n')
+		c.at.line, c.lineLen = line, len(line)
+		if c.format.csv {
+			return &ExecError{Code: "22P04", Message: "unterminated CSV quoted field"}
+		}
+		fields, err := c.splitRecord(line)
+		if err != nil {
+			return copyFormatError(err)
+		}
+		if err := c.pushFields(fields); err != nil {
+			return err
+		}
 	}
 	if err := c.flushBatch(); err != nil {
 		return err
 	}
-	return c.endStatement()
+	if c.route != nil {
+		return c.route.queued(c.route.flush)
+	}
+	return nil
 }
 
 // beginStatement fires the BEFORE STATEMENT INSERT triggers once, ahead of
@@ -817,7 +739,7 @@ func (c *CopyFromExecutor) endStatement() error {
 // deprecated `\.` end-of-data marker: inside quotes that line is DATA,
 // as upstream demonstrates by reporting `unterminated CSV quoted field`
 // with the `\.` swallowed into the field.
-func (c *CopyFromExecutor) InCsvQuotedField() bool { return len(c.csvPartial) > 0 }
+func (c *CopyFromExecutor) InCsvQuotedField() bool { return c.format.csv && c.partial != nil }
 
 // trimCopyLineCR drops the CR of a CRLF record terminator. Only the
 // record's own terminator is affected — a CR inside a quoted field is
@@ -837,47 +759,6 @@ func (c *CopyFromExecutor) listedColumns() []catalog.Column {
 		listed[i] = c.cols[ord]
 	}
 	return listed
-}
-
-// insertSourceRow scatters a decoded input row into the table's full
-// column slice (unlisted columns stay NULL) and writes it through the
-// heap-write path.
-func (c *CopyFromExecutor) insertSourceRow(src Row, defMask []bool) error {
-	if err := checkInterrupts(c.ctx); err != nil {
-		return err
-	}
-	row := c.scatterSourceRow(src)
-	if defMask != nil {
-		if err := c.fillMarkedDefaults(row, defMask); err != nil {
-			return err
-		}
-	}
-	// M0119-0006 (68th slice): route reg* columns through the SAME
-	// coerceRowForConstraintChecks the INSERT path uses, so a name field
-	// resolves like regclassin/regrolein ("-" → OID 0, pure-digit → numeric OID,
-	// miss → 42P01/42704/42883/42602) instead of encodeValuePG's numeric parse
-	// on the KindString copyTextToDatum left behind. Only the reg* family is
-	// admitted — every other column is already typed by copyTextToDatum, and
-	// re-coercing it would risk drift. The error propagates unwrapped (PushLine
-	// returns insertSourceRow's error as-is), so reg*in's own SQLSTATE reaches
-	// the wire rather than the 22P04 the decode path wraps.
-	// numeric(p,s) columns are admitted too, for the typmod (M0146-0087), and
-	// enum and range columns, for enum_in and range_in (P0-E25). Records and arrays
-	// get the canonical text of their parts.
-	if c.coerced == nil {
-		c.coerced = make([]bool, len(c.cols))
-		for i, col := range c.cols {
-			_, isEnum := enumInputType(c.ctx, col.Type.Name)
-			_, isRecord := compositeCastTarget(c.ctx, columnTypeName(c.ctx, col.Type))
-			c.coerced[i] = isRegIdentifierTypeName(col.Type.Name) || isTypmodNumericColumn(col) || isEnum || isRecord ||
-				rangeColumnType(c.ctx, col.Type.Name) || col.Type.IsArray && hasInputValue(col.Type.Name)
-		}
-	}
-	if err := coerceRowForConstraintChecks(c.cols, row, func(i int) bool { return c.coerced[i] }, c.ctx, c.plan.Pos()); err != nil {
-		return c.inputError(err)
-	}
-
-	return c.storeCopyRow(row)
 }
 
 // scatterSourceRow places a decoded input row into the table's full column
@@ -1010,8 +891,8 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 
 		// Domain NOT NULL / CHECK constraint enforcement for domain-typed
 		// columns.
-		if err := checkDomainConstraintsForRow(c.ctx, c.cols, row); err != nil {
-			return c.inputError(err)
+		if err := c.checkDomains(row); err != nil {
+			return err
 		}
 	}
 
@@ -1024,7 +905,7 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	if c.multiInsert {
 		// CopyMultiInsertInfoStore + CopyMultiInsertInfoIsFull.
 		c.batch = append(c.batch, row)
-		c.batchLines = append(c.batchLines, c.lineNo)
+		c.batchLines = append(c.batchLines, c.at.lineNo)
 		c.batchBytes += c.lineLen
 		c.rowsIn++ // accepted; written by the flush
 		if len(c.batch) >= copyMaxBufferedTuples || c.batchBytes >= copyMaxBufferedBytes {
@@ -1163,12 +1044,12 @@ func (c *CopyFromExecutor) flushBatch() error {
 	}
 	batch, lines := c.batch, c.batchLines
 	c.batch, c.batchLines, c.batchBytes = nil, nil, 0
+	saved := c.at
+	c.at.line = nil
+	defer func() { c.at = saved }()
 	at := func(i int, err error) error {
-		var ee *ExecError
-		if !errors.As(err, &ee) {
-			return err
-		}
-		return WithErrorContext(err, fmt.Sprintf("COPY %s, line %d", c.plan.Table.Name, lines[i]))
+		c.at.lineNo = lines[i]
+		return c.ctx.withErrContext(err)
 	}
 	rel, bs := c.bulkState()
 	prepared := make([]preparedHeapTuple, len(batch))
@@ -1176,7 +1057,7 @@ func (c *CopyFromExecutor) flushBatch() error {
 	for i, row := range batch {
 		pt, err := prepareHeapTuple(c.ctx, rel, c.cols, row)
 		if err != nil {
-			return err
+			return at(i, err)
 		}
 		prepared[i], lens[i] = pt, len(pt.bytes)
 	}
@@ -1233,43 +1114,53 @@ func (c *CopyFromExecutor) flushBatch() error {
 // the client can still send CopyFail.
 func (c *CopyFromExecutor) PushBinaryData(chunk []byte) (done bool, err error) {
 	c.binaryBuf = append(c.binaryBuf, chunk...)
-	if c.binaryDone {
-		return true, c.binaryAfterTrailer()
-	}
-
 	if !c.binaryHeaderSeen {
-		n, parseErr := ParseCopyBinaryHeader(c.binaryBuf)
-		if parseErr != nil || n == 0 {
-			return false, parseErr
+		n, err := ParseCopyBinaryHeader(c.binaryBuf)
+		if err != nil || n == 0 {
+			return false, err
 		}
 		c.binaryBuf = c.binaryBuf[n:]
 		c.binaryHeaderSeen = true
 	}
-
-	listedCols := make([]catalog.Column, len(c.plan.ColumnIndex))
-	for i, ord := range c.plan.ColumnIndex {
-		listedCols[i] = c.cols[ord]
+	if err := c.begin(); err != nil {
+		return false, err
 	}
+	err = c.inContext(func() error {
+		done, err = c.pushBinaryRows()
+		return err
+	})
+	return done, err
+}
 
-	rows, trailerFound, consumed, parseErr := ParseCopyBinaryRows(c.binaryBuf, listedCols)
-	if parseErr != nil {
-		var ee *ExecError
-		if errors.As(parseErr, &ee) {
-			return false, parseErr
-		}
-		return false, &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: fmt.Sprintf("COPY BINARY: %v", parseErr)}
+func (c *CopyFromExecutor) pushBinaryRows() (done bool, err error) {
+	if c.binaryDone {
+		return true, c.binaryAfterTrailer()
 	}
+	rows, trailerFound, consumed, parseErr := ParseCopyBinaryRows(c.binaryBuf, c.listedColumns())
 	c.binaryBuf = c.binaryBuf[consumed:]
 
 	c.lineLen = 0
 	for _, src := range rows {
-		c.lineNo++
+		c.at.lineNo++
 		// Same per-row work as the text/CSV path: PG's CopyFrom() applies
 		// defaults and ExecConstraints for every format, so a binary stream
 		// must not be a way around NOT NULL / CHECK / DEFAULT (EC-4).
-		if storeErr := c.atRow(c.storeCopyRow(c.scatterSourceRow(src))); storeErr != nil {
+		if storeErr := c.storeCopyRow(c.scatterSourceRow(src)); storeErr != nil {
 			return false, storeErr
 		}
+	}
+	if parseErr != nil {
+		c.at.lineNo++
+		var col *copyColumnError
+		if errors.As(parseErr, &col) {
+			c.at.column = col.column
+			parseErr = col.err
+		}
+		var ee *ExecError
+		if errors.As(parseErr, &ee) {
+			return false, parseErr
+		}
+		return false, &ExecError{Code: "22P04", Message: fmt.Sprintf("COPY BINARY: %v", parseErr)}
 	}
 	if trailerFound {
 		c.binaryDone = true
@@ -1282,32 +1173,36 @@ func (c *CopyFromExecutor) binaryAfterTrailer() error {
 	if len(c.binaryBuf) == 0 {
 		return nil
 	}
-	c.lineNo++
-	return c.atRow(&ExecError{Code: "22P04", Message: "received copy data after EOF marker"})
+	c.at.lineNo++
+	return &ExecError{Code: "22P04", Message: "received copy data after EOF marker"}
 }
 
-// binaryAtEnd refuses a stream that ends inside the header or a row. The
-// trailer may be missing.
+// binaryHeaderMissing is the error for data that end inside the header.
+func (c *CopyFromExecutor) binaryHeaderMissing() error {
+	message := "invalid COPY file header (wrong length)"
+	switch n := len(c.binaryBuf) - len(copyBinarySignature); {
+	case n < 0:
+		message = "COPY file signature not recognized"
+	case n < 4:
+		message = "invalid COPY file header (missing flags)"
+	case n < 8:
+		message = "invalid COPY file header (missing length)"
+	}
+	return &ExecError{Code: "22P04", Message: message}
+}
+
+// binaryAtEnd refuses a stream that ends inside a row. The trailer may be missing.
 func (c *CopyFromExecutor) binaryAtEnd() error {
-	switch {
-	case !c.binaryHeaderSeen && len(c.binaryBuf) < len(copyBinarySignature):
-		return &ExecError{Code: "22P04", Message: "COPY file signature not recognized"}
-	case !c.binaryHeaderSeen && len(c.binaryBuf) < len(copyBinarySignature)+4:
-		return &ExecError{Code: "22P04", Message: "invalid COPY file header (missing flags)"}
-	case !c.binaryHeaderSeen && len(c.binaryBuf) < len(copyBinarySignature)+8:
-		return &ExecError{Code: "22P04", Message: "invalid COPY file header (missing length)"}
-	case !c.binaryHeaderSeen:
-		return &ExecError{Code: "22P04", Message: "invalid COPY file header (wrong length)"}
-	case len(c.binaryBuf) >= 2: // of the number of fields, one byte counts as none
-		c.lineNo++
-		return c.atRow(&ExecError{Code: "22P04", Message: "unexpected EOF in COPY data"})
+	if len(c.binaryBuf) >= 2 { // of the number of fields, one byte counts as none
+		c.at.lineNo++
+		return &ExecError{Code: "22P04", Message: "unexpected EOF in COPY data"}
 	}
 	return nil
 }
 
 // IsBinary reports whether this executor is in binary mode.
 func (c *CopyFromExecutor) IsBinary() bool {
-	return IsBinaryFormat(c.plan.Options)
+	return c.binary
 }
 
 // RowsInserted reports how many rows have been successfully appended.
@@ -1371,7 +1266,12 @@ func rejectFileEndpoint(plan *optimizer.Copy) error {
 	switch plan.Endpoint {
 	case optimizer.CopyEndpointFile:
 		return &ExecError{Code: "0A000", Pos: plan.Pos(), Message: "COPY to/from file is not supported"}
-	case optimizer.CopyEndpointProgram:
+	}
+	return rejectCopyProgram(plan)
+}
+
+func rejectCopyProgram(plan *optimizer.Copy) error {
+	if plan.Endpoint == optimizer.CopyEndpointProgram {
 		return &ExecError{Code: "0A000", Pos: plan.Pos(), Message: "COPY to/from PROGRAM is not supported"}
 	}
 	return nil
@@ -1391,10 +1291,9 @@ func RunCopyFromFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 	if err := checkCopyFromReadOnly(ctx, plan.Table); err != nil {
 		return 0, err
 	}
-	f, err := os.Open(plan.Filename)
+	f, err := openCopyFile(plan)
 	if err != nil {
-		return 0, &ExecError{Code: "58P01", Pos: plan.Pos(),
-			Message: fmt.Sprintf("could not open file \"%s\" for reading: %s", plan.Filename, err)}
+		return 0, err
 	}
 	defer f.Close()
 
@@ -1459,16 +1358,11 @@ func (c *CopyFromExecutor) fillMarkedDefaults(row Row, defMask []bool) error {
 			continue
 		}
 		tgt := c.plan.ColumnIndex[srcIdx]
-		col := c.cols[tgt]
 		var cat catalog.Catalog
 		if c.ctx != nil {
 			cat = c.ctx.Catalog
 		}
 		def := optimizer.ColumnDefault(cat, c.plan.Table, tgt)
-		if def == nil || col.GeneratedAlways {
-			return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: "unexpected default marker in COPY data",
-				Detail: fmt.Sprintf("Column %q has no default value.", col.Name), Context: c.copyContext()}
-		}
 		if c.markedDefaults == nil {
 			c.markedDefaults = map[int]optimizer.Expr{}
 		}

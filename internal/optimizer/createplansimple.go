@@ -104,6 +104,7 @@ func createSeqScanPlan(p *Path) Node {
 		EstRelRows:            id.estRelRows,
 		SmallDim:              id.smallDim,
 		UniqueKeys:            id.uniqueKeys,
+		exprKeys:              id.exprKeys,
 		LockParentOID:         id.lockParentOID,
 		SkipIfVanished:        id.skipIfVanished,
 		InheritParentOID:      id.inheritParentOID,
@@ -390,8 +391,8 @@ func stampSortedSplitChain(built *Aggregate, gm, sub *Path, sortedInput bool) {
 // DISTINCT spec over the built input — `*Distinct` (hash dedup), or
 // `DistinctOn` with all-output-columns keys when the path is Unique
 // (streaming adjacent dedup over the producer-stacked Sort, C-16b).
-// The KeyCols cover every output position, which is exactly full-row
-// dedup; the child order contract ("equal keys contiguous") holds because
+// The KeyCols cover every output position that is not constant, which is
+// exactly full-row dedup; the child order contract ("equal keys contiguous") holds because
 // the unique arm is only ever offered over the producer's own Sort.
 //
 // The returned layout is nil, as for the aggregate arm: DISTINCT preserves
@@ -411,7 +412,7 @@ func createDistinctPlan(p *Path) (Node, outputLayout) {
 		panic("createPlan: PathDistinct over a child path that built no node")
 	}
 	if p.Unique {
-		return &DistinctOn{pos: p.Distinct.pos, Child: child, KeyCols: distinctAllKeyCols(child), schema: p.Distinct.schema,
+		return &DistinctOn{pos: p.Distinct.pos, Child: child, KeyCols: p.Distinct.keyCols(), schema: p.Distinct.schema,
 			// M0146-0027 slice 2: the per-worker dedup marker — true only
 			// on the `Unique -> Gather Merge -> Unique` shape's inner node,
 			// where a leader-side Unique re-dedups the merge. The parallel

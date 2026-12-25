@@ -34,9 +34,11 @@ type FdwUpper struct {
 	Aggs    []AggregateCall
 	// Clause is GROUP BY as written.
 	Clause []FdwGroupItem
-	// Pinned are keys of GROUP BY that a condition pins to a constant. The groups
-	// are the same without them.
+	// Pinned are keys of GROUP BY that are constant or that a condition pins to a
+	// constant. The groups are the same without them.
 	Pinned []Expr
+	// pinnedInputs are the columns of the input that Pinned are, or -1.
+	pinnedInputs []int
 	// Having are the conjuncts of HAVING, and Target is what the query computes
 	// from the groups: its select list, then what else ORDER BY and GROUP BY
 	// name. A column n of theirs is GroupBy[n], and those of Aggs and
@@ -373,9 +375,6 @@ func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat cat
 		u.Pinned = append(u.Pinned, in.cols[i])
 		pinnedInputs = append(pinnedInputs, i)
 	}
-	if agg.GroupedNoKeys && len(u.Pinned) == 0 {
-		return nil, nil
-	}
 	for _, a := range agg.Aggs {
 		moved, ok := a.overInput(in)
 		if !ok {
@@ -396,14 +395,26 @@ func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat cat
 	}
 	for _, w := range agg.Written {
 		item := FdwGroupItem{Column: w.Key, Target: w.Target}
+		is := func(e Expr) bool { cr, ok := e.(*ColumnRef); return ok && cr.Index == item.Column }
 		if w.Key < 0 {
 			at := slices.Index(pinnedInputs, w.Input)
+			if w.Input < 0 { // a constant
+				if !onlyInitPlans(w.Expr) {
+					return nil, nil
+				}
+				value, err := foldValue(w.Expr, cat)
+				if err != nil {
+					return nil, err
+				}
+				at = len(u.Pinned)
+				u.Pinned, pinnedInputs = append(u.Pinned, value), append(pinnedInputs, -1)
+				is = func(e Expr) bool { return exprEqual(e, w.Expr) }
+			}
 			if at < 0 {
 				return nil, nil
 			}
 			item.Column = len(u.GroupBy) + len(u.Aggs) + at
 		}
-		is := func(e Expr) bool { cr, ok := e.(*ColumnRef); return ok && cr.Index == item.Column }
 		if item.Target >= len(target) || item.Target >= 0 && !is(target[item.Target]) {
 			item.Target = -1
 		}
@@ -411,6 +422,21 @@ func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat cat
 			item.Target = slices.IndexFunc(target, is)
 		}
 		u.Clause = append(u.Clause, item)
+	}
+	if agg.GroupedNoKeys && len(u.Pinned) == 0 {
+		return nil, nil
+	}
+	u.pinnedInputs = pinnedInputs
+	u.Target = slices.Clone(target)
+	for i, e := range target {
+		if readsRow(e) {
+			continue
+		}
+		// The folded one is what is above the scan in the end.
+		var err error
+		if u.Target[i], err = foldValue(e, cat); err != nil {
+			return nil, err
+		}
 	}
 	rel := newRelOptInfo(1, u.Rows, tupleWidth(agg.Output()))
 	rel.NCols = len(agg.Output())
@@ -424,6 +450,12 @@ func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat cat
 	scan.Table = &catalog.Table{ForeignServerName: scan.Table.ForeignServerName, DBOid: scan.Table.DBOid}
 	scan.grouping = agg
 	c.Scan = &scan
+	for i := range u.Clause {
+		if g := &u.Clause[i]; g.Target < 0 {
+			g.Target = len(u.Target)
+			u.Target = append(slices.Clip(u.Target), c.UpperColumn(g.Column))
+		}
+	}
 
 	cp := c.Env.Settings.costParams()
 	costs := aggClauseCosts(cp, agg, aggSplitSimple)
@@ -471,7 +503,7 @@ type foreignStage struct {
 // columns of the grouping or of the FROM list. In a query with a stage in
 // between, such as DISTINCT or window functions, only the grouping is pushed.
 func pushForeignUpper(proj *Project, s *parser.SelectStmt, keys []SortKey, cat catalog.Catalog) (*Project, error) {
-	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
+	if st := planStateOf(cat); st == nil || !st.foreignLeaves || st.localFinal == s {
 		return proj, nil
 	}
 	q := foreignStage{proj: proj, locks: len(s.Locking) > 0}
@@ -479,8 +511,13 @@ func pushForeignUpper(proj *Project, s *parser.SelectStmt, keys []SortKey, cat c
 	if l, ok := n.(*Limit); ok && !l.WithTies {
 		q.limit, n = l, l.Child
 	}
-	if x, ok := n.(*Sort); ok {
+	switch x := n.(type) {
+	case *Sort:
 		q.sort, n = x, x.Child
+	case *IncrementalSort:
+		// The part that is sorted already is so in the local plan only.
+		q.sort, n = &Sort{pos: x.pos, Child: x.Child, Keys: x.Keys}, x.Child
+		stampPlanCost(q.sort, &Path{Cost: Cost{Startup: x.StartupCost, Total: x.TotalCost}, Rows: x.PlanRows})
 	}
 	below := n
 	if f, ok := n.(*Filter); ok {
@@ -510,7 +547,7 @@ func pushForeignUpper(proj *Project, s *parser.SelectStmt, keys []SortKey, cat c
 	if s.Distinct && len(s.DistinctOn) == 0 {
 		keys = nil // DISTINCT sorts what it needs
 	}
-	return proj, pushForeignGroupingBelow(proj, keys, cat)
+	return proj, pushForeignGroupingBelow(proj, keys, nil, cat)
 }
 
 func sortKeysAsPathKeys(keys []SortKey) []PathKey {
@@ -699,10 +736,6 @@ func (q *foreignStage) pushGrouped(keys []SortKey, ordered bool, cat catalog.Cat
 	for i, k := range keys {
 		sortAt[i] = place(k.Expr)
 	}
-	for i, e := range q.agg.GroupExprs {
-		col := q.agg.schema[i]
-		place(&ColumnRef{pos: e.Pos(), Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx})
-	}
 	c, err := groupForeign(q.agg, having, target, groupedLocal, cat)
 	if c == nil || err != nil {
 		return nil, err
@@ -810,19 +843,22 @@ func (c *FdwRelContext) foreignPath() *Path {
 
 // pushForeignGroupingBelow replaces a grouping somewhere below n by a scan with
 // the same columns. order is the order that n needs of its input: the grouping
-// can have it without a Sort.
-func pushForeignGroupingBelow(n Node, order []SortKey, cat catalog.Catalog) error {
+// can have it without a Sort. needs is what is read above n.
+func pushForeignGroupingBelow(n Node, order []SortKey, needs *windowNeeds, cat catalog.Catalog) error {
 	var child *Node
 	switch x := n.(type) {
 	case *Project:
-		child = &x.Child
+		child, needs = &x.Child, windowNeedsOf(x, order)
 	case *Limit:
 		child = &x.Child
 	case *Sort:
 		child, order = &x.Child, nil
+	case *IncrementalSort:
+		child, order = &x.Child, x.Keys[:x.PresortedCount]
 	case *Filter:
 		child = &x.Child
 	case *WindowAgg:
+		needs.enter(x)
 		child, order = &x.Child, nil
 		for _, e := range x.PartitionBy {
 			order = append(order, SortKey{Expr: e})
@@ -852,10 +888,10 @@ func pushForeignGroupingBelow(n Node, order []SortKey, cat catalog.Catalog) erro
 		if _, isProject := (*child).(*Project); isProject && len(order) > 0 {
 			return nil // the keys are about its columns
 		}
-		return pushForeignGroupingBelow(*child, order, cat)
+		return pushForeignGroupingBelow(*child, order, needs, cat)
 	}
 	local := upperInputPathCost(*child)
-	p, c, err := foreignGrouping(agg, having, local, cat)
+	p, c, err := foreignGrouping(agg, having, needs.input(agg), local, cat)
 	if p == nil || err != nil {
 		return err
 	}
@@ -905,10 +941,6 @@ func (p *Project) pushGroupingTarget(agg *Aggregate, having []Expr, sorted *Sort
 	for i, k := range order {
 		at[i] = place(k.Expr)
 	}
-	for i, e := range agg.GroupExprs {
-		col := agg.schema[i]
-		place(&ColumnRef{pos: e.Pos(), Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx})
-	}
 	local := upperInputPathCost(p.Child)
 	n, above, c, err := foreignGroupingTarget(agg, having, target, local, cat)
 	if n == nil || err != nil {
@@ -944,19 +976,137 @@ func (p *Project) pushGroupingTarget(agg *Aggregate, having []Expr, sorted *Sort
 }
 
 // foreignGrouping is a plan with the columns of agg in which the server does the
-// grouping, and its relation. It is nil if the server cannot, or if the plan that
-// costs local is better.
-func foreignGrouping(agg *Aggregate, having []Expr, local PlanCost, cat catalog.Catalog) (Node, *FdwRelContext, error) {
+// grouping, and its relation. The server returns first what is in first. It is
+// nil if the server cannot, or if the plan that costs local is better.
+func foreignGrouping(agg *Aggregate, having, first []Expr, local PlanCost, cat catalog.Catalog) (Node, *FdwRelContext, error) {
 	schema := agg.Output()
-	target := make([]Expr, len(schema))
+	target := slices.Clip(first)
+	at := make([]int, len(schema))
 	for i, col := range schema {
-		target[i] = &ColumnRef{pos: agg.pos, Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}
+		at[i] = slices.IndexFunc(target, func(e Expr) bool { c, ok := e.(*ColumnRef); return ok && c.Index == i })
+		if at[i] < 0 {
+			at[i] = len(target)
+			target = append(target, &ColumnRef{pos: agg.pos, Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx})
+		}
 	}
-	n, targets, c, err := foreignGroupingTarget(agg, having, target, local, cat)
+	n, above, c, err := foreignGroupingTarget(agg, having, target, local, cat)
 	if n == nil || err != nil {
 		return nil, nil, err
 	}
+	targets := make([]Expr, len(schema))
+	for i := range targets {
+		targets[i] = above[at[i]]
+	}
 	return &Project{pos: agg.pos, Child: n, Targets: targets, schema: schema}, c, nil
+}
+
+// windowNeeds is what the windows of a query level read of a grouping below
+// them: the entries of the query's target list, over the input of the WindowAgg
+// that was visited last. The entries from the index groups on are keys of windows,
+// which follow those of GROUP BY.
+type windowNeeds struct {
+	list   []windowNeed
+	keys   []Expr
+	groups int
+}
+
+// windowNeed is one entry. If it has the result of a window function, reads are
+// what is needed to compute it.
+type windowNeed struct {
+	reads []Expr
+	above bool
+}
+
+func windowNeedsOf(p *Project, order []SortKey) *windowNeeds {
+	w := &windowNeeds{}
+	for _, t := range p.Targets {
+		w.list = append(w.list, windowNeed{reads: []Expr{t}})
+	}
+	for _, k := range order {
+		w.list = append(w.list, windowNeed{reads: []Expr{k.Expr}})
+	}
+	w.groups = len(w.list)
+	return w
+}
+
+func (w *windowNeeds) enter(x *WindowAgg) {
+	if w == nil {
+		return
+	}
+	width := len(x.Child.Output())
+	for i := range w.list {
+		n := &w.list[i]
+		for _, e := range slices.Clone(n.reads) {
+			walkExprTree(e, func(sub Expr) {
+				if c, ok := sub.(*ColumnRef); ok && c.Index >= width && c.Index-width < len(x.Funcs) {
+					f := &x.Funcs[c.Index-width]
+					n.above = true
+					if n.reads = append(n.reads, f.Args...); f.Filter != nil {
+						n.reads = append(n.reads, f.Filter)
+					}
+				}
+			})
+		}
+	}
+	keys := x.PartitionBy
+	for i := len(x.OrderBy) - 1; i >= 0; i-- {
+		keys = append([]Expr{x.OrderBy[i].Expr}, keys...)
+	}
+	for _, k := range keys {
+		w.keys = append(w.keys, k)
+		w.list = append(w.list, windowNeed{reads: []Expr{k}})
+	}
+}
+
+// input is the order of make_window_input_target: the keys of windows and groups
+// as the query's list has them, then the columns of the rest. nil if there are no
+// windows.
+func (w *windowNeeds) input(agg *Aggregate) []Expr {
+	if w == nil || len(w.keys) == 0 {
+		return nil
+	}
+	column := func(i int) Expr {
+		c := agg.schema[i]
+		return &ColumnRef{pos: agg.pos, Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx}
+	}
+	list := slices.Clone(w.list[:w.groups])
+	for i := range agg.GroupExprs {
+		list = append(list, windowNeed{reads: []Expr{column(i)}})
+	}
+	list = append(list, w.list[w.groups:]...)
+	var out []Expr
+	add := func(e Expr) {
+		if !slices.ContainsFunc(out, func(o Expr) bool { return exprEqual(o, e) }) {
+			out = append(out, e)
+		}
+	}
+	isKey := func(n windowNeed) bool {
+		if n.above {
+			return false
+		}
+		if c, ok := n.reads[0].(*ColumnRef); ok && c.Index < len(agg.GroupExprs) {
+			return true
+		}
+		return slices.ContainsFunc(w.keys, func(k Expr) bool { return exprEqual(k, n.reads[0]) })
+	}
+	for _, n := range list {
+		if isKey(n) {
+			add(n.reads[0])
+		}
+	}
+	for _, n := range list {
+		if isKey(n) {
+			continue
+		}
+		for _, e := range n.reads {
+			walkExprTree(e, func(x Expr) {
+				if c, ok := x.(*ColumnRef); ok && c.Index < len(agg.schema) {
+					add(column(c.Index))
+				}
+			})
+		}
+	}
+	return out
 }
 
 // foreignGroupingTarget is the scan of foreignGrouping and target in its
@@ -994,6 +1144,9 @@ func (c *FdwRelContext) UpperColumn(i int) Expr {
 	agg := c.Scan.grouping
 	if i >= len(agg.schema) {
 		pinned := c.Upper.Pinned[i-len(agg.GroupExprs)-len(agg.Aggs)]
+		if !readsRow(pinned) {
+			return pinned
+		}
 		return &ColumnRef{pos: agg.pos, Index: i, Name: exprName(pinned), Type: exprType(pinned)}
 	}
 	col := agg.schema[i]

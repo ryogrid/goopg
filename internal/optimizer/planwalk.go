@@ -138,6 +138,9 @@ func walkPlanExprs(node Node, visit func(Expr)) {
 		for _, t := range n.Targets {
 			walkExprTree(t, visit)
 		}
+		for _, k := range n.orderBy {
+			walkDroppedKey(k.Expr, visit)
+		}
 	case *OrdinalityWrap:
 		walkPlanExprs(n.Child, visit)
 	case *SubqueryScan:
@@ -169,6 +172,9 @@ func walkPlanExprs(node Node, visit func(Expr)) {
 		walkPlanExprs(n.Child, visit)
 		for _, g := range n.GroupExprs {
 			walkExprTree(g, visit)
+		}
+		for _, w := range n.Written {
+			walkDroppedKey(w.Expr, visit)
 		}
 		for _, p := range n.Passthrough {
 			walkExprTree(p, visit)
@@ -326,6 +332,9 @@ func walkPlanExprs(node Node, visit func(Expr)) {
 		walkPlanExprs(n.Child, visit)
 		for _, p := range n.PartitionBy {
 			walkExprTree(p, visit)
+		}
+		for _, p := range n.partition {
+			walkDroppedKey(p, visit)
 		}
 		for _, k := range n.OrderBy {
 			walkExprTree(k.Expr, visit)
@@ -784,4 +793,13 @@ func remapExprSourceTableIdx(e Expr, offset int16) (Expr, error) {
 		return nil, &PlanError{Pos: e.Pos(), Code: "XX000", Message: "remapSourceTableIdx: unenumerated expr type"}
 	}
 	return out, nil
+}
+
+// walkDroppedKey walks a key as written if it is constant: nothing sorts or groups
+// by it, but the plan has it in a target list, so an outer reference in it makes a
+// sublink a correlated one. The columns of other keys are not kept up to date.
+func walkDroppedKey(e Expr, visit func(Expr)) {
+	if e != nil && !readsRow(e) {
+		walkExprTree(e, visit)
+	}
 }

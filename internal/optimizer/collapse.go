@@ -416,7 +416,7 @@ func deconstructRangeVars(n int) joinlist {
 func antiCollapsedJoins(item parser.FromExpr) int {
 	n := 0
 	for _, j := range item.Joins {
-		if j.Type != parser.JoinSemi && j.Type != parser.JoinAnti {
+		if j.Type != parser.JoinSemi {
 			break
 		}
 		n++
@@ -435,7 +435,7 @@ func jointreeItemEmittingRels(item parser.FromExpr) int {
 	for _, j := range item.Joins {
 		if inner, ok := j.Right.GroupedJoin(); ok {
 			n += jointreeItemEmittingRels(inner)
-		} else if j.Type != parser.JoinSemi && j.Type != parser.JoinAnti {
+		} else if j.Type != parser.JoinSemi {
 			n++
 		}
 	}
@@ -492,7 +492,7 @@ func deconstructFromItemScoped(item parser.FromExpr, firstRel int, lim collapseL
 		joins = item.Joins[antiCollapsedJoins(item):]
 	}
 	for at, j := range joins {
-		if nextDeferred != nil && (j.Type == parser.JoinSemi || j.Type == parser.JoinAnti) {
+		if nextDeferred != nil && j.Type == parser.JoinSemi {
 			// Deferred leaf: a real searched item, numbered after all
 			// emitting leaves, constrained to join as the semijoin's RHS by
 			// the SpecialJoinInfo — the same shape pulled sublink bodies
@@ -537,7 +537,12 @@ func deconstructFromItemScoped(item parser.FromExpr, firstRel int, lim collapseL
 			innerRels = leftScope
 			continue
 		}
-		sj := makeSpecialJoinInfoScoped(j.Type, prevLeft, right, innerRels, j.On, sc.usingRelids(item, len(item.Joins)-len(joins)+at, firstRel), sc, itemIdx, lower)
+		t := j.Type
+		if j.NoMatch {
+			t = parser.JoinRightAnti
+		}
+		sj := makeSpecialJoinInfoScoped(t, prevLeft, right, innerRels, j.On, sc.usingRelids(item, len(item.Joins)-len(joins)+at, firstRel), sc, itemIdx, lower)
+		sj.NullsInner = sj.Jointype == parser.JoinAnti
 		// When pinned, combineJoinlists returns exactly one pinnedItem and the
 		// SpecialJoinInfo also lives ON it — `pinnedOuter`'s consumers read it
 		// there. When NOT pinned (C-04a's LEFT relax) the join flattens and
@@ -575,7 +580,7 @@ func deconstructFromItemScoped(item parser.FromExpr, firstRel int, lim collapseL
 // reorder across the outer join.
 func joinPinned(t parser.JoinType) bool {
 	switch t {
-	case parser.JoinInner, parser.JoinCross, parser.JoinLeft, parser.JoinRight:
+	case parser.JoinInner, parser.JoinCross, parser.JoinLeft, parser.JoinRight, parser.JoinAnti:
 		return false
 	default:
 		return true

@@ -116,6 +116,15 @@ type derivedPullupCandidate struct {
 	// leaves are the names of its relations there.
 	inChain, placed bool
 	leaves          []string
+	// antiForced are the columns of which reduceOuterJoins has used the IS NULL of
+	// the body's WHERE clause.
+	antiForced map[string]bool
+	usedTests  map[parser.Expr]bool // of the statement (resolveContext)
+}
+
+// where is the WHERE clause of the body without these conditions.
+func (c *derivedPullupCandidate) where(cat catalog.Catalog) parser.Expr {
+	return stripForcingNullQuals(withoutConjuncts(c.body.Where, c.usedTests), c.antiForced, buildTableMap(c.body.FromExprs, cat), cat)
 }
 
 // inView says whether c is a view, or stands in the body of one.
@@ -850,8 +859,8 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			rel.names = append(rel.names, name)
 			rel.cols = append(rel.cols, e)
 		}
-		if c.body.Where != nil && !c.placed {
-			q, err := resolveExpr(canonicalizeQual(c.body.Where), bodyCtx)
+		if where := c.where(cat); where != nil && !c.placed {
+			q, err := resolveExpr(canonicalizeQual(where), bodyCtx)
 			if err != nil {
 				return nil, nil, nil, false
 			}

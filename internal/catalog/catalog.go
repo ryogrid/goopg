@@ -2625,6 +2625,11 @@ type Index struct {
 	// StoredExprs and StoredPredicate are pg_index.indexprs and indpred as a
 	// PostgreSQL server wrote them (Column.StoredExpr).
 	StoredExprs, StoredPredicate string
+	// KeyRelation is the index as a relation of its key columns, with what ANALYZE
+	// found in the expressions among them (compute_index_stats): Columns are
+	// parallel to those of the index, and so are Stats.Columns. nil without such
+	// statistics. It is replaced, never changed.
+	KeyRelation     *Table   `json:"-"`
 	IncludeColumns  []string // non-key covering columns from INCLUDE (…)
 	// ColDescending / ColNullsFirst capture the per-key-column ASC/DESC + NULLS
 	// ordering, parallel to Columns. They mirror pg_index.indoption so
@@ -14438,6 +14443,13 @@ func (c *InMemory) SetTableStats(table *Table, stats *TableStats) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	table.Stats = stats
+}
+
+// SetIndexKeyRelation gives idx the statistics of its key expressions.
+func (c *InMemory) SetIndexKeyRelation(idx *Index, keys *Table) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	idx.KeyRelation = keys
 }
 
 // UpdateRelStats publishes VACUUM's pg_class.reltuples / relpages counters

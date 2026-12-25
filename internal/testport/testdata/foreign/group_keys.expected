@@ -1,0 +1,272 @@
+-- GROUP BY with keys that are constant or pinned, and windows over a remote grouping.
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server fgk_lb foreign data wrapper postgres_fdw options (dbname %L, host %L, port %L)', current_database(), '127.0.0.1', current_setting('port')); end $$;
+DO
+create user mapping for current_user server fgk_lb options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create table fgk_t (a int, b int, c text);
+CREATE TABLE
+insert into fgk_t select i, i % 4, 'c' || i % 3 from generate_series(1, 24) i;
+INSERT 0 24
+create foreign table fgk_f (a int, b int, c text) server fgk_lb options (table_name 'fgk_t', use_remote_estimate 'true');
+CREATE FOREIGN TABLE
+analyze fgk_t;
+ANALYZE
+explain (verbose, costs off) select count(b) w, b x, 5 y, 7.0 z from fgk_f group by 2, y, 9.0::int order by 2;
+                                                QUERY PLAN                                                
+----------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: (count(b)), b, 5, 7.0, 9
+   Relations: Aggregate on (public.fgk_f)
+   Remote SQL: SELECT count(b), b, 5, 7.0, 9 FROM public.fgk_t GROUP BY 2, 3, 5 ORDER BY b ASC NULLS LAST
+(4 rows)
+
+select count(b) w, b x, 5 y, 7.0 z from fgk_f group by 2, y, 9.0::int order by 2;
+ w | x | y |  z  
+---+---+---+-----
+ 6 | 0 | 5 | 7.0
+ 6 | 1 | 5 | 7.0
+ 6 | 2 | 5 | 7.0
+ 6 | 3 | 5 | 7.0
+(4 rows)
+
+explain (verbose, costs off) select sum(a) from fgk_f where b = 1 group by b, c order by c;
+                                                 QUERY PLAN                                                  
+-------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: (sum(a)), c, b
+   Relations: Aggregate on (public.fgk_f)
+   Remote SQL: SELECT sum(a), c, b FROM public.fgk_t WHERE ((b = 1)) GROUP BY 3, 2 ORDER BY c ASC NULLS LAST
+(4 rows)
+
+select sum(a) from fgk_f where b = 1 group by b, c order by c;
+ sum 
+-----
+  30
+  14
+  22
+(3 rows)
+
+explain (verbose, costs off) select b, sum(a), 'x'::text from fgk_f where b = 1 group by b, 3;
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: b, (sum(a)), 'x'::text
+   Relations: Aggregate on (public.fgk_f)
+   Remote SQL: SELECT b, sum(a), 'x'::text FROM public.fgk_t WHERE ((b = 1)) GROUP BY 1, 3
+(4 rows)
+
+select b, sum(a), 'x'::text from fgk_f where b = 1 group by b, 3;
+ b | sum | text 
+---+-----+------
+ 1 |  66 | x
+(1 row)
+
+explain (verbose, costs off) select 5 y, sum(a) from fgk_f group by y;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Foreign Scan
+   Output: 5, (sum(a))
+   Relations: Aggregate on (public.fgk_f)
+   Remote SQL: SELECT 5, sum(a) FROM public.fgk_t GROUP BY 1
+(4 rows)
+
+select 5 y, sum(a) from fgk_f group by y;
+ y | sum 
+---+-----
+ 5 | 300
+(1 row)
+
+select 5 y, sum(a) from fgk_f where a < 0 group by y;
+ y | sum 
+---+-----
+(0 rows)
+
+select sum(a) from fgk_f where b = 77 group by b;
+ sum 
+-----
+(0 rows)
+
+explain (verbose, costs off) select exists(select 1 from pg_class), sum(a) from fgk_f group by 1;
+                   QUERY PLAN                   
+------------------------------------------------
+ GroupAggregate
+   Output: (InitPlan 1).col1, sum(fgk_f.a)
+   InitPlan 1
+     ->  Seq Scan on pg_catalog.pg_class
+   ->  Foreign Scan on public.fgk_f
+         Output: fgk_f.a, fgk_f.b, fgk_f.c
+         Remote SQL: SELECT a FROM public.fgk_t
+(7 rows)
+
+select exists(select 1 from pg_class), sum(a) from fgk_f group by 1;
+ exists | sum 
+--------+-----
+ t      | 300
+(1 row)
+
+explain (verbose, costs off) select b, sum(b), count(b) over (partition by b % 2) from fgk_f group by b order by 1;
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Sort
+   Output: b, (sum(b)), (count(b) OVER w1), ((b % 2))
+   Sort Key: fgk_f.b
+   ->  WindowAgg
+         Output: b, (sum(b)), count(b) OVER w1, ((b % 2))
+         Window: w1 AS (PARTITION BY ((fgk_f.b % 2)))
+         ->  Sort
+               Output: b, ((b % 2)), (sum(b))
+               Sort Key: ((fgk_f.b % 2))
+               ->  Foreign Scan
+                     Output: b, ((b % 2)), (sum(b))
+                     Relations: Aggregate on (public.fgk_f)
+                     Remote SQL: SELECT b, (b % 2), sum(b) FROM public.fgk_t GROUP BY 1
+(13 rows)
+
+select b, sum(b), count(b) over (partition by b % 2) from fgk_f group by b order by 1;
+ b | sum | count 
+---+-----+-------
+ 0 |   0 |     2
+ 1 |   6 |     2
+ 2 |  12 |     2
+ 3 |  18 |     2
+(4 rows)
+
+explain (verbose, costs off) select sum(a), rank() over (partition by b % 2 order by sum(a) desc), b + 1 from fgk_f group by b, c order by 1;
+                                              QUERY PLAN                                               
+-------------------------------------------------------------------------------------------------------
+ Sort
+   Output: (sum(a)), (rank() OVER w1), ((b + 1)), b, c, ((b % 2))
+   Sort Key: (sum(fgk_f.a))
+   ->  WindowAgg
+         Output: (sum(a)), rank() OVER w1, (b + 1), b, c, ((b % 2))
+         Window: w1 AS (PARTITION BY ((fgk_f.b % 2)) ORDER BY (sum(fgk_f.a)) ROWS UNBOUNDED PRECEDING)
+         ->  Sort
+               Output: (sum(a)), b, c, ((b % 2))
+               Sort Key: ((fgk_f.b % 2)), (sum(fgk_f.a)) DESC
+               ->  Foreign Scan
+                     Output: (sum(a)), b, c, ((b % 2))
+                     Relations: Aggregate on (public.fgk_f)
+                     Remote SQL: SELECT sum(a), b, c, (b % 2) FROM public.fgk_t GROUP BY 2, 3
+(13 rows)
+
+select sum(a), rank() over (partition by b % 2 order by sum(a) desc), b + 1 from fgk_f group by b, c order by 1;
+ sum | rank | ?column? 
+-----+------+----------
+  14 |    6 |        2
+  16 |    6 |        3
+  18 |    5 |        4
+  20 |    5 |        1
+  22 |    4 |        2
+  24 |    4 |        3
+  26 |    3 |        4
+  28 |    3 |        1
+  30 |    2 |        2
+  32 |    2 |        3
+  34 |    1 |        4
+  36 |    1 |        1
+(12 rows)
+
+explain (verbose, costs off) select max(b) over (partition by c), sum(max(a)) over (order by b) from fgk_f group by b, c order by 1, 2;
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ Sort
+   Output: (max(b) OVER w1), (sum((max(a))) OVER w2), b, c
+   Sort Key: (max(fgk_f.b) OVER w1), (sum((max(fgk_f.a))) OVER w2)
+   ->  WindowAgg
+         Output: (max(b) OVER w1), sum((max(a))) OVER w2, b, c
+         Window: w2 AS (ORDER BY fgk_f.b)
+         ->  Sort
+               Output: b, c, (max(a)), (max(b) OVER w1)
+               Sort Key: fgk_f.b
+               ->  WindowAgg
+                     Output: b, c, (max(a)), max(b) OVER w1
+                     Window: w1 AS (PARTITION BY fgk_f.c)
+                     ->  Sort
+                           Output: b, c, (max(a))
+                           Sort Key: fgk_f.c
+                           ->  Foreign Scan
+                                 Output: b, c, (max(a))
+                                 Relations: Aggregate on (public.fgk_f)
+                                 Remote SQL: SELECT b, c, max(a) FROM public.fgk_t GROUP BY 1, 2
+(19 rows)
+
+select max(b) over (partition by c), sum(max(a)) over (order by b) from fgk_f group by b, c order by 1, 2;
+ max | sum 
+-----+-----
+   3 |  60
+   3 |  60
+   3 |  60
+   3 | 111
+   3 | 111
+   3 | 111
+   3 | 165
+   3 | 165
+   3 | 165
+   3 | 222
+   3 | 222
+   3 | 222
+(12 rows)
+
+-- The order that the local grouping would have had is not that of the remote one.
+create table fgk_s (id int, v int, s text);
+CREATE TABLE
+insert into fgk_s values (7, 1, 'a'), (3, 9, null), (5, 2, 'a'), (4, 1, 'c'), (3, 1, 'b'), (9, 9, 'x');
+INSERT 0 6
+create foreign table fgk_g (id int, v int, s text) server fgk_lb options (table_name 'fgk_s', use_remote_estimate 'true');
+CREATE FOREIGN TABLE
+analyze fgk_s;
+ANALYZE
+explain (verbose, costs off) select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3;
+                                                                             QUERY PLAN                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: id, (count(*)), (max(s))
+   Relations: Aggregate on (public.fgk_g)
+   Remote SQL: SELECT id, count(*), max(s) FROM public.fgk_s WHERE ((id <> v)) GROUP BY 1 ORDER BY id ASC NULLS LAST, count(*) ASC NULLS LAST, max(s) ASC NULLS LAST
+(4 rows)
+
+select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3;
+ id | count | max 
+----+-------+-----
+  3 |     2 | b
+  4 |     1 | c
+  5 |     1 | a
+  7 |     1 | a
+(4 rows)
+
+explain (verbose, costs off) select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3 limit 2;
+                                                                                     QUERY PLAN                                                                                      
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: id, (count(*)), (max(s))
+   Relations: Aggregate on (public.fgk_g)
+   Remote SQL: SELECT id, count(*), max(s) FROM public.fgk_s WHERE ((id <> v)) GROUP BY 1 ORDER BY id ASC NULLS LAST, count(*) ASC NULLS LAST, max(s) ASC NULLS LAST LIMIT 2::bigint
+(4 rows)
+
+select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3 limit 2;
+ id | count | max 
+----+-------+-----
+  3 |     2 | b
+  4 |     1 | c
+(2 rows)
+
+select distinct on (id, count(*)) id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3;
+ id | count | max 
+----+-------+-----
+  3 |     2 | b
+  4 |     1 | c
+  5 |     1 | a
+  7 |     1 | a
+(4 rows)
+
+select id, count(*), max(s), row_number() over (order by id) from fgk_g where id <> v group by id order by 1, 2, 3;
+ id | count | max | row_number 
+----+-------+-----+------------
+  3 |     2 | b   |          1
+  4 |     1 | c   |          2
+  5 |     1 | a   |          3
+  7 |     1 | a   |          4
+(4 rows)
+

@@ -1,7 +1,11 @@
 package optimizer
 
 import (
+	"reflect"
+	"slices"
+	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -21,9 +25,8 @@ import (
 //
 // Scope, fail-closed:
 //
-//   - the equivalence is a top-level WHERE conjunct `col = const` (either
-//     order) over a bare column; equalities reached transitively through
-//     other columns (a = b AND b = 5) are not derived here;
+//   - the equivalence is a top-level conjunct `col = const` (either
+//     order) over a bare column, or the key is a constant itself;
 //   - every key may go (M0146-0102). PG then runs a KEYLESS sorted
 //     aggregate — `GroupAggregate` / `Group` with no Group Key and no Sort —
 //     that still returns no row on empty input, because the query is
@@ -33,145 +36,253 @@ import (
 //     row;
 //   - grouping sets and GROUPING() calls never prune (the caller's gate).
 
+// columnClasses are the equivalence classes of the columns of a query's
+// relations, as far as they decide which keys are redundant. A column is the
+// index it has in the context that the classes were made with.
+type columnClasses struct {
+	parent   map[int]int
+	constant map[int]bool // by class
+	// exprs are the other expressions that a condition makes equal to a constant.
+	exprs []Expr
+}
+
+func (c *columnClasses) find(x int) int {
+	for {
+		p, ok := c.parent[x]
+		if !ok || p == x {
+			return x
+		}
+		x = p
+	}
+}
+
+// isConstant says that the class of column i has a constant.
+func (c *columnClasses) isConstant(i int) bool { return c != nil && c.constant[c.find(i)] }
+
+// newColumnClasses reads the top-level conjuncts `column = constant` and
+// `column = column` of WHERE and of the conditions of inner joins.
+//
+// Two columns are only put together when no FROM item joins with LEFT, RIGHT or
+// FULL (an outer join's ON clause merges no EC in PG 16+, and a WHERE equality
+// over a nullable side would need outer-join reduction first), and when they
+// have the same type or keyFamily. A constant with a subquery is not found.
+func newColumnClasses(s *parser.SelectStmt, ctx *resolveContext) *columnClasses {
+	if s == nil || ctx == nil {
+		return nil
+	}
+	c := &columnClasses{parent: map[int]int{}, constant: map[int]bool{}}
+	resolve := func(e parser.Expr) Expr {
+		r, err := resolveExpr(e, ctx)
+		if err != nil {
+			return nil
+		}
+		return r
+	}
+	mergeCols := !fromHasOuterJoin(s)
+	var constants []int
+	pin := func(member, value parser.Expr) {
+		if !parserPseudoConstant(value) || !parserPseudoConstant(member) {
+			return
+		}
+		e := resolve(member)
+		if e == nil || targetIsVolatile(e, ctx.cat) {
+			return
+		}
+		v := resolve(value)
+		if v == nil || !isConstantKey(v, ctx.cat) {
+			return
+		}
+		switch value.(type) {
+		case *parser.StringConst, *parser.ParamRef: // has the type of the column
+		default:
+			if castsColumn(exprType(e), exprType(v)) {
+				return
+			}
+		}
+		if col, ok := e.(*ColumnRef); ok {
+			constants = append(constants, col.Index)
+		} else if !isConstantKey(e, ctx.cat) {
+			c.exprs = append(c.exprs, e)
+		}
+	}
+	consider := func(conj []parser.Expr) {
+		for _, e := range conj {
+			b, ok := e.(*parser.BinaryOp)
+			if !ok || b.Op != parser.OpEq {
+				continue
+			}
+			var l, r *ColumnRef
+			if pc, ok := b.Left.(*parser.ColumnRef); ok {
+				l, _ = resolve(pc).(*ColumnRef)
+			}
+			if pc, ok := b.Right.(*parser.ColumnRef); ok {
+				r, _ = resolve(pc).(*ColumnRef)
+			}
+			if l != nil && r != nil {
+				same := l.Type.Name == r.Type.Name && l.Type.IsArray == r.Type.IsArray
+				if f := keyFamily(l.Type); mergeCols && (same || f != "" && f == keyFamily(r.Type)) {
+					if a, z := c.find(l.Index), c.find(r.Index); a != z {
+						c.parent[a] = z
+					}
+				}
+				continue
+			}
+			pin(b.Left, b.Right)
+			pin(b.Right, b.Left)
+		}
+	}
+	if s.Where != nil {
+		consider(splitParserAnd(s.Where))
+	}
+	if mergeCols {
+		for _, fe := range s.FromExprs {
+			for _, j := range fe.Joins {
+				if j.Type == parser.JoinInner && j.On != nil {
+					consider(splitParserAnd(j.On))
+				}
+			}
+		}
+	}
+	for _, i := range constants {
+		c.constant[c.find(i)] = true
+	}
+	return c
+}
+
+// keyFamily is a btree operator family that compares t without a cast, or "".
+func keyFamily(t catalog.Type) string {
+	if t.IsArray {
+		return ""
+	}
+	switch name := strings.ToLower(t.Name); name {
+	case "int2", "int4", "int8", "smallint", "integer", "int", "bigint":
+		return "integer"
+	case "numeric", "decimal":
+		return "numeric"
+	case "float4", "float8", "real", "double precision":
+		return "float"
+	case "text", "varchar", "character varying":
+		return "text"
+	case "bpchar", "char", "character":
+		return "bpchar"
+	}
+	return ""
+}
+
+// castsColumn reports whether `column = value` compares a cast of the column,
+// so that the column itself is in no equivalence class.
+func castsColumn(column, value catalog.Type) bool {
+	v := keyFamily(value)
+	switch keyFamily(column) {
+	case "integer":
+		return v == "numeric" || v == "float"
+	case "numeric":
+		return v == "float"
+	case "bpchar":
+		return v == "text"
+	}
+	return false
+}
+
+func isUncorrelatedIn(e Expr) bool {
+	in, ok := e.(*InExpr)
+	return ok && sublinkIsUncorrelated(in.Plan, in.Args, in.ParParam)
+}
+
+// constantKey reports whether e, over the relations that c is for, is a
+// constant or equal to one.
+func (c *columnClasses) constantKey(e Expr, cat catalog.Catalog) bool {
+	if col, ok := e.(*ColumnRef); ok {
+		return c.isConstant(col.Index)
+	}
+	if c != nil && slices.ContainsFunc(c.exprs, func(x Expr) bool { return exprEqual(x, e) }) {
+		return true
+	}
+	return isConstantKey(e, cat)
+}
+
+// rowReaders are the expressions that read a row without an operand that does.
+var rowReaders = map[reflect.Type]bool{
+	reflect.TypeFor[*ColumnRef]():        true,
+	reflect.TypeFor[*CTIDExpr]():         true,
+	reflect.TypeFor[*TableOidExpr]():     true,
+	reflect.TypeFor[*CaseTestExpr]():     true,
+	reflect.TypeFor[*ReturningExpr]():    true,
+	reflect.TypeFor[*MergeActionExpr]():  true,
+	reflect.TypeFor[*MergeWholeRowRef](): true,
+}
+
+// isConstantKey reports whether e has one value for all rows of its query level:
+// em_is_const (add_eq_member) of a member that is not volatile.
+func isConstantKey(e Expr, cat catalog.Catalog) bool {
+	ok := true
+	walked := walkExprRefs(e, scopeIgnore, exprVisitor{Visit: func(x Expr) bool {
+		ok = ok && !rowReaders[reflect.TypeOf(x)] && (len(ExprSubplans(x)) == 0 || SublinkIsInitPlan(x) || isUncorrelatedIn(x))
+		return ok
+	}})
+	return walked && ok && !targetIsVolatile(e, cat) && !holdsSet(e, cat)
+}
+
 // redundantConstGroupKeys returns keep[i] == false for each group expression
-// whose pathkey is redundant, plus the input-schema indices of those
+// whose pathkey is redundant, plus the input-schema indices of those that are
 // columns; (nil, nil) when nothing can be dropped. pathkey_is_redundant
 // (pathkeys.c) has two arms, both ported:
 //
-//   - the key's equivalence class holds a constant (M0146-0005ak) — a top-level
-//     WHERE conjunct `col = const`, now also reached transitively through a
-//     column equality (`a = b AND b = 5` pins both, as PG's EC merging does);
+//   - the key's equivalence class holds a constant (M0146-0005ak) — the key is
+//     one itself, or a column that a condition makes equal to one, also through
+//     another column (`a = b AND b = 5` pins both). An expression over columns
+//     that is pinned stays a key, since the groups do not carry it otherwise;
 //   - the key's equivalence class is ALREADY in the pathkey list (M0148-0001d):
 //     a later GROUP BY column equated to an earlier one by a top-level WHERE or
 //     inner-join ON `col = col` conjunct groups nothing new. aggregates.sql's
 //     `t1 join t2 on t1.a = t2.x and t1.b = t2.y group by t1.a, t1.b, …, t2.x,
 //     t2.y` keeps `Group Key: t1.a, t1.b` (aggregates.out:1211-1236).
 //
-// Column-equality classes are fail-closed: they are built only when no FROM
-// item joins with LEFT/RIGHT/FULL (an outer join's ON clause merges no EC in
-// PG 16+, and a WHERE equality over a nullable side would need outer-join
-// reduction first), and only between columns of the same type (a cross-type
-// equality may still be one btree family in PG; left unmerged — ledgered).
-func redundantConstGroupKeys(groupExprs []Expr, s *parser.SelectStmt, ctx *resolveContext) ([]bool, map[int]bool) {
-	if s == nil || ctx == nil || len(groupExprs) < 1 {
-		return nil, nil
-	}
-	parent := map[int]int{}
-	find := func(x int) int {
-		for {
-			p, ok := parent[x]
-			if !ok || p == x {
-				return x
-			}
-			parent[x] = parent[p]
-			x = p
-		}
-	}
-	union := func(a, b int) {
-		ra, rb := find(a), find(b)
-		if ra != rb {
-			parent[ra] = rb
-		}
-	}
-	resolveCol := func(e parser.Expr) (*ColumnRef, bool) {
-		pc, ok := e.(*parser.ColumnRef)
-		if !ok {
-			return nil, false
-		}
-		r, err := resolveExpr(pc, ctx)
-		if err != nil {
-			return nil, false
-		}
-		cr, ok := r.(*ColumnRef)
-		if !ok || cr.Index < 0 {
-			return nil, false
-		}
-		return cr, true
-	}
-	constInput := map[int]bool{}
-	mergeCols := !fromHasOuterJoin(s)
-	pinned := func(e parser.Expr) bool { return readsOuterOnly(e, ctx) }
-	consider := func(conj []parser.Expr, allowConst bool) {
-		for _, c := range conj {
-			b, ok := c.(*parser.BinaryOp)
-			if !ok || b.Op != parser.OpEq {
-				continue
-			}
-			switch {
-			case allowConst && pinned(b.Right):
-				if cr, ok := resolveCol(b.Left); ok && !castsItsColumn(c, ctx) {
-					constInput[cr.Index] = true
-				}
-			case allowConst && pinned(b.Left):
-				if cr, ok := resolveCol(b.Right); ok && !castsItsColumn(c, ctx) {
-					constInput[cr.Index] = true
-				}
-			case mergeCols:
-				l, lok := resolveCol(b.Left)
-				r, rok := resolveCol(b.Right)
-				if lok && rok && l.Index != r.Index && l.Type.Name == r.Type.Name &&
-					l.Type.IsArray == r.Type.IsArray {
-					union(l.Index, r.Index)
-				}
-			}
-		}
-	}
-	if s.Where != nil {
-		consider(splitParserAnd(s.Where), true)
-	}
-	if mergeCols {
-		for _, fe := range s.FromExprs {
-			for _, j := range fe.Joins {
-				if j.Type == parser.JoinInner && j.On != nil {
-					consider(splitParserAnd(j.On), false)
-				}
-			}
-		}
-	}
-	if len(constInput) == 0 && len(parent) == 0 {
-		return nil, nil
-	}
-	constClass := map[int]bool{}
-	for idx := range constInput {
-		constClass[find(idx)] = true
-	}
-	// seenClass maps a class to the input column that represents it among
+// shown[i] says that the select list has key i. A constant with a subquery is
+// only dropped then, since the subquery must stay in the plan.
+func redundantConstGroupKeys(groupExprs []Expr, classes *columnClasses, shown []bool, cat catalog.Catalog) ([]bool, map[int]bool) {
+	// seen maps a class to the input column that represents it among
 	// the kept keys. A repeat of that SAME column (`GROUP BY a, a`) is not
 	// pruned: it is still a group key, so it must not turn into a
 	// passthrough — the slot it shares stays as before.
-	seenClass := map[int]int{}
+	seen := map[int]int{}
 	keep := make([]bool, len(groupExprs))
 	pruned := map[int]bool{}
 	for i, g := range groupExprs {
 		keep[i] = true
 		cr, ok := g.(*ColumnRef)
 		if !ok {
-			continue
-		}
-		root := find(cr.Index)
-		if constClass[root] {
-			keep[i] = false
-			pruned[cr.Index] = true
-			continue
-		}
-		if rep, seen := seenClass[root]; seen {
-			if rep != cr.Index {
-				keep[i] = false
-				pruned[cr.Index] = true
+			if isConstantKey(g, cat) {
+				hasPlan := false
+				walkExprTree(g, func(x Expr) { hasPlan = hasPlan || len(ExprSubplans(x)) > 0 })
+				keep[i] = hasPlan && !shown[i]
 			}
 			continue
 		}
-		seenClass[root] = cr.Index
+		if classes == nil {
+			continue
+		}
+		if classes.isConstant(cr.Index) {
+			keep[i], pruned[cr.Index] = false, true
+			continue
+		}
+		class := classes.find(cr.Index)
+		if rep, again := seen[class]; again {
+			if rep != cr.Index {
+				keep[i], pruned[cr.Index] = false, true
+			}
+			continue
+		}
+		seen[class] = cr.Index
 	}
-	if len(pruned) == 0 {
+	if !slices.Contains(keep, false) {
 		return nil, nil
 	}
 	return keep, pruned
 }
 
 // fromHasOuterJoin reports whether any FROM item joins with LEFT, RIGHT or
-// FULL — the case redundantConstGroupKeys builds no column-equality classes
-// for.
+// FULL — the case newColumnClasses puts no two columns together for.
 func fromHasOuterJoin(s *parser.SelectStmt) bool {
 	for _, fe := range s.FromExprs {
 		for _, j := range fe.Joins {
@@ -187,16 +298,13 @@ func fromHasOuterJoin(s *parser.SelectStmt) bool {
 	return false
 }
 
-// parserPseudoConstant reports whether e is a literal (possibly cast), or
-// an operator over such literals — the constant member an equivalence class
-// needs for pathkey_is_redundant. PG builds its equivalence classes after
-// eval_const_expressions has folded `1+1` to `2` (TPC-DS Q39's
-// `inv2.d_moy = 1+1`); a built-in operator is never volatile, so the
-// unfolded form is as constant as the folded one.
+// parserPseudoConstant is a cheap test of what isConstantKey can accept: no
+// column of this level is found here only when e is resolved. A subquery is
+// refused, since resolving it again would plan it again.
 func parserPseudoConstant(e parser.Expr) bool {
 	switch x := e.(type) {
 	case *parser.IntegerConst, *parser.StringConst, *parser.NumericConst,
-		*parser.TypedStringLit, *parser.BooleanConst:
+		*parser.TypedStringLit, *parser.BooleanConst, *parser.ParamRef, *parser.ColumnRef:
 		return true
 	case *parser.CastExpr:
 		return parserPseudoConstant(x.Operand)
@@ -204,66 +312,28 @@ func parserPseudoConstant(e parser.Expr) bool {
 		return parserPseudoConstant(x.Operand)
 	case *parser.BinaryOp:
 		return parserPseudoConstant(x.Left) && parserPseudoConstant(x.Right)
+	case *parser.FuncCall:
+		if x.Star || x.Over != nil || x.Filter != nil || len(x.OrderBy)+len(x.WithinGroup) > 0 {
+			return false
+		}
+		for _, a := range x.Args {
+			if !parserPseudoConstant(a) {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
 
-// readsOuterOnly says that e is a parameter, or an expression over parameters and
-// the columns of the queries around this one: a subquery has them as parameters,
-// and em_is_const is set for a member without columns.
-func readsOuterOnly(e parser.Expr, ctx *resolveContext) bool {
-	if c, ok := e.(*parser.CastExpr); ok {
-		return readsOuterOnly(c.Operand, ctx)
-	}
-	if u, ok := e.(*parser.UnaryOp); ok {
-		return readsOuterOnly(u.Operand, ctx)
-	}
-	if b, ok := e.(*parser.BinaryOp); ok {
-		return readsOuterOnly(b.Left, ctx) && readsOuterOnly(b.Right, ctx)
-	}
-	if _, ok := e.(*parser.ParamRef); ok {
-		return true
-	}
-	if _, ok := e.(*parser.ColumnRef); ok && ctx != nil {
-		r, err := resolveExpr(e, ctx)
-		_, outer := r.(*OuterColumnRef)
-		return err == nil && outer
-	}
-	return parserPseudoConstant(e)
-}
-
-// castsItsColumn says that oper() casts the column of the comparison c to the type
-// of the other side, as in `int_column = 5.0`. The member of the equivalence class
-// is then the cast: different integers may be equal as double precision.
-func castsItsColumn(c parser.Expr, ctx *resolveContext) bool {
-	if ctx == nil {
-		return false
-	}
-	r, err := resolveExpr(c, ctx)
-	b, ok := r.(*BinaryOp)
-	return err == nil && ok && castColumn(b.Left, b.Right)
-}
-
-// castColumn is castsItsColumn for the resolved sides, in any order. Numbers of
-// one operator family have operators between them.
+// castColumn is castsColumn for the sides of a comparison, in any order.
 func castColumn(l, r Expr) bool {
 	l, r = BelowComparedCast(l), BelowComparedCast(r)
 	if _, ok := l.(*ColumnRef); !ok {
 		l, r = r, l
 	}
-	rank := func(e Expr) int {
-		switch scalarTypeName(e) {
-		case "int2", "int4", "int8":
-			return 1
-		case "numeric":
-			return 2
-		case "float4", "float8":
-			return 3
-		}
-		return 0
-	}
-	from := rank(l)
-	return from > 0 && rank(r) > from
+	_, ok := l.(*ColumnRef)
+	return ok && castsColumn(exprType(l), exprType(r))
 }
 
 // isLevelConstant says that e is made of constants, parameters and columns of outer
@@ -282,76 +352,48 @@ func isLevelConstant(e Expr) bool {
 	return walked && ok
 }
 
-// orderItemPinnedByWhere reports whether an ORDER BY item (after alias and
-// ordinal substitution) is a bare column that a top-level WHERE conjunct
-// `col = const` pins. PG drops such items from sort_pathkeys
+// itemPinned reports whether a condition pins an item of ORDER BY or PARTITION BY
+// to a constant. PG drops such items from sort_pathkeys
 // (pathkey_is_redundant: the equivalence class holds a constant), so a
 // Sort orders only by the rest — TPC-DS Q42's `Sort Key:` omits
-// `dt.d_year` — and none is needed when nothing remains.
-//
-// Matching is on the written column: same column name, and the same
-// qualifier or an unqualified side (an unqualified name that resolved at
-// all is unambiguous, so it names the same column).
-func orderItemPinnedByWhere(item parser.Expr, s *parser.SelectStmt, ctx *resolveContext) bool {
-	oc, ok := item.(*parser.ColumnRef)
-	if !ok || s == nil || s.Where == nil || oc.Column == "" || oc.Column == "*" {
-		return false
-	}
+// `dt.d_year` — and none is needed when nothing remains. ctx is the context
+// that classes was made with.
+func itemPinned(item parser.Expr, s *parser.SelectStmt, classes *columnClasses, ctx *resolveContext) bool {
 	// Grouping sets null out a set's non-member columns ABOVE the WHERE
 	// (PG marks those Vars nullable, so the constant's equivalence class
 	// does not reach the sort): `WHERE x = 1 GROUP BY GROUPING SETS (x, y)
 	// ORDER BY x, y` still sorts the (NULL, y) rows by x. A set
 	// operation's ORDER BY sorts the combined result, not this arm's rows.
-	if s.GroupingSets != nil || s.SetOp != nil || s.SetOpOperand != nil {
+	if classes == nil || len(classes.constant)+len(classes.exprs) == 0 || !parserPseudoConstant(item) || s.GroupingSets != nil || s.SetOp != nil || s.SetOpOperand != nil {
 		return false
 	}
-	for _, c := range splitParserAnd(s.Where) {
-		b, ok := c.(*parser.BinaryOp)
-		if !ok || b.Op != parser.OpEq {
-			continue
-		}
-		var side parser.Expr
-		switch {
-		case readsOuterOnly(b.Right, ctx):
-			side = b.Left
-		case readsOuterOnly(b.Left, ctx):
-			side = b.Right
-		default:
-			continue
-		}
-		wc, ok := side.(*parser.ColumnRef)
-		if !ok || wc.Column != oc.Column {
-			continue
-		}
-		if (wc.Table == "" || oc.Table == "" || wc.Table == oc.Table) && !castsItsColumn(c, ctx) {
-			return true
-		}
-	}
-	return false
+	r, err := resolveExpr(item, ctx)
+	return err == nil && classes.constantKey(r, ctx.cat)
 }
 
-// distinctKeysAllPinned reports whether every SELECT DISTINCT target is
-// redundant as a distinct key: a constant, or a column a top-level WHERE
-// `col = const` pins (M0146-0113). PG's distinct_pathkeys is then empty and
+// constantTargets says which entries of the select list of s are redundant as
+// distinct keys: constants, and columns that a condition pins to one. If they all
+// are, PG's distinct_pathkeys is empty and
 // create_final_distinct_paths plans the DISTINCT as a LIMIT 1 over its input
 // — every input row has the same distinct key, so the first one is the answer
-// (`SELECT DISTINCT four, 1 FROM tenk1 WHERE four = 0` → `Limit -> Seq Scan`).
-// Grouped, windowed and set-operation queries keep the distinct step.
-func distinctKeysAllPinned(s *parser.SelectStmt, ctx *resolveContext) bool {
-	if s == nil || !s.Distinct || len(s.DistinctOn) > 0 || len(s.Targets) == 0 ||
-		len(s.GroupBy) > 0 || s.GroupingSets != nil || s.Having != nil ||
-		s.SetOp != nil || s.SetOpOperand != nil {
-		return false
+// (`SELECT DISTINCT four, 1 FROM tenk1 WHERE four = 0` → `Limit -> Seq Scan`;
+// M0146-0113). With above, targets are over the groups or window functions of s
+// and not over its relations, which ctx is for.
+func constantTargets(s *parser.SelectStmt, targets []Expr, classes *columnClasses, ctx *resolveContext, above bool) []bool {
+	if s.SetOp != nil || s.SetOpOperand != nil {
+		return nil
 	}
-	for _, t := range s.Targets {
-		if parserPseudoConstant(t.Expr) {
-			continue
-		}
-		if !orderItemPinnedByWhere(t.Expr, s, ctx) {
-			return false
+	out := make([]bool, len(targets))
+	for i, t := range targets {
+		_, isCol := t.(*ColumnRef)
+		switch {
+		case !isCol || !above:
+			out[i] = classes.constantKey(t, ctx.cat)
+		case len(s.Targets) == len(targets): // no star
+			out[i] = itemPinned(s.Targets[i].Expr, s, classes, ctx)
 		}
 	}
-	return true
+	return out
 }
 
 // deepenOuterRefs returns e with every outer reference one query level

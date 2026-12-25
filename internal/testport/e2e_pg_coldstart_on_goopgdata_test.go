@@ -191,9 +191,9 @@ func TestE2E_PGColdStartOnGoopgDataDir(t *testing.T) {
 	}
 
 	// Guard 5 — PG boots with NO edit to goopg's postgresql.conf. A plain
-	// `goopg init` writes config.SampleConfig() verbatim with every setting
-	// commented out, and the harness's `fsync = off` (appended by cluster.Init)
-	// is the single active line — a real PG GUC. An active goopg-private
+	// `goopg init` writes config.SampleConfig() with every setting commented out
+	// but default_text_search_config, and the harness appends `fsync = off`
+	// (cluster.Init): both are real PG GUCs. An active goopg-private
 	// setting would FATAL PG at startup, so this test is also the guard against
 	// one ever being seeded uncommented.
 	confPath := filepath.Join(goopgDir, "postgresql.conf")
@@ -201,7 +201,7 @@ func TestE2E_PGColdStartOnGoopgDataDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read postgresql.conf: %v", err)
 	}
-	assertOnlyFsyncOffIsActive(t, string(confBefore))
+	assertOnlyPGSettingsAreActive(t, string(confBefore))
 
 	// Step 4 — real PG 18.3 on the same directory. OpenExisting runs neither
 	// initdb nor appendConf; it only builds a handle over the existing tree.
@@ -350,12 +350,13 @@ func pgLogPathFor(dataDir string) string {
 	return filepath.Join(filepath.Dir(dataDir), "pg.log")
 }
 
-// assertOnlyFsyncOffIsActive enforces guard 5's precondition: the only
-// uncommented assignment in the goopg-generated postgresql.conf is the
+// assertOnlyPGSettingsAreActive enforces guard 5's precondition: the only
+// uncommented assignments in the goopg-generated postgresql.conf are
+// default_text_search_config, which PostgreSQL's initdb writes too, and the
 // harness's `fsync = off`. Any other active line is a goopg-private GUC that
 // would FATAL the hosted postmaster, and the failure should name the line
 // rather than surface as an opaque startup error.
-func assertOnlyFsyncOffIsActive(t *testing.T, conf string) {
+func assertOnlyPGSettingsAreActive(t *testing.T, conf string) {
 	t.Helper()
 	var active []string
 	for _, line := range strings.Split(conf, "\n") {
@@ -365,10 +366,10 @@ func assertOnlyFsyncOffIsActive(t *testing.T, conf string) {
 		}
 		active = append(active, trimmed)
 	}
-	if len(active) != 1 || !strings.HasPrefix(active[0], "fsync") {
+	if len(active) != 2 || !strings.HasPrefix(active[0], "default_text_search_config =") || !strings.HasPrefix(active[1], "fsync =") {
 		t.Fatalf("goopg's postgresql.conf carries %d active line(s) %q; the forward cold start "+
 			"requires all of them to be real PG GUCs, and a plain `goopg init` should leave only "+
-			"the harness's `fsync = off`", len(active), active)
+			"default_text_search_config and the harness's `fsync = off`", len(active), active)
 	}
 }
 

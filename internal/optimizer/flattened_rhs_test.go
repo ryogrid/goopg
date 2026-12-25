@@ -76,31 +76,46 @@ func TestLeafSpanWindow(t *testing.T) {
 	}
 }
 
-// A demoted LEFT->ANTI link sits INSIDE the FROM chain, so a real leaf
-// (date_dim/t3) can follow its synthetic RHS leaf in walk order — the
-// mid-chain shape c2's tail-slot construction contract cannot express
-// (`scans[nprefix:]` must BE the synthetic set). The seam declines it and
-// the chain stays on the marker-join fallback; Q78 (TPC-DS) pinned this
-// when a spurious offset-check pass let construction proceed and a join
-// clause reached createPlan on a real-only layout. Unnest-produced
-// Semi/Anti links are always chain-top, so their synthetic leaves are
-// always the tail and this declines nothing the splice emits.
-func TestSeamDeclinesRealLeafAfterSyntheticLeaf(t *testing.T) {
+// An outer join under IS NULL inside the FROM chain is an anti join of the search,
+// which returns the columns of its nullable side.
+func TestAntiJoinOfOuterJoinInsideChain(t *testing.T) {
 	cat := analyzedThreeTablesCatalog(t)
-	sql := "SELECT x FROM t1 LEFT JOIN t2 ON t2.z = t1.x " +
-		"JOIN t3 ON t3.a = t1.x WHERE t2.z IS NULL"
-	node, err := Plan(parseOne(t, sql), cat)
+	for _, sql := range []string{
+		"SELECT x, t2.y FROM t1 LEFT JOIN t2 ON t2.z = t1.x JOIN t3 ON t3.a = t1.x WHERE t2.z IS NULL",
+		"SELECT x, t2.y FROM t2 RIGHT JOIN t1 ON t2.z = t1.x JOIN t3 ON t3.a = t1.x WHERE t2.z IS NULL",
+		"SELECT x, t2.y FROM t2 FULL JOIN t1 ON t2.z = t1.x JOIN t3 ON t3.a = t1.x WHERE t2.z IS NULL",
+		"SELECT x, t2.y FROM t1 LEFT JOIN (t2 JOIN t3 ON t3.a = t2.y) ON t2.z = t1.x WHERE t2.z IS NULL",
+	} {
+		node, err := Plan(parseOne(t, sql), cat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j := findNoMatchJoin(node)
+		if j == nil || !treeHasSearched(node) {
+			t.Fatalf("%s: no anti join of the search: %s", sql, planString(node))
+		}
+		if got, want := len(j.Output()), len(j.Left.Output())+len(j.Right.Output()); got != want {
+			t.Errorf("%s: the anti join returns %d columns, want %d", sql, got, want)
+		}
+	}
+	// Another column than that of the join condition says nothing about a match.
+	node, err := Plan(parseOne(t, "SELECT x FROM t1 LEFT JOIN t2 ON t2.z = t1.x WHERE t2.y IS NULL"), cat)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The fallback keeps the anti join nested under the trailing inner
-	// join — no searched splice of the synthetic leaf.
-	j := findFirstJoinByType(node, JoinTypeAnti)
-	if j == nil {
-		t.Fatalf("no anti join (the LEFT+IS NULL demote is missing): %s", planString(node))
+	if findNoMatchJoin(node) != nil {
+		t.Errorf("an anti join: %s", planString(node))
 	}
-	inner := findFirstJoinByType(node, JoinTypeInner)
-	if inner == nil {
-		t.Fatalf("no inner join over the anti: %s", planString(node))
+}
+
+func findNoMatchJoin(n Node) *Join {
+	if j, ok := n.(*Join); ok && j.NoMatch {
+		return j
 	}
+	for _, c := range PlanChildren(n) {
+		if j := findNoMatchJoin(c); j != nil {
+			return j
+		}
+	}
+	return nil
 }

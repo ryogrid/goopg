@@ -149,75 +149,31 @@ func TestScopeExtractionMatchesWalk(t *testing.T) {
 	}
 }
 
-// TestScopeExtractionSemiAntiDeferred pins the M0145-0005 slice-6
-// representation: a chain-extracted (demoted) SEMI/ANTI link's right
-// side is a REAL joinlist leaf item — the deferred band after every
-// emitting leaf — not a synthetic tail leaf. The scope extraction
-// emits leaves in that canonical order (emitting first, deferred
-// last), marks the link `realLeaf`, and binds it to the
-// SpecialJoinInfo deconstruction published on ctx.joinInfoList —
-// whereas the node-walk extraction still produces the synthetic
-// representation, so the two tuples legitimately differ here.
-func TestScopeExtractionSemiAntiDeferred(t *testing.T) {
+// The extraction makes an outer link of a LEFT or RIGHT join under IS NULL, which
+// has the jointype of an anti join.
+func TestScopeExtractionAntiLink(t *testing.T) {
 	cat := scopeTestCatalog(t)
-	// `a ANTI b JOIN c`: the WHERE conjunct demotes the LEFT link —
-	// emitting leaves are a, c; b is the deferred leaf at index 2.
-	stmts, err := parser.Parse("SELECT a.ax, c.cy FROM a LEFT JOIN b ON a.ax = b.bx JOIN c ON a.ay = c.cy WHERE b.bx IS NULL")
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	node, rctx, err := planFromClause(stmts[0].(*parser.SelectStmt), cat, DefaultPlannerSettings(), nil)
-	if err != nil {
-		t.Fatalf("planFromClause: %v", err)
-	}
-	if rctx.jtScope == nil || rctx.jtScope.root != node {
-		t.Fatal("jtScope missing or root mismatch")
-	}
-	// The joinlist carries three leaf items: a(0), c(1), and the
-	// deferred b(2) — plus one Anti SpecialJoinInfo on the list.
-	if n := rctx.joinlist.nrels(); n != 3 {
-		t.Fatalf("joinlist nrels = %d, want 3 (two emitting + deferred b)", n)
-	}
-	if it := rctx.joinlist[2]; !it.isLeaf() || it.rel != 2 {
-		t.Fatalf("joinlist[2] = %+v, want leaf item rel=2", it)
-	}
-	var sj *SpecialJoinInfo
-	for _, s := range rctx.joinInfoList {
-		if s != nil && s.Jointype == parser.JoinAnti {
-			sj = s
+	for _, from := range []string{"a LEFT JOIN b ON a.ax = b.bx", "b RIGHT JOIN a ON a.ax = b.bx"} {
+		stmts, err := parser.Parse("SELECT a.ax, b.bx, c.cy FROM " + from + " JOIN c ON a.ay = c.cy WHERE b.bx IS NULL")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rctx, err := planFromClause(stmts[0].(*parser.SelectStmt), cat, DefaultPlannerSettings(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rctx.joinInfoList) != 1 || rctx.joinInfoList[0].Jointype != parser.JoinAnti || !rctx.joinInfoList[0].NullsInner {
+			t.Fatalf("%s: special joins %+v", from, rctx.joinInfoList)
+		}
+		sj := rctx.joinInfoList[0]
+		scans, _, _, outer, semiAnti, ok := extractScopeLeaves(rctx.jtScope, rctx.joinInfoList)
+		if !ok || len(scans) != 3 || len(semiAnti) != 0 || len(outer) != 1 {
+			t.Fatalf("%s: %d scans, outer links %+v, semi and anti links %+v", from, len(scans), outer, semiAnti)
+		}
+		if lk := outer[0]; lk.jointype != parser.JoinAnti || lk.preserved != sj.SynLefthand || lk.nullable != sj.SynRighthand {
+			t.Errorf("%s: link %+v, special join %+v", from, lk, sj)
 		}
 	}
-	if sj == nil {
-		t.Fatal("joinInfoList carries no JoinAnti SJI")
-	}
-	if sj.SynLefthand != RelSet(1) || sj.SynRighthand != RelSet(1)<<2 {
-		t.Fatalf("SJI syn hands = %v/%v, want {0}/{2}", sj.SynLefthand, sj.SynRighthand)
-	}
-	scans, widths, _, _, semiAnti, ok := extractScopeLeaves(rctx.jtScope, rctx.joinInfoList)
-	if !ok {
-		t.Fatal("extractScopeLeaves declined")
-	}
-	if len(scans) != 3 {
-		t.Fatalf("scans = %d, want 3", len(scans))
-	}
-	// Canonical order: the deferred leaf (the ANTI link's right side)
-	// is emitted LAST even though it sits mid-chain in the plan tree.
-	if len(semiAnti) != 1 || !semiAnti[0].realLeaf {
-		t.Fatalf("semiAnti = %+v, want one realLeaf link", semiAnti)
-	}
-	lk := semiAnti[0]
-	if lk.jointype != parser.JoinAnti || lk.lhs != RelSet(1) || lk.rhs != RelSet(1)<<2 {
-		t.Fatalf("link = (%v, lhs=%v, rhs=%v), want (Anti, {0}, {2})", lk.jointype, lk.lhs, lk.rhs)
-	}
-	if lk.sjinfo != sj {
-		t.Fatalf("link sjinfo is not the joinInfoList member (%p vs %p)", lk.sjinfo, sj)
-	}
-	// b's deferred leaf is the link's own right subtree — same node the
-	// plan tree holds.
-	if j, isJ := node.(*Join); !isJ || j.Type != JoinTypeInner {
-		t.Fatalf("chain root = %T, want the INNER link above the ANTI", node)
-	}
-	_ = widths
 }
 
 // The scope table must reproduce the walk's DECLINE when a link sits

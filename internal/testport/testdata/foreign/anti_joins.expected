@@ -1,0 +1,379 @@
+-- an outer join under IS NULL is an anti join, done by the partitions; the columns of its nullable side are NULL
+set client_min_messages=warning;
+SET
+create extension postgres_fdw;
+CREATE EXTENSION
+DO $$ BEGIN
+  EXECUTE format('CREATE SERVER lb FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', port %L, dbname %L)', current_setting('port'), current_database());
+  EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER lb OPTIONS (user %L, password_required ''false'')', current_user);
+END $$;
+DO
+create table a1(k int, v int); create table a2(k int, v int); create table b1(k int, w int); create table b2(k int, w int);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+insert into a1 select i%100, i from generate_series(1,1000) i; insert into a2 select 100+i%100, i from generate_series(1,1000) i;
+INSERT 0 1000
+INSERT 0 1000
+insert into b1 select i%100, i from generate_series(1,80) i; insert into b2 select 100+i%100, i from generate_series(1,80) i;
+INSERT 0 80
+INSERT 0 80
+create table pa(k int, v int) partition by range (k); create table pb(k int, w int) partition by range (k);
+CREATE TABLE
+CREATE TABLE
+create foreign table pa1 partition of pa for values from (0) to (100) server lb options (table_name 'a1');
+CREATE FOREIGN TABLE
+create foreign table pa2 partition of pa for values from (100) to (200) server lb options (table_name 'a2');
+CREATE FOREIGN TABLE
+create foreign table pb1 partition of pb for values from (0) to (100) server lb options (table_name 'b1');
+CREATE FOREIGN TABLE
+create foreign table pb2 partition of pb for values from (100) to (200) server lb options (table_name 'b2');
+CREATE FOREIGN TABLE
+analyze pa; analyze pb; analyze pa1; analyze pa2; analyze pb1; analyze pb2;
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+create view vb as select k, w from pb where w > 5;
+CREATE VIEW
+set enable_partitionwise_join=on; set enable_partitionwise_aggregate=on;
+SET
+SET
+explain (verbose, costs off) select pa.k, pa.v, pb.w from pa left join pb on pa.k = pb.k and pb.w > 70 where pb.k is null and pa.v < 5;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Append
+   ->  Nested Loop Anti Join
+         Output: pa_1.k, pa_1.v, pb_1.w
+         Join Filter: (pa_1.k = pb_1.k)
+         ->  Foreign Scan on public.pa1 pa_1
+               Output: pa_1.k, pa_1.v
+               Remote SQL: SELECT k, v FROM public.a1 WHERE ((v < 5))
+         ->  Materialize
+               Output: pb_1.w, pb_1.k
+               ->  Foreign Scan on public.pb1 pb_1
+                     Output: pb_1.w, pb_1.k
+                     Remote SQL: SELECT k, w FROM public.b1 WHERE ((w > 70))
+   ->  Nested Loop Anti Join
+         Output: pa_2.k, pa_2.v, pb_2.w
+         Join Filter: (pa_2.k = pb_2.k)
+         ->  Foreign Scan on public.pa2 pa_2
+               Output: pa_2.k, pa_2.v
+               Remote SQL: SELECT k, v FROM public.a2 WHERE ((v < 5))
+         ->  Materialize
+               Output: pb_2.w, pb_2.k
+               ->  Foreign Scan on public.pb2 pb_2
+                     Output: pb_2.w, pb_2.k
+                     Remote SQL: SELECT k, w FROM public.b2 WHERE ((w > 70))
+(23 rows)
+
+select pa.k, pa.v, pb.w from pa left join pb on pa.k = pb.k and pb.w > 70 where pb.k is null and pa.v < 5 order by 1, 2;
+  k  | v | w 
+-----+---+---
+   1 | 1 |  
+   2 | 2 |  
+   3 | 3 |  
+   4 | 4 |  
+ 101 | 1 |  
+ 102 | 2 |  
+ 103 | 3 |  
+ 104 | 4 |  
+(8 rows)
+
+explain (verbose, costs off) select pb.w, pa.k from pb right join pa on pa.k = pb.k where pb.k is null;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Append
+   ->  Hash Anti Join
+         Output: pb_1.w, pa_1.k
+         Hash Cond: (pa_1.k = pb_1.k)
+         ->  Foreign Scan on public.pa1 pa_1
+               Output: pa_1.k
+               Remote SQL: SELECT k FROM public.a1
+         ->  Hash
+               Output: pb_1.w, pb_1.k
+               ->  Foreign Scan on public.pb1 pb_1
+                     Output: pb_1.w, pb_1.k
+                     Remote SQL: SELECT k, w FROM public.b1
+   ->  Hash Anti Join
+         Output: pb_2.w, pa_2.k
+         Hash Cond: (pa_2.k = pb_2.k)
+         ->  Foreign Scan on public.pa2 pa_2
+               Output: pa_2.k
+               Remote SQL: SELECT k FROM public.a2
+         ->  Hash
+               Output: pb_2.w, pb_2.k
+               ->  Foreign Scan on public.pb2 pb_2
+                     Output: pb_2.w, pb_2.k
+                     Remote SQL: SELECT k, w FROM public.b2
+(23 rows)
+
+explain (verbose, costs off) select pb.w, pa.k from pb full join pa on pa.k = pb.k where pb.k is null and pa.v < 100;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Append
+   ->  Hash Anti Join
+         Output: pb_1.w, pa_1.k
+         Hash Cond: (pa_1.k = pb_1.k)
+         ->  Foreign Scan on public.pa1 pa_1
+               Output: pa_1.k
+               Remote SQL: SELECT k FROM public.a1 WHERE ((v < 100))
+         ->  Hash
+               Output: pb_1.w, pb_1.k
+               ->  Foreign Scan on public.pb1 pb_1
+                     Output: pb_1.w, pb_1.k
+                     Remote SQL: SELECT k, w FROM public.b1
+   ->  Hash Anti Join
+         Output: pb_2.w, pa_2.k
+         Hash Cond: (pa_2.k = pb_2.k)
+         ->  Foreign Scan on public.pa2 pa_2
+               Output: pa_2.k
+               Remote SQL: SELECT k FROM public.a2 WHERE ((v < 100))
+         ->  Hash
+               Output: pb_2.w, pb_2.k
+               ->  Foreign Scan on public.pb2 pb_2
+                     Output: pb_2.w, pb_2.k
+                     Remote SQL: SELECT k, w FROM public.b2
+(23 rows)
+
+explain (verbose, costs off) select pa.k, count(*), count(vb.w) from pa left join vb on pa.k = vb.k where vb.k is null and pa.v < 100 group by pa.k;
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Append
+   ->  GroupAggregate
+         Output: pa.k, count(*), count(pb.w)
+         Group Key: pa.k
+         ->  Sort
+               Output: pa.k, pb.w
+               Sort Key: pa.k
+               ->  Hash Anti Join
+                     Output: pa.k, pb.w
+                     Hash Cond: (pa.k = pb.k)
+                     ->  Foreign Scan on public.pa1 pa
+                           Output: pa.k
+                           Remote SQL: SELECT k FROM public.a1 WHERE ((v < 100))
+                     ->  Hash
+                           Output: pb.w, pb.k
+                           ->  Foreign Scan on public.pb1 pb
+                                 Output: pb.w, pb.k
+                                 Remote SQL: SELECT k, w FROM public.b1 WHERE ((w > 5))
+   ->  GroupAggregate
+         Output: pa_1.k, count(*), count(pb_1.w)
+         Group Key: pa_1.k
+         ->  Sort
+               Output: pa_1.k, pb_1.w
+               Sort Key: pa_1.k
+               ->  Hash Anti Join
+                     Output: pa_1.k, pb_1.w
+                     Hash Cond: (pa_1.k = pb_1.k)
+                     ->  Foreign Scan on public.pa2 pa_1
+                           Output: pa_1.k
+                           Remote SQL: SELECT k FROM public.a2 WHERE ((v < 100))
+                     ->  Hash
+                           Output: pb_1.w, pb_1.k
+                           ->  Foreign Scan on public.pb2 pb_1
+                                 Output: pb_1.w, pb_1.k
+                                 Remote SQL: SELECT k, w FROM public.b2 WHERE ((w > 5))
+(35 rows)
+
+select sum(k), count(*), sum(c), sum(n) from (select pa.k, count(*) as c, count(vb.w) as n from pa left join vb on pa.k = vb.k where vb.k is null and pa.v < 100 group by pa.k) x;
+ sum  | count | sum | sum 
+------+-------+-----+-----
+ 5850 |    48 |  48 |   0
+(1 row)
+
+explain (verbose, costs off) select pa.k, pa.v, vb.w, x.w from pa left join vb on pa.k = vb.k left join pb x on x.k = pa.k where vb.k is null and pa.v < 100;
+                                                                QUERY PLAN                                                                 
+-------------------------------------------------------------------------------------------------------------------------------------------
+ Append
+   ->  Hash Anti Join
+         Output: pa_1.k, pa_1.v, pb_1.w, x_1.w
+         Hash Cond: (pa_1.k = pb_1.k)
+         ->  Foreign Scan
+               Output: pa_1.k, pa_1.v, x_1.w
+               Relations: (public.pa1 pa_1) LEFT JOIN (public.pb1 x_1)
+               Remote SQL: SELECT r7.k, r7.v, r9.w FROM (public.a1 r7 LEFT JOIN public.b1 r9 ON (((r9.k = r7.k)))) WHERE ((r7.v < 100))
+         ->  Hash
+               Output: pb_1.w, pb_1.k
+               ->  Foreign Scan on public.pb1 pb_1
+                     Output: pb_1.w, pb_1.k
+                     Remote SQL: SELECT k, w FROM public.b1 WHERE ((w > 5))
+   ->  Hash Anti Join
+         Output: pa_2.k, pa_2.v, pb_2.w, x_2.w
+         Hash Cond: (pa_2.k = pb_2.k)
+         ->  Foreign Scan
+               Output: pa_2.k, pa_2.v, x_2.w
+               Relations: (public.pa2 pa_2) LEFT JOIN (public.pb2 x_2)
+               Remote SQL: SELECT r8.k, r8.v, r10.w FROM (public.a2 r8 LEFT JOIN public.b2 r10 ON (((r10.k = r8.k)))) WHERE ((r8.v < 100))
+         ->  Hash
+               Output: pb_2.w, pb_2.k
+               ->  Foreign Scan on public.pb2 pb_2
+                     Output: pb_2.w, pb_2.k
+                     Remote SQL: SELECT k, w FROM public.b2 WHERE ((w > 5))
+(25 rows)
+
+select pa.k, pa.v, vb.w, x.w from pa left join vb on pa.k = vb.k left join pb x on x.k = pa.k where vb.k is null and pa.v < 6 order by 1, 2;
+  k  | v | w | w 
+-----+---+---+---
+   1 | 1 |   | 1
+   2 | 2 |   | 2
+   3 | 3 |   | 3
+   4 | 4 |   | 4
+   5 | 5 |   | 5
+ 101 | 1 |   | 1
+ 102 | 2 |   | 2
+ 103 | 3 |   | 3
+ 104 | 4 |   | 4
+ 105 | 5 |   | 5
+(10 rows)
+
+-- inside a view or subquery, and by a condition above it
+explain (verbose, costs off) select s.k, s.w, x.v from (select pa.k, pb.w from pa left join pb on pa.k = pb.k where pb.k is null) s left join pa x on x.k = s.k where s.k < 50;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Hash Right Join
+   Output: pa.k, pb.w, x.v
+   Hash Cond: (x.k = pa.k)
+   ->  Foreign Scan on public.pa1 x
+         Output: x.v, x.k
+         Remote SQL: SELECT k, v FROM public.a1
+   ->  Hash
+         Output: pa.k, pb.w
+         ->  Hash Anti Join
+               Output: pa.k, pb.w
+               Hash Cond: (pa.k = pb.k)
+               ->  Foreign Scan on public.pa1 pa
+                     Output: pa.k
+                     Remote SQL: SELECT k FROM public.a1 WHERE ((k < 50))
+               ->  Hash
+                     Output: pb.w, pb.k
+                     ->  Foreign Scan on public.pb1 pb
+                           Output: pb.w, pb.k
+                           Remote SQL: SELECT k, w FROM public.b1
+(19 rows)
+
+explain (verbose, costs off) select s.k, s.w from (select pa.k, pb.w, pb.k as bk from pa left join pb on pa.k = pb.k) s where s.bk is null;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Append
+   ->  Hash Anti Join
+         Output: pa_1.k, pb_1.w
+         Hash Cond: (pa_1.k = pb_1.k)
+         ->  Foreign Scan on public.pa1 pa_1
+               Output: pa_1.k
+               Remote SQL: SELECT k FROM public.a1
+         ->  Hash
+               Output: pb_1.w, pb_1.k
+               ->  Foreign Scan on public.pb1 pb_1
+                     Output: pb_1.w, pb_1.k
+                     Remote SQL: SELECT k, w FROM public.b1
+   ->  Hash Anti Join
+         Output: pa_2.k, pb_2.w
+         Hash Cond: (pa_2.k = pb_2.k)
+         ->  Foreign Scan on public.pa2 pa_2
+               Output: pa_2.k
+               Remote SQL: SELECT k FROM public.a2
+         ->  Hash
+               Output: pb_2.w, pb_2.k
+               ->  Foreign Scan on public.pb2 pb_2
+                     Output: pb_2.w, pb_2.k
+                     Remote SQL: SELECT k, w FROM public.b2
+(23 rows)
+
+explain (verbose, costs off) select x.v, s.w from pa x join (select pa.k, pb.w, pb.k as bk from pa left join pb on pa.k = pb.k) s on x.k = s.k where s.bk is null;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Append
+   ->  Hash Join
+         Output: x_1.v, pb_1.w
+         Hash Cond: (x_1.k = pa_1.k)
+         ->  Foreign Scan on public.pa1 x_1
+               Output: x_1.v, x_1.k
+               Remote SQL: SELECT k, v FROM public.a1
+         ->  Hash
+               Output: pa_1.k, pb_1.w
+               ->  Hash Anti Join
+                     Output: pa_1.k, pb_1.w
+                     Hash Cond: (pa_1.k = pb_1.k)
+                     ->  Foreign Scan on public.pa1 pa_1
+                           Output: pa_1.k
+                           Remote SQL: SELECT k FROM public.a1
+                     ->  Hash
+                           Output: pb_1.w, pb_1.k
+                           ->  Foreign Scan on public.pb1 pb_1
+                                 Output: pb_1.w, pb_1.k
+                                 Remote SQL: SELECT k, w FROM public.b1
+   ->  Hash Join
+         Output: x_2.v, pb_2.w
+         Hash Cond: (x_2.k = pa_2.k)
+         ->  Foreign Scan on public.pa2 x_2
+               Output: x_2.v, x_2.k
+               Remote SQL: SELECT k, v FROM public.a2
+         ->  Hash
+               Output: pa_2.k, pb_2.w
+               ->  Hash Anti Join
+                     Output: pa_2.k, pb_2.w
+                     Hash Cond: (pa_2.k = pb_2.k)
+                     ->  Foreign Scan on public.pa2 pa_2
+                           Output: pa_2.k
+                           Remote SQL: SELECT k FROM public.a2
+                     ->  Hash
+                           Output: pb_2.w, pb_2.k
+                           ->  Foreign Scan on public.pb2 pb_2
+                                 Output: pb_2.w, pb_2.k
+                                 Remote SQL: SELECT k, w FROM public.b2
+(39 rows)
+
+explain (verbose, costs off) select x.v, s.w from pa x left join (select pa.k, pb.w, pb.k as bk from pa join pb on pa.k = pb.k) s on x.k = s.bk where s.bk is null;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Append
+   ->  Hash Anti Join
+         Output: x_1.v, pb_1.w
+         Hash Cond: (x_1.k = pb_1.k)
+         ->  Foreign Scan on public.pa1 x_1
+               Output: x_1.v, x_1.k
+               Remote SQL: SELECT k, v FROM public.a1
+         ->  Hash
+               Output: pb_1.w, pb_1.k
+               ->  Hash Join
+                     Output: pb_1.w, pb_1.k
+                     Hash Cond: (pa_1.k = pb_1.k)
+                     ->  Foreign Scan on public.pa1 pa_1
+                           Output: pa_1.k
+                           Remote SQL: SELECT k FROM public.a1
+                     ->  Hash
+                           Output: pb_1.w, pb_1.k
+                           ->  Foreign Scan on public.pb1 pb_1
+                                 Output: pb_1.w, pb_1.k
+                                 Remote SQL: SELECT k, w FROM public.b1
+   ->  Hash Anti Join
+         Output: x_2.v, pb_2.w
+         Hash Cond: (x_2.k = pb_2.k)
+         ->  Foreign Scan on public.pa2 x_2
+               Output: x_2.v, x_2.k
+               Remote SQL: SELECT k, v FROM public.a2
+         ->  Hash
+               Output: pb_2.w, pb_2.k
+               ->  Hash Join
+                     Output: pb_2.w, pb_2.k
+                     Hash Cond: (pa_2.k = pb_2.k)
+                     ->  Foreign Scan on public.pa2 pa_2
+                           Output: pa_2.k
+                           Remote SQL: SELECT k FROM public.a2
+                     ->  Hash
+                           Output: pb_2.w, pb_2.k
+                           ->  Foreign Scan on public.pb2 pb_2
+                                 Output: pb_2.w, pb_2.k
+                                 Remote SQL: SELECT k, w FROM public.b2
+(39 rows)
+
+select count(*), sum(x.v), count(s.w) from pa x left join (select pa.k, pb.w, pb.k as bk from pa join pb on pa.k = pb.k) s on x.k = s.bk where s.bk is null;
+ count |  sum   | count 
+-------+--------+-------
+   400 | 216200 |     0
+(1 row)
+

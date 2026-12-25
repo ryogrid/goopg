@@ -183,7 +183,7 @@ func deriveQueryPathkeySets(s *parser.SelectStmt, ctx *resolveContext) queryPath
 		sets.group = pruneUselessGroupPathkeys(sets.group, ctx)
 		sets.group = adjustGroupPathkeysForGroupAgg(s, ctx, sets.group)
 	}
-	sets.window, cutWindow = presearchPathkeys(windowClauseItems(s), s, ctx)
+	sets.window, cutWindow = presearchPathkeys(windowClauseItems(s, ctx), s, ctx)
 	sets.distinct, cutDistinct = presearchPathkeys(distinctClauseItems(s), s, ctx)
 	switch {
 	case len(sets.group) > 0:
@@ -565,7 +565,7 @@ func distinctClauseItems(s *parser.SelectStmt) []presearchSortItem {
 //
 // "First" is upstream's `linitial(activeWindows)`, in the order that
 // buildWindowStage stacks the windows in (orderWindowDefsLikePG).
-func windowClauseItems(s *parser.SelectStmt) []presearchSortItem {
+func windowClauseItems(s *parser.SelectStmt, ctx *resolveContext) []presearchSortItem {
 	calls, err := collectWindowCalls(s)
 	if err != nil || len(calls) == 0 || calls[0].Over == nil {
 		return nil
@@ -576,7 +576,7 @@ func windowClauseItems(s *parser.SelectStmt) []presearchSortItem {
 			defs = append(defs, c.Over)
 		}
 	}
-	w := defs[orderWindowDefsLikePG(s, defs)[0]]
+	w := defs[orderWindowDefsLikePG(s, defs, ctx)[0]]
 	items := make([]presearchSortItem, 0, len(w.PartitionBy)+len(w.OrderBy))
 	for _, p := range w.PartitionBy {
 		items = append(items, defaultSortItem(p))
