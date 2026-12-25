@@ -2,6 +2,7 @@ package executor
 
 import (
 	"strings"
+	"time"
 
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
@@ -16,10 +17,10 @@ func init() {
 // function's text under the same settings. That text must read back as the
 // same value; when it does not, the ISO form is tried, and failing that the
 // literal is left as written.
-func canonicalDateTimeLiteral(typ, value string, s optimizer.PlannerSettings) (text string, ok bool) {
+func canonicalDateTimeLiteral(typ, value string, s optimizer.PlannerSettings) (text string, at time.Time, fixed, ok bool) {
 	defer func() {
 		if recover() != nil {
-			text, ok = "", false
+			text, fixed, ok = "", false, false
 		}
 	}()
 	settings := func(style string) *Context {
@@ -35,23 +36,25 @@ func canonicalDateTimeLiteral(typ, value string, s optimizer.PlannerSettings) (t
 			return "", false
 		}}
 	}
+	var lit *optimizer.TypedStringLit // the last one read
 	read := func(v string, ctx *Context) (Datum, bool) {
-		d, err := evalTypedStringLit(&optimizer.TypedStringLit{Type: typ, Value: v}, ctx)
+		lit = &optimizer.TypedStringLit{Type: typ, Value: v}
+		d, err := evalTypedStringLit(lit, ctx)
 		return d, err == nil && d.Kind == KindTime
 	}
 	ctx := settings(s.DateStyle)
 	d, ok := read(value, ctx)
 	if !ok {
-		return "", false
+		return "", at, false, false
 	}
 	for _, style := range []string{s.DateStyle, "ISO, MDY"} {
 		c := settings(style)
 		out := dateTimeLiteralText(typ, d, c)
 		if back, ok := read(out, ctx); ok && back.Int == d.Int && back.Scale == d.Scale && back.TimeSub == d.TimeSub {
-			return out, true
+			return out, lit.CachedTime, lit.CacheValid, true
 		}
 	}
-	return "", false
+	return "", at, false, false
 }
 
 func dateTimeLiteralText(typ string, d Datum, ctx *Context) string {
