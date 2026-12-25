@@ -334,14 +334,10 @@ col_type_name:
 				   path. `bpchar` spelled directly stays unbounded. A following
 				   typmod alternative simply overwrites Args. */
 				ct := $1
-				if len(ct.ivCol) > 0 {
-					$$ = &typeWithArgs{ct: ct, args: ct.ivCol}
-				} else {
-					$$ = &typeWithArgs{ct: ct, args: implicitCharLen(yylex, $<p>1, ct), quoted: isQuotedIdentAt(yylex, $<p>1)}
-				}
+				$$ = &typeWithArgs{ct: ct, args: implicitCharLen(yylex, $<p>1, ct), quoted: isQuotedIdentAt(yylex, $<p>1)}
 			}
 	/* `interval(3)` is not a plain typmod: legacy packs the precision together
-	   with the full range mask (packIntervalColumnTypmod). */
+	   with the full range mask (packIntervalTypmod). */
 	| col_type_name '(' ICONST ')' opt_array_tail               { tw := $1.(*typeWithArgs); tw.args = colTypmodArgs(tw, int64($3)); tw.ct = tw.ct.withArrays($5); $$ = tw }
 	| col_type_name '(' ICONST ',' ICONST ')' opt_array_tail    { tw := $1.(*typeWithArgs); tw.args = []int64{int64($3), int64($5)}; tw.ct = tw.ct.withArrays($7); $$ = tw }
 	/* The array brackets come AFTER the typmod (`char(10)[]`), which

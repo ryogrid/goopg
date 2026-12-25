@@ -2661,9 +2661,31 @@ func buildUserPGTypeRowForDomain(d *catalog.Domain) Row {
 		NewIntDatum(0),                                 // typndims
 		NewIntDatum(int64(domainCollation(d, attrs))),  // typcollation (COLLATE clause, else the base's)
 		typdefaultbin,                                  // typdefaultbin (rendered DEFAULT expr, NULL if none)
-		NullDatum,                                      // typdefault (NULL; pg_dump prefers typdefaultbin)
+		NullDatum,                                      // typdefault: see domainTypeRow
 		NullDatum,                                      // typacl (NULL)
 	}
+}
+
+// domainTypeRow is the row with typdefault, the default as pg_get_expr shows it.
+func domainTypeRow(ctx *Context, d *catalog.Domain) Row {
+	row := buildUserPGTypeRowForDomain(d)
+	bin, text := &row[len(row)-3], &row[len(row)-2]
+	if bin.IsNull() {
+		return row
+	}
+	if _, null := d.Default.(*parser.NullConst); null { // is no default
+		*bin = NullDatum
+		return row
+	}
+	if d.Base.Name == "interval" {
+		*bin = NewStringDatum(catalog.FormatExprForAttrdef(labelledDefault(ctx, catalog.Column{Type: d.Base, DefaultExpr: d.Default})))
+	}
+	shown, ok := tableExprPrinter(ctx, nil, false).printList(bin.StringValue())
+	if !ok {
+		shown = bin.StringValue()
+	}
+	*text = NewStringDatum(displayOperators(ctx, shown))
+	return row
 }
 
 // buildUserPGTypeRowForDomainArray builds the pg_type row for a domain's

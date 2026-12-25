@@ -9579,15 +9579,12 @@ func evalIntervalLit(x *optimizer.IntervalLit) (Datum, error) {
 		// applied below exactly as for the bare-magnitude case.
 		// unimplemented_feat #5(d-iv) complex-body-under-range.
 		var st parser.IntervalStatus
-		months, days, micros, st = parser.ParseIntervalBodyStatus(x.Value, x.Unit)
-		if st == parser.IntervalFieldOverflow || st == parser.IntervalOutOfRange {
+		months, days, micros, st = parser.ParseIntervalBodyStatus(x.Value, parser.IntervalBodyUnit(x.Typmod, x.Unit))
+		if st != parser.IntervalOK {
 			return Datum{}, intervalInputExecError(x.Value, x.Unit, x.Pos())
 		}
-		if st != parser.IntervalOK {
-			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid interval count %q", x.Value)}
-		}
 	} else {
-		return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid interval count %q", x.Value)}
+		return Datum{}, intervalInputExecError(x.Value, x.Unit, x.Pos())
 	}
 	// Form 1 `interval 'N' <unit>`: the trailing unit is an SQL typmod
 	// field that truncates the value to that field's granularity. For a range
@@ -9595,10 +9592,11 @@ func evalIntervalLit(x *optimizer.IntervalLit) (Datum, error) {
 	// the range to it), and a SECOND(p) qualifier additionally rounds the
 	// fractional seconds — both mirror AdjustIntervalForTypmod.
 	if x.Qualified {
-		months, days, micros = truncIntervalToUnit(months, days, micros, x.Unit)
-		if x.HasPrec {
-			micros = roundIntervalMicrosToPrec(micros, x.Prec)
+		d, err := adjustedInterval(months, days, micros, x.Typmod, x.Pos())
+		if err != nil {
+			return Datum{}, err
 		}
+		months, days, micros = d.IntervalMonthsValue(), d.IntervalDaysValue(), d.IntervalMicrosValue()
 	}
 	x.CachedMonths, x.CachedDays, x.CachedMicros = months, days, micros
 	x.CacheValid = true
@@ -9621,18 +9619,15 @@ func applyIntervalCastTypmod(ctx *Context, v Datum, typmod int64, pos int) (Datu
 	if v.IsNull() {
 		return NullDatum, nil
 	}
-	lowField, hasPrec, prec := parser.DecodeIntervalCastTypmod(typmod)
 	// Precision-only typmod (`interval(2)`) has no low field, so a bare
 	// magnitude still defaults to seconds (the typmod-free interval default).
-	unit := lowField
-	if unit == "" {
-		unit = "second"
-	}
+	unit := cmp.Or(parser.IntervalTypmodUnit(typmod), "second")
 	var months, days int32
 	var micros int64
 	switch v.Kind {
 	case KindInterval:
 		months, days, micros = v.IntervalMonthsValue(), v.IntervalDaysValue(), v.IntervalMicrosValue()
+		pos = 0 // interval_scale has no position
 	case KindString:
 		s := intervalBody(ctx, v.StringValue())
 		// interval 'infinity' / '-infinity' carries through unchanged (the
@@ -9646,7 +9641,7 @@ func applyIntervalCastTypmod(ctx *Context, v Datum, typmod int64, pos int) (Datu
 			if !ok {
 				return Datum{}, intervalInputExecError(s, unit, pos)
 			}
-		} else if mo, d, mu, ok := parser.ParseIntervalBodyWithDefault(s, unit); ok {
+		} else if mo, d, mu, ok := parser.ParseIntervalBodyWithDefault(s, parser.IntervalBodyUnit(typmod, unit)); ok {
 			months, days, micros = mo, d, mu
 		} else {
 			return Datum{}, intervalInputExecError(s, unit, pos)
@@ -9654,65 +9649,7 @@ func applyIntervalCastTypmod(ctx *Context, v Datum, typmod int64, pos int) (Datu
 	default:
 		return Datum{}, &ExecError{Code: "22P02", Pos: pos, Message: "cannot cast to interval"}
 	}
-	if lowField != "" {
-		months, days, micros = truncIntervalToUnit(months, days, micros, lowField)
-	}
-	if hasPrec {
-		micros = roundIntervalMicrosToPrec(micros, prec)
-	}
-	return NewIntervalDatumFull(months, days, micros), nil
-}
-
-// truncIntervalToUnit applies SQL interval typmod truncation for the
-// trailing-qualifier form `interval 'N' <unit>`: the qualifier restricts
-// the interval to that field's granularity, discarding (toward zero) every
-// component below it — mirroring PostgreSQL's AdjustIntervalForTypmod
-// (postgres/src/backend/utils/adt/timestamp.c). e.g. `interval '1.5' hour`
-// = 01:00:00 (the 30 minutes below HOUR are dropped), whereas the
-// typmod-free `interval '1.5 hours'` keeps them (01:30:00). Integer-valued
-// literals are unaffected (nothing below the field to drop). Go's truncated
-// integer division gives the toward-zero behavior PG uses for negatives.
-func truncIntervalToUnit(months, days int32, micros int64, unit string) (int32, int32, int64) {
-	switch unit {
-	case "year":
-		return (months / 12) * 12, 0, 0
-	case "month":
-		return months, 0, 0
-	case "day":
-		return months, days, 0
-	case "hour":
-		return months, days, (micros / usecsPerHour) * usecsPerHour
-	case "minute":
-		return months, days, (micros / usecsPerMinute) * usecsPerMinute
-	default:
-		// "second" (and any non-standard unit): no sub-field to drop.
-		return months, days, micros
-	}
-}
-
-// intervalPrecScales[p] = 10^(6-p) microseconds: the quantum a SECOND(p) typmod
-// rounds the interval time field to. Mirrors IntervalScales in PostgreSQL's
-// AdjustIntervalForTypmod (postgres/src/backend/utils/adt/timestamp.c).
-var intervalPrecScales = [7]int64{1000000, 100000, 10000, 1000, 100, 10, 1}
-
-// roundIntervalMicrosToPrec rounds the time (micros) field of an interval to a
-// fractional-seconds precision p (0..6 digits), mirroring the precision arm of
-// PostgreSQL's AdjustIntervalForTypmod: round-half-away-from-zero to 10^(6-p)
-// microseconds (`interval '1.23456789' second(2)` → 00:00:01.23,
-// `interval '1.999999' second(2)` → 00:00:02). p==6 (full precision) is a
-// no-op. Go's truncated `%` matches C for the negative-time branch.
-func roundIntervalMicrosToPrec(micros int64, p int) int64 {
-	if p < 0 || p >= 6 {
-		return micros
-	}
-	scale := intervalPrecScales[p]
-	offset := scale / 2 // == IntervalOffsets[p]
-	if micros >= 0 {
-		micros += offset
-	} else {
-		micros -= offset
-	}
-	return micros - micros%scale
+	return adjustedInterval(months, days, micros, typmod, pos)
 }
 
 // evalInExpr evaluates `expr [NOT] IN (subquery | val_list)`.
@@ -12027,7 +11964,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, err
 			}
 			if v.Kind == KindString {
-				return NewStringDatum("default"), nil
+				return NewStringDatum(`"default"`), nil
 			}
 		}
 		return NullDatum, nil
@@ -12319,9 +12256,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if err != nil {
 				return NullDatum, err
 			}
-			if !v.IsNull() {
-				includeImplicit = v.BoolValue()
+			if v.IsNull() {
+				return NullDatum, nil
 			}
+			includeImplicit = v.BoolValue()
 		}
 		return currentSchemasArray(ctx, includeImplicit)
 
@@ -20137,6 +20075,13 @@ func charTypeDisplayForm(b byte) string {
 // user; built-in schemas (pg_catalog/information_schema/public) always exist,
 // user schemas are confirmed via the schema registry (empty schemas included).
 func searchPathSchemas(ctx *Context) []string {
+	out, _ := searchPathWithTemp(ctx, "")
+	return out
+}
+
+// searchPathWithTemp is preprocessNamespacePath: temp stands for pg_temp in the
+// path; tempMissing reports pg_temp as the first schema when temp is "".
+func searchPathWithTemp(ctx *Context, temp string) (out []string, tempMissing bool) {
 	searchPath := `"$user", public` // default
 	if ctx != nil && ctx.GetSetting != nil {
 		if v, ok := ctx.GetSetting("search_path"); ok {
@@ -20144,8 +20089,14 @@ func searchPathSchemas(ctx *Context) []string {
 		}
 	}
 	user := "postgres"
-	var out []string
 	for _, s := range misc.SearchPath(searchPath) {
+		if s == "pg_temp" {
+			if temp == "" {
+				tempMissing = tempMissing || len(out) == 0
+				continue
+			}
+			s = temp
+		}
 		if s == "$user" {
 			s = user
 		}
@@ -20156,7 +20107,7 @@ func searchPathSchemas(ctx *Context) []string {
 			continue
 		}
 		switch s {
-		case "pg_catalog", "information_schema", "public":
+		case "pg_catalog", "information_schema", "public", temp:
 			out = append(out, s)
 			continue
 		}
@@ -20167,7 +20118,31 @@ func searchPathSchemas(ctx *Context) []string {
 			}
 		}
 	}
-	return out
+	return out, tempMissing
+}
+
+// fetchSearchPath is fetch_search_path. It makes the temporary schema of the
+// session when new objects would go there, which PREPARE TRANSACTION refuses.
+func fetchSearchPath(ctx *Context, includeImplicit bool) []string {
+	temp := ownTempSchema(ctx)
+	path, missing := searchPathWithTemp(ctx, temp)
+	if missing {
+		if im, ok := underlyingInMemory(ctx.Catalog); ok && im.EnsureTempNamespace(sessionTempOwner(ctx)) != 0 {
+			MarkSessionAccessedTempNamespace(ctx)
+			temp = ownTempSchema(ctx)
+			path, _ = searchPathWithTemp(ctx, temp)
+		}
+	}
+	if !includeImplicit {
+		return path
+	}
+	if !slices.Contains(path, "pg_catalog") {
+		path = append([]string{"pg_catalog"}, path...)
+	}
+	if temp != "" && !slices.Contains(path, temp) {
+		path = append([]string{temp}, path...)
+	}
+	return path
 }
 
 // RegObjectSchemaVisible reports whether schema is visible for reg*-cast
@@ -20226,7 +20201,7 @@ func currentDatabaseName(ctx *Context) string {
 }
 
 func currentSchemaFromSearchPath(ctx *Context) (Datum, error) {
-	schemas := searchPathSchemas(ctx)
+	schemas := fetchSearchPath(ctx, false)
 	if len(schemas) == 0 {
 		return NullDatum, nil
 	}
@@ -20237,19 +20212,7 @@ func currentSchemaFromSearchPath(ctx *Context) (Datum, error) {
 // text array literal (name[]). When includeImplicit is true, the implicitly
 // searched pg_catalog is prepended unless already explicitly present.
 func currentSchemasArray(ctx *Context, includeImplicit bool) (Datum, error) {
-	schemas := searchPathSchemas(ctx)
-	if includeImplicit {
-		hasPgCatalog := false
-		for _, s := range schemas {
-			if s == "pg_catalog" {
-				hasPgCatalog = true
-				break
-			}
-		}
-		if !hasPgCatalog {
-			schemas = append([]string{"pg_catalog"}, schemas...)
-		}
-	}
+	schemas := fetchSearchPath(ctx, includeImplicit)
 	if len(schemas) == 0 {
 		return NewStringDatum("{}"), nil
 	}
@@ -20417,7 +20380,11 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	// cannot be applied as a post-hoc truncation of an already-parsed value.
 	// unimplemented_feat #5(d-iv).
 	if x.Typmod != 0 && x.TargetType == "interval" {
-		return applyIntervalCastTypmod(ctx, v, x.Typmod, x.Pos())
+		pos := x.Pos()
+		if lit, ok := x.Operand.(*optimizer.StringConst); ok {
+			pos = lit.Pos() // interval_in reports the literal
+		}
+		return applyIntervalCastTypmod(ctx, v, x.Typmod, pos)
 	}
 	if strings.HasSuffix(x.TargetType, "[]") && v.Kind == KindString {
 		if from := strings.ToLower(castSourceVector(x, v)); from != "" {
@@ -20894,56 +20861,6 @@ func RegtypeName(cat catalog.Catalog, oid uint32, qualify func(schema string) bo
 	return strconv.FormatUint(uint64(oid), 10)
 }
 
-// formatIntervalTypmod renders the suffix intervaltypmodout produces for a
-// packed INTERVAL_TYPMOD (timestamp.c:1065): the range spelling with a leading
-// space (" year to month", " second") plus the precision "(p)" when a SECOND(p)
-// precision is declared, or "" for a bare/full-range interval. The field bit
-// positions are datetime.h's MONTH=1, YEAR=2, DAY=3, HOUR=10, MINUTE=11,
-// SECOND=12 — the same values pgdatetime.AdjustIntervalForTypmod and the
-// parser's intervalFieldTypmodBit use. M0119-0006 (63rd slice).
-func formatIntervalTypmod(typmod int64) string {
-	if typmod < 0 {
-		return ""
-	}
-	fields := int((typmod >> 16) & 0x7FFF)
-	precision := int(typmod & 0xFFFF)
-	fieldstr := ""
-	switch fields {
-	case 1 << 2:
-		fieldstr = " year"
-	case 1 << 1:
-		fieldstr = " month"
-	case 1 << 3:
-		fieldstr = " day"
-	case 1 << 10:
-		fieldstr = " hour"
-	case 1 << 11:
-		fieldstr = " minute"
-	case 1 << 12:
-		fieldstr = " second"
-	case (1 << 2) | (1 << 1):
-		fieldstr = " year to month"
-	case (1 << 3) | (1 << 10):
-		fieldstr = " day to hour"
-	case (1 << 3) | (1 << 10) | (1 << 11):
-		fieldstr = " day to minute"
-	case (1 << 3) | (1 << 10) | (1 << 11) | (1 << 12):
-		fieldstr = " day to second"
-	case (1 << 10) | (1 << 11):
-		fieldstr = " hour to minute"
-	case (1 << 10) | (1 << 11) | (1 << 12):
-		fieldstr = " hour to second"
-	case (1 << 11) | (1 << 12):
-		fieldstr = " minute to second"
-	case 0x7FFF:
-		fieldstr = ""
-	}
-	if precision != 0xFFFF {
-		return fmt.Sprintf("%s(%d)", fieldstr, precision)
-	}
-	return fieldstr
-}
-
 // typeNamesWithTypmodMinusOne are the types that format_type(oid, -1) names
 // otherwise than format_type(oid, NULL), as "character" means character(1).
 var typeNamesWithTypmodMinusOne = map[int64]string{
@@ -21237,7 +21154,7 @@ func formatTypeOID(typeOID, typmod int64) string {
 		// interval: atttypmod is the packed INTERVAL_TYPMOD. A bare interval
 		// (typmod -1) is just "interval"; otherwise append the range/precision
 		// qualifier intervaltypmodout renders. M0119-0006 (63rd slice).
-		return "interval" + formatIntervalTypmod(typmod)
+		return "interval" + datetime.IntervalTypmodSQL(typmod)
 	case 1187:
 		// _interval: a bare interval[] column has typmod -1, so this is the
 		// bare element name with the [] suffix. DU-002 slice 70.
@@ -21857,7 +21774,7 @@ func buildFunctionArguments(ctx *Context, r *catalog.Routine, printDefaults bool
 		// deparse-canonical default expression positionally in ArgDefaults.
 		if printDefaults && i < len(r.ArgDefaults) && r.ArgDefaults[i] != "" && argIsInput(r.ArgModes, i) {
 			part.WriteString(" DEFAULT ")
-			part.WriteString(displayOperators(ctx, r.ArgDefaults[i]))
+			part.WriteString(argDefaultText(ctx, r, i))
 		}
 		parts = append(parts, part.String())
 	}
@@ -21978,7 +21895,7 @@ func buildFunctionDef(ctx *Context, r *catalog.Routine) string {
 		// of buildFunctionArguments; output args never have a default).
 		if i < len(r.ArgDefaults) && r.ArgDefaults[i] != "" && argIsInput(r.ArgModes, i) {
 			sb.WriteString(" DEFAULT ")
-			sb.WriteString(displayOperators(ctx, r.ArgDefaults[i]))
+			sb.WriteString(argDefaultText(ctx, r, i))
 		}
 	}
 	sb.WriteString(")\n")

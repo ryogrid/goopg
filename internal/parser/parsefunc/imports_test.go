@@ -24,7 +24,7 @@ func TestImports(t *testing.T) {
 		for _, imp := range f.Imports {
 			name, _ := strconv.Unquote(imp.Path.Value)
 			switch pkg, own := strings.CutPrefix(name, "github.com/goopg/goopg/internal/"); {
-			case !own, pkg == "catalog", pkg == "parser", pkg == "parser/sqlkeywords":
+			case !own, pkg == "catalog", pkg == "parser", pkg == "parser/sqlkeywords", pkg == "utils/adt/datetime":
 			default:
 				t.Errorf("%s imports %s", file, name)
 			}

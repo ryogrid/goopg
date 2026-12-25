@@ -281,6 +281,8 @@ type IntervalLit struct {
 	// unimplemented_feat #5(d-iv, interval typmod range/precision grammar).
 	HasPrec bool
 	Prec    int
+	// Typmod is that of the qualifier as in pg_attribute.atttypmod, 0 without one.
+	Typmod int64 `dump:"omitempty"`
 
 	// PreComputed marks a multi-field / HH:MM:SS embedded body
 	// (`interval '1 day 05:00:00'`, `interval '1 year 2 mons 3 days'`) that
@@ -717,6 +719,9 @@ type FuncCall struct {
 	// ArgNames is parallel to Args if an argument was written `name => value`,
 	// with "" for the positional ones before it; else nil.
 	ArgNames []string `dump:"omitempty"`
+	// SQLSyntax is COERCE_SQL_SYNTAX: the call was written with keywords, as
+	// x AT TIME ZONE z.
+	SQLSyntax bool `dump:"omitempty"`
 }
 
 // ExplicitArray reports whether the last argument was marked VARIADIC and is

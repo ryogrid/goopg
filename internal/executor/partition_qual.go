@@ -79,6 +79,8 @@ func newPartitionQual(ctx *Context, im *catalog.InMemory, d *partition.Desc) (*p
 		c := partitionQualCol{key: d.Key.Cols[i].Name, isNull: " IS NULL", notNull: " IS NOT NULL"}
 		if d.Key.Cols[i].Expr == nil {
 			c.key = pgQuoteIdent(c.key)
+		} else if text, _, ok := tableExprPrinter(ctx, d.Parent, false).print(d.Key.Cols[i].Expr); ok {
+			c.key = displayOperators(ctx, text)
 		}
 		c.operand = c.key
 		c.label = "::" + formatTypeWithTypmod(ctx, t.oid, t.typmod)

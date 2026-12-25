@@ -93,7 +93,7 @@ func syncTypeACL(ctx *Context, im *catalog.InMemory, oid uint32) error {
 		}
 		row = buildUserPGTypeRowForEnum(t)
 	} else if t, ok := im.LookupDomainByOID(oid); ok {
-		row = buildUserPGTypeRowForDomain(t)
+		row = domainTypeRow(ctx, t)
 	} else if t, ok := im.LookupCompositeTypeByOID(oid); ok {
 		row = buildUserPGTypeRowForComposite(t)
 	} else if t, ok := im.LookupRangeTypeByOID(oid); ok {
