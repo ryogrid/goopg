@@ -1,6 +1,8 @@
 package optimizer
 
 import (
+	"slices"
+
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -755,18 +757,35 @@ func nliNestLoopCost(cp costParams, o, in *Path, residual []*restrictInfo, semi 
 	// arm). No materialisation build is added on top: a PathMaterial path
 	// already carries cost_material inside its own Cost.
 	rsStart, rsTot := pathRescanCost(in, cp)
+	joinQuals := withoutScanQuals(residual, in)
 	var cost Cost
 	if semi.apply {
 		// M0145-0008l: final_cost_nestloop's SEMI/ANTI branch. A
 		// parameterised index probe that enforces every join clause makes an
 		// unmatched outer row an empty probe (has_indexed_join_quals).
 		cost = nestloopCostSemiAntiQual(cp, o.Cost, in.Cost, o.Rows, in.Rows, rsStart, rsTot,
-			semi, hasIndexedJoinQuals(in, residual), joinQualPerTuple(cp, residual))
+			semi, hasIndexedJoinQuals(in, residual), joinQualPerTuple(cp, joinQuals))
 	} else {
 		cost = nestloopCost(cp, o.Cost, in.Cost, o.Rows, in.Rows, rsStart, rsTot)
-		cost.Total += joinQualEvalCost(cp, residual, o.Rows*in.Rows)
+		cost.Total += joinQualEvalCost(cp, joinQuals, o.Rows*in.Rows)
 	}
 	return cost
+}
+
+// withoutScanQuals is residual without the clauses that the parameterised scan in has
+// in its own cost (paramQualOps): the plan has them as its filter (moveBelowParamLoop).
+func withoutScanQuals(residual []*restrictInfo, in *Path) []*restrictInfo {
+	scan := in
+	if scan.Kind == PathMemoize && len(scan.Children) == 1 {
+		scan = scan.Children[0]
+	}
+	if len(residual) == 0 || scan.RequiredOuter == 0 || scan.Rel == nil || scan.Kind != PathIndexScan && scan.Kind != PathBitmapHeapScan {
+		return residual
+	}
+	relids := scan.Rel.Relids
+	return slices.DeleteFunc(slices.Clone(residual), func(ri *restrictInfo) bool {
+		return ri != nil && joinClauseIsMovableInto(ri, relids, relids|scan.RequiredOuter)
+	})
 }
 
 // nliNestLoopInitialCost is initial_cost_nestloop (costsize.c) for the
