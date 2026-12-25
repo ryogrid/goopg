@@ -1,0 +1,144 @@
+-- An aggregate that a user created can be used as a window function.
+create aggregate mysum(int4) (sfunc = int4pl, stype = int4);
+CREATE AGGREGATE
+create aggregate mycount(*) (sfunc = int8inc, stype = int8, initcond = '0');
+CREATE AGGREGATE
+create aggregate sum2(int8, int8) (sfunc = int8_sum2, stype = int8);
+ERROR:  function int8_sum2(bigint, bigint, bigint) does not exist
+create function int8_sum2(int8, int8, int8) returns int8 language sql as 'select coalesce($1, 0) + $2 * $3';
+CREATE FUNCTION
+create aggregate sum2(int8, int8) (sfunc = int8_sum2, stype = int8);
+CREATE AGGREGATE
+create aggregate last_of(anyelement) (sfunc = keep_last, stype = anyelement);
+ERROR:  function keep_last(anyelement, anyelement) does not exist
+create function keep_last(anyelement, anyelement) returns anyelement language sql as 'select $2';
+CREATE FUNCTION
+create aggregate last_of(anyelement) (sfunc = keep_last, stype = anyelement);
+CREATE AGGREGATE
+create function join_all(text, variadic text[]) returns text language sql as $$select coalesce($1, '') || array_to_string($2, '+') || ';'$$;
+CREATE FUNCTION
+create aggregate joined(variadic text[]) (sfunc = join_all, stype = text);
+CREATE AGGREGATE
+create table w (g int, x int);
+CREATE TABLE
+insert into w select i % 3, nullif(i, 5) from generate_series(1, 9) i;
+INSERT 0 9
+select g, x, mysum(x) over (partition by g order by x), mycount(*) over (order by g, x rows 2 preceding),
+  sum2(x, g) over (order by g, x), last_of(x) over (order by g, x rows between current row and 1 following),
+  joined(x::text, g::text) over (order by g, x rows 1 preceding) from w order by g, x;
+ g | x | mysum | mycount | sum2 | last_of |  joined  
+---+---+-------+---------+------+---------+----------
+ 0 | 3 |     3 |       1 |    0 |       6 | 3+0;
+ 0 | 6 |     9 |       2 |    0 |       9 | 3+0;6+0;
+ 0 | 9 |    18 |       3 |    0 |       1 | 6+0;9+0;
+ 1 | 1 |     1 |       3 |    1 |       4 | 9+0;1+1;
+ 1 | 4 |     5 |       3 |    5 |       7 | 1+1;4+1;
+ 1 | 7 |    12 |       3 |   12 |       2 | 4+1;7+1;
+ 2 | 2 |     2 |       3 |   16 |       8 | 7+1;2+2;
+ 2 | 8 |    10 |       3 |   32 |         | 2+2;8+2;
+ 2 |   |    10 |       3 |      |         | 8+2;2;
+(9 rows)
+
+select x, mysum(x) filter (where x > 2) over (order by x) + 1 as s from w order by x desc limit 3;
+ x | s  
+---+----
+   | 38
+ 9 | 38
+ 8 | 29
+(3 rows)
+
+select last_of('a'::text) over () from w limit 1;
+ last_of 
+---------
+ a
+(1 row)
+
+select g, mysum(sum(x)::int) over (order by g) from w group by g order by g;
+ g | mysum 
+---+-------
+ 0 |    18
+ 1 |    30
+ 2 |    40
+(3 rows)
+
+create view wv as select g, mysum(x) over (partition by g) from w;
+CREATE VIEW
+select * from wv order by 1, 2 limit 2;
+ g | mysum 
+---+-------
+ 0 |    18
+ 0 |    18
+(2 rows)
+
+drop aggregate mysum(int4);
+ERROR:  cannot drop function mysum(integer) because other objects depend on it
+DETAIL:  view wv depends on function mysum(integer)
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+explain (verbose, costs off) select mysum(x) over (order by x) from w;
+            QUERY PLAN            
+----------------------------------
+ WindowAgg
+   Output: mysum(x) OVER w1, x
+   Window: w1 AS (ORDER BY w.x)
+   ->  Sort
+         Output: x
+         Sort Key: w.x
+         ->  Seq Scan on public.w
+               Output: x
+(8 rows)
+
+-- One with the name of a built-in function.
+create schema s;
+ERROR:  schema "s" already exists
+create aggregate s.count(int4) (sfunc = int4pl, stype = int4);
+ERROR:  function "count" already exists with same argument types
+select x, s.count(x) over (order by x), count(x) over (order by x) from w order by x;
+ x | count | count 
+---+-------+-------
+ 1 |     1 |     1
+ 2 |     3 |     2
+ 3 |     6 |     3
+ 4 |    10 |     4
+ 6 |    16 |     5
+ 7 |    23 |     6
+ 8 |    31 |     7
+ 9 |    40 |     8
+   |    40 |     8
+(9 rows)
+
+select mysum(distinct x) over () from w;
+ERROR:  DISTINCT is not implemented for window functions
+LINE 1: select mysum(distinct x) over () from w;
+               ^
+select mysum(x order by x) over () from w;
+ERROR:  aggregate ORDER BY is not implemented for window functions
+LINE 1: select mysum(x order by x) over () from w;
+               ^
+select mycount() over () from w;
+ERROR:  mycount(*) must be used to call a parameterless aggregate function
+LINE 1: select mycount() over () from w;
+               ^
+select mysum(*) over () from w;
+ERROR:  function mysum() does not exist
+LINE 1: select mysum(*) over () from w;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select mysum('a'::text) over () from w;
+ERROR:  function mysum(text) does not exist
+LINE 1: select mysum('a'::text) over () from w;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select mysum(mysum(x) over ()) over () from w;
+ERROR:  window function calls cannot be nested
+LINE 1: select mysum(mysum(x) over ()) over () from w;
+                     ^
+create aggregate my_rank(variadic "any" order by variadic "any") (stype = internal, sfunc = ordered_set_transition_multi, finalfunc = rank_final, finalfunc_extra, hypothetical);
+CREATE AGGREGATE
+select my_rank(3) within group (order by x) over () from w;
+ERROR:  OVER is not supported for ordered-set aggregate my_rank
+LINE 1: select my_rank(3) within group (order by x) over () from w;
+               ^
+select my_rank(3) over () from w;
+ERROR:  WITHIN GROUP is required for ordered-set aggregate my_rank
+LINE 1: select my_rank(3) over () from w;
+               ^

@@ -3679,6 +3679,41 @@ name_or_call:
 				fc.Filter = $6.(Expr)
 				$$ = fc
 			}
+	/* The analysis refuses OVER with WITHIN GROUP. */
+	| qualified_name '(' opt_call_args ')' within_group_clause OVER ColId
+			{
+				ft := splitFuncName($1)
+				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
+				fc.WithinGroup = $5.([]SortBy)
+				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $7)
+				$$ = fc
+			}
+	| qualified_name '(' opt_call_args ')' within_group_clause OVER '(' opt_window_spec ')'
+			{
+				ft := splitFuncName($1)
+				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
+				fc.WithinGroup = $5.([]SortBy)
+				fc.Over = windowAt($8, $<p>6)
+				$$ = fc
+			}
+	| qualified_name '(' opt_call_args ')' within_group_clause filter_clause OVER ColId
+			{
+				ft := splitFuncName($1)
+				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
+				fc.WithinGroup = $5.([]SortBy)
+				fc.Filter = $6.(Expr)
+				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $8)
+				$$ = fc
+			}
+	| qualified_name '(' opt_call_args ')' within_group_clause filter_clause OVER '(' opt_window_spec ')'
+			{
+				ft := splitFuncName($1)
+				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
+				fc.WithinGroup = $5.([]SortBy)
+				fc.Filter = $6.(Expr)
+				fc.Over = windowAt($9, $<p>7)
+				$$ = fc
+			}
 	/* args-ORDER-BY × within_group_clause: gram.y's func_expr action raises
 	   "cannot use multiple ORDER BY clauses with WITHIN GROUP" (42601, at
 	   parser_errposition(@2) = the WITHIN token) when agg_order was already

@@ -10396,6 +10396,11 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 	if len(calls) == 0 {
 		return child, inputCtx, nil, nil
 	}
+	if inputCtx.cat == nil { // the one above an Aggregate
+		c := *inputCtx
+		c.cat = cat
+		inputCtx = &c
+	}
 
 	// Group calls by distinct window specification (PartitionBy + OrderBy + Frame).
 	// Each group becomes its own WindowAgg node, chained so the output of one
@@ -10727,6 +10732,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 		fc = &cp
 	}
 	name := strings.ToLower(fc.Name.Name)
+	if w, err := userWindowFunc(fc, inputCtx, agg); w.UserAgg != nil || err != nil {
+		return w, err
+	}
 	switch name {
 	case "row_number", "rank", "dense_rank":
 		if fc.Star || fc.Distinct || len(fc.Args) != 0 {

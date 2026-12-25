@@ -182,8 +182,8 @@ func (o *windowOp) setFuncs() error {
 		fn := &o.plan.Funcs[i]
 		name := strings.ToLower(fn.Name)
 		kind, ok := windowFuncKinds[name]
-		if !ok {
-			if !isFrameAggWindowFunc(name) {
+		if !ok || fn.UserAgg != nil {
+			if fn.UserAgg == nil && !isFrameAggWindowFunc(name) {
 				return &ExecError{Code: "0A000", Pos: fn.Pos(), Message: "window function is not supported in v0 executor"}
 			}
 			o.aggs = append(o.aggs, windowAggregate{call: windowFuncToAggregateCall(*fn), cell: i})
@@ -1098,12 +1098,17 @@ func windowFuncToAggregateCall(fn optimizer.WindowFunc) optimizer.AggregateCall 
 		InputType:       fn.InputType,
 		Filter:          fn.Filter,
 		SharedStateSlot: -1,
+		UserAgg:         fn.UserAgg,
+		ExplicitArray:   fn.ExplicitArray,
 	}
 	if !fn.Star && len(fn.Args) > 0 {
 		call.Arg = fn.Args[0]
 	}
 	if !fn.Star && len(fn.Args) > 1 {
 		call.Arg2 = fn.Args[1]
+	}
+	if len(fn.Args) > 2 {
+		call.ExtraArgs = fn.Args[2:]
 	}
 	return call
 }

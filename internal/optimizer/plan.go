@@ -2336,6 +2336,10 @@ type WindowFunc struct {
 	// the ordinary-aggregate accumulator (precision-sensitive sum/avg
 	// formatting for float4/float8 inputs).
 	InputType catalog.Type
+	// UserAgg is the aggregate that a user created, or nil; ExplicitArray as in
+	// AggregateCall.
+	UserAgg       *catalog.UserAggregate
+	ExplicitArray bool
 }
 
 func (w WindowFunc) Pos() int { return w.pos }
