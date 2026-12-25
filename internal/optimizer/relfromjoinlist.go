@@ -723,6 +723,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// clauses stay out of the equivalence classes.
 	s.clauses = buildRestrictInfosExcluding(prob.conjuncts, 0, itemSpans, antiRighthands(sjis), nullableSides(sjis)...)
 	s.clauses.dropVolatileKeys(prob.cat)
+	s.outsideKeys = outsideKeysOf(prob.conjuncts, itemSpans, prob.leafSpans)
 	s.clauses.appendOJHeld(prob.ojHeldQuals, itemSpans)
 	s.clauses.placeHeldClauses(sjis, itemSpans)
 	s.clauses.appendDelayed(prob.delayedQuals, items, itemSpans)

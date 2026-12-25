@@ -464,7 +464,7 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		// set-returning LIMIT expression gets the SRF-placement error even
 		// when its result type would otherwise be a valid integer (e.g.
 		// generate_series(1,3), which is int8-typed). M0134-0180.
-		if exprHasSRF(s.Limit, ctx.cat) {
+		if alwaysHasSRF(s.Limit, ctx.cat) {
 			return analyzeError(s.Limit.Pos(), "0A000", "set-returning functions are not allowed in LIMIT")
 		}
 		typ, err := analyzeExpr(s.Limit, ctx)
@@ -476,7 +476,7 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		}
 	}
 	if s.Offset != nil {
-		if exprHasSRF(s.Offset, ctx.cat) {
+		if alwaysHasSRF(s.Offset, ctx.cat) {
 			return analyzeError(s.Offset.Pos(), "0A000", "set-returning functions are not allowed in OFFSET")
 		}
 		typ, err := analyzeExpr(s.Offset, ctx)
@@ -587,7 +587,7 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 				return analyzeError(row[0].Pos(), "42601", "VALUES lists must all be the same length")
 			}
 			for _, e := range row {
-				if exprHasSRF(e, cat) {
+				if alwaysHasSRF(e, cat) {
 					return analyzeError(e.Pos(), "0A000", "set-returning functions are not allowed in VALUES")
 				}
 			}
@@ -1177,6 +1177,18 @@ func isSRFCall(fc *parser.FuncCall, cat catalog.Catalog) bool {
 		return false
 	}
 	return slices.ContainsFunc(cat.Routines().LookupByName(fc.Name), func(r *catalog.Routine) bool { return r.ReturnsSet })
+}
+
+// alwaysHasSRF is exprHasSRF for calls that return a set whichever function of the
+// name they mean. The planner, which knows the types of the arguments, refuses the
+// others (checkAggLevels).
+func alwaysHasSRF(e parser.Expr, cat catalog.Catalog) bool {
+	return exprHasCall(e, func(fc *parser.FuncCall) bool { return alwaysSRFCall(fc, cat) })
+}
+
+func alwaysSRFCall(fc *parser.FuncCall, cat catalog.Catalog) bool {
+	return isSRFCall(fc, cat) && (cat == nil || cat.Routines() == nil ||
+		!slices.ContainsFunc(cat.Routines().LookupByName(fc.Name), func(r *catalog.Routine) bool { return !r.ReturnsSet }))
 }
 
 // exprHasCall reports a function call in e, outside its subqueries, for which
@@ -4419,7 +4431,7 @@ func srfNotAllowed(pos int, construct string) error {
 func caseSRFPlacement(x *parser.CaseExpr, ctx *scope) error {
 	cat := scopeCatalog(ctx)
 	for _, w := range x.Whens {
-		if exprHasSRF(w.When, cat) {
+		if alwaysHasSRF(w.When, cat) {
 			return analyzeError(leftmostPos(w.When), "42804", "argument of CASE/WHEN must not return a set")
 		}
 	}
@@ -4457,7 +4469,7 @@ func lastSRFPos(exprs []parser.Expr, cat catalog.Catalog) (int, bool) {
 	pos, found := 0, false
 	var walk func(e parser.Expr)
 	walk = func(e parser.Expr) {
-		if e == nil || !exprHasSRF(e, cat) {
+		if e == nil || !alwaysHasSRF(e, cat) {
 			return
 		}
 		switch x := e.(type) {
@@ -4481,9 +4493,9 @@ func lastSRFPos(exprs []parser.Expr, cat catalog.Catalog) (int, bool) {
 			}
 			nested := false
 			for _, a := range x.Args {
-				nested = nested || exprHasSRF(a, cat)
+				nested = nested || alwaysHasSRF(a, cat)
 			}
-			if !nested || isSRFCallName(x, cat) {
+			if !nested || alwaysSRFCall(x, cat) {
 				pos, found = x.Pos(), true
 			}
 		default:
@@ -4495,23 +4507,6 @@ func lastSRFPos(exprs []parser.Expr, cat catalog.Catalog) (int, bool) {
 	}
 	return pos, found
 }
-
-func isSRFCallName(x *parser.FuncCall, cat catalog.Catalog) bool {
-	if builtinSRFNames[x.Name.Name] {
-		return true
-	}
-	if cat != nil {
-		if rs := cat.Routines(); rs != nil {
-			for _, r := range rs.LookupByName(x.Name) {
-				if r.ReturnsSet {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
 
 // arrayConstructorType is the type transformArrayExpr (parse_expr.c) gives
 // ARRAY[e1, e2, ...]: the array of the elements' common type

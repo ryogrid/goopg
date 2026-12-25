@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -31,6 +32,11 @@ type aggScope struct {
 	// having: the walk is in HAVING, where only set-returning functions are not
 	// allowed.
 	having bool
+
+	// oneRow: the VALUES of INSERT or MERGE are one row, processed like a select list
+	// (EXPR_KIND_VALUES_SINGLE).
+	oneRow bool
+	merge  bool
 
 	entered bool
 	names   *analyzer.OuterScope
@@ -131,6 +137,12 @@ func (w *aggWalker) walk(v reflect.Value) error {
 			if w.placeSets {
 				return w.function(x)
 			}
+		default:
+			if e, ok := x.(parser.Expr); ok && w.placeSets {
+				if done, err := w.condition(e); done || err != nil {
+					return err
+				}
+			}
 		}
 		return w.walk(v.Elem())
 	case reflect.Struct:
@@ -180,7 +192,10 @@ func (w *aggWalker) function(x *parser.FuncCall) error {
 	if err := w.walk(reflect.ValueOf(x).Elem()); err != nil {
 		return err
 	}
-	if x.Over != nil || x.Operator != nil || !alwaysReturnsSet(x, w.cat) {
+	if strings.EqualFold(x.Name.Name, "coalesce") && x.Name.Schema == "" && w.lastSet != last {
+		return w.setMisplaced("COALESCE")
+	}
+	if x.Over != nil || x.Operator != nil || !w.returnsSet(x) {
 		return nil
 	}
 	w.lastSet = x
@@ -192,8 +207,14 @@ func (w *aggWalker) function(x *parser.FuncCall) error {
 	if sc.having {
 		clause = "HAVING"
 	}
+	if clause == "VALUES" && sc.oneRow {
+		if sc.merge { // that the executor says
+			return &PlanError{Pos: x.Pos(), Code: "0A000", Message: "set-valued function called in context that cannot accept a set"}
+		}
+		return nil
+	}
 	switch clause {
-	case "WHERE", "HAVING", "FILTER", "JOIN conditions", "LIMIT", "OFFSET", "UPDATE", "RETURNING", "MERGE WHEN conditions":
+	case "WHERE", "HAVING", "FILTER", "JOIN conditions", "LIMIT", "OFFSET", "UPDATE", "RETURNING", "MERGE WHEN conditions", "VALUES":
 		return &PlanError{Pos: x.Pos(), Code: "0A000", Message: "set-returning functions are not allowed in " + clause}
 	}
 	return nil
@@ -244,6 +265,26 @@ func (w *aggWalker) in(clause string, f func() error) error {
 
 const aggInFrom = "FROM clause of their own query level"
 
+// with walks the queries of c, which do not see the level sc of c.
+func (w *aggWalker) with(sc *aggScope, c *parser.WithClause) error {
+	if c == nil {
+		return nil
+	}
+	sc.hidden = true
+	defer func() { sc.hidden = false }()
+	for _, cte := range c.CTEs {
+		if err := w.query(cte.Query); err != nil {
+			return err
+		}
+		if cte.DMLBody != nil && w.placeSets {
+			if err := w.statement(cte.DMLBody); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (w *aggWalker) query(s *parser.SelectStmt) error {
 	if s == nil {
 		return nil
@@ -254,21 +295,15 @@ func (w *aggWalker) query(s *parser.SelectStmt) error {
 	sc := &aggScope{stmt: s}
 	w.scopes = append(w.scopes, sc)
 	defer func(last *parser.FuncCall) { w.scopes, w.lastSet = w.scopes[:len(w.scopes)-1], last }(w.lastSet)
-	if s.With != nil {
-		sc.hidden = true
-		for _, cte := range s.With.CTEs {
-			if err := w.query(cte.Query); err != nil {
-				return err
-			}
-		}
-		sc.hidden = false
+	if err := w.with(sc, s.With); err != nil {
+		return err
 	}
 	item := func(rv parser.RangeVar) error {
 		if w.rel != nil && rv.Subquery == nil && rv.TableFunc == nil {
 			w.rel(rv)
 		}
 		if rv.TableFunc != nil {
-			return w.in("functions in FROM", func() error { return w.walk(reflect.ValueOf(rv.TableFunc)) })
+			return w.in("functions in FROM", func() error { return w.tableFunction(rv.TableFunc) })
 		}
 		if err := w.walk(reflect.ValueOf(rv.TableSample)); err != nil {
 			return err
@@ -310,10 +345,14 @@ func (w *aggWalker) query(s *parser.SelectStmt) error {
 			return err
 		}
 	}
+	last := w.lastSet
 	for _, t := range s.Targets {
 		if err := w.expr(t.Expr); err != nil {
 			return err
 		}
+	}
+	if len(s.Locking) > 0 && w.lastSet != last {
+		return &PlanError{Code: "0A000", Message: s.Locking[0].Strength.String() + " is not allowed with set-returning functions in the target list"}
 	}
 	if err := w.in("WHERE", func() error { return w.expr(s.Where) }); err != nil {
 		return err
@@ -622,12 +661,21 @@ func checkAggLevels(stmt parser.Stmt, cat catalog.Catalog) error {
 		}
 		return nil
 	}
+	return w.statement(stmt)
+}
+
+func (w *aggWalker) statement(stmt parser.Stmt) error {
 	switch s := stmt.(type) {
 	case *parser.SelectStmt:
 		return w.query(s)
 	case *parser.InsertStmt:
+		with := s.With
 		if s.Select != nil {
-			if err := w.query(s.Select); err != nil {
+			sel := *s.Select
+			if sel.With == nil {
+				sel.With, with = with, nil
+			}
+			if err := w.query(&sel); err != nil {
 				return err
 			}
 		}
@@ -635,24 +683,24 @@ func checkAggLevels(stmt parser.Stmt, cat catalog.Catalog) error {
 		if s.OnConflict != nil {
 			set, where = s.OnConflict.UpdateSet, s.OnConflict.UpdateWhere
 		}
-		return w.change([]parser.RangeVar{s.Target}, s.ReturningOptions, "VALUES", s.Rows, "UPDATE", set, "WHERE", where, "RETURNING", s.Returning)
+		return w.change(with, []parser.RangeVar{s.Target}, s.ReturningOptions, "VALUES", s.Rows, "UPDATE", set, "WHERE", where, "RETURNING", s.Returning)
 	case *parser.UpdateStmt:
-		return w.change(append([]parser.RangeVar{s.Target}, s.From...), s.ReturningOptions, "UPDATE", s.Set, "WHERE", s.Where, "RETURNING", s.Returning)
+		return w.change(s.With, append([]parser.RangeVar{s.Target}, s.From...), s.ReturningOptions, "UPDATE", s.Set, "WHERE", s.Where, "RETURNING", s.Returning)
 	case *parser.DeleteStmt:
-		return w.change(append([]parser.RangeVar{s.Target}, s.Using...), s.ReturningOptions, "WHERE", s.Where, "RETURNING", s.Returning)
+		return w.change(s.With, append([]parser.RangeVar{s.Target}, s.Using...), s.ReturningOptions, "WHERE", s.Where, "RETURNING", s.Returning)
 	case *parser.MergeStmt:
 		parts := []any{aggInFrom, s.Source.Subquery, "JOIN conditions", s.On}
 		for _, c := range s.Clauses {
 			parts = append(parts, "MERGE WHEN conditions", c.Condition, "UPDATE", c.UpdateAssigns, "VALUES", c.InsertValues)
 		}
-		return w.change([]parser.RangeVar{s.Target, s.Source}, s.ReturningOptions, append(parts, "RETURNING", s.Returning)...)
+		return w.change(s.With, []parser.RangeVar{s.Target, s.Source}, s.ReturningOptions, append(parts, "RETURNING", s.Returning)...)
 	}
 	return nil
 }
 
 // change walks the parts of a data-modifying statement, given as pairs of clause
 // and syntax tree, with its relations as one query level.
-func (w *aggWalker) change(rels []parser.RangeVar, returning []parser.ReturningOption, parts ...any) error {
+func (w *aggWalker) change(with *parser.WithClause, rels []parser.RangeVar, returning []parser.ReturningOption, parts ...any) error {
 	names := []string{"excluded", "old", "new"}
 	for _, o := range returning {
 		names = append(names, o.Name)
@@ -660,9 +708,15 @@ func (w *aggWalker) change(rels []parser.RangeVar, returning []parser.ReturningO
 	for _, name := range names {
 		rels = append(rels, parser.RangeVar{Schema: rels[0].Schema, Name: rels[0].Name, Alias: name})
 	}
-	w.scopes = append(w.scopes, &aggScope{stmt: &parser.SelectStmt{From: rels}})
+	sc := &aggScope{stmt: &parser.SelectStmt{With: with, From: rels}}
+	w.scopes = append(w.scopes, sc)
 	defer func() { w.scopes = w.scopes[:len(w.scopes)-1] }()
+	if err := w.with(sc, with); err != nil {
+		return err
+	}
 	for i := 0; i < len(parts); i += 2 {
+		rows, isRows := parts[i+1].([][]parser.Expr)
+		sc.oneRow, sc.merge = !isRows || len(rows) == 1, !isRows
 		if v := reflect.ValueOf(parts[i+1]); v.IsValid() {
 			if err := w.in(parts[i].(string), func() error { return w.walk(v) }); err != nil {
 				return err

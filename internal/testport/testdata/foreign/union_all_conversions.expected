@@ -1,0 +1,499 @@
+create schema uac; set search_path = uac;
+CREATE SCHEMA
+SET
+create extension if not exists postgres_fdw;
+CREATE EXTENSION
+do $$ begin
+  execute format('create server uacs foreign data wrapper postgres_fdw options (host ''127.0.0.1'', port %L, dbname %L)', current_setting('port'), current_database());
+  execute format('create user mapping for current_user server uacs options (user %L)', current_user);
+end $$;
+DO
+create table l (id int, k int, v numeric, t text, c varchar(5));
+CREATE TABLE
+insert into l values (1, 100, 1.5, 'one', 'o'), (2, 200, 2.25, 'two', 't'), (3, 300, 3.125, 'three', 'th'), (null, 400, null, null, null);
+INSERT 0 4
+create foreign table ft (id int, k int, v numeric, t text, c varchar(5)) server uacs options (schema_name 'uac', table_name 'l');
+CREATE FOREIGN TABLE
+create foreign table fb (id bigint, k smallint, v numeric(10,1), t varchar(3), c text) server uacs options (schema_name 'uac', table_name 'l2');
+CREATE FOREIGN TABLE
+create table l2 (id bigint, k smallint, v numeric(10,1), t varchar(3), c text);
+CREATE TABLE
+insert into l2 values (11, 7, 11.5, 'abc', 'cc'), (12, 8, 12.5, 'def', 'dd');
+INSERT 0 2
+create table p (id int, k int, v numeric) partition by range (id);
+CREATE TABLE
+create foreign table p1 partition of p for values from (minvalue) to (2) server uacs options (schema_name 'uac', table_name 'l3');
+CREATE FOREIGN TABLE
+create foreign table p2 partition of p for values from (2) to (maxvalue) server uacs options (schema_name 'uac', table_name 'l4');
+CREATE FOREIGN TABLE
+create table l3 (id int, k int, v numeric); insert into l3 values (0, 10, 0.5), (1, 20, 1.5);
+CREATE TABLE
+INSERT 0 2
+create table l4 (id int, k int, v numeric); insert into l4 values (2, 30, 2.5), (3, 40, 3.5);
+CREATE TABLE
+INSERT 0 2
+-- the name of another column, no name of a column, the same name, no conversion
+select t1.k from (select t2.id as k from ft t2 union all select 1::bigint) t1 order by 1;
+ k 
+---
+ 1
+ 1
+ 2
+ 3
+  
+(5 rows)
+
+select t1.z from (select t2.id as z from ft t2 union all select 1::bigint) t1 order by 1;
+ z 
+---
+ 1
+ 1
+ 2
+ 3
+  
+(5 rows)
+
+select t1.id from (select t2.id from ft t2 union all select 1::bigint) t1 order by 1;
+ id 
+----
+  1
+  1
+  2
+  3
+   
+(5 rows)
+
+select t1.k from (select t2.id as k from ft t2 union all select 1) t1 order by 1;
+ k 
+---
+ 1
+ 1
+ 2
+ 3
+  
+(5 rows)
+
+select t1.k from (select t2.id::bigint as k from ft t2 union all select 1::bigint) t1 order by 1;
+ k 
+---
+ 1
+ 1
+ 2
+ 3
+  
+(5 rows)
+
+select t2.id as k from ft t2 union all select 1::bigint order by 1;
+ k 
+---
+ 1
+ 1
+ 2
+ 3
+  
+(5 rows)
+
+select sum(k), count(*), count(k) from (select t2.id as k from ft t2 union all select 1::bigint) t1;
+ sum | count | count 
+-----+-------+-------
+   7 |     5 |     4
+(1 row)
+
+-- only one of several outputs is read
+select t1.b from (select id a, k b, v c, t d from ft union all select id, k, v, t from fb) t1 order by 1;
+  b  
+-----
+   7
+   8
+ 100
+ 200
+ 300
+ 400
+(6 rows)
+
+select t1.a from (select id a, k b, v c, t d from ft union all select id, k, v, t from fb) t1 order by 1;
+ a  
+----
+  1
+  2
+  3
+ 11
+ 12
+   
+(6 rows)
+
+select t1.d, t1.c from (select id a, k b, v c, t d from ft union all select id, k, v, t from fb) t1 order by 1, 2;
+   d   |   c   
+-------+-------
+ abc   |  11.5
+ def   |  12.5
+ one   |   1.5
+ three | 3.125
+ two   |  2.25
+       |      
+(6 rows)
+
+select t1.c from (select id a, k b, v c, t d from fb union all select id, k, v, t from ft) t1 order by 1;
+   c   
+-------
+   1.5
+  2.25
+ 3.125
+  11.5
+  12.5
+      
+(6 rows)
+
+select t1.t from (select c t, t c from fb union all select c, t from ft) t1 order by 1;
+ t  
+----
+ cc
+ dd
+ o
+ t
+ th
+ 
+(6 rows)
+
+select t1.x from (select k + id x, id k from ft union all select id, k from fb) t1 order by 1;
+  x  
+-----
+  11
+  12
+ 101
+ 202
+ 303
+    
+(6 rows)
+
+select t1.k from (select k + id x, id k from ft union all select id, k from fb) t1 order by 1;
+ k 
+---
+ 1
+ 2
+ 3
+ 7
+ 8
+  
+(6 rows)
+
+-- a condition, an order, a limit
+select t1.k from (select id k, k id from ft union all select id, k from fb) t1 where t1.k > 1 order by 1;
+ k  
+----
+  2
+  3
+ 11
+ 12
+(4 rows)
+
+select t1.k from (select id k, k id from ft union all select id, k from fb) t1 where t1.id > 7 order by t1.id;
+ k  
+----
+ 12
+  1
+  2
+  3
+   
+(5 rows)
+
+select t1.k from (select id k, k id from ft union all select id, k from fb) t1 order by t1.id desc limit 3;
+ k 
+---
+  
+ 3
+ 2
+(3 rows)
+
+select t1.k from (select id k, k id from ft union all select id, k from fb) t1 where t1.k is null;
+ k 
+---
+  
+(1 row)
+
+select t1.k from (select id k, k id from ft union all select id, k from fb order by 2 desc limit 4) t1 order by 1;
+ k 
+---
+ 1
+ 2
+ 3
+  
+(4 rows)
+
+select t1.k from ((select id k, k id from ft order by k limit 2) union all select id, k from fb) t1 order by 1;
+ k  
+----
+  1
+  2
+ 11
+ 12
+(4 rows)
+
+select t1.k from ((select distinct on (v) id k, k id from ft order by v, k) union all select id, k from fb) t1 order by 1;
+ k  
+----
+  1
+  2
+  3
+ 11
+ 12
+   
+(6 rows)
+
+select distinct t1.k from (select id k, k id from ft union all select id, k from fb) t1 order by 1;
+ k  
+----
+  1
+  2
+  3
+ 11
+ 12
+   
+(6 rows)
+
+select t1.k, count(*) from (select id k, k id from ft union all select id, k from fb union all select id, id from ft) t1 group by t1.k order by 1;
+ k  | count 
+----+-------
+  1 |     2
+  2 |     2
+  3 |     2
+ 11 |     1
+ 12 |     1
+    |     2
+(6 rows)
+
+-- joins
+select t1.k, x.t from (select id k, k id from ft union all select id, k from fb) t1 join ft x on x.id = t1.k order by 1;
+ k |   t   
+---+-------
+ 1 | one
+ 2 | two
+ 3 | three
+(3 rows)
+
+select t1.id, x.t from (select id k, k id from ft union all select id, k from fb) t1 left join ft x on x.id = t1.k order by 1;
+ id  |   t   
+-----+-------
+   7 | 
+   8 | 
+ 100 | one
+ 200 | two
+ 300 | three
+ 400 | 
+(6 rows)
+
+select x.id, t1.k from ft x left join (select id k, k id from ft union all select id, k from fb) t1 on t1.id = x.k order by 1;
+ id | k 
+----+---
+  1 | 1
+  2 | 2
+  3 | 3
+    |  
+(4 rows)
+
+select x.id from ft x where exists (select from (select id k, k id from ft union all select id, k from fb) t1 where t1.k = x.id) order by 1;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+select x.id, (select max(t1.id) from (select id k, k id from ft union all select id, k from fb) t1 where t1.k = x.id) from ft x order by 1;
+ id | max 
+----+-----
+  1 | 100
+  2 | 200
+  3 | 300
+    |    
+(4 rows)
+
+select x.id, y.q from ft x, lateral (select t1.id + x.id q from (select id k, k id from ft union all select id, k from fb) t1 where t1.k = x.id) y order by 1;
+ id |  q  
+----+-----
+  1 | 101
+  2 | 202
+  3 | 303
+(3 rows)
+
+select a.k from (select f.id k, g.k id from ft f join fb g on f.id < g.id union all select id, k from fb) a order by 1;
+ k  
+----
+  1
+  1
+  2
+  2
+  3
+  3
+ 11
+ 12
+(8 rows)
+
+-- nested ones
+select t1.k from (select id k, k id from ft union all select k, id from ft union all select id, k from fb) t1 order by 1;
+  k  
+-----
+   1
+   2
+   3
+  11
+  12
+ 100
+ 200
+ 300
+ 400
+    
+(10 rows)
+
+select t1.k from (select id k, k id from ft union all (select id, k from fb union all select k, id from ft)) t1 order by 1;
+  k  
+-----
+   1
+   2
+   3
+  11
+  12
+ 100
+ 200
+ 300
+ 400
+    
+(10 rows)
+
+select t1.k from (select * from (select id k, k id from ft union all select k, id from ft) i union all select id, k from fb) t1 order by 1;
+  k  
+-----
+   1
+   2
+   3
+  11
+  12
+ 100
+ 200
+ 300
+ 400
+    
+(10 rows)
+
+select t1.k from (select i.id as k, i.k as id from (select id k, k id from ft union all select id, k from fb) i union all select v, v from ft) t1 order by 1;
+   k   
+-------
+   1.5
+  2.25
+ 3.125
+     7
+     8
+   100
+   200
+   300
+   400
+      
+(10 rows)
+
+-- partitions of foreign tables
+select t1.k from (select id k, k id from p union all select id, k from fb) t1 order by 1;
+ k  
+----
+  0
+  1
+  2
+  3
+ 11
+ 12
+(6 rows)
+
+select t1.id from (select id k, k id from p union all select id, k from fb) t1 where t1.k > 1 order by 1;
+ id 
+----
+  7
+  8
+ 30
+ 40
+(4 rows)
+
+select t1.k, q.id from (select id k, k id from p union all select id, k from fb) t1 join p q on q.id = t1.k order by 1;
+ k | id 
+---+----
+ 0 |  0
+ 1 |  1
+ 2 |  2
+ 3 |  3
+(4 rows)
+
+select t1.v from (select id v, v id from p union all select v, id from p) t1 order by 1;
+  v  
+-----
+   0
+ 0.5
+   1
+ 1.5
+   2
+ 2.5
+   3
+ 3.5
+(8 rows)
+
+-- other set operations, WITH and views
+select t1.k from (select id k, k id from ft union select id, k from fb) t1 order by 1;
+ k  
+----
+  1
+  2
+  3
+ 11
+ 12
+   
+(6 rows)
+
+select t1.k from (select id k, k id from ft except select id, k from fb) t1 order by 1;
+ k 
+---
+ 1
+ 2
+ 3
+  
+(4 rows)
+
+with t1 as (select id k, k id from ft union all select id, k from fb) select k from t1 order by 1;
+ k  
+----
+  1
+  2
+  3
+ 11
+ 12
+   
+(6 rows)
+
+create view w as select id k, k id from ft union all select id, k from fb;
+CREATE VIEW
+select k from w order by 1;
+ k  
+----
+  1
+  2
+  3
+ 11
+ 12
+   
+(6 rows)
+
+select sum(k), max(id) from w;
+ sum | max 
+-----+-----
+  29 | 400
+(1 row)
+
+prepare q(bigint) as select k from w where id > $1 order by 1; execute q(100);
+PREPARE
+ k 
+---
+ 2
+ 3
+  
+(3 rows)
+
+set client_min_messages = warning; drop schema uac cascade; drop server uacs cascade;
+SET
+DROP SCHEMA
+ERROR:  server "uacs" does not exist

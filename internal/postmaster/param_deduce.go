@@ -560,7 +560,7 @@ func prepareParamTypes(ps *parser.PrepareStmt, n int, cat catalog.Catalog, dbOid
 		return nil, nil
 	}
 	types, _, err := deduceParamTypes(ps.Query, cat, dbOid, have, max(n, len(have)), settings)
-	if pe := (*optimizer.PlanError)(nil); errors.As(err, &pe) && strings.HasPrefix(pe.Code, "42") {
+	if pe := (*optimizer.PlanError)(nil); errors.As(err, &pe) && (strings.HasPrefix(pe.Code, "42") || optimizer.IsSetPlacementError(pe)) {
 		return nil, err
 	} else if err != nil {
 		return nil, nil

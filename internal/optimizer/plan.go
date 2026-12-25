@@ -1750,6 +1750,9 @@ const (
 	JoinAlgoMerge
 )
 
+// MergeKeyOrder is the order in which a merge join compares one of its keys.
+type MergeKeyOrder struct{ Desc, NullsFirst bool }
+
 // Join combines two child relations with an optional predicate.
 // Predicate is nil for CROSS JOIN and NATURAL/USING joins with no
 // shared columns.
@@ -1827,10 +1830,9 @@ type Join struct {
 	// predicate lists the merge pairs first, so fillJoinHashKeys keeps this
 	// prefix and the rest stay residual — `Join Filter:` as in PG.
 	MergeKeyCount int
-	// MergeKeyDesc marks the merge keys (HashKeys[:MergeKeyCount]) compared
-	// descending; nil is all ascending. M0148-0001c3a3 slice 4 — PG's
-	// mergestrategies (BTGreaterStrategyNumber for a DESC merge).
-	MergeKeyDesc []bool
+	// MergeKeyOrders is the order of the merge keys (HashKeys[:MergeKeyCount]); nil
+	// is all ascending, nulls last. PG's mergeReversals and mergeNullsFirst.
+	MergeKeyOrders []MergeKeyOrder
 	// InputsSorted says that a merge join gets both inputs in the order of its keys, so
 	// it need not read them to the end before the first row.
 	InputsSorted bool
@@ -2509,7 +2511,7 @@ func (n *Filter) Output() Schema { return n.Child.Output() }
 // NULL/false result short-circuits the node to emit no rows at all (PG's
 // rs_checkqual latch). Both Child and OneTimeFilter are nil for the plain
 // childless Result (the min/max InitPlan hangs off a SubqueryExpr target, not a
-// child scan — see rewriteMinMaxAggregates); the const-arg rewrite
+// child scan — see minmaxGrouping); the const-arg rewrite
 // (`SELECT max(100) FROM t`) sets both.
 type Result struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
@@ -3218,6 +3220,7 @@ type ProjectSet struct {
 	EvalRowWidth int // ChildWidth + number of wrapped SRFs (eval-row size)
 	place        *evalPlace // as Project.place, for OtherExprs
 	presorted    bool       // the rows are in the order of ORDER BY
+	overSet      bool       // Child has the sets in the arguments of these (selectListSets)
 }
 
 func (n *ProjectSet) Pos() int       { return n.pos }
