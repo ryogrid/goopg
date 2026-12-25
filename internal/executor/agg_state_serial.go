@@ -104,7 +104,7 @@ func serializeAggRuntime(name string, st *aggRuntime) (Datum, error) {
 		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(st.floatSx))
 		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(st.floatM2))
 
-	case "min", "max", "any_value":
+	case "min", "max", "any_value", "range_intersect_agg":
 		buf = append(buf, boolByte(st.hasValue))
 		buf = encodeDatum(st.value, buf)
 
@@ -190,7 +190,7 @@ func deserializeAggRuntime(name string, data []byte) (aggRuntime, error) {
 		st.floatSx = math.Float64frombits(rd.u64())
 		st.floatM2 = math.Float64frombits(rd.u64())
 
-	case "min", "max", "any_value":
+	case "min", "max", "any_value", "range_intersect_agg":
 		st.hasValue = rd.bool()
 		st.value = rd.datum()
 

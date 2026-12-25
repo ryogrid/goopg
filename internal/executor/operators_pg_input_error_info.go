@@ -288,8 +288,12 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 			im = c
 		}
 		message, sqlCode = validateTypedLen(v, t, im, o.ctx.CurrentDatabaseOid)
-		if fields, ok := compositeCastTarget(o.ctx, t); ok {
-			_, err := recordIn(o.ctx, t, valDatum.StringValue(), fields, 0)
+		ok, err := inputRange(o.ctx, t, valDatum.StringValue())
+		if fields, isRow := compositeCastTarget(o.ctx, t); isRow {
+			ok = true
+			_, err = recordIn(o.ctx, t, valDatum.StringValue(), fields, 0)
+		}
+		if ok {
 			if ee, ok := err.(*ExecError); ok {
 				if message, sqlCode = ee.Message, ee.Code; ee.Detail != "" {
 					detail = NewStringDatum(ee.Detail)

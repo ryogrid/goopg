@@ -6693,6 +6693,13 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			}
 			return NewStringDatum(out), nil
 		}
+		if isMultirangeTypeName(ctx, targetType) {
+			out, err := multirangeIn(ctx, targetType, s, pos)
+			if err != nil {
+				return Datum{}, err
+			}
+			return NewStringDatum(out), nil
+		}
 	}
 	return d, nil // pass-through for unknown types
 }
@@ -11754,9 +11761,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return d, err
 		}
 	}
-	if fn, typ, ok := strings.Cut(x.Name, optimizer.RangeOpTypeSep); ok {
-		return evalRangeOperator(fn, typ, x, slot, ctx)
-	}
 	name := strings.ToLower(x.Name)
 	// Strip pg_catalog. prefix for matching — these are schema-qualified
 	// versions of the same built-in functions.
@@ -11864,7 +11868,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			args = append(args, v)
 		}
-		return evalRangeConstructor(name, args, x.Pos(), ctx)
+		return evalRangeConstructor(name, args, 0, ctx)
 	case "bt_index_check":
 		// amcheck B-tree structural verification (slice S4 of 0110-0008).
 		return evalBtIndexCheck(x, slot, ctx, false)
@@ -12958,6 +12962,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				// varchar(N) / character varying(N) / char(N) / bpchar(N). M0097-0003.
 				if valid, ok := pgInputIsValidTypedLen(v, t); ok {
 					return NewBoolDatum(valid), nil
+				}
+				if ok, err := inputRange(ctx, t, val.StringValue()); ok {
+					return NewBoolDatum(err == nil), nil
 				}
 				if fields, ok := compositeCastTarget(ctx, t); ok {
 					_, err := recordIn(ctx, t, val.StringValue(), fields, 0)
@@ -14875,8 +14882,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			// PL/pgSQL calls the function by its name.
 			if t := optimizer.ExprType(x.Args[0]); !t.IsArray && t.Name != "text" {
-				if _, ok := lookupRangeTypeForIO(t.Name, ctx); ok {
-					return rangeBoundValue(name == "lower", t.Name, s, x.Pos(), ctx)
+				if c := newRangeCalc(ctx, t.Name); c != nil {
+					return c.outerBound(s, name == "lower")
 				}
 			}
 			return NewStringDatum(strings.ToUpper(
@@ -14890,8 +14897,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			// PL/pgSQL calls the function by its name.
 			if t := optimizer.ExprType(x.Args[0]); !t.IsArray && t.Name != "text" {
-				if _, ok := lookupRangeTypeForIO(t.Name, ctx); ok {
-					return rangeBoundValue(name == "lower", t.Name, s, x.Pos(), ctx)
+				if c := newRangeCalc(ctx, t.Name); c != nil {
+					return c.outerBound(s, name == "lower")
 				}
 			}
 			return NewStringDatum(strings.ToLower(

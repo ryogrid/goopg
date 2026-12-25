@@ -58,7 +58,7 @@ func AggregateIsDecomposable(call AggregateCall) bool {
 	case "count", "sum", "avg", "min", "max",
 		"bool_and", "every", "bool_or",
 		"bit_and", "bit_or", "bit_xor",
-		"any_value",
+		"any_value", "range_intersect_agg",
 		"var_pop", "var_samp", "variance", "stddev_pop", "stddev_samp", "stddev",
 		"regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy",
 		"covar_pop", "covar_samp", "regr_r2", "regr_slope", "regr_intercept", "corr":
