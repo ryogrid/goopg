@@ -140,6 +140,9 @@ func ParseCopyBinaryRows(ctx *Context, data []byte, cols []catalog.Column) (rows
 			payload := data[pos : pos+int(length)]
 			pos += int(length)
 			d, err := recvValue(ctx, columnDeclaredType(ctx, cols[i]), payload)
+			if err == nil && ctx != nil {
+				d, err = applyColumnLength(ctx, cols[i].Name, cols[i].Type, d)
+			}
 			if err != nil {
 				return rows, false, start, &copyColumnError{cols[i].Name, payload, err}
 			}

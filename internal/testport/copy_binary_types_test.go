@@ -110,6 +110,9 @@ func TestPort_CopyBinaryTypes(t *testing.T) {
 		{`c mood`, `select 'bad'::text`, `invalid input value for enum mood: "bad"`},
 		{`c cidr`, `select '1.1.1.1/8'::inet`, `invalid external "cidr" value`},
 		{`c int4range`, `select 1`, "insufficient data left in message"},
+		{`c varchar(3)`, `select 'abcd'::text`, "value too long for type character varying(3)"},
+		{`c numeric(3,1)`, `select 100.0`, "numeric field overflow"},
+		{`c bit(4)`, `select '101'::bit(3)`, "bit string length 3 does not match type bit(4)"},
 	} {
 		exec(`drop table if exists e`)
 		exec(`create table e (` + tc.columns + `)`)
@@ -117,5 +120,14 @@ func TestPort_CopyBinaryTypes(t *testing.T) {
 		if _, err := db.Exec(`copy e from '` + file + `' (format binary)`); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s into %s: %v, want %s", tc.query, tc.columns, err, tc.want)
 		}
+	}
+
+	// The receive function gets the length of the column.
+	exec(`drop table if exists src, dst`)
+	exec(`create table dst (n numeric(5,2), t timestamp(0), c char(3), i interval(1))`)
+	exec(`copy (select 1.005::numeric, '2020-01-01 00:00:00.7'::timestamp, 'a'::text, '1.26 s'::interval) to '` + file + `' (format binary)`)
+	exec(`copy dst from '` + file + `' (format binary)`)
+	if got, want := text(`select dst::text from dst`), `(1.01,"2020-01-01 00:00:01","a  ",00:00:01.3)`; got != want {
+		t.Errorf("with lengths: %s, want %s", got, want)
 	}
 }
