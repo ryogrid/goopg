@@ -10748,6 +10748,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 			if err != nil {
 				return WindowFunc{}, err
 			}
+			if name == "string_agg" {
+				resolved = paddedAsText(resolved)
+			}
 			args = append(args, resolved)
 		}
 		var argType catalog.Type
