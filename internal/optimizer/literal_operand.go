@@ -422,6 +422,29 @@ func coerceCaseLiterals(cat catalog.Catalog, c *CaseExpr) error {
 			return err
 		}
 	}
+	if cat == nil {
+		return nil
+	}
+	// numeric = integer casts the integer.
+	t := newLiteralTyper(cat)
+	if t.operandType(c.Operand) != parsefunc.NumericOID {
+		return nil
+	}
+	for i := range c.Whens {
+		when := &c.Whens[i].When
+		switch have := t.operandType(*when); have {
+		case parsefunc.Int2OID, parsefunc.Int4OID, parsefunc.Int8OID:
+			if n, ok := (*when).(*IntegerConst); ok {
+				*when = &NumericConst{pos: n.pos, Value: strconv.FormatInt(n.Value, 10)}
+				continue
+			}
+			cast, err := coerceCast(cat, &CastExpr{pos: (*when).Pos(), Operand: *when, TargetType: "numeric", SourceType: t.c.GoopgTypeName(have)}, parsefunc.CoerceImplicit)
+			if err != nil {
+				return err
+			}
+			*when = cast
+		}
+	}
 	return nil
 }
 
