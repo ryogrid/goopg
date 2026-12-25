@@ -1,0 +1,12 @@
+create table a (id int primary key, v int, w text); create table b (id int primary key, v int, w text);
+insert into a select i, i, i from generate_series(1, 2000) i; insert into b select i, i, i from generate_series(1, 2000) i;
+vacuum analyze a, b;
+explain (verbose, costs off) update a set v = 1 from (values (1), (2)) s(x) where v = s.x returning *;
+explain (verbose, costs off) select * from a, (values (1), (2)) s(x) where a.v = s.x;
+explain (verbose, costs off) select * from a left join (values (1, 2), (2, 3)) s(x, y) on a.v = s.x and a.id > s.y;
+explain (verbose, costs off) delete from a using (values (1), (2)) s(x) where v = s.x;
+explain (verbose, costs off) select * from a, (select id as k, v as l from b offset 0) s where a.v = s.k;
+explain (verbose, costs off) select * from a, (select id as k, v as l from b) s where a.v = s.l;
+explain (verbose, costs off) update a set v = 1 from (select id as k, v as l from b) s where v = s.l;
+explain (verbose, costs off) update a set v = 1 from (select id as k, count(*) as l from b group by id) s where v = s.l;
+explain (verbose, costs off) insert into a select k, k, 'x' from (values (1), (2)) s(k), b where b.v = s.k;

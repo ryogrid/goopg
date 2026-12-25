@@ -24,3 +24,76 @@ INSERT 0 1
 update t set a = 1, b = 1 where a = 3;
 ERROR:  duplicate key value violates unique constraint "b"
 DETAIL:  Key (a, b)=(1, 1) already exists.
+create table twins (a int, b int); insert into twins select i, i from generate_series(1, 5000) i;
+CREATE TABLE
+INSERT 0 5000
+create index b1 on twins (a); create index a1 on o (a); create index c1 on o (a);
+CREATE INDEX
+ERROR:  relation "o" does not exist
+ERROR:  relation "o" does not exist
+vacuum analyze twins;
+VACUUM
+explain (costs off) select * from twins where a = 1;
+          QUERY PLAN          
+------------------------------
+ Index Scan using b1 on twins
+   Index Cond: (a = 1)
+(2 rows)
+
+explain (costs off) select a from twins where a = 1;
+            QUERY PLAN             
+-----------------------------------
+ Index Only Scan using b1 on twins
+   Index Cond: (a = 1)
+(2 rows)
+
+explain (costs off) select * from twins where a < 100 order by a;
+          QUERY PLAN          
+------------------------------
+ Index Scan using b1 on twins
+   Index Cond: (a < 100)
+(2 rows)
+
+explain (costs off) select * from twins where a in (1, 5, 1000);
+                    QUERY PLAN                     
+---------------------------------------------------
+ Index Scan using b1 on twins
+   Index Cond: (a = ANY ('{1,5,1000}'::integer[]))
+(2 rows)
+
+explain (costs off) select * from twins where a between 100 and 600;
+                QUERY PLAN                 
+-------------------------------------------
+ Index Scan using b1 on twins
+   Index Cond: ((a >= 100) AND (a <= 600))
+(2 rows)
+
+explain (costs off) select * from twins x join twins y on x.a = y.a where x.b = 1;
+              QUERY PLAN              
+--------------------------------------
+ Nested Loop
+   ->  Seq Scan on twins x
+         Filter: (b = 1)
+   ->  Index Scan using b1 on twins y
+         Index Cond: (a = x.a)
+(5 rows)
+
+drop index c1;
+ERROR:  index "c1" does not exist
+explain (costs off) select * from twins where a = 1;
+          QUERY PLAN          
+------------------------------
+ Index Scan using b1 on twins
+   Index Cond: (a = 1)
+(2 rows)
+
+explain (costs off) select max(a) from twins;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Result
+   InitPlan 1
+     ->  Limit
+           ->  Index Only Scan Backward using b1 on twins
+                 Index Cond: (a IS NOT NULL)
+(5 rows)
+
