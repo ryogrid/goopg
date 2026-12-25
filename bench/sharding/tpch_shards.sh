@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # TPC-H orders and lineitem, hash partitioned by orderkey over PostgreSQL servers
-# with postgres_fdw, and Q18, Q12 and Q4 over them. See README.md.
+# with postgres_fdw, and Q18, Q12 and Q4 over them, as written and in forms that
+# leave more to the shards. See README.md.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 usage() {
@@ -80,6 +81,7 @@ shard_indexes() {
 	for ((r = $2; r < $2 + weights[$1]; r++)); do
 		echo "alter table orders_$r add primary key (o_orderkey); create index on orders_$r (o_custkey);"
 		echo "alter table lineitem_$r add primary key (l_orderkey, l_linenumber);"
+		echo "create view order_qty_$r as select l_orderkey, sum(l_quantity) as qty from lineitem_$r group by l_orderkey;"
 	done
 	[ "$1" != 0 ] || echo "alter table customer add primary key (c_custkey);"
 }
@@ -95,6 +97,7 @@ coordinator_tables() {
 	echo "create extension if not exists postgres_fdw; create schema $SCHEMA; set search_path = $SCHEMA;"
 	echo "create table orders ($orders) partition by hash (o_orderkey);"
 	echo "create table lineitem ($lineitem) partition by hash (l_orderkey);"
+	echo "create table order_qty (l_orderkey numeric not null, qty numeric) partition by hash (l_orderkey);" # over the views
 	local i r first=0 host port db server
 	for i in "${!addresses[@]}"; do
 		split "${addresses[$i]}"
@@ -104,13 +107,14 @@ coordinator_tables() {
 		for ((r = first; r < first + weights[i]; r++)); do
 			echo "create foreign table orders_$r partition of orders for values with (modulus $modulus, remainder $r) server $server;"
 			echo "create foreign table lineitem_$r partition of lineitem for values with (modulus $modulus, remainder $r) server $server;"
+			echo "create foreign table order_qty_$r partition of order_qty for values with (modulus $modulus, remainder $r) server $server;"
 		done
 		first=$((first + weights[i]))
 	done
 	echo "create foreign table customer ($customer) server ${SCHEMA}_0;"
 }
 coordinator_analyze() {
-	at "$COORD" -c "analyze $SCHEMA.orders" -c "analyze $SCHEMA.lineitem" -c "analyze $SCHEMA.customer"
+	at "$COORD" -c "analyze $SCHEMA.orders" -c "analyze $SCHEMA.lineitem" -c "analyze $SCHEMA.customer" -c "analyze $SCHEMA.order_qty"
 }
 
 load() { # load TABLE COLUMNS CONDITION

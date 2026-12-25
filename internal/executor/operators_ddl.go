@@ -25379,7 +25379,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 		return nil
 	}
 
-	if act.UsingExpr == nil {
+	if act.UsingExpr == nil && tbl.ForeignServerName == "" { // a foreign table has no rows to convert
 		if err := checkColumnCoercion(o.planCatalog(), act.ColumnName, oldCatalogType, newCatalogType, false); err != nil {
 			return err
 		}
