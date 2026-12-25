@@ -715,6 +715,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if isNumericPower(x) {
 			return numericMathResult("power", []Datum{left, right})
 		}
+		if comparesArrayElems(x) {
+			return evalTypedArraySetOp(ctx, x, left, right)
+		}
 		if isJSONBContains(x) {
 			if x.Op == parser.OpContainedBy {
 				left, right = right, left

@@ -293,10 +293,7 @@ func evalArrayReplace(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum
 	if remove && len(v.Dims) > 1 {
 		return NullDatum, &ExecError{Code: "0A000", Message: "removing elements from multidimensional arrays is not supported"}
 	}
-	target := args[1]
-	if target.Kind != KindInt && target.Kind != KindNumeric && !target.IsNull() {
-		target = NewStringDatum(fieldText(ctx, optimizer.ExprType(x.Args[1]), target))
-	}
+	equal, text := elemSearch(ctx, x, args[1])
 	var by array.Elem
 	if !remove {
 		if by.Null = args[2].IsNull(); !by.Null {
@@ -305,7 +302,11 @@ func evalArrayReplace(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum
 	}
 	elems := make([]array.Elem, 0, len(v.Elems))
 	for _, e := range v.Elems {
-		if arrayElemMatches(textArrayElem{Text: e.Text, Quoted: !e.Null}, target) {
+		found, err := arrayElemMatches(equal, textArrayElem{Text: e.Text, Quoted: !e.Null}, args[1], text)
+		if err != nil {
+			return NullDatum, err
+		}
+		if found {
 			if remove {
 				continue
 			}
