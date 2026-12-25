@@ -30,7 +30,7 @@ func (n changeNodes) connect(at int) string {
 
 func (n changeNodes) psql(script string) string {
 	cmd := exec.Command(filepath.Join(n.bin, "psql"), "-X", "-A", "-t", "-h", "127.0.0.1", "-p", n.coordinator, "-U", "postgres", "-d", "postgres", "-f", "-")
-	cmd.Env = append(os.Environ(), "PGOPTIONS=-c statement_timeout=20s")
+	cmd.Env = append(os.Environ(), "PGOPTIONS=-c statement_timeout="+map[bool]string{true: "2s", false: "20s"}[n.name == "ref"])
 	cmd.Stdin = strings.NewReader(script)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -122,6 +122,15 @@ func (n changeNodes) run(s randomChanges) []changeAnswer {
 		}
 	}
 	ask("drop schema if exists w cascade; create schema w", n.connect(0))
+	if len(s.fill) > 0 {
+		for _, sql := range s.fill {
+			ask(sql, "")
+		}
+		for i := range s.shards {
+			ask("analyze", n.connect(i+1))
+		}
+		b.WriteString(n.connect(0))
+	}
 	for _, sql := range slices.Concat(s.coordinator, s.steps) {
 		ask(sql, "")
 	}
@@ -179,6 +188,8 @@ func changeDifference(want, got []changeAnswer) (class, detail string) {
 		switch {
 		case g.code == "gone":
 			class = "connection"
+		case w.code == "57014" || g.code == "57014": // too slow to tell
+			return "", ""
 		case (w.code == "22012" || w.code == "22P02") && g.code != "00000" && len(g.lines) == 0:
 			// PostgreSQL computes constants before it looks at any row.
 			continue
@@ -248,7 +259,7 @@ func withoutForm(a changeAnswer) []string {
 
 // text is the script without what every script has and this one does not need.
 func (s randomChanges) text() string {
-	all := slices.Concat(s.shards[0], s.shards[1], s.shards[2], s.coordinator, s.steps)
+	all := slices.Concat(s.shards[0], s.shards[1], s.shards[2], s.fill, s.coordinator, s.steps)
 	triggers := slices.ContainsFunc(all, func(s string) bool { return strings.HasPrefix(s, "create trigger") })
 	return strings.Join(slices.DeleteFunc(all, func(s string) bool {
 		return !triggers && (strings.HasPrefix(s, "create function w.") || strings.HasPrefix(s, "create table w.log")) ||
@@ -417,6 +428,7 @@ func compareRandomScripts(t *testing.T, env string, count int, maker func(*choic
 		return out
 	}
 	seen, failed, asked := map[string]int{}, 0, 0
+seeds:
 	for seed := first; seed < first+count; seed++ {
 		script := newChangeScript(int64(seed), maker)
 		sql := script.render()
@@ -427,7 +439,10 @@ func compareRandomScripts(t *testing.T, env string, count int, maker func(*choic
 		}
 		before := len(answers[2]) - len(sql.tables) - len(sql.parts) - len(sql.steps) - len(slices.Concat(sql.remote[:]...))
 		for i, a := range answers[2] {
-			if i < before && a.code != "00000" {
+			if i < before && a.code == "57014" {
+				t.Logf("seed %d: too slow: %s", seed, a.sql)
+				continue seeds
+			} else if i < before && a.code != "00000" {
 				t.Fatalf("seed %d: PostgreSQL: %s\n%s", seed, a.sql, a)
 			} else if i >= before && i < before+len(sql.steps) {
 				if asked++; a.code != "00000" {

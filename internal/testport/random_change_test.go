@@ -45,6 +45,7 @@ func newChangeScript(seed int64, maker func(*choices) scriptMaker) changeScript 
 
 // randomChanges is a script as SQL.
 type randomChanges struct {
+	fill        []string    // on the coordinator; the shards are analyzed after it
 	coordinator []string    // before the statements
 	shards      [3][]string // on each shard
 	steps       []string
