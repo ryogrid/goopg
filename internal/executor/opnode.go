@@ -924,6 +924,14 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 	}
 	s.outCells = s.outCells[:ntargets]
 	for i, predIdx := range s.targExprs {
+		// evalFastExpr would return the Datum in memory for every column. An
+		// index out of range is left to it.
+		if predIdx != noExpr && !s.ownNulls && !seqScanDeformPoison {
+			if c := s.exprs[predIdx].column(); c >= 0 && c < len(s.srcSlot.Cells) {
+				s.outCells[i] = s.srcSlot.Cells[c]
+				continue
+			}
+		}
 		v, err := evalFastExpr(s.exprs, predIdx, &s.srcSlot, s.ctx)
 		if err != nil {
 			return err
