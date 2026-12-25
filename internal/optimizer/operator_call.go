@@ -70,7 +70,7 @@ var estimators = map[uint32]parser.OpCode{
 }
 
 // defaultSelectivity is for the estimators that goopg does not have: those of geo_selfuncs.c,
-// network_selfuncs.c and matchingsel.
+// network_selfuncs.c, rangetypes_selfuncs.c and matchingsel.
 func defaultSelectivity(o *parsefunc.OperInfo) float64 {
 	switch o.Restrict {
 	case 139: // areasel
@@ -86,6 +86,14 @@ func defaultSelectivity(o *parsefunc.OperInfo) float64 {
 		return 0.005
 	case 5040: // matchingsel
 		return 0.01
+	case 3169, 4243: // rangesel, multirangesel
+		switch o.Name {
+		case "&&":
+			return 0.01
+		case "@>", "<@":
+			return 0.005
+		}
+		return defaultGenericSelectivity
 	}
 	return 0
 }
@@ -266,7 +274,12 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 	if cat == nil {
 		return nil, false, nil
 	}
-	if slices.ContainsFunc(args, IsTextSearchValue) || slices.ContainsFunc(args, func(e Expr) bool { return hasProcOperators(e, code) }) {
+	for i, a := range args {
+		if b := overBaseType(cat, a); b != a && isRangeType(cat, exprType(b)) {
+			args[i] = b
+		}
+	}
+	if slices.ContainsFunc(args, IsTextSearchValue) || slices.ContainsFunc(args, func(e Expr) bool { return hasProcOperators(cat, e, code) }) || mixedRanges(cat, args) || containsUnknown(code, args) {
 		if r, err := ResolveOperator(cat, pos, parser.OperatorName{Name: code.String()}, args); err != nil || !r.Builtin {
 			if err != nil {
 				return nil, false, err
@@ -300,12 +313,21 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 }
 
 // HasProcOperators is hasProcOperators for an expression of PL/pgSQL.
-func HasProcOperators(e Expr, code parser.OpCode) bool { return hasProcOperators(e, code) }
+func HasProcOperators(cat catalog.Catalog, e Expr, code parser.OpCode) bool {
+	return hasProcOperators(cat, e, code)
+}
 
 // hasProcOperators: the operators of the type, or some of them, are calls of functions
 // (parsefunc.Implemented).
-func hasProcOperators(e Expr, code parser.OpCode) bool {
+func hasProcOperators(cat catalog.Catalog, e Expr, code parser.OpCode) bool {
 	t := exprType(e)
+	if isRangeType(cat, t) {
+		switch code { // which joins and indexes know
+		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+			return false
+		}
+		return true
+	}
 	switch t.Name {
 	case "pg_lsn":
 		return !t.IsArray && (code == parser.OpAdd || code == parser.OpSub)
@@ -651,6 +673,10 @@ func BuiltinFunctionCall(c *parsefunc.Catalog, p *parsefunc.ProcInfo, args []cat
 		in[i] = &ColumnRef{Index: i, Type: t}
 	}
 	fc := &FuncCall{Name: p.Name, Args: in, ReturnType: c.GoopgTypeName(p.RetType)}
+	if parsefunc.Implemented(p.OID) {
+		fc.Math = &MathFunction{Name: p.Name, Proc: p.OID, Result: fc.ReturnType}
+		return fc
+	}
 	if len(in) != 2 {
 		return fc
 	}
@@ -693,9 +719,6 @@ func operatorImpl(cat catalog.Catalog, pos int, code parser.OpCode, l, r Expr) E
 		return fc
 	}
 	if e, ok, err := timeArithCall(pos, code, l, r); ok || err != nil {
-		return e
-	}
-	if e, ok := rangeOperatorCall(cat, pos, code, l, r); ok {
 		return e
 	}
 	return &BinaryOp{pos: pos, Op: code, Left: l, Right: r}

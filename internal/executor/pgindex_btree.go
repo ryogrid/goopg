@@ -380,15 +380,19 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 	if desc == nil {
 		return encodeCompositeBTreeKeyWithExprs(ctx, row, cols, keyExprs, pos)
 	}
-	keyCols := pgIndexKeyColumns(idx)
-	if len(keyCols) != desc.NKeyAtts() || len(cols) != len(keyCols) {
+	keyCols := cols
+	if indexHasExprKey(idx) {
+		keyCols = pgIndexKeyColumns(idx)
+	}
+	if len(keyCols) != desc.NKeyAtts() || len(cols) != len(keyCols) || len(cols) != len(idx.Columns) {
 		return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 			"indexBuildEntryKey: index %q: %d build columns / %d resolved key columns / %d descriptor attributes",
 			idx.Name, len(cols), len(keyCols), desc.NKeyAtts())}
 	}
-	vals := make([]Datum, len(keyCols))
+	var valBuf [4]Datum
+	vals := append(valBuf[:0], make([]Datum, len(keyCols))...)
 	for i, col := range keyCols {
-		if i < len(idx.Columns) && idx.Columns[i] == "" {
+		if idx.Columns[i] == "" {
 			// An expression key (expression_index_tuple_keys): evaluate it
 			// over the row, as FormIndexDatum does (M0148-0001c3a8).
 			var e optimizer.Expr
@@ -421,10 +425,10 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 		// The build's own column list and the descriptor's must be the same
 		// columns in the same order, or the key would describe a different
 		// index than the tree it is inserted into.
-		if cols[i] == nil || cols[i].Name != col.Name {
+		if cols[i] == nil || cols[i].Name != idx.Columns[i] {
 			return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 				"indexBuildEntryKey: index %q: build key column %d is %q, index key attribute %d is %q",
-				idx.Name, i+1, columnNameOrEmpty(cols[i]), i+1, col.Name)}
+				idx.Name, i+1, columnNameOrEmpty(cols[i]), i+1, idx.Columns[i])}
 		}
 		if col.Ordinal < 0 || col.Ordinal >= len(row) {
 			return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
@@ -775,8 +779,9 @@ func buildEmptyIndexInitFork(ctx *Context, idx *catalog.Index, idxRel storage.Re
 // REINDEX), installing the key descriptor so the build's own sort and the
 // later readers agree on the ordering — the one place where disagreeing would
 // produce a tree that is wrong from birth rather than wrong on the next write.
-func bulkCreateIndexBTree(ctx *Context, idx *catalog.Index, idxRel storage.RelFileNode, entries []nbtree.BulkEntry) (*nbtree.BTree, error) {
+func bulkCreateIndexBTree(ctx *Context, idx *catalog.Index, idxRel storage.RelFileNode, entries []nbtree.BulkEntry, distinct bool) (*nbtree.BTree, error) {
 	opts := indexBTreeOptions(ctx, idx)
+	opts.Distinct = distinct
 	opts.CreateXID = ctx.Tx.XID
 	opts.NoDedup = !ctx.indexAllEqualImage(idx)
 	markIndexUnlogged(ctx, idx, idxRel)

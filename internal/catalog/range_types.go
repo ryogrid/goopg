@@ -32,6 +32,12 @@ var builtinRangeTypeNames = func() map[uint32]string {
 	return m
 }()
 
+// IsBuiltinRangeType tells the name of a built-in range or multirange type.
+func IsBuiltinRangeType(name string) bool {
+	_, ok := builtinRangeTypeOIDs[name]
+	return ok
+}
+
 // rangeTypeOID resolves a range or multirange name, or its array spelling
 // (`int4range[]`), to its pg_type OID.
 func rangeTypeOID(name string) (uint32, bool) {

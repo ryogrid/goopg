@@ -39,7 +39,7 @@ func sendValue(ctx *Context, t catalog.Type, d Datum) ([]byte, error) {
 		return recordSend(ctx, fields, d)
 	}
 	if elem, ok := multirangeElementType(ctx, name); ok {
-		parts, err := multirangeParts(d.StringValue())
+		parts, err := splitMultirange(d.StringValue(), 0)
 		if err != nil {
 			return nil, err
 		}
@@ -56,11 +56,8 @@ func sendValue(ctx *Context, t catalog.Type, d Datum) ([]byte, error) {
 	if _, ok := lookupRangeTypeForIO(name, ctx); ok {
 		return rangeSend(ctx, name, d)
 	}
-	if ct := baseTypeNamed(ctx, name); ct != nil {
-		if err := checkBinaryText(ctx, ct, ct.Base.Send, "output", "send"); err != nil {
-			return nil, err
-		}
-		return []byte(d.StringValue()), nil
+	if baseTypeNamed(ctx, name) != nil { // checkBinaryBase
+		return []byte(d.StringValue()), checkBinaryText(ctx, name, true)
 	}
 	if !hasBinaryForm(ctx, name) {
 		return nil, noBinaryForm(t)
@@ -115,8 +112,8 @@ func recvValue(ctx *Context, t catalog.Type, payload []byte) (Datum, error) {
 		_, err := enumIn(ctx, et, string(payload), 0)
 		return NewStringDatum(string(payload)), err
 	}
-	if ct := baseTypeNamed(ctx, name); ct != nil {
-		if err := checkBinaryText(ctx, ct, ct.Base.Receive, "input", "recv"); err != nil {
+	if baseTypeNamed(ctx, name) != nil {
+		if err := checkBinaryText(ctx, name, false); err != nil {
 			return NullDatum, err
 		}
 		return copyBinaryToDatum(catalog.Type{Name: "text"}, payload)
@@ -140,10 +137,15 @@ func baseTypeNamed(ctx *Context, name string) *catalog.CompositeType {
 	return nil
 }
 
-// checkBinaryText checks that fn, the send or receive function of ct (getTypeBinaryOutputInfo,
-// getTypeBinaryInputInfo), is one of a string type, whose binary form is the text. goopg keeps
-// the values of a user's base type as text and cannot run another one.
-func checkBinaryText(ctx *Context, ct *catalog.CompositeType, fn uint32, direction, suffix string) error {
+// checkBinaryText checks that the send or receive function of the base type name
+// (getTypeBinaryOutputInfo, getTypeBinaryInputInfo) is that of a string type, whose binary
+// form is the text. goopg keeps the values of such a type as text and cannot run another one.
+func checkBinaryText(ctx *Context, name string, send bool) error {
+	ct := baseTypeNamed(ctx, name)
+	fn, direction, suffix := ct.Base.Receive, "input", "recv"
+	if send {
+		fn, direction, suffix = ct.Base.Send, "output", "send"
+	}
 	if fn == 0 {
 		return &ExecError{Code: "42883", Message: fmt.Sprintf("no binary %s function available for type %s", direction, formatTypeWithTypmod(ctx, ct.OID, -1))}
 	}
@@ -154,6 +156,28 @@ func checkBinaryText(ctx *Context, ct *catalog.CompositeType, fn uint32, directi
 		}
 	}
 	return noBinaryForm(catalog.Type{Name: ct.Name})
+}
+
+// checkBinaryBase refuses a column at the start of a binary COPY, whether or not there are
+// rows. The elements of an array are looked up with the first value.
+func checkBinaryBase(ctx *Context, c catalog.Column, send bool) error {
+	t := columnDeclaredType(ctx, c)
+	if t.IsArray || receivedWithoutCatalog(t) {
+		return nil
+	}
+	name := columnTypeName(ctx, t)
+	if d, err := domainOfType(ctx, name); err != nil {
+		return err
+	} else if d != nil {
+		if d.base.IsArray {
+			return nil
+		}
+		name = columnTypeName(ctx, d.base)
+	}
+	if baseTypeNamed(ctx, name) == nil {
+		return nil
+	}
+	return checkBinaryText(ctx, name, send)
 }
 
 // hasBinaryForm reports a type that datumToCopyBinary and copyBinaryToDatum know, or an enum.

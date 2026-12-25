@@ -139,6 +139,18 @@ func combineAggRuntime(call optimizer.AggregateCall, dst, src *aggRuntime, ctx *
 			}
 		}
 
+	case "range_intersect_agg":
+		if !src.hasValue {
+			break
+		}
+		if !dst.hasValue {
+			dst.value, dst.hasValue = src.value, true
+			break
+		}
+		var err error
+		dst.value, err = intersectRanges(newRangeCalc(ctx, call.Type.Name), dst.value, src.value)
+		return err
+
 	case "any_value":
 		if !dst.hasValue && src.hasValue {
 			dst.value, dst.hasValue = src.value, true

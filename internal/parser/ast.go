@@ -4533,8 +4533,9 @@ type CreateTypeStmt struct {
 	IsComposite     bool
 	CompositeFields []TypeField
 	// IsRange marks `CREATE TYPE name AS RANGE (subtype = ..., ...)`. `subtype`,
-	// `multirange_type_name`, `subtype_opclass`, and `collation` are captured
-	// and applied. DU-002 (M0110-0001).
+	// `multirange_type_name`, `subtype_opclass`, `subtype_diff` and `collation`
+	// are captured and applied; `canonical` is refused. DU-002
+	// (M0110-0001, slice 429 follow-up sub-item (a)).
 	IsRange bool
 	// RangeSubtype is the space-joined subtype type-name tokens as written
 	// (e.g. "int4", "timestamp with time zone").
@@ -4553,9 +4554,9 @@ type CreateTypeStmt struct {
 	// qualification dropped). Empty means "use the subtype's own default
 	// collation" (or InvalidOid for a non-collatable subtype).
 	RangeCollationName string
-	// RangeCanonical and RangeSubtypeDiff are names of functions.
-	RangeCanonical   string `dump:"omitempty"`
-	RangeSubtypeDiff string `dump:"omitempty"`
+	RangeSubtypeDiff   ObjectName
+	RangeCanonical     ObjectName
+	RangeUnknownOption string // the first that CREATE TYPE does not have
 	// HasOptions marks the "base type" stub form `CREATE TYPE name (opt =
 	// val, ...)` — as opposed to the bare shell form `CREATE TYPE name;`
 	// with no parenthesized option list. PG's DefineType (typecmds.c

@@ -6785,6 +6785,13 @@ func formatInExprPG(x *optimizer.InExpr, reg *subPlanReg, qualify bool) string {
 			if lit, ok := unknownLiteralText(x.List[0], t); ok {
 				parts[0] = lit
 			}
+			// varchar is compared as text.
+			lit := parts[0]
+			for _, typ := range []string{"text", "character varying"} {
+				if body, ok := strings.CutSuffix(lit, "'::"+typ+"[]"); ok && (t.Name == "varchar" || t.Name == "character varying") {
+					operand, parts[0] = "("+operand+")::text", body+"'::text[]"
+				}
+			}
 		}
 		rhs = strings.Join(parts, ", ")
 	}
@@ -7078,7 +7085,7 @@ func unknownLiteralText(e optimizer.Expr, t catalog.Type) (string, bool) {
 	name := pc.GoopgTypeName(oid)
 	switch strings.TrimSuffix(name, "[]") {
 	case "interval", "jsonb", "json", "bytea", "uuid", "inet", "cidr", "macaddr", "macaddr8", "pg_lsn", "tid", "xid", "xid8", "oid",
-		"point", "lseg", "path", "box", "polygon", "line", "circle", "int4range", "int8range", "numrange",
+		"point", "lseg", "path", "box", "polygon", "line", "circle", "int4range", "int8range", "numrange", "int4multirange", "int8multirange", "nummultirange",
 		"int2", "int4", "int8", "float4", "float8", "numeric", "text", "bool":
 	default:
 		return "", false
@@ -7758,7 +7765,8 @@ func castTypeName(name string, typmod int64) (string, bool) {
 		return "text", true
 	case "date":
 		return "date", true
-	case "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange":
+	case "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange",
+		"int4multirange", "int8multirange", "nummultirange", "datemultirange", "tsmultirange", "tstzmultirange":
 		return name, true
 	case "bool", "boolean":
 		return "boolean", true
@@ -7889,6 +7897,8 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 	case "numeric":
 		for i, e := range list {
 			switch c := e.(type) {
+			case *optimizer.NullConst:
+				elems[i] = "NULL"
 			case *optimizer.IntegerConst:
 				elems[i] = strconv.FormatInt(c.Value, 10)
 			case *optimizer.NumericConst:

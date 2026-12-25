@@ -88,6 +88,8 @@ type planState struct {
 	virtualMembers bool
 	fdwErr        error
 	fdwMemo       map[any]any
+	// draft is FdwEnv.Draft.
+	draft *bool
 	// change is the UPDATE or DELETE of a foreign table whose subplan is being
 	// planned.
 	change *foreignChange

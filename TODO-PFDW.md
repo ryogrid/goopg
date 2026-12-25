@@ -172,6 +172,8 @@ table); joins and aggregates are done above the Append, not per shard.
   against 0.27 s
 - [x] S-15 (done) Q18 as written on the coordinator: 5.1 G instead of 12.0 G instructions for 1.2 million fetched rows of scale factor 0.2
 - [ ] S-18 (first) Memory and spilling of Q18 at scale factor 1, on shard and coordinator
+- [ ] S-19 COPY FROM and INSERT ... SELECT write one WAL record per row, PostgreSQL one per page (`heap_multi_insert`, XLOG_HEAP2_MULTI_INSERT): 2.5
+  of the 12.1 G instructions of a COPY of 400000 rows of lineitem, and the larger part of its WAL
 - [ ] S-11 Custom plans for prepared statements as in `plancache.c` (`choose_custom_plan`, `plan_cache_mode`); goopg has generic
   plans only, so with `enable_partitionwise_join = on` a prepared join with `key = $1` asks all shards; before S-9
 
@@ -400,6 +402,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-49 (done) A row that does not belong to the partition it is inserted into was refused with `moving row to another partition during a BEFORE FOR EACH ROW trigger` though the trigger had not changed it
 - [ ] P17-53 `col = ANY ('{a,b}'::type[])` does not use the index if col is `name` or `char(n)`, or a `text` compared with a `bpchar[]` (`varchar` with `text[]`, and elements in quotes, are done)
 - [ ] P17-44 COPY FROM into a partitioned table stops at the first bad row; PostgreSQL finds the partitions of a batch of rows before it stores them and may report the error of a later row (no wrong data)
+- [x] P17-61 (done; found by random statements like Q18 over shards) `integer = ANY (numeric array)` found no rows and `<> ALL` all of them (1 is not the text 1.0); `x = ANY (ARRAY(SELECT c ...))` with a char(n) column compared with the padding; string_agg kept the padding of char(n)
+- [ ] P17-62 rare forms of char(n) in arrays: `(ARRAY(SELECT c ...))[1]` is not a char(n) for functions of text, and char(6)[] = char(9)[] compares the padding; EXPLAIN VERBOSE prints pg_temp_28.t for pg_temp.t
 - [x] P17-45 (done) Window functions over columns of one name of two tables (`sum(t1.k) OVER w, sum(t2.k) OVER w`) returned the first one twice; `PARTITION BY t1.s` and `t2.s` were one window
 - [x] P17-46 (done) With `enable_partitionwise_aggregate`, HAVING was not applied to a grouping that ends above a Gather
 - [x] P17-47 (done) `inet` and `cidr` values are compared as texts (ORDER BY, `<`, BETWEEN, min, max, index ranges), and enum values from arrays are sorted by label
@@ -407,6 +411,10 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-54 (done) `char(n) = varchar` kept the trailing blanks of the varchar value, so joins and IN lost rows; the remote server compared as PostgreSQL does
 - [x] P17-60 (done) numeric in binary format: values of PostgreSQL with trailing zero digits, NaN and the infinities were read wrongly (10000 became 1), NaN and the infinities sent wrongly; COPY BINARY, subscriptions with binary = true, binary parameters
 - [x] P15-82 (done) PL/pgSQL: `i > ALL (a)`, `i <> ALL (a)` and `i < ANY (a)` in an expression were evaluated as `i = ANY (a)`
+- [ ] P15-87 Extended protocol: a bad value of a domain, timestamp or array parameter fails at Execute and not at Bind, without `CONTEXT: unnamed portal parameter $1`; `insert into t(int4col, int2col) values ($1, $1)` is accepted (42P08 inconsistent types deduced for parameter $1); a parameter number that the statement does not use is accepted without a type (42P18 could not determine data type of parameter $1)
+- [x] P15-83 (done) `extract(...)` was an integer: `extract(year from d)/2` lost its fraction and `date_part('second', ts)` was stored as 4 for 3.5
+- [x] P15-84 (done) `CASE WHEN c THEN numeric ELSE 1 END / 2` divides as integers where the ELSE branch is taken
+- [ ] S-19 `DISTINCT`, set operations, window functions and recursive CTEs keep all rows in memory, `work_mem` does not limit them (hash aggregation: S-18)
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
 - [x] P16-76 `=`, GROUP BY, DISTINCT, joins and sorts compared the texts of arrays, jsonb, ranges and rows
@@ -446,6 +454,8 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P16-81 no Merge Right Anti Join, neither for NOT EXISTS nor for P16-80: with an index on the nullable side goopg sorts both sides
 - [x] P16-82 `FROM local, b, c WHERE b.k = c.k`: b and c were never joined first, since a join with its own condition inside did not count as unconnected (joinrels.c); with b and c on one server, or partitioned the same way, no join was sent
 - [x] P16-83 a LATERAL subquery that is an operand of JOIN (`pa a CROSS JOIN LATERAL (SELECT b.w FROM pb b WHERE b.k = a.k) s`, and LEFT JOIN LATERAL ... ON true) is pulled up, and joins of shards with it are sent. Left: a condition of an outer join inside it that reads an operand outside; with a comma, a RIGHT JOIN in the body is not reduced by the WHERE clause above; columns that only the pulled subquery reads are fetched from a join too
+- [x] P16-86 (done) PRIMARY KEY, UNIQUE, EXCLUDE and CREATE UNIQUE INDEX of a partitioned table were accepted without the columns of the partition key, so rows with equal keys in two partitions were stored; now the errors of DefineIndex, also for ATTACH PARTITION and sub-partitioned tables
+- [ ] P16-87 (later, performance) Each shift and reduce of the parser copies a `yySymType` of 2224 bytes: a general cost of all statements that are parsed
 - [x] P14-90 `DROP TABLE` of a table that a foreign key refers to succeeds and leaves the key; `DROP SCHEMA ... CASCADE` misses foreign keys, defaults and views outside the schema (both by `performDeletions`)
 - [x] P14-91 A subscriber did not find rows by keys (or whole rows, REPLICA IDENTITY FULL) with numeric, float, date, time or bytea columns: UPDATE and DELETE were skipped with a log line, and a NULL in the old row matched any value
 - [x] P14-92 A publisher sent `timestamptz` without a zone; a subscriber in another time zone stored another instant
@@ -550,6 +560,7 @@ data directories of older versions (P14-22 and the like come last).
 
 - [ ] P14-94 `VACUUM FULL` removes dead rows but does not write the table and its indexes anew: the pages with rows stay as they are and the indexes keep their size (`cluster_rel`; `CLUSTER` is the same work with an order). Nothing of sharding needs it
 - [x] P14-99 `REINDEX CONCURRENTLY` lost rows: goopg has no second scan of the table (`index_validate`), and rows that other sessions inserted or updated during the build were missing in the new index — wrong answers of index scans, duplicates in unique indexes. The build now holds ShareLock to the commit, as `CREATE INDEX CONCURRENTLY` did already. `REINDEX` of a partitioned table or index did nothing at all; it now rebuilds the indexes of the partitions, and this and the SCHEMA and DATABASE forms commit after each relation
+- [ ] P14-110 `CREATE TABLE x (a int REFERENCES nowhere)` succeeds and leaves a constraint without a table; PostgreSQL: 42P01
 - [ ] P14-100 Both CONCURRENTLY forms therefore stop writers for the time of the build, where PostgreSQL lets them go on; a transaction that has read by the index and then writes can end in a deadlock with it. Needs: the new index in the catalog, not ready, then ready but not valid and kept up by writers; waits for lockers between the steps; a second scan that adds the TIDs that are missing, with the check of unique keys; a wait for older snapshots; the swap (`DefineIndex`, `ReindexRelationConcurrently`)
 - [x] P14-101 btree indexes merged keys that are equal but not the same into one posting list. They follow `_bt_allequalimage` now: `numeric`, `double precision`, `real`, `jsonb`, nondeterministic collations and the like have no posting lists, as in PostgreSQL (`index_equal_not_same`)
 - [ ] P14-18 Before-images for the remaining registries, one commit each (§8)

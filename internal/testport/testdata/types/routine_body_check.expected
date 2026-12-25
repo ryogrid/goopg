@@ -251,6 +251,10 @@ LINE 1: ...nt, out y int) language sql as $$ select $1 + x + a4.x from ...
                                                              ^
 create function a5(anyelement) returns int language sql as $$ select nocol from q $$;
 CREATE FUNCTION
+create function a6(anymultirange) returns anyelement language sql as $$ select lower($1) + upper($1) $$;
+CREATE FUNCTION
+create function a7(anyenum) returns int language sql as $$ select nocol from q $$;
+CREATE FUNCTION
 create procedure a6() language sql as $$ insert into q values (1, 2, 3) $$;
 ERROR:  INSERT has more expressions than target columns
 LINE 1: ...e a6() language sql as $$ insert into q values (1, 2, 3) $$;

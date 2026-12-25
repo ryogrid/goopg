@@ -100,6 +100,8 @@ create function a2() returns bit(3) return b'101';
 select a1(), a2();
 create function a3(x int, out y int) language sql as $$ select $1 + x + a4.x from q $$;
 create function a5(anyelement) returns int language sql as $$ select nocol from q $$;
+create function a6(anymultirange) returns anyelement language sql as $$ select lower($1) + upper($1) $$;
+create function a7(anyenum) returns int language sql as $$ select nocol from q $$;
 create procedure a6() language sql as $$ insert into q values (1, 2, 3) $$;
 create function a7(x int) returns int language sql as 'select ''a'' || nofn(x)';
 create function a8() returns int language plpgsql as $$

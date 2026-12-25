@@ -273,6 +273,13 @@ func encodeScalarBTreeKey(v Datum, col *catalog.Column, pos int) (key []byte, ha
 	case col.Type.Name == "jsonb":
 		k, encErr := encodeJSONBBTreeKey(v, col, pos)
 		return k, true, encErr
+	case catalog.IsBuiltinRangeType(col.Type.Name) && !col.Type.IsArray:
+		ctx := &Context{}
+		k, err := newKeyEncoder(ctx, catalog.Type{Name: col.Type.Name})(ctx, nil, v)
+		if err != nil {
+			return nil, true, keyExecError(err, pos)
+		}
+		return k, true, nil
 	case isTimeOfDayType(col.Type.Name):
 		if v.Kind != KindTime {
 			return nil, true, &ExecError{Code: "42804", Pos: pos,
@@ -356,8 +363,8 @@ func decodeScalarBTreeKey(key []byte, typeName string) (d Datum, n int, handled 
 		// Refused by construction, not unimplemented — see
 		// intervalKeyNotDecodable.
 		return NullDatum, 0, true, intervalKeyNotDecodable()
-	case typeName == "jsonb":
-		return NullDatum, 0, true, fmt.Errorf("btree: a jsonb key does not hold the value")
+	case typeName == "jsonb", catalog.IsBuiltinRangeType(typeName):
+		return NullDatum, 0, true, fmt.Errorf("btree: a %s key does not hold the value", typeName)
 	case isTimeOfDayType(typeName):
 		if len(key) < 8 {
 			return NullDatum, 0, true, fmt.Errorf("btree: time key truncated, got %d bytes", len(key))

@@ -100,10 +100,10 @@ func typeDependRows(ctx *Context) (out [][]string) {
 	}
 	if rs := im.Routines(); rs != nil {
 		for _, r := range rs.ListInDB(db) {
-			if r.IsRangeConstructor() {
+			add(proc(r.OID), named(r.ReturnTypeOID, r.ReturnType.Name), 'n')
+			if isRangeConstructor(r) {
 				add(proc(r.OID), typ(r.ReturnTypeOID), 'i')
 			}
-			add(proc(r.OID), named(r.ReturnTypeOID, r.ReturnType.Name), 'n')
 			for i, a := range r.ArgTypes {
 				var oid uint32
 				if i < len(r.ArgTypeOIDs) {

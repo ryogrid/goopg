@@ -142,6 +142,11 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 	defer src.Close()
 
 	if binary {
+		for _, c := range cols {
+			if err := checkBinaryBase(ctx, c, true); err != nil {
+				return 0, true, err
+			}
+		}
 		hdr := CopyBinaryHeader()
 		if err := emit(hdr); err != nil {
 			return 0, true, err
@@ -467,6 +472,13 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		}
 	}
 
+	if IsBinaryFormat(plan.Options) {
+		for _, ord := range plan.ColumnIndex {
+			if err := checkBinaryBase(ctx, cols[ord], false); err != nil {
+				return nil, err
+			}
+		}
+	}
 	var foreign *foreignCopy
 	if !optimizer.CopyFreeze(plan.Options) {
 		var err error

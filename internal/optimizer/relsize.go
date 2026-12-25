@@ -532,7 +532,7 @@ func estimateTableRowsFallback(cat catalog.Catalog, tbl *catalog.Table) int64 {
 		}
 		return 0
 	}
-	if rows > float64(math.MaxInt64) {
+	if rows >= float64(math.MaxInt64) {
 		return math.MaxInt64
 	}
 	return int64(rows)

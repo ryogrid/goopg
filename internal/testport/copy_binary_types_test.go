@@ -74,7 +74,6 @@ func TestPort_CopyBinaryTypes(t *testing.T) {
 		`create function mvout(mv) returns cstring language internal immutable strict as 'varcharout'`,
 		`create type mv (input = mvin, output = mvout)`,
 		`create table of_mv (a mv)`,
-		`insert into of_mv values ('a')`,
 	} {
 		exec(q)
 	}
@@ -84,9 +83,9 @@ func TestPort_CopyBinaryTypes(t *testing.T) {
 			t.Errorf("%s: %v, want %s", q, err, want)
 		}
 	}
+	// Also without rows.
 	fails(`copy of_mv to '`+file+`' (format binary)`, "no binary output function available for type mv")
-	exec(`copy (select 'a'::text) to '` + file + `' (format binary)`)
-	fails(`copy of_mv from '`+file+`' (format binary)`, "no binary input function available for type mv")
+	fails(`copy of_mv from '/dev/null' (format binary)`, "no binary input function available for type mv")
 	for _, q := range []string{
 		`create function mvsend(mv) returns bytea language internal stable strict as 'varcharsend'`,
 		`create function mvrecv(internal, oid, integer) returns mv language internal stable strict as 'varcharrecv'`,

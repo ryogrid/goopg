@@ -4746,12 +4746,16 @@ func rangeSetResultType(cat catalog.Catalog, op parser.OpCode, l, r catalog.Type
 
 func isRangeType(cat catalog.Catalog, t catalog.Type) bool {
 	switch strings.ToLower(t.Name) {
-	case "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange":
+	case "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange",
+		"int4multirange", "int8multirange", "nummultirange", "datemultirange", "tsmultirange", "tstzmultirange":
 		return !t.IsArray
 	}
 	if t.IsArray || cat == nil || !isUserType(cat, t) {
 		return false
 	}
 	_, ok := cat.LookupRangeType(t.Name)
+	if !ok {
+		_, ok = cat.LookupRangeTypeByMultirangeName(t.Name)
+	}
 	return ok
 }

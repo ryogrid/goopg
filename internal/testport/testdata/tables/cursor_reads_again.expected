@@ -1,0 +1,225 @@
+-- A cursor over a long table gives rows back and reads them again when it is sent
+-- back to them.
+CREATE TABLE cr (a int, b text) WITH (autovacuum_enabled = off);
+CREATE TABLE
+INSERT INTO cr SELECT i, 'b' || i FROM generate_series(1, 25000) i;
+INSERT 0 25000
+CREATE SEQUENCE sq;
+CREATE SEQUENCE
+BEGIN;
+BEGIN
+DECLARE c CURSOR FOR SELECT a, substr(b, 2) AS s FROM cr WHERE a % 5 > 0;
+DECLARE CURSOR
+MOVE 15000 IN c;
+MOVE 15000
+FETCH 2 FROM c;
+   a   |   s   
+-------+-------
+ 18751 | 18751
+ 18752 | 18752
+(2 rows)
+
+-- changes after the DECLARE are not seen
+UPDATE cr SET b = 'new' || a WHERE a < 20;
+UPDATE 19
+DELETE FROM cr WHERE a BETWEEN 18000 AND 19000;
+DELETE 1001
+INSERT INTO cr VALUES (0, 'first');
+INSERT 0 1
+FETCH BACKWARD 3 FROM c;
+   a   |   s   
+-------+-------
+ 18751 | 18751
+ 18749 | 18749
+ 18748 | 18748
+(3 rows)
+
+FETCH ABSOLUTE 12001 FROM c;
+   a   |   s   
+-------+-------
+ 15001 | 15001
+(1 row)
+
+FETCH ABSOLUTE 3 FROM c;
+ a | s 
+---+---
+ 3 | 3
+(1 row)
+
+FETCH 2 FROM c;
+ a | s 
+---+---
+ 4 | 4
+ 6 | 6
+(2 rows)
+
+MOVE ALL IN c;
+MOVE 19995
+FETCH LAST FROM c;
+   a   |   s   
+-------+-------
+ 24999 | 24999
+(1 row)
+
+MOVE FORWARD ALL IN c;
+MOVE 0
+FETCH PRIOR FROM c;
+   a   |   s   
+-------+-------
+ 24999 | 24999
+(1 row)
+
+CLOSE c;
+CLOSE CURSOR
+-- from the end, and from the start again
+DECLARE c CURSOR FOR SELECT a, b FROM cr;
+DECLARE CURSOR
+MOVE ALL IN c;
+MOVE 24000
+FETCH 1 FROM c;
+ a | b 
+---+---
+(0 rows)
+
+FETCH BACKWARD 2 FROM c;
+ a  |   b   
+----+-------
+  0 | first
+ 19 | new19
+(2 rows)
+
+MOVE FIRST IN c;
+MOVE 1
+MOVE BACKWARD ALL IN c;
+MOVE 0
+FETCH 2 FROM c;
+ a  |  b  
+----+-----
+ 20 | b20
+ 21 | b21
+(2 rows)
+
+MOVE 14000 IN c;
+MOVE 14000
+MOVE BACKWARD ALL IN c;
+MOVE 14001
+FETCH 1 FROM c;
+ a  |  b  
+----+-----
+ 20 | b20
+(1 row)
+
+MOVE 14000 IN c;
+MOVE 14000
+FETCH 0 FROM c;
+   a   |   b    
+-------+--------
+ 14020 | b14020
+(1 row)
+
+FETCH RELATIVE 0 FROM c;
+   a   |   b    
+-------+--------
+ 14020 | b14020
+(1 row)
+
+FETCH ABSOLUTE 14001 FROM c;
+   a   |   b    
+-------+--------
+ 14020 | b14020
+(1 row)
+
+MOVE 14000 IN c;
+MOVE 9999
+FETCH ABSOLUTE 5 FROM c;
+ a  |  b  
+----+-----
+ 24 | b24
+(1 row)
+
+ROLLBACK;
+ROLLBACK
+-- the current row
+BEGIN;
+BEGIN
+DECLARE c CURSOR FOR SELECT a FROM cr;
+DECLARE CURSOR
+MOVE 13000 IN c;
+MOVE 13000
+MOVE 1 IN c;
+MOVE 1
+UPDATE cr SET b = 'here' WHERE CURRENT OF c;
+UPDATE 1
+FETCH PRIOR FROM c;
+   a   
+-------
+ 13000
+(1 row)
+
+UPDATE cr SET b = 'before' WHERE CURRENT OF c;
+UPDATE 1
+SELECT * FROM cr WHERE b IN ('here', 'before') ORDER BY a;
+   a   |   b    
+-------+--------
+ 13000 | before
+ 13001 | here
+(2 rows)
+
+ROLLBACK;
+ROLLBACK
+-- a held cursor has all rows
+BEGIN;
+BEGIN
+DECLARE c CURSOR WITH HOLD FOR SELECT a, b FROM cr;
+DECLARE CURSOR
+MOVE 13000 IN c;
+MOVE 13000
+MOVE 1000 IN c;
+MOVE 1000
+COMMIT;
+COMMIT
+TRUNCATE cr;
+TRUNCATE TABLE
+FETCH 1 FROM c;
+   a   |   b    
+-------+--------
+ 14001 | b14001
+(1 row)
+
+FETCH ABSOLUTE 2 FROM c;
+ a | b  
+---+----
+ 2 | b2
+(1 row)
+
+FETCH LAST FROM c;
+   a   |   b    
+-------+--------
+ 25000 | b25000
+(1 row)
+
+CLOSE c;
+CLOSE CURSOR
+-- each row is computed once if it can be another one
+INSERT INTO cr SELECT i FROM generate_series(1, 25000) i;
+INSERT 0 25000
+BEGIN;
+BEGIN
+DECLARE c SCROLL CURSOR FOR SELECT a, nextval('sq') FROM cr WHERE a % 5 > 0;
+DECLARE CURSOR
+MOVE 15000 IN c;
+MOVE 15000
+MOVE 1000 IN c;
+MOVE 1000
+SELECT last_value FROM sq;
+ last_value 
+------------
+      16000
+(1 row)
+
+COMMIT;
+COMMIT
+DROP TABLE cr;
+DROP TABLE
+DROP SEQUENCE sq;
+DROP SEQUENCE

@@ -498,6 +498,14 @@ func evalFastColumnRefErr(n *ExprNode, slot SlotView, ctx *Context, colIdx, widt
 	return Datum{}, &ExecError{Code: "XX000", Message: fmt.Sprintf("column ref %d out of slot range %d", colIdx, width)}
 }
 
+// column is the index of an ExprColumnRef, -1 for another node.
+func (n *ExprNode) column() int {
+	if n.Kind != ExprColumnRef {
+		return -1
+	}
+	return int(int32(binary.LittleEndian.Uint32(n.payload[:])))
+}
+
 // evalFastExpr evaluates the expression tree rooted at exprs[idx] against slot.
 //
 // Dispatches common kinds via integer switch (no interface type assertions)

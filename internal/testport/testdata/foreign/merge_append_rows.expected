@@ -1,0 +1,285 @@
+-- A Merge Append holds the first row of each input until it is used up.
+SET client_min_messages = warning;
+SET
+CREATE EXTENSION postgres_fdw;
+CREATE EXTENSION
+DO $$ BEGIN
+  FOR i IN 1..3 LOOP
+    EXECUTE format('CREATE SERVER s%s FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', port %L, dbname %L, async_capable ''true'', fetch_size ''7'')', i, current_setting('port'), current_database());
+    EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER s%s OPTIONS (user %L, password_required ''false'')', i, current_user);
+  END LOOP;
+END $$;
+DO
+CREATE SCHEMA r;
+CREATE SCHEMA
+create table r.a0(k numeric, v text, ts timestamp, c char(3), extra int); create table r.a1(like r.a0); create table r.a2(like r.a0);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table r.b0(k numeric, q numeric, w varchar(9), extra int); create table r.b1(like r.b0); create table r.b2(like r.b0);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table a(k numeric, v text, ts timestamp, c char(3), extra int) partition by hash(k); create table b(k numeric, q numeric, w varchar(9), extra int) partition by hash(k);
+CREATE TABLE
+CREATE TABLE
+DO $$ BEGIN
+  FOR i IN 0..2 LOOP
+    EXECUTE format('CREATE FOREIGN TABLE a%s PARTITION OF a FOR VALUES WITH (modulus 3, remainder %s) SERVER s%s OPTIONS (schema_name ''r'')', i, i, i+1);
+    EXECUTE format('CREATE FOREIGN TABLE b%s PARTITION OF b FOR VALUES WITH (modulus 3, remainder %s) SERVER s%s OPTIONS (schema_name ''r'')', i, i, i+1);
+  END LOOP;
+END $$;
+DO
+insert into a select g, 'v'||g%9, timestamp '2020-01-01' + g * interval '1 hour', chr(97+g%5), g from generate_series(1,200) g; insert into a select g, repeat('y', g*50), null, null, g+1000 from generate_series(1,40) g; insert into a values (null,null,null,null,-1);
+INSERT 0 200
+INSERT 0 40
+INSERT 0 1
+insert into b select g%60, g*1.5, 'w'||g, g from generate_series(1,200) g;
+INSERT 0 200
+create table p(k int, t text, n numeric, w text) partition by range(k);
+CREATE TABLE
+create table p1 partition of p for values from (0) to (100); create table p2 partition of p for values from (100) to (200); create table p3 partition of p for values from (200) to (1000);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+insert into p select g%300, 't'||g%37, 1e25+g, repeat('z', g%60) from generate_series(1,3000) g;
+INSERT 0 3000
+create index on p(t, k); analyze p; analyze a; analyze b;
+CREATE INDEX
+ANALYZE
+ANALYZE
+ANALYZE
+set enable_hashagg = off; set enable_partitionwise_aggregate = off; set max_parallel_workers_per_gather = 0;
+SET
+SET
+SET
+explain (costs off) select v, count(*), min(ts), sum(k), max(c) from a group by v;
+             QUERY PLAN             
+------------------------------------
+ GroupAggregate
+   Group Key: a.v
+   ->  Merge Append
+         Sort Key: a.v
+         ->  Foreign Scan on a0 a_1
+         ->  Foreign Scan on a1 a_2
+         ->  Foreign Scan on a2 a_3
+(7 rows)
+
+select left(v,5), length(v), count(*), min(ts), sum(k), max(c), max(extra) from a group by v order by v collate "C";
+ left  | length | count |         min         | sum  | max | max  
+-------+--------+-------+---------------------+------+-----+------
+ v0    |      2 |    22 | 2020-01-01 09:00:00 | 2277 | e   |  198
+ v1    |      2 |    23 | 2020-01-01 01:00:00 | 2300 | e   |  199
+ v2    |      2 |    23 | 2020-01-01 02:00:00 | 2323 | e   |  200
+ v3    |      2 |    22 | 2020-01-01 03:00:00 | 2145 | e   |  192
+ v4    |      2 |    22 | 2020-01-01 04:00:00 | 2167 | e   |  193
+ v5    |      2 |    22 | 2020-01-01 05:00:00 | 2189 | e   |  194
+ v6    |      2 |    22 | 2020-01-01 06:00:00 | 2211 | e   |  195
+ v7    |      2 |    22 | 2020-01-01 07:00:00 | 2233 | e   |  196
+ v8    |      2 |    22 | 2020-01-01 08:00:00 | 2255 | e   |  197
+ yyyyy |     50 |     1 |                     |    1 |     | 1001
+ yyyyy |    100 |     1 |                     |    2 |     | 1002
+ yyyyy |    150 |     1 |                     |    3 |     | 1003
+ yyyyy |    200 |     1 |                     |    4 |     | 1004
+ yyyyy |    250 |     1 |                     |    5 |     | 1005
+ yyyyy |    300 |     1 |                     |    6 |     | 1006
+ yyyyy |    350 |     1 |                     |    7 |     | 1007
+ yyyyy |    400 |     1 |                     |    8 |     | 1008
+ yyyyy |    450 |     1 |                     |    9 |     | 1009
+ yyyyy |    500 |     1 |                     |   10 |     | 1010
+ yyyyy |    550 |     1 |                     |   11 |     | 1011
+ yyyyy |    600 |     1 |                     |   12 |     | 1012
+ yyyyy |    650 |     1 |                     |   13 |     | 1013
+ yyyyy |    700 |     1 |                     |   14 |     | 1014
+ yyyyy |    750 |     1 |                     |   15 |     | 1015
+ yyyyy |    800 |     1 |                     |   16 |     | 1016
+ yyyyy |    850 |     1 |                     |   17 |     | 1017
+ yyyyy |    900 |     1 |                     |   18 |     | 1018
+ yyyyy |    950 |     1 |                     |   19 |     | 1019
+ yyyyy |   1000 |     1 |                     |   20 |     | 1020
+ yyyyy |   1050 |     1 |                     |   21 |     | 1021
+ yyyyy |   1100 |     1 |                     |   22 |     | 1022
+ yyyyy |   1150 |     1 |                     |   23 |     | 1023
+ yyyyy |   1200 |     1 |                     |   24 |     | 1024
+ yyyyy |   1250 |     1 |                     |   25 |     | 1025
+ yyyyy |   1300 |     1 |                     |   26 |     | 1026
+ yyyyy |   1350 |     1 |                     |   27 |     | 1027
+ yyyyy |   1400 |     1 |                     |   28 |     | 1028
+ yyyyy |   1450 |     1 |                     |   29 |     | 1029
+ yyyyy |   1500 |     1 |                     |   30 |     | 1030
+ yyyyy |   1550 |     1 |                     |   31 |     | 1031
+ yyyyy |   1600 |     1 |                     |   32 |     | 1032
+ yyyyy |   1650 |     1 |                     |   33 |     | 1033
+ yyyyy |   1700 |     1 |                     |   34 |     | 1034
+ yyyyy |   1750 |     1 |                     |   35 |     | 1035
+ yyyyy |   1800 |     1 |                     |   36 |     | 1036
+ yyyyy |   1850 |     1 |                     |   37 |     | 1037
+ yyyyy |   1900 |     1 |                     |   38 |     | 1038
+ yyyyy |   1950 |     1 |                     |   39 |     | 1039
+ yyyyy |   2000 |     1 |                     |   40 |     | 1040
+       |        |     1 |                     |      |     |   -1
+(50 rows)
+
+explain (costs off) select k, count(*) from a group by k;
+             QUERY PLAN             
+------------------------------------
+ GroupAggregate
+   Group Key: a.k
+   ->  Merge Append
+         Sort Key: a.k
+         ->  Foreign Scan on a0 a_1
+         ->  Foreign Scan on a1 a_2
+         ->  Foreign Scan on a2 a_3
+(7 rows)
+
+select count(*), sum(c), md5(string_agg(x::text, ',' order by x::text)) from (select k, count(*) c, min(v), max(v), sum(extra) from a group by k) x;
+ count | sum |               md5                
+-------+-----+----------------------------------
+   201 | 241 | 79cd8709c1cc192da3f36f9b53c58685
+(1 row)
+
+select t, count(*), sum(n), max(w), min(k) from p group by t order by t collate "C" limit 5;
+  t  | count |             sum             |                             max                             | min 
+-----+-------+-----------------------------+-------------------------------------------------------------+-----
+ t0  |    81 | 810000000000000000000122877 | zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz |   1
+ t1  |    82 | 820000000000000000000122959 | zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz |   1
+ t10 |    81 | 810000000000000000000120690 | zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz |   2
+ t11 |    81 | 810000000000000000000120771 | zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz |   3
+ t12 |    81 | 810000000000000000000120852 | zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz |   0
+(5 rows)
+
+select count(*), md5(string_agg(x::text, ',' order by x::text)) from (select t, k, count(*) c, sum(n), max(w), min(t||w) from p group by t, k) x;
+ count |               md5                
+-------+----------------------------------
+  3000 | 952eec8c807df1995bda30fe0daf773b
+(1 row)
+
+-- grouped by an expression and with columns that depend on the key
+select t||'x', max(w), count(*) from p group by 1 order by (t||'x') collate "C" limit 3;
+ ?column? |                             max                             | count 
+----------+-------------------------------------------------------------+-------
+ t0x      | zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz |    81
+ t10x     | zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz |    81
+ t11x     | zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz |    81
+(3 rows)
+
+-- whoever keeps the rows has to copy them
+select t, array_agg(w||k order by k, w), count(distinct w) from p where k < 12 group by t order by t collate "C" limit 4;
+  t  |                array_agg                 | count 
+-----+------------------------------------------+-------
+ t0  | {z1,zzzzz5,zzzzzzzzz9}                   |     3
+ t1  | {z1,zz2,zzzzzz6,zzzzzzzzzz10}            |     4
+ t10 | {zz2,zzzzzz6,zzzzzzzzzz10,zzzzzzzzzzz11} |     4
+ t11 | {zzz3,zzzzzzz7,zzzzzzzzzzz11}            |     3
+(4 rows)
+
+select left(v,3), string_agg(c, '' order by extra) from a where extra < 30 group by v order by v collate "C";
+ left | string_agg 
+------+------------
+ v0   | edc
+ v1   | baed
+ v2   | cbae
+ v3   | dcb
+ v4   | edc
+ v5   | aed
+ v6   | bae
+ v7   | cba
+ v8   | dcb
+      | 
+(10 rows)
+
+select md5(string_agg(x::text, '')) from (select k, t, w, n from p order by t collate "C", k, n) x;
+               md5                
+----------------------------------
+ 5f145bcd91677f37b09e8d7d08e84059
+(1 row)
+
+select k, v, lag(v) over (order by extra), first_value(v) over (order by extra) from a where extra < 8 order by extra;
+ k | v  | lag | first_value 
+---+----+-----+-------------
+   |    |     | 
+ 1 | v1 |     | 
+ 2 | v2 | v1  | 
+ 3 | v3 | v2  | 
+ 4 | v4 | v3  | 
+ 5 | v5 | v4  | 
+ 6 | v6 | v5  | 
+ 7 | v7 | v6  | 
+(8 rows)
+
+set enable_hashjoin = off; set enable_nestloop = off;
+SET
+SET
+select count(*), sum(q), md5(string_agg(a.k||coalesce(left(v,9),'-')||w, ',' order by a.extra, b.extra)) from a join b using (k);
+ count |   sum   |               md5                
+-------+---------+----------------------------------
+   337 | 49815.0 | 14ce171d385b5a191f05ee2434dc347c
+(1 row)
+
+select count(*), sum(n), md5(string_agg(x.t||x.w||y.w, ',' order by x.n, y.n)) from p x join p y using (t, k, n);
+ count |              sum              |               md5                
+-------+-------------------------------+----------------------------------
+  3000 | 30000000000000000000004501500 | bb2ab6118cbd242b89af9dd6262425e6
+(1 row)
+
+reset enable_hashjoin; reset enable_nestloop;
+RESET
+RESET
+-- joins below the merge
+set enable_partitionwise_join = on;
+SET
+select x.t, count(*), max(x.w||y.w), sum(x.n) from p x join p y on x.k = y.k and x.n = y.n group by x.t order by x.t collate "C" limit 4;
+  t  | count |                                                          max                                                           |             sum             
+-----+-------+------------------------------------------------------------------------------------------------------------------------+-----------------------------
+ t0  |    81 | zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz | 810000000000000000000122877
+ t1  |    82 | zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz | 820000000000000000000122959
+ t10 |    81 | zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz | 810000000000000000000120690
+ t11 |    81 | zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz | 810000000000000000000120771
+(4 rows)
+
+begin; declare mc scroll cursor for select extra, left(v,6), k from a order by extra; fetch 3 from mc; fetch absolute 190 from mc; fetch backward 2 from mc; fetch 3 from mc; commit;
+BEGIN
+DECLARE CURSOR
+ extra | left | k 
+-------+------+---
+    -1 |      |  
+     1 | v1   | 1
+     2 | v2   | 2
+(3 rows)
+
+ extra | left |  k  
+-------+------+-----
+   189 | v0   | 189
+(1 row)
+
+ extra | left |  k  
+-------+------+-----
+   188 | v8   | 188
+   187 | v7   | 187
+(2 rows)
+
+ extra | left |  k  
+-------+------+-----
+   188 | v8   | 188
+   189 | v0   | 189
+   190 | v1   | 190
+(3 rows)
+
+COMMIT
+select * from (select k, t, n from p order by n limit 3) x union all (select 0, 'c', 1);
+ k | t  |             n              
+---+----+----------------------------
+ 1 | t1 | 10000000000000000000000001
+ 2 | t2 | 10000000000000000000000002
+ 3 | t3 | 10000000000000000000000003
+ 0 | c  |                          1
+(4 rows)
+
+select (select max(v) from a where a.k = g) from generate_series(1,3) g;
+                                                                          max                                                                           
+--------------------------------------------------------------------------------------------------------------------------------------------------------
+ yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+ yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+ yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+(3 rows)
+
