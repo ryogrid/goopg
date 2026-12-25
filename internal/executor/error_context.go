@@ -336,6 +336,9 @@ func (f *plpgsqlFrame) assignError(ctx *Context, e parser.Expr, err error) error
 	if lerr != nil {
 		return ctx.withErrContext(err)
 	}
+	if _, ok := pe.(*optimizer.StringConst); !ok && strings.HasPrefix(ee.Message, "malformed array literal") {
+		return ctx.withErrContext(err) // a number has no cast to an array, so it goes through text at run
+	}
 	out := *ee
 	out.Pos = 0
 	// The cast to a length or precision comes after the input function.

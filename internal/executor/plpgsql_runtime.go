@@ -3132,7 +3132,7 @@ func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (d Datum
 		// bodies included) bind to the frame's current values, as PG's
 		// parameters do (M0146-0072).
 		src := frame.sources[e]
-		if n := len(sq.Inner.Targets); src.Query && n > 1 {
+		if n := len(sq.Inner.Targets); src.Query && n != 1 {
 			if src.Assign {
 				return Datum{}, nil, t, frame.asQuery(ctx, e, func() error {
 					return &ExecError{Code: "42601", Message: fmt.Sprintf("assignment source returned %d columns", n)}
@@ -3824,6 +3824,13 @@ func plpgsqlAssignCoerce(v Datum, typ catalog.Type, pos int, subject string, ctx
 func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *Context) (Datum, error) {
 	if out, done, err := coerceDomains(ctx, v, typ, false, 0); done || err != nil {
 		return out, err
+	}
+	switch v.Kind { // arrays are KindString, so this goes through text
+	case KindInt, KindBool, KindNumeric, KindTime:
+		if typ.IsArray {
+			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed array literal: \"%s\"", OutputText(ctx, catalog.Type{}, v)),
+				Detail: "Array value must start with \"{\" or dimension information."}
+		}
 	}
 	if len(typ.Args) > 0 && !v.IsNull() && !typ.IsArray && isTextTypeName(typ.Name) {
 		text, err := coerceTextLikeDatum(typ, v)

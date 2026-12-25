@@ -308,7 +308,10 @@ func referencedType(ctx *Context, d *plpgsql.Declaration, param func(name string
 		}
 	}
 	if d.Type.IsArray {
-		t.IsArray = true
+		elem := t
+		if t.IsArray = true; functionCatalog(ctx).TypeOID(t) == 0 {
+			return fail("42704", "could not find array type for data type %s", functionCatalog(ctx).FormatTypeBE(functionCatalog(ctx).TypeOID(elem)))
+		}
 	}
 	return t, nil
 }
