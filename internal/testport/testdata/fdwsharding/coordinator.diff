@@ -120,11 +120,10 @@
 #### 166 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.line, n.note FROM orders o JOIN items i USING (oid) LEFT JOIN notes n USING (oid) WHERE o.cust = 10 ORDER BY 1, 2;
  Merge Append
--  Sort Key: o.oid, i.line
-+  Sort Key: i.oid, i.line
+   Sort Key: o.oid, i.line
    ->  Merge Join
 -        Output: o_1.oid, i_1.line, n_1.note
-+        Output: o_1.oid, i_1.line, i_1.oid
++        Output: o_1.oid, i_1.line
          Merge Cond: (i_1.oid = o_1.oid)
          ->  Foreign Scan on public.items_1 i_1
                Output: i_1.line, i_1.oid
@@ -138,7 +137,7 @@
                      Remote SQL: SELECT r6.oid, r12.note FROM (public.orders r6 LEFT JOIN public.notes r12 ON (((r6.oid = r12.oid)))) WHERE ((r6.cust = 10))
    ->  Merge Join
 -        Output: o_2.oid, i_2.line, n_2.note
-+        Output: o_2.oid, i_2.line, i_2.oid
++        Output: o_2.oid, i_2.line
          Merge Cond: (i_2.oid = o_2.oid)
          ->  Foreign Scan on public.items_2 i_2
                Output: i_2.line, i_2.oid
@@ -152,7 +151,7 @@
                      Remote SQL: SELECT r7.oid, r13.note FROM (public.orders r7 LEFT JOIN public.notes r13 ON (((r7.oid = r13.oid)))) WHERE ((r7.cust = 10))
    ->  Merge Join
 -        Output: o_3.oid, i_3.line, n_3.note
-+        Output: o_3.oid, i_3.line, i_3.oid
++        Output: o_3.oid, i_3.line
          Merge Cond: (i_3.oid = o_3.oid)
          ->  Foreign Scan on public.items_3 i_3
                Output: i_3.line, i_3.oid
@@ -2384,13 +2383,11 @@
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.line FROM orders o JOIN items i USING (oid) ORDER BY o.oid, i.line LIMIT 5;
  Limit
 -  Output: o.oid, i.line
-+  Output: o.oid, o.region, o.cust
++  Output: o.oid, o.region
    ->  Merge Append
--        Sort Key: o.oid, i.line
-+        Sort Key: i.oid, i.line
+         Sort Key: o.oid, i.line
          ->  Merge Join
--              Output: o_1.oid, i_1.line
-+              Output: o_1.oid, i_1.line, i_1.oid
+               Output: o_1.oid, i_1.line
                Merge Cond: (i_1.oid = o_1.oid)
                ->  Foreign Scan on public.items_1 i_1
                      Output: i_1.line, i_1.oid
@@ -2401,8 +2398,7 @@
                            Output: o_1.oid
                            Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
          ->  Merge Join
--              Output: o_2.oid, i_2.line
-+              Output: o_2.oid, i_2.line, i_2.oid
+               Output: o_2.oid, i_2.line
                Merge Cond: (i_2.oid = o_2.oid)
                ->  Foreign Scan on public.items_2 i_2
                      Output: i_2.line, i_2.oid
@@ -2413,8 +2409,7 @@
                            Output: o_2.oid
                            Remote SQL: SELECT oid FROM public.orders ORDER BY oid ASC NULLS LAST
          ->  Merge Join
--              Output: o_3.oid, i_3.line
-+              Output: o_3.oid, i_3.line, i_3.oid
+               Output: o_3.oid, i_3.line
                Merge Cond: (i_3.oid = o_3.oid)
                ->  Foreign Scan on public.items_3 i_3
                      Output: i_3.line, i_3.oid
