@@ -404,7 +404,7 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		ctx.rels = []scopeRel{{table: tbl, alias: "*VALUES*"}}
 	}
 
-	if err := resolveNamedWindowRefs(s); err != nil {
+	if err := ResolveNamedWindows(s); err != nil {
 		return err
 	}
 	if err := analyzeTargets(s.Targets, ctx); err != nil {
@@ -943,7 +943,7 @@ func analyzeTargets(targets []parser.ResTarget, ctx *scope) error {
 	return nil
 }
 
-// resolveNamedWindowRefs resolves every window reference in s — both a
+// ResolveNamedWindows resolves every window reference in s — both a
 // bare `OVER window_name` and a combining `OVER (window_name ...)` /
 // `WINDOW w2 AS (w1 ...)` form — against s.WindowClause (M0020 named-window
 // slice plus M0122-0004's combining-forms follow-up), merging the
@@ -958,14 +958,14 @@ func analyzeTargets(targets []parser.ResTarget, ctx *scope) error {
 // ("window %q does not exist") for a name with no matching (already
 // registered) WINDOW clause item, and 42P20 for a duplicate name or an
 // invalid override (see mergeWindowDef).
-func resolveNamedWindowRefs(s *parser.SelectStmt) error {
+func ResolveNamedWindows(s *parser.SelectStmt) error {
 	defs := make(map[string]*parser.WindowDef, len(s.WindowClause))
 	for _, nw := range s.WindowClause {
 		lname := nw.Name
 		if _, dup := defs[lname]; dup {
 			return analyzeError(nw.Def.Pos(), "42P20", fmt.Sprintf("window %q is already defined", nw.Name))
 		}
-		if nw.Def.RefName != "" {
+		if nw.Def.RefName != "" && !nw.Def.Resolved {
 			// A WINDOW-clause entry may only reference an EARLIER entry in
 			// the same clause (mirrors parse_clause.c's transformWindowDefinitions,
 			// which looks up refname in the windows already processed) — a
@@ -981,27 +981,29 @@ func resolveNamedWindowRefs(s *parser.SelectStmt) error {
 		}
 		defs[lname] = nw.Def
 	}
-	for _, rt := range s.Targets {
-		if err := resolveWindowRefsInExpr(rt.Expr, defs); err != nil {
-			return err
+	var err error
+	resolve := func(e parser.Expr) {
+		if err == nil {
+			exprHasCall(e, func(fc *parser.FuncCall) bool {
+				err = resolveWindowRef(fc, defs)
+				return err != nil
+			})
 		}
+	}
+	for _, rt := range s.Targets {
+		resolve(rt.Expr)
 	}
 	for _, g := range s.GroupBy {
-		if err := resolveWindowRefsInExpr(g, defs); err != nil {
-			return err
-		}
+		resolve(g)
 	}
-	if s.Having != nil {
-		if err := resolveWindowRefsInExpr(s.Having, defs); err != nil {
-			return err
-		}
-	}
+	resolve(s.Having)
 	for _, sb := range s.OrderBy {
-		if err := resolveWindowRefsInExpr(sb.Expr, defs); err != nil {
-			return err
-		}
+		resolve(sb.Expr)
 	}
-	return nil
+	for _, e := range s.DistinctOn {
+		resolve(e)
+	}
+	return err
 }
 
 // mergeWindowDef applies windef's reference to refwc (SQL:2008 7.11 <window
@@ -1038,97 +1040,27 @@ func mergeWindowDef(windef *parser.WindowDef, refwc *parser.WindowDef, isNamedWi
 		}
 		return analyzeErrorWithHint(windef.Pos(), "42P20", msg, "Omit the parentheses in this OVER clause.")
 	}
+	windef.Resolved = true
 	return nil
 }
 
-// resolveWindowRefsInExpr mirrors exprHasWindowFunc's traversal shape
-// (pattern_sibling_paths_must_agree) but resolves a bare `OVER name`
-// reference against defs instead of merely detecting a window func's
-// presence.
-func resolveWindowRefsInExpr(e parser.Expr, defs map[string]*parser.WindowDef) error {
-	switch x := e.(type) {
-	case *parser.BinaryOp:
-		if err := resolveWindowRefsInExpr(x.Left, defs); err != nil {
-			return err
-		}
-		return resolveWindowRefsInExpr(x.Right, defs)
-	case *parser.UnaryOp:
-		return resolveWindowRefsInExpr(x.Operand, defs)
-	case *parser.CastExpr:
-		return resolveWindowRefsInExpr(x.Operand, defs)
-	case *parser.ExtractExpr:
-		return resolveWindowRefsInExpr(x.Source, defs)
-	case *parser.CaseExpr:
-		if x.Operand != nil {
-			if err := resolveWindowRefsInExpr(x.Operand, defs); err != nil {
-				return err
-			}
-		}
-		for _, w := range x.Whens {
-			if err := resolveWindowRefsInExpr(w.When, defs); err != nil {
-				return err
-			}
-			if err := resolveWindowRefsInExpr(w.Then, defs); err != nil {
-				return err
-			}
-		}
-		if x.Else != nil {
-			return resolveWindowRefsInExpr(x.Else, defs)
-		}
-		return nil
-	case *parser.IsNullExpr:
-		return resolveWindowRefsInExpr(x.Operand, defs)
-	case *parser.IsBoolExpr:
-		return resolveWindowRefsInExpr(x.Operand, defs)
-	case *parser.CollateExpr:
-		return resolveWindowRefsInExpr(x.Operand, defs)
-	case *parser.FieldSelect:
-		return resolveWindowRefsInExpr(x.Arg, defs)
-	case *parser.IsDistinctFromExpr:
-		if err := resolveWindowRefsInExpr(x.Left, defs); err != nil {
-			return err
-		}
-		return resolveWindowRefsInExpr(x.Right, defs)
-	case *parser.InExpr:
-		if err := resolveWindowRefsInExpr(x.Operand, defs); err != nil {
-			return err
-		}
-		for _, v := range x.List {
-			if err := resolveWindowRefsInExpr(v, defs); err != nil {
-				return err
-			}
-		}
-		return nil
-	case *parser.FuncCall:
-		if x.Over != nil && x.Over.RefName != "" {
-			def, ok := defs[x.Over.RefName]
-			if !ok {
-				return analyzeError(x.Over.Pos(), "42704", fmt.Sprintf("window %q does not exist", x.Over.RefName))
-			}
-			if x.Over.IsBareRef {
-				// Bare `OVER name` (no parens) is a transparent alias —
-				// parser guarantees no own PartitionBy/OrderBy/Frame, so
-				// this reuses def's fully-merged fields wholesale with none
-				// of mergeWindowDef's override validation (matches
-				// parse_agg.c's transformWindowFuncCall bare-name lookup,
-				// which never calls transformWindowDefinitions for this
-				// case at all).
-				x.Over.PartitionBy = def.PartitionBy
-				x.Over.OrderBy = def.OrderBy
-				x.Over.Frame = def.Frame
-			} else if err := mergeWindowDef(x.Over, def, false); err != nil {
-				return err
-			}
-		}
-		for _, a := range x.Args {
-			if err := resolveWindowRefsInExpr(a, defs); err != nil {
-				return err
-			}
-		}
-		return nil
-	default:
+// resolveWindowRef copies the window that the OVER of fc names, if any.
+func resolveWindowRef(fc *parser.FuncCall, defs map[string]*parser.WindowDef) error {
+	if fc.Over == nil || fc.Over.RefName == "" || fc.Over.Resolved {
 		return nil
 	}
+	def, ok := defs[fc.Over.RefName]
+	if !ok {
+		return analyzeError(fc.Over.Pos(), "42704", fmt.Sprintf("window %q does not exist", fc.Over.RefName))
+	}
+	if !fc.Over.IsBareRef {
+		return mergeWindowDef(fc.Over, def, false)
+	}
+	// Bare `OVER name` is a transparent alias, without the checks of
+	// mergeWindowDef (transformWindowFuncCall).
+	fc.Over.PartitionBy, fc.Over.OrderBy, fc.Over.Frame = def.PartitionBy, def.OrderBy, def.Frame
+	fc.Over.Resolved = true
+	return nil
 }
 
 func exprHasWindowFunc(e parser.Expr) bool {
@@ -1883,7 +1815,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if err != nil {
 				return catalog.Type{}, err
 			}
-			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
+			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !isMoneyType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
 				return catalog.Type{}, noFunction(x, scopeCatalog(ctx), argTyp)
 			}
 			if argTyp.Name == "unknown" {
@@ -2108,7 +2040,7 @@ func analyzeWindowFuncCall(x *parser.FuncCall, ctx *scope) (catalog.Type, error)
 		case "count":
 			retType = catalog.Type{Name: "int8"}
 		case "sum":
-			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
+			if !isNumericLike(argTyp) && !isIntervalType(argTyp) && !isMoneyType(argTyp) && !userCastFrom(scopeCatalog(ctx), argTyp) {
 				return catalog.Type{}, noFunction(x, scopeCatalog(ctx), argTyp)
 			}
 			if argTyp.Name == "unknown" {
@@ -2459,20 +2391,14 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 	}
 
 	var found *catalog.Type
+	unknown := false // a data-modifying WITH query has no columns here; the planner knows them
 	for _, rel := range ctx.rels {
 		if rel.qualifiedOnly {
 			continue
 		}
 		col, ok := lookupColumn(rel.table, x.Column)
 		if !ok {
-			// DML CTE tables have no columns registered; accept any unqualified column ref.
-			if rel.table.IsDMLCTE {
-				if found != nil {
-					return catalog.Type{}, false, analyzeError(x.Pos(), "42702", fmt.Sprintf("column reference %q is ambiguous", x.Column))
-				}
-				t := catalog.Type{}
-				found = &t
-			}
+			unknown = unknown || rel.table.IsDMLCTE
 			continue
 		}
 		// Skip USING-hidden columns from right side of JOIN USING. M0097-0003.
@@ -2494,6 +2420,9 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 		}
 		t := col.Type
 		found = &t
+	}
+	if found == nil && unknown {
+		found = &catalog.Type{}
 	}
 	if found == nil {
 		// Unqualified system column: ambiguous if more than one relation of
@@ -4535,6 +4464,7 @@ func arrayConstructorType(elems []catalog.Type) catalog.Type {
 func isIntervalType(t catalog.Type) bool {
 	return strings.EqualFold(t.Name, "interval") && !t.IsArray
 }
+func isMoneyType(t catalog.Type) bool { return strings.EqualFold(t.Name, "money") && !t.IsArray }
 
 // rowFields are the columns that `(e).*` stands for, as ExpandRowReference finds
 // them; false if the type of e is not known here.

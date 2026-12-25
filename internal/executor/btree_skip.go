@@ -117,11 +117,11 @@ func (e *btreeSkipEnum) reset(done bool) {
 
 // cursorAt re-aims *spare (allocating it on first use) at lo: the descent
 // NewScanCursor performs, without a cursor allocation per descent.
-func cursorAt(spare **nbtree.ScanCursor, tree *nbtree.BTree, lo []byte, loExcl bool, leafFilter func(storage.BlockNumber) bool) (*nbtree.ScanCursor, error) {
+func cursorAt(spare **nbtree.ScanCursor, tree *nbtree.BTree, lo []byte, loExcl bool, shared *nbtree.ParallelScan) (*nbtree.ScanCursor, error) {
 	if *spare == nil {
 		*spare = new(nbtree.ScanCursor)
 	}
-	if err := tree.ResetScanCursor(*spare, lo, nil, loExcl, false, leafFilter); err != nil {
+	if err := tree.ResetScanCursor(*spare, lo, nil, loExcl, false, shared); err != nil {
 		return nil, err
 	}
 	return *spare, nil
@@ -531,12 +531,12 @@ func skipLookAhead(cur *nbtree.ScanCursor, tree *nbtree.BTree, probe []byte, slo
 //
 // more is false once the walk is exhausted (or emit stopped it).
 func (e *btreeSkipEnum) walkLeaf(ctx *Context, tree *nbtree.BTree, idx *catalog.Index, s, pos int, op string,
-	leafFilter func(storage.BlockNumber) bool, emit func(key []byte, ptr storage.ItemPointer, p nbtree.ScanPos) (bool, error)) (more bool, err error) {
+	pidx *parallelIndexScanState, emit func(key []byte, ptr storage.ItemPointer, p nbtree.ScanPos) (bool, error)) (more bool, err error) {
 	if e.done {
 		return false, nil
 	}
 	if e.walkCur == nil {
-		cur, cerr := cursorAt(&e.walkSpare, tree, e.seek, e.seekExcl, leafFilter)
+		cur, cerr := cursorAt(&e.walkSpare, tree, e.seek, e.seekExcl, pidx.scan(e.seek, nil, e.seekExcl, false))
 		if cerr != nil {
 			return false, &ExecError{Code: "XX000", Pos: pos, Message: cerr.Error()}
 		}
@@ -623,12 +623,7 @@ func (e *btreeSkipEnum) walkLeaf(ctx *Context, tree *nbtree.BTree, idx *catalog.
 		return false, &ExecError{Code: "XX000", Pos: pos, Message: nerr.Error()}
 	}
 	if jump != nil {
-		jc, cerr := cursorAt(&e.walkSpare, tree, jump, jumpExcl, leafFilter)
-		if cerr != nil {
-			return false, &ExecError{Code: "XX000", Pos: pos, Message: cerr.Error()}
-		}
-		e.walkCur = jc
-		return true, nil
+		return true, e.walkFrom(tree, jump, jumpExcl, pos)
 	}
 	if stopped || !ok {
 		e.done = true
@@ -645,12 +640,23 @@ func (e *btreeSkipEnum) walkLeaf(ctx *Context, tree *nbtree.BTree, idx *catalog.
 			target = e.gProbe
 		}
 		if target != nil {
-			cur, cerr := cursorAt(&e.walkSpare, tree, target, excl, leafFilter)
-			if cerr != nil {
-				return false, &ExecError{Code: "XX000", Pos: pos, Message: cerr.Error()}
-			}
-			e.walkCur = cur
+			return true, e.walkFrom(tree, target, excl, pos)
 		}
 	}
 	return true, nil
+}
+
+// walkFrom lets the walk go on at lo.
+func (e *btreeSkipEnum) walkFrom(tree *nbtree.BTree, lo []byte, loExcl bool, pos int) error {
+	cur, err := e.walkCur, error(nil)
+	if cur.Shared() {
+		err = cur.Jump(lo, loExcl)
+	} else {
+		cur, err = cursorAt(&e.walkSpare, tree, lo, loExcl, nil)
+	}
+	if err != nil {
+		return &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
+	}
+	e.walkCur = cur
+	return nil
 }

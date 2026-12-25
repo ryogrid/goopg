@@ -49,6 +49,10 @@ const fdwScanFile = "testdata/postgres_fdw_scan.txt"
 // fdwScanDiffers lists the steps whose output is not PostgreSQL's. The rows are
 // the same but where the reason says so.
 var fdwScanDiffers = differs(map[string][]string{
+	"a scan with the same value again keeps its rows": {
+		`SELECT l.a, x.b FROM loc l, LATERAL (SELECT b FROM small2 s WHERE s.a >= l.a ORDER BY a LIMIT 1) x`,
+		`SELECT l.a, x.b FROM loc l LEFT JOIN LATERAL (SELECT b FROM small2 s WHERE s.a = l.a OFFSET 0) x ON true`,
+	},
 	"EXPLAIN writes the filter or the join differently for local tables too": {
 		`\sql SELECT * FROM keyed k, ft1 WHERE k.b = 5 AND ft1.c2 = k.b AND k.a = ft1.c1`,
 	},

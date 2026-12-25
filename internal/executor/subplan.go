@@ -62,6 +62,8 @@ type subPlanHandle struct {
 	opOpen    bool // op has been Opened and not yet Closed
 	built     bool // op is non-nil and usable
 	forExists bool // apply the lockRowsOp maxDrain=1 EXISTS optimisation
+	// foreign ends the foreign scans of a plan whose operators stay.
+	foreign foreignScanOwner
 }
 
 // subPlanExprVolatile reports whether expression e (recursively,
@@ -157,6 +159,8 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 		switch x := node.(type) {
 		case *optimizer.Filter:
 			walk(x.Child)
+		case *optimizer.SubqueryScan: // a label
+			walk(x.Child)
 		case *optimizer.Project:
 			walk(x.Child)
 		case *optimizer.Aggregate:
@@ -193,6 +197,12 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 			cacheable = false
 			walk(x.Child)
 		case *optimizer.Join:
+			if kind == rescanReOpen {
+				kind = rescanCloseOpen
+			}
+			walk(x.Left)
+			walk(x.Right)
+		case *optimizer.SetOp:
 			if kind == rescanReOpen {
 				kind = rescanCloseOpen
 			}
@@ -252,6 +262,9 @@ func getSubPlanHandle(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 	if !ok {
 		kind, cacheable := classifySubPlan(plan, ctx)
 		h = &subPlanHandle{plan: plan, kind: kind, cacheable: cacheable, forExists: forExists}
+		if kind != rescanRebuild {
+			h.foreign.begin(ctx, appendForeignScans(nil, plan))
+		}
 		ctx.SubPlanHandles[key] = h
 	}
 	return h
@@ -317,6 +330,7 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 	case rescanCloseOpen:
 		stat.Rescans++
 		if h.opOpen {
+			keepHashTables(h.op, true)
 			_ = h.op.Close()
 			h.opOpen = false
 		}
@@ -353,8 +367,10 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 // close tears down the handle's operator (idempotent).
 func (h *subPlanHandle) close() {
 	if h.built && h.op != nil {
+		keepHashTables(h.op, false)
 		_ = h.op.Close()
 	}
+	h.foreign.end()
 	h.op = nil
 	h.built = false
 	h.opOpen = false

@@ -475,26 +475,26 @@
 -s1 < CLOSE c1
 -s1 < CLOSE c1
 -s1 < CLOSE c4
-+s1 < CLOSE c11
-+s1 < CLOSE c14
-+s1 < CLOSE c17
 +s1 < CLOSE c2
-+s1 < CLOSE c20
-+s1 < CLOSE c23
-+s1 < CLOSE c26
-+s1 < CLOSE c29
-+s1 < CLOSE c32
-+s1 < CLOSE c35
-+s1 < CLOSE c38
-+s1 < CLOSE c41
-+s1 < CLOSE c44
-+s1 < CLOSE c47
-+s1 < CLOSE c5
-+s1 < CLOSE c50
-+s1 < CLOSE c53
-+s1 < CLOSE c56
-+s1 < CLOSE c59
-+s1 < CLOSE c8
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
  s1 < COMMIT TRANSACTION
  s1 < FETCH 100 FROM c1
 -s1 < FETCH 100 FROM c1
@@ -517,26 +517,26 @@
 -s1 < FETCH 100 FROM c1
 -s1 < FETCH 100 FROM c1
 -s1 < FETCH 100 FROM c4
-+s1 < FETCH 100 FROM c11
-+s1 < FETCH 100 FROM c14
-+s1 < FETCH 100 FROM c17
 +s1 < FETCH 100 FROM c2
-+s1 < FETCH 100 FROM c20
-+s1 < FETCH 100 FROM c23
-+s1 < FETCH 100 FROM c26
-+s1 < FETCH 100 FROM c29
-+s1 < FETCH 100 FROM c32
-+s1 < FETCH 100 FROM c35
-+s1 < FETCH 100 FROM c38
-+s1 < FETCH 100 FROM c41
-+s1 < FETCH 100 FROM c44
-+s1 < FETCH 100 FROM c47
-+s1 < FETCH 100 FROM c5
-+s1 < FETCH 100 FROM c50
-+s1 < FETCH 100 FROM c53
-+s1 < FETCH 100 FROM c56
-+s1 < FETCH 100 FROM c59
-+s1 < FETCH 100 FROM c8
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s1 < bind: 
  s1 < bind: "1"
@@ -601,46 +601,46 @@
 -s2 < CLOSE c2
 -s2 < CLOSE c2
 +s1 < prepare: DECLARE c1 CURSOR FOR SELECT id FROM public.ref ORDER BY id ASC NULLS LAST
-+s1 < prepare: DECLARE c11 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c14 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c17 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
 +s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c20 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c23 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c26 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c29 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c32 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c35 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c38 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c41 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c44 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c47 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c5 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c50 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c53 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c56 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c59 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s1 < prepare: DECLARE c8 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < CLOSE c12
-+s2 < CLOSE c15
-+s2 < CLOSE c18
-+s2 < CLOSE c21
-+s2 < CLOSE c24
-+s2 < CLOSE c27
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
 +s2 < CLOSE c3
-+s2 < CLOSE c30
-+s2 < CLOSE c33
-+s2 < CLOSE c36
-+s2 < CLOSE c39
-+s2 < CLOSE c42
-+s2 < CLOSE c45
-+s2 < CLOSE c48
-+s2 < CLOSE c51
-+s2 < CLOSE c54
-+s2 < CLOSE c57
-+s2 < CLOSE c6
-+s2 < CLOSE c60
-+s2 < CLOSE c9
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
  s2 < COMMIT TRANSACTION
 -s2 < FETCH 100 FROM c2
 -s2 < FETCH 100 FROM c2
@@ -662,26 +662,26 @@
 -s2 < FETCH 100 FROM c2
 -s2 < FETCH 100 FROM c2
 -s2 < FETCH 100 FROM c2
-+s2 < FETCH 100 FROM c12
-+s2 < FETCH 100 FROM c15
-+s2 < FETCH 100 FROM c18
-+s2 < FETCH 100 FROM c21
-+s2 < FETCH 100 FROM c24
-+s2 < FETCH 100 FROM c27
 +s2 < FETCH 100 FROM c3
-+s2 < FETCH 100 FROM c30
-+s2 < FETCH 100 FROM c33
-+s2 < FETCH 100 FROM c36
-+s2 < FETCH 100 FROM c39
-+s2 < FETCH 100 FROM c42
-+s2 < FETCH 100 FROM c45
-+s2 < FETCH 100 FROM c48
-+s2 < FETCH 100 FROM c51
-+s2 < FETCH 100 FROM c54
-+s2 < FETCH 100 FROM c57
-+s2 < FETCH 100 FROM c6
-+s2 < FETCH 100 FROM c60
-+s2 < FETCH 100 FROM c9
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s2 < bind: "1"
  s2 < bind: "10"
@@ -743,46 +743,46 @@
 -s3 < CLOSE c3
 -s3 < CLOSE c3
 -s3 < CLOSE c3
-+s2 < prepare: DECLARE c12 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c15 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c18 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c21 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c24 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c27 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
 +s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c30 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c33 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c36 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c39 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c42 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c45 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c48 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c51 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c54 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c57 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c6 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c60 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s2 < prepare: DECLARE c9 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < CLOSE c10
-+s3 < CLOSE c13
-+s3 < CLOSE c16
-+s3 < CLOSE c19
-+s3 < CLOSE c22
-+s3 < CLOSE c25
-+s3 < CLOSE c28
-+s3 < CLOSE c31
-+s3 < CLOSE c34
-+s3 < CLOSE c37
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
 +s3 < CLOSE c4
-+s3 < CLOSE c40
-+s3 < CLOSE c43
-+s3 < CLOSE c46
-+s3 < CLOSE c49
-+s3 < CLOSE c52
-+s3 < CLOSE c55
-+s3 < CLOSE c58
-+s3 < CLOSE c61
-+s3 < CLOSE c7
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
  s3 < COMMIT TRANSACTION
 -s3 < FETCH 100 FROM c3
 -s3 < FETCH 100 FROM c3
@@ -804,26 +804,26 @@
 -s3 < FETCH 100 FROM c3
 -s3 < FETCH 100 FROM c3
 -s3 < FETCH 100 FROM c3
-+s3 < FETCH 100 FROM c10
-+s3 < FETCH 100 FROM c13
-+s3 < FETCH 100 FROM c16
-+s3 < FETCH 100 FROM c19
-+s3 < FETCH 100 FROM c22
-+s3 < FETCH 100 FROM c25
-+s3 < FETCH 100 FROM c28
-+s3 < FETCH 100 FROM c31
-+s3 < FETCH 100 FROM c34
-+s3 < FETCH 100 FROM c37
 +s3 < FETCH 100 FROM c4
-+s3 < FETCH 100 FROM c40
-+s3 < FETCH 100 FROM c43
-+s3 < FETCH 100 FROM c46
-+s3 < FETCH 100 FROM c49
-+s3 < FETCH 100 FROM c52
-+s3 < FETCH 100 FROM c55
-+s3 < FETCH 100 FROM c58
-+s3 < FETCH 100 FROM c61
-+s3 < FETCH 100 FROM c7
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s3 < bind: "1"
  s3 < bind: "10"
@@ -865,26 +865,26 @@
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c10 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c13 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c16 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c19 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c22 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c25 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c28 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c31 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c34 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c37 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
 +s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c40 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c43 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c46 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c49 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c52 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c55 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c58 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c61 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
-+s3 < prepare: DECLARE c7 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
 #### 430 async,output
 # EXPLAIN (VERBOSE, COSTS OFF) UPDATE orders SET region = lower(region) WHERE cust = 6 AND random() >= 0;
  Update on public.orders

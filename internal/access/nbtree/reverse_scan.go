@@ -42,13 +42,26 @@ type ReverseScanCursor struct {
 	// that neighbour (PG's lastcurrblkno).
 	validate bool
 	last     storage.BlockNumber
+	// shared has the position if this is a participant of a parallel scan.
+	shared *ParallelScan
 }
 
 // NewReverseScanCursor positions a backward scan of [lo, hi] (either bound
 // may be nil: unbounded) at the rightmost leaf that can hold an entry at or
-// below hi.
-func (bt *BTree) NewReverseScanCursor(lo, hi []byte, loExclusive, hiExclusive bool) (*ReverseScanCursor, error) {
-	c := &ReverseScanCursor{bt: bt, lo: lo, hi: hi, loExclusive: loExclusive, hiExclusive: hiExclusive}
+// below hi. With shared the first participant does that.
+func (bt *BTree) NewReverseScanCursor(lo, hi []byte, loExclusive, hiExclusive bool, shared *ParallelScan) (*ReverseScanCursor, error) {
+	c := &ReverseScanCursor{bt: bt, lo: lo, hi: hi, loExclusive: loExclusive, hiExclusive: hiExclusive, shared: shared}
+	if shared != nil {
+		return c, nil
+	}
+	if err := c.descend(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *ReverseScanCursor) descend() error {
+	bt, hi := c.bt, c.hi
 	var start storage.BlockNumber
 	var err error
 	if hi == nil {
@@ -57,7 +70,7 @@ func (bt *BTree) NewReverseScanCursor(lo, hi []byte, loExclusive, hiExclusive bo
 		start, err = bt.descendToLowerBound(hi, false)
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// Move right past every leaf whose high key is at or below hi: the
 	// entries equal to hi (or, for a prefix bound, sharing its prefix) can
@@ -68,7 +81,7 @@ func (bt *BTree) NewReverseScanCursor(lo, hi []byte, loExclusive, hiExclusive bo
 	for start != storage.InvalidBlockNumber {
 		slot, perr := bt.pinR(start)
 		if perr != nil {
-			return nil, perr
+			return perr
 		}
 		op := readOpaque(slot.Page())
 		next := op.Next
@@ -81,7 +94,7 @@ func (bt *BTree) NewReverseScanCursor(lo, hi []byte, loExclusive, hiExclusive bo
 		start = next
 	}
 	c.cur = start
-	return c, nil
+	return nil
 }
 
 // rightmostLeaf descends through each level's last downlink to the
@@ -136,47 +149,50 @@ func (bt *BTree) rightmostLeaf() (storage.BlockNumber, error) {
 // not) and ok=false once the scan is exhausted. If fn returns false or an
 // error, or the walk passes lo, the scan ends.
 func (c *ReverseScanCursor) Next(fn func(key []byte, ptr storage.ItemPointer, pos ScanPos) (bool, error)) (bool, error) {
+	if c.shared != nil {
+		return c.nextShared(fn)
+	}
+	slot, blk, prev, err := c.pinNext()
+	if slot == nil {
+		c.cur = storage.InvalidBlockNumber
+		return false, err
+	}
+	stop, ferr := c.bt.scanLeafItemsReverse(slot, blk, c.lo, c.hi, c.loExclusive, c.hiExclusive, fn)
+	c.bt.unpinR(slot)
+	if ferr != nil {
+		c.cur = storage.InvalidBlockNumber
+		return false, ferr
+	}
+	if stop {
+		c.cur = storage.InvalidBlockNumber
+	} else {
+		c.stepLeft(prev, blk)
+	}
+	return true, nil
+}
+
+// pinNext returns the leaf cur, or the first one to its left that has entries,
+// pinned and latched, with its number and its left link. nil if there is none.
+func (c *ReverseScanCursor) pinNext() (slot *storage.Slot, blk, prev storage.BlockNumber, err error) {
 	for c.cur != storage.InvalidBlockNumber {
-		var slot *storage.Slot
-		var err error
 		if c.validate {
 			slot, c.cur, err = c.bt.lockAndValidateLeft(c.cur, c.last)
-			if err != nil {
-				c.cur = storage.InvalidBlockNumber
-				return false, err
-			}
-			if slot == nil {
-				c.cur = storage.InvalidBlockNumber
-				return false, nil
-			}
-		} else if slot, err = c.bt.pinR(c.cur); err != nil {
-			c.cur = storage.InvalidBlockNumber
-			return false, err
+		} else {
+			slot, err = c.bt.pinR(c.cur)
+		}
+		if err != nil || slot == nil {
+			return nil, storage.InvalidBlockNumber, storage.InvalidBlockNumber, err
 		}
 		op := readOpaque(slot.Page())
-		blk := c.cur
-		prev := op.Prev
-		if op.isUnlinked() {
-			// A tombstone holds no entries: step left from it again
-			// (_bt_readnextpage's P_IGNORE arm).
-			c.bt.unpinR(slot)
-			c.stepLeft(prev, blk)
-			continue
+		if !op.isUnlinked() {
+			return slot, c.cur, op.Prev, nil
 		}
-		stop, ferr := c.bt.scanLeafItemsReverse(slot, blk, c.lo, c.hi, c.loExclusive, c.hiExclusive, fn)
+		// A tombstone holds no entries: step left from it again
+		// (_bt_readnextpage's P_IGNORE arm).
 		c.bt.unpinR(slot)
-		if ferr != nil {
-			c.cur = storage.InvalidBlockNumber
-			return false, ferr
-		}
-		if stop {
-			c.cur = storage.InvalidBlockNumber
-		} else {
-			c.stepLeft(prev, blk)
-		}
-		return true, nil
+		c.stepLeft(op.Prev, c.cur)
 	}
-	return false, nil
+	return nil, storage.InvalidBlockNumber, storage.InvalidBlockNumber, nil
 }
 
 // stepLeft aims the cursor at prev, the left link of the page just read

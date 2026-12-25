@@ -1021,6 +1021,9 @@ func planReadsParams(p Node) bool {
 	return found
 }
 
+// PlanReadsParams is planReadsParams for the executor.
+func PlanReadsParams(p Node) bool { return planReadsParams(p) }
+
 // Placed reports whether placeTargets made or moved the projection.
 func (n *Project) Placed() bool { return n.moved }
 

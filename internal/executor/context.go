@@ -264,6 +264,7 @@ type Context struct {
 	// statement-dispatch seam. Nil until a sublink executes with the
 	// engine enabled (GOOPG_SUBPLAN_RESCAN, default on).
 	SubPlanHandles map[optimizer.Expr]*subPlanHandle
+	scanOwners     []*foreignScanOwner
 
 	// SubPlanStats records, per sublink expression, what its
 	// evaluation actually cost during this statement. It exists

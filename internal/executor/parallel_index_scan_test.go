@@ -113,7 +113,7 @@ func TestParallelIndexScanIdentityWithRealGather(t *testing.T) {
 				seen[datumTestString(slot.Row()[0])]++
 				n++
 			}
-			claimed := g.pidx.claimedBlocks()
+			claimed := g.pidx.pages()
 			if err := op.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}

@@ -948,6 +948,9 @@ func histCmp(a, b, typeName string) int {
 	if ia, ib, ok := smallIntegers(a, b, typeName); ok {
 		return cmp.Compare(ia, ib)
 	}
+	if c, ok := compareISOTimes(a, b, typeName); ok {
+		return c
+	}
 	// bpchar ordering is truelen ordering (bpcharcmp, varchar.c:909):
 	// the stats-stamped bound is blank-padded and the literal is not,
 	// so trailing blanks must be stripped on both sides before any
@@ -1119,6 +1122,40 @@ func numericValue(s, typeName string) (float64, bool) {
 		return 0, false
 	}
 	return 0, false
+}
+
+// compareISOTimes compares dates and timestamps of the forms of isoTime, whose
+// order is that of their text.
+func compareISOTimes(a, b, typeName string) (int, bool) {
+	switch typeName {
+	case "date", "timestamp", "timestamp without time zone":
+	default:
+		return 0, false
+	}
+	if !hasISOForm(a) || !hasISOForm(b) {
+		return 0, false
+	}
+	if c := strings.Compare(a[:10], b[:10]); c != 0 || len(a) == len(b) {
+		return cmp.Or(c, strings.Compare(a, b)), true
+	}
+	const midnight = " 00:00:00"
+	if len(a) == 10 {
+		return strings.Compare(midnight, b[10:]), true
+	}
+	return strings.Compare(a[10:], midnight), true
+}
+
+func hasISOForm(s string) bool {
+	const form = "0000-00-00 00:00:00"
+	if len(s) != 10 && len(s) != len(form) {
+		return false
+	}
+	for i := range len(s) {
+		if form[i] == '0' && s[i]-'0' > 9 || form[i] != '0' && s[i] != form[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // isoTime reads YYYY-MM-DD and YYYY-MM-DD HH:MM:SS, as the statistics have them.

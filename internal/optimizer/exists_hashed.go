@@ -227,7 +227,7 @@ func hashedExistsIn(root Node) []*InExpr {
 func chooseSubPlans(root Node) {
 	forEachPlanNodeDeep(root, func(n Node) {
 		qual := func(e *Expr, row Schema) {
-			*e = chooseSubPlansOf(*e, row, 2*legacyDisplayCostOf(n).PlanRows)
+			*e = chooseSubPlansOf(*e, row, func() float64 { return 2 * legacyDisplayCostOf(n).PlanRows })
 		}
 		if x, ok := n.(*Filter); ok && x.Child != nil {
 			qual(&x.Predicate, x.Child.Output())
@@ -249,13 +249,14 @@ func chooseSubPlans(root Node) {
 		}
 		if x, ok := n.(*Project); ok && x.Child != nil {
 			for i := range x.Targets {
-				x.Targets[i] = chooseSubPlansOf(x.Targets[i], x.Child.Output(), legacyDisplayCostOf(n).PlanRows)
+				x.Targets[i] = chooseSubPlansOf(x.Targets[i], x.Child.Output(), func() float64 { return legacyDisplayCostOf(n).PlanRows })
 			}
 		}
 	})
 }
 
-func chooseSubPlansOf(e Expr, row Schema, times float64) Expr {
+// chooseSubPlansOf does it for one expression, which is evaluated for times rows.
+func chooseSubPlansOf(e Expr, row Schema, times func() float64) Expr {
 	any := false
 	walkSameScopeExprs(e, func(x Expr) {
 		if ex, ok := x.(*ExistsExpr); ok && ex.hashed != nil {
@@ -267,7 +268,7 @@ func chooseSubPlansOf(e Expr, row Schema, times float64) Expr {
 	}
 	out, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
 		if ex, ok := x.(*ExistsExpr); ok {
-			if in := ex.choose(row, times); in != nil {
+			if in := ex.choose(row, times()); in != nil {
 				return in
 			}
 		}

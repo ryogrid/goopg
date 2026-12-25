@@ -48,16 +48,9 @@ type indexOnlyScanOp struct {
 	// tids are the places of rows, kept for a cursor if keepTIDs is set.
 	tids     []storage.ItemPointer
 	keepTIDs bool
-	// pidx is the shared leaf-block claim set when this scan is a Gather
-	// worker's driving scan; nil for a serial scan, and a nil receiver
-	// claims every block (parallel_scan.go). M0134-0189.
+	// pidx is what the participants share when this scan is the driving scan of a
+	// Gather; nil for a serial scan (parallel_scan.go).
 	pidx *parallelIndexScanState
-	// leafMemo caches this worker's verdict per leaf and the most recent one
-	// — see leafClaimMemo (parallel_scan.go) for why the shared set is
-	// consulted at most once per block per worker rather than once per entry
-	// (q16 1.6s -> 5.7s otherwise). Shared with the plain index scan since
-	// C-19c so the two partitions cannot drift.
-	leafMemo leafClaimMemo
 	// arrayStyle is the session DateStyle/TimeZone an array element's output
 	// function reads, resolved once in Open. M0119-0006.
 	arrayStyle array.OutputStyle
@@ -553,16 +546,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 	scanPosFn := func(key []byte, ptr storage.ItemPointer, _ nbtree.ScanPos) (bool, error) {
 		return scanFn(key, ptr)
 	}
-	// nil for a serial scan, so the scan behaves exactly as it always has.
-	var leafFilter func(storage.BlockNumber) bool
-	if o.pidx != nil {
-		leafFilter = o.ownsLeaf
-	}
-
-	// RangeScanWithPosLeafFilter rather than RangeScan: the leaf filter is
-	// what partitions the scan across workers, and the bounds semantics are
-	// identical — RangeScan is rangeScanPos with both ends inclusive. The two
-	// bool flags carry the bound strictness (M0134-0001 S4 class 8); they are
+	// The bool flags carry the bound strictness (M0134-0001 S4 class 8); they are
 	// false for every producer that leaves LowOp/HighOp at OpUnknown.
 	loExcl, hiExcl := o.plan.LowOp == parser.OpGt, o.plan.HighOp == parser.OpLt
 	if o.rangeBoundsSet {
@@ -570,7 +554,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 	}
 	if saopWins != nil {
 		for _, w := range saopWins {
-			if err := tree.RangeScanWithPosLeafFilter(w.lo, w.hi, w.loExcl, w.hiExcl, leafFilter, scanPosFn); err != nil {
+			if err := tree.RangeScanShared(w.lo, w.hi, w.loExcl, w.hiExcl, o.pidx.scan(w.lo, w.hi, w.loExcl, w.hiExcl), scanPosFn); err != nil {
 				return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 			}
 		}
@@ -578,7 +562,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		// M0145-0008af: the skip scan's leaf walk (btree_skip.go walkLeaf) —
 		// the index scan's sibling walks the same groups lazily.
 		for {
-			more, err := skip.walkLeaf(ctx, tree, o.plan.Index, o.plan.SkipPrefix, o.plan.Pos(), "indexOnlyScanOp", leafFilter, scanPosFn)
+			more, err := skip.walkLeaf(ctx, tree, o.plan.Index, o.plan.SkipPrefix, o.plan.Pos(), "indexOnlyScanOp", o.pidx, scanPosFn)
 			if err != nil {
 				return err
 			}
@@ -595,11 +579,11 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 			if !ok {
 				break
 			}
-			if err := tree.RangeScanWithPosLeafFilter(lo, hi, false, false, leafFilter, scanPosFn); err != nil {
+			if err := tree.RangeScanShared(lo, hi, false, false, o.pidx.scan(lo, hi, false, false), scanPosFn); err != nil {
 				return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 			}
 		}
-	} else if err := tree.RangeScanWithPosLeafFilter(loBytes, hiBytes, loExcl, hiExcl, leafFilter, scanPosFn); err != nil {
+	} else if err := tree.RangeScanShared(loBytes, hiBytes, loExcl, hiExcl, o.pidx.scan(loBytes, hiBytes, loExcl, hiExcl), scanPosFn); err != nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
 
@@ -632,12 +616,6 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 // (storage.PageVacuumPrune + the LogHeapPruneOpt WAL hook / MarkDirty fallback)
 // but takes no relation lock and never touches the Visibility Map. Best-effort:
 // any error leaves the page untouched rather than failing the read.
-// ownsLeaf reports whether this worker processes entries from leaf block blk,
-// memoising the shared claim (leafClaimMemo).
-func (o *indexOnlyScanOp) ownsLeaf(blk storage.BlockNumber) bool {
-	return o.leafMemo.owns(o.pidx, blk)
-}
-
 func (o *indexOnlyScanOp) pruneTouchedTempPages(ctx *Context, heapRel storage.RelFileNode) {
 	if len(o.touchedBlocks) == 0 || ctx.Pool == nil || ctx.TxnMgr == nil {
 		return
