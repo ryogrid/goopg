@@ -8570,6 +8570,9 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 			}
 			continue
 		}
+		if err := checkTableNotInUse(o.ctx, childTbl, "CREATE INDEX"); err != nil {
+			return err
+		}
 		childIdxName := parser.ObjectName{
 			Schema: o.explicitSchema(childTbl.Schema),
 			Name:   o.autoIndexNameWithIncludes(childTbl, nameCols, s.IncludeColumns, "idx"),
