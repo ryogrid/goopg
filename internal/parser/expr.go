@@ -841,7 +841,7 @@ type WindowDef struct {
 	IsBareRef bool
 	// Resolved says that the definition named by RefName has been copied in. A
 	// statement can be analyzed more than once.
-	Resolved bool
+	Resolved bool `dump:"omitempty"`
 }
 
 // Pos returns the position of the specification or, for a bare name, of the name.
