@@ -5,6 +5,7 @@ package postmaster
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -68,7 +69,11 @@ func formatUsage(before, now *syscall.Rusage, elapsed time.Duration) string {
 	fmt.Fprintf(&b, "!\t%s s user, %s s system, %s s elapsed\n",
 		sec(user-usec(before.Utime)), sec(sys-usec(before.Stime)), sec(elapsed.Microseconds()))
 	fmt.Fprintf(&b, "!\t[%s s user, %s s system total]\n", sec(user), sec(sys))
-	fmt.Fprintf(&b, "!\t%d kB max resident size\n", now.Maxrss)
+	maxrss := int64(now.Maxrss)
+	if runtime.GOOS == "darwin" {
+		maxrss /= 1024 // in bytes on macOS
+	}
+	fmt.Fprintf(&b, "!\t%d kB max resident size\n", maxrss)
 	fmt.Fprintf(&b, "!\t%d/%d [%d/%d] filesystem blocks in/out\n",
 		now.Inblock-before.Inblock, now.Oublock-before.Oublock, now.Inblock, now.Oublock)
 	fmt.Fprintf(&b, "!\t%d/%d [%d/%d] page faults/reclaims, %d [%d] swaps\n",
