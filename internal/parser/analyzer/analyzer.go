@@ -610,7 +610,7 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 		}
 	}
 	if s.OnConflict != nil {
-		if err := analyzeOnConflict(s.OnConflict, tbl, cat, s.Target.Alias); err != nil {
+		if err := analyzeOnConflict(s.OnConflict, tbl, cat, s.Target.Alias, cteCtx); err != nil {
 			return err
 		}
 	}
@@ -653,7 +653,7 @@ func checkInsertRowLength(s *parser.InsertStmt, tbl *catalog.Table, cat catalog.
 // inserted-row "view" upstream exposes via the EXCLUDED keyword.
 // The pseudo-table is registered as `qualifiedOnly` so bare column
 // references continue to resolve unambiguously to the target side.
-func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat catalog.Catalog, targetAlias string) error {
+func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat catalog.Catalog, targetAlias string, with *scope) error {
 	// `ON CONFLICT DO UPDATE …` requires a conflict target. Mirrors
 	// upstream's "ON CONFLICT DO UPDATE requires inference
 	// specification or constraint name" diagnostic (42601 there).
@@ -738,7 +738,8 @@ func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat cata
 		primaryRel.blockOriginalName = true
 	}
 	ctx := &scope{
-		cat: cat,
+		cat:    cat,
+		parent: with,
 		rels: []scopeRel{
 			primaryRel,
 			{table: tbl, alias: "excluded", qualifiedOnly: true},
