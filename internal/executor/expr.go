@@ -813,8 +813,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		var mode concatMode
 		if x.Op == parser.OpConcat {
 			// The compiled twin sends the types this is about here (exprnode.go).
-			mode = concatModeOf(x.Left, x.Right)
-			left, right = concatOperands(ctx, x, mode, left, right)
+			op := ctx.concatOpOf(x)
+			mode = op.mode
+			left, right = op.operands(ctx, x, left, right)
 		}
 		left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
 		left, right = comparisonOperandsAsBpchar(x.Op, left, right, lbp, rbp,
@@ -5002,14 +5003,15 @@ func roundFloatToInt(d Datum, pos int) (int64, error) {
 		return 0, &ExecError{Code: "22P02", Pos: pos,
 			Message: fmt.Sprintf("invalid float value for integer cast: %s", text)}
 	}
-	// Check for NaN and out-of-range before converting to int64.
-	if math.IsNaN(f) || math.IsInf(f, 0) || f > float64(math.MaxInt64) || f < float64(math.MinInt64) {
+	// Check for NaN and out-of-range before converting to int64: what the conversion gives
+	// for 2^63, which is what MaxInt64 is as a float64, depends on the processor.
+	if math.IsNaN(f) || math.IsInf(f, 0) || f >= float64(math.MaxInt64) || f < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	// Banker's rounding: round half to nearest even.
 	rounded := math.RoundToEven(f)
 	// Re-check after rounding (the rounded value could edge over MaxInt64).
-	if rounded > float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
+	if rounded >= float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	return int64(rounded), nil
@@ -5033,11 +5035,11 @@ func roundFloat4ToInt(d Datum, pos int) (int64, error) {
 			Message: fmt.Sprintf("invalid float value for integer cast: %s", text)}
 	}
 	f := float64(float32(f32))
-	if math.IsNaN(f) || math.IsInf(f, 0) || f > float64(math.MaxInt64) || f < float64(math.MinInt64) {
+	if math.IsNaN(f) || math.IsInf(f, 0) || f >= float64(math.MaxInt64) || f < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	rounded := math.RoundToEven(f)
-	if rounded > float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
+	if rounded >= float64(math.MaxInt64) || rounded < float64(math.MinInt64) {
 		return 0, &ExecError{Code: "22003", Pos: pos, Message: "bigint out of range"}
 	}
 	return int64(rounded), nil
@@ -10171,6 +10173,9 @@ type inListConst struct {
 	// hash is the list as a hash set for the plain-equality loop
 	// (inListConst.hashed, in_list_hash.go).
 	hash inListHash
+	// fraction is that of fractionElem.
+	fraction      string
+	fractionKnown bool
 }
 
 // inListItems returns an IN's items with the per-item bpchar metadata
@@ -10273,15 +10278,8 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 	switch {
 	case x.Quantified && !x.SplicedArray && len(x.List) == 1:
 		var bp int64
-		t, ok := optimizer.ExprResultType(x.List[0])
-		if p, isParam := x.List[0].(*optimizer.ParamRef); isParam {
-			t, ok = p.Type, true
-		}
-		if ok {
-			name, isArray := strings.CutSuffix(t.Name, "[]")
-			if (isArray || t.IsArray) && bpcharCatalogType(catalog.Type{Name: name}) {
-				bp = 1
-			}
+		if slices.ContainsFunc(values, func(v Datum) bool { return v.Kind == KindString }) && bpcharArray(x.List[0]) {
+			bp = 1
 		}
 		lit := isUnknownOperand(x.List[0])
 		for i := range itemBP {
@@ -10304,6 +10302,52 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		}
 	}
 	return values, itemBP, itemLit, nil
+}
+
+func bpcharArray(e optimizer.Expr) bool {
+	return slices.ContainsFunc(arrayTypesOf(e), func(t catalog.Type) bool {
+		return bpcharCatalogType(catalog.Type{Name: strings.TrimSuffix(t.Name, "[]")})
+	})
+}
+
+// arrayTypesOf returns the array types that the planner knows for e: ExprType knows
+// ARRAY(SELECT ...), and ExprResultType more functions.
+func arrayTypesOf(e optimizer.Expr) []catalog.Type {
+	var types []catalog.Type
+	result, _ := optimizer.ExprResultType(e)
+	for _, t := range []catalog.Type{optimizer.ExprType(e), result} {
+		if t.IsArray || strings.HasSuffix(t.Name, "[]") {
+			types = append(types, t)
+		}
+	}
+	return types
+}
+
+// fractionElem is the type of the elements of the array in x if they are numbers with a
+// fraction, whose texts do not compare: 1 = 1.0.
+func fractionElem(x *optimizer.InExpr, ctx *Context) string {
+	if ctx == nil {
+		return ""
+	}
+	c := ctx.inListConsts[x]
+	if c != nil && c.fractionKnown {
+		return c.fraction
+	}
+	elem := ""
+	for _, t := range arrayTypesOf(x.List[0]) {
+		name := strings.TrimSuffix(t.Name, "[]")
+		if base, err := domainInputType(ctx, name); err == nil {
+			name = base
+		}
+		switch name {
+		case "numeric", "decimal", "float8", "float4", "double precision", "real":
+			elem = name
+		}
+	}
+	if c != nil {
+		c.fraction, c.fractionKnown = elem, true
+	}
+	return elem
 }
 
 // splicedBpcharArray tells whether the ARRAY[...] of x is a bpchar[]. One of
@@ -10519,12 +10563,22 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			if len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' {
 				elems := parseTextArrayElems(s)
 				out := make([]Datum, len(elems))
+				fraction := ""
+				if x.Quantified {
+					fraction = fractionElem(x, ctx)
+				}
 				for i, el := range elems {
 					if !el.Quoted && strings.EqualFold(el.Text, "NULL") {
 						out[i] = NullDatum
-					} else {
-						out[i] = NewStringDatum(el.Text)
+						continue
 					}
+					if fraction != "" {
+						if d, ok := arraySubscriptElemDatumCtx(fraction, el.Text, ctx); ok {
+							out[i] = d
+							continue
+						}
+					}
+					out[i] = NewStringDatum(el.Text)
 				}
 				return out, nil
 			}

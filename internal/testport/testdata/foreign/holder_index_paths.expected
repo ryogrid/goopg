@@ -1,0 +1,185 @@
+-- A subquery of which an output is a PlaceHolder keeps the index paths and the keys of its tables.
+create table a(id int primary key, v int, w text); create table b(id int primary key, v int, w text); create table c(id int primary key, v int, w text);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+insert into a select i, i%10, 'w'||i from generate_series(1,1000) i; insert into b select * from a; insert into c select * from a where id<50;
+INSERT 0 1000
+INSERT 0 1000
+INSERT 0 49
+vacuum analyze a;
+VACUUM
+vacuum analyze b;
+VACUUM
+vacuum analyze c;
+VACUUM
+explain (costs off) select q.a, b.id from (select 13 from a where id = 13) q(a) right join b on (q.a = b.id) where b.id between 10 and 15;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Nested Loop Left Join
+   Join Filter: (13 = b.id)
+   ->  Index Only Scan using b_pkey on b
+         Index Cond: ((id >= 10) AND (id <= 15))
+   ->  Materialize
+         ->  Index Only Scan using a_pkey on a
+               Index Cond: (id = 13)
+(7 rows)
+
+explain (costs off) select q.*, b.id from b left join (select 13, id + 1, v from a where v = 3) q(a, b, c) on (q.b = b.id) where b.id between 10 and 15;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Hash Right Join
+   Hash Cond: ((a.id + 1) = b.id)
+   ->  Seq Scan on a
+         Filter: (v = 3)
+   ->  Hash
+         ->  Index Only Scan using b_pkey on b
+               Index Cond: ((id >= 10) AND (id <= 15))
+(7 rows)
+
+explain (costs off) select q.* from b left join (select 13, id, v from a where v = 3) q(a, b, c) on (q.b = b.id);
+          QUERY PLAN           
+-------------------------------
+ Hash Left Join
+   Hash Cond: (b.id = a.id)
+   ->  Seq Scan on b
+   ->  Hash
+         ->  Seq Scan on a
+               Filter: (v = 3)
+(6 rows)
+
+explain (costs off) select c.id, q.* from c left join (select 13, w || 'x', id from a) q(a, b, c) on (c.id = q.c);
+             QUERY PLAN             
+------------------------------------
+ Merge Right Join
+   Merge Cond: (a.id = c.id)
+   ->  Index Scan using a_pkey on a
+   ->  Sort
+         Sort Key: c.id
+         ->  Seq Scan on c
+(6 rows)
+
+explain (costs off) select c.id, q.* from c left join (select 13, coalesce(w,'x'), id from a) q(a, b, c) on (c.id = q.c);
+             QUERY PLAN             
+------------------------------------
+ Merge Right Join
+   Merge Cond: (a.id = c.id)
+   ->  Index Scan using a_pkey on a
+   ->  Sort
+         Sort Key: c.id
+         ->  Seq Scan on c
+(6 rows)
+
+explain (costs off) select b.id, q.* from b left join (select 13, coalesce(id,3), id from a) q(a, b, c) on (b.id = q.c);
+         QUERY PLAN         
+----------------------------
+ Hash Left Join
+   Hash Cond: (b.id = a.id)
+   ->  Seq Scan on b
+   ->  Hash
+         ->  Seq Scan on a
+(5 rows)
+
+explain (costs off) select b.id, q.a from b left join (select 13, id from a) q(a, c) on (b.id = q.c) where b.id<100;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Hash Right Join
+   Hash Cond: (a.id = b.id)
+   ->  Seq Scan on a
+   ->  Hash
+         ->  Index Only Scan using b_pkey on b
+               Index Cond: (id < 100)
+(6 rows)
+
+explain (costs off) select b.id, q.a from b left join (select a.v+a.id is null, a.id from a join c on a.id=c.id) q(a, c) on (b.id = q.c);
+                   QUERY PLAN                   
+------------------------------------------------
+ Hash Left Join
+   Hash Cond: (b.id = a.id)
+   ->  Seq Scan on b
+   ->  Hash
+         ->  Merge Join
+               Merge Cond: (a.id = c.id)
+               ->  Index Scan using a_pkey on a
+               ->  Sort
+                     Sort Key: c.id
+                     ->  Seq Scan on c
+(10 rows)
+
+explain (costs off) select b.id, q.a from b full join (select 13, id from a) q(a, c) on (b.id = q.c);
+         QUERY PLAN         
+----------------------------
+ Hash Full Join
+   Hash Cond: (b.id = a.id)
+   ->  Seq Scan on b
+   ->  Hash
+         ->  Seq Scan on a
+(5 rows)
+
+explain (costs off) select b.id, q.a from b left join (select 13, id from a) q(a, c) on b.v = q.c where q.a is null;
+        QUERY PLAN         
+---------------------------
+ Hash Left Join
+   Hash Cond: (b.v = a.id)
+   Filter: ((13) IS NULL)
+   ->  Seq Scan on b
+   ->  Hash
+         ->  Seq Scan on a
+(6 rows)
+
+select b.id, q.* from b left join (select 13, id, v from a where v = 3) q(a, b, c) on (q.b = b.id) where b.id between 1 and 4 order by 1;
+ id | a  | b | c 
+----+----+---+---
+  1 |    |   |  
+  2 |    |   |  
+  3 | 13 | 3 | 3
+  4 |    |   |  
+(4 rows)
+
+select b.id, q.a from b left join (select 13, id from a where id > 2) q(a, c) on b.id = q.c where b.id < 5 order by 1;
+ id | a  
+----+----
+  1 |   
+  2 |   
+  3 | 13
+  4 | 13
+(4 rows)
+
+-- A child and a constraint that is not valid can have NULL in the column.
+create table p(id int not null no inherit, v int); create table p1() inherits (p); alter table p1 alter id drop not null; insert into p values (1, 1); insert into p1 values (null, 2);
+CREATE TABLE
+CREATE TABLE
+ALTER TABLE
+INSERT 0 1
+INSERT 0 1
+select b.id, q.* from b left join (select 13, v from p) q(a, v) on b.id = q.v where b.id < 4 order by 1;
+ id | a  | v 
+----+----+---
+  1 | 13 | 1
+  2 | 13 | 2
+  3 |    |  
+(3 rows)
+
+create table n(id int, v int); insert into n values (null, 1), (2, 2); alter table n add constraint nn not null id not valid;
+CREATE TABLE
+INSERT 0 2
+ALTER TABLE
+select b.id, q.* from b left join (select 13, v from n) q(a, v) on b.id = q.v where b.id < 4 order by 1;
+ id | a  | v 
+----+----+---
+  1 | 13 | 1
+  2 | 13 | 2
+  3 |    |  
+(3 rows)
+
+create table o(k int, d int not null, id int not null); insert into o values (1, 1, 1); alter table o drop d;
+CREATE TABLE
+INSERT 0 1
+ALTER TABLE
+select b.id, q.* from b left join (select 13, x from o as o(x, y)) q(a, v) on b.id = q.v where b.id < 3 order by 1;
+ id | a  | v 
+----+----+---
+  1 | 13 | 1
+  2 |    |  
+(2 rows)
+

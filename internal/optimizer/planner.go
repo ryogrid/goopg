@@ -812,6 +812,8 @@ type resolveContext struct {
 	// is one leaf (searchAboveFrom).
 	pullupModes map[pullupKey]pullupMode
 	opaqueFrom  bool
+	// draftExists are the conditions of WHERE that are an EXISTS, while it is resolved.
+	draftExists []*parser.ExistsExpr
 	// repeatPullup pulls the sublinks up again without the one that the search
 	// refused. false if there is none.
 	repeatPullup func() bool
@@ -2470,10 +2472,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		pulledQuals = append(takeInnerOnSublinks(node, 0, ctx), pulledQuals...)
 		ctx.onSublinks = nullableOnSublinks(node, 0, false, ctx)
 	}
-	pullUpSublinks := func(from Node, pred Expr) {
+	pullUpSublinks := func(from Node, pred Expr) error {
 		ctx.groupingSetsWrapAll = statementHasGroupingSets(s)
 		joinlistBefore := ctx.joinlist
 		ctx.jtPullup = pullUpSublinksIntoJointree(pred, ctx, cat, plannerSet)
+		if err := ctx.planDraftsAgain(pred); err != nil {
+			return err
+		}
 		numberPulledSublinks(from, s, ctx)
 		ctx.repeatPullup = func() bool {
 			if ctx.jtPullup == nil || !ctx.demotePullup(ctx.jtPullup.refused) {
@@ -2481,9 +2486,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			}
 			ctx.joinlist = joinlistBefore
 			ctx.jtPullup = pullUpSublinksIntoJointree(pred, ctx, cat, plannerSet)
+			// The draft is a valid plan, too. An error of its foreign server comes again
+			// when the plan runs.
+			_ = ctx.planDraftsAgain(pred)
 			numberPulledSublinks(from, s, ctx)
 			return true
 		}
+		return nil
 	}
 	if s.Where != nil || len(pulledQuals) > 0 {
 		// M0127-P5.6-g-iv: PG's `canonicalize_qual` (prepqual.c), which
@@ -2522,7 +2531,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		var pred Expr
 		if whereQual != nil {
 			var err error
+			ctx.draftExists = existsConjuncts(whereQual)
 			pred, err = resolveExpr(whereQual, ctx)
+			ctx.draftExists = nil
 			if err != nil {
 				return nil, err
 			}
@@ -2629,8 +2640,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		ctx.equal = equalitiesOf(node, cat)
 		ctx.setQueryPathkeys(s)
 		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(change.computedByScan(s), cat), selectListColumns(s)
-		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
-		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
+		reads := withoutPulledStars(s, ctx.pulledDerived)
+		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(reads)
+		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(reads)
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
@@ -2643,7 +2655,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// pulled sublink keeps its planned body, and is a SubPlan if the
 		// search declines it.
 		if f, okf := node.(*Filter); okf {
-			pullUpSublinks(f.Child, f.Predicate)
+			if err := pullUpSublinks(f.Child, f.Predicate); err != nil {
+				return nil, err
+			}
 			if ctx.jtPullup != nil {
 				// M0145-0007 slice 3 census (nlicensus.go).
 				noteSublinkRoute(spineRouteJointree)
@@ -2651,7 +2665,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				noteSublinkRoute(spineRouteKept)
 			}
 		} else if len(ctx.onSublinks) > 0 {
-			pullUpSublinks(node, nil)
+			if err := pullUpSublinks(node, nil); err != nil {
+				return nil, err
+			}
 		}
 		// R40/K69: a fully-stripped WHERE (stripForcingNullQuals elided
 		// the entire clause) leaves `node` as the bare join tree, never
@@ -2780,14 +2796,17 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		ctx.equal = equalitiesOf(node, cat)
 		ctx.setQueryPathkeys(s)
 		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(change.computedByScan(s), cat), selectListColumns(s)
-		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
-		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
+		reads := withoutPulledStars(s, ctx.pulledDerived)
+		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(reads)
+		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(reads)
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
 		annotateForeignLeaves(node, s, ctx, cat)
 		if len(ctx.onSublinks) > 0 {
-			pullUpSublinks(node, nil)
+			if err := pullUpSublinks(node, nil); err != nil {
+				return nil, err
+			}
 		}
 		if n, err := pushForeignSubqueries(node, ctx, cat); err != nil {
 			return nil, err
@@ -4986,6 +5005,7 @@ type rtableScope struct {
 	// holders has the relations that each PlaceHolder is computed from, and marks says
 	// that the scan planned now has to return tableoid (chainLeaf.marks).
 	holders [][]string
+	markers []rowMarker
 	marks   bool
 }
 
@@ -10788,6 +10808,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 			if err != nil {
 				return WindowFunc{}, err
 			}
+			if name == "string_agg" {
+				resolved = unpadded(resolved)
+			}
 			args = append(args, resolved)
 		}
 		var argType catalog.Type
@@ -13571,6 +13594,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	case "string_agg":
 		// string_agg(expr, delimiter) returns the same type as its first arg
 		// (text for text input, bytea for bytea input). M0097-0115.
+		argExpr, argExpr2 = unpadded(argExpr), unpadded(argExpr2)
 		outType = typeWithoutTypmod(exprType(argExpr))
 		if outType.Name == "" || outType.Name == "unknown" {
 			outType = catalog.Type{Name: "text"}
@@ -20175,6 +20199,11 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 	}
 	ps := parent.settings
 	ps.existsSublinkBody = true
+	draft := false
+	if st := planStateOf(parent.cat); st != nil && st.draft == nil && slices.Contains(parent.draftExists, x) {
+		st.draft = &draft
+		defer func() { st.draft = nil }()
+	}
 	inner, err := planSelectWithParent(sub, parent.cat, parent, ps, rtableScopeFrom(parent))
 	if err != nil {
 		return nil, err
@@ -20182,7 +20211,42 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 	// Subquery: retain the unplanned body alongside the plan built from it
 	// (M0142-0008a-3i-route-a step 1) — see ExistsExpr.Subquery.
 	return &ExistsExpr{pos: x.Pos(), Negated: x.Negated, Plan: inner,
-		Subquery: sub, IsNonCorrelated: !planHasOuterRef(inner)}, nil
+		Subquery: sub, IsNonCorrelated: !planHasOuterRef(inner), draft: draft}, nil
+}
+
+// existsConjuncts are the conditions of a WHERE clause that existsPullupConjunct knows.
+func existsConjuncts(where parser.Expr) (list []*parser.ExistsExpr) {
+	for _, c := range splitParserAnd(where) {
+		if u, ok := c.(*parser.UnaryOp); ok && u.Op == parser.OpNot {
+			c = u.Operand
+		}
+		if ex, ok := c.(*parser.ExistsExpr); ok {
+			list = append(list, ex)
+		}
+	}
+	return list
+}
+
+// planDraftsAgain replaces the drafts (FdwEnv.Draft) of the sublinks that were not
+// pulled up.
+func (ctx *resolveContext) planDraftsAgain(pred Expr) error {
+	if pred == nil {
+		return nil
+	}
+	for _, c := range splitAnd(pred) {
+		ex, _, ok := existsPullupConjunct(c)
+		if !ok || !ex.draft || ctx.jtPullup != nil && ctx.jtPullup.pulled[c] {
+			continue
+		}
+		ps := ctx.settings
+		ps.existsSublinkBody = true
+		inner, err := planSelectWithParent(ex.Subquery, ctx.cat, ctx, ps, rtableScopeFrom(ctx))
+		if err != nil {
+			return err
+		}
+		ex.Plan, ex.IsNonCorrelated, ex.draft = inner, !planHasOuterRef(inner), false
+	}
+	return nil
 }
 
 // planHasOuterRef reports whether any expression anywhere in the

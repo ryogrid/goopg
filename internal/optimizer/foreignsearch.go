@@ -32,7 +32,7 @@ func foreignLeafOf(leaf Node) (*ForeignScan, []Expr) {
 func newFdwEnv(cat catalog.Catalog) *FdwEnv {
 	env := &FdwEnv{Cat: cat, Session: fdwSessionOf(cat)}
 	if st := planStateOf(cat); st != nil {
-		env.Settings = st.settings
+		env.Settings, env.Draft = st.settings, st.draft
 		if st.fdwMemo == nil {
 			st.fdwMemo = map[any]any{}
 		}

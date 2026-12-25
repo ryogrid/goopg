@@ -78,7 +78,7 @@ func aggregateBorrowsGatherRows(agg *optimizer.Aggregate) bool {
 }
 
 // markGatherMergeBorrow sets borrowOut on a Gather Merge that is op itself, and
-// does the same for a foreign scan, which can have a projection.
+// does the same for a foreign scan or a Merge Append, which can have a projection.
 func markGatherMergeBorrow(op Operator) {
 	if io, ok := op.(*instrumentedOp); ok {
 		op = io.inner
@@ -89,15 +89,25 @@ func markGatherMergeBorrow(op Operator) {
 	case *foreignScanOp: // its values are its own, too
 		o.borrowRows = true
 	case *projectOp:
-		if scansForeign(o.child) {
+		if givesOwnValues(o.child) {
 			markGatherMergeBorrow(o.child)
+		}
+	case *setOp:
+		if o.mergesAll() && !scanBorrowDisabled {
+			o.mergeBorrow = max(o.mergeBorrow, mergeBorrowsRows)
+			markGatherMergeBorrow(o.left)
+			markGatherMergeBorrow(o.right)
 		}
 	}
 }
 
-func scansForeign(op Operator) bool {
+// givesOwnValues tells whether op is a foreign scan or a Merge Append.
+func givesOwnValues(op Operator) bool {
 	if io, ok := op.(*instrumentedOp); ok {
 		op = io.inner
+	}
+	if s, ok := op.(*setOp); ok {
+		return s.mergesAll()
 	}
 	_, ok := op.(*foreignScanOp)
 	return ok
@@ -188,6 +198,7 @@ func markScanBorrowChain(op Operator) {
 				op = o.left
 				continue
 			}
+			o.replayBorrowed = true
 			op = joinBorrowProbeChild(o)
 		case *nestedLoopIndexJoinOp:
 			// The parameterised nested loop copies only the outer row's
@@ -210,10 +221,13 @@ func markScanBorrowChain(op Operator) {
 			// calls — it drains one branch, then the other — so both branches
 			// pass the borrow on (M0122-0012 slice 51; TPC-DS Q71's Parallel
 			// Append over three Parallel Hash Joins cloned every probe row).
-			// A Merge Append (nextMerge) holds each side's front row across
-			// calls, and the other set operations buffer, so they stop the
-			// walk.
-			if o.streaming && len(o.plan.MergeKeys) == 0 {
+			// A Merge Append (nextMerge) holds each side's front row, but asks
+			// that side again only when the row is used up. The other set
+			// operations buffer, so they stop the walk.
+			if o.mergesAll() {
+				o.mergeBorrow = mergeBorrowsCells
+			}
+			if o.streaming {
 				markScanBorrowChain(o.left)
 				markScanBorrowChain(o.right)
 			}
