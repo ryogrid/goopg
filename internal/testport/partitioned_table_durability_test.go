@@ -31,8 +31,8 @@ func TestPort_PartitionedTableSurvivesRestart(t *testing.T) {
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
 
 	for _, stmt := range []string{
-		"CREATE TABLE pt (a int PRIMARY KEY, c text DEFAULT 'dflt', b text) PARTITION BY RANGE (a)",
-		"CREATE TABLE pt_1 (c text, b text, a int NOT NULL)",
+		"CREATE TABLE pt (a int, c text DEFAULT 'dflt', b text, PRIMARY KEY (a, b)) PARTITION BY RANGE (a)",
+		"CREATE TABLE pt_1 (c text, b text NOT NULL, a int NOT NULL)",
 		"ALTER TABLE pt ATTACH PARTITION pt_1 FOR VALUES FROM (0) TO (10)",
 		"CREATE TABLE pt_2 PARTITION OF pt FOR VALUES FROM (10) TO (20) PARTITION BY LIST (b)",
 		"CREATE TABLE pt_2_x PARTITION OF pt_2 FOR VALUES IN ('x', 'y')",

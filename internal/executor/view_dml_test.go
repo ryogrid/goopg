@@ -711,7 +711,7 @@ func TestViewCheckOptionEnforcedOnPartitionAndInheritanceChildRows(t *testing.T)
 	}
 
 	// --- Partition-routed row, plain UPDATE (FROM-free). ---
-	must("CREATE TABLE pcp1 (id int primary key, val int) PARTITION BY RANGE (val)")
+	must("CREATE TABLE pcp1 (id int, val int, primary key (id, val)) PARTITION BY RANGE (val)")
 	must("CREATE TABLE pcp1_lo PARTITION OF pcp1 FOR VALUES FROM (0) TO (100)")
 	must("INSERT INTO pcp1 VALUES (1, 20)") // routes to pcp1_lo
 	must("CREATE VIEW vpcp1 AS SELECT id, val FROM pcp1 WHERE val > 15 WITH CHECK OPTION")
@@ -760,7 +760,7 @@ func TestViewCheckOptionEnforcedOnPartitionAndInheritanceChildRows(t *testing.T)
 	}
 
 	// --- Partition-routed row, UPDATE ... FROM. ---
-	must("CREATE TABLE pcp3 (id int primary key, val int) PARTITION BY RANGE (val)")
+	must("CREATE TABLE pcp3 (id int, val int, primary key (id, val)) PARTITION BY RANGE (val)")
 	must("CREATE TABLE pcp3_lo PARTITION OF pcp3 FOR VALUES FROM (0) TO (100)")
 	must("INSERT INTO pcp3 VALUES (1, 20)")
 	must("CREATE VIEW vpcp3 AS SELECT id, val FROM pcp3 WHERE val > 15 WITH CHECK OPTION")

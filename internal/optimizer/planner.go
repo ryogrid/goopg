@@ -11037,18 +11037,8 @@ func uselessGroupByKeyForBinding(groupExprs []Expr, base *rangeBinding, cat cata
 	if bestKey == nil {
 		return nil
 	}
-	// Guard: a partitioned table's unique index is only a safe key if it covers
-	// the ENTIRE partition key. PG enforces this at index creation — "unique
-	// constraint on partitioned table must include all partitioning columns",
-	// SQLSTATE 0A000 (postgres/src/backend/commands/indexcmds.c:1093) — so PG
-	// never sees a partitioned unique index missing a partitioning column. goopg
-	// lacks that DDL enforcement, so a PG-legal-but-goopg-accepted index like
-	// UNIQUE(b) on PARTITION BY LIST(a) would otherwise let pruning collapse two
-	// rows with equal b in different partitions into one. Fail closed instead:
-	// if any partition-key column is absent from the winning key, do not prune.
-	// No-op for all PG-legal DDL, where the partition key is necessarily a prefix
-	// of every unique key (p_t1's PK(a,b) covers partition key a, so the S7
-	// prune there is preserved).
+	// DefineIndex refuses a unique index of a partitioned table without all
+	// partitioning columns. Such a key would not be unique, so check it here too.
 	if len(tbl.PartitionKey) > 0 {
 		inKey := map[string]bool{}
 		for _, c := range bestKey {
