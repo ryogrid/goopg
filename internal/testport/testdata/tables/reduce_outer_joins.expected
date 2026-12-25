@@ -311,6 +311,57 @@ EXECUTE q('{1}');
  3 | 3
 (1 row)
 
+-- k stays COALESCE(c1.k, c2.k) when the FULL JOIN becomes a LEFT JOIN
+CREATE TABLE c1 (id int, k int, s int);
+CREATE TABLE
+CREATE TABLE c2 (id int, k int);
+CREATE TABLE
+CREATE TABLE c3 (k int, s int);
+CREATE TABLE
+INSERT INTO c1 SELECT i, i, i FROM generate_series(1, 3000) i;
+INSERT 0 3000
+INSERT INTO c2 SELECT i, i FROM generate_series(1, 3000) i;
+INSERT 0 3000
+INSERT INTO c3 VALUES (1, 1), (1, 2), (500, 1), (NULL, 1), (7, NULL);
+INSERT 0 5
+ANALYZE c1, c2, c3;
+ANALYZE
+EXPLAIN (COSTS OFF) SELECT c1.id, c3.k, c3.s FROM c1 FULL JOIN c2 USING (id, k) RIGHT JOIN c3 USING (k, s);
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Nested Loop Left Join
+   Join Filter: ((COALESCE(c1.k, c2.k) = c3.k) AND (c1.s = c3.s))
+   ->  Seq Scan on c3
+   ->  Materialize
+         ->  Nested Loop Left Join
+               Join Filter: ((c1.id = c2.id) AND (c1.k = c2.k))
+               ->  Seq Scan on c1
+               ->  Materialize
+                     ->  Seq Scan on c2
+(9 rows)
+
+SELECT c1.id, c3.k, c3.s FROM c1 FULL JOIN c2 USING (id, k) RIGHT JOIN c3 USING (k, s) ORDER BY 1, 2, 3;
+ id |  k  | s 
+----+-----+---
+  1 |   1 | 1
+    |   1 | 2
+    |   7 |  
+    | 500 | 1
+    |     | 1
+(5 rows)
+
+SELECT c1.id, c3.k, c3.s FROM c1 NATURAL FULL JOIN c2 NATURAL RIGHT JOIN c3 ORDER BY 1, 2, 3;
+ id |  k  | s 
+----+-----+---
+  1 |   1 | 1
+    |   1 | 2
+    |   7 |  
+    | 500 | 1
+    |     | 1
+(5 rows)
+
+DROP TABLE c1, c2, c3;
+DROP TABLE
 DROP TABLE a, b;
 DROP TABLE
 DROP FUNCTION strictf, laxf;
