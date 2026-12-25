@@ -1788,6 +1788,9 @@ type Join struct {
 	// descending; nil is all ascending. M0148-0001c3a3 slice 4 — PG's
 	// mergestrategies (BTGreaterStrategyNumber for a DESC merge).
 	MergeKeyDesc []bool
+	// InputsSorted says that a merge join gets both inputs in the order of its keys, so
+	// it need not read them to the end before the first row.
+	InputsSorted bool
 	BuildLeft bool // hash join: build on left input instead of right
 	// ParallelHash marks PG's `parallel_hash = true` hash join
 	// (try_partial_hashjoin_path, joinpath.c:1290-1297): the build side is a

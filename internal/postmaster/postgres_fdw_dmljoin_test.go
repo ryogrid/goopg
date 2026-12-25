@@ -38,13 +38,6 @@ var fdwDMLJoinDiffers = differs(map[string][]string{
 		`\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.w, t2, t1`,
 		`UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.w, t2, t1`,
 	},
-	"only the columns of a subquery's table that are used are fetched": {
-		`DELETE FROM t1 WHERE id IN (SELECT id FROM t2)`,
-		`DELETE FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id AND t2.a > 0) RETURNING id`,
-		`UPDATE t1 SET a = 9 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id)`,
-		`DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND EXISTS (SELECT 1 FROM t3 WHERE t3.id = t2.w AND t3.a > 0)`,
-		`UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t1.a IN (SELECT a FROM t3 WHERE d < 'd3') RETURNING t1.id, t2.id`,
-	},
 	"another plan or way to write it, of local tables too": {
 		`\plan DELETE FROM t1 USING t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id AND localf(t3.a) = t1.a + 1`,
 		`\plan DELETE FROM gen USING t2 WHERE gen.a = t2.w AND t2.w = 1 RETURNING gen.*, t2.w`,

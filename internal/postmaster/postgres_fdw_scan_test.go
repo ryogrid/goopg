@@ -55,7 +55,6 @@ var fdwScanDiffers = differs(map[string][]string{
 		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) SELECT * FROM small WHERE a = 1`,
 	},
 	"another join method, and the column b of both": {
-		`SELECT v.a, w.b FROM vsmall v, vsmall w WHERE v.a = w.a ORDER BY 1`,
 		`SELECT v.a, i.b FROM vsmall v, vinv i WHERE v.a = i.a ORDER BY 1`,
 	},
 	"an order by an expression that a view computes stays here": {
