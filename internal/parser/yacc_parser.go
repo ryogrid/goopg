@@ -1156,7 +1156,7 @@ const yyEofCode = 1
 const yyErrCode = 2
 const yyInitialStackSize = 16
 
-//line ../../tmp/goopg_grammar.y:9702
+//line ../../tmp/goopg_grammar.y:9697
 
 //line yacctab:1
 var yyExca = [...]int16{
@@ -16035,25 +16035,25 @@ yydefault:
 		yyDollar = yyS[yypt-4 : yypt+1]
 //line ../../tmp/goopg_grammar.y:2952
 		{
-			yyVAL.expr = buildSimilarTo(yylex, yyDollar[1].expr, yyDollar[4].expr, nil, yyDollar[2].p, false)
+			yyVAL.expr = similarTo(yyDollar[1].expr, yyDollar[4].expr, nil, yyDollar[2].p, false)
 		}
 	case 525:
 		yyDollar = yyS[yypt-6 : yypt+1]
 //line ../../tmp/goopg_grammar.y:2956
 		{
-			yyVAL.expr = buildSimilarTo(yylex, yyDollar[1].expr, yyDollar[4].expr, yyDollar[6].expr, yyDollar[2].p, false)
+			yyVAL.expr = similarTo(yyDollar[1].expr, yyDollar[4].expr, yyDollar[6].expr, yyDollar[2].p, false)
 		}
 	case 526:
 		yyDollar = yyS[yypt-5 : yypt+1]
 //line ../../tmp/goopg_grammar.y:2960
 		{
-			yyVAL.expr = buildSimilarTo(yylex, yyDollar[1].expr, yyDollar[5].expr, nil, yyDollar[2].p, true)
+			yyVAL.expr = similarTo(yyDollar[1].expr, yyDollar[5].expr, nil, yyDollar[2].p, true)
 		}
 	case 527:
 		yyDollar = yyS[yypt-7 : yypt+1]
 //line ../../tmp/goopg_grammar.y:2964
 		{
-			yyVAL.expr = buildSimilarTo(yylex, yyDollar[1].expr, yyDollar[5].expr, yyDollar[7].expr, yyDollar[2].p, true)
+			yyVAL.expr = similarTo(yyDollar[1].expr, yyDollar[5].expr, yyDollar[7].expr, yyDollar[2].p, true)
 		}
 	case 528:
 		yyDollar = yyS[yypt-3 : yypt+1]
@@ -16533,403 +16533,403 @@ yydefault:
 		}
 	case 600:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3379
+//line ../../tmp/goopg_grammar.y:3374
 		{
-			yyVAL.expr = substringCall(yylex, yyDollar[1].p, yyDollar[3].exprs)
+			yyVAL.expr = specialFormCall(yyDollar[1].p, "substring", yyDollar[3].exprs)
 		}
 	case 601:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3381
+//line ../../tmp/goopg_grammar.y:3376
 		{
-			yyVAL.expr = plainCall(substringCall(yylex, yyDollar[1].p, yyDollar[3].exprs))
+			yyVAL.expr = plainCall(specialFormCall(yyDollar[1].p, "substring", yyDollar[3].exprs))
 		}
 	case 602:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3383
+//line ../../tmp/goopg_grammar.y:3378
 		{
-			yyVAL.expr = substringSimilar(yylex, yyDollar[1].p, yyDollar[3].expr, yyDollar[5].expr, yyDollar[7].expr)
+			yyVAL.expr = specialFormCall(yyDollar[1].p, "substring", []Expr{yyDollar[3].expr, yyDollar[5].expr, yyDollar[7].expr})
 		}
 	case 603:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3385
+//line ../../tmp/goopg_grammar.y:3380
 		{
 			yyVAL.expr = specialFormCall(yyDollar[1].p, "overlay", yyDollar[3].exprs)
 		}
 	case 604:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3387
+//line ../../tmp/goopg_grammar.y:3382
 		{
 			yyVAL.expr = plainCall(specialFormCall(yyDollar[1].p, "overlay", yyDollar[3].exprs))
 		}
 	case 605:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3389
+//line ../../tmp/goopg_grammar.y:3384
 		{
 			yyVAL.expr = specialFormCall(yyDollar[1].p, "position", yyDollar[3].exprs)
 		}
 	case 606:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3393
+//line ../../tmp/goopg_grammar.y:3388
 		{
 			yyVAL.expr = plainCall(specialFormCall(yyDollar[1].p, "position", append([]Expr{yyDollar[3].expr}, yyDollar[5].exprs...)))
 		}
 	case 607:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3400
+//line ../../tmp/goopg_grammar.y:3395
 		{
 			yyVAL.expr = specialFormCall(yyDollar[1].p, "btrim", yyDollar[4].exprs)
 		}
 	case 608:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3404
+//line ../../tmp/goopg_grammar.y:3399
 		{
 			yyVAL.expr = specialFormCall(yyDollar[1].p, "ltrim", yyDollar[4].exprs)
 		}
 	case 609:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3408
+//line ../../tmp/goopg_grammar.y:3403
 		{
 			yyVAL.expr = specialFormCall(yyDollar[1].p, "rtrim", yyDollar[4].exprs)
 		}
 	case 610:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3412
+//line ../../tmp/goopg_grammar.y:3407
 		{
 			yyVAL.expr = specialFormCall(yyDollar[1].p, "btrim", yyDollar[3].exprs)
 		}
 	case 611:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3416
+//line ../../tmp/goopg_grammar.y:3411
 		{
 			yyVAL.expr = specialFormCall(yyDollar[1].p, "pg_collation_for", []Expr{yyDollar[4].expr})
 		}
 	case 612:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3423
+//line ../../tmp/goopg_grammar.y:3418
 		{
 			yyVAL.expr = specialFormCall(yyDollar[1].p, "normalize", []Expr{yyDollar[3].expr})
 		}
 	case 613:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3427
+//line ../../tmp/goopg_grammar.y:3422
 		{
 			yyVAL.expr = specialFormCall(yyDollar[1].p, "normalize", []Expr{yyDollar[3].expr, NewStringConst(yyDollar[5].p, yyDollar[5].str)})
 		}
 	case 614:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3431
+//line ../../tmp/goopg_grammar.y:3426
 		{
 			yyVAL.expr = NewFuncCall(yyDollar[1].p, ObjectName{pos: yyDollar[1].p, Name: yyDollar[1].str}, nil, false)
 		}
 	case 615:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3435
+//line ../../tmp/goopg_grammar.y:3430
 		{
 			yyVAL.expr = NewFuncCall(yyDollar[1].p, ObjectName{pos: yyDollar[1].p, Name: yyDollar[1].str}, yyDollar[3].exprs, false)
 		}
 	case 616:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3444
+//line ../../tmp/goopg_grammar.y:3439
 		{
 			yyVAL.exprs = append(yyDollar[3].exprs, yyDollar[1].expr)
 		}
 	case 617:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3445
+//line ../../tmp/goopg_grammar.y:3440
 		{
 			yyVAL.exprs = yyDollar[2].exprs
 		}
 	case 618:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3446
+//line ../../tmp/goopg_grammar.y:3441
 		{
 			yyVAL.exprs = yyDollar[1].exprs
 		}
 	case 619:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3452
+//line ../../tmp/goopg_grammar.y:3447
 		{
 			yyVAL.str = "NFC"
 		}
 	case 620:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3453
+//line ../../tmp/goopg_grammar.y:3448
 		{
 			yyVAL.str = "NFD"
 		}
 	case 621:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3454
+//line ../../tmp/goopg_grammar.y:3449
 		{
 			yyVAL.str = "NFKC"
 		}
 	case 622:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3455
+//line ../../tmp/goopg_grammar.y:3450
 		{
 			yyVAL.str = "NFKD"
 		}
 	case 623:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3458
+//line ../../tmp/goopg_grammar.y:3453
 		{
 			yyVAL.str = "current_timestamp"
 		}
 	case 624:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3459
+//line ../../tmp/goopg_grammar.y:3454
 		{
 			yyVAL.str = "current_date"
 		}
 	case 625:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3460
+//line ../../tmp/goopg_grammar.y:3455
 		{
 			yyVAL.str = "current_time"
 		}
 	case 626:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3461
+//line ../../tmp/goopg_grammar.y:3456
 		{
 			yyVAL.str = "localtimestamp"
 		}
 	case 627:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3462
+//line ../../tmp/goopg_grammar.y:3457
 		{
 			yyVAL.str = "localtime"
 		}
 	case 628:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3463
+//line ../../tmp/goopg_grammar.y:3458
 		{
 			yyVAL.str = "current_user"
 		}
 	case 629:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3464
+//line ../../tmp/goopg_grammar.y:3459
 		{
 			yyVAL.str = "session_user"
 		}
 	case 630:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3465
+//line ../../tmp/goopg_grammar.y:3460
 		{
 			yyVAL.str = "user"
 		}
 	case 631:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3466
+//line ../../tmp/goopg_grammar.y:3461
 		{
 			yyVAL.str = "current_role"
 		}
 	case 632:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3467
+//line ../../tmp/goopg_grammar.y:3462
 		{
 			yyVAL.str = "current_catalog"
 		}
 	case 633:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3468
+//line ../../tmp/goopg_grammar.y:3463
 		{
 			yyVAL.str = "current_schema"
 		}
 	case 634:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3475
+//line ../../tmp/goopg_grammar.y:3470
 		{
 			yyVAL.expr = yyDollar[1].expr
 		}
 	case 635:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3479
+//line ../../tmp/goopg_grammar.y:3474
 		{
 			yyVAL.expr = NewBinaryOp(yyDollar[2].p, OpAdd, yyDollar[1].expr, yyDollar[3].expr)
 		}
 	case 636:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3483
+//line ../../tmp/goopg_grammar.y:3478
 		{
 			yyVAL.expr = NewBinaryOp(yyDollar[2].p, OpSub, yyDollar[1].expr, yyDollar[3].expr)
 		}
 	case 637:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3487
+//line ../../tmp/goopg_grammar.y:3482
 		{
 			yyVAL.expr = NewBinaryOp(yyDollar[2].p, OpMul, yyDollar[1].expr, yyDollar[3].expr)
 		}
 	case 638:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3491
+//line ../../tmp/goopg_grammar.y:3486
 		{
 			yyVAL.expr = NewBinaryOp(yyDollar[2].p, OpDiv, yyDollar[1].expr, yyDollar[3].expr)
 		}
 	case 639:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3495
+//line ../../tmp/goopg_grammar.y:3490
 		{
 			yyVAL.expr = NewBinaryOp(yyDollar[2].p, OpMod, yyDollar[1].expr, yyDollar[3].expr)
 		}
 	case 640:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3499
+//line ../../tmp/goopg_grammar.y:3494
 		{
 			yyVAL.expr = NewBinaryOp(yyDollar[2].p, OpLt, yyDollar[1].expr, yyDollar[3].expr)
 		}
 	case 641:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3503
+//line ../../tmp/goopg_grammar.y:3498
 		{
 			yyVAL.expr = NewBinaryOp(yyDollar[2].p, OpGt, yyDollar[1].expr, yyDollar[3].expr)
 		}
 	case 642:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3507
+//line ../../tmp/goopg_grammar.y:3502
 		{
 			yyVAL.expr = NewBinaryOp(yyDollar[2].p, OpEq, yyDollar[1].expr, yyDollar[3].expr)
 		}
 	case 643:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3511
+//line ../../tmp/goopg_grammar.y:3506
 		{
 			yyVAL.expr = NewBinaryOp(yyDollar[2].p, OpLe, yyDollar[1].expr, yyDollar[3].expr)
 		}
 	case 644:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3515
+//line ../../tmp/goopg_grammar.y:3510
 		{
 			yyVAL.expr = NewBinaryOp(yyDollar[2].p, OpGe, yyDollar[1].expr, yyDollar[3].expr)
 		}
 	case 645:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3519
+//line ../../tmp/goopg_grammar.y:3514
 		{
 			yyVAL.expr = NewBinaryOp(yyDollar[2].p, OpNe, yyDollar[1].expr, yyDollar[3].expr)
 		}
 	case 646:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3527
+//line ../../tmp/goopg_grammar.y:3522
 		{
 			yyVAL.expr = foldNegate(yyDollar[1].p, yyDollar[2].expr)
 		}
 	case 647:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3531
+//line ../../tmp/goopg_grammar.y:3526
 		{
 			yyVAL.expr = NewUnaryOp(yyDollar[1].p, OpUnaryPos, yyDollar[2].expr)
 		}
 	case 648:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3537
+//line ../../tmp/goopg_grammar.y:3532
 		{
 			yyVAL.expr = castTo(yylex, yyDollar[1].expr, yyDollar[3].ct, nil, yyDollar[3].p, yyDollar[2].p)
 		}
 	case 649:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3541
+//line ../../tmp/goopg_grammar.y:3536
 		{
 			yyVAL.expr = NewBinaryOp(yyDollar[2].p, OpPow, yyDollar[1].expr, yyDollar[3].expr)
 		}
 	case 650:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3545
+//line ../../tmp/goopg_grammar.y:3540
 		{
 			yyVAL.expr = operatorExpr(yyDollar[2].p, qname{parts: []string{yyDollar[2].str}}, yyDollar[1].expr, yyDollar[3].expr)
 		}
 	case 651:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3549
+//line ../../tmp/goopg_grammar.y:3544
 		{
 			yyVAL.expr = operatorExpr(yyDollar[1].p, qname{parts: []string{yyDollar[1].str}}, nil, yyDollar[2].expr)
 		}
 	case 652:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3556
+//line ../../tmp/goopg_grammar.y:3551
 		{
 			yyVAL.expr = operatorExpr(yyDollar[2].qn.pos, yyDollar[2].qn, yyDollar[1].expr, yyDollar[3].expr)
 		}
 	case 653:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3560
+//line ../../tmp/goopg_grammar.y:3555
 		{
 			yyVAL.expr = operatorExpr(yyDollar[1].qn.pos, yyDollar[1].qn, nil, yyDollar[2].expr)
 		}
 	case 654:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3565
+//line ../../tmp/goopg_grammar.y:3560
 		{
 			yyVAL.exprs = nil
 		}
 	case 655:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3566
+//line ../../tmp/goopg_grammar.y:3561
 		{
 			yyVAL.exprs = yyDollar[1].exprs
 		}
 	case 656:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3572
+//line ../../tmp/goopg_grammar.y:3567
 		{
 			yyVAL.node = (*callArgs)(nil)
 		}
 	case 657:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3573
+//line ../../tmp/goopg_grammar.y:3568
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 658:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3576
+//line ../../tmp/goopg_grammar.y:3571
 		{
 			yyVAL.node = appendCallArg(yylex, nil, yyDollar[1].node.(callArg))
 		}
 	case 659:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3577
+//line ../../tmp/goopg_grammar.y:3572
 		{
 			yyVAL.node = appendCallArg(yylex, yyDollar[1].node.(*callArgs).more(yylex, yyDollar[2].p), yyDollar[3].node.(callArg))
 		}
 	case 660:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3582
+//line ../../tmp/goopg_grammar.y:3577
 		{
 			yyVAL.node = callArg{expr: yyDollar[1].expr}
 		}
 	case 661:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3583
+//line ../../tmp/goopg_grammar.y:3578
 		{
 			yyVAL.node = variadicArg(yylex, yyDollar[1].p, yyDollar[2].node.(callArg))
 		}
 	case 662:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3584
+//line ../../tmp/goopg_grammar.y:3579
 		{
 			yyVAL.node = namedArg(yylex, yyDollar[1].expr, yyDollar[2].p, "=>", yyDollar[3].expr)
 		}
 	case 663:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3585
+//line ../../tmp/goopg_grammar.y:3580
 		{
 			yyVAL.node = namedArg(yylex, yyDollar[1].expr, yyDollar[2].p, ":=", yyDollar[3].expr)
 		}
 	case 664:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3605
+//line ../../tmp/goopg_grammar.y:3600
 		{
 			yyVAL.expr = callFuncExpr(yyDollar[1].p, ObjectName{pos: yyDollar[1].p, Name: lowerIdent(yyDollar[1].str)}, yyDollar[3].node.(*callArgs))
 		}
 	case 665:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3609
+//line ../../tmp/goopg_grammar.y:3604
 		{
 			yyVAL.expr = columnRefFromParts(yyDollar[1].qn)
 		}
 	case 666:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3613
+//line ../../tmp/goopg_grammar.y:3608
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			// Pass $3 through NIL. Legacy's parseFuncCallTail returns on the
@@ -16941,7 +16941,7 @@ yydefault:
 		}
 	case 667:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3623
+//line ../../tmp/goopg_grammar.y:3618
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			_ = ft
@@ -16949,7 +16949,7 @@ yydefault:
 		}
 	case 668:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3629
+//line ../../tmp/goopg_grammar.y:3624
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, nil, true)
@@ -16958,7 +16958,7 @@ yydefault:
 		}
 	case 669:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3636
+//line ../../tmp/goopg_grammar.y:3631
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, nil, true)
@@ -16968,7 +16968,7 @@ yydefault:
 		}
 	case 670:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3644
+//line ../../tmp/goopg_grammar.y:3639
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, nil, true)
@@ -16978,7 +16978,7 @@ yydefault:
 		}
 	case 671:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3652
+//line ../../tmp/goopg_grammar.y:3647
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, nil, true)
@@ -16987,7 +16987,7 @@ yydefault:
 		}
 	case 672:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3659
+//line ../../tmp/goopg_grammar.y:3654
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, nil, true)
@@ -16996,7 +16996,7 @@ yydefault:
 		}
 	case 673:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3666
+//line ../../tmp/goopg_grammar.y:3661
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[4].exprs, false)
@@ -17006,7 +17006,7 @@ yydefault:
 		}
 	case 674:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3674
+//line ../../tmp/goopg_grammar.y:3669
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			_ = ft
@@ -17016,7 +17016,7 @@ yydefault:
 		}
 	case 675:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3682
+//line ../../tmp/goopg_grammar.y:3677
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[4].exprs, false)
@@ -17026,7 +17026,7 @@ yydefault:
 		}
 	case 676:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3690
+//line ../../tmp/goopg_grammar.y:3685
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[4].exprs, false)
@@ -17036,7 +17036,7 @@ yydefault:
 		}
 	case 677:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3698
+//line ../../tmp/goopg_grammar.y:3693
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
@@ -17045,7 +17045,7 @@ yydefault:
 		}
 	case 678:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3710
+//line ../../tmp/goopg_grammar.y:3705
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
@@ -17054,7 +17054,7 @@ yydefault:
 		}
 	case 679:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3717
+//line ../../tmp/goopg_grammar.y:3712
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
@@ -17063,7 +17063,7 @@ yydefault:
 		}
 	case 680:
 		yyDollar = yyS[yypt-11 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3728
+//line ../../tmp/goopg_grammar.y:3723
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
@@ -17073,7 +17073,7 @@ yydefault:
 		}
 	case 681:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3736
+//line ../../tmp/goopg_grammar.y:3731
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
@@ -17083,7 +17083,7 @@ yydefault:
 		}
 	case 682:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3746
+//line ../../tmp/goopg_grammar.y:3741
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[4].exprs, false)
@@ -17093,7 +17093,7 @@ yydefault:
 		}
 	case 683:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3760
+//line ../../tmp/goopg_grammar.y:3755
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[4].exprs, false)
@@ -17104,7 +17104,7 @@ yydefault:
 		}
 	case 684:
 		yyDollar = yyS[yypt-11 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3769
+//line ../../tmp/goopg_grammar.y:3764
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[4].exprs, false)
@@ -17116,7 +17116,7 @@ yydefault:
 		}
 	case 685:
 		yyDollar = yyS[yypt-13 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3779
+//line ../../tmp/goopg_grammar.y:3774
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[4].exprs, false)
@@ -17128,7 +17128,7 @@ yydefault:
 		}
 	case 686:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3789
+//line ../../tmp/goopg_grammar.y:3784
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			_ = ft
@@ -17138,7 +17138,7 @@ yydefault:
 		}
 	case 687:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3797
+//line ../../tmp/goopg_grammar.y:3792
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			_ = ft
@@ -17149,7 +17149,7 @@ yydefault:
 		}
 	case 688:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3806
+//line ../../tmp/goopg_grammar.y:3801
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			_ = ft
@@ -17160,7 +17160,7 @@ yydefault:
 		}
 	case 689:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3817
+//line ../../tmp/goopg_grammar.y:3812
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
@@ -17170,7 +17170,7 @@ yydefault:
 		}
 	case 690:
 		yyDollar = yyS[yypt-10 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3825
+//line ../../tmp/goopg_grammar.y:3820
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
@@ -17181,7 +17181,7 @@ yydefault:
 		}
 	case 691:
 		yyDollar = yyS[yypt-12 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3834
+//line ../../tmp/goopg_grammar.y:3829
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
@@ -17192,7 +17192,7 @@ yydefault:
 		}
 	case 692:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3843
+//line ../../tmp/goopg_grammar.y:3838
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			_ = ft
@@ -17204,7 +17204,7 @@ yydefault:
 		}
 	case 693:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3853
+//line ../../tmp/goopg_grammar.y:3848
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			_ = ft
@@ -17217,7 +17217,7 @@ yydefault:
 		}
 	case 694:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3868
+//line ../../tmp/goopg_grammar.y:3863
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			_ = ft
@@ -17230,7 +17230,7 @@ yydefault:
 		}
 	case 695:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3883
+//line ../../tmp/goopg_grammar.y:3878
 		{
 			raiseErr(yylex, &SyntaxError{
 				Pos:     yyDollar[8].p,
@@ -17244,13 +17244,13 @@ yydefault:
 		}
 	case 696:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3898
+//line ../../tmp/goopg_grammar.y:3893
 		{
 			yyVAL.node = yyDollar[4].expr
 		}
 	case 697:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3904
+//line ../../tmp/goopg_grammar.y:3899
 		{
 			/* $6, not $5: WITHIN=1 GROUP=2 '('=3 ORDER=4 BY=5 list=6.
 			   $5 is the BY keyword, so the type assertion at every call
@@ -17263,353 +17263,353 @@ yydefault:
 		}
 	case 698:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3923
+//line ../../tmp/goopg_grammar.y:3918
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 699:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3924
+//line ../../tmp/goopg_grammar.y:3919
 		{
 			yyVAL.str = dottedName(yyDollar[1].qn)
 		}
 	case 700:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3925
+//line ../../tmp/goopg_grammar.y:3920
 		{
 			yyVAL.str = "="
 		}
 	case 701:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3926
+//line ../../tmp/goopg_grammar.y:3921
 		{
 			yyVAL.str = "<"
 		}
 	case 702:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3927
+//line ../../tmp/goopg_grammar.y:3922
 		{
 			yyVAL.str = ">"
 		}
 	case 703:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3928
+//line ../../tmp/goopg_grammar.y:3923
 		{
 			yyVAL.str = "<="
 		}
 	case 704:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3929
+//line ../../tmp/goopg_grammar.y:3924
 		{
 			yyVAL.str = ">="
 		}
 	case 705:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3930
+//line ../../tmp/goopg_grammar.y:3925
 		{
 			yyVAL.str = "<>"
 		}
 	case 706:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3950
+//line ../../tmp/goopg_grammar.y:3945
 		{
 			yyVAL.qn = qname{parts: yyDollar[3].qn.parts, pos: yyDollar[1].p}
 		}
 	case 707:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3958
+//line ../../tmp/goopg_grammar.y:3953
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 708:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3962
+//line ../../tmp/goopg_grammar.y:3957
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 709:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3966
+//line ../../tmp/goopg_grammar.y:3961
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 710:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3972
+//line ../../tmp/goopg_grammar.y:3967
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 711:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3976
+//line ../../tmp/goopg_grammar.y:3971
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 712:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3980
+//line ../../tmp/goopg_grammar.y:3975
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 713:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:3984
+//line ../../tmp/goopg_grammar.y:3979
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 714:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4000
+//line ../../tmp/goopg_grammar.y:3995
 		{
 			yyVAL.ival = int(OpLike)
 		}
 	case 715:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4001
+//line ../../tmp/goopg_grammar.y:3996
 		{
 			yyVAL.ival = int(OpILike)
 		}
 	case 716:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4002
+//line ../../tmp/goopg_grammar.y:3997
 		{
 			yyVAL.ival = int(OpNotLike)
 		}
 	case 717:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4003
+//line ../../tmp/goopg_grammar.y:3998
 		{
 			yyVAL.ival = int(OpNotILike)
 		}
 	case 718:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4007
+//line ../../tmp/goopg_grammar.y:4002
 		{
 		}
 	case 719:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4008
+//line ../../tmp/goopg_grammar.y:4003
 		{
 		}
 	case 720:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4019
+//line ../../tmp/goopg_grammar.y:4014
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 721:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4020
+//line ../../tmp/goopg_grammar.y:4015
 		{
 			yyVAL.str = yyDollar[3].str
 		}
 	case 722:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4023
+//line ../../tmp/goopg_grammar.y:4018
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 723:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4024
+//line ../../tmp/goopg_grammar.y:4019
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 724:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4028
+//line ../../tmp/goopg_grammar.y:4023
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 725:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4032
+//line ../../tmp/goopg_grammar.y:4027
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 726:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4040
+//line ../../tmp/goopg_grammar.y:4035
 		{
 			yyVAL.str = lowerIdent(yyDollar[1].str)
 		}
 	case 727:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4041
+//line ../../tmp/goopg_grammar.y:4036
 		{
 			yyVAL.str = "year"
 		}
 	case 728:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4042
+//line ../../tmp/goopg_grammar.y:4037
 		{
 			yyVAL.str = "month"
 		}
 	case 729:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4043
+//line ../../tmp/goopg_grammar.y:4038
 		{
 			yyVAL.str = "day"
 		}
 	case 730:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4044
+//line ../../tmp/goopg_grammar.y:4039
 		{
 			yyVAL.str = "hour"
 		}
 	case 731:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4045
+//line ../../tmp/goopg_grammar.y:4040
 		{
 			yyVAL.str = "minute"
 		}
 	case 732:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4046
+//line ../../tmp/goopg_grammar.y:4041
 		{
 			yyVAL.str = "second"
 		}
 	case 733:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4058
+//line ../../tmp/goopg_grammar.y:4053
 		{
 			yyVAL.ivq = ivQual{hi: yyDollar[1].str, prec: -1}
 		}
 	case 734:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4061
+//line ../../tmp/goopg_grammar.y:4056
 		{
 			yyVAL.ivq = ivQual{hi: yyDollar[1].str, prec: yyDollar[3].ival}
 		}
 	case 735:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4062
+//line ../../tmp/goopg_grammar.y:4057
 		{
 			yyVAL.ivq = ivQual{hi: yyDollar[1].str, lo: yyDollar[3].str, prec: -1}
 		}
 	case 736:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4063
+//line ../../tmp/goopg_grammar.y:4058
 		{
 			yyVAL.ivq = ivQual{hi: yyDollar[1].str, lo: yyDollar[3].str, prec: yyDollar[5].ival}
 		}
 	case 737:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4066
+//line ../../tmp/goopg_grammar.y:4061
 		{
 			yyVAL.str = "year"
 		}
 	case 738:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4067
+//line ../../tmp/goopg_grammar.y:4062
 		{
 			yyVAL.str = "month"
 		}
 	case 739:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4068
+//line ../../tmp/goopg_grammar.y:4063
 		{
 			yyVAL.str = "day"
 		}
 	case 740:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4069
+//line ../../tmp/goopg_grammar.y:4064
 		{
 			yyVAL.str = "hour"
 		}
 	case 741:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4070
+//line ../../tmp/goopg_grammar.y:4065
 		{
 			yyVAL.str = "minute"
 		}
 	case 742:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4071
+//line ../../tmp/goopg_grammar.y:4066
 		{
 			yyVAL.str = "second"
 		}
 	case 743:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4075
+//line ../../tmp/goopg_grammar.y:4070
 		{
 			yyVAL.ct = castType{name: yyDollar[1].str}
 		}
 	case 744:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4077
+//line ../../tmp/goopg_grammar.y:4072
 		{
 			yyVAL.ct = castType{name: "float8"}
 		}
 	case 745:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4079
+//line ../../tmp/goopg_grammar.y:4074
 		{
 			yyVAL.ct = castType{name: "varchar"}
 		}
 	case 746:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4081
+//line ../../tmp/goopg_grammar.y:4076
 		{
 			yyVAL.ct = castType{name: "varchar"}
 		}
 	case 747:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4083
+//line ../../tmp/goopg_grammar.y:4078
 		{
 			yyVAL.ct = castType{name: lowerIdent(yyDollar[1].str)}
 		}
 	case 748:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4085
+//line ../../tmp/goopg_grammar.y:4080
 		{
 			yyVAL.ct = castType{name: "character"}
 		}
 	case 749:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4087
+//line ../../tmp/goopg_grammar.y:4082
 		{
 			yyVAL.ct = castType{name: "varbit"}
 		}
 	case 750:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4089
+//line ../../tmp/goopg_grammar.y:4084
 		{
 			yyVAL.ct = castType{name: "bit"}
 		}
 	case 751:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4091
+//line ../../tmp/goopg_grammar.y:4086
 		{
 			yyVAL.ct = castType{name: tzJoin("time", yyDollar[2].str)}
 		}
 	case 752:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4093
+//line ../../tmp/goopg_grammar.y:4088
 		{
 			yyVAL.ct = castType{name: tzJoin("timestamp", yyDollar[2].str)}
 		}
 	case 753:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4098
+//line ../../tmp/goopg_grammar.y:4093
 		{
 			yyVAL.ct = castType{name: tzJoin("time", yyDollar[5].str), args: []int64{int64(yyDollar[3].ival)}}
 		}
 	case 754:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4100
+//line ../../tmp/goopg_grammar.y:4095
 		{
 			yyVAL.ct = castType{name: tzJoin("timestamp", yyDollar[5].str), args: []int64{int64(yyDollar[3].ival)}}
 		}
 	case 755:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4102
+//line ../../tmp/goopg_grammar.y:4097
 		{
 			yyVAL.ct = castType{schema: yyDollar[1].str, name: yyDollar[3].str}
 		}
 	case 756:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4108
+//line ../../tmp/goopg_grammar.y:4103
 		{
 			typmod, ok := IntervalQualTypmod(yyDollar[2].ivq.hi, yyDollar[2].ivq.lo, yyDollar[2].ivq.prec)
 			if !ok {
@@ -17620,247 +17620,247 @@ yydefault:
 		}
 	case 757:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4121
+//line ../../tmp/goopg_grammar.y:4116
 		{
 			yyVAL.ct = yyDollar[1].ct.withArrays(yyDollar[2].ival)
 		}
 	case 759:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4127
+//line ../../tmp/goopg_grammar.y:4122
 		{
 			yyVAL.ival = 1
 		}
 	case 760:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4128
+//line ../../tmp/goopg_grammar.y:4123
 		{
 			yyVAL.ival = 1
 		}
 	case 761:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4131
+//line ../../tmp/goopg_grammar.y:4126
 		{
 			yyVAL.ival = 0
 		}
 	case 762:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4132
+//line ../../tmp/goopg_grammar.y:4127
 		{
 			yyVAL.ival = yyDollar[3].ival + 1
 		}
 	case 763:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4133
+//line ../../tmp/goopg_grammar.y:4128
 		{
 			yyVAL.ival = yyDollar[4].ival + 1
 		}
 	case 764:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4136
+//line ../../tmp/goopg_grammar.y:4131
 		{
 			yyVAL.str = "character"
 		}
 	case 765:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4137
+//line ../../tmp/goopg_grammar.y:4132
 		{
 			yyVAL.str = "char"
 		}
 	case 766:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4138
+//line ../../tmp/goopg_grammar.y:4133
 		{
 			yyVAL.str = "character"
 		}
 	case 767:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4141
+//line ../../tmp/goopg_grammar.y:4136
 		{
 			yyVAL.str = "double"
 		}
 	case 768:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4142
+//line ../../tmp/goopg_grammar.y:4137
 		{
 			yyVAL.str = "precision"
 		}
 	case 769:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4145
+//line ../../tmp/goopg_grammar.y:4140
 		{
 			yyVAL.str = ""
 		}
 	case 770:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4146
+//line ../../tmp/goopg_grammar.y:4141
 		{
 			yyVAL.str = "tz"
 		}
 	case 771:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4147
+//line ../../tmp/goopg_grammar.y:4142
 		{
 			yyVAL.str = ""
 		}
 	case 772:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4154
+//line ../../tmp/goopg_grammar.y:4149
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 773:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4155
+//line ../../tmp/goopg_grammar.y:4150
 		{
 			yyVAL.str = "varchar"
 		}
 	case 774:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4156
+//line ../../tmp/goopg_grammar.y:4151
 		{
 			yyVAL.str = "text"
 		}
 	case 775:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4157
+//line ../../tmp/goopg_grammar.y:4152
 		{
 			yyVAL.str = "name"
 		}
 	case 776:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4158
+//line ../../tmp/goopg_grammar.y:4153
 		{
 			yyVAL.str = "bigint"
 		}
 	case 777:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4159
+//line ../../tmp/goopg_grammar.y:4154
 		{
 			yyVAL.str = "int"
 		}
 	case 778:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4160
+//line ../../tmp/goopg_grammar.y:4155
 		{
 			yyVAL.str = "integer"
 		}
 	case 779:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4161
+//line ../../tmp/goopg_grammar.y:4156
 		{
 			yyVAL.str = "smallint"
 		}
 	case 780:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4162
+//line ../../tmp/goopg_grammar.y:4157
 		{
 			yyVAL.str = "float"
 		}
 	case 781:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4163
+//line ../../tmp/goopg_grammar.y:4158
 		{
 			yyVAL.str = "real"
 		}
 	case 782:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4164
+//line ../../tmp/goopg_grammar.y:4159
 		{
 			yyVAL.str = "numeric"
 		}
 	case 783:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4165
+//line ../../tmp/goopg_grammar.y:4160
 		{
 			yyVAL.str = "decimal"
 		}
 	case 784:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4166
+//line ../../tmp/goopg_grammar.y:4161
 		{
 			yyVAL.str = "decimal"
 		}
 	case 785:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4167
+//line ../../tmp/goopg_grammar.y:4162
 		{
 			yyVAL.str = "boolean"
 		}
 	case 786:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4168
+//line ../../tmp/goopg_grammar.y:4163
 		{
 			yyVAL.str = "interval"
 		}
 	case 787:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4169
+//line ../../tmp/goopg_grammar.y:4164
 		{
 			yyVAL.str = "unknown"
 		}
 	case 788:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4175
+//line ../../tmp/goopg_grammar.y:4170
 		{
 			yyVAL.str = "json"
 		}
 	case 789:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4176
+//line ../../tmp/goopg_grammar.y:4171
 		{
 			yyVAL.str = "xml"
 		}
 	case 790:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4177
+//line ../../tmp/goopg_grammar.y:4172
 		{
 			yyVAL.str = "path"
 		}
 	case 791:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4185
+//line ../../tmp/goopg_grammar.y:4180
 		{
 			yyVAL.str = "label"
 		}
 	case 792:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4192
+//line ../../tmp/goopg_grammar.y:4187
 		{
 			yyVAL.vrows = [][]Expr{yyDollar[2].exprs}
 		}
 	case 793:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4196
+//line ../../tmp/goopg_grammar.y:4191
 		{
 			yyVAL.vrows = append(yyDollar[1].vrows, yyDollar[4].exprs)
 		}
 	case 794:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4203
+//line ../../tmp/goopg_grammar.y:4198
 		{
 			yyVAL.exprs = []Expr{yyDollar[1].expr}
 		}
 	case 795:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4204
+//line ../../tmp/goopg_grammar.y:4199
 		{
 			yyVAL.exprs = append(yyDollar[1].exprs, yyDollar[3].expr)
 		}
 	case 796:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4207
+//line ../../tmp/goopg_grammar.y:4202
 		{
 			yyVAL.expr = yyDollar[1].expr
 		}
 	case 797:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4208
+//line ../../tmp/goopg_grammar.y:4203
 		{
 			yyVAL.expr = NewDefaultMarker(yyDollar[1].p)
 		}
 	case 798:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4217
+//line ../../tmp/goopg_grammar.y:4212
 		{
 			is := yyDollar[1].stmt.(*InsertStmt)
 			is.OnConflict = yyDollar[2].oc
@@ -17868,7 +17868,7 @@ yydefault:
 		}
 	case 799:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4232
+//line ../../tmp/goopg_grammar.y:4227
 		{
 			src := yyDollar[5].node.(*insRest)
 			is := NewInsertStmt(yyDollar[1].p, rangeVarFromName(yyDollar[3].qn, yyDollar[4].str), nil, src.src.rows)
@@ -17884,7 +17884,7 @@ yydefault:
 		}
 	case 800:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4246
+//line ../../tmp/goopg_grammar.y:4241
 		{
 			src := yyDollar[6].node.(*insRest)
 			/* $<p>2 — the INSERT keyword. $<p>1 is with_clause, whose
@@ -17903,37 +17903,37 @@ yydefault:
 		}
 	case 801:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4267
+//line ../../tmp/goopg_grammar.y:4262
 		{
 			yyVAL.oc = nil
 		}
 	case 802:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4269
+//line ../../tmp/goopg_grammar.y:4264
 		{
 			yyVAL.oc = NewOnConflictClauseAt(yyDollar[1].p, yyDollar[3].oct, OnConflictNothing, nil, nil)
 		}
 	case 803:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4271
+//line ../../tmp/goopg_grammar.y:4266
 		{
 			yyVAL.oc = NewOnConflictClauseAt(yyDollar[1].p, yyDollar[3].oct, OnConflictUpdate, yyDollar[7].ualist, yyDollar[8].expr)
 		}
 	case 804:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4274
+//line ../../tmp/goopg_grammar.y:4269
 		{
 			yyVAL.oct = nil
 		}
 	case 805:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4275
+//line ../../tmp/goopg_grammar.y:4270
 		{
 			yyVAL.oct = arbiterAt(arbiterFromExprs(yyDollar[2].exprs), yyDollar[2].p)
 		}
 	case 806:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4277
+//line ../../tmp/goopg_grammar.y:4272
 		{
 			t := arbiterAt(arbiterFromExprs(yyDollar[2].exprs), yyDollar[2].p)
 			t.Where = yyDollar[5].expr
@@ -17941,284 +17941,284 @@ yydefault:
 		}
 	case 807:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4282
+//line ../../tmp/goopg_grammar.y:4277
 		{
 			yyVAL.oct = arbiterAt(NewOnConflictTarget(nil, yyDollar[3].str, nil), yyDollar[1].p)
 		}
 	case 808:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4285
+//line ../../tmp/goopg_grammar.y:4280
 		{
 			yyVAL.ualist = []UpdateAssign{yyDollar[1].ua}
 		}
 	case 809:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4286
+//line ../../tmp/goopg_grammar.y:4281
 		{
 			yyVAL.ualist = append(yyDollar[1].ualist, yyDollar[3].ua)
 		}
 	case 810:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4290
+//line ../../tmp/goopg_grammar.y:4285
 		{
 			yyVAL.tgt = setTarget{name: yyDollar[1].str, pos: yyDollar[1].p, path: yyDollar[2].path}
 		}
 	case 811:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4293
+//line ../../tmp/goopg_grammar.y:4288
 		{
 			yyVAL.tgts = []setTarget{yyDollar[1].tgt}
 		}
 	case 812:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4294
+//line ../../tmp/goopg_grammar.y:4289
 		{
 			yyVAL.tgts = append(yyDollar[1].tgts, yyDollar[3].tgt)
 		}
 	case 813:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4297
+//line ../../tmp/goopg_grammar.y:4292
 		{
 			yyVAL.path = nil
 		}
 	case 814:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4298
+//line ../../tmp/goopg_grammar.y:4293
 		{
 			yyVAL.path = append(yyDollar[1].path, yyDollar[2].path...)
 		}
 	case 815:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4301
+//line ../../tmp/goopg_grammar.y:4296
 		{
 			yyVAL.path = []Indirection{{Field: yyDollar[2].str}}
 		}
 	case 816:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4302
+//line ../../tmp/goopg_grammar.y:4297
 		{
 			yyVAL.path = []Indirection{{Star: true}}
 		}
 	case 817:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4303
+//line ../../tmp/goopg_grammar.y:4298
 		{
 			yyVAL.path = subscriptStep(yyDollar[1].p, false, yyDollar[2].expr, nil)
 		}
 	case 818:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4304
+//line ../../tmp/goopg_grammar.y:4299
 		{
 			yyVAL.path = subscriptStep(yyDollar[1].p, true, yyDollar[2].expr, yyDollar[4].expr)
 		}
 	case 819:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4305
+//line ../../tmp/goopg_grammar.y:4300
 		{
 			yyVAL.path = subscriptStep(yyDollar[1].p, true, nil, yyDollar[3].expr)
 		}
 	case 820:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4306
+//line ../../tmp/goopg_grammar.y:4301
 		{
 			yyVAL.path = subscriptStep(yyDollar[1].p, true, yyDollar[2].expr, nil)
 		}
 	case 821:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4307
+//line ../../tmp/goopg_grammar.y:4302
 		{
 			yyVAL.path = subscriptStep(yyDollar[1].p, true, nil, nil)
 		}
 	case 822:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4311
+//line ../../tmp/goopg_grammar.y:4306
 		{
 			yyVAL.ua = assignTo(yyDollar[1].tgt, yyDollar[3].expr)
 		}
 	case 823:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4314
+//line ../../tmp/goopg_grammar.y:4309
 		{
 			yyVAL.ua = assignTo(yyDollar[1].tgt, NewDefaultMarker(yyDollar[3].p))
 		}
 	case 824:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4323
+//line ../../tmp/goopg_grammar.y:4318
 		{
 			yyVAL.ua = assignRow(yyDollar[1].p, yyDollar[2].tgts, multiSetRHS(yylex, yyDollar[5].expr, yyDollar[5].p))
 		}
 	case 825:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4325
+//line ../../tmp/goopg_grammar.y:4320
 		{
 			yyVAL.ua = assignRow(yyDollar[1].p, yyDollar[2].tgts, NewRowExpr(yyDollar[5].p, yyDollar[6].exprs))
 		}
 	case 826:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4329
+//line ../../tmp/goopg_grammar.y:4324
 		{
 			yyVAL.exprs = []Expr{NewDefaultMarker(yyDollar[1].p)}
 		}
 	case 827:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4330
+//line ../../tmp/goopg_grammar.y:4325
 		{
 			yyVAL.exprs = append(yyDollar[1].exprs, NewDefaultMarker(yyDollar[3].p))
 		}
 	case 828:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4331
+//line ../../tmp/goopg_grammar.y:4326
 		{
 			yyVAL.exprs = append(yyDollar[1].exprs, NewDefaultMarker(yyDollar[3].p))
 		}
 	case 829:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4332
+//line ../../tmp/goopg_grammar.y:4327
 		{
 			yyVAL.exprs = append(yyDollar[1].exprs, yyDollar[3].expr)
 		}
 	case 830:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4335
+//line ../../tmp/goopg_grammar.y:4330
 		{
 			yyVAL.expr = nil
 		}
 	case 831:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4336
+//line ../../tmp/goopg_grammar.y:4331
 		{
 			yyVAL.expr = yyDollar[2].expr
 		}
 	case 832:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4340
+//line ../../tmp/goopg_grammar.y:4335
 		{
 			yyVAL.returning = returningClause{}
 		}
 	case 833:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4344
+//line ../../tmp/goopg_grammar.y:4339
 		{
 			yyVAL.returning = returningClause{options: yyDollar[2].retopts, targets: yyDollar[3].targets}
 		}
 	case 834:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4347
+//line ../../tmp/goopg_grammar.y:4342
 		{
 			yyVAL.retopts = nil
 		}
 	case 835:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4348
+//line ../../tmp/goopg_grammar.y:4343
 		{
 			yyVAL.retopts = yyDollar[3].retopts
 		}
 	case 836:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4352
+//line ../../tmp/goopg_grammar.y:4347
 		{
 			yyVAL.retopts = []ReturningOption{{pos: yyDollar[1].p, New: yyDollar[1].b, Name: yyDollar[3].str}}
 		}
 	case 837:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4354
+//line ../../tmp/goopg_grammar.y:4349
 		{
 			yyVAL.retopts = append(yyDollar[1].retopts, ReturningOption{pos: yyDollar[3].p, New: yyDollar[3].b, Name: yyDollar[5].str})
 		}
 	case 838:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4357
+//line ../../tmp/goopg_grammar.y:4352
 		{
 			yyVAL.b = false
 		}
 	case 839:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4358
+//line ../../tmp/goopg_grammar.y:4353
 		{
 			yyVAL.b = true
 		}
 	case 840:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4363
+//line ../../tmp/goopg_grammar.y:4358
 		{
 			yyVAL.str = ""
 		}
 	case 841:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4364
+//line ../../tmp/goopg_grammar.y:4359
 		{
 			yyVAL.str = yyDollar[2].str
 		}
 	case 842:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4367
+//line ../../tmp/goopg_grammar.y:4362
 		{
 			yyVAL.node = &insRest{src: yyDollar[1].isrc}
 		}
 	case 843:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4368
+//line ../../tmp/goopg_grammar.y:4363
 		{
 			yyVAL.node = &insRest{cols: yyDollar[1].tgts, src: yyDollar[2].isrc}
 		}
 	case 844:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4370
+//line ../../tmp/goopg_grammar.y:4365
 		{
 			yyVAL.node = &insRest{overriding: OverridingKind(yyDollar[2].ival), src: yyDollar[4].isrc}
 		}
 	case 845:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4372
+//line ../../tmp/goopg_grammar.y:4367
 		{
 			yyVAL.node = &insRest{cols: yyDollar[1].tgts, overriding: OverridingKind(yyDollar[3].ival), src: yyDollar[5].isrc}
 		}
 	case 846:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4375
+//line ../../tmp/goopg_grammar.y:4370
 		{
 			yyVAL.tgts = yyDollar[2].tgts
 		}
 	case 847:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4378
+//line ../../tmp/goopg_grammar.y:4373
 		{
 			yyVAL.ival = int(OverridingUserValue)
 		}
 	case 848:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4379
+//line ../../tmp/goopg_grammar.y:4374
 		{
 			yyVAL.ival = int(OverridingSystemValue)
 		}
 	case 849:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4382
+//line ../../tmp/goopg_grammar.y:4377
 		{
 			yyVAL.strs = []string{yyDollar[1].str}
 		}
 	case 850:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4383
+//line ../../tmp/goopg_grammar.y:4378
 		{
 			yyVAL.strs = append(yyDollar[1].strs, yyDollar[3].str)
 		}
 	case 851:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4386
+//line ../../tmp/goopg_grammar.y:4381
 		{
 			yyVAL.isrc = yyDollar[1].isrc
 		}
 	case 852:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4388
+//line ../../tmp/goopg_grammar.y:4383
 		{
 			i := &insSrc{def: true}
 			yyVAL.isrc = i
 		}
 	case 853:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4392
+//line ../../tmp/goopg_grammar.y:4387
 		{
 			// Upstream parses INSERT's source as a full select_stmt; a
 			// bare VALUES select converts to Rows here so analyzer/
@@ -18235,13 +18235,13 @@ yydefault:
 		}
 	case 854:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4413
+//line ../../tmp/goopg_grammar.y:4408
 		{
 			yyVAL.stmt = setReturning(yyDollar[1].stmt, yyDollar[2].returning)
 		}
 	case 855:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4417
+//line ../../tmp/goopg_grammar.y:4412
 		{
 			rv := rangeVarFromName(yyDollar[2].qn, yyDollar[3].str)
 			w := yyDollar[7].node.(*updWhere)
@@ -18255,7 +18255,7 @@ yydefault:
 		}
 	case 856:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4431
+//line ../../tmp/goopg_grammar.y:4426
 		{
 			rv := rangeVarFromName(yyDollar[3].qn, yyDollar[4].str)
 			rv.Only = true
@@ -18270,7 +18270,7 @@ yydefault:
 		}
 	case 857:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4444
+//line ../../tmp/goopg_grammar.y:4439
 		{
 			rv := rangeVarFromName(yyDollar[3].qn, yyDollar[4].str)
 			w := yyDollar[8].node.(*updWhere)
@@ -18286,73 +18286,73 @@ yydefault:
 		}
 	case 858:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4461
+//line ../../tmp/goopg_grammar.y:4456
 		{
 			yyVAL.str = ""
 		}
 	case 859:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4462
+//line ../../tmp/goopg_grammar.y:4457
 		{
 			yyVAL.str = yyDollar[2].str
 		}
 	case 860:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4463
+//line ../../tmp/goopg_grammar.y:4458
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 861:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4466
+//line ../../tmp/goopg_grammar.y:4461
 		{
 			yyVAL.rvars = nil
 		}
 	case 862:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4467
+//line ../../tmp/goopg_grammar.y:4462
 		{
 			yyVAL.rvars = yyDollar[2].rvars
 		}
 	case 863:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4472
+//line ../../tmp/goopg_grammar.y:4467
 		{
 			yyVAL.rvars = []RangeVar{joinOperand(yylex.(*lexerState), yyDollar[1].fexpr)}
 		}
 	case 864:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4473
+//line ../../tmp/goopg_grammar.y:4468
 		{
 			yyVAL.rvars = append(yyDollar[1].rvars, joinOperand(yylex.(*lexerState), yyDollar[3].fexpr))
 		}
 	case 865:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4479
+//line ../../tmp/goopg_grammar.y:4474
 		{
 			yyVAL.node = &updWhere{}
 		}
 	case 866:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4480
+//line ../../tmp/goopg_grammar.y:4475
 		{
 			yyVAL.node = &updWhere{expr: yyDollar[2].expr}
 		}
 	case 867:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4481
+//line ../../tmp/goopg_grammar.y:4476
 		{
 			yyVAL.node = &updWhere{currentOf: yyDollar[4].str}
 		}
 	case 868:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4489
+//line ../../tmp/goopg_grammar.y:4484
 		{
 			yyVAL.stmt = setReturning(yyDollar[1].stmt, yyDollar[2].returning)
 		}
 	case 869:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4493
+//line ../../tmp/goopg_grammar.y:4488
 		{
 			rv := rangeVarFromName(yyDollar[3].qn, yyDollar[4].str)
 			w := yyDollar[6].node.(*updWhere)
@@ -18366,7 +18366,7 @@ yydefault:
 		}
 	case 870:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4505
+//line ../../tmp/goopg_grammar.y:4500
 		{
 			rv := rangeVarFromName(yyDollar[4].qn, yyDollar[5].str)
 			rv.Only = true
@@ -18381,7 +18381,7 @@ yydefault:
 		}
 	case 871:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4518
+//line ../../tmp/goopg_grammar.y:4513
 		{
 			rv := rangeVarFromName(yyDollar[4].qn, yyDollar[5].str)
 			w := yyDollar[7].node.(*updWhere)
@@ -18397,43 +18397,43 @@ yydefault:
 		}
 	case 872:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4533
+//line ../../tmp/goopg_grammar.y:4528
 		{
 			yyVAL.rvars = nil
 		}
 	case 873:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4534
+//line ../../tmp/goopg_grammar.y:4529
 		{
 			yyVAL.rvars = yyDollar[2].rvars
 		}
 	case 874:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4537
+//line ../../tmp/goopg_grammar.y:4532
 		{
 			yyVAL.node = &updWhere{}
 		}
 	case 875:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4538
+//line ../../tmp/goopg_grammar.y:4533
 		{
 			yyVAL.node = &updWhere{expr: yyDollar[2].expr}
 		}
 	case 876:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4539
+//line ../../tmp/goopg_grammar.y:4534
 		{
 			yyVAL.node = &updWhere{currentOf: yyDollar[4].str}
 		}
 	case 877:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4543
+//line ../../tmp/goopg_grammar.y:4538
 		{
 			yyVAL.node = &colConstraints{}
 		}
 	case 878:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4545
+//line ../../tmp/goopg_grammar.y:4540
 		{
 			cc := yyDollar[1].node.(*colConstraints)
 			cc.add(yylex, yyDollar[2].node.(*colConstraint), yyDollar[2].p)
@@ -18441,19 +18441,19 @@ yydefault:
 		}
 	case 879:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4548
+//line ../../tmp/goopg_grammar.y:4543
 		{
 			yyVAL.node = &colConstraint{kind: "nn"}
 		}
 	case 880:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4549
+//line ../../tmp/goopg_grammar.y:4544
 		{
 			yyVAL.node = &colConstraint{kind: "nn_noinh"}
 		}
 	case 881:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4552
+//line ../../tmp/goopg_grammar.y:4547
 		{
 			c := yyDollar[3].node.(*colConstraint)
 			c.name = yyDollar[2].str
@@ -18461,49 +18461,49 @@ yydefault:
 		}
 	case 882:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4561
+//line ../../tmp/goopg_grammar.y:4556
 		{
 			yyVAL.node = &colConstraint{kind: "collate", text: yyDollar[2].str}
 		}
 	case 883:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4562
+//line ../../tmp/goopg_grammar.y:4557
 		{
 			yyVAL.node = &colConstraint{kind: "compression", text: yyDollar[2].str}
 		}
 	case 884:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4565
+//line ../../tmp/goopg_grammar.y:4560
 		{
 			yyVAL.node = &colConstraint{kind: "fdwoptions", fdwOptions: yyDollar[3].fopts}
 		}
 	case 885:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4574
+//line ../../tmp/goopg_grammar.y:4569
 		{
 			yyVAL.node = &colConstraint{kind: "pk"}
 		}
 	case 886:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4575
+//line ../../tmp/goopg_grammar.y:4570
 		{
 			yyVAL.node = &colConstraint{kind: "uq"}
 		}
 	case 887:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4576
+//line ../../tmp/goopg_grammar.y:4571
 		{
 			yyVAL.node = &colConstraint{kind: "uq_nnd"}
 		}
 	case 888:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4577
+//line ../../tmp/goopg_grammar.y:4572
 		{
 			yyVAL.node = &colConstraint{kind: "uq"}
 		}
 	case 889:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4591
+//line ../../tmp/goopg_grammar.y:4586
 		{
 			k := "gen"
 			if yyDollar[7].b {
@@ -18513,56 +18513,56 @@ yydefault:
 		}
 	case 890:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4599
+//line ../../tmp/goopg_grammar.y:4594
 		{
 			yyVAL.node = &colConstraint{kind: "identity_always", seq: yyDollar[5].node.(*identityOpts)}
 		}
 	case 891:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4601
+//line ../../tmp/goopg_grammar.y:4596
 		{
 			raiseErr(yylex, &SyntaxError{Pos: yyDollar[2].p, Raw: true, Message: "for a generated column, GENERATED ALWAYS must be specified"})
 			yyVAL.node = &colConstraint{kind: "gen"}
 		}
 	case 892:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4606
+//line ../../tmp/goopg_grammar.y:4601
 		{
 			yyVAL.node = &colConstraint{kind: "identity_default", seq: yyDollar[6].node.(*identityOpts)}
 		}
 	case 893:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4607
+//line ../../tmp/goopg_grammar.y:4602
 		{
 			yyVAL.node = &colConstraint{kind: "attr_deferrable"}
 		}
 	case 894:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4608
+//line ../../tmp/goopg_grammar.y:4603
 		{
 			yyVAL.node = &colConstraint{kind: "attr_not_deferrable"}
 		}
 	case 895:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4609
+//line ../../tmp/goopg_grammar.y:4604
 		{
 			yyVAL.node = &colConstraint{kind: "attr_initially_deferred"}
 		}
 	case 896:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4610
+//line ../../tmp/goopg_grammar.y:4605
 		{
 			yyVAL.node = &colConstraint{kind: "attr_initially_immediate"}
 		}
 	case 897:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4614
+//line ../../tmp/goopg_grammar.y:4609
 		{
 			yyVAL.node = &colConstraint{kind: "def", expr: yyDollar[2].expr}
 		}
 	case 898:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4620
+//line ../../tmp/goopg_grammar.y:4615
 		{
 			k := "check"
 			if yyDollar[2].b {
@@ -18572,37 +18572,37 @@ yydefault:
 		}
 	case 899:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4631
+//line ../../tmp/goopg_grammar.y:4626
 		{
 			yyVAL.node = &colConstraint{kind: "attr_not_enforced"}
 		}
 	case 900:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4632
+//line ../../tmp/goopg_grammar.y:4627
 		{
 			yyVAL.node = &colConstraint{kind: "attr_enforced"}
 		}
 	case 901:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4635
+//line ../../tmp/goopg_grammar.y:4630
 		{
 			yyVAL.node = &colConstraint{kind: "attr_not_valid"}
 		}
 	case 902:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4636
+//line ../../tmp/goopg_grammar.y:4631
 		{
 			yyVAL.node = &colConstraint{kind: "null"}
 		}
 	case 903:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4637
+//line ../../tmp/goopg_grammar.y:4632
 		{
 			yyVAL.node = &colConstraint{kind: "storage", text: yyDollar[2].str}
 		}
 	case 904:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4639
+//line ../../tmp/goopg_grammar.y:4634
 		{
 			i := &colConstraint{kind: "fk"}
 			acts := yyDollar[5].node.(*fkActs)
@@ -18611,50 +18611,50 @@ yydefault:
 		}
 	case 905:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4647
+//line ../../tmp/goopg_grammar.y:4642
 		{
 			yyVAL.strs = nil
 		}
 	case 906:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4648
+//line ../../tmp/goopg_grammar.y:4643
 		{
 			yyVAL.strs = yyDollar[2].strs
 		}
 	case 907:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4651
+//line ../../tmp/goopg_grammar.y:4646
 		{
 			yyVAL.node = &fkActs{}
 		}
 	case 908:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4652
+//line ../../tmp/goopg_grammar.y:4647
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 909:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4655
+//line ../../tmp/goopg_grammar.y:4650
 		{
 			i := &fkActs{}
 			yyVAL.node = applyFkAction(i, yyDollar[1].node.(*namedFkAct))
 		}
 	case 910:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4656
+//line ../../tmp/goopg_grammar.y:4651
 		{
 			yyVAL.node = applyFkAction(yyDollar[1].node.(*fkActs), yyDollar[2].node.(*namedFkAct))
 		}
 	case 911:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4659
+//line ../../tmp/goopg_grammar.y:4654
 		{
 			yyVAL.node = &namedFkAct{del: true, act: yyDollar[3].node.(FKAction)}
 		}
 	case 912:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4661
+//line ../../tmp/goopg_grammar.y:4656
 		{
 			sa := yyDollar[3].node.(*namedFkAct)
 			sa.del = true
@@ -18662,19 +18662,19 @@ yydefault:
 		}
 	case 913:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4666
+//line ../../tmp/goopg_grammar.y:4661
 		{
 			yyVAL.node = &namedFkAct{up: true, act: yyDollar[4].node.(FKAction)}
 		}
 	case 914:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4667
+//line ../../tmp/goopg_grammar.y:4662
 		{
 			yyVAL.node = &namedFkAct{up: true, act: yyDollar[3].node.(FKAction)}
 		}
 	case 915:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4669
+//line ../../tmp/goopg_grammar.y:4664
 		{
 			sa := yyDollar[3].node.(*namedFkAct)
 			sa.up = true
@@ -18682,109 +18682,109 @@ yydefault:
 		}
 	case 916:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4679
+//line ../../tmp/goopg_grammar.y:4674
 		{
 			yyVAL.node = &namedFkAct{act: FKActionSetNull, setCols: yyDollar[3].strs}
 		}
 	case 917:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4680
+//line ../../tmp/goopg_grammar.y:4675
 		{
 			yyVAL.node = &namedFkAct{act: FKActionSetDefault, setCols: yyDollar[3].strs}
 		}
 	case 918:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4683
+//line ../../tmp/goopg_grammar.y:4678
 		{
 			yyVAL.strs = nil
 		}
 	case 919:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4684
+//line ../../tmp/goopg_grammar.y:4679
 		{
 			yyVAL.strs = yyDollar[2].strs
 		}
 	case 920:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4687
+//line ../../tmp/goopg_grammar.y:4682
 		{
 			yyVAL.b = false
 		}
 	case 921:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4688
+//line ../../tmp/goopg_grammar.y:4683
 		{
 			yyVAL.b = true
 		}
 	case 922:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4689
+//line ../../tmp/goopg_grammar.y:4684
 		{
 			yyVAL.b = false
 		}
 	case 923:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4690
+//line ../../tmp/goopg_grammar.y:4685
 		{
 			yyVAL.b = false
 		}
 	case 924:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4693
+//line ../../tmp/goopg_grammar.y:4688
 		{
 			yyVAL.b = false
 		}
 	case 925:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4694
+//line ../../tmp/goopg_grammar.y:4689
 		{
 			yyVAL.b = false
 		}
 	case 926:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4695
+//line ../../tmp/goopg_grammar.y:4690
 		{
 			yyVAL.b = true
 		}
 	case 927:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4698
+//line ../../tmp/goopg_grammar.y:4693
 		{
 			yyVAL.b = true
 		}
 	case 928:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4699
+//line ../../tmp/goopg_grammar.y:4694
 		{
 			yyVAL.b = false
 		}
 	case 929:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4700
+//line ../../tmp/goopg_grammar.y:4695
 		{
 			yyVAL.b = true
 		}
 	case 930:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4703
+//line ../../tmp/goopg_grammar.y:4698
 		{
 			yyVAL.node = FKActionCascade
 		}
 	case 931:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4704
+//line ../../tmp/goopg_grammar.y:4699
 		{
 			yyVAL.node = FKActionRestrict
 		}
 	case 932:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:4705
+//line ../../tmp/goopg_grammar.y:4700
 		{
 			yyVAL.node = FKActionNoAction
 		}
 	case 1921:
 		yyDollar = yyS[yypt-10 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5734
+//line ../../tmp/goopg_grammar.y:5729
 		{
 			ct := createTableFromElems(yylex, objectNameFromQn(yyDollar[5].qn), yyDollar[7].node.([]*tableElem))
 			if pfx := yyDollar[2].node.(*createPrefix); pfx != nil {
@@ -18809,7 +18809,7 @@ yydefault:
 		}
 	case 1922:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5757
+//line ../../tmp/goopg_grammar.y:5752
 		{
 			tbl := objectNameFromQn(yyDollar[5].qn)
 			ct := NewCreateTableStmt(0, tbl, nil, nil)
@@ -18844,7 +18844,7 @@ yydefault:
 		}
 	case 1923:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5795
+//line ../../tmp/goopg_grammar.y:5790
 		{
 			src := yyDollar[8].node.(*ctasSrc)
 			ct := NewCreateTableStmt(0, objectNameFromQn(yyDollar[5].qn), nil, nil)
@@ -18859,7 +18859,7 @@ yydefault:
 		}
 	case 1924:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5810
+//line ../../tmp/goopg_grammar.y:5805
 		{
 			ct := NewCreateTableStmt(0, objectNameFromQn(yyDollar[5].qn), nil, nil)
 			if pfx := yyDollar[2].node.(*createPrefix); pfx != nil {
@@ -18874,19 +18874,19 @@ yydefault:
 		}
 	case 1925:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5825
+//line ../../tmp/goopg_grammar.y:5820
 		{
 			yyVAL.node = &partBound{inVals: yyDollar[5].exprs}
 		}
 	case 1926:
 		yyDollar = yyS[yypt-10 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5832
+//line ../../tmp/goopg_grammar.y:5827
 		{
 			yyVAL.node = &partBound{from: partBoundValues(yylex, yyDollar[5].exprs), to: partBoundValues(yylex, yyDollar[9].exprs)}
 		}
 	case 1927:
 		yyDollar = yyS[yypt-11 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5839
+//line ../../tmp/goopg_grammar.y:5834
 		{
 			m, r := int64(yyDollar[7].ival), int64(yyDollar[10].ival)
 			if !eqFold(yyDollar[6].str, "modulus") || !eqFold(yyDollar[9].str, "remainder") {
@@ -18896,73 +18896,73 @@ yydefault:
 		}
 	case 1928:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5847
+//line ../../tmp/goopg_grammar.y:5842
 		{
 			yyVAL.node = &partBound{isDefault: true}
 		}
 	case 1929:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5853
+//line ../../tmp/goopg_grammar.y:5848
 		{
 			yyVAL.node = (*createPrefix)(nil)
 		}
 	case 1930:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5854
+//line ../../tmp/goopg_grammar.y:5849
 		{
 			yyVAL.node = &createPrefix{temporary: true}
 		}
 	case 1931:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5855
+//line ../../tmp/goopg_grammar.y:5850
 		{
 			yyVAL.node = &createPrefix{temporary: true}
 		}
 	case 1932:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5856
+//line ../../tmp/goopg_grammar.y:5851
 		{
 			yyVAL.node = &createPrefix{unlogged: true}
 		}
 	case 1933:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5859
+//line ../../tmp/goopg_grammar.y:5854
 		{
 			yyVAL.b = false
 		}
 	case 1934:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5860
+//line ../../tmp/goopg_grammar.y:5855
 		{
 			yyVAL.b = true
 		}
 	case 1935:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5865
+//line ../../tmp/goopg_grammar.y:5860
 		{
 			yyVAL.node = []*tableElem(nil)
 		}
 	case 1936:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5866
+//line ../../tmp/goopg_grammar.y:5861
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 1937:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5869
+//line ../../tmp/goopg_grammar.y:5864
 		{
 			yyVAL.node = []*tableElem{yyDollar[1].node.(*tableElem)}
 		}
 	case 1938:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5870
+//line ../../tmp/goopg_grammar.y:5865
 		{
 			yyVAL.node = append(yyDollar[1].node.([]*tableElem), yyDollar[3].node.(*tableElem))
 		}
 	case 1939:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5874
+//line ../../tmp/goopg_grammar.y:5869
 		{
 			cs := &colSpec{name: yyDollar[1].str, namePos: yyDollar[1].p, typePos: yyDollar[2].p}
 			tw := yyDollar[2].node.(*typeWithArgs)
@@ -18986,48 +18986,48 @@ yydefault:
 		}
 	case 1940:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5898
+//line ../../tmp/goopg_grammar.y:5893
 		{
 			n := objectNameFromQn(yyDollar[2].qn)
 			yyVAL.node = &tableElem{like: &n, likeOpts: yyDollar[3].str}
 		}
 	case 1941:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5902
+//line ../../tmp/goopg_grammar.y:5897
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 1942:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5906
+//line ../../tmp/goopg_grammar.y:5901
 		{
 			a, _ := yyDollar[5].node.(*constrAttrs)
 			yyVAL.node = &tableElem{keyPos: yyDollar[1].p, pk: yyDollar[3].strs, pkIncl: yyDollar[4].strs, pkAttrs: a}
 		}
 	case 1943:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5908
+//line ../../tmp/goopg_grammar.y:5903
 		{
 			a, _ := yyDollar[5].node.(*constrAttrs)
 			yyVAL.node = &tableElem{keyPos: yyDollar[1].p, uq: [][]string{yyDollar[3].strs}, uqNND: yyDollar[2].b, uqIncl: yyDollar[4].strs, uqAttrs: a}
 		}
 	case 1944:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5910
+//line ../../tmp/goopg_grammar.y:5905
 		{
 			a, _ := yyDollar[7].node.(*constrAttrs)
 			yyVAL.node = &tableElem{keyPos: yyDollar[1].p, pk: yyDollar[5].strs, namedPk: namedTableConstraint(yyDollar[2].str, yyDollar[5].strs, true, yyDollar[6].strs, false, a)}
 		}
 	case 1945:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5915
+//line ../../tmp/goopg_grammar.y:5910
 		{
 			a, _ := yyDollar[7].node.(*constrAttrs)
 			yyVAL.node = &tableElem{keyPos: yyDollar[1].p, namedUq: namedTableConstraint(yyDollar[2].str, yyDollar[5].strs, false, yyDollar[6].strs, yyDollar[4].b, a)}
 		}
 	case 1946:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5923
+//line ../../tmp/goopg_grammar.y:5918
 		{
 			a, _ := yyDollar[8].node.(*constrAttrs)
 			w, _ := yyDollar[7].node.(Expr) // opt_exclude_where boxes an untyped nil
@@ -19035,7 +19035,7 @@ yydefault:
 		}
 	case 1947:
 		yyDollar = yyS[yypt-10 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5929
+//line ../../tmp/goopg_grammar.y:5924
 		{
 			a, _ := yyDollar[10].node.(*constrAttrs)
 			w, _ := yyDollar[9].node.(Expr)
@@ -19043,33 +19043,33 @@ yydefault:
 		}
 	case 1948:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5942
+//line ../../tmp/goopg_grammar.y:5937
 		{
 			yyVAL.node = &tableElem{notNull: &tableNotNull{col: yyDollar[3].str, noInherit: yyDollar[4].b}}
 		}
 	case 1949:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5944
+//line ../../tmp/goopg_grammar.y:5939
 		{
 			yyVAL.node = &tableElem{notNull: &tableNotNull{name: yyDollar[2].str, col: yyDollar[5].str, noInherit: yyDollar[6].b}}
 		}
 	case 1950:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5946
+//line ../../tmp/goopg_grammar.y:5941
 		{
 			t := yyDollar[4].node.(*tblCheckTail)
 			yyVAL.node = &tableElem{check: yyDollar[3].str, checkName: yyDollar[2].str, checkNoInh: t.noInherit, checkNotEnf: t.notEnforced}
 		}
 	case 1951:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5954
+//line ../../tmp/goopg_grammar.y:5949
 		{
 			t := yyDollar[2].node.(*tblCheckTail)
 			yyVAL.node = &tableElem{check: yyDollar[1].str, checkNoInh: t.noInherit, checkNotEnf: t.notEnforced}
 		}
 	case 1952:
 		yyDollar = yyS[yypt-11 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5956
+//line ../../tmp/goopg_grammar.y:5951
 		{
 			fk := &TableForeignKeyDef{
 				Columns:         yyDollar[4].strs,
@@ -19088,7 +19088,7 @@ yydefault:
 		}
 	case 1953:
 		yyDollar = yyS[yypt-13 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5973
+//line ../../tmp/goopg_grammar.y:5968
 		{
 			fk := &TableForeignKeyDef{
 				Name:            yyDollar[2].str,
@@ -19108,139 +19108,139 @@ yydefault:
 		}
 	case 1954:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5998
+//line ../../tmp/goopg_grammar.y:5993
 		{
 			yyVAL.str = ""
 		}
 	case 1955:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:5999
+//line ../../tmp/goopg_grammar.y:5994
 		{
 			yyVAL.str = yyDollar[1].str + yyDollar[2].str
 		}
 	case 1956:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6002
+//line ../../tmp/goopg_grammar.y:5997
 		{
 			yyVAL.str = likeAllOpts
 		}
 	case 1957:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6003
+//line ../../tmp/goopg_grammar.y:5998
 		{
 			yyVAL.str = ":+" + lowerIdent(yyDollar[2].str)
 		}
 	case 1958:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6004
+//line ../../tmp/goopg_grammar.y:5999
 		{
 			yyVAL.str = ""
 		}
 	case 1959:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6005
+//line ../../tmp/goopg_grammar.y:6000
 		{
 			yyVAL.str = ""
 		}
 	case 1960:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6008
+//line ../../tmp/goopg_grammar.y:6003
 		{
 			yyVAL.node = []excludeElem{yyDollar[1].node.(excludeElem)}
 		}
 	case 1961:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6009
+//line ../../tmp/goopg_grammar.y:6004
 		{
 			yyVAL.node = append(yyDollar[1].node.([]excludeElem), yyDollar[3].node.(excludeElem))
 		}
 	case 1962:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6012
+//line ../../tmp/goopg_grammar.y:6007
 		{
 			yyVAL.node = excludeElem{col: yyDollar[1].str, op: yyDollar[3].str}
 		}
 	case 1963:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6013
+//line ../../tmp/goopg_grammar.y:6008
 		{
 			yyVAL.node = parenExcludeElem(yylex, yyDollar[2].p, yyDollar[3].p, yyDollar[5].str)
 		}
 	case 1964:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6018
+//line ../../tmp/goopg_grammar.y:6013
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 1965:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6019
+//line ../../tmp/goopg_grammar.y:6014
 		{
 			yyVAL.str = "="
 		}
 	case 1966:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6020
+//line ../../tmp/goopg_grammar.y:6015
 		{
 			yyVAL.str = "<"
 		}
 	case 1967:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6021
+//line ../../tmp/goopg_grammar.y:6016
 		{
 			yyVAL.str = ">"
 		}
 	case 1968:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6022
+//line ../../tmp/goopg_grammar.y:6017
 		{
 			yyVAL.str = "<="
 		}
 	case 1969:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6023
+//line ../../tmp/goopg_grammar.y:6018
 		{
 			yyVAL.str = ">="
 		}
 	case 1970:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6024
+//line ../../tmp/goopg_grammar.y:6019
 		{
 			yyVAL.str = "<>"
 		}
 	case 1971:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6027
+//line ../../tmp/goopg_grammar.y:6022
 		{
 			yyVAL.node = (Expr)(nil)
 		}
 	case 1972:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6028
+//line ../../tmp/goopg_grammar.y:6023
 		{
 			yyVAL.node = yyDollar[3].expr
 		}
 	case 1973:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6031
+//line ../../tmp/goopg_grammar.y:6026
 		{
 			yyVAL.strs = yyDollar[2].strs
 		}
 	case 1974:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6034
+//line ../../tmp/goopg_grammar.y:6029
 		{
 			yyVAL.strs = yyDollar[2].strs
 		}
 	case 1975:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6038
+//line ../../tmp/goopg_grammar.y:6033
 		{
 			yyVAL.strs = append(yyDollar[2].strs, "without", "overlaps")
 		}
 	case 1976:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6044
+//line ../../tmp/goopg_grammar.y:6039
 		{
 			/* Bare char / character / nchar / national character default to
 			   an implicit length of 1 (gram.y CharacterWithoutLength ->
@@ -19252,7 +19252,7 @@ yydefault:
 		}
 	case 1977:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6055
+//line ../../tmp/goopg_grammar.y:6050
 		{
 			tw := yyDollar[1].node.(*typeWithArgs)
 			tw.args = colTypmodArgs(tw, int64(yyDollar[3].ival))
@@ -19261,7 +19261,7 @@ yydefault:
 		}
 	case 1978:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6056
+//line ../../tmp/goopg_grammar.y:6051
 		{
 			tw := yyDollar[1].node.(*typeWithArgs)
 			tw.args = []int64{int64(yyDollar[3].ival), int64(yyDollar[5].i64)}
@@ -19270,7 +19270,7 @@ yydefault:
 		}
 	case 1979:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6060
+//line ../../tmp/goopg_grammar.y:6055
 		{
 			tw := yyDollar[1].node.(*typeWithArgs)
 			tw.args = []int64{int64(yyDollar[3].ival), int64(yyDollar[5].ival), int64(yyDollar[7].ival)}
@@ -19279,7 +19279,7 @@ yydefault:
 		}
 	case 1980:
 		yyDollar = yyS[yypt-12 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6073
+//line ../../tmp/goopg_grammar.y:6068
 		{
 			src := yyDollar[11].node.(*ctasSrc)
 			tbl := objectNameFromQn(yyDollar[5].qn)
@@ -19297,207 +19297,207 @@ yydefault:
 		}
 	case 1981:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6095
+//line ../../tmp/goopg_grammar.y:6090
 		{
 			sel, _ := yyDollar[1].stmt.(*SelectStmt)
 			yyVAL.node = &ctasSrc{sel: sel}
 		}
 	case 1982:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6100
+//line ../../tmp/goopg_grammar.y:6095
 		{
 			yyVAL.node = &ctasSrc{exec: NewExecuteStmt(yyDollar[1].p, yyDollar[2].str, yyDollar[3].exprs)}
 		}
 	case 1983:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6105
+//line ../../tmp/goopg_grammar.y:6100
 		{
 			yyVAL.exprs = nil
 		}
 	case 1984:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6106
+//line ../../tmp/goopg_grammar.y:6101
 		{
 			yyVAL.exprs = yyDollar[2].exprs
 		}
 	case 1985:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6112
+//line ../../tmp/goopg_grammar.y:6107
 		{
 			_ = 0
 		}
 	case 1986:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6113
+//line ../../tmp/goopg_grammar.y:6108
 		{
 			_ = 0
 		}
 	case 1987:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6119
+//line ../../tmp/goopg_grammar.y:6114
 		{
 			yyVAL.b = false
 		}
 	case 1988:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6120
+//line ../../tmp/goopg_grammar.y:6115
 		{
 			yyVAL.b = false
 		}
 	case 1989:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6121
+//line ../../tmp/goopg_grammar.y:6116
 		{
 			yyVAL.b = true
 		}
 	case 1990:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6127
+//line ../../tmp/goopg_grammar.y:6122
 		{
 			yyVAL.telems = []*tableElem(nil)
 		}
 	case 1991:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6128
+//line ../../tmp/goopg_grammar.y:6123
 		{
 			yyVAL.telems = []*tableElem{}
 		}
 	case 1992:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6129
+//line ../../tmp/goopg_grammar.y:6124
 		{
 			yyVAL.telems = yyDollar[2].telems
 		}
 	case 1993:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6132
+//line ../../tmp/goopg_grammar.y:6127
 		{
 			yyVAL.telems = []*tableElem{yyDollar[1].node.(*tableElem)}
 		}
 	case 1994:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6133
+//line ../../tmp/goopg_grammar.y:6128
 		{
 			yyVAL.telems = append(yyDollar[1].telems, yyDollar[3].node.(*tableElem))
 		}
 	case 1995:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6137
+//line ../../tmp/goopg_grammar.y:6132
 		{
 			yyVAL.node = columnOptions(yylex, yyDollar[1].str, yyDollar[1].p, yyDollar[2].node.(*colConstraints))
 		}
 	case 1996:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6139
+//line ../../tmp/goopg_grammar.y:6134
 		{
 			yyVAL.node = columnOptions(yylex, yyDollar[1].str, yyDollar[1].p, yyDollar[4].node.(*colConstraints))
 		}
 	case 1997:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6140
+//line ../../tmp/goopg_grammar.y:6135
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 1998:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6145
+//line ../../tmp/goopg_grammar.y:6140
 		{
 			_ = 0
 		}
 	case 1999:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6146
+//line ../../tmp/goopg_grammar.y:6141
 		{
 			_ = 0
 		}
 	case 2000:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6149
+//line ../../tmp/goopg_grammar.y:6144
 		{
 			yyVAL.str = ""
 		}
 	case 2001:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6150
+//line ../../tmp/goopg_grammar.y:6145
 		{
 			yyVAL.str = yyDollar[2].str
 		}
 	case 2002:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6153
+//line ../../tmp/goopg_grammar.y:6148
 		{
 			yyVAL.str = ""
 		}
 	case 2003:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6154
+//line ../../tmp/goopg_grammar.y:6149
 		{
 			yyVAL.str = yyDollar[2].str
 		}
 	case 2004:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6158
+//line ../../tmp/goopg_grammar.y:6153
 		{
 			yyVAL.stmt = NewDropTableStmt(0, yyDollar[3].b, yyDollar[4].onames, dropBehavior(yyDollar[5].str))
 		}
 	case 2005:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6163
+//line ../../tmp/goopg_grammar.y:6158
 		{
 			yyVAL.b = false
 		}
 	case 2006:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6164
+//line ../../tmp/goopg_grammar.y:6159
 		{
 			yyVAL.b = true
 		}
 	case 2007:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6167
+//line ../../tmp/goopg_grammar.y:6162
 		{
 			yyVAL.onames = []ObjectName{objectNameFromQn(yyDollar[1].qn)}
 		}
 	case 2008:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6168
+//line ../../tmp/goopg_grammar.y:6163
 		{
 			yyVAL.onames = append(yyDollar[1].onames, objectNameFromQn(yyDollar[3].qn))
 		}
 	case 2009:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6171
+//line ../../tmp/goopg_grammar.y:6166
 		{
 			yyVAL.str = ""
 		}
 	case 2010:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6172
+//line ../../tmp/goopg_grammar.y:6167
 		{
 			yyVAL.str = "cascade"
 		}
 	case 2011:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6173
+//line ../../tmp/goopg_grammar.y:6168
 		{
 			yyVAL.str = "restrict"
 		}
 	case 2012:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6177
+//line ../../tmp/goopg_grammar.y:6172
 		{
 			tt := yyDollar[3].node.(*truncTargets)
 			yyVAL.stmt = NewTruncateStmt(0, tt.names, tt.only, dropBehavior(yyDollar[5].str), yyDollar[4].b)
 		}
 	case 2013:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6187
+//line ../../tmp/goopg_grammar.y:6182
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 2014:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6191
+//line ../../tmp/goopg_grammar.y:6186
 		{
 			a, b := yyDollar[1].node.(*truncTargets), yyDollar[3].node.(*truncTargets)
 			a.names = append(a.names, b.names...)
@@ -19506,133 +19506,133 @@ yydefault:
 		}
 	case 2015:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6200
+//line ../../tmp/goopg_grammar.y:6195
 		{
 			yyVAL.node = &truncTargets{names: []ObjectName{objectNameFromQn(yyDollar[1].qn)}, only: []bool{false}}
 		}
 	case 2016:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6204
+//line ../../tmp/goopg_grammar.y:6199
 		{
 			yyVAL.node = &truncTargets{names: []ObjectName{objectNameFromQn(yyDollar[2].qn)}, only: []bool{true}}
 		}
 	case 2017:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6212
+//line ../../tmp/goopg_grammar.y:6207
 		{
 			yyVAL.node = (*PartitionByClause)(nil)
 		}
 	case 2018:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6214
+//line ../../tmp/goopg_grammar.y:6209
 		{
 			yyVAL.node = partitionByFrom(yyDollar[1].p, yyDollar[3].str, yyDollar[3].p, yyDollar[5].node.([]partKey))
 		}
 	case 2019:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6234
+//line ../../tmp/goopg_grammar.y:6229
 		{
 			yyVAL.node = newPartKey(yyDollar[1].expr, yyDollar[1].p, yyDollar[2].str, yyDollar[3].str)
 		}
 	case 2020:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6236
+//line ../../tmp/goopg_grammar.y:6231
 		{
 			yyVAL.node = newPartKey(yyDollar[2].expr, 0, yyDollar[4].str, yyDollar[5].str)
 		}
 	case 2021:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6239
+//line ../../tmp/goopg_grammar.y:6234
 		{
 			yyVAL.node = []partKey{yyDollar[1].node.(partKey)}
 		}
 	case 2022:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6240
+//line ../../tmp/goopg_grammar.y:6235
 		{
 			yyVAL.node = append(yyDollar[1].node.([]partKey), yyDollar[3].node.(partKey))
 		}
 	case 2023:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6244
+//line ../../tmp/goopg_grammar.y:6239
 		{
 			yyVAL.str = ""
 		}
 	case 2024:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6245
+//line ../../tmp/goopg_grammar.y:6240
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2025:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6248
+//line ../../tmp/goopg_grammar.y:6243
 		{
 			yyVAL.b = false
 		}
 	case 2026:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6249
+//line ../../tmp/goopg_grammar.y:6244
 		{
 			yyVAL.b = true
 		}
 	case 2027:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6252
+//line ../../tmp/goopg_grammar.y:6247
 		{
 			yyVAL.b = true
 		}
 	case 2028:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6253
+//line ../../tmp/goopg_grammar.y:6248
 		{
 			yyVAL.b = false
 		}
 	case 2029:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6258
+//line ../../tmp/goopg_grammar.y:6253
 		{
 			yyVAL.strs = []string{yyDollar[1].str}
 		}
 	case 2030:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6259
+//line ../../tmp/goopg_grammar.y:6254
 		{
 			yyVAL.strs = append(yyDollar[1].strs, yyDollar[3].str)
 		}
 	case 2031:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6262
+//line ../../tmp/goopg_grammar.y:6257
 		{
 			yyVAL.strs = []string{yyDollar[1].str}
 		}
 	case 2032:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6263
+//line ../../tmp/goopg_grammar.y:6258
 		{
 			yyVAL.strs = append(yyDollar[1].strs, yyDollar[3].str)
 		}
 	case 2033:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6266
+//line ../../tmp/goopg_grammar.y:6261
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2034:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6267
+//line ../../tmp/goopg_grammar.y:6262
 		{
 			yyVAL.str = yyDollar[3].str
 		}
 	case 2035:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6272
+//line ../../tmp/goopg_grammar.y:6267
 		{
 			yyVAL.node = &tblCheckTail{}
 		}
 	case 2036:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6273
+//line ../../tmp/goopg_grammar.y:6268
 		{
 			t := yyDollar[1].node.(*tblCheckTail)
 			t.noInherit = true
@@ -19640,13 +19640,13 @@ yydefault:
 		}
 	case 2037:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6274
+//line ../../tmp/goopg_grammar.y:6269
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 2038:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6275
+//line ../../tmp/goopg_grammar.y:6270
 		{
 			t := yyDollar[1].node.(*tblCheckTail)
 			t.enforce(yylex, false, yyDollar[2].p)
@@ -19654,7 +19654,7 @@ yydefault:
 		}
 	case 2039:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6276
+//line ../../tmp/goopg_grammar.y:6271
 		{
 			t := yyDollar[1].node.(*tblCheckTail)
 			t.enforce(yylex, true, yyDollar[2].p)
@@ -19662,49 +19662,49 @@ yydefault:
 		}
 	case 2040:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6279
+//line ../../tmp/goopg_grammar.y:6274
 		{
 			_ = 0
 		}
 	case 2041:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6280
+//line ../../tmp/goopg_grammar.y:6275
 		{
 			_ = 0
 		}
 	case 2042:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6283
+//line ../../tmp/goopg_grammar.y:6278
 		{
 			yyVAL.b = false
 		}
 	case 2043:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6284
+//line ../../tmp/goopg_grammar.y:6279
 		{
 			yyVAL.b = true
 		}
 	case 2044:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6285
+//line ../../tmp/goopg_grammar.y:6280
 		{
 			yyVAL.b = false
 		}
 	case 2045:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6296
+//line ../../tmp/goopg_grammar.y:6291
 		{
 			yyVAL.ctt = &ctTail{}
 		}
 	case 2046:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6297
+//line ../../tmp/goopg_grammar.y:6292
 		{
 			yyVAL.ctt = mergeCtTail(yyDollar[1].ctt, yyDollar[2].ctt)
 		}
 	case 2047:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6301
+//line ../../tmp/goopg_grammar.y:6296
 		{
 			i := &ctTail{}
 			i.withKv = yyDollar[3].strs
@@ -19712,7 +19712,7 @@ yydefault:
 		}
 	case 2048:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6303
+//line ../../tmp/goopg_grammar.y:6298
 		{
 			i := &ctTail{}
 			i.inherits = yyDollar[3].onames
@@ -19720,13 +19720,13 @@ yydefault:
 		}
 	case 2049:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6305
+//line ../../tmp/goopg_grammar.y:6300
 		{
 			yyVAL.ctt = &ctTail{}
 		}
 	case 2050:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6307
+//line ../../tmp/goopg_grammar.y:6302
 		{
 			i := &ctTail{}
 			i.accessMethod = yyDollar[2].str
@@ -19734,7 +19734,7 @@ yydefault:
 		}
 	case 2051:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6309
+//line ../../tmp/goopg_grammar.y:6304
 		{
 			i := &ctTail{}
 			i.onCommit = "delete rows"
@@ -19742,7 +19742,7 @@ yydefault:
 		}
 	case 2052:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6311
+//line ../../tmp/goopg_grammar.y:6306
 		{
 			i := &ctTail{}
 			i.onCommit = "drop"
@@ -19750,13 +19750,13 @@ yydefault:
 		}
 	case 2053:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6315
+//line ../../tmp/goopg_grammar.y:6310
 		{
 			yyVAL.ctt = &ctTail{}
 		}
 	case 2054:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6317
+//line ../../tmp/goopg_grammar.y:6312
 		{
 			i := &ctTail{}
 			i.partition = partitionByFrom(yyDollar[1].p, yyDollar[3].str, yyDollar[3].p, yyDollar[5].node.([]partKey))
@@ -19764,7 +19764,7 @@ yydefault:
 		}
 	case 2055:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6321
+//line ../../tmp/goopg_grammar.y:6316
 		{
 			par := objectNameFromQn(yyDollar[3].qn)
 			i := &ctTail{}
@@ -19776,7 +19776,7 @@ yydefault:
 		}
 	case 2056:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6337
+//line ../../tmp/goopg_grammar.y:6332
 		{
 			i := &ctTail{}
 			i.partOf = objectNameFromQn(yyDollar[3].qn)
@@ -19788,91 +19788,91 @@ yydefault:
 		}
 	case 2057:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6348
+//line ../../tmp/goopg_grammar.y:6343
 		{
 			yyVAL.strs = []string{yyDollar[1].str}
 		}
 	case 2058:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6349
+//line ../../tmp/goopg_grammar.y:6344
 		{
 			yyVAL.strs = append(yyDollar[1].strs, yyDollar[3].str)
 		}
 	case 2059:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6352
+//line ../../tmp/goopg_grammar.y:6347
 		{
 			yyVAL.str = yyDollar[1].str + "=" + yyDollar[3].str
 		}
 	case 2060:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6353
+//line ../../tmp/goopg_grammar.y:6348
 		{
 			yyVAL.str = yyDollar[1].str + "." + yyDollar[3].str + "=" + yyDollar[5].str
 		}
 	case 2061:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6354
+//line ../../tmp/goopg_grammar.y:6349
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2062:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6357
+//line ../../tmp/goopg_grammar.y:6352
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2063:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6358
+//line ../../tmp/goopg_grammar.y:6353
 		{
 			yyVAL.str = yylex.(*lexerState).lastText
 		}
 	case 2064:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6360
+//line ../../tmp/goopg_grammar.y:6355
 		{
 			yyVAL.str = yylex.(*lexerState).lastText
 		}
 	case 2065:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6362
+//line ../../tmp/goopg_grammar.y:6357
 		{
 			yyVAL.str = "true"
 		}
 	case 2066:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6363
+//line ../../tmp/goopg_grammar.y:6358
 		{
 			yyVAL.str = "false"
 		}
 	case 2067:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6364
+//line ../../tmp/goopg_grammar.y:6359
 		{
 			yyVAL.str = "on"
 		}
 	case 2068:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6365
+//line ../../tmp/goopg_grammar.y:6360
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2069:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6366
+//line ../../tmp/goopg_grammar.y:6361
 		{
 			yyVAL.str = "-" + yyDollar[2].str
 		}
 	case 2070:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6371
+//line ../../tmp/goopg_grammar.y:6366
 		{
 			yyVAL.str = yyDollar[2].str
 		}
 	case 2071:
 		yyDollar = yyS[yypt-16 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6379
+//line ../../tmp/goopg_grammar.y:6374
 		{
 			tbl := objectNameFromQn(yyDollar[9].qn)
 			elems := yyDollar[12].node.([]indexElem)
@@ -19905,237 +19905,237 @@ yydefault:
 		}
 	case 2072:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6416
+//line ../../tmp/goopg_grammar.y:6411
 		{
 			yyVAL.node = (*indexOpts)(nil)
 		}
 	case 2073:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6417
+//line ../../tmp/goopg_grammar.y:6412
 		{
 			yyVAL.node = indexOptsFrom(yyDollar[3].strs)
 		}
 	case 2074:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6425
+//line ../../tmp/goopg_grammar.y:6420
 		{
 			yyVAL.node = &idxTail{}
 		}
 	case 2075:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6426
+//line ../../tmp/goopg_grammar.y:6421
 		{
 			yyVAL.node = mergeIdxTail(yyDollar[1].node.(*idxTail), yyDollar[2].node.(*idxTail))
 		}
 	case 2076:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6429
+//line ../../tmp/goopg_grammar.y:6424
 		{
 			yyVAL.node = &idxTail{}
 		}
 	case 2077:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6430
+//line ../../tmp/goopg_grammar.y:6425
 		{
 			yyVAL.node = &idxTail{nnd: true}
 		}
 	case 2078:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6431
+//line ../../tmp/goopg_grammar.y:6426
 		{
 			yyVAL.node = &idxTail{opts: indexOptsFrom(yyDollar[3].strs)}
 		}
 	case 2079:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6432
+//line ../../tmp/goopg_grammar.y:6427
 		{
 			yyVAL.node = &idxTail{tablespace: yyDollar[2].str}
 		}
 	case 2080:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6437
+//line ../../tmp/goopg_grammar.y:6432
 		{
 			yyVAL.str = ""
 		}
 	case 2081:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6438
+//line ../../tmp/goopg_grammar.y:6433
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2082:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6441
+//line ../../tmp/goopg_grammar.y:6436
 		{
 			yyVAL.node = (Expr)(nil)
 		}
 	case 2083:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6442
+//line ../../tmp/goopg_grammar.y:6437
 		{
 			yyVAL.node = yyDollar[2].expr
 		}
 	case 2084:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6445
+//line ../../tmp/goopg_grammar.y:6440
 		{
 			yyVAL.b = false
 		}
 	case 2085:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6446
+//line ../../tmp/goopg_grammar.y:6441
 		{
 			yyVAL.b = true
 		}
 	case 2086:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6449
+//line ../../tmp/goopg_grammar.y:6444
 		{
 			yyVAL.str = ""
 		}
 	case 2087:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6450
+//line ../../tmp/goopg_grammar.y:6445
 		{
 			yyVAL.str = yyDollar[2].str
 		}
 	case 2088:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6453
+//line ../../tmp/goopg_grammar.y:6448
 		{
 			yyVAL.node = []indexElem{yyDollar[1].node.(indexElem)}
 		}
 	case 2089:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6454
+//line ../../tmp/goopg_grammar.y:6449
 		{
 			yyVAL.node = append(yyDollar[1].node.([]indexElem), yyDollar[3].node.(indexElem))
 		}
 	case 2090:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6462
+//line ../../tmp/goopg_grammar.y:6457
 		{
 			yyVAL.node = newIndexElem(yyDollar[1].expr, yyDollar[2].str, yyDollar[3].node.(opClassRef), yyDollar[4].b, yyDollar[5].node.(*bool))
 		}
 	case 2091:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6466
+//line ../../tmp/goopg_grammar.y:6461
 		{
 			yyVAL.node = newIndexElem(yyDollar[2].expr, yyDollar[4].str, yyDollar[5].node.(opClassRef), yyDollar[6].b, yyDollar[7].node.(*bool))
 		}
 	case 2092:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6479
+//line ../../tmp/goopg_grammar.y:6474
 		{
 			yyVAL.str = ""
 		}
 	case 2093:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6480
+//line ../../tmp/goopg_grammar.y:6475
 		{
 			yyVAL.str = yyDollar[2].str
 		}
 	case 2094:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6487
+//line ../../tmp/goopg_grammar.y:6482
 		{
 			yyVAL.node = opClassRef{}
 		}
 	case 2095:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6488
+//line ../../tmp/goopg_grammar.y:6483
 		{
 			yyVAL.node = opClassRef{name: yyDollar[1].str}
 		}
 	case 2096:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6491
+//line ../../tmp/goopg_grammar.y:6486
 		{
 			yyVAL.node = opClassRef{name: yyDollar[1].str, withOptions: true}
 		}
 	case 2097:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6494
+//line ../../tmp/goopg_grammar.y:6489
 		{
 			yyVAL.ival = 0
 		}
 	case 2098:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6495
+//line ../../tmp/goopg_grammar.y:6490
 		{
 			yyVAL.ival = 0
 		}
 	case 2099:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6498
+//line ../../tmp/goopg_grammar.y:6493
 		{
 			yyVAL.ival = 0
 		}
 	case 2100:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6499
+//line ../../tmp/goopg_grammar.y:6494
 		{
 			yyVAL.ival = 0
 		}
 	case 2101:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6502
+//line ../../tmp/goopg_grammar.y:6497
 		{
 			yyVAL.b = false
 		}
 	case 2102:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6503
+//line ../../tmp/goopg_grammar.y:6498
 		{
 			yyVAL.b = false
 		}
 	case 2103:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6504
+//line ../../tmp/goopg_grammar.y:6499
 		{
 			yyVAL.b = true
 		}
 	case 2104:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6507
+//line ../../tmp/goopg_grammar.y:6502
 		{
 			yyVAL.node = (*bool)(nil)
 		}
 	case 2105:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6508
+//line ../../tmp/goopg_grammar.y:6503
 		{
 			v := true
 			yyVAL.node = &v
 		}
 	case 2106:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6509
+//line ../../tmp/goopg_grammar.y:6504
 		{
 			v := false
 			yyVAL.node = &v
 		}
 	case 2107:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6513
+//line ../../tmp/goopg_grammar.y:6508
 		{
 			yyVAL.stmt = NewDropIndexStmt(0, yyDollar[3].b, yyDollar[4].b, yyDollar[5].onames, dropBehavior(yyDollar[6].str))
 		}
 	case 2108:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6518
+//line ../../tmp/goopg_grammar.y:6513
 		{
 			yyVAL.b = false
 		}
 	case 2109:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6519
+//line ../../tmp/goopg_grammar.y:6514
 		{
 			yyVAL.b = true
 		}
 	case 2110:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6527
+//line ../../tmp/goopg_grammar.y:6522
 		{
 			m := yyDollar[4].node.(*txModes)
 			b := NewBeginStmt(yyDollar[3].p)
@@ -20145,7 +20145,7 @@ yydefault:
 		}
 	case 2111:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6535
+//line ../../tmp/goopg_grammar.y:6530
 		{
 			m := yyDollar[4].node.(*txModes)
 			b := NewBeginStmt(yyDollar[3].p)
@@ -20155,43 +20155,43 @@ yydefault:
 		}
 	case 2112:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6544
+//line ../../tmp/goopg_grammar.y:6539
 		{
 			yyVAL.p = yylex.(*lexerState).lastConsumedPos()
 		}
 	case 2113:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6547
+//line ../../tmp/goopg_grammar.y:6542
 		{
 			yyVAL.node = &txModes{}
 		}
 	case 2114:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6548
+//line ../../tmp/goopg_grammar.y:6543
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 2115:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6551
+//line ../../tmp/goopg_grammar.y:6546
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 2116:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6552
+//line ../../tmp/goopg_grammar.y:6547
 		{
 			yyVAL.node = mergeTxModes(yyDollar[1].node.(*txModes), yyDollar[3].node.(*txModes))
 		}
 	case 2117:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6555
+//line ../../tmp/goopg_grammar.y:6550
 		{
 			yyVAL.node = mergeTxModes(yyDollar[1].node.(*txModes), yyDollar[2].node.(*txModes))
 		}
 	case 2118:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6558
+//line ../../tmp/goopg_grammar.y:6553
 		{
 			i := &txModes{}
 			i.iso = yyDollar[3].node.(string)
@@ -20199,7 +20199,7 @@ yydefault:
 		}
 	case 2119:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6559
+//line ../../tmp/goopg_grammar.y:6554
 		{
 			i := &txModes{}
 			i.ro = true
@@ -20208,7 +20208,7 @@ yydefault:
 		}
 	case 2120:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6560
+//line ../../tmp/goopg_grammar.y:6555
 		{
 			i := &txModes{}
 			i.rwSet = true
@@ -20216,7 +20216,7 @@ yydefault:
 		}
 	case 2121:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6561
+//line ../../tmp/goopg_grammar.y:6556
 		{
 			i := &txModes{}
 			i.def = true
@@ -20224,121 +20224,121 @@ yydefault:
 		}
 	case 2122:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6562
+//line ../../tmp/goopg_grammar.y:6557
 		{
 			yyVAL.node = &txModes{}
 		}
 	case 2123:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6565
+//line ../../tmp/goopg_grammar.y:6560
 		{
 			yyVAL.node = "serializable"
 		}
 	case 2124:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6566
+//line ../../tmp/goopg_grammar.y:6561
 		{
 			yyVAL.node = "repeatable read"
 		}
 	case 2125:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6567
+//line ../../tmp/goopg_grammar.y:6562
 		{
 			yyVAL.node = "read committed"
 		}
 	case 2126:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6568
+//line ../../tmp/goopg_grammar.y:6563
 		{
 			yyVAL.node = "read uncommitted"
 		}
 	case 2127:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6574
+//line ../../tmp/goopg_grammar.y:6569
 		{
 			yyVAL.stmt = NewCommitStmt(0)
 		}
 	case 2128:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6575
+//line ../../tmp/goopg_grammar.y:6570
 		{
 			yyVAL.stmt = NewCommitStmt(0)
 		}
 	case 2129:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6576
+//line ../../tmp/goopg_grammar.y:6571
 		{
 			yyVAL.stmt = NewCommitPreparedStmt(0, yyDollar[3].str)
 		}
 	case 2130:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6579
+//line ../../tmp/goopg_grammar.y:6574
 		{
 			yyVAL.stmt = NewRollbackStmt(0)
 		}
 	case 2131:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6580
+//line ../../tmp/goopg_grammar.y:6575
 		{
 			yyVAL.stmt = NewRollbackStmt(0)
 		}
 	case 2132:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6581
+//line ../../tmp/goopg_grammar.y:6576
 		{
 			yyVAL.stmt = NewRollbackPreparedStmt(0, yyDollar[3].str)
 		}
 	case 2133:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6583
+//line ../../tmp/goopg_grammar.y:6578
 		{
 			yyVAL.stmt = NewRollbackToSavepointStmt(0, yyDollar[5].str)
 		}
 	case 2134:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6591
+//line ../../tmp/goopg_grammar.y:6586
 		{
 			yyVAL.b = false
 		}
 	case 2135:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6592
+//line ../../tmp/goopg_grammar.y:6587
 		{
 			yyVAL.b = false
 		}
 	case 2136:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6593
+//line ../../tmp/goopg_grammar.y:6588
 		{
 			yyVAL.b = false
 		}
 	case 2137:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6596
+//line ../../tmp/goopg_grammar.y:6591
 		{
 			yyVAL.b = false
 		}
 	case 2138:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6597
+//line ../../tmp/goopg_grammar.y:6592
 		{
 			yyVAL.b = false
 		}
 	case 2139:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6612
+//line ../../tmp/goopg_grammar.y:6607
 		{
 			yyVAL.stmt = NewSetConstraintsStmt(0, true, nil, yyDollar[4].b)
 		}
 	case 2140:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6614
+//line ../../tmp/goopg_grammar.y:6609
 		{
 			yyVAL.stmt = NewSetConstraintsStmt(0, false, yyDollar[3].strs, yyDollar[4].b)
 		}
 	case 2141:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6616
+//line ../../tmp/goopg_grammar.y:6611
 		{
 			// One alternative, not two: `SET x = DEFAULT` differs from
 			// `SET x = 'default'` only by token KIND, which the grammar
@@ -20352,37 +20352,37 @@ yydefault:
 		}
 	case 2142:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6632
+//line ../../tmp/goopg_grammar.y:6627
 		{
 			yyVAL.stmt = sessionAuthzStmt(yylex.(*lexerState), yyDollar[2].b, yyDollar[4].str)
 		}
 	case 2143:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6636
+//line ../../tmp/goopg_grammar.y:6631
 		{
 			yyVAL.stmt = sessionAuthzStmt(yylex.(*lexerState), true, yyDollar[5].str)
 		}
 	case 2144:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6642
+//line ../../tmp/goopg_grammar.y:6637
 		{
 			yyVAL.stmt = roleSetStmt(yyDollar[2].b, yyDollar[4].str, isDefaultKeywordAt(yylex, yyDollar[4].p))
 		}
 	case 2145:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6648
+//line ../../tmp/goopg_grammar.y:6643
 		{
 			yyVAL.stmt = tzSetStmt(yyDollar[2].b, yyDollar[5].str)
 		}
 	case 2146:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6654
+//line ../../tmp/goopg_grammar.y:6649
 		{
 			yyVAL.stmt = NewSetStmt(0, yyDollar[2].b, "timezone", tzIntervalValue(yyDollar[6].str, ivQual{prec: -1}), false)
 		}
 	case 2147:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6656
+//line ../../tmp/goopg_grammar.y:6651
 		{
 			q := yyDollar[7].ivq
 			if !tzIntervalQualOK(q) {
@@ -20393,97 +20393,97 @@ yydefault:
 		}
 	case 2148:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6665
+//line ../../tmp/goopg_grammar.y:6660
 		{
 			yyVAL.stmt = NewSetStmt(0, yyDollar[2].b, "timezone", tzIntervalValue(yyDollar[9].str, ivQual{prec: yyDollar[7].ival}), false)
 		}
 	case 2149:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6672
+//line ../../tmp/goopg_grammar.y:6667
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2150:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6673
+//line ../../tmp/goopg_grammar.y:6668
 		{
 			yyVAL.str = yyDollar[1].str + "." + yyDollar[3].str
 		}
 	case 2151:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6681
+//line ../../tmp/goopg_grammar.y:6676
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2152:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6682
+//line ../../tmp/goopg_grammar.y:6677
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2153:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6685
+//line ../../tmp/goopg_grammar.y:6680
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2154:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6690
+//line ../../tmp/goopg_grammar.y:6685
 		{
 			yyVAL.str = "on"
 		}
 	case 2155:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6691
+//line ../../tmp/goopg_grammar.y:6686
 		{
 			yyVAL.str = "default"
 		}
 	case 2156:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6692
+//line ../../tmp/goopg_grammar.y:6687
 		{
 			yyVAL.str = "true"
 		}
 	case 2157:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6693
+//line ../../tmp/goopg_grammar.y:6688
 		{
 			yyVAL.str = "false"
 		}
 	case 2158:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6694
+//line ../../tmp/goopg_grammar.y:6689
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2159:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6698
+//line ../../tmp/goopg_grammar.y:6693
 		{
 			yyVAL.str = strconv.FormatInt(int64(yyDollar[1].ival), 10)
 		}
 	case 2160:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6699
+//line ../../tmp/goopg_grammar.y:6694
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2161:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6700
+//line ../../tmp/goopg_grammar.y:6695
 		{
 			yyVAL.str = "-" + strconv.FormatInt(int64(yyDollar[2].ival), 10)
 		}
 	case 2162:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6701
+//line ../../tmp/goopg_grammar.y:6696
 		{
 			yyVAL.str = yyDollar[2].str
 		}
 	case 2163:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6709
+//line ../../tmp/goopg_grammar.y:6704
 		{
 			m := yyDollar[4].node.(*txModes)
 			st := NewSetTransactionStmt(0, m.iso, yyDollar[2].b)
@@ -20492,85 +20492,85 @@ yydefault:
 		}
 	case 2164:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6717
+//line ../../tmp/goopg_grammar.y:6712
 		{
 			yyVAL.b = false
 		}
 	case 2165:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6718
+//line ../../tmp/goopg_grammar.y:6713
 		{
 			yyVAL.b = false
 		}
 	case 2166:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6719
+//line ../../tmp/goopg_grammar.y:6714
 		{
 			yyVAL.b = true
 		}
 	case 2167:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6722
+//line ../../tmp/goopg_grammar.y:6717
 		{
 			yyVAL.str = "="
 		}
 	case 2168:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6723
+//line ../../tmp/goopg_grammar.y:6718
 		{
 			yyVAL.str = "to"
 		}
 	case 2169:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6726
+//line ../../tmp/goopg_grammar.y:6721
 		{
 			yyVAL.stmt = NewShowStmt(0, true, "")
 		}
 	case 2170:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6727
+//line ../../tmp/goopg_grammar.y:6722
 		{
 			yyVAL.stmt = NewShowStmt(0, false, yyDollar[2].str)
 		}
 	case 2171:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6728
+//line ../../tmp/goopg_grammar.y:6723
 		{
 			yyVAL.stmt = NewShowStmt(0, false, "timezone")
 		}
 	case 2172:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6731
+//line ../../tmp/goopg_grammar.y:6726
 		{
 			yyVAL.stmt = NewShowStmt(0, false, "transaction_isolation")
 		}
 	case 2173:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6734
+//line ../../tmp/goopg_grammar.y:6729
 		{
 			yyVAL.stmt = NewResetStmt(0, true, "")
 		}
 	case 2174:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6735
+//line ../../tmp/goopg_grammar.y:6730
 		{
 			yyVAL.stmt = NewResetStmt(0, false, yyDollar[2].str)
 		}
 	case 2175:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6736
+//line ../../tmp/goopg_grammar.y:6731
 		{
 			yyVAL.stmt = NewResetStmt(0, false, "timezone")
 		}
 	case 2176:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6741
+//line ../../tmp/goopg_grammar.y:6736
 		{
 			yyVAL.stmt = NewResetStmt(0, false, "session_authorization")
 		}
 	case 2177:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6752
+//line ../../tmp/goopg_grammar.y:6747
 		{
 			l := yylex.(*lexerState)
 			s := NewAlterSystemStmt(0, yyDollar[4].str, l.setValueAtoms(), l.setValueIsDefault(), false, false)
@@ -20579,19 +20579,19 @@ yydefault:
 		}
 	case 2178:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6759
+//line ../../tmp/goopg_grammar.y:6754
 		{
 			yyVAL.stmt = NewAlterSystemStmt(0, yyDollar[4].str, "", false, true, false)
 		}
 	case 2179:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6761
+//line ../../tmp/goopg_grammar.y:6756
 		{
 			yyVAL.stmt = NewAlterSystemStmt(0, "", "", false, true, true)
 		}
 	case 2180:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6769
+//line ../../tmp/goopg_grammar.y:6764
 		{
 			acts := yyDollar[7].node.([]AlterTableAction)
 			st := newAlterTable(yyDollar[2].b, objectNameFromQn(yyDollar[5].qn))
@@ -20602,7 +20602,7 @@ yydefault:
 		}
 	case 2181:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6781
+//line ../../tmp/goopg_grammar.y:6776
 		{
 			st := newAlterTable(yyDollar[2].b, objectNameFromQn(yyDollar[5].qn))
 			st.IfExists = yyDollar[3].b
@@ -20614,7 +20614,7 @@ yydefault:
 		}
 	case 2182:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6791
+//line ../../tmp/goopg_grammar.y:6786
 		{
 			st := newAlterTable(yyDollar[2].b, objectNameFromQn(yyDollar[5].qn))
 			st.IfExists = yyDollar[3].b
@@ -20624,7 +20624,7 @@ yydefault:
 		}
 	case 2183:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6799
+//line ../../tmp/goopg_grammar.y:6794
 		{
 			st := newAlterTable(yyDollar[2].b, objectNameFromQn(yyDollar[5].qn))
 			st.IfExists = yyDollar[3].b
@@ -20634,7 +20634,7 @@ yydefault:
 		}
 	case 2184:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6807
+//line ../../tmp/goopg_grammar.y:6802
 		{
 			st := newAlterTable(yyDollar[2].b, objectNameFromQn(yyDollar[5].qn))
 			st.IfExists = yyDollar[3].b
@@ -20643,7 +20643,7 @@ yydefault:
 		}
 	case 2185:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6814
+//line ../../tmp/goopg_grammar.y:6809
 		{
 			st := newAlterTable(yyDollar[2].b, objectNameFromQn(yyDollar[5].qn))
 			st.IfExists = yyDollar[3].b
@@ -20652,7 +20652,7 @@ yydefault:
 		}
 	case 2186:
 		yyDollar = yyS[yypt-10 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6821
+//line ../../tmp/goopg_grammar.y:6816
 		{
 			st := newAlterTable(yyDollar[2].b, objectNameFromQn(yyDollar[5].qn))
 			st.IfExists = yyDollar[3].b
@@ -20670,43 +20670,43 @@ yydefault:
 		}
 	case 2187:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6839
+//line ../../tmp/goopg_grammar.y:6834
 		{
 			yyVAL.b = false
 		}
 	case 2188:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6840
+//line ../../tmp/goopg_grammar.y:6835
 		{
 			yyVAL.b = true
 		}
 	case 2189:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6844
+//line ../../tmp/goopg_grammar.y:6839
 		{
 			yyVAL.node = []AlterTableAction{*(yyDollar[1].node.(*AlterTableAction))}
 		}
 	case 2190:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6848
+//line ../../tmp/goopg_grammar.y:6843
 		{
 			yyVAL.node = append(yyVAL.node.([]AlterTableAction), *(yyDollar[3].node.(*AlterTableAction)))
 		}
 	case 2191:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6853
+//line ../../tmp/goopg_grammar.y:6848
 		{
 			yyVAL.b = false
 		}
 	case 2192:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6854
+//line ../../tmp/goopg_grammar.y:6849
 		{
 			yyVAL.b = true
 		}
 	case 2193:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6863
+//line ../../tmp/goopg_grammar.y:6858
 		{
 			cc := yyDollar[4].node.(*colConstraints)
 			ct := yyDollar[3].node.(*typeWithArgs)
@@ -20718,7 +20718,7 @@ yydefault:
 		}
 	case 2194:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6879
+//line ../../tmp/goopg_grammar.y:6874
 		{
 			cc := yyDollar[5].node.(*colConstraints)
 			ct := yyDollar[4].node.(*typeWithArgs)
@@ -20730,7 +20730,7 @@ yydefault:
 		}
 	case 2195:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6895
+//line ../../tmp/goopg_grammar.y:6890
 		{
 			cc := yyDollar[7].node.(*colConstraints)
 			ct := yyDollar[6].node.(*typeWithArgs)
@@ -20743,7 +20743,7 @@ yydefault:
 		}
 	case 2196:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6912
+//line ../../tmp/goopg_grammar.y:6907
 		{
 			cc := yyDollar[8].node.(*colConstraints)
 			ct := yyDollar[7].node.(*typeWithArgs)
@@ -20756,13 +20756,13 @@ yydefault:
 		}
 	case 2197:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6932
+//line ../../tmp/goopg_grammar.y:6927
 		{
 			yyVAL.node = yyDollar[2].node
 		}
 	case 2198:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6934
+//line ../../tmp/goopg_grammar.y:6929
 		{
 			a := atActionAt(yyDollar[4].node, yyDollar[2].p)
 			a.ConstraintName = yyDollar[3].str
@@ -20770,7 +20770,7 @@ yydefault:
 		}
 	case 2199:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6940
+//line ../../tmp/goopg_grammar.y:6935
 		{
 			a := NewATActionAt(AlterTableDropColumn, yyDollar[3].p)
 			a.ColumnName, a.Behavior = yyDollar[3].str, fnDropBehavior(yyDollar[4].str)
@@ -20778,7 +20778,7 @@ yydefault:
 		}
 	case 2200:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6946
+//line ../../tmp/goopg_grammar.y:6941
 		{
 			a := NewATActionAt(AlterTableDropColumn, yyDollar[5].p)
 			a.ColumnName, a.Behavior = yyDollar[5].str, fnDropBehavior(yyDollar[6].str)
@@ -20787,7 +20787,7 @@ yydefault:
 		}
 	case 2201:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6953
+//line ../../tmp/goopg_grammar.y:6948
 		{
 			ct := yyDollar[5].node.(*typeWithArgs)
 			a := NewATActionAt(AlterTableAlterColumnType, yyDollar[3].p)
@@ -20798,7 +20798,7 @@ yydefault:
 		}
 	case 2202:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6962
+//line ../../tmp/goopg_grammar.y:6957
 		{
 			a := NewATActionAt(AlterTableRenameTable, yyDollar[3].p)
 			a.NewName = yyDollar[3].str
@@ -20806,7 +20806,7 @@ yydefault:
 		}
 	case 2203:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6968
+//line ../../tmp/goopg_grammar.y:6963
 		{
 			// ConstraintName, NOT OldConstraintName — the latter is
 			// RENAME CONSTRAINT's field and is the only one the executor
@@ -20821,7 +20821,7 @@ yydefault:
 		}
 	case 2204:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6981
+//line ../../tmp/goopg_grammar.y:6976
 		{
 			a := NewATAction(AlterTableSetDefault)
 			a.ColumnName = yyDollar[3].str
@@ -20830,7 +20830,7 @@ yydefault:
 		}
 	case 2205:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6988
+//line ../../tmp/goopg_grammar.y:6983
 		{
 			a := NewATAction(AlterTableDropDefault)
 			a.ColumnName = yyDollar[3].str
@@ -20838,7 +20838,7 @@ yydefault:
 		}
 	case 2206:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:6994
+//line ../../tmp/goopg_grammar.y:6989
 		{
 			a := NewATAction(AlterTableSetNotNull)
 			a.ColumnName = yyDollar[3].str
@@ -20846,7 +20846,7 @@ yydefault:
 		}
 	case 2207:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7000
+//line ../../tmp/goopg_grammar.y:6995
 		{
 			a := NewATAction(AlterTableDropNotNull)
 			a.ColumnName = yyDollar[3].str
@@ -20854,7 +20854,7 @@ yydefault:
 		}
 	case 2208:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7006
+//line ../../tmp/goopg_grammar.y:7001
 		{
 			a := NewATActionAt(AlterTableRenameColumn, yyDollar[3].p)
 			a.OldColumnName = yyDollar[3].str
@@ -20863,7 +20863,7 @@ yydefault:
 		}
 	case 2209:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7014
+//line ../../tmp/goopg_grammar.y:7009
 		{
 			a := NewATActionAt(AlterTableAlterColumnOptions, yyDollar[3].p)
 			a.ColumnName, a.FDWOptionChanges = yyDollar[3].str, yyDollar[4].fopts
@@ -20871,7 +20871,7 @@ yydefault:
 		}
 	case 2210:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7020
+//line ../../tmp/goopg_grammar.y:7015
 		{
 			a := NewATActionAt(AlterTableSetForeignOptions, yyDollar[1].p)
 			a.FDWOptionChanges = yyDollar[1].fopts
@@ -20879,7 +20879,7 @@ yydefault:
 		}
 	case 2211:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7026
+//line ../../tmp/goopg_grammar.y:7021
 		{
 			// ConstraintName, not OldConstraintName (legacy ddl.go:9960).
 			a := NewATActionAt(AlterTableValidateConstraint, yyDollar[3].p)
@@ -20888,7 +20888,7 @@ yydefault:
 		}
 	case 2212:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7033
+//line ../../tmp/goopg_grammar.y:7028
 		{
 			a := NewATActionAt(AlterTableReplicaIdentity, yyDollar[2].p)
 			a.ReplicaIdentityMode = "f"
@@ -20896,7 +20896,7 @@ yydefault:
 		}
 	case 2213:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7039
+//line ../../tmp/goopg_grammar.y:7034
 		{
 			a := NewATActionAt(AlterTableReplicaIdentity, yyDollar[2].p)
 			a.ReplicaIdentityMode = "n"
@@ -20904,7 +20904,7 @@ yydefault:
 		}
 	case 2214:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7045
+//line ../../tmp/goopg_grammar.y:7040
 		{
 			a := NewATActionAt(AlterTableReplicaIdentity, yyDollar[2].p)
 			a.ReplicaIdentityMode = "d"
@@ -20912,7 +20912,7 @@ yydefault:
 		}
 	case 2215:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7051
+//line ../../tmp/goopg_grammar.y:7046
 		{
 			a := NewATActionAt(AlterTableReplicaIdentity, yyDollar[2].p)
 			a.ReplicaIdentityMode = "i"
@@ -20921,7 +20921,7 @@ yydefault:
 		}
 	case 2216:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7065
+//line ../../tmp/goopg_grammar.y:7060
 		{
 			a := NewATAction(AlterTableSetStatistics)
 			a.ColumnName = yyDollar[3].str
@@ -20930,7 +20930,7 @@ yydefault:
 		}
 	case 2217:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7072
+//line ../../tmp/goopg_grammar.y:7067
 		{
 			a := NewATAction(AlterTableSetStorage)
 			a.ColumnName, a.StorageType = yyDollar[3].str, yyDollar[6].str
@@ -20938,7 +20938,7 @@ yydefault:
 		}
 	case 2218:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7078
+//line ../../tmp/goopg_grammar.y:7073
 		{
 			a := NewATAction(AlterTableSetCompression)
 			a.ColumnName, a.CompressionType = yyDollar[3].str, yyDollar[6].str
@@ -20946,7 +20946,7 @@ yydefault:
 		}
 	case 2219:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7085
+//line ../../tmp/goopg_grammar.y:7080
 		{
 			a := NewATAction(AlterTableSetCompression)
 			a.ColumnName = yyDollar[3].str
@@ -20954,7 +20954,7 @@ yydefault:
 		}
 	case 2220:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7091
+//line ../../tmp/goopg_grammar.y:7086
 		{
 			a := NewATAction(AlterTableAlterColumnSet)
 			a.ColumnName, a.SetOptions = yyDollar[3].str, yyDollar[6].strs
@@ -20962,7 +20962,7 @@ yydefault:
 		}
 	case 2221:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7097
+//line ../../tmp/goopg_grammar.y:7092
 		{
 			a := NewATAction(AlterTableAlterColumnReset)
 			a.ColumnName, a.SetOptions = yyDollar[3].str, yyDollar[6].strs
@@ -20970,7 +20970,7 @@ yydefault:
 		}
 	case 2222:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7103
+//line ../../tmp/goopg_grammar.y:7098
 		{
 			a := NewATAction(AlterTableDropExpression)
 			a.ColumnName, a.IfExists = yyDollar[3].str, yyDollar[6].b
@@ -20978,7 +20978,7 @@ yydefault:
 		}
 	case 2223:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7109
+//line ../../tmp/goopg_grammar.y:7104
 		{
 			a := NewATAction(AlterTableSetExpression)
 			a.ColumnName = yyDollar[3].str
@@ -20987,7 +20987,7 @@ yydefault:
 		}
 	case 2224:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7116
+//line ../../tmp/goopg_grammar.y:7111
 		{
 			ct := yyDollar[7].node.(*typeWithArgs)
 			a := NewATActionAt(AlterTableAlterColumnType, yyDollar[3].p)
@@ -20998,7 +20998,7 @@ yydefault:
 		}
 	case 2225:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7125
+//line ../../tmp/goopg_grammar.y:7120
 		{
 			a := NewATAction(AlterTableSetIdentity)
 			a.ColumnName, a.Identity = yyDollar[3].str, identityChange(yyDollar[4].nodes)
@@ -21006,7 +21006,7 @@ yydefault:
 		}
 	case 2226:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7131
+//line ../../tmp/goopg_grammar.y:7126
 		{
 			a := NewATAction(AlterTableDropIdentity)
 			a.ColumnName, a.IfExists = yyDollar[3].str, yyDollar[6].b
@@ -21014,19 +21014,19 @@ yydefault:
 		}
 	case 2227:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7137
+//line ../../tmp/goopg_grammar.y:7132
 		{
 			yyVAL.node = addIdentityAction(yyDollar[3].str, true, yyDollar[9].node)
 		}
 	case 2228:
 		yyDollar = yyS[yypt-10 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7139
+//line ../../tmp/goopg_grammar.y:7134
 		{
 			yyVAL.node = addIdentityAction(yyDollar[3].str, false, yyDollar[10].node)
 		}
 	case 2229:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7143
+//line ../../tmp/goopg_grammar.y:7138
 		{
 			a := NewATActionAt(AlterTableAlterConstraint, yyDollar[3].p)
 			a.ConstraintName = yyDollar[3].str
@@ -21044,7 +21044,7 @@ yydefault:
 		}
 	case 2230:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7164
+//line ../../tmp/goopg_grammar.y:7159
 		{
 			a := NewATActionAt(AlterTableResetReloptions, yyDollar[1].p)
 			a.With = strPairMap(yyDollar[3].strs)
@@ -21052,7 +21052,7 @@ yydefault:
 		}
 	case 2231:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7170
+//line ../../tmp/goopg_grammar.y:7165
 		{
 			a := NewATActionAt(AlterTableSetAccessMethod, yyDollar[1].p)
 			a.AccessMethodName = yyDollar[4].str
@@ -21060,13 +21060,13 @@ yydefault:
 		}
 	case 2232:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7178
+//line ../../tmp/goopg_grammar.y:7173
 		{
 			yyVAL.node = NewATActionAt(AlterTableSetAccessMethod, yyDollar[1].p)
 		}
 	case 2233:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7182
+//line ../../tmp/goopg_grammar.y:7177
 		{
 			/* ddl.go:10012 records the SET keyword here; ALTER INDEX's own
 			   arm (:8049) records the TABLESPACE NAME instead. */
@@ -21076,19 +21076,19 @@ yydefault:
 		}
 	case 2234:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7190
+//line ../../tmp/goopg_grammar.y:7185
 		{
 			yyVAL.node = NewATActionAt(AlterTableNoOp, yyDollar[1].p)
 		}
 	case 2235:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7192
+//line ../../tmp/goopg_grammar.y:7187
 		{
 			yyVAL.node = NewATActionAt(AlterTableSetWithoutCluster, yyDollar[1].p)
 		}
 	case 2236:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7194
+//line ../../tmp/goopg_grammar.y:7189
 		{
 			a := NewATActionAt(AlterTableClusterOn, yyDollar[2].p)
 			a.ClusterIndexName = yyDollar[3].str
@@ -21096,7 +21096,7 @@ yydefault:
 		}
 	case 2237:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7200
+//line ../../tmp/goopg_grammar.y:7195
 		{
 			a := NewATActionAt(AlterTableRenameConstraint, yyDollar[3].p)
 			a.OldConstraintName, a.NewName = yyDollar[3].str, yyDollar[5].str
@@ -21104,7 +21104,7 @@ yydefault:
 		}
 	case 2238:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7206
+//line ../../tmp/goopg_grammar.y:7201
 		{
 			a := NewATAction(AlterTableInherit)
 			a.InheritParent = objectNameFromQn(yyDollar[2].qn)
@@ -21112,7 +21112,7 @@ yydefault:
 		}
 	case 2239:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7212
+//line ../../tmp/goopg_grammar.y:7207
 		{
 			a := NewATAction(AlterTableNoInherit)
 			a.InheritParent = objectNameFromQn(yyDollar[3].qn)
@@ -21120,7 +21120,7 @@ yydefault:
 		}
 	case 2240:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7218
+//line ../../tmp/goopg_grammar.y:7213
 		{
 			a := NewATAction(AlterTableAddOf)
 			a.OfType = objectNameFromQn(yyDollar[2].qn)
@@ -21128,13 +21128,13 @@ yydefault:
 		}
 	case 2241:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7224
+//line ../../tmp/goopg_grammar.y:7219
 		{
 			yyVAL.node = NewATAction(AlterTableDropOf)
 		}
 	case 2242:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7226
+//line ../../tmp/goopg_grammar.y:7221
 		{
 			a := NewATAction(AlterTableEnableDisableRule)
 			a.RuleName, a.RuleEnabledState = yyDollar[4].str, byte(yyDollar[2].ival)
@@ -21142,7 +21142,7 @@ yydefault:
 		}
 	case 2243:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7232
+//line ../../tmp/goopg_grammar.y:7227
 		{
 			a := NewATAction(AlterTableEnableDisableRule)
 			a.RuleName, a.RuleEnabledState = yyDollar[3].str, byte('D')
@@ -21150,31 +21150,31 @@ yydefault:
 		}
 	case 2244:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7238
+//line ../../tmp/goopg_grammar.y:7233
 		{
 			yyVAL.node = NewATAction(AlterTableEnableRowSecurity)
 		}
 	case 2245:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7240
+//line ../../tmp/goopg_grammar.y:7235
 		{
 			yyVAL.node = NewATAction(AlterTableDisableRowSecurity)
 		}
 	case 2246:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7242
+//line ../../tmp/goopg_grammar.y:7237
 		{
 			yyVAL.node = NewATAction(AlterTableForceRowSecurity)
 		}
 	case 2247:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7244
+//line ../../tmp/goopg_grammar.y:7239
 		{
 			yyVAL.node = NewATAction(AlterTableNoForceRowSecurity)
 		}
 	case 2248:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7246
+//line ../../tmp/goopg_grammar.y:7241
 		{
 			b := yyDollar[4].node.(*partBound)
 			a := NewATAttachPartition(yyDollar[3].p, objectNameFromQn(yyDollar[3].qn), b.from, b.to, b.inVals, b.isDefault)
@@ -21183,7 +21183,7 @@ yydefault:
 		}
 	case 2249:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7253
+//line ../../tmp/goopg_grammar.y:7248
 		{
 			a := NewATDetachPartition(0, objectNameFromQn(yyDollar[3].qn))
 			a.DetachConcurrently = yyDollar[4].b
@@ -21191,7 +21191,7 @@ yydefault:
 		}
 	case 2250:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7263
+//line ../../tmp/goopg_grammar.y:7258
 		{
 			a := NewATActionAt(AlterTableAddPrimaryKey, yyDollar[1].p)
 			a.Columns, a.IncludeColumns, a.IndexTablespace = yyDollar[3].strs, yyDollar[4].strs, yyDollar[5].str
@@ -21199,7 +21199,7 @@ yydefault:
 		}
 	case 2251:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7269
+//line ../../tmp/goopg_grammar.y:7264
 		{
 			a := NewATActionAt(AlterTableAddPrimaryKey, yyDollar[1].p)
 			a.UsingIndexName = yyDollar[5].str
@@ -21207,7 +21207,7 @@ yydefault:
 		}
 	case 2252:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7275
+//line ../../tmp/goopg_grammar.y:7270
 		{
 			a := NewATActionAt(AlterTableAddUnique, yyDollar[1].p)
 			a.NullsNotDistinct = yyDollar[2].b
@@ -21216,7 +21216,7 @@ yydefault:
 		}
 	case 2253:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7282
+//line ../../tmp/goopg_grammar.y:7277
 		{
 			a := NewATActionAt(AlterTableAddUnique, yyDollar[1].p)
 			a.UsingIndexName = yyDollar[4].str
@@ -21224,7 +21224,7 @@ yydefault:
 		}
 	case 2254:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7288
+//line ../../tmp/goopg_grammar.y:7283
 		{
 			/* $<ival>1, not $<p>1: CHECKBODY's pos is the OPENING
 			   PAREN (joinCheckTokens spans from there) and its ival
@@ -21236,7 +21236,7 @@ yydefault:
 		}
 	case 2255:
 		yyDollar = yyS[yypt-11 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7298
+//line ../../tmp/goopg_grammar.y:7293
 		{
 			a := NewATActionAt(AlterTableAddForeignKey, yyDollar[1].p)
 			a.Columns = yyDollar[4].strs
@@ -21248,7 +21248,7 @@ yydefault:
 		}
 	case 2256:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7308
+//line ../../tmp/goopg_grammar.y:7303
 		{
 			a := NewATActionAt(AlterTableAddExclude, yyDollar[1].p)
 			d := newExclusionConstraint("", yyDollar[2].str, yyDollar[4].node.([]excludeElem), yyDollar[6].strs, nil, nil)
@@ -21258,7 +21258,7 @@ yydefault:
 		}
 	case 2257:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7316
+//line ../../tmp/goopg_grammar.y:7311
 		{
 			a := NewATActionAt(AlterTableAddNotNull, yyDollar[1].p)
 			a.ColumnName = yyDollar[3].str
@@ -21266,325 +21266,325 @@ yydefault:
 		}
 	case 2258:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7328
+//line ../../tmp/goopg_grammar.y:7323
 		{
 			_ = 0
 		}
 	case 2259:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7329
+//line ../../tmp/goopg_grammar.y:7324
 		{
 			_ = 0
 		}
 	case 2260:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7332
+//line ../../tmp/goopg_grammar.y:7327
 		{
 			yyVAL.strs = []string{yyDollar[2].str, yyDollar[4].strs[0], yyDollar[4].strs[1]}
 		}
 	case 2261:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7333
+//line ../../tmp/goopg_grammar.y:7328
 		{
 			yyVAL.strs = []string{"D", yyDollar[3].strs[0], yyDollar[3].strs[1]}
 		}
 	case 2262:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7338
+//line ../../tmp/goopg_grammar.y:7333
 		{
 			yyVAL.str = "O"
 		}
 	case 2263:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7339
+//line ../../tmp/goopg_grammar.y:7334
 		{
 			yyVAL.str = "A"
 		}
 	case 2264:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7340
+//line ../../tmp/goopg_grammar.y:7335
 		{
 			yyVAL.str = "R"
 		}
 	case 2265:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7343
+//line ../../tmp/goopg_grammar.y:7338
 		{
 			yyVAL.strs = []string{"name", yyDollar[1].str}
 		}
 	case 2266:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7344
+//line ../../tmp/goopg_grammar.y:7339
 		{
 			yyVAL.strs = []string{"all", ""}
 		}
 	case 2267:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7345
+//line ../../tmp/goopg_grammar.y:7340
 		{
 			yyVAL.strs = []string{"user", ""}
 		}
 	case 2268:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7350
+//line ../../tmp/goopg_grammar.y:7345
 		{
 			yyVAL.ival = int('O')
 		}
 	case 2269:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7351
+//line ../../tmp/goopg_grammar.y:7346
 		{
 			yyVAL.ival = int('A')
 		}
 	case 2270:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7352
+//line ../../tmp/goopg_grammar.y:7347
 		{
 			yyVAL.ival = int('R')
 		}
 	case 2271:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7356
+//line ../../tmp/goopg_grammar.y:7351
 		{
 			yyVAL.nodes = []any{yyDollar[1].node}
 		}
 	case 2272:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7357
+//line ../../tmp/goopg_grammar.y:7352
 		{
 			yyVAL.nodes = append(yyDollar[1].nodes, yyDollar[2].node)
 		}
 	case 2273:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7360
+//line ../../tmp/goopg_grammar.y:7355
 		{
 			yyVAL.node = altSeqRestart()
 		}
 	case 2274:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7361
+//line ../../tmp/goopg_grammar.y:7356
 		{
 			yyVAL.node = altSeqInt("restart", yyDollar[3].i64)
 		}
 	case 2275:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7362
+//line ../../tmp/goopg_grammar.y:7357
 		{
 			yyVAL.node = "always"
 		}
 	case 2276:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7363
+//line ../../tmp/goopg_grammar.y:7358
 		{
 			yyVAL.node = "default"
 		}
 	case 2277:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7364
+//line ../../tmp/goopg_grammar.y:7359
 		{
 			yyVAL.node = yyDollar[2].node
 		}
 	case 2278:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7367
+//line ../../tmp/goopg_grammar.y:7362
 		{
 			yyVAL.b = false
 		}
 	case 2279:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7368
+//line ../../tmp/goopg_grammar.y:7363
 		{
 			yyVAL.b = true
 		}
 	case 2280:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7369
+//line ../../tmp/goopg_grammar.y:7364
 		{
 			yyVAL.b = false
 		}
 	case 2281:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7372
+//line ../../tmp/goopg_grammar.y:7367
 		{
 			yyVAL.expr = (Expr)(nil)
 		}
 	case 2282:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7373
+//line ../../tmp/goopg_grammar.y:7368
 		{
 			yyVAL.expr = yyDollar[2].expr
 		}
 	case 2283:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7376
+//line ../../tmp/goopg_grammar.y:7371
 		{
 			yyVAL.node = (*atConstrTail)(nil)
 		}
 	case 2284:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7377
+//line ../../tmp/goopg_grammar.y:7372
 		{
 			yyVAL.node = mergeATTail(mustATTail(yyDollar[1].node), "deferrable")
 		}
 	case 2285:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7378
+//line ../../tmp/goopg_grammar.y:7373
 		{
 			yyVAL.node = mergeATTail(mustATTail(yyDollar[1].node), "not_deferrable")
 		}
 	case 2286:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7379
+//line ../../tmp/goopg_grammar.y:7374
 		{
 			yyVAL.node = mergeATTail(mustATTail(yyDollar[1].node), "initially_deferred")
 		}
 	case 2287:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7380
+//line ../../tmp/goopg_grammar.y:7375
 		{
 			yyVAL.node = mergeATTail(mustATTail(yyDollar[1].node), "initially_immediate")
 		}
 	case 2288:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7384
+//line ../../tmp/goopg_grammar.y:7379
 		{
 			yyVAL.node = mergeATTailAt(mustATTail(yyDollar[1].node), "not_valid", yyDollar[2].p)
 		}
 	case 2289:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7385
+//line ../../tmp/goopg_grammar.y:7380
 		{
 			yyVAL.node = mergeATTail(mustATTail(yyDollar[1].node), "not_enforced")
 		}
 	case 2290:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7386
+//line ../../tmp/goopg_grammar.y:7381
 		{
 			yyVAL.node = mergeATTail(mustATTail(yyDollar[1].node), "enforced")
 		}
 	case 2291:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7387
+//line ../../tmp/goopg_grammar.y:7382
 		{
 			yyVAL.node = mergeATTail(mustATTail(yyDollar[1].node), "no_inherit")
 		}
 	case 2292:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7388
+//line ../../tmp/goopg_grammar.y:7383
 		{
 			yyVAL.node = mergeATTail(mustATTail(yyDollar[1].node), "inherit")
 		}
 	case 2293:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7391
+//line ../../tmp/goopg_grammar.y:7386
 		{
 			_ = 0
 		}
 	case 2294:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7392
+//line ../../tmp/goopg_grammar.y:7387
 		{
 			_ = 0
 		}
 	case 2295:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7402
+//line ../../tmp/goopg_grammar.y:7397
 		{
 			yylex.(*lexerState).markSpanStart()
 		}
 	case 2296:
 		yyDollar = yyS[yypt-10 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7403
+//line ../../tmp/goopg_grammar.y:7398
 		{
 			yyVAL.stmt = buildView(yylex, false, yyDollar[2].node, yyDollar[4].qn, yyDollar[5].strs, yyDollar[6].strs, yyDollar[9].stmt, yyDollar[10].node)
 		}
 	case 2297:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7404
+//line ../../tmp/goopg_grammar.y:7399
 		{
 			yylex.(*lexerState).markSpanStart()
 		}
 	case 2298:
 		yyDollar = yyS[yypt-12 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7405
+//line ../../tmp/goopg_grammar.y:7400
 		{
 			yyVAL.stmt = buildView(yylex, true, yyDollar[4].node, yyDollar[6].qn, yyDollar[7].strs, yyDollar[8].strs, yyDollar[11].stmt, yyDollar[12].node)
 		}
 	case 2299:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7410
+//line ../../tmp/goopg_grammar.y:7405
 		{
 			yyVAL.node = &checkOpt{pos: -1}
 		}
 	case 2300:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7411
+//line ../../tmp/goopg_grammar.y:7406
 		{
 			yyVAL.node = &checkOpt{opt: "cascaded", pos: yyDollar[1].p}
 		}
 	case 2301:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7412
+//line ../../tmp/goopg_grammar.y:7407
 		{
 			yyVAL.node = &checkOpt{opt: "cascaded", pos: yyDollar[1].p}
 		}
 	case 2302:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7413
+//line ../../tmp/goopg_grammar.y:7408
 		{
 			yyVAL.node = &checkOpt{opt: "local", pos: yyDollar[1].p}
 		}
 	case 2303:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7416
+//line ../../tmp/goopg_grammar.y:7411
 		{
 			yyVAL.strs = []string(nil)
 		}
 	case 2304:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7417
+//line ../../tmp/goopg_grammar.y:7412
 		{
 			yyVAL.strs = yyDollar[3].strs
 		}
 	case 2305:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7420
+//line ../../tmp/goopg_grammar.y:7415
 		{
 			yyVAL.b = false
 		}
 	case 2306:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7421
+//line ../../tmp/goopg_grammar.y:7416
 		{
 			yyVAL.b = true
 		}
 	case 2307:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7424
+//line ../../tmp/goopg_grammar.y:7419
 		{
 			yyVAL.strs = []string(nil)
 		}
 	case 2308:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7425
+//line ../../tmp/goopg_grammar.y:7420
 		{
 			yyVAL.strs = yyDollar[2].strs
 		}
 	case 2309:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7430
+//line ../../tmp/goopg_grammar.y:7425
 		{
 			yyVAL.stmt = NewDropViewStmt(0, yyDollar[3].b, yyDollar[4].onames, dropBehavior(yyDollar[5].str))
 		}
 	case 2310:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7438
+//line ../../tmp/goopg_grammar.y:7433
 		{
 			yylex.(*lexerState).markSpanStart()
 		}
 	case 2311:
 		yyDollar = yyS[yypt-11 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7439
+//line ../../tmp/goopg_grammar.y:7434
 		{
 			v := objectNameFromQn(yyDollar[5].qn)
 			sel := yyDollar[10].stmt.(*SelectStmt)
@@ -21596,7 +21596,7 @@ yydefault:
 		}
 	case 2312:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7462
+//line ../../tmp/goopg_grammar.y:7457
 		{
 			st := NewRefreshMatViewStmt(0, objectNameFromQn(yyDollar[5].qn))
 			st.Concurrently = yyDollar[4].b
@@ -21605,43 +21605,43 @@ yydefault:
 		}
 	case 2313:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7470
+//line ../../tmp/goopg_grammar.y:7465
 		{
 			yyVAL.b = false
 		}
 	case 2314:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7471
+//line ../../tmp/goopg_grammar.y:7466
 		{
 			yyVAL.b = true
 		}
 	case 2315:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7475
+//line ../../tmp/goopg_grammar.y:7470
 		{
 			yyVAL.stmt = NewDropCompatStmt(0, "materialized view", yyDollar[4].b, yyDollar[5].onames, dropBehavior(yyDollar[6].str))
 		}
 	case 2316:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7480
+//line ../../tmp/goopg_grammar.y:7475
 		{
 			yyVAL.b = false
 		}
 	case 2317:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7481
+//line ../../tmp/goopg_grammar.y:7476
 		{
 			yyVAL.b = false
 		}
 	case 2318:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7482
+//line ../../tmp/goopg_grammar.y:7477
 		{
 			yyVAL.b = true
 		}
 	case 2319:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7488
+//line ../../tmp/goopg_grammar.y:7483
 		{
 			// The WITH token's own START is the body's exclusive end, and
 			// unlike prevPos+len(prevText) it is quote-safe: prevText is the
@@ -21653,7 +21653,7 @@ yydefault:
 		}
 	case 2320:
 		yyDollar = yyS[yypt-10 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7515
+//line ../../tmp/goopg_grammar.y:7510
 		{
 			a := mustFnAttrs(yyDollar[10].node)
 			if msg, raw, at := fnAttrsCheck(yylex, a, "FUNCTION"); msg != "" {
@@ -21670,7 +21670,7 @@ yydefault:
 		}
 	case 2321:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7535
+//line ../../tmp/goopg_grammar.y:7530
 		{
 			a := mustFnAttrs(yyDollar[8].node)
 			if msg, raw, at := fnAttrsCheck(yylex, a, "FUNCTION"); msg != "" {
@@ -21682,7 +21682,7 @@ yydefault:
 		}
 	case 2322:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7545
+//line ../../tmp/goopg_grammar.y:7540
 		{
 			a := mustFnAttrs(yyDollar[8].node)
 			if msg, raw, at := fnAttrsCheck(yylex, a, "PROCEDURE"); msg != "" {
@@ -21694,189 +21694,189 @@ yydefault:
 		}
 	case 2323:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7557
+//line ../../tmp/goopg_grammar.y:7552
 		{
 			yyVAL.node = &fnReturn{typ: colTypeOf(yylex, yyDollar[1].node.(*typeWithArgs), yyDollar[1].p)}
 		}
 	case 2324:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7559
+//line ../../tmp/goopg_grammar.y:7554
 		{
 			yyVAL.node = &fnReturn{typ: colTypeOf(yylex, yyDollar[2].node.(*typeWithArgs), yyDollar[2].p), setof: true}
 		}
 	case 2325:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7563
+//line ../../tmp/goopg_grammar.y:7558
 		{
 			yyVAL.node = &fnReturn{typ: NewColumnType("", "record", nil, false), setof: true, table: true, cols: yyDollar[3].fargs}
 		}
 	case 2326:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7568
+//line ../../tmp/goopg_grammar.y:7563
 		{
 			yyVAL.fargs = []FunctionArg{}
 		}
 	case 2327:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7569
+//line ../../tmp/goopg_grammar.y:7564
 		{
 			yyVAL.fargs = yyDollar[1].fargs
 		}
 	case 2328:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7572
+//line ../../tmp/goopg_grammar.y:7567
 		{
 			yyVAL.fargs = []FunctionArg{yyDollar[1].node.(FunctionArg)}
 		}
 	case 2329:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7573
+//line ../../tmp/goopg_grammar.y:7568
 		{
 			yyVAL.fargs = append(yyDollar[1].fargs, yyDollar[3].node.(FunctionArg))
 		}
 	case 2330:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7580
+//line ../../tmp/goopg_grammar.y:7575
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 2331:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7582
+//line ../../tmp/goopg_grammar.y:7577
 		{
 			yyVAL.node = NewFunctionArgAt(yyDollar[1].p, "", FuncArgIn, false, colTypeOf(yylex, yyDollar[2].node.(*typeWithArgs), yyDollar[2].p), yyDollar[3].expr)
 			rejectSetofArgument(yylex, yyDollar[1].p)
 		}
 	case 2332:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7587
+//line ../../tmp/goopg_grammar.y:7582
 		{
 			yyVAL.node = NewFunctionArgAt(yyDollar[1].p, yyDollar[1].str, FuncArgIn, false, colTypeOf(yylex, yyDollar[3].node.(*typeWithArgs), yyDollar[3].p), yyDollar[4].expr)
 			rejectSetofArgument(yylex, yyDollar[1].p)
 		}
 	case 2333:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7594
+//line ../../tmp/goopg_grammar.y:7589
 		{
 			yyVAL.node = NewFunctionArgAt(yyDollar[1].p, "", FuncArgIn, false, colTypeOf(yylex, yyDollar[1].node.(*typeWithArgs), yyDollar[1].p), yyDollar[2].expr)
 		}
 	case 2334:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7596
+//line ../../tmp/goopg_grammar.y:7591
 		{
 			yyVAL.node = NewFunctionArgAt(yyDollar[1].p, yyDollar[1].str, FuncArgIn, false, colTypeOf(yylex, yyDollar[2].node.(*typeWithArgs), yyDollar[2].p), yyDollar[3].expr)
 		}
 	case 2335:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7598
+//line ../../tmp/goopg_grammar.y:7593
 		{
 			yyVAL.node = NewFunctionArgAt(yyDollar[1].p, "", FuncArgMode(yyDollar[1].ival), true, colTypeOf(yylex, yyDollar[2].node.(*typeWithArgs), yyDollar[2].p), yyDollar[3].expr)
 		}
 	case 2336:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7600
+//line ../../tmp/goopg_grammar.y:7595
 		{
 			yyVAL.node = NewFunctionArgAt(yyDollar[1].p, yyDollar[2].str, FuncArgMode(yyDollar[1].ival), true, colTypeOf(yylex, yyDollar[3].node.(*typeWithArgs), yyDollar[3].p), yyDollar[4].expr)
 		}
 	case 2337:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7604
+//line ../../tmp/goopg_grammar.y:7599
 		{
 			yyVAL.node = NewFunctionArgAt(yyDollar[1].p, yyDollar[1].str, FuncArgMode(yyDollar[2].ival), true, colTypeOf(yylex, yyDollar[3].node.(*typeWithArgs), yyDollar[3].p), yyDollar[4].expr)
 		}
 	case 2338:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7610
+//line ../../tmp/goopg_grammar.y:7605
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2339:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7611
+//line ../../tmp/goopg_grammar.y:7606
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2340:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7618
+//line ../../tmp/goopg_grammar.y:7613
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 2341:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7619
+//line ../../tmp/goopg_grammar.y:7614
 		{
 			yyVAL.node = &typeWithArgs{ct: castType{name: "trigger"}}
 		}
 	case 2342:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7620
+//line ../../tmp/goopg_grammar.y:7615
 		{
 			yyVAL.node = &typeWithArgs{ct: castType{name: typeOfColumn(yyDollar[1].strs)}, column: yyDollar[1].strs}
 		}
 	case 2343:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7625
+//line ../../tmp/goopg_grammar.y:7620
 		{
 			yyVAL.strs = []string{yyDollar[1].str, yyDollar[3].str}
 		}
 	case 2344:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7626
+//line ../../tmp/goopg_grammar.y:7621
 		{
 			yyVAL.strs = []string{yyDollar[1].str, yyDollar[3].str, yyDollar[5].str}
 		}
 	case 2345:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7629
+//line ../../tmp/goopg_grammar.y:7624
 		{
 			yyVAL.ival = int(FuncArgIn)
 		}
 	case 2346:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7630
+//line ../../tmp/goopg_grammar.y:7625
 		{
 			yyVAL.ival = int(FuncArgOut)
 		}
 	case 2347:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7631
+//line ../../tmp/goopg_grammar.y:7626
 		{
 			yyVAL.ival = int(FuncArgInout)
 		}
 	case 2348:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7632
+//line ../../tmp/goopg_grammar.y:7627
 		{
 			yyVAL.ival = int(FuncArgVariadic)
 		}
 	case 2349:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7635
+//line ../../tmp/goopg_grammar.y:7630
 		{
 			yyVAL.expr = nil
 		}
 	case 2350:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7636
+//line ../../tmp/goopg_grammar.y:7631
 		{
 			yyVAL.expr = yyDollar[2].expr
 		}
 	case 2351:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7637
+//line ../../tmp/goopg_grammar.y:7632
 		{
 			yyVAL.expr = yyDollar[2].expr
 		}
 	case 2352:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7640
+//line ../../tmp/goopg_grammar.y:7635
 		{
 			yyVAL.node = newFnAttrs()
 		}
 	case 2353:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7641
+//line ../../tmp/goopg_grammar.y:7636
 		{
 			a := mustFnAttrs(yyDollar[1].node)
 			yyDollar[2].node.(func(*fnAttrs))(a)
@@ -21884,7 +21884,7 @@ yydefault:
 		}
 	case 2354:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7644
+//line ../../tmp/goopg_grammar.y:7639
 		{
 			a := newFnAttrs()
 			yyDollar[1].node.(func(*fnAttrs))(a)
@@ -21892,7 +21892,7 @@ yydefault:
 		}
 	case 2355:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7645
+//line ../../tmp/goopg_grammar.y:7640
 		{
 			a := mustFnAttrs(yyDollar[1].node)
 			yyDollar[2].node.(func(*fnAttrs))(a)
@@ -21900,7 +21900,7 @@ yydefault:
 		}
 	case 2356:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7649
+//line ../../tmp/goopg_grammar.y:7644
 		{
 			s, at := yyDollar[2].str, yyDollar[1].p
 			yyVAL.node = func(a *fnAttrs) {
@@ -21913,7 +21913,7 @@ yydefault:
 		}
 	case 2357:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7660
+//line ../../tmp/goopg_grammar.y:7655
 		{
 			as, two, at := yyDollar[2].strs, twoItemAS(yylex, yyDollar[2].p), yyDollar[1].p
 			yyVAL.node = func(a *fnAttrs) {
@@ -21932,7 +21932,7 @@ yydefault:
 		}
 	case 2358:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7682
+//line ../../tmp/goopg_grammar.y:7677
 		{
 			p, at := yyDollar[2].p, yyDollar[1].p
 			yyVAL.node = func(a *fnAttrs) {
@@ -21945,112 +21945,112 @@ yydefault:
 		}
 	case 2359:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7692
+//line ../../tmp/goopg_grammar.y:7687
 		{
 			yyVAL.node = func(a *fnAttrs) { a.volatility = "i" }
 		}
 	case 2360:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7693
+//line ../../tmp/goopg_grammar.y:7688
 		{
 			yyVAL.node = func(a *fnAttrs) { a.volatility = "s" }
 		}
 	case 2361:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7694
+//line ../../tmp/goopg_grammar.y:7689
 		{
 			yyVAL.node = func(a *fnAttrs) { a.volatility = "v" }
 		}
 	case 2362:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7695
+//line ../../tmp/goopg_grammar.y:7690
 		{
 			yyVAL.node = func(a *fnAttrs) { a.strict = true }
 		}
 	case 2363:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7696
+//line ../../tmp/goopg_grammar.y:7691
 		{
 			yyVAL.node = func(a *fnAttrs) { a.strict = false }
 		}
 	case 2364:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7697
+//line ../../tmp/goopg_grammar.y:7692
 		{
 			yyVAL.node = func(a *fnAttrs) { a.strict = true }
 		}
 	case 2365:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7698
+//line ../../tmp/goopg_grammar.y:7693
 		{
 			yyVAL.node = func(a *fnAttrs) { a.leakproof = true }
 		}
 	case 2366:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7699
+//line ../../tmp/goopg_grammar.y:7694
 		{
 			yyVAL.node = func(a *fnAttrs) { a.leakproof = false }
 		}
 	case 2367:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7700
+//line ../../tmp/goopg_grammar.y:7695
 		{
 			yyVAL.node = func(a *fnAttrs) { a.window = true }
 		}
 	case 2368:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7701
+//line ../../tmp/goopg_grammar.y:7696
 		{
 			yyVAL.node = func(a *fnAttrs) { a.securityDefiner = true }
 		}
 	case 2369:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7702
+//line ../../tmp/goopg_grammar.y:7697
 		{
 			yyVAL.node = func(a *fnAttrs) { a.securityDefiner = false }
 		}
 	case 2370:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7703
+//line ../../tmp/goopg_grammar.y:7698
 		{
 			yyVAL.node = func(a *fnAttrs) { a.securityDefiner = true }
 		}
 	case 2371:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7704
+//line ../../tmp/goopg_grammar.y:7699
 		{
 			yyVAL.node = func(a *fnAttrs) { a.securityDefiner = false }
 		}
 	case 2372:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7705
+//line ../../tmp/goopg_grammar.y:7700
 		{
 			s := parallelCode(yyDollar[2].str)
 			yyVAL.node = func(a *fnAttrs) { a.parallel = s }
 		}
 	case 2373:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7707
+//line ../../tmp/goopg_grammar.y:7702
 		{
 			s := yyDollar[2].str
 			yyVAL.node = func(a *fnAttrs) { a.cost = s }
 		}
 	case 2374:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7708
+//line ../../tmp/goopg_grammar.y:7703
 		{
 			s := yyDollar[2].str
 			yyVAL.node = func(a *fnAttrs) { a.rows = s }
 		}
 	case 2375:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7710
+//line ../../tmp/goopg_grammar.y:7705
 		{
 			yyVAL.node = func(a *fnAttrs) {}
 		}
 	case 2376:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7712
+//line ../../tmp/goopg_grammar.y:7707
 		{
 			n, cv := yyDollar[2].str, fnConfigOf(yyDollar[3].node)
 			yyVAL.node = func(a *fnAttrs) {
@@ -22064,74 +22064,74 @@ yydefault:
 		}
 	case 2377:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7723
+//line ../../tmp/goopg_grammar.y:7718
 		{
 			yyVAL.node = func(a *fnAttrs) { a.configOps = append(a.configOps, NewFunctionConfigOp(false, true, "", "")) }
 		}
 	case 2378:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7724
+//line ../../tmp/goopg_grammar.y:7719
 		{
 			n := yyDollar[2].str
 			yyVAL.node = func(a *fnAttrs) { a.configOps = append(a.configOps, NewFunctionConfigOp(true, false, n, "")) }
 		}
 	case 2379:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7727
+//line ../../tmp/goopg_grammar.y:7722
 		{
 			yyVAL.str = atStatValue(yyDollar[1].i64)
 		}
 	case 2380:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7728
+//line ../../tmp/goopg_grammar.y:7723
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2381:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7729
+//line ../../tmp/goopg_grammar.y:7724
 		{
 			yyVAL.str = "-" + yyDollar[2].str
 		}
 	case 2382:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7732
+//line ../../tmp/goopg_grammar.y:7727
 		{
 			yyVAL.str = lowerIdent(yyDollar[1].str)
 		}
 	case 2383:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7733
+//line ../../tmp/goopg_grammar.y:7728
 		{
 			yyVAL.str = lowerIdent(yyDollar[1].str)
 		}
 	case 2384:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7737
+//line ../../tmp/goopg_grammar.y:7732
 		{
 			yyVAL.strs = []string{yyDollar[1].str}
 		}
 	case 2385:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7738
+//line ../../tmp/goopg_grammar.y:7733
 		{
 			yyVAL.strs = []string{yyDollar[1].str, yyDollar[3].str}
 		}
 	case 2386:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7741
+//line ../../tmp/goopg_grammar.y:7736
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2387:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7742
+//line ../../tmp/goopg_grammar.y:7737
 		{
 			yyVAL.str = yyDollar[1].str + "." + yyDollar[3].str
 		}
 	case 2388:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7749
+//line ../../tmp/goopg_grammar.y:7744
 		{
 			if isDefaultKeywordAt(yylex, yyDollar[2].p) {
 				yyVAL.node = nil
@@ -22141,47 +22141,47 @@ yydefault:
 		}
 	case 2389:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7756
+//line ../../tmp/goopg_grammar.y:7751
 		{
 			yyVAL.node = nil
 		}
 	case 2390:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7763
+//line ../../tmp/goopg_grammar.y:7758
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2391:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7764
+//line ../../tmp/goopg_grammar.y:7759
 		{
 			yyVAL.str = yyDollar[1].str + "," + yyDollar[3].str
 		}
 	case 2392:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7767
+//line ../../tmp/goopg_grammar.y:7762
 		{
 		}
 	case 2393:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7768
+//line ../../tmp/goopg_grammar.y:7763
 		{
 		}
 	case 2394:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7769
+//line ../../tmp/goopg_grammar.y:7764
 		{
 		}
 	case 2395:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7773
+//line ../../tmp/goopg_grammar.y:7768
 		{
 			it := yyDollar[4].node.(*DropFunctionItem)
 			yyVAL.stmt = NewDropFunctionStmt(yyDollar[1].p, yyDollar[3].b, it.Name, it.Args, fnDropBehavior(yyDollar[6].str), yyDollar[5].fitems)
 		}
 	case 2396:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7778
+//line ../../tmp/goopg_grammar.y:7773
 		{
 			it := yyDollar[4].node.(*DropFunctionItem)
 			/* ObjKind is set for ROUTINE only; DROP PROCEDURE leaves it empty
@@ -22190,188 +22190,188 @@ yydefault:
 		}
 	case 2397:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7785
+//line ../../tmp/goopg_grammar.y:7780
 		{
 			it := yyDollar[4].node.(*DropFunctionItem)
 			yyVAL.stmt = NewDropProcedureStmt(yyDollar[1].p, yyDollar[3].b, it.Name, yyDollar[5].fitems, it.Args, fnDropBehavior(yyDollar[6].str), "routine")
 		}
 	case 2398:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7792
+//line ../../tmp/goopg_grammar.y:7787
 		{
 			yyVAL.node = &DropFunctionItem{Name: objectNameFromQn(yyDollar[1].qn)}
 		}
 	case 2399:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7794
+//line ../../tmp/goopg_grammar.y:7789
 		{
 			yyVAL.node = &DropFunctionItem{Name: objectNameFromQn(yyDollar[1].qn), Args: yyDollar[3].fargs}
 		}
 	case 2400:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7797
+//line ../../tmp/goopg_grammar.y:7792
 		{
 			yyVAL.fitems = []DropFunctionItem(nil)
 		}
 	case 2401:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7798
+//line ../../tmp/goopg_grammar.y:7793
 		{
 			yyVAL.fitems = append(yyDollar[1].fitems, *yyDollar[3].node.(*DropFunctionItem))
 		}
 	case 2402:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7802
+//line ../../tmp/goopg_grammar.y:7797
 		{
 			yyVAL.stmt = callStmt(yyDollar[1].p, yyDollar[2].p, objectNameFromQn(yyDollar[2].qn), &callArgs{})
 		}
 	case 2403:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7804
+//line ../../tmp/goopg_grammar.y:7799
 		{
 			yyVAL.stmt = callStmt(yyDollar[1].p, yyDollar[2].p, objectNameFromQn(yyDollar[2].qn), yyDollar[4].node.(*callArgs))
 		}
 	case 2404:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7824
+//line ../../tmp/goopg_grammar.y:7819
 		{
 			yyVAL.stmt = NewSavepointStmt(yyDollar[1].p, yyDollar[2].str)
 		}
 	case 2405:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7827
+//line ../../tmp/goopg_grammar.y:7822
 		{
 			yyVAL.stmt = NewReleaseSavepointStmt(yyDollar[1].p, yyDollar[3].str)
 		}
 	case 2406:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7828
+//line ../../tmp/goopg_grammar.y:7823
 		{
 			yyVAL.stmt = NewReleaseSavepointStmt(yyDollar[1].p, yyDollar[2].str)
 		}
 	case 2407:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7831
+//line ../../tmp/goopg_grammar.y:7826
 		{
 			yyVAL.stmt = NewCheckpointStmt(yyDollar[1].p)
 		}
 	case 2408:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7838
+//line ../../tmp/goopg_grammar.y:7833
 		{
 			yyVAL.stmt = NewDiscardStmt(yyDollar[1].p, "ALL")
 		}
 	case 2409:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7839
+//line ../../tmp/goopg_grammar.y:7834
 		{
 			yyVAL.stmt = NewDiscardStmt(yyDollar[1].p, "PLANS")
 		}
 	case 2410:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7840
+//line ../../tmp/goopg_grammar.y:7835
 		{
 			yyVAL.stmt = NewDiscardStmt(yyDollar[1].p, "SEQUENCES")
 		}
 	case 2411:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7841
+//line ../../tmp/goopg_grammar.y:7836
 		{
 			yyVAL.stmt = NewDiscardStmt(yyDollar[1].p, "TEMP")
 		}
 	case 2412:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7842
+//line ../../tmp/goopg_grammar.y:7837
 		{
 			yyVAL.stmt = NewDiscardStmt(yyDollar[1].p, "TEMP")
 		}
 	case 2413:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7845
+//line ../../tmp/goopg_grammar.y:7840
 		{
 			yyVAL.stmt = NewDeallocateStmt(yyDollar[1].p, yyDollar[2].str)
 		}
 	case 2414:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7846
+//line ../../tmp/goopg_grammar.y:7841
 		{
 			yyVAL.stmt = NewDeallocateStmt(yyDollar[1].p, yyDollar[3].str)
 		}
 	case 2415:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7847
+//line ../../tmp/goopg_grammar.y:7842
 		{
 			yyVAL.stmt = NewDeallocateStmt(yyDollar[1].p, "")
 		}
 	case 2416:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7848
+//line ../../tmp/goopg_grammar.y:7843
 		{
 			yyVAL.stmt = NewDeallocateStmt(yyDollar[1].p, "")
 		}
 	case 2417:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7852
+//line ../../tmp/goopg_grammar.y:7847
 		{
 			yyVAL.stmt = NewPrepareStmt(yyDollar[1].p, yyDollar[2].str, yyDollar[3].strs, yyDollar[5].stmt)
 		}
 	case 2418:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7857
+//line ../../tmp/goopg_grammar.y:7852
 		{
 			yyVAL.stmt = NewPrepareTransactionStmt(yyDollar[1].p, yyDollar[3].str)
 		}
 	case 2419:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7862
+//line ../../tmp/goopg_grammar.y:7857
 		{
 			yyVAL.strs = []string(nil)
 		}
 	case 2420:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7863
+//line ../../tmp/goopg_grammar.y:7858
 		{
 			yyVAL.strs = yyDollar[2].strs
 		}
 	case 2421:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7866
+//line ../../tmp/goopg_grammar.y:7861
 		{
 			yyVAL.strs = []string{typeNameOf(yyDollar[1].node)}
 		}
 	case 2422:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7867
+//line ../../tmp/goopg_grammar.y:7862
 		{
 			yyVAL.strs = append(yyDollar[1].strs, typeNameOf(yyDollar[3].node))
 		}
 	case 2423:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7870
+//line ../../tmp/goopg_grammar.y:7865
 		{
 			yyVAL.stmt = NewExecuteStmt(yyDollar[1].p, yyDollar[2].str, nil)
 		}
 	case 2424:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7871
+//line ../../tmp/goopg_grammar.y:7866
 		{
 			yyVAL.stmt = NewExecuteStmt(yyDollar[1].p, yyDollar[2].str, yyDollar[4].exprs)
 		}
 	case 2425:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7874
+//line ../../tmp/goopg_grammar.y:7869
 		{
 			yyVAL.stmt = NewCloseStmt(yyDollar[1].p, yyDollar[2].str)
 		}
 	case 2426:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7875
+//line ../../tmp/goopg_grammar.y:7870
 		{
 			yyVAL.stmt = NewCloseStmt(yyDollar[1].p, "")
 		}
 	case 2427:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7883
+//line ../../tmp/goopg_grammar.y:7878
 		{
 			sel, _ := yyDollar[7].stmt.(*SelectStmt)
 			checkStrayInto(yylex, sel, "SELECT ... INTO is not allowed here", false)
@@ -22379,190 +22379,190 @@ yydefault:
 		}
 	case 2428:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7890
+//line ../../tmp/goopg_grammar.y:7885
 		{
 			yyVAL.i64 = 0
 		}
 	case 2429:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7891
+//line ../../tmp/goopg_grammar.y:7886
 		{
 			yyVAL.i64 = yyDollar[1].i64 | int64(CursorNoScroll)
 		}
 	case 2430:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7892
+//line ../../tmp/goopg_grammar.y:7887
 		{
 			yyVAL.i64 = yyDollar[1].i64 | int64(CursorScroll)
 		}
 	case 2431:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7893
+//line ../../tmp/goopg_grammar.y:7888
 		{
 			yyVAL.i64 = yyDollar[1].i64 | int64(CursorBinary)
 		}
 	case 2432:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7894
+//line ../../tmp/goopg_grammar.y:7889
 		{
 			yyVAL.i64 = yyDollar[1].i64 | int64(CursorAsensitive)
 		}
 	case 2433:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7895
+//line ../../tmp/goopg_grammar.y:7890
 		{
 			yyVAL.i64 = yyDollar[1].i64 | int64(CursorInsensitive)
 		}
 	case 2434:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7898
+//line ../../tmp/goopg_grammar.y:7893
 		{
 			yyVAL.i64 = 0
 		}
 	case 2435:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7899
+//line ../../tmp/goopg_grammar.y:7894
 		{
 			yyVAL.i64 = int64(CursorHold)
 		}
 	case 2436:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7900
+//line ../../tmp/goopg_grammar.y:7895
 		{
 			yyVAL.i64 = 0
 		}
 	case 2437:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7903
+//line ../../tmp/goopg_grammar.y:7898
 		{
 			yyVAL.stmt = fetchStmt(yyDollar[1].p, yyDollar[2].node, false)
 		}
 	case 2438:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7904
+//line ../../tmp/goopg_grammar.y:7899
 		{
 			yyVAL.stmt = fetchStmt(yyDollar[1].p, yyDollar[2].node, true)
 		}
 	case 2439:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7911
+//line ../../tmp/goopg_grammar.y:7906
 		{
 			yyVAL.node = &fetchSpec{FetchForward, 1, yyDollar[1].str}
 		}
 	case 2440:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7912
+//line ../../tmp/goopg_grammar.y:7907
 		{
 			yyVAL.node = &fetchSpec{FetchForward, 1, yyDollar[2].str}
 		}
 	case 2441:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7913
+//line ../../tmp/goopg_grammar.y:7908
 		{
 			yyVAL.node = &fetchSpec{FetchForward, 1, yyDollar[2].str}
 		}
 	case 2442:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7914
+//line ../../tmp/goopg_grammar.y:7909
 		{
 			yyVAL.node = &fetchSpec{FetchForward, FetchAll, yyDollar[3].str}
 		}
 	case 2443:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7915
+//line ../../tmp/goopg_grammar.y:7910
 		{
 			yyVAL.node = &fetchSpec{FetchForward, yyDollar[1].i64, yyDollar[3].str}
 		}
 	case 2444:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7916
+//line ../../tmp/goopg_grammar.y:7911
 		{
 			yyVAL.node = &fetchSpec{FetchForward, 1, yyDollar[3].str}
 		}
 	case 2445:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7917
+//line ../../tmp/goopg_grammar.y:7912
 		{
 			yyVAL.node = &fetchSpec{FetchBackward, 1, yyDollar[3].str}
 		}
 	case 2446:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7918
+//line ../../tmp/goopg_grammar.y:7913
 		{
 			yyVAL.node = &fetchSpec{FetchAbsolute, 1, yyDollar[3].str}
 		}
 	case 2447:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7919
+//line ../../tmp/goopg_grammar.y:7914
 		{
 			yyVAL.node = &fetchSpec{FetchAbsolute, -1, yyDollar[3].str}
 		}
 	case 2448:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7920
+//line ../../tmp/goopg_grammar.y:7915
 		{
 			yyVAL.node = &fetchSpec{FetchAbsolute, yyDollar[2].i64, yyDollar[4].str}
 		}
 	case 2449:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7921
+//line ../../tmp/goopg_grammar.y:7916
 		{
 			yyVAL.node = &fetchSpec{FetchRelative, yyDollar[2].i64, yyDollar[4].str}
 		}
 	case 2450:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7922
+//line ../../tmp/goopg_grammar.y:7917
 		{
 			yyVAL.node = &fetchSpec{FetchForward, yyDollar[2].i64, yyDollar[4].str}
 		}
 	case 2451:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7923
+//line ../../tmp/goopg_grammar.y:7918
 		{
 			yyVAL.node = &fetchSpec{FetchBackward, yyDollar[2].i64, yyDollar[4].str}
 		}
 	case 2452:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7926
+//line ../../tmp/goopg_grammar.y:7921
 		{
 			yyVAL.i64 = int64(1)
 		}
 	case 2453:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7927
+//line ../../tmp/goopg_grammar.y:7922
 		{
 			yyVAL.i64 = yyDollar[1].i64
 		}
 	case 2454:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7928
+//line ../../tmp/goopg_grammar.y:7923
 		{
 			yyVAL.i64 = int64(FetchAll)
 		}
 	case 2455:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7931
+//line ../../tmp/goopg_grammar.y:7926
 		{
 		}
 	case 2456:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7932
+//line ../../tmp/goopg_grammar.y:7927
 		{
 		}
 	case 2457:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7933
+//line ../../tmp/goopg_grammar.y:7928
 		{
 		}
 	case 2458:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7936
+//line ../../tmp/goopg_grammar.y:7931
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2459:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7940
+//line ../../tmp/goopg_grammar.y:7935
 		{
 			v := yyDollar[2].node.(*VacuumStmt)
 			tg := yyDollar[3].node.(*vacTargets)
@@ -22570,17 +22570,17 @@ yydefault:
 		}
 	case 2460:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7947
+//line ../../tmp/goopg_grammar.y:7942
 		{
 		}
 	case 2461:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7948
+//line ../../tmp/goopg_grammar.y:7943
 		{
 		}
 	case 2462:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7952
+//line ../../tmp/goopg_grammar.y:7947
 		{
 			// The option list allocates the statement (it is the fold's
 			// accumulator), so the position is stamped by rebuilding the
@@ -22592,25 +22592,25 @@ yydefault:
 		}
 	case 2463:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7967
+//line ../../tmp/goopg_grammar.y:7962
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 2464:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7968
+//line ../../tmp/goopg_grammar.y:7963
 		{
 			yyVAL.node = yyDollar[2].node
 		}
 	case 2465:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7971
+//line ../../tmp/goopg_grammar.y:7966
 		{
 			yyVAL.node = NewVacuumStmt(0)
 		}
 	case 2466:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7972
+//line ../../tmp/goopg_grammar.y:7967
 		{
 			v := yyDollar[1].node.(*VacuumStmt)
 			yyDollar[2].node.(func(*VacuumStmt))(v)
@@ -22618,31 +22618,31 @@ yydefault:
 		}
 	case 2467:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7975
+//line ../../tmp/goopg_grammar.y:7970
 		{
 			yyVAL.node = func(v *VacuumStmt) { v.Verbose = true }
 		}
 	case 2468:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7976
+//line ../../tmp/goopg_grammar.y:7971
 		{
 			yyVAL.node = func(v *VacuumStmt) { v.Analyze = true }
 		}
 	case 2469:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7977
+//line ../../tmp/goopg_grammar.y:7972
 		{
 			yyVAL.node = func(v *VacuumStmt) { v.Full = true }
 		}
 	case 2470:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7978
+//line ../../tmp/goopg_grammar.y:7973
 		{
 			yyVAL.node = func(v *VacuumStmt) { v.Freeze = true }
 		}
 	case 2471:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7981
+//line ../../tmp/goopg_grammar.y:7976
 		{
 			v := NewVacuumStmt(0)
 			yyDollar[1].node.(func(*VacuumStmt))(v)
@@ -22650,7 +22650,7 @@ yydefault:
 		}
 	case 2472:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7982
+//line ../../tmp/goopg_grammar.y:7977
 		{
 			v := yyDollar[1].node.(*VacuumStmt)
 			yyDollar[3].node.(func(*VacuumStmt))(v)
@@ -22658,115 +22658,115 @@ yydefault:
 		}
 	case 2473:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7990
+//line ../../tmp/goopg_grammar.y:7985
 		{
 			yyVAL.node = vacuumNamedOpt(yyDollar[1].str, yyDollar[2].str)
 		}
 	case 2474:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7995
+//line ../../tmp/goopg_grammar.y:7990
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2475:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7996
+//line ../../tmp/goopg_grammar.y:7991
 		{
 			yyVAL.str = "verbose"
 		}
 	case 2476:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7997
+//line ../../tmp/goopg_grammar.y:7992
 		{
 			yyVAL.str = "analyze"
 		}
 	case 2477:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7998
+//line ../../tmp/goopg_grammar.y:7993
 		{
 			yyVAL.str = "full"
 		}
 	case 2478:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:7999
+//line ../../tmp/goopg_grammar.y:7994
 		{
 			yyVAL.str = "freeze"
 		}
 	case 2479:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8002
+//line ../../tmp/goopg_grammar.y:7997
 		{
 			yyVAL.str = ""
 		}
 	case 2480:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8003
+//line ../../tmp/goopg_grammar.y:7998
 		{
 			yyVAL.str = "true"
 		}
 	case 2481:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8004
+//line ../../tmp/goopg_grammar.y:7999
 		{
 			yyVAL.str = "false"
 		}
 	case 2482:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8005
+//line ../../tmp/goopg_grammar.y:8000
 		{
 			yyVAL.str = "on"
 		}
 	case 2483:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8006
+//line ../../tmp/goopg_grammar.y:8001
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2484:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8007
+//line ../../tmp/goopg_grammar.y:8002
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2485:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8008
+//line ../../tmp/goopg_grammar.y:8003
 		{
 			yyVAL.str = strconv.FormatInt(yyDollar[1].i64, 10)
 		}
 	case 2486:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8011
+//line ../../tmp/goopg_grammar.y:8006
 		{
 			yyVAL.node = &vacTargets{}
 		}
 	case 2487:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8012
+//line ../../tmp/goopg_grammar.y:8007
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 2488:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8015
+//line ../../tmp/goopg_grammar.y:8010
 		{
 			yyVAL.node = appendVacTarget(nil, yyDollar[1].node.(*vacTarget))
 		}
 	case 2489:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8016
+//line ../../tmp/goopg_grammar.y:8011
 		{
 			yyVAL.node = appendVacTarget(yyDollar[1].node.(*vacTargets), yyDollar[3].node.(*vacTarget))
 		}
 	case 2490:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8019
+//line ../../tmp/goopg_grammar.y:8014
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 2491:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8020
+//line ../../tmp/goopg_grammar.y:8015
 		{
 			t := yyDollar[1].node.(*vacTarget)
 			t.cols = yyDollar[3].strs
@@ -22774,31 +22774,31 @@ yydefault:
 		}
 	case 2492:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8024
+//line ../../tmp/goopg_grammar.y:8019
 		{
 			yyVAL.node = &vacTarget{name: objectNameFromQn(yyDollar[1].qn)}
 		}
 	case 2493:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8025
+//line ../../tmp/goopg_grammar.y:8020
 		{
 			yyVAL.node = &vacTarget{name: objectNameFromQn(yyDollar[1].qn)}
 		}
 	case 2494:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8026
+//line ../../tmp/goopg_grammar.y:8021
 		{
 			yyVAL.node = &vacTarget{name: objectNameFromQn(yyDollar[2].qn), only: true}
 		}
 	case 2495:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8027
+//line ../../tmp/goopg_grammar.y:8022
 		{
 			yyVAL.node = &vacTarget{name: objectNameFromQn(yyDollar[3].qn), only: true}
 		}
 	case 2496:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8035
+//line ../../tmp/goopg_grammar.y:8030
 		{
 			o := yyDollar[2].node.(*reindexOpts)
 			r := NewReindexStmt(yyDollar[1].p, o.verbose, yyDollar[3].b || yyDollar[5].b, yyDollar[4].str, qnText(yyDollar[7].qn))
@@ -22807,151 +22807,151 @@ yydefault:
 		}
 	case 2497:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8046
+//line ../../tmp/goopg_grammar.y:8041
 		{
 			yyVAL.node = &reindexOpts{}
 		}
 	case 2498:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8047
+//line ../../tmp/goopg_grammar.y:8042
 		{
 			yyVAL.node = yyDollar[2].node
 		}
 	case 2499:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8050
+//line ../../tmp/goopg_grammar.y:8045
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 2500:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8051
+//line ../../tmp/goopg_grammar.y:8046
 		{
 			yyVAL.node = mergeReindexOpts(yyDollar[1].node.(*reindexOpts), yyDollar[3].node.(*reindexOpts))
 		}
 	case 2501:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8054
+//line ../../tmp/goopg_grammar.y:8049
 		{
 			yyVAL.node = &reindexOpts{verbose: true}
 		}
 	case 2502:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8055
+//line ../../tmp/goopg_grammar.y:8050
 		{
 			yyVAL.node = &reindexOpts{tablespace: yyDollar[2].str}
 		}
 	case 2503:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8058
+//line ../../tmp/goopg_grammar.y:8053
 		{
 			yyVAL.str = "INDEX"
 		}
 	case 2504:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8059
+//line ../../tmp/goopg_grammar.y:8054
 		{
 			yyVAL.str = "TABLE"
 		}
 	case 2505:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8060
+//line ../../tmp/goopg_grammar.y:8055
 		{
 			yyVAL.str = "DATABASE"
 		}
 	case 2506:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8061
+//line ../../tmp/goopg_grammar.y:8056
 		{
 			yyVAL.str = "SCHEMA"
 		}
 	case 2507:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8062
+//line ../../tmp/goopg_grammar.y:8057
 		{
 			yyVAL.str = "SYSTEM"
 		}
 	case 2508:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8067
+//line ../../tmp/goopg_grammar.y:8062
 		{
 			yyVAL.stmt = NewClusterStmt(yyDollar[1].p, yyDollar[2].b, nil, "")
 		}
 	case 2509:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8069
+//line ../../tmp/goopg_grammar.y:8064
 		{
 			n := objectNameFromQn(yyDollar[3].qn)
 			yyVAL.stmt = NewClusterStmt(yyDollar[1].p, yyDollar[2].b, &n, yyDollar[4].str)
 		}
 	case 2510:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8072
+//line ../../tmp/goopg_grammar.y:8067
 		{
 			yyVAL.b = false
 		}
 	case 2511:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8073
+//line ../../tmp/goopg_grammar.y:8068
 		{
 			yyVAL.b = true
 		}
 	case 2512:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8076
+//line ../../tmp/goopg_grammar.y:8071
 		{
 			yyVAL.str = ""
 		}
 	case 2513:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8077
+//line ../../tmp/goopg_grammar.y:8072
 		{
 			yyVAL.str = yyDollar[2].str
 		}
 	case 2514:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8081
+//line ../../tmp/goopg_grammar.y:8076
 		{
 			yyVAL.stmt = NewLockTableStmt(yyDollar[1].p, yyDollar[3].lrels, yyDollar[4].str, yyDollar[5].b)
 		}
 	case 2515:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8084
+//line ../../tmp/goopg_grammar.y:8079
 		{
 		}
 	case 2516:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8085
+//line ../../tmp/goopg_grammar.y:8080
 		{
 		}
 	case 2517:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8088
+//line ../../tmp/goopg_grammar.y:8083
 		{
 			yyVAL.lrels = []LockTableRelation{yyDollar[1].lrel}
 		}
 	case 2518:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8089
+//line ../../tmp/goopg_grammar.y:8084
 		{
 			yyVAL.lrels = append(yyDollar[1].lrels, yyDollar[3].lrel)
 		}
 	case 2519:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8092
+//line ../../tmp/goopg_grammar.y:8087
 		{
 			n := objectNameFromQn(yyDollar[2].qn)
 			yyVAL.lrel = NewLockTableRelation(n.Schema, n.Name, yyDollar[1].b)
 		}
 	case 2520:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8095
+//line ../../tmp/goopg_grammar.y:8090
 		{
 			yyVAL.str = "AccessExclusiveLock"
 		}
 	case 2521:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8097
+//line ../../tmp/goopg_grammar.y:8092
 		{
 			n, ok := LockModeName(yyDollar[2].strs)
 			if !ok {
@@ -22962,67 +22962,67 @@ yydefault:
 		}
 	case 2522:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8107
+//line ../../tmp/goopg_grammar.y:8102
 		{
 			yyVAL.strs = []string{yyDollar[1].str}
 		}
 	case 2523:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8108
+//line ../../tmp/goopg_grammar.y:8103
 		{
 			yyVAL.strs = append(yyDollar[1].strs, yyDollar[2].str)
 		}
 	case 2524:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8114
+//line ../../tmp/goopg_grammar.y:8109
 		{
 			yyVAL.str = "access"
 		}
 	case 2525:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8115
+//line ../../tmp/goopg_grammar.y:8110
 		{
 			yyVAL.str = "share"
 		}
 	case 2526:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8116
+//line ../../tmp/goopg_grammar.y:8111
 		{
 			yyVAL.str = "row"
 		}
 	case 2527:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8117
+//line ../../tmp/goopg_grammar.y:8112
 		{
 			yyVAL.str = "update"
 		}
 	case 2528:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8118
+//line ../../tmp/goopg_grammar.y:8113
 		{
 			yyVAL.str = "exclusive"
 		}
 	case 2529:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8121
+//line ../../tmp/goopg_grammar.y:8116
 		{
 			yyVAL.b = false
 		}
 	case 2530:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8122
+//line ../../tmp/goopg_grammar.y:8117
 		{
 			yyVAL.b = true
 		}
 	case 2531:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8136
+//line ../../tmp/goopg_grammar.y:8131
 		{
 			yyVAL.stmt = setReturning(NewMergeStmt(yyDollar[1].p, yyDollar[3].rvar, joinOperand(yylex.(*lexerState), yyDollar[5].fexpr), yyDollar[7].expr, yyDollar[8].mwcs), yyDollar[9].returning)
 		}
 	case 2532:
 		yyDollar = yyS[yypt-10 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8140
+//line ../../tmp/goopg_grammar.y:8135
 		{
 			m := NewMergeStmt(yyDollar[2].p, yyDollar[4].rvar, joinOperand(yylex.(*lexerState), yyDollar[6].fexpr), yyDollar[8].expr, yyDollar[9].mwcs)
 			m.With = yyDollar[1].withc
@@ -23030,29 +23030,29 @@ yydefault:
 		}
 	case 2533:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8147
+//line ../../tmp/goopg_grammar.y:8142
 		{
 		}
 	case 2534:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8148
+//line ../../tmp/goopg_grammar.y:8143
 		{
 		}
 	case 2535:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8152
+//line ../../tmp/goopg_grammar.y:8147
 		{
 			yyVAL.mwcs = []*MergeWhenClause(nil)
 		}
 	case 2536:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8153
+//line ../../tmp/goopg_grammar.y:8148
 		{
 			yyVAL.mwcs = append(yyDollar[1].mwcs, yyDollar[2].mwc)
 		}
 	case 2537:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8157
+//line ../../tmp/goopg_grammar.y:8152
 		{
 			/* The WHEN keyword — merge_match reduces before it is on the
 			   stack, so the clause is re-anchored here. */
@@ -23063,91 +23063,91 @@ yydefault:
 		}
 	case 2538:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8167
+//line ../../tmp/goopg_grammar.y:8162
 		{
 			yyVAL.mwc = NewMergeWhenClause(0, true, false, false)
 		}
 	case 2539:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8168
+//line ../../tmp/goopg_grammar.y:8163
 		{
 			yyVAL.mwc = NewMergeWhenClause(0, false, false, false)
 		}
 	case 2540:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8169
+//line ../../tmp/goopg_grammar.y:8164
 		{
 			yyVAL.mwc = mergeNotMatchedBy(yyDollar[4].str)
 		}
 	case 2541:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8172
+//line ../../tmp/goopg_grammar.y:8167
 		{
 			yyVAL.expr = nil
 		}
 	case 2542:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8173
+//line ../../tmp/goopg_grammar.y:8168
 		{
 			yyVAL.expr = yyDollar[2].expr
 		}
 	case 2543:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8176
+//line ../../tmp/goopg_grammar.y:8171
 		{
 			yyVAL.node = &mergeAction{kind: MergeActionUpdate, assigns: yyDollar[3].ualist}
 		}
 	case 2544:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8177
+//line ../../tmp/goopg_grammar.y:8172
 		{
 			yyVAL.node = &mergeAction{kind: MergeActionDelete}
 		}
 	case 2545:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8178
+//line ../../tmp/goopg_grammar.y:8173
 		{
 			yyVAL.node = &mergeAction{kind: MergeActionDoNothing}
 		}
 	case 2546:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8187
+//line ../../tmp/goopg_grammar.y:8182
 		{
 			yyVAL.node = &mergeAction{kind: MergeActionInsert, cols: yyDollar[2].tgts, vals: yyDollar[5].exprs}
 		}
 	case 2547:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8189
+//line ../../tmp/goopg_grammar.y:8184
 		{
 			yyVAL.node = &mergeAction{kind: MergeActionInsert, cols: yyDollar[2].tgts, overriding: OverridingKind(yyDollar[4].ival), vals: yyDollar[8].exprs}
 		}
 	case 2548:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8193
+//line ../../tmp/goopg_grammar.y:8188
 		{
 			yyVAL.node = &mergeAction{kind: MergeActionInsert, cols: yyDollar[2].tgts}
 		}
 	case 2549:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8196
+//line ../../tmp/goopg_grammar.y:8191
 		{
 			yyVAL.tgts = nil
 		}
 	case 2550:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8197
+//line ../../tmp/goopg_grammar.y:8192
 		{
 			yyVAL.tgts = yyDollar[1].tgts
 		}
 	case 2551:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8212
+//line ../../tmp/goopg_grammar.y:8207
 		{
 			yyVAL.stmt = NewCreateTypeStmt(yyDollar[1].p, objectNameFromQn(yyDollar[3].qn))
 		}
 	case 2552:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8215
+//line ../../tmp/goopg_grammar.y:8210
 		{
 			st := NewCreateTypeStmt(yyDollar[1].p, objectNameFromQn(yyDollar[3].qn))
 			st.HasOptions, st.Options = true, yyDollar[5].topts
@@ -23155,7 +23155,7 @@ yydefault:
 		}
 	case 2553:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8221
+//line ../../tmp/goopg_grammar.y:8216
 		{
 			st := NewCreateTypeStmt(yyDollar[1].p, objectNameFromQn(yyDollar[3].qn))
 			st.IsEnum, st.EnumValues = true, yyDollar[7].strs
@@ -23163,7 +23163,7 @@ yydefault:
 		}
 	case 2554:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8227
+//line ../../tmp/goopg_grammar.y:8222
 		{
 			st := NewCreateTypeStmt(yyDollar[1].p, objectNameFromQn(yyDollar[3].qn))
 			st.IsComposite, st.CompositeFields = true, yyDollar[6].tflds
@@ -23171,7 +23171,7 @@ yydefault:
 		}
 	case 2555:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8233
+//line ../../tmp/goopg_grammar.y:8228
 		{
 			st := NewCreateTypeStmt(yyDollar[1].p, objectNameFromQn(yyDollar[3].qn))
 			st.IsComposite = true
@@ -23179,7 +23179,7 @@ yydefault:
 		}
 	case 2556:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8239
+//line ../../tmp/goopg_grammar.y:8234
 		{
 			st := NewCreateTypeStmt(yyDollar[1].p, objectNameFromQn(yyDollar[3].qn))
 			st.IsRange = true
@@ -23188,67 +23188,67 @@ yydefault:
 		}
 	case 2557:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8249
+//line ../../tmp/goopg_grammar.y:8244
 		{
 			yyVAL.strs = []string{yyDollar[1].str}
 		}
 	case 2558:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8250
+//line ../../tmp/goopg_grammar.y:8245
 		{
 			yyVAL.strs = append(yyDollar[1].strs, yyDollar[3].str)
 		}
 	case 2559:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8253
+//line ../../tmp/goopg_grammar.y:8248
 		{
 			yyVAL.tflds = []TypeField{yyDollar[1].tfld}
 		}
 	case 2560:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8254
+//line ../../tmp/goopg_grammar.y:8249
 		{
 			yyVAL.tflds = append(yyDollar[1].tflds, yyDollar[3].tfld)
 		}
 	case 2561:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8262
+//line ../../tmp/goopg_grammar.y:8257
 		{
 			yyVAL.tfld = NewTypeField(yyDollar[1].str, typeSpelling(yylex, yyDollar[2].node, yyDollar[2].p), yyDollar[3].str)
 		}
 	case 2562:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8265
+//line ../../tmp/goopg_grammar.y:8260
 		{
 			yyVAL.str = ""
 		}
 	case 2563:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8266
+//line ../../tmp/goopg_grammar.y:8261
 		{
 			yyVAL.str = qnLastPart(yyDollar[2].qn)
 		}
 	case 2564:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8271
+//line ../../tmp/goopg_grammar.y:8266
 		{
 			yyVAL.topts = yyDollar[1].topts
 		}
 	case 2565:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8272
+//line ../../tmp/goopg_grammar.y:8267
 		{
 			yyVAL.topts = append(yyDollar[1].topts, yyDollar[3].topts...)
 		}
 	case 2566:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8280
+//line ../../tmp/goopg_grammar.y:8275
 		{
 			yyVAL.topts = []TypeOption{{Pos: yyDollar[1].p, Name: yyDollar[1].str}}
 		}
 	case 2567:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8282
+//line ../../tmp/goopg_grammar.y:8277
 		{
 			o := yyDollar[3].topts[0]
 			o.Pos, o.Name = yyDollar[1].p, yyDollar[1].str
@@ -23256,193 +23256,193 @@ yydefault:
 		}
 	case 2568:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8289
+//line ../../tmp/goopg_grammar.y:8284
 		{
 			yyVAL.str = lowerIdent(yyDollar[1].str)
 		}
 	case 2569:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8290
+//line ../../tmp/goopg_grammar.y:8285
 		{
 			yyVAL.str = "default"
 		}
 	case 2570:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8293
+//line ../../tmp/goopg_grammar.y:8288
 		{
 			yyVAL.topts = []TypeOption{{Kind: 'n', Value: lowerIdent(yyDollar[1].str)}}
 		}
 	case 2571:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8294
+//line ../../tmp/goopg_grammar.y:8289
 		{
 			yyVAL.topts = []TypeOption{{Kind: 'n', Value: rawTypeSpan(yylex, yyDollar[1].p)}}
 		}
 	case 2572:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8295
+//line ../../tmp/goopg_grammar.y:8290
 		{
 			yyVAL.topts = []TypeOption{{Kind: 'n', Value: rawTypeSpan(yylex, yyDollar[1].p)}}
 		}
 	case 2573:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8296
+//line ../../tmp/goopg_grammar.y:8291
 		{
 			yyVAL.topts = []TypeOption{{Kind: 'n', Schema: lowerIdent(yyDollar[1].str), Value: lowerIdent(yyDollar[3].str)}}
 		}
 	case 2574:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8297
+//line ../../tmp/goopg_grammar.y:8292
 		{
 			yyVAL.topts = []TypeOption{{Kind: 's', Value: yyDollar[1].str}}
 		}
 	case 2575:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8298
+//line ../../tmp/goopg_grammar.y:8293
 		{
 			yyVAL.topts = []TypeOption{{Kind: 'i', Value: strconv.FormatInt(yyDollar[1].i64, 10)}}
 		}
 	case 2576:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8299
+//line ../../tmp/goopg_grammar.y:8294
 		{
 			yyVAL.topts = []TypeOption{{Kind: 'f', Value: yyDollar[1].str}}
 		}
 	case 2577:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8300
+//line ../../tmp/goopg_grammar.y:8295
 		{
 			yyVAL.topts = []TypeOption{{Kind: 's', Value: "true"}}
 		}
 	case 2578:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8301
+//line ../../tmp/goopg_grammar.y:8296
 		{
 			yyVAL.topts = []TypeOption{{Kind: 's', Value: "false"}}
 		}
 	case 2579:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8304
+//line ../../tmp/goopg_grammar.y:8299
 		{
 			yyVAL.nodes = appendRangeOpt(nil, yyDollar[1].node.(*kvPair))
 		}
 	case 2580:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8305
+//line ../../tmp/goopg_grammar.y:8300
 		{
 			yyVAL.nodes = appendRangeOpt(yyDollar[1].nodes, yyDollar[3].node.(*kvPair))
 		}
 	case 2581:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8311
+//line ../../tmp/goopg_grammar.y:8306
 		{
 			yyVAL.node = &kvPair{key: lowerIdent(yyDollar[1].str), val: yyDollar[3].str, pos: yyDollar[1].p}
 		}
 	case 2582:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8315
+//line ../../tmp/goopg_grammar.y:8310
 		{
 			yyVAL.node = &kvPair{key: "collation", val: yyDollar[3].str, pos: yyDollar[1].p}
 		}
 	case 2583:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8320
+//line ../../tmp/goopg_grammar.y:8315
 		{
 			yyVAL.str = typeSpelling(yylex, yyDollar[1].node, yyDollar[1].p)
 		}
 	case 2584:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8324
+//line ../../tmp/goopg_grammar.y:8319
 		{
 			yyVAL.str = ""
 		}
 	case 2585:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8325
+//line ../../tmp/goopg_grammar.y:8320
 		{
 			yyVAL.str = ""
 		}
 	case 2586:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8328
+//line ../../tmp/goopg_grammar.y:8323
 		{
 			yyVAL.str = ""
 		}
 	case 2587:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8329
+//line ../../tmp/goopg_grammar.y:8324
 		{
 			yyVAL.str = ""
 		}
 	case 2588:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8332
+//line ../../tmp/goopg_grammar.y:8327
 		{
 			yyVAL.str = ""
 		}
 	case 2589:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8333
+//line ../../tmp/goopg_grammar.y:8328
 		{
 			yyVAL.str = ""
 		}
 	case 2590:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8334
+//line ../../tmp/goopg_grammar.y:8329
 		{
 			yyVAL.str = ""
 		}
 	case 2591:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8335
+//line ../../tmp/goopg_grammar.y:8330
 		{
 			yyVAL.str = ""
 		}
 	case 2592:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8336
+//line ../../tmp/goopg_grammar.y:8331
 		{
 			yyVAL.str = ""
 		}
 	case 2593:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8337
+//line ../../tmp/goopg_grammar.y:8332
 		{
 			yyVAL.str = ""
 		}
 	case 2594:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8338
+//line ../../tmp/goopg_grammar.y:8333
 		{
 			yyVAL.str = ""
 		}
 	case 2595:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8341
+//line ../../tmp/goopg_grammar.y:8336
 		{
 			yyVAL.str = ""
 		}
 	case 2596:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8342
+//line ../../tmp/goopg_grammar.y:8337
 		{
 			yyVAL.str = ""
 		}
 	case 2597:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8346
+//line ../../tmp/goopg_grammar.y:8341
 		{
 			yyVAL.stmt = NewDropTypeStmt(yyDollar[1].p, yyDollar[4].onames, yyDollar[3].b, yyDollar[5].str == "cascade")
 		}
 	case 2598:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8350
+//line ../../tmp/goopg_grammar.y:8345
 		{
 			yyVAL.stmt = NewDropDomainStmt(yyDollar[1].p, yyDollar[4].onames, yyDollar[3].b, yyDollar[5].str == "cascade")
 		}
 	case 2599:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8356
+//line ../../tmp/goopg_grammar.y:8351
 		{
 			tw := yyDollar[5].node.(*typeWithArgs)
 			ct := colTypeOf(yylex, tw, yyDollar[5].p)
@@ -23460,77 +23460,77 @@ yydefault:
 		}
 	case 2600:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8373
+//line ../../tmp/goopg_grammar.y:8368
 		{
 		}
 	case 2601:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8374
+//line ../../tmp/goopg_grammar.y:8369
 		{
 		}
 	case 2602:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8377
+//line ../../tmp/goopg_grammar.y:8372
 		{
 			yyVAL.nodes = []any(nil)
 		}
 	case 2603:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8378
+//line ../../tmp/goopg_grammar.y:8373
 		{
 			yyVAL.nodes = append(yyDollar[1].nodes, yyDollar[2].node)
 		}
 	case 2604:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8381
+//line ../../tmp/goopg_grammar.y:8376
 		{
 			yyVAL.node = domainNull(true, "", yyDollar[1].p)
 		}
 	case 2605:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8382
+//line ../../tmp/goopg_grammar.y:8377
 		{
 			yyVAL.node = domainNull(false, "", yyDollar[1].p)
 		}
 	case 2606:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8383
+//line ../../tmp/goopg_grammar.y:8378
 		{
 			yyVAL.node = domainDefault(yyDollar[2].expr)
 		}
 	case 2607:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8384
+//line ../../tmp/goopg_grammar.y:8379
 		{
 			yyVAL.node = domainCheck(yylex, "", yyDollar[1].p)
 		}
 	case 2608:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8385
+//line ../../tmp/goopg_grammar.y:8380
 		{
 			yyVAL.node = domainCheck(yylex, yyDollar[2].str, yyDollar[3].p)
 		}
 	case 2609:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8388
+//line ../../tmp/goopg_grammar.y:8383
 		{
 			yyVAL.node = domainNull(true, yyDollar[2].str, yyDollar[1].p)
 		}
 	case 2610:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8389
+//line ../../tmp/goopg_grammar.y:8384
 		{
 			yyVAL.node = domainNull(false, "", yyDollar[1].p)
 		}
 	case 2611:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8391
+//line ../../tmp/goopg_grammar.y:8386
 		{
 			yyVAL.node = domainCollate(objectNameFromQn(yyDollar[2].qn))
 		}
 	case 2612:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8395
+//line ../../tmp/goopg_grammar.y:8390
 		{
 			pfx, _ := yyDollar[2].node.(*createPrefix)
 			temp, unlogged := false, false
@@ -23543,396 +23543,396 @@ yydefault:
 		}
 	case 2613:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8407
+//line ../../tmp/goopg_grammar.y:8402
 		{
 			yyVAL.nodes = []any(nil)
 		}
 	case 2614:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8408
+//line ../../tmp/goopg_grammar.y:8403
 		{
 			yyVAL.nodes = append(yyDollar[1].nodes, yyDollar[2].node)
 		}
 	case 2615:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8414
+//line ../../tmp/goopg_grammar.y:8409
 		{
 			yyVAL.node = seqDataType(yyDollar[2].str, yyDollar[2].p)
 		}
 	case 2616:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8415
+//line ../../tmp/goopg_grammar.y:8410
 		{
 			yyVAL.node = seqInt("increment", yyDollar[3].i64)
 		}
 	case 2617:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8416
+//line ../../tmp/goopg_grammar.y:8411
 		{
 			yyVAL.node = seqInt("minvalue", yyDollar[2].i64)
 		}
 	case 2618:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8417
+//line ../../tmp/goopg_grammar.y:8412
 		{
 			yyVAL.node = seqInt("maxvalue", yyDollar[2].i64)
 		}
 	case 2619:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8418
+//line ../../tmp/goopg_grammar.y:8413
 		{
 			yyVAL.node = seqInt("start", yyDollar[3].i64)
 		}
 	case 2620:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8419
+//line ../../tmp/goopg_grammar.y:8414
 		{
 			yyVAL.node = seqInt("cache", yyDollar[2].i64)
 		}
 	case 2621:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8420
+//line ../../tmp/goopg_grammar.y:8415
 		{
 			yyVAL.node = seqCycle()
 		}
 	case 2622:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8421
+//line ../../tmp/goopg_grammar.y:8416
 		{
 			yyVAL.node = seqNoop()
 		}
 	case 2623:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8422
+//line ../../tmp/goopg_grammar.y:8417
 		{
 			yyVAL.node = seqNoop()
 		}
 	case 2624:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8423
+//line ../../tmp/goopg_grammar.y:8418
 		{
 			yyVAL.node = seqNoop()
 		}
 	case 2625:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8424
+//line ../../tmp/goopg_grammar.y:8419
 		{
 			yyVAL.node = seqOwnedBy(yyDollar[3].str)
 		}
 	case 2626:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8427
+//line ../../tmp/goopg_grammar.y:8422
 		{
 		}
 	case 2627:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8428
+//line ../../tmp/goopg_grammar.y:8423
 		{
 		}
 	case 2628:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8431
+//line ../../tmp/goopg_grammar.y:8426
 		{
 		}
 	case 2629:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8432
+//line ../../tmp/goopg_grammar.y:8427
 		{
 		}
 	case 2630:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8436
+//line ../../tmp/goopg_grammar.y:8431
 		{
 			yyVAL.str = seqOwnerName(yyDollar[1].qn)
 		}
 	case 2631:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8445
+//line ../../tmp/goopg_grammar.y:8440
 		{
 			yyVAL.stmt = NewDoStmt(yyDollar[1].p, "plpgsql", yyDollar[2].str)
 		}
 	case 2632:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8446
+//line ../../tmp/goopg_grammar.y:8441
 		{
 			yyVAL.stmt = NewDoStmt(yyDollar[1].p, yyDollar[4].str, yyDollar[2].str)
 		}
 	case 2633:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8447
+//line ../../tmp/goopg_grammar.y:8442
 		{
 			yyVAL.stmt = NewDoStmt(yyDollar[1].p, yyDollar[3].str, yyDollar[4].str)
 		}
 	case 2634:
 		yyDollar = yyS[yypt-15 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8465
+//line ../../tmp/goopg_grammar.y:8460
 		{
 			yyVAL.stmt = yylex.(*lexerState).withTriggerWhen(buildTrigger(yyDollar[1].p, yyDollar[3].str, objectNameFromQn(yyDollar[7].qn), false, yyDollar[4].ival, yyDollar[5].nodes, nil, yyDollar[8].nodes, yyDollar[9].node, yyDollar[10].expr, objectNameFromQn(yyDollar[12].qn), yyDollar[14].strs))
 		}
 	case 2635:
 		yyDollar = yyS[yypt-17 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8469
+//line ../../tmp/goopg_grammar.y:8464
 		{
 			yyVAL.stmt = yylex.(*lexerState).withTriggerWhen(buildTrigger(yyDollar[1].p, yyDollar[5].str, objectNameFromQn(yyDollar[9].qn), false, yyDollar[6].ival, yyDollar[7].nodes, nil, yyDollar[10].nodes, yyDollar[11].node, yyDollar[12].expr, objectNameFromQn(yyDollar[14].qn), yyDollar[16].strs))
 			yyVAL.stmt.(*CreateTriggerStmt).Replace = true
 		}
 	case 2636:
 		yyDollar = yyS[yypt-17 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8478
+//line ../../tmp/goopg_grammar.y:8473
 		{
 			yyVAL.stmt = yylex.(*lexerState).withTriggerWhen(buildTrigger(yyDollar[1].p, yyDollar[4].str, objectNameFromQn(yyDollar[8].qn), true, yyDollar[5].ival, yyDollar[6].nodes, yyDollar[9].node, yyDollar[10].nodes, yyDollar[11].node, yyDollar[12].expr, objectNameFromQn(yyDollar[14].qn), yyDollar[16].strs))
 		}
 	case 2637:
 		yyDollar = yyS[yypt-19 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8482
+//line ../../tmp/goopg_grammar.y:8477
 		{
 			yyVAL.stmt = yylex.(*lexerState).withTriggerWhen(buildTrigger(yyDollar[1].p, yyDollar[6].str, objectNameFromQn(yyDollar[10].qn), true, yyDollar[7].ival, yyDollar[8].nodes, yyDollar[11].node, yyDollar[12].nodes, yyDollar[13].node, yyDollar[14].expr, objectNameFromQn(yyDollar[16].qn), yyDollar[18].strs))
 			yyVAL.stmt.(*CreateTriggerStmt).Replace = true
 		}
 	case 2638:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8488
+//line ../../tmp/goopg_grammar.y:8483
 		{
 			yyVAL.ival = trigTiming(yyDollar[1].str)
 		}
 	case 2639:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8490
+//line ../../tmp/goopg_grammar.y:8485
 		{
 			yyVAL.ival = trigTiming(yyDollar[1].str)
 		}
 	case 2640:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8493
+//line ../../tmp/goopg_grammar.y:8488
 		{
 			yyVAL.nodes = appendTrigEvent(nil, yyDollar[1].node.(*trigEvent))
 		}
 	case 2641:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8494
+//line ../../tmp/goopg_grammar.y:8489
 		{
 			yyVAL.nodes = appendTrigEvent(yyDollar[1].nodes, yyDollar[3].node.(*trigEvent))
 		}
 	case 2642:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8497
+//line ../../tmp/goopg_grammar.y:8492
 		{
 			yyVAL.node = &trigEvent{name: "insert"}
 		}
 	case 2643:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8498
+//line ../../tmp/goopg_grammar.y:8493
 		{
 			yyVAL.node = &trigEvent{name: "delete"}
 		}
 	case 2644:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8499
+//line ../../tmp/goopg_grammar.y:8494
 		{
 			yyVAL.node = &trigEvent{name: "truncate"}
 		}
 	case 2645:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8500
+//line ../../tmp/goopg_grammar.y:8495
 		{
 			yyVAL.node = &trigEvent{name: "update"}
 		}
 	case 2646:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8501
+//line ../../tmp/goopg_grammar.y:8496
 		{
 			yyVAL.node = &trigEvent{name: "update", cols: yyDollar[3].strs}
 		}
 	case 2647:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8504
+//line ../../tmp/goopg_grammar.y:8499
 		{
 			yyVAL.node = (*constrDefer)(nil)
 		}
 	case 2648:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8505
+//line ../../tmp/goopg_grammar.y:8500
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 2649:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8508
+//line ../../tmp/goopg_grammar.y:8503
 		{
 			yyVAL.node = &constrDefer{deferrable: true, initDeferred: yyDollar[2].b}
 		}
 	case 2650:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8509
+//line ../../tmp/goopg_grammar.y:8504
 		{
 			yyVAL.node = &constrDefer{deferrable: false, initDeferred: yyDollar[3].b}
 		}
 	case 2651:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8510
+//line ../../tmp/goopg_grammar.y:8505
 		{
 			yyVAL.node = &constrDefer{initDeferred: initiallyDeferred(yyDollar[2].str)}
 		}
 	case 2652:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8513
+//line ../../tmp/goopg_grammar.y:8508
 		{
 			yyVAL.b = false
 		}
 	case 2653:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8514
+//line ../../tmp/goopg_grammar.y:8509
 		{
 			yyVAL.b = initiallyDeferred(yyDollar[2].str)
 		}
 	case 2654:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8519
+//line ../../tmp/goopg_grammar.y:8514
 		{
 			yyVAL.nodes = []any(nil)
 		}
 	case 2655:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8520
+//line ../../tmp/goopg_grammar.y:8515
 		{
 			yyVAL.nodes = yyDollar[2].nodes
 		}
 	case 2656:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8523
+//line ../../tmp/goopg_grammar.y:8518
 		{
 			yyVAL.nodes = []any{yyDollar[1].node}
 		}
 	case 2657:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8524
+//line ../../tmp/goopg_grammar.y:8519
 		{
 			yyVAL.nodes = append(asAnySlice(yyDollar[1].nodes), yyDollar[2].node)
 		}
 	case 2658:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8531
+//line ../../tmp/goopg_grammar.y:8526
 		{
 			yyVAL.node = trigTransition("old", yyDollar[4].str)
 		}
 	case 2659:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8532
+//line ../../tmp/goopg_grammar.y:8527
 		{
 			yyVAL.node = trigTransition("new", yyDollar[4].str)
 		}
 	case 2660:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8537
+//line ../../tmp/goopg_grammar.y:8532
 		{
 			yyVAL.node = (*trigForEach)(nil)
 		}
 	case 2661:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8538
+//line ../../tmp/goopg_grammar.y:8533
 		{
 			yyVAL.node = trigForEachOf(yyDollar[2].str)
 		}
 	case 2662:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8539
+//line ../../tmp/goopg_grammar.y:8534
 		{
 			yyVAL.node = trigForEachOf(yyDollar[3].str)
 		}
 	case 2663:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8542
+//line ../../tmp/goopg_grammar.y:8537
 		{
 			yyVAL.expr = (Expr)(nil)
 		}
 	case 2664:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8543
+//line ../../tmp/goopg_grammar.y:8538
 		{
 			yylex.(*lexerState).noteTriggerWhen(yyDollar[2].p+1, yyDollar[4].p)
 			yyVAL.expr = yyDollar[3].expr
 		}
 	case 2665:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8548
+//line ../../tmp/goopg_grammar.y:8543
 		{
 			yyVAL.qn = yyDollar[1].qn
 		}
 	case 2666:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8549
+//line ../../tmp/goopg_grammar.y:8544
 		{
 			yyVAL.qn = yyDollar[2].qn
 		}
 	case 2667:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8550
+//line ../../tmp/goopg_grammar.y:8545
 		{
 			yyVAL.qn = yyDollar[2].qn
 		}
 	case 2668:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8555
+//line ../../tmp/goopg_grammar.y:8550
 		{
 			yyVAL.strs = []string(nil)
 		}
 	case 2669:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8556
+//line ../../tmp/goopg_grammar.y:8551
 		{
 			yyVAL.strs = yyDollar[1].strs
 		}
 	case 2670:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8559
+//line ../../tmp/goopg_grammar.y:8554
 		{
 			yyVAL.strs = []string{yyDollar[1].str}
 		}
 	case 2671:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8560
+//line ../../tmp/goopg_grammar.y:8555
 		{
 			yyVAL.strs = append(yyDollar[1].strs, yyDollar[3].str)
 		}
 	case 2672:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8563
+//line ../../tmp/goopg_grammar.y:8558
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2673:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8564
+//line ../../tmp/goopg_grammar.y:8559
 		{
 			yyVAL.str = CanonicalTriggerIntArg(strconv.FormatInt(int64(yyDollar[1].ival), 10))
 		}
 	case 2674:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8565
+//line ../../tmp/goopg_grammar.y:8560
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2675:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8566
+//line ../../tmp/goopg_grammar.y:8561
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2676:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8570
+//line ../../tmp/goopg_grammar.y:8565
 		{
 			yyVAL.stmt = NewDropTriggerStmt(yyDollar[1].p, yyDollar[4].str, objectNameFromQn(yyDollar[6].qn), yyDollar[3].b)
 		}
 	case 2677:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8574
+//line ../../tmp/goopg_grammar.y:8569
 		{
 			yyVAL.stmt = NewAlterTriggerRenameStmt(yyDollar[1].p, yyDollar[3].str, objectNameFromQn(yyDollar[5].qn), yyDollar[8].str)
 		}
 	case 2678:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8584
+//line ../../tmp/goopg_grammar.y:8579
 		{
 			cs := yyDollar[3].node.(*CommentOnStmt)
 			cs.Description = yyDollar[5].str
@@ -23940,157 +23940,157 @@ yydefault:
 		}
 	case 2679:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8591
+//line ../../tmp/goopg_grammar.y:8586
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2680:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8592
+//line ../../tmp/goopg_grammar.y:8587
 		{
 			yyVAL.str = ""
 		}
 	case 2681:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8595
+//line ../../tmp/goopg_grammar.y:8590
 		{
 			yyVAL.node = NewCommentOnStmt(0, "table", objectNameFromQn(yyDollar[2].qn), "")
 		}
 	case 2682:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8596
+//line ../../tmp/goopg_grammar.y:8591
 		{
 			yyVAL.node = NewCommentOnStmt(0, "index", objectNameFromQn(yyDollar[2].qn), "")
 		}
 	case 2683:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8597
+//line ../../tmp/goopg_grammar.y:8592
 		{
 			yyVAL.node = NewCommentOnStmt(0, "view", objectNameFromQn(yyDollar[2].qn), "")
 		}
 	case 2684:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8598
+//line ../../tmp/goopg_grammar.y:8593
 		{
 			yyVAL.node = NewCommentOnStmt(0, "sequence", objectNameFromQn(yyDollar[2].qn), "")
 		}
 	case 2685:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8599
+//line ../../tmp/goopg_grammar.y:8594
 		{
 			yyVAL.node = NewCommentOnStmt(0, "type", objectNameFromQn(yyDollar[2].qn), "")
 		}
 	case 2686:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8600
+//line ../../tmp/goopg_grammar.y:8595
 		{
 			yyVAL.node = NewCommentOnStmt(0, "domain", objectNameFromQn(yyDollar[2].qn), "")
 		}
 	case 2687:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8601
+//line ../../tmp/goopg_grammar.y:8596
 		{
 			yyVAL.node = NewCommentOnStmt(0, "schema", objectNameFromQn(yyDollar[2].qn), "")
 		}
 	case 2688:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8602
+//line ../../tmp/goopg_grammar.y:8597
 		{
 			yyVAL.node = NewCommentOnStmt(0, "extension", objectNameFromQn(yyDollar[2].qn), "")
 		}
 	case 2689:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8603
+//line ../../tmp/goopg_grammar.y:8598
 		{
 			yyVAL.node = NewCommentOnStmt(0, "collation", objectNameFromQn(yyDollar[2].qn), "")
 		}
 	case 2690:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8604
+//line ../../tmp/goopg_grammar.y:8599
 		{
 			yyVAL.node = NewCommentOnStmt(0, "server", objectNameFromQn(yyDollar[2].qn), "")
 		}
 	case 2691:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8605
+//line ../../tmp/goopg_grammar.y:8600
 		{
 			yyVAL.node = NewCommentOnStmt(0, "statistics", objectNameFromQn(yyDollar[2].qn), "")
 		}
 	case 2692:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8606
+//line ../../tmp/goopg_grammar.y:8601
 		{
 			yyVAL.node = NewCommentOnStmt(0, "materialized view", objectNameFromQn(yyDollar[3].qn), "")
 		}
 	case 2693:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8607
+//line ../../tmp/goopg_grammar.y:8602
 		{
 			yyVAL.node = NewCommentOnStmt(0, "access method", objectNameFromQn(yyDollar[3].qn), "")
 		}
 	case 2694:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8608
+//line ../../tmp/goopg_grammar.y:8603
 		{
 			yyVAL.node = NewCommentOnStmt(0, "foreign table", objectNameFromQn(yyDollar[3].qn), "")
 		}
 	case 2695:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8609
+//line ../../tmp/goopg_grammar.y:8604
 		{
 			yyVAL.node = NewCommentOnStmt(0, "foreign data wrapper", objectNameFromQn(yyDollar[4].qn), "")
 		}
 	case 2696:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8613
+//line ../../tmp/goopg_grammar.y:8608
 		{
 			yyVAL.node = NewCommentOnStmt(0, "large object", ObjectName{Name: strconv.FormatInt(int64(yyDollar[3].ival), 10)}, "")
 		}
 	case 2697:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8616
+//line ../../tmp/goopg_grammar.y:8611
 		{
 			yyVAL.node = commentColumn(yyDollar[2].qn)
 		}
 	case 2698:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8619
+//line ../../tmp/goopg_grammar.y:8614
 		{
 			yyVAL.node = commentConstraint(yyDollar[2].str, false, objectNameFromQn(yyDollar[4].qn))
 		}
 	case 2699:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8621
+//line ../../tmp/goopg_grammar.y:8616
 		{
 			yyVAL.node = commentConstraint(yyDollar[2].str, true, objectNameFromQn(yyDollar[5].qn))
 		}
 	case 2700:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8622
+//line ../../tmp/goopg_grammar.y:8617
 		{
 			yyVAL.node = NewCommentOnStmt(0, "trigger", objectNameFromQn(yyDollar[4].qn), yyDollar[2].str)
 		}
 	case 2701:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8623
+//line ../../tmp/goopg_grammar.y:8618
 		{
 			yyVAL.node = NewCommentOnStmt(0, "policy", objectNameFromQn(yyDollar[4].qn), yyDollar[2].str)
 		}
 	case 2702:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8624
+//line ../../tmp/goopg_grammar.y:8619
 		{
 			yyVAL.node = NewCommentOnStmt(0, "rule", objectNameFromQn(yyDollar[4].qn), yyDollar[2].str)
 		}
 	case 2703:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8628
+//line ../../tmp/goopg_grammar.y:8623
 		{
 			yyVAL.node = commentCast(rawTypeSpan(yylex, yyDollar[3].p), rawTypeSpan(yylex, yyDollar[5].p))
 		}
 	case 2704:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8630
+//line ../../tmp/goopg_grammar.y:8625
 		{
 			cs := NewCommentOnStmt(0, "function", objectNameFromQn(yyDollar[2].qn), "")
 			cs.Args = yyDollar[3].fargs
@@ -24098,19 +24098,19 @@ yydefault:
 		}
 	case 2705:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8639
+//line ../../tmp/goopg_grammar.y:8634
 		{
 			yyVAL.fargs = []FunctionArg(nil)
 		}
 	case 2706:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8640
+//line ../../tmp/goopg_grammar.y:8635
 		{
 			yyVAL.fargs = yyDollar[2].fargs
 		}
 	case 2707:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8650
+//line ../../tmp/goopg_grammar.y:8645
 		{
 			kind := yyDollar[2].str
 			st := NewAlterFunctionStmt(yyDollar[1].p, objectNameFromQn(yyDollar[3].qn), yyDollar[4].fargs, kind == "procedure", kind == "routine")
@@ -24119,151 +24119,151 @@ yydefault:
 		}
 	case 2708:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8658
+//line ../../tmp/goopg_grammar.y:8653
 		{
 			yyVAL.str = "function"
 		}
 	case 2709:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8659
+//line ../../tmp/goopg_grammar.y:8654
 		{
 			yyVAL.str = "procedure"
 		}
 	case 2710:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8660
+//line ../../tmp/goopg_grammar.y:8655
 		{
 			yyVAL.str = "routine"
 		}
 	case 2711:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8663
+//line ../../tmp/goopg_grammar.y:8658
 		{
 			yyVAL.nodes = []any(nil)
 		}
 	case 2712:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8664
+//line ../../tmp/goopg_grammar.y:8659
 		{
 			yyVAL.nodes = append(yyDollar[1].nodes, yyDollar[2].node)
 		}
 	case 2713:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8667
+//line ../../tmp/goopg_grammar.y:8662
 		{
 			yyVAL.node = alterFnVolatile("i")
 		}
 	case 2714:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8668
+//line ../../tmp/goopg_grammar.y:8663
 		{
 			yyVAL.node = alterFnVolatile("s")
 		}
 	case 2715:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8669
+//line ../../tmp/goopg_grammar.y:8664
 		{
 			yyVAL.node = alterFnVolatile("v")
 		}
 	case 2716:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8670
+//line ../../tmp/goopg_grammar.y:8665
 		{
 			yyVAL.node = alterFnStrict(true)
 		}
 	case 2717:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8671
+//line ../../tmp/goopg_grammar.y:8666
 		{
 			yyVAL.node = alterFnStrict(false)
 		}
 	case 2718:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8672
+//line ../../tmp/goopg_grammar.y:8667
 		{
 			yyVAL.node = alterFnStrict(true)
 		}
 	case 2719:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8673
+//line ../../tmp/goopg_grammar.y:8668
 		{
 			yyVAL.node = alterFnLeakproof(true)
 		}
 	case 2720:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8674
+//line ../../tmp/goopg_grammar.y:8669
 		{
 			yyVAL.node = alterFnLeakproof(false)
 		}
 	case 2721:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8675
+//line ../../tmp/goopg_grammar.y:8670
 		{
 			yyVAL.node = alterFnSecurity(true)
 		}
 	case 2722:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8676
+//line ../../tmp/goopg_grammar.y:8671
 		{
 			yyVAL.node = alterFnSecurity(false)
 		}
 	case 2723:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8681
+//line ../../tmp/goopg_grammar.y:8676
 		{
 			yyVAL.node = alterFnNoop()
 		}
 	case 2724:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8682
+//line ../../tmp/goopg_grammar.y:8677
 		{
 			yyVAL.node = alterFnNoop()
 		}
 	case 2725:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8685
+//line ../../tmp/goopg_grammar.y:8680
 		{
 			yyVAL.node = alterFnNoop()
 		}
 	case 2726:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8686
+//line ../../tmp/goopg_grammar.y:8681
 		{
 			yyVAL.node = alterFnNoop()
 		}
 	case 2727:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8687
+//line ../../tmp/goopg_grammar.y:8682
 		{
 			yyVAL.node = alterFnNoop()
 		}
 	case 2728:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8688
+//line ../../tmp/goopg_grammar.y:8683
 		{
 			yyVAL.node = alterFnNoop()
 		}
 	case 2729:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8689
+//line ../../tmp/goopg_grammar.y:8684
 		{
 			yyVAL.node = alterFnNoop()
 		}
 	case 2730:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8690
+//line ../../tmp/goopg_grammar.y:8685
 		{
 			yyVAL.node = alterFnOwner(yyDollar[3].str)
 		}
 	case 2731:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8691
+//line ../../tmp/goopg_grammar.y:8686
 		{
 			yyVAL.node = alterFnRename(yyDollar[3].str)
 		}
 	case 2732:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8698
+//line ../../tmp/goopg_grammar.y:8693
 		{
 			n, cv := yyDollar[2].str, fnConfigOf(yyDollar[3].node)
 			if eqFold(n, "schema") {
@@ -24274,61 +24274,61 @@ yydefault:
 		}
 	case 2733:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8706
+//line ../../tmp/goopg_grammar.y:8701
 		{
 			yyVAL.node = alterFnConfig(NewFunctionConfigOp(false, true, "", ""), true)
 		}
 	case 2734:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8707
+//line ../../tmp/goopg_grammar.y:8702
 		{
 			yyVAL.node = alterFnConfig(NewFunctionConfigOp(true, false, yyDollar[2].str, ""), true)
 		}
 	case 2735:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8712
+//line ../../tmp/goopg_grammar.y:8707
 		{
 			yyVAL.str = alterFnOwnerName(yyDollar[1].str)
 		}
 	case 2736:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8713
+//line ../../tmp/goopg_grammar.y:8708
 		{
 			yyVAL.str = "current_user"
 		}
 	case 2737:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8714
+//line ../../tmp/goopg_grammar.y:8709
 		{
 			yyVAL.str = "current_user"
 		}
 	case 2738:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8715
+//line ../../tmp/goopg_grammar.y:8710
 		{
 			yyVAL.str = "current_user"
 		}
 	case 2739:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8727
+//line ../../tmp/goopg_grammar.y:8722
 		{
 			yyVAL.stmt = NewDropCompatStmt(yyDollar[1].p, yyDollar[2].str, yyDollar[3].b, yyDollar[4].onames, dropBehavior(yyDollar[5].str))
 		}
 	case 2740:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8729
+//line ../../tmp/goopg_grammar.y:8724
 		{
 			yyVAL.stmt = NewDropProcedureStmt(yyDollar[1].p, yyDollar[3].b, yyDollar[4].fitems[0].Name, yyDollar[4].fitems[1:], yyDollar[4].fitems[0].Args, dropBehavior(yyDollar[5].str), "aggregate")
 		}
 	case 2741:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8732
+//line ../../tmp/goopg_grammar.y:8727
 		{
 			yyVAL.stmt = dropWithArgs(yyDollar[1].p, "operator", yyDollar[3].b, yyDollar[4].qn, yyDollar[5].strs, dropBehavior(yyDollar[6].str))
 		}
 	case 2742:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8734
+//line ../../tmp/goopg_grammar.y:8729
 		{
 			st := NewDropCompatStmt(yyDollar[1].p, yyDollar[3].str, yyDollar[4].b, []ObjectName{objectNameFromQn(yyDollar[5].qn)}, dropBehavior(yyDollar[8].str))
 			SetDropCompatExtras(st, nil, yyDollar[7].str, nil, "", "")
@@ -24336,7 +24336,7 @@ yydefault:
 		}
 	case 2743:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8740
+//line ../../tmp/goopg_grammar.y:8735
 		{
 			st := NewDropCompatStmt(yyDollar[1].p, "cast", yyDollar[3].b, nil, dropBehavior(yyDollar[9].str))
 			SetDropCompatExtras(st, nil, "", []string{typeNameOf(yyDollar[5].node), typeNameOf(yyDollar[7].node)}, "", "")
@@ -24344,7 +24344,7 @@ yydefault:
 		}
 	case 2744:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8746
+//line ../../tmp/goopg_grammar.y:8741
 		{
 			st := NewDropCompatStmt(yyDollar[1].p, "transform", yyDollar[3].b, nil, dropBehavior(yyDollar[8].str))
 			SetDropCompatExtras(st, nil, "", nil, typeNameOf(yyDollar[5].node), lowerIdent(yyDollar[7].str))
@@ -24352,265 +24352,265 @@ yydefault:
 		}
 	case 2745:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8754
+//line ../../tmp/goopg_grammar.y:8749
 		{
 			yyVAL.stmt = NewDropRuleStmt(yyDollar[1].p, yyDollar[4].str, objectNameFromQn(yyDollar[6].qn), yyDollar[3].b)
 		}
 	case 2746:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8756
+//line ../../tmp/goopg_grammar.y:8751
 		{
 			yyVAL.stmt = NewDropPolicyStmt(yyDollar[1].p, yyDollar[4].str, objectNameFromQn(yyDollar[6].qn), yyDollar[3].b)
 		}
 	case 2747:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8758
+//line ../../tmp/goopg_grammar.y:8753
 		{
 			yyVAL.stmt = NewDropPublicationStmt(yyDollar[1].p, yyDollar[4].strs, yyDollar[3].b)
 		}
 	case 2748:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8760
+//line ../../tmp/goopg_grammar.y:8755
 		{
 			yyVAL.stmt = NewDropSubscriptionStmt(yyDollar[1].p, yyDollar[4].str, yyDollar[3].b)
 		}
 	case 2749:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8762
+//line ../../tmp/goopg_grammar.y:8757
 		{
 			yyVAL.stmt = NewDropTablespaceStmt(yyDollar[1].p, yyDollar[4].str, yyDollar[3].b)
 		}
 	case 2750:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8765
+//line ../../tmp/goopg_grammar.y:8760
 		{
 			yyVAL.str = "operator class"
 		}
 	case 2751:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8766
+//line ../../tmp/goopg_grammar.y:8761
 		{
 			yyVAL.str = "operator family"
 		}
 	case 2752:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8771
+//line ../../tmp/goopg_grammar.y:8766
 		{
 			yyVAL.str = "sequence"
 		}
 	case 2753:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8772
+//line ../../tmp/goopg_grammar.y:8767
 		{
 			yyVAL.str = "schema"
 		}
 	case 2754:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8773
+//line ../../tmp/goopg_grammar.y:8768
 		{
 			yyVAL.str = "extension"
 		}
 	case 2755:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8774
+//line ../../tmp/goopg_grammar.y:8769
 		{
 			yyVAL.str = "statistics"
 		}
 	case 2756:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8775
+//line ../../tmp/goopg_grammar.y:8770
 		{
 			yyVAL.str = "collation"
 		}
 	case 2757:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8776
+//line ../../tmp/goopg_grammar.y:8771
 		{
 			yyVAL.str = "server"
 		}
 	case 2758:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8777
+//line ../../tmp/goopg_grammar.y:8772
 		{
 			yyVAL.str = "conversion"
 		}
 	case 2759:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8778
+//line ../../tmp/goopg_grammar.y:8773
 		{
 			yyVAL.str = "language"
 		}
 	case 2760:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8779
+//line ../../tmp/goopg_grammar.y:8774
 		{
 			yyVAL.str = "event trigger"
 		}
 	case 2761:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8780
+//line ../../tmp/goopg_grammar.y:8775
 		{
 			yyVAL.str = "access method"
 		}
 	case 2762:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8781
+//line ../../tmp/goopg_grammar.y:8776
 		{
 			yyVAL.str = "foreign table"
 		}
 	case 2763:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8783
+//line ../../tmp/goopg_grammar.y:8778
 		{
 			yyVAL.str = "foreign-data wrapper"
 		}
 	case 2764:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8784
+//line ../../tmp/goopg_grammar.y:8779
 		{
 			yyVAL.str = "text search " + lowerIdent(yyDollar[3].str)
 		}
 	case 2765:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8790
+//line ../../tmp/goopg_grammar.y:8785
 		{
 			yyVAL.qn = qname{parts: []string{yyDollar[1].str}, pos: yyDollar[1].p}
 		}
 	case 2766:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8791
+//line ../../tmp/goopg_grammar.y:8786
 		{
 			yyVAL.qn = qname{parts: []string{yyDollar[1].str, yyDollar[3].str}, pos: yyDollar[3].p}
 		}
 	case 2767:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8796
+//line ../../tmp/goopg_grammar.y:8791
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2768:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8797
+//line ../../tmp/goopg_grammar.y:8792
 		{
 			yyVAL.str = "+"
 		}
 	case 2769:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8798
+//line ../../tmp/goopg_grammar.y:8793
 		{
 			yyVAL.str = "-"
 		}
 	case 2770:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8799
+//line ../../tmp/goopg_grammar.y:8794
 		{
 			yyVAL.str = "*"
 		}
 	case 2771:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8800
+//line ../../tmp/goopg_grammar.y:8795
 		{
 			yyVAL.str = "/"
 		}
 	case 2772:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8801
+//line ../../tmp/goopg_grammar.y:8796
 		{
 			yyVAL.str = "%"
 		}
 	case 2773:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8802
+//line ../../tmp/goopg_grammar.y:8797
 		{
 			yyVAL.str = "^"
 		}
 	case 2774:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8803
+//line ../../tmp/goopg_grammar.y:8798
 		{
 			yyVAL.str = "<"
 		}
 	case 2775:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8804
+//line ../../tmp/goopg_grammar.y:8799
 		{
 			yyVAL.str = ">"
 		}
 	case 2776:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8805
+//line ../../tmp/goopg_grammar.y:8800
 		{
 			yyVAL.str = "="
 		}
 	case 2777:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8806
+//line ../../tmp/goopg_grammar.y:8801
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2778:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8807
+//line ../../tmp/goopg_grammar.y:8802
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2779:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8808
+//line ../../tmp/goopg_grammar.y:8803
 		{
 			yyVAL.str = "<>"
 		}
 	case 2780:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8812
+//line ../../tmp/goopg_grammar.y:8807
 		{
 			yyVAL.strs = []string{yyDollar[1].str}
 		}
 	case 2781:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8813
+//line ../../tmp/goopg_grammar.y:8808
 		{
 			yyVAL.strs = append(yyDollar[1].strs, yyDollar[3].str)
 		}
 	case 2782:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8818
+//line ../../tmp/goopg_grammar.y:8813
 		{
 			yyVAL.fitems = []DropFunctionItem{{Name: objectNameFromQn(yyDollar[1].qn), Args: yyDollar[2].fargs}}
 		}
 	case 2783:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8820
+//line ../../tmp/goopg_grammar.y:8815
 		{
 			yyVAL.fitems = append(yyDollar[1].fitems, DropFunctionItem{Name: objectNameFromQn(yyDollar[3].qn), Args: yyDollar[4].fargs})
 		}
 	case 2784:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8824
+//line ../../tmp/goopg_grammar.y:8819
 		{
 			yyVAL.fargs = []FunctionArg{}
 		}
 	case 2785:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8825
+//line ../../tmp/goopg_grammar.y:8820
 		{
 			yyVAL.fargs = yyDollar[2].fargs
 		}
 	case 2786:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8826
+//line ../../tmp/goopg_grammar.y:8821
 		{
 			yyVAL.fargs = yyDollar[4].fargs
 		}
 	case 2787:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8827
+//line ../../tmp/goopg_grammar.y:8822
 		{
 			yyVAL.fargs = orderedSetArgs(yylex, yyDollar[2].fargs, yyDollar[5].fargs)
 		}
 	case 2788:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8837
+//line ../../tmp/goopg_grammar.y:8832
 		{
 			raiseErr(yylex, &SyntaxError{
 				Pos:     yyDollar[2].p,
@@ -24622,31 +24622,31 @@ yydefault:
 		}
 	case 2789:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8847
+//line ../../tmp/goopg_grammar.y:8842
 		{
 			yyVAL.strs = append([]string{yyDollar[2].str}, yyDollar[4].strs...)
 		}
 	case 2790:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8850
+//line ../../tmp/goopg_grammar.y:8845
 		{
 			yyVAL.str = typeNameOf(yyDollar[1].node)
 		}
 	case 2791:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8853
+//line ../../tmp/goopg_grammar.y:8848
 		{
 			yyVAL.str = "none"
 		}
 	case 2792:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8868
+//line ../../tmp/goopg_grammar.y:8863
 		{
 			yyVAL.stmt = NewDropCompatStmt(yyDollar[1].p, "database", yyDollar[3].b, yyDollar[4].onames, dropBehavior(yyDollar[5].str))
 		}
 	case 2793:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8874
+//line ../../tmp/goopg_grammar.y:8869
 		{
 			st := NewCreateExtensionStmt(yyDollar[1].p, yyDollar[4].str, yyDollar[3].b)
 			applyExtOpts(st, yyDollar[6].nodes)
@@ -24654,97 +24654,97 @@ yydefault:
 		}
 	case 2794:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8881
+//line ../../tmp/goopg_grammar.y:8876
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2795:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8882
+//line ../../tmp/goopg_grammar.y:8877
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2796:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8885
+//line ../../tmp/goopg_grammar.y:8880
 		{
 			yyVAL.nodes = []any(nil)
 		}
 	case 2797:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8886
+//line ../../tmp/goopg_grammar.y:8881
 		{
 			yyVAL.nodes = append(yyDollar[1].nodes, yyDollar[2].node)
 		}
 	case 2798:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8889
+//line ../../tmp/goopg_grammar.y:8884
 		{
 			yyVAL.node = extSchema(yyDollar[2].str, yyDollar[1].p)
 		}
 	case 2799:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8890
+//line ../../tmp/goopg_grammar.y:8885
 		{
 			yyVAL.node = extVersion(yyDollar[2].str, yyDollar[1].p)
 		}
 	case 2800:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8891
+//line ../../tmp/goopg_grammar.y:8886
 		{
 			yyVAL.node = extCascade(yyDollar[1].p)
 		}
 	case 2801:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8897
+//line ../../tmp/goopg_grammar.y:8892
 		{
 			yyVAL.stmt = newAlterExtensionStmt(yyDollar[1].p, yyDollar[3].str, yyDollar[5].nodes)
 		}
 	case 2802:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8899
+//line ../../tmp/goopg_grammar.y:8894
 		{
 			yyVAL.stmt = &AlterExtensionSchemaStmt{pos: yyDollar[1].p, Name: yyDollar[3].str, Schema: yyDollar[6].str}
 		}
 	case 2803:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8901
+//line ../../tmp/goopg_grammar.y:8896
 		{
 			yyVAL.stmt = extContents(yyDollar[1].p, yyDollar[3].str, true, yyDollar[5].stmt)
 		}
 	case 2804:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8903
+//line ../../tmp/goopg_grammar.y:8898
 		{
 			yyVAL.stmt = extContents(yyDollar[1].p, yyDollar[3].str, false, yyDollar[5].stmt)
 		}
 	case 2805:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8906
+//line ../../tmp/goopg_grammar.y:8901
 		{
 			yyVAL.nodes = nil
 		}
 	case 2806:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8907
+//line ../../tmp/goopg_grammar.y:8902
 		{
 			yyVAL.nodes = append(yyDollar[1].nodes, extVersion(yyDollar[3].str, yyDollar[2].p))
 		}
 	case 2807:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8912
+//line ../../tmp/goopg_grammar.y:8907
 		{
 			yyVAL.stmt = NewDropCompatStmt(yyDollar[1].p, yyDollar[1].str, false, []ObjectName{objectNameFromQn(yyDollar[2].qn)}, DropDefault)
 		}
 	case 2808:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8914
+//line ../../tmp/goopg_grammar.y:8909
 		{
 			yyVAL.stmt = NewDropCompatStmt(yyDollar[1].p, yyDollar[1].str, false, []ObjectName{objectNameFromQn(yyDollar[2].qn)}, DropDefault)
 		}
 	case 2809:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8916
+//line ../../tmp/goopg_grammar.y:8911
 		{
 			if yyDollar[1].str == "function" {
 				yyVAL.stmt = NewDropFunctionStmt(yyDollar[1].p, false, objectNameFromQn(yyDollar[2].qn), yyDollar[3].fargs, DropDefault, nil)
@@ -24754,19 +24754,19 @@ yydefault:
 		}
 	case 2810:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8924
+//line ../../tmp/goopg_grammar.y:8919
 		{
 			yyVAL.stmt = NewDropProcedureStmt(yyDollar[1].p, false, objectNameFromQn(yyDollar[2].qn), nil, yyDollar[3].fargs, DropDefault, "aggregate")
 		}
 	case 2811:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8926
+//line ../../tmp/goopg_grammar.y:8921
 		{
 			yyVAL.stmt = dropWithArgs(yyDollar[1].p, "operator", false, yyDollar[2].qn, yyDollar[3].strs, DropDefault)
 		}
 	case 2812:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8928
+//line ../../tmp/goopg_grammar.y:8923
 		{
 			st := NewDropCompatStmt(yyDollar[1].p, yyDollar[2].str, false, []ObjectName{objectNameFromQn(yyDollar[3].qn)}, DropDefault)
 			SetDropCompatExtras(st, nil, yyDollar[5].str, nil, "", "")
@@ -24774,7 +24774,7 @@ yydefault:
 		}
 	case 2813:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8934
+//line ../../tmp/goopg_grammar.y:8929
 		{
 			st := NewDropCompatStmt(yyDollar[1].p, "cast", false, nil, DropDefault)
 			SetDropCompatExtras(st, nil, "", []string{typeNameOf(yyDollar[3].node), typeNameOf(yyDollar[5].node)}, "", "")
@@ -24782,7 +24782,7 @@ yydefault:
 		}
 	case 2814:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8940
+//line ../../tmp/goopg_grammar.y:8935
 		{
 			st := NewDropCompatStmt(yyDollar[1].p, "transform", false, nil, DropDefault)
 			SetDropCompatExtras(st, nil, "", nil, typeNameOf(yyDollar[3].node), lowerIdent(yyDollar[5].str))
@@ -24790,115 +24790,115 @@ yydefault:
 		}
 	case 2815:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8949
+//line ../../tmp/goopg_grammar.y:8944
 		{
 			yyVAL.str = "table"
 		}
 	case 2816:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8950
+//line ../../tmp/goopg_grammar.y:8945
 		{
 			yyVAL.str = "index"
 		}
 	case 2817:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8951
+//line ../../tmp/goopg_grammar.y:8946
 		{
 			yyVAL.str = "view"
 		}
 	case 2818:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8952
+//line ../../tmp/goopg_grammar.y:8947
 		{
 			yyVAL.str = "materialized view"
 		}
 	case 2819:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8953
+//line ../../tmp/goopg_grammar.y:8948
 		{
 			yyVAL.str = "type"
 		}
 	case 2820:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8954
+//line ../../tmp/goopg_grammar.y:8949
 		{
 			yyVAL.str = "domain"
 		}
 	case 2821:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8955
+//line ../../tmp/goopg_grammar.y:8950
 		{
 			yyVAL.str = "language"
 		}
 	case 2822:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8956
+//line ../../tmp/goopg_grammar.y:8951
 		{
 			yyVAL.str = "database"
 		}
 	case 2823:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8957
+//line ../../tmp/goopg_grammar.y:8952
 		{
 			yyVAL.str = "role"
 		}
 	case 2824:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8958
+//line ../../tmp/goopg_grammar.y:8953
 		{
 			yyVAL.str = "publication"
 		}
 	case 2825:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8959
+//line ../../tmp/goopg_grammar.y:8954
 		{
 			yyVAL.str = "subscription"
 		}
 	case 2826:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8960
+//line ../../tmp/goopg_grammar.y:8955
 		{
 			yyVAL.str = "tablespace"
 		}
 	case 2827:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8963
+//line ../../tmp/goopg_grammar.y:8958
 		{
 			yyVAL.stmt = &LoadStmt{pos: yyDollar[1].p, File: yyDollar[2].str}
 		}
 	case 2828:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8969
+//line ../../tmp/goopg_grammar.y:8964
 		{
 			yyVAL.stmt = NewAlterSchemaStmt(yyDollar[1].p, yyDollar[3].str, "rename", yyDollar[6].str, "")
 		}
 	case 2829:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8971
+//line ../../tmp/goopg_grammar.y:8966
 		{
 			yyVAL.stmt = NewAlterSchemaStmt(yyDollar[1].p, yyDollar[3].str, "owner", "", yyDollar[6].str)
 		}
 	case 2830:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8977
+//line ../../tmp/goopg_grammar.y:8972
 		{
 			yyVAL.stmt = NewAlterLargeObjectOwnerStmt(yyDollar[1].p, int64(yyDollar[4].ival), yyDollar[7].str)
 		}
 	case 2831:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8990
+//line ../../tmp/goopg_grammar.y:8985
 		{
 			yyVAL.stmt = NewCreateAccessMethodStmt(yyDollar[1].p, yyDollar[4].str, yyDollar[6].str, objectNameFromQn(yyDollar[8].qn))
 		}
 	case 2832:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:8998
+//line ../../tmp/goopg_grammar.y:8993
 		{
 			yyVAL.stmt = NewCreateLanguageStmt(yyDollar[1].p, yyDollar[2].b, yyDollar[3].b, yyDollar[6].str, nil, nil, nil)
 		}
 	case 2833:
 		yyDollar = yyS[yypt-10 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9000
+//line ../../tmp/goopg_grammar.y:8995
 		{
 			var inl, val *ObjectName
 			if yyDollar[9].node != nil {
@@ -24911,163 +24911,163 @@ yydefault:
 		}
 	case 2834:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9012
+//line ../../tmp/goopg_grammar.y:9007
 		{
 			yyVAL.b = false
 		}
 	case 2835:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9013
+//line ../../tmp/goopg_grammar.y:9008
 		{
 			yyVAL.b = true
 		}
 	case 2836:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9016
+//line ../../tmp/goopg_grammar.y:9011
 		{
 			yyVAL.b = false
 		}
 	case 2837:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9017
+//line ../../tmp/goopg_grammar.y:9012
 		{
 			yyVAL.b = true
 		}
 	case 2838:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9020
+//line ../../tmp/goopg_grammar.y:9015
 		{
 			yyVAL.node = nil
 		}
 	case 2839:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9021
+//line ../../tmp/goopg_grammar.y:9016
 		{
 			yyVAL.node = plangHandlerRef(yyDollar[2].qn)
 		}
 	case 2840:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9025
+//line ../../tmp/goopg_grammar.y:9020
 		{
 			yyVAL.node = nil
 		}
 	case 2841:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9026
+//line ../../tmp/goopg_grammar.y:9021
 		{
 			yyVAL.node = plangHandlerRef(yyDollar[2].qn)
 		}
 	case 2842:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9027
+//line ../../tmp/goopg_grammar.y:9022
 		{
 			yyVAL.node = nil
 		}
 	case 2843:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9030
+//line ../../tmp/goopg_grammar.y:9025
 		{
 			yyVAL.str = "i"
 		}
 	case 2844:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9031
+//line ../../tmp/goopg_grammar.y:9026
 		{
 			yyVAL.str = "t"
 		}
 	case 2845:
 		yyDollar = yyS[yypt-11 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9048
+//line ../../tmp/goopg_grammar.y:9043
 		{
 			yyVAL.stmt = NewCreateEventTriggerStmt(yyDollar[1].p, yyDollar[4].str, yyDollar[6].str, yyDollar[7].strs, objectNameFromQn(yyDollar[9].qn))
 		}
 	case 2846:
 		yyDollar = yyS[yypt-12 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9050
+//line ../../tmp/goopg_grammar.y:9045
 		{
 			yyVAL.stmt = NewCreateEventTriggerStmt(yyDollar[1].p, yyDollar[4].str, yyDollar[6].str, yyDollar[7].strs, objectNameFromQn(yyDollar[10].qn))
 		}
 	case 2847:
 		yyDollar = yyS[yypt-12 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9052
+//line ../../tmp/goopg_grammar.y:9047
 		{
 			yyVAL.stmt = NewCreateEventTriggerStmt(yyDollar[1].p, yyDollar[4].str, yyDollar[6].str, yyDollar[7].strs, objectNameFromQn(yyDollar[10].qn))
 		}
 	case 2848:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9059
+//line ../../tmp/goopg_grammar.y:9054
 		{
 			yyVAL.strs = []string(nil)
 		}
 	case 2849:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9060
+//line ../../tmp/goopg_grammar.y:9055
 		{
 			yyVAL.strs = yyDollar[2].strs
 		}
 	case 2850:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9064
+//line ../../tmp/goopg_grammar.y:9059
 		{
 			yyVAL.strs = []string{evtrigFilter(yyDollar[1].str, yyDollar[4].strs)}
 		}
 	case 2851:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9066
+//line ../../tmp/goopg_grammar.y:9061
 		{
 			yyVAL.strs = append(yyDollar[1].strs, evtrigFilter(yyDollar[3].str, yyDollar[6].strs))
 		}
 	case 2852:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9069
+//line ../../tmp/goopg_grammar.y:9064
 		{
 			yyVAL.strs = []string{yyDollar[1].str}
 		}
 	case 2853:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9070
+//line ../../tmp/goopg_grammar.y:9065
 		{
 			yyVAL.strs = append(yyDollar[1].strs, yyDollar[3].str)
 		}
 	case 2854:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9081
+//line ../../tmp/goopg_grammar.y:9076
 		{
 			yyVAL.stmt = NewAlterEventTriggerStmt(yyDollar[1].p, yyDollar[4].str, "disable", "", "")
 		}
 	case 2855:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9083
+//line ../../tmp/goopg_grammar.y:9078
 		{
 			yyVAL.stmt = NewAlterEventTriggerStmt(yyDollar[1].p, yyDollar[4].str, "enable", "", "")
 		}
 	case 2856:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9085
+//line ../../tmp/goopg_grammar.y:9080
 		{
 			yyVAL.stmt = NewAlterEventTriggerStmt(yyDollar[1].p, yyDollar[4].str, "enable_replica", "", "")
 		}
 	case 2857:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9087
+//line ../../tmp/goopg_grammar.y:9082
 		{
 			yyVAL.stmt = NewAlterEventTriggerStmt(yyDollar[1].p, yyDollar[4].str, "enable_always", "", "")
 		}
 	case 2858:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9089
+//line ../../tmp/goopg_grammar.y:9084
 		{
 			yyVAL.stmt = NewAlterEventTriggerStmt(yyDollar[1].p, yyDollar[4].str, "rename", yyDollar[7].str, "")
 		}
 	case 2859:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9091
+//line ../../tmp/goopg_grammar.y:9086
 		{
 			yyVAL.stmt = NewAlterEventTriggerStmt(yyDollar[1].p, yyDollar[4].str, "owner", "", yyDollar[7].str)
 		}
 	case 2860:
 		yyDollar = yyS[yypt-10 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9096
+//line ../../tmp/goopg_grammar.y:9091
 		{
 			st := NewCreatePolicyStmt(yyDollar[1].p, yyDollar[3].str, objectNameFromQn(yyDollar[5].qn))
 			if yyDollar[6].str != "" {
@@ -25083,237 +25083,237 @@ yydefault:
 		}
 	case 2861:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9111
+//line ../../tmp/goopg_grammar.y:9106
 		{
 			yyVAL.str = ""
 		}
 	case 2862:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9112
+//line ../../tmp/goopg_grammar.y:9107
 		{
 			yyVAL.str = lowerIdent(yyDollar[2].str)
 		}
 	case 2863:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9115
+//line ../../tmp/goopg_grammar.y:9110
 		{
 			yyVAL.str = ""
 		}
 	case 2864:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9116
+//line ../../tmp/goopg_grammar.y:9111
 		{
 			yyVAL.str = "all"
 		}
 	case 2865:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9117
+//line ../../tmp/goopg_grammar.y:9112
 		{
 			yyVAL.str = "select"
 		}
 	case 2866:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9118
+//line ../../tmp/goopg_grammar.y:9113
 		{
 			yyVAL.str = "insert"
 		}
 	case 2867:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9119
+//line ../../tmp/goopg_grammar.y:9114
 		{
 			yyVAL.str = "update"
 		}
 	case 2868:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9120
+//line ../../tmp/goopg_grammar.y:9115
 		{
 			yyVAL.str = "delete"
 		}
 	case 2869:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9123
+//line ../../tmp/goopg_grammar.y:9118
 		{
 			yyVAL.strs = []string(nil)
 		}
 	case 2870:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9124
+//line ../../tmp/goopg_grammar.y:9119
 		{
 			yyVAL.strs = yyDollar[2].strs
 		}
 	case 2871:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9127
+//line ../../tmp/goopg_grammar.y:9122
 		{
 			yyVAL.strs = []string{yyDollar[1].str}
 		}
 	case 2872:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9128
+//line ../../tmp/goopg_grammar.y:9123
 		{
 			yyVAL.strs = append(yyDollar[1].strs, yyDollar[3].str)
 		}
 	case 2873:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9131
+//line ../../tmp/goopg_grammar.y:9126
 		{
 			yyVAL.expr = (Expr)(nil)
 		}
 	case 2874:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9132
+//line ../../tmp/goopg_grammar.y:9127
 		{
 			yylex.(*lexerState).notePolicySQL(0, yyDollar[2].p+1, yyDollar[4].p)
 			yyVAL.expr = yyDollar[3].expr
 		}
 	case 2875:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9135
+//line ../../tmp/goopg_grammar.y:9130
 		{
 			yyVAL.expr = (Expr)(nil)
 		}
 	case 2876:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9136
+//line ../../tmp/goopg_grammar.y:9131
 		{
 			yylex.(*lexerState).notePolicySQL(1, yyDollar[3].p+1, yyDollar[5].p)
 			yyVAL.expr = yyDollar[4].expr
 		}
 	case 2877:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9149
+//line ../../tmp/goopg_grammar.y:9144
 		{
 			yyVAL.stmt = buildAlterSequence(yyDollar[1].p, objectNameFromQn(yyDollar[4].qn), yyDollar[3].b, yyDollar[5].nodes)
 		}
 	case 2878:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9154
+//line ../../tmp/goopg_grammar.y:9149
 		{
 			yyVAL.nodes = []any(nil)
 		}
 	case 2879:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9155
+//line ../../tmp/goopg_grammar.y:9150
 		{
 			yyVAL.nodes = append(yyDollar[1].nodes, yyDollar[2].node)
 		}
 	case 2880:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9161
+//line ../../tmp/goopg_grammar.y:9156
 		{
 			yyVAL.node = altSeqDataType(yyDollar[2].str)
 		}
 	case 2881:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9162
+//line ../../tmp/goopg_grammar.y:9157
 		{
 			yyVAL.node = yyDollar[1].node
 		}
 	case 2882:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9163
+//line ../../tmp/goopg_grammar.y:9158
 		{
 			yyVAL.node = altSeqRestart()
 		}
 	case 2883:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9164
+//line ../../tmp/goopg_grammar.y:9159
 		{
 			yyVAL.node = altSeqInt("restart", yyDollar[3].i64)
 		}
 	case 2884:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9165
+//line ../../tmp/goopg_grammar.y:9160
 		{
 			yyVAL.node = altSeqLogged("logged")
 		}
 	case 2885:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9166
+//line ../../tmp/goopg_grammar.y:9161
 		{
 			yyVAL.node = altSeqLogged("unlogged")
 		}
 	case 2886:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9167
+//line ../../tmp/goopg_grammar.y:9162
 		{
 			yyVAL.node = altSeqOwnedBy(yyDollar[3].str)
 		}
 	case 2887:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9175
+//line ../../tmp/goopg_grammar.y:9170
 		{
 			yyVAL.node = altSeqRelOp("rename", yyDollar[3].str)
 		}
 	case 2888:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9176
+//line ../../tmp/goopg_grammar.y:9171
 		{
 			yyVAL.node = altSeqRelOp("owner", yyDollar[3].str)
 		}
 	case 2889:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9177
+//line ../../tmp/goopg_grammar.y:9172
 		{
 			yyVAL.node = altSeqRelOp("schema", yyDollar[3].str)
 		}
 	case 2890:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9180
+//line ../../tmp/goopg_grammar.y:9175
 		{
 			yyVAL.node = altSeqInt("increment", yyDollar[3].i64)
 		}
 	case 2891:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9181
+//line ../../tmp/goopg_grammar.y:9176
 		{
 			yyVAL.node = altSeqInt("minvalue", yyDollar[2].i64)
 		}
 	case 2892:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9182
+//line ../../tmp/goopg_grammar.y:9177
 		{
 			yyVAL.node = altSeqInt("maxvalue", yyDollar[2].i64)
 		}
 	case 2893:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9183
+//line ../../tmp/goopg_grammar.y:9178
 		{
 			yyVAL.node = altSeqInt("start", yyDollar[3].i64)
 		}
 	case 2894:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9184
+//line ../../tmp/goopg_grammar.y:9179
 		{
 			yyVAL.node = altSeqInt("cache", yyDollar[2].i64)
 		}
 	case 2895:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9185
+//line ../../tmp/goopg_grammar.y:9180
 		{
 			yyVAL.node = altSeqFlag("cycle")
 		}
 	case 2896:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9186
+//line ../../tmp/goopg_grammar.y:9181
 		{
 			yyVAL.node = altSeqFlag("nominvalue")
 		}
 	case 2897:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9187
+//line ../../tmp/goopg_grammar.y:9182
 		{
 			yyVAL.node = altSeqFlag("nomaxvalue")
 		}
 	case 2898:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9188
+//line ../../tmp/goopg_grammar.y:9183
 		{
 			yyVAL.node = altSeqFlag("nocycle")
 		}
 	case 2899:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9192
+//line ../../tmp/goopg_grammar.y:9187
 		{
 			st := NewAlterTypeStmt(yyDollar[1].p, objectNameFromQn(yyDollar[3].qn))
 			yyDollar[4].node.(alterTypeOp)(st)
@@ -25321,155 +25321,155 @@ yydefault:
 		}
 	case 2900:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9201
+//line ../../tmp/goopg_grammar.y:9196
 		{
 			yyVAL.node = altTypeAddValue(yyDollar[3].b, yyDollar[4].str, yyDollar[5].node.(*enumPos))
 		}
 	case 2901:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9202
+//line ../../tmp/goopg_grammar.y:9197
 		{
 			yyVAL.node = altTypeRenameValue(yyDollar[3].str, yyDollar[5].str)
 		}
 	case 2902:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9204
+//line ../../tmp/goopg_grammar.y:9199
 		{
 			yyVAL.node = altTypeRenameAttr(yyDollar[3].str, yyDollar[5].str)
 		}
 	case 2903:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9205
+//line ../../tmp/goopg_grammar.y:9200
 		{
 			yyVAL.node = altTypeRenameTo(yyDollar[3].str)
 		}
 	case 2904:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9206
+//line ../../tmp/goopg_grammar.y:9201
 		{
 			yyVAL.node = altTypeOwner(yyDollar[3].str)
 		}
 	case 2905:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9207
+//line ../../tmp/goopg_grammar.y:9202
 		{
 			yyVAL.node = altTypeSchema(yyDollar[3].str)
 		}
 	case 2906:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9213
+//line ../../tmp/goopg_grammar.y:9208
 		{
 			yyVAL.node = altTypeAttrCmds(yyDollar[1].nodes)
 		}
 	case 2907:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9217
+//line ../../tmp/goopg_grammar.y:9212
 		{
 			yyVAL.node = altTypeSetOptions(yyDollar[3].strs)
 		}
 	case 2908:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9220
+//line ../../tmp/goopg_grammar.y:9215
 		{
 			yyVAL.strs = yyDollar[1].strs
 		}
 	case 2909:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9221
+//line ../../tmp/goopg_grammar.y:9216
 		{
 			yyVAL.strs = append(yyDollar[1].strs, yyDollar[3].strs...)
 		}
 	case 2910:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9224
+//line ../../tmp/goopg_grammar.y:9219
 		{
 			yyVAL.strs = []string{lowerIdent(yyDollar[1].str), yyDollar[3].str}
 		}
 	case 2911:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9227
+//line ../../tmp/goopg_grammar.y:9222
 		{
 			yyVAL.str = lowerIdent(yyDollar[1].str)
 		}
 	case 2912:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9228
+//line ../../tmp/goopg_grammar.y:9223
 		{
 			yyVAL.str = lowerIdent(yyDollar[1].str) + "." + lowerIdent(yyDollar[3].str)
 		}
 	case 2913:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9229
+//line ../../tmp/goopg_grammar.y:9224
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2914:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9232
+//line ../../tmp/goopg_grammar.y:9227
 		{
 			yyVAL.nodes = []any{yyDollar[1].node}
 		}
 	case 2915:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9233
+//line ../../tmp/goopg_grammar.y:9228
 		{
 			yyVAL.nodes = append(yyDollar[1].nodes, yyDollar[3].node)
 		}
 	case 2916:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9237
+//line ../../tmp/goopg_grammar.y:9232
 		{
 			yyVAL.node = NewAlterTypeAttrCmd("add", yyDollar[3].str, typeSpelling(yylex, yyDollar[4].node, yyDollar[4].p), yyDollar[4].p, yyDollar[5].str, false)
 		}
 	case 2917:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9239
+//line ../../tmp/goopg_grammar.y:9234
 		{
 			yyVAL.node = NewAlterTypeAttrCmd("drop", yyDollar[4].str, "", 0, "", yyDollar[3].b)
 		}
 	case 2918:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9241
+//line ../../tmp/goopg_grammar.y:9236
 		{
 			yyVAL.node = NewAlterTypeAttrCmd("alter", yyDollar[3].str, typeSpelling(yylex, yyDollar[6].node, yyDollar[6].p), yyDollar[6].p, yyDollar[7].str, false)
 		}
 	case 2919:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9245
+//line ../../tmp/goopg_grammar.y:9240
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2920:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9248
+//line ../../tmp/goopg_grammar.y:9243
 		{
 		}
 	case 2921:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9249
+//line ../../tmp/goopg_grammar.y:9244
 		{
 		}
 	case 2922:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9252
+//line ../../tmp/goopg_grammar.y:9247
 		{
 			yyVAL.node = &enumPos{}
 		}
 	case 2923:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9253
+//line ../../tmp/goopg_grammar.y:9248
 		{
 			yyVAL.node = &enumPos{before: yyDollar[2].str}
 		}
 	case 2924:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9254
+//line ../../tmp/goopg_grammar.y:9249
 		{
 			yyVAL.node = &enumPos{after: yyDollar[2].str}
 		}
 	case 2925:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9258
+//line ../../tmp/goopg_grammar.y:9253
 		{
 			st := yyDollar[4].node.(alterDomainOp)(qnLastPart(yyDollar[3].qn))
 			st.Schema = objectNameFromQn(yyDollar[3].qn).Schema
@@ -25477,74 +25477,74 @@ yydefault:
 		}
 	case 2926:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9265
+//line ../../tmp/goopg_grammar.y:9260
 		{
 			yyVAL.node = altDomAction("setnotnull")
 		}
 	case 2927:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9266
+//line ../../tmp/goopg_grammar.y:9261
 		{
 			yyVAL.node = altDomAction("dropnotnull")
 		}
 	case 2928:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9267
+//line ../../tmp/goopg_grammar.y:9262
 		{
 			e := yyDollar[3].expr
 			yyVAL.node = altDomDefault(e)
 		}
 	case 2929:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9268
+//line ../../tmp/goopg_grammar.y:9263
 		{
 			yyVAL.node = altDomAction("dropdefault")
 		}
 	case 2930:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9271
+//line ../../tmp/goopg_grammar.y:9266
 		{
 			yyVAL.node = altDomAddCheck(yylex, "", yyDollar[2].p, yyDollar[3].node)
 		}
 	case 2931:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9272
+//line ../../tmp/goopg_grammar.y:9267
 		{
 			yyVAL.node = altDomAddCheck(yylex, yyDollar[3].str, yyDollar[4].p, yyDollar[5].node)
 		}
 	case 2932:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9275
+//line ../../tmp/goopg_grammar.y:9270
 		{
 			yyVAL.node = altDomDropConstraint(yyDollar[3].b, yyDollar[4].str)
 		}
 	case 2933:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9276
+//line ../../tmp/goopg_grammar.y:9271
 		{
 			yyVAL.node = altDomRenameConstraint(yyDollar[3].str, yyDollar[5].str)
 		}
 	case 2934:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9277
+//line ../../tmp/goopg_grammar.y:9272
 		{
 			yyVAL.node = altDomRenameTo(yyDollar[3].str)
 		}
 	case 2935:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9278
+//line ../../tmp/goopg_grammar.y:9273
 		{
 			yyVAL.node = altDomOwner(yyDollar[3].str)
 		}
 	case 2936:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9279
+//line ../../tmp/goopg_grammar.y:9274
 		{
 			yyVAL.node = altDomSchema(yyDollar[3].str)
 		}
 	case 2937:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9294
+//line ../../tmp/goopg_grammar.y:9289
 		{
 			st := NewCopyStmt(yyDollar[1].p)
 			st.Table, st.Columns = objectNameFromQn(yyDollar[2].qn), yyDollar[3].strs
@@ -25564,7 +25564,7 @@ yydefault:
 		}
 	case 2938:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9314
+//line ../../tmp/goopg_grammar.y:9309
 		{
 			st := NewCopyStmt(yyDollar[1].p)
 			st.Direction = CopyTo
@@ -25580,271 +25580,271 @@ yydefault:
 		}
 	case 2939:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9329
+//line ../../tmp/goopg_grammar.y:9324
 		{
 			yyVAL.stmt = yyDollar[1].stmt
 		}
 	case 2940:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9330
+//line ../../tmp/goopg_grammar.y:9325
 		{
 			yyVAL.stmt = yyDollar[1].stmt
 		}
 	case 2941:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9331
+//line ../../tmp/goopg_grammar.y:9326
 		{
 			yyVAL.stmt = yyDollar[1].stmt
 		}
 	case 2942:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9332
+//line ../../tmp/goopg_grammar.y:9327
 		{
 			yyVAL.stmt = yyDollar[1].stmt
 		}
 	case 2943:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9335
+//line ../../tmp/goopg_grammar.y:9330
 		{
 			yyVAL.strs = []string(nil)
 		}
 	case 2944:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9336
+//line ../../tmp/goopg_grammar.y:9331
 		{
 			yyVAL.strs = yyDollar[2].strs
 		}
 	case 2945:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9339
+//line ../../tmp/goopg_grammar.y:9334
 		{
 			yyVAL.ival = int(CopyFrom)
 		}
 	case 2946:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9340
+//line ../../tmp/goopg_grammar.y:9335
 		{
 			yyVAL.ival = int(CopyTo)
 		}
 	case 2947:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9346
+//line ../../tmp/goopg_grammar.y:9341
 		{
 			yyVAL.node = copyEndpointWord(yylex, yyDollar[1].str, yyDollar[1].p)
 		}
 	case 2948:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9347
+//line ../../tmp/goopg_grammar.y:9342
 		{
 			yyVAL.node = copyEndpointProgram(yylex, yyDollar[1].str, yyDollar[2].str, yyDollar[1].p)
 		}
 	case 2949:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9348
+//line ../../tmp/goopg_grammar.y:9343
 		{
 			yyVAL.node = &copyEndpoint{kind: CopyEndpointFile, name: yyDollar[1].str}
 		}
 	case 2950:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9354
+//line ../../tmp/goopg_grammar.y:9349
 		{
 			yyVAL.copts = []CopyOption(nil)
 		}
 	case 2951:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9355
+//line ../../tmp/goopg_grammar.y:9350
 		{
 			yyVAL.copts = yyDollar[3].copts
 		}
 	case 2952:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9356
+//line ../../tmp/goopg_grammar.y:9351
 		{
 			yyVAL.copts = yyDollar[2].copts
 		}
 	case 2953:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9357
+//line ../../tmp/goopg_grammar.y:9352
 		{
 			yyVAL.copts = yyDollar[2].copts
 		}
 	case 2954:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9358
+//line ../../tmp/goopg_grammar.y:9353
 		{
 			yyVAL.copts = []CopyOption(nil)
 		}
 	case 2955:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9359
+//line ../../tmp/goopg_grammar.y:9354
 		{
 			yyVAL.copts = yyDollar[1].copts
 		}
 	case 2956:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9362
+//line ../../tmp/goopg_grammar.y:9357
 		{
 			yyVAL.copts = []CopyOption{yyDollar[1].copt}
 		}
 	case 2957:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9363
+//line ../../tmp/goopg_grammar.y:9358
 		{
 			yyVAL.copts = append(yyDollar[1].copts, yyDollar[3].copt)
 		}
 	case 2958:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9366
+//line ../../tmp/goopg_grammar.y:9361
 		{
 			yyVAL.copt = NewCopyOption(yyDollar[1].p, yyDollar[1].str)
 		}
 	case 2959:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9367
+//line ../../tmp/goopg_grammar.y:9362
 		{
 			yyVAL.copt = CopyOptionStar(NewCopyOption(yyDollar[1].p, yyDollar[1].str))
 		}
 	case 2960:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9368
+//line ../../tmp/goopg_grammar.y:9363
 		{
 			yyVAL.copt = CopyOptionCols(NewCopyOption(yyDollar[1].p, yyDollar[1].str), yyDollar[3].strs)
 		}
 	case 2961:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9369
+//line ../../tmp/goopg_grammar.y:9364
 		{
 			yyVAL.copt = CopyOptionValue(NewCopyOption(yyDollar[1].p, yyDollar[1].str), yyDollar[2].str)
 		}
 	case 2962:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9376
+//line ../../tmp/goopg_grammar.y:9371
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2963:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9379
+//line ../../tmp/goopg_grammar.y:9374
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2964:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9380
+//line ../../tmp/goopg_grammar.y:9375
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2965:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9381
+//line ../../tmp/goopg_grammar.y:9376
 		{
 			yyVAL.str = strconv.FormatInt(int64(yyDollar[1].ival), 10)
 		}
 	case 2966:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9386
+//line ../../tmp/goopg_grammar.y:9381
 		{
 			yyVAL.copts = yyDollar[1].copts
 		}
 	case 2967:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9387
+//line ../../tmp/goopg_grammar.y:9382
 		{
 			yyVAL.copts = append(yyDollar[1].copts, yyDollar[2].copts...)
 		}
 	case 2968:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9390
+//line ../../tmp/goopg_grammar.y:9385
 		{
 			yyVAL.copts = []CopyOption{NewCopyOption(yyDollar[1].p, "binary")}
 		}
 	case 2969:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9391
+//line ../../tmp/goopg_grammar.y:9386
 		{
 			yyVAL.copts = []CopyOption{NewCopyOption(yyDollar[1].p, yyDollar[1].str)}
 		}
 	case 2970:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9393
+//line ../../tmp/goopg_grammar.y:9388
 		{
 			yyVAL.copts = []CopyOption{CopyOptionValue(NewCopyOption(yyDollar[1].p, yyDollar[1].str), yyDollar[2].str)}
 		}
 	case 2971:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9395
+//line ../../tmp/goopg_grammar.y:9390
 		{
 			yyVAL.copts = []CopyOption{CopyOptionStar(NewCopyOption(yyDollar[1].p, "force_quote"))}
 		}
 	case 2972:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9397
+//line ../../tmp/goopg_grammar.y:9392
 		{
 			yyVAL.copts = []CopyOption{CopyOptionCols(NewCopyOption(yyDollar[1].p, "force_quote"), yyDollar[3].strs)}
 		}
 	case 2973:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9399
+//line ../../tmp/goopg_grammar.y:9394
 		{
 			yyVAL.copts = []CopyOption{CopyOptionCols(NewCopyOption(yyDollar[1].p, "force_not_null"), yyDollar[4].strs)}
 		}
 	case 2974:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9401
+//line ../../tmp/goopg_grammar.y:9396
 		{
 			yyVAL.copts = []CopyOption{CopyOptionCols(NewCopyOption(yyDollar[1].p, "force_null"), yyDollar[3].strs)}
 		}
 	case 2975:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9404
+//line ../../tmp/goopg_grammar.y:9399
 		{
 			yyVAL.str = "csv"
 		}
 	case 2976:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9405
+//line ../../tmp/goopg_grammar.y:9400
 		{
 			yyVAL.str = "header"
 		}
 	case 2977:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9406
+//line ../../tmp/goopg_grammar.y:9401
 		{
 			yyVAL.str = "freeze"
 		}
 	case 2978:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9409
+//line ../../tmp/goopg_grammar.y:9404
 		{
 			yyVAL.str = "delimiter"
 		}
 	case 2979:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9410
+//line ../../tmp/goopg_grammar.y:9405
 		{
 			yyVAL.str = "null"
 		}
 	case 2980:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9411
+//line ../../tmp/goopg_grammar.y:9406
 		{
 			yyVAL.str = "quote"
 		}
 	case 2981:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9412
+//line ../../tmp/goopg_grammar.y:9407
 		{
 			yyVAL.str = "escape"
 		}
 	case 2982:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9413
+//line ../../tmp/goopg_grammar.y:9408
 		{
 			yyVAL.str = "encoding"
 		}
 	case 2983:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9426
+//line ../../tmp/goopg_grammar.y:9421
 		{
 			st := NewAlterIndexStmt(yyDollar[1].p, objectNameFromQn(yyDollar[3].qn), "")
 			a := NewATActionAt(AlterTableSetStatistics, yyDollar[1].p)
@@ -25854,7 +25854,7 @@ yydefault:
 		}
 	case 2984:
 		yyDollar = yyS[yypt-10 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9436
+//line ../../tmp/goopg_grammar.y:9431
 		{
 			st := NewAlterIndexStmt(yyDollar[1].p, objectNameFromQn(yyDollar[3].qn), "")
 			a := NewATActionAt(AlterTableAlterColumnSet, yyDollar[1].p)
@@ -25864,7 +25864,7 @@ yydefault:
 		}
 	case 2985:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9444
+//line ../../tmp/goopg_grammar.y:9439
 		{
 			st := NewAlterIndexStmt(yyDollar[1].p, objectNameFromQn(yyDollar[3].qn), "ALTER INDEX")
 			a := NewATActionAt(AlterTableSetTablespace, yyDollar[6].p)
@@ -25874,7 +25874,7 @@ yydefault:
 		}
 	case 2986:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9452
+//line ../../tmp/goopg_grammar.y:9447
 		{
 			st := NewAlterIndexStmt(yyDollar[1].p, objectNameFromQn(yyDollar[3].qn), "")
 			a := NewATActionAt(AlterIndexSetReloptions, yyDollar[1].p)
@@ -25884,7 +25884,7 @@ yydefault:
 		}
 	case 2987:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9462
+//line ../../tmp/goopg_grammar.y:9457
 		{
 			parent := objectNameFromQn(yyDollar[3].qn)
 			st := NewAlterIndexStmt(yyDollar[1].p, parent, "")
@@ -25895,7 +25895,7 @@ yydefault:
 		}
 	case 2988:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9471
+//line ../../tmp/goopg_grammar.y:9466
 		{
 			st := NewAlterIndexStmt(yyDollar[1].p, objectNameFromQn(yyDollar[3].qn), "ALTER INDEX")
 			a := NewATActionAt(AlterTableRenameTable, yyDollar[6].p)
@@ -25905,19 +25905,19 @@ yydefault:
 		}
 	case 2989:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9480
+//line ../../tmp/goopg_grammar.y:9475
 		{
 			yyVAL.str = yyDollar[1].str
 		}
 	case 2990:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9481
+//line ../../tmp/goopg_grammar.y:9476
 		{
 			yyVAL.str = strconv.FormatInt(int64(yyDollar[1].ival), 10)
 		}
 	case 2991:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9492
+//line ../../tmp/goopg_grammar.y:9487
 		{
 			st := NewAlterIndexStmt(yyDollar[1].p, objectNameFromQn(yyDollar[4].qn), "ALTER VIEW")
 			st.IfExists = yyDollar[3].b
@@ -25926,85 +25926,85 @@ yydefault:
 		}
 	case 2992:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9500
+//line ../../tmp/goopg_grammar.y:9495
 		{
 			yyVAL.node = altViewRenameTo(yyDollar[3].p, yyDollar[3].str)
 		}
 	case 2993:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9501
+//line ../../tmp/goopg_grammar.y:9496
 		{
 			yyVAL.node = altViewRenameCol(yyDollar[3].p, yyDollar[3].str, yyDollar[5].str)
 		}
 	case 2994:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9502
+//line ../../tmp/goopg_grammar.y:9497
 		{
 			yyVAL.node = altViewOwner(yyDollar[3].str)
 		}
 	case 2995:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9503
+//line ../../tmp/goopg_grammar.y:9498
 		{
 			yyVAL.node = altViewSetSchema(yyDollar[3].str)
 		}
 	case 2996:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9504
+//line ../../tmp/goopg_grammar.y:9499
 		{
 			yyVAL.node = altViewReloptions(yyDollar[3].strs, false)
 		}
 	case 2997:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9505
+//line ../../tmp/goopg_grammar.y:9500
 		{
 			yyVAL.node = altViewReloptions(yyDollar[3].strs, true)
 		}
 	case 2998:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9506
+//line ../../tmp/goopg_grammar.y:9501
 		{
 			yyVAL.node = altViewSetDefault(yyDollar[3].p, yyDollar[3].str, yyDollar[6].expr)
 		}
 	case 2999:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9507
+//line ../../tmp/goopg_grammar.y:9502
 		{
 			yyVAL.node = altViewDropDefault(yyDollar[3].p, yyDollar[3].str)
 		}
 	case 3000:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9515
+//line ../../tmp/goopg_grammar.y:9510
 		{
 			yyVAL.stmt = NewListenStmt(yyDollar[1].p, yyDollar[2].str)
 		}
 	case 3001:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9518
+//line ../../tmp/goopg_grammar.y:9513
 		{
 			yyVAL.stmt = NewNotifyStmt(yyDollar[1].p, yyDollar[2].str, "", false)
 		}
 	case 3002:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9519
+//line ../../tmp/goopg_grammar.y:9514
 		{
 			yyVAL.stmt = NewNotifyStmt(yyDollar[1].p, yyDollar[2].str, yyDollar[4].str, true)
 		}
 	case 3003:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9522
+//line ../../tmp/goopg_grammar.y:9517
 		{
 			yyVAL.stmt = NewUnlistenStmt(yyDollar[1].p, yyDollar[2].str, false)
 		}
 	case 3004:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9523
+//line ../../tmp/goopg_grammar.y:9518
 		{
 			yyVAL.stmt = NewUnlistenStmt(yyDollar[1].p, "", true)
 		}
 	case 3005:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9529
+//line ../../tmp/goopg_grammar.y:9524
 		{
 			st := NewAlterIndexStmt(yyDollar[1].p, objectNameFromQn(yyDollar[5].qn), "ALTER MATERIALIZED VIEW")
 			st.IfExists = yyDollar[4].b
@@ -26013,7 +26013,7 @@ yydefault:
 		}
 	case 3006:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9536
+//line ../../tmp/goopg_grammar.y:9531
 		{
 			st := NewAlterIndexStmt(yyDollar[1].p, objectNameFromQn(yyDollar[5].qn), "ALTER MATERIALIZED VIEW")
 			st.IfExists = yyDollar[4].b
@@ -26022,7 +26022,7 @@ yydefault:
 		}
 	case 3007:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9543
+//line ../../tmp/goopg_grammar.y:9538
 		{
 			st := NewAlterIndexStmt(yyDollar[1].p, objectNameFromQn(yyDollar[5].qn), "ALTER MATERIALIZED VIEW")
 			st.IfExists = yyDollar[4].b
@@ -26031,7 +26031,7 @@ yydefault:
 		}
 	case 3008:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9550
+//line ../../tmp/goopg_grammar.y:9545
 		{
 			st := NewAlterIndexStmt(yyDollar[1].p, objectNameFromQn(yyDollar[5].qn), "ALTER MATERIALIZED VIEW")
 			st.IfExists = yyDollar[4].b
@@ -26042,111 +26042,111 @@ yydefault:
 		}
 	case 3009:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9565
+//line ../../tmp/goopg_grammar.y:9560
 		{
 			yyVAL.stmt = &CreateFdwStmt{pos: yyDollar[1].p, Name: yyDollar[5].str, FuncOptions: yyDollar[6].ffuncs, Options: yyDollar[7].fopts}
 		}
 	case 3010:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9567
+//line ../../tmp/goopg_grammar.y:9562
 		{
 			yyVAL.stmt = &AlterFdwStmt{pos: yyDollar[1].p, Name: yyDollar[5].str, FuncOptions: yyDollar[6].ffuncs, Options: yyDollar[7].fopts}
 		}
 	case 3011:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9569
+//line ../../tmp/goopg_grammar.y:9564
 		{
 			yyVAL.stmt = &AlterFdwStmt{pos: yyDollar[1].p, Name: yyDollar[5].str, FuncOptions: yyDollar[6].ffuncs}
 		}
 	case 3012:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9571
+//line ../../tmp/goopg_grammar.y:9566
 		{
 			yyVAL.stmt = &AlterFdwStmt{pos: yyDollar[1].p, Name: yyDollar[5].str, RenameTo: yyDollar[8].str}
 		}
 	case 3013:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9573
+//line ../../tmp/goopg_grammar.y:9568
 		{
 			r := yyDollar[8].rspec
 			yyVAL.stmt = &AlterFdwStmt{pos: yyDollar[1].p, Name: yyDollar[5].str, OwnerTo: &r}
 		}
 	case 3014:
 		yyDollar = yyS[yypt-10 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9576
+//line ../../tmp/goopg_grammar.y:9571
 		{
 			yyVAL.stmt = &CreateForeignServerStmt{pos: yyDollar[1].p, Name: yyDollar[3].str, Type: yyDollar[4].strp, Version: yyDollar[5].strp, FdwName: yyDollar[9].str, Options: yyDollar[10].fopts}
 		}
 	case 3015:
 		yyDollar = yyS[yypt-13 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9578
+//line ../../tmp/goopg_grammar.y:9573
 		{
 			yyVAL.stmt = &CreateForeignServerStmt{pos: yyDollar[1].p, IfNotExists: true, Name: yyDollar[6].str, Type: yyDollar[7].strp, Version: yyDollar[8].strp, FdwName: yyDollar[12].str, Options: yyDollar[13].fopts}
 		}
 	case 3016:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9580
+//line ../../tmp/goopg_grammar.y:9575
 		{
 			yyVAL.stmt = &AlterForeignServerStmt{pos: yyDollar[1].p, Name: yyDollar[3].str, HasVersion: true, Version: yyDollar[4].strp, Options: yyDollar[5].fopts}
 		}
 	case 3017:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9582
+//line ../../tmp/goopg_grammar.y:9577
 		{
 			yyVAL.stmt = &AlterForeignServerStmt{pos: yyDollar[1].p, Name: yyDollar[3].str, HasVersion: true, Version: yyDollar[4].strp}
 		}
 	case 3018:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9584
+//line ../../tmp/goopg_grammar.y:9579
 		{
 			yyVAL.stmt = &AlterForeignServerStmt{pos: yyDollar[1].p, Name: yyDollar[3].str, Options: yyDollar[4].fopts}
 		}
 	case 3019:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9586
+//line ../../tmp/goopg_grammar.y:9581
 		{
 			yyVAL.stmt = &AlterForeignServerStmt{pos: yyDollar[1].p, Name: yyDollar[3].str, RenameTo: yyDollar[6].str}
 		}
 	case 3020:
 		yyDollar = yyS[yypt-6 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9588
+//line ../../tmp/goopg_grammar.y:9583
 		{
 			r := yyDollar[6].rspec
 			yyVAL.stmt = &AlterForeignServerStmt{pos: yyDollar[1].p, Name: yyDollar[3].str, OwnerTo: &r}
 		}
 	case 3021:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9591
+//line ../../tmp/goopg_grammar.y:9586
 		{
 			yyVAL.stmt = &CreateUserMappingStmt{pos: yyDollar[1].p, User: yyDollar[5].rspec, Server: yyDollar[7].str, Options: yyDollar[8].fopts}
 		}
 	case 3022:
 		yyDollar = yyS[yypt-11 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9593
+//line ../../tmp/goopg_grammar.y:9588
 		{
 			yyVAL.stmt = &CreateUserMappingStmt{pos: yyDollar[1].p, IfNotExists: true, User: yyDollar[8].rspec, Server: yyDollar[10].str, Options: yyDollar[11].fopts}
 		}
 	case 3023:
 		yyDollar = yyS[yypt-8 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9595
+//line ../../tmp/goopg_grammar.y:9590
 		{
 			yyVAL.stmt = &AlterUserMappingStmt{pos: yyDollar[1].p, User: yyDollar[5].rspec, Server: yyDollar[7].str, Options: yyDollar[8].fopts}
 		}
 	case 3024:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9597
+//line ../../tmp/goopg_grammar.y:9592
 		{
 			yyVAL.stmt = &DropUserMappingStmt{pos: yyDollar[1].p, User: yyDollar[5].rspec, Server: yyDollar[7].str}
 		}
 	case 3025:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9599
+//line ../../tmp/goopg_grammar.y:9594
 		{
 			yyVAL.stmt = &DropUserMappingStmt{pos: yyDollar[1].p, IfExists: true, User: yyDollar[7].rspec, Server: yyDollar[9].str}
 		}
 	case 3026:
 		yyDollar = yyS[yypt-12 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9604
+//line ../../tmp/goopg_grammar.y:9599
 		{
 			ct := createTableFromElems(yylex, objectNameFromQn(yyDollar[5].qn), yyDollar[7].node.([]*tableElem))
 			ct.pos, ct.IfNotExists, ct.Inherits = yyDollar[1].p, yyDollar[4].b, yyDollar[9].onames
@@ -26155,7 +26155,7 @@ yydefault:
 		}
 	case 3027:
 		yyDollar = yyS[yypt-9 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9611
+//line ../../tmp/goopg_grammar.y:9606
 		{
 			ct := NewCreateTableStmt(yyDollar[1].p, objectNameFromQn(yyDollar[5].qn), nil, nil)
 			ct.IfNotExists = yyDollar[4].b
@@ -26165,7 +26165,7 @@ yydefault:
 		}
 	case 3028:
 		yyDollar = yyS[yypt-11 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9620
+//line ../../tmp/goopg_grammar.y:9615
 		{
 			q := yyDollar[5].node.(*importQual)
 			yyVAL.stmt = &ImportForeignSchemaStmt{pos: yyDollar[1].p, RemoteSchema: yyDollar[4].str, ListType: q.listType, Tables: q.tables,
@@ -26173,240 +26173,240 @@ yydefault:
 		}
 	case 3029:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9628
+//line ../../tmp/goopg_grammar.y:9623
 		{
 			yyVAL.ctt = partitionOfTail(objectNameFromQn(yyDollar[3].qn), yyDollar[4].node.(*partBound), nil)
 		}
 	case 3030:
 		yyDollar = yyS[yypt-7 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9630
+//line ../../tmp/goopg_grammar.y:9625
 		{
 			yyVAL.ctt = partitionOfTail(objectNameFromQn(yyDollar[3].qn), yyDollar[7].node.(*partBound), yyDollar[5].telems)
 		}
 	case 3031:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9633
+//line ../../tmp/goopg_grammar.y:9628
 		{
 			yyVAL.onames = nil
 		}
 	case 3032:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9634
+//line ../../tmp/goopg_grammar.y:9629
 		{
 			yyVAL.onames = yyDollar[3].onames
 		}
 	case 3033:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9637
+//line ../../tmp/goopg_grammar.y:9632
 		{
 			yyVAL.node = &importQual{}
 		}
 	case 3034:
 		yyDollar = yyS[yypt-5 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9638
+//line ../../tmp/goopg_grammar.y:9633
 		{
 			yyVAL.node = &importQual{listType: ImportLimitTo, tables: yyDollar[4].onames}
 		}
 	case 3035:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9639
+//line ../../tmp/goopg_grammar.y:9634
 		{
 			yyVAL.node = &importQual{listType: ImportExcept, tables: yyDollar[3].onames}
 		}
 	case 3036:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9642
+//line ../../tmp/goopg_grammar.y:9637
 		{
 			yyVAL.ffuncs = nil
 		}
 	case 3037:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9643
+//line ../../tmp/goopg_grammar.y:9638
 		{
 			yyVAL.ffuncs = yyDollar[1].ffuncs
 		}
 	case 3038:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9646
+//line ../../tmp/goopg_grammar.y:9641
 		{
 			yyVAL.ffuncs = []FDWFuncOption{yyDollar[1].ffunc}
 		}
 	case 3039:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9647
+//line ../../tmp/goopg_grammar.y:9642
 		{
 			yyVAL.ffuncs = append(yyDollar[1].ffuncs, yyDollar[2].ffunc)
 		}
 	case 3040:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9650
+//line ../../tmp/goopg_grammar.y:9645
 		{
 			n := objectNameFromQn(yyDollar[2].qn)
 			yyVAL.ffunc = FDWFuncOption{Name: "handler", Func: &n, Pos: yyDollar[1].p}
 		}
 	case 3041:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9651
+//line ../../tmp/goopg_grammar.y:9646
 		{
 			yyVAL.ffunc = FDWFuncOption{Name: "handler", Pos: yyDollar[1].p}
 		}
 	case 3042:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9652
+//line ../../tmp/goopg_grammar.y:9647
 		{
 			n := objectNameFromQn(yyDollar[2].qn)
 			yyVAL.ffunc = FDWFuncOption{Name: "validator", Func: &n, Pos: yyDollar[1].p}
 		}
 	case 3043:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9653
+//line ../../tmp/goopg_grammar.y:9648
 		{
 			yyVAL.ffunc = FDWFuncOption{Name: "validator", Pos: yyDollar[1].p}
 		}
 	case 3044:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9656
+//line ../../tmp/goopg_grammar.y:9651
 		{
 			yyVAL.strp = nil
 		}
 	case 3045:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9657
+//line ../../tmp/goopg_grammar.y:9652
 		{
 			s := yyDollar[2].str
 			yyVAL.strp = &s
 		}
 	case 3046:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9660
+//line ../../tmp/goopg_grammar.y:9655
 		{
 			s := yyDollar[2].str
 			yyVAL.strp = &s
 		}
 	case 3047:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9661
+//line ../../tmp/goopg_grammar.y:9656
 		{
 			yyVAL.strp = nil
 		}
 	case 3048:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9664
+//line ../../tmp/goopg_grammar.y:9659
 		{
 			yyVAL.strp = nil
 		}
 	case 3049:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9665
+//line ../../tmp/goopg_grammar.y:9660
 		{
 			yyVAL.strp = yyDollar[1].strp
 		}
 	case 3050:
 		yyDollar = yyS[yypt-0 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9668
+//line ../../tmp/goopg_grammar.y:9663
 		{
 			yyVAL.fopts = nil
 		}
 	case 3051:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9669
+//line ../../tmp/goopg_grammar.y:9664
 		{
 			yyVAL.fopts = yyDollar[3].fopts
 		}
 	case 3052:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9672
+//line ../../tmp/goopg_grammar.y:9667
 		{
 			yyVAL.fopts = []FDWOptionChange{yyDollar[1].fopt}
 		}
 	case 3053:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9673
+//line ../../tmp/goopg_grammar.y:9668
 		{
 			yyVAL.fopts = append(yyDollar[1].fopts, yyDollar[3].fopt)
 		}
 	case 3054:
 		yyDollar = yyS[yypt-4 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9676
+//line ../../tmp/goopg_grammar.y:9671
 		{
 			yyVAL.fopts = yyDollar[3].fopts
 		}
 	case 3055:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9679
+//line ../../tmp/goopg_grammar.y:9674
 		{
 			yyVAL.fopts = []FDWOptionChange{yyDollar[1].fopt}
 		}
 	case 3056:
 		yyDollar = yyS[yypt-3 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9680
+//line ../../tmp/goopg_grammar.y:9675
 		{
 			yyVAL.fopts = append(yyDollar[1].fopts, yyDollar[3].fopt)
 		}
 	case 3057:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9683
+//line ../../tmp/goopg_grammar.y:9678
 		{
 			yyVAL.fopt = yyDollar[1].fopt
 		}
 	case 3058:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9684
+//line ../../tmp/goopg_grammar.y:9679
 		{
 			yyVAL.fopt = yyDollar[2].fopt
 			yyVAL.fopt.Verb = FDWOptionSet
 		}
 	case 3059:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9685
+//line ../../tmp/goopg_grammar.y:9680
 		{
 			yyVAL.fopt = yyDollar[2].fopt
 		}
 	case 3060:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9686
+//line ../../tmp/goopg_grammar.y:9681
 		{
 			yyVAL.fopt = FDWOptionChange{Verb: FDWOptionDrop, Name: yyDollar[2].str}
 		}
 	case 3061:
 		yyDollar = yyS[yypt-2 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9689
+//line ../../tmp/goopg_grammar.y:9684
 		{
 			yyVAL.fopt = FDWOptionChange{Verb: FDWOptionAdd, Name: yyDollar[1].str, Value: yyDollar[2].str}
 		}
 	case 3062:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9693
+//line ../../tmp/goopg_grammar.y:9688
 		{
 			yyVAL.rspec = roleSpecFromName(yylex, yyDollar[1].str, yyDollar[1].p)
 		}
 	case 3063:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9694
+//line ../../tmp/goopg_grammar.y:9689
 		{
 			yyVAL.rspec = RoleSpec{Kind: RoleSpecCurrentRole}
 		}
 	case 3064:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9695
+//line ../../tmp/goopg_grammar.y:9690
 		{
 			yyVAL.rspec = RoleSpec{Kind: RoleSpecCurrentUser}
 		}
 	case 3065:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9696
+//line ../../tmp/goopg_grammar.y:9691
 		{
 			yyVAL.rspec = RoleSpec{Kind: RoleSpecSessionUser}
 		}
 	case 3066:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9699
+//line ../../tmp/goopg_grammar.y:9694
 		{
 			yyVAL.rspec = yyDollar[1].rspec
 		}
 	case 3067:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line ../../tmp/goopg_grammar.y:9700
+//line ../../tmp/goopg_grammar.y:9695
 		{
 			yyVAL.rspec = RoleSpec{Kind: RoleSpecCurrentUser}
 		}

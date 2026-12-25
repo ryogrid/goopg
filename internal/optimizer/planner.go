@@ -8010,7 +8010,19 @@ func builtinSRFRoutine(fc *parser.FuncCall) *catalog.Routine {
 // `unnest(a) + 1`); bare and FROM-clause SRFs keep their existing paths.
 // M0118-0008, M0149-0001h1a78.
 func isNestedSRFName(fname string) bool {
-	return strings.EqualFold(fname, "generate_series") || strings.EqualFold(fname, "unnest") || strings.EqualFold(fname, "string_to_table")
+	return strings.EqualFold(fname, "generate_series") || strings.EqualFold(fname, "unnest") || splitTableFunc(fname) != ""
+}
+
+// splitTableFunc is the function whose array regexp_split_to_table or
+// string_to_table gives as rows, "" for any other name.
+func splitTableFunc(name string) string {
+	switch strings.ToLower(name) {
+	case "string_to_table":
+		return "string_to_array"
+	case "regexp_split_to_table":
+		return "regexp_split_to_array"
+	}
+	return ""
 }
 
 // nestedSRFArityOK reports whether a nested SRF call has an arity the
@@ -8020,7 +8032,7 @@ func nestedSRFArityOK(fc *FuncCall) bool {
 	switch {
 	case strings.EqualFold(fc.Name, "unnest"):
 		return len(fc.Args) == 1
-	case strings.EqualFold(fc.Name, "string_to_table"):
+	case splitTableFunc(fc.Name) != "":
 		return len(fc.Args) == 2 || len(fc.Args) == 3
 	case strings.EqualFold(fc.Name, "regexp_matches"):
 		return len(fc.Args) == 2 || len(fc.Args) == 3
@@ -8205,11 +8217,10 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			srfs = append(srfs, e)
 			continue
 		}
-		// string_to_table(s, d[, n]) in the target list is the unnest of
-		// string_to_array(s, d[, n]): the same split_text rows
-		// (text_to_table). M0149-0001h1a78f.
-		if strings.EqualFold(fc.Name.Name, "string_to_table") && (len(fc.Args) == 2 || len(fc.Args) == 3) {
-			unnests = append(unnests, unnestEntry{colIdx: i, arrExpr: &parser.FuncCall{Name: parser.ObjectName{Name: "string_to_array"}, Args: fc.Args}, castType: srfCastType, funcName: "string_to_table"})
+		// string_to_table and regexp_split_to_table in the target list are the
+		// unnest of the array that string_to_array and regexp_split_to_array give.
+		if array := splitTableFunc(fc.Name.Name); array != "" && (len(fc.Args) == 2 || len(fc.Args) == 3) {
+			unnests = append(unnests, unnestEntry{colIdx: i, arrExpr: &parser.FuncCall{Name: parser.ObjectName{Name: array}, Args: fc.Args}, castType: srfCastType, funcName: strings.ToLower(fc.Name.Name)})
 			continue
 		}
 		// unnest(array) → one row per element. M0097-0106.
@@ -8558,9 +8569,9 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				regexpMatchesCols = append(regexpMatchesCols, rc)
 				continue
 			}
-			if strings.EqualFold(sl.srfNode.Name, "string_to_table") {
-				arr := &FuncCall{Name: "string_to_array", Args: sl.srfNode.Args}
-				unnestCols = append(unnestCols, UnnestCol{ColIdx: sl.slotIdx, ArrExpr: arr, Wrapped: true, FuncName: "string_to_table"})
+			if array := splitTableFunc(sl.srfNode.Name); array != "" {
+				arr := &FuncCall{Name: array, Args: sl.srfNode.Args}
+				unnestCols = append(unnestCols, UnnestCol{ColIdx: sl.slotIdx, ArrExpr: arr, Wrapped: true, FuncName: strings.ToLower(sl.srfNode.Name)})
 				continue
 			}
 			if strings.EqualFold(sl.srfNode.Name, "unnest") {
@@ -12942,11 +12953,6 @@ func walkExpr(e parser.Expr, fn func(*parser.FuncCall) error) error {
 			return err
 		}
 		return walkExpr(x.Escape, fn)
-	case *parser.SimilarToPattern:
-		if err := walkExpr(x.Left, fn); err != nil {
-			return err
-		}
-		return walkExpr(x.Pattern, fn)
 	case *parser.FieldSelect:
 		return walkExpr(x.Arg, fn)
 	case *parser.RowExpr:

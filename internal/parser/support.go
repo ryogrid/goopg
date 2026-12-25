@@ -9,7 +9,6 @@ import (
 
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
-	"github.com/goopg/goopg/internal/utils/adt/similarto"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -490,51 +489,6 @@ func joinLegacyTokens(l yyLexer, from, to int) string {
 	return b.String()
 }
 
-// substringSimilar ports buildSubstringSimilar (select.go): SUBSTRING(str
-// SIMILAR pattern ESCAPE esc) with LITERAL pattern and escape is folded at
-// parse time into substring(str, <POSIX regex>::text) through the shared
-// similarto converter; a NULL pattern or escape folds to NULL; a non-literal
-// operand is the same error legacy raises.
-func substringSimilar(l yyLexer, pos int, str, pat, esc Expr) Expr {
-	// A NULL subject makes the whole call NULL, before the pattern is even
-	// looked at (legacy buildSubstringSimilar).
-	if _, strNull, strOK := literalValue(str); strOK && strNull {
-		return NewNullConst(pos)
-	}
-	patVal, patNull, patOK := literalValue(pat)
-	escVal, escNull, escOK := literalValue(esc)
-	ls, _ := l.(*lexerState)
-	if !patOK || !escOK {
-		if ls != nil && ls.err == nil {
-			ls.err = &SyntaxError{Message: "SUBSTRING(... SIMILAR ... ESCAPE ...) with non-literal operands is not yet supported", Raw: true, Pos: pos}
-		}
-		return NewNullConst(pos)
-	}
-	if patNull || escNull {
-		return NewNullConst(pos)
-	}
-	folded, err := foldSubstringSimilar(str, patVal, escVal, pos)
-	if err != nil {
-		if se, ok := err.(*SyntaxError); ok {
-			raiseErr(l, se)
-		} else if ls != nil && ls.err == nil {
-			ls.err = &SyntaxError{Message: err.Error(), Raw: true, Pos: pos}
-		}
-		return NewNullConst(pos)
-	}
-	return folded
-}
-
-func literalValue(e Expr) (string, bool, bool) {
-	switch x := e.(type) {
-	case *StringConst:
-		return x.Value, false, true
-	case *NullConst:
-		return "", true, true
-	}
-	return "", false, false
-}
-
 
 // setop machinery types live here so grammar actions stay tiny.
 type opSpec struct {
@@ -666,33 +620,6 @@ func overlapsCall(l yyLexer, pos int, left, right Expr) Expr {
 	call := specialFormCall(pos, "overlaps", args)
 	call.Name.Schema = "pg_catalog"
 	return call
-}
-
-// buildSimilarTo ports select.go:4031 constant folding for SIMILAR TO.
-func buildSimilarTo(l yyLexer, left, pattern, escape Expr, pos int, negate bool) Expr {
-	patVal, patNull, patOK := similarToLiteralValue(pattern)
-	escVal, escNull, escOK := similarto.DefaultEscape, false, true
-	if escape != nil {
-		escVal, escNull, escOK = similarToLiteralValue(escape)
-	}
-	if !patOK || !escOK {
-		return NewSimilarToPattern(pos, left, pattern, escape, negate)
-	}
-	if patNull || escNull {
-		return NewNullConst(pos)
-	}
-	if err := similarto.ValidateEscape(escVal); err != nil {
-		if ls, ok2 := l.(*lexerState); ok2 && ls.err == nil {
-			ls.err = &SyntaxError{Raw: true, Code: "22025", Message: "invalid escape string", Hint: "Escape string must be empty or one character."}
-		}
-		return NewNullConst(pos)
-	}
-	converted := similarto.Convert(patVal, escVal)
-	op := OpRegexMatch
-	if negate {
-		op = OpRegexNoMatch
-	}
-	return NewBinaryOp(pos, op, left, NewTypedStringLit(pos, "text", converted))
 }
 
 // binOp maps an operator spelling to its OpCode; unknown spellings raise a hard error.
@@ -4307,22 +4234,6 @@ func elemsDefineColumn(elems []*tableElem, name string) bool {
 		}
 	}
 	return false
-}
-
-// substringCall builds SUBSTRING(...). The three-argument SQL:1999 spelling
-// `SUBSTRING(str FROM pattern FOR escape)` means the SIMILAR form when BOTH
-// trailing operands are string-or-NULL literals — PG disambiguates it from
-// `FROM start FOR count` by overload resolution at plan time, which goopg has
-// no machinery for, so legacy constant-folds it and so does this.
-func substringCall(l yyLexer, pos int, args []Expr) Expr {
-	if len(args) == 3 {
-		if _, _, ok1 := literalValue(args[1]); ok1 {
-			if _, _, ok2 := literalValue(args[2]); ok2 {
-				return substringSimilar(l, pos, args[0], args[1], args[2])
-			}
-		}
-	}
-	return specialFormCall(pos, "substring", args)
 }
 
 // topLevelSelect reproduces the one asymmetry in select.go's / dml.go's

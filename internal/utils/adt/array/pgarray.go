@@ -535,7 +535,7 @@ func ByteaOutStyled(b []byte, mode string) string {
 // when empty, equal to the literal NULL, or containing a character that would
 // otherwise be ambiguous ({ } , " \ or whitespace).
 func QuoteTextElem(s string) string {
-	if s == "" || strings.EqualFold(s, "null") || strings.ContainsAny(s, "{},\"\\ \t\n\r") {
+	if s == "" || strings.EqualFold(s, "null") || strings.ContainsAny(s, "{},\"\\ \t\n\r\v\f") {
 		var sb strings.Builder
 		sb.WriteByte('"')
 		for i := 0; i < len(s); i++ {
@@ -594,7 +594,7 @@ func QuoteTextElemDelim(s string, delim byte) string {
 	if delim == ',' {
 		return QuoteTextElem(s)
 	}
-	if s == "" || strings.EqualFold(s, "null") || strings.ContainsAny(s, "{}\"\\ \t\n\r") || strings.IndexByte(s, delim) >= 0 {
+	if s == "" || strings.EqualFold(s, "null") || strings.ContainsAny(s, "{}\"\\ \t\n\r\v\f") || strings.IndexByte(s, delim) >= 0 {
 		var sb strings.Builder
 		sb.WriteByte('"')
 		for i := 0; i < len(s); i++ {

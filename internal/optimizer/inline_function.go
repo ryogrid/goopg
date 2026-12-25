@@ -74,6 +74,9 @@ func (f *folder) inlineOrKeep(x *FuncCall) Expr {
 // inline is inline_function. It returns nil if the call stays; again simplifies the
 // result.
 func (f *folder) inline(x *FuncCall, again func(Expr) Expr) (out Expr, err error) {
+	if out := f.inlineSubstring(x); out != nil {
+		return again(out), nil
+	}
 	st := planStateOf(f.cat)
 	if st == nil || !st.statement || st.schemaOnly || InlineBody == nil || x.Variadic || x.Star {
 		return nil, nil
@@ -232,6 +235,23 @@ func (f *folder) inline(x *FuncCall, again func(Expr) Expr) (out Expr, err error
 	st.inline.active = append(st.inline.active, oid)
 	defer func() { st.inline.active = st.inline.active[:len(st.inline.active)-1] }()
 	return again(out), nil
+}
+
+// inlineSubstring does what inline does for a built-in function, whose body is not
+// in the catalog of goopg: substring(text, text, text) is
+// substring($1, similar_to_escape($2, $3)).
+func (f *folder) inlineSubstring(x *FuncCall) Expr {
+	if x.Name != "substring" || len(x.Args) != 3 || x.RoutineOID != 0 || x.Op != nil {
+		return nil
+	}
+	t := f.typer()
+	for _, a := range x.Args[1:] {
+		if o := t.typeOf(a); o != parsefunc.TextOID && o != parsefunc.UnknownOID {
+			return nil
+		}
+	}
+	escape := &FuncCall{pos: x.pos, Name: "similar_to_escape", Args: x.Args[1:]}
+	return &FuncCall{pos: x.pos, Name: "substring", Args: []Expr{x.Args[0], escape}}
 }
 
 // resolveBody resolves the body of a function in the statement of st. It returns nil

@@ -56,25 +56,6 @@ func TestSimilarToEscapeNullEndToEnd(t *testing.T) {
 	}
 }
 
-// TestSimilarToEscapeTooLongErrorsAtParse pins ERROR 22025 for a >1-char
-// ESCAPE string. M0134-0070's constant-fold raises this at Parse() time
-// (see internal/parser/similar_to_test.go TestParseSimilarToEscapeTooLong for
-// the SyntaxError shape); this test confirms the query never reaches
-// planning/execution. PG oracle: strings.out:614-616.
-func TestSimilarToEscapeTooLongErrorsAtParse(t *testing.T) {
-	_, err := parser.Parse(`SELECT 'abcdefg' SIMILAR TO '_bcd#%' ESCAPE '##'`)
-	if err == nil {
-		t.Fatal("Parse: want error, got nil")
-	}
-	se, ok := err.(*parser.SyntaxError)
-	if !ok {
-		t.Fatalf("err=%T(%v), want *parser.SyntaxError", err, err)
-	}
-	if se.Code != "22025" {
-		t.Errorf("Code=%q, want 22025", se.Code)
-	}
-}
-
 // simpleBoolExprResult runs a single-row single-column bool-expression query
 // (no FROM clause) and returns the datum. Mirrors byteaExprResult
 // (bytea_value_test.go) minus the type-name return, since every case here is

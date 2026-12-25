@@ -18,7 +18,6 @@ import (
 	"math/big"
 	"math/bits"
 	mathrand "math/rand"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -38,6 +37,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/regex"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/libm"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -1559,12 +1559,13 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 		if !lok || !rok {
 			return Datum{}, &ExecError{Code: "42883", Pos: pos, Message: fmt.Sprintf("operator %s requires string operands", op)}
 		}
-		matched, err := evalPOSIXRegex(ls, rs, op == parser.OpRegexIMatch || op == parser.OpRegexINoMatch)
+		flags := regex.Advanced
+		if op == parser.OpRegexIMatch || op == parser.OpRegexINoMatch {
+			flags |= regex.ICase
+		}
+		matched, err := regexMatches(ctx, rs, ls, flags)
 		if err != nil {
-			// No Pos: pure runtime evaluation (RE_compile_and_cache,
-			// postgres/src/backend/utils/adt/regexp.c, has no errposition
-			// call). M0134-0070.
-			return Datum{}, &ExecError{Code: "2201B", Message: fmt.Sprintf("invalid regular expression: %v", err)}
+			return Datum{}, err
 		}
 		if op == parser.OpRegexNoMatch || op == parser.OpRegexINoMatch {
 			matched = !matched
@@ -3201,39 +3202,6 @@ func matchLikeSegments(s, pat string) (matched, ok bool) {
 		}
 		s = s[k+len(seg):]
 	}
-}
-
-// pgPatternToGoRE2 translates PostgreSQL-specific regex escapes that are not
-// supported by Go's RE2 engine into their RE2 equivalents.
-// Currently handles: \m (word-start) and \M (word-end) → \b. M0097-0073.
-func pgPatternToGoRE2(pattern string) string {
-	var b strings.Builder
-	for i := 0; i < len(pattern); i++ {
-		if pattern[i] == '\\' && i+1 < len(pattern) {
-			switch pattern[i+1] {
-			case 'm', 'M':
-				b.WriteString(`\b`)
-				i++
-				continue
-			}
-		}
-		b.WriteByte(pattern[i])
-	}
-	return b.String()
-}
-
-// evalPOSIXRegex evaluates a POSIX extended regex match.
-// caseInsensitive applies the (?i) flag. M0097-0011.
-func evalPOSIXRegex(s, pattern string, caseInsensitive bool) (bool, error) {
-	pattern = pgPatternToGoRE2(pattern)
-	if caseInsensitive {
-		pattern = "(?i)" + pattern
-	}
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		return false, err
-	}
-	return re.MatchString(s), nil
 }
 
 // addDateTimeInt adds or subtracts an integer number of days to a DATE
@@ -8906,393 +8874,6 @@ func evalMakeTime(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	return NewTimeDatum(t), nil
 }
 
-// regexpFirstMatchArray computes the text[] datum for the FIRST match of re
-// against s, mirroring PostgreSQL's regexp_match/regexp_matches element
-// semantics (postgres/src/backend/utils/adt/regexp.c setup_regexp_matches):
-// when the pattern has parenthesized capture groups, the array holds those
-// groups (NOT the overall match); with no groups, the array's sole element
-// is the whole match. A capture group that did not participate in the match
-// (e.g. the losing side of a `(a)|(b)` alternation) yields SQL NULL, not "".
-// Does not perform PG array-literal escaping/quoting of element contents
-// (pre-existing simplification, unchanged from this function's predecessor).
-func regexpFirstMatchArray(re *regexp.Regexp, s string) Datum {
-	idx := re.FindStringSubmatchIndex(s)
-	if idx == nil {
-		return NullDatum
-	}
-	return regexpMatchArrayDatum(re, s, idx)
-}
-
-// regexpMatchArrayDatum builds the text[] array-literal Datum for one match,
-// given a submatch index slice as returned by FindStringSubmatchIndex /
-// FindAllStringSubmatchIndex. Shared by regexpFirstMatchArray (single match)
-// and regexpAllMatchesArrays (SRF, one call per match).
-func regexpMatchArrayDatum(re *regexp.Regexp, s string, idx []int) Datum {
-	if re.NumSubexp() == 0 {
-		return NewStringDatum(formatTextArray([]string{s[idx[0]:idx[1]]}))
-	}
-	elems := make([]string, re.NumSubexp())
-	nulls := make([]bool, re.NumSubexp())
-	for i := 1; i <= re.NumSubexp(); i++ {
-		lo, hi := idx[2*i], idx[2*i+1]
-		if lo < 0 {
-			nulls[i-1] = true
-		} else {
-			elems[i-1] = s[lo:hi]
-		}
-	}
-	return NewStringDatum(formatTextArrayWithNulls(elems, nulls))
-}
-
-// regexpAllMatchesArrays mirrors regexp_matches(string, pattern, 'g')'s SRF
-// semantics (postgres/src/backend/utils/adt/regexp.c setup_regexp_matches):
-// with the 'g' flag, one Datum per match against s; without it, PG's SRF form
-// still yields at most one row (the first match), same as the scalar case.
-// Returns nil (zero rows) when there is no match, matching PG's SRF row count
-// (unlike the scalar-position fallback, which returns SQL NULL for no match).
-func regexpAllMatchesArrays(re *regexp.Regexp, s string, global bool) []Datum {
-	if !global {
-		if d := regexpFirstMatchArray(re, s); !d.IsNull() {
-			return []Datum{d}
-		}
-		return nil
-	}
-	allIdx := re.FindAllStringSubmatchIndex(s, -1)
-	if len(allIdx) == 0 {
-		return nil
-	}
-	out := make([]Datum, len(allIdx))
-	for i, idx := range allIdx {
-		out[i] = regexpMatchArrayDatum(re, s, idx)
-	}
-	return out
-}
-
-// pgRegexFlagsToGoModifiers translates a PG regexp_* "flags" argument
-// (postgres/src/backend/utils/adt/regexp.c:parse_re_flags, :385-449) into a
-// Go regexp inline-modifier prefix plus the 'g'/global bit, which Go's
-// regexp package has no inline equivalent for (call sites already loop for
-// 'g' themselves). Per the design doc
-// (docs/design/m0134-0070-regexp-flags-and-family.md):
-//   - 'i' (case-insensitive)                       → Go (?i)
-//   - 'm'/'n' (newline-sensitive) and PG's 'p'/'w'
-//     partial-newline-sensitive variants            → Go (?m) (goopg does not
-//     distinguish full vs. partial newline-sensitivity beyond ^/$ anchoring;
-//     documented simplification, not a silent drop)
-//   - 's' (PG's "single line, \n ordinary", i.e. PG's *default* newline
-//     behavior) is a naming collision with Go's `(?s)` ("dot matches
-//     newline") — they are NOT the same thing, so 's' must NOT map to Go's
-//     (?s). It is a no-op here since goopg's default already matches PG's 's'
-//     behavior.
-//   - 'c'/'e'/'b'/'t'/'q'/'x' are accepted (PG ARE-mode/syntax selectors) but
-//     not yet meaningfully implemented — NOT flagged unknown, matching PG's
-//     own acceptance of them as valid selectors.
-//   - 'g' sets global=true; not folded into goFlags.
-//   - Any other character → 22023 (ERRCODE_INVALID_PARAMETER_VALUE; PG's own
-//     parse_re_flags default case raises invalid_parameter_value, not
-//     invalid_regular_expression, despite the ereport wording).
-func pgRegexFlagsToGoModifiers(flags string) (goFlags string, global bool, err error) {
-	var caseInsensitive, newlineSensitive bool
-	for _, r := range flags {
-		switch r {
-		case 'g':
-			global = true
-		case 'i':
-			caseInsensitive = true
-		case 'm', 'n', 'p', 'w':
-			newlineSensitive = true
-		case 's', 'c', 'e', 'b', 't', 'q', 'x':
-			// Accepted PG flag chars with no goopg-side effect (yet).
-		default:
-			return "", false, &ExecError{Code: "22023",
-				Message: fmt.Sprintf("invalid regular expression option: %q", string(r))}
-		}
-	}
-	if !caseInsensitive && !newlineSensitive {
-		return "", global, nil
-	}
-	var b strings.Builder
-	b.WriteString("(?")
-	if caseInsensitive {
-		b.WriteByte('i')
-	}
-	if newlineSensitive {
-		b.WriteByte('m')
-	}
-	b.WriteByte(')')
-	return b.String(), global, nil
-}
-
-// regexpLocalDotMatchesNewline computes PG's REG_NEWLINE-derived
-// dot-matches-newline behavior LOCALLY for the four M0134-0070 Round E
-// functions (regexp_count/like/instr/substr) only — it does NOT change
-// pgRegexFlagsToGoModifiers's own return value (that function's "'s' is a
-// no-op" contract is pinned by TestPgRegexFlagsToGoModifiers and shared by
-// every other regexp_* call site, out of this slice's scope).
-// postgres/src/backend/utils/adt/regexp.c:385-449 parse_re_flags: cflags
-// default to REG_ADVANCED only (REG_NEWLINE unset), meaning PG's *default*
-// (and explicit 's', "single line, \n ordinary") behavior is that `.`
-// (and `[^...]`) DO match a newline; 'n'/'m' (REG_NEWLINE) and 'p'
-// (REG_NLSTOP only) make `.` stop at a newline; 'w' (REG_NLANCH only)
-// leaves `.` newline-matching but is otherwise handled by the shared
-// (?m) ^/$ anchoring pgRegexFlagsToGoModifiers already applies. Go's RE2
-// requires an explicit (?s) for `.` to match \n (its default is the
-// opposite of PG's), so this reports whether that group must be added.
-func regexpLocalDotMatchesNewline(flags string) bool {
-	dotStops := false
-	for _, r := range flags {
-		switch r {
-		case 'n', 'm', 'p':
-			dotStops = true
-		case 's':
-			dotStops = false
-		}
-	}
-	return !dotStops
-}
-
-// regexpApplyExpandedWhitespace implements the 'x' ("expanded"/free-spacing,
-// REG_EXPANDED) PG regex flag (postgres/src/backend/utils/adt/regexp.c:439
-// parse_re_flags) for the four M0134-0070 Round E functions: when 'x' is
-// present, unescaped whitespace and '#'-to-end-of-line comments in the
-// pattern are insignificant. Go's RE2 has no REG_EXPANDED equivalent, so
-// this strips them from the pattern text before compiling — a
-// simplification of PG's actual ARE tokenizer (e.g. it does not exempt
-// bracket expressions), sufficient for the strings.sql fixture this slice
-// targets.
-func regexpApplyExpandedWhitespace(pattern, flags string) string {
-	if !strings.ContainsRune(flags, 'x') {
-		return pattern
-	}
-	var b strings.Builder
-	inComment := false
-	for i := 0; i < len(pattern); i++ {
-		c := pattern[i]
-		if inComment {
-			if c == '\n' {
-				inComment = false
-				b.WriteByte(c)
-			}
-			continue
-		}
-		if c == '\\' && i+1 < len(pattern) {
-			b.WriteByte(c)
-			b.WriteByte(pattern[i+1])
-			i++
-			continue
-		}
-		if c == '#' {
-			inComment = true
-			continue
-		}
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-			continue
-		}
-		b.WriteByte(c)
-	}
-	return b.String()
-}
-
-// pgRegexpReplacementTemplate converts a PostgreSQL regexp_replace()
-// replacement string into a Go regexp expansion template usable with
-// (*regexp.Regexp).Expand{String}/ReplaceAllString. Mirrors
-// postgres/src/backend/utils/adt/varlena.c:4357-4447
-// (appendStringInfoRegexpSubstr), which walks the replacement string
-// splitting on literal '\': "\1".."\9" -> single-digit backreference index
-// (never multi-digit -- "*p - '0'" reads exactly one byte), "\&" -> whole
-// match (pmatch[0]), "\\" -> emits one literal '\' and continues (does NOT
-// treat the following char as an escape), any other "\c" -> emits a literal
-// '\' then falls through to normal-text copying of 'c' (net effect: '\'
-// followed by 'c', both literal, unchanged from input), and a trailing lone
-// '\' at end of string is emitted as literal '\'. M0134-0070 Round G.
-func pgRegexpReplacementTemplate(replacement string) string {
-	// First pass: escape any literal '$' in the original replacement text so
-	// Go's expander doesn't misinterpret it as a template reference.
-	replacement = strings.ReplaceAll(replacement, "$", "$$")
-
-	// Second pass: scan byte-by-byte for PG's '\'-escape grammar.
-	var b strings.Builder
-	b.Grow(len(replacement))
-	for i := 0; i < len(replacement); i++ {
-		c := replacement[i]
-		if c != '\\' {
-			b.WriteByte(c)
-			continue
-		}
-		if i+1 >= len(replacement) {
-			// Trailing lone '\' at end of string: emitted as literal '\'.
-			b.WriteByte('\\')
-			break
-		}
-		next := replacement[i+1]
-		switch {
-		case next >= '1' && next <= '9':
-			b.WriteString("${")
-			b.WriteByte(next)
-			b.WriteByte('}')
-			i++
-		case next == '&':
-			b.WriteString("${0}")
-			i++
-		case next == '\\':
-			// "\\" emits one literal '\' and does NOT consume the next char
-			// as an escape target -- advance past both backslashes only.
-			b.WriteByte('\\')
-			i++
-		default:
-			// Any other "\c": emit literal '\' then let the loop copy 'c'
-			// through unchanged on the next iteration.
-			b.WriteByte('\\')
-		}
-	}
-	return b.String()
-}
-
-// regexpCompilePattern compiles a PG regexp_* pattern for the four
-// M0134-0070 Round E functions, combining the shared pgRegexFlagsToGoModifiers
-// output (goFlags — 'i'/(?i), 'm'/'n'/'p'/'w'/(?m)) with the LOCAL
-// dot-matches-newline and expanded-whitespace handling above (both scoped to
-// this slice's four call sites; see regexpLocalDotMatchesNewline's comment
-// for why they aren't folded into the shared translator).
-func regexpCompilePattern(pattern, flags, goFlags string) (*regexp.Regexp, error) {
-	pattern = regexpApplyExpandedWhitespace(pattern, flags)
-	pattern = pgPatternToGoRE2(pattern)
-	prefix := goFlags
-	if regexpLocalDotMatchesNewline(flags) {
-		prefix = "(?s)" + prefix
-	}
-	return regexp.Compile(prefix + pattern)
-}
-
-// regexpInstrSubstrLocate implements the shared match-and-select core of
-// regexp_instr() and regexp_substr() (postgres/src/backend/utils/adt/regexp.c
-// :1198,1904 — near-identical start_search/n-th-match/subexpr selection,
-// consolidated here so the two "pos" computations can't drift apart,
-// M0134-0070 Round E). `start` is the 1-based char position to begin
-// searching from; the search window is `s` sliced from that rune offset
-// (mirrors evalSubstr's rune-window arithmetic — a documented simplification
-// vs. PG's true start_search-offset-into-the-original-string approach: a
-// `^`-anchored pattern would re-anchor at the window start here rather than
-// the true string start). `n` selects the n-th non-overlapping match
-// (1-based); `subexpr` selects a capture group within that match (0 = whole
-// match). Returns ok=false — NOT an error — when n exceeds the match count,
-// subexpr exceeds the pattern's capture-group count, or the selected group
-// didn't participate in the match (regexp.c:1267-1273,1965-1971 "return
-// 0/NULL" cases). so/eo are BYTE offsets into `window` (valid substring
-// boundaries since match positions always land on rune boundaries for valid
-// UTF-8 input).
-func regexpInstrSubstrLocate(s, pattern, flags, goFlags string, start, n, subexpr int) (window string, so, eo int, ok bool, err error) {
-	runes := []rune(s)
-	winStart := start - 1
-	if winStart > len(runes) {
-		winStart = len(runes)
-	}
-	window = string(runes[winStart:])
-	re, cerr := regexpCompilePattern(pattern, flags, goFlags)
-	if cerr != nil {
-		return "", 0, 0, false, &ExecError{Code: "2201B", Message: fmt.Sprintf("invalid regular expression: %v", cerr)}
-	}
-	npatterns := re.NumSubexp()
-	if subexpr > npatterns {
-		return window, 0, 0, false, nil
-	}
-	matches := re.FindAllStringSubmatchIndex(window, -1)
-	if n > len(matches) {
-		return window, 0, 0, false, nil
-	}
-	loc := matches[n-1]
-	idx := subexpr * 2
-	if idx+1 >= len(loc) {
-		return window, 0, 0, false, nil
-	}
-	so, eo = loc[idx], loc[idx+1]
-	if so < 0 || eo < 0 {
-		return window, 0, 0, false, nil
-	}
-	return window, so, eo, true, nil
-}
-
-// regexpWindowCharPos converts a BYTE offset within `window` (as returned by
-// regexpInstrSubstrLocate) to the 1-based char position within the ORIGINAL
-// string that regexp_instr() reports, given the same `start` used to build
-// the window — mirrors the byte→char idiom `case "strpos", "position"`
-// already uses (expr.go ~11774), extended to add back the (start-1) runes
-// the window skipped.
-func regexpWindowCharPos(window string, start, byteOff int) int {
-	return (start - 1) + len([]rune(window[:byteOff])) + 1
-}
-
-// evalRegexpMatchesSRF evaluates regexp_matches(string, pattern[, flags]) in
-// SELECT-list SRF position (see projectSetOp.openSelectSrfMode). Invalid
-// patterns / NULL string or pattern args yield zero rows rather than an
-// error, matching the permissiveness of the pre-existing scalar case arm. An
-// unrecognized flag character still raises 22023 (M0134-0070).
-func evalRegexpMatchesSRF(sD, patD, flagsD Datum) ([]Datum, error) {
-	if sD.IsNull() || patD.IsNull() {
-		return nil, nil
-	}
-	flags := ""
-	if !flagsD.IsNull() {
-		flags = flagsD.StringValue()
-	}
-	goFlags, global, ferr := pgRegexFlagsToGoModifiers(flags)
-	if ferr != nil {
-		return nil, ferr
-	}
-	pattern := goFlags + patD.StringValue()
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		return nil, nil
-	}
-	return regexpAllMatchesArrays(re, sD.StringValue(), global), nil
-}
-
-// evalRegexpSplitToTable evaluates regexp_split_to_table(string, pattern[,
-// flags]) in FROM-clause SRF position, one row per substring (plain text,
-// not array-wrapped). Unlike evalRegexpMatchesSRF, this is strict like the
-// scalar regexp_split_to_array case it mirrors: NULL string/pattern yields
-// zero rows, but an explicit 'g' flag and an invalid pattern both raise
-// errors rather than silently returning nothing — regexp_split_to_table and
-// regexp_split_to_array share PG's setup_regexp_matches/split machinery
-// (postgres/src/backend/utils/adt/regexp.c:1748-1797 rejects 'g', then
-// forces glob=true internally so split always finds ALL matches; :1862-1897
-// build_regexp_split_result — N matches → N+1 rows). M0134-0070 Round D.
-func evalRegexpSplitToTable(sD, patD, flagsD Datum) ([]Datum, error) {
-	if sD.IsNull() || patD.IsNull() {
-		return nil, nil
-	}
-	flags := ""
-	if !flagsD.IsNull() {
-		flags = flagsD.StringValue()
-	}
-	goFlags, global, ferr := pgRegexFlagsToGoModifiers(flags)
-	if ferr != nil {
-		return nil, ferr
-	}
-	if global {
-		// regexp_split_to_table() rejects 'g' (regexp.c:1766-1773 — "User
-		// mustn't specify 'g'"), then forces glob=true internally, i.e.
-		// split always finds ALL matches regardless.
-		return nil, &ExecError{Code: "22023",
-			Message: `regexp_split_to_table() does not support the "global" option`}
-	}
-	pattern := goFlags + patD.StringValue()
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		// Unlike evalRegexpMatchesSRF's permissiveness (a matches-only
-		// simplification), regexp_split_to_table follows the stricter
-		// regexp_split_to_array precedent: no Pos, pure runtime evaluation
-		// (RE_compile_and_cache has no errposition call). M0134-0070.
-		return nil, &ExecError{Code: "2201B", Message: fmt.Sprintf("invalid regular expression: %v", err)}
-	}
-	parts := re.Split(sD.StringValue(), -1)
-	vals := make([]Datum, len(parts))
-	for i, s := range parts {
-		vals[i] = NewStringDatum(s)
-	}
-	return vals, nil
-}
-
 // evalIsFinite implements isfinite(date/timestamp/timestamptz/interval),
 // line-porting PG's date_finite / timestamp_finite / interval_finite
 // (postgres/src/backend/utils/adt/{date,timestamp}.c): the result is FALSE
@@ -13251,47 +12832,36 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		return NullDatum, nil
 
-	// ── POSIX regex functions (M0097-0011) ────────────────────────────────
-	case "regexp_match", "regexp_matches":
-		// regexp_match(string, pattern [, flags]) → text[] (at most one match)
-		// regexp_matches(string, pattern [, flags]) → setof text[] (PG is an
-		// SRF that yields one row per match with the 'g' flag). This scalar
-		// path handles regexp_match always, plus regexp_matches whenever it
-		// is NOT a bare SELECT-list target (e.g. nested in a larger
-		// expression, or in a context buildSelectSrfProjectSet doesn't cover
-		// such as WHERE/GROUP BY) — it returns at most the FIRST match's
-		// capture-group array, matching regexp_match's own behavior. A bare
-		// `regexp_matches(...)` SELECT-list target is instead planned as a
-		// RegexpMatchesCol and expanded per-match by projectSetOp (see
-		// operators_project_set.go / evalRegexpMatchesSRF), which is the only
-		// path that honours the 'g' flag's one-row-per-match semantics. The
-		// FROM-clause form (`FROM regexp_matches(...)`) is still unwired
-		// (ledger M0122-0002/regexp_matches-srf).
-		if len(x.Args) >= 2 {
-			s, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			pat, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil || e2 != nil || s.IsNull() || pat.IsNull() {
-				return NullDatum, cmp.Or(e1, e2)
-			}
-			caseInsensitive := false
-			if len(x.Args) >= 3 {
-				flags, e3 := evalExprSlot(x.Args[2], slot, ctx)
-				if e3 != nil {
-					return NullDatum, e3
-				}
-				if !flags.IsNull() {
-					caseInsensitive = strings.Contains(flags.StringValue(), "i")
-				}
-			}
-			pattern := pat.StringValue()
-			if caseInsensitive {
-				pattern = "(?i)" + pattern
-			}
-			re, err := regexp.Compile(pattern)
+	case "regexp_match", "regexp_matches", "regexp_like", "regexp_count", "regexp_instr", "regexp_substr",
+		"regexp_replace", "regexp_split_to_array":
+		return evalRegexpFunc(name, x, slot, ctx)
+
+	case "similar_to_escape", "similar_escape":
+		if len(x.Args) == 1 || len(x.Args) == 2 {
+			pat, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
+				return NullDatum, err
+			}
+			var escape []string
+			if len(x.Args) == 2 {
+				esc, err := evalExprSlot(x.Args[1], slot, ctx)
+				if err != nil {
+					return NullDatum, err
+				}
+				if !esc.IsNull() {
+					escape = append(escape, esc.StringValue())
+				} else if name == "similar_to_escape" {
+					return NullDatum, nil
+				}
+			}
+			if pat.IsNull() {
 				return NullDatum, nil
 			}
-			return regexpFirstMatchArray(re, s.StringValue()), nil
+			out, err := similarToEscape(coerceBpcharArgDatum(x.Args[0], pat).StringValue(), escape...)
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewStringDatum(out), nil
 		}
 
 	// ── Sequence functions (M0097-0009) ───────────────────────────────────
@@ -15443,185 +15013,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// resolution. DU-002 slice 330.
 			return NewStringDatum(pgQuoteIdent(s.StringValue())), nil
 		}
-	case "regexp_replace":
-		// regexp_replace(text, pattern, replacement [, flags | start [, N [, flags]]]).
-		// M0097-0011 (3/4-arg forms) + M0134-0070 Round F (5/6-arg extended
-		// forms, pg_proc.dat:3755-3768 oids 6251/6252/6253:
-		//   6251 (6-arg): string, pattern, replacement, start, N, flags
-		//   6252 (5-arg): string, pattern, replacement, start, N       (no flags)
-		//   6253 (4-arg): string, pattern, replacement, start          (no N, no flags)
-		// oid 6253 collides in arity with the pre-existing 4-arg flags form
-		// (oid 2285: string, pattern, replacement, flags) — goopg's untyped
-		// AST can't disambiguate by arity, so branch on the arg-3 Datum kind
-		// (string Datum -> flags form; int Datum -> start form), which is
-		// exactly what upstream's own overload resolution keys off for an
-		// unquoted numeric literal vs a quoted string literal (see
-		// strings.sql "erroneous invocation of non-extended form" case:
-		// regexp_replace(..., 'X', '1') stays on the 4-arg flags form and
-		// errors "invalid regular expression option").
-		// See postgres/src/backend/utils/adt/regexp.c:700-741
-		// (textregexreplace_extended) for the start/N validation rules and
-		// postgres/src/backend/utils/adt/varlena.c:4457-4618
-		// (replace_text_regexp) for the match-and-replace loop mirrored below.
-		if len(x.Args) >= 3 {
-			s, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			pat, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			repl, e3 := evalExprSlot(x.Args[2], slot, ctx)
-			if e1 != nil || e2 != nil || e3 != nil || s.IsNull() || pat.IsNull() {
-				return NullDatum, cmp.Or(e1, e2, e3)
-			}
-			s = coerceBpcharArgDatum(x.Args[0], s)
-			flagsStr := ""
-			start := int64(1)
-			n := int64(1)
-			haveStartN := false
-			switch len(x.Args) {
-			case 4:
-				v, e4 := evalExprSlot(x.Args[3], slot, ctx)
-				if e4 != nil {
-					return NullDatum, e4
-				}
-				if !v.IsNull() {
-					if v.Kind == KindInt {
-						// oid 6253: (string, pattern, replacement, start) — no N, no flags.
-						haveStartN = true
-						start = v.Int
-					} else {
-						flagsStr = v.StringValue()
-						// M0134-0070: textregexreplace (4-arg text overload, oid
-						// 2285) adds a HINT when the 4th arg is non-empty and its
-						// first byte is '0'..'9' — the user probably meant the
-						// start-parameter form (regexp.c:673-684). Print the WHOLE
-						// opt via pg_mblen_range, not the shared helper's %q-of-
-						// first-rune, so "1z" doesn't truncate to "1".
-						if len(flagsStr) > 0 && flagsStr[0] >= '0' && flagsStr[0] <= '9' {
-							return NullDatum, &ExecError{Code: "22023",
-								Message: "invalid regular expression option: \"" + flagsStr + "\"",
-								Hint:    "If you meant to use regexp_replace() with a start parameter, cast the fourth argument to integer explicitly."}
-						}
-					}
-				}
-			case 5:
-				// oid 6252: (string, pattern, replacement, start, N) — no flags.
-				v4, e4 := evalExprSlot(x.Args[3], slot, ctx)
-				if e4 != nil {
-					return NullDatum, e4
-				}
-				v5, e5 := evalExprSlot(x.Args[4], slot, ctx)
-				if e5 != nil {
-					return NullDatum, e5
-				}
-				if v4.IsNull() || v5.IsNull() {
-					return NullDatum, nil
-				}
-				haveStartN = true
-				start = v4.Int
-				n = v5.Int
-			case 6:
-				// oid 6251: (string, pattern, replacement, start, N, flags).
-				v4, e4 := evalExprSlot(x.Args[3], slot, ctx)
-				if e4 != nil {
-					return NullDatum, e4
-				}
-				v5, e5 := evalExprSlot(x.Args[4], slot, ctx)
-				if e5 != nil {
-					return NullDatum, e5
-				}
-				v6, e6 := evalExprSlot(x.Args[5], slot, ctx)
-				if e6 != nil {
-					return NullDatum, e6
-				}
-				if v4.IsNull() || v5.IsNull() {
-					return NullDatum, nil
-				}
-				haveStartN = true
-				start = v4.Int
-				n = v5.Int
-				if !v6.IsNull() {
-					flagsStr = v6.StringValue()
-				}
-			}
-			if haveStartN {
-				if start <= 0 {
-					return NullDatum, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "start", start)}
-				}
-				if n < 0 {
-					return NullDatum, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "n", n)}
-				}
-			}
-			goFlags := ""
-			replaceAll := false
-			if flagsStr != "" {
-				var ferr error
-				goFlags, replaceAll, ferr = pgRegexFlagsToGoModifiers(flagsStr)
-				if ferr != nil {
-					return NullDatum, ferr
-				}
-			}
-			re, err := regexpCompilePattern(pat.StringValue(), flagsStr, goFlags)
-			if err != nil {
-				return NewStringDatum(s.StringValue()), nil // invalid pattern: return input
-			}
-			replacement := repl.StringValue()
-			// Convert PostgreSQL's replacement-string escape grammar
-			// (\1-\9, \&, \\, other-\c passthrough) to a Go regexp expansion
-			// template. M0134-0070 Round G.
-			replacement = pgRegexpReplacementTemplate(replacement)
-
-			if !haveStartN {
-				var result string
-				if replaceAll {
-					result = re.ReplaceAllString(s.StringValue(), replacement)
-				} else {
-					// Replace only first occurrence.
-					found := false
-					result = re.ReplaceAllStringFunc(s.StringValue(), func(m string) string {
-						if found {
-							return m
-						}
-						found = true
-						return re.ReplaceAllString(m, replacement)
-					})
-				}
-				return NewStringDatum(result), nil
-			}
-
-			// start/N-scoped replace: mirror varlena.c:replace_text_regexp's
-			// successive-match loop. search_start is the 0-based char offset
-			// (start-1); N==0 means replace every match at/after search_start
-			// (like the 'g' flag, scoped to start); N>0 replaces only the
-			// Nth match found and leaves all others (before and after)
-			// unchanged.
-			runes := []rune(s.StringValue())
-			searchStart := int(start) - 1
-			if searchStart > len(runes) {
-				searchStart = len(runes)
-			}
-			prefix := string(runes[:searchStart])
-			window := string(runes[searchStart:])
-			matches := re.FindAllStringSubmatchIndex(window, -1)
-			var b strings.Builder
-			b.WriteString(prefix)
-			last := 0
-			nmatches := int64(0)
-			for _, loc := range matches {
-				nmatches++
-				if n > 0 && nmatches != n {
-					continue // not the target match: leave it unchanged
-				}
-				mstart, mend := loc[0], loc[1]
-				b.WriteString(window[last:mstart])
-				b.Write(re.ExpandString(nil, replacement, window, loc))
-				last = mend
-				if n > 0 {
-					break // only one target match; stop after replacing it
-				}
-			}
-			b.WriteString(window[last:])
-			return NewStringDatum(b.String()), nil
-		}
 	case "format":
 		// format(fmt, args...) — PostgreSQL format() with positional args, width, flags.
 		// %[position][flags][width]type where type = s | I | L | %. M0097-0003 / M0097-0063.
@@ -16435,355 +15826,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			elems, nulls := splitTextToArray(args[0].StringValue(), args[1], nullStr)
 			return NewStringDatum(formatTextArrayWithNulls(elems, nulls)), nil
-		}
-
-	case "regexp_split_to_array":
-		// regexp_split_to_array(string, pattern [, flags]) → text[]
-		// Splits string by regexp and returns the parts as an array. M0097-0035.
-		if len(x.Args) >= 2 {
-			strD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			patD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil || e2 != nil || strD.IsNull() || patD.IsNull() {
-				return NullDatum, cmp.Or(e1, e2)
-			}
-			flags := ""
-			if len(x.Args) >= 3 {
-				flagD, fe := evalExprSlot(x.Args[2], slot, ctx)
-				if fe != nil {
-					return NullDatum, fe
-				}
-				if !flagD.IsNull() {
-					flags = flagD.StringValue()
-				}
-			}
-			goFlags, global, ferr := pgRegexFlagsToGoModifiers(flags)
-			if ferr != nil {
-				return NullDatum, ferr
-			}
-			if global {
-				// regexp_split_to_array() rejects 'g' (regexp.c:1818-1826
-				// regexp_split_to_array — "User mustn't specify 'g'").
-				return NullDatum, &ExecError{Code: "22023",
-					Message: `regexp_split_to_array() does not support the "global" option`}
-			}
-			pat := patD.StringValue()
-			// Build RE2 pattern with flags.
-			reStr := goFlags + pat
-			re, rerr := regexp.Compile(reStr)
-			if rerr != nil {
-				// No Pos: pure runtime evaluation (RE_compile_and_cache,
-				// postgres/src/backend/utils/adt/regexp.c, has no
-				// errposition call). M0134-0070.
-				return NullDatum, &ExecError{Code: "2201B", Message: fmt.Sprintf("invalid regular expression: %v", rerr)}
-			}
-			parts := re.Split(strD.StringValue(), -1)
-			return NewStringDatum(formatTextArray(parts)), nil
-		}
-
-	case "regexp_count":
-		// regexp_count(string, pattern [, start [, flags]]) → int4
-		// postgres/src/backend/utils/adt/regexp.c:1138 regexp_count.
-		if len(x.Args) >= 2 && len(x.Args) <= 4 {
-			strD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			patD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil {
-				return Datum{}, e1
-			}
-			if e2 != nil {
-				return Datum{}, e2
-			}
-			if strD.IsNull() || patD.IsNull() {
-				return NullDatum, nil
-			}
-			start := int64(1)
-			if len(x.Args) >= 3 {
-				d, e := evalExprSlot(x.Args[2], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				start = d.Int
-				if start <= 0 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "start", start)}
-				}
-			}
-			flags := ""
-			if len(x.Args) >= 4 {
-				d, e := evalExprSlot(x.Args[3], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				flags = d.StringValue()
-			}
-			goFlags, global, ferr := pgRegexFlagsToGoModifiers(flags)
-			if ferr != nil {
-				return Datum{}, ferr
-			}
-			if global {
-				// regexp.c:1160-1166 — "User mustn't specify 'g'".
-				return Datum{}, &ExecError{Code: "22023",
-					Message: `regexp_count() does not support the "global" option`}
-			}
-			re, rerr := regexpCompilePattern(patD.StringValue(), flags, goFlags)
-			if rerr != nil {
-				return Datum{}, &ExecError{Code: "2201B", Message: fmt.Sprintf("invalid regular expression: %v", rerr)}
-			}
-			runes := []rune(strD.StringValue())
-			winStart := int(start) - 1
-			if winStart > len(runes) {
-				winStart = len(runes)
-			}
-			window := string(runes[winStart:])
-			matches := re.FindAllStringIndex(window, -1)
-			return Datum{Kind: KindInt, Int: int64(len(matches))}, nil
-		}
-
-	case "regexp_like":
-		// regexp_like(string, pattern [, flags]) → bool.
-		// postgres/src/backend/utils/adt/regexp.c:1329 regexp_like — direct
-		// compile+execute, no start/N, always searches from position 0.
-		if len(x.Args) >= 2 && len(x.Args) <= 3 {
-			strD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			patD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil {
-				return Datum{}, e1
-			}
-			if e2 != nil {
-				return Datum{}, e2
-			}
-			if strD.IsNull() || patD.IsNull() {
-				return NullDatum, nil
-			}
-			flags := ""
-			if len(x.Args) >= 3 {
-				d, e := evalExprSlot(x.Args[2], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				flags = d.StringValue()
-			}
-			goFlags, global, ferr := pgRegexFlagsToGoModifiers(flags)
-			if ferr != nil {
-				return Datum{}, ferr
-			}
-			if global {
-				return Datum{}, &ExecError{Code: "22023",
-					Message: `regexp_like() does not support the "global" option`}
-			}
-			re, rerr := regexpCompilePattern(patD.StringValue(), flags, goFlags)
-			if rerr != nil {
-				return Datum{}, &ExecError{Code: "2201B", Message: fmt.Sprintf("invalid regular expression: %v", rerr)}
-			}
-			return NewBoolDatum(re.MatchString(strD.StringValue())), nil
-		}
-
-	case "regexp_instr":
-		// regexp_instr(string, pattern [, start [, N [, endoption [, flags [, subexpr]]]]]) → int4
-		// postgres/src/backend/utils/adt/regexp.c:1198 regexp_instr.
-		if len(x.Args) >= 2 && len(x.Args) <= 7 {
-			strD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			patD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil {
-				return Datum{}, e1
-			}
-			if e2 != nil {
-				return Datum{}, e2
-			}
-			if strD.IsNull() || patD.IsNull() {
-				return NullDatum, nil
-			}
-			start := int64(1)
-			if len(x.Args) >= 3 {
-				d, e := evalExprSlot(x.Args[2], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				start = d.Int
-				if start <= 0 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "start", start)}
-				}
-			}
-			n := int64(1)
-			if len(x.Args) >= 4 {
-				d, e := evalExprSlot(x.Args[3], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				n = d.Int
-				if n <= 0 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "n", n)}
-				}
-			}
-			endoption := int64(0)
-			if len(x.Args) >= 5 {
-				d, e := evalExprSlot(x.Args[4], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				endoption = d.Int
-				if endoption != 0 && endoption != 1 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "endoption", endoption)}
-				}
-			}
-			flags := ""
-			if len(x.Args) >= 6 {
-				d, e := evalExprSlot(x.Args[5], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				flags = d.StringValue()
-			}
-			subexpr := int64(0)
-			if len(x.Args) >= 7 {
-				d, e := evalExprSlot(x.Args[6], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				subexpr = d.Int
-				if subexpr < 0 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "subexpr", subexpr)}
-				}
-			}
-			goFlags, global, ferr := pgRegexFlagsToGoModifiers(flags)
-			if ferr != nil {
-				return Datum{}, ferr
-			}
-			if global {
-				return Datum{}, &ExecError{Code: "22023",
-					Message: `regexp_instr() does not support the "global" option`}
-			}
-			window, so, eo, ok, merr := regexpInstrSubstrLocate(strD.StringValue(), patD.StringValue(), flags, goFlags, int(start), int(n), int(subexpr))
-			if merr != nil {
-				return Datum{}, merr
-			}
-			if !ok {
-				return Datum{Kind: KindInt, Int: 0}, nil
-			}
-			byteOff := so
-			if endoption == 1 {
-				byteOff = eo
-			}
-			return Datum{Kind: KindInt, Int: int64(regexpWindowCharPos(window, int(start), byteOff))}, nil
-		}
-
-	case "regexp_substr":
-		// regexp_substr(string, pattern [, start [, N [, flags [, subexpr]]]]) → text
-		// postgres/src/backend/utils/adt/regexp.c:1904 regexp_substr. Same
-		// start/N/subexpr validation as regexp_instr above, but flags/subexpr
-		// are ONE SLOT EARLIER (no endoption arg) — shares
-		// regexpInstrSubstrLocate so the two "pos" computations can't drift.
-		if len(x.Args) >= 2 && len(x.Args) <= 6 {
-			strD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			patD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil {
-				return Datum{}, e1
-			}
-			if e2 != nil {
-				return Datum{}, e2
-			}
-			if strD.IsNull() || patD.IsNull() {
-				return NullDatum, nil
-			}
-			start := int64(1)
-			if len(x.Args) >= 3 {
-				d, e := evalExprSlot(x.Args[2], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				start = d.Int
-				if start <= 0 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "start", start)}
-				}
-			}
-			n := int64(1)
-			if len(x.Args) >= 4 {
-				d, e := evalExprSlot(x.Args[3], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				n = d.Int
-				if n <= 0 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "n", n)}
-				}
-			}
-			flags := ""
-			if len(x.Args) >= 5 {
-				d, e := evalExprSlot(x.Args[4], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				flags = d.StringValue()
-			}
-			subexpr := int64(0)
-			if len(x.Args) >= 6 {
-				d, e := evalExprSlot(x.Args[5], slot, ctx)
-				if e != nil {
-					return Datum{}, e
-				}
-				if d.IsNull() {
-					return NullDatum, nil
-				}
-				subexpr = d.Int
-				if subexpr < 0 {
-					return Datum{}, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("invalid value for parameter %q: %d", "subexpr", subexpr)}
-				}
-			}
-			goFlags, global, ferr := pgRegexFlagsToGoModifiers(flags)
-			if ferr != nil {
-				return Datum{}, ferr
-			}
-			if global {
-				return Datum{}, &ExecError{Code: "22023",
-					Message: `regexp_substr() does not support the "global" option`}
-			}
-			window, so, eo, ok, merr := regexpInstrSubstrLocate(strD.StringValue(), patD.StringValue(), flags, goFlags, int(start), int(n), int(subexpr))
-			if merr != nil {
-				return Datum{}, merr
-			}
-			if !ok {
-				return NullDatum, nil
-			}
-			return NewStringDatum(window[so:eo]), nil
 		}
 
 	// ── Type conversion functions (M0097-0005) ────────────────────────────
@@ -18866,18 +17908,22 @@ func evalSubstr(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, erro
 		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "substr first argument must be text"}
 	}
 	if fromArg.Kind != KindInt {
-		// SQL-standard regex form: SUBSTRING(str FROM pattern) with a TEXT
-		// pattern rather than an integer start position. PG resolves this via
-		// overload resolution on the static argument type (int4 vs text); goopg's
-		// eval-time Kind check plays the same role. Only the 2-arg FROM-only form
-		// is valid here — a 3-arg call with a text pattern isn't a real PG form
-		// (PG's grammar has no FROM-pattern-FOR-count overload), so it falls
-		// through to the same error as today. M0134-0061.
-		if len(x.Args) == 2 && fromArg.Kind == KindString {
-			if src.Kind != KindString {
-				return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "substr first argument must be text"}
+		// substring(text from pattern), and substring(text similar pattern
+		// escape escape), which is substring(text from similar_to_escape(...)).
+		// goopg tells them from the form with numbers by the kind of the value.
+		if fromArg.Kind == KindString && src.Kind == KindString {
+			pattern := coerceBpcharArgDatum(x.Args[1], fromArg).StringValue()
+			if len(x.Args) == 3 {
+				esc, err := evalExprSlot(x.Args[2], slot, ctx)
+				if err != nil || esc.IsNull() {
+					return NullDatum, err
+				}
+				if pattern, err = similarToEscape(pattern, esc.StringValue()); err != nil {
+					err.(*ExecError).Context = `SQL function "substring" statement 1`
+					return NullDatum, err
+				}
 			}
-			return evalSubstrRegex(src.StringValue(), fromArg.StringValue(), x.Pos())
+			return regexSubstring(ctx, coerceBpcharArgDatum(x.Args[0], src).StringValue(), pattern)
 		}
 		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "substr second argument must be integer"}
 	}
@@ -19030,47 +18076,6 @@ func evalOverlay(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, err
 	}
 
 	return mkResult(part1 + r + part2), nil
-}
-
-// evalSubstrRegex implements the SQL-standard regex form of SUBSTRING —
-// `SUBSTRING(str FROM pattern)` where pattern is POSIX-regex text, not an
-// integer start position. Mirrors upstream's `textregexsubstr`
-// (postgres/src/backend/utils/adt/regexp.c:583-627): compile the pattern
-// (REG_ADVANCED upstream; here via the shared pgPatternToGoRE2 + regexp.Compile
-// path already used by evalPOSIXRegex and friends), execute with nmatch=2 (Go:
-// FindStringSubmatchIndex). If the pattern has a parenthesized subexpression
-// (re_nsub > 0), the result is ALWAYS taken from that subexpression's match —
-// even when it didn't participate in an otherwise-successful overall match
-// (upstream's own comment: `'foo(bar)?'` matches `'foo'` overall but the
-// subexpression doesn't participate, so `so < 0 || eo < 0` and the function
-// returns NULL, not the whole match). Only when the pattern has NO
-// parenthesized subexpression at all does the whole match get returned.
-// M0134-0061.
-func evalSubstrRegex(src, pattern string, pos int) (Datum, error) {
-	goPattern := pgPatternToGoRE2(pattern)
-	re, err := regexp.Compile(goPattern)
-	if err != nil {
-		// No Pos: pure runtime evaluation (textregexsubstr,
-		// postgres/src/backend/utils/adt/regexp.c, has no errposition
-		// call). M0134-0070.
-		return Datum{}, &ExecError{Code: "2201B", Message: fmt.Sprintf("invalid regular expression: %v", err)}
-	}
-	loc := re.FindStringSubmatchIndex(src)
-	if loc == nil {
-		// Overall match failed: upstream's RE_execute returns no match → NULL.
-		return NullDatum, nil
-	}
-	// loc[0],loc[1] = whole match; loc[2],loc[3] = first subexpression (if any).
-	var so, eo int
-	if len(loc) >= 4 {
-		so, eo = loc[2], loc[3]
-	} else {
-		so, eo = loc[0], loc[1]
-	}
-	if so < 0 || eo < 0 {
-		return NullDatum, nil
-	}
-	return NewStringDatum(src[so:eo]), nil
 }
 
 // evalFloat8Timestamptz is to_timestamp(double precision), PG's
@@ -19233,43 +18238,7 @@ func isIdentContByte(c byte) bool {
 
 // formatTextArray formats a string slice as a PostgreSQL text array literal:
 // {elem1,"elem with spaces",...}. Elements needing quoting get double-quoted. M0097-0003.
-func formatTextArray(elems []string) string {
-	if len(elems) == 0 {
-		return "{}"
-	}
-	var sb strings.Builder
-	sb.WriteByte('{')
-	for i, e := range elems {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		// Quote the element if it contains special chars, spaces, commas, braces, or backslashes,
-		// or spells NULL (array_out quotes it so it reads back as text, not a null).
-		needsQuote := len(e) == 0 || strings.EqualFold(e, "NULL")
-		if !needsQuote {
-			for _, c := range e {
-				if c == '"' || c == ',' || c == '{' || c == '}' || c == '\\' || c == ' ' || c == '\t' {
-					needsQuote = true
-					break
-				}
-			}
-		}
-		if needsQuote {
-			sb.WriteByte('"')
-			for _, c := range e {
-				if c == '"' || c == '\\' {
-					sb.WriteByte('\\')
-				}
-				sb.WriteRune(c)
-			}
-			sb.WriteByte('"')
-		} else {
-			sb.WriteString(e)
-		}
-	}
-	sb.WriteByte('}')
-	return sb.String()
-}
+func formatTextArray(elems []string) string { return formatTextArrayWithNulls(elems, nil) }
 
 // formatTextArrayWithNulls renders a PostgreSQL text-array literal where
 // some elements may be NULL. NULL elements are rendered as the unquoted
@@ -19288,29 +18257,7 @@ func formatTextArrayWithNulls(elems []string, nulls []bool) string {
 			sb.WriteString("NULL")
 			continue
 		}
-		// Quote the element if it contains special chars, spaces, commas, braces, or backslashes,
-		// or spells NULL (array_out quotes it so it reads back as text, not a null).
-		needsQuote := len(e) == 0 || strings.EqualFold(e, "NULL")
-		if !needsQuote {
-			for _, c := range e {
-				if c == '"' || c == ',' || c == '{' || c == '}' || c == '\\' || c == ' ' || c == '\t' {
-					needsQuote = true
-					break
-				}
-			}
-		}
-		if needsQuote {
-			sb.WriteByte('"')
-			for _, c := range e {
-				if c == '"' || c == '\\' {
-					sb.WriteByte('\\')
-				}
-				sb.WriteRune(c)
-			}
-			sb.WriteByte('"')
-		} else {
-			sb.WriteString(e)
-		}
+		sb.WriteString(array.QuoteTextElem(e))
 	}
 	sb.WriteByte('}')
 	return sb.String()

@@ -2759,19 +2759,19 @@ a_expr:
 	   via buildSimilarTo (legacy buildSimilarTo parity). */
 	| a_expr SIMILAR TO a_expr %prec SIMILAR
 			{
-				$$ = buildSimilarTo(yylex, $1, $4, nil, $<p>2, false)
+				$$ = similarTo($1, $4, nil, $<p>2, false)
 			}
 	| a_expr SIMILAR TO a_expr ESCAPE a_expr %prec SIMILAR
 			{
-				$$ = buildSimilarTo(yylex, $1, $4, $6, $<p>2, false)
+				$$ = similarTo($1, $4, $6, $<p>2, false)
 			}
 	| a_expr NOT_LA SIMILAR TO a_expr %prec NOT_LA
 			{
-				$$ = buildSimilarTo(yylex, $1, $5, nil, $<p>2, true)
+				$$ = similarTo($1, $5, nil, $<p>2, true)
 			}
 	| a_expr NOT_LA SIMILAR TO a_expr ESCAPE a_expr %prec NOT_LA
 			{
-				$$ = buildSimilarTo(yylex, $1, $5, $7, $<p>2, true)
+				$$ = similarTo($1, $5, $7, $<p>2, true)
 			}
 
 	/* [NOT] LIKE / ILIKE [+ ESCAPE] — gram.y :15080ff. ESCAPE wraps the
@@ -3179,17 +3179,12 @@ c_expr:
    $3 straight through preserves the nil, which name_or_call deliberately
    does NOT do; matching legacy is what matters here. */
 func_expr_common_subexpr:
-	/* `SUBSTRING(str FROM pattern FOR escape)` is the SQL:1999 spelling of the
-	   SIMILAR form, and PG tells it apart from `FROM start FOR count` by
-	   overload resolution at plan time. goopg has no such machinery, so legacy
-	   constant-folds it when BOTH operands are string-or-NULL literals; the
-	   fold has to happen here for the same reason. */
 		SUBSTRING '(' substr_list ')'
-			{ $$ = substringCall(yylex, $<p>1, $3) }
+			{ $$ = specialFormCall($<p>1, "substring", $3) }
 	| SUBSTRING '(' expr_list ')'
-			{ $$ = plainCall(substringCall(yylex, $<p>1, $3)) }
+			{ $$ = plainCall(specialFormCall($<p>1, "substring", $3)) }
 	| SUBSTRING '(' a_expr SIMILAR a_expr ESCAPE a_expr ')'
-			{ $$ = substringSimilar(yylex, $<p>1, $3, $5, $7) }
+			{ $$ = specialFormCall($<p>1, "substring", []Expr{$3, $5, $7}) }
 	| OVERLAY '(' overlay_list ')'
 			{ $$ = specialFormCall($<p>1, "overlay", $3) }
 	| OVERLAY '(' expr_list ')'

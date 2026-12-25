@@ -149,10 +149,6 @@ func NewTypedStringLit(pos int, typ, value string) *TypedStringLit {
 	return &TypedStringLit{pos: pos, Type: typ, Value: value}
 }
 
-func NewSimilarToPattern(pos int, left, pattern, escape Expr, negate bool) *SimilarToPattern {
-	return &SimilarToPattern{pos: pos, Left: left, Pattern: pattern, Escape: escape, Negate: negate}
-}
-
 func NewCaseWhen(when, then Expr) CaseWhen { return CaseWhen{When: when, Then: then} }
 
 func NewCaseExpr(pos int, operand Expr, whens []CaseWhen, elseExpr Expr) *CaseExpr {

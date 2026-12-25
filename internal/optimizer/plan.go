@@ -3139,8 +3139,8 @@ type UnnestCol struct {
 	CastType string // cast each element to this type (e.g. "int4"), empty=no cast. M0097-0035.
 	// Wrapped: see SrfCol.Wrapped. M0118-0008.
 	Wrapped bool
-	// FuncName is the SQL function the unnest stands in for: string_to_table
-	// is unnest(string_to_array(...)), and EXPLAIN prints it under its own
+	// FuncName is the SQL function the unnest stands in for (splitTableFunc):
+	// string_to_table is unnest(string_to_array(...)), and EXPLAIN prints it under its own
 	// name with ArrExpr's arguments. "" for a plain unnest. M0149-0001h1a78f.
 	FuncName string
 	// ExplicitCast marks a CastType the SQL wrote over the unnest that

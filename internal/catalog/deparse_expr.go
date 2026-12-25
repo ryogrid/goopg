@@ -227,16 +227,6 @@ func OtherExprSQL(e parser.Expr, sql func(parser.Expr) string) (string, bool) {
 		return "(" + v.Op.String() + " " + sql(v.Operand) + ")", true
 	case *parser.ExtractExpr:
 		return "EXTRACT(" + sqlkeywords.QuoteIdentifier(v.Field) + " FROM " + sql(v.Source) + ")", true
-	case *parser.SimilarToPattern:
-		s := "(" + sql(v.Left)
-		if v.Negate {
-			s += " NOT"
-		}
-		s += " SIMILAR TO " + sql(v.Pattern)
-		if v.Escape != nil {
-			s += " ESCAPE " + sql(v.Escape)
-		}
-		return s + ")", true
 	case *parser.FieldSelect:
 		return "(" + sql(v.Arg) + ")." + sqlkeywords.QuoteIdentifier(v.Field), true
 	case *parser.ArraySubscriptExpr:

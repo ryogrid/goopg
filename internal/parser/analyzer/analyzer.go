@@ -1215,8 +1215,6 @@ func exprHasCall(e parser.Expr, match func(*parser.FuncCall) bool) bool {
 		return any(x.Left, x.Right)
 	case *parser.LikeEscapePattern:
 		return any(x.Pattern, x.Escape)
-	case *parser.SimilarToPattern:
-		return any(x.Left, x.Pattern)
 	case *parser.RowExpr:
 		return any(x.Elems...)
 	case *parser.ArraySubscriptExpr:

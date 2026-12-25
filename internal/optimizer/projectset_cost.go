@@ -78,15 +78,19 @@ func projectSetTlistRows(n *ProjectSet) float64 {
 		take(r)
 	}
 	for _, u := range n.UnnestCols {
-		if u.FuncName == "string_to_table" {
+		if u.FuncName != "" {
 			take(1000) // text_to_table's prorows; it has no support function
 			continue
 		}
 		// array_unnest_support: estimate_array_length of the argument.
 		take(float64(estimateArrayLength(u.ArrExpr)))
 	}
-	if len(n.RegexpMatchesCols) > 0 {
-		take(10) // regexp_matches' prorows
+	for _, rc := range n.RegexpMatchesCols { // the prorows of regexp_matches
+		if rc.FlagsExpr != nil {
+			take(10)
+		} else {
+			take(1)
+		}
 	}
 	for _, u := range n.UserSrfCols {
 		take(routineProRows(u.Routine))
@@ -214,7 +218,11 @@ func projectSetSRFOps(n *ProjectSet) (startup, perTuple float64) {
 		add(srfCallOps(args, 1))
 	}
 	for _, u := range n.UnnestCols {
-		add(srfCallOps([]Expr{u.ArrExpr}, 1))
+		args := []Expr{u.ArrExpr}
+		if split, ok := u.ArrExpr.(*FuncCall); ok && u.FuncName != "" {
+			args = split.Args // one function, not two
+		}
+		add(srfCallOps(args, 1))
 	}
 	for _, rc := range n.RegexpMatchesCols {
 		args := []Expr{rc.StringExpr, rc.PatternExpr}
