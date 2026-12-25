@@ -71,13 +71,9 @@ func multixactUpdaterIsKeyChanging(mxs *multixact.Store, xmax storage.Transactio
 // fkCheckDeferred reports whether fk's enforcement should be queued to COMMIT
 // instead of run immediately. It honours both the constraint's declared
 // DEFERRABLE INITIALLY {DEFERRED|IMMEDIATE} mode and any in-effect
-// SET CONSTRAINTS override on the session (0119-0004). Only a DEFERRABLE
-// constraint inside an explicit transaction can ever be deferred. With no
-// SET CONSTRAINTS in effect this reproduces the prior
-// `fk.Deferrable && fk.InitiallyDeferred && InExplicitTransaction()` predicate
-// exactly.
+// SET CONSTRAINTS override on the session (0119-0004).
 func fkCheckDeferred(ctx *Context, fk catalog.ForeignKey) bool {
-	if !fk.Deferrable || ctx.Session == nil || !ctx.Session.InExplicitTransaction() {
+	if !fk.Deferrable || !ctx.defersChecks() {
 		return false
 	}
 	if sess, ok := ctx.Session.(*BasicSession); ok {

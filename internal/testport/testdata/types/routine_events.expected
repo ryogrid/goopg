@@ -1,0 +1,564 @@
+-- Foreign keys, AFTER triggers and deferrable constraints of statements inside functions,
+-- procedures and DO: an error comes at the end of the statement and cannot be lost.
+\set SHOW_CONTEXT never
+create table p(a int primary key, b int);
+CREATE TABLE
+create table c(a int references p);
+CREATE TABLE
+create function f_void(int) returns void language sql as $$ insert into c values ($1) $$;
+CREATE FUNCTION
+create function f_side(int) returns int language sql as $$ insert into c values ($1); select 1 $$;
+CREATE FUNCTION
+create function f_ret(int) returns int language sql as $$ insert into c values ($1) returning a $$;
+CREATE FUNCTION
+create function f_set(int) returns setof int language sql as $$ insert into c values ($1); select 1 $$;
+CREATE FUNCTION
+create function f_setret(int) returns setof int language sql as $$ insert into c values ($1), ($1) returning a $$;
+CREATE FUNCTION
+create function pl_stmt(int) returns void language plpgsql as $$ begin insert into c values ($1); end $$;
+CREATE FUNCTION
+create function pl_into(int) returns int language plpgsql as $$ declare x int; begin insert into c values ($1) returning a into x; return x; end $$;
+CREATE FUNCTION
+create function pl_dyn(int) returns int language plpgsql as $$ begin execute 'insert into c values ($1)' using $1; return 1; end $$;
+CREATE FUNCTION
+create function pl_dyninto(int) returns int language plpgsql as $$ declare x int; begin execute 'insert into c values ($1), ($1) returning a' into x using $1; return x; end $$;
+CREATE FUNCTION
+create function pl_query(int) returns setof int language plpgsql as $$ begin return query insert into c values ($1) returning a; end $$;
+CREATE FUNCTION
+create function pl_loop(int) returns int language plpgsql as $$ declare x int; begin for x in insert into c values ($1) returning a loop raise notice 'row %', x; end loop; return 1; end $$;
+CREATE FUNCTION
+create function pl_cte(int) returns int language plpgsql as $$ declare x int; begin with w as (insert into c values ($1) returning a) select a into x from w; return x; end $$;
+CREATE FUNCTION
+create function pl_merge(int) returns void language plpgsql as $$ begin merge into c using (select $1 as a) s on c.a = s.a when not matched then insert values (s.a); end $$;
+CREATE FUNCTION
+create function pl_nested(int) returns void language plpgsql as $$ begin perform pl_stmt($1); end $$;
+CREATE FUNCTION
+create procedure sp(int) language sql as $$ insert into c values ($1) $$;
+CREATE PROCEDURE
+create procedure spo(inout x int) language sql as $$ insert into c values ($1); select 1 $$;
+CREATE PROCEDURE
+create procedure plp(int) language plpgsql as $$ begin insert into c values ($1); end $$;
+CREATE PROCEDURE
+select f_void(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select f_side(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select f_ret(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select f_set(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select * from f_set(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select f_setret(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select * from f_setret(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select pl_stmt(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select pl_into(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select pl_dyn(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select pl_dyninto(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select pl_query(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select * from pl_query(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select pl_loop(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select pl_cte(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select pl_merge(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select pl_nested(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select f_ret(g) from generate_series(1, 3) g;
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select f_side(g) from (values (1), (2)) v(g);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+call sp(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+call spo(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+call plp(1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+do $$ begin insert into c values (1); end $$;
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "p".
+select count(*) from c;
+ count 
+-------
+     0
+(1 row)
+
+insert into p select g, g from generate_series(1, 5) g;
+INSERT 0 5
+select f_ret(g) from generate_series(1, 3) g;
+ f_ret 
+-------
+     1
+     2
+     3
+(3 rows)
+
+select f_setret(4);
+ f_setret 
+----------
+        4
+        4
+(2 rows)
+
+select pl_dyninto(5);
+ pl_dyninto 
+------------
+          5
+(1 row)
+
+select a, count(*) from c group by a order by a;
+ a | count 
+---+-------
+ 1 |     1
+ 2 |     1
+ 3 |     1
+ 4 |     2
+ 5 |     2
+(5 rows)
+
+-- the parent's side
+do $$ begin delete from p where a = 1; end $$;
+ERROR:  update or delete on table "p" violates foreign key constraint "c_a_fkey" on table "c"
+DETAIL:  Key (a)=(1) is still referenced from table "c".
+do $$ begin update p set a = 100 where a = 2; end $$;
+ERROR:  update or delete on table "p" violates foreign key constraint "c_a_fkey" on table "c"
+DETAIL:  Key (a)=(2) is still referenced from table "c".
+create function del(int) returns void language sql as $$ delete from p where a = $1 $$;
+CREATE FUNCTION
+select del(3);
+ERROR:  update or delete on table "p" violates foreign key constraint "c_a_fkey" on table "c"
+DETAIL:  Key (a)=(3) is still referenced from table "c".
+select a from p order by a;
+ a 
+---
+ 1
+ 2
+ 3
+ 4
+ 5
+(5 rows)
+
+-- caught at the statement, whose work is undone; what comes after counts
+do $$
+begin
+  insert into p values (50, 0);
+  begin
+    insert into p values (51, 0);
+    insert into c values (99);
+    raise notice 'not reached';
+  exception when foreign_key_violation then
+    raise notice 'caught: %', sqlerrm;
+  end;
+  begin
+    perform pl_stmt(98);
+    raise notice 'not reached';
+  exception when foreign_key_violation then
+    raise notice 'caught in a call: %', sqlerrm;
+  end;
+  begin
+    execute 'insert into c values (97) returning a';
+    raise notice 'not reached';
+  exception when foreign_key_violation then
+    raise notice 'caught in execute';
+  end;
+  insert into c values (50);
+end $$;
+NOTICE:  caught: insert or update on table "c" violates foreign key constraint "c_a_fkey"
+NOTICE:  caught in a call: insert or update on table "c" violates foreign key constraint "c_a_fkey"
+NOTICE:  caught in execute
+DO
+select a from p where a >= 50;
+ a  
+----
+ 50
+(1 row)
+
+select a from c where a >= 50;
+ a  
+----
+ 50
+(1 row)
+
+-- ON DELETE and ON UPDATE actions
+create table cas(a int references p on delete cascade on update cascade);
+CREATE TABLE
+create table cas2(a int, b int);
+CREATE TABLE
+create function cas_del() returns trigger language plpgsql as $$ begin insert into cas2 values (old.a, 1); return null; end $$;
+CREATE FUNCTION
+create trigger cas_t after delete on cas for each row execute function cas_del();
+CREATE TRIGGER
+create table sn(a int references p on delete set null);
+CREATE TABLE
+create table sd(a int default 5 references p on delete set default);
+CREATE TABLE
+insert into p values (60, 0), (61, 0);
+INSERT 0 2
+insert into cas values (60), (61);
+INSERT 0 2
+insert into sn values (60);
+INSERT 0 1
+insert into sd values (60);
+INSERT 0 1
+do $$ begin delete from p where a = 60; end $$;
+DO
+create function upd(int, int) returns void language sql as $$ update p set a = $2 where a = $1 $$;
+CREATE FUNCTION
+select upd(61, 62);
+ upd 
+-----
+ 
+(1 row)
+
+select * from cas; select * from cas2; select * from sn; select * from sd;
+ a  
+----
+ 62
+(1 row)
+
+ a  | b 
+----+---
+ 60 | 1
+(1 row)
+
+ a 
+---
+  
+(1 row)
+
+ a 
+---
+ 5
+(1 row)
+
+-- user triggers
+create table t(i int);
+CREATE TABLE
+create table log(n int generated always as identity, m text);
+CREATE TABLE
+create function refuse() returns trigger language plpgsql as $$ begin if new.i < 0 then raise exception 'negative %', new.i; end if; insert into log(m) values (tg_name || ' ' || new.i); return null; end $$;
+CREATE FUNCTION
+create function trans() returns trigger language plpgsql as $$ begin insert into log(m) select tg_name || ' sum ' || sum(i) from t; if exists (select 1 from t where i = 13) then raise exception 'thirteen'; end if; return null; end $$;
+CREATE FUNCTION
+create trigger t_row after insert on t for each row execute function refuse();
+CREATE TRIGGER
+create trigger t_stmt after insert on t for each statement execute function trans();
+CREATE TRIGGER
+do $$ begin insert into t values (1), (2); insert into t values (-1); end $$;
+ERROR:  negative -1
+do $$ begin insert into t values (1), (2); insert into t values (13); end $$;
+ERROR:  thirteen
+do $$ begin begin insert into t values (1), (13); exception when raise_exception then raise notice 'caught: %', sqlerrm; end; insert into t values (3); end $$;
+NOTICE:  caught: thirteen
+DO
+create function ins_t(int) returns int language sql as $$ insert into t values ($1) returning i $$;
+CREATE FUNCTION
+select ins_t(-5);
+ERROR:  negative -5
+select ins_t(5);
+ ins_t 
+-------
+     5
+(1 row)
+
+select i from t order by i; select m from log order by n;
+ i 
+---
+ 3
+ 5
+(2 rows)
+
+      m       
+--------------
+ t_row 3
+ t_stmt sum 3
+ t_row 5
+ t_stmt sum 8
+(4 rows)
+
+-- a trigger that writes into a table with a foreign key
+create function to_c() returns trigger language plpgsql as $$ begin insert into c values (new.i); return new; end $$;
+CREATE FUNCTION
+create table w(i int);
+CREATE TABLE
+create trigger w_t before insert on w for each row execute function to_c();
+CREATE TRIGGER
+insert into w values (77);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_a_fkey"
+DETAIL:  Key (a)=(77) is not present in table "p".
+do $$ begin insert into w values (77); exception when foreign_key_violation then raise notice 'caught from a trigger'; end $$;
+NOTICE:  caught from a trigger
+DO
+insert into w values (50);
+INSERT 0 1
+select * from w; select count(*) from c where a = 77;
+ i  
+----
+ 50
+(1 row)
+
+ count 
+-------
+     0
+(1 row)
+
+-- a statement does not run the checks of the one around it
+create table u(i int unique deferrable);
+CREATE TABLE
+create function look() returns trigger language plpgsql as $$ begin perform 1 from u; insert into log(m) values ('look'); return new; end $$;
+CREATE FUNCTION
+create trigger u_t before update on u for each row execute function look();
+CREATE TRIGGER
+insert into u values (1), (2), (3);
+INSERT 0 3
+do $$ begin update u set i = 4 - i; end $$;
+DO
+select i from u order by i;
+ i 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+-- DEFERRABLE unique constraints that are not deferred
+create function dup() returns int language sql as $$ insert into u values (1); select 1 $$;
+CREATE FUNCTION
+do $$ begin perform dup(); exception when unique_violation then raise notice 'caught: %', sqlerrm; end $$;
+NOTICE:  caught: duplicate key value violates unique constraint "u_i_key"
+DO
+do $$ begin insert into u values (7), (7); exception when unique_violation then raise notice 'caught: %', sqlerrm; end $$;
+NOTICE:  caught: duplicate key value violates unique constraint "u_i_key"
+DO
+do $$ declare x int; begin for x in insert into u values (8), (8) returning i loop raise notice 'row %', x; end loop; exception when unique_violation then raise notice 'caught in a loop'; end $$;
+NOTICE:  caught in a loop
+DO
+select i from u order by i;
+ i 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+-- deferred constraints: at COMMIT in a block, else at the end
+create table du(i int unique deferrable initially deferred);
+CREATE TABLE
+create table dc(a int references p deferrable initially deferred);
+CREATE TABLE
+create function dt() returns trigger language plpgsql as $$ begin raise notice 'deferred trigger %', new.i; if new.i = 666 then raise exception 'bad'; end if; return null; end $$;
+CREATE FUNCTION
+create table dtr(i int);
+CREATE TABLE
+create constraint trigger dtr_ct after insert on dtr deferrable initially deferred for each row execute function dt();
+CREATE TRIGGER
+do $$ begin insert into du values (1); insert into du values (1); raise notice 'end'; end $$;
+NOTICE:  end
+ERROR:  duplicate key value violates unique constraint "du_i_key"
+DETAIL:  Key (i)=(1) already exists.
+do $$ begin insert into du values (1); raise notice 'before'; commit; raise notice 'after'; insert into du values (1); raise notice 'again'; commit; raise notice 'not reached'; end $$;
+NOTICE:  before
+NOTICE:  after
+NOTICE:  again
+ERROR:  duplicate key value violates unique constraint "du_i_key"
+DETAIL:  Key (i)=(1) already exists.
+select * from du;
+ i 
+---
+ 1
+(1 row)
+
+do $$ begin insert into dtr values (1); raise notice 'before'; commit; raise notice 'after'; insert into dtr values (2); raise notice 'end'; end $$;
+NOTICE:  before
+NOTICE:  deferred trigger 1
+NOTICE:  after
+NOTICE:  end
+NOTICE:  deferred trigger 2
+DO
+do $$ begin insert into dtr values (666); commit; raise notice 'not reached'; end $$;
+NOTICE:  deferred trigger 666
+ERROR:  bad
+do $$ begin insert into dc values (200); raise notice 'before'; commit; raise notice 'not reached'; end $$;
+NOTICE:  before
+ERROR:  insert or update on table "dc" violates foreign key constraint "dc_a_fkey"
+DETAIL:  Key (a)=(200) is not present in table "p".
+do $$ begin insert into dc values (201); insert into p values (201, 0); commit; insert into dc values (202); rollback; end $$;
+DO
+create procedure dproc() language plpgsql as $$ begin insert into dc values (203); commit; raise notice 'not reached'; end $$;
+CREATE PROCEDURE
+call dproc();
+ERROR:  insert or update on table "dc" violates foreign key constraint "dc_a_fkey"
+DETAIL:  Key (a)=(203) is not present in table "p".
+select * from dc;
+  a  
+-----
+ 201
+(1 row)
+
+do $$ begin insert into dc values (204); begin set constraints all immediate; exception when foreign_key_violation then raise notice 'caught by set constraints'; end; insert into p values (204, 0); end $$;
+NOTICE:  caught by set constraints
+DO
+do $$ begin insert into dc values (205); begin set constraints all immediate; exception when foreign_key_violation then raise notice 'caught by set constraints'; end; end $$;
+NOTICE:  caught by set constraints
+ERROR:  insert or update on table "dc" violates foreign key constraint "dc_a_fkey"
+DETAIL:  Key (a)=(205) is not present in table "p".
+do $$ begin set constraints all immediate; insert into dc values (206); exception when foreign_key_violation then raise notice 'immediate'; end $$;
+NOTICE:  immediate
+DO
+do $$ begin set constraints u_i_key deferred; insert into u values (1); delete from u where i = 1; insert into u values (1); end $$;
+DO
+select * from dc; select i from u order by i;
+  a  
+-----
+ 201
+ 204
+(2 rows)
+
+ i 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+insert into dc values (207);
+ERROR:  insert or update on table "dc" violates foreign key constraint "dc_a_fkey"
+DETAIL:  Key (a)=(207) is not present in table "p".
+insert into dc values (208)\; insert into p values (208, 0);
+INSERT 0 1
+INSERT 0 1
+insert into dc values (209)\; select 1;
+INSERT 0 1
+ERROR:  insert or update on table "dc" violates foreign key constraint "dc_a_fkey"
+DETAIL:  Key (a)=(209) is not present in table "p".
+insert into dc values (210)\; begin\; insert into p values (210, 0);
+INSERT 0 1
+BEGIN
+INSERT 0 1
+commit;
+COMMIT
+insert into dc values (211)\; begin\; select 1;
+INSERT 0 1
+BEGIN
+ ?column? 
+----------
+        1
+(1 row)
+
+commit;
+ERROR:  insert or update on table "dc" violates foreign key constraint "dc_a_fkey"
+DETAIL:  Key (a)=(211) is not present in table "p".
+select * from dc;
+  a  
+-----
+ 201
+ 204
+ 208
+ 210
+(4 rows)
+
+begin;
+BEGIN
+insert into dc values (212);
+INSERT 0 1
+savepoint x;
+SAVEPOINT
+do $$ begin set constraints all immediate; exception when foreign_key_violation then raise notice 'caught by set constraints'; end $$;
+NOTICE:  caught by set constraints
+DO
+insert into p values (212, 0);
+INSERT 0 1
+commit;
+COMMIT
+-- BEGIN keeps what the message has done
+insert into p values (300, 0)\; begin isolation level repeatable read;
+INSERT 0 1
+ERROR:  SET TRANSACTION ISOLATION LEVEL must be called before any query
+rollback;
+WARNING:  there is no transaction in progress
+ROLLBACK
+insert into p values (301, 0)\; begin\; insert into p values (302, 0);
+INSERT 0 1
+BEGIN
+INSERT 0 1
+commit;
+COMMIT
+select a from p where a >= 300;
+  a  
+-----
+ 301
+ 302
+(2 rows)
+
+select * from dtr;
+ i 
+---
+ 1
+ 2
+(2 rows)
+
+drop table w, t, log, u, du, dtr, dc, sn, sd, cas, cas2, c, p;
+DROP TABLE
+drop function f_void, f_side, f_ret, f_set, f_setret, pl_stmt, pl_into, pl_dyn, pl_dyninto, pl_query, pl_loop, pl_cte, pl_merge, pl_nested, del, upd, cas_del, refuse, trans, ins_t, to_c, look, dup, dt;
+DROP FUNCTION
+drop procedure sp, spo, plp, dproc;
+DROP PROCEDURE
+-- a check that waits for COMMIT does not make the query around it run to its end
+create table du(i int unique deferrable initially deferred); create sequence q;
+CREATE TABLE
+CREATE SEQUENCE
+create function f(int) returns int language plpgsql as $$ begin perform nextval('q'); insert into du values ($1); return $1; end $$;
+CREATE FUNCTION
+do $$ declare x int; begin select f(g) into x from generate_series(1,5) g; raise notice '% %', x, currval('q'); x := (select f(g) from generate_series(11,15) g limit 1); raise notice '% %', x, currval('q'); end $$;
+NOTICE:  1 1
+NOTICE:  11 2
+DO
+create function s() returns int language sql as $$ select f(g) from generate_series(21,25) g $$;
+CREATE FUNCTION
+select s(), currval('q');
+ s  | currval 
+----+---------
+ 21 |       3
+(1 row)
+
+select count(*) from du;
+ count 
+-------
+     3
+(1 row)
+
+drop table du; drop sequence q; drop function f, s;
+DROP TABLE
+DROP SEQUENCE
+DROP FUNCTION
