@@ -2,10 +2,10 @@ package executor
 
 import "github.com/goopg/goopg/internal/optimizer"
 
-// keepHashTables tells the hash joins under op, a SubPlan's operator, whether the
-// next Close is one of a rescan. A join then keeps its hash table where
-// ExecReScanHashJoin does: it is a single batch, and the build side reads no
-// parameter, so that the next run would build the same one.
+// keepHashTables tells the hash joins under op, the operator of a SubPlan or the right
+// side of a LATERAL join, whether the next Close is one of a rescan. A join then keeps
+// its hash table where ExecReScanHashJoin does: it is a single batch, and the build
+// side reads no parameter, so that the next run would build the same one.
 func keepHashTables(op Operator, keep bool) {
 	for {
 		switch o := op.(type) {

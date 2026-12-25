@@ -296,10 +296,8 @@ type foreignScanOp struct {
 	// side of a LATERAL join end their scans before they run them again.
 	ended   ForeignScanState
 	endedIn *Context
-	// owner is the SubPlan that the scan is in. It ends the scan when the statement
-	// does, as ExecutorEnd: until then a Close is one before the next run, whose Open
-	// is ExecReScanForeignScan.
-	owner *subPlanHandle
+	// owner ends the scan, if it is set; Close does not.
+	owner *foreignScanOwner
 
 	// borrowRows is set by markScanBorrowChain: whoever reads the scan is done
 	// with a row before it asks for the next one.

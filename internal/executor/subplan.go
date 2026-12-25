@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -63,32 +62,8 @@ type subPlanHandle struct {
 	opOpen    bool // op has been Opened and not yet Closed
 	built     bool // op is non-nil and usable
 	forExists bool // apply the lockRowsOp maxDrain=1 EXISTS optimisation
-	// foreign are the foreign scans of a plan whose operators stay, and scans those
-	// that have begun (foreignScanOp.owner).
-	foreign []*optimizer.ForeignScan
-	scans   []*foreignScanOp
-}
-
-// ownForeignScan returns the SubPlan of the running statement that has o in its
-// plan, which ends o from then on, or nil.
-func (c *Context) ownForeignScan(o *foreignScanOp) *subPlanHandle {
-	for _, h := range c.SubPlanHandles {
-		if slices.Contains(h.foreign, o.plan) {
-			h.scans = append(h.scans, o)
-			return h
-		}
-	}
-	return nil
-}
-
-func appendForeignScans(scans []*optimizer.ForeignScan, n optimizer.Node) []*optimizer.ForeignScan {
-	if scan, ok := n.(*optimizer.ForeignScan); ok && scan.Operation == optimizer.ForeignSelect {
-		return append(scans, scan)
-	}
-	for _, c := range optimizer.PlanChildren(n) {
-		scans = appendForeignScans(scans, c)
-	}
-	return scans
+	// foreign ends the foreign scans of a plan whose operators stay.
+	foreign foreignScanOwner
 }
 
 // subPlanExprVolatile reports whether expression e (recursively,
@@ -288,7 +263,7 @@ func getSubPlanHandle(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 		kind, cacheable := classifySubPlan(plan, ctx)
 		h = &subPlanHandle{plan: plan, kind: kind, cacheable: cacheable, forExists: forExists}
 		if kind != rescanRebuild {
-			h.foreign = appendForeignScans(nil, plan)
+			h.foreign.begin(ctx, appendForeignScans(nil, plan))
 		}
 		ctx.SubPlanHandles[key] = h
 	}
@@ -395,11 +370,7 @@ func (h *subPlanHandle) close() {
 		keepHashTables(h.op, false)
 		_ = h.op.Close()
 	}
-	for _, scan := range h.scans {
-		scan.owner = nil
-		_ = scan.end()
-	}
-	h.scans = nil
+	h.foreign.end()
 	h.op = nil
 	h.built = false
 	h.opOpen = false

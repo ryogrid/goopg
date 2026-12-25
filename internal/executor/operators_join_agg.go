@@ -412,6 +412,10 @@ type joinOp struct {
 	// `rows`/`idx` pair (and the never-repopulated `leftCTIDs`/`rowSourceLeft`
 	// side-channel that rode along with it) leave joinOp entirely.
 	latStream *lateralJoinStream
+	// latScans are the foreign scans of the right side of a LATERAL join, and
+	// latForeign ends them.
+	latScans   []*optimizer.ForeignScan
+	latForeign foreignScanOwner
 
 	// joinFilterRemoved is the stats.joinFilterRejected pointer handed by
 	// maybeInstrument; nil when EXPLAIN ANALYZE is not active. Incremented
@@ -2391,6 +2395,10 @@ func (o *joinOp) Close() error {
 	}
 	if o.plan.Algo == optimizer.JoinAlgoMerge {
 		outer, inner = inner, outer // ExecEndMergeJoin ends the inner one first
+	}
+	if o.plan.Lateral {
+		keepHashTables(o.right, false)
+		defer o.latForeign.end()
 	}
 	return cmp.Or(outer.Close(), inner.Close())
 }
