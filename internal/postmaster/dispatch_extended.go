@@ -73,7 +73,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 	if node == nil {
-		stmts, err := parser.Parse(query)
+		stmts, err := plans.parse(query)
 		if err != nil {
 			// CREATE/DROP/ALTER DATABASE and CREATE/DROP/ALTER ROLE are not
 			// parser grammar (same string-prefix wire-dispatch bypass the

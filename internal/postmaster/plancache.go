@@ -45,7 +45,7 @@ const (
 
 // planCache is the server-level cross-session plan cache. M0098-0005.
 type planCache struct {
-	params statementCache[paramTypes]
+	params statementCache[analyzedStmt]
 	// results has the columns of statements whose plan is not cached
 	// (resultDesc of CachedPlanSource), for Describe.
 	results statementCache[resultFields]
