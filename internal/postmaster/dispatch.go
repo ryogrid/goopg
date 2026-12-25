@@ -3862,6 +3862,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 		}
 	}
 	cur.tables = executor.FindCursorTables(ectx, op)
+	cur.uses = ectx.TakeLockedTables()
 	mctx := mmgr.Acquire(sessMctx, mmgr.KindStmt)
 	portal := &cursorPortal{op: op, ectx: newCursorContext(ectx, mctx), mctx: mctx}
 	// The portal outlives the DECLARE message, whose query context is

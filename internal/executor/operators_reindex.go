@@ -339,6 +339,9 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	if err := checkForeignDroppedColumn(idx.Table); err != nil {
 		return err
 	}
+	if err := checkIndexNotInUse(o.ctx, idx, "REINDEX INDEX"); err != nil {
+		return err
+	}
 	if idx == nil || idx.Method != "btree" || idx.Table == nil {
 		return nil
 	}

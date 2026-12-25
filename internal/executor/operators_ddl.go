@@ -6676,11 +6676,8 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 		return &ExecError{Code: "42P01", Pos: s.Pos(),
 			Message: fmt.Sprintf("relation %q does not exist", poc.Parent.String())}
 	}
-	// DDL-during-active-query guard: reject CREATE PARTITION OF while the parent
-	// table is being mutated by an active DML statement in this session. M0097-0023.
-	if bsess, ok2 := o.ctx.Session.(*BasicSession); ok2 && bsess.IsTableActive(parent.OID) {
-		return &ExecError{Code: "55006", Pos: s.Pos(),
-			Message: fmt.Sprintf(`cannot CREATE TABLE .. PARTITION OF %q because it is being used by active queries in this session`, poc.Parent.Name)}
+	if err := checkTableNotInUse(o.ctx, parent, "CREATE TABLE .. PARTITION OF"); err != nil {
+		return err
 	}
 	// Validate the partition.
 	if err := validatePartitionChild(s, parent); err != nil {
@@ -7930,6 +7927,9 @@ func routineCascadeDisplayName(r *catalog.Routine) string {
 // ordinary DROP TABLE keeps its historical non-blocking behaviour, held to
 // COMMIT/ROLLBACK inside an explicit transaction).
 func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table) error {
+	if err := checkTableNotInUse(o.ctx, tbl, "DROP TABLE"); err != nil {
+		return err
+	}
 	// AccessExclusiveLock on the table being dropped (transaction-scoped).
 	if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(tbl), lmgr.AccessExclusiveLock); err != nil {
 		if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
@@ -8124,6 +8124,9 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	switch catalog.TableRelkind(tbl) {
 	case "f", "v", "S":
 		return wrongRelkind(tbl, "cannot create index on relation \"%s\"")
+	}
+	if err := checkTableNotInUse(o.ctx, tbl, "CREATE INDEX"); err != nil {
+		return err
 	}
 	if s.Unique && !s.OnOnly && tbl.PartitionMethod != "" {
 		for _, part := range relationTree(o.ctx, tbl) {
@@ -8757,6 +8760,9 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 			}
 			return err
 		}
+		if err := checkIndexNotInUse(o.ctx, idx, "DROP INDEX"); err != nil {
+			return err
+		}
 		if !withParent[idx.OID] {
 			if err := o.dropIndexDependents(idx, s.Behavior); err != nil {
 				return err
@@ -9279,6 +9285,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			return err
 		}
+		if err := checkTableNotInUse(o.ctx, tbl, "ALTER TABLE"); err != nil {
+			return err
+		}
 		return o.enableDisableTrigger(tbl, s)
 	}
 	// Handle OWNER TO role — record the new owning role on the in-memory table so
@@ -9305,6 +9314,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		}
 		owner, err := o.resolveNewOwnerOID(s.OwnerTo, s.Pos())
 		if err != nil {
+			return err
+		}
+		if err := checkTableNotInUse(o.ctx, tbl, "ALTER TABLE"); err != nil {
 			return err
 		}
 		return o.changeTableOwner(tbl, owner)
@@ -9470,6 +9482,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 	} else if !locked {
 		// Dropped or replaced while the statement waited.
 		return o.execAlterTable(s)
+	}
+	if err := o.checkAlterTableIsSafe(s, tbl); err != nil {
+		return err
 	}
 	// ATSimplePermissions checks every action before the first is executed.
 	if tbl.View != nil && !tbl.IsMatView {
@@ -16256,7 +16271,10 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 			}
 			return &ExecError{Code: "42501", Pos: s.Pos(), Message: fmt.Sprintf("permission denied for %s %s", kind, tbl.Name)}
 		}
-		return checkForeignTruncate(o.ctx, tbl)
+		if err := checkForeignTruncate(o.ctx, tbl); err != nil {
+			return err
+		}
+		return checkTableNotInUse(o.ctx, tbl, "TRUNCATE")
 	}
 
 	var rels []*catalog.Table
@@ -20433,6 +20451,9 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	}
 	if !relationStillExists(o.ctx, tbl) {
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" does not exist", s.Name.String())}
+	}
+	if err := checkTableNotInUse(o.ctx, tbl, "REFRESH MATERIALIZED VIEW"); err != nil {
+		return err
 	}
 	// REFRESH without CONCURRENTLY on a non-populated matview is fine (it populates it).
 	// But CONCURRENTLY requires the matview to already be populated.
@@ -25019,6 +25040,42 @@ func (o *ddlOp) lockAlteredTable(s *parser.AlterTableStmt, tbl *catalog.Table) (
 		}
 	}
 	return true, nil
+}
+
+// checkAlterTableIsSafe is CheckAlterTableIsSafe for the table and those below it
+// that the actions reach. RENAME has no such check.
+func (o *ddlOp) checkAlterTableIsSafe(s *parser.AlterTableStmt, tbl *catalog.Table) error {
+	rename, recurse := true, false
+	for _, act := range s.Actions {
+		switch act.Kind {
+		case parser.AlterTableRenameTable, parser.AlterTableRenameColumn, parser.AlterTableRenameConstraint:
+			continue
+		case parser.AlterTableAddColumn, parser.AlterTableDropColumn, parser.AlterTableAlterColumnType,
+			parser.AlterTableAddCheck, parser.AlterTableDropConstraint, parser.AlterTableAddNotNull,
+			parser.AlterTableSetNotNull, parser.AlterTableDropNotNull, parser.AlterTableSetDefault,
+			parser.AlterTableDropDefault, parser.AlterTableSetStatistics, parser.AlterTableSetStorage,
+			parser.AlterTableSetExpression, parser.AlterTableDropExpression,
+			parser.AlterTableAddIdentity, parser.AlterTableSetIdentity, parser.AlterTableDropIdentity:
+			recurse = recurse || !s.Only
+		}
+		rename = false
+	}
+	if rename {
+		return nil
+	}
+	if err := checkTableNotInUse(o.ctx, tbl, "ALTER TABLE"); err != nil {
+		return err
+	}
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !recurse || !ok {
+		return nil
+	}
+	for _, child := range allDescendants(im, tbl, 0) {
+		if err := checkTableNotInUse(o.ctx, child, "ALTER TABLE"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // dropColumn is ALTER TABLE … DROP COLUMN's body. fromDependency marks a

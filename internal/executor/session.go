@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/access/transam"
@@ -102,7 +103,8 @@ type BasicSession struct {
 	deferredExclChecks  []DeferredExclusionCheck   // INITIALLY DEFERRED EXCLUDE checks (0119-0004)
 	constraintsAllMode  int8                       // SET CONSTRAINTS ALL: 0 unset, 1 DEFERRED, 2 IMMEDIATE (0119-0004)
 	constraintDeferral  map[string]bool            // SET CONSTRAINTS <name>: per-constraint override (0119-0004)
-	activeQueryTables   map[uint32]bool            // OIDs of tables currently in active DML (M0097-0023)
+	activeMu            sync.Mutex                 // guards activeQueryTables
+	activeQueryTables   map[uint32]int             // running statements that use a table, by its OID
 	statsSnapshot       *funcStatSnapshot          // per-txn cumulative-stats snapshot (M0118-0009 stats_fetch_consistency)
 	autocommitUndoScope bool                       // see NewAutocommitUndoSession / TracksDDLUndo (root-0024 residual, M0110-0001)
 	comboCIDs           transam.ComboCIDStore      // combo command ids of the transaction
@@ -857,24 +859,45 @@ func (s *BasicSession) RunSavepointUndosToDepth(depth int) bool {
 	return len(run) > 0
 }
 
-// MarkTableActive marks a table OID as currently being mutated by a DML
-// statement. Used by the DDL-during-active-query guard. M0097-0023.
+// MarkTableActive counts a running statement that uses the table (rd_refcnt), for
+// checkTableNotInUse. A parallel worker can run a statement of a function, too.
 func (s *BasicSession) MarkTableActive(oid uint32) {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
 	if s.activeQueryTables == nil {
-		s.activeQueryTables = make(map[uint32]bool)
+		s.activeQueryTables = make(map[uint32]int)
 	}
-	s.activeQueryTables[oid] = true
+	s.activeQueryTables[oid]++
 }
 
-// UnmarkTableActive clears the active-DML mark for a table OID.
+// UnmarkTableActive takes back one MarkTableActive.
 func (s *BasicSession) UnmarkTableActive(oid uint32) {
-	delete(s.activeQueryTables, oid)
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if n := s.activeQueryTables[oid]; n > 1 {
+		s.activeQueryTables[oid] = n - 1
+	} else {
+		delete(s.activeQueryTables, oid)
+	}
 }
 
-// IsTableActive reports whether a table OID is currently being mutated
-// by an active DML statement in this session.
+// triggerPendingOn is AfterTriggerPendingOnRel: a deferred trigger or check of a
+// foreign key waits for a row of the table. The queues of the unique and exclusion
+// constraints do not count: PG's have only the rows that may be duplicates.
+func (s *BasicSession) triggerPendingOn(oid uint32) bool {
+	return slices.ContainsFunc(s.deferredFKChecks, func(c DeferredFKCheck) bool {
+		if c.ref != nil {
+			return c.ref.row.OID == oid
+		}
+		return c.ChildOID == oid
+	}) || slices.ContainsFunc(s.deferredTrigEvents, func(e DeferredTriggerEvent) bool { return e.TableOID == oid })
+}
+
+// IsTableActive reports whether a running statement of this session uses the table.
 func (s *BasicSession) IsTableActive(oid uint32) bool {
-	return s.activeQueryTables[oid]
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	return s.activeQueryTables[oid] > 0
 }
 
 // MarkAccessedTempNamespace records that the transaction operated on a

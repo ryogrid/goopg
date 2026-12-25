@@ -41,8 +41,83 @@ func LockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 	return node, nil
 }
 
+// setLockedTables notes the tables that the executor opens for a plan: a
+// partitioned table that is only read is not among them, nor is a pruned partition.
+func (c *Context) setLockedTables(rels []optimizer.PlanRelation, pruned map[uint32]bool) {
+	c.lockedTables = nil
+	for _, r := range rels {
+		if r.Table.View != nil && !r.Table.IsMatView || !r.Write && r.Table.PartitionMethod != "" || r.Root != 0 && pruned[r.Table.OID] {
+			continue
+		}
+		c.lockedTables = append(c.lockedTables, r.Table.OID)
+		c.lockedTables = append(c.lockedTables, r.Indexes...)
+		if r.Write && r.Table.ForeignServerName == "" {
+			for _, idx := range c.Catalog.IndexesOnTable(r.Table, catalog.NamespaceDBOid(r.Table.DBOid)) {
+				c.lockedTables = append(c.lockedTables, idx.OID)
+			}
+		}
+	}
+}
+
+// TakeLockedTables returns those of the plan that LockPlan returned last. A cursor
+// keeps them: its statement does not hold them.
+func (c *Context) TakeLockedTables() []uint32 {
+	oids := c.lockedTables
+	c.lockedTables = nil
+	return oids
+}
+
+// HoldTables keeps the tables of the plan that LockPlan returned last in use until
+// release is called (checkTableNotInUse).
+func (c *Context) HoldTables() (release func()) {
+	s, ok := c.Session.(*BasicSession)
+	oids := c.TakeLockedTables()
+	if !ok || s == nil || len(oids) == 0 {
+		return func() {}
+	}
+	for _, oid := range oids {
+		s.MarkTableActive(oid)
+	}
+	return func() {
+		for _, oid := range oids {
+			s.UnmarkTableActive(oid)
+		}
+	}
+}
+
+// checkTableNotInUse is CheckTableNotInUse: a statement cannot take away or rewrite
+// a table that an open cursor or a statement around it reads.
+func checkTableNotInUse(ctx *Context, tbl *catalog.Table, stmt string) error {
+	if ctx.relationInUse(tbl.OID) {
+		return usedByActiveQueries(stmt, tbl.Name)
+	}
+	if s, ok := ctx.Session.(*BasicSession); ok && s != nil && s.triggerPendingOn(tbl.OID) {
+		return &ExecError{Code: "55006", Message: fmt.Sprintf("cannot %s \"%s\" because it has pending trigger events", stmt, tbl.Name)}
+	}
+	return nil
+}
+
+// checkIndexNotInUse is CheckTableNotInUse of an index. A table that is written has
+// all its indexes open.
+func checkIndexNotInUse(ctx *Context, idx *catalog.Index, stmt string) error {
+	if ctx.relationInUse(idx.OID) {
+		return usedByActiveQueries(stmt, idx.Name)
+	}
+	return nil
+}
+
+func (c *Context) relationInUse(oid uint32) bool {
+	s, ok := c.Session.(*BasicSession)
+	return ok && s != nil && s.IsTableActive(oid) || c.CursorUses != nil && c.CursorUses(oid)
+}
+
+func usedByActiveQueries(stmt, name string) error {
+	return &ExecError{Code: "55006", Message: fmt.Sprintf("cannot %s \"%s\" because it is being used by active queries in this session", stmt, name)}
+}
+
 func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, refresh func() error, replan func() (optimizer.Node, error)) (optimizer.Node, error) {
 	if ctx.BackendID == 0 && ctx.TxnLockBackendID == 0 {
+		ctx.lockedTables = nil
 		return node, nil
 	}
 	held := map[uint32]bool(nil)
@@ -93,6 +168,7 @@ func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 		// out of date, whatever happened to others.
 		epoch := ExclusiveLockEpoch()
 		if !added || epoch == ctx.LockEpoch {
+			ctx.setLockedTables(rels, pruned)
 			return node, nil
 		}
 		if held == nil {
@@ -112,6 +188,7 @@ func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 		rels = optimizer.PlanRelations(node)
 		if before != nil {
 			if keep, err := before.keepPlan(ctx, rels); err != nil || keep {
+				ctx.setLockedTables(rels, nil)
 				return first, err
 			}
 		}

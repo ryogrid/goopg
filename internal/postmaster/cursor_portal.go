@@ -327,6 +327,19 @@ func (c *connTxState) cursorRows() [][]string {
 	return rows
 }
 
+// cursorUses says whether an open cursor reads the table. A cursor that is held has
+// its rows, one that has given all of them still counts.
+func (c *connTxState) cursorUses(oid uint32) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, cur := range c.Cursors {
+		if !cur.held && slices.Contains(cur.uses, oid) {
+			return true
+		}
+	}
+	return false
+}
+
 // closeCursorPortals drops the portals of the given cursors.
 func closeCursorPortals(entries []*cursorEntry, abort bool) {
 	for _, e := range entries {

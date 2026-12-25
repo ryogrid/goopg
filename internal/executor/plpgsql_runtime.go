@@ -2669,6 +2669,8 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		}
 		var collected []forRow
 		outer := ctx.errContexts
+		release := func() {}
+		defer func() { release() }() // the loop is over its cursor
 		if err := ctx.inErrContext(at, func() error {
 			// Execute the query and collect rows.
 			parse := frame.parse
@@ -2693,6 +2695,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err != nil {
 				return err
 			}
+			release = ctx.HoldTables()
 			ctx.errContexts = outer // rows are fetched through a cursor
 			op, err := buildStatementScoped(plan)
 			if err != nil {
