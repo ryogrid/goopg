@@ -25106,7 +25106,7 @@ func formatExprForAttrdef(e parser.Expr) string {
 		if v.Operator != nil {
 			return v.OperatorSQL(args)
 		}
-		return FunctionNameSQL(v.Name) + "(" + FunctionArgsSQL(v, args) + ")"
+		return CallSQL(v, args)
 	case *parser.CastExpr:
 		return CastSQL(v, formatExprForAttrdef(v.Operand))
 	case *parser.UnaryOp:

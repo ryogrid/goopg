@@ -1365,7 +1365,14 @@ func roundIntervalDatumToTypmod(d Datum, typmod int64) (Datum, error) {
 	if err != nil {
 		return Datum{}, err
 	}
-	months, days, micros = datetime.AdjustIntervalForTypmod(months, days, micros, int32(typmod))
+	return adjustedInterval(months, days, micros, typmod, 0)
+}
+
+func adjustedInterval(months, days int32, micros, typmod int64, pos int) (Datum, error) {
+	months, days, micros, ok := datetime.AdjustIntervalForTypmod(months, days, micros, int32(typmod))
+	if !ok {
+		return Datum{}, &ExecError{Code: "22008", Pos: pos, Message: "interval out of range"}
+	}
 	return NewIntervalDatumFull(months, days, micros), nil
 }
 

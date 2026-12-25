@@ -39,16 +39,18 @@ func (p *parser) parseCreateFunctionTail(pos int, orReplace bool) (Stmt, error) 
 	if err != nil {
 		return nil, err
 	}
-	if _, err := p.expectKeyword(KwReturns); err != nil {
-		return nil, err
+	// Without RETURNS the output parameters make the result.
+	returns := p.cur().Kind == TokenKeyword && p.cur().Keyword == KwReturns
+	if returns {
+		p.advance()
 	}
 	// Accept optional SETOF modifier (set-returning functions). M0096-0007.
-	returnsSet := p.acceptIdentKeyword("setof")
+	returnsSet := returns && p.acceptIdentKeyword("setof")
 	returnsTable := false
 	var retType ColumnType
 	// RETURNS TABLE (col type, ...) — syntactic sugar for RETURNS SETOF RECORD
 	// with named OUT parameters. Append OUT params to args list. M0097-0028.
-	if !returnsSet && p.cur().Kind == TokenKeyword && p.cur().Keyword == KwTable {
+	if returns && !returnsSet && p.cur().Kind == TokenKeyword && p.cur().Keyword == KwTable {
 		p.advance() // consume TABLE
 		if !p.acceptSymbol("(") {
 			return nil, p.errAtCur("expected '(' after RETURNS TABLE")
@@ -87,7 +89,7 @@ func (p *parser) parseCreateFunctionTail(pos int, orReplace bool) (Stmt, error) 
 		// equivalent-but-divergent `OUT col ... RETURNS SETOF record`. The columns stay
 		// stored as trailing OUT args so the planner's OUT-column expansion is unchanged.
 		returnsTable = true
-	} else {
+	} else if returns {
 		var err error
 		retType, err = p.parseColumnType()
 		if err != nil {
@@ -689,7 +691,7 @@ func isSeparatorKeyword(k Keyword) bool {
 // "bit" of type "varying" — but PostgreSQL (gram.y func_type → Typename)
 // parses the pair as the single type `bit varying`. The set mirrors the
 // multi-word spellings parseColumnType/parseMultiWordTypeName/
-// parseIntervalColumnQualifier actually consume, so a rewind is always
+// parseIntervalQualifier actually consume, so a rewind is always
 // followed by a successful full-type parse (M0119-0006, deferral 74th slice).
 func isMultiWordTypeStart(nameTok string, next Token) bool {
 	switch strings.ToLower(nameTok) {
