@@ -1302,7 +1302,7 @@ func (o *indexOnlyScanOp) lookupRangeBounds() (lo, hi []byte, ok bool, err error
 	if optimizer.NullTestsContradict(o.plan.LeadingNullTest, o.plan.ExtraNullTests) {
 		return nil, nil, false, nil
 	}
-	col, found := o.ctx.Catalog.LookupColumn(o.plan.Table, o.plan.Index.Columns[0])
+	col, found := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index, 0)
 	if !found {
 		return nil, nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(),
 			Message: fmt.Sprintf("indexed column %q not found", o.plan.Index.Columns[0])}

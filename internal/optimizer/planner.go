@@ -14420,8 +14420,11 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		}
 		initExprs = append(initExprs, init)
 		aggCols = append(aggCols, sc)
-		// Without an index for the order the aggregation is usually cheaper.
-		if sq, isSub := init.(*SubqueryExpr); isSub && !minmaxPlanPresorted(sq.Plan) {
+		// Without an index for the order the aggregation is usually cheaper, and
+		// the index of an expression has to be read with its table.
+		arg, _ := resolveExpr(fc.Args[0], ctx)
+		_, isCol := arg.(*ColumnRef)
+		if sq, isSub := init.(*SubqueryExpr); isSub && (!minmaxPlanPresorted(sq.Plan) || !isCol && !isConstantExpr(arg)) {
 			byCost = true
 		}
 	}
@@ -14540,7 +14543,12 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 	// over a column like min(x + 1) — keeps the ordinary Aggregate path.
 	argCR, isColumn := argExpr.(*ColumnRef)
 	if !isColumn && !isConstantExpr(argExpr) {
-		return nil, SchemaColumn{}, false, nil
+		// An expression can be read in order from an index on it, which the path
+		// search finds.
+		if !slices.ContainsFunc(plannerIndexes(cat, tbl), func(idx *catalog.Index) bool { return slices.Contains(idx.Columns, "") }) {
+			return nil, SchemaColumn{}, false, nil
+		}
+		searchOnly = true
 	}
 	// Hoisted so the column and constant branches (below) can both assign them
 	// and the shared top-level wrap can read them.
@@ -14595,12 +14603,13 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 	if searchOnly {
 		// A partitioned parent (M0148-0001c3a5 (a)) or a foreign table: only the subquery the
 		// path search plans over the appendrel, presorted, or no rewrite.
-		if !isColumn {
+		if isColumn {
+			colType = argCR.Type
+			if col, ok := cat.LookupColumn(tbl, argCR.Name); ok {
+				colType = col.Type
+			}
+		} else if colType = exprType(argExpr); colType.Name == "" || isConstantExpr(argExpr) {
 			return nil, SchemaColumn{}, false, nil
-		}
-		colType = argCR.Type
-		if col, ok := cat.LookupColumn(tbl, argCR.Name); ok {
-			colType = col.Type
 		}
 		planned, presorted, ok := planMinMaxSubqueryViaSearch(s, ctx, cat, fc.Args[0], isMax)
 		if ok && !presorted && ctx.settings.EnableSort {
