@@ -27,6 +27,7 @@ package optimizer
 //     scan that drops a column the query reads returns wrong rows.
 
 import (
+	"slices"
 	"sort"
 	"math"
 
@@ -317,7 +318,7 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 			clauses, bound = rng, skip+1
 		}
 	}
-	if !indexUnboundKeysNotNull(tbl, idx, bound) {
+	if !indexUnboundKeysNotNull(tbl, idx, bound) && !predicateExcludesNulls(cat, tbl, idx, bound) {
 		return nil, false
 	}
 	used := make(map[Expr]bool, len(clauses))
@@ -358,6 +359,30 @@ func conjunctsNotImplied(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.I
 		}
 	}
 	return out
+}
+
+// predicateExcludesNulls reports whether the predicate of a partial index implies
+// that its columns from bound on are not NULL: then it lacks no entry of a row
+// that the predicate admits.
+func predicateExcludesNulls(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, bound int) bool {
+	if !idx.HasPredicate {
+		return false
+	}
+	pred, err := ResolveIndexPredicateOf(cat, idx, tbl)
+	if err != nil || pred == nil {
+		return false
+	}
+	for _, name := range idx.Columns[bound:] {
+		at := slices.IndexFunc(tbl.Columns, func(c catalog.Column) bool { return c.Name == name })
+		if at < 0 {
+			return false
+		}
+		col := tbl.Columns[at]
+		if !col.NotNull && !predicateImpliedBy(pred, &IsNullExpr{Operand: &ColumnRef{Index: at, Name: name, Type: col.Type}, Negated: true}) {
+			return false
+		}
+	}
+	return true
 }
 
 // partialIndexOnlyInputs corrects the selectivity and the number of filter
