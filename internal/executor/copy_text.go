@@ -447,10 +447,8 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 		return roundTimeDatumToPrecision(NewTimeTZDatum(ts, offsetSecs), timeColumnPrecision(t)), nil
 	case "numeric", "decimal":
 		text := string(raw)
-		// M0058-0003: int64 fast path for integer-valued NUMERIC. The
-		// HammerDB COPY stream is overwhelmingly small integers since
-		// all integer columns are typed NUMERIC.
-		if v, scale, ok := parseNumericFast(text); ok {
+		// M0058-0003: int64 fast path for NUMERIC of a usual size.
+		if v, scale, ok := parseNumericFastScale(text, -1); ok {
 			return Datum{Kind: KindNumeric, Int: v, Scale: scale}, nil
 		}
 		// Validate the text is a valid numeric literal before

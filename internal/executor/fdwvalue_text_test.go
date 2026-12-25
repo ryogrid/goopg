@@ -69,7 +69,20 @@ func TestForeignInputServerText(t *testing.T) {
 			ct = typ(name)
 		}
 		in := NewForeignInput(ctx, []catalog.Column{{Name: "c", Type: ct}})
+		// assigned compares Datum, for a value of the session, with store.
+		assigned := func(d Datum) {
+			short, err := in.Datum(0, d)
+			long, longErr := in.store(0, d)
+			if !reflect.DeepEqual(short, long) || !reflect.DeepEqual(err, longErr) {
+				t.Errorf("%s: %#v is assigned as %#v %v, the long way %#v %v", name, d, short, err, long, longErr)
+			}
+		}
 		check := func(text string, must bool) {
+			if ct.Name == "varchar" || ct.Name == "bpchar" || ct.Name == "text" {
+				assigned(NewStringDatum(text))
+			} else if d, err := evalCast(NewStringDatum(text), ct.Name, 0, ctx); err == nil {
+				assigned(d)
+			}
 			short, ok := in.serverText(0, []byte(text))
 			if !ok {
 				if must {

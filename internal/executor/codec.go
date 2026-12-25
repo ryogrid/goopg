@@ -93,8 +93,8 @@ func NullBitmapPG(row Row) []byte {
 func encodeRowPGCtx(cols []catalog.Column, row Row, ctx *Context, pos int) ([]byte, error) {
 	out := make([]byte, 0, 256)
 	off := 0
-	for i, c := range cols {
-		d := row[i]
+	for i := range cols {
+		c, d := &cols[i], row[i]
 		if d.IsNull() {
 			continue
 		}
@@ -128,10 +128,10 @@ func encodeRowPGCtx(cols []catalog.Column, row Row, ctx *Context, pos int) ([]by
 		if !packableShortColumn(c, buf) {
 			off = alignPhysicalPGOffset(off, physicalPGTypeAlign(c.Type))
 		}
-		for len(out) < off+len(buf) {
+		for len(out) < off {
 			out = append(out, 0)
 		}
-		copy(out[off:off+len(buf)], buf)
+		out = append(out, buf...)
 		off += len(buf)
 	}
 	return out, nil
@@ -147,7 +147,7 @@ func encodeRowPGCtx(cols []catalog.Column, row Row, ctx *Context, pos int) ([]by
 // storage-blind peek, but a genuinely STORAGE=PLAIN custom type would
 // pack where PG aligns (placement-only divergence, same class as the
 // 'p'-varlena note in the D-09 design).
-func effectiveAttStorage(col catalog.Column) byte {
+func effectiveAttStorage(col *catalog.Column) byte {
 	switch strings.ToLower(col.Storage) {
 	case "plain":
 		return 'p'
@@ -171,14 +171,8 @@ func isShortVarlenaHeader(buf []byte) bool {
 // packableShortColumn is D-09's `att_align_datum`: true iff this value
 // must skip alignment on encode — varlena-kind, packable storage, and
 // actually carrying a short header.
-func packableShortColumn(col catalog.Column, buf []byte) bool {
-	if !pgPhysicalTypeIsVarlena(col.Type) {
-		return false
-	}
-	if effectiveAttStorage(col) == 'p' {
-		return false
-	}
-	return isShortVarlenaHeader(buf)
+func packableShortColumn(col *catalog.Column, buf []byte) bool {
+	return isShortVarlenaHeader(buf) && pgPhysicalTypeIsVarlena(col.Type) && effectiveAttStorage(col) != 'p'
 }
 
 func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
@@ -964,6 +958,12 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		// would emit "0" for a KindString (M0111-0002). The text is then the
 		// input to numeric_in's port, so no precision is lost that the Datum
 		// was carrying.
+		if d.Kind == KindInt {
+			return varlenaBytes(nodes.NumericBodyFromInt64(d.Int, 0)), nil
+		}
+		if d.Kind == KindNumeric && d.Flags == 0 && d.Scale >= 0 {
+			return varlenaBytes(nodes.NumericBodyFromInt64(d.Int, int(d.Scale))), nil
+		}
 		s, err := coerceTextLikeDatum(t, d)
 		if err != nil {
 			return nil, err

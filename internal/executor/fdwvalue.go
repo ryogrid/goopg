@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -285,6 +286,38 @@ func (in *ForeignInput) Datum(i int, d Datum) (Datum, error) {
 		}
 	case foreignInputInt8:
 		if d.Kind == KindInt {
+			return d, nil
+		}
+	case foreignInputInt4:
+		if d.Kind == KindInt && d.Int == int64(int32(d.Int)) {
+			return d, nil
+		}
+	case foreignInputInt2:
+		if d.Kind == KindInt && d.Int == int64(int16(d.Int)) {
+			return d, nil
+		}
+	case foreignInputNumeric:
+		if d.Kind == KindNumeric && d.Flags == 0 && len(in.cols[i].Type.Args) == 0 {
+			return d, nil
+		}
+	case foreignInputVarchar:
+		if args := in.cols[i].Type.Args; d.Kind == KindString && (len(args) == 0 || int64(utf8.RuneCountInString(d.StringValue())) <= args[0]) {
+			return d, nil
+		}
+	case foreignInputBpchar:
+		if d.Kind == KindString && int64(utf8.RuneCountInString(d.StringValue())) <= in.cols[i].Type.Args[0] {
+			return NewStringDatum(catalog.PadBpchar(in.cols[i].Type, d.StringValue())), nil
+		}
+	case foreignInputTimestamp:
+		if d.Kind == KindTime && d.TimeSub == 0 {
+			return d, nil
+		}
+	case foreignInputTimestamptz:
+		if d.Kind == KindTime && d.TimeSub == TimeSubTimestampTZ && d.Int != math.MaxInt64 && d.Int != math.MinInt64 {
+			return d, nil
+		}
+	case foreignInputDate:
+		if d.IsDate() {
 			return d, nil
 		}
 	}

@@ -6431,6 +6431,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			return numericFromInt(d.Int), nil
 		case KindString:
 			s := strings.TrimSpace(d.StringValue())
+			if v, scale, ok := parseNumericFastScale(s, -1); ok {
+				return NewNumericInt64Datum(v, scale), nil
+			}
 			// NaN and Infinity (including abbreviated forms) are valid numeric special values.
 			if special, ok := numericSpecialDatum(s); ok {
 				return special, nil

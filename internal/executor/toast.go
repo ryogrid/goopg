@@ -259,7 +259,7 @@ func toastDatum(ctx *Context, rel storage.RelFileNode, col catalog.Column, d Dat
 		}
 		data = []byte(text)
 	}
-	if effectiveAttStorage(col) == 'p' {
+	if effectiveAttStorage(&col) == 'p' {
 		return d, false, nil
 	}
 	// PG's toast_tuple_try_compression: before pushing an oversized
@@ -346,7 +346,7 @@ func toastWidest(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, r
 	widest, size := -1, 13 // the size of a pointer
 	for i, col := range cols {
 		d := row[i]
-		if d.IsNull() || d.Kind == KindToastPointer || !pgPhysicalTypeIsVarlena(col.Type) || effectiveAttStorage(col) == 'p' {
+		if d.IsNull() || d.Kind == KindToastPointer || !pgPhysicalTypeIsVarlena(col.Type) || effectiveAttStorage(&col) == 'p' {
 			continue
 		}
 		enc, err := encodeValuePGCtx(col.Type, d, ctx, 0)

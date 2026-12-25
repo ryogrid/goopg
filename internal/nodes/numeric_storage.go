@@ -41,6 +41,40 @@ func NumericBodyFromText(text string) ([]byte, error) {
 	return full[4:], nil
 }
 
+// NumericBodyFromInt64 is NumericBodyFromText for mant / 10^scale, scale >= 0.
+func NumericBodyFromInt64(mant int64, scale int) []byte {
+	v := numericVar{negative: mant < 0, dscale: scale}
+	u := uint64(mant)
+	if mant < 0 {
+		u = -u
+	}
+	var buf [6]int16 // 19 digits and up to 3 zeros after them
+	n := len(buf)
+	put := func(d uint64) {
+		n--
+		buf[n] = int16(d)
+	}
+	// The last base-10000 digit holds the decimal digits that do not fill one.
+	switch scale % numericDecDigits {
+	case 1:
+		put(u % 10 * 1000)
+		u /= 10
+	case 2:
+		put(u % 100 * 100)
+		u /= 100
+	case 3:
+		put(u % 1000 * 10)
+		u /= 1000
+	}
+	for ; u > 0; u /= 10000 {
+		put(u % 10000)
+	}
+	v.digits = buf[n:]
+	v.weight = len(v.digits) - 1 - (scale+numericDecDigits-1)/numericDecDigits
+	v.strip()
+	return v.varlena()[4:]
+}
+
 // NumericTextFromBody inverts NumericBodyFromText, rendering the canonical
 // numeric_out text (sign included; a NUMERIC_SPECIAL renders as NaN /
 // Infinity / -Infinity).
