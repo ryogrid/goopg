@@ -203,6 +203,9 @@ type plpgsqlFrame struct {
 	parts map[*plpgsql.PartAssignStmt]*optimizer.Part
 	// locals are the variables of nested blocks and of loops, by their declaration or loop.
 	locals map[any]*plVariable
+	// loweredExprs are kept for loops, after evaluated expressions.
+	loweredExprs map[parser.Expr]*loweredExpr
+	evaluated    int
 	// found is the PL/pgSQL special FOUND boolean for this frame. It is set
 	// by SQL-issuing statements (PERFORM, SELECT INTO, embedded DML, …) to
 	// whether the underlying query produced at least one row, and read via a
@@ -3198,7 +3201,7 @@ func evalPLpgSQLTyped(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (d Datum
 		return d, nil, t, err
 	}
 	frame.bindCatalog(ctx)
-	pe, err = lowerPLpgSQLExpr(e, frame)
+	pe, err = frame.lowered(e)
 	if err != nil {
 		// A sublink nested below the expression root (EXISTS(...), IN
 		// (subquery), or a non-root scalar subquery) cannot be lowered to
@@ -3517,6 +3520,11 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			// M0097-composite.
 			if x.Schema == "" {
 				varName := x.Table
+				if !frame.isTriggerRow(varName) {
+					if slot, ok := frame.fieldCell(frame.variable(varName), x.Column); ok {
+						return &optimizer.ColumnRef{Index: slot, Name: x.Column, Type: frame.types[slot]}, nil
+					}
+				}
 				if fields := frame.fieldsOf(varName); len(fields) > 0 {
 					colName := x.Column
 					for i, f := range fields {
@@ -3526,7 +3534,7 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 								break
 							}
 							typ, row := declaredFieldType(nil, f), ""
-							if _, ok := catalog.CompositeColumns(frame.cat, typ); ok {
+							if !typ.IsArray && catalog.RowTypeColumns(frame.cat, typ) != nil {
 								row = typ.Name
 							}
 							null := func() (optimizer.Expr, error) {

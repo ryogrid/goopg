@@ -29,7 +29,7 @@ func compositeCastTarget(ctx *Context, targetType string) ([]catalog.Column, boo
 	base := compositeFieldBaseTypeName(targetType)
 	// TypeNameToOID falls back to text for a name it does not know, so a
 	// built-in is a name mapping elsewhere (or text itself).
-	if oid := catalog.TypeNameToOID(base); oid != catalog.OIDText || base == "text" {
+	if oid := catalog.TypeNameToOID(base); oid != catalog.OIDText || base == "text" || base == "record" {
 		return nil, false
 	}
 	return catalog.OwnCompositeColumns(ctxPlanCatalogBase(ctx), catalog.Type{Name: targetType})

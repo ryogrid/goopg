@@ -1493,7 +1493,7 @@ func routineRow(cat Catalog, r *Routine, out []Column) []Column {
 // a table can have the name.
 func RowTypeColumns(cat Catalog, t Type) []Column {
 	// TypeNameToOID gives text for a name it does not know.
-	if name := t.Name; name == "" || name == "text" || TypeNameToOID(name) != OIDText {
+	if name := t.Name; name == "" || name == "text" || name == "record" || TypeNameToOID(name) != OIDText {
 		return nil
 	}
 	comp, _ := CompositeColumns(cat, t)
