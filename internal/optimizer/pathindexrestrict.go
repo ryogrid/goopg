@@ -28,6 +28,7 @@ package optimizer
 // range or SAOP column is not built yet — ledgered.
 
 import (
+	"maps"
 	"sort"
 	"strings"
 
@@ -77,7 +78,7 @@ func (s *searchCtx) addRestrictionIndexPaths(cat catalog.Catalog) {
 			if !idx.HasStorage() {
 				continue
 			}
-			if s.addOneRestrictionIndexPath(cat, rel, tbl, idx, conjuncts, colExprs, relPages, relTuples, totalPages) {
+			if s.addRestrictionPathsOf(cat, rel, tbl, idx, conjuncts, colExprs, relPages, relTuples, totalPages) {
 				added = true
 			}
 		}
@@ -85,6 +86,30 @@ func (s *searchCtx) addRestrictionIndexPaths(cat catalog.Catalog) {
 			setCheapest(rel)
 		}
 	}
+}
+
+// addRestrictionPathsOf adds the index path for one index, with its expression keys
+// when the conditions have them.
+func (s *searchCtx) addRestrictionPathsOf(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
+	conjuncts []Expr, colExprs map[string]Expr, relPages int64, relTuples, totalPages float64) bool {
+	if v := newExprKeyView(cat, tbl, idx, rel.baseLeaf, conjuncts); v != nil {
+		ordered := colExprs
+		if colExprs != nil {
+			ordered = maps.Clone(colExprs)
+			if r, ok := s.baseRelIndex2(rel.Relids); ok && rel.memberKeys == nil {
+				for i := range idx.Columns {
+					if e, ok := queryPathkeyOfIndexExpr(cat, tbl, idx, i, s.queryPathkeys, s.relInfos[r].sourceIdx); ok {
+						ordered[v.index.Columns[i]] = e
+					}
+				}
+			}
+			addConstEquated(ordered, v.conjuncts)
+		}
+		if s.addOneRestrictionIndexPath(cat, rel, v.table, v.index, v, v.conjuncts, ordered, relPages, relTuples, totalPages) {
+			return true
+		}
+	}
+	return s.addOneRestrictionIndexPath(cat, rel, tbl, idx, nil, conjuncts, colExprs, relPages, relTuples, totalPages)
 }
 
 // restrictionEqualityPrefix binds `idx`'s gapless leading prefix to the local
@@ -148,7 +173,7 @@ func restrictionEqualityOn(cat catalog.Catalog, tbl *catalog.Table, idx *catalog
 // prefix, or an unbound key column that may hold NULLs (the byte-key btree
 // keeps no NULL-keyed entry — indexSkipNullSafe).
 func restrictionSkipRun(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr) ([]indexPathClause, int) {
-	if !isBTreeIndex(idx) || len(idx.Columns) < 2 {
+	if !isBTreeIndex(idx) || len(idx.Columns) < 2 || hasExprKeyColumn(idx) {
 		return nil, 0
 	}
 	if restrictionEqualityOn(cat, tbl, idx, 0, conjuncts) != nil {
@@ -194,7 +219,7 @@ func restrictionSkipRun(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.In
 // against the bounds, so neither the skipped nor the range column may be an
 // interval (its key does not decode).
 func restrictionSkipRange(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr) ([]indexPathClause, int) {
-	if !isBTreeIndex(idx) || idx.DeclaredHash || len(idx.Columns) < 2 {
+	if !isBTreeIndex(idx) || idx.DeclaredHash || len(idx.Columns) < 2 || hasExprKeyColumn(idx) {
 		return nil, 0
 	}
 	for pos := 0; pos < len(idx.Columns); pos++ {
@@ -550,7 +575,7 @@ func restrictionNullTestOnColumn(idx *catalog.Index, pos int, conjuncts []Expr) 
 		kind := IndexNullTestIsNull
 		if nt.Negated {
 			kind = IndexNullTestIsNotNull
-		} else if !catalog.IndexHasNullKeyedEntries(idx) {
+		} else if !indexHasNullEntries(idx) {
 			continue
 		}
 		return &indexPathClause{indexCol: pos, local: conj, nullTest: kind}
@@ -789,8 +814,9 @@ func restrictionIndexSelectivity(tbl *catalog.Table, idx *catalog.Index, clauses
 }
 
 // addOneRestrictionIndexPath builds the equality-prefix path for one index, or
-// declines. Returns whether a path was added.
-func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
+// declines. Returns whether a path was added. tbl, idx and conjuncts are those of
+// view, when there is one.
+func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index, view *exprKeyView,
 	conjuncts []Expr, colExprs map[string]Expr, relPages int64, relTuples, totalPages float64) bool {
 	if idx == nil || len(idx.Columns) == 0 {
 		return false
@@ -799,7 +825,7 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 	// predicate (PG's `predOK`, check_index_predicates in indxpath.c) — the
 	// bitmap producer's partialPredicateProvenBy. An unproven one would
 	// silently drop the rows it does not index (M0146-0060).
-	if !partialIndexUsable(cat, tbl, idx, conjuncts) {
+	if view == nil && !partialIndexUsable(cat, tbl, idx, conjuncts) {
 		return false
 	}
 	clauses := restrictionEqualityPrefix(cat, tbl, idx, conjuncts)
@@ -977,6 +1003,10 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 			boundSel = 1
 		}
 	}
+	named := idx
+	if view != nil {
+		clauses, named = view.leave(clauses), view.of
+	}
 	qpquals := localQualOpCount(rel.baseLeaf) - indexClausesEvalOps(clauses)
 	if qpquals < 0 {
 		qpquals = 0
@@ -1009,7 +1039,7 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 		Rows:          rel.Rows,
 		Cost:          cost,
 		Pathkeys:      keys,
-		IndexInfo:     idx,
+		IndexInfo:     named,
 		IndexScanDir:  dir,
 		IndexClauses:  clauses,
 		RequiredOuter: 0,
@@ -1054,7 +1084,7 @@ func indexUnboundKeysNullSafe(tbl *catalog.Table, idx *catalog.Index, bound int,
 	if tbl == nil || idx == nil {
 		return false
 	}
-	if catalog.IndexHasNullKeyedEntries(idx) {
+	if indexHasNullEntries(idx) {
 		return true
 	}
 	for i := bound; i < len(idx.Columns); i++ {
@@ -1126,7 +1156,7 @@ func indexUnboundKeysNotNull(tbl *catalog.Table, idx *catalog.Index, bound int) 
 	// An index that stores NULL-keyed entries (a tuple-format index in a
 	// cluster with null_keyed_index_entries) misses no row, so no key column
 	// needs to be NOT NULL. store-null-keys S3.
-	if catalog.IndexHasNullKeyedEntries(idx) {
+	if indexHasNullEntries(idx) {
 		return true
 	}
 	for i := bound; i < len(idx.Columns); i++ {
@@ -1483,7 +1513,7 @@ func equalityMergedIntoLeadingSAOP(cat catalog.Catalog, tbl *catalog.Table, idx 
 // the column already has a bound of that direction (one probe bound per
 // direction).
 func restrictionRowCompare(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr, have []indexPathClause) *indexPathClause {
-	if idx.DeclaredHash || len(idx.Columns) < 2 {
+	if idx.DeclaredHash || len(idx.Columns) < 2 || hasExprKeyColumn(idx) {
 		return nil
 	}
 	for _, conj := range conjuncts {

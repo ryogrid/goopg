@@ -1023,7 +1023,11 @@ func indexScanRows(tbl *catalog.Table, idx *catalog.Index, key Expr, keys []Expr
 	for i := 0; i < nEq; i++ {
 		var cs *catalog.ColumnStats
 		if idx != nil && i < len(idx.Columns) {
-			cs = columnStatsByName(tbl, idx.Columns[i])
+			if idx.Columns[i] != "" {
+				cs = columnStatsByName(tbl, idx.Columns[i])
+			} else if !idx.HasPredicate {
+				cs = indexExprStats(idx, i)
+			}
 		}
 		// `relRows` is what lets a column carrying only the FRACTION form of
 		// its distinct count be read at all — see `variableNumDistinct`.
@@ -1069,7 +1073,13 @@ func indexRangeBoundSelectivity(tbl *catalog.Table, idx *catalog.Index, nEq int,
 		return fallback
 	}
 	colIdx := -1
+	if idx.Columns[nEq] == "" && !idx.HasPredicate && indexExprStats(idx, nEq) != nil {
+		tbl, colIdx = idx.KeyRelation, nEq
+	}
 	for i, c := range tbl.Columns {
+		if colIdx >= 0 {
+			break
+		}
 		if c.Name == idx.Columns[nEq] {
 			colIdx = i
 			break
@@ -2266,7 +2276,7 @@ func estimateNumGroups(groupExprs []Expr, child Node, inputRows int64) int64 {
 		// "If examine_variable is able to deduce anything about the GROUP BY
 		// expression, treat it as a single variable even if it's really more
 		// complicated."
-		if ref, k, ok := exprKeyVariable(ge, child); ok && (k.stats != nil || k.unique) {
+		if ref, k, ok := exprKeyVariable(ge, child); ok {
 			nd := ref.rawRows
 			if !k.unique {
 				nd = float64(k.stats.ResolvedNDistinct(ref.rawRows))

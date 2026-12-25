@@ -16,8 +16,11 @@ type exprKey struct {
 	name   string
 	typ    catalog.Type
 	stats  *catalog.ColumnStats // of a non-partial index, nil without ANALYZE
-	unique bool                 // the only key of a unique index
+	unique bool                 // the only key of a unique, non-partial index
 }
+
+// known reports whether anything about the values of the key is known.
+func (k *exprKey) known() bool { return k.stats != nil || k.unique }
 
 // exprKeysOf returns the keys of tbl's indexes that are expressions, one for each
 // different expression. A scan of tbl carries them, as it does UniqueKeys.
@@ -27,9 +30,7 @@ func exprKeysOf(cat catalog.Catalog, tbl *catalog.Table) []exprKey {
 	}
 	var keys []exprKey
 	for _, idx := range plannerIndexes(cat, tbl) {
-		// "We only consider stats for non-partial indexes, since partial
-		// indexes probably don't reflect whole-relation statistics."
-		if idx == nil || idx.HasPredicate {
+		if idx == nil {
 			continue
 		}
 		for i, expr := range idx.ColExprs {
@@ -37,20 +38,25 @@ func exprKeysOf(cat catalog.Catalog, tbl *catalog.Table) []exprKey {
 				continue
 			}
 			e := resolveIndexExpr(cat, idx, i, tbl)
-			id, ok := exprIdentityKey(withoutRelabel(e), scopeVeto)
+			id, ok := exprKeyID(e)
 			t, typed := ExprResultType(e)
 			if e == nil || !ok || !typed {
 				continue
 			}
-			at := slices.IndexFunc(keys, func(k exprKey) bool { return k.id == id })
+			at := exprKeyByID(keys, id)
 			if at < 0 {
 				at = len(keys)
 				keys = append(keys, exprKey{id: id, name: indexExprColumnKey(idx, i), typ: t})
 			}
+			// "We only consider stats for non-partial indexes, since partial
+			// indexes probably don't reflect whole-relation statistics."
+			if idx.HasPredicate {
+				continue
+			}
 			k := &keys[at]
 			k.unique = k.unique || idx.Unique && len(idx.Columns) == 1
-			if rel := idx.KeyRelation; k.stats == nil && rel != nil && i < len(rel.Stats.Columns) && rel.Stats.Columns[i].Collected() {
-				k.stats = &rel.Stats.Columns[i]
+			if k.stats == nil {
+				k.stats = indexExprStats(idx, i)
 			}
 		}
 	}
@@ -72,6 +78,21 @@ func resolveIndexExpr(cat catalog.Catalog, idx *catalog.Index, i int, tbl *catal
 	return e
 }
 
+func exprKeyID(e Expr) (string, bool) {
+	if e == nil {
+		return "", false
+	}
+	return exprIdentityKey(withoutRelabel(e), scopeVeto)
+}
+
+// indexExprID is the exprKey.id of key column i of idx.
+func indexExprID(cat catalog.Catalog, idx *catalog.Index, i int, tbl *catalog.Table) (string, bool) {
+	if i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
+		return "", false
+	}
+	return exprKeyID(resolveIndexExpr(cat, idx, i, tbl))
+}
+
 // scanExprKeys is the keys that a scan carries.
 func scanExprKeys(n Node) []exprKey {
 	switch x := n.(type) {
@@ -85,81 +106,39 @@ func scanExprKeys(n Node) []exprKey {
 	return nil
 }
 
-// exprKeyPosition is the number of the first key after the columns of a relation
-// with n columns. System columns that a plan reads as columns come in between.
-func exprKeyPosition(n int) int { return n + 8 }
-
-// bindExprKeys prepares a clause over a scan for an estimate: what equals a key
-// becomes a column, and the scan returned for child has that column, with its
-// statistics. Of two keys, one inside the other, the inner one is found.
+// bindExprKeys prepares a clause over a scan for an estimate: what equals a key of
+// which something is known becomes a column, as in an exprKeyView, and the scan
+// returned for child has that column, with its statistics. The clause may also
+// come from such a view.
 //
 // Both are for the estimate only and must not get into a plan.
 func bindExprKeys(e Expr, child Node) (Expr, Node) {
-	leaf := child
-	for {
-		f, ok := leaf.(*Filter)
-		if !ok || f.Child == nil {
-			break
-		}
-		leaf = f.Child
-	}
+	leaf := belowFilters(child)
 	keys := scanExprKeys(leaf)
 	if len(keys) == 0 {
 		return e, child
 	}
 	tbl := scanTable(leaf)
-	first, found := exprKeyPosition(len(tbl.Columns)), false
-	out, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
-		if _, isOp := n.(*BinaryOp); isOp && exprType(n).Name == "bool" {
-			return n // it has an estimator of its own
-		}
-		if _, isCol := n.(*ColumnRef); isCol {
-			return n
-		}
-		id, ok := exprIdentityKey(withoutRelabel(n), scopeVeto)
-		if !ok {
-			return n
-		}
-		for i, k := range keys {
-			if k.id == id {
-				found = true
-				return &ColumnRef{pos: n.Pos(), Index: first + i, Name: k.name, Type: k.typ, SourceTableIdx: 1}
-			}
-		}
-		return n
-	}})
-	if !ok || !found {
+	out, found := replaceExprKeys(e, keys, len(tbl.Columns), func(k int) bool {
+		return keys[k].known() && keys[k].typ.Name != "bool"
+	})
+	if !found {
+		visitColumnRefNodes(e, func(cr *ColumnRef) { found = found || isExprKeyColumn(cr.Name) }, func() {})
+	}
+	if !found {
 		return e, child
 	}
-	view := *tbl
-	view.Columns = make([]catalog.Column, first, first+len(keys))
-	copy(view.Columns, tbl.Columns)
-	scan := &SeqScan{Table: &view}
+	scan := &SeqScan{Table: exprKeyTable(tbl, keys)}
 	switch x := leaf.(type) {
 	case *SeqScan:
 		scan.UniqueKeys, scan.EstRelRows = slices.Clone(x.UniqueKeys), x.EstRelRows
 	case *IndexScan:
 		scan.UniqueKeys = slices.Clone(x.UniqueKeys)
 	}
-	stats := make([]catalog.ColumnStats, first, first+len(keys))
-	if tbl.Stats != nil {
-		copy(stats, tbl.Stats.Columns)
-	}
 	for _, k := range keys {
-		view.Columns = append(view.Columns, catalog.Column{Name: k.name, Type: k.typ, Ordinal: -1})
 		if k.unique {
 			scan.UniqueKeys = append(scan.UniqueKeys, []string{k.name})
 		}
-		if k.stats != nil {
-			stats = append(stats, *k.stats)
-		} else {
-			stats = append(stats, catalog.ColumnStats{})
-		}
-	}
-	if tbl.Stats != nil {
-		st := *tbl.Stats
-		st.Columns = stats
-		view.Stats = &st
 	}
 	return out, scan
 }
@@ -185,7 +164,7 @@ func exprKeyVariable(e Expr, child Node) (baseColumnRef, *exprKey, bool) {
 		rel, names[v.Index] = ref, ref.col
 	}
 	k := findExprKey(scanExprKeys(rel.scan), e, rel.table, func(cr *ColumnRef) string { return names[cr.Index] })
-	return rel, k, k != nil
+	return rel, k, k != nil && k.known()
 }
 
 // findExprKey finds e among the keys of tbl; name says which column of tbl a
@@ -198,13 +177,9 @@ func findExprKey(keys []exprKey, e Expr, tbl *catalog.Table, name func(*ColumnRe
 	if !ok {
 		return nil
 	}
-	id, ok := exprIdentityKey(own, scopeVeto)
-	if !ok {
-		return nil
-	}
-	for i := range keys {
-		if keys[i].id == id {
-			return &keys[i]
+	if id, ok := exprIdentityKey(own, scopeVeto); ok {
+		if k := exprKeyByID(keys, id); k >= 0 {
+			return &keys[k]
 		}
 	}
 	return nil
@@ -228,14 +203,7 @@ func (s *searchCtx) joinExprKey(e Expr, relids RelSet) (int, *exprKey) {
 	if i >= len(rels) || rels[i] == nil || i >= len(s.relInfos) {
 		return 0, nil
 	}
-	leaf := rels[i].baseLeaf
-	for {
-		f, ok := leaf.(*Filter)
-		if !ok {
-			break
-		}
-		leaf = f.Child
-	}
+	leaf := belowFilters(rels[i].baseLeaf)
 	keys := scanExprKeys(leaf)
 	if len(keys) == 0 {
 		return 0, nil

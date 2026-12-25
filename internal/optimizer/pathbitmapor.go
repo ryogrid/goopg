@@ -1010,7 +1010,7 @@ func predicateImpliedBy(clause, predicate Expr) bool {
 			return false
 		default:
 			return exprEqual(clause, predicate) || provePartialIndexPredicate(predicate, clause) ||
-				operatorPredicateProof(clause, predicate)
+				operatorPredicateProof(clause, predicate) || atomImplies(clause, predicate)
 		}
 	}
 }

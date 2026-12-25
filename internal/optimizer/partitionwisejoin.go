@@ -281,7 +281,7 @@ func (s *searchCtx) addChildIndexPaths(rel *RelOptInfo, tbl *catalog.Table) {
 			continue
 		}
 		if len(conjuncts) > 0 {
-			s.addOneRestrictionIndexPath(s.cat, rel, tbl, idx, conjuncts, colExprs, relPages, relTuples, totalPages)
+			s.addRestrictionPathsOf(s.cat, rel, tbl, idx, conjuncts, colExprs, relPages, relTuples, totalPages)
 		}
 		if colExprs != nil && rel.memberKeys == nil {
 			// The child's expression index columns name the query's

@@ -334,7 +334,7 @@ func (o *bitmapIndexScanOp) lookupBounds() (loBytes, hiBytes []byte, nullKey boo
 		p.LeadingNullTest == optimizer.IndexNullTestNone && p.Index.Columns[0] == "" {
 		return nil, nil, false, nil // a partial index read for its predicate; its key is an expression
 	}
-	col, found := o.ctx.Catalog.LookupColumn(o.plan.Table, o.plan.Index.Columns[0])
+	col, found := indexKeyColumnAt(o.ctx, o.plan.Table, o.plan.Index, 0)
 	if !found {
 		return nil, nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "column not found for index key"}
 	}
@@ -422,7 +422,7 @@ func (o *bitmapIndexScanOp) lookupKeys(firstCol *catalog.Column) (lo, hi []byte,
 	// Encode each leading column in order.
 	parts := make([]indexProbeKeyPart, 0, len(o.plan.Keys))
 	for i, keyExpr := range o.plan.Keys {
-		keyCol, found := o.ctx.Catalog.LookupColumn(o.plan.Table, o.plan.Index.Columns[i])
+		keyCol, found := indexKeyColumnAt(o.ctx, o.plan.Table, o.plan.Index, i)
 		if !found {
 			return nil, nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "column not found for index key"}
 		}

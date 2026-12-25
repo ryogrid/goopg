@@ -22397,6 +22397,11 @@ func tryPromoteIndexOnlyScan(proj *Project) Node {
 	if idxScan.Backward {
 		return proj
 	}
+	// check_index_only: a condition on an expression key reads the columns of the
+	// expression, which the index does not have.
+	if boundExprKey(idxScan) {
+		return proj
+	}
 	// M0134-0001 S4 (class 8): an EXCLUSIVE bound used to block promotion,
 	// because indexOnlyScanOp called the inclusive RangeScan and copied no
 	// LowOp/HighOp, so with the part-5 Filter drop the boundary value leaked

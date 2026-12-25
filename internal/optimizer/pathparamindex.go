@@ -776,7 +776,7 @@ func indexSkipNullSafe(tbl *catalog.Table, idx *catalog.Index, skip, run int) bo
 	if tbl == nil || idx == nil {
 		return false
 	}
-	if catalog.IndexHasNullKeyedEntries(idx) {
+	if indexHasNullEntries(idx) {
 		return true
 	}
 	for i := 0; i < len(idx.Columns); i++ {
