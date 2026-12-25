@@ -434,6 +434,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-93 (done) A statement of a remote cursor was parsed four times on the shard; a plain SELECT copied each scanned row
 - [x] P17-94 (done) A hash join in a correlated subplan built its table for each outer row, with a remote statement each time
 - [x] P17-87 (done) An EXISTS or IN with two equalities lost one of them if its table was joined, made unique, before the tables of the other side: too many rows
+- [x] P17-95 (done) A correlated subplan sent its remote query again for each outer row where PostgreSQL keeps the rows or rewinds the cursor (foreign scans were ended with the subplan's operators)
 - [x] P15-83 (done) `extract(...)` was an integer: `extract(year from d)/2` lost its fraction and `date_part('second', ts)` was stored as 4 for 3.5
 - [x] P15-84 (done) `CASE WHEN c THEN numeric ELSE 1 END / 2` divides as integers where the ELSE branch is taken
 - [x] P15-85 (done) PL/pgSQL: a block with DECLARE inside an integer FOR loop inside another loop crashed the server

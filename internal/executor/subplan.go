@@ -1,11 +1,11 @@
 package executor
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
-	"github.com/goopg/goopg/internal/parser"
 )
 
 // This file is the Stage-9 (S2c, design bundle D4.2) SubPlan execution
@@ -63,6 +63,32 @@ type subPlanHandle struct {
 	opOpen    bool // op has been Opened and not yet Closed
 	built     bool // op is non-nil and usable
 	forExists bool // apply the lockRowsOp maxDrain=1 EXISTS optimisation
+	// foreign are the foreign scans of a plan whose operators stay, and scans those
+	// that have begun (foreignScanOp.owner).
+	foreign []*optimizer.ForeignScan
+	scans   []*foreignScanOp
+}
+
+// ownForeignScan returns the SubPlan of the running statement that has o in its
+// plan, which ends o from then on, or nil.
+func (c *Context) ownForeignScan(o *foreignScanOp) *subPlanHandle {
+	for _, h := range c.SubPlanHandles {
+		if slices.Contains(h.foreign, o.plan) {
+			h.scans = append(h.scans, o)
+			return h
+		}
+	}
+	return nil
+}
+
+func appendForeignScans(scans []*optimizer.ForeignScan, n optimizer.Node) []*optimizer.ForeignScan {
+	if scan, ok := n.(*optimizer.ForeignScan); ok && scan.Operation == optimizer.ForeignSelect {
+		return append(scans, scan)
+	}
+	for _, c := range optimizer.PlanChildren(n) {
+		scans = appendForeignScans(scans, c)
+	}
+	return scans
 }
 
 // subPlanExprVolatile reports whether expression e (recursively,
@@ -158,6 +184,8 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 		switch x := node.(type) {
 		case *optimizer.Filter:
 			walk(x.Child)
+		case *optimizer.SubqueryScan: // a label
+			walk(x.Child)
 		case *optimizer.Project:
 			walk(x.Child)
 		case *optimizer.Aggregate:
@@ -200,10 +228,6 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 			walk(x.Left)
 			walk(x.Right)
 		case *optimizer.SetOp:
-			if x.Op != parser.SetOpUnion || !x.All {
-				kind = rescanRebuild
-				return
-			}
 			if kind == rescanReOpen {
 				kind = rescanCloseOpen
 			}
@@ -263,6 +287,9 @@ func getSubPlanHandle(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 	if !ok {
 		kind, cacheable := classifySubPlan(plan, ctx)
 		h = &subPlanHandle{plan: plan, kind: kind, cacheable: cacheable, forExists: forExists}
+		if kind != rescanRebuild {
+			h.foreign = appendForeignScans(nil, plan)
+		}
 		ctx.SubPlanHandles[key] = h
 	}
 	return h
@@ -368,6 +395,11 @@ func (h *subPlanHandle) close() {
 		keepHashTables(h.op, false)
 		_ = h.op.Close()
 	}
+	for _, scan := range h.scans {
+		scan.owner = nil
+		_ = scan.end()
+	}
+	h.scans = nil
 	h.op = nil
 	h.built = false
 	h.opOpen = false

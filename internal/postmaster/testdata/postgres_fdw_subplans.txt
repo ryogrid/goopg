@@ -1,0 +1,361 @@
+# setup
+CREATE FOREIGN TABLE b (id int, k int, w int) SERVER s1 OPTIONS (schema_name 'r')
+CREATE FOREIGN TABLE few (id int, k int, w int) SERVER s1 OPTIONS (schema_name 'r', table_name 'b', fetch_size '7')
+CREATE FOREIGN TABLE other (id int, k int, w int) SERVER s2 OPTIONS (schema_name 'r', table_name 'b')
+CREATE TABLE a (id int, k int, v int)
+INSERT INTO a VALUES (1, 1, 2), (2, 1, 3), (3, 2, 7), (4, NULL, 5), (5, 2, NULL), (6, 1, 9)
+CREATE TABLE c (id int, k int, v int)
+INSERT INTO c SELECT i, i % 5, i % 9 FROM generate_series(1, 30) i
+ANALYZE a
+ANALYZE c
+SET enable_memoize = off
+SET enable_material = off
+# one batch is read once
+SELECT a.id, (SELECT count(*) FROM c JOIN b ON c.k = b.k WHERE c.v > a.v) FROM a ORDER BY 1
+  = 1|76
+  = 2|60
+  = 3|12
+  = 4|36
+  = 5|0
+  = 6|0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT k FROM r.b
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a.id, (SELECT count(*) FROM c, b WHERE c.v > a.v AND c.id < 4) FROM a ORDER BY 1
+  = 1|20
+  = 2|0
+  = 3|0
+  = 4|0
+  = 5|0
+  = 6|0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a.id, (SELECT count(*) FROM c LEFT JOIN b ON c.k > b.k WHERE c.v > a.v AND c.id < 5) FROM a ORDER BY 1
+  = 1|28
+  = 2|16
+  = 3|0
+  = 4|0
+  = 5|0
+  = 6|0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT k FROM r.b
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a.id, (SELECT sum(x.id) FROM (SELECT id FROM c WHERE c.v > a.v UNION ALL SELECT id FROM b) x) FROM a ORDER BY 1
+  = 1|501
+  = 2|435
+  = 3|261
+  = 4|354
+  = 5|210
+  = 6|210
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a.id, (SELECT count(*) FROM (SELECT id FROM b OFFSET 0) x WHERE x.id > a.v) FROM a ORDER BY 1
+  = 1|18
+  = 2|17
+  = 3|13
+  = 4|15
+  = 5|0
+  = 6|11
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a.id FROM a WHERE NOT EXISTS (SELECT id FROM b WHERE w > 1 INTERSECT SELECT id FROM c WHERE c.v > a.v) ORDER BY 1
+  = 5
+  = 6
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b WHERE ((w > 1)) ORDER BY id ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a.id, (SELECT count(*) FROM (SELECT id FROM b WHERE w > 1 EXCEPT SELECT id FROM c WHERE c.v > a.v) x) FROM a ORDER BY 1
+  = 1|8
+  = 2|8
+  = 3|14
+  = 4|11
+  = 5|15
+  = 6|15
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b WHERE ((w > 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a.id, (SELECT string_agg(x.id::text, ',' ORDER BY x.id) FROM (SELECT id FROM b WHERE w > 8 UNION SELECT id FROM c WHERE c.v > a.v AND c.id > 25) x) FROM a ORDER BY 1
+  = 1|2,7,9,14,19,26,30
+  = 2|2,7,9,14,19,26
+  = 3|2,7,9,14,19,26
+  = 4|2,7,9,14,19,26
+  = 5|2,7,9,14,19
+  = 6|2,7,9,14,19
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b WHERE ((w > 8)) ORDER BY id ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a.id, (SELECT x.r FROM (SELECT id, rank() OVER (ORDER BY id DESC) AS r FROM b OFFSET 0) x WHERE x.id = a.v) FROM a ORDER BY 1
+  = 1|19
+  = 2|18
+  = 3|14
+  = 4|16
+  = 5|NULL
+  = 6|12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b ORDER BY id DESC NULLS FIRST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# several batches are read again
+SELECT a.id, (SELECT count(*) FROM (SELECT id FROM few OFFSET 0) x WHERE x.id > a.v) FROM a ORDER BY 1
+  = 1|18
+  = 2|17
+  = 3|13
+  = 4|15
+  = 5|0
+  = 6|11
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a.id, (SELECT count(*) FROM c, few WHERE c.v > a.v AND c.id = 3) FROM a ORDER BY 1
+  = 1|20
+  = 2|0
+  = 3|0
+  = 4|0
+  = 5|0
+  = 6|0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b
+  s1: FETCH 7 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# a row that is found early
+SELECT a.id, (SELECT x.id FROM (SELECT id FROM few OFFSET 0) x WHERE x.id > a.v LIMIT 1) FROM a ORDER BY 1
+  = 1|3
+  = 2|4
+  = 3|8
+  = 4|6
+  = 5|NULL
+  = 6|10
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c1
+  s1: FETCH 7 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c1
+  s1: FETCH 7 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM (SELECT id, k FROM few OFFSET 0) x WHERE x.id > a.v AND x.k = 3) ORDER BY 1
+  = 1
+  = 2
+  = 3
+  = 4
+  = 6
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.b
+  s1: FETCH 7 FROM c1
+  s1: FETCH 7 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.b
+  s1: FETCH 7 FROM c1
+  s1: FETCH 7 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.b
+  s1: FETCH 7 FROM c1
+  s1: FETCH 7 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.b
+  s1: FETCH 7 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.b
+  s1: FETCH 7 FROM c1
+  s1: FETCH 7 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# other values of a parameter
+SELECT a.id, (SELECT count(*) FROM b WHERE b.k = a.k) FROM a ORDER BY 1
+  = 1|4
+  = 2|4
+  = 3|4
+  = 4|0
+  = 5|4
+  = 6|4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM r.b WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM r.b WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM r.b WHERE ((k = $1::integer)) [$1 = '2']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM r.b WHERE ((k = $1::integer)) [$1 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM r.b WHERE ((k = $1::integer)) [$1 = '2']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM r.b WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a.id, (SELECT count(*) + a.id FROM b WHERE b.k = a.k AND random() >= 0) FROM a ORDER BY 1
+  = 1|5
+  = 2|6
+  = 3|7
+  = 4|4
+  = 5|9
+  = 6|10
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b WHERE ((k = $1::integer)) [$1 = '2']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b WHERE ((k = $1::integer)) [$1 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b WHERE ((k = $1::integer)) [$1 = '2']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a.id, (SELECT count(*) FROM b, (SELECT id FROM other OFFSET 0) o WHERE b.k = a.k AND o.id > a.v) FROM a ORDER BY 1
+  = 1|72
+  = 2|68
+  = 3|52
+  = 4|0
+  = 5|0
+  = 6|44
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s2: DECLARE c2 CURSOR FOR SELECT id FROM r.b
+  s2: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b WHERE ((k = $1::integer)) [$1 = '2']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b WHERE ((k = $1::integer)) [$1 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b WHERE ((k = $1::integer)) [$1 = '2']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b WHERE ((k = $1::integer)) [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s2: CLOSE c2
+  s2: COMMIT TRANSACTION
+  s1: COMMIT TRANSACTION
+# a subplan in a subplan
+SELECT a.id, (SELECT count(*) FROM c WHERE c.id < 4 AND c.v < (SELECT max(x.id) FROM (SELECT id, k FROM b OFFSET 0) x WHERE x.id > a.v AND x.k = c.k)) FROM a ORDER BY 1
+  = 1|3
+  = 2|3
+  = 3|3
+  = 4|3
+  = 5|0
+  = 6|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, k FROM r.b
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# the cursors go with the statement
+SELECT count(*) FROM b
+  = 20
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM r.b
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+BEGIN
+DECLARE s CURSOR FOR SELECT a.id, (SELECT count(*) FROM (SELECT id FROM few OFFSET 0) x WHERE x.id > a.v) FROM a ORDER BY 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+FETCH 2 FROM s
+  = 1|18
+  = 2|17
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c1
+  (3 times)
+SELECT a.id, (SELECT count(*) FROM (SELECT id FROM few OFFSET 0) x WHERE x.id > a.v) FROM a WHERE id < 3 ORDER BY 1
+  = 1|18
+  = 2|17
+  s1: DECLARE c2 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c2
+  (3 times)
+  s1: CLOSE c2
+  s1: DECLARE c2 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c2
+  (3 times)
+  s1: CLOSE c2
+FETCH 2 FROM s
+  = 3|13
+  = 4|15
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM r.b
+  s1: FETCH 7 FROM c1
+  (3 times)
+CLOSE s
+  s1: CLOSE c1
+COMMIT
+  s1: COMMIT TRANSACTION
