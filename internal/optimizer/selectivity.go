@@ -89,6 +89,10 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 		if !e.Type.IsArray && (e.Type.Name == "bool" || e.Type.Name == "boolean") {
 			return boolVarSelectivity(e, child)
 		}
+	case *CaseExpr:
+		if e.PlaceHolder {
+			return 0.5 // boolvarsel without statistics
+		}
 	case *IsBoolExpr:
 		// booltestsel (selfuncs.c:1545) — take2 P1-14b. IS TRUE/FALSE had
 		// no arm at all and fell through to the generic default, so a

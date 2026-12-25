@@ -137,7 +137,8 @@ func makeSpecialJoinInfo(jointype parser.JoinType, left, right joinlist, joinQua
 //     from SQL (select.go:1246); SEMI/ANTI are planner-internal, and only
 //     ANTI arrives here (via reduceOuterJoins LEFT→ANTI demotion, which runs
 //     before deconstruction in planFromClause).
-//   - PlaceHolderVar handling is vacuous: goopg has no placeholder machinery.
+//   - PlaceHolderVars need nothing here: a CaseExpr.PlaceHolder is computed where
+//     it is read, and has the same value in every order of the joins.
 //   - PG's FOR UPDATE-on-nullable-side error is not replicated: goopg plans
 //     row marks without that check (planner.go:1874+) — a pre-existing,
 //     orthogonal gap, not SJI population.

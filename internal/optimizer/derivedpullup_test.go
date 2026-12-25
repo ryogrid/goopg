@@ -268,7 +268,7 @@ func TestDerivedPullupOuterJoinOperand(t *testing.T) {
 		"SELECT * FROM b LEFT JOIN (c LEFT JOIN (SELECT ax AS k FROM a) s ON cx = s.k) ON b.bx = s.k":                          1,
 		"SELECT * FROM (SELECT ax FROM a JOIN (SELECT cx FROM c) z ON ax = cx) y, b":                                           1,
 		"SELECT s FROM b LEFT JOIN (SELECT ax AS k FROM a) s ON b.bx = s.k":                                                    0, // the row
-		"SELECT * FROM b LEFT JOIN (SELECT 1 AS k FROM a) s ON b.bx = s.k":                                                     0, // no column
+		"SELECT * FROM b LEFT JOIN (SELECT 1 AS k FROM a) s ON b.bx = s.k":                                                     1,
 		"SELECT * FROM b LEFT JOIN (SELECT ax AS bx FROM a) s USING (bx)":                                                      0,
 		"SELECT * FROM b LEFT JOIN (SELECT ax AS k FROM a LIMIT 1) s ON b.bx = s.k":                                            0,
 		"SELECT * FROM b LEFT JOIN (SELECT ax AS k FROM a WHERE EXISTS (SELECT 1 FROM d WHERE dx = ay)) s ON b.bx = s.k":       1,
@@ -278,6 +278,36 @@ func TestDerivedPullupOuterJoinOperand(t *testing.T) {
 		_, _, rctx := pullupPlanFrom(t, q)
 		if got := len(rctx.pulledDerived); got != want {
 			t.Errorf("%s: %d subqueries pulled up, want %d", q, got, want)
+		}
+	}
+}
+
+// An output of a subquery below an outer join is a PlaceHolder unless it is NULL by
+// itself in a row that the join has filled.
+func TestDerivedPullupPlaceHolders(t *testing.T) {
+	for _, c := range []struct {
+		q    string
+		want bool
+	}{
+		{"SELECT s.v FROM b LEFT JOIN (SELECT ax AS k, 1 AS v FROM a) s ON bx = s.k", true},
+		{"SELECT s.v FROM b LEFT JOIN (SELECT ax AS k, coalesce(ay, 0) AS v FROM a) s ON bx = s.k", true},
+		{"SELECT s.v FROM b LEFT JOIN (SELECT ax AS k, 1 AS v FROM a) s ON true", true},
+		{"SELECT s.v FROM b FULL JOIN (SELECT ax AS k, 1 AS v FROM a) s ON bx = s.k", true},
+		{"SELECT s.v FROM b LEFT JOIN (SELECT k, w IS NULL AS v FROM (SELECT ax AS k, 1 AS w FROM a) i) s ON bx = s.k", true},
+		{"SELECT s.v FROM b LEFT JOIN (SELECT ax AS k, ay + 1 AS v FROM a) s ON bx = s.k", false},
+		{"SELECT s.v FROM b LEFT JOIN (SELECT ax AS k, ay AS v FROM a) s ON bx = s.k", false},
+		{"SELECT s.v FROM b RIGHT JOIN (SELECT ax AS k, 1 AS v FROM a) s ON bx = s.k", false},
+		{"SELECT s.v FROM b JOIN (SELECT ax AS k, 1 AS v FROM a) s ON bx = s.k", false},
+	} {
+		_, _, rctx := pullupPlanFrom(t, c.q)
+		if len(rctx.pulledDerived) != 1 {
+			t.Errorf("%s: %d subqueries pulled up, want 1", c.q, len(rctx.pulledDerived))
+			continue
+		}
+		e := pullupResolve(t, rctx, "s", "v")
+		x, ok := e.(*CaseExpr)
+		if got := ok && x.PlaceHolder; got != c.want {
+			t.Errorf("%s: s.v is %#v, want a PlaceHolder: %v", c.q, e, c.want)
 		}
 	}
 }

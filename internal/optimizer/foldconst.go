@@ -1005,7 +1005,7 @@ func (f *folder) reduceCase(x *CaseExpr) Expr {
 		}
 		return &NullConst{pos: x.pos, Type: foldedNullType(x)}
 	}
-	return &CaseExpr{pos: x.pos, Operand: operand, Whens: newWhens, Else: elseExpr}
+	return &CaseExpr{pos: x.pos, Operand: operand, Whens: newWhens, Else: elseExpr, PlaceHolder: x.PlaceHolder}
 }
 
 // foldedNullType is the type of the NULL that e folds to

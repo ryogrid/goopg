@@ -115,7 +115,26 @@
                 Relations: (public.ft1 t1) INNER JOIN (public.ft2 t2)
                 Remote SQL: SELECT r1."C 1", r2."C 1", r1.c3 FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")))) ORDER BY r1.c3 ASC NULLS LAST, r1."C 1" ASC NULLS LAST
  (9 rows)
-#### 696 sort,equivalence,output,rtindex
+#### 691 output
+# EXPLAIN (VERBOSE, COSTS OFF)
+# SELECT q.a, ft2.c1 FROM (SELECT 13 FROM ft1 WHERE c1 = 13) q(a) RIGHT JOIN ft2 ON (q.a = ft2.c1) WHERE ft2.c1 BETWEEN 10 AND 15;
+                                                         QUERY PLAN                                                         
+ ---------------------------------------------------------------------------------------------------------------------------
+  Nested Loop Left Join
+    Output: (13), ft2.c1
+    Join Filter: (13 = ft2.c1)
+    ->  Foreign Scan on public.ft2
+          Output: ft2.c1
+          Remote SQL: SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" >= 10)) AND (("C 1" <= 15)) ORDER BY "C 1" ASC NULLS LAST
+    ->  Materialize
+-         Output: (13)
++         Output: ft1.tableoid
+          ->  Foreign Scan on public.ft1
+-               Output: 13
++               Output: ft1.tableoid
+                Remote SQL: SELECT NULL FROM "S 1"."T 1" WHERE (("C 1" = 13))
+ (11 rows)
+#### 696 sort,equivalence,output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT ft4.c1, q.* FROM ft4 LEFT JOIN (SELECT 13, ft1.c1, ft2.c1 FROM ft1 RIGHT JOIN ft2 ON (ft1.c1 = ft2.c1) WHERE ft1.c1 = 12) q(a, b, c) ON (ft4.c1 = q.b) WHERE ft4.c1 BETWEEN 10 AND 15;
 -                                                                                    QUERY PLAN                                                                                     
@@ -130,13 +149,13 @@
           Remote SQL: SELECT c1 FROM "S 1"."T 3" WHERE ((c1 >= 10)) AND ((c1 <= 15))
     ->  Materialize
 -         Output: ft1.c1, ft2.c1, (13)
-+         Output: (13), ft1.c1, ft2.c1
++         Output: ft1.tableoid, ft1.c1, ft2.c1
           ->  Foreign Scan
 -               Output: ft1.c1, ft2.c1, 13
-+               Output: 13, ft1.c1, ft2.c1
++               Output: ft1.tableoid, ft1.c1, ft2.c1
                 Relations: (public.ft1) INNER JOIN (public.ft2)
 -               Remote SQL: SELECT r4."C 1", r5."C 1" FROM ("S 1"."T 1" r4 INNER JOIN "S 1"."T 1" r5 ON (((r5."C 1" = 12)) AND ((r4."C 1" = 12)))) ORDER BY r4."C 1" ASC NULLS LAST
-+               Remote SQL: SELECT r1."C 1", r2."C 1" FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = 12)) AND ((r1."C 1" = 12))))
++               Remote SQL: SELECT r4."C 1", r5."C 1" FROM ("S 1"."T 1" r4 INNER JOIN "S 1"."T 1" r5 ON (((r5."C 1" = 12)) AND ((r4."C 1" = 12))))
  (12 rows)
 #### 721 order
 # SELECT * FROM ft1, ft4, ft5, local_tbl WHERE ft1.c1 = ft4.c1 AND ft1.c1 = ft5.c1
@@ -565,32 +584,6 @@
                       ->  Foreign Scan on ftprt2_p1 t2_1
                       ->  Foreign Scan on ftprt2_p2 t2_2
  (11 rows)
-#### 3304 join
-# EXPLAIN (COSTS OFF)
-# SELECT t1.a, t1.phv, t2.b, t2.phv FROM (SELECT 't1_phv' phv, * FROM fprt1 WHERE a % 25 = 0) t1 FULL JOIN (SELECT 't2_phv' phv, * FROM fprt2 WHERE b % 25 = 0) t2 ON (t1.a = t2.b) ORDER BY t1.a, t2.b;
-                         QUERY PLAN                         
- -----------------------------------------------------------
-  Sort
-    Sort Key: fprt1.a, fprt2.b
--   ->  Append
--         ->  Hash Full Join
--               Hash Cond: (fprt1_1.a = fprt2_1.b)
-+   ->  Hash Full Join
-+         Hash Cond: (fprt1.a = fprt2.b)
-+         ->  Append
-                ->  Foreign Scan on ftprt1_p1 fprt1_1
--               ->  Hash
--                     ->  Foreign Scan on ftprt2_p1 fprt2_1
--         ->  Hash Full Join
--               Hash Cond: (fprt1_2.a = fprt2_2.b)
-                ->  Foreign Scan on ftprt1_p2 fprt1_2
--               ->  Hash
-+         ->  Hash
-+               ->  Append
-+                     ->  Foreign Scan on ftprt2_p1 fprt2_1
-                      ->  Foreign Scan on ftprt2_p2 fprt2_2
--(13 rows)
-+(11 rows)
 #### 3354 partitionwise,output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT a, count(t1) FROM pagg_tab t1 GROUP BY a HAVING avg(b) < 22 ORDER BY 1;
