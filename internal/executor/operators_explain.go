@@ -6132,6 +6132,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if !x.Explicit && x.SourceType == "cidr" && x.TargetType == "inet" {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::inet"
 		}
+		if belowRelabel(x) != optimizer.Expr(x) {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::bpchar"
+		}
 		return formatExprQual(x.Operand, reg, qualify)
 	case *optimizer.CaseTestExpr:
 		return "CASE_TEST_EXPR"
@@ -6429,7 +6432,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		b.WriteString("CASE")
 		if x.Operand != nil {
 			b.WriteString(" ")
-			b.WriteString(formatExprQual(x.Operand, reg, qualify))
+			b.WriteString(formatExprQual(belowRelabel(x.Operand), reg, qualify))
 		}
 		// M0146-0005ct: a NULL result is coerced to the CASE's type, and
 		// get_const_expr labels a typed NULL Const (`ELSE NULL::numeric`);
@@ -6447,7 +6450,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		for _, w := range x.Whens {
 			b.WriteString(" WHEN ")
-			b.WriteString(formatExprQual(w.When, reg, qualify))
+			b.WriteString(formatExprQual(belowRelabel(w.When), reg, qualify))
 			b.WriteString(" THEN ")
 			b.WriteString(result(w.Then))
 		}
@@ -6527,6 +6530,15 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		return fmt.Sprintf("(%s).col%d", subPlanName(reg, x, x.Row.Plan), x.ColIdx+1)
 	}
 	return fmt.Sprintf("<%T>", e)
+}
+
+// belowRelabel is e without the cast that a comparison of varchar with bpchar has
+// added: CASE prints no implicit casts.
+func belowRelabel(e optimizer.Expr) optimizer.Expr {
+	if c, ok := e.(*optimizer.CastExpr); ok && !c.Explicit && c.Assigned == nil && c.SourceType == "varchar" && c.TargetType == "bpchar" {
+		return c.Operand
+	}
+	return e
 }
 
 // formatSubPlanInExprPG renders an ANY / ALL sublink as get_rule_expr's
@@ -7810,6 +7822,14 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 			}
 		}
 	}
+	if name == "varchar" || name == "bpchar" || name == "text" {
+		if t, literals := castLiterals(list); t != "" {
+			if name = t; t == "text" && lt.Name != "text" {
+				cast = "text"
+			}
+			list = literals
+		}
+	}
 	var typ string
 	switch name {
 	case "int2", "int4":
@@ -7904,6 +7924,30 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 	}
 	body := "{" + strings.Join(elems, ",") + "}"
 	return cast, "'" + strings.ReplaceAll(body, "'", "''") + "'::" + typ + "[]", true
+}
+
+// castLiterals are the literals of a list of 'x'::text or 'x'::bpchar, and that type.
+func castLiterals(list []optimizer.Expr) (typ string, literals []optimizer.Expr) {
+	for _, e := range list {
+		if _, isNull := e.(*optimizer.NullConst); isNull {
+			literals = append(literals, e)
+			continue
+		}
+		t := ""
+		lit, isCast := e.(*optimizer.TypedStringLit)
+		if isCast {
+			t = lit.Type
+			literals = append(literals, &optimizer.StringConst{Value: lit.Value})
+		} else if c, ok := e.(*optimizer.CastExpr); ok && c.Typmod == 0 {
+			t = c.TargetType
+			literals = append(literals, c.Operand)
+		}
+		if t != "text" && t != "bpchar" || typ != "" && typ != t {
+			return "", nil
+		}
+		typ = t
+	}
+	return typ, literals
 }
 
 // sameTypeArrayConst renders constants of the type lt as one array Const. The text

@@ -271,6 +271,59 @@ func evalArrayConstruct(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Dat
 	return NewStringDatum(sb.String()), nil
 }
 
+// evalArrayReplace is array_replace_internal: array_remove(array, search) and
+// array_replace(array, search, replace).
+func evalArrayReplace(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	remove := x.Name == "array_remove"
+	args := make([]Datum, len(x.Args))
+	for i, a := range x.Args {
+		var err error
+		if args[i], err = evalExprSlot(a, slot, ctx); err != nil {
+			return NullDatum, err
+		}
+	}
+	if len(args) < 2 || !remove && len(args) < 3 || args[0].IsNull() {
+		return NullDatum, nil
+	}
+	delim := array.ElemDelim(elemType(optimizer.ExprType(x.Args[0])).Name)
+	v, err := arrayValueOf(args[0].StringValue(), delim)
+	if err != nil {
+		return NullDatum, err
+	}
+	if remove && len(v.Dims) > 1 {
+		return NullDatum, &ExecError{Code: "0A000", Message: "removing elements from multidimensional arrays is not supported"}
+	}
+	equal, text := elemSearch(ctx, x, args[1])
+	var by array.Elem
+	if !remove {
+		if by.Null = args[2].IsNull(); !by.Null {
+			by.Text = fieldText(ctx, optimizer.ExprType(x.Args[2]), args[2])
+		}
+	}
+	elems := make([]array.Elem, 0, len(v.Elems))
+	for _, e := range v.Elems {
+		found, err := arrayElemMatches(equal, textArrayElem{Text: e.Text, Quoted: !e.Null}, args[1], text)
+		if err != nil {
+			return NullDatum, err
+		}
+		if found {
+			if remove {
+				continue
+			}
+			e = by
+		}
+		elems = append(elems, e)
+	}
+	if remove && len(elems) != len(v.Elems) {
+		if len(elems) == 0 {
+			return NewStringDatum("{}"), nil
+		}
+		v.Dims = []int{len(elems)}
+	}
+	v.Elems = elems
+	return NewStringDatum(v.Text(delim)), nil
+}
+
 // convertsElements reports whether a cast between arrays of two built-in types is more
 // than reading the text of each element again.
 func convertsElements(from, to string) bool {

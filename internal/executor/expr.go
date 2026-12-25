@@ -718,6 +718,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if isNumericPower(x) {
 			return numericMathResult("power", []Datum{left, right})
 		}
+		if comparesArrayElems(x) {
+			return evalTypedArraySetOp(ctx, x, left, right)
+		}
 		if isJSONBContains(x) {
 			if x.Op == parser.OpContainedBy {
 				left, right = right, left
@@ -4048,7 +4051,9 @@ func arraySubscriptElemDatumCtx(elemType, elem string, ctx *Context) (Datum, boo
 
 func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
 	switch elemType {
-	case "text", "varchar", "character varying", "bpchar", "name":
+	case "bpchar":
+		return NewStringDatum(strings.TrimRight(elem, " ")), true
+	case "text", "varchar", "character varying", "name", "char", "bit", "varbit", "bit varying", "json", "jsonb":
 		// '02001' is not the integer the fallback would make of it.
 		return NewStringDatum(elem), true
 	case "interval":
@@ -11628,6 +11633,13 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 			if len(n.Args) > 0 {
 				return declaredBpcharTypmod(n.Args[0])
 			}
+		case "array_subscript":
+			if t, ok := optimizer.ExprResultType(n); ok && n.ReturnType == "bpchar" {
+				if len(t.Args) > 0 {
+					return t.Args[0]
+				}
+				return 1
+			}
 		}
 		return 0
 	default:
@@ -16303,23 +16315,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 
 	// array_position(anyarray, anyelement [, int]) / array_positions
-	// (arrayfuncs.c). See array_sort.go. M0095-0004i3.
+	// (arrayfuncs.c). See expr_array_position.go. M0095-0004i3.
 	case "array_position":
-		if len(x.Args) == 2 || len(x.Args) == 3 {
-			return callBuiltinProc(builtinProcs[3277], x, slot, ctx)
-		}
+		return evalArrayPosition(x, slot, ctx)
 	case "array_positions":
-		if len(x.Args) == 2 {
-			return callBuiltinProc(builtinProcs[3279], x, slot, ctx)
-		}
-	case "array_remove":
-		if len(x.Args) == 2 {
-			return callBuiltinProc(builtinProcs[3167], x, slot, ctx)
-		}
-	case "array_replace":
-		if len(x.Args) == 3 {
-			return callBuiltinProc(builtinProcs[3168], x, slot, ctx)
-		}
+		return evalArrayPositions(x, slot, ctx)
+	case "array_remove", "array_replace":
+		return evalArrayReplace(x, slot, ctx)
 
 	case "string_to_array":
 		// string_to_array(string, delimiter [, null_string]) → text[]:

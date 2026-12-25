@@ -20,6 +20,8 @@ type builtinProc struct {
 	// typed takes the place of fn if the function has to know the types of its
 	// arguments or the settings.
 	typed func(ctx *Context, x *optimizer.FuncCall, args []Datum) (Datum, error)
+	// eval evaluates the arguments, too.
+	eval func(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error)
 }
 
 var builtinProcs = map[uint32]builtinProc{
@@ -77,6 +79,9 @@ func init() {
 }
 
 func callBuiltinProc(p builtinProc, x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	if p.eval != nil {
+		return p.eval(x, slot, ctx)
+	}
 	args := make([]Datum, len(x.Args))
 	for i, a := range x.Args {
 		d, err := evalExprSlot(a, slot, ctx)

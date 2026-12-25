@@ -3,6 +3,7 @@ package optimizer
 import (
 	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -32,6 +33,8 @@ func mixedOperandType(l, r string) string {
 		return "float8"
 	case l == "float8" && number(r), r == "float8" && number(l):
 		return "float8"
+	case l == "bpchar" && r == "varchar", l == "varchar" && r == "bpchar":
+		return "bpchar" // varchar has no operators, and those of bpchar match one operand
 	}
 	return ""
 }
@@ -72,7 +75,19 @@ func scalarTypeName(e Expr) string {
 	if t.IsArray || strings.HasSuffix(t.Name, "[]") {
 		return ""
 	}
+	if t.Name == "char" && len(t.Args) == 0 {
+		return `"char"`
+	}
 	return commonTypeCanonical(t.Name)
+}
+
+// arrayNameOf names the type of an array of t without its length: char is the type
+// "char" then.
+func arrayNameOf(t catalog.Type) string {
+	if t.Name == "char" && len(t.Args) > 0 {
+		return "bpchar[]"
+	}
+	return t.Name + "[]"
 }
 
 func arrayElementTypeName(e Expr) string {
@@ -88,6 +103,17 @@ func asOperandType(e Expr, from, to string) Expr {
 	if from == "" || from == to {
 		return e
 	}
+	if from == "varchar" && to == "bpchar" {
+		// Without its type a literal takes that of the other operand.
+		if lit, ok := e.(*TypedStringLit); ok {
+			return &StringConst{pos: lit.pos, Value: lit.Value}
+		}
+		if c, ok := e.(*CastExpr); ok && c.Typmod == 0 {
+			if lit, ok := c.Operand.(*StringConst); ok && lit.IsUntyped() {
+				return lit
+			}
+		}
+	}
 	if c, ok := e.(*IntegerConst); ok && c.Value > -1e15 && c.Value < 1e15 {
 		return e
 	}
@@ -95,7 +121,8 @@ func asOperandType(e Expr, from, to string) Expr {
 		return e
 	}
 	// An integer or numeric is cast by oper(): no operator takes it with a float8.
-	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from, Compared: to != "float8" || from == "float4"}
+	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from,
+		Compared: to != "float8" && to != "bpchar" && to != "varchar" || from == "float4"}
 }
 
 // coerceMixedOperands casts the operands of a comparison, or of a calculation
@@ -160,8 +187,14 @@ func coerceInList(in *InExpr) Expr {
 			if mixedOperandType(types[i], elem) != "" {
 				e = asOperandType(e, types[i], elem)
 			}
+			if lit, ok := e.(*StringConst); ok && from == "bpchar" && lit.IsUntyped() { // literals alone are a text[]
+				e = &CastExpr{pos: lit.pos, Operand: lit, TargetType: "text"}
+			}
 			if to != "" && types[i] != "" {
 				e = asOperandType(e, elem, to)
+				if lit, ok := e.(*StringConst); ok && to == "bpchar" { // it is no text
+					e = &CastExpr{pos: lit.pos, Operand: lit, TargetType: to}
+				}
 			}
 			in.List[i] = e
 		}

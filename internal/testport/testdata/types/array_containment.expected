@@ -1,0 +1,85 @@
+create table f1(c char(4)[], d bpchar[], i int, e varchar(3)[]); insert into f1 values ('{a,b}','{"a  ",b}',9,'{"a ",b}');
+CREATE TABLE
+INSERT 0 1
+select pg_typeof(c[1]), c[1] = 'a', c[1]='a '::bpchar, c[1]::text='a', length(c[1]), c[1]||'x', c[1] < 'a   ', 'a'=c[1], c[1] in ('a','x'), c[1]=e[1], e[1]='a' from f1;
+ pg_typeof | ?column? | ?column? | ?column? | length | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+-----------+----------+----------+----------+--------+----------+----------+----------+----------+----------+----------
+ character | t        | t        | t        |      1 | ax       | f        | t        | t        | t        | f
+(1 row)
+
+drop table f1;
+DROP TABLE
+select array[1.0,2] @> array[1::numeric], array[1.0] && array[1.00], array[1.0] <@ array[1.00], array[1.0] = array[1.00], array['1 day'::interval] @> array['24 hours'::interval], array[0::float8] @> array['-0'::float8], array_position(array[1.0], 1.00), array_remove(array[1.0,2],1.00), array_replace(array[1.0,2],1.00,3), array_positions(array[1.0,1],1.00);
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | array_position | array_remove | array_replace | array_positions 
+----------+----------+----------+----------+----------+----------+----------------+--------------+---------------+-----------------
+ t        | t        | t        | t        | t        | t        |              1 | {2}          | {3,2}         | {1,2}
+(1 row)
+
+select array['1 day'::interval] && array['24 hours'::interval], array['{"a":1.0}'::jsonb] @> array['{"a":1.00}'::jsonb], array[row(1.0)] @> array[row(1.00)], 1.0 = any(array[1.00]), array[[1.0,2]] @> array[2.0];
+ ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------
+ t        | t        | t        | t        | t
+(1 row)
+
+select array[1.0, null] @> array[null::numeric], array_position(array[1.0,null],null), array_remove(array[null,1.0],null);
+ ?column? | array_position | array_remove 
+----------+----------------+--------------
+ f        |              2 | {1.0}
+(1 row)
+
+create table ar(n numeric[], f float8[], i interval[], c char(3)[], t timestamptz[], j jsonb[], b bytea[], x int[], d date[], e varchar(3)[]);
+CREATE TABLE
+insert into ar values ('{1.0,2.50}','{0,1.5}','{1 day}','{a,b}','{2020-01-01 00:00+00}','[0:1]={"{\"a\":1.0}",2}','{\\x01}','{1,2}','{2020-1-1}','{a}'),(null,null,null,null,null,null,null,null,null,null),('{}','{NULL}','{}','{}','{}','{}','{}','{NULL}','{}','{}');
+INSERT 0 3
+select n @> '{2.5}', n && '{7,1}', '{1}' <@ n, f @> '{-0}', i @> '{24:00}', c @> '{a}', c && array['b '::char(5)], t @> '{2020-01-01 09:00+09}', j @> '{"{\"a\": 1.00}"}', b @> '{\\x01}', x @> '{1}', d <@ '{2020-01-01,2021-1-1}', e @> '{a}' from ar;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------
+ t        | t        | t        | t        | t        | t        | t        | t        | t        | t        | t        | t        | t
+          |          |          |          |          |          |          |          |          |          |          |          | 
+ f        | f        | f        | f        | f        | f        | f        | f        | f        | f        | f        | t        | f
+(3 rows)
+
+select n @> '{}', f @> '{NULL}', f && '{NULL}', x <@ '{1,NULL}', n <@ array[null::numeric] from ar; select count(*) from ar where n @> '{1}'; select count(*) from ar where not n && '{1}';
+ ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------
+ t        | f        | f        | f        | f
+          |          |          |          | 
+ t        | f        | f        | f        | t
+(3 rows)
+
+ count 
+-------
+     1
+(1 row)
+
+ count 
+-------
+     1
+(1 row)
+
+select x @> array[1.0] from ar; select n @> array[1] from ar; select n @> array[1]::int[]::numeric[] from ar;
+ERROR:  operator does not exist: integer[] @> numeric[]
+LINE 1: select x @> array[1.0] from ar;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: numeric[] @> integer[]
+LINE 1: select n @> array[1] from ar;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ ?column? 
+----------
+ t
+ 
+ f
+(3 rows)
+
+select array_position(c,'b '), array_positions(i,'24 hours'), array_remove(i,'24:00'), array_position(t,'2020-01-01 09:00+09'), array_position(j,'2.0') from ar;
+ array_position | array_positions | array_remove | array_position | array_position 
+----------------+-----------------+--------------+----------------+----------------
+              2 | {1}             | {}           |              1 |              1
+                |                 |              |                |               
+                | {}              | {}           |                |               
+(3 rows)
+
+drop table ar;
+DROP TABLE
