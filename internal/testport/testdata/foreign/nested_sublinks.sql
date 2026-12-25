@@ -177,3 +177,7 @@ begin; update t set b = 0 where a in (select a from t where exists (select 1 fro
 begin; update t set b = 0 where a in (select a from t where not exists (select 1 from u where u.b = t.b)); select * from t order by a, b; rollback;
 begin; delete from t where a in (select a from t where exists (select 1 from u where u.b = t.b)); select * from t order by a, b; rollback;
 begin; delete from t using v where v.a = t.a and v.a in (select a from t where exists (select 1 from u where u.b = t.b)); select * from t order by a, b; rollback;
+-- a LATERAL item in the sublink that reads only the outer query
+select * from t where not (a in (select u.b - 4 from u join lateral (select a + 4 as k from v) s on u.b = s.k and t.b = s.k)) order by a, b;
+select * from t where not (a in (select v.a from v join lateral (select c as k from v) s on v.c = s.k and t.b = s.k)) order by a, b;
+select * from t where not (a in (select v.a from v join lateral (select x.c as k from v x join u on x.c = u.b) s on v.c = s.k and t.b = s.k)) order by a, b;

@@ -149,6 +149,9 @@ func (r *planRewriter) node(n Node, depth int) Node {
 		if lj := r.node(fs.localJoin, depth); lj != fs.localJoin {
 			fs.localJoin, changed = lj, true
 		}
+		if c := r.foreignContext(fs.ctx, depth); c != fs.ctx {
+			fs.ctx, changed = c, true
+		}
 	}
 	out := n
 	if changed {
@@ -171,6 +174,31 @@ func (r *planRewriter) exprs(es []Expr, depth int) ([]Expr, bool) {
 		return es, false
 	}
 	return out, true
+}
+
+// foreignContext rewrites the conditions that a scan was planned with: a join with
+// foreign tables of the query around it is planned from them.
+func (r *planRewriter) foreignContext(c *FdwRelContext, depth int) *FdwRelContext {
+	if c == nil || c.Upper != nil {
+		return c
+	}
+	cp := *c
+	var changed bool
+	cp.Restrict, changed = r.exprs(c.Restrict, depth)
+	if j := c.Join; j != nil {
+		join := *j
+		on, onChanged := r.exprs(j.On, depth)
+		filters, filtersChanged := r.exprs(j.Filters, depth)
+		join.On, join.Filters = on, filters
+		join.Outer, join.Inner = r.foreignContext(j.Outer, depth), r.foreignContext(j.Inner, depth)
+		if onChanged || filtersChanged || join.Outer != j.Outer || join.Inner != j.Inner {
+			cp.Join, changed = &join, true
+		}
+	}
+	if !changed {
+		return c
+	}
+	return &cp
 }
 
 // fields replaces the plans and expressions in the exported fields of the
