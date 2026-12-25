@@ -2489,7 +2489,7 @@ func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 			continue
 		}
 		// Counter from the physical sequence page, in its own database.
-		seqFile := storage.RelFileNode{DBOid: heapDBOid, RelOid: seqrelid, Fork: storage.MainFork}
+		seqFile := storage.RelFileNode{DBOid: heapDBOid, RelOid: tbl.FileOID(), Fork: storage.MainFork}
 		last, logCnt, called, haveCounter := readSequencePageTuple(mgr, seqFile, page)
 		p := xlog.SequenceStatePayload{
 			Name:      name,
