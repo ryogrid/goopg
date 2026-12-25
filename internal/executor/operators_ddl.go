@@ -8779,6 +8779,9 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		}
 		flagInval = true
 		droppedOIDs = append(droppedOIDs, dropOID)
+		if err := dropIndexStatistics(o.ctx, idx, dropOID); err != nil {
+			return err
+		}
 		if err := dropRelationStorage(o.ctx, rel, false); err != nil {
 			if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
 				ee.Pos = s.Pos()
@@ -16101,6 +16104,7 @@ func isSupportedBTreeKeyType(name string) bool {
 		// (encodeInetBTreeKey / decodeScalarBTreeKey). Both share the
 		// btree/inet_ops opclass (cidr binary-coerces to it).
 		isInetType(name) || isCidrType(name) ||
+		name == "jsonb" || // btree_jsonb_key.go
 		// money — M0149-0001k5, the int8 key over the Cash count.
 		isMoneyTypeName(name)
 }
@@ -22142,9 +22146,9 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			}
 			// "Domains are allowed for historical reasons, but we warn."
 			if castDomainBase(im, s.ArgTypes[0], o.ctx.CurrentDatabaseOid) != "" {
-				o.ctx.AddWarning("cast will be ignored because the source data type is a domain")
+				o.ctx.AddWarningWithHint("42809", "cast will be ignored because the source data type is a domain", "")
 			} else if castDomainBase(im, s.ArgTypes[1], o.ctx.CurrentDatabaseOid) != "" {
-				o.ctx.AddWarning("cast will be ignored because the target data type is a domain")
+				o.ctx.AddWarningWithHint("42809", "cast will be ignored because the target data type is a domain", "")
 			}
 			// Enforce PG's CREATE CAST argument/return-type rules
 			// (functioncmds.c CreateCast) before registering. DU-002 slice 398.

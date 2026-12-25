@@ -114,18 +114,25 @@ func pgSequenceRel(ctx *Context) storage.RelFileNode {
 // catalog's usual lookup rules. Returns 0 when unknown (temp sequences,
 // embedded setups) — no heap row is written then.
 func sequenceRelOIDForName(cat catalog.Catalog, name string, dbOid uint32) uint32 {
+	if tbl := sequenceRelForName(cat, name, dbOid); tbl != nil {
+		return tbl.OID
+	}
+	return 0
+}
+
+func sequenceRelForName(cat catalog.Catalog, name string, dbOid uint32) *catalog.Table {
 	im, ok := cat.(*catalog.InMemory)
 	if !ok {
-		return 0
+		return nil
 	}
 	schema, bare := "", name
 	if i := lastDotIndex(name); i >= 0 {
 		schema, bare = name[:i], name[i+1:]
 	}
 	if tbl, ok := im.LookupTable(catalog.ExplicitName(schema, bare), dbOid); ok && tbl != nil && tbl.IsSequence {
-		return tbl.OID
+		return tbl
 	}
-	return 0
+	return nil
 }
 
 func lastDotIndex(s string) int {
@@ -284,7 +291,7 @@ func buildSequenceDataTuple(lastValue, logCnt int64, isCalled bool) ([]byte, err
 }
 
 // WriteSequencePageAndLog rewrites the sequence relation's single page
-// (base/<db>/<seqrelid> block 0, PG's fill_seq_fork_with_data shape) and
+// (base/<db>/<relfilenode> block 0, PG's fill_seq_fork_with_data shape) and
 // journals it as XLOG_SEQ_LOG (B1.3b — replacing RecordKindSequenceState).
 // A zero seqrelid (registry-only sequence in a pre-conversion dir, or a
 // temporary sequence) is a silent no-op.
@@ -306,8 +313,8 @@ func writeSequenceForkAndLog(ctx *Context, name string, dbOid uint32, fork stora
 	if ctx == nil || ctx.Pool == nil || ctx.Catalog == nil {
 		return
 	}
-	seqrelid := sequenceRelOIDForName(ctx.Catalog, name, dbOid)
-	if seqrelid == 0 {
+	seq := sequenceRelForName(ctx.Catalog, name, dbOid)
+	if seq == nil {
 		return
 	}
 	tupleBytes, err := buildSequenceDataTuple(lastValue, logCnt, isCalled)
@@ -318,12 +325,12 @@ func writeSequenceForkAndLog(ctx *Context, name string, dbOid uint32, fork stora
 	// session's physical database oid>, e.g. base/5 for postgres sessions —
 	// same as every user table's heap file), NOT the catalog-heap base/1 +
 	// mirror scheme: PG's seq_redo and the promoted standby's nextval both
-	// address base/<dbOid>/<seqrelid> directly.
+	// address base/<dbOid>/<relfilenode> directly.
 	physDBOid := ctx.CurrentDatabaseOid
 	if physDBOid == 0 {
 		physDBOid = dbOid
 	}
-	rel := storage.RelFileNode{DBOid: physDBOid, RelOid: seqrelid, Fork: fork}
+	rel := storage.RelFileNode{DBOid: physDBOid, RelOid: seq.FileOID(), Fork: fork}
 	// An unlogged sequence's main page is written without WAL; its init fork
 	// is logged (fill_seq_fork_with_data). M0149-0003.
 	if sequenceIsUnlogged(ctx, name, dbOid) {

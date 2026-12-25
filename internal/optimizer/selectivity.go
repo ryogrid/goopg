@@ -35,6 +35,7 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 	if expr == nil {
 		return 1.0
 	}
+	expr, child = bindExprKeys(expr, child)
 	switch e := expr.(type) {
 	case *FuncCall:
 		if sel, ok := operatorSelectivity(e, child); ok {
@@ -513,6 +514,10 @@ func statLiteralEqual(stamped, literal, typeName string) bool {
 	if eq, ok := statNumericEqual(stamped, literal, typeName); ok {
 		return eq
 	}
+	if CompareStatValues != nil {
+		c, ok := CompareStatValues(typeName, stamped, literal)
+		return ok && c == 0
+	}
 	return false
 }
 
@@ -958,7 +963,7 @@ func histCmp(a, b, typeName string) int {
 		a = strings.TrimRight(a, " ")
 		b = strings.TrimRight(b, " ")
 	}
-	if an, ok := numericValue(a, typeName); ok {
+	if an, ok := numericValue(a, typeName); ok && typeName != "interval" { // its months have 30 days
 		if bn, ok := numericValue(b, typeName); ok {
 			switch {
 			case an < bn:
@@ -969,8 +974,17 @@ func histCmp(a, b, typeName string) int {
 			return 0
 		}
 	}
+	if CompareStatValues != nil {
+		if c, ok := CompareStatValues(typeName, a, b); ok {
+			return c
+		}
+	}
 	return strings.Compare(a, b)
 }
+
+// CompareStatValues compares two values of a built-in type that does not sort as
+// its text does, such as jsonb and inet. The executor sets it.
+var CompareStatValues func(typeName, a, b string) (int, bool)
 
 // smallIntegers returns a and b if they are integers of a number type that a
 // float64 holds exactly. A plan compares every common value and many bounds for
@@ -1080,6 +1094,9 @@ func numericValue(s, typeName string) (float64, bool) {
 			}
 		}
 		return 0, false
+	case "interval":
+		months, days, micros, ok := parser.ParseIntervalBody(s)
+		return float64(micros) + float64(days)*86400e6 + float64(months)*(365.25/12.0*86400e6), ok
 	case "timestamp", "timestamp without time zone", "timestamptz", "timestamp with time zone":
 		for _, layout := range []string{
 			"2006-01-02 15:04:05.999999-07",
@@ -1428,6 +1445,14 @@ func literalOperand(e Expr) Expr {
 	if lit := typedLiteralText(e); lit != nil {
 		return lit
 	}
+	if c, ok := e.(*CastExpr); ok && c.Explicit && c.Typmod == 0 && c.SourceType == UnknownTypeName {
+		switch c.TargetType { // the other types have constants of their own
+		case "jsonb", "interval", "inet", "cidr", "macaddr", "macaddr8", "uuid", "bytea":
+			if s, ok := c.Operand.(*StringConst); ok {
+				return s
+			}
+		}
+	}
 	return nil
 }
 
@@ -1616,6 +1641,7 @@ func clauseSelectivityWithSource(expr Expr, child Node) selectivityEstimate {
 	if expr == nil {
 		return selectivityEstimate{value: 1.0, reliable: true}
 	}
+	expr, child = bindExprKeys(expr, child)
 	switch e := expr.(type) {
 	case *FuncCall:
 		if sel, ok := operatorSelectivity(e, child); ok {

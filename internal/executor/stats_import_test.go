@@ -111,14 +111,14 @@ func TestPgRestoreAttributeStatsRoundTrip(t *testing.T) {
 			t.Fatalf("%s: %v", r[2], err)
 		}
 		if len(got) != 1 || !got[0][0].BoolValue() {
-			t.Fatalf("%s: returned %v, warnings %v", r[2], renderRows(got), ctx.TakeWarnings())
+			t.Fatalf("%s: returned %v, warnings %v", r[2], renderRows(got), allWarnings(ctx))
 		}
 		imported++
 	}
 	if imported != len(tbl.Columns) {
 		t.Fatalf("imported %d columns, want %d", imported, len(tbl.Columns))
 	}
-	if w := ctx.TakeWarnings(); len(w) != 0 {
+	if w := allWarnings(ctx); len(w) != 0 {
 		t.Fatalf("unexpected warnings: %v", w)
 	}
 	for i := range tbl.Columns {
@@ -140,7 +140,7 @@ func TestPgRestoreAttributeStatsSemantics(t *testing.T) {
 	defer cleanup()
 	call := func(args string) (bool, []string, error) {
 		rows, err := runQueryWithErr(ctx, "SELECT pg_restore_attribute_stats("+args+")")
-		w := ctx.TakeWarnings()
+		w := allWarnings(ctx)
 		if err != nil {
 			return false, w, err
 		}
@@ -260,7 +260,7 @@ func TestPgRestoreRelationStats(t *testing.T) {
 	if err != nil || rows[0][0].BoolValue() {
 		t.Fatalf("reltuples -2: rows=%v err=%v", renderRows(rows), err)
 	}
-	if w := ctx.TakeWarnings(); len(w) != 1 || w[0] != `argument "reltuples" must not be less than -1.0` {
+	if w := allWarnings(ctx); len(w) != 1 || w[0] != `argument "reltuples" must not be less than -1.0` {
 		t.Fatalf("warnings %q", w)
 	}
 	rows, err = runQueryWithErr(ctx, "SELECT pg_restore_relation_stats('schemaname','public','relname','simp_i','relpages',5::integer)")
@@ -331,4 +331,13 @@ func TestImportedRelAllVisibleReachesPlanner(t *testing.T) {
 	if full == none {
 		t.Fatalf("the plan ignores the stored relallvisible:\n%s", full)
 	}
+}
+
+// allWarnings takes the messages of the warnings, with their own SQLSTATE or without.
+func allWarnings(ctx *Context) []string {
+	out := ctx.TakeWarnings()
+	for _, w := range ctx.TakeWarningsWithHint() {
+		out = append(out, w.Message)
+	}
+	return out
 }

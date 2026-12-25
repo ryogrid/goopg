@@ -363,7 +363,7 @@ Lists the walk must build from the node instead of the schema:
   `"*VALUES*".column1`. `Insert.omitted` has the defaults that the executor computes itself, only under VERBOSE. A SELECT that PostgreSQL would not
   pull up stays below a `Subquery Scan on "*SELECT*"` (`insert_source.go`), which the executor passes through. Not done: the `Result`
   above the Append of a UNION ALL (P18-10), and InitPlans, which hang at the ModifyTable in PostgreSQL and at the input here.
-- A kept subquery: what nothing above reads is `NULL::type` in its lists (`unusedColumns`, remove_unused_subquery_outputs).
+- A kept subquery: what nothing above reads is `NULL::type` in its lists (`unusedColumns`, remove_unused_subquery_outputs). Its aggregates that no output, condition or key reads are not computed (`dropUnusedAggregates`): that is decided when the grouping is planned, so a foreign scan does not fetch them.
 - UPDATE/DELETE: assigned expressions, then row identity (`(x + 1), ctid`); wholerow for foreign rows with triggers.
 - `UPDATE ... FROM`, `DELETE ... USING` and trees have a planned join below them (P16-11). Their lists come from the same walk; the marks of the other relations stand where `preprocess_targetlist` adds them. Not done: a column that RETURNING reads and SET casts implicitly is listed twice.
 - Aggregates with FILTER, ORDER BY, WITHIN GROUP, grouping sets and window calls are printed in full (`synthAggCall`, `:1029`, prints the bare name).

@@ -347,10 +347,10 @@ func (reg *subPlanReg) computedText(e optimizer.OutputEntry, at optimizer.Node, 
 			return expr(call, e.Agg.Child)
 		}
 		call, input := &e.Agg.Aggs[i], e.Agg.Input()
-		if e.Agg.Mode == optimizer.AggModeFinal {
-			// PartialSource is not in the plan: its columns have other numbers.
-			if p := partialAggregateBelow(e.Agg.Child); p != nil && i < len(p.Aggs) {
-				call, input = &p.Aggs[i], p.Child
+		if e.Agg.FinishesPartitions() {
+			// Its arguments are those of the first partition's call.
+			if first := partialAggregateBelow(e.Agg.Child); first != nil && i < len(first.Aggs) {
+				call, input = &first.Aggs[i], first.Child
 			}
 		}
 		if t, ok := optimizer.ExprResultType(call.Arg); ok && t.Name == "bytea" && strings.EqualFold(call.Name, "string_agg") && reg.constant != nil {

@@ -110,3 +110,35 @@ SELECT x::text, count(*) FROM m WHERE x = 1 GROUP BY 1 ORDER BY 1;
  1.00 |  1500
 (2 rows)
 
+CREATE TABLE j (j jsonb);
+CREATE TABLE
+INSERT INTO j SELECT CASE WHEN g % 2 = 0 THEN '1.0' ELSE '1.00' END::jsonb FROM generate_series(1, 2000) g;
+INSERT 0 2000
+CREATE INDEX jx ON j (j);
+CREATE INDEX
+VACUUM ANALYZE j;
+VACUUM
+EXPLAIN (COSTS OFF) SELECT j::text, count(*) FROM j WHERE j = '1' GROUP BY 1 ORDER BY 1;
+                 QUERY PLAN                 
+--------------------------------------------
+ Sort
+   Sort Key: ((j)::text)
+   ->  HashAggregate
+         Group Key: (j)::text
+         ->  Index Only Scan using jx on j
+               Index Cond: (j = '1'::jsonb)
+(6 rows)
+
+SELECT j::text, count(*) FROM j WHERE j = '1' GROUP BY 1 ORDER BY 1;
+  j   | count 
+------+-------
+ 1.0  |  1000
+ 1.00 |  1000
+(2 rows)
+
+SELECT relpages > 8 AS no_posting_lists FROM pg_class WHERE relname = 'jx';
+ no_posting_lists 
+------------------
+ t
+(1 row)
+

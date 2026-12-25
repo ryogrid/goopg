@@ -1,6 +1,8 @@
 package optimizer
 
 import (
+	"slices"
+
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -16,19 +18,13 @@ import (
 // can see them (indcheckxmin).
 func plannerIndexes(cat catalog.Catalog, tbl *catalog.Table) []*catalog.Index {
 	all := cat.IndexesOnTable(tbl)
-	for i, idx := range all {
-		if idx != nil && !plannerIndex(cat, idx) {
-			out := make([]*catalog.Index, 0, len(all)-1)
-			out = append(out, all[:i]...)
-			for _, rest := range all[i+1:] {
-				if rest == nil || plannerIndex(cat, rest) {
-					out = append(out, rest)
-				}
-			}
-			return out
+	out := make([]*catalog.Index, 0, len(all))
+	for _, idx := range slices.Backward(all) { // get_relation_info puts each at the front
+		if idx == nil || plannerIndex(cat, idx) {
+			out = append(out, idx)
 		}
 	}
-	return all
+	return out
 }
 
 func plannerIndex(cat catalog.Catalog, idx *catalog.Index) bool {

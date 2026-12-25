@@ -645,6 +645,9 @@ func (sc *standbyController) finalizePromotion() error {
 	if err := sc.rt.MultiXact.CatchUp(false); err != nil {
 		return fmt.Errorf("promote: %w", err)
 	}
+	if err := sc.rt.ReloadForkMaps(); err != nil {
+		return fmt.Errorf("promote: %w", err)
+	}
 	if err := initdb.RemoveStandbySignal(sc.rt.DataDir); err != nil {
 		return fmt.Errorf("promote: remove standby.signal: %w", err)
 	}
@@ -1096,6 +1099,9 @@ func promoteAfterRecovery(rt *initdb.Runtime, end archiveRecoveryEnd, logger *sl
 		return nil
 	}
 	if err := rt.MultiXact.CatchUp(false); err != nil {
+		return fmt.Errorf("promote after recovery: %w", err)
+	}
+	if err := rt.ReloadForkMaps(); err != nil {
 		return fmt.Errorf("promote after recovery: %w", err)
 	}
 	oldTLI, err := initdb.LoadOrCreateTimelineID(rt.DataDir)

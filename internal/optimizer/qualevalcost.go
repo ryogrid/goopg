@@ -54,6 +54,11 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 			if n.Op != parser.OpAnd && n.Op != parser.OpOr {
 				perTuple++
 				perTuple += implicitNumericCoercionOps(n.Left, n.Right)
+				if l, ok := n.Left.(*FuncCall); ok && l.Name == "row" && len(l.Args) > 1 {
+					if r, ok := n.Right.(*FuncCall); ok && r.Name == "row" {
+						perTuple += float64(len(l.Args) - 1) // a RowCompareExpr: one operator per pair
+					}
+				}
 			}
 		case *CastExpr:
 			perTuple += castOps(n)
@@ -69,8 +74,11 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 				cost = n.Cost
 			} else if textSearchConversion(n.Name) {
 				cost = 100
-			} else if strings.EqualFold(n.Name, "coalesce") {
-				cost = 0 // cost_qual_eval_walker has no charge for a CoalesceExpr
+			} else {
+				switch strings.ToLower(n.Name) {
+				case "coalesce", "row", "array_construct", "array_subscript", "array_slice", FieldSelectFuncName:
+					cost = 0 // no functions in PostgreSQL, so cost_qual_eval_walker has no charge
+				}
 			}
 			perTuple += cost
 		case *IsDistinctFromExpr:

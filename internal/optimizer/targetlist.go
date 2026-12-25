@@ -162,13 +162,19 @@ func unusedColumns(x *SubqueryScan, used []OutputEntry) map[int]bool {
 	out := map[int]bool{}
 	for i, c := range x.schema {
 		e, ok := EntryOf(x.Child, i)
-		if ok && (e.Column.Column != "" || e.Agg != nil && e.Index >= len(e.Agg.GroupExprs)) && !key[e] && !slices.ContainsFunc(used, func(u OutputEntry) bool {
+		if ok && (e.Column.Column != "" || e.Agg != nil && e.Index >= len(e.Agg.GroupExprs) && !volatileAggregate(e)) && !key[e] && !slices.ContainsFunc(used, func(u OutputEntry) bool {
 			return u.Column.Column == "*" || u.Column.Column == c.Name
 		}) {
 			out[i] = true
 		}
 	}
 	return out
+}
+
+// volatileAggregate reports an aggregate that has to be computed.
+func volatileAggregate(e OutputEntry) bool {
+	i := e.Index - len(e.Agg.GroupExprs)
+	return i < len(e.Agg.Aggs) && slices.ContainsFunc(aggregateArgExprs(&e.Agg.Aggs[i]), func(a Expr) bool { return targetIsVolatile(a, nil) })
 }
 
 // root handles the plan n of a query level.
@@ -728,7 +734,7 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 	case *Aggregate:
 		switch g := len(x.GroupExprs); {
 		case i < g && x.Mode == AggModeFinal && x.PartialSource != nil:
-			return EntryOf(x.Child, i) // GroupExprs are over the input of the partial one
+			return EntryOf(x.Child, i) // the keys are written for the input of the partial groups
 		case i < g:
 			return exprEntry(x.GroupExprs[i], x.Child, projector(x.Child))
 		case i < x.GroupingMaskColOffset()+len(x.GroupingMasks):
@@ -911,6 +917,11 @@ func (w *targetWalker) readsFrom(list []OutputEntry, e Expr, column func(int) Ou
 	return list
 }
 
+// FinishesPartitions says that the partial groups below are those of partitions.
+func (n *Aggregate) FinishesPartitions() bool {
+	return n.Mode == AggModeFinal && finalOverPartitions(n)
+}
+
 // Input is the node that the arguments of the aggregates are written for.
 func (n *Aggregate) Input() Node {
 	if n.Mode == AggModeFinal && n.PartialSource != nil {
@@ -1002,7 +1013,7 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 				}
 			}
 			for _, e := range need {
-				if e.Home == n || returns(n, e) {
+				if e.Home == n || (agg == nil || !agg.FinishesPartitions()) && returns(n, e) {
 					own = addEntries(own, e)
 				}
 			}
@@ -1104,7 +1115,9 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 		if !target {
 			out = w.ordered(need, nil, func(e OutputEntry) bool { return returns(x.Child, e) || e.Home == n })
 		}
-		w.walk(x.Child, w.inputsOf(out, n), extra, 0, target)
+		// The plan below a gating Result keeps the target of its relation
+		// (create_gating_plan).
+		w.walk(x.Child, w.inputsOf(out, n), extra, 0, target && x.OneTimeFilter == nil)
 	case *SetOp:
 		out = w.setOp(x, need, target)
 	case *RecursiveUnion:
@@ -1475,7 +1488,9 @@ func (w *targetWalker) aggregate(x *Aggregate, need, extra []OutputEntry) []Outp
 	}
 	var input []OutputEntry
 	if x.Mode == AggModeFinal && x.PartialSource != nil {
-		input = w.all(x.Child)
+		if input = w.all(x.PartialSource); finalOverPartitions(x) {
+			input = w.all(x.Child)
+		}
 	} else {
 		// make_group_input_target: first the keys, in the order of the select
 		// list, then what the rest is computed from.
@@ -1887,7 +1902,7 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 			return hasEntry(columns, e)
 		}
 		if !member {
-			return returns(x, e)
+			return returns(x, e) || hasEntry(columns, e)
 		}
 		return slices.ContainsFunc(appendParents(x), func(p *SetOp) bool { return p.RTID == e.Column.RTID && p.RTID != 0 })
 	}

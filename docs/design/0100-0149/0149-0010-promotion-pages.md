@@ -50,6 +50,14 @@ correct. Two goopg gaps hid the table:
 
 With both, TestPort\_Recovery015PromotionPages passes all\-goopg.
 
+**Superseded for the refresh \(P14\-95\).** Loading only what the catalog did not know left out indexes, changed
+columns, constraints and much more. `RefreshCatalogAfterReplay` now fills a new catalog with the loaders of the
+server's start \(`catalogLoader`\), from the rows of committed transactions, and puts it in the place of the old one
+\(`catalog.FinishReload`\). It runs after the commit is marked in clog and before the transaction's locks are
+released, for the transactions that changed a catalog themselves \(`StreamReplayer.changedCatalogs`\); until then a
+commit of another one could use up the note. Pages that hold only initdb's rows are not decoded again. Counters of
+sequences stay in their registry and follow the replayed pages.
+
 ## Slice 3: mixed runs \(M0149\-0010b, partial\)
 
 tapnode gains `NewPG` \(Cluster.pm init with allows\_streaming\), `InitFromBackupPG` and AppendConf for PG nodes.

@@ -685,7 +685,7 @@ func (ctx *Context) indexAllEqualImage(idx *catalog.Index) bool {
 			return false
 		}
 		typ := col.Type.Name
-		if isNumericType(typ) || isFloat8Type(typ) || isIntervalTypeName(typ) {
+		if isNumericType(typ) || isFloat8Type(typ) || isIntervalTypeName(typ) || typ == "jsonb" {
 			return false
 		}
 		if !isSupportedBTreeKeyType(typ) {
