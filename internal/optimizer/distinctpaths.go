@@ -234,10 +234,10 @@ func distinctClauseKeys(orderKeys []SortKey, cols Schema) []SortKey {
 // keyCols are the output columns to compare, for the unique candidate: those of
 // Keys, or all if they are all constant.
 func (n *Distinct) keyCols() []int {
-	all := !slices.Contains(n.Constant, false)
+	all := !slices.Contains(n.Redundant, false)
 	var cols []int
 	for i := range n.schema {
-		if all || i >= len(n.Constant) || !n.Constant[i] {
+		if all || i >= len(n.Redundant) || !n.Redundant[i] {
 			cols = append(cols, i)
 		}
 	}

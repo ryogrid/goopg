@@ -348,7 +348,7 @@ func TestAnalyzeWindowAggregateFunctionsRejected(t *testing.T) {
 		"42601")
 	expectAnalyzeCode(t, cat,
 		"SELECT sum() OVER () FROM pgbench_accounts",
-		"42601")
+		"42883")
 }
 
 // TestAnalyzeCreateFunctionPassesThrough pins M0015 Stage A step 3:

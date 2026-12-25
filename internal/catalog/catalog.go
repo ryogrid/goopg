@@ -4363,67 +4363,15 @@ type UserConversion struct {
 	DBOid uint32
 }
 
-// BuiltinTSTemplateOID maps the fixed real-PG OIDs (pg_ts_template.dat) of the
-// four built-in text search templates, keyed by lower-case template name. Only
-// these are resolvable by CREATE TEXT SEARCH DICTIONARY ... TEMPLATE = ...;
-// goopg implements no CREATE TEXT SEARCH TEMPLATE (a C-function-loading
-// feature with no analog here). DU-002 slice 437 (M0119-0004).
-var BuiltinTSTemplateOID = map[string]uint32{
-	"simple":    3727,
-	"synonym":   3730,
-	"ispell":    3733,
-	"thesaurus": 3742,
-}
-
-// tsDictTemplateOptionSpec mirrors each built-in template's own init
-// function's option-name whitelist — dsimple_init (dict_simple.c),
-// dsynonym_init (dict_synonym.c), dispell_init (dict_ispell.c), and
-// thesaurus_init (dict_thesaurus.c) — the target of verify_dictoptions
-// (tsearchcmds.c). Both the allowed key set and the literal "unrecognized
-// ... parameter" message text differ per template in real PG; there is no
-// shared format string to derive this from. DU-002 CREATE/ALTER TEXT SEARCH
-// DICTIONARY option-validation follow-up (M0119-0004).
+// tsDictTemplateOptionSpec has the options that the init functions of dict_synonym.c,
+// dict_ispell.c and dict_thesaurus.c take, and the name their messages use.
 var tsDictTemplateOptionSpec = map[string]struct {
 	allowed []string
 	label   string
 }{
-	"simple":    {allowed: []string{"stopwords", "accept"}, label: "simple dictionary"},
 	"synonym":   {allowed: []string{"synonyms", "casesensitive"}, label: "synonym"},
 	"ispell":    {allowed: []string{"dictfile", "afffile", "stopwords"}, label: "Ispell"},
 	"thesaurus": {allowed: []string{"dictfile", "dictionary"}, label: "Thesaurus"},
-}
-
-// ValidateTSDictOptions mirrors verify_dictoptions (tsearchcmds.c): rejects
-// any option key the named template's own init function doesn't recognize,
-// using the exact same message text real PG's four init functions raise
-// (e.g. dsimple_init's `unrecognized simple dictionary parameter: "%s"`).
-// tmplName is a no-op key (returns nil) for any name not in
-// tsDictTemplateOptionSpec — CREATE/ALTER already reject an unresolved
-// template name earlier, so this only ever sees the four built-ins here.
-func ValidateTSDictOptions(tmplName string, opts []parser.TSDictOption) error {
-	spec, ok := tsDictTemplateOptionSpec[tmplName]
-	if !ok {
-		return nil
-	}
-	for _, opt := range opts {
-		if !slices.Contains(spec.allowed, opt.Key) {
-			return fmt.Errorf("unrecognized %s parameter: %q", spec.label, opt.Key)
-		}
-	}
-	return nil
-}
-
-// builtinTSTemplateNameForOID reverse-looks-up BuiltinTSTemplateOID (only 4
-// entries, so a linear scan is simplest) — used by AlterTSDictOptions, which
-// only has the dictionary's stored Template OID, not the name given at
-// CREATE time.
-func builtinTSTemplateNameForOID(oid uint32) (string, bool) {
-	for name, o := range BuiltinTSTemplateOID {
-		if o == oid {
-			return name, true
-		}
-	}
-	return "", false
 }
 
 // UserTSDict records a CREATE TEXT SEARCH DICTIONARY so pg_dump's
@@ -4458,74 +4406,6 @@ type UserTSDict struct {
 	DBOid uint32
 }
 
-// BuiltinTSParserOID maps the fixed real-PG OID (pg_ts_parser.dat) of the one
-// built-in text search parser goopg models, keyed by lower-case parser name.
-// dumpTSConfig's own query (`SELECT nspname, prsname FROM pg_ts_parser p,
-// pg_namespace n WHERE p.oid = '<cfgparser>' ...`) needs a live pg_ts_parser
-// row to resolve a configuration's PARSER = ... clause by OID — CREATE TEXT
-// SEARCH PARSER is unimplemented (a C-function-loading feature with no
-// analog here), so no user-defined parser can ever be named. DU-002 slice 446
-// (M0119-0004).
-var BuiltinTSParserOID = map[string]uint32{
-	"default": 3722,
-}
-
-// BuiltinTSDictOID maps the fixed real-PG OID (pg_ts_dict.dat) of the one
-// built-in text search dictionary goopg surfaces in pg_ts_dict, keyed by
-// lower-case dictionary name. A CREATE TEXT SEARCH CONFIGURATION's ADD
-// MAPPING ... WITH simple clause names this dictionary; dumpTSConfig's
-// mapdict::regdictionary cast needs a live pg_ts_dict row (by OID) to
-// resolve it back to a bare name. Only "simple" is modeled — it is the only
-// dictionary with no external data-file dependency, and the overwhelmingly
-// common default in practice. DU-002 slice 446 (M0119-0004).
-var BuiltinTSDictOID = map[string]uint32{
-	"simple": 3765,
-}
-
-// BuiltinTSConfigLanguages is the set of snowball-stemmer language names real
-// PG's initdb creates as pg_ts_config rows (each `CREATE TEXT SEARCH
-// CONFIGURATION pg_catalog.<lang> (PARSER = default);` + a mapping to
-// `<lang>_stem`, `postgres/src/backend/snowball/snowball_create.sql`) — unlike
-// `simple` (the only *bootstrap* pg_ts_config.dat row, `postgres/src/include/
-// catalog/pg_ts_config.dat`), these are not static catalog constants with
-// fixed OIDs, so goopg does not model them as real catalog rows. This set only
-// lets `CREATE TEXT SEARCH CONFIGURATION x (COPY = <lang>)` resolve a valid
-// COPY source name (with an empty mapping set, since goopg implements no
-// snowball stemming) instead of erroring 42704 "does not exist". DU-002
-// follow-up (M0134-0068).
-var BuiltinTSConfigLanguages = map[string]bool{
-	"simple": true,
-	"arabic":     true,
-	"armenian":   true,
-	"basque":     true,
-	"catalan":    true,
-	"danish":     true,
-	"dutch":      true,
-	"english":    true,
-	"estonian":   true,
-	"finnish":    true,
-	"french":     true,
-	"german":     true,
-	"greek":      true,
-	"hindi":      true,
-	"hungarian":  true,
-	"indonesian": true,
-	"irish":      true,
-	"italian":    true,
-	"lithuanian": true,
-	"nepali":     true,
-	"norwegian":  true,
-	"portuguese": true,
-	"romanian":   true,
-	"russian":    true,
-	"serbian":    true,
-	"spanish":    true,
-	"swedish":    true,
-	"tamil":      true,
-	"turkish":    true,
-	"yiddish":    true,
-}
-
 // TSTokenType is one row of ts_token_type()'s fixed output for the "default"
 // parser: (tokid, alias, description). Mirrors wparser_def.c's static
 // lex_descr table (the only parser goopg models). Order matches upstream's
@@ -4540,7 +4420,7 @@ type TSTokenType struct {
 }
 
 // DefaultParserTokenTypes is the fixed 23-row token-type table for the
-// built-in "default" parser (BuiltinTSParserOID["default"] = 3722). Verified
+// built-in "default" parser (DefaultTSParserOID). Verified
 // byte-for-byte against `SELECT * FROM ts_token_type(3722)` on real PG 18.3.
 // TSTokenTypeID returns the maptokentype int for a token-type alias, or
 // (0,false) if unknown. B3.6: pg_ts_config_map.maptokentype is the numeric
@@ -10727,7 +10607,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "source", Type: Type{Name: "text"}, Ordinal: 8},
 			{Name: "min_val", Type: Type{Name: "text"}, Ordinal: 9},
 			{Name: "max_val", Type: Type{Name: "text"}, Ordinal: 10},
-			{Name: "enumvals", Type: Type{Name: "text"}, Ordinal: 11},
+			{Name: "enumvals", Type: Type{Name: "text[]"}, Ordinal: 11},
 			{Name: "boot_val", Type: Type{Name: "text"}, Ordinal: 12},
 			{Name: "reset_val", Type: Type{Name: "text"}, Ordinal: 13},
 			{Name: "sourcefile", Type: Type{Name: "text"}, Ordinal: 14},
@@ -10871,7 +10751,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "trusted", Type: Type{Name: "bool"}, Ordinal: 4},
 			{Name: "relocatable", Type: Type{Name: "bool"}, Ordinal: 5},
 			{Name: "schema", Type: Type{Name: "text"}, Ordinal: 6},
-			{Name: "requires", Type: Type{Name: "text"}, Ordinal: 7},
+			{Name: "requires", Type: Type{Name: "name[]"}, Ordinal: 7},
 			{Name: "comment", Type: Type{Name: "text"}, Ordinal: 8},
 		},
 		OID: 3392,
@@ -10996,12 +10876,12 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "file_name", Type: Type{Name: "text"}, Ordinal: 1},
 			{Name: "line_number", Type: Type{Name: "int4"}, Ordinal: 2},
 			{Name: "type", Type: Type{Name: "text"}, Ordinal: 3},
-			{Name: "database", Type: Type{Name: "text"}, Ordinal: 4},
-			{Name: "user_name", Type: Type{Name: "text"}, Ordinal: 5},
+			{Name: "database", Type: Type{Name: "text[]"}, Ordinal: 4},
+			{Name: "user_name", Type: Type{Name: "text[]"}, Ordinal: 5},
 			{Name: "address", Type: Type{Name: "text"}, Ordinal: 6},
 			{Name: "netmask", Type: Type{Name: "text"}, Ordinal: 7},
 			{Name: "auth_method", Type: Type{Name: "text"}, Ordinal: 8},
-			{Name: "options", Type: Type{Name: "text"}, Ordinal: 9},
+			{Name: "options", Type: Type{Name: "text[]"}, Ordinal: 9},
 			{Name: "error", Type: Type{Name: "text"}, Ordinal: 10},
 		},
 		OID: 12114,
@@ -11038,8 +10918,8 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "name", Type: Type{Name: "text"}, Ordinal: 0},
 			{Name: "statement", Type: Type{Name: "text"}, Ordinal: 1},
 			{Name: "prepare_time", Type: Type{Name: "timestamptz"}, Ordinal: 2},
-			{Name: "parameter_types", Type: Type{Name: "text"}, Ordinal: 3},
-			{Name: "result_types", Type: Type{Name: "text"}, Ordinal: 4},
+			{Name: "parameter_types", Type: Type{Name: "regtype[]"}, Ordinal: 3},
+			{Name: "result_types", Type: Type{Name: "regtype[]"}, Ordinal: 4},
 			{Name: "from_sql", Type: Type{Name: "bool"}, Ordinal: 5},
 			{Name: "generic_plans", Type: Type{Name: "int8"}, Ordinal: 6},
 			{Name: "custom_plans", Type: Type{Name: "int8"}, Ordinal: 7},
@@ -12571,16 +12451,7 @@ func (c *InMemory) registerSystemTables() {
 	pgOpfamily.rowsFor = func(c *InMemory) [][]string { return pgOpfamily.rowsForDB(c, DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_opfamily"] = pgOpfamily
 
-	// pg_ts_parser — text-search parser catalog (OID 3601). pg_dump's
-	// getTSParsers runs `SELECT tableoid, oid, prsname, prsnamespace,
-	// prsstart::oid, prstoken::oid, prsend::oid, prsheadline::oid,
-	// prslextype::oid FROM pg_ts_parser` — it reads ALL TS parsers and filters
-	// out system-defined ones at dump-out time by namespace dumpability. goopg
-	// defines no user TS parsers, and the built-ins are in pg_catalog (never
-	// dumped), so this view is correctly empty (0 rows). The ::oid casts in the
-	// query are no-ops since the prs* columns are regproc (oid-compatible).
-	// Schema matches PG's pg_ts_parser (pg_ts_parser.h). M0110-0001 (DU-002
-	// slice 12).
+	// pg_ts_parser: CREATE TEXT SEARCH PARSER needs functions in C, so users have none.
 	pgTSParser := &Table{
 		Schema: "pg_catalog", Name: "pg_ts_parser", Virtual: true,
 		Columns: []Column{
@@ -12595,61 +12466,10 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3601,
 	}
-	// As of DU-002 slice 446 this view is no longer unconditionally empty: it
-	// surfaces the one real built-in parser (BuiltinTSParserOID["default"]) in
-	// the pg_catalog namespace, because dumpTSConfig's own query (`SELECT
-	// nspname, prsname FROM pg_ts_parser p, pg_namespace n WHERE p.oid =
-	// '<cfgparser>' ...`) needs a live row to resolve a user-created
-	// configuration's PARSER = ... clause by OID — namespace dumpability
-	// still filters it out of getTSParsers' own dump list, matching the
-	// previous "always empty" behavior for that query. goopg has no real
-	// start/token/end/headline/lextype routines behind this built-in, so all
-	// four surface as OID 0 (InvalidOid) — never read by dumpTSConfig.
-	pgTSParser.rowsFor = func(c *InMemory) [][]string {
-		names := make([]string, 0, len(BuiltinTSParserOID))
-		for name := range BuiltinTSParserOID {
-			names = append(names, name)
-		}
-		sort.Strings(names) // deterministic row order
-		rows := make([][]string, 0, len(names))
-		for _, name := range names {
-			rows = append(rows, []string{
-				strconv.FormatUint(uint64(BuiltinTSParserOID[name]), 10), // oid
-				name, // prsname
-				"11", // prsnamespace (pg_catalog OID=11)
-				"0",  // prsstart
-				"0",  // prstoken
-				"0",  // prsend
-				"0",  // prsheadline
-				"0",  // prslextype
-			})
-		}
-		return rows
-	}
+	pgTSParser.rowsFor = func(*InMemory) [][]string { return pgTSParserRows() }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_ts_parser"] = pgTSParser
 
-	// pg_ts_template — text-search template catalog (OID 3764). pg_dump's
-	// getTSTemplates runs `SELECT tableoid, oid, tmplname, tmplnamespace,
-	// tmplinit::oid, tmpllexize::oid FROM pg_ts_template` — it reads ALL TS
-	// templates and filters out system-defined ones at dump-out time by
-	// namespace dumpability. goopg defines no user TS templates (CREATE TEXT
-	// SEARCH TEMPLATE stays a parsed-and-discarded compat no-op — a
-	// C-function-loading feature with no analog here), so getTSTemplates'
-	// own dump output is correctly empty either way. As of DU-002 slice 437
-	// this view is no longer unconditionally empty, though: it now surfaces
-	// the four real built-in templates (BuiltinTSTemplateOID) in the
-	// pg_catalog namespace, because dumpTSDictionary's own query
-	// (`SELECT nspname, tmplname FROM pg_ts_template p, pg_namespace n WHERE
-	// p.oid = '<dicttemplate>' ...`) needs a live row to resolve a
-	// user-created dictionary's TEMPLATE = ... clause by OID — namespace
-	// dumpability still filters all four out of getTSTemplates' own dump
-	// list, matching the previous "always empty" behavior for that query.
-	// The ::oid casts in the query are no-ops since the tmpl* columns are
-	// regproc (oid-compatible); goopg has no init/lexize routines behind
-	// these built-ins, so both surface as OID 0 (InvalidOid) — never read by
-	// dumpTSDictionary, only tmplname/tmplnamespace are. Schema matches PG's
-	// pg_ts_template (pg_ts_template.h). M0110-0001 (DU-002 slice 13, slice
-	// 437 follow-up).
+	// pg_ts_template: the same holds for templates.
 	pgTSTemplate := &Table{
 		Schema: "pg_catalog", Name: "pg_ts_template", Virtual: true,
 		Columns: []Column{
@@ -12661,33 +12481,15 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3764,
 	}
-	pgTSTemplate.rowsFor = func(c *InMemory) [][]string {
-		names := make([]string, 0, len(BuiltinTSTemplateOID))
-		for name := range BuiltinTSTemplateOID {
-			names = append(names, name)
-		}
-		sort.Strings(names) // deterministic row order
-		rows := make([][]string, 0, len(names))
-		for _, name := range names {
-			rows = append(rows, []string{
-				strconv.FormatUint(uint64(BuiltinTSTemplateOID[name]), 10), // oid
-				name, // tmplname
-				"11", // tmplnamespace (pg_catalog OID=11)
-				"0",  // tmplinit (no real init routine)
-				"0",  // tmpllexize (no real lexize routine)
-			})
-		}
-		return rows
-	}
+	pgTSTemplate.rowsFor = func(*InMemory) [][]string { return pgTSTemplateRows() }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_ts_template"] = pgTSTemplate
 
 	// pg_ts_dict — text-search dictionary catalog (OID 3600). pg_dump's
 	// getTSDictionaries runs `SELECT tableoid, oid, dictname, dictnamespace,
 	// dictowner, dicttemplate, dictinitoption FROM pg_ts_dict` — it reads ALL
 	// TS dictionaries and filters out system-defined ones at dump-out time by
-	// namespace dumpability. goopg defines no built-in TS dictionaries so this
-	// view was previously always empty (0 rows); as of DU-002 slice 437 it
-	// surfaces user-created dictionaries (CREATE TEXT SEARCH DICTIONARY),
+	// namespace dumpability. It
+	// surfaces the built-in and the user-created dictionaries, the latter
 	// stored in InMemory.userTSDicts, so pg_dump's getTSDictionaries /
 	// dumpTSDictionary round-trip them. dicttemplate is an oid FK to
 	// pg_ts_template (not a regproc); dictinitoption is text (NULL when no
@@ -12705,10 +12507,8 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3600,
 	}
-	// The base virtual view always reflects DefaultDBOid's dictionaries plus
-	// the BKI-pinned "simple" builtin (namespace dumpability still filters the
-	// builtin out of getTSDictionaries' own dump list, matching the previous
-	// "always empty" behavior there). A per-connection dbOid-scoped row-set is
+	// The base virtual view reflects DefaultDBOid's dictionaries. A per-connection
+	// dbOid-scoped row-set is
 	// wired in via executor.Context.PgTSDictRows so a pg_dump restoring into a
 	// non-default database sees only its own dictionaries (DU-002 slice 446;
 	// dbOid scoping: M0122-0007 4e follow-up).
@@ -12769,35 +12569,8 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3603,
 	}
-	// The base virtual view always reflects DefaultDBOid's configuration
-	// mappings. A per-connection dbOid-scoped row-set is wired in via
-	// executor.Context.PgTSConfigMapRows (see wireExtensionRows).
-	// M0122-0007 4e follow-up (DU-002 round-trip probe unblock).
-	pgTSConfigMap.rowsFor = func(c *InMemory) [][]string {
-		cfgs := c.ListUserTSConfigs(DefaultDBOid)
-		var rows [][]string
-		for _, uc := range cfgs {
-			tokIDByName := make(map[string]int, len(DefaultParserTokenTypes))
-			for _, tt := range DefaultParserTokenTypes {
-				tokIDByName[tt.Alias] = tt.TokID
-			}
-			for _, m := range uc.Mappings {
-				tokID, ok := tokIDByName[m.TokenType]
-				if !ok {
-					continue
-				}
-				for seq, dictOID := range m.DictOIDs {
-					rows = append(rows, []string{
-						strconv.FormatUint(uint64(uc.OID), 10),  // mapcfg
-						strconv.Itoa(tokID),                     // maptokentype
-						strconv.Itoa(seq + 1),                   // mapseqno (1-based)
-						strconv.FormatUint(uint64(dictOID), 10), // mapdict
-					})
-				}
-			}
-		}
-		return rows
-	}
+	pgTSConfigMap.rowsForDB = func(c *InMemory, dbOid uint32) [][]string { return c.PGTSConfigMapRowsForDBOid(NamespaceDBOid(dbOid)) }
+	pgTSConfigMap.rowsFor = func(c *InMemory) [][]string { return c.PGTSConfigMapRowsForDBOid(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_ts_config_map"] = pgTSConfigMap
 
 	// pg_foreign_data_wrapper — foreign-data wrapper catalog (OID 2328).
@@ -16144,194 +15917,6 @@ func (c *InMemory) PGConversionRowsForDBOid(dbOid uint32) [][]string {
 	return out
 }
 
-// CreateTSDict records a CREATE TEXT SEARCH DICTIONARY in the runtime
-// pg_ts_dict registry so pg_dump's getTSDictionaries / dumpTSDictionary
-// re-emit it. `schema` is the (already-resolved) schema name the dictionary
-// lives in; an unknown schema resolves to the public namespace OID. Returns
-// the new OID, or 0 with an error if a same-named dictionary already exists in
-// the same (dbOid, namespace) (PG enforces a unique (dictname, dictnamespace)
-// per database). dbOid is variadic (resolveDBOid's convention, defaulting to
-// DefaultDBOid) so two distinct databases may each CREATE TEXT SEARCH
-// DICTIONARY a same-named dictionary without colliding — mirrors
-// CreateConversion. DU-002 slice 437 (M0119-0004); dbOid scoping: M0122-0007 4e
-// follow-up.
-func (c *InMemory) CreateTSDict(ud *UserTSDict, schema string, dbOid ...uint32) (uint32, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	oid := resolveDBOid(dbOid)
-	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
-		nsOID = c.schemas["public"]
-	}
-	for _, existing := range c.userTSDicts {
-		if existing.DBOid == oid && existing.NamespaceOID == nsOID && existing.Name == ud.Name {
-			return 0, fmt.Errorf("text search dictionary %q already exists", ud.Name)
-		}
-	}
-	ud.OID = c.allocOIDLocked()
-	ud.NamespaceOID = nsOID
-	ud.DBOid = oid
-	c.userTSDicts = append(c.userTSDicts, ud)
-	return ud.OID, nil
-}
-
-// DropTSDict removes the user-created text search dictionary with the given
-// bare name in the given schema from the registry. Returns true if one was
-// found and removed. `schema` resolves like CreateTSDict (unknown → public).
-// DU-002 slice 437.
-// FindTSDict returns the user TS dictionary matching (schema, name), or nil.
-// B3.5: the emit sites capture the OID after a registry mutation to journal
-// the pg_ts_dict heap row.
-func (c *InMemory) FindTSDict(name, schema string, dbOid ...uint32) *UserTSDict {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	oid := resolveDBOid(dbOid)
-	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 && schema == "" {
-		nsOID = c.schemas["public"]
-	}
-	for _, ud := range c.userTSDicts {
-		if ud.DBOid == oid && ud.NamespaceOID == nsOID && ud.Name == name {
-			return ud
-		}
-	}
-	return nil
-}
-
-func (c *InMemory) DropTSDict(name, schema string, dbOid ...uint32) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	oid := resolveDBOid(dbOid)
-	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 && schema == "" {
-		nsOID = c.schemas["public"]
-	}
-	for i, ud := range c.userTSDicts {
-		if ud.DBOid == oid && ud.NamespaceOID == nsOID && ud.Name == name {
-			c.userTSDicts = append(c.userTSDicts[:i], c.userTSDicts[i+1:]...)
-			return true
-		}
-	}
-	return false
-}
-
-// ListUserTSDicts returns the user-created text search dictionaries in
-// creation order. DU-002 slice 437.
-func (c *InMemory) ListUserTSDicts() []*UserTSDict {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if len(c.userTSDicts) == 0 {
-		return nil
-	}
-	out := make([]*UserTSDict, len(c.userTSDicts))
-	copy(out, c.userTSDicts)
-	return out
-}
-
-// ListUserTSDictsForDBOid returns dbOid's own user-created text search
-// dictionaries, in creation order. Unlike ListUserTSDicts (unfiltered), this
-// scopes to one database so pg_dump's getTSDictionaries sees only the
-// connecting database's own dictionaries. Mirrors
-// ListUserConversionsForDBOid. M0122-0007 4e follow-up (DU-002 round-trip
-// probe unblock).
-func (c *InMemory) ListUserTSDictsForDBOid(dbOid uint32) []*UserTSDict {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if len(c.userTSDicts) == 0 {
-		return nil
-	}
-	out := make([]*UserTSDict, 0, len(c.userTSDicts))
-	for _, ud := range c.userTSDicts {
-		if ud.DBOid == dbOid {
-			out = append(out, ud)
-		}
-	}
-	return out
-}
-
-// PGTSDictRowsForDBOid builds the pg_ts_dict catalog row-set for dbOid: the
-// one BKI-pinned built-in dictionary ("simple", in pg_catalog) always
-// prepended — a CREATE TEXT SEARCH CONFIGURATION's ADD MAPPING ... WITH simple
-// clause names it and dumpTSConfig's mapdict::regdictionary cast needs a live
-// row (by OID) to resolve it back — followed by dbOid's own registered user
-// dictionaries. The virtual pg_ts_dict view calls this with DefaultDBOid so
-// every existing caller (server dispatch without a per-connection PgTSDictRows
-// wire-up, every test) sees byte-identical behavior; a per-connection dbOid is
-// wired in via executor.Context.PgTSDictRows (internal/server/dispatch.go's
-// wireExtensionRows). Mirrors PGConversionRowsForDBOid. M0122-0007 4e
-// follow-up (DU-002 round-trip probe unblock).
-func (c *InMemory) PGTSDictRowsForDBOid(dbOid uint32) [][]string {
-	dicts := c.ListUserTSDictsForDBOid(dbOid)
-	rows := make([][]string, 0, len(dicts)+1)
-	rows = append(rows, []string{
-		strconv.FormatUint(uint64(BuiltinTSDictOID["simple"]), 10), // oid
-		"simple", // dictname
-		"11",     // dictnamespace (pg_catalog OID=11)
-		"10",     // dictowner (bootstrap superuser)
-		strconv.FormatUint(uint64(BuiltinTSTemplateOID["simple"]), 10), // dicttemplate
-		VirtualNull, // dictinitoption
-	})
-	for _, ud := range dicts {
-		initOpt := VirtualNull
-		if ud.InitOption != "" {
-			initOpt = ud.InitOption
-		}
-		rows = append(rows, []string{
-			strconv.FormatUint(uint64(ud.OID), 10), // oid
-			ud.Name,                                // dictname
-			strconv.FormatUint(uint64(ud.NamespaceOID), 10), // dictnamespace
-			strconv.FormatUint(uint64(ud.Owner), 10),        // dictowner
-			strconv.FormatUint(uint64(ud.Template), 10),     // dicttemplate
-			initOpt, // dictinitoption
-		})
-	}
-	return rows
-}
-
-// CreateTSDictDuringRecovery is the idempotent version of CreateTSDict used
-// by the WAL-replay driver (internal/initdb/tsdict_ddl_recovery.go). Unlike
-// CreateTSDict it takes the OID from the WAL record (so the recovered
-// dictionary matches the pre-crash OID exactly) and overwrites rather than
-// erroring when an entry with the same OID is already present (replay may
-// see the same record more than once across a partial-then-full replay).
-// Mirrors CreateConversionDuringRecovery. DU-002 restart-persistence
-// follow-up to slice 437.
-func (c *InMemory) CreateTSDictDuringRecovery(ud *UserTSDict, schema string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	nsOID := c.schemaOIDInLocked(schema, []uint32{schemaDBOid([]uint32{ud.DBOid})})
-	if nsOID == 0 {
-		nsOID = c.schemas["public"]
-	}
-	ud.NamespaceOID = nsOID
-	// Respect a caller-set DBOid; zero falls back to DefaultDBOid — what live
-	// postgres-DB sessions key on (mirrors CreateConversionDuringRecovery).
-	if ud.DBOid == 0 {
-		ud.DBOid = DefaultDBOid
-	}
-	for i, existing := range c.userTSDicts {
-		if existing.OID == ud.OID && existing.DBOid == ud.DBOid {
-			c.userTSDicts[i] = ud
-			if ud.OID >= c.nextOID {
-				c.nextOID = ud.OID + 1
-			}
-			return
-		}
-	}
-	c.userTSDicts = append(c.userTSDicts, ud)
-	if ud.OID >= c.nextOID {
-		c.nextOID = ud.OID + 1
-	}
-}
-
-// DropTSDictDuringRecovery is the idempotent counterpart used for replaying
-// RecordKindDropTSDict. Identical to DropTSDict but discards the
-// found/not-found result — replay does not care whether the dictionary was
-// still present. DU-002 restart-persistence follow-up to slice 437.
-func (c *InMemory) DropTSDictDuringRecovery(name, schema string) {
-	c.DropTSDict(name, schema)
-}
-
 // SerializeTSDictOptions reconstructs a text search dictionary's
 // dictinitoption text exactly as PostgreSQL's serialize_deflist
 // (tsearchcmds.c) does: each option is rendered `"key" = <val>` (the key
@@ -16494,554 +16079,6 @@ func DeserializeTSDictOptions(s string) []parser.TSDictOption {
 		}
 	}
 	return out
-}
-
-// AlterTSDictOptions implements ALTER TEXT SEARCH DICTIONARY name
-// ( key [= value] [, ...] ), mirroring AlterTSDictionary (tsearchcmds.c):
-// each named option is first removed from the existing list (regardless of
-// whether it currently exists), then re-added only if the directive carries
-// a value (HasValue) — a bare `key` in the option list is therefore a
-// delete-only directive. The resulting merged list is validated via
-// ValidateTSDictOptions, mirroring AlterTSDictionary's own
-// verify_dictoptions call on the post-merge list (tsearchcmds.c) — a
-// delete-only directive is never validated since it never re-enters the
-// merged list, matching real PG exactly. Returns the newly-serialized
-// dictinitoption text (for the caller's WAL record) and an error if no such
-// dictionary is registered. DU-002 ALTER TEXT SEARCH DICTIONARY follow-up
-// (M0119-0004).
-func (c *InMemory) AlterTSDictOptions(name, schema string, directives []parser.TSDictOption, dbOid ...uint32) (string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	oid := resolveDBOid(dbOid)
-	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 && schema == "" {
-		nsOID = c.schemas["public"]
-	}
-	var target *UserTSDict
-	for _, ud := range c.userTSDicts {
-		if ud.DBOid == oid && ud.NamespaceOID == nsOID && ud.Name == name {
-			target = ud
-			break
-		}
-	}
-	if target == nil {
-		return "", fmt.Errorf("text search dictionary %q does not exist", name)
-	}
-	opts := DeserializeTSDictOptions(target.InitOption)
-	for _, directive := range directives {
-		kept := opts[:0]
-		for _, existing := range opts {
-			if !strings.EqualFold(existing.Key, directive.Key) {
-				kept = append(kept, existing)
-			}
-		}
-		opts = kept
-		if directive.HasValue {
-			opts = append(opts, parser.TSDictOption{Key: directive.Key, Value: directive.Value, IsNumeric: directive.IsNumeric, HasValue: true})
-		}
-	}
-	if tmplName, ok := builtinTSTemplateNameForOID(target.Template); ok {
-		if verr := ValidateTSDictOptions(tmplName, opts); verr != nil {
-			return "", verr
-		}
-	}
-	target.InitOption = SerializeTSDictOptions(opts)
-	return target.InitOption, nil
-}
-
-// AlterTSDictOptionsDuringRecovery is the idempotent recovery counterpart to
-// AlterTSDictOptions: replay carries the already-computed final
-// dictinitoption text (recorded once at original-execution time via the WAL
-// record), so it just overwrites the field rather than re-running the
-// merge. Discards a not-found result, mirroring RenameTSDictDuringRecovery.
-// DU-002 ALTER TEXT SEARCH DICTIONARY follow-up (M0119-0004).
-func (c *InMemory) AlterTSDictOptionsDuringRecovery(name, schema, initOption string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	nsOID := c.schemaOIDAnyLocked(schema)
-	if nsOID == 0 {
-		nsOID = c.schemas["public"]
-	}
-	for _, ud := range c.userTSDicts {
-		if ud.NamespaceOID == nsOID && ud.Name == name {
-			ud.InitOption = initOption
-			return
-		}
-	}
-}
-
-// RenameTSDict implements ALTER TEXT SEARCH DICTIONARY name RENAME TO
-// newName, mirroring RenameTSConfig. DU-002 ALTER TEXT SEARCH DICTIONARY
-// follow-up (M0119-0004).
-func (c *InMemory) RenameTSDict(name, schema, newName string, dbOid ...uint32) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	oid := resolveDBOid(dbOid)
-	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 && schema == "" {
-		nsOID = c.schemas["public"]
-	}
-	var target *UserTSDict
-	for _, ud := range c.userTSDicts {
-		if ud.DBOid != oid || ud.NamespaceOID != nsOID {
-			continue
-		}
-		if ud.Name == name {
-			target = ud
-			continue
-		}
-		if ud.Name == newName {
-			return fmt.Errorf("text search dictionary %q already exists", newName)
-		}
-	}
-	if target == nil {
-		return fmt.Errorf("text search dictionary %q does not exist", name)
-	}
-	target.Name = newName
-	return nil
-}
-
-// SetTSDictSchema implements ALTER TEXT SEARCH DICTIONARY name SET SCHEMA
-// newSchema, mirroring SetTSConfigSchema. Returns false if no such
-// dictionary is registered. DU-002 ALTER TEXT SEARCH DICTIONARY follow-up
-// (M0119-0004).
-func (c *InMemory) SetTSDictSchema(name, schema, newSchema string, dbOid ...uint32) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	oid := resolveDBOid(dbOid)
-	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 && schema == "" {
-		nsOID = c.schemas["public"]
-	}
-	newNsOID := c.schemaOIDInLocked(newSchema, dbOid)
-	if newNsOID == 0 {
-		newNsOID = c.schemas["public"]
-	}
-	for _, ud := range c.userTSDicts {
-		if ud.DBOid == oid && ud.NamespaceOID == nsOID && ud.Name == name {
-			ud.NamespaceOID = newNsOID
-			return true
-		}
-	}
-	return false
-}
-
-// RenameTSDictDuringRecovery is the discard-error recovery counterpart to
-// RenameTSDict, mirroring RenameTSConfigDuringRecovery. DU-002 ALTER TEXT
-// SEARCH DICTIONARY follow-up (M0119-0004).
-func (c *InMemory) RenameTSDictDuringRecovery(name, schema, newName string) {
-	_ = c.RenameTSDict(name, schema, newName)
-}
-
-// SetTSDictSchemaDuringRecovery is the discard-result recovery counterpart
-// to SetTSDictSchema, mirroring SetTSConfigSchemaDuringRecovery. DU-002
-// ALTER TEXT SEARCH DICTIONARY follow-up (M0119-0004).
-func (c *InMemory) SetTSDictSchemaDuringRecovery(name, schema, newSchema string) {
-	c.SetTSDictSchema(name, schema, newSchema)
-}
-
-// CreateTSConfig records a CREATE TEXT SEARCH CONFIGURATION in the runtime
-// pg_ts_config registry so pg_dump's getTSConfigurations / dumpTSConfig
-// re-emit it. `schema` is the (already-resolved) schema name the
-// configuration lives in; an unknown schema resolves to the public
-// namespace OID. Returns the new OID, or 0 with an error if a same-named
-// configuration already exists in the same namespace (PG enforces a unique
-// (cfgname, cfgnamespace)). DU-002 slice 446 (M0119-0004).
-func (c *InMemory) CreateTSConfig(uc *UserTSConfig, schema string, dbOid ...uint32) (uint32, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	oid := resolveDBOid(dbOid)
-	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
-		nsOID = c.schemas["public"]
-	}
-	for _, existing := range c.userTSConfigs {
-		if existing.DBOid == oid && existing.NamespaceOID == nsOID && existing.Name == uc.Name {
-			return 0, fmt.Errorf("text search configuration %q already exists", uc.Name)
-		}
-	}
-	uc.OID = c.allocOIDLocked()
-	uc.NamespaceOID = nsOID
-	uc.DBOid = oid
-	c.userTSConfigs = append(c.userTSConfigs, uc)
-	return uc.OID, nil
-}
-
-// DropTSConfig removes the user-created text search configuration with the
-// given bare name in the given schema from the registry. Returns true if one
-// was found and removed. `schema` resolves like CreateTSConfig (unknown →
-// public). DU-002 slice 446.
-// FindTSConfig returns the user TS configuration matching (schema, name), or
-// nil. B3.6: the emit sites journal the config's CURRENT state after a
-// registry mutation (base row + config_map rows re-derived from Mappings).
-func (c *InMemory) FindTSConfig(name, schema string, dbOid ...uint32) *UserTSConfig {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	oid := resolveDBOid(dbOid)
-	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 && schema == "" {
-		nsOID = c.schemas["public"]
-	}
-	for _, uc := range c.userTSConfigs {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
-			return uc
-		}
-	}
-	return nil
-}
-
-func (c *InMemory) DropTSConfig(name, schema string, dbOid ...uint32) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	oid := resolveDBOid(dbOid)
-	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 && schema == "" {
-		nsOID = c.schemas["public"]
-	}
-	for i, uc := range c.userTSConfigs {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
-			c.userTSConfigs = append(c.userTSConfigs[:i], c.userTSConfigs[i+1:]...)
-			return true
-		}
-	}
-	return false
-}
-
-// ListUserTSConfigs returns the user-created text search configurations in
-// creation order for the given dbOid. A zero-valued or absent dbOid resolves
-// to DefaultDBOid per resolveDBOid's convention. DU-002 slice 446.
-// M0122-0007 4e follow-up (DU-002 round-trip probe unblock).
-func (c *InMemory) ListUserTSConfigs(dbOid ...uint32) []*UserTSConfig {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	oid := resolveDBOid(dbOid)
-	if len(c.userTSConfigs) == 0 {
-		return nil
-	}
-	out := make([]*UserTSConfig, 0, len(c.userTSConfigs))
-	for _, uc := range c.userTSConfigs {
-		if uc.DBOid == oid {
-			out = append(out, uc)
-		}
-	}
-	return out
-}
-
-// AddTSConfigMapping implements ALTER TEXT SEARCH CONFIGURATION name ADD
-// MAPPING FOR tokenType WITH dictOIDs — appends one pg_ts_config_map entry.
-// mapseqno restarts at 1 for every plain ADD MAPPING call (MakeConfigurationMapping's
-// non-override insert path in tsearchcmds.c), so re-adding an already-mapped
-// token type collides with the existing seqno-1 row on the
-// (mapcfg, maptokentype, mapseqno) unique index — verified against real PG
-// 18.3, this raises a 23505 unique_violation, NOT the 42710 this slice's
-// original deferral-ledger row guessed. Returns the matched configuration
-// (nil if no configuration with the given schema-resolved name exists) and
-// whether tokenType already had a mapping entry (the caller must not append
-// in that case).
-// DU-002 slice 446 (M0119-0004).
-func (c *InMemory) AddTSConfigMapping(name, schema, tokenType string, dictOIDs []uint32, dbOid ...uint32) (cfg *UserTSConfig, duplicate bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	oid := resolveDBOid(dbOid)
-	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 && schema == "" {
-		nsOID = c.schemas["public"]
-	}
-	for _, uc := range c.userTSConfigs {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
-			for _, m := range uc.Mappings {
-				if strings.EqualFold(m.TokenType, tokenType) {
-					return uc, true
-				}
-			}
-			// Defensive copy: execAlterTSConfigAddMapping reuses the same
-			// dictOIDs backing array across every token type named in a
-			// single multi-token ADD MAPPING FOR t1, t2 WITH d1, d2
-			// statement (one call per token type). Without copying here,
-			// the resulting TSConfigMapping entries alias one array, so an
-			// in-place mutation of one entry's DictOIDs (e.g.
-			// ReplaceTSConfigMappingDict) silently corrupts every sibling
-			// entry from the same statement. Found via the replacedict
-			// follow-up (M0119-0004).
-			uc.Mappings = append(uc.Mappings, TSConfigMapping{TokenType: tokenType, DictOIDs: append([]uint32(nil), dictOIDs...)})
-			return uc, false
-		}
-	}
-	return nil, false
-}
-
-// DropTSConfigMapping implements ALTER TEXT SEARCH CONFIGURATION name DROP
-// MAPPING FOR tokenType — removes the pg_ts_config_map entry for tokenType,
-// mirroring DropConfigurationMapping in tsearchcmds.c. Returns the matched
-// configuration (nil if no configuration with the given schema-resolved name
-// exists) and whether a mapping for tokenType was found and removed.
-// DU-002 slice 446 follow-up (M0119-0004).
-func (c *InMemory) DropTSConfigMapping(name, schema, tokenType string, dbOid ...uint32) (cfg *UserTSConfig, found bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	oid := resolveDBOid(dbOid)
-	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 && schema == "" {
-		nsOID = c.schemas["public"]
-	}
-	for _, uc := range c.userTSConfigs {
-		if uc.DBOid == oid && uc.NamespaceOID == nsOID && uc.Name == name {
-			for i, m := range uc.Mappings {
-				if strings.EqualFold(m.TokenType, tokenType) {
-					uc.Mappings = append(uc.Mappings[:i], uc.Mappings[i+1:]...)
-					return uc, true
-				}
-			}
-			return uc, false
-		}
-	}
-	return nil, false
-}
-
-// RenameTSConfig implements ALTER TEXT SEARCH CONFIGURATION name RENAME TO
-// newName, mirroring RenameCollation. DU-002 slice 446 follow-up
-// (M0119-0004).
-func (c *InMemory) RenameTSConfig(name, schema, newName string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	nsOID := c.schemaOIDAnyLocked(schema)
-	if nsOID == 0 && schema == "" {
-		nsOID = c.schemas["public"]
-	}
-	var target *UserTSConfig
-	for _, uc := range c.userTSConfigs {
-		if uc.NamespaceOID == nsOID && uc.Name == name {
-			target = uc
-			continue
-		}
-		if uc.NamespaceOID == nsOID && uc.Name == newName {
-			return fmt.Errorf("text search configuration %q already exists", newName)
-		}
-	}
-	if target == nil {
-		return fmt.Errorf("text search configuration %q does not exist", name)
-	}
-	target.Name = newName
-	return nil
-}
-
-// SetTSConfigSchema implements ALTER TEXT SEARCH CONFIGURATION name SET
-// SCHEMA newSchema, mirroring SetCollationSchema. Returns false if no such
-// configuration is registered. DU-002 slice 446 follow-up (M0119-0004).
-func (c *InMemory) SetTSConfigSchema(name, schema, newSchema string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	nsOID := c.schemaOIDAnyLocked(schema)
-	if nsOID == 0 && schema == "" {
-		nsOID = c.schemas["public"]
-	}
-	newNsOID := c.schemaOIDAnyLocked(newSchema)
-	if newNsOID == 0 {
-		newNsOID = c.schemas["public"]
-	}
-	for _, uc := range c.userTSConfigs {
-		if uc.NamespaceOID == nsOID && uc.Name == name {
-			uc.NamespaceOID = newNsOID
-			return true
-		}
-	}
-	return false
-}
-
-// AlterTSConfigMapping implements ALTER TEXT SEARCH CONFIGURATION name ALTER
-// MAPPING FOR tokenType WITH dictOIDs — replaces tokenType's entire mapping
-// entry with the new dictionary list wholesale, mirroring
-// MakeConfigurationMapping's override=true path in tsearchcmds.c (which
-// deletes any existing pg_ts_config_map rows for the token type before
-// inserting the new list). Unlike AddTSConfigMapping this never reports a
-// duplicate — overriding an already-mapped token type is the entire point of
-// this form, so there is no unique_violation to raise; if tokenType has no
-// existing entry yet, it is simply appended (same as ADD MAPPING would).
-// Returns the matched configuration (nil if no configuration with the given
-// schema-resolved name exists). DU-002 slice 446 follow-up (M0119-0004).
-func (c *InMemory) AlterTSConfigMapping(name, schema, tokenType string, dictOIDs []uint32) (cfg *UserTSConfig) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	nsOID := c.schemaOIDAnyLocked(schema)
-	if nsOID == 0 && schema == "" {
-		nsOID = c.schemas["public"]
-	}
-	for _, uc := range c.userTSConfigs {
-		if uc.NamespaceOID == nsOID && uc.Name == name {
-			newDicts := append([]uint32(nil), dictOIDs...)
-			for i, m := range uc.Mappings {
-				if strings.EqualFold(m.TokenType, tokenType) {
-					uc.Mappings[i].DictOIDs = newDicts
-					return uc
-				}
-			}
-			uc.Mappings = append(uc.Mappings, TSConfigMapping{TokenType: tokenType, DictOIDs: newDicts})
-			return uc
-		}
-	}
-	return nil
-}
-
-// AlterTSConfigMappingDuringRecovery is the discard-result recovery
-// counterpart to AlterTSConfigMapping, mirroring
-// ReplaceTSConfigMappingDictDuringRecovery. DU-002 slice 446 follow-up
-// (M0119-0004).
-func (c *InMemory) AlterTSConfigMappingDuringRecovery(name, schema, tokenType string, dictOIDs []uint32) {
-	c.AlterTSConfigMapping(name, schema, tokenType, dictOIDs)
-}
-
-// ReplaceTSConfigMappingDict implements ALTER TEXT SEARCH CONFIGURATION name
-// ALTER MAPPING [FOR tokenTypes [, ...]] REPLACE oldOID WITH newOID —
-// substitutes newOID for oldOID in every matched pg_ts_config_map entry,
-// mirroring MakeConfigurationMapping's replace path in tsearchcmds.c. An
-// empty tokenTypes means "match every mapped token type" (the bare REPLACE
-// form). Unlike AddTSConfigMapping/DropTSConfigMapping this never errors
-// when nothing matches — real PG's replace loop is an unconditional scan
-// with no missing-match check, so a REPLACE that touches zero rows silently
-// succeeds. Returns the matched configuration (nil if no configuration with
-// the given schema-resolved name exists) and whether any entry was actually
-// replaced. DU-002 replacedict follow-up (M0119-0004).
-func (c *InMemory) ReplaceTSConfigMappingDict(name, schema string, tokenTypes []string, oldOID, newOID uint32, dbOid ...uint32) (cfg *UserTSConfig, replaced bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	oid := resolveDBOid(dbOid)
-	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 && schema == "" {
-		nsOID = c.schemas["public"]
-	}
-	for _, uc := range c.userTSConfigs {
-		if uc.DBOid != oid || uc.NamespaceOID != nsOID || uc.Name != name {
-			continue
-		}
-		for mi := range uc.Mappings {
-			m := &uc.Mappings[mi]
-			if len(tokenTypes) > 0 {
-				matched := false
-				for _, tt := range tokenTypes {
-					if strings.EqualFold(m.TokenType, tt) {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					continue
-				}
-			}
-			for di, d := range m.DictOIDs {
-				if d == oldOID {
-					m.DictOIDs[di] = newOID
-					replaced = true
-				}
-			}
-		}
-		return uc, replaced
-	}
-	return nil, false
-}
-
-// ReplaceTSConfigMappingDictDuringRecovery is the discard-result recovery
-// counterpart to ReplaceTSConfigMappingDict, mirroring
-// AddTSConfigMappingDuringRecovery. DU-002 replacedict follow-up
-// (M0119-0004).
-func (c *InMemory) ReplaceTSConfigMappingDictDuringRecovery(name, schema string, tokenTypes []string, oldOID, newOID uint32) {
-	c.ReplaceTSConfigMappingDict(name, schema, tokenTypes, oldOID, newOID)
-}
-
-// CreateTSConfigDuringRecovery is the idempotent version of CreateTSConfig
-// used by the WAL-replay driver (internal/initdb/tsconfig_ddl_recovery.go).
-// Unlike CreateTSConfig it takes the OID from the WAL record and overwrites
-// rather than erroring when an entry with the same OID is already present.
-// Mirrors CreateTSDictDuringRecovery. DU-002 restart-persistence follow-up
-// to slice 446.
-func (c *InMemory) CreateTSConfigDuringRecovery(uc *UserTSConfig, schema string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	nsOID := c.schemaOIDInLocked(schema, []uint32{schemaDBOid([]uint32{uc.DBOid})})
-	if nsOID == 0 {
-		nsOID = c.schemas["public"]
-	}
-	uc.NamespaceOID = nsOID
-	// Respect a caller-set DBOid; zero falls back to DefaultDBOid — what live
-	// postgres-DB sessions key on (mirrors CreateTSDictDuringRecovery).
-	if uc.DBOid == 0 {
-		uc.DBOid = DefaultDBOid
-	}
-	for i, existing := range c.userTSConfigs {
-		if existing.OID == uc.OID && existing.DBOid == uc.DBOid {
-			c.userTSConfigs[i] = uc
-			if uc.OID >= c.nextOID {
-				c.nextOID = uc.OID + 1
-			}
-			return
-		}
-	}
-	c.userTSConfigs = append(c.userTSConfigs, uc)
-	if uc.OID >= c.nextOID {
-		c.nextOID = uc.OID + 1
-	}
-}
-
-// PGTSConfigRowsForDBOid builds the pg_ts_config catalog row-set for dbOid:
-// only the configurations registered in dbOid's own registry are included.
-// The virtual pg_ts_config view calls this with DefaultDBOid so every existing
-// caller (server dispatch without a per-connection PgTSConfigRows wire-up,
-// every test) sees byte-identical behavior; a per-connection dbOid is wired
-// in via executor.Context.PgTSConfigRows (internal/server/dispatch.go's
-// wireExtensionRows). Mirrors PGTSDictRowsForDBOid. M0122-0007 4e follow-up
-// (DU-002 round-trip probe unblock).
-func (c *InMemory) PGTSConfigRowsForDBOid(dbOid uint32) [][]string {
-	cfgs := c.ListUserTSConfigs(dbOid)
-	if len(cfgs) == 0 {
-		return nil
-	}
-	rows := make([][]string, 0, len(cfgs))
-	for _, uc := range cfgs {
-		rows = append(rows, []string{
-			strconv.FormatUint(uint64(uc.OID), 10), // oid
-			uc.Name,                                // cfgname
-			strconv.FormatUint(uint64(uc.NamespaceOID), 10), // cfgnamespace
-			strconv.FormatUint(uint64(uc.Owner), 10),        // cfgowner
-			strconv.FormatUint(uint64(uc.Parser), 10),       // cfgparser
-		})
-	}
-	return rows
-}
-
-// AddTSConfigMappingDuringRecovery is the discard-result recovery
-// counterpart to AddTSConfigMapping, mirroring DropTSDictDuringRecovery.
-// DU-002 restart-persistence follow-up to slice 446.
-func (c *InMemory) AddTSConfigMappingDuringRecovery(name, schema, tokenType string, dictOIDs []uint32) {
-	c.AddTSConfigMapping(name, schema, tokenType, dictOIDs)
-}
-
-// DropTSConfigDuringRecovery is the idempotent counterpart used for
-// replaying RecordKindDropTSConfig. DU-002 restart-persistence follow-up to
-// slice 446.
-func (c *InMemory) DropTSConfigDuringRecovery(name, schema string) {
-	c.DropTSConfig(name, schema)
-}
-
-// DropTSConfigMappingDuringRecovery is the discard-result recovery
-// counterpart to DropTSConfigMapping, mirroring AddTSConfigMappingDuringRecovery.
-// DU-002 restart-persistence follow-up to the slice 446 RENAME/SET
-// SCHEMA/DROP MAPPING follow-up.
-func (c *InMemory) DropTSConfigMappingDuringRecovery(name, schema, tokenType string) {
-	c.DropTSConfigMapping(name, schema, tokenType)
-}
-
-// RenameTSConfigDuringRecovery is the discard-error recovery counterpart to
-// RenameTSConfig, mirroring RenameCollationDuringRecovery. DU-002
-// restart-persistence follow-up to the slice 446 RENAME/SET SCHEMA/DROP
-// MAPPING follow-up.
-func (c *InMemory) RenameTSConfigDuringRecovery(name, schema, newName string) {
-	_ = c.RenameTSConfig(name, schema, newName)
-}
-
-// SetTSConfigSchemaDuringRecovery is the discard-result recovery counterpart
-// to SetTSConfigSchema. DU-002 restart-persistence follow-up to the slice
-// 446 RENAME/SET SCHEMA/DROP MAPPING follow-up.
-func (c *InMemory) SetTSConfigSchemaDuringRecovery(name, schema, newSchema string) {
-	c.SetTSConfigSchema(name, schema, newSchema)
 }
 
 // CollationAttrsByName resolves a collation's dump-relevant attributes
@@ -21534,6 +20571,12 @@ func BuiltinProcs() []BuiltinProc {
 // Routines().LookupByOID separately, since a live routine registry isn't
 // reachable from this leaf function.
 func RegprocName(oid uint32) (string, bool) {
+	switch oid { // of snowball_create.sql, not of pg_proc.dat
+	case 13212:
+		return "dsnowball_init", true
+	case 13213:
+		return "dsnowball_lexize", true
+	}
 	name, ok := pgProcNamesByOID[oid]
 	return name, ok
 }
@@ -25827,7 +24870,18 @@ func (c *SearchPathCatalog) ParamValue(n int) *ParamValue {
 // the planner can promote an ordered covering index scan to an IndexOnlyScan
 // (dropping the Sort). The planner discovers it via a seqScanToggleCarrier
 // interface walk over the catalog wrapper chain. Design 0118-0103 (horizons).
-func (c *SearchPathCatalog) SeqScanDisabled() bool { return c.DisableSeqScan }
+func (c *SearchPathCatalog) SeqScanDisabled() bool { return c.off("enable_seqscan", c.DisableSeqScan) }
+
+// off is whether the setting name is off now: a function can change it between
+// its statements. start is what it was when the wrapper was made.
+func (c *SearchPathCatalog) off(name string, start bool) bool {
+	if c.Settings != nil {
+		if v, ok := c.Settings(name); ok {
+			return strings.EqualFold(v, "off")
+		}
+	}
+	return start
+}
 
 // ForeignTableRestricted reports RestrictForeignTable to the planner, which
 // finds it by the same carrier walk.
@@ -25838,13 +24892,17 @@ func (c *SearchPathCatalog) ForeignTableRestricted() bool { return c.RestrictFor
 // GUCs so the planner can decline that scan shape. Siblings of
 // SeqScanDisabled, discovered by the same carrier-interface walk over the
 // catalog wrapper chain. review/260831-2 X-8.
-func (c *SearchPathCatalog) IndexScanDisabled() bool { return c.DisableIndexScan }
+func (c *SearchPathCatalog) IndexScanDisabled() bool { return c.off("enable_indexscan", c.DisableIndexScan) }
 
 // BitmapScanDisabled — see IndexScanDisabled.
-func (c *SearchPathCatalog) BitmapScanDisabled() bool { return c.DisableBitmapScan }
+func (c *SearchPathCatalog) BitmapScanDisabled() bool {
+	return c.off("enable_bitmapscan", c.DisableBitmapScan)
+}
 
 // IndexOnlyScanDisabled — see IndexScanDisabled.
-func (c *SearchPathCatalog) IndexOnlyScanDisabled() bool { return c.DisableIndexOnlyScan }
+func (c *SearchPathCatalog) IndexOnlyScanDisabled() bool {
+	return c.off("enable_indexonlyscan", c.DisableIndexOnlyScan)
+}
 
 // CurrentPartitionDetachEpoch returns the querying statement's snapshot
 // partition-detach epoch so the planner's partition-expansion site can apply

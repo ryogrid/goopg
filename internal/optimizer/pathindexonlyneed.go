@@ -402,8 +402,15 @@ func collectOutputColumnNames(s *parser.SelectStmt, dst map[string]bool) bool {
 }
 
 func collectJoinSublinkNames(it parser.FromExpr, dst map[string]bool) bool {
+	if !collectRangeVarColumnNames(&it.Base, dst) {
+		return false
+	}
 	for _, jn := range it.Joins {
-		if inner, ok := jn.Right.GroupedJoin(); ok && !collectJoinSublinkNames(inner, dst) {
+		if inner, ok := jn.Right.GroupedJoin(); ok {
+			if !collectJoinSublinkNames(inner, dst) {
+				return false
+			}
+		} else if !collectRangeVarColumnNames(&jn.Right, dst) {
 			return false
 		}
 		if jn.Natural || !collectSublinkOuterNames(jn.On, dst) {
@@ -757,7 +764,7 @@ func collectStmtColumnNames(s *parser.SelectStmt, dst map[string]bool) bool {
 		}
 	}
 	for i := range s.From {
-		if !collectRangeVarColumnNames(&s.From[i]) {
+		if !collectRangeVarColumnNames(&s.From[i], dst) {
 			return false
 		}
 	}
@@ -765,7 +772,7 @@ func collectStmtColumnNames(s *parser.SelectStmt, dst map[string]bool) bool {
 }
 
 func collectJoinColumnNames(it parser.FromExpr, dst map[string]bool) bool {
-	if !collectRangeVarColumnNames(&it.Base) {
+	if !collectRangeVarColumnNames(&it.Base, dst) {
 		return false
 	}
 	for _, jn := range it.Joins {
@@ -773,7 +780,7 @@ func collectJoinColumnNames(it parser.FromExpr, dst map[string]bool) bool {
 			if !collectJoinColumnNames(inner, dst) {
 				return false
 			}
-		} else if !collectRangeVarColumnNames(&jn.Right) {
+		} else if !collectRangeVarColumnNames(&jn.Right, dst) {
 			return false
 		}
 		// USING(c) and NATURAL both name columns on both sides; NATURAL
@@ -793,13 +800,25 @@ func collectJoinColumnNames(it parser.FromExpr, dst map[string]bool) bool {
 }
 
 // collectRangeVarColumnNames accounts for one FROM item. A plain table or a
-// derived table (planned by its own planSelect) contributes nothing; anything
+// derived table (planned by its own planSelect) contributes nothing, a LATERAL
+// item and a function what they may read of the items to their left; anything
 // that can hide an expression declines.
-func collectRangeVarColumnNames(rv *parser.RangeVar) bool {
+func collectRangeVarColumnNames(rv *parser.RangeVar, dst map[string]bool) bool {
 	if rv == nil {
 		return true
 	}
-	return rv.TableFunc == nil && rv.TableSample == nil && !rv.Lateral
+	if rv.TableSample != nil {
+		return false
+	}
+	if f := rv.TableFunc; f != nil {
+		args := slices.Clone(f.Args)
+		for _, r := range f.RowsFuncs {
+			args = append(args, r.Args...)
+		}
+		return !slices.ContainsFunc(args, func(e parser.Expr) bool { return !collectExprColumnNames(e, dst) })
+	}
+	// A star without a name is the columns of the body's own items.
+	return !rv.Lateral || rv.Subquery != nil && collectDerivedBodyNames(scalarBodyForColumns(rv.Subquery), dst)
 }
 
 // collectExprColumnNames adds every `ColumnRef.Column` in e to dst. Returns

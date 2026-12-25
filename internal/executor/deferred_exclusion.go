@@ -161,7 +161,7 @@ func runAllDeferredExclusionChecks(ctx *Context, checks []DeferredExclusionCheck
 		}
 		switch c.ExclusionOp {
 		case "=":
-			if err := waitForKeyHolders(ctx, 0, func() error { return recheckDeferredExclusionEq(ctx, tbl, idx, c.Key, c.Detail) }); err != nil {
+			if err := waitForKeyHolders(ctx, func() error { return recheckDeferredExclusionEq(ctx, tbl, idx, c.Key, c.Detail) }); err != nil {
 				return err
 			}
 		case "&&":
@@ -204,10 +204,10 @@ func recheckDeferredExclusionEq(ctx *Context, tbl *catalog.Table, idx *catalog.I
 		// leave both the still-live root and its in-flight successor
 		// live-for-check, which would double-count a single row).
 		anyLive := false
-		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, _ uint16) bool {
+		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, at uint16) bool {
 			if tupleHoldsUniqueKey(ctx, tuple.Header) {
 				anyLive = true
-				noteKeyHolder(ctx, tuple.Header)
+				noteExclusionHolder(ctx, tuple.Header, storage.ItemPointer{Block: ptr.Block, Offset: at}, rel)
 				return false
 			}
 			return true // dead member — try the HOT successor

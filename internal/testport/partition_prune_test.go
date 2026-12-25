@@ -205,3 +205,20 @@ func TestPort_PartitionConstraintExclusion(t *testing.T) {
 
 // TestPort_PartitionPruned: a table with one partition is pruned like others.
 func TestPort_PartitionPruned(t *testing.T) { runCompareScript(t, "partition_pruned") }
+
+// TestPort_SubqueryQuals: conditions on the columns of a grouped subquery move into
+// its WHERE or HAVING, also those of ON and those with columns of outer queries.
+func TestPort_SubqueryQuals(t *testing.T) {
+	comparePlans(t, "subquery_quals")
+}
+
+// TestPort_FunctionSettings: a statement in a function is planned with the settings
+// that hold there.
+func TestPort_FunctionSettings(t *testing.T) {
+	comparePlans(t, "function_settings")
+}
+
+// TestPort_LateralPlans: LATERAL items take part in the join search.
+func TestPort_LateralPlans(t *testing.T) {
+	comparePlans(t, "lateral_plans")
+}

@@ -15,7 +15,7 @@ select a and before from (select a is not null as a, lag(a is null) over () as b
  f
 (2 rows)
 
-select pg_typeof(lag(a) over ()), pg_typeof(lag(c*2) over ()), pg_typeof(lead(d+1) over ()), pg_typeof(lag(b||'y') over ()), pg_typeof(nth_value(c+1,1) over ()), pg_typeof(last_value(arr||1) over ()), pg_typeof(lag(arr||1) over ()), pg_typeof(lag(now()) over ()), pg_typeof(lag(r) over()) from lgt;
+select pg_typeof(lag(a) over ()), pg_typeof(lag(c*2) over ()), pg_typeof(lead(d+1) over ()), pg_typeof(lag(b||'y') over ()), pg_typeof(nth_value(c+1,1) over ()), pg_typeof(last_value(arr||1) over ()), pg_typeof(lag(arr||1) over ()), pg_typeof(lag(now()) over ()), pg_typeof(lag(r*r) over()) from lgt;
  pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof | pg_typeof |        pg_typeof         | pg_typeof 
 -----------+-----------+-----------+-----------+-----------+-----------+-----------+--------------------------+-----------
  integer   | numeric   | date      | text      | numeric   | integer[] | integer[] | timestamp with time zone | int4range
@@ -63,16 +63,16 @@ CREATE DOMAIN
 CREATE TYPE
 CREATE TABLE
 INSERT 0 1
-select pg_typeof(lag(k) over ()), pg_typeof(lag(s) over ()), pg_typeof(lag(v) over ()), pg_typeof(lag(e,1,2) over ()), pg_typeof(lag(s,1,2) over ()) from lg3;
- pg_typeof | pg_typeof |     pg_typeof     | pg_typeof | pg_typeof 
------------+-----------+-------------------+-----------+-----------
- lct       | smallint  | character varying | integer   | integer
+select pg_typeof(lag(k) over ()), pg_typeof(lag(s) over ()), pg_typeof(lag(v) over ()), pg_typeof(lag(e,1,2) over ()), pg_typeof(lag(s,1,2) over ()), pg_typeof(first_value(lg3) over ()) from lg3;
+ pg_typeof | pg_typeof |     pg_typeof     | pg_typeof | pg_typeof | pg_typeof 
+-----------+-----------+-------------------+-----------+-----------+-----------
+ lct       | smallint  | character varying | integer   | integer   | lg3
 (1 row)
 
-select first_value(k) over (), lag(k,0) over () = k, lag(v,0,'abcdef') over () || 'x', lag(s,1,100000) over () from lg3;
- first_value | ?column? | ?column? |  lag   
--------------+----------+----------+--------
- (1,a)       | t        | abcx     | 100000
+select (first_value(k) over ()).b, first_value(k) over (), lag(k,0) over () = k, lag(v,0,'abcdef') over () || 'x', lag(s,1,100000) over () from lg3;
+ b | first_value | ?column? | ?column? |  lag   
+---+-------------+----------+----------+--------
+ a | (1,a)       | t        | abcx     | 100000
 (1 row)
 
 create view lv as select lag(a+1) over () x, lead(d+1) over () y, lag(a is null) over () z from lgt; select attname, atttypid::regtype from pg_attribute where attrelid='lv'::regclass and attnum>0;

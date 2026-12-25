@@ -975,6 +975,9 @@ type FuncCall struct {
 	Op *OperatorCall
 	// Math is the overload of a mathematical function (resolveMathCall).
 	Math *MathFunction
+	// ResultType is the declared type of a built-in function for which exprType has no
+	// rule. ReturnType marks a user's function.
+	ResultType string
 	// SQLName is the function's SQL name when Name is the resolved variant
 	// of an overloaded builtin (bit_length(bit) → bitlength): the column
 	// label and EXPLAIN print it, as PG prints proname. M0149-0001h1a1.
@@ -3263,7 +3266,7 @@ func (n *PgSequenceParameters) Output() Schema { return n.schema }
 // `FROM pg_catalog.ts_token_type('%u'::oid) AS t` (a literal argument, not
 // lateral) to resolve a pg_ts_config_map row's maptokentype back to its
 // alias. goopg models only the one built-in "default" parser
-// (catalog.BuiltinTSParserOID), so the operator returns
+// (catalog.DefaultTSParserOID), so the operator returns
 // catalog.DefaultParserTokenTypes when Args[0] evaluates to that parser's
 // OID, and 0 rows for any other input (including a user-defined parser,
 // which cannot exist — CREATE TEXT SEARCH PARSER is unimplemented). DU-002
@@ -4075,6 +4078,7 @@ type SetOp struct {
 	// pulledUp says of each side that it is a member of the appendrel without a
 	// query level of its own.
 	pulledUp [2]bool
+	grouping *Aggregate // see noteGrouping
 	// ordered says that the rows of the members one after the other are in an
 	// order that the plan relies on, so that no member can run ahead.
 	ordered bool
@@ -4317,9 +4321,10 @@ type Distinct struct {
 	// candidate's `Group Key:` in it. nil means every column ascending, in
 	// output order.
 	SortKeys []SortKey
-	// Constant says which output columns have one value for all rows, so that
-	// they need not be compared (pathkey_is_redundant). nil if there are none.
-	Constant []bool
+	// Redundant says which output columns need not be compared, because they are
+	// constant or equal to an earlier one of the clause (pathkey_is_redundant).
+	// nil if there are none.
+	Redundant []bool
 	// PartialUnique marks this spec's UNIQUE candidate as the per-worker
 	// dedup of the parallel `Unique -> Gather Merge -> Unique -> Sort`
 	// shape (M0146-0027 slice 2): PostgreSQL's `create_upper_unique_path`
@@ -4336,10 +4341,35 @@ func (n *Distinct) Keys() []SortKey {
 	if len(keys) != len(n.schema) {
 		keys = distinctAllColKeys(n)
 	}
-	return slices.DeleteFunc(slices.Clone(keys), func(k SortKey) bool {
-		c, ok := k.Expr.(*ColumnRef)
-		return ok && c.Index < len(n.Constant) && n.Constant[c.Index]
-	})
+	return slices.DeleteFunc(slices.Clone(keys), func(k SortKey) bool { return n.isRedundant(k.Expr) })
+}
+
+func (n *Distinct) isRedundant(key Expr) bool {
+	c, ok := key.(*ColumnRef)
+	return ok && c.Index < len(n.Redundant) && n.Redundant[c.Index]
+}
+
+// markRepeated makes the columns redundant that classes has with an earlier one of
+// the clause. targets are the output columns, over the relations of classes.
+func (n *Distinct) markRepeated(targets []Expr, classes *columnClasses) {
+	if classes == nil || len(targets) != len(n.schema) {
+		return
+	}
+	redundant := make([]bool, len(targets))
+	copy(redundant, n.Redundant)
+	seen := map[int]bool{}
+	for _, k := range n.Keys() {
+		at, ok := k.Expr.(*ColumnRef)
+		if !ok || at.Index >= len(targets) {
+			return
+		}
+		if c, ok := targets[at.Index].(*ColumnRef); ok {
+			class := classes.find(c.Index)
+			redundant[at.Index] = seen[class]
+			seen[class] = true
+		}
+	}
+	n.Redundant = redundant
 }
 
 func (n *Distinct) Pos() int       { return n.pos }

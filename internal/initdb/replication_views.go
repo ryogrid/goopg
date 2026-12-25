@@ -15,6 +15,7 @@ package initdb
 
 import (
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -39,28 +40,27 @@ func registerStatReplicationView(cat *catalog.InMemory, senders *xlog.Senders, w
 		Columns: []catalog.Column{
 			// pid is int4 as in PG (pg_stat_get_wal_senders' first OUT
 			// column): 024_add_drop_pub.pl polls `pid != <old pid>`, which
-			// a text column rejects (M0149-0052a). The other columns keep
-			// the v0 all-text shape (M0149-0052b).
+			// a text column rejects (M0149-0052a).
 			{Name: "pid", Type: catalog.Type{Name: "int4"}},
-			{Name: "usesysid", Type: catalog.Type{Name: "text"}},
+			{Name: "usesysid", Type: catalog.Type{Name: "oid"}},
 			{Name: "usename", Type: catalog.Type{Name: "text"}},
 			{Name: "application_name", Type: catalog.Type{Name: "text"}},
-			{Name: "client_addr", Type: catalog.Type{Name: "text"}},
+			{Name: "client_addr", Type: catalog.Type{Name: "inet"}},
 			{Name: "client_hostname", Type: catalog.Type{Name: "text"}},
-			{Name: "client_port", Type: catalog.Type{Name: "text"}},
-			{Name: "backend_start", Type: catalog.Type{Name: "text"}},
-			{Name: "backend_xmin", Type: catalog.Type{Name: "text"}},
+			{Name: "client_port", Type: catalog.Type{Name: "int4"}},
+			{Name: "backend_start", Type: catalog.Type{Name: "timestamptz"}},
+			{Name: "backend_xmin", Type: catalog.Type{Name: "xid"}},
 			{Name: "state", Type: catalog.Type{Name: "text"}},
-			{Name: "sent_lsn", Type: catalog.Type{Name: "text"}},
-			{Name: "write_lsn", Type: catalog.Type{Name: "text"}},
-			{Name: "flush_lsn", Type: catalog.Type{Name: "text"}},
-			{Name: "replay_lsn", Type: catalog.Type{Name: "text"}},
-			{Name: "write_lag", Type: catalog.Type{Name: "text"}},
-			{Name: "flush_lag", Type: catalog.Type{Name: "text"}},
-			{Name: "replay_lag", Type: catalog.Type{Name: "text"}},
-			{Name: "sync_priority", Type: catalog.Type{Name: "text"}},
+			{Name: "sent_lsn", Type: catalog.Type{Name: "pg_lsn"}},
+			{Name: "write_lsn", Type: catalog.Type{Name: "pg_lsn"}},
+			{Name: "flush_lsn", Type: catalog.Type{Name: "pg_lsn"}},
+			{Name: "replay_lsn", Type: catalog.Type{Name: "pg_lsn"}},
+			{Name: "write_lag", Type: catalog.Type{Name: "interval"}},
+			{Name: "flush_lag", Type: catalog.Type{Name: "interval"}},
+			{Name: "replay_lag", Type: catalog.Type{Name: "interval"}},
+			{Name: "sync_priority", Type: catalog.Type{Name: "int4"}},
 			{Name: "sync_state", Type: catalog.Type{Name: "text"}},
-			{Name: "reply_time", Type: catalog.Type{Name: "text"}},
+			{Name: "reply_time", Type: catalog.Type{Name: "timestamptz"}},
 			{Name: "slot_name", Type: catalog.Type{Name: "text"}},
 			// M0010-0002 / M0010-0003: cluster-wide ring counters.
 			// Per-sender breakdown isn't useful — every sender
@@ -92,14 +92,18 @@ func registerStatReplicationView(cat *catalog.InMemory, senders *xlog.Senders, w
 		snap := senders.Snapshot()
 		out := make([][]string, 0, len(snap))
 		for _, s := range snap {
+			addr, port, err := net.SplitHostPort(s.ClientAddr)
+			if err != nil {
+				addr, port = s.ClientAddr, ""
+			}
 			out = append(out, []string{
 				fmt.Sprintf("%d", s.PID),
 				"",                // usesysid: roles aren't oid-stable in v0
 				"",                // usename
 				s.ApplicationName, // application_name
-				s.ClientAddr,      // client_addr
+				addr,              // client_addr
 				"",                // client_hostname
-				"",                // client_port (carried inside ClientAddr in v0)
+				port,              // client_port
 				formatTime(s.BackendStart),
 				"",      // backend_xmin: hot-standby feedback not wired in v0
 				s.State, // state
@@ -161,18 +165,18 @@ func registerStatWalReceiverView(cat *catalog.InMemory, receivers *xlog.Receiver
 		Columns: []catalog.Column{
 			{Name: "pid", Type: catalog.Type{Name: "int4"}}, // PG int4; M0149-0078f
 			{Name: "status", Type: catalog.Type{Name: "text"}},
-			{Name: "receive_start_lsn", Type: catalog.Type{Name: "text"}},
-			{Name: "receive_start_tli", Type: catalog.Type{Name: "text"}},
-			{Name: "written_lsn", Type: catalog.Type{Name: "text"}},
-			{Name: "flushed_lsn", Type: catalog.Type{Name: "text"}},
-			{Name: "received_tli", Type: catalog.Type{Name: "text"}},
-			{Name: "last_msg_send_time", Type: catalog.Type{Name: "text"}},
-			{Name: "last_msg_receipt_time", Type: catalog.Type{Name: "text"}},
-			{Name: "latest_end_lsn", Type: catalog.Type{Name: "text"}},
-			{Name: "latest_end_time", Type: catalog.Type{Name: "text"}},
+			{Name: "receive_start_lsn", Type: catalog.Type{Name: "pg_lsn"}},
+			{Name: "receive_start_tli", Type: catalog.Type{Name: "int4"}},
+			{Name: "written_lsn", Type: catalog.Type{Name: "pg_lsn"}},
+			{Name: "flushed_lsn", Type: catalog.Type{Name: "pg_lsn"}},
+			{Name: "received_tli", Type: catalog.Type{Name: "int4"}},
+			{Name: "last_msg_send_time", Type: catalog.Type{Name: "timestamptz"}},
+			{Name: "last_msg_receipt_time", Type: catalog.Type{Name: "timestamptz"}},
+			{Name: "latest_end_lsn", Type: catalog.Type{Name: "pg_lsn"}},
+			{Name: "latest_end_time", Type: catalog.Type{Name: "timestamptz"}},
 			{Name: "slot_name", Type: catalog.Type{Name: "text"}},
 			{Name: "sender_host", Type: catalog.Type{Name: "text"}},
-			{Name: "sender_port", Type: catalog.Type{Name: "text"}},
+			{Name: "sender_port", Type: catalog.Type{Name: "int4"}},
 			{Name: "conninfo", Type: catalog.Type{Name: "text"}},
 		},
 		Virtual: true,
@@ -426,14 +430,14 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots, wal 
 			{Name: "temporary", Type: catalog.Type{Name: "bool"}}, // M0149-0038: PG types it bool
 			{Name: "active", Type: catalog.Type{Name: "bool"}}, // PG types it bool (M0149-0072f)
 			{Name: "active_pid", Type: catalog.Type{Name: "int4"}},
-			{Name: "xmin", Type: catalog.Type{Name: "text"}},
-			{Name: "catalog_xmin", Type: catalog.Type{Name: "text"}},
-			{Name: "restart_lsn", Type: catalog.Type{Name: "text"}},
-			{Name: "confirmed_flush_lsn", Type: catalog.Type{Name: "text"}},
+			{Name: "xmin", Type: catalog.Type{Name: "xid"}},
+			{Name: "catalog_xmin", Type: catalog.Type{Name: "xid"}},
+			{Name: "restart_lsn", Type: catalog.Type{Name: "pg_lsn"}},
+			{Name: "confirmed_flush_lsn", Type: catalog.Type{Name: "pg_lsn"}},
 			{Name: "wal_status", Type: catalog.Type{Name: "text"}},
 			{Name: "safe_wal_size", Type: catalog.Type{Name: "int8"}},
 			{Name: "two_phase", Type: catalog.Type{Name: "bool"}}, // PG types it bool: 040 polls `two_phase AND ...` (M0149-0072f)
-			{Name: "two_phase_at", Type: catalog.Type{Name: "text"}},
+			{Name: "two_phase_at", Type: catalog.Type{Name: "pg_lsn"}},
 			// inactive_since (PG 17+): when the slot was last released;
 			// NULL while it is in use. M0149-0078d.
 			{Name: "inactive_since", Type: catalog.Type{Name: "timestamptz"}},
@@ -644,7 +648,7 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 			{Name: "subdbid", Type: catalog.Type{Name: "oid"}},
 			// subskiplsn (ALTER SUBSCRIPTION ... SKIP), in PG's column
 			// position; rendered %X/%X. M0149-0071b.
-			{Name: "subskiplsn", Type: catalog.Type{Name: "text"}},
+			{Name: "subskiplsn", Type: catalog.Type{Name: "pg_lsn"}},
 			{Name: "subname", Type: catalog.Type{Name: "name"}},
 			{Name: "subowner", Type: catalog.Type{Name: "oid"}},
 			// The flag columns are bool, as in PG, so a poll such as
@@ -670,7 +674,7 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 			{Name: "subconninfo", Type: catalog.Type{Name: "text"}},
 			{Name: "subslotname", Type: catalog.Type{Name: "text"}},
 			{Name: "subsynccommit", Type: catalog.Type{Name: "text"}},
-			{Name: "subpublications", Type: catalog.Type{Name: "text"}},
+			{Name: "subpublications", Type: catalog.Type{Name: "text", IsArray: true}},
 		},
 		Virtual: true,
 	}
@@ -722,7 +726,7 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 		Schema: "pg_catalog",
 		Name:   "pg_replication_origin",
 		Columns: []catalog.Column{
-			{Name: "roident", Type: catalog.Type{Name: "text"}},
+			{Name: "roident", Type: catalog.Type{Name: "oid"}},
 			{Name: "roname", Type: catalog.Type{Name: "text"}},
 		},
 		Virtual: true,
@@ -751,7 +755,7 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 			{Name: "srsubid", Type: catalog.Type{Name: "oid"}},
 			{Name: "srrelid", Type: catalog.Type{Name: "oid"}},
 			{Name: "srsubstate", Type: catalog.Type{Name: "text"}},
-			{Name: "srsublsn", Type: catalog.Type{Name: "text"}},
+			{Name: "srsublsn", Type: catalog.Type{Name: "pg_lsn"}},
 		},
 		Virtual: true,
 	}

@@ -64,7 +64,7 @@ func distinctEmissionPathkeys(distinctNode *Distinct, cand *Path) []PathKey {
 		// The Sort under the Unique is the producer's own, on the distinct
 		// clause (Distinct.SortKeys: ORDER BY items first, then the rest;
 		// or every column ascending). Trust its pathkeys only in that shape:
-		// one key per output column that is not constant, each a distinct
+		// one key per output column that is not redundant, each a distinct
 		// output-column ref.
 		if len(cand.Pathkeys) != len(distinctNode.Keys()) {
 			traceDistinctDecline("unique-pathkeys-len-mismatch", cand)

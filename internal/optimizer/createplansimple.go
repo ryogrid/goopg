@@ -418,7 +418,7 @@ func createDistinctPlan(p *Path) (Node, outputLayout) {
 			// walks descend only a marked node (plan.go PartialUnique).
 			PartialUnique: p.Distinct.PartialUnique}, nil
 	}
-	return &Distinct{pos: p.Distinct.pos, Child: child, schema: p.Distinct.schema, SortKeys: p.Distinct.SortKeys, Constant: p.Distinct.Constant}, nil
+	return &Distinct{pos: p.Distinct.pos, Child: child, schema: p.Distinct.schema, SortKeys: p.Distinct.SortKeys, Redundant: p.Distinct.Redundant}, nil
 }
 
 // createUniquePlan is the PathUnique arm (M0142-0008c-1): emit a

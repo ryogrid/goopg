@@ -247,12 +247,12 @@ func runAllDeferredUniqueChecks(ctx *Context, checks []DeferredUniqueCheck) erro
 		if c.NNDKeyCols != nil {
 			// NULLS NOT DISTINCT candidate with NULL key column(s): no btree key,
 			// so re-scan the heap for its NULL pattern. 0119-0004-deferred-unique-nnd.
-			if err := waitForKeyHolders(ctx, 0, func() error { return recheckDeferredNNDUniqueKey(ctx, tbl, idx, c.NNDKeyCols, c.Detail) }); err != nil {
+			if err := waitForKeyHolders(ctx, func() error { return recheckDeferredNNDUniqueKey(ctx, tbl, idx, c.NNDKeyCols, c.Detail) }); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := waitForKeyHolders(ctx, 0, func() error { return recheckDeferredUniqueKey(ctx, tbl, idx, c.Key, c.Detail) }); err != nil {
+		if err := waitForKeyHolders(ctx, func() error { return recheckDeferredUniqueKey(ctx, tbl, idx, c.Key, c.Detail) }); err != nil {
 			return err
 		}
 	}

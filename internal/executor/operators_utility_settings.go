@@ -64,7 +64,7 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		// ExecSetVariableStmt: WarnNoTransactionBlock(isTopLevel, "SET
 		// LOCAL") before anything else. The value is still applied; the
 		// surrounding transaction's end discards it.
-		if stmt.Local && o.ctx.InTransactionBlock != nil && !o.ctx.InTransactionBlock() {
+		if stmt.Local && o.ctx.RoutineDepth == 0 && o.ctx.InTransactionBlock != nil && !o.ctx.InTransactionBlock() {
 			o.ctx.AddWarningWithHint("25P01", SetLocalOutsideBlockMessage, "")
 		}
 		// transaction_read_only is the current transaction's XactReadOnly,

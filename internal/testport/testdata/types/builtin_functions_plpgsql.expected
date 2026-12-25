@@ -1,0 +1,52 @@
+-- the same functions and operators in PL/pgSQL
+create function f1(x anyelement) returns anyelement as $$ begin return x + 1; end $$ language plpgsql;
+CREATE FUNCTION
+create function f3(x point) returns point as $$ begin return x + x; end $$ language plpgsql; select f3('(3,4)'); select point '(1,1)' + 1; create table tpp(p point); insert into tpp values('(1,1)'); select p + 1 from tpp;select 1 + p from tpp;
+CREATE FUNCTION
+  f3   
+-------
+ (6,8)
+(1 row)
+
+ERROR:  operator does not exist: point + integer
+LINE 1: select point '(1,1)' + 1;
+                             ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+CREATE TABLE
+INSERT 0 1
+ERROR:  operator does not exist: point + integer
+LINE 1: select p + 1 from tpp;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: integer + point
+LINE 1: select 1 + p from tpp;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+create function g1(x inet) returns text as $$ begin return host(x) || family(x); end $$ language plpgsql; select g1('1.2.3.4/8');
+CREATE FUNCTION
+    g1    
+----------
+ 1.2.3.44
+(1 row)
+
+create function g2(n int) returns interval as $$ declare i interval; begin i := make_interval(days => n); return i + make_interval(n); end $$ language plpgsql; select g2(3);
+CREATE FUNCTION
+       g2       
+----------------
+ 3 years 3 days
+(1 row)
+
+create function g3(j jsonb) returns text as $$ begin if jsonb_typeof(j) = 'object' then return (j - 'a')::text; end if; return jsonb_typeof(j); end $$ language plpgsql; select g3('{"a":1,"b":2}'), g3('1');
+CREATE FUNCTION
+    g3    |   g3   
+----------+--------
+ {"b": 2} | number
+(1 row)
+
+create function g4(d date, e timestamp) returns text as $$ begin return date(e) || ' ' || int4eq(1,1) || ((d,d) overlaps (d,d)) || to_date('2020','YYYY') || int4('5'::text); end $$ language plpgsql; select g4('2020-01-01','2020-01-02 10:00');
+CREATE FUNCTION
+               g4               
+--------------------------------
+ 2020-01-02 truetrue2020-01-015
+(1 row)
+

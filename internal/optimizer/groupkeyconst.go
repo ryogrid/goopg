@@ -326,6 +326,32 @@ func parserPseudoConstant(e parser.Expr) bool {
 	return false
 }
 
+// castColumn is castsColumn for the sides of a comparison, in any order.
+func castColumn(l, r Expr) bool {
+	l, r = BelowComparedCast(l), BelowComparedCast(r)
+	if _, ok := l.(*ColumnRef); !ok {
+		l, r = r, l
+	}
+	_, ok := l.(*ColumnRef)
+	return ok && castsColumn(exprType(l), exprType(r))
+}
+
+// isLevelConstant says that e is made of constants, parameters and columns of outer
+// queries by operators and casts.
+func isLevelConstant(e Expr) bool {
+	ok := true
+	walked := walkExprRefs(e, scopeIgnore, exprVisitor{Visit: func(x Expr) bool {
+		_, binary := x.(*BinaryOp)
+		_, unary := x.(*UnaryOp)
+		_, cast := x.(*CastExpr)
+		_, param := x.(*ParamRef)
+		_, outer := x.(*OuterColumnRef)
+		ok = ok && (binary || unary || cast || param || outer || isConstExpr(x))
+		return ok
+	}})
+	return walked && ok
+}
+
 // itemPinned reports whether a condition pins an item of ORDER BY or PARTITION BY
 // to a constant. PG drops such items from sort_pathkeys
 // (pathkey_is_redundant: the equivalence class holds a constant), so a

@@ -253,7 +253,7 @@ func (o *ddlOp) setExpression(tbl *catalog.Table, act parser.AlterTableAction, o
 		}
 		changed := *c
 		changed.GeneratedExpr = act.Column.GeneratedExpr
-		generated, err := bindGenerated(o.ctx, changed, t.Columns)
+		generated, err := bindGenerated(o.ctx, changed, t.Name, t.Columns)
 		if err != nil {
 			return err
 		}
