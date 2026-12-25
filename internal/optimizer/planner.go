@@ -2398,7 +2398,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// restrictions into its UNION ALL members.
 		s = pushWhereQualsIntoUnionAllItems(s, cat, scope)
 		s = pushValuesIntoSublinks(s, cat, scope)
-		s = pushWhereQualsIntoSubqueries(s, cat, scope)
+		s = pushWhereQualsIntoSubqueries(s, cat, plannerSet, scope)
 		node, ctx, err = planFromClause(s, cat, plannerSet, scope)
 		if err != nil {
 			return nil, err

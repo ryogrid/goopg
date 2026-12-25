@@ -1030,7 +1030,7 @@ func (ctx *resolveContext) demotePullup(pb *jtPulledBody) bool {
 // pushBodyQuals moves conditions of a body that is pulled up into the views and
 // subqueries of its FROM clause, as planSelect does for a body that is not.
 func pushBodyQuals(sub *parser.SelectStmt, parent *resolveContext, cat catalog.Catalog) *parser.SelectStmt {
-	return pushWhereQualsIntoSubqueries(pushWhereQualsIntoUnionAllItems(sub, cat, parent.rtScope), cat, parent.rtScope)
+	return pushWhereQualsIntoSubqueries(pushWhereQualsIntoUnionAllItems(sub, cat, parent.rtScope), cat, parent.settings, parent.rtScope)
 }
 
 // bindPulledBodyScope builds the provisional resolve scope for a pulled
