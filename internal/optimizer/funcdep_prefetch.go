@@ -144,3 +144,16 @@ func walkParserColumnRefs(v reflect.Value, visit func(*parser.ColumnRef), stop f
 		}
 	}
 }
+
+func hasParserSublink(e parser.Expr) (found bool) {
+	walkParserColumnRefs(reflect.ValueOf(e), func(*parser.ColumnRef) {}, func(e parser.Expr) bool {
+		switch x := e.(type) {
+		case *parser.SubqueryExpr, *parser.ExistsExpr, *parser.ArraySubqueryExpr:
+			found = true
+		case *parser.InExpr:
+			found = found || x.Subquery != nil
+		}
+		return found
+	}, 0)
+	return found
+}

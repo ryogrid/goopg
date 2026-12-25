@@ -375,8 +375,15 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-31 (done) COALESCE, GREATEST, LEAST, ARRAY and CASE returned an untyped literal beside a value of bytea, uuid, jsonb, inet, a range, an array, an enum or a composite type as it was written and did not check it; RETURNING did so for interval and bytea
 - [ ] P17-32 COALESCE and CASE accept values of types that do not match (uuid and inet, `text[]` and `int[]`), PostgreSQL refuses them; `standard_conforming_strings = off` has no effect
 - [x] P17-33 Arrays with several dimensions or a lower bound other than 1 lost their shape when they were stored, sent in binary form, sliced, joined or read by a function
-- [x] P17-35 The length of the elements of `bit(n)[]` and `varbit(n)[]` was not checked
 - [ ] P17-34 `array_sort`, `array_reverse`, `array_shuffle`, `array_sample`, `trim_array` and `width_bucket` over an array do not exist
+- [x] P17-35 (done) An index built over updated rows named the wrong tuple of a HOT chain and led to other rows later. Indexes built before by CREATE INDEX or REINDEX after an UPDATE need `REINDEX DATABASE` once in each database
+- [x] P17-36 (done) Two conditions of an outer join on one column of its inner side (`a LEFT JOIN b ON a.v = b.x AND a.k = b.x`): one of them was not checked in a nested loop
+- [x] P17-37 (done) Two columns of a subquery, WITH query or VALUES with one type became the same parameter of a remote query
+- [x] P17-38 (done) `lag`, `lead`, `first_value`, `last_value` and `nth_value` had the wrong type; a bigint above 2^53 was compared with a double precision without rounding
+- [x] P17-39 (done, P14-99) `REINDEX CONCURRENTLY` loses rows that are written during the build, `REINDEX TABLE` of a partitioned table and `REINDEX SCHEMA` leave out the partitions
+- [x] P17-40 (done) `a FULL JOIN b USING (k) RIGHT JOIN c USING (k)` can lose a condition when the FULL JOIN is reduced
+- [ ] P17-41 A btree index stores one spelling for equal values of `numeric` and `double precision` (1.0 and 1.00, 0 and -0); an index-only scan returns it for all of them
+- [x] P17-42 (done) The length of the elements of `bit(n)[]` and `varbit(n)[]` was not checked
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
 - [x] P16-76 `=`, GROUP BY, DISTINCT, joins and sorts compared the texts of arrays, jsonb, ranges and rows
@@ -510,6 +517,8 @@ data directories of older versions (P14-22 and the like come last).
 ## Wave 5 — large single pieces
 
 - [ ] P14-94 `VACUUM FULL` removes dead rows but does not write the table and its indexes anew: the pages with rows stay as they are and the indexes keep their size (`cluster_rel`; `CLUSTER` is the same work with an order). Nothing of sharding needs it
+- [x] P14-99 `REINDEX CONCURRENTLY` lost rows: goopg has no second scan of the table (`index_validate`), and rows that other sessions inserted or updated during the build were missing in the new index — wrong answers of index scans, duplicates in unique indexes. The build now holds ShareLock to the commit, as `CREATE INDEX CONCURRENTLY` did already. `REINDEX` of a partitioned table or index did nothing at all; it now rebuilds the indexes of the partitions, and this and the SCHEMA and DATABASE forms commit after each relation
+- [ ] P14-100 Both CONCURRENTLY forms therefore stop writers for the time of the build, where PostgreSQL lets them go on; a transaction that has read by the index and then writes can end in a deadlock with it. Needs: the new index in the catalog, not ready, then ready but not valid and kept up by writers; waits for lockers between the steps; a second scan that adds the TIDs that are missing, with the check of unique keys; a wait for older snapshots; the swap (`DefineIndex`, `ReindexRelationConcurrently`)
 - [ ] P14-18 Before-images for the remaining registries, one commit each (§8)
 - [ ] P14-19 View and expression deparser over the query tree (§14)
 - [ ] P15-14 Text search stage A: catalog, regconfig, default configuration
