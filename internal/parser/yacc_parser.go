@@ -15345,7 +15345,7 @@ yydefault:
 		yyDollar = yyS[yypt-5 : yypt+1]
 //line ../../tmp/goopg_grammar.y:2440
 		{
-			yyVAL.nwd = NamedWindowDef{Name: yyDollar[1].str, Def: windowAt(yyDollar[4].wd, yyDollar[1].p)}
+			yyVAL.nwd = NamedWindowDef{Name: yyDollar[1].str, Def: windowAt(yyDollar[4].wd, yyDollar[3].p)}
 		}
 	case 427:
 		yyDollar = yyS[yypt-4 : yypt+1]
@@ -16922,7 +16922,7 @@ yydefault:
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, nil, true)
 			fc.Filter = yyDollar[5].node.(Expr)
-			fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), yyDollar[7].str)
+			fc.Over = NewBareWindowRef(yyDollar[7].p, yyDollar[7].str)
 			yyVAL.expr = fc
 		}
 	case 671:
@@ -16932,7 +16932,7 @@ yydefault:
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, nil, true)
 			fc.Filter = yyDollar[5].node.(Expr)
-			fc.Over = windowAt(yyDollar[8].wd, yyDollar[6].p)
+			fc.Over = windowAt(yyDollar[8].wd, yyDollar[7].p)
 			yyVAL.expr = fc
 		}
 	case 672:
@@ -16941,7 +16941,7 @@ yydefault:
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, nil, true)
-			fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), yyDollar[6].str)
+			fc.Over = NewBareWindowRef(yyDollar[6].p, yyDollar[6].str)
 			yyVAL.expr = fc
 		}
 	case 673:
@@ -16950,7 +16950,7 @@ yydefault:
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, nil, true)
-			fc.Over = windowAt(yyDollar[7].wd, yyDollar[5].p)
+			fc.Over = windowAt(yyDollar[7].wd, yyDollar[6].p)
 			yyVAL.expr = fc
 		}
 	case 674:
@@ -16960,7 +16960,7 @@ yydefault:
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[4].exprs, false)
 			fc.Distinct = true
-			fc.Over = windowAt(yyDollar[8].wd, yyDollar[6].p)
+			fc.Over = windowAt(yyDollar[8].wd, yyDollar[7].p)
 			yyVAL.expr = fc
 		}
 	case 675:
@@ -16990,7 +16990,7 @@ yydefault:
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := NewFuncCall(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[4].exprs, false)
 			fc.Distinct = true
-			fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), yyDollar[7].str)
+			fc.Over = NewBareWindowRef(yyDollar[7].p, yyDollar[7].str)
 			yyVAL.expr = fc
 		}
 	case 678:
@@ -16999,7 +16999,7 @@ yydefault:
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
-			fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), yyDollar[6].str)
+			fc.Over = NewBareWindowRef(yyDollar[6].p, yyDollar[6].str)
 			yyVAL.expr = fc
 		}
 	case 679:
@@ -17008,7 +17008,7 @@ yydefault:
 		{
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
-			fc.Over = windowAt(yyDollar[7].wd, yyDollar[5].p)
+			fc.Over = windowAt(yyDollar[7].wd, yyDollar[6].p)
 			yyVAL.expr = fc
 		}
 	case 680:
@@ -17027,7 +17027,7 @@ yydefault:
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
 			fc.OrderBy = yyDollar[6].sortbys
-			fc.Over = windowAt(yyDollar[10].wd, yyDollar[8].p)
+			fc.Over = windowAt(yyDollar[10].wd, yyDollar[9].p)
 			yyVAL.expr = fc
 		}
 	case 682:
@@ -17037,7 +17037,7 @@ yydefault:
 			ft := splitFuncName(yyDollar[1].qn)
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
 			fc.OrderBy = yyDollar[6].sortbys
-			fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), yyDollar[9].str)
+			fc.Over = NewBareWindowRef(yyDollar[9].p, yyDollar[9].str)
 			yyVAL.expr = fc
 		}
 	case 683:
@@ -17070,7 +17070,7 @@ yydefault:
 			fc.Distinct = true
 			fc.OrderBy = yyDollar[7].sortbys
 			fc.Filter = yyDollar[9].node.(Expr)
-			fc.Over = NewBareWindowRef(yyDollar[10].p, yyDollar[11].str)
+			fc.Over = NewBareWindowRef(yyDollar[11].p, yyDollar[11].str)
 			yyVAL.expr = fc
 		}
 	case 686:
@@ -17082,7 +17082,7 @@ yydefault:
 			fc.Distinct = true
 			fc.OrderBy = yyDollar[7].sortbys
 			fc.Filter = yyDollar[9].node.(Expr)
-			fc.Over = windowAt(yyDollar[12].wd, yyDollar[10].p)
+			fc.Over = windowAt(yyDollar[12].wd, yyDollar[11].p)
 			yyVAL.expr = fc
 		}
 	case 687:
@@ -17103,7 +17103,7 @@ yydefault:
 			_ = ft
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
 			fc.Filter = yyDollar[5].node.(Expr)
-			fc.Over = NewBareWindowRef(yyDollar[6].p, yyDollar[7].str)
+			fc.Over = NewBareWindowRef(yyDollar[7].p, yyDollar[7].str)
 			yyVAL.expr = fc
 		}
 	case 689:
@@ -17114,7 +17114,7 @@ yydefault:
 			_ = ft
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
 			fc.Filter = yyDollar[5].node.(Expr)
-			fc.Over = windowAt(yyDollar[8].wd, yyDollar[6].p)
+			fc.Over = windowAt(yyDollar[8].wd, yyDollar[7].p)
 			yyVAL.expr = fc
 		}
 	case 690:
@@ -17135,7 +17135,7 @@ yydefault:
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
 			fc.OrderBy = yyDollar[6].sortbys
 			fc.Filter = yyDollar[8].node.(Expr)
-			fc.Over = NewBareWindowRef(yyDollar[9].p, yyDollar[10].str)
+			fc.Over = NewBareWindowRef(yyDollar[10].p, yyDollar[10].str)
 			yyVAL.expr = fc
 		}
 	case 692:
@@ -17146,7 +17146,7 @@ yydefault:
 			fc := callFuncExpr(yyDollar[1].qn.pos, ObjectName{pos: yyDollar[1].qn.pos, Schema: ft.schema, Name: ft.name}, yyDollar[3].node.(*callArgs))
 			fc.OrderBy = yyDollar[6].sortbys
 			fc.Filter = yyDollar[8].node.(Expr)
-			fc.Over = windowAt(yyDollar[11].wd, yyDollar[9].p)
+			fc.Over = windowAt(yyDollar[11].wd, yyDollar[10].p)
 			yyVAL.expr = fc
 		}
 	case 693:
