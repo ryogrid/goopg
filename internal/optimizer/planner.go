@@ -2625,8 +2625,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// `preprocess_limit` does — before `query_planner` builds a rel.
 		ctx.setQueryPathkeys(s)
 		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(change.computedByScan(s), cat), selectListColumns(s)
-		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
-		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
+		reads := withoutPulledStars(s, ctx.pulledDerived)
+		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(reads)
+		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(reads)
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
@@ -2775,8 +2776,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// C-07: as in the `*Filter` arm above.
 		ctx.setQueryPathkeys(s)
 		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(change.computedByScan(s), cat), selectListColumns(s)
-		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
-		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
+		reads := withoutPulledStars(s, ctx.pulledDerived)
+		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(reads)
+		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(reads)
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
@@ -4969,6 +4971,7 @@ type rtableScope struct {
 	// holders has the relations that each PlaceHolder is computed from, and marks says
 	// that the scan planned now has to return tableoid (chainLeaf.marks).
 	holders [][]string
+	markers []rowMarker
 	marks   bool
 }
 

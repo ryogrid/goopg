@@ -1046,9 +1046,7 @@ func addBareStarOnlyNeededColumns(ctx *resolveContext, s *parser.SelectStmt) {
 			return
 		}
 	}
-	if ctx.rtScope.hasPlaceHolders() {
-		m["tableoid"] = true
-	}
+	ctx.rtScope.addMarkerNames(m)
 	m[neededBareStarOnlyKey] = true
 	ctx.neededCols = m
 }
