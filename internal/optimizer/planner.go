@@ -14424,7 +14424,7 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 		// the index of an expression has to be read with its table.
 		arg, _ := resolveExpr(fc.Args[0], ctx)
 		_, isCol := arg.(*ColumnRef)
-		if sq, isSub := init.(*SubqueryExpr); isSub && (!minmaxPlanPresorted(sq.Plan) || !isCol && !isConstantExpr(arg)) {
+		if sq, isSub := init.(*SubqueryExpr); isSub && (sq.ParamInitPlan || !minmaxPlanPresorted(sq.Plan) || !isCol && !isConstantExpr(arg)) {
 			byCost = true
 		}
 	}
@@ -14611,15 +14611,8 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 		} else if colType = exprType(argExpr); colType.Name == "" || isConstantExpr(argExpr) {
 			return nil, SchemaColumn{}, false, nil
 		}
-		planned, presorted, ok := planMinMaxSubqueryViaSearch(s, ctx, cat, fc.Args[0], isMax)
-		if ok && !presorted && ctx.settings.EnableSort {
-			// build_minmax_path takes the cheapest presorted path, also where a sort
-			// is cheaper, and add_path compares it with the aggregation.
-			unsorted := *ctx
-			unsorted.settings.EnableSort = false
-			planned, presorted, ok = planMinMaxSubqueryViaSearch(s, &unsorted, cat, fc.Args[0], isMax)
-		}
-		if !ok || !presorted {
+		planned, ok := planPresortedMinMaxSubquery(s, ctx, cat, fc.Args[0], isMax)
+		if !ok {
 			return nil, SchemaColumn{}, false, nil
 		}
 		inner = planned
@@ -14882,6 +14875,15 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 				schema: Schema{{Name: argCR.Name, Type: colType, SourceTableIdx: 1}}}
 			inner = &Limit{pos: pos, Child: proj, Limit: &IntegerConst{pos: pos, Value: 1}}
 		}
+		if inner == nil && correlated && len(members) == 0 {
+			// The aggregation, which reads the rows of one outer row, is often
+			// cheaper: rewriteMinMaxAggregates has them compared.
+			planned, ok := planPresortedMinMaxSubquery(s, ctx, cat, fc.Args[0], isMax)
+			if !ok {
+				return nil, SchemaColumn{}, false, nil
+			}
+			inner = planned
+		}
 		if inner == nil && !correlated && len(members) == 0 {
 			// M0148-0001c3a5 (a): build_minmax_path plans the subquery
 			// through query_planner — every index path the search knows,
@@ -14976,6 +14978,19 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 // order and Backward reverses it, so a DESC column flips the flag: `max(x)`
 // over `(x desc)` is a FORWARD scan. (Before M0148-0001c (c2) the flag was
 // isMax alone, and `max(x)` over a DESC index returned the minimum.)
+// planPresortedMinMaxSubquery is the cheapest presorted plan of the search, which
+// build_minmax_path takes also where a sort is cheaper; add_path compares it with
+// the aggregation.
+func planPresortedMinMaxSubquery(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog, arg parser.Expr, isMax bool) (Node, bool) {
+	planned, presorted, ok := planMinMaxSubqueryViaSearch(s, ctx, cat, arg, isMax)
+	if ok && !presorted && ctx.settings.EnableSort {
+		unsorted := *ctx
+		unsorted.settings.EnableSort = false
+		planned, presorted, ok = planMinMaxSubqueryViaSearch(s, &unsorted, cat, arg, isMax)
+	}
+	return planned, ok && presorted
+}
+
 // planMinMaxSubqueryViaSearch is build_minmax_path's subquery planned by the
 // path search: `SELECT <arg> FROM <from> WHERE <arg> IS NOT NULL [AND
 // <where>] ORDER BY <arg> [DESC] LIMIT 1` (planagg.c:362-420: the NullTest

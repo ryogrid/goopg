@@ -200,6 +200,7 @@ func TestPort_ExpressionIndex(t *testing.T) {
 	comparePlans(t, "expression_index_bitmap")
 	comparePlans(t, "expression_index_join")
 	comparePlans(t, "expression_index_order")
+	comparePlans(t, "minmax_correlated")
 }
 
 // TestPort_PartitionConstraintExclusion runs random conditions over the tables of
