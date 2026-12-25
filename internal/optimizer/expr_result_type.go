@@ -28,8 +28,8 @@ import (
 // the same overload, including for overloads goopg's evaluator implements
 // loosely.
 //
-// This is deliberately a separate, stricter entry point from inferExprType,
-// which answers "what type should lag()/lead() report" and defaults to text for
+// This is deliberately a separate, stricter entry point from exprType,
+// which defaults to text for
 // everything it does not recognize. A text default is exactly what a key
 // decoder must NOT be handed, so the two must not be merged.
 func ExprResultType(e Expr) (catalog.Type, bool) {
