@@ -485,12 +485,7 @@ func (c *columnTypeChange) convert(ctx *Context, col int, using optimizer.Expr, 
 		val, err = evalCast(src, target, 0, ctx)
 	}
 	if err != nil {
-		if using != nil {
-			return Datum{}, &ExecError{Code: "42804",
-				Message: fmt.Sprintf("result of USING clause for column %q cannot be cast automatically to type %s", c.column, c.newType.Name),
-				Hint:    "You might need to add an explicit cast."}
-		}
-		return Datum{}, noUsingCoercionError(c.column, c.newType.Name)
+		return Datum{}, err
 	}
 	if prec, scale, ok := numericColumnTypmod(c.newType); ok && !c.newType.IsArray && isTypmodNumericColumn(catalog.Column{Type: c.newType}) {
 		if val, err = applyNumericTypmod(val, prec, scale); err != nil {
@@ -513,6 +508,9 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 		var err error
 		// Against the old row type, as ATPrepAlterColumnType does.
 		if using, err = optimizer.ResolveExprOver(c.using, o.planCatalog(), "", []*catalog.Table{tbl}, []string{""}); err != nil {
+			return err
+		}
+		if err = checkColumnCoercion(o.planCatalog(), c.column, optimizer.ExprType(using), c.newType, true); err != nil {
 			return err
 		}
 	}

@@ -3,6 +3,7 @@ package array
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -563,6 +564,18 @@ func (v Value) Slice(lower, upper []*int) Value {
 			scale *= v.Dims[d]
 		}
 		out.Elems[i] = v.Elems[offset]
+	}
+	return out
+}
+
+// Items is an array of the items of v with the given numbers, which has an item for each
+// subscript of the first dimension. The first subscript is lower.
+func (v Value) Items(numbers []int, lower int) Value {
+	size := len(v.Elems) / v.Dims[0]
+	out := Value{Dims: slices.Clone(v.Dims), Lower: slices.Clone(v.Lower), Elems: make([]Elem, 0, len(numbers)*size)}
+	out.Dims[0], out.Lower[0] = len(numbers), lower
+	for _, n := range numbers {
+		out.Elems = append(out.Elems, v.Elems[n*size:(n+1)*size]...)
 	}
 	return out
 }

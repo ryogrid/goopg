@@ -1,0 +1,316 @@
+-- ARRAY[...]::type[] casts each element (transformArrayExpr), and the elements of an array
+-- take the length of varchar(n)[] and the precision of numeric(p,s)[].
+select '{ab}'::varchar(1)[];
+ varchar 
+---------
+ {a}
+(1 row)
+
+select '{ab}'::char(1)[];
+ bpchar 
+--------
+ {a}
+(1 row)
+
+select '{1.25}'::numeric(3,1)[];
+ numeric 
+---------
+ {1.3}
+(1 row)
+
+select '{101}'::bit(3)[];
+  bit  
+-------
+ {101}
+(1 row)
+
+select cast('{ab}' as varchar(1)[]);
+ varchar 
+---------
+ {a}
+(1 row)
+
+select '{ab}'::varchar(1)[3];
+ varchar 
+---------
+ {a}
+(1 row)
+
+select '{ab}'::character varying(1)[];
+ varchar 
+---------
+ {a}
+(1 row)
+
+select '{ab}'::varchar(1) array;
+ varchar 
+---------
+ {a}
+(1 row)
+
+select '{2020-01-01 10:00:00.55}'::timestamp(0)[];
+        timestamp        
+-------------------------
+ {"2020-01-01 10:00:01"}
+(1 row)
+
+select array['ab']::varchar(1)[];
+ array 
+-------
+ {a}
+(1 row)
+
+select array[1.25]::numeric(3,1)[];
+ array 
+-------
+ {1.3}
+(1 row)
+
+select '{10:00:00.55}'::time(0)[];
+    time    
+------------
+ {10:00:01}
+(1 row)
+
+select '{1 day 10:00}'::interval day[];
+ interval  
+-----------
+ {"1 day"}
+(1 row)
+
+select '{ab}'::varchar[];
+ varchar 
+---------
+ {ab}
+(1 row)
+
+select '{{1.25}}'::numeric(3,1)[][];
+ numeric 
+---------
+ {{1.3}}
+(1 row)
+
+create table ac(i int, t text, f float8);
+CREATE TABLE
+insert into ac values (1,'x',2.5),(2,'NaN',0);
+INSERT 0 2
+select array[1,2,'NaN']::float8[], array[1,'x']::text[], array[true,'x']::text[], cast(array[1,'2.5'] as numeric[]);
+   array   | array |  array   |  array  
+-----------+-------+----------+---------
+ {1,2,NaN} | {1,x} | {true,x} | {1,2.5}
+(1 row)
+
+select array[i, f]::text[], array[i, t]::text[] from ac;
+  array  |  array  
+---------+---------
+ {1,2.5} | {1,x}
+ {2,0}   | {2,NaN}
+(2 rows)
+
+select array[[1,2],[3,'4']]::numeric[], array[array[1,2], '{3,4}']::int[], array[array[1],'{2}']::text[];
+     array     |     array     |   array   
+---------------+---------------+-----------
+ {{1,2},{3,4}} | {{1,2},{3,4}} | {{1},{2}}
+(1 row)
+
+select array[['a','NaN']]::float8[];
+ERROR:  invalid input syntax for type double precision: "a"
+LINE 1: select array[['a','NaN']]::float8[];
+                      ^
+select array['ab','cd']::varchar(1)[], array[1.25,'2.35']::numeric(3,1)[], array['ab', null]::char[], '{ab,c}'::char[], '{ab}'::"char"[];
+ array |   array   |  array   | bpchar | char 
+-------+-----------+----------+--------+------
+ {a,c} | {1.3,2.4} | {a,NULL} | {a,c}  | {a}
+(1 row)
+
+select array[1.5, 2.5]::int[], array[]::int[], array[]::text[] || 'a'::text, array[null]::int[];
+ array | array | ?column? | array  
+-------+-------+----------+--------
+ {2,3} | {}    | {a}      | {NULL}
+(1 row)
+
+select array[1.5, '2.5']::int[];
+ERROR:  invalid input syntax for type integer: "2.5"
+LINE 1: select array[1.5, '2.5']::int[];
+                          ^
+select array_agg(array[i,'5']::int[]) from ac;
+   array_agg   
+---------------
+ {{1,5},{2,5}}
+(1 row)
+
+select max(i), array[max(i),'5']::int[] from ac;
+ max | array 
+-----+-------
+   2 | {2,5}
+(1 row)
+
+select sum(i) over (), array[sum(i) over (),'7']::numeric(4,1)[] from ac;
+ sum |   array   
+-----+-----------
+   3 | {3.0,7.0}
+   3 | {3.0,7.0}
+(2 rows)
+
+select pg_typeof(array['a']::varchar(1)[]), pg_typeof('{1}'::numeric(3,1)[]), pg_typeof(array['a']::char[]);
+      pg_typeof      | pg_typeof |  pg_typeof  
+---------------------+-----------+-------------
+ character varying[] | numeric[] | character[]
+(1 row)
+
+select '{1,2}'::interval day[], '{1.55}'::numeric(3,1)[1], ('{1.55}'::numeric(3,1)[])[1];
+      interval       | numeric | numeric 
+---------------------+---------+---------
+ {00:00:00,00:00:00} | {1.6}   |     1.6
+(1 row)
+
+select array[1,'x']::int[];
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select array[1,'x']::int[];
+                       ^
+create domain di as int[] check (array_length(value,1) < 3);
+CREATE DOMAIN
+select array['1',2]::di;
+ array 
+-------
+ {1,2}
+(1 row)
+
+select array['1',2,3]::di;
+ERROR:  value for domain di violates check constraint "di_check"
+-- under ANY
+select 'NaN'::text = any(array['x','NaN']::varchar(1)[]), 2 = any(array[1.5,'3']::int[]), 1.5::float8 = any(array[1.5,'NaN']::float8[]), 1 = all(array['1',2]::int[]);
+ ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------
+ f        | t        | t        | f
+(1 row)
+
+select * from ac where f = any(array[1,'2.5']::float8[]);
+ i | t |  f  
+---+---+-----
+ 1 | x | 2.5
+(1 row)
+
+select * from ac where i = any(array[1.6,'7']::int[]);
+ i |  t  | f 
+---+-----+---
+ 2 | NaN | 0
+(1 row)
+
+select i from ac group by i having i = any(array['1',2]::int[]) order by i;
+ i 
+---
+ 1
+ 2
+(2 rows)
+
+-- stored and prepared
+create view av as select array[i,'5']::numeric(4,1)[] a, '{ab}'::varchar(1)[] b from ac;
+CREATE VIEW
+select * from av;
+     a     |  b  
+-----------+-----
+ {1.0,5.0} | {a}
+ {2.0,5.0} | {a}
+(2 rows)
+
+select pg_get_viewdef('av'::regclass);
+                      pg_get_viewdef                       
+-----------------------------------------------------------
+  SELECT ARRAY[(i)::numeric(4,1), '5'::numeric(4,1)] AS a,+
+     '{ab}'::character varying(1)[] AS b                  +
+    FROM ac;
+(1 row)
+
+create table ad(a varchar(2)[] default array['abc']::varchar(2)[], b int);
+CREATE TABLE
+insert into ad(b) values (1);
+INSERT 0 1
+select * from ad;
+  a   | b 
+------+---
+ {ab} | 1
+(1 row)
+
+create table ct as select array['ab']::varchar(1)[] a, '{1.25}'::numeric(3,1)[] b, array['a']::char[] c, '{a}'::char(3)[] d, '{10:00:00.55}'::time(0)[] e;
+SELECT 1
+select a.attname, format_type(a.atttypid, a.atttypmod) from pg_attribute a where attrelid='ct'::regclass and attnum>0 order by attnum;
+ attname |         format_type         
+---------+-----------------------------
+ a       | character varying(1)[]
+ b       | numeric(3,1)[]
+ c       | character(1)[]
+ d       | character(3)[]
+ e       | time(0) without time zone[]
+(5 rows)
+
+select * from ct;
+  a  |   b   |  c  |    d    |     e      
+-----+-------+-----+---------+------------
+ {a} | {1.3} | {a} | {"a  "} | {10:00:01}
+(1 row)
+
+prepare p as select array[$1,'5']::int[];
+PREPARE
+execute p('3');
+ array 
+-------
+ {3,5}
+(1 row)
+
+prepare p2 as select array[$1]::float8[], $2::text, array[[$3],[1]]::numeric[], $4::varchar(1)[];
+PREPARE
+select parameter_types from pg_prepared_statements where name = 'p2';
+                     parameter_types                     
+---------------------------------------------------------
+ {"double precision",text,numeric,"character varying[]"}
+(1 row)
+
+create function pa(n int) returns text[] language plpgsql as $$ declare x text[]; begin x := array[n,'z']::varchar(1)[]; return x || array[n,'zz']::text[]; end $$;
+CREATE FUNCTION
+select pa(42);
+     pa      
+-------------
+ {4,z,42,zz}
+(1 row)
+
+-- the elements are the keys of an index
+create table ix(i int, v varchar(3));
+CREATE TABLE
+insert into ix select g, 'z'||(g%90) from generate_series(3,5000) g;
+INSERT 0 4998
+create index on ix(i);
+CREATE INDEX
+create index on ix(v);
+CREATE INDEX
+analyze ix;
+ANALYZE
+explain (costs off) select * from ix where i = any(array[1.6,'7']::int[]);
+                  QUERY PLAN                  
+----------------------------------------------
+ Index Scan using ix_i_idx on ix
+   Index Cond: (i = ANY ('{2,7}'::integer[]))
+(2 rows)
+
+set plan_cache_mode = force_generic_plan;
+SET
+prepare p3 as select count(*) from ix where i = any(array[$1,$2]::int[]);
+PREPARE
+execute p3(3, 4);
+ count 
+-------
+     2
+(1 row)
+
+select count(*) from ix where v = any(array['z1','z2','z 3']::text[]);
+ count 
+-------
+   110
+(1 row)
+
+select count(*) from ix where v = any(array['z1x','z2x']::varchar(2)[]);
+ count 
+-------
+   110
+(1 row)
+

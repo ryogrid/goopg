@@ -2566,7 +2566,9 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 		}
 		resolved := false
 		if col, ok := optimizer.SortOperand(k.Expr).(*optimizer.ColumnRef); ok {
-			if agg := childAggregateThroughFilters(child); agg != nil {
+			if agg := childAggregateThroughFilters(child); agg != nil && agg.FinishesPartitions() && col.Index >= len(agg.GroupExprs) {
+				// keyEntryText: the aggregate has the names of the first partition.
+			} else if agg != nil {
 				// Entry (i) — Sort above agg (aggOutputKeyExpr).
 				if e, hit := aggOutputKeyExpr(col, agg, reg, qualify); hit {
 					keyExpr = e
@@ -6153,6 +6155,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if !x.Explicit && x.SourceType == "cidr" && x.TargetType == "inet" {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::inet"
 		}
+		if belowRelabel(x) != optimizer.Expr(x) {
+			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::bpchar"
+		}
 		return formatExprQual(x.Operand, reg, qualify)
 	case *optimizer.CaseTestExpr:
 		return "CASE_TEST_EXPR"
@@ -6453,7 +6458,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		b.WriteString("CASE")
 		if x.Operand != nil {
 			b.WriteString(" ")
-			b.WriteString(formatExprQual(x.Operand, reg, qualify))
+			b.WriteString(formatExprQual(belowRelabel(x.Operand), reg, qualify))
 		}
 		// M0146-0005ct: a NULL result is coerced to the CASE's type, and
 		// get_const_expr labels a typed NULL Const (`ELSE NULL::numeric`);
@@ -6471,7 +6476,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		for _, w := range x.Whens {
 			b.WriteString(" WHEN ")
-			b.WriteString(formatExprQual(w.When, reg, qualify))
+			b.WriteString(formatExprQual(belowRelabel(w.When), reg, qualify))
 			b.WriteString(" THEN ")
 			b.WriteString(result(w.Then))
 		}
@@ -6551,6 +6556,15 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		return fmt.Sprintf("(%s).col%d", subPlanName(reg, x, x.Row.Plan), x.ColIdx+1)
 	}
 	return fmt.Sprintf("<%T>", e)
+}
+
+// belowRelabel is e without the cast that a comparison of varchar with bpchar has
+// added: CASE prints no implicit casts.
+func belowRelabel(e optimizer.Expr) optimizer.Expr {
+	if c, ok := e.(*optimizer.CastExpr); ok && !c.Explicit && c.Assigned == nil && c.SourceType == "varchar" && c.TargetType == "bpchar" {
+		return c.Operand
+	}
+	return e
 }
 
 // formatSubPlanInExprPG renders an ANY / ALL sublink as get_rule_expr's
@@ -7573,6 +7587,13 @@ func explicitCastText(x *optimizer.CastExpr, reg *subPlanReg, qualify bool) (str
 			}
 		}
 	}
+	if in, ok := x.Operand.(*optimizer.CastExpr); ok && x.IsArrayLength() {
+		if _, isLit := coercibleLiteral(in.Operand); isLit {
+			if v, err := evalExpr(x, nil, &Context{}); err == nil { // the planner has folded it
+				return quoteLiteral(v.StringValue()) + "::" + typ, true
+			}
+		}
+	}
 	if lit, isLit := coercibleLiteral(x.Operand); isLit {
 		return castLiteralConstText(lit, x.TargetType, x.Typmod, typ)
 	}
@@ -7676,6 +7697,10 @@ func fractionalCastTypeName(name string, typmod int64) (string, bool) {
 // TPC-DS and the regress plans use. numeric's typmod is goopg's
 // encodeTypmod packing: precision<<16|scale, or a bare precision.
 func castTypeName(name string, typmod int64) (string, bool) {
+	if elem, isArray := strings.CutSuffix(name, "[]"); isArray && typmod != 0 {
+		t, ok := castTypeName(elem, typmod)
+		return t + "[]", ok
+	}
 	switch name {
 	case "numeric", "decimal":
 		switch {

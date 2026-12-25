@@ -130,8 +130,11 @@ func (c *Catalog) FormatTypeBE(oid uint32) string {
 }
 
 // FormatTypeWithTypemod is format_type_with_typemod for a type modifier of -1.
-func (c *Catalog) FormatTypeWithTypemod(oid uint32) string {
-	s := c.FormatType(oid, -1)
+func (c *Catalog) FormatTypeWithTypemod(oid uint32) string { return c.FormatTypeVisible(oid, -1) }
+
+// FormatTypeVisible is format_type_with_typemod.
+func (c *Catalog) FormatTypeVisible(oid uint32, typmod int32) string {
+	s := c.FormatType(oid, typmod)
 	if t := c.Type(oid); t != nil && t.Elem != 0 {
 		if e := c.Type(t.Elem); e != nil && t.Subscript == 'a' {
 			t = e
