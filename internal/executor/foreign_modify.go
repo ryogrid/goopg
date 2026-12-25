@@ -507,6 +507,9 @@ func (o *foreignChangeOp) changeRow(set Row, tid Datum, oldRow, extras Row) erro
 		if err := o.assign(newRow, t.SetColumns); err != nil {
 			return err
 		}
+		if tableHasTrigger(t.Table, "before", "update", true) {
+			hideGenerated(cols, newRow)
+		}
 	}
 	newRow, ok, err := o.beforeRow(oldRow, newRow)
 	if err != nil || !ok {

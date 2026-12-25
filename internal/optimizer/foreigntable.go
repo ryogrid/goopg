@@ -80,7 +80,7 @@ func mergeTargetError(cat catalog.Catalog, tbl *catalog.Table) error {
 	}
 	children := im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))
 	if len(tbl.PartitionKey) > 0 {
-		children = append(children, collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat))...)
+		children = append(children, collectAllPartitionLeaves(im, tbl, currentPartitionView(cat))...)
 	}
 	for _, child := range children {
 		if child.ForeignServerName == "" {

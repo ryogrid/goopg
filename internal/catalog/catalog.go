@@ -874,6 +874,9 @@ type Table struct {
 	// consulted by VisiblePartitionChildren. Zero for every ordinary
 	// partition. Design 0118-0058 (M0118-0008 detach-partition-concurrently).
 	DetachPendingEpoch uint64
+	// AttachingSession is the session (Context.sessionTempOwner) whose open
+	// transaction has attached this partition. Other sessions do not see it yet.
+	AttachingSession string
 	// PartitionKeyOpClasses is the operator class name per key column.
 	// Empty string means "use the default hash function". M0097-0027.
 	PartitionKeyOpClasses []string
@@ -3312,6 +3315,8 @@ type inMemoryState struct {
 	// HasPendingPartitionDetach is O(1). Zero in the steady state. Design
 	// 0118-0058 (M0118-0008 detach-partition snapshot visibility).
 	pendingPartitionDetachCount int
+	// attachingChildren are the tables whose AttachingSession is set.
+	attachingChildren map[uint32]bool
 
 	// inheritanceChildren maps parent table OID → slice of child OIDs
 	// for table inheritance support (M0096-0009).
@@ -6045,7 +6050,7 @@ func (c *InMemory) ClearPartitionDetachPending(childOID uint32) {
 }
 
 // HasPendingPartitionDetach reports whether any partition child is currently
-// marked detach-pending. When true, a query scanning a partitioned parent
+// marked detach-pending or attached by an open transaction. When true, a query scanning a partitioned parent
 // expands to a snapshot-dependent partition set (see VisiblePartitionChildren),
 // so its plan must NOT be served from / stored in the cross-session plan cache —
 // the same constraint HasTempInheritanceChildren imposes for temp inheritance.
@@ -6053,7 +6058,7 @@ func (c *InMemory) ClearPartitionDetachPending(childOID uint32) {
 func (c *InMemory) HasPendingPartitionDetach() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.pendingPartitionDetachCount > 0
+	return c.pendingPartitionDetachCount > 0 || len(c.attachingChildren) > 0
 }
 
 // MarkInheritanceChangePending increments the deferred-inheritance-change counter
@@ -6088,38 +6093,43 @@ func (c *InMemory) HasPendingInheritanceChange() bool {
 	return c.pendingInheritanceChangeCount > 0
 }
 
-// VisiblePartitionChildren filters a partition child list down to those visible
-// to a statement whose snapshot epoch is snapshotEpoch, mirroring PostgreSQL's
-// snapshot-relative omission of a concurrently-detached partition
-// (find_inheritance_children_extended honouring inhdetachpending against the
-// active snapshot). A child stamped DetachPendingEpoch == e is dropped when
-// snapshotEpoch >= e (the detach is "visible" to this statement) and retained
-// when snapshotEpoch < e (the statement's snapshot predates the detach) or when
-// e == 0 (not detaching). Filtered in place when nothing is dropped (same backing
-// array); otherwise a fresh slice is returned. nil-in / nil-out. Design 0118-0058
-// (M0118-0008 detach-partition-concurrently).
-func VisiblePartitionChildren(children []*Table, snapshotEpoch uint64) []*Table {
-	if len(children) == 0 {
+// PartitionView is what decides which partitions a statement sees.
+type PartitionView struct {
+	// Epoch is the partition-detach epoch of the snapshot: a partition that was
+	// marked for DETACH ... CONCURRENTLY up to it is gone (design 0118-0058).
+	Epoch uint64
+	// Session sees the partitions that its own transaction has attached.
+	Session string
+}
+
+func (v PartitionView) Sees(t *Table) bool {
+	return (t.DetachPendingEpoch == 0 || v.Epoch < t.DetachPendingEpoch) && (t.AttachingSession == "" || t.AttachingSession == v.Session)
+}
+
+// VisiblePartitionChildren are the children that v sees, the same slice if it
+// sees all.
+func VisiblePartitionChildren(children []*Table, v PartitionView) []*Table {
+	hidden := func(t *Table) bool { return t != nil && !v.Sees(t) }
+	if !slices.ContainsFunc(children, hidden) {
 		return children
 	}
-	drop := false
-	for _, c := range children {
-		if c != nil && c.DetachPendingEpoch != 0 && snapshotEpoch >= c.DetachPendingEpoch {
-			drop = true
-			break
-		}
+	return slices.DeleteFunc(slices.Clone(children), hidden)
+}
+
+// SetAttachingSession marks a partition as attached by the open transaction of
+// session, or as an ordinary one if session is empty.
+func (c *InMemory) SetAttachingSession(t *Table, session string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t.AttachingSession = session
+	if session == "" {
+		delete(c.attachingChildren, t.OID)
+		return
 	}
-	if !drop {
-		return children
+	if c.attachingChildren == nil {
+		c.attachingChildren = map[uint32]bool{}
 	}
-	out := make([]*Table, 0, len(children))
-	for _, c := range children {
-		if c != nil && c.DetachPendingEpoch != 0 && snapshotEpoch >= c.DetachPendingEpoch {
-			continue
-		}
-		out = append(out, c)
-	}
-	return out
+	c.attachingChildren[t.OID] = true
 }
 
 // UserLanguage is one pg_language row CREATE LANGUAGE … HANDLER made

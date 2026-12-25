@@ -133,7 +133,7 @@ func (o *ddlOp) forEachPartitionKey(parent, tree *catalog.Table, key *partition.
 		if !ok {
 			return nil
 		}
-		leaves = collectDMLPartitionLeaves(im, tree.OID, snapDetachEpoch(o.ctx), catalog.NamespaceDBOid(tree.DBOid))
+		leaves = collectDMLPartitionLeaves(im, tree.OID, catalog.PartitionView{Epoch: snapDetachEpoch(o.ctx), Session: sessionTempOwner(o.ctx)}, catalog.NamespaceDBOid(tree.DBOid))
 	}
 	for _, leaf := range leaves {
 		if leaf.ForeignServerName != "" {

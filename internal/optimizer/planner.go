@@ -5766,7 +5766,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			// concurrently detach-pending at or before this statement's
 			// snapshot epoch (snapshot-relative partition visibility).
 			// Design 0118-0059 (M0118-0008).
-			leaves, partitioned := planStateOf(cat).expanded(tbl, &rv, collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat)))
+			leaves, partitioned := planStateOf(cat).expanded(tbl, &rv, collectAllPartitionLeaves(im, tbl, currentPartitionView(cat)))
 			// M0148-0001c3a5 (a): one leaf in the parent's column order. PG's
 			// appendrel of one child plans the child as the rel's only member
 			// and drops the single-child Append (setrefs), so EXPLAIN shows the
@@ -6407,13 +6407,17 @@ func currentPartitionDetachEpoch(cat catalog.Catalog) uint64 {
 	}
 }
 
+func currentPartitionView(cat catalog.Catalog) catalog.PartitionView {
+	return catalog.PartitionView{Epoch: currentPartitionDetachEpoch(cat), Session: currentTempOwner(cat)}
+}
+
 // collectAllPartitionLeaves does a BFS over the partition hierarchy rooted at
 // parentOID and returns all LEAF partitions (non-partitioned tables). Nested
 // partitioned tables (which are themselves PARTITION BY) are NOT included in
 // the result — only their leaf descendants are. This is required for correct
 // scanning of multi-level partition hierarchies (e.g. range_parted → part_b_10_b_20
 // (partitioned) → part_c_1_100 (leaf)). M0097-0105.
-func collectAllPartitionLeaves(im *catalog.InMemory, root *catalog.Table, detachEpoch uint64) []*catalog.Table {
+func collectAllPartitionLeaves(im *catalog.InMemory, root *catalog.Table, view catalog.PartitionView) []*catalog.Table {
 	var leaves []*catalog.Table
 	seen := make(map[uint32]bool)
 	// expand_partitioned_rtentry (inherit.c): the partitions in PartitionDesc
@@ -6423,10 +6427,10 @@ func collectAllPartitionLeaves(im *catalog.InMemory, root *catalog.Table, detach
 	var walk func(parent *catalog.Table, oid uint32)
 	walk = func(parent *catalog.Table, oid uint32) {
 		// VisiblePartitionChildren drops a child stamped detach-pending at or
-		// before detachEpoch at every level, so a concurrently-detached
+		// before the epoch of view at every level, so a concurrently-detached
 		// intermediate node (and all its leaves) vanishes from the scan for
 		// snapshots after the detach. Design 0118-0059 (M0118-0008).
-		kids := catalog.VisiblePartitionChildren(im.PartitionChildren(oid, catalog.NamespaceDBOid(root.DBOid)), detachEpoch) // M0150-0001: the root's database
+		kids := catalog.VisiblePartitionChildren(im.PartitionChildren(oid, catalog.NamespaceDBOid(root.DBOid)), view) // M0150-0001: the root's database
 		if parent != nil {
 			kids = partitionDescOrder(describePartitions(im, parent), kids)
 		}

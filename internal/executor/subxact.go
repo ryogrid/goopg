@@ -112,11 +112,11 @@ func undoSubxactCatalog(ctx *Context, sess *BasicSession, depth int) {
 			}
 		}
 	}
-	// M0118-0008: discard DROP INDEX removals and ATTACH PARTITION registrations
+	EndPartitionAttaches(ctx, sess, depth)
+	// M0118-0008: discard DROP INDEX removals
 	// deferred inside the rolled-back savepoint so they are not applied at the
 	// outer COMMIT.
 	sess.CancelPendingIndexDropsToDepth(depth)
-	sess.CancelPendingPartitionAttachesToDepth(depth)
 	// Discard DROP TABLE removals deferred inside the rolled-back savepoint so
 	// they are not applied at the outer COMMIT. M0118-0008 (alter-table-4).
 	sess.CancelPendingTableDropsToDepth(depth)

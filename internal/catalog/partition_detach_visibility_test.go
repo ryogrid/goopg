@@ -19,14 +19,14 @@ func TestVisiblePartitionChildren(t *testing.T) {
 	p2 := &Table{OID: 2, Name: "d_listp2", DetachPendingEpoch: 5}
 
 	t.Run("nil in nil out", func(t *testing.T) {
-		if got := VisiblePartitionChildren(nil, 9); got != nil {
+		if got := VisiblePartitionChildren(nil, PartitionView{Epoch: 9}); got != nil {
 			t.Fatalf("expected nil, got %v", got)
 		}
 	})
 
 	t.Run("no detach pending returns same backing slice", func(t *testing.T) {
 		in := []*Table{p1}
-		got := VisiblePartitionChildren(in, 100)
+		got := VisiblePartitionChildren(in, PartitionView{Epoch: 100})
 		if len(got) != 1 || got[0] != p1 {
 			t.Fatalf("unexpected %v", names(got))
 		}
@@ -34,11 +34,11 @@ func TestVisiblePartitionChildren(t *testing.T) {
 
 	t.Run("snapshot after detach drops the partition (READ COMMITTED)", func(t *testing.T) {
 		in := []*Table{p1, p2}
-		got := VisiblePartitionChildren(in, 5) // epoch == stamp ⇒ detach is visible
+		got := VisiblePartitionChildren(in, PartitionView{Epoch: 5}) // epoch == stamp ⇒ detach is visible
 		if len(got) != 1 || got[0] != p1 {
 			t.Fatalf("expected only d_listp1, got %v", names(got))
 		}
-		got = VisiblePartitionChildren(in, 6) // strictly newer snapshot
+		got = VisiblePartitionChildren(in, PartitionView{Epoch: 6}) // strictly newer snapshot
 		if len(got) != 1 || got[0] != p1 {
 			t.Fatalf("expected only d_listp1, got %v", names(got))
 		}
@@ -46,11 +46,11 @@ func TestVisiblePartitionChildren(t *testing.T) {
 
 	t.Run("snapshot before detach keeps the partition (REPEATABLE READ)", func(t *testing.T) {
 		in := []*Table{p1, p2}
-		got := VisiblePartitionChildren(in, 4) // snapshot predates the detach
+		got := VisiblePartitionChildren(in, PartitionView{Epoch: 4}) // snapshot predates the detach
 		if len(got) != 2 {
 			t.Fatalf("expected both partitions, got %v", names(got))
 		}
-		got = VisiblePartitionChildren(in, 0) // snapshot captured before any detach epoch
+		got = VisiblePartitionChildren(in, PartitionView{Epoch: 0}) // snapshot captured before any detach epoch
 		if len(got) != 2 {
 			t.Fatalf("expected both partitions, got %v", names(got))
 		}

@@ -152,22 +152,13 @@ type PendingIndexDrop struct {
 	SavepointDepth int                 // savepoint depth at drop time (for ROLLBACK TO cancel)
 }
 
-// PendingPartitionAttach records an ALTER TABLE … ATTACH PARTITION issued inside
-// an explicit transaction whose catalog registration is deferred until COMMIT.
-// Until the attaching transaction commits, the new partition is NOT registered in
-// the shared catalog, so a concurrent session does not see it and an INSERT
-// routing through the parent falls to the parent's DEFAULT partition (PG
-// transactional-DDL visibility: an uncommitted ATTACH is invisible to other
-// snapshots, exactly what the partition-concurrent-attach isolation spec needs to
-// make s2's insert route to the default and block on the default-partition lock).
-// The recorded fields are everything ApplyPendingPartitionAttaches needs to
-// perform the real registration at commit. In autocommit the attach stays
-// immediate. M0118-0008.
+// PendingPartitionAttach is a partition that the open transaction has attached:
+// until COMMIT it has catalog.Table.AttachingSession, which hides it from other
+// sessions. An INSERT of theirs goes to the DEFAULT partition and waits for its
+// lock, as in PostgreSQL (isolation test partition-concurrent-attach).
 type PendingPartitionAttach struct {
-	ParentOID      uint32                   // partitioned parent table OID
-	ChildOID       uint32                   // attached child table OID
-	Bounds         []catalog.PartitionBound // child relpartbound (nil if none computed)
-	SavepointDepth int                      // savepoint depth at attach time (ROLLBACK TO cancel)
+	Child          *catalog.Table
+	SavepointDepth int // savepoint depth at attach time (ROLLBACK TO cancel)
 }
 
 // PendingInheritanceChange records an ALTER TABLE … {NO} INHERIT issued inside an
@@ -265,7 +256,7 @@ type BasicSession struct {
 	undoing             bool                       // RunSavepointUndosToDepth is running
 	cursorCloses        []savepointUndo            // see RecordCursorClose (M0146-0205)
 	pendingIndexDrops   []PendingIndexDrop         // DROP INDEX deferred to COMMIT (M0118-0008)
-	pendingPartAttaches []PendingPartitionAttach   // ATTACH PARTITION deferred to COMMIT (M0118-0008)
+	pendingPartAttaches []PendingPartitionAttach   // ATTACH PARTITION of the open transaction
 	pendingInheritChng  []PendingInheritanceChange // ALTER TABLE {NO} INHERIT deferred to COMMIT (M0118-0008)
 	pendingTableDrops   []PendingTableDrop         // DROP TABLE deferred to COMMIT (M0118-0008 alter-table-4)
 	deferRoutineDrops   []DeferredRoutineDrop      // DROP FUNCTION deferred to COMMIT (M0118-0009 stats)
@@ -1166,34 +1157,24 @@ func (s *BasicSession) CancelPendingIndexDropsToDepth(depth int) {
 	s.pendingIndexDrops = keep
 }
 
-// AddPendingPartitionAttach records an ATTACH PARTITION whose catalog
-// registration is deferred until COMMIT (see PendingPartitionAttach). M0118-0008.
+// AddPendingPartitionAttach records what ATTACH PARTITION did in the open transaction.
 func (s *BasicSession) AddPendingPartitionAttach(e PendingPartitionAttach) {
 	s.pendingPartAttaches = append(s.pendingPartAttaches, e)
 }
 
-// TakePendingPartitionAttaches drains and returns the deferred ATTACH PARTITION
-// entries. Called from the commit paths (ApplyPendingPartitionAttaches) to
-// perform the real registration; a full ROLLBACK simply lets
-// EndExplicitTransaction discard them. M0118-0008.
-func (s *BasicSession) TakePendingPartitionAttaches() []PendingPartitionAttach {
-	out := s.pendingPartAttaches
-	s.pendingPartAttaches = nil
-	return out
-}
-
-// CancelPendingPartitionAttachesToDepth discards deferred ATTACH PARTITION
-// entries recorded at savepoint depth >= depth, so ROLLBACK TO SAVEPOINT before a
-// deferred ATTACH does not still register the partition at the outer COMMIT.
-// Mirrors CancelPendingIndexDropsToDepth. M0118-0008.
-func (s *BasicSession) CancelPendingPartitionAttachesToDepth(depth int) {
+// TakePendingPartitionAttaches returns and forgets the entries recorded at a
+// savepoint depth >= depth.
+func (s *BasicSession) TakePendingPartitionAttaches(depth int) (out []PendingPartitionAttach) {
 	keep := s.pendingPartAttaches[:0]
 	for _, e := range s.pendingPartAttaches {
 		if e.SavepointDepth < depth {
 			keep = append(keep, e)
+		} else {
+			out = append(out, e)
 		}
 	}
 	s.pendingPartAttaches = keep
+	return out
 }
 
 // AddPendingInheritanceChange records an ALTER TABLE … {NO} INHERIT whose catalog

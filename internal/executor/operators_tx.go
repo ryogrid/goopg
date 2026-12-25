@@ -205,9 +205,7 @@ func (o *transactionOp) execCommit() error {
 	// the pg_class xmax stamp uses the still-live XID.
 	if sess, isBas := o.ctx.Session.(*BasicSession); isBas {
 		ApplyPendingIndexDrops(o.ctx, sess)
-		// M0118-0008: register ATTACH PARTITION deferred to COMMIT (the new
-		// partition was invisible to other sessions until now).
-		ApplyPendingPartitionAttaches(o.ctx, sess)
+		EndPartitionAttaches(o.ctx, sess, 0)
 		// M0118-0008: apply ALTER TABLE {NO} INHERIT deferred to COMMIT (the
 		// inheritance link change was invisible to other sessions until now).
 		if err := ApplyPendingInheritanceChanges(o.ctx, sess); err != nil {
@@ -300,16 +298,6 @@ func (o *transactionOp) execRollback() error {
 		// the routines were never removed from the registry (kept visible until
 		// commit), so ROLLBACK only needs to drop the deferred entries.
 		sess.TakeDeferredRoutineDrops()
-		// fk-partitioned-1 (design 0118-0120): a deferred ATTACH PARTITION never
-		// registers on ROLLBACK, so drop any in-flight-attach FK markers it set
-		// (the partition stays unattached; a concurrent DELETE must not keep
-		// waiting on this aborted attach — IsXIDActive already guards that, but
-		// clear the markers eagerly to keep the map bounded).
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			for _, a := range sess.TakePendingPartitionAttaches() {
-				im.ClearPendingAttachXID(a.ChildOID)
-			}
-		}
 	}
 	if err := o.ctx.TxnMgr.Rollback(tx); err != nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
@@ -414,6 +402,7 @@ func rollbackDDLCreate(ctx *Context, entry DDLUndoEntry) {
 // TxnMgr.Rollback so catalog.DropTable/DropIndex can still find entries.
 func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
 	sess.runCursorClosesToDepth(0)
+	EndPartitionAttaches(ctx, sess, 0)
 	for _, entry := range sess.TakePendingDDLCreates() {
 		rollbackDDLCreate(ctx, entry)
 	}
