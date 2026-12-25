@@ -97,6 +97,7 @@ const (
 	outputArray
 	outputRecord
 	outputRange
+	outputMultirange
 )
 
 // outputFunc is the output function of a type.
@@ -224,7 +225,7 @@ func (f *outputFunc) append(dst []byte, d Datum, st *OutputStyle, ctx *Context) 
 		}
 	case outputByDatum:
 		return appendByDatum(dst, d, ctx)
-	case outputArray, outputRecord, outputRange:
+	case outputArray, outputRecord, outputRange, outputMultirange:
 		if d.Kind == KindString {
 			return f.appendNested(dst, d.StringValue(), st, ctx)
 		}
@@ -332,6 +333,13 @@ func typedCastText(ctx *Context, typ catalog.Type, d Datum) (string, bool) {
 
 // elemType is the element type of an array type.
 func elemType(t catalog.Type) catalog.Type {
+	switch {
+	case t.IsArray:
+	case t.Name == "int2vector":
+		return catalog.Type{Name: "int2"}
+	case t.Name == "oidvector":
+		return catalog.Type{Name: "oid"}
+	}
 	return catalog.Type{Name: strings.TrimSuffix(t.Name, "[]"), Args: t.Args}
 }
 

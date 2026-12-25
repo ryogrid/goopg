@@ -327,7 +327,16 @@ func (f *folder) procOf(t argTyper, e Expr, args []Expr) (*foldProc, uint32) {
 			if x.Op.OID >= catalog.FirstUserOID || x.Op.Quantifier != "" {
 				return nil, 0
 			}
-			return procForFold(t.c.Proc(x.Op.Proc)), t.c.Proc(x.Op.Proc).RetType
+			p := t.c.Proc(x.Op.Proc)
+			result := p.RetType
+			if parsefunc.IsPolymorphic(result) { // anyrange * anyrange
+				types := make([]uint32, len(args))
+				for i, a := range t.args(args) {
+					types[i] = a.Type
+				}
+				result = t.c.EnforceGenericTypeConsistency(types, p.ArgTypes, result)
+			}
+			return procForFold(p), result
 		}
 		if x.RoutineOID != 0 {
 			return procForFold(t.c.Proc(x.RoutineOID)), x.ResultOID
@@ -358,7 +367,7 @@ func (f *folder) procOf(t argTyper, e Expr, args []Expr) (*foldProc, uint32) {
 			}
 			return f.comparison(t, parser.OpEq, args[0], args[len(args)-1]), t.call(x)
 		}
-		if unlistedFuncNames[name] || strings.ContainsAny(name, "."+RangeOpTypeSep) {
+		if unlistedFuncNames[name] || strings.Contains(name, ".") {
 			return nil, 0
 		}
 		types := make([]uint32, len(args))

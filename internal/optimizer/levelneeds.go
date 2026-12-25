@@ -272,7 +272,7 @@ func markForeignOutputsOf(n Node, s *parser.SelectStmt, sourceIdx int16, name st
 					continue
 				}
 				for _, b := range branches {
-					if from := firstInFrom(b); from != nil && l.need.from == from && (!b.Distinct || len(b.DistinctOn) > 0) && len(b.Locking) == 0 {
+					if from := firstInFrom(b); from != nil && l.need.from == from && (!b.Distinct || len(b.DistinctOn) > 0) && len(b.Locking) == 0 && !groups(b) {
 						l.outputs = &subqueryOutputs{sourceIdx: sourceIdx, name: name, names: outputNames(schema), exprs: x.Targets, kept: volatileOutputs(x, kept, cat)}
 					}
 				}
@@ -280,6 +280,12 @@ func markForeignOutputsOf(n Node, s *parser.SelectStmt, sourceIdx int16, name st
 		}
 	}
 	walk(n)
+}
+
+// groups tells that the outputs of s are those of a grouping, not of its scans. The
+// plan does not always show it: a partitionwise grouping is an Append.
+func groups(s *parser.SelectStmt) bool {
+	return len(s.GroupBy) > 0 || s.GroupingSets != nil || s.Having != nil
 }
 
 // narrow applies outer, the need of the query around the subquery of n. The search

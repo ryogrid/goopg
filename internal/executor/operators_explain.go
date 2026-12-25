@@ -7066,7 +7066,7 @@ func unknownLiteralText(e optimizer.Expr, t catalog.Type) (string, bool) {
 	name := pc.GoopgTypeName(oid)
 	switch strings.TrimSuffix(name, "[]") {
 	case "interval", "jsonb", "json", "bytea", "uuid", "inet", "cidr", "macaddr", "macaddr8", "pg_lsn", "tid", "xid", "xid8", "oid",
-		"point", "lseg", "path", "box", "polygon", "line", "circle", "int4range", "int8range", "numrange",
+		"point", "lseg", "path", "box", "polygon", "line", "circle", "int4range", "int8range", "numrange", "int4multirange", "int8multirange", "nummultirange",
 		"int2", "int4", "int8", "float4", "float8", "numeric", "text", "bool":
 	default:
 		return "", false
@@ -7746,7 +7746,8 @@ func castTypeName(name string, typmod int64) (string, bool) {
 		return "text", true
 	case "date":
 		return "date", true
-	case "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange":
+	case "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange",
+		"int4multirange", "int8multirange", "nummultirange", "datemultirange", "tsmultirange", "tstzmultirange":
 		return name, true
 	case "bool", "boolean":
 		return "boolean", true
@@ -7862,6 +7863,14 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 			}
 		}
 	}
+	if name == "varchar" || name == "bpchar" || name == "text" {
+		if t, literals := castLiterals(list); t != "" {
+			if name = t; t == "text" && lt.Name != "text" {
+				cast = "text"
+			}
+			list = literals
+		}
+	}
 	var typ string
 	switch name {
 	case "int2", "int4":
@@ -7958,6 +7967,30 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 	}
 	body := "{" + strings.Join(elems, ",") + "}"
 	return cast, "'" + strings.ReplaceAll(body, "'", "''") + "'::" + typ + "[]", true
+}
+
+// castLiterals are the literals of a list of 'x'::text or 'x'::bpchar, and that type.
+func castLiterals(list []optimizer.Expr) (typ string, literals []optimizer.Expr) {
+	for _, e := range list {
+		if _, isNull := e.(*optimizer.NullConst); isNull {
+			literals = append(literals, e)
+			continue
+		}
+		t := ""
+		lit, isCast := e.(*optimizer.TypedStringLit)
+		if isCast {
+			t = lit.Type
+			literals = append(literals, &optimizer.StringConst{Value: lit.Value})
+		} else if c, ok := e.(*optimizer.CastExpr); ok && c.Typmod == 0 {
+			t = c.TargetType
+			literals = append(literals, c.Operand)
+		}
+		if t != "text" && t != "bpchar" || typ != "" && typ != t {
+			return "", nil
+		}
+		typ = t
+	}
+	return typ, literals
 }
 
 // sameTypeArrayConst renders constants of the type lt as one array Const. The text
@@ -9521,8 +9554,12 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// (oracle: `->  WorkTable Scan on t t_1`), never as a CTE Scan, and
 		// gives it no `CTE <name>` section of its own.
 		if isRecursiveSelfRef(p) {
-			if p.Alias != "" && p.Alias != p.Name {
-				return fmt.Sprintf("WorkTable Scan on %s %s", explainIdent(p.Name), explainIdent(p.Alias))
+			alias := p.Alias
+			if name := nm.disambiguatedName(n); name != "" {
+				alias = name
+			}
+			if alias != "" && alias != p.Name {
+				return fmt.Sprintf("WorkTable Scan on %s %s", explainIdent(p.Name), explainIdent(alias))
 			}
 			return fmt.Sprintf("WorkTable Scan on %s", p.Name)
 		}

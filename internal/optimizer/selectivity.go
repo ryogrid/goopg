@@ -20,6 +20,7 @@ import (
 	"math"
 	"math/big"
 	"strconv"
+	"slices"
 	"strings"
 	"time"
 
@@ -1440,8 +1441,8 @@ func literalOperand(e Expr) Expr {
 		return lit
 	}
 	if c, ok := e.(*CastExpr); ok && c.Explicit && c.Typmod == 0 && c.SourceType == UnknownTypeName {
-		switch c.TargetType { // the other types have constants of their own
-		case "jsonb", "interval", "inet", "cidr", "macaddr", "macaddr8", "uuid", "bytea":
+		switch name := c.TargetType; { // the other types have constants of their own
+		case slices.Contains([]string{"jsonb", "interval", "inet", "cidr", "macaddr", "macaddr8", "uuid", "bytea"}, name), catalog.IsBuiltinRangeType(name):
 			if s, ok := c.Operand.(*StringConst); ok {
 				return s
 			}

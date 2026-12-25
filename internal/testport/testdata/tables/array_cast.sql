@@ -66,3 +66,12 @@ prepare p3 as select count(*) from ix where i = any(array[$1,$2]::int[]);
 execute p3(3, 4);
 select count(*) from ix where v = any(array['z1','z2','z 3']::text[]);
 select count(*) from ix where v = any(array['z1x','z2x']::varchar(2)[]);
+
+-- the operator of char(n) or varchar with an array depends on the type of its elements
+create table bq(d char(3), v varchar(3), t text); insert into bq values ('a','a ','a '),('b','b','b'),('c  ','c','c  ');create index on bq(d); create index on bq(v);
+set enable_seqscan=off;
+select d from bq where d = any(array['a ','b ']); select d from bq where d = any(array['a','b ']); select d from bq where d = any(array['a'::text,'b ']); select d from bq where d = any(array['a ','b ']::text[]); select d from bq where d = any('{"a ","b "}'::text[]);select d from bq where d = any('{"a ","b "}');
+select v from bq where v = any(array['a ','b ']); select v from bq where v = any(array['a ','b ']::bpchar[]); select v from bq where v = any('{"a ","b "}'::bpchar[]);
+reset enable_seqscan;
+select d = any(array['a ']::varchar[]), d = any(array['a ','b']::varchar[]), d=any(array['a ']::text[]), d = any(array['a ']), d=any(array['a ']::bpchar[]), d = any(array[v]::varchar[]), d = any(array[v]), d=any(array[v,t]), d = any(array[t]::bpchar[]), d = any(array[v,'c ']), d <> all(array['a ']::varchar[]) from bq order by d;
+select v = any(array['a']::bpchar[]), v = any(array[d]), t = any(array[d]), t=any(array[d]::text[]), v=any(array['a ']::char(2)[]), v = any(array[d,v]) from bq order by d;

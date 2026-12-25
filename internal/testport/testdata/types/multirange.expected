@@ -1,0 +1,503 @@
+-- Multiranges, and the operators and constructors of ranges.
+select isempty(int4range(1,1)), lower_inc(int4range(1,2)), upper_inf(int4range(1,null)), range_merge(int4range(1,2), int4range(5,6)), range_overlaps(int4range(1,2), int4range(5,6)), range_union(int4range(1,2), int4range(2,6));
+ isempty | lower_inc | upper_inf | range_merge | range_overlaps | range_union 
+---------+-----------+-----------+-------------+----------------+-------------
+ t       | t         | t         | [1,6)       | f              | [1,6)
+(1 row)
+
+select range_adjacent(int4range(1,2), int4range(5,6)), range_eq(int4range(1,2), int4range(5,6)), hash_range(int4range(1,2)), range_cmp(int4range(1,2), int4range(5,6)), int4range_subdiff(4,2), int4range_canonical(int4range(1,5));
+ range_adjacent | range_eq | hash_range | range_cmp | int4range_subdiff | int4range_canonical 
+----------------+----------+------------+-----------+-------------------+---------------------
+ f              | f        | -666547305 |        -1 |                 2 | [1,5)
+(1 row)
+
+select hash_range(int8range(1,null)), hash_range(numrange(1.50,2)), hash_range('empty'::daterange), hash_range(daterange('2020-1-1',null)), hash_range(tsrange('2020-1-1','2021-1-1')), hash_range_extended(int4range(1,5),7), hash_multirange('{[1,2),[5,6)}'::int4multirange), hash_multirange_extended('{[1,2),[5,6)}'::int4multirange, 9), hash_multirange('{}'::int4multirange);
+ hash_range | hash_range | hash_range | hash_range | hash_range  | hash_range_extended | hash_multirange | hash_multirange_extended | hash_multirange 
+------------+------------+------------+------------+-------------+---------------------+-----------------+--------------------------+-----------------
+ -475597029 |  590809754 |  484847245 | -933145074 | -1506879981 | 1320964691323871286 |      -129045265 |      3314236958785061722 |               1
+(1 row)
+
+select numrange_subdiff(3.5,1), int8range_subdiff(5,3), daterange_subdiff('2020-1-5','2020-1-1'), tsrange_subdiff('2020-1-1 00:00:01.5','2020-1-1'), tstzrange_subdiff('2020-1-1 00:00:01.5','2020-1-2');
+ numrange_subdiff | int8range_subdiff | daterange_subdiff | tsrange_subdiff | tstzrange_subdiff 
+------------------+-------------------+-------------------+-----------------+-------------------
+              2.5 |                 2 |                 4 |             1.5 |          -86398.5
+(1 row)
+
+select '{[1,3),[2,5),[7,8]}'::int4multirange, '{}'::nummultirange, ' { [1,2) , empty, (5,6] } '::nummultirange; select '{[1,2'::int4multirange; select 'junk'::int4multirange; select '{[1,2)'::int4multirange; select '{[1,2)}x'::int4multirange; select '{x}'::int4multirange; select '{[1,2) [3,4)}'::int4multirange; select '{[1,2),}'::int4multirange; select '{[2,1)}'::int4multirange; select '{[a,1)}'::int4multirange; select '{[1,2,3)}'::int4multirange;
+ int4multirange | nummultirange | nummultirange 
+----------------+---------------+---------------
+ {[1,5),[7,9)}  | {}            | {[1,2),(5,6]}
+(1 row)
+
+ERROR:  malformed multirange literal: "{[1,2"
+LINE 1: select '{[1,2'::int4multirange;
+               ^
+DETAIL:  Unexpected end of input.
+ERROR:  malformed multirange literal: "junk"
+LINE 1: select 'junk'::int4multirange;
+               ^
+DETAIL:  Missing left brace.
+ERROR:  malformed multirange literal: "{[1,2)"
+LINE 1: select '{[1,2)'::int4multirange;
+               ^
+DETAIL:  Unexpected end of input.
+ERROR:  malformed multirange literal: "{[1,2)}x"
+LINE 1: select '{[1,2)}x'::int4multirange;
+               ^
+DETAIL:  Junk after closing right brace.
+ERROR:  malformed multirange literal: "{x}"
+LINE 1: select '{x}'::int4multirange;
+               ^
+DETAIL:  Expected range start.
+ERROR:  malformed multirange literal: "{[1,2) [3,4)}"
+LINE 1: select '{[1,2) [3,4)}'::int4multirange;
+               ^
+DETAIL:  Expected comma or end of multirange.
+ERROR:  malformed multirange literal: "{[1,2),}"
+LINE 1: select '{[1,2),}'::int4multirange;
+               ^
+DETAIL:  Expected range start.
+ERROR:  range lower bound must be less than or equal to range upper bound
+LINE 1: select '{[2,1)}'::int4multirange;
+               ^
+ERROR:  invalid input syntax for type integer: "a"
+LINE 1: select '{[a,1)}'::int4multirange;
+               ^
+ERROR:  malformed range literal: "[1,2,3)"
+LINE 1: select '{[1,2,3)}'::int4multirange;
+               ^
+DETAIL:  Too many commas.
+select int4multirange(int4range(1,3), int4range(3,4)), nummultirange(), multirange(int4range(1,2)), int4multirange(int4range(1,1)), int4multirange(variadic array[int4range(5,6), int4range(1,9)]), datemultirange(daterange('2020-1-1','2020-2-1')); select int4multirange(int4range(1,2),null); select int4multirange(variadic array[[int4range(1,2)]]); select int4multirange(null::int4range), int4multirange(variadic null::int4range[]);
+ int4multirange | nummultirange | multirange | int4multirange | int4multirange |      datemultirange       
+----------------+---------------+------------+----------------+----------------+---------------------------
+ {[1,4)}        | {}            | {[1,2)}    | {}             | {[1,9)}        | {[2020-01-01,2020-02-01)}
+(1 row)
+
+ERROR:  multirange values cannot contain null members
+ERROR:  multiranges cannot be constructed from multidimensional arrays
+ int4multirange | int4multirange 
+----------------+----------------
+                | 
+(1 row)
+
+select '{[1,3)}'::int4multirange + '{[3,6)}'::int4multirange, '{[1,9)}'::int4multirange - '{[3,6)}'::int4multirange, '{[1,9)}'::int4multirange * '{[3,6)}'::int4multirange, '{[1,9)}'::int4multirange @> 5, '{[1,9)}'::int4multirange && int4range(8,20), '{[1,9),[11,20)}'::int4multirange - '{[0,2),[3,4),[8,12),[15,30)}'::int4multirange, '{[1,9),[11,20)}'::int4multirange * '{[0,2),[3,4),[8,12),[15,30)}'::int4multirange;
+ ?column? |   ?column?    | ?column? | ?column? | ?column? |       ?column?        |              ?column?               
+----------+---------------+----------+----------+----------+-----------------------+-------------------------------------
+ {[1,6)}  | {[1,3),[6,9)} | {[3,6)}  | t        | t        | {[2,3),[4,8),[12,15)} | {[1,2),[3,4),[8,9),[11,12),[15,20)}
+(1 row)
+
+select '{(1,9),[11.5,20]}'::nummultirange - '{[0,2),[3,4),(8,12),[15,20)}'::nummultirange, '{(,5)}'::nummultirange - '{[1,2]}', '{(,)}'::nummultirange * '{(1,2]}'::nummultirange, '{[1,2)}'::nummultirange + '{[2,3)}', '{[1,2)}'::nummultirange + '{(2,3)}';
+           ?column?            |   ?column?   | ?column? | ?column? |   ?column?    
+-------------------------------+--------------+----------+----------+---------------
+ {[2,3),[4,8],[12,15),[20,20]} | {(,1),(2,5)} | {(1,2]}  | {[1,3)}  | {[1,2),(2,3)}
+(1 row)
+
+select lower('{[1,3),[7,8]}'::int4multirange), upper('{[1,3),[7,8]}'::int4multirange), isempty('{}'::int4multirange), range_merge('{[1,3),[7,8]}'::int4multirange), range_merge('{}'::int4multirange), lower('{}'::int4multirange), lower_inf('{(,1)}'::int4multirange), upper_inc('{(1,2]}'::nummultirange), pg_typeof(lower('{[1,3)}'::nummultirange));
+ lower | upper | isempty | range_merge | range_merge | lower | lower_inf | upper_inc | pg_typeof 
+-------+-------+---------+-------------+-------------+-------+-----------+-----------+-----------
+     1 |     9 | t       | [1,9)       | empty       |       | t         | t         | numeric
+(1 row)
+
+select a.m, b.m, a.m = b.m, a.m < b.m, a.m >= b.m, a.m && b.m, a.m @> b.m, a.m <@ b.m, a.m << b.m, a.m >> b.m, a.m &< b.m, a.m &> b.m, a.m -|- b.m, a.m + b.m, a.m - b.m, a.m * b.m, multirange_cmp(a.m,b.m) from (values ('{}'::nummultirange), ('{[1,2)}'), ('{[1.0,2.0),[4,5]}'), ('{(5,6)}'), ('{(,1)}'), ('{(,)}'), ('{[2,4)}')) a(m), (values ('{}'::nummultirange), ('{[1,2)}'), ('{[1.0,2.00),[4,5]}'), ('{(5,6)}'), ('{(,1)}'), ('{(,)}'), ('{[2,4)}')) b(m);
+         m         |         m          | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? |      ?column?      |        ?column?        |      ?column?      | multirange_cmp 
+-------------------+--------------------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+--------------------+------------------------+--------------------+----------------
+ {}                | {}                 | t        | f        | t        | f        | t        | t        | f        | f        | f        | f        | f        | {}                 | {}                     | {}                 |              0
+ {}                | {[1,2)}            | f        | t        | f        | f        | f        | t        | f        | f        | f        | f        | f        | {[1,2)}            | {}                     | {}                 |             -1
+ {}                | {[1.0,2.00),[4,5]} | f        | t        | f        | f        | f        | t        | f        | f        | f        | f        | f        | {[1.0,2.00),[4,5]} | {}                     | {}                 |             -1
+ {}                | {(5,6)}            | f        | t        | f        | f        | f        | t        | f        | f        | f        | f        | f        | {(5,6)}            | {}                     | {}                 |             -1
+ {}                | {(,1)}             | f        | t        | f        | f        | f        | t        | f        | f        | f        | f        | f        | {(,1)}             | {}                     | {}                 |             -1
+ {}                | {(,)}              | f        | t        | f        | f        | f        | t        | f        | f        | f        | f        | f        | {(,)}              | {}                     | {}                 |             -1
+ {}                | {[2,4)}            | f        | t        | f        | f        | f        | t        | f        | f        | f        | f        | f        | {[2,4)}            | {}                     | {}                 |             -1
+ {[1,2)}           | {}                 | f        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | {[1,2)}            | {[1,2)}                | {}                 |              1
+ {[1,2)}           | {[1,2)}            | t        | f        | t        | t        | t        | t        | f        | f        | t        | t        | f        | {[1,2)}            | {}                     | {[1,2)}            |              0
+ {[1,2)}           | {[1.0,2.00),[4,5]} | f        | t        | f        | t        | f        | t        | f        | f        | t        | t        | f        | {[1.0,2.00),[4,5]} | {}                     | {[1,2)}            |             -1
+ {[1,2)}           | {(5,6)}            | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f        | {[1,2),(5,6)}      | {[1,2)}                | {}                 |             -1
+ {[1,2)}           | {(,1)}             | f        | f        | t        | f        | f        | f        | f        | t        | f        | t        | t        | {(,2)}             | {[1,2)}                | {}                 |              1
+ {[1,2)}           | {(,)}              | f        | f        | t        | t        | f        | t        | f        | f        | t        | t        | f        | {(,)}              | {}                     | {[1,2)}            |              1
+ {[1,2)}           | {[2,4)}            | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | t        | {[1,4)}            | {[1,2)}                | {}                 |             -1
+ {[1.0,2.0),[4,5]} | {}                 | f        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | {[1.0,2.0),[4,5]}  | {[1.0,2.0),[4,5]}      | {}                 |              1
+ {[1.0,2.0),[4,5]} | {[1,2)}            | f        | f        | t        | t        | t        | f        | f        | f        | f        | t        | f        | {[1,2),[4,5]}      | {[4,5]}                | {[1.0,2.0)}        |              1
+ {[1.0,2.0),[4,5]} | {[1.0,2.00),[4,5]} | t        | f        | t        | t        | t        | t        | f        | f        | t        | t        | f        | {[1.0,2.00),[4,5]} | {}                     | {[1.0,2.0),[4,5]}  |              0
+ {[1.0,2.0),[4,5]} | {(5,6)}            | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | t        | {[1.0,2.0),[4,6)}  | {[1.0,2.0),[4,5]}      | {}                 |             -1
+ {[1.0,2.0),[4,5]} | {(,1)}             | f        | f        | t        | f        | f        | f        | f        | t        | f        | t        | t        | {(,2.0),[4,5]}     | {[1.0,2.0),[4,5]}      | {}                 |              1
+ {[1.0,2.0),[4,5]} | {(,)}              | f        | f        | t        | t        | f        | t        | f        | f        | t        | t        | f        | {(,)}              | {}                     | {[1.0,2.0),[4,5]}  |              1
+ {[1.0,2.0),[4,5]} | {[2,4)}            | f        | t        | f        | f        | f        | f        | f        | f        | f        | f        | f        | {[1.0,5]}          | {[1.0,2.0),[4,5]}      | {}                 |             -1
+ {(5,6)}           | {}                 | f        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | {(5,6)}            | {(5,6)}                | {}                 |              1
+ {(5,6)}           | {[1,2)}            | f        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | {[1,2),(5,6)}      | {(5,6)}                | {}                 |              1
+ {(5,6)}           | {[1.0,2.00),[4,5]} | f        | f        | t        | f        | f        | f        | f        | t        | f        | t        | t        | {[1.0,2.00),[4,6)} | {(5,6)}                | {}                 |              1
+ {(5,6)}           | {(5,6)}            | t        | f        | t        | t        | t        | t        | f        | f        | t        | t        | f        | {(5,6)}            | {}                     | {(5,6)}            |              0
+ {(5,6)}           | {(,1)}             | f        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | {(,1),(5,6)}       | {(5,6)}                | {}                 |              1
+ {(5,6)}           | {(,)}              | f        | f        | t        | t        | f        | t        | f        | f        | t        | t        | f        | {(,)}              | {}                     | {(5,6)}            |              1
+ {(5,6)}           | {[2,4)}            | f        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | {[2,4),(5,6)}      | {(5,6)}                | {}                 |              1
+ {(,1)}            | {}                 | f        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | {(,1)}             | {(,1)}                 | {}                 |              1
+ {(,1)}            | {[1,2)}            | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | t        | {(,2)}             | {(,1)}                 | {}                 |             -1
+ {(,1)}            | {[1.0,2.00),[4,5]} | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | t        | {(,2.00),[4,5]}    | {(,1)}                 | {}                 |             -1
+ {(,1)}            | {(5,6)}            | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f        | {(,1),(5,6)}       | {(,1)}                 | {}                 |             -1
+ {(,1)}            | {(,1)}             | t        | f        | t        | t        | t        | t        | f        | f        | t        | t        | f        | {(,1)}             | {}                     | {(,1)}             |              0
+ {(,1)}            | {(,)}              | f        | t        | f        | t        | f        | t        | f        | f        | t        | t        | f        | {(,)}              | {}                     | {(,1)}             |             -1
+ {(,1)}            | {[2,4)}            | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f        | {(,1),[2,4)}       | {(,1)}                 | {}                 |             -1
+ {(,)}             | {}                 | f        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | {(,)}              | {(,)}                  | {}                 |              1
+ {(,)}             | {[1,2)}            | f        | t        | f        | t        | t        | f        | f        | f        | f        | f        | f        | {(,)}              | {(,1),[2,)}            | {[1,2)}            |             -1
+ {(,)}             | {[1.0,2.00),[4,5]} | f        | t        | f        | t        | t        | f        | f        | f        | f        | f        | f        | {(,)}              | {(,1.0),[2.00,4),(5,)} | {[1.0,2.00),[4,5]} |             -1
+ {(,)}             | {(5,6)}            | f        | t        | f        | t        | t        | f        | f        | f        | f        | f        | f        | {(,)}              | {(,5],[6,)}            | {(5,6)}            |             -1
+ {(,)}             | {(,1)}             | f        | f        | t        | t        | t        | f        | f        | f        | f        | t        | f        | {(,)}              | {[1,)}                 | {(,1)}             |              1
+ {(,)}             | {(,)}              | t        | f        | t        | t        | t        | t        | f        | f        | t        | t        | f        | {(,)}              | {}                     | {(,)}              |              0
+ {(,)}             | {[2,4)}            | f        | t        | f        | t        | t        | f        | f        | f        | f        | f        | f        | {(,)}              | {(,2),[4,)}            | {[2,4)}            |             -1
+ {[2,4)}           | {}                 | f        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | {[2,4)}            | {[2,4)}                | {}                 |              1
+ {[2,4)}           | {[1,2)}            | f        | f        | t        | f        | f        | f        | f        | t        | f        | t        | t        | {[1,4)}            | {[2,4)}                | {}                 |              1
+ {[2,4)}           | {[1.0,2.00),[4,5]} | f        | f        | t        | f        | f        | f        | f        | f        | t        | t        | f        | {[1.0,5]}          | {[2,4)}                | {}                 |              1
+ {[2,4)}           | {(5,6)}            | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f        | {[2,4),(5,6)}      | {[2,4)}                | {}                 |             -1
+ {[2,4)}           | {(,1)}             | f        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | {(,1),[2,4)}       | {[2,4)}                | {}                 |              1
+ {[2,4)}           | {(,)}              | f        | f        | t        | t        | f        | t        | f        | f        | t        | t        | f        | {(,)}              | {}                     | {[2,4)}            |              1
+ {[2,4)}           | {[2,4)}            | t        | f        | t        | t        | t        | t        | f        | f        | t        | t        | f        | {[2,4)}            | {}                     | {[2,4)}            |              0
+(49 rows)
+
+select a.m, b.m, a.m && b.m, a.m @> b.m, a.m <@ b.m, a.m << b.m, a.m >> b.m, a.m &< b.m, a.m &> b.m, a.m -|- b.m, b.m && a.m, b.m @> a.m, b.m <@ a.m, b.m << a.m, b.m >> a.m, b.m &< a.m, b.m &> a.m, b.m -|- a.m from (values ('{}'::nummultirange), ('{[1,2)}'), ('{[1.0,2.0),[4,5]}'), ('{(5,6)}'), ('{(,1)}'), ('{(,)}'), ('{[2,4)}')) a(m), (values ('empty'::numrange), ('[1,2)'), ('(5,6)'), ('(,1)'), ('(,)'), ('[2,4)'), ('[4.5,4.6]')) b(m);
+         m         |     m     | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+-------------------+-----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------
+ {}                | empty     | f        | t        | t        | f        | f        | f        | f        | f        | f        | t        | t        | f        | f        | f        | f        | f
+ {}                | [1,2)     | f        | f        | t        | f        | f        | f        | f        | f        | f        | t        | f        | f        | f        | f        | f        | f
+ {}                | (5,6)     | f        | f        | t        | f        | f        | f        | f        | f        | f        | t        | f        | f        | f        | f        | f        | f
+ {}                | (,1)      | f        | f        | t        | f        | f        | f        | f        | f        | f        | t        | f        | f        | f        | f        | f        | f
+ {}                | (,)       | f        | f        | t        | f        | f        | f        | f        | f        | f        | t        | f        | f        | f        | f        | f        | f
+ {}                | [2,4)     | f        | f        | t        | f        | f        | f        | f        | f        | f        | t        | f        | f        | f        | f        | f        | f
+ {}                | [4.5,4.6] | f        | f        | t        | f        | f        | f        | f        | f        | f        | t        | f        | f        | f        | f        | f        | f
+ {[1,2)}           | empty     | f        | t        | f        | f        | f        | f        | f        | f        | f        | f        | t        | f        | f        | f        | f        | f
+ {[1,2)}           | [1,2)     | t        | t        | t        | f        | f        | t        | t        | f        | t        | t        | t        | f        | f        | t        | t        | f
+ {[1,2)}           | (5,6)     | f        | f        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | t        | f        | t        | f
+ {[1,2)}           | (,1)      | f        | f        | f        | f        | t        | f        | t        | t        | f        | f        | f        | t        | f        | t        | f        | t
+ {[1,2)}           | (,)       | t        | f        | t        | f        | f        | t        | t        | f        | t        | t        | f        | f        | f        | f        | f        | f
+ {[1,2)}           | [2,4)     | f        | f        | f        | t        | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | t
+ {[1,2)}           | [4.5,4.6] | f        | f        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | t        | f        | t        | f
+ {[1.0,2.0),[4,5]} | empty     | f        | t        | f        | f        | f        | f        | f        | f        | f        | f        | t        | f        | f        | f        | f        | f
+ {[1.0,2.0),[4,5]} | [1,2)     | t        | t        | f        | f        | f        | f        | t        | f        | t        | f        | t        | f        | f        | t        | t        | f
+ {[1.0,2.0),[4,5]} | (5,6)     | f        | f        | f        | t        | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | t
+ {[1.0,2.0),[4,5]} | (,1)      | f        | f        | f        | f        | t        | f        | t        | t        | f        | f        | f        | t        | f        | t        | f        | t
+ {[1.0,2.0),[4,5]} | (,)       | t        | f        | t        | f        | f        | t        | t        | f        | t        | t        | f        | f        | f        | f        | f        | f
+ {[1.0,2.0),[4,5]} | [2,4)     | f        | f        | f        | f        | f        | f        | f        | f        | f        | f        | f        | f        | f        | t        | t        | f
+ {[1.0,2.0),[4,5]} | [4.5,4.6] | t        | t        | f        | f        | f        | f        | f        | f        | t        | f        | t        | f        | f        | t        | t        | f
+ {(5,6)}           | empty     | f        | t        | f        | f        | f        | f        | f        | f        | f        | f        | t        | f        | f        | f        | f        | f
+ {(5,6)}           | [1,2)     | f        | f        | f        | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f
+ {(5,6)}           | (5,6)     | t        | t        | t        | f        | f        | t        | t        | f        | t        | t        | t        | f        | f        | t        | t        | f
+ {(5,6)}           | (,1)      | f        | f        | f        | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f
+ {(5,6)}           | (,)       | t        | f        | t        | f        | f        | t        | t        | f        | t        | t        | f        | f        | f        | f        | f        | f
+ {(5,6)}           | [2,4)     | f        | f        | f        | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f
+ {(5,6)}           | [4.5,4.6] | f        | f        | f        | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f
+ {(,1)}            | empty     | f        | t        | f        | f        | f        | f        | f        | f        | f        | f        | t        | f        | f        | f        | f        | f
+ {(,1)}            | [1,2)     | f        | f        | f        | t        | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | t
+ {(,1)}            | (5,6)     | f        | f        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | t        | f        | t        | f
+ {(,1)}            | (,1)      | t        | t        | t        | f        | f        | t        | t        | f        | t        | t        | t        | f        | f        | t        | t        | f
+ {(,1)}            | (,)       | t        | f        | t        | f        | f        | t        | t        | f        | t        | t        | f        | f        | f        | f        | t        | f
+ {(,1)}            | [2,4)     | f        | f        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | t        | f        | t        | f
+ {(,1)}            | [4.5,4.6] | f        | f        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | t        | f        | t        | f
+ {(,)}             | empty     | f        | t        | f        | f        | f        | f        | f        | f        | f        | f        | t        | f        | f        | f        | f        | f
+ {(,)}             | [1,2)     | t        | t        | f        | f        | f        | f        | f        | f        | t        | f        | t        | f        | f        | t        | t        | f
+ {(,)}             | (5,6)     | t        | t        | f        | f        | f        | f        | f        | f        | t        | f        | t        | f        | f        | t        | t        | f
+ {(,)}             | (,1)      | t        | t        | f        | f        | f        | f        | t        | f        | t        | f        | t        | f        | f        | t        | t        | f
+ {(,)}             | (,)       | t        | t        | t        | f        | f        | t        | t        | f        | t        | t        | t        | f        | f        | t        | t        | f
+ {(,)}             | [2,4)     | t        | t        | f        | f        | f        | f        | f        | f        | t        | f        | t        | f        | f        | t        | t        | f
+ {(,)}             | [4.5,4.6] | t        | t        | f        | f        | f        | f        | f        | f        | t        | f        | t        | f        | f        | t        | t        | f
+ {[2,4)}           | empty     | f        | t        | f        | f        | f        | f        | f        | f        | f        | f        | t        | f        | f        | f        | f        | f
+ {[2,4)}           | [1,2)     | f        | f        | f        | f        | t        | f        | t        | t        | f        | f        | f        | t        | f        | t        | f        | t
+ {[2,4)}           | (5,6)     | f        | f        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | t        | f        | t        | f
+ {[2,4)}           | (,1)      | f        | f        | f        | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f
+ {[2,4)}           | (,)       | t        | f        | t        | f        | f        | t        | t        | f        | t        | t        | f        | f        | f        | f        | f        | f
+ {[2,4)}           | [2,4)     | t        | t        | t        | f        | f        | t        | t        | f        | t        | t        | t        | f        | f        | t        | t        | f
+ {[2,4)}           | [4.5,4.6] | f        | f        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | t        | f        | t        | f
+(49 rows)
+
+select a.m, b.m, a.m = b.m, a.m <> b.m, a.m < b.m, a.m >= b.m, a.m && b.m, a.m @> b.m, a.m <@ b.m, a.m << b.m, a.m >> b.m, a.m &< b.m, a.m &> b.m, a.m -|- b.m, a.m * b.m, range_merge(a.m, b.m) from (values ('empty'::numrange), ('[1,2)'), ('(5,6)'), ('(,1)'), ('(,)'), ('[2,4)'), ('[4.5,4.6]')) a(m), (values ('empty'::numrange), ('[1.0,2)'), ('(5,6)'), ('(,1)'), ('(,)'), ('[2,4)'), ('[4.5,4.6]')) b(m);
+     m     |     m     | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column?  | range_merge 
+-----------+-----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------+-----------+-------------
+ empty     | empty     | t        | f        | f        | t        | f        | t        | t        | f        | f        | f        | f        | f        | empty     | empty
+ empty     | [1.0,2)   | f        | t        | t        | f        | f        | f        | t        | f        | f        | f        | f        | f        | empty     | [1.0,2)
+ empty     | (5,6)     | f        | t        | t        | f        | f        | f        | t        | f        | f        | f        | f        | f        | empty     | (5,6)
+ empty     | (,1)      | f        | t        | t        | f        | f        | f        | t        | f        | f        | f        | f        | f        | empty     | (,1)
+ empty     | (,)       | f        | t        | t        | f        | f        | f        | t        | f        | f        | f        | f        | f        | empty     | (,)
+ empty     | [2,4)     | f        | t        | t        | f        | f        | f        | t        | f        | f        | f        | f        | f        | empty     | [2,4)
+ empty     | [4.5,4.6] | f        | t        | t        | f        | f        | f        | t        | f        | f        | f        | f        | f        | empty     | [4.5,4.6]
+ [1,2)     | empty     | f        | t        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | empty     | [1,2)
+ [1,2)     | [1.0,2)   | t        | f        | f        | t        | t        | t        | t        | f        | f        | t        | t        | f        | [1,2)     | [1.0,2)
+ [1,2)     | (5,6)     | f        | t        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f        | empty     | [1,6)
+ [1,2)     | (,1)      | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | t        | empty     | (,2)
+ [1,2)     | (,)       | f        | t        | f        | t        | t        | f        | t        | f        | f        | t        | t        | f        | [1,2)     | (,)
+ [1,2)     | [2,4)     | f        | t        | t        | f        | f        | f        | f        | t        | f        | t        | f        | t        | empty     | [1,4)
+ [1,2)     | [4.5,4.6] | f        | t        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f        | empty     | [1,4.6]
+ (5,6)     | empty     | f        | t        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | empty     | (5,6)
+ (5,6)     | [1.0,2)   | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | empty     | [1.0,6)
+ (5,6)     | (5,6)     | t        | f        | f        | t        | t        | t        | t        | f        | f        | t        | t        | f        | (5,6)     | (5,6)
+ (5,6)     | (,1)      | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | empty     | (,6)
+ (5,6)     | (,)       | f        | t        | f        | t        | t        | f        | t        | f        | f        | t        | t        | f        | (5,6)     | (,)
+ (5,6)     | [2,4)     | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | empty     | [2,6)
+ (5,6)     | [4.5,4.6] | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | empty     | [4.5,6)
+ (,1)      | empty     | f        | t        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | empty     | (,1)
+ (,1)      | [1.0,2)   | f        | t        | t        | f        | f        | f        | f        | t        | f        | t        | f        | t        | empty     | (,2)
+ (,1)      | (5,6)     | f        | t        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f        | empty     | (,6)
+ (,1)      | (,1)      | t        | f        | f        | t        | t        | t        | t        | f        | f        | t        | t        | f        | (,1)      | (,1)
+ (,1)      | (,)       | f        | t        | t        | f        | t        | f        | t        | f        | f        | t        | t        | f        | (,1)      | (,)
+ (,1)      | [2,4)     | f        | t        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f        | empty     | (,4)
+ (,1)      | [4.5,4.6] | f        | t        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f        | empty     | (,4.6]
+ (,)       | empty     | f        | t        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | empty     | (,)
+ (,)       | [1.0,2)   | f        | t        | t        | f        | t        | t        | f        | f        | f        | f        | f        | f        | [1.0,2)   | (,)
+ (,)       | (5,6)     | f        | t        | t        | f        | t        | t        | f        | f        | f        | f        | f        | f        | (5,6)     | (,)
+ (,)       | (,1)      | f        | t        | f        | t        | t        | t        | f        | f        | f        | f        | t        | f        | (,1)      | (,)
+ (,)       | (,)       | t        | f        | f        | t        | t        | t        | t        | f        | f        | t        | t        | f        | (,)       | (,)
+ (,)       | [2,4)     | f        | t        | t        | f        | t        | t        | f        | f        | f        | f        | f        | f        | [2,4)     | (,)
+ (,)       | [4.5,4.6] | f        | t        | t        | f        | t        | t        | f        | f        | f        | f        | f        | f        | [4.5,4.6] | (,)
+ [2,4)     | empty     | f        | t        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | empty     | [2,4)
+ [2,4)     | [1.0,2)   | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | t        | empty     | [1.0,4)
+ [2,4)     | (5,6)     | f        | t        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f        | empty     | [2,6)
+ [2,4)     | (,1)      | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | empty     | (,4)
+ [2,4)     | (,)       | f        | t        | f        | t        | t        | f        | t        | f        | f        | t        | t        | f        | [2,4)     | (,)
+ [2,4)     | [2,4)     | t        | f        | f        | t        | t        | t        | t        | f        | f        | t        | t        | f        | [2,4)     | [2,4)
+ [2,4)     | [4.5,4.6] | f        | t        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f        | empty     | [2,4.6]
+ [4.5,4.6] | empty     | f        | t        | f        | t        | f        | t        | f        | f        | f        | f        | f        | f        | empty     | [4.5,4.6]
+ [4.5,4.6] | [1.0,2)   | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | empty     | [1.0,4.6]
+ [4.5,4.6] | (5,6)     | f        | t        | t        | f        | f        | f        | f        | t        | f        | t        | f        | f        | empty     | [4.5,6)
+ [4.5,4.6] | (,1)      | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | empty     | (,4.6]
+ [4.5,4.6] | (,)       | f        | t        | f        | t        | t        | f        | t        | f        | f        | t        | t        | f        | [4.5,4.6] | (,)
+ [4.5,4.6] | [2,4)     | f        | t        | f        | t        | f        | f        | f        | f        | t        | f        | t        | f        | empty     | [2,4.6]
+ [4.5,4.6] | [4.5,4.6] | t        | f        | f        | t        | t        | t        | t        | f        | f        | t        | t        | f        | [4.5,4.6] | [4.5,4.6]
+(49 rows)
+
+select unnest('{[1,3),[7,8]}'::int4multirange); select * from unnest('{[1,3),[7,8]}'::int4multirange) with ordinality; select pg_typeof(u) from unnest('{[1,3),[7,8]}'::int4multirange) u; select unnest('{}'::int4multirange);
+ unnest 
+--------
+ [1,3)
+ [7,9)
+(2 rows)
+
+ unnest | ordinality 
+--------+------------
+ [1,3)  |          1
+ [7,9)  |          2
+(2 rows)
+
+ pg_typeof 
+-----------
+ int4range
+ int4range
+(2 rows)
+
+ unnest 
+--------
+(0 rows)
+
+select range_agg(r), pg_typeof(range_agg(r)) from (values (int4range(1,3)), (int4range(3,5)), (int4range(8,9)), (null)) v(r); select range_agg(r) from (values (int4range(1,3))) v(r) where false; select range_agg(r) from (values ('{[1,3)}'::int4multirange), ('{[2,5),[9,10)}'),('{}')) v(r);select range_agg(r) from (values ('empty'::int4range)) v(r);
+   range_agg   |   pg_typeof    
+---------------+----------------
+ {[1,5),[8,9)} | int4multirange
+(1 row)
+
+ range_agg 
+-----------
+ 
+(1 row)
+
+   range_agg    
+----------------
+ {[1,5),[9,10)}
+(1 row)
+
+ range_agg 
+-----------
+ {}
+(1 row)
+
+select range_intersect_agg(r) from (values (int4range(1,5)), (int4range(3,8)), (null)) v(r); select range_intersect_agg(r) from (values ('{[1,5)}'::int4multirange), ('{[3,8),[0,2)}')) v(r); select range_agg(1); select range_intersect_agg(r) over (order by r) from (values (int4range(1,5)), (int4range(3,8))) v(r); select g%2, range_agg(int4range(g,g+1)) from generate_series(1,8) g group by 1 order by 1; select range_agg(distinct int4range(g,g+1) order by int4range(g,g+1)) from generate_series(1,8) g;
+ range_intersect_agg 
+---------------------
+ [3,5)
+(1 row)
+
+ range_intersect_agg 
+---------------------
+ {[1,2),[3,5)}
+(1 row)
+
+ERROR:  function range_agg(integer) does not exist
+LINE 1: select range_agg(1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ range_intersect_agg 
+---------------------
+ [1,5)
+ [3,5)
+(2 rows)
+
+ ?column? |         range_agg         
+----------+---------------------------
+        0 | {[2,3),[4,5),[6,7),[8,9)}
+        1 | {[1,2),[3,4),[5,6),[7,8)}
+(2 rows)
+
+ range_agg 
+-----------
+ {[1,9)}
+(1 row)
+
+create table mr (m int4multirange, n nummultirange); insert into mr values ('{[1,3),[2,5)}','{[1.0,2)}'), ('{ }','{[1,2.0)}'), (int4range(1,2),numrange(3,4)); insert into mr values ('junk'); insert into mr values (null,null); select * from mr order by m; select count(distinct n) from mr; select * from mr where m = '{[1,5)}'; select n, count(*) from mr group by n order by 1; select max(n), min(m) from mr; select * from mr where n in ('{[1.00,2)}'); select a.n, b.n from mr a join mr b on a.n = b.n order by 1,2; set enable_hashjoin=off; select a.n, b.n from mr a join mr b on a.n = b.n order by 1,2; set enable_mergejoin=off; select a.n, b.n from mr a join mr b on a.n = b.n order by 1,2;
+CREATE TABLE
+ERROR:  column "m" is of type int4multirange but expression is of type int4range
+LINE 1: ...[1,3),[2,5)}','{[1.0,2)}'), ('{ }','{[1,2.0)}'), (int4range(...
+                                                             ^
+HINT:  You will need to rewrite or cast the expression.
+ERROR:  malformed multirange literal: "junk"
+LINE 1: insert into mr values ('junk');
+                               ^
+DETAIL:  Missing left brace.
+INSERT 0 1
+ m | n 
+---+---
+   | 
+(1 row)
+
+ count 
+-------
+     0
+(1 row)
+
+ m | n 
+---+---
+(0 rows)
+
+ n | count 
+---+-------
+   |     1
+(1 row)
+
+ERROR:  function max(nummultirange) does not exist
+LINE 1: select max(n), min(m) from mr;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ m | n 
+---+---
+(0 rows)
+
+ n | n 
+---+---
+(0 rows)
+
+SET
+ n | n 
+---+---
+(0 rows)
+
+SET
+ n | n 
+---+---
+(0 rows)
+
+explain (costs off, verbose) select m @> 3, m && int4range(1,2), lower(m), m + '{[1,2)}', isempty(m) from mr where m @> 5 and m -|- '{[1,2)}'::int4multirange and range_overlaps_multirange(int4range(1,2), m) and upper(m) > 3;
+                                                                   QUERY PLAN                                                                   
+------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.mr
+   Output: (m @> 3), (m && '[1,2)'::int4range), lower(m), (m + '{[1,2)}'::int4multirange), isempty(m)
+   Filter: ((mr.m @> 5) AND (mr.m -|- '{[1,2)}'::int4multirange) AND range_overlaps_multirange('[1,2)'::int4range, mr.m) AND (upper(mr.m) > 3))
+(3 rows)
+
+copy mr from stdin;
+COPY 1
+copy mr from stdin;
+ERROR:  malformed multirange literal: "{[1,2]"
+DETAIL:  Unexpected end of input.
+CONTEXT:  COPY mr, line 1, column m: "{[1,2]"
+copy mr to stdout;
+\N	\N
+{[1,4)}	{}
+create type fr as range (subtype=float8, multirange_type_name=fmultirange); select fr(1,2), isempty(fr(1,2)), fr(1,2) @> 1.5::float8, '{[1,2),[2,3)}'::fmultirange, fmultirange(fr(1,2),fr(5,6)), fmultirange(), multirange(fr(1,2)), fr(1,2) && '[1.5,8)', '{[1,2)}'::fmultirange @> 1.5::float8; select range_agg(fr(g,g+1)), pg_typeof(lower(fr(1,2))) from generate_series(1,3) g; select unnest(fmultirange(fr(1,2),fr(5,6)));
+CREATE TYPE
+  fr   | isempty | ?column? | fmultirange |  fmultirange  | fmultirange | multirange | ?column? | ?column? 
+-------+---------+----------+-------------+---------------+-------------+------------+----------+----------
+ [1,2) | f       | t        | {[1,3)}     | {[1,2),[5,6)} | {}          | {[1,2)}    | t        | t
+(1 row)
+
+ range_agg |    pg_typeof     
+-----------+------------------
+ {[1,4)}   | double precision
+(1 row)
+
+ unnest 
+--------
+ [1,2)
+ [5,6)
+(2 rows)
+
+create type tr as range (subtype=text, multirange_type_name=mtr); select '{["a,b",c),["x""}",z]}'::mtr, mtr(tr('a','b'),tr('c','d')) @> 'c'::text, unnest('{["a,b",c),["x""}",z]}'::mtr);
+CREATE TYPE
+          mtr           | ?column? |   unnest   
+------------------------+----------+------------
+ {["a,b",c),["x""}",z]} | t        | ["a,b",c)
+ {["a,b",c),["x""}",z]} | t        | ["x""}",z]
+(2 rows)
+
+select max(int4range(a,9)), min(int4range(a,9)) from generate_series(1,3) a; select int4range(1,2) + int4range(5,6); select int4range(1,9) - int4range(3,4); select int4range(1,5) @> 'x'; select int4range(1,5) @> 1.5; select int4range(1,5) && numrange(1,2); select int4range(1,5) && 5; select 5 && '{[1,2)}'::int4multirange; select int4range(1,2)::int4multirange, int4range(1,1)::int4multirange; select '{[1,2)}'::int4multirange::int4range; select int4range(1,2)::int8range; select 3 <@ int4range(1,5), 3::int8 <@ int4range(1,5), 3 = any(array[1,2]), int4range(1,2) && any(array[int4range(1,2)]);
+ERROR:  function max(int4range) does not exist
+LINE 1: select max(int4range(a,9)), min(int4range(a,9)) from generat...
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  result of range union would not be contiguous
+ERROR:  result of range difference would not be contiguous
+ERROR:  malformed range literal: "x"
+LINE 1: select int4range(1,5) @> 'x';
+                                 ^
+DETAIL:  Missing left parenthesis or bracket.
+ERROR:  operator does not exist: int4range @> numeric
+LINE 1: select int4range(1,5) @> 1.5;
+                              ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: int4range && numrange
+LINE 1: select int4range(1,5) && numrange(1,2);
+                              ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: int4range && integer
+LINE 1: select int4range(1,5) && 5;
+                              ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: integer && int4multirange
+LINE 1: select 5 && '{[1,2)}'::int4multirange;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ int4range | int4range 
+-----------+-----------
+ {[1,2)}   | {}
+(1 row)
+
+ERROR:  cannot cast type int4multirange to int4range
+LINE 1: select '{[1,2)}'::int4multirange::int4range;
+                                        ^
+ERROR:  cannot cast type int4range to int8range
+LINE 1: select int4range(1,2)::int8range;
+                             ^
+ERROR:  operator does not exist: bigint <@ int4range
+LINE 1: select 3 <@ int4range(1,5), 3::int8 <@ int4range(1,5), 3 = a...
+                                            ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+do $$ declare m int4multirange := '{[1,3),[3,5)}'; r int4range; s text := ''; begin raise notice '% % % %', m, m @> 2, lower(m), isempty(m); r := range_merge(m); m := m - int4multirange(int4range(2,3)); raise notice '% %', r, m; for r in select unnest(m) loop s := s || r; end loop; raise notice '%', s; end $$;
+NOTICE:  {[1,5)} t 1 f
+NOTICE:  [1,5) {[1,2),[3,5)}
+NOTICE:  [1,2)[3,5)
+DO
+prepare p as select $1 && int4range(1,9) from (select 1) s where int4range(1,5) @> $2; execute p('{[1,8)}',2); prepare q(int4multirange) as select $1 @> 3; execute q('{[1,8)}');
+PREPARE
+ERROR:  malformed range literal: "{[1,8)}"
+LINE 1: execute p('{[1,8)}',2);
+                  ^
+DETAIL:  Missing left parenthesis or bracket.
+PREPARE
+ ?column? 
+----------
+ t
+(1 row)
+
+drop type fr; drop type tr; drop table mr;
+DROP TYPE
+DROP TYPE
+DROP TABLE
+explain (verbose, costs off) select int4range(1,5)*int4range(2,9), '[1,5)'::int4range && '[2,3)', '{[1,2)}'::int4multirange + '{[2,3)}', upper(int4range(1,5)), '1.1.1.1'::inet + 1, '(1,2)'::point + '(1,1)'::point;
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
+ Result
+   Output: '[2,5)'::int4range, true, '{[1,3)}'::int4multirange, 5, '1.1.1.2'::inet, '(2,3)'::point
+(2 rows)
+

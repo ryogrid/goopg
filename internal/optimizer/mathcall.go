@@ -53,8 +53,13 @@ func resolveMathCall(fc *FuncCall, x *parser.FuncCall, cat catalog.Catalog) (err
 	}
 	if x.VariadicArray != nil || slices.Contains(x.Variadic, true) {
 		// Only for the functions called by OID: goopg knows too little of the others.
-		called := *fc
-		if err := checkBuiltinCall(&called, x.Name, x.VariadicArray == nil, cat); err == nil && called.Math != nil && called.Math.Proc != 0 {
+		called, whole := *fc, x.VariadicArray == nil
+		if a, ok := x.VariadicArray.(*parser.ArrayConstructorExpr); ok && len(a.Elements) > 0 && isArrayType(exprType(fc.Args[len(fc.Args)-1])) {
+			n := len(fc.Args) - len(a.Elements) // of a multidimensional array
+			called.Args = append(fc.Args[:n:n], &FuncCall{pos: a.Pos(), Name: "array_construct", Args: fc.Args[n:]})
+			whole = true
+		}
+		if err := checkBuiltinCall(&called, x.Name, whole, cat); err == nil && called.Math != nil && called.Math.Proc != 0 {
 			fc.Args, fc.Math = called.Args, called.Math
 		}
 		return nil
@@ -176,6 +181,9 @@ func checkBuiltinCall(fc *FuncCall, called parser.ObjectName, variadic bool, cat
 		if call.Operator = operatorOf(c, fn, fc.Args); len(fc.Args) == 1 && c.IsCastFunction(fn.OID, fn.Declared[0], fn.Result) {
 			call.CastFrom = c.GoopgTypeName(fn.Declared[0])
 		}
+	}
+	if fn.OID == multirangeUnnestOID {
+		fc.ResultType = multirangeElement(cat, exprType(fc.Args[0])).Name
 	}
 	if call.Proc == 0 && call.Operator == parser.OpUnknown && call.CastFrom == "" {
 		if t := exprType(fc).Name; t == UnknownTypeName && !parsefunc.IsPolymorphic(fn.Result) {

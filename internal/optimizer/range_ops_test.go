@@ -1,34 +1,47 @@
 package optimizer
 
 import (
-	"strings"
 	"testing"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
-func TestRangeOpCall(t *testing.T) {
-	rng := &CastExpr{Operand: &StringConst{Value: "[1,5)"}, TargetType: "int4range", SourceType: "unknown"}
-	e, ok := rangeOpCall(nil, 1, parser.OpContains, rng, &IntegerConst{Value: 2})
-	if fc, isCall := e.(*FuncCall); !ok || !isCall || fc.Name != "range_contains_elem"+RangeOpTypeSep+"int4range" || fc.ReturnType != "bool" {
-		t.Errorf("@> elem = %#v", e)
+func TestRangeOperators(t *testing.T) {
+	parsefunc.Implement([]uint32{3857, 3858, 3869, 4250})
+	cat := catalog.NewInMemory()
+	typed := func(typ, v string) Expr {
+		return &CastExpr{Operand: &StringConst{Value: v}, TargetType: typ, SourceType: "unknown"}
 	}
-	e, ok = rangeOpCall(nil, 1, parser.OpOverlap, rng, &StringConst{Value: "[4,8)"})
-	fc, _ := e.(*FuncCall)
-	if !ok || fc == nil || !strings.HasPrefix(fc.Name, "range_overlaps") {
-		t.Fatalf("&& literal = %#v", e)
+	rng, multi := typed("int4range", "[1,5)"), typed("int4multirange", "{[1,5)}")
+	for _, tc := range []struct {
+		op     parser.OpCode
+		l, r   Expr
+		proc   uint32
+		result string
+	}{
+		{parser.OpContains, rng, &IntegerConst{Value: 2}, 3858, "bool"},
+		{parser.OpOverlap, rng, &StringConst{Value: "[4,8)", Type: catalog.Type{Name: UnknownTypeName}}, 3857, "bool"},
+		{parser.OpSub, rng, rng, 3869, "int4range"},
+		{parser.OpContains, multi, rng, 4250, "bool"},
+	} {
+		e, ok, err := resolveOverloadedOperator(cat, 1, tc.op, tc.l, tc.r)
+		fc, _ := e.(*FuncCall)
+		if err != nil || !ok || fc == nil || fc.Op == nil || fc.Op.Proc != tc.proc || fc.ReturnType != tc.result {
+			t.Errorf("%s = %#v, %v", tc.op, e, err)
+			continue
+		}
+		if _, literal := tc.r.(*StringConst); literal {
+			if c, isCast := fc.Args[1].(*CastExpr); !isCast || c.TargetType != "int4range" {
+				t.Errorf("literal operand = %#v", fc.Args[1])
+			}
+		}
 	}
-	if c, isCast := fc.Args[1].(*CastExpr); !isCast || c.TargetType != "int4range" {
-		t.Errorf("literal operand = %#v", fc.Args[1])
-	}
-	e, ok = rangeOpCall(nil, 1, parser.OpSub, rng, rng)
-	if fc, _ := e.(*FuncCall); !ok || fc == nil || fc.ReturnType != "int4range" {
-		t.Errorf("range - range = %#v", e)
-	}
-	if _, ok := rangeOpCall(nil, 1, parser.OpEq, rng, rng); ok {
+	if _, ok, _ := resolveOverloadedOperator(cat, 1, parser.OpEq, rng, rng); ok {
 		t.Error("= stays an ordinary operator")
 	}
-	if _, ok := rangeOpCall(nil, 1, parser.OpAdd, &IntegerConst{Value: 1}, &IntegerConst{Value: 2}); ok {
+	if _, ok, _ := resolveOverloadedOperator(cat, 1, parser.OpAdd, &IntegerConst{Value: 1}, &IntegerConst{Value: 2}); ok {
 		t.Error("no range operand")
 	}
 }
