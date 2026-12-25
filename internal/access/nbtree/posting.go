@@ -3,6 +3,7 @@ package nbtree
 import (
 	"encoding/binary"
 	"fmt"
+	"sort"
 
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -328,6 +329,22 @@ func (f indexFormat) appendTIDToPosting(raw []byte, tid storage.ItemPointer) ([]
 		return nil, fmt.Errorf("btree posting: %d TIDs exceeds BT_OFFSET_MASK %d", len(tids), BTPostingMaxTIDs)
 	}
 	return f.marshalPosting(key, tids), nil
+}
+
+// PostingListOffset finds the place of tid in a posting list (_bt_binsrch_posting).
+// off is 0 if tid is outside of the list, and found says that the list has it.
+func PostingListOffset(posting []byte, tid storage.ItemPointer) (off int, found bool, err error) {
+	start, n, err := postingBounds(posting)
+	if err != nil {
+		return 0, false, err
+	}
+	off, found = sort.Find(n, func(i int) int {
+		return compareItemPointers(tid, PGItemPointerAt(posting[start+i*SizeOfItemPointerData:]))
+	})
+	if off == n {
+		off = 0
+	}
+	return off, found, nil
 }
 
 // SwapPosting is upstream's `_bt_swap_posting` (nbtdedup.c), the posting-list

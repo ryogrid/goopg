@@ -42,7 +42,7 @@ func TestPort_TableRewriteOldSnapshot(t *testing.T) {
 			if got := old.QuerySafe("SELECT v, length(big) FROM h WHERE id = 10;"); got != "0|9000" {
 				t.Errorf("%s, %s: row 10 of the old snapshot: %q", n.Name(), rewrite, got)
 			}
-			amcheckHotIndexes(t, n, rewrite, false)
+			amcheckHotIndexes(t, n, rewrite)
 			// The update of the chain's first version finds that there is a next one.
 			old.Send("UPDATE h SET v = 5 WHERE id = 10;\n")
 			if !old.WaitStderr(regexp.MustCompile("could not serialize access due to concurrent update"), 20*time.Second) {
@@ -61,7 +61,7 @@ func TestPort_TableRewriteOldSnapshot(t *testing.T) {
 			if got := do(rows); got != now {
 				t.Errorf("%s, %s: after the crash %s, before %s", n.Name(), rewrite, got, now)
 			}
-			amcheckHotIndexes(t, n, rewrite+" and a crash", false)
+			amcheckHotIndexes(t, n, rewrite+" and a crash")
 		}
 	}
 }

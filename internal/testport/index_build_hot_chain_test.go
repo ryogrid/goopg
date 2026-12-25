@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -53,17 +54,15 @@ func checkHotIndex(t *testing.T, n *tapnode.Node, run func(string) string, what,
 	}
 }
 
-// amcheckHotIndexes runs amcheck with heapallindexed. An INSERT whose TID belongs
-// into a posting list does not split it yet, but goes behind it: posting says that
-// the indexes can have that.
-func amcheckHotIndexes(t *testing.T, n *tapnode.Node, what string, posting bool) {
+// amcheckHotIndexes runs amcheck with heapallindexed.
+func amcheckHotIndexes(t *testing.T, n *tapnode.Node, what string) {
 	t.Helper()
 	if n.Flavor() != tapnode.Goopg {
 		return
 	}
 	names := n.SafePSQL("postgres", "SELECT indexrelid::regclass FROM pg_index WHERE indrelid = 'h'::regclass AND indisvalid ORDER BY 1")
 	for _, name := range strings.Fields(names) {
-		if out, err := n.PSQL("postgres", fmt.Sprintf("SELECT bt_index_check('%s', true)", name)); err != nil && !(posting && strings.Contains(err.Error(), "item order invariant violated")) {
+		if out, err := n.PSQL("postgres", fmt.Sprintf("SELECT bt_index_check('%s', true)", name)); err != nil {
 			t.Errorf("%s: amcheck of %s: %v %s", what, name, err, out)
 		}
 	}
@@ -106,7 +105,7 @@ func TestPort_IndexBuildHotChains(t *testing.T) {
 				do(sql)
 			}
 			checkHotIndex(t, n, do, c.name, c.column, c.cond)
-			amcheckHotIndexes(t, n, c.name, false)
+			amcheckHotIndexes(t, n, c.name)
 		}
 	}
 }
@@ -172,7 +171,7 @@ func TestPort_IndexBuildOldSnapshot(t *testing.T) {
 				t.Error(err)
 			}
 			checkHotIndex(t, n, do, c.name, "id", "id < 10", "id > 100", "k < 10")
-			amcheckHotIndexes(t, n, c.name, false)
+			amcheckHotIndexes(t, n, c.name)
 		}
 	}
 }
@@ -279,10 +278,15 @@ func TestPort_IndexBuildRandom(t *testing.T) {
 				old = nil
 				log = append(log, "-- end of the old snapshot")
 			}
-			amcheckHotIndexes(t, n, fmt.Sprintf("seed %d step %d", seed, step), true)
+			amcheckHotIndexes(t, n, fmt.Sprintf("seed %d step %d", seed, step))
+		}
+		if seed%3 == 0 {
+			n.Crash()
+			n.Start()
+			amcheckHotIndexes(t, n, fmt.Sprintf("seed %d, crash", seed))
 		}
 		run("REINDEX TABLE h")
-		amcheckHotIndexes(t, n, fmt.Sprintf("seed %d, REINDEX", seed), false)
+		amcheckHotIndexes(t, n, fmt.Sprintf("seed %d, REINDEX", seed))
 		if t.Failed() {
 			t.Fatalf("statements of seed %d:\n%s", seed, strings.Join(log, ";\n"))
 		}
@@ -299,6 +303,39 @@ func TestPort_IndexBuildDuplicateExpression(t *testing.T) {
 		_, err := n.PSQL("postgres", "CREATE UNIQUE INDEX hi ON h ((v + 1))")
 		if want := "Key ((v + 1))=(8) is duplicated."; err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", n.Name(), err, want)
+		}
+	}
+}
+
+// TestPort_IndexInsertIntoPostingList: rows that take the freed places of others
+// split the posting lists around them, and redo does the same.
+func TestPort_IndexInsertIntoPostingList(t *testing.T) {
+	for _, n := range hotNodes(t) {
+		do := func(sql string) string { return n.SafePSQL("postgres", sql) }
+		do("CREATE TABLE h (id int, a int, b text) WITH (autovacuum_enabled = off); INSERT INTO h SELECT g, g % 7, 't' || g % 3 FROM generate_series(1, 6000) g")
+		do("CREATE INDEX ha ON h (a); CREATE INDEX hb ON h (b); CREATE INDEX hab ON h (a, b)")
+		do("DELETE FROM h WHERE id % 5 = 0")
+		do("VACUUM h")
+		do("CHECKPOINT")
+		start, segment := do("SELECT pg_current_wal_lsn()"), do("SELECT pg_walfile_name(pg_current_wal_lsn())")
+		do("INSERT INTO h SELECT g, g % 7, 't' || g % 3 FROM generate_series(5, 1500, 5) g")
+		do("INSERT INTO h SELECT g, g % 7, 't' || g % 3 FROM generate_series(1505, 6000, 5) g")
+		end := do("SELECT pg_current_wal_insert_lsn()")
+		check := func(what string) {
+			checkHotIndex(t, n, do, what, "id", "a = 3", "b = 't1'", "a = 2 AND b = 't0'", "a > 4")
+			amcheckHotIndexes(t, n, what)
+		}
+		check("insert")
+		n.Crash()
+		n.Start()
+		check("crash")
+		waldump := clientToolBin(t, "pg_waldump")
+		if waldump == "" {
+			continue
+		}
+		out, err := exec.Command(waldump, "-s", start, "-e", end, "-r", "Btree", filepath.Join(n.DataDir(), "pg_wal", segment)).CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "INSERT_POST") {
+			t.Errorf("%s: no INSERT_POST in the WAL: %v\n%.2000s", n.Name(), err, out)
 		}
 	}
 }
