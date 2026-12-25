@@ -1,6 +1,9 @@
 package datetime
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 // packIntervalTypmod packs a range mask and precision into the INTERVAL_TYPMOD
 // value a column typmod carries, mirroring PG's INTERVAL_TYPMOD(p,r) macro
@@ -123,5 +126,13 @@ func TestAdjustIntervalForTypmod(t *testing.T) {
 					c.wantMonths, c.wantDays, c.wantMicros)
 			}
 		})
+	}
+}
+
+func TestAdjustIntervalForTypmodOverflow(t *testing.T) {
+	for _, micros := range []int64{math.MaxInt64, math.MinInt64} {
+		if _, _, _, ok := AdjustIntervalForTypmod(0, 0, micros, packIntervalTypmod(intervalFullRange, 2)); ok {
+			t.Errorf("%d rounded to two digits: no overflow", micros)
+		}
 	}
 }

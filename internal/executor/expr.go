@@ -9624,6 +9624,7 @@ func applyIntervalCastTypmod(ctx *Context, v Datum, typmod int64, pos int) (Datu
 	switch v.Kind {
 	case KindInterval:
 		months, days, micros = v.IntervalMonthsValue(), v.IntervalDaysValue(), v.IntervalMicrosValue()
+		pos = 0 // interval_scale has no position
 	case KindString:
 		s := intervalBody(ctx, v.StringValue())
 		// interval 'infinity' / '-infinity' carries through unchanged (the
@@ -20379,7 +20380,11 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	// cannot be applied as a post-hoc truncation of an already-parsed value.
 	// unimplemented_feat #5(d-iv).
 	if x.Typmod != 0 && x.TargetType == "interval" {
-		return applyIntervalCastTypmod(ctx, v, x.Typmod, x.Pos())
+		pos := x.Pos()
+		if lit, ok := x.Operand.(*optimizer.StringConst); ok {
+			pos = lit.Pos() // interval_in reports the literal
+		}
+		return applyIntervalCastTypmod(ctx, v, x.Typmod, pos)
 	}
 	if strings.HasSuffix(x.TargetType, "[]") && v.Kind == KindString {
 		if from := strings.ToLower(castSourceVector(x, v)); from != "" {

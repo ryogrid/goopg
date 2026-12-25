@@ -8,7 +8,7 @@ select trim('  x '), trim(both 'xy'), trim('xaxb','x'), trim(leading 'ab','a'), 
 select '1.26'::interval(1), interval(1) '1.26', '1.26'::interval second(1), cast('1.26' as interval(1)), ('1.26'::text)::interval(1), interval '1.26'::interval(1);
 select interval '1:2.5', '1:2.5'::interval, interval '1 2:03.4567' day to second(2), interval '1 2:03.45678' hour to second(2), interval '1:2.5' hour to second, interval '-1:2.5';
 select 'infinity'::interval::interval day to minute, 'infinity'::interval::interval(2), ('-infinity'::interval)::interval year, interval 'infinity' second(2);
-select interval '2562047788:00:54.775807' second(2);
+select '2562047788:00:54.775807'::interval second(2);
 select '-2562047788:00:54.775807'::interval::interval(2);
 create table iv3(a interval(2), b interval year, c interval second(1)); insert into iv3 values ('infinity','-infinity','1:2.55'), (interval '1.239 s', interval '1 year 2 mon', '1 day 2.36'); select * from iv3;
 insert into iv3(a) select '2562047788:00:54.775807'::interval;
