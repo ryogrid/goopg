@@ -451,7 +451,7 @@ func joinInfoListHas(list []*SpecialJoinInfo, sj *SpecialJoinInfo) bool {
 		return false
 	}
 	for _, x := range list {
-		if x == sj {
+		if x == sj || x != nil && x.grownFrom == sj {
 			return true
 		}
 	}

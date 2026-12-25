@@ -1476,6 +1476,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		pos int
 	}
 	var corrPairs []valuePosition
+	compare := statCompare(colType, dsCtx)
 
 	for _, row := range sample {
 		if colIdx >= len(row) {
@@ -1569,7 +1570,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		// clustered inside an unrelated [0.12,0.15] correlation band under
 		// the old unstable sort.
 		sort.SliceStable(corrPairs, func(i, j int) bool {
-			cmp, err := compareDatum(corrPairs[i].d, corrPairs[j].d, 0)
+			cmp, err := compare(corrPairs[i].d, corrPairs[j].d)
 			if err != nil {
 				return false
 			}
@@ -1577,7 +1578,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		})
 		// Verify sort succeeded: if the first pair comparison failed, skip
 		// the correlation (it stays 0).
-		if _, err := compareDatum(corrPairs[0].d, corrPairs[1].d, 0); err == nil {
+		if _, err := compare(corrPairs[0].d, corrPairs[1].d); err == nil {
 			var corrXYSum float64
 			for sortedPos, vp := range corrPairs {
 				corrXYSum += float64(vp.pos) * float64(sortedPos)
@@ -1627,7 +1628,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		if !orderable {
 			return false
 		}
-		cmp, err := compareDatum(buckets[i].val, buckets[j].val, 0)
+		cmp, err := compare(buckets[i].val, buckets[j].val)
 		if err != nil {
 			return false
 		}
@@ -1714,9 +1715,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		}
 	}
 
-	// Histogram boundaries from the non-MCV portion. Sortable
-	// kinds only; non-orderable kinds (bytes, interval) leave
-	// Histogram empty.
+	// Histogram boundaries from the non-MCV portion.
 	nonMCV := buckets[mcvCount:]
 	if len(nonMCV) < 2 {
 		return stats
@@ -1736,7 +1735,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	if len(expanded) < 2 {
 		return stats
 	}
-	sortErr := sortDatumsAscending(expanded)
+	sortErr := sortDatumsAscending(expanded, compare)
 	if sortErr != nil {
 		// Defensive: compareDatum complained about a kind we
 		// thought was orderable. Skip the histogram rather
@@ -1780,27 +1779,36 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	return stats
 }
 
-// isOrderableKind reports whether compareDatum produces a stable
-// total order for kind k. The histogram bucketer needs that;
-// kinds without one (bytes, interval) have empty histograms.
+// statCompare compares values of a column as its type sorts (compare_scalars),
+// not as their texts do.
+func statCompare(colType catalog.Type, ctx *Context) func(a, b Datum) (int, error) {
+	if ctx == nil {
+		ctx = &Context{}
+	}
+	col := &optimizer.ColumnRef{Type: colType}
+	return func(a, b Datum) (int, error) { return compareValues(ctx, a, b, 0, col) }
+}
+
+// isOrderableKind reports whether statCompare produces a stable
+// total order for kind k. The histogram bucketer needs that.
 func isOrderableKind(k DatumKind) bool {
 	switch k {
-	case KindInt, KindBool, KindString, KindTime, KindNumeric:
+	case KindInt, KindBool, KindString, KindTime, KindNumeric, KindInterval, KindBytes, KindEnum:
 		return true
 	}
 	return false
 }
 
-// sortDatumsAscending sorts in place using compareDatum. Returns
+// sortDatumsAscending sorts in place using compare. Returns
 // the first comparison error encountered; on success the slice
 // is in ascending order.
-func sortDatumsAscending(ds []Datum) error {
+func sortDatumsAscending(ds []Datum, compare func(a, b Datum) (int, error)) error {
 	var firstErr error
 	sort.Slice(ds, func(i, j int) bool {
 		if firstErr != nil {
 			return false
 		}
-		cmp, err := compareDatum(ds[i], ds[j], 0)
+		cmp, err := compare(ds[i], ds[j])
 		if err != nil {
 			firstErr = err
 			return false

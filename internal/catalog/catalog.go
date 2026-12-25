@@ -21077,7 +21077,7 @@ func (c *InMemory) indexesOnTableUntracked(table *Table, dbOid ...uint32) []*Ind
 	for _, idx := range idxs {
 		out = append(out, idx)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].QualifiedName() < out[j].QualifiedName() })
+	sort.Slice(out, func(i, j int) bool { return out[i].OID < out[j].OID }) // RelationGetIndexList
 	return out
 }
 

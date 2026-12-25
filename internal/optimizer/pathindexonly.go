@@ -788,7 +788,7 @@ func trailingSAOPOnRange(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.I
 	// interval key (a lossy comparison span) cannot be decoded.
 	for _, name := range idx.Columns[:2] {
 		col, ok := tableColumnByName(tbl, name)
-		if !ok || col.Type.Name == "interval" {
+		if !ok || lossyKeyType(col.Type.Name) {
 			return nil
 		}
 	}

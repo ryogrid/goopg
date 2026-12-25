@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -15,7 +14,7 @@ import (
 // has exactly as many columns as the row: "subquery has too many columns" /
 // "subquery has too few columns" (42601 at the operator, where PG's
 // transformAExprOp places the ROWCOMPARE sublink). P0-E16.
-func markRowCompareSublink(pos int, op parser.OpCode, l, r Expr) (bool, error) {
+func markRowCompareSublink(cat catalog.Catalog, pos int, op parser.OpCode, l, r Expr) (bool, error) {
 	switch op {
 	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 	default:
@@ -25,20 +24,22 @@ func markRowCompareSublink(pos int, op parser.OpCode, l, r Expr) (bool, error) {
 	if !ok || sq.Plan == nil {
 		return false, nil
 	}
-	var n int
-	if row, ok := RowConstructor(l); ok {
-		n = len(row.Elems)
-	} else if fc, ok := l.(*FuncCall); ok && !fc.Star && strings.EqualFold(fc.Name, "row") {
-		n = len(fc.Args)
-	} else {
+	elems := rowElements(l)
+	if elems == nil {
 		return false, nil
 	}
+	n := len(elems)
 	cols := RowCompareSublinkWidth(sq)
 	if n < cols {
 		return false, &PlanError{Pos: pos, Code: "42601", Message: "subquery has too many columns"}
 	}
 	if n > cols {
 		return false, &PlanError{Pos: pos, Code: "42601", Message: "subquery has too few columns"}
+	}
+	for i, c := range visibleColumns(sq.Plan) {
+		if err := checkComparisonExists(cat, pos, op.String(), elems[i], &OuterColumnRef{Level: 1, Name: "col", Type: c.Type}); err != nil {
+			return false, err
+		}
 	}
 	sq.RowCompare = true
 	return true, nil

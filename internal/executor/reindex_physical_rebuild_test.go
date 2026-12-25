@@ -226,7 +226,7 @@ func TestReindexIndexBlocksBehindConcurrentIndexReader(t *testing.T) {
 		t.Fatalf("reader Acquire: %v", err)
 	}
 
-	ctx.BackendID = 909090 // nonzero so acquireReindexLocks actually engages
+	ctx.BackendID = 909090 // nonzero so the locks actually engage
 	done := make(chan error, 1)
 	go func() { done <- runDDL(t, ctx, "REINDEX INDEX t_idx") }()
 

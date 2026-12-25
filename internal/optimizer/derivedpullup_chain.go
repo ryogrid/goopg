@@ -121,6 +121,7 @@ type whereTo struct {
 	join     *parser.JoinExpr // nil for the WHERE clause of the query
 	nullable bool             // an outer join can replace the operand by NULLs
 	none     bool             // there is no place
+	full     bool             // it is on a side of a FULL JOIN
 }
 
 // operandAt tells for the operand pos of a chain where its WHERE clause goes; above
@@ -147,6 +148,7 @@ func operandAt(joins []*parser.JoinExpr, pos int, above whereTo) whereTo {
 			out.join, out.none, found = j, j.Type == parser.JoinFull, true
 		}
 		out.nullable = out.nullable || nulls
+		out.full = out.full || j.Type == parser.JoinFull
 	}
 	return out
 }
@@ -178,7 +180,7 @@ type aboveConditions []aboveCondition
 
 func conditionsOn(written []parser.Expr, rels []chainRel) (out aboveConditions) {
 	for _, c := range written {
-		if in, ok := chainCondition(c, rels); ok {
+		if in, ok := chainCondition(c, rels, nil); ok {
 			out = append(out, aboveCondition{c, in})
 		}
 	}
@@ -229,7 +231,7 @@ func (c *derivedPullupCandidate) conditionsAbove(s *parser.SelectStmt) aboveCond
 	}
 	out := conditionsOn(splitParserConjuncts(c.parent.body.Where, nil), rels)
 	for _, up := range c.parent.conditionsAbove(s) {
-		if in, ok := chainCondition(up.in, rels); ok {
+		if in, ok := chainCondition(up.in, rels, nil); ok {
 			out = append(out, aboveCondition{up.written, in})
 		}
 	}
@@ -279,7 +281,7 @@ func (p *chainPullup) chain(item parser.FromExpr, owner *derivedPullupCandidate,
 		if j.On == nil {
 			continue
 		}
-		on, ok := chainCondition(j.On, rels[:upTo[i]])
+		on, ok := chainCondition(j.On, rels[:upTo[i]], cat)
 		if !ok {
 			return fail()
 		}
@@ -300,6 +302,39 @@ func (p *chainPullup) chain(item parser.FromExpr, owner *derivedPullupCandidate,
 		out.Joins = append(out.Joins, *j)
 	}
 	return out, rels, pulled, true
+}
+
+// relationsWritten counts the relations in the FROM list of s, in its subqueries and
+// in the sublinks of their WHERE clauses.
+func relationsWritten(s *parser.SelectStmt) int {
+	n := 0
+	item := func(rv parser.RangeVar) {
+		if rv.Subquery != nil {
+			n += relationsWritten(rv.Subquery)
+		} else {
+			n++
+		}
+	}
+	for _, f := range s.FromExprs {
+		item(f.Base)
+		for _, j := range f.Joins {
+			item(j.Right)
+		}
+	}
+	for _, c := range splitParserConjuncts(s.Where, nil) {
+		if not, ok := c.(*parser.UnaryOp); ok {
+			c = not.Operand
+		}
+		switch c := c.(type) {
+		case *parser.ExistsExpr:
+			n += relationsWritten(c.Subquery)
+		case *parser.InExpr:
+			if c.Subquery != nil {
+				n += relationsWritten(c.Subquery)
+			}
+		}
+	}
+	return n
 }
 
 func groupedJoinOf(item parser.FromExpr) parser.RangeVar {
@@ -380,7 +415,10 @@ func (p *chainPullup) subquery(rv parser.RangeVar, owner *derivedPullupCandidate
 	if at.nullable && !inner && namesRowOf(query, c.alias) {
 		return fail()
 	}
-	if parserExprHasNode(reflect.ValueOf(body.Where), 0, parserNodeIsSelect) {
+	if parserExprHasNode(reflect.ValueOf(body.Where), 0, parserNodeIsSelect) &&
+		(at.full || relationsWritten(p.query) > defaultCollapseLimits().joinCollapseLimit) {
+		// The join list of the statement has parts then, and a sublink can only go
+		// to the last one (pullUpSublinksIntoJointree).
 		return fail()
 	}
 	if c.view != nil {
@@ -417,7 +455,7 @@ func (p *chainPullup) subquery(rv parser.RangeVar, owner *derivedPullupCandidate
 	if where := c.where(cat); where == nil {
 		c.placed = true
 	} else {
-		cond, ok := chainCondition(canonicalizeQual(where), rels)
+		cond, ok := chainCondition(canonicalizeQual(where), rels, cat)
 		if !ok {
 			return fail()
 		}
@@ -461,14 +499,43 @@ func oneChain(c *derivedPullupCandidate, cat catalog.Catalog) parser.FromExpr {
 	return out
 }
 
-// chainCondition is e with the names that the relations have in the chain.
-func chainCondition(e parser.Expr, rels []chainRel) (parser.Expr, bool) {
-	if parserExprHasNode(reflect.ValueOf(e), 0, parserNodeIsSelect) {
+// chainCondition is e with the names that the relations have in the chain. Without a
+// cat it takes no sublinks.
+func chainCondition(e parser.Expr, rels []chainRel, cat catalog.Catalog) (parser.Expr, bool) {
+	own, ok := ownColumnRefs(e, cat)
+	if !ok {
 		return nil, false
 	}
-	return substituteParserColumns(e, func(cr *parser.ColumnRef) (parser.Expr, bool) {
+	done := map[*parser.ColumnRef]bool{}
+	out, ok := substituteParserColumns(e, func(cr *parser.ColumnRef) (parser.Expr, bool) {
+		if own != nil && !own[cr] {
+			return cr, true
+		}
+		done[cr] = true
 		return chainColumn(cr, rels)
 	})
+	return out, ok && (own == nil || len(done) == len(own))
+}
+
+// ownColumnRefs are the references of e, which has sublinks, to columns of its own
+// query. nil means all, and false that they are not known.
+func ownColumnRefs(e parser.Expr, cat catalog.Catalog) (map[*parser.ColumnRef]bool, bool) {
+	if !parserExprHasNode(reflect.ValueOf(e), 0, parserNodeIsSelect) {
+		return nil, true
+	}
+	if cat == nil {
+		return nil, false
+	}
+	own, known := map[*parser.ColumnRef]bool{}, true
+	w := &aggWalker{cat: cat}
+	w.column = func(cr *parser.ColumnRef) {
+		if w.level(cr) == len(w.scopes) {
+			own[cr] = true
+		}
+		known = known && !slices.ContainsFunc(w.scopes, func(s *aggScope) bool { return s.unknown })
+	}
+	w.bareStar = func() { known = known && len(w.scopes) > 0 }
+	return own, w.walk(reflect.ValueOf(e)) == nil && known
 }
 
 // chainColumn finds the one relation of rels that has the column cr.
@@ -560,7 +627,7 @@ func (s *rtableScope) writtenAlias(b *rangeBinding) {
 		return
 	}
 	if leaf := s.chain[b.alias]; leaf != nil {
-		b.alias = leaf.rv.Alias
+		b.alias, b.chainName = leaf.rv.Alias, b.alias
 	}
 }
 
