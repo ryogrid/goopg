@@ -7563,6 +7563,13 @@ func explicitCastText(x *optimizer.CastExpr, reg *subPlanReg, qualify bool) (str
 			}
 		}
 	}
+	if in, ok := x.Operand.(*optimizer.CastExpr); ok && x.IsArrayLength() {
+		if _, isLit := coercibleLiteral(in.Operand); isLit {
+			if v, err := evalExpr(x, nil, &Context{}); err == nil { // the planner has folded it
+				return quoteLiteral(v.StringValue()) + "::" + typ, true
+			}
+		}
+	}
 	if lit, isLit := coercibleLiteral(x.Operand); isLit {
 		return castLiteralConstText(lit, x.TargetType, x.Typmod, typ)
 	}

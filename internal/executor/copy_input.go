@@ -104,6 +104,9 @@ func (c *CopyFromExecutor) columnInputs() ([]copyInput, error) {
 			in.coerce, in.check = true, true
 			if !hasInputValue(col.Type.Name) {
 				in.cast = col.Type.Name + "[]"
+				if col.Type.Name == "char" && len(col.Type.Args) > 0 { // char(n); "char" is one byte
+					in.cast = "bpchar[]"
+				}
 			}
 		case unread && (col.Type.Name == "float8" || col.Type.Name == "float4"):
 			in.check = true // the text is stored without a conversion to a Datum

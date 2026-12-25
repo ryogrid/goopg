@@ -3979,7 +3979,7 @@ func plpgsqlAssignCoerce(v Datum, typ catalog.Type, pos int, subject string, ctx
 		return v, err
 	}
 	if v.Kind == KindString && !typ.IsArray && isTextTypeName(typ.Name) {
-		s, err := applyArrayElemTypmod(typ, v.StringValue())
+		s, err := applyArrayElemTypmod(ctx, typ, v.StringValue())
 		return NewStringDatum(s), err
 	}
 	row := Row{v}

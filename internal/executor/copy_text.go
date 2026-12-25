@@ -358,6 +358,12 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 	// blob), so — like the INSERT path — this returns the unescaped text
 	// unchanged and lets the encoder do the element work. M0119-0006.
 	if t.IsArray {
+		if t.Name == "interval" { // its fields decide what a bare number is
+			text, ok, err := coerceArrayTextTypmod(nil, t, string(raw))
+			if ok || err != nil {
+				return NewStringDatum(text), err
+			}
+		}
 		return NewStringDatum(string(raw)), nil
 	}
 	switch t.Name {
