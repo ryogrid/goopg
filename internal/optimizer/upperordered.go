@@ -124,7 +124,10 @@ func createOrderedPaths(u *upperRels, input Node, keys []SortKey, pos int, cp co
 			// No path of the search has fewer, nor has the one that was chosen.
 			seed.DisabledNodes, seed.disabledBelow = sr.CheapestTotal.DisabledNodes, true
 		}
-		ordered.SearchCandidateClasses = sr.usefulKeys
+		ordered.SearchCandidateClasses = nil
+		if returnsSearchedColumns(input) {
+			ordered.SearchCandidateClasses = sr.usefulKeys
+		}
 		// M0141-S2b-2b: re-earn every OTHER candidate's ordering claim
 		// against this rel's own published schema, the same rule
 		// `stampSearchPathkeys` already applies to the single WINNING path

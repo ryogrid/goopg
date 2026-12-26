@@ -186,6 +186,38 @@ func searchedRelOf(n Node) *RelOptInfo {
 	return nil
 }
 
+// returnsSearchedColumns reports whether the rows of n are those of the searched
+// tree that searchedRelOf finds below it, with each column at its place, so that
+// what the search knows of its columns by position holds for those of n. A
+// grouping, a DISTINCT or a projection numbers its columns anew, and grouping sets
+// make columns NULL that were equal. A WindowAgg only appends to them.
+func returnsSearchedColumns(n Node) bool {
+	for depth := 0; n != nil && depth < 32; depth++ {
+		if s, ok := n.(searchRootNode); ok && s.isFromJoinSearch() {
+			return true
+		}
+		switch x := n.(type) {
+		case *Filter, *Sort, *IncrementalSort, *Limit, *LockRows, *Memoize, *Gather, *GatherMerge, *Materialize, *WindowAgg:
+		case *Project:
+			if !projectIsPositionalIdentity(x) {
+				return false
+			}
+		case *Result:
+			if !passesColumnsThrough(x) {
+				return false
+			}
+		default:
+			return false
+		}
+		kids := boundaryWalkChildren(n)
+		if len(kids) != 1 {
+			return false
+		}
+		n = kids[0]
+	}
+	return false
+}
+
 // searchedJoinInputRelOf returns the search's own upper rel for the node that
 // is an aggregate's INPUT, or nil when the input is not a row-preserved
 // searched tree (R54 fix round, FIX-SEED §0; re-landed per REDESIGN rev 2 as
