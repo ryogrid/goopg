@@ -440,10 +440,11 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 	// quals keeps the plain probe: an index-only probe would need them as a
 	// Filter over its covered schema (M0146-0019a).
 	var ioCovered []catalog.Column
-	indexOnly := false
+	indexOnly, unread := false, false
 	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && clausesTakeAllQuals(clauses, rel.baseLeaf) && !hasExprKeyColumn(idx) {
-		if needed := s.neededColumnsOfRel(rel, tbl); len(needed) > 0 {
+		if needed := s.neededColumnsOfRel(rel, tbl); needed != nil {
 			ioCovered, indexOnly = indexCoversColumns(cat, idx, needed)
+			unread = len(needed) == 0
 		}
 	}
 	allVisFrac := 0.0
@@ -506,7 +507,7 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 		// The same width fields the unparameterised index-only path carries
 		// (addOneIndexOnlyPath): the probe emits only the covered columns.
 		path.IndexOnly = true
-		path.IndexOnlyCovered = ioCovered
+		path.IndexOnlyCovered, path.IndexOnlyUnread = ioCovered, unread
 		path.NCols = len(ioCovered)
 		path.AvgVarBytes = coveredAvgVarBytes(tbl, ioCovered)
 		path.OutputWidth = indexOnlyOutputWidth(ioCovered)
@@ -623,10 +624,11 @@ func (s *searchCtx) addParamSkipPathFor(rel *RelOptInfo, tbl *catalog.Table, cat
 	// `index_only_scan` flag applies to it too (TPC-DS Q94's `wr1` probe on
 	// web_returns_pkey's second key).
 	var ioCovered []catalog.Column
-	indexOnly := false
+	indexOnly, unread := false, false
 	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && scanLeafIsBare(rel.baseLeaf) {
-		if needed := s.neededColumnsOfRel(rel, tbl); len(needed) > 0 {
+		if needed := s.neededColumnsOfRel(rel, tbl); needed != nil {
 			ioCovered, indexOnly = indexCoversColumns(cat, idx, needed)
+			unread = len(needed) == 0
 		}
 	}
 	allVisFrac := 0.0
@@ -670,7 +672,7 @@ func (s *searchCtx) addParamSkipPathFor(rel *RelOptInfo, tbl *catalog.Table, cat
 	producer := "index.parameterised.skip"
 	if indexOnly {
 		path.IndexOnly = true
-		path.IndexOnlyCovered = ioCovered
+		path.IndexOnlyCovered, path.IndexOnlyUnread = ioCovered, unread
 		path.NCols = len(ioCovered)
 		path.AvgVarBytes = coveredAvgVarBytes(tbl, ioCovered)
 		path.OutputWidth = indexOnlyOutputWidth(ioCovered)

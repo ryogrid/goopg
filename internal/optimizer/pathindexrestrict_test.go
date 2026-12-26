@@ -449,6 +449,21 @@ func TestRestrictionProbeDeclinesUnboundNullableKeyColumn(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Plan: %v", err)
 		}
+		// The index has all columns that the statement reads.
+		only := 0
+		forEachPlanNode(node, func(n Node) bool {
+			if x, ok := n.(*IndexOnlyScan); ok && len(x.Keys) == 1 && x.LowKey != nil {
+				only++
+			}
+			return true
+		})
+		if (only == 1) != cNotNull {
+			t.Fatalf("c NOT NULL is %v, and there are %d index-only scans with prefix and range", cNotNull, only)
+		}
+		node, err = PlanWithSettings(parseOne(t, "SELECT c FROM pr WHERE a = 7 AND b > 90"), withScanToggles(c, false, true, true), ps)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
 		scan := findIndexScan(node)
 		if !cNotNull && scan != nil {
 			t.Fatalf("c nullable: an index probe binding (a, b) would miss (7, 95, NULL); got IndexScan %s", scan.Index.Name)

@@ -64,12 +64,9 @@ func localClauseSelectivity(clauses []indexPathClause, leaf Node) float64 {
 	return clampSelectivity(sel)
 }
 
-// clausesTakeAllQuals tells whether clauses, all equalities, leave nothing of the
+// clausesTakeAllQuals tells whether clauses leave nothing of the
 // leaf's conditions for a Filter.
 func clausesTakeAllQuals(clauses []indexPathClause, leaf Node) bool {
-	if len(equalityClauses(clauses)) < len(clauses) {
-		return false
-	}
 	taken := map[Expr]bool{}
 	for _, c := range clauses {
 		if c.local != nil {

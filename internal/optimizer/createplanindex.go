@@ -463,37 +463,26 @@ func createIndexScanPlan(p *Path) Node {
 			}
 			loopClauses = nil
 		}
-		// M0148-0001c3a10 slice 4: an equality prefix followed by one
-		// NullTest on the next column (indexOnlyLeafClauses) — the prefix
-		// lowers onto Keys, the NullTest onto Cond (a per-entry check the
-		// executor already applies, printed in Index Cond after the keys).
-		var ioPrefixNullCond Expr
-		if n := len(loopClauses); n >= 2 && ioTrailing == nil && ioSAOP == nil && p.RequiredOuter == 0 && p.IndexSkipPrefix == 0 {
-			last := loopClauses[n-1]
-			shape := last.nullTest != IndexNullTestNone && last.indexCol == n-1 && last.local != nil
-			for i, r := range loopClauses[:n-1] {
-				if r.indexCol != i || r.key == nil || r.op != parser.OpUnknown || r.nullTest != IndexNullTestNone || len(r.saop) > 0 {
-					shape = false
+		// An equality prefix goes to Keys, and the bounds and NullTests are on the
+		// column behind it.
+		ioRangeCol := ioSkipCol
+		if eq := equalityClauses(loopClauses); ioRange && ioTrailing == nil && ioSAOP == nil && len(eq) > 0 {
+			for i, r := range eq {
+				if r.indexCol != i || r.key == nil || (r.local == nil && p.RequiredOuter == 0) {
+					panic(fmt.Sprintf("createPlan: index-only PathIndexScan on %s: clause %d is not an equality-prefix clause", p.IndexInfo.Name, i))
+				}
+				ioKeys = append(ioKeys, r.key)
+				if r.local != nil {
+					ioDrop[r.local] = true
 				}
 			}
-			if shape {
-				for _, r := range loopClauses[:n-1] {
-					ioKeys = append(ioKeys, r.key)
-					if r.local != nil {
-						ioDrop[r.local] = true
-					}
-				}
-				ioPrefixNullCond = last.local
-				ioDrop[last.local] = true
-				loopClauses = nil
-				ioRange = false
-			}
+			ioRangeCol, loopClauses = len(eq), loopClauses[len(eq):]
 		}
 		for i, c := range loopClauses {
 			if ioRange && c.nullTest != IndexNullTestNone {
 				ioCondOrder = append(ioCondOrder, IndexCondNullTest)
 				// M0148-0001c3a: the leading column's NullTest index qual.
-				if c.indexCol != 0 || p.RequiredOuter != 0 || p.IndexSkipPrefix != 0 {
+				if c.indexCol != len(ioKeys) || p.IndexSkipPrefix != 0 {
 					panic(fmt.Sprintf("createPlan: index-only PathIndexScan on %s carries a misplaced NullTest clause", p.IndexInfo.Name))
 				}
 				if ioNullTest != IndexNullTestNone {
@@ -508,8 +497,8 @@ func createIndexScanPlan(p *Path) Node {
 				continue
 			}
 			if ioRange {
-				if c.indexCol != ioSkipCol || c.key == nil || p.RequiredOuter != 0 || p.IndexSkipPrefix != 0 {
-					panic(fmt.Sprintf("createPlan: index-only PathIndexScan on %s: clause %d is not a leading-column bound",
+				if c.indexCol != ioRangeCol || c.key == nil || p.RequiredOuter != 0 && len(ioKeys) == 0 || p.IndexSkipPrefix != 0 {
+					panic(fmt.Sprintf("createPlan: index-only PathIndexScan on %s: clause %d is not a bound on its column",
 						p.IndexInfo.Name, i))
 				}
 				if c.redundantBound {
@@ -606,26 +595,11 @@ func createIndexScanPlan(p *Path) Node {
 			LockParentOID:         id.lockParentOID,
 			Index:                 p.IndexInfo,
 			Covered:               append([]catalog.Column(nil), p.IndexOnlyCovered...),
+			Unread:                p.IndexOnlyUnread,
 			schema:                schema,
 			Backward:              backward,
 			PrivilegeCheckRole:    id.privilegeCheckRole,
 			PrivilegeCheckRoleSet: id.privilegeCheckRoleSet,
-		}
-		if ioPrefixNullCond != nil {
-			// Cond reads the scan's output row: re-point the NullTest's
-			// column at the covered column of the same name.
-			cond, ok := CloneExprReplacingColumnRefs(ioPrefixNullCond, func(cr *ColumnRef) Expr {
-				for i, sc := range schema {
-					if sc.Name == cr.Name {
-						return &ColumnRef{pos: cr.pos, Index: i, Name: sc.Name, Type: sc.Type, SourceTableIdx: sc.SourceTableIdx}
-					}
-				}
-				return nil
-			})
-			if !ok || cond == nil {
-				panic(fmt.Sprintf("createPlan: index-only scan on %s: NullTest column not covered", p.IndexInfo.Name))
-			}
-			ios.Cond = cond
 		}
 		// Key vs Keys as on the plain scan below; the executor pads a short
 		// prefix (operators_indexonly.go lookupKeys).
@@ -638,6 +612,9 @@ func createIndexScanPlan(p *Path) Node {
 			}
 			ios.LowKey, ios.LowOp, ios.HighKey, ios.HighOp = ioLow, ioLowOp, ioHigh, ioHighOp
 		case ioRange:
+			if len(ioKeys) > 0 {
+				ios.Keys = ioKeys
+			}
 			ios.LowKey, ios.LowOp, ios.HighKey, ios.HighOp = ioLow, ioLowOp, ioHigh, ioHighOp
 			ios.TrailingSAOP = ioTrailing
 			ios.SkipPrefix = ioSkipCol

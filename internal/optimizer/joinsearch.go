@@ -602,6 +602,9 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			// method still won on cost (M0145-0029 follow-up).
 			p.DisabledNodes = prebuiltLeafDisabledNodes(cp, leaf)
 		}
+		if so, _ := appendRelLeafNode(leaf); so != nil {
+			p.DisabledNodes, p.disabledBelow = prebuiltLeafDisabledNodes(cp, leaf), true
+		}
 		if ri.lateral != 0 {
 			// PG's subquery scan path with required_outer = lateral_relids.
 			p.RequiredOuter, p.ParallelSafe = ri.lateral, false
@@ -649,7 +652,8 @@ func appendRelSeqScanCost(cp costParams, leaf Node, rel *RelOptInfo) (Cost, bool
 			c.Startup = mc.Startup
 		}
 		c.Total += mc.Total
-		scan.setPlanCost(PlanCost{StartupCost: mc.Startup, TotalCost: mc.Total, PlanRows: tuples, PlanWidth: TupleWidth(scan.Output())})
+		scan.setPlanCost(PlanCost{StartupCost: mc.Startup, TotalCost: mc.Total, PlanRows: tuples, PlanWidth: TupleWidth(scan.Output()),
+			Disabled: !cp.enableSeqScan})
 	}
 	// The Append's rows are the members' rows summed — the rel's own size
 	// (set_append_rel_size).
@@ -1138,6 +1142,12 @@ func prebuiltLeafDisabledNodes(cp costParams, leaf Node) int {
 		return disabledNodesFor(!cp.enableIndexScan)
 	case *BitmapHeapScan:
 		return disabledNodesFor(!cp.enableBitmapScan)
+	case *SetOp: // cost_append adds up those of the members
+		disabled := 0
+		for _, m := range unionAllMembers(n) {
+			disabled += prebuiltLeafDisabledNodes(cp, memberScanRoot(m))
+		}
+		return disabled
 	}
 	return 0
 }

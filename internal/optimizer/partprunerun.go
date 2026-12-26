@@ -190,11 +190,11 @@ func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPr
 			n = AppendMembers(x)[0]
 		case *IndexScan:
 			add(x.Cond, x)
-			clauses = append(clauses, probeClauses(x.Index, x.SkipPrefix, x.Key, x.Keys, x.RangePrefix, x.LowKey, x.HighKey, x.LowOp, x.HighOp, tbl)...)
+			clauses = append(clauses, probeClauses(x.Index, x.SkipPrefix, x.Key, x.Keys, x.RangePrefix, x.boundColumn(), x.LowKey, x.HighKey, x.LowOp, x.HighOp, tbl)...)
 			n = nil
 		case *IndexOnlyScan:
 			add(x.Cond, x)
-			clauses = append(clauses, probeClauses(x.Index, x.SkipPrefix, x.Key, x.Keys, nil, x.LowKey, x.HighKey, x.LowOp, x.HighOp, tbl)...)
+			clauses = append(clauses, probeClauses(x.Index, x.SkipPrefix, x.Key, x.Keys, nil, x.boundColumn(), x.LowKey, x.HighKey, x.LowOp, x.HighOp, tbl)...)
 			n = nil
 		case *BitmapHeapScan:
 			add(x.Cond, x)
@@ -322,8 +322,25 @@ func columnNamed(tbl *catalog.Table, name string) int {
 	return -1
 }
 
+// boundColumn is the column of the index that LowKey and HighKey are on: behind the
+// equalities, the array and the columns that a skip scan goes through.
+func (n *IndexScan) boundColumn() int {
+	return boundColumn(len(n.RangePrefix), len(n.SAOPKeys) > 0, n.SkipPrefix)
+}
+
+func (n *IndexOnlyScan) boundColumn() int {
+	return boundColumn(len(n.Keys), len(n.SAOPKeys) > 0, n.SkipPrefix)
+}
+
+func boundColumn(equalities int, array bool, skipped int) int {
+	if array {
+		equalities++
+	}
+	return skipped + equalities
+}
+
 // probeClauses are the comparisons an index scan makes with its keys.
-func probeClauses(idx *catalog.Index, skip int, key Expr, keys, prefix []Expr, low, high Expr, lowOp, highOp parser.OpCode, tbl *catalog.Table) []Expr {
+func probeClauses(idx *catalog.Index, skip int, key Expr, keys, prefix []Expr, rangeCol int, low, high Expr, lowOp, highOp parser.OpCode, tbl *catalog.Table) []Expr {
 	var out []Expr
 	add := func(i int, op parser.OpCode, v Expr) {
 		if v == nil || idx == nil || i >= len(idx.Columns) {
@@ -347,8 +364,8 @@ func probeClauses(idx *catalog.Index, skip int, key Expr, keys, prefix []Expr, l
 	if highOp != parser.OpLt {
 		highOp = parser.OpLe
 	}
-	add(len(prefix), lowOp, low)
-	add(len(prefix), highOp, high)
+	add(rangeCol, lowOp, low)
+	add(rangeCol, highOp, high)
 	return out
 }
 
