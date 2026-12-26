@@ -85,7 +85,11 @@ func (Routine) BeginForeignScan(ctx *executor.Context, scan *optimizer.ForeignSc
 	// The user is found now, and not when planning, as the plan does not have to
 	// be made by the role that runs it.
 	user := ctx.FdwUserOID(scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet)
-	conn, err := GetConnectionFor(ctx, scan.Server.OID, user, false)
+	um, err := userMapping(ctx, scan.Server.OID, user)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := getConnection(ctx, um, false, scan.Async)
 	if err != nil {
 		return nil, err
 	}
