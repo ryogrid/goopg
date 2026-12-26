@@ -38,6 +38,8 @@ func TestTruncateClearsFSMEntries(t *testing.T) {
 	rel := ctx.Catalog.RelFileNode(tbl)
 
 	seedItems(t, ctx, tbl)
+	// An INSERT enters its page only when it leaves it; VACUUM does it at once.
+	ctx.FSM.RecordFreeSpace(rel, 0, 4000)
 
 	// Sanity: pre-truncate, FSM has at least one block recorded.
 	if blk, ok := ctx.FSM.GetPageWithFreeSpace(rel, 1); !ok {

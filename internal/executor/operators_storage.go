@@ -6884,6 +6884,7 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 	// put the tuple on a page that held none — heap_multi_insert's
 	// starting_with_empty_page, which the bulk path's page plan reads.
 	appendedToEmpty := false
+	onTarget := false
 	tryAppendToBlock := func(blk storage.BlockNumber, reserve int) (bool, error) {
 		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 		if err != nil {
@@ -6923,8 +6924,10 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 		if lineSlot, err := storage.PageAddMarshaledTuple(slot.Page(), tupleBytes); err == nil {
 			appendedToEmpty = wasEmpty
 			derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
-			// Update FSM with remaining free space (M0046-0003).
-			if ctx.FSM != nil {
+			// Update FSM with remaining free space (M0046-0003). Not for the
+			// session's own target page: other sessions would come to it, and it
+			// is entered when the session leaves it (hio.c).
+			if ctx.FSM != nil && !onTarget {
 				ctx.FSM.RecordFreeSpaceForPage(rel, blk, slot.Page())
 			}
 			// Clear VM: page was modified, no longer ALL_VISIBLE (M0046-0004).
@@ -6969,6 +6972,26 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 		err := bs.place(ctx, targetFreeSpace, tryAppendToBlock, func() bool { return appendedToEmpty })
 		return ptr, err
 	}
+	defer func() {
+		if ptr.Offset != 0 {
+			ctx.FSM.SetTargetBlock(rel, ctx.ProcNum, ptr.Block)
+		}
+	}()
+	target, haveTarget := ctx.FSM.TargetBlock(rel, ctx.ProcNum)
+	if haveTarget {
+		n, err := ctx.Pool.NBlocks(rel)
+		if err != nil {
+			return ptr, err
+		}
+		if haveTarget = target < n; haveTarget {
+			onTarget = true
+			appended, err := tryAppendToBlock(target, targetFreeSpace)
+			onTarget = false
+			if err != nil || appended {
+				return ptr, err
+			}
+		}
+	}
 	if fsmBlk, ok := selectFSMCandidatePage(ctx.FSM, ctx.Pool, rel, minFreeBytes); ok {
 		appended, err := tryAppendToBlock(fsmBlk, targetFreeSpace)
 		if err != nil {
@@ -6981,12 +7004,13 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 		// tryAppendToBlock above; fall through to normal path.
 	}
 
-	// Try the last existing block first.
+	// Try the last existing block, but only without a target block (hio.c): it is
+	// the page of another session otherwise.
 	nBlocks, err := ctx.Pool.NBlocks(rel)
 	if err != nil {
 		return ptr, err
 	}
-	if nBlocks > 0 {
+	if nBlocks > 0 && !haveTarget {
 		appended, err := tryAppendToBlock(nBlocks-1, targetFreeSpace)
 		if err != nil {
 			return ptr, err
@@ -7028,7 +7052,7 @@ loop:
 	if err != nil {
 		return ptr, err
 	}
-	if nBlocks > 0 {
+	if nBlocks > 0 && !haveTarget {
 		appended, err := tryAppendToBlock(nBlocks-1, targetFreeSpace)
 		if err != nil {
 			return ptr, err
@@ -7083,10 +7107,8 @@ loop:
 		return ptr, err
 	}
 	derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
-	// New page: record its free space in the FSM (M0046-0003).
-	if ctx.FSM != nil {
-		ctx.FSM.RecordFreeSpaceForPage(rel, blk, slot.Page())
-	}
+	// The new page is this session's target block and not entered into the FSM
+	// before the session leaves it (hio.c).
 	// New page starts dirty — not ALL_VISIBLE (M0046-0004).
 	if ctx.VM != nil {
 		ctx.VM.ClearBlockNoWAL(rel, blk)

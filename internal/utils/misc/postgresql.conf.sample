@@ -103,7 +103,7 @@
 
 #bgwriter_delay = 200                   # 10-10000 ms between rounds
 #bgwriter_lru_maxpages = 100            # 0-1000 max buffers written/round, 0 disables
-#bgwriter_lru_multiplier = 2.0          # 0-10.0 multiplier on buffers scanned/round
+#bgwriter_lru_multiplier = 2            # 0-10.0 multiplier on buffers scanned/round
 #bgwriter_flush_after = 64              # 0-256 pages; 0 disables writeback
                                         # (SIGHUP to apply)
 

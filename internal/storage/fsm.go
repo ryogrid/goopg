@@ -45,7 +45,49 @@ type FSM struct {
 	// remove if they are no longer in pages.
 	dirty map[fsmKey]bool
 	// noSync mirrors fsync = off.
-	noSync atomic.Bool
+	noSync  atomic.Bool
+	targets sync.Map // fsmKey -> *fsmTargets
+}
+
+// fsmTargets holds for each backend the block that took its last tuple, plus 1
+// (smgr_targblock). Backends with the same slot share it: it is a hint only.
+type fsmTargets [64]atomic.Uint32
+
+// TargetBlock is RelationGetTargetBlock for the backend procNum: each session
+// fills a page of its own, and needs no search for each row. The caller checks
+// that the block exists.
+func (f *FSM) TargetBlock(rel RelFileNode, procNum int32) (BlockNumber, bool) {
+	if f == nil {
+		return 0, false
+	}
+	t, ok := f.targets.Load(fsmKeyFor(rel))
+	if !ok {
+		return 0, false
+	}
+	blk := t.(*fsmTargets)[uint32(procNum)%64].Load()
+	return BlockNumber(blk - 1), blk != 0
+}
+
+// SetTargetBlock is RelationSetTargetBlock.
+func (f *FSM) SetTargetBlock(rel RelFileNode, procNum int32, blk BlockNumber) {
+	if f == nil {
+		return
+	}
+	key := fsmKeyFor(rel)
+	t, ok := f.targets.Load(key)
+	if !ok {
+		t, _ = f.targets.LoadOrStore(key, new(fsmTargets))
+	}
+	if slot := &t.(*fsmTargets)[uint32(procNum)%64]; slot.Load() != uint32(blk)+1 {
+		slot.Store(uint32(blk) + 1)
+	}
+}
+
+// ForgetTargetBlocks lets the sessions search again: VACUUM has found space.
+func (f *FSM) ForgetTargetBlocks(rel RelFileNode) {
+	if f != nil {
+		f.targets.Delete(fsmKeyFor(rel))
+	}
 }
 
 func (f *FSM) touchLocked(key fsmKey) {
@@ -401,6 +443,7 @@ func (f *FSM) DropRelation(rel RelFileNode) {
 }
 
 func (f *FSM) forgetLocked(key fsmKey) {
+	f.targets.Delete(key)
 	delete(f.pages, key)
 	delete(f.chunkMax, key)
 	delete(f.trees, key)
