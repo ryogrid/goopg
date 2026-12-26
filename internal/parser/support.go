@@ -24,11 +24,11 @@ type qname struct {
 	pos   int // absolute offset of the FIRST part
 }
 
-// distinctInfo carries opt_all_distinct's result (upstream splits this into
-// opt_all_clause + distinct_clause; see pg_grammar.y note).
-type distinctInfo struct {
+// selectHead is what stands between SELECT and INTO or FROM.
+type selectHead struct {
 	distinct bool
-	on       []Expr // DISTINCT ON list (P1.3)
+	on       []Expr // DISTINCT ON list
+	targets  []ResTarget
 }
 
 // columnRefFromParts interprets 1..3 parts as column / table.column /
@@ -890,7 +890,7 @@ func typedLitParts(s string) (typ, val string) {
 }
 
 // partFrameBound / partFrameExtent / partFrameExcl are grammar carriers for
-// window frame clauses (support-carrier pattern: joinSpec, distinctInfo).
+// window frame clauses (support-carrier pattern: joinSpec, selectHead).
 type partFrameBound struct {
 	k   FrameBoundKind
 	off Expr

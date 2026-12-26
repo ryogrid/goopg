@@ -1132,7 +1132,7 @@ type SelectStmt struct {
 	With     *WithClause
 	Distinct bool
 	// DistinctOn holds the expression list from DISTINCT ON (expr [, ...]).
-	// When non-nil, s.Distinct is also true. The planner resolves these
+	// When non-nil, s.Distinct is false. The planner resolves these
 	// expressions to surface unknown-column errors. M0097-regress.
 	DistinctOn []Expr
 	Targets    []ResTarget
