@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # TPC-H Q18 at scale factor 1 on one machine and on two: goopg as coordinator, PostgreSQL servers with
-# postgres_fdw behind it, orders and lineitem hash partitioned over them. See README.md.
+# postgres_fdw behind it, orders and lineitem hash partitioned over them. The *_repl steps repeat the
+# comparison with customer on both machines, so that a whole partition of Q18 is a view on its shard
+# and the coordinator holds only the catalog. See README.md.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 usage() {
 	cat >&2 <<'U'
-usage: demo_q18.sh all | start | load | calibrate | setup | plans | run | stop | drop
+usage: demo_q18.sh all | start | load | calibrate | setup | plans | run | repl | calibrate_repl | setup_repl | plans_repl | run_repl | stop | drop
 
   all        every step from start to run, which can also be called one by one
   start      a PostgreSQL server and a goopg coordinator on this machine
@@ -15,6 +17,11 @@ usage: demo_q18.sh all | start | load | calibrate | setup | plans | run | stop |
   setup      copy these partitions to the other machine; the tables of the coordinator
   plans      EXPLAIN (ANALYZE, VERBOSE) of the query, on one machine and on two
   run        the times of both, in turns, and a comparison of their rows
+  repl       calibrate_repl, setup_repl, plans_repl and run_repl; needs start and load first
+  calibrate_repl  like calibrate, for the query of one partition with customer on both machines
+  setup_repl copy the partitions and customer to the other machine; old and repl schemas
+  plans_repl the plans of the repl query on one machine and on two, and of one partition
+  run_repl   the times of one/two machines, with and without customer on both, in turns
   stop       stop the two local servers
   drop       stop, remove their directories, and drop the database on the other machine
 
@@ -28,6 +35,7 @@ environment
   MAXKEY           orders up to this key; 6000000 is scale factor 1 (6000000)
   PARTS            number of partitions; each has a connection and a process of its own (16)
   REMOTE_PARTS     partitions for the other machine, instead of what calibrate finds
+  REMOTE_PARTS_REPL  the same for the repl steps, instead of what calibrate_repl finds
   RUNS             measured runs of each configuration (15)
   PGBIN            bin directory of PostgreSQL 18 with postgres_fdw; built from ./postgres if not set
   GOOPG            the goopg binary; built from this tree if not set
@@ -109,6 +117,17 @@ q18_shards="with big as materialized (
 select c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, qty as sum
 from big, customer where c_custkey = o_custkey and c_custkey = any (array(select o_custkey from big))
 order by o_totalprice desc, o_orderdate limit 100"
+# With customer on both machines the whole of Q18 for one partition is a view on its shard (q18_r, made by
+# setup_repl), and the coordinator only merges the rows of the partitions and takes the first 100. Its one
+# table, q18_parts, is partitioned by o_orderkey over those views; goopg holds no rows at all. The
+# MATERIALIZED CTE keeps the sort and the limit out of the scans, so the partitions are an Append of
+# asynchronous foreign scans that run at the same time; without it the planner may put a Merge Append
+# under the sort and fetch the partitions one after the other. The rows fetched are the same either way
+# (every row of every view), and this is the form the calibrate_repl probe measures one partition of.
+q18_repl="with big as materialized (
+  select c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, qty from q18_parts)
+select c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, qty as sum
+from big order by o_totalprice desc, o_orderdate limit 100"
 settings="set enable_partitionwise_join = on; set enable_partitionwise_aggregate = on;"
 # For PostgreSQL without a coordinator: as many processes as the coordinator uses, by parallel query.
 settings_alone="$settings set work_mem = '64MB'; set max_parallel_workers_per_gather = $PARTS; set max_parallel_workers = $PARTS; set parallel_setup_cost = 0; set min_parallel_table_scan_size = 0;"
@@ -218,6 +237,56 @@ to_remote() { # to_remote PARTITION, if it is not there yet
 	finish_partition "$1" | remote_pg -f -
 }
 
+require_loaded() { # the repl steps build on start and load; they do not repeat them
+	# load is done only when its last steps ran: the primary key of customer, the order_qty view and
+	# analyzed row counts; a load that stopped half way leaves tables that look ready and are not
+	pg_isready -q -h 127.0.0.1 -p "$PG_PORT" && pg_isready -q -h 127.0.0.1 -p "$COORD_PORT" &&
+		[ "$(local_pg -At -c "select to_regclass('customer') is not null and to_regclass('orders_$last') is not null
+			and to_regclass('order_qty') is not null
+			and exists (select 1 from pg_index where indrelid = to_regclass('customer') and indisprimary)
+			and coalesce((select reltuples > 0 from pg_class where oid = to_regclass('orders')), false)
+			and coalesce((select reltuples > 0 from pg_class where oid = to_regclass('customer')), false)" 2>/dev/null)" = t ] ||
+		die "the local servers and their data are missing or load did not finish: run demo_q18.sh start and demo_q18.sh load first"
+}
+require_repl_schemas() { # plans_repl and run_repl read what setup_repl made, all four schemas of it
+	local got want="4|$PARTS|$PARTS|$PARTS|$PARTS|$PARTS|$PARTS"
+	got=$(coord -At -F'|' -c "select
+		(select count(*) from pg_namespace where nspname in ('one_machine', 'two_machines', 'one_machine_repl', 'two_machines_repl')),
+		(select count(*) from pg_inherits i join pg_class p on p.oid = i.inhparent join pg_namespace s on s.oid = p.relnamespace where s.nspname = 'one_machine' and p.relname = 'orders'),
+		(select count(*) from pg_inherits i join pg_class p on p.oid = i.inhparent join pg_namespace s on s.oid = p.relnamespace where s.nspname = 'one_machine' and p.relname = 'order_qty'),
+		(select count(*) from pg_inherits i join pg_class p on p.oid = i.inhparent join pg_namespace s on s.oid = p.relnamespace where s.nspname = 'two_machines' and p.relname = 'orders'),
+		(select count(*) from pg_inherits i join pg_class p on p.oid = i.inhparent join pg_namespace s on s.oid = p.relnamespace where s.nspname = 'two_machines' and p.relname = 'order_qty'),
+		(select count(*) from pg_inherits i join pg_class p on p.oid = i.inhparent join pg_namespace s on s.oid = p.relnamespace where s.nspname = 'one_machine_repl' and p.relname = 'q18_parts'),
+		(select count(*) from pg_inherits i join pg_class p on p.oid = i.inhparent join pg_namespace s on s.oid = p.relnamespace where s.nspname = 'two_machines_repl' and p.relname = 'q18_parts')" 2>/dev/null) || got=
+	[ "$got" = "$want" ] ||
+		die "the coordinator does not have the four schemas with $PARTS partitions each (schemas|partitions: ${got:-none}): run demo_q18.sh setup_repl first"
+}
+customer_to_remote() { # the whole customer table on the other machine too, if it is not the same there yet
+	local here there
+	here=$(local_pg -At -F'|' -c "select count(*), coalesce(sum(c_custkey), 0) from customer")
+	there=$(remote_pg -At -F'|' -c "select count(*), coalesce(sum(c_custkey), 0) from customer" 2>/dev/null) || there=
+	if [ "$there" = "$here" ]; then
+		# the same rows are not enough: without the primary key the join of a partition is another plan
+		[ "$(remote_pg -At -c "select exists (select 1 from pg_index where indrelid = to_regclass('customer') and indisprimary)")" = t ] ||
+			remote_pg -c "alter table customer add primary key (c_custkey)" -c "vacuum analyze customer"
+		return 0
+	fi
+	# cascade also takes the q18 views that read customer; they are made again after this
+	PGOPTIONS='-c client_min_messages=warning' remote_pg -c "drop table if exists customer cascade" -c "create table customer ($customer)"
+	local_pg -c "copy customer to stdout" | remote_pg -c "copy customer from stdin"
+	remote_pg -c "alter table customer add primary key (c_custkey)" -c "vacuum analyze customer"
+}
+q18_view() { # q18_view PARTITION: the whole of Q18 for one partition, where its rows and customer are
+	echo "create or replace view q18_$1 as
+select c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, qty
+from orders_$1 join order_qty_$1 on o_orderkey = l_orderkey and qty > 300
+join customer on c_custkey = o_custkey;"
+}
+q18_views_here() {
+	local r
+	for ((r = 0; r < PARTS; r++)); do q18_view "$r"; done | local_pg -f -
+}
+
 # What postgres_fdw sends for one partition, by as many clients at a time as the machine gets partitions. The query
 # is ready when the slower machine is. The coordinator opens the transactions on its
 # connections one after the other, so each partition on the other machine costs a round trip on top.
@@ -239,17 +308,38 @@ calibrate() {
 		close c;
 		commit;
 	Q
+	calibrate_loop partition.sql remote_parts
+}
+calibrate_repl() {
+	find_pg
+	require_loaded
+	say "measuring both machines with one partition of the repl query (1/$PARTS of the rows, customer on both)"
+	remote_database
+	to_remote "$last"
+	customer_to_remote
+	q18_views_here
+	q18_view "$last" | remote_pg -f -
+	cat >"$WORK/partition_repl.sql" <<-Q
+		begin;
+		declare c cursor for select c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, qty from q18_$last;
+		fetch 1000 from c;
+		close c;
+		commit;
+	Q
+	calibrate_loop partition_repl.sql remote_parts_repl
+}
+calibrate_loop() { # calibrate_loop SCRIPT CHOSEN-FILE: the split with the smallest time of the slower machine
 	echo "select 1;" >"$WORK/trip.sql"
 	local w here_ms there_ms ms trip best=0 best_ms='' slower=0
 	local l=(-h 127.0.0.1 -p "$PG_PORT" -U postgres postgres) o=(-h "$rhost" -p "$rport" -U "$REMOTE_USER" "$REMOTE_DB")
-	milliseconds 1 4 partition.sql "${l[@]}" >/dev/null # into the cache
-	milliseconds 1 4 partition.sql "${o[@]}" >/dev/null
+	milliseconds 1 4 "$1" "${l[@]}" >/dev/null # into the cache
+	milliseconds 1 4 "$1" "${o[@]}" >/dev/null
 	trip=$(milliseconds 1 100 trip.sql "${o[@]}")
 	echo "a round trip to the other machine takes $trip ms"
 	printf '%24s | %10s | %22s | %s\n' "partitions here + there" "here (ms)" "there + trips (ms)" "the slower one (ms)"
 	for ((w = 0; w <= last && slower < 2; w++)); do
-		here_ms=$(milliseconds $((PARTS - w)) 3 partition.sql "${l[@]}") there_ms=0
-		[ "$w" = 0 ] || there_ms=$(milliseconds "$w" 3 partition.sql "${o[@]}")
+		here_ms=$(milliseconds $((PARTS - w)) 3 "$1" "${l[@]}") there_ms=0
+		[ "$w" = 0 ] || there_ms=$(milliseconds "$w" 3 "$1" "${o[@]}")
 		ms=$(awk -v a="$here_ms" -v b="$there_ms" -v t="$trip" -v w="$w" 'BEGIN { b += w * t; print (a > b ? a : b) }')
 		printf '%19d + %2d | %10.1f | %10.1f + %9s | %.1f\n' $((PARTS - w)) "$w" "$here_ms" "$there_ms" \
 			"$(awk -v t="$trip" -v w="$w" 'BEGIN { printf "%.1f", w * t }')" "$ms"
@@ -257,7 +347,7 @@ calibrate() {
 		# from here on the other machine decides, and more partitions make it only slower
 		if awk -v a="$ms" -v b="$here_ms" 'BEGIN { exit !(a > b) }'; then slower=$((slower + 1)); fi
 	done
-	echo "$best" >"$WORK/remote_parts"
+	echo "$best" >"$WORK/$2"
 	echo "chosen: $((PARTS - best)) partitions here, $best on the other machine"
 }
 remote_parts() {
@@ -267,32 +357,55 @@ remote_parts() {
 	echo "$n"
 }
 
-coordinator_tables() { # coordinator_tables PARTITIONS-OF-THE-OTHER-MACHINE
+remote_parts_repl() {
+	local n=${REMOTE_PARTS_REPL:-}
+	[ -n "$n" ] || n=$(cat "$WORK/remote_parts_repl" 2>/dev/null) || die "calibrate_repl first, or set REMOTE_PARTS_REPL"
+	[[ $n =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -lt "$PARTS" ] || die "$n of $PARTS partitions on the other machine: nothing to compare"
+	echo "$n"
+}
+
+coordinator_servers() { # a server is one connection, and that runs one query at a time: each partition has its own
 	# Planning with use_remote_estimate would cost some round trips per partition. Without it the planner does not know
 	# that a row fetched is dearer than one joined on the shard, unless fdw_tuple_cost says so.
-	local r s t at options="async_capable 'true', parallel_commit 'true', fdw_tuple_cost '10'"
-	echo "create extension if not exists postgres_fdw; drop schema if exists one_machine, two_machines cascade;"
-	for ((r = 0; r < PARTS; r++)); do # a server is one connection, and that runs one query at a time: each partition has its own
+	local r options="async_capable 'true', parallel_commit 'true', fdw_tuple_cost '10'"
+	for ((r = 0; r < PARTS; r++)); do
 		echo "drop server if exists here_$r, there_$r cascade;"
 		echo "create server here_$r foreign data wrapper postgres_fdw options (host '127.0.0.1', port '$PG_PORT', dbname 'postgres', $options);"
 		echo "create user mapping for current_user server here_$r options (user 'postgres');"
 		echo "create server there_$r foreign data wrapper postgres_fdw options (host $(literal "$rhost"), port '$rport', dbname '$REMOTE_DB', $options);"
 		echo "create user mapping for current_user server there_$r options (user $(literal "$REMOTE_USER"));"
 	done
-	for s in one_machine two_machines; do
-		echo "create schema $s; set search_path = $s;"
-		echo "create table orders ($orders) partition by hash (o_orderkey);"
-		echo "create table lineitem ($lineitem) partition by hash (l_orderkey);"
-		echo "create table order_qty (l_orderkey numeric not null, qty numeric) partition by hash (l_orderkey);" # over the views
-		echo "create foreign table customer ($customer) server here_0 options (schema_name 'public');"
-		for ((r = 0; r < PARTS; r++)); do
-			at=here
-			[ $s = one_machine ] || [ "$r" -lt $((PARTS - $1)) ] || at=there
-			for t in orders lineitem order_qty; do
-				echo "create foreign table ${t}_${r}_$at partition of $t for values with (modulus $PARTS, remainder $r) server ${at}_$r options (schema_name 'public', table_name '${t}_$r');"
-			done
+}
+coordinator_schema() { # coordinator_schema SCHEMA PARTITIONS-OF-THE-OTHER-MACHINE: orders, lineitem, order_qty, customer here
+	local r t at
+	echo "create schema $1; set search_path = $1;"
+	echo "create table orders ($orders) partition by hash (o_orderkey);"
+	echo "create table lineitem ($lineitem) partition by hash (l_orderkey);"
+	echo "create table order_qty (l_orderkey numeric not null, qty numeric) partition by hash (l_orderkey);" # over the views
+	echo "create foreign table customer ($customer) server here_0 options (schema_name 'public');"
+	for ((r = 0; r < PARTS; r++)); do
+		at=here
+		[ "$1" = one_machine ] || [ "$r" -lt $((PARTS - $2)) ] || at=there
+		for t in orders lineitem order_qty; do
+			echo "create foreign table ${t}_${r}_$at partition of $t for values with (modulus $PARTS, remainder $r) server ${at}_$r options (schema_name 'public', table_name '${t}_$r');"
 		done
 	done
+}
+coordinator_schema_repl() { # coordinator_schema_repl SCHEMA PARTITIONS-OF-THE-OTHER-MACHINE: only q18_parts, over the q18 views
+	local r at
+	echo "create schema $1; set search_path = $1;"
+	echo "create table q18_parts (c_name varchar(25), c_custkey numeric, o_orderkey numeric, o_orderdate timestamp, o_totalprice numeric, qty numeric) partition by hash (o_orderkey);"
+	for ((r = 0; r < PARTS; r++)); do
+		at=here
+		[ "$1" = one_machine_repl ] || [ "$r" -lt $((PARTS - $2)) ] || at=there
+		echo "create foreign table q18_parts_${r}_$at partition of q18_parts for values with (modulus $PARTS, remainder $r) server ${at}_$r options (schema_name 'public', table_name 'q18_$r');"
+	done
+}
+coordinator_tables() { # coordinator_tables PARTITIONS-OF-THE-OTHER-MACHINE
+	echo "create extension if not exists postgres_fdw; drop schema if exists one_machine, two_machines cascade;"
+	coordinator_servers
+	coordinator_schema one_machine "$1"
+	coordinator_schema two_machines "$1"
 }
 setup() {
 	find_pg
@@ -315,6 +428,45 @@ setup() {
 	wait_all "${pids[@]}"
 	echo "schema one_machine:  $PARTS partitions on this machine"
 	echo "schema two_machines: $((PARTS - n)) partitions on this machine, $n on $rhost"
+}
+
+setup_repl() {
+	find_pg
+	require_loaded
+	local n r pids=()
+	n=$(remote_parts_repl)
+	say "copying $n of $PARTS partitions and customer to $REMOTE; the tables of the coordinator, old and repl"
+	remote_database
+	for ((r = PARTS - n; r < PARTS; r++)); do
+		to_remote "$r" &
+		pids+=($!)
+		[ ${#pids[@]} -lt 4 ] || { wait_all "${pids[@]}"; pids=(); }
+	done
+	[ ${#pids[@]} = 0 ] || wait_all "${pids[@]}"
+	customer_to_remote
+	q18_views_here
+	for ((r = PARTS - n; r < PARTS; r++)); do q18_view "$r"; done | remote_pg -f -
+	# two_machines is rebuilt at the split calibrate_repl chose, so that old and repl differ only in
+	# where customer is and what the coordinator is asked; one_machine does not depend on the split
+	{
+		echo "create extension if not exists postgres_fdw; drop schema if exists one_machine, two_machines, one_machine_repl, two_machines_repl cascade;"
+		coordinator_servers
+		coordinator_schema one_machine "$n"
+		coordinator_schema two_machines "$n"
+		coordinator_schema_repl one_machine_repl "$n"
+		coordinator_schema_repl two_machines_repl "$n"
+	} | PGOPTIONS='-c client_min_messages=warning' coord -f -
+	pids=()
+	for r in one_machine.orders one_machine.order_qty one_machine.customer two_machines.orders two_machines.order_qty two_machines.customer \
+		one_machine_repl.q18_parts two_machines_repl.q18_parts; do
+		coord -c "analyze $r" &
+		pids+=($!)
+	done
+	wait_all "${pids[@]}"
+	echo "schema one_machine:       $PARTS partitions here, customer here"
+	echo "schema two_machines:      $((PARTS - n)) partitions here, $n on $rhost, customer here"
+	echo "schema one_machine_repl:  $PARTS partitions here, the view form on one machine"
+	echo "schema two_machines_repl: $((PARTS - n)) partitions here, $n on $rhost, customer on both machines"
 }
 
 plans() {
@@ -340,6 +492,29 @@ plans() {
 	local_pg -At -c "begin" -c "explain declare c cursor for ${q//@/0}"
 	say "PostgreSQL on the other machine for one partition"
 	remote_pg -At -c "begin" -c "explain declare c cursor for ${q//@/$last}"
+}
+
+plans_repl() {
+	find_pg
+	require_loaded
+	require_repl_schemas
+	local n s out
+	n=$(remote_parts_repl)
+	say "Q18 with customer on both machines, as the coordinator gets it"
+	echo "$q18_repl"
+	for s in one_machine_repl two_machines_repl; do
+		say "coordinator, $s (_here: on this machine, _there: on the other one; without the lines \"Output\")"
+		# the first run makes the connections and is not shown
+		out=$(coord -At -c "set search_path = $s" -c "$settings" -o /dev/null -c "$q18_repl" -c "\o" -c "explain (analyze, verbose, costs off) $q18_repl" |
+			sed '/^ *Output: /d')
+		printf '%s\n' "$out"
+		printf 'Async Foreign Scan nodes: %s of %s partitions\n' "$(printf '%s\n' "$out" | awk '/Async Foreign Scan/ { n++ } END { print n + 0 }')" "$PARTS"
+	done
+	say "PostgreSQL on this machine for one partition, the view q18_0"
+	local_pg -At -c "begin" -c "explain declare c cursor for select c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, qty from q18_0"
+	say "PostgreSQL on the other machine for one partition, the view q18_$last"
+	remote_pg -At -c "begin" -c "explain declare c cursor for select c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, qty from q18_$last"
+	echo "the split is $((PARTS - n)) partitions here, $n on $rhost"
 }
 
 summary() { # summary TITLE < milliseconds: a line for the table, and the median into fd 3
@@ -384,6 +559,73 @@ run() {
 		die "the other machine did not make the query faster this time; is one of them busy? $(uptime)"
 }
 
+config_times() { # config_times CONFIG TIMES: the times of one of the four, without the first round
+	# run_repl turns the order of the four by one each round, so a time belongs to the configuration
+	# (position + round) mod 4 of its round; the first round makes the connections and is not counted
+	awk -v c="$1" '/^Time:/ { n++; round = int((n - 1) / 4); pos = (n - 1) % 4
+		if (round >= 1 && (pos + round % 4) % 4 == c) print $2 }' "$2"
+}
+run_repl() {
+	find_pg
+	require_loaded
+	require_repl_schemas
+	local n i k c s async
+	local schemas=(one_machine two_machines one_machine_repl two_machines_repl)
+	local queries=("$q18_shards" "$q18_shards" "$q18_repl" "$q18_repl")
+	n=$(remote_parts_repl)
+	# the repl form is only the comparison it claims to be if every partition is fetched asynchronously;
+	# a plan that fetches them one after the other would be timed as if it were the view form
+	async=$(coord -At -c "set search_path = two_machines_repl" -c "$settings" -c "explain $q18_repl" |
+		awk '/Async Foreign Scan/ { n++ } END { print n + 0 }')
+	[ "$async" -ge "$PARTS" ] ||
+		die "two_machines_repl has $async Async Foreign Scan nodes for $PARTS partitions: the partitions would not be fetched at the same time, so the times would not compare what they claim; see plans_repl"
+	say "Q18, $RUNS runs of each of the four configurations in turns, after one round that is not counted"
+	mkdir -p "$WORK/repl-rows"
+	{
+		echo "$settings"
+		for ((i = 0; i <= RUNS; i++)); do
+			for ((k = 0; k < 4; k++)); do
+				c=$(((k + i) % 4))
+				printf 'set search_path = %s;\n\\o %s\n\\timing on\n%s;\n\\timing off\n\\o\n' \
+					"${schemas[$c]}" "$WORK/repl-rows/${schemas[$c]}.$i.rows" "${queries[$c]}"
+			done
+		done
+	} | coord -A -f - >"$WORK/repl.times"
+	{
+		echo "$settings_alone"
+		for ((i = 0; i <= RUNS; i++)); do
+			printf '\\o %s\n\\timing on\n%s;\n\\timing off\n\\o\n' "$WORK/repl-rows/plain.$i.rows" "$q18"
+		done
+	} | local_pg -A -f - >"$WORK/plain-repl.times"
+	for s in "${schemas[@]}"; do
+		for ((i = 0; i <= RUNS; i++)); do
+			cmp -s "$WORK/repl-rows/plain.$i.rows" "$WORK/repl-rows/$s.$i.rows" ||
+				die "$s gives other rows than PostgreSQL alone in round $i: diff $WORK/repl-rows/plain.$i.rows $WORK/repl-rows/$s.$i.rows"
+		done
+	done
+	head -6 "$WORK/repl-rows/two_machines_repl.$RUNS.rows"
+	echo "... $(tail -1 "$WORK/repl-rows/two_machines_repl.$RUNS.rows"), the same rows from all configurations, in every round"
+	{
+		printf '\n%-62s %8s %8s %8s\n' milliseconds median min max
+		awk '/^Time:/ && ++n > 1 { print $2 }' "$WORK/plain-repl.times" |
+			summary "PostgreSQL here alone, parallel, Q18 as in the specification"
+		config_times 0 "$WORK/repl.times" | summary "one machine:  coordinator, $PARTS partitions here, customer here"
+		config_times 1 "$WORK/repl.times" | summary "two machines: coordinator, $((PARTS - n)) here, $n there, customer here"
+		config_times 2 "$WORK/repl.times" | summary "one machine:  coordinator, $PARTS partitions here, view form"
+		config_times 3 "$WORK/repl.times" | summary "two machines: coordinator, $((PARTS - n)) here, $n there, customer on both"
+	} 3>"$WORK/medians-repl"
+	# slower is a result too, not a failure: the other machine may be busy, or customer here only may win
+	awk '{ a[NR] = $1 } END {
+		printf "\ntwo machines with customer on both are %.2f times as fast as two machines with customer here only,\n", a[3] / a[5]
+		printf "and %.2f times as fast as one machine with the view form\n", a[4] / a[5] }' "$WORK/medians-repl"
+}
+repl() {
+	calibrate_repl
+	setup_repl
+	plans_repl
+	run_repl
+}
+
 stop() {
 	find_pg
 	if [ -f "$WORK/coord/postmaster.pid" ]; then
@@ -394,7 +636,7 @@ stop() {
 }
 drop() {
 	stop
-	rm -rf "$WORK/coord" "$WORK/local" "$WORK/remote_parts"
+	rm -rf "$WORK/coord" "$WORK/local" "$WORK/remote_parts" "$WORK/remote_parts_repl"
 	case $(remote_admin -At -c "select shobj_description(oid, 'pg_database') from pg_database where datname = '$REMOTE_DB'") in
 	'demo_q18.sh '*) remote_admin -c "drop database $REMOTE_DB" ;;
 	esac
@@ -410,6 +652,6 @@ all)
 	plans
 	run
 	;;
-start | load | calibrate | setup | plans | run | stop | drop) "$1" ;;
+start | load | calibrate | setup | plans | run | repl | calibrate_repl | setup_repl | plans_repl | run_repl | stop | drop) "$1" ;;
 *) usage ;;
 esac

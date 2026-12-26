@@ -270,6 +270,83 @@ with 4 ms per round trip. The split was 6 + 10. **The Ryzen was busy with other 
 | coordinator, one machine | 817 | 479 | 1103 |
 | coordinator, two machines | 536 | 329 | 1068 |
 
+### Customer on both machines
+
+In the form above, `customer` lies only on the Ryzen, so the coordinator itself joins the
+orders found with `customer` (fetched through `here_0`, restricted to the custkeys found).
+`customer` cannot be co-located with `orders`: `orders` is partitioned by `o_orderkey`, but
+the join is on `o_custkey`. It can, however, be **replicated**: a full copy on both
+PostgreSQL servers lets every shard finish the whole query for its partition, customer join
+included, and the coordinator only merges. The `repl` subcommands of `demo_q18.sh` build and
+measure that variant:
+
+```bash
+bench/sharding/demo_q18.sh repl   # calibrate_repl, setup_repl, plans_repl, run_repl
+                                  # (assumes start and load have been done)
+```
+
+Each shard gets a view `q18_r`: `orders_r` joined with `order_qty_r` (`qty > 300`) and with
+the local `customer`. The goopg coordinator is then catalog-only in the strictest sense:
+schemas `one_machine_repl` and `two_machines_repl` hold nothing but `q18_parts`, a
+partitioned foreign table over the sixteen `q18_r` views, and the query is a materialized
+CTE over `q18_parts` that the coordinator merges, sorts and limits. `plans_repl` confirms
+the shape: 16 of 16 `Async Foreign Scan` nodes, and in the sampled partitions (`q18_0`, `q18_15`)
+the customer join is a primary-key index lookup.
+
+```text
+  coordinator, two machines, customer replicated (split 10 + 6)
+  Ryzen                                              Apple
+  psql --> goopg coordinator :5612                   PostgreSQL, db tpch_demo
+             schema two_machines_repl                  q18_r views, r = 10-15
+             q18_parts (catalog only:                  customer (full replica)
+             partitioned foreign table
+             over the q18_r views)
+             |-- 10 FDW connections (here_0..9)
+             |     --> PostgreSQL :5611 (Ryzen):
+             |           q18_r views, r = 0-9,
+             |           customer (original)
+             +-- 6 FDW connections (there_10..15) -- network -->
+                   q18_r views on the Apple machine,
+                   each joining its local customer copy
+             coordinator: merge, sort, limit only
+```
+
+Measured 2026-12-26 (evening, JST) at scale factor 1, with the Ryzen **idle** (load about
+0.2 before the runs), so these times are not comparable with the table above, which was
+taken at load 40. Calibration was redone with a probe over the new view (a cursor over
+`q18_15`): round trip 3.7 ms, and the split chosen was **10 here + 6 there** (probe
+slower-side times: 16+0: 175.3 ms, 10+6: 126.7 ms, 9+7: 138.4 ms, 8+8: 151.3 ms).
+
+15 runs of each configuration, the four coordinator configurations in rotating order
+(PostgreSQL alone in its own session); the rows were identical in every configuration
+and every round (54 rows). Medians in milliseconds, with run 1 min–max in parentheses:
+
+| configuration | run 1 | run 2 |
+|---|---|---|
+| PostgreSQL alone, Q18 as in the specification | 368 (353–396) | 371 |
+| coordinator, one machine (customer here) | 200 (180–250) | 186 |
+| coordinator, two machines 10+6 (customer here only) | 221 (195–287) | 223 |
+| coordinator, one machine, view form (`q18_parts`) | 188 (174–278) | 187 |
+| coordinator, two machines 10+6, customer on both | 221 (196–311) | 231 |
+
+Other splits, medians of 15 runs: at 12+4, customer here only 179, customer on both 177,
+one-machine view form 181, PostgreSQL alone 370; at 8+8, 261, 263, 179 and 375.
+
+What this shows, plainly:
+
+- **Replicating `customer` gains nothing measurable**: the difference is within the noise
+  and changes sign between runs (221 vs 221 ms, then 231 vs 223 ms). It removes the
+  coordinator-side customer join and the restricted fetch, but that was evidently not the
+  cost; the per-partition `lineitem` aggregate, which replication does not change, is the
+  likely dominant work.
+- **On an idle Ryzen, the second machine does not pay at the calibrated 10+6 split**; a
+  small remote share (12+4) is ahead of one machine within the noise, and 8+8 is much worse. The
+  second machine helped in the earlier table because the Ryzen was busy (load 40).
+- The calibration probe overestimates the remote share that pays: it chose 6 remote
+  partitions, while 4 was the best tried. A likely reason (not proven) is that the probe
+  hammers one partition with `pgbench` clients and does not include the coordinator's FDW
+  transaction setup and fetch round trips of the real query.
+
 ## What to expect
 
 PostgreSQL 18.3 as coordinator, at scale factor 0.05. The shard count and the machine layout
