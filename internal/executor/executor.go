@@ -937,6 +937,9 @@ func buildProjectNode(p *optimizer.Project, bound int, live []bool, scope *instr
 	pop := newProjectOp(p, child)
 	pop.live = live
 	pop.copyComputed = readsJoinCells(p.Child)
+	if so := unwrapSeqScanOp(child); so != nil && !scanBorrowDisabled {
+		so.borrowRows, pop.ownCells = true, true
+	}
 	if from, ok := asLateralBindable(child); ok && p.RowCopyWidth() >= 0 {
 		return maybeInstrument(p, rowCopyOp{pop, from}, scope), nil
 	}
@@ -1211,8 +1214,12 @@ func (tree *opTreeSlab) buildProject(p *optimizer.Project, bound int, live []boo
 	// Phase C.3: target expressions compiled into exprTreeSlab; projectState
 	// holds only compiled indices — no GC-traced *planner.Project or schema slice.
 	// Schema is pooled in opTreeSlab.schemas; projectState stores an int32 index.
+	ownCells := false
 	if so, ok := tree.ops[childIdx].state.(*seqScanOp); ok {
 		markProjectScanReads(p, so, live)
+		if !scanBorrowDisabled {
+			so.borrowRows, ownCells = true, true
+		}
 	}
 	targExprs := make([]int32, len(p.Targets))
 	for i, t := range p.Targets {
@@ -1226,7 +1233,7 @@ func (tree *opTreeSlab) buildProject(p *optimizer.Project, bound int, live []boo
 	tree.schemas = append(tree.schemas, p.Output())
 	return tree.add(OpNode{Kind: OpProject, childA: childIdx, childB: noChild,
 		state: &projectState{schemaIdx: schemaIdx, targExprs: targExprs, needsCTID: exprTreeUsesCTID(liveProjectTargets(p, live)...),
-			copyComputed: readsJoinCells(p.Child), ownNulls: p.OwnNulls}}), nil
+			copyComputed: readsJoinCells(p.Child), ownCells: ownCells, ownNulls: p.OwnNulls}}), nil
 }
 
 // BuildFast constructs an op-tree slab from plan and returns the slab and

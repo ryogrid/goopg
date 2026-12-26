@@ -265,23 +265,32 @@ func formatSortStatLine(st SortStat) string {
 }
 
 func formatBuffersLine(s *nodeStats) string {
-	if s.bufHit == 0 && s.bufRead == 0 && s.bufDirtied == 0 && s.bufWritten == 0 {
+	type count struct {
+		name string
+		n    int64
+	}
+	// Only positive counters are shown.
+	group := func(name string, counts ...count) string {
+		text := ""
+		for _, c := range counts {
+			if c.n > 0 {
+				text += fmt.Sprintf(" %s=%d", c.name, c.n)
+			}
+		}
+		if text != "" {
+			text = " " + name + text
+		}
+		return text
+	}
+	line := group("shared", count{"hit", s.bufHit}, count{"read", s.bufRead}, count{"dirtied", s.bufDirtied}, count{"written", s.bufWritten})
+	temp := group("temp", count{"read", s.tempRead}, count{"written", s.tempWritten})
+	if line != "" && temp != "" {
+		line += ","
+	}
+	if line += temp; line == "" {
 		return ""
 	}
-	parts := make([]string, 0, 4)
-	if s.bufHit > 0 {
-		parts = append(parts, fmt.Sprintf("hit=%d", s.bufHit))
-	}
-	if s.bufRead > 0 {
-		parts = append(parts, fmt.Sprintf("read=%d", s.bufRead))
-	}
-	if s.bufDirtied > 0 {
-		parts = append(parts, fmt.Sprintf("dirtied=%d", s.bufDirtied))
-	}
-	if s.bufWritten > 0 {
-		parts = append(parts, fmt.Sprintf("written=%d", s.bufWritten))
-	}
-	return "Buffers: shared " + strings.Join(parts, " ")
+	return "Buffers:" + line
 }
 
 // formatIOTimingsLine renders the upstream "I/O Timings: shared read=X.XXX
@@ -846,6 +855,45 @@ func emitHashNodeLine(rows *[]Row, label string, indent int, c optimizer.Node, s
 	}
 	*rows = append(*rows, Row{NewStringDatum(line)})
 	return indent + 3
+}
+
+// noteUsage keeps the counters of a projection or filter that is printed with the
+// node below it, for takeUsage. The outermost one has counted for all of them.
+func (r *subPlanReg) noteUsage(s *nodeStats) {
+	if r != nil && r.usage == nil {
+		r.usage = s
+	}
+}
+
+// takeUsage returns the noted counters, or s if there are none.
+func (r *subPlanReg) takeUsage(s *nodeStats) *nodeStats {
+	if r != nil && r.usage != nil {
+		s, r.usage = r.usage, nil
+	}
+	return s
+}
+
+// appendUsageLines prints what BUFFERS, WAL and MEMORY ask for (show_buffer_usage,
+// show_wal_usage).
+func appendUsageLines(rows *[]Row, indent string, opts parser.ExplainOptions, s *nodeStats) {
+	if s == nil {
+		return
+	}
+	add := func(line string) {
+		if line != "" {
+			*rows = append(*rows, Row{NewStringDatum(indent + line)})
+		}
+	}
+	if opts.Buffers {
+		add(formatBuffersLine(s))
+		add(formatIOTimingsLine(s))
+	}
+	if opts.Wal {
+		add(formatWalLine(s))
+	}
+	if opts.Memory {
+		add(formatMemoryLine(s))
+	}
 }
 
 // emitSubPlanSubtrees drains the sublinks assigned while rendering
@@ -5094,7 +5142,7 @@ type subPlanReg struct {
 	// columns.
 	targetText map[optimizer.Expr]string
 	// target is the first member of the target while a RETURNING list is printed.
-	target string
+	target       string
 	planID       map[optimizer.Node]int
 	hashedPlanID map[optimizer.Node]int
 	lastID       int
@@ -5108,6 +5156,7 @@ type subPlanReg struct {
 	// unexecuted nodes, and reg-less callers stay byte-identical.
 	sortStats   map[*optimizer.Sort]SortStat
 	sortWorkers map[*optimizer.Sort][]SortStat
+	usage       *nodeStats // see noteUsage
 	// memoWorkers is the per-worker Memoize carrier (Context.
 	// MemoizeWorkerStats), held here for the same reason as sortWorkers.
 	memoWorkers map[*optimizer.Memoize][]MemoizeStats
@@ -8575,10 +8624,12 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		for _, t := range p.Targets {
 			formatExprQual(t, reg, reg.names().qualify())
 		}
+		reg.noteUsage(stats[p])
 		walkPlanAnalyzeFiltered(p.Child, indent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, reg.filterBelow(attachedFilter, p), attachedFilterNode, filterRowsRemoved, reg)
 		return
 	}
 	if f, ok := n.(*optimizer.Filter); ok {
+		reg.noteUsage(stats[f])
 		// R48 Half 1 twin of the plain walker's pass-through: a
 		// trivially-true wrapper rejects no rows, so its own
 		// instrumentation entry (when present) contributes nothing —
@@ -8621,6 +8672,10 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		return
 	}
 
+	usage := stats[n]
+	if usage == nil {
+		usage = stats[attachedFilterNode]
+	}
 	indent, afterResult := reg.appendResult(n, indent, rows, opts, hashInputStats(n, stats), func(at, detail int) {
 		emitCTESections(rows, at, detail, reg, func(body optimizer.Node, bodyIndent int) {
 			walkPlanAnalyzeFiltered(body, bodyIndent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, nil, nil, 0, reg)
@@ -8631,6 +8686,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		})
 	})
 	defer afterResult()
+	usage = reg.takeUsage(usage)
 
 	// PG-faithful cumulative indent — see walkPlanFiltered's twin comment
 	// (postgres/src/backend/commands/explain.c:1616-1635, ExplainNode) for
@@ -8771,14 +8827,6 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		emitNodeDetailLines(n, detailIndent, opts.Verbose, rows, attachedFilter, reg)
 	})
 
-	// IndexOnlyScan emits a "Heap Fetches: N" detail line under ANALYZE,
-		// matching upstream's text format (design 0118-0102).
-		if _, isIOS := n.(*optimizer.IndexOnlyScan); isIOS {
-			if s, ok := stats[n]; ok && s != nil {
-				*rows = append(*rows, Row{NewStringDatum(detailIndent + fmt.Sprintf("Heap Fetches: %d", s.heapFetches))})
-			}
-		}
-
 		// M0128-P5.2: "Rows Removed by Filter" — a scan/join node whose
 		// Filter wrapper (collapsed above) rejected tuples. The count is
 		// carried down from the collapsed Filter plan node's
@@ -8832,6 +8880,20 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 					moveBeforeLastDetail(*rows, detailIndent+"Workers Planned: ")
 				}
 			}
+		}
+
+		// The counts of an index scan stand below its Rows Removed by Filter
+		// (ExplainNode's arms, show_indexsearches_info).
+		switch n.(type) {
+		case *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapIndexScan:
+			var counts nodeStats
+			if s := stats[n]; s != nil {
+				counts = *s
+			}
+			if _, isIOS := n.(*optimizer.IndexOnlyScan); isIOS {
+				*rows = append(*rows, Row{NewStringDatum(detailIndent + fmt.Sprintf("Heap Fetches: %d", counts.heapFetches))})
+			}
+			*rows = append(*rows, Row{NewStringDatum(detailIndent + fmt.Sprintf("Index Searches: %d", counts.indexSearches))})
 		}
 
 		foreignExplainLines(n, detailIndent, opts.Verbose, rows, reg.names())
@@ -8984,40 +9046,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		*rows = append(*rows, Row{NewStringDatum(detailIndent + line)})
 	}
 
-	// EXPLAIN (ANALYZE, BUFFERS) emits a "Buffers: shared hit=N read=N"
-	// detail line per node (design 0122-0003 BUFFERS slice). Shared-only,
-	// hit/read-only for now — local/temp buffers and dirtied/written
-	// counts are a deferred follow-up (ledger).
-	if opts.Buffers {
-		if s, ok := stats[n]; ok && s != nil {
-			if line := formatBuffersLine(s); line != "" {
-				*rows = append(*rows, Row{NewStringDatum(detailIndent + line)})
-			}
-			if line := formatIOTimingsLine(s); line != "" {
-				*rows = append(*rows, Row{NewStringDatum(detailIndent + line)})
-			}
-		}
-	}
-
-	// EXPLAIN (ANALYZE, WAL) emits a "WAL: records=N bytes=K"
-	// detail line per node (M0122-0003).
-	if opts.Wal {
-		if s, ok := stats[n]; ok && s != nil {
-			if line := formatWalLine(s); line != "" {
-				*rows = append(*rows, Row{NewStringDatum(detailIndent + line)})
-			}
-		}
-	}
-
-	// EXPLAIN (ANALYZE, MEMORY) emits a "Memory: used=NkB  allocated=NkB"
-	// detail line per node (M0122-0003).
-	if opts.Memory {
-		if s, ok := stats[n]; ok && s != nil {
-			if line := formatMemoryLine(s); line != "" {
-				*rows = append(*rows, Row{NewStringDatum(detailIndent + line)})
-			}
-		}
-	}
+	appendUsageLines(rows, detailIndent, opts, usage)
 
 	// M0122-0021: one `Worker N:  Heap Blocks: …` line per parallel worker
 	// that fetched a page, sorted by slot — show_tidbitmap_info walks
@@ -9122,16 +9151,25 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 					*rows = append(*rows, Row{NewStringDatum(strings.Repeat(" ", ci*2) + line)})
 				}
 			}
+			if in := hashInputStats(c, stats); in != nil {
+				built := *in
+				if j, isJoin := n.(*optimizer.Join); isJoin && hashStats[j] != nil {
+					built.tempWritten += hashStats[j].BuildTempWritten
+				}
+				appendUsageLines(rows, strings.Repeat(" ", ci*2), opts, &built)
+			}
 		}
 		if srfNeedsResultAbove(c) {
 			ci = emitHashNodeLine(rows, "Result", ci, c, showCostsA, hashInputStats(c, stats))
 			emitSRFResultOutput(rows, c, ci, opts, reg)
+			appendUsageLines(rows, strings.Repeat(" ", ci*2), opts, hashInputStats(c, stats))
 		}
 		if out, ok := treeResultOutput(n, c, reg); ok {
 			ci = emitHashNodeLine(rows, "Result", ci, c, showCostsA, hashInputStats(c, stats))
 			if opts.Verbose {
 				*rows = append(*rows, Row{NewStringDatum(strings.Repeat(" ", ci*2) + "Output: " + strings.Join(out, ", "))})
 			}
+			appendUsageLines(rows, strings.Repeat(" ", ci*2), opts, hashInputStats(c, stats))
 		}
 		restore := reg.enterParamInner(n, c)
 		walkPlanAnalyzeFiltered(c, ci, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, nil, nil, 0, reg)
@@ -9165,7 +9203,11 @@ func explainRelName(t *catalog.Table, verbose bool) string {
 	}
 	name := pgQuoteIdent(t.Name)
 	if verbose && t.Schema != "" {
-		name = pgQuoteIdent(t.Schema) + "." + name
+		schema := t.Schema
+		if strings.HasPrefix(schema, "pg_temp_") {
+			schema = "pg_temp" // get_namespace_name_or_temp
+		}
+		name = pgQuoteIdent(schema) + "." + name
 	}
 	return name
 }

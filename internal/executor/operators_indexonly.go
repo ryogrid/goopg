@@ -51,6 +51,8 @@ type indexOnlyScanOp struct {
 	// pidx is what the participants share when this scan is the driving scan of a
 	// Gather; nil for a serial scan (parallel_scan.go).
 	pidx *parallelIndexScanState
+
+	searches *int64 // EXPLAIN ANALYZE's count of descents
 	// arrayStyle is the session DateStyle/TimeZone an array element's output
 	// function reads, resolved once in Open. M0119-0006.
 	arrayStyle array.OutputStyle
@@ -103,6 +105,8 @@ type indexOnlyScanOp struct {
 func (o *indexOnlyScanOp) setHeapFetchCounter(c *int64) { o.heapFetchCount = c }
 
 // setFilterRemoveCounter implements filterRemoveCounter (see indexScanOp's).
+func (o *indexOnlyScanOp) setIndexSearchCounter(n *int64) { o.searches = n }
+
 func (o *indexOnlyScanOp) setFilterRemoveCounter(p *int64) { o.filterRemoved = p }
 
 func newIndexOnlyScanOp(p *optimizer.IndexOnlyScan) *indexOnlyScanOp {
@@ -210,6 +214,7 @@ func (o *indexOnlyScanOp) openPrep(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
 	o.tree = tree
+	tree.CountSearches(o.searches)
 	return nil
 
 }
@@ -553,8 +558,9 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		loExcl, hiExcl = o.rangeLoExcl, o.rangeHiExcl
 	}
 	if saopWins != nil {
+		var cur nbtree.ScanCursor
 		for _, w := range saopWins {
-			if err := tree.RangeScanShared(w.lo, w.hi, w.loExcl, w.hiExcl, o.pidx.scan(w.lo, w.hi, w.loExcl, w.hiExcl), scanPosFn); err != nil {
+			if err := tree.ScanWindow(&cur, w.lo, w.hi, w.loExcl, w.hiExcl, o.pidx.scan(w.lo, w.hi, w.loExcl, w.hiExcl), scanPosFn); err != nil {
 				return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 			}
 		}

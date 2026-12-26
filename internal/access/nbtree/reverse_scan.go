@@ -62,6 +62,7 @@ func (bt *BTree) NewReverseScanCursor(lo, hi []byte, loExclusive, hiExclusive bo
 
 func (c *ReverseScanCursor) descend() error {
 	bt, hi := c.bt, c.hi
+	bt.countSearch()
 	var start storage.BlockNumber
 	var err error
 	if hi == nil {

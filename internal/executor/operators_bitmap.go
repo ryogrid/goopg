@@ -63,7 +63,11 @@ type bitmapIndexScanOp struct {
 	// lastTuples is the TID count of the last buildBitmap — PG's nTuples,
 	// which EXPLAIN ANALYZE reports as the node's rows (M0122-0021).
 	lastTuples int64
+
+	searches *int64 // EXPLAIN ANALYZE's count of descents
 }
+
+func (o *bitmapIndexScanOp) setIndexSearchCounter(n *int64) { o.searches = n }
 
 func (o *bitmapIndexScanOp) lastBitmapTuples() int64 { return o.lastTuples }
 
@@ -107,6 +111,7 @@ func (o *bitmapIndexScanOp) Open(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
 	o.tree = tree
+	tree.CountSearches(o.searches)
 	return nil
 }
 
@@ -289,8 +294,9 @@ func (o *bitmapIndexScanOp) buildSAOPBitmap(tbm *TIDBitmap, recheck bool) error 
 		o.lastTuples++
 		return true, nil
 	}
+	var cur nbtree.ScanCursor
 	for _, w := range windows {
-		if err := o.tree.RangeScanWithPos(w.lo, w.hi, w.loExcl, w.hiExcl, scanFn); err != nil {
+		if err := o.tree.ScanWindow(&cur, w.lo, w.hi, w.loExcl, w.hiExcl, nil, scanFn); err != nil {
 			return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 		}
 	}

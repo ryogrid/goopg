@@ -34,6 +34,9 @@ type nodeStats struct {
 	// increments it directly via a pointer handed to it in maybeInstrument.
 	heapFetches int64
 
+	// indexSearches counts the descents of an index scan (nsearches).
+	indexSearches int64
+
 	// exactPages / lossyPages count the heap pages a Bitmap Heap Scan
 	// fetched from an exact / a lossy bitmap entry — PG's
 	// BitmapHeapScanState.stats (heapam_handler.c BitmapHeapScanNextBlock),
@@ -74,13 +77,15 @@ type nodeStats struct {
 	// BUFFERS) attributes to this node, inclusive of its children (same
 	// nested-stopwatch semantics as totalNs above — a parent's Next() call
 	// fully executes its child's Next() calls before returning, so the
-	// pool-counter delta since the last checkpoint naturally rolls up
+	// pool-counter delta of the call naturally rolls up
 	// whatever the subtree touched). The bufBase* fields hold the
-	// last-seen storage.Pool snapshot for delta computation; bufSeeded
-	// guards the very first checkpoint on Open.
+	// storage.Pool snapshot taken when the call began (InstrStartNode).
 	bufHit, bufRead, bufDirtied, bufWritten                 int64
 	bufBaseHit, bufBaseRead, bufBaseDirtied, bufBaseWritten int64
-	bufSeeded                                               bool
+
+	// tempRead / tempWritten count the blocks of temporary files (tempBlocks).
+	tempRead, tempWritten         int64
+	tempBaseRead, tempBaseWritten int64
 
 	// bufReadTimeNs / bufWriteTimeNs are the cumulative real wall-clock
 	// nanoseconds EXPLAIN (ANALYZE, BUFFERS)'s "I/O Timings:" line
@@ -100,22 +105,18 @@ type nodeStats struct {
 	// payload bytes EXPLAIN (ANALYZE, WAL) attributes to this node,
 	// inclusive of its children (nested-stopwatch semantics like buffers
 	// above). The walBase* fields hold the last-seen Pool.WalCounters()
-	// snapshot for delta computation; walSeeded guards the first
-	// checkpoint on Open. M0122-0003.
-	walRecords, walBytes           int64
-	walBaseRecords, walBaseBytes   int64
-	walSeeded                      bool
+	// snapshot for delta computation. M0122-0003.
+	walRecords, walBytes         int64
+	walBaseRecords, walBaseBytes int64
 
 	// memAllocated / memPeak are the cumulative mctx memory counters
 	// EXPLAIN (ANALYZE, MEMORY) attributes to this node, inclusive of
 	// its children (nested-stopwatch semantics). memAllocated is the
 	// total cap of all chunks ever created; memPeak is the high-water
 	// mark of in-use bytes. The memBase* fields hold the last-seen
-	// Context.Usage() snapshot for delta computation; memSeeded guards
-	// the first checkpoint on Open. M0122-0003.
-	memAllocated, memPeak           int64
-	memBaseAllocated, memBasePeak   int64
-	memSeeded                       bool
+	// Context.Usage() snapshot for delta computation. M0122-0003.
+	memAllocated, memPeak         int64
+	memBaseAllocated, memBasePeak int64
 }
 
 // instrumentedOp wraps inner so the EXPLAIN ANALYZE renderer can
@@ -145,7 +146,9 @@ func (o *instrumentedOp) Schema() optimizer.Schema { return o.inner.Schema() }
 func (o *instrumentedOp) Open(ctx *Context) error {
 	o.stats.loops++
 	o.read = false
-	o.seedCounters(ctx)
+	o.setSources(ctx)
+	o.stats.startUsage(o.pool, o.sctx)
+	defer o.stats.stopUsage(o.pool, o.sctx)
 	if !o.stats.timing {
 		return o.inner.Open(ctx)
 	}
@@ -162,29 +165,65 @@ func (o *instrumentedOp) Open(ctx *Context) error {
 	return err
 }
 
-// seedCounters captures the buffer / WAL / memory sources and, on the
-// node's first Open, the baselines accountBuffers diffs against.
-func (o *instrumentedOp) seedCounters(ctx *Context) {
-	if ctx != nil && ctx.Pool != nil {
-		o.pool = ctx.Pool
-		if !o.stats.bufSeeded {
-			o.stats.bufBaseHit, o.stats.bufBaseRead, o.stats.bufBaseDirtied, o.stats.bufBaseWritten = o.pool.BufferCounters()
-			o.stats.bufBaseReadTimeNs = o.pool.ReadTimeNanos()
-			o.stats.bufBaseWriteTimeNs = o.pool.WriteTimeNanos() + o.pool.ExtendTimeNanos()
-			o.stats.bufSeeded = true
-		}
-		if !o.stats.walSeeded {
-			o.stats.walBaseRecords, o.stats.walBaseBytes = o.pool.WalCounters()
-			o.stats.walSeeded = true
-		}
+// setSources captures the buffer / WAL / memory sources.
+func (o *instrumentedOp) setSources(ctx *Context) {
+	if ctx != nil {
+		o.pool, o.sctx = ctx.Pool, ctx.Mctx
 	}
-	if ctx != nil && ctx.Mctx != nil {
-		o.sctx = ctx.Mctx
-		if !o.stats.memSeeded {
-			o.stats.memBaseAllocated, o.stats.memBasePeak = o.sctx.Usage()
-			o.stats.memSeeded = true
-		}
+}
+
+// startUsage notes the counters when a call of the node begins, as InstrStartNode:
+// what others read between two calls is not the node's.
+func (s *nodeStats) startUsage(pool *storage.Pool, sctx *mmgr.Context) {
+	if pool != nil {
+		s.bufBaseHit, s.bufBaseRead, s.bufBaseDirtied, s.bufBaseWritten = pool.BufferCounters()
+		s.bufBaseReadTimeNs = pool.ReadTimeNanos()
+		s.bufBaseWriteTimeNs = pool.WriteTimeNanos() + pool.ExtendTimeNanos()
+		s.walBaseRecords, s.walBaseBytes = pool.WalCounters()
 	}
+	s.tempBaseRead, s.tempBaseWritten = tempBlocks.read.Load(), tempBlocks.written.Load()
+	if sctx != nil {
+		s.memBaseAllocated, s.memBasePeak = sctx.Usage()
+	}
+}
+
+// stopUsage adds what the call has used.
+func (s *nodeStats) stopUsage(pool *storage.Pool, sctx *mmgr.Context) {
+	if pool != nil {
+		hit, read, dirtied, written := pool.BufferCounters()
+		s.bufHit += hit - s.bufBaseHit
+		s.bufRead += read - s.bufBaseRead
+		s.bufDirtied += dirtied - s.bufBaseDirtied
+		s.bufWritten += written - s.bufBaseWritten
+		s.bufReadTimeNs += pool.ReadTimeNanos() - s.bufBaseReadTimeNs
+		s.bufWriteTimeNs += pool.WriteTimeNanos() + pool.ExtendTimeNanos() - s.bufBaseWriteTimeNs
+		recs, bytes := pool.WalCounters()
+		s.walRecords += recs - s.walBaseRecords
+		s.walBytes += bytes - s.walBaseBytes
+	}
+	s.tempRead += tempBlocks.read.Load() - s.tempBaseRead
+	s.tempWritten += tempBlocks.written.Load() - s.tempBaseWritten
+	// EXPLAIN (ANALYZE, MEMORY): diff the mctx context usage.
+	// Independent of pool (mctx is per-statement, not per-pool).
+	if sctx != nil {
+		allocated, peak := sctx.Usage()
+		s.memAllocated += allocated - s.memBaseAllocated
+		s.memPeak += peak - s.memBasePeak
+	}
+}
+
+// addUsage adds the blocks that o has counted (BufferUsageAdd).
+func (s *nodeStats) addUsage(o *nodeStats) {
+	s.bufHit += o.bufHit
+	s.bufRead += o.bufRead
+	s.bufDirtied += o.bufDirtied
+	s.bufWritten += o.bufWritten
+	s.bufReadTimeNs += o.bufReadTimeNs
+	s.bufWriteTimeNs += o.bufWriteTimeNs
+	s.tempRead += o.tempRead
+	s.tempWritten += o.tempWritten
+	s.walRecords += o.walRecords
+	s.walBytes += o.walBytes
 }
 
 // instrumentedBitmapOp instruments a bitmap producer (BitmapIndexScan,
@@ -208,7 +247,7 @@ type bitmapTupleCounter interface {
 }
 
 func (o *instrumentedBitmapOp) Open(ctx *Context) error {
-	o.seedCounters(ctx)
+	o.setSources(ctx)
 	return o.inner.Open(ctx)
 }
 
@@ -217,7 +256,9 @@ func (o *instrumentedBitmapOp) buildBitmap(ctx *Context) (*TIDBitmap, error) {
 	if o.stats.timing {
 		start = time.Now()
 	}
+	o.stats.startUsage(o.pool, o.sctx)
 	tbm, err := o.inner.(bitmapProducer).buildBitmap(ctx)
+	o.stats.stopUsage(o.pool, o.sctx)
 	o.stats.loops++
 	if o.stats.timing {
 		// One call is one whole loop: PG's first InstrStopNode of the
@@ -227,7 +268,6 @@ func (o *instrumentedBitmapOp) buildBitmap(ctx *Context) (*TIDBitmap, error) {
 		o.stats.totalNs += d
 		o.stats.startupNs += d
 	}
-	o.accountBuffers()
 	if err != nil {
 		return nil, err
 	}
@@ -245,43 +285,6 @@ func (o *instrumentedBitmapOp) BindOuter(slot SlotView, outerWidth int) {
 	}
 }
 
-// accountBuffers rolls the storage.Pool's global hit/read/dirtied/written
-// counters forward into this node's running total, attributing everything
-// touched since the last checkpoint (by this node or any descendant called
-// from within it) to this node — see the bufHit/bufRead doc comment on
-// nodeStats.
-func (o *instrumentedOp) accountBuffers() {
-	if o.pool != nil {
-		hit, read, dirtied, written := o.pool.BufferCounters()
-		o.stats.bufHit += hit - o.stats.bufBaseHit
-		o.stats.bufRead += read - o.stats.bufBaseRead
-		o.stats.bufDirtied += dirtied - o.stats.bufBaseDirtied
-		o.stats.bufWritten += written - o.stats.bufBaseWritten
-		o.stats.bufBaseHit, o.stats.bufBaseRead = hit, read
-		o.stats.bufBaseDirtied, o.stats.bufBaseWritten = dirtied, written
-
-		readTimeNs := o.pool.ReadTimeNanos()
-		writeTimeNs := o.pool.WriteTimeNanos() + o.pool.ExtendTimeNanos()
-		o.stats.bufReadTimeNs += readTimeNs - o.stats.bufBaseReadTimeNs
-		o.stats.bufWriteTimeNs += writeTimeNs - o.stats.bufBaseWriteTimeNs
-		o.stats.bufBaseReadTimeNs, o.stats.bufBaseWriteTimeNs = readTimeNs, writeTimeNs
-
-		recs, bytes := o.pool.WalCounters()
-		o.stats.walRecords += recs - o.stats.walBaseRecords
-		o.stats.walBytes += bytes - o.stats.walBaseBytes
-		o.stats.walBaseRecords, o.stats.walBaseBytes = recs, bytes
-	}
-
-	// EXPLAIN (ANALYZE, MEMORY): diff the mctx context usage.
-	// Independent of pool (mctx is per-statement, not per-pool).
-	if o.sctx != nil {
-		allocated, peak := o.sctx.Usage()
-		o.stats.memAllocated += allocated - o.stats.memBaseAllocated
-		o.stats.memPeak += peak - o.stats.memBasePeak
-		o.stats.memBaseAllocated, o.stats.memBasePeak = allocated, peak
-	}
-}
-
 // Next adds the call's own duration into the loop and running totals and
 // (on the first non-EOF row of this Open cycle) adds the loop's time so far
 // into the startup sum.
@@ -291,7 +294,9 @@ func (o *instrumentedOp) Next() (TupleSlot, error) {
 	if o.stats.timing {
 		start = time.Now()
 	}
+	o.stats.startUsage(o.pool, o.sctx)
 	slot, err := o.inner.Next()
+	o.stats.stopUsage(o.pool, o.sctx)
 	if o.stats.timing {
 		// Every call counts, the one returning EOF included, and only the
 		// time spent inside it — not the parent's work between calls.
@@ -299,7 +304,6 @@ func (o *instrumentedOp) Next() (TupleSlot, error) {
 		o.stats.loopNs += d
 		o.stats.totalNs += d
 	}
-	o.accountBuffers()
 	if err == EOF {
 		if fs, ok := o.inner.(*foreignScanOp); ok && fs.member != nil && !fs.counted {
 			// The rows that were changed where they are.
@@ -326,8 +330,9 @@ func (o *instrumentedOp) Next() (TupleSlot, error) {
 // via type-assertion so `INSERT N` still reaches the wire layer
 // when the operator is wrapped.
 func (o *instrumentedOp) Close() error {
+	o.stats.startUsage(o.pool, o.sctx)
 	err := o.inner.Close()
-	o.accountBuffers()
+	o.stats.stopUsage(o.pool, o.sctx)
 	return err
 }
 
@@ -345,6 +350,8 @@ func (o *instrumentedOp) Rescan() error {
 			o.stats.gotFirst = false
 			o.stats.loopNs = 0
 		}
+		o.stats.startUsage(o.pool, o.sctx)
+		defer o.stats.stopUsage(o.pool, o.sctx)
 		return r.Rescan()
 	}
 	return fmt.Errorf("instrumentedOp: wrapped operator %T is not rescannable", o.inner)
@@ -373,6 +380,8 @@ func (o *instrumentedOp) RowsAffected() int64 {
 type instrumentedNLIInner struct {
 	inner nliInner
 	stats *nodeStats
+	pool  *storage.Pool
+	sctx  *mmgr.Context
 }
 
 // instrumentedMemoProbe is the same sidecar for the probe a Memoize caches:
@@ -386,6 +395,9 @@ func newInstrumentedNLIInner(plan optimizer.Node, in nliInner, scope *instrument
 	stats := scopeStats(plan, scope)
 	if hf, ok := in.(heapFetchCounter); ok {
 		hf.setHeapFetchCounter(&stats.heapFetches)
+	}
+	if is, ok := in.(indexSearchCounter); ok {
+		is.setIndexSearchCounter(&stats.indexSearches)
 	}
 	if fr, ok := in.(filterRemoveCounter); ok {
 		fr.setFilterRemoveCounter(&stats.filterRejected)
@@ -424,10 +436,16 @@ func instrumentMemoProbe(plan optimizer.Node, in memoProbe, scope *instrumenter)
 func (o *instrumentedMemoProbe) probeKeys() []optimizer.Expr { return o.probe.probeKeys() }
 
 func (o *instrumentedNLIInner) Schema() optimizer.Schema       { return o.inner.Schema() }
-func (o *instrumentedNLIInner) openPrep(ctx *Context) error    { return o.inner.openPrep(ctx) }
 func (o *instrumentedNLIInner) BindOuter(slot SlotView, w int) { o.inner.BindOuter(slot, w) }
 func (o *instrumentedNLIInner) Close() error                   { return o.inner.Close() }
 func (o *instrumentedNLIInner) unwrapNLIInner() nliInner       { return o.inner }
+
+func (o *instrumentedNLIInner) openPrep(ctx *Context) error {
+	if ctx != nil {
+		o.pool, o.sctx = ctx.Pool, ctx.Mctx
+	}
+	return o.inner.openPrep(ctx)
+}
 
 // Rescan starts a loop: PG's rescan ends the previous cycle (InstrEndLoop)
 // and the next ExecProcNode starts a new one. The probe's descent happens
@@ -436,6 +454,8 @@ func (o *instrumentedNLIInner) Rescan(outerSlot SlotView, outerWidth int) error 
 	o.stats.loops++
 	o.stats.gotFirst = false
 	o.stats.loopNs = 0
+	o.stats.startUsage(o.pool, o.sctx)
+	defer o.stats.stopUsage(o.pool, o.sctx)
 	if !o.stats.timing {
 		return o.inner.Rescan(outerSlot, outerWidth)
 	}
@@ -454,7 +474,9 @@ func (o *instrumentedNLIInner) Next() (TupleSlot, error) {
 	if o.stats.timing {
 		start = time.Now()
 	}
+	o.stats.startUsage(o.pool, o.sctx)
 	slot, err := o.inner.Next()
+	o.stats.stopUsage(o.pool, o.sctx)
 	if o.stats.timing {
 		d := time.Since(start).Nanoseconds()
 		o.stats.loopNs += d
@@ -504,6 +526,11 @@ type instrumentScopeCarrier interface {
 // a pointer to its node's stats.heapFetches so it can ++ on each fetch.
 type heapFetchCounter interface {
 	setHeapFetchCounter(*int64)
+}
+
+// indexSearchCounter is implemented by the index scans, which count their descents.
+type indexSearchCounter interface {
+	setIndexSearchCounter(*int64)
 }
 
 // conflictCounts are the source rows of an INSERT ... ON CONFLICT that met a conflict,
@@ -615,7 +642,7 @@ func withInstrumentation(timing bool, fn func(scope *instrumenter) (Operator, er
 // EX0-03b (new): workerNodeStat is one worker's (or the leader's) folded
 // per-plan-node counters for EXPLAIN ANALYZE's `Worker N:` lines. Only
 // these four fields travel — rows/loops/time are final at EOF+flush
-// (touched only in Open/Next), while Close's accountBuffers mutates
+// (touched only in Open/Next), while Close's stopUsage mutates
 // buf/WAL/memory only, so copying nothing else is both sufficient and
 // load-bearing for the collection invariant.
 type workerNodeStat struct {
@@ -641,6 +668,7 @@ type workerNodeStat struct {
 	JoinFilterRejected  int64
 	ProbeFilterRejected int64
 	HeapFetches         int64
+	IndexSearches       int64
 	// ExactPages / LossyPages are the site's Bitmap Heap Scan page counts.
 	// Unlike the counters above PG does NOT sum them into the node: the
 	// `Heap Blocks:` line is the leader's own pages, and each worker's
@@ -695,6 +723,7 @@ func foldGatherWorkerStats(ctx *Context, tables []nodeStatsTable) {
 				JoinFilterRejected:  st.joinFilterRejected,
 				ProbeFilterRejected: st.probeFilterRejected,
 				HeapFetches:         st.heapFetches,
+				IndexSearches:       st.indexSearches,
 				ExactPages:          st.exactPages,
 				LossyPages:          st.lossyPages,
 				RecheckRejected:     st.recheckRejected,
@@ -746,6 +775,7 @@ func aggregateWorkerInstrumentation(stats nodeStatsTable, workers workerNodeStat
 			agg.joinFilterRejected += w.JoinFilterRejected
 			agg.probeFilterRejected += w.ProbeFilterRejected
 			agg.heapFetches += w.HeapFetches
+			agg.indexSearches += w.IndexSearches
 			agg.recheckRejected += w.RecheckRejected
 			if w.Leader {
 				agg.exactPages += w.ExactPages
@@ -796,6 +826,9 @@ func maybeInstrument(plan optimizer.Node, op Operator, scope *instrumenter) Oper
 	// the EXPLAIN ANALYZE renderer reads them back via the table. (0118-0102)
 	if hf, ok := op.(heapFetchCounter); ok {
 		hf.setHeapFetchCounter(&stats.heapFetches)
+	}
+	if is, ok := op.(indexSearchCounter); ok {
+		is.setIndexSearchCounter(&stats.indexSearches)
 	}
 	if up, ok := op.(*upsertOp); ok {
 		up.conflicts = &stats.conflicts
@@ -856,6 +889,7 @@ func foldPrebuildStats(ctx *Context, table nodeStatsTable) {
 			JoinFilterRejected:  st.joinFilterRejected,
 			ProbeFilterRejected: st.probeFilterRejected,
 			HeapFetches:         st.heapFetches,
+			IndexSearches:       st.indexSearches,
 			ExactPages:          st.exactPages,
 			LossyPages:          st.lossyPages,
 			RecheckRejected:     st.recheckRejected,

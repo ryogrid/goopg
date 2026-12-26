@@ -65,6 +65,7 @@ func (r *ScanRing) AcquirePage(blk BlockNumber) (Page, error) {
 	if slot, ok := r.pool.TryPin(tag); ok {
 		r.activeSlot = slot
 		r.activePage = slot.Page()
+		r.pool.sharedHitCount.Add(1)
 		return r.activePage, nil
 	}
 
@@ -74,6 +75,7 @@ func (r *ScanRing) AcquirePage(blk BlockNumber) (Page, error) {
 	if err := r.pool.Manager().ReadBlock(r.rel, blk, Page(buf)); err != nil {
 		return nil, err
 	}
+	r.pool.sharedReadCount.Add(1)
 	r.activeSlot = nil
 	r.activePage = Page(buf)
 	return r.activePage, nil
