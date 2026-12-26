@@ -148,9 +148,9 @@ faster in a normal build. The last column is the sum of the instructions of goop
 |---|---|---|---|---|---|
 | 1 | 330 \| 330 | 295880 \| 295880 | 3202 \| 5988 | 3133 \| 2583 | 0.74 |
 | 2 | 268 \| 340 | 40372 \| 40452 | 225 \| 371 | 349 \| 342 | 0.81 |
-| 3 | 90 \| 90 | 9080 \| 9080 | 87 \| 137 | 2100 \| 1327 | 1.49 |
+| 3 | 90 \| 90 | 9080 \| 9080 | 87 \| 137 | 2049 \| 1327 | 1.46 |
 | 4 | 57 \| 57 | 2570 \| 2570 | 39 \| 20 | 936 \| 854 | 1.12 |
-| 5 | 174 \| 178 | 53258 \| 53258 | 260 \| 502 | 2385 \| 1353 | 1.43 |
+| 5 | 174 \| 178 | 53258 \| 53258 | 261 \| 501 | 2336 \| 1353 | 1.40 |
 | 6 | 36 \| 36 | 5600 \| 5600 | 36 \| 59 | 429 \| 599 | 0.71 |
 | 7 | 217 \| 217 | 92524 \| 92524 | 391 \| 1118 | 2495 \| 1893 | 0.96 |
 | 8 | 242 \| 242 | 99674 \| 99674 | 440 \| 1259 | 2899 \| 1904 | 1.06 |
@@ -163,7 +163,7 @@ faster in a normal build. The last column is the sum of the instructions of goop
 | 15 | 69 \| 75 | 22775 \| 22279 | 207 \| 323 | 807 \| 1164 | 0.68 |
 | 16 | 100 \| 100 | 41381 \| 41381 | 394 \| 485 | 376 \| 258 | 1.04 |
 | 17 | 285 \| 3588 | 773 \| 11895 | 37 \| 117 | 108 \| 895 | 0.14 |
-| 18 | 398 \| 410 | 307576 \| 307576 | 1235 \| 3862 | 5441 \| 5026 | 0.75 |
+| 18 | 398 \| 410 | 307576 \| 307576 | 1241 \| 3862 | 5362 \| 5025 | 0.74 |
 | 19 | 264 \| 264 | 35 \| 35 | 85 \| 24 | 316 \| 163 | 2.14 |
 | 20 | 4440 \| 4440 | 1082 \| 1082 | 255 \| 62 | 2235 \| 1346 | 1.77 |
 | 21 | 1515 \| 1527 | 281346 \| 281346 | 837 \| 2168 | 4322 \| 3336 | 0.94 |
@@ -173,5 +173,16 @@ faster in a normal build. The last column is the sum of the instructions of goop
 - **Q17** is cheap because goopg keeps the results of a correlated subquery by its parameters, and so asks the shards once for each part.
 - **Q19, Q20, Q22** send hundreds to thousands of short statements. A goopg shard needs about 1.5 to 2 times the instructions of PostgreSQL to
   parse, plan and start one, and a goopg coordinator about three to four times to send one.
-- **Q3, Q5** join `orders` and `lineitem` on each shard in the order of the key, with both servers, because a cursor is planned for its first rows:
-  an index scan costs goopg about 1.7 times what it costs PostgreSQL.
+- **Q3, Q5** join `orders` and `lineitem` on each shard in the order of the key, with both servers, because a cursor is planned for its first rows.
+  For that join in Q3 a goopg shard needs 663 million instructions and PostgreSQL 424, of which 35 % are a check of the build with assertions
+  (`verify_compact_attribute`). In goopg 71 % are the two index scans: 29 % decode columns, 16 % find the row version, 7 % read the index.
+
+Times of four of them, in ms: the shortest and the median of 21 runs in a warm session, the servers taking turns, on a machine with other work
+(load about 20 on 16 cores).
+
+| Q | goopg | PostgreSQL |
+|---|---|---|
+| 3 | 107, 128 | 76, 89 |
+| 5 | 132, 197 | 102, 149 |
+| 12 | 65, 83 | 128, 141 |
+| 18 | 342, 425 | 524, 800 |
