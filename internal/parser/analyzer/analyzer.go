@@ -101,7 +101,7 @@ type scope struct {
 // RTE_RELATION): a FROM subquery, CTE, view or function has none. M0146-0238;
 // the planner's twin is bindingIsRelation.
 func scopeRelIsRelation(r scopeRel) bool {
-	return catalog.HasSystemColumns(r.table)
+	return catalog.HasSystemColumns(r.table) && !r.noSystem
 }
 
 type scopeRel struct {
@@ -132,6 +132,7 @@ type scopeRel struct {
 	function    bool        // a function in FROM
 	joinAlias   bool        // a join with an alias, whose relations are hidden
 	scalar      bool        // a function that returns no row: its name means its column
+	noSystem    bool        // excluded, which has no system columns
 	// lateral says that a LATERAL item sees this relation, but must not read it.
 	lateral lateralBar
 }
@@ -187,6 +188,8 @@ type OuterRelation struct {
 	QualifiedOnly bool
 	// Scalar: the relation's name means its one column (IsScalarFunction).
 	Scalar bool
+	// NoSystem: it has no system columns, though Table has.
+	NoSystem bool
 }
 
 // OuterScope is an opaque handle to a lexical-scope parent
@@ -202,7 +205,7 @@ type OuterScope struct{ inner *scope }
 func NewOuterScope(cat catalog.Catalog, rels []OuterRelation, parent *OuterScope) *OuterScope {
 	rs := make([]scopeRel, len(rels))
 	for i, r := range rels {
-		rs[i] = scopeRel{table: r.Table, alias: r.Alias, qualifiedOnly: r.QualifiedOnly, scalar: r.Scalar}
+		rs[i] = scopeRel{table: r.Table, alias: r.Alias, qualifiedOnly: r.QualifiedOnly, scalar: r.Scalar, noSystem: r.NoSystem}
 	}
 	s := &scope{rels: rs, cat: cat}
 	if parent != nil {
@@ -707,7 +710,7 @@ func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat cata
 		parent: with,
 		rels: []scopeRel{
 			primaryRel,
-			{table: tbl, alias: "excluded"},
+			{table: tbl, alias: "excluded", noSystem: true},
 		},
 	}
 
@@ -2361,7 +2364,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 		if !ok {
 			// `<rel>.tableoid` and `<rel>.ctid`: only a relation has system
 			// columns, not a subquery, function or CTE, nor the `excluded`
-			// pseudo-table (qualifiedOnly), which is not a stored tuple.
+			// pseudo-table (noSystem), which is not a stored tuple.
 			// M0100-0005y, M0097-0038.
 			if t, is := catalog.SystemColumnType(x.Column); is && (!matched.qualifiedOnly || matched.rowVersion) && scopeRelIsRelation(matched) {
 				return t, true, nil
@@ -3263,7 +3266,7 @@ func outerRelations(rels []scopeRel, err error) ([]OuterRelation, error) {
 	}
 	out := make([]OuterRelation, len(rels))
 	for i, r := range rels {
-		out[i] = OuterRelation{Table: r.table, Alias: r.alias, QualifiedOnly: r.qualifiedOnly, Scalar: r.scalar}
+		out[i] = OuterRelation{Table: r.table, Alias: r.alias, QualifiedOnly: r.qualifiedOnly, Scalar: r.scalar, NoSystem: r.noSystem}
 	}
 	return out, nil
 }

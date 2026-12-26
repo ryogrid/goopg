@@ -1120,8 +1120,8 @@ type rangeBinding struct {
 	// neverNull: no outer join of the statement can replace the row by NULLs. It is
 	// not set while the FROM clause itself is planned.
 	neverNull bool
-	// view marks a target that is a view: it has no system columns, though table
-	// is its base table.
+	// view marks a target that is a view, and excluded of ON CONFLICT: they have
+	// no system columns, though table is a base table.
 	view bool
 	// qualifiedOnly hides this binding from the unqualified
 	// column-resolution path AND restricts qualified matches to
@@ -15765,6 +15765,7 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, d *dmlTarge
 	}
 	d.bind(&bindings[0])
 	d.bind(&bindings[1])
+	bindings[1].view = true
 	mergedSchema := make(Schema, 0, 2*n)
 	mergedSchema = append(mergedSchema, tableSchemaWithSource(scopeTbl, 1)...)
 	mergedSchema = append(mergedSchema, tableSchemaWithSource(scopeTbl, 2)...)
@@ -20198,7 +20199,7 @@ func buildAnalyzerOuterScope(ctx *resolveContext) *analyzer.OuterScope {
 		if b.pulledHidden {
 			continue
 		}
-		rels = append(rels, analyzer.OuterRelation{Table: b.table, Alias: b.alias, Scalar: b.scalar})
+		rels = append(rels, analyzer.OuterRelation{Table: b.table, Alias: b.alias, Scalar: b.scalar, NoSystem: b.view})
 		for _, u := range b.usingAs {
 			rels = append(rels, analyzer.OuterRelation{Table: u.table, Alias: u.table.Name, QualifiedOnly: true})
 		}

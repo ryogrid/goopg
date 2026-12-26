@@ -79,3 +79,41 @@ select * from pp order by 1,2,3; drop table pp cascade;
 
 NOTICE:  drop cascades to view pv
 DROP TABLE
+create table z(a int primary key, b int);
+CREATE TABLE
+insert into z values (1,1) on conflict (a) do update set b = (select excluded.tableoid::int);
+ERROR:  column excluded.tableoid does not exist
+LINE 1: ...s (1,1) on conflict (a) do update set b = (select excluded.t...
+                                                             ^
+insert into z values (1,1) on conflict (a) do update set b = (select tableoid::int * 0 + 7);
+INSERT 0 1
+insert into z values (1,1) on conflict (a) do update set b = (select tableoid::int * 0 + 8);
+INSERT 0 1
+insert into z values (1,1) on conflict (a) do update set b = 9 where ctid is not null and xmin is not null returning b;
+ b 
+---
+ 9
+(1 row)
+
+INSERT 0 1
+insert into z values (1,1) on conflict (a) do update set b = excluded.xmin::text::int;
+ERROR:  column excluded.xmin does not exist
+LINE 1: ... z values (1,1) on conflict (a) do update set b = excluded.x...
+                                                             ^
+insert into z values (1,1) on conflict (a) do update set b = 3 where (select excluded.ctid is null);
+ERROR:  column excluded.ctid does not exist
+LINE 1: ...on conflict (a) do update set b = 3 where (select excluded.c...
+                                                             ^
+insert into z values (1,1) on conflict (a) do update set (a, b) = (select excluded.a, excluded.cmin::text::int);
+ERROR:  column excluded.cmin does not exist
+LINE 1: ...ct (a) do update set (a, b) = (select excluded.a, excluded.c...
+                                                             ^
+insert into z values (1,1) on conflict (a) do update set b = 4 where excluded is not null returning z.*;
+ a | b 
+---+---
+ 1 | 4
+(1 row)
+
+INSERT 0 1
+drop table z;
+DROP TABLE
