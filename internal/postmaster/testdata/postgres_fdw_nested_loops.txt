@@ -24,22 +24,17 @@ SELECT l.x, l.y, count(*), string_agg(concat(h.b, h.c, '-', substr(h.c, 2)), ' '
   = 6|NULL|4|7ggggggg-gggggg 7oo-o 8hhhhhhhh-hhhhhhh 8p-
   = 20|twenty|1|-
   = NULL|none|1|-
-  
 SELECT l.x, string_agg(h.c, ',' ORDER BY h.c) FROM l JOIN h ON h.b >= l.x AND h.c <> l.y GROUP BY 1 ORDER BY 1
   = 1|a,bb,dddd,eeeee,ffffff,ggggggg,hhhhhhhh,iiiiiiii,jjjjjjj,kkkkkk,lllll,nnn,oo,p
   = 4|dddd,eeeee,ffffff,ggggggg,hhhhhhhh,lllll,nnn,oo,p
-  
 SELECT l.x, l.y FROM l WHERE EXISTS (SELECT 1 FROM h WHERE h.b > l.x AND length(h.c) > l.x) ORDER BY 1
   = 1|one
   = 4|four
   = 6|NULL
-  
 SELECT l.x, l.y FROM l WHERE NOT EXISTS (SELECT 1 FROM h WHERE h.b > l.x) ORDER BY 1
   = 20|twenty
   = NULL|none
-  
 SELECT l.x, count(*), string_agg(h.c || '-' || k.c, ' ' ORDER BY h.c, k.c) FROM l JOIN h1 h ON h.b > l.x JOIN h2 k ON k.b < h.b GROUP BY 1 ORDER BY 1
   = 1|26|bb-iiiiiiii dddd-iiiiiiii dddd-jjjjjjj dddd-kkkkkk eeeee-iiiiiiii eeeee-jjjjjjj eeeee-kkkkkk eeeee-lllll ffffff-iiiiiiii ffffff-jjjjjjj ffffff-kkkkkk ffffff-lllll ggggggg-iiiiiiii ggggggg-jjjjjjj ggggggg-kkkkkk ggggggg-lllll ggggggg-nnn hhhhhhhh-iiiiiiii hhhhhhhh-jjjjjjj hhhhhhhh-kkkkkk hhhhhhhh-lllll hhhhhhhh-nnn hhhhhhhh-oo
   = 4|22|eeeee-iiiiiiii eeeee-jjjjjjj eeeee-kkkkkk eeeee-lllll ffffff-iiiiiiii ffffff-jjjjjjj ffffff-kkkkkk ffffff-lllll ggggggg-iiiiiiii ggggggg-jjjjjjj ggggggg-kkkkkk ggggggg-lllll ggggggg-nnn hhhhhhhh-iiiiiiii hhhhhhhh-jjjjjjj hhhhhhhh-kkkkkk hhhhhhhh-lllll hhhhhhhh-nnn hhhhhhhh-oo
   = 6|13|ggggggg-iiiiiiii ggggggg-jjjjjjj ggggggg-kkkkkk ggggggg-lllll ggggggg-nnn hhhhhhhh-iiiiiiii hhhhhhhh-jjjjjjj hhhhhhhh-kkkkkk hhhhhhhh-lllll hhhhhhhh-nnn hhhhhhhh-oo
-  
