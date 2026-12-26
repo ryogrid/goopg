@@ -220,7 +220,7 @@ Each step is a commit that passes all tests. Steps 1 to 5 are right without the 
 2. Immutable `EnumType`; even and odd OIDs.
 3. Constants of the type in stored expressions follow RENAME VALUE: the texts are analyzed before the change to find the literals of the type, and get the new
    label after it (`enum_stored_labels.go`).
-4. `KindEnum` where values of an enum are compared for order without a scan.
+4. `KindEnum` where values of an enum are compared for order without a scan. Done: elements, fields, casts, PL/pgSQL variables and record fields, and the functions of enum.c by their OID.
 5. `Class` in `catalog.Type`; decoders and encoders take the descriptor; measurements of section 9. Callers that have no scan descriptor today: partition_node.go,
    partition_hash.go, pg_statistic_typed_values.go, toast.go, btree_skip.go, index_probe_form.go, copy_input.go, the apply worker.
 6. **A**, one commit, as a mixture reads wrongly: the OID in heap, arrays, missing values and `pg_statistic`; labels in `ColumnDef`; index format with comparators and

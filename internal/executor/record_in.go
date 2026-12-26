@@ -126,10 +126,11 @@ func typedFieldInput(ctx *Context, typ catalog.Type, text string, pos int) (Datu
 		return NewStringDatum(s), nil
 	}
 	if et, ok := enumInputType(ctx, typ.Name); ok {
-		if _, err := enumIn(ctx, et, text, pos); err != nil {
+		order, err := enumIn(ctx, et, text, pos)
+		if err != nil {
 			return Datum{}, err
 		}
-		return NewStringDatum(text), nil
+		return NewEnumDatum(order, text), nil
 	}
 	if isRegIdentifierTypeName(typ.Name) {
 		return regIdentifierInput(NewStringDatum(text), typ.Name, ctx, pos)

@@ -3616,8 +3616,8 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 								break
 							}
 							typ, row := declaredFieldType(nil, f), ""
-							if !typ.IsArray && catalog.RowTypeColumns(frame.cat, typ) != nil {
-								row = typ.Name
+							if !typ.IsArray && (!builtinCell(typ.Name) && frame.cat != nil || catalog.RowTypeColumns(frame.cat, typ) != nil) {
+								row = typ.Name // of a user's type
 							}
 							null := func() (optimizer.Expr, error) {
 								if row != "" {
@@ -3994,6 +3994,16 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 	// the PL/pgSQL statement's own query text, never the calling statement
 	// (cast_invoker in regress plpgsql), so pos would point into the wrong
 	// text.
+	if !typ.IsArray && !v.IsNull() && v.Kind != KindEnum {
+		if et, ok := enumInputType(ctx, typ.Name); ok {
+			label := OutputText(ctx, catalog.Type{}, v)
+			order, err := enumIn(ctx, et, label, 0)
+			if err != nil {
+				return Datum{}, err
+			}
+			return NewEnumDatum(order, label), nil
+		}
+	}
 	if v.Kind == KindInt && !typ.IsArray && (typ.Name == "oid" || typ.Name == "char") {
 		if typ.Name == "oid" && v.Int < 0 && v.Int >= -1<<31 {
 			return NewIntDatum(int64(uint32(v.Int))), nil // of an int4
@@ -4016,13 +4026,6 @@ func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *C
 		if isIntegerTypeName(tn) || isNumericType(tn) || isBoolTypeName(tn) ||
 			(isTimeTypeName(tn) && !timeOfDay) || isIntervalTypeName(tn) {
 			return evalCast(v, typ.Name, 0, ctx)
-		}
-		if et, ok := enumInputType(ctx, typ.Name); ok {
-			order, err := enumIn(ctx, et, v.StringValue(), 0)
-			if err != nil {
-				return Datum{}, err
-			}
-			return NewEnumDatum(order, v.StringValue()), nil
 		}
 		if _, isRange := lookupRangeTypeForIO(tn, ctx); isRange || isMultirangeTypeName(ctx, tn) {
 			return evalCast(v, tn, 0, ctx)

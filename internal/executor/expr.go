@@ -3933,7 +3933,21 @@ func arraySubscriptElemDatumCtx(elemType, elem string, ctx *Context) (Datum, boo
 	if d, ok := elemInput(ctx, elemType, elem); ok {
 		return d, true
 	}
-	return arraySubscriptElemDatum(elemType, elem)
+	if d, ok := arraySubscriptElemDatum(elemType, elem); ok {
+		return d, true
+	}
+	return enumElem(ctx, elemType, elem)
+}
+
+// enumElem is an element or a field with the given label; ok is false if the type is
+// no enum.
+func enumElem(ctx *Context, typ, label string) (_ Datum, ok bool) {
+	et, ok := enumInputType(ctx, typ)
+	if !ok {
+		return Datum{}, false
+	}
+	order, err := enumIn(ctx, et, label, 0)
+	return NewEnumDatum(order, label), err == nil
 }
 
 func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
@@ -12301,72 +12315,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return v, nil
 		}
 		return NewIntDatum(1), nil
-
-	// ── Enum support functions (M0097-0063) ──────────────────────────────
-	// enum_first(anyenum) — first value in the enum ordering.
-	// enum_last(anyenum) — last value in the enum ordering.
-	// enum_range(anyenum) — all enum values as an array.
-	// enum_range(anyenum, anyenum) — bounded range as an array.
-	// Arguments are typically NULL::typename or value::typename casts; we
-	// extract the type name from the CastExpr rather than the runtime value.
-	case "enum_first", "enum_last":
-		et, ok := enumInputType(ctx, enumTypeNameFromArgs(x.Args))
-		if !ok || len(et.Values) == 0 {
-			return NullDatum, nil
-		}
-		v := et.Values[0]
-		if strings.EqualFold(x.Name, "enum_last") {
-			v = et.Values[len(et.Values)-1]
-		}
-		if err := checkSafeEnumUse(ctx, et, v, 0); err != nil {
-			return NullDatum, err
-		}
-		return NewStringDatum(v.Label), nil
-
-	case "enum_range", "enum_range_bounds":
-		et, ok := enumInputType(ctx, enumTypeNameFromArgs(x.Args))
-		if !ok {
-			return NullDatum, nil
-		}
-		vals := et.Values
-		if len(x.Args) >= 2 {
-			// enum_range(lo, hi): lo=NULL means start from first; hi=NULL means end at last.
-			loVal, loErr := evalExprSlot(x.Args[0], slot, ctx)
-			hiVal, hiErr := evalExprSlot(x.Args[1], slot, ctx)
-			if err := cmp.Or(loErr, hiErr); err != nil {
-				return NullDatum, err
-			}
-			if !loVal.IsNull() {
-				loStr := loVal.StringValue()
-				for i, v := range vals {
-					if v.Label == loStr {
-						vals = vals[i:]
-						break
-					}
-				}
-			}
-			if !hiVal.IsNull() {
-				hiStr := hiVal.StringValue()
-				for i, v := range vals {
-					if v.Label == hiStr {
-						vals = vals[:i+1]
-						break
-					}
-				}
-			}
-		}
-		// Check if any value in range is an unsafe pending enum value.
-		for _, ev := range vals {
-			if err := checkSafeEnumUse(ctx, et, ev, 0); err != nil {
-				return NullDatum, err
-			}
-		}
-		// Convert []EnumValue → []string for formatTextArray.
-		labels := make([]string, len(vals))
-		for i, ev := range vals {
-			labels[i] = ev.Label
-		}
-		return NewStringDatum(formatTextArray(labels)), nil
 
 	// ── Advisory lock functions (M0096-0003) ──────────────────────────────
 	// All variants block/return immediately depending on lock availability.
@@ -21296,19 +21244,6 @@ func parseTimezoneOffsetString(s string) (int, error) {
 	}
 
 	return 0, fmt.Errorf("unrecognized timezone: %q", s)
-}
-
-// enumTypeNameFromArgs inspects planner-level argument expressions to find the
-// enum type name for enum_first / enum_last / enum_range. Arguments are
-// typically NULL::typename or value::typename casts; the CastExpr carries the
-// TargetType. M0097-0063.
-func enumTypeNameFromArgs(args []optimizer.Expr) string {
-	for _, arg := range args {
-		if cast, ok := arg.(*optimizer.CastExpr); ok {
-			return cast.TargetType
-		}
-	}
-	return ""
 }
 
 // rowCtorElems returns the elements of a row constructor operand: a RowExpr
