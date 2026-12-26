@@ -169,7 +169,8 @@ func lowerSubPlanParams(root Node, a *paramAlloc) Node {
 // clauses, and ON CONFLICT expressions deliberately stay on the legacy
 // OuterRows-stack path — lowered Args there would need combined-schema
 // SourceTableIdx values, which is a larger correctness argument with no
-// measured workload behind it. Unlowered is slower, never wrong.
+// measured workload behind it. An unlowered sublink is slower, and it reads
+// the row as a whole: see readsWholeRow of the executor.
 func walkPlanExprsIncludingDML(n Node, fn func(Expr)) {
 	switch x := n.(type) {
 	case *Update:
@@ -180,6 +181,12 @@ func walkPlanExprsIncludingDML(n Node, fn func(Expr)) {
 		return
 	case *Insert:
 		walkPlanExprsIncludingDML(x.Source, fn)
+		return
+	case *CTEDMLPrefix:
+		for _, dml := range x.DMls {
+			walkPlanExprsIncludingDML(dml, fn)
+		}
+		walkPlanExprsIncludingDML(x.Body, fn)
 		return
 	}
 	walkPlanExprs(n, fn)

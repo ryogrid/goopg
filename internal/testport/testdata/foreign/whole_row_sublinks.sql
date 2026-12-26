@@ -1,0 +1,27 @@
+create schema wrs; set search_path = wrs;
+create extension if not exists postgres_fdw;
+do $$ begin
+  execute format('create server lb foreign data wrapper postgres_fdw options (host ''127.0.0.1'', port %L, dbname %L)', current_setting('port'), current_database());
+  execute format('create user mapping for current_user server lb options (user %L)', current_user);
+end $$;
+create table rt (id int, k int, v int); create table rb (id int, k int, z int); create table rp (id int, k int, v int);
+create foreign table t (id int, k int, v int) server lb options (schema_name 'wrs', table_name 'rt');
+create foreign table b (id int, k int, z int) server lb options (schema_name 'wrs', table_name 'rb');
+create table p (id int, k int, v int) partition by list (id);
+create table p1 partition of p for values in (1); create foreign table p2 partition of p for values in (2) server lb options (schema_name 'wrs', table_name 'rp');
+create table l (id int primary key, k int, v int);
+insert into rt select i, i + 10, i + 20 from generate_series(1, 2) i; insert into rb select i, i + 30, i + 40 from generate_series(1, 2) i;
+insert into p select * from rt; insert into l select * from rt;
+begin; update t t6 set (v, k) = (select t7.z, t7.k) from b t7 where t6.id = t7.id returning t6.*, t7.*; rollback;
+begin; update t t6 set (v, k) = (select t7.z + b.id, t7.k + t6.k from b where b.id = t6.id) from b t7 where t6.id = t7.id returning t6.*, t7.z; rollback;
+begin; with w as (update t t6 set (v, k) = (select t7.z + b.id, t7.k + t6.k from b where b.id = t6.id) from b t7 where t6.id = t7.id returning t6.*, t7.z) select * from w; rollback;
+begin; update p t6 set (v, k) = (select t7.z + b.id, t7.k + t6.k from b where b.id = t6.id) from b t7 where t6.id = t7.id returning t6.*, t7.z; select * from p; rollback;
+begin; with w as (update p t6 set (v, k) = (select t7.z, t7.k), id = case when t6.id in (select b.id from b where t6.k = 11) then 1 else 2 end from b t7 where t6.id = t7.id returning t6.*, t7.z) select * from w; select * from p; rollback;
+begin; with w as (update p t6 set v = case when t6.id in (select b.id from b where t7.id = t6.id and t6.k = 12) then 100 else 1 end from b t7 where t6.id = t7.id returning t6.*) select * from w; rollback;
+begin; update l t6 set (v, k) = (select t7.z, t7.k) from b t7 where t6.id = t7.id returning t6.*, t7.*; rollback;
+begin; merge into l using b t7 on l.id = t7.id when matched then update set (v, k) = (select t7.z + b.id, t7.k + l.k from b where b.id = l.id) returning l.*, t7.z; rollback;
+begin; with w as (merge into l using b t7 on l.id = t7.id when matched and l.k in (select b.k - 20 from b where b.id = t7.id) then update set (v, k) = (select t7.z + b.id, t7.k + l.k from b where b.id = l.id) returning l.*, t7.z) select * from w; rollback;
+begin; insert into l select id, k, z from b on conflict (id) do update set (v, k) = (select excluded.v + b.id, l.k + b.k from b where b.id = excluded.id) returning *; rollback;
+begin; with w as (insert into l select id, k, z from b on conflict (id) do update set (v, k) = (select excluded.v + b.id, l.k + b.k from b where b.id = excluded.id) where l.id in (select b.id from b where excluded.k = b.k) returning *) select * from w; rollback;
+begin; with w as (delete from t t6 using b t7 where t6.id = t7.id returning t6.id, t6.id in (select b.id from b where t7.id = t6.k - 10) as p, array(select t7.z) as a) select * from w; rollback;
+explain (verbose, costs off) with w as (update t t6 set v = case when t6.id in (select b.id from b where t7.id = t6.k) then 100 else 1 end from b t7 where t6.id = t7.id returning t6.*) select * from w;
