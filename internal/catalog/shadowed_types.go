@@ -37,6 +37,25 @@ func (c *InMemory) ByBareTypeName() *InMemory {
 	return v
 }
 
+// InDatabase returns a handle on the same catalog that finds types by name in the
+// database dbOid, also for a caller that does not name one. Two databases can have
+// a type of one name.
+func (c *InMemory) InDatabase(dbOid uint32) *InMemory {
+	if dbOid == c.database {
+		return c
+	}
+	v := c.session(c.tempOwner)
+	v.bareTypes, v.database = c.bareTypes, dbOid
+	return v
+}
+
+func (c *InMemory) databaseOr(dbOid []uint32) []uint32 {
+	if len(dbOid) == 0 && c.database != 0 {
+		return []uint32{c.database}
+	}
+	return dbOid
+}
+
 // TypeReference is the name of a type of the user in the schema ns, as the rest of
 // goopg uses it.
 func (c *InMemory) TypeReference(ns uint32, name string) string {

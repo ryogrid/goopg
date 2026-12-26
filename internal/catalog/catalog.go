@@ -3145,6 +3145,7 @@ type InMemory struct {
 	atEnd  func(func()) // see Uncommitted
 	// bareTypes: see ByBareTypeName.
 	bareTypes bool
+	database  uint32 // see InDatabase
 }
 
 // newInMemory returns the plain handle on st.
@@ -22140,6 +22141,7 @@ func (c *InMemory) RegisterEnumDuringRecovery(et *EnumType) {
 func (c *InMemory) LookupEnum(name string, dbOid ...uint32) (*EnumType, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	dbOid = c.databaseOr(dbOid)
 	name, ns, ok := c.typeNameLocked(name, dbOid)
 	if !ok {
 		return nil, false
@@ -22654,6 +22656,7 @@ func (c *InMemory) AllCompositeTypes() []*CompositeType {
 func (c *InMemory) LookupCompositeType(name string, dbOid ...uint32) *CompositeType {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	dbOid = c.databaseOr(dbOid)
 	return c.compositeTypeLocked(name, dbOid)
 }
 
@@ -23308,6 +23311,7 @@ func (c *InMemory) RegisterRange(def RangeType, dbOid ...uint32) *RangeType {
 func (c *InMemory) LookupRangeType(name string, dbOid ...uint32) (*RangeType, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	dbOid = c.databaseOr(dbOid)
 	rt := c.rangeTypeLocked(name, dbOid)
 	return rt, rt != nil
 }
@@ -23361,6 +23365,7 @@ func (c *InMemory) lookupRangeTypeByNameLocked(lowerName string) *RangeType {
 func (c *InMemory) LookupRangeTypeByMultirangeName(name string, dbOid ...uint32) (*RangeType, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	dbOid = c.databaseOr(dbOid)
 	name, ns, ok := c.typeNameLocked(name, dbOid)
 	if !ok {
 		return nil, false
@@ -23524,6 +23529,7 @@ func (c *InMemory) DropRangeTypeDuringRecovery(name string) {
 func (c *InMemory) LookupCompositeTypeFields(name string, dbOid ...uint32) []CompositeField {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	dbOid = c.databaseOr(dbOid)
 	bare, ns, ok := c.typeNameLocked(name, dbOid)
 	if !ok || ns != 0 && c.compositeTypeLocked(name, dbOid) == nil {
 		return nil
@@ -23543,6 +23549,7 @@ func (c *InMemory) LookupCompositeTypeFields(name string, dbOid ...uint32) []Com
 
 // HasCompositeType reports whether the given name refers to a composite type.
 func (c *InMemory) HasCompositeType(name string, dbOid ...uint32) bool {
+	dbOid = c.databaseOr(dbOid)
 	oid := resolveDBOid(dbOid)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -23760,6 +23767,7 @@ func (c *InMemory) domainCheckNameTaken(d *Domain, name string) bool {
 func (c *InMemory) LookupDomain(name string, dbOid ...uint32) (*Domain, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	dbOid = c.databaseOr(dbOid)
 	if len(dbOid) > 0 {
 		_, d := c.domainEntryLocked(dbOid[0], name)
 		return d, d != nil
@@ -24640,6 +24648,10 @@ func (c *InMemory) resolveColumnTypeLocked(typeName string) string {
 // prefers the default database, then public, then the lowest OID, so the
 // answer is deterministic once two schemas hold the same name. M0110-0001e2a.
 func (c *InMemory) lookupDomainByNameLocked(lowerName string) *Domain {
+	if c.database != 0 {
+		_, d := c.domainEntryLocked(c.database, lowerName)
+		return d
+	}
 	if strings.IndexByte(lowerName, '.') > 0 {
 		_, d := c.domainEntryLocked(DefaultDBOid, lowerName)
 		return d
