@@ -1,6 +1,10 @@
 package parser
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
+)
 
 // FigureIndexColname is parse_target.c FigureIndexColname: the name
 // transformIndexStmt gives an expression index column (indexcolname), which
@@ -109,6 +113,9 @@ func systemTypeColname(t ObjectName) string {
 	}
 	if t.Schema != "" {
 		return t.Name
+	}
+	if i := strings.LastIndexByte(t.Name, '.'); i >= 0 && sqlkeywords.IsBuiltinTypeName(t.Name[i+1:]) {
+		return t.Name[i+1:]
 	}
 	switch t.Name {
 	case "int", "integer":

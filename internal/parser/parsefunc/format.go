@@ -111,8 +111,12 @@ func typmodOut(oid uint32, typmod int32) string {
 func (c *Catalog) IsRowType(oid uint32) bool { return oid == RecordOID || c.IsComplex(oid) }
 
 // typeSchemaVisible reports a schema where a type is found without naming it:
-// one of the search path, or the temporary schema of the session.
-func (c *Catalog) typeSchemaVisible(schema string) bool {
+// one of the search path, or the temporary schema of the session. A built-in type
+// of the name comes first.
+func (c *Catalog) typeSchemaVisible(schema, name string) bool {
+	if schema != "pg_catalog" && sqlkeywords.IsCatalogTypeName(name) && c.schemaPosition("pg_catalog") < c.schemaPosition(schema) {
+		return false
+	}
 	return c.schemaPosition(schema) >= 0 || c.mem != nil && schema == c.mem.OwnTempSchema()
 }
 
@@ -139,10 +143,10 @@ func (c *Catalog) FormatTypeVisible(oid uint32, typmod int32) string {
 		if e := c.Type(t.Elem); e != nil && t.Subscript == 'a' {
 			t = e
 		}
-		if t.Schema != "" && c.typeSchemaVisible(t.Schema) {
+		if t.Schema != "" && c.typeSchemaVisible(t.Schema, t.Name) {
 			s = strings.TrimPrefix(s, quoteIdent(t.Schema)+".")
 		}
-	} else if t != nil && t.Schema != "" && c.typeSchemaVisible(t.Schema) {
+	} else if t != nil && t.Schema != "" && c.typeSchemaVisible(t.Schema, t.Name) {
 		s = strings.TrimPrefix(s, quoteIdent(t.Schema)+".")
 	}
 	return s
@@ -183,6 +187,9 @@ func (c *Catalog) GoopgTypeName(oid uint32) string {
 // rowTypeReference has the schema of a composite type if the name alone is that of
 // another one: tables in several schemas can have it.
 func (c *Catalog) rowTypeReference(oid uint32, t *TypeInfo) string {
+	if oid >= FirstGenbkiObjectID && t.Schema != "" && t.Schema != "pg_catalog" && sqlkeywords.IsBuiltinTypeName(t.Name) {
+		return t.Schema + "." + t.Name
+	}
 	if oid >= FirstGenbkiObjectID && t.TypType == 'c' && t.Schema != "" && c.userType(t.Name, false) != oid {
 		return t.Schema + "." + t.Name
 	}

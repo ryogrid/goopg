@@ -3,6 +3,8 @@ package catalog
 import (
 	"slices"
 	"strings"
+
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // UserTypeOID finds a user-defined type of one database by name, or the array
@@ -19,7 +21,7 @@ func (c *InMemory) UserTypeOID(name string, dbOid uint32) uint32 {
 	if d, ok := c.LookupDomain(elem, db); ok && d != nil {
 		return pick(d.OID, d.ArrayOID)
 	}
-	if i := strings.LastIndexByte(elem, '.'); i >= 0 {
+	if i := strings.LastIndexByte(elem, '.'); i >= 0 && !sqlkeywords.IsBuiltinTypeName(elem[i+1:]) {
 		elem = elem[i+1:]
 	}
 	if e, ok := c.LookupEnum(elem, db); ok && e != nil {
