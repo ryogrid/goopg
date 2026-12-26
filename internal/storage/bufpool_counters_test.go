@@ -223,7 +223,7 @@ func TestPoolOnFlushHooksFireOnDirtyVictimEviction(t *testing.T) {
 
 	var waits, dones int
 	pool.OnFlushWait = func() { waits++ }
-	pool.OnFlushDone = func() { dones++ }
+	pool.OnFlushDone = func(*Pool) { dones++ }
 
 	rel := RelFileNode{DBOid: 16384, RelOid: 1, Fork: MainFork}
 
@@ -299,7 +299,7 @@ func TestPoolOnExtendHooksFireOnPinNewExtend(t *testing.T) {
 
 	var waits, dones int
 	pool.OnExtendWait = func() { waits++ }
-	pool.OnExtendDone = func() { dones++ }
+	pool.OnExtendDone = func(*Pool) { dones++ }
 
 	rel := RelFileNode{DBOid: 16384, RelOid: 1, Fork: MainFork}
 

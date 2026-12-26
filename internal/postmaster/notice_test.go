@@ -72,12 +72,6 @@ FOR EACH ROW EXECUTE FUNCTION noticetest_trig_fn()`,
 	}
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
 
 // TestNoticeCapturePQ verifies that pq's notice handler fires when goopg
 // sends a NoticeResponse. This end-to-end test confirms the client-side

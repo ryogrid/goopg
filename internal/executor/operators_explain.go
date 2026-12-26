@@ -90,6 +90,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		// Execution Time (explain.c:525-565) (M0122-0019).
 		planNs = o.plan.PlanningNs
 		execStart := time.Now()
+		defer ctx.Pool.CountUsage()()
 		var inner Operator
 		var err error
 		prevScope := ctx.explainScope
@@ -4333,6 +4334,10 @@ func formatIndexOnlyCondRelabeled(p *optimizer.IndexOnlyScan, reg *subPlanReg, p
 			parts[i] = indexCondClause(indexColumnShown(reg, p.Index, s+i, prefix), "=", k, reg, indexKeyColumnType(p.Table, p.Index, s+i))
 		}
 		return indexCondAndText(parts)
+	}
+	if np := len(p.Keys); np > 0 && np < len(p.Index.Columns) && (p.LowKey != nil || p.HighKey != nil || p.LeadingNullTest != optimizer.IndexNullTestNone) {
+		return formatPrefixRangeIndexCond(p.Table, p.Index, p.Keys, p.LeadingNullTest, p.NullTestAfterBounds, p.ExtraNullTests,
+			p.LowKey, p.HighKey, p.LowOp, p.HighOp, reg, prefix, p.IndexCondOrder)
 	}
 	if p.LeadingNullTest != optimizer.IndexNullTestNone {
 		nt := formatNullTestIndexCond(p.Table, p.Index, p.LeadingNullTest, p.NullTestAfterBounds, p.ExtraNullTests, p.LowKey, p.HighKey, p.LowOp, p.HighOp, reg, prefix, p.IndexCondOrder)
@@ -9089,6 +9094,16 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		}
 	}
 
+	if opts.Verbose && opts.Buffers {
+		for _, w := range workerStats[statSrc] {
+			if line := formatBuffersLine(&w.Blocks); line != "" && !w.Leader && w.Loops > 0 {
+				wblocks.add(w.Worker, line)
+				if line := formatIOTimingsLine(&w.Blocks); line != "" {
+					wblocks.add(w.Worker, line)
+				}
+			}
+		}
+	}
 	wblocks.flush(rows, detailIndent)
 
 	if so, ok := n.(*optimizer.SetOp); ok && so.SubplansRemoved > 0 {

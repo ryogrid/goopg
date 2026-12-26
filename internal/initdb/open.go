@@ -1230,7 +1230,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			reg.WaitEventStart(procNum, activity.WaitTypeBufferPin, activity.WaitBufferPin)
 		}
 	}
-	pool.OnPinDone = func() {
+	pool.OnPinDone = func(by *storage.Pool) {
 		// The WAIT-EVENT window is emitted for every registered backend
 		// regardless of track_io_timing (upstream reports IO waits
 		// unconditionally); only the read_time ACCUMULATION stays gated on
@@ -1239,7 +1239,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 			d := reg.WaitEventEnd(procNum)
 			if _, _, tracked := reg.LookupTrackedGoroutine(); tracked {
-				pool.AddReadTimeNanos(int64(d))
+				by.AddReadTimeNanos(int64(d))
 			}
 		}
 	}
@@ -1250,11 +1250,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			reg.WaitEventStart(procNum, activity.WaitTypeIO, activity.WaitDataFileWrite)
 		}
 	}
-	pool.OnFlushDone = func() {
+	pool.OnFlushDone = func(by *storage.Pool) {
 		if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 			d := reg.WaitEventEnd(procNum)
 			if _, _, tracked := reg.LookupTrackedGoroutine(); tracked {
-				pool.AddWriteTimeNanos(int64(d))
+				by.AddWriteTimeNanos(int64(d))
 			}
 		}
 	}
@@ -1265,11 +1265,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			reg.WaitEventStart(procNum, activity.WaitTypeIO, activity.WaitDataFileExtend)
 		}
 	}
-	pool.OnExtendDone = func() {
+	pool.OnExtendDone = func(by *storage.Pool) {
 		if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 			d := reg.WaitEventEnd(procNum)
 			if _, _, tracked := reg.LookupTrackedGoroutine(); tracked {
-				pool.AddExtendTimeNanos(int64(d))
+				by.AddExtendTimeNanos(int64(d))
 			}
 		}
 	}

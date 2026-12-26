@@ -3116,9 +3116,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	// Open that errors after a build spilled — or a cancelled query — never
 	// reaches the Close that would do it. Per STATEMENT rather than per
 	// dispatch: a batch of 100 statements must not accumulate 100
-	// statements' worth of temp files. Cursors are safe because they
-	// materialise their rows (cursorEntry.Rows) instead of holding an open
-	// operator across statements.
+	// statements' worth of temp files. Cursors have contexts of their own.
 	defer ctx.ReleaseSpillFiles()
 	// LISTEN / NOTIFY / UNLISTEN are handled at the server layer: the
 	// notification hub is cross-session server state, not an executor operator,
@@ -3273,26 +3271,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 			// wire frame so the simple-query result loop is O(1)
 			// allocation across rows AND statements.
 			cells, valueBuf := w.DataRowScratch(len(row))
-			for i, d := range row {
-				if d.IsNull() {
-					cells = append(cells, nil)
-					continue
-				}
-				start := len(valueBuf)
-				valueBuf = out.Append(valueBuf, i, d)
-				cell := valueBuf[start:len(valueBuf)]
-				if cell == nil {
-					// Non-null Datum rendered to zero bytes (empty
-					// string/bytea) on a still-nil scratch buffer: slicing
-					// a nil []byte with [0:0] yields nil, indistinguishable
-					// from the d.IsNull() sentinel above. Coerce to a
-					// non-nil zero-length slice so the DataRow encoder
-					// emits length 0, not the NULL length -1
-					// (M0134-datarow-empty-string).
-					cell = []byte{}
-				}
-				cells = append(cells, cell)
-			}
+			cells, valueBuf = encodeCells(out, row, cells, valueBuf)
 			cells = s.maybeConvertCellsForClientEncoding(cells, ctx.GetSetting)
 			if err := w.PutDataRowScratch(cells, valueBuf); err != nil {
 				_ = op.Close()
@@ -3581,29 +3560,14 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 
 	out := schemaOutput(ectx, schema)
 	clientEnc := resultEncoding(ectx.GetSetting) // the rows are all made
-	for _, row := range rows {
+	for i := range rows.n {
+		row, err := rows.row(i)
+		if err != nil {
+			return s.writeQueryError(w, execErrCode(err), execErrMsg(err))
+		}
 		if schema != nil {
 			cells, valueBuf := w.DataRowScratch(len(row))
-			for i, d := range row {
-				if d.IsNull() {
-					cells = append(cells, nil)
-					continue
-				}
-				start := len(valueBuf)
-				valueBuf = out.Append(valueBuf, i, d)
-				cell := valueBuf[start:len(valueBuf)]
-				if cell == nil {
-					// Non-null Datum rendered to zero bytes (empty
-					// string/bytea) on a still-nil scratch buffer: slicing
-					// a nil []byte with [0:0] yields nil, indistinguishable
-					// from the d.IsNull() sentinel above. Coerce to a
-					// non-nil zero-length slice so the DataRow encoder
-					// emits length 0, not the NULL length -1
-					// (M0134-datarow-empty-string).
-					cell = []byte{}
-				}
-				cells = append(cells, cell)
-			}
+			cells, valueBuf = encodeCells(out, row, cells, valueBuf)
 			cells = convertCells(cells, clientEnc)
 			if err := w.PutDataRowScratch(cells, valueBuf); err != nil {
 				return err
@@ -3656,9 +3620,10 @@ func startPortal(ectx *executor.Context, cur *cursorEntry, node optimizer.Node, 
 	cur.Schema = op.Schema()
 	cur.uses = ectx.TakeLockedTables()
 	declared := newCursorContext(ectx, nil)
+	cur.Rows = executor.NewRowStore(declared, len(cur.Schema))
 	start := func(op executor.Operator) {
 		cur.tables = executor.FindCursorTables(declared, op)
-		executor.BorrowRows(op) // appendCursorRow copies them
+		executor.BorrowRows(op) // RowStore copies them
 		mctx := mmgr.Acquire(sessMctx, mmgr.KindStmt)
 		cur.portal = &cursorPortal{op: op, ectx: newCursorContext(declared, mctx), mctx: mctx}
 	}

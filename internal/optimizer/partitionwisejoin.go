@@ -366,7 +366,9 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 		// where PG keeps them (regress aggregates' p_t1).
 		unrestricted := f == nil || f.Predicate == nil
 		ordered := len(s.queryPathkeys) > 0 || !single && len(mergeableColumnExprsFor(rel.Relids, s.clausesAll(), leafExprKeyOf(rel.baseLeaf))) > 0
-		if unrestricted && !foreign && (!ordered || ps != nil && membersCarryFilters(so)) {
+		// Or for an index-only scan, which is cheaper than reading the table.
+		indexOnly := unrestricted && !foreign && s.someIndexCovers(rel, memberTable(members[0]))
+		if unrestricted && !foreign && (!ordered && !indexOnly || ps != nil && membersCarryFilters(so)) {
 			// Members whose scans already carry the WHERE quals (pushed
 			// down before the search) are a restricted appendrel without
 			// the parent Filter slices 1-5 key on; they stay whole.
@@ -394,7 +396,7 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 			// The appendrel's own plan was priced without the wrapper.
 			rel.Pathlist = nil
 		}
-		if !unrestricted || foreign {
+		if !unrestricted || foreign || indexOnly && slices.ContainsFunc(children, isIndexOnlyMember) {
 			pa := newPartitionwiseAppendPath(rel, children, s.cp)
 			pa.pwParents, pa.pwNumbers = []*SetOp{so}, numbers
 			pa.pwFills = fills
@@ -436,6 +438,23 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 		}
 		setCheapest(rel)
 	}
+}
+
+// someIndexCovers says that an index-only scan of tbl, a member of rel, can give what the
+// statement reads.
+func (s *searchCtx) someIndexCovers(rel *RelOptInfo, tbl *catalog.Table) bool {
+	if tbl == nil || !s.neededColsKnown || indexOnlyHardDisabled(s.cat) {
+		return false
+	}
+	needed := s.neededColumnsOfRel(rel, tbl)
+	return needed != nil && slices.ContainsFunc(plannerIndexes(s.cat, tbl), func(idx *catalog.Index) bool {
+		_, ok := indexCoversColumns(s.cat, idx, needed)
+		return ok && !idx.HasPredicate
+	})
+}
+
+func isIndexOnlyMember(p *Path) bool {
+	return p.IndexOnly || p.Kind == PathAppendMember && isIndexOnlyMember(p.Children[0])
 }
 
 // sizedAppend has the relations of the members of an appendrel and what adds
@@ -1207,7 +1226,7 @@ func (s *searchCtx) addChildIndexOnlyPaths(rel *RelOptInfo, tbl *catalog.Table, 
 		}
 	}
 	needed := s.childNeededColumns(rel, tbl)
-	if len(needed) == 0 {
+	if needed == nil {
 		return
 	}
 	for _, idx := range plannerIndexes(s.cat, tbl) {

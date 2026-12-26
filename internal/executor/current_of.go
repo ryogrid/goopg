@@ -134,27 +134,6 @@ func operatorIn(tree *opTreeSlab, idx int32) Operator {
 	return nil
 }
 
-// Rows are the rows that the row which the cursor's plan has just returned was
-// made of.
-func (t *CursorTables) Rows() []CursorRow {
-	if t.locks != nil {
-		return t.locks.currentRows()
-	}
-	leaf := t.scans
-	if leaf == nil {
-		return nil
-	}
-	src, _ := leaf.(currentTIDProvider)
-	if src == nil {
-		return nil
-	}
-	rel, tid, ok := src.currentTID()
-	if !ok {
-		return nil
-	}
-	return []CursorRow{{t.byRel[rel], tid}}
-}
-
 // currentOf is execCurrentOf: the row of tbl that the cursor is on. ok is false
 // if the current row comes from another member of an inheritance tree.
 func (c *Context) currentOf(cursor string, tbl *catalog.Table) (tid storage.ItemPointer, ok bool, err error) {
