@@ -1,6 +1,7 @@
 package testport
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -29,14 +30,33 @@ func (n changeNodes) connect(at int) string {
 }
 
 func (n changeNodes) psql(script string) string {
-	cmd := exec.Command(filepath.Join(n.bin, "psql"), "-X", "-A", "-t", "-h", "127.0.0.1", "-p", n.coordinator, "-U", "postgres", "-d", "postgres", "-f", "-")
+	ctx, cancel := context.WithTimeout(context.Background(), scriptLimit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(n.bin, "psql"), "-X", "-A", "-t", "-h", "127.0.0.1", "-p", n.coordinator, "-U", "postgres", "-d", "postgres", "-f", "-")
 	cmd.Env = append(os.Environ(), "PGOPTIONS=-c statement_timeout="+map[bool]string{true: "1s", false: "3s"}[n.name == "ref"])
 	cmd.Stdin = strings.NewReader(script)
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil && n.name == "ref" {
+		n.killStuck()
+	}
 	if err != nil {
 		return string(out) + "\n#x psql: " + err.Error() + "\n"
 	}
 	return string(out)
+}
+
+// scriptLimit is far more than a script needs whose statements all end in time.
+const scriptLimit = 3 * time.Minute
+
+// killStuck ends the backends of PostgreSQL that ignore statement_timeout: some
+// asynchronous plans of 18.3 wait for a connection in a loop without interrupts
+// (layout 3084). The server starts again, as after an assertion.
+func (n changeNodes) killStuck() {
+	out, _ := exec.Command(filepath.Join(n.bin, "psql"), "-X", "-A", "-t", "-h", "127.0.0.1", "-p", n.coordinator, "-U", "postgres", "-d", "postgres", "-c",
+		"select pid from pg_stat_activity where state = 'active' and query_start < now() - interval '30 s'").Output()
+	for _, pid := range strings.Fields(string(out)) {
+		_ = exec.Command(filepath.Join(n.bin, "pg_ctl"), "kill", "QUIT", pid).Run()
+	}
 }
 
 // prepare makes the databases, the servers and the tables that the scripts read.
