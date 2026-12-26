@@ -860,7 +860,7 @@ func (c *Conn) ask(ctx context.Context, sql, shown string) (string, outcome) {
 // dropConnection is pqDropConnection: it closes the socket, which ends the
 // reader goroutine. Input that has been taken from the inbox stays available.
 func (c *Conn) dropConnection() {
-	c.class, c.query = queryNone, "" // pqFreeCommandQueue
+	c.class, c.query, c.ahead = queryNone, "", nil // pqFreeCommandQueue
 	if !c.open.Swap(false) {
 		return
 	}
