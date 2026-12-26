@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"strings"
 	"unsafe"
 
 	"github.com/goopg/goopg/internal/executor/hashsize"
@@ -54,7 +55,25 @@ type hashAggStat struct {
 	batches    int
 }
 
-// line is that of show_hashagg_info.
+// hashAggLine is the line of show_hashagg_info, "" if there is nothing to say.
+func (r *subPlanReg) hashAggLine(n optimizer.Node, costs bool) string {
+	if r == nil {
+		return ""
+	}
+	var parts []string
+	if costs && r.hashMemLimit > 0 {
+		if label := describePlan(n, nil); strings.HasSuffix(label, "HashAggregate") || strings.HasSuffix(label, "MixedAggregate") {
+			if planned := optimizer.HashAggPlannedPartitions(n, r.hashMemLimit); planned > 0 {
+				parts = append(parts, fmt.Sprintf("Planned Partitions: %d", planned))
+			}
+		}
+	}
+	if s := r.hashAggs[n]; s != nil {
+		parts = append(parts, s.line())
+	}
+	return strings.Join(parts, "  ")
+}
+
 func (s *hashAggStat) line() string {
 	// An empty table of PostgreSQL has some kB too.
 	line := fmt.Sprintf("Batches: %d  Memory Usage: %dkB", s.batches, 24+(s.peak+1023)/1024)

@@ -1,0 +1,145 @@
+-- EXPLAIN with costs tells how many files a hashed aggregation expects to need, before
+-- the batches of ANALYZE; in the other formats also that it expects none.
+create table t (b int);
+CREATE TABLE
+insert into t select i % 5000 from generate_series(1, 20000) i;
+INSERT 0 20000
+analyze t;
+ANALYZE
+set max_parallel_workers_per_gather = 0;
+SET
+set enable_sort = off;
+SET
+set work_mem = '64kB';
+SET
+explain select b, count(*), sum(b) from t group by b;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ HashAggregate  (cost=1464.00..1670.25 rows=5000 width=20)
+   Group Key: b
+   Planned Partitions: 4
+   ->  Seq Scan on t  (cost=0.00..289.00 rows=20000 width=4)
+(4 rows)
+
+explain select b, count(*) from t group by b having count(*) > 3;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ HashAggregate  (cost=1414.00..1632.75 rows=1667 width=12)
+   Group Key: b
+   Filter: (count(*) > 3)
+   Planned Partitions: 4
+   ->  Seq Scan on t  (cost=0.00..289.00 rows=20000 width=4)
+(5 rows)
+
+explain select distinct b from t;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ HashAggregate  (cost=1364.00..1570.25 rows=5000 width=4)
+   Group Key: b
+   Planned Partitions: 4
+   ->  Seq Scan on t  (cost=0.00..289.00 rows=20000 width=4)
+(4 rows)
+
+explain (costs off) select b, count(*) from t group by b;
+     QUERY PLAN      
+---------------------
+ HashAggregate
+   Group Key: b
+   ->  Seq Scan on t
+(3 rows)
+
+explain select b % 10, count(*) from t group by 1;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ HashAggregate  (cost=1464.00..1682.75 rows=5000 width=12)
+   Group Key: (b % 10)
+   Planned Partitions: 4
+   ->  Seq Scan on t  (cost=0.00..339.00 rows=20000 width=4)
+(4 rows)
+
+explain (format json) select b, count(*) from t group by b;
+                QUERY PLAN                 
+-------------------------------------------
+ [                                        +
+   {                                      +
+     "Plan": {                            +
+       "Node Type": "Aggregate",          +
+       "Strategy": "Hashed",              +
+       "Partial Mode": "Simple",          +
+       "Parallel Aware": false,           +
+       "Async Capable": false,            +
+       "Startup Cost": 1414.00,           +
+       "Total Cost": 1620.25,             +
+       "Plan Rows": 5000,                 +
+       "Plan Width": 12,                  +
+       "Disabled": false,                 +
+       "Group Key": ["b"],                +
+       "Planned Partitions": 4,           +
+       "Plans": [                         +
+         {                                +
+           "Node Type": "Seq Scan",       +
+           "Parent Relationship": "Outer",+
+           "Parallel Aware": false,       +
+           "Async Capable": false,        +
+           "Relation Name": "t",          +
+           "Alias": "t",                  +
+           "Startup Cost": 0.00,          +
+           "Total Cost": 289.00,          +
+           "Plan Rows": 20000,            +
+           "Plan Width": 4,               +
+           "Disabled": false              +
+         }                                +
+       ]                                  +
+     }                                    +
+   }                                      +
+ ]
+(1 row)
+
+explain (format json) select b % 10, count(*) from t group by 1;
+                QUERY PLAN                 
+-------------------------------------------
+ [                                        +
+   {                                      +
+     "Plan": {                            +
+       "Node Type": "Aggregate",          +
+       "Strategy": "Hashed",              +
+       "Partial Mode": "Simple",          +
+       "Parallel Aware": false,           +
+       "Async Capable": false,            +
+       "Startup Cost": 1464.00,           +
+       "Total Cost": 1682.75,             +
+       "Plan Rows": 5000,                 +
+       "Plan Width": 12,                  +
+       "Disabled": false,                 +
+       "Group Key": ["(b % 10)"],         +
+       "Planned Partitions": 4,           +
+       "Plans": [                         +
+         {                                +
+           "Node Type": "Seq Scan",       +
+           "Parent Relationship": "Outer",+
+           "Parallel Aware": false,       +
+           "Async Capable": false,        +
+           "Relation Name": "t",          +
+           "Alias": "t",                  +
+           "Startup Cost": 0.00,          +
+           "Total Cost": 339.00,          +
+           "Plan Rows": 20000,            +
+           "Plan Width": 4,               +
+           "Disabled": false              +
+         }                                +
+       ]                                  +
+     }                                    +
+   }                                      +
+ ]
+(1 row)
+
+set work_mem = '1MB';
+SET
+explain select b, count(*) from t group by b;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ HashAggregate  (cost=389.00..439.00 rows=5000 width=12)
+   Group Key: b
+   ->  Seq Scan on t  (cost=0.00..289.00 rows=20000 width=4)
+(3 rows)
+
