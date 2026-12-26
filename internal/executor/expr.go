@@ -9706,6 +9706,11 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	if res, ok, err := recordInList(ctx, x, operand, values); ok || err != nil {
 		return res, err
 	}
+	if x.AnyOp == parser.OpNe && x.AllOp { // NOT IN
+		if res, served := litList.probeSet(operand, true, opBP, opLit); served {
+			return res, nil
+		}
+	}
 	// op ALL semantics (ScalarArrayOpExpr, useOr=false): `left op ALL(...)` —
 	// AND of (left op elem) for each element; false as soon as one element
 	// fails the comparison. M0122-0004.
@@ -9796,12 +9801,8 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	// A literal list of nine or more items is probed through a hash set,
 	// as PG hashes such a ScalarArrayOp (M0122-0012 slice 50; TPC-DS Q8's
 	// 400 zip codes): exact for the pairings it serves, the loop otherwise.
-	if litList != nil && len(values) >= minHashedInListItems {
-		if h := litList.hashed(opBP, opLit); h.ok {
-			if res, served := h.probe(operand, x.Negated); served {
-				return res, nil
-			}
-		}
+	if res, served := litList.probeSet(operand, x.Negated, opBP, opLit); served {
+		return res, nil
 	}
 	coerced := litList.coercedItems(operand.Kind, opBP, opLit)
 	for i, v := range values {
@@ -10073,11 +10074,33 @@ type inListConst struct {
 	// hash is the list as a hash set for the plain-equality loop
 	// (inListConst.hashed, in_list_hash.go).
 	hash inListHash
+	// intHash is the set of the items that are integers written as text.
+	intHash inListHash
 	// fraction is that of fractionElem.
 	fraction      string
 	fractionKnown bool
 	// text answers for a short list on a column of a text type.
 	text *inListText
+	// array is set for the one array of ANY or ALL that has the same value for many
+	// rows: a parameter or the result of an InitPlan. values are the elements of
+	// arrayText, its last value.
+	array     bool
+	arrayText string
+}
+
+// constantForScan reports whether e is a parameter or an InitPlan, perhaps with a cast.
+func constantForScan(e optimizer.Expr) bool {
+	switch x := e.(type) {
+	case *optimizer.ParamRef, *optimizer.ExecParamRef, *optimizer.OuterColumnRef:
+		return true
+	case *optimizer.ArraySubqueryExpr:
+		return x.IsNonCorrelated
+	case *optimizer.SubqueryExpr:
+		return x.IsNonCorrelated
+	case *optimizer.CastExpr:
+		return constantForScan(x.Operand)
+	}
+	return false
 }
 
 // inListItems returns an IN's items with the per-item bpchar metadata
@@ -10097,12 +10120,43 @@ func inListItems(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum, []i
 	c := ctx.inListConsts[x]
 	if c == nil {
 		c = &inListConst{literal: inListIsLiteral(x)}
+		c.array = !c.literal && x.Quantified && !x.SplicedArray && len(x.List) == 1 && constantForScan(x.List[0])
 		if !c.literal {
 			if ctx.inListConsts == nil {
 				ctx.inListConsts = make(map[*optimizer.InExpr]*inListConst)
 			}
 			ctx.inListConsts[x] = c
 		}
+	}
+	if c.array {
+		e := x.List[0]
+		source := e
+		for cast, ok := source.(*optimizer.CastExpr); ok; cast, ok = source.(*optimizer.CastExpr) {
+			source = cast.Operand
+		}
+		v, err := evalExprSlot(source, slot, ctx)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if v.Kind == KindString && c.values != nil && c.arrayText == v.StringValue() {
+			return c.values, c.itemBP, c.itemLit, c, nil
+		}
+		c.values = nil
+		given := v
+		if source != e {
+			if v, err = evalExprSlot(e, slot, ctx); err != nil {
+				return nil, nil, nil, nil, err
+			}
+		}
+		v = v.MaterializeArena()
+		values, itemBP, itemLit := inListMetaOf(x, expandInArray(x, []Datum{v}, ctx))
+		if given.Kind == KindString && v.Kind == KindString && len(values) > 0 {
+			c.values, c.itemBP, c.itemLit = values, itemBP, itemLit
+			c.arrayText, c.coerced = given.MaterializeArena().StringValue(), nil
+			c.hash, c.intHash = inListHash{}, inListHash{}
+		}
+		// A set is made only when the array is used again.
+		return values, itemBP, itemLit, nil, nil
 	}
 	if !c.literal {
 		values, itemBP, itemLit, err := inListItemsEval(x, slot, ctx)
@@ -10176,6 +10230,12 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		itemBP, itemLit := subqueryInListMeta(x, len(values), ctx)
 		return values, itemBP, itemLit, nil
 	}
+	values, itemBP, itemLit := inListMetaOf(x, values)
+	return values, itemBP, itemLit, nil
+}
+
+// inListMetaOf adds the metadata to the items of a value list or an array.
+func inListMetaOf(x *optimizer.InExpr, values []Datum) ([]Datum, []int64, []bool) {
 	itemBP := make([]int64, len(values))
 	itemLit := make([]bool, len(values))
 	switch {
@@ -10204,7 +10264,7 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			itemLit[i] = lit
 		}
 	}
-	return values, itemBP, itemLit, nil
+	return values, itemBP, itemLit
 }
 
 func bpcharArray(e optimizer.Expr) bool {
@@ -10456,16 +10516,20 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		}
 		rawOut = append(rawOut, v)
 	}
-	// Expand array-literal elements: a KindString "{...}" in the list is treated
-	// as an array of individual text values, matching PostgreSQL's = ANY (array)
-	// semantics where the single operand is an array type.
+	return expandInArray(x, rawOut, ctx), nil
+}
+
+// expandInArray expands array-literal elements: a KindString "{...}" in the list is
+// treated as an array of individual text values, matching PostgreSQL's = ANY (array)
+// semantics where the single operand is an array type.
+func expandInArray(x *optimizer.InExpr, rawOut []Datum, ctx *Context) []Datum {
 	if len(rawOut) == 1 {
 		v := rawOut[0]
 		if v.Kind == KindString {
 			s := v.StringValue()
 			vector := x.Quantified && !x.SplicedArray && (s == "" || isVectorText(s))
 			if vector && s == "" {
-				return nil, nil
+				return nil
 			}
 			if vector || len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' {
 				elems := parseTextArrayElems(s)
@@ -10487,11 +10551,11 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 					}
 					out[i] = NewStringDatum(el.Text)
 				}
-				return out, nil
+				return out
 			}
 		}
 	}
-	return rawOut, nil
+	return rawOut
 }
 
 // evalExistsExpr evaluates `[NOT] EXISTS (subquery)`. Opens

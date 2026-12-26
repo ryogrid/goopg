@@ -354,6 +354,8 @@ var exprSwitchInventory = map[string]walkerRole{
 	// Added by M0119-0006. See failClosedTypeResolver's comment: an
 	// unenumerated Expr type makes ExprResultType decline, never guess.
 	"expr_result_type.go:ExprResultType": failClosedTypeResolver,
+	// The other types descend by exprChildSlots, and an unknown one has no known collation.
+	"outercollation.go:defaultCollationExpr": failClosedTypeResolver,
 
 	"planner.go:exprSideUnder":                   nonRecursiveClassifier,
 	"planner.go:exprType":                        walkerPending, // 22 of 32 arms

@@ -167,3 +167,37 @@ func (h *inListHash) probe(operand Datum, negated bool) (Datum, bool) {
 	}
 	return NewBoolDatum(negated), true
 }
+
+// probeSet answers `operand IN (list)` from a set of the items, if there is one for
+// operand. Integers are found among items that are text, as the elements of an array are.
+func (c *inListConst) probeSet(operand Datum, negated bool, opBP int64, opLit bool) (Datum, bool) {
+	if c == nil || len(c.values) < minHashedInListItems {
+		return Datum{}, false
+	}
+	if h := c.hashed(opBP, opLit); h.ok {
+		if res, served := h.probe(operand, negated); served {
+			return res, true
+		}
+	}
+	if operand.Kind != KindInt {
+		return Datum{}, false
+	}
+	h := &c.intHash
+	if !h.built {
+		h.built, h.ok, h.ints = true, true, make(map[int64]struct{}, len(c.values))
+		for i, v := range c.coercedItems(KindInt, opBP, opLit) {
+			switch {
+			case c.values[i].IsNull():
+				h.hasNull = true
+			case v.Kind != KindInt:
+				h.ok = false // the comparison raises an error
+			default:
+				h.ints[v.Int] = struct{}{}
+			}
+		}
+	}
+	if !h.ok {
+		return Datum{}, false
+	}
+	return h.probe(operand, negated)
+}
