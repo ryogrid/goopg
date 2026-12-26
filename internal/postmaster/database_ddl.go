@@ -61,6 +61,7 @@ import (
 	"github.com/goopg/goopg/internal/initdb"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/utils/errcodes"
@@ -1674,7 +1675,7 @@ func copyRelationFileFsync(src, dst string) (err error) {
 	if _, err = io.Copy(out, in); err != nil {
 		return err
 	}
-	return out.Sync()
+	return file.Sync(out)
 }
 
 // syncCopiedTableCatalogHeap persists newTbl's pg_class/pg_attribute rows

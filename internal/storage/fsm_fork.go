@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // FSM fork page layout (mirrors PG fsm_internals.h / fsmpage.c).
@@ -276,7 +277,7 @@ func (w *forkWriter) flush() error {
 	for _, p := range pending {
 		var err error
 		if w.sync && failed == nil {
-			err = p.tmp.Sync()
+			err = file.Sync(p.tmp)
 		}
 		if cerr := p.tmp.Close(); err == nil {
 			err = cerr

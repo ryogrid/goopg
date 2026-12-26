@@ -43,6 +43,7 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 const usage = `goopg — a Go reimplementation of PostgreSQL.
@@ -550,6 +551,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			cfg.NoTCP = strings.Trim(strings.TrimSpace(v.Display()), "'") == ""
 		}
 	}
+	file.SetFsync(boolGUC(registry, "fsync", true))
 	// CreateDataDirLockFile (PostmasterMain): postmaster.pid is created
 	// before the data directory is touched — before crash or archive
 	// recovery — so a second server on a directory a live one owns stops
@@ -579,9 +581,12 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 				}
 				return 1
 			}
-			// The lock file's on_proc_exit unlink; the server's own teardown
-			// removes it first on a normal run.
-			defer func() { _ = control.RemoveDataDirLockFile(*dataDir) }()
+			// UnlinkLockFiles: the last act of the server, after the
+			// shutdown checkpoint, so no successor starts before.
+			defer func() {
+				_ = control.RemoveDataDirLockFile(*dataDir)
+				logger.Info("database system is shut down")
+			}()
 		}
 	}
 	// PostmasterMain: remove a stale current_logfiles, then SysLogger_Start.
@@ -625,9 +630,6 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		walSenderMemBuf := int64(intGUC(registry, misc.GoopgWalSenderMemoryBuffer, 16<<20))
 		walBuffers := resolveWALBuffers(registry, poolSlots) * xlogBlockSize
 		walSyncMethod := stringGUC(registry, "wal_sync_method", "fdatasync")
-		// fsync=off (test harnesses only) turns every runtime durability
-		// sync into a no-op; write ordering/content are unchanged.
-		fsyncEnabled := boolGUC(registry, "fsync", true)
 		// min_wal_size/max_wal_size are stored in MB (matching upstream);
 		// wal.Config.MinWALSize/MaxWALSize want bytes.
 		walMinSizeBytes := int64(intGUC(registry, "min_wal_size", 80)) * 1024 * 1024
@@ -667,7 +669,6 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			WALSenderMemoryBuffer: walSenderMemBuf,
 			WALBuffers:            walBuffers,
 			WALSyncMethod:         walSyncMethod,
-			FsyncDisabled:         !fsyncEnabled,
 			WALMinSize:            walMinSizeBytes,
 			WALMaxSize:            walMaxSizeBytes,
 			CommitDelayUs:         int64(intGUC(registry, "commit_delay", 0)),
@@ -1026,6 +1027,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 	cfg.ApplyCheckpointGUCs = func() {
 		applyCheckpointGUCs()
 		applyLogMinMessages(cfg.Registry)
+		file.SetFsync(boolGUC(cfg.Registry, "fsync", true))
 		// pgarch's SIGHUP sets its latch: a reload (a fixed archive_command)
 		// retries the ready files at once, not at the next minute's wakeup.
 		walArchiver.Wakeup()
@@ -1750,12 +1752,50 @@ func poolSlotsFromGUC(registry *misc.Registry) int {
 	return slots
 }
 
+// stopTimeout is pg_ctl's DEFAULT_WAIT. One fsync of the shutdown checkpoint
+// can take tens of seconds on a busy disk.
+const stopTimeout = 60
+
+// requestStop asks the server of pf to shut down. smart/fast both run a
+// graceful shutdown (final checkpoint → pg_control State = DB_SHUTDOWNED);
+// immediate skips the shutdown checkpoint, so the cluster is left at
+// DB_IN_PRODUCTION and recovers on the next start, as after PostgreSQL's
+// SIGQUIT (M0110-0004 / RW-002 b). Without a control socket — the server is in
+// its startup phase, or already past the socket's end in its shutdown — the
+// request is pg_ctl's signal: SIGTERM, SIGINT or SIGQUIT.
+func requestStop(pf control.PIDFile, mode string) error {
+	cmd, sig := "STOP", syscall.SIGINT
+	switch {
+	case strings.EqualFold(mode, "smart"):
+		sig = syscall.SIGTERM
+	case strings.EqualFold(mode, "immediate"):
+		cmd, sig = "STOPIMMEDIATE", syscall.SIGQUIT
+	}
+	if pf.SocketPath != "" {
+		reply, err := control.Send(pf.SocketPath, cmd, stopTimeout*time.Second)
+		if err == nil && reply != "OK" {
+			return fmt.Errorf("unexpected reply %q", reply)
+		}
+		if err == nil {
+			return nil
+		}
+		var op *net.OpError
+		if !errors.As(err, &op) || op.Op != "dial" || !control.ProcessAlive(pf.PID) {
+			return err
+		}
+	}
+	if err := syscall.Kill(pf.PID, sig); err != nil {
+		return fmt.Errorf("could not send stop signal (PID: %d): %w", pf.PID, err)
+	}
+	return nil
+}
+
 func runStop(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dataDir := fs.String("D", "", "data directory of the server to stop (required)")
 	mode := fs.String("mode", "fast", "shutdown mode: smart|fast (graceful, DB_SHUTDOWNED) | immediate (no checkpoint, DB_IN_PRODUCTION)")
-	timeoutSec := fs.Int("t", 30, "seconds to wait for shutdown to complete")
+	timeoutSec := fs.Int("t", stopTimeout, "seconds to wait for shutdown to complete")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -1772,42 +1812,9 @@ func runStop(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "goopg stop: %v\n", err)
 		return 1
 	}
-	// smart/fast both run a graceful shutdown (final checkpoint →
-	// pg_control State = DB_SHUTDOWNED). immediate skips the shutdown
-	// checkpoint so the cluster is left at DB_IN_PRODUCTION (recovered via
-	// WAL replay on the next start), mirroring upstream's immediate
-	// (SIGQUIT) shutdown — see runStart's cfg.OnStopImmediate wiring and
-	// the control-plane STOPIMMEDIATE handler. (M0110-0004 / RW-002 b.)
-	stopCmd := "STOP"
-	if strings.EqualFold(*mode, "immediate") {
-		stopCmd = "STOPIMMEDIATE"
-	}
-	if pf.SocketPath == "" {
-		// The server is still in its startup phase (crash or archive
-		// recovery): the lock file exists but the control socket is not
-		// bound yet. Signal it, as pg_ctl stop always does — SIGTERM for
-		// smart, SIGINT for fast, SIGQUIT for immediate.
-		sig := syscall.SIGINT
-		switch {
-		case strings.EqualFold(*mode, "smart"):
-			sig = syscall.SIGTERM
-		case stopCmd == "STOPIMMEDIATE":
-			sig = syscall.SIGQUIT
-		}
-		if err := syscall.Kill(pf.PID, sig); err != nil {
-			fmt.Fprintf(stderr, "goopg stop: could not send stop signal (PID: %d): %v\n", pf.PID, err)
-			return 1
-		}
-	} else {
-		reply, err := control.Send(pf.SocketPath, stopCmd, time.Duration(*timeoutSec)*time.Second)
-		if err != nil {
-			fmt.Fprintf(stderr, "goopg stop: %v\n", err)
-			return 1
-		}
-		if reply != "OK" {
-			fmt.Fprintf(stderr, "goopg stop: unexpected reply %q\n", reply)
-			return 1
-		}
+	if err := requestStop(pf, *mode); err != nil {
+		fmt.Fprintf(stderr, "goopg stop: %v\n", err)
+		return 1
 	}
 	// Wait for the process to actually exit so a follow-up
 	// `goopg start` doesn't race with the previous incarnation.
@@ -1845,7 +1852,7 @@ func runRestartWithStarter(args []string, stdout, stderr io.Writer, start func([
 	addr := fs.String("listen", "", "TCP listen address (host:port); default: the stopped instance's own address, else 127.0.0.1:5432")
 	hbaPath := fs.String("hba", "", "path to pg_hba.conf (default: <datadir>/pg_hba.conf, then built-in loopback-trust policy)")
 	mode := fs.String("mode", "fast", "shutdown mode for the running instance, if any: smart|fast (graceful) | immediate")
-	timeoutSec := fs.Int("t", 30, "seconds to wait for the running instance to stop")
+	timeoutSec := fs.Int("t", stopTimeout, "seconds to wait for the running instance to stop")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -1857,17 +1864,8 @@ func runRestartWithStarter(args []string, stdout, stderr io.Writer, start func([
 	pf, err := control.ParsePIDFile(*dataDir)
 	switch {
 	case err == nil && control.ProcessAlive(pf.PID):
-		stopCmd := "STOP"
-		if strings.EqualFold(*mode, "immediate") {
-			stopCmd = "STOPIMMEDIATE"
-		}
-		reply, sendErr := control.Send(pf.SocketPath, stopCmd, time.Duration(*timeoutSec)*time.Second)
-		if sendErr != nil {
-			fmt.Fprintf(stderr, "goopg restart: stop failed: %v\n", sendErr)
-			return 1
-		}
-		if reply != "OK" {
-			fmt.Fprintf(stderr, "goopg restart: stop failed: unexpected reply %q\n", reply)
+		if err := requestStop(pf, *mode); err != nil {
+			fmt.Fprintf(stderr, "goopg restart: stop failed: %v\n", err)
 			return 1
 		}
 		deadline := time.Now().Add(time.Duration(*timeoutSec) * time.Second)

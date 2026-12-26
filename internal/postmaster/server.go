@@ -136,6 +136,9 @@ type Config struct {
 	// mirroring upstream's immediate (SIGQUIT) shutdown.
 	// See docs/design/root-0037-nightly-server-shutdown-ladder.md.
 	ShutdownDeadline time.Duration
+	// LockFileRecheck is how often postmaster.pid is checked to still name
+	// this server; zero is the postmaster's minute.
+	LockFileRecheck time.Duration
 
 	// Policy decides whether to admit a connection based on the
 	// (conn-type, remote, database, user) tuple from the StartupMessage.
@@ -382,6 +385,9 @@ func (c *Config) defaults() {
 	if c.HandshakeTimeout == 0 {
 		c.HandshakeTimeout = 30 * time.Second
 	}
+	if c.LockFileRecheck == 0 {
+		c.LockFileRecheck = time.Minute
+	}
 	if c.ShutdownDeadline == 0 {
 		c.ShutdownDeadline = 120 * time.Second
 	}
@@ -462,6 +468,10 @@ type Server struct {
 	// controlListener is the operator-facing command socket; nil
 	// when DataDir is unset (in-process tests).
 	controlListener *control.Listener
+	// lockFileDone is closed when nothing changes postmaster.pid's status
+	// line any more; ownLockFile is set when Run created that file itself.
+	lockFileDone chan struct{}
+	ownLockFile  bool
 	controlPath     string
 
 	// pc is the cross-session normalized-query plan cache. M0098-0005.
@@ -856,12 +866,26 @@ func (s *Server) startControlPlane(runCtx context.Context, runCancel context.Can
 	if len(s.unixSocketDirs) > 0 {
 		clog.SocketDir = s.unixSocketDirs[0]
 	}
-	if err := control.WritePIDFile(dir, clog); err != nil {
-		return fmt.Errorf("write pidfile: %w", err)
+	// goopg start took the lock file before it touched the directory and
+	// removes it as its last act (UnlinkLockFiles), after the shutdown
+	// checkpoint: a server that is still writing must keep a successor out.
+	// Only a server run without goopg start takes and removes the file here.
+	if prev, err := control.ParsePIDFile(dir); err == nil && control.OwnsDataDirLockFile(dir) {
+		clog.StartedAt = prev.StartedAt
+		if err := control.UpdateDataDirLockFile(dir, clog); err != nil {
+			return fmt.Errorf("write pidfile: %w", err)
+		}
+	} else {
+		if err := control.CreateDataDirLockFile(dir, clog); err != nil {
+			return fmt.Errorf("write pidfile: %w", err)
+		}
+		s.ownLockFile = true
 	}
 	cl, err := control.NewListener(socketPath)
 	if err != nil {
-		_ = control.RemovePIDFile(dir)
+		if s.ownLockFile {
+			_ = control.RemoveDataDirLockFile(dir)
+		}
 		return fmt.Errorf("control listener: %w", err)
 	}
 	cl.OnStop = func() error {
@@ -905,23 +929,39 @@ func (s *Server) startControlPlane(runCtx context.Context, runCancel context.Can
 	// AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, …) does on every PM
 	// state change: pg_ctl start -w waits for "ready" (or "standby") in the
 	// file, not on the control socket. M0095-0004b1.
+	s.lockFileDone = make(chan struct{})
 	go func(pf control.PIDFile, status func() string) {
-		last := ""
+		defer close(s.lockFileDone)
+		write := func(st string) error {
+			pf.Status = st
+			return control.UpdateDataDirLockFile(dir, pf)
+		}
+		last, checked := "", time.Now()
 		tick := time.NewTicker(100 * time.Millisecond)
 		defer tick.Stop()
 		for {
 			if st := status(); st != last {
-				// Never recreate a pidfile shutdown already removed.
-				if _, err := os.Stat(filepath.Join(dir, control.PIDFileName)); err != nil {
-					return
-				}
-				pf.Status = st
-				if err := control.WritePIDFile(dir, pf); err == nil {
+				if write(st) == nil {
 					last = st
+				}
+			}
+			// ServerLoop: once a minute, see that the lock file still names
+			// this server. One whose directory another server took over must
+			// stop, and write nothing more into it.
+			if time.Since(checked) >= s.cfg.LockFileRecheck {
+				checked = time.Now()
+				ok, err := control.RecheckDataDirLockFile(dir)
+				if err != nil {
+					s.cfg.Logger.Error(err.Error())
+				}
+				if !ok {
+					s.StopImmediate("performing immediate shutdown because data directory lock file is invalid")
+					return
 				}
 			}
 			select {
 			case <-runCtx.Done():
+				_ = write("stopping") // PM_STATUS_STOPPING
 				return
 			case <-tick.C:
 			}
@@ -1131,8 +1171,14 @@ func (s *Server) stopControlPlane() {
 		_ = s.controlListener.Close()
 		s.controlListener = nil
 	}
-	if s.cfg.DataDir != "" {
-		_ = control.RemovePIDFile(s.cfg.DataDir)
+	if s.lockFileDone != nil {
+		// The goroutine that writes the status line must be gone before the
+		// file is removed.
+		(*s.runCancel.Load())()
+		<-s.lockFileDone
+	}
+	if s.ownLockFile {
+		_ = control.RemoveDataDirLockFile(s.cfg.DataDir)
 	}
 }
 

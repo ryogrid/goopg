@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 const (
@@ -381,7 +382,7 @@ func writeControlFileDurably(path string, buf []byte) error {
 	if _, err := f.WriteAt(buf, 0); err != nil {
 		return fmt.Errorf("control: write pg_control: %w", err)
 	}
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		return fmt.Errorf("control: fsync pg_control: %w", err)
 	}
 	if err := f.Close(); err != nil {

@@ -25,6 +25,7 @@ import (
 
 	"github.com/goopg/goopg/internal/access/common/blkreftable"
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // Dir is the summaries directory relative to the data directory
@@ -266,7 +267,7 @@ func Write(dataDir string, f File, table *blkreftable.Table) error {
 		fh.Close()
 		return fmt.Errorf("could not write file %q: %w", tempPath, err)
 	}
-	if err := fh.Sync(); err != nil {
+	if err := file.Sync(fh); err != nil {
 		fh.Close()
 		return fmt.Errorf("could not fsync file %q: %w", tempPath, err)
 	}
@@ -288,7 +289,7 @@ func fsyncPath(path string) error {
 		return fmt.Errorf("could not open file %q: %w", path, err)
 	}
 	defer fh.Close()
-	if err := fh.Sync(); err != nil {
+	if err := file.Sync(fh); err != nil {
 		return fmt.Errorf("could not fsync file %q: %w", path, err)
 	}
 	return nil

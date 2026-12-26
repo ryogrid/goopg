@@ -12,6 +12,7 @@ import (
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 // The layout of pg_multixact (multixact.c). offsets has for each multi the
@@ -95,7 +96,7 @@ func (s *slru) sync() error {
 			return err
 		}
 		defer f.Close()
-		return f.Sync()
+		return file.Sync(f)
 	}
 	for path := range s.dirty {
 		if err := fsync(path); err != nil && !errors.Is(err, fs.ErrNotExist) {

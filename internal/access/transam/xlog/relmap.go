@@ -24,6 +24,7 @@ import (
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/file"
 )
 
 const (
@@ -154,7 +155,7 @@ func replayDecodedXLogRelmapUpdate(dataDir string, mainData []byte) error {
 		_ = f.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		_ = f.Close()
 		return err
 	}

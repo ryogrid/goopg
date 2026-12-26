@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -1300,7 +1301,7 @@ func (r *relFile) nBlocks() BlockNumber {
 func (r *relFile) sync() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.f.Sync()
+	return file.Sync(r.f)
 }
 
 func (r *relFile) truncateToZero() error {

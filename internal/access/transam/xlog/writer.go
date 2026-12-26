@@ -17,6 +17,7 @@ import (
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/port/gls"
+	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/activity/stats"
 
@@ -2646,7 +2647,7 @@ func (s *state) removeOldSegments(keepLSN uint64, distanceEstimateBytes, complet
 		// Directory fsync makes the renamed dirents durable, mirroring
 		// openSegment's post-creation fsync for brand-new segments.
 		if dir, derr := os.Open(s.cfg.WALDir); derr == nil {
-			_ = dir.Sync()
+			_ = file.Sync(dir)
 			_ = dir.Close()
 		}
 	}
@@ -2892,7 +2893,7 @@ func (s *state) createSegment(finalPath string) (err error) {
 	if s.cfg.Preallocate {
 		err = preallocateSegment(tf, s.cfg.SegmentSize)
 	} else if err = tf.Truncate(s.cfg.SegmentSize); err == nil { // wal_init_zero = off
-		err = tf.Sync()
+		err = file.Sync(tf)
 	}
 	if cerr := tf.Close(); err == nil {
 		err = cerr
@@ -2957,7 +2958,7 @@ func preallocateSegment(f *os.File, size int64) error {
 		}
 		written += n
 	}
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		return fmt.Errorf("wal: preallocate fsync %s: %w", f.Name(), err)
 	}
 	return nil

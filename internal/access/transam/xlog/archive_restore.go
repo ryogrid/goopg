@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/utils/activity"
 )
 
@@ -175,7 +176,7 @@ func restoreArchivedFile(ctx context.Context, restoreCommand, walDir, xlogfname,
 func keepFileRestoredFromArchive(walDir, recoverPath, xlogfname string) error {
 	target := filepath.Join(walDir, xlogfname)
 	if f, err := os.Open(recoverPath); err == nil {
-		serr := f.Sync()
+		serr := file.Sync(f)
 		_ = f.Close()
 		if serr != nil {
 			return fmt.Errorf("could not fsync file \"%s\": %v", recoverPath, serr)
@@ -185,7 +186,7 @@ func keepFileRestoredFromArchive(walDir, recoverPath, xlogfname string) error {
 		return fmt.Errorf("could not rename file \"%s\" to \"%s\": %v", recoverPath, target, err)
 	}
 	if d, err := os.Open(walDir); err == nil {
-		_ = d.Sync()
+		_ = file.Sync(d)
 		_ = d.Close()
 	}
 	return nil

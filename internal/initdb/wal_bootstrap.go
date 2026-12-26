@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/common/fileperm"
 )
@@ -120,7 +121,7 @@ func WriteBootstrapWAL(dataDir string, sysID uint64, now time.Time) error {
 		_ = f.Close()
 		return fmt.Errorf("wal bootstrap: truncate to segment size: %w", err)
 	}
-	if err := f.Sync(); err != nil {
+	if err := file.Sync(f); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("wal bootstrap: fsync: %w", err)
 	}
