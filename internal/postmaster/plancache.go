@@ -227,6 +227,16 @@ func (pc *planCache) Invalidate() {
 	}
 }
 
+// isTransactionOrCursorKeyword reports a statement that has no plan in the plan cache and
+// no columns, except those of FETCH.
+func isTransactionOrCursorKeyword(kw string) bool {
+	switch kw {
+	case "DECLARE", "FETCH", "MOVE", "CLOSE":
+		return true
+	}
+	return isTransactionControlKeyword(kw)
+}
+
 // planCacheIsCacheable reports whether node is safe to cache across sessions.
 // DDL, Transaction, and utility nodes change server state and must never be
 // cached, and a foreign scan's plan depends on its server's options, the user

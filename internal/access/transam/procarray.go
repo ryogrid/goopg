@@ -1,6 +1,7 @@
 package transam
 
 import (
+	"math/bits"
 	"sync"
 	"sync/atomic"
 
@@ -57,21 +58,50 @@ type procSlot struct {
 	// transaction, which can be in any.
 	oldestMulti atomic.Uint32
 	serial      atomic.Uint32 // counts the transactions that ended here
-	_pad        [4]byte       // explicit pad to 64 B
+	n           int32         // the index of the slot; pads it to 64 B
 }
 
 // ProcArray is the shared array of per-backend transaction slots.
 type ProcArray struct {
 	slots []procSlot
+	// writing has a bit for each slot that can hold an xid, so that a snapshot reads
+	// only those. setXID sets it before the xid.
+	writing []atomic.Uint64
 }
 
 // newProcArray allocates a fresh slot array of size n.
 func newProcArray(n int) ProcArray {
-	return ProcArray{slots: make([]procSlot, n)}
+	a := ProcArray{slots: make([]procSlot, n), writing: make([]atomic.Uint64, (n+63)/64)}
+	for i := range a.slots {
+		a.slots[i].n = int32(i)
+	}
+	return a
 }
 
 // Ensure the compiler keeps storage import live (TransactionID used by callers).
 var _ storage.TransactionID
+
+func (a *ProcArray) setXID(s *procSlot, xid uint64) {
+	a.writing[s.n/64].Or(1 << (s.n % 64))
+	s.xid.Store(xid)
+}
+
+// clearXID is for the end of the transaction, before another can get the slot.
+func (a *ProcArray) clearXID(s *procSlot) {
+	s.xid.Store(0)
+	a.writing[s.n/64].And(^uint64(1 << (s.n % 64)))
+}
+
+// writers calls fn with each xid in a slot.
+func (a *ProcArray) writers(fn func(xid storage.TransactionID)) {
+	for w := range a.writing {
+		for set := a.writing[w].Load(); set != 0; set &= set - 1 {
+			if xid := a.slots[w*64+bits.TrailingZeros64(set)].xid.Load(); xid != 0 {
+				fn(storage.TransactionID(xid))
+			}
+		}
+	}
+}
 
 // Who owns a slot, besides the transaction in it: a connection, for all its
 // transactions, or a transaction that Begin found a slot for, until its end.

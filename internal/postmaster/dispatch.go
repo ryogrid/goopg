@@ -1075,11 +1075,11 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	return w.ReadyForQuery()
 }
 
-// sessionStatsTarget reads the effective `default_statistics_target`
+// readStatsTarget reads the effective `default_statistics_target`
 // GUC from the per-connection session registry. Zero is returned
 // when sess is nil or the value can't be parsed; callers (the
 // executor's analyzeOp) treat zero as "use the upstream default".
-func sessionStatsTarget(sess *misc.SessionRegistry) int {
+func readStatsTarget(sess *misc.SessionRegistry) int {
 	if sess == nil {
 		return 0
 	}
@@ -1094,17 +1094,17 @@ func sessionStatsTarget(sess *misc.SessionRegistry) int {
 	return n
 }
 
-// sessionWorkMem reads the effective `work_mem` GUC from the session
+// readWorkMem reads the effective `work_mem` GUC from the session
 // registry and returns it as bytes. Returns 0 (unlimited) when sess
 // is nil or the value can't be parsed.
 // sessionOpportunisticPrune reads the goopg.enable_opportunistic_prune GUC
 // (M0046-0002). Returns true (enabled) when sess is nil or the GUC value
 // can't be parsed, matching the BootVal "on" default.
-// sessionSyncCommitMode reads the effective `synchronous_commit` GUC from
+// readSyncCommitMode reads the effective `synchronous_commit` GUC from
 // the session registry and maps it to a SyncRepMode. Empty or unknown values
 // fall back to SyncRepRemoteFlush (treat as "on"), matching upstream.
 // M0102-0005.
-func sessionSyncCommitMode(sess *misc.SessionRegistry) xlog.SyncRepMode {
+func readSyncCommitMode(sess *misc.SessionRegistry) xlog.SyncRepMode {
 	if sess == nil {
 		return xlog.SyncRepRemoteFlush
 	}
@@ -1272,10 +1272,10 @@ func parallelBlocksForTableFrom(pool *storage.Pool, cat catalog.Catalog) func(*c
 // bare integer ("1024"), GetDisplay returns the human form ("8MB"). Internal
 // arithmetic must use the former (internal/config/session.go:85-90).
 
-// sessionMaxParallelWorkersPerGather reads `max_parallel_workers_per_gather`.
+// readMaxParallelWorkersPerGather reads `max_parallel_workers_per_gather`.
 // Zero means "no parallelism" and is a legitimate user setting, not an
 // absence — so an unreadable GUC falls back to 0 (serial), the safe direction.
-func sessionMaxParallelWorkersPerGather(sess *misc.SessionRegistry) int {
+func readMaxParallelWorkersPerGather(sess *misc.SessionRegistry) int {
 	return maxParallelWorkersPerGatherFrom(sessionGetter(sess))
 }
 
@@ -1291,10 +1291,10 @@ func maxParallelWorkersPerGatherFrom(get func(string) (string, bool)) int {
 	return n
 }
 
-// sessionMaxParallelWorkers reads the cluster-wide `max_parallel_workers`
+// readMaxParallelWorkers reads the cluster-wide `max_parallel_workers`
 // cap. Same fallback reasoning as above: 0 disables parallelism entirely,
 // which is the direction that cannot cause harm.
-func sessionMaxParallelWorkers(sess *misc.SessionRegistry) int {
+func readMaxParallelWorkers(sess *misc.SessionRegistry) int {
 	if sess == nil {
 		return 0
 	}
@@ -1309,7 +1309,7 @@ func sessionMaxParallelWorkers(sess *misc.SessionRegistry) int {
 	return n
 }
 
-// sessionMinParallelTableScanSize reads `min_parallel_table_scan_size` in
+// readMinParallelTableScanSize reads `min_parallel_table_scan_size` in
 // BLOCKS — the GUC's native unit as of P0. A relation smaller than this never
 // gets a parallel path (upstream compute_parallel_worker,
 // postgres/src/backend/optimizer/path/allpaths.c:4273).
@@ -1317,7 +1317,7 @@ func sessionMaxParallelWorkers(sess *misc.SessionRegistry) int {
 // Zero here would mean "every relation qualifies", which is the unsafe
 // direction, so an unreadable GUC falls back to PG's default of 1024 blocks
 // (8MB) rather than to zero.
-func sessionMinParallelTableScanSize(sess *misc.SessionRegistry) int64 {
+func readMinParallelTableScanSize(sess *misc.SessionRegistry) int64 {
 	return minParallelTableScanSizeFrom(sessionGetter(sess))
 }
 
@@ -1334,9 +1334,9 @@ func minParallelTableScanSizeFrom(get func(string) (string, bool)) int64 {
 	return n
 }
 
-// sessionParallelLeaderParticipation reads `parallel_leader_participation`.
+// readParallelLeaderParticipation reads `parallel_leader_participation`.
 // Upstream's default is on; an unreadable GUC keeps that.
-func sessionParallelLeaderParticipation(sess *misc.SessionRegistry) bool {
+func readParallelLeaderParticipation(sess *misc.SessionRegistry) bool {
 	return parallelLeaderParticipationFrom(sessionGetter(sess))
 }
 
@@ -1348,11 +1348,11 @@ func parallelLeaderParticipationFrom(get func(string) (string, bool)) bool {
 	return strings.EqualFold(strings.TrimSpace(eff), "on")
 }
 
-// sessionDebugParallelQuery reads `debug_parallel_query`, upstream's lever for
+// readDebugParallelQuery reads `debug_parallel_query`, upstream's lever for
 // forcing parallel plans in testing. Returns the canonical enum value
 // ("off" / "on" / "regress"); the P0 synonym work means a user may have
 // written `true`, and canonicalisation has already mapped it to "on".
-func sessionDebugParallelQuery(sess *misc.SessionRegistry) string {
+func readDebugParallelQuery(sess *misc.SessionRegistry) string {
 	return debugParallelQueryFrom(sessionGetter(sess))
 }
 
@@ -1370,7 +1370,7 @@ func debugParallelQueryFrom(get func(string) (string, bool)) string {
 	}
 }
 
-func sessionWorkMem(sess *misc.SessionRegistry) int64 {
+func readWorkMem(sess *misc.SessionRegistry) int64 {
 	if sess == nil {
 		return 0
 	}
@@ -1386,10 +1386,10 @@ func sessionWorkMem(sess *misc.SessionRegistry) int64 {
 	return kb * 1024
 }
 
-// sessionStatementTimeout reads the effective `statement_timeout` GUC from
+// readStatementTimeout reads the effective `statement_timeout` GUC from
 // the session and returns it in milliseconds. Returns 0 (no timeout) if the
 // setting is missing, zero, or unparseable. M0097-0059.
-func sessionStatementTimeout(sess *misc.SessionRegistry) int64 {
+func readStatementTimeout(sess *misc.SessionRegistry) int64 {
 	if sess == nil {
 		return 0
 	}
@@ -1404,13 +1404,13 @@ func sessionStatementTimeout(sess *misc.SessionRegistry) int64 {
 	return ms
 }
 
-// sessionLockTimeout reads the effective `lock_timeout` GUC from the session
+// readLockTimeout reads the effective `lock_timeout` GUC from the session
 // and returns it in milliseconds. Returns 0 (no timeout) if the setting is
 // missing, zero, or unparseable. Unlike statement_timeout this bounds only
 // the time spent *waiting for a lock*, so it is plumbed into the lock-wait
 // primitives via lockwait.WithTimeout rather than the statement deadline.
 // M0118-0009.
-func sessionLockTimeout(sess *misc.SessionRegistry) int64 {
+func readLockTimeout(sess *misc.SessionRegistry) int64 {
 	if sess == nil {
 		return 0
 	}
@@ -1541,6 +1541,7 @@ func sessionPlannerSettings(sess *misc.SessionRegistry) optimizer.PlannerSetting
 // plan-cache key.
 type plannerInputs struct {
 	settings    optimizer.PlannerSettings
+	exec        execInputs
 	fingerprint string
 }
 
@@ -1552,7 +1553,7 @@ func plannerInputsOf(sess *misc.SessionRegistry) *plannerInputs {
 			_, eff, ok := sess.Get(name)
 			return eff, ok
 		})
-		return &plannerInputs{ps, plannerCacheFingerprint(ps,
+		return &plannerInputs{ps, readExecInputs(sess), plannerCacheFingerprint(ps,
 			sessionScanToggleOff(sess, "enable_seqscan"),
 			sessionScanToggleOff(sess, "enable_indexscan"),
 			sessionScanToggleOff(sess, "enable_bitmapscan"),
@@ -1573,7 +1574,13 @@ func ctxPlannerSettings(ctx *executor.Context) optimizer.PlannerSettings {
 	if ctx == nil || ctx.GetSetting == nil {
 		return optimizer.DefaultPlannerSettings()
 	}
-	ps := plannerSettingsFrom(ctx.GetSetting).WithContext(ctx.Ctx)
+	var ps optimizer.PlannerSettings
+	if ctx.PlannerSettings != nil {
+		ps = ctx.PlannerSettings()
+	} else {
+		ps = plannerSettingsFrom(ctx.GetSetting)
+	}
+	ps = ps.WithContext(ctx.Ctx)
 	if lit := ctx.PreparedLiterals; lit != nil {
 		ps.TimeZone, ps.DateStyle, ps.TimezoneAbbreviations = lit.TimeZone, lit.DateStyle, lit.TimezoneAbbreviations
 		ps.IntervalStyle, ps.LiteralClock = lit.IntervalStyle, lit.Now
@@ -1965,22 +1972,15 @@ func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid 
 	// ordered covering index scan to an IndexOnlyScan when seqscan is disabled
 	// (PG-faithful, drops the Sort). Bool GUCs normalise to "on"/"off". Design
 	// 0118-0103 (M0118-0009 horizons enabler).
-	if _, eff, ok := sess.Get("enable_seqscan"); ok && strings.EqualFold(eff, "off") {
-		wrapped.DisableSeqScan = true
-	}
+	in := &plannerInputsOf(sess).exec
+	wrapped.DisableSeqScan = in.noSeqScan
 	// ... and the three index-side toggles, which the planner honors by
 	// declining that scan shape (review/260831-2 X-8; they used to be accepted
 	// and ignored).
-	sessOff := func(name string) bool {
-		_, eff, ok := sess.Get(name)
-		return ok && strings.EqualFold(eff, "off")
-	}
-	wrapped.DisableIndexScan = sessOff("enable_indexscan")
-	wrapped.DisableBitmapScan = sessOff("enable_bitmapscan")
-	wrapped.DisableIndexOnlyScan = sessOff("enable_indexonlyscan")
-	if _, eff, ok := sess.Get("restrict_nonsystem_relation_kind"); ok {
-		wrapped.RestrictForeignTable = misc.RestrictsRelationKind(eff, "foreign-table")
-	}
+	wrapped.DisableIndexScan = in.noIndexScan
+	wrapped.DisableBitmapScan = in.noBitmapScan
+	wrapped.DisableIndexOnlyScan = in.noIndexOnlyScan
+	wrapped.RestrictForeignTable = in.restrictForeignTable
 	return wrapped
 }
 
@@ -2086,6 +2086,13 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	// Carry the session's enable_seqscan toggle (matches sessionPlanCatalog) so
 	// the planner promotes an ordered covering index scan to an IndexOnlyScan
 	// when seqscan is disabled. Design 0118-0103 (horizons).
+	if sess, ok := ctx.AdvisorySessionIdentity.(*misc.SessionRegistry); ok && sess != nil {
+		in := &plannerInputsOf(sess).exec
+		wrapped.DisableSeqScan, wrapped.DisableIndexScan = in.noSeqScan, in.noIndexScan
+		wrapped.DisableBitmapScan, wrapped.DisableIndexOnlyScan = in.noBitmapScan, in.noIndexOnlyScan
+		wrapped.RestrictForeignTable = in.restrictForeignTable
+		return wrapped
+	}
 	if v, ok := getSetting("enable_seqscan"); ok && strings.EqualFold(v, "off") {
 		wrapped.DisableSeqScan = true
 	}
@@ -2901,18 +2908,6 @@ func (s *Server) writeExecuteParamError(w *libpq.FrameWriter, err error) error {
 	return s.writePlanError(w, err)
 }
 
-// executeOneSimpleStmt plans and runs one statement, emitting the
-// per-statement wire messages but NOT ReadyForQuery (the caller
-// terminates the batch).
-//
-// connTx, if non-nil, tracks the per-connection explicit transaction
-// state so BEGIN/COMMIT/ROLLBACK can open/close real TxnMgr transactions.
-// extensionLister is implemented by catalogs that can scope pg_extension rows
-// to a single database (catalog.InMemory). M0110-0003 (AC-002 gap #7c).
-type extensionLister interface {
-	ExtensionRowsForDB(db string) [][]string
-}
-
 // databaseOidResolver is implemented by catalogs that can resolve a database
 // name to its real, physical pg_database.oid (catalog.InMemory). M0122-0007
 // physical-storage-isolation slice 4a.
@@ -2931,311 +2926,83 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// As the session sees them, with the temporary objects of all.
 	cat, pubSub := s.cfg.Catalog, s.cfg.PubSub
 	if im, ok := ectx.Catalog.(*catalog.InMemory); ok {
-		cat = im.ForSession("")
+		cat = im
 	}
 	if ectx.PubSub != nil {
 		pubSub = ectx.PubSub
-	}
-	if el, ok := cat.(extensionLister); ok {
-		ectx.ExtensionRows = func() [][]string { return el.ExtensionRowsForDB(dbName) }
 	}
 	if dr, ok := cat.(databaseOidResolver); ok {
 		if oid, ok := dr.ResolveDatabaseOid(dbName); ok {
 			ectx.CurrentDatabaseOid = oid
 		}
 	}
-	// pg_class must reflect the connecting database's own tables/indexes, not
-	// always DefaultDBOid's (M0122-0007 4e). Captures ectx.CurrentDatabaseOid
-	// by reference so this stays correct even though it's stamped above in
-	// this same call (ResolveDatabaseOid failing leaves it at its prior/zero
-	// value, which NamespaceDBOid maps back to DefaultDBOid — unchanged
-	// legacy behavior for embedded/test contexts with no real connection).
-	if pc, ok := cat.(pgClassRowLister); ok {
-		ectx.PgClassRows = func() [][]string {
-			return pc.PGClassRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_indexes / pg_tables must likewise reflect the connecting database's
-	// own indexes/tables, not always DefaultDBOid's. Mirrors the pg_class
-	// wiring above. M0122-0007 4e follow-up 24.
-	if pi, ok := cat.(pgIndexesRowLister); ok {
-		ectx.PgIndexesRows = func() [][]string {
-			return pi.PGIndexesRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	if pt, ok := cat.(pgTablesRowLister); ok {
-		ectx.PgTablesRows = func() [][]string {
-			return pt.PGTablesRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_constraint must likewise reflect the connecting database's own
-	// tables'/indexes' constraints, not always DefaultDBOid's. Mirrors the
-	// pg_class wiring above. M0122-0007 4e follow-up 25.
-	if pc, ok := cat.(pgConstraintRowLister); ok {
-		ectx.PgConstraintRows = func() [][]string {
-			return pc.PGConstraintRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_index must likewise reflect the connecting database's own indexes,
-	// not always DefaultDBOid's. Mirrors the pg_constraint wiring above.
-	// M0122-0007 4e follow-up 26.
-	if pix, ok := cat.(pgIndexRowLister); ok {
-		ectx.PgIndexRows = func() [][]string {
-			return pix.PGIndexRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_attrdef / pg_depend must likewise reflect the connecting database's
-	// own column defaults / dependency rows, not always DefaultDBOid's.
-	// Mirrors the pg_index wiring above. Both close over the SAME
-	// NamespaceDBOid(ectx.CurrentDatabaseOid) call so pg_depend's
-	// attrdef→sequence rows stay in oid-numbering lockstep with pg_attrdef's
-	// own rows (PGAttrdefRowsForDBOid's doc comment). M0122-0007 4e
-	// follow-up 27.
-	if pad, ok := cat.(pgAttrdefRowLister); ok {
-		ectx.PgAttrdefRows = func() [][]string {
-			return pad.PGAttrdefRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	if pd, ok := cat.(pgDependRowLister); ok {
-		ectx.PgDependRows = func() [][]string {
-			return pd.PGDependRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_inherits must likewise reflect the connecting database's own
-	// inheritance/partition parent-child rows, not always DefaultDBOid's.
-	// Mirrors the pg_depend wiring above. M0122-0007 4e follow-up 28.
-	if pih, ok := cat.(pgInheritsRowLister); ok {
-		ectx.PgInheritsRows = func() [][]string {
-			return pih.PGInheritsRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_policy must likewise reflect the connecting database's own tables'
-	// row-level-security policies, not always DefaultDBOid's. Mirrors the
-	// pg_inherits wiring above. M0122-0007 4e follow-up 29.
-	if pp, ok := cat.(pgPolicyRowLister); ok {
-		ectx.PgPolicyRows = func() [][]string {
-			return pp.PGPolicyRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_trigger must likewise reflect the connecting database's own tables'
-	// triggers, not always DefaultDBOid's. Mirrors the pg_policy wiring
-	// above. M0122-0007 4e follow-up 30.
-	if pt, ok := cat.(pgTriggerRowLister); ok {
-		ectx.PgTriggerRows = func() [][]string {
-			return pt.PGTriggerRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_rewrite must likewise reflect the connecting database's own tables'
-	// CREATE RULE DO-NOTHING rules, not always DefaultDBOid's. Mirrors the
-	// pg_trigger wiring above. M0122-0007 4e follow-up 31.
-	if pr, ok := cat.(pgRewriteRowLister); ok {
-		ectx.PgRewriteRows = func() [][]string {
-			return pr.PGRewriteRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_foreign_table must likewise reflect the connecting database's own
-	// foreign tables, not always DefaultDBOid's. Mirrors the pg_rewrite
-	// wiring above. M0122-0007 4e follow-up 32.
-	if pf, ok := cat.(pgForeignTableRowLister); ok {
-		ectx.PgForeignTableRows = func() [][]string {
-			return pf.PGForeignTableRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_sequence must likewise reflect the connecting database's own
-	// sequences, not always DefaultDBOid's. Mirrors the pg_foreign_table
-	// wiring above. M0122-0007 4e follow-up 34.
-	if ps, ok := cat.(pgSequenceRowLister); ok {
-		ectx.PgSequenceRows = func() [][]string {
-			return ps.PGSequenceRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_foreign_server must likewise reflect the connecting database's own
-	// CREATE SERVER'd servers, not always DefaultDBOid's. Mirrors the
-	// pg_sequence wiring above. M0122-0007 4e follow-up 36.
-	if pfs, ok := cat.(pgForeignServerRowLister); ok {
-		ectx.PgForeignServerRows = func() [][]string {
-			return pfs.PGForeignServerRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_collation must likewise reflect the connecting database's own
-	// CREATE COLLATION'd collations, not always DefaultDBOid's. Mirrors the
-	// pg_foreign_server wiring above. M0122-0007 4e follow-up (DU-002
-	// round-trip probe unblock).
-	if pc, ok := cat.(pgCollationRowLister); ok {
-		ectx.PgCollationRows = func() [][]string {
-			return pc.PGCollationRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_conversion must likewise reflect the connecting database's own
-	// CREATE [DEFAULT] CONVERSION'd conversions, not always DefaultDBOid's.
-	// Mirrors the pg_collation wiring above. M0122-0007 4e follow-up
-	// (DU-002 round-trip probe unblock).
-	if pcv, ok := cat.(pgConversionRowLister); ok {
-		ectx.PgConversionRows = func() [][]string {
-			return pcv.PGConversionRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_ts_dict must likewise reflect the connecting database's own CREATE
-	// TEXT SEARCH DICTIONARY'd dictionaries, not always DefaultDBOid's.
-	// Mirrors the pg_conversion wiring above. M0122-0007 4e follow-up
-	// (DU-002 round-trip probe unblock).
-	if ptd, ok := cat.(pgTSDictRowLister); ok {
-		ectx.PgTSDictRows = func() [][]string {
-			return ptd.PGTSDictRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_ts_config must likewise reflect the connecting database's own
-	// CREATE TEXT SEARCH CONFIGURATION'd configurations, not always
-	// DefaultDBOid's. Mirrors the pg_ts_dict wiring above. M0122-0007
-	// 4e follow-up (DU-002 round-trip probe unblock).
-	if ptc, ok := cat.(pgTSConfigRowLister); ok {
-		ectx.PgTSConfigRows = func() [][]string {
-			return ptc.PGTSConfigRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-		ectx.PgTSConfigMapRows = func() [][]string {
-			return ptc.PGTSConfigMapRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_publication must likewise reflect the connecting database's own
-	// CREATE PUBLICATION'd publications, not always DefaultDBOid's.
-	// Mirrors the pg_ts_config wiring above. PubSub is separate from
-	// catalog.InMemory, so we wire it directly through pubSub.
-	// M0119-0004 (DU-002 per-DB publication scoping).
-	if pubSub != nil {
-		ectx.PgPublicationRows = func() [][]string {
-			return publicationRowsForDBOid(pubSub, catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
-	// pg_subscription must likewise reflect the connecting database's own
-	// CREATE SUBSCRIPTION'd subscriptions, not always DefaultDBOid's.
-	// Mirrors the pg_publication wiring above. M0119-0004 (DU-002 per-DB
-	// subscription scoping).
-	if pubSub != nil {
-		ectx.PgSubscriptionRows = func() [][]string {
-			return subscriptionRowsForDBOid(pubSub, catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
+	ectx.DatabaseRows = func(table string) ([][]string, bool) {
+		return databaseRows(cat, pubSub, dbName, catalog.NamespaceDBOid(ectx.CurrentDatabaseOid), table)
 	}
 }
 
-// pgClassRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_class row-set (M0122-0007 4e), mirroring extensionLister
-// above.
-type pgClassRowLister interface {
-	PGClassRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgIndexesRowLister / pgTablesRowLister are implemented by catalog.InMemory
-// to expose per-database pg_indexes / pg_tables row-sets, mirroring
-// pgClassRowLister above. M0122-0007 4e follow-up 24.
-type pgIndexesRowLister interface {
-	PGIndexesRowsForDBOid(dbOid uint32) [][]string
-}
-
-type pgTablesRowLister interface {
-	PGTablesRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgConstraintRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_constraint row-set, mirroring pgClassRowLister above.
-// M0122-0007 4e follow-up 25.
-type pgConstraintRowLister interface {
-	PGConstraintRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgIndexRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_index row-set, mirroring pgConstraintRowLister above.
-// M0122-0007 4e follow-up 26.
-type pgIndexRowLister interface {
-	PGIndexRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgAttrdefRowLister / pgDependRowLister are implemented by catalog.InMemory
-// to expose per-database pg_attrdef / pg_depend row-sets, mirroring
-// pgIndexRowLister above. M0122-0007 4e follow-up 27.
-type pgAttrdefRowLister interface {
-	PGAttrdefRowsForDBOid(dbOid uint32) [][]string
-}
-
-type pgDependRowLister interface {
-	PGDependRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgInheritsRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_inherits row-set, mirroring pgDependRowLister above.
-// M0122-0007 4e follow-up 28.
-type pgInheritsRowLister interface {
-	PGInheritsRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgPolicyRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_policy row-set, mirroring pgInheritsRowLister above.
-// M0122-0007 4e follow-up 29.
-type pgPolicyRowLister interface {
-	PGPolicyRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgTriggerRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_trigger row-set, mirroring pgPolicyRowLister above.
-// M0122-0007 4e follow-up 30.
-type pgTriggerRowLister interface {
-	PGTriggerRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgRewriteRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_rewrite row-set, mirroring pgTriggerRowLister above.
-// M0122-0007 4e follow-up 31.
-type pgRewriteRowLister interface {
-	PGRewriteRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgForeignTableRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_foreign_table row-set, mirroring pgRewriteRowLister above.
-// M0122-0007 4e follow-up 32.
-type pgForeignTableRowLister interface {
-	PGForeignTableRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgSequenceRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_sequence row-set, mirroring pgForeignTableRowLister above.
-// M0122-0007 4e follow-up 34.
-type pgSequenceRowLister interface {
-	PGSequenceRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgForeignServerRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_foreign_server row-set, mirroring pgSequenceRowLister
-// above. M0122-0007 4e follow-up 36.
-type pgForeignServerRowLister interface {
-	PGForeignServerRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgCollationRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_collation row-set, mirroring pgForeignServerRowLister
-// above. M0122-0007 4e follow-up (DU-002 round-trip probe unblock).
-type pgCollationRowLister interface {
-	PGCollationRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgConversionRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_conversion row-set, mirroring pgCollationRowLister above.
-// M0122-0007 4e follow-up (DU-002 round-trip probe unblock).
-type pgConversionRowLister interface {
-	PGConversionRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgTSDictRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_ts_dict row-set, mirroring pgConversionRowLister above.
-// M0122-0007 4e follow-up (DU-002 round-trip probe unblock).
-type pgTSDictRowLister interface {
-	PGTSDictRowsForDBOid(dbOid uint32) [][]string
-}
-
-// pgTSConfigRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_ts_config row-set, mirroring pgTSDictRowLister above.
-// M0122-0007 4e follow-up (DU-002 round-trip probe unblock).
-type pgTSConfigRowLister interface {
-	PGTSConfigRowsForDBOid(dbOid uint32) [][]string
-	PGTSConfigMapRowsForDBOid(dbOid uint32) [][]string
+// databaseRows is executor.Context.DatabaseRows for the database dbOid.
+func databaseRows(cat catalog.Catalog, pubSub *catalog.PubSub, dbName string, dbOid uint32, table string) ([][]string, bool) {
+	switch table {
+	case "pg_publication":
+		if pubSub == nil {
+			return nil, false
+		}
+		return publicationRowsForDBOid(pubSub, dbOid), true
+	case "pg_subscription":
+		if pubSub == nil {
+			return nil, false
+		}
+		return subscriptionRowsForDBOid(pubSub, dbOid), true
+	}
+	im, ok := cat.(*catalog.InMemory)
+	if !ok {
+		return nil, false
+	}
+	im = im.ForSession("")
+	switch table {
+	case "pg_extension":
+		return im.ExtensionRowsForDB(dbName), true
+	case "pg_class":
+		return im.PGClassRowsForDBOid(dbOid), true
+	case "pg_indexes":
+		return im.PGIndexesRowsForDBOid(dbOid), true
+	case "pg_tables":
+		return im.PGTablesRowsForDBOid(dbOid), true
+	case "pg_constraint":
+		return im.PGConstraintRowsForDBOid(dbOid), true
+	case "pg_index":
+		return im.PGIndexRowsForDBOid(dbOid), true
+	case "pg_attrdef":
+		return im.PGAttrdefRowsForDBOid(dbOid), true
+	case "pg_depend":
+		return im.PGDependRowsForDBOid(dbOid), true
+	case "pg_inherits":
+		return im.PGInheritsRowsForDBOid(dbOid), true
+	case "pg_policy":
+		return im.PGPolicyRowsForDBOid(dbOid), true
+	case "pg_trigger":
+		return im.PGTriggerRowsForDBOid(dbOid), true
+	case "pg_rewrite":
+		return im.PGRewriteRowsForDBOid(dbOid), true
+	case "pg_foreign_table":
+		return im.PGForeignTableRowsForDBOid(dbOid), true
+	case "pg_sequence":
+		return im.PGSequenceRowsForDBOid(dbOid), true
+	case "pg_foreign_server":
+		return im.PGForeignServerRowsForDBOid(dbOid), true
+	case "pg_collation":
+		return im.PGCollationRowsForDBOid(dbOid), true
+	case "pg_conversion":
+		return im.PGConversionRowsForDBOid(dbOid), true
+	case "pg_ts_dict":
+		return im.PGTSDictRowsForDBOid(dbOid), true
+	case "pg_ts_config":
+		return im.PGTSConfigRowsForDBOid(dbOid), true
+	case "pg_ts_config_map":
+		return im.PGTSConfigMapRowsForDBOid(dbOid), true
+	}
+	return nil, false
 }
 
 // publicationRowsForDBOid builds the pg_publication VirtualRows for dbOid

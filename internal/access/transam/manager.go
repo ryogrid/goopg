@@ -519,7 +519,7 @@ func (m *Manager) AssignXID(tx Transaction) (storage.TransactionID, error) {
 			^storage.TransactionID(0)-newXID)
 	}
 	if err := m.extendSubtrans(newXID); err != nil {
-		m.ended.end(s, newXID)
+		m.ended.end(&m.procArray, s, newXID)
 		return 0, err
 	}
 
@@ -795,7 +795,7 @@ func (m *Manager) DetachToDedicatedSlot(tx Transaction) (Transaction, error) {
 	// concurrent OldestXmin/snapshot reader always observes the XID as active in
 	// at least one slot (it may briefly appear in both — harmless).
 	ns.oldestMulti.Store(old.oldestMulti.Load())
-	ns.xid.Store(xid)
+	m.procArray.setXID(ns, xid)
 	ns.xmin.Store(old.xmin.Load())
 	ns.firstSnap = old.firstSnap
 	ns.snapshotXmin = old.snapshotXmin
@@ -808,7 +808,7 @@ func (m *Manager) DetachToDedicatedSlot(tx Transaction) (Transaction, error) {
 	// M0149-0081b.
 	m.clearTxnOrigin(tx.Handle)
 	// Release the originating backend's slot so it can begin new transactions.
-	old.xid.Store(0)
+	m.procArray.clearXID(old)
 	old.firstSnap = nil
 	old.pinnedSnap.Store(false)
 	old.xmin.Store(^uint64(0))
@@ -1027,7 +1027,7 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 
 	// Clear the slot (ProcArrayEndTransaction).
 	if xid != storage.InvalidTransactionID {
-		m.ended.end(s, xid)
+		m.ended.end(&m.procArray, s, xid)
 	}
 	s.firstSnap = nil
 	s.pinnedSnap.Store(false)
@@ -1424,12 +1424,9 @@ func reportVirtualXIDWait() func() {
 // xidInProgress reports whether xid is assigned to any currently active
 // transaction. Lock-free: uses atomic loads on procArray slots.
 func (m *Manager) xidInProgress(xid storage.TransactionID) bool {
-	for i := range m.procArray.slots {
-		if m.procArray.slots[i].xid.Load() == uint64(xid) {
-			return true
-		}
-	}
-	return false
+	found := false
+	m.procArray.writers(func(x storage.TransactionID) { found = found || x == xid })
+	return found
 }
 
 // IsXIDActive reports whether xid belongs to a currently-running

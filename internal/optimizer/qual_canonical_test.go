@@ -36,14 +36,11 @@ func qcStr(v string) parser.Expr {
 func qcAnd(parts ...parser.Expr) parser.Expr { return andChain(parts) }
 func qcOr(parts ...parser.Expr) parser.Expr  { return orChain(parts) }
 
-// qcShape renders an expression as a comparable structural string. It uses the
-// STRICT key deliberately: a shape assertion that normalised table qualifiers
-// away could not tell the qualifier-safety test's two operands apart.
-func qcShape(e parser.Expr) string { return strictParserExprKey(e) }
+func qcShape(e parser.Expr) string { return structuralExprKey(e) }
 
 func qcSame(t *testing.T, got, want parser.Expr) {
 	t.Helper()
-	if qcShape(got) != qcShape(want) {
+	if !equalParserExprs(got, want) {
 		t.Fatalf("canonicalizeQual mismatch\n got: %s\nwant: %s", qcShape(got), qcShape(want))
 	}
 }
@@ -129,7 +126,7 @@ func TestCanonicalizeQualNoWinnersLeavesOrIntact(t *testing.T) {
 	qcSame(t, canonicalizeQual(in), in)
 }
 
-// The hazard `strictParserExprKey` exists for: parserExprKey drops a
+// The hazard `equalParserExprs` exists for: parserExprKey drops a
 // ColumnRef's table qualifier (M0097-0003), under which `a.x = 1` and
 // `b.x = 1` would compare equal. Hoisting one of them would rewrite a qual
 // that admits rows from either table into one that demands both — silently
@@ -178,4 +175,11 @@ func TestCanonicalizeQualNilAndNonBoolean(t *testing.T) {
 	if got := canonicalizeQual(leaf); got != leaf {
 		t.Fatalf("canonicalizeQual returned a copy of a leaf qual; want the original node")
 	}
+}
+
+// `A OR (A AND B)` is A, wherever A stands.
+func TestCanonicalizeQualAbsorbs(t *testing.T) {
+	a, b := qcEq(qcCol("t", "x"), qcInt(1)), qcEq(qcCol("t", "y"), qcInt(2))
+	qcSame(t, canonicalizeQual(qcOr(a, qcAnd(a, b))), a)
+	qcSame(t, canonicalizeQual(qcOr(qcAnd(a, b), a)), a)
 }

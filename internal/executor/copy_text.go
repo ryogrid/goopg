@@ -1057,7 +1057,7 @@ func decodeTimestampText(s string, zone tsZoneMode, in dateInput) (t time.Time, 
 	if zone == tsApplyZone {
 		t = t.Add(time.Duration(d.TZWest) * time.Second)
 	}
-	return t, d.UsedSession, checkTimeCarrierRange(t)
+	return t, d.UsedSession || zone == tsApplyZone && d.UsedZone, checkTimeCarrierRange(t)
 }
 
 // decodeDateText is date_in: the date fields as written, whatever the time of day

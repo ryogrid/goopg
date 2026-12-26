@@ -541,7 +541,8 @@ func stripSublinkBodies(root Node, derived []Node, force bool) {
 		seen[n] = true
 		for _, e := range nodeOwnExprs(n) {
 			walkExprTree(e, func(sub Expr) {
-				slots, ok := exprChildSlots(sub)
+				var buf [4]exprSlot
+				slots, ok := exprChildSlots(buf[:0], sub)
 				if !ok {
 					return
 				}

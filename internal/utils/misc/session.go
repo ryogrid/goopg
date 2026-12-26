@@ -389,6 +389,11 @@ func (s *SessionRegistry) SetInternal(name, value string) error {
 		return err
 	}
 	key := strings.ToLower(name)
+	if old, ok := s.session[key]; ok && old == canon {
+		if _, ok := s.local[key]; !ok {
+			return nil // each transaction sets is_superuser again
+		}
+	}
 	s.journalSubxact(key)
 	s.session[key] = canon
 	delete(s.local, key)

@@ -2934,7 +2934,7 @@ func (n *Values) plain() bool {
 			if c, ok := e.(*CastExpr); ok && c.Elem == nil {
 				e = c.Operand
 			}
-			if slots, ok := exprChildSlots(e); !ok || len(slots) > 0 {
+			if slots, ok := exprChildSlots(nil, e); !ok || len(slots) > 0 {
 				return false
 			}
 		}
