@@ -116,8 +116,14 @@ type TableOidExpr struct {
 	// SourceTableIdx is the relation, as in ColumnRef: 1 is the target of UPDATE
 	// and DELETE.
 	SourceTableIdx int16
-	// Old says that it is old.tableoid, that of a row's partition before it moved.
-	Old bool
+	// OldNew is 1 for old.tableoid of RETURNING, that of a row's partition before it
+	// moved, and 2 for new.tableoid. They are NULL if there is no such row.
+	OldNew int
+	// Level is that of an OuterColumnRef, and 0 for a relation of this query.
+	Level int
+	// Returned says that it is the changed row's in RETURNING, also in a sublink. Its
+	// table is a partition or child of the target, which only the executor knows.
+	Returned bool
 }
 
 func (e *TableOidExpr) Pos() int { return e.pos }

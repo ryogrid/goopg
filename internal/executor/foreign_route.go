@@ -273,7 +273,6 @@ type foreignParts struct {
 	retFrom *catalog.Table
 	// retOldFrom is the partition that this row was moved from, if it was.
 	retOldFrom *catalog.Table
-	retOf      map[[2]uint32][]optimizer.Expr
 }
 
 // begin prepares for moving rows to foreign partitions.
@@ -325,28 +324,16 @@ func (p *foreignParts) destination(row Row) (*catalog.Table, error) {
 	return leaf, p.tree.checkRoute(leaf)
 }
 
-// returningOf is the RETURNING list for a row of retFrom: the plan has the
-// parent for tableoid.
-func (p *foreignParts) returningOf(parent *catalog.Table, exprs []optimizer.Expr) []optimizer.Expr {
-	if p.retFrom == nil {
-		return exprs
+// returns makes retFrom the table that RETURNING has for tableoid.
+func (p *foreignParts) returns(ctx *Context, parent *catalog.Table) {
+	at := returnedTable{parent: parent.OID, row: parent.OID, old: parent.OID}
+	if p.retFrom != nil {
+		at.row, at.old = p.retFrom.OID, p.retFrom.OID
 	}
-	of := [2]uint32{p.retFrom.OID, p.retFrom.OID}
 	if p.retOldFrom != nil {
-		of[1] = p.retOldFrom.OID
+		at.old = p.retOldFrom.OID
 	}
-	if of[0] == parent.OID && of[1] == parent.OID {
-		return exprs
-	}
-	out, ok := p.retOf[of]
-	if !ok {
-		out = optimizer.RetargetTableOid(exprs, parent.OID, of[0], of[1])
-		if p.retOf == nil {
-			p.retOf = map[[2]uint32][]optimizer.Expr{}
-		}
-		p.retOf[of] = out
-	}
-	return out
+	ctx.returned = at
 }
 
 // stored returns what a router calls with a row that a server stored: it checks

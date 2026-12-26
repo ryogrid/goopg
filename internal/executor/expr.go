@@ -537,7 +537,16 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// resolve through a real ColumnRef into the per-leaf
 		// `tableoid` slot added by the partition-union wrapper.
 		// M0100-0005y.
-		return Datum{Kind: KindInt, Int: int64(x.TableOID)}, nil
+		if x.OldNew == 1 && ctx.MergeOldRow == nil || x.OldNew == 2 && ctx.MergeNewRow == nil {
+			return NullDatum, nil
+		}
+		oid := x.TableOID
+		if x.Returned && oid == ctx.returned.parent {
+			if oid = ctx.returned.row; x.OldNew == 1 {
+				oid = ctx.returned.old
+			}
+		}
+		return Datum{Kind: KindInt, Int: int64(oid)}, nil
 	case *optimizer.MergeActionExpr:
 		// MERGE RETURNING merge_action() — returns the action text for this row. M0100-0007.
 		switch ctx.MergeAction {

@@ -294,7 +294,7 @@ func joinSets(ctx *Context, target *catalog.Table, members []*dmlMember, nodes [
 		m.quals, m.own, m.joint = quals, own, joint
 		if m.tbl != target {
 			for _, q := range []*[]optimizer.Expr{&m.quals, &m.own, &m.joint} {
-				*q = optimizer.RetargetTableOid(*q, target.OID, m.tbl.OID, m.tbl.OID)
+				*q = optimizer.RetargetTableOid(*q, target.OID, m.tbl.OID)
 			}
 		}
 	}
@@ -366,7 +366,7 @@ func (e *memberExprs) of(exprs []optimizer.Expr, target, tbl *catalog.Table) []o
 	}
 	own, ok := (*e)[tbl.OID]
 	if !ok {
-		own = optimizer.RetargetTableOid(exprs, target.OID, tbl.OID, tbl.OID)
+		own = optimizer.RetargetTableOid(exprs, target.OID, tbl.OID)
 		if *e == nil {
 			*e = memberExprs{}
 		}

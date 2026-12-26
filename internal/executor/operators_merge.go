@@ -136,7 +136,8 @@ func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, tbl *cat
 	if action != optimizer.MergeActionUpdate {
 		o.retOldFrom = nil
 	}
-	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Target, o.plan.Returning), returningSlot(row, tid, hasTID))
+	o.returns(o.ctx, o.plan.Target)
+	retRow, err := evalReturning(o.ctx, o.plan.Returning, returningSlot(row, tid, hasTID))
 	if err != nil {
 		return err
 	}
@@ -267,8 +268,8 @@ func (o *mergeOp) merge() error {
 			m.inView = []optimizer.Expr{o.plan.TargetQual}
 		}
 		if m.tbl != tbl {
-			m.quals = optimizer.RetargetTableOid(quals, tbl.OID, m.tbl.OID, m.tbl.OID)
-			m.inView = optimizer.RetargetTableOid(m.inView, tbl.OID, m.tbl.OID, m.tbl.OID)
+			m.quals = optimizer.RetargetTableOid(quals, tbl.OID, m.tbl.OID)
+			m.inView = optimizer.RetargetTableOid(m.inView, tbl.OID, m.tbl.OID)
 		}
 	}
 

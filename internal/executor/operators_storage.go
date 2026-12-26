@@ -2223,7 +2223,8 @@ func (o *insertOp) appendInsertRetRow(row Row) error {
 	row = withOldNew(o.ctx, row, o.plan.OldNewAt, nil, row, tidDatum(o.retTID, o.hasRetTID))
 	slot := returningSlot(row, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	o.returns(o.ctx, o.plan.Table)
+	retRow, err := evalReturning(o.ctx, o.plan.Returning, slot)
 	if err != nil {
 		return err
 	}
@@ -4609,7 +4610,8 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 	}
 	slot := returningSlot(evalRow, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	o.returns(o.ctx, o.plan.Table)
+	retRow, err := evalReturning(o.ctx, o.plan.Returning, slot)
 	if err != nil {
 		return err
 	}
@@ -5051,7 +5053,8 @@ func (o *deleteOp) appendDeleteRetRowWithUsing(oldRow Row, usingPortion Row) err
 	evalRow = withOldNew(o.ctx, evalRow, o.plan.OldNewAt, oldRow, nil, tidDatum(o.retTID, o.hasRetTID))
 	slot := returningSlot(evalRow, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	o.returns(o.ctx, o.plan.Table)
+	retRow, err := evalReturning(o.ctx, o.plan.Returning, slot)
 	if err != nil {
 		return err
 	}
