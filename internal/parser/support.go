@@ -3983,14 +3983,14 @@ type alterTypeOp func(*AlterTypeStmt)
 
 func altTypeAddValue(ifNotExists bool, label string, pos *enumPos) alterTypeOp {
 	return func(a *AlterTypeStmt) {
-		a.AddValue, a.IfNotExists = label, ifNotExists
+		a.AddsValue, a.AddValue, a.IfNotExists = true, label, ifNotExists
 		a.Before, a.After = pos.before, pos.after
 	}
 }
 
 func altTypeRenameValue(old, new_ string) alterTypeOp {
 	o, n := old, new_
-	return func(a *AlterTypeStmt) { a.RenameOldValue, a.RenameNewValue = o, n }
+	return func(a *AlterTypeStmt) { a.RenamesValue, a.RenameOldValue, a.RenameNewValue = true, o, n }
 }
 
 func altTypeRenameTo(name string) alterTypeOp {

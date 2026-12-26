@@ -4615,11 +4615,13 @@ type AlterTypeStmt struct {
 	pos            int
 	Name           string
 	Schema         string
+	AddsValue      bool   // ADD VALUE; the label can be empty
 	AddValue       string
 	IfNotExists    bool
 	Before         string // reference value for BEFORE positioning
 	After          string // reference value for AFTER positioning
-	RenameOldValue string // RENAME VALUE: existing label (empty when ADD VALUE)
+	RenamesValue   bool
+	RenameOldValue string // RENAME VALUE: existing label
 	RenameNewValue string // RENAME VALUE: replacement label
 	RenameTo       string // RENAME TO: new type name (M0097-enum-rename)
 	// NewOwner holds the target role name for ALTER TYPE ... OWNER TO role

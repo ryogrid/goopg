@@ -43,8 +43,10 @@ func (o *ddlOp) setTypeSchema(im *catalog.InMemory, name parser.ObjectName, sche
 		return nil
 	}
 	if et, ok := im.LookupEnum(name.Name, db); ok {
-		catalog.Track(im, et)
-		if err := move(&et.NamespaceOID, et.Name); err != nil {
+		_, err := im.ChangeEnum(name.Name, func(et *catalog.EnumType) error {
+			return move(&et.NamespaceOID, et.Name)
+		}, db)
+		if err != nil {
 			return err
 		}
 		o.resyncEnumHeapAfterAlter(im, et.Name)

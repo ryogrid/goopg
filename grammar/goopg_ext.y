@@ -2514,6 +2514,12 @@ create_type_stmt:
 				st.HasOptions, st.Options = true, val($5)
 				$$ = st
 			}
+	| CREATE TYPE_P qualified_name AS ENUM_P '(' ')'
+			{
+				st := NewCreateTypeStmt($<p>1, objectNameFromQn($3))
+				st.IsEnum = true
+				$$ = st
+			}
 	| CREATE TYPE_P qualified_name AS ENUM_P '(' enum_val_list ')'
 			{
 				st := NewCreateTypeStmt($<p>1, objectNameFromQn($3))
@@ -2540,8 +2546,6 @@ create_type_stmt:
 				$$ = st
 			}
 
-/* Legacy rejects an EMPTY enum list ("expected string literal in ENUM value
-   list"), so this is not an optional list. */
 enum_val_list:
 		SCONST                       { $$ = []string{$1} }
 	| enum_val_list ',' SCONST       { $$ = append($1, $3) }
