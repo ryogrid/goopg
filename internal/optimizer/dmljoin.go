@@ -14,6 +14,17 @@ func planJoinedItems(items []parser.RangeVar, bindings []rangeBinding, width int
 	var scans []Node
 	var schema Schema
 	source := int16(1)
+	if len(items) > 1 && slices.ContainsFunc(items[1:], parser.RangeVar.MayBeLateral) {
+		// A LATERAL item reads those before it.
+		join := parser.FromExpr{Base: items[0]}
+		if j, ok := items[0].GroupedJoin(); ok {
+			join = parser.FromExpr{Base: j.Base, Joins: slices.Clone(j.Joins)}
+		}
+		for _, rv := range items[1:] {
+			join.Joins = append(join.Joins, parser.JoinExpr{Type: parser.JoinCross, Right: rv})
+		}
+		items = []parser.RangeVar{groupedJoinOf(join)}
+	}
 	for _, rv := range items {
 		source++
 		node, b, err := planScanRangeVar(rv, cat, source, nil, ps, scope)

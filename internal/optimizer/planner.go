@@ -1856,6 +1856,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		use = nil
 	}
 	checkInterrupts(plannerSet.ctx)
+	// The body of a view has not been analyzed.
+	if err := analyzer.ResolveNamedWindows(s); err != nil {
+		return nil, err
+	}
 	tupleFraction := plannerSet.TupleFraction
 	plannerSet.TupleFraction = 0
 	// The body of a view has not been analyzed.
