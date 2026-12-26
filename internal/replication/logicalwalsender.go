@@ -46,6 +46,17 @@ func sortedOptionKeys(m map[string]string) []string {
 // a PgOutput writing through `walsenderPgoutputAdapter`, and runs
 // until the standby disconnects or ctx is cancelled.
 func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader, w *libpq.FrameWriter, args startReplicationArgs, appName, dbName string, pid int32) error {
+	// Counted before the look at LogicalStopping, so that a shutdown either
+	// waits for this stream or is seen here.
+	s.logicalStreams.Add(1)
+	defer s.logicalStreams.Add(-1)
+	select {
+	case <-s.cfg.LogicalStopping:
+		// HandleWalSndInitStopping: replication has not started yet.
+		return s.writeStreamingError(w, errcodes.AdminShutdown,
+			"terminating connection due to administrator command")
+	default:
+	}
 	if s.cfg.WAL == nil {
 		return s.writeStreamingError(w, errcodes.FeatureNotSupported,
 			"START_REPLICATION LOGICAL requires a configured WAL writer")
@@ -445,7 +456,37 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		return adapter.endStreaming()
 	}
 
+	stopping := s.cfg.LogicalStopping
+	var drained chan struct{}
+	var timeoutCheck <-chan time.Time
+wait:
 	select {
+	case <-stopping:
+		stopping = nil
+		drained = make(chan struct{})
+		go s.drainLogical(streamCtx, adapter, drained)
+		adapter.lastReply.CompareAndSwap(0, time.Now().UnixNano())
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		timeoutCheck = ticker.C
+		goto wait
+	case <-drained:
+		err := adapter.endAtShutdown()
+		streamCancel()
+		if err != nil {
+			return err
+		}
+		return ErrWalSndDone
+	case <-timeoutCheck:
+		// WalSndCheckTimeOut. The adapter's lock is not taken: a write to a
+		// subscriber that does not read may hold it.
+		limit := s.walSenderTimeout()
+		if limit <= 0 || time.Since(time.Unix(0, adapter.lastReply.Load())) < limit {
+			goto wait
+		}
+		s.logger().Info("terminating walsender process due to replication timeout")
+		streamCancel()
+		return ErrWalSndDone
 	case <-streamCtx.Done():
 		// Session-level teardown (apply-worker stop during ALTER
 		// SUBSCRIPTION, connection ctx cancel). The reader is
@@ -510,6 +551,10 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 			}
 			return nil
 		}
+		var sse *standbySlotError
+		if errors.As(err, &sse) {
+			return s.writeStreamingError(w, sse.code, sse.msg)
+		}
 		// A real decode failure must reach the client (PG sends an
 		// ErrorResponse and drops the stream). Await NOTHING on the
 		// reader side first: the subscriber keeps the socket open
@@ -555,6 +600,76 @@ type walsenderPgoutputAdapter struct {
 	// out, so the walsender's CopyDone directly follows the stream the
 	// subscriber saw. M0149-0042a.
 	doneSending bool
+	// replyAsked: a keepalive that asks for a reply has got none yet. Unlike
+	// pingPending it is not set by the others, which may stay unanswered.
+	replyAsked bool
+	// lastReply is the time of the last reply (last_reply_timestamp).
+	lastReply atomic.Int64
+}
+
+// drainLogical closes done when the subscriber has confirmed all WAL
+// (WalSndWaitForWal with got_STOPPING, then WalSndDone).
+func (s *Handler) drainLogical(ctx context.Context, a *walsenderPgoutputAdapter, done chan<- struct{}) {
+	for {
+		// The rest may not be flushed yet, and nothing else flushes it now.
+		if err := s.cfg.WAL.FlushUpTo(s.cfg.WAL.WrittenLSN()); err != nil {
+			s.logger().Warn("walsender: could not flush WAL at shutdown", "err", err)
+		}
+		confirmed, ping := a.confirmed(s.cfg.WAL.FlushedLSN())
+		if confirmed {
+			close(done)
+			return
+		}
+		if ping {
+			if a.writeKeepalive(time.Now().UTC(), true) != nil {
+				return // the reader sees the broken connection
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// walSenderTimeout is wal_sender_timeout; 0 means none.
+func (s *Handler) walSenderTimeout() time.Duration {
+	if s.cfg.Setting != nil {
+		if v, ok := s.cfg.Setting("wal_sender_timeout"); ok {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				return time.Duration(n) * time.Millisecond
+			}
+		}
+	}
+	return 60 * time.Second
+}
+
+// confirmed reports whether all WAL up to end is sent and the subscriber has
+// it: its flush position, or its write position if it reports no flush. ping
+// is set when it is all sent and no answer is awaited.
+func (a *walsenderPgoutputAdapter) confirmed(end uint64) (ok, ping bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.sentPtr < end {
+		return false, false
+	}
+	replicated := a.replyFlush
+	if replicated == 0 {
+		replicated = a.replyWrite
+	}
+	return replicated >= a.sentPtr, !a.replyAsked
+}
+
+// endAtShutdown sends WalSndDone's CommandComplete, without a CopyDone.
+func (a *walsenderPgoutputAdapter) endAtShutdown() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.doneSending = true
+	if err := a.w.WriteCommandComplete("COPY 0"); err != nil {
+		return err
+	}
+	return a.w.Flush()
 }
 
 // stopSending marks the stream finished: later Write and WriteKeepalive
@@ -593,9 +708,10 @@ func (a *walsenderPgoutputAdapter) noteReply(payload []byte) {
 		return
 	}
 	st := parsed.(*libpq.StandbyStatusUpdate)
+	a.lastReply.Store(time.Now().UnixNano())
 	a.mu.Lock()
 	a.replyWrite, a.replyFlush = st.WriteLSN, st.FlushLSN
-	a.pingPending = false
+	a.pingPending, a.replyAsked = false, false
 	a.mu.Unlock()
 }
 
@@ -653,13 +769,18 @@ func (a *walsenderPgoutputAdapter) endStreaming() error {
 // walEnd is sentPtr, the end of the last WAL record read
 // (WalSndKeepalive): an idle subscriber confirms up to it.
 func (a *walsenderPgoutputAdapter) WriteKeepalive(sendTime time.Time) error {
+	return a.writeKeepalive(sendTime, false)
+}
+
+func (a *walsenderPgoutputAdapter) writeKeepalive(sendTime time.Time, reply bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.doneSending {
 		return nil
 	}
 	a.pingPending = true
-	frame := libpq.EncodeKeepalive(a.sentPtr, sendTime, false)
+	a.replyAsked = a.replyAsked || reply
+	frame := libpq.EncodeKeepalive(a.sentPtr, sendTime, reply)
 	if err := a.w.WriteCopyData(frame); err != nil {
 		return fmt.Errorf("walsender pgoutput keepalive write: %w", err)
 	}

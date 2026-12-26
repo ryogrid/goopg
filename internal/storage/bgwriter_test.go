@@ -104,6 +104,7 @@ func TestBgwriterGoroutine(t *testing.T) {
 	}
 
 	// Start bgwriter with fast tick.
+	coolBuffers(pool)
 	bg := NewBgwriter(pool, 20*time.Millisecond, 100)
 	bg.Start()
 
@@ -175,6 +176,7 @@ func TestBgwriterDoDDirtyVictimRate(t *testing.T) {
 	}
 
 	// Start bgwriter with fast tick to clean dirty pages.
+	coolBuffers(pool)
 	bg := NewBgwriter(pool, 5*time.Millisecond, 200)
 	bg.Start()
 	time.Sleep(50 * time.Millisecond) // wait for bgwriter to flush
@@ -299,6 +301,8 @@ func TestBgwriterReloadedSettingsTakeEffect(t *testing.T) {
 	// wait out the hour.
 	bg.SetDelay(time.Hour)
 	bg.SetMaxPages(100)
+	coolBuffers(pool)
+	pool.numAllocs.Add(nPages) // without allocations it has nothing to do
 	bg.SetDelay(5 * time.Millisecond)
 	deadline := time.Now().Add(2 * time.Second)
 	for dirty() != 0 && time.Now().Before(deadline) {
@@ -306,5 +310,61 @@ func TestBgwriterReloadedSettingsTakeEffect(t *testing.T) {
 	}
 	if n := dirty(); n != 0 {
 		t.Errorf("reloaded bgwriter settings did not take effect: %d dirty pages remain", n)
+	}
+}
+
+// coolBuffers sets the usage counts to 0, as some passes of the clock sweep do:
+// the bgwriter writes no buffer in use.
+func coolBuffers(p *Pool) {
+	for i := range p.slots {
+		s := &p.slots[i]
+		for {
+			old := s.state.Load()
+			if s.state.CompareAndSwap(old, old&^slotUsageMask) {
+				break
+			}
+		}
+	}
+}
+
+// TestBgBufferSyncChoosesLikePG: the bgwriter wrote each dirty page at once,
+// also the pages that a load was filling.
+func TestBgBufferSyncChoosesLikePG(t *testing.T) {
+	const nPages, nSlots = 40, 64
+	pool, rel := newBgwriterPool(t, nSlots)
+	for range nPages {
+		slot, _, err := pool.PinNew(rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool.Unpin(slot)
+	}
+	st := &bgSyncState{}
+	round := func() int { return pool.bgBufferSync(st, 100, 2, 200*time.Millisecond) }
+	for range 5 {
+		if n := round(); n != 0 {
+			t.Fatalf("wrote %d pages in use", n)
+		}
+	}
+
+	// As many as twice the allocations since the last round, from the sweep on.
+	coolBuffers(pool)
+	*st = bgSyncState{}
+	pool.clockHand.Store(nSlots)
+	pool.numAllocs.Store(5)
+	if n := round(); n != 10 {
+		t.Errorf("wrote %d pages after 5 allocations, want 10", n)
+	}
+	for i := range nPages {
+		if dirty := pool.slots[i].isDirty(); dirty != (i >= 10) {
+			t.Errorf("buffer %d: dirty %v", i, dirty)
+		}
+	}
+	pool.numAllocs.Store(50)
+	if n := pool.bgBufferSync(st, 7, 2, 200*time.Millisecond); n != 7 {
+		t.Errorf("wrote %d pages, want bgwriter_lru_maxpages = 7", n)
+	}
+	if n := pool.bgBufferSync(st, 0, 2, 200*time.Millisecond); n != 0 || st.valid {
+		t.Errorf("bgwriter_lru_maxpages = 0: wrote %d pages, state valid %v", n, st.valid)
 	}
 }

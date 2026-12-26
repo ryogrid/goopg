@@ -269,7 +269,7 @@ func (w *forkWriter) flush() error {
 	w.pending = nil
 	if w.sync {
 		for _, p := range pending {
-			_ = syncFileRangeHint(p.tmp) // only starts the writes early
+			_ = syncFileRangeHint(p.tmp, 0, 0) // only starts the writes early
 		}
 	}
 	var failed error

@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/goopg/goopg/internal/access/transam"
@@ -140,5 +142,46 @@ func TestApplyUpdateReplacesOneOfIdenticalRows(t *testing.T) {
 	}
 	if ones != 1 || twos != 1 {
 		t.Fatalf("after updating one of two identical rows: x=1 ×%d, x=2 ×%d; want 1 and 1", ones, twos)
+	}
+}
+
+// TestApplyUpdateHot: an update that changes no indexed column is a HOT update,
+// as heap_update makes it.
+func TestApplyUpdateHot(t *testing.T) {
+	ctx, cat, cleanup := newDDLFixture(t)
+	t.Cleanup(cleanup)
+	runSQL(t, ctx, "CREATE TABLE auh (a int PRIMARY KEY, b int, c int, d int, e int, f int)")
+	runSQL(t, ctx, "CREATE INDEX ON auh (b) INCLUDE (c) WHERE d > 0")
+	runSQL(t, ctx, "CREATE INDEX ON auh ((e + 1))")
+	tbl, _ := cat.LookupTable(parser.ObjectName{Name: "auh"})
+	rel := cat.RelFileNode(tbl)
+	for i, name := range []string{"a", "b", "c", "d", "e", "f"} {
+		runSQL(t, ctx, fmt.Sprintf("INSERT INTO auh VALUES (%d, 1, 1, 1, 1, NULL)", i+10))
+		ctx.CommandCounterIncrement()
+		ctx.CmdID = ctx.GetCurrentCommandId(true)
+		found, err := applyLockTuple(ctx, rel, tbl, tbl.Columns, Row{NewIntDatum(int64(i + 10))}, nil)
+		if err != nil || found == nil {
+			t.Fatalf("applyLockTuple = %v, %v", found, err)
+		}
+		row := slices.Clone(found.row)
+		row[i] = NewIntDatum(99)
+		if err := applyUpdateFound(ctx, rel, tbl, tbl.Columns, found, row); err != nil {
+			t.Fatal(err)
+		}
+		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: found.ptr.Block})
+		if err != nil {
+			t.Fatal(err)
+		}
+		old, err := storage.PageGetHeapTuple(s.Page(), found.ptr.Offset)
+		ctx.Pool.Unpin(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hot, want := old.Header.IsHotUpdated(), name == "f"; hot != want {
+			t.Errorf("update of %s: HOT = %v, want %v", name, hot, want)
+		}
+		if _, err := applyLockTuple(ctx, rel, tbl, tbl.Columns, Row{NewIntDatum(int64(i + 10))}, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

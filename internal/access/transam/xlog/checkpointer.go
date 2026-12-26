@@ -1415,7 +1415,7 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 		// destroy commit records whose CLOG lanes exist only in memory,
 		// making the redo-anchored replay (wal.replayStart) unable to
 		// reconstruct an acked commit after a crash.
-		if err := c.retainer.Retain(redoLSN0 + 1); err != nil {
+		if err := c.retainer.RetainAt(redoLSN0+1, endLSN); err != nil {
 			c.cfg.Logger.Warn("wal retention failed", "err", err)
 		}
 	}
