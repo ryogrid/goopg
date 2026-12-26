@@ -297,42 +297,54 @@ func TestSearchedCheapestTotalInputRebuildsADisplacedInput(t *testing.T) {
 	}
 }
 
-// TestReturnsSearchedColumns: what the search knows of its columns by position holds
-// for the output of a node only if each column is still at its place.
-func TestReturnsSearchedColumns(t *testing.T) {
-	schema := cpjSchema("a", 2)
+// TestSearchedClassesOf: what the search knows of its columns by position holds for
+// the output of a node only as far as the columns are still at their places. The
+// columns 0 and 2 of the searched tree are equal.
+func TestSearchedClassesOf(t *testing.T) {
+	schema := Schema{{Name: "k", SourceTableIdx: 1}, {Name: "s", SourceTableIdx: 1}, {Name: "k", SourceTableIdx: 2}}
+	col := func(i int) *ColumnRef {
+		return &ColumnRef{Index: i, Name: schema[i].Name, SourceTableIdx: schema[i].SourceTableIdx}
+	}
+	rel := &RelOptInfo{}
+	rel.usefulKeys = &pathkeyUsefulness{classMembers: []classMember{{expr: col(0), id: 1}, {expr: col(2), id: 1}}}
 	marked := func() Node {
 		s := &SeqScan{schema: schema}
 		markSearchedTree(s)
+		s.setSearchRel(rel)
 		return s
 	}
-	project := func(at ...int) Node {
+	project := func(at ...int) *Project {
 		p := &Project{Child: marked()}
 		for _, i := range at {
-			p.Targets = append(p.Targets, &ColumnRef{Index: i})
+			p.Targets = append(p.Targets, col(i))
 			p.schema = append(p.schema, schema[i])
 		}
 		return p
 	}
+	computed := project(0, 1, 2)
+	computed.Targets[2] = &IntegerConst{Value: 1}
+	computed.schema = Schema{schema[0], schema[1], {Name: "k"}}
 	for name, c := range map[string]struct {
 		node Node
 		want bool
 	}{
-		"the tree itself":    {marked(), true},
-		"Filter(Limit)":      {&Filter{Child: &Limit{Child: marked()}}, true},
-		"Sort(GatherMerge)":  {&Sort{Child: &GatherMerge{Child: marked()}}, true},
-		"WindowAgg":          {&WindowAgg{Child: marked()}, true},
-		"Project in order":   {project(0, 1), true},
-		"Project exchanging": {project(1, 0), false},
-		"Aggregate":          {&Aggregate{Child: marked()}, false},
-		"Filter(Aggregate)":  {&Filter{Child: &Aggregate{Child: marked()}}, false},
-		"Distinct":           {&Distinct{Child: marked()}, false},
-		"SubqueryScan":       {&SubqueryScan{Child: &Aggregate{Child: marked()}}, false},
-		"unmarked":           {&SeqScan{schema: schema}, false},
-		"nil":                {nil, false},
+		"the tree itself":   {marked(), true},
+		"Filter(Limit)":     {&Filter{Child: &Limit{Child: marked()}}, true},
+		"Sort(GatherMerge)": {&Sort{Child: &GatherMerge{Child: marked()}}, true},
+		"WindowAgg":         {&WindowAgg{Child: marked()}, true},
+		"Project in order":  {project(0, 1, 2), true},
+		"one column more":   {project(0, 1, 2, 1), true},
+		"other partner":     {project(0, 2, 1), false},
+		"exchanged":         {project(2, 1, 0), false},
+		"computed partner":  {computed, false},
+		"Aggregate":         {&Aggregate{Child: marked()}, false},
+		"Filter(Aggregate)": {&Filter{Child: &Aggregate{Child: marked()}}, false},
+		"Distinct":          {&Distinct{Child: marked()}, false},
+		"SubqueryScan":      {&SubqueryScan{Child: &Aggregate{Child: marked()}}, false},
+		"unmarked":          {&SeqScan{schema: schema}, false},
 	} {
-		if got := returnsSearchedColumns(c.node); got != c.want {
-			t.Errorf("%s: %v, want %v", name, got, c.want)
+		if got := searchedClassesOf(c.node, rel).equivalentWithin(col(0), &ColumnRef{Index: 2}); got != c.want {
+			t.Errorf("%s: the columns 0 and 2 are equal: %v, want %v", name, got, c.want)
 		}
 	}
 }

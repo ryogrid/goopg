@@ -186,36 +186,57 @@ func searchedRelOf(n Node) *RelOptInfo {
 	return nil
 }
 
-// returnsSearchedColumns reports whether the rows of n are those of the searched
-// tree that searchedRelOf finds below it, with each column at its place, so that
-// what the search knows of its columns by position holds for those of n. A
-// grouping, a DISTINCT or a projection numbers its columns anew, and grouping sets
-// make columns NULL that were equal. A WindowAgg only appends to them.
-func returnsSearchedColumns(n Node) bool {
+// searchedClassesOf returns what the search knows of its columns, sr.usefulKeys,
+// as far as it holds for the output of n, above the searched tree of sr. Columns
+// are known by position there. A grouping and a DISTINCT number them anew, and
+// grouping sets make columns NULL that were equal: nothing is left. Of a projection
+// that moves columns the ones that stay in their place are left.
+func searchedClassesOf(n Node, sr *RelOptInfo) *pathkeyUsefulness {
+	if sr == nil || sr.usefulKeys == nil {
+		return nil
+	}
+	out, moved := n.Output(), false
 	for depth := 0; n != nil && depth < 32; depth++ {
 		if s, ok := n.(searchRootNode); ok && s.isFromJoinSearch() {
-			return true
+			if moved {
+				return sr.usefulKeys.confirmedIn(out)
+			}
+			return sr.usefulKeys
 		}
 		switch x := n.(type) {
-		case *Filter, *Sort, *IncrementalSort, *Limit, *LockRows, *Memoize, *Gather, *GatherMerge, *Materialize, *WindowAgg:
+		case *Filter, *Sort, *IncrementalSort, *Limit, *LockRows, *Memoize, *Gather, *GatherMerge, *Materialize:
+		case *WindowAgg, *OrdinalityWrap: // they append
 		case *Project:
-			if !projectIsPositionalIdentity(x) {
-				return false
-			}
+			moved = moved || !projectIsPositionalIdentity(x)
 		case *Result:
-			if !passesColumnsThrough(x) {
-				return false
-			}
+			moved = moved || !passesColumnsThrough(x)
 		default:
-			return false
+			return nil
 		}
 		kids := boundaryWalkChildren(n)
 		if len(kids) != 1 {
-			return false
+			return nil
 		}
 		n = kids[0]
 	}
-	return false
+	return nil
+}
+
+// confirmedIn is u with only those members of classes that read columns which out
+// has at the same position. A computed column has no table, whatever its name is.
+func (u *pathkeyUsefulness) confirmedIn(out Schema) *pathkeyUsefulness {
+	kept := *u
+	kept.classMembers = nil
+	for _, m := range u.classMembers {
+		ok := true
+		visitColumnRefNodes(m.expr, func(c *ColumnRef) {
+			ok = ok && searchColumnConfirmed(c, out) && c.SourceTableIdx != 0 && out[c.Index].SourceTableIdx == c.SourceTableIdx
+		}, func() { ok = false })
+		if ok {
+			kept.classMembers = append(kept.classMembers, m)
+		}
+	}
+	return &kept
 }
 
 // searchedJoinInputRelOf returns the search's own upper rel for the node that
