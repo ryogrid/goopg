@@ -13,3 +13,7 @@ set enable_hashjoin = off;
 set enable_mergejoin = off;
 explain (costs off) select count(*) from (a t1 join a t2 on t1.id = t2.id) left join d on d.k = t1.k join a t3 on t3.id = t1.id and t3.id = t2.id;
 select count(*) from (a t1 join a t2 on t1.id = t2.id) left join d on d.k = t1.k join a t3 on t3.id = t1.id and t3.id = t2.id;
+
+-- The value of the IN reaches a join above through a condition on the same column.
+select t1.id as k, t1.id as k1, t1.id as k2 from a t1 right join a t2 on t1.id = t2.id and t1.id = t1.id cross join a t3 join a t4 on t3.id = t4.id where nullif(t2.v, -1) is not null and t2.v in (select -1 from a t5 join a t6 using (id) where t5.id = t5.id);
+select t1.id, t3.id from a t1 right join a t2 on t1.id = t2.id and t1.id = t1.id cross join a t3 join a t4 on t3.id = t4.id where nullif(t2.v, -1) is not null and t2.v in (select 2 from a t5 join a t6 using (id) where t5.id = t5.id) order by 1, 2;
