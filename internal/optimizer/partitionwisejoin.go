@@ -369,13 +369,6 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 			// the parent Filter slices 1-5 key on; they stay whole.
 			continue
 		}
-		// A correlated restriction (a sublink body's qual reading the outer
-		// row) stays on the appendrel: PG plans those statements as semi /
-		// anti joins, and per-member copies of a SubPlan's parameterised
-		// qual only multiply the divergence (regress partition_join).
-		if !unrestricted && !foreign && exprHasOuterRef(f.Predicate) {
-			continue
-		}
 		sized := s.sizedMembers[rel]
 		if sized == nil {
 			sized = s.sizeAppendMembers(i, rel, so, f, ps, members)
