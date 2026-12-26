@@ -1917,3 +1917,24 @@ ERROR:  column "vall" does not exist
 LINE 1: select count(vall) from t;
                      ^
 HINT:  Perhaps you meant to reference the column "t.val".
+select id from t group by id window w as (order by val);
+ERROR:  column "t.val" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select id from t group by id window w as (order by val);
+                                                           ^
+select id from t group by id window w as (partition by id order by sum(val), id + 1);
+ id 
+----
+(0 rows)
+
+select count(*) from t window w as (order by val);
+ERROR:  column "t.val" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: select count(*) from t window w as (order by val);
+                                                     ^
+select id, count(*) over w from t group by id window w as (order by val), v as (order by id);
+ERROR:  column "t.val" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: ...) over w from t group by id window w as (order by val), v as...
+                                                             ^
+select key, count(*) from t group by key window w as (order by id);
+ERROR:  column "t.id" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: ...key, count(*) from t group by key window w as (order by id);
+                                                                   ^

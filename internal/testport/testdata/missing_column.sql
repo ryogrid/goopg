@@ -432,3 +432,8 @@ select (select vall) from t;
 select array_agg(vall) from t;
 select id from t limit (select vall);
 select count(vall) from t;
+select id from t group by id window w as (order by val);
+select id from t group by id window w as (partition by id order by sum(val), id + 1);
+select count(*) from t window w as (order by val);
+select id, count(*) over w from t group by id window w as (order by val), v as (order by id);
+select key, count(*) from t group by key window w as (order by id);

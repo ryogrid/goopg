@@ -11717,6 +11717,18 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 			return nil, nil, nil, nil, err
 		}
 	}
+	// parseCheckAggregates looks at the windows that no function uses too.
+	for _, nw := range s.WindowClause {
+		exprs := slices.Clone(nw.Def.PartitionBy)
+		for _, sb := range nw.Def.OrderBy {
+			exprs = append(exprs, sb.Expr)
+		}
+		for _, e := range exprs {
+			if _, err = resolveExprAfterAggregate(e, surface); err != nil {
+				return nil, nil, nil, nil, err
+			}
+		}
+	}
 	return aggNode, outputCtx, surface, having, nil
 }
 
