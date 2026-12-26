@@ -144,7 +144,7 @@ func planFromLeaf(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, late
 			q, err = expandVirtual(q, ctx.bindings, func(*rangeBinding) bool { return true }, leaf.cat)
 		}
 		if err == nil {
-			q, err = foldQualConstants(q, leaf.cat)
+			q, err = foldWhere(q, leaf.cat)
 		}
 		if err != nil {
 			return nil, b, err
