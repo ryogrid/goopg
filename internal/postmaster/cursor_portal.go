@@ -448,6 +448,9 @@ func (c *connTxState) cursorRows() [][]string {
 	defer c.mu.Unlock()
 	var rows [][]string
 	for name, cur := range c.Cursors {
+		if name == unnamedPortal {
+			continue
+		}
 		has := func(o parser.CursorOptions) string { return strconv.FormatBool(cur.options&o != 0) }
 		rows = append(rows, []string{name, cur.SQL, has(parser.CursorHold), has(parser.CursorBinary), has(parser.CursorScroll),
 			cur.declared.UTC().Format("2006-01-02 15:04:05.999999+00")})
@@ -484,5 +487,6 @@ func closeCursors(entries []*cursorEntry, abort bool) {
 		}
 		e.closePortal(abort)
 		e.Rows.Close()
+		e.closed = true
 	}
 }

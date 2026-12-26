@@ -3259,26 +3259,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 			// wire frame so the simple-query result loop is O(1)
 			// allocation across rows AND statements.
 			cells, valueBuf := w.DataRowScratch(len(row))
-			for i, d := range row {
-				if d.IsNull() {
-					cells = append(cells, nil)
-					continue
-				}
-				start := len(valueBuf)
-				valueBuf = out.Append(valueBuf, i, d)
-				cell := valueBuf[start:len(valueBuf)]
-				if cell == nil {
-					// Non-null Datum rendered to zero bytes (empty
-					// string/bytea) on a still-nil scratch buffer: slicing
-					// a nil []byte with [0:0] yields nil, indistinguishable
-					// from the d.IsNull() sentinel above. Coerce to a
-					// non-nil zero-length slice so the DataRow encoder
-					// emits length 0, not the NULL length -1
-					// (M0134-datarow-empty-string).
-					cell = []byte{}
-				}
-				cells = append(cells, cell)
-			}
+			cells, valueBuf = encodeCells(out, row, cells, valueBuf)
 			cells = s.maybeConvertCellsForClientEncoding(cells, ctx.GetSetting)
 			if err := w.PutDataRowScratch(cells, valueBuf); err != nil {
 				_ = op.Close()
@@ -3574,26 +3555,7 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 		}
 		if schema != nil {
 			cells, valueBuf := w.DataRowScratch(len(row))
-			for i, d := range row {
-				if d.IsNull() {
-					cells = append(cells, nil)
-					continue
-				}
-				start := len(valueBuf)
-				valueBuf = out.Append(valueBuf, i, d)
-				cell := valueBuf[start:len(valueBuf)]
-				if cell == nil {
-					// Non-null Datum rendered to zero bytes (empty
-					// string/bytea) on a still-nil scratch buffer: slicing
-					// a nil []byte with [0:0] yields nil, indistinguishable
-					// from the d.IsNull() sentinel above. Coerce to a
-					// non-nil zero-length slice so the DataRow encoder
-					// emits length 0, not the NULL length -1
-					// (M0134-datarow-empty-string).
-					cell = []byte{}
-				}
-				cells = append(cells, cell)
-			}
+			cells, valueBuf = encodeCells(out, row, cells, valueBuf)
 			cells = convertCells(cells, clientEnc)
 			if err := w.PutDataRowScratch(cells, valueBuf); err != nil {
 				return err

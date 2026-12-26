@@ -74,6 +74,8 @@ type cursorEntry struct {
 	pinned bool
 	// whole: the first FETCH runs the plan to its end (FillPortalStore).
 	whole bool
+	// closed: the cursor is gone, for the protocol portal that has it.
+	closed bool
 	// forget drops what closes the cursor on ROLLBACK TO; may be nil.
 	forget func()
 }

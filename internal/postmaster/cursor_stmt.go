@@ -116,7 +116,7 @@ func (s *Server) cursorFields(cur *cursorEntry, dbOid uint32) []libpq.FieldDescr
 }
 
 // extendedCursorStmt runs DECLARE, FETCH, MOVE or CLOSE for an Execute.
-func (s *Server) extendedCursorStmt(ctx context.Context, ectx *executor.Context, connTx *connTxState, stmt parser.Stmt, sql string) (*extendedQueryResult, error) {
+func (s *Server) extendedCursorStmt(ctx context.Context, w *libpq.FrameWriter, ectx *executor.Context, connTx *connTxState, stmt parser.Stmt, sql string, limit int32) (*extendedQueryResult, error) {
 	switch x := stmt.(type) {
 	case *parser.DeclareCursorStmt:
 		return &extendedQueryResult{CommandTag: "DECLARE CURSOR"}, s.declareCursor(ectx, connTx, x, sql)
@@ -136,19 +136,19 @@ func (s *Server) extendedCursorStmt(ctx context.Context, ectx *executor.Context,
 			return &extendedQueryResult{CommandTag: fmt.Sprintf("MOVE %d", n)}, nil
 		}
 		res := &extendedQueryResult{Fields: s.cursorFields(cur, ectx.CurrentDatabaseOid), CommandTag: fmt.Sprintf("FETCH %d", n)}
-		out := schemaOutput(ectx, cur.Schema)
+		out := newResultRows(ectx, w, cur.Schema, limit > 0)
 		for i := range rows.n {
 			row, err := rows.row(i)
+			if err == nil {
+				err = out.put(row)
+			}
 			if err != nil {
+				out.store.Close()
 				return nil, err
 			}
-			cells := make([][]byte, len(row))
-			for i, d := range row {
-				if !d.IsNull() {
-					cells[i] = out.Append([]byte{}, i, d)
-				}
-			}
-			res.Rows = append(res.Rows, cells)
+		}
+		if res.store = out.store; res.store == nil {
+			res.sent = out.n
 		}
 		return res, nil
 	}
