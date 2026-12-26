@@ -141,8 +141,14 @@ func (s *Slot) isDirty() bool { return stateDirty(s.state.Load()) }
 // getPinCount returns the current pin count.
 func (s *Slot) getPinCount() int32 { return int32(statePin(s.state.Load())) }
 
-// Pool is the buffer manager. It is goroutine-safe.
+// Pool is the buffer manager. It is goroutine-safe. All pools that ForStatement and
+// ForWorker make of one are the same pool, and differ in what they count.
 type Pool struct {
+	*poolState
+	usage *BufferUsage // nil if only the server counts
+}
+
+type poolState struct {
 	// unloggedRels holds the main-fork RelFileNodes of UNLOGGED relations,
 	// whose changes are not WAL-logged (RelationNeedsWAL). M0149-0003.
 	unloggedRels sync.Map
@@ -471,14 +477,14 @@ type Pool struct {
 	OnPinWait func()
 
 	// OnPinDone is called after the disk read finishes.
-	OnPinDone func()
+	OnPinDone func(*Pool)
 
 	// OnFlushWait is called when evictVictim is about to flush a dirty
 	// victim's page to disk (write_time's OnPinWait analogue).
 	OnFlushWait func()
 
 	// OnFlushDone is called after that flush finishes.
-	OnFlushDone func()
+	OnFlushDone func(*Pool)
 
 	// OnFlushSnapshot is an M-NIGHTLY investigation aid
 	// (AI-20260708-064334-001, 8th loop; re-anchored post-write in the 9th
@@ -543,7 +549,7 @@ type Pool struct {
 	OnExtendWait func()
 
 	// OnExtendDone is called after that extend finishes.
-	OnExtendDone func()
+	OnExtendDone func(*Pool)
 
 	// OnBufferIOWait is called when a goroutine waits for an in-flight read.
 	OnBufferIOWait func()
@@ -943,7 +949,7 @@ func NewPool(mgr *Manager, cfg PoolConfig) (*Pool, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	p := &Pool{
+	p := &Pool{poolState: &poolState{
 		mgr:                      mgr,
 		arena:                    a,
 		slots:                    make([]Slot, cfg.Slots),
@@ -975,7 +981,8 @@ func NewPool(mgr *Manager, cfg PoolConfig) (*Pool, error) {
 		slotSema:                 make([]uint32, cfg.Slots),
 		slotWaiters:              make([]atomic.Int32, cfg.Slots),
 		slotEvents:               make([]slotEventRing, cfg.Slots),
-	}
+	}}
+
 	p.fullPageWrites.Store(cfg.FullPageWrites)
 	p.SetWALLogHints(false)
 	// Upstream defaults (pg_config_manual.h): DEFAULT_CHECKPOINT_FLUSH_AFTER=32,
@@ -1446,6 +1453,9 @@ func (p *Pool) WalCounters() (records, bytes int64) {
 func (p *Pool) AddReadTimeNanos(n int64) {
 	if n > 0 {
 		p.sharedReadTimeNanos.Add(n)
+		if p.usage != nil {
+			p.usage.ReadTime.Add(n)
+		}
 	}
 }
 
@@ -1463,6 +1473,9 @@ func (p *Pool) ReadTimeNanos() int64 {
 func (p *Pool) AddWriteTimeNanos(n int64) {
 	if n > 0 {
 		p.sharedWriteTimeNanos.Add(n)
+		if p.usage != nil {
+			p.usage.WriteTime.Add(n)
+		}
 	}
 }
 
@@ -1514,6 +1527,9 @@ func (p *Pool) ExtendCount() int64 {
 func (p *Pool) AddExtendTimeNanos(n int64) {
 	if n > 0 {
 		p.sharedExtendTimeNanos.Add(n)
+		if p.usage != nil {
+			p.usage.WriteTime.Add(n)
+		}
 	}
 }
 
@@ -2133,7 +2149,7 @@ func (p *Pool) evictVictim(victimIdx int, wasDirty bool, oldTag BufferTag, claim
 	recordIOTrace(oldTag, "preFlush", s.page)
 	flushErr := p.flushSlot(oldTag, s.page)
 	if p.OnFlushDone != nil {
-		p.OnFlushDone()
+		p.OnFlushDone(p)
 	}
 	s.contentMu.Unlock()
 	p.pinMu.Lock()
@@ -2168,7 +2184,7 @@ func (p *Pool) evictVictim(victimIdx int, wasDirty bool, oldTag BufferTag, claim
 		}
 		return flushErr
 	}
-	p.sharedWrittenCount.Add(1)
+	p.countWritten()
 	p.accountBackendWrite(oldTag.Rel)
 	return nil
 }
@@ -2313,7 +2329,7 @@ func (p *Pool) pinNewXID(rel RelFileNode, createXID TransactionID) (*Slot, Block
 	}
 	blk, err := p.mgr.Extend(rel, s.page)
 	if p.OnExtendDone != nil {
-		p.OnExtendDone()
+		p.OnExtendDone(p)
 	}
 	s.contentMu.Unlock()
 	if err != nil {
@@ -2454,7 +2470,7 @@ func (p *Pool) Pin(tag BufferTag) (*Slot, error) {
 				}
 				newSt := (old &^ (slotPinMask | slotUsageMask)) | (pinCount + 1) | (usage << slotUsageShift)
 				if s.state.CompareAndSwap(old, newSt) {
-					p.sharedHitCount.Add(1)
+					p.countHit()
 					return s, nil
 				}
 				// CAS failed (concurrent pin/unpin); retry fast path.
@@ -2502,7 +2518,7 @@ func (p *Pool) pinSlow(tag BufferTag) (*Slot, error) {
 			if stateValid(old) && stateGen(old) == gen {
 				// Valid: try to pin.
 				if s2 := p.tryPinSlot(slotIdx, gen); s2 != nil {
-					p.sharedHitCount.Add(1)
+					p.countHit()
 					return s2, nil
 				}
 				// tryPinSlot failed (race): retry
@@ -2572,7 +2588,7 @@ func (p *Pool) pinLoad(tag BufferTag) (*Slot, error) {
 		p.OnBlockReload(tag, s.page)
 	}
 	if p.OnPinDone != nil {
-		p.OnPinDone()
+		p.OnPinDone(p)
 	}
 	s.contentMu.Unlock()
 	p.pinMu.Lock()
@@ -2599,7 +2615,7 @@ func (p *Pool) pinLoad(tag BufferTag) (*Slot, error) {
 	for i := int32(0); i < n; i++ {
 		runtimeshim.SemaRelease(&p.slotSema[victimIdx])
 	}
-	p.sharedReadCount.Add(1)
+	p.countRead()
 	return s, nil
 }
 
@@ -2813,7 +2829,7 @@ func (p *Pool) setDirty(s *Slot, ev slotEventKind) {
 		}
 		newSt := old | slotDirtyBit
 		if s.state.CompareAndSwap(old, newSt) {
-			p.sharedDirtiedCount.Add(1)
+			p.countDirtied()
 			p.traceSlotEvent(s.idx, ev, s.tag, old, newSt)
 			return
 		}

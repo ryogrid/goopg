@@ -138,6 +138,7 @@ type explainPlanNode struct {
 	open     []*explainPlanNode
 	buffers  explainBuffers
 	workers  []explainGroup
+	used     []explainBuffers // by the workers
 	target   *explainGroup // the "Target Table" the next lines belong to
 	targets  []*explainGroup
 	sets     []explainGroup // Grouping Sets
@@ -438,6 +439,7 @@ func (s explainStructure) detail(n *explainPlanNode, line string, column int) {
 	}
 	if m := explainWorkerLine.FindStringSubmatch(line); m != nil {
 		n.workers = append(n.workers, explainGroup{{"Worker Number", explainNumber(m[1])}})
+		n.used = append(n.used, explainBuffers{})
 		line = line[len(m[0]):]
 	} else if len(n.workers) == 0 || column <= n.column {
 		key, value, _ := strings.Cut(line, ": ")
@@ -454,7 +456,14 @@ func (s explainStructure) detail(n *explainPlanNode, line string, column int) {
 		return
 	}
 	key, value, _ := strings.Cut(line, ": ")
-	*w = append(*w, explainInfo(key, value)...)
+	switch key {
+	case "Buffers":
+		n.used[len(n.used)-1].counts = explainPairs(value)
+	case "I/O Timings":
+		n.used[len(n.used)-1].times = explainPairs(value)
+	default:
+		*w = append(*w, explainInfo(key, value)...)
+	}
 }
 
 func (s explainStructure) property(n *explainPlanNode, key, value string, column int) {
@@ -679,6 +688,13 @@ func (s explainStructure) finish(parent, n *explainPlanNode) {
 	}
 	n.props = append(n.props, s.usage(n.buffers)...)
 	if len(n.workers) > 0 {
+		blocks := s
+		blocks.opts.Wal, blocks.opts.Memory = false, false
+		for i, w := range n.workers {
+			if s.opts.Verbose && w.index("Actual Loops") >= 0 {
+				n.workers[i] = append(w, blocks.usage(n.used[i])...)
+			}
+		}
 		n.props.add("Workers", explainList{"Worker", n.workers})
 	}
 	if len(n.targets) > 0 {

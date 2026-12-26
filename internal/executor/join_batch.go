@@ -259,8 +259,8 @@ type hashBuildStart struct {
 	tempWritten int64
 }
 
-func startHashBuild() hashBuildStart {
-	return hashBuildStart{time.Now(), tempBlocks.written.Load()}
+func startHashBuild(ctx *Context) hashBuildStart {
+	return hashBuildStart{time.Now(), ctx.tempWritten()}
 }
 
 // hashJoinStat returns the instrumentation sink for one hash-join plan node,
@@ -808,7 +808,7 @@ func (bs *hashBatchState) nextBatch(o *joinOp) (bool, error) {
 				}
 				f.w = nil
 			}
-			r, err := newSpillReader(f.path)
+			r, err := bs.ctx.openSpillFile(f.path)
 			if err != nil {
 				for _, rr := range readers {
 					rr.Close()
@@ -908,7 +908,7 @@ func (bs *hashBatchState) openReader(files []*joinBatchFile, b int) (*spillReade
 			return nil, err
 		}
 	}
-	return newSpillReader(f.path)
+	return bs.ctx.openSpillFile(f.path)
 }
 
 // discard drops both files of a batch that will produce no output.
@@ -1283,7 +1283,7 @@ func (bs *hashBatchState) runSharedLoad(o *joinOp, ld *sharedBatchLoad, b int, f
 	defer bs.desc.publishLoad(ld)
 
 	o.resetHashTable()
-	r, err := newSpillReader(f.path)
+	r, err := bs.ctx.openSpillFile(f.path)
 	if err != nil {
 		ld.err = err
 		return
@@ -1456,7 +1456,7 @@ func (bs *hashBatchState) settleInnerFiles() error {
 			return err
 		}
 		f.w = nil
-		r, err := newSpillReader(f.path)
+		r, err := bs.ctx.openSpillFile(f.path)
 		if err != nil {
 			return err
 		}

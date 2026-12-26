@@ -7,7 +7,6 @@ import (
 	"io"
 	"math/big"
 	"os"
-	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/executor/hashsize"
@@ -40,23 +39,31 @@ type spillWriter struct {
 	lenBuf [4]byte
 }
 
-// tempBlocks counts the blocks of temporary files, as temp_blks_read and
-// temp_blks_written of pgBufferUsage (buffile.c), but for all sessions.
-var tempBlocks struct{ read, written atomic.Int64 }
-
-type countTempWrites struct{ f *os.File }
+// countTempWrites counts the blocks of temporary files, as temp_blks_written of
+// pgBufferUsage (buffile.c), if the statement counts.
+type countTempWrites struct {
+	f *os.File
+	u *storage.BufferUsage
+}
 
 func (c countTempWrites) Write(p []byte) (int, error) {
 	n, err := c.f.Write(p)
-	tempBlocks.written.Add(int64(n+storage.BlockSize-1) / storage.BlockSize)
+	if c.u != nil {
+		c.u.TempWritten.Add(int64(n+storage.BlockSize-1) / storage.BlockSize)
+	}
 	return n, err
 }
 
-type countTempReads struct{ f *os.File }
+type countTempReads struct {
+	f *os.File
+	u *storage.BufferUsage
+}
 
 func (c countTempReads) Read(p []byte) (int, error) {
 	n, err := c.f.Read(p)
-	tempBlocks.read.Add(int64(n+storage.BlockSize-1) / storage.BlockSize)
+	if c.u != nil {
+		c.u.TempRead.Add(int64(n+storage.BlockSize-1) / storage.BlockSize)
+	}
 	return n, err
 }
 
@@ -73,7 +80,7 @@ func newSpillWriter(ctx *Context) (*spillWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	w, err := newSpillWriterInDir(dir)
+	w, err := newCountedSpillWriter(dir, ctx.bufferUsage())
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +91,9 @@ func newSpillWriter(ctx *Context) (*spillWriter, error) {
 // newSpillWriterInDir is the directory-explicit form. It exists for the
 // registry itself (which resolves the directory once per statement) and for
 // tests that want a t.TempDir() with no Context at all.
-func newSpillWriterInDir(dir string) (*spillWriter, error) {
+func newSpillWriterInDir(dir string) (*spillWriter, error) { return newCountedSpillWriter(dir, nil) }
+
+func newCountedSpillWriter(dir string, u *storage.BufferUsage) (*spillWriter, error) {
 	f, err := os.CreateTemp(dir, file.FilePattern(os.Getpid()))
 	if err != nil {
 		return nil, fmt.Errorf("spillWriter: create temp file: %w", err)
@@ -95,7 +104,7 @@ func newSpillWriterInDir(dir string) (*spillWriter, error) {
 	// deferral row noted the buffer did not exist yet); sizing the buffer at
 	// exactly that constant makes the assumption true instead of aspirational.
 	// It also collapses the two write syscalls WriteRow used to make per row.
-	w := &spillWriter{f: f, path: f.Name(), bw: bufio.NewWriterSize(countTempWrites{f}, hashsize.FileBufferBytes)}
+	w := &spillWriter{f: f, path: f.Name(), bw: bufio.NewWriterSize(countTempWrites{f, u}, hashsize.FileBufferBytes)}
 	// Cache the registry reference once at construction time instead
 	// of calling LookupCurrentGoroutine (→ runtime.Stack) on every
 	// spilled row.  See docs/design/tpch-round5-fixes/01.
@@ -322,6 +331,7 @@ func (w *spillWriter) Path() string { return w.path }
 
 // spillReader reads rows written by spillWriter.
 type spillReader struct {
+	usage *storage.BufferUsage
 	f    *os.File
 	br   *bufio.Reader
 	path string
@@ -342,12 +352,19 @@ type spillReader struct {
 	hasReg  bool
 }
 
-func newSpillReader(path string) (*spillReader, error) {
+// openSpillFile reads a file that newSpillWriter has made.
+func (c *Context) openSpillFile(path string) (*spillReader, error) {
+	return newCountedSpillReader(path, c.bufferUsage())
+}
+
+func newSpillReader(path string) (*spillReader, error) { return newCountedSpillReader(path, nil) }
+
+func newCountedSpillReader(path string, u *storage.BufferUsage) (*spillReader, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("spillReader: open %s: %w", path, err)
 	}
-	r := &spillReader{f: f, path: path, br: bufio.NewReaderSize(countTempReads{f}, hashsize.FileBufferBytes)}
+	r := &spillReader{f: f, path: path, usage: u, br: bufio.NewReaderSize(countTempReads{f, u}, hashsize.FileBufferBytes)}
 	if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 		r.reg = reg
 		r.procNum = procNum
@@ -497,7 +514,7 @@ func (r *spillReader) rewind() error {
 	}
 	// The buffered reader may hold prefetched bytes from before the seek;
 	// discard them so the replay starts at frame zero.
-	r.br.Reset(countTempReads{r.f})
+	r.br.Reset(countTempReads{r.f, r.usage})
 	return nil
 }
 
@@ -856,7 +873,7 @@ func drainRowsBounded(ctx *Context, op Operator, maxBytes int64) (Operator, erro
 			ctx.removeSpillFile(w.Path())
 			return nil, err
 		}
-		r, err := newSpillReader(w.Path())
+		r, err := ctx.openSpillFile(w.Path())
 		if err != nil {
 			ctx.removeSpillFile(w.Path())
 			return nil, err

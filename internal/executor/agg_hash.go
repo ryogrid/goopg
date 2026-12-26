@@ -333,7 +333,7 @@ func (h *hashAgg) nextGroup() (*groupRuntime, error) {
 }
 
 func (h *hashAgg) load(f aggFile) error {
-	r, err := newSpillReader(f.path)
+	r, err := h.ctx.openSpillFile(f.path)
 	if err != nil {
 		h.ctx.removeSpillFile(f.path)
 		return err

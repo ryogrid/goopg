@@ -8,7 +8,7 @@ import "github.com/goopg/goopg/internal/executor"
 // is made without these.
 func (s *Server) newExecContext() *executor.Context {
 	ectx := executor.NewContext()
-	ectx.Pool = s.cfg.Pool
+	ectx.Pool = s.cfg.Pool.ForStatement()
 	ectx.Catalog = s.cfg.Catalog
 	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.MultiXact = s.cfg.MultiXact

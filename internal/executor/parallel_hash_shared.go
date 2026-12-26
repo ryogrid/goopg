@@ -341,7 +341,7 @@ func (m *hashBatchState) refileParallelHashBatch(f *joinBatchFile, local *shared
 		}
 		f.w = nil
 	}
-	r, err := newSpillReader(f.path)
+	r, err := m.ctx.openSpillFile(f.path)
 	if err != nil {
 		return err
 	}
