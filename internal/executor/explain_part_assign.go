@@ -14,8 +14,8 @@ func formatSubscripts(subs []optimizer.Expr, slice bool, reg *subPlanReg, qualif
 			return "" // left out
 		}
 		s := formatExprQual(e, reg, qualify)
-		if _, ok := e.(*optimizer.StringConst); ok {
-			s += "::text" // of hstore
+		if _, ok := e.(*optimizer.StringConst); ok && !strings.HasSuffix(s, "::text") {
+			s += "::text" // of hstore and jsonb
 		}
 		return s
 	}

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
@@ -789,17 +790,19 @@ func (p *exprPrinter) subscript(x *parser.ArraySubscriptExpr) (*ruleNode, error)
 		return nil, err
 	}
 	elem := p.funcs.GetElementType(n.typ)
+	jsonb := p.funcs.GetBaseType(n.typ) == catalog.OIDJsonb
+	if jsonb {
+		elem = catalog.OIDJsonb
+	}
 	if n.kind == ruleSubscript && !x.BaseParenthesized {
 		elem = n.typ
 		if slices.Contains(n.slices, true) || x.IsSlice {
 			return nil, errNotPrintable
 		}
-	} else if n.kind != ruleVar {
-		return nil, errNotPrintable
 	} else {
 		n = &ruleNode{kind: ruleSubscript, typmod: n.typmod, args: []*ruleNode{n}}
 	}
-	if elem == 0 || x.Index == nil || x.IsSlice && x.Upper == nil {
+	if elem == 0 || jsonb && x.IsSlice || x.Index == nil || x.IsSlice && x.Upper == nil {
 		return nil, errNotPrintable
 	}
 	bounds := []parser.Expr{x.Index}
@@ -812,7 +815,15 @@ func (p *exprPrinter) subscript(x *parser.ArraySubscriptExpr) (*ruleNode, error)
 		return nil, err
 	}
 	for i, a := range args {
-		if a, err = p.coerce(a, catalog.OIDInt4, -1, true); err != nil {
+		to := uint32(catalog.OIDInt4)
+		if jsonb {
+			name, err := optimizer.JSONBSubscriptType(p.funcs, a.typ)
+			if err != nil {
+				return nil, err
+			}
+			to = p.funcs.TypeOID(catalog.Type{Name: name})
+		}
+		if a, err = p.coerce(a, to, -1, true); err != nil {
 			return nil, err
 		}
 		n.args, n.slices = append(n.args, a), append(n.slices, i > 0)
@@ -1135,7 +1146,13 @@ func (p *exprPrinter) expr(n *ruleNode, implicit bool) {
 		p.list(n.args)
 		p.add(")")
 	case ruleSubscript:
-		p.expr(n.args[0], implicit)
+		if n.args[0].kind == ruleVar {
+			p.expr(n.args[0], implicit)
+		} else {
+			p.add("(")
+			p.expr(n.args[0], implicit)
+			p.add(")")
+		}
 		for i, a := range n.args[1:] {
 			if n.slices[i] {
 				p.buf[len(p.buf)-1] = ':'

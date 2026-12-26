@@ -6411,7 +6411,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				}
 			}
 		}
-		if (x.Name == "array_subscript" || x.Name == optimizer.HstoreFetchFunc) && len(x.Args) >= 2 {
+		if (x.Name == "array_subscript" || x.Name == optimizer.HstoreFetchFunc || x.Name == optimizer.JSONBFetchFunc) && len(x.Args) >= 2 {
 			// A SubscriptingRef: the container is parenthesised unless it is
 			// a plain column reference (ruleutils printSubscripts).
 			// M0149-0001h1a78d.

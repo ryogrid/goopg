@@ -1,0 +1,164 @@
+create table t(id int, j jsonb, k text, i int, s int2); insert into t values (1, '{"x": {"y": [1,2]}, "a": [5,6]}', 'x', 1, 0), (2, '[7,8]', '1', 1, 1);
+CREATE TABLE
+INSERT 0 2
+create index on t((j['x']));
+CREATE INDEX
+explain (costs off, verbose) select j['x'], j['x']['y'][1], j[k], j[i], j[s], j[k||'x'], (j->'x')['y'], j[i+1], j['a'::varchar], j[null], j['1'], (j['x']) ->> 'y' from t where j['x'] is not null and j[k]['y'] = '3' order by j['a'];
+                                                                                                                      QUERY PLAN                                                                                                                       
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: (j['x'::text]), (j['x'::text]['y'::text][1]), (j[k]), (j[i]), (j[s]), (j[(k || 'x'::text)]), (((j -> 'x'::text))['y'::text]), (j[(i + 1)]), (j['a'::text]), (j[NULL::text]), (j['1'::text]), ((j['x'::text] ->> 'y'::text)), (j['a'::text])
+   Sort Key: (t.j['a'::text])
+   ->  Seq Scan on public.t
+         Output: j['x'::text], j['x'::text]['y'::text][1], j[k], j[i], j[s], j[(k || 'x'::text)], ((j -> 'x'::text))['y'::text], j[(i + 1)], j['a'::text], j[NULL::text], j['1'::text], (j['x'::text] ->> 'y'::text), j['a'::text]
+         Filter: ((t.j['x'::text] IS NOT NULL) AND (t.j[t.k]['y'::text] = '3'::jsonb))
+(6 rows)
+
+select j['x'], j['x']['y'][1], j[k], j[i], j[s], j[k||'x'], (j->'x')['y'], j[i+1], j['a'::varchar], j[null], j['1'], (j['x']) ->> 'y' from t order by id;
+       j       | j |       j       | j | j | j | ?column? | j |   j    | j | j | ?column? 
+---------------+---+---------------+---+---+---+----------+---+--------+---+---+----------
+ {"y": [1, 2]} | 2 | {"y": [1, 2]} |   |   |   | [1, 2]   |   | [5, 6] |   |   | [1, 2]
+               |   | 8             | 8 | 8 |   |          |   |        |   | 8 | 
+(2 rows)
+
+explain (costs off, verbose) select j['x'], count(*), max(j['a']::text) from t group by j['x'];
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ HashAggregate
+   Output: (j['x'::text]), count(*), max((j['a'::text])::text)
+   Group Key: t.j['x'::text]
+   ->  Seq Scan on public.t
+         Output: j['x'::text], j
+(5 rows)
+
+explain (costs off, verbose) select (select j from t limit 1)['a'];
+                QUERY PLAN                
+------------------------------------------
+ Result
+   Output: ((InitPlan 1).col1)['a'::text]
+   InitPlan 1
+     ->  Limit
+           Output: t.j
+           ->  Seq Scan on public.t
+                 Output: t.j
+(7 rows)
+
+create view v as select j['x'], j['x']['y'] as b, j[i], jsonb_extract_path(j, 'x') from t;
+ERROR:  column "j" specified more than once
+\d+ v
+error: Did not find any relation named "v".
+\d t
+                  Table "public.t"
+ Column |   Type   | Collation | Nullable | Default 
+--------+----------+-----------+----------+---------
+ id     | integer  |           |          | 
+ j      | jsonb    |           |          | 
+ k      | text     |           |          | 
+ i      | integer  |           |          | 
+ s      | smallint |           |          | 
+Indexes:
+    "t_j_idx" btree ((j['x'::text]))
+
+prepare p(text, int) as select j[$1], j[$2] from t order by id; explain (verbose, costs off) execute p('x', 1); execute p('x', 1);
+PREPARE
+               QUERY PLAN               
+----------------------------------------
+ Sort
+   Output: (j['x'::text]), (j[1]), id
+   Sort Key: t.id
+   ->  Seq Scan on public.t
+         Output: j['x'::text], j[1], id
+(5 rows)
+
+       j       | j 
+---------------+---
+ {"y": [1, 2]} | 
+               | 8
+(2 rows)
+
+set plan_cache_mode = force_generic_plan; explain (verbose, costs off) execute p('x', 1); execute p('x', 1);
+SET
+            QUERY PLAN            
+----------------------------------
+ Sort
+   Output: (j[$1]), (j[$2]), id
+   Sort Key: t.id
+   ->  Seq Scan on public.t
+         Output: j[$1], j[$2], id
+(5 rows)
+
+       j       | j 
+---------------+---
+ {"y": [1, 2]} | 
+               | 8
+(2 rows)
+
+select j[1.5] from t; select j[true] from t; select j[1:2] from t; select j['a':'b'] from t;
+ERROR:  subscript type numeric is not supported
+LINE 1: select j[1.5] from t;
+                 ^
+HINT:  jsonb subscript must be coercible to either integer or text.
+ERROR:  subscript type boolean is not supported
+LINE 1: select j[true] from t;
+                 ^
+HINT:  jsonb subscript must be coercible to either integer or text.
+ERROR:  jsonb subscript does not support slices
+LINE 1: select j[1:2] from t;
+                   ^
+ERROR:  jsonb subscript does not support slices
+LINE 1: select j['a':'b'] from t;
+                     ^
+do $$ declare j jsonb := '{"a": [1,2], "b": {"c": 3}}'; begin raise notice '% % %', j['a'][1], j['b']['c'], j['a'][-1]; j['b']['d'] := '4'; raise notice '%', j; end $$;
+NOTICE:  2 3 2
+NOTICE:  {"a": [1, 2], "b": {"c": 3, "d": 4}}
+DO
+update t set j['new'] = '1' where id = 1 returning j['new'];
+ j 
+---
+ 1
+(1 row)
+
+UPDATE 1
+explain (verbose, costs off) update t set j['x'][k] = j['a'][i];
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Update on public.t
+   ->  Seq Scan on public.t
+         Output: j['x'::text][k] := j['a'::text][i], ctid
+(3 rows)
+
+create index on t(id) where j[1] = '4';
+CREATE INDEX
+alter table t add constraint c check (j['x'] is not null or j[0] is not null or (j->'a')[k] is null), add column g jsonb generated always as (j['x']) stored;
+ALTER TABLE
+\d t
+                                   Table "public.t"
+ Column |   Type   | Collation | Nullable |                  Default                  
+--------+----------+-----------+----------+-------------------------------------------
+ id     | integer  |           |          | 
+ j      | jsonb    |           |          | 
+ k      | text     |           |          | 
+ i      | integer  |           |          | 
+ s      | smallint |           |          | 
+ g      | jsonb    |           |          | generated always as (j['x'::text]) stored
+Indexes:
+    "t_id_idx" btree (id) WHERE j[1] = '4'::jsonb
+    "t_j_idx" btree ((j['x'::text]))
+Check constraints:
+    "c" CHECK (j['x'::text] IS NOT NULL OR j[0] IS NOT NULL OR (j -> 'a'::text)[k] IS NULL)
+
+select pg_get_indexdef('t_j_idx'::regclass);
+                        pg_get_indexdef                        
+---------------------------------------------------------------
+ CREATE INDEX t_j_idx ON public.t USING btree ((j['x'::text]))
+(1 row)
+
+explain (costs off, verbose) update t set k = 'z' returning j['x'], j['x']['y'];
+                   QUERY PLAN                    
+-------------------------------------------------
+ Update on public.t
+   Output: j['x'::text], j['x'::text]['y'::text]
+   ->  Seq Scan on public.t
+         Output: 'z'::text, ctid
+(4 rows)
+

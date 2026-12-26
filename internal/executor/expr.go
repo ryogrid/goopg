@@ -10,7 +10,6 @@ import (
 	"crypto/sha512"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -1644,69 +1643,25 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 //
 // A non-array left operand with an int key, a non-object left operand with a
 // text key, or a missing index/key yields SQL NULL — matching PostgreSQL. The
-// left operand must be syntactically valid JSON (else 22P02). Numbers are
-// decoded via json.Number so integer/exponent formatting round-trips exactly
-// (e.g. the EXPLAIN-FORMAT-json "Heap Fetches" the horizons spec inspects).
-//
-// goopg has no distinct json vs jsonb storage, so -> re-encodes the navigated
-// element as canonical JSON (jsonb-style: whitespace-collapsed, keys sorted by
-// the encoder). The final scalar surface form is identical to PostgreSQL; only
-// object/array key-order fidelity of the `json` (text) type differs — noted in
-// design 0118-0100.
+// left operand must be syntactically valid JSON (else 22P02).
 func evalJSONArrow(op parser.OpCode, left, right Datum, pos int) (Datum, error) {
 	ls, ok := datumAsString(left)
 	if !ok {
 		return Datum{}, &ExecError{Code: "42883", Pos: pos,
 			Message: fmt.Sprintf("operator %s requires a json left operand", op)}
 	}
-	dec := json.NewDecoder(strings.NewReader(ls))
-	dec.UseNumber()
-	var doc any
-	if err := dec.Decode(&doc); err != nil {
-		return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-			Message: "invalid input syntax for type json"}
-	}
-
-	var elem any
-	var found bool
+	var step jsonStep
 	switch right.Kind {
 	case KindInt:
-		arr, isArr := doc.([]any)
-		if !isArr {
-			return NullDatum, nil
-		}
-		idx := int(right.Int)
-		if idx < 0 {
-			idx = len(arr) + idx
-		}
-		if idx < 0 || idx >= len(arr) {
-			return NullDatum, nil
-		}
-		elem, found = arr[idx], true
+		step = jsonStep{index: int(right.Int), isIndex: true}
 	case KindString, KindBytes:
-		obj, isObj := doc.(map[string]any)
-		if !isObj {
-			return NullDatum, nil
-		}
-		key, _ := datumAsString(right)
-		elem, found = obj[key]
+		step = jsonStep{isKey: true}
+		step.key, _ = datumAsString(right)
 	default:
 		// Any other key type: PG has no matching operator; treat as NULL.
 		return NullDatum, nil
 	}
-	if !found {
-		return NullDatum, nil
-	}
-
-	if op == parser.OpJSONGetText {
-		// ->> : a JSON null element is SQL NULL; scalars become their bare
-		// text; objects/arrays become their compact JSON text. Shared with
-		// json_extract_path_text/jsonb_extract_path_text (M0134-0037).
-		return jsonElemAsTextDatum(elem), nil
-	}
-	// -> : return the element re-encoded as JSON (a JSON null → the text
-	// "null"). Shared with json_extract_path/jsonb_extract_path.
-	return jsonElemAsJSONDatum(elem), nil
+	return jsonGet(ls, []jsonStep{step}, op == parser.OpJSONGetText, pos)
 }
 
 // evalJSONPathGet evaluates the JSON path-extraction operators #> and #>>.
@@ -1718,9 +1673,8 @@ func evalJSONArrow(op parser.OpCode, left, right Datum, pos int) (Datum, error) 
 // jsonb_extract_path_text(jsonb, text[]) per
 // postgres/src/include/catalog/pg_operator.dat; PG oracle:
 // postgres/src/backend/utils/adt/jsonfuncs.c get_path_all. The left operand
-// is decoded exactly like evalJSONArrow (22P02 on invalid JSON); the right
-// operand is a text[] path, walked left-to-right via the existing
-// jsonPathStep helper (shared with json[b]_extract_path[_text], M0134-0037).
+// is read exactly like evalJSONArrow's (22P02 on invalid JSON); the right
+// operand is a text[] path (shared with json[b]_extract_path[_text], M0134-0037).
 // A path element that doesn't resolve yields SQL NULL immediately. An empty
 // path array is the identity (returns the original document unchanged).
 func evalJSONPathGet(op parser.OpCode, left, right Datum, pos int) (Datum, error) {
@@ -1729,14 +1683,6 @@ func evalJSONPathGet(op parser.OpCode, left, right Datum, pos int) (Datum, error
 		return Datum{}, &ExecError{Code: "42883", Pos: pos,
 			Message: fmt.Sprintf("operator %s requires a json left operand", op)}
 	}
-	dec := json.NewDecoder(strings.NewReader(ls))
-	dec.UseNumber()
-	var doc any
-	if err := dec.Decode(&doc); err != nil {
-		return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-			Message: "invalid input syntax for type json"}
-	}
-
 	switch right.Kind {
 	case KindString, KindBytes:
 	default:
@@ -1749,90 +1695,12 @@ func evalJSONPathGet(op parser.OpCode, left, right Datum, pos int) (Datum, error
 			Message: fmt.Sprintf("operator %s requires a text[] path operand", op)}
 	}
 	path := parseTextArray(rs)
-
-	var elem any = doc
-	for _, key := range path {
-		v, found := jsonPathStep(elem, key)
-		if !found {
+	if elems, nulls, err := oneDimTextArray(right); err == nil {
+		if path = elems; slices.Contains(nulls, true) {
 			return NullDatum, nil
 		}
-		elem = v
 	}
-
-	if op == parser.OpJSONPathGetText {
-		return jsonElemAsTextDatum(elem), nil
-	}
-	return jsonElemAsJSONDatum(elem), nil
-}
-
-// jsonPathStep performs one step of a json{b}_extract_path[_text] path walk:
-// unlike -> / ->> (whose array-vs-object dispatch is fixed by the operator's
-// static right-operand type, evalJSONArrow above), get_path_all's per-element
-// dispatch is driven by the actual JSON structure encountered at each level
-// (postgres/src/backend/utils/adt/jsonfuncs.c get_array_start/get_object_field_start,
-// via a single text[] path threaded as both tpath/ipath). A numeric-string key
-// against an array indexes it (negative counts from the end); any key against
-// an object looks up that field; anything else — including a non-numeric key
-// against an array — is "not found" (SQL NULL), matching PG's INT_MIN sentinel
-// for a non-numeric path element that will never match an index.
-func jsonPathStep(doc any, key string) (any, bool) {
-	switch v := doc.(type) {
-	case []any:
-		idx, err := strconv.Atoi(key)
-		if err != nil {
-			return nil, false
-		}
-		if idx < 0 {
-			idx += len(v)
-		}
-		if idx < 0 || idx >= len(v) {
-			return nil, false
-		}
-		return v[idx], true
-	case map[string]any:
-		elem, found := v[key]
-		return elem, found
-	default:
-		return nil, false
-	}
-}
-
-// jsonElemAsJSONDatum re-encodes a decoded JSON element (any/json.Number/
-// map[string]any/[]any/bool/nil) as its compact JSON text form — the shared
-// tail of -> and json_extract_path/jsonb_extract_path.
-func jsonElemAsJSONDatum(elem any) Datum {
-	b, err := json.Marshal(elem)
-	if err != nil {
-		return NullDatum
-	}
-	return NewStringDatum(string(b))
-}
-
-// jsonElemAsTextDatum unwraps a decoded JSON element to its ->> text form: a
-// JSON null is SQL NULL, scalars become their bare text, and objects/arrays
-// become their compact JSON text — the shared tail of ->> and
-// json_extract_path_text/jsonb_extract_path_text.
-func jsonElemAsTextDatum(elem any) Datum {
-	if elem == nil {
-		return NullDatum
-	}
-	switch x := elem.(type) {
-	case string:
-		return NewStringDatum(x)
-	case json.Number:
-		return NewStringDatum(x.String())
-	case bool:
-		if x {
-			return NewStringDatum("true")
-		}
-		return NewStringDatum("false")
-	default:
-		b, err := json.Marshal(x)
-		if err != nil {
-			return NullDatum
-		}
-		return NewStringDatum(string(b))
-	}
+	return jsonGet(ls, jsonPathSteps(path), op == parser.OpJSONPathGetText, pos)
 }
 
 // datumAsString returns d's character payload as a Go string when
@@ -12632,6 +12500,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return evalJSONBAssign(x, slot, ctx)
 	case optimizer.HstoreFetchFunc:
 		return evalHstoreFetch(x, slot, ctx)
+	case optimizer.JSONBFetchFunc:
+		return evalJSONBFetch(x, slot, ctx)
 	case optimizer.HstoreAssignFunc:
 		return evalHstoreAssign(x, slot, ctx)
 	case "field_store":
@@ -15709,8 +15579,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	case "json_extract_path", "json_extract_path_text", "jsonb_extract_path", "jsonb_extract_path_text":
 		// json{b}_extract_path[_text](from_json, VARIADIC path_elems text[]).
 		// Oracle: postgres/src/backend/utils/adt/jsonfuncs.c get_path_all /
-		// get_jsonb_path_all — both walk the shared per-step navigation
-		// jsonPathStep also used by evalJSONArrow (-> / ->>), just driven by a
+		// get_jsonb_path_all — jsonGet, also used by evalJSONArrow (-> / ->>), just driven by a
 		// text[] path array instead of a single operator RHS. goopg carries
 		// json and jsonb identically as KindString text, so the json/jsonb
 		// pairs share one implementation (M0134-0037).
@@ -15762,25 +15631,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 			}
 
-			dec := json.NewDecoder(strings.NewReader(ls))
-			dec.UseNumber()
-			var doc any
-			if err := dec.Decode(&doc); err != nil {
-				return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-					Message: "invalid input syntax for type json"}
-			}
-
-			elem, found := doc, true
-			for _, key := range path {
-				elem, found = jsonPathStep(elem, key)
-				if !found {
-					return NullDatum, nil
-				}
-			}
-			if asText {
-				return jsonElemAsTextDatum(elem), nil
-			}
-			return jsonElemAsJSONDatum(elem), nil
+			return jsonGet(ls, jsonPathSteps(path), asText, x.Pos())
 		}
 
 	// ── Mathematical functions (M0097-0005) ───────────────────────────────
