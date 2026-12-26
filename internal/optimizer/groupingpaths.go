@@ -762,7 +762,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 			wantKeys := pathkeysForSortKeys(presortedKeys)
 			var seedUseful *pathkeyUsefulness
 			if sr := searchedJoinInputRelOf(child); sr != nil {
-				seedUseful = sr.usefulKeys
+				seedUseful = searchedClassesOf(child, sr)
 			}
 			if seedKeys := inputNodePathkeys(child); len(seedKeys) > 0 &&
 				func() bool { c, _ := seedUseful.countContainedIn(seedKeys, wantKeys); return c }() {
@@ -865,7 +865,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 			// cheapest input: none, an Incremental Sort, or a Sort.
 			var seedUseful *pathkeyUsefulness
 			if sr := searchedJoinInputRelOf(child); sr != nil {
-				seedUseful = sr.usefulKeys
+				seedUseful = searchedClassesOf(child, sr)
 			}
 			// M0148-0001e: get_useful_group_keys_orderings (pathkeys.c) — the
 			// written order, plus the keys reordered to the input's pathkeys
@@ -932,12 +932,13 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 				}
 			}
 			if sr := searchedJoinInputRelOf(child); sr != nil {
+				classes := searchedClassesOf(child, sr)
 				candKeys := validatedSearchCandidateKeys(sr.Pathlist, child.Output())
 				for i, cand := range sr.Pathlist {
 					if i >= len(candKeys) {
 						continue
 					}
-					for _, ord := range groupKeyOrderings(sr.usefulKeys, candKeys[i], keys, groupKeyPositions(aggNode), cp, ps, aggNode.GroupExprs) {
+					for _, ord := range groupKeyOrderings(classes, candKeys[i], keys, groupKeyPositions(aggNode), cp, ps, aggNode.GroupExprs) {
 						groupPathkeys := pathkeysForSortKeys(ord.keys)
 						// make_ordered_path: a presorted runner-up feeds the
 						// aggregate as-is, a partially presorted one through an
@@ -948,7 +949,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 						// classes, as PG's canonical pathkeys compare — Q64's
 						// input ordered on cs_item_sk is presorted for the
 						// group key i_item_sk the join equates it with.
-						contained, nCommon := sr.usefulKeys.countContainedIn(candKeys[i], groupPathkeys)
+						contained, nCommon := classes.countContainedIn(candKeys[i], groupPathkeys)
 						if !contained && (nCommon == 0 || !cp.enableIncrementalSort) {
 							continue
 						}

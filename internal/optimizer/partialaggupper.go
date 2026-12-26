@@ -574,7 +574,7 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 	if partial != nil {
 		if sr := searchedJoinInputRelOf(scanJoinChild); sr != nil {
 			pseed.Pathkeys = canonicalPartialInputKeys(
-				validatedSearchPathkeys(partial.Pathkeys, child.Output()), sr.usefulKeys, aggNode)
+				validatedSearchPathkeys(partial.Pathkeys, child.Output()), searchedClassesOf(scanJoinChild, sr), aggNode)
 		}
 	}
 

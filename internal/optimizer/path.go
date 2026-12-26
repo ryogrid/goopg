@@ -816,7 +816,7 @@ type RelOptInfo struct {
 	// the seed's ordering with sortPathkeys the way PG's canonical pathkeys
 	// do (M0146-0134). nil wherever the candidates are not a searched rel's
 	// (electOrderedGrouping's aggregate candidates) or the input numbers its
-	// columns anew (returnsSearchedColumns): syntactic comparison.
+	// columns anew (searchedClassesOf): syntactic comparison.
 	SearchCandidateClasses *pathkeyUsefulness
 
 	// BoundaryFill is the hole-filler closure this rel's boundary publication
