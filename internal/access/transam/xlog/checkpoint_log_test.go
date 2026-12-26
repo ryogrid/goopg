@@ -61,6 +61,7 @@ func (f *countingFakeFlusher) Capacity() int                 { return 128 }
 type countingFakeRetainer struct{}
 
 func (countingFakeRetainer) Retain(uint64) error          { return nil }
+func (countingFakeRetainer) RetainAt(_, _ uint64) error   { return nil }
 func (countingFakeRetainer) LastRetainCounts() (int, int) { return 2, 3 }
 
 // TestCheckpointLogLines: a checkpoint logs PG's starting and complete lines

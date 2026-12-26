@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // Routine is one user-defined routine (function in Stage A;
@@ -1410,8 +1411,8 @@ func OwnCompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
 	return nil, false
 }
 
-// compositeColumnType is CompositeFieldType with the schema of a domain, since two
-// schemas can have one of the same name.
+// compositeColumnType is CompositeFieldType with the schema of a domain and the row
+// type of a table, since two schemas can have one of the same name.
 func compositeColumnType(cat Catalog, colType string) Type {
 	t := CompositeFieldType(colType)
 	name, _, _ := strings.Cut(colType, "[")
@@ -1423,6 +1424,14 @@ func compositeColumnType(cat Catalog, colType string) Type {
 	if im := BaseInMemory(cat); im != nil {
 		if d, ok := im.LookupDomain(name, databaseOf(cat)); ok {
 			t.Name = im.DomainReference(d)
+			return t
+		}
+		schema, rel, _ := strings.Cut(name, ".")
+		if im.UserTypeOID(t.Name, databaseOf(cat)) != 0 {
+			return t
+		}
+		if tbl, ok := cat.LookupTable(parser.ObjectName{Schema: schema, Name: rel}, databaseOf(cat)); ok {
+			t.RowTypeOID = tbl.RowTypeOID
 		}
 	}
 	return t
@@ -1472,7 +1481,7 @@ func CompositeFieldType(colType string) Type {
 	// composite field was 42809 "… which is not a composite type"
 	// (subscription/t/002_types.pl, M0149-0046j).
 	if i := strings.LastIndexByte(s, '.'); i >= 0 {
-		s = s[i+1:]
+		_, s = sqlkeywords.QualifyTypeName(strings.TrimSpace(s[:i]), strings.TrimSpace(s[i+1:]))
 	}
 	return Type{Name: strings.Join(strings.Fields(s), " "), Args: args, IsArray: isArray}
 }

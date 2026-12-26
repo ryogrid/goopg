@@ -23,6 +23,10 @@ var builtinSRFSpecs = map[string]builtinSRFSpec{
 	"generate_subscripts": {minArgs: 2, maxArgs: 3},
 	// pg_stat_file(filename text [, missing_ok bool]) RETURNS record.
 	"pg_stat_file": {minArgs: 1, maxArgs: 2},
+	// RETURNS SETOF record (name text, size int8, modification timestamptz).
+	"pg_ls_tmpdir":            {minArgs: 0, maxArgs: 1},
+	"pg_ls_waldir":            {minArgs: 0, maxArgs: 0},
+	"pg_ls_archive_statusdir": {minArgs: 0, maxArgs: 0},
 	// pg_logical_slot_{get,peek}_binary_changes(slot_name name, upto_lsn
 	// pg_lsn, upto_nchanges int, VARIADIC options text[]): the option
 	// name/value pairs arrive as further arguments.

@@ -9,6 +9,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/pl/plpgsql"
 )
 
@@ -194,7 +195,8 @@ func jsonbSubscript(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, er
 	if pe != nil {
 		t = optimizer.ExprType(pe)
 	}
-	to, err := optimizer.JSONBSubscriptType(ctxPlanCatalog(ctx), t)
+	c := parsefunc.NewCatalog(ctxPlanCatalog(ctx))
+	to, err := optimizer.JSONBSubscriptType(c, c.TypeOID(t))
 	if err != nil {
 		return NullDatum, planErrorAsExec(err)
 	}

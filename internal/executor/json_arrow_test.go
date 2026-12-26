@@ -36,7 +36,7 @@ func TestJSONArrowOperators(t *testing.T) {
 		{"get-idx-oob", parser.OpJSONGet, jdat(`[10, 20, 30]`), idat(5), "", true},
 		{"gettext-idx1", parser.OpJSONGetText, jdat(`["a", "b"]`), idat(1), "b", false},
 		// nested object value returned as json by ->
-		{"get-nested-obj", parser.OpJSONGet, jdat(`{"p": {"k": 1}}`), jdat("p"), `{"k":1}`, false},
+		{"get-nested-obj", parser.OpJSONGet, jdat(`{"p": {"k": 1}}`), jdat("p"), `{"k": 1}`, false},
 		// type mismatches → NULL
 		{"int-key-on-object", parser.OpJSONGet, jdat(`{"a": 1}`), idat(0), "", true},
 		{"text-key-on-array", parser.OpJSONGet, jdat(`[1, 2]`), jdat("a"), "", true},

@@ -126,12 +126,18 @@ The target's joins stay local in these cases (`joinsOfTargetOK`):
 
 ## 6. Mixed partitioned and inheritance targets
 
-**Routing** (`foreign_route.go`). INSERT, COPY FROM and an UPDATE that moves a row give a row for a foreign partition to a `foreignRouter`. It opens the
+**Routing** (`foreign_route.go`). INSERT, COPY FROM, MERGE and an UPDATE that moves a row give a row for a foreign partition to a `foreignRouter`. It opens the
 partition at the first row for it, fires its row triggers (its own and those of the partitioned tables above it), computes stored generated columns and collects batches as
 `ExecInsert` does: a partition's full batch is sent alone; everything is sent before a BEFORE ROW trigger and at the end. COPY keeps rows until its buffer is full and then
 sends all partitions' rows. Partition bound, NOT NULL and CHECK are the server's. What is refused is what PostgreSQL refuses: `ON CONFLICT` with an inference or DO UPDATE,
-MERGE, a trigger with transition tables on the parent, a BEFORE ROW trigger of the parent that changes the partition (goopg does not check the last one for tables with local
+a trigger with transition tables on the parent, a BEFORE ROW trigger of the parent that changes the partition (goopg does not check the last one for tables with local
 partitions only).
+
+**MERGE.** A foreign target is refused before the statement is analysed further, a foreign child only at the end, if the condition of `Merge.TargetCondition` does not exclude
+it (`checkMergeChildren`, as `make_modifytable`); the executor leaves out members by the same condition. The INSERT and UPDATE actions share one `foreignRouter`. Deviation:
+PostgreSQL deparses the INSERT for a routed row of MERGE with the range table index of the parent, while RETURNING and the check option of a view have that of the first
+partition, so it does not ask the server for the stored row: they see the values that were sent, also if a trigger or default of the server changed them, and a check option lets
+such rows pass. goopg reads the stored row, as both do for INSERT and UPDATE.
 
 **UPDATE and DELETE** (`foreigntree.go`, `foreign_tree.go`). A target with foreign members is planned once, like a foreign target (§5): the internal SELECT reads the tree under
 `FOR UPDATE`, so its Append takes part in the join search, other tables are read once, and conditions are sent to the members and exclude partitions as in a SELECT.

@@ -305,7 +305,7 @@ func (p *ddlPermissions) named(kind string, name parser.ObjectName, args []strin
 	}
 	switch kind {
 	case "type", "domain":
-		m := p.d.namedType(name.Name)
+		m := p.d.namedType(typeLookupName(name))
 		if m == nil {
 			return nil
 		}

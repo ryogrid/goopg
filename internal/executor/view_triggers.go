@@ -83,7 +83,7 @@ func (o *updateOp) updateViewRow(row, from Row) error {
 	}
 	o.rowsAffected++
 	if o.merge != nil {
-		return o.merge.op.collectReturningRow(optimizer.MergeActionUpdate, view, row, newRow, from, storage.ItemPointer{}, storage.ItemPointer{})
+		return o.merge.op.collectReturningRow(optimizer.MergeActionUpdate, view, row, newRow, from, storage.ItemPointer{}, storage.ItemPointer{}, true)
 	}
 	return o.appendUpdateRetRowWithFrom(row, newRow, from)
 }
@@ -113,7 +113,7 @@ func (o *deleteOp) deleteViewRow(row, from Row) error {
 	}
 	o.rowsAffected++
 	if o.merge != nil {
-		return o.merge.op.collectReturningRow(optimizer.MergeActionDelete, o.plan.Table, row, nil, from, storage.ItemPointer{}, storage.ItemPointer{})
+		return o.merge.op.collectReturningRow(optimizer.MergeActionDelete, o.plan.Table, row, nil, from, storage.ItemPointer{}, storage.ItemPointer{}, true)
 	}
 	return o.appendDeleteRetRowWithUsing(row, from)
 }

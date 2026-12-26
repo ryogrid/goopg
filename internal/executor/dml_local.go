@@ -164,7 +164,7 @@ func lockTargetMembers(ctx *Context, n optimizer.Node, pruned map[uint32]bool) e
 			_, cond, _, _ = extractScan(x.Child)
 		}
 	case *optimizer.Merge:
-		target, only, cond = x.Target, x.Only, mergeTargetCondition(x)
+		target, only, cond = x.Target, x.Only, x.TargetCondition()
 	}
 	if t := treeOf(n); t != nil {
 		for _, tbl := range localMembers(t, pruned) {
@@ -294,7 +294,7 @@ func joinSets(ctx *Context, target *catalog.Table, members []*dmlMember, nodes [
 		m.quals, m.own, m.joint = quals, own, joint
 		if m.tbl != target {
 			for _, q := range []*[]optimizer.Expr{&m.quals, &m.own, &m.joint} {
-				*q = optimizer.RetargetTableOid(*q, target.OID, m.tbl.OID, m.tbl.OID)
+				*q = optimizer.RetargetTableOid(*q, target.OID, m.tbl.OID)
 			}
 		}
 	}
@@ -366,7 +366,7 @@ func (e *memberExprs) of(exprs []optimizer.Expr, target, tbl *catalog.Table) []o
 	}
 	own, ok := (*e)[tbl.OID]
 	if !ok {
-		own = optimizer.RetargetTableOid(exprs, target.OID, tbl.OID, tbl.OID)
+		own = optimizer.RetargetTableOid(exprs, target.OID, tbl.OID)
 		if *e == nil {
 			*e = memberExprs{}
 		}
@@ -764,7 +764,7 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 	if dst.ForeignServerName != "" {
 		// The router counts the row, if a trigger did not drop it, and has it for
 		// RETURNING.
-		return o.route.insert(dst, row, o.storedForeign(dst, m.tbl, oldParent, o.tree.in(dst, joined)))
+		return o.route.insert(dst, row, o.storedForeign(dst, m.tbl, from, oldParent, o.tree.in(dst, joined)))
 	}
 	row, ok, err := beforeInsertInPartition(ctx, dst, row, o.route.flush)
 	if err != nil || !ok {
@@ -861,7 +861,7 @@ func (o *updateOp) changed(tbl *catalog.Table, old, stored storage.ItemPointer, 
 	o.rowsAffected++
 	from = o.tree.in(tbl, from)
 	if o.merge != nil {
-		return o.merge.op.collectReturningRow(optimizer.MergeActionUpdate, tbl, oldRow, newRow, from, old, stored)
+		return o.merge.moved(o.retOldFrom).collectReturningRow(optimizer.MergeActionUpdate, tbl, oldRow, newRow, from, old, stored, true)
 	}
 	o.retFrom, o.retOldTID = tbl, old
 	o.retTID, o.hasRetTID = stored, true
@@ -1005,7 +1005,7 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 func (o *deleteOp) deleted(tbl *catalog.Table, at storage.ItemPointer, row, from Row) error {
 	o.rowsAffected++
 	if o.merge != nil {
-		return o.merge.op.collectReturningRow(optimizer.MergeActionDelete, tbl, row, nil, from, at, at)
+		return o.merge.op.collectReturningRow(optimizer.MergeActionDelete, tbl, row, nil, from, at, at, true)
 	}
 	o.retTID, o.hasRetTID, o.retFrom = at, true, tbl
 	return o.appendDeleteRetRowWithUsing(row, from)

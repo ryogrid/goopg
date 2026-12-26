@@ -329,12 +329,12 @@ func (d *foreignDDL) userTypes() (out []userType) {
 		}
 	}
 	for _, c := range d.im.AllCompositeTypes() {
-		if d.im.LookupCompositeType(c.Name, d.dbOid) == c {
+		if d.im.ByBareTypeName().LookupCompositeType(c.Name, d.dbOid) == c {
 			out = append(out, userType{oid: c.OID, arrayOID: c.ArrayOID, namespace: c.NamespaceOID, name: c.Name, base: c.Base})
 		}
 	}
 	for _, r := range d.im.ListRangeTypes() {
-		if have, ok := d.im.LookupRangeType(r.Name, d.dbOid); ok && have == r {
+		if have, ok := d.im.ByBareTypeName().LookupRangeType(r.Name, d.dbOid); ok && have == r {
 			out = append(out, rangeUserType(r))
 		}
 	}
@@ -374,7 +374,7 @@ func (d *foreignDDL) dropTypeObject(o *ddlOp, t userType) *dropObject {
 func (d *foreignDDL) typeDependents(o *ddlOp, t userType, desc string) (out []*dropObject) {
 	array := &dropObject{class: depClassType, oid: t.arrayOID, desc: desc + "[]", auto: true}
 	var ofArray []*dropObject
-	for _, target := range typeDependentObjects(d.ctx, t.name, t.oid, t.arrayOID) {
+	for _, target := range typeDependentObjects(d.ctx, spelledUserType(d.im, t.namespace, t.name), t.oid, t.arrayOID) {
 		if target.dependee.oid != t.oid && target.dependee.oid != t.arrayOID {
 			continue
 		}
@@ -423,7 +423,7 @@ func (d *foreignDDL) typeDependent(o *ddlOp, n *typeDepNode) *dropObject {
 		return &dropObject{class: depClassClass, oid: n.oid, sub: n.subID, ofType: n.comp.OID,
 			desc: "column " + n.column + " of composite type " + d.qualified(cmpSchema(d.im.SchemaNameForOID(n.comp.NamespaceOID)), n.comp.Name),
 			drop: func() error {
-				if d.im.LookupCompositeType(n.comp.Name, d.dbOid) != n.comp {
+				if d.im.ByBareTypeName().LookupCompositeType(n.comp.Name, d.dbOid) != n.comp {
 					return nil // went with its type
 				}
 				return o.dropCompositeAttribute(d.im, n.comp, n.column)

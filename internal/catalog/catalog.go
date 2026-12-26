@@ -3143,6 +3143,9 @@ type InMemory struct {
 	// ForSession("") keeps it.
 	viewer string
 	atEnd  func(func()) // see Uncommitted
+	// bareTypes: see ByBareTypeName.
+	bareTypes bool
+	database  uint32 // see InDatabase
 }
 
 // newInMemory returns the plain handle on st.
@@ -4008,10 +4011,10 @@ func (c *InMemory) DomainQualifiedName(d *Domain) string {
 
 // DomainReference is how a column records d (Column.DeclaredTypeName): the
 // bare name for a domain in public — a bare name always resolves to public
-// first — else `schema.name`, so the reference keeps naming d even after a
+// first, unless it is a built-in type's — else `schema.name`, so the reference keeps naming d even after a
 // same-named domain appears in another schema. M0110-0001e2b.
 func (c *InMemory) DomainReference(d *Domain) string {
-	if d.EffectiveTypeNamespace() == PublicNamespaceOID {
+	if d.EffectiveTypeNamespace() == PublicNamespaceOID && !sqlkeywords.IsBuiltinTypeName(d.Name) {
 		return d.Name
 	}
 	return c.DomainQualifiedName(d)
@@ -4713,6 +4716,9 @@ func (c *InMemory) domainEntryLocked(dbOid uint32, name string) (string, *Domain
 		}
 		k := domainKey(dbOid, nsOID, name[i+1:])
 		return k, c.domains[k]
+	}
+	if !c.bareTypes && sqlkeywords.IsBuiltinTypeName(name) {
+		return "", nil
 	}
 	var best *Domain
 	for _, d := range c.domains {
@@ -14215,6 +14221,19 @@ func (c *InMemory) relationNameTakenLocked(dbOid uint32, schema, name string) bo
 	return ok && cmp.Or(idx.Schema, "public") == cmp.Or(schema, "public")
 }
 
+// RelationNameTaken reports whether a relation of any kind has the name, a composite
+// type included.
+func (c *InMemory) RelationNameTaken(dbOid uint32, schema, name string) bool {
+	c.mu.RLock()
+	taken := c.relationNameTakenLocked(resolveDBOid([]uint32{dbOid}), schema, name)
+	c.mu.RUnlock()
+	if taken {
+		return true
+	}
+	t := c.LookupCompositeType(name, dbOid)
+	return t != nil && t.Base == nil && cmp.Or(t.NamespaceOID, PublicNamespaceOID) == c.SchemaOID(schema, dbOid)
+}
+
 // ErrRelationExistsInSchema is SetTableSchema's collision error.
 var ErrRelationExistsInSchema = errors.New("relation already exists in schema")
 
@@ -17154,6 +17173,21 @@ const (
 	DefaultTablespaceOID uint32 = 1663
 	GlobalTablespaceOID  uint32 = 1664
 )
+
+// TablespaceExists reports whether a tablespace has the OID.
+func (c *InMemory) TablespaceExists(oid uint32) bool {
+	if oid == DefaultTablespaceOID || oid == GlobalTablespaceOID {
+		return true
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, ts := range c.tablespaces {
+		if ts.oid == oid {
+			return true
+		}
+	}
+	return false
+}
 
 // LookupTablespaceOID resolves a tablespace name (case-insensitive) to its
 // OID, covering the two bootstrap tablespaces (pg_default/pg_global) plus any
@@ -22135,24 +22169,33 @@ func (c *InMemory) RegisterEnumDuringRecovery(et *EnumType) {
 func (c *InMemory) LookupEnum(name string, dbOid ...uint32) (*EnumType, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	dbOid = c.databaseOr(dbOid)
+	name, ns, ok := c.typeNameLocked(name, dbOid)
+	if !ok {
+		return nil, false
+	}
+	et := c.lookupEnumLocked(name, dbOid)
+	if et == nil || ns != 0 && cmp.Or(et.NamespaceOID, PublicNamespaceOID) != ns {
+		return nil, false
+	}
+	return et, true
+}
+
+func (c *InMemory) lookupEnumLocked(name string, dbOid []uint32) *EnumType {
 	if len(dbOid) > 0 {
 		// pg_temp leads the type search path: the caller's own temp enum
 		// first. M0095-0004i1.
 		if tk := c.callerTempEnumKeyLocked(dbOid[0], name); tk != "" {
-			return c.enumTypes[tk], true
+			return c.enumTypes[tk]
 		}
-		et, ok := c.enumTypes[enumKey(dbOid[0], name)]
-		return et, ok
+		return c.enumTypes[enumKey(dbOid[0], name)]
 	}
 	// No dbOid supplied: preserve the legacy global-name lookup for read call
 	// sites not yet threaded through a connection's dbOid (see the deferral
 	// ledger row for this loop), falling back to a scan since the registry
 	// key now folds dbOid in. Mirrors LookupDomain's identical fallback.
 	// M0122-0007 4e follow-up.
-	if et := c.lookupEnumByNameLocked(name); et != nil {
-		return et, true
-	}
-	return nil, false
+	return c.lookupEnumByNameLocked(name)
 }
 
 // lookupEnumByNameLocked scans c.enumTypes for the first entry whose Name
@@ -22641,6 +22684,22 @@ func (c *InMemory) AllCompositeTypes() []*CompositeType {
 func (c *InMemory) LookupCompositeType(name string, dbOid ...uint32) *CompositeType {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	dbOid = c.databaseOr(dbOid)
+	return c.compositeTypeLocked(name, dbOid)
+}
+
+func (c *InMemory) compositeTypeLocked(name string, dbOid []uint32) *CompositeType {
+	name, ns, ok := c.typeNameLocked(name, dbOid)
+	if !ok {
+		return nil
+	}
+	if ct := c.lookupCompositeTypeLocked(name, dbOid); ct != nil && (ns == 0 || cmp.Or(ct.NamespaceOID, PublicNamespaceOID) == ns) {
+		return ct
+	}
+	return nil
+}
+
+func (c *InMemory) lookupCompositeTypeLocked(name string, dbOid []uint32) *CompositeType {
 	if len(dbOid) > 0 {
 		return c.compositeTypes[sessionTypeKey(c, c.compositeTypes, compositeKey(dbOid[0], name))]
 	}
@@ -23280,18 +23339,32 @@ func (c *InMemory) RegisterRange(def RangeType, dbOid ...uint32) *RangeType {
 func (c *InMemory) LookupRangeType(name string, dbOid ...uint32) (*RangeType, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	dbOid = c.databaseOr(dbOid)
+	rt := c.rangeTypeLocked(name, dbOid)
+	return rt, rt != nil
+}
+
+func (c *InMemory) rangeTypeLocked(name string, dbOid []uint32) *RangeType {
+	name, ns, ok := c.typeNameLocked(name, dbOid)
+	if !ok {
+		return nil
+	}
+	rt := c.lookupRangeTypeLocked(name, dbOid)
+	if rt == nil || ns != 0 && cmp.Or(rt.NamespaceOID, PublicNamespaceOID) != ns {
+		return nil
+	}
+	return rt
+}
+
+func (c *InMemory) lookupRangeTypeLocked(name string, dbOid []uint32) *RangeType {
 	if len(dbOid) > 0 {
-		rt, ok := c.rangeTypes[sessionTypeKey(c, c.rangeTypes, rangeKey(dbOid[0], name))]
-		return rt, ok
+		return c.rangeTypes[sessionTypeKey(c, c.rangeTypes, rangeKey(dbOid[0], name))]
 	}
 	// No dbOid supplied: preserve the legacy global-name lookup for read call
 	// sites not yet threaded through a connection's dbOid, falling back to a
 	// scan since the registry key now folds dbOid in. Mirrors LookupEnum's/
 	// LookupDomain's identical fallback. M0122-0007 4e follow-up.
-	if rt := c.lookupRangeTypeByNameLocked(name); rt != nil {
-		return rt, true
-	}
-	return nil, false
+	return c.lookupRangeTypeByNameLocked(name)
 }
 
 // lookupRangeTypeByNameLocked scans c.rangeTypes for the first entry whose
@@ -23320,8 +23393,16 @@ func (c *InMemory) lookupRangeTypeByNameLocked(lowerName string) *RangeType {
 func (c *InMemory) LookupRangeTypeByMultirangeName(name string, dbOid ...uint32) (*RangeType, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	dbOid = c.databaseOr(dbOid)
+	name, ns, ok := c.typeNameLocked(name, dbOid)
+	if !ok {
+		return nil, false
+	}
 	var temp *RangeType
 	for _, rt := range c.rangeTypes {
+		if ns != 0 && cmp.Or(rt.NamespaceOID, PublicNamespaceOID) != ns {
+			continue
+		}
 		if rt.MultirangeName == name && !c.foreignTemp(rt.TempOwner) && (len(dbOid) == 0 || rt.DBOid == dbOid[0]) {
 			if rt.TempOwner == "" {
 				return rt, true
@@ -23476,6 +23557,15 @@ func (c *InMemory) DropRangeTypeDuringRecovery(name string) {
 func (c *InMemory) LookupCompositeTypeFields(name string, dbOid ...uint32) []CompositeField {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if len(c.compositeTypes) == 0 && len(c.compositeTypeFields) == 0 {
+		return nil
+	}
+	dbOid = c.databaseOr(dbOid)
+	bare, ns, ok := c.typeNameLocked(name, dbOid)
+	if !ok || ns != 0 && c.compositeTypeLocked(name, dbOid) == nil {
+		return nil
+	}
+	name = bare
 	if len(dbOid) > 0 {
 		return c.compositeTypeFields[sessionTypeKey(c, c.compositeTypeFields, compositeKey(dbOid[0], name))]
 	}
@@ -23490,9 +23580,15 @@ func (c *InMemory) LookupCompositeTypeFields(name string, dbOid ...uint32) []Com
 
 // HasCompositeType reports whether the given name refers to a composite type.
 func (c *InMemory) HasCompositeType(name string, dbOid ...uint32) bool {
+	dbOid = c.databaseOr(dbOid)
 	oid := resolveDBOid(dbOid)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	bare, ns, ok := c.typeNameLocked(name, dbOid)
+	if !ok || ns != 0 && c.compositeTypeLocked(name, dbOid) == nil {
+		return false
+	}
+	name = bare
 	return c.compositeTypeNames[sessionTypeKey(c, c.compositeTypeNames, compositeKey(oid, name))]
 }
 
@@ -23702,6 +23798,7 @@ func (c *InMemory) domainCheckNameTaken(d *Domain, name string) bool {
 func (c *InMemory) LookupDomain(name string, dbOid ...uint32) (*Domain, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	dbOid = c.databaseOr(dbOid)
 	if len(dbOid) > 0 {
 		_, d := c.domainEntryLocked(dbOid[0], name)
 		return d, d != nil
@@ -24466,9 +24563,9 @@ func (c *InMemory) typeUsesDomainLocked(typeName, domainKeyLower string, dbOid u
 		}
 	}
 	// Composite type: recurse into every field's declared type.
-	ct, ok := c.compositeTypes[sessionTypeKey(c, c.compositeTypes, compositeKey(dbOid, base))]
-	if !ok {
-		ct = c.lookupCompositeTypeByNameLocked(base)
+	ct := c.compositeTypeLocked(base, []uint32{dbOid})
+	if ct == nil {
+		ct = c.compositeTypeLocked(base, nil)
 	}
 	if ct != nil {
 		for _, f := range ct.Fields {
@@ -24488,9 +24585,9 @@ func (c *InMemory) typeUsesDomainLocked(typeName, domainKeyLower string, dbOid u
 		}
 	}
 	// Range type: recurse into the subtype name.
-	rt, ok := c.rangeTypes[sessionTypeKey(c, c.rangeTypes, rangeKey(dbOid, base))]
-	if !ok {
-		rt = c.lookupRangeTypeByNameLocked(base)
+	rt := c.rangeTypeLocked(base, []uint32{dbOid})
+	if rt == nil {
+		rt = c.rangeTypeLocked(base, nil)
 	}
 	if rt != nil {
 		if c.typeUsesDomainLocked(rt.SubtypeName, domainKeyLower, dbOid, visited, depth+1) {
@@ -24582,12 +24679,19 @@ func (c *InMemory) resolveColumnTypeLocked(typeName string) string {
 // prefers the default database, then public, then the lowest OID, so the
 // answer is deterministic once two schemas hold the same name. M0110-0001e2a.
 func (c *InMemory) lookupDomainByNameLocked(lowerName string) *Domain {
+	if c.database != 0 {
+		_, d := c.domainEntryLocked(c.database, lowerName)
+		return d
+	}
 	if strings.IndexByte(lowerName, '.') > 0 {
 		_, d := c.domainEntryLocked(DefaultDBOid, lowerName)
 		return d
 	}
 	if _, d := c.domainEntryLocked(DefaultDBOid, lowerName); d != nil {
 		return d
+	}
+	if !c.bareTypes && sqlkeywords.IsBuiltinTypeName(lowerName) {
+		return nil
 	}
 	var best *Domain
 	for _, d := range c.domains {

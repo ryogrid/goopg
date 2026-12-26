@@ -72,6 +72,7 @@ type windowOp struct {
 
 	aggBase, aggUpto int // the rows that the aggregates contain
 	aggRows          tupleReader
+	leaving          tupleReader // of the rows that leave the frame
 
 	argSlot MaterializedSlot
 	out     MaterializedSlot
@@ -125,6 +126,9 @@ type windowAggregate struct {
 	state  aggRuntime
 	result Datum
 	cell   int
+	// moving is nil if the aggregate starts again when the frame head moves.
+	moving  *movingAggregate
+	restart bool
 }
 
 // frameEdge is the head or the tail of the frame. In the modes that need to look at
@@ -182,11 +186,16 @@ func (o *windowOp) setFuncs() error {
 		fn := &o.plan.Funcs[i]
 		name := strings.ToLower(fn.Name)
 		kind, ok := windowFuncKinds[name]
-		if !ok {
-			if !isFrameAggWindowFunc(name) {
+		if !ok || fn.UserAgg != nil {
+			if fn.UserAgg == nil && !isFrameAggWindowFunc(name) {
 				return &ExecError{Code: "0A000", Pos: fn.Pos(), Message: "window function is not supported in v0 executor"}
 			}
-			o.aggs = append(o.aggs, windowAggregate{call: windowFuncToAggregateCall(*fn), cell: i})
+			a := windowAggregate{call: windowFuncToAggregateCall(*fn), cell: i}
+			var err error
+			if a.moving, err = o.newMovingAggregate(&a.call); err != nil {
+				return err
+			}
+			o.aggs = append(o.aggs, a)
 			o.frameNeeded = true
 			continue
 		}
@@ -967,28 +976,20 @@ func (o *windowOp) edgeInRange(e *frameEdge, reached func(val, cur Datum, desc, 
 	}
 }
 
-// evalAggregates is eval_windowaggregates, without the inverse transition functions:
-// an aggregate starts again when the frame head moves.
+// evalAggregates is eval_windowaggregates.
 func (o *windowOp) evalAggregates() error {
 	head, err := o.frameHead()
 	if err != nil {
 		return err
 	}
 	fr := &o.frame
-	restart := o.pos == 0 || !frameAggIncremental || head != o.aggBase ||
+	restart := o.pos == 0 || !frameAggIncremental ||
 		fr.Exclusion != parser.FrameExcludeNone || o.aggUpto <= head
 	// The frame of the row before is this one's too if it contains the row and ends
 	// with the partition or with the peers.
-	if restart || o.aggUpto <= o.pos ||
+	if restart || head != o.aggBase || o.aggUpto <= o.pos ||
 		fr.EndKind != parser.FrameBoundUnboundedFollowing && fr.EndKind != parser.FrameBoundCurrentRow {
-		if restart {
-			for i := range o.aggs {
-				o.aggs[i].state = aggRuntime{}
-			}
-			o.aggUpto = head
-		}
-		o.aggBase = head
-		if err := o.aggregateFrame(restart); err != nil {
+		if err := o.moveFrameHead(head, restart); err != nil {
 			return err
 		}
 	}
@@ -998,8 +999,53 @@ func (o *windowOp) evalAggregates() error {
 	return nil
 }
 
-// aggregateFrame adds the rows from aggUpto to the end of the frame.
-func (o *windowOp) aggregateFrame(changed bool) error {
+// moveFrameHead takes the rows before the new head out of the aggregates, starts those
+// again that cannot do it, and aggregates the frame. restart is for all of them.
+func (o *windowOp) moveFrameHead(head int, restart bool) error {
+	restarts, moved := 0, head != o.aggBase
+	for i := range o.aggs {
+		a := &o.aggs[i]
+		if a.restart = restart || moved && a.moving == nil; a.restart {
+			restarts++
+		}
+	}
+	for ; o.aggBase < head && restarts < len(o.aggs); o.aggBase++ {
+		row, err := o.store.at(&o.leaving, o.aggBase)
+		if err != nil {
+			return err
+		}
+		o.argSlot.row = row
+		for i := range o.aggs {
+			a := &o.aggs[i]
+			if a.restart {
+				continue
+			}
+			ok, err := o.removeRow(a)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				a.restart = true
+				restarts++
+			}
+		}
+	}
+	o.aggBase = head
+	contained := o.aggUpto
+	if restarts > 0 {
+		o.aggUpto = head
+		for i := range o.aggs {
+			if o.aggs[i].restart {
+				o.aggs[i].reset()
+			}
+		}
+	}
+	return o.aggregateFrame(contained, restarts > 0 || moved)
+}
+
+// aggregateFrame adds the rows from aggUpto to the end of the frame. The rows before
+// contained are only new to the aggregates that start again.
+func (o *windowOp) aggregateFrame(contained int, changed bool) error {
 	for ; ; o.aggUpto++ {
 		if o.aggUpto&1023 == 1023 && o.ctx.Ctx != nil {
 			if err := o.ctx.Ctx.Err(); err != nil {
@@ -1031,7 +1077,10 @@ func (o *windowOp) aggregateFrame(changed bool) error {
 		o.argSlot.row = row
 		for i := range o.aggs {
 			a := &o.aggs[i]
-			if err := o.aggHelper.applyAgg(&a.state, &a.call, &o.argSlot, -1); err != nil {
+			if !a.restart && o.aggUpto < contained {
+				continue
+			}
+			if err := o.addRow(a); err != nil {
 				return err
 			}
 		}
@@ -1045,7 +1094,7 @@ func (o *windowOp) aggregateFrame(changed bool) error {
 	for i := range o.aggs {
 		a := &o.aggs[i]
 		var err error
-		if a.result, err = o.aggHelper.finishAgg(&a.state, &a.call); err != nil {
+		if a.result, err = o.result(a); err != nil {
 			return err
 		}
 	}
@@ -1098,12 +1147,17 @@ func windowFuncToAggregateCall(fn optimizer.WindowFunc) optimizer.AggregateCall 
 		InputType:       fn.InputType,
 		Filter:          fn.Filter,
 		SharedStateSlot: -1,
+		UserAgg:         fn.UserAgg,
+		ExplicitArray:   fn.ExplicitArray,
 	}
 	if !fn.Star && len(fn.Args) > 0 {
 		call.Arg = fn.Args[0]
 	}
 	if !fn.Star && len(fn.Args) > 1 {
 		call.Arg2 = fn.Args[1]
+	}
+	if len(fn.Args) > 2 {
+		call.ExtraArgs = fn.Args[2:]
 	}
 	return call
 }

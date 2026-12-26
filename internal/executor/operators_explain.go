@@ -583,6 +583,9 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 	reg.withFilterSrc(attachedFilterNode, func() {
 		emitNodeDetailLines(n, detailIndent, opts.Verbose, rows, attachedFilter, reg)
 	})
+	if line := reg.hashAggLine(n, !opts.Set.Costs || opts.Costs); line != "" {
+		*rows = append(*rows, Row{NewStringDatum(detailIndent + line)})
+	}
 	foreignExplainLines(n, detailIndent, opts.Verbose, rows, reg.names())
 	conflictExplainLines(n, detailIndent, nil, rows, reg)
 
@@ -6476,7 +6479,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				}
 			}
 		}
-		if (x.Name == "array_subscript" || x.Name == optimizer.HstoreFetchFunc) && len(x.Args) >= 2 {
+		if (x.Name == "array_subscript" || x.Name == optimizer.HstoreFetchFunc || x.Name == optimizer.JSONBFetchFunc) && len(x.Args) >= 2 {
 			// A SubscriptingRef: the container is parenthesised unless it is
 			// a plain column reference (ruleutils printSubscripts).
 			// M0149-0001h1a78d.
@@ -8614,6 +8617,7 @@ func schemaColumnNames(n optimizer.Node) []string {
 // ran at least once. Total time is in milliseconds.
 func walkPlanAnalyze(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, stats nodeStatsTable, spStats map[optimizer.Expr]*SubPlanSiteStats, memoStats map[*optimizer.Memoize]*MemoizeStats, hashStats map[*optimizer.Join]*HashJoinStats, gatherLaunched gatherLaunchedTable, workerStats workerNodeStatsTable, sortStats map[*optimizer.Sort]SortStat, sortWorkers map[*optimizer.Sort][]SortStat, memoWorkers map[*optimizer.Memoize][]MemoizeStats, hashMem int64, rtableSize int, env ...explainEnv) {
 	reg := &subPlanReg{cte: collectCTEHoist(n), hashMemLimit: hashMem}
+	reg.cte.markNeverExecuted(stats)
 	if len(env) > 0 {
 		reg.explainEnv = env[0]
 	}
@@ -8779,6 +8783,13 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 			statSrc = attachedFilterNode
 		}
 	}
+	// A Subquery Scan has no operator of its own; it returns the rows of its input.
+	for sq, ok := statSrc.(*optimizer.SubqueryScan); ok && stats[sq] == nil; sq, ok = statSrc.(*optimizer.SubqueryScan) {
+		statSrc = sq.Child
+		for p, ok := statSrc.(*optimizer.Project); ok && stats[p] == nil; p, ok = statSrc.(*optimizer.Project) {
+			statSrc = p.Child
+		}
+	}
 	if s, ok := stats[statSrc]; ok && s != nil && s.loops == 0 {
 		// explain.c ExplainNode: an instrumented node that never looped
 		// prints ` (never executed)` instead of its actuals. Every path that
@@ -8878,8 +8889,8 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		} else if s, ok := stats[n]; ok && s != nil {
 			filterRowsRemoved += s.filterRejected
 		}
-		if reg != nil && reg.hashAggs[n] != nil {
-			*rows = append(*rows, Row{NewStringDatum(detailIndent + reg.hashAggs[n].line())})
+		if line := reg.hashAggLine(n, showCostsA); line != "" {
+			*rows = append(*rows, Row{NewStringDatum(detailIndent + line)})
 		}
 		if filterRowsRemoved > 0 {
 			// Same source as the actuals above: dividing the filter's

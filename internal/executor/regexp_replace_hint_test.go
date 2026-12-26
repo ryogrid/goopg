@@ -35,10 +35,9 @@ func TestRegexpReplaceDigitFirstFlagHints(t *testing.T) {
 	}
 }
 
-// TestRegexpReplaceDigitFirstMulticharFlagPrintsWholeOpt: PG prints the WHOLE
-// opt string (pg_mblen_range, regexp.c:682), so a digit-first multi-char flag
-// must not truncate to just its first rune ("1z", not "1").
-func TestRegexpReplaceDigitFirstMulticharFlagPrintsWholeOpt(t *testing.T) {
+// The message has the first character of the options only (pg_mblen_range), as
+// PostgreSQL 18.3 shows.
+func TestRegexpReplaceDigitFirstMulticharFlag(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
 
@@ -53,8 +52,8 @@ func TestRegexpReplaceDigitFirstMulticharFlagPrintsWholeOpt(t *testing.T) {
 	if ee.Code != "22023" {
 		t.Errorf("SQLSTATE=%s want 22023", ee.Code)
 	}
-	if ee.Message != `invalid regular expression option: "1z"` {
-		t.Errorf("Message=%q want %q", ee.Message, `invalid regular expression option: "1z"`)
+	if ee.Message != `invalid regular expression option: "1"` {
+		t.Errorf("Message=%q want %q", ee.Message, `invalid regular expression option: "1"`)
 	}
 	if ee.Hint != regexpReplaceStartHint {
 		t.Errorf("Hint=%q want %q", ee.Hint, regexpReplaceStartHint)
@@ -89,7 +88,7 @@ func TestRegexpReplaceNonDigitInvalidFlagUnhinted(t *testing.T) {
 }
 
 // TestRegexpMatchesDigitFirstFlagUnhinted: the digit-first HINT must NOT leak
-// into the shared pgRegexFlagsToGoModifiers helper — other regexp_* functions
+// into the shared regexOptions — other regexp_* functions
 // (here regexp_matches, 3-arg flags form) raise the same 22023 error with no
 // hint, matching parse_re_flags (regexp.c:442-446). Regression guard proving
 // the fix stayed single-site.

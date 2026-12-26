@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
@@ -145,8 +146,9 @@ func TestVacuumUpdatesFSM(t *testing.T) {
 	}
 }
 
-// TestFSMInsertUpdatesFSM verifies that writeHeapRowReturning updates the
-// FSM with the remaining free space after each insert.
+// TestFSMInsertUpdatesFSM: a page is entered into the FSM when the session
+// leaves it for another one, not before (hio.c; the FSM fork of PostgreSQL 18
+// does not exist after the first INSERT).
 func TestFSMInsertUpdatesFSM(t *testing.T) {
 	ctx, cleanup := newFSMFixture(t)
 	defer cleanup()
@@ -161,10 +163,59 @@ func TestFSMInsertUpdatesFSM(t *testing.T) {
 	tbl, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: "t3"})
 	heapRel := ctx.Catalog.RelFileNode(tbl)
 
-	// After the insert, FSM should know that page 0 has significant free space.
-	_, ok := ctx.FSM.GetPageWithFreeSpace(heapRel, 100)
-	if !ok {
-		t.Fatal("FSM should record free space on page 0 after the first INSERT")
+	if blk, ok := ctx.FSM.GetPageWithFreeSpace(heapRel, 100); ok {
+		t.Errorf("block %d is in the FSM while the session fills it", blk)
+	}
+	if err := runDDL(t, ctx, "INSERT INTO t3 SELECT repeat('x', 1500) FROM generate_series(1, 6)"); err != nil {
+		t.Fatal(err)
+	}
+	if blk, ok := ctx.FSM.GetPageWithFreeSpace(heapRel, 100); !ok || blk != 0 {
+		t.Errorf("the page that was left: block %d, %v; want block 0 in the FSM", blk, ok)
+	}
+}
+
+// TestInsertTargetBlockPerSession: two sessions that insert in turn fill pages
+// of their own, and VACUUM lets them search again.
+func TestInsertTargetBlockPerSession(t *testing.T) {
+	ctx, cleanup := newFSMFixture(t)
+	defer cleanup()
+	if err := runDDL(t, ctx, "CREATE TABLE t (v text)"); err != nil {
+		t.Fatal(err)
+	}
+	tbl, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: "t"})
+	rel := ctx.Catalog.RelFileNode(tbl)
+	owner := map[storage.BlockNumber]map[int32]int{}
+	for i := range 80 {
+		ctx.ProcNum = int32(1 + i%2)
+		ptr, err := writeHeapRowReturning(ctx, rel, tbl.Columns, Row{{Kind: KindString, Buf: bytes.Repeat([]byte("x"), 900)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if owner[ptr.Block] == nil {
+			owner[ptr.Block] = map[int32]int{}
+		}
+		owner[ptr.Block][ctx.ProcNum]++
+	}
+	shared := 0
+	for _, o := range owner {
+		if len(o) > 1 {
+			shared++
+		}
+	}
+	// They share the first page, where the second one found nothing else.
+	if shared > 1 {
+		t.Errorf("%d of %d pages have rows of both sessions: %v", shared, len(owner), owner)
+	}
+	if _, ok := ctx.FSM.TargetBlock(rel, 1); !ok {
+		t.Error("no target block after the inserts")
+	}
+	commitTx(t, ctx)
+	beginTx(t, ctx)
+	if err := runDDL(t, ctx, "VACUUM t"); err != nil {
+		t.Fatal(err)
+	}
+	if blk, ok := ctx.FSM.TargetBlock(rel, 1); ok {
+		t.Errorf("target block %d after VACUUM", blk)
 	}
 }
 

@@ -504,6 +504,7 @@ func (nm *explainNames) collect(n optimizer.Node) {
 	var valuesNodes []optimizer.Node
 	var foreignJoins []*optimizer.ForeignScan
 	cteWalked := map[string]bool{}
+	var dropped []*optimizer.CTEScan
 	var walk func(optimizer.Node)
 	walk = func(node optimizer.Node) {
 		if node == nil {
@@ -599,6 +600,7 @@ func (nm *explainNames) collect(n optimizer.Node) {
 		// before hanging bodies, consumer before CTE body — and the
 		// bySrc pass below keeps the outer name on a per-level
 		// SourceTableIdx collision for exactly that reason.
+		dropped = append(dropped, optimizer.DroppedCTEScans(node)...)
 		for _, sp := range optimizer.NodeSubplans(node) {
 			outer, first := plan, len(found)
 			if id := nm.planID[sp]; id > 0 {
@@ -614,6 +616,19 @@ func (nm *explainNames) collect(n optimizer.Node) {
 		}
 	}
 	walk(n)
+	for i := 0; i < len(dropped); i++ {
+		scan := dropped[i]
+		if key := scan.DeclKey(); !scan.Inlined() && !cteWalked[key] {
+			cteWalked[key] = true
+			// The scan has no name in the plan, and the relations of the body
+			// are not what its columns are of.
+			if rtid, ok := explainNodeRTID(scan); ok {
+				src, _ := explainSingleSourceIdx(scan)
+				found = append(found, entry{rtid: rtid, src: src, node: scan})
+			}
+			walk(scan.Child)
+		}
+	}
 	// bySrc first-wins in WALK order (not RTID order): this reproduces
 	// today's collision preference exactly — root tree before sublink
 	// bodies, consumer before CTE body — so a bare SourceTableIdx lookup

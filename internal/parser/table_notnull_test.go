@@ -36,7 +36,6 @@ func TestEmptyTargetList(t *testing.T) {
 		"SELECT FROM t",
 		"SELECT FROM t WHERE a = 1",
 		"SELECT",
-		"SELECT DISTINCT FROM t",
 		// The empty alternative must not disturb DISTINCT ON, which resolves
 		// the same lookahead by shifting.
 		"SELECT DISTINCT ON (a) a, b FROM t",
@@ -44,6 +43,8 @@ func TestEmptyTargetList(t *testing.T) {
 	} {
 		assertParity(t, q)
 	}
+	// DISTINCT takes a target_list, which is not empty.
+	assertBothReject(t, "SELECT DISTINCT FROM t")
 }
 
 // TestReturningNeedsTargets guards the other side of that change: RETURNING

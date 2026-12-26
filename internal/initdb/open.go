@@ -175,6 +175,7 @@ type WriterSettings struct {
 	CommitSiblings      int
 	BgwriterDelay       time.Duration // <= 0: unchanged
 	BgwriterMaxPages    int
+	BgwriterLRUMult     float64 // bgwriter_lru_multiplier
 	// CheckpointFlushAfter and BgwriterFlushAfter are the checkpointer's and
 	// bgwriter's writeback thresholds in BLCKSZ pages (PGC_SIGHUP).
 	CheckpointFlushAfter int
@@ -203,6 +204,7 @@ func (r *Runtime) ApplyWriterSettings(ws WriterSettings) {
 	if r.bgwriter != nil {
 		r.bgwriter.SetDelay(ws.BgwriterDelay)
 		r.bgwriter.SetMaxPages(ws.BgwriterMaxPages)
+		r.bgwriter.SetLRUMultiplier(ws.BgwriterLRUMult)
 	}
 	if r.Pool != nil {
 		r.Pool.SetCheckpointFlushAfter(ws.CheckpointFlushAfter)

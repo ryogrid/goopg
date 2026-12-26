@@ -1,0 +1,69 @@
+-- Tables, views, sequences, indexes and composite types share the names of pg_class,
+-- and the row type of a relation takes a name of pg_type.
+create table t (a int, b int);
+CREATE TABLE
+create view t as select 1;
+ERROR:  relation "t" already exists
+create or replace view t as select 1;
+ERROR:  "t" is not a view
+create view v as select 1 as a;
+CREATE VIEW
+create view v as select 1 as a;
+ERROR:  relation "v" already exists
+create index ti on t (a);
+CREATE INDEX
+create index if not exists ti on t (b);
+NOTICE:  relation "ti" already exists, skipping
+CREATE INDEX
+create view ti as select 1;
+ERROR:  relation "ti" already exists
+create type ty as (a int);
+CREATE TYPE
+create view ty as select 1;
+ERROR:  relation "ty" already exists
+create table ty (a int);
+ERROR:  relation "ty" already exists
+create table if not exists ty (a int);
+NOTICE:  relation "ty" already exists, skipping
+CREATE TABLE
+create table v (a int);
+ERROR:  relation "v" already exists
+create materialized view t as select 1;
+ERROR:  relation "t" already exists
+create materialized view ty as select 1;
+ERROR:  relation "ty" already exists
+create sequence t;
+ERROR:  relation "t" already exists
+create sequence ty;
+ERROR:  relation "ty" already exists
+create sequence if not exists v;
+NOTICE:  relation "v" already exists, skipping
+CREATE SEQUENCE
+create index ty on t (b);
+ERROR:  relation "ty" already exists
+create type t as (a int);
+ERROR:  type "t" already exists
+create domain t as int;
+ERROR:  type "t" already exists
+create type v as enum ('a');
+ERROR:  type "v" already exists
+create table t as select 1;
+ERROR:  relation "t" already exists
+create table ty as select 1;
+ERROR:  relation "ty" already exists
+create schema s;
+CREATE SCHEMA
+create view s.t as select 1 as a;
+CREATE VIEW
+create type s.ti as enum ('a');
+CREATE TYPE
+select relname, relkind from pg_class where relname in ('t', 'v', 'ti', 'ty') order by 1, 2;
+ relname | relkind 
+---------+---------
+ t       | r
+ t       | v
+ ti      | i
+ ty      | c
+ v       | v
+(5 rows)
+
