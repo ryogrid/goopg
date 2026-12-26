@@ -590,9 +590,13 @@ func TestScalarSubqueryPropagationKeepsDefaultPlan(t *testing.T) {
 				}
 				got = costs[0]
 			}
-			if got.StartupCost != 171.25 || got.TotalCost != 354.75 || got.PlanRows != 100 {
-				t.Errorf("%s: default inner join = (%.4f..%.4f rows=%.0f), want (171.25..354.75 rows=100) — "+
-					"the default path moved", sh.name, got.StartupCost, got.TotalCost, got.PlanRows)
+			startup, total := 171.25, 354.75
+			if sh.name == "exists" { // planned for its first row
+				startup, total = 0, 15315.25
+			}
+			if got.StartupCost != startup || got.TotalCost != total || got.PlanRows != 100 {
+				t.Errorf("%s: default inner join = (%.4f..%.4f rows=%.0f), want (%.2f..%.2f rows=100) — "+
+					"the default path moved", sh.name, got.StartupCost, got.TotalCost, got.PlanRows, startup, total)
 			}
 		})
 	}

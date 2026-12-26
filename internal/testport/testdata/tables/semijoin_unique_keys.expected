@@ -1,0 +1,94 @@
+-- The right side of a semijoin is made unique by one member of each equivalence class.
+create table t1 (x int, w int);
+CREATE TABLE
+create table t2 (y int, z int, v int);
+CREATE TABLE
+insert into t1 select i, i % 5 from generate_series(1, 200) i;
+INSERT 0 200
+insert into t2 select i % 50, i % 7, i from generate_series(1, 2000) i;
+INSERT 0 2000
+analyze t1;
+ANALYZE
+analyze t2;
+ANALYZE
+explain (costs off) select x from t1 where x in (select y from t2 where z = t1.x);
+             QUERY PLAN              
+-------------------------------------
+ Hash Join
+   Hash Cond: (t1.x = t2.z)
+   ->  Seq Scan on t1
+   ->  Hash
+         ->  HashAggregate
+               Group Key: t2.z
+               ->  Seq Scan on t2
+                     Filter: (z = y)
+(8 rows)
+
+select x from t1 where x in (select y from t2 where z = t1.x) order by x;
+ x 
+---
+ 1
+ 2
+ 3
+ 4
+ 5
+ 6
+(6 rows)
+
+explain (costs off) select t1.x from t1 join t1 b on b.x = t1.x where exists (select 1 from t2 where y = t1.x and z = b.x);
+                   QUERY PLAN                    
+-------------------------------------------------
+ Hash Join
+   Hash Cond: (b.x = t1.x)
+   ->  Seq Scan on t1 b
+   ->  Hash
+         ->  Hash Join
+               Hash Cond: (t1.x = t2.y)
+               ->  Seq Scan on t1
+               ->  Hash
+                     ->  HashAggregate
+                           Group Key: t2.y
+                           ->  Seq Scan on t2
+                                 Filter: (y = z)
+(12 rows)
+
+select count(*), sum(t1.x) from t1 join t1 b on b.x = t1.x where exists (select 1 from t2 where y = t1.x and z = b.x);
+ count | sum 
+-------+-----
+     6 |  21
+(1 row)
+
+select count(*), sum(t1.x) from t1 join t1 b on b.w = t1.w where exists (select 1 from t2 where y = t1.x and z = b.w and v = t1.w);
+ count | sum 
+-------+-----
+   160 | 400
+(1 row)
+
+explain (costs off) select t1.x from t1 where (x, w) in (select y, y from t2);
+          QUERY PLAN           
+-------------------------------
+ Hash Join
+   Hash Cond: (t2.y = t1.x)
+   ->  HashAggregate
+         Group Key: t2.y
+         ->  Seq Scan on t2
+   ->  Hash
+         ->  Seq Scan on t1
+               Filter: (x = w)
+(8 rows)
+
+select x, w from t1 where (x, w) in (select y, y from t2) order by x;
+ x | w 
+---+---
+ 1 | 1
+ 2 | 2
+ 3 | 3
+ 4 | 4
+(4 rows)
+
+select count(*) from t1 where (x, w) in (select t2.y, u.z from t2 join t2 u on t2.y = u.z and t2.v = u.v);
+ count 
+-------
+     4
+(1 row)
+

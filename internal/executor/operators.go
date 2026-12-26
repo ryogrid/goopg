@@ -303,6 +303,10 @@ type projectOp struct {
 	// with MaterializeArena. Such a target's string or bytes value is copied.
 	// P0-E12.
 	copyComputed bool
+	// ownCells is set for a projection of a scan if nobody above has asked for
+	// borrowed rows: the scan returns its own row then, and the projection copies
+	// the few values it returns, not the scan its whole row.
+	ownCells bool
 	// ownNulls is optimizer.Project.OwnNulls.
 	ownNulls bool
 }
@@ -425,6 +429,9 @@ func (o *projectOp) Next() (TupleSlot, error) {
 			// evalExprSlot's ColumnRef arm for a *MaterializedSlot, copied
 			// in place; an out-of-range index takes that arm for its error.
 			o.out[i] = inRow[c]
+			if o.ownCells {
+				o.out[i] = ownComputedValue(inRow[c])
+			}
 			if seqScanDeformPoison {
 				checkDeformPoison(o.out[i])
 			}
@@ -434,7 +441,7 @@ func (o *projectOp) Next() (TupleSlot, error) {
 		if err != nil {
 			return nil, err
 		}
-		if o.copyComputed {
+		if o.copyComputed || o.ownCells {
 			v = ownComputedValue(v)
 		}
 		o.out[i] = v

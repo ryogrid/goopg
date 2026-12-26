@@ -1,0 +1,190 @@
+create schema wrs; set search_path = wrs;
+CREATE SCHEMA
+SET
+create extension if not exists postgres_fdw;
+CREATE EXTENSION
+do $$ begin
+  execute format('create server lb foreign data wrapper postgres_fdw options (host ''127.0.0.1'', port %L, dbname %L)', current_setting('port'), current_database());
+  execute format('create user mapping for current_user server lb options (user %L)', current_user);
+end $$;
+DO
+create table rt (id int, k int, v int); create table rb (id int, k int, z int); create table rp (id int, k int, v int);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create foreign table t (id int, k int, v int) server lb options (schema_name 'wrs', table_name 'rt');
+CREATE FOREIGN TABLE
+create foreign table b (id int, k int, z int) server lb options (schema_name 'wrs', table_name 'rb');
+CREATE FOREIGN TABLE
+create table p (id int, k int, v int) partition by list (id);
+CREATE TABLE
+create table p1 partition of p for values in (1); create foreign table p2 partition of p for values in (2) server lb options (schema_name 'wrs', table_name 'rp');
+CREATE TABLE
+CREATE FOREIGN TABLE
+create table l (id int primary key, k int, v int);
+CREATE TABLE
+insert into rt select i, i + 10, i + 20 from generate_series(1, 2) i; insert into rb select i, i + 30, i + 40 from generate_series(1, 2) i;
+INSERT 0 2
+INSERT 0 2
+insert into p select * from rt; insert into l select * from rt;
+INSERT 0 2
+INSERT 0 2
+begin; update t t6 set (v, k) = (select t7.z, t7.k) from b t7 where t6.id = t7.id returning t6.*, t7.*; rollback;
+BEGIN
+ id | k  | v  | id | k  | z  
+----+----+----+----+----+----
+  1 | 31 | 41 |  1 | 31 | 41
+  2 | 32 | 42 |  2 | 32 | 42
+(2 rows)
+
+UPDATE 2
+ROLLBACK
+begin; update t t6 set (v, k) = (select t7.z + b.id, t7.k + t6.k from b where b.id = t6.id) from b t7 where t6.id = t7.id returning t6.*, t7.z; rollback;
+BEGIN
+ id | k  | v  | z  
+----+----+----+----
+  1 | 42 | 42 | 41
+  2 | 44 | 44 | 42
+(2 rows)
+
+UPDATE 2
+ROLLBACK
+begin; with w as (update t t6 set (v, k) = (select t7.z + b.id, t7.k + t6.k from b where b.id = t6.id) from b t7 where t6.id = t7.id returning t6.*, t7.z) select * from w; rollback;
+BEGIN
+ id | k  | v  | z  
+----+----+----+----
+  1 | 42 | 42 | 41
+  2 | 44 | 44 | 42
+(2 rows)
+
+ROLLBACK
+begin; update p t6 set (v, k) = (select t7.z + b.id, t7.k + t6.k from b where b.id = t6.id) from b t7 where t6.id = t7.id returning t6.*, t7.z; select * from p; rollback;
+BEGIN
+ id | k  | v  | z  
+----+----+----+----
+  1 | 42 | 42 | 41
+  2 | 44 | 44 | 42
+(2 rows)
+
+UPDATE 2
+ id | k  | v  
+----+----+----
+  1 | 42 | 42
+  2 | 44 | 44
+(2 rows)
+
+ROLLBACK
+begin; with w as (update p t6 set (v, k) = (select t7.z, t7.k), id = case when t6.id in (select b.id from b where t6.k = 11) then 1 else 2 end from b t7 where t6.id = t7.id returning t6.*, t7.z) select * from w; select * from p; rollback;
+BEGIN
+ id | k  | v  | z  
+----+----+----+----
+  1 | 31 | 41 | 41
+  2 | 32 | 42 | 42
+(2 rows)
+
+ id | k  | v  
+----+----+----
+  1 | 31 | 41
+  2 | 32 | 42
+(2 rows)
+
+ROLLBACK
+begin; with w as (update p t6 set v = case when t6.id in (select b.id from b where t7.id = t6.id and t6.k = 12) then 100 else 1 end from b t7 where t6.id = t7.id returning t6.*) select * from w; rollback;
+BEGIN
+ id | k  |  v  
+----+----+-----
+  1 | 11 |   1
+  2 | 12 | 100
+(2 rows)
+
+ROLLBACK
+begin; update l t6 set (v, k) = (select t7.z, t7.k) from b t7 where t6.id = t7.id returning t6.*, t7.*; rollback;
+BEGIN
+ id | k  | v  | id | k  | z  
+----+----+----+----+----+----
+  1 | 31 | 41 |  1 | 31 | 41
+  2 | 32 | 42 |  2 | 32 | 42
+(2 rows)
+
+UPDATE 2
+ROLLBACK
+begin; merge into l using b t7 on l.id = t7.id when matched then update set (v, k) = (select t7.z + b.id, t7.k + l.k from b where b.id = l.id) returning l.*, t7.z; rollback;
+BEGIN
+ id | k  | v  | z  
+----+----+----+----
+  1 | 42 | 42 | 41
+  2 | 44 | 44 | 42
+(2 rows)
+
+MERGE 2
+ROLLBACK
+begin; with w as (merge into l using b t7 on l.id = t7.id when matched and l.k in (select b.k - 20 from b where b.id = t7.id) then update set (v, k) = (select t7.z + b.id, t7.k + l.k from b where b.id = l.id) returning l.*, t7.z) select * from w; rollback;
+BEGIN
+ id | k  | v  | z  
+----+----+----+----
+  1 | 42 | 42 | 41
+  2 | 44 | 44 | 42
+(2 rows)
+
+ROLLBACK
+begin; insert into l select id, k, z from b on conflict (id) do update set (v, k) = (select excluded.v + b.id, l.k + b.k from b where b.id = excluded.id) returning *; rollback;
+BEGIN
+ id | k  | v  
+----+----+----
+  1 | 42 | 42
+  2 | 44 | 44
+(2 rows)
+
+INSERT 0 2
+ROLLBACK
+begin; with w as (insert into l select id, k, z from b on conflict (id) do update set (v, k) = (select excluded.v + b.id, l.k + b.k from b where b.id = excluded.id) where l.id in (select b.id from b where excluded.k = b.k) returning *) select * from w; rollback;
+BEGIN
+ id | k  | v  
+----+----+----
+  1 | 42 | 42
+  2 | 44 | 44
+(2 rows)
+
+ROLLBACK
+begin; with w as (delete from t t6 using b t7 where t6.id = t7.id returning t6.id, t6.id in (select b.id from b where t7.id = t6.k - 10) as p, array(select t7.z) as a) select * from w; rollback;
+BEGIN
+ id | p |  a   
+----+---+------
+  1 | t | {41}
+  2 | t | {42}
+(2 rows)
+
+ROLLBACK
+explain (verbose, costs off) with w as (update t t6 set v = case when t6.id in (select b.id from b where t7.id = t6.k) then 100 else 1 end from b t7 where t6.id = t7.id returning t6.*) select * from w;
+                                                 QUERY PLAN                                                  
+-------------------------------------------------------------------------------------------------------------
+ CTE Scan on w
+   Output: w.id, w.k, w.v
+   CTE w
+     ->  Update on wrs.t t6
+           Output: t6.id, t6.k, t6.v
+           Remote SQL: UPDATE wrs.rt SET v = $2 WHERE ctid = $1 RETURNING id, k, v
+           ->  Merge Join
+                 Output: CASE WHEN (ANY (t6.id = (SubPlan 1).col1)) THEN 100 ELSE 1 END, t6.ctid, t6.*, t7.*
+                 Merge Cond: (t6.id = t7.id)
+                 ->  Sort
+                       Output: t6.id, t6.k, t6.ctid, t6.*
+                       Sort Key: t6.id
+                       ->  Foreign Scan on wrs.t t6
+                             Output: t6.id, t6.k, t6.ctid, t6.*
+                             Remote SQL: SELECT id, k, v, ctid FROM wrs.rt FOR UPDATE
+                 ->  Sort
+                       Output: t7.id, t7.*
+                       Sort Key: t7.id
+                       ->  Foreign Scan on wrs.b t7
+                             Output: t7.id, t7.*
+                             Remote SQL: SELECT id, k, z FROM wrs.rb
+                 SubPlan 1
+                   ->  Result
+                         Output: b.id
+                         One-Time Filter: (t7.id = t6.k)
+                         ->  Foreign Scan on wrs.b
+                               Output: b.id, b.k, b.z
+                               Remote SQL: SELECT id FROM wrs.rb
+(28 rows)
+

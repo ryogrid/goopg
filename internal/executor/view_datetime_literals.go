@@ -123,7 +123,7 @@ func (r *literalRewriter) value(typ, text string) (string, bool) {
 		out, _, _, ok := canonicalDateTimeLiteral(typ, text, settings)
 		return out, ok
 	}
-	out, ok, err := inputLiteral(&c, typ, text, 0)
+	out, ok, err := inputLiteral(&c, catalog.Type{Name: typ}, text, 0)
 	return out, ok && err == nil
 }
 

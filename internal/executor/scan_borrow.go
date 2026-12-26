@@ -20,20 +20,22 @@ var scanBorrowDisabled = false
 // itself or freshly computed:
 //   - group keys: MaterializeArena'd at group creation (aggregateOp.Open);
 //   - count / sum / avg: counters or freshly computed sums (numericAdd
-//     always builds a new value);
-//   - min / max: MaterializeArena'd when stored.
+//     always builds a new value), and so are the sums of a variance;
+//   - min / max and passthrough columns: MaterializeArena'd when stored.
 //
-// Everything else is refused, because it can keep an input value as is:
-// passthrough columns (stored from the group's first row undetached), user
+// Everything else is refused, because it can keep an input value as is: user
 // aggregates (an sfunc may return its argument as the state), DISTINCT
 // (seen-sets), ordered and ordered-set aggregates (collected rows), and the
 // sorted strategy (the current group's key spans rows). A Finalize node reads
 // a Gather, never a scan.
 func aggregateBorrowsScanRows(agg *optimizer.Aggregate) bool {
-	if scanBorrowDisabled || agg == nil || agg.Mode == optimizer.AggModeFinal || len(agg.Passthrough) > 0 ||
-		agg.Strategy == optimizer.AggStrategySorted {
+	if scanBorrowDisabled || agg == nil || agg.Mode == optimizer.AggModeFinal || agg.Strategy == optimizer.AggStrategySorted {
 		return false
 	}
+	return aggsKeepNoRow(agg)
+}
+
+func aggsKeepNoRow(agg *optimizer.Aggregate) bool {
 	for i := range agg.Aggs {
 		a := &agg.Aggs[i]
 		if a.UserAgg != nil || a.Distinct || a.WithinGroup || len(a.OrderBy) > 0 || len(a.WithinGroupOrderBy) > 0 {
@@ -42,10 +44,20 @@ func aggregateBorrowsScanRows(agg *optimizer.Aggregate) bool {
 		switch strings.ToLower(a.Name) {
 		case "count", "sum", "avg", "min", "max":
 		default:
-			return false
+			if !isVarianceAgg(a.Name) {
+				return false
+			}
 		}
 	}
 	return true
+}
+
+func isVarianceAgg(name string) bool {
+	switch strings.ToLower(name) {
+	case "var_pop", "var_samp", "variance", "stddev_pop", "stddev_samp", "stddev":
+		return true
+	}
+	return false
 }
 
 // aggregateBorrowsGatherRows reports whether agg reads each input row before
@@ -63,18 +75,7 @@ func aggregateBorrowsGatherRows(agg *optimizer.Aggregate) bool {
 	if scanBorrowDisabled || agg == nil || agg.Mode == optimizer.AggModeFinal {
 		return false
 	}
-	for i := range agg.Aggs {
-		a := &agg.Aggs[i]
-		if a.UserAgg != nil || a.Distinct || a.WithinGroup || len(a.OrderBy) > 0 || len(a.WithinGroupOrderBy) > 0 {
-			return false
-		}
-		switch strings.ToLower(a.Name) {
-		case "count", "sum", "avg", "min", "max":
-		default:
-			return false
-		}
-	}
-	return true
+	return aggsKeepNoRow(agg)
 }
 
 // markGatherMergeBorrow sets borrowOut on a Gather Merge that is op itself, and
@@ -177,7 +178,7 @@ func markScanBorrowChain(op Operator) {
 			o.borrowRows = true
 			return
 		case *projectOp:
-			o.copyComputed = true
+			o.copyComputed, o.ownCells = true, false
 			op = o.child
 		case *opNodeOperator:
 			op = o.tree.borrowBelow(o.idx)
@@ -325,7 +326,7 @@ func (tree *opTreeSlab) borrowBelow(idx int32) Operator {
 		n := &tree.ops[idx]
 		switch s := n.state.(type) {
 		case *projectState:
-			s.copyComputed = true
+			s.copyComputed, s.ownCells = true, false
 			idx = n.childA
 		case *seqScanOp:
 			return s

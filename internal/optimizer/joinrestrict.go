@@ -267,11 +267,6 @@ type restrictInfoList struct {
 	ecPairs map[[2]columnIdent]bool
 	// besidePairs are those of clauses with onlyBesideRel.
 	besidePairs map[[2]columnIdent]*restrictInfo
-	// ecReduce enables reduceEquivClassJoinClauses. The search sets it
-	// only for a problem with no special joins: an outer join's nullable
-	// member is not equal to its class-mates once null-extended, so
-	// "each side's members are already equal" does not hold there.
-	ecReduce bool
 	// flips caches reduceEquivClassJoinClauses' outer = inner copies of
 	// clauses written inner = outer, so a clause keeps one identity
 	// across the joinrel pairs that choose it (PG's ec_derives reuse).
@@ -683,7 +678,7 @@ func (l *restrictInfoList) buildJoinRelRestrictList(outer, inner RelSet, sjinfo 
 // clause for the chosen pair exists. Classes with a single applicable
 // clause are left as written.
 func (l *restrictInfoList) reduceEquivClassJoinClauses(outer, inner RelSet, base []*restrictInfo) []*restrictInfo {
-	if !l.ecReduce || len(base) < 2 {
+	if len(base) < 2 {
 		return base
 	}
 	count := map[int]int{}
