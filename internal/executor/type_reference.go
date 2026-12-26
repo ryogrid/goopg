@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // typeReferences follows types whose name or schema changes. The catalog holds
@@ -67,6 +69,9 @@ func (o *ddlOp) typeReferences(im *catalog.InMemory, changes func(schema, name s
 
 // resolve is the OID of the type that name, with a schema or without, means.
 func (t *typeReferences) resolve(name string) uint32 {
+	if sqlkeywords.IsBuiltinTypeName(name) {
+		return 0
+	}
 	if d, ok := t.im.LookupDomain(name, t.db); ok {
 		return d.OID
 	}
@@ -148,7 +153,7 @@ func (t *typeReferences) present(key string, oid uint32) string {
 	case strings.Contains(key, "."):
 		return schema + "." + name
 	}
-	return name
+	return typeLookupName(parser.ObjectName{Schema: schema, Name: name})
 }
 
 // viewText is for a view that has no tree: x::name. CAST(x AS name) stays as

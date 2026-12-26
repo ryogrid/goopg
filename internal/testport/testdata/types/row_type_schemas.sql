@@ -1,0 +1,35 @@
+-- the row types of tables in a schema that is not on search_path
+create schema s2;
+create table s2.path(p int, q int);
+create table s2.xpath(p int, q int);
+create type s2.json as (a int, b int);
+create type s2.jsonb as (a int, c s2.path);
+create type s2.xjson as (a int, c s2.xpath);
+select (null::s2.json).a;
+select ('(1,"(1,2)")'::s2.jsonb).a;
+select ('(1,"(1,2)")'::s2.jsonb).c;
+select (('(1,"(1,2)")'::s2.jsonb).c).p;
+select (('(1,"(1,2)")'::s2.xjson).c).p;
+select ('(1,"(1,2)")'::s2.xjson).c;
+create table t(h s2.json, i s2.jsonb, j s2.xjson); insert into t values ('(1,2)', '(1,"(1,2)")', '(1,"(1,2)")');
+select (h).a from t;
+select (i).a from t;
+select (i).c, (j).c from t;
+create function f(x s2.xjson) returns int language plpgsql as $$ declare v s2.xpath := x.c; w s2.xpath; begin w := v; w.p := 7; return v.p + w.p; end $$;
+create function g(x s2.jsonb) returns int language plpgsql as $$ declare v s2.path := x.c; w s2.path; begin w := v; w.p := 7; return v.p + w.p; end $$;
+create function h(x s2.xpath) returns s2.xpath language plpgsql as $$ declare v s2.xpath[]; w s2.xpath; r record; begin v[1] := x; w := v[1]; r := x; w.p := x.p + w.q + r.p; return w; end $$;
+create function h(x s2.path) returns s2.path language plpgsql as $$ declare v s2.path[]; w s2.path; r record; begin v[1] := x; w := v[1]; r := x; w.p := x.p + w.q + r.p; return w; end $$;
+create function k(x s2.path) returns setof s2.path language plpgsql as $$ declare w s2.path%rowtype; z s2.path.p%type; begin w := x; return next w; z := 3; w.q := z; return next w; end $$;
+create function k(x s2.xpath) returns setof s2.xpath language plpgsql as $$ declare w s2.xpath%rowtype; z s2.xpath.p%type; begin w := x; return next w; z := 3; w.q := z; return next w; end $$;
+select f('(1,"(1,2)")'), g('(1,"(1,2)")');
+select h('(1,2)'::s2.path); select h('(1,2)'::s2.xpath);
+select * from k('(1,2)'::s2.path); select * from k('(1,2)'::s2.xpath);
+insert into s2.path values (1, 2); insert into s2.xpath values (1, 2);
+select h(p) from s2.path p; select h(p) from s2.xpath p; select p from s2.path p;
+create view v as select '(1,2)'::s2.path as a, '(1,2)'::s2.xpath as b, null::s2.xpath as c;
+\d v
+create type e as enum ('a', 'b');
+create function e1(e) returns text language plpgsql as $$ begin return 'x ' || $1; end $$;
+select e1('a');
+comment on type s2.xjson is 'c';
+select obj_description('s2.xjson'::regtype);

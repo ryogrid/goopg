@@ -116,8 +116,14 @@ type TableOidExpr struct {
 	// SourceTableIdx is the relation, as in ColumnRef: 1 is the target of UPDATE
 	// and DELETE.
 	SourceTableIdx int16
-	// Old says that it is old.tableoid, that of a row's partition before it moved.
-	Old bool
+	// OldNew is 1 for old.tableoid of RETURNING, that of a row's partition before it
+	// moved, and 2 for new.tableoid. They are NULL if there is no such row.
+	OldNew int
+	// Level is that of an OuterColumnRef, and 0 for a relation of this query.
+	Level int
+	// Returned says that it is the changed row's in RETURNING, also in a sublink. Its
+	// table is a partition or child of the target, which only the executor knows.
+	Returned bool
 }
 
 func (e *TableOidExpr) Pos() int { return e.pos }
@@ -3866,6 +3872,27 @@ type Merge struct {
 	Returning       []Expr // RETURNING expressions (nil if absent)
 	ReturningSchema Schema // output schema when Returning != nil
 	OldNewAt        int    // as Insert.OldNewAt
+	// CheckRole is Insert.CheckRole.
+	CheckRole    uint32
+	CheckRoleSet bool
+}
+
+// TargetCondition is what a row of a partitioned target has to meet to be changed:
+// the condition of a view, and ON unless rows that do not match are changed too.
+func (n *Merge) TargetCondition() Expr {
+	if n.Target.PartitionMethod == "" {
+		return nil
+	}
+	if slices.ContainsFunc(n.Clauses, func(c *MergeWhenClause) bool { return !c.Matched && c.BySource }) {
+		return n.TargetQual
+	}
+	var conds []Expr
+	for _, e := range []Expr{n.TargetQual, n.On} {
+		if e != nil {
+			conds = append(conds, e)
+		}
+	}
+	return combineAnd(conds)
 }
 
 // UpdateAction and DeleteAction are the UPDATE of a WHEN clause, and the DELETE,

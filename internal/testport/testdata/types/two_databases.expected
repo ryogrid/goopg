@@ -1,0 +1,135 @@
+-- types of one name in two databases
+create database types2;
+CREATE DATABASE
+create type c as (a int, b text); create type e as enum ('a', 'b'); create domain d as int check (value > 0); create type r as range (subtype = int); create domain dd as d; create schema q; create domain q.d as text;
+CREATE TYPE
+CREATE TYPE
+CREATE DOMAIN
+CREATE TYPE
+CREATE DOMAIN
+CREATE SCHEMA
+CREATE DOMAIN
+create table t(c c, e e, d d, r r); 
+CREATE TABLE
+\c types2
+You are now connected to database "types2" as user "postgres".
+\set VERBOSITY terse
+create type c as (x text, y int, z int); create type e as enum ('k', 'j'); create domain d as text check (value <> 'no'); create type r as range (subtype = text); create domain dd as d; create schema q; create domain q.d as int check (value > 5);
+CREATE TYPE
+CREATE TYPE
+CREATE DOMAIN
+CREATE TYPE
+CREATE DOMAIN
+CREATE SCHEMA
+CREATE DOMAIN
+create table t(c c, e e, d d, r r, dd dd, qd q.d, ea e[], ca c[]);
+CREATE TABLE
+insert into t values ('(v,2,3)', 'j', 'yes', '[a,b)', 'x', 6, '{k,j}', '{"(a,1,2)"}'), ('(w,2,3)', 'k', 'yes', '[c,d)', 'x', 7, null, null);
+INSERT 0 2
+select * from t order by e;
+    c    | e |  d  |   r   | dd | qd |  ea   |     ca      
+---------+---+-----+-------+----+----+-------+-------------
+ (w,2,3) | k | yes | [c,d) | x  |  7 |       | 
+ (v,2,3) | j | yes | [a,b) | x  |  6 | {k,j} | {"(a,1,2)"}
+(2 rows)
+
+select (c).y, (c).z, e > 'k', upper(r), (ca[1]).z, d || 'x', qd + 1 from t order by e;
+ y | z | ?column? | upper | z | ?column? | ?column? 
+---+---+----------+-------+---+----------+----------
+ 2 | 3 | f        | d     |   | yesx     |        8
+ 2 | 3 | t        | b     | 2 | yesx     |        7
+(2 rows)
+
+select 'c'::regtype::oid = (select oid from pg_type where typname = 'c'), 'e'::regtype::oid = (select oid from pg_type where typname = 'e'), 'd'::regtype::oid = (select oid from pg_type where typname = 'd' and typnamespace = 'public'::regnamespace), 'r'::regtype::oid = (select oid from pg_type where typname = 'r'), 'q.d'::regtype::oid = (select oid from pg_type where typname = 'd' and typnamespace = 'q'::regnamespace);
+ ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------
+ t        | t        | t        | t        | t
+(1 row)
+
+select 'no'::d; select 'no'::dd; select 3::q.d; select 'a'::e; select 5::d; select r('a', 'b'); select 'q'::e;
+ERROR:  value for domain d violates check constraint "d_check"
+ERROR:  value for domain dd violates check constraint "d_check"
+ERROR:  value for domain q.d violates check constraint "d_check"
+ERROR:  invalid input value for enum e: "a" at character 8
+ d 
+---
+ 5
+(1 row)
+
+   r   
+-------
+ [a,b)
+(1 row)
+
+ERROR:  invalid input value for enum e: "q" at character 8
+create function f(x c, y e, z d) returns e language plpgsql as $$ declare v c := x; w e := 'k'; u d; begin v.z := 4; raise notice '% % %', v, w, v.y; u := 'no'; return w; end $$;
+CREATE FUNCTION
+create function g(x c, y e, z d, w r) returns c language sql as $$ select ('n', (x).z, 1)::c $$;
+CREATE FUNCTION
+select f('(v,2,3)', 'j', 'x'); select g('(v,2,3)', 'j', 'x', '[a,b)'); select (g(c, e, d, r)).x from t;
+NOTICE:  (v,2,4) k 2
+ERROR:  value for domain d violates check constraint "d_check"
+    g    
+---------
+ (n,3,1)
+(1 row)
+
+ x 
+---
+ n
+ n
+(2 rows)
+
+create view v as select c, e, d, r, 'k'::e k, null::c n, null::d dn from t;
+CREATE VIEW
+\d v
+                View "public.v"
+ Column | Type | Collation | Nullable | Default 
+--------+------+-----------+----------+---------
+ c      | c    |           |          | 
+ e      | e    |           |          | 
+ d      | d    |           |          | 
+ r      | r    |           |          | 
+ k      | e    |           |          | 
+ n      | c    |           |          | 
+ dn     | d    |           |          | 
+
+\dT
+         List of data types
+ Schema |     Name     | Description 
+--------+--------------+-------------
+ public | c            | 
+ public | d            | 
+ public | dd           | 
+ public | e            | 
+ public | r            | 
+ public | r_multirange | 
+(6 rows)
+
+create index on t(e); create index on t(c); set enable_seqscan = off; select e from t where e = 'j'; select c from t where c = '(v,2,3)';
+CREATE INDEX
+CREATE INDEX
+SET
+ e 
+---
+ j
+(1 row)
+
+ERROR:  input of anonymous composite types is not implemented at character 27
+prepare p(e, c, d) as select $1, ($2).x, $3; execute p('j', '(1,2,3)', 'l');
+PREPARE
+ ?column? | x | ?column? 
+----------+---+----------
+ j        | 1 | l
+(1 row)
+
+copy t(c, e, d) to stdout; copy t(d) from stdin;
+(v,2,3)	j	yes
+(w,2,3)	k	yes
+ERROR:  value for domain d violates check constraint "d_check"
+alter type e rename to e2; drop type r cascade; drop domain d cascade;
+ALTER TYPE
+NOTICE:  drop cascades to 3 other objects
+DROP TYPE
+NOTICE:  drop cascades to 4 other objects
+DROP DOMAIN

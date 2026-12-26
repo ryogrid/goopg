@@ -1,13 +1,22 @@
 package postgresfdw
 
 import (
+	"context"
+
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/libpq/client"
 )
 
 // Port of the asynchronous scans of postgres_fdw.c. The remote server works on
 // the FETCH while the local one does something else. There is at most one FETCH
 // in process on a connection, in RemoteConn.PendingAreq; whoever sends another
 // command on the connection has to read its result first.
+//
+// Upstream waits for the answers to DECLARE CURSOR and CLOSE, for one scan after
+// the other: with many partitions on servers that are some milliseconds away that
+// takes longer than the scans. Here the first FETCH is sent behind the DECLARE, and
+// the answer to CLOSE is read when the connection is used again. The servers get
+// the same statements in the same order.
 
 // pendingFetch is a request as RemoteConn.PendingAreq.
 type pendingFetch struct {
@@ -16,6 +25,56 @@ type pendingFetch struct {
 	// err is why the FETCH failed. Whoever has read its result may have dropped
 	// the error, for example when closing a node that was read to its end.
 	err error
+	// declaring: the answer to DECLARE CURSOR comes before that to the FETCH.
+	declaring bool
+}
+
+// pendingClose is a CLOSE as RemoteConn.PendingAreq.
+type pendingClose struct {
+	conn *RemoteConn
+	sql  string
+}
+
+// Process implements PendingRequest.
+func (p *pendingClose) Process(ctx *executor.Context) error { return p.end(stmtContext(ctx)) }
+
+func (p *pendingClose) end(ctx context.Context) error {
+	res, err := p.conn.lastResult(ctx)
+	if err != nil {
+		return err
+	}
+	p.conn.PendingAreq = nil
+	if res == nil || res.Status != client.CommandOK {
+		return p.conn.ReportError(res, p.sql)
+	}
+	return nil
+}
+
+// closeBegin sends the CLOSE of the scan's cursor.
+func (s *scanState) closeBegin(sql string) error {
+	if s.conn.SendQuery(sql) != nil {
+		return s.conn.ReportError(nil, sql)
+	}
+	s.conn.removeCursor(&s.cursor)
+	s.conn.PendingAreq = &pendingClose{conn: s.conn, sql: sql}
+	return nil
+}
+
+// finishClose reads the answer to a CLOSE, if one was sent.
+func (c *RemoteConn) finishClose(ctx context.Context) error {
+	if p, ok := c.PendingAreq.(*pendingClose); ok {
+		return p.end(ctx)
+	}
+	return nil
+}
+
+// closeAnswered does the same before an abort, but only if the answer is here; it
+// does not matter what it is.
+func (c *RemoteConn) closeAnswered() {
+	if p, ok := c.PendingAreq.(*pendingClose); ok && c.ConsumeInput() == nil && !c.IsBusy() {
+		_, _ = p.conn.GetResultLast(context.Background())
+		c.PendingAreq = nil
+	}
 }
 
 // SetAsync implements executor.ForeignAsyncScanState.
@@ -39,6 +98,9 @@ func (s *scanState) ForeignAsyncRequest(areq *executor.AsyncRequest) error {
 
 // ForeignAsyncConfigureWait is postgresForeignAsyncConfigureWait.
 func (s *scanState) ForeignAsyncConfigureWait(areq *executor.AsyncRequest, set *executor.AsyncWaitSet) error {
+	if err := s.conn.finishClose(stmtContext(s.ctx)); err != nil {
+		return s.fail(err)
+	}
 	if s.hasRow() {
 		// Somebody else needed the connection and has read the result.
 		if err := s.complete(); err != nil || areq.Complete() {
@@ -76,8 +138,18 @@ func (s *scanState) ForeignAsyncNotify(*executor.AsyncRequest) error {
 		if s.conn.ConsumeInput() != nil {
 			return s.fail(s.conn.ReportError(nil, s.priv.sql))
 		}
-		if err := s.fetchEnd(s.ctx); err != nil {
-			return err
+		// The answer to the DECLARE says nothing about when the rows come.
+		started := !s.pending.declaring
+		if !started && !s.conn.IsBusy() {
+			if err := s.endDeclare(s.ctx); err != nil {
+				return err
+			}
+			started = !s.conn.IsBusy()
+		}
+		if started {
+			if err := s.fetchEnd(s.ctx); err != nil {
+				return err
+			}
 		}
 	}
 	return s.produce(true)
@@ -97,6 +169,9 @@ func (s *scanState) produce(fetch bool) error {
 	areq.SetPending()
 	// Looked at only now, since a subquery in the projection can have used the
 	// connection.
+	if err := s.conn.finishClose(stmtContext(s.ctx)); err != nil {
+		return s.fail(err)
+	}
 	if fetch && s.conn.PendingAreq == nil {
 		return s.fetchBegin()
 	}
@@ -115,12 +190,14 @@ func (s *scanState) complete() error {
 
 // fetchBegin is fetch_more_data_begin.
 func (s *scanState) fetchBegin() error {
-	if !s.declared {
-		if err := s.createCursor(); err != nil {
+	send := s.conn.SendQuery
+	if s.pending.declaring = !s.declared; s.pending.declaring {
+		if err := s.declareBegin(); err != nil {
 			return s.fail(err)
 		}
+		send = s.conn.SendQueryAhead
 	}
-	if s.conn.SendQuery(s.fetchSQL()) != nil {
+	if send(s.fetchSQL()) != nil {
 		return s.fail(s.conn.ReportError(nil, s.priv.sql))
 	}
 	s.conn.PendingAreq = s.pending
@@ -134,6 +211,11 @@ func (s *scanState) fetchEnd(ctx *executor.Context) error {
 	if s.pending.err != nil {
 		return s.pending.err
 	}
+	if s.pending.declaring {
+		if err := s.endDeclare(ctx); err != nil {
+			return err
+		}
+	}
 	s.batch = nil
 	res, err := s.conn.LastResult(ctx)
 	if err == nil {
@@ -144,6 +226,21 @@ func (s *scanState) fetchEnd(ctx *executor.Context) error {
 		return s.fail(err)
 	}
 	s.conn.PendingAreq = nil
+	return nil
+}
+
+// endDeclare reads the answer to the DECLARE that fetchBegin sent before the FETCH.
+func (s *scanState) endDeclare(ctx *executor.Context) error {
+	if err := s.declareEnd(ctx); err != nil {
+		s.pending.err = err
+		// The FETCH fails too, which nobody has to know.
+		if s.conn.NextCommand() {
+			_, _ = s.conn.LastResult(ctx)
+		}
+		return s.fail(err)
+	}
+	s.pending.declaring = false
+	s.conn.NextCommand()
 	return nil
 }
 

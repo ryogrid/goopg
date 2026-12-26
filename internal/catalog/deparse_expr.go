@@ -142,8 +142,12 @@ func CastSQL(v *parser.CastExpr, operand string) string {
 	if dims != "" {
 		dims = "[" + dims
 	}
+	schema := v.Type.Schema
+	if i := strings.LastIndexByte(name, '.'); i > 0 && schema == "" && sqlkeywords.IsBuiltinTypeName(name[i+1:]) {
+		schema, name = name[:i], name[i+1:] // see sqlkeywords.QualifyTypeName
+	}
 	// Names with a space are the types of the grammar (double precision).
-	if v.Type.Schema != "" || !plainName(strings.ReplaceAll(name, " ", "_")) {
+	if schema != "" || !plainName(strings.ReplaceAll(name, " ", "_")) {
 		name = sqlkeywords.QuoteIdentifier(name)
 	}
 	if len(v.Typmods) > 0 {
@@ -158,8 +162,8 @@ func CastSQL(v *parser.CastExpr, operand string) string {
 			name += " with" + rest
 		}
 	}
-	if v.Type.Schema != "" {
-		name = sqlkeywords.QuoteIdentifier(v.Type.Schema) + "." + name
+	if schema != "" {
+		name = sqlkeywords.QuoteIdentifier(schema) + "." + name
 	}
 	return operand + "::" + name + dims
 }

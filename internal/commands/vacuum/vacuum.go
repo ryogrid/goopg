@@ -416,6 +416,7 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 	// which RecordPageWithFreeSpace alone does not do (M0146-0216).
 	if opts.FSM != nil && nBlocks > 0 {
 		opts.FSM.PGVacuumRange(rel, 0, nBlocks)
+		opts.FSM.ForgetTargetBlocks(rel)
 	}
 
 	// Tail truncation (vacuum_truncate): drop trailing never-populated /

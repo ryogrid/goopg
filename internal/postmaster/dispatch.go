@@ -1966,7 +1966,11 @@ func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid 
 	if sess == nil {
 		return base
 	}
-	wrapped := catalog.WithSearchPath(catalogOf(base, sess), func() []string {
+	base = catalogOf(base, sess)
+	if im, ok := base.(*catalog.InMemory); ok {
+		base = im.InDatabase(dbOid)
+	}
+	wrapped := catalog.WithSearchPath(base, func() []string {
 		return searchPathSchemas(sess)
 	})
 	wrapped.OperatorSchemas = func() []string { return operatorSearchPath(sess) }
@@ -2054,6 +2058,9 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	getSetting := ctx.GetSetting // capture
 	if id, ok := ctx.AdvisorySessionIdentity.(interface{ UniqueID() uint64 }); ok {
 		base = catalogOf(base, id)
+	}
+	if im, ok := base.(*catalog.InMemory); ok {
+		base = im.InDatabase(ctx.CurrentDatabaseOid)
 	}
 	wrapped := catalog.WithSearchPath(base, func() []string {
 		sp, ok := getSetting("search_path")
@@ -2764,7 +2771,11 @@ func formatTypeName(t catalog.Type) string {
 		return c.FormatTypeBE(oid)
 	}
 	name, isArray := strings.CutSuffix(t.Name, "[]")
-	if name = sqlkeywords.QuoteIdentifier(name); t.IsArray || isArray {
+	schema := ""
+	if s, n, ok := strings.Cut(name, "."); ok && sqlkeywords.IsBuiltinTypeName(n) {
+		schema, name = sqlkeywords.QuoteIdentifier(s)+".", n
+	}
+	if name = schema + sqlkeywords.QuoteIdentifier(name); t.IsArray || isArray {
 		return name + "[]"
 	}
 	return name
@@ -2945,6 +2956,9 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	if dr, ok := cat.(databaseOidResolver); ok {
 		if oid, ok := dr.ResolveDatabaseOid(dbName); ok {
 			ectx.CurrentDatabaseOid = oid
+			if im, ok := ectx.Catalog.(*catalog.InMemory); ok {
+				ectx.Catalog = im.InDatabase(oid)
+			}
 		}
 	}
 	ectx.DatabaseRows = func(table string) ([][]string, bool) {

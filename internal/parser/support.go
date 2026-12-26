@@ -995,9 +995,15 @@ func typedLitExpr(l yyLexer, raw string, typePos, strPos int) Expr {
 	}
 	if schema != "" && schema != "pg_catalog" && args == nil {
 		// A user schema's type: typenameType checks it exists (M0149-0001h1a85).
-		return newTypedLitCast(strPos, val, ObjectName{Schema: schema, Name: name}, typePos)
+		return newTypedLitCast(strPos, val, typeObjectName(schema, name), typePos)
 	}
-	return NewCastExpr(strPos, NewStringConst(strPos, val), ObjectName{Schema: schema, Name: name}, args)
+	return NewCastExpr(strPos, NewStringConst(strPos, val), typeObjectName(schema, name), args)
+}
+
+// typeObjectName is the name of a type for a CastExpr.
+func typeObjectName(schema, name string) ObjectName {
+	schema, name = sqlkeywords.QualifyTypeName(schema, name)
+	return ObjectName{Schema: schema, Name: name}
 }
 
 func typedLitParts(s string) (typ, val string) {
@@ -4313,7 +4319,7 @@ func castTo(l yyLexer, operand Expr, ct castType, extra []int64, pos, castPos in
 		// GenericType lookup of pg_type "char" (M0149-0001h1a37).
 		args = typmodsFor(name, args, len(args))
 	}
-	ce := NewCastExpr(castPos, operand, ObjectName{Schema: ct.schema, Name: name}, args)
+	ce := NewCastExpr(castPos, operand, typeObjectName(ct.schema, name), args)
 	ce.typePos = pos
 	return ce
 }

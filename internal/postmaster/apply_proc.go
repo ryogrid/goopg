@@ -28,6 +28,7 @@ func (s *Server) openApplyProc(sub catalog.Subscription, typ xlog.SubscriberWork
 				_, v, ok := sess.Get(name)
 				return v, ok
 			}
+			ectx.EnableOpportunisticPrune = sessionOpportunisticPrune(sess)
 			ectx.PlannerSettings = func() optimizer.PlannerSettings { return sessionPlannerSettings(sess) }
 			ectx.GetSettingDisplay = func(name string) (string, bool) {
 				_, v, ok := sess.GetDisplay(name)

@@ -948,6 +948,9 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 		seen := map[string]bool{}
 		for ti, t := range c.body.Targets {
 			e, err := resolveExpr(t.Expr, bodyCtx)
+			if err == nil && untypedLiteral(e) {
+				e, err = resolveExpr(asText(t.Expr), bodyCtx)
+			}
 			if err != nil {
 				return nil, nil, nil, false
 			}

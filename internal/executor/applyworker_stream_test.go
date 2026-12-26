@@ -150,7 +150,7 @@ func runStreamApply(t *testing.T, parallel bool) string {
 		}
 		lsn, err := w.ApplyMessage(m)
 		if err != nil {
-			t.Fatalf("ApplyMessage(%q): %v\nLOG %s", m.Kind, err, logBuf.String())
+			t.Fatalf("ApplyMessage(%q): %v", m.Kind, err)
 		}
 		if lsn != 0 {
 			commitLSN = lsn

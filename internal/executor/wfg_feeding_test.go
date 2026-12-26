@@ -6,36 +6,44 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// TestFeedingWaitIsNoDeadlock has a leader that begins to wait for the worker
-// while the worker registers its own wait for the leader's next message.
-func TestFeedingWaitIsNoDeadlock(t *testing.T) {
-	const worker, other = storage.TransactionID(4000000001), storage.TransactionID(4000000002)
+// TestFeedingWaitIsNoCycle: a parallel apply worker begins to wait for the
+// leader's next message while the leader begins to finish that worker. That
+// was a deadlock if it happened between two looks at the graph.
+func TestFeedingWaitIsNoCycle(t *testing.T) {
+	const worker, other = storage.TransactionID(4000001), storage.TransactionID(4000002)
 	looks := 0
-	leader := registerWFGPseudo(func() storage.TransactionID {
-		if looks++; looks == 1 {
-			return storage.InvalidTransactionID
-		}
-		return worker
+	var edges []storage.TransactionID
+	node := registerWFGPseudo(func() storage.TransactionID {
+		e := edges[min(looks, len(edges)-1)]
+		looks++
+		return e
 	})
-	defer deregisterWFGPseudo(leader)
-	if registerWFGFeedingCheckCycle(worker, leader) {
-		t.Error("a worker that waits for the leader's next message is no deadlock")
-	}
-	if registerWFGFeedingCheckCycle(leader, worker) {
-		t.Error("a leader that hands the worker its next message is no deadlock")
-	}
-	deregisterWFG(worker)
-	deregisterWFG(leader)
-
-	// The leader waits for a transaction that waits for the worker.
-	blocked := registerWFGPseudo(func() storage.TransactionID { return other })
-	defer deregisterWFGPseudo(blocked)
-	if registerWFGAndCheckCycle(other, worker) {
-		t.Fatal("one wait is no cycle")
-	}
+	defer deregisterWFGPseudo(node)
+	defer deregisterWFG(worker)
 	defer deregisterWFG(other)
-	if !registerWFGFeedingCheckCycle(worker, blocked) {
-		t.Error("a cycle through another transaction was not found")
+	for _, tc := range []struct {
+		name  string
+		edges []storage.TransactionID
+		other bool // waits for worker
+		want  bool
+	}{
+		{"idle leader", []storage.TransactionID{0}, false, false},
+		{"finishing begins", []storage.TransactionID{0, worker}, false, false},
+		{"finishing", []storage.TransactionID{worker}, false, false},
+		{"leader waits for another", []storage.TransactionID{other}, false, false},
+		{"real cycle", []storage.TransactionID{other}, true, true},
+	} {
+		looks, edges = 0, tc.edges
+		deregisterWFG(other)
+		if tc.other && registerWFGAndCheckCycle(other, worker) {
+			t.Fatalf("%s: cycle too early", tc.name)
+		}
+		if got := registerWFGFeedingCheckCycle(worker, node); got != tc.want {
+			t.Errorf("%s: cycle = %v, want %v", tc.name, got, tc.want)
+		}
+		if _, waits := waitForGraph[worker]; waits == tc.want {
+			t.Errorf("%s: edge stays = %v", tc.name, waits)
+		}
 		deregisterWFG(worker)
 	}
 }

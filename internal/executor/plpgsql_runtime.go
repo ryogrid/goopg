@@ -149,7 +149,7 @@ func checkQueries(ctx *Context, b *plpgsql.Block, r *catalog.Routine) error {
 // make_return_query_stmt.
 func checkReturns(r *catalog.Routine, b *plpgsql.Block) error {
 	for _, ret := range b.Returns {
-		se := &plpgsql.SyntaxError{Code: "42804", Pos: ret.ValuePos, Near: ret.Pos}
+		se := plpgsql.SyntaxError{Code: "42804", Pos: ret.ValuePos, Near: ret.Pos}
 		out := routineHasOutParams(r)
 		switch {
 		case ret.Kind != "" && !r.ReturnsSet:
@@ -181,7 +181,8 @@ func checkReturns(r *catalog.Routine, b *plpgsql.Block) error {
 		default:
 			continue
 		}
-		return se
+		found := se // the others stay off the heap
+		return &found
 	}
 	return nil
 }
@@ -445,6 +446,11 @@ func (f *plpgsqlFrame) initialValue(d *plpgsql.Declaration, ctx *Context) (catal
 	typ, value := catalogTypeFromColumnType(d.Type), NullDatum
 	if d.TypeOf != nil {
 		typ = f.referenced[d]
+	} else if s := d.Type.Schema; s != "" && s != "pg_catalog" { // the name alone can be another type
+		c := functionCatalog(ctx)
+		if oid, err := c.NamedType(parser.ColumnType{Schema: s, Name: d.Type.Name}); err == nil && oid != 0 {
+			typ.Name = c.GoopgTypeName(oid)
+		}
 	}
 	if d.Default != nil {
 		var err error
@@ -1103,6 +1109,18 @@ func bindRoutineScope(child *Context, r *catalog.Routine, types []catalog.Type) 
 	child.PlanCatalog = w
 }
 
+// routineContext is a copy of ctx for the body of a routine that is not run by CALL
+// or DO, so it is atomic.
+func routineContext(ctx *Context) *Context {
+	if ctx == nil {
+		return NewContext()
+	}
+	child := new(Context)
+	*child = *ctx
+	child.PLpgSQLCommitChain = nil
+	return child
+}
+
 func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) (Datum, error) {
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
@@ -1122,11 +1140,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		}
 		return NullDatum, nil
 	}
-	child := NewContext()
-	if ctx != nil {
-		*child = *ctx
-		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
-	}
+	child := routineContext(ctx)
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
 	for i, arg := range args {
@@ -1387,11 +1401,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 	if err != nil {
 		return nil, sqlBodyError(ctx, r, err, pos)
 	}
-	child := NewContext()
-	if ctx != nil {
-		*child = *ctx
-		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
-	}
+	child := routineContext(ctx)
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
 	for i, arg := range args {
@@ -1492,11 +1502,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	if len(stmts) == 0 {
 		return nil
 	}
-	child := NewContext()
-	if ctx != nil {
-		*child = *ctx
-		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
-	}
+	child := routineContext(ctx)
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
 	for i, arg := range args {
@@ -1743,11 +1749,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	if err != nil {
 		return err
 	}
-	child := NewContext()
-	if ctx != nil {
-		*child = *ctx
-		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
-	}
+	child := routineContext(ctx)
 	routineCommandCounterIncrement(child, r)
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
@@ -1869,11 +1871,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	if err != nil {
 		return Datum{}, err
 	}
-	child := NewContext()
-	if ctx != nil {
-		*child = *ctx
-		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
-	}
+	child := routineContext(ctx)
 	routineCommandCounterIncrement(child, r)
 	// Reset notices so TakeNotices propagates only new ones from this call,
 	// not the parent's accumulated notices. M0100-0005.
@@ -3408,7 +3406,7 @@ func expandRecordStar(e parser.Expr, frame *plpgsqlFrame) ([]optimizer.Expr, boo
 }
 
 // enumLiteral gives a string literal the type of the enum value on the other
-// side of an operator. Left as text it would be compared by its label.
+// side of a comparison. Left as text it would be compared by its label.
 func (f *plpgsqlFrame) enumLiteral(e, other optimizer.Expr) optimizer.Expr {
 	lit, ok := e.(*optimizer.StringConst)
 	if !ok || f == nil || f.cat == nil {
@@ -3428,6 +3426,10 @@ func (f *plpgsqlFrame) enumLiteral(e, other optimizer.Expr) optimizer.Expr {
 
 func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error) {
 	n, err := lowerPLpgSQLNode(e, frame)
+	switch n.(type) {
+	case *optimizer.ColumnRef, *optimizer.IntegerConst, *optimizer.StringConst:
+		return n, err // no operands to cast
+	}
 	if err != nil || frame == nil || !optimizer.HasUserCasts(frame.cat) {
 		return n, err
 	}
@@ -3707,7 +3709,10 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if err != nil {
 			return nil, err
 		}
-		left, right = frame.enumLiteral(left, right), frame.enumLiteral(right, left)
+		switch x.Op {
+		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe: // but 'a' || enum is text
+			left, right = frame.enumLiteral(left, right), frame.enumLiteral(right, left)
+		}
 		if mixesFloat(x.Op, left, right) || optimizer.OperandsNeedCasts(x.Op, left, right) || optimizer.IsTextSearchValue(left) || optimizer.IsTextSearchValue(right) ||
 			optimizer.HasProcOperators(frame.cat, left, x.Op) || optimizer.HasProcOperators(frame.cat, right, x.Op) ||
 			optimizer.NoArithmetic(frame.cat, x.Op, left, right) || optimizer.OtherCategories(x.Op, left, right) {
@@ -4348,10 +4353,8 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 		return nil, false, cerr
 	}
 	defer restore()
-	child := NewContext()
+	child := routineContext(ctx)
 	if ctx != nil {
-		*child = *ctx
-		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 		routineCommandCounterIncrement(child, r)
 		child.TriggerDepth = ctx.TriggerDepth + 1
 		if ctx.riCrosscheck != nil {

@@ -10,6 +10,10 @@ import (
 	"github.com/goopg/goopg/internal/utils/activity"
 )
 
+// returnedTable says which partitions or children of parent the changed row and its
+// old version are in.
+type returnedTable struct{ parent, row, old uint32 }
+
 // returned gives out what RETURNING makes of the rows of a statement that changes
 // data. The operators change all rows at the first call, and the results wait
 // here. A data-modifying WITH query is different: ExecModifyTable stops after

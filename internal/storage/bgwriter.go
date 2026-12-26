@@ -2,6 +2,7 @@ package storage
 
 import (
 	"log/slog"
+	"math"
 	"sync/atomic"
 	"time"
 )
@@ -18,8 +19,7 @@ import (
 // Design notes:
 //   - One tick every BgwriterDelay (default 200 ms).
 //   - At most BgwriterMaxPages dirty pages are written per tick.
-//   - Uses Pool.WriteDirtyPages, which holds its own independent scan
-//     cursor (bgwriterHand) separate from the eviction clockHand.
+//   - Pool.bgBufferSync chooses them (BgBufferSync).
 //   - Graceful shutdown via Stop().
 //   - bgwriter_delay and bgwriter_lru_maxpages are PGC_SIGHUP in PG
 //     (guc_tables.c): a reload reaches the running goroutine through
@@ -30,6 +30,8 @@ type Bgwriter struct {
 	pool     *Pool
 	delay    atomic.Int64 // time.Duration
 	maxPages atomic.Int64
+	lruMult  atomic.Uint64 // bgwriter_lru_multiplier, float64 bits
+	sync     bgSyncState
 	// kick wakes the loop after SetDelay so a new delay takes effect
 	// at once, as the SIGHUP latch wakes PG's bgwriter from its sleep.
 	kick   chan struct{}
@@ -61,8 +63,12 @@ func NewBgwriter(pool *Pool, delay time.Duration, maxPages int) *Bgwriter {
 	}
 	b.delay.Store(int64(delay))
 	b.maxPages.Store(int64(maxPages))
+	b.SetLRUMultiplier(2)
 	return b
 }
+
+// SetLRUMultiplier sets bgwriter_lru_multiplier.
+func (b *Bgwriter) SetLRUMultiplier(m float64) { b.lruMult.Store(math.Float64bits(m)) }
 
 // SetDelay live-updates bgwriter_delay (a reload). A non-positive delay is
 // ignored: the GUC's range starts at 10ms.
@@ -119,10 +125,9 @@ func (b *Bgwriter) run() {
 	for {
 		select {
 		case <-ticker.C:
-			if maxPages := b.MaxPages(); maxPages > 0 {
-				if n := b.pool.WriteDirtyPages(maxPages); n > 0 {
-					b.logger.Info("bgwriter flush", "pages", n)
-				}
+			mult := math.Float64frombits(b.lruMult.Load())
+			if n := b.pool.bgBufferSync(&b.sync, b.MaxPages(), mult, b.Delay()); n > 0 {
+				b.logger.Info("bgwriter flush", "pages", n)
 			}
 		case <-b.kick:
 			ticker.Reset(b.Delay())
@@ -130,4 +135,82 @@ func (b *Bgwriter) run() {
 			return
 		}
 	}
+}
+
+// bgSyncState is what BgBufferSync keeps between its calls. The positions count
+// the buffers since the start of the server, so they contain the passes.
+type bgSyncState struct {
+	valid           bool
+	prevStrategy    int64
+	nextToClean     int64
+	smoothedAlloc   float32
+	smoothedDensity float32
+}
+
+// bgBufferSync is BgBufferSync (bufmgr.c): it writes the dirty buffers that the
+// clock sweep will soon reuse, as many as the recent allocations let expect. A
+// buffer in use (usage count > 0) is left alone. Writing those as well made the
+// sessions that load a table wait for the write-back of the same file.
+func (p *Pool) bgBufferSync(st *bgSyncState, maxPages int, lruMultiplier float64, delay time.Duration) int {
+	const smoothingSamples, scanWholePool = 16, 120 * time.Second
+
+	n := int64(len(p.slots))
+	strategy, recentAlloc := p.clockHand.Load(), p.numAllocs.Swap(0)
+	if maxPages <= 0 || n == 0 {
+		st.valid = false
+		return 0
+	}
+	var strategyDelta int64
+	if st.valid {
+		strategyDelta = strategy - st.prevStrategy
+	} else if st.smoothedDensity == 0 {
+		st.smoothedDensity = 10
+	}
+	if !st.valid || st.nextToClean < strategy {
+		st.nextToClean = strategy // at the start, or behind the sweep
+	}
+	bufsToLap := n - (st.nextToClean - strategy)
+	st.prevStrategy, st.valid = strategy, true
+
+	if strategyDelta > 0 && recentAlloc > 0 {
+		st.smoothedDensity += (float32(strategyDelta)/float32(recentAlloc) - st.smoothedDensity) / smoothingSamples
+	}
+	reusableEst := int64(float32(n-bufsToLap) / st.smoothedDensity)
+
+	// Follows an increase at once and a decrease slowly.
+	if st.smoothedAlloc <= float32(recentAlloc) {
+		st.smoothedAlloc = float32(recentAlloc)
+	} else {
+		st.smoothedAlloc += (float32(recentAlloc) - st.smoothedAlloc) / smoothingSamples
+	}
+	upcoming := int64(float64(st.smoothedAlloc) * lruMultiplier)
+	if upcoming == 0 {
+		st.smoothedAlloc = 0
+	}
+	// Some progress without allocations too: the whole pool in two minutes.
+	minScan := int64(float64(n) / (float64(scanWholePool) / float64(delay)))
+	upcoming = max(upcoming, minScan+reusableEst)
+
+	toScan, reusable, written := bufsToLap, reusableEst, 0
+	for toScan > 0 && reusable < upcoming {
+		idx := int(st.nextToClean % n)
+		st.nextToClean++
+		toScan--
+		s := &p.slots[idx]
+		state := s.state.Load()
+		if statePin(state) != 0 || stateUsage(state) != 0 {
+			continue
+		}
+		reusable++
+		if stateValid(state) && stateDirty(state) && p.writeDirtySlot(idx, s.tag) {
+			if written++; written >= maxPages {
+				break
+			}
+		}
+	}
+
+	if scanned, found := bufsToLap-toScan, reusable-reusableEst; scanned > 0 && found > 0 {
+		st.smoothedDensity += (float32(scanned)/float32(found) - st.smoothedDensity) / smoothingSamples
+	}
+	return written
 }

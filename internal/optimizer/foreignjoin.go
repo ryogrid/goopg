@@ -282,7 +282,9 @@ func onlyInitPlans(e Expr) bool {
 		if sq, isSub := x.(*SubqueryExpr); isSub && sq.IsNonCorrelated {
 			return
 		}
-		if _, isExists := x.(*ExistsExpr); isExists && SublinkIsInitPlan(x) {
+		_, isExists := x.(*ExistsExpr)
+		_, isArray := x.(*ArraySubqueryExpr)
+		if (isExists || isArray) && SublinkIsInitPlan(x) {
 			return
 		}
 		if len(ExprSubplans(x)) > 0 {

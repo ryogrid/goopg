@@ -146,3 +146,41 @@ func TestRetainerFollowsLiveSettings(t *testing.T) {
 		t.Fatalf("MaxSlotKeepBytes = %d after a reload to 1MB, want %d", r.MaxSlotKeepBytes, 1024*1024)
 	}
 }
+
+// WAL written after the checkpoint record does not count for the lag of a slot:
+// KeepLogSeg gets the end of the record.
+func TestRetainMeasuresLagAtCheckpoint(t *testing.T) {
+	const segSize = int64(1 << 20)
+	w, err := NewWriter(Config{WALDir: t.TempDir(), SegmentSize: segSize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	appendThroughSegment(t, w, segSize, 4)
+	slots, err := OpenSlots(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := slots.Create("rep", SlotPhysical, uint64(segSize)+40); err != nil {
+		t.Fatal(err)
+	}
+	slots.SetKeepSettings(KeepSettings{MaxWALSizeMB: 1024, MaxSlotWALKeepSizeMB: 2})
+	r := &SlotAwareRetainer{Writer: w, Slots: slots, Settings: slots.KeepSettings}
+	invalidated := func(recPtr uint64) bool {
+		t.Helper()
+		if err := r.RetainAt(recPtr, recPtr); err != nil {
+			t.Fatal(err)
+		}
+		sl, err := slots.Get("rep")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sl.Invalidated
+	}
+	if invalidated(uint64(3*segSize) + 100) {
+		t.Error("the slot is 2 segments behind the checkpoint and was invalidated")
+	}
+	if !invalidated(uint64(4*segSize) + 100) {
+		t.Error("the slot is 3 segments behind the checkpoint and was not invalidated")
+	}
+}

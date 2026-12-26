@@ -3278,13 +3278,13 @@ func reloadUserCastsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 			return tbl.Name
 		}
 		if d, ok := cat.LookupDomainByOID(oid); ok && d != nil {
-			return d.Name
+			return cat.TypeReference(d.EffectiveTypeNamespace(), d.Name)
 		}
 		if et, ok := cat.LookupEnumByOID(oid); ok && et != nil {
-			return et.Name
+			return cat.TypeReference(et.NamespaceOID, et.Name)
 		}
 		if ct, ok := cat.LookupCompositeTypeByOID(oid); ok {
-			return ct.Name
+			return cat.TypeReference(ct.NamespaceOID, ct.Name)
 		}
 		if types.Type(oid) != nil { // the other built-in types, and arrays
 			return types.FormatType(oid, -1)
@@ -3484,10 +3484,10 @@ func reloadTypeNameForOID(cat *catalog.InMemory, oid uint32) string {
 		return tbl.Name
 	}
 	if d, ok := cat.LookupDomainByOID(oid); ok && d != nil {
-		return d.Name
+		return cat.TypeReference(d.EffectiveTypeNamespace(), d.Name)
 	}
 	if et, ok := cat.LookupEnumByOID(oid); ok && et != nil {
-		return et.Name
+		return cat.TypeReference(et.NamespaceOID, et.Name)
 	}
 	return ""
 }

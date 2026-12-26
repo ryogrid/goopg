@@ -339,6 +339,22 @@ one in a target list) has two plans as in PostgreSQL: the query for each outer r
 (`exists_hashed.go`; `make_subplan`, `convert_EXISTS_to_ANY`, `fix_alternative_subplan`). 36 round trips for one partition instead of 24845, 111 for all
 three where PostgreSQL has 137: the partitions of a table share the hash table here, there each has its own.
 
+## 10a. Round trips of asynchronous scans (S-17)
+
+Upstream runs only the FETCH of an async scan concurrently. START TRANSACTION, DECLARE CURSOR, CLOSE and, without
+`parallel_commit`, COMMIT are sent to one connection after the other, and each answer is waited for. With 9 partitions on a server
+3.7 ms away these are 100 ms, as long as the partitions themselves take in TPC-H Q18 at scale factor 1.
+
+goopg sends the same statements, as separate protocol messages in the same order per server, but for async scans it
+
+- sends the first FETCH behind the DECLARE (`client.Conn.SendQueryAhead`). The answer to the DECLARE is read first and its error is the one
+  that is reported; the FETCH then fails too, and its error is dropped. When only the DECLARE has been answered, the Append goes on waiting;
+- keeps the CLOSE as the connection's pending request (`pendingClose`). It is read before the next command on the connection, at the latest
+  before RELEASE SAVEPOINT or COMMIT, so its error still fails the transaction. An abort reads it if it is there, and cancels otherwise.
+
+START TRANSACTION is still waited for: its failure on a cached connection is what tells that the connection is dead and has to be made
+anew. Scans that are not async, and those of a server that is asked for nothing else, are unchanged.
+
 ## 11. goopg as a shard (S-14)
 
 A coordinator reads a shard with `DECLARE`, then `FETCH` 100 or more rows at a time. Only the FETCH is asynchronous, so what a shard does at DECLARE
