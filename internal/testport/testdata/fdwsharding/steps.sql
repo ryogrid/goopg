@@ -404,6 +404,11 @@ EXECUTE two(42);
 PREPARE many(int[]) AS SELECT oid, cust FROM orders WHERE oid = ANY ($1) ORDER BY oid;
 EXPLAIN (VERBOSE, COSTS OFF) EXECUTE many('{1,2}');
 EXECUTE many('{1,2}');
+-- The array of a subquery
+EXPLAIN (VERBOSE, COSTS OFF) SELECT oid, cust FROM orders WHERE oid = ANY (ARRAY(SELECT g FROM generate_series(1, 2) g)) ORDER BY oid;
+SELECT oid, cust FROM orders WHERE oid = ANY (ARRAY(SELECT g FROM generate_series(1, 2) g)) ORDER BY oid;
+EXPLAIN (VERBOSE, COSTS OFF) WITH big AS MATERIALIZED (SELECT oid, cust FROM orders WHERE oid < 4) SELECT c.name FROM big, customers_1 c WHERE c.cust = big.cust AND c.cust = ANY (ARRAY(SELECT cust FROM big));
+SELECT count(*) FROM orders WHERE oid = ANY (ARRAY(SELECT NULL::int));
 PREPARE upd(int, numeric) AS UPDATE orders SET amount = $2 WHERE oid = $1;
 EXPLAIN (VERBOSE, COSTS OFF) EXECUTE upd(42, 7);
 EXECUTE upd(42, 7);

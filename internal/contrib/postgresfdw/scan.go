@@ -248,16 +248,27 @@ func (s *scanState) forget() {
 
 // createCursor is create_cursor.
 func (s *scanState) createCursor() error {
-	sql := fmt.Sprintf("DECLARE c%d CURSOR FOR\n%s", s.cursor.number, s.priv.sql)
 	if err := s.conn.ProcessPending(s.ctx); err != nil {
 		return err
 	}
+	if err := s.declareBegin(); err != nil {
+		return err
+	}
+	return s.declareEnd(s.ctx)
+}
+
+func (s *scanState) declareBegin() error {
+	sql := fmt.Sprintf("DECLARE c%d CURSOR FOR\n%s", s.cursor.number, s.priv.sql)
 	// The types are not sent: the query has a cast on each parameter where the
 	// remote server could infer another type.
 	if s.conn.SendQueryParams(sql, nil, s.params) != nil {
 		return s.conn.ReportError(nil, sql)
 	}
-	res, err := s.conn.LastResult(s.ctx)
+	return nil
+}
+
+func (s *scanState) declareEnd(ctx *executor.Context) error {
+	res, err := s.conn.LastResult(ctx)
 	if err != nil {
 		return err
 	}
@@ -418,7 +429,7 @@ func (s *scanState) columnContext(i, j int) string {
 // End is postgresEndForeignScan. After an error the abort of the transaction
 // closes the cursor.
 func (s *scanState) End() error {
-	if !s.cursor.open || s.ctx.StatementFailed() || stmtContext(s.ctx).Err() != nil {
+	if !s.cursor.open && !s.fetching() || s.ctx.StatementFailed() || stmtContext(s.ctx).Err() != nil {
 		return nil
 	}
 	if s.pending != nil && s.pending.err != nil {
@@ -434,6 +445,9 @@ func (s *scanState) End() error {
 		return nil
 	}
 	sql := fmt.Sprintf("CLOSE c%d", s.cursor.number)
+	if s.pending != nil {
+		return s.closeBegin(sql)
+	}
 	res, err := s.conn.ExecQuery(s.ctx, sql)
 	if err != nil {
 		return err

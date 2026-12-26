@@ -155,6 +155,10 @@ user mapping. `sslcert` and `sslkey` are allowed in both, in a mapping only for 
 `async_capable` helps when a query reads partitions, or parts of a `UNION ALL`, that are on
 different servers: goopg then waits for all of them together. `EXPLAIN` shows `Async Foreign
 Scan`. Tables with the same server and user mapping share a connection and are still read in turn.
+For such scans goopg sends the first `FETCH` right behind `DECLARE CURSOR`, and does not wait for the answer to `CLOSE`, as
+PostgreSQL does; so on a network each table costs one round trip before its query starts (for `START TRANSACTION`) and not two.
+Set `parallel_commit` too, else the commits are done one after the other. `bench/sharding/demo_q18.sh` shows a partitioned table
+over two machines.
 
 `IMPORT FOREIGN SCHEMA ... OPTIONS (...)` knows `import_collate`,
 `import_generated` and `import_not_null` (all `true`), and `import_default`

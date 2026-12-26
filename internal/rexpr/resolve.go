@@ -230,6 +230,15 @@ func (r *resolver) expr(e optimizer.Expr) Node {
 		if x.IsNonCorrelated && !x.RowCompare && x.Plan != nil && len(x.Plan.Output()) == 1 {
 			return r.outer(x, int(reflect.ValueOf(x.Plan).Pointer()), x.Plan.Output()[0].Type)
 		}
+	case *optimizer.ArraySubqueryExpr:
+		if x.IsNonCorrelated && x.Plan != nil && len(x.Plan.Output()) == 1 {
+			of := x.Plan.Output()[0].Type
+			if of.IsArray || strings.HasSuffix(of.Name, "[]") {
+				break // goopg gives an array of arrays another type name
+			}
+			of.IsArray = true
+			return r.outer(x, int(reflect.ValueOf(x.Plan).Pointer()), of)
+		}
 	case *optimizer.CollateExpr:
 		arg := r.expr(x.Operand)
 		if arg.Type() != parsefunc.UnknownOID && r.c.TypCollation(arg.Type()) == 0 {

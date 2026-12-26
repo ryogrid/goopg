@@ -28,6 +28,40 @@ COORD=127.0.0.1:5532/postgres bench/sharding/tpch_shards.sh rows  | diff goopg.r
 - **Size**: `MAXKEY` is the last `o_orderkey` to copy; 6000000 is scale factor 1, the default 300000 is 0.05. Keys are `numeric`, as HammerDB
   makes them. `customer` is not partitioned and lies on the first shard.
 
+## Demo: Q18 on one machine and on two
+
+`demo_q18.sh` shows that a second machine makes Q18 faster. It needs PostgreSQL 18 with `postgres_fdw` on the other machine and a user there who
+can create a database, and a database with the TPC-H tables to copy from (`SOURCE`, only read). Everything else it makes itself: a PostgreSQL
+server and a goopg coordinator on this machine, in `tmp/sharding-demo`, and the database `tpch_demo` on the other one. PostgreSQL is built from
+`./postgres` without assertions; set `PGBIN` to use another one.
+
+```bash
+export REMOTE=192.168.3.15:5432 REMOTE_USER=me REMOTE_PASSWORD=...   # or the password in ~/.pgpass
+bench/sharding/demo_q18.sh all      # about 5 minutes; every step can be called alone: start load calibrate setup plans run
+bench/sharding/demo_q18.sh run      # the times again
+bench/sharding/demo_q18.sh drop     # the servers, their data and the database on the other machine
+```
+
+- **Partitions.** `orders` and `lineitem` have 16 hash partitions, each with a server definition, so a connection and a process, of its own.
+- **The split** follows from a measurement (`calibrate`): the query of one partition runs with as many clients at a time as a machine would get
+  partitions, on both machines, for each split. The round trips to the other machine are added. The split with the smallest time of the slower
+  machine is taken; `REMOTE_PARTS` sets another one.
+- **The plans** (`plans`) are those of PostgreSQL alone, of the coordinator with one machine and with two, and of one partition on each machine.
+- **The query** of the coordinator is a second form of Q18, see below. `run` also takes PostgreSQL on this machine alone, with parallel query, for
+  both forms, and stops if any of them gives other rows.
+- **Settings**: `async_capable` and `parallel_commit` on all servers, `enable_partitionwise_join` and `enable_partitionwise_aggregate` for the
+  session. `fdw_tuple_cost` is high instead of `use_remote_estimate`, whose EXPLAINs took 0.35 s over the network for each planning.
+
+One run at scale factor 1, a Ryzen 7 5700X with 16 threads and an Apple computer over a network with 4 ms per round trip. The split was 6 + 10.
+**The Ryzen was busy with other work (load 40), which favours the second machine**; on an idle one expect less from it.
+
+| milliseconds, 15 runs | median | min | max |
+|---|---|---|---|
+| PostgreSQL alone, Q18 as in the specification | 1343 | 789 | 1955 |
+| PostgreSQL alone, the query of the coordinator | 1365 | 868 | 1787 |
+| coordinator, one machine | 817 | 479 | 1103 |
+| coordinator, two machines | 536 | 329 | 1068 |
+
 ## What to expect
 
 PostgreSQL 18.3 as coordinator, at scale factor 0.05:
@@ -74,7 +108,7 @@ are one run, the last three another with an older goopg; compare within a run. T
 | 3 shards of 1 partition, PostgreSQL / goopg coordinator | 3103 / 2384 | 302 / 314 | 478 / 482 | 207 / 226 |
 | 3 shards of 3 partitions, PostgreSQL / goopg coordinator | 2108 / 1905 | 241 / 235 | 608 / 630 | 182 / 201 |
 
-Shards on machines of their own have not been measured. Loading 1.2 million rows of `lineitem` through goopg took
+Loading 1.2 million rows of `lineitem` through goopg took
 about as long into goopg shards as into PostgreSQL shards (102 s and 106 s, one run each); the indexes took 19 s and 9 s.
 
 ## The plan on a shard

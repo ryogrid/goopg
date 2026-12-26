@@ -165,6 +165,12 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-10 User documentation: a sharded setup step by step, what is sent, limits
 - [x] S-12 `bench/sharding`: forms of Q18 and Q12 that leave more to the shards, times against one server and against PostgreSQL as coordinator
 - [x] S-16 (done) goopg builds for macOS and Linux on arm64 (`GOOS=darwin|linux GOARCH=arm64 go build ./cmd/goopg`); it has not run there yet
+- [x] S-20 (done) `bench/sharding/demo_q18.sh`: Q18 at scale factor 1 on one machine and on two, with a measured split of the partitions
+- [x] S-21 (done) `x = ANY (ARRAY(SELECT ...))` without outer references is sent with the array as a parameter, as by PostgreSQL; all rows were fetched
+- [x] S-22 (done) An async scan waited for the answers to DECLARE CURSOR and CLOSE, partition after partition (design 16 §10a)
+- [ ] S-23 The same for START TRANSACTION: needs the check for a dead cached connection when the answer is read later
+- [ ] S-24 `x = ANY (ARRAY(SELECT ...))` with a text type (collation of the array), and with an array of arrays, is not sent; and `x = ANY (array)`
+  parses the array again for each row (1.6 s for 150000 rows and 54 elements)
 - [ ] S-17 (first) What compiles for macOS and arm64 but behaves otherwise; the round trips of Q18 and Q12 with the delay of a network
 - [x] S-13 (done) Loading through goopg into goopg shards takes as long as into PostgreSQL shards (was 450 s against 91 s for the whole setup of the demo)
 - [ ] S-14 (first) goopg as a shard for Q18 and Q12: Q12 is as fast as with PostgreSQL shards; the grouped view 0.37 s against 0.28 s, and with

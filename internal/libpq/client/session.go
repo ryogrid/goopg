@@ -88,6 +88,7 @@ type Conn struct {
 
 	// The command in progress (cmd_queue_head).
 	class queryClass
+	ahead []aheadCommand // sent by SendQueryAhead, not begun yet
 	query string
 
 	// The result under construction. errorResult means that a client-side error
@@ -122,7 +123,7 @@ func (c *Conn) TransactionStatus() TxStatus {
 	switch {
 	case c.status != StatusOK:
 		return TxUnknown
-	case c.async != asyncIdle:
+	case c.async != asyncIdle || len(c.ahead) > 0:
 		return TxActive
 	}
 	return c.xact
@@ -246,6 +247,9 @@ func (c *Conn) readData() bool {
 // complete or the queue is empty.
 func (c *Conn) parseInput() {
 	for {
+		if c.async == asyncIdle && len(c.ahead) > 0 {
+			return // what follows answers the next command
+		}
 		if c.next >= len(c.batch) {
 			if lost, ok := c.readErr.(*syncLossError); ok && c.status == StatusOK {
 				c.syncLoss(lost)
@@ -829,6 +833,54 @@ func (c *Conn) SendQueryPrepared(name string, vals []*string) error {
 	return c.sendCommand(b, queryExtended, "")
 }
 
+// aheadCommand is a command whose answer comes after that of the one in progress.
+type aheadCommand struct {
+	class queryClass
+	sql   string
+}
+
+// SendQueryAhead is SendQuery while another command is in progress: the server
+// begins with it when it has finished that one, without a round trip in between.
+// It is a command of its own, and runs also if the one before it fails. When the
+// results of that one are collected, NextCommand goes on to it.
+func (c *Conn) SendQueryAhead(sql string) error {
+	switch {
+	case c.status != StatusOK:
+		c.msg.appendf("no connection to the server")
+	case c.async == asyncIdle && len(c.ahead) == 0:
+		c.msg.appendf("no command is in progress")
+	case strings.IndexByte(sql, 0) >= 0:
+		c.msg.appendf("command string contains a null byte")
+	default:
+		b := &outBuffer{}
+		b.start(libpq.MsgQuery)
+		b.cstring(sql)
+		b.end()
+		if b.tooLong {
+			c.msg.appendf("cannot allocate memory for output buffer")
+			break
+		}
+		c.write(b.buf)
+		c.ahead = append(c.ahead, aheadCommand{querySimple, sql})
+		return nil
+	}
+	return c.msg.err()
+}
+
+// NextCommand begins to read the answer of the next command sent ahead. It
+// returns false if there is none, or the last one is still in progress.
+func (c *Conn) NextCommand() bool {
+	if c.async != asyncIdle || len(c.ahead) == 0 {
+		return false
+	}
+	c.msg.clear()
+	c.clearResult()
+	c.class, c.query = c.ahead[0].class, c.ahead[0].sql
+	c.ahead = c.ahead[1:]
+	c.async = asyncBusy
+	return true
+}
+
 // Exec is PQexec: it discards the results of an unfinished command, runs sql and
 // returns its last result. The error is non-nil if the command could not be
 // sent, or is ctx.Err() as for GetResult.
@@ -880,7 +932,7 @@ func (c *Conn) startCommand(newQuery bool, name, sql string) error {
 	switch {
 	case c.status != StatusOK:
 		c.msg.appendf("no connection to the server")
-	case c.async != asyncIdle:
+	case c.async != asyncIdle || len(c.ahead) > 0:
 		c.msg.appendf("another command is already in progress")
 	case strings.IndexByte(name, 0) >= 0 || strings.IndexByte(sql, 0) >= 0:
 		c.msg.appendf("command string contains a null byte")
