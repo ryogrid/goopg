@@ -3802,7 +3802,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	if checkName.Schema == "" && !s.Temporary {
 		checkName.Schema = "public"
 	}
-	if _, exists := o.ctx.Catalog.LookupTable(checkName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
+	if o.relationTaken(checkName) {
 		if s.IfNotExists {
 			o.ctx.AddNoticeFields("42P07", fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name), "", "")
 			return nil
@@ -7397,6 +7397,8 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	if !s.OrReplace {
 		if existing, ok := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok && existing.View == nil {
 			return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
+		} else if !ok && o.relationTaken(s.Name) {
+			return relationExists(s.Name.Name)
 		}
 	}
 	// Compute the column count + names. Use planSchema (which expands
@@ -8221,11 +8223,12 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	}
 	s.Predicate, _ = bindTreeNames(o.ctx, s.Predicate, "", tableScope("", tbl.Name, tbl.Columns))
 	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
-	if _, exists := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
+	if o.relationTaken(idxName) {
 		if s.IfNotExists {
+			o.ctx.AddNoticeFields("42P07", fmt.Sprintf("relation \"%s\" already exists, skipping", name), "", "")
 			return nil
 		}
-		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", idxName.Name)}
+		return relationExists(name)
 	}
 	if s.OpClassWithOptions != "" {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
@@ -20005,7 +20008,7 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 	seqObjName := s.Name
 	seqObjName.Schema = o.explicitSchema(seqObjName.Schema)
 	seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-	if LookupSequence(name, seqDBOid) != nil && s.IfNotExists {
+	if s.IfNotExists && (LookupSequence(name, seqDBOid) != nil || o.relationTaken(seqObjName)) {
 		o.ctx.AddNotice(fmt.Sprintf("relation %q already exists, skipping", s.Name.Name))
 		return nil
 	}
@@ -20027,6 +20030,9 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 		if owner, err = o.validateSeqOwnedBy(s.Pos(), name, s.OwnedBy); err != nil {
 			return err
 		}
+	}
+	if o.relationTaken(seqObjName) {
+		return relationExists(s.Name.Name)
 	}
 	saveSequences(o.ctx, false, seqDBOid, name)
 	registerSequence(name, p, seqDBOid)
@@ -20384,7 +20390,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	}
 	// Check for existing relation before planning to avoid spurious runtime
 	// errors (e.g. division by zero) from constant folding in the query.
-	if _, exists := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
+	if o.relationTaken(s.Name) {
 		if s.IfNotExists {
 			o.ctx.AddNotice(fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name))
 			return nil
@@ -23914,6 +23920,12 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if old := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid); old != nil && old.NamespaceOID == nsOID {
 				return &ExecError{Code: "42710", Pos: s.Pos(), Message: fmt.Sprintf("type %q already exists", s.Name)}
 			}
+			if err := takeTypeName(o.ctx, s.Name, nsOID); err != nil {
+				return err
+			}
+			if o.relationTaken(parser.ObjectName{Schema: schema, Name: s.Name}) {
+				return relationExists(s.Name)
+			}
 			ct := cat.RegisterCompositeTypeIn(s.Name, fields, nsOID, o.ctx.CurrentDatabaseOid)
 			ct.Owner = o.currentDDLOwnerOID()
 			ct.NamespaceOID = nsOID
@@ -23949,11 +23961,6 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		}
 		return nil
 	}
-	et, err := cat.RegisterEnum(s.Name, s.EnumValues, o.ctx.CurrentDatabaseOid)
-	if err != nil {
-		return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
-	}
-	et.Owner = o.currentDDLOwnerOID()
 	// Resolve the type's schema to a namespace OID so pg_type typnamespace is
 	// recorded faithfully (mirrors execCreateAggregate's
 	// schema-with-public-fallback resolution). M0119-0006 (deferral ledger
@@ -23966,6 +23973,14 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 	if nsOID == 0 {
 		nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	}
+	if err := takeTypeName(o.ctx, s.Name, nsOID); err != nil {
+		return err
+	}
+	et, err := cat.RegisterEnum(s.Name, s.EnumValues, o.ctx.CurrentDatabaseOid)
+	if err != nil {
+		return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
+	}
+	et.Owner = o.currentDDLOwnerOID()
 	et.NamespaceOID = nsOID
 	// Write a pg_type heap row so `SELECT 1 FROM pg_type WHERE oid = enumtypid`
 	// returns a match for the new type. M0097-0022.
@@ -24617,6 +24632,9 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if nsOID == 0 {
 		nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	}
+	if err := takeTypeName(o.ctx, s.Name, nsOID); err != nil {
+		return err
 	}
 	checks := slices.Clone(s.Checks)
 	for i, c := range checks {
