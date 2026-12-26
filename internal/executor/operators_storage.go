@@ -186,22 +186,24 @@ func deregisterTupleLockWait(myXID storage.TransactionID) {
 // forwarding a stream commit to its parallel worker): the blocker's own edge
 // back to myXID is not a wait that will persist, so it does not count as a
 // cycle. M0149-0063c.
+//
+// The edge is read once, in one step with the entry of ours: the leader begins to
+// finish its worker at any time, and what was no wait before then looked like a
+// cycle.
 func registerWFGFeedingCheckCycle(myXID, blockingXID storage.TransactionID) bool {
 	wfgMu.Lock()
-	back, ok := waitForGraph[blockingXID]
-	if !ok {
-		if resolve, pok := wfgPseudo[blockingXID]; pok {
-			back, ok = resolve(), true
-		}
+	defer wfgMu.Unlock()
+	from := blockingXID
+	if back, ok := waitForGraph[blockingXID]; ok {
+		from = back
+	} else if resolve, ok := wfgPseudo[blockingXID]; ok {
+		from = resolve()
 	}
-	wfgMu.Unlock()
-	if ok && back == myXID {
-		wfgMu.Lock()
-		waitForGraph[myXID] = blockingXID
-		wfgMu.Unlock()
-		return false
+	if from != myXID && wfgReaches(from, myXID) {
+		return true
 	}
-	return registerWFGAndCheckCycle(myXID, blockingXID)
+	waitForGraph[myXID] = blockingXID
+	return false
 }
 
 // wfgPseudo maps a pseudo wait-for-graph node to its edge resolver (called
