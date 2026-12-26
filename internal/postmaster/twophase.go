@@ -302,8 +302,7 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 	// the parked holder; clear it so the dispatch write-back does not re-attach it
 	// to the now-freed connection.
 	if ctx != nil {
-		ctx.PendingEnumValues = nil
-		ctx.PendingCreatedEnums = nil
+		ctx.UncommittedEnums = nil
 	}
 	// Leave *autoCommitPtr = false: the originating transaction now lives on its
 	// dedicated slot (owned by the registry), so the dispatch end must NOT commit
@@ -476,7 +475,7 @@ func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Contex
 	saved := *ctx
 	defer func() {
 		ctx.Session, ctx.Tx, ctx.Snap = saved.Session, saved.Tx, saved.Snap
-		ctx.PendingEnumValues, ctx.PendingCreatedEnums = saved.PendingEnumValues, saved.PendingCreatedEnums
+		ctx.UncommittedEnums = saved.UncommittedEnums
 		ctx.TxnLockBackendID, ctx.TxnFastLocks = saved.TxnLockBackendID, saved.TxnFastLocks
 		ctx.BeginLocalTransaction, ctx.EndLocalTransaction = saved.BeginLocalTransaction, saved.EndLocalTransaction
 	}()
@@ -485,8 +484,7 @@ func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Contex
 	if snap, serr := s.cfg.TxnMgr.SnapshotFor(px.Tx()); serr == nil {
 		ctx.Snap = snap
 	}
-	ctx.PendingEnumValues = px.PendingEnumValues
-	ctx.PendingCreatedEnums = px.PendingCreatedEnums
+	ctx.UncommittedEnums = px.UncommittedEnums
 	ctx.TxnLockBackendID, ctx.TxnFastLocks = px.LockBackendID, nil
 	// The parked holder owns its own session/lock lifecycle via px.End() inside
 	// the canonical finalise path; the originating connection's SET LOCAL scope

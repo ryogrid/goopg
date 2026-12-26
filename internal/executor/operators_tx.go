@@ -380,8 +380,7 @@ func (o *transactionOp) clearCtxTransaction() {
 	// Clear pending enum values so that after COMMIT/ROLLBACK the
 	// write-back in dispatch.go does not restore stale pending labels
 	// and incorrectly block usage of committed enum values.
-	o.ctx.PendingEnumValues = nil
-	o.ctx.PendingCreatedEnums = nil
+	o.ctx.UncommittedEnums = nil
 }
 
 // execSavepoint allocates a sub-transaction XID and pushes the savepoint

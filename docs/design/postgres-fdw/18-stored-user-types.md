@@ -1,6 +1,6 @@
 # 18 — How values of the user's enum and composite types are stored
 
-- Status: proposed, not reviewed
+- Status: reviewed 2026-12-26 (by reading the code); the findings were checked and are incorporated
 - Date: 2026-12-26
 - Tasks: P18-79 in `TODO-PFDW.md`; part A is P18-97, part B is P18-100, part C is P18-101
 
@@ -23,8 +23,9 @@ Each line was run on d02a7e555 and on PostgreSQL 18.3 with the same statements.
 | `pg_attribute.attbyval` of an enum column | false | true |
 | histogram of an enum column | in the order of the texts | in the order of the type |
 
-Already right: a new label cannot be used before the commit of `ADD VALUE` (`isUnsafeEnumValue`), so no stored value can name a label that was rolled
-back; `hashenum` of a partition key uses the OID.
+A label that was rolled back must never be stored, as its OID means nothing afterwards. Today that is guarded by the name of the type and of the
+label (`isUnsafeEnumValue`), so it can be avoided: `ADD VALUE`, then `RENAME VALUE` or `RENAME TO`, then use, then ROLLBACK; and a type created in the same
+transaction makes its labels safe also if they are added in a savepoint. This is repaired first (section 10, step 1).
 
 100,000 rows `(id int, st en, sts en[], c co)`, bytes, labels of 6 to 8 letters:
 
@@ -65,22 +66,18 @@ other properties of the type, and `TupleDesc` (packedtuple.go) holds columns and
 for a table without such types. The disadvantage is that every caller has to pass it, and that a caller without it must not read four bytes of an
 enum as text.
 
-**Decision:** the table, plus two facts in `catalog.Type` that need no resolution:
-
-- `Class byte` (0 built-in or unknown, `e`, `c`, `r`, `m`; a domain has the class of its base type), in the padding after `IsArray`, so that `Type`
-  stays at 48 bytes;
-- `RowTypeOID` becomes `UserOID` and is set for enums and ranges too, not only for row types.
-
-Both are set where a column gets its type: CREATE and ALTER TABLE, and the reload of `pg_attribute`. `Class` is enough for length, alignment and
-storage, so a tuple can be walked, and a dropped column whose type is gone too can be skipped, without the type. `UserOID` finds the type without the ambiguity of
-names (P15-50, P18-99).
+**Decision:** the table, plus one fact in `catalog.Type` that needs no resolution: `Class byte` (0 built-in or unknown, `e`, `c`, `r`, `m`; a domain has
+the class of its base type), in the padding after `IsArray`, so that `Type` stays at 48 bytes. It is set where a column gets its type: CREATE and ALTER
+TABLE, the attributes of a composite type, and the reload of `pg_attribute`. It is enough for length, alignment and storage, so a tuple can be walked, and a dropped
+column whose type is gone too can be skipped, without the type. The type is found by database and name as now, which is unambiguous for enums until P18-99;
+`RowTypeOID` keeps its meaning.
 
 `colTypeInfo` gets `user *userType`:
 
 ```go
 type userType struct {
 	oid    uint32
-	enum   *catalog.EnumLabels // labels by OID and by name, order; immutable
+	enum   *catalog.EnumType // immutable; the live one after an unknown OID
 	fields *TupleDesc          // composite: all attributes by number, with the dropped ones
 	elem   *userType           // range: of its subtype
 }
@@ -93,14 +90,28 @@ type userType struct {
 - A value of a class other than 0 without `user` is an error (`XX000`, with the name of the column), never a text. This is the guard against a caller that builds a
   descriptor from plain columns.
 
-`EnumType.Values` is changed in place today while other sessions read it. It becomes a list that is replaced as a whole (`EnumLabels` behind an atomic
-pointer, derived again after a rollback), so a statement keeps the state it began with.
+**States of a type.** The catalog is versioned: a session reads the live state or a view without the changes of others' open transactions
+(uncommitted.go), and a rollback puts back fields by reflection (undo_journal.go). `EnumType.Values` is changed in place today, which neither can see and which races
+with readers. An `EnumType` becomes immutable; every ALTER puts a new one into the registry, and views and undo work on the map as for other objects. A statement
+keeps the one it resolved.
+
+- Decoders and encoders read the state of their session.
+- **An OID that this state does not know** is possible in a right database: after waiting for a row lock, and in a unique check, a statement reads a row with a label that was
+  committed after it began. The decoder then takes the live type and keeps that; only if the OID is missing there too it is an error (`invalid
+  internal value for enum: %u`, 22P03, as `enum_out`). `compare_values_of_enum` does the same.
+- Index comparators use the live state, whoever runs them: an index is shared, and the order between labels is the same in every state. They too load it
+  again if an OID is missing. A comparator cannot return an error; an OID that does not exist at all sorts after all others, by number, and the decoder reports it when
+  the row is read.
+- The registry gets a map by OID; `LookupEnumByOID` is a scan of all types under the lock today.
+- One inaccuracy remains: values that a statement decoded before and after a renumbering that it met in this way have numbers from two states. It needs a
+  renumbering and a lock wait in one statement, and concerns the order only.
 
 ## 4. Part A: enum
 
 **In memory.** `KindEnum` stays, without growing `Datum`: `Int` holds the label's OID in the upper and `enumsortorder` (a float4) in the lower 32 bits, `Buf` is
-the label in the immutable `EnumLabels`, not a copy. Equality, hashing and join keys use the OID, order uses the float4. All values of one statement come from
-one state of the type. Spill files write the 8 bytes and the label.
+the label in the immutable `EnumType`, not a copy. Order uses the float4. Equality, hash tables and join keys keep using the label, which is unique in a type: some values
+reach an operator as `KindString` (elements of arrays, fields of composite values, foreign rows, PL/pgSQL), and OIDs would lose such pairs. Where such a value is
+compared for order it must be made a `KindEnum`; that is wrong today already and a commit of its own. Spill files write the 8 bytes and the label.
 
 **Encoding.** The label becomes the OID in the encoder, through the descriptor. A string that is not a label is `22P02` there too; it has passed `enum_in` before, so
 this is only a net.
@@ -109,15 +120,20 @@ this is only a net.
 literal. Domains need nothing of their own.
 
 **Index keys.** Today `EncodeFloat8(sort order)`, compared as bytes. An enum key gets the tuple format of the other types
-(`buildPGIndexKeyDesc`) with the OID as image and a comparator of `enum_cmp_internal`: even OIDs directly, otherwise by the current `EnumLabels`, loaded once per
-comparison so that both sides come from one state. The comparator belongs to the type's OID, not to the state at the time the descriptor was built.
+(`buildPGIndexKeyDesc`) with the OID as image and a comparator of `enum_cmp_internal`: even OIDs directly, otherwise by the live type as described in section 3. `buildPGIndexKeyDesc` gets the catalog as an argument.
 
-The tuple format holds for a whole index, and some types (arrays, inet, records, jsonb) have no comparator. Such a key beside an enum would send the index back to the
-byte format, where the sort order would be stored again. So these types get a comparator that decodes both images, makes the present byte keys of them
-and compares those: slow, but right by construction. It is used only for indexes that contain an enum anywhere, `en[]` included; all others keep their
-format. A composite with an enum attribute counts as well, its comparator reading the text until part B. An array of enums compares element by element with the enum's comparator. Deduplication is allowed for an enum (`btequalimage`).
+The tuple format holds for a whole index, and `buildPGIndexKeyDesc` refuses it if one key has no comparator (arrays, inet, records, jsonb), an explicit operator class, a
+collation that is not bytewise, or is an expression whose type is not known. Beside an enum such a key would send the index back to the byte format, where the sort order
+would be stored again. So for an index that contains an enum anywhere (also `en[]`, and a composite with an enum attribute, whose text is read until part B) each of the
+first three gets a comparator that decodes both images, makes the present byte keys of them, with operator class and collation as today, and compares those: slow, but the
+order is by construction the one of today. An expression without a known type beside an enum is refused by CREATE INDEX. All other indexes keep their format. An array of
+enums compares element by element with the enum's comparator. Deduplication is allowed for an enum (`btequalimage`).
 
-A hash index uses `hashenum` (of the OID), GIN over `en[]` the OID as key, ordered by the same comparator. A BRIN index on an enum, which goopg creates, is refused:
+**What a PostgreSQL standby sees.** `pgClassRelhasindex` publishes the indexes of a table if a descriptor exists for each. A descriptor with one of the slow comparators is ordered as
+goopg orders, not as PostgreSQL, which would descend it wrongly. The descriptor therefore says `PGOrdered`, false with a slow comparator, and only indexes with it true
+are published. An index on an enum alone, or with other types that have comparators, is.
+
+A hash index is a btree in goopg and GiST, GIN and BRIN indexes have no storage, so nothing else holds keys. A BRIN index on an enum, which goopg creates, is refused:
 `data type en has no default operator class for access method "brin"`.
 
 This removes the conversions in the index build, in `ON CONFLICT`, in index-only scans (which cannot give the label today), in `bt_index_check` and in the probe.
@@ -126,8 +142,11 @@ This removes the conversions in the index build, in `ON CONFLICT`, in index-only
 Expressions are stored as text, so a DEFAULT, CHECK, index predicate, view or policy with the constant `'a'::en` needs the new label: the function that
 rewrites them when a type is renamed gets a case for constants of this type. PostgreSQL has the OID in them and prints the new label.
 
+**Missing values.** `Column.MissingValue` (attmissingval) is a decoded value kept with the table. For a column of class `e` it is kept as the stored image and decoded with the
+descriptor, otherwise the old label and number stay after a rename.
+
 **ANALYZE.** Most common values and histogram bounds are kept as text in memory and as an array in `pg_statistic`. That array holds OIDs, as every other enum
-array, and the texts are made when it is loaded; `RENAME VALUE` drops the loaded copy. The histogram is sorted by the type's order.
+array, and the texts are made when it is loaded; `RENAME VALUE` drops the loaded copy. `StatValuesDecoder` gets the catalog, as the array names only the element's OID. The histogram is sorted by the type's order.
 
 ## 5. Part B: composite
 
@@ -152,19 +171,21 @@ constraints), with its messages. Without it a value with an attribute of the old
 
 `er` as a range over an enum is stored as the text `[a,b)`, and so are all other ranges and multiranges, built-in ones too. A renamed label is therefore still
 wrong in a range after part A. PostgreSQL's format (`range_serialize`, `multirange_serialize`: type OID, bounds as stored values, flag byte) is a change of the
-codec, not of the text in memory. The byte keys of the btree, hash and GiST indexes on ranges are made from that text and can stay for built-in subtypes; one
-over an enum has no index entries with a sort order today (btree refuses it), and its GiST keys need the labels' OIDs. It is separate because it concerns columns that have no user type.
+codec, not of the text in memory. The byte keys of the btree and hash indexes on ranges are made from that text and can stay for built-in subtypes; one
+over an enum has none (btree refuses it, GiST has no storage). It is separate because it concerns columns that have no user type.
 Until then `RENAME VALUE` of an enum that is the subtype of a range used in a column stays wrong in these columns, and P18-101 says so.
 
 ## 7. WAL, decoding, replicas, restart
 
 - **WAL.** Heap and index records carry tuples as bytes. No record changes. Replay does not compare keys; it never needs a type.
 - **Physical standby.** It reads `pg_enum`, `pg_type` and `pg_attribute` from the same pages and reloads them as before.
-- **Logical decoding.** `pgoutput` and `test_decoding` print from `ColumnDef.Type` without a catalog. `RelationDef` gets the resolved types with it.
-  PostgreSQL decodes with the labels and attributes of the time of the change; for relations goopg has `DecodingHistory`, which keeps definitions that a DDL replaced, in
-  WAL. ALTER TYPE stores the replaced type there in the same way, by its OID. The subscriber gets text and converts it with its own type; the apply worker and
-  the first copy need nothing.
-- **Restart.** Types are loaded before user tables are read, and each label's OID moves the OID counter. New: attributes that are dropped, and `Class` and `UserOID`
+- **Logical decoding.** `pgoutput` and `test_decoding` print from `ColumnDef.Type` without a catalog. `ColumnDef` gets the labels by OID (part B: the attributes) with it.
+  PostgreSQL decodes with the labels of the time of the change; goopg has `DecodingHistory`, which compares the definitions of all relations before and after a DDL and
+  keeps the replaced ones in the WAL. With the labels inside the definition this covers RENAME VALUE, DROP TYPE and DROP TABLE without a new kind of entry. They are compared by
+  pointer first.
+- **Apply worker.** It gets text, but looks for the local row by comparing stored forms: `applyStoredForm` encodes and decodes without a descriptor and ignores
+  errors, and `applyDatumEqual` calls values of different kinds unequal. Both get the descriptor, and an error there is an error of the worker.
+- **Restart.** Types are loaded before user tables are read, and each label's OID moves the OID counter. New: attributes that are dropped, and `Class`
   from `atttypid`; for a dropped column, whose `atttypid` is 0, from `attlen` and `attalign`.
 - **TRUNCATE, VACUUM FULL, ALTER TABLE with a rewrite** decode and encode again and need only the descriptor. A template copy of a database copies files; label OIDs and
   type OIDs stay the same with `pg_enum` and `pg_type`.
@@ -193,25 +214,29 @@ Plans can change for tables with enum columns, by smaller tables and right histo
 
 ## 10. Order of the work
 
-Each step is a commit that passes all tests.
+Each step is a commit that passes all tests. Steps 1 to 5 are right without the new format.
 
-1. `Class` and `UserOID` in `catalog.Type`, set in DDL and reload, not used. Test: every column of the type fixtures, before and after a restart.
-2. Decoders and encoders take the descriptor. No change of behaviour; measurements of section 9.
-3. **A:** immutable `EnumLabels`, even and odd OIDs; the OID in heap, arrays, `KindEnum`, spill; index format with comparators. One commit, as a mixture reads wrongly.
-4. **A:** stored expressions on RENAME VALUE; statistics; decoding history.
-5. **B:** dropped attributes and refusals, then format and index comparator.
-6. **C:** ranges.
+1. Labels that are not committed are known by their OID; types created at the outermost level only, as `uncommitted_enum_types`.
+2. Immutable `EnumType`, map by OID; even and odd OIDs.
+3. Constants of the type in stored expressions follow RENAME VALUE.
+4. `KindEnum` where values of an enum are compared for order without a scan.
+5. `Class` in `catalog.Type`; decoders and encoders take the descriptor; measurements of section 9. Callers that have no scan descriptor today: partition_node.go,
+   partition_hash.go, pg_statistic_typed_values.go, toast.go, btree_skip.go, index_probe_form.go, copy_input.go, the apply worker.
+6. **A**, one commit, as a mixture reads wrongly: the OID in heap, arrays, missing values and `pg_statistic`; labels in `ColumnDef`; index format with comparators and
+   `PGOrdered`; hash and range keys of partitions.
+7. **B:** dropped attributes and refusals, then format and index comparator.
+8. **C:** ranges.
 
-A is estimated at 1,200 to 1,800 lines with tests, more than the first estimate, because steps 1 and 2 and the stored expressions are in it; B at 1,500 to 2,500; C at 300 to 500.
+A is estimated at 1,200 to 1,800 lines with tests, more than the first estimate, because steps 1 to 5 are in it; B at 1,500 to 2,500; C at 300 to 500.
 
 Tests: scripts of `testport/testdata/types` recorded from PostgreSQL for each line of section 1, each also after a restart and through an index; a comparison of `heap_page_items` and
-`bt_page_items` bytes with PostgreSQL for one row of each type; decoding a RENAME VALUE between two changes; renumbering under a running index scan of another session.
+`bt_page_items` bytes with PostgreSQL for one row of each type; decoding a RENAME VALUE, a DROP TYPE and a DROP TABLE after the change; renumbering under a running index scan of another session.
+From the review: ADD VALUE with RENAME VALUE, RENAME TO, a savepoint and a rollback; a row read again after a lock wait with a label that is new to the statement; joins
+between values from a scan and from arrays, functions and foreign tables; indexes of an enum with an operator class, a collation and an expression beside it; a PostgreSQL standby that
+queries a table with an index on `(en, int[])`; the apply worker with REPLICA IDENTITY FULL; ADD COLUMN with a default, then RENAME VALUE; prepared plans and open cursors
+across a rename.
 
-## 11. Open points for the review
+## 11. Known gaps
 
-- `UserOID` instead of `RowTypeOID`: 38 files use the name, and code that asks "is it a row type" by `RowTypeOID != 0` must ask for the class. The alternative is a second
-  OID field, which makes `Type` 56 bytes.
-- The slow comparator of section 4 against rebuilding byte-format indexes when labels are renumbered. A rebuild needs a lock on every table with such an index, which ADD VALUE does not
-  take in PostgreSQL.
-- Whether C should come before B.
-- Between A and B an enum inside a composite is still a label in a text; a rename stays wrong there.
+- Between A and B an enum inside a composite is still a label in a text; a rename stays wrong there, and in a range until C.
+- Sorting across a renumbering within one statement (section 3).

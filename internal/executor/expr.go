@@ -12300,50 +12300,22 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	// enum_range(anyenum, anyenum) — bounded range as an array.
 	// Arguments are typically NULL::typename or value::typename casts; we
 	// extract the type name from the CastExpr rather than the runtime value.
-	case "enum_first":
-		typeName := enumTypeNameFromArgs(x.Args)
-		if typeName == "" || ctx == nil || ctx.Catalog == nil {
-			return NullDatum, nil
-		}
-		im, ok := ctx.Catalog.(*catalog.InMemory)
-		if !ok {
-			return NullDatum, nil
-		}
-		et, ok := im.LookupEnum(typeName)
+	case "enum_first", "enum_last":
+		et, ok := enumInputType(ctx, enumTypeNameFromArgs(x.Args))
 		if !ok || len(et.Values) == 0 {
 			return NullDatum, nil
 		}
-		return NewStringDatum(et.Values[0].Label), nil
-
-	case "enum_last":
-		typeName := enumTypeNameFromArgs(x.Args)
-		if typeName == "" || ctx == nil || ctx.Catalog == nil {
-			return NullDatum, nil
+		v := et.Values[0]
+		if strings.EqualFold(x.Name, "enum_last") {
+			v = et.Values[len(et.Values)-1]
 		}
-		im, ok := ctx.Catalog.(*catalog.InMemory)
-		if !ok {
-			return NullDatum, nil
+		if err := checkSafeEnumUse(ctx, et, v, 0); err != nil {
+			return NullDatum, err
 		}
-		et, ok := im.LookupEnum(typeName)
-		if !ok || len(et.Values) == 0 {
-			return NullDatum, nil
-		}
-		lastLabel := et.Values[len(et.Values)-1].Label
-		if isUnsafeEnumValue(ctx, typeName, lastLabel) {
-			return Datum{}, enumUnsafeError(lastLabel, typeName, x.Pos())
-		}
-		return NewStringDatum(lastLabel), nil
+		return NewStringDatum(v.Label), nil
 
 	case "enum_range", "enum_range_bounds":
-		typeName := enumTypeNameFromArgs(x.Args)
-		if typeName == "" || ctx == nil || ctx.Catalog == nil {
-			return NullDatum, nil
-		}
-		im, ok := ctx.Catalog.(*catalog.InMemory)
-		if !ok {
-			return NullDatum, nil
-		}
-		et, ok := im.LookupEnum(typeName)
+		et, ok := enumInputType(ctx, enumTypeNameFromArgs(x.Args))
 		if !ok {
 			return NullDatum, nil
 		}
@@ -12376,8 +12348,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		// Check if any value in range is an unsafe pending enum value.
 		for _, ev := range vals {
-			if isUnsafeEnumValue(ctx, typeName, ev.Label) {
-				return Datum{}, enumUnsafeError(ev.Label, typeName, x.Pos())
+			if err := checkSafeEnumUse(ctx, et, ev, 0); err != nil {
+				return NullDatum, err
 			}
 		}
 		// Convert []EnumValue → []string for formatTextArray.
@@ -21328,27 +21300,6 @@ func enumTypeNameFromArgs(args []optimizer.Expr) string {
 		}
 	}
 	return ""
-}
-
-// isUnsafeEnumValue returns true when label is a "pending" enum value that was
-// added by ALTER TYPE … ADD VALUE inside the current (uncommitted) explicit
-// transaction.  Such values must not be used until COMMIT.
-func isUnsafeEnumValue(ctx *Context, typeName, label string) bool {
-	if ctx == nil || ctx.PendingEnumValues == nil {
-		return false
-	}
-	pending := ctx.PendingEnumValues[typeName]
-	return pending != nil && pending[label]
-}
-
-// enumUnsafeError builds the "unsafe use of new value" ExecError.
-func enumUnsafeError(label, typeName string, pos int) error {
-	return &ExecError{
-		Code:    "0A000",
-		Pos:     pos,
-		Message: fmt.Sprintf("unsafe use of new value %q of enum type %s", label, typeName),
-		Hint:    "New enum values must be committed before they can be used.",
-	}
 }
 
 // rowCtorElems returns the elements of a row constructor operand: a RowExpr

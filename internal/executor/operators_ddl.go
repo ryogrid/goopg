@@ -24001,12 +24001,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
 		}
 		et.Owner = o.currentDDLOwnerOID()
-		if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
-			if o.ctx.PendingCreatedEnums == nil {
-				o.ctx.PendingCreatedEnums = make(map[string]bool)
-			}
-			o.ctx.PendingCreatedEnums[s.Name] = true
-		}
+		o.ctx.noteCreatedEnum(et.OID)
 		return nil
 	}
 	// Resolve the type's schema to a namespace OID so pg_type typnamespace is
@@ -24036,15 +24031,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		return err
 	}
 	syncEnumTypeToCatalogHeap(o.ctx, et)
-	// An enum created in this transaction may use the labels it adds. M0097-0022. TracksDDLUndo()
-	// so a message-scoped autocommit batch also tracks this (root-0024 residual,
-	// M0110-0001).
-	if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
-		if o.ctx.PendingCreatedEnums == nil {
-			o.ctx.PendingCreatedEnums = make(map[string]bool)
-		}
-		o.ctx.PendingCreatedEnums[s.Name] = true
-	}
+	o.ctx.noteCreatedEnum(et.OID)
 	return nil
 }
 
@@ -24317,16 +24304,6 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 				return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
 			}
 			o.resyncEnumHeapAfterAlter(cat, s.RenameTo)
-			if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
-				oldK := s.Name
-				newK := strings.ToLower(s.RenameTo)
-				// Update PendingCreatedEnums to track the current name so that
-				// isUnsafeEnumValue uses the right key.
-				if o.ctx.PendingCreatedEnums[oldK] {
-					delete(o.ctx.PendingCreatedEnums, oldK)
-					o.ctx.PendingCreatedEnums[newK] = true
-				}
-			}
 			return nil
 		})
 	}
@@ -24399,20 +24376,11 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		if skipped {
 			// IF NOT EXISTS with existing label: emit NOTICE, continue.
 			o.ctx.AddNotice(fmt.Sprintf("enum label %q already exists, skipping", s.AddValue))
-		} else if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
-			// Value added inside an uncommitted transaction: mark as "unsafe" ONLY if
-			// the type was NOT created in the same transaction (newly-created enum values
-			// are immediately safe — only pre-existing-type additions need the guard).
-			// M0097-0022.
-			typeName := s.Name
-			if !o.ctx.PendingCreatedEnums[typeName] {
-				if o.ctx.PendingEnumValues == nil {
-					o.ctx.PendingEnumValues = make(map[string]map[string]bool)
+		} else if et, ok := cat.LookupEnum(s.Name, o.ctx.CurrentDatabaseOid); ok {
+			for _, ev := range et.Values {
+				if _, old := orders[ev.OID]; !old {
+					o.ctx.noteEnumLabel(et.OID, ev.OID)
 				}
-				if o.ctx.PendingEnumValues[typeName] == nil {
-					o.ctx.PendingEnumValues[typeName] = make(map[string]bool)
-				}
-				o.ctx.PendingEnumValues[typeName][s.AddValue] = true
 			}
 		}
 		return nil
