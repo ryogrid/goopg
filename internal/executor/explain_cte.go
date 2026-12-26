@@ -57,6 +57,9 @@ type cteSection struct {
 	name    string
 	body    optimizer.Node
 	declSeq int
+	// dropped: every reference seen was replaced by a dummy rel, so the body
+	// is not executed.
+	dropped bool
 }
 
 // cteHoist is the per-EXPLAIN-render set of CTE bodies that have been lifted
@@ -99,6 +102,7 @@ func collectCTEHoist(root optimizer.Node) *cteHoist {
 		return nil
 	}
 	h := &cteHoist{byDecl: map[string]*cteSection{}}
+	inDropped := false
 	var walk func(optimizer.Node)
 	walk = func(n optimizer.Node) {
 		if n == nil {
@@ -125,13 +129,17 @@ func collectCTEHoist(root optimizer.Node) *cteHoist {
 				return
 			}
 			key := scan.DeclKey()
-			if _, claimed := h.byDecl[key]; claimed {
+			if sec, claimed := h.byDecl[key]; claimed {
+				if sec.dropped && !inDropped {
+					sec.body, sec.dropped = scan.Child, false
+					walk(scan.Child)
+				}
 				// A second reference to an already-claimed name. Do NOT
 				// descend: the body is the same buffer, so descending would
 				// only re-walk a subtree whose CTEs are already claimed.
 				return
 			}
-			sec := &cteSection{name: scan.Name, body: scan.Child, declSeq: scan.DeclSeq()}
+			sec := &cteSection{name: scan.Name, body: scan.Child, declSeq: scan.DeclSeq(), dropped: inDropped}
 			h.byDecl[key] = sec
 			h.order = append(h.order, sec)
 			// A claimed body may itself reference another CTE (`WITH x AS
@@ -139,6 +147,12 @@ func collectCTEHoist(root optimizer.Node) *cteHoist {
 			// inner name needs a section of its own.
 			walk(scan.Child)
 			return
+		}
+		for _, scan := range optimizer.DroppedCTEScans(n) {
+			outer := inDropped
+			inDropped = true
+			walk(scan)
+			inDropped = outer
 		}
 		for _, c := range planChildren(n) {
 			walk(c)
@@ -167,6 +181,34 @@ func collectCTEHoist(root optimizer.Node) *cteHoist {
 	// keep tree order.
 	sort.SliceStable(h.order, func(i, j int) bool { return h.order[i].declSeq < h.order[j].declSeq })
 	return h
+}
+
+// markNeverExecuted gives the nodes of the bodies that were not executed the
+// empty records that say so.
+func (h *cteHoist) markNeverExecuted(stats nodeStatsTable) {
+	if h == nil {
+		return
+	}
+	var walk func(optimizer.Node)
+	walk = func(n optimizer.Node) {
+		if n == nil {
+			return
+		}
+		if stats[n] == nil {
+			stats[n] = &nodeStats{}
+		}
+		for _, c := range renderChildren(n, h) {
+			walk(c)
+		}
+		for _, sp := range optimizer.NodeSubplans(n) {
+			walk(sp)
+		}
+	}
+	for _, sec := range h.order {
+		if sec.dropped {
+			walk(sec.body)
+		}
+	}
 }
 
 // hoisted reports whether n is a CTEScan whose body prints as a section

@@ -1,0 +1,455 @@
+-- DDL and functions with a type of the user that has the name of a built-in type
+create schema s2;
+CREATE SCHEMA
+create type public.int4 as (a int, b text);
+CREATE TYPE
+create type s2.box as enum ('q', 'a', 'z');
+CREATE TYPE
+create type public."integer" as (x text);
+CREATE TYPE
+create domain s2.text as varchar(3) default 'ab';
+CREATE DOMAIN
+create table s2.point(p int, q int);
+CREATE TABLE
+create type public.numrange as range (subtype = text);
+CREATE TYPE
+create type public.line;
+CREATE TYPE
+create type int4;
+ERROR:  type "int4" already exists
+create type public.int4 as (z int);
+ERROR:  type "int4" already exists
+create table t(id int primary key, a public.int4, b s2.box, c s2.text, d s2.point, e public.numrange, f public."integer", g public.int4[], h s2.box[], i s2.text[]);
+CREATE TABLE
+insert into t values (1, '(1,x)', 'q', default, '(1,2)', '[a,c)', '(yy)', '{"(1,p)","(2,q)"}', '{z,q}', '{abc,d}'), (2, row(2, 'y'), 'a', 'xyz', row(3, 4), public.numrange('b', 'd'), row('zz'), array[row(3, 'r')::public.int4], array['a', 'z']::s2.box[], null);
+INSERT 0 2
+insert into t(id, c) values (3, 'abcd');
+ERROR:  value too long for type character varying(3)
+insert into t(id, b) values (3, 'nope');
+ERROR:  invalid input value for enum s2.box: "nope"
+LINE 1: insert into t(id, b) values (3, 'nope');
+                                        ^
+insert into t(id, i) values (3, '{abcd}');
+ERROR:  value too long for type character varying(3)
+LINE 1: insert into t(id, i) values (3, '{abcd}');
+                                        ^
+\d t
+                     Table "public.t"
+ Column |      Type       | Collation | Nullable | Default 
+--------+-----------------+-----------+----------+---------
+ id     | integer         |           | not null | 
+ a      | public.int4     |           |          | 
+ b      | s2.box          |           |          | 
+ c      | s2.text         |           |          | 
+ d      | s2.point        |           |          | 
+ e      | public.numrange |           |          | 
+ f      | "integer"       |           |          | 
+ g      | public.int4[]   |           |          | 
+ h      | s2.box[]        |           |          | 
+ i      | s2.text[]       |           |          | 
+Indexes:
+    "t_pkey" PRIMARY KEY, btree (id)
+
+select * from t order by b;
+ id |   a   | b |  c  |   d   |   e   |  f   |         g         |   h   |    i    
+----+-------+---+-----+-------+-------+------+-------------------+-------+---------
+  1 | (1,x) | q | ab  | (1,2) | [a,c) | (yy) | {"(1,p)","(2,q)"} | {z,q} | {abc,d}
+  2 | (2,y) | a | xyz | (3,4) | [b,d) | (zz) | {"(3,r)"}         | {a,z} | 
+(2 rows)
+
+select * from t where b > 'q' order by b desc;
+ id |   a   | b |  c  |   d   |   e   |  f   |     g     |   h   | i 
+----+-------+---+-----+-------+-------+------+-----------+-------+---
+  2 | (2,y) | a | xyz | (3,4) | [b,d) | (zz) | {"(3,r)"} | {a,z} | 
+(1 row)
+
+select max(b), min(b) from t;
+ max | min 
+-----+-----
+ a   | q
+(1 row)
+
+create index on t(b);
+CREATE INDEX
+create index on t(a);
+CREATE INDEX
+set enable_seqscan = off;
+SET
+select id from t where b = 'a';
+ id 
+----
+  2
+(1 row)
+
+select id from t where a = row(1, 'x')::public.int4;
+ id 
+----
+  1
+(1 row)
+
+reset enable_seqscan;
+RESET
+select (a).a, (a).b, (d).q, (g[1]).b, h[1], i[1], (f).x, lower(e), 'b' <@ e as c from t;
+ERROR:  malformed range literal: "b"
+LINE 1: ....b, (d).q, (g[1]).b, h[1], i[1], (f).x, lower(e), 'b' <@ e a...
+                                                             ^
+DETAIL:  Missing left parenthesis or bracket.
+select a::text, b::text, c::text, d::text from t;
+   a   | b |  c  |   d   
+-------+---+-----+-------
+ (1,x) | q | ab  | (1,2)
+ (2,y) | a | xyz | (3,4)
+(2 rows)
+
+create view v as select id, a, b, 'q'::s2.box as k, '(1,2)'::s2.point as p, c::s2.text as c, array['a']::s2.box[] as arr, (a).b as ab, '5'::int4 as five from t where b <> 'z'::s2.box;
+CREATE VIEW
+select * from v;
+ id |   a   | b | k |   p   |  c  | arr | ab | five 
+----+-------+---+---+-------+-----+-----+----+------
+  1 | (1,x) | q | q | (1,2) | ab  | {a} | x  |    5
+  2 | (2,y) | a | q | (1,2) | xyz | {a} | y  |    5
+(2 rows)
+
+\d v
+                    View "public.v"
+ Column |    Type     | Collation | Nullable | Default 
+--------+-------------+-----------+----------+---------
+ id     | integer     |           |          | 
+ a      | public.int4 |           |          | 
+ b      | s2.box      |           |          | 
+ k      | s2.box      |           |          | 
+ p      | s2.point    |           |          | 
+ c      | s2.text     |           |          | 
+ arr    | s2.box[]    |           |          | 
+ ab     | text        |           |          | 
+ five   | integer     |           |          | 
+
+create table t3 as select a, b, d, g from t;
+SELECT 2
+select attname, format_type(atttypid, atttypmod), atttypid::regtype from pg_attribute where attrelid = 't3'::regclass and attnum > 0 order by attnum;
+ attname |  format_type  |   atttypid    
+---------+---------------+---------------
+ a       | public.int4   | public.int4
+ b       | s2.box        | s2.box
+ d       | s2.point      | s2.point
+ g       | public.int4[] | public.int4[]
+(4 rows)
+
+create table t4 (like t including all);
+CREATE TABLE
+alter table t4 add column z s2.box default 'z', add column y public.int4;
+ALTER TABLE
+alter table t4 alter column b type text using b::text;
+ALTER TABLE
+\d t4
+                       Table "public.t4"
+ Column |      Type       | Collation | Nullable |   Default   
+--------+-----------------+-----------+----------+-------------
+ id     | integer         |           | not null | 
+ a      | public.int4     |           |          | 
+ b      | text            |           |          | 
+ c      | s2.text         |           |          | 
+ d      | s2.point        |           |          | 
+ e      | public.numrange |           |          | 
+ f      | "integer"       |           |          | 
+ g      | public.int4[]   |           |          | 
+ h      | s2.box[]        |           |          | 
+ i      | s2.text[]       |           |          | 
+ z      | s2.box          |           |          | 'z'::s2.box
+ y      | public.int4     |           |          | 
+Indexes:
+    "t4_pkey" PRIMARY KEY, btree (id)
+    "t4_a_idx" btree (a)
+    "t4_b_idx" btree (b)
+
+insert into t4 select *, 'q', a from t;
+INSERT 0 2
+select id, b, z, y from t4;
+ id | b | z |   y   
+----+---+---+-------
+  1 | q | q | (1,x)
+  2 | a | q | (2,y)
+(2 rows)
+
+create function o(int4) returns text language sql as $$ select 'builtin' $$;
+CREATE FUNCTION
+create function o(public.int4) returns text language sql as $$ select 'user ' || ($1).b $$;
+CREATE FUNCTION
+create function o(s2.box) returns text language plpgsql as $$ begin return 'box ' || $1; end $$;
+CREATE FUNCTION
+create function o(s2.box[]) returns text language plpgsql as $$ begin return 'boxes ' || $1::text; end $$;
+CREATE FUNCTION
+create function o(box) returns text language plpgsql as $$ begin return 'geo ' || $1::text; end $$;
+CREATE FUNCTION
+select o(1), o(a), o(b), o(h), o('(1,1),(0,0)'::box) from t;
+    o    |   o    |   o   |      o      |        o        
+---------+--------+-------+-------------+-----------------
+ builtin | user x | box q | boxes {z,q} | geo (1,1),(0,0)
+ builtin | user y | box a | boxes {a,z} | geo (1,1),(0,0)
+(2 rows)
+
+\df o
+                       List of functions
+ Schema | Name | Result data type | Argument data types | Type 
+--------+------+------------------+---------------------+------
+ public | o    | text             | box                 | func
+ public | o    | text             | integer             | func
+ public | o    | text             | public.int4         | func
+ public | o    | text             | s2.box              | func
+ public | o    | text             | s2.box[]            | func
+(5 rows)
+
+select 'o(public.int4)'::regprocedure, 'public.int4'::regtype, 'int4'::regtype, 'public.int4'::regtype::oid = 'int4'::regtype::oid, 's2.box[]'::regtype, to_regtype('s2.point');
+  regprocedure  |   regtype   | regtype | ?column? | regtype  | to_regtype 
+----------------+-------------+---------+----------+----------+------------
+ o(public.int4) | public.int4 | integer | f        | s2.box[] | s2.point
+(1 row)
+
+select pg_get_functiondef('o(s2.box)'::regprocedure);
+                   pg_get_functiondef                    
+---------------------------------------------------------
+ CREATE OR REPLACE FUNCTION public.o(s2.box)            +
+  RETURNS text                                          +
+  LANGUAGE plpgsql                                      +
+ AS $function$ begin return 'box ' || $1; end $function$+
+ 
+(1 row)
+
+prepare p1(public.int4, s2.box) as select $1, $2, pg_typeof($1), pg_typeof($2);
+PREPARE
+execute p1('(7,seven)', 'z');
+ ?column?  | ?column? |  pg_typeof  | pg_typeof 
+-----------+----------+-------------+-----------
+ (7,seven) | z        | public.int4 | s2.box
+(1 row)
+
+select name, parameter_types, result_types from pg_prepared_statements;
+ name |   parameter_types    |             result_types             
+------+----------------------+--------------------------------------
+ p1   | {public.int4,s2.box} | {public.int4,s2.box,regtype,regtype}
+(1 row)
+
+copy t(id, a, b, c, d) to stdout;
+1	(1,x)	q	ab	(1,2)
+2	(2,y)	a	xyz	(3,4)
+copy t(id, a, b, c) from stdin;
+COPY 1
+copy t(id, b) from stdin;
+ERROR:  invalid input value for enum s2.box: "bad"
+CONTEXT:  COPY t, line 1, column b: "bad"
+select id, a, b, c from t where id = 10;
+ id |    a     | b |  c  
+----+----------+---+-----
+ 10 | (9,nine) | z | new
+(1 row)
+
+create cast (public.int4 as s2.box) with function o(public.int4);
+ERROR:  return data type of cast function must match or be binary-coercible to target data type
+create function c1(public.int4) returns s2.box language sql as $$ select case when ($1).a > 1 then 'z' else 'q' end::s2.box $$;
+CREATE FUNCTION
+create cast (public.int4 as s2.box) with function c1(public.int4) as assignment;
+CREATE CAST
+select a::s2.box from t;
+ a 
+---
+ q
+ z
+ z
+(3 rows)
+
+drop cast (public.int4 as s2.box);
+DROP CAST
+select to_jsonb(a), row_to_json(d) from t where id = 1;
+      to_jsonb      |  row_to_json  
+--------------------+---------------
+ {"a": 1, "b": "x"} | {"p":1,"q":2}
+(1 row)
+
+select a, count(*) from t group by a order by a;
+    a     | count 
+----------+-------
+ (1,x)    |     1
+ (2,y)    |     1
+ (9,nine) |     1
+(3 rows)
+
+select t.id, x.id from t join t x on t.b = x.b and t.a = x.a order by 1;
+ id | id 
+----+----
+  1 |  1
+  2 |  2
+ 10 | 10
+(3 rows)
+
+select obj_description('public.int4'::regtype), obj_description('int4'::regtype);
+ obj_description |                 obj_description                 
+-----------------+-------------------------------------------------
+                 | -2 billion to 2 billion integer, 4-byte storage
+(1 row)
+
+alter type public.int4 add attribute c int cascade;
+ALTER TYPE
+alter type public.int4 drop attribute c;
+ALTER TYPE
+alter type s2.box add value 'zz' after 'a';
+ALTER TYPE
+select enum_range(null::s2.box);
+ enum_range 
+------------
+ {q,a,zz,z}
+(1 row)
+
+select id, b, a from t order by b, id;
+ id | b |    a     
+----+---+----------
+  1 | q | (1,x)
+  2 | a | (2,y)
+ 10 | z | (9,nine)
+(3 rows)
+
+select 'no'::s2.text;
+ text 
+------
+ no
+(1 row)
+
+alter type s2.box rename to circle;
+ALTER TYPE
+alter table s2.point rename to path;
+ALTER TABLE
+\d t
+                     Table "public.t"
+ Column |      Type       | Collation | Nullable | Default 
+--------+-----------------+-----------+----------+---------
+ id     | integer         |           | not null | 
+ a      | public.int4     |           |          | 
+ b      | s2.circle       |           |          | 
+ c      | s2.text         |           |          | 
+ d      | s2.path         |           |          | 
+ e      | public.numrange |           |          | 
+ f      | "integer"       |           |          | 
+ g      | public.int4[]   |           |          | 
+ h      | s2.circle[]     |           |          | 
+ i      | s2.text[]       |           |          | 
+Indexes:
+    "t_pkey" PRIMARY KEY, btree (id)
+    "t_a_idx" btree (a)
+    "t_b_idx" btree (b)
+
+select id, a, b, d, e from t order by id;
+ id |    a     | b |   d   |   e   
+----+----------+---+-------+-------
+  1 | (1,x)    | q | (1,2) | [a,c)
+  2 | (2,y)    | a | (3,4) | [b,d)
+ 10 | (9,nine) | z |       | 
+(3 rows)
+
+\dT s2.*
+        List of data types
+ Schema |   Name    | Description 
+--------+-----------+-------------
+ s2     | s2.circle | 
+ s2     | s2.text   | 
+(2 rows)
+
+\dT public.*
+             List of data types
+ Schema |         Name         | Description 
+--------+----------------------+-------------
+ public | "integer"            | 
+ public | public.int4          | 
+ public | public.line          | 
+ public | public.nummultirange | 
+ public | public.numrange      | 
+(5 rows)
+
+drop type int4;
+ERROR:  cannot drop type integer because it is required by the database system
+drop type public.int4;
+ERROR:  cannot drop type public.int4 because other objects depend on it
+DETAIL:  column g of table t depends on type public.int4[]
+column g of table t3 depends on type public.int4[]
+column g of table t4 depends on type public.int4[]
+column a of table t depends on type public.int4
+view v depends on column a of table t
+column a of table t3 depends on type public.int4
+column y of table t4 depends on type public.int4
+column a of table t4 depends on type public.int4
+function o(public.int4) depends on type public.int4
+function c1(public.int4) depends on type public.int4
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+drop type s2.circle cascade;
+NOTICE:  drop cascades to 9 other objects
+DETAIL:  drop cascades to column h of table t
+drop cascades to column h of table t4
+drop cascades to function o(s2.circle[])
+drop cascades to column b of table t
+drop cascades to view v
+drop cascades to column b of table t3
+drop cascades to column z of table t4
+drop cascades to function o(s2.circle)
+drop cascades to function c1(public.int4)
+DROP TYPE
+drop domain s2.text cascade;
+NOTICE:  drop cascades to 4 other objects
+DETAIL:  drop cascades to column i of table t
+drop cascades to column i of table t4
+drop cascades to column c of table t
+drop cascades to column c of table t4
+DROP DOMAIN
+\d t
+                     Table "public.t"
+ Column |      Type       | Collation | Nullable | Default 
+--------+-----------------+-----------+----------+---------
+ id     | integer         |           | not null | 
+ a      | public.int4     |           |          | 
+ d      | s2.path         |           |          | 
+ e      | public.numrange |           |          | 
+ f      | "integer"       |           |          | 
+ g      | public.int4[]   |           |          | 
+Indexes:
+    "t_pkey" PRIMARY KEY, btree (id)
+    "t_a_idx" btree (a)
+
+drop table t, t3, t4 cascade;
+DROP TABLE
+drop type public.int4 cascade;
+NOTICE:  drop cascades to function o(public.int4)
+DROP TYPE
+drop type public."integer";
+DROP TYPE
+\dT public.*
+             List of data types
+ Schema |         Name         | Description 
+--------+----------------------+-------------
+ public | public.line          | 
+ public | public.nummultirange | 
+ public | public.numrange      | 
+(3 rows)
+
+select 5::int4, '1.5'::text;
+ int4 | text 
+------+------
+    5 | 1.5
+(1 row)
+
+create type mm as (a int);
+CREATE TYPE
+create domain mm as text;
+ERROR:  type "mm" already exists
+create type mm as enum ('a');
+ERROR:  type "mm" already exists
+create type e1 as enum ('a');
+CREATE TYPE
+create domain e1 as int;
+ERROR:  type "e1" already exists
+create type e1 as (a int);
+ERROR:  type "e1" already exists
+create domain d1 as int;
+CREATE DOMAIN
+create type d1 as (a int);
+ERROR:  type "d1" already exists
+create type d1 as enum ('a');
+ERROR:  type "d1" already exists
+create type d1 as range (subtype = int4);
+ERROR:  type "d1" already exists

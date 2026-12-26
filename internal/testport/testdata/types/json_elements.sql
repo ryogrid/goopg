@@ -1,0 +1,16 @@
+create table t(id int, j jsonb, js json); insert into t values (1, '{"x": {"y": [1,2], "b": null}, "a": [5,6], "aa": 1.50}', '{"x": {"y": [1,2],  "b": null}, "a": [5,6], "x": 3}');
+select j->'x', j->>'x', j#>'{x}', j#>>'{x}', js->'x', js->>'x', js#>'{x}', js#>>'{x,y}', jsonb_extract_path(j, 'x'), jsonb_extract_path_text(j, 'x'), json_extract_path(js, 'x'), json_extract_path_text(js, 'x'), j['x'], (j['x'])::text, j['aa'], js->'a', js->0 from t;
+select (j->'x')::text, j['x'] = j->'x', j['x']::text = (j->'x')::text, jsonb_build_object('a', j['x']), j['x'] || '{"z": 1}', md5(j['x']::text) from t;
+select '5'::jsonb->1, '5'::json->0, '5'::jsonb#>'{0}', '5'::json#>'{0}', '5'::jsonb#>'{}', '"a"'::jsonb#>>'{}', '"a"'::json#>>'{}', '"a"'::json#>'{}', ' [1, 2] '::json#>'{}', ' "a" '::json#>'{}', 'null'::json#>>'{}', 'null'::jsonb#>>'{}';
+select '[1,[2,3]]'::jsonb#>'{ 1}', '[1,[2,3]]'::jsonb#>'{+1}', '[1,[2,3]]'::jsonb#>'{1,-1}', '[1,[2,3]]'::json#>'{ 1}', '[1,[2,3]]'::json#>'{+1}', '[1,[2,3]]'::json#>'{1,-1}', '[1,[2,3]]'::json#>'{1,-3}', '[1,[2,3]]'::jsonb#>'{1x}', '[1,[2,3]]'::json#>'{1 }', '[1,2]'::json#>'{""}', '[1,2]'::json#>'{99999999999}', '[1,2]'::json#>'{-2147483648}';
+select '{"a": 1, "a": {"b" : [ 1 , 2 ]}, "a": 3}'::json->'a', '{"a": 1, "a": {"b" : [ 1 , 2 ]}, "a": 3}'::json#>'{a,b}', '{"a": 1, "a": {"b" : [ 1 , 2 ]}}'::json->>'a', '{"a": 1, "a": null}'::json->>'a', '{"a": null, "a": 1}'::json->>'a','{"a": 1, "a": null}'::json->'a', '{"a":{"b":1},"a":{"b":null}}'::json#>>'{a,b}', '{"a":{"b":1},"a":{"b":null}}'::json#>'{a,b}';
+select '{"\u0061": "x\ny\u00e9\ud83d\ude00\"\\\/"}'::json->'a', '{"\u0061": "x\ny\u00e9\ud83d\ude00\"\\\/"}'::json->>'a', '{"\u0061": "x\ny\u00e9\ud83d\ude00\"\\\/"}'::jsonb->'a', '{"\u0061": "x\ny\u00e9\"\\\/"}'::jsonb->>'a';
+select '{"a": 1.500, "b": 1e5, "c": true, "d": false, "": 7}'::jsonb->'a', '{"b": 1e5}'::jsonb->'b', '{"b": 1e5}'::json->'b', '{"c": true}'::json->>'c', '{"": 7}'::json->'', '{"": 7}'::jsonb->'', '{"a": 1}'::json->0, '[1]'::json->'0', '[1]'::jsonb->>'0', '{"0": 5}'::jsonb#>'{0}';
+select '[ 1 , {"a" : 2 } , "x" ]'::json->1, '[ 1 , {"a" : 2 } , "x" ]'::json->>1, '[ 1 , {"a" : 2 } , "x" ]'::json->-1, '[ 1 , {"a" : 2 } , "x" ]'::json->>-1, '[]'::json->0, '[]'::jsonb->-1, '{}'::json->'a', '[null]'::json->0, '[null]'::json->>0, '[null]'::jsonb->0, '[null]'::jsonb->>0;
+select jsonb_extract_path('{"a": {"b": [1, 2]}}', 'a'), jsonb_extract_path('{"a": {"b": [1, 2]}}'), jsonb_extract_path_text('{"a": {"b": [1, 2]}}', 'a', 'b'), jsonb_extract_path('{"a": 1}', null), json_extract_path('{"a": {"b": [1,   2]}}', variadic array['a','b']), jsonb_extract_path('5', '0');
+select ('{"z": 1, "bb": {"y": 1, "cc": [1,2]}}'::jsonb->'bb')::text, ('[1, {"y": 1, "cc": [1,2]}]'::jsonb->1)::text, ('5'::jsonb)[0], ('5'::jsonb)['a'], ('[5]'::jsonb)['0'];
+select '{"a": 1}'::jsonb #> array['a', null], '{"a": "\u0000"}'::json->'a';
+select '{"a": "\u0000"}'::json->>'a';
+select '{"a": "\ud83d"}'::json->>'a';
+select '{"\ud83d": 1, "a": 2}'::json->>'a';
+select '{"a": {"b": 1}}'::jsonb #> array['a', null], '{"NULL": 1}'::json #> array[null]::text[], '{"a": {"b": 1}}'::jsonb #> array[array['a','b']], '{"a": {"b": 1}}'::jsonb #>> '{}'::text[];

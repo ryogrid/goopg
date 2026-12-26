@@ -104,7 +104,7 @@ func TestRecoveryTornPages(t *testing.T) {
 			if err := g.Init(); err != nil {
 				t.Fatal(err)
 			}
-			if err := g.AppendPostgresqlConf("bgwriter_delay = 10ms\nbgwriter_lru_maxpages = 1000\nautovacuum = off"); err != nil {
+			if err := g.AppendPostgresqlConf("shared_buffers = 1MB\nbgwriter_delay = 10ms\nbgwriter_lru_maxpages = 1000\nautovacuum = off"); err != nil {
 				t.Fatal(err)
 			}
 			if err := g.Start(); err != nil {
@@ -127,7 +127,8 @@ func TestRecoveryTornPages(t *testing.T) {
 					"INSERT INTO "+tab+" SELECT g*10, md5(g::text), 0 FROM generate_series(1, 90) g",
 					"CREATE INDEX "+tab+"_k ON "+tab+" (k)")
 			}
-			run("DELETE FROM vacuumed WHERE id % 20 = 0", "CREATE SEQUENCE sq")
+			run("DELETE FROM vacuumed WHERE id % 20 = 0", "CREATE SEQUENCE sq",
+				"CREATE TABLE filler (id int PRIMARY KEY, pad text)", "INSERT INTO filler SELECT g, repeat('x', 1900) FROM generate_series(1, 1000) g")
 			if err := g.Checkpoint(); err != nil {
 				t.Fatal(err)
 			}
@@ -159,7 +160,7 @@ func TestRecoveryTornPages(t *testing.T) {
 				files = append(files, coldStartScalar(t, ctx, g, "SELECT pg_relation_filepath('"+tab+"')"))
 			}
 			files = append(files, coldStartScalar(t, ctx, g, "SELECT pg_relation_filepath('ins_pkey')"))
-			// The background writer must have written changed pages of each.
+			// Changed pages of each must be on disk: other pages take their buffers.
 			for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 				missing := ""
 				torn := tearChangedPages(t, g.DataDir(), tc.oldHeader, true)
@@ -171,6 +172,7 @@ func TestRecoveryTornPages(t *testing.T) {
 				if missing == "" {
 					break
 				}
+				run("SET enable_seqscan = off; SELECT sum(length(pad)) FROM filler WHERE id > 0")
 				if time.Now().After(deadline) {
 					t.Fatalf("changed pages not written: %s", missing)
 				}

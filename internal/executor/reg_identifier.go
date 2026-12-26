@@ -11,6 +11,7 @@ import (
 	"github.com/goopg/goopg/internal/parser/analyzer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // Fixed-width 4-byte "object identifier" storage family.
@@ -440,11 +441,12 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 					return NewIntDatum(int64(d.OID)), nil
 				}
 			}
-			if oid, ok := userTypeOIDForName(ctx.Catalog, typeName); ok &&
+			spelled := typeLookupName(parser.ObjectName{Schema: schema, Name: typeName})
+			if oid, ok := userTypeOIDForName(ctx.Catalog, spelled); ok &&
 				userTypeOnPath(ctx, oid, schema) {
 				return NewIntDatum(int64(oid)), nil
 			}
-			if elem, isArray := strings.CutSuffix(typeName, "[]"); isArray {
+			if elem, isArray := strings.CutSuffix(spelled, "[]"); isArray {
 				elem = strings.TrimSpace(elem)
 				if oid, ok := userTypeOIDForName(ctx.Catalog, elem); ok && userTypeOnPath(ctx, oid, schema) {
 					if oid = parsefunc.NewCatalog(ctx.Catalog).TypeOID(catalog.Type{Name: elem, IsArray: true}); oid != 0 {
@@ -1008,6 +1010,13 @@ func regprocedureArglist(argTypes []catalog.RegprocArg, visible func(schema stri
 	args := make([]string, len(argTypes))
 	for i, a := range argTypes {
 		base, isArray := splitArraySuffix(a.Name)
+		visible := visible
+		if a.Schema != "" && a.Schema != "pg_catalog" {
+			base = strings.TrimPrefix(base, a.Schema+".")
+			if visible != nil && sqlkeywords.IsCatalogTypeName(base) {
+				visible = func(string) bool { return false }
+			}
+		}
 		// Deferral row 1351: a BARE `char` arg (stored OIDBpChar 1042 at CREATE)
 		// renders `character` (format_type_be's BPCHAROID switch case); OIDChar 18
 		// (quoted `"char"`) or 0 (builtin / pre-change routine) falls through to

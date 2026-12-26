@@ -204,6 +204,7 @@ type LogicalReceiver struct {
 	// uses them.
 	unflushed     []flushPos
 	flushedRemote uint64
+	statusDue     bool // a commit was applied since the last reply
 
 	// mu guards the per-iteration connection state and the
 	// terminal-close flag.
@@ -955,7 +956,7 @@ func (r *LogicalReceiver) streamLoop(ctx context.Context) error {
 	}
 	var flushPoll <-chan time.Time
 
-	frames := make(chan libpq.Frame, 4)
+	frames := make(chan libpq.Frame, 64)
 	errCh := make(chan error, 1)
 	readerCtx, cancelReader := context.WithCancel(ctx)
 	defer cancelReader()
@@ -1011,6 +1012,14 @@ func (r *LogicalReceiver) streamLoop(ctx context.Context) error {
 			}
 			if err := r.handleFrame(f); err != nil {
 				return err
+			}
+			// As LogicalRepApplyLoop, only when nothing more has come: a reply
+			// for each of many small transactions costs more than they do.
+			if r.statusDue && len(frames) == 0 {
+				r.statusDue = false
+				if r.reports() && r.statusMoved() {
+					_ = r.sendStatus()
+				}
 			}
 		case <-status.ticker.C:
 			if !status.due() {
@@ -1105,7 +1114,7 @@ func (r *LogicalReceiver) handleCopyData(payload []byte) error {
 				}
 			}
 		}
-		// Eagerly push a standby-status frame on commit so the
+		// Eagerly push (streamLoop) a standby-status frame on commit so the
 		// publisher's pg_stat_replication.{flush_lsn,replay_lsn}
 		// reflects the freshly applied LSN within one RTT. Without
 		// this the apply confirmation only reaches the publisher on
@@ -1114,8 +1123,8 @@ func (r *LogicalReceiver) handleCopyData(payload []byte) error {
 		// to converge. Send-error is swallowed: the next ticker tick
 		// retries, and the receiver's reconnect loop will surface
 		// hard link failures via the read side.
-		if advanced && r.reports() {
-			_ = r.sendStatus()
+		if advanced {
+			r.statusDue = true
 		}
 	case libpq.ReplMsgKeepalive:
 		ka := parsed.(*libpq.KeepaliveMessage)

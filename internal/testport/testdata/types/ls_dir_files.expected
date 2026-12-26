@@ -1,0 +1,35 @@
+-- The functions that list the files of one directory of the cluster.
+select * from pg_ls_tmpdir();
+ name | size | modification 
+------+------+--------------
+(0 rows)
+
+select count(*) from pg_ls_tmpdir((select oid from pg_tablespace where spcname = 'pg_default'));
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from pg_ls_tmpdir(1);
+ERROR:  tablespace with OID 1 does not exist
+explain (costs off) select name from pg_ls_tmpdir() where size > 0;
+          QUERY PLAN           
+-------------------------------
+ Function Scan on pg_ls_tmpdir
+   Filter: (size > 0)
+(2 rows)
+
+select count(*) > 0 as files, min(size) > 0 as sizes, count(modification) = count(*) as times,
+       count(*) filter (where name = 'archive_status') as directories
+from pg_ls_waldir();
+ files | sizes | times | directories 
+-------+-------+-------+-------------
+ t     | t     | t     |           0
+(1 row)
+
+select count(*) from pg_ls_archive_statusdir();
+ count 
+-------
+     0
+(1 row)
+

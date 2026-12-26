@@ -276,6 +276,9 @@ func (s *SlotDecoder) Run(ctx context.Context) error {
 			}
 			return fmt.Errorf("wal: slot %q decoder iterator: %w", s.slotName, err)
 		}
+		// A walsender that has decoded a switch as the last record is caught up
+		// with the flush position, which is the end of the segment.
+		rec.EndLSN = endOfRecord(rec, s.iter.segSize)
 		if s.gate != nil {
 			if err := s.gate(ctx, rec); err != nil {
 				return err

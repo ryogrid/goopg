@@ -1,0 +1,34 @@
+create table t (a int, b int);
+insert into t select i, i%3 from generate_series(1,2000) i;
+analyze t;
+-- PostgreSQL has planned a CTE that is read when it finds that the reader returns
+-- no rows: EXPLAIN shows it, and the query pays for it in the estimate.
+explain (costs off) with x as materialized (select a from t) select * from x where false;
+explain (costs off) with x as materialized (select a from t) select * from x join t using (a) where false;
+explain (costs off) with x as materialized (select a from t), y as materialized (select a from x) select * from y where false;
+explain (costs off) with x as materialized (select a from t) select * from t left join x on false;
+explain (costs off) with x as materialized (select a from t) select * from t left join x using (a) where x.a > 1 and x.a is null;
+explain (costs off) with x as materialized (select a from t) select a from t union all select a from x where false;
+explain (costs off) with x as materialized (select a from t) select a from x where false union all select a from x where false;
+explain (costs off) with x as materialized (select a from t) select count(*) from x where false;
+explain (costs off) with x as materialized (select a from t) select * from t, (select * from x where false) s;
+explain (costs off) with x as materialized (select a from t) select * from t where a = 1 and exists (select from x where false);
+explain (costs off) with x as materialized (select a from t) select * from x where null::bool order by a;
+explain (costs off) with x as (select a from t) select * from x x1, x x2 where false;
+explain (costs off) with x as (select a from t) select * from x where false;
+explain (analyze, costs off, timing off, summary off, buffers off) with x as materialized (select a from t) select * from x where false;
+explain (analyze, costs off, timing off, summary off, buffers off) with x as materialized (insert into t values (0, 0) returning a) select * from x where false;
+explain (costs off) select * from pg_ls_tmpdir();
+create view v as with x as materialized (select a from t) select a, 1 as z from x;
+explain (costs off) select * from v where false;
+explain (costs off) select * from t join v using (a) where false;
+explain (costs off) with x as materialized (select a from t) select * from x where false union select a from x;
+explain (costs off) with x as materialized (select a from t where b = (select 1)), y as materialized (select a from t) select * from t where a in (select a from x where false) or a in (select a from y);
+explain (analyze, costs off, timing off, summary off, buffers off) with x as materialized (select a from t where b = (select 1)) select * from x where false;
+explain (analyze, costs off, timing off, summary off, buffers off) with x as materialized (select a from t) select * from t left join x on false where t.a = 2;
+explain (costs off) with recursive r as (select 1 as a union all select a + 1 from r where a < 5) select * from r where false;
+explain (costs off) with x as materialized (select a from t) insert into t (a) select a from x where false;
+prepare p as with x as materialized (select a from t) select * from x where false;
+explain (costs off) execute p; execute p;
+explain (costs off) select * from (with x as materialized (select a from t) select count(*), a from x group by a) s join t using (a) where false;
+explain (costs off) with x as materialized (select a from t), y as materialized (select a, b from t) select * from t left join x on false join y using (b) where t.a > 1 order by y.a, x.a;

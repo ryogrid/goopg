@@ -142,8 +142,12 @@ func CastSQL(v *parser.CastExpr, operand string) string {
 	if dims != "" {
 		dims = "[" + dims
 	}
+	schema := v.Type.Schema
+	if i := strings.LastIndexByte(name, '.'); i > 0 && schema == "" && sqlkeywords.IsBuiltinTypeName(name[i+1:]) {
+		schema, name = name[:i], name[i+1:] // see sqlkeywords.QualifyTypeName
+	}
 	// Names with a space are the types of the grammar (double precision).
-	if v.Type.Schema != "" || !plainName(strings.ReplaceAll(name, " ", "_")) {
+	if schema != "" || !plainName(strings.ReplaceAll(name, " ", "_")) {
 		name = sqlkeywords.QuoteIdentifier(name)
 	}
 	if len(v.Typmods) > 0 {
@@ -158,8 +162,8 @@ func CastSQL(v *parser.CastExpr, operand string) string {
 			name += " with" + rest
 		}
 	}
-	if v.Type.Schema != "" {
-		name = sqlkeywords.QuoteIdentifier(v.Type.Schema) + "." + name
+	if schema != "" {
+		name = sqlkeywords.QuoteIdentifier(schema) + "." + name
 	}
 	return operand + "::" + name + dims
 }
@@ -227,16 +231,6 @@ func OtherExprSQL(e parser.Expr, sql func(parser.Expr) string) (string, bool) {
 		return "(" + v.Op.String() + " " + sql(v.Operand) + ")", true
 	case *parser.ExtractExpr:
 		return "EXTRACT(" + sqlkeywords.QuoteIdentifier(v.Field) + " FROM " + sql(v.Source) + ")", true
-	case *parser.SimilarToPattern:
-		s := "(" + sql(v.Left)
-		if v.Negate {
-			s += " NOT"
-		}
-		s += " SIMILAR TO " + sql(v.Pattern)
-		if v.Escape != nil {
-			s += " ESCAPE " + sql(v.Escape)
-		}
-		return s + ")", true
 	case *parser.FieldSelect:
 		return "(" + sql(v.Arg) + ")." + sqlkeywords.QuoteIdentifier(v.Field), true
 	case *parser.ArraySubscriptExpr:

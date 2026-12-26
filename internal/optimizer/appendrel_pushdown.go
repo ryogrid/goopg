@@ -293,8 +293,10 @@ func appendRelConjunctMovable(c Expr, out Schema, local bool) bool {
 			movable = false
 		default:
 			if plans := ExprSubplans(n); len(plans) > 0 {
-				if sub, ok := n.(*SubqueryExpr); ok && sub.IsNonCorrelated {
-					movable = movable && !planHasEscapingOuterRef(sub.Plan, 1)
+				sub, isScalar := n.(*SubqueryExpr)
+				array, isArray := n.(*ArraySubqueryExpr)
+				if isScalar && sub.IsNonCorrelated || isArray && array.IsNonCorrelated {
+					movable = movable && !planHasEscapingOuterRef(plans[0], 1)
 					return false
 				}
 				movable = movable && copiesForMember(n) && !planHasEscapingOuterRef(plans[0], 1)

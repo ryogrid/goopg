@@ -212,11 +212,17 @@ func (o *projectSetOp) expand(slot TupleSlot, ctx *Context) (func() (Row, error)
 	}
 	unnestResults := make([]unnestResult, len(o.plan.UnnestCols))
 	for k, uc := range o.plan.UnnestCols {
-		arrD, err := evalExpr(uc.ArrExpr, childRow, ctx)
+		var vals []Datum
+		arrD := NullDatum
+		var err error
+		if split, ok := uc.ArrExpr.(*optimizer.FuncCall); ok && uc.FuncName == "regexp_split_to_table" {
+			vals, err = evalRegexpSplitToTable(childRow, ctx, split.Args)
+		} else {
+			arrD, err = evalExpr(uc.ArrExpr, childRow, ctx)
+		}
 		if err != nil {
 			return nil, err
 		}
-		var vals []Datum
 		if !arrD.IsNull() {
 			// Use expandArrayDatum for multi-dimensional array flattening (PG semantics).
 			elems, err := unnestDatum(ctx, uc.ArrExpr, arrD)
@@ -252,22 +258,7 @@ func (o *projectSetOp) expand(slot TupleSlot, ctx *Context) (func() (Row, error)
 	}
 	regexpMatchesResults := make([]regexpMatchesResult, len(o.plan.RegexpMatchesCols))
 	for k, rc := range o.plan.RegexpMatchesCols {
-		sD, err := evalExpr(rc.StringExpr, childRow, ctx)
-		if err != nil {
-			return nil, err
-		}
-		patD, err := evalExpr(rc.PatternExpr, childRow, ctx)
-		if err != nil {
-			return nil, err
-		}
-		var flagsD Datum
-		if rc.FlagsExpr != nil {
-			flagsD, err = evalExpr(rc.FlagsExpr, childRow, ctx)
-			if err != nil {
-				return nil, err
-			}
-		}
-		vals, rmErr := evalRegexpMatchesSRF(sD, patD, flagsD)
+		vals, rmErr := evalRegexpMatchesSRF(childRow, ctx, []optimizer.Expr{rc.StringExpr, rc.PatternExpr, rc.FlagsExpr})
 		if rmErr != nil {
 			return nil, rmErr
 		}

@@ -230,6 +230,15 @@ func (r *resolver) expr(e optimizer.Expr) Node {
 		if x.IsNonCorrelated && !x.RowCompare && x.Plan != nil && len(x.Plan.Output()) == 1 {
 			return r.outer(x, int(reflect.ValueOf(x.Plan).Pointer()), x.Plan.Output()[0].Type)
 		}
+	case *optimizer.ArraySubqueryExpr:
+		if x.IsNonCorrelated && x.Plan != nil && len(x.Plan.Output()) == 1 {
+			of := x.Plan.Output()[0].Type
+			if of.IsArray || strings.HasSuffix(of.Name, "[]") {
+				break // goopg gives an array of arrays another type name
+			}
+			of.IsArray = true
+			return r.outer(x, int(reflect.ValueOf(x.Plan).Pointer()), of)
+		}
 	case *optimizer.CollateExpr:
 		arg := r.expr(x.Operand)
 		if arg.Type() != parsefunc.UnknownOID && r.c.TypCollation(arg.Type()) == 0 {
@@ -937,6 +946,16 @@ func (r *resolver) call(x *optimizer.FuncCall) Node {
 			parsefunc.Fail("hstore subscript")
 		}
 		return &SubscriptingRef{Base: Base{TypeOID: parsefunc.TextOID, TypeMod: -1}, Container: base.Type(), Expr: base, Upper: []Node{key}}
+	case optimizer.JSONBFetchFunc:
+		base, upper := r.expr(x.Args[0]), r.exprs(x.Args[1:])
+		for i, n := range upper {
+			if n.Type() == parsefunc.UnknownOID {
+				if upper[i] = r.coerceToTargetType(n, parsefunc.TextOID, -1, parsefunc.CoerceAssignment, ImplicitCast); upper[i] == nil {
+					parsefunc.Fail("jsonb subscript")
+				}
+			}
+		}
+		return &SubscriptingRef{Base: Base{TypeOID: base.Type(), TypeMod: -1}, Container: base.Type(), Expr: base, Upper: upper}
 	case "coalesce", "greatest", "least":
 		args := r.exprs(x.Args)
 		types := make([]uint32, len(args))

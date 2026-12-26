@@ -1,0 +1,157 @@
+-- the row types of tables in a schema that is not on search_path
+create schema s2;
+CREATE SCHEMA
+create table s2.path(p int, q int);
+CREATE TABLE
+create table s2.xpath(p int, q int);
+CREATE TABLE
+create type s2.json as (a int, b int);
+CREATE TYPE
+create type s2.jsonb as (a int, c s2.path);
+CREATE TYPE
+create type s2.xjson as (a int, c s2.xpath);
+CREATE TYPE
+select (null::s2.json).a;
+ a 
+---
+  
+(1 row)
+
+select ('(1,"(1,2)")'::s2.jsonb).a;
+ a 
+---
+ 1
+(1 row)
+
+select ('(1,"(1,2)")'::s2.jsonb).c;
+   c   
+-------
+ (1,2)
+(1 row)
+
+select (('(1,"(1,2)")'::s2.jsonb).c).p;
+ p 
+---
+ 1
+(1 row)
+
+select (('(1,"(1,2)")'::s2.xjson).c).p;
+ p 
+---
+ 1
+(1 row)
+
+select ('(1,"(1,2)")'::s2.xjson).c;
+   c   
+-------
+ (1,2)
+(1 row)
+
+create table t(h s2.json, i s2.jsonb, j s2.xjson); insert into t values ('(1,2)', '(1,"(1,2)")', '(1,"(1,2)")');
+CREATE TABLE
+INSERT 0 1
+select (h).a from t;
+ a 
+---
+ 1
+(1 row)
+
+select (i).a from t;
+ a 
+---
+ 1
+(1 row)
+
+select (i).c, (j).c from t;
+   c   |   c   
+-------+-------
+ (1,2) | (1,2)
+(1 row)
+
+create function f(x s2.xjson) returns int language plpgsql as $$ declare v s2.xpath := x.c; w s2.xpath; begin w := v; w.p := 7; return v.p + w.p; end $$;
+CREATE FUNCTION
+create function g(x s2.jsonb) returns int language plpgsql as $$ declare v s2.path := x.c; w s2.path; begin w := v; w.p := 7; return v.p + w.p; end $$;
+CREATE FUNCTION
+create function h(x s2.xpath) returns s2.xpath language plpgsql as $$ declare v s2.xpath[]; w s2.xpath; r record; begin v[1] := x; w := v[1]; r := x; w.p := x.p + w.q + r.p; return w; end $$;
+CREATE FUNCTION
+create function h(x s2.path) returns s2.path language plpgsql as $$ declare v s2.path[]; w s2.path; r record; begin v[1] := x; w := v[1]; r := x; w.p := x.p + w.q + r.p; return w; end $$;
+CREATE FUNCTION
+create function k(x s2.path) returns setof s2.path language plpgsql as $$ declare w s2.path%rowtype; z s2.path.p%type; begin w := x; return next w; z := 3; w.q := z; return next w; end $$;
+CREATE FUNCTION
+create function k(x s2.xpath) returns setof s2.xpath language plpgsql as $$ declare w s2.xpath%rowtype; z s2.xpath.p%type; begin w := x; return next w; z := 3; w.q := z; return next w; end $$;
+CREATE FUNCTION
+select f('(1,"(1,2)")'), g('(1,"(1,2)")');
+ f | g 
+---+---
+ 8 | 8
+(1 row)
+
+select h('(1,2)'::s2.path); select h('(1,2)'::s2.xpath);
+   h   
+-------
+ (4,2)
+(1 row)
+
+   h   
+-------
+ (4,2)
+(1 row)
+
+select * from k('(1,2)'::s2.path); select * from k('(1,2)'::s2.xpath);
+ p | q 
+---+---
+ 1 | 2
+ 1 | 3
+(2 rows)
+
+ p | q 
+---+---
+ 1 | 2
+ 1 | 3
+(2 rows)
+
+insert into s2.path values (1, 2); insert into s2.xpath values (1, 2);
+INSERT 0 1
+INSERT 0 1
+select h(p) from s2.path p; select h(p) from s2.xpath p; select p from s2.path p;
+ERROR:  function h(integer) does not exist
+LINE 1: select h(p) from s2.path p;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  function h(integer) does not exist
+LINE 1: select h(p) from s2.xpath p;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ p 
+---
+ 1
+(1 row)
+
+create view v as select '(1,2)'::s2.path as a, '(1,2)'::s2.xpath as b, null::s2.xpath as c;
+CREATE VIEW
+\d v
+                  View "public.v"
+ Column |   Type   | Collation | Nullable | Default 
+--------+----------+-----------+----------+---------
+ a      | s2.path  |           |          | 
+ b      | s2.xpath |           |          | 
+ c      | s2.xpath |           |          | 
+
+create type e as enum ('a', 'b');
+CREATE TYPE
+create function e1(e) returns text language plpgsql as $$ begin return 'x ' || $1; end $$;
+CREATE FUNCTION
+select e1('a');
+ e1  
+-----
+ x a
+(1 row)
+
+comment on type s2.xjson is 'c';
+COMMENT
+select obj_description('s2.xjson'::regtype);
+ obj_description 
+-----------------
+ c
+(1 row)
+

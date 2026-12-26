@@ -546,7 +546,7 @@ func multirangeElement(ctx *Context, name string) (string, bool) {
 	}
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
 		if rt, ok := im.LookupRangeTypeByMultirangeName(name, ctx.CurrentDatabaseOid); ok {
-			return rt.Name, true
+			return im.TypeReference(rt.NamespaceOID, rt.Name), true
 		}
 	}
 	return "", false

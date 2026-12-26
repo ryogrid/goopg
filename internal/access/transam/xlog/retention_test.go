@@ -188,10 +188,9 @@ func TestRemoveOldSegmentsClosesCachedHandle(t *testing.T) {
 
 // TestRemoveOldSegmentsRecyclesUpToMinWALSize confirms MinWALSize
 // caps how many of the newest obsolete segments get recycled
-// (zero-filled + renamed into a future slot) instead of unlinked,
-// and that the recycled file's content is genuinely zeroed rather
-// than the old segment's leftover WAL bytes (required for
-// decodeRecord's graceful-EOS heuristic -- see removeOldSegments).
+// (renamed into a future slot) instead of unlinked, and that the
+// file keeps its content: filling it took seconds on a busy disk while
+// all writers waited (P17-66).
 func TestRemoveOldSegmentsRecyclesUpToMinWALSize(t *testing.T) {
 	walDir := filepath.Join(t.TempDir(), "pg_wal")
 	const segSize = retentionTestSegSize
@@ -205,6 +204,18 @@ func TestRemoveOldSegmentsRecyclesUpToMinWALSize(t *testing.T) {
 	appendThroughSegment(t, w, segSize, 4)
 	if names := segmentNames(t, walDir); len(names) != 5 {
 		t.Fatalf("pre-recycle segment count = %d (%v), want 5", len(names), names)
+	}
+
+	if err := w.FlushUpTo(w.WrittenLSN()); err != nil {
+		t.Fatal(err)
+	}
+	old := map[string]bool{}
+	for _, segNo := range []uint64{1, 2} {
+		data, err := os.ReadFile(filepath.Join(walDir, formatSegmentName(segNo)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		old[string(data)] = true
 	}
 
 	// Keep segment 3 onward (segments 0,1,2 obsolete). MinWALSize=2
@@ -236,8 +247,7 @@ func TestRemoveOldSegmentsRecyclesUpToMinWALSize(t *testing.T) {
 		t.Fatalf("post-recycle segments = %v, want %v", got, want)
 	}
 
-	// The recycled slots must be genuinely zero-filled, not the
-	// donor segment's old WAL bytes.
+	// The recycled slots hold the donor segments' bytes.
 	for _, segNo := range []uint64{5, 6} {
 		data, err := os.ReadFile(filepath.Join(walDir, formatSegmentName(segNo)))
 		if err != nil {
@@ -246,10 +256,8 @@ func TestRemoveOldSegmentsRecyclesUpToMinWALSize(t *testing.T) {
 		if int64(len(data)) != segSize {
 			t.Fatalf("recycled segment %d size = %d, want %d", segNo, len(data), segSize)
 		}
-		for i, b := range data {
-			if b != 0 {
-				t.Fatalf("recycled segment %d byte %d = %#x, want zero (stale WAL content leaked through)", segNo, i, b)
-			}
+		if !old[string(data)] {
+			t.Fatalf("recycled segment %d does not have the content of segment 1 or 2", segNo)
 		}
 	}
 }

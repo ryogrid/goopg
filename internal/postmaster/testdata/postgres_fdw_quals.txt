@@ -1462,6 +1462,24 @@
 \where jsonb_array_length(jb) = 1
   ((jsonb_array_length(jb) = 1))
   ERROR 22023 cannot get array length of a non-array     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((jsonb_array_length(jb) = 1))
+\where jb['a'] = '1'
+  (((jb['a'::text]) = '1'::jsonb))
+  = 1|2
+\where jb['a'][1] = '1'
+  (((jb['a'::text][1]) = '1'::jsonb))
+  
+\where jb[t][c1] IS NULL
+  (((jb[t][c1]) IS NULL))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where jb[t || 'x'] = '1'
+  (((jb[(t || 'x')]) = '1'::jsonb))
+  
+\where jb['a'::varchar] = '1'
+  (((jb['a'::text]) = '1'::jsonb))
+  = 1|2
+\where (jb->'a')['b'] = '1'
+  local
+  
 \where e = 'foo'
   local
   = 1|2 = 3|1

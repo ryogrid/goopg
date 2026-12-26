@@ -114,12 +114,14 @@ func dummyRelResult(n Node) Node {
 			}
 		}
 	}
-	return &Result{
+	dummy := &Result{
 		pos:           n.Pos(),
 		Targets:       targets,
 		OneTimeFilter: &BooleanConst{pos: n.Pos(), Value: false},
 		schema:        schema,
 	}
+	keepDroppedCTEs(dummy, n)
+	return dummy
 }
 
 // constantOutputExprs returns the source expression of each output of a

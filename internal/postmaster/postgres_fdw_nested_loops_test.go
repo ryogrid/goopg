@@ -2,6 +2,7 @@ package postmaster
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -11,6 +12,7 @@ import (
 func TestPostgresFdwNestedLoops(t *testing.T) {
 	remote := regexp.MustCompile(`(?m)^(s[12]: .*|\(\d+ times\))(\n|$)`)
 	runFdwScriptTest(t, "testdata/postgres_fdw_nested_loops", nil, func(reply string) string {
-		return remote.ReplaceAllString(tidyFdwPartitionwise(reply), "")
+		// A line of the remote log at the end leaves its line break, or not.
+		return strings.TrimRight(remote.ReplaceAllString(tidyFdwPartitionwise(reply), ""), "\n")
 	})
 }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -257,11 +258,6 @@ func (m *Manager) PrefetchBlock(rel RelFileNode, blk BlockNumber, buf []byte) (A
 	if err != nil {
 		return nil, err
 	}
-	// f.nBlocks() takes r.mu. Reading f.nblocks bare here was a dormant data
-	// race against relFile.extend's r.nblocks++ (E-19 design §4.1a, the second
-	// unnumbered finding) — dormant only because PrefetchBlock had no
-	// production caller. E-19 S3 gives it one on every look-ahead block, so
-	// the race would have gone hot.
 	if blk >= f.nBlocks() {
 		return preCompletedHandle{err: ErrShortRead}, nil
 	}
@@ -329,9 +325,9 @@ func (m *Manager) WriteBlockAIO(rel RelFileNode, blk BlockNumber, buf []byte) (A
 	if err != nil {
 		return nil, err
 	}
-	if blk >= f.nblocks {
+	if blk >= f.nBlocks() {
 		return preCompletedHandle{
-			err: fmt.Errorf("WriteBlockAIO %s blk %d: out of range (nblocks=%d)", f.path, blk, f.nblocks),
+			err: fmt.Errorf("WriteBlockAIO %s blk %d: out of range (nblocks=%d)", f.path, blk, f.nBlocks()),
 		}, nil
 	}
 	off := int64(blk) * BlockSize
@@ -370,23 +366,17 @@ func (m *Manager) WriteBlockAIO(rel RelFileNode, blk BlockNumber, buf []byte) (A
 // no real IO happened.
 var ErrWritebackUnsupported = errors.New("storage: writeback hint unsupported on this platform")
 
-// SyncFileRangeHint issues a kernel write-behind hint (sync_file_range(2)
-// on Linux) covering rel's whole current file extent, asking the kernel to
-// start flushing rel's dirty page-cache pages to disk without blocking the
-// caller and without the metadata sync fsync(2) would also perform. This
-// mirrors upstream's pg_flush_data / ScheduleBufferTagForWriteback +
-// IssuePendingWritebacks (postgres/src/backend/storage/file/fd.c,
-// storage/buffer/bufmgr.c), simplified to one call per (context,
-// threshold-crossing) event over the file's current extent rather than
-// upstream's coalesced multi-range WritebackContext — see
-// docs/design/0122-0003-explain-format-xml-yaml.md "writeback" section.
-func (m *Manager) SyncFileRangeHint(rel RelFileNode) error {
-	rel = rel.Canonical()
-	f, err := m.relFile(rel)
-	if err != nil {
-		return err
+// SyncFileRangeHint is mdwriteback: it asks the kernel to start writing the
+// blocks from first on to the disk, without waiting for it and without a promise
+// of durability. A file that is not open is left alone, it may be dropped.
+func (m *Manager) SyncFileRangeHint(rel RelFileNode, first BlockNumber, nblocks int) error {
+	m.mu.Lock()
+	f, ok := m.files[rel.Canonical()]
+	m.mu.Unlock()
+	if !ok {
+		return os.ErrNotExist
 	}
-	return syncFileRangeHint(f.f)
+	return syncFileRangeHint(f.f, int64(first)*BlockSize, int64(nblocks)*BlockSize)
 }
 
 // ReadBlock reads block #blk of rel into buf. buf must be exactly
@@ -809,12 +799,12 @@ func (m *Manager) relFileForTruncate(rel RelFileNode) (*relFile, bool, error) {
 	f := &relFile{
 		f:              osFile,
 		path:           path,
-		nblocks:        BlockNumber(st.Size() / BlockSize),
 		rel:            rel,
 		checksums:      m.cfg.ChecksumsEnabled,
 		ignoreChecksum: m.cfg.IgnoreChecksumFailure,
 		onChecksumFail: m.cfg.OnChecksumFailure,
 	}
+	f.nblocks.Store(uint32(st.Size() / BlockSize))
 	m.files[rel] = f
 	return f, true, nil
 }
@@ -847,12 +837,12 @@ func (m *Manager) relFile(rel RelFileNode) (*relFile, error) {
 	f := &relFile{
 		f:              osFile,
 		path:           path,
-		nblocks:        BlockNumber(st.Size() / BlockSize),
 		rel:            rel,
 		checksums:      m.cfg.ChecksumsEnabled,
 		ignoreChecksum: m.cfg.IgnoreChecksumFailure,
 		onChecksumFail: m.cfg.OnChecksumFailure,
 	}
+	f.nblocks.Store(uint32(st.Size() / BlockSize))
 	m.files[rel] = f
 	return f, nil
 }
@@ -965,10 +955,12 @@ func (r *relFile) checksummedForWrite(blk BlockNumber, buf []byte) []byte {
 }
 
 type relFile struct {
-	mu      sync.Mutex
-	f       *os.File
-	path    string
-	nblocks BlockNumber
+	mu   sync.Mutex
+	f    *os.File
+	path string
+	// nblocks changes under mu only. It is read without mu, so that a session
+	// that asks for the size does not wait for the I/O of others.
+	nblocks atomic.Uint32
 
 	// rel identifies this file for OnChecksumFailure callbacks.
 	rel RelFileNode
@@ -1097,7 +1089,7 @@ func (r *relFile) readBlocks(first BlockNumber, bufs [][]byte) (int, error) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if first >= r.nblocks {
+	if first >= r.nBlocks() {
 		return 0, ErrShortRead
 	}
 	n, err := preadvAt(r.f, bufs, int64(first)*BlockSize)
@@ -1189,7 +1181,7 @@ func (r *relFile) readBlock(blk BlockNumber, buf []byte) error {
 	defer unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if blk >= r.nblocks {
+	if blk >= r.nBlocks() {
 		return ErrShortRead
 	}
 	off := int64(blk) * BlockSize
@@ -1209,8 +1201,8 @@ func (r *relFile) writeBlock(blk BlockNumber, buf []byte) error {
 	defer unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if blk >= r.nblocks {
-		return fmt.Errorf("write %s blk %d: out of range (nblocks=%d)", r.path, blk, r.nblocks)
+	if blk >= r.nBlocks() {
+		return fmt.Errorf("write %s blk %d: out of range (nblocks=%d)", r.path, blk, r.nBlocks())
 	}
 	off := int64(blk) * BlockSize
 	written := r.checksummedForWrite(blk, buf)
@@ -1228,7 +1220,7 @@ func (r *relFile) writeBlock(blk BlockNumber, buf []byte) error {
 func (r *relFile) extend(buf []byte) (BlockNumber, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	blk := r.nblocks
+	blk := r.nBlocks()
 	off := int64(blk) * BlockSize
 	written := r.checksummedForWrite(blk, buf)
 	n, err := r.f.WriteAt(written, off)
@@ -1238,7 +1230,7 @@ func (r *relFile) extend(buf []byte) (BlockNumber, error) {
 	if n != BlockSize {
 		return InvalidBlockNumber, fmt.Errorf("extend %s: short %d of %d", r.path, n, BlockSize)
 	}
-	r.nblocks++
+	r.nblocks.Add(1)
 	recordIOTrace(BufferTag{Rel: r.rel, Block: blk}, "postExtend", written)
 	return blk, nil
 }
@@ -1264,7 +1256,7 @@ func (r *relFile) extendBatch(buf []byte, n int) (BlockNumber, error) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	first := r.nblocks
+	first := r.nBlocks()
 	off := int64(first) * BlockSize
 	if r.checksums {
 		// big is freshly allocated and not shared, so set each block's
@@ -1284,7 +1276,7 @@ func (r *relFile) extendBatch(buf []byte, n int) (BlockNumber, error) {
 	if w != len(big) {
 		return InvalidBlockNumber, fmt.Errorf("extendBatch %s: short %d of %d", r.path, w, len(big))
 	}
-	r.nblocks += BlockNumber(n)
+	r.nblocks.Add(uint32(n))
 	for i := 0; i < n; i++ {
 		recordIOTrace(BufferTag{Rel: r.rel, Block: first + BlockNumber(i)}, "postExtendBatch", big[i*BlockSize:(i+1)*BlockSize])
 	}
@@ -1292,15 +1284,11 @@ func (r *relFile) extendBatch(buf []byte, n int) (BlockNumber, error) {
 }
 
 func (r *relFile) nBlocks() BlockNumber {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.nblocks
+	return BlockNumber(r.nblocks.Load())
 }
 
 func (r *relFile) sync() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.f.Sync()
+	return r.f.Sync() // without mu: reads and extensions go on meanwhile
 }
 
 func (r *relFile) truncateToZero() error {
@@ -1309,7 +1297,7 @@ func (r *relFile) truncateToZero() error {
 	if err := r.f.Truncate(0); err != nil {
 		return fmt.Errorf("truncate %s: %w", r.path, err)
 	}
-	r.nblocks = 0
+	r.nblocks.Store(0)
 	return nil
 }
 
@@ -1324,7 +1312,7 @@ func (r *relFile) truncateTo(n BlockNumber) error {
 	if err := r.f.Truncate(int64(n) * BlockSize); err != nil {
 		return fmt.Errorf("truncate %s to %d blocks: %w", r.path, n, err)
 	}
-	r.nblocks = n
+	r.nblocks.Store(uint32(n))
 	return nil
 }
 

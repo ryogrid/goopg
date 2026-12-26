@@ -357,16 +357,16 @@ func (d *foreignDDL) memberByAddress(a catalog.ObjectAddress) *memberObject {
 		}
 	case pgTypeRelOID:
 		if t, ok := d.im.LookupDomainByOID(a.OID); ok {
-			return d.namedType(t.Name)
+			return d.namedType(spelledUserType(d.im, t.NamespaceOID, t.Name))
 		}
 		if t, ok := d.im.LookupEnumByOID(a.OID); ok {
-			return d.namedType(t.Name)
+			return d.namedType(spelledUserType(d.im, t.NamespaceOID, t.Name))
 		}
 		if t, ok := d.im.LookupCompositeTypeByOID(a.OID); ok {
-			return d.namedType(t.Name)
+			return d.namedType(spelledUserType(d.im, t.NamespaceOID, t.Name))
 		}
 		if t, ok := d.im.LookupRangeTypeByOID(a.OID); ok {
-			return d.namedType(t.Name)
+			return d.namedType(spelledUserType(d.im, t.NamespaceOID, t.Name))
 		}
 	}
 	return nil
@@ -472,7 +472,7 @@ func (o *ddlOp) namedMembers(d *foreignDDL, stmt parser.Stmt, must bool) (out []
 			}
 		case "type", "domain":
 			missing = undefinedObject("type \"%s\" does not exist", n.String())
-			if m = d.namedType(n.Name); m != nil {
+			if m = d.namedType(typeLookupName(n)); m != nil {
 				if n.Schema != "" && m.schema != n.Schema {
 					m = nil
 				} else if must && kind == "domain" && !strings.HasPrefix(m.sql, "DOMAIN") {
