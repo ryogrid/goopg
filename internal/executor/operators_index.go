@@ -312,6 +312,8 @@ type indexScanOp struct {
 
 	plan *optimizer.IndexScan
 	ctx  *Context
+	// early is the condition of the Filter above, nil if that evaluates it alone.
+	early *indexEarlyQual
 	// enumTypes[i] is non-nil when Table.Columns[i] is a user-defined enum,
 	// resolved ONCE in openPrep. Before this existed, Next() asked the
 	// catalog per column PER ROW — 17.94% of TPC-H CPU on a schema with no
@@ -540,6 +542,9 @@ func (o *indexScanOp) openPrep(ctx *Context) error {
 	} else {
 		o.enumTypes = nil
 		o.colInfo = nil
+	}
+	if o.early != nil {
+		o.early.open(ctx, o.colInfo, o.enumTypes != nil)
 	}
 	// The TID batch keeps its capacity across Open/Close (M0122-0012 slice
 	// 81): a parameterised inner scan under a lateral join is closed and
@@ -1560,11 +1565,17 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 			survivorBound = o.deformBound
 		}
 		var decErr error
-		if survivorBound < len(cols) {
+		rejected, from, off := false, 0, 0
+		if o.early != nil {
+			rejected, from, off, decErr = o.early.rejects(o, &tuple, int(tuple.Header.Infomask2&storage.HeapNattsMask))
+		}
+		if rejected || decErr != nil {
+			// nothing more to decode
+		} else if survivorBound < len(cols) || from > 0 {
 			// Tuple-decompose + range-decode by name: there is NO HeapTuple
 			// range helper, so natts comes from Infomask2 at this site.
 			natts := int(tuple.Header.Infomask2 & storage.HeapNattsMask)
-			_, decErr = decodeRowRangeInfo(o.scanRow, cols, o.colInfo, tuple.Data, tuple.Bitmap, natts, nil, o.arrayStyle, 0, survivorBound, 0)
+			_, decErr = decodeRowRangeInfo(o.scanRow, cols, o.colInfo, tuple.Data, tuple.Bitmap, natts, nil, o.arrayStyle, from, survivorBound, off)
 			poisonDeformTail(o.scanRow, survivorBound)
 		} else {
 			natts2 := int(tuple.Header.Infomask2 & storage.HeapNattsMask)
@@ -1574,6 +1585,17 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 		o.ctx.Pool.Unpin(slot)
 		if decErr != nil {
 			return nil, unreadableTuple(o.heapRel, storage.ItemPointer{Block: ptr.Block, Offset: actualSlot}, decErr)
+		}
+		if rejected {
+			if err := o.ssiRead(tuple.Header.Xmin, tuple.Header.Xmax, ptr.Block, actualSlot); err != nil {
+				return nil, err
+			}
+			if o.early.rejected++; o.early.rejected&0xFFF == 0 && o.ctx.Ctx != nil {
+				if err := o.ctx.Ctx.Err(); err != nil {
+					return nil, statementCanceled(err)
+				}
+			}
+			continue
 		}
 		row := o.scanRow
 		// Convert KindString enum column values to KindEnum (sort order) so
@@ -1641,16 +1663,7 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 		// structure to an already-committed writer and must abort the scan
 		// mid-statement (40001). The heap page RLock/pin was already released
 		// above (after the decode), so just propagate the error.
-		if o.hashBucketScan {
-			// Conflict-out only: the bucket-grain SIREAD on the index (Open)
-			// covers the phantom; a heap tuple SIREAD here would coarsen to a
-			// heap-page lock and re-introduce the different-bucket false positive
-			// (design 0118-0099). The write-before-read same-bucket edge still
-			// forms via this conflict-out against the in-flight inserter's xmin.
-			if err := ssiConflictOutTupleRead(o.ctx, tuple.Header.Xmin, tuple.Header.Xmax); err != nil {
-				return nil, err
-			}
-		} else if err := ssiRecordTupleRead(o.ctx, o.heapRel, ptr.Block, actualSlot, tuple.Header.Xmin, tuple.Header.Xmax); err != nil {
+		if err := o.ssiRead(tuple.Header.Xmin, tuple.Header.Xmax, ptr.Block, actualSlot); err != nil {
 			return nil, err
 		}
 		if !keepRow {
@@ -1683,6 +1696,20 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 		assertRowShapeInline("indexScanOp", o.slot.schema, len(o.slot.row))
 		return &o.slot, nil
 	}
+}
+
+// ssiRead is the SSI hook for a visible tuple that was read, also for one that the
+// condition rejects.
+func (o *indexScanOp) ssiRead(xmin, xmax storage.TransactionID, block storage.BlockNumber, off uint16) error {
+	if o.hashBucketScan {
+		// Conflict-out only: the bucket-grain SIREAD on the index (Open)
+		// covers the phantom; a heap tuple SIREAD here would coarsen to a
+		// heap-page lock and re-introduce the different-bucket false positive
+		// (design 0118-0099). The write-before-read same-bucket edge still
+		// forms via this conflict-out against the in-flight inserter's xmin.
+		return ssiConflictOutTupleRead(o.ctx, xmin, xmax)
+	}
+	return ssiRecordTupleRead(o.ctx, o.heapRel, block, off, xmin, xmax)
 }
 
 func (o *indexScanOp) Close() error {

@@ -640,6 +640,7 @@ type filterOp struct {
 	// slice 40).
 	predExprs exprTreeSlab
 	predIdx   int32
+	early     *indexEarlyQual // set if an index scan below judges pred first
 }
 
 func newFilterOp(plan *optimizer.Filter, child Operator) *filterOp {
@@ -647,6 +648,7 @@ func newFilterOp(plan *optimizer.Filter, child Operator) *filterOp {
 	if plan.Predicate != nil {
 		o.predIdx = o.predExprs.buildQual(plan.Predicate, nil)
 	}
+	o.early = earlyQualFor(plan.Predicate, child)
 	return o
 }
 
@@ -663,7 +665,12 @@ func (o *filterOp) Open(ctx *Context) error {
 }
 func (o *filterOp) Schema() optimizer.Schema        { return o.child.Schema() }
 func (o *filterOp) Close() error                    { return o.child.Close() }
-func (o *filterOp) setFilterRemoveCounter(p *int64) { o.filterRemoved = p }
+func (o *filterOp) setFilterRemoveCounter(p *int64) {
+	o.filterRemoved = p
+	if o.early != nil {
+		o.early.removed = p
+	}
+}
 
 func (o *filterOp) Next() (TupleSlot, error) {
 	rejected := 0
@@ -684,6 +691,9 @@ func (o *filterOp) Next() (TupleSlot, error) {
 			// DML / utility ops surface (nil, nil) for "advance
 			// done, no row to surface" — propagate without eval.
 			return nil, nil
+		}
+		if o.early != nil && o.early.judged {
+			return slot, nil
 		}
 		var v Datum
 		if len(o.predExprs) > 0 && o.predIdx != noExpr {
