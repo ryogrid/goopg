@@ -8718,6 +8718,13 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 	if s, ok := stats[statSrc]; ok && s != nil && s.loops == 0 {
 		// explain.c ExplainNode: an instrumented node that never looped
 		// prints ` (never executed)` instead of its actuals. Every path that
+	// A Subquery Scan has no operator of its own; it returns the rows of its input.
+	for sq, ok := statSrc.(*optimizer.SubqueryScan); ok && stats[sq] == nil; sq, ok = statSrc.(*optimizer.SubqueryScan) {
+		statSrc = sq.Child
+		for p, ok := statSrc.(*optimizer.Project); ok && stats[p] == nil; p, ok = statSrc.(*optimizer.Project) {
+			statSrc = p.Child
+		}
+	}
 		// executes a node files into its record (M0122-0021 slices 1-3), so a
 		// zero-loop record is a node that did not run: an untaken branch,
 		// an inner the outer never reached.
