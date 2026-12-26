@@ -367,15 +367,11 @@ type Pool struct {
 	bgwriterFlushAfterBlocks   atomic.Int32
 	backendFlushAfterBlocks    atomic.Int32
 
-	// pendingCheckpointFlushBlocks / pendingBgwriterFlushBlocks /
-	// pendingBackendFlushBlocks count pages written by each context since
-	// its last writeback hint, mirroring upstream's WritebackContext
-	// pending-block accounting (bufmgr.c's IssuePendingWritebacks),
-	// simplified to a single running counter rather than upstream's
-	// per-relation-segment coalesced range list (see writeback.go).
-	pendingCheckpointFlushBlocks atomic.Int64
-	pendingBgwriterFlushBlocks   atomic.Int64
-	pendingBackendFlushBlocks    atomic.Int64
+	// The blocks that each context has written since its last write-back
+	// (WritebackContext).
+	checkpointWriteback writebackContext
+	bgwriterWriteback   writebackContext
+	backendWriteback    writebackContext
 
 	// sharedCheckpointWritebackCount / sharedBgwriterWritebackCount /
 	// sharedBackendWritebackCount back pg_stat_io's writeback column for
@@ -2173,7 +2169,7 @@ func (p *Pool) evictVictim(victimIdx int, wasDirty bool, oldTag BufferTag, claim
 		return flushErr
 	}
 	p.sharedWrittenCount.Add(1)
-	p.accountBackendWrite(oldTag.Rel)
+	p.accountBackendWrite(oldTag)
 	return nil
 }
 
@@ -3207,6 +3203,12 @@ func (p *Pool) FlushAllPaced(pacer func(progress float64) error) error {
 
 // flushBatch flushes a batch of dirty slots.
 func (p *Pool) flushBatch(slots []*Slot, tags []BufferTag) error {
+	var written []BufferTag
+	defer func() { // after the unlocking below
+		for _, tag := range written {
+			p.accountCheckpointerWrite(tag)
+		}
+	}()
 	for _, s := range slots {
 		s.contentMu.RLock()
 	}
@@ -3315,7 +3317,7 @@ func (p *Pool) flushBatch(slots []*Slot, tags []BufferTag) error {
 				}
 			}
 			p.sharedCheckpointWrittenCount.Add(1)
-			p.accountCheckpointerWrite(tags[i].Rel)
+			written = append(written, tags[i])
 		}
 	}
 	return nil
@@ -3430,7 +3432,12 @@ func (p *Pool) WriteDirtyPages(maxPages int) int {
 
 // writeDirtySlot writes slot idx if it still holds tag, is dirty and is not
 // pinned. It reports whether it wrote the page.
-func (p *Pool) writeDirtySlot(idx int, tag BufferTag) bool {
+func (p *Pool) writeDirtySlot(idx int, tag BufferTag) (written bool) {
+	defer func() {
+		if written { // after the unlocking below
+			p.accountBgwriterWrite(tag)
+		}
+	}()
 	s := &p.slots[idx]
 	s.contentMu.RLock()
 	defer s.contentMu.RUnlock()
@@ -3455,7 +3462,6 @@ func (p *Pool) writeDirtySlot(idx int, tag BufferTag) bool {
 		}
 	}
 	p.sharedBgwriterWrittenCount.Add(1)
-	p.accountBgwriterWrite(tag.Rel)
 	return true
 }
 

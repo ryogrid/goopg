@@ -366,23 +366,17 @@ func (m *Manager) WriteBlockAIO(rel RelFileNode, blk BlockNumber, buf []byte) (A
 // no real IO happened.
 var ErrWritebackUnsupported = errors.New("storage: writeback hint unsupported on this platform")
 
-// SyncFileRangeHint issues a kernel write-behind hint (sync_file_range(2)
-// on Linux) covering rel's whole current file extent, asking the kernel to
-// start flushing rel's dirty page-cache pages to disk without blocking the
-// caller and without the metadata sync fsync(2) would also perform. This
-// mirrors upstream's pg_flush_data / ScheduleBufferTagForWriteback +
-// IssuePendingWritebacks (postgres/src/backend/storage/file/fd.c,
-// storage/buffer/bufmgr.c), simplified to one call per (context,
-// threshold-crossing) event over the file's current extent rather than
-// upstream's coalesced multi-range WritebackContext — see
-// docs/design/0122-0003-explain-format-xml-yaml.md "writeback" section.
-func (m *Manager) SyncFileRangeHint(rel RelFileNode) error {
-	rel = rel.Canonical()
-	f, err := m.relFile(rel)
-	if err != nil {
-		return err
+// SyncFileRangeHint is mdwriteback: it asks the kernel to start writing the
+// blocks from first on to the disk, without waiting for it and without a promise
+// of durability. A file that is not open is left alone, it may be dropped.
+func (m *Manager) SyncFileRangeHint(rel RelFileNode, first BlockNumber, nblocks int) error {
+	m.mu.Lock()
+	f, ok := m.files[rel.Canonical()]
+	m.mu.Unlock()
+	if !ok {
+		return os.ErrNotExist
 	}
-	return syncFileRangeHint(f.f)
+	return syncFileRangeHint(f.f, int64(first)*BlockSize, int64(nblocks)*BlockSize)
 }
 
 // ReadBlock reads block #blk of rel into buf. buf must be exactly
