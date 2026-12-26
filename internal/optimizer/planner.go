@@ -433,6 +433,7 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	if !plain {
 		node = rewriteExistsToAny(node)
 		node = lowerSubPlanParams(node, &mustPlanState(cat).params)
+		keepSubPlanRows(node, plannerSet.subPlanCosts())
 		attachPartitionPruning(node, cat)
 	}
 	// B-01c APPLYING half, slice (b): narrow the upper sites whose stamped
@@ -12892,7 +12893,7 @@ func resolveInSubqueryAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (E
 	}
 	op, inner = coerceAnySublink(op, inner)
 	return &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp,
-		Plan: inner, Subquery: x.Subquery, IsNonCorrelated: !planHasOuterRef(inner)}, nil
+		Plan: inner, Subquery: x.Subquery, IsNonCorrelated: !planHasOuterRef(inner), cp: ctx.settings.subPlanCosts()}, nil
 }
 
 // walkExpr visits every function call of ONE query level in e: it descends
@@ -19366,6 +19367,7 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 			return nil, err
 		}
 		out.Operand, inner = coerceAnySublink(out.Operand, inner)
+		out.cp = ctx.settings.subPlanCosts()
 		out.Plan = inner
 		// Subquery: see ExistsExpr.Subquery (M0142-0008a-3i-route-a step 1).
 		out.Subquery = x.Subquery

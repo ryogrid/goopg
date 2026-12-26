@@ -376,6 +376,9 @@ type InExpr struct {
 	// non-correlated, or an unlowered shape still on the stack path.
 	ParParam []int
 	Args     []Expr
+	// cp has the settings of the statement that decide whether the subquery is
+	// hashed and, if it is not, whether its rows are kept. nil: the defaults.
+	cp *costParams
 }
 
 func (e *InExpr) Pos() int { return e.pos }

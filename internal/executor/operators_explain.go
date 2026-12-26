@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/executor/hashsize"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/utils/adt/cash"
 	"github.com/goopg/goopg/internal/parser"
@@ -128,7 +127,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		shown := explainPruned(o.plan.Child, ctx, stats)
 
 		var b strings.Builder
-		walkPlanAnalyze(&b, shown, 0, &o.rows, opts, stats, ctx.SubPlanStats, ctx.MemoizeStats, ctx.HashJoinStats, ctx.GatherLaunched, ctx.GatherWorkerStats, ctx.SortStats, ctx.SortWorkerStats, ctx.MemoizeWorkerStats, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(shown, ctx))
+		walkPlanAnalyze(&b, shown, 0, &o.rows, opts, stats, ctx.SubPlanStats, ctx.MemoizeStats, ctx.HashJoinStats, ctx.GatherLaunched, ctx.GatherWorkerStats, ctx.SortStats, ctx.SortWorkerStats, ctx.MemoizeWorkerStats, o.plan.RtableSize, explainStatementEnv(shown, ctx))
 		o.showNames(ctx)
 		if explainStructuredFormat(opts.Format) {
 			o.structure(ctx, opts, summary, planNs, execNs)
@@ -153,7 +152,7 @@ func (o *explainOp) Open(ctx *Context) error {
 	// summary_set ? summary : analyze; ExplainOnePlan, explain.c:624).
 	plainSummary := opts.Set.Summary && opts.Summary
 	var b strings.Builder
-	walkPlan(&b, shown, 0, &o.rows, opts, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(shown, ctx))
+	walkPlan(&b, shown, 0, &o.rows, opts, o.plan.RtableSize, explainStatementEnv(shown, ctx))
 	o.showNames(ctx)
 	if explainStructuredFormat(opts.Format) {
 		o.structure(ctx, opts, plainSummary, o.plan.PlanningNs, 0)
@@ -399,8 +398,8 @@ func (o *explainOp) Close() error { return nil }
 // `(rows=N)` is only appended when opts.Costs is true (the PG
 // default). `EXPLAIN (COSTS OFF) ...` therefore renders bare
 // node labels, matching upstream `COSTS OFF` output.
-func walkPlan(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, hashMem int64, rtableSize int, env ...explainEnv) {
-	reg := &subPlanReg{cte: collectCTEHoist(n), hashMemLimit: hashMem}
+func walkPlan(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, rtableSize int, env ...explainEnv) {
+	reg := &subPlanReg{cte: collectCTEHoist(n)}
 	if len(env) > 0 {
 		reg.explainEnv = env[0]
 	}
@@ -5107,10 +5106,6 @@ type subPlanReg struct {
 	// the loop's merged row (M0146-0012a), so subPlanEntry.paramOwner takes
 	// this node; nothing else reads it.
 	paramRow optimizer.Node
-	// hashMemLimit is the session's hash_mem in bytes (work_mem *
-	// hash_mem_multiplier), which decides whether a SubPlan renders as
-	// `hashed` (subPlanUsesHashTable). 0 means unknown: the defaults.
-	hashMemLimit int64
 	// cte holds the CTE bodies lifted out of their reference sites for this
 	// render, so a multiply-referenced CTE prints once as a `CTE <name>`
 	// section instead of once per reference (M0125-0049). Shared with the
@@ -6793,7 +6788,7 @@ func belowRelabel(e optimizer.Expr) optimizer.Expr {
 // column, ANDed, as the testexpr does. NOT IN is the boolean NOT above it.
 // M0146-0002g.
 func formatSubPlanInExprPG(x *optimizer.InExpr, reg *subPlanReg, qualify bool, operand, op, quant string) string {
-	hashed := subPlanUsesHashTable(x, reg)
+	hashed := subPlanUsesHashTable(x)
 	ref := subPlanNameHashed(reg, x, x.Plan, hashed)
 	if hashed {
 		ref = "hashed " + ref
@@ -6815,31 +6810,9 @@ func formatSubPlanInExprPG(x *optimizer.InExpr, reg *subPlanReg, qualify bool, o
 	return s
 }
 
-// subPlanUsesHashTable is subplan_is_hashable (subselect.c) for the shapes
-// goopg's executor hashes (evalInHashProbe): an uncorrelated ANY sublink
-// over a single operand with plain equality, whose estimated result —
-// rows × (MAXALIGN(width) + MAXALIGN(SizeofHeapTupleHeader)) — fits in
-// hash_mem. PG never hashes an ALL sublink.
-func subPlanUsesHashTable(x *optimizer.InExpr, reg *subPlanReg) bool {
-	if x == nil || x.Plan == nil || !x.IsNonCorrelated || x.AllOp || x.NotEqualAny ||
-		(x.AnyOp != 0 && x.AnyOp != parser.OpEq) || !hashedSubPlanEnabled() {
-		return false
-	}
-	if row, isRow := x.Operand.(*optimizer.RowExpr); isRow && len(row.Elems) > 1 &&
-		!x.UnknownEqFalse {
-		// A row-operand IN hashes only for the EXISTS→ANY conversions'
-		// two-valued licence (evalRowHashProbe); a parser-written
-		// (a,b) IN (...) keeps the linear path and is never `hashed`.
-		return false
-	}
-	rows, _, _, width := explainCostFields(x.Plan, optimizer.EstimateRows(x.Plan))
-	maxAlign := func(n int) int { return (n + 7) &^ 7 }
-	size := float64(rows) * float64(maxAlign(width)+maxAlign(23))
-	limit := hashsize.HashMemLimit(0, 0)
-	if reg != nil && reg.hashMemLimit > 0 {
-		limit = reg.hashMemLimit
-	}
-	return size <= float64(limit)
+// subPlanUsesHashTable reports a `hashed SubPlan`.
+func subPlanUsesHashTable(x *optimizer.InExpr) bool {
+	return x != nil && x.Plan != nil && optimizer.SubPlanIsHashed(x) && hashedSubPlanEnabled()
 }
 
 // formatThroughInlinedCTE renders a column of a transparent inlined CTE
@@ -6907,15 +6880,6 @@ func cteBodyKeptAsSubquery(n optimizer.Node) bool {
 		}
 	}
 	return false
-}
-
-// explainHashMem is the session's hash_mem in bytes, the limit
-// subPlanUsesHashTable compares against.
-func explainHashMem(ctx *Context) int64 {
-	if ctx == nil {
-		return 0
-	}
-	return hashsize.HashMemLimit(ctx.WorkMem, ctxHashMemMultiplier(ctx))
 }
 
 // formatInExprPG renders an InExpr — a sublink form through
@@ -8596,8 +8560,8 @@ func schemaColumnNames(n optimizer.Node) []string {
 // `(actual time=startup..total rows=R loops=L)` suffix pulled
 // from the instrumentation table. Loops > 0 means the operator
 // ran at least once. Total time is in milliseconds.
-func walkPlanAnalyze(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, stats nodeStatsTable, spStats map[optimizer.Expr]*SubPlanSiteStats, memoStats map[*optimizer.Memoize]*MemoizeStats, hashStats map[*optimizer.Join]*HashJoinStats, gatherLaunched gatherLaunchedTable, workerStats workerNodeStatsTable, sortStats map[*optimizer.Sort]SortStat, sortWorkers map[*optimizer.Sort][]SortStat, memoWorkers map[*optimizer.Memoize][]MemoizeStats, hashMem int64, rtableSize int, env ...explainEnv) {
-	reg := &subPlanReg{cte: collectCTEHoist(n), hashMemLimit: hashMem}
+func walkPlanAnalyze(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, stats nodeStatsTable, spStats map[optimizer.Expr]*SubPlanSiteStats, memoStats map[*optimizer.Memoize]*MemoizeStats, hashStats map[*optimizer.Join]*HashJoinStats, gatherLaunched gatherLaunchedTable, workerStats workerNodeStatsTable, sortStats map[*optimizer.Sort]SortStat, sortWorkers map[*optimizer.Sort][]SortStat, memoWorkers map[*optimizer.Memoize][]MemoizeStats, rtableSize int, env ...explainEnv) {
+	reg := &subPlanReg{cte: collectCTEHoist(n)}
 	if len(env) > 0 {
 		reg.explainEnv = env[0]
 	}

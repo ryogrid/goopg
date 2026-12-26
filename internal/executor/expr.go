@@ -9649,8 +9649,6 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	// bundle stage S1b). Only a NON-empty list makes the result NULL.
 	// The subquery therefore must run even for NULL operands; the cost
 	// is bounded by the sublink result caches and, later, the S2 handles.
-	operandNull := operand.IsNull()
-
 	if x.Plan == nil && operand.Kind == KindString && ctx != nil {
 		if ctx.lastInText != x {
 			if c := ctx.inListConsts[x]; c != nil && c.text != nil {
@@ -9661,10 +9659,20 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			return ctx.lastInTextItems.probe(operand, x.Negated), nil
 		}
 	}
+	if x.Plan != nil && x.IsNonCorrelated && ctx != nil && ctx.subPlanStat(x).tooBig {
+		return inSubPlanRows(x, operand, slot, ctx)
+	}
 	values, itemBP, itemLit, litList, err := inListItems(x, slot, ctx)
 	if err != nil {
 		return Datum{}, err
 	}
+	return inValues(x, operand, values, itemBP, itemLit, litList, ctx)
+}
+
+// inValues compares operand with the values of IN, ANY or ALL. litList is set for a list
+// that is the same for all rows.
+func inValues(x *optimizer.InExpr, operand Datum, values []Datum, itemBP []int64, itemLit []bool, litList *inListConst, ctx *Context) (Datum, error) {
+	operandNull := operand.IsNull()
 	opBP := declaredBpcharTypmod(x.Operand)
 	opLit := isUnknownOperand(x.Operand)
 	if operandNull {
@@ -9869,15 +9877,11 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 	defer pop()
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 
-	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)
+	next, done, err := sublinkRows(x, rowOp, leftElems, ctx)
 	if err != nil {
 		return Datum{}, err
 	}
-	if err := op.Open(ctx); err != nil {
-		_ = op.Close()
-		return Datum{}, err
-	}
-	defer func() { _ = op.Close() }()
+	defer done()
 
 	// bpchar metadata per column (M0146): the operand element's declared
 	// type from the row constructor, the inner column's from the subplan
@@ -9898,14 +9902,13 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 	records := recordPairs(ctx, rowOp.Elems, x.Plan)
 	sawNullRow := false
 	for {
-		innerSlot, err := op.Next()
+		rightRow, err := next()
 		if err == EOF {
 			break
 		}
 		if err != nil {
 			return Datum{}, err
 		}
-		rightRow := slotRow(innerSlot)
 		if len(rightRow) != nCols {
 			return Datum{}, &ExecError{
 				Code: "42601",
@@ -10473,7 +10476,7 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 			}
 			pop()
 			if cacheable {
-				ctx.subqCachePut(cacheKey, scoped, out)
+				ctx.keepInValues(x, stat, cacheKey, scoped, out)
 			}
 			return out, nil
 		}

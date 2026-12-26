@@ -57,7 +57,7 @@ func planHashedExists(body *parser.SelectStmt, negated bool, parent *resolveCont
 		}
 		operand = row
 	}
-	return &InExpr{pos: body.Pos(), Operand: operand, Negated: negated, Plan: inner, IsNonCorrelated: true, UnknownEqFalse: true}
+	return &InExpr{pos: body.Pos(), Operand: operand, Negated: negated, Plan: inner, IsNonCorrelated: true, UnknownEqFalse: true, cp: parent.settings.subPlanCosts()}
 }
 
 // readsPlannedCTE reports whether body reads a WITH query. The references of one are
