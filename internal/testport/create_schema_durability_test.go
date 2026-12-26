@@ -25,7 +25,9 @@ package testport
 // Design doc: docs/design/0110-0012-create-schema-wal-durability.md.
 
 import (
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -409,6 +411,19 @@ func TestPort_EnumSurvivesRestart(t *testing.T) {
 		t.Fatalf("DROP TYPE: %v", err)
 	}
 
+	// So many labels at one place use up the precision of float4, and all
+	// labels get new positions.
+	if err := runSQLSimple(t, c, "CREATE TYPE b21d_many AS ENUM ('a', 'z')"); err != nil {
+		t.Fatalf("CREATE b21d_many: %v", err)
+	}
+	for i := range 30 {
+		if err := runSQLSimple(t, c, fmt.Sprintf("ALTER TYPE b21d_many ADD VALUE 'n%d' AFTER 'a'", i)); err != nil {
+			t.Fatalf("ADD VALUE %d: %v", i, err)
+		}
+	}
+	const labels = "SELECT enum_range(NULL::b21d_many)::text"
+	order := queryScalar(t, c, labels)
+
 	if err := c.Stop(cluster.ShutdownFast); err != nil {
 		t.Fatalf("stop cluster: %v", err)
 	}
@@ -416,6 +431,9 @@ func TestPort_EnumSurvivesRestart(t *testing.T) {
 		t.Fatalf("restart cluster: %v", err)
 	}
 
+	if got := queryScalar(t, c, labels); got != order || !strings.HasPrefix(got, "{a,n29,n28,") {
+		t.Fatalf("labels %s, before the restart %s", got, order)
+	}
 	if got := queryScalar(t, c, "SELECT 'happy'::b21d_mood"); got != "happy" {
 		t.Fatalf("post-restart enum cast = %q, want happy (enum not reloaded)", got)
 	}

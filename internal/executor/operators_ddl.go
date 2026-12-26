@@ -24367,19 +24367,33 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 	if s.AddValue == "" {
 		return nil // unmodelled ALTER TYPE variant — no-op
 	}
+	orders := map[uint32]float64{}
+	if et, ok := cat.LookupEnum(s.Name, o.ctx.CurrentDatabaseOid); ok {
+		for _, ev := range et.Values {
+			orders[ev.OID] = ev.SortOrder
+		}
+	}
 	skipped, err := cat.AddEnumValueResult(s.Name, s.AddValue, s.IfNotExists, s.Before, s.After, o.ctx.CurrentDatabaseOid)
 	if err == nil {
 		// B2.1d: journal the new label as a pg_enum heap INSERT.
 		if !skipped && catalogHeapSyncAvailable(o.ctx) {
 			if et, ok := cat.LookupEnum(s.Name, o.ctx.CurrentDatabaseOid); ok && et.TempOwner == "" {
 				for _, ev := range et.Values {
-					if ev.Label == s.AddValue {
-						if writeEnumLabelRow(o.ctx, et, ev) == nil {
-							mirrorEnumCatalogFiles(o.ctx)
+					was, old := orders[ev.OID]
+					if old && was == ev.SortOrder {
+						continue
+					}
+					if old { // RenumberEnumType
+						if err := o.ctx.MaterializeWriterXID(); err != nil {
+							return err
 						}
-						break
+						deleteEnumLabelRowByOID(o.ctx, ev.OID, o.ctx.Tx.XID)
+					}
+					if err := writeEnumLabelRow(o.ctx, et, ev); err != nil {
+						return err
 					}
 				}
+				mirrorEnumCatalogFiles(o.ctx)
 			}
 		}
 		if skipped {
