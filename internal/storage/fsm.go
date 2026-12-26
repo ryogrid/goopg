@@ -299,12 +299,10 @@ func (f *FSM) recordFreeSpace(rel RelFileNode, blk BlockNumber, freeBytes uint16
 	f.treeLocked(key).record(blk, heapFree)
 	pages := f.pages[key]
 	if need := int(blk) + 1; need > len(pages) {
-		// review/260831 ST-5: one growth step, not one append per block. A
-		// VACUUM or an extension that jumps to a high block number used to
-		// walk every intervening index.
-		grown := make([]uint16, need)
-		copy(grown, pages)
-		pages = grown
+		// One growth step, also for a jump to a high block number, with room
+		// for more: a load adds page after page, and a copy of the array for
+		// each of them took a fifth of the CPU time of the load.
+		pages = append(pages, make([]uint16, need-len(pages))...)
 		f.pages[key] = pages
 	}
 	old := pages[blk]

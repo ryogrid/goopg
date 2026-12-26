@@ -809,6 +809,12 @@ func BuildDefaultRegistry() *Registry {
 	// writer flushes per tick. 0 stops the writes. Default 100
 	// mirrors upstream's bgwriter_lru_maxpages GUC (M0048-0003).
 	r.MustRegister(NewVariable(Variable{
+		Name: "bgwriter_lru_multiplier", Type: TypeReal, BootVal: "2",
+		MinVal: 0.0, MaxVal: 10.0,
+		Context: ContextSigHup,
+		Scope:   ScopeServer,
+	}))
+	r.MustRegister(NewVariable(Variable{
 		Name: "bgwriter_lru_maxpages", Type: TypeInt, BootVal: "100",
 		MinVal: 0, MaxVal: math.MaxInt32 / 2, // guc_tables.c: same limit as shared_buffers
 		Context: ContextSigHup, // PGC_SIGHUP (guc_tables.c); reloaded via Runtime.ApplyWriterSettings

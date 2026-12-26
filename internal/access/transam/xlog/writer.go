@@ -2632,7 +2632,7 @@ func (s *state) removeOldSegments(keepLSN uint64, distanceEstimateBytes, complet
 	defer func() {
 		// Makes the renames and removals durable. Not under writeMu: it can
 		// take long on a busy disk.
-		if changed {
+		if changed && !s.cfg.FsyncDisabled {
 			_ = syncDir(s.cfg.WALDir)
 		}
 	}()
@@ -2937,8 +2937,11 @@ func (s *state) createSegment(finalPath string) (err error) {
 	defer os.Remove(tmpPath)
 	if s.cfg.Preallocate {
 		err = preallocateSegment(tf, s.cfg.SegmentSize)
-	} else if err = tf.Truncate(s.cfg.SegmentSize); err == nil { // wal_init_zero = off
-		err = tf.Sync()
+	} else { // wal_init_zero = off
+		err = tf.Truncate(s.cfg.SegmentSize)
+	}
+	if err == nil && !s.cfg.FsyncDisabled { // pg_fsync does nothing with fsync = off
+		err = syncNewSegment(tf)
 	}
 	if cerr := tf.Close(); err == nil {
 		err = cerr
@@ -2962,8 +2965,14 @@ func (s *state) createSegment(finalPath string) (err error) {
 		s.walBufferCounters.segmentsPreallocated.Add(1)
 		s.walBufferCounters.preallocatedBytes.Add(s.cfg.SegmentSize)
 	}
+	if s.cfg.FsyncDisabled {
+		return nil
+	}
 	return syncDir(s.cfg.WALDir)
 }
+
+// syncNewSegment is a variable for the tests.
+var syncNewSegment = (*os.File).Sync
 
 // RemoveTempSegments removes the segments that a crashed server had not finished
 // (RemoveTempXlogFiles), also those with the names of older versions. No writer
@@ -2985,7 +2994,7 @@ func RemoveTempSegments(walDir string) error {
 	return nil
 }
 
-// preallocateSegment zero-fills f to size and fsyncs it. Mirrors
+// preallocateSegment zero-fills f to size; the caller syncs it. Mirrors
 // upstream's XLogFileInitInternal zero-write loop. The simple
 // loop is portable across filesystems; posix_fallocate is a
 // follow-up optimisation.
@@ -3002,9 +3011,6 @@ func preallocateSegment(f *os.File, size int64) error {
 			return fmt.Errorf("wal: preallocate %s: %w", f.Name(), err)
 		}
 		written += n
-	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("wal: preallocate fsync %s: %w", f.Name(), err)
 	}
 	return nil
 }

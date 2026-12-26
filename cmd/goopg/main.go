@@ -1004,7 +1004,14 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		}
 		// The walwriter and bgwriter re-read their PGC_SIGHUP settings on a
 		// reload (M0122-0008); before this they were boot-time only.
+		lruMult := 2.0
+		if v, ok := registry.Get("bgwriter_lru_multiplier"); ok {
+			if f, err := strconv.ParseFloat(v.Display(), 64); err == nil {
+				lruMult = f
+			}
+		}
 		rt.ApplyWriterSettings(initdb.WriterSettings{
+			BgwriterLRUMult:      lruMult,
 			WalWriterDelay:       time.Duration(intGUC(registry, "wal_writer_delay", 200)) * time.Millisecond,
 			WalWriterFlushAfter:  walWriterFlushAfterBytes(registry),
 			CommitDelayUs:        int64(intGUC(registry, "commit_delay", 0)),
