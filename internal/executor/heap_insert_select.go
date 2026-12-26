@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"math"
 
 	"github.com/goopg/goopg/internal/storage"
@@ -137,4 +138,31 @@ func selectFSMCandidatePage(
 		return 0, false
 	}
 	return best, true
+}
+
+// filledByOthers reports whether addErr says that other sessions have filled
+// page. A new page is unlocked for a moment after the extension, and they find
+// it as the last page of the relation or in the FSM. The caller then looks for
+// a page again, as RelationGetBufferForTuple does ("goto loop", hio.c). A tuple
+// that does not fit on an empty page is an error.
+func filledByOthers(page storage.Page, addErr error) bool {
+	return errors.Is(addErr, storage.ErrNoSpaceInPage) &&
+		int(storage.MustHeader(page).Lower()) > storage.SizeOfPageHeaderData
+}
+
+// checkFilledByOthers is filledByOthers for a caller that has released the
+// page: an error if the page that did not take the tuple is empty.
+func checkFilledByOthers(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber) error {
+	slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
+	if err != nil {
+		return err
+	}
+	slot.Lock()
+	filled := filledByOthers(slot.Page(), storage.ErrNoSpaceInPage)
+	slot.Unlock()
+	ctx.Pool.Unpin(slot)
+	if !filled {
+		return &ExecError{Code: "XX000", Message: "freshly extended page did not accept tuple"}
+	}
+	return nil
 }

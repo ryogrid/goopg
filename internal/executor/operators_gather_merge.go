@@ -55,6 +55,8 @@ type gmSource struct {
 
 // gatherMergeOp implements planner.GatherMerge.
 type gatherMergeOp struct {
+	scripted bool // a test: the children are not plans and have no scan
+
 	plan       *optimizer.GatherMerge
 	ctx        *Context
 	schema     optimizer.Schema
@@ -301,7 +303,9 @@ func (o *gatherMergeOp) Open(ctx *Context) error {
 		if o.wantCTIDs {
 			markSortWantCTIDs(child)
 		}
-		o.attachAll(child)
+		if err := o.divide(child); err != nil && n > 0 && !o.scripted {
+			return err
+		}
 		if err := child.Open(ctx); err != nil {
 			_ = child.Close()
 			return parallelLeaderOpenError(o.group, err)
@@ -368,7 +372,9 @@ func (o *gatherMergeOp) runWorker(idx int, wctx *Context) error {
 	if o.wantCTIDs {
 		markSortWantCTIDs(child)
 	}
-	o.attachAll(child)
+	if err := o.divide(child); err != nil && !o.scripted {
+		return err
+	}
 	defer func() { _ = child.Close() }()
 	if err := child.Open(wctx); err != nil {
 		return err

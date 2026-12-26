@@ -647,7 +647,7 @@ func pullUpExistsBody(ex *ExistsExpr, negated bool, parent *resolveContext, cat 
 	if negated {
 		jointype = parser.JoinAnti
 	}
-	sub = reduceBodyJoins(sub, nil, cat)
+	sub = reduceBodyJoins(sub, false, cat)
 	why := "body-not-flat"
 	if mode == pullupFlat && sublinkBodyIsSimpleIn(sub, cat) {
 		var pb *jtPulledBody
@@ -733,7 +733,7 @@ func pullUpFlatExistsBody(sub *parser.SelectStmt, negated bool, parent *resolveC
 	var where Expr
 	if sub.Where != nil {
 		var err error
-		where, err = resolveExpr(sub.Where, bodyCtx)
+		where, err = resolveExpr(reduceInBodies(sub.Where, cat), bodyCtx)
 		if err != nil {
 			return nil, "where-not-resolvable", false
 		}
@@ -777,33 +777,134 @@ func pullUpFlatExistsBody(sub *parser.SelectStmt, negated bool, parent *resolveC
 }
 
 // reduceBodyJoins makes inner joins of the outer joins in the FROM clause of a sublink's
-// body whose rows without a partner its WHERE clause refuses, or the comparison of in,
-// the IN that has the body, since a NULL is equal to nothing.
-func reduceBodyJoins(sub *parser.SelectStmt, in *InExpr, cat catalog.Catalog) *parser.SelectStmt {
+// body whose rows without a partner its WHERE clause refuses. With equals each of its
+// outputs is compared by = where it is used, and a NULL is equal to nothing.
+func reduceBodyJoins(sub *parser.SelectStmt, equals bool, cat catalog.Catalog) *parser.SelectStmt {
 	conds := splitParserConjuncts(sub.Where, nil)
-	if in != nil && !in.NotEqualAny && !in.AllOp && (in.AnyOp == parser.OpUnknown || in.AnyOp == parser.OpEq) && isStrictOp(parser.OpEq, nil, nil, nil, cat) {
+	if equals && isStrictOp(parser.OpEq, nil, nil, nil, cat) {
 		for _, t := range sub.Targets {
 			if t.Expr != nil {
 				conds = append(slices.Clip(conds), parser.NewIsNullExpr(t.Expr.Pos(), t.Expr, true))
 			}
 		}
 	}
-	from, changed := slices.Clone(sub.FromExprs), false
-	for i, item := range from {
-		if len(item.Joins) == 0 || len(conds) == 0 {
-			continue
-		}
-		// An anti join needs its IS NULL test no more; the plan of the body sees to that.
-		if r, anti := reduceOuterJoins(item, andParserConjuncts(conds), cat); len(anti) == 0 {
-			from[i], changed = r, true
-		}
-	}
+	from, changed := reduceFromJoins(sub.FromExprs, conds, cat)
 	if !changed {
 		return sub
 	}
 	out := *sub
 	out.FromExprs = from
 	return &out
+}
+
+// reduceInBodies is reduceBodyJoins for each `x IN (SELECT ...)` that has to be true for
+// the condition e to be. The body is planned by itself first, where a FULL JOIN could be
+// one that cannot be executed.
+func reduceInBodies(e parser.Expr, cat catalog.Catalog) parser.Expr {
+	conds, changed := splitParserConjuncts(e, nil), false
+	for i, c := range conds {
+		in, ok := c.(*parser.InExpr)
+		if !ok || !equalsBody(in) || !sublinkBodyIsPlain(in.Subquery, cat) {
+			continue
+		}
+		if sub := reduceBodyJoins(in.Subquery, true, cat); sub != in.Subquery {
+			cp := *in
+			cp.Subquery = sub
+			conds[i], changed = &cp, true
+		}
+	}
+	if !changed {
+		return e
+	}
+	return andParserConjuncts(conds)
+}
+
+// reduceFromJoins is reduceOuterJoins for a FROM clause below conds, and for its
+// simple subqueries, which PostgreSQL has pulled up before.
+func reduceFromJoins(items []parser.FromExpr, conds []parser.Expr, cat catalog.Catalog) ([]parser.FromExpr, bool) {
+	from, changed := slices.Clone(items), false
+	for i := range from {
+		item := &from[i]
+		if len(item.Joins) > 0 && len(conds) > 0 {
+			// An anti join needs its IS NULL test no more; the plan of the body sees to that.
+			if r, anti := reduceOuterJoins(*item, andParserConjuncts(conds), cat); len(anti) == 0 && joinTypesDiffer(*item, r) {
+				*item, changed = r, true
+			}
+		}
+		item.Joins = slices.Clone(item.Joins)
+		joins := make([]*parser.JoinExpr, len(item.Joins))
+		for k := range item.Joins {
+			joins[k] = &item.Joins[k]
+		}
+		for pos := range len(joins) + 1 {
+			rv := &item.Base
+			if pos > 0 {
+				rv = &joins[pos-1].Right
+			}
+			if rv.Subquery == nil {
+				continue
+			}
+			// The conditions that a row of the operand has to fulfil to be seen above:
+			// up to the join that can replace it by NULLs, that one's included.
+			nulls := nullingJoin(joins, pos)
+			var above []parser.Expr
+			if nulls == len(joins) {
+				above = slices.Clip(conds)
+			}
+			for k := max(pos-1, 0); k < len(joins) && k <= nulls; k++ {
+				if joins[k].Type == parser.JoinInner || k == nulls && joins[k].Type != parser.JoinFull {
+					above = splitParserConjuncts(joins[k].On, above)
+				}
+			}
+			var in []parser.FromExpr
+			var ok bool
+			if group, grouped := rv.GroupedJoin(); grouped {
+				in, ok = reduceFromJoins([]parser.FromExpr{group}, above, cat)
+			} else {
+				in, ok = reduceSubqueryJoins(*rv, above, cat)
+			}
+			if ok {
+				own := *rv.Subquery
+				own.FromExprs = in
+				rv.Subquery, changed = &own, true
+			}
+		}
+	}
+	return from, changed
+}
+
+// reduceSubqueryJoins is reduceFromJoins for the FROM clause of the subquery rv below the
+// conditions above on its outputs.
+func reduceSubqueryJoins(rv parser.RangeVar, above []parser.Expr, cat catalog.Catalog) ([]parser.FromExpr, bool) {
+	body, ok := simpleDerivedPullupBody(parser.FromExpr{Base: rv}, cat)
+	if !ok {
+		// One of its operands is not simple.
+		if body = rv.Subquery; !sublinkBodyIsPlain(body, cat) {
+			return nil, false
+		}
+	}
+	conds := splitParserConjuncts(body.Where, nil)
+	if rel, ok := bodyRel(rv.Alias, rv.Columns, body); ok {
+		for _, c := range conditionsOn(above, []chainRel{rel}) {
+			conds = append(slices.Clip(conds), c.in)
+		}
+	}
+	return reduceFromJoins(body.FromExprs, conds, cat)
+}
+
+// joinTypesDiffer compares an item with what reduceOuterJoins made of it.
+func joinTypesDiffer(a, b parser.FromExpr) bool {
+	for i, j := range a.Joins {
+		if j.Type != b.Joins[i].Type || j.NoMatch != b.Joins[i].NoMatch {
+			return true
+		}
+		if in, ok := j.Right.GroupedJoin(); ok {
+			if out, _ := b.Joins[i].Right.GroupedJoin(); joinTypesDiffer(in, out) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // pullUpDerivedLinks makes a sublink's body, a simple SELECT, one leaf: the subquery
@@ -2182,7 +2283,7 @@ func pullUpAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, ps P
 	// only pull_up_subqueries later decides whether to flatten it. A body
 	// goopg cannot flatten therefore enters the search as that subquery RTE:
 	// one derived leaf.
-	sub := reduceBodyJoins(in.Subquery, in, cat)
+	sub := in.Subquery // see reduceInBodies
 	if mode == pullupFlat && sublinkBodyIsSimpleIn(sub, cat) {
 		if pb, _, ok := pullUpFlatAnyBody(in, sub, parent, cat, ps, depth); ok {
 			return pb, "", true
@@ -2213,7 +2314,7 @@ func pullUpFlatAnyBody(in *InExpr, sub *parser.SelectStmt, parent *resolveContex
 	var where Expr
 	if sub.Where != nil {
 		var err error
-		where, err = resolveExpr(sub.Where, bodyCtx)
+		where, err = resolveExpr(reduceInBodies(sub.Where, cat), bodyCtx)
 		if err != nil {
 			return nil, "any-where-not-resolvable", false
 		}

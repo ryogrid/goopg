@@ -69,6 +69,8 @@ func (t queueTID) stamp(s *MaterializedSlot) {
 
 // gatherOp implements planner.Gather.
 type gatherOp struct {
+	scripted bool // a test: the children are not plans and have no scan
+
 	plan   *optimizer.Gather
 	ctx    *Context
 	schema optimizer.Schema
@@ -207,51 +209,6 @@ func (o *gatherOp) Schema() optimizer.Schema { return o.schema }
 // ANALYZE renders as PG's `Workers Launched:`. It can be lower than
 // WorkersPlanned once the cluster-wide cap is honoured (P6).
 func (o *gatherOp) WorkersLaunched() int { return o.launched }
-
-// collectBitmapScans walks an operator tree and collects all bitmapHeapScanOp
-// nodes into dst.
-// Follows the same explicit-type-switch pattern as collectShareableJoins.
-func collectBitmapScans(op Operator, dst *[]*bitmapHeapScanOp) {
-	switch x := op.(type) {
-	case *bitmapHeapScanOp:
-		*dst = append(*dst, x)
-	case *filterOp:
-		collectBitmapScans(x.child, dst)
-	case *projectOp:
-		collectBitmapScans(x.child, dst)
-	case *sortOp:
-		collectBitmapScans(x.child, dst)
-	case *incrementalSortOp:
-		collectBitmapScans(x.child, dst)
-	case *aggregateOp:
-		collectBitmapScans(x.child, dst)
-	case *instrumentedOp:
-		collectBitmapScans(x.inner, dst)
-	case *setOp:
-		// M0140-0006c-2: descend both branches so this collection and the
-		// plan-side gate (HasBitmapScan, via parallelChildren) agree on
-		// what sits under a SetOp. bitmapPrebuildTargets re-collects per
-		// branch to attribute each bitmap to its own leaf claim set; this
-		// flat walk only decides whether ANY bitmap sits below.
-		collectBitmapScans(x.left, dst)
-		collectBitmapScans(x.right, dst)
-	case *joinOp:
-		if probeSideIsLeft(x.plan) {
-			collectBitmapScans(x.left, dst)
-		} else {
-			collectBitmapScans(x.right, dst)
-		}
-	case *nestedLoopIndexJoinOp:
-		// M0142-0005a: descend the partial OUTER only — the bitmap a
-		// driving scan under it needs is leader-prebuilt and page-claimed;
-		// the re-probed inner takes no claim. A non-capable shape
-		// contributes nothing: the claim walks refuse it, so it never
-		// reaches workers.
-		if optimizer.NestedLoopIndexJoinIsPartialCapable(x.plan) {
-			collectBitmapScans(x.outer, dst)
-		}
-	}
-}
 
 // prebuildHashJoins publishes shared hash tables on ctx for the duration of
 // this Gather. The leader's own child tree reads them from ctx directly, which
@@ -398,7 +355,9 @@ func (o *gatherOp) Open(ctx *Context) error {
 		}
 		// The leader takes blocks from the same allocator as the workers —
 		// it is a peer, not an extra full scan.
-		o.attachAll(child)
+		if err := o.divide(child); err != nil && n > 0 && !o.scripted {
+			return err
+		}
 		if err := child.Open(ctx); err != nil {
 			_ = child.Close()
 			return parallelLeaderOpenError(o.group, err)
@@ -424,7 +383,9 @@ func (o *gatherOp) runWorker(idx int, wctx *Context) error {
 	// one, and that copies the row and its arena payloads (the queue is an
 	// ownership boundary), so the worker's tree may borrow.
 	markScanBorrowChain(child)
-	o.attachAll(child)
+	if err := o.divide(child); err != nil && !o.scripted {
+		return err
+	}
 	defer func() { _ = child.Close() }()
 	if err := child.Open(wctx); err != nil {
 		return err

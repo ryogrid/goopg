@@ -986,7 +986,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			rel.cols = append(rel.cols, e)
 		}
 		if where := c.where(cat); where != nil && !c.placed {
-			q, err := resolveExpr(canonicalizeQual(where), bodyCtx)
+			q, err := resolveExpr(reduceInBodies(canonicalizeQual(where), cat), bodyCtx)
 			if err != nil {
 				return nil, nil, nil, false
 			}

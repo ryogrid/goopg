@@ -322,13 +322,33 @@ type aboveCondition struct{ written, in parser.Expr }
 
 type aboveConditions []aboveCondition
 
+// conditionsOn are those of written that can be said with the names that rels have in
+// the join. A column of another relation gets a name that is not in the join.
 func conditionsOn(written []parser.Expr, rels []chainRel) (out aboveConditions) {
 	for _, c := range written {
-		if in, ok := chainCondition(c, rels, nil); ok {
+		test := c
+		if in, ok := c.(*parser.InExpr); ok && equalsBody(in) {
+			// It is true only where its left side is not NULL.
+			test = parser.NewIsNullExpr(in.Pos(), in.Operand, true)
+		}
+		if parserExprHasNode(reflect.ValueOf(test), 0, parserNodeIsSelect) {
+			continue
+		}
+		if in, ok := substituteParserColumns(test, func(cr *parser.ColumnRef) (parser.Expr, bool) {
+			if cr.Schema != "" || names(cr, rels) {
+				return chainColumn(cr, rels)
+			}
+			return parser.NewColumnRef(cr.Pos(), []string{"\x00" + cr.Table, cr.Column}), true
+		}); ok {
 			out = append(out, aboveCondition{c, in})
 		}
 	}
 	return out
+}
+
+// equalsBody reports `x IN (SELECT ...)`, which compares by =.
+func equalsBody(in *parser.InExpr) bool {
+	return in.Subquery != nil && !in.Negated && !in.NotEqualAny && !in.AllOp && (in.AnyOp == parser.OpUnknown || in.AnyOp == parser.OpEq)
 }
 
 func (cs aboveConditions) where() parser.Expr {
@@ -352,30 +372,49 @@ func (cs aboveConditions) usedTests(anti map[string]bool, cat catalog.Catalog) (
 }
 
 // conditionsAbove are the conditions on the body c in the WHERE clauses of the
-// queries above it. s is the statement.
-func (c *derivedPullupCandidate) conditionsAbove(s *parser.SelectStmt) aboveConditions {
-	rel := chainRel{alias: c.alias, cols: []parser.Expr{}}
-	for i, t := range c.body.Targets {
-		name, ok := targetOutputName(t)
-		if i < len(c.columns) {
-			name, ok = c.columns[i], true
-		}
-		if !ok {
-			return nil
-		}
-		rel.names, rel.cols = append(rel.names, name), append(rel.cols, t.Expr)
+// queries above it. s is the statement, and onQuals are the conditions of its inner
+// joins.
+func (c *derivedPullupCandidate) conditionsAbove(s *parser.SelectStmt, onQuals []parser.Expr) aboveConditions {
+	rel, ok := bodyRel(c.alias, c.columns, c.body)
+	if !ok {
+		return nil
 	}
 	rels := []chainRel{rel}
 	if c.parent == nil {
-		return conditionsOn(splitParserConjuncts(s.Where, nil), rels)
+		written := splitParserConjuncts(s.Where, nil)
+		for _, on := range onQuals {
+			for _, q := range splitParserConjuncts(on, nil) {
+				// An anti join uses up an IS NULL test, which would have to be removed.
+				if len(collectForcedNullColumnKeys(q, nil, nil)) == 0 {
+					written = append(slices.Clip(written), q)
+				}
+			}
+		}
+		return conditionsOn(written, rels)
 	}
 	out := conditionsOn(splitParserConjuncts(c.parent.body.Where, nil), rels)
-	for _, up := range c.parent.conditionsAbove(s) {
-		if in, ok := chainCondition(up.in, rels, nil); ok {
-			out = append(out, aboveCondition{up.written, in})
+	for _, up := range c.parent.conditionsAbove(s, onQuals) {
+		for _, in := range conditionsOn([]parser.Expr{up.in}, rels) {
+			out = append(out, aboveCondition{up.written, in.in})
 		}
 	}
 	return out
+}
+
+// bodyRel is the subquery body with the name alias, for conditions on its outputs.
+func bodyRel(alias string, columns []string, body *parser.SelectStmt) (chainRel, bool) {
+	rel := chainRel{alias: alias, cols: []parser.Expr{}}
+	for i, t := range body.Targets {
+		name, ok := targetOutputName(t)
+		if i < len(columns) {
+			name, ok = columns[i], true
+		}
+		if !ok {
+			return rel, false
+		}
+		rel.names, rel.cols = append(rel.names, name), append(rel.cols, t.Expr)
+	}
+	return rel, true
 }
 
 // chain does the work for the chain item. With inner the chain is that of a pulled
