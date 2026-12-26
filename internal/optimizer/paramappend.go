@@ -293,14 +293,11 @@ func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Nod
 		// (allpaths.c:589), bounded by the parent's: the member probes are
 		// then parallel-safe exactly when PG's would be (M0146-0049e).
 		member.ConsiderParallel = rel.ConsiderParallel && relConsiderParallel(base, tbl, cat)
-		// A member's needed columns are its projection's, not the
-		// statement's: the statement-wide set cannot attribute them, so the
-		// index-only arm is kept out of member probes (ledgered).
-		saved := s.neededColsKnown
-		s.neededColsKnown = false
+		saved, savedKnown := s.neededCols, s.neededColsKnown
+		s.neededCols, s.neededColsKnown = s.memberNeededNames(so, base, proj, cols, leafOut)
 		relPages := baseRelPages(tbl, relTuples)
 		s.addOneParameterizedIndexPath(member, tbl, cat, mcands, req, relPages, relTuples, totalPages)
-		s.neededColsKnown = saved
+		s.neededCols, s.neededColsKnown = saved, savedKnown
 		// And the parameterised bitmap heap path, as create_index_paths
 		// builds both for a child rel (PG's Q54 probes catalog_sales by
 		// bitmap): the base-rel bitmap producer's per-index builder.
@@ -338,6 +335,9 @@ func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Nod
 		if best == nil {
 			return nil
 		}
+		if best.IndexOnly {
+			proj = projectCovered(proj, base, best.IndexOnlyCovered)
+		}
 		children = append(children, best)
 		info.projects = append(info.projects, proj)
 	}
@@ -363,6 +363,72 @@ func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Nod
 		p.Cost.Total += c.Cost.Total
 	}
 	p.Cost.Total += s.cp.cpuTupleCost * appendCPUCostMultiplier * p.Rows
+	return p
+}
+
+// memberNeededNames is check_index_only's attrs_used for a member: the columns of its
+// table behind the columns of the appendrel that the statement reads. Not known: the
+// statement's are not, or a computed column reads something that has no name here.
+func (s *searchCtx) memberNeededNames(so *SetOp, base Node, proj *Project, cols []string, leafOut Schema) (map[string]bool, bool) {
+	if !s.neededColsKnown || !scanLeafIsBare(base) {
+		return nil, false
+	}
+	qual := ""
+	if setOpExpandsTableHierarchy(so) {
+		qual = so.AppendRelName
+	}
+	names, known := map[string]bool{}, true
+	for j, sc := range leafOut {
+		if !neededColumnNamedFor(s.neededCols, qual, sc.Name) {
+			continue
+		}
+		if cols[j] != "" {
+			names[cols[j]] = true
+			continue
+		}
+		if _, isConst := isConstForm(proj.Targets[j]); !isConst {
+			known = false
+		}
+	}
+	for _, sys := range heapSystemColumnNames {
+		if neededColumnNamedFor(s.neededCols, qual, sys) {
+			names[sys] = true // of no index
+		}
+	}
+	return names, known
+}
+
+// projectCovered puts proj, or the bare output of the scan base, over an index-only scan,
+// which has the covered columns only. The others are not read.
+func projectCovered(proj *Project, base Node, covered []catalog.Column) *Project {
+	out := base.Output()
+	p := &Project{pos: base.Pos(), schema: out}
+	if proj != nil {
+		cp := *proj
+		cp.Targets = slices.Clone(proj.Targets)
+		p = &cp
+	} else {
+		for i, sc := range out {
+			p.Targets = append(p.Targets, &ColumnRef{Index: i, Name: sc.Name, Type: sc.Type, SourceTableIdx: sc.SourceTableIdx})
+		}
+	}
+	for j, t := range p.Targets {
+		if _, isConst := isConstForm(t); isConst {
+			continue
+		}
+		c, isCol := t.(*ColumnRef)
+		at := -1
+		if isCol {
+			at = slices.IndexFunc(covered, func(k catalog.Column) bool { return k.Name == out[c.Index].Name })
+		}
+		if at < 0 {
+			p.Targets[j] = &NullConst{pos: t.Pos()}
+			continue
+		}
+		cp := *c
+		cp.Index = at
+		p.Targets[j] = &cp
+	}
 	return p
 }
 

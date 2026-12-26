@@ -289,9 +289,9 @@ type PlannerSettings struct {
 	// existsSublinkBody marks the settings handed to the body of an EXISTS
 	// (planExistsExpr). PG makes a reference to an outer query a Param without
 	// relids, so `col = outer.x` is a base restriction of col's relation
-	// (distribute_qual_to_rels). In a body with several relations it stays above
-	// the search, because the later EXISTS-to-ANY pass (exists_to_any.go) reads
-	// the correlation off the body's top quals. Read once by
+	// (distribute_qual_to_rels). In a body with several relations that reads a WITH
+	// query it stays above the search, because planHashedExists leaves that to the
+	// later pass of exists_to_any.go, which reads the correlation off the top quals. Read once by
 	// planSelectWithSettings and cleared.
 	existsSublinkBody bool
 }

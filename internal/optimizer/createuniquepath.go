@@ -1,6 +1,10 @@
 package optimizer
 
-import "github.com/goopg/goopg/internal/parser"
+import (
+	"slices"
+
+	"github.com/goopg/goopg/internal/parser"
+)
 
 // createUniquePath is PG's `create_unique_path`
 // (postgres/src/backend/optimizer/util/pathnode.c:1729): builds and caches a
@@ -200,11 +204,11 @@ func createPulledBaseUniquePath(rel *RelOptInfo, subpath *Path, sjinfo *SpecialJ
 	// local: leaf-relative refs, for estimate_num_groups over the leaf.
 	// bound: the same refs in problem space, which is what a Sort key and
 	// the lowering's layout translation are written in.
-	local := make([]Expr, 0, len(sjinfo.SemiRhsExprs))
-	bound := make([]Expr, 0, len(sjinfo.SemiRhsExprs))
-	keyCols := make([]int, 0, len(sjinfo.SemiRhsExprs))
+	local := make([]Expr, 0, len(sjinfo.uniqueExprs()))
+	bound := make([]Expr, 0, len(sjinfo.uniqueExprs()))
+	keyCols := make([]int, 0, len(sjinfo.uniqueExprs()))
 	seen := map[int]bool{}
-	for _, e := range sjinfo.SemiRhsExprs {
+	for _, e := range sjinfo.uniqueExprs() {
 		cr, ok := e.(*ColumnRef)
 		if !ok {
 			return nil
@@ -245,12 +249,12 @@ func createPulledJoinUniquePath(rel *RelOptInfo, subpath *Path, sjinfo *SpecialJ
 	if len(members) == 0 {
 		return nil
 	}
-	bound := make([]Expr, 0, len(sjinfo.SemiRhsExprs))
-	keyCols := make([]int, 0, len(sjinfo.SemiRhsExprs))
+	bound := make([]Expr, 0, len(sjinfo.uniqueExprs()))
+	keyCols := make([]int, 0, len(sjinfo.uniqueExprs()))
 	locals := map[*RelOptInfo][]Expr{}
 	var order []*RelOptInfo
 	seen := map[int]bool{}
-	for _, e := range sjinfo.SemiRhsExprs {
+	for _, e := range sjinfo.uniqueExprs() {
 		cr, ok := e.(*ColumnRef)
 		if !ok {
 			return nil
@@ -294,6 +298,34 @@ func createPulledJoinUniquePath(rel *RelOptInfo, subpath *Path, sjinfo *SpecialJ
 		numGroups = rel.Rows
 	}
 	return finishPulledUniquePath(rel, subpath, keyCols, bound, numGroups, cp)
+}
+
+// uniqueExprs are the expressions by which the RHS is made unique.
+func (sj *SpecialJoinInfo) uniqueExprs() []Expr {
+	if sj.UniqueExprs != nil {
+		return sj.UniqueExprs
+	}
+	return sj.SemiRhsExprs
+}
+
+// dropEqualUniqueExprs leaves out of the expressions by which the RHS of a semijoin
+// is made unique those that equal an earlier one on all its rows: create_unique_path
+// (pathnode.c) finds their pathkeys redundant. l has the conditions of the search.
+func (l *restrictInfoList) dropEqualUniqueExprs(sj *SpecialJoinInfo) {
+	if !sj.SemiRhsProblemSpace {
+		return
+	}
+	var kept []Expr
+	for _, e := range sj.SemiRhsExprs {
+		id, ok := ecMemberIdent(e)
+		if !ok || !slices.ContainsFunc(kept, func(k Expr) bool {
+			kid, ok := ecMemberIdent(k)
+			return ok && l.connected([]columnIdent{kid, id}, sj.SynRighthand)
+		}) {
+			kept = append(kept, e)
+		}
+	}
+	sj.UniqueExprs = kept
 }
 
 // finishPulledUniquePath prices create_unique_path's two methods over a

@@ -678,8 +678,8 @@ type OuterColumnRef struct {
 	Name           string
 	Type           catalog.Type
 	SourceTableIdx int16
-	// Column is the table column the reference names, nil if it names something
-	// else or is not known to be one. A foreign-data wrapper takes the
+	// Column is the table column the reference names, or a stand-in for one of a
+	// subquery (storedColumn); nil if its collation is not known. A foreign-data wrapper takes the
 	// collation of the value from it.
 	Column *catalog.Column
 	// DomainTypeOID / DomainElemOID as on ColumnRef. M0149-0001h1a41.

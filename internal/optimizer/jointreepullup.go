@@ -1904,7 +1904,7 @@ func rebasePulledQual(q Expr, pb *jtPulledBody, pullSpans []leafSpan, emittingTo
 	// becomes a hashed ANY over the inner columns (its ParParam/Args
 	// binding dissolves into the operand). Fail-open: an unconvertible
 	// EXISTS keeps the pre-lowered SubPlan form.
-	out = keptExistsToAnyQual(out)
+	out = keptExistsToAnyQual(out, ctx.cat)
 	return out, true
 }
 

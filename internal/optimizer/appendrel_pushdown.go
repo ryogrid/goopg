@@ -332,7 +332,7 @@ func lowerMemberSublinks(pred Expr, st *planState) Expr {
 			return ok
 		}})
 		if walked && ok {
-			conjuncts[i] = keptExistsToAnyQual(cp)
+			conjuncts[i] = cp
 		}
 	}
 	return combineAnd(conjuncts)

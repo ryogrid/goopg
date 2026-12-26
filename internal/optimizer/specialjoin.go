@@ -54,6 +54,9 @@ type SpecialJoinInfo struct {
 	SemiOperators []uint32   // OIDs of equality join operators
 	SemiRhsExprs  []Expr     // righthand-side expressions of these ops
 
+	// UniqueExprs are those of SemiRhsExprs that make the RHS unique, nil for all
+	// (dropEqualUniqueExprs).
+	UniqueExprs []Expr
 	// SemiRhsProblemSpace marks SemiRhsExprs written in the join problem's
 	// column space (a pulled sublink body, jointreepullup.go) rather than in
 	// the RHS node's own output (an atomic RHS).
