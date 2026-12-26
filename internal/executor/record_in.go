@@ -138,6 +138,9 @@ func typedFieldInput(ctx *Context, typ catalog.Type, text string, pos int) (Datu
 	if strings.EqualFold(name, "char") && len(typ.Args) > 0 {
 		name = "bpchar" // char(n); "char" alone is the type of one byte
 	}
+	if name == "interval" && len(typ.Args) > 0 { // the fields say how '3 4' is read
+		return applyIntervalCastTypmod(ctx, NewStringDatum(text), typ.Args[0], pos)
+	}
 	return evalCast(NewStringDatum(text), name, pos, ctx)
 }
 

@@ -636,10 +636,8 @@ type RelOptInfo struct {
 	// pathkeyClass, when set, reports whether two pathkey expressions belong
 	// to the same equivalence class of this rel's search — PG's canonical
 	// pathkeys (make_canonical_pathkey) make `ORDER BY a.x` and `ORDER BY b.y`
-	// one pathkey once `a.x = b.y` merged them. Only set on a join rel whose
-	// problem has no null-extending special join (restrictInfoList.ecReduce),
-	// where every row carries equal values in all of a class's members.
-	// M0146-0185.
+	// one pathkey once `a.x = b.y` merged them: every row carries equal values in all of a
+	// class's members, or NULL in all of them. M0146-0185.
 	pathkeyClass func(a, b Expr) bool
 	// foreign is set for a relation its foreign-data wrapper plans.
 	foreign *FdwRelContext

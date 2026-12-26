@@ -1,0 +1,285 @@
+-- The counts of EXPLAIN (ANALYZE, BUFFERS): each node has the blocks of its own calls,
+-- and the index scans their searches.
+set max_parallel_workers_per_gather = 0;
+SET
+create table eu (a int primary key, b int, c text);
+CREATE TABLE
+insert into eu select x, x % 500, repeat('c', 200) from generate_series(1, 20000) x;
+INSERT 0 20000
+create index eu_b on eu (b);
+CREATE INDEX
+create table eo (k int primary key, r int);
+CREATE TABLE
+insert into eo select x, x % 1000 from generate_series(1, 20000) x;
+INSERT 0 20000
+create index eo_r on eo (r);
+CREATE INDEX
+vacuum analyze eu;
+VACUUM
+vacuum analyze eo;
+VACUUM
+create function usage(q text) returns setof text language plpgsql as $$
+declare l text; n int;
+begin
+  for l in execute 'explain (analyze, buffers, costs off, timing off, summary off) ' || q loop
+    exit when l = 'Planning:';
+    if l ~ 'Buffers: ' then
+      -- how many shared blocks, roughly, and whether there are temporary ones
+      select sum(m[1]::int) into n from regexp_matches(split_part(l, 'temp', 1), '(?:hit|read)=(\d+)', 'g') m;
+      l := substring(l from '^ *') || 'Buffers: '
+        || case when n is null then '' when n < 50 then 'few' when n < 400 then 'some' else 'many' end
+        || case when l ~ 'temp read=\d+ written=\d+' then ' temp read written' when l ~ 'temp written' then ' temp written' else '' end;
+    end if;
+    return next regexp_replace(l, '(Memory Usage|Disk|Memory|Buckets|Batches): [0-9]+', '\1: N', 'g');
+  end loop;
+end $$;
+CREATE FUNCTION
+select usage('select count(c) from eu');
+                        usage                        
+-----------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   Buffers: many
+   ->  Seq Scan on eu (actual rows=20000.00 loops=1)
+         Buffers: many
+(4 rows)
+
+select usage('select a from eu where a > 10 and b = 7');
+                            usage                            
+-------------------------------------------------------------
+ Bitmap Heap Scan on eu (actual rows=39.00 loops=1)
+   Recheck Cond: (b = 7)
+   Filter: (a > 10)
+   Rows Removed by Filter: 1
+   Heap Blocks: exact=40
+   Buffers: few
+   ->  Bitmap Index Scan on eu_b (actual rows=40.00 loops=1)
+         Index Cond: (b = 7)
+         Index Searches: 1
+         Buffers: few
+(10 rows)
+
+-- The outer side is not charged with what the inner one reads.
+set enable_hashjoin = off; set enable_mergejoin = off; set enable_seqscan = off; set enable_memoize = off;
+SET
+SET
+SET
+SET
+set enable_indexscan = off;
+SET
+select usage('select count(eu.c) from eo, eu where eo.r < 10 and eu.a = eo.k and eu.c > ''a''');
+                                    usage                                    
+-----------------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   Buffers: many
+   ->  Nested Loop (actual rows=200.00 loops=1)
+         Buffers: many
+         ->  Bitmap Heap Scan on eo (actual rows=200.00 loops=1)
+               Recheck Cond: (r < 10)
+               Heap Blocks: exact=22
+               Buffers: few
+               ->  Bitmap Index Scan on eo_r (actual rows=200.00 loops=1)
+                     Index Cond: (r < 10)
+                     Index Searches: 1
+                     Buffers: few
+         ->  Bitmap Heap Scan on eu (actual rows=1.00 loops=200)
+               Recheck Cond: (eo.k = a)
+               Filter: (c > 'a'::text)
+               Heap Blocks: exact=200
+               Buffers: many
+               ->  Bitmap Index Scan on eu_pkey (actual rows=1.00 loops=200)
+                     Index Cond: (a = eo.k)
+                     Index Searches: 200
+                     Buffers: many
+(21 rows)
+
+reset all;
+RESET
+set max_parallel_workers_per_gather = 0;
+SET
+-- The Hash and the scan below it, with and without a filter.
+set enable_mergejoin = off; set enable_nestloop = off; set enable_indexonlyscan = off;
+SET
+SET
+SET
+select usage('select count(*) from eo join eu on a = k where b < 400');
+                              usage                              
+-----------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   Buffers: many
+   ->  Hash Join (actual rows=16000.00 loops=1)
+         Hash Cond: (eo.k = eu.a)
+         Buffers: many
+         ->  Seq Scan on eo (actual rows=20000.00 loops=1)
+               Buffers: some
+         ->  Hash (actual rows=16000.00 loops=1)
+               Buckets: N  Batches: N  Memory Usage: NkB
+               Buffers: many
+               ->  Seq Scan on eu (actual rows=16000.00 loops=1)
+                     Filter: (b < 400)
+                     Rows Removed by Filter: 4000
+                     Buffers: many
+(14 rows)
+
+set work_mem = '64kB';
+SET
+select usage('select count(c) from eo join eu on a = k');
+                              usage                              
+-----------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   Buffers: many temp read written
+   ->  Hash Join (actual rows=20000.00 loops=1)
+         Hash Cond: (eu.a = eo.k)
+         Buffers: many temp read written
+         ->  Seq Scan on eu (actual rows=20000.00 loops=1)
+               Buffers: many
+         ->  Hash (actual rows=20000.00 loops=1)
+               Buckets: N  Batches: N  Memory Usage: NkB
+               Buffers: some temp written
+               ->  Seq Scan on eo (actual rows=20000.00 loops=1)
+                     Buffers: some
+(12 rows)
+
+select usage('select c, a from eu order by c, a');
+                        usage                        
+-----------------------------------------------------
+ Sort (actual rows=20000.00 loops=1)
+   Sort Key: c, a
+   Sort Method: external merge  Disk: NkB
+   Buffers: many temp read written
+   ->  Seq Scan on eu (actual rows=20000.00 loops=1)
+         Buffers: many
+(6 rows)
+
+reset work_mem;
+RESET
+-- The subquery in the select list belongs to the scan.
+select usage('select k, (select count(*) from eu where b = eo.r) from eo where k < 400');
+                                    usage                                    
+-----------------------------------------------------------------------------
+ Index Scan using eo_pkey on eo (actual rows=399.00 loops=1)
+   Index Cond: (k < 400)
+   Index Searches: 1
+   Buffers: many
+   SubPlan 1
+     ->  Aggregate (actual rows=1.00 loops=399)
+           Buffers: many
+           ->  Bitmap Heap Scan on eu (actual rows=40.00 loops=399)
+                 Recheck Cond: (b = eo.r)
+                 Heap Blocks: exact=15960
+                 Buffers: many
+                 ->  Bitmap Index Scan on eu_b (actual rows=40.00 loops=399)
+                       Index Cond: (b = eo.r)
+                       Index Searches: 399
+                       Buffers: many
+(15 rows)
+
+-- Never executed.
+select usage('select * from eo where k = 5 and exists (select from eu where a = -1)');
+                               usage                               
+-------------------------------------------------------------------
+ Result (actual rows=0.00 loops=1)
+   One-Time Filter: (InitPlan 1).col1
+   Buffers: few
+   InitPlan 1
+     ->  Index Scan using eu_pkey on eu (actual rows=0.00 loops=1)
+           Index Cond: (a = '-1'::integer)
+           Index Searches: 1
+           Buffers: few
+   ->  Index Scan using eo_pkey on eo (never executed)
+         Index Cond: (k = 5)
+         Index Searches: 0
+(11 rows)
+
+-- One search for the values of an array that are on one page.
+set enable_bitmapscan = off;
+SET
+select usage('select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000)');
+                               usage                               
+-------------------------------------------------------------------
+ Index Scan using eo_pkey on eo (actual rows=6.00 loops=1)
+   Index Cond: (k = ANY ('{1,2,3,50,9000,9001,25000}'::integer[]))
+   Index Searches: 3
+   Buffers: few
+(4 rows)
+
+select usage('select c from eu where a in (1, 2, 3, 50, 9000, 9001, 25000) and b > 0');
+                               usage                               
+-------------------------------------------------------------------
+ Index Scan using eu_pkey on eu (actual rows=5.00 loops=1)
+   Index Cond: (a = ANY ('{1,2,3,50,9000,9001,25000}'::integer[]))
+   Filter: (b > 0)
+   Rows Removed by Filter: 1
+   Index Searches: 3
+   Buffers: few
+(6 rows)
+
+set enable_indexonlyscan = on;
+SET
+select usage('select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000)');
+                               usage                               
+-------------------------------------------------------------------
+ Index Only Scan using eo_pkey on eo (actual rows=6.00 loops=1)
+   Index Cond: (k = ANY ('{1,2,3,50,9000,9001,25000}'::integer[]))
+   Heap Fetches: 0
+   Index Searches: 3
+   Buffers: few
+(5 rows)
+
+set enable_bitmapscan = on; set enable_indexscan = off; set enable_indexonlyscan = off; set enable_seqscan = off;
+SET
+SET
+SET
+SET
+select usage('select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000)');
+                                  usage                                  
+-------------------------------------------------------------------------
+ Bitmap Heap Scan on eo (actual rows=6.00 loops=1)
+   Recheck Cond: (k = ANY ('{1,2,3,50,9000,9001,25000}'::integer[]))
+   Heap Blocks: exact=2
+   Buffers: few
+   ->  Bitmap Index Scan on eo_pkey (actual rows=6.00 loops=1)
+         Index Cond: (k = ANY ('{1,2,3,50,9000,9001,25000}'::integer[]))
+         Index Searches: 3
+         Buffers: few
+(8 rows)
+
+select k from eo where k in (1, 2, 3, 50, 9000, 9001, 25000) order by k;
+  k   
+------
+    1
+    2
+    3
+   50
+ 9000
+ 9001
+(6 rows)
+
+create temp table et (x int);
+CREATE TABLE
+explain (verbose, costs off) select x from et;
+       QUERY PLAN       
+------------------------
+ Seq Scan on pg_temp.et
+   Disabled: true
+   Output: x
+(3 rows)
+
+explain (verbose, costs off, format json) select x from et;
+           QUERY PLAN           
+--------------------------------
+ [                             +
+   {                           +
+     "Plan": {                 +
+       "Node Type": "Seq Scan",+
+       "Parallel Aware": false,+
+       "Async Capable": false, +
+       "Relation Name": "et",  +
+       "Schema": "pg_temp",    +
+       "Alias": "et",          +
+       "Disabled": true,       +
+       "Output": ["x"]         +
+     }                         +
+   }                           +
+ ]
+(1 row)
+

@@ -345,7 +345,6 @@ func TestInnerJoinAppliesOneClausePerEquivClass(t *testing.T) {
 	conjuncts := []Expr{riEq(c[1], c[0]), riEq(c[2], c[0]), riEq(c[3], c[2])}
 	conjuncts = append(conjuncts, inferTransitiveEqualities(conjuncts)...)
 	l := buildRestrictInfos(conjuncts, 0, cum)
-	l.ecReduce = true
 
 	// {a,b} ⋈ {c,d}: outer members b, a; inner members c, d. PG applies
 	// b = c.
@@ -366,11 +365,6 @@ func TestInnerJoinAppliesOneClausePerEquivClass(t *testing.T) {
 	if again := l.buildJoinRelRestrictList(0b1100, 0b0011, nil); again[0] != got[0] {
 		t.Error("the flipped clause must keep one identity across calls")
 	}
-	// Off (a problem with special joins): every clause stays.
-	l.ecReduce = false
-	if n := len(l.buildJoinRelRestrictList(0b0011, 0b1100, nil)); n != 4 {
-		t.Errorf("ecReduce off: %d clauses, want 4", n)
-	}
 }
 
 // TestEquivClassReductionNeedsEquatedSides: without the transitive
@@ -380,7 +374,6 @@ func TestEquivClassReductionNeedsEquatedSides(t *testing.T) {
 	cum, c := riTestCols(3)
 	// a = c and b = c only: {a,b} was joined without an a = b clause.
 	l := buildRestrictInfos([]Expr{riEq(c[0], c[2]), riEq(c[1], c[2])}, 0, cum)
-	l.ecReduce = true
 	if n := len(l.buildJoinRelRestrictList(0b011, 0b100, nil)); n != 2 {
 		t.Fatalf("{a,b} ⋈ {c} without a = b: %d clauses, want 2", n)
 	}

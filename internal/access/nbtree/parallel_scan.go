@@ -64,6 +64,7 @@ func (c *ScanCursor) seize() (*storage.Slot, storage.BlockNumber, error) {
 		return nil, storage.InvalidBlockNumber, nil
 	}
 	if !s.started {
+		c.bt.countSearch()
 		start, err := c.bt.descendToLowerBound(c.lo, c.loExclusive)
 		if err != nil {
 			return nil, storage.InvalidBlockNumber, err
@@ -127,6 +128,7 @@ func (c *ScanCursor) Jump(lo []byte, loExclusive bool) error {
 	if s.done || s.last != c.read {
 		return nil
 	}
+	c.bt.countSearch()
 	start, err := c.bt.descendToLowerBound(lo, loExclusive)
 	if err != nil {
 		return err

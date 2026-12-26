@@ -29,11 +29,8 @@ func planHashedExists(body *parser.SelectStmt, negated bool, parent *resolveCont
 	if !ok {
 		return nil
 	}
-	// The references of a CTE are counted, and the count decides its plan.
-	for name := range parser.BareNames(sub) {
-		if lookupPlannedCTE(parent.cat, name) != nil {
-			return nil
-		}
+	if readsPlannedCTE(sub, parent.cat) {
+		return nil
 	}
 	keys, local, operands := hashedExistsKeys(sub, parent, st)
 	if len(keys) == 0 {
@@ -61,6 +58,17 @@ func planHashedExists(body *parser.SelectStmt, negated bool, parent *resolveCont
 		operand = row
 	}
 	return &InExpr{pos: body.Pos(), Operand: operand, Negated: negated, Plan: inner, IsNonCorrelated: true, UnknownEqFalse: true}
+}
+
+// readsPlannedCTE reports whether body reads a WITH query. The references of one are
+// counted, and the count decides its plan, so such a body is planned once only.
+func readsPlannedCTE(body *parser.SelectStmt, cat catalog.Catalog) bool {
+	for name := range parser.BareNames(body) {
+		if lookupPlannedCTE(cat, name) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // hashedExistsKeys divides the WHERE clause of an EXISTS body into the inner sides of its

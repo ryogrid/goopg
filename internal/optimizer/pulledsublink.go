@@ -184,13 +184,18 @@ func keptSubplanAdmissible(e Expr, cat catalog.Catalog) (string, bool) {
 // Every check runs BEFORE the first mutation, exactly as in existsToAny:
 // a decline leaves the (correct, pre-lowered) EXISTS form untouched.
 
-// keptExistsToAnyQual runs the conversion over a rebased pulled qual. It is
+// keptExistsToAnyQual runs the conversion over a rebased pulled qual, for the EXISTS
+// that read more than one scope: planHashedExists plans the others, and
+// chooseSubPlans decides by the costs. It is
 // deliberately fail-OPEN: a traversal bail or an unconvertible EXISTS leaves
 // the slice-2 form in place (a missed rendering improvement, never a wrong
 // answer), so a partial rewrite is still a coherent qual.
-func keptExistsToAnyQual(q Expr) Expr {
+func keptExistsToAnyQual(q Expr, cat catalog.Catalog) Expr {
 	out, ok := cloneExprRefs(q, scopeIgnore, exprRewriter{Rewrite: func(e Expr) Expr {
-		if x, isExists := e.(*ExistsExpr); isExists {
+		if x, isExists := e.(*ExistsExpr); isExists && x.hashed == nil && x.Subquery != nil {
+			if _, simple := simplifyExistsQuery(x.Subquery, cat); !simple {
+				return e
+			}
 			if in := keptExistsToAny(x); in != nil {
 				return in
 			}

@@ -1143,6 +1143,7 @@ type rangeBinding struct {
 	joined      *joinedBindings // of the first binding of a FROM item
 	usingAs     []usingAlias    // the aliases that joins from here on give to USING
 	usingReads  []usingRead     // of all joins of a FROM item, at its first binding
+	item        Node            // the plan of an item that is no table (storedColumn)
 	// sourceIdx is a per-FROM-clause monotonic identifier
 	// (M0071-0009) propagated into SchemaColumn.SourceTableIdx
 	// for every column produced by this binding. Distinct values
@@ -5948,7 +5949,7 @@ func partitionedBetween(im *catalog.InMemory, tbl, leaf *catalog.Table) (chain [
 	return chain
 }
 
-func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, rangeBinding, error) {
+func planRangeItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, rangeBinding, error) {
 	// A-01(ii): consume one RTID for this RTE up front (F6 — every RTE
 	// counts, including VALUES / table-function / subquery / view
 	// entries, even though only the §4 minimal-set scans below stamp it;
@@ -19639,7 +19640,8 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 		return nil, err
 	}
 	ps := parent.settings
-	ps.existsSublinkBody = true
+	ps.existsSublinkBody = readsPlannedCTE(sub, parent.cat)
+	ps.TupleFraction = 1 // make_subplan: just like a LIMIT 1
 	draft := false
 	if st := planStateOf(parent.cat); st != nil && st.draft == nil && slices.Contains(parent.draftExists, x) {
 		st.draft = &draft
@@ -19692,7 +19694,8 @@ func (ctx *resolveContext) planDraftsAgain(pred Expr) error {
 			continue
 		}
 		ps := ctx.settings
-		ps.existsSublinkBody = true
+		ps.existsSublinkBody = readsPlannedCTE(ex.Subquery, ctx.cat)
+		ps.TupleFraction = 1 // make_subplan: just like a LIMIT 1
 		inner, err := planSelectWithParent(ex.Subquery, ctx.cat, ctx, ps, rtableScopeFrom(ctx))
 		if err != nil {
 			return err

@@ -10,8 +10,8 @@ import (
 )
 
 // TestAggregateBorrowsScanRowsWhitelist pins which aggregates may take a seq
-// scan's reused row (M0145-0008u): only built-in count/sum/avg/min/max with no
-// DISTINCT, ORDER BY, WITHIN GROUP or passthrough, hashed, non-Finalize.
+// scan's reused row (M0145-0008u): only built-in count/sum/avg/min/max and variances
+// with no DISTINCT, ORDER BY or WITHIN GROUP, hashed, non-Finalize.
 func TestAggregateBorrowsScanRowsWhitelist(t *testing.T) {
 	call := func(name string) optimizer.AggregateCall { return optimizer.AggregateCall{Name: name} }
 	for _, tc := range []struct {
@@ -21,11 +21,12 @@ func TestAggregateBorrowsScanRowsWhitelist(t *testing.T) {
 	}{
 		{"count-sum-avg-min-max", optimizer.Aggregate{Aggs: []optimizer.AggregateCall{call("count"), call("SUM"), call("avg"), call("min"), call("max")}}, true},
 		{"grouped", optimizer.Aggregate{GroupExprs: []optimizer.Expr{deformCol(1)}, Aggs: []optimizer.AggregateCall{call("sum")}}, true},
+		{"variances", optimizer.Aggregate{Aggs: []optimizer.AggregateCall{call("stddev_samp"), call("var_pop")}}, true},
 		{"string_agg", optimizer.Aggregate{Aggs: []optimizer.AggregateCall{call("string_agg")}}, false},
 		{"distinct", optimizer.Aggregate{Aggs: []optimizer.AggregateCall{{Name: "count", Distinct: true}}}, false},
 		{"order-by", optimizer.Aggregate{Aggs: []optimizer.AggregateCall{{Name: "max", OrderBy: []optimizer.SortKey{{}}}}}, false},
 		{"within-group", optimizer.Aggregate{Aggs: []optimizer.AggregateCall{{Name: "max", WithinGroup: true}}}, false},
-		{"passthrough", optimizer.Aggregate{Passthrough: []optimizer.Expr{deformCol(2)}, Aggs: []optimizer.AggregateCall{call("sum")}}, false},
+		{"passthrough", optimizer.Aggregate{Passthrough: []optimizer.Expr{deformCol(2)}, Aggs: []optimizer.AggregateCall{call("sum")}}, true},
 		{"sorted", optimizer.Aggregate{Strategy: optimizer.AggStrategySorted, Aggs: []optimizer.AggregateCall{call("sum")}}, false},
 		{"finalize", optimizer.Aggregate{Mode: optimizer.AggModeFinal, Aggs: []optimizer.AggregateCall{call("sum")}}, false},
 	} {
@@ -70,7 +71,10 @@ func TestScanBorrowMatchesClonedResults(t *testing.T) {
 	ctx := deformW8Fixture(t)
 	runSQL(t, ctx, "CREATE TABLE bt (g text, s text, n numeric, i int)")
 	runSQL(t, ctx, "INSERT INTO bt SELECT 'grp-' || (x % 7), repeat(chr(65 + x % 26), 20 + x % 40) || x, (x::numeric * 123456789012345678901234567890), x FROM generate_series(1, 6000) x")
+	runSQL(t, ctx, "CREATE TABLE bk (k int PRIMARY KEY, s text, n numeric)")
+	runSQL(t, ctx, "INSERT INTO bk SELECT i, s, n FROM bt")
 	queries := []string{
+		"SELECT k, substr(s, 3), n, s, stddev_samp(k), var_pop(n) FROM bk GROUP BY k",
 		"SELECT count(*), sum(i), avg(i), min(i), max(i) FROM bt",
 		"SELECT g, count(*), min(s), max(s), sum(n) FROM bt GROUP BY g",
 		"SELECT min(s), max(s), max(n), min(n) FROM bt",
@@ -120,7 +124,8 @@ func TestScanBorrowMatchesClonedResults(t *testing.T) {
 }
 
 // borrowedScanTables walks a built tree through the operators that carry
-// rows and returns the tables whose seq scan borrows.
+// rows and returns the tables whose seq scan borrows for a reader above its
+// projection (projectOp.ownCells).
 func borrowedScanTables(op Operator) []string {
 	var out []string
 	var walk func(Operator)
@@ -136,7 +141,9 @@ func borrowedScanTables(op Operator) []string {
 		case *aggregateOp:
 			walk(o.child)
 		case *projectOp:
-			walk(o.child)
+			if !o.ownCells {
+				walk(o.child)
+			}
 		case *sortOp:
 			walk(o.child)
 		case *joinOp:
@@ -639,6 +646,71 @@ func TestScanBorrowThroughUnionAll(t *testing.T) {
 		}
 		if strings.Join(got, "|") != strings.Join(want, "|") {
 			t.Fatalf("%s: borrowed and cloned results differ (%d vs %d rows)", c.sql, len(got), len(want))
+		}
+	}
+}
+
+// A projection that nobody asks for borrowed rows copies the values it returns, the
+// scan below it nothing.
+func TestProjectionOwnsScanCells(t *testing.T) {
+	ctx := deformW8Fixture(t)
+	runSQL(t, ctx, "CREATE TABLE po (i int, pad text, s text, n numeric)")
+	runSQL(t, ctx, "INSERT INTO po SELECT x, 'pad', repeat(chr(65 + x % 26), 20 + x % 40) || x, (x::numeric * 123456789012345678901234567890) FROM generate_series(1, 6000) x")
+	const query = "SELECT s, substr(s, 4), n, i FROM po"
+	drain := func(next func() (Row, error)) []Row {
+		var rows []Row
+		for {
+			r, err := next()
+			if err == EOF {
+				return rows
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows = append(rows, append(Row(nil), r...)) // the row is reused, its values are not
+		}
+	}
+	run := func(fast bool) []string {
+		plan, err := testPlanDeform(t, ctx, query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var op Operator
+		if fast {
+			it, err := BuildFastIterator(plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range it.tree.ops {
+				if so, ok := it.tree.ops[i].state.(*seqScanOp); ok && !so.borrowRows {
+					t.Fatal("the scan copies its rows")
+				}
+			}
+			op = it
+		} else {
+			op = mustBuildDeform(t, plan)
+			if p, ok := op.(*projectOp); !scanBorrowDisabled && (!ok || !p.ownCells || !unwrapSeqScanOp(p.child).borrowRows) {
+				t.Fatal("the scan copies its rows")
+			}
+		}
+		if err := op.Open(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer op.Close()
+		return sortedCells(drain(func() (Row, error) {
+			slot, err := op.Next()
+			if err != nil {
+				return nil, err
+			}
+			return slotRow(slot), nil
+		}))
+	}
+	scanBorrowDisabled = true
+	want := run(false)
+	scanBorrowDisabled = false
+	for _, fast := range []bool{false, true} {
+		if got := run(fast); strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Errorf("fast=%v: other rows than of a copying scan", fast)
 		}
 	}
 }

@@ -249,7 +249,9 @@ type randomSeed struct{ seed, lateral int }
 
 // foundSeeds are outside the usual range and have found a defect.
 var foundSeeds = []randomSeed{
-	{1011, 45}, // GROUP BY with an expression of a constant output of a subquery
+	{1011, 45},   // GROUP BY with an expression of a constant output of a subquery
+	{133466, 15}, // IN with an output of a subquery below other joins
+	{143327, 15}, // IN with a window function below an outer join
 }
 
 // TestPort_PostgresFdwRandomQueries runs random statements over the same small
