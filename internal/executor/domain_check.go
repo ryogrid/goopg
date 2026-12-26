@@ -343,9 +343,11 @@ func (o *ddlOp) validateDomainNotNull(cat *catalog.InMemory, name string, dbOid 
 func (o *ddlOp) scanDomainColumns(cat *catalog.InMemory, name string, dbOid uint32, holds func(Datum) (bool, error), code, message string) error {
 	columns, container := cat.ColumnsOfDomain(name, dbOid)
 	if container != nil {
-		domain := name[strings.LastIndexByte(name, '.')+1:]
-		return &ExecError{Code: "0A000", Message: fmt.Sprintf("cannot alter type %q because column \"%s.%s\" uses it",
-			domain, container.Table.Name, container.Table.Columns[container.Column].Name)}
+		if d, ok := cat.LookupDomain(name, dbOid); ok {
+			name = formatTypeWithTypmod(o.ctx, d.OID, -1)
+		}
+		return &ExecError{Code: "0A000", Message: fmt.Sprintf("cannot alter type \"%s\" because column \"%s.%s\" uses it",
+			name, container.Table.Name, container.Table.Columns[container.Column].Name)}
 	}
 	if o.ctx.Pool == nil {
 		return nil

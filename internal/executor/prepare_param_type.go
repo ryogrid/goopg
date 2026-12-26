@@ -6,6 +6,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // ResolvePrepareParamType is typenameTypeId for one declared PREPARE
@@ -39,7 +40,10 @@ func ResolvePrepareParamType(ctx *Context, spelled string, isBuiltin func(string
 		return "", notFound
 	}
 	name := typeBaseName(rest)
-	if _, ok := userTypeOIDForName(ctx.Catalog, name); ok {
+	if schema != "" && sqlkeywords.IsBuiltinTypeName(name) { // the name alone is the built-in type
+		rest = schema + "." + rest
+	}
+	if _, ok := userTypeOIDForName(ctx.Catalog, typeLookupName(parser.ObjectName{Schema: schema, Name: name})); ok {
 		return rest, nil
 	}
 	tblSchema := schema

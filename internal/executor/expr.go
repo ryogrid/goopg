@@ -20702,48 +20702,48 @@ func userTypeNameForOID(cat catalog.Catalog, oid uint32, qualify func(schema str
 	}
 	if et, ok := cat.LookupEnumByOID(oid); ok {
 		schema := cat.SchemaNameForOID(et.NamespaceOID)
-		return regOutQualified(schema, et.Name, regOutQualifySchema(schema, qualify)), true
+		return regOutQualified(schema, et.Name, regOutQualifyType(schema, et.Name, qualify)), true
 	}
 	if et, ok := cat.LookupEnumByArrayOID(oid); ok {
 		schema := cat.SchemaNameForOID(et.NamespaceOID)
-		return regOutQualified(schema, et.Name, regOutQualifySchema(schema, qualify)) + "[]", true
+		return regOutQualified(schema, et.Name, regOutQualifyType(schema, et.Name, qualify)) + "[]", true
 	}
 	if dom, ok := cat.LookupDomainByOID(oid); ok {
 		schema := cat.SchemaNameForOID(dom.NamespaceOID)
-		return regOutQualified(schema, dom.Name, regOutQualifySchema(schema, qualify)), true
+		return regOutQualified(schema, dom.Name, regOutQualifyType(schema, dom.Name, qualify)), true
 	}
 	if dom, ok := cat.LookupDomainByArrayOID(oid); ok {
 		schema := cat.SchemaNameForOID(dom.NamespaceOID)
-		return regOutQualified(schema, dom.Name, regOutQualifySchema(schema, qualify)) + "[]", true
+		return regOutQualified(schema, dom.Name, regOutQualifyType(schema, dom.Name, qualify)) + "[]", true
 	}
 	if ct, ok := cat.LookupCompositeTypeByOID(oid); ok {
 		schema := cat.SchemaNameForOID(ct.NamespaceOID)
-		return regOutQualified(schema, ct.Name, regOutQualifySchema(schema, qualify)), true
+		return regOutQualified(schema, ct.Name, regOutQualifyType(schema, ct.Name, qualify)), true
 	}
 	if ct, ok := cat.LookupCompositeTypeByArrayOID(oid); ok {
 		schema := cat.SchemaNameForOID(ct.NamespaceOID)
-		return regOutQualified(schema, ct.Name, regOutQualifySchema(schema, qualify)) + "[]", true
+		return regOutQualified(schema, ct.Name, regOutQualifyType(schema, ct.Name, qualify)) + "[]", true
 	}
 	if rt, ok := cat.LookupRangeTypeByOID(oid); ok {
 		schema := cat.SchemaNameForOID(rt.NamespaceOID)
-		return regOutQualified(schema, rt.Name, regOutQualifySchema(schema, qualify)), true
+		return regOutQualified(schema, rt.Name, regOutQualifyType(schema, rt.Name, qualify)), true
 	}
 	if rt, ok := cat.LookupRangeTypeByMultirangeOID(oid); ok {
 		schema := cat.SchemaNameForOID(rt.NamespaceOID)
-		return regOutQualified(schema, rt.MultirangeName, regOutQualifySchema(schema, qualify)), true
+		return regOutQualified(schema, rt.MultirangeName, regOutQualifyType(schema, rt.MultirangeName, qualify)), true
 	}
 	if rt, ok := cat.LookupRangeTypeByArrayOID(oid); ok {
 		schema := cat.SchemaNameForOID(rt.NamespaceOID)
-		return regOutQualified(schema, rt.Name, regOutQualifySchema(schema, qualify)) + "[]", true
+		return regOutQualified(schema, rt.Name, regOutQualifyType(schema, rt.Name, qualify)) + "[]", true
 	}
 	if rt, ok := cat.LookupRangeTypeByMultirangeArrayOID(oid); ok {
 		schema := cat.SchemaNameForOID(rt.NamespaceOID)
-		return regOutQualified(schema, rt.MultirangeName, regOutQualifySchema(schema, qualify)) + "[]", true
+		return regOutQualified(schema, rt.MultirangeName, regOutQualifyType(schema, rt.MultirangeName, qualify)) + "[]", true
 	}
 	// A relation's rowtype / its array (M0149-0001h1a34).
 	if im, ok := cat.(*catalog.InMemory); ok {
 		if tbl, isArr, found := im.LookupTableByRowTypeOID(oid); found {
-			name := regOutQualified(tbl.Schema, tbl.Name, regOutQualifySchema(tbl.Schema, qualify))
+			name := regOutQualified(tbl.Schema, tbl.Name, regOutQualifyType(tbl.Schema, tbl.Name, qualify))
 			if isArr {
 				name += "[]"
 			}
@@ -20774,6 +20774,12 @@ func regOutQualifySchema(schema string, qualify func(schema string) bool) bool {
 		schema = "public"
 	}
 	return qualify(schema)
+}
+
+// regOutQualifyType is regOutQualifySchema for a type. TypeIsVisible: a
+// built-in type hides one of the same name.
+func regOutQualifyType(schema, name string, qualify func(schema string) bool) bool {
+	return regOutQualifySchema(schema, qualify) || sqlkeywords.IsCatalogTypeName(name)
 }
 
 // userTypeOIDForName resolves a user-defined type name to its pg_type OID,

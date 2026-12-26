@@ -15,6 +15,10 @@ func (c *InMemory) ForSession(owner string) *InMemory {
 	if owner == c.tempOwner {
 		return c
 	}
+	return c.session(owner)
+}
+
+func (c *InMemory) session(owner string) *InMemory {
 	v := &InMemory{inMemoryState: c.live, catalogCommon: c.catalogCommon, touched: c.touched, atEnd: c.atEnd, tempOwner: owner, viewer: cmp.Or(owner, c.viewer)}
 	v.mu = catalogLock{rw: c.mu.rw, captures: c.mu.captures, record: c.mu.record, version: c.mu.version, writer: c.mu.writer}
 	v.mu.reader = c.reads(&v.inMemoryState, v.viewer)

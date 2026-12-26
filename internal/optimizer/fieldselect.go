@@ -7,6 +7,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // FieldSelectFuncName is the internal function the planner emits for a
@@ -160,6 +161,9 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 			Message: fmt.Sprintf("column %q not found in data type %s", field, typ.Name)}
 	}
 	ft := fields[idx].typ
+	if ft.RowTypeOID != 0 { // a FuncCall has only a name, that can need the schema
+		ft.Name = parsefunc.NewCatalog(ctx.cat).GoopgTypeName(ft.RowTypeOID)
+	}
 
 	// A row constructor cast to the composite type: the element, cast to
 	// the field's type.

@@ -445,6 +445,11 @@ func (f *plpgsqlFrame) initialValue(d *plpgsql.Declaration, ctx *Context) (catal
 	typ, value := catalogTypeFromColumnType(d.Type), NullDatum
 	if d.TypeOf != nil {
 		typ = f.referenced[d]
+	} else if s := d.Type.Schema; s != "" && s != "pg_catalog" { // the name alone can be another type
+		c := functionCatalog(ctx)
+		if oid, err := c.NamedType(parser.ColumnType{Schema: s, Name: d.Type.Name}); err == nil && oid != 0 {
+			typ.Name = c.GoopgTypeName(oid)
+		}
 	}
 	if d.Default != nil {
 		var err error
@@ -3408,7 +3413,7 @@ func expandRecordStar(e parser.Expr, frame *plpgsqlFrame) ([]optimizer.Expr, boo
 }
 
 // enumLiteral gives a string literal the type of the enum value on the other
-// side of an operator. Left as text it would be compared by its label.
+// side of a comparison. Left as text it would be compared by its label.
 func (f *plpgsqlFrame) enumLiteral(e, other optimizer.Expr) optimizer.Expr {
 	lit, ok := e.(*optimizer.StringConst)
 	if !ok || f == nil || f.cat == nil {
@@ -3707,7 +3712,10 @@ func lowerPLpgSQLNode(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if err != nil {
 			return nil, err
 		}
-		left, right = frame.enumLiteral(left, right), frame.enumLiteral(right, left)
+		switch x.Op {
+		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe: // but 'a' || enum is text
+			left, right = frame.enumLiteral(left, right), frame.enumLiteral(right, left)
+		}
 		if mixesFloat(x.Op, left, right) || optimizer.OperandsNeedCasts(x.Op, left, right) || optimizer.IsTextSearchValue(left) || optimizer.IsTextSearchValue(right) ||
 			optimizer.HasProcOperators(frame.cat, left, x.Op) || optimizer.HasProcOperators(frame.cat, right, x.Op) ||
 			optimizer.NoArithmetic(frame.cat, x.Op, left, right) || optimizer.OtherCategories(x.Op, left, right) {

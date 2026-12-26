@@ -2746,7 +2746,11 @@ func formatTypeName(t catalog.Type) string {
 		return c.FormatTypeBE(oid)
 	}
 	name, isArray := strings.CutSuffix(t.Name, "[]")
-	if name = sqlkeywords.QuoteIdentifier(name); t.IsArray || isArray {
+	schema := ""
+	if s, n, ok := strings.Cut(name, "."); ok && sqlkeywords.IsBuiltinTypeName(n) {
+		schema, name = sqlkeywords.QuoteIdentifier(s)+".", n
+	}
+	if name = schema + sqlkeywords.QuoteIdentifier(name); t.IsArray || isArray {
 		return name + "[]"
 	}
 	return name

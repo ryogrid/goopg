@@ -10,6 +10,7 @@ import (
 // setTypeSchema is AlterTypeNamespace (typecmds.c), for ALTER DOMAIN too.
 func (o *ddlOp) setTypeSchema(im *catalog.InMemory, name parser.ObjectName, schema string) error {
 	db := o.ctx.CurrentDatabaseOid
+	im = im.ByBareTypeName()
 	if isTempSchemaName(schema) || isTempSchemaName(name.Schema) {
 		return &ExecError{Code: "0A000", Message: "cannot move objects into or out of temporary schemas"}
 	}
@@ -73,6 +74,7 @@ func (o *ddlOp) setTypeSchema(im *catalog.InMemory, name parser.ObjectName, sche
 
 // userTypeNamespace is typnamespace of an enum, composite or range type.
 func userTypeNamespace(im *catalog.InMemory, name string, db uint32) uint32 {
+	im = im.ByBareTypeName()
 	if et, ok := im.LookupEnum(name, db); ok {
 		return et.NamespaceOID
 	}
