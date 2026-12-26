@@ -428,8 +428,11 @@ func compareRandomScripts(t *testing.T, env string, count int, maker func(*choic
 		if i := slices.IndexFunc(out[len(out)-1], func(a changeAnswer) bool {
 			// ExecInitModifyTable of 18.3 takes the SQL of another partition if the
 			// executor has pruned one before it: relation "w.t2" does not exist.
+			// Two changes in WITH with asynchronous scans can meet on one connection,
+			// and a constant record that a shard returns has no input function.
 			return a.code == "gone" || a.code == "XX000" || strings.HasPrefix(a.message, "moving row to another partition") ||
-				a.code == "42P01" && strings.HasPrefix(a.message, `relation "w.`)
+				a.code == "42P01" && strings.HasPrefix(a.message, `relation "w.`) ||
+				a.message == "another command is already in progress" || strings.HasPrefix(a.message, "input of anonymous composite types")
 		}); i >= 0 {
 			failure = out[len(out)-1][i]
 			return nil
