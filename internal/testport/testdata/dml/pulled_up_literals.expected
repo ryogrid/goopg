@@ -1,0 +1,248 @@
+-- the type of a literal and of a parameter in a subquery that is pulled up
+create table a (id int, k int, s text); create table c (id int, k int); create table d (k int, n numeric, s text); create table b (id int, s text);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+insert into a values (1, 1, 'x'), (2, 2, 'y'); insert into c values (1, 1), (2, 1); insert into d values (1, 1.5, 'q'), (2, 2.5, 'r'); insert into b values (1, 'l'), (2, 'm');
+INSERT 0 2
+INSERT 0 2
+INSERT 0 2
+INSERT 0 2
+create view va as select id, k from a where k is not null;
+CREATE VIEW
+select json_agg(t5.s order by t5.s) from a t3 join (select id as k, 'a' as s from c t6) t5 on t3.id = t5.k;
+  json_agg  
+------------
+ ["a", "a"]
+(1 row)
+
+select json_agg(t5.s order by t5.s) from (select id as k, 'a' as s from c t6) t5;
+  json_agg  
+------------
+ ["a", "a"]
+(1 row)
+
+select json_agg(t5.s) from a t3 join (select id as k, 'a' as s from c t6) t5 on t3.id = t5.k;
+  json_agg  
+------------
+ ["a", "a"]
+(1 row)
+
+select mode() within group (order by t3.s), json_agg(t5.s) from a t3 join (select id as k, 'a' as s from c t6) t5 on t3.id = t5.k;
+ mode |  json_agg  
+------+------------
+ x    | ["a", "a"]
+(1 row)
+
+select mode() within group (order by t3.s), json_agg(t5.s order by t5.s) from a t3 join (select id as k, 'a' as s from c t6 where 'a' = 'a') t5 on t3.id = t5.k;
+ mode |  json_agg  
+------+------------
+ x    | ["a", "a"]
+(1 row)
+
+select mode() within group (order by t3.s), json_agg(t5.s order by t5.s), count(*) from a t3 right join va t4 on t3.id = t4.id and t3.id = t3.id join (select t6.id as k, 'a' as s from c t6) t5 on t3.id = t5.k;
+ mode |  json_agg  | count 
+------+------------+-------
+ x    | ["a", "a"] |     2
+(1 row)
+
+select mode() within group (order by t5.s), count(*) from a t3 join (select t6.id as k, 'a' as s from c t6) t5 on t3.id = t5.k;
+ mode | count 
+------+-------
+ a    |     2
+(1 row)
+
+select mode() within group (order by t5.s) from (select 'a' as s) t5;
+ mode 
+------
+ a
+(1 row)
+
+select array_agg(t5.s), json_agg(t5.s), max(t5.s), pg_typeof(max(t5.s)), pg_typeof(min(s)), jsonb_agg(s order by s desc) from (select id as k, 'a' as s from c t6) t5 group by k;
+ array_agg | json_agg | max | pg_typeof | pg_typeof | jsonb_agg 
+-----------+----------+-----+-----------+-----------+-----------
+ {a}       | ["a"]    | a   | text      | text      | ["a"]
+ {a}       | ["a"]    | a   | text      | text      | ["a"]
+(2 rows)
+
+select t5.s, pg_typeof(t5.s), to_json(t5.s), array[t5.s] from a t3 join (select id as k, 'a' as s from c t6) t5 on t3.id = t5.k order by 1;
+ s | pg_typeof | to_json | array 
+---+-----------+---------+-------
+ a | text      | "a"     | {a}
+ a | text      | "a"     | {a}
+(2 rows)
+
+select row_number() over (order by t5.s), first_value(t5.s) over (order by t5.s), lag(t5.s) over () from a t3 join (select id as k, 'a' as s from c t6) t5 on t3.id = t5.k order by 1;
+ row_number | first_value | lag 
+------------+-------------+-----
+          1 | a           | 
+          2 | a           | a
+(2 rows)
+
+select json_agg(t5.s) from (select id as k, 'a' as s from c t6) t5;
+  json_agg  
+------------
+ ["a", "a"]
+(1 row)
+
+select json_agg(t5.s) from (select 'a' as s) t5;
+ json_agg 
+----------
+ ["a"]
+(1 row)
+
+select to_json(t5.s) from (select 'a' as s from c) t5;
+ to_json 
+---------
+ "a"
+ "a"
+(2 rows)
+
+select to_json(t5.s) from (select 'a' as s from c offset 0) t5;
+ to_json 
+---------
+ "a"
+ "a"
+(2 rows)
+
+with t5 as (select 'a' as s from c) select to_json(s) from t5;
+ to_json 
+---------
+ "a"
+ "a"
+(2 rows)
+
+prepare p2 as select to_json(t5.s) from (select $1 as s from c) t5; execute p2('q');
+PREPARE
+ to_json 
+---------
+ "q"
+ "q"
+(2 rows)
+
+prepare p3 as select pg_typeof(t5.s) from (select $1 as s from c) t5; execute p3('q');
+PREPARE
+ pg_typeof 
+-----------
+ text
+ text
+(2 rows)
+
+prepare p4 as select t5.s || 'x', upper(s), max(s), json_agg(s) from (select $1 as s from c) t5 group by s; execute p4('q');
+PREPARE
+ ?column? | upper | max |  json_agg  
+----------+-------+-----+------------
+ qx       | Q     | q   | ["q", "q"]
+(1 row)
+
+select parameter_types from pg_prepared_statements order by name;
+ parameter_types 
+-----------------
+ {text}
+ {text}
+ {text}
+(3 rows)
+
+select to_json(t5.n) from (select null as n from c) t5;
+ to_json 
+---------
+ 
+ 
+(2 rows)
+
+select to_json(t5.n), array_agg(n) from (select null as n) t5 group by n;
+ to_json | array_agg 
+---------+-----------
+         | {NULL}
+(1 row)
+
+select t5.s + 1 from (select '1' as s from c) t5;
+ERROR:  operator does not exist: text + integer
+LINE 1: select t5.s + 1 from (select '1' as s from c) t5;
+                    ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select date_trunc('day', t5.s) from (select '2020-01-01' as s from c) t5;
+ERROR:  function date_trunc(unknown, text) does not exist
+LINE 1: select date_trunc('day', t5.s) from (select '2020-01-01' as ...
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select length(t5.s), pg_typeof(t5.s) from (select '2020-01-01' as s from c) t5;
+ length | pg_typeof 
+--------+-----------
+     10 | text
+     10 | text
+(2 rows)
+
+deallocate all; alter table c add s text; update c set s = chr(112 + id);
+DEALLOCATE ALL
+ALTER TABLE
+UPDATE 2
+prepare q1(text) as select to_json($1), array_agg($1), pg_typeof($1), $1 from c; execute q1('q');
+PREPARE
+ to_json | array_agg | pg_typeof | ?column? 
+---------+-----------+-----------+----------
+ "q"     | {q,q}     | text      | q
+(1 row)
+
+prepare q2(varchar) as select to_json($1), pg_typeof($1), json_build_array($1) from c; execute q2('q');
+PREPARE
+ to_json |     pg_typeof     | json_build_array 
+---------+-------------------+------------------
+ "q"     | character varying | ["q"]
+ "q"     | character varying | ["q"]
+(2 rows)
+
+prepare q3(text) as select $1 = 1; execute q3('1');
+ERROR:  operator does not exist: text = integer
+LINE 1: prepare q3(text) as select $1 = 1;
+                                      ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  prepared statement "q3" does not exist
+prepare q4(text) as select id from c where s = $1; execute q4('q'); explain (costs off) execute q4('q');
+PREPARE
+ id 
+----
+  1
+(1 row)
+
+        QUERY PLAN         
+---------------------------
+ Seq Scan on c
+   Filter: (s = 'q'::text)
+(2 rows)
+
+prepare q5(text) as select id from c where s like $1; execute q5('q%'); explain (costs off) execute q5('q%');
+PREPARE
+ id 
+----
+  1
+(1 row)
+
+         QUERY PLAN          
+-----------------------------
+ Seq Scan on c
+   Filter: (s ~~ 'q%'::text)
+(2 rows)
+
+prepare q6(text) as select $1 || 'x', $1 || id, array[$1], row($1), array['a'] || $1 from c; execute q6('q');
+PREPARE
+ ?column? | ?column? | array | row | ?column? 
+----------+----------+-------+-----+----------
+ qx       | q1       | {q}   | (q) | {a,q}
+ qx       | q2       | {q}   | (q) | {a,q}
+(2 rows)
+
+create function f(x anyelement) returns text language sql as 'select pg_typeof(x)::text'; prepare q7(text) as select f($1), coalesce($1, 'z'), nullif($1, 'q'); execute q7('q'); execute q7(null);
+CREATE FUNCTION
+PREPARE
+  f   | coalesce | nullif 
+------+----------+--------
+ text | q        | 
+(1 row)
+
+  f   | coalesce | nullif 
+------+----------+--------
+ text | z        | 
+(1 row)
+

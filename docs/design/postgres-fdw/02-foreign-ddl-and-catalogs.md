@@ -93,7 +93,7 @@ used (05, 06, 08) or the error is raised:
 | Statement | Result |
 |---|---|
 | any access, wrapper without handler | 55000 `foreign-data wrapper "w" has no handler` |
-| MERGE target | 0A000 `cannot execute MERGE on relation "ft"` + DETAIL |
+| MERGE target, or a child of it that ON does not exclude | 0A000 `cannot execute MERGE on relation "ft"` + DETAIL |
 | COPY TO | 42809 `cannot copy from foreign table "ft"` + HINT |
 | LOCK, CREATE INDEX, REINDEX, CLUSTER | 42809 with the per-command text |
 | VACUUM | WARNING `skipping "ft" --- cannot vacuum non-tables or special system tables` |

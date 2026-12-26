@@ -2225,7 +2225,8 @@ func (o *insertOp) appendInsertRetRow(row Row) error {
 	row = withOldNew(o.ctx, row, o.plan.OldNewAt, nil, row, tidDatum(o.retTID, o.hasRetTID))
 	slot := returningSlot(row, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	o.returns(o.ctx, o.plan.Table)
+	retRow, err := evalReturning(o.ctx, o.plan.Returning, slot)
 	if err != nil {
 		return err
 	}
@@ -4611,17 +4612,23 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 	}
 	slot := returningSlot(evalRow, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	o.returns(o.ctx, o.plan.Table)
+	retRow, err := evalReturning(o.ctx, o.plan.Returning, slot)
 	if err != nil {
 		return err
 	}
 	return o.add(retRow)
 }
 
-// storedForeign takes a row that was moved from one table to foreign table leaf.
-func (o *updateOp) storedForeign(leaf, from *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
-	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
-		o.retTID, o.hasRetTID, o.retOldFrom = tid, has, from
+// storedForeign takes a row that was moved from old in one table to foreign table
+// leaf.
+func (o *updateOp) storedForeign(leaf, from *catalog.Table, old storage.ItemPointer, oldRow, fromPortion Row) func(Row, Datum) error {
+	returning := len(o.plan.Returning) > 0 || o.merge.returning()
+	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, returning, func(row Row, tid storage.ItemPointer, has bool) error {
+		if o.merge != nil {
+			return o.merge.moved(from).collectReturningRow(optimizer.MergeActionUpdate, leaf, oldRow, row, fromPortion, old, tid, has)
+		}
+		o.retTID, o.hasRetTID, o.retOldFrom, o.retOldTID = tid, has, from, old
 		defer func() { o.retOldFrom = nil }()
 		return o.appendUpdateRetRowWithFrom(oldRow, row, fromPortion)
 	})
@@ -5048,7 +5055,8 @@ func (o *deleteOp) appendDeleteRetRowWithUsing(oldRow Row, usingPortion Row) err
 	evalRow = withOldNew(o.ctx, evalRow, o.plan.OldNewAt, oldRow, nil, tidDatum(o.retTID, o.hasRetTID))
 	slot := returningSlot(evalRow, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	o.returns(o.ctx, o.plan.Table)
+	retRow, err := evalReturning(o.ctx, o.plan.Returning, slot)
 	if err != nil {
 		return err
 	}

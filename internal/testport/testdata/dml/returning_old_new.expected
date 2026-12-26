@@ -1,0 +1,708 @@
+-- old and new of RETURNING: rows that do not exist, tableoid and ctid, sublinks
+\set VERBOSITY terse
+create table t (id int, v int); create table p (id int, v int) partition by list (id); create table p1 partition of p for values in (1, 2, 3); create table p2 partition of p default;
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+insert into t values (1, 1) returning old.tableoid::regclass, new.tableoid::regclass, old.ctid, old.id;
+ tableoid | tableoid | ctid | id 
+----------+----------+------+----
+          | t        |      |   
+(1 row)
+
+INSERT 0 1
+insert into p values (1, 1), (4, 4) returning old.tableoid::regclass, new.tableoid::regclass, old.ctid, old.id;
+ tableoid | tableoid | ctid | id 
+----------+----------+------+----
+          | p1       |      |   
+          | p2       |      |   
+(2 rows)
+
+INSERT 0 2
+update p set id = 5 where id = 1 returning old.tableoid::regclass, new.tableoid::regclass, old.ctid, old.id;
+ tableoid | tableoid | ctid  | id 
+----------+----------+-------+----
+ p1       | p2       | (0,1) |  1
+(1 row)
+
+UPDATE 1
+merge into t using (values (1, 2), (2, 2)) c(i, w) on t.id = i when matched then update set v = w when not matched then insert values (i, w) returning old.tableoid::regclass, new.tableoid::regclass, old.ctid, new.ctid, old.id;
+ tableoid | tableoid | ctid  | ctid  | id 
+----------+----------+-------+-------+----
+ t        | t        | (0,1) | (0,2) |  1
+          | t        |       | (0,3) |   
+(2 rows)
+
+MERGE 2
+merge into p using (values (1, 2), (5, 2)) c(i, w) on p.id = i when matched then update set id = 2 when not matched then insert values (i, w) returning old.tableoid::regclass, new.tableoid::regclass, old.ctid, new.ctid, old.id;
+ tableoid | tableoid | ctid  | ctid  | id 
+----------+----------+-------+-------+----
+ p2       | p1       | (0,2) | (0,2) |  5
+          | p1       |       | (0,3) |   
+(2 rows)
+
+MERGE 2
+begin; merge into p using (values (1, 2), (5, 2)) c(i, w) on p.id = i when matched then delete returning old.tableoid::regclass, new.tableoid::regclass, p.tableoid::regclass, old.ctid, new.ctid, old.id; rollback;
+BEGIN
+ tableoid | tableoid | tableoid | ctid  | ctid | id 
+----------+----------+----------+-------+------+----
+ p1       |          | p1       | (0,3) |      |  1
+(1 row)
+
+MERGE 1
+ROLLBACK
+delete from t returning old.tableoid::regclass, new.tableoid::regclass, t.tableoid::regclass, old.ctid, new.ctid, old.id;
+ tableoid | tableoid | tableoid | ctid  | ctid | id 
+----------+----------+----------+-------+------+----
+ t        |          | t        | (0,2) |      |  1
+ t        |          | t        | (0,3) |      |  2
+(2 rows)
+
+DELETE 2
+delete from p returning old.tableoid::regclass, new.tableoid::regclass, p.tableoid::regclass, old.ctid, new.ctid, old.id;
+ tableoid | tableoid | tableoid | ctid  | ctid | id 
+----------+----------+----------+-------+------+----
+ p1       |          | p1       | (0,2) |      |  2
+ p1       |          | p1       | (0,3) |      |  1
+ p2       |          | p2       | (0,1) |      |  4
+(3 rows)
+
+DELETE 3
+create table u (id int primary key, v int); insert into u values (1, 1);
+CREATE TABLE
+INSERT 0 1
+insert into u values (1, 1), (2, 2) on conflict (id) do update set v = 9 returning old.tableoid::regclass, new.tableoid::regclass, old.ctid, old.id;
+ tableoid | tableoid | ctid  | id 
+----------+----------+-------+----
+ u        | u        | (0,1) |  1
+          | u        |       |   
+(2 rows)
+
+INSERT 0 2
+insert into u values (1, 1), (2, 2), (3, 3) on conflict (id) do update set v = excluded.v returning old.ctid, new.ctid, ctid, new.tableoid::regclass, old.*;
+ ctid  | ctid  | ctid  | tableoid | id | v 
+-------+-------+-------+----------+----+---
+ (0,2) | (0,4) | (0,4) | u        |  1 | 9
+ (0,3) | (0,5) | (0,5) | u        |  2 | 2
+       | (0,6) | (0,6) | u        |    |  
+(3 rows)
+
+INSERT 0 3
+insert into u values (1, 1), (7, 2) on conflict (id) do update set v = 8 returning old, new, old.tableoid is null as o, old.ctid;
+  old  |  new  | o | ctid  
+-------+-------+---+-------
+ (1,1) | (1,8) | f | (0,4)
+       | (7,2) | t | 
+(2 rows)
+
+INSERT 0 2
+create table pu (id int primary key, v int) partition by range (id); create table pu1 partition of pu for values from (0) to (5); create table pu2 (v int, id int not null); alter table pu attach partition pu2 for values from (5) to (9);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+ALTER TABLE
+insert into pu values (1, 1), (6, 6); insert into pu values (1, 2), (6, 2), (2, 2), (7, 2) on conflict (id) do update set v = excluded.v returning old.tableoid::regclass, new.tableoid::regclass, tableoid::regclass, old.ctid, new.ctid, old.*, new.*;
+INSERT 0 2
+ tableoid | tableoid | tableoid | ctid  | ctid  | id | v | id | v 
+----------+----------+----------+-------+-------+----+---+----+---
+ pu1      | pu1      | pu1      | (0,1) | (0,2) |  1 | 1 |  1 | 2
+ pu2      | pu2      | pu2      | (0,1) | (0,2) |  6 | 6 |  6 | 2
+          | pu1      | pu1      |       | (0,3) |    |   |  2 | 2
+          | pu2      | pu2      |       | (0,3) |    |   |  7 | 2
+(4 rows)
+
+INSERT 0 4
+update u set v = 0 returning old.tableoid::regclass, new.tableoid::regclass; update u set v = 0 returning old.tableoid = new.tableoid;
+ tableoid | tableoid 
+----------+----------
+ u        | u
+ u        | u
+ u        | u
+ u        | u
+(4 rows)
+
+UPDATE 4
+ ?column? 
+----------
+ t
+ t
+ t
+ t
+(4 rows)
+
+UPDATE 4
+delete from u returning new.tableoid; insert into u values (1, 1) returning with (old as o, new as n) o.tableoid::regclass, n.tableoid::regclass;
+ tableoid 
+----------
+         
+         
+         
+         
+(4 rows)
+
+DELETE 4
+ tableoid | tableoid 
+----------+----------
+          | u
+(1 row)
+
+INSERT 0 1
+explain (verbose, costs off) delete from u returning old.tableoid, new.tableoid, tableoid, new.ctid;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Delete on public.u
+   Output: old.tableoid, new.tableoid, tableoid, new.ctid
+   ->  Seq Scan on public.u
+         Output: ctid
+(4 rows)
+
+create view uv as select * from u; insert into uv values (4, 4) returning old.id, new.id, old.v is null; delete from uv returning old, new;
+CREATE VIEW
+ id | id | ?column? 
+----+----+----------
+    |  4 | t
+(1 row)
+
+INSERT 0 1
+  old  | new 
+-------+-----
+ (1,1) | 
+ (4,4) | 
+(2 rows)
+
+DELETE 2
+insert into u values (1, 1) returning (select old.tableoid::regclass), (select new.tableoid::regclass), (select old.tableoid is null from t limit 1);
+ tableoid | tableoid | ?column? 
+----------+----------+----------
+          | u        | 
+(1 row)
+
+INSERT 0 1
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server s foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); end $$;
+DO
+create user mapping for current_user server s options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create foreign table fu (id int, v int) server s options (table_name 'u'); create table fp (id int, v int) partition by list (id); create foreign table fp1 partition of fp for values in (1) server s options (table_name 'r'); create table fp2 partition of fp default; create table r (id int, v int);
+CREATE FOREIGN TABLE
+CREATE TABLE
+CREATE FOREIGN TABLE
+CREATE TABLE
+CREATE TABLE
+insert into fu values (21, 1), (22, 2) returning old.tableoid::regclass, new.tableoid::regclass, new.ctid is null, old.ctid;
+ tableoid | tableoid | ?column? | ctid 
+----------+----------+----------+------
+          | fu       | f        | 
+          | fu       | f        | 
+(2 rows)
+
+INSERT 0 2
+update fu set v = v + 1 where id = 21 returning old.tableoid::regclass, new.tableoid::regclass, old.*, new.*;
+ tableoid | tableoid | id | v | id | v 
+----------+----------+----+---+----+---
+ fu       | fu       | 21 | 1 | 21 | 2
+(1 row)
+
+UPDATE 1
+delete from fu where id = 21 returning old.tableoid::regclass, new.tableoid::regclass, fu.tableoid::regclass; delete from fu where random() < 2 returning old.tableoid::regclass, new.tableoid::regclass;
+ tableoid | tableoid | tableoid 
+----------+----------+----------
+ fu       |          | fu
+(1 row)
+
+DELETE 1
+ tableoid | tableoid 
+----------+----------
+ fu       | 
+ fu       | 
+(2 rows)
+
+DELETE 2
+insert into fp values (1, 1), (2, 2) returning old.tableoid::regclass, new.tableoid::regclass, tableoid::regclass;
+ tableoid | tableoid | tableoid 
+----------+----------+----------
+          | fp1      | fp1
+          | fp2      | fp2
+(2 rows)
+
+INSERT 0 2
+update fp set id = 1 where id = 2 returning old.tableoid::regclass, new.tableoid::regclass, tableoid::regclass;
+ tableoid | tableoid | tableoid 
+----------+----------+----------
+ fp2      | fp1      | fp1
+(1 row)
+
+UPDATE 1
+delete from fp returning old.tableoid::regclass, new.tableoid::regclass, tableoid::regclass; 
+ tableoid | tableoid | tableoid 
+----------+----------+----------
+ fp1      |          | fp1
+ fp1      |          | fp1
+(2 rows)
+
+DELETE 2
+explain (verbose, costs off) delete from fu returning old.tableoid, new.tableoid;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Delete on public.fu
+   Output: old.tableoid, new.tableoid
+   Remote SQL: DELETE FROM public.u WHERE ctid = $1
+   ->  Foreign Scan on public.fu
+         Output: ctid
+         Remote SQL: SELECT ctid FROM public.u FOR UPDATE
+(6 rows)
+
+explain (verbose, costs off) insert into fu values (1, 1) returning old.tableoid;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Insert on public.fu
+   Output: old.tableoid
+   Remote SQL: INSERT INTO public.u(id, v) VALUES ($1, $2)
+   Batch Size: 1
+   ->  Result
+         Output: 1, 1
+(6 rows)
+
+explain (verbose, costs off) update fu set v = 1 returning new.tableoid;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Update on public.fu
+   Output: new.tableoid
+   Remote SQL: UPDATE public.u SET v = $2 WHERE ctid = $1
+   ->  Foreign Scan on public.fu
+         Output: 1, ctid, fu.*
+         Remote SQL: SELECT id, v, ctid FROM public.u FOR UPDATE
+(6 rows)
+
+create table inh (v int) inherits (u); insert into inh values (77, 7); insert into u values (78, 7); update u set v = 5 returning old.tableoid::regclass, tableoid::regclass, (select tableoid::regclass), (select u.tableoid::regclass from only u x limit 1), coalesce((select (select new.tableoid::regclass)), null), (select x.tableoid::regclass from only u x limit 1);
+NOTICE:  moving and merging column "v" with inherited definition
+CREATE TABLE
+INSERT 0 1
+INSERT 0 1
+ tableoid | tableoid | tableoid | tableoid | coalesce | tableoid 
+----------+----------+----------+----------+----------+----------
+ u        | u        | u        | u        | u        | u
+ inh      | inh      | inh      | inh      | inh      | u
+(2 rows)
+
+UPDATE 2
+create schema s1; set search_path = s1;
+CREATE SCHEMA
+SET
+create table t (id int, v int); insert into t values (1, 1);
+CREATE TABLE
+INSERT 0 1
+insert into t values (2, 2) returning (select old is null), (select new), (select old.id), (select new.id), (select new.v from t limit 1), (select count(*) from t where t.id = old.id), (select new.tableoid::regclass), (select new.ctid);
+ ?column? |  new  | id | id | v | count | tableoid | ctid  
+----------+-------+----+----+---+-------+----------+-------
+ t        | (2,2) |    |  2 | 2 |     0 | t        | (0,2)
+(1 row)
+
+INSERT 0 1
+update t set v = 5 returning (select old), (select new), (select old.tableoid::regclass from t x limit 1), (select old.ctid), exists (select from t x where x.id = new.id and x.tableoid = new.tableoid);
+  old  |  new  | tableoid | ctid  | exists 
+-------+-------+----------+-------+--------
+ (1,1) | (1,5) | t        | (0,1) | t
+ (2,2) | (2,5) | t        | (0,2) | t
+(2 rows)
+
+UPDATE 2
+delete from t returning (select old), (select new), (select new is null), (select new.tableoid), (select old.tableoid::regclass);
+  old  | new | ?column? | tableoid | tableoid 
+-------+-----+----------+----------+----------
+ (1,5) |     | t        |          | t
+ (2,5) |     | t        |          | t
+(2 rows)
+
+DELETE 2
+merge into t using (values (1)) c(i) on t.id = i when not matched then insert values (i, i) returning (select merge_action()), (select old), (select new), (select old.tableoid), (select new.tableoid::regclass);
+ merge_action | old |  new  | tableoid | tableoid 
+--------------+-----+-------+----------+----------
+ INSERT       |     | (1,1) |          | t
+(1 row)
+
+MERGE 1
+create schema s2; set search_path = s2;
+CREATE SCHEMA
+SET
+create table t (id int, v int); insert into t values (1, 1), (3, 3);
+CREATE TABLE
+INSERT 0 2
+begin; delete from t returning (select old); rollback;
+BEGIN
+  old  
+-------
+ (1,1)
+ (3,3)
+(2 rows)
+
+DELETE 2
+ROLLBACK
+begin; delete from t returning (select old.id); rollback;
+BEGIN
+ id 
+----
+  1
+  3
+(2 rows)
+
+DELETE 2
+ROLLBACK
+begin; delete from t returning old, (select old); rollback;
+BEGIN
+  old  |  old  
+-------+-------
+ (1,1) | (1,1)
+ (3,3) | (3,3)
+(2 rows)
+
+DELETE 2
+ROLLBACK
+begin; delete from t returning old.id, (select old); rollback;
+BEGIN
+ id |  old  
+----+-------
+  1 | (1,1)
+  3 | (3,3)
+(2 rows)
+
+DELETE 2
+ROLLBACK
+begin; delete from t returning (select old.*::text), (select t), (select old.id + 1); rollback;
+BEGIN
+  old  |   t   | ?column? 
+-------+-------+----------
+ (1,1) | (1,1) |        2
+ (3,3) | (3,3) |        4
+(2 rows)
+
+DELETE 2
+ROLLBACK
+begin; update t set v = 9 returning (select old); rollback;
+BEGIN
+  old  
+-------
+ (1,1)
+ (3,3)
+(2 rows)
+
+UPDATE 2
+ROLLBACK
+begin; update t set v = 9 returning (select old), (select new); rollback;
+BEGIN
+  old  |  new  
+-------+-------
+ (1,1) | (1,9)
+ (3,3) | (3,9)
+(2 rows)
+
+UPDATE 2
+ROLLBACK
+begin; update t set v = 9 returning (select new); rollback;
+BEGIN
+  new  
+-------
+ (1,9)
+ (3,9)
+(2 rows)
+
+UPDATE 2
+ROLLBACK
+begin; insert into t values (5, 5), (6, 6) returning (select new); rollback;
+BEGIN
+  new  
+-------
+ (5,5)
+ (6,6)
+(2 rows)
+
+INSERT 0 2
+ROLLBACK
+begin; insert into t values (5, 5), (6, 6) returning (select new is null), (select old is null); rollback;
+BEGIN
+ ?column? | ?column? 
+----------+----------
+ f        | t
+ f        | t
+(2 rows)
+
+INSERT 0 2
+ROLLBACK
+begin; delete from t returning (select old is null), (select new is null); rollback;
+BEGIN
+ ?column? | ?column? 
+----------+----------
+ f        | t
+ f        | t
+(2 rows)
+
+DELETE 2
+ROLLBACK
+begin; merge into t using (values (1), (2)) c(i) on t.id = i when not matched then insert values (i, i) when matched then delete returning (select new), new; rollback;
+BEGIN
+  new  |  new  
+-------+-------
+       | 
+ (2,2) | (2,2)
+(2 rows)
+
+MERGE 2
+ROLLBACK
+begin; merge into t using (values (1), (2)) c(i) on t.id = i when not matched then insert values (i, i) when matched then delete returning (select old), (select merge_action()), (select new.id); rollback;
+BEGIN
+  old  | merge_action | id 
+-------+--------------+----
+ (1,1) | DELETE       |   
+       | INSERT       |  2
+(2 rows)
+
+MERGE 2
+ROLLBACK
+create table p (id int, v int) partition by list (id); create table p1 partition of p for values in (1); create table p2 (v int, id int); alter table p attach partition p2 default; insert into p values (1, 1), (2, 2);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+ALTER TABLE
+INSERT 0 2
+begin; delete from p returning (select p.tableoid::regclass), (select old.tableoid::regclass), (select new.tableoid::regclass), (select old), (select p); rollback;
+BEGIN
+ tableoid | tableoid | tableoid |  old  |   p   
+----------+----------+----------+-------+-------
+ p1       | p1       |          | (1,1) | (1,1)
+ p2       | p2       |          | (2,2) | (2,2)
+(2 rows)
+
+DELETE 2
+ROLLBACK
+begin; update p set id = 3 - id returning (select p.tableoid::regclass), (select old.tableoid::regclass), (select new.tableoid::regclass), (select ctid), (select old), (select p); rollback;
+BEGIN
+ tableoid | tableoid | tableoid | ctid  |  old  |   p   
+----------+----------+----------+-------+-------+-------
+ p2       | p1       | p2       | (0,2) | (1,1) | (2,1)
+ p1       | p2       | p1       | (0,2) | (2,2) | (1,2)
+(2 rows)
+
+UPDATE 2
+ROLLBACK
+begin; insert into p values (1, 5), (7, 7) returning (select p.tableoid::regclass), (select old.tableoid::regclass), (select new.tableoid::regclass); rollback;
+BEGIN
+ tableoid | tableoid | tableoid 
+----------+----------+----------
+ p1       |          | p1
+ p2       |          | p2
+(2 rows)
+
+INSERT 0 2
+ROLLBACK
+begin; insert into p values (1, 5), (7, 7) returning (select p.tableoid::regclass); rollback;
+BEGIN
+ tableoid 
+----------
+ p1
+ p2
+(2 rows)
+
+INSERT 0 2
+ROLLBACK
+begin; merge into p using (values (1), (5)) c(i) on p.id = i when matched then update set id = 3 when not matched then insert values (i, i) returning (select p.tableoid::regclass), (select old.tableoid::regclass), (select new.tableoid::regclass), old.tableoid::regclass, (select 1 from t where old.id = t.id); rollback;
+BEGIN
+ tableoid | tableoid | tableoid | tableoid | ?column? 
+----------+----------+----------+----------+----------
+ p2       | p1       | p2       | p1       |        1
+ p2       |          | p2       |          |         
+(2 rows)
+
+MERGE 2
+ROLLBACK
+begin; delete from p where (select p.tableoid::regclass::text) = 'p2' returning *; rollback;
+BEGIN
+ id | v 
+----+---
+  2 | 2
+(1 row)
+
+DELETE 1
+ROLLBACK
+begin; update p set v = (select p.tableoid::regclass::text = 'p2')::int returning *; rollback;
+BEGIN
+ id | v 
+----+---
+  1 | 0
+  2 | 1
+(2 rows)
+
+UPDATE 2
+ROLLBACK
+create schema s3; set search_path = s3;
+CREATE SCHEMA
+SET
+create table p (id int, v int) partition by list (id); create table p1 partition of p for values in (1); create table p2 (v int, id int); alter table p attach partition p2 default; insert into p values (1, 1), (2, 2);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+ALTER TABLE
+INSERT 0 2
+begin; delete from p returning (select old.tableoid = 'p1'::regclass) ; rollback;
+BEGIN
+ ?column? 
+----------
+ t
+ f
+(2 rows)
+
+DELETE 2
+ROLLBACK
+begin; delete from p returning (select old.tableoid::regclass) ; rollback;
+BEGIN
+ tableoid 
+----------
+ p1
+ p2
+(2 rows)
+
+DELETE 2
+ROLLBACK
+begin; delete from p returning (select old.tableoid::regclass from p limit 1), (select old) ; rollback;
+BEGIN
+ tableoid |  old  
+----------+-------
+ p1       | (1,1)
+ p2       | (2,2)
+(2 rows)
+
+DELETE 2
+ROLLBACK
+begin; delete from p returning old.tableoid::regclass ; rollback;
+BEGIN
+ tableoid 
+----------
+ p1
+ p2
+(2 rows)
+
+DELETE 2
+ROLLBACK
+create schema s4; set search_path = s4;
+CREATE SCHEMA
+SET
+create table u (id int, v int); insert into u values (1, 1), (2, 2);
+CREATE TABLE
+INSERT 0 2
+update u set v = 5 returning (select (select new.id));
+ id 
+----
+  1
+  2
+(2 rows)
+
+UPDATE 2
+update u set v = 5 returning coalesce((select new.id), 1);
+ coalesce 
+----------
+        1
+        2
+(2 rows)
+
+UPDATE 2
+update u set v = 5 returning (select (select new)), (select (select old.v + new.v)), (select x from (select new.id as x) q);
+  new  | ?column? | x 
+-------+----------+---
+ (1,5) |       10 | 1
+ (2,5) |       10 | 2
+(2 rows)
+
+UPDATE 2
+update u set v = v + 1 returning (select new.id from u x where x.id = new.id), (select (select count(*) from u where id < old.id));
+ id | count 
+----+-------
+  1 |     0
+  2 |     1
+(2 rows)
+
+UPDATE 2
+update u set v = v + 1 returning (select (select new.tableoid::regclass)), (select (select u.tableoid::regclass)), coalesce((select (select new.tableoid::regclass)), null), (select (select u.ctid) is null);
+ tableoid | tableoid | coalesce | ?column? 
+----------+----------+----------+----------
+ u        | u        | u        | f
+ u        | u        | u        | f
+(2 rows)
+
+UPDATE 2
+create schema s5; set search_path = s5;
+CREATE SCHEMA
+SET
+create table u (id int, v int); insert into u values (1, 1), (2, 2);
+CREATE TABLE
+INSERT 0 2
+update u set v = 5 returning coalesce((select new.id), 1);
+ coalesce 
+----------
+        1
+        2
+(2 rows)
+
+UPDATE 2
+update u set v = 5 returning (select new.id) + 1, abs((select new.id)), case when (select new.id) = 1 then 1 end, array[(select new.id)], greatest((select new.id), 0), nullif((select new.id), 0), (select new.id) is null, (select new.id)::text, row((select new.id)), (select new.id) in (1), 1 in ((select old.id)), not (select old.id = 1);
+ ?column? | abs | case | array | greatest | nullif | ?column? | id | row | ?column? | ?column? | ?column? 
+----------+-----+------+-------+----------+--------+----------+----+-----+----------+----------+----------
+        2 |   1 |    1 | {1}   |        1 |      1 | f        | 1  | (1) | t        | t        | f
+        3 |   2 |      | {2}   |        2 |      2 | f        | 2  | (2) | f        | f        | t
+(2 rows)
+
+UPDATE 2
+update u set v = 5 returning greatest((select new.id), 0);
+ greatest 
+----------
+        1
+        2
+(2 rows)
+
+UPDATE 2
+update u set v = 5 returning array[(select new.id)];
+ array 
+-------
+ {1}
+ {2}
+(2 rows)
+
+UPDATE 2
+update u set v = 5 returning case when true then (select new.id) else 0 end;
+ case 
+------
+    1
+    2
+(2 rows)
+
+UPDATE 2
+update u set v = 5 returning coalesce((select u.id), 1), coalesce(new.id, 1);
+ coalesce | coalesce 
+----------+----------
+        1 |        1
+        2 |        2
+(2 rows)
+
+UPDATE 2
+select coalesce((select x.id), 1) from u x;
+ coalesce 
+----------
+        1
+        2
+(2 rows)
+
+delete from u returning coalesce((select old.id), 1);
+ coalesce 
+----------
+        1
+        2
+(2 rows)
+
+DELETE 2
+insert into u values (1, 1) returning coalesce((select new.id), 1);
+ coalesce 
+----------
+        1
+(1 row)
+
+INSERT 0 1

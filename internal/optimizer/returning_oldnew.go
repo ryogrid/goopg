@@ -59,17 +59,23 @@ func resolveReturningOf(targets []parser.ResTarget, options []parser.ReturningOp
 		}
 	}
 	exprs, out, err := resolveTargets(targets, ctx)
+	readsTableOid := false
+	walkReturning(exprs, func(x Expr, depth int) {
+		if t, ok := x.(*TableOidExpr); ok && t.TableOID == target.table.OID && t.Level == depth && t.SourceTableIdx <= 1 {
+			t.Returned = true
+			readsTableOid = readsTableOid || t.OldNew > 0
+		}
+	})
 	if err != nil || !wanted {
 		return exprs, out, 0, err
 	}
 	// A column can have the name too.
 	oldRead, newRead := oldNewColumns(exprs, len(target.table.Columns), at)
-	for i := range oldRead {
-		if oldRead[i] || newRead[i] {
-			return exprs, out, at, nil
-		}
+	read := readsTableOid || slices.Contains(oldRead, true) || slices.Contains(newRead, true)
+	if !read {
+		at = 0
 	}
-	return exprs, out, 0, nil
+	return exprs, out, at, nil
 }
 
 func returningNames(options []parser.ReturningOption, bindings []rangeBinding) ([2]string, error) {
@@ -94,34 +100,46 @@ func (r *foreignRefs) names(name string) bool {
 	return false
 }
 
+// walkReturning visits the expressions of a RETURNING list and those of its sublinks,
+// which are depth queries below it.
+func walkReturning(exprs []Expr, visit func(x Expr, depth int)) {
+	inside := func(e Expr, depth int) {
+		WalkExprHostScope(e, func(x Expr) { visit(x, depth) })
+	}
+	for _, e := range exprs {
+		WalkExprHostScope(e, func(x Expr) {
+			visit(x, 0)
+			deepVisitSublinkChildren(x, 0, inside)
+		})
+	}
+}
+
 // oldNewColumns marks the columns, n and then ctid, that exprs read of the old
 // and of the new row.
 func oldNewColumns(exprs []Expr, n, at int) (oldRead, newRead []bool) {
 	read := make([]bool, at+2*(n+1))
 	AddColumns(exprs, read)
 	oldRead, newRead = read[at:at+n+1], read[at+n+1:]
-	for _, e := range exprs {
-		WalkExprHostScope(e, func(x Expr) {
-			// Needs to know whether there is a row.
-			if r, ok := x.(*ReturningExpr); ok {
-				if r.IsOld {
-					oldRead[0] = true
-				} else {
-					newRead[0] = true
-				}
+	walkReturning(exprs, func(x Expr, _ int) {
+		// Needs to know whether there is a row.
+		if r, ok := x.(*ReturningExpr); ok {
+			if r.IsOld {
+				oldRead[0] = true
+			} else {
+				newRead[0] = true
 			}
-			if w, ok := x.(*MergeWholeRowRef); ok {
-				row := newRead
-				if w.IsOld {
-					row = oldRead
-				}
-				for i := range row[:n] {
-					row[i] = true
-				}
-				AddColumns(w.Computed, read)
+		}
+		if w, ok := x.(*MergeWholeRowRef); ok {
+			row := newRead
+			if w.IsOld {
+				row = oldRead
 			}
-		})
-	}
+			for i := range row[:n] {
+				row[i] = true
+			}
+			AddColumns(w.Computed, read)
+		}
+	})
 	return oldRead, newRead
 }
 

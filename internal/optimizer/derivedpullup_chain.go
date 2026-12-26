@@ -1028,7 +1028,11 @@ func asTypedOutput(e parser.Expr) (parser.Expr, bool) {
 	default:
 		return e, true
 	}
-	return parser.NewCastExpr(e.Pos(), e, parser.ObjectName{Schema: "pg_catalog", Name: "text"}, nil), true
+	return asText(e), true
+}
+
+func asText(e parser.Expr) parser.Expr {
+	return parser.NewCastExpr(e.Pos(), e, parser.ObjectName{Schema: "pg_catalog", Name: "text"}, nil)
 }
 
 // onlyStrict is !contain_nonstrict_functions: e is NULL if one of its columns is.

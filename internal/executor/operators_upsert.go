@@ -107,6 +107,7 @@ type upsertOp struct {
 	// insert or ON CONFLICT DO UPDATE just wrote. M0149-0001h1a84.
 	retTID    storage.ItemPointer
 	hasRetTID bool
+	retOldTID storage.ItemPointer // of the version that was replaced
 	foreignParts
 }
 
@@ -134,10 +135,15 @@ func (o *upsertOp) appendUpsertRetRow(oldRow, row Row) error {
 	if len(o.plan.Returning) == 0 {
 		return nil
 	}
-	row = withOldNew(o.ctx, row, o.plan.OldNewAt, oldRow, row, NullDatum)
+	n, at := len(row), o.plan.OldNewAt
+	row = withOldNew(o.ctx, row, at, oldRow, row, tidDatum(o.retTID, o.hasRetTID))
+	if at > 0 && oldRow != nil {
+		row[at+n] = tidDatum(o.retOldTID, true)
+	}
 	slot := returningSlot(row, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	o.returns(o.ctx, o.plan.Table)
+	retRow, err := evalReturning(o.ctx, o.plan.Returning, slot)
 	if err != nil {
 		return err
 	}
@@ -723,6 +729,7 @@ func (o *upsertOp) insertRows() error {
 				if err := queueAfterRowEvent(o.ctx, writeTbl, "update", conflictRow, updatedForLeaf, o.updateColumns(), fk); err != nil {
 					return err
 				}
+				o.retOldTID = conflictPtr
 				if err := o.appendUpsertRetRow(evalConflictRow, updated); err != nil {
 					return err
 				}
