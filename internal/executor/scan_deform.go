@@ -510,7 +510,7 @@ func projectLiveSet(p *optimizer.Project, consumers []optimizer.Expr) []bool {
 // enumerate) and collects their column references. It gives up on anything
 // that can read the row as a whole or outside its cells: a whole-row or
 // negative ColumnRef, a merge whole-row reference, a ctid / tableoid read, or
-// a sublink (an unlowered one pushes the entire outer row). Columns past the
+// a sublink that gets the entire outer row (readsWholeRow). Columns past the
 // highest reference are left out of the mask, which reads them as dead.
 func consumerLiveColumns(consumers []optimizer.Expr) []bool {
 	live := []bool{}
@@ -532,6 +532,8 @@ func consumerLiveColumns(consumers []optimizer.Expr) []bool {
 				live[r.Index] = true
 			case *optimizer.SubqueryExpr, *optimizer.MergeWholeRowRef, *optimizer.CTIDExpr, *optimizer.TableOidExpr:
 				known = false
+			default:
+				known = known && !readsWholeRow(x)
 			}
 		})
 		if !ok || !known {
@@ -539,6 +541,23 @@ func consumerLiveColumns(consumers []optimizer.Expr) []bool {
 		}
 	}
 	return live
+}
+
+// readsWholeRow says that x is a sublink, other than a scalar one, whose plan reads
+// the row it is evaluated for through Context.OuterRows, as its references were not
+// made parameters: the columns are not among the expressions of x.
+func readsWholeRow(x optimizer.Expr) bool {
+	switch s := x.(type) {
+	case *optimizer.InExpr:
+		return s.Plan != nil && !s.IsNonCorrelated && len(s.ParParam) == 0
+	case *optimizer.ExistsExpr:
+		return !s.IsNonCorrelated && len(s.ParParam) == 0
+	case *optimizer.ArraySubqueryExpr:
+		return !s.IsNonCorrelated && len(s.ParParam) == 0
+	case *optimizer.MultiAssignSubqElem:
+		return s.Row != nil && !s.Row.IsNonCorrelated
+	}
+	return false
 }
 
 // aggConsumerExprs is every expression a plain or partial Aggregate evaluates
@@ -882,6 +901,8 @@ func deformLateralOuterRefs(right optimizer.Node) int {
 				if !r.IsNonCorrelated || len(r.ParParam) > 0 {
 					known = false
 				}
+			default:
+				known = known && !readsWholeRow(x)
 			}
 		})
 		return ok && known

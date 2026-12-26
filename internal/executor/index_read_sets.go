@@ -294,6 +294,8 @@ func lateralOuterReadSet(right optimizer.Node) []bool {
 				}
 			case *optimizer.MergeWholeRowRef, *optimizer.CTIDExpr, *optimizer.TableOidExpr:
 				known = false
+			default:
+				known = known && !readsWholeRow(x)
 			}
 		})
 		return ok && known
@@ -366,6 +368,8 @@ func exprReadSet(exprs []optimizer.Expr) []bool {
 				}
 			case *optimizer.MergeWholeRowRef, *optimizer.CTIDExpr, *optimizer.TableOidExpr:
 				known = false
+			default:
+				known = known && !readsWholeRow(x)
 			}
 		})
 		if !ok || !known {
