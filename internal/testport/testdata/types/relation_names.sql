@@ -1,0 +1,30 @@
+-- Tables, views, sequences, indexes and composite types share the names of pg_class,
+-- and the row type of a relation takes a name of pg_type.
+create table t (a int, b int);
+create view t as select 1;
+create or replace view t as select 1;
+create view v as select 1 as a;
+create view v as select 1 as a;
+create index ti on t (a);
+create index if not exists ti on t (b);
+create view ti as select 1;
+create type ty as (a int);
+create view ty as select 1;
+create table ty (a int);
+create table if not exists ty (a int);
+create table v (a int);
+create materialized view t as select 1;
+create materialized view ty as select 1;
+create sequence t;
+create sequence ty;
+create sequence if not exists v;
+create index ty on t (b);
+create type t as (a int);
+create domain t as int;
+create type v as enum ('a');
+create table t as select 1;
+create table ty as select 1;
+create schema s;
+create view s.t as select 1 as a;
+create type s.ti as enum ('a');
+select relname, relkind from pg_class where relname in ('t', 'v', 'ti', 'ty') order by 1, 2;

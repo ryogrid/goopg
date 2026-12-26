@@ -49,12 +49,14 @@ func gatePseudoconstantQuals(node Node, cat catalog.Catalog) Node {
 	// NULL reduction builds the same node for its always-false case.
 	if hasConstantFalseConjunct(node) {
 		schema := node.Output()
-		return &Result{
+		dummy := &Result{
 			pos:           node.Pos(),
 			Targets:       identityResultTargets(schema),
 			OneTimeFilter: &BooleanConst{pos: node.Pos(), Value: false},
 			schema:        schema,
 		}
+		keepDroppedCTEs(dummy, node)
+		return dummy
 	}
 	var gates []Expr
 	rewritten := liftPseudoconstantConjuncts(node, cat, &gates)

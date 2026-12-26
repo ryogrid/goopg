@@ -16,11 +16,12 @@ import (
 // float8 values with NULLs and a FILTER, in frames whose head is fixed
 // (UNBOUNDED PRECEDING, ROWS and GROUPS, tails at CURRENT ROW / k FOLLOWING /
 // UNBOUNDED FOLLOWING), whose head slides (restarts), with an EXCLUDE clause
-// (always restarts), and over RANGE frames.
+// (always restarts), and over RANGE frames. The aggregates with an inverse transition
+// function keep their state when the head slides.
 func TestWindowFrameIncrementalMatchesRecompute(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
-	if err := runDDL(t, ctx, "CREATE TABLE wf (grp int, ord int, i int, n numeric, f float8)"); err != nil {
+	if err := runDDL(t, ctx, "CREATE TABLE wf (grp int, ord int, i int, n numeric, f float8, b int8, s numeric, v interval, t bool)"); err != nil {
 		t.Fatal(err)
 	}
 	rng := rand.New(rand.NewSource(62))
@@ -40,7 +41,11 @@ func TestWindowFrameIncrementalMatchesRecompute(t *testing.T) {
 			if rng.Intn(6) == 0 {
 				fv = "NULL"
 			}
-			vals = append(vals, fmt.Sprintf("(%d, %d, %s, %s, %s)", g, o/2, iv, nv, fv))
+			pick := func(of ...string) string { return of[rng.Intn(len(of))] }
+			bv := pick("9223372036854775807", "-9223372036854775808", "3", "-1", "NULL")
+			sv := pick("'NaN'", "'Infinity'", "'-Infinity'", "1.5", "2", "-0.125", "7.50", "NULL")
+			vv := pick("'1 mon 3 days'", "'-04:05:06'", "'infinity'", "'2 years'", "'-7 days'", "NULL")
+			vals = append(vals, fmt.Sprintf("(%d, %d, %s, %s, %s, %s, %s, %s, %s)", g, o/2, iv, nv, fv, bv, sv, vv, pick("true", "true", "false", "NULL")))
 		}
 	}
 	if err := runDDL(t, ctx, "INSERT INTO wf VALUES "+strings.Join(vals, ", ")); err != nil {
@@ -61,7 +66,9 @@ func TestWindowFrameIncrementalMatchesRecompute(t *testing.T) {
 		"GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES",
 	}
 	aggs := []string{"sum(i)", "sum(n)", "sum(f)", "count(*)", "count(n)", "avg(i)", "avg(n)", "min(f)", "max(n)",
-		"sum(n) FILTER (WHERE i > 0)", "array_agg(i)", "string_agg(n::text, ',')", "jsonb_agg(i)"}
+		"sum(n) FILTER (WHERE i > 0)", "array_agg(i)", "string_agg(n::text, ',')", "jsonb_agg(i)",
+		"sum(b)", "avg(b)", "stddev(b)", "var_pop(i)", "variance(n)", "stddev_pop(n)", "sum(s)", "avg(s)", "var_samp(s)",
+		"sum(v)", "avg(v)", "bool_and(t)", "bool_or(t)", "every(t) FILTER (WHERE i > 0)", "sum(i + 1)"}
 	for _, fr := range frames {
 		var cols []string
 		for _, a := range aggs {

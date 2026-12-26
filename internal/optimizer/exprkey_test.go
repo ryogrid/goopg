@@ -169,7 +169,6 @@ var allExprTypes = []parser.Expr{
 	&parser.ParamRef{},
 	&parser.PartitionRangeBoundKeyword{},
 	&parser.RowExpr{},
-	&parser.SimilarToPattern{},
 	&parser.StarExpr{},
 	&parser.StringConst{},
 	&parser.SubqueryExpr{},

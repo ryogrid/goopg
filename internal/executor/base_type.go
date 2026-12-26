@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -81,6 +82,11 @@ func (o *ddlOp) execCreateBaseType(im *catalog.InMemory, s *parser.CreateTypeStm
 	shell, taken := o.typeTaken(im, s.Name)
 	if taken && (shell == nil || !s.HasOptions) {
 		return &ExecError{Code: "42710", Pos: s.Pos(), Message: fmt.Sprintf("type %q already exists", s.Name)}
+	}
+	if ns := o.ctx.Catalog.SchemaOID(cmp.Or(s.Schema, "public"), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); !taken && ns != 0 {
+		if err := takeTypeName(o.ctx, s.Name, ns); err != nil {
+			return err
+		}
 	}
 	if !s.HasOptions {
 		return o.makeShellType(parser.ObjectName{Schema: s.Schema, Name: s.Name})

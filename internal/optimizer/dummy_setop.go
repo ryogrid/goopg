@@ -34,12 +34,19 @@ func pruneDummyUnionAllArms(n Node) Node {
 	switch {
 	case ld && rd:
 		schema := s.Output()
-		return &Result{pos: s.pos, Targets: identityResultTargets(schema),
+		dummy := &Result{pos: s.pos, Targets: identityResultTargets(schema),
 			OneTimeFilter: &BooleanConst{pos: s.pos, Value: false}, schema: schema}
+		keepDroppedCTEs(dummy, left)
+		keepDroppedCTEs(dummy, right)
+		return dummy
 	case ld:
-		return renameSetOpMember(right, s.Output(), s.pos)
+		member := renameSetOpMember(right, s.Output(), s.pos)
+		keepDroppedCTEs(member, left)
+		return member
 	case rd:
-		return renameSetOpMember(left, s.Output(), s.pos)
+		member := renameSetOpMember(left, s.Output(), s.pos)
+		keepDroppedCTEs(member, right)
+		return member
 	}
 	if left == s.Left && right == s.Right {
 		return s
