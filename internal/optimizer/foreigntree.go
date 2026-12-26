@@ -193,6 +193,9 @@ func planTreeChange(op ForeignOp, in foreignChangeInput, cat catalog.Catalog, ps
 			if err != nil {
 				return nil, nil, nil, err
 			}
+			if t == nil { // for the columns of the statement alone
+				continue
+			}
 			t.Root, t.Captured = in.tbl, capturesRows(in.tbl, op.event(), true)
 			m.Table, m.Foreign = t.Table, t
 			if err := m.Foreign.setMember(root, ch.checkQual, fs); err != nil {
