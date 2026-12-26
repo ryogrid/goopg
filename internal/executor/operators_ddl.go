@@ -23927,19 +23927,6 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		// store the fields to enable PL/pgSQL field access/assignment.
 		// M0097-0064, M0097-composite.
 		if s.IsComposite {
-			for _, f := range s.CompositeFields {
-				if err := checkAttributeType(o.ctx, f.Name, compositeFieldColumnType(f.ColType)); err != nil {
-					return err
-				}
-				if err := attributeTypeName(o.ctx, f.ColType, 0); err != nil {
-					return err
-				}
-				// DefineCompositeType → BuildDescForRelation: USAGE on each
-				// attribute type (M0148-0001j3).
-				if err := o.checkTypeFor(isTempSchemaName(s.Schema), f.ColType); err != nil {
-					return err
-				}
-			}
 			fields := make([]catalog.CompositeField, len(s.CompositeFields))
 			for i, f := range s.CompositeFields {
 				fields[i] = catalog.CompositeField{Name: f.Name, ColType: f.ColType, Collation: f.Collation}
@@ -23963,6 +23950,26 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			}
 			if err := checkRenamedTypeName(o.ctx, nsOID, s.Name); err != nil {
 				return err
+			}
+			seen := map[string]bool{} // MergeAttributes
+			for _, f := range s.CompositeFields {
+				if seen[f.Name] {
+					return &ExecError{Code: "42701", Message: fmt.Sprintf("column %q specified more than once", f.Name)}
+				}
+				seen[f.Name] = true
+			}
+			for _, f := range s.CompositeFields {
+				if err := checkAttributeType(o.ctx, f.Name, compositeFieldColumnType(f.ColType)); err != nil {
+					return err
+				}
+				if err := attributeTypeName(o.ctx, f.ColType, 0); err != nil {
+					return err
+				}
+				// DefineCompositeType → BuildDescForRelation: USAGE on each
+				// attribute type (M0148-0001j3).
+				if err := o.checkTypeFor(isTempSchemaName(s.Schema), f.ColType); err != nil {
+					return err
+				}
 			}
 			ct := cat.RegisterCompositeTypeIn(s.Name, fields, nsOID, o.ctx.CurrentDatabaseOid)
 			ct.Owner = o.currentDDLOwnerOID()
@@ -24638,9 +24645,6 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if err := o.checkTypeFor(isTempSchemaName(s.Schema), s.BaseType); err != nil {
 		return err
 	}
-	if e := s.NullClauseError; e != nil { // M0110-0001e
-		return &ExecError{Code: e.Code, Pos: e.Pos, Message: e.Message}
-	}
 	cat, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return nil
@@ -24680,6 +24684,12 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if err := checkRenamedTypeName(o.ctx, nsOID, s.Name); err != nil {
 		return err
 	}
+	if e := s.NullClauseError; e != nil { // M0110-0001e
+		return &ExecError{Code: e.Code, Pos: e.Pos, Message: e.Message}
+	}
+	if err := checkDomainConstraintNames(s); err != nil {
+		return err
+	}
 	checks := slices.Clone(s.Checks)
 	for i, c := range checks {
 		expr, err := bindDomainCheck(o.ctx, c.Expr, baseType)
@@ -24687,6 +24697,9 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 			return err
 		}
 		checks[i].Expr = expr
+	}
+	if err := validateDefaultExpr(s.Default, 0, o.ctx); err != nil {
+		return err
 	}
 	def, err := bindDefault(o.ctx, s.Default, catalog.Column{Name: s.Name, Type: baseType})
 	if err != nil {
@@ -24699,11 +24712,6 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// "Creator becomes owner" convention, mirroring execCreateType's range
 	// branch. M0122-0005 (domain follow-up).
 	d.Owner = o.currentDDLOwnerOID()
-	// NOT NULL is a pg_constraint row (contype 'n') named by CONSTRAINT or
-	// `<domain>_not_null` (domainAddNotNullConstraint). M0110-0001e.
-	if s.NotNull {
-		cat.AddDomainNotNull(d, s.NotNullName)
-	}
 	// Resolve a user-defined enum base type's dynamically-allocated OID and
 	// record it on the domain. TypeNameToOID falls back to text for enum names,
 	// so without this the pg_type row would carry typbasetype=text and pg_dump
@@ -24742,8 +24750,15 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// getDomainConstraints surfaces each and dumpDomain re-emits the inline
 	// `CONSTRAINT <name> CHECK ((<expr>))` clauses, `ORDER BY conname`. A domain
 	// may declare several CHECKs. DU-002 slice 96 (single) / slice 385 (multi).
-	for _, clause := range checks {
-		cat.AddDomainCheck(d, clause.Name, clause.Expr)
+	for i := 0; i <= len(checks); i++ {
+		// NOT NULL is a pg_constraint row (contype 'n') named by CONSTRAINT or
+		// `<domain>_not_null` (domainAddNotNullConstraint). M0110-0001e.
+		if s.NotNull && i == s.NotNullAt() {
+			cat.AddDomainNotNull(d, s.NotNullName)
+		}
+		if i < len(checks) {
+			cat.AddDomainCheck(d, checks[i].Name, checks[i].Expr)
+		}
 	}
 	// Write a pg_type heap row (typtype='d') so pg_dump's getTypes discovers the
 	// domain and a column of the domain type round-trips as its declared type.
@@ -24770,6 +24785,37 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 		}
 		if wrote {
 			mirrorConstraintCatalogFiles(o.ctx)
+		}
+	}
+	return nil
+}
+
+// checkDomainConstraintNames refuses a constraint name that another constraint of the
+// new domain has (domainAddCheckConstraint, domainAddNotNullConstraint).
+func checkDomainConstraintNames(s *parser.CreateDomainStmt) error {
+	taken := map[string]bool{}
+	add := func(name, suffix string) error {
+		if name != "" && taken[name] {
+			return &ExecError{Code: "42710", Message: fmt.Sprintf("constraint %q for domain %q already exists", name, s.Name)}
+		}
+		for n, base := 1, s.Name+suffix; name == ""; n++ {
+			if name = base; taken[name] {
+				name, base = "", fmt.Sprintf("%s%s%d", s.Name, suffix, n)
+			}
+		}
+		taken[name] = true
+		return nil
+	}
+	for i := 0; i <= len(s.Checks); i++ {
+		if s.NotNull && i == s.NotNullAt() {
+			if err := add(s.NotNullName, "_not_null"); err != nil {
+				return err
+			}
+		}
+		if i < len(s.Checks) {
+			if err := add(s.Checks[i].Name, "_check"); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -24914,6 +24960,9 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		var base catalog.Type
 		if d, ok := cat.LookupDomain(name, dbOid); ok {
 			base = d.Base
+		}
+		if err := validateDefaultExpr(s.DefaultExpr, 0, o.ctx); err != nil {
+			return withoutPosition(err) // AlterDomainDefault has no source text
 		}
 		def, err := bindDefault(o.ctx, s.DefaultExpr, catalog.Column{Name: name, Type: base})
 		if err != nil {

@@ -23763,7 +23763,7 @@ func (c *InMemory) domainCheckNameTaken(d *Domain, name string) bool {
 			return true
 		}
 	}
-	return false
+	return d.NotNull && d.NotNullName == name
 }
 
 // LookupDomain finds a domain by name (case-insensitive). M0097-0017.

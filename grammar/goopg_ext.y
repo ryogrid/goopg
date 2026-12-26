@@ -2677,7 +2677,7 @@ domain_constraints:
 domain_constraint:
 		NOT NULL_P                { $$ = domainNull(true, "", $<p>1) }
 	| NULL_P                      { $$ = domainNull(false, "", $<p>1) }
-	| DEFAULT a_expr              { $$ = domainDefault($2) }
+	| DEFAULT a_expr              { $$ = domainDefault($2, $<p>1) }
 	| check_body                  { $$ = domainCheck(yylex, "", $<p>1) }
 	| CONSTRAINT ColId check_body { $$ = domainCheck(yylex, $2, $<p>3) }
 	/* gram.y DomainConstraint: CONSTRAINT name DomainConstraintElem, whose

@@ -23503,7 +23503,7 @@ yydefault:
 		yyDollar = yyS[yypt-2 : yypt+1]
 //line ../../tmp/goopg_grammar.y:8381
 		{
-			yyVAL.node = domainDefault(yyDollar[2].expr)
+			yyVAL.node = domainDefault(yyDollar[2].expr, yyDollar[1].p)
 		}
 	case 2613:
 		yyDollar = yyS[yypt-1 : yypt+1]

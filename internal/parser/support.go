@@ -3384,8 +3384,13 @@ func domainCollate(n ObjectName) domainOp {
 	return func(d *CreateDomainStmt) { d.Collation = &n }
 }
 
-func domainDefault(e Expr) domainOp {
-	return func(d *CreateDomainStmt) { d.Default = e }
+func domainDefault(e Expr, pos int) domainOp {
+	return func(d *CreateDomainStmt) {
+		if d.Default != nil && d.NullClauseError == nil {
+			d.NullClauseError = &DomainNullError{Code: "42601", Message: "multiple default expressions", Pos: pos}
+		}
+		d.Default = e
+	}
 }
 
 func domainNoop() domainOp { return func(*CreateDomainStmt) {} }
@@ -3459,7 +3464,7 @@ func applyDomainConstraints(st *CreateDomainStmt, v any) {
 			nullDefined = true
 			st.NotNull = f.notNull
 			if f.notNull {
-				st.NotNullName = f.name
+				st.NotNullName, st.notNullAt = f.name, len(st.Checks)
 			} else {
 				st.NotNullName = ""
 			}
