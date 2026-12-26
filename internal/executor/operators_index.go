@@ -413,18 +413,9 @@ type indexScanOp struct {
 	// groups, unlike SAOP's possibly-duplicated array elements.
 	skip btreeSkipEnum
 
-	// pidx is the shared leaf-block claim set when this scan is a Gather
-	// worker's driving scan (C-19c, the plain-index-scan sibling of the IOS's
-	// M0134-0189 field); nil for a serial scan, and a nil receiver claims
-	// every block (parallel_scan.go). leafMemo caches this worker's verdicts.
-	//
-	// Only the single-range site in Rescan consults it. The SAOP multi-descent
-	// (rescanSAOP) and the NLI-driven re-probe are never a Gather's driving
-	// scan — the planner's drivingScan (optimizer/parallel.go) admits a plain
-	// index scan only as a bare range/full scan — so those sites stay serial
-	// by construction rather than by a filter they do not apply.
-	pidx     *parallelIndexScanState
-	leafMemo leafClaimMemo
+	// pidx is what the participants share when this scan is the driving scan of a
+	// Gather; nil for a serial scan (parallel_scan.go).
+	pidx *parallelIndexScanState
 
 	searches *int64 // EXPLAIN ANALYZE's count of descents
 
@@ -522,13 +513,6 @@ func (o *indexScanOp) Open(ctx *Context) error {
 		return err
 	}
 	return o.Rescan(nil, 0)
-}
-
-// ownsLeaf reports whether this worker processes entries from leaf block blk
-// (C-19c). The memo makes the shared claim a once-per-leaf cost; see
-// leafClaimMemo.
-func (o *indexScanOp) ownsLeaf(blk storage.BlockNumber) bool {
-	return o.leafMemo.owns(o.pidx, blk)
 }
 
 // openPrep does the one-time setup that is independent of any outer
@@ -629,9 +613,7 @@ func (o *indexScanOp) openPrep(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
 	o.tree = tree
-	if o.pidx.searchesHere() {
-		tree.CountSearches(o.searches)
-	}
+	tree.CountSearches(o.searches)
 	return nil
 }
 
@@ -727,11 +709,11 @@ func (o *indexScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 	// the SAOP arm on purpose: a plan carrying both shapes is a planner bug,
 	// and rescanSkip's shape check is what reports it rather than silently
 	// running the SAOP half.
-	if o.plan.Backward && ((o.plan.SkipPrefix > 0 && !o.skipRangeScan()) || len(o.plan.SAOPKeys) > 0 || o.pidx != nil) {
-		// PG runs these backward too (array keys and skip arrays in reverse,
-		// a parallel scan's backward seize); goopg's planner does not
-		// produce them yet, so one reaching here is a planner bug.
-		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "backward index scan with a ScalarArrayOp, skip or parallel probe is not supported"}
+	if o.plan.Backward && ((o.plan.SkipPrefix > 0 && !o.skipRangeScan()) || len(o.plan.SAOPKeys) > 0) {
+		// PG runs these backward too (array keys and skip arrays in reverse);
+		// goopg's planner does not produce them yet, so one reaching here is a
+		// planner bug.
+		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "backward index scan with a ScalarArrayOp or skip probe is not supported"}
 	}
 	if o.plan.SkipPrefix > 0 && !o.skipRangeScan() {
 		return o.rescanSkip()
@@ -843,13 +825,8 @@ func (o *indexScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 	// (PG's index_getnext_tid model). HOT-chain follow + decode + detoast
 	// stay per Next() as M0092-0001 made them.
 	//
-	// C-19c: under a Gather the leaf filter partitions the TID stream across
-	// workers by index leaf block, exactly as the index-only scan's Open does
-	// (operators_indexonly.go). nil for a serial scan.
-	var leafFilter func(storage.BlockNumber) bool
-	if o.pidx != nil {
-		leafFilter = o.ownsLeaf
-	}
+	// The participants of a Gather share the position (parallelIndexScanState).
+	shared := o.pidx.scan(loBytes, hiBytes, loExcl, hiExcl)
 	// The cursor is re-aimed, not reallocated, per rescan (M0122-0012 slice
 	// 80): PG's btrescan reuses the scan's one BTScanOpaque, and a
 	// parameterised inner index scan rescans once per outer row.
@@ -857,7 +834,7 @@ func (o *indexScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		// M0148-0001c3a3: the same bounds, walked from the high end down
 		// (nbtree.ReverseScanCursor, _bt_lock_and_validate_left's
 		// concurrent-split recovery on every left step).
-		rcur, rerr := o.tree.NewReverseScanCursor(loBytes, hiBytes, loExcl, hiExcl)
+		rcur, rerr := o.tree.NewReverseScanCursor(loBytes, hiBytes, loExcl, hiExcl, shared)
 		if rerr != nil {
 			return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: rerr.Error()}
 		}
@@ -866,7 +843,7 @@ func (o *indexScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		if o.curSpare == nil {
 			o.curSpare = new(nbtree.ScanCursor)
 		}
-		if err := o.tree.ResetScanCursor(o.curSpare, loBytes, hiBytes, loExcl, hiExcl, leafFilter); err != nil {
+		if err := o.tree.ResetScanCursor(o.curSpare, loBytes, hiBytes, loExcl, hiExcl, shared); err != nil {
 			return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 		}
 		o.cur, o.rcur = o.curSpare, nil
@@ -1410,7 +1387,7 @@ func (o *indexScanOp) nextLeafBatch() (more bool, err error) {
 			o.tids = o.tids[:0]
 			o.poss = o.poss[:0]
 			o.idx = 0
-			more, werr := o.skip.walkLeaf(o.ctx, o.tree, o.plan.Index, o.plan.SkipPrefix, o.plan.Pos(), "indexScanOp", nil, o.scanAppendEntry)
+			more, werr := o.skip.walkLeaf(o.ctx, o.tree, o.plan.Index, o.plan.SkipPrefix, o.plan.Pos(), "indexScanOp", o.pidx, o.scanAppendEntry)
 			if werr != nil {
 				return false, werr
 			}
@@ -1454,7 +1431,7 @@ func (o *indexScanOp) nextLeafBatch() (more bool, err error) {
 				if !ok {
 					return false, nil
 				}
-				cur, cerr := o.tree.NewScanCursor(lo, hi, false, false, nil)
+				cur, cerr := o.tree.NewScanCursor(lo, hi, false, false, o.pidx.scan(lo, hi, false, false))
 				if cerr != nil {
 					return false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: cerr.Error()}
 				}
@@ -1474,7 +1451,7 @@ func (o *indexScanOp) nextLeafBatch() (more bool, err error) {
 			if o.curSpare == nil {
 				o.curSpare = new(nbtree.ScanCursor)
 			}
-			if cerr := o.tree.NextWindow(o.curSpare, b[0], b[1], x[0], x[1], nil); cerr != nil {
+			if cerr := o.tree.NextWindow(o.curSpare, b[0], b[1], x[0], x[1], o.pidx.scan(b[0], b[1], x[0], x[1])); cerr != nil {
 				return false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: cerr.Error()}
 			}
 			o.cur = o.curSpare

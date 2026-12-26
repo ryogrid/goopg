@@ -8,7 +8,7 @@ import (
 )
 
 // TestSubPlanKeepsHashTable: a hash join in a correlated subquery builds its table
-// once if the hashed side does not depend on the outer row (ExecReScanHashJoin),
+// once if the hashed side and its keys do not depend on the outer row (ExecReScanHashJoin),
 // and for each outer row if it does.
 func TestSubPlanKeepsHashTable(t *testing.T) {
 	addr, _, stop := startCopyExecServer(t)
@@ -40,6 +40,7 @@ func TestSubPlanKeepsHashTable(t *testing.T) {
 	for _, c := range []struct{ cond, want, loops string }{
 		{"p.a = o.a", "2 2 1", "loops=1)"},
 		{"h.c = o.a", "2 1 2", "loops=3)"},
+		{"h.c - o.a + 1 = p.a", "4 1 0", "loops=3)"}, // the key reads the outer row
 	} {
 		q := "select (select count(*) from p join h on p.b = h.b where " + c.cond + ") from o order by a"
 		if got := strings.Join(run(q), " "); got != c.want {

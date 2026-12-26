@@ -158,7 +158,7 @@
 %type <expr>	arbiter_elem
 %type <node>	explain_opt_list explain_opt
 %type <str>	explain_opt_name explain_opt_value
-%type <node>	group_by_item group_by_list gs_list gs_elem fk_set_act opt_check_option tbl_check_tail
+%type <node>	group_by_item group_by_list gs_list gs_elem grouping_set fk_set_act opt_check_option tbl_check_tail
 %type <strs>	opt_fk_set_cols
 %type <b>	opt_fk_match opt_enforced opt_gen_storage
 %type <strs>	opt_view_with
@@ -2048,8 +2048,7 @@ opt_alias_ident:
 /* group_clause / group_by_list / group_by_item — gram.y :13456-13484.
    P1.3 subset: plain a_expr items. empty_grouping_set / CUBE / ROLLUP /
    GROUPING SETS carry legacy expansion machinery and are tracked as TODO
-   P1.3a; set_quantifier (GROUP BY DISTINCT/ALL, PG18) is a documented
-   legacy divergence (legacy parser rejects it) — see difftest_known_diffs. */
+   P1.3a. */
 group_clause:
 		/* empty */
 			{
@@ -2058,6 +2057,18 @@ group_clause:
 	| GROUP_P BY group_by_list
 			{
 				$$ = buildGroupClause($<p>3, $3.([]*groupItem))
+			}
+	| GROUP_P BY ALL group_by_list
+			{
+				$$ = buildGroupClause($<p>4, $4.([]*groupItem))
+			}
+	| GROUP_P BY DISTINCT group_by_list
+			{
+				gc := buildGroupClause($<p>4, $4.([]*groupItem))
+				if gc.sets != nil {
+					gc.sets.Distinct = true
+				}
+				$$ = gc
 			}
 
 group_by_list:
@@ -2082,52 +2093,31 @@ group_by_item:
 			{
 				$$ = plainGroupItem($1)
 			}
-	| '(' ')'
+	| grouping_set
 			{
-				$$ = &groupItem{alts: [][]Expr{{}}, construct: true}
-			}
-	| ROLLUP '(' expr_list ')'
-			{
-				u := groupingUnits($3)
-				$$ = &groupItem{flat: flattenUnits(u), alts: rollupAlternatives(u), construct: true}
-			}
-	| ROLLUP '(' ')'
-			{
-				$$ = &groupItem{alts: rollupAlternatives(nil), construct: true}
-			}
-	| CUBE '(' expr_list ')'
-			{
-				u := groupingUnits($3)
-				$$ = &groupItem{flat: flattenUnits(u), alts: cubeAlternatives(u), construct: true}
-			}
-	| CUBE '(' ')'
-			{
-				$$ = &groupItem{alts: cubeAlternatives(nil), construct: true}
-			}
-	| GROUPING SETS '(' gs_list ')'
-			{
-				alts := $4.([][]Expr)
-				$$ = &groupItem{flat: flattenUnits(alts), alts: alts, construct: true}
+				$$ = $1
 			}
 
-/* One GROUPING SETS operand contributes one or more sets: nested ROLLUP /
-   CUBE expand in place, `()` is the empty set, `(a, b)` is a RowExpr. */
+grouping_set:
+		'(' ')'                        { $$ = groupingSetItem(GroupingSetSimple, nil) }
+	| ROLLUP '(' expr_list ')'         { $$ = groupingSetItem(GroupingSetRollup, groupingUnits($3)) }
+	| ROLLUP '(' ')'                   { $$ = groupingSetItem(GroupingSetRollup, nil) }
+	| CUBE '(' expr_list ')'           { $$ = groupingSetItem(GroupingSetCube, groupingUnits($3)) }
+	| CUBE '(' ')'                     { $$ = groupingSetItem(GroupingSetCube, nil) }
+	| GROUPING SETS '(' gs_list ')'    { $$ = groupingSetsItem($4.([]*groupItem)) }
+
+/* One GROUPING SETS operand contributes one or more sets: nested ones expand
+   in place, `()` is the empty set, `(a, b)` is a RowExpr. */
 gs_list:
-		gs_elem                  { $$ = $1 }
-	| gs_list ',' gs_elem        { $$ = append($1.([][]Expr), $3.([][]Expr)...) }
+		gs_elem                  { $$ = []*groupItem{$1.(*groupItem)} }
+	| gs_list ',' gs_elem        { $$ = append($1.([]*groupItem), $3.(*groupItem)) }
 
 gs_elem:
 		a_expr
 			{
-				if r, ok := $1.(*RowExpr); ok {
-					$$ = [][]Expr{r.Elems}
-				} else {
-					$$ = [][]Expr{{$1}}
-				}
+				$$ = groupingSetItem(GroupingSetSimple, groupingUnits([]Expr{$1}))
 			}
-	| '(' ')'                          { $$ = [][]Expr{{}} }
-	| ROLLUP '(' expr_list ')'         { $$ = rollupAlternatives(groupingUnits($3)) }
-	| CUBE '(' expr_list ')'           { $$ = cubeAlternatives(groupingUnits($3)) }
+	| grouping_set                     { $$ = $1 }
 
 /* sort_clause — gram.y :13196 (mandatory ORDER BY variant). */
 sort_clause:

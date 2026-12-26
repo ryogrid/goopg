@@ -128,7 +128,9 @@ func (bs *bulkInsertState) place(ctx *Context, targetFreeSpace int,
 		} else {
 			bs.npagesUsed++
 		}
-		numPages = bs.npages - bs.npagesUsed
+		// The plan can run out: other sessions put tuples on the same pages,
+		// which are locked for one tuple only.
+		numPages = max(bs.npages-bs.npagesUsed, 1)
 	}
 	blk, err := bs.getBuffer(ctx, targetFreeSpace, numPages, try, skipCur)
 	if err != nil {
@@ -167,6 +169,7 @@ func (bs *bulkInsertState) getBuffer(ctx *Context, targetFreeSpace, numPages int
 			target, have = n-1, true
 		}
 	}
+loop:
 	for have {
 		if !skipCur {
 			ok, err := try(target, targetFreeSpace)
@@ -201,16 +204,28 @@ func (bs *bulkInsertState) getBuffer(ctx *Context, targetFreeSpace, numPages int
 		}
 		target, have = ctx.FSM.PGRecordAndGetPageWithFreeSpace(rel, target, pageFree, targetFreeSpace, n)
 	}
-	return bs.extend(ctx, numPages, try)
+	first, ok, err := bs.extend(ctx, numPages, try)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		if err := checkFilledByOthers(ctx, rel, first); err != nil {
+			return 0, err
+		}
+		target, have, skipCur = first, true, true
+		goto loop
+	}
+	return first, nil
 }
 
 // extend is RelationAddBlocks with a bistate (hio.c): extend by the pages the
 // caller needs, at least by as many as this state has extended by before, at
 // most by 64; remember the extra pages as next_free and enter those beyond the
 // caller's own need into the FSM. goopg counts no extension-lock waiters, so
-// the waiter multiplier is that of a lone loader.
+// the waiter multiplier is that of a lone loader. The result false means that
+// the first new page did not take the tuple.
 func (bs *bulkInsertState) extend(ctx *Context, numPages int,
-	try func(storage.BlockNumber, int) (bool, error)) (storage.BlockNumber, error) {
+	try func(storage.BlockNumber, int) (bool, error)) (storage.BlockNumber, bool, error) {
 	rel := bs.rel
 	extendBy := max(numPages, bs.alreadyExtendedBy)
 	extendBy = min(extendBy, maxBuffersToExtendBy)
@@ -220,7 +235,7 @@ func (bs *bulkInsertState) extend(ctx *Context, numPages int,
 	first, err := ctx.Pool.ExtendRelationBatchWithXID(rel, extendBy, ctx.Tx.XID)
 	unlock()
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if ctx.FSM != nil {
 		emptyFree := uint16(storage.BlockSize - storage.SizeOfPageHeaderData)
@@ -243,12 +258,9 @@ func (bs *bulkInsertState) extend(ctx *Context, numPages int,
 	bs.alreadyExtendedBy += extendBy
 	ok, err := try(first, 0)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	if !ok {
-		return 0, &ExecError{Code: "XX000", Message: "freshly extended page did not accept tuple"}
-	}
-	return first, nil
+	return first, ok, nil
 }
 
 // copyUsesMultiInsert is CopyFrom's CIM_MULTI test (copyfrom.c): no BEFORE

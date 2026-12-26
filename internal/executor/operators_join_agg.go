@@ -2701,13 +2701,9 @@ type aggRuntime struct {
 	// ordered-set aggregates (percentile_cont, percentile_disc, rank, dense_rank, mode).
 	// Each entry is [sortKey0, sortKey1, ..., valueExpr]. M0097-0035.
 	withinGroupElems [][]Datum
-	// withinGroupDirectArg stores the "direct argument" (e.g. the fraction p in
-	// percentile_cont(p)) evaluated from the first row of the group. M0097-0035.
-	withinGroupDirectArg    Datum
+	// withinGroupDirectArgs are the direct arguments (the fraction p in
+	// percentile_cont(p)), evaluated for the first row of the group. M0097-0035.
 	withinGroupDirectArgSet bool
-	// withinGroupDirectArgs stores ALL direct args for multi-arg hypothetical-set aggregates
-	// like rank(5,'AZZZZ',50) WITHIN GROUP (ORDER BY col1, col2, col3). Set alongside
-	// withinGroupDirectArg; used for tuple comparison in rank/dense_rank/cume_dist/percent_rank.
 	withinGroupDirectArgs []Datum
 	// distinctUserAggRows holds per-row arg vectors for user-defined aggregates
 	// with DISTINCT (and optional ORDER BY). Deferred to finishAgg for correct
@@ -4013,6 +4009,21 @@ func (o *aggregateOp) finalizeGroup(gr *groupRuntime) (Row, error) {
 	}
 	for i := range o.plan.Aggs {
 		call := &o.plan.Aggs[i]
+		if call.WithinGroup && o.plan.GroupingSets != nil {
+			for j := range gr.aggs[i].withinGroupDirectArgs {
+				e := call.Arg
+				if j > 0 {
+					e = call.ExtraArgs[j-1]
+				}
+				if e, ok := optimizer.OverGroupKeys(e, o.plan.GroupExprs); ok {
+					d, err := evalExprFromRow(e, gr.groupValues, o.ctx)
+					if err != nil {
+						return nil, err
+					}
+					gr.aggs[i].withinGroupDirectArgs[j] = d
+				}
+			}
+		}
 		d, ferr := o.finishAgg(&gr.aggs[i], call)
 		if ferr != nil {
 			return nil, ferr
@@ -4315,11 +4326,39 @@ func (o *aggregateOp) aggEvalList2(nodes [][]int32, idx, sub int, e optimizer.Ex
 	return evalExprSlot(e, slot, o.ctx)
 }
 
+// withinGroupDirectArgs evaluates the direct arguments of call.
+func (o *aggregateOp) withinGroupDirectArgs(st *aggRuntime, call *optimizer.AggregateCall, slot TupleSlot, idx int) error {
+	st.withinGroupDirectArgSet = true
+	if call.Arg == nil {
+		return nil
+	}
+	st.withinGroupDirectArgs = make([]Datum, 1+len(call.ExtraArgs))
+	v, err := o.aggEvalList(o.aggArgNodes, idx, call.Arg, slot)
+	if err != nil {
+		return err
+	}
+	st.withinGroupDirectArgs[0] = o.retain(v)
+	for i, e := range call.ExtraArgs {
+		if v, err = o.aggEvalList2(o.aggExtraNodes, idx, i, e, slot); err != nil {
+			return err
+		}
+		st.withinGroupDirectArgs[i+1] = o.retain(v)
+	}
+	return nil
+}
+
 // applyAgg folds one input row into one aggregate's transition state. call
 // points into o.plan.Aggs: a 320-byte AggregateCall passed by value, and
 // before that copied by the caller's range loop, was two copies per aggregate
 // per row (M0122-0012 slice 16). applyAgg only reads it.
 func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, slot TupleSlot, idx int) error {
+	// The direct arguments are the same for all rows of a group, also for those
+	// that the FILTER takes out.
+	if call.WithinGroup && !st.withinGroupDirectArgSet {
+		if err := o.withinGroupDirectArgs(st, call, slot, idx); err != nil {
+			return err
+		}
+	}
 	// FILTER (WHERE condition): skip this row if the condition is false/null.
 	// M0097-0007.
 	if call.Filter != nil {
@@ -4361,47 +4400,18 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		return nil
 	}
 
-	// Ordered-set aggregates (WITHIN GROUP): accumulate sort-key values per row.
-	// The direct arg (call.Arg, e.g. the fraction p in percentile_cont(p)) is
-	// evaluated lazily in finishAgg from the first row's value. M0097-0035.
 	if call.WithinGroup && len(call.WithinGroupOrderBy) > 0 {
-		// Evaluate the direct argument (call.Arg) from the first row.
-		// If evaluation fails (e.g. rank('fred') with int ORDER BY), propagate
-		// the error so the caller sees "invalid input syntax" instead of NULL.
-		if !st.withinGroupDirectArgSet && call.Arg != nil {
-			v, verr := o.aggEvalList(o.aggArgNodes, idx, call.Arg, slot)
-			if verr != nil {
-				return verr
-			}
-			v = o.retain(v)
-			st.withinGroupDirectArg = v
-			st.withinGroupDirectArgSet = true
-			// Evaluate additional direct args for multi-arg hypothetical-set aggregates.
-			if len(call.ExtraArgs) > 0 {
-				st.withinGroupDirectArgs = make([]Datum, 1+len(call.ExtraArgs))
-				st.withinGroupDirectArgs[0] = v
-				for ei, ea := range call.ExtraArgs {
-					ev, eerr := o.aggEvalList2(o.aggExtraNodes, idx, ei, ea, slot)
-					if eerr != nil {
-						return eerr
-					}
-					st.withinGroupDirectArgs[ei+1] = o.retain(ev)
-				}
-			}
-		}
 		row := make([]Datum, len(call.WithinGroupOrderBy))
-		allNull := true
 		for i, sk := range call.WithinGroupOrderBy {
 			v, verr := o.aggEvalList2(o.aggWGOrderNodes, idx, i, sk.Expr, slot)
 			if verr != nil {
 				return verr
 			}
 			row[i] = o.retain(v)
-			if !v.IsNull() {
-				allNull = false
-			}
 		}
-		if !allNull {
+		// ordered_set_transition leaves out NULLs; the hypothetical-set
+		// aggregates rank them (ordered_set_transition_multi).
+		if !row[0].IsNull() || hypotheticalSetAgg(withinGroupAggName(call)) {
 			st.withinGroupElems = append(st.withinGroupElems, row)
 			st.hasValue = true
 		}
@@ -5205,49 +5215,6 @@ func (o *aggregateOp) sortedAggInput(keys [][]Datum, orderBy []optimizer.SortKey
 // aggDatumToFloat64 converts any numeric datum to float64 for aggregate computation.
 // isFloat4TypeName returns true for float4/real (single-precision) types.
 // Used to apply float32 rounding for PG-compatible float4 aggregate semantics.
-// withinGroupTupleLT returns true if row < directArgs in the hypothetical-set ordering.
-// It performs lexicographic comparison of the row's sort-key tuple against directArgs
-// respecting each sort key's ASC/DESC direction and NULL handling.
-func withinGroupTupleLT(row []Datum, directArgs []Datum, sortKeys []optimizer.SortKey, compare sortCompare) bool {
-	n := len(sortKeys)
-	if n > len(row) {
-		n = len(row)
-	}
-	if n > len(directArgs) {
-		n = len(directArgs)
-	}
-	for i := 0; i < n; i++ {
-		ri, di := row[i], directArgs[i]
-		rNull, dNull := ri.IsNull(), di.IsNull()
-		if rNull && dNull {
-			continue // equal, move to next key
-		}
-		sk := sortKeys[i]
-		nullsFirst := sk.NullsFirst
-		// For DESC: default nulls FIRST; for ASC: default nulls LAST.
-		if rNull {
-			// row is NULL: comes before non-NULL if nullsFirst
-			return nullsFirst
-		}
-		if dNull {
-			// direct arg is NULL: row is non-NULL, comes after NULL if nullsFirst
-			return !nullsFirst
-		}
-		cmp, err := compare(sk.Expr, ri, di)
-		if err != nil {
-			return false
-		}
-		if cmp == 0 {
-			continue // equal on this key, check next
-		}
-		if sk.Desc {
-			return cmp > 0 // DESC: row > direct means row sorts BEFORE direct (is "less" in rank order)
-		}
-		return cmp < 0
-	}
-	return false // equal on all keys: not strictly less than
-}
-
 // compareDatumWithNullsFirst compares two Datums respecting nullsFirst and desc flags.
 // Returns negative if a < b, zero if equal, positive if a > b in the sort order.
 func compareDatumWithNullsFirst(a, b Datum, nullsFirst bool, desc bool, e optimizer.Expr, compare sortCompare) (int, error) {
@@ -6674,321 +6641,196 @@ func formatAvgInt8(sum, count int64) string {
 	return r.FloatString(16)
 }
 
+// withinGroupAggName is the built-in ordered-set aggregate whose final function
+// the call has: a user-defined one like test_rank uses rank_final.
+func withinGroupAggName(call *optimizer.AggregateCall) string {
+	if call.UserAgg == nil {
+		return strings.ToLower(call.Name)
+	}
+	switch ff := call.UserAgg.BuiltinFinalFunc(); ff {
+	case "rank_final", "dense_rank_final", "percent_rank_final", "cume_dist_final", "percentile_disc_final", "percentile_cont_final", "mode_final":
+		return strings.TrimSuffix(ff, "_final")
+	}
+	return ""
+}
+
+func hypotheticalSetAgg(name string) bool {
+	switch name {
+	case "rank", "dense_rank", "percent_rank", "cume_dist":
+		return true
+	}
+	return false
+}
+
+// checkPercentile is the check of percentile_disc_final and the others like it.
+func checkPercentile(p float64) error {
+	if p >= 0 && p <= 1 {
+		return nil
+	}
+	text := strconv.FormatFloat(p, 'g', 6, 64)
+	switch {
+	case math.IsNaN(p):
+		text = "NaN"
+	case math.IsInf(p, 0):
+		text = strings.Replace(strings.TrimPrefix(text, "+"), "Inf", "Infinity", 1)
+	}
+	return &ExecError{Code: "22003", Message: "percentile value " + text + " is not between 0 and 1"}
+}
+
 // finishWithinGroupAgg handles ordered-set aggregate finalization for
 // WITHIN GROUP (ORDER BY ...) aggregate functions. M0097-0035.
 //
 // The st.withinGroupElems slice contains one []Datum per input row,
 // where each entry holds the sort-key value(s) from WithinGroupOrderBy.
-// For single-key cases (most common), each inner slice has one element.
 func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Context, compare sortCompare) (Datum, error) {
-	name := strings.ToLower(call.Name)
+	name := withinGroupAggName(&call)
 	elems := st.withinGroupElems
-	if len(elems) == 0 {
-		// Hypothetical-set aggregates return a defined value when there are 0 actual rows:
-		// the hypothetical row is alone so rank=1, percent_rank=0, cume_dist=1.
-		switch name {
-		case "rank", "dense_rank":
-			return NewIntDatum(1), nil
-		case "percent_rank":
-			return NewStringDatum("0"), nil
-		case "cume_dist":
-			return NewStringDatum("1"), nil
+	direct := st.withinGroupDirectArgs
+	if !st.withinGroupDirectArgSet && call.Arg != nil {
+		// A group without rows, so nothing is grouped by and no column is read.
+		for _, e := range append([]optimizer.Expr{call.Arg}, call.ExtraArgs...) {
+			d, err := evalExprFromRow(e, nil, ctx)
+			if err != nil {
+				return NullDatum, err
+			}
+			direct = append(direct, d)
 		}
-		return NullDatum, nil
 	}
-
-	// Sort the elements according to WithinGroupOrderBy direction.
-	// Each elem is []Datum with one Datum per sort key.
-	sortKeys := call.WithinGroupOrderBy
-	sort.SliceStable(elems, func(i, j int) bool {
-		for ki, sk := range sortKeys {
-			if ki >= len(elems[i]) || ki >= len(elems[j]) {
+	compareRows := func(a, b []Datum) (int, error) {
+		for i, sk := range call.WithinGroupOrderBy {
+			if i >= len(a) || i >= len(b) {
 				break
 			}
-			ai, bi := elems[i][ki], elems[j][ki]
-			// NULLs: by default NULLs LAST for ASC, FIRST for DESC.
-			aNull, bNull := ai.IsNull(), bi.IsNull()
-			if aNull && bNull {
-				continue
+			if c, err := compareDatumWithNullsFirst(a[i], b[i], sk.NullsFirst, sk.Desc, sk.Expr, compare); c != 0 || err != nil {
+				return c, err
 			}
-			nullsFirst := sk.NullsFirst
-			if aNull {
-				return nullsFirst
-			}
-			if bNull {
-				return !nullsFirst
-			}
-			cmp, err := compare(sk.Expr, ai, bi)
-			if err != nil || cmp == 0 {
-				continue
-			}
-			if sk.Desc {
-				return cmp > 0
-			}
-			return cmp < 0
 		}
-		return false
-	})
-
-	// Extract the first sort-key values (the "ordered values").
-	// For most ordered-set aggregates, only the first key is used as the value.
-	orderedVals := make([]Datum, len(elems))
-	for i, row := range elems {
-		if len(row) > 0 {
-			orderedVals[i] = row[0]
-		} else {
-			orderedVals[i] = NullDatum
-		}
+		return 0, nil
 	}
-
-	// User-defined ordered-set aggregates: delegate to built-in implementations
-	// based on their final function name (e.g. test_rank uses rank_final → rank).
-	// This handles aggregates created via CREATE AGGREGATE and renamed with ALTER AGGREGATE.
-	if call.UserAgg != nil {
-		ff := call.UserAgg.BuiltinFinalFunc()
-		var builtinName string
-		switch ff {
-		case "rank_final":
-			builtinName = "rank"
-		case "dense_rank_final":
-			builtinName = "dense_rank"
-		case "percent_rank_final":
-			builtinName = "percent_rank"
-		case "cume_dist_final":
-			builtinName = "cume_dist"
-		case "percentile_disc_final":
-			builtinName = "percentile_disc"
-		case "percentile_cont_final":
-			builtinName = "percentile_cont"
-		case "mode_final":
-			builtinName = "mode"
-		}
-		if builtinName != "" {
-			bc := call
-			bc.Name = builtinName
-			bc.UserAgg = nil
-			return finishWithinGroupAgg(st, bc, ctx, compare)
-		}
-	}
-
-	switch name {
-	case "percentile_cont":
-		// Use direct arg stored during applyAgg from the first row of the group.
-		if call.Arg == nil || !st.withinGroupDirectArgSet {
-			return NullDatum, nil
-		}
-		p := st.withinGroupDirectArg
-		n := len(orderedVals)
-		if n == 0 {
-			return NullDatum, nil
-		}
-		float4Input := isFloat4TypeName(call.WithinGroupKeyType.Name)
-		var lerpErr error
-		one := func(pf float64) string { return percentileContOneFloat(orderedVals, n, pf, float4Input) }
-		isInterval := call.WithinGroupKeyType.Name == "interval"
-		if isInterval {
-			one = func(pf float64) string {
-				d, err := percentileContInterval(orderedVals, pf, call.Pos())
-				if lerpErr == nil {
-					lerpErr = err
-				}
-				return fieldText(ctx, call.WithinGroupKeyType, d)
+	if hypotheticalSetAgg(name) {
+		before, peers := 0, 0
+		var smaller [][]Datum
+		for _, row := range elems {
+			c, err := compareRows(row, direct)
+			switch {
+			case err != nil:
+				return NullDatum, err
+			case c == 0:
+				peers++
+			case c < 0:
+				before++
+				smaller = append(smaller, row)
 			}
 		}
-		// Array form: percentile_cont(array[p1,p2,...]) WITHIN GROUP (ORDER BY x)
-		// returns an array of interpolated values. M0097-0035.
-		if fracs, ok := tryParseFloatArray(p); ok {
-			results := make([]string, len(fracs))
-			for i, pf := range fracs {
-				if math.IsNaN(pf) {
-					results[i] = "NULL"
-					continue
-				}
-				if pf < 0 || pf > 1 {
-					results[i] = "NULL"
-					continue
-				}
-				results[i] = one(pf)
+		switch name {
+		case "rank":
+			return NewIntDatum(int64(before) + 1), nil
+		case "percent_rank":
+			if len(elems) == 0 {
+				return NewStringDatum("0"), nil
 			}
-			return NewStringDatum(formatTextArray(results)), lerpErr
+			return floatTextDatum(PGFloatOut(float64(before)/float64(len(elems)), 64)), nil
+		case "cume_dist":
+			return floatTextDatum(PGFloatOut(float64(before+peers+1)/float64(len(elems)+1), 64)), nil
 		}
-		pf := aggDatumToFloat64(p)
-		if math.IsNaN(pf) || pf < 0 || pf > 1 {
-			return NullDatum, nil
-		}
-		if isInterval {
-			return percentileContInterval(orderedVals, pf, call.Pos())
-		}
-		return floatTextDatum(one(pf)), nil
-
-	case "percentile_disc":
-		// Use direct arg stored during applyAgg from the first row of the group.
-		if call.Arg == nil || !st.withinGroupDirectArgSet {
-			return NullDatum, nil
-		}
-		p := st.withinGroupDirectArg
-		n := len(orderedVals)
-		if n == 0 {
-			return NullDatum, nil
-		}
-		// Array form: percentile_disc(array[p1,p2,...]) WITHIN GROUP (ORDER BY x)
-		// returns an array of discrete values. 2D arrays preserve structure. M0097-0125.
-		if rows, ok := tryParseFloat2DArray(p); ok {
-			result2D := make([][]string, len(rows))
-			for r, row := range rows {
-				result2D[r] = make([]string, len(row))
-				for c, pf := range row {
-					if math.IsNaN(pf) || pf < 0 || pf > 1 {
-						result2D[r][c] = "NULL"
-						continue
-					}
-					d := percentileDiscOneFloat(orderedVals, n, pf)
-					if d.IsNull() {
-						result2D[r][c] = "NULL"
-					} else {
-						result2D[r][c] = fieldText(ctx, call.WithinGroupKeyType, d)
-					}
-				}
-			}
-			return NewStringDatum(format2DTextArray(result2D)), nil
-		}
-		if fracs, ok := tryParseFloatArray(p); ok {
-			results := make([]string, len(fracs))
-			for i, pf := range fracs {
-				if math.IsNaN(pf) {
-					results[i] = "NULL"
-					continue
-				}
-				if pf < 0 || pf > 1 {
-					results[i] = "NULL"
-					continue
-				}
-				d := percentileDiscOneFloat(orderedVals, n, pf)
-				if d.IsNull() {
-					results[i] = "NULL"
-				} else {
-					results[i] = fieldText(ctx, call.WithinGroupKeyType, d)
-				}
-			}
-			return NewStringDatum(formatTextArray(results)), nil
-		}
-		pf := aggDatumToFloat64(p)
-		if math.IsNaN(pf) || pf < 0 || pf > 1 {
-			return NullDatum, nil
-		}
-		return percentileDiscOneFloat(orderedVals, n, pf), nil
-
-	case "rank":
-		// rank(v) WITHIN GROUP (ORDER BY x): count values strictly less than v, +1.
-		if call.Arg == nil || !st.withinGroupDirectArgSet {
-			return NullDatum, nil
-		}
+		var serr error
+		sort.Slice(smaller, func(i, j int) bool {
+			c, err := compareRows(smaller[i], smaller[j])
+			serr = cmp.Or(serr, err)
+			return c < 0
+		})
 		rank := int64(1)
-		if len(st.withinGroupDirectArgs) > 1 {
-			// Multi-arg rank: tuple comparison against all direct args.
-			for _, row := range elems {
-				if withinGroupTupleLT(row, st.withinGroupDirectArgs, call.WithinGroupOrderBy, compare) {
-					rank++
-				}
+		for i, row := range smaller {
+			c := 1
+			if i > 0 {
+				c, _ = compareRows(smaller[i-1], row)
 			}
-		} else {
-			v := st.withinGroupDirectArg
-			for _, val := range orderedVals {
-				if val.IsNull() {
-					continue
-				}
-				cmp, cerr := compareDatumWithNullsFirst(val, v, call.WithinGroupOrderBy[0].NullsFirst, call.WithinGroupOrderBy[0].Desc, call.WithinGroupOrderBy[0].Expr, compare)
-				if cerr != nil {
-					continue
-				}
-				if cmp < 0 {
-					rank++
-				}
-			}
-		}
-		return NewIntDatum(rank), nil
-
-	case "dense_rank":
-		// dense_rank(v) WITHIN GROUP (ORDER BY x): count distinct values strictly less than v, +1.
-		if call.Arg == nil || !st.withinGroupDirectArgSet {
-			return NullDatum, nil
-		}
-		seen := map[string]struct{}{}
-		if len(st.withinGroupDirectArgs) > 1 {
-			// Multi-arg dense_rank: tuple comparison.
-			for _, row := range elems {
-				if withinGroupTupleLT(row, st.withinGroupDirectArgs, call.WithinGroupOrderBy, compare) {
-					key := ""
-					for _, d := range row {
-						key += datumKey(d) + "\x00"
-					}
-					seen[key] = struct{}{}
-				}
-			}
-		} else {
-			v := st.withinGroupDirectArg
-			for _, val := range orderedVals {
-				if val.IsNull() {
-					continue
-				}
-				cmp, cerr := compare(sortKeyExprAt(call.WithinGroupOrderBy, 0), val, v)
-				if cerr != nil {
-					continue
-				}
-				if cmp < 0 {
-					seen[datumKey(exprKeyForm(sortKeyExprAt(call.WithinGroupOrderBy, 0), nil).of(ctx, val))] = struct{}{}
-				}
-			}
-		}
-		return NewIntDatum(int64(len(seen)) + 1), nil
-
-	case "cume_dist":
-		// cume_dist(v) WITHIN GROUP (ORDER BY x): fraction of rows <= v (including hypothetical row).
-		if !st.withinGroupDirectArgSet {
-			return NullDatum, nil
-		}
-		v := st.withinGroupDirectArg
-		totalWithHypothetical := int64(len(orderedVals)) + 1
-		lessOrEqual := int64(0)
-		for _, val := range orderedVals {
-			if val.IsNull() {
-				continue
-			}
-			cmp, cerr := compare(sortKeyExprAt(call.WithinGroupOrderBy, 0), val, v)
-			if cerr != nil {
-				continue
-			}
-			if cmp <= 0 {
-				lessOrEqual++
-			}
-		}
-		lessOrEqual++ // count the hypothetical row itself
-		return floatTextDatum(PGFloatOut(float64(lessOrEqual) / float64(totalWithHypothetical), 64)), nil
-
-	case "percent_rank":
-		// percent_rank(v) WITHIN GROUP (ORDER BY x): (rank-1) / (total-1).
-		if !st.withinGroupDirectArgSet {
-			return NullDatum, nil
-		}
-		v := st.withinGroupDirectArg
-		totalWithHypothetical := int64(len(orderedVals)) + 1
-		if totalWithHypothetical <= 1 {
-			return NewStringDatum("0"), nil
-		}
-		rank := int64(1)
-		for _, val := range orderedVals {
-			if val.IsNull() {
-				continue
-			}
-			cmp, cerr := compare(sortKeyExprAt(call.WithinGroupOrderBy, 0), val, v)
-			if cerr != nil {
-				continue
-			}
-			if cmp < 0 {
+			if c != 0 {
 				rank++
 			}
 		}
-		return floatTextDatum(PGFloatOut(float64(rank-1) / float64(totalWithHypothetical-1), 64)), nil
+		return NewIntDatum(rank), serr
+	}
+
+	if name == "percentile_cont" || name == "percentile_disc" {
+		// A single fraction is checked also without rows, an array is not.
+		if len(direct) == 0 || direct[0].IsNull() {
+			return NullDatum, nil
+		}
+		if _, _, ok := tryParseFloatArray(direct[0]); !ok {
+			if err := checkPercentile(aggDatumToFloat64(direct[0])); err != nil {
+				return NullDatum, err
+			}
+		}
+	}
+	if len(elems) == 0 {
+		return NullDatum, nil
+	}
+	var serr error
+	sort.SliceStable(elems, func(i, j int) bool {
+		c, err := compareRows(elems[i], elems[j])
+		serr = cmp.Or(serr, err)
+		return c < 0
+	})
+	if serr != nil {
+		return NullDatum, serr
+	}
+	orderedVals := make([]Datum, len(elems))
+	for i, row := range elems {
+		orderedVals[i] = row[0]
+	}
+
+	switch name {
+	case "percentile_cont", "percentile_disc":
+		n := len(orderedVals)
+		// one is the text for an element of the array form.
+		one := func(pf float64) (string, bool, error) {
+			d := percentileDiscOneFloat(orderedVals, n, pf)
+			return fieldText(ctx, call.WithinGroupKeyType, d), d.IsNull(), nil
+		}
+		if name == "percentile_cont" {
+			float4Input := isFloat4TypeName(call.WithinGroupKeyType.Name)
+			one = func(pf float64) (string, bool, error) {
+				if call.WithinGroupKeyType.Name == "interval" {
+					d, err := percentileContInterval(orderedVals, pf, call.Pos())
+					return fieldText(ctx, call.WithinGroupKeyType, d), false, err
+				}
+				return percentileContOneFloat(orderedVals, n, pf, float4Input), false, nil
+			}
+		}
+		if fracs, width, ok := tryParseFloatArray(direct[0]); ok {
+			texts, nulls := make([]string, len(fracs)), make([]bool, len(fracs))
+			for i, pf := range fracs {
+				if pf == nil {
+					nulls[i] = true
+					continue
+				}
+				err := checkPercentile(*pf)
+				if err == nil {
+					texts[i], nulls[i], err = one(*pf)
+				}
+				if err != nil {
+					return NullDatum, err
+				}
+			}
+			if width == 0 {
+				return NewStringDatum(formatTextArrayWithNulls(texts, nulls)), nil
+			}
+			var rows []string
+			for i := 0; i < len(texts); i += width {
+				rows = append(rows, formatTextArrayWithNulls(texts[i:i+width], nulls[i:i+width]))
+			}
+			return NewStringDatum("{" + strings.Join(rows, ",") + "}"), nil
+		}
+		pf := aggDatumToFloat64(direct[0])
+		if name == "percentile_disc" {
+			return percentileDiscOneFloat(orderedVals, n, pf), nil
+		}
+		if call.WithinGroupKeyType.Name == "interval" {
+			return percentileContInterval(orderedVals, pf, call.Pos())
+		}
+		text, _, err := one(pf)
+		return floatTextDatum(text), err
 
 	case "mode":
 		// mode() WITHIN GROUP (ORDER BY x): most frequent value (lowest if tie).
@@ -7023,12 +6865,10 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 	return NullDatum, nil
 }
 
-// evalExprFromRow evaluates a planner expression against a fixed (possibly empty) row.
-// Used by ordered-set aggregate finalizers to evaluate "direct arguments" like the
-// percentile fraction p in `percentile_cont(p) WITHIN GROUP (ORDER BY x)`.
 // tryParseFloatArray attempts to parse a Datum as a text-format float array
-// like {0.25,0.5,0.75}. Returns the fractions and true on success. M0097-0035.
-func tryParseFloatArray(d Datum) ([]float64, bool) {
+// like {0.25,NULL,0.75}; nil is NULL. For a two-dimensional one, width is the
+// length of its rows, otherwise 0. M0097-0035.
+func tryParseFloatArray(d Datum) (fracs []*float64, width int, ok bool) {
 	sv := ""
 	switch d.Kind {
 	case KindString:
@@ -7036,111 +6876,32 @@ func tryParseFloatArray(d Datum) ([]float64, bool) {
 	case KindBytes:
 		sv = string(d.BytesValue())
 	default:
-		return nil, false
+		return nil, 0, false
 	}
 	sv = strings.TrimSpace(sv)
 	if !strings.HasPrefix(sv, "{") {
-		return nil, false
+		return nil, 0, false
 	}
-	// Flatten multi-dimensional arrays: {{NULL,1,0.5},{0.75,0.25,NULL}}
-	// → [NULL, 1, 0.5, 0.75, 0.25, NULL]
+	if strings.HasPrefix(sv, "{{") {
+		width = 1 + strings.Count(sv[:strings.IndexByte(sv, '}')], ",")
+	}
 	flat := strings.NewReplacer("{", "", "}", "").Replace(sv)
-	parts := strings.Split(flat, ",")
-	fracs := make([]float64, 0, len(parts))
-	for _, p := range parts {
+	if strings.TrimSpace(flat) == "" {
+		return nil, 0, true
+	}
+	for _, p := range strings.Split(flat, ",") {
 		p = strings.TrimSpace(p)
-		if strings.EqualFold(p, "null") || p == "" {
-			fracs = append(fracs, math.NaN())
+		if strings.EqualFold(p, "null") {
+			fracs = append(fracs, nil)
 			continue
 		}
 		f, err := strconv.ParseFloat(p, 64)
 		if err != nil {
-			return nil, false
+			return nil, 0, false
 		}
-		fracs = append(fracs, f)
+		fracs = append(fracs, &f)
 	}
-	return fracs, true
-}
-
-// tryParseFloat2DArray parses a 2D array string like {{null,1,0.5},{0.75,0.25,null}}
-// into a slice of rows, each row being a slice of float64 (NaN for NULL).
-// Returns (rows, true) if input is a well-formed 2D array; otherwise (nil, false). M0097-0125.
-func tryParseFloat2DArray(d Datum) ([][]float64, bool) {
-	sv := ""
-	switch d.Kind {
-	case KindString:
-		sv = d.StringValue()
-	case KindBytes:
-		sv = string(d.BytesValue())
-	default:
-		return nil, false
-	}
-	sv = strings.TrimSpace(sv)
-	// Must start with {{ to be a 2D array.
-	if !strings.HasPrefix(sv, "{{") {
-		return nil, false
-	}
-	// Strip outer braces: {{a,b},{c,d}} → {a,b},{c,d}
-	inner := sv[1 : len(sv)-1]
-	// Split into rows: find each {...} sub-array.
-	var rows [][]float64
-	depth := 0
-	start := -1
-	for i, ch := range inner {
-		switch ch {
-		case '{':
-			if depth == 0 {
-				start = i
-			}
-			depth++
-		case '}':
-			depth--
-			if depth == 0 && start >= 0 {
-				rowStr := inner[start+1 : i] // strip { and }
-				parts := strings.Split(rowStr, ",")
-				row := make([]float64, len(parts))
-				for j, p := range parts {
-					p = strings.TrimSpace(p)
-					if strings.EqualFold(p, "null") || p == "" {
-						row[j] = math.NaN()
-						continue
-					}
-					f, err := strconv.ParseFloat(p, 64)
-					if err != nil {
-						return nil, false
-					}
-					row[j] = f
-				}
-				rows = append(rows, row)
-				start = -1
-			}
-		}
-	}
-	if len(rows) == 0 {
-		return nil, false
-	}
-	return rows, true
-}
-
-// format2DTextArray formats a 2D slice of string values as {{a,b},{c,d}}. M0097-0125.
-func format2DTextArray(rows [][]string) string {
-	var sb strings.Builder
-	sb.WriteByte('{')
-	for i, row := range rows {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		sb.WriteByte('{')
-		for j, v := range row {
-			if j > 0 {
-				sb.WriteByte(',')
-			}
-			sb.WriteString(v)
-		}
-		sb.WriteByte('}')
-	}
-	sb.WriteByte('}')
-	return sb.String()
+	return fracs, width, true
 }
 
 // percentileContOneFloat computes percentile_cont for a single fraction pf

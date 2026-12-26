@@ -1015,8 +1015,8 @@ func drivingScan(n Node) Node {
 		// the IOS is — it materialises its TID list through one leaf-chain
 		// walk (operators_index.go, M0092-0001) — so the IOS's leaf-block
 		// partition applies to it unchanged: attachParallelIndexScan hands
-		// the worker the shared claim set and RangeScanWithPosLeafFilter
-		// keeps only the leaves it owns. PG's counterpart is a Parallel
+		// the worker the shared position (nbtree.ParallelScan), from which it
+		// takes one leaf after the other. PG's counterpart is a Parallel
 		// Index Scan, which is `amcanparallel` (btree only) and never a
 		// bitmap input (build_index_paths, indxpath.c).
 		//
@@ -1026,9 +1026,7 @@ func drivingScan(n Node) Node {
 		// on what the probe fetches — PG's cost_index passes the fetched
 		// heap pages to compute_parallel_worker, which is what stops a
 		// 1-row probe on a large relation from gathering. Until C-19d makes
-		// that price the decider, the shape rule stands in for it. A SAOP
-		// scan is also the one site (rescanSAOP) that does not consult the
-		// leaf filter, so refusing it here is what keeps that site serial.
+		// that price the decider, the shape rule stands in for it.
 		// The NLI inner probe is not reached at all: terminatesPartial
 		// stops at *NestedLoopIndexJoin.
 		if !plainIndexScanIsPartialCapable(x) {
@@ -1572,6 +1570,8 @@ func partialHashJoinNeedsSharedTable(jt parser.JoinType) bool {
 //     refuses. Refused rather than approximated.
 //
 // LATERAL is excluded on the same ground as the hash twin.
+func MergeJoinIsPartialCapable(p *Join) bool { return mergeJoinIsPartialCapable(p) }
+
 func mergeJoinIsPartialCapable(p *Join) bool {
 	if p == nil || p.Algo != JoinAlgoMerge || p.Lateral {
 		return false
@@ -1585,9 +1585,7 @@ func mergeJoinIsPartialCapable(p *Join) bool {
 
 // lateralProbeIsPartialProbe reports whether n is the bare parameterized
 // index probe R95 admits under a lateral join: an equality probe (Key or
-// Keys) with no SAOP multi-descent and no range bounds. SAOP is refused
-// because the `pidx` leaf filter is consulted only at the single-range
-// site (operators_index.go); range bounds are refused as
+// Keys) with no SAOP multi-descent and no range bounds; both are refused as
 // scope-minimization (Q96's probe is equality). Both halves apply to an
 // IndexOnlyScan as well.
 //
