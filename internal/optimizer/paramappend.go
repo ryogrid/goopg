@@ -111,7 +111,7 @@ func (s *searchCtx) addParameterizedAppendPaths(cat catalog.Catalog) {
 			break
 		}
 		so, f := appendRelLeaf(rel)
-		if so == nil {
+		if so == nil || s.relInfos[i].lateral != 0 {
 			continue
 		}
 		if !s.relInfos[i].appendrel && (s.cp.keepAppendRelsWhole || !isInheritanceAppendRel(so)) {
