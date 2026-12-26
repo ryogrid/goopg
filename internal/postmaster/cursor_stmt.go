@@ -135,9 +135,13 @@ func (s *Server) extendedCursorStmt(ctx context.Context, ectx *executor.Context,
 		if x.Move {
 			return &extendedQueryResult{CommandTag: fmt.Sprintf("MOVE %d", n)}, nil
 		}
-		res := &extendedQueryResult{Fields: s.cursorFields(cur, ectx.CurrentDatabaseOid), CommandTag: fmt.Sprintf("FETCH %d", len(rows))}
+		res := &extendedQueryResult{Fields: s.cursorFields(cur, ectx.CurrentDatabaseOid), CommandTag: fmt.Sprintf("FETCH %d", n)}
 		out := schemaOutput(ectx, cur.Schema)
-		for _, row := range rows {
+		for i := range rows.n {
+			row, err := rows.row(i)
+			if err != nil {
+				return nil, err
+			}
 			cells := make([][]byte, len(row))
 			for i, d := range row {
 				if !d.IsNull() {

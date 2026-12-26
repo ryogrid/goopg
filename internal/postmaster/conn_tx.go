@@ -43,21 +43,17 @@ import (
 // Pos is the *next* row index for a forward fetch; ranges [0, pulled()].
 type cursorEntry struct {
 	SQL          string         // the query string with the DECLARE
-	Rows         []executor.Row // rows pulled so far, without the first dropped
+	Rows         *executor.RowStore // rows pulled so far, without the first that dropPassed gave back
 	Schema       optimizer.Schema // output schema from the first execution
 	Pos          int            // current position: 0 = before first row, len(Rows) = past last
 	// AtEnd is portal->atEnd: behind the last row, where Pos is the number of
 	// rows, as it is on the last row.
 	AtEnd bool
-	// dropped counts the rows that dropPassed has given back.
-	dropped int
 	// again opens the plan a second time, with the snapshot of the DECLARE; nil
 	// if that could return other rows. keep is set once the cursor has gone back.
 	again func() error
 	keep  bool
-	// madeOf has the table rows that each of Rows was made of, for WHERE
-	// CURRENT OF, and tables says where to look for them.
-	madeOf [][]executor.CursorRow
+	// tables says which table rows a row was made of, for WHERE CURRENT OF.
 	tables *executor.CursorTables
 	// uses has the OIDs of the tables that the plan opens.
 	uses []executor.TableUse
@@ -1028,7 +1024,7 @@ func (c *connTxState) cursorsDrop(name string, abort bool) {
 		delete(c.Cursors, name)
 	}
 	c.mu.Unlock()
-	closeCursorPortals(closed, abort)
+	closeCursors(closed, abort)
 }
 
 // preCommitPortals is PreCommit_Portals: the transaction's WITH HOLD cursors are
@@ -1051,7 +1047,7 @@ func (c *connTxState) preCommitPortals(stmt *executor.Context, isPrepare bool) (
 		}
 	}
 	c.mu.Unlock()
-	closeCursorPortals(drop, false)
+	closeCursors(drop, false)
 	if isPrepare && len(hold) > 0 {
 		return true, &executor.ExecError{Code: "0A000",
 			Message: "cannot PREPARE a transaction that has created a cursor WITH HOLD"}
@@ -1080,7 +1076,7 @@ func (c *connTxState) dropPortals() {
 		}
 	}
 	c.mu.Unlock()
-	closeCursorPortals(drop, true)
+	closeCursors(drop, true)
 }
 
 // releaseTableLocks drops the relation locks of the transaction block.
