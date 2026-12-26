@@ -7006,6 +7006,7 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 	unlock, contended := lockHeapExtend(rel, ctx.ProcNum)
 	defer unlock()
 
+loop:
 	// Re-consult the FSM after taking the extend lock — a concurrent
 	// stripe may have just batch-extended and registered fresh
 	// candidates ([[0107-0007g]] §3 step 5). Picking one of those
@@ -7055,11 +7056,10 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 		if appended {
 			return ptr, nil
 		}
-		// Unreachable: ExtendRelationBatch pre-inits every page with
-		// max free space, so PageAddHeapTuple cannot return
-		// ErrNoSpaceInPage on the first insert. A non-nil err would
-		// have been returned by tryAppendToBlock above.
-		return ptr, &ExecError{Code: "XX000", Message: "freshly batch-extended page did not accept tuple"}
+		if err := checkFilledByOthers(ctx, rel, firstBlk); err != nil {
+			return ptr, err
+		}
+		goto loop
 	}
 
 	// Uncontended single-extender path: PinNew avoids the post-extend
@@ -7074,8 +7074,12 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 	slot.Lock()
 	lineSlot, err := storage.PageAddMarshaledTuple(slot.Page(), tupleBytes)
 	if err != nil {
+		retry := filledByOthers(slot.Page(), err)
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
+		if retry {
+			goto loop
+		}
 		return ptr, err
 	}
 	derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
@@ -7197,6 +7201,7 @@ func writeHeapRowReturningPG(ctx *Context, rel storage.RelFileNode, cols []catal
 	unlock, contended := lockHeapExtend(rel, ctx.ProcNum)
 	defer unlock()
 
+loop:
 	if fsmBlk, ok := selectFSMCandidatePage(ctx.FSM, ctx.Pool, rel, minFreeBytes); ok {
 		appended, err := tryAppendToBlock(fsmBlk)
 		if err != nil {
@@ -7233,7 +7238,10 @@ func writeHeapRowReturningPG(ctx *Context, rel storage.RelFileNode, cols []catal
 		if appended {
 			return ptr, nil
 		}
-		return ptr, &ExecError{Code: "XX000", Message: "freshly batch-extended page did not accept tuple"}
+		if err := checkFilledByOthers(ctx, rel, firstBlk); err != nil {
+			return ptr, err
+		}
+		goto loop
 	}
 
 	slot, blk, err := ctx.Pool.PinNewWithXID(rel, ctx.Tx.XID)
@@ -7243,8 +7251,12 @@ func writeHeapRowReturningPG(ctx *Context, rel storage.RelFileNode, cols []catal
 	slot.Lock()
 	lineSlot, err := storage.PageAddHeapTuple(slot.Page(), tuple)
 	if err != nil {
+		retry := filledByOthers(slot.Page(), err)
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
+		if retry {
+			goto loop
+		}
 		return ptr, err
 	}
 	derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
@@ -7440,7 +7452,7 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 		}
 		return s, blk, nil
 	}
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; ; attempt++ {
 		newBuf, newBlk, err := pinNewTarget(attempt > 0)
 		if err != nil {
 			return newTID, err
@@ -7478,9 +7490,10 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 		}
 		newSlot, aerr := storage.PageAddHeapTuple(newBuf.Page(), tuple)
 		if aerr != nil {
+			retry := filledByOthers(newBuf.Page(), aerr)
 			unlockBoth()
-			if errors.Is(aerr, storage.ErrNoSpaceInPage) {
-				continue // last block was full — extend on the retry
+			if retry {
+				continue // extend, until no other session fills the new page first
 			}
 			return newTID, aerr
 		}
@@ -7525,7 +7538,6 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 		}
 		return storage.ItemPointer{Block: newBlk, Offset: newSlot}, nil
 	}
-	return newTID, &ExecError{Code: "XX000", Message: "catalog update: freshly extended page did not accept tuple"}
 }
 
 // markHeapInsertDirty centralises the choice between
