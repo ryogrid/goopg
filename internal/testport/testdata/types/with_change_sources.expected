@@ -1,0 +1,80 @@
+-- The FROM list of a data-modifying WITH query does not read the target.
+create table a (id int, k int); create table b (id int, k int);
+CREATE TABLE
+CREATE TABLE
+delete from a t2 using b t3, generate_series(1, least(id, 4)::int) t4(k) where t2.k = t3.id;
+ERROR:  invalid reference to FROM-clause entry for table "t2"
+LINE 1: ...te from a t2 using b t3, generate_series(1, least(id, 4)::in...
+                                                             ^
+HINT:  There is an entry for table "t2", but it cannot be referenced from this part of the query.
+delete from a t2 using generate_series(1, id) t4(k) where t2.k = t4.k;
+ERROR:  invalid reference to FROM-clause entry for table "t2"
+LINE 1: delete from a t2 using generate_series(1, id) t4(k) where t2...
+                                                  ^
+HINT:  There is an entry for table "t2", but it cannot be referenced from this part of the query.
+delete from a t2 using generate_series(1, least(id, 4)) t4(k) where t2.k = t4.k;
+ERROR:  invalid reference to FROM-clause entry for table "t2"
+LINE 1: delete from a t2 using generate_series(1, least(id, 4)) t4(k...
+                                                        ^
+HINT:  There is an entry for table "t2", but it cannot be referenced from this part of the query.
+update a t2 set k = 1 from b t3, generate_series(1, id) t4(k) where t2.k = t3.id;
+ERROR:  invalid reference to FROM-clause entry for table "t2"
+LINE 1: ...date a t2 set k = 1 from b t3, generate_series(1, id) t4(k) ...
+                                                             ^
+HINT:  There is an entry for table "t2", but it cannot be referenced from this part of the query.
+update a t2 set k = 1 from b t3, lateral (select id) t4(k) where t2.k = t3.id;
+ERROR:  invalid reference to FROM-clause entry for table "t2"
+LINE 1: update a t2 set k = 1 from b t3, lateral (select id) t4(k) w...
+                                                         ^
+HINT:  There is an entry for table "t2", but it cannot be referenced from this part of the query.
+with w as (delete from a t2 using b t3, generate_series(1, id) t4(k) where t2.k = t3.id returning t2.id) select * from w;
+ERROR:  invalid reference to FROM-clause entry for table "t2"
+LINE 1: ... (delete from a t2 using b t3, generate_series(1, id) t4(k) ...
+                                                             ^
+HINT:  There is an entry for table "t2", but it cannot be referenced from this part of the query.
+with w as (update a t2 set k = 1 from b t3, generate_series(1, t2.id) t4(k) where t2.k = t3.id returning t2.id) select * from w;
+ERROR:  invalid reference to FROM-clause entry for table "t2"
+LINE 1: ...date a t2 set k = 1 from b t3, generate_series(1, t2.id) t4(...
+                                                             ^
+HINT:  There is an entry for table "t2", but it cannot be referenced from this part of the query.
+merge into a t2 using (b t3 join generate_series(1, id) t4(k) on true) on t2.k = t3.id when matched then delete;
+MERGE 0
+insert into a values (1, 1), (2, 2); insert into b values (1, 5), (2, 6), (3, 7);
+INSERT 0 2
+INSERT 0 3
+with x as (select 1 as q), w as (update a set k = b.k from b, x where b.id = a.id and x.q = b.id returning a.*) select * from w;
+ id | k 
+----+---
+  1 | 5
+(1 row)
+
+with x as (delete from b where id = 1 returning id, k), w as (update a set k = -x.k from x where x.id = a.id returning a.*) select * from w;
+ id | k  
+----+----
+  1 | -5
+(1 row)
+
+with w as (with y as (select 2 as q) update a set k = 9 from y where q = a.id returning a.*) select * from w;
+ id | k 
+----+---
+  2 | 9
+(1 row)
+
+with w as (delete from a using nosuch returning a.*) select * from w;
+ERROR:  relation "nosuch" does not exist
+LINE 1: with w as (delete from a using nosuch returning a.*) select ...
+                                       ^
+with w as (delete from a using (select id from a) z where z.id = a.id returning z.*) select * from w;
+ id 
+----
+  1
+  2
+(2 rows)
+
+with recursive r(n) as (select 1 union all select n + 1 from r where n < 3), w as (update b set k = r.n from r where r.n = b.id returning b.*) select * from w order by 1;
+ id | k 
+----+---
+  2 | 2
+  3 | 3
+(2 rows)
+

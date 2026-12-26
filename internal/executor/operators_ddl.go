@@ -16995,6 +16995,9 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			argModes[i] = "i"
 		}
 		if a.Default != nil {
+			if err := checkArgDefault(o.ctx, a, argTypes[i]); err != nil {
+				return err
+			}
 			argDefaults[i] = bindExprNames(o.ctx, argDefaultSQL(bindDefaultLiteral(o.ctx, a.Default, argTypes[i]), argTypes[i].Name, argTypeOIDs[i]), exprScope{})
 		}
 	}
@@ -17852,6 +17855,9 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 			argModes[i] = "i"
 		}
 		if a.Default != nil {
+			if err := checkArgDefault(o.ctx, a, argTypes[i]); err != nil {
+				return err
+			}
 			argDefaults[i] = bindExprNames(o.ctx, defaultExprToSQL(bindDefaultLiteral(o.ctx, a.Default, argTypes[i])), exprScope{})
 		}
 	}

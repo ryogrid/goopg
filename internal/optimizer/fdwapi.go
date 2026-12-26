@@ -260,12 +260,18 @@ func AddColumns(exprs []Expr, columns []bool) {
 		})
 		if known && exprHasSublinkPlan(e) {
 			known = !sublinkReadsParams(e)
-			exprsHaveEscapingOuterRef(0, func(o *OuterColumnRef, depth int) bool {
-				if o.Level == depth {
-					mark(o.Index)
+			walkSameScopeExprs(e, func(x Expr) {
+				pad := 0
+				if h := handleFor(x); h != nil {
+					pad = h.pad // its references count from the first table of the join
 				}
-				return false
-			}, e)
+				outerRefEscapes(x, 0, func(o *OuterColumnRef, depth int) bool {
+					if o.Level == depth {
+						mark(o.Index - pad)
+					}
+					return false
+				})
+			})
 		}
 		if !known {
 			for i := range columns {

@@ -348,6 +348,9 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 		if so == nil {
 			continue
 		}
+		if s.relInfos[i].lateral != 0 {
+			continue // the paths of the members would not have its parameters
+		}
 		members, numbers := childMembers(so)
 		foreign := slices.ContainsFunc(members, isForeignMember)
 		if len(members) < 2 || ps != nil && len(members) != len(ps.parts) {
@@ -367,13 +370,6 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 			// Members whose scans already carry the WHERE quals (pushed
 			// down before the search) are a restricted appendrel without
 			// the parent Filter slices 1-5 key on; they stay whole.
-			continue
-		}
-		// A correlated restriction (a sublink body's qual reading the outer
-		// row) stays on the appendrel: PG plans those statements as semi /
-		// anti joins, and per-member copies of a SubPlan's parameterised
-		// qual only multiply the divergence (regress partition_join).
-		if !unrestricted && !foreign && exprHasOuterRef(f.Predicate) {
 			continue
 		}
 		sized := s.sizedMembers[rel]

@@ -86,6 +86,17 @@ func (s *scope) withoutSiblings(inSubquery bool) *scope {
 	return &c
 }
 
+// joinSiblings makes one level of the relations beside an item of a parenthesized
+// join, and beside that join: a column that two of them have is ambiguous.
+func (s *scope) joinSiblings() {
+	for s.parent != nil && s.parent.siblings {
+		p := s.parent
+		s.rels = append(p.rels[:len(p.rels):len(p.rels)], s.rels...)
+		s.hidden = append(s.hidden, p.hidden...)
+		s.parent = p.parent
+	}
+}
+
 // fromItemRels are the relations of an item in FROM of the query level ctx.
 // left are the relations left of it, which it reads if it is LATERAL, except that
 // bar keeps it from those from first on: they are of the same join.
@@ -115,9 +126,12 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, first int, ba
 	case rv.Subquery != nil:
 		if !rv.MayBeLateral() {
 			beside = &scope{parent: ctx.withoutSiblings(true), cat: ctx.cat, hidden: hideRels(beside.rels, true)}
+		} else {
+			beside.joinSiblings()
 		}
 		tbl, err = synthesizeSubqueryTable(ctx.cat, rv, beside)
 	default:
+		beside.joinSiblings()
 		if err := checkFunctionItem(rv.TableFunc, beside); err != nil {
 			return nil, err
 		}

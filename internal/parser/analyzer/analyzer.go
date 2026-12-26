@@ -3057,6 +3057,9 @@ func analyzeWith(with *parser.WithClause, ctx *scope, stmtRoot bool) error {
 			// the outer query knows the name exists. IsDMLCTE lets
 			// resolveColumnRefTypeAt accept any column ref on this
 			// table without strict validation.
+			if err := analyzeChangeSources(cte.DMLBody, ctx); err != nil {
+				return err
+			}
 			ctx.ctes[cte.Name] = &catalog.Table{Name: cte.Name, IsDMLCTE: true}
 			continue
 		}
@@ -3074,6 +3077,32 @@ func analyzeWith(with *parser.WithClause, ctx *scope, stmtRoot bool) error {
 		}
 	}
 	return nil
+}
+
+// analyzeChangeSources checks the names in the FROM list of a data-modifying WITH
+// query, which must not read the target. The planner checks the rest.
+func analyzeChangeSources(body parser.Stmt, ctx *scope) error {
+	var target parser.RangeVar
+	var with *parser.WithClause
+	var from []parser.RangeVar
+	switch s := body.(type) {
+	case *parser.UpdateStmt:
+		target, with, from = s.Target, s.With, s.From
+	case *parser.DeleteStmt:
+		target, with, from = s.Target, s.With, s.Using
+	}
+	if len(from) == 0 {
+		return nil
+	}
+	tbl, err := lookupTable(ctx.cat, target)
+	if err != nil {
+		return err
+	}
+	in := &scope{rels: []scopeRel{{table: tbl, alias: target.Alias}}, cat: ctx.cat, parent: ctx}
+	if err := analyzeWith(with, in, false); err != nil {
+		return err
+	}
+	return in.addFromList(from)
 }
 
 func registerAnalyzedCTE(cte *parser.CommonTableExpr, ctx *scope) error {

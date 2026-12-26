@@ -198,31 +198,48 @@ func buildTableMap(from []parser.FromExpr, cat catalog.Catalog) map[string]*cata
 	return m
 }
 
+// mergedColumnsKey has the USING columns of the FROM clause in a map of buildTableMap.
+// Without a qualifier such a name means the merged column, which is none of the tables'
+// (it is COALESCE of both for FULL JOIN). The map lacks subqueries, VALUES, WITH queries
+// and functions, so a table can look like the only owner. mergedAnyKey: NATURAL JOIN
+// with one of these, whose common columns are not known.
+const (
+	mergedColumnsKey = "\x00using"
+	mergedAnyKey     = "\x00natural"
+)
+
 func collectTableNames(item *parser.FromExpr, cat catalog.Catalog, dst map[string]*catalog.Table) {
-	// Base RangeVar
-	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: item.Base.Schema, Name: item.Base.Name})
-	if ok {
-		tbl = aliasedTable(item.Base, tbl)
-		if item.Base.Alias != "" {
-			dst[item.Base.Alias] = tbl
-		} else {
-			dst[item.Base.Name] = tbl
+	add := func(rv parser.RangeVar) {
+		if rv.Schema == "" && lookupPlannedCTE(cat, rv.Name) != nil {
+			return
+		}
+		if tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}); ok {
+			dst[rangeVarPrimaryName(rv)] = aliasedTable(rv, tbl)
 		}
 	}
-	// JoinExpr chain (each JoinExpr's Right is a RangeVar)
+	add(item.Base)
 	for _, j := range item.Joins {
 		if inner, ok := j.Right.GroupedJoin(); ok {
 			collectTableNames(&inner, cat, dst)
-			continue
+		} else {
+			add(j.Right)
 		}
-		tbl, ok := cat.LookupTable(parser.ObjectName{Schema: j.Right.Schema, Name: j.Right.Name})
-		if ok {
-			tbl = aliasedTable(j.Right, tbl)
-			if j.Right.Alias != "" {
-				dst[j.Right.Alias] = tbl
-			} else {
-				dst[j.Right.Name] = tbl
+	}
+	names := rangeVarNames(item.Base)
+	for _, j := range item.Joins {
+		names = append(names, rangeVarNames(j.Right)...)
+		if j.Natural && slices.ContainsFunc(names, func(n string) bool { return dst[n] == nil }) {
+			dst[mergedAnyKey] = nil
+		}
+		if len(j.Using) > 0 {
+			merged := &catalog.Table{}
+			if old := dst[mergedColumnsKey]; old != nil {
+				merged.Columns = slices.Clip(old.Columns)
 			}
+			for _, col := range j.Using {
+				merged.Columns = append(merged.Columns, catalog.Column{Name: col})
+			}
+			dst[mergedColumnsKey] = merged
 		}
 	}
 }
@@ -626,6 +643,9 @@ func resolveUnqualifiedOwner(column string, tableMap map[string]*catalog.Table, 
 	if cat == nil || len(tableMap) == 0 || column == "" {
 		return "", false
 	}
+	if _, ok := tableMap[mergedAnyKey]; ok {
+		return "", false
+	}
 	owner := ""
 	count := 0
 	for key, tbl := range tableMap {
@@ -640,7 +660,7 @@ func resolveUnqualifiedOwner(column string, tableMap map[string]*catalog.Table, 
 			}
 		}
 	}
-	if count != 1 {
+	if count != 1 || owner == mergedColumnsKey {
 		return "", false
 	}
 	return owner, true

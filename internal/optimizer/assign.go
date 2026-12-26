@@ -102,6 +102,10 @@ func CheckDefault(cat catalog.Catalog, e Expr, col *catalog.Column) error {
 	if col.Type.Name == "" {
 		return nil
 	}
+	if openLiteral(e) != nil { // the length is applied when the default is used
+		t := newLiteralTyper(cat)
+		return t.coerce(&e, t.c.TypeOID(col.Type))
+	}
 	_, err := newAssigner(cat, &catalog.Table{}).assignTo(col, e, 0, true)
 	var pe *PlanError
 	if errors.As(err, &pe) && pe.Code == "42804" {

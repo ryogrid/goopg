@@ -40,7 +40,12 @@ func planHashedExists(body *parser.SelectStmt, negated bool, parent *resolveCont
 		return nil
 	}
 	sub.Targets, sub.Where = keys, local
+	noted := st.fdwErr
 	inner, err := planSelectWithParent(sub, parent.cat, parent, parent.settings, rtableScopeFrom(parent))
+	if noted == nil && st.fdwErr == error(errFullJoinConditions) {
+		st.fdwErr = nil // the condition that is taken out can have made it another join
+		return nil
+	}
 	if err != nil {
 		return nil // the other plan is a valid one, or reports it
 	}

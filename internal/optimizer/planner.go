@@ -1866,6 +1866,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		use = nil
 	}
 	checkInterrupts(plannerSet.ctx)
+	// The body of a view has not been analyzed.
+	if err := analyzer.ResolveNamedWindows(s); err != nil {
+		return nil, err
+	}
 	tupleFraction := plannerSet.TupleFraction
 	plannerSet.TupleFraction = 0
 	// The body of a view has not been analyzed.
@@ -2565,7 +2569,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 		var whereQual parser.Expr
 		if whereClause != nil {
-			whereQual = canonicalizeQual(whereClause)
+			whereQual = reduceInBodies(canonicalizeQual(whereClause), cat)
 		}
 		// R40/K69: whereQual can be nil here when a reduceOuterJoins
 		// ANTI transplant's forcing conjunct was the ENTIRE WHERE
@@ -5230,6 +5234,11 @@ func planFromClause(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSetting
 	if len(s.FromExprs) == 0 {
 		return planFromRangeVars(s.From, cat, ps, scope)
 	}
+	if from, changed := reduceFromJoins(s.FromExprs, splitParserConjuncts(s.Where, nil), cat); changed {
+		cp := *s
+		cp.FromExprs = from
+		s = &cp
+	}
 	// M0146-0028: pull simple FROM-clause subqueries into this scope's join
 	// search (derivedpullup.go). A pull-up attempt that fails to resolve
 	// leaves no trace — the scope's RTID counter and derived-subtree registry
@@ -5302,7 +5311,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 		owner := pulledCandidateOwning(cands, itemIdx)
 		if owner != nil {
 			owner.usedTests = usedTests
-			above = owner.conditionsAbove(s)
+			above = owner.conditionsAbove(s, onQuals)
 			demoteWhere = andParserConjuncts(append(splitParserConjuncts(owner.body.Where, nil), splitParserConjuncts(above.where(), nil)...))
 		}
 		item, itemAntiCols := reduceOuterJoins(rawItem, demoteWhere, cat)
@@ -5448,7 +5457,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 		if len(onQuals) > 0 {
 			rctx.cat, rctx.parent = cat, planParentOf(cat)
 			for _, on := range onQuals {
-				q, err := resolveExpr(canonicalizeQual(on), rctx)
+				q, err := resolveExpr(reduceInBodies(canonicalizeQual(on), cat), rctx)
 				if err != nil {
 					return nil, nil, false, nil
 				}
@@ -9963,7 +9972,7 @@ func planJoinPredicate(join parser.JoinExpr, item parser.FromExpr, k int, leftCt
 		// `leftCtx = mergedCtx` keep their local-only behaviour.
 		onCtx := *mergedCtx
 		onCtx.parent = parent
-		onPred, onErr := resolveExpr(join.On, &onCtx)
+		onPred, onErr := resolveExpr(reduceInBodies(join.On, cat), &onCtx)
 		if onErr != nil {
 			return nil, onErr
 		}
