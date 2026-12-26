@@ -701,7 +701,7 @@ func (s *AlterSystemStmt) stmtNode() {}
 type SetConstraintsStmt struct {
 	pos      int
 	All      bool
-	Names    []string
+	Names    []ObjectName
 	Deferred bool
 }
 

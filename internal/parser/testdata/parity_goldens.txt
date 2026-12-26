@@ -1561,11 +1561,11 @@ SELECT ~5	SelectStmt{With=∅,Distinct=false,DistinctOn=∅,Targets=[ResTarget{A
 SELECT ~q1 FROM t	SelectStmt{With=∅,Distinct=false,DistinctOn=∅,Targets=[ResTarget{Alias="",Expr=UnaryOp{Op=30,Operand=ColumnRef{Schema="",Table="",Column="q1"}}}],From=[RangeVar{Schema="",Name="t",Alias="",Columns=∅,Subquery=∅,TableFunc=∅,Only=false,Lateral=false,GroupedJoinUnaliased=false,TableSample=∅}],FromExprs=[FromExpr{Base=RangeVar{Schema="",Name="t",Alias="",Columns=∅,Subquery=∅,TableFunc=∅,Only=false,Lateral=false,GroupedJoinUnaliased=false,TableSample=∅},Joins=∅}],Where=∅,GroupBy=∅,Having=∅,OrderBy=∅,Limit=∅,Offset=∅,WithTies=false,SetOp=∅,Parenthesized=false,SetOpOperand=∅,Locking=∅,ValuesRows=∅,WindowClause=∅,GroupingSets=∅}
 SET CONSTRAINTS ALL DEFERRED	SetConstraintsStmt{All=true,Names=∅,Deferred=true}
 SET CONSTRAINTS ALL IMMEDIATE	SetConstraintsStmt{All=true,Names=∅,Deferred=false}
-SET CONSTRAINTS a DEFERRED	SetConstraintsStmt{All=false,Names=["a"],Deferred=true}
-SET CONSTRAINTS a, b DEFERRED	SetConstraintsStmt{All=false,Names=["a","b"],Deferred=true}
-SET CONSTRAINTS a, b, c IMMEDIATE	SetConstraintsStmt{All=false,Names=["a","b","c"],Deferred=false}
-SET CONSTRAINTS s.a IMMEDIATE	SetConstraintsStmt{All=false,Names=["a"],Deferred=false}
-SET CONSTRAINTS s.a, t.b DEFERRED	SetConstraintsStmt{All=false,Names=["a","b"],Deferred=true}
+SET CONSTRAINTS a DEFERRED	SetConstraintsStmt{All=false,Names=[ObjectName{Schema="",Name="a"}],Deferred=true}
+SET CONSTRAINTS a, b DEFERRED	SetConstraintsStmt{All=false,Names=[ObjectName{Schema="",Name="a"},ObjectName{Schema="",Name="b"}],Deferred=true}
+SET CONSTRAINTS a, b, c IMMEDIATE	SetConstraintsStmt{All=false,Names=[ObjectName{Schema="",Name="a"},ObjectName{Schema="",Name="b"},ObjectName{Schema="",Name="c"}],Deferred=false}
+SET CONSTRAINTS s.a IMMEDIATE	SetConstraintsStmt{All=false,Names=[ObjectName{Schema="s",Name="a"}],Deferred=false}
+SET CONSTRAINTS s.a, t.b DEFERRED	SetConstraintsStmt{All=false,Names=[ObjectName{Schema="s",Name="a"},ObjectName{Schema="t",Name="b"}],Deferred=true}
 SET LOCAL ROLE admin	SetStmt{Local=true,Name="role",Value="admin",Default=false,Args=∅}
 SET LOCAL ROLE r1	SetStmt{Local=true,Name="role",Value="r1",Default=false,Args=∅}
 SET LOCAL SESSION AUTHORIZATION regress_seq_user	SetStmt{Local=true,Name="session_authorization",Value="regress_seq_user",Default=false,Args=∅}
