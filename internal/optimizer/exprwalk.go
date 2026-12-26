@@ -655,7 +655,7 @@ func exprSelfKey(e Expr) (string, bool) {
 	case *ExecParamRef:
 		return fmt.Sprintf("execparam:%d", x.ID), true
 	case *TableOidExpr:
-		return fmt.Sprintf("tableoid:%d", x.TableOID), true
+		return fmt.Sprintf("tableoid:%d/%d/%d", x.TableOID, x.OldNew, x.Level), true
 	case *CTIDExpr:
 		return "ctid", true
 	case *MergeActionExpr:

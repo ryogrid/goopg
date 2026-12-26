@@ -88,9 +88,7 @@ func TestPubSubClusterSmokePGToGoopg(t *testing.T) {
 	// minimum-viable evidence that both binaries handshook,
 	// publication/subscription was issued correctly, and the apply
 	// path is live.
-	waitForApplyCommitLog(t,
-		filepath.Join(repo, "tmp", "pubsubcluster-smoke-pg2g", "smoke_pg2g-sub", "cluster.log"),
-		30*time.Second)
+	psc.WaitForRow(t, "public.t", "id = 1", 1, 30*time.Second)
 }
 
 // TestPubSubClusterSmokePGToGoopgFreshSessionVisibility is the
@@ -140,9 +138,6 @@ func TestPubSubClusterSmokePGToGoopgFreshSessionVisibility(t *testing.T) {
 		psc.opts.SubscriptionName, conn, psc.opts.PublicationName, slotName))
 
 	psc.Publisher.Exec(t, "INSERT INTO public.t VALUES (1, 'hello')")
-	waitForApplyCommitLog(t,
-		filepath.Join(repo, "tmp", "pubsubcluster-vis-pg2g", "vis_pg2g-sub", "cluster.log"),
-		30*time.Second)
 
 	// Fresh `database/sql` session — Cluster.Query opens a new
 	// connection per call. The equality predicate on the PK column
@@ -150,41 +145,7 @@ func TestPubSubClusterSmokePGToGoopgFreshSessionVisibility(t *testing.T) {
 	// (`maintainUniqueIndexesForInsert` in applyInsert) the row was
 	// only reachable via SeqScan, so `WHERE id = 1` returned 0
 	// rows even though `SELECT id FROM public.t` showed it as 1.
-	psc.WaitForRow(t, "public.t", "id = 1", 1, 10*time.Second)
-}
-
-// waitForApplyCommitLog polls a goopg cluster log file until at least
-// one "logical apply: commit" line is observed. That structured-log
-// line is the apply worker's per-commit beacon; its presence proves
-// the subscriber-side apply pipeline received and processed a
-// transaction from the publisher.
-func waitForApplyCommitLog(t *testing.T, logPath string, timeout time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		data, err := os.ReadFile(logPath)
-		if err == nil && bytesContainsAll(data, "logical apply: commit") {
-			return
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	t.Fatalf("pubsubcluster: log %s did not show an apply commit within %s", logPath, timeout)
-}
-
-func bytesContainsAll(b []byte, s string) bool {
-	return len(b) > 0 && string(b) != "" && (len(s) == 0 || indexBytes(b, s) >= 0)
-}
-
-func indexBytes(b []byte, s string) int {
-	if len(s) == 0 || len(b) < len(s) {
-		return -1
-	}
-	for i := 0; i+len(s) <= len(b); i++ {
-		if string(b[i:i+len(s)]) == s {
-			return i
-		}
-	}
-	return -1
+	psc.WaitForRow(t, "public.t", "id = 1", 1, 30*time.Second)
 }
 
 // fakeScalarPeer is a minimal ReplPeer stub used to unit-test

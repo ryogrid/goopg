@@ -278,6 +278,9 @@ type Pool struct {
 
 	// clockHand is the atomic clock-sweep hand for victim selection.
 	clockHand atomic.Int64
+	// numAllocs counts the buffers claimed since the bgwriter looked last
+	// (StrategyControl->numBufferAllocs).
+	numAllocs atomic.Int64
 
 	// sharedHitCount / sharedReadCount tally shared-buffer cache hits vs.
 	// disk reads across the pool's lifetime, mirroring PgBufferUsage's
@@ -364,15 +367,11 @@ type Pool struct {
 	bgwriterFlushAfterBlocks   atomic.Int32
 	backendFlushAfterBlocks    atomic.Int32
 
-	// pendingCheckpointFlushBlocks / pendingBgwriterFlushBlocks /
-	// pendingBackendFlushBlocks count pages written by each context since
-	// its last writeback hint, mirroring upstream's WritebackContext
-	// pending-block accounting (bufmgr.c's IssuePendingWritebacks),
-	// simplified to a single running counter rather than upstream's
-	// per-relation-segment coalesced range list (see writeback.go).
-	pendingCheckpointFlushBlocks atomic.Int64
-	pendingBgwriterFlushBlocks   atomic.Int64
-	pendingBackendFlushBlocks    atomic.Int64
+	// The blocks that each context has written since its last write-back
+	// (WritebackContext).
+	checkpointWriteback writebackContext
+	bgwriterWriteback   writebackContext
+	backendWriteback    writebackContext
 
 	// sharedCheckpointWritebackCount / sharedBgwriterWritebackCount /
 	// sharedBackendWritebackCount back pg_stat_io's writeback column for
@@ -2065,6 +2064,7 @@ func (p *Pool) claimVictim() (victimIdx int, wasDirty bool, oldTag BufferTag, cl
 			if !wasValid {
 				tag = BufferTag{}
 			}
+			p.numAllocs.Add(1)
 			p.traceSlotEvent(int32(i), evClaimVictim, tag, old, newSt)
 			return i, wasValid && dirty, tag, newGen, nil
 		}
@@ -2169,7 +2169,7 @@ func (p *Pool) evictVictim(victimIdx int, wasDirty bool, oldTag BufferTag, claim
 		return flushErr
 	}
 	p.sharedWrittenCount.Add(1)
-	p.accountBackendWrite(oldTag.Rel)
+	p.accountBackendWrite(oldTag)
 	return nil
 }
 
@@ -3203,6 +3203,12 @@ func (p *Pool) FlushAllPaced(pacer func(progress float64) error) error {
 
 // flushBatch flushes a batch of dirty slots.
 func (p *Pool) flushBatch(slots []*Slot, tags []BufferTag) error {
+	var written []BufferTag
+	defer func() { // after the unlocking below
+		for _, tag := range written {
+			p.accountCheckpointerWrite(tag)
+		}
+	}()
 	for _, s := range slots {
 		s.contentMu.RLock()
 	}
@@ -3311,7 +3317,7 @@ func (p *Pool) flushBatch(slots []*Slot, tags []BufferTag) error {
 				}
 			}
 			p.sharedCheckpointWrittenCount.Add(1)
-			p.accountCheckpointerWrite(tags[i].Rel)
+			written = append(written, tags[i])
 		}
 	}
 	return nil
@@ -3376,8 +3382,8 @@ func (p *Pool) ResetVictimStats() {
 	p.totalVictimCount.Reset()
 }
 
-// WriteDirtyPages proactively flushes up to maxPages dirty slots.
-// Called only by the bgwriter goroutine.
+// WriteDirtyPages writes up to maxPages dirty slots, however recently they were
+// used. The bgwriter uses bgBufferSync; this is for the tests.
 func (p *Pool) WriteDirtyPages(maxPages int) int {
 	if maxPages <= 0 {
 		return 0
@@ -3417,41 +3423,46 @@ func (p *Pool) WriteDirtyPages(maxPages int) int {
 
 	written := 0
 	for _, v := range victims {
-		s := &p.slots[v.idx]
-		s.contentMu.RLock()
-
-		// Re-check under RLock that the slot is still dirty with same tag.
-		st := s.state.Load()
-		stillValid := stateValid(st) && s.tag == v.tag && stateDirty(st) && statePin(st) == 0
-
-		if stillValid {
-			if p.OnBgwriterWriteWait != nil {
-				p.OnBgwriterWriteWait()
-			}
-			err := p.flushSlot(v.tag, s.page)
-			if p.OnBgwriterWriteDone != nil {
-				p.OnBgwriterWriteDone()
-			}
-			if err == nil {
-				if s.tag == v.tag {
-					for {
-						old := s.state.Load()
-						if old&slotDirtyBit == 0 {
-							break
-						}
-						if s.state.CompareAndSwap(old, old&^slotDirtyBit) {
-							break
-						}
-					}
-					written++
-					p.sharedBgwriterWrittenCount.Add(1)
-					p.accountBgwriterWrite(v.tag.Rel)
-				}
-			}
+		if p.writeDirtySlot(v.idx, v.tag) {
+			written++
 		}
-		s.contentMu.RUnlock()
 	}
 	return written
+}
+
+// writeDirtySlot writes slot idx if it still holds tag, is dirty and is not
+// pinned. It reports whether it wrote the page.
+func (p *Pool) writeDirtySlot(idx int, tag BufferTag) (written bool) {
+	defer func() {
+		if written { // after the unlocking below
+			p.accountBgwriterWrite(tag)
+		}
+	}()
+	s := &p.slots[idx]
+	s.contentMu.RLock()
+	defer s.contentMu.RUnlock()
+	st := s.state.Load()
+	if !stateValid(st) || s.tag != tag || !stateDirty(st) || statePin(st) != 0 {
+		return false
+	}
+	if p.OnBgwriterWriteWait != nil {
+		p.OnBgwriterWriteWait()
+	}
+	err := p.flushSlot(tag, s.page)
+	if p.OnBgwriterWriteDone != nil {
+		p.OnBgwriterWriteDone()
+	}
+	if err != nil || s.tag != tag {
+		return false
+	}
+	for {
+		old := s.state.Load()
+		if old&slotDirtyBit == 0 || s.state.CompareAndSwap(old, old&^slotDirtyBit) {
+			break
+		}
+	}
+	p.sharedBgwriterWrittenCount.Add(1)
+	return true
 }
 
 // SetLogSmgrTruncateTo installs the truncate-to-N WAL emitter hook (test

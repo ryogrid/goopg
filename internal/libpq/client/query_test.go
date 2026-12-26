@@ -546,3 +546,35 @@ func TestStringHidesSecrets(t *testing.T) {
 		t.Error(s)
 	}
 }
+
+func TestSendQueryAhead(t *testing.T) {
+	c := connectTo(t, func(s *fakeSession) {
+		s.recv()
+		s.recv()
+		s.raw(msg('E', errorBody("ERROR", "42601", "bad")) + msg('Z', "T") + complete("FETCH 0") + readyIdle)
+	})
+	if c.SendQueryAhead("FETCH") == nil {
+		t.Error("sent ahead without a command in progress")
+	}
+	send(t, c.SendQuery("DECLARE"))
+	send(t, c.SendQueryAhead("FETCH"))
+	if c.NextCommand() {
+		t.Error("the first command is not finished")
+	}
+	r, err := c.GetResultLast(testContext(t))
+	if err != nil || r.Status != FatalError || r.Err.SQLState != "42601" {
+		t.Fatalf("first command: %+v, %v", r, err)
+	}
+	if c.TransactionStatus() != TxActive || c.SendQuery("SELECT") == nil {
+		t.Error("the second command is in progress")
+	}
+	if !c.NextCommand() || c.NextCommand() {
+		t.Error("there is one more command")
+	}
+	if r, err = c.GetResultLast(testContext(t)); err != nil || r.Status != CommandOK || r.Tag != "FETCH 0" {
+		t.Errorf("second command: %+v, %v", r, err)
+	}
+	if c.TransactionStatus() != TxIdle || c.NextCommand() {
+		t.Error("nothing is left")
+	}
+}

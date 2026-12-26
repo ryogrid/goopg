@@ -186,22 +186,24 @@ func deregisterTupleLockWait(myXID storage.TransactionID) {
 // forwarding a stream commit to its parallel worker): the blocker's own edge
 // back to myXID is not a wait that will persist, so it does not count as a
 // cycle. M0149-0063c.
+//
+// The edge is read once, in one step with the entry of ours: the leader begins to
+// finish its worker at any time, and what was no wait before then looked like a
+// cycle.
 func registerWFGFeedingCheckCycle(myXID, blockingXID storage.TransactionID) bool {
 	wfgMu.Lock()
-	back, ok := waitForGraph[blockingXID]
-	if !ok {
-		if resolve, pok := wfgPseudo[blockingXID]; pok {
-			back, ok = resolve(), true
-		}
+	defer wfgMu.Unlock()
+	from := blockingXID
+	if back, ok := waitForGraph[blockingXID]; ok {
+		from = back
+	} else if resolve, ok := wfgPseudo[blockingXID]; ok {
+		from = resolve()
 	}
-	wfgMu.Unlock()
-	if ok && back == myXID {
-		wfgMu.Lock()
-		waitForGraph[myXID] = blockingXID
-		wfgMu.Unlock()
-		return false
+	if from != myXID && wfgReaches(from, myXID) {
+		return true
 	}
-	return registerWFGAndCheckCycle(myXID, blockingXID)
+	waitForGraph[myXID] = blockingXID
+	return false
 }
 
 // wfgPseudo maps a pseudo wait-for-graph node to its edge resolver (called
@@ -2223,7 +2225,8 @@ func (o *insertOp) appendInsertRetRow(row Row) error {
 	row = withOldNew(o.ctx, row, o.plan.OldNewAt, nil, row, tidDatum(o.retTID, o.hasRetTID))
 	slot := returningSlot(row, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	o.returns(o.ctx, o.plan.Table)
+	retRow, err := evalReturning(o.ctx, o.plan.Returning, slot)
 	if err != nil {
 		return err
 	}
@@ -4609,17 +4612,23 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 	}
 	slot := returningSlot(evalRow, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	o.returns(o.ctx, o.plan.Table)
+	retRow, err := evalReturning(o.ctx, o.plan.Returning, slot)
 	if err != nil {
 		return err
 	}
 	return o.add(retRow)
 }
 
-// storedForeign takes a row that was moved from one table to foreign table leaf.
-func (o *updateOp) storedForeign(leaf, from *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
-	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
-		o.retTID, o.hasRetTID, o.retOldFrom = tid, has, from
+// storedForeign takes a row that was moved from old in one table to foreign table
+// leaf.
+func (o *updateOp) storedForeign(leaf, from *catalog.Table, old storage.ItemPointer, oldRow, fromPortion Row) func(Row, Datum) error {
+	returning := len(o.plan.Returning) > 0 || o.merge.returning()
+	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, returning, func(row Row, tid storage.ItemPointer, has bool) error {
+		if o.merge != nil {
+			return o.merge.moved(from).collectReturningRow(optimizer.MergeActionUpdate, leaf, oldRow, row, fromPortion, old, tid, has)
+		}
+		o.retTID, o.hasRetTID, o.retOldFrom, o.retOldTID = tid, has, from, old
 		defer func() { o.retOldFrom = nil }()
 		return o.appendUpdateRetRowWithFrom(oldRow, row, fromPortion)
 	})
@@ -5046,7 +5055,8 @@ func (o *deleteOp) appendDeleteRetRowWithUsing(oldRow Row, usingPortion Row) err
 	evalRow = withOldNew(o.ctx, evalRow, o.plan.OldNewAt, oldRow, nil, tidDatum(o.retTID, o.hasRetTID))
 	slot := returningSlot(evalRow, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	o.returns(o.ctx, o.plan.Table)
+	retRow, err := evalReturning(o.ctx, o.plan.Returning, slot)
 	if err != nil {
 		return err
 	}
@@ -6884,6 +6894,7 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 	// put the tuple on a page that held none — heap_multi_insert's
 	// starting_with_empty_page, which the bulk path's page plan reads.
 	appendedToEmpty := false
+	onTarget := false
 	tryAppendToBlock := func(blk storage.BlockNumber, reserve int) (bool, error) {
 		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 		if err != nil {
@@ -6923,8 +6934,10 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 		if lineSlot, err := storage.PageAddMarshaledTuple(slot.Page(), tupleBytes); err == nil {
 			appendedToEmpty = wasEmpty
 			derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
-			// Update FSM with remaining free space (M0046-0003).
-			if ctx.FSM != nil {
+			// Update FSM with remaining free space (M0046-0003). Not for the
+			// session's own target page: other sessions would come to it, and it
+			// is entered when the session leaves it (hio.c).
+			if ctx.FSM != nil && !onTarget {
 				ctx.FSM.RecordFreeSpaceForPage(rel, blk, slot.Page())
 			}
 			// Clear VM: page was modified, no longer ALL_VISIBLE (M0046-0004).
@@ -6969,6 +6982,26 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 		err := bs.place(ctx, targetFreeSpace, tryAppendToBlock, func() bool { return appendedToEmpty })
 		return ptr, err
 	}
+	defer func() {
+		if ptr.Offset != 0 {
+			ctx.FSM.SetTargetBlock(rel, ctx.ProcNum, ptr.Block)
+		}
+	}()
+	target, haveTarget := ctx.FSM.TargetBlock(rel, ctx.ProcNum)
+	if haveTarget {
+		n, err := ctx.Pool.NBlocks(rel)
+		if err != nil {
+			return ptr, err
+		}
+		if haveTarget = target < n; haveTarget {
+			onTarget = true
+			appended, err := tryAppendToBlock(target, targetFreeSpace)
+			onTarget = false
+			if err != nil || appended {
+				return ptr, err
+			}
+		}
+	}
 	if fsmBlk, ok := selectFSMCandidatePage(ctx.FSM, ctx.Pool, rel, minFreeBytes); ok {
 		appended, err := tryAppendToBlock(fsmBlk, targetFreeSpace)
 		if err != nil {
@@ -6981,12 +7014,13 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 		// tryAppendToBlock above; fall through to normal path.
 	}
 
-	// Try the last existing block first.
+	// Try the last existing block, but only without a target block (hio.c): it is
+	// the page of another session otherwise.
 	nBlocks, err := ctx.Pool.NBlocks(rel)
 	if err != nil {
 		return ptr, err
 	}
-	if nBlocks > 0 {
+	if nBlocks > 0 && !haveTarget {
 		appended, err := tryAppendToBlock(nBlocks-1, targetFreeSpace)
 		if err != nil {
 			return ptr, err
@@ -7028,7 +7062,7 @@ loop:
 	if err != nil {
 		return ptr, err
 	}
-	if nBlocks > 0 {
+	if nBlocks > 0 && !haveTarget {
 		appended, err := tryAppendToBlock(nBlocks-1, targetFreeSpace)
 		if err != nil {
 			return ptr, err
@@ -7083,10 +7117,8 @@ loop:
 		return ptr, err
 	}
 	derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
-	// New page: record its free space in the FSM (M0046-0003).
-	if ctx.FSM != nil {
-		ctx.FSM.RecordFreeSpaceForPage(rel, blk, slot.Page())
-	}
+	// The new page is this session's target block and not entered into the FSM
+	// before the session leaves it (hio.c).
 	// New page starts dirty — not ALL_VISIBLE (M0046-0004).
 	if ctx.VM != nil {
 		ctx.VM.ClearBlockNoWAL(rel, blk)

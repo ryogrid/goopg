@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/access/transam"
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -110,6 +111,8 @@ type ApplyWorker struct {
 	// it. When inXact is false, change events outside an open
 	// xact are an apply error.
 	currentTx transam.Transaction
+	commands  CommandCounter // of currentTx, as comboCIDs
+	comboCIDs transam.ComboCIDStore
 	inXact    bool
 
 	// Tablesync gating. When pubsub and subName are both set,
@@ -419,6 +422,8 @@ func (w *ApplyWorker) applyBegin(m *xlog.DecodedMessage) error {
 		return fmt.Errorf("applyworker: begin txn (xid=%d): %w", m.XID, err)
 	}
 	w.currentTx = tx
+	w.commands.Reset()
+	w.comboCIDs.Reset()
 	w.leaderHandle.Store(uint64(tx.Handle))
 	w.inXact = true
 	w.reportState("active")
@@ -713,7 +718,7 @@ func (w *ApplyWorker) applyDelete(m *xlog.DecodedMessage) error {
 	// apply_handle_delete_internal: locate ONE row (FindReplTupleInLocalRel,
 	// through the identity / usable index when there is one), then delete
 	// that row. A missing row is the delete_missing conflict: skipped.
-	found, err := applyFindTuple(ctx, rel, r.local, r.local.Columns, keyRow, applyLocalIndex(ctx, r.local, r.remote, r.claimed))
+	found, err := applyLockTuple(ctx, rel, r.local, r.local.Columns, keyRow, applyLocalIndex(ctx, r.local, r.remote, r.claimed))
 	if err != nil {
 		return err
 	}
@@ -734,7 +739,7 @@ func (w *ApplyWorker) applyDelete(m *xlog.DecodedMessage) error {
 			return nil
 		}
 	}
-	if err := applyDeleteTuple(ctx, rel, found.ptr); err != nil {
+	if err := applyDeleteTuple(ctx, rel, r.local.Columns, found.ptr); err != nil {
 		return err
 	}
 	if tableHasTrigger(r.local, "after", "delete", true) {
@@ -813,7 +818,7 @@ func (w *ApplyWorker) applyUpdate(m *xlog.DecodedMessage) error {
 	rel := w.cat.RelFileNode(r.local)
 	// apply_handle_update_internal: locate ONE row through the identity /
 	// usable index (or the heap), then update that row.
-	found, err := applyFindTuple(ctx, rel, r.local, r.local.Columns, oldKeyRow, applyLocalIndex(ctx, r.local, r.remote, r.claimed))
+	found, err := applyLockTuple(ctx, rel, r.local, r.local.Columns, oldKeyRow, applyLocalIndex(ctx, r.local, r.remote, r.claimed))
 	if err != nil {
 		return err
 	}
@@ -984,6 +989,12 @@ func (w *ApplyWorker) applyContext() *Context {
 	}
 	snap, _ := w.txnMgr.SnapshotFor(w.currentTx)
 	ctx.Snap = snap
+	// Each change is a command of its own (begin_replication_step), and can
+	// change rows of those before it.
+	ctx.SetCmdCounter(&w.commands)
+	ctx.SetComboCIDStore(&w.comboCIDs)
+	ctx.GetCurrentCommandId(true)
+	ctx.CommandCounterIncrement()
 	return ctx
 }
 
@@ -1001,8 +1012,7 @@ func applyFillFromOld(newRow, oldRow Row, newUnchanged, newMissing []bool) {
 	}
 }
 
-// applyUpdateFound replaces the located row found with newRow (delete +
-// insert, re-filing the index entries). found == nil keeps goopg's
+// applyUpdateFound replaces the located row found with newRow. found == nil keeps goopg's
 // pre-existing behaviour of installing newRow anyway; PG skips the change
 // as the update_missing conflict (M0149-0044c).
 func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, found *applyFoundTuple, newRow Row) error {
@@ -1013,7 +1023,21 @@ func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 		return err
 	}
 	if found != nil {
-		if err := applyDeleteTuple(ctx, rel, found.ptr); err != nil {
+		// heap_update: no new index entries if the new version fits on the page
+		// and no indexed column changes.
+		t := &rowTarget{ctx: ctx, rel: rel, cols: cols, ptr: found.ptr, req: multixact.StatusUpdate}
+		if tbl != nil {
+			hot, keys := applyColumnsUnchanged(ctx, tbl, found.row, newRow)
+			if keys {
+				t.req = multixact.StatusNoKeyUpdate
+			}
+			if hot {
+				if used, err := tryApplyHOTUpdate(ctx, rel, cols, found.ptr.Block, found.ptr.Offset, newRow); err != nil || used {
+					return err
+				}
+			}
+		}
+		if err := applyStampTuple(t, "update"); err != nil {
 			return err
 		}
 	}
@@ -1043,7 +1067,7 @@ func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 // replaces it with newRow, filling 'u' (unchanged TOAST) and subscriber-only
 // cells from the located row.
 func applyUpdateByKey(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, oldKeyRow, newRow Row, newUnchanged, newMissing []bool) error {
-	found, err := applyFindTuple(ctx, rel, tbl, cols, oldKeyRow, nil)
+	found, err := applyLockTuple(ctx, rel, tbl, cols, oldKeyRow, nil)
 	if err != nil {
 		return err
 	}
@@ -1243,7 +1267,7 @@ func (w *ApplyWorker) applyCommit(m *xlog.DecodedMessage) error {
 	if w.stat != nil {
 		w.stat.AdvanceReceivedLSN(endLSN)
 	}
-	w.log().Info("logical apply: commit",
+	w.log().Debug("logical apply: commit",
 		"event", xlog.EventApplyCommit,
 		"sub", w.subName, "xid", m.XID, "lsn", m.CommitLSN)
 	// clear_subscription_skip_lsn(commit_lsn). M0149-0071b.

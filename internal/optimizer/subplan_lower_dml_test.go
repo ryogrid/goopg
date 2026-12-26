@@ -76,9 +76,9 @@ func TestLowerDeleteWhereIn(t *testing.T) {
 func TestLowerInDataModifyingWith(t *testing.T) {
 	cat := threeTablesCatalog(t)
 	for _, q := range []string{
-		`with w as (update t1 set x = 0 where x = 7 or exists (select 1 from t2 where t2.y = t1.x) returning x) select * from w`,
-		`with w as (delete from t1 where x = 7 or exists (select 1 from t2 where t2.y = t1.x)) select 1`,
-		`with w as (insert into t1 select a from t3 where a = 7 or exists (select 1 from t2 where t2.y = t3.a)) select 1`,
+		`with w as (update t1 set x = 0 where x = 7 or exists (select 1 from t2 where t2.y > t1.x) returning x) select * from w`,
+		`with w as (delete from t1 where x = 7 or exists (select 1 from t2 where t2.y > t1.x)) select 1`,
+		`with w as (insert into t1 select a from t3 where a = 7 or exists (select 1 from t2 where t2.y > t3.a)) select 1`,
 	} {
 		node, err := Plan(parseOne(t, q), cat)
 		if err != nil {

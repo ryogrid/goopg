@@ -8236,7 +8236,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		if cat != nil && fc.Over == nil && !isAggCall(fc, cat) {
 			e, err := resolve(fc) // may be a GROUP BY expression
 			if err != nil {
-				return nil, err
+				continue // as below; ctx does not have OLD and NEW of RETURNING
 			}
 			if call, isCall := e.(*FuncCall); isCall {
 				if r := call.Routine(cat); r != nil && expandsAsUserSRF(r) {
@@ -16594,7 +16594,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	if d.proxy != nil {
 		viewDefaults = d.view.defaults()
 	}
-	if err := mergeTargetError(cat, tbl); err != nil {
+	if err := mergeUnsupported(tbl); err != nil {
 		return nil, err
 	}
 
@@ -16825,6 +16825,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	}
 	m := &Merge{pos: s.Pos(), Target: tbl, Only: d.only, Source: sourceNode, On: onExpr, Clauses: clauses,
 		TargetQual: d.qual, ViewCheckQual: d.check, ViewCheckNames: d.checkNames}
+	m.CheckRole, m.CheckRoleSet = viewCheckRole(d.chain)
 	if tbl.View != nil {
 		if m.TargetRows, err = d.rows(s.Pos(), nil, cat, ps, scope); err != nil {
 			return nil, err
@@ -16841,6 +16842,9 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := checkMergeChildren(m, cat, ps); err != nil {
+		return nil, err
 	}
 	return wrapDMLCTEPrefix(m, dmlPlans), nil
 }
@@ -20004,6 +20008,8 @@ func outerRefEscapes(inner Expr, depth int, esc outerRefPred) bool {
 		return esc(x, depth)
 	case *MergeActionExpr, *MergeWholeRowRef, *ReturningExpr:
 		return true // of the statement around
+	case *TableOidExpr:
+		return x.Level > 0 && x.Level >= depth
 	case *SubqueryExpr:
 		return x.Plan != nil && planEscapesBy(x.Plan, depth+1, esc)
 	case *ArraySubqueryExpr:
@@ -21247,7 +21253,7 @@ func resolveTableoidForBinding(b rangeBinding, level, pos int) Expr {
 	if b.singleLeafOID != 0 {
 		return &TableOidExpr{pos: pos, TableOID: b.singleLeafOID, SourceTableIdx: b.sourceIdx}
 	}
-	return &TableOidExpr{pos: pos, TableOID: b.table.OID, SourceTableIdx: b.sourceIdx, Old: b.mergeRowKind == 1}
+	return &TableOidExpr{pos: pos, TableOID: b.table.OID, SourceTableIdx: b.sourceIdx, OldNew: b.mergeRowKind, Level: level}
 }
 
 // errorMissingRTEPlan is the planner-side twin of the analyzer's
