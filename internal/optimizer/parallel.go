@@ -196,7 +196,7 @@ func maybeAddGatherInner(root Node, s ParallelSettings, ancGathered bool) Node {
 	// partial subtree — TPC-DS Q2's hash build sides under a Gather Merge —
 	// would run once per worker; the statement stays serial at this level
 	// (the CTE bodies and sublinks still get their own verdicts below).
-	if ok && (partialSubtreeScansCTE(tgt.node) || !partialSubtreeExprsParallelSafe(tgt.node)) {
+	if ok && (partialSubtreeScansCTE(tgt.node) || !partialSubtreeExprsParallelSafe(tgt.node, nil)) {
 		ok = false
 	}
 	// M0146-0186: the path model already decided this subtree. A plain
@@ -2822,10 +2822,10 @@ func partialSubtreeScansCTE(n Node) bool {
 // partial subtree evaluates is parallel-safe (isParallelSafeExpr, the same
 // predicate the search's consider_parallel flags use). Sublink bodies are
 // judged through their SubPlan, not entered as part of this level.
-func partialSubtreeExprsParallelSafe(n Node) bool {
+func partialSubtreeExprsParallelSafe(n Node, cat catalog.Catalog) bool {
 	safe := true
 	walkPlanExprs(n, func(e Expr) {
-		if safe && !isParallelSafeExpr(e, nil) {
+		if safe && !isParallelSafeExpr(e, cat) {
 			safe = false
 		}
 	})

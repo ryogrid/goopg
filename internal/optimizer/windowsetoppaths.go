@@ -494,7 +494,11 @@ func createSetOpPaths(u *upperRels, setOpNode *SetOp, ps PlannerSettings, tupleF
 	// M0141-S2b-4b: a distinct UNION's folded input is generate_union_paths'
 	// territory at any nesting depth, so it takes the top-level (pure-arm
 	// only) placement rule.
-	addPartialSetOpPath(setOpRel, setOpNode, cp, ps.ParallelStatementOK || setOpNode.UnionDistinctInput)
+	// The search did not see the branches' target lists: one that is not
+	// parallel-safe ends consider_parallel of its query (grouping_planner).
+	if partialSubtreeExprsParallelSafe(setOpNode, u.catalog()) {
+		addPartialSetOpPath(setOpRel, setOpNode, cp, ps.ParallelStatementOK || setOpNode.UnionDistinctInput)
+	}
 
 	addSetOpPaths(setOpRel, lseed, rseed, setOpNode, cp, ps.EnableHashAgg)
 	// M0140-0006b-2: the upper-rel Gather reader — the live site. Reads the

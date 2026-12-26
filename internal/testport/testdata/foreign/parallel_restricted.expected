@@ -1,0 +1,235 @@
+-- Expressions that only the leader may evaluate: a SubPlan with a foreign scan and a
+-- PARALLEL RESTRICTED function, as sort keys of aggregates and in branches of UNION.
+\set VERBOSITY terse
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server s foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); end $$;
+DO
+create user mapping for current_user server s options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create table a (id int, k int, v int, s text); insert into a select i, i % 3, i % 4, 's' || i from generate_series(1, 300) i; analyze a;
+CREATE TABLE
+INSERT 0 300
+ANALYZE
+create table cr (id int, k int, v int); insert into cr select i, i % 3, i % 4 from generate_series(1, 12) i;
+CREATE TABLE
+INSERT 0 12
+create foreign table c (id int, k int, v int) server s options (table_name 'cr');
+CREATE FOREIGN TABLE
+create function r(int) returns bigint language plpgsql stable parallel restricted as 'begin return (select count(*) from c where k = $1); end';
+CREATE FUNCTION
+set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0; set max_parallel_workers_per_gather = 2;
+SET
+SET
+SET
+SET
+select k, r(k) from a group by k, r(k) order by 1;
+ k | r 
+---+---
+ 0 | 4
+ 1 | 4
+ 2 | 4
+(3 rows)
+
+select r(k), count(*) from a group by r(k);
+ r | count 
+---+-------
+ 4 |   300
+(1 row)
+
+select r(k), count(*), count(distinct v) from a group by r(k);
+ r | count | count 
+---+-------+-------
+ 4 |   300 |     4
+(1 row)
+
+select distinct r(k) from a;
+ r 
+---
+ 4
+(1 row)
+
+select distinct on (k) k, r(k) from a order by k, r(k);
+ k | r 
+---+---
+ 0 | 4
+ 1 | 4
+ 2 | 4
+(3 rows)
+
+select count(*), sum(x) from (select r(k) x from a order by r(k), v) q;
+ count | sum  
+-------+------
+   300 | 1200
+(1 row)
+
+select count(*), sum(x) from (select r(k) x from a where v > 1) q;
+ count | sum 
+-------+-----
+   150 | 600
+(1 row)
+
+select sum(r(k)) from a;
+ sum  
+------
+ 1200
+(1 row)
+
+select max(x) from (select rank() over (partition by r(k) order by v) x from a) q;
+ max 
+-----
+ 226
+(1 row)
+
+select max(x) from (select rank() over (partition by k order by r(k), v) x from a) q;
+ max 
+-----
+  76
+(1 row)
+
+select count(*) from a join a b on a.id = b.id and r(a.k) = b.k + 4;
+ count 
+-------
+   100
+(1 row)
+
+select count(*) from a join a b on a.id = b.id where r(a.k) > b.k;
+ count 
+-------
+   300
+(1 row)
+
+select r(k) from a union select r(v) from a order by 1;
+ r 
+---
+ 0
+ 4
+(2 rows)
+
+select k from a group by k having r(k) > 1 order by 1;
+ k 
+---
+ 0
+ 1
+ 2
+(3 rows)
+
+select r(k) x from a order by 1 limit 1;
+ x 
+---
+ 4
+(1 row)
+
+select md5(string_agg(x, '' order by k)) from (select k, string_agg(s, ',' order by r(v), s) x from a group by k) q;
+               md5                
+----------------------------------
+ f33d2f375b0083cc30d72ffdeb54c837
+(1 row)
+
+select md5(string_agg(s, ',' order by (select v from c where c.id = a.id % 12 + 1), s)) from a;
+               md5                
+----------------------------------
+ 6eedddc809ccda8ef4a8815c9ddd4c48
+(1 row)
+
+select md5(string_agg(x, '' order by v)) from (select v, string_agg(s, ',' order by (select count(*) from c join a b using (id) where b.v = a.k), s) x from a group by v) q;
+               md5                
+----------------------------------
+ 8029cec7dac2bfad4109c971776fb533
+(1 row)
+
+create function f(int) returns int language plpgsql stable parallel restricted as 'begin return $1; end';
+CREATE FUNCTION
+create table g (id int, k int, v int, s text, vc varchar);
+CREATE TABLE
+insert into g select i, i % 30000, i % 40, 's' || i, 's' || i % 7 from generate_series(1, 60000) i;
+INSERT 0 60000
+analyze g;
+ANALYZE
+explain (costs off) select k, string_agg(s, ',' order by f(v), s) from g group by k;
+                   QUERY PLAN                   
+------------------------------------------------
+ GroupAggregate
+   Group Key: k
+   ->  Incremental Sort
+         Sort Key: k, (f(v)), s
+         Presorted Key: k
+         ->  Gather Merge
+               Workers Planned: 2
+               ->  Sort
+                     Sort Key: k
+                     ->  Parallel Seq Scan on g
+(10 rows)
+
+explain (costs off) select string_agg(s, ',' order by f(v), s) from g;
+                QUERY PLAN                
+------------------------------------------
+ Aggregate
+   ->  Sort
+         Sort Key: (f(v)), s
+         ->  Gather
+               Workers Planned: 2
+               ->  Parallel Seq Scan on g
+(6 rows)
+
+explain (costs off) select string_agg(s, ',' order by s, f(v)) from g;
+                QUERY PLAN                
+------------------------------------------
+ Aggregate
+   ->  Sort
+         Sort Key: s, (f(v))
+         ->  Gather
+               Workers Planned: 2
+               ->  Parallel Seq Scan on g
+(6 rows)
+
+set enable_incremental_sort = off;
+SET
+explain (costs off) select k, string_agg(s, ',' order by f(v), s) from g group by k;
+                QUERY PLAN                
+------------------------------------------
+ GroupAggregate
+   Group Key: k
+   ->  Sort
+         Sort Key: k, (f(v)), s
+         ->  Gather
+               Workers Planned: 2
+               ->  Parallel Seq Scan on g
+(7 rows)
+
+reset enable_incremental_sort;
+RESET
+-- a row that FILTER removes is not sorted, if that could fail
+create table z (id int, d int); insert into z values (1, 0), (2, 1), (3, 2);
+CREATE TABLE
+INSERT 0 3
+select array_agg(id order by 10 / d) filter (where d <> 0) from z;
+ array_agg 
+-----------
+ {3,2}
+(1 row)
+
+select array_agg(id order by 10 / d, id) filter (where d <> 0) from z group by id > 0;
+ array_agg 
+-----------
+ {3,2}
+(1 row)
+
+select array_agg(distinct 10 / d) filter (where d <> 0) from z;
+ array_agg 
+-----------
+ {5,10}
+(1 row)
+
+set max_parallel_workers_per_gather = 0;
+SET
+explain (costs off) select string_agg(s, ',' order by v + 1) filter (where v > 1) from g group by k;
+        QUERY PLAN         
+---------------------------
+ GroupAggregate
+   Group Key: k
+   ->  Sort
+         Sort Key: k
+         ->  Seq Scan on g
+(5 rows)
+
