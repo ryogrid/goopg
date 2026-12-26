@@ -85,9 +85,10 @@ type queryMaker struct {
 	aliases int
 	with    []sqlRel
 	budget  int // of joins and subqueries
-	// target is the table that the statement changes. Nothing else in it reads the
-	// table: a remote query sees the rows that were changed before it.
-	target string
+	// targets are the tables that the statement changes. Nothing else in it reads
+	// them: a remote query sees the rows that were changed before it.
+	targets []string
+	span    int // if not 0, some constants are below it
 }
 
 var baseRels = []sqlRel{
@@ -158,6 +159,9 @@ func (q *queryMaker) constant(typ sqlType) string {
 		return []string{"'a'", "'b'", "'c'", "''", "'ab'"}[q.n(5)]
 	case sqlBool:
 		return []string{"true", "false"}[q.n(2)]
+	}
+	if q.span > 0 && q.rare(30) {
+		return strconv.Itoa(q.n(q.span))
 	}
 	return strconv.Itoa(q.n(7) - 1)
 }
@@ -418,7 +422,7 @@ func (q *queryMaker) item(outer *sqlScope, depth int, lateral bool) fromItem {
 	kind := q.n(20)
 	readable := func(rels []sqlRel) []sqlRel {
 		return slices.DeleteFunc(slices.Clone(rels), func(r sqlRel) bool {
-			return q.target != "" && (r.alias == q.target || slices.Contains(viewReads[r.alias], q.target))
+			return slices.ContainsFunc(q.targets, func(t string) bool { return r.alias == t || slices.Contains(viewReads[r.alias], t) })
 		})
 	}
 	switch {
@@ -583,7 +587,7 @@ func (q *queryMaker) statement() []string {
 	change := q.rare(18)
 	target := baseRels[q.n(3)]
 	if change {
-		q.target = target.alias
+		q.targets = []string{target.alias}
 	}
 	var with string
 	if q.rare(20) {

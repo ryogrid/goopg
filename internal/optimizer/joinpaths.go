@@ -608,7 +608,8 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 		// residual: it evaluates every clause, on every pair. Passing
 		// `clauses` whole rather than `append(keys, residual...)` also keeps
 		// the input order.
-		if nestJoinOK(jt) || fullJoinByLoop(jt, clauses) {
+		// CREATE VIEW takes any condition; reading the view is refused.
+		if nestJoinOK(jt) || fullJoinByLoop(jt, clauses) || jt == parser.JoinFull && s != nil && planStateOf(s.cat).schemaOnlyPlan() {
 			addNestLoopPath(joinrel, outer, inner, cp, jt, clauses, uniq, sjinfo, semi)
 		}
 	}

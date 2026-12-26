@@ -359,6 +359,9 @@ func (p *exprPrinter) node(e parser.Expr) (*ruleNode, error) {
 			syntax: []syntaxPart{{text: "EXTRACT(" + strings.ToLower(x.Field) + " FROM "}, {text: ")", arg: -1}}}, nil
 	case *parser.FuncCall:
 		return p.call(x)
+	case *parser.GroupingCall:
+		args, err := p.nodes(x.Args)
+		return &ruleNode{kind: ruleKeyword, typ: catalog.OIDInt4, typmod: -1, name: "GROUPING", args: args}, err
 	}
 	return nil, errNotPrintable
 }

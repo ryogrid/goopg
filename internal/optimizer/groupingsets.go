@@ -30,6 +30,7 @@ package optimizer
 // AggState->current_set.
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
@@ -115,6 +116,9 @@ func groupingSetIndices(spec *parser.GroupingSetsSpec, targets []parser.ResTarge
 			idxs = append(idxs, idx)
 		}
 		sortIntsAscending(idxs)
+		if spec.Distinct && slices.ContainsFunc(out, func(o []int) bool { return slices.Equal(o, idxs) }) {
+			continue
+		}
 		out = append(out, idxs)
 	}
 	return out, nil

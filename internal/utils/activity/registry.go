@@ -193,16 +193,12 @@ type ActivityRegistry struct {
 	// runtimeshim.Nanotime() readings — monotonic since the
 	// runtime started, which is ~10× cheaper than time.Now() on the
 	// per-frame WaitEvent path. Snapshot() converts each stored
-	// reading to a wall-clock nanos value via wallEpoch + (mono - monoEpoch)
+	// reading to a wall-clock nanos value via wallOffset + mono
 	// for wire-format output (pg_stat_activity expects wall-clock
 	// timestamps).
 	//
-	// The two epochs are captured atomically-as-possible in
-	// NewActivityRegistry. Sub-microsecond skew between the two reads
-	// is acceptable: pg_stat_activity timestamps are intended for
-	// human consumption at second/millisecond resolution.
-	monoEpoch int64
-	wallEpoch int64
+	// wallOffset follows the wall clock (see followClock).
+	wallOffset atomic.Int64
 
 	// trackIOTimingFastPath gates LookupTrackedGoroutine's expensive
 	// goroutine-map lookup. It starts false (matching track_io_timing's
@@ -220,19 +216,22 @@ type ActivityRegistry struct {
 // nRegular should equal mvcc.DefaultProcArraySize (1024).
 func NewActivityRegistry(nRegular int) *ActivityRegistry {
 	total := nRegular + BackgroundWorkerSlots + LogicalWorkerSlots
-	// Capture the mono↔wall epoch as tightly as possible. Any skew
-	// between the two reads (typically tens of nanoseconds) shifts
-	// every subsequent Snapshot timestamp by the same constant
-	// amount — irrelevant for pg_stat_activity consumers.
-	monoEpoch := runtimeshim.Nanotime()
-	wallEpoch := time.Now().UnixNano()
-	return &ActivityRegistry{
-		slots:     make([]activitySlot, total),
-		nReg:      nRegular,
-		bgBase:    int32(nRegular),
-		pidMap:    make(map[string]int32),
-		monoEpoch: monoEpoch,
-		wallEpoch: wallEpoch,
+	r := &ActivityRegistry{
+		slots:  make([]activitySlot, total),
+		nReg:   nRegular,
+		bgBase: int32(nRegular),
+		pidMap: make(map[string]int32),
+	}
+	r.followClock(time.Now().UnixNano(), runtimeshim.Nanotime())
+	return r
+}
+
+// followClock sets the difference between the clocks, both read now, anew when the
+// wall clock was set. A smaller deviation is kept, so that the same start time is
+// the same in every snapshot.
+func (r *ActivityRegistry) followClock(wall, mono int64) {
+	if d := wall - mono; max(d-r.wallOffset.Load(), r.wallOffset.Load()-d) > int64(time.Millisecond) {
+		r.wallOffset.Store(d)
 	}
 }
 
@@ -484,6 +483,7 @@ func (r *ActivityRegistry) GetBackendTypeByPID(pid string) string {
 // Snapshot returns a point-in-time copy of all active backend records.
 // WaitEventType and WaitEvent are now populated from the atomic hot-path state.
 func (r *ActivityRegistry) Snapshot() []Backend {
+	r.followClock(time.Now().UnixNano(), runtimeshim.Nanotime())
 	out := make([]Backend, 0, 32)
 	for i := range r.slots {
 		s := &r.slots[i]
@@ -561,7 +561,7 @@ func (r *ActivityRegistry) monoToWall(mono int64) int64 {
 	if mono == 0 {
 		return 0
 	}
-	return r.wallEpoch + (mono - r.monoEpoch)
+	return r.wallOffset.Load() + mono
 }
 
 // ——— Internal helpers ——————————————————————————————————————————————————

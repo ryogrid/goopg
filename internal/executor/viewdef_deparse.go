@@ -211,9 +211,23 @@ func (d *viewDeparser) selectQuery(sel *parser.SelectStmt, colnames []string) {
 		d.contextKeyword(" WHERE ", -prettyIndentStd, prettyIndentStd, 1)
 		d.expr(sel.Where)
 	}
-	if len(sel.GroupBy) > 0 {
+	if len(sel.GroupBy) > 0 || sel.GroupingSets != nil {
 		d.contextKeyword(" GROUP BY ", -prettyIndentStd, prettyIndentStd, 1)
-		for i, g := range sel.GroupBy {
+		var plain []parser.Expr
+		if gs := sel.GroupingSets; gs == nil {
+			plain = sel.GroupBy
+		} else {
+			if gs.Distinct {
+				d.appendString("DISTINCT ")
+			}
+			for i, g := range gs.Items {
+				if i > 0 {
+					d.appendString(", ")
+				}
+				d.groupingSet(g, targets, true)
+			}
+		}
+		for i, g := range plain {
 			if i > 0 {
 				d.appendString(", ")
 			}
@@ -717,12 +731,12 @@ func vdTypeName(t vdType) string {
 // columnType is the type of a column of a relation, and its name as columnRef
 // prints it.
 func (d *viewDeparser) columnType(c *parser.ColumnRef) (typ uint32, typmod int32, name string, ok bool) {
-	mark := len(d.buf)
+	mark, before := len(d.buf), d.ok
 	owner := d.columnRef(c)
 	name = string(d.buf[mark:])
 	d.buf = d.buf[:mark]
 	if !d.ok || owner == nil || owner.tbl == nil {
-		d.ok = true
+		d.ok = before
 		return 0, 0, "", false
 	}
 	was := *c
@@ -1093,6 +1107,37 @@ func (d *viewDeparser) sortGroupExpr(e parser.Expr, targets, named []parser.ResT
 	if d.pretty || typed && (n.kind == ruleFunc || n.kind == ruleSyntax || n.kind == ruleCastFunc) || !typed && call {
 		d.buf = append(slices.Insert(d.buf, mark, '('), ')')
 	}
+}
+
+// groupingSet is get_rule_groupingset.
+func (d *viewDeparser) groupingSet(g *parser.GroupingSet, targets []parser.ResTarget, omitParens bool) {
+	open, end := "", ")"
+	switch g.Kind {
+	case parser.GroupingSetRollup:
+		open = "ROLLUP("
+	case parser.GroupingSetCube:
+		open = "CUBE("
+	case parser.GroupingSetSets:
+		open = "GROUPING SETS ("
+	default:
+		if open = "("; omitParens && len(g.Exprs) == 1 {
+			open, end = "", ""
+		}
+	}
+	d.appendString(open)
+	for i, e := range g.Exprs {
+		if i > 0 {
+			d.appendString(", ")
+		}
+		d.sortGroupExpr(e, targets, nil)
+	}
+	for i, item := range g.Items {
+		if i > 0 {
+			d.appendString(", ")
+		}
+		d.groupingSet(item, targets, g.Kind != parser.GroupingSetSets)
+	}
+	d.appendString(end)
 }
 
 // orderedSetCall is get_agg_expr for an ordered-set aggregate:

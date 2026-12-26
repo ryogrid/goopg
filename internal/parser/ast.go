@@ -1226,6 +1226,10 @@ type GroupingSetsSpec struct {
 	// planSelect re-enters on the head operand of a set-op chain, so the
 	// rewrite has to be idempotent. M0125-0048.
 	Flattened bool
+	// Items is the clause as it was written.
+	Items []*GroupingSet
+	// Distinct is GROUP BY DISTINCT: equal sets of the expansion count once.
+	Distinct bool
 	// Sets holds one entry per generated grouping set: the list of
 	// original GROUP BY expressions active in that set. ROLLUP(a,b,c)
 	// expands to the n+1 prefixes {a,b,c},{a,b},{a},{}; CUBE(a,b,c)
@@ -1237,6 +1241,22 @@ type GroupingSetsSpec struct {
 }
 
 func (g *GroupingSetsSpec) Pos() int { return g.pos }
+
+type GroupingSetKind uint8
+
+const (
+	GroupingSetSimple GroupingSetKind = iota // Exprs, or () without any
+	GroupingSetRollup
+	GroupingSetCube
+	GroupingSetSets
+)
+
+// GroupingSet is one element of a GROUP BY clause with grouping sets.
+type GroupingSet struct {
+	Kind  GroupingSetKind
+	Exprs []Expr
+	Items []*GroupingSet
+}
 
 // NamedWindowDef is one `name AS (window_definition)` item from a
 // SELECT statement's WINDOW clause.

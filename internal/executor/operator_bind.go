@@ -279,6 +279,9 @@ func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope, what string
 	if err == nil && scope.column != nil {
 		err = optimizer.CheckDefault(cat, resolved, scope.column)
 	}
+	if optimizer.IsLiteralError(err) {
+		return nil, nil, err
+	}
 	if err != nil {
 		var pe *optimizer.PlanError
 		if errors.As(err, &pe) && len(scope.tables) > 0 && pe.Message == `type "`+scope.tables[0].Name+`" does not exist` {
@@ -323,6 +326,19 @@ func bindDefault(ctx *Context, e parser.Expr, col catalog.Column) (parser.Expr, 
 	}
 	bound, _ = bindTreeNames(ctx, bound, "", exprScope{})
 	return bindDefaultLiteral(ctx, bound, col.Type), nil
+}
+
+// checkArgDefault refuses the default of a parameter with an invalid literal.
+func checkArgDefault(ctx *Context, a parser.FunctionArg, typ catalog.Type) error {
+	cat := ctxPlanCatalog(ctx)
+	e, err := optimizer.ResolveExprOver(a.Default, cat, "", nil, nil)
+	if err == nil {
+		err = optimizer.CheckDefault(cat, e, &catalog.Column{Name: a.Name, Type: typ})
+	}
+	if optimizer.IsLiteralError(err) {
+		return planErrorAsExec(err)
+	}
+	return nil
 }
 
 // bindTextOperators is bindTreeOperators for an expression kept as text.

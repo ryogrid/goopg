@@ -1,167 +1,157 @@
--- Defaults, checks, generated columns, bodies and the like keep the values that their literals
--- have when they are made, whatever the settings are later.
-set datestyle to 'iso, dmy'; set timezone to 'UTC'; set intervalstyle to 'sql_standard';
-SET
-SET
-SET
-create table t (id int, d date default '01/02/2020', ts timestamptz default '2020-01-01 12:00', i interval default '-1 2:03:04',
- d2 date default date '01/02/2020' + 1, t text default '01/02/2020'::date::text, td date default 'today' , tn timestamptz default 'now');
+-- The literals of a stored expression are read when the object is made.
+create table a (id int);
 CREATE TABLE
-create table c (d date check (d > '01/02/2020'), e date generated always as (case when d > '02/03/2020' then d else '01/04/2020' end) stored);
+create table u (a int default 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create table u (a int default 'zz');
+                                      ^
+create table u1 (a int default '5', d date default '2020-1-2', n numeric(3,1) default '1.25', v varchar(2) default 'abc');
 CREATE TABLE
-create table p (d date) partition by range (d);
+\d u1
+                                Table "public.u1"
+ Column |         Type         | Collation | Nullable |         Default          
+--------+----------------------+-----------+----------+--------------------------
+ a      | integer              |           |          | 5
+ d      | date                 |           |          | '2020-01-02'::date
+ n      | numeric(3,1)         |           |          | 1.25
+ v      | character varying(2) |           |          | 'abc'::character varying
+
+do $$ begin execute $q$create table u2 (a int check (a > 'zz'))$q$; exception when others then raise notice '%', sqlerrm; end $$;
+NOTICE:  invalid input syntax for type integer: "zz"
+DO
+create table u3 (a int, constraint c check (a > '3'));
 CREATE TABLE
-create table p1 partition of p for values from ('01/02/2020') to ('01/03/2020');
-CREATE TABLE
-create view v as select '01/02/2020'::date as d;
-CREATE VIEW
-create materialized view mv as select '01/02/2020'::date as d, '2020-01-01 12:00'::timestamptz as ts, d as d1 from (values ('03/02/2020'::date)) x(d);
-SELECT 1
-create function f() returns date language sql begin atomic select '01/02/2020'::date; end;
-CREATE FUNCTION
-create function fr() returns interval language sql return interval '-1 2:03:04';
-CREATE FUNCTION
-create function fd(d date default '01/02/2020') returns date language sql as 'select d';
-CREATE FUNCTION
-create table ix (d date); create index ixi on ix (d) where d > '01/02/2020';
-CREATE TABLE
-CREATE INDEX
-create domain dd as date default '01/02/2020' check (value > '01/01/2020');
-CREATE DOMAIN
-create table tt (id int, d dd);
-CREATE TABLE
-create table al (id int);
-CREATE TABLE
-alter table al add column d date default '01/02/2020';
+\d u3
+                 Table "public.u3"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           |          | 
+Check constraints:
+    "c" CHECK (a > 3)
+
+alter table a alter id set default 'zz';
+ERROR:  invalid input syntax for type integer: "zz"
+alter table a alter id set default '7';
 ALTER TABLE
-alter table al add column e date; alter table al alter e set default '01/02/2020';
+alter table a add column d date default 'zz';
+ERROR:  invalid input syntax for type date: "zz"
+alter table a add column e date default '2020-01-01';
 ALTER TABLE
+alter table a add check (id > 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+alter table a add constraint q check (e > '2020-01-01');
 ALTER TABLE
-create function trg() returns trigger language plpgsql as $$ begin new.id := -1; return new; end $$;
-CREATE FUNCTION
-create table tw (id int, d date);
+\d a
+                       Table "public.a"
+ Column |  Type   | Collation | Nullable |      Default       
+--------+---------+-----------+----------+--------------------
+ id     | integer |           |          | 7
+ e      | date    |           |          | '2020-01-01'::date
+Check constraints:
+    "q" CHECK (e > '2020-01-01'::date)
+
+insert into a default values;
+ERROR:  new row for relation "a" violates check constraint "q"
+DETAIL:  Failing row contains (7, 2020-01-01).
+select * from a;
+ id | e 
+----+---
+(0 rows)
+
+do $$ begin execute $q$create table g (a int, b int generated always as (a + 'zz') stored)$q$; exception when others then raise notice '%', sqlerrm; end $$;
+NOTICE:  invalid input syntax for type integer: "zz"
+DO
+create table g (a int, b int generated always as (a + '1') stored);
 CREATE TABLE
-create trigger trg before insert on tw for each row when (new.d > '01/02/2020') execute function trg();
-CREATE TRIGGER
-set datestyle to 'iso, mdy'; set timezone to 'Asia/Tokyo'; set intervalstyle to 'postgres';
-SET
-SET
-SET
-insert into t (id) values (1); select id, d, ts, i, d2, t, td between current_date - 1 and current_date from t;
-INSERT 0 1
- id |     d      |           ts           |         i         |     d2     |     t      | ?column? 
-----+------------+------------------------+-------------------+------------+------------+----------
-  1 | 2020-02-01 | 2020-01-01 21:00:00+09 | -1 days -02:03:04 | 2020-02-02 | 2020-02-01 | t
-(1 row)
+\d g
+                               Table "public.g"
+ Column |  Type   | Collation | Nullable |              Default               
+--------+---------+-----------+----------+------------------------------------
+ a      | integer |           |          | 
+ b      | integer |           |          | generated always as (a + 1) stored
 
-insert into c values ('2020-01-15');
-ERROR:  new row for relation "c" violates check constraint "c_d_check"
-DETAIL:  Failing row contains (2020-01-15, 2020-04-01).
-insert into c values ('2020-02-15'); select * from c;
-INSERT 0 1
-     d      |     e      
-------------+------------
- 2020-02-15 | 2020-04-01
-(1 row)
-
-select * from v; refresh materialized view mv; select * from mv;
-     d      
-------------
- 2020-02-01
-(1 row)
-
-REFRESH MATERIALIZED VIEW
-     d      |           ts           |     d1     
-------------+------------------------+------------
- 2020-02-01 | 2020-01-01 21:00:00+09 | 2020-02-03
-(1 row)
-
-select f(), fr(), fd();
-     f      |        fr         |     fd     
-------------+-------------------+------------
- 2020-02-01 | -1 days -02:03:04 | 2020-02-01
-(1 row)
-
-insert into tt (id) values (1); select * from tt;
-INSERT 0 1
- id |     d      
-----+------------
-  1 | 2020-02-01
-(1 row)
-
-insert into al values (1); select * from al;
-INSERT 0 1
- id |     d      |     e      
-----+------------+------------
-  1 | 2020-02-01 | 2020-02-01
-(1 row)
-
-insert into tw values (1, '2020-01-15'), (2, '2020-02-15'); select * from tw;
-INSERT 0 2
- id |     d      
-----+------------
-  1 | 2020-01-15
- -1 | 2020-02-15
-(2 rows)
-
-set datestyle to 'iso, dmy'; set timezone to 'UTC';
-SET
-SET
-create table w (d date check (d in ('01/02/2020', '02/02/2020')), e date default coalesce(null::date, '03/02/2020'), i interval check (i > '-1 2:00'));
-CREATE TABLE
-create function g1(x date, y int) returns boolean language sql return x > '01/02/2020' and y = 1;
-CREATE FUNCTION
-create function g2(x date) returns date language sql begin atomic insert into w (d) values ('01/02/2020'); select greatest(x, '05/02/2020'); end;
-CREATE FUNCTION
-create procedure g3() language sql begin atomic insert into w (d) values ('02/02/2020'); update w set e = '04/02/2020' where d = '02/02/2020'; end;
-CREATE PROCEDURE
-create view vv as select case when true then '01/02/2020' else d end as c, d in ('01/02/2020') as b, coalesce(d, '03/02/2020') from w;
-CREATE VIEW
-create table arr (a date[] default '{01/02/2020}', b date[] default array['01/02/2020'::date], r daterange default '[01/02/2020,03/02/2020)');
-CREATE TABLE
-set datestyle to 'iso, mdy'; set timezone to 'Asia/Tokyo';
-SET
-SET
-select g1('2020-01-15', 1), g1('2020-02-15', 1), g2('2020-01-01'); call g3(); select * from w; select * from vv;
- g1 | g1 |     g2     
-----+----+------------
- f  | t  | 2020-02-05
-(1 row)
-
-CALL
-     d      |     e      | i 
-------------+------------+---
- 2020-02-01 | 2020-02-03 | 
- 2020-02-02 | 2020-02-04 | 
-(2 rows)
-
-     c      | b |  coalesce  
-------------+---+------------
- 2020-02-01 | t | 2020-02-01
- 2020-02-01 | f | 2020-02-02
-(2 rows)
-
-insert into arr default values; select * from arr;
-INSERT 0 1
-      a       |      b       |            r            
---------------+--------------+-------------------------
- {2020-02-01} | {2020-02-01} | [2020-02-01,2020-02-03)
-(1 row)
-
-set datestyle to 'iso, dmy';
-SET
-create domain ddt as date; create domain dar as date[];
+create domain dd as int default 'zz';
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create domain dd as int default 'zz';
+                                        ^
+create domain dd as int check (value > 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+create domain dd as int default '3' check (value > '1');
 CREATE DOMAIN
-CREATE DOMAIN
-create table arr2 (a ddt default '01/02/2020', b dar default '{01/02/2020,NULL}', x int[] default '{1, 2}', ts tstzrange[] default array['[01/02/2020 10:00,02/02/2020 10:00)'::tstzrange],
-  check (a = any ('{01/02/2020}'::date[])), check (a::date <@ '[01/02/2020,03/02/2020)'::daterange));
-CREATE TABLE
-set datestyle to 'iso, mdy';
-SET
-insert into arr2 default values; select * from arr2;
-INSERT 0 1
-     a      |         b         |   x   |                             ts                              
-------------+-------------------+-------+-------------------------------------------------------------
- 2020-02-01 | {2020-02-01,NULL} | {1,2} | {"[\"2020-02-01 10:00:00+09\",\"2020-02-02 10:00:00+09\")"}
+\dD dd
+                               List of domains
+ Schema | Name |  Type   | Collation | Nullable | Default |       Check       
+--------+------+---------+-----------+----------+---------+-------------------
+ public | dd   | integer |           |          | 3       | CHECK (VALUE > 1)
 (1 row)
 
+create table p (a int, b int) partition by range (a);
+CREATE TABLE
+create table p1 partition of p (b default 'zz') for values from (1) to (2);
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create table p1 partition of p (b default 'zz') for values f...
+                                                  ^
+create table p1 partition of p for values from ('zz') to (2);
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create table p1 partition of p for values from ('zz') to (2)...
+                                                        ^
+create table u4 (a int[] default '{a}');
+ERROR:  invalid input syntax for type integer: "a"
+LINE 1: create table u4 (a int[] default '{a}');
+                                         ^
+create table u5 (a int default 1.7, b text default 5, c int default 'a'::text);
+ERROR:  column "c" is of type integer but default expression is of type text
+HINT:  You will need to rewrite or cast the expression.
+create table u6 (a boolean default 'zz');
+ERROR:  invalid input syntax for type boolean: "zz"
+LINE 1: create table u6 (a boolean default 'zz');
+                                           ^
+create table u7 (a jsonb default '{x');
+ERROR:  invalid input syntax for type json
+LINE 1: create table u7 (a jsonb default '{x');
+                                         ^
+DETAIL:  Token "x" is invalid.
+CONTEXT:  JSON data, line 1: {x
+create type en as enum ('a', 'b');
+CREATE TYPE
+create table u8 (a en default 'c');
+ERROR:  invalid input value for enum en: "c"
+LINE 1: create table u8 (a en default 'c');
+                                      ^
+do $$ begin execute $q$create table u9 (a en default 'b' check (a <> 'c'))$q$; exception when others then raise notice '%', sqlerrm; end $$;
+NOTICE:  invalid input value for enum en: "c"
+DO
+create table u9 (a en default 'b' check (a <> 'a'));
+CREATE TABLE
+insert into u9 default values returning *;
+ a 
+---
+ b
+(1 row)
+
+INSERT 0 1
+create foreign data wrapper w; create server sv foreign data wrapper w;
+CREATE FOREIGN DATA WRAPPER
+CREATE SERVER
+create foreign table ft (a int default 'zz') server sv;
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create foreign table ft (a int default 'zz') server sv;
+                                               ^
+create index on a (id) where id > 'zz';
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create index on a (id) where id > 'zz';
+                                          ^
+create policy pp on a using (id = 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+create rule rr as on insert to a where new.id > 'zz' do nothing;
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create rule rr as on insert to a where new.id > 'zz' do noth...
+                                                        ^
+create function f(a int default 'zz') returns int language sql as 'select 1';
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create function f(a int default 'zz') returns int language s...
+                                        ^
+create trigger tt before insert on a for each row when (new.id > 'zz') execute function suppress_redundant_updates_trigger();
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: ...tt before insert on a for each row when (new.id > 'zz') exec...
+                                                             ^

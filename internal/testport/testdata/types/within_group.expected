@@ -1,0 +1,156 @@
+-- Ranks of a hypothetical row (descending, NULLs, several columns), checked fractions,
+-- and direct arguments with grouping sets.
+create table a (id int, s text, n numeric); insert into a select i, nullif(substr('abcd', 1+i%4, 1), 'c'), nullif(i%5,3)/2.0 from generate_series(1,12) i;
+CREATE TABLE
+INSERT 0 12
+select rank(null::text) within group (order by s), rank(null::text) within group (order by s nulls first), rank('b') within group (order by s nulls first), rank('b') within group (order by s desc), dense_rank('b') within group (order by s desc), percent_rank('b') within group (order by s desc), cume_dist('b') within group (order by s desc), cume_dist('b') within group (order by s), cume_dist(null::text) within group (order by s) from a;
+ rank | rank | rank | rank | dense_rank | percent_rank |     cume_dist      |     cume_dist      | cume_dist 
+------+------+------+------+------------+--------------+--------------------+--------------------+-----------
+   10 |    1 |    7 |    7 |          3 |          0.5 | 0.7692307692307693 | 0.5384615384615384 |         1
+(1 row)
+
+select rank('b', 1) within group (order by s, n desc), dense_rank('b', 1) within group (order by s, n desc), percent_rank('b', 1) within group (order by s, n desc), cume_dist('b', 1) within group (order by s, n desc) from a;
+ rank | dense_rank |    percent_rank    |      cume_dist      
+------+------------+--------------------+---------------------
+    5 |          5 | 0.3333333333333333 | 0.38461538461538464
+(1 row)
+
+select dense_rank(null::text, 1) within group (order by s, n desc), dense_rank('z', null) within group (order by s, n desc), percent_rank(null::text, null) within group (order by s nulls first, n desc), cume_dist(null::text, 0.5) within group (order by s desc, n desc) from a;
+ dense_rank | dense_rank | percent_rank |      cume_dist      
+------------+------------+--------------+---------------------
+         10 |         10 |            0 | 0.23076923076923078
+(1 row)
+
+select rank(1) within group (order by id), percent_rank(1) within group (order by id), cume_dist(1) within group (order by id), dense_rank(1) within group (order by id) from a where false;
+ rank | percent_rank | cume_dist | dense_rank 
+------+--------------+-----------+------------
+    1 |            0 |         1 |          1
+(1 row)
+
+select rank(1) within group (order by id) filter (where false) from a;
+ rank 
+------
+    1
+(1 row)
+
+select percentile_disc(1.5) within group (order by id) from a;
+ERROR:  percentile value 1.5 is not between 0 and 1
+select percentile_cont(-0.1) within group (order by id) from a;
+ERROR:  percentile value -0.1 is not between 0 and 1
+select percentile_cont(array[0.5, 1.5]) within group (order by id) from a;
+ERROR:  percentile value 1.5 is not between 0 and 1
+select percentile_disc(array[0.5, 2]) within group (order by id) from a;
+ERROR:  percentile value 2 is not between 0 and 1
+select percentile_disc('nan'::float8) within group (order by id) from a;
+ERROR:  percentile value NaN is not between 0 and 1
+select percentile_disc(null::float8) within group (order by id), percentile_disc(array[null, 0.5]) within group (order by id) from a;
+ percentile_disc | percentile_disc 
+-----------------+-----------------
+                 | {NULL,6}
+(1 row)
+
+select percentile_disc(1.5) within group (order by id) from a where false;
+ERROR:  percentile value 1.5 is not between 0 and 1
+select s, rank(s) within group (order by s), dense_rank(s) within group (order by s desc) from a group by s order by s;
+ s | rank | dense_rank 
+---+------+------------
+ a |    1 |          1
+ b |    1 |          1
+ d |    1 |          1
+   |    1 |          1
+(4 rows)
+
+select cume_dist(1) within group (order by id desc), percentile_disc(0.5) within group (order by s), percentile_disc(0.5) within group (order by s desc), mode() within group (order by s desc), mode() within group (order by s) from a;
+ cume_dist | percentile_disc | percentile_disc | mode | mode 
+-----------+-----------------+-----------------+------+------
+         1 | b               | b               | d    | a
+(1 row)
+
+select s, rank(s) within group (order by s) from a group by rollup (s) order by s;
+ s | rank 
+---+------
+ a |    1
+ b |    1
+ d |    1
+   |    1
+   |   10
+(5 rows)
+
+select s, rank('b') within group (order by s) filter (where id < 0), rank(s) within group (order by s) filter (where id > 11) from a group by s order by s;
+ s | rank | rank 
+---+------+------
+ a |    1 |    1
+ b |    1 |    1
+ d |    1 |    1
+   |    1 |    1
+(4 rows)
+
+select percentile_disc('{}'::float8[]) within group (order by id), percentile_cont('{{0,0.5},{null,1}}'::float8[]) within group (order by id), percentile_disc('{{0,0.5},{null,1}}'::float8[]) within group (order by s) from a;
+ percentile_disc |   percentile_cont   | percentile_disc  
+-----------------+---------------------+------------------
+ {}              | {{1,6.5},{NULL,12}} | {{a,b},{NULL,d}}
+(1 row)
+
+select percentile_cont('{0.5,null}'::float8[]) within group (order by id*interval '1 day') from a;
+     percentile_cont      
+--------------------------
+ {"6 days 12:00:00",NULL}
+(1 row)
+
+select (select rank(x.id) within group (order by a.id) from a) from a x where id < 3;
+ rank 
+------
+    1
+    2
+(2 rows)
+
+select (select rank(x.id) within group (order by a.id desc) from a where false) from a x where id < 3;
+ rank 
+------
+    1
+    1
+(2 rows)
+
+select s, id%2, rank(s||'a') within group (order by s), rank(id%2) within group (order by id), dense_rank(coalesce(s,'c'), id%2+1) within group (order by s, id) from a group by cube (s, id%2) order by 1,2;
+ s | ?column? | rank | rank | dense_rank 
+---+----------+------+------+------------
+ a |        0 |    4 |    1 |          1
+ a |          |    4 |    4 |          4
+ b |        1 |    4 |    1 |          2
+ b |          |    4 |    4 |          4
+ d |        1 |    4 |    1 |          1
+ d |          |    4 |    4 |          4
+   |        0 |    1 |    1 |          1
+   |        0 |    4 |    1 |          4
+   |        1 |    7 |    1 |          4
+   |          |    1 |    4 |          1
+   |          |   10 |   13 |          7
+(11 rows)
+
+select s, dense_rank(2) within group (order by id desc), rank(7) within group (order by id desc), rank(7) within group (order by id), percent_rank(7) within group (order by id desc), cume_dist(7) within group (order by id desc) from a group by s order by s;
+ s | dense_rank | rank | rank |    percent_rank    | cume_dist 
+---+------------+------+------+--------------------+-----------
+ a |          4 |    3 |    2 | 0.6666666666666666 |      0.75
+ b |          3 |    2 |    3 | 0.3333333333333333 |       0.5
+ d |          4 |    2 |    2 | 0.3333333333333333 |      0.75
+   |          3 |    2 |    3 | 0.3333333333333333 |       0.5
+(4 rows)
+
+select dense_rank(2) within group (order by id desc), rank(2) within group (order by id desc nulls last), dense_rank(7) within group (order by id) from a;
+ dense_rank | rank | dense_rank 
+------------+------+------------
+         11 |   11 |          7
+(1 row)
+
+select dense_rank(null) within group (order by id desc), rank(null) within group (order by id desc nulls last), rank(null) within group (order by id) from a;
+ dense_rank | rank | rank 
+------------+------+------
+          1 |   13 |   13
+(1 row)
+
+select rank('b') within group (order by s desc), rank('b',5) within group (order by s desc, id), dense_rank('b',5) within group (order by s , id desc) from a;
+ rank | rank | dense_rank 
+------+------+------------
+    7 |    8 |          5
+(1 row)
+

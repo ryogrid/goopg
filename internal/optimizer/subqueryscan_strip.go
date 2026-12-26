@@ -573,8 +573,9 @@ func stripPlanRebuild(n Node, trivial map[*SubqueryScan]bool) Node {
 	}
 	if sq, ok := n.(*SubqueryScan); ok && trivial[sq] {
 		body := stripPlanRebuild(sq.Child, trivial)
-		if top, ok := body.(interface{ setElided() }); ok {
-			top.setElided() // body is a copy
+		if _, ok := body.(interface{ setElided() }); ok {
+			body = shallowNode(body)
+			body.(interface{ setElided() }).setElided()
 		}
 		return body
 	}
@@ -583,13 +584,24 @@ func stripPlanRebuild(n Node, trivial map[*SubqueryScan]bool) Node {
 	})
 }
 
+func shallowNode(n Node) Node {
+	v := reflect.ValueOf(n)
+	cp := reflect.New(v.Elem().Type())
+	cp.Elem().Set(v.Elem())
+	return cp.Interface().(Node)
+}
+
 // mapPlanChildren returns a shallow copy of n with every child plan node
 // replaced by fn(child) — the rebuild twin of planChildNodes' reflection
 // over exported Node / []Node fields, so it covers every node kind
-// without a hand-maintained list.
+// without a hand-maintained list. A node of a kind without children stays itself:
+// the ModifyTree of an UPDATE or DELETE knows the scans that change a foreign table.
 func mapPlanChildren(n Node, fn func(Node) Node) Node {
 	v := reflect.ValueOf(n)
 	if v.Kind() != reflect.Ptr || v.IsNil() || v.Elem().Kind() != reflect.Struct {
+		return n
+	}
+	if len(childFieldsOf(v.Elem().Type())) == 0 {
 		return n
 	}
 	cp := reflect.New(v.Elem().Type())

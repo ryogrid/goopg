@@ -1,0 +1,121 @@
+-- LATERAL items in UPDATE ... FROM and DELETE ... USING: prepared with a foreign target, and through INSTEAD OF triggers.
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$begin execute format('create server lb foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); end$$;
+DO
+create user mapping for current_user server lb options (user 'postgres');
+CREATE USER MAPPING
+create table ra (id int, k int);
+CREATE TABLE
+create foreign table fa (id int, k int) server lb options (table_name 'ra');
+CREATE FOREIGN TABLE
+create table b (id int, k int); insert into b select i,i from generate_series(1,4) i; insert into ra select * from b; create table c as select * from b;
+CREATE TABLE
+INSERT 0 4
+INSERT 0 4
+SELECT 4
+prepare q2 as delete from fa t2 using b t3, lateral (select t8.id as k, t3.k as p from b t8) t7 where t2.k = t3.k;
+PREPARE
+prepare q4 as delete from fa t2 using b t3, lateral (select t3.k as p) t7 where t2.k = t3.k;
+PREPARE
+prepare q6 as delete from fa t2 using b t3, lateral (select t8.id as k, t3.k as p from b t8 where t8.id = t3.k) t7 where t2.k = t3.k;
+PREPARE
+prepare q7 as delete from fa t2 using b t3 where t2.k = t3.k;
+PREPARE
+prepare q8 as delete from c t2 using fa t3, lateral (select t8.id as k, t3.k as p from b t8) t7 where t2.k = t3.k;
+PREPARE
+execute q2;
+DELETE 4
+analyze b; analyze c;
+ANALYZE
+ANALYZE
+prepare r1 as delete from c t2 using b t3, lateral (select t8.id as k, t3.k as p from b t8) t7 where t2.k = t3.k;
+PREPARE
+prepare r2 as update c t2 set k = 1 from b t3, lateral (select t8.id as k, t3.k as p from b t8) t7 where t2.k = t3.k;
+PREPARE
+create table log (k int);
+CREATE TABLE
+prepare r3 as insert into c select t8.* from b t3, lateral (select t8.id as k, t3.k as p from b t8) t8 where t8.k = t3.k;
+PREPARE
+create view v as select * from c; create function vt() returns trigger language plpgsql as $$begin raise notice '% %', tg_op, old; return old; end$$;
+CREATE VIEW
+CREATE FUNCTION
+create trigger vt instead of delete or update on v for each row execute function vt();
+CREATE TRIGGER
+insert into c select * from b;
+INSERT 0 4
+delete from v t2 using b t3 where t2.k = t3.k;
+NOTICE:  DELETE (1,1)
+NOTICE:  DELETE (2,2)
+NOTICE:  DELETE (3,3)
+NOTICE:  DELETE (4,4)
+NOTICE:  DELETE (1,1)
+NOTICE:  DELETE (2,2)
+NOTICE:  DELETE (3,3)
+NOTICE:  DELETE (4,4)
+DELETE 8
+delete from v t2 using b t3, lateral (select t3.k as p) t7 where t2.k = t7.p;
+NOTICE:  DELETE (1,1)
+NOTICE:  DELETE (2,2)
+NOTICE:  DELETE (3,3)
+NOTICE:  DELETE (4,4)
+NOTICE:  DELETE (1,1)
+NOTICE:  DELETE (2,2)
+NOTICE:  DELETE (3,3)
+NOTICE:  DELETE (4,4)
+DELETE 8
+update v t2 set k = 1 from b t3, lateral (select t3.k as p) t7 where t2.k = t7.p;
+NOTICE:  UPDATE (1,1)
+NOTICE:  UPDATE (2,2)
+NOTICE:  UPDATE (3,3)
+NOTICE:  UPDATE (4,4)
+NOTICE:  UPDATE (1,1)
+NOTICE:  UPDATE (2,2)
+NOTICE:  UPDATE (3,3)
+NOTICE:  UPDATE (4,4)
+UPDATE 8
+create table pp (id int, k int) partition by list (k); create foreign table pp1 partition of pp default server lb options (table_name 'ra');
+CREATE TABLE
+CREATE FOREIGN TABLE
+prepare s1 as delete from pp t2 using b t3, lateral (select t3.k as p) t7 where t2.k = t7.p returning t2.*, p, tableoid::regclass, t2.ctid;
+ERROR:  column reference "tableoid" is ambiguous
+LINE 1: ...3.k as p) t7 where t2.k = t7.p returning t2.*, p, tableoid::...
+                                                             ^
+execute s1;
+ERROR:  prepared statement "s1" does not exist
+prepare s2 as delete from pp returning tableoid::regclass, *;
+PREPARE
+prepare s3 as update pp set k = k + 1 returning old.*, new.*;
+PREPARE
+execute s3;
+ id | k | id | k 
+----+---+----+---
+(0 rows)
+
+UPDATE 0
+prepare s4 as update fa set k = k + 1 returning old.*, new.*, ctid, tableoid::regclass;
+PREPARE
+prepare s5 as merge into pp using b on pp.id = b.id when matched then update set k = b.k returning merge_action(), *;
+PREPARE
+prepare s6 as delete from fa where k = $1 returning id;
+PREPARE
+execute s6(1);
+ id 
+----
+(0 rows)
+
+DELETE 0
+delete from v t2 using b t3 join c on c.id = t3.id, generate_series(1, t3.k) g(i), lateral (select t3.k + i as p, x.* from b x) t7 where t2.k = t7.p and x.id = 1 and t2.id < 4 returning *;
+ERROR:  missing FROM-clause entry for table "x"
+LINE 1: ... + i as p, x.* from b x) t7 where t2.k = t7.p and x.id = 1 a...
+                                                             ^
+update v t2 set k = i from b t3, generate_series(1, t3.k) g(i), (b x left join lateral (select x.id + t3.id as s) y on true) where t2.k = s and t2.id = t3.id + 1 and t2.id = 2 returning t2.*, t3.*, i, x.*, s;
+NOTICE:  UPDATE (2,2)
+NOTICE:  UPDATE (2,2)
+ id | k | id | k | i | id | k | s 
+----+---+----+---+---+----+---+---
+  2 | 2 |  1 | 1 | 1 |  1 | 1 | 2
+  2 | 2 |  1 | 1 | 1 |  1 | 1 | 2
+(2 rows)
+
+UPDATE 2

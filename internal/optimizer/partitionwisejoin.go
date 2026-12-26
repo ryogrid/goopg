@@ -348,6 +348,9 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 		if so == nil {
 			continue
 		}
+		if s.relInfos[i].lateral != 0 {
+			continue // the paths of the members would not have its parameters
+		}
 		members, numbers := childMembers(so)
 		foreign := slices.ContainsFunc(members, isForeignMember)
 		if len(members) < 2 || ps != nil && len(members) != len(ps.parts) {
