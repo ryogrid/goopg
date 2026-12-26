@@ -38,18 +38,11 @@ func TestSemiJoinRestrictListTakesFirstMemberClause(t *testing.T) {
 		{Jointype: parser.JoinSemi, MinLefthand: l1, MinRighthand: l2, SynLefthand: o | l1, SynRighthand: l2},
 		{Jointype: parser.JoinAnti, MinLefthand: l1, MinRighthand: l3, SynLefthand: o | l1 | l2, SynRighthand: l3},
 	}
-	if !onlySemiOrAntiJoins(sjis) {
-		t.Fatal("SEMI and ANTI null-extend nothing visible above them: reduction must be on")
-	}
-	if onlySemiOrAntiJoins([]*SpecialJoinInfo{{Jointype: parser.JoinLeft}}) {
-		t.Fatal("a LEFT join null-extends its RHS: reduction must stay off")
-	}
 	if got := antiRighthands(sjis); got != l3 {
 		t.Fatalf("antiRighthands = %#x, want l3", uint32(got))
 	}
 
 	l := buildRestrictInfosExcluding([]Expr{where, semiQual, antiQual, derived}, 0, spans, antiRighthands(sjis))
-	l.ecReduce = onlySemiOrAntiJoins(sjis)
 	var derivedRI *restrictInfo
 	for _, ri := range l.all {
 		switch ri.clause {

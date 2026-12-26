@@ -727,14 +727,9 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	s.clauses.appendOJHeld(prob.ojHeldQuals, itemSpans)
 	s.clauses.placeHeldClauses(sjis, itemSpans)
 	s.clauses.appendDelayed(prob.delayedQuals, items, itemSpans)
-	// M0146-0022: one clause per equivalence class at an inner join, only
-	// where no special join can null-extend a class member. M0146-0128: a
-	// SEMI join null-extends nothing (PG's distribute_qual_to_rels makes its
-	// qual an ordinary class member), so a problem whose special joins are
-	// all SEMI reduces too. M0146-0200: nor does an ANTI join — its RHS is
-	// never visible above it and, with its qual kept out of the classes, is
-	// never a class member.
-	s.clauses.ecReduce = onlySemiOrAntiJoins(sjis)
+	for _, sj := range sjis {
+		s.clauses.dropEqualUniqueExprs(sj)
+	}
 	s.orClauseSelDivisor = prob.orClauseSelDivisor
 	// M0146-0127: a clause derived through a semijoin's qual reads the RHS's
 	// columns, which exist only where the RHS is a whole join input.
@@ -991,19 +986,6 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	}, nil
 }
 
-// onlySemiJoins reports whether every special join is a SEMI join — none can
-// null-extend an equivalence-class member (M0146-0128).
-// onlySemiOrAntiJoins reports whether every special join is SEMI or ANTI —
-// none of them null-extends a relation visible above it (M0146-0200).
-func onlySemiOrAntiJoins(sjis []*SpecialJoinInfo) bool {
-	for _, sj := range sjis {
-		if !sj.dropsInner() {
-			return false
-		}
-	}
-	return true
-}
-
 // antiRighthands is the union of the ANTI joins' syntactic right-hand sides.
 func antiRighthands(sjis []*SpecialJoinInfo) RelSet {
 	var r RelSet
@@ -1029,15 +1011,6 @@ func nullableSides(sjis []*SpecialJoinInfo) (sides []RelSet) {
 		}
 	}
 	return sides
-}
-
-func onlySemiJoins(sjis []*SpecialJoinInfo) bool {
-	for _, sj := range sjis {
-		if sj == nil || sj.Jointype != parser.JoinSemi {
-			return false
-		}
-	}
-	return true
 }
 
 // maxSubproblemAlts bounds how many ordered runner-up trees a sub-problem
