@@ -21,6 +21,8 @@ func liveXactSetting(ctx *Context, name string) (string, bool) {
 		return ctx.Tx.Isolation.String(), true
 	case "transaction_read_only":
 		return onOff(XactReadOnly(ctx)), true
+	case "transaction_deferrable":
+		return onOff(ctx.XactModes().Deferrable), true
 	}
 	return "", false
 }

@@ -28,6 +28,19 @@ func (f *plpgsqlFrame) bindStatement(ctx *Context, stmt parser.Stmt) (parser.Stm
 	switch x := stmt.(type) {
 	case *parser.SelectStmt, *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt, *parser.MergeStmt, *parser.CallStmt:
 		names := &frameNames{f: f}
+		stmt, err := f.bindCurrentOf(stmt)
+		if err != nil {
+			return nil, err
+		}
+		if len(f.params) > 0 {
+			v, _ := rewriteExprValue(reflect.ValueOf(stmt), func(e parser.Expr) (parser.Expr, bool) {
+				if x, ok := e.(*parser.ParamRef); ok && x.Number >= 1 && x.Number <= len(f.params) {
+					return names.literal(x.Pos(), f.params[x.Number-1].slot), true
+				}
+				return nil, false
+			}, 0)
+			stmt = v.Interface().(parser.Stmt)
+		}
 		out, both := bindParamNames(ctxPlanCatalog(ctx), stmt, names)
 		if names.err != nil {
 			return nil, names.err
@@ -110,42 +123,34 @@ func (n *frameNames) param(x *parser.ColumnRef) parser.Expr {
 	if x.Column == "" || x.Column == "*" {
 		return nil
 	}
-	table, qualified := x.Table, n.f.function != ""
+	name, field, ok := n.f.resolveColumn(x)
 	switch {
-	case x.Schema != "":
-		if !qualified || x.Schema != n.f.function {
-			return nil
-		}
-	case qualified && table == n.f.function && !n.f.isRecordVar(table):
-		table = ""
-	}
-	if table == "" {
-		if fi, ok := n.f.lookup(x.Column); ok && !strings.HasPrefix(x.Column, "_old_") && !strings.HasPrefix(x.Column, "_new_") {
-			if n.f.types[fi].Name == "record" && !n.f.values[fi].IsNull() {
-				return n.star(parser.NewStarExpr(x.Pos(), "", x.Column))
-			}
-			return n.literal(x.Pos(), fi)
-		}
-		if n.f.trig == nil && x.Column == "found" {
+	case !ok:
+		if x.Column == "found" && x.Schema == "" && (x.Table == "" || x.Table == n.f.function) {
 			return parser.NewBooleanConst(x.Pos(), n.f.found)
 		}
 		return nil
+	case field == "":
+		if strings.HasPrefix(name, "_old_") || strings.HasPrefix(name, "_new_") {
+			return nil
+		}
+		fi, _ := n.f.lookup(name)
+		if n.f.types[fi].Name == "record" && !n.f.values[fi].IsNull() {
+			return n.row(x.Pos(), name)
+		}
+		return n.literal(x.Pos(), fi)
 	}
-	trigRow := n.f.trig != nil && (table == "old" || table == "new")
-	if !trigRow && !n.f.isRecordVar(table) {
-		return nil
-	}
-	if e := n.field(x.Pos(), table, x.Column); e != nil {
+	if e := n.field(x.Pos(), name, field); e != nil {
 		return e
 	}
 	if n.err == nil {
-		n.err = n.f.noField(table, x.Column)
+		n.err = n.f.noField(name, field)
 	}
 	return nil
 }
 
 func (n *frameNames) field(pos int, table, column string) parser.Expr {
-	if fi, ok := n.f.lookup("_" + table + "_" + column); ok {
+	if fi, ok := n.f.cell(table, column); ok {
 		return n.literal(pos, fi)
 	}
 	if le, err := lowerPLpgSQLExpr(&parser.ColumnRef{Table: table, Column: column}, n.f); err == nil {
@@ -161,24 +166,27 @@ func (n *frameNames) field(pos int, table, column string) parser.Expr {
 
 // fields are the columns of `x.*` for a record variable x.
 func (n *frameNames) fields(x *parser.StarExpr) (out []parser.ResTarget) {
-	if x.Schema != "" {
-		return nil
+	if table, ok := n.f.resolveStar(x); ok {
+		return n.fieldsOf(x.Pos(), table)
 	}
-	table := x.Table
+	return nil
+}
+
+func (n *frameNames) fieldsOf(pos int, table string) (out []parser.ResTarget) {
 	var names []string
-	if n.f.trig != nil && (table == "old" || table == "new") {
+	if n.f.isTriggerRow(table) {
 		for _, c := range n.f.trig.Cols {
 			if !c.Dropped {
 				names = append(names, c.Name)
 			}
 		}
 	} else {
-		for _, c := range n.f.compositeVarFields[table] {
+		for _, c := range n.f.fieldsOf(table) {
 			names = append(names, c.Name)
 		}
 	}
 	for _, name := range names {
-		e := n.field(x.Pos(), table, name)
+		e := n.field(pos, table, name)
 		if e == nil {
 			return nil
 		}
@@ -189,22 +197,42 @@ func (n *frameNames) fields(x *parser.StarExpr) (out []parser.ResTarget) {
 
 // star is a record variable as one value.
 func (n *frameNames) star(x *parser.StarExpr) parser.Expr {
-	fields := n.fields(x)
+	if name, ok := n.f.resolveStar(x); ok {
+		return n.row(x.Pos(), name)
+	}
+	return nil
+}
+
+// row is the record variable name as one value.
+func (n *frameNames) row(pos int, name string) parser.Expr {
+	fields := n.fieldsOf(pos, name)
 	if fields == nil {
 		return nil
 	}
-	if fi, ok := n.f.lookup(x.Table); ok && n.f.types[fi].Name != "record" {
-		return n.literal(x.Pos(), fi)
+	if fi, ok := n.f.lookup(name); ok && n.f.types[fi].Name != "record" {
+		return n.literal(pos, fi)
 	}
 	row := make([]parser.Expr, len(fields))
 	for i, t := range fields {
 		row[i] = t.Expr
 	}
-	return parser.NewRowExpr(x.Pos(), row)
+	return parser.NewRowExpr(pos, row)
 }
 
 func (n *frameNames) literal(pos, i int) parser.Expr {
-	return typedDatumLiteral(pos, n.f.values[i], n.f.types[i], n.f.cat)
+	e := typedDatumLiteral(pos, n.f.values[i], n.f.types[i], n.f.cat)
+	if name := n.f.collations[i]; name != "" {
+		return parser.NewCollateExpr(pos, e, name)
+	}
+	return e
+}
+
+// variableRef reads the variable in slot i. One with a collation needs the planner.
+func (f *plpgsqlFrame) variableRef(i int, x *parser.ColumnRef) (optimizer.Expr, error) {
+	if f.collations[i] != "" {
+		return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "a variable with COLLATE is read by the interpreter"})
+	}
+	return &optimizer.ColumnRef{Index: i, Name: x.Column, Type: f.types[i]}, nil
 }
 
 // rewriteParserExpr returns a copy of e in which every expression node for

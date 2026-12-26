@@ -1051,7 +1051,8 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		// only the predIdx — no GC-traced planner.Expr reference needed.
 		predIdx := tree.exprs.buildQual(p.Predicate, nil)
 		return tree.add(OpNode{Kind: OpFilter, childA: childIdx, childB: noChild,
-			state: &filterState{predIdx: predIdx, needsCTID: exprTreeUsesCTID(p.Predicate)}}), nil
+			state: &filterState{predIdx: predIdx, needsCTID: exprTreeUsesCTID(p.Predicate),
+				early: earlyQualFor(p.Predicate, tree.ops[childIdx].state)}}), nil
 
 	case *optimizer.Project:
 		return tree.buildProject(p, bound, nil)
@@ -1309,7 +1310,7 @@ type stmtCTEScopeOp struct {
 	// ended is set when end has run. kept are the rows that came before that, and
 	// uniqueFrom is where the unique checks of the statement begin in the queue.
 	ended      bool
-	kept       []TupleSlot
+	kept       *keptRows
 	uniqueFrom int
 }
 
@@ -1354,7 +1355,7 @@ func (o *stmtCTEScopeOp) Open(ctx *Context) error {
 	if o.held.session == nil {
 		o.held = ctx.HoldTables()
 	}
-	o.trig, o.ended, o.kept, o.uniqueFrom = stmtAfterTriggers{}, false, nil, ctx.queuedUniqueChecks()
+	o.trig, o.ended, o.kept, o.uniqueFrom = stmtAfterTriggers{}, false, nil, ctx.QueuedUniqueChecks()
 	defer o.enter()()
 	err := o.Operator.Open(ctx)
 	o.trig.noteErr(o.ctx, err)
@@ -1371,31 +1372,63 @@ func (o *stmtCTEScopeOp) Next() (TupleSlot, error) {
 	}
 	slot, err := o.next()
 	if err == nil && o.hasEvents() {
+		o.kept = &keptRows{}
+		o.kept.rows.reset(o.ctx)
 		for ; err == nil; slot, err = o.next() {
-			var kept TupleSlot
-			if slot != nil {
-				kept = &MaterializedSlot{schema: slot.Schema(), row: cloneRowOwned(slot.Row())}
+			if err = o.kept.add(slot); err != nil {
+				break
 			}
-			o.kept = append(o.kept, kept)
 		}
 	}
 	if err != EOF {
 		return slot, err
 	}
 	if err := o.end(); err != nil {
-		o.kept = nil
+		o.dropKept()
 		return nil, err
 	}
 	return o.nextKept()
 }
 
+// keptRows are the rows of a statement that ran to its end before the first was asked for.
+type keptRows struct {
+	rows   materialBuffer
+	schema optimizer.Schema
+	none   bool // there are no slots, only their number
+	next   int
+}
+
+func (k *keptRows) add(slot TupleSlot) error {
+	if slot == nil {
+		k.none = true
+		return k.rows.append(nil)
+	}
+	k.schema = slot.Schema()
+	return k.rows.append(cloneRowOwned(slot.Row()))
+}
+
 func (o *stmtCTEScopeOp) nextKept() (TupleSlot, error) {
-	if len(o.kept) == 0 {
+	k := o.kept
+	if k == nil || k.next >= k.rows.count {
 		return nil, EOF
 	}
-	slot := o.kept[0]
-	o.kept = o.kept[1:]
-	return slot, nil
+	row, err := k.rows.rowAt(k.next)
+	if err != nil {
+		return nil, err
+	}
+	k.next++
+	k.rows.trim(k.next)
+	if k.none {
+		return nil, nil
+	}
+	return &MaterializedSlot{schema: k.schema, row: row}, nil
+}
+
+func (o *stmtCTEScopeOp) dropKept() {
+	if o.kept != nil {
+		o.kept.rows.close()
+		o.kept = nil
+	}
 }
 
 func (o *stmtCTEScopeOp) next() (TupleSlot, error) {
@@ -1422,11 +1455,11 @@ func (o *stmtCTEScopeOp) end() error {
 	if err := o.trig.finish(o.ctx, o.Operator.Close()); err != nil || o.trig.failed {
 		return err
 	}
-	return o.ctx.checkQueuedUnique(o.uniqueFrom)
+	return o.ctx.CheckQueuedUnique(o.uniqueFrom)
 }
 
 func (o *stmtCTEScopeOp) Close() error {
-	o.kept = nil
+	o.dropKept()
 	return o.end()
 }
 

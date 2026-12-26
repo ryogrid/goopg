@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"strings"
+	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -10,8 +11,10 @@ import (
 // CanonicalDateTimeLiteral reads a date, time, timetz, timestamp or
 // timestamptz literal under the settings and returns the
 // text its output function prints, which reads back as the same value in any
-// session. The executor registers it; false leaves the literal unchanged.
-var CanonicalDateTimeLiteral func(typ, value string, settings PlannerSettings) (string, bool)
+// session. The executor registers it; false leaves the literal unchanged. at is the
+// value (TypedStringLit.CachedTime) if fixed, that is if no session reads the text
+// as another one.
+var CanonicalDateTimeLiteral func(typ, value string, settings PlannerSettings) (text string, at time.Time, fixed, ok bool)
 
 // canonicalizeDateTimeLiterals fixes every date/time literal of a plan when
 // the statement is planned. PG converts such a literal into a Const during
@@ -45,17 +48,19 @@ func canonicalizeLiterals(settings PlannerSettings, walk func(visit func(Expr)))
 	if CanonicalDateTimeLiteral == nil {
 		return
 	}
-	fix := func(typ string, value *string) {
+	fix := func(typ string, value *string) (at time.Time, fixed bool) {
 		if typ == "interval" {
 			*value = settings.pinInterval(*value)
-			return
+			return at, false
 		}
 		if !castTargetTakesStringLiteral(typ) || settings.LiteralClock.IsZero() && namesCurrentTime(*value) {
-			return
+			return at, false
 		}
-		if text, ok := CanonicalDateTimeLiteral(typ, *value, settings); ok {
+		text, at, fixed, ok := CanonicalDateTimeLiteral(typ, *value, settings)
+		if ok {
 			*value = text
 		}
+		return at, ok && fixed
 	}
 	done := map[*TypedStringLit]bool{}
 	walk(func(e Expr) {
@@ -68,7 +73,7 @@ func canonicalizeLiterals(settings PlannerSettings, walk func(visit func(Expr)))
 		}
 		if lit, ok := e.(*TypedStringLit); ok && !lit.CacheValid && !done[lit] {
 			done[lit] = true
-			fix(lit.Type, &lit.Value)
+			lit.CachedTime, lit.CacheValid = fix(lit.Type, &lit.Value)
 			return
 		}
 		if c, ok := e.(*CastExpr); ok && isUntypedSource(c.SourceType) {
@@ -189,8 +194,8 @@ func typeLiteral(side *Expr, other Expr, settings PlannerSettings, done map[*Typ
 		*side = lit
 		return
 	}
-	if text, ok := CanonicalDateTimeLiteral(typ, sc.Value, settings); ok {
-		lit := &TypedStringLit{pos: sc.Pos(), Type: typ, Value: text}
+	if text, at, fixed, ok := CanonicalDateTimeLiteral(typ, sc.Value, settings); ok {
+		lit := &TypedStringLit{pos: sc.Pos(), Type: typ, Value: text, CachedTime: at, CacheValid: fixed}
 		done[lit] = true
 		*side = lit
 	}

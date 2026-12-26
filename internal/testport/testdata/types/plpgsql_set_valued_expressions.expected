@@ -1,0 +1,86 @@
+-- Functions that return a set in the expressions of PL/pgSQL, which are then no simple ones.
+create function s(n int) returns setof int language plpgsql as $$ begin for i in 1..n loop return next i; end loop; end $$;
+CREATE FUNCTION
+do $$ declare x int; begin x := s(3); raise notice '%', x; end $$;
+ERROR:  query returned more than one row
+CONTEXT:  query: x := s(3)
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; begin x := s(1); raise notice '%', x; end $$;
+NOTICE:  1
+DO
+do $$ begin if s(1) = 1 then raise notice 'y'; end if; end $$;
+NOTICE:  y
+DO
+select case when s(2) > 1 then 1 end;
+ERROR:  argument of CASE/WHEN must not return a set
+LINE 1: select case when s(2) > 1 then 1 end;
+                         ^
+select 1 where s(2) > 1;
+ERROR:  set-returning functions are not allowed in WHERE
+LINE 1: select 1 where s(2) > 1;
+                       ^
+select coalesce(s(2), 1);
+ERROR:  set-returning functions are not allowed in COALESCE
+LINE 1: select coalesce(s(2), 1);
+                        ^
+HINT:  You might be able to move the set-returning function into a LATERAL FROM item.
+create function s2(n int) returns setof int language sql as $$ select g from generate_series(1,n) g $$;
+CREATE FUNCTION
+do $$ declare x int; begin x := s2(0); raise notice '%', x; x := 1 + s2(1); raise notice '%', x; x := s2(2) + 1; end $$;
+NOTICE:  <NULL>
+NOTICE:  2
+ERROR:  query returned more than one row
+CONTEXT:  query: x := s2(2) + 1
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ begin if s2(2) > 0 then raise notice 'y'; end if; end $$;
+ERROR:  query returned more than one row
+CONTEXT:  query: s2(2) > 0
+PL/pgSQL function inline_code_block line 1 at IF
+do $$ begin raise notice '%', s2(2); end $$;
+ERROR:  query returned more than one row
+CONTEXT:  query: s2(2)
+PL/pgSQL function inline_code_block line 1 at RAISE
+do $$ begin perform s2(2); raise notice 'ok'; end $$;
+NOTICE:  ok
+DO
+do $$ begin perform s2(0); raise notice '%', found; perform s2(3); raise notice '%', found; perform nosuch(); end $$;
+NOTICE:  f
+NOTICE:  t
+ERROR:  function nosuch() does not exist
+LINE 1: SELECT nosuch()
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  SELECT nosuch()
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at PERFORM
+do $$ declare x int; begin perform generate_series(1,3); raise notice '%', found; perform generate_series(1,0); raise notice '%', found; x := generate_series(4,4); raise notice '%', x; x := generate_series(4,5); end $$;
+NOTICE:  t
+NOTICE:  f
+NOTICE:  4
+ERROR:  query returned more than one row
+CONTEXT:  query: x := generate_series(4,5)
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; begin perform 1 + s2(2); raise notice '%', found; x := unnest('{1,2}'::int[]); end $$;
+NOTICE:  t
+ERROR:  query returned more than one row
+CONTEXT:  query: x := unnest('{1,2}'::int[])
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; begin x := unnest('{1}'::int[]); raise notice '%', x; if generate_series(1,2) = 1 then raise notice 'y'; end if; end $$;
+NOTICE:  1
+ERROR:  query returned more than one row
+CONTEXT:  query: generate_series(1,2) = 1
+PL/pgSQL function inline_code_block line 1 at IF
+do $$ declare x int; begin for x in 1..s2(1) loop raise notice 'l %', x; end loop; while s2(0) loop null; end loop; return; end $$;
+NOTICE:  l 1
+DO
+create function r3() returns int language plpgsql as $$ begin return s2(3); end $$; select r3();
+CREATE FUNCTION
+ERROR:  query returned more than one row
+CONTEXT:  query: s2(3)
+PL/pgSQL function r3() line 1 at RETURN
+create function r1() returns int language plpgsql as $$ begin return s2(1); end $$; select r1();
+CREATE FUNCTION
+ r1 
+----
+  1
+(1 row)
+

@@ -1,0 +1,23 @@
+-- COLLATE of a declaration, parts of jsonb variables, FOREACH over rows without a type, %TYPE of NEW.
+do $$ declare a text collate "C" := 'a'; b text collate "POSIX" := 'B'; begin raise notice '% %', a < 'B', a || b; end $$;
+do $$ declare a int collate "C"; begin null; end $$;
+do $$ declare a text collate nosuch; begin null; end $$;
+do $$ declare a text collate; begin null; end $$;
+do $$ declare a text collate pg_catalog."C" not null default 'x'; begin raise notice '%', a; end $$;
+do $$ declare j jsonb := '{"a": 1}'; begin j['b'] := '[1,2]'; raise notice '%', j; j['b'][1] := '"x"'; raise notice '%', j; j['c']['d'] := '5'; raise notice '%', j; j := null; j['q'] := '1'; raise notice '%', j; raise notice '%', j['q']; end $$;
+do $$ declare j jsonb := '[1]'; begin j[3] := '9'; raise notice '%', j; j['a'] := '1'; end $$;
+create type jt as (j jsonb, n int);
+do $$ declare r jt; begin r.j['a'] := '1'; r.n := 2; raise notice '%', r; end $$;
+do $$ declare x int; y text; begin foreach x, y in array array[(1,'a'),(2,'b')] loop raise notice '% %', x, y; end loop; end $$;
+do $$ declare r record; begin foreach r in array array[(1,'a'),(2,'b')] loop raise notice '%', r; end loop; end $$;
+create function tt() returns trigger language plpgsql as $$ declare n new%type; begin return n; end $$;
+drop type jt;
+create type jt as (j jsonb, n int);
+do $$ declare r record; s r%type; begin null; end $$;
+do $$ declare r jt; s r%type; begin s.n := 1; raise notice '%', s; end $$;
+do $$ declare r pg_class%rowtype; s r%type; begin null; end $$;
+do $$ declare r int; s r%rowtype; begin null; end $$;
+create function tt() returns trigger language plpgsql as $$ declare n old%type; begin return n; end $$;
+create function ff(r record) returns int language plpgsql as $$ declare n r%type; begin return 1; end $$;
+create function ff(r jt) returns int language plpgsql as $$ declare n r%type; begin return 1; end $$;
+drop type jt cascade;

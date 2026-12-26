@@ -1,0 +1,73 @@
+-- COLLATE of a declaration, parts of jsonb variables, FOREACH over rows without a type, %TYPE of NEW.
+do $$ declare a text collate "C" := 'a'; b text collate "POSIX" := 'B'; begin raise notice '% %', a < 'B', a || b; end $$;
+NOTICE:  f aB
+DO
+do $$ declare a int collate "C"; begin null; end $$;
+ERROR:  collations are not supported by type integer
+LINE 1: do $$ declare a int collate "C"; begin null; end $$;
+                            ^
+do $$ declare a text collate nosuch; begin null; end $$;
+ERROR:  collation "nosuch" for encoding "UTF8" does not exist
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+do $$ declare a text collate; begin null; end $$;
+ERROR:  syntax error at or near ";"
+LINE 1: do $$ declare a text collate; begin null; end $$;
+                                    ^
+do $$ declare a text collate pg_catalog."C" not null default 'x'; begin raise notice '%', a; end $$;
+NOTICE:  x
+DO
+do $$ declare j jsonb := '{"a": 1}'; begin j['b'] := '[1,2]'; raise notice '%', j; j['b'][1] := '"x"'; raise notice '%', j; j['c']['d'] := '5'; raise notice '%', j; j := null; j['q'] := '1'; raise notice '%', j; raise notice '%', j['q']; end $$;
+NOTICE:  {"a": 1, "b": [1, 2]}
+NOTICE:  {"a": 1, "b": [1, "x"]}
+NOTICE:  {"a": 1, "b": [1, "x"], "c": {"d": 5}}
+NOTICE:  {"q": 1}
+NOTICE:  1
+DO
+do $$ declare j jsonb := '[1]'; begin j[3] := '9'; raise notice '%', j; j['a'] := '1'; end $$;
+NOTICE:  [1, null, null, 9]
+ERROR:  path element at position 1 is not an integer: "a"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+create type jt as (j jsonb, n int);
+CREATE TYPE
+do $$ declare r jt; begin r.j['a'] := '1'; r.n := 2; raise notice '%', r; end $$;
+NOTICE:  ("{""a"": 1}",2)
+DO
+do $$ declare x int; y text; begin foreach x, y in array array[(1,'a'),(2,'b')] loop raise notice '% %', x, y; end loop; end $$;
+NOTICE:  1 a
+NOTICE:  2 b
+DO
+do $$ declare r record; begin foreach r in array array[(1,'a'),(2,'b')] loop raise notice '%', r; end loop; end $$;
+NOTICE:  (1,a)
+NOTICE:  (2,b)
+DO
+create function tt() returns trigger language plpgsql as $$ declare n new%type; begin return n; end $$;
+ERROR:  syntax error at or near "%"
+LINE 1: ...turns trigger language plpgsql as $$ declare n new%type; beg...
+                                                             ^
+CONTEXT:  invalid type name "new%type"
+drop type jt;
+DROP TYPE
+create type jt as (j jsonb, n int);
+CREATE TYPE
+do $$ declare r record; s r%type; begin null; end $$;
+DO
+do $$ declare r jt; s r%type; begin s.n := 1; raise notice '%', s; end $$;
+NOTICE:  (,1)
+DO
+do $$ declare r pg_class%rowtype; s r%type; begin null; end $$;
+DO
+do $$ declare r int; s r%rowtype; begin null; end $$;
+ERROR:  relation "r" does not exist
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+create function tt() returns trigger language plpgsql as $$ declare n old%type; begin return n; end $$;
+ERROR:  syntax error at or near "%"
+LINE 1: ...turns trigger language plpgsql as $$ declare n old%type; beg...
+                                                             ^
+CONTEXT:  invalid type name "old%type"
+create function ff(r record) returns int language plpgsql as $$ declare n r%type; begin return 1; end $$;
+CREATE FUNCTION
+create function ff(r jt) returns int language plpgsql as $$ declare n r%type; begin return 1; end $$;
+CREATE FUNCTION
+drop type jt cascade;
+NOTICE:  drop cascades to function ff(jt)
+DROP TYPE

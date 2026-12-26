@@ -478,9 +478,7 @@ func (o *transactionOp) execRollbackTo() error {
 	return o.startSavepoint(sess)
 }
 
-// setTransactionOp applies a SET [LOCAL] TRANSACTION statement: the
-// isolation level and READ ONLY / READ WRITE (M0149-0009a); DEFERRABLE is
-// accepted by the parser but ignored here.
+// setTransactionOp applies a SET [LOCAL] TRANSACTION statement.
 type setTransactionOp struct {
 	stmt *parser.SetTransactionStmt
 	ctx  *Context
@@ -503,10 +501,18 @@ func (o *setTransactionOp) Next() (TupleSlot, error) {
 	if o.ctx == nil || o.ctx.Session == nil {
 		return nil, EOF
 	}
+	if o.ctx.RoutineDepth == 0 && o.ctx.InTransactionBlock != nil && !o.ctx.InTransactionBlock() {
+		o.ctx.AddWarningWithHint("25P01", "SET TRANSACTION can only be used in transaction blocks", "")
+	}
 	// READ ONLY / READ WRITE: transaction_read_only for the current block
 	// (check_transaction_read_only). M0149-0009a.
 	if o.stmt.ReadOnly || o.stmt.ReadWrite {
 		if err := setTransactionReadOnly(o.ctx, o.stmt.ReadOnly); err != nil {
+			return nil, err
+		}
+	}
+	if o.stmt.Deferrable || o.stmt.NotDeferrable {
+		if err := o.ctx.setDeferrable(o.stmt.Deferrable); err != nil {
 			return nil, err
 		}
 	}
@@ -517,10 +523,7 @@ func (o *setTransactionOp) Next() (TupleSlot, error) {
 	if err != nil {
 		return nil, &ExecError{Code: "0A000", Message: err.Error()}
 	}
-	if serr := o.ctx.Session.SetIsolationLevel(level); serr != nil {
-		return nil, &ExecError{Code: "0A000", Message: serr.Error()}
-	}
-	return nil, EOF
+	return nil, o.ctx.SetIsolation(level)
 }
 
 // setConstraintsOp applies a SET CONSTRAINTS { ALL | name [, ...] }

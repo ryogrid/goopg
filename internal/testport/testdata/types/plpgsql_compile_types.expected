@@ -1,0 +1,93 @@
+-- types of PL/pgSQL variables are checked when the function is compiled; BEGIN ATOMIC inside a body
+do $$ declare x anyelement; begin end $$; do $$ declare x void; begin end $$; do $$ declare x trigger; begin end $$; do $$ declare x anyarray; begin end $$; do $$ declare x cstring; begin end $$; do $$ declare x record[]; begin end $$; do $$ declare x "any"; begin end $$; do $$ declare y int; x internal; begin end $$; do $$ declare x unknown; begin end $$;
+ERROR:  variable "x" has pseudo-type anyelement
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+ERROR:  variable "x" has pseudo-type void
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+ERROR:  variable "x" has pseudo-type trigger
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+ERROR:  variable "x" has pseudo-type anyarray
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+ERROR:  variable "x" has pseudo-type cstring
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+ERROR:  variable "x" has pseudo-type record[]
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+ERROR:  variable "x" has pseudo-type "any"
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+ERROR:  variable "x" has pseudo-type internal
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+ERROR:  variable "x" has pseudo-type unknown
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+do $$ declare c cursor (a record[]) for select 1; begin end $$; do $$ declare c cursor (a void) for select 1; begin end $$; do $$ declare x event_trigger; begin end $$;
+ERROR:  variable "a" has pseudo-type record[]
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+ERROR:  variable "a" has pseudo-type void
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+ERROR:  variable "x" has pseudo-type event_trigger
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+create function pt() returns int language plpgsql as 'declare x anyelement; begin return 1; end'; create function pt(a anyelement) returns int language plpgsql as 'declare x a%type; y $1%type; begin x := a; return 1; end'; select pt(3);
+ERROR:  variable "x" has pseudo-type anyelement
+CONTEXT:  compilation of PL/pgSQL function "pt" near line 1
+CREATE FUNCTION
+ pt 
+----
+  1
+(1 row)
+
+set check_function_bodies = off; create function pt3() returns int language plpgsql as 'declare x anyelement; begin return 1; end'; select pt3(); select pt3(); drop function pt3; create function pt4(cstring) returns int language plpgsql as 'begin return 1; end'; create function pt5() returns cstring language plpgsql as 'begin return 1; end'; create function pt6(internal) returns int language plpgsql as 'begin return 1; end'; create function pt7(record[]) returns int language plpgsql as 'begin return 1; end';
+SET
+CREATE FUNCTION
+ERROR:  variable "x" has pseudo-type anyelement
+CONTEXT:  compilation of PL/pgSQL function "pt3" near line 1
+ERROR:  variable "x" has pseudo-type anyelement
+CONTEXT:  compilation of PL/pgSQL function "pt3" near line 1
+DROP FUNCTION
+ERROR:  PL/pgSQL functions cannot accept type cstring
+ERROR:  PL/pgSQL functions cannot return type cstring
+ERROR:  PL/pgSQL functions cannot accept type internal
+ERROR:  PL/pgSQL functions cannot accept type record[]
+create function pt8() returns int language plpgsql as 'declare nt nosuch; begin return 1; end'; select pt8(); select pt8() from generate_series(1,2); create type nosuch as enum ('a'); select pt8(); drop function pt8; create function pt9() returns int language plpgsql as 'declare a int; b nosuch.x[]; begin return 1; end'; select pt9(); drop function pt9;
+CREATE FUNCTION
+ERROR:  type "nosuch" does not exist
+LINE 1: declare nt nosuch; begin return 1; end
+                   ^
+QUERY:  declare nt nosuch; begin return 1; end
+CONTEXT:  compilation of PL/pgSQL function "pt8" near line 1
+ERROR:  type "nosuch" does not exist
+LINE 1: declare nt nosuch; begin return 1; end
+                   ^
+QUERY:  declare nt nosuch; begin return 1; end
+CONTEXT:  compilation of PL/pgSQL function "pt8" near line 1
+CREATE TYPE
+ pt8 
+-----
+   1
+(1 row)
+
+DROP FUNCTION
+CREATE FUNCTION
+ERROR:  schema "nosuch" does not exist
+LINE 1: declare a int; b nosuch.x[]; begin return 1; end
+                         ^
+QUERY:  declare a int; b nosuch.x[]; begin return 1; end
+CONTEXT:  compilation of PL/pgSQL function "pt9" near line 1
+DROP FUNCTION
+drop function pt(anyelement); reset check_function_bodies;
+DROP FUNCTION
+RESET
+do $$ begin create function an1() returns int begin atomic select case when true then 1 else 2 end; end; create or replace function an2(a int) returns int begin atomic select 1; select (select a); end; raise notice '% %', an1(), an2(7); create procedure begin_x() language sql as 'select 1'; end $$; select an1(), an2(4); drop function an1, an2; drop procedure begin_x;
+NOTICE:  1 7
+DO
+ an1 | an2 
+-----+-----
+   1 |   4
+(1 row)
+
+DROP FUNCTION
+DROP PROCEDURE
+do $$ declare a int; b int; begin select 1 into a into b; end $$;
+ERROR:  INTO specified more than once at or near "into"
+LINE 1: do $$ declare a int; b int; begin select 1 into a into b; en...
+                                                          ^
+drop type nosuch;
+DROP TYPE

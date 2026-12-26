@@ -146,7 +146,7 @@ func TestNewWorkerContextSharesAndSeparates(t *testing.T) {
 		t.Error("a setting outside of the copy must be unknown")
 	}
 	if w.SetSetting != nil || w.CancelBackend != nil ||
-		w.QueueNotify != nil || w.PgClassRows != nil {
+		w.QueueNotify != nil || w.DatabaseRows != nil {
 		t.Error("connection callbacks must be nil in a worker context")
 	}
 }

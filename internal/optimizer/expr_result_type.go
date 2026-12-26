@@ -172,6 +172,16 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 			}
 		}
 	}
+	if x.Op == parser.OpConcat && lok && rok {
+		switch { // the polymorphic ones: array_cat and its kin, textanycat, anytextcat
+		case lt.IsArray:
+			return lt, true
+		case rt.IsArray:
+			return rt, true
+		case typedText(x.Left), typedText(x.Right):
+			return catalog.Type{Name: "text"}, true
+		}
+	}
 	if x.ResultType != "" {
 		return catalog.Type{Name: x.ResultType}, true
 	}

@@ -470,6 +470,8 @@ var jsonbProcs = map[uint32]builtinProc{
 	}},
 	3303: {fn: jsonbDeleteIndex},
 	3304: {fn: jsonbDeletePath},
+	3305: {fn: jsonbSet},
+	3579: {fn: jsonbInsert},
 }
 
 func jsonTypeof(args []Datum) (Datum, error) {
@@ -603,18 +605,18 @@ func deletePath(v *jsonbValue, path []string, nulls []bool, level int) error {
 		}
 		return deletePath(&v.obj[i].val, path, nulls, level+1)
 	case jsonbArray:
-		i, used, overflow := strtol(path[level])
-		if used == 0 || used != len(path[level]) || overflow || i != int64(int32(i)) {
+		i, ok := pathIndex(path[level])
+		if !ok {
 			return &ExecError{Code: "22P02", Message: "path element at position " + itoa(level+1) + ` is not an integer: "` + path[level] + `"`}
 		}
 		if i < 0 {
-			i += int64(len(v.arr))
+			i += len(v.arr)
 		}
-		if i < 0 || i >= int64(len(v.arr)) {
+		if i < 0 || i >= len(v.arr) {
 			return nil
 		}
 		if last {
-			v.arr = slices.Delete(v.arr, int(i), int(i)+1)
+			v.arr = slices.Delete(v.arr, i, i+1)
 			return nil
 		}
 		return deletePath(&v.arr[i], path, nulls, level+1)

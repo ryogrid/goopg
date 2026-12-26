@@ -289,7 +289,8 @@ func sublinkReadsParams(e Expr) (found bool) {
 		if h := handleFor(sub); h != nil && len(h.params()) > 0 {
 			return
 		}
-		slots, _ := exprChildSlots(sub)
+		var buf [4]exprSlot
+		slots, _ := exprChildSlots(buf[:0], sub)
 		for _, sl := range slots {
 			switch {
 			case sl.kind == slotInnerPlan && sl.plan != nil && *sl.plan != nil:

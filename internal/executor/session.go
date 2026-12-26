@@ -89,14 +89,14 @@ type BasicSession struct {
 	pendingDDL          []DDLUndoEntry             // DDL creates pending rollback
 	savepointUndos      []savepointUndo            // undo for ROLLBACK TO and ROLLBACK, by savepoint depth (M0149-0006)
 	undoing             bool                       // RunSavepointUndosToDepth is running
-	cursorCloses        []savepointUndo            // see RecordCursorClose (M0146-0205)
+	cursorCloses        []*savepointUndo           // see RecordCursorClose (M0146-0205)
 	subxactStack        transam.SubxactStack          // savepoint stack (M0050-0004)
 	currentSubXid       storage.TransactionID      // 0 = use top-level tx.XID
 	subXidPending       bool                       // the innermost subtransaction has no id yet; see assignSubXids
 	subxactMarks        []subxactMark              // parallel to subxactStack
 	usedSubxids         bool                       // the transaction has assigned a subtransaction id
 	txFailed            bool                       // in_failed_sql_transaction (25P02)
-	txnReadOnly         bool                       // true while inside a READ ONLY transaction (M0097-0024)
+	modes               xactModes                  // characteristics of the transaction
 	deferredFKChecks    []DeferredFKCheck          // INITIALLY DEFERRED FK checks (M0096-0011)
 	deferredUniqChecks  []DeferredUniqueCheck      // INITIALLY DEFERRED UNIQUE/PK checks (0119-0004)
 	deferredTrigEvents  []DeferredTriggerEvent     // deferred constraint trigger events (P0-E14)
@@ -109,7 +109,6 @@ type BasicSession struct {
 	statsSnapshot       *funcStatSnapshot          // per-txn cumulative-stats snapshot (M0118-0009 stats_fetch_consistency)
 	// implicitXact is set for the transaction of a message without BEGIN.
 	implicitXact        bool
-	snapshotSet         bool // a statement of it has run
 	autocommitUndoScope bool                       // see NewAutocommitUndoSession / TracksDDLUndo (root-0024 residual, M0110-0001)
 	comboCIDs           transam.ComboCIDStore      // combo command ids of the transaction
 	cmdCounter          CommandCounter             // per-transaction command counter (M0129-S8.3)
@@ -153,12 +152,6 @@ func (ctx *Context) defersChecks() bool {
 	return ok && (s.inTx || s.implicitXact)
 }
 
-// NoteSnapshot says that a statement of an implicit transaction runs, after which the
-// isolation level is fixed.
-func (s *BasicSession) NoteSnapshot() { s.snapshotSet = true }
-
-func (s *BasicSession) SnapshotSet() bool { return s.snapshotSet }
-
 // AdoptDeferred takes over the deferred checks of the statements before a BEGIN.
 func (s *BasicSession) AdoptDeferred(from *BasicSession) {
 	if s == from {
@@ -186,8 +179,8 @@ func (s *BasicSession) InExplicitTransaction() bool { return s.inTx }
 
 func (s *BasicSession) TracksDDLUndo() bool { return s.inTx || s.autocommitUndoScope }
 
-func (s *BasicSession) IsReadOnlyTxn() bool    { return s.txnReadOnly }
-func (s *BasicSession) SetReadOnlyTxn(v bool)  { s.txnReadOnly = v }
+func (s *BasicSession) IsReadOnlyTxn() bool   { return s.modes.readOnly }
+func (s *BasicSession) SetReadOnlyTxn(v bool) { s.modes.readOnly, s.modes.readOnlySet = v, true }
 
 func (s *BasicSession) CurrentTransaction() (transam.Transaction, transam.Snapshot, bool) {
 	if !s.inTx {
@@ -200,6 +193,7 @@ func (s *BasicSession) BeginExplicitTransaction(tx transam.Transaction, snap tra
 	s.tx = tx
 	s.snap = snap.Clone()
 	s.inTx = true
+	s.modes = xactModes{}
 	s.cmdCounter.Reset() // M0129-S8.3: fresh command counter per transaction
 	s.comboCIDs.Reset()
 	// MyXactFlags is per transaction (StartTransaction clears it); the
@@ -322,6 +316,7 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.tx = transam.Transaction{}
 	s.snap = transam.Snapshot{}
 	s.inTx = false
+	s.modes = xactModes{}
 	s.pendingDDL = nil
 	s.savepointUndos = nil
 	s.cursorCloses = nil
@@ -848,9 +843,19 @@ func (s *BasicSession) AdoptCatalogUndos(prior *BasicSession) {
 }
 
 // RecordCursorClose queues fn, which closes a cursor declared in the current
-// (sub)transaction, for when that is rolled back. M0146-0205.
-func (s *BasicSession) RecordCursorClose(fn func()) {
-	s.cursorCloses = append(s.cursorCloses, savepointUndo{depth: s.SavepointDepth(), fn: fn})
+// (sub)transaction, for when that is rolled back. forget is to be called when the
+// cursor has been closed before. M0146-0205.
+func (s *BasicSession) RecordCursorClose(fn func()) (forget func()) {
+	c := &savepointUndo{depth: s.SavepointDepth(), fn: fn}
+	s.cursorCloses = append(s.cursorCloses, c)
+	return func() {
+		for i := len(s.cursorCloses) - 1; i >= 0; i-- {
+			if s.cursorCloses[i] == c {
+				s.cursorCloses = slices.Delete(s.cursorCloses, i, i+1)
+				return
+			}
+		}
+	}
 }
 
 // runCursorClosesToDepth closes the cursors declared at savepoint depth >=
@@ -858,8 +863,10 @@ func (s *BasicSession) RecordCursorClose(fn func()) {
 // AtSubAbort_Portals do: an open cursor pins a page of the relation it reads,
 // and the undo of a TRUNCATE could not discard that page.
 func (s *BasicSession) runCursorClosesToDepth(depth int) {
-	var keep []savepointUndo
-	for _, c := range s.cursorCloses {
+	var keep []*savepointUndo
+	closes := s.cursorCloses
+	s.cursorCloses = nil // the functions forget theirs
+	for _, c := range closes {
 		if c.depth >= depth {
 			c.fn()
 		} else {

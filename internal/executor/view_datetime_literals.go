@@ -120,7 +120,8 @@ func (r *literalRewriter) value(typ, text string) (string, bool) {
 		if typ == "interval" {
 			return parser.PinIntervalBody(text, strings.EqualFold(settings.IntervalStyle, "sql_standard")), true
 		}
-		return canonicalDateTimeLiteral(typ, text, settings)
+		out, _, _, ok := canonicalDateTimeLiteral(typ, text, settings)
+		return out, ok
 	}
 	out, ok, err := inputLiteral(&c, typ, text, 0)
 	return out, ok && err == nil

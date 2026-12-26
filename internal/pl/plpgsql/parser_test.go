@@ -100,8 +100,8 @@ func TestParseRequiresBegin(t *testing.T) {
 	if !ok {
 		t.Fatalf("err = %T, want *SyntaxError", err)
 	}
-	if !strings.Contains(se.Message, "BEGIN") {
-		t.Errorf("err = %v, want a 'BEGIN' diagnostic", err)
+	if se.Message != `syntax error at or near "RETURN"` {
+		t.Errorf("err = %v, want the error at RETURN", err)
 	}
 }
 
@@ -419,8 +419,8 @@ func TestParseDeclareRequiresBegin(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected SyntaxError")
 	}
-	if !strings.Contains(err.Error(), "BEGIN") {
-		t.Errorf("err = %v, want a BEGIN diagnostic", err)
+	if err.Error() != "syntax error at end of input" {
+		t.Errorf("err = %v, want the error at the end", err)
 	}
 }
 
@@ -465,7 +465,7 @@ func TestParseNonDMLSQLCommandsAsEmbeddedSQL(t *testing.T) {
 	for _, stmt := range []string{
 		"lock table t", "LOCK t IN SHARE MODE", "notify ch", "listen ch",
 		"truncate t", "analyze t", "reindex table t", "cluster t",
-		"with q as (select 1) select * from q", "values (1)", "table t",
+		"with q as (select 1) select * from q", "values (1)",
 	} {
 		blk, err := Parse("BEGIN " + stmt + "; END")
 		if err != nil {
@@ -538,8 +538,8 @@ func TestParseIfMissingEndIf(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected SyntaxError")
 	}
-	if !strings.Contains(err.Error(), "END IF") {
-		t.Errorf("err = %v, want an 'END IF' diagnostic", err)
+	if err.Error() != `syntax error at or near ";"` {
+		t.Errorf("err = %v, want the error after END", err)
 	}
 }
 

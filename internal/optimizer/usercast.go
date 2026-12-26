@@ -1007,3 +1007,11 @@ func castCallArgs(cat catalog.Catalog, pos int, name parser.ObjectName, args []p
 	}
 	return out, nil
 }
+
+// AnonymousRow is the elements of a ROW constructor.
+func AnonymousRow(e Expr) ([]Expr, bool) {
+	if r, ok := e.(*RowExpr); ok && r.RowTypeOID != 0 {
+		return nil, false
+	}
+	return anonymousRowElems(e)
+}

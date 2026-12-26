@@ -349,3 +349,14 @@ func OperandsNeedCasts(op parser.OpCode, l, r Expr) bool {
 	to := mixedOperandType(scalarTypeName(l), scalarTypeName(r))
 	return to != "" && (isDateTimeComparison(op) || to == "float8")
 }
+
+// NewArithmetic is a built-in operator, with the type that the executor checks for overflow.
+func NewArithmetic(op parser.OpCode, l, r Expr) *BinaryOp {
+	node := &BinaryOp{Op: op, Left: l, Right: r}
+	switch op {
+	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod,
+		parser.OpBitAnd, parser.OpBitOr, parser.OpBitXor, parser.OpBitShiftLeft, parser.OpBitShiftRight:
+		node.ResultType = exprType(node).Name
+	}
+	return node
+}

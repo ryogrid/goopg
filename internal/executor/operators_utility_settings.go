@@ -67,17 +67,14 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		if stmt.Local && o.ctx.RoutineDepth == 0 && o.ctx.InTransactionBlock != nil && !o.ctx.InTransactionBlock() {
 			o.ctx.AddWarningWithHint("25P01", SetLocalOutsideBlockMessage, "")
 		}
-		// transaction_read_only is the current transaction's XactReadOnly,
-		// not a stored setting (check_transaction_read_only). M0149-0009a.
-		if strings.EqualFold(stmt.Name, "transaction_read_only") {
-			ro := !stmt.Default && gucBoolOn(stmt.Value)
-			if !stmt.Default && !gucBoolOn(stmt.Value) && !isGucBoolOff(stmt.Value) {
-				return nil, &ExecError{Code: "22023", Message: fmt.Sprintf("parameter %q requires a Boolean value", "transaction_read_only")}
-			}
+		if IsXactSetting(stmt.Name) {
 			if stmt.Default {
-				ro = DefaultXactReadOnly(o.ctx)
+				return nil, &ExecError{Code: "55P02", Message: fmt.Sprintf("parameter \"%s\" cannot be reset", strings.ToLower(stmt.Name))}
 			}
-			return nil, setTransactionReadOnly(o.ctx, ro)
+			if _, err := setXactSetting(o.ctx, stmt.Name, stmt.Value); err != nil {
+				return nil, err
+			}
+			return nil, EOF
 		}
 		// GUC_NOT_WHILE_SEC_REST (guc.c set_config_option): role and
 		// session_authorization cannot change inside a security-definer
@@ -189,6 +186,9 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 				o.ctx.ResetAllSettings()
 			}
 			return nil, EOF
+		}
+		if IsXactSetting(stmt.Name) {
+			return nil, &ExecError{Code: "55P02", Message: fmt.Sprintf("parameter \"%s\" cannot be reset", strings.ToLower(stmt.Name))}
 		}
 		// GUC_NOT_WHILE_SEC_REST (guc.c set_config_option): role and
 		// session_authorization cannot change inside a security-definer
