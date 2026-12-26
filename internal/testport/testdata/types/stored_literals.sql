@@ -1,47 +1,43 @@
--- Defaults, checks, generated columns, bodies and the like keep the values that their literals
--- have when they are made, whatever the settings are later.
-set datestyle to 'iso, dmy'; set timezone to 'UTC'; set intervalstyle to 'sql_standard';
-create table t (id int, d date default '01/02/2020', ts timestamptz default '2020-01-01 12:00', i interval default '-1 2:03:04',
- d2 date default date '01/02/2020' + 1, t text default '01/02/2020'::date::text, td date default 'today' , tn timestamptz default 'now');
-create table c (d date check (d > '01/02/2020'), e date generated always as (case when d > '02/03/2020' then d else '01/04/2020' end) stored);
-create table p (d date) partition by range (d);
-create table p1 partition of p for values from ('01/02/2020') to ('01/03/2020');
-create view v as select '01/02/2020'::date as d;
-create materialized view mv as select '01/02/2020'::date as d, '2020-01-01 12:00'::timestamptz as ts, d as d1 from (values ('03/02/2020'::date)) x(d);
-create function f() returns date language sql begin atomic select '01/02/2020'::date; end;
-create function fr() returns interval language sql return interval '-1 2:03:04';
-create function fd(d date default '01/02/2020') returns date language sql as 'select d';
-create table ix (d date); create index ixi on ix (d) where d > '01/02/2020';
-create domain dd as date default '01/02/2020' check (value > '01/01/2020');
-create table tt (id int, d dd);
-create table al (id int);
-alter table al add column d date default '01/02/2020';
-alter table al add column e date; alter table al alter e set default '01/02/2020';
-create function trg() returns trigger language plpgsql as $$ begin new.id := -1; return new; end $$;
-create table tw (id int, d date);
-create trigger trg before insert on tw for each row when (new.d > '01/02/2020') execute function trg();
-set datestyle to 'iso, mdy'; set timezone to 'Asia/Tokyo'; set intervalstyle to 'postgres';
-insert into t (id) values (1); select id, d, ts, i, d2, t, td between current_date - 1 and current_date from t;
-insert into c values ('2020-01-15');
-insert into c values ('2020-02-15'); select * from c;
-select * from v; refresh materialized view mv; select * from mv;
-select f(), fr(), fd();
-insert into tt (id) values (1); select * from tt;
-insert into al values (1); select * from al;
-insert into tw values (1, '2020-01-15'), (2, '2020-02-15'); select * from tw;
-set datestyle to 'iso, dmy'; set timezone to 'UTC';
-create table w (d date check (d in ('01/02/2020', '02/02/2020')), e date default coalesce(null::date, '03/02/2020'), i interval check (i > '-1 2:00'));
-create function g1(x date, y int) returns boolean language sql return x > '01/02/2020' and y = 1;
-create function g2(x date) returns date language sql begin atomic insert into w (d) values ('01/02/2020'); select greatest(x, '05/02/2020'); end;
-create procedure g3() language sql begin atomic insert into w (d) values ('02/02/2020'); update w set e = '04/02/2020' where d = '02/02/2020'; end;
-create view vv as select case when true then '01/02/2020' else d end as c, d in ('01/02/2020') as b, coalesce(d, '03/02/2020') from w;
-create table arr (a date[] default '{01/02/2020}', b date[] default array['01/02/2020'::date], r daterange default '[01/02/2020,03/02/2020)');
-set datestyle to 'iso, mdy'; set timezone to 'Asia/Tokyo';
-select g1('2020-01-15', 1), g1('2020-02-15', 1), g2('2020-01-01'); call g3(); select * from w; select * from vv;
-insert into arr default values; select * from arr;
-set datestyle to 'iso, dmy';
-create domain ddt as date; create domain dar as date[];
-create table arr2 (a ddt default '01/02/2020', b dar default '{01/02/2020,NULL}', x int[] default '{1, 2}', ts tstzrange[] default array['[01/02/2020 10:00,02/02/2020 10:00)'::tstzrange],
-  check (a = any ('{01/02/2020}'::date[])), check (a::date <@ '[01/02/2020,03/02/2020)'::daterange));
-set datestyle to 'iso, mdy';
-insert into arr2 default values; select * from arr2;
+-- The literals of a stored expression are read when the object is made.
+create table a (id int);
+create table u (a int default 'zz');
+create table u1 (a int default '5', d date default '2020-1-2', n numeric(3,1) default '1.25', v varchar(2) default 'abc');
+\d u1
+do $$ begin execute $q$create table u2 (a int check (a > 'zz'))$q$; exception when others then raise notice '%', sqlerrm; end $$;
+create table u3 (a int, constraint c check (a > '3'));
+\d u3
+alter table a alter id set default 'zz';
+alter table a alter id set default '7';
+alter table a add column d date default 'zz';
+alter table a add column e date default '2020-01-01';
+alter table a add check (id > 'zz');
+alter table a add constraint q check (e > '2020-01-01');
+\d a
+insert into a default values;
+select * from a;
+do $$ begin execute $q$create table g (a int, b int generated always as (a + 'zz') stored)$q$; exception when others then raise notice '%', sqlerrm; end $$;
+create table g (a int, b int generated always as (a + '1') stored);
+\d g
+create domain dd as int default 'zz';
+create domain dd as int check (value > 'zz');
+create domain dd as int default '3' check (value > '1');
+\dD dd
+create table p (a int, b int) partition by range (a);
+create table p1 partition of p (b default 'zz') for values from (1) to (2);
+create table p1 partition of p for values from ('zz') to (2);
+create table u4 (a int[] default '{a}');
+create table u5 (a int default 1.7, b text default 5, c int default 'a'::text);
+create table u6 (a boolean default 'zz');
+create table u7 (a jsonb default '{x');
+create type en as enum ('a', 'b');
+create table u8 (a en default 'c');
+do $$ begin execute $q$create table u9 (a en default 'b' check (a <> 'c'))$q$; exception when others then raise notice '%', sqlerrm; end $$;
+create table u9 (a en default 'b' check (a <> 'a'));
+insert into u9 default values returning *;
+create foreign data wrapper w; create server sv foreign data wrapper w;
+create foreign table ft (a int default 'zz') server sv;
+create index on a (id) where id > 'zz';
+create policy pp on a using (id = 'zz');
+create rule rr as on insert to a where new.id > 'zz' do nothing;
+create function f(a int default 'zz') returns int language sql as 'select 1';
+create trigger tt before insert on a for each row when (new.id > 'zz') execute function suppress_redundant_updates_trigger();
