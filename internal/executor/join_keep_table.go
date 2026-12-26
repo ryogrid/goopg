@@ -47,12 +47,23 @@ func (o *joinOp) keepsTable() bool {
 		return false
 	}
 	if o.stableBuild == 0 {
-		build := o.plan.Right
+		pairs := o.plan.HashKeys
+		if len(pairs) == 0 {
+			pairs = []optimizer.JoinKeyPair{{Left: o.plan.LeftKey, Right: o.plan.RightKey}}
+		}
+		// PostgreSQL's Hash node has the keys, so that a parameter in them counts, too.
+		build, keys := o.plan.Right, make([]optimizer.Expr, len(pairs))
 		if o.hashBuildIsLeft() {
 			build = o.plan.Left
 		}
+		for i, k := range pairs {
+			if keys[i] = k.Right; o.hashBuildIsLeft() {
+				keys[i] = k.Left
+			}
+		}
+		hashed := &optimizer.Project{Child: build, Targets: keys}
 		o.stableBuild = -1
-		if repeatsForRescan(build) && !optimizer.PlanHasOuterRef(build) && !optimizer.PlanReadsParams(build) {
+		if repeatsForRescan(build) && !optimizer.PlanHasOuterRef(hashed) && !optimizer.PlanReadsParams(hashed) {
 			o.stableBuild = 1
 		}
 	}
