@@ -102,6 +102,10 @@ func CheckDefault(cat catalog.Catalog, e Expr, col *catalog.Column) error {
 	if col.Type.Name == "" {
 		return nil
 	}
+	if lit := openLiteral(e); lit != nil && col.Type.Name == "interval" { // interval_in reads '3 4' by the fields
+		_, _, err := newLiteralTyper(cat).input(col.Type, lit)
+		return err
+	}
 	if openLiteral(e) != nil { // the length is applied when the default is used
 		t := newLiteralTyper(cat)
 		return t.coerce(&e, t.c.TypeOID(col.Type))

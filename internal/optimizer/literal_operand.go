@@ -17,7 +17,7 @@ import (
 // InputLiteral runs the input function of a type for a literal and gives the text
 // of its output function. The error is a *PlanError; ok is false for a type whose
 // literals the executor cannot read. The executor registers it.
-var InputLiteral func(env partition.Env, typ, text string, pos int) (out string, ok bool, err error)
+var InputLiteral func(env partition.Env, typ catalog.Type, text string, pos int) (out string, ok bool, err error)
 
 // literalTyper gives the untyped literals of a statement their types, as
 // coerce_type (parse_coerce.c) does during parse analysis: a value that the type
@@ -212,7 +212,7 @@ func (t literalTyper) coerce(e *Expr, typ uint32) error {
 		*e = &TypedStringLit{pos: lit.pos, Type: name, Value: lit.Value}
 		return nil
 	}
-	text, ok, err := t.input(name, lit)
+	text, ok, err := t.input(catalog.Type{Name: name}, lit)
 	if err != nil || !ok {
 		return err
 	}
@@ -246,7 +246,7 @@ func (t literalTyper) coerce(e *Expr, typ uint32) error {
 }
 
 // input reads the literal as a value of the type.
-func (t literalTyper) input(name string, lit *StringConst) (string, bool, error) {
+func (t literalTyper) input(typ catalog.Type, lit *StringConst) (string, bool, error) {
 	im := catalog.BaseInMemory(t.cat)
 	if im == nil || InputLiteral == nil || PruneEnv == nil {
 		return "", false, nil
@@ -255,7 +255,7 @@ func (t literalTyper) input(name string, lit *StringConst) (string, bool, error)
 	if st := planStateOf(t.cat); st != nil && st.settings.DateStyle != "" {
 		settings = st.settings
 	}
-	text, ok, err := InputLiteral(PruneEnv(im, settings), name, lit.Value, lit.pos)
+	text, ok, err := InputLiteral(PruneEnv(im, settings), typ, lit.Value, lit.pos)
 	if pe, isPlan := err.(*PlanError); isPlan {
 		pe.literal = true
 	}
@@ -282,7 +282,7 @@ func coerceListLiterals(cat catalog.Catalog, in *InExpr) error {
 		if elem == nil || elem.Array == 0 || elem.Subscript == 'a' {
 			return nil
 		}
-		text, ok, err := t.input(t.c.GoopgTypeName(elem.OID)+"[]", lit)
+		text, ok, err := t.input(catalog.Type{Name: t.c.GoopgTypeName(elem.OID), IsArray: true}, lit)
 		if err == nil && ok && !castTargetTakesStringLiteral(elem.Name) {
 			c := *lit
 			c.Value = text

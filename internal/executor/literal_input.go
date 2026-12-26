@@ -15,25 +15,24 @@ func init() { optimizer.InputLiteral = inputLiteral }
 
 // inputLiteral is optimizer.InputLiteral. The text is in the ISO style, which
 // reads the same under every DateStyle.
-func inputLiteral(env partition.Env, typ, text string, pos int) (out string, ok bool, err error) {
+func inputLiteral(env partition.Env, typ catalog.Type, text string, pos int) (out string, ok bool, err error) {
 	defer func() {
 		if recover() != nil {
 			out, ok, err = "", false, nil // the plan evaluates the literal
 		}
 	}()
-	elem, isArray := strings.CutSuffix(typ, "[]")
-	if trimmed := strings.TrimSpace(text); isArray && !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+	if trimmed := strings.TrimSpace(text); typ.IsArray && !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
 		return "", false, &optimizer.PlanError{Pos: pos, Code: "22P02", Message: fmt.Sprintf("malformed array literal: %q", text),
 			Detail: `Array value must start with "{" or dimension information.`}
 	}
-	if typ == "inet" || typ == "cidr" {
-		out, e := normalizeInetCidrText(text, typ == "cidr")
+	if !typ.IsArray && (typ.Name == "inet" || typ.Name == "cidr") {
+		out, e := normalizeInetCidrText(text, typ.Name == "cidr")
 		if e != nil {
 			return "", false, &optimizer.PlanError{Pos: pos, Code: e.Code, Message: e.Message, Detail: e.Detail}
 		}
 		return out, true, nil
 	}
-	d, err := typedFieldInput(env.(*Context), catalog.Type{Name: elem, IsArray: isArray}, text, pos)
+	d, err := typedFieldInput(env.(*Context), typ, text, pos)
 	if e, isExec := err.(*ExecError); isExec {
 		switch {
 		case strings.HasPrefix(e.Code, "0A"), strings.HasPrefix(e.Code, "XX"), e.Code == "":

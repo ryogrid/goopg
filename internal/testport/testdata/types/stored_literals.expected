@@ -155,3 +155,64 @@ create trigger tt before insert on a for each row when (new.id > 'zz') execute f
 ERROR:  invalid input syntax for type integer: "zz"
 LINE 1: ...tt before insert on a for each row when (new.id > 'zz') exec...
                                                              ^
+-- the fields of an interval type say how its default is read
+create domain dv1 as interval day to hour default '3 4';
+CREATE DOMAIN
+create table ivd(a interval day to hour default '3 4', b interval default interval '3 4' day to hour, c interval default '3 4:5', d interval(2) default '1.236', e interval hour default interval '1:2:3' hour to minute, f interval minute to second default '1:2');
+CREATE TABLE
+insert into ivd default values; select * from ivd;
+INSERT 0 1
+        a        |        b        |        c        |      d      |    e     |    f     
+-----------------+-----------------+-----------------+-------------+----------+----------
+ 3 days 04:00:00 | 3 days 04:00:00 | 3 days 04:05:00 | 00:00:01.24 | 01:00:00 | 00:01:02
+(1 row)
+
+alter table ivd alter a set default '5 6';
+ALTER TABLE
+insert into ivd default values; select a from ivd;
+INSERT 0 1
+        a        
+-----------------
+ 3 days 04:00:00
+ 5 days 06:00:00
+(2 rows)
+
+select '3 4'::interval day to hour;
+    interval     
+-----------------
+ 3 days 04:00:00
+(1 row)
+
+create table ivx(a interval day to hour default 'x');
+ERROR:  invalid input syntax for type interval: "x"
+LINE 1: create table ivx(a interval day to hour default 'x');
+                                                        ^
+create table ivx(a interval hour default '3 4 5');
+ERROR:  invalid input syntax for type interval: "3 4 5"
+LINE 1: create table ivx(a interval hour default '3 4 5');
+                                                 ^
+create table ivx(a interval[] default '{1 day}', b interval day to hour[] default '{3 4}', c interval(1) default 'now');
+ERROR:  invalid input syntax for type interval: "3 4"
+LINE 1: ...fault '{1 day}', b interval day to hour[] default '{3 4}', c...
+                                                             ^
+create domain dvx as interval minute default 'y';
+ERROR:  invalid input syntax for type interval: "y"
+LINE 1: create domain dvx as interval minute default 'y';
+                                                     ^
+create function fi(a interval day to hour default '3 4') returns interval language sql as 'select a'; select fi();
+ERROR:  invalid input syntax for type interval: "3 4"
+LINE 1: create function fi(a interval day to hour default '3 4') ret...
+                                                          ^
+ERROR:  function fi() does not exist
+LINE 1: select fi();
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+alter table ivd alter a set default 'z';
+ERROR:  invalid input syntax for type interval: "z"
+create table icp(a interval day to hour, b interval(1)); select '("3 4","1.26")'::icp;
+CREATE TABLE
+              icp               
+--------------------------------
+ ("3 days 04:00:00",00:00:01.3)
+(1 row)
+
