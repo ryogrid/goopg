@@ -4978,8 +4978,7 @@ func (p *parser) parseColumnType() (ColumnType, error) {
 		if err != nil {
 			return ColumnType{}, err
 		}
-		ct.Schema = ct.Name
-		ct.Name = identText(second)
+		ct.Schema, ct.Name = sqlkeywords.QualifyTypeName(ct.Name, identText(second))
 	} else {
 		ct.Name = p.parseMultiWordTypeName(ct.Name)
 	}

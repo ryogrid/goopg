@@ -281,6 +281,7 @@ func mergeCharge(a, b InitPlanCharge) InitPlanCharge {
 	if a.perms == nil {
 		a.perms = b.perms
 	}
+	a.dropped = mergeDroppedCTEs(a.dropped, b.dropped)
 	return a
 }
 

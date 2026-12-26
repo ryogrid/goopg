@@ -494,6 +494,12 @@ jb #>> '{a,b}' = 'x'
 jb #> '{a,b}' IS NOT NULL
 jsonb_typeof(jb) = 'object'
 jsonb_array_length(jb) = 1
+jb['a'] = '1'
+jb['a'][1] = '1'
+jb[t][c1] IS NULL
+jb[t || 'x'] = '1'
+jb['a'::varchar] = '1'
+(jb->'a')['b'] = '1'
 e = 'foo'
 e = 'it''s'
 e = 'foo'::user_enum

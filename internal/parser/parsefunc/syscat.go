@@ -18,6 +18,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // Unresolved is the panic of Fail.
@@ -525,6 +526,9 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 	mem := c.mem
 	if schema != "" && !catalog.IsTempSchemaName(schema) {
 		mem = mem.ForSession("") // a temporary type of the name hides the one asked for
+	}
+	if schema != "" && sqlkeywords.IsBuiltinTypeName(name) {
+		mem = mem.ByBareTypeName()
 	}
 	found, pos, ambiguous := uint32(0), 0, false
 	add := func(oid, array uint32, in string) {

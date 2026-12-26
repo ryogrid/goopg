@@ -116,8 +116,14 @@ type TableOidExpr struct {
 	// SourceTableIdx is the relation, as in ColumnRef: 1 is the target of UPDATE
 	// and DELETE.
 	SourceTableIdx int16
-	// Old says that it is old.tableoid, that of a row's partition before it moved.
-	Old bool
+	// OldNew is 1 for old.tableoid of RETURNING, that of a row's partition before it
+	// moved, and 2 for new.tableoid. They are NULL if there is no such row.
+	OldNew int
+	// Level is that of an OuterColumnRef, and 0 for a relation of this query.
+	Level int
+	// Returned says that it is the changed row's in RETURNING, also in a sublink. Its
+	// table is a partition or child of the target, which only the executor knows.
+	Returned bool
 }
 
 func (e *TableOidExpr) Pos() int { return e.pos }
@@ -2338,6 +2344,10 @@ type WindowFunc struct {
 	// the ordinary-aggregate accumulator (precision-sensitive sum/avg
 	// formatting for float4/float8 inputs).
 	InputType catalog.Type
+	// UserAgg is the aggregate that a user created, or nil; ExplicitArray as in
+	// AggregateCall.
+	UserAgg       *catalog.UserAggregate
+	ExplicitArray bool
 }
 
 func (w WindowFunc) Pos() int { return w.pos }
@@ -3141,8 +3151,8 @@ type UnnestCol struct {
 	CastType string // cast each element to this type (e.g. "int4"), empty=no cast. M0097-0035.
 	// Wrapped: see SrfCol.Wrapped. M0118-0008.
 	Wrapped bool
-	// FuncName is the SQL function the unnest stands in for: string_to_table
-	// is unnest(string_to_array(...)), and EXPLAIN prints it under its own
+	// FuncName is the SQL function the unnest stands in for (splitTableFunc):
+	// string_to_table is unnest(string_to_array(...)), and EXPLAIN prints it under its own
 	// name with ArrExpr's arguments. "" for a plain unnest. M0149-0001h1a78f.
 	FuncName string
 	// ExplicitCast marks a CastType the SQL wrote over the unnest that
@@ -3866,6 +3876,27 @@ type Merge struct {
 	Returning       []Expr // RETURNING expressions (nil if absent)
 	ReturningSchema Schema // output schema when Returning != nil
 	OldNewAt        int    // as Insert.OldNewAt
+	// CheckRole is Insert.CheckRole.
+	CheckRole    uint32
+	CheckRoleSet bool
+}
+
+// TargetCondition is what a row of a partitioned target has to meet to be changed:
+// the condition of a view, and ON unless rows that do not match are changed too.
+func (n *Merge) TargetCondition() Expr {
+	if n.Target.PartitionMethod == "" {
+		return nil
+	}
+	if slices.ContainsFunc(n.Clauses, func(c *MergeWhenClause) bool { return !c.Matched && c.BySource }) {
+		return n.TargetQual
+	}
+	var conds []Expr
+	for _, e := range []Expr{n.TargetQual, n.On} {
+		if e != nil {
+			conds = append(conds, e)
+		}
+	}
+	return combineAnd(conds)
 }
 
 // UpdateAction and DeleteAction are the UPDATE of a WHEN clause, and the DELETE,

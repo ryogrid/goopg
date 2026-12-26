@@ -1096,6 +1096,20 @@ func exprHasWindowFunc(e parser.Expr) bool {
 	return exprHasCall(e, func(fc *parser.FuncCall) bool { return fc.Over != nil })
 }
 
+// noWindowFunc is the error for a window function in e, with its position.
+func noWindowFunc(e parser.Expr, message string) error {
+	var at *parser.FuncCall
+	if e == nil || !exprHasCall(e, func(fc *parser.FuncCall) bool {
+		if fc.Over != nil {
+			at = fc
+		}
+		return at != nil
+	}) {
+		return nil
+	}
+	return analyzeError(at.Pos(), "42P20", message)
+}
+
 // builtinSRFNames lists the set-returning functions goopg recognizes without
 // a catalog lookup. Mirrors internal/executor/operators_ddl_partition.go's
 // isBuiltinSRF (a sibling list, not importable here — executor imports
@@ -1188,8 +1202,6 @@ func exprHasCall(e parser.Expr, match func(*parser.FuncCall) bool) bool {
 		return any(x.Left, x.Right)
 	case *parser.LikeEscapePattern:
 		return any(x.Pattern, x.Escape)
-	case *parser.SimilarToPattern:
-		return any(x.Left, x.Pattern)
 	case *parser.RowExpr:
 		return any(x.Elems...)
 	case *parser.ArraySubscriptExpr:
@@ -2005,9 +2017,30 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 }
 
 func analyzeWindowFuncCall(x *parser.FuncCall, ctx *scope) (catalog.Type, error) {
+	for _, a := range x.Args {
+		if err := noWindowFunc(a, "window function calls cannot be nested"); err != nil {
+			return catalog.Type{}, err
+		}
+	}
+	if err := noWindowFunc(x.Filter, "window functions are not allowed in FILTER"); err != nil {
+		return catalog.Type{}, err
+	}
 	name := strings.ToLower(x.Name.Name)
 	var retType catalog.Type
+	if cat := scopeCatalog(ctx); cat != nil && len(cat.UserAggregatesNamed(x.Name)) > 0 {
+		name = "" // the planner looks it up by the argument types
+	}
 	switch name {
+	case "":
+		for _, e := range append(slices.Clone(x.Args), x.Filter) {
+			if e == nil {
+				continue
+			}
+			if _, err := analyzeExpr(e, ctx); err != nil {
+				return catalog.Type{}, err
+			}
+		}
+		retType = catalog.Type{Name: "unknown"}
 	case "row_number", "rank", "dense_rank":
 		if x.Star || x.Distinct || len(x.Args) != 0 {
 			return catalog.Type{}, analyzeError(x.Pos(), "42601", fmt.Sprintf("window function %s() does not accept arguments, DISTINCT, or * in v0", name))
@@ -2186,9 +2219,8 @@ func analyzeWindowDef(def *parser.WindowDef, ctx *scope) error {
 		exprs = append(exprs, sb.Expr)
 	}
 	for _, e := range exprs {
-		var nested *parser.FuncCall
-		if exprHasCall(e, func(fc *parser.FuncCall) bool { nested = fc; return fc.Over != nil }) {
-			return analyzeError(nested.Pos(), "42P20", "window functions are not allowed in window definitions")
+		if err := noWindowFunc(e, "window functions are not allowed in window definitions"); err != nil {
+			return err
 		}
 		if _, err := analyzeExpr(e, ctx); err != nil {
 			return err

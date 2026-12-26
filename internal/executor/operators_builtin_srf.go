@@ -19,6 +19,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -27,6 +28,12 @@ type builtinSRFFunc func(ctx *Context, args []Datum) ([]Row, error)
 var builtinSRFFuncs = map[string]builtinSRFFunc{
 	"pg_ls_dir":    pgLsDir,
 	"pg_stat_file": pgStatFile,
+
+	"pg_ls_tmpdir": pgLsTmpdir,
+	"pg_ls_waldir": func(ctx *Context, _ []Datum) ([]Row, error) { return lsDirFiles(ctx, "pg_wal", false) },
+	"pg_ls_archive_statusdir": func(ctx *Context, _ []Datum) ([]Row, error) {
+		return lsDirFiles(ctx, "pg_wal/archive_status", true)
+	},
 
 	"generate_subscripts": generateSubscripts,
 
@@ -289,6 +296,53 @@ func pgLsDir(ctx *Context, args []Datum) ([]Row, error) {
 	}
 	for _, n := range names {
 		rows = append(rows, Row{NewStringDatum(n)})
+	}
+	return rows, nil
+}
+
+// pgLsTmpdir is pg_ls_tmpdir_noargs and pg_ls_tmpdir_1arg.
+func pgLsTmpdir(ctx *Context, args []Datum) ([]Row, error) {
+	spc := catalog.DefaultTablespaceOID
+	if len(args) == 1 {
+		spc = uint32(args[0].Int)
+		im, ok := underlyingInMemory(ctx.Catalog)
+		if ok && !im.TablespaceExists(spc) {
+			return nil, &ExecError{Code: "42704", Message: fmt.Sprintf("tablespace with OID %d does not exist", spc)}
+		}
+	}
+	return lsDirFiles(ctx, file.TablespaceDir("", spc, misc.TablespaceVersionDirectory), true)
+}
+
+// lsDirFiles is pg_ls_dir_files: the regular files of a directory below the data
+// directory, without the hidden ones.
+func lsDirFiles(ctx *Context, dir string, missingOK bool) ([]Row, error) {
+	f, err := os.Open(filepath.Join(ctx.DataDir, dir))
+	if err != nil {
+		if missingOK && errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fileAccessError("could not open directory", dir, err)
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return nil, fileAccessError("could not read directory", dir, err)
+	}
+	var rows []Row
+	for _, n := range names {
+		if strings.HasPrefix(n, ".") {
+			continue
+		}
+		fi, err := os.Stat(filepath.Join(ctx.DataDir, dir, n))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // deleted meanwhile
+		}
+		if err != nil {
+			return nil, fileAccessError("could not stat file", dir+"/"+n, err)
+		}
+		if fi.Mode().IsRegular() {
+			rows = append(rows, Row{NewStringDatum(n), NewIntDatum(fi.Size()), NewTimestampTZDatum(fi.ModTime().Truncate(time.Second))})
+		}
 	}
 	return rows, nil
 }

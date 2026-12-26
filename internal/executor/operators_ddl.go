@@ -26,6 +26,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/pl/plpgsql"
 	"github.com/goopg/goopg/internal/storage"
@@ -3804,7 +3805,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	if checkName.Schema == "" && !s.Temporary {
 		checkName.Schema = "public"
 	}
-	if _, exists := o.ctx.Catalog.LookupTable(checkName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
+	if o.relationTaken(checkName) {
 		if s.IfNotExists {
 			o.ctx.AddNoticeFields("42P07", fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name), "", "")
 			return nil
@@ -6438,7 +6439,8 @@ func resultColumnType(t catalog.Type) catalog.Type {
 }
 
 // declareResultDomains gives the columns made from a result that are of a domain its
-// base type, as columns declared with one have it.
+// base type, as columns declared with one have it, and those of a table's row type
+// the OID of that type.
 func (o *ddlOp) declareResultDomains(cols []catalog.Column) {
 	im, ok := underlyingInMemory(o.ctx.Catalog)
 	if !ok {
@@ -6452,6 +6454,16 @@ func (o *ddlOp) declareResultDomains(cols []catalog.Column) {
 		if d, ok := im.LookupDomain(c.Type.Name, o.ctx.CurrentDatabaseOid); ok {
 			if base, ok := im.DomainBaseType(c.Type.Name, o.ctx.CurrentDatabaseOid); ok {
 				c.Type, c.DeclaredTypeName = domainColumnType(c.Type, base), im.DomainReference(d)
+			}
+			continue
+		}
+		if c.Type.RowTypeOID == 0 && im.UserTypeOID(c.Type.Name, o.ctx.CurrentDatabaseOid) == 0 {
+			schema, rel, ok := strings.Cut(c.Type.Name, ".")
+			if !ok {
+				schema, rel = "", c.Type.Name
+			}
+			if tbl, ok := ctxPlanCatalog(o.ctx).LookupTable(parser.ObjectName{Schema: schema, Name: rel}, ctxSeqDBOid(o.ctx)); ok {
+				c.Type.RowTypeOID = tbl.RowTypeOID
 			}
 		}
 	}
@@ -7409,6 +7421,8 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	if !s.OrReplace {
 		if existing, ok := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok && existing.View == nil {
 			return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
+		} else if !ok && o.relationTaken(s.Name) {
+			return relationExists(s.Name.Name)
 		}
 	}
 	// Compute the column count + names. Use planSchema (which expands
@@ -8233,11 +8247,12 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	}
 	s.Predicate, _ = bindTreeNames(o.ctx, s.Predicate, "", tableScope("", tbl.Name, tbl.Columns))
 	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
-	if _, exists := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
+	if o.relationTaken(idxName) {
 		if s.IfNotExists {
+			o.ctx.AddNoticeFields("42P07", fmt.Sprintf("relation \"%s\" already exists, skipping", name), "", "")
 			return nil
 		}
-		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", idxName.Name)}
+		return relationExists(name)
 	}
 	if s.OpClassWithOptions != "" {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
@@ -10496,7 +10511,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				return nil
 			}
 			if im, ok := underlyingInMemory(o.ctx.Catalog); ok && !tbl.IsSequence {
-				r := typeRenamer{old: tbl.Name, new: newName, row: tbl.RowTypeOID, byName: ownsRowType(im, tbl, ctxSeqDBOid(o.ctx))}
+				r := typeRenamer{old: tbl.Name, new: newName, schema: cmpOrPublic(tbl.Schema), row: tbl.RowTypeOID, byName: ownsRowType(im, tbl, ctxSeqDBOid(o.ctx))}
 				if err := o.renameType(im, r, rename); err != nil {
 					return err
 				}
@@ -20068,7 +20083,7 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 	seqObjName := s.Name
 	seqObjName.Schema = o.explicitSchema(seqObjName.Schema)
 	seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-	if LookupSequence(name, seqDBOid) != nil && s.IfNotExists {
+	if s.IfNotExists && (LookupSequence(name, seqDBOid) != nil || o.relationTaken(seqObjName)) {
 		o.ctx.AddNotice(fmt.Sprintf("relation %q already exists, skipping", s.Name.Name))
 		return nil
 	}
@@ -20090,6 +20105,9 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 		if owner, err = o.validateSeqOwnedBy(s.Pos(), name, s.OwnedBy); err != nil {
 			return err
 		}
+	}
+	if o.relationTaken(seqObjName) {
+		return relationExists(s.Name.Name)
 	}
 	saveSequences(o.ctx, false, seqDBOid, name)
 	registerSequence(name, p, seqDBOid)
@@ -20447,7 +20465,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	}
 	// Check for existing relation before planning to avoid spurious runtime
 	// errors (e.g. division by zero) from constant folding in the query.
-	if _, exists := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
+	if o.relationTaken(s.Name) {
 		if s.IfNotExists {
 			o.ctx.AddNotice(fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name))
 			return nil
@@ -21437,6 +21455,9 @@ func castResolveTypeOID(im *catalog.InMemory, name string, dbOid ...uint32) uint
 	if oid != catalog.OIDText || strings.TrimSpace(name) == "text" {
 		return oid
 	}
+	if im != nil && strings.Contains(name, ".") {
+		return parsefunc.NewCatalog(im).TypeOID(catalog.Type{Name: name})
+	}
 	return 0
 }
 
@@ -21630,6 +21651,9 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 		return t, "", nil
 	}
 	name := t.Name
+	if i := strings.LastIndexByte(name, '.'); i > 0 && schema == "" && sqlkeywords.IsBuiltinTypeName(name[i+1:]) {
+		schema, name = name[:i], name[i+1:]
+	}
 	schema = im.RealSchemaName(schema)
 	// A domain column records its domain as catalog.DomainReference (bare in
 	// public, else `schema.name`), so every later DeclaredTypeName lookup
@@ -21681,8 +21705,9 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 		t.Name = resolved
 		return t, name, nil
 	}
-	if name != "text" && catalog.TypeNameToOID(name) == catalog.OIDText && im.UserTypeOID(name, ctx.CurrentDatabaseOid) == 0 {
-		if tbl, ok := ctxPlanCatalog(ctx).LookupTable(parser.ObjectName{Schema: schema, Name: name}, ctxSeqDBOid(ctx)); ok {
+	relName := name
+	if name := t.Name; name != "text" && catalog.TypeNameToOID(name) == catalog.OIDText && im.UserTypeOID(name, ctx.CurrentDatabaseOid) == 0 {
+		if tbl, ok := ctxPlanCatalog(ctx).LookupTable(parser.ObjectName{Schema: schema, Name: relName}, ctxSeqDBOid(ctx)); ok {
 			t.RowTypeOID = tbl.RowTypeOID
 		}
 	}
@@ -22747,21 +22772,19 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		}
 		return setComment(o.ctx, oidPgClass, oid, 0, s.Description)
 	case "type":
-		// User-defined types live in pg_type (classoid 1247). goopg's only
-		// user types are enums; resolve the enum OID. Without this a COMMENT ON
-		// TYPE was silently swallowed and never reached pg_description, so
-		// pg_dump could not re-emit it. DU-002 slice 146.
-		et, ok := im.LookupEnum(s.ObjName.Name)
-		if !ok {
-			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("type %q does not exist", s.ObjName.String())}
+		oid, err := functionCatalog(o.ctx).NamedType(parser.ColumnType{Schema: s.ObjName.Schema, Name: s.ObjName.Name})
+		if e, ok := err.(*parsefunc.Error); ok {
+			return &ExecError{Code: e.Code, Message: e.Message}
 		}
-		return setComment(o.ctx, oidPgType, et.OID, 0, s.Description)
+		if err != nil {
+			return err
+		}
+		return setComment(o.ctx, oidPgType, oid, 0, s.Description)
 	case "domain":
 		// Domains live in pg_type (typtype='d', classoid 1247). pg_dump picks the
 		// DOMAIN keyword from typtype; the stored pg_description row is
 		// keyword-agnostic. DU-002 slice 146.
-		dom, ok := im.LookupDomain(s.ObjName.Name, o.ctx.CurrentDatabaseOid)
+		dom, ok := im.LookupDomain(typeLookupName(s.ObjName), o.ctx.CurrentDatabaseOid)
 		if !ok {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("type %q does not exist", s.ObjName.String())}
@@ -22912,7 +22935,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 	case "column":
 		tbl, ok := o.lookupTableWithSearch(s.ObjName)
 		if !ok {
-			ct := im.LookupCompositeType(s.ObjName.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			ct := im.LookupCompositeType(typeLookupName(s.ObjName), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			if ct != nil && ct.RelOID != 0 && (s.ObjName.Schema == "" || s.ObjName.Schema == cmpOrPublic(im.SchemaNameForOID(ct.NamespaceOID))) {
 				for i, f := range ct.Fields {
 					if f.Name == s.SubName {
@@ -23002,7 +23025,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// the constraint error — then get_domain_constraint_oid
 		// (pg_constraint.c:1391,1427) raises the "for domain" message if the
 		// named constraint isn't found on that domain. M0134-0005ai.
-		dom, ok := im.LookupDomain(s.ObjName.Name, o.ctx.CurrentDatabaseOid)
+		dom, ok := im.LookupDomain(typeLookupName(s.ObjName), o.ctx.CurrentDatabaseOid)
 		if !ok {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("type %q does not exist", s.ObjName.String())}
@@ -23903,6 +23926,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 	if !ok {
 		return nil
 	}
+	cat = cat.ByBareTypeName()
 	if !s.IsEnum {
 		// AS RANGE (subtype = ..., ...) — register a real range type (pg_type
 		// typtype='r' + its auto-generated multirange typtype='m'), so it
@@ -23982,6 +24006,12 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if old := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid); old != nil && old.NamespaceOID == nsOID {
 				return &ExecError{Code: "42710", Pos: s.Pos(), Message: fmt.Sprintf("type %q already exists", s.Name)}
 			}
+			if err := takeTypeName(o.ctx, s.Name, nsOID); err != nil {
+				return err
+			}
+			if o.relationTaken(parser.ObjectName{Schema: schema, Name: s.Name}) {
+				return relationExists(s.Name)
+			}
 			ct := cat.RegisterCompositeTypeIn(s.Name, fields, nsOID, o.ctx.CurrentDatabaseOid)
 			ct.Owner = o.currentDDLOwnerOID()
 			ct.NamespaceOID = nsOID
@@ -24017,11 +24047,6 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		}
 		return nil
 	}
-	et, err := cat.RegisterEnum(s.Name, s.EnumValues, o.ctx.CurrentDatabaseOid)
-	if err != nil {
-		return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
-	}
-	et.Owner = o.currentDDLOwnerOID()
 	// Resolve the type's schema to a namespace OID so pg_type typnamespace is
 	// recorded faithfully (mirrors execCreateAggregate's
 	// schema-with-public-fallback resolution). M0119-0006 (deferral ledger
@@ -24034,6 +24059,14 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 	if nsOID == 0 {
 		nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	}
+	if err := takeTypeName(o.ctx, s.Name, nsOID); err != nil {
+		return err
+	}
+	et, err := cat.RegisterEnum(s.Name, s.EnumValues, o.ctx.CurrentDatabaseOid)
+	if err != nil {
+		return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
+	}
+	et.Owner = o.currentDDLOwnerOID()
 	et.NamespaceOID = nsOID
 	// Write a pg_type heap row so `SELECT 1 FROM pg_type WHERE oid = enumtypid`
 	// returns a match for the new type. M0097-0022.
@@ -24076,6 +24109,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 	if !ok {
 		return nil
 	}
+	cat = cat.ByBareTypeName()
 	// Multi-subcommand ALTER TYPE — a comma-combined list of ADD/DROP/ALTER
 	// ATTRIBUTE actions (DU-002 slice 260). The single-subcommand forms keep
 	// their proven dedicated branches below (the parser mirrors AttrCmds[0] into
@@ -24527,6 +24561,9 @@ func (o *ddlOp) dropTypes(names []parser.ObjectName, ifExists, cascade, domains 
 		}
 		t, ok := d.typeToDrop(name)
 		switch {
+		case !ok && (name.Schema == "" || name.Schema == "pg_catalog") && sqlkeywords.IsCatalogTypeName(name.Name):
+			return &ExecError{Code: "2BP01", Message: fmt.Sprintf("cannot drop type %s because it is required by the database system",
+				functionCatalog(o.ctx).FormatTypeBE(regTypeOIDOf(o.ctx, name.Name)))}
 		case !ok && ifExists:
 			o.ctx.AddNotice(fmt.Sprintf("type \"%s\" does not exist, skipping", name.String()))
 		case !ok:
@@ -24555,16 +24592,17 @@ func (d *foreignDDL) typeToDrop(name parser.ObjectName) (userType, bool) {
 		return domainType(m), true
 	}
 	// pg_temp means a temporary enum of the session only.
-	if e, ok := d.im.LookupEnum(name.Name, db); ok && (!isTempSchemaName(name.Schema) || d.im.HasCallerTempEnum(name.Name, db)) {
+	bare := typeLookupName(name)
+	if e, ok := d.im.LookupEnum(bare, db); ok && (!isTempSchemaName(name.Schema) || d.im.HasCallerTempEnum(name.Name, db)) {
 		return userType{oid: e.OID, arrayOID: e.ArrayOID, namespace: e.NamespaceOID, name: e.Name}, true
 	}
-	if c := d.im.LookupCompositeType(name.Name, db); c != nil {
+	if c := d.im.LookupCompositeType(bare, db); c != nil {
 		return userType{oid: c.OID, arrayOID: c.ArrayOID, namespace: c.NamespaceOID, name: c.Name, base: c.Base}, true
 	}
-	if r, ok := d.im.LookupRangeType(name.Name, db); ok {
+	if r, ok := d.im.LookupRangeType(bare, db); ok {
 		return rangeUserType(r), true
 	}
-	if r, ok := d.im.LookupRangeTypeByMultirangeName(name.Name, db); ok {
+	if r, ok := d.im.LookupRangeTypeByMultirangeName(bare, db); ok {
 		return userType{oid: r.MultirangeOID, multirangeOf: r.OID}, true
 	}
 	return userType{}, false
@@ -24573,6 +24611,7 @@ func (d *foreignDDL) typeToDrop(name parser.ObjectName) (userType, bool) {
 // dropTypeByName drops the enum, composite, base or range type, whose
 // dependents are gone.
 func (o *ddlOp) dropTypeByName(cat *catalog.InMemory, n string, enumOK bool) bool {
+	cat = cat.ByBareTypeName()
 	// Try to drop as enum first, then as composite type. M0097-0064.
 	// Stamp pg_type row before in-memory delete (need OID while et still exists).
 	// MaterializeWriterXID ensures a real non-zero XID is used; DROP TYPE
@@ -24685,6 +24724,9 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if nsOID == 0 {
 		nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	}
+	if err := takeTypeName(o.ctx, s.Name, nsOID); err != nil {
+		return err
 	}
 	checks := slices.Clone(s.Checks)
 	for i, c := range checks {

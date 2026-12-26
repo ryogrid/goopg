@@ -847,6 +847,11 @@ func (it *RecordIterator) readSegmentSliceCached(segNo uint64, off int64, n int,
 		it.closeSegFile()
 		return nil, fmt.Errorf("wal: iterator read segment %d @ %d: %w", segNo, off, err)
 	}
+	// CheckXLogRemoved: the open file may have become another segment.
+	if last := it.writer.LastRemovedSegNo(); last != 0 && segNo <= last {
+		it.closeSegFile()
+		return nil, fmt.Errorf("requested WAL segment %s has already been removed", FormatSegmentNameTLI(segNo, tli))
+	}
 	return buf[:got], nil
 }
 

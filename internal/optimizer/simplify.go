@@ -353,7 +353,7 @@ func (f *folder) procOf(t argTyper, e Expr, args []Expr) (*foldProc, uint32) {
 			name = x.SQLName
 		}
 		switch name {
-		case "array_construct", "array_subscript", "array_slice", HstoreFetchFunc:
+		case "array_construct", "array_subscript", "array_slice", HstoreFetchFunc, JSONBFetchFunc:
 			if len(args) == 0 {
 				return nil, 0
 			}

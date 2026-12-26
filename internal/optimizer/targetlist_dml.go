@@ -128,7 +128,7 @@ func (r *changedRow) column(name string) OutputEntry {
 func TargetColumn(n Node, e Expr) (RelOutput, bool) {
 	whole, isRow := e.(*MergeWholeRowRef)
 	_, isCtid := e.(*CTIDExpr)
-	_, isOid := e.(*TableOidExpr)
+	oid, isOid := e.(*TableOidExpr)
 	if !isRow && !isCtid && !isOid {
 		return RelOutput{}, false
 	}
@@ -139,7 +139,11 @@ func TargetColumn(n Node, e Expr) (RelOutput, bool) {
 	if isCtid {
 		return r.column("ctid").Column, true
 	} else if isOid {
-		return r.column("tableoid").Column, true
+		c := r.column("tableoid").Column
+		if oid.OldNew > 0 {
+			c.Row = r.names[oid.OldNew-1]
+		}
+		return c, true
 	}
 	c := r.column("*").Column
 	c.Row = r.names[1]

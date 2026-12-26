@@ -70,7 +70,7 @@
 %type <str>	opt_existing_window_name
 %type <exprs>	opt_partition_clause
 %type <sortbys>	opt_window_sort
-%type <node>	opt_all_distinct
+%type <node>	select_head
 %type <targets>	opt_target_list target_list
 %type <rt>	target_el
 %type <fexprs>	from_list opt_from_clause
@@ -996,7 +996,7 @@ select_pos:
 /* with later P1 sub-phases (TODO P1.3); their absence here is what keeps */
 /* unrouted inputs failing cleanly toward the legacy parser. */
 simple_select:
-		SELECT select_pos opt_all_distinct opt_target_list into_clause opt_from_clause where_clause group_clause having_clause opt_window_clause
+		SELECT select_pos select_head into_clause opt_from_clause where_clause group_clause having_clause opt_window_clause
 			{
 				/* The SELECT keyword's own offset. select.go stamps a
 				   SelectStmt everywhere it parses one as a NESTED query —
@@ -1006,34 +1006,33 @@ simple_select:
 				   stmt_list does that zeroing (topLevelSelect), because a
 				   grammar has one rule for all of them. */
 				s := NewSelectStmt($<p>1)
-				if di, ok := $3.(*distinctInfo); ok && di != nil {
-					s.Distinct = di.distinct
-					s.DistinctOn = di.on
-				}
-				s.Targets = $4
+				head := $3.(*selectHead)
+				s.Distinct = head.distinct
+				s.DistinctOn = head.on
+				s.Targets = head.targets
 				// Flatten each comma-item into legacy's dual representation:
 				// s.From carries Base plus every JoinExpr.Right; s.FromExprs
 				// preserves the JOIN chains (planner reads structure here).
-				for _, fe := range val($6) {
+				for _, fe := range val($5) {
 					s.FromExprs = append(s.FromExprs, fe)
 					s.From = append(s.From, fe.Base)
 					for _, jn := range fe.Joins {
 						s.From = append(s.From, jn.Right)
 					}
 				}
-				s.Where = $7
-				if gc, ok := $8.(*groupClause); ok && gc != nil {
+				s.Where = $6
+				if gc, ok := $7.(*groupClause); ok && gc != nil {
 					s.GroupBy = gc.list
 					s.GroupingSets = gc.sets
 				}
-				s.Having = $9
-				if len(val($10)) > 0 {
-					s.WindowClause = val($10)
+				s.Having = $8
+				if len(val($9)) > 0 {
+					s.WindowClause = val($9)
 				}
 				// SELECT ... INTO is CREATE TABLE ... AS in disguise; the
 				// wrap happens at the SelectStmt rule, once ORDER BY / LIMIT
 				// have been attached, so only the target is recorded here.
-				if tgt, ok := $5.(*intoTarget); ok && tgt != nil {
+				if tgt, ok := $4.(*intoTarget); ok && tgt != nil {
 					l := yylex.(*lexerState)
 					if l.intoFor == nil {
 						l.intoFor = map[*SelectStmt]*intoTarget{}
@@ -1495,30 +1494,25 @@ select_fetch_first_value:
 				$$ = NewNumericConst($<p>1, "-"+$2)
 			}
 
-/* opt_all_clause/distinct_clause collapsed into one carrier — upstream */
-/* splits them (gram.y :13221 distinct_clause) because they sit in different */
-/* positions of the two simple_select alternatives; our merged alternative */
-/* needs one slot. Documented deviation, 02 §3 note. */
-opt_all_distinct:
-		/* empty */
+/* The start of gram.y's two alternatives of simple_select, "opt_all_clause */
+/* opt_target_list" and "distinct_clause target_list": DISTINCT needs a target. */
+select_head:
+		opt_target_list
 			{
-				$$ = nil
+				$$ = &selectHead{targets: $1}
 			}
-	| ALL
+	| ALL opt_target_list
 			{
-				$$ = nil
+				$$ = &selectHead{targets: $2}
 			}
-	| DISTINCT
+	| DISTINCT target_list
 			{
-				$$ = &distinctInfo{distinct: true}
+				$$ = &selectHead{distinct: true, targets: $2}
 			}
-	| DISTINCT ON '(' expr_list ')'
+	| DISTINCT ON '(' expr_list ')' target_list
 			{
-				// distinct_clause ON form, gram.y :13213. LEGACY QUIRK:
-				// parseSelect leaves Distinct=false when DistinctOn is set
-				// (dump-verified) even though the ast.go comment claims
-				// otherwise — mirror legacy until cutover.
-				$$ = &distinctInfo{on: $4}
+				// Distinct stays false: what reads it means DISTINCT without ON.
+				$$ = &selectHead{on: $4, targets: $6}
 			}
 
 /* opt_target_list / target_list — gram.y :13505ish / :17246. */
@@ -2749,19 +2743,19 @@ a_expr:
 	   via buildSimilarTo (legacy buildSimilarTo parity). */
 	| a_expr SIMILAR TO a_expr %prec SIMILAR
 			{
-				$$ = buildSimilarTo(yylex, $1, $4, nil, $<p>2, false)
+				$$ = similarTo($1, $4, nil, $<p>2, false)
 			}
 	| a_expr SIMILAR TO a_expr ESCAPE a_expr %prec SIMILAR
 			{
-				$$ = buildSimilarTo(yylex, $1, $4, $6, $<p>2, false)
+				$$ = similarTo($1, $4, $6, $<p>2, false)
 			}
 	| a_expr NOT_LA SIMILAR TO a_expr %prec NOT_LA
 			{
-				$$ = buildSimilarTo(yylex, $1, $5, nil, $<p>2, true)
+				$$ = similarTo($1, $5, nil, $<p>2, true)
 			}
 	| a_expr NOT_LA SIMILAR TO a_expr ESCAPE a_expr %prec NOT_LA
 			{
-				$$ = buildSimilarTo(yylex, $1, $5, $7, $<p>2, true)
+				$$ = similarTo($1, $5, $7, $<p>2, true)
 			}
 
 	/* [NOT] LIKE / ILIKE [+ ESCAPE] — gram.y :15080ff. ESCAPE wraps the
@@ -3147,17 +3141,12 @@ c_expr:
    $3 straight through preserves the nil, which name_or_call deliberately
    does NOT do; matching legacy is what matters here. */
 func_expr_common_subexpr:
-	/* `SUBSTRING(str FROM pattern FOR escape)` is the SQL:1999 spelling of the
-	   SIMILAR form, and PG tells it apart from `FROM start FOR count` by
-	   overload resolution at plan time. goopg has no such machinery, so legacy
-	   constant-folds it when BOTH operands are string-or-NULL literals; the
-	   fold has to happen here for the same reason. */
 		SUBSTRING '(' substr_list ')'
-			{ $$ = substringCall(yylex, $<p>1, $3) }
+			{ $$ = specialFormCall($<p>1, "substring", $3) }
 	| SUBSTRING '(' expr_list ')'
-			{ $$ = plainCall(substringCall(yylex, $<p>1, $3)) }
+			{ $$ = plainCall(specialFormCall($<p>1, "substring", $3)) }
 	| SUBSTRING '(' a_expr SIMILAR a_expr ESCAPE a_expr ')'
-			{ $$ = substringSimilar(yylex, $<p>1, $3, $5, $7) }
+			{ $$ = specialFormCall($<p>1, "substring", []Expr{$3, $5, $7}) }
 	| OVERLAY '(' overlay_list ')'
 			{ $$ = specialFormCall($<p>1, "overlay", $3) }
 	| OVERLAY '(' expr_list ')'
@@ -3672,6 +3661,41 @@ name_or_call:
 					fc.WithinGroup = wg
 				}
 				fc.Filter = $6.(Expr)
+				$$ = fc
+			}
+	/* The analysis refuses OVER with WITHIN GROUP. */
+	| qualified_name '(' opt_call_args ')' within_group_clause OVER ColId
+			{
+				ft := splitFuncName($1)
+				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
+				fc.WithinGroup = $5.([]SortBy)
+				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $7)
+				$$ = fc
+			}
+	| qualified_name '(' opt_call_args ')' within_group_clause OVER '(' opt_window_spec ')'
+			{
+				ft := splitFuncName($1)
+				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
+				fc.WithinGroup = $5.([]SortBy)
+				fc.Over = windowAt($8, $<p>6)
+				$$ = fc
+			}
+	| qualified_name '(' opt_call_args ')' within_group_clause filter_clause OVER ColId
+			{
+				ft := splitFuncName($1)
+				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
+				fc.WithinGroup = $5.([]SortBy)
+				fc.Filter = $6.(Expr)
+				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $8)
+				$$ = fc
+			}
+	| qualified_name '(' opt_call_args ')' within_group_clause filter_clause OVER '(' opt_window_spec ')'
+			{
+				ft := splitFuncName($1)
+				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
+				fc.WithinGroup = $5.([]SortBy)
+				fc.Filter = $6.(Expr)
+				fc.Over = windowAt($9, $<p>7)
 				$$ = fc
 			}
 	/* args-ORDER-BY × within_group_clause: gram.y's func_expr action raises

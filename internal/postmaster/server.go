@@ -276,6 +276,10 @@ type Config struct {
 	// have exited and before the walsenders finish, so standbys receive
 	// the checkpoint record (M0149-0015).
 	ShutdownCheckpoint func()
+	// BeforeShutdownCheckpoint, when set, writes the WAL that a stop adds
+	// before its checkpoint. Run calls it before the logical walsenders
+	// finish, so that they send it and end where the checkpoint begins.
+	BeforeShutdownCheckpoint func()
 	// RecoveredPrepared are the prepared transactions the runtime restored
 	// at startup; COMMIT/ROLLBACK PREPARED can finish them (M0149-0015a).
 	RecoveredPrepared []initdb.RecoveredPrepared
@@ -439,6 +443,9 @@ type Server struct {
 	// (or at once on an immediate stop) and closes their connections.
 	walsndConnWG     sync.WaitGroup
 	walsndStopping   chan struct{}
+	// logicalStopping is closed before the shutdown checkpoint: logical
+	// walsenders end first (ShutdownXLOG).
+	logicalStopping  chan struct{}
 	walsndStopOnce   sync.Once
 	walsndHardCtx    context.Context
 	walsndHardCancel context.CancelFunc
@@ -520,6 +527,7 @@ func New(cfg Config) *Server {
 		notify:        newNotifyHub(),
 		preparedXacts: newPreparedXactStore(),
 		walsndStopping: make(chan struct{}),
+		logicalStopping: make(chan struct{}),
 		logStmtLevel:  lvl,
 	}
 	if !ok {
@@ -646,6 +654,7 @@ func New(cfg Config) *Server {
 			SystemID:       cfg.SystemID,
 			Timeline:       cfg.Timeline,
 			Stopping:       s.walsndStopping,
+			LogicalStopping: s.logicalStopping,
 			TopLevelXid:    topLevelXidFunc(cfg.TxnMgr),
 			LogStandbySnapshot: func() error {
 				return executor.LogStandbySnapshot(cfg.WAL, cfg.TxnMgr)
@@ -769,8 +778,21 @@ func (s *Server) Run(ctx context.Context) error {
 	// Start the apply-worker auto-launcher if logical replication
 	// is wired. M0103-0002. Lifetime is bound to runCtx so a STOP
 	// from the control plane drains every in-flight apply worker.
+	var launcherDone chan struct{}
 	if s.applyLauncher != nil && s.maxLogicalReplicationWorkers() > 0 {
-		go s.applyLauncher.Run(runCtx)
+		launcherDone = make(chan struct{})
+		go func() {
+			defer close(launcherDone)
+			s.applyLauncher.Run(runCtx)
+		}()
+	}
+	// The apply workers write WAL, so they end before the walsenders do
+	// (PM_STOP_BACKENDS, PM_WAIT_BACKENDS).
+	waitBackends := func() {
+		s.connWG.Wait()
+		if launcherDone != nil {
+			<-launcherDone
+		}
 	}
 
 	// Start the autovacuum launcher if configured.
@@ -797,7 +819,7 @@ func (s *Server) Run(ctx context.Context) error {
 	if s.shutdownDeadline > 0 {
 		done := make(chan struct{})
 		go func() {
-			s.connWG.Wait()
+			waitBackends()
 			close(done)
 		}()
 		select {
@@ -831,7 +853,7 @@ func (s *Server) Run(ctx context.Context) error {
 			}
 		}
 	} else {
-		s.connWG.Wait()
+		waitBackends()
 	}
 
 	s.finishWalsenders()
@@ -1316,10 +1338,19 @@ func (t *connTrack) done() {
 }
 
 // finishWalsenders is the walsender half of a shutdown: after the regular
-// backends have gone, write the shutdown checkpoint (unless this is an
-// immediate stop), let the walsenders send it and confirm (WalSndDone),
-// then close their connections.
+// backends have gone, let the logical walsenders finish, write the shutdown
+// checkpoint (unless this is an immediate stop), let the physical walsenders
+// send it and confirm (WalSndDone), then close their connections.
 func (s *Server) finishWalsenders() {
+	if !s.immediateStopping.Load() {
+		if s.cfg.BeforeShutdownCheckpoint != nil {
+			s.cfg.BeforeShutdownCheckpoint()
+		}
+		close(s.logicalStopping)
+		if s.replHandler != nil {
+			s.replHandler.WaitLogicalStreams(s.walsndHardCtx.Done())
+		}
+	}
 	if !s.immediateStopping.Load() && s.cfg.ShutdownCheckpoint != nil {
 		s.cfg.ShutdownCheckpoint()
 	}

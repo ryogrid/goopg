@@ -486,8 +486,8 @@ func identity(n int) []int {
 
 // RetargetTableOid returns exprs with to as the tableoid of a row from
 // partition or child to of from, the target of the statement. Other relations
-// of the statement keep theirs.
-func RetargetTableOid(exprs []Expr, from, to, oldTo uint32) []Expr {
+// of the statement keep theirs. RETURNING has TableOidExpr.Returned instead.
+func RetargetTableOid(exprs []Expr, from, to uint32) []Expr {
 	out := make([]Expr, len(exprs))
 	for i, e := range exprs {
 		out[i] = e
@@ -503,9 +503,7 @@ func RetargetTableOid(exprs []Expr, from, to, oldTo uint32) []Expr {
 		if c, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
 			if t, ok := n.(*TableOidExpr); ok && t.TableOID == from && t.SourceTableIdx <= 1 {
 				c := *t
-				if c.TableOID = to; t.Old {
-					c.TableOID = oldTo
-				}
+				c.TableOID = to
 				return &c
 			}
 			return n

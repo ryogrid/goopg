@@ -9,6 +9,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/pl/plpgsql"
 )
 
@@ -108,6 +109,18 @@ func splitTypeName(t parser.ColumnType) parser.ColumnType {
 		t.Schema, t.Name = schema, name
 	}
 	return t
+}
+
+// typeLookupName is the name that the catalog's registries of types know.
+func typeLookupName(n parser.ObjectName) string {
+	_, name := sqlkeywords.QualifyTypeName(n.Schema, n.Name)
+	return name
+}
+
+// spelledUserType is how a type of the user in the schema ns is written in
+// goopg's catalog entries.
+func spelledUserType(im *catalog.InMemory, ns uint32, name string) string {
+	return typeLookupName(parser.ObjectName{Schema: cmpOrPublic(im.SchemaNameForOID(ns)), Name: name})
 }
 
 // typeNameText is TypeNameToString.

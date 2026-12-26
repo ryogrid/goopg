@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -59,6 +60,7 @@ func (o *ddlOp) typeCreationNamespace(name parser.ObjectName) (uint32, error) {
 
 // typeTaken says whether a type of that name exists, and gives the shell.
 func (o *ddlOp) typeTaken(im *catalog.InMemory, name string) (shell *catalog.CompositeType, taken bool) {
+	im = im.ByBareTypeName()
 	if ct := im.LookupCompositeType(name, o.ctx.CurrentDatabaseOid); ct != nil {
 		if ct.Base != nil && !ct.Base.Defined {
 			return ct, true
@@ -80,6 +82,11 @@ func (o *ddlOp) execCreateBaseType(im *catalog.InMemory, s *parser.CreateTypeStm
 	shell, taken := o.typeTaken(im, s.Name)
 	if taken && (shell == nil || !s.HasOptions) {
 		return &ExecError{Code: "42710", Pos: s.Pos(), Message: fmt.Sprintf("type %q already exists", s.Name)}
+	}
+	if ns := o.ctx.Catalog.SchemaOID(cmp.Or(s.Schema, "public"), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); !taken && ns != 0 {
+		if err := takeTypeName(o.ctx, s.Name, ns); err != nil {
+			return err
+		}
 	}
 	if !s.HasOptions {
 		return o.makeShellType(parser.ObjectName{Schema: s.Schema, Name: s.Name})
@@ -403,7 +410,7 @@ func (o *ddlOp) shellResultType(t parser.ColumnType, lang string) error {
 	if i := strings.LastIndexByte(t.Name, '.'); i >= 0 {
 		name = parser.ObjectName{Schema: t.Name[:i], Name: t.Name[i+1:]}
 	}
-	if ct := im.LookupCompositeType(name.Name, o.ctx.CurrentDatabaseOid); ct != nil {
+	if ct := im.LookupCompositeType(typeLookupName(name), o.ctx.CurrentDatabaseOid); ct != nil {
 		if ct.Base != nil && !ct.Base.Defined {
 			o.ctx.AddNoticeFields("42809", fmt.Sprintf("return type %s is only a shell", t.Name), "", "")
 		}

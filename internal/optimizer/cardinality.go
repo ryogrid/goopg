@@ -325,11 +325,18 @@ func EstimateRows(n Node) int64 {
 			return int64(routineProRows(x.Routine))
 		}
 		return 1
+	case *FromRegexpSplitToTable:
+		return 1000 // its prorows
+	case *FromRegexpMatches:
+		if x.FlagsExpr != nil {
+			return 10
+		}
+		return 1
 	case *FromUnnest:
 		// string_to_table has no support function: set_function_size_estimates
 		// takes its prorows, 1000 (M0149-0001h1a78f). A plain unnest keeps
 		// its existing estimate.
-		if x.FuncName == "string_to_table" {
+		if x.FuncName != "" {
 			return 1000
 		}
 		// array_unnest_support: estimate_array_length of the argument; the

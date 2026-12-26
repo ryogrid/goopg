@@ -226,10 +226,9 @@ func jsonbSubscriptType(c *parsefunc.Catalog, t uint32, pos int) (string, error)
 	return "text", nil
 }
 
-// JSONBSubscriptType is jsonbSubscriptType for a type of cat.
-func JSONBSubscriptType(cat catalog.Catalog, t catalog.Type) (string, error) {
-	c := parsefunc.NewCatalog(cat)
-	return jsonbSubscriptType(c, c.TypeOID(t), 0)
+// JSONBSubscriptType is jsonbSubscriptType.
+func JSONBSubscriptType(c *parsefunc.Catalog, t uint32) (string, error) {
+	return jsonbSubscriptType(c, t, 0)
 }
 
 // The subscripts of hstore (hstore_subs.c).
@@ -254,8 +253,10 @@ func hstoreSubscript(c *parsefunc.Catalog, e Expr, cat catalog.Catalog) (Expr, e
 	return (&assigner{cat: cat, tbl: &catalog.Table{}, c: c}).assignTo(&catalog.Column{Type: catalog.Type{Name: "text"}}, e, 0, true)
 }
 
-// jsonbSubscript is jsonb_subscript_transform; the element is that of
-// jsonb_extract_path (jsonb_get_element).
+// JSONBFetchFunc is jsonb_subscript_fetch: the element at a path of integers and texts.
+const JSONBFetchFunc = "jsonb_subscript"
+
+// jsonbSubscript is jsonb_subscript_transform.
 func jsonbSubscript(x *parser.ArraySubscriptExpr, c *parsefunc.Catalog, base Expr, indexes []parser.Expr, resolve func(parser.Expr) (Expr, error)) (Expr, error) {
 	idx := make([]Expr, len(indexes))
 	for i, ie := range indexes {
@@ -275,10 +276,15 @@ func NewJSONBSubscript(cat catalog.Catalog, pos int, base Expr, idx []Expr) (Exp
 func newJSONBSubscript(c *parsefunc.Catalog, pos int, base Expr, indexes []Expr) (Expr, error) {
 	args := []Expr{base}
 	for _, idx := range indexes {
-		if _, err := jsonbSubscriptType(c, typeOrZero(c, idx), exprStartPos(idx)); err != nil {
+		t := typeOrZero(c, idx)
+		to, err := jsonbSubscriptType(c, t, exprStartPos(idx))
+		if err != nil {
 			return nil, err
 		}
-		args = append(args, &CastExpr{pos: exprStartPos(idx), Operand: idx, TargetType: "text", SourceType: exprType(idx).Name})
+		if _, literal := idx.(*StringConst); to == "text" && t != parsefunc.TextOID && !literal {
+			idx = &CastExpr{pos: exprStartPos(idx), Operand: idx, TargetType: "text", SourceType: exprType(idx).Name}
+		}
+		args = append(args, idx)
 	}
-	return &FuncCall{pos: pos, Name: "jsonb_extract_path", Args: args, ReturnType: "jsonb"}, nil
+	return &FuncCall{pos: pos, Name: JSONBFetchFunc, Args: args, ReturnType: "jsonb"}, nil
 }

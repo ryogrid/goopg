@@ -16,7 +16,11 @@ package parser
 //   - remaining arguments map to exported fields in declaration order,
 //   - nodes with only a pos (NullConst) take just the position.
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
+)
 
 func NewIntegerConst(pos int, value int64) *IntegerConst {
 	return &IntegerConst{pos: pos, Value: value}
@@ -147,10 +151,6 @@ func NewLikeEscapePattern(pos int, pattern, escape Expr) *LikeEscapePattern {
 
 func NewTypedStringLit(pos int, typ, value string) *TypedStringLit {
 	return &TypedStringLit{pos: pos, Type: typ, Value: value}
-}
-
-func NewSimilarToPattern(pos int, left, pattern, escape Expr, negate bool) *SimilarToPattern {
-	return &SimilarToPattern{pos: pos, Left: left, Pattern: pattern, Escape: escape, Negate: negate}
 }
 
 func NewCaseWhen(when, then Expr) CaseWhen { return CaseWhen{When: when, Then: then} }
@@ -319,6 +319,7 @@ func SetDeleteWhereCurrentOf(d *DeleteStmt, cursor string) *DeleteStmt {
 
 // NewColumnType builds a column type (CREATE TABLE positions).
 func NewColumnType(schema, name string, args []int64, isArray bool) ColumnType {
+	schema, name = sqlkeywords.QualifyTypeName(schema, name)
 	return ColumnType{Schema: schema, Name: name, Args: args, IsArray: isArray}
 }
 

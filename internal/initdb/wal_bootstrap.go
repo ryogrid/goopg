@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/common/fileperm"
 )
@@ -121,10 +120,8 @@ func WriteBootstrapWAL(dataDir string, sysID uint64, now time.Time) error {
 		_ = f.Close()
 		return fmt.Errorf("wal bootstrap: truncate to segment size: %w", err)
 	}
-	if err := file.Sync(f); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("wal bootstrap: fsync: %w", err)
-	}
+	// Init syncs the whole directory at its end, unless --no-sync is given. Upstream
+	// runs the bootstrap with fsync off (-F) for the same reason.
 	return f.Close()
 }
 

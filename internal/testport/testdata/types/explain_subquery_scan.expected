@@ -1,0 +1,91 @@
+-- EXPLAIN ANALYZE tells what a Subquery Scan returned, with and without a condition.
+create table t (a int, b int);
+CREATE TABLE
+insert into t select i, i % 3 from generate_series(1, 200) i;
+INSERT 0 200
+analyze t;
+ANALYZE
+set max_parallel_workers_per_gather = 0;
+SET
+explain (analyze, costs off, timing off, summary off, buffers off) select * from (select a, random() r from t offset 0) s where r >= 0;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Subquery Scan on s (actual rows=200.00 loops=1)
+   Filter: (s.r >= '0'::double precision)
+   ->  Seq Scan on t (actual rows=200.00 loops=1)
+(3 rows)
+
+explain (analyze, costs off, timing off, summary off, buffers off) select a from t union all select b from (select b from t offset 5) x where b > 1;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Append (actual rows=265.00 loops=1)
+   ->  Seq Scan on t (actual rows=200.00 loops=1)
+   ->  Subquery Scan on x (actual rows=65.00 loops=1)
+         Filter: (x.b > 1)
+         Rows Removed by Filter: 130
+         ->  Limit (actual rows=195.00 loops=1)
+               ->  Seq Scan on t t_1 (actual rows=200.00 loops=1)
+(7 rows)
+
+explain (analyze, costs off, timing off, summary off, buffers off) select a + 1 from (select a, b from t limit 10) s;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Subquery Scan on s (actual rows=10.00 loops=1)
+   ->  Limit (actual rows=10.00 loops=1)
+         ->  Seq Scan on t (actual rows=10.00 loops=1)
+(3 rows)
+
+explain (analyze, costs off, timing off, summary off, buffers off) select a + 1 from (select a, b from t where b = 7 limit 10) s;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Subquery Scan on s (actual rows=0.00 loops=1)
+   ->  Limit (actual rows=0.00 loops=1)
+         ->  Seq Scan on t (actual rows=0.00 loops=1)
+               Filter: (b = 7)
+               Rows Removed by Filter: 200
+(5 rows)
+
+explain (analyze, costs off, timing off, summary off, buffers off, format json) select a + 1 from (select a, b from t limit 10) s;
+                  QUERY PLAN                   
+-----------------------------------------------
+ [                                            +
+   {                                          +
+     "Plan": {                                +
+       "Node Type": "Subquery Scan",          +
+       "Parallel Aware": false,               +
+       "Async Capable": false,                +
+       "Alias": "s",                          +
+       "Actual Rows": 10.00,                  +
+       "Actual Loops": 1,                     +
+       "Disabled": false,                     +
+       "Plans": [                             +
+         {                                    +
+           "Node Type": "Limit",              +
+           "Parent Relationship": "Subquery", +
+           "Parallel Aware": false,           +
+           "Async Capable": false,            +
+           "Actual Rows": 10.00,              +
+           "Actual Loops": 1,                 +
+           "Disabled": false,                 +
+           "Plans": [                         +
+             {                                +
+               "Node Type": "Seq Scan",       +
+               "Parent Relationship": "Outer",+
+               "Parallel Aware": false,       +
+               "Async Capable": false,        +
+               "Relation Name": "t",          +
+               "Alias": "t",                  +
+               "Actual Rows": 10.00,          +
+               "Actual Loops": 1,             +
+               "Disabled": false              +
+             }                                +
+           ]                                  +
+         }                                    +
+       ]                                      +
+     },                                       +
+     "Triggers": [                            +
+     ]                                        +
+   }                                          +
+ ]
+(1 row)
+

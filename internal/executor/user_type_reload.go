@@ -1,7 +1,6 @@
 package executor
 
 import (
-
 	"github.com/goopg/goopg/internal/catalog"
 )
 
@@ -15,10 +14,10 @@ import (
 // none of them.
 func UserTypeByOID(im *catalog.InMemory, oid uint32) (name string, isArray bool, kind byte) {
 	if et, ok := im.LookupEnumByOID(oid); ok {
-		return et.Name, false, 'e'
+		return im.TypeReference(et.NamespaceOID, et.Name), false, 'e'
 	}
 	if et, ok := im.LookupEnumByArrayOID(oid); ok {
-		return et.Name, true, 'e'
+		return im.TypeReference(et.NamespaceOID, et.Name), true, 'e'
 	}
 	if d, ok := im.LookupDomainByOID(oid); ok {
 		return d.Name, false, 'd'
@@ -27,22 +26,22 @@ func UserTypeByOID(im *catalog.InMemory, oid uint32) (name string, isArray bool,
 		return d.Name, true, 'd'
 	}
 	if ct, ok := im.LookupCompositeTypeByOID(oid); ok {
-		return ct.Name, false, 'c'
+		return im.TypeReference(ct.NamespaceOID, ct.Name), false, 'c'
 	}
 	if ct, ok := im.LookupCompositeTypeByArrayOID(oid); ok {
-		return ct.Name, true, 'c'
+		return im.TypeReference(ct.NamespaceOID, ct.Name), true, 'c'
 	}
 	if rt, ok := im.LookupRangeTypeByOID(oid); ok {
-		return rt.Name, false, 'r'
+		return im.TypeReference(rt.NamespaceOID, rt.Name), false, 'r'
 	}
 	if rt, ok := im.LookupRangeTypeByArrayOID(oid); ok {
-		return rt.Name, true, 'r'
+		return im.TypeReference(rt.NamespaceOID, rt.Name), true, 'r'
 	}
 	if rt, ok := im.LookupRangeTypeByMultirangeOID(oid); ok {
-		return rt.MultirangeName, false, 'm'
+		return im.TypeReference(rt.NamespaceOID, rt.MultirangeName), false, 'm'
 	}
 	if rt, ok := im.LookupRangeTypeByMultirangeArrayOID(oid); ok {
-		return rt.MultirangeName, true, 'm'
+		return im.TypeReference(rt.NamespaceOID, rt.MultirangeName), true, 'm'
 	}
 	return "", false, 0
 }

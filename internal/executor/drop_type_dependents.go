@@ -169,7 +169,7 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 	tables := im.UserTableHandles(catalog.NamespaceDBOid(dbOid))
 	var comps []*catalog.CompositeType
 	for _, ct := range im.AllCompositeTypes() {
-		if im.LookupCompositeType(ct.Name, dbOid) == ct {
+		if im.ByBareTypeName().LookupCompositeType(ct.Name, dbOid) == ct {
 			comps = append(comps, ct)
 		}
 	}
@@ -379,7 +379,7 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 				dd := d
 				out = append(out, node("domain", dd.OID, 0, func() *typeDepNode {
 					return &typeDepNode{kind: "domain", oid: dd.OID, classID: depClassType, desc: "type " + dd.Name,
-						domain: dd, tname: dd.Name, tOID: dd.OID, tArrayOID: dd.ArrayOID}
+						domain: dd, tname: spelledUserType(im, dd.NamespaceOID, dd.Name), tOID: dd.OID, tArrayOID: dd.ArrayOID}
 				}))
 			}
 		case "function":
@@ -426,10 +426,11 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 	return targets
 }
 
-// typeBaseName strips a schema qualifier.
+// depTypeBaseName strips a schema qualifier, but not that of a type of the user
+// with the name of a built-in one.
 func depTypeBaseName(name string) string {
 	if i := strings.LastIndex(name, "."); i >= 0 {
-		return name[i+1:]
+		return typeLookupName(parser.ObjectName{Schema: strings.Trim(strings.TrimSpace(name[:i]), `"`), Name: strings.TrimSpace(name[i+1:])})
 	}
 	return name
 }
