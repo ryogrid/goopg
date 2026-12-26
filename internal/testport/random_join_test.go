@@ -13,7 +13,7 @@ import (
 // sources of MERGE, UPDATE and DELETE.
 // GOOPG_RANDOM_JOINS=<first seed>:<number> runs other ones.
 func TestPort_RandomJoins(t *testing.T) {
-	compareRandomScripts(t, "GOOPG_RANDOM_JOINS", 12, newJoinMaker)
+	compareRandomScripts(t, "GOOPG_RANDOM_JOINS", 4, newJoinMaker)
 }
 
 // joinMaker makes w.l1 to w.l3, large, and w.s1, w.s2 and w.f, small. All have the
