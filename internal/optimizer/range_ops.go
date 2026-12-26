@@ -35,7 +35,7 @@ func multirangeOf(cat catalog.Catalog, t catalog.Type) catalog.Type {
 			t.Name = name + "multirange"
 		}
 	} else if r, ok := cat.LookupRangeType(t.Name); ok {
-		t.Name = typeReference(cat, r.NamespaceOID, r.MultirangeName)
+		t.Name = typeReference(cat, r.MultirangeNamespaceOID, r.MultirangeName)
 	}
 	return t
 }

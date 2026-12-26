@@ -3878,7 +3878,9 @@ type EnumValue struct {
 	OID uint32
 }
 
-// EnumType holds one user-defined enum type. M0097-0017.
+// EnumType holds one user-defined enum type. It is immutable once registered: a
+// change registers a new one (ChangeEnum), so that a statement keeps the state it
+// began with. M0097-0017.
 type EnumType struct {
 	Name string
 	OID  uint32
@@ -4199,6 +4201,9 @@ type RangeType struct {
 	// was created in, mirroring UserCollation.NamespaceOID. M0119-0006
 	// (deferral ledger row 1355).
 	NamespaceOID uint32
+	// MultirangeNamespaceOID is typnamespace of the multirange type, which can be
+	// made in another schema and moved alone.
+	MultirangeNamespaceOID uint32
 }
 
 // OwnerOrDefault returns rt.Owner, falling back to the bootstrap superuser OID
@@ -14221,6 +14226,19 @@ func (c *InMemory) relationNameTakenLocked(dbOid uint32, schema, name string) bo
 	return ok && cmp.Or(idx.Schema, "public") == cmp.Or(schema, "public")
 }
 
+// RelationNameTaken reports whether a relation of any kind has the name, a composite
+// type included.
+func (c *InMemory) RelationNameTaken(dbOid uint32, schema, name string) bool {
+	c.mu.RLock()
+	taken := c.relationNameTakenLocked(resolveDBOid([]uint32{dbOid}), schema, name)
+	c.mu.RUnlock()
+	if taken {
+		return true
+	}
+	t := c.LookupCompositeType(name, dbOid)
+	return t != nil && t.Base == nil && cmp.Or(t.NamespaceOID, PublicNamespaceOID) == c.SchemaOID(schema, dbOid)
+}
+
 // ErrRelationExistsInSchema is SetTableSchema's collision error.
 var ErrRelationExistsInSchema = errors.New("relation already exists in schema")
 
@@ -17160,6 +17178,21 @@ const (
 	DefaultTablespaceOID uint32 = 1663
 	GlobalTablespaceOID  uint32 = 1664
 )
+
+// TablespaceExists reports whether a tablespace has the OID.
+func (c *InMemory) TablespaceExists(oid uint32) bool {
+	if oid == DefaultTablespaceOID || oid == GlobalTablespaceOID {
+		return true
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, ts := range c.tablespaces {
+		if ts.oid == oid {
+			return true
+		}
+	}
+	return false
+}
 
 // LookupTablespaceOID resolves a tablespace name (case-insensitive) to its
 // OID, covering the two bootstrap tablespaces (pg_default/pg_global) plus any
@@ -22088,10 +22121,6 @@ func (c *InMemory) RegisterEnum(name string, values []string, dbOid ...uint32) (
 	if _, exists := c.enumTypes[enumKey(oid, name)]; exists {
 		return nil, fmt.Errorf("type %q already exists", name)
 	}
-	evs := make([]EnumValue, len(values))
-	for i, v := range values {
-		evs[i] = EnumValue{Label: v, SortOrder: float64(i + 1)}
-	}
 	// PostgreSQL allocates two OIDs per enum: the enum type itself, then its
 	// auto-generated array type (`_name`). Mirror that ordering so the base OID
 	// keeps its historic value and the array column has a distinct OID. DU-002
@@ -22100,14 +22129,12 @@ func (c *InMemory) RegisterEnum(name string, values []string, dbOid ...uint32) (
 		Name:     name,
 		OID:      c.nextOID,
 		ArrayOID: c.nextOID + 1,
-		Values:   evs,
 		DBOid:    oid,
 	}
 	c.nextOID += 2
-	// B2.1d: every label owns a pg_enum row OID.
-	for i := range et.Values {
-		et.Values[i].OID = c.nextOID
-		c.nextOID++
+	var err error
+	if et.Values, err = c.newEnumLabelsLocked(et.OID, values); err != nil {
+		return nil, err
 	}
 	c.enumTypes[enumKey(oid, name)] = et
 	return et, nil
@@ -22231,7 +22258,17 @@ func (c *InMemory) LookupEnumByArrayOID(oid uint32) (*EnumType, bool) {
 type EnumLabelTooLong struct{ Label string }
 
 func (e *EnumLabelTooLong) Error() string {
-	return fmt.Sprintf("invalid enum label %q", e.Label)
+	return fmt.Sprintf("invalid enum label \"%s\"", e.Label)
+}
+
+// EnumLabelTwice is the error of CREATE TYPE with a label twice.
+type EnumLabelTwice struct {
+	TypeOID uint32
+	Label   string
+}
+
+func (e *EnumLabelTwice) Error() string {
+	return "duplicate key value violates unique constraint \"pg_enum_typid_label_index\""
 }
 
 // EnumLabelNotFound is returned when BEFORE/AFTER reference label is not found.
@@ -22239,82 +22276,14 @@ func (e *EnumLabelTooLong) Error() string {
 type EnumLabelNotFound struct{ Label string }
 
 func (e *EnumLabelNotFound) Error() string {
-	return fmt.Sprintf("%q is not an existing enum label", e.Label)
+	return fmt.Sprintf("\"%s\" is not an existing enum label", e.Label)
 }
 
 // EnumLabelAlreadyExists is returned by RenameEnumValue when the new label already exists.
 type EnumLabelAlreadyExists struct{ Label string }
 
 func (e *EnumLabelAlreadyExists) Error() string {
-	return fmt.Sprintf("enum label %q already exists", e.Label)
-}
-
-// RenameEnumValue renames an existing enum label to a new label.
-// Returns EnumLabelNotFound if oldLabel does not exist, EnumLabelAlreadyExists if newLabel
-// already exists. M0097-0022.
-func (c *InMemory) RenameEnumValue(typeName, oldLabel, newLabel string, dbOid ...uint32) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	k := c.callerEnumKeyLocked(resolveDBOid(dbOid), typeName)
-	et, ok := c.enumTypes[k]
-	if !ok {
-		return fmt.Errorf("type %q does not exist", typeName)
-	}
-	oldIdx := -1
-	for i, ev := range et.Values {
-		if ev.Label == oldLabel {
-			oldIdx = i
-			break
-		}
-	}
-	if oldIdx < 0 {
-		return &EnumLabelNotFound{Label: oldLabel}
-	}
-	for _, ev := range et.Values {
-		if ev.Label == newLabel {
-			return &EnumLabelAlreadyExists{Label: newLabel}
-		}
-	}
-	et.Values[oldIdx].Label = newLabel
-	return nil
-}
-
-// RenameEnum renames an enum type from oldName to newName. M0097-enum-rename.
-func (c *InMemory) RenameEnum(oldName, newName string, dbOid ...uint32) error {
-	oid := resolveDBOid(dbOid)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	ok, nk := c.callerEnumKeyLocked(oid, oldName), enumKey(oid, newName)
-	et, found := c.enumTypes[ok]
-	if !found {
-		return fmt.Errorf("type %q does not exist", oldName)
-	}
-	if et.TempOwner != "" {
-		nk = tempEnumKey(oid, et.TempOwner, newName)
-	}
-	if _, exists := c.enumTypes[nk]; exists {
-		return fmt.Errorf("type %q already exists", newName)
-	}
-	delete(c.enumTypes, ok)
-	et.Name = newName
-	c.enumTypes[nk] = et
-	return nil
-}
-
-// SetEnumOwner records the typowner role OID for an existing enum type.
-// Returns false if no such enum is registered. Mirrors SetCollationOwner.
-// M0122-0005 (m0097-0017 follow-up).
-func (c *InMemory) SetEnumOwner(name string, ownerOID uint32, dbOid ...uint32) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	k := c.callerEnumKeyLocked(resolveDBOid(dbOid), name)
-	et, ok := c.enumTypes[k]
-	if !ok {
-		return false
-	}
-	c.changeACLOwnerLocked(ObjectACLKey(et.DBOid, et.OID), et.OwnerOrDefault(), ownerOID)
-	et.Owner = ownerOID
-	return true
+	return fmt.Sprintf("enum label \"%s\" already exists", e.Label)
 }
 
 // RenameCompositeType renames a composite type from oldName to newName,
@@ -22402,139 +22371,6 @@ func (c *InMemory) SetRangeTypeOwner(name string, ownerOID uint32, dbOid ...uint
 	c.changeACLOwnerLocked(ObjectACLKey(rt.DBOid, rt.OID), rt.OwnerOrDefault(), ownerOID)
 	rt.Owner = ownerOID
 	return true
-}
-
-// AddEnumValue appends a new label to an existing enum. before/after are
-// reference labels (empty = append at end). Returns an error if label already
-// exists unless ifNotExists is true, in which case it is a no-op (returns nil).
-//
-// To distinguish the "skipped duplicate" case (for NOTICE emission), use
-// AddEnumValueResult which returns a skipped bool. M0097-0017.
-func (c *InMemory) AddEnumValue(name, value string, ifNotExists bool, before, after string, dbOid ...uint32) error {
-	_, err := c.AddEnumValueResult(name, value, ifNotExists, before, after, dbOid...)
-	return err
-}
-
-// AddEnumValueResult is like AddEnumValue but also returns skipped=true when
-// ifNotExists=true and the label already exists (caller should emit a NOTICE).
-// M0097-0063.
-// renumberEnumValues assigns sequential integer sort orders (1, 2, 3, ...) to all
-// enum values, matching PostgreSQL's RenumberEnumType triggered when float4
-// precision is exhausted for midpoint insertions.
-func renumberEnumValues(et *EnumType) {
-	for i := range et.Values {
-		et.Values[i].SortOrder = float64(i + 1)
-	}
-}
-
-func (c *InMemory) AddEnumValueResult(name, value string, ifNotExists bool, before, after string, dbOid ...uint32) (skipped bool, err error) {
-	// PostgreSQL limits enum labels to 63 bytes (NAMEDATALEN-1). M0097-0063.
-	if len(value) > 63 {
-		return false, &EnumLabelTooLong{Label: value}
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	k := c.callerEnumKeyLocked(resolveDBOid(dbOid), name)
-	et, ok := c.enumTypes[k]
-	if !ok {
-		return false, fmt.Errorf("type %q does not exist", name)
-	}
-	// Check for duplicate.
-	for _, v := range et.Values {
-		if v.Label == value {
-			if ifNotExists {
-				return true, nil // skipped — caller should emit NOTICE
-			}
-			return false, fmt.Errorf("enum label %q already exists", value)
-		}
-	}
-	switch {
-	case before != "":
-		for i, v := range et.Values {
-			if v.Label == before {
-				var newSortOrder float64
-				if i == 0 {
-					newSortOrder = float64(float32(v.SortOrder) - 1)
-				} else {
-					prev32 := float32(et.Values[i-1].SortOrder)
-					next32 := float32(et.Values[i].SortOrder)
-					mid32 := (prev32 + next32) / 2
-					if mid32 <= prev32 || mid32 >= next32 {
-						// float4 precision exhausted — renumber to sequential integers.
-						renumberEnumValues(et)
-						prev32 = float32(et.Values[i-1].SortOrder)
-						next32 = float32(et.Values[i].SortOrder)
-						mid32 = (prev32 + next32) / 2
-					}
-					newSortOrder = float64(mid32)
-				}
-				newEV := EnumValue{Label: value, SortOrder: newSortOrder, OID: c.allocOIDLocked()}
-				newVals := make([]EnumValue, 0, len(et.Values)+1)
-				newVals = append(newVals, et.Values[:i]...)
-				newVals = append(newVals, newEV)
-				newVals = append(newVals, et.Values[i:]...)
-				et.Values = newVals
-				return false, nil
-			}
-		}
-		return false, &EnumLabelNotFound{Label: before}
-	case after != "":
-		for i, v := range et.Values {
-			if v.Label == after {
-				var newSortOrder float64
-				if i+1 == len(et.Values) {
-					newSortOrder = float64(float32(v.SortOrder) + 1)
-				} else {
-					prev32 := float32(et.Values[i].SortOrder)
-					next32 := float32(et.Values[i+1].SortOrder)
-					mid32 := (prev32 + next32) / 2
-					if mid32 <= prev32 || mid32 >= next32 {
-						renumberEnumValues(et)
-						prev32 = float32(et.Values[i].SortOrder)
-						next32 = float32(et.Values[i+1].SortOrder)
-						mid32 = (prev32 + next32) / 2
-					}
-					newSortOrder = float64(mid32)
-				}
-				newEV := EnumValue{Label: value, SortOrder: newSortOrder, OID: c.allocOIDLocked()}
-				newVals := make([]EnumValue, 0, len(et.Values)+1)
-				newVals = append(newVals, et.Values[:i+1]...)
-				newVals = append(newVals, newEV)
-				newVals = append(newVals, et.Values[i+1:]...)
-				et.Values = newVals
-				return false, nil
-			}
-		}
-		return false, &EnumLabelNotFound{Label: after}
-	default:
-		// Append: sortorder = last + 1, or 1 for first element.
-		var newSortOrder float64
-		if len(et.Values) == 0 {
-			newSortOrder = 1
-		} else {
-			newSortOrder = et.Values[len(et.Values)-1].SortOrder + 1
-		}
-		et.Values = append(et.Values, EnumValue{Label: value, SortOrder: newSortOrder, OID: c.allocOIDLocked()})
-	}
-	return false, nil
-}
-
-// RemoveEnumValue removes a label from an existing enum type.
-// Used to roll back ALTER TYPE … ADD VALUE on transaction ROLLBACK. M0097-0022.
-func (c *InMemory) RemoveEnumValue(typeName, label string, dbOid ...uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	k := c.callerEnumKeyLocked(resolveDBOid(dbOid), typeName)
-	et, found := c.enumTypes[k]
-	if !found {
-		return
-	}
-	for i, ev := range et.Values {
-		if ev.Label == label {
-			et.Values = append(et.Values[:i], et.Values[i+1:]...)
-			return
-		}
-	}
 }
 
 // DropEnum removes an enum type. cascade=true is accepted (stub — does not
@@ -23298,7 +23134,7 @@ func (c *InMemory) RegisterRange(def RangeType, dbOid ...uint32) *RangeType {
 		c.nextOID += 4
 		c.rangeTypes[key] = rt
 	}
-	rt.NamespaceOID = nsOID
+	rt.NamespaceOID, rt.MultirangeNamespaceOID = nsOID, cmp.Or(def.MultirangeNamespaceOID, nsOID)
 	rt.SubtypeName, rt.SubtypeOID, rt.Align = def.SubtypeName, def.SubtypeOID, def.Align
 	rt.OpclassOID = def.OpclassOID
 	rt.CollationOID, rt.SubtypeDiffOID = def.CollationOID, def.SubtypeDiffOID
@@ -23372,7 +23208,7 @@ func (c *InMemory) LookupRangeTypeByMultirangeName(name string, dbOid ...uint32)
 	}
 	var temp *RangeType
 	for _, rt := range c.rangeTypes {
-		if ns != 0 && cmp.Or(rt.NamespaceOID, PublicNamespaceOID) != ns {
+		if ns != 0 && cmp.Or(rt.MultirangeNamespaceOID, PublicNamespaceOID) != ns {
 			continue
 		}
 		if rt.MultirangeName == name && !c.foreignTemp(rt.TempOwner) && (len(dbOid) == 0 || rt.DBOid == dbOid[0]) {

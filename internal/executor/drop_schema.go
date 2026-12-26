@@ -319,7 +319,7 @@ type userType struct {
 
 func rangeUserType(r *catalog.RangeType) userType {
 	return userType{oid: r.OID, arrayOID: r.ArrayOID, namespace: r.NamespaceOID, name: r.Name,
-		multirange: &userType{oid: r.MultirangeOID, arrayOID: r.MultirangeArrayOID, namespace: r.NamespaceOID, name: r.MultirangeName}}
+		multirange: &userType{oid: r.MultirangeOID, arrayOID: r.MultirangeArrayOID, namespace: r.MultirangeNamespaceOID, name: r.MultirangeName}}
 }
 
 func (d *foreignDDL) userTypes() (out []userType) {

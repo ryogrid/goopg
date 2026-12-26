@@ -55,7 +55,7 @@ func (o *ddlOp) typeReferences(im *catalog.InMemory, changes func(schema, name s
 	}
 	for _, r := range im.ListRangeTypes() {
 		note(r.DBOid, r.NamespaceOID, r.Name)
-		note(r.DBOid, r.NamespaceOID, r.MultirangeName)
+		note(r.DBOid, r.MultirangeNamespaceOID, r.MultirangeName)
 	}
 	for _, tbl := range im.UserRelations(t.db) {
 		// The bare name of a row type is the relation's alone if it is unique,
@@ -91,7 +91,7 @@ func (t *typeReferences) resolve(name string) uint32 {
 	if r, ok := t.im.LookupRangeType(bare, t.db); ok && in(r.NamespaceOID) {
 		return r.OID
 	}
-	if r, ok := t.im.LookupRangeTypeByMultirangeName(bare, t.db); ok && in(r.NamespaceOID) {
+	if r, ok := t.im.LookupRangeTypeByMultirangeName(bare, t.db); ok && in(r.MultirangeNamespaceOID) {
 		return r.MultirangeOID
 	}
 	return 0
@@ -186,7 +186,7 @@ func (t *typeReferences) nameOf(oid uint32) (schema, name string, ok bool) {
 		return at(r.NamespaceOID, r.Name)
 	}
 	if r, ok := t.im.LookupRangeTypeByMultirangeOID(oid); ok {
-		return at(r.NamespaceOID, r.MultirangeName)
+		return at(r.MultirangeNamespaceOID, r.MultirangeName)
 	}
 	for _, tbl := range t.im.UserRelations(t.db) {
 		if tbl.RowTypeOID == oid {

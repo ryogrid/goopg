@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/executor/hashsize"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/utils/adt/cash"
 	"github.com/goopg/goopg/internal/parser"
@@ -127,7 +128,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		shown := explainPruned(o.plan.Child, ctx, stats)
 
 		var b strings.Builder
-		walkPlanAnalyze(&b, shown, 0, &o.rows, opts, stats, ctx.SubPlanStats, ctx.MemoizeStats, ctx.HashJoinStats, ctx.GatherLaunched, ctx.GatherWorkerStats, ctx.SortStats, ctx.SortWorkerStats, ctx.MemoizeWorkerStats, o.plan.RtableSize, explainStatementEnv(shown, ctx))
+		walkPlanAnalyze(&b, shown, 0, &o.rows, opts, stats, ctx.SubPlanStats, ctx.MemoizeStats, ctx.HashJoinStats, ctx.GatherLaunched, ctx.GatherWorkerStats, ctx.SortStats, ctx.SortWorkerStats, ctx.MemoizeWorkerStats, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(shown, ctx))
 		o.showNames(ctx)
 		if explainStructuredFormat(opts.Format) {
 			o.structure(ctx, opts, summary, planNs, execNs)
@@ -152,7 +153,7 @@ func (o *explainOp) Open(ctx *Context) error {
 	// summary_set ? summary : analyze; ExplainOnePlan, explain.c:624).
 	plainSummary := opts.Set.Summary && opts.Summary
 	var b strings.Builder
-	walkPlan(&b, shown, 0, &o.rows, opts, o.plan.RtableSize, explainStatementEnv(shown, ctx))
+	walkPlan(&b, shown, 0, &o.rows, opts, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(shown, ctx))
 	o.showNames(ctx)
 	if explainStructuredFormat(opts.Format) {
 		o.structure(ctx, opts, plainSummary, o.plan.PlanningNs, 0)
@@ -398,8 +399,8 @@ func (o *explainOp) Close() error { return nil }
 // `(rows=N)` is only appended when opts.Costs is true (the PG
 // default). `EXPLAIN (COSTS OFF) ...` therefore renders bare
 // node labels, matching upstream `COSTS OFF` output.
-func walkPlan(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, rtableSize int, env ...explainEnv) {
-	reg := &subPlanReg{cte: collectCTEHoist(n)}
+func walkPlan(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, hashMem int64, rtableSize int, env ...explainEnv) {
+	reg := &subPlanReg{cte: collectCTEHoist(n), hashMemLimit: hashMem}
 	if len(env) > 0 {
 		reg.explainEnv = env[0]
 	}
@@ -581,6 +582,9 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 	reg.withFilterSrc(attachedFilterNode, func() {
 		emitNodeDetailLines(n, detailIndent, opts.Verbose, rows, attachedFilter, reg)
 	})
+	if line := reg.hashAggLine(n, !opts.Set.Costs || opts.Costs); line != "" {
+		*rows = append(*rows, Row{NewStringDatum(detailIndent + line)})
+	}
 	foreignExplainLines(n, detailIndent, opts.Verbose, rows, reg.names())
 	conflictExplainLines(n, detailIndent, nil, rows, reg)
 
@@ -5106,6 +5110,9 @@ type subPlanReg struct {
 	// the loop's merged row (M0146-0012a), so subPlanEntry.paramOwner takes
 	// this node; nothing else reads it.
 	paramRow optimizer.Node
+	// hashMemLimit is the session's hash_mem in bytes (work_mem *
+	// hash_mem_multiplier), for the partitions of a hashed aggregation. 0 means unknown.
+	hashMemLimit int64
 	// cte holds the CTE bodies lifted out of their reference sites for this
 	// render, so a multiply-referenced CTE prints once as a `CTE <name>`
 	// section instead of once per reference (M0125-0049). Shared with the
@@ -6882,6 +6889,14 @@ func cteBodyKeptAsSubquery(n optimizer.Node) bool {
 	return false
 }
 
+// explainHashMem is the session's hash_mem in bytes.
+func explainHashMem(ctx *Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	return hashsize.HashMemLimit(ctx.WorkMem, ctxHashMemMultiplier(ctx))
+}
+
 // formatInExprPG renders an InExpr — a sublink form through
 // formatSubPlanInExprPG (`(ANY (x = (SubPlan N).col1))`, PG's T_SubPlan
 // deparse) or a literal in-list (`x = ANY (...)`).
@@ -8560,8 +8575,9 @@ func schemaColumnNames(n optimizer.Node) []string {
 // `(actual time=startup..total rows=R loops=L)` suffix pulled
 // from the instrumentation table. Loops > 0 means the operator
 // ran at least once. Total time is in milliseconds.
-func walkPlanAnalyze(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, stats nodeStatsTable, spStats map[optimizer.Expr]*SubPlanSiteStats, memoStats map[*optimizer.Memoize]*MemoizeStats, hashStats map[*optimizer.Join]*HashJoinStats, gatherLaunched gatherLaunchedTable, workerStats workerNodeStatsTable, sortStats map[*optimizer.Sort]SortStat, sortWorkers map[*optimizer.Sort][]SortStat, memoWorkers map[*optimizer.Memoize][]MemoizeStats, rtableSize int, env ...explainEnv) {
-	reg := &subPlanReg{cte: collectCTEHoist(n)}
+func walkPlanAnalyze(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, stats nodeStatsTable, spStats map[optimizer.Expr]*SubPlanSiteStats, memoStats map[*optimizer.Memoize]*MemoizeStats, hashStats map[*optimizer.Join]*HashJoinStats, gatherLaunched gatherLaunchedTable, workerStats workerNodeStatsTable, sortStats map[*optimizer.Sort]SortStat, sortWorkers map[*optimizer.Sort][]SortStat, memoWorkers map[*optimizer.Memoize][]MemoizeStats, hashMem int64, rtableSize int, env ...explainEnv) {
+	reg := &subPlanReg{cte: collectCTEHoist(n), hashMemLimit: hashMem}
+	reg.cte.markNeverExecuted(stats)
 	if len(env) > 0 {
 		reg.explainEnv = env[0]
 	}
@@ -8727,6 +8743,13 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 			statSrc = attachedFilterNode
 		}
 	}
+	// A Subquery Scan has no operator of its own; it returns the rows of its input.
+	for sq, ok := statSrc.(*optimizer.SubqueryScan); ok && stats[sq] == nil; sq, ok = statSrc.(*optimizer.SubqueryScan) {
+		statSrc = sq.Child
+		for p, ok := statSrc.(*optimizer.Project); ok && stats[p] == nil; p, ok = statSrc.(*optimizer.Project) {
+			statSrc = p.Child
+		}
+	}
 	if s, ok := stats[statSrc]; ok && s != nil && s.loops == 0 {
 		// explain.c ExplainNode: an instrumented node that never looped
 		// prints ` (never executed)` instead of its actuals. Every path that
@@ -8826,8 +8849,8 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		} else if s, ok := stats[n]; ok && s != nil {
 			filterRowsRemoved += s.filterRejected
 		}
-		if reg != nil && reg.hashAggs[n] != nil {
-			*rows = append(*rows, Row{NewStringDatum(detailIndent + reg.hashAggs[n].line())})
+		if line := reg.hashAggLine(n, showCostsA); line != "" {
+			*rows = append(*rows, Row{NewStringDatum(detailIndent + line)})
 		}
 		if filterRowsRemoved > 0 {
 			// Same source as the actuals above: dividing the filter's

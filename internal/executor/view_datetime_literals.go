@@ -31,11 +31,20 @@ type literalRewriter struct {
 	sql   string
 	found []literalRewrite
 	seen  map[int]bool
+	// change replaces the date/time values by another change of a value of a type.
+	change func(typ uint32, text string) (string, bool)
 }
 
+// literalPad stands before the text: a plan also has literals of views, functions
+// and constraints that the text uses, with their positions in other texts.
+var literalPad = strings.Repeat(" ", 1<<16)
+
 func newLiteralRewriter(ctx *Context, sql string) *literalRewriter {
-	return &literalRewriter{ctx: ctx, types: functionCatalog(ctx), sql: sql, seen: map[int]bool{}}
+	return &literalRewriter{ctx: ctx, types: functionCatalog(ctx), sql: literalPad + sql, seen: map[int]bool{}}
 }
+
+// own says that pos is one in the text.
+func (r *literalRewriter) own(pos int) bool { return pos >= len(literalPad) && pos < len(r.sql) }
 
 // literalSettings are the settings under which the session reads its literals.
 func literalSettings(ctx *Context) optimizer.PlannerSettings {
@@ -52,10 +61,29 @@ func literalSettings(ctx *Context) optimizer.PlannerSettings {
 	return settings
 }
 
+func (r *literalRewriter) settings() optimizer.PlannerSettings {
+	settings := literalSettings(r.ctx)
+	if r.change != nil {
+		settings.Literals = r
+	}
+	return settings
+}
+
+// TypedLiteral is of optimizer.LiteralWatcher.
+func (r *literalRewriter) TypedLiteral(pos int, typ, text string) { r.note(pos, typ, text) }
+
 // visit notes e, which optimizer.CanonicalizeExprLiterals has seen, if it is such
 // a literal.
 func (r *literalRewriter) visit(e optimizer.Expr) {
 	switch x := e.(type) {
+	case *optimizer.BinaryOp:
+		if r.change != nil {
+			for _, pair := range [][2]optimizer.Expr{{x.Left, x.Right}, {x.Right, x.Left}} {
+				if sc, ok := pair[0].(*optimizer.StringConst); ok {
+					r.noteAs(sc, optimizer.ExprType(pair[1]))
+				}
+			}
+		}
 	case *optimizer.TypedStringLit:
 		r.note(x.Pos(), x.Type, x.Value)
 	case *optimizer.CastExpr:
@@ -69,25 +97,48 @@ func (r *literalRewriter) visit(e optimizer.Expr) {
 					r.note(sc.Pos(), t.Name+"[]", sc.Value)
 				}
 			}
+		} else if r.change != nil && !x.Quantified {
+			for _, item := range x.List {
+				if sc, ok := item.(*optimizer.StringConst); ok {
+					r.noteAs(sc, optimizer.ExprType(x.Operand))
+				}
+			}
 		}
 	}
 }
 
+func (r *literalRewriter) noteAs(sc *optimizer.StringConst, t catalog.Type) {
+	name := t.Name
+	if t.IsArray {
+		name += "[]"
+	}
+	r.note(sc.Pos(), name, sc.Value)
+}
+
 // note puts value, or what the literal at pos is as a value of typ, in its place.
 func (r *literalRewriter) note(pos int, typ, value string) {
-	if pos < 0 || pos >= len(r.sql) || r.seen[pos] {
+	if !r.own(pos) || r.seen[pos] {
 		return
 	}
-	start, end, old, ok := quotedLiteralAt(r.sql, pos)
+	_, _, old, ok := quotedLiteralAt(r.sql, pos)
 	if !ok {
 		return
 	}
-	if !isDateTimeLiteralType(typ) {
+	if r.change != nil || !isDateTimeLiteralType(typ) {
 		if value, ok = r.value(typ, old); !ok {
 			return
 		}
 	}
-	if old == value {
+	r.put(pos, value)
+}
+
+// put puts value in the place of the literal at pos.
+func (r *literalRewriter) put(pos int, value string) {
+	if !r.own(pos) || r.seen[pos] {
+		return
+	}
+	start, end, old, ok := quotedLiteralAt(r.sql, pos)
+	if !ok || old == value {
 		return
 	}
 	r.seen[pos] = true
@@ -99,6 +150,9 @@ func (r *literalRewriter) note(pos int, typ, value string) {
 func (r *literalRewriter) value(typ, text string) (string, bool) {
 	name, isArray := strings.CutSuffix(typ, "[]")
 	oid := r.types.TypeOID(catalog.Type{Name: name, IsArray: isArray})
+	if oid != 0 && r.change != nil {
+		return r.change(oid, text)
+	}
 	if oid == 0 || !r.hasTime(oid) {
 		return "", false
 	}
@@ -158,26 +212,33 @@ func (r *literalRewriter) result() (string, bool) {
 		out = out[:l.start] + l.text + out[l.end:]
 		last = l.start
 	}
-	return out, true
+	return out[len(literalPad):], true
 }
 
 // bindViewDateTimeLiterals returns the text of a view with the values of its
 // literals, and its parse; ok is false when nothing changed or the result could
 // not be verified, in which case the caller keeps the original text and query.
 func bindViewDateTimeLiterals(ctx *Context, rawDef string, cat catalog.Catalog) (string, *parser.SelectStmt, bool) {
-	if strings.TrimSpace(rawDef) == "" || ctx == nil {
+	if ctx == nil || !strings.Contains(rawDef, "'") {
 		return "", nil, false
 	}
-	sel := parseView(rawDef)
+	return newLiteralRewriter(ctx, rawDef).view(cat)
+}
+
+func (r *literalRewriter) view(cat catalog.Catalog) (string, *parser.SelectStmt, bool) {
+	sel := parseView(r.sql)
 	if sel == nil {
 		return "", nil, false
 	}
-	plan, err := optimizer.PlanWithSettings(sel, optimizer.WithSchemaOnly(cat), literalSettings(ctx))
-	if err != nil || plan == nil {
+	plan, err := optimizer.PlanWithSettings(sel, optimizer.WithSchemaOnly(cat), r.settings())
+	if r.change != nil {
+		r.viewQuery()
+	} else if err != nil || plan == nil {
 		return "", nil, false
 	}
-	r := newLiteralRewriter(ctx, rawDef)
-	optimizer.WalkPlanExprsDeep(plan, r.visit)
+	if err == nil && plan != nil {
+		optimizer.WalkPlanExprsDeep(plan, r.visit)
+	}
 	out, ok := r.result()
 	if !ok {
 		return "", nil, false
@@ -188,22 +249,46 @@ func bindViewDateTimeLiterals(ctx *Context, rawDef string, cat catalog.Catalog) 
 	return out, sel, true
 }
 
+// viewQuery notes the literals that the plan keeps as text, as far as the text of
+// the view is made from a tree.
+func (r *literalRewriter) viewQuery() {
+	im, ok := underlyingInMemory(r.ctx.Catalog)
+	sel := parseView(r.sql)
+	if !ok || sel == nil {
+		return
+	}
+	d := &viewDeparser{cat: im, db: catalog.NamespaceDBOid(r.ctx.CurrentDatabaseOid), visible: func(string, string) bool { return true }, ok: true}
+	d.printer = &exprPrinter{ctx: r.ctx, column: d.columnType, literal: r.noteOID}
+	d.selectQuery(sel, nil)
+}
+
+func (r *literalRewriter) noteOID(pos int, typ uint32, text string) {
+	if value, ok := r.value(r.types.GoopgTypeName(typ), text); ok {
+		r.put(pos, value)
+	}
+}
+
 // bindExprLiterals does the same for an expression over the relations of scope.
 func bindExprLiterals(ctx *Context, sql string, scope exprScope) string {
 	if !strings.Contains(sql, "'") {
 		return sql
 	}
-	e, err := parser.ParseExpr(sql)
+	return newLiteralRewriter(ctx, sql).expr(scope)
+}
+
+func (r *literalRewriter) expr(scope exprScope) string {
+	ctx, sql := r.ctx, r.sql[len(literalPad):]
+	e, err := parser.ParseExpr(r.sql)
 	if err != nil {
 		return sql
 	}
 	x, err := optimizer.ResolveExprOver(e, optimizer.WithSchemaOnly(ctxPlanCatalog(ctx)), "", scope.tables, scope.aliases)
-	if err != nil {
+	if err == nil {
+		optimizer.CanonicalizeExprLiterals(x, literalSettings(ctx))
+		optimizer.WalkExprDeep(x, r.visit)
+	} else if r.change == nil {
 		return sql
 	}
-	optimizer.CanonicalizeExprLiterals(x, literalSettings(ctx))
-	r := newLiteralRewriter(ctx, sql)
-	optimizer.WalkExprDeep(x, r.visit)
 	// The branches of CASE and the arguments of some functions keep their literals
 	// as text in x.
 	p := tableExprPrinter(ctx, nil, false)
@@ -217,11 +302,7 @@ func bindExprLiterals(ctx *Context, sql string, scope exprScope) string {
 		}
 		return 0, 0, "", false
 	}
-	p.literal = func(pos int, typ uint32, text string) {
-		if value, ok := r.value(r.types.GoopgTypeName(typ), text); ok {
-			r.note(pos, "timestamptz", value)
-		}
-	}
+	p.literal = r.noteOID
 	_, _ = p.analyze(e)
 	out, ok := r.result()
 	if !ok {
@@ -238,27 +319,36 @@ func bindBodyLiterals(ctx *Context, r *catalog.Routine) {
 	if !r.BeginAtomic && !r.IsReturnForm || !strings.Contains(r.Body, "'") {
 		return
 	}
-	stmts, err := parser.Parse(r.Body)
+	r.Body = newLiteralRewriter(ctx, r.Body).body(r)
+}
+
+func (w *literalRewriter) body(r *catalog.Routine) string {
+	ctx := w.ctx
+	stmts, err := parser.Parse(w.sql)
 	if err != nil {
-		return
+		return r.Body
 	}
 	types, names := routineInputParams(r)
 	child := *ctx
 	bindRoutineScope(&child, r, types)
-	w, settings := newLiteralRewriter(ctx, r.Body), literalSettings(ctx)
 	for _, stmt := range stmts {
 		switch stmt.(type) {
 		case *parser.SelectStmt, *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt, *parser.MergeStmt:
 			bound := bindSQLFuncParams(&child, stmt, r.Name, names)
-			if plan, err := optimizer.PlanWithSettings(bound, optimizer.WithSchemaOnly(ctxPlanCatalog(&child)), settings); err == nil {
-				optimizer.WalkStatementExprs(plan, w.visit)
-			}
+			w.statement(bound, ctxPlanCatalog(&child))
 		}
 	}
 	if out, ok := w.result(); ok {
 		if _, err := parser.Parse(out); err == nil {
-			r.Body = out
+			return out
 		}
+	}
+	return r.Body
+}
+
+func (r *literalRewriter) statement(stmt parser.Stmt, cat catalog.Catalog) {
+	if plan, err := optimizer.PlanWithSettings(stmt, optimizer.WithSchemaOnly(cat), r.settings()); err == nil {
+		optimizer.WalkStatementExprs(plan, r.visit)
 	}
 }
 

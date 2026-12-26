@@ -39,7 +39,7 @@ func TestPort_ShadowedTypesRestart(t *testing.T) {
 		SELECT (h).a, (h).c, (f).p, (a).b, b > 'q' FROM t;
 		SELECT * FROM f('(4,a,"(1,2)","[a,b)")');
 		SELECT g('{}', 'a', '2020-01-01');
-		SELECT castsource::regtype, casttarget::regtype FROM pg_cast WHERE oid >= 16384;
+		SELECT castsource::regtype, casttarget::regtype FROM pg_cast WHERE oid >= 16384 ORDER BY oid;
 		SELECT typbasetype::regtype FROM pg_type WHERE oid IN ('public.name'::regtype, 's2.text'::regtype) ORDER BY 1;
 		BEGIN;
 		INSERT INTO t (id) VALUES (2);
@@ -51,6 +51,7 @@ a|(4,a,"(1,2)","[a,b)")|a|(1,2)
 4|(1,2)|1|x|t
 z|(8,k)
 built-in
+s2.numrange|s2.nummultirange
 s2.path|s2.box
 integer[]
 s2.box

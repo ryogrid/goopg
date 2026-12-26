@@ -17,6 +17,10 @@ var builtinSRFColumns = map[string]BuiltinSRFColumns{
 	// genfile.c pg_ls_dir: SETOF text.
 	"pg_ls_dir": {Types: []string{"text"}},
 
+	"pg_ls_tmpdir":            {Names: []string{"name", "size", "modification"}, Types: []string{"text", "int8", "timestamptz"}},
+	"pg_ls_waldir":            {Names: []string{"name", "size", "modification"}, Types: []string{"text", "int8", "timestamptz"}},
+	"pg_ls_archive_statusdir": {Names: []string{"name", "size", "modification"}, Types: []string{"text", "int8", "timestamptz"}},
+
 	"generate_subscripts": {Types: []string{"int4"}},
 	// genfile.c pg_stat_file: record (size, access, modification, change,
 	// creation, isdir).

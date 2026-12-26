@@ -1,0 +1,287 @@
+-- ALTER TYPE ... RENAME VALUE changes the constants in stored expressions.
+create type en as enum ('a', 'b', 'c');
+CREATE TYPE
+create type other as enum ('a', 'b');
+CREATE TYPE
+create type p as (x en, y int);
+CREATE TYPE
+create type er as range (subtype = en);
+CREATE TYPE
+create domain d as en default 'a' check (value <> 'c');
+CREATE DOMAIN
+create table t (id int, v en default 'a', w en default 'a'::en, tx text default 'a', x other default 'a',
+  va en[] default '{a,b}', g bool generated always as (v = 'a') stored,
+  constraint c1 check (v <> 'c'), constraint c2 check (v in ('a', 'b')), constraint c3 check (tx <> 'c'),
+  constraint c4 check (case when v = 'a' then 'a'::text else tx end is not null),
+  constraint c5 check (v is distinct from 'c'), constraint c6 check (x <> 'b'));
+CREATE TABLE
+create index ip on t (id) where v = 'a';
+CREATE INDEX
+create index ie on t ((v = 'a'));
+CREATE INDEX
+create index ic on t ((case when id = 1 then 'a'::en else 'b' end));
+CREATE INDEX
+create statistics st on (v = 'a'), id from t;
+CREATE STATISTICS
+create policy po on t using (v = 'a') with check (v <> 'c');
+CREATE POLICY
+create function trg() returns trigger language plpgsql as $$ begin raise notice 'trigger %', new.v; return new; end $$;
+CREATE FUNCTION
+create trigger tr before insert on t for each row when (new.v = 'a') execute function trg();
+CREATE TRIGGER
+create table t2 (id int, a p default '("a",1)', b en[] default array['a','b']::en[], r er default '[a,b)',
+  m er_multirange default '{[a,a],[c,c]}', z d);
+CREATE TABLE
+create table l (v en, n int) partition by list (v);
+CREATE TABLE
+create table la partition of l for values in ('a');
+CREATE TABLE
+create table pk (v en) partition by list ((v = 'a'));
+CREATE TABLE
+create table pk1 partition of pk for values in (true);
+CREATE TABLE
+create table log (v en, n int, tx text);
+CREATE TABLE
+create policy p2 on log using (exists (select 1 from t where t.v = log.v and t.v <> 'a'));
+CREATE POLICY
+create rule ru as on insert to log where new.v = 'a' do also insert into la values ('a', new.n);
+CREATE RULE
+create function f(p en default 'a') returns en language sql as $$ select p $$;
+CREATE FUNCTION
+create function fb(p en) returns text language sql
+  begin atomic select case p when 'a' then 'a' else 'other' end; end;
+CREATE FUNCTION
+create function fi(n int) returns void language sql
+  begin atomic insert into la values ('a', n); update la set v = 'a' where v = 'a'; end;
+CREATE FUNCTION
+-- The views: v2 has the text 'a' where v1 has the label.
+create view v1 as select id, v, tx from t where v = 'a';
+CREATE VIEW
+create view v2 as select id, v, tx from v1 where tx = 'a';
+CREATE VIEW
+create view v3 as select id, 'a'::text as tt, v = 'a' as isa, coalesce(v, 'a') co, nullif(v, 'a') n,
+  greatest(v, 'a') g, array['a', v] ar, case v when 'a' then 1 end c, row(v, 1)::p = '("a",1)'::p r,
+  (select max(v) from t where v <> 'a') m, enum_range('a', v) e from t where v between 'a' and 'b' order by v = 'a';
+CREATE VIEW
+create view v4 as select v from t union select 'a' union all values ('b'::en), ('a');
+CREATE VIEW
+create view v5 as with q as (select * from t where v = 'a') select q.id from q join t on q.v = 'a'
+  where (q.v, 1) in (('a', 1)) group by q.id having max(q.v) = 'a';
+CREATE VIEW
+create materialized view mv as select id from t where v = 'a';
+SELECT 0
+begin;
+BEGIN
+alter type en rename value 'a' to 'x';
+ALTER TYPE
+select pg_get_viewdef('mv'::regclass);
+     pg_get_viewdef     
+------------------------
+  SELECT id            +
+    FROM t             +
+   WHERE (v = 'x'::en);
+(1 row)
+
+rollback;
+ROLLBACK
+select pg_get_viewdef('mv'::regclass);
+     pg_get_viewdef     
+------------------------
+  SELECT id            +
+    FROM t             +
+   WHERE (v = 'a'::en);
+(1 row)
+
+alter type en rename value 'a' to 'A "q", \z''';
+ALTER TYPE
+\d t
+                                       Table "public.t"
+ Column |  Type   | Collation | Nullable |                      Default                       
+--------+---------+-----------+----------+----------------------------------------------------
+ id     | integer |           |          | 
+ v      | en      |           |          | 'A "q", \z'''::en
+ w      | en      |           |          | 'A "q", \z'''::en
+ tx     | text    |           |          | 'a'::text
+ x      | other   |           |          | 'a'::other
+ va     | en[]    |           |          | '{"A \"q\", \\z''",b}'::en[]
+ g      | boolean |           |          | generated always as (v = 'A "q", \z'''::en) stored
+Indexes:
+    "ic" btree ((
+CASE
+    WHEN id = 1 THEN 'A "q", \z'''::en
+    ELSE 'b'::en
+END))
+    "ie" btree ((v = 'A "q", \z'''::en))
+    "ip" btree (id) WHERE v = 'A "q", \z'''::en
+Check constraints:
+    "c1" CHECK (v <> 'c'::en)
+    "c2" CHECK (v = ANY (ARRAY['A "q", \z'''::en, 'b'::en]))
+    "c3" CHECK (tx <> 'c'::text)
+    "c4" CHECK (
+CASE
+    WHEN v = 'A "q", \z'''::en THEN 'a'::text
+    ELSE tx
+END IS NOT NULL)
+    "c5" CHECK (v IS DISTINCT FROM 'c'::en)
+    "c6" CHECK (x <> 'b'::other)
+Policies (row security disabled):
+    POLICY "po"
+      USING ((v = 'A "q", \z'''::en))
+      WITH CHECK ((v <> 'c'::en))
+Statistics objects:
+    "public.st" ON id, (v = 'A "q", \z'''::en) FROM t
+Triggers:
+    tr BEFORE INSERT ON t FOR EACH ROW WHEN (new.v = 'A "q", \z'''::en) EXECUTE FUNCTION trg()
+
+\d t2
+                                              Table "public.t2"
+ Column |     Type      | Collation | Nullable |                           Default                            
+--------+---------------+-----------+----------+--------------------------------------------------------------
+ id     | integer       |           |          | 
+ a      | p             |           |          | '("A ""q"", \\z''",1)'::p
+ b      | en[]          |           |          | ARRAY['A "q", \z'''::en, 'b'::en]
+ r      | er            |           |          | '["A ""q"", \\z''",b)'::er
+ m      | er_multirange |           |          | '{["A ""q"", \\z''","A ""q"", \\z''"],[c,c]}'::er_multirange
+ z      | d             |           |          | 
+
+\d+ pk
+                                    Partitioned table "public.pk"
+ Column | Type | Collation | Nullable | Default | Storage | Compression | Stats target | Description 
+--------+------+-----------+----------+---------+---------+-------------+--------------+-------------
+ v      | en   |           |          |         | plain   |             |              | 
+Partition key: LIST (((v = 'A "q", \z'''::en)))
+Partitions: pk1 FOR VALUES IN (true)
+
+select pg_get_viewdef('v1'::regclass), pg_get_viewdef('v2'::regclass);
+          pg_get_viewdef          |      pg_get_viewdef       
+----------------------------------+---------------------------
+  SELECT id,                     +|  SELECT id,              +
+     v,                          +|     v,                   +
+     tx                          +|     tx                   +
+    FROM t                       +|    FROM v1               +
+   WHERE (v = 'A "q", \z'''::en); |   WHERE (tx = 'a'::text);
+(1 row)
+
+select pg_get_statisticsobjdef(oid) from pg_statistic_ext;
+                      pg_get_statisticsobjdef                      
+-------------------------------------------------------------------
+ CREATE STATISTICS public.st ON id, (v = 'A "q", \z'''::en) FROM t
+(1 row)
+
+select pg_get_functiondef('f'::regproc);
+                         pg_get_functiondef                          
+---------------------------------------------------------------------
+ CREATE OR REPLACE FUNCTION public.f(p en DEFAULT 'A "q", \z'''::en)+
+  RETURNS en                                                        +
+  LANGUAGE sql                                                      +
+ AS $function$ select p $function$                                  +
+ 
+(1 row)
+
+select pg_get_constraintdef(oid) from pg_constraint where contypid = 'd'::regtype;
+    pg_get_constraintdef    
+----------------------------
+ CHECK ((VALUE <> 'c'::en))
+(1 row)
+
+insert into t (id) values (1);
+NOTICE:  trigger A "q", \z'
+INSERT 0 1
+insert into t (id, v) values (2, 'b'), (3, 'c');
+ERROR:  new row for relation "t" violates check constraint "c1"
+DETAIL:  Failing row contains (3, c, A "q", \z', a, a, {"A \"q\", \\z'",b}, f).
+insert into t (id, v) values (2, 'b');
+INSERT 0 1
+insert into t (id, tx) values (3, 'c');
+NOTICE:  trigger A "q", \z'
+ERROR:  new row for relation "t" violates check constraint "c3"
+DETAIL:  Failing row contains (3, A "q", \z', A "q", \z', c, a, {"A \"q\", \\z'",b}, t).
+insert into t2 (id) values (1);
+INSERT 0 1
+insert into l values ('A "q", \z''', 2);
+INSERT 0 1
+insert into pk values ('A "q", \z''');
+INSERT 0 1
+insert into pk values ('b');
+ERROR:  no partition of relation "pk" found for row
+DETAIL:  Partition key of the failing row contains ((v = 'A "q", \z'''::en)) = (f).
+select f(), fb(f()), fb('b');
+     f      | fb |  fb   
+------------+----+-------
+ A "q", \z' | a  | other
+(1 row)
+
+select pg_get_expr(polqual, polrelid) like '%''A "q", \z''''''%' from pg_policy where polname = 'p2';
+ ?column? 
+----------
+ f
+(1 row)
+
+select fi(7);
+ fi 
+----
+ 
+(1 row)
+
+select * from t order by id;
+ id |     v      |     w      | tx | x |         va          | g 
+----+------------+------------+----+---+---------------------+---
+  1 | A "q", \z' | A "q", \z' | a  | a | {"A \"q\", \\z'",b} | t
+  2 | b          | A "q", \z' | a  | a | {"A \"q\", \\z'",b} | f
+(2 rows)
+
+select * from t2;
+ id |          a          |          b          |          r          |                     m                     |     z      
+----+---------------------+---------------------+---------------------+-------------------------------------------+------------
+  1 | ("A ""q"", \\z'",1) | {"A \"q\", \\z'",b} | ["A ""q"", \\z'",b) | {["A ""q"", \\z'","A ""q"", \\z'"],[c,c]} | A "q", \z'
+(1 row)
+
+select * from v1;
+ id |     v      | tx 
+----+------------+----
+  1 | A "q", \z' | a
+(1 row)
+
+select * from v2;
+ id |     v      | tx 
+----+------------+----
+  1 | A "q", \z' | a
+(1 row)
+
+select * from v3;
+ id | tt | isa |     co     | n |     g      |                ar                 | c | r | m |          e          
+----+----+-----+------------+---+------------+-----------------------------------+---+---+---+---------------------
+  2 | a  | f   | b          | b | b          | {"A \"q\", \\z'",b}               |   | f | b | {"A \"q\", \\z'",b}
+  1 | a  | t   | A "q", \z' |   | A "q", \z' | {"A \"q\", \\z'","A \"q\", \\z'"} | 1 | t | b | {"A \"q\", \\z'"}
+(2 rows)
+
+select * from v4 order by 1;
+     v      
+------------
+ A "q", \z'
+ A "q", \z'
+ b
+ b
+(4 rows)
+
+select * from v5;
+ id 
+----
+  1
+(1 row)
+
+refresh materialized view mv;
+REFRESH MATERIALIZED VIEW
+select * from mv;
+ id 
+----
+  1
+(1 row)
+
+select * from l;
+     v      | n 
+------------+---
+ A "q", \z' | 2
+ A "q", \z' | 7
+(2 rows)
+

@@ -241,8 +241,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if bs, ok := ectx.Session.(*executor.BasicSession); ok {
 			bs.SetOnCommitActions(connTx.OnCommitActions)
 		}
-		ectx.PendingEnumValues = connTx.PendingEnumValues
-		ectx.PendingCreatedEnums = connTx.PendingCreatedEnums
+		ectx.UncommittedEnums = connTx.UncommittedEnums
 		// Wire session-authorization role tracking so LEAKPROOF privilege checks
 		// work after SET SESSION AUTHORIZATION regress_unpriv_user, and so
 		// session_user()/current_user() (M0134-0009) see the live identity.
@@ -1029,7 +1028,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// COMMIT/ROLLBACK) — but ONLY while an explicit transaction is open.
 		// Since TracksDDLUndo() now also lets a message-scoped autocommit
 		// throwaway session (NewAutocommitUndoSession) populate
-		// ectx.PendingCreatedEnums/etc., writing those back unconditionally
+		// ectx.UncommittedEnums/etc., writing those back unconditionally
 		// would leak them into connTx past the end of THIS Query message —
 		// the next, wholly unrelated autocommit message would then inherit a
 		// stale "pending" entry for an already-committed type and could have
@@ -1041,8 +1040,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// (autocommit-then-BEGIN, same message) combination is a separate,
 		// still-open follow-up (see the design doc).
 		if connTx != nil && connTx.InExplicit() {
-			connTx.PendingEnumValues = ectx.PendingEnumValues
-			connTx.PendingCreatedEnums = ectx.PendingCreatedEnums
+			connTx.UncommittedEnums = ectx.UncommittedEnums
 		}
 	}
 	// Update pg_stat_activity after successful execution: upstream parks as

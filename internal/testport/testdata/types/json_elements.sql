@@ -14,3 +14,6 @@ select '{"a": "\u0000"}'::json->>'a';
 select '{"a": "\ud83d"}'::json->>'a';
 select '{"\ud83d": 1, "a": 2}'::json->>'a';
 select '{"a": {"b": 1}}'::jsonb #> array['a', null], '{"NULL": 1}'::json #> array[null]::text[], '{"a": {"b": 1}}'::jsonb #> array[array['a','b']], '{"a": {"b": 1}}'::jsonb #>> '{}'::text[];
+select '5'::jsonb->0, '5'::jsonb->-1, '5'::jsonb->1, '"a"'::jsonb->>0, 'null'::jsonb->0, 'null'::jsonb->>0, '5'::jsonb->'0', '{}'::jsonb->0, ('{"a": 7}'::jsonb->'a')->0, ('{"a": 7}'::json->'a')->0;
+create table s(j jsonb, i int); insert into s values ('5', 0), ('"b"', -1), ('{"a": 7}', 0), (null, 0), ('null', 0);
+select j->0, j->i, j->>i, (j->'a')->0 from s; select count(*) from s where j->0 = '5';

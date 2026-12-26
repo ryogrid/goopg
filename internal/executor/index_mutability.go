@@ -229,10 +229,6 @@ func walkParserExprFuncCalls(e parser.Expr, visit func(*parser.FuncCall)) {
 	case *parser.LikeEscapePattern:
 		walkParserExprFuncCalls(x.Pattern, visit)
 		walkParserExprFuncCalls(x.Escape, visit)
-	case *parser.SimilarToPattern:
-		walkParserExprFuncCalls(x.Left, visit)
-		walkParserExprFuncCalls(x.Pattern, visit)
-		walkParserExprFuncCalls(x.Escape, visit)
 	case *parser.ExtractExpr:
 		walkParserExprFuncCalls(x.Source, visit)
 	case *parser.GroupingCall:

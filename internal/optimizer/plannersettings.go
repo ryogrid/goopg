@@ -147,6 +147,8 @@ type PlannerSettings struct {
 	// LiteralClock is the time that now, today, tomorrow and yesterday mean in a
 	// literal. Zero leaves them to the execution.
 	LiteralClock time.Time
+	// Literals is told the type that an untyped literal gets.
+	Literals LiteralWatcher
 
 	// EnableHashAgg / EnablePresortedAggregate / Geqo / GeqoThreshold are the
 	// remaining P2-02c bridges. Same defect as EnableMemoize below: each
