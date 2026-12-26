@@ -1,0 +1,81 @@
+create table pp(id int, k int, a int, t text, b bool);
+CREATE TABLE
+create unique index pp1 on pp(id) where a > 0;
+CREATE INDEX
+insert into pp values (1,1,1) on conflict (id) do nothing;
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+insert into pp values (1,1,1) on conflict (id) where a > 0 do nothing;
+INSERT 0 1
+insert into pp values (1,1,1) on conflict (id) where a > 5 do nothing;
+INSERT 0 0
+insert into pp values (1,1,1) on conflict (id) where a > 1 do update set k = 9;
+INSERT 0 1
+insert into pp values (1,1,1) on conflict (id) where a > 0 and b do update set k = 10;
+INSERT 0 1
+insert into pp values (1,1,1) on conflict (id) where a > 1 + 1 do update set k = pp.k + 1;
+INSERT 0 1
+insert into pp values (1,1,1) on conflict (id) where pp.a > 0 or a > 3 do update set k = pp.k + 1;
+INSERT 0 1
+insert into pp values (1,1,-1) on conflict (id) where a > 0 do nothing;
+INSERT 0 1
+insert into pp values (1,1,-1) on conflict (id) where a < 0 do nothing;
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+insert into pp values (1,1,-1) on conflict (id) where a >= 0 do nothing;
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+insert into pp values (1,1,-1) on conflict (id) where a = 4 do nothing;
+INSERT 0 1
+insert into pp values (1,1,-1) on conflict (id) where a = 0 do nothing;
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+insert into pp values (1,1,-1) on conflict (id) where a in (1,2) do nothing;
+INSERT 0 1
+insert into pp values (1,1,-1) on conflict (id) where b do nothing;
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+drop index pp1; create unique index pp1 on pp(k) where t is not null and b;
+DROP INDEX
+CREATE INDEX
+insert into pp values (2,40,1,'x',true) on conflict (k) where t is not null and b do nothing;
+INSERT 0 1
+insert into pp values (2,40,1,'x',true) on conflict (k) where b and t is not null do nothing;
+INSERT 0 0
+insert into pp values (2,40,1,'x',true) on conflict (k) where t = 'x' and b do nothing;
+INSERT 0 0
+insert into pp values (2,40,1,'x',true) on conflict (k) where b = true and t like 'a%' do nothing;
+INSERT 0 0
+insert into pp values (2,40,1,'x',true) on conflict (k) where b do nothing;
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+drop index pp1; create unique index pp1 on pp(lower(t)) where t = 'x';
+DROP INDEX
+CREATE INDEX
+insert into pp values (2,40,1,'x',true) on conflict (lower(t)) where t = 'x' do nothing;
+INSERT 0 0
+insert into pp values (2,40,1,'x',true) on conflict (lower(t)) where t = 'x'::text do nothing;
+INSERT 0 0
+insert into pp values (2,40,1,'x',true) on conflict (lower(t)) where t = 'y' do nothing;
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+drop index pp1; create unique index pp1 on pp(k) where t in ('x', 'y');
+DROP INDEX
+CREATE INDEX
+insert into pp values (2,40,1,'x',true) on conflict (k) where t in ('x','y') do nothing;
+INSERT 0 0
+insert into pp values (2,40,1,'x',true) on conflict (k) where t = 'x' do nothing;
+INSERT 0 0
+insert into pp values (2,40,1,'x',true) on conflict (k) where t = 'z' do nothing;
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+create view pv as select k as kk, t as tt, id, a from pp;
+CREATE VIEW
+insert into pv values (40, 'x', 1, 2) on conflict (kk) where tt = 'x' do nothing;
+INSERT 0 0
+insert into pv values (40, 'x', 1, 2) on conflict (kk) where tt = 'q' do nothing;
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+select * from pp order by 1,2,3; drop table pp cascade;
+ id | k  | a  | t | b 
+----+----+----+---+---
+  1 |  1 | -1 |   | 
+  1 |  1 | -1 |   | 
+  1 |  1 | -1 |   | 
+  1 | 12 |  1 |   | 
+  2 | 40 |  1 | x | t
+(5 rows)
+
+NOTICE:  drop cascades to view pv
+DROP TABLE

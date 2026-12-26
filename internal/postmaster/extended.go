@@ -89,7 +89,7 @@ type extendedMessageError struct {
 	Detail   string // errdetail text; "" = omit FieldDetail
 	Hint     string // errhint text; "" = omit FieldHint
 	Routine  string
-	Position int // 1-based byte offset; 0 = omit FieldPosition
+	Position int // 1-based offset; 0 = omit FieldPosition
 	// Context is the CONTEXT (W) field: error-context lines, innermost
 	// first, one per line. M0095-0004i4a.
 	Context string
@@ -114,7 +114,7 @@ type extendedQueryError struct {
 	Message  string
 	Detail   string // errdetail text; "" = omit FieldDetail
 	Hint     string // errhint text; "" = omit FieldHint
-	Position int    // 1-based byte offset; 0 = omit FieldPosition
+	Position int    // 1-based offset; 0 = omit FieldPosition
 	Context  string // CONTEXT (W) field text; "" = omit. M0095-0004i4a.
 	Object   executor.ErrorObject
 }
@@ -195,6 +195,7 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 	nparams := max(inferParamCount(query), len(declaredOIDs))
 	a, em := s.analyzeAtParse(state.ctx, query, sess, state.DBName, paramTypesFromOIDs(s.cfg.Catalog, declaredOIDs), nparams)
 	if em != nil {
+		em.Position = characterPosition(query, em.Position)
 		return em
 	}
 	// exec_parse_message's check_log_duration line. M0095-0004i4c.
@@ -665,7 +666,7 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 				}
 				ctxText += pc
 			}
-			return &extendedMessageError{Code: qerr.Code, Message: qerr.Message, Detail: qerr.Detail, Hint: qerr.Hint, Position: qerr.Position, Context: ctxText, Object: qerr.Object, Routine: "postmaster.handleExecuteFrame"}, nil
+			return &extendedMessageError{Code: qerr.Code, Message: qerr.Message, Detail: qerr.Detail, Hint: qerr.Hint, Position: characterPosition(portal.Statement.Query, qerr.Position), Context: ctxText, Object: qerr.Object, Routine: "postmaster.handleExecuteFrame"}, nil
 		}
 		if len(res.WarnFields) > 0 {
 			if err := w.WriteNoticeResponse(res.WarnFields); err != nil {

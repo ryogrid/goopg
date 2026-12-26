@@ -276,6 +276,7 @@ var dropCompatTags = map[string]string{
 	"text search template":      "DROP TEXT SEARCH TEMPLATE",
 	"text search configuration": "DROP TEXT SEARCH CONFIGURATION",
 	"cast":                      "DROP CAST",
+	"statistics":                "DROP STATISTICS",
 	"transform":                 "DROP TRANSFORM",
 	"sequence":                  "DROP SEQUENCE",
 	"schema":                    "DROP SCHEMA",

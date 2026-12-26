@@ -242,7 +242,7 @@ func TestPlanUpsertDoNothingNoTargetFindsArbiterUnderDistinctDBOid(t *testing.T)
 }
 
 // TestUpsertDoUpdateMixingExistingAndExcluded — the SET expression
-// references both the target's column (bare `label`) and
+// references both the target's column (`items.label`) and
 // `excluded.label`. Pins the planner-side merged 2N row layout:
 // existing tuple at indices 0..N-1, inserted tuple at N..2N-1.
 // The string-concat expression confirms both bindings round-trip
@@ -255,8 +255,8 @@ func TestUpsertDoUpdateMixingExistingAndExcluded(t *testing.T) {
 	}
 	tbl, _ := upsertSeed(t, ctx)
 
-	// SET label = label || '/' || excluded.label
-	rc := runUpsertSQL(t, ctx, "INSERT INTO items (id, label) VALUES (2, 'NEW') ON CONFLICT (id) DO UPDATE SET label = label || '/' || excluded.label")
+	// SET label = items.label || '/' || excluded.label
+	rc := runUpsertSQL(t, ctx, "INSERT INTO items (id, label) VALUES (2, 'NEW') ON CONFLICT (id) DO UPDATE SET label = items.label || '/' || excluded.label")
 	if rc != 1 {
 		t.Errorf("RowsAffected = %d, want 1", rc)
 	}

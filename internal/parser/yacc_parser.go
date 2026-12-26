@@ -17905,13 +17905,13 @@ yydefault:
 		yyDollar = yyS[yypt-3 : yypt+1]
 //line ../../tmp/goopg_grammar.y:4262
 		{
-			yyVAL.oct = arbiterAt(arbiterFromExprs(yyDollar[2].exprs), yyDollar[2].p)
+			yyVAL.oct = arbiterAt(arbiterFromExprs(yyDollar[2].exprs), yyDollar[1].p)
 		}
 	case 807:
 		yyDollar = yyS[yypt-5 : yypt+1]
 //line ../../tmp/goopg_grammar.y:4264
 		{
-			t := arbiterAt(arbiterFromExprs(yyDollar[2].exprs), yyDollar[2].p)
+			t := arbiterAt(arbiterFromExprs(yyDollar[2].exprs), yyDollar[1].p)
 			t.Where = yyDollar[5].expr
 			yyVAL.oct = t
 		}

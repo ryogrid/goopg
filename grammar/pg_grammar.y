@@ -4071,10 +4071,10 @@ opt_on_conflict:
 
 opt_arbiter:
 		/* empty */               { $$ = nil }
-	| '(' arbiter_elem_list ')'           { $$ = arbiterAt(arbiterFromExprs($2), $<p>2) } /* items may be expressions, not just names */
+	| '(' arbiter_elem_list ')'           { $$ = arbiterAt(arbiterFromExprs($2), $<p>1) } /* items may be expressions, not just names */
 	| '(' arbiter_elem_list ')' WHERE a_expr
 			{
-				t := arbiterAt(arbiterFromExprs($2), $<p>2)
+				t := arbiterAt(arbiterFromExprs($2), $<p>1)
 				t.Where = $5
 				$$ = t
 			}

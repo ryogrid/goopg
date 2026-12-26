@@ -5,6 +5,7 @@
 package analyzer
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -84,6 +85,10 @@ type scope struct {
 	// hidden are the entries of this level's range table that cannot be
 	// referenced from here. They are for error messages only.
 	hidden []hiddenRel
+	// arms are the queries that a set operation combines, as far as they are
+	// analyzed; setOp marks its scope. For error messages too.
+	arms  []*parser.SelectStmt
+	setOp bool
 	// siblings marks the scope that a join in parentheses gets from the items
 	// left of it: its rels are for LATERAL items only.
 	siblings bool
@@ -125,6 +130,7 @@ type scopeRel struct {
 	joined      *joinedRels // of the first relation of a FROM item
 	usingAs     []scopeRel  // the aliases that joins from here on give to USING
 	function    bool        // a function in FROM
+	joinAlias   bool        // a join with an alias, whose relations are hidden
 	scalar      bool        // a function that returns no row: its name means its column
 	// lateral says that a LATERAL item sees this relation, but must not read it.
 	lateral lateralBar
@@ -331,9 +337,9 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 			}
 		}
 		// UNION / INTERSECT / EXCEPT (with optional ALL) are all
-		// supported. Analyze the right side first (innermost first),
-		// then the left side with SetOp temporarily cleared to avoid
-		// infinite recursion. M0097-0024.
+		// supported. Analyze the left side, with SetOp temporarily cleared to
+		// avoid infinite recursion, and then the right one, as
+		// transformSetOperationTree does. M0097-0024.
 		//
 		// If the outermost set-op statement carries a WITH clause (e.g.
 		// `WITH cte AS (...) SELECT … UNION SELECT FROM cte`), the CTE
@@ -341,21 +347,20 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		// CTEs registered BEFORE recursing into the branches so that
 		// both the right and left sides can reference them. M0097-0047.
 		setOpParent := parent
+		if parent == nil || !parent.setOp || s.With != nil || len(s.OrderBy) > 0 || s.Limit != nil || s.Offset != nil {
+			setOpParent = &scope{parent: parent, cat: cat, setOp: true}
+		}
 		if s.With != nil {
-			ctxForSetOp := &scope{parent: parent, cat: cat}
 			// The WITH written before the whole chain belongs to THIS
 			// statement, so a data-modifying CTE in it is legal exactly
 			// when this statement is the root. A WITH written inside a
 			// parenthesised ARM is a different query level and reaches
 			// analyzeWith with stmtRoot=false below. M0125-0051.
-			if err := analyzeWith(s.With, ctxForSetOp, stmtRoot); err != nil {
+			if err := analyzeWith(s.With, setOpParent, stmtRoot); err != nil {
 				return err
 			}
-			setOpParent = ctxForSetOp
 		}
-		if err := analyzeSelectWithParent(s.SetOp.Right, cat, setOpParent); err != nil {
-			return err
-		}
+		before := len(setOpParent.arms)
 		saved := s.SetOp
 		s.SetOp = nil
 		savedWith := s.With
@@ -374,6 +379,18 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		s.OrderBy = savedOrder
 		if err != nil {
 			return err
+		}
+		left := *s
+		left.SetOp, left.With, left.OrderBy, left.Limit, left.Offset = nil, nil, nil, nil, nil
+		if len(setOpParent.arms) == before {
+			setOpParent.arms = append(setOpParent.arms, &left)
+		}
+		before = len(setOpParent.arms)
+		if err := analyzeSelectWithParent(s.SetOp.Right, cat, setOpParent); err != nil {
+			return err
+		}
+		if len(setOpParent.arms) == before {
+			setOpParent.arms = append(setOpParent.arms, s.SetOp.Right)
 		}
 		return nil
 	}
@@ -487,6 +504,12 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 			return analyzeError(s.Offset.Pos(), "42804", "argument of OFFSET must be type bigint, not type "+operandTypeDisplayName(scopeCatalog(ctx), s.Offset, typ))
 		}
 	}
+	// A window that no function uses is checked too.
+	for _, nw := range s.WindowClause {
+		if err := analyzeWindowDef(nw.Def, ctx); err != nil {
+			return err
+		}
+	}
 	if len(s.Locking) > 0 {
 		if err := analyzeLockingClauses(s, ctx); err != nil {
 			return err
@@ -522,9 +545,8 @@ func namesStarColumn(e parser.Expr, targets []parser.ResTarget, ctx *scope) bool
 func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 	// Build CTE scope so the INSERT's SELECT body (including subqueries)
 	// can reference modifying CTEs by name. M0100-0010.
-	var cteCtx *scope
+	cteCtx := &scope{cat: cat}
 	if s.With != nil {
-		cteCtx = &scope{cat: cat}
 		// A WITH on the INSERT being analyzed is a root WITH exactly when
 		// no planner-supplied outer scope is in force. M0125-0051.
 		if err := analyzeWith(s.With, cteCtx, outerScopeOf(cat) == nil); err != nil {
@@ -535,6 +557,9 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 	if err != nil {
 		return err
 	}
+	// The target is in the range table, but only ON CONFLICT and RETURNING read it.
+	target := scopeRel{table: tbl, alias: s.Target.Alias}
+	cteCtx.hidden = []hiddenRel{{scopeRel: target}}
 	// INSERT … SELECT: analyze the SELECT sub-statement and skip VALUES checks.
 	// Pass cteCtx as parent so the SELECT sees modifying CTE names.
 	if s.Select != nil {
@@ -599,16 +624,12 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 	}
 	for _, row := range s.Rows {
 		for _, e := range row {
-			if _, err := analyzeExpr(e, nil); err != nil {
-				if cr, ok := e.(*parser.ColumnRef); ok && cr.Table == "" {
-					if ae, ok := err.(*AnalyzeError); ok && ae.Code == "42703" && ae.Detail == "" {
-						ae.Detail, ae.Hint = hiddenColumn(cr.Column, &scope{hidden: []hiddenRel{{scopeRel: scopeRel{table: tbl, alias: s.Target.Alias}}}})
-					}
-				}
+			if _, err := analyzeExpr(e, cteCtx); err != nil {
 				return err
 			}
 		}
 	}
+	cteCtx.hidden = nil
 	if s.OnConflict != nil {
 		if err := analyzeOnConflict(s.OnConflict, tbl, cat, s.Target.Alias, cteCtx); err != nil {
 			return err
@@ -663,6 +684,33 @@ func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat cata
 			"For example, ON CONFLICT (column_name).")
 	}
 
+	// Build the DO UPDATE scope:
+	//   - target table — primary, bare refs resolve here. Carries
+	//     the user-provided alias (if any) so `t.col` works for
+	//     `INSERT INTO foo AS t … DO UPDATE SET … = t.col`.
+	//   - excluded — pseudo-table with the same column shape; a bare
+	//     name is ambiguous, as in PostgreSQL.
+	primaryAlias := targetAlias
+	if primaryAlias == "" {
+		primaryAlias = tbl.Name
+	}
+	primaryRel := scopeRel{table: tbl, alias: primaryAlias}
+	if targetAlias != "" {
+		// When the target has an alias the original table name must
+		// not qualify the primary rel — only the alias is valid.
+		// Deferred (not immediate) so a qualifiedOnly binding with
+		// the same name (the excluded pseudo-table) can still match.
+		primaryRel.blockOriginalName = true
+	}
+	ctx := &scope{
+		cat:    cat,
+		parent: with,
+		rels: []scopeRel{
+			primaryRel,
+			{table: tbl, alias: "excluded"},
+		},
+	}
+
 	// Validate the conflict target shape:
 	//   - column-list form: each named column must exist on the
 	//     target table; the planner picks the unique-arbiter index
@@ -672,6 +720,12 @@ func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat cata
 	//     the target table. Mirrors upstream's
 	//     "constraint X for table Y does not exist" / "is not a
 	//     unique constraint" diagnostics.
+	inference := *ctx
+	inference.rels = ctx.rels[:1]
+	if oc.Action == parser.OnConflictUpdate {
+		// It cannot read `excluded`, but the entry exists for the hint.
+		inference.hidden = []hiddenRel{{scopeRel: ctx.rels[1], at: 1}}
+	}
 	if oc.Target != nil {
 		switch {
 		case oc.Target.Constraint != "":
@@ -692,24 +746,22 @@ func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat cata
 				return analyzeError(oc.Target.Pos(), "42601",
 					"ON CONFLICT target requires at least one column")
 			}
-			for _, col := range oc.Target.Columns {
+			for i, col := range oc.Target.Columns {
 				if col == "" {
-					// Expression column (e.g. lower(key)) — existence
-					// check deferred to the planner's arbiter-index
-					// resolution.
+					if i < len(oc.Target.Exprs) && oc.Target.Exprs[i] != nil {
+						if _, err := analyzeExpr(oc.Target.Exprs[i], &inference); err != nil {
+							return err
+						}
+					}
 					continue
 				}
 				if _, ok := lookupColumn(tbl, col); !ok {
-					// PG uses the bare "column X does not exist" form
-					// for conflict-inference columns (no "of relation").
-					ae := analyzeError(oc.Target.Pos(), "42703",
-						fmt.Sprintf("column %q does not exist", col))
-					// Add a "did you mean" hint suggesting similar column names from
-					// both the target table and the excluded pseudo-table (like PG).
-					if h := suggestConflictColumnHint(tbl.Columns, tbl.Name, col); h != "" {
-						ae.Hint = h
-					}
-					return ae
+					return errorMissingColumn(parser.NewColumnRef(oc.Target.Pos(), []string{col}), &inference)
+				}
+			}
+			if oc.Target.Where != nil {
+				if err := analyzeWhere(oc.Target.Where, &inference); err != nil {
+					return err
 				}
 			}
 		}
@@ -719,32 +771,6 @@ func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat cata
 		return nil
 	}
 
-	// Build the DO UPDATE scope:
-	//   - target table — primary, bare refs resolve here. Carries
-	//     the user-provided alias (if any) so `t.col` works for
-	//     `INSERT INTO foo AS t … DO UPDATE SET … = t.col`.
-	//   - excluded — pseudo-table with the same column shape;
-	//     qualifiedOnly so bare refs don't become ambiguous.
-	primaryAlias := targetAlias
-	if primaryAlias == "" {
-		primaryAlias = tbl.Name
-	}
-	primaryRel := scopeRel{table: tbl, alias: primaryAlias}
-	if targetAlias != "" {
-		// When the target has an alias the original table name must
-		// not qualify the primary rel — only the alias is valid.
-		// Deferred (not immediate) so a qualifiedOnly binding with
-		// the same name (the excluded pseudo-table) can still match.
-		primaryRel.blockOriginalName = true
-	}
-	ctx := &scope{
-		cat:    cat,
-		parent: with,
-		rels: []scopeRel{
-			primaryRel,
-			{table: tbl, alias: "excluded", qualifiedOnly: true},
-		},
-	}
 	for _, assign := range oc.UpdateSet {
 		if err := checkAssigned(&assign, tbl, primaryAlias); err != nil {
 			return err
@@ -2144,26 +2170,28 @@ func analyzeWindowFuncCall(x *parser.FuncCall, ctx *scope) (catalog.Type, error)
 		}
 		retType = catalog.Type{Name: "unknown"}
 	}
-	for _, pe := range x.Over.PartitionBy {
-		if exprHasWindowFunc(pe) {
-			return catalog.Type{}, analyzeError(pe.Pos(), "0A000", "nested window functions are not supported")
-		}
-		if _, err := analyzeExpr(pe, ctx); err != nil {
-			return catalog.Type{}, err
-		}
-	}
-	for _, ob := range x.Over.OrderBy {
-		if exprHasWindowFunc(ob.Expr) {
-			return catalog.Type{}, analyzeError(ob.Expr.Pos(), "0A000", "nested window functions are not supported")
-		}
-		if _, err := analyzeExpr(ob.Expr, ctx); err != nil {
-			return catalog.Type{}, err
-		}
-	}
-	if err := validateWindowFrame(x.Over.Frame, x.Over.Pos(), len(x.Over.OrderBy), ctx); err != nil {
+	if err := analyzeWindowDef(x.Over, ctx); err != nil {
 		return catalog.Type{}, err
 	}
 	return retType, nil
+}
+
+// analyzeWindowDef checks one window definition (transformWindowDefinitions).
+func analyzeWindowDef(def *parser.WindowDef, ctx *scope) error {
+	exprs := slices.Clone(def.PartitionBy)
+	for _, sb := range def.OrderBy {
+		exprs = append(exprs, sb.Expr)
+	}
+	for _, e := range exprs {
+		var nested *parser.FuncCall
+		if exprHasCall(e, func(fc *parser.FuncCall) bool { nested = fc; return fc.Over != nil }) {
+			return analyzeError(nested.Pos(), "42P20", "window functions are not allowed in window definitions")
+		}
+		if _, err := analyzeExpr(e, ctx); err != nil {
+			return err
+		}
+	}
+	return validateWindowFrame(def.Frame, def.Pos(), len(def.OrderBy), ctx)
 }
 
 // validateWindowFrame validates a parsed window frame clause's mode
@@ -2236,6 +2264,9 @@ func resolveColumnRefType(x *parser.ColumnRef, ctx *scope) (catalog.Type, error)
 	// for correlated subqueries.
 	for cur := ctx; cur != nil; cur = cur.parent {
 		ty, ok, err := resolveColumnRefTypeAt(x, cur)
+		if err == errMissingColumn {
+			err = errorMissingColumn(x, ctx)
+		}
 		if err != nil {
 			return catalog.Type{}, err
 		}
@@ -2264,43 +2295,11 @@ func resolveColumnRefType(x *parser.ColumnRef, ctx *scope) (catalog.Type, error)
 	if x.Table != "" {
 		return catalog.Type{}, errorMissingRTE(x.Pos(), x.Schema, x.Table, ctx)
 	}
-	ae := analyzeError(x.Pos(), "42703", fmt.Sprintf("column %q does not exist", x.Column))
-	if ae.Detail, ae.Hint = hiddenColumn(x.Column, ctx); ae.Detail != "" {
-		return catalog.Type{}, ae
-	}
-	// Unqualified miss: PG's errorMissingColumn (parse_relation.c) still
-	// scans the local FROM-clause namespace for a near-miss and hints with
-	// the RTE-qualified name of the match, even though the original
-	// reference carried no qualifier — e.g. `SELECT real_nam` against
-	// `FROM t AS x(real_name)` hints `"x.real_name"`. Mirrors the planner's
-	// suggestColumnHintAllBindings (Hard-won Rule #2). M0134-0120.
-	if x.Schema == "" && ctx != nil {
-		if hint := suggestAnalyzerColumnHintAllRels(ctx, x.Column); hint != "" {
-			ae.Hint = hint
-		}
-	}
-	return catalog.Type{}, ae
+	return catalog.Type{}, errorMissingColumn(x, ctx)
 }
 
-// suggestAnalyzerColumnHintAllRels scans the local (non-qualifiedOnly)
-// FROM-clause relations of ctx for a column whose name is within edit
-// distance 1 of want, returning the first match's suggestAnalyzerColumnHint
-// text. Returns "" when nothing close enough is found. M0134-0120.
-func suggestAnalyzerColumnHintAllRels(ctx *scope, want string) string {
-	for _, r := range ctx.rels {
-		if r.qualifiedOnly {
-			continue
-		}
-		qualifier := r.alias
-		if qualifier == "" {
-			qualifier = r.table.Name
-		}
-		if hint := suggestAnalyzerColumnHint(r.table.Columns, qualifier, want); hint != "" {
-			return hint
-		}
-	}
-	return ""
-}
+// errMissingColumn is resolveColumnRefTypeAt's: the relation has no such column.
+var errMissingColumn = errors.New("missing column")
 
 // resolveColumnRefTypeAt tries to resolve x at a single scope
 // level. Returns (type, true, nil) on hit, (_, false, nil) on
@@ -2376,16 +2375,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 			if isRowFunction(ctx.cat, matched.table, x) {
 				return catalog.Type{Name: "unknown"}, true, nil
 			}
-			// Use qualified "table.col" format to match PG output.
-			qualifier := matched.alias
-			if qualifier == "" {
-				qualifier = matched.table.Name
-			}
-			ae := analyzeError(x.Pos(), "42703", fmt.Sprintf("column %s.%s does not exist", qualifier, x.Column))
-			if hint := suggestAnalyzerColumnHint(matched.table.Columns, qualifier, x.Column); hint != "" {
-				ae.Hint = hint
-			}
-			return catalog.Type{}, false, ae
+			return catalog.Type{}, false, errMissingColumn
 		}
 		return col.Type, true, nil
 	}
@@ -3008,6 +2998,7 @@ func analyzeRecursiveCTE(item parser.WithItem, ctx *scope) error {
 		tbl.ViewColumnAliases = append(tbl.ViewColumnAliases, c.Name)
 	}
 	ctx.ctes[item.Name] = tbl
+	inner.arms = []*parser.SelectStmt{item.Left}
 	return analyzeSelectWithParent(item.Right, ctx.cat, inner)
 }
 
@@ -3986,87 +3977,6 @@ func PGDisplayTypeName(name string) string { return pgDisplayTypeName(name) }
 
 // pgDisplayTypeName converts internal type names to the PG-compatible
 // display form used in error messages (e.g. "int8" → "integer"). M0097-0063.
-// suggestConflictColumnHint returns a PG-style hint for an ON CONFLICT
-// inference column that doesn't exist. It looks for a similar column in both
-// the target table (qualified with tblName) and the excluded pseudo-table,
-// producing e.g. `Perhaps you meant to reference the column "t.key" or the
-// column "excluded.key".`
-func suggestConflictColumnHint(cols []catalog.Column, tblName, want string) string {
-	wl := want
-	var tblMatch, exclMatch string
-	for _, c := range cols {
-		cl := c.Name
-		if cl == wl {
-			return ""
-		}
-		if analyzerColumnEditDistance1(cl, wl) {
-			if tblMatch == "" {
-				tblMatch = fmt.Sprintf("%q", tblName+"."+c.Name)
-			}
-			if exclMatch == "" {
-				exclMatch = fmt.Sprintf("%q", "excluded."+c.Name)
-			}
-		}
-	}
-	if tblMatch == "" {
-		return ""
-	}
-	if exclMatch != "" && exclMatch != tblMatch {
-		return fmt.Sprintf("Perhaps you meant to reference the column %s or the column %s.", tblMatch, exclMatch)
-	}
-	return fmt.Sprintf("Perhaps you meant to reference the column %s.", tblMatch)
-}
-
-// suggestAnalyzerColumnHint returns a HINT when a column in cols is within
-// edit distance 1 of want. Mirrors suggestColumnHint in the planner.
-func suggestAnalyzerColumnHint(cols []catalog.Column, qualifier, want string) string {
-	if len(want) < 2 {
-		return "" // more than half of it would be different (updateFuzzyAttrMatchState)
-	}
-	wl := want
-	for _, c := range cols {
-		cl := c.Name
-		if cl == wl {
-			return ""
-		}
-		if analyzerColumnEditDistance1(cl, wl) {
-			return fmt.Sprintf("Perhaps you meant to reference the column %q.", qualifier+"."+c.Name)
-		}
-	}
-	return ""
-}
-
-func analyzerColumnEditDistance1(a, b string) bool {
-	// Rune-based, not byte-based: mirrors the planner's columnEditDistance1
-	// (Hard-won Rule #2 — the two suggestion engines must agree), and PG's
-	// varstr_levenshtein measures CHARACTER distance so a single non-ASCII
-	// character (e.g. § = 2 UTF-8 bytes) must count as one edit. M0134-0120.
-	ra, rb := []rune(a), []rune(b)
-	la, lb := len(ra), len(rb)
-	if la == lb {
-		diff := 0
-		for i := range ra {
-			if ra[i] != rb[i] {
-				diff++
-			}
-		}
-		return diff == 1
-	}
-	if la > lb {
-		ra, rb, la, lb = rb, ra, lb, la
-	}
-	if lb-la > 1 {
-		return false
-	}
-	for i := range rb {
-		candidate := append(append([]rune{}, rb[:i]...), rb[i+1:]...)
-		if string(candidate) == string(ra) {
-			return true
-		}
-	}
-	return false
-}
-
 func pgDisplayTypeName(name string) string {
 	switch name {
 	case "int2", "smallint":

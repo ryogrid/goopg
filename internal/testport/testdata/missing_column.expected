@@ -1,0 +1,1919 @@
+set client_min_messages = warning;
+SET
+drop view if exists v;
+DROP VIEW
+create table t(real_name text, id int, val int, date1 date, date2 date, key int unique);
+CREATE TABLE
+create table u(id int, valu int, other_thing int, a1 int, a2 int);
+CREATE TABLE
+create table w(id int, x int, dropme int, longcolumnname int);
+CREATE TABLE
+alter table w drop column dropme;
+ALTER TABLE
+create table ünï(größe int, naïve int);
+CREATE TABLE
+create view v as select id as vid, real_name as vname from t;
+CREATE VIEW
+-- simple
+select real_nam from t;
+ERROR:  column "real_nam" does not exist
+LINE 1: select real_nam from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.real_name".
+select rael_name from t;
+ERROR:  column "rael_name" does not exist
+LINE 1: select rael_name from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.real_name".
+select rel_nme from t;
+ERROR:  column "rel_nme" does not exist
+LINE 1: select rel_nme from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.real_name".
+select rl_nme from t;
+ERROR:  column "rl_nme" does not exist
+LINE 1: select rl_nme from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.real_name".
+select r_nm from t;
+ERROR:  column "r_nm" does not exist
+LINE 1: select r_nm from t;
+               ^
+select i from t;
+ERROR:  column "i" does not exist
+LINE 1: select i from t;
+               ^
+select d from t;
+ERROR:  column "d" does not exist
+LINE 1: select d from t;
+               ^
+select ix from t;
+ERROR:  column "ix" does not exist
+LINE 1: select ix from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select vl from t;
+ERROR:  column "vl" does not exist
+LINE 1: select vl from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select vaal from t;
+ERROR:  column "vaal" does not exist
+LINE 1: select vaal from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select date from t;
+ERROR:  column "date" does not exist
+LINE 1: select date from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.date1" or the column "t.date2".
+select date3 from t;
+ERROR:  column "date3" does not exist
+LINE 1: select date3 from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.date1" or the column "t.date2".
+select dat from t;
+ERROR:  column "dat" does not exist
+LINE 1: select dat from t;
+               ^
+select datee from t;
+ERROR:  column "datee" does not exist
+LINE 1: select datee from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.date1" or the column "t.date2".
+select a from u;
+ERROR:  column "a" does not exist
+LINE 1: select a from u;
+               ^
+select a3 from u;
+ERROR:  column "a3" does not exist
+LINE 1: select a3 from u;
+               ^
+HINT:  Perhaps you meant to reference the column "u.a1" or the column "u.a2".
+select ax from u;
+ERROR:  column "ax" does not exist
+LINE 1: select ax from u;
+               ^
+HINT:  Perhaps you meant to reference the column "u.a1" or the column "u.a2".
+select a12 from u;
+ERROR:  column "a12" does not exist
+LINE 1: select a12 from u;
+               ^
+HINT:  Perhaps you meant to reference the column "u.a1" or the column "u.a2".
+select REAL_NAME2 from t;
+ERROR:  column "real_name2" does not exist
+LINE 1: select REAL_NAME2 from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.real_name".
+select "Real_Name" from t;
+ERROR:  column "Real_Name" does not exist
+LINE 1: select "Real_Name" from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.real_name".
+select "REAL_NAME" from t;
+ERROR:  column "REAL_NAME" does not exist
+LINE 1: select "REAL_NAME" from t;
+               ^
+select dropm from w;
+ERROR:  column "dropm" does not exist
+LINE 1: select dropm from w;
+               ^
+select dropme from w;
+ERROR:  column "dropme" does not exist
+LINE 1: select dropme from w;
+               ^
+select xx from w;
+ERROR:  column "xx" does not exist
+LINE 1: select xx from w;
+               ^
+HINT:  Perhaps you meant to reference the column "w.x".
+select longcolumnnam from w;
+ERROR:  column "longcolumnnam" does not exist
+LINE 1: select longcolumnnam from w;
+               ^
+HINT:  Perhaps you meant to reference the column "w.longcolumnname".
+select longcolumnxxxx from w;
+ERROR:  column "longcolumnxxxx" does not exist
+LINE 1: select longcolumnxxxx from w;
+               ^
+select longcolxxxname from w;
+ERROR:  column "longcolxxxname" does not exist
+LINE 1: select longcolxxxname from w;
+               ^
+HINT:  Perhaps you meant to reference the column "w.longcolumnname".
+select groesse from ünï;
+ERROR:  column "groesse" does not exist
+LINE 1: select groesse from ünï;
+               ^
+select größ from ünï;
+ERROR:  column "größ" does not exist
+LINE 1: select größ from ünï;
+               ^
+HINT:  Perhaps you meant to reference the column "ünï.größe".
+select grösse from ünï;
+ERROR:  column "grösse" does not exist
+LINE 1: select grösse from ünï;
+               ^
+HINT:  Perhaps you meant to reference the column "ünï.größe".
+select naive from ünï;
+ERROR:  column "naive" does not exist
+LINE 1: select naive from ünï;
+               ^
+HINT:  Perhaps you meant to reference the column "ünï.naïve".
+select naiv from ünï;
+ERROR:  column "naiv" does not exist
+LINE 1: select naiv from ünï;
+               ^
+HINT:  Perhaps you meant to reference the column "ünï.naïve".
+select nïve from ünï;
+ERROR:  column "nïve" does not exist
+LINE 1: select nïve from ünï;
+               ^
+HINT:  Perhaps you meant to reference the column "ünï.naïve".
+-- qualified
+select t.real_nam from t;
+ERROR:  column t.real_nam does not exist
+LINE 1: select t.real_nam from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.real_name".
+select t.idd from t;
+ERROR:  column t.idd does not exist
+LINE 1: select t.idd from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select x.real_nam from t x;
+ERROR:  column x.real_nam does not exist
+LINE 1: select x.real_nam from t x;
+               ^
+HINT:  Perhaps you meant to reference the column "x.real_name".
+select x.vall from t x, u y;
+ERROR:  column x.vall does not exist
+LINE 1: select x.vall from t x, u y;
+               ^
+HINT:  Perhaps you meant to reference the column "x.val".
+select t.valu from t, u;
+ERROR:  column t.valu does not exist
+LINE 1: select t.valu from t, u;
+               ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "u.valu".
+select u.val from t, u;
+ERROR:  column u.val does not exist
+LINE 1: select u.val from t, u;
+               ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "u.valu".
+select u.real_name from t, u;
+ERROR:  column u.real_name does not exist
+LINE 1: select u.real_name from t, u;
+               ^
+HINT:  Perhaps you meant to reference the column "t.real_name".
+select u.key from t, u;
+ERROR:  column u.key does not exist
+LINE 1: select u.key from t, u;
+               ^
+HINT:  Perhaps you meant to reference the column "t.key".
+select y.val from t x, u y;
+ERROR:  column y.val does not exist
+LINE 1: select y.val from t x, u y;
+               ^
+HINT:  Perhaps you meant to reference the column "x.val" or the column "y.valu".
+select tt.id from t tt, u t;
+ id 
+----
+(0 rows)
+
+select t.valu from t, u t1;
+ERROR:  column t.valu does not exist
+LINE 1: select t.valu from t, u t1;
+               ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "t1.valu".
+select t1.id2 from t t1, t t2;
+ERROR:  column t1.id2 does not exist
+LINE 1: select t1.id2 from t t1, t t2;
+               ^
+HINT:  Perhaps you meant to reference the column "t1.id".
+select t1.valx from t t1, t t2;
+ERROR:  column t1.valx does not exist
+LINE 1: select t1.valx from t t1, t t2;
+               ^
+HINT:  Perhaps you meant to reference the column "t1.val".
+select tab1.val from t tab2, u tab1;
+ERROR:  column tab1.val does not exist
+LINE 1: select tab1.val from t tab2, u tab1;
+               ^
+HINT:  Perhaps you meant to reference the column "tab2.val" or the column "tab1.valu".
+select tab1.vals from t tab2, u tab1;
+ERROR:  column tab1.vals does not exist
+LINE 1: select tab1.vals from t tab2, u tab1;
+               ^
+HINT:  Perhaps you meant to reference the column "tab1.valu".
+-- two
+select valx from t t1, t t2;
+ERROR:  column "valx" does not exist
+LINE 1: select valx from t t1, t t2;
+               ^
+HINT:  Perhaps you meant to reference the column "t1.val" or the column "t2.val".
+select valx from t, u;
+ERROR:  column "valx" does not exist
+LINE 1: select valx from t, u;
+               ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "u.valu".
+select va from t t1, t t2, t t3;
+ERROR:  column "va" does not exist
+LINE 1: select va from t t1, t t2, t t3;
+               ^
+select vals from t, u;
+ERROR:  column "vals" does not exist
+LINE 1: select vals from t, u;
+               ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "u.valu".
+select idx from t, u, w;
+ERROR:  column "idx" does not exist
+LINE 1: select idx from t, u, w;
+               ^
+select idx from t, u;
+ERROR:  column "idx" does not exist
+LINE 1: select idx from t, u;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id" or the column "u.id".
+select idd from t, u;
+ERROR:  column "idd" does not exist
+LINE 1: select idd from t, u;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id" or the column "u.id".
+-- ctid etc
+select ctidd from t;
+ERROR:  column "ctidd" does not exist
+LINE 1: select ctidd from t;
+               ^
+select ctid2 from t;
+ERROR:  column "ctid2" does not exist
+LINE 1: select ctid2 from t;
+               ^
+select xminn from t;
+ERROR:  column "xminn" does not exist
+LINE 1: select xminn from t;
+               ^
+select t.ctidd from t;
+ERROR:  column t.ctidd does not exist
+LINE 1: select t.ctidd from t;
+               ^
+select oid from t;
+ERROR:  column "oid" does not exist
+LINE 1: select oid from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select t.oid from t;
+ERROR:  column t.oid does not exist
+LINE 1: select t.oid from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select tableoi from t;
+ERROR:  column "tableoi" does not exist
+LINE 1: select tableoi from t;
+               ^
+select s.ctid from (select 1 as a) s;
+ERROR:  column s.ctid does not exist
+LINE 1: select s.ctid from (select 1 as a) s;
+               ^
+select ctid from (select 1 as a) s;
+ERROR:  column "ctid" does not exist
+LINE 1: select ctid from (select 1 as a) s;
+               ^
+select ctid from v;
+ERROR:  column "ctid" does not exist
+LINE 1: select ctid from v;
+               ^
+HINT:  Perhaps you meant to reference the column "v.vid".
+select v.ctid from v;
+ERROR:  column v.ctid does not exist
+LINE 1: select v.ctid from v;
+               ^
+HINT:  Perhaps you meant to reference the column "v.vid".
+select cmid from t;
+ERROR:  column "cmid" does not exist
+LINE 1: select cmid from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id".
+-- subquery, cte, function, values
+select aa from (select 1 as ab) s;
+ERROR:  column "aa" does not exist
+LINE 1: select aa from (select 1 as ab) s;
+               ^
+HINT:  Perhaps you meant to reference the column "s.ab".
+select bb from (values(1,2)) v(ab,cd);
+ERROR:  column "bb" does not exist
+LINE 1: select bb from (values(1,2)) v(ab,cd);
+               ^
+HINT:  Perhaps you meant to reference the column "v.ab".
+select column3 from (values (1,2)) v;
+ERROR:  column "column3" does not exist
+LINE 1: select column3 from (values (1,2)) v;
+               ^
+HINT:  Perhaps you meant to reference the column "v.column1" or the column "v.column2".
+select column1x from (values (1,2)) v;
+ERROR:  column "column1x" does not exist
+LINE 1: select column1x from (values (1,2)) v;
+               ^
+HINT:  Perhaps you meant to reference the column "v.column1".
+with c as (select 1 as foo) select fo from c;
+ERROR:  column "fo" does not exist
+LINE 1: with c as (select 1 as foo) select fo from c;
+                                           ^
+HINT:  Perhaps you meant to reference the column "c.foo".
+with c(bar) as (select 1 as foo) select foo, baz from c;
+ERROR:  column "foo" does not exist
+LINE 1: with c(bar) as (select 1 as foo) select foo, baz from c;
+                                                ^
+with c as (select id from t) select val from c;
+ERROR:  column "val" does not exist
+LINE 1: with c as (select id from t) select val from c;
+                                            ^
+select generate_serie from generate_series(1,2);
+ERROR:  column "generate_serie" does not exist
+LINE 1: select generate_serie from generate_series(1,2);
+               ^
+HINT:  Perhaps you meant to reference the column "generate_series.generate_series".
+select gg from generate_series(1,2) g;
+ERROR:  column "gg" does not exist
+LINE 1: select gg from generate_series(1,2) g;
+               ^
+HINT:  Perhaps you meant to reference the column "g.g".
+select ordinalit from generate_series(1,2) with ordinality;
+ERROR:  column "ordinalit" does not exist
+LINE 1: select ordinalit from generate_series(1,2) with ordinality;
+               ^
+HINT:  Perhaps you meant to reference the column "generate_series.ordinality".
+select vvid from v;
+ERROR:  column "vvid" does not exist
+LINE 1: select vvid from v;
+               ^
+HINT:  Perhaps you meant to reference the column "v.vid".
+select v.idd from v;
+ERROR:  column v.idd does not exist
+LINE 1: select v.idd from v;
+               ^
+-- joins
+select idd from t join u using (id);
+ERROR:  column "idd" does not exist
+LINE 1: select idd from t join u using (id);
+               ^
+HINT:  Perhaps you meant to reference the column "t.id" or the column "u.id".
+select idd from t join u using (id) j;
+ERROR:  syntax error at or near "j"
+LINE 1: select idd from t join u using (id) j;
+                                            ^
+select j.idd from t join u using (id) j;
+ERROR:  syntax error at or near "j"
+LINE 1: select j.idd from t join u using (id) j;
+                                              ^
+select j.val from t join u using (id) as j;
+ERROR:  column j.val does not exist
+LINE 1: select j.val from t join u using (id) as j;
+               ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select id2 from t natural join u;
+ERROR:  column "id2" does not exist
+LINE 1: select id2 from t natural join u;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id" or the column "u.id".
+select idx from (t join u using (id)) j;
+ERROR:  column "idx" does not exist
+LINE 1: select idx from (t join u using (id)) j;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id" or the column "u.id".
+select j.idx from (t join u using (id)) j;
+ERROR:  column j.idx does not exist
+LINE 1: select j.idx from (t join u using (id)) j;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id" or the column "u.id".
+select t.id from (t join u using (id)) j;
+ERROR:  invalid reference to FROM-clause entry for table "t"
+LINE 1: select t.id from (t join u using (id)) j;
+               ^
+DETAIL:  There is an entry for table "t", but it cannot be referenced from this part of the query.
+select vall from (t cross join u) j;
+ERROR:  column "vall" does not exist
+LINE 1: select vall from (t cross join u) j;
+               ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "u.valu".
+select j.vall from (t cross join u) j;
+ERROR:  column j.vall does not exist
+LINE 1: select j.vall from (t cross join u) j;
+               ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "u.valu".
+select 1 from t join u on t.idd = u.id;
+ERROR:  column t.idd does not exist
+LINE 1: select 1 from t join u on t.idd = u.id;
+                                  ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select 1 from t join u on t.id = u.idd;
+ERROR:  column u.idd does not exist
+LINE 1: select 1 from t join u on t.id = u.idd;
+                                         ^
+HINT:  Perhaps you meant to reference the column "u.id".
+select 1 from t join u on idd = 1;
+ERROR:  column "idd" does not exist
+LINE 1: select 1 from t join u on idd = 1;
+                                  ^
+HINT:  Perhaps you meant to reference the column "t.id" or the column "u.id".
+select 1 from t join u on w.id = 1 join w on true;
+ERROR:  missing FROM-clause entry for table "w"
+LINE 1: select 1 from t join u on w.id = 1 join w on true;
+                                  ^
+select 1 from t join u on x = 1 join w on true;
+ERROR:  column "x" does not exist
+LINE 1: select 1 from t join u on x = 1 join w on true;
+                                  ^
+select 1 from t join u on xx = 1 join w on true;
+ERROR:  column "xx" does not exist
+LINE 1: select 1 from t join u on xx = 1 join w on true;
+                                  ^
+select 1 from t join u using (idd);
+ERROR:  column "idd" specified in USING clause does not exist in left table
+select 1 from t join u using (val);
+ERROR:  column "val" specified in USING clause does not exist in right table
+select 1 from t join u using (valu);
+ERROR:  column "valu" specified in USING clause does not exist in left table
+-- correlated
+select (select idd from u) from t;
+ERROR:  column "idd" does not exist
+LINE 1: select (select idd from u) from t;
+                       ^
+HINT:  Perhaps you meant to reference the column "u.id" or the column "t.id".
+select (select real_nam from u) from t;
+ERROR:  column "real_nam" does not exist
+LINE 1: select (select real_nam from u) from t;
+                       ^
+HINT:  Perhaps you meant to reference the column "t.real_name".
+select (select vals from u) from t;
+ERROR:  column "vals" does not exist
+LINE 1: select (select vals from u) from t;
+                       ^
+HINT:  Perhaps you meant to reference the column "u.valu" or the column "t.val".
+select (select t.idd from u) from t;
+ERROR:  column t.idd does not exist
+LINE 1: select (select t.idd from u) from t;
+                       ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select (select valx from u) from t;
+ERROR:  column "valx" does not exist
+LINE 1: select (select valx from u) from t;
+                       ^
+HINT:  Perhaps you meant to reference the column "u.valu" or the column "t.val".
+select 1 from t where exists (select 1 from u where u.idd = t.id);
+ERROR:  column u.idd does not exist
+LINE 1: ...lect 1 from t where exists (select 1 from u where u.idd = t....
+                                                             ^
+HINT:  Perhaps you meant to reference the column "u.id".
+select 1 from t where exists (select 1 from u where u.id = t.idd);
+ERROR:  column t.idd does not exist
+LINE 1: ... 1 from t where exists (select 1 from u where u.id = t.idd);
+                                                                ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select 1 from t where exists (select 1 from u) and valu = 1;
+ERROR:  column "valu" does not exist
+LINE 1: select 1 from t where exists (select 1 from u) and valu = 1;
+                                                           ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select 1 from t where exists (select 1 from u) and vaalu = 1;
+ERROR:  column "vaalu" does not exist
+LINE 1: ...elect 1 from t where exists (select 1 from u) and vaalu = 1;
+                                                             ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select (select ids from t a where b.val = 1) from t b;
+ERROR:  column "ids" does not exist
+LINE 1: select (select ids from t a where b.val = 1) from t b;
+                       ^
+HINT:  Perhaps you meant to reference the column "a.id" or the column "b.id".
+-- lateral
+select * from t, (select real_name) s;
+ERROR:  column "real_name" does not exist
+LINE 1: select * from t, (select real_name) s;
+                                 ^
+DETAIL:  There is a column named "real_name" in table "t", but it cannot be referenced from this part of the query.
+HINT:  To reference that column, you must mark this subquery with LATERAL.
+select * from t, (select t.real_name) s;
+ERROR:  invalid reference to FROM-clause entry for table "t"
+LINE 1: select * from t, (select t.real_name) s;
+                                 ^
+DETAIL:  There is an entry for table "t", but it cannot be referenced from this part of the query.
+HINT:  To reference that table, you must mark this subquery with LATERAL.
+select * from t, (select real_nam) s;
+ERROR:  column "real_nam" does not exist
+LINE 1: select * from t, (select real_nam) s;
+                                 ^
+HINT:  Perhaps you meant to reference the column "t.real_name".
+select * from t, lateral (select real_nam) s;
+ERROR:  column "real_nam" does not exist
+LINE 1: select * from t, lateral (select real_nam) s;
+                                         ^
+HINT:  Perhaps you meant to reference the column "t.real_name".
+select * from t, u, (select id) s;
+ERROR:  column "id" does not exist
+LINE 1: select * from t, u, (select id) s;
+                                    ^
+DETAIL:  There are columns named "id", but they are in tables that cannot be referenced from this part of the query.
+HINT:  Try using a table-qualified name.
+select * from t, (select id from w where val = 1) s;
+ERROR:  column "val" does not exist
+LINE 1: select * from t, (select id from w where val = 1) s;
+                                                 ^
+DETAIL:  There is a column named "val" in table "t", but it cannot be referenced from this part of the query.
+HINT:  To reference that column, you must mark this subquery with LATERAL.
+select * from (select val) s, t;
+ERROR:  column "val" does not exist
+LINE 1: select * from (select val) s, t;
+                              ^
+select * from t, (select val from u) s;
+ERROR:  column "val" does not exist
+LINE 1: select * from t, (select val from u) s;
+                                 ^
+DETAIL:  There is a column named "val" in table "t", but it cannot be referenced from this part of the query.
+HINT:  To reference that column, you must mark this subquery with LATERAL.
+select * from t right join lateral (select real_name) s on true;
+ERROR:  invalid reference to FROM-clause entry for table "t"
+LINE 1: select * from t right join lateral (select real_name) s on t...
+                                                   ^
+DETAIL:  The combining JOIN type must be INNER or LEFT for a LATERAL reference.
+select * from t, generate_series(1, idd);
+ERROR:  column "idd" does not exist
+LINE 1: select * from t, generate_series(1, idd);
+                                            ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select * from generate_series(1, val), t;
+ERROR:  column "val" does not exist
+LINE 1: select * from generate_series(1, val), t;
+                                         ^
+select * from t left join (select val) x on true;
+ERROR:  column "val" does not exist
+LINE 1: select * from t left join (select val) x on true;
+                                          ^
+DETAIL:  There is a column named "val" in table "t", but it cannot be referenced from this part of the query.
+HINT:  To reference that column, you must mark this subquery with LATERAL.
+-- clauses
+select 1 from t where vall = 1;
+ERROR:  column "vall" does not exist
+LINE 1: select 1 from t where vall = 1;
+                              ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select 1 from t group by vall;
+ERROR:  column "vall" does not exist
+LINE 1: select 1 from t group by vall;
+                                 ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select 1 from t order by vall;
+ERROR:  column "vall" does not exist
+LINE 1: select 1 from t order by vall;
+                                 ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select 1 from t order by vall + 1;
+ERROR:  column "vall" does not exist
+LINE 1: select 1 from t order by vall + 1;
+                                 ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select id as foo from t order by fooo;
+ERROR:  column "fooo" does not exist
+LINE 1: select id as foo from t order by fooo;
+                                         ^
+select id as foo from t where foo = 1;
+ERROR:  column "foo" does not exist
+LINE 1: select id as foo from t where foo = 1;
+                                      ^
+select id as foo from t group by fo;
+ERROR:  column "fo" does not exist
+LINE 1: select id as foo from t group by fo;
+                                         ^
+select 1 from t having vall = 1;
+ERROR:  column "vall" does not exist
+LINE 1: select 1 from t having vall = 1;
+                               ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select id as foo from t order by foo + 1;
+ERROR:  column "foo" does not exist
+LINE 1: select id as foo from t order by foo + 1;
+                                         ^
+select id as val2 from t order by val2 + 1;
+ERROR:  column "val2" does not exist
+LINE 1: select id as val2 from t order by val2 + 1;
+                                          ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select distinct on (vall) 1 from t;
+ERROR:  column "vall" does not exist
+LINE 1: select distinct on (vall) 1 from t;
+                            ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select sum(vall) from t;
+ERROR:  column "vall" does not exist
+LINE 1: select sum(vall) from t;
+                   ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select sum(val) over (partition by idd) from t;
+ERROR:  column "idd" does not exist
+LINE 1: select sum(val) over (partition by idd) from t;
+                                           ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select sum(val) over (order by idd) from t;
+ERROR:  column "idd" does not exist
+LINE 1: select sum(val) over (order by idd) from t;
+                                       ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select count(*) filter (where idd > 1) from t;
+ERROR:  column "idd" does not exist
+LINE 1: select count(*) filter (where idd > 1) from t;
+                                      ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select 1 from t limit idd;
+ERROR:  column "idd" does not exist
+LINE 1: select 1 from t limit idd;
+                              ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select 1 from t window w as (order by idd);
+ERROR:  column "idd" does not exist
+LINE 1: select 1 from t window w as (order by idd);
+                                              ^
+HINT:  Perhaps you meant to reference the column "t.id".
+-- setops
+select id from t union select id from u order by idd;
+ERROR:  column "idd" does not exist
+LINE 1: select id from t union select id from u order by idd;
+                                                         ^
+HINT:  Perhaps you meant to reference the column "*SELECT* 1.id" or the column "*SELECT* 2.id".
+select id from t union select id from u order by val;
+ERROR:  column "val" does not exist
+LINE 1: select id from t union select id from u order by val;
+                                                         ^
+select id from t union select a1 from u order by a1;
+ERROR:  column "a1" does not exist
+LINE 1: select id from t union select a1 from u order by a1;
+                                                         ^
+DETAIL:  There is a column named "a1" in table "*SELECT* 2", but it cannot be referenced from this part of the query.
+select id from t union select a1 from u order by id + 1;
+ERROR:  invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+LINE 1: select id from t union select a1 from u order by id + 1;
+                                                         ^
+DETAIL:  Only result column names can be used, not expressions or functions.
+HINT:  Add the expression/function to every SELECT, or move the UNION into a FROM clause.
+select id from t union select a1 from u order by a2;
+ERROR:  column "a2" does not exist
+LINE 1: select id from t union select a1 from u order by a2;
+                                                         ^
+HINT:  Perhaps you meant to reference the column "*SELECT* 2.a1".
+-- dml
+insert into t(idd) values (1);
+ERROR:  column "idd" of relation "t" does not exist
+LINE 1: insert into t(idd) values (1);
+                      ^
+insert into t(ii) values (1);
+ERROR:  column "ii" of relation "t" does not exist
+LINE 1: insert into t(ii) values (1);
+                      ^
+insert into t(id) values (vall);
+ERROR:  column "vall" does not exist
+LINE 1: insert into t(id) values (vall);
+                                  ^
+HINT:  Perhaps you meant to reference the column "t.val".
+insert into t(id) select idd from u;
+ERROR:  column "idd" does not exist
+LINE 1: insert into t(id) select idd from u;
+                                 ^
+HINT:  Perhaps you meant to reference the column "u.id" or the column "t.id".
+insert into t(id) values (1) returning idd;
+ERROR:  column "idd" does not exist
+LINE 1: insert into t(id) values (1) returning idd;
+                                               ^
+HINT:  Perhaps you meant to reference the column "t.id".
+insert into t(id) values(1) returning old.idd;
+ERROR:  column old.idd does not exist
+LINE 1: insert into t(id) values(1) returning old.idd;
+                                              ^
+insert into t(id) values (1) on conflict (kay) do nothing;
+ERROR:  column "kay" does not exist
+LINE 1: insert into t(id) values (1) on conflict (kay) do nothing;
+                                                 ^
+HINT:  Perhaps you meant to reference the column "t.key".
+insert into t(id) values(1) on conflict (key) do update set id = excluded.idd;
+ERROR:  column excluded.idd does not exist
+LINE 1: ...d) values(1) on conflict (key) do update set id = excluded.i...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "excluded.id".
+insert into t(id) values(1) on conflict (key) do update set idd = 1;
+ERROR:  column "idd" of relation "t" does not exist
+LINE 1: ...nto t(id) values(1) on conflict (key) do update set idd = 1;
+                                                               ^
+insert into t(id) values(1) on conflict (key) do update set id = idd;
+ERROR:  column "idd" does not exist
+LINE 1: ...to t(id) values(1) on conflict (key) do update set id = idd;
+                                                                   ^
+HINT:  Perhaps you meant to reference the column "t.id" or the column "excluded.id".
+insert into t(id) values(1) on conflict (key) do update set id = 1 where vall = 1;
+ERROR:  column "vall" does not exist
+LINE 1: ...es(1) on conflict (key) do update set id = 1 where vall = 1;
+                                                              ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "excluded.val".
+insert into t(id) values(1) on conflict (key) do update set id = 1 where t.vall = 1;
+ERROR:  column t.vall does not exist
+LINE 1: ...s(1) on conflict (key) do update set id = 1 where t.vall = 1...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "t.val".
+insert into t(id) values(1) on conflict (key) do nothing returning excluded.id;
+ERROR:  missing FROM-clause entry for table "excluded"
+LINE 1: ... values(1) on conflict (key) do nothing returning excluded.i...
+                                                             ^
+insert into t as tt (id) values(1) on conflict (kay) do nothing;
+ERROR:  column "kay" does not exist
+LINE 1: insert into t as tt (id) values(1) on conflict (kay) do noth...
+                                                       ^
+HINT:  Perhaps you meant to reference the column "tt.key".
+update t set idd = 1;
+ERROR:  column "idd" of relation "t" does not exist
+LINE 1: update t set idd = 1;
+                     ^
+update t set id = vall;
+ERROR:  column "vall" does not exist
+LINE 1: update t set id = vall;
+                          ^
+HINT:  Perhaps you meant to reference the column "t.val".
+update t set id = t.vall;
+ERROR:  column t.vall does not exist
+LINE 1: update t set id = t.vall;
+                          ^
+HINT:  Perhaps you meant to reference the column "t.val".
+update t x set id = x.vall;
+ERROR:  column x.vall does not exist
+LINE 1: update t x set id = x.vall;
+                            ^
+HINT:  Perhaps you meant to reference the column "x.val".
+update t set id = u.idd from u;
+ERROR:  column u.idd does not exist
+LINE 1: update t set id = u.idd from u;
+                          ^
+HINT:  Perhaps you meant to reference the column "u.id".
+update t set id = ids from u;
+ERROR:  column "ids" does not exist
+LINE 1: update t set id = ids from u;
+                          ^
+HINT:  Perhaps you meant to reference the column "t.id" or the column "u.id".
+update t set id = 1 where vall = 2;
+ERROR:  column "vall" does not exist
+LINE 1: update t set id = 1 where vall = 2;
+                                  ^
+HINT:  Perhaps you meant to reference the column "t.val".
+update t set id = 1 returning vall;
+ERROR:  column "vall" does not exist
+LINE 1: update t set id = 1 returning vall;
+                                      ^
+HINT:  Perhaps you meant to reference the column "t.val".
+update t set id = 1 from (select val) s;
+ERROR:  column "val" does not exist
+LINE 1: update t set id = 1 from (select val) s;
+                                         ^
+DETAIL:  There is a column named "val" in table "t", but it cannot be referenced from this part of the query.
+update t set id = 1 from u join w on u.id = val;
+ERROR:  column "val" does not exist
+LINE 1: update t set id = 1 from u join w on u.id = val;
+                                                    ^
+DETAIL:  There is a column named "val" in table "t", but it cannot be referenced from this part of the query.
+update t set (id, val) = (select a1, a9 from u);
+ERROR:  column "a9" does not exist
+LINE 1: update t set (id, val) = (select a1, a9 from u);
+                                             ^
+HINT:  Perhaps you meant to reference the column "u.a1" or the column "u.a2".
+update t set id = 1 returning new.idd;
+ERROR:  column new.idd does not exist
+LINE 1: update t set id = 1 returning new.idd;
+                                      ^
+delete from t where vall = 1;
+ERROR:  column "vall" does not exist
+LINE 1: delete from t where vall = 1;
+                            ^
+HINT:  Perhaps you meant to reference the column "t.val".
+delete from t using u where u.vall = 1;
+ERROR:  column u.vall does not exist
+LINE 1: delete from t using u where u.vall = 1;
+                                    ^
+HINT:  Perhaps you meant to reference the column "u.valu".
+delete from t where t.idd = 1;
+ERROR:  column t.idd does not exist
+LINE 1: delete from t where t.idd = 1;
+                            ^
+HINT:  Perhaps you meant to reference the column "t.id".
+delete from t returning idd;
+ERROR:  column "idd" does not exist
+LINE 1: delete from t returning idd;
+                                ^
+HINT:  Perhaps you meant to reference the column "t.id".
+delete from t as x where x.idd = 1;
+ERROR:  column x.idd does not exist
+LINE 1: delete from t as x where x.idd = 1;
+                                 ^
+HINT:  Perhaps you meant to reference the column "x.id".
+delete from t as x where t.idd = 1;
+ERROR:  invalid reference to FROM-clause entry for table "t"
+LINE 1: delete from t as x where t.idd = 1;
+                                 ^
+HINT:  Perhaps you meant to reference the table alias "x".
+merge into t using u on t.id = u.idd when matched then delete;
+ERROR:  column u.idd does not exist
+LINE 1: merge into t using u on t.id = u.idd when matched then delet...
+                                       ^
+HINT:  Perhaps you meant to reference the column "u.id".
+merge into t using u on idd = 1 when matched then delete;
+ERROR:  column "idd" does not exist
+LINE 1: merge into t using u on idd = 1 when matched then delete;
+                                ^
+HINT:  Perhaps you meant to reference the column "t.id" or the column "u.id".
+merge into t using u on t.id = u.id when matched and vall = 1 then delete;
+ERROR:  column "vall" does not exist
+LINE 1: ...ge into t using u on t.id = u.id when matched and vall = 1 t...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "u.valu".
+merge into t using u on t.id = u.id when matched then update set idd = 1;
+ERROR:  column "idd" of relation "t" does not exist
+LINE 1: ...using u on t.id = u.id when matched then update set idd = 1;
+                                                               ^
+merge into t using u on t.id = u.id when matched then update set id = u.vall;
+ERROR:  column u.vall does not exist
+LINE 1: ...g u on t.id = u.id when matched then update set id = u.vall;
+                                                                ^
+HINT:  Perhaps you meant to reference the column "u.valu".
+merge into t using u on t.id = u.id when not matched then insert (idd) values (1);
+ERROR:  column "idd" of relation "t" does not exist
+LINE 1: ...ng u on t.id = u.id when not matched then insert (idd) value...
+                                                             ^
+merge into t using u on t.id = u.id when not matched then insert (id) values (t.id);
+ERROR:  invalid reference to FROM-clause entry for table "t"
+LINE 1: ...t.id = u.id when not matched then insert (id) values (t.id);
+                                                                 ^
+DETAIL:  There is an entry for table "t", but it cannot be referenced from this part of the query.
+merge into t using u on t.id = u.id when not matched then insert (id) values (key);
+ERROR:  column "key" does not exist
+LINE 1: ... t.id = u.id when not matched then insert (id) values (key);
+                                                                  ^
+DETAIL:  There is a column named "key" in table "t", but it cannot be referenced from this part of the query.
+merge into t using u on t.id = u.id when not matched then insert (id) values (vall);
+ERROR:  column "vall" does not exist
+LINE 1: ...t.id = u.id when not matched then insert (id) values (vall);
+                                                                 ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "u.valu".
+merge into t using u on t.id = u.id when not matched by source and valu = 1 then delete;
+ERROR:  column "valu" does not exist
+LINE 1: ...g u on t.id = u.id when not matched by source and valu = 1 t...
+                                                             ^
+DETAIL:  There is a column named "valu" in table "u", but it cannot be referenced from this part of the query.
+-- ddl
+create index on t (idd);
+ERROR:  column "idd" does not exist
+create index on t ((idd + 1));
+ERROR:  column "idd" does not exist
+LINE 1: create index on t ((idd + 1));
+                            ^
+HINT:  Perhaps you meant to reference the column "t.id".
+create index on t (id) where idd = 1;
+ERROR:  column "idd" does not exist
+LINE 1: create index on t (id) where idd = 1;
+                                     ^
+HINT:  Perhaps you meant to reference the column "t.id".
+create table zz (a int default ab);
+ERROR:  cannot use column reference in DEFAULT expression
+LINE 1: create table zz (a int default ab);
+                                       ^
+alter table t add check (idd > 1);
+ERROR:  column "idd" does not exist
+HINT:  Perhaps you meant to reference the column "t.id".
+alter table t alter idd set default 1;
+ERROR:  column "idd" of relation "t" does not exist
+create view zv as select idd from t;
+ERROR:  column "idd" does not exist
+LINE 1: create view zv as select idd from t;
+                                 ^
+HINT:  Perhaps you meant to reference the column "t.id".
+create table zz as select idd from t;
+ERROR:  column "idd" does not exist
+LINE 1: create table zz as select idd from t;
+                                  ^
+HINT:  Perhaps you meant to reference the column "t.id".
+alter table t add constraint k unique (idd);
+ERROR:  column "idd" named in key does not exist
+create table zz(a int, abc int, primary key (abd));
+ERROR:  column "abd" named in key does not exist
+LINE 1: create table zz(a int, abc int, primary key (abd));
+                                        ^
+create policy p on t using (idd = 1);
+ERROR:  column "idd" does not exist
+HINT:  Perhaps you meant to reference the column "t.id".
+create statistics s on idd, val from t;
+ERROR:  column "idd" does not exist
+create table zz(id int) partition by range (idd);
+ERROR:  column "idd" named in partition key does not exist
+LINE 1: create table zz(id int) partition by range (idd);
+                                                    ^
+create table zz(id int) partition by range ((idd+1));
+ERROR:  column "idd" does not exist
+HINT:  Perhaps you meant to reference the column "zz.id".
+create trigger tg before update on t for each row when (new.idd = 1) execute function suppress_redundant_updates_trigger();
+ERROR:  column new.idd does not exist
+LINE 1: ... trigger tg before update on t for each row when (new.idd = ...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "new.id".
+create rule r as on update to t where new.idd = 1 do instead nothing;
+ERROR:  column new.idd does not exist
+LINE 1: create rule r as on update to t where new.idd = 1 do instead...
+                                              ^
+HINT:  Perhaps you meant to reference the column "new.id".
+create function zf(realarg int) returns int language sql as 'select realar'; create function zf(realarg int) returns int language sql as 'select realarg from t where idd = realarg'; create function zf(realarg int) returns int language sql begin atomic select real_nam from t; end;
+ERROR:  column "realar" does not exist
+LINE 1: ...zf(realarg int) returns int language sql as 'select realar';
+                                                               ^
+ERROR:  column "idd" does not exist
+LINE 1: ... int language sql as 'select realarg from t where idd = real...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "t.id".
+ERROR:  column "real_nam" does not exist
+LINE 1: ...int) returns int language sql begin atomic select real_nam f...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "t.real_name".
+prepare p as select idd from t;
+ERROR:  column "idd" does not exist
+LINE 1: prepare p as select idd from t;
+                            ^
+HINT:  Perhaps you meant to reference the column "t.id".
+copy (select idd from t) to stdout;
+ERROR:  column "idd" does not exist
+LINE 1: copy (select idd from t) to stdout;
+                     ^
+HINT:  Perhaps you meant to reference the column "t.id".
+copy t (idd) to stdout;
+ERROR:  column "idd" of relation "t" does not exist
+copy t to stdout where idd = 1;
+ERROR:  WHERE clause not allowed with COPY TO
+LINE 1: copy t to stdout where idd = 1;
+                         ^
+explain select idd from t;
+ERROR:  column "idd" does not exist
+LINE 1: explain select idd from t;
+                       ^
+HINT:  Perhaps you meant to reference the column "t.id".
+-- for update, misc
+select id from t for update of tt;
+ERROR:  relation "tt" in FOR UPDATE clause not found in FROM clause
+LINE 1: select id from t for update of tt;
+                                       ^
+select t from u;
+ERROR:  column "t" does not exist
+LINE 1: select t from u;
+               ^
+select tt from t;
+ERROR:  column "tt" does not exist
+LINE 1: select tt from t;
+               ^
+select uu.* from u;
+ERROR:  missing FROM-clause entry for table "uu"
+LINE 1: select uu.* from u;
+               ^
+select (t).idd from t;
+ERROR:  column t.idd does not exist
+LINE 1: select (t).idd from t;
+                ^
+select (t).valll from t;
+ERROR:  column t.valll does not exist
+LINE 1: select (t).valll from t;
+                ^
+select row(idd) from t;
+ERROR:  column "idd" does not exist
+LINE 1: select row(idd) from t;
+                   ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select array(select idd from t);
+ERROR:  column "idd" does not exist
+LINE 1: select array(select idd from t);
+                            ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select case when vall = 1 then 1 end from t;
+ERROR:  column "vall" does not exist
+LINE 1: select case when vall = 1 then 1 end from t;
+                         ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select coalesce(idd, 1) from t;
+ERROR:  column "idd" does not exist
+LINE 1: select coalesce(idd, 1) from t;
+                        ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select 1 in (vall) from t;
+ERROR:  column "vall" does not exist
+LINE 1: select 1 in (vall) from t;
+                     ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select idd is null from t;
+ERROR:  column "idd" does not exist
+LINE 1: select idd is null from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select id::text || idd from t;
+ERROR:  column "idd" does not exist
+LINE 1: select id::text || idd from t;
+                           ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select * from t where id in (select idd from u);
+ERROR:  column "idd" does not exist
+LINE 1: select * from t where id in (select idd from u);
+                                            ^
+HINT:  Perhaps you meant to reference the column "u.id" or the column "t.id".
+select * from t where (id, val) in (select id, vall from u);
+ERROR:  column "vall" does not exist
+LINE 1: select * from t where (id, val) in (select id, vall from u);
+                                                       ^
+HINT:  Perhaps you meant to reference the column "u.valu" or the column "t.val".
+select z.id from t;
+ERROR:  missing FROM-clause entry for table "z"
+LINE 1: select z.id from t;
+               ^
+select public.t.idd from t;
+ERROR:  column t.idd does not exist
+LINE 1: select public.t.idd from t;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select public.u.id from t;
+ERROR:  missing FROM-clause entry for table "u"
+LINE 1: select public.u.id from t;
+               ^
+with recursive r as (select 1 as abc union all select abd + 1 from r where abc < 3) select * from r;
+ERROR:  column "abd" does not exist
+LINE 1: ... recursive r as (select 1 as abc union all select abd + 1 fr...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "r.abc" or the column "*SELECT* 1.abc".
+with r as (select idd from t) select 1;
+ERROR:  column "idd" does not exist
+LINE 1: with r as (select idd from t) select 1;
+                          ^
+HINT:  Perhaps you meant to reference the column "t.id".
+with x as (insert into t(id) values (1) returning id as newid) select newi from x;
+ERROR:  column "newi" does not exist
+LINE 1: ...to t(id) values (1) returning id as newid) select newi from ...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "x.newid".
+select * from t tablesample system (vall);
+ERROR:  column "vall" does not exist
+LINE 1: select * from t tablesample system (vall);
+                                            ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select unnest(array[idd]) from t;
+ERROR:  column "idd" does not exist
+LINE 1: select unnest(array[idd]) from t;
+                            ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select grouping(idd) from t group by id;
+ERROR:  column "idd" does not exist
+LINE 1: select grouping(idd) from t group by id;
+                        ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select 1 from t group by grouping sets ((idd));
+ERROR:  column "idd" does not exist
+LINE 1: select 1 from t group by grouping sets ((idd));
+                                                 ^
+HINT:  Perhaps you meant to reference the column "t.id".
+drop view v;
+DROP VIEW
+drop table t, u, w, ünï;
+DROP TABLE
+create table t(real_name text, id int, val int, date1 date, date2 date, key int unique);
+CREATE TABLE
+create table u(id int, valu int, other_thing int, a1 int, a2 int);
+CREATE TABLE
+create table w(id int, x int, dropme int, longcolumnname int);
+CREATE TABLE
+create table ünï(größe int, naïve int);
+CREATE TABLE
+create view v as select id as vid, real_name as vname from t;
+CREATE VIEW
+insert into ünï values (1,2);
+INSERT 0 1
+select größe, NAÏVE from ünï;
+ERROR:  column "naÏve" does not exist
+LINE 1: select größe, NAÏVE from ünï;
+                      ^
+HINT:  Perhaps you meant to reference the column "ünï.naïve".
+select GRÖßE from ünï;
+ERROR:  column "grÖße" does not exist
+LINE 1: select GRÖßE from ünï;
+               ^
+HINT:  Perhaps you meant to reference the column "ünï.größe".
+select ünï.größe as "ä", 日本 from ünï, (select 3 as 日本) ß;
+ ä | 日本 
+---+------
+ 1 |    3
+(1 row)
+
+select 1 as é;
+ é 
+---
+ 1
+(1 row)
+
+create table Ünï (a int);
+CREATE TABLE
+select * from "Ünï";
+ a 
+---
+(0 rows)
+
+select * from ünï;
+ größe | naïve 
+-------+-------
+     1 |     2
+(1 row)
+
+select '日本'::text as 日_本1$;
+ 日_本1$ 
+---------
+ 日本
+(1 row)
+
+prepare ö as select 1;
+PREPARE
+execute ö;
+ ?column? 
+----------
+        1
+(1 row)
+
+select :é;
+ERROR:  syntax error at or near ":"
+LINE 1: select :é;
+               ^
+select id from t union select idx from u;
+ERROR:  column "idx" does not exist
+LINE 1: select id from t union select idx from u;
+                                      ^
+HINT:  Perhaps you meant to reference the column "u.id" or the column "*SELECT* 1.id".
+select id as foo from t union select foo from u;
+ERROR:  column "foo" does not exist
+LINE 1: select id as foo from t union select foo from u;
+                                             ^
+DETAIL:  There is a column named "foo" in table "*SELECT* 1", but it cannot be referenced from this part of the query.
+select id from t union (select a1 from u union select idx from w);
+ERROR:  column "idx" does not exist
+LINE 1: ...ct id from t union (select a1 from u union select idx from w...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "w.id" or the column "*SELECT* 1.id".
+(select id from t union select a1 from u) union select a9 from w;
+ERROR:  column "a9" does not exist
+LINE 1: ...ct id from t union select a1 from u) union select a9 from w;
+                                                             ^
+HINT:  Perhaps you meant to reference the column "*SELECT* 2.a1".
+select id from t union all select id from u union all select id from w order by idx;
+ERROR:  column "idx" does not exist
+LINE 1: ...ll select id from u union all select id from w order by idx;
+                                                                   ^
+select id from t intersect select valu from u except select x from w order by xx;
+ERROR:  column "xx" does not exist
+LINE 1: ...rsect select valu from u except select x from w order by xx;
+                                                                    ^
+HINT:  Perhaps you meant to reference the column "*SELECT* 3.x".
+select id from t union select a1 from u order by a1 + 1;
+ERROR:  column "a1" does not exist
+LINE 1: select id from t union select a1 from u order by a1 + 1;
+                                                         ^
+DETAIL:  There is a column named "a1" in table "*SELECT* 2", but it cannot be referenced from this part of the query.
+select id from t union select a1 from u order by t.id;
+ERROR:  missing FROM-clause entry for table "t"
+LINE 1: select id from t union select a1 from u order by t.id;
+                                                         ^
+select id from t union select a1 from u order by u.a1;
+ERROR:  missing FROM-clause entry for table "u"
+LINE 1: select id from t union select a1 from u order by u.a1;
+                                                         ^
+select id from t union (select a1 from u order by a9);
+ERROR:  column "a9" does not exist
+LINE 1: select id from t union (select a1 from u order by a9);
+                                                          ^
+HINT:  Perhaps you meant to reference the column "u.a1" or the column "u.a2".
+(select id from t) union (select a1 from u) order by a9;
+ERROR:  column "a9" does not exist
+LINE 1: (select id from t) union (select a1 from u) order by a9;
+                                                             ^
+HINT:  Perhaps you meant to reference the column "*SELECT* 2.a1".
+(select id from t limit 1) union (select a1 from u limit 1) order by a9;
+ERROR:  column "a9" does not exist
+LINE 1: ...rom t limit 1) union (select a1 from u limit 1) order by a9;
+                                                                    ^
+HINT:  Perhaps you meant to reference the column "*SELECT* 2.a1".
+select * from (select id from t union select a1 from u order by a9) s;
+ERROR:  column "a9" does not exist
+LINE 1: ...rom (select id from t union select a1 from u order by a9) s;
+                                                                 ^
+HINT:  Perhaps you meant to reference the column "*SELECT* 2.a1".
+with c as (select 1 as cc) select cc from c union select ccc from c;
+ERROR:  column "ccc" does not exist
+LINE 1: ...as (select 1 as cc) select cc from c union select ccc from c...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "c.cc" or the column "*SELECT* 1.cc".
+with c as (select 1 as cc) select cc from c union select cc from c order by ccc;
+ERROR:  column "ccc" does not exist
+LINE 1: ...as cc) select cc from c union select cc from c order by ccc;
+                                                                   ^
+HINT:  Perhaps you meant to reference the column "*SELECT* 1.cc" or the column "*SELECT* 2.cc".
+values (1) union values (2) order by column2;
+ERROR:  column "column2" does not exist
+LINE 1: values (1) union values (2) order by column2;
+                                             ^
+HINT:  Perhaps you meant to reference the column "*SELECT* 1.column1" or the column "*SELECT* 2.column1".
+values (1,2) order by column3;
+ERROR:  column "column3" does not exist
+LINE 1: values (1,2) order by column3;
+                              ^
+HINT:  Perhaps you meant to reference the column "*VALUES*.column1" or the column "*VALUES*.column2".
+select idx from t union select idy from u;
+ERROR:  column "idx" does not exist
+LINE 1: select idx from t union select idy from u;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select t.idx from t union select id from u;
+ERROR:  column t.idx does not exist
+LINE 1: select t.idx from t union select id from u;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select id from t union select u.idx from u;
+ERROR:  column u.idx does not exist
+LINE 1: select id from t union select u.idx from u;
+                                      ^
+HINT:  Perhaps you meant to reference the column "u.id".
+select idz from t union select 1, 2;
+ERROR:  column "idz" does not exist
+LINE 1: select idz from t union select 1, 2;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select id, val from t union select id from u;
+ERROR:  each UNION query must have the same number of columns
+LINE 1: select id, val from t union select id from u;
+                                           ^
+insert into t(id) values (id);
+ERROR:  column "id" does not exist
+LINE 1: insert into t(id) values (id);
+                                  ^
+DETAIL:  There is a column named "id" in table "t", but it cannot be referenced from this part of the query.
+insert into t(id) values (t.id);
+ERROR:  invalid reference to FROM-clause entry for table "t"
+LINE 1: insert into t(id) values (t.id);
+                                  ^
+DETAIL:  There is an entry for table "t", but it cannot be referenced from this part of the query.
+insert into t(id) select id from w where val = 1;
+ERROR:  column "val" does not exist
+LINE 1: insert into t(id) select id from w where val = 1;
+                                                 ^
+DETAIL:  There is a column named "val" in table "t", but it cannot be referenced from this part of the query.
+insert into t(id) values (vall + 1), (1);
+ERROR:  column "vall" does not exist
+LINE 1: insert into t(id) values (vall + 1), (1);
+                                  ^
+HINT:  Perhaps you meant to reference the column "t.val".
+insert into t(id) values ((select vall));
+ERROR:  column "vall" does not exist
+LINE 1: insert into t(id) values ((select vall));
+                                          ^
+HINT:  Perhaps you meant to reference the column "t.val".
+insert into t(id) values ((select vall from u));
+ERROR:  column "vall" does not exist
+LINE 1: insert into t(id) values ((select vall from u));
+                                          ^
+HINT:  Perhaps you meant to reference the column "u.valu" or the column "t.val".
+insert into t(id) select t.id from u;
+ERROR:  invalid reference to FROM-clause entry for table "t"
+LINE 1: insert into t(id) select t.id from u;
+                                 ^
+DETAIL:  There is an entry for table "t", but it cannot be referenced from this part of the query.
+insert into t(id) select vall;
+ERROR:  column "vall" does not exist
+LINE 1: insert into t(id) select vall;
+                                 ^
+HINT:  Perhaps you meant to reference the column "t.val".
+insert into t as tt(id) values (tt.id);
+ERROR:  invalid reference to FROM-clause entry for table "tt"
+LINE 1: insert into t as tt(id) values (tt.id);
+                                        ^
+DETAIL:  There is an entry for table "tt", but it cannot be referenced from this part of the query.
+insert into t as tt(id) values (t.id);
+ERROR:  invalid reference to FROM-clause entry for table "t"
+LINE 1: insert into t as tt(id) values (t.id);
+                                        ^
+DETAIL:  There is an entry for table "tt", but it cannot be referenced from this part of the query.
+insert into t as tt(id) values (vall);
+ERROR:  column "vall" does not exist
+LINE 1: insert into t as tt(id) values (vall);
+                                        ^
+HINT:  Perhaps you meant to reference the column "tt.val".
+insert into t(id) values (valzzz);
+ERROR:  column "valzzz" does not exist
+LINE 1: insert into t(id) values (valzzz);
+                                  ^
+HINT:  Perhaps you meant to reference the column "t.val".
+insert into t(id) values (excluded.id) on conflict do nothing;
+ERROR:  missing FROM-clause entry for table "excluded"
+LINE 1: insert into t(id) values (excluded.id) on conflict do nothin...
+                                  ^
+with t as (select 1 as id) insert into t(id) select id from t;
+INSERT 0 1
+with c as (select 1 as cid) insert into t(id) values ((select cid from c)) returning id;
+ id 
+----
+  1
+(1 row)
+
+INSERT 0 1
+with c as (select 1 as cid) insert into t(id) values ((select cidd from c));
+ERROR:  column "cidd" does not exist
+LINE 1: ...elect 1 as cid) insert into t(id) values ((select cidd from ...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "c.cid".
+insert into t(id) values (ctid);
+ERROR:  column "ctid" does not exist
+LINE 1: insert into t(id) values (ctid);
+                                  ^
+DETAIL:  There is a column named "ctid" in table "t", but it cannot be referenced from this part of the query.
+insert into t(id) values(1) on conflict (key) do update set id = id;
+ERROR:  column reference "id" is ambiguous
+LINE 1: ...nto t(id) values(1) on conflict (key) do update set id = id;
+                                                                    ^
+insert into t(id) values(1) on conflict (kay) do update set id = 1;
+ERROR:  column "kay" does not exist
+LINE 1: insert into t(id) values(1) on conflict (kay) do update set ...
+                                                ^
+HINT:  Perhaps you meant to reference the column "t.key" or the column "excluded.key".
+insert into t as tt(id) values(1) on conflict (kay) do update set id = 1;
+ERROR:  column "kay" does not exist
+LINE 1: insert into t as tt(id) values(1) on conflict (kay) do updat...
+                                                      ^
+HINT:  Perhaps you meant to reference the column "tt.key" or the column "excluded.key".
+insert into t(id) values(1) on conflict (lower(real_nam)) do update set id = 1;
+ERROR:  column "real_nam" does not exist
+LINE 1: insert into t(id) values(1) on conflict (lower(real_nam)) do...
+                                                       ^
+HINT:  Perhaps you meant to reference the column "t.real_name" or the column "excluded.real_name".
+insert into t(id) values(1) on conflict (key) where vall = 1 do update set id = 1;
+ERROR:  column "vall" does not exist
+LINE 1: ...sert into t(id) values(1) on conflict (key) where vall = 1 d...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "excluded.val".
+insert into t(id) values(1) on conflict (key) do update set id = (select vall from u);
+ERROR:  column "vall" does not exist
+LINE 1: ...s(1) on conflict (key) do update set id = (select vall from ...
+                                                             ^
+insert into t(id) values(1) on conflict (key) do update set id = tt.id;
+ERROR:  missing FROM-clause entry for table "tt"
+LINE 1: ... t(id) values(1) on conflict (key) do update set id = tt.id;
+                                                                 ^
+insert into t(id) values(1) on conflict (key) do update set id = 1 returning excluded.id;
+ERROR:  invalid reference to FROM-clause entry for table "excluded"
+LINE 1: ... on conflict (key) do update set id = 1 returning excluded.i...
+                                                             ^
+DETAIL:  There is an entry for table "excluded", but it cannot be referenced from this part of the query.
+insert into t(id) values(1) on conflict (key) do update set (id, val) = (select vall, 1);
+ERROR:  column "vall" does not exist
+LINE 1: ...n conflict (key) do update set (id, val) = (select vall, 1);
+                                                              ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "excluded.val".
+insert into t(id) values(1) on conflict (key) do update set (id, val) = (vall, 1);
+ERROR:  column "vall" does not exist
+LINE 1: ...es(1) on conflict (key) do update set (id, val) = (vall, 1);
+                                                              ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "excluded.val".
+merge into t using u on t.id = u.id when not matched by source then update set id = u.id;
+ERROR:  invalid reference to FROM-clause entry for table "u"
+LINE 1: ...= u.id when not matched by source then update set id = u.id;
+                                                                  ^
+DETAIL:  There is an entry for table "u", but it cannot be referenced from this part of the query.
+merge into t using u on t.id = u.id when not matched by source then update set id = valu;
+ERROR:  column "valu" does not exist
+LINE 1: ...= u.id when not matched by source then update set id = valu;
+                                                                  ^
+DETAIL:  There is a column named "valu" in table "u", but it cannot be referenced from this part of the query.
+merge into t using u on t.id = u.id when not matched by source and u.valu = 1 then delete;
+ERROR:  invalid reference to FROM-clause entry for table "u"
+LINE 1: ...g u on t.id = u.id when not matched by source and u.valu = 1...
+                                                             ^
+DETAIL:  There is an entry for table "u", but it cannot be referenced from this part of the query.
+merge into t using u on t.id = u.id when not matched and t.val = 1 then insert (id) values (1);
+ERROR:  invalid reference to FROM-clause entry for table "t"
+LINE 1: ...nto t using u on t.id = u.id when not matched and t.val = 1 ...
+                                                             ^
+DETAIL:  There is an entry for table "t", but it cannot be referenced from this part of the query.
+merge into t using u on t.id = u.id when not matched and val = 1 then insert (id) values (1);
+ERROR:  column "val" does not exist
+LINE 1: ...nto t using u on t.id = u.id when not matched and val = 1 th...
+                                                             ^
+DETAIL:  There is a column named "val" in table "t", but it cannot be referenced from this part of the query.
+merge into t using u on t.id = u.id when not matched by source and id = 1 then delete;
+MERGE 2
+merge into t using u on t.id = u.id when matched and id = 1 then delete;
+ERROR:  column reference "id" is ambiguous
+LINE 1: ...ge into t using u on t.id = u.id when matched and id = 1 the...
+                                                             ^
+merge into t using u on t.id = u.id when not matched by target and id = 1 then do nothing;
+MERGE 0
+merge into t using u on t.id = u.id when matched then delete returning vall;
+ERROR:  column "vall" does not exist
+LINE 1: ...ng u on t.id = u.id when matched then delete returning vall;
+                                                                  ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "u.valu".
+merge into t using u on t.id = u.id when not matched by source and exists (select 1 from w where w.id = valu) then delete;
+ERROR:  column "valu" does not exist
+LINE 1: ...y source and exists (select 1 from w where w.id = valu) then...
+                                                             ^
+DETAIL:  There is a column named "valu" in table "u", but it cannot be referenced from this part of the query.
+merge into t using u on t.id = u.id when not matched by source and exists (select 1 from w where w.id = t.id) then delete;
+MERGE 0
+merge into t using u on t.id = u.id when not matched by source then update set val = t.val + 1 returning merge_action(), t.id, u.valu;
+ merge_action | id | valu 
+--------------+----+------
+(0 rows)
+
+MERGE 0
+merge into v using u on v.vid = u.id when not matched by source and valu = 1 then delete;
+ERROR:  column "valu" does not exist
+LINE 1: ... u on v.vid = u.id when not matched by source and valu = 1 t...
+                                                             ^
+DETAIL:  There is a column named "valu" in table "u", but it cannot be referenced from this part of the query.
+merge into t tt using u uu on tt.id = uu.id when not matched by source and uu.valu > 1 then delete;
+ERROR:  invalid reference to FROM-clause entry for table "uu"
+LINE 1: ...u on tt.id = uu.id when not matched by source and uu.valu > ...
+                                                             ^
+DETAIL:  There is an entry for table "uu", but it cannot be referenced from this part of the query.
+merge into t tt using u uu on tt.id = uu.id when not matched by source and u.valu > 1 then delete;
+ERROR:  invalid reference to FROM-clause entry for table "u"
+LINE 1: ...u on tt.id = uu.id when not matched by source and u.valu > 1...
+                                                             ^
+DETAIL:  There is an entry for table "uu", but it cannot be referenced from this part of the query.
+create index on t (id, idd);
+ERROR:  column "idd" does not exist
+create unique index on t (idd);
+ERROR:  column "idd" does not exist
+create index on t (id) include (idd);
+ERROR:  column "idd" does not exist
+alter table t add primary key (idd);
+ERROR:  column "idd" of relation "t" does not exist
+alter table t add unique (id) include (idd);
+ERROR:  column "idd" named in key does not exist
+create index on t using hash (idd);
+ERROR:  column "idd" does not exist
+create index on t using gin (idd);
+ERROR:  column "idd" does not exist
+create index on t (idd desc);
+ERROR:  column "idd" does not exist
+alter table t add constraint kk exclude using btree (idd with =);
+ERROR:  column "idd" named in key does not exist
+create statistics s on idd, val from t;
+ERROR:  column "idd" does not exist
+create statistics s on id, (vall+1) from t;
+ERROR:  column "vall" does not exist
+LINE 1: create statistics s on id, (vall+1) from t;
+                                    ^
+HINT:  Perhaps you meant to reference the column "t.val".
+create statistics s on id, val from t;
+CREATE STATISTICS
+drop statistics s;
+DROP STATISTICS
+alter table t add check (t.idd > 1);
+ERROR:  column t.idd does not exist
+HINT:  Perhaps you meant to reference the column "t.id".
+alter table t add check (t.id > 1);
+ALTER TABLE
+alter table t add constraint ck check (id > 0 and vall > 0);
+ERROR:  column "vall" does not exist
+HINT:  Perhaps you meant to reference the column "t.val".
+select 1 from t window w as (order by idd);
+ERROR:  column "idd" does not exist
+LINE 1: select 1 from t window w as (order by idd);
+                                              ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select 1 from t window w as (partition by vall);
+ERROR:  column "vall" does not exist
+LINE 1: select 1 from t window w as (partition by vall);
+                                                  ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select 1 from t window w as (order by id), w2 as (w rows idd preceding);
+ERROR:  column "idd" does not exist
+LINE 1: ...1 from t window w as (order by id), w2 as (w rows idd preced...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select count(*) over w from t window w as (order by idd);
+ERROR:  column "idd" does not exist
+LINE 1: select count(*) over w from t window w as (order by idd);
+                                                            ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select 1 from t window w as (order by count(*) over ());
+ERROR:  window functions are not allowed in window definitions
+LINE 1: select 1 from t window w as (order by count(*) over ());
+                                              ^
+select sum(id) over w as s from t window w as (order by s);
+ERROR:  column "s" does not exist
+LINE 1: select sum(id) over w as s from t window w as (order by s);
+                                                                ^
+select id as a from t window w as (order by a);
+ERROR:  column "a" does not exist
+LINE 1: select id as a from t window w as (order by a);
+                                                    ^
+select 1 from t window w as (order by 2);
+ ?column? 
+----------
+(0 rows)
+
+select 1 from t window w as (order by sum(id));
+ ?column? 
+----------
+        1
+(1 row)
+
+create table child() inherits (t);
+CREATE TABLE
+select idd from only child;
+ERROR:  column "idd" does not exist
+LINE 1: select idd from only child;
+               ^
+HINT:  Perhaps you meant to reference the column "child.id".
+select idd from child, t;
+ERROR:  column "idd" does not exist
+LINE 1: select idd from child, t;
+               ^
+HINT:  Perhaps you meant to reference the column "child.id" or the column "t.id".
+select tt.id2 from t as tt(id2, id3, id4);
+ id2 
+-----
+(0 rows)
+
+select id9 from t as tt(id2, id3, id4);
+ERROR:  column "id9" does not exist
+LINE 1: select id9 from t as tt(id2, id3, id4);
+               ^
+select id from t as tt(id2, id3, id4);
+ERROR:  column "id" does not exist
+LINE 1: select id from t as tt(id2, id3, id4);
+               ^
+select x.idd from (select id from t) x;
+ERROR:  column x.idd does not exist
+LINE 1: select x.idd from (select id from t) x;
+               ^
+HINT:  Perhaps you meant to reference the column "x.id".
+select x.id, y.idd from (select id from t) x join lateral (select id from u where u.id = x.idd) y on true;
+ERROR:  column x.idd does not exist
+LINE 1: ... t) x join lateral (select id from u where u.id = x.idd) y o...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "x.id".
+select * from t where exists (select 1 from u where exists (select 1 from w where dropm = 1));
+ERROR:  column "dropm" does not exist
+LINE 1: ...lect 1 from u where exists (select 1 from w where dropm = 1)...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "w.dropme".
+select * from t where exists (select 1 from u where exists (select 1 from w where real_nam = '1'));
+ERROR:  column "real_nam" does not exist
+LINE 1: ...lect 1 from u where exists (select 1 from w where real_nam =...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "t.real_name".
+select (select (select t.vall)) from t;
+ERROR:  column t.vall does not exist
+LINE 1: select (select (select t.vall)) from t;
+                               ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select (select u.vall from u u) from t u;
+ERROR:  column u.vall does not exist
+LINE 1: select (select u.vall from u u) from t u;
+                       ^
+HINT:  Perhaps you meant to reference the column "u.valu" or the column "u.val".
+select (select t.valu from u t) from t;
+ valu 
+------
+(0 rows)
+
+select (select t.val from u t) from t;
+ERROR:  column t.val does not exist
+LINE 1: select (select t.val from u t) from t;
+                       ^
+DETAIL:  There is a column named "val" in table "t", but it cannot be referenced from this part of the query.
+select (select val from u t) from t;
+ val 
+-----
+(0 rows)
+
+with recursive r(n, s) as (select 1, 2 union all select n + 1, ss from r where n < 3) select * from r;
+ERROR:  column "ss" does not exist
+LINE 1: ...e r(n, s) as (select 1, 2 union all select n + 1, ss from r ...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "r.s".
+with recursive r as (select 1 as n union all select m + 1 from r where n < 3) select * from r;
+ERROR:  column "m" does not exist
+LINE 1: ...th recursive r as (select 1 as n union all select m + 1 from...
+                                                             ^
+with recursive r(n) as (select 1 union all select n+1 from r where n < 3) select m from r;
+ERROR:  column "m" does not exist
+LINE 1: ... 1 union all select n+1 from r where n < 3) select m from r;
+                                                              ^
+with recursive r(n) as (select 1 as abc union all select abc+1 from r where n < 3) select * from r;
+ERROR:  column "abc" does not exist
+LINE 1: ...cursive r(n) as (select 1 as abc union all select abc+1 from...
+                                                             ^
+DETAIL:  There is a column named "abc" in table "*SELECT* 1", but it cannot be referenced from this part of the query.
+update t set id = 1 from u where valzz = 1;
+ERROR:  column "valzz" does not exist
+LINE 1: update t set id = 1 from u where valzz = 1;
+                                         ^
+HINT:  Perhaps you meant to reference the column "t.val" or the column "u.valu".
+update t set id = v2.valx from u v2;
+ERROR:  column v2.valx does not exist
+LINE 1: update t set id = v2.valx from u v2;
+                          ^
+HINT:  Perhaps you meant to reference the column "v2.valu".
+update t tt set id = t.val;
+ERROR:  invalid reference to FROM-clause entry for table "t"
+LINE 1: update t tt set id = t.val;
+                             ^
+HINT:  Perhaps you meant to reference the table alias "tt".
+update t tt set id = tt.vall;
+ERROR:  column tt.vall does not exist
+LINE 1: update t tt set id = tt.vall;
+                             ^
+HINT:  Perhaps you meant to reference the column "tt.val".
+update t set id = (select vall from u);
+ERROR:  column "vall" does not exist
+LINE 1: update t set id = (select vall from u);
+                                  ^
+HINT:  Perhaps you meant to reference the column "u.valu" or the column "t.val".
+update t set id = (select t.vall from u);
+ERROR:  column t.vall does not exist
+LINE 1: update t set id = (select t.vall from u);
+                                  ^
+HINT:  Perhaps you meant to reference the column "t.val".
+update t set id = u.valu from (select id as i2 from u) u;
+ERROR:  column u.valu does not exist
+LINE 1: update t set id = u.valu from (select id as i2 from u) u;
+                          ^
+HINT:  Perhaps you meant to reference the column "t.val".
+update v set vid = vidd;
+ERROR:  column "vidd" does not exist
+LINE 1: update v set vid = vidd;
+                           ^
+HINT:  Perhaps you meant to reference the column "v.vid".
+update v set vid = id;
+ERROR:  column "id" does not exist
+LINE 1: update v set vid = id;
+                           ^
+HINT:  Perhaps you meant to reference the column "v.vid".
+update v set vid = 1 where vnam = '1';
+ERROR:  column "vnam" does not exist
+LINE 1: update v set vid = 1 where vnam = '1';
+                                   ^
+HINT:  Perhaps you meant to reference the column "v.vname".
+delete from v where id = 1;
+ERROR:  column "id" does not exist
+LINE 1: delete from v where id = 1;
+                            ^
+HINT:  Perhaps you meant to reference the column "v.vid".
+delete from v where vidd = 1;
+ERROR:  column "vidd" does not exist
+LINE 1: delete from v where vidd = 1;
+                            ^
+HINT:  Perhaps you meant to reference the column "v.vid".
+insert into v(vid) values (vidd);
+ERROR:  column "vidd" does not exist
+LINE 1: insert into v(vid) values (vidd);
+                                   ^
+HINT:  Perhaps you meant to reference the column "v.vid".
+insert into v(vidd) values (1);
+ERROR:  column "vidd" of relation "v" does not exist
+LINE 1: insert into v(vidd) values (1);
+                      ^
+insert into v(vid) values (1) returning id;
+ERROR:  column "id" does not exist
+LINE 1: insert into v(vid) values (1) returning id;
+                                                ^
+HINT:  Perhaps you meant to reference the column "v.vid".
+insert into v(vid) values (1) returning vidd;
+ERROR:  column "vidd" does not exist
+LINE 1: insert into v(vid) values (1) returning vidd;
+                                                ^
+HINT:  Perhaps you meant to reference the column "v.vid".
+select a.id from t a join (u b join w c on b.idd = c.id) on true;
+ERROR:  column b.idd does not exist
+LINE 1: select a.id from t a join (u b join w c on b.idd = c.id) on ...
+                                                   ^
+HINT:  Perhaps you meant to reference the column "b.id".
+select 1 from t a join (u b join w c on b.id = a.id) on true;
+ERROR:  invalid reference to FROM-clause entry for table "a"
+LINE 1: select 1 from t a join (u b join w c on b.id = a.id) on true...
+                                                       ^
+DETAIL:  There is an entry for table "a", but it cannot be referenced from this part of the query.
+select 1 from t a join (u b join w c on b.id = a.idd) on true;
+ERROR:  invalid reference to FROM-clause entry for table "a"
+LINE 1: select 1 from t a join (u b join w c on b.id = a.idd) on tru...
+                                                       ^
+DETAIL:  There is an entry for table "a", but it cannot be referenced from this part of the query.
+select 1 from t a join (u b join w c on val = 1) on true;
+ERROR:  column "val" does not exist
+LINE 1: select 1 from t a join (u b join w c on val = 1) on true;
+                                                ^
+DETAIL:  There is a column named "val" in table "a", but it cannot be referenced from this part of the query.
+select j.idx from (t join u on true) j(k1,k2);
+ERROR:  column j.idx does not exist
+LINE 1: select j.idx from (t join u on true) j(k1,k2);
+               ^
+HINT:  Perhaps you meant to reference the column "t.id" or the column "u.id".
+select k3 from (t join u on true) j(k1,k2);
+ERROR:  column "k3" does not exist
+LINE 1: select k3 from (t join u on true) j(k1,k2);
+               ^
+select id9 from t, (u join w using (id)) j, u uu;
+ERROR:  column "id9" does not exist
+LINE 1: select id9 from t, (u join w using (id)) j, u uu;
+               ^
+select j.idd from t join u using (id) as j;
+ERROR:  column j.idd does not exist
+LINE 1: select j.idd from t join u using (id) as j;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id" or the column "u.id".
+select idd from t join u using (id) as j;
+ERROR:  column "idd" does not exist
+LINE 1: select idd from t join u using (id) as j;
+               ^
+HINT:  Perhaps you meant to reference the column "t.id" or the column "u.id".
+select * from t join lateral (select t.idd) s on true;
+ERROR:  column t.idd does not exist
+LINE 1: select * from t join lateral (select t.idd) s on true;
+                                             ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select * from t join (select t.id) s on true;
+ERROR:  invalid reference to FROM-clause entry for table "t"
+LINE 1: select * from t join (select t.id) s on true;
+                                     ^
+DETAIL:  There is an entry for table "t", but it cannot be referenced from this part of the query.
+HINT:  To reference that table, you must mark this subquery with LATERAL.
+select * from t join (select idd) s on true;
+ERROR:  column "idd" does not exist
+LINE 1: select * from t join (select idd) s on true;
+                                     ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select * from t cross join lateral (select u.idd from u) s;
+ERROR:  column u.idd does not exist
+LINE 1: select * from t cross join lateral (select u.idd from u) s;
+                                                   ^
+HINT:  Perhaps you meant to reference the column "u.id".
+select * from generate_series(1, idd) g, t;
+ERROR:  column "idd" does not exist
+LINE 1: select * from generate_series(1, idd) g, t;
+                                         ^
+select * from t, unnest(array[idd]) g;
+ERROR:  column "idd" does not exist
+LINE 1: select * from t, unnest(array[idd]) g;
+                                      ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select * from t, lateral unnest(array[t.vall]) g;
+ERROR:  column t.vall does not exist
+LINE 1: select * from t, lateral unnest(array[t.vall]) g;
+                                              ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select g.gg from generate_series(1,2) g;
+ERROR:  column g.gg does not exist
+LINE 1: select g.gg from generate_series(1,2) g;
+               ^
+HINT:  Perhaps you meant to reference the column "g.g".
+select * from t, rows from (generate_series(1, idd)) x;
+ERROR:  column "idd" does not exist
+LINE 1: select * from t, rows from (generate_series(1, idd)) x;
+                                                       ^
+HINT:  Perhaps you meant to reference the column "t.id".
+create policy p on t using (idd = 1);
+ERROR:  column "idd" does not exist
+HINT:  Perhaps you meant to reference the column "t.id".
+create policy p on t with check (t.vall = 1);
+ERROR:  column t.vall does not exist
+HINT:  Perhaps you meant to reference the column "t.val".
+create view zv as select * from t where vall = 1;
+ERROR:  column "vall" does not exist
+LINE 1: create view zv as select * from t where vall = 1;
+                                                ^
+HINT:  Perhaps you meant to reference the column "t.val".
+create materialized view zm as select vall from t;
+ERROR:  column "vall" does not exist
+LINE 1: create materialized view zm as select vall from t;
+                                              ^
+HINT:  Perhaps you meant to reference the column "t.val".
+create rule r as on insert to t do also insert into u(id) values (new.idd);
+ERROR:  column new.idd does not exist
+LINE 1: ...s on insert to t do also insert into u(id) values (new.idd);
+                                                              ^
+HINT:  Perhaps you meant to reference the column "new.id".
+create rule r as on delete to t where old.vall = 1 do nothing;
+ERROR:  column old.vall does not exist
+LINE 1: create rule r as on delete to t where old.vall = 1 do nothin...
+                                              ^
+HINT:  Perhaps you meant to reference the column "old.val".
+create rule r as on insert to t do also delete from u where valuu = 1;
+ERROR:  column "valuu" does not exist
+LINE 1: ...e r as on insert to t do also delete from u where valuu = 1;
+                                                             ^
+HINT:  Perhaps you meant to reference the column "u.valu".
+create trigger tg after update on t for each row when (old.vall is distinct from new.val) execute function suppress_redundant_updates_trigger();
+ERROR:  column old.vall does not exist
+LINE 1: ...e trigger tg after update on t for each row when (old.vall i...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "old.val".
+create trigger tg after update on t for each row when (vall = 1) execute function suppress_redundant_updates_trigger();
+ERROR:  column "vall" does not exist
+LINE 1: ...e trigger tg after update on t for each row when (vall = 1) ...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "old.val" or the column "new.val".
+select max(vall) from t;
+ERROR:  column "vall" does not exist
+LINE 1: select max(vall) from t;
+                   ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select max(id) filter (where vall = 1) from t;
+ERROR:  column "vall" does not exist
+LINE 1: select max(id) filter (where vall = 1) from t;
+                                     ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select string_agg(real_nam, ',' order by id) from t;
+ERROR:  column "real_nam" does not exist
+LINE 1: select string_agg(real_nam, ',' order by id) from t;
+                          ^
+HINT:  Perhaps you meant to reference the column "t.real_name".
+select string_agg(real_name, ',' order by idd) from t;
+ERROR:  column "idd" does not exist
+LINE 1: select string_agg(real_name, ',' order by idd) from t;
+                                                  ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select percentile_cont(0.5) within group (order by vall) from t;
+ERROR:  column "vall" does not exist
+LINE 1: ...elect percentile_cont(0.5) within group (order by vall) from...
+                                                             ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select id from t group by rollup (vall);
+ERROR:  column "vall" does not exist
+LINE 1: select id from t group by rollup (vall);
+                                          ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select id from t order by idd using <;
+ERROR:  column "idd" does not exist
+LINE 1: select id from t order by idd using <;
+                                  ^
+HINT:  Perhaps you meant to reference the column "t.id".
+select t.* from u;
+ERROR:  missing FROM-clause entry for table "t"
+LINE 1: select t.* from u;
+               ^
+select (select vall) from t;
+ERROR:  column "vall" does not exist
+LINE 1: select (select vall) from t;
+                       ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select array_agg(vall) from t;
+ERROR:  column "vall" does not exist
+LINE 1: select array_agg(vall) from t;
+                         ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select id from t limit (select vall);
+ERROR:  column "vall" does not exist
+LINE 1: select id from t limit (select vall);
+                                       ^
+HINT:  Perhaps you meant to reference the column "t.val".
+select count(vall) from t;
+ERROR:  column "vall" does not exist
+LINE 1: select count(vall) from t;
+                     ^
+HINT:  Perhaps you meant to reference the column "t.val".
