@@ -686,3 +686,134 @@ instructions of goopg divided by that of PostgreSQL.
 - **Q3, Q5** join `orders` and `lineitem` on each shard in the order of the key, with both
   servers, because a cursor is planned for its first rows: an index scan costs goopg about 1.7
   times what it costs PostgreSQL.
+
+## One machine, three ways: plain, partitioned, FDW shards
+
+Measured 2026-12-26 (evening, JST). The demo above raises the question whether
+partitioning alone, on one machine, makes queries faster than parallel query
+on unpartitioned tables, and what the FDW form costs when the shards are
+instances on the same machine. This section answers both for real PostgreSQL
+18.3 (no goopg) at scale factor 1, all 22 queries in the form of the
+specification (`all.sql`; Q11 with fraction 0.0001, Q15 with its `revenue0`
+view), on the Ryzen 7 5700X (16 threads, 31 GB RAM, load about 0.19 at the
+start, otherwise idle). Three configurations, same data, same query text,
+same indexes (primary-key-equivalent unique indexes plus foreign-key
+indexes), warm cache:
+
+```text
+  (A) plain: one PostgreSQL instance, unpartitioned tables
+  psql --> PostgreSQL (shared_buffers 2 GB)
+             orders, lineitem, customer, part, partsupp,
+             supplier, nation, region (all plain tables)
+             parallel query: up to 16 workers per gather,
+             work_mem 64 MB, parallel_setup_cost 0,
+             min_parallel_table_scan_size 0,
+             min_parallel_index_scan_size 0
+```
+
+```text
+  (B) partitioned: one PostgreSQL instance, hash partitions
+  psql --> PostgreSQL (shared_buffers 2 GB, settings as in A, plus
+             enable_partitionwise_join and
+             enable_partitionwise_aggregate)
+             orders_0..15, lineitem_0..15   (hash of the order key)
+             part_0..15, partsupp_0..15     (hash of the part key)
+             customer_0..15                 (hash of the customer key)
+             supplier, nation, region       (plain, as in A)
+             parallelism: parallel workers over the partitions
+             (Parallel Append, partitionwise join/aggregate)
+```
+
+```text
+  (C) FDW shards: 17 PostgreSQL instances on the one machine
+  psql --> coordinator instance (shared_buffers 256 MB, catalog only,
+             max_parallel_workers_per_gather 0, partitionwise on)
+             |-- 16 FDW connections (async_capable,
+             |     use_remote_estimate, fetch_size 1000)
+             +--> shard instances 0..15 (shared_buffers 128 MB each)
+                    shard r: orders_r, lineitem_r, part_r, partsupp_r
+                             (partition r of each, hash as in B)
+                             customer, supplier, nation, region
+                             (full replica on every shard)
+                    shard sessions: work_mem 64 MB (libpq options);
+                    a cursor never uses parallel workers, so a shard
+                    runs its part in one backend process
+```
+
+In C the coordinator sees, of each replicated `customer`, only the slice
+that belongs to that shard (the foreign partition for remainder r), so the
+rows are not duplicated; the join of `orders` with `customer` therefore
+does not complete on the shard, and the replication buys nothing in this
+shape. `supplier`, `nation` and `region` are replicated the same way.
+
+How the numbers are taken: row equality first (A and B agree on all 22
+queries; C agrees on the 19 it finished), then one warmup run and 5 rounds
+with the configuration order rotated. The table gives medians of the
+`EXPLAIN (ANALYZE, TIMING OFF)` execution time in milliseconds; planning
+time is not included. A `statement_timeout` of 120 s capped every run.
+Raw runs and plans are in `tmp/partbench-20261226/` (`results_abc.json`,
+`plans_abc.txt`); an earlier A/B-only run of 5 rounds gave totals of 12529
+and 12645 ms, so the A/B comparison reproduces.
+
+| Q | A plain | B partitioned | C FDW shards | B/A | C/A |
+|---|---:|---:|---:|---:|---:|
+| 1 | 449.5 | 449.9 | 5629.8 | 1.00 | 12.5 |
+| 2 | 270.5 | 801.2 | 5069.7 | 2.96 | 18.7 |
+| 3 | 281.4 | 358.2 | >120000 | 1.27 | >426 |
+| 4 | 86.0 | 91.7 | 674.8 | 1.07 | 7.8 |
+| 5 | 172.2 | 265.0 | 14590.0 | 1.54 | 84.7 |
+| 6 | 97.9 | 149.9 | 461.3 | 1.53 | 4.7 |
+| 7 | 237.9 | 569.4 | 10471.0 | 2.39 | 44.0 |
+| 8 | 106.9 | 406.5 | >120000 | 3.80 | >1122 |
+| 9 | 1137.5 | 1382.8 | 11782.6 | 1.22 | 10.4 |
+| 10 | 168.1 | 188.8 | 1078.2 | 1.12 | 6.4 |
+| 11 | 132.6 | 75.2 | 747.6 | 0.57 | 5.6 |
+| 12 | 148.0 | 209.4 | 787.9 | 1.42 | 5.3 |
+| 13 | 1196.0 | 1070.6 | 2237.7 | 0.90 | 1.9 |
+| 14 | 825.2 | 174.9 | 2048.4 | 0.21 | 2.5 |
+| 15 | 277.0 | 367.4 | 1418.4 | 1.33 | 5.1 |
+| 16 | 278.1 | 361.4 | 773.0 | 1.30 | 2.8 |
+| 17 | 1384.0 | 1218.6 | 22003.6 | 0.88 | 15.9 |
+| 18 | 4538.0 | 978.3 | >120000 | 0.22 | >26 |
+| 19 | 21.4 | 33.7 | 217.0 | 1.57 | 10.1 |
+| 20 | 301.9 | 406.3 | 37057.7 | 1.35 | 122.8 |
+| 21 | 259.0 | 2850.8 | 9181.5 | 11.01 | 35.4 |
+| 22 | 28.8 | 49.4 | 755.3 | 1.72 | 26.3 |
+| total | 12397.7 | 12459.4 | 126985.5 (19 queries) | 1.005 | 17.0 (same 19) |
+
+What this shows, plainly:
+
+- **Partitioning on one machine is a wash in total** (B/A 1.005) and the
+  per-query spread is the story. B wins by more than 10 % only on Q11, Q14,
+  Q18 and Q17 (Q13 is borderline at 0.90); it loses by more than 10 % on 14
+  queries. Q1, Q4 and Q10 are within noise.
+- The big B wins are plan differences, not partitioning in general: in Q18
+  the plain plan spills its partial aggregate to temp files, while the
+  partitioned plan (Parallel Append, per-partition index scans) does not;
+  Q14 is similar. The big B losses are also plan differences: Q21 (11x) is
+  a planner misestimate -- a nested loop over the partitioned `supplier`
+  with a join filter removing 41.92 million rows -- and Q8 (3.8x) and Q2
+  (3.0x) follow.
+- Partitioning did not unlock more parallelism: with 16 workers allowed,
+  the planner actually launched at most 11 (A) and 9 (B); Q13 used no
+  parallel workers in either configuration, Q20 none in B. Under these
+  conditions partitioning widens the variance of plan choice more than it
+  adds parallelism.
+- **The FDW form loses every query on one machine**, closest on Q13 at 1.9x
+  A. Q3, Q8 and Q18 did not finish within the 120 s cap. Q1 fetches 5.91
+  million rows to the coordinator because the partial aggregate is not
+  pushed down; Q17 and Q20 are pushdown failures of correlated and
+  multi-level subqueries. There are no asynchronous scans under a Partial
+  Aggregate or a Merge Append (Q4, Q6, Q12, Q13, Q14). Planning time,
+  excluded above, adds a median of 45 to 150 ms per query in C, mostly the
+  remote EXPLAINs of `use_remote_estimate`.
+- So the specification form of the queries over FDW shards does not pay on
+  one machine; the demo above is the contrast, where Q18 in the rewritten
+  form that leaves the work to the shards beats PostgreSQL alone. The
+  shape of the query decides, not the number of processes.
+
+Caveats: scale factor 1 with everything in cache, and settings chosen to
+favour parallel query (`parallel_setup_cost` 0, minimum parallel scan
+sizes 0, partitionwise on). A larger scale factor, a cold cache, or
+default settings can move individual queries either way; nothing here
+says what a second machine would do.
