@@ -1997,3 +1997,44 @@ SELECT * FROM small
   ERROR 42704 user mapping not found for user "nomap", server "s1"
 RESET ROLE
 ALTER SERVER s1 OPTIONS (DROP use_remote_estimate)
+EXPLAIN (VERBOSE, COSTS OFF) SELECT c1 FROM ft1 WHERE (c2 = 1 AND c3 = '00001') OR c2 = 0
+  = Foreign Scan on public.ft1
+  =   Output: c1
+  =   Remote SQL: SELECT "C 1" FROM "S 1"."T 1" WHERE ((((c2 = 1) AND (c3 = '00001')) OR (c2 = 0)))
+EXPLAIN (VERBOSE, COSTS OFF) SELECT c1 FROM ft1 WHERE (c2 = 1 AND c3 = 'a') OR (c2 = 1 AND c3 = 'b')
+  = Foreign Scan on public.ft1
+  =   Output: c1
+  =   Remote SQL: SELECT "C 1" FROM "S 1"."T 1" WHERE ((c2 = 1)) AND (((c3 = 'a') OR (c3 = 'b')))
+EXPLAIN (VERBOSE, COSTS OFF) SELECT c1 FROM ft1 WHERE c2 = 1 OR c2 = 2
+  = Foreign Scan on public.ft1
+  =   Output: c1
+  =   Remote SQL: SELECT "C 1" FROM "S 1"."T 1" WHERE (((c2 = 1) OR (c2 = 2)))
+EXPLAIN (VERBOSE, COSTS OFF) SELECT c1 FROM ft1 WHERE (c2, c3) = (1, 'x')
+  = Foreign Scan on public.ft1
+  =   Output: c1
+  =   Remote SQL: SELECT "C 1" FROM "S 1"."T 1" WHERE ((c2 = 1)) AND ((c3 = 'x'))
+EXPLAIN (VERBOSE, COSTS OFF) SELECT c1 FROM ft1 WHERE (c2 = 1 OR c3 = 'b') AND random() < 2
+  = Foreign Scan on public.ft1
+  =   Output: c1
+  =   Filter: (random() < '2'::double precision)
+  =   Remote SQL: SELECT "C 1" FROM "S 1"."T 1" WHERE (((c2 = 1) OR (c3 = 'b')))
+EXPLAIN (VERBOSE, COSTS OFF) SELECT c1 FROM ft1 WHERE c2 = 1 OR (c3 = 'b' AND random() < 2)
+  = Foreign Scan on public.ft1
+  =   Output: c1
+  =   Filter: ((ft1.c2 = 1) OR ((ft1.c3 = 'b'::text) AND (random() < '2'::double precision)))
+  =   Remote SQL: SELECT "C 1", c2, c3 FROM "S 1"."T 1"
+SELECT c1 FROM ft1 WHERE (c2, c3) IN ((1, '00001'), (2, '00012'))
+  = 1
+  = 12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE ((((c2 = 1) AND (c3 = '00001')) OR ((c2 = 2) AND (c3 = '00012'))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT ft1.c1, few.a FROM ft1 JOIN few ON few.b = ft1.c1 WHERE (ft1.c2 = 1 OR ft1.c3 = '00002') AND (few.a = 1 OR few.b = 2)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE (((c2 = 1) OR (c3 = '00002')))
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
