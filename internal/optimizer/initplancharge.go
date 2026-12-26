@@ -49,6 +49,8 @@ type InitPlanCharge struct {
 	mergedLevels int
 	// elided marks the top node of a subquery whose Subquery Scan is gone.
 	elided bool
+	// dropped are the CTEs read by what a dummy rel replaced (dropped_cte.go).
+	dropped *droppedCTEs
 }
 
 func (c *InitPlanCharge) setElided()     { c.elided = true }
@@ -338,6 +340,9 @@ func (c *initPlanChargeWalk) level(top Node) (raised []raisedInitPlan) {
 				take(c.level(n))
 				return
 			}
+		}
+		for _, s := range DroppedCTEScans(n) {
+			walk(s)
 		}
 		for _, sl := range NodeSublinks(n) {
 			if sl.Plan == nil {

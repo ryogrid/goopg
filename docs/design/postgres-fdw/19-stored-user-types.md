@@ -1,4 +1,4 @@
-# 18 — How values of the user's enum and composite types are stored
+# 19 — How values of the user's enum and composite types are stored
 
 - Status: reviewed 2026-12-26 (by reading the code); the findings were checked and are incorporated
 - Date: 2026-12-26

@@ -14234,6 +14234,19 @@ func (c *InMemory) relationNameTakenLocked(dbOid uint32, schema, name string) bo
 	return ok && cmp.Or(idx.Schema, "public") == cmp.Or(schema, "public")
 }
 
+// RelationNameTaken reports whether a relation of any kind has the name, a composite
+// type included.
+func (c *InMemory) RelationNameTaken(dbOid uint32, schema, name string) bool {
+	c.mu.RLock()
+	taken := c.relationNameTakenLocked(resolveDBOid([]uint32{dbOid}), schema, name)
+	c.mu.RUnlock()
+	if taken {
+		return true
+	}
+	t := c.LookupCompositeType(name, dbOid)
+	return t != nil && t.Base == nil && cmp.Or(t.NamespaceOID, PublicNamespaceOID) == c.SchemaOID(schema, dbOid)
+}
+
 // ErrRelationExistsInSchema is SetTableSchema's collision error.
 var ErrRelationExistsInSchema = errors.New("relation already exists in schema")
 
@@ -17173,6 +17186,21 @@ const (
 	DefaultTablespaceOID uint32 = 1663
 	GlobalTablespaceOID  uint32 = 1664
 )
+
+// TablespaceExists reports whether a tablespace has the OID.
+func (c *InMemory) TablespaceExists(oid uint32) bool {
+	if oid == DefaultTablespaceOID || oid == GlobalTablespaceOID {
+		return true
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, ts := range c.tablespaces {
+		if ts.oid == oid {
+			return true
+		}
+	}
+	return false
+}
 
 // LookupTablespaceOID resolves a tablespace name (case-insensitive) to its
 // OID, covering the two bootstrap tablespaces (pg_default/pg_global) plus any
