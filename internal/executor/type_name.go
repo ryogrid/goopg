@@ -70,7 +70,9 @@ func typeOfColumn(ctx *Context, of []string) (out parser.ColumnType, oid uint32,
 	n := len(of)
 	rel := parser.ObjectName{Name: of[n-2]}
 	if n > 2 {
-		rel.Schema = of[n-3]
+		if rel.Schema = of[n-3]; !schemaExistsForReg(ctx, rel.Schema) {
+			return out, 0, &ExecError{Code: "3F000", Message: fmt.Sprintf("schema \"%s\" does not exist", rel.Schema)}
+		}
 	}
 	tbl, ok := ctxPlanCatalogBase(ctx).LookupTable(rel, ctx.CurrentDatabaseOid)
 	if !ok {
@@ -224,17 +226,87 @@ func checkDeclaredTypes(ctx *Context, b *plpgsql.Block, r *catalog.Routine) erro
 		if r.ReturnType.Name == "trigger" && (strings.HasPrefix(name, "tg_") || name == "new" || name == "old") {
 			return catalog.Type{Name: "text"}, true
 		}
-		return catalog.Type{Name: "text"}, slices.Contains(r.ArgNames, name)
+		return catalog.Type{Name: "text"}, slices.Contains(r.ArgNames, name) || strings.HasPrefix(name, "$")
 	}
 	for _, d := range b.Declared {
+		if d.AliasFor != nil {
+			continue
+		}
 		var err error
 		if d.TypeOf == nil {
 			err = typenameType(ctx, d.Type, d.TypePos())
+		} else if name := d.TypeOf[0]; len(d.TypeOf) == 1 && !d.IsRow && r.ReturnType.Name == "trigger" && (name == "new" || name == "old") {
+			return compileErrorAtCreate(ctx, &plpgsql.SyntaxError{Pos: d.TypePos() + len(name), Code: "42601",
+				Message: "syntax error at or near \"%\"", Context: "invalid type name \"" + name + "%type\""}, r.Name, r.Body)
 		} else if _, err := referencedType(ctx, d, param); err != nil {
 			return compileErrorAtCreate(ctx, err, r.Name, r.Body)
 		}
 		if err != nil {
 			return errorInBody(ctx, r.Body, err)
+		}
+		if err := pseudoTypeVariable(ctx, d, catalogTypeFromColumnType(d.Type)); d.TypeOf == nil && err != nil {
+			return compileErrorAtCreate(ctx, err, r.Name, r.Body)
+		}
+		if err := checkDeclaredCollation(ctx, d, r); err != nil {
+			return compileErrorAtCreate(ctx, err, r.Name, r.Body)
+		}
+	}
+	return nil
+}
+
+// pseudoTypeVariable is the error of plpgsql_build_variable for a pseudo-type.
+func pseudoTypeVariable(ctx *Context, d *plpgsql.Declaration, t catalog.Type) *plpgsql.SyntaxError {
+	c := functionCatalog(ctx)
+	oid := c.TypeOID(t)
+	if ti := c.Type(oid); ti == nil || ti.TypType != 'p' || oid == parsefunc.RecordOID {
+		return nil
+	}
+	return &plpgsql.SyntaxError{Code: "0A000", Message: fmt.Sprintf("variable \"%s\" has pseudo-type %s", d.Name, c.FormatTypeBE(oid)), NoPos: true, Near: d.Pos()}
+}
+
+// checkPLpgSQLSignature is the check of plpgsql_validator for the types of the arguments and
+// of the result.
+func checkPLpgSQLSignature(ctx *Context, r *catalog.Routine) error {
+	c := functionCatalog(ctx)
+	pseudo := func(t catalog.Type) (uint32, bool) {
+		oid := c.TypeOID(t)
+		ti := c.Type(oid)
+		return oid, ti != nil && ti.TypType == 'p' && oid != parsefunc.RecordOID && !parsefunc.IsPolymorphic(oid)
+	}
+	if oid, ok := pseudo(r.ReturnType); ok && !r.IsProcedure {
+		switch r.ReturnType.Name {
+		case "void", "trigger", "event_trigger":
+		default:
+			return &ExecError{Code: "0A000", Message: "PL/pgSQL functions cannot return type " + c.FormatTypeBE(oid)}
+		}
+	}
+	for i, t := range r.ArgTypes {
+		if i < len(r.ArgModes) && (r.ArgModes[i] == "o" || r.ArgModes[i] == "t") {
+			continue
+		}
+		if oid, ok := pseudo(t); ok {
+			return &ExecError{Code: "0A000", Message: "PL/pgSQL functions cannot accept type " + c.FormatTypeBE(oid)}
+		}
+	}
+	return nil
+}
+
+// checkDeclaredCollation checks the COLLATE of a declaration.
+func checkDeclaredCollation(ctx *Context, d *plpgsql.Declaration, r *catalog.Routine) *plpgsql.SyntaxError {
+	if d.Collate.Name == "" {
+		return nil
+	}
+	fail := func(code, format string, args ...any) *plpgsql.SyntaxError {
+		return &plpgsql.SyntaxError{Code: code, Message: fmt.Sprintf(format, args...), NoPos: true, Near: d.Pos()}
+	}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok && im.CollationOIDByName(d.Collate.Name) == 0 {
+		return fail("42704", "collation \"%s\" for encoding \"UTF8\" does not exist", d.Collate)
+	}
+	if d.TypeOf == nil {
+		c := parsefunc.NewCatalog(ctxPlanCatalog(ctx))
+		oid := c.TypeOID(catalogTypeFromColumnType(d.Type))
+		if t := c.Type(oid); t != nil && t.Collation == 0 {
+			return &plpgsql.SyntaxError{Code: "42804", Message: "collations are not supported by type " + c.FormatTypeBE(oid), Pos: d.CollatePos}
 		}
 	}
 	return nil
@@ -252,6 +324,12 @@ func referencedType(ctx *Context, d *plpgsql.Declaration, param func(name string
 		rel := parser.ObjectName{Name: d.TypeOf[n-1]}
 		if n > 1 {
 			rel.Schema = d.TypeOf[n-2]
+		}
+		if n > 2 && d.TypeOf[0] != ctx.CurrentDatabase {
+			return fail("0A000", "cross-database references are not implemented: \"%s\"", strings.Join(d.TypeOf, "."))
+		}
+		if n > 1 && !schemaExistsForReg(ctx, rel.Schema) {
+			return fail("3F000", "schema \"%s\" does not exist", rel.Schema)
 		}
 		tbl, ok := ctxPlanCatalogBase(ctx).LookupTable(rel, ctx.CurrentDatabaseOid)
 		if !ok {
@@ -273,7 +351,13 @@ func referencedType(ctx *Context, d *plpgsql.Declaration, param func(name string
 		}
 	}
 	if d.Type.IsArray {
-		t.IsArray = true
+		elem := t
+		if t.IsArray = true; functionCatalog(ctx).TypeOID(t) == 0 {
+			return fail("42704", "could not find array type for data type %s", functionCatalog(ctx).FormatTypeBE(functionCatalog(ctx).TypeOID(elem)))
+		}
+		if err := pseudoTypeVariable(ctx, d, t); err != nil && elem.Name == "record" {
+			return t, err
+		}
 	}
 	return t, nil
 }

@@ -195,6 +195,14 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		}
 	}
 	switch t := e.(type) {
+	case *optimizer.TypedStringLit:
+		if t.CacheValid {
+			if d, err := evalTypedStringLit(t, ctx); err == nil {
+				*s = append(*s, ExprNode{Kind: ExprConstVal, constVal: &d})
+				return int32(len(*s)) - 1
+			}
+		}
+
 	case *optimizer.ColumnRef:
 		idx := int32(len(*s))
 		// orig is kept so the bounds-check arm of evalFastExpr can raise the
@@ -485,14 +493,13 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		binary.LittleEndian.PutUint32((*s)[idx].payload[4:], uint32(int32(t.Pos())))
 		return idx
 
-	default:
-		// ExprAdapter: keep the original planner.Expr alive via orig and
-		// delegate to evalExprSlot at evaluation time. Covers CastExpr,
-		// FuncCall, CaseExpr, SubqueryExpr, InExpr, ExtractExpr, etc.
-		idx := int32(len(*s))
-		*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
-		return idx
 	}
+	// ExprAdapter: keep the original planner.Expr alive via orig and
+	// delegate to evalExprSlot at evaluation time. Covers CastExpr,
+	// FuncCall, CaseExpr, SubqueryExpr, InExpr, ExtractExpr, etc.
+	idx := int32(len(*s))
+	*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
+	return idx
 }
 
 // buildCoalesce compiles COALESCE(args...) as an ExprCoalesce chain: the

@@ -19,10 +19,13 @@ func (s *Server) newExecContext() *executor.Context {
 }
 
 // wireSequences gives the statement the connection's currval and lastval, and its
-// cursors. The function it returns keeps the new ones for the next statement.
+// cursors, and in a block the time of its BEGIN. The function it returns keeps the new ones for the next statement.
 func wireSequences(ectx *executor.Context, connTx *connTxState) (save func()) {
 	if connTx.SeqCurrVals == nil {
 		connTx.SeqCurrVals = map[string]int64{}
+	}
+	if connTx.InExplicit() {
+		ectx.Now = connTx.started
 	}
 	ectx.CurrSeqVals = connTx.SeqCurrVals
 	ectx.LastSeqVal = connTx.SeqLastVal
@@ -30,6 +33,7 @@ func wireSequences(ectx *executor.Context, connTx *connTxState) (save func()) {
 	ectx.LastSeqName = connTx.SeqLastName
 	ectx.Cursor, ectx.CursorRows = connTx.cursorPosition, connTx.cursorRows
 	ectx.CursorUses = connTx.cursorUses
+	ectx.Portals = sessionPortals{connTx}
 	return func() {
 		connTx.SeqCurrVals = ectx.CurrSeqVals
 		connTx.SeqLastVal = ectx.LastSeqVal

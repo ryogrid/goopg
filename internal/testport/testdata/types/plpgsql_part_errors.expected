@@ -1,0 +1,53 @@
+-- %TYPE with schemas, tableoid of OLD and NEW, errors of assignments to parts
+create temp table tt(a int, b text); create table two8(q1 int8, q2 int8);
+CREATE TABLE
+CREATE TABLE
+do $$ declare x pg_temp.tt%rowtype; y pg_temp.tt.b%type; z pg_catalog.pg_class%rowtype; begin raise notice '% %', x, pg_typeof(y); end $$;
+NOTICE:  <NULL> text
+DO
+do $$ declare q nosuch.a.b%type; begin end $$;
+ERROR:  schema "nosuch" does not exist
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+do $$ declare q other.public.two8%rowtype; begin end $$;
+ERROR:  cross-database references are not implemented: "other.public.two8"
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+create table m(f1 int); create function tg() returns trigger language plpgsql as $$ begin raise notice 'old.tableoid = % new.tableoid = %', old.tableoid::regclass, new.tableoid::regclass; raise notice '%', pg_typeof(new.tableoid); if tg_op = 'DELETE' then return old; end if; return new; end $$;
+CREATE TABLE
+CREATE FUNCTION
+create trigger t after insert or update or delete on m for each row execute function tg();
+CREATE TRIGGER
+insert into m values (1); update m set f1 = 2; delete from m;
+NOTICE:  old.tableoid = <NULL> new.tableoid = m
+NOTICE:  oid
+INSERT 0 1
+NOTICE:  old.tableoid = m new.tableoid = m
+NOTICE:  oid
+UPDATE 1
+NOTICE:  old.tableoid = m new.tableoid = <NULL>
+NOTICE:  oid
+DELETE 1
+do $$ declare c two8; a int[]; begin c.q1.x := 1; end $$;
+ERROR:  cannot assign to field "x" of column "c" because its type bigint is not a composite type
+LINE 1: c.q1.x := 1
+        ^
+QUERY:  c.q1.x := 1
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare c two8; begin c.q1[1] := 1; end $$;
+ERROR:  cannot subscript type bigint because it does not support subscripting
+LINE 1: c.q1[1] := 1
+        ^
+QUERY:  c.q1[1] := 1
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare c two8; begin c.zz[1] := 1; end $$;
+ERROR:  record "c" has no field "zz"
+CONTEXT:  PL/pgSQL assignment "c.zz[1] := 1"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; begin x[1] := 1; end $$;
+ERROR:  cannot subscript type integer because it does not support subscripting
+LINE 1: x[1] := 1
+        ^
+QUERY:  x[1] := 1
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+drop table tt, two8, m; drop function tg;
+DROP TABLE
+DROP FUNCTION

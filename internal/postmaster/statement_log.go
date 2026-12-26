@@ -64,10 +64,10 @@ func leadingKeyword(sql string) string {
 		}
 		break
 	}
-	// First whitespace- or '('-delimited token.
+	// First token, which whitespace, '(' or ';' ends.
 	end := len(s)
 	for i, r := range s {
-		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '(' {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '(' || r == ';' {
 			end = i
 			break
 		}

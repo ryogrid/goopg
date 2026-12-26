@@ -157,6 +157,9 @@ func (s *tupleStore) append(row Row) error {
 	return nil
 }
 
+// appendValue adds the value of a function whose result has one column.
+func (s *tupleStore) appendValue(d Datum) error { return s.append(Row{d.MaterializeArena()}) }
+
 // onDisk tells whether rows went to the file; further ones do too.
 func (s *tupleStore) onDisk() bool { return s.w != nil }
 

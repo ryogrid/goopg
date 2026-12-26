@@ -12,25 +12,28 @@ func isWord(t parser.Token, word string) bool {
 }
 
 // parseForeach is stmt_foreach_a of pl_gram.y.
-func (p *bodyParser) parseForeach() (*ForeachStmt, error) {
-	s := &ForeachStmt{pos: p.advance().Pos}
-	for {
-		if !p.isPLVarNameToken(p.cur()) {
-			return nil, p.errAtCur("loop variable of FOREACH must be a known variable or list of variables")
-		}
-		s.Targets = append(s.Targets, p.advance().Value)
-		if !p.acceptSymbol(",") {
+func (p *bodyParser) parseForeach(label string) (*ForeachStmt, error) {
+	s := &ForeachStmt{pos: p.advance().Pos, Label: label}
+	names, positions := p.nameList()
+	for i, name := range names {
+		if d, _ := p.variable(name); d == nil && p.outer != nil && len(names) == 1 {
+			names = nil
 			break
 		}
+		t, err := p.targetName(positions[i], name)
+		if err != nil {
+			return nil, err
+		}
+		s.Targets = append(s.Targets, t)
 	}
-	if err := p.checkAssignable(s.pos, s.Targets...); err != nil {
-		return nil, err
+	if names == nil {
+		return nil, &SyntaxError{Pos: positions[0], Code: "42601", Message: "loop variable of FOREACH must be a known variable or list of variables"}
 	}
 	if isWord(p.cur(), "slice") {
 		p.advance()
 		n, err := strconv.Atoi(p.cur().Value)
 		if err != nil {
-			return nil, p.errAtCur("syntax error at or near %q", p.cur().Value)
+			return nil, p.unexpected()
 		}
 		s.Slice = n
 		p.advance()
@@ -39,25 +42,14 @@ func (p *bodyParser) parseForeach() (*ForeachStmt, error) {
 		return nil, err
 	}
 	if !isWord(p.cur(), "array") {
-		return nil, p.errAtCur("syntax error at or near %q", p.cur().Value)
+		return nil, p.unexpected()
 	}
 	p.advance()
 	var err error
-	if s.Array, err = p.scanExprToKeyword("FOREACH expression", parser.KwLoop); err != nil {
+	if s.Array, err = p.scanExprToKeyword(parser.KwLoop); err != nil {
 		return nil, err
 	}
 	p.advance() // LOOP
-	if s.Body, err = p.parseLoopBody(); err != nil {
-		return nil, err
-	}
-	if _, err := p.expectKeyword(parser.KwEnd); err != nil {
-		return nil, err
-	}
-	if _, err := p.expectKeyword(parser.KwLoop); err != nil {
-		return nil, err
-	}
-	if !p.acceptSymbol(";") {
-		return nil, p.errAtCur("expected ';' to terminate FOREACH statement")
-	}
-	return s, nil
+	s.Body, err = p.parseLoopBody(label)
+	return s, err
 }

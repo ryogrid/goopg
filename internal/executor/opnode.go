@@ -316,6 +316,7 @@ type filterState struct {
 	// the sort TID side-channel, so opOpen enables it on the spine below
 	// (markSlabSorts) before the child opens. EX3-05 Cut A.
 	needsCTID bool
+	early     *indexEarlyQual // as filterOp.early
 }
 
 // projectState is the per-node state for OpProject.
@@ -899,6 +900,9 @@ func filterOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 		// DML / utility ops surface nil-row (HasRow=false).
 		// Pass them through without evaluating the predicate.
 		if !dst.HasRow {
+			return nil
+		}
+		if s.early != nil && s.early.judged {
 			return nil
 		}
 		v, err := evalFastExpr(s.exprs, s.predIdx, dst, s.ctx)

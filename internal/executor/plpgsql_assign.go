@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -63,7 +64,7 @@ func (f *plpgsqlFrame) fieldOf(ctx *Context, name, field string, pos int) (idx, 
 	if !ok {
 		return 0, 0, typ, &ExecError{Code: "42601", Pos: pos, Message: fmt.Sprintf("\"%s.%s\" is not a known variable", name, field)}
 	}
-	fields := f.compositeVarFields[name]
+	fields := f.fieldsOf(name)
 	i = slices.IndexFunc(fields, func(c catalog.CompositeField) bool { return c.Name == field })
 	if i < 0 {
 		return 0, 0, typ, f.noField(name, field)
@@ -79,18 +80,16 @@ func (f *plpgsqlFrame) setRecordFields(ctx *Context, idx int, name string, e par
 	}
 	var cols []catalog.Column
 	if f.types[idx].Name == "record" {
-		cols = f.recordTypes(e) // before the fields of the old value go, as e may name the variable
+		cols = f.recordTypes(ctx, e) // before the fields of the old value go, as e may name the variable
 	} else {
 		for _, c := range fieldsOfType(ctx, f.types[idx]) {
 			cols = append(cols, catalog.Column{Name: c.Name, Type: declaredFieldType(ctx, c)})
 		}
 	}
-	for _, c := range f.compositeVarFields[name] {
-		delete(f.indexByName, "_"+name+"_"+c.Name)
-	}
 	v := f.values[idx]
 	if v.IsNull() || cols == nil {
-		f.setFields(name, f.types[idx], ctx)
+		of := f.variable(name)
+		of.fields, of.cells = fieldsOfType(ctx, f.types[idx]), nil
 		return nil
 	}
 	vals, nulls, err := recordFields(v.StringValue(), len(cols))
@@ -111,23 +110,36 @@ func (f *plpgsqlFrame) setRecordFields(ctx *Context, idx int, name string, e par
 }
 
 // noField is the error for a field that the record variable name does not have.
-func (f *plpgsqlFrame) noField(name, field string) error {
-	if idx, ok := f.lookup(name); ok && f.compositeVarFields[name] == nil && f.values[idx].IsNull() && f.types[idx].Name == "record" {
-		return &ExecError{Code: "55000", Message: fmt.Sprintf("record \"%s\" is not assigned yet", name),
-			Detail: "The tuple structure of a not-yet-assigned record is indeterminate."}
+func (f *plpgsqlFrame) noField(variable, field string) error {
+	if err := f.checkAssigned(variable); err != nil {
+		return err
 	}
+	_, name := plpgsql.CutLabel(variable)
 	return &ExecError{Code: "42703", Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", name, field)}
+}
+
+// checkAssigned refuses a record variable without a value, whose columns are not known.
+func (f *plpgsqlFrame) checkAssigned(variable string) error {
+	if idx, ok := f.lookup(variable); !ok || f.fieldsOf(variable) != nil || !f.values[idx].IsNull() || f.types[idx].Name != "record" {
+		return nil
+	}
+	_, name := plpgsql.CutLabel(variable)
+	return &ExecError{Code: "55000", Message: fmt.Sprintf("record \"%s\" is not assigned yet", name),
+		Detail: "The tuple structure of a not-yet-assigned record is indeterminate."}
 }
 
 // setField stores v in a field that fieldOf found.
 func (f *plpgsqlFrame) setField(ctx *Context, idx, i int, name, field string, typ catalog.Type, v Datum) error {
-	whole, err := updateCompositeField(f.values[idx], i, len(f.compositeVarFields[name]), fieldText(ctx, typ, v), v.IsNull())
+	whole, err := updateCompositeField(f.values[idx], i, len(f.fieldsOf(name)), fieldText(ctx, typ, v), v.IsNull())
 	if err != nil {
+		return err
+	}
+	if whole, _, err = coerceDomains(ctx, whole, f.types[idx], false, 0); err != nil {
 		return err
 	}
 	f.values[idx] = whole
 	// The field's own binding of a variable filled from a query.
-	if sub, ok := f.lookup("_" + name + "_" + field); ok {
+	if sub, ok := f.cell(name, field); ok {
 		f.values[sub] = v
 	}
 	return nil
@@ -140,11 +152,11 @@ func assignPart(s *plpgsql.PartAssignStmt, frame *plpgsqlFrame, ctx *Context) er
 		// A record variable has no type that tells its fields.
 		idx, i, typ, err := frame.fieldOf(ctx, s.Target, field, s.Pos())
 		if err != nil {
-			return err
+			return frame.asQuery(ctx, s.Value, func() error { return err })
 		}
 		old := NullDatum
 		if whole := frame.values[idx]; !whole.IsNull() {
-			vals, nulls, err := recordFields(whole.StringValue(), len(frame.compositeVarFields[s.Target]))
+			vals, nulls, err := recordFields(whole.StringValue(), len(frame.fieldsOf(s.Target)))
 			if err != nil {
 				return err
 			}
@@ -173,14 +185,43 @@ func (f *plpgsqlFrame) isTriggerField(name string) bool {
 	return f.trig != nil && (strings.HasPrefix(name, "_new_") || strings.HasPrefix(name, "_old_"))
 }
 
+// jsonbSubscript evaluates a subscript of jsonb.
+func jsonbSubscript(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
+	v, pe, t, err := evalPLpgSQLTyped(e, frame, ctx)
+	if err != nil {
+		return NullDatum, err
+	}
+	if pe != nil {
+		t = optimizer.ExprType(pe)
+	}
+	to, err := optimizer.JSONBSubscriptType(ctxPlanCatalog(ctx), t)
+	if err != nil {
+		return NullDatum, planErrorAsExec(err)
+	}
+	return plpgsqlAssignCoerce(v, catalog.Type{Name: to}, 0, "array subscript", ctx)
+}
+
 // withPart returns old, a value of type typ, with the part at path replaced by the value
 // that s assigns.
 func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []parser.Indirection, old Datum, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
 	part := frame.parts[s]
 	if part == nil {
 		var err error
+		src := frame.exprContext(s.Value)
+		if src != nil { // PostgreSQL calls the parameter by the first word of the text
+			name = src.query[:max(0, strings.IndexAny(src.query, ".[ "))]
+		}
 		if part, err = optimizer.NewPart(ctxPlanCatalog(ctx), name, typ, path); err != nil {
-			return NullDatum, planErrorAsExec(err)
+			var ee *ExecError
+			if err = planErrorAsExec(err); src == nil || !errors.As(err, &ee) {
+				return NullDatum, err
+			}
+			if strings.HasPrefix(ee.Message, "cannot ") {
+				ee.Pos, ee.AtStart = -src.shift, true
+			} else if !strings.HasPrefix(ee.Message, "hstore ") {
+				return NullDatum, err
+			}
+			return NullDatum, ctx.inErrContext(src, func() error { return ee })
 		}
 		if frame.parts == nil {
 			frame.parts = map[*plpgsql.PartAssignStmt]*optimizer.Part{}
@@ -190,6 +231,19 @@ func withPart(s *plpgsql.PartAssignStmt, name string, typ catalog.Type, path []p
 	row := Row{old, NullDatum}
 	for i, e := range part.Subscripts {
 		typ := part.SubscriptTypes[i]
+		if typ.Name == "" {
+			v, err := jsonbSubscript(e, frame, ctx)
+			var ee *ExecError
+			if src := frame.exprContext(e); src != nil && errors.As(err, &ee) && strings.HasPrefix(ee.Message, "subscript type ") {
+				ee.Pos, ee.AtStart = e.Pos(), e.Pos() == 0
+				return NullDatum, ctx.inErrContext(src, func() error { return ee })
+			}
+			if err != nil {
+				return NullDatum, frame.assignError(ctx, e, err)
+			}
+			row = append(row, v)
+			continue
+		}
 		v, err := evalPLpgSQLAssigned(e, typ, frame, ctx, false)
 		if err == nil {
 			v, err = plpgsqlAssignCoerce(v, typ, 0, "array subscript", ctx)

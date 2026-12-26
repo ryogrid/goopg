@@ -27,6 +27,7 @@ type projectSetOp struct {
 	ctx  *Context
 	rows []Row
 	pos  int
+	user []materialBuffer // the results of the functions of UserSrfCols
 
 	// next returns the next row that the current input row expands to, or nil
 	// after the last one. nil: another input row is needed (SELECT-list mode).
@@ -280,7 +281,11 @@ func (o *projectSetOp) expand(slot TupleSlot, ctx *Context) (func() (Row, error)
 	type userSrfResult struct {
 		colIdx  int
 		vals    []Datum
-		wrapped bool // raw value goes into the eval row (M0149-0001h1a78)
+		rows    *materialBuffer // in place of vals
+		wrapped bool            // raw value goes into the eval row (M0149-0001h1a78)
+	}
+	if o.user == nil {
+		o.user = make([]materialBuffer, len(o.plan.UserSrfCols))
 	}
 	userResults := make([]userSrfResult, len(o.plan.UserSrfCols))
 	for k, usc := range o.plan.UserSrfCols {
@@ -294,6 +299,7 @@ func (o *projectSetOp) expand(slot TupleSlot, ctx *Context) (func() (Row, error)
 		}
 		var (
 			vals   []Datum
+			rows   *materialBuffer
 			srfErr error
 		)
 		if strings.EqualFold(usc.Routine.Language, "internal") {
@@ -308,15 +314,20 @@ func (o *projectSetOp) expand(slot TupleSlot, ctx *Context) (func() (Row, error)
 					vals = append(vals, NewStringDatum(recordText(r)))
 				}
 			}
-		} else if strings.EqualFold(usc.Routine.Language, "plpgsql") {
-			vals, srfErr = evalPLpgSQLFunctionSetof(usc.Routine, args, ctx, usc.FuncPos)
 		} else {
-			vals, srfErr = evalSQLFunctionSetof(usc.Routine, args, ctx, usc.FuncPos)
+			rows = &o.user[k]
+			rows.refill(ctx)
+			if strings.EqualFold(usc.Routine.Language, "plpgsql") {
+				srfErr = evalPLpgSQLFunctionSetof(usc.Routine, args, ctx, usc.FuncPos, &rows.tupleStore)
+			} else {
+				srfErr = evalSQLFunctionSetof(usc.Routine, args, ctx, usc.FuncPos, &rows.tupleStore)
+			}
+			maxLen = max(maxLen, rows.count)
 		}
 		if srfErr != nil {
 			return nil, srfErr
 		}
-		userResults[k] = userSrfResult{colIdx: usc.ColIdx, vals: vals, wrapped: usc.Wrapped}
+		userResults[k] = userSrfResult{colIdx: usc.ColIdx, vals: vals, rows: rows, wrapped: usc.Wrapped}
 		if len(vals) > maxLen {
 			maxLen = len(vals)
 		}
@@ -373,6 +384,12 @@ func (o *projectSetOp) expand(slot TupleSlot, ctx *Context) (func() (Row, error)
 			val := Datum{} // NULL
 			if step < len(ur.vals) {
 				val = ur.vals[step]
+			} else if ur.rows != nil && step < ur.rows.count {
+				row, err := ur.rows.rowAt(step)
+				if err != nil {
+					return nil, err
+				}
+				val = row[0]
 			}
 			if ur.wrapped {
 				evalRow[ur.colIdx] = val
@@ -404,7 +421,12 @@ func (o *projectSetOp) expand(slot TupleSlot, ctx *Context) (func() (Row, error)
 	}, nil
 }
 
-func (o *projectSetOp) Close() error { return o.child.Close() }
+func (o *projectSetOp) Close() error {
+	for i := range o.user {
+		o.user[i].close()
+	}
+	return o.child.Close()
+}
 
 func (o *projectSetOp) Next() (TupleSlot, error) {
 	for o.selectListMode() {

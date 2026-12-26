@@ -1,0 +1,65 @@
+-- EXPLAIN of an assignment to a part of a column.
+create type jc as (j jsonb, n int, a int[]); create domain jcd as jc check ((value).n > 0); create table jt2(c jc, a jsonb[], i int[], d jc[], e jcd, f jsonb);
+CREATE TYPE
+CREATE DOMAIN
+CREATE TABLE
+explain (verbose, costs off) update jt2 set i[1] = 2;
+           QUERY PLAN            
+---------------------------------
+ Update on public.jt2
+   ->  Seq Scan on public.jt2
+         Output: i[1] := 2, ctid
+(3 rows)
+
+explain (verbose, costs off) update jt2 set i[1:2] = '{1,2}', a[1] = '2';
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Update on public.jt2
+   ->  Seq Scan on public.jt2
+         Output: a[1] := '2'::jsonb, i[1:2] := '{1,2}'::integer[], ctid
+(3 rows)
+
+explain (verbose, costs off) update jt2 set i[:2] = '{1,2}', i[3:] = '{4}';
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Update on public.jt2
+   ->  Seq Scan on public.jt2
+         Output: (i[:2] := '{1,2}'::integer[])[3:] := '{4}'::integer[], ctid
+(3 rows)
+
+explain (verbose, costs off) update jt2 set c.n = 2;
+          QUERY PLAN          
+------------------------------
+ Update on public.jt2
+   ->  Seq Scan on public.jt2
+         Output: 2, ctid
+(3 rows)
+
+explain (verbose, costs off) update jt2 set c.n = 2, c.a[3] = 4;
+           QUERY PLAN            
+---------------------------------
+ Update on public.jt2
+   ->  Seq Scan on public.jt2
+         Output: ROW(2, 4), ctid
+(3 rows)
+
+explain (verbose, costs off) update jt2 set d[1].n = 2, e.n = 5;
+              QUERY PLAN              
+--------------------------------------
+ Update on public.jt2
+   ->  Seq Scan on public.jt2
+         Output: d[1].n := 2, 5, ctid
+(3 rows)
+
+explain (verbose, costs off) update jt2 set d[1].a[2] = 3, c.j['x'] = '1', f['a']['b'] = '2', f[1] = to_jsonb(3);
+                                                 QUERY PLAN                                                  
+-------------------------------------------------------------------------------------------------------------
+ Update on public.jt2
+   ->  Seq Scan on public.jt2
+         Output: '1'::jsonb, d[1].a[2] := 3, (f['a'::text]['b'::text] := '2'::jsonb)[1] := to_jsonb(3), ctid
+(3 rows)
+
+drop table jt2; drop domain jcd; drop type jc;
+DROP TABLE
+DROP DOMAIN
+DROP TYPE

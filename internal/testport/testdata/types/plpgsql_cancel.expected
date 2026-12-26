@@ -1,0 +1,18 @@
+-- OTHERS does not catch the end of a statement by its timeout.
+set statement_timeout = 300;
+SET
+do $$ declare n int; begin select count(*) into n from pg_class a, pg_class b, pg_class c, pg_class d; exception when others then raise notice 'others'; when query_canceled then raise notice 'canceled %', sqlstate; end $$;
+NOTICE:  canceled 57014
+DO
+do $$ begin perform pg_sleep(10); exception when others then raise notice 'others'; when query_canceled then raise notice 'canceled %', sqlstate; end $$;
+NOTICE:  canceled 57014
+DO
+do $$ declare i int := 0; begin loop i := i + 1; end loop; exception when others then raise notice 'others'; when query_canceled then raise notice 'canceled %', sqlstate; end $$;
+NOTICE:  canceled 57014
+DO
+do $$ declare i int := 0; begin begin perform pg_sleep(10); exception when query_canceled then raise notice 'canceled %', sqlstate; end; select count(*) into i from pg_class where relname = 'pg_class'; raise notice '%', i; end $$;
+NOTICE:  canceled 57014
+NOTICE:  1
+DO
+reset statement_timeout;
+RESET

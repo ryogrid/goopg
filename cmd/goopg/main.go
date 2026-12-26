@@ -328,6 +328,13 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	// The runtime takes a sample of the heap profile, with a stack, each 512 kB: 2 % of
+	// the instructions of a small query, which allocates 200 kB. GODEBUG=memprofilerate=N
+	// sets another rate.
+	if runtime.MemProfileRate == 512<<10 {
+		runtime.MemProfileRate = 8 << 20
+	}
+
 	// M0098-0007: GC tuning knobs for OLTP workloads.
 	//
 	// GOGC: default 200 (vs Go runtime default of 100) unless overridden

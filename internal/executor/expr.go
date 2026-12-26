@@ -868,7 +868,13 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		}
 		return result, nil
 	case *optimizer.FuncCall:
-		return evalFuncCall(x, slot, ctx)
+		d, err := evalFuncCall(x, slot, ctx)
+		if d.Kind == KindNull && err == nil {
+			if void, err := returnsVoid(x, slot, ctx); err != nil || void {
+				return voidDatum, err
+			}
+		}
+		return d, err
 	case *optimizer.IsNullExpr:
 		// IS [NOT] NULL never propagates NULL — it always returns a boolean.
 		// A row-valued operand follows SQL/PG row null semantics: `row IS NULL`
@@ -11878,8 +11884,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return evalBtIndexCheck(x, slot, ctx, false)
 	case "bt_index_parent_check":
 		return evalBtIndexCheck(x, slot, ctx, true)
-	case "current_timestamp", "now", "transaction_timestamp", "statement_timestamp":
-		// All four are declared `timestamp with time zone` upstream
+	case "statement_timestamp":
+		if !ctx.StatementNow.IsZero() { // else a context for an estimate
+			return NewTimestampTZDatum(ctx.StatementNow), nil
+		}
+		return NewTimestampTZDatum(ctx.Now), nil
+	case "current_timestamp", "now", "transaction_timestamp":
+		// All are declared `timestamp with time zone` upstream
 		// (pg_proc.dat: now/statement_timestamp/transaction_timestamp prorettype
 		// 1184), so they render through timestamptz_out. `localtimestamp` below
 		// is the plain-`timestamp` sibling and deliberately keeps NewTimeDatum.
@@ -11972,6 +11983,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return NullDatum, nil
 	case "pg_sleep":
 		return evalPgSleep(x, slot, ctx)
+	case "pg_sleep_for", "pg_sleep_until":
+		return sleepUntil(x, slot, ctx)
 	case "to_timestamp":
 		return evalToTimestamp(x, slot, ctx)
 	case "to_date":
@@ -12136,6 +12149,14 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				if !localArg.IsNull() {
 					isLocal = localArg.BoolValue()
+				}
+			}
+			if ctx != nil {
+				if ok, err := setXactSetting(ctx, nameArg.StringValue(), newVal.Format()); err != nil {
+					return Datum{}, err
+				} else if ok {
+					v, _ := liveXactSetting(ctx, nameArg.StringValue())
+					return NewStringDatum(v), nil
 				}
 			}
 			if ctx != nil && ctx.SetSetting != nil {
@@ -12607,6 +12628,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 
 	case "array_assign_subscript", "array_assign_slice":
 		return evalArrayAssign(x, slot, ctx)
+	case "jsonb_assign_subscript":
+		return evalJSONBAssign(x, slot, ctx)
 	case optimizer.HstoreFetchFunc:
 		return evalHstoreFetch(x, slot, ctx)
 	case optimizer.HstoreAssignFunc:
@@ -17689,7 +17712,7 @@ case "pg_char_to_encoding":
 		// timestamps have microsecond resolution.
 		return NewTimestampTZDatum(time.Now().Truncate(time.Microsecond)), nil
 	case "timeofday":
-		return NewStringDatum(ctx.Now.Format("Mon Jan 02 15:04:05.000000 2006 UTC")), nil
+		return NewStringDatum(time.Now().In(sessionTimeZoneLocation(timeZoneFromCtx(ctx))).Format("Mon Jan 02 15:04:05.000000 2006 MST")), nil
 	case "localtime":
 		// Returns time-of-day anchored at epoch (same storage convention as current_time).
 		// Accepts optional precision arg: localtime(N) rounds the fractional
@@ -18821,6 +18844,10 @@ func evalPgSleep(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, err
 	default:
 		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "pg_sleep argument must be numeric"}
 	}
+	return sleepFor(d, ctx)
+}
+
+func sleepFor(d time.Duration, ctx *Context) (Datum, error) {
 	if d < 0 {
 		d = 0
 	}
@@ -20820,8 +20847,8 @@ func pgTypeofOIDForName(cat catalog.Catalog, name string) uint32 {
 	// `record` is what pg_typeof(ROW(…)) reports (RECORDOID); TypeNameToOID
 	// does not map it. Polymorphic pseudo-types are not resolved here: PG
 	// reports the actual argument type there (M0150-0119). M0149-0001h1a36.
-	if strings.EqualFold(name, "record") {
-		if oid, ok := catalog.BuiltinTypeOIDByFormatName("record"); ok {
+	if strings.EqualFold(name, "record") || name == "void" {
+		if oid, ok := catalog.BuiltinTypeOIDByFormatName(name); ok {
 			return oid
 		}
 	}

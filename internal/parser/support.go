@@ -1267,6 +1267,8 @@ type txModes struct {
 	// last one (transaction_read_only is set item by item, so the later item
 	// wins). M0149-0009a.
 	rwSet bool
+	// defSet is the same for DEFERRABLE and NOT DEFERRABLE.
+	defSet bool
 }
 
 // constrAttrs carries a table-level constraint's ConstraintAttributeSpec
@@ -1787,8 +1789,8 @@ func mergeTxModes(acc, next *txModes) *txModes {
 	if next.rwSet {
 		acc.ro, acc.rwSet = next.ro, true
 	}
-	if next.def {
-		acc.def = true
+	if next.defSet {
+		acc.def, acc.defSet = next.def, true
 	}
 	return acc
 }
@@ -4475,4 +4477,16 @@ func asRangeVars(v any) []RangeVar {
 func isBareValues(s *SelectStmt) bool {
 	return s != nil && len(s.ValuesRows) > 0 && len(s.OrderBy) == 0 && s.Limit == nil && s.Offset == nil &&
 		len(s.Locking) == 0 && s.With == nil && s.SetOp == nil && s.SetOpOperand == nil
+}
+
+// box puts v behind a pointer. goyacc copies a whole yySymType at each step, which is the
+// sum of the members of %union in Go, so most structs and slices are pointers there.
+func box[T any](v T) *T { return &v }
+
+// val is what box got, or nothing for a production without an action.
+func val[T any](p *T) (v T) {
+	if p != nil {
+		v = *p
+	}
+	return v
 }

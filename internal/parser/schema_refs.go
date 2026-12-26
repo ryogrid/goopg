@@ -10,12 +10,19 @@ import (
 // parse analysis looks up there. The name of an object to be created is not
 // one, and neither are column references.
 func SchemaRefs(stmt Stmt) []ObjectName {
+	refs, _ := SchemaRefsAndLocks(stmt)
+	return refs
+}
+
+// SchemaRefsAndLocks is SchemaRefs and whether a query in stmt has a FOR UPDATE or a
+// similar clause.
+func SchemaRefsAndLocks(stmt Stmt) ([]ObjectName, bool) {
 	if stmt == nil {
-		return nil
+		return nil, false
 	}
 	c := &schemaRefs{noPos: true}
 	c.statement(stmt)
-	return c.refs
+	return c.refs, c.locks
 }
 
 // BareNames is the set of the names in stmt that are written without a schema.
@@ -52,7 +59,7 @@ func (c *schemaRefs) statement(stmt Stmt) {
 		c.noPos = false
 	}
 	if v.Type() == selectStmtType {
-		c.queries++
+		c.query(v)
 	}
 	c.fields(v, strings.HasPrefix(v.Type().Name(), "Create"))
 }
@@ -65,7 +72,15 @@ type schemaRefs struct {
 	noPos bool
 	// queries counts the SelectStmts.
 	queries int
+	locks   bool // SchemaRefsAndLocks
 }
+
+func (c *schemaRefs) query(v reflect.Value) {
+	c.queries++
+	c.locks = c.locks || v.Field(lockingField).Len() > 0
+}
+
+var lockingField = func() int { f, _ := selectStmtType.FieldByName("Locking"); return f.Index[0] }()
 
 var (
 	objectNameType = reflect.TypeFor[ObjectName]()
@@ -184,7 +199,7 @@ func (c *schemaRefs) value(v reflect.Value) {
 			}
 		}
 		if v.Type() == selectStmtType {
-			c.queries++
+			c.query(v)
 		}
 		if noPos := c.noPos; queryTypes[v.Type()] {
 			c.noPos = false

@@ -31,67 +31,64 @@ import (
 	b      bool             // set_quantifier ALL flag etc
 	p      int              // byte position threading (see select_pos helper)
 	stmt   Stmt      // single-statement productions
-	stmts  []Stmt    // statement lists (root)
+	stmts  *[]Stmt    // statement lists (root)
 	expr   Expr      // expression productions
 	targets []ResTarget
-	returning returningClause
-	retopts []ReturningOption
-	rt     ResTarget
-	rvar   RangeVar
-	rvars   []RangeVar
-	sortbys []SortBy
-	sortby  SortBy
-	joins   []JoinExpr
-	fexpr   FromExpr
-	fexprs  []FromExpr
+	returning *returningClause
+	retopts *[]ReturningOption
+	rt     *ResTarget
+	rvar   *RangeVar
+	rvars   *[]RangeVar
+	sortbys *[]SortBy
+	sortby  *SortBy
+	fexpr   *FromExpr
+	fexprs  *[]FromExpr
 	jspec   *joinSpec
 	exprs   []Expr
 	tfr     *TableFuncRef
-	rfes    []RowsFromEntry
-	cdef    ColumnDefinition
-	cdefs   []ColumnDefinition
-	vrows   [][]Expr
-	ctes    []*CommonTableExpr
+	rfes    *[]RowsFromEntry
+	cdef    *ColumnDefinition
+	cdefs   *[]ColumnDefinition
+	vrows   *[][]Expr
+	ctes    *[]*CommonTableExpr
 	withc   *WithClause
-	rfe     RowsFromEntry
+	rfe     *RowsFromEntry
 	strs   []string         // identifier lists
 	qn     qname            // dotted-name carrier (support.go)
 	node   any              // multi-value carriers like distinctInfo
 	wd     *WindowDef
 	fr     *WindowFrame
-	ct     castType
+	ct     *castType
 	isrc   *insSrc
-	onames []ObjectName
-	fargs  []FunctionArg
-	ivq    ivQual
-	lrels  []LockTableRelation
-	lrel   LockTableRelation
+	onames *[]ObjectName
+	fargs  *[]FunctionArg
+	ivq    *ivQual
+	lrels  *[]LockTableRelation
+	lrel   *LockTableRelation
 	mwc    *MergeWhenClause
-	mwcs   []*MergeWhenClause
-	tflds  []TypeField
-	topts  []TypeOption
-	tfld   TypeField
-	nodes  []any
-	copts  []CopyOption
-	telems []*tableElem
-	copt   CopyOption
-	fitems []DropFunctionItem
+	mwcs   *[]*MergeWhenClause
+	tflds  *[]TypeField
+	topts  *[]TypeOption
+	tfld   *TypeField
+	nodes  *[]any
+	copts  *[]CopyOption
+	telems *[]*tableElem
+	copt   *CopyOption
+	fitems *[]DropFunctionItem
 	ctt    *ctTail
-	wp     [2]string
 	oc     *OnConflictClause
 	oct    *OnConflictTarget
-	ualist []UpdateAssign
-	tgt setTarget
-	tgts []setTarget
-	path []Indirection
-	ua     UpdateAssign
-	nwd    NamedWindowDef
-	nwds   []NamedWindowDef
-	fopts  []FDWOptionChange
-	fopt   FDWOptionChange
-	ffuncs []FDWFuncOption
-	ffunc  FDWFuncOption
+	ualist *[]UpdateAssign
+	tgt *setTarget
+	tgts *[]setTarget
+	path *[]Indirection
+	ua     *UpdateAssign
+	nwd    *NamedWindowDef
+	nwds   *[]NamedWindowDef
+	fopts  *[]FDWOptionChange
+	fopt   *FDWOptionChange
+	ffuncs *[]FDWFuncOption
+	ffunc  *FDWFuncOption
 	strp   *string
-	rspec  RoleSpec
-	list   []any            // heterogeneous lists, mirroring PG's untyped List
+	rspec  *RoleSpec
 }

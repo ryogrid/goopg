@@ -206,6 +206,32 @@ func subscriptExpr(x *parser.ArraySubscriptExpr, cat catalog.Catalog, resolve fu
 	return sub, nil
 }
 
+// jsonbSubscriptType is the type that a subscript of jsonb of type t is coerced to.
+func jsonbSubscriptType(c *parsefunc.Catalog, t uint32, pos int) (string, error) {
+	if t == 0 || t == parsefunc.UnknownOID {
+		return "text", nil
+	}
+	toInt := c.CanCoerceType([]uint32{t}, []uint32{parsefunc.Int4OID}, parsefunc.CoerceImplicit)
+	toText := c.CanCoerceType([]uint32{t}, []uint32{parsefunc.TextOID}, parsefunc.CoerceImplicit)
+	if toInt == toText {
+		hint := "jsonb subscript must be coercible to either integer or text."
+		if toInt {
+			hint = "jsonb subscript must be coercible to only one type, integer or text."
+		}
+		return "", &PlanError{Pos: pos, Code: "42804", Message: fmt.Sprintf("subscript type %s is not supported", c.FormatTypeBE(t)), Hint: hint}
+	}
+	if toInt {
+		return "int4", nil
+	}
+	return "text", nil
+}
+
+// JSONBSubscriptType is jsonbSubscriptType for a type of cat.
+func JSONBSubscriptType(cat catalog.Catalog, t catalog.Type) (string, error) {
+	c := parsefunc.NewCatalog(cat)
+	return jsonbSubscriptType(c, c.TypeOID(t), 0)
+}
+
 // The subscripts of hstore (hstore_subs.c).
 const (
 	HstoreFetchFunc  = "hstore_subscript"
@@ -231,24 +257,28 @@ func hstoreSubscript(c *parsefunc.Catalog, e Expr, cat catalog.Catalog) (Expr, e
 // jsonbSubscript is jsonb_subscript_transform; the element is that of
 // jsonb_extract_path (jsonb_get_element).
 func jsonbSubscript(x *parser.ArraySubscriptExpr, c *parsefunc.Catalog, base Expr, indexes []parser.Expr, resolve func(parser.Expr) (Expr, error)) (Expr, error) {
-	args := []Expr{base}
-	for _, ie := range indexes {
-		idx, err := resolve(ie)
-		if err != nil {
+	idx := make([]Expr, len(indexes))
+	for i, ie := range indexes {
+		var err error
+		if idx[i], err = resolve(ie); err != nil {
 			return nil, err
 		}
-		if t := typeOrZero(c, idx); t != 0 && t != parsefunc.UnknownOID {
-			toInt := c.CanCoerceType([]uint32{t}, []uint32{parsefunc.Int4OID}, parsefunc.CoerceImplicit)
-			toText := c.CanCoerceType([]uint32{t}, []uint32{parsefunc.TextOID}, parsefunc.CoerceImplicit)
-			if toInt == toText {
-				hint := "jsonb subscript must be coercible to either integer or text."
-				if toInt {
-					hint = "jsonb subscript must be coercible to only one type, integer or text."
-				}
-				return nil, &PlanError{Pos: ie.Pos(), Code: "42804", Message: fmt.Sprintf("subscript type %s is not supported", c.FormatTypeBE(t)), Hint: hint}
-			}
-		}
-		args = append(args, &CastExpr{pos: ie.Pos(), Operand: idx, TargetType: "text", SourceType: exprType(idx).Name})
 	}
-	return &FuncCall{pos: x.Pos(), Name: "jsonb_extract_path", Args: args, ReturnType: "jsonb"}, nil
+	return newJSONBSubscript(c, x.Pos(), base, idx)
+}
+
+// NewJSONBSubscript is the element of base, a jsonb value, at idx.
+func NewJSONBSubscript(cat catalog.Catalog, pos int, base Expr, idx []Expr) (Expr, error) {
+	return newJSONBSubscript(parsefunc.NewCatalog(cat), pos, base, idx)
+}
+
+func newJSONBSubscript(c *parsefunc.Catalog, pos int, base Expr, indexes []Expr) (Expr, error) {
+	args := []Expr{base}
+	for _, idx := range indexes {
+		if _, err := jsonbSubscriptType(c, typeOrZero(c, idx), exprStartPos(idx)); err != nil {
+			return nil, err
+		}
+		args = append(args, &CastExpr{pos: exprStartPos(idx), Operand: idx, TargetType: "text", SourceType: exprType(idx).Name})
+	}
+	return &FuncCall{pos: pos, Name: "jsonb_extract_path", Args: args, ReturnType: "jsonb"}, nil
 }

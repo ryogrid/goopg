@@ -112,28 +112,58 @@ func funcCallTailKey(fc *parser.FuncCall) string {
 	return b.String()
 }
 
-// strictParserExprKey is structuralExprKey with the parserExprKey handoff
-// disabled at every level, so the key is a faithful rendering of the node and
-// NOTHING is normalised away.
+// equalParserExprs is PG's equal() on two expressions: the same nodes with the same
+// fields, except the positions, which are the unexported fields.
 //
-// It exists because parserExprKey deliberately drops a ColumnRef's table
-// qualifier (M0097-0003), which is right for GROUP BY matching and wrong for
-// any caller asking "are these two expressions the same expression". The
-// caller that needs the strict answer is canonicalizeQual (qual_canonical.go):
-// it hoists a conjunct out of an OR only when that conjunct appears in EVERY
-// arm, which is PG's `equal()` test (prepqual.c's list_member over
-// equalfuncs.c). Under the normalising key `(a.x = 1) OR (b.x = 1)` would
-// compare equal and be rewritten to the FALSE-preserving-but-wrong `a.x = 1`,
-// turning a qual that admits rows into one that rejects them.
-func strictParserExprKey(e parser.Expr) string {
-	if e == nil {
-		return "nil"
+// The normalising keys above do not fit where the question is "are these two
+// expressions the same expression", as in canonicalizeQual (qual_canonical.go), which
+// hoists a conjunct out of an OR when it is in every arm: they drop a ColumnRef's table
+// qualifier (M0097-0003), and `(a.x = 1) OR (b.x = 1)` would become `a.x = 1`.
+func equalParserExprs(a, b parser.Expr) bool {
+	return equalNodes(reflect.ValueOf(a), reflect.ValueOf(b), 0)
+}
+
+func equalNodes(a, b reflect.Value, depth int) bool {
+	if !a.IsValid() || !b.IsValid() {
+		return a.IsValid() == b.IsValid()
 	}
-	var b strings.Builder
-	b.WriteString("strict:")
-	w := &structuralKeyWriter{b: &b, onPath: make(map[uintptr]bool, 8), strict: true}
-	w.write(reflect.ValueOf(e), 0)
-	return b.String()
+	if a.Type() != b.Type() || depth > maxStructuralKeyDepth {
+		return false
+	}
+	switch a.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() == b.IsNil()
+		}
+		if a.Kind() == reflect.Pointer && a.Pointer() == b.Pointer() {
+			return true
+		}
+		return equalNodes(a.Elem(), b.Elem(), depth+1)
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if f := a.Field(i); f.CanInterface() && !equalNodes(f, b.Field(i), depth+1) {
+				return false
+			}
+		}
+		return true
+	case reflect.Slice, reflect.Array:
+		if a.Len() != b.Len() || a.Kind() == reflect.Slice && a.IsNil() != b.IsNil() {
+			return false
+		}
+		for i := range a.Len() {
+			if !equalNodes(a.Index(i), b.Index(i), depth+1) {
+				return false
+			}
+		}
+		return true
+	case reflect.String:
+		return a.String() == b.String()
+	case reflect.Bool:
+		return a.Bool() == b.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return a.Int() == b.Int()
+	}
+	return reflect.DeepEqual(a.Interface(), b.Interface())
 }
 
 type structuralKeyWriter struct {
@@ -143,9 +173,6 @@ type structuralKeyWriter struct {
 	// (the same node pointer reachable twice, which planner rewrites do
 	// produce) for one.
 	onPath map[uintptr]bool
-	// strict suppresses the parserExprKey handoff below, keeping the walk
-	// purely structural. See strictParserExprKey.
-	strict bool
 }
 
 func (w *structuralKeyWriter) write(v reflect.Value, depth int) {
@@ -175,7 +202,7 @@ func (w *structuralKeyWriter) write(v reflect.Value, depth int) {
 		// cases (and their normalisations) win over the structural walk. depth
 		// > 0 keeps the root — which arrived here precisely because it has no
 		// explicit case — from recursing into itself forever.
-		if !w.strict && depth > 0 && v.Type().Implements(parserExprType) {
+		if depth > 0 && v.Type().Implements(parserExprType) {
 			w.b.WriteString(parserExprKey(v.Interface().(parser.Expr)))
 			return
 		}
@@ -230,10 +257,10 @@ func (w *structuralKeyWriter) write(v reflect.Value, depth int) {
 		rendered := make([]string, 0, len(keys))
 		for _, k := range keys {
 			var sub strings.Builder
-			ksub := &structuralKeyWriter{b: &sub, onPath: w.onPath, strict: w.strict}
+			ksub := &structuralKeyWriter{b: &sub, onPath: w.onPath}
 			ksub.write(k, depth+1)
 			var vsub strings.Builder
-			vsubw := &structuralKeyWriter{b: &vsub, onPath: w.onPath, strict: w.strict}
+			vsubw := &structuralKeyWriter{b: &vsub, onPath: w.onPath}
 			vsubw.write(v.MapIndex(k), depth+1)
 			rendered = append(rendered, sub.String()+":"+vsub.String())
 		}

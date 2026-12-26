@@ -552,10 +552,13 @@ select s(), currval('q');
  21 |       3
 (1 row)
 
+do $$ declare c cursor for select f(g) from generate_series(31,35) g; r record; begin open c; fetch c into r; raise notice '% %', r, currval('q'); end $$;
+NOTICE:  (31) 4
+DO
 select count(*) from du;
  count 
 -------
-     3
+     4
 (1 row)
 
 drop table du; drop sequence q; drop function f, s;

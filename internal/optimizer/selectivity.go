@@ -565,8 +565,10 @@ func eqSelectivityForColumn(stats *catalog.ColumnStats, val Expr, tuples float64
 	if stats == nil {
 		return defaultEqSelectivity
 	}
+	// Another text without a decimal point is another value.
+	integer := isCanonicalInteger(literal) && (typeName == "numeric" || isIntegerTypeName(typeName))
 	for _, mcv := range stats.MCV {
-		if statLiteralEqual(mcv.Value, literal, typeName) {
+		if mcv.Value == literal || !(integer && !strings.Contains(mcv.Value, ".")) && statLiteralEqual(mcv.Value, literal, typeName) {
 			return mcv.Frequency
 		}
 	}
@@ -1003,6 +1005,13 @@ func smallIntegers(a, b, typeName string) (x, y int64, ok bool) {
 		return x, y, true
 	}
 	return 0, 0, false
+}
+
+// isCanonicalInteger reports a text as int8out and numeric_out write an integer, so that
+// another integer has another text.
+func isCanonicalInteger(s string) bool {
+	v, ok := smallInteger(s)
+	return ok && (s[0] != '0' && s[0] != '-' || s == strconv.FormatInt(v, 10))
 }
 
 func smallInteger(s string) (int64, bool) {

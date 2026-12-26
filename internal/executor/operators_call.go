@@ -142,8 +142,8 @@ func (o *callOp) Next() (TupleSlot, error) {
 		return nil, cerr
 	}
 	defer restore()
-	if len(r.Config) > 0 {
-		// ExecuteCallStmt: a procedure with SET clauses runs atomically —
+	if len(r.Config) > 0 || r.SecurityDefiner {
+		// ExecuteCallStmt: a procedure with SET clauses or SECURITY DEFINER runs atomically —
 		// fmgr_security_definer's GUC nest level cannot survive a
 		// transaction boundary — so COMMIT / ROLLBACK inside it raise 2D000.
 		child.PLpgSQLCommitChain = nil
@@ -216,7 +216,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 	_, _, err = executePLpgSQLStmtList(block.Statements, r, frame, child)
 	if o.ctx != nil {
 		// The body may have ended the transaction and started another.
-		o.ctx.Tx, o.ctx.Snap = child.Tx, child.Snap
+		o.ctx.Tx, o.ctx.Snap, o.ctx.Now = child.Tx, child.Snap, child.Now
 	}
 	if err != nil {
 		return nil, err
