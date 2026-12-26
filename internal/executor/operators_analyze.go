@@ -970,7 +970,11 @@ func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Cat
 	// re-sorting the sample into ItemPointer order before computing stats
 	// (analyze.c:1312-1322, `compare_rows`); goopg never did, so correlation
 	// collapsed toward 0 for every relation bigger than the sample cap.
-	info := resolveColTypeInfo(tbl.Columns)
+	typeCtx := dsCtx
+	if typeCtx == nil {
+		typeCtx = &Context{Catalog: cat, CurrentDatabaseOid: tbl.DBOid}
+	}
+	info := typeCtx.resolveColTypes(tbl.Columns)
 	out := &relationSample{pages: int(nBlocks)}
 	var totalBytes int64
 	// PG: liverows == samplerows. acquire_sample_rows keeps these as two

@@ -139,7 +139,7 @@ func (u *subqueryUse) dropUnusedAggregates(s *parser.SelectStmt, ctx *resolveCon
 			continue
 		}
 		null := parser.NewCastExpr(fc.Pos(), parser.NewNullConst(fc.Pos()), parser.ObjectName{Name: agg.Type.Name}, nil)
-		if as, err := resolveExpr(null, ctx); err != nil || !reflect.DeepEqual(exprType(as), agg.Type) {
+		if as, err := resolveExpr(null, ctx); err != nil || !sameTypeAs(exprType(as), agg.Type) {
 			continue
 		}
 		if &targets[0] == &s.Targets[0] {

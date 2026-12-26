@@ -125,7 +125,7 @@ func clusterOrder(ctx *Context, heap *vacuum.Rewrite, tbl *catalog.Table, idx *c
 		if err != nil {
 			return unreadableTuple(heap.Old, tid, err)
 		}
-		row, err := DecodeHeapTupleRow(tbl.Columns, tup, nil)
+		row, err := ctx.decodeHeapTuple(tbl.Columns, tup)
 		if err != nil {
 			return unreadableTuple(heap.Old, tid, err)
 		}
@@ -165,7 +165,7 @@ func withoutDroppedColumns(ctx *Context, tbl *catalog.Table) func([]byte) ([]byt
 		if err != nil {
 			return nil, err
 		}
-		row, err := DecodeHeapTupleRow(tbl.Columns, tup, nil)
+		row, err := ctx.decodeHeapTuple(tbl.Columns, tup)
 		if err != nil {
 			return nil, err
 		}

@@ -64,12 +64,8 @@ type indexOnlyScanOp struct {
 	// function reads, resolved once in Open. M0119-0006.
 	arrayStyle array.OutputStyle
 	// coveredHeapIdx[i] is the position of Covered[i] in the table's column
-	// list, and coveredEnum[i] maps that column's enum labels to sort orders
-	// (nil when the column is not an enum). review/260831 EO2-6/EO2-7: both
-	// used to be recomputed PER ROW — a linear name scan over every table
-	// column, and an enum lookup plus a linear label scan.
+	// list, resolved once per scan. review/260831 EO2-6/EO2-7.
 	coveredHeapIdx []int
-	coveredEnum    []map[string]float64
 	// coveredKeyIdx[i] is the position of Covered[i] among the index's key
 	// columns, resolved once per scan (review/260831 EO2-7: the projection
 	// used to go through a freshly allocated map[string]Datum per row).
@@ -1112,12 +1108,12 @@ func (o *indexOnlyScanOp) decodeRowFromHeap(t storage.HeapTuple) (Row, error) {
 		// unstyled (default) array style matches the full path below.
 		natts := int(t.Header.Infomask2 & storage.HeapNattsMask)
 		fullRow := make(Row, len(o.plan.Table.Columns))
-		if _, err := DecodeRowRangeIntoMctxPGTupleStyled(fullRow, o.plan.Table.Columns, t.Data, t.Bitmap, natts, nil, array.DefaultOutputStyle(), 0, to, 0); err != nil {
+		if _, err := decodeRowRangeInfo(fullRow, o.plan.Table.Columns, o.ctx.colTypes(o.plan.Table.Columns), t.Data, t.Bitmap, natts, nil, array.DefaultOutputStyle(), 0, to, 0); err != nil {
 			return nil, err
 		}
 		return o.projectHeapRow(fullRow), nil
 	}
-	fullRow, err := DecodeHeapTupleRow(o.plan.Table.Columns, t, nil)
+	fullRow, err := o.ctx.decodeHeapTuple(o.plan.Table.Columns, t)
 	if err != nil {
 		return nil, err
 	}
@@ -1125,7 +1121,6 @@ func (o *indexOnlyScanOp) decodeRowFromHeap(t storage.HeapTuple) (Row, error) {
 }
 
 // projectHeapRow picks the scan's output columns out of a decoded heap row,
-// converting enum spellings to sort orders like the key path must.
 func (o *indexOnlyScanOp) projectHeapRow(fullRow Row) Row {
 	row := o.newRow()
 	for i, j := range o.coveredHeapIdx {
@@ -1133,29 +1128,16 @@ func (o *indexOnlyScanOp) projectHeapRow(fullRow Row) Row {
 			row[i] = fullRow[j]
 		}
 	}
-	// Convert KindString enum values to KindEnum (sort order) for correct
-	// comparison in Filter predicates. M0097-0022.
-	for i, labels := range o.coveredEnum {
-		if labels == nil || row[i].Kind != KindString {
-			continue
-		}
-		if order, ok := labels[row[i].StringValue()]; ok {
-			row[i] = NewEnumDatum(order, row[i].StringValue())
-		}
-	}
 	return row
 }
 
 // ensureCoveredMaps resolves, once per scan, where each Covered column lives in
-// the table's column list and which of them are enums (with their label ->
-// sort-order table). review/260831 EO2-6/EO2-7.
+// the table's column list. review/260831 EO2-6/EO2-7.
 func (o *indexOnlyScanOp) ensureCoveredMaps() {
 	if o.coveredHeapIdx != nil {
 		return
 	}
 	o.coveredHeapIdx = make([]int, len(o.plan.Covered))
-	o.coveredEnum = make([]map[string]float64, len(o.plan.Covered))
-	im, hasIM := o.ctx.Catalog.(*catalog.InMemory)
 	for i, col := range o.plan.Covered {
 		o.coveredHeapIdx[i] = -1
 		for j, tc := range o.plan.Table.Columns {
@@ -1163,16 +1145,6 @@ func (o *indexOnlyScanOp) ensureCoveredMaps() {
 				o.coveredHeapIdx[i] = j
 				break
 			}
-		}
-		if !hasIM {
-			continue
-		}
-		if et, isEnum := im.LookupEnum(col.Type.Name); isEnum {
-			labels := make(map[string]float64, len(et.Values))
-			for _, ev := range et.Values {
-				labels[ev.Label] = ev.SortOrder
-			}
-			o.coveredEnum[i] = labels
 		}
 	}
 }

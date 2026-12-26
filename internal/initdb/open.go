@@ -3785,7 +3785,7 @@ func loadUserTablesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 				FDWOptions:       optionsFromLiteral(ar.FDWOptions),
 			}
 			if ar.MissingVal != "" {
-				if mv, ok := executor.MissingValueFromCatalog([]byte(ar.MissingVal), colType); ok {
+				if mv, ok := executor.MissingValueFromCatalog(cat, heapDBOid, []byte(ar.MissingVal), colType); ok {
 					cols[i].MissingValue = mv
 				} else {
 					slog.Warn("attmissingval is not a one-element array of the column's type; rows older than the column read NULL",

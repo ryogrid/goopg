@@ -389,7 +389,7 @@ func (o *ddlOp) fillAddedColumn(tbl *catalog.Table, add *addedColumn) error {
 		if add.value.IsNull() {
 			return nil
 		}
-		if missing, ok := storableMissingValue(add.col.Type, add.value); ok {
+		if missing, ok := storableMissingValue(ctx, add.col.Type, add.value); ok {
 			tbl.Columns[at].MissingValue = missing
 			return nil
 		}
@@ -508,12 +508,12 @@ func (o *ddlOp) tableHasRows(tbl *catalog.Table) (bool, error) {
 
 // storableMissingValue returns v as it reads from pg_attribute.attmissingval,
 // if goopg can store it there.
-func storableMissingValue(t catalog.Type, v Datum) (Datum, bool) {
-	blob, err := pgSingletonArrayBytes(0, t, v)
+func storableMissingValue(ctx *Context, t catalog.Type, v Datum) (Datum, bool) {
+	blob, err := pgSingletonArrayBytes(ctx, 0, t, v)
 	if err != nil {
 		return NullDatum, false
 	}
-	return MissingValueFromCatalog(blob[4:], t)
+	return missingValueFromCatalog(ctx, blob[4:], t)
 }
 
 // newColumnSequenceName is ChooseRelationName for the sequence of a serial or

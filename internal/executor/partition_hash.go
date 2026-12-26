@@ -251,7 +251,7 @@ func hashValueExtended(ctx *Context, typ catalog.Type, collation string, d Datum
 		}
 		return 0, fmt.Errorf("enum %s has no value %s", typ.Name, d.StringValue())
 	}
-	raw, err := encodeValuePG(typ, d)
+	raw, err := encodeValuePGCtx(typ, d, ctx, 0)
 	if err != nil {
 		return 0, err
 	}

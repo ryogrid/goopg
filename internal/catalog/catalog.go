@@ -402,6 +402,12 @@ type Type struct {
 	// _text/_int4/…) and pg_dump's format_type render the array type.
 	// DU-002 slice 62.
 	IsArray bool
+	// Class says of a stored column how the values of a user's type, or the
+	// elements of an array of it, are stored: ClassEnum, or 0 for a built-in type
+	// and for one that is stored as its text. A domain has the class of its base
+	// type. It is known where a column gets its type, and so a tuple can be
+	// walked without the type.
+	Class byte
 	// RowTypeOID is set when Name means the row type of a relation: its
 	// pg_class.reltype. The name alone is ambiguous, relations of two schemas
 	// may share it.
@@ -14076,6 +14082,7 @@ func (c *InMemory) CreateTable(name parser.ObjectName, cols []Column, dbOid ...u
 	}
 	for i := range cols {
 		cols[i].Ordinal = i
+		cols[i].Type.Class = c.typeClassLocked(&cols[i].Type, resolveDBOid(dbOid))
 	}
 	t := &Table{
 		Schema:  name.Schema,
@@ -14178,6 +14185,7 @@ func (c *InMemory) AddColumn(table *Table, col Column, dbOid ...uint32) (*Column
 	}
 	c.noteTable(c.ns(resolveDBOid(dbOid)), k)
 	col.Ordinal = len(t.Columns)
+	col.Type.Class = c.typeClassLocked(&col.Type, resolveDBOid(dbOid))
 	t.Columns = append(t.Columns, col)
 	return &t.Columns[len(t.Columns)-1], nil
 }
@@ -22140,16 +22148,20 @@ func (c *InMemory) RegisterEnumDuringRecovery(et *EnumType) {
 func (c *InMemory) LookupEnum(name string, dbOid ...uint32) (*EnumType, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	dbOid = c.databaseOr(dbOid)
+	et := c.enumOfNameLocked(name, c.databaseOr(dbOid))
+	return et, et != nil
+}
+
+func (c *InMemory) enumOfNameLocked(name string, dbOid []uint32) *EnumType {
 	name, ns, ok := c.typeNameLocked(name, dbOid)
 	if !ok {
-		return nil, false
+		return nil
 	}
 	et := c.lookupEnumLocked(name, dbOid)
 	if et == nil || ns != 0 && cmp.Or(et.NamespaceOID, PublicNamespaceOID) != ns {
-		return nil, false
+		return nil
 	}
-	return et, true
+	return et
 }
 
 func (c *InMemory) lookupEnumLocked(name string, dbOid []uint32) *EnumType {
@@ -22192,6 +22204,32 @@ func (c *InMemory) AllEnums() []*EnumType {
 		out = append(out, e)
 	}
 	return out
+}
+
+// ClassEnum is the Class of a type of enum.
+const ClassEnum = 'e'
+
+// TypeClass is the Class of a column of type t in a database.
+func (c *InMemory) TypeClass(t Type, dbOid uint32) byte {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.typeClassLocked(&t, dbOid)
+}
+
+func (c *InMemory) typeClassLocked(t *Type, dbOid uint32) byte {
+	if t.RowTypeOID != 0 || t.Name == "text" || TypeNameToOID(t.Name) != OIDText {
+		return 0
+	}
+	dbs := []uint32{dbOid}
+	if NamespaceDBOid(dbOid) == DefaultDBOid { // one database, by two numbers
+		dbs = []uint32{DefaultDBOid, PostgresDBOid}
+	}
+	for i := range dbs {
+		if et := c.enumOfNameLocked(t.Name, dbs[i:i+1]); et != nil {
+			return ClassEnum
+		}
+	}
+	return 0
 }
 
 // LookupEnumByOID finds an enum type by its pg_type OID. DU-002 slice 88

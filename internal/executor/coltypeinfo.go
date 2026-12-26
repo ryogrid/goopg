@@ -2,8 +2,10 @@ package executor
 
 import (
 	"encoding/binary"
+	"fmt"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/mmgr"
 )
@@ -95,6 +97,10 @@ type colTypeInfo struct {
 	// (M0122-0012 C35): the fixed width when positive, -1 for a varlena, 0
 	// when the column cannot be measured without decoding.
 	skipLen int16
+	// class is Type.Class, and enum the type of the values, or of the elements
+	// of an array, of class ClassEnum; nil if it is not resolved.
+	class byte
+	enum  *catalog.EnumType
 }
 
 // skipAttrLen is the byte length of a column's stored value at data, measured
@@ -229,8 +235,95 @@ func physicalPGVarlenaSize(data []byte) (int, bool) {
 	return total, total >= 4 && total <= len(data)
 }
 
+// resolveColTypes is resolveColTypeInfo with the user's types that the session
+// sees. The slice belongs to the caller, which may set skip in it.
+func (ctx *Context) resolveColTypes(cols []catalog.Column) []colTypeInfo {
+	info := resolveColTypeInfo(cols)
+	for i := range info {
+		if info[i].class != 0 {
+			info[i].enum, _ = enumInputType(ctx, cols[i].Type.Name)
+		}
+	}
+	return info
+}
+
+// colTypes is resolveColTypes for the statement, or nil if a decoder needs no
+// more than cols: no column is of a user's type with a form of its own.
+func (ctx *Context) colTypes(cols []catalog.Column) []colTypeInfo {
+	user := false
+	for i := range cols {
+		user = user || cols[i].Type.Class != 0
+	}
+	if !user {
+		return nil
+	}
+	key := columnList{&cols[0], len(cols)}
+	info, ok := ctx.userColTypes[key]
+	if !ok {
+		info = ctx.resolveColTypes(cols)
+		if ctx.userColTypes == nil {
+			ctx.userColTypes = map[columnList][]colTypeInfo{}
+		}
+		ctx.userColTypes[key] = info
+	}
+	return info
+}
+
+// decodeHeapTuple is DecodeHeapTupleRow for the columns of a user's table.
+func (ctx *Context) decodeHeapTuple(cols []catalog.Column, tuple storage.HeapTuple) (Row, error) {
+	row := make(Row, len(cols))
+	return row, ctx.decodeHeapTupleInto(row, cols, tuple, nil)
+}
+
+func (ctx *Context) decodeHeapTupleInto(dst Row, cols []catalog.Column, tuple storage.HeapTuple, sctx *mmgr.Context) error {
+	return decodeHeapTupleInfo(dst, cols, ctx.colTypes(cols), tuple, sctx)
+}
+
+// decodeValue decodes one stored value of a column of a user's table.
+func (ctx *Context) decodeValue(t catalog.Type, data []byte, st array.OutputStyle) (Datum, error) {
+	cols, row := []catalog.Column{{Type: t}}, Row{NullDatum}
+	var info []colTypeInfo
+	if t.Class != 0 {
+		info = ctx.resolveColTypes(cols)
+	}
+	_, err := decodeRowRangeInfo(row, cols, info, data, nil, 1, nil, st, 0, 1, 0)
+	return row[0], err
+}
+
+// decodeUserValue reads a value of a column whose type has a class.
+func decodeUserValue(c *catalog.Column, ci *colTypeInfo, data []byte, sctx *mmgr.Context, st array.OutputStyle) (Datum, int, error) {
+	if ci == nil || ci.enum == nil {
+		if !c.Dropped {
+			return Datum{}, 0, &ExecError{Code: "XX000", Message: fmt.Sprintf("the type %s of column \"%s\" is not resolved", c.Type.Name, c.Name)}
+		}
+		n, ok := physicalPGVarlenaSize(data)
+		if !ok {
+			return Datum{}, 0, fmt.Errorf("the value of a dropped column has no length")
+		}
+		return NullDatum, n, nil
+	}
+	d, n, err := decodePhysicalPGValueLowered(&c.Type, c.Type.Name, data, sctx, st)
+	if err == nil && d.Kind == KindString && !c.Type.IsArray {
+		if o, ok := enumOrder(ci.enum, d.StringValue()); ok {
+			d = o
+		}
+	}
+	return d, n, err
+}
+
+// enumOrder is the value of et with a label.
+func enumOrder(et *catalog.EnumType, label string) (Datum, bool) {
+	for i := range et.Values {
+		if et.Values[i].Label == label {
+			return NewEnumDatum(et.Values[i].SortOrder, et.Values[i].Label), true
+		}
+	}
+	return Datum{}, false
+}
+
 // resolveColTypeInfo resolves one colTypeInfo per column. Call it once, from
-// the operator's Open, and pass the slice down beside the column list.
+// the operator's Open, and pass the slice down beside the column list. For a
+// user's table use resolveColTypes.
 func resolveColTypeInfo(cols []catalog.Column) []colTypeInfo {
 	if len(cols) == 0 {
 		return nil
@@ -250,6 +343,7 @@ func resolveColTypeInfo(cols []catalog.Column) []colTypeInfo {
 			attStorage: ta.TypStorage,
 			intWidth:   intWidthForLoweredName(t, lower),
 			isNumeric:  numericFastForLoweredName(t, lower),
+			class:      t.Class,
 		}
 		info[i].skipLen = colSkipLen(&info[i])
 	}

@@ -83,12 +83,13 @@ type userType struct {
 }
 ```
 
-- `ctx.tupleDesc(cols)` resolves and keeps it for the statement, keyed by the address of the column list, as `ctx.enumColumns` does today. That function and
-  `applyEnumColumns` go away: the decoder makes the enum datum.
-- The decoding and encoding functions take the descriptor **instead of** the column list. The compiler then finds every caller. System catalogs use
-  `catalogDesc(cols)`, which needs no catalog.
-- A value of a class other than 0 without `user` is an error (`XX000`, with the name of the column), never a text. This is the guard against a caller that builds a
-  descriptor from plain columns.
+- `ctx.colTypes(cols)` resolves and keeps it for the statement, keyed by the address of the column list, and is nil if no column needs it; `ctx.resolveColTypes(cols)` is
+  for an operator that needs the rest of `colTypeInfo` too. The decoder makes the enum datum. `ctx.enumColumns` and `applyEnumColumns` remain for rows that do not come
+  from storage (constraints, generated columns, triggers).
+- The decoding functions with a column list alone remain for system catalogs, which have no such column. For a user's table there are `ctx.decodeHeapTuple`,
+  `ctx.decodeHeapTupleInto` and `ctx.decodeValue`. The encoder resolves through its context.
+- A value of a class other than 0 without its type is an error (`XX000`, with the name of the column), never a text. This is the guard against a caller that uses a
+  function for system catalogs.
 
 **States of a type.** The catalog is versioned: a session reads the live state or a view without the changes of others' open transactions
 (uncommitted.go), and a rollback puts back fields by reflection (undo_journal.go). `EnumType.Values` is changed in place today, which neither can see and which races
@@ -214,15 +215,14 @@ Plans can change for tables with enum columns, by smaller tables and right histo
 
 ## 10. Order of the work
 
-Each step is a commit that passes all tests. Steps 1 to 5 are right without the new format. Steps 1 to 3 are done.
+Each step is a commit that passes all tests. Steps 1 to 5 are right without the new format. Steps 1 to 5 are done.
 
 1. Labels that are not committed are known by their OID; types created at the outermost level only, as `uncommitted_enum_types`.
 2. Immutable `EnumType`; even and odd OIDs.
 3. Constants of the type in stored expressions follow RENAME VALUE: the texts are analyzed before the change to find the literals of the type, and get the new
    label after it (`enum_stored_labels.go`).
 4. `KindEnum` where values of an enum are compared for order without a scan. Done: elements, fields, casts, PL/pgSQL variables and record fields, and the functions of enum.c by their OID.
-5. `Class` in `catalog.Type`; decoders and encoders take the descriptor; measurements of section 9. Callers that have no scan descriptor today: partition_node.go,
-   partition_hash.go, pg_statistic_typed_values.go, toast.go, btree_skip.go, index_probe_form.go, copy_input.go, the apply worker.
+5. `Class` in `catalog.Type`; decoders of a user's table take the resolved types; measurements of section 9.
 6. **A**, one commit, as a mixture reads wrongly: the OID in heap, arrays, missing values and `pg_statistic`; labels in `ColumnDef`; index format with comparators and
    `PGOrdered`; hash and range keys of partitions.
 7. **B:** dropped attributes and refusals, then format and index comparator.

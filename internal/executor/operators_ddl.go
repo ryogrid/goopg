@@ -13773,7 +13773,7 @@ func (o *ddlOp) forEachLiveRowRel(targetTbl, leafTbl *catalog.Table, fn func(row
 	sctx := mmgr.Acquire(o.ctx.Mctx, mmgr.KindExpr)
 	defer sctx.Release()
 	sameShape := leafTbl == targetTbl
-	info := resolveColTypeInfo(leafTbl.Columns)
+	info := o.ctx.resolveColTypes(leafTbl.Columns)
 	var inserter committedInserter
 	var leafRow Row
 	var outRow Row
@@ -14601,18 +14601,10 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 	sctxDDL := mmgr.Acquire(o.ctx.Mctx, mmgr.KindExpr)
 	defer sctxDDL.Release()
 	hasExpr := indexHasExprKey(idx)
-	info := resolveColTypeInfo(tbl.Columns)
+	info := o.ctx.resolveColTypes(tbl.Columns)
 	if !hasExpr && predExpr == nil {
 		for i := range info {
 			info[i].skip = !slices.ContainsFunc(cols, func(c *catalog.Column) bool { return c != nil && c.Ordinal == i })
-		}
-	}
-	enums := make([]*catalog.EnumType, len(cols))
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		for i, c := range cols {
-			if c != nil {
-				enums[i], _ = im.LookupEnum(c.Type.Name)
-			}
 		}
 	}
 	var inserter committedInserter
@@ -14675,23 +14667,6 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 				return nil, unreadableTuple(rel, storage.ItemPointer{Block: blk, Offset: i}, decErr)
 			}
 			row := scanRow
-			// For enum columns, convert KindString labels to KindEnum (sort order)
-			// so encodeBTreeKeyForColumn can use float64 encoding consistently
-			// with the probe path. M0097-0022.
-			for i, et := range enums {
-				if et == nil || cols[i].Ordinal < 0 || cols[i].Ordinal >= len(row) {
-					continue
-				}
-				if d := &row[cols[i].Ordinal]; d.Kind == KindString {
-					label := d.StringValue()
-					for _, ev := range et.Values {
-						if ev.Label == label {
-							*d = NewEnumDatum(ev.SortOrder, label)
-							break
-						}
-					}
-				}
-			}
 			// For partial indexes, skip rows not matching the predicate.
 			if predExpr != nil {
 				full, pErr := DetoastRow(o.ctx, rel, tbl.Columns, row)
@@ -14888,9 +14863,9 @@ func (o *ddlOp) backfillBTree(tree *nbtree.BTree, tbl *catalog.Table, cols []*ca
 			// Use the format-agnostic decoder (handles both goopg and PG
 			// physical format) so rows written via COPY in PG physical
 			// format (EncodeRowPG) are correctly decoded.
-			storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
-			if err := DecodeRowIntoMctxPGTuple(scanRow, tbl.Columns, tuple.Data, tuple.Bitmap, storedNatts, sctxDDL); err != nil {
-				continue
+			if err := o.ctx.decodeHeapTupleInto(scanRow, tbl.Columns, tuple, sctxDDL); err != nil {
+				o.ctx.Pool.Unpin(slot)
+				return unreadableTuple(rel, storage.ItemPointer{Block: blk, Offset: i}, err)
 			}
 			row := scanRow
 			key, hasNullKey, encErr := encodeCompositeBTreeKey(row, cols, pos)
@@ -21609,6 +21584,14 @@ func (o *ddlOp) isUserTypeName(name string) bool {
 // (domain_in, coerce_to_domain), with the domain's name kept as the second result
 // for pg_attribute.atttypid. Any other type is returned unchanged.
 func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos int) (catalog.Type, string, error) {
+	t, declared, err := domainColumnTypeOf(ctx, t, schema, pos)
+	if im, ok := underlyingInMemory(ctx.Catalog); ok && err == nil {
+		t.Class = im.TypeClass(t, ctx.CurrentDatabaseOid)
+	}
+	return t, declared, err
+}
+
+func domainColumnTypeOf(ctx *Context, t catalog.Type, schema string, pos int) (catalog.Type, string, error) {
 	im, ok := ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return t, "", nil

@@ -25,6 +25,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // PGClassColumnsPG18 exports pgClassColumnsPG18 for initdb's
@@ -1181,7 +1182,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	attHasMissing := false
 	attMissingValDatum := NullDatum
 	if mv, ok := col.MissingValue.(Datum); ok && !mv.IsNull() {
-		if blob, err := pgSingletonArrayBytes(typOID, col.Type, mv); err == nil {
+		if blob, err := pgSingletonArrayBytes(&Context{Catalog: cat, CurrentDatabaseOid: tbl.DBOid}, typOID, col.Type, mv); err == nil {
 			attHasMissing = true
 			attMissingValDatum = NewBytesDatum(blob)
 		}
@@ -1871,8 +1872,8 @@ func pgFloat4ArrayBytes(vals []float32) []byte {
 // short header (varlenaTextBytes), which PG's VARSIZE_ANY would still read
 // correctly, but matching upstream's bytes keeps the blob comparable against a
 // real PG's. M0131-S14.2.
-func pgSingletonArrayBytes(elemTypeOID uint32, t catalog.Type, d Datum) ([]byte, error) {
-	elem, err := encodeValuePG(t, d)
+func pgSingletonArrayBytes(ctx *Context, elemTypeOID uint32, t catalog.Type, d Datum) ([]byte, error) {
+	elem, err := encodeValuePGCtx(t, d, ctx, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -1907,7 +1908,7 @@ func pgSingletonArrayBytes(elemTypeOID uint32, t catalog.Type, d Datum) ([]byte,
 // the heap (rather than the in-memory catalog.Column.MissingValue) the source
 // of truth for goopg's own fast-default reads — see M0131-S14.3. Returns
 // ok=false for anything that is not a well-formed 1-element 1-D array.
-func pgSingletonArrayElement(blob []byte, t catalog.Type) (Datum, bool) {
+func pgSingletonArrayElement(ctx *Context, blob []byte, t catalog.Type) (Datum, bool) {
 	const hdrSize = 24
 	if len(blob) < hdrSize {
 		return Datum{}, false
@@ -1918,7 +1919,7 @@ func pgSingletonArrayElement(blob []byte, t catalog.Type) (Datum, bool) {
 	if ndim != 1 || dataoffset != 0 || nelems != 1 {
 		return Datum{}, false
 	}
-	d, _, err := decodePhysicalPGValueMctx(t, blob[hdrSize:], nil)
+	d, err := ctx.decodeValue(t, blob[hdrSize:], array.DefaultOutputStyle())
 	if err != nil {
 		return Datum{}, false
 	}
@@ -1929,9 +1930,13 @@ func pgSingletonArrayElement(blob []byte, t catalog.Type) (Datum, bool) {
 // than the column from its pg_attribute.attmissingval, as decoded from the heap
 // (the ArrayType without its varlena header). RelationBuildTupleDesc does this
 // for TupleConstr.missing (relcache.c). P0-E32.
-func MissingValueFromCatalog(array []byte, t catalog.Type) (Datum, bool) {
+func MissingValueFromCatalog(im *catalog.InMemory, dbOid uint32, array []byte, t catalog.Type) (Datum, bool) {
+	return missingValueFromCatalog(&Context{Catalog: im, CurrentDatabaseOid: dbOid}, array, t)
+}
+
+func missingValueFromCatalog(ctx *Context, array []byte, t catalog.Type) (Datum, bool) {
 	// The element's bytes must outlive the catalog page they came from.
-	return pgSingletonArrayElement(append(make([]byte, 4, 4+len(array)), array...), t)
+	return pgSingletonArrayElement(ctx, append(make([]byte, 4, 4+len(array)), array...), t)
 }
 
 // pgTextArrayBytes builds a PG text[] (OID 25) ArrayType blob from a slice of strings.

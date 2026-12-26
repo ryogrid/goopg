@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"reflect"
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -99,7 +98,7 @@ func groupedJoinBindings(rv parser.RangeVar, cat catalog.Catalog, whole rangeBin
 		t := tables[i].table
 		for k := range t.Columns {
 			planned := whole.table.Columns[tables[i].offset-whole.offset+k].Type
-			if reflect.DeepEqual(t.Columns[k].Type, planned) {
+			if sameTypeAs(t.Columns[k].Type, planned) {
 				continue
 			}
 			if tables[i].table == t {

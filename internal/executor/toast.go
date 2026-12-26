@@ -14,6 +14,7 @@ import (
 	"github.com/goopg/goopg/internal/access/common/pglz"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // ToastThreshold is the value length above which a column is stored
@@ -334,7 +335,7 @@ func longValueText(ctx *Context, col catalog.Column, d Datum, limit int) (string
 	if len(enc) <= limit {
 		return "", false, nil
 	}
-	v, _, err := decodePhysicalPGValueMctx(col.Type, enc, nil)
+	v, err := ctx.decodeValue(col.Type, enc, array.DefaultOutputStyle())
 	if err != nil {
 		return "", false, err
 	}
@@ -789,7 +790,7 @@ func DetoastRowBound(ctx *Context, mainRel storage.RelFileNode, cols []catalog.C
 
 // wholeHeapRow decodes all of a tuple of rel, with its out-of-line values.
 func wholeHeapRow(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, tup storage.HeapTuple) (Row, error) {
-	row, err := DecodeHeapTupleRow(cols, tup, nil)
+	row, err := ctx.decodeHeapTuple(cols, tup)
 	if err != nil {
 		return nil, scanDecodeError(err)
 	}
@@ -798,7 +799,6 @@ func wholeHeapRow(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, 
 			return nil, err
 		}
 	}
-	applyEnumColumns(row, ctx.enumColumns(cols))
 	return row, nil
 }
 

@@ -3211,6 +3211,7 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 		}
 		t := executor.DomainColumnType(cat, dom, isArray)
 		if dom != nil {
+			t.Class = cat.TypeClass(t, dom.DBOid)
 			// `schema.name` when a same-named domain elsewhere would take
 			// the bare name (M0110-0001e2b).
 			name = cat.DomainReference(dom)
@@ -3218,7 +3219,11 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 		return t, name
 	}
 	if kind != 0 {
-		return catalog.Type{Name: name, IsArray: isArray}, ""
+		t := catalog.Type{Name: name, IsArray: isArray}
+		if kind == catalog.ClassEnum {
+			t.Class = kind
+		}
+		return t, ""
 	}
 	if row, ok := cat.StoredRowType(typOID); ok {
 		return row.Type, ""

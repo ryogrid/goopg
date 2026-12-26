@@ -101,7 +101,7 @@ func TestAddedDefaultLiteralCases(t *testing.T) {
 			got := add.value
 			if !got.IsNull() {
 				var ok bool
-				if got, ok = storableMissingValue(tc.typ, got); !ok {
+				if got, ok = storableMissingValue(&Context{}, tc.typ, got); !ok {
 					t.Fatalf("%+v cannot be stored", add.value)
 				}
 			}

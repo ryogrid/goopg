@@ -622,6 +622,9 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 	// Type.IsArray=true; its value is the array text "{1,2}". Encode it as a
 	// PG-native ArrayType varlena blob BEFORE the element-type switch (which
 	// would otherwise try to parse "{1,2}" as a scalar int4). M0118-0002.
+	if t.Class != 0 && ctx == nil {
+		return nil, fmt.Errorf("a value of type %s cannot be encoded without a catalog", t.Name)
+	}
 	if t.IsArray {
 		return encodeArrayValuePGCtx(t, d, ctx, pos)
 	}
@@ -1718,6 +1721,19 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 					}
 				}
 			}
+		}
+		if c.Type.Class != 0 {
+			var ci *colTypeInfo
+			if info != nil {
+				ci = &info[i]
+			}
+			v, consumed, err := decodeUserValue(c, ci, data[off:], sctx, st)
+			if err != nil {
+				return off, fmt.Errorf("column %s: %w", c.Name, err)
+			}
+			dst[i] = v
+			off += consumed
+			continue
 		}
 		v, consumed, err := decodePhysicalPGValueLowered(&c.Type, tname, data[off:], sctx, st)
 		if err != nil {
