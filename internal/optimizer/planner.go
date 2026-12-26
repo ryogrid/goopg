@@ -44,6 +44,8 @@ type PlanError struct {
 	Context string // of an input function that ran while planning
 
 	literal bool // see IsLiteralError
+	// analysis: parse analysis or the rewriter raises it, whatever its code is.
+	analysis bool
 }
 
 func (e *PlanError) Error() string {
@@ -16557,6 +16559,19 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	if !ok {
 		return nil, &PlanError{Pos: s.Target.Pos(), Code: "42P01",
 			Message: fmt.Sprintf("relation %q does not exist", parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})}
+	}
+	unsupported := ""
+	switch { // transformMergeStmt
+	case tbl.ForeignServerName != "":
+		unsupported = "foreign tables"
+	case tbl.IsMatView:
+		unsupported = "materialized views"
+	case tbl.IsSequence:
+		unsupported = "sequences"
+	}
+	if unsupported != "" {
+		return nil, &PlanError{Code: "0A000", Message: fmt.Sprintf("cannot execute MERGE on relation \"%s\"", tbl.Name),
+			Detail: "This operation is not supported for " + unsupported + ".", analysis: true}
 	}
 	// MERGE into a view changes the table below it, or fires its INSTEAD OF
 	// triggers. From here on tbl is what is changed.
