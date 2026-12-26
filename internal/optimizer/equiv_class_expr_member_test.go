@@ -57,10 +57,8 @@ func TestECExpressionMemberDerivesJoinClause(t *testing.T) {
 	if _, ok := ecMemberIdent(fn); ok {
 		t.Error("function call accepted as a class member")
 	}
-	// A cross-type COLUMN pair stays out (isColumnRefEquality's rule); the
-	// integer-family widening is for expression members only.
-	if _, _, ok := ecEquality(eq(a, d8)); ok {
-		t.Error("int4 = int8 column pair accepted")
+	if _, _, ok := ecEquality(eq(a, d8)); !ok {
+		t.Error("int4 = int8 column pair rejected")
 	}
 	if _, _, ok := ecEquality(eq(a, minus)); !ok {
 		t.Error("int4 column = int8 expression member rejected")

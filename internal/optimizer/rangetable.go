@@ -146,6 +146,11 @@ func rangeTableFromPath(p *Path) boundaryRangeTable {
 				rt.cols[coord] = col
 			}
 		}
+		if p.Rel != nil && p.Rel.baseLeaf != nil {
+			// The scans of this relation. Those of the members of an appendrel
+			// count their columns from another start.
+			return
+		}
 		for _, c := range p.Children {
 			walk(c)
 		}

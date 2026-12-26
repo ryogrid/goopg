@@ -182,7 +182,7 @@ func newPGAt(t testing.TB, repo, binDir, name string, initArgs ...string) *Node 
 		WalLevel:            "replica",
 		MaxWalSenders:       10,
 		MaxReplicationSlots: 10,
-		ExtraConf:           []string{"hot_standby = on", "wal_log_hints = on"},
+		ExtraConf:           []string{"hot_standby = on", "wal_log_hints = on", retryInterval},
 		StartupWait:         90 * time.Second,
 	})
 	if err != nil {

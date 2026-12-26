@@ -107,7 +107,7 @@ func evalFastExprBatch(exprs exprTreeSlab, idx int32, rows []Row, views []SlotVi
 			defer sc.popSel(2)
 			sub, pos = sub[:0], pos[:0]
 			for k, l := range left {
-				if l.Kind == KindBool && l.BoolValue() == short {
+				if l.Kind == KindBool && l.BoolValue() == short || n.qual && l.IsNull() {
 					out[k] = l
 					continue
 				}

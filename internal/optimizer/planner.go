@@ -227,6 +227,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	st := planStateOf(cat)
 	defer func(saved PlannerSettings) { st.settings = saved }(st.settings)
 	st.settings = plannerSet
+	st.settings.TupleFraction = 0
 	outermost := !st.permsTaken
 	var perms []RelPermission
 	var schemas []parser.ObjectName
@@ -265,7 +266,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 		return node, size, err
 	}
 	if st.depth == 1 {
-		node = placeTargets(node, cat, plannerSet.FirstRows)
+		node = placeTargets(node, cat, plannerSet.TupleFraction > 0)
 	}
 	if outermost {
 		if err := stampPermissions(node, append(perms, st.perms...), append(schemas, st.schemas...)); err != nil {
@@ -752,10 +753,11 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		// underlying query, mirroring PG's ExplainOneUtility →
 		// ExplainOneQuery dispatch for a DeclareCursorStmt. The cursor
 		// is never created; only its query is planned and rendered.
-		explainInner := s.Inner
+		explainInner, isCursor := s.Inner, false
 		if dc, ok := explainInner.(*parser.DeclareCursorStmt); ok {
 			explainInner = dc.Query
-			plannerSet.FirstRows = true
+			plannerSet = plannerSet.ForCursor()
+			isCursor = true
 		}
 		// take2 P2-02: EXPLAIN must plan its inner statement under the SAME
 		// settings as the statement itself, or `SET random_page_cost = …;
@@ -771,6 +773,9 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 			return nil, err
 		}
 		planningNs := time.Since(planStart).Nanoseconds()
+		if h, ok := inner.(permissionHolder); ok && isCursor {
+			h.setSerial()
+		}
 		if rtableSize == 1 && hasMoreRTEs(explainInner, cat) {
 			rtableSize = 2 // what was pulled up is still in the range table
 		}
@@ -1843,7 +1848,20 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 // its GOOPG_JOINTREE_PIPELINE selection knob were deleted by M0145-0008's
 // legacy-deletion slices.
 func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
+	// The use is that of s: neither that of its WITH queries nor of the operands of a
+	// set operation, which compares all columns, also those that are not read above.
+	use := plannerSet.subquery
+	plannerSet.subquery = nil
+	if s.SetOp != nil || s.SetOpOperand != nil {
+		use = nil
+	}
 	checkInterrupts(plannerSet.ctx)
+	tupleFraction := plannerSet.TupleFraction
+	plannerSet.TupleFraction = 0
+	// The body of a view has not been analyzed.
+	if err := analyzer.ResolveNamedWindows(s); err != nil {
+		return nil, err
+	}
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
 	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || st.passMarks || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
@@ -2010,7 +2028,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// to the chain rather than to a branch. It feeds the SETOP rel below
 		// and the ORDERED rel `wrapSetOpSortLimit` builds at the end, which
 		// were the last two producers still being handed a literal 0.
-		setOpTupleFraction := searchTupleFraction(savedLimit, savedOffset, cat)
+		setOpTupleFraction := searchTupleFraction(savedLimit, savedOffset, tupleFraction, cat)
 		s.OrderBy = nil
 		s.Limit = nil
 		s.Offset = nil
@@ -2301,7 +2319,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 		// C-17: a grouping node's own trailing sort/limit belongs to the
 		// parenthesised operand it wraps; its fraction is this statement's.
-		out, err := wrapSetOpSortLimit(s, operand, cat, plannerSet, scope, upper, searchTupleFraction(s.Limit, s.Offset, cat))
+		out, err := wrapSetOpSortLimit(s, operand, cat, plannerSet, scope, upper, searchTupleFraction(s.Limit, s.Offset, tupleFraction, cat))
 		if err != nil {
 			return nil, err
 		}
@@ -2342,8 +2360,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		!mayNeedAggregateStage(s, cat) && !needsWindowStage(s)
 	plannerSet.appendrelMember = false
 	plannerSet.appendrelLabel = false
-	use := plannerSet.subquery
-	plannerSet.subquery = nil
 	// The same one-scope bound for the mark of an EXISTS body.
 	existsSublinkBody := plannerSet.existsSublinkBody
 	plannerSet.existsSublinkBody = false
@@ -2401,7 +2417,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// restrictions into its UNION ALL members.
 		s = pushWhereQualsIntoUnionAllItems(s, cat, scope)
 		s = pushValuesIntoSublinks(s, cat, scope)
-		s = pushWhereQualsIntoSubqueries(s, cat, scope)
+		s = pushWhereQualsIntoSubqueries(s, cat, plannerSet, scope)
 		node, ctx, err = planFromClause(s, cat, plannerSet, scope)
 		if err != nil {
 			return nil, err
@@ -2462,7 +2478,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// call `tryJoinSearch` already stamped it, and this assignment is
 		// the same pure `searchTupleFraction` call, just earlier and
 		// unconditional.
-		ctx.tupleFraction = searchTupleFraction(s.Limit, s.Offset, cat)
+		ctx.tupleFraction = searchTupleFraction(s.Limit, s.Offset, tupleFraction, cat)
 		var err error
 		if s, err = use.dropUnusedAggregates(s, ctx, cat); err != nil {
 			return nil, err
@@ -2539,7 +2555,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 		var whereQual parser.Expr
 		if whereClause != nil {
-			whereQual = canonicalizeQual(whereClause)
+			whereQual = reduceInBodies(canonicalizeQual(whereClause), cat)
 		}
 		// R40/K69: whereQual can be nil here when a reduceOuterJoins
 		// ANTI transplant's forcing conjunct was the ENTIRE WHERE
@@ -2907,26 +2923,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		return nil, err
 	}
 
-	// S6 (0134-0001 P2) min/max rewrite, forward half: port
-	// preprocess_minmax_aggregates (planagg.c:73) so a bare `min(<col>)`
-	// aggregate becomes `Result → InitPlan → Limit → IndexOnlyScan|SeqScan`,
-	// matching PG's EXPLAIN (costs off) for the forward min blocks. Runs BEFORE
-	// buildAggregateStage (upstream calls it from grouping_planner right before
-	// query_planner — planner.c:1617). On a rewrite the Result is returned
-	// directly; on a
-	// rejection we fall through to the ordinary Aggregate path untouched.
-	//
-	// S19 (M0134-0001): ORDER BY / SELECT DISTINCT are no longer gated inside
-	// rewriteMinMaxAggregates (PG's planagg.c doesn't gate on them either —
-	// see the comment there). wrapMinMaxOrderByDistinct re-attaches the
-	// equivalent Sort/Distinct wrap, mirroring the shared ORDER BY sort build
-	// (~1428-1518 below) and the plain-DISTINCT Unique wrap (~1824-1855
-	// below) so the executed semantics stay identical to the un-rewritten
-	// Aggregate path. If any ORDER BY item can't be resolved against the
-	// rewritten output (or the query is DISTINCT ON), wrapMinMaxOrderByDistinct
-	// declines (ok=false) and we fall through to the ordinary Aggregate path —
-	// the escape hatch: a declined rewrite is always correct, a wrong wrap is
-	// not.
 	// C-12: `root->tuple_fraction` as the ORDERED upper rel will see it,
 	// read HERE because `ctx` is still the FROM-clause context the join
 	// search stamped it on — `buildAggregateStage`, `buildWindowStage` and
@@ -2941,20 +2937,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// LIMIT (+ optional constant OFFSET) without WITH TIES; the SRF
 	// post-sort arm always passes -1 (`have_postponed_srfs`, planner.c:1856).
 	orderLimitTuples := limitTuplesForOrderedSort(s, cat)
-	var minmax, minmaxResult Node // to be compared with the aggregation
-	first := scope.nextRTID()
-	if rewritten, ok, err := rewriteMinMaxAggregates(s, ctx, cat); err != nil {
-		return nil, err
-	} else if ok {
-		if wrapped, wrapOK := wrapMinMaxOrderByDistinct(s, rewritten, cat, plannerSet, upper, orderTupleFraction); wrapOK {
-			minmax, minmaxResult = wrapped, rewritten
-		}
-	}
-	minmaxRTEs := scope.nextRTID() - first
-	if minmax == nil {
-		dropRTEs(cat, minmaxRTEs)
-	}
-
 	var agg *aggregateSurface
 	// `savedBindings := ctx.bindings` was taken here because
 	// `buildAggregateStage` replaces ctx with the aggregate's own scope,
@@ -3006,6 +2988,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// schema) is recomputed-or-unknown here. Keys-only — the upper
 		// tree is not built yet. Payload-only, no plan change.
 		stampAggregateInputTarget(agg.node, nil)
+		if minmax, rtes := minmaxGrouping(s, fromCtx, cat, agg, having); minmax != nil {
+			if cheaperPlan(minmax, node) {
+				node = minmax
+			} else {
+				dropRTEs(cat, rtes)
+			}
+		}
 	} else if s.Having != nil {
 		return nil, &PlanError{
 			Pos:     s.Having.Pos(),
@@ -3107,7 +3096,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	hidden := 0 // the ORDER BY items at the end of the list
 	if ps == nil {
 		with, n := withSetKeys(s, items, written, cat)
-		srfPS, srfErr := buildSelectSrfProjectSet(with, node, ctx, agg, win)
+		srfPS, srfErr := selectListSets(with, node, ctx, agg, win, cat)
 		if srfErr != nil {
 			return nil, srfErr
 		}
@@ -3313,10 +3302,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if d := distinctOnBelowSet(items, node, ctx, agg, win); d != nil && selectSrfPreSort {
 			node, distinctDone = d, true
 		}
-		selectSrfPending.Child, selectSrfPending.presorted = node, selectSrfPreSort
+		selectSrfPending.setInput(node, selectSrfPreSort)
 		node = selectSrfPending
 		ps = selectSrfPending
 		ctx = newResolveContext(nil, selectSrfPending.schema, plannerSet)
+		ctx.parent = planParentOf(cat)
 		ctx.cat = cat
 		ctx.upper = upper
 		// A-01(ii) cut 2: rebuilt contexts keep the statement scope.
@@ -3815,11 +3805,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	}
 	if agg != nil {
 		noteGrouping(out, agg.node)
-	}
-	if minmax != nil && cheaperPlan(minmax, out) {
-		out = minmax
-	} else if minmax != nil && !holdsNode(out, minmaxResult) { // createDistinctPaths can have taken it
-		dropRTEs(cat, minmaxRTEs)
 	}
 	return wrapDMLCTEPrefix(out, dmlPlans), nil
 }
@@ -5148,19 +5133,6 @@ func (s *rtableScope) recordDerivedSubtree(n Node) {
 
 func newRtableScope() *rtableScope { return &rtableScope{next: 1} }
 
-// Alloc returns the next statement-unique RTID. Nil-receiver safe: a nil
-// scope (utility contexts and paths cut 2 leaves unthreaded — tablefunc
-// args, DDL helpers, the unexported planStmt entry) yields 0, i.e.
-// today's rendering.
-func holdsNode(root, n Node) bool {
-	found := false
-	forEachPlanNode(root, func(x Node) bool {
-		found = found || x == n
-		return !found
-	})
-	return found
-}
-
 // cheaperPlan compares as add_path does: disabled nodes first. Those of InitPlans
 // count, as in create_minmaxagg_path.
 func cheaperPlan(a, b Node) bool {
@@ -5249,6 +5221,11 @@ func planFromClause(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSetting
 	if len(s.FromExprs) == 0 {
 		return planFromRangeVars(s.From, cat, ps, scope)
 	}
+	if from, changed := reduceFromJoins(s.FromExprs, splitParserConjuncts(s.Where, nil), cat); changed {
+		cp := *s
+		cp.FromExprs = from
+		s = &cp
+	}
 	// M0146-0028: pull simple FROM-clause subqueries into this scope's join
 	// search (derivedpullup.go). A pull-up attempt that fails to resolve
 	// leaves no trace — the scope's RTID counter and derived-subtree registry
@@ -5321,10 +5298,13 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 		owner := pulledCandidateOwning(cands, itemIdx)
 		if owner != nil {
 			owner.usedTests = usedTests
-			above = owner.conditionsAbove(s)
+			above = owner.conditionsAbove(s, onQuals)
 			demoteWhere = andParserConjuncts(append(splitParserConjuncts(owner.body.Where, nil), splitParserConjuncts(above.where(), nil)...))
 		}
 		item, itemAntiCols := reduceOuterJoins(rawItem, demoteWhere, cat)
+		if owner.lateralItem() != nil {
+			item = owner.takeLateralJoinQuals(item)
+		}
 		if owner == nil {
 			written = append(written, item)
 		}
@@ -5334,7 +5314,11 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 			if owner != nil {
 				query = owner.body
 			}
-			if item, chain, _ = pullUpChain(item, query, demoteWhere, owner, owner.catalog(cat), scope.chainNames); chain != nil {
+			var up []outerNames
+			if owner.lateralItem() != nil && !owner.inView() {
+				up = leftOf(bindings, cands)
+			}
+			if item, chain, _ = pullUpChain(item, query, demoteWhere, owner, up, owner.catalog(cat), scope.chainNames); chain != nil {
 				scope.addChain(chain)
 				cands = append(cands, chain.cands...)
 			}
@@ -5460,7 +5444,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 		if len(onQuals) > 0 {
 			rctx.cat, rctx.parent = cat, planParentOf(cat)
 			for _, on := range onQuals {
-				q, err := resolveExpr(canonicalizeQual(on), rctx)
+				q, err := resolveExpr(reduceInBodies(canonicalizeQual(on), cat), rctx)
 				if err != nil {
 					return nil, nil, false, nil
 				}
@@ -7317,6 +7301,9 @@ func resolveLimit(e parser.Expr, ctx *resolveContext, cat catalog.Catalog, claus
 	if ctx.cat == nil { // above an aggregate or a window function
 		c := *ctx
 		c.cat = cat
+		if c.parent == nil {
+			c.parent = planParentOf(cat)
+		}
 		ctx = &c
 	}
 	r, err := resolveExpr(e, ctx)
@@ -8073,8 +8060,7 @@ func foldPgTypeof(pos int, arg Expr) *FuncCall {
 }
 
 // findFirstNestedSRF returns the first set-returning FuncCall (DFS) inside a
-// resolved SELECT-list target expression, or nil when none is present. It walks
-// the same node kinds as replaceExprNode so the two stay in lockstep. M0118-0008.
+// resolved SELECT-list target expression, or nil when none is present. M0118-0008.
 func findFirstNestedSRF(e Expr) *FuncCall {
 	return findFirstNestedSRFWith(e, func(fc *FuncCall) bool { return isNestedSRFName(fc.Name) })
 }
@@ -8083,82 +8069,40 @@ func findFirstNestedSRF(e Expr) *FuncCall {
 // supplied by the caller, so buildSelectSrfProjectSet can also recognise
 // regexp_matches and the catalog's SETOF routines. M0149-0001h1a78.
 func findFirstNestedSRFWith(e Expr, isSRF func(*FuncCall) bool) *FuncCall {
-	findFirstNestedSRF := func(e Expr) *FuncCall { return findFirstNestedSRFWith(e, isSRF) }
-	switch x := e.(type) {
-	case *FuncCall:
-		if isSRF(x) {
-			return x
-		}
-		for _, a := range x.Args {
-			if f := findFirstNestedSRF(a); f != nil {
+	if fc, ok := e.(*FuncCall); ok && isSRF(fc) {
+		return fc
+	}
+	slots, _ := exprChildSlots(e)
+	for _, sl := range slots {
+		if sl.kind == slotSameScope && *sl.expr != nil {
+			if f := findFirstNestedSRFWith(*sl.expr, isSRF); f != nil {
 				return f
 			}
 		}
-	case *BinaryOp:
-		if f := findFirstNestedSRF(x.Left); f != nil {
-			return f
-		}
-		return findFirstNestedSRF(x.Right)
-	case *UnaryOp:
-		return findFirstNestedSRF(x.Operand)
-	case *CastExpr:
-		return findFirstNestedSRF(x.Operand)
-	case *CollateExpr:
-		return findFirstNestedSRF(x.Operand)
-	case *SortUsing:
-		return findFirstNestedSRF(x.Operand)
-	case *CaseExpr:
-		if f := findFirstNestedSRF(x.Operand); f != nil {
-			return f
-		}
-		for _, w := range x.Whens {
-			if f := findFirstNestedSRF(w.When); f != nil {
-				return f
-			}
-			if f := findFirstNestedSRF(w.Then); f != nil {
-				return f
-			}
-		}
-		return findFirstNestedSRF(x.Else)
 	}
 	return nil
 }
 
 // replaceExprNode returns a copy of e with the node target (matched by pointer
-// identity) replaced by repl. Mirrors findFirstNestedSRF's node coverage and
-// shiftColumnRefsBy's rebuild discipline. M0118-0008.
+// identity) replaced by repl. M0118-0008.
 func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
-	if e == nil {
-		return nil
-	}
 	if e == target {
 		return repl
 	}
-	switch x := e.(type) {
-	case *FuncCall:
-		args := make([]Expr, len(x.Args))
-		for i, a := range x.Args {
-			args[i] = replaceExprNode(a, target, repl)
-		}
-		return x.withArgs(args)
-	case *BinaryOp:
-		return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: replaceExprNode(x.Left, target, repl), Right: replaceExprNode(x.Right, target, repl), ResultType: x.ResultType}
-	case *UnaryOp:
-		return &UnaryOp{pos: x.Pos(), Op: x.Op, Operand: replaceExprNode(x.Operand, target, repl)}
-	case *CastExpr:
-		return x.withOperand(replaceExprNode(x.Operand, target, repl))
-	case *CollateExpr:
-		return &CollateExpr{pos: x.Pos(), Operand: replaceExprNode(x.Operand, target, repl), CollationName: x.CollationName}
-	case *SortUsing:
-		return x.withOperand(replaceExprNode(x.Operand, target, repl))
-	case *CaseExpr:
-		whens := make([]CaseWhen, len(x.Whens))
-		for i, w := range x.Whens {
-			whens[i] = CaseWhen{When: replaceExprNode(w.When, target, repl), Then: replaceExprNode(w.Then, target, repl)}
-		}
-		return &CaseExpr{pos: x.Pos(), Operand: replaceExprNode(x.Operand, target, repl), Whens: whens, Else: replaceExprNode(x.Else, target, repl), PlaceHolder: x.PlaceHolder}
+	if slots, ok := exprChildSlots(e); !ok || len(slots) == 0 {
+		return e
 	}
-	return e
+	out, ok := shallowCloneExpr(e)
+	if !ok {
+		return e
+	}
+	slots, _ := exprChildSlots(out)
+	for _, sl := range slots {
+		if sl.kind == slotSameScope && *sl.expr != nil {
+			*sl.expr = replaceExprNode(*sl.expr, target, repl)
+		}
+	}
+	return out
 }
 
 // buildSelectSrfProjectSet detects generate_series(...) and user-defined SETOF
@@ -8167,7 +8111,7 @@ func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
 // (each step advances all SRFs in lockstep; NULL-pads the shorter ones).
 // Non-SRF targets are evaluated once per child row and repeated for each step.
 // Returns nil, nil when no SRF is present in the target list. M0097-0045/0020.
-func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveContext, agg *aggregateSurface, win *windowSurface) (*ProjectSet, error) {
+func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveContext, agg *aggregateSurface, win *windowSurface, cat catalog.Catalog) (*ProjectSet, error) {
 	resolve := func(e parser.Expr) (Expr, error) { return resolveKey(e, ctx, agg, win) }
 	type srfEntry struct {
 		colIdx int
@@ -8182,6 +8126,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	}
 	type unnestEntry struct {
 		colIdx   int
+		pos      int
 		arrExpr  parser.Expr
 		castType string // element-level cast type (e.g. "int4"); empty = no cast. M0097-0035.
 		funcName string // the SQL function the unnest stands in for (string_to_table); "" = unnest
@@ -8232,7 +8177,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				return nil, &PlanError{Pos: fc.Pos(), Code: "42883",
 					Message: "unnest requires exactly 1 argument"}
 			}
-			unnests = append(unnests, unnestEntry{colIdx: i, arrExpr: fc.Args[0], castType: srfCastType})
+			unnests = append(unnests, unnestEntry{colIdx: i, pos: fc.Pos(), arrExpr: fc.Args[0], castType: srfCastType})
 			continue
 		}
 		// regexp_matches(string, pattern[, flags]) → setof text[], one row
@@ -8267,13 +8212,13 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			continue
 		}
 		// Check if the function is a user-defined SETOF SQL function. M0097-0020.
-		if ctx != nil {
-			e, ok, err := resolveRoutineCall(ctx.cat, fc, resolve)
+		if cat != nil && fc.Over == nil && !isAggCall(fc, cat) {
+			e, err := resolve(fc) // may be a GROUP BY expression
 			if err != nil {
 				return nil, err
 			}
-			if call, isCall := e.(*FuncCall); ok && isCall {
-				if r := call.Routine(ctx.cat); r != nil && expandsAsUserSRF(r) {
+			if call, isCall := e.(*FuncCall); isCall {
+				if r := call.Routine(cat); r != nil && expandsAsUserSRF(r) {
 					userSrfs = append(userSrfs, userSrfEntry{colIdx: i, pos: fc.Pos(), args: call.Args, routine: r})
 				}
 			}
@@ -8313,10 +8258,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	// nestedUserSRF is the SETOF sql/plpgsql routine a resolved call names, or
 	// nil — the routines the bare-target scan above expands as UserSrfCols.
 	nestedUserSRF := func(fc *FuncCall) *catalog.Routine {
-		if ctx == nil {
-			return nil
-		}
-		if r := fc.Routine(ctx.cat); r != nil && expandsAsUserSRF(r) {
+		if r := fc.Routine(cat); r != nil && expandsAsUserSRF(r) {
 			return r
 		}
 		return nil
@@ -8422,7 +8364,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 					}
 					if fc2, ok := innerExpr.(*parser.FuncCall); ok && len(fc2.Args) == 1 {
 						if resolved, err2 := resolve(fc2.Args[0]); err2 == nil {
-							arrType = unnestType(ctx.cat, resolved).Name
+							arrType = unnestType(cat, resolved).Name
 						}
 					}
 					retType = catalog.Type{Name: arrType}
@@ -8467,7 +8409,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			}
 			args[j] = r
 		}
-		if err := checkGenerateSeriesArgs(args, e.pos); err != nil {
+		if err := coerceSetFuncArgs(ctx.cat, "generate_series", args, e.pos); err != nil {
 			return nil, err
 		}
 		srfCols[k] = newGenerateSeriesCol(e.colIdx, args)
@@ -8505,6 +8447,11 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		arrResolved, err := resolve(u.arrExpr)
 		if err != nil {
 			return nil, err
+		}
+		if u.funcName == "" {
+			if err := coerceSetFuncArgs(ctx.cat, "unnest", []Expr{arrResolved}, u.pos); err != nil {
+				return nil, err
+			}
 		}
 		castType := u.castType
 		if castType == "" {
@@ -8965,7 +8912,7 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 			return nil, rangeBinding{}, err
 		}
 	}
-	if err := checkGenerateSeriesArgs(seriesArgs, tf.Pos()); err != nil {
+	if err := coerceSetFuncArgs(cat, tf.Name, seriesArgs, tf.Pos()); err != nil {
 		return nil, rangeBinding{}, err
 	}
 	series := newGenerateSeriesCol(0, seriesArgs)
@@ -9082,6 +9029,14 @@ func planGenerateSubscripts(rv parser.RangeVar, cat catalog.Catalog, sourceIdx i
 			return nil, rangeBinding{}, err
 		}
 	}
+	args := []Expr{arrExpr, dimExpr, revExpr}[:len(tf.Args)]
+	if err := coerceSetFuncArgs(cat, tf.Name, args, tf.Pos()); err != nil {
+		return nil, rangeBinding{}, err
+	}
+	arrExpr, dimExpr = args[0], args[1]
+	if len(args) == 3 {
+		revExpr = args[2]
+	}
 	alias := rv.Alias
 	if alias == "" {
 		alias = "generate_subscripts"
@@ -9196,6 +9151,9 @@ func planFromUnnest(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 		// Single-arg form (original behaviour).
 		arrExpr, err := resolveExpr(tf.Args[0], ctx)
 		if err != nil {
+			return nil, rangeBinding{}, err
+		}
+		if err := coerceSetFuncArgs(cat, tf.Name, []Expr{arrExpr}, tf.Pos()); err != nil {
 			return nil, rangeBinding{}, err
 		}
 		colName := alias
@@ -9435,6 +9393,9 @@ func planScalarFuncScan(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16
 		}
 		args = append(args, pa)
 	}
+	if err := coerceSetFuncArgs(cat, tf.Name, args, tf.Pos()); err != nil {
+		return nil, rangeBinding{}, err
+	}
 	fc := &FuncCall{pos: tf.Pos(), Name: strings.ToLower(tf.Name), Args: args}
 	schema := Schema{SchemaColumn{Name: colName, Type: catalog.Type{Name: colType}, SourceTableIdx: sourceIdx}}
 	tbl := &catalog.Table{
@@ -9464,6 +9425,9 @@ func planRecordFuncScan(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16
 			return nil, rangeBinding{}, err
 		}
 		args = append(args, pa)
+	}
+	if err := coerceSetFuncArgs(cat, tf.Name, args, tf.Pos()); err != nil {
+		return nil, rangeBinding{}, err
 	}
 	names := append([]string(nil), colNames...)
 	for i := range names {
@@ -10004,7 +9968,7 @@ func planJoinPredicate(join parser.JoinExpr, item parser.FromExpr, k int, leftCt
 		// `leftCtx = mergedCtx` keep their local-only behaviour.
 		onCtx := *mergedCtx
 		onCtx.parent = parent
-		onPred, onErr := resolveExpr(join.On, &onCtx)
+		onPred, onErr := resolveExpr(reduceInBodies(join.On, cat), &onCtx)
 		if onErr != nil {
 			return nil, onErr
 		}
@@ -10529,7 +10493,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if err := checkRangeOffsets(cat, g.calls[0].Over.Frame, order); err != nil {
+		if err := checkRangeOffsets(cat, g.calls[0].Over, order); err != nil {
 			return nil, nil, nil, err
 		}
 
@@ -10790,6 +10754,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 		if err != nil {
 			return WindowFunc{}, err
 		}
+		if err := castAggregateArgs(inputCtx.cat, fc.Pos(), fc.Name, &argResolved); err != nil {
+			return WindowFunc{}, err
+		}
 		inputTyp := exprType(argResolved)
 		outTyp, _ := plainAggregateType(inputCtx.cat, name, argResolved)
 		return WindowFunc{pos: fc.Pos(), Name: name, Type: outTyp, Args: []Expr{argResolved}, Filter: filterExpr, InputType: inputTyp}, nil
@@ -10826,6 +10793,9 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 		}
 		argResolved, err := resolveExprForWindowInput(fc.Args[0], inputCtx, agg)
 		if err != nil {
+			return WindowFunc{}, err
+		}
+		if err := castAggregateArgs(inputCtx.cat, fc.Pos(), fc.Name, &argResolved); err != nil {
 			return WindowFunc{}, err
 		}
 		return WindowFunc{pos: fc.Pos(), Name: name, Type: catalog.Type{Name: "int4"}, Args: []Expr{argResolved}}, nil
@@ -11997,6 +11967,9 @@ func (agg *aggregateSurface) columnName(col *ColumnRef) string {
 }
 
 func resolveExprAfterAggregate(e parser.Expr, agg *aggregateSurface) (Expr, error) {
+	if c, ok := e.(*levelColumn); ok {
+		return c.value, nil
+	}
 	n, err := resolveExprAfterAggregateNode(e, agg)
 	if err == nil {
 		n, err = castNode(agg.cat, n)
@@ -12520,6 +12493,9 @@ func resolveExprForWindowInput(e parser.Expr, inputCtx *resolveContext, agg *agg
 }
 
 func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
+	if c, ok := e.(*levelColumn); ok {
+		return c.value, nil
+	}
 	n, err := resolveExprAfterWindowNode(e, win)
 	if err != nil {
 		return nil, err
@@ -14116,7 +14092,7 @@ func seqWinsEqualityProbe(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.
 func planIsBareSeqScanTree(n Node) bool {
 	switch x := n.(type) {
 	case *SeqScan:
-		return true
+		return x.TableSample == nil
 	case *Filter:
 		return planIsBareSeqScanTree(x.Child)
 	case *Project:
@@ -14436,371 +14412,6 @@ func trySAOPIndexScan(ix *parser.InExpr, tbl *catalog.Table, ctx *resolveContext
 	}, true, nil
 }
 
-// rewriteMinMaxAggregates ports the FORWARD half of PostgreSQL's
-// preprocess_minmax_aggregates (postgres/src/backend/optimizer/plan/planagg.c:73)
-// into goopg: a bare `min(<col>)` aggregate — one target, single plain-column
-// argument, no GROUP BY / HAVING / window / DISTINCT / ORDER BY / LIMIT, single
-// relation FROM — is rewritten into PG's plan shape
-//
-//	Result
-//	  InitPlan 1            (a non-correlated SubqueryExpr, once-per-statement)
-//	    ->  Limit
-//	          ->  Index Only Scan | Seq Scan
-//	                Index Cond / Filter: (<col> IS NOT NULL [AND <where>])
-//
-// The subquery is `SELECT <col> FROM t WHERE <col> IS NOT NULL [AND <where>]
-// ORDER BY <col> ASC NULLS LAST LIMIT 1` (build_minmax_path, planagg.c:362-420:
-// single-TLE tlist, the `target IS NOT NULL` NullTest prepended to the jointree
-// quals, ORDER BY from fetch_agg_sort_op — `<` for min, nulls_first=false — and
-// LIMIT 1). The InitPlan supplies the min value to the childless Result's single
-// target. Empty table / all-NULL column → the InitPlan yields NULL → Result
-// emits NULL, identical to the Aggregate path: the rewrite is shape-only.
-//
-// Returns (nil, false, nil) on any rejection — the conservative gate
-// ("when unsure, do NOT rewrite", brief invariant) — leaving the ordinary
-// Aggregate path byte-identical. Only min() (ASC sortop) is rewritten; max()
-// (the DESC/Backward half) is Slice 2 and explicitly rejected.
-func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) (node Node, ok bool, err error) {
-	// Gating, mirroring planagg.c:87-137. Also reject LIMIT / OFFSET because
-	// planSelect applies those ABOVE the point this hook early-returns; a
-	// rewritten Result would silently skip them. ORDER BY and SELECT DISTINCT
-	// are NOT gated here (M0134-0001 S19): planagg.c never inspects
-	// sortClause/distinctClause — they run in the SAME generic
-	// grouping_planner tail regardless of aggregation strategy
-	// (planner.c:1611-1618 vs ~1670-1855) — so the call site
-	// (wrapMinMaxOrderByDistinct, below planSelect's rewrite call) re-attaches
-	// the equivalent Sort/Distinct wrap around the rewritten Result instead.
-	if s.With != nil || len(s.GroupBy) > 0 || s.GroupingSets != nil ||
-		s.Having != nil || len(s.WindowClause) > 0 ||
-		s.Limit != nil || s.Offset != nil {
-		return nil, false, nil
-	}
-	// M0148-0001c slices (b)/(c): the tlist length is NOT a planagg.c gate. It
-	// loops the min/max aggs of root->agginfos (planagg.c:160-183, one InitPlan
-	// per agg) and create_minmaxagg_plan's tlist keeps EVERY non-aggregate
-	// entry beside the InitPlan Params (createplan.c:2588-2612:
-	// `make_result(tlist, quals, NULL)` over the surviving tlist). aggregates.sql's
-	// `select max(unique2), generate_series(1,3) as g from tenk1 order by g desc`
-	// (expected block postgres/src/test/regress/expected/aggregates.out:1169-1180)
-	// is the one-agg form; the minmaxtest block (aggregates.out:1069-1092) is the
-	// two-agg form (`select min(f1), max(f1) from minmaxtest`, InitPlan 1 +
-	// InitPlan 2 over one childless Result). Every min/max target must be a
-	// STRICT per-agg shape (can_minmax_aggs, planagg.c:236-306 via
-	// strictMinMaxTarget); a tlist carrying a min/max-named call that is not the
-	// built-in shape (DISTINCT, FILTER, window, …) declines the whole rewrite.
-	var aggIdx []int
-	for i, t := range s.Targets {
-		if mm, isMM := strictMinMaxTarget(t.Expr); isMM {
-			if own, err := ownAggCall(mm, ctx, cat); err != nil || own != parser.Expr(mm) {
-				return nil, false, err // an outer query's aggregate
-			}
-			aggIdx = append(aggIdx, i)
-		} else if fc, isCall := t.Expr.(*parser.FuncCall); isCall &&
-			(strings.EqualFold(fc.Name.Name, "min") || strings.EqualFold(fc.Name.Name, "max")) {
-			return nil, false, nil
-		}
-	}
-	if len(aggIdx) == 0 {
-		return nil, false, nil
-	}
-	// planagg.c:121-137: the jointree must collapse to ONE RTE_RELATION. The
-	// FROM must therefore be a single plain relation — NOT a subquery, table
-	// function, CTE, VALUES, view or inheritance/partition parent. The rewrite
-	// builds a FRESH inner scan over the catalog table, so a derived/CTE source
-	// (whose binding's catalog.Table is synthetic — e.g. planSubqueryRangeVar's
-	// `catalog.Table{Name: rv.Alias}`) would be mislabelled as a heap relation
-	// and scanned as an empty/incorrect table.
-	if len(s.From) != 1 || s.From[0].Subquery != nil || s.From[0].TableFunc != nil {
-		return nil, false, nil
-	}
-	rv := s.From[0]
-	if rv.Schema == "" {
-		if ce := lookupPlannedCTE(cat, rv.Name); ce != nil {
-			return nil, false, nil
-		}
-	}
-	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
-	if !ok || tbl.View != nil || tbl.IsMatView {
-		return nil, false, nil
-	}
-	// plain: the relation is one local table.
-	plain := len(tbl.PartitionKey) == 0 && tbl.ForeignServerName == ""
-	if im := inMemoryCat(cat); im != nil && !rv.Only && plain {
-		plain = len(im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))) == 0
-	}
-
-	// Slice (b): every non-agg target must survive the rewrite's emptied
-	// main jointree. build_minmax_path moves the relation RTE into the
-	// InitPlan subquery (planagg.c:362-420 builds a fresh single-column RTE)
-	// and PG plans the main query over the jointree-less Query, so a relation
-	// Var in the main tlist has no range table left to resolve against;
-	// create_minmaxagg_plan keeps only entries that compute without one
-	// (createplan.c:2588-2612). Mirror that here: each non-agg target must
-	// resolve to a constant expression, or to a bare generate_series over
-	// constants — the tlist SRF createplan.c leaves in the Result's targets
-	// for the ProjectSet above to expand. Column refs, sublinks, other
-	// aggregates and other SRF kinds (unnest, regexp_matches, user SRFs)
-	// decline to the ordinary Aggregate path.
-	survivors := make([]Expr, len(s.Targets))
-	for i, t := range s.Targets {
-		if intHas(aggIdx, i) {
-			continue
-		}
-		e, ok := minmaxTListSurvivor(t.Expr, ctx)
-		if !ok {
-			return nil, false, nil
-		}
-		survivors[i] = e
-	}
-
-	// One InitPlan per strict min/max target, in tlist order (planagg.c:160-183
-	// walks root->agginfos in the order preprocessing_minmax_aggregates
-	// collected them, i.e. the tlist order: InitPlan 1 = the FIRST agg). Each
-	// build re-resolves the WHERE inside the builder: the IOS cond remap below
-	// rewrites ColumnRef coordinates into covered-index space, so the resolved
-	// predicate Expr must not be shared across InitPlans.
-	pos := s.Pos()
-	initExprs := make([]Expr, 0, len(aggIdx))
-	aggCols := make([]SchemaColumn, 0, len(aggIdx))
-	for _, ai := range aggIdx {
-		t := s.Targets[ai]
-		fc, isCall := t.Expr.(*parser.FuncCall)
-		if !isCall {
-			return nil, false, nil
-		}
-		init, sc, ok, berr := buildMinMaxInitPlan(s, cat, ctx, tbl, plain, fc, &t)
-		if berr != nil {
-			return nil, false, berr
-		}
-		if !ok {
-			return nil, false, nil
-		}
-		initExprs = append(initExprs, init)
-		aggCols = append(aggCols, sc)
-	}
-	// ---- gate tail: assemble the rewritten top node (createplan.c:2546-2612
-	// create_minmaxagg_plan) ----
-	if len(s.Targets) == 1 {
-		res := &Result{pos: pos, Targets: []Expr{initExprs[0]},
-			schema: Schema{{Name: aggCols[0].Name, Type: aggCols[0].Type}}}
-		chargeMinMaxResult(res, initExprs)
-		return res, true, nil
-	}
-	resTargets := make([]Expr, 0, len(s.Targets))
-	resSchema := make(Schema, 0, len(s.Targets))
-	// The ProjectSet's OtherExprs (its non-SRF target expressions): the agg
-	// slots and the const slots read the Result's row by position; an SRF slot
-	// is nil, which is the executor's marker for "filled from SrfCols"
-	// (operators_project_set.go, as buildSelectSrfProjectSet builds it).
-	other := make([]Expr, len(s.Targets))
-	psSchema := make(Schema, len(s.Targets))
-	var srfCols []SrfCol
-	nextAgg := 0
-	for i, t := range s.Targets {
-		if nextAgg < len(aggIdx) && aggIdx[nextAgg] == i {
-			sc := aggCols[nextAgg]
-			other[i] = &ColumnRef{pos: pos, Index: len(resTargets), Name: sc.Name, Type: sc.Type}
-			resTargets = append(resTargets, initExprs[nextAgg])
-			resSchema = append(resSchema, sc)
-			psSchema[i] = sc
-			nextAgg++
-			continue
-		}
-		name := t.Alias
-		if name == "" {
-			if fc, ok := t.Expr.(*parser.FuncCall); ok && fc.Name.Schema == "" {
-				name = strings.ToLower(fc.Name.Name)
-			} else {
-				name = exprOutputName(t.Expr)
-			}
-		}
-		e := survivors[i]
-		if fc, isGS := e.(*FuncCall); isGS && len(fc.Args) >= 2 {
-			// A tlist SRF is NOT a Result target to evaluate: PG leaves the
-			// funcexpr in the Result's tlist and sets a ProjectSet ABOVE it
-			// (createplan.c's MinMaxAggPath tlist keeps the funcexpr; the
-			// ProjectSet expands it against the childless Result's single
-			// row). goopg's SrfCol carries the resolved args instead.
-			sc := newGenerateSeriesCol(i, fc.Args)
-			srfCols = append(srfCols, sc)
-			psSchema[i] = SchemaColumn{Name: name, Type: catalog.Type{Name: sc.Type}}
-			continue
-		}
-		other[i] = &ColumnRef{pos: pos, Index: len(resTargets), Name: name, Type: exprType(e)}
-		resTargets = append(resTargets, e)
-		resSchema = append(resSchema, SchemaColumn{Name: name, Type: exprType(e)})
-		psSchema[i] = SchemaColumn{Name: name, Type: exprType(e)}
-	}
-	res := &Result{pos: pos, Targets: resTargets, schema: resSchema}
-	chargeMinMaxResult(res, initExprs)
-	if len(srfCols) == 0 {
-		// Const-only extras: the childless Result emits them in its one row.
-		// PG adds the ProjectSet only when the tlist holds a set-returning
-		// expr (createplan.c's tlist SRF split), so no ProjectSet here.
-		return res, true, nil
-	}
-	return &ProjectSet{pos: pos, Child: res, SrfCols: srfCols,
-		OtherExprs: other, schema: psSchema}, true, nil
-}
-
-// buildMinMaxInitPlan implements build_minmax_path (planagg.c:316-448) for ONE
-// strict min/max target of rewriteMinMaxAggregates: the InitPlan subquery
-// `SELECT <arg> FROM t WHERE <arg> IS NOT NULL [AND <where>] ORDER BY <arg>
-// <ASC NULLS LAST | DESC NULLS FIRST> LIMIT 1` — the IOS / composite-prefix /
-// SeqScan / const-Result shapes below — returned as the non-correlated scalar
-// SubqueryExpr plus its output column. PG names the minmaxagg TLE after the
-// aggregate (`min`/`max`) unless the tlist supplied an alias. ok=false mirrors
-// build_minmax_path returning false (no MinMaxAggPath): the gate then keeps
-// the ordinary Aggregate path; resolve errors propagate.
-//
-// The WHERE qual is resolved INSIDE this builder (not threaded from the gate):
-// the IOS cond remap rewrites ColumnRef Index values into covered-index
-// coordinates, so one resolved Expr shared across two InitPlans (slice (c):
-// `min(f1), max(f1)` over one table) would be remapped twice.
-//
-// members non-empty marks tbl as an inheritance parent whose appendrel the
-// subquery scans (slice (c2)); refname is the parent RTE's alias name the
-// member scans print under (`minmaxtest minmaxtest_1`).
-func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolveContext, tbl *catalog.Table, plain bool, fc *parser.FuncCall, t *parser.ResTarget) (Expr, SchemaColumn, bool, error) {
-	if fc.Name.Schema != "" {
-		return nil, SchemaColumn{}, false, nil
-	}
-	isMax := false
-	if strings.EqualFold(fc.Name.Name, "max") {
-		isMax = true
-	} else if !strings.EqualFold(fc.Name.Name, "min") {
-		return nil, SchemaColumn{}, false, nil
-	}
-	// Per-agg reject (can_minmax_aggs, planagg.c:236-306): arg count,
-	// DISTINCT, ORDER BY, FILTER, window, WITHIN GROUP, star.
-	if len(fc.Args) != 1 || fc.Star || fc.Distinct || fc.Over != nil ||
-		fc.Filter != nil || len(fc.OrderBy) > 0 || len(fc.WithinGroup) > 0 {
-		return nil, SchemaColumn{}, false, nil
-	}
-	pos := s.Pos()
-
-	// Resolve the agg arg against the ORIGINAL context. For a column arg the
-	// resolved Index is in table-column order — exactly the coordinate space of
-	// the fresh inner scan schemas below. For a constant arg (S6 Slice 3d) the
-	// resolved value IS the target (`SELECT 100 …`, planagg.c build_minmax_path).
-	argExpr, err := resolveExpr(fc.Args[0], ctx)
-	if err != nil {
-		return nil, SchemaColumn{}, false, err
-	}
-	// S6 Slice 3d: the arg may be a plain column Var or a constant expression
-	// (`max(100)`, aggregates.sql block 14). Anything else — e.g. an expression
-	// over a column like min(x + 1) — keeps the ordinary Aggregate path.
-	argCR, isColumn := argExpr.(*ColumnRef)
-	constant := isConstantExpr(argExpr)
-	if !isColumn && !constant {
-		// An expression can be read in order from an index on it, which the path
-		// search finds.
-		if !slices.ContainsFunc(plannerIndexes(cat, tbl), func(idx *catalog.Index) bool { return slices.Contains(idx.Columns, "") }) {
-			return nil, SchemaColumn{}, false, nil
-		}
-	}
-	// Hoisted so the column and constant branches (below) can both assign them
-	// and the shared top-level wrap can read them.
-	var inner Node
-	var colType catalog.Type
-	label := "min"
-	if isMax {
-		label = "max"
-	}
-	if t.Alias != "" {
-		label = t.Alias
-	}
-
-	// Resolve the WHERE qual once, up-front, and reject correlation before
-	// choosing the scan shape. Hoisted above the branch: a correlated qual
-	// (block 8's `unique1 > f1` — a class-8 outer-subplan rendering gap) must
-	// reject the whole rewrite regardless of index availability, because the
-	// non-correlated SubqueryExpr cannot carry a parameterised inner plan.
-	var wherePred Expr
-	correlated := false
-	if s.Where != nil {
-		wherePred, err = resolveExpr(s.Where, ctx)
-		if err != nil {
-			return nil, SchemaColumn{}, false, err
-		}
-		if err = coerceToBoolean(cat, &wherePred, "WHERE"); err != nil {
-			return nil, SchemaColumn{}, false, err
-		}
-		walkExprTree(wherePred, func(e Expr) {
-			if _, ok := e.(*OuterColumnRef); ok {
-				correlated = true
-			}
-		})
-		if correlated {
-			// M0146-0114: PG still builds the min/max InitPlan when the WHERE
-			// reads an enclosing query level (build_minmax_path inside a
-			// correlated SubPlan; regress aggregates' `select f1, (select
-			// min(unique1) from tenk1 where unique1 > f1)`): the InitPlan
-			// takes the outer value as a param and re-runs when it changes.
-			// The inner query sits one sublink deeper than this level, so its
-			// outer references move one level up the scope stack. A sublink
-			// inside the WHERE keeps the old decline: the shift does not
-			// descend into nested plans.
-			deeper, ok := deepenOuterRefs(wherePred)
-			if !ok {
-				return nil, SchemaColumn{}, false, nil
-			}
-			wherePred = deeper
-		}
-	}
-
-	if !constant {
-		// The presorted path of the subquery, or no rewrite.
-		if isColumn {
-			colType = argCR.Type
-			if col, ok := cat.LookupColumn(tbl, argCR.Name); ok {
-				colType = col.Type
-			}
-		} else if colType = exprType(argExpr); colType.Name == "" {
-			return nil, SchemaColumn{}, false, nil
-		}
-		planned, ok := planPresortedMinMaxSubquery(s, ctx, cat, fc.Args[0], isMax)
-		if !ok {
-			return nil, SchemaColumn{}, false, nil
-		}
-		inner = planned
-	} else {
-		// Constant-arg branch (S6 Slice 3d): max(100) has no column to index.
-		// build_minmax_path builds `SELECT 100 … WHERE 100 IS NOT NULL LIMIT 1`;
-		// the const qual becomes a one-time filter on a Result node (nodeResult.c
-		// resconstantqual), no Sort (ORDER BY a const is dropped) and no per-row
-		// Filter. Fail-closed: only when there is no WHERE (a WHERE with a const
-		// arg would need a Filter above the scan — out of scope, stays on the
-		// Aggregate path) and the constant has a resolvable type.
-		if wherePred != nil || !plain {
-			return nil, SchemaColumn{}, false, nil
-		}
-		ct, ok := ExprResultType(argExpr)
-		if !ok {
-			return nil, SchemaColumn{}, false, nil // untyped constant (e.g. NULL literal)
-		}
-		colType = ct
-		otf := &IsNullExpr{pos: pos, Operand: argExpr, Negated: true}
-		seq := &SeqScan{pos: pos, Table: tbl, schema: tableSchemaWithSource(tbl, 1)}
-		// M0148-0001c2 arm (3): a plain cost_seqscan, its tlist the constant.
-		stampMinMaxSeqScanCost(seq, cat, ctx.settings.costParams(), tbl, nil, 1,
-			TupleWidth(Schema{{Name: label, Type: colType}}))
-		innerRes := &Result{pos: pos, Targets: []Expr{argExpr},
-			OneTimeFilter: otf, Child: seq,
-			schema: Schema{{Name: label, Type: colType, SourceTableIdx: 1}}}
-		inner = &Limit{pos: pos, Child: innerRes,
-			Limit: &IntegerConst{pos: pos, Value: 1}}
-	}
-
-	// The InitPlan: a non-correlated scalar SubqueryExpr whose inner plan emits
-	// exactly one column (the min) and at most one row. evalSubquery's
-	// constant-key cache IS upstream's InitPlan-once-per-statement semantics
-	// (executor/expr.go evalSubquery; subplan.go header).
-	init := &SubqueryExpr{pos: pos, Plan: inner, IsNonCorrelated: !correlated, ParamInitPlan: correlated}
-
-	return init, SchemaColumn{Name: label, Type: colType}, true, nil
-}
-
 // planPresortedMinMaxSubquery is the cheapest presorted plan of the search, which
 // build_minmax_path takes also where a sort is cheaper; add_path compares it with
 // the aggregation.
@@ -14833,8 +14444,7 @@ func planMinMaxSubqueryViaSearch(s *parser.SelectStmt, ctx *resolveContext, cat 
 	if s.Where != nil {
 		where = &parser.BinaryOp{Op: parser.OpAnd, Left: where, Right: s.Where}
 	}
-	sub := &parser.SelectStmt{
-		With:      s.With,
+	sub := &parser.SelectStmt{ // the WITH queries of s are planned
 		Targets:   []parser.ResTarget{{Expr: arg}},
 		From:      s.From,
 		FromExprs: s.FromExprs,
@@ -14879,11 +14489,6 @@ func minmaxPlanPresorted(n Node) bool {
 		}
 	}
 	return false
-}
-
-func minmaxScanBackward(idx *catalog.Index, k int, isMax bool) bool {
-	desc := k < len(idx.ColDescending) && idx.ColDescending[k]
-	return isMax != desc
 }
 
 // stampMinMaxSeqScanCost prices a min/max InitPlan's sequential scan with
@@ -14953,264 +14558,6 @@ func chargeMinMaxResult(res *Result, inits []Expr) {
 	}
 	res.setInitPlanCharge(charge)
 	res.minmaxCharged = true
-}
-
-// intHas reports whether i appears in the sorted index list xs.
-func intHas(xs []int, i int) bool {
-	for _, x := range xs {
-		if x == i {
-			return true
-		}
-	}
-	return false
-}
-
-// strictMinMaxTarget reports whether a SELECT target expression is a bare,
-// per-agg-valid min() / max() call: the tlist entry preprocess_minmax_aggregates
-// recognises (can_minmax_aggs, planagg.c:236-306 — single argument, no DISTINCT,
-// no ORDER BY, no FILTER, no window, no WITHIN GROUP, no star; the unqualified
-// name is goopg's existing reject, as catalog-resolved min/max in another
-// schema is not the built-in pair). The FuncCall is returned so callers can
-// reuse it (wrapMinMaxOrderByDistinct's structural ORDER BY matching).
-func strictMinMaxTarget(e parser.Expr) (*parser.FuncCall, bool) {
-	fc, ok := e.(*parser.FuncCall)
-	if !ok || fc.Name.Schema != "" {
-		return nil, false
-	}
-	if !strings.EqualFold(fc.Name.Name, "min") && !strings.EqualFold(fc.Name.Name, "max") {
-		return nil, false
-	}
-	if len(fc.Args) != 1 || fc.Star || fc.Distinct || fc.Over != nil ||
-		fc.Filter != nil || len(fc.OrderBy) > 0 || len(fc.WithinGroup) > 0 {
-		return nil, false
-	}
-	return fc, true
-}
-
-// minmaxTListSurvivor resolves a NON-aggregate SELECT target of the min/max
-// rewrite and reports whether it can live in the rewritten main tlist. See the
-// gate in rewriteMinMaxAggregates: the main jointree is emptied, so the entry
-// must compute without any relation column — a constant expression, or a bare
-// generate_series over constants (the tlist SRF createplan.c hands to the
-// ProjectSet above). The resolved Expr is returned for the assembly.
-func minmaxTListSurvivor(e parser.Expr, ctx *resolveContext) (Expr, bool) {
-	r, err := resolveExpr(e, ctx)
-	if err != nil || r == nil {
-		return nil, false
-	}
-	if fc, isCall := r.(*FuncCall); isCall {
-		// The ONLY call form the rewrite may carry is the tlist SRF it plans
-		// as a ProjectSet slot. isConstantExpr cannot be the gate for a
-		// FuncCall: it recurses on the args only, so a 0-arg call —
-		// `count(*)`, an aggregate the rewrite must never swallow — reads
-		// "constant".
-		if !strings.EqualFold(fc.Name, "generate_series") || len(fc.Args) < 2 || len(fc.Args) > 4 {
-			return nil, false
-		}
-		for _, a := range fc.Args {
-			if !isConstantExpr(a) {
-				return nil, false
-			}
-		}
-		return r, true
-	}
-	if isConstantExpr(r) {
-		return r, true
-	}
-	return nil, false
-}
-
-// wrapMinMaxOrderByDistinct re-attaches ORDER BY / SELECT DISTINCT around a
-// successful min/max InitPlan rewrite (M0134-0001 S19). PostgreSQL's
-// preprocess_minmax_aggregates never inspects sortClause/distinctClause
-// (postgres/src/backend/optimizer/plan/planagg.c:73-224) — they are consumed
-// by the SAME generic grouping_planner tail regardless of which aggregation
-// strategy was chosen (postgres/src/backend/optimizer/plan/planner.c
-// ~1670-1855), so ORDER BY / DISTINCT are agnostic to the rewrite in
-// PostgreSQL. Mirrors this file's shared ORDER BY sort build (~1428-1518)
-// and the plain-DISTINCT Unique wrap (~1824-1855) — same Sort{pos, Child,
-// Keys} / Distinct{pos, Child, schema} idiom, not a new construction
-// pattern.
-//
-// Escape hatch (mandatory): returns (nil, false) whenever the query cannot
-// be safely wrapped — DISTINCT ON (distinctClause with an ON-list has no
-// equivalent here; it stays on the Aggregate path), or any ORDER BY item
-// that does not resolve to one of the three supported forms (see
-// substituteMinMaxOrderByExpr). The caller then falls through to today's
-// exact (pre-S19) behavior — a declined rewrite is always correct, a wrong
-// wrap is not.
-// C-17 (P4-08): `upper` and `tupleFraction` are the statement's registry and
-// `root->tuple_fraction`, threaded so this escape hatch's ORDER BY / DISTINCT
-// build the same upper rels — under the same fraction — as the ordinary
-// grouping tail. It was the last site handing a producer a literal 0.
-// The rewrite's output is a single InitPlan row, so no selection can turn on
-// the number here; threading it is what makes "every upper rel sees the
-// fraction" a property of the planner rather than of the shapes tested.
-func wrapMinMaxOrderByDistinct(s *parser.SelectStmt, rewritten Node, cat catalog.Catalog, ps PlannerSettings, upper *upperRels, tupleFraction float64) (Node, bool) {
-	if len(s.DistinctOn) > 0 {
-		return nil, false
-	}
-	if len(s.OrderBy) == 0 && !s.Distinct {
-		return rewritten, true
-	}
-	// The gate (rewriteMinMaxAggregates) already proved every min/max target
-	// is a strict one — M0148-0001c slices (b)/(c) generalized the old
-	// single-agg gate (planagg.c:160-183 builds one InitPlan per agg) — so
-	// re-scan the tlist for the (FuncCall, output-label) pairs here rather
-	// than threading them through the function's return signature.
-	var aggFcs []*parser.FuncCall
-	var aggLabels []string
-	for _, t := range s.Targets {
-		if f, isMM := strictMinMaxTarget(t.Expr); isMM {
-			aggFcs = append(aggFcs, f)
-			aggLabels = append(aggLabels, "") // filled from outSchema below
-		}
-	}
-	if len(aggFcs) == 0 {
-		return nil, false
-	}
-	outSchema := rewritten.Output()
-	if len(outSchema) != len(s.Targets) {
-		return nil, false
-	}
-	{
-		k := 0
-		for i, t := range s.Targets {
-			if f, isMM := strictMinMaxTarget(t.Expr); isMM && k < len(aggFcs) && aggFcs[k] == f {
-				aggLabels[k] = outSchema[i].Name
-				k++
-			}
-		}
-	}
-
-	out := rewritten
-	if len(s.OrderBy) > 0 {
-		// ORDER BY expression resolution runs under ps: no cost decision is
-		// taken from this context itself, but a scalar subquery hiding in an
-		// ORDER BY item prices under it (EX3-03 cut 1).
-		orderCtx := newResolveContext(nil, outSchema, ps)
-		orderCtx.cat = cat
-		keys := make([]SortKey, 0, len(s.OrderBy))
-		for _, sb := range s.OrderBy {
-			if len(s.Targets) > 1 {
-				// Slice (b) scope bound (ledgered): an ordinal over a
-				// MULTI-target tlist names the ordinal-th output column
-				// (transformSortClause's ORDER_BY_ATTNOM maps to the resno),
-				// which the single-label substitution below cannot express;
-				// decline to the Aggregate path rather than sort by the
-				// aggregate.
-				if _, isIC := sb.Expr.(*parser.IntegerConst); isIC {
-					return nil, false
-				}
-			}
-			var substituted parser.Expr
-			var matched bool
-			for k, fc := range aggFcs {
-				if sub, ok := substituteMinMaxOrderByExpr(sb.Expr, fc, aggLabels[k]); ok {
-					substituted = sub
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				// M0148-0001c slice (b): ORDER BY over a NON-agg target —
-				// aggregates.sql's `order by g desc` for
-				// `generate_series(1,3) as g`. transformSortClause resolves
-				// that name against the tlist's output names, and the
-				// rewritten output publishes every target's name, so the
-				// raw expression resolves against outSchema directly.
-				substituted = sb.Expr
-			}
-			e, err := resolveExpr(substituted, orderCtx)
-			if err != nil {
-				return nil, false
-			}
-			k, err := sortKey(cat, sb, e)
-			if err != nil {
-				return nil, false
-			}
-			keys = append(keys, k)
-		}
-		// C-17: the ORDERED upper rel, as the ordinary ORDER BY site builds
-		// it. `limitTuples` is -1: this arm re-attaches ORDER BY / DISTINCT
-		// only, and the statement's LIMIT (if any) is applied above it by the
-		// caller, exactly as on the un-rewritten Aggregate path.
-		// M0141-S2a-fix1-sweep-a: outSchema above is already the min/max
-		// rewrite's own single-column final row — nothing to narrow.
-		out = createOrderedPaths(upper, out, keys, s.Pos(), ps.costParams(), tupleFraction, -1, nil)
-	}
-	if s.Distinct {
-		// C-16: same DISTINCT upper-rel producer as the normal arm.
-		// DISTINCT ON cannot reach here (declined at entry above). C-17
-		// replaced the nil registry and the literal 0 fraction with the
-		// statement's own, so this rel is filed and priced like every other.
-		spec := &Distinct{pos: s.Pos(), Child: out, schema: out.Output()}
-		dnode, derr := createDistinctPaths(upper, spec, cat, ps, tupleFraction)
-		if derr != nil {
-			return nil, false
-		}
-		out = dnode
-	}
-	return out, true
-}
-
-// substituteMinMaxOrderByExpr resolves one ORDER BY item against the output
-// of a min/max InitPlan rewrite. The rewritten plan's output is the InitPlan
-// result column, not the original min/max FuncCall, so each item must be
-// rewritten to reference that output column (an unqualified ColumnRef named
-// `label`). Supports exactly three forms:
-//  1. an ordinal referencing the sole target (`ORDER BY 1`);
-//  2. an expression that IS the target's min/max FuncCall
-//     (`ORDER BY max(unique2)`), matched structurally via parserExprKey —
-//     the same key aggregateSurface uses to bind GROUP BY / aggregate exprs;
-//  3. an expression that CONTAINS the FuncCall as a strict sub-expression
-//     (`ORDER BY max(unique2)+1`), which is substituted in place, keeping
-//     the rest of the expression (and any COLLATE wrapper) intact.
-//
-// Any other shape returns (nil, false) — the escape hatch.
-func substituteMinMaxOrderByExpr(e parser.Expr, fc *parser.FuncCall, label string) (parser.Expr, bool) {
-	if ic, ok := e.(*parser.IntegerConst); ok {
-		if ic.Value == 1 {
-			return &parser.ColumnRef{Column: label}, true
-		}
-		return nil, false
-	}
-	return substituteMinMaxFuncCallSubexpr(e, fc, label)
-}
-
-// substituteMinMaxFuncCallSubexpr recurses through the handful of wrapper
-// node shapes ORDER BY commonly uses over an aggregate call (arithmetic,
-// unary sign, explicit COLLATE), replacing the first structural match of fc
-// with a ColumnRef into the rewritten output. Any node type not explicitly
-// handled here declines rather than guess — the escape hatch in
-// substituteMinMaxOrderByExpr's caller then keeps the ordinary Aggregate
-// path, which is always correct.
-func substituteMinMaxFuncCallSubexpr(e parser.Expr, fc *parser.FuncCall, label string) (parser.Expr, bool) {
-	if parserExprKey(e) == parserExprKey(fc) {
-		return &parser.ColumnRef{Column: label}, true
-	}
-	switch x := e.(type) {
-	case *parser.BinaryOp:
-		if l, ok := substituteMinMaxFuncCallSubexpr(x.Left, fc, label); ok {
-			return &parser.BinaryOp{Op: x.Op, Left: l, Right: x.Right}, true
-		}
-		if r, ok := substituteMinMaxFuncCallSubexpr(x.Right, fc, label); ok {
-			return &parser.BinaryOp{Op: x.Op, Left: x.Left, Right: r}, true
-		}
-		return nil, false
-	case *parser.UnaryOp:
-		if o, ok := substituteMinMaxFuncCallSubexpr(x.Operand, fc, label); ok {
-			return &parser.UnaryOp{Op: x.Op, Operand: o}, true
-		}
-		return nil, false
-	case *parser.CollateExpr:
-		if o, ok := substituteMinMaxFuncCallSubexpr(x.Operand, fc, label); ok {
-			return &parser.CollateExpr{Operand: o, CollationName: x.CollationName}, true
-		}
-		return nil, false
-	default:
-		return nil, false
-	}
 }
 
 func findBTreeIndexForColumn(cat catalog.Catalog, tbl *catalog.Table, col string, queryClause, quals Expr) *catalog.Index {
@@ -20921,6 +20268,9 @@ func castTargetTakesStringLiteral(typeName string) bool {
 }
 
 func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
+	if c, ok := e.(*levelColumn); ok {
+		return c.value, nil
+	}
 	if HasUserCasts(ctx.cat) {
 		noteCatalogs(ctx)
 	}
@@ -22269,7 +21619,7 @@ func tryPromoteOrderedIndexOnlyScan(proj *Project, cat catalog.Catalog) Node {
 		return proj
 	}
 	seqScan, ok := sort.Child.(*SeqScan)
-	if !ok || seqScan.Table == nil {
+	if !ok || seqScan.Table == nil || seqScan.TableSample != nil {
 		return proj
 	}
 	// Every ORDER BY key must be a plain column reference, ascending, NULLS LAST.

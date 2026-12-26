@@ -1,0 +1,87 @@
+-- A partition is read by its index for a condition on a value of the outer query.
+create table p (id int, k int, v text) partition by range (id);
+CREATE TABLE
+create table p1 partition of p for values from (0) to (5000);
+CREATE TABLE
+create table p2 partition of p for values from (5000) to (20000);
+CREATE TABLE
+create table o (id int, k int);
+CREATE TABLE
+insert into p select g, g % 1000, repeat('x', 40) from generate_series(1, 15000) g;
+INSERT 0 15000
+create index on p (id);
+CREATE INDEX
+create index on p (k);
+CREATE INDEX
+insert into o select g * 700, g from generate_series(1, 20) g;
+INSERT 0 20
+vacuum analyze p, o;
+VACUUM
+explain (costs off) select o.id, (select max(v) from p where p.id = o.id) from o;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Seq Scan on o
+   SubPlan 1
+     ->  Aggregate
+           ->  Append
+                 ->  Index Scan using p1_id_idx on p1 p_1
+                       Index Cond: (id = o.id)
+                 ->  Index Scan using p2_id_idx on p2 p_2
+                       Index Cond: (id = o.id)
+(8 rows)
+
+explain (costs off) select o.id, (select count(*) from p where p.k = o.k and p.id < o.id) from o;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Seq Scan on o
+   SubPlan 1
+     ->  Aggregate
+           ->  Append
+                 ->  Bitmap Heap Scan on p1 p_1
+                       Recheck Cond: (k = o.k)
+                       Filter: (id < o.id)
+                       ->  Bitmap Index Scan on p1_k_idx
+                             Index Cond: (k = o.k)
+                 ->  Bitmap Heap Scan on p2 p_2
+                       Recheck Cond: (k = o.k)
+                       Filter: (id < o.id)
+                       ->  Bitmap Index Scan on p2_k_idx
+                             Index Cond: (k = o.k)
+(14 rows)
+
+explain (costs off) select count(*) from o where o.k = 3 or exists (select from p where p.id = o.id and p.k <> o.k);
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Aggregate
+   ->  Seq Scan on o
+         Filter: ((k = 3) OR EXISTS(SubPlan 1))
+         SubPlan 1
+           ->  Append
+                 ->  Index Scan using p1_id_idx on p1 p_1
+                       Index Cond: (id = o.id)
+                       Filter: (k <> o.k)
+                 ->  Index Scan using p2_id_idx on p2 p_2
+                       Index Cond: (id = o.id)
+                       Filter: (k <> o.k)
+(11 rows)
+
+select sum(length((select max(v) from p where p.id = o.id))) from o;
+ sum 
+-----
+ 800
+(1 row)
+
+select sum((select count(*) from p where p.k = o.k and p.id < o.id)) from o;
+ sum 
+-----
+ 156
+(1 row)
+
+select count(*) from o where o.k = 3 or exists (select from p where p.id = o.id and p.k <> o.k);
+ count 
+-------
+    20
+(1 row)
+
+drop table p, o;
+DROP TABLE

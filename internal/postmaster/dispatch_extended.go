@@ -592,6 +592,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}
 	held := ectx.HoldTables()
 	defer held.Release()
+	defer executor.UseIndexReadSets(ectx, node)()
 	op, err := executor.Build(node)
 	if err != nil {
 		return nil, newExtendedQueryError(err)
@@ -601,6 +602,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// cleanly (AfterTriggerEndQuery); any error exit discards them.
 	endAfterTriggers := executor.BeginAfterTriggerQuery(ectx)
 	defer func() { _ = endAfterTriggers(false) }()
+	executor.BorrowRows(op) // the loop below copies each row before the next
 	if err := op.Open(ectx); err != nil {
 		ectx.NoteStatementFailed()
 		_ = op.Close()

@@ -42,9 +42,9 @@ type JoinExecKeys struct {
 	// per-column datumKey strings.
 	Int64Keys bool
 
-	// Desc marks the merge keys compared descending, aligned with Keys
-	// (ExecMergeKeyPlan only; nil is all ascending).
-	Desc []bool
+	// Order is the order of the merge keys, aligned with Keys; nil is all
+	// ascending, nulls last. ExecMergeKeyPlan only.
+	Order []MergeKeyOrder
 }
 
 // ExecHashKeyPlan derives the executor's key/residual split for this join.
@@ -166,20 +166,12 @@ func (n *Join) ExecMergeKeyPlan() JoinExecKeys {
 		// Keys[0] leads unconditionally: an exotic-typed lead key keeps its
 		// per-pair residual re-check.
 		keys = append(keys, p)
-		// M0148-0001c3a3 slice 4: the key's merge direction.
-		if i < len(n.MergeKeyDesc) && n.MergeKeyDesc[i] {
-			if out.Desc == nil {
-				out.Desc = make([]bool, len(keys)-1, len(pairs))
-			}
-			out.Desc = append(out.Desc, true)
-		} else if out.Desc != nil {
-			out.Desc = append(out.Desc, false)
-		}
 		if mergeSafe {
 			safe = append(safe, p)
 		}
 	}
 	out.Keys = keys
+	out.Order = n.MergeKeyOrders[:min(len(keys), len(n.MergeKeyOrders))]
 	out.Residual = n.residualExcluding(safe)
 	return out
 }

@@ -781,6 +781,7 @@ type seqScanOp struct {
 	// construction. pfIdx == noExpr means "use the interpreter", which is what
 	// the non-fast Build path and any compile failure fall back to.
 	pfSlab exprTreeSlab
+	pageQual *pageQual
 	pfIdx  int32
 	// lead is the qual's leading-conjunct stage (scanQualLead), planned in
 	// Open after pfSlab.
@@ -1396,13 +1397,17 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	o.pfSlab, o.pfIdx = nil, noExpr
 	if o.qualSet && o.qual != nil {
 		var slab exprTreeSlab
-		if idx := slab.buildExprCtx(o.qual, ctx); idx != noExpr {
+		if idx := slab.buildQual(o.qual, ctx); idx != noExpr {
 			o.pfSlab, o.pfIdx = slab, idx
 		}
 	}
 	o.lead = scanQualLead{idx: noExpr}
 	if o.prefilterSet && o.pfIdx != noExpr && !scanSkipDisabled {
 		o.lead = planScanQualLead(o.pfSlab, o.pfIdx, o.qual, o.colInfo)
+	}
+	o.pageQual = nil
+	if o.pfIdx != noExpr && o.gistSSIIdxOID == 0 && o.ginSSIIdxOID == 0 && !scanSkipDisabled && !pageQualDisabled && !scanPrefilterForceLate.Load() {
+		o.pageQual = planPageQual(ctx, o.pfSlab, o.pfIdx, o.qual, o.cols, o.colInfo)
 	}
 	// M0118-0001: a SERIALIZABLE seq scan takes a relation-level SIREAD
 	// predicate lock so a concurrent writer's INSERT of a matching row forms
@@ -1745,7 +1750,21 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// row is the invariant; an early attempt that ERRORED produces no
 			// verdict and is retried late.
 			earlyDecided := false
-			if o.prefilterSet {
+			verdict := pageUnknown
+			if o.pageQual != nil {
+				whole := o.pageQual.whole
+				switch verdict = o.pageQualJudges(data, bitmap, storedNatts); {
+				case verdict == pageReject:
+					o.statReturned++
+					if o.filterRemoved != nil {
+						*o.filterRemoved++
+					}
+					continue
+				case verdict == pagePass && whole:
+					earlyDecided = true
+				}
+			}
+			if o.prefilterSet && !earlyDecided {
 				// Two-phase deform, PG's slot_getsomeattrs discipline: decode
 				// only the columns the predicate reads, test it, and pay for
 				// the remaining columns (and the deep copy below) only on the
@@ -1757,7 +1776,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				// values — so it must not escape this block.
 				// The lead conjunct first, on its own columns
 				// (scanQualLead): a FALSE lead is the qual's verdict.
-				if o.lead.idx != noExpr && o.leadRejects(data, bitmap, storedNatts) {
+				if verdict == pageUnknown && o.lead.idx != noExpr && o.leadRejects(data, bitmap, storedNatts) {
 					o.statReturned++
 					if o.filterRemoved != nil {
 						*o.filterRemoved++
@@ -4700,7 +4719,7 @@ func (o *updateOp) updateVirtualPgDatabase() error {
 			row[j] = v
 		}
 		if o.pred != nil {
-			v, err := evalExpr(o.pred, row, o.ctx)
+			v, err := evalQual(o.pred, rowSlotView(row), o.ctx)
 			if err != nil {
 				return err
 			}
@@ -4793,7 +4812,7 @@ func (o *updateOp) updateVirtualPgAmproc() error {
 			row[j] = v
 		}
 		if o.pred != nil {
-			v, err := evalExpr(o.pred, row, o.ctx)
+			v, err := evalQual(o.pred, rowSlotView(row), o.ctx)
 			if err != nil {
 				return err
 			}
@@ -5284,7 +5303,7 @@ func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols 
 					ctidBlock: uint32(blk),
 					ctidOff:   vt.slot,
 				}
-				v, err := evalExprSlot(pred, predSlot, ctx)
+				v, err := evalQual(pred, predSlot, ctx)
 				if err != nil {
 					return err
 				}
@@ -6987,6 +7006,7 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 	unlock, contended := lockHeapExtend(rel, ctx.ProcNum)
 	defer unlock()
 
+loop:
 	// Re-consult the FSM after taking the extend lock — a concurrent
 	// stripe may have just batch-extended and registered fresh
 	// candidates ([[0107-0007g]] §3 step 5). Picking one of those
@@ -7036,11 +7056,10 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 		if appended {
 			return ptr, nil
 		}
-		// Unreachable: ExtendRelationBatch pre-inits every page with
-		// max free space, so PageAddHeapTuple cannot return
-		// ErrNoSpaceInPage on the first insert. A non-nil err would
-		// have been returned by tryAppendToBlock above.
-		return ptr, &ExecError{Code: "XX000", Message: "freshly batch-extended page did not accept tuple"}
+		if err := checkFilledByOthers(ctx, rel, firstBlk); err != nil {
+			return ptr, err
+		}
+		goto loop
 	}
 
 	// Uncontended single-extender path: PinNew avoids the post-extend
@@ -7055,8 +7074,12 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 	slot.Lock()
 	lineSlot, err := storage.PageAddMarshaledTuple(slot.Page(), tupleBytes)
 	if err != nil {
+		retry := filledByOthers(slot.Page(), err)
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
+		if retry {
+			goto loop
+		}
 		return ptr, err
 	}
 	derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
@@ -7178,6 +7201,7 @@ func writeHeapRowReturningPG(ctx *Context, rel storage.RelFileNode, cols []catal
 	unlock, contended := lockHeapExtend(rel, ctx.ProcNum)
 	defer unlock()
 
+loop:
 	if fsmBlk, ok := selectFSMCandidatePage(ctx.FSM, ctx.Pool, rel, minFreeBytes); ok {
 		appended, err := tryAppendToBlock(fsmBlk)
 		if err != nil {
@@ -7214,7 +7238,10 @@ func writeHeapRowReturningPG(ctx *Context, rel storage.RelFileNode, cols []catal
 		if appended {
 			return ptr, nil
 		}
-		return ptr, &ExecError{Code: "XX000", Message: "freshly batch-extended page did not accept tuple"}
+		if err := checkFilledByOthers(ctx, rel, firstBlk); err != nil {
+			return ptr, err
+		}
+		goto loop
 	}
 
 	slot, blk, err := ctx.Pool.PinNewWithXID(rel, ctx.Tx.XID)
@@ -7224,8 +7251,12 @@ func writeHeapRowReturningPG(ctx *Context, rel storage.RelFileNode, cols []catal
 	slot.Lock()
 	lineSlot, err := storage.PageAddHeapTuple(slot.Page(), tuple)
 	if err != nil {
+		retry := filledByOthers(slot.Page(), err)
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
+		if retry {
+			goto loop
+		}
 		return ptr, err
 	}
 	derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
@@ -7421,7 +7452,7 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 		}
 		return s, blk, nil
 	}
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; ; attempt++ {
 		newBuf, newBlk, err := pinNewTarget(attempt > 0)
 		if err != nil {
 			return newTID, err
@@ -7459,9 +7490,10 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 		}
 		newSlot, aerr := storage.PageAddHeapTuple(newBuf.Page(), tuple)
 		if aerr != nil {
+			retry := filledByOthers(newBuf.Page(), aerr)
 			unlockBoth()
-			if errors.Is(aerr, storage.ErrNoSpaceInPage) {
-				continue // last block was full — extend on the retry
+			if retry {
+				continue // extend, until no other session fills the new page first
 			}
 			return newTID, aerr
 		}
@@ -7506,7 +7538,6 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 		}
 		return storage.ItemPointer{Block: newBlk, Offset: newSlot}, nil
 	}
-	return newTID, &ExecError{Code: "XX000", Message: "catalog update: freshly extended page did not accept tuple"}
 }
 
 // markHeapInsertDirty centralises the choice between

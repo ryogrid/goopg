@@ -119,7 +119,7 @@ func TestGatherMergeOverParallelIndexScanIdentity(t *testing.T) {
 				}
 				got = append(got, datumTestString(slot.Row()[0]))
 			}
-			claimed := gm.pidx.claimedBlocks()
+			claimed := gm.pidx.pages()
 			if err := op.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}

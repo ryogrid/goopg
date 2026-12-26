@@ -1,0 +1,149 @@
+-- DECLARE CURSOR plans for the part of the rows that cursor_tuple_fraction says
+create table o (k int primary key, c int, t text); create table l (k int, n int, q int, primary key (k, n));
+CREATE TABLE
+CREATE TABLE
+insert into o select x, x % 5000, repeat('t', 20) from generate_series(1, 20000) x;
+INSERT 0 20000
+insert into l select x, n, x % 50 from generate_series(1, 20000) x, generate_series(1, 4) n;
+INSERT 0 80000
+create index on o (c);
+CREATE INDEX
+vacuum analyze o; vacuum analyze l;
+VACUUM
+VACUUM
+explain (costs off) select o.c, l.q from o join l using (k);
+        QUERY PLAN         
+---------------------------
+ Hash Join
+   Hash Cond: (l.k = o.k)
+   ->  Seq Scan on l
+   ->  Hash
+         ->  Seq Scan on o
+(5 rows)
+
+explain (costs off) declare x cursor for select o.c, l.q from o join l using (k);
+             QUERY PLAN             
+------------------------------------
+ Merge Join
+   Merge Cond: (o.k = l.k)
+   ->  Index Scan using o_pkey on o
+   ->  Index Scan using l_pkey on l
+(4 rows)
+
+explain (costs off) declare x cursor for select * from o order by c;
+          QUERY PLAN           
+-------------------------------
+ Index Scan using o_c_idx on o
+(1 row)
+
+explain (costs off) declare x cursor for select c, count(*) from o group by c;
+                QUERY PLAN                
+------------------------------------------
+ GroupAggregate
+   Group Key: c
+   ->  Index Only Scan using o_c_idx on o
+(3 rows)
+
+explain (costs off) declare x cursor for select k, sum(q) from l group by k having sum(q) > 190;
+             QUERY PLAN             
+------------------------------------
+ GroupAggregate
+   Group Key: k
+   Filter: (sum(q) > 190)
+   ->  Index Scan using l_pkey on l
+(4 rows)
+
+explain (costs off) declare x cursor for select distinct c from o;
+                QUERY PLAN                
+------------------------------------------
+ Unique
+   ->  Index Only Scan using o_c_idx on o
+(2 rows)
+
+explain (costs off) declare x cursor for select * from o where c < 300;
+             QUERY PLAN             
+------------------------------------
+ Bitmap Heap Scan on o
+   Recheck Cond: (c < 300)
+   ->  Bitmap Index Scan on o_c_idx
+         Index Cond: (c < 300)
+(4 rows)
+
+explain (costs off) declare x cursor for select * from o order by c limit 19000;
+             QUERY PLAN              
+-------------------------------------
+ Limit
+   ->  Index Scan using o_c_idx on o
+(2 rows)
+
+explain (costs off) declare x cursor for select count(*) from o join l using (k);
+           QUERY PLAN            
+---------------------------------
+ Aggregate
+   ->  Hash Join
+         Hash Cond: (l.k = o.k)
+         ->  Seq Scan on l
+         ->  Hash
+               ->  Seq Scan on o
+(6 rows)
+
+set cursor_tuple_fraction = 1;
+SET
+explain (costs off) declare x cursor for select o.c, l.q from o join l using (k);
+        QUERY PLAN         
+---------------------------
+ Hash Join
+   Hash Cond: (l.k = o.k)
+   ->  Seq Scan on l
+   ->  Hash
+         ->  Seq Scan on o
+(5 rows)
+
+explain (costs off) declare x cursor for select * from o order by c;
+          QUERY PLAN           
+-------------------------------
+ Index Scan using o_c_idx on o
+(1 row)
+
+set cursor_tuple_fraction = 0;
+SET
+explain (costs off) declare x cursor for select * from o order by c;
+          QUERY PLAN           
+-------------------------------
+ Index Scan using o_c_idx on o
+(1 row)
+
+reset cursor_tuple_fraction;
+RESET
+-- no workers
+set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
+SET
+SET
+SET
+explain (costs off) declare x cursor for select sum(q) from l;
+     QUERY PLAN      
+---------------------
+ Aggregate
+   ->  Seq Scan on l
+(2 rows)
+
+begin; declare x cursor for select c, k from o order by c, k; fetch 3 from x; move 19000 in x; fetch 2 from x; commit;
+BEGIN
+DECLARE CURSOR
+ c |   k   
+---+-------
+ 0 |  5000
+ 0 | 10000
+ 0 | 15000
+(3 rows)
+
+MOVE 19000
+  c   |   k   
+------+-------
+ 4750 | 19750
+ 4751 |  4751
+(2 rows)
+
+COMMIT
+drop table o, l;
+DROP TABLE

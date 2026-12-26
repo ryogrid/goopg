@@ -261,20 +261,42 @@ func markForeignOutputsOf(n Node, s *parser.SelectStmt, sourceIdx int16, name st
 	for i := range kept {
 		kept[i] = isSortGroupKey(keys, i, len(schema), s.Targets)
 	}
-	var walk func(Node)
-	walk = func(n Node) {
+	// A member that is converted to the common type, or renamed, has a Project above
+	// its own, also one that is a UNION ALL itself. exprs are the outputs over the
+	// columns of n, nil if they are these columns.
+	var walk func(n Node, exprs []Expr, kept []bool)
+	walk = func(n Node, exprs []Expr, kept []bool) {
 		switch x := n.(type) {
 		case *Limit:
-			walk(x.Child)
+			walk(x.Child, exprs, kept)
 		case *Sort:
-			walk(x.Child)
+			walk(x.Child, exprs, kept)
 		case *DistinctOn:
-			walk(x.Child)
+			walk(x.Child, exprs, kept)
 		case *SetOp:
-			walk(x.Left)
-			walk(x.Right)
+			walk(x.Left, exprs, kept)
+			walk(x.Right, exprs, kept)
 		case *Project:
-			if len(x.Targets) != len(schema) || derivedSubqueryComputes(x) {
+			if exprs == nil && len(x.Targets) != len(schema) || derivedSubqueryComputes(x) {
+				return
+			}
+			if exprs == nil {
+				exprs = x.Targets
+				kept = volatileOutputs(x, kept, cat)
+			} else {
+				below := make([]Expr, len(exprs))
+				kept = slices.Clone(kept)
+				for i, e := range exprs {
+					var ok bool
+					if below[i], ok = substituteProjectTargets(e, x.Targets); !ok {
+						return
+					}
+					kept[i] = kept[i] || targetIsVolatile(below[i], cat)
+				}
+				exprs = below
+			}
+			if below := belowSorts(x.Child); below != nil {
+				walk(below, exprs, kept)
 				return
 			}
 			for _, l := range foreignLeavesOf(x.Child) {
@@ -283,13 +305,32 @@ func markForeignOutputsOf(n Node, s *parser.SelectStmt, sourceIdx int16, name st
 				}
 				for _, b := range branches {
 					if from := firstInFrom(b); from != nil && l.need.from == from && (!b.Distinct || len(b.DistinctOn) > 0) && len(b.Locking) == 0 && !groups(b) {
-						l.outputs = &subqueryOutputs{sourceIdx: sourceIdx, name: name, names: outputNames(schema), exprs: x.Targets, kept: volatileOutputs(x, kept, cat)}
+						l.outputs = &subqueryOutputs{sourceIdx: sourceIdx, name: name, names: outputNames(schema), exprs: exprs, kept: kept}
 					}
 				}
 			}
 		}
 	}
-	walk(n)
+	walk(n, nil, kept)
+}
+
+// belowSorts is the Project or set operation that n is, or takes its rows from in
+// their order or another one; nil if there is none.
+func belowSorts(n Node) Node {
+	for {
+		switch x := n.(type) {
+		case *Project, *SetOp:
+			return n
+		case *Limit:
+			n = x.Child
+		case *Sort:
+			n = x.Child
+		case *DistinctOn:
+			n = x.Child
+		default:
+			return nil
+		}
+	}
 }
 
 // groups tells that the outputs of s are those of a grouping, not of its scans. The

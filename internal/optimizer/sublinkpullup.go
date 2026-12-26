@@ -18,6 +18,11 @@ import (
 // sublinkBodyIsSimpleIn is sublinkBodyIsSimple with the catalog, which tells a
 // set-returning function of the target list from the others.
 func sublinkBodyIsSimpleIn(s *parser.SelectStmt, cat catalog.Catalog) bool {
+	return sublinkBodyIsPlain(s, cat) && sublinkBodyFromIsFlat(s)
+}
+
+// sublinkBodyIsPlain is sublinkBodyIsSimpleIn whatever the FROM list is.
+func sublinkBodyIsPlain(s *parser.SelectStmt, cat catalog.Catalog) bool {
 	if s == nil {
 		return false
 	}
@@ -76,15 +81,7 @@ func sublinkBodyIsSimpleIn(s *parser.SelectStmt, cat catalog.Catalog) bool {
 	// WHERE. (GROUP BY/HAVING/ORDER BY are already refused above, so an
 	// aggregate hiding in one of those cannot reach this point.) The SRF arm
 	// is deliberately conservative — see selectListOrQualDisqualifies.
-	if selectListOrQualDisqualifies(s, cat) {
-		return false
-	}
-	// Step 2: every FROM item must be a plain table reference — see
-	// sublinkBodyFromIsFlat.
-	if !sublinkBodyFromIsFlat(s) {
-		return false
-	}
-	return true
+	return !selectListOrQualDisqualifies(s, cat)
 }
 
 // sublinkBodyFromIsFlat reports whether every FROM item in the body is a bare

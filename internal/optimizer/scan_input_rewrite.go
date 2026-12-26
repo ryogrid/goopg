@@ -436,7 +436,7 @@ func findSeqScanOfColumn(n Node, col *ColumnRef, topParent *Filter) (*SeqScan, s
 		below := scanParentRef{topParent: topParent, parentObj: n, field: "Child"}
 		switch x := n.(type) {
 		case *SeqScan:
-			return x, ref, true
+			return x, ref, x.TableSample == nil
 		case *Filter:
 			n = x.Child
 		case *Sort:

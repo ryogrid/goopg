@@ -723,6 +723,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// clauses stay out of the equivalence classes.
 	s.clauses = buildRestrictInfosExcluding(prob.conjuncts, 0, itemSpans, antiRighthands(sjis), nullableSides(sjis)...)
 	s.clauses.dropVolatileKeys(prob.cat)
+	s.outsideKeys = outsideKeysOf(prob.conjuncts, itemSpans, prob.leafSpans)
 	s.clauses.appendOJHeld(prob.ojHeldQuals, itemSpans)
 	s.clauses.placeHeldClauses(sjis, itemSpans)
 	s.clauses.appendDelayed(prob.delayedQuals, items, itemSpans)
@@ -741,6 +742,17 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		if rhs, derived := prob.semiRHSOperand[ri.clause]; derived {
 			if r, ok := relidsOfExpr(rhs, itemSpans); ok && r != 0 {
 				ri.onlyBesideRel = r
+				if li, rid, ok := ecEqualityIdents(ri.clause); ok {
+					if s.clauses.besidePairs == nil {
+						s.clauses.besidePairs = map[[2]columnIdent]*restrictInfo{}
+					}
+					s.clauses.besidePairs[orderedPair(li, rid)] = ri
+				}
+				for _, sj := range sjis {
+					if sj.Jointype == parser.JoinSemi && sj.SynRighthand == r {
+						ri.semiLeft = sj.MinLefthand
+					}
+				}
 				s.semiDerivedRHS |= r
 			}
 		}

@@ -296,6 +296,8 @@ type foreignScanOp struct {
 	// side of a LATERAL join end their scans before they run them again.
 	ended   ForeignScanState
 	endedIn *Context
+	// owner ends the scan, if it is set; Close does not.
+	owner *foreignScanOwner
 
 	// borrowRows is set by markScanBorrowChain: whoever reads the scan is done
 	// with a row before it asks for the next one.
@@ -398,6 +400,9 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 	o.ctx = ctx
 	if o.vanished = vanished(ctx, o.plan); o.vanished {
 		return nil
+	}
+	if o.owner == nil {
+		o.owner = ctx.ownForeignScan(o)
 	}
 	if o.plan.Operation == optimizer.ForeignSelect {
 		state := ctx.begunScans[o.plan]
@@ -547,6 +552,9 @@ func (o *foreignScanOp) end() error {
 }
 
 func (o *foreignScanOp) Close() error {
+	if o.owner != nil {
+		return nil
+	}
 	return o.end()
 }
 

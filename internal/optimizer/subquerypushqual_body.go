@@ -63,7 +63,7 @@ type subqueryCheck struct {
 	value  Expr
 }
 
-func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, scope *rtableScope) *parser.SelectStmt {
+func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) *parser.SelectStmt {
 	if s == nil || s.Where == nil && !hasJoinQuals(s) || !slices.ContainsFunc(s.From, func(rv parser.RangeVar) bool { return mayHaveBody(rv, cat) }) {
 		return s
 	}
@@ -146,9 +146,12 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 		}
 	}
 
+	st := planStateOf(cat)
 	moved := map[parser.Expr]bool{}
+	withValues := map[parser.Expr]parser.Expr{} // what stays has the same parameters
 	for _, c := range conds {
-		if col, value, ok := columnIsValue(c.expr); ok && c.right < 0 {
+		cond, values := withoutValueSublinks(c.expr, st)
+		if col, value, ok := columnIsValue(cond); ok && c.right < 0 {
 			start, ok := resolveQualColumn(col, items)
 			if !ok || items[start.item].nullable {
 				continue
@@ -180,17 +183,26 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 				if x.body == nil || slices.ContainsFunc(x.pushed, func(q pushedQual) bool { return q.value != nil && q.column == m.column }) {
 					continue
 				}
-				cond := parser.NewBinaryOp(c.expr.Pos(), parser.OpEq, parser.NewColumnRef(col.Pos(), []string{x.names[m.column]}), value)
-				if len(members) == 1 {
-					cond = c.expr.(*parser.BinaryOp) // generate_base_implied_equalities_const
+				if len(values) > 0 {
+					if !x.accepts([]int{m.column}) {
+						continue
+					}
+					if !st.planValues(values, cat, ps, scope) {
+						break
+					}
+					withValues[c.expr], values = cond, nil
 				}
-				x.push(pushedQual{cond: cond, column: m.column, value: value, pos: c.expr.Pos()}, []int{m.column})
+				eq := parser.NewBinaryOp(c.expr.Pos(), parser.OpEq, parser.NewColumnRef(col.Pos(), []string{x.names[m.column]}), value)
+				if len(members) == 1 {
+					eq = cond.(*parser.BinaryOp) // generate_base_implied_equalities_const
+				}
+				x.push(pushedQual{cond: eq, column: m.column, value: value, pos: c.expr.Pos()}, []int{m.column})
 			}
 			continue
 		}
 		var refs []*parser.ColumnRef
 		ok := true
-		collectPushableRefs(reflect.ValueOf(c.expr), 0, &refs, &ok, cat)
+		collectPushableRefs(reflect.ValueOf(cond), 0, &refs, &ok, cat)
 		if !ok || len(refs) == 0 {
 			continue
 		}
@@ -209,11 +221,23 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 			target, columns = m.item, append(columns, m.column)
 		}
 		if target >= 0 && (c.right == target || c.right < 0 && !items[target].nullable) {
-			moved[c.expr] = !items[target].hides(outer) && items[target].push(pushedQual{cond: c.expr, column: -1}, columns)
+			moved[c.expr] = !items[target].hides(outer) && items[target].accepts(columns) &&
+				st.planValues(values, cat, ps, scope) && items[target].push(pushedQual{cond: cond, column: -1}, columns)
 		}
 	}
 
-	st := planStateOf(cat)
+	stay := func(conds []parser.Expr) parser.Expr {
+		var out []parser.Expr
+		for _, c := range conds {
+			if with := withValues[c]; with != nil {
+				c = with
+			} else if moved[c] {
+				continue
+			}
+			out = append(out, c)
+		}
+		return andParserConjuncts(out)
+	}
 	out := *s
 	out.FromExprs = cloneFromJoins(s.FromExprs)
 	for i, f := range from {
@@ -227,9 +251,9 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 			if to := &out.FromExprs[i].Joins[k]; t != to.Type {
 				to.Reduce(t)
 			}
-			if on := splitParserConjuncts(f.Joins[k].On, nil); slices.ContainsFunc(on, func(c parser.Expr) bool { return moved[c] }) {
+			if on := splitParserConjuncts(f.Joins[k].On, nil); slices.ContainsFunc(on, func(c parser.Expr) bool { return moved[c] || withValues[c] != nil }) {
 				to, pos := &out.FromExprs[i].Joins[k], on[0].Pos()
-				to.On = andParserConjuncts(slices.DeleteFunc(on, func(c parser.Expr) bool { return moved[c] }))
+				to.On = stay(on)
 				if to.On == nil {
 					to.On = parser.NewBooleanConst(pos, true)
 				}
@@ -267,7 +291,7 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 			out.From = append(out.From, j.Right)
 		}
 	}
-	out.Where = andParserConjuncts(slices.DeleteFunc(where, func(c parser.Expr) bool { return moved[c] }))
+	out.Where = stay(where)
 	return &out
 }
 
@@ -311,7 +335,9 @@ func columnIsValue(c parser.Expr) (*parser.ColumnRef, parser.Expr, bool) {
 // qualItemsOf lists the relations of the FROM clause of s.
 func qualItemsOf(s *parser.SelectStmt, from []parser.FromExpr, cat catalog.Catalog) ([]*qualItem, bool) {
 	var items []*qualItem
-	pullsUp, pullsUpChain := parentFromAdmitsDerivedPullup(s), admitsChainPullup(s, cat)
+	// A LATERAL subquery that stays keeps the others from being pulled up.
+	_, cands, _ := expandDerivedPullups(s, derivedPullupOn, cat)
+	pullsUp, pullsUpChain := len(cands) > 0, admitsChainPullup(s, cat)
 	for ci, f := range from {
 		first := len(items)
 		pulled := pullsUp
@@ -320,7 +346,7 @@ func qualItemsOf(s *parser.SelectStmt, from []parser.FromExpr, cat catalog.Catal
 		}
 		var inChain []int
 		if !pulled && pullsUpChain {
-			_, _, inChain = pullUpChain(f, s, nil, nil, cat, 0)
+			_, _, inChain = pullUpChain(f, s, nil, nil, nil, cat, 0)
 		}
 		items = append(items, newQualItem(f.Base, ci, 0, pulled || slices.Contains(inChain, 0), cat))
 		for k, j := range f.Joins {
@@ -462,6 +488,9 @@ func (x *qualItem) collectArms(s *parser.SelectStmt, cat catalog.Catalog) bool {
 		}
 		a := &qualArm{stmt: s, targets: targets, cat: cat}
 		a.oneRow = len(s.GroupBy) == 0 && mayNeedAggregateStage(s, cat)
+		if a.oneRow && s.Having == nil && !selectHasOwnAgg(s, cat) {
+			return false // its aggregates belong to an outer query: HAVING would make one row of it
+		}
 		if s.With != nil && len(x.arms) == 0 && s.SetOp != nil {
 			return false // its names are visible in the other arms
 		}
@@ -581,6 +610,15 @@ func (x *qualItem) typeOf(i int, cat catalog.Catalog) string {
 
 // push notes a condition that reads columns, if all arms can take it.
 func (x *qualItem) push(q pushedQual, columns []int) bool {
+	if !x.accepts(columns) {
+		return false
+	}
+	x.pushed = append(x.pushed, q)
+	return true
+}
+
+// accepts says that all arms can take a condition that reads columns.
+func (x *qualItem) accepts(columns []int) bool {
 	if x.body == nil {
 		return false
 	}
@@ -601,7 +639,6 @@ func (x *qualItem) push(q pushedQual, columns []int) bool {
 			}
 		}
 	}
-	x.pushed = append(x.pushed, q)
 	return true
 }
 

@@ -1,6 +1,9 @@
 package optimizer
 
-import "reflect"
+import (
+	"reflect"
+	"slices"
+)
 
 // countSublinksInExpr counts the pull-up candidates present in a predicate:
 // IN / EXISTS / scalar sublinks that still carry an inner plan. Nested
@@ -715,6 +718,19 @@ func remapSourceTableIdx(node Node, offset int16) (Node, error) {
 	case *IndexScan:
 		c := *n
 		c.schema = remapSchema(n.schema)
+		// Under a nested loop the keys read its outer side, whose columns have a
+		// prefix in the Index Cond.
+		for _, key := range []*Expr{&c.Key, &c.LowKey, &c.HighKey} {
+			if *key, err = remapExpr(*key); err != nil {
+				return nil, err
+			}
+		}
+		c.Keys = slices.Clone(n.Keys)
+		for i, key := range c.Keys {
+			if c.Keys[i], err = remapExpr(key); err != nil {
+				return nil, err
+			}
+		}
 		return &c, nil
 	case *BitmapHeapScan:
 		c := *n

@@ -39,6 +39,10 @@ type joinRowCTID struct {
 // back Next left the struct entirely — see the four `*Stream` fields below,
 // exactly one of which is non-nil between Open and Close.
 type joinOp struct {
+	// See join_keep_table.go. tableBuilt: by this operator alone, and complete.
+	keepTable, tableBuilt bool
+	stableBuild           int8 // 1 yes, -1 no, 0 not known
+
 	plan   *optimizer.Join
 	left   Operator
 	right  Operator
@@ -212,9 +216,9 @@ type joinOp struct {
 	// strings: they order as plain text whatever the values look like
 	// (M0146-0053). Filled by compileMergeExprs.
 	mergeKeyText []bool
-	// mergeKeyDesc marks the merge keys compared descending
-	// (JoinExecKeys.Desc, M0148-0001c3a3 slice 4); nil is all ascending.
-	mergeKeyDesc []bool
+	// mergeKeyOrder is the order of the merge keys
+	// (JoinExecKeys.Order); nil is all ascending, nulls last.
+	mergeKeyOrder []optimizer.MergeKeyOrder
 
 	// M0127-P4.1 (07 §2): the streaming merge join. Non-nil for the whole
 	// life of a JoinAlgoMerge Open, and the reason Next has a third arm:
@@ -408,6 +412,10 @@ type joinOp struct {
 	// `rows`/`idx` pair (and the never-repopulated `leftCTIDs`/`rowSourceLeft`
 	// side-channel that rode along with it) leave joinOp entirely.
 	latStream *lateralJoinStream
+	// latScans are the foreign scans of the right side of a LATERAL join, and
+	// latForeign ends them.
+	latScans   []*optimizer.ForeignScan
+	latForeign foreignScanOwner
 
 	// joinFilterRemoved is the stats.joinFilterRejected pointer handed by
 	// maybeInstrument; nil when EXPLAIN ANALYZE is not active. Incremented
@@ -701,6 +709,17 @@ func (o *joinOp) openLazyHashJoin(ctx *Context) error {
 		}
 		return o.openProbeSide(ctx, sb.probeIsLeft)
 	}
+	if o.tableBuilt {
+		// Kept by the Close before. The outer side is not tried first then.
+		if o.keepsTable() {
+			o.outerNotEmpty = false
+			if o.emptyBuildEndsJoin() {
+				return nil
+			}
+			return o.openProbeSide(ctx, !o.hashBuildIsLeft())
+		}
+		o.tableBuilt = false
+	}
 	o.firstProbe = nil
 	probeOpened := false
 	if o.wantOuterPrefetch() {
@@ -731,6 +750,7 @@ func (o *joinOp) openLazyHashJoin(ctx *Context) error {
 	if err != nil {
 		return err
 	}
+	o.tableBuilt = o.buildRowsCounted && !o.buildMatchTracked() && o.preserveCTIDRel == nil
 	// "Reset OuterNotEmpty for scan" (nodeHashjoin.c): the probe loop sets
 	// it again from the first tuple it reads, the prefetched one included.
 	o.outerNotEmpty = false
@@ -1641,7 +1661,7 @@ func (o *joinOp) joinPredicateMatch(row Row) (bool, error) {
 	// TPC-DS Q35, whose nested loop filters 5.7 M pairs (slice 45).
 	if !o.predCompiled {
 		o.predExprs = o.predExprs[:0]
-		o.predIdx = o.predExprs.buildExpr(o.plan.Predicate)
+		o.predIdx = o.predExprs.buildQual(o.plan.Predicate, nil)
 		o.predCompiled = true
 	}
 	o.predSlot.row = row
@@ -2332,6 +2352,10 @@ func closeBuildInput(ctx *Context, input Operator, plan optimizer.Node) {
 }
 
 func (o *joinOp) Close() error {
+	if o.keepsTable() {
+		return o.closeProbe()
+	}
+	o.tableBuilt = false
 	o.releaseBatches()
 	o.closeMergeStream()
 	o.closeNLStream()
@@ -2371,6 +2395,10 @@ func (o *joinOp) Close() error {
 	}
 	if o.plan.Algo == optimizer.JoinAlgoMerge {
 		outer, inner = inner, outer // ExecEndMergeJoin ends the inner one first
+	}
+	if o.plan.Lateral {
+		keepHashTables(o.right, false)
+		defer o.latForeign.end()
 	}
 	return cmp.Or(outer.Close(), inner.Close())
 }
@@ -4086,15 +4114,13 @@ func (o *aggregateOp) nextSorted() (TupleSlot, error) {
 			}
 			// The group's values leave the scratch vector here, detached
 			// from the input arena (the M0073-0004 retention boundary), and
-			// its per-column keys are kept in sCurKey for sameSortedGroup.
+			// sameSortedGroup makes its per-column keys if it needs them.
 			var gv Row
 			o.sCurKey, o.sCurEnds = o.sCurKey[:0], o.sCurEnds[:0]
 			if nGroupCols > 0 {
 				gv = reuseRowLen(gr.groupValues, nGroupCols)
 				for i, v := range allVals {
 					gv[i] = o.retain(v)
-					o.sCurKey = o.appendGroupColKey(o.sCurKey, i, gv[i])
-					o.sCurEnds = append(o.sCurEnds, len(o.sCurKey))
 				}
 			}
 			gr.setIdx, gr.groupValues, gr.passthroughVals = 0, gv, ptVals
@@ -4134,7 +4160,31 @@ func (o *aggregateOp) emitSorted(row Row) TupleSlot {
 // reused buffer and an allocation-free string comparison per column, where
 // the per-row values row, parts slice and key strings were allocated for
 // every input row of a sorted Group (M0122-0012 slice 58, TPC-DS Q97).
+//
+// Numbers in the same form are compared as they are, and the group's parts are made
+// only for the first row with anything else.
 func (o *aggregateOp) sameSortedGroup(vals Row) bool {
+	if o.sCur != nil && len(o.sCurEnds) == 0 {
+		cur := o.sCur.groupValues
+		if len(vals) != len(cur) {
+			return false
+		}
+		plain := true
+		for i, v := range vals {
+			same, known := sameNumber(cur[i], v)
+			if known && !same {
+				return false
+			}
+			plain = plain && known
+		}
+		if plain {
+			return true
+		}
+		for i, v := range cur {
+			o.sCurKey = o.appendGroupColKey(o.sCurKey, i, v)
+			o.sCurEnds = append(o.sCurEnds, len(o.sCurKey))
+		}
+	}
 	if len(vals) != len(o.sCurEnds) {
 		return false
 	}
@@ -4148,6 +4198,18 @@ func (o *aggregateOp) sameSortedGroup(vals Row) bool {
 		start = end
 	}
 	return true
+}
+
+// sameNumber compares two numbers as datumKey does. It knows the answer if both are
+// integers, or both numerics with the same scale and a mantissa in the Datum.
+func sameNumber(a, b Datum) (same, known bool) {
+	switch {
+	case a.Kind == KindInt && b.Kind == KindInt:
+		return a.Int == b.Int, true
+	case a.Kind == KindNumeric && b.Kind == KindNumeric && a.Scale == b.Scale && (a.Flags|b.Flags)&flagBigNumeric == 0:
+		return a.NumericMantissaValue() == b.NumericMantissaValue(), true
+	}
+	return false, false
 }
 
 // sameGroupKey reports whether two per-column key vectors denote the same

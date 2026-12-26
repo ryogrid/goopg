@@ -35,7 +35,7 @@ func CheckSelectLocking(s *parser.SelectStmt, strength parser.LockStrength, cat 
 		return refuse("aggregate functions")
 	case has(func(fc *parser.FuncCall) bool { return fc.Over != nil }):
 		return refuse("window functions")
-	case has(func(fc *parser.FuncCall) bool { return isSRFCall(fc, cat) }):
+	case has(func(fc *parser.FuncCall) bool { return alwaysSRFCall(fc, cat) }):
 		return refuse("set-returning functions in the target list")
 	}
 	return nil

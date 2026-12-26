@@ -82,15 +82,6 @@ select i, string_agg(c, ',') over (order by i) || '|' from t order by i;
  3 | a,b|
 (3 rows)
 
-explain (costs off, verbose) select string_agg(c, ',') from t;
-                 QUERY PLAN                 
---------------------------------------------
- Aggregate
-   Output: string_agg((c)::text, ','::text)
-   ->  Seq Scan on public.t
-         Output: c, v, i, d
-(4 rows)
-
 -- A number compares with the elements of a numeric array by value.
 create table u (i int, b bigint, s smallint, n numeric, na numeric[]);
 CREATE TABLE

@@ -33,7 +33,7 @@ select a.k, s.f from l1 a left join (select s1.k, s1.flag as f from (select k, t
 select a.k, s.f from l1 a left join (select s1.k, not s1.flag as f from (select k, true as flag from l2) s1 join l3 c on c.k = s1.k) s on a.k = s.k order by 1;
 select a.k, s.linked from l1 a left join (select s1.k0, true as linked from (select coalesce(k,0) as k0 from l2) s1) s on a.k = s.k0 order by 1;
 create table t5 as select s.p, s.q from l1 a left join (select k, coalesce(w,0)::numeric(6,2) as p, 'x'::varchar(7) as q from l2) s on a.k = s.k;
-select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 't5'::regclass and attnum > 0;
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 't5'::regclass and attnum > 0 order by attnum;
 select * from t5 order by 1;
 select pg_typeof(s.d), s.d from l1 a left join (select k, coalesce(w,3)::dd as d from l2) s on a.k = s.k order by 2;
 select a.k, s.linked from l1 a left join (select k, true as linked from l2) s on a.k = s.k and s.linked where s.linked is null order by 1;

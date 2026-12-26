@@ -55,6 +55,8 @@ type gmSource struct {
 
 // gatherMergeOp implements planner.GatherMerge.
 type gatherMergeOp struct {
+	scripted bool // a test: the children are not plans and have no scan
+
 	plan       *optimizer.GatherMerge
 	ctx        *Context
 	schema     optimizer.Schema
@@ -180,7 +182,22 @@ func (o *gatherMergeOp) Schema() optimizer.Schema { return o.schema }
 // WorkersLaunched reports the worker count for EXPLAIN ANALYZE.
 func (o *gatherMergeOp) WorkersLaunched() int { return o.launched }
 
+// reset takes back what the last run left, for a Gather Merge that is opened
+// again (ExecReScanGatherMerge, see gatherOp.reset): the workers of the second
+// run closed the channels of the first.
+func (o *gatherMergeOp) reset() {
+	if o.group == nil {
+		return
+	}
+	_ = o.Close()
+	o.group, o.chans, o.parallelClaimSet = nil, nil, nil
+	o.sources, o.h = nil, nil
+	o.closed, o.selfCancelled = false, false
+	o.sortErr, o.workerTables = nil, nil
+}
+
 func (o *gatherMergeOp) Open(ctx *Context) error {
+	o.reset()
 	o.ctx = ctx
 	o.slot = MaterializedSlot{schema: o.schema}
 	o.keySlot = MaterializedSlot{schema: o.schema}
@@ -286,7 +303,9 @@ func (o *gatherMergeOp) Open(ctx *Context) error {
 		if o.wantCTIDs {
 			markSortWantCTIDs(child)
 		}
-		o.attachAll(child)
+		if err := o.divide(child); err != nil && n > 0 && !o.scripted {
+			return err
+		}
 		if err := child.Open(ctx); err != nil {
 			_ = child.Close()
 			return parallelLeaderOpenError(o.group, err)
@@ -344,13 +363,7 @@ func (h *gmHeap) Pop() any {
 
 func (o *gatherMergeOp) runWorker(idx int, wctx *Context) error {
 	// EX0-03b: worker instrumented site — fresh table into slot idx.
-	// The channel MUST be closed on EVERY exit path, and therefore before the
-	// first `return`: Close drains with `for range ch`, which ends only when
-	// someone closes it. With the close deferred after the build and Open
-	// below, a failure in either left a live channel with no closer and the
-	// statement parked forever inside Close at 0% CPU with the real error
-	// never reaching the client. That is exactly M0127-P5.9's Q17 "hang",
-	// which gatherOp fixed (startChannelCloser) and this sibling did not.
+	// Closed on every exit path: the leader waits for rows of this worker.
 	defer close(o.chans[idx])
 	child, err := o.buildChildForSlot(idx, wctx)
 	if err != nil {
@@ -359,7 +372,9 @@ func (o *gatherMergeOp) runWorker(idx int, wctx *Context) error {
 	if o.wantCTIDs {
 		markSortWantCTIDs(child)
 	}
-	o.attachAll(child)
+	if err := o.divide(child); err != nil && !o.scripted {
+		return err
+	}
 	defer func() { _ = child.Close() }()
 	if err := child.Open(wctx); err != nil {
 		return err
@@ -482,7 +497,10 @@ func (o *gatherMergeOp) advanceRow(src *gmSource) (bool, error) {
 		return true, nil
 	}
 	for len(src.pending) == 0 {
-		batch, ok := <-src.ch
+		batch, ok, err := receiveRow(o.ctx, src.ch)
+		if err != nil {
+			return false, err
+		}
 		if !ok {
 			src.live = false
 			return false, nil
@@ -630,9 +648,7 @@ func (o *gatherMergeOp) Close() error {
 		}
 	}
 
-	// Same ordering as gatherOp.Close, and for the same reason: cancel, then
-	// DRAIN so a worker blocked mid-send can observe it, then join. The
-	// group==nil guard is gatherOp.Close's: a Merge that was never Opened
+	// As in gatherOp.Close: a Merge that was never Opened
 	// (e.g. a child of a shared hash build's build side, Closed but never
 	// Opened by a cooperative producer) launched nothing, and cancelling a
 	// nil group is a nil-pointer panic that then cancels sibling producers
@@ -641,12 +657,7 @@ func (o *gatherMergeOp) Close() error {
 		return nil
 	}
 	o.selfCancelled = true
-	o.group.Cancel()
-	for _, ch := range o.chans {
-		for range ch { //nolint:revive // draining for shutdown
-		}
-	}
-	err := o.group.Wait()
+	err := o.group.Shutdown()
 
 	// EX0-03b (new): fold the per-site fresh tables post-join (the Wait
 	// above supplies the happens-before edge) into the Context-keyed

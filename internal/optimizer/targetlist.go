@@ -893,9 +893,9 @@ func entryOf(n Node, i int) (OutputEntry, bool) {
 		if n.Output()[i].Resjunk {
 			return none, false
 		}
-		if c := n.Output()[i]; len(x.PartitionwiseParents) > 1 && c.SourceTableIdx != 0 {
-			// The layout of a partitionwise join need not have the order of
-			// the parents.
+		if c := n.Output()[i]; len(x.PartitionwiseParents) > 0 && c.SourceTableIdx != 0 {
+			// The layout need not have the order of the parents: that of a
+			// partitionwise join, or of index-only scans.
 			for _, parent := range x.PartitionwiseParents {
 				if parent.RTID != 0 && slices.ContainsFunc(parent.Output(), func(p SchemaColumn) bool {
 					return p.SourceTableIdx == c.SourceTableIdx && p.Name == c.Name

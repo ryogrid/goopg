@@ -123,11 +123,10 @@ func (o *memoizeScanOp) Next() (TupleSlot, error) {
 	}
 	src := slotToRow(slot)
 	row := make(Row, len(src))
-	o.bytes += memoEntryRowOverhead
 	for i, d := range src {
 		row[i] = d.MaterializeArena()
-		o.bytes += 16 + int64(len(datumKey(row[i])))
 	}
+	o.bytes += memoEntryRowOverhead + memoRowBytes(row)
 	o.rows = append(o.rows, row)
 	switch limit := o.cache.BudgetLimit(); {
 	case limit > 0 && o.bytes > limit:

@@ -550,7 +550,14 @@ func castAggregateArgs(cat catalog.Catalog, pos int, name parser.ObjectName, arg
 	}
 	c := implicitUserCasts(cat, in...)
 	if c == nil {
-		return checkBuiltinCall(&FuncCall{pos: pos, Args: in}, name, false, cat)
+		fc := &FuncCall{pos: pos, Args: in}
+		if err := checkBuiltinCall(fc, name, false, cat); err != nil || fc.Math != nil {
+			return err
+		}
+		for i, a := range fc.Args {
+			*args[i] = a // a literal has the type of the parameter now
+		}
+		return nil
 	}
 	out, err := castArguments(cat, c, pos, parsefunc.FuncName{Schema: name.Schema, Name: name.Name}, in)
 	if out == nil || err != nil {

@@ -51,7 +51,7 @@ import (
 // slots would make an accidental cross-read compile.
 func (o *joinOp) initMergeKeys() {
 	o.mergeKeys = nil
-	o.mergeKeyDesc = nil
+	o.mergeKeyOrder = nil
 	o.mergeResidual = nil
 	o.mergeCompiled = false
 	if o.plan == nil {
@@ -60,7 +60,7 @@ func (o *joinOp) initMergeKeys() {
 	}
 	plan := o.plan.ExecMergeKeyPlan()
 	o.mergeKeys = plan.Keys
-	o.mergeKeyDesc = plan.Desc
+	o.mergeKeyOrder = plan.Order
 	o.mergeResidual = plan.Residual
 	o.mergeConstFalse = o.plan.NeverMatches()
 	if len(o.mergeKeys) == 0 && !(o.plan.Type == optimizer.JoinTypeFull && o.plan.LeftKey == nil) {
@@ -116,7 +116,7 @@ func (o *joinOp) compileMergeExprs() {
 	for i, e := range right {
 		o.mergeKeyNodesR[i] = o.mergeExprs.buildExpr(e)
 	}
-	o.mergeResidualNode = o.mergeExprs.buildExpr(o.mergeResidual)
+	o.mergeResidualNode = o.mergeExprs.buildQual(o.mergeResidual, nil)
 	if o.mergeResidSlot == nil {
 		o.mergeResidSlot = &MaterializedSlot{}
 	}
@@ -146,9 +146,8 @@ func (o *joinOp) mergeSideKeyExprs(isLeft bool) []optimizer.Expr {
 //
 // text flags the key pairs that compare as plain text (joinOp.mergeKeyText).
 //
-// desc marks the keys compared descending (M0148-0001c3a3 slice 4, PG's
-// MJCompare negating a BTGreaterStrategyNumber key); nil is all ascending.
-func compareMergeKeys(a, b []Datum, pos int, text, desc []bool) (int, error) {
+// order marks the keys compared descending; nil is all ascending.
+func compareMergeKeys(a, b []Datum, pos int, text []bool, order []optimizer.MergeKeyOrder) (int, error) {
 	for i := range a {
 		// The sort comparator's fast path (sortOp.lessKeyVals):
 		// compareDatumPlain is compareDatum for every non-string pair.
@@ -166,7 +165,7 @@ func compareMergeKeys(a, b []Datum, pos int, text, desc []bool) (int, error) {
 			}
 		}
 		if cmp != 0 {
-			if i < len(desc) && desc[i] {
+			if i < len(order) && order[i].Desc {
 				return -cmp, nil
 			}
 			return cmp, nil

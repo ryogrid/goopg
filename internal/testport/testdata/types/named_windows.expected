@@ -1,0 +1,258 @@
+-- A window named in the WINDOW clause: in views, in statements that are planned again, below other expressions.
+create table a (id int, k int, v int);
+CREATE TABLE
+insert into a select i, i % 3, i * 5 % 7 from generate_series(1, 9) i;
+INSERT 0 9
+prepare p as select id, count(*) over (w1 order by v) as c, sum(v) over w2 as s, sum(id) over (w3 rows 1 preceding) as r from a window w1 as (partition by k), w2 as (w1 order by id), w3 as (order by id) order by id;
+PREPARE
+execute p;
+ id | c | s  | r  
+----+---+----+----
+  1 | 2 |  5 |  1
+  2 | 1 |  3 |  3
+  3 | 1 |  1 |  5
+  4 | 3 | 11 |  7
+  5 | 2 |  7 |  9
+  6 | 2 |  3 | 11
+  7 | 1 | 11 | 13
+  8 | 3 | 12 | 15
+  9 | 3 |  6 | 17
+(9 rows)
+
+execute p;
+ id | c | s  | r  
+----+---+----+----
+  1 | 2 |  5 |  1
+  2 | 1 |  3 |  3
+  3 | 1 |  1 |  5
+  4 | 3 | 11 |  7
+  5 | 2 |  7 |  9
+  6 | 2 |  3 | 11
+  7 | 1 | 11 | 13
+  8 | 3 | 12 | 15
+  9 | 3 |  6 | 17
+(9 rows)
+
+alter table a add x int;
+ALTER TABLE
+execute p;
+ id | c | s  | r  
+----+---+----+----
+  1 | 2 |  5 |  1
+  2 | 1 |  3 |  3
+  3 | 1 |  1 |  5
+  4 | 3 | 11 |  7
+  5 | 2 |  7 |  9
+  6 | 2 |  3 | 11
+  7 | 1 | 11 | 13
+  8 | 3 | 12 | 15
+  9 | 3 |  6 | 17
+(9 rows)
+
+create function f() returns setof bigint language plpgsql as $$begin return query select count(*) over (w1 order by v) from a window w1 as (partition by k) order by 1; end$$;
+CREATE FUNCTION
+select sum(f) from f() f;
+ sum 
+-----
+  18
+(1 row)
+
+select sum(f) from f() f;
+ sum 
+-----
+  18
+(1 row)
+
+alter table a add y int;
+ALTER TABLE
+select sum(f) from f() f;
+ sum 
+-----
+  18
+(1 row)
+
+create function g() returns setof bigint language sql as $$select count(*) over (w1 order by v) from a window w1 as (partition by k) order by 1$$;
+CREATE FUNCTION
+select sum(g) from g() g;
+ sum 
+-----
+  18
+(1 row)
+
+select sum(g) from g() g;
+ sum 
+-----
+  18
+(1 row)
+
+create view w as select id, count(*) over (w1 order by v) as c from a window w1 as (partition by k);
+CREATE VIEW
+select * from w order by 1;
+ id | c 
+----+---
+  1 | 2
+  2 | 1
+  3 | 1
+  4 | 3
+  5 | 2
+  6 | 2
+  7 | 1
+  8 | 3
+  9 | 3
+(9 rows)
+
+select * from w order by 1;
+ id | c 
+----+---
+  1 | 2
+  2 | 1
+  3 | 1
+  4 | 3
+  5 | 2
+  6 | 2
+  7 | 1
+  8 | 3
+  9 | 3
+(9 rows)
+
+do $$declare r record; begin for i in 1..2 loop for r in select id, count(*) over (w1 order by v) as c from a window w1 as (partition by k) order by 1 limit 2 loop raise notice '%', r; end loop; execute 'alter table a add z' || i || ' int'; end loop; end$$;
+NOTICE:  (1,2)
+NOTICE:  (2,1)
+NOTICE:  (1,2)
+NOTICE:  (2,1)
+DO
+select count(*) over (w1 partition by v) from a window w1 as (partition by k);
+ERROR:  cannot override PARTITION BY clause of window "w1"
+LINE 1: select count(*) over (w1 partition by v) from a window w1 as...
+                             ^
+select count(*) over (w1 order by v) from a window w1 as (order by k);
+ERROR:  cannot override ORDER BY clause of window "w1"
+LINE 1: select count(*) over (w1 order by v) from a window w1 as (or...
+                             ^
+create view w2 as select id, row_number() over w1 as c from a window w1 as (order by v, id desc);
+CREATE VIEW
+select * from w2 order by 1;
+ id | c 
+----+---
+  1 | 8
+  2 | 5
+  3 | 2
+  4 | 9
+  5 | 6
+  6 | 3
+  7 | 1
+  8 | 7
+  9 | 4
+(9 rows)
+
+select id, coalesce(row_number() over w1, 0) as c, array[row_number() over w1], row(row_number() over (w1)), greatest(1, row_number() over w1), row_number() over w1 between 1 and 3, row_number() over w1 in (1,2), nullif(row_number() over w1, 3), (select row_number() over w1), row_number() over w1 = any(array[1,2]) from a window w1 as (order by v, id desc) order by 1;
+ERROR:  window "w1" does not exist
+LINE 1: ...w_number() over w1, 3), (select row_number() over w1), row_n...
+                                                             ^
+select id from a window w1 as (order by v, id desc) order by array[row_number() over w1];
+ id 
+----
+  7
+  3
+  6
+  9
+  2
+  5
+  8
+  1
+  4
+(9 rows)
+
+select distinct on (coalesce(row_number() over w1)) id from a window w1 as (order by v, id desc);
+ id 
+----
+  7
+  3
+  6
+  9
+  2
+  5
+  8
+  1
+  4
+(9 rows)
+
+select id, (select count(*) over w1 from a limit 1) from a window w1 as (order by v);
+ERROR:  window "w1" does not exist
+LINE 1: select id, (select count(*) over w1 from a limit 1) from a w...
+                                         ^
+create view w3 as select id, sum(v) over w3 as s, first_value(id) over (w1 order by v desc rows between 1 preceding and current row) as f from a window w1 as (partition by k), w2 as (w1 order by id), w3 as (order by id groups 1 preceding) order by id;
+CREATE VIEW
+select * from w3;
+ id | s  | f 
+----+----+---
+  1 |  5 | 4
+  2 |  8 | 5
+  3 |  4 | 6
+  4 |  7 | 4
+  5 | 10 | 8
+  6 |  6 | 9
+  7 |  2 | 1
+  8 |  5 | 8
+  9 |  8 | 9
+(9 rows)
+
+select * from w3 where id > 7;
+ id | s | f 
+----+---+---
+  8 | 5 | 8
+  9 | 8 | 9
+(2 rows)
+
+select count(*) over (w2) from a window w2 as (order by id rows 1 preceding);
+ERROR:  cannot copy window "w2" because it has a frame clause
+LINE 1: select count(*) over (w2) from a window w2 as (order by id r...
+                             ^
+HINT:  Omit the parentheses in this OVER clause.
+select count(*) over nosuch from a;
+ERROR:  window "nosuch" does not exist
+LINE 1: select count(*) over nosuch from a;
+                             ^
+select count(*) over (nosuch order by id) from a;
+ERROR:  window "nosuch" does not exist
+LINE 1: select count(*) over (nosuch order by id) from a;
+                             ^
+select count(*) over w1 from a window w1 as (nosuch), nosuch as ();
+ERROR:  window "nosuch" does not exist
+LINE 1: select count(*) over w1 from a window w1 as (nosuch), nosuch...
+                                                    ^
+select count(*) over w1 from a window w1 as (order by k), w1 as ();
+ERROR:  window "w1" is already defined
+LINE 1: ...count(*) over w1 from a window w1 as (order by k), w1 as ();
+                                                                    ^
+with c as (select id, rank() over w1 as r from a window w1 as (order by k)) select * from c where r = 1 order by 1;
+ id | r 
+----+---
+  3 | 1
+  6 | 1
+  9 | 1
+(3 rows)
+
+select id, case when id > 3 then rank() over w1 end from a window w1 as (order by k) union all select 0, max(v) over w1 from a window w1 as (partition by k) order by 1, 2;
+ id | case 
+----+------
+  0 |    3
+  0 |    3
+  0 |    3
+  0 |    5
+  0 |    5
+  0 |    5
+  0 |    6
+  0 |    6
+  0 |    6
+  1 |     
+  2 |     
+  3 |     
+  4 |    4
+  5 |    7
+  6 |    1
+  7 |    4
+  8 |    7
+  9 |    1
+(18 rows)
+

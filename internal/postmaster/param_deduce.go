@@ -364,13 +364,16 @@ type analyzedStmt struct {
 	noResult bool
 	// paramRows reports the VALUES of firstRowOnly.
 	paramRows bool
+	casts    map[int]string // castParamTypes, nil if unknown
 	tree     parser.Stmt // if it is still as the parser made it
 }
 
 // returnsNothing reports a statement without a result set: ChoosePortalStrategy
-// makes it a PORTAL_MULTI_QUERY, whatever its rules are.
+// makes it a PORTAL_MULTI_QUERY, whatever its rules are, or DECLARE CURSOR.
 func returnsNothing(stmt parser.Stmt) bool {
 	switch x := stmt.(type) {
+	case *parser.DeclareCursorStmt:
+		return true
 	case *parser.InsertStmt:
 		return len(x.Returning) == 0
 	case *parser.UpdateStmt:
@@ -557,7 +560,7 @@ func prepareParamTypes(ps *parser.PrepareStmt, n int, cat catalog.Catalog, dbOid
 		return nil, nil
 	}
 	types, _, err := deduceParamTypes(ps.Query, cat, dbOid, have, max(n, len(have)), settings)
-	if pe := (*optimizer.PlanError)(nil); errors.As(err, &pe) && strings.HasPrefix(pe.Code, "42") {
+	if pe := (*optimizer.PlanError)(nil); errors.As(err, &pe) && (strings.HasPrefix(pe.Code, "42") || optimizer.IsSetPlacementError(pe)) {
 		return nil, err
 	} else if err != nil {
 		return nil, nil

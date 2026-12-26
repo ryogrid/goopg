@@ -31,7 +31,7 @@ func projectSetSRFCalls(ps *optimizer.ProjectSet, reg *subPlanReg, qualify bool)
 	text := func(calls map[int]*optimizer.FuncCall) map[int]string {
 		out := map[int]string{}
 		for i, fc := range calls {
-			out[i] = formatExprQual(fc, reg, qualify)
+			out[i] = formatExprQual(nameSetsBelow(ps, fc, reg, qualify), reg, qualify)
 		}
 		return out
 	}
@@ -74,7 +74,7 @@ func projectSetVerboseLists(ps *optimizer.ProjectSet, reg *subPlanReg, qualify b
 					return displayColumn(c, "("+txt+")", reg)
 				}
 			}
-			return nil
+			return setBelow(ps, c, reg, qualify)
 		})
 		if !ok {
 			cloned = e
@@ -159,7 +159,33 @@ func otherExprText(ps *optimizer.ProjectSet, i int, reg *subPlanReg, qualify boo
 			}
 		}
 	}
-	return formatExprQual(e, reg, qualify)
+	return formatExprQual(nameSetsBelow(ps, e, reg, qualify), reg, qualify)
+}
+
+// setBelow is what c prints as if it is a set that the ProjectSet below ps computes.
+func setBelow(ps *optimizer.ProjectSet, c *optimizer.ColumnRef, reg *subPlanReg, qualify bool) optimizer.Expr {
+	below := ps.SetsBelow()
+	if below == nil {
+		return nil
+	}
+	columns, _ := below.SetCalls()
+	if columns[c.Index] == nil {
+		return nil
+	}
+	return displayColumn(c, "("+formatExprQual(nameSetsBelow(below, columns[c.Index], reg, qualify), reg, qualify)+")", reg)
+}
+
+func nameSetsBelow(ps *optimizer.ProjectSet, e optimizer.Expr, reg *subPlanReg, qualify bool) optimizer.Expr {
+	if ps.SetsBelow() == nil || e == nil {
+		return e
+	}
+	named, ok := optimizer.CloneExprReplacingColumnRefs(e, func(c *optimizer.ColumnRef) optimizer.Expr {
+		return setBelow(ps, c, reg, qualify)
+	})
+	if !ok {
+		return e
+	}
+	return named
 }
 
 // emitSRFResultOutput prints the VERBOSE Output of the Result synthesised

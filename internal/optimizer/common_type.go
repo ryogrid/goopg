@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -342,20 +343,15 @@ func generateSeriesType(args []Expr) string {
 	return "int4"
 }
 
-// checkGenerateSeriesArgs rejects the call function resolution cannot settle:
-// three untyped literals fit both timestamp forms and nothing prefers one.
-func checkGenerateSeriesArgs(args []Expr, pos int) error {
-	if len(args) != 3 {
-		return nil
+// coerceSetFuncArgs chooses the overload of a built-in function that is not planned as
+// a FuncCall, and gives untyped literals among args its types.
+func coerceSetFuncArgs(cat catalog.Catalog, name string, args []Expr, pos int) error {
+	fc := &FuncCall{pos: pos, Args: args}
+	if err := checkBuiltinCall(fc, parser.ObjectName{Name: strings.ToLower(name)}, false, cat); err != nil || fc.Math != nil {
+		return err
 	}
-	for _, a := range args {
-		if _, ok := a.(*StringConst); !ok {
-			return nil
-		}
-	}
-	return &PlanError{Pos: pos, Code: "42725",
-		Message: "function generate_series(unknown, unknown, unknown) is not unique",
-		Hint:    "Could not choose a best candidate function. You might need to add explicit type casts."}
+	copy(args, fc.Args)
+	return nil
 }
 
 // coerceGenerateSeriesLiteral gives a literal argument the parameter's type, as

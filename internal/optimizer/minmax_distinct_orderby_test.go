@@ -38,11 +38,11 @@ func TestRewriteMinMaxAggDistinct(t *testing.T) {
 // add_path's fuzz, and the sorted path's pathkeys win — as in PG).
 func minmaxDistinctInput(t *testing.T, plan Node) Node {
 	t.Helper()
-	switch d := plan.(type) {
+	switch d := minmaxNode(plan).(type) {
 	case *Distinct:
 		return d.Child
 	case *DistinctOn:
-		if s, ok := d.Child.(*Sort); ok {
+		if s, ok := minmaxNode(d.Child).(*Sort); ok {
 			return s.Child
 		}
 		return d.Child
@@ -60,7 +60,7 @@ func TestRewriteMinMaxAggOrderByOrdinal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
-	sort, ok := plan.(*Sort)
+	sort, ok := minmaxNode(plan).(*Sort)
 	if !ok {
 		t.Fatalf("plan root is %T, want *Sort", plan)
 	}
@@ -84,7 +84,7 @@ func TestRewriteMinMaxAggOrderByBareAggregate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
-	sort, ok := plan.(*Sort)
+	sort, ok := minmaxNode(plan).(*Sort)
 	if !ok {
 		t.Fatalf("plan root is %T, want *Sort", plan)
 	}
@@ -108,7 +108,7 @@ func TestRewriteMinMaxAggOrderByExpressionOverAggregate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
-	sort, ok := plan.(*Sort)
+	sort, ok := minmaxNode(plan).(*Sort)
 	if !ok {
 		t.Fatalf("plan root is %T, want *Sort", plan)
 	}
@@ -137,7 +137,7 @@ func TestRewriteMinMaxAggMinOrderByOrdinal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
-	sort, ok := plan.(*Sort)
+	sort, ok := minmaxNode(plan).(*Sort)
 	if !ok {
 		t.Fatalf("plan root is %T, want *Sort", plan)
 	}
@@ -161,53 +161,6 @@ func TestRewriteMinMaxAggMinDistinct(t *testing.T) {
 	digMinMaxInner(t, minmaxDistinctInput(t, plan))
 }
 
-// TestRewriteMinMaxAggOrderByUnresolvedDeclines — escape hatch: an ORDER BY
-// item that is neither an ordinal, the bare aggregate call, nor an
-// expression containing it (here, a DIFFERENT aggregate call, `min(x)`, on an
-// `ORDER BY` for a `max(x)` SELECT target — valid SQL that PostgreSQL accepts
-// by simply evaluating both aggregates over the single output row) must
-// decline the rewrite and fall through to today's non-rewritten Aggregate
-// path, exactly as before S19.
-func TestRewriteMinMaxAggOrderByUnresolvedDeclines(t *testing.T) {
-	cat, _ := minmaxRewriteCatalog(t)
-	plan, err := Plan(parseOne(t, "SELECT max(x) FROM t ORDER BY min(x)"), cat)
-	if err != nil {
-		t.Fatalf("plan: %v", err)
-	}
-	// Must NOT be the InitPlan rewrite shape (Result/Sort over it) — assert
-	// the fallback explicitly, not merely "no crash".
-	if _, ok := plan.(*Result); ok {
-		t.Fatalf("plan root is *Result — rewrite fired despite unresolved ORDER BY item y")
-	}
-	sort, ok := plan.(*Sort)
-	if ok {
-		if _, isResult := sort.Child.(*Result); isResult {
-			t.Fatalf("plan is Sort over *Result — rewrite fired despite unresolved ORDER BY item y")
-		}
-	}
-	// The un-rewritten path is Project(Sort(Aggregate(...))) or similar —
-	// assert an Aggregate node is present somewhere, proving the Aggregate
-	// path (not InitPlan) executed.
-	if !planContainsAggregate(plan) {
-		t.Fatalf("plan has no *Aggregate node; want the ordinary Aggregate path")
-	}
-}
-
-// TestRewriteMinMaxAggDistinctOnDeclines — escape hatch: DISTINCT ON is not
-// plain SELECT DISTINCT and must decline the rewrite, even when its key
-// matches the sole aggregate (so it would otherwise be eligible under the
-// bare-column DISTINCT gate).
-func TestRewriteMinMaxAggDistinctOnDeclines(t *testing.T) {
-	cat, _ := minmaxRewriteCatalog(t)
-	plan, err := Plan(parseOne(t, "SELECT DISTINCT ON (max(x)) max(x) FROM t"), cat)
-	if err != nil {
-		t.Fatalf("plan: %v", err)
-	}
-	if !planContainsAggregate(plan) {
-		t.Fatalf("plan has no *Aggregate node; want the ordinary Aggregate path (DISTINCT ON must decline the rewrite)")
-	}
-}
-
 // TestRewriteMinMaxAggMultiTargetProjectSet — M0148-0001c slice (b):
 // `select max(x), generate_series(1,3) as g from t order by g desc`
 // (aggregates.sql, expected block at
@@ -226,7 +179,7 @@ func TestRewriteMinMaxAggMultiTargetProjectSet(t *testing.T) {
 	if planContainsAggregate(plan) {
 		t.Fatalf("plan holds an *Aggregate; want the min/max rewrite (Sort → ProjectSet → Result):\n%s", planShapeString(plan))
 	}
-	sort, ok := plan.(*Sort)
+	sort, ok := minmaxNode(plan).(*Sort)
 	if !ok {
 		t.Fatalf("plan root is %T, want *Sort", plan)
 	}
@@ -236,7 +189,7 @@ func TestRewriteMinMaxAggMultiTargetProjectSet(t *testing.T) {
 	if cr, isCol := sort.Keys[0].Expr.(*ColumnRef); !isCol || cr.Index != 1 || cr.Name != "g" {
 		t.Fatalf("Sort key = %#v, want ColumnRef(g) at index 1 (the SRF slot)", sort.Keys[0].Expr)
 	}
-	ps, ok := sort.Child.(*ProjectSet)
+	ps, ok := minmaxNode(sort.Child).(*ProjectSet)
 	if !ok {
 		t.Fatalf("Sort child is %T, want *ProjectSet", sort.Child)
 	}
@@ -249,7 +202,7 @@ func TestRewriteMinMaxAggMultiTargetProjectSet(t *testing.T) {
 	if cr, isCol := ps.OtherExprs[0].(*ColumnRef); !isCol || cr.Index != 0 || cr.Name != "max" {
 		t.Fatalf("agg passthrough = %#v, want ColumnRef(max) at index 0 (the Result row)", ps.OtherExprs[0])
 	}
-	res, ok := ps.Child.(*Result)
+	res, ok := minmaxNode(ps.Child).(*Result)
 	if !ok {
 		t.Fatalf("ProjectSet child is %T, want *Result", ps.Child)
 	}
@@ -289,7 +242,7 @@ func TestRewriteMinMaxAggMultiInitPlans(t *testing.T) {
 	if planContainsAggregate(plan) {
 		t.Fatalf("plan holds an *Aggregate; want the multi-InitPlan rewrite:\n%s", planShapeString(plan))
 	}
-	res, ok := plan.(*Result)
+	res, ok := minmaxNode(plan).(*Result)
 	if !ok {
 		t.Fatalf("plan root is %T, want *Result", plan)
 	}
@@ -324,27 +277,28 @@ func TestRewriteMinMaxAggMultiInitPlans(t *testing.T) {
 	}
 }
 
-// TestRewriteMinMaxAggMultiTargetDeclines — slice (b)/(c) scope bounds
-// (deferral ledger): the rewrite stays bounded to strict min/max aggs and
-// jointree-surviving extras. An aggregate extra, a non-generate_series SRF
-// extra, a relation-Var extra, an expression mixing two min/max aggs, and an
-// ordinal ORDER BY over a multi-target tlist all keep the ordinary Aggregate
-// path. (`min(x), max(x)` left this list in slice (c): it lands as the
-// multi-InitPlan rewrite above.)
-func TestRewriteMinMaxAggMultiTargetDeclines(t *testing.T) {
+// TestMinMaxPlanAnywhere: planagg.c looks at the aggregates of the query, not at
+// where they stand, and one that is not min or max keeps the Aggregate. The plans
+// are in testport/testdata/selectitems/minmax_expressions.sql.
+func TestMinMaxPlanAnywhere(t *testing.T) {
 	cat, _ := minmaxRewriteCatalog(t)
-	for _, q := range []string{
-		"SELECT max(x), count(*) FROM t",                             // aggregate extra
-		"SELECT max(x), unnest(ARRAY[1,2]) FROM t",                   // SRF kind we do not zip
-		"SELECT min(x) + max(x) FROM t",                              // no bare min/max tlist entry
-		"SELECT max(x), generate_series(1,3) AS g FROM t ORDER BY 1", // ordinal over multi-target
+	for q, aggregate := range map[string]bool{
+		"SELECT max(x), count(*) FROM t":                             true,
+		"SELECT max(x) FILTER (WHERE y > 1) FROM t":                  true,
+		"SELECT max(x) FROM t GROUP BY y":                            true,
+		"SELECT max(x) FROM t ORDER BY min(x)":                       false,
+		"SELECT DISTINCT ON (max(x)) max(x) FROM t":                  false,
+		"SELECT max(x), unnest(ARRAY[1,2]) FROM t":                   false,
+		"SELECT min(x) + max(x) FROM t":                              false,
+		"SELECT max(x), generate_series(1,3) AS g FROM t ORDER BY 1": false,
+		"SELECT 1 FROM t HAVING max(x) > 3":                          false,
 	} {
 		plan, err := Plan(parseOne(t, q), cat)
 		if err != nil {
 			t.Fatalf("%s: plan: %v", q, err)
 		}
-		if !planContainsAggregate(plan) {
-			t.Errorf("%s: want the ordinary Aggregate path (scope bound), got:\n%s", q, planShapeString(plan))
+		if planContainsAggregate(plan) != aggregate {
+			t.Errorf("%s: want an Aggregate: %v, got:\n%s", q, aggregate, planShapeString(plan))
 		}
 	}
 }

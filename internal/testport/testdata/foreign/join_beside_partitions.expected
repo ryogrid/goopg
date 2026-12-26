@@ -1,0 +1,62 @@
+-- The members of a partitioned table count their columns from 0, whatever the place of
+-- the table in the FROM clause is, and the foreign join below has no plan for b alone.
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$begin execute format('create server s foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); end$$;
+DO
+create user mapping for current_user server s options (user 'postgres');
+CREATE USER MAPPING
+create table r (id int, k int, s text);
+CREATE TABLE
+create table d (k int, n int, s text) partition by list (k);
+CREATE TABLE
+create table d1 partition of d for values in (0, 1);
+CREATE TABLE
+create table d2 partition of d default;
+CREATE TABLE
+create index on d (k);
+CREATE INDEX
+insert into r select i, i % 4, 't' || i % 3 from generate_series(1, 12) i;
+INSERT 0 12
+insert into d select i % 4, i, 't' || i % 5 from generate_series(1, 12) i;
+INSERT 0 12
+create foreign table b (id int, k int, s text) server s options (table_name 'r');
+CREATE FOREIGN TABLE
+select t1.id, t1.s, t2.n, t3.k from b t1 join d t2 on t1.id = t2.k join b t3 on t1.id = t3.id order by 1, 2, 3, 4;
+ id | s  | n  | k 
+----+----+----+---
+  1 | t1 |  1 | 1
+  1 | t1 |  5 | 1
+  1 | t1 |  9 | 1
+  2 | t2 |  2 | 2
+  2 | t2 |  6 | 2
+  2 | t2 | 10 | 2
+  3 | t0 |  3 | 3
+  3 | t0 |  7 | 3
+  3 | t0 | 11 | 3
+(9 rows)
+
+select count(*) from d t0 where t0.s in (select t1.s from b t1 join d t2 on t1.id = t2.k join d t4 on t1.s = t4.s join b t3 on t1.id = t3.id);
+ count 
+-------
+     8
+(1 row)
+
+set enable_hashjoin = off;
+SET
+set enable_mergejoin = off;
+SET
+select t1.id, t1.s, t2.n, t3.k from b t1 join b t3 on t1.id = t3.id and t1.k < t3.k + 1 join d t2 on t1.id = t2.k order by 1, 2, 3, 4;
+ id | s  | n  | k 
+----+----+----+---
+  1 | t1 |  1 | 1
+  1 | t1 |  5 | 1
+  1 | t1 |  9 | 1
+  2 | t2 |  2 | 2
+  2 | t2 |  6 | 2
+  2 | t2 | 10 | 2
+  3 | t0 |  3 | 3
+  3 | t0 |  7 | 3
+  3 | t0 | 11 | 3
+(9 rows)
+

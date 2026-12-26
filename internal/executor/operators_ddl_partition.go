@@ -60,11 +60,10 @@ func validateDefaultExpr(e parser.Expr, pos int, ctx *Context) error {
 		}
 		// Check catalog for user-defined SRFs.
 		if rs := routineRegistry(ctx); rs != nil {
-			for _, r := range rs.LookupByName(v.Name) {
-				if r.ReturnsSet {
-					return &ExecError{Code: "0A000", Pos: v.Pos(),
-						Message: "set-returning functions are not allowed in DEFAULT expressions"}
-				}
+			// bindDefault refuses the others.
+			if rs := rs.LookupByName(v.Name); len(rs) > 0 && !slices.ContainsFunc(rs, func(r *catalog.Routine) bool { return !r.ReturnsSet }) {
+				return &ExecError{Code: "0A000", Pos: v.Pos(),
+					Message: "set-returning functions are not allowed in DEFAULT expressions"}
 			}
 		}
 	case *parser.SubqueryExpr, *parser.ExistsExpr, *parser.ArraySubqueryExpr:
@@ -333,6 +332,9 @@ func validatePartKeyExpr(e parser.Expr, pos int, keyColNum int, ctx *Context) er
 		return err
 	}
 	if !anyColumnRef(reflect.ValueOf(e), func(*parser.ColumnRef) bool { return true }) {
+		if x, err := optimizer.ResolveExprOver(e, ctxPlanCatalog(ctx), "", nil, nil); err == nil && optimizer.SetCall(x, ctxPlanCatalog(ctx)) != nil {
+			return &ExecError{Code: "0A000", Message: "set-returning functions are not allowed in partition key expressions"}
+		}
 		return &ExecError{Code: "42P17", Pos: pos, Message: "cannot use constant expression as partition key"}
 	}
 	return nil
@@ -376,11 +378,10 @@ func validatePartKeyExprInner(e parser.Expr, pos int, keyColNum int, ctx *Contex
 		var routines []*catalog.Routine
 		if rs := routineRegistry(ctx); rs != nil {
 			routines = rs.LookupByName(v.Name)
-			for _, r := range routines {
-				if r.ReturnsSet {
-					return &ExecError{Code: "0A000", Pos: pos,
-						Message: "set-returning functions are not allowed in partition key expressions"}
-				}
+			// bindPartitionKey refuses the others.
+			if len(routines) > 0 && !slices.ContainsFunc(routines, func(r *catalog.Routine) bool { return !r.ReturnsSet }) {
+				return &ExecError{Code: "0A000", Pos: pos,
+					Message: "set-returning functions are not allowed in partition key expressions"}
 			}
 		}
 		// The volatility test itself is ComputePartitionAttrs' half of the same

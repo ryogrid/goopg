@@ -122,7 +122,9 @@ func newTestGather(nWorkers int, mk func(*instrumenter) (Operator, error)) (*gat
 	child := &scriptedOp{schema: schema}
 	p := optimizer.NewGather(0, &stubPlanNode{schema: schema}, nWorkers)
 	_ = child
-	return newGatherOp(p, mk), p
+	g := newGatherOp(p, mk)
+	g.scripted = true
+	return g, p
 }
 
 // stubPlanNode stands in for a partial plan subtree; gatherOp only reads its

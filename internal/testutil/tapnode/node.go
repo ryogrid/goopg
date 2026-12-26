@@ -88,6 +88,10 @@ func ModulesBinDir(t testing.TB, repo string) string {
 	return bin
 }
 
+// retryInterval is what Cluster.pm gives every node: a standby is connected again
+// soon after its primary has started.
+const retryInterval = "wal_retrieve_retry_interval = '500ms'"
+
 // NewGoopg is Cluster.pm's new() + init() for a goopg node. The cluster is
 // durable (synchronous initdb and fsync on), because ported recovery tests
 // assert the durable path itself (test-gate-speedups/02 §4). It is stopped
@@ -100,6 +104,7 @@ func NewGoopg(t testing.TB, repo, name string, initArgs ...string) *Node {
 	if err := n.g.Init(); err != nil {
 		t.Fatalf("tapnode %s: init: %v", name, err)
 	}
+	n.AppendConf(retryInterval)
 	return n
 }
 
