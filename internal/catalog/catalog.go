@@ -23529,6 +23529,9 @@ func (c *InMemory) DropRangeTypeDuringRecovery(name string) {
 func (c *InMemory) LookupCompositeTypeFields(name string, dbOid ...uint32) []CompositeField {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if len(c.compositeTypes) == 0 && len(c.compositeTypeFields) == 0 {
+		return nil
+	}
 	dbOid = c.databaseOr(dbOid)
 	bare, ns, ok := c.typeNameLocked(name, dbOid)
 	if !ok || ns != 0 && c.compositeTypeLocked(name, dbOid) == nil {
