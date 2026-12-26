@@ -21,7 +21,9 @@ type recordResult struct {
 	in     *ForeignInput
 	from   []catalog.Column // the columns of the query of a SQL function
 	single bool             // from is one column that holds the record
-	rows   []Row
+	out    *tupleStore
+
+	composite bool // of plpgsqlFrame.returns
 }
 
 func (ctx *Context) takeRecordResult() *recordResult {
@@ -34,10 +36,9 @@ func (ctx *Context) takeRecordResult() *recordResult {
 }
 
 // callRecordFunction is ExecMakeTableFunctionResult for a function that returns
-// record.
-func callRecordFunction(ctx *Context, r *catalog.Routine, args []Datum, cols []catalog.Column, pos int) ([]Row, error) {
-	rec := &recordResult{cols: cols, in: newForeignRowInput(ctx, cols)}
-	var err error
+// record. It adds the rows to out, of which the first n are the result.
+func callRecordFunction(ctx *Context, r *catalog.Routine, args []Datum, cols []catalog.Column, pos int, out *tupleStore) (n int, err error) {
+	rec := &recordResult{cols: cols, in: newForeignRowInput(ctx, cols), out: out}
 	switch {
 	case r.OID == 0 && r.Language == "internal":
 		err = jsonToRecord(ctx, rec, r.Name, args[0])
@@ -52,26 +53,25 @@ func callRecordFunction(ctx *Context, r *catalog.Routine, args []Datum, cols []c
 		}
 	case r.ReturnsSet && r.Language == "plpgsql":
 		ctx.recordResult = rec
-		_, err = evalPLpgSQLFunctionSetof(r, args, ctx, pos)
+		err = evalPLpgSQLFunctionSetof(r, args, ctx, pos, out)
 	case r.Language == "plpgsql":
 		ctx.recordResult = rec
 		_, err = executeStoredRoutine(r, args, ctx, pos)
 	default:
 		ctx.recordResult = rec
-		_, err = evalSQLFunctionSetof(r, args, ctx, pos)
+		err = evalSQLFunctionSetof(r, args, ctx, pos, out)
 	}
 	ctx.recordResult = nil
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	switch {
-	case r.ReturnsSet:
-	case len(rec.rows) == 0:
-		rec.rows = []Row{make(Row, len(cols))}
-	default:
-		rec.rows = rec.rows[:1]
+	if r.ReturnsSet {
+		return out.count, nil
 	}
-	return rec.rows, nil
+	if out.count == 0 {
+		err = out.append(make(Row, len(cols)))
+	}
+	return 1, err
 }
 
 // addRow adds a row whose values have the types of the columns or are text.
@@ -86,8 +86,7 @@ func (rec *recordResult) addRow(row Row) error {
 			return err
 		}
 	}
-	rec.rows = append(rec.rows, out)
-	return nil
+	return rec.out.append(out)
 }
 
 // recordCountError is the error of tupledesc_match.
@@ -192,8 +191,7 @@ func (rec *recordResult) addQueryRow(row Row) error {
 		return rec.addRow(row)
 	}
 	if row[0].IsNull() {
-		rec.rows = append(rec.rows, make(Row, len(rec.cols)))
-		return nil
+		return rec.out.append(make(Row, len(rec.cols)))
 	}
 	return rec.addText(row[0].StringValue())
 }
@@ -222,8 +220,7 @@ func (rec *recordResult) checkRow(ctx *Context, from []catalog.Column, msg strin
 // addValue adds the record that a PL/pgSQL expression has given.
 func (rec *recordResult) addValue(ctx *Context, v Datum) error {
 	if v.IsNull() {
-		rec.rows = append(rec.rows, make(Row, len(rec.cols)))
-		return nil
+		return rec.out.append(make(Row, len(rec.cols)))
 	}
 	return rec.addText(v.StringValue())
 }
@@ -248,11 +245,17 @@ func (f *plpgsqlFrame) returnedRow(ctx *Context, r *catalog.Routine, e parser.Ex
 		return NullDatum, false, nil
 	}
 	if rec == nil {
-		cols, ok := catalog.CompositeColumns(ctxPlanCatalogBase(ctx), r.ReturnType)
-		if !ok {
+		if r.ReturnType.RowTypeOID == 0 && builtinCell(r.ReturnType.Name) &&
+			len(ctxPlanCatalogBase(ctx).LookupCompositeTypeFields(r.ReturnType.Name)) == 0 {
 			return NullDatum, false, nil
 		}
-		rec = &recordResult{cols: cols}
+		if f.returns == nil {
+			f.returns = &recordResult{}
+			f.returns.cols, f.returns.composite = catalog.CompositeColumns(ctxPlanCatalogBase(ctx), r.ReturnType)
+		}
+		if rec = f.returns; !rec.composite {
+			return NullDatum, false, nil
+		}
 	}
 	nullRow := func() Datum { // what tuplestore_puttuple gets for a NULL
 		n := 0
@@ -652,7 +655,7 @@ func jsonToRecord(ctx *Context, rec *recordResult, fn string, arg Datum) error {
 	if !strings.HasSuffix(fn, "set") {
 		row, err := populateRecord(ctx, rec.cols, v)
 		if err == nil {
-			rec.rows = append(rec.rows, row)
+			err = rec.out.append(row)
 		}
 		return err
 	}
@@ -672,7 +675,9 @@ func jsonToRecord(ctx *Context, rec *recordResult, fn string, arg Datum) error {
 		if err != nil {
 			return err
 		}
-		rec.rows = append(rec.rows, row)
+		if err := rec.out.append(row); err != nil {
+			return err
+		}
 	}
 	return nil
 }

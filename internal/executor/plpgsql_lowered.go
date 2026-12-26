@@ -38,7 +38,9 @@ func (f *plpgsqlFrame) lowered(e parser.Expr) (optimizer.Expr, error) {
 	if f.evaluated++; err != nil || f.evaluated <= cacheAfter {
 		return n, err
 	}
-	if _, operator := e.(*parser.BinaryOp); !operator { // others are cheap to lower, or not kept
+	switch e.(type) {
+	case *parser.BinaryOp, *parser.CastExpr:
+	default: // others are cheap to lower, or not kept
 		return n, nil
 	}
 	l := &loweredExpr{expr: n}
@@ -86,6 +88,13 @@ func (f *plpgsqlFrame) collect(e parser.Expr, l *loweredExpr) bool {
 	case *parser.BinaryOp:
 		l.ops = append(l.ops, x.Op)
 		return f.collect(x.Left, l) && f.collect(x.Right, l)
+	case *parser.CastExpr:
+		// A literal is read when it is lowered. The name of a built-in type means it in
+		// every search path.
+		if lowersToConst(x.Operand) || x.Type.Schema != "" || len(x.Typmods) > 0 || !builtinCell(x.Type.Name) {
+			return false
+		}
+		return f.collect(x.Operand, l)
 	case *parser.ColumnRef:
 		r := loweredRef{name: x.Column}
 		if x.Table != "" {
@@ -100,7 +109,7 @@ func (f *plpgsqlFrame) collect(e parser.Expr, l *loweredExpr) bool {
 			r.slot = r.v.slot
 		}
 		name := f.types[r.slot].Name
-		if name != "text" && catalog.TypeNameToOID(name) == catalog.OIDText {
+		if !builtinCell(name) {
 			return false
 		}
 		r.typ = name
@@ -132,5 +141,25 @@ func (f *plpgsqlFrame) fieldCell(v *plVariable, field string) (int, bool) {
 		return 0, false
 	}
 	t := f.types[slot]
-	return slot, !t.IsArray && (t.Name == "text" || catalog.TypeNameToOID(t.Name) != catalog.OIDText)
+	return slot, !t.IsArray && builtinCell(t.Name)
+}
+
+// builtinCell reports the name of a built-in type.
+func builtinCell(name string) bool {
+	return name == "text" || catalog.TypeNameToOID(name) != catalog.OIDText
+}
+
+// lowersToConst reports an expression without variables.
+func lowersToConst(e parser.Expr) bool {
+	switch x := e.(type) {
+	case *parser.UnaryOp:
+		return lowersToConst(x.Operand)
+	case *parser.BinaryOp:
+		return lowersToConst(x.Left) && lowersToConst(x.Right)
+	case *parser.CastExpr:
+		return lowersToConst(x.Operand)
+	case *parser.ColumnRef:
+		return false
+	}
+	return true
 }
