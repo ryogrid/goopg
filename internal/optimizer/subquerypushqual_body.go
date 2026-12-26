@@ -654,9 +654,17 @@ func (x *qualItem) withQuals(st *planState, scope *rtableScope) (parser.RangeVar
 		}
 		return 0
 	})
+	appendrel := subqueryChainIsSimpleUnionAll(x.body)
+	levels := 1
+	if len(x.arms) > 1 && !appendrel {
+		levels = 2 // an arm of a set operation is below the level of that
+	}
+	conditions := make([]parser.Expr, len(x.pushed))
+	for i, q := range x.pushed {
+		conditions[i] = st.movedInward(q.cond, levels)
+	}
 	ok := true
 	next := 0
-	appendrel := subqueryChainIsSimpleUnionAll(x.body)
 	var rewrite func(s *parser.SelectStmt) *parser.SelectStmt
 	rewrite = func(s *parser.SelectStmt) *parser.SelectStmt {
 		out := *s
@@ -666,9 +674,9 @@ func (x *qualItem) withQuals(st *planState, scope *rtableScope) (parser.RangeVar
 			a := x.arms[next]
 			next++
 			conds, having := splitParserConjuncts(s.Where, nil), splitParserConjuncts(s.Having, nil)
-			for _, q := range x.pushed {
+			for _, cond := range conditions {
 				late := false
-				c, done := substituteParserColumns(q.cond, func(r *parser.ColumnRef) (parser.Expr, bool) {
+				c, done := substituteParserColumns(cond, func(r *parser.ColumnRef) (parser.Expr, bool) {
 					if r.Table != "" && r.Table != x.alias {
 						return r, true // of an outer query
 					}

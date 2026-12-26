@@ -1,6 +1,8 @@
 package optimizer
 
 import (
+	"reflect"
+
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -64,3 +66,47 @@ func (st *planState) planValues(values []valueSublink, cat catalog.Catalog, ps P
 	}
 	return true
 }
+
+// movedInward is c, which has moved into a subquery, with copies of its values that know
+// that the query they belong to is levels further out. The copies have the same plan,
+// so it still runs once.
+func (st *planState) movedInward(c parser.Expr, levels int) parser.Expr {
+	if st == nil || len(st.values) == 0 {
+		return c
+	}
+	out, _ := replaceParserExprs(c, func(e parser.Expr) (parser.Expr, bool, bool) {
+		ref, ok := e.(*parser.ParamRef)
+		if !ok || ref.Number >= 0 {
+			return nil, false, true
+		}
+		moved := shallowExpr(st.values[-ref.Number-1])
+		*moved.(interface{ level() *int }).level() += levels
+		st.values = append(st.values, moved)
+		return parser.NewParamRef(ref.Pos(), -len(st.values)), true, true
+	})
+	return out
+}
+
+func shallowExpr(e Expr) Expr {
+	v := reflect.ValueOf(e)
+	cp := reflect.New(v.Elem().Type())
+	cp.Elem().Set(v.Elem())
+	return cp.Interface().(Expr)
+}
+
+// valueLevel is in the sublinks that planValues makes. outward is the number of query
+// levels between the sublink and the one that it belongs to: PostgreSQL makes the InitPlan
+// of a condition before the condition moves.
+type valueLevel struct{ outward int }
+
+func (v *valueLevel) level() *int { return &v.outward }
+
+func outwardOf(e Expr) int {
+	if v, ok := e.(interface{ level() *int }); ok {
+		return *v.level()
+	}
+	return 0
+}
+
+// MovedInward says that a sublink belongs to a query further out than the one it is in.
+func MovedInward(e Expr) bool { return outwardOf(e) > 0 }

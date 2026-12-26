@@ -499,6 +499,7 @@ type SubqueryExpr struct {
 	// row is compared column by column with the row constructor on the
 	// left, so it yields a row, never a scalar value (P0-E16).
 	RowCompare bool
+	valueLevel
 }
 
 // ArraySubqueryExpr represents ARRAY(SELECT ...) — collects all rows of the
@@ -510,6 +511,7 @@ type ArraySubqueryExpr struct {
 	// ParParam/Args: see InExpr — PARAM_EXEC lowering (D4.1).
 	ParParam []int
 	Args     []Expr
+	valueLevel
 }
 
 // CollateExpr wraps an expression with an explicit collation name for

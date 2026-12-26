@@ -43,12 +43,24 @@ type InitPlanCharge struct {
 	// It sits on the subquery's own top node, which survives the trivial
 	// SubqueryScan strip. P0-E27.
 	partialWall bool
+	// mergedLevels is the number of levels further out whose top was a Subquery Scan
+	// above this node that is gone: their InitPlans are here, too
+	// (clean_up_removed_plan_level).
+	mergedLevels int
 	// elided marks the top node of a subquery whose Subquery Scan is gone.
 	elided bool
 }
 
 func (c *InitPlanCharge) setElided()     { c.elided = true }
 func (c *InitPlanCharge) isElided() bool { return c.elided }
+
+func (c *InitPlanCharge) merged() int { return c.mergedLevels }
+
+// mergeLevel takes over the level of a Subquery Scan above, with its charge.
+func (c *InitPlanCharge) mergeLevel(scan *InitPlanCharge) {
+	c.mergedLevels += 1 + scan.mergedLevels
+	c.initPlanCharge += scan.initPlanCharge
+}
 
 func isElided(n Node) bool {
 	c, ok := n.(interface{ isElided() bool })
@@ -122,33 +134,65 @@ func LevelInitPlansOf(n Node) []SublinkRef {
 	}
 	var out []SublinkRef
 	seen := map[Node]bool{}
-	var walk func(x Node)
-	walk = func(x Node) {
+	claim := func(sl SublinkRef) {
+		if !seen[sl.Plan] {
+			seen[sl.Plan] = true
+			out = append(out, sl)
+		}
+	}
+	noValues, merged := isAppendRelLevel(n), 0
+	if top, ok := n.(initPlanCharger); ok {
+		merged = top.merged()
+	}
+	// inner says that x is of another level, and inside how many levels
+	// are between.
+	var walk func(x Node, inside int, inner bool)
+	walk = func(x Node, inside int, inner bool) {
 		if x == nil {
 			return
 		}
 		if x != n && x != modified {
 			if lt, ok := x.(initPlanCharger); ok && lt.isQueryLevelTop() {
-				return
+				inner = true
+				if !isAppendRelLevel(x) {
+					inside += 1 + lt.merged()
+				}
 			}
 		}
 		for _, sl := range NodeSublinks(x) {
-			if sl.Plan != nil && SublinkIsInitPlan(sl.Expr) && !seen[sl.Plan] {
-				seen[sl.Plan] = true
-				out = append(out, sl)
+			if sl.Plan == nil || !SublinkIsInitPlan(sl.Expr) {
+				continue
+			}
+			if o := outwardOf(sl.Expr); o == 0 && !inner || o > 0 && o >= inside && o <= inside+merged && !noValues {
+				claim(sl)
 			}
 		}
-		switch x.(type) {
-		case *SubqueryScan, *CTEScan:
+		switch x := x.(type) {
+		case *SubqueryScan:
+			if x.Child != nil {
+				walk(chargeTarget(x.Child), inside, true)
+			}
+			return
+		case *CTEScan:
+			if x.Inlined() && x.Child != nil {
+				walk(chargeTarget(x.Child), inside, true)
+			}
 			return
 		}
 		kids, _ := planChildNodes(x)
 		for _, k := range kids {
-			walk(k)
+			walk(k, inside, inner)
 		}
 	}
-	walk(n)
+	walk(n, 0, false)
 	return out
+}
+
+// isAppendRelLevel says that n is the UNION ALL of a subquery. In PostgreSQL that is a part
+// of the level around it, whose arms are the levels.
+func isAppendRelLevel(n Node) bool {
+	x, ok := n.(*SetOp)
+	return ok && x.isLevelTop() && x.IsUnionAllAppendRel()
 }
 
 type initPlanCharger interface {
@@ -158,6 +202,8 @@ type initPlanCharger interface {
 	isLevelTop() bool
 	markQueryLevelTop()
 	isQueryLevelTop() bool
+	merged() int
+	mergeLevel(*InitPlanCharge)
 }
 
 // chargeDerivedLeafLevel charges a derived-table leaf of the join search as
@@ -171,12 +217,21 @@ type initPlanCharger interface {
 // ~16k short, so its top Merge Join started below its own inputs. The mark
 // makes the tail walk charge the leaf as a level too, not again at the top.
 func chargeDerivedLeafLevel(leaf Node) {
-	t, ok := chargeTarget(leaf).(initPlanCharger)
+	c := &initPlanChargeWalk{done: map[Node]bool{}, cteSeen: map[Node]bool{}}
+	target := chargeTarget(leaf)
+	if scan, ok := target.(*SubqueryScan); ok {
+		// The level is below the scan.
+		if u, ok := chargeTarget(scan.Child).(*SetOp); ok {
+			u.markLevelTop()
+		}
+		c.level(scan.Child)
+		return
+	}
+	t, ok := target.(initPlanCharger)
 	if !ok {
 		return
 	}
 	t.markLevelTop()
-	c := &initPlanChargeWalk{done: map[Node]bool{}, cteSeen: map[Node]bool{}}
 	c.level(leaf)
 }
 
@@ -206,7 +261,16 @@ func chargeInitPlans(root Node) {
 		return
 	}
 	c := &initPlanChargeWalk{done: map[Node]bool{}, cteSeen: map[Node]bool{}}
-	c.level(root)
+	raised := c.level(root)
+	if top, ok := chargeTarget(root).(initPlanCharger); ok {
+		counted := map[Node]bool{}
+		for _, r := range raised { // a level can be gone
+			if !counted[r.Plan] {
+				counted[r.Plan] = true
+				top.setInitPlanCharge(top.InitPlanChargeCost() + initPlanCost(r.Expr, r.Plan))
+			}
+		}
+	}
 	// CTE bodies: PG charges each kept CTE to the level whose WITH declared
 	// it. goopg's plan carries no declaring-level marker — EXPLAIN hoists
 	// every `CTE <name>` section to the root for the same reason
@@ -224,6 +288,12 @@ func chargeInitPlans(root Node) {
 	}
 }
 
+// raisedInitPlan is an InitPlan that belongs to a level further out by outward.
+type raisedInitPlan struct {
+	SublinkRef
+	outward int
+}
+
 type initPlanChargeWalk struct {
 	done      map[Node]bool
 	cteSeen   map[Node]bool
@@ -234,16 +304,30 @@ type initPlanChargeWalk struct {
 // initPlanCost over the uncorrelated sublinks hung off the level's own
 // nodes. A sublink's plan, a kept Subquery Scan's subplan and a CTE body
 // are levels of their own, charged first so a parent reads their charged
-// cost.
-func (c *initPlanChargeWalk) level(top Node) {
+// cost. It returns the InitPlans that belong to a level further out.
+func (c *initPlanChargeWalk) level(top Node) (raised []raisedInitPlan) {
 	if top == nil || c.done[top] {
-		return
+		return nil
 	}
 	c.done[top] = true
 	charge := 0.0
 	counted := map[Node]bool{}
 	var walk func(n Node)
 	self := chargeTarget(top)
+	appendRel := isAppendRelLevel(self)
+	take := func(from []raisedInitPlan) {
+		for _, r := range from {
+			if !appendRel {
+				r.outward--
+			}
+			if r.outward > 0 {
+				raised = append(raised, r)
+			} else if !counted[r.Plan] {
+				counted[r.Plan] = true
+				charge += initPlanCost(r.Expr, r.Plan)
+			}
+		}
+	}
 	walk = func(n Node) {
 		if n == nil {
 			return
@@ -251,7 +335,7 @@ func (c *initPlanChargeWalk) level(top Node) {
 		if n != self {
 			if lt, ok := n.(initPlanCharger); ok && lt.isLevelTop() {
 				// A derived table the search priced as its own level.
-				c.level(n)
+				take(c.level(n))
 				return
 			}
 		}
@@ -262,6 +346,10 @@ func (c *initPlanChargeWalk) level(top Node) {
 			c.level(sl.Plan)
 			if r, ok := n.(*Result); ok && r.minmaxCharged && n != self {
 				// Already in the Result's own cost (create_minmaxagg_path).
+				continue
+			}
+			if o := outwardOf(sl.Expr); o > 0 {
+				raised = append(raised, raisedInitPlan{sl, o})
 				continue
 			}
 			if SublinkIsInitPlan(sl.Expr) && !counted[sl.Plan] {
@@ -278,7 +366,10 @@ func (c *initPlanChargeWalk) level(top Node) {
 			walk(x.Body)
 			return
 		case *SubqueryScan:
-			c.level(x.Child)
+			if u, ok := chargeTarget(x.Child).(*SetOp); ok {
+				u.markLevelTop()
+			}
+			take(c.level(x.Child))
 			return
 		case *SetOp:
 			// Each arm of a set operation is a query level of its own
@@ -298,7 +389,7 @@ func (c *initPlanChargeWalk) level(top Node) {
 				if _, link := arm.(*SetOp); link {
 					walk(arm)
 				} else {
-					c.level(arm)
+					take(c.level(arm))
 				}
 			}
 			return
@@ -306,7 +397,7 @@ func (c *initPlanChargeWalk) level(top Node) {
 			if x.Child == nil {
 				return
 			}
-			c.level(x.Child)
+			take(c.level(x.Child))
 			if !x.Inlined() && !c.cteSeen[x.Child] {
 				c.cteSeen[x.Child] = true
 				c.cteBodies = append(c.cteBodies, x.Child)
@@ -323,6 +414,7 @@ func (c *initPlanChargeWalk) level(top Node) {
 		ch.setInitPlanCharge(charge)
 		ch.markQueryLevelTop()
 	}
+	return raised
 }
 
 // chargeTarget is the node a level's charge is recorded on: its top, below
