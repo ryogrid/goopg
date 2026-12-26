@@ -648,6 +648,8 @@ func parallelHashBuildIsClaimable(build *Path) bool {
 	switch partialPathDrivingKind(build) {
 	case PathSeqScan, PathIndexScan:
 		return true
+	case PathSetOp:
+		return build.Kind == PathPartitionwiseAppend
 	}
 	return false
 }
@@ -676,6 +678,18 @@ func partialPathDrivingKind(p *Path) PathKind {
 		// offers a partial bitmap path yet; the arm is here so that when one
 		// does, it is admitted by a decision rather than by a default.
 		return PathBitmapHeapScan
+	case PathPartitionwiseAppend:
+		// addPartitionPartialPaths: the scans of the members, or members that one
+		// participant runs whole. The plan is a chain of SetOps.
+		if p.ParallelWorkers <= 0 || p.RequiredOuter != 0 || len(p.Children) < 2 {
+			return PathPrebuilt
+		}
+		for _, c := range p.Children {
+			if c == nil || !c.ParallelSafe {
+				return PathPrebuilt
+			}
+		}
+		return PathSetOp
 	case PathSetOp:
 		// M0140-0006c. Unlike a join (partial through ONE side, the other
 		// prebuilt/shared once), a partial SetOp streams BOTH branches

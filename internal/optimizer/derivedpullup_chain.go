@@ -773,7 +773,7 @@ func (p *chainPullup) subquery(rv parser.RangeVar, owner *derivedPullupCandidate
 		return fail()
 	}
 	if parserExprHasNode(reflect.ValueOf(body.Where), 0, parserNodeIsSelect) &&
-		(at.full || relationsWritten(p.query) > defaultCollapseLimits().joinCollapseLimit) {
+		(at.full || relationsWritten(p.query) > collapseLimitsOf(mustPlanState(cat).settings).joinCollapseLimit) {
 		// The join list of the statement has parts then, and a sublink can only go
 		// to the last one (pullUpSublinksIntoJointree).
 		return fail()

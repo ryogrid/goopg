@@ -1262,10 +1262,9 @@ func columnStatsTarget(col *catalog.Column, tableTarget int) (target int, ok boo
 //   - otherwise: the Haas-Stokes Duj1 estimator n*d / (n - f1 + f1*n/N),
 //     clamped to [d, N]. f1 is the number of values seen exactly once.
 //
-// goopg has no `toowide_cnt` (no width-truncated sample values), so upstream's
-// toowide terms are constant-folded to zero.
-func ndistinctEstimate(sampleDistinct, nmultiple, nonNull int, nullFrac float64, totalRows int64) float64 {
-	if sampleDistinct == 0 || nonNull == 0 {
+// tooWide values, which the statistics leave out, count as distinct ones.
+func ndistinctEstimate(sampleDistinct, nmultiple, nonNull, tooWide int, nullFrac float64, totalRows int64) float64 {
+	if nonNull == 0 {
 		return 0
 	}
 	// N: the relation's non-NULL row count. Upstream's
@@ -1275,7 +1274,7 @@ func ndistinctEstimate(sampleDistinct, nmultiple, nonNull int, nullFrac float64,
 		// No measured row count (the test-only wrapper, or a relation whose
 		// scan produced no count). Fall back to the sample's own distinct
 		// count — the pre-M0127 behaviour, which is at least a lower bound.
-		return float64(sampleDistinct)
+		return float64(sampleDistinct + tooWide)
 	}
 
 	switch {
@@ -1283,13 +1282,13 @@ func ndistinctEstimate(sampleDistinct, nmultiple, nonNull int, nullFrac float64,
 		// Unique column: upstream stores -1.0 * (1 - nullfrac), i.e. one
 		// distinct value per non-NULL row.
 		return N
-	case nmultiple == sampleDistinct:
+	case tooWide == 0 && nmultiple == sampleDistinct:
 		// Every sampled value repeated — the column's whole value set is in
 		// the sample.
 		return float64(sampleDistinct)
 	}
 
-	f1 := float64(sampleDistinct - nmultiple)
+	f1 := float64(sampleDistinct - nmultiple + tooWide)
 	d := f1 + float64(nmultiple)
 	// n = samplerows - null_cnt, which is exactly the non-NULL sample count.
 	n := float64(nonNull)
@@ -1309,6 +1308,10 @@ func ndistinctEstimate(sampleDistinct, nmultiple, nonNull int, nullFrac float64,
 	}
 	return math.Floor(est + 0.5)
 }
+
+// analyzeWidthThreshold is WIDTH_THRESHOLD: a value of more bytes, with the header
+// of a varlena, counts for the width and the number of distinct values only.
+const analyzeWidthThreshold = 1024
 
 // computeColumnStats derives the per-column NDistinct / NullFrac
 // / MCV / Histogram from the sample. Mirrors the bookkeeping in
@@ -1422,7 +1425,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		stats.AvgWidth = float64(typLen)
 	}
 
-	var nullCount, nonNull int
+	var nullCount, nonNull, tooWide int
 	var totalPayloadWidth int64
 
 	// Correlation data: PG's compute_scalar_stats (analyze.c:2853-2890)
@@ -1454,6 +1457,10 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 		}
 		nonNull++
 		totalPayloadWidth += int64(analyzeVarsizeAny(d))
+		if !fixedWidth && datumVariablePayloadWidth(d)+4 > analyzeWidthThreshold {
+			tooWide++
+			continue
+		}
 		// The index in values is the contiguous non-null index (PG's `tupno`), not
 		// the raw sample offset — see the comment above.
 		values = append(values, d)
@@ -1474,6 +1481,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	if nonNull == 0 {
 		return stats
 	}
+	// Without a value to sort, nothing is repeated: the column is taken as unique.
 	groups, corrXYSum, orderable := groupStatValues(values, colType, dsCtx)
 
 	// Number of sampled values seen more than once — upstream's `nmultiple`
@@ -1485,7 +1493,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 			nmultiple++
 		}
 	}
-	ndAbs := ndistinctEstimate(len(groups), nmultiple, nonNull, stats.NullFrac, totalRows)
+	ndAbs := ndistinctEstimate(len(groups), nmultiple, nonNull, tooWide, stats.NullFrac, totalRows)
 	stats.NDistinct = int64(ndAbs + 0.5)
 	if totalRows > 0 {
 		stats.NDistinctFrac = ndAbs / float64(totalRows)
@@ -1503,8 +1511,8 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	// sum(x^2)=sum(y^2)=n*(n-1)*(2n-1)/6, so the coefficient reduces to
 	//   corr = (n * Σxy - Σx²) / (n * Σx² - Σx²)
 	// where Σxy is the sum of original_position[i] * sorted_position[i].
-	if orderable && nonNull > 1 {
-		n := float64(nonNull)
+	if orderable && len(values) > 1 {
+		n := float64(len(values))
 		corrXSum := (n - 1.0) * n / 2.0
 		corrX2Sum := (n - 1.0) * n * (2.0*n - 1.0) / 6.0
 		denom := n*corrX2Sum - corrXSum*corrXSum
@@ -1582,7 +1590,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 	// signed convention flips negative once the 10% row-count switch fires
 	// (see catalog.ColumnStats.StaDistinct), which the plain `len(buckets)`
 	// check never consulted at all.
-	completeAndFits := nmultiple == len(buckets) && len(buckets) <= statsTarget && stats.StaDistinct() > 0
+	completeAndFits := nmultiple == len(buckets) && tooWide == 0 && len(buckets) <= statsTarget && stats.StaDistinct() > 0
 	if !completeAndFits {
 		// M0138-0004: upstream's `track[]` array is sized `num_mcv =
 		// attstattarget` and only ever gains an entry for a multiply-occurring
@@ -1600,10 +1608,7 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 			for i := 0; i < mcvCount; i++ {
 				counts[i] = buckets[i].count
 			}
-			// staDistinct here is the absolute distinct count this sample implies;
-			// analyzeMCVList accepts PG's signed convention and this is the
-			// positive form.
-			mcvCount = analyzeMCVList(counts, mcvCount, float64(len(buckets)),
+			mcvCount = analyzeMCVList(counts, mcvCount, ndAbs,
 				stats.NullFrac, len(sample), float64(totalRows))
 		}
 	}
@@ -1689,6 +1694,9 @@ func computeColumnStats(sample []Row, colIdx int, statsTarget int, totalRows int
 // MCVs with equal counts and the histogram follow from the ranks of the groups. Without an
 // order of the values the ranks are those of the positions in the sample.
 func groupStatValues(values []Datum, colType catalog.Type, ctx *Context) (groups []statGroup, positions float64, orderable bool) {
+	if len(values) == 0 {
+		return nil, 0, false
+	}
 	if keys, texts, ok := statKeys(values, colType); ok {
 		groups = sortStatKeys(values, keys, texts)
 		for sortedPos, k := range keys {

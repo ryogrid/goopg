@@ -130,6 +130,8 @@ type PlannerSettings struct {
 	// channels are P2-02's remainder, and the post-pass half retires with
 	// C-19h.
 	EnableGatherMerge bool
+	// EnableParallelAppend is enable_parallel_append.
+	EnableParallelAppend bool
 
 	// TimeZone and DateStyle are the session's GUCs. A date/time literal is
 	// read when the statement is planned, as PG reads it at parse time, so
@@ -156,6 +158,8 @@ type PlannerSettings struct {
 	EnablePresortedAggregate bool
 	Geqo                     bool
 	GeqoThreshold            int
+	// FromCollapseLimit and JoinCollapseLimit bound the parts of the join list.
+	FromCollapseLimit, JoinCollapseLimit int
 
 	// The GEQO tuning knobs. take2 P3-10. All five were registered GUCs that
 	// reached nothing: geqoSearch ran at a hard-coded effort of 5, generations
@@ -337,6 +341,8 @@ func DefaultPlannerSettings() PlannerSettings {
 		EnableBitmapScan: true,
 		EnableTidScan:    true,
 		EnableGatherMerge: true,
+
+		EnableParallelAppend: true,
 		EnableMemoize:   true,
 		EnablePartitionPruning:  true,
 		EnableAsyncAppend: true,
@@ -351,6 +357,8 @@ func DefaultPlannerSettings() PlannerSettings {
 		GeqoSelectionBias:        2.0, // DEFAULT_GEQO_SELECTION_BIAS
 		GeqoSeed:                 0,
 		GeqoThreshold:            GeqoThreshold(),
+		FromCollapseLimit:        defaultFromCollapseLimit,
+		JoinCollapseLimit:        defaultJoinCollapseLimit,
 		SeqPageCost:        cp.seqPageCost,
 		RandomPageCost:     cp.randomPageCost,
 		CPUTupleCost:       cp.cpuTupleCost,
@@ -409,6 +417,8 @@ func (ps PlannerSettings) costParams() costParams {
 		enableBitmapScan: ps.EnableBitmapScan,
 		enableTidScan:    ps.EnableTidScan,
 		enableGatherMerge: ps.EnableGatherMerge,
+
+		enableParallelAppend: ps.EnableParallelAppend,
 		enableMemoize:   ps.EnableMemoize,
 		enablePartitionwiseJoin: ps.EnablePartitionwiseJoin && !ps.KeepAppendRelsWhole,
 		enablePartitionwiseAggregate: ps.EnablePartitionwiseAggregate && !ps.KeepAppendRelsWhole,

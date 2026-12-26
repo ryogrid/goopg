@@ -1434,38 +1434,20 @@ func cheapestRunnableSetOpBranchPartial(branch *RelOptInfo) *Path {
 	return nil
 }
 
-// appendNonPartialCost is `append_nonpartial_cost` (costsize.c:2168-2243)
-// specialised to goopg's two-child shape: a greedy LPT scheduling simulation
-// over min(workers, n) buckets — each non-partial child (PG walks them in
-// descending cost, irrelevant at n <= 2) is assigned to the currently
-// lightest bucket, and the answer is the heaviest bucket, i.e. the makespan
-// of running the claimed-whole branches concurrently. With one child it is
-// its total cost; with two children and workers >= 2 it is max(left, right);
-// with fewer workers than children it degenerates to a single bucket's sum.
+// appendNonPartialCost is append_nonpartial_cost: the time after which the workers
+// have run the paths whole, if each takes the next one of npCosts, which descend.
 func appendNonPartialCost(npCosts []float64, workers int) float64 {
-	n := len(npCosts)
-	if n == 0 {
+	if len(npCosts) == 0 {
 		return 0
 	}
-	buckets := workers
-	if n < buckets {
-		buckets = n
+	n := min(max(workers, 1), len(npCosts))
+	busy := slices.Clone(npCosts[:n])
+	at := n - 1
+	for _, c := range npCosts[n:] {
+		busy[at] += c
+		at = slices.Index(busy, slices.Min(busy))
 	}
-	if buckets <= 1 {
-		sum := 0.0
-		for _, c := range npCosts {
-			sum += c
-		}
-		return sum
-	}
-	// buckets >= 2 and n <= 2: each child gets its own bucket.
-	max := npCosts[0]
-	for _, c := range npCosts[1:] {
-		if c > max {
-			max = c
-		}
-	}
-	return max
+	return slices.Max(busy)
 }
 
 // swapIntersectInputs is generate_nonunion_paths' input swap (prepunion.c):

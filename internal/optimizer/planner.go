@@ -5506,7 +5506,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 	// pin has no item to carry one, and losing its ordering constraint would
 	// let the search reorder across the outer join. See
 	// `deconstructJointreeScopedSJI`.
-	rctx.joinlist, rctx.joinInfoList = deconstructJointreeScopedSJI(items, defaultCollapseLimits(), newSjiScope(items, cat))
+	rctx.joinlist, rctx.joinInfoList = deconstructJointreeScopedSJI(items, collapseLimitsOf(rctx.settings), newSjiScope(items, cat))
 	// M0145-0005 slice 3: pin the table to the exact chain it was built
 	// beside — the seam consumes it only while `jtScope.root == chain`,
 	// so a pre-search rewrite that grafts a different root (the S5a

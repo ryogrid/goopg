@@ -252,7 +252,7 @@ func searchAboveFrom(node Node, pred Expr, ctx *resolveContext, cat catalog.Cata
 	above := *pu
 	above.base, above.outerQuals, above.refused = 1, nil, nil
 	ctx.bindings = []rangeBinding{{table: &catalog.Table{Name: "", Columns: cols}}}
-	ctx.joinlist, _ = foldPulledBodyLeaves(joinlist{leafItem(0)}, 1, pu.bodies, defaultCollapseLimits().joinCollapseLimit)
+	ctx.joinlist, _ = foldPulledBodyLeaves(joinlist{leafItem(0)}, 1, pu.bodies, collapseLimitsOf(ctx.settings).joinCollapseLimit)
 	ctx.joinInfoList, ctx.jtPullup, ctx.opaqueFrom = nil, &above, true
 	searched, residual, used := tryPGShapedJoinSearch(from, combineAnd(pulled), ctx, cat)
 	if !used {
