@@ -191,6 +191,21 @@ func (n changeNodes) run(s randomChanges) []changeAnswer {
 }
 
 // changeDifference is the first difference: its kind, and how it reads.
+// misplacedRows lists the foreign partitions with rows that they must not have:
+// nothing checks what is written through the foreign table itself. What a query
+// returns then depends on the partitions that its plan leaves out.
+func (n changeNodes) misplacedRows() string {
+	var found []string
+	for _, line := range strings.Split(n.psql(n.connect(0)+`select format('select %L, count(*) from %s where (%s) is not true having count(*) > 0', 'misplaced: ' || oid::regclass, oid::regclass, pg_get_partition_constraintdef(oid))
+from pg_class where relispartition and relkind = 'f' and relnamespace = to_regnamespace('w') and pg_get_partition_constraintdef(oid) is not null \gexec
+`), "\n") {
+		if strings.HasPrefix(line, "misplaced: ") {
+			found = append(found, line)
+		}
+	}
+	return strings.Join(found, "\n")
+}
+
 func changeDifference(want, got []changeAnswer) (class, detail string) {
 	for i, w := range want {
 		g := got[i]
@@ -473,6 +488,10 @@ seeds:
 			class, first := changeDifference(answers[2], answers[i])
 			if class == "" {
 				continue
+			}
+			if rows := ref.misplacedRows(); rows != "" && strings.HasPrefix(class, "rows of ") {
+				t.Logf("seed %d: %s not counted, rows outside of the bounds of foreign partitions:\n%s\n%s", seed, class, rows, first)
+				continue seeds
 			}
 			if seen[class]++; seen[class] > 3 {
 				t.Errorf("seed %d, %s: %s", seed, n.name, class)
