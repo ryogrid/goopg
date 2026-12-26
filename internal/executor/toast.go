@@ -527,6 +527,7 @@ func writeHeapTupleToRel(ctx *Context, rel storage.RelFileNode, tuple storage.He
 		}
 		return false, addErr
 	}
+loop:
 	nBlocks, err := ctx.Pool.NBlocks(rel)
 	if err != nil {
 		return err
@@ -547,8 +548,12 @@ func writeHeapTupleToRel(ctx *Context, rel storage.RelFileNode, tuple storage.He
 	slot.Lock()
 	lineSlot, err := storage.PageAddHeapTuple(slot.Page(), tuple)
 	if err != nil {
+		retry := filledByOthers(slot.Page(), err)
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
+		if retry {
+			goto loop
+		}
 		return err
 	}
 	derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, raw)
