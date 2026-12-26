@@ -17168,6 +17168,21 @@ const (
 	GlobalTablespaceOID  uint32 = 1664
 )
 
+// TablespaceExists reports whether a tablespace has the OID.
+func (c *InMemory) TablespaceExists(oid uint32) bool {
+	if oid == DefaultTablespaceOID || oid == GlobalTablespaceOID {
+		return true
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, ts := range c.tablespaces {
+		if ts.oid == oid {
+			return true
+		}
+	}
+	return false
+}
+
 // LookupTablespaceOID resolves a tablespace name (case-insensitive) to its
 // OID, covering the two bootstrap tablespaces (pg_default/pg_global) plus any
 // runtime-registered ones (CREATE TABLESPACE). Mirrors get_tablespace_oid
