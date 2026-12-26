@@ -386,3 +386,76 @@ func TestSubscriptionApplyLocksUnderLoad(t *testing.T) {
 		})
 	}
 }
+
+// The apply worker waits for the transactions that are changing its rows, and
+// then looks for the row again. It wrote over their xmax, and the subscriber had
+// both versions, in spite of the primary key. The results are PostgreSQL's.
+func TestSubscriptionApplyWaitsForRows(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts servers")
+	}
+	for _, m := range []struct{ name, ddl string }{
+		{"index", "CREATE TABLE t (a int PRIMARY KEY, n int, b text)"},
+		{"heap", "CREATE TABLE t (a int, n int, b text); ALTER TABLE t REPLICA IDENTITY FULL"},
+		{"partition", "CREATE TABLE t (a int PRIMARY KEY, n int, b text) PARTITION BY RANGE (a); CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (100)"},
+	} {
+		t.Run(m.name, func(t *testing.T) {
+			pub, sub := applyLockNodes(t, m.ddl, "copy_data = false")
+			pub.SafePSQL("postgres", "INSERT INTO t SELECT i, 0, 'old' FROM generate_series(1, 6) i")
+			waitForSubCatchup(t, pub, "sub")
+			local := sub.BackgroundPSQL("postgres", true)
+			local.QuerySafe("BEGIN; UPDATE t SET b = 'local' WHERE a IN (1, 2, 3); DELETE FROM t WHERE a = 4; SELECT * FROM t WHERE a = 6 FOR UPDATE; INSERT INTO t VALUES (7, 0, 'old')")
+			pub.SafePSQL("postgres", "BEGIN; UPDATE t SET n = 1 WHERE a IN (1, 2); DELETE FROM t WHERE a = 3; UPDATE t SET n = 1 WHERE a >= 4; COMMIT")
+			wantPoll(t, sub, "SELECT wait_event_type || '|' || wait_event FROM pg_stat_activity WHERE backend_type LIKE 'logical replication%' AND wait_event_type = 'Lock'", "Lock|transactionid", "the wait for the row")
+			local.QuerySafe("COMMIT")
+			waitForSubCatchup(t, pub, "sub")
+			want := "1:1 2:1 5:1 6:1 7:0"
+			if m.name == "heap" { // the changed rows are not found any more
+				want = "1:0 2:0 3:0 5:1 6:1 7:0"
+			}
+			const q = "SELECT string_agg(a || ':' || n, ' ' ORDER BY a, n) FROM t"
+			for _, set := range []string{"", "SET enable_seqscan = off; "} {
+				if got := sub.SafePSQL("postgres", set+q); got != want {
+					t.Errorf("%srows = %s, want %s", set, got, want)
+				}
+			}
+			// Row 8 is still being inserted when its update arrives.
+			local.QuerySafe("BEGIN; INSERT INTO t VALUES (8, 0, 'old')")
+			pub.SafePSQL("postgres", "ALTER PUBLICATION pub SET (publish = 'update'); INSERT INTO t VALUES (8, 0, 'old'); UPDATE t SET n = 2 WHERE a = 8")
+			wantPoll(t, sub, "SELECT count(*) FROM pg_stat_activity WHERE backend_type LIKE 'logical replication%' AND wait_event = 'transactionid'", "1", "the wait for the inserter")
+			local.QuerySafe("COMMIT")
+			waitForSubCatchup(t, pub, "sub")
+			if got := sub.SafePSQL("postgres", "SELECT n FROM t WHERE a = 8"); got != "2" {
+				t.Errorf("row 8: n = %s, want 2", got)
+			}
+		})
+	}
+}
+
+// The rows are found, also through the indexes, after updates that made no index
+// entries (HOT) and others, and after several changes by one transaction.
+func TestSubscriptionApplyHotUpdates(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts servers")
+	}
+	pub, sub := applyLockNodes(t, "CREATE TABLE t (a int PRIMARY KEY, n int, d date, b text); CREATE INDEX ON t (d) WHERE n < 100", "copy_data = false")
+	pub.SafePSQL("postgres", "INSERT INTO t VALUES (1, 0, '2020-01-01', 'x'), (2, 0, '2020-01-02', 'x')")
+	for i := 0; i < 10; i++ {
+		pub.SafePSQL("postgres", "UPDATE t SET b = b || 'y' WHERE a = 1")
+	}
+	waitForSubCatchup(t, pub, "sub")
+	if got := sub.SafePSQL("postgres", "SELECT ctid, b FROM t WHERE a = 1"); got != "(0,12)|xyyyyyyyyyy" {
+		t.Errorf("row 1 = %s", got)
+	}
+	pub.SafePSQL("postgres", "BEGIN; INSERT INTO t VALUES (3, 0, '2020-01-03', 'x'); UPDATE t SET b = 'z' WHERE a = 3; UPDATE t SET d = '2021-01-01' WHERE a = 3; UPDATE t SET n = 100 WHERE a = 2; UPDATE t SET a = 4 WHERE a = 3; DELETE FROM t WHERE a = 1; INSERT INTO t VALUES (1, 5, '2022-01-01', 'new'); COMMIT")
+	waitForSubCatchup(t, pub, "sub")
+	for _, q := range []string{
+		"SELECT string_agg(t::text, ' ' ORDER BY a) FROM t",
+		"SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT string_agg(a::text, ' ' ORDER BY d) FROM t WHERE d > '2019-01-01' AND n < 100",
+		"SET enable_seqscan = off; SELECT string_agg(a::text, ' ' ORDER BY a) FROM t WHERE a > 0",
+	} {
+		if got, want := sub.SafePSQL("postgres", q), pub.SafePSQL("postgres", q); got != want {
+			t.Errorf("%s\n got %s\nwant %s", q, got, want)
+		}
+	}
+}

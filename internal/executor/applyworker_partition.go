@@ -66,7 +66,7 @@ func (w *ApplyWorker) applyDeletePartitioned(ctx *Context, r *applyRel, keyRow R
 		return err
 	}
 	rel := w.cat.RelFileNode(leaf)
-	found, err := applyFindTuple(ctx, rel, leaf, leaf.Columns, key, applyLocalIndex(ctx, leaf, r.remote, nil))
+	found, err := applyLockTuple(ctx, rel, leaf, leaf.Columns, key, applyLocalIndex(ctx, leaf, r.remote, nil))
 	if err != nil {
 		return err
 	}
@@ -93,7 +93,7 @@ func (w *ApplyWorker) applyLeafDelete(ctx *Context, leaf *catalog.Table, rel sto
 			return nil
 		}
 	}
-	if err := applyDeleteTuple(ctx, rel, found.ptr); err != nil {
+	if err := applyDeleteTuple(ctx, rel, leaf.Columns, found.ptr); err != nil {
 		return err
 	}
 	if tableHasTrigger(leaf, "after", "delete", true) {
@@ -113,7 +113,7 @@ func (w *ApplyWorker) applyUpdatePartitioned(ctx *Context, r *applyRel, oldKeyRo
 		return err
 	}
 	oldRel := w.cat.RelFileNode(oldLeaf)
-	found, err := applyFindTuple(ctx, oldRel, oldLeaf, oldLeaf.Columns, oldKey, applyLocalIndex(ctx, oldLeaf, r.remote, nil))
+	found, err := applyLockTuple(ctx, oldRel, oldLeaf, oldLeaf.Columns, oldKey, applyLocalIndex(ctx, oldLeaf, r.remote, nil))
 	if err != nil {
 		return err
 	}
