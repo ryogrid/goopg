@@ -19,6 +19,11 @@ import (
 // literals the executor cannot read. The executor registers it.
 var InputLiteral func(env partition.Env, typ string, typmod int64, text string, pos int) (out string, ok bool, err error)
 
+// LiteralWatcher is told of the literals that get a type; it must be a pointer.
+type LiteralWatcher interface {
+	TypedLiteral(pos int, typ, text string)
+}
+
 // literalTyper gives the untyped literals of a statement their types, as
 // coerce_type (parse_coerce.c) does during parse analysis: a value that the type
 // does not accept is an error there, whether or not a row is ever compared.
@@ -246,6 +251,20 @@ func (t literalTyper) coerce(e *Expr, typ uint32) error {
 	return nil
 }
 
+// check reads the literal e, which is cast to typ later.
+func (t literalTyper) check(e Expr, typ catalog.Type) error {
+	lit := openLiteral(e)
+	name := setOpTypeName(typ)
+	if lit == nil || t.cat == nil || castTargetTakesStringLiteral(name) {
+		return nil
+	}
+	if info := t.c.Type(t.c.TypeOID(typ)); info == nil || info.Category == 'S' || info.TypType == 'p' {
+		return nil
+	}
+	_, _, err := t.input(name, lit)
+	return err
+}
+
 // input reads the literal as a value of the type.
 func (t literalTyper) input(name string, lit *StringConst) (string, bool, error) {
 	im := catalog.BaseInMemory(t.cat)
@@ -255,6 +274,9 @@ func (t literalTyper) input(name string, lit *StringConst) (string, bool, error)
 	settings := DefaultPlannerSettings()
 	if st := planStateOf(t.cat); st != nil && st.settings.DateStyle != "" {
 		settings = st.settings
+		if settings.Literals != nil {
+			settings.Literals.TypedLiteral(lit.pos, name, lit.Value)
+		}
 	}
 	text, ok, err := InputLiteral(PruneEnv(im, settings), name, t.typmod, lit.Value, lit.pos)
 	if pe, isPlan := err.(*PlanError); isPlan {

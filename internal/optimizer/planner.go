@@ -1567,8 +1567,14 @@ func setOpUnifyBranches(cat catalog.Catalog, what string, pos int, left, right N
 			}
 			continue
 		case le != nil && !ok:
+			if err := newLiteralTyper(cat).check(le, rt); err != nil {
+				return nil, nil, err
+			}
 			c, ok = setOpTypeName(rt), true
 		case re != nil && !ok:
+			if err := newLiteralTyper(cat).check(re, lt); err != nil {
+				return nil, nil, err
+			}
 			if !lt.IsArray {
 				continue
 			}

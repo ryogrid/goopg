@@ -75,10 +75,19 @@ func (o *ddlOp) renameEnumLabel(cat *catalog.InMemory, s *parser.AlterTypeStmt) 
 	if err != nil {
 		return err
 	}
+	follow := o.storedLabels(cat, old, s.RenameOldValue, s.RenameNewValue)
 	if err := cat.RenameEnumValue(old.Name, s.RenameOldValue, s.RenameNewValue, o.ctx.CurrentDatabaseOid); err != nil {
 		return enumLabelError(err)
 	}
-	return o.storeEnumLabels(cat, old)
+	if err := o.storeEnumLabels(cat, old); err != nil {
+		return err
+	}
+	for _, change := range follow {
+		if err := change(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // storeEnumLabels writes the rows of pg_enum that changed since old.

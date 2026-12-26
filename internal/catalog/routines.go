@@ -1104,6 +1104,13 @@ func (rs *Routines) Retype(r *Routine, args []Type, schemas, defaults []string, 
 	}
 }
 
+// SetTexts changes the defaults of the parameters and the body of a routine.
+func (rs *Routines) SetTexts(r *Routine, defaults []string, body string) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	r.ArgDefaults, r.Body = defaults, body
+}
+
 // SetSchema changes the Schema of a routine (ALTER FUNCTION/PROCEDURE/
 // ROUTINE ... SET SCHEMA). Schema is part of both indices' keys, so this
 // re-keys byKey/byName exactly like RenameRoutine, just on Schema instead of

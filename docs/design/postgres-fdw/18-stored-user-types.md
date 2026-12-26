@@ -102,7 +102,7 @@ keeps the one it resolved.
 - Index comparators use the live state, whoever runs them: an index is shared, and the order between labels is the same in every state. They too load it
   again if an OID is missing. A comparator cannot return an error; an OID that does not exist at all sorts after all others, by number, and the decoder reports it when
   the row is read.
-- The registry gets a map by OID; `LookupEnumByOID` is a scan of all types under the lock today.
+- `LookupEnumByOID` stays a scan of all types under the lock: a statement resolves a type once and keeps the result.
 - One inaccuracy remains: values that a statement decoded before and after a renumbering that it met in this way have numbers from two states. It needs a
   renumbering and a lock wait in one statement, and concerns the order only.
 
@@ -214,11 +214,12 @@ Plans can change for tables with enum columns, by smaller tables and right histo
 
 ## 10. Order of the work
 
-Each step is a commit that passes all tests. Steps 1 to 5 are right without the new format.
+Each step is a commit that passes all tests. Steps 1 to 5 are right without the new format. Steps 1 to 3 are done.
 
 1. Labels that are not committed are known by their OID; types created at the outermost level only, as `uncommitted_enum_types`.
-2. Immutable `EnumType`, map by OID; even and odd OIDs.
-3. Constants of the type in stored expressions follow RENAME VALUE.
+2. Immutable `EnumType`; even and odd OIDs.
+3. Constants of the type in stored expressions follow RENAME VALUE: the texts are analyzed before the change to find the literals of the type, and get the new
+   label after it (`enum_stored_labels.go`).
 4. `KindEnum` where values of an enum are compared for order without a scan.
 5. `Class` in `catalog.Type`; decoders and encoders take the descriptor; measurements of section 9. Callers that have no scan descriptor today: partition_node.go,
    partition_hash.go, pg_statistic_typed_values.go, toast.go, btree_skip.go, index_probe_form.go, copy_input.go, the apply worker.

@@ -2878,7 +2878,7 @@ func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 				label: decoded[3].StringValue(),
 			}, false, nil
 		})
-	if err != nil || len(labels) == 0 {
+	if err != nil {
 		return err
 	}
 	byType := make(map[uint32][]labelRow)
@@ -2908,10 +2908,7 @@ func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog x
 	for _, raw := range typeRows {
 		tr := raw.([5]any)
 		oid := tr[0].(uint32)
-		lrs := byType[oid]
-		if len(lrs) == 0 {
-			continue
-		}
+		lrs := byType[oid] // none for CREATE TYPE ... AS ENUM ()
 		sort.Slice(lrs, func(i, j int) bool { return lrs[i].sort < lrs[j].sort })
 		values := make([]catalog.EnumValue, len(lrs))
 		for i, lr := range lrs {

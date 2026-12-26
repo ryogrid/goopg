@@ -8,11 +8,33 @@ import (
 const maxEnumLabel = 63 // NAMEDATALEN - 1
 
 // ChangeEnum applies change to a copy of the enum type that name means and
-// registers that in its place.
+// registers that in its place. change may use the catalog; it runs again if the
+// type changed meanwhile.
 func (c *InMemory) ChangeEnum(name string, change func(et *EnumType) error, dbOid ...uint32) (*EnumType, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.changeEnumLocked(resolveDBOid(dbOid), name, change)
+	db := resolveDBOid(dbOid)
+	for {
+		c.mu.RLock()
+		old := c.enumTypes[c.callerEnumKeyLocked(db, name)]
+		c.mu.RUnlock()
+		if old == nil {
+			return nil, fmt.Errorf("type %q does not exist", name)
+		}
+		et := *old
+		if err := change(&et); err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		var changed *EnumType
+		var err error
+		same := c.enumTypes[c.callerEnumKeyLocked(db, name)] == old
+		if same {
+			changed, err = c.changeEnumLocked(db, name, func(at *EnumType) error { *at = et; return nil })
+		}
+		c.mu.Unlock()
+		if same {
+			return changed, err
+		}
+	}
 }
 
 func (c *InMemory) changeEnumLocked(db uint32, name string, change func(et *EnumType) error) (*EnumType, error) {

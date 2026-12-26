@@ -115,7 +115,11 @@ func partitionKeyDetail(ctx *Context, parent *catalog.Table, key *partition.Key,
 	vals := make([]string, len(ds))
 	for i, c := range key.Cols {
 		names[i] = pgQuoteIdent(c.Name)
-		if c.Expr != nil {
+		if text, function, ok := tableExprPrinter(ctx, parent, true).print(c.Expr); ok {
+			if names[i] = displayOperators(ctx, text); !function {
+				names[i] = "(" + names[i] + ")"
+			}
+		} else if c.Expr != nil {
 			names[i] = c.Name
 			if s, ok := stripTopLevelSelfWrapParen(c.Expr, c.Name); ok {
 				names[i] = s
