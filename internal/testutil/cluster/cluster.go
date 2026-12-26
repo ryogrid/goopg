@@ -224,7 +224,7 @@ func (c *Cluster) initDataDir() error {
 		args = append(args, "--no-sync")
 	}
 	args = append(args, c.initArgs...)
-	res, err := c.runGoopg(args...)
+	res, err := c.runGoopgTimeout(initTimeout, args...)
 	if err != nil {
 		return err
 	}
@@ -947,6 +947,10 @@ func (c *Cluster) WaitForLogContains(needle string, timeout time.Duration) error
 func (c *Cluster) TruncateLog() error {
 	return os.WriteFile(c.logPath, nil, 0o644)
 }
+
+// initTimeout is long because init waits for a busy disk, after `go run` has linked the
+// server; tests run beside each other.
+const initTimeout = 3 * time.Minute
 
 func (c *Cluster) runGoopg(args ...string) (util.CommandResult, error) {
 	return c.runGoopgTimeout(30*time.Second, args...)
