@@ -1,0 +1,4 @@
+select (1/7.0::float8)::numeric, (1/7.0::float4)::numeric, 123456789.123456789::float8::numeric, 123456789.123::float4::numeric, 1e20::float8::numeric, 1.5e-7::float8::numeric, 71500.00000000001::float8::numeric(20,10), 'nan'::float8::numeric, 'inf'::float4::numeric;
+create table z(f float8, r float4, n numeric, m numeric(20,18)); insert into z values(1/7.0::float8, 1/7.0::float4, 1/7.0::float8, 1/7.0::float8); select f::numeric, r::numeric, n, m, round(f::numeric, 16), f::numeric * 7, round(f::numeric,3), r::numeric = 0.142857 from z;
+select f::numeric::text from z; update z set n = r; select n from z; select array[f]::numeric[] from z; select f = n, f::numeric = 0.142857142857143, coalesce(f::numeric, 0) from z;
+create function pp(a float8) returns numeric language plpgsql as $$ declare n numeric; begin n := a; return n; end $$; select pp(1/7.0::float8); select round((1/7.0::float8)::numeric, 20), trunc((2/3.0::float8)::numeric, 17);

@@ -37,19 +37,7 @@ type pgLanguageEntry struct {
 // pgLanguageAttrs() in relcache_init.go and the physical heap layout that PG18
 // reads via GETSTRUCT. The first 8 are fixed-length; lanacl is the CATALOG_VARLEN
 // tail and is NULL in every bootstrap row.
-func pgLanguageColDefs() []catalog.Column {
-	return []catalog.Column{
-		{Name: "oid", Type: catalog.Type{Name: "oid"}},
-		{Name: "lanname", Type: catalog.Type{Name: "name"}},
-		{Name: "lanowner", Type: catalog.Type{Name: "oid"}},
-		{Name: "lanispl", Type: catalog.Type{Name: "bool"}},
-		{Name: "lanpltrusted", Type: catalog.Type{Name: "bool"}},
-		{Name: "lanplcallfoid", Type: catalog.Type{Name: "oid"}},
-		{Name: "laninline", Type: catalog.Type{Name: "oid"}},
-		{Name: "lanvalidator", Type: catalog.Type{Name: "oid"}},
-		{Name: "lanacl", Type: catalog.Type{Name: "aclitem", IsArray: true}},
-	}
-}
+func pgLanguageColDefs() []catalog.Column { return executor.PGLanguageColumnsPG18() }
 
 // pgLanguageRow converts a pgLanguageEntry into an executor.Row using the
 // column order defined by pgLanguageColDefs().

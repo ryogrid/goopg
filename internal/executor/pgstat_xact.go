@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"slices"
+
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -22,10 +24,16 @@ func noteStatsDrop(ctx *Context, kind int32, dboid uint32, objid uint32) {
 	if ctx.MaterializeWriterXID() != nil {
 		return
 	}
-	ctx.TxnMgr.AddPendingStatsDrop(ctx.TxnMgr.TopLevelXid(ctx.Tx.XID), transam.PendingStatsDrop{
-		Item: transam.XactStatsItem{Kind: kind, DBOid: dboid, ObjID: uint64(objid)},
-		Xid:  effectiveWriterXID(ctx),
-	})
+	tm, top := ctx.TxnMgr, ctx.TxnMgr.TopLevelXid(ctx.Tx.XID)
+	item := transam.XactStatsItem{Kind: kind, DBOid: dboid, ObjID: uint64(objid)}
+	tm.AddPendingStatsDrop(top, transam.PendingStatsDrop{Item: item, Xid: effectiveWriterXID(ctx)})
+	if kind != transam.PgStatKindDatabase {
+		tm.AtEnd(ctx.Tx.Handle, func(end transam.XactMarker) { // AtEOXact_PgStat_DroppedStats
+			if end == transam.XactCommit && slices.Contains(tm.PendingStatsDrops(top, true), item) {
+				ExecuteTransactionalStatsDrops([]transam.XactStatsItem{item})
+			}
+		})
+	}
 }
 
 // noteRelationStatsDrop is pgstat_drop_relation's transactional half for a
@@ -63,61 +71,46 @@ func ExecuteTransactionalStatsDrops(items []transam.XactStatsItem) {
 	for _, it := range items {
 		switch it.Kind {
 		case transam.PgStatKindRelation:
-			if dbStats.forgetObject(true, it.DBOid, uint32(it.ObjID)) {
-				relStats.dropTable(uint32(it.ObjID))
-			}
+			relStats.dropTable(relStatKey{it.DBOid, uint32(it.ObjID)})
 		case transam.PgStatKindFunction:
-			if dbStats.forgetObject(false, it.DBOid, uint32(it.ObjID)) {
+			if dbStats.forgetFunction(it.DBOid, uint32(it.ObjID)) {
 				funcStats.dropFunction(uint32(it.ObjID))
 			}
 		case transam.PgStatKindDatabase:
-			rels, funcs := dbStats.dropDatabase(it.DBOid)
-			for _, oid := range rels {
-				relStats.dropTable(oid)
-			}
-			for _, oid := range funcs {
+			relStats.dropDatabase(it.DBOid)
+			for _, oid := range dbStats.dropDatabase(it.DBOid) {
 				funcStats.dropFunction(oid)
 			}
 		}
 	}
 }
 
-// forgetObject removes a dropped relation's (rel) or function's database
-// attribution. The stores key on the OID alone, so it reports whether the
+// forgetFunction removes a dropped function's database
+// attribution. The store keys on the OID alone, so it reports whether the
 // entry belongs to dboid (or has no attribution) and may be dropped: an item
 // for another database's object of the same OID leaves this one alone, as
 // PG's (kind, dboid, objid) key does.
-func (m *dbStatsManager) forgetObject(rel bool, dboid, oid uint32) bool {
+func (m *dbStatsManager) forgetFunction(dboid, oid uint32) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	attr := m.funcDB
-	if rel {
-		attr = m.relDB
-	}
-	if db, ok := attr[oid]; ok && db != dboid {
+	if db, ok := m.funcDB[oid]; ok && db != dboid {
 		return false
 	}
-	delete(attr, oid)
+	delete(m.funcDB, oid)
 	return true
 }
 
-// dropDatabase removes dboid's database entry and returns the relations and
-// functions attributed to it, whose entries the caller drops.
-func (m *dbStatsManager) dropDatabase(dboid uint32) (rels, funcs []uint32) {
+// dropDatabase removes dboid's database entry and returns the functions
+// attributed to it, whose entries the caller drops.
+func (m *dbStatsManager) dropDatabase(dboid uint32) (funcs []uint32) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.databases, dboid)
-	for oid, db := range m.relDB {
-		if db == dboid {
-			rels = append(rels, oid)
-			delete(m.relDB, oid)
-		}
-	}
 	for oid, db := range m.funcDB {
 		if db == dboid {
 			funcs = append(funcs, oid)
 			delete(m.funcDB, oid)
 		}
 	}
-	return rels, funcs
+	return funcs
 }

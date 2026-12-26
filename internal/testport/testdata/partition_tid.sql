@@ -1,0 +1,15 @@
+select hashtid('(1,2)'), hashtidextended('(1,2)', 5), hashtid('(70000,2)');
+create table t (k tid, v int) partition by hash (k);
+create table t0 partition of t for values with (modulus 3, remainder 0);
+create table t1 partition of t for values with (modulus 3, remainder 1);
+create table t2 partition of t for values with (modulus 3, remainder 2);
+insert into t select ('(' || g*7919 || ',' || g || ')')::tid, g from generate_series(1,40) g;
+select tableoid::regclass, count(*), sum(v) from t group by 1 order by 1;
+select v from t where k = '(7919,1)';
+select k, count(*) from t where v < 5 group by k order by k;
+create table lt (k tid) partition by list (k);
+create table lt1 partition of lt for values in ('(0,1)', '(0,2)');
+create table rt (k tid) partition by range (k);
+create table rt1 partition of rt for values from ('(0,1)') to ('(5,1)');
+insert into lt values ('(0,1)'); insert into rt values ('(3,3)'); insert into rt values ('(5,1)');
+select tableoid::regclass, k from rt;

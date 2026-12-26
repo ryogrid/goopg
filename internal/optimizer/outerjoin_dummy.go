@@ -41,8 +41,38 @@ func dummyConstantFalseOuterJoinSides(n Node) Node {
 		}
 	}
 	setPlanChildrenInPlace(n, dummyConstantFalseOuterJoinSides)
+	switch x := n.(type) {
+	case *Filter:
+		if isDummyRelNode(x.Child) {
+			return x.Child
+		}
+	case *Join:
+		if dummyJoin(x) {
+			return dummyRelResult(x)
+		}
+	}
 	return n
 }
+
+// dummyJoin reports whether the join has no rows as an input has none
+// (is_dummy_rel in populate_joinrel_with_paths).
+func dummyJoin(j *Join) bool {
+	left, right := isDummyRelNode(j.Left), isDummyRelNode(j.Right)
+	switch j.Type {
+	case JoinTypeInner, JoinTypeCross, JoinTypeSemi:
+		return left || right
+	case JoinTypeLeft, JoinTypeAnti:
+		return left
+	case JoinTypeRight:
+		return right
+	case JoinTypeFull:
+		return left && right
+	}
+	return false
+}
+
+// NeverMatches reports whether the join condition is FALSE or NULL.
+func (n *Join) NeverMatches() bool { return constantFalseConjunct(n.Predicate) }
 
 // constantFalseConjunct reports whether e has a top-level conjunct that is a
 // constant FALSE or NULL (restriction_is_constant_false).
@@ -145,24 +175,20 @@ func setPlanChildrenInPlace(n Node, fn func(Node) Node) {
 		return
 	}
 	e := v.Elem()
-	for i := 0; i < e.NumField(); i++ {
-		f := e.Field(i)
-		if !f.CanSet() {
-			continue
-		}
-		switch f.Type() {
-		case nodeIfaceType:
+	for _, c := range childFieldsOf(e.Type()) {
+		f := e.Field(c.at)
+		if !c.list {
 			if !f.IsNil() {
 				if out := fn(f.Interface().(Node)); out != nil {
 					f.Set(reflect.ValueOf(out))
 				}
 			}
-		case nodeSliceType:
-			for j := 0; j < f.Len(); j++ {
-				if el := f.Index(j); !el.IsNil() {
-					if out := fn(el.Interface().(Node)); out != nil {
-						el.Set(reflect.ValueOf(out))
-					}
+			continue
+		}
+		for j := 0; j < f.Len(); j++ {
+			if el := f.Index(j); !el.IsNil() {
+				if out := fn(el.Interface().(Node)); out != nil {
+					el.Set(reflect.ValueOf(out))
 				}
 			}
 		}

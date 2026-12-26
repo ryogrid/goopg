@@ -82,3 +82,24 @@ func TestConcatResolvesByStaticType(t *testing.T) {
 		}
 	}
 }
+
+// The operator of a `||` is looked up once for a statement, but the memory does not
+// grow with expressions that are made anew at each evaluation.
+func TestConcatOperatorIsFoundOnce(t *testing.T) {
+	ctx := NewContext()
+	concat := func() *optimizer.BinaryOp {
+		return &optimizer.BinaryOp{Op: parser.OpConcat, Left: &optimizer.StringConst{Value: "a"}, Right: &optimizer.IntegerConst{Value: 1}}
+	}
+	x := concat()
+	if op := ctx.concatOpOf(x); op == nil || op != ctx.concatOpOf(x) {
+		t.Error("looked up again")
+	}
+	for range 5000 {
+		if d, err := evalExprSlot(concat(), nil, ctx); err != nil || d.StringValue() != "a1" {
+			t.Fatal(d, err)
+		}
+	}
+	if n := len(ctx.concatOps); n > 256 {
+		t.Errorf("%d operators kept", n)
+	}
+}

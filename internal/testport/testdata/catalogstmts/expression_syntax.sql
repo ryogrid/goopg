@@ -1,0 +1,37 @@
+set timezone to 'Asia/Tokyo';
+create table sy1(a text, b timestamp, c timestamptz, d time, e bytea, f timetz, g interval, i int, z text);
+alter table sy1 add check ((b at time zone 'UTC') > '2020-01-01 00:00+00'), add check ((c at time zone z) is not null), add check ((c at time zone interval '3 hours') is not null), add check ((f at time zone 'UTC') is not null), add check ((c at local) is not null);
+alter table sy1 add constraint s1 check (substring(a from 2) = 'x'), add constraint s2 check (substring(a from 2 for 3) = 'x'), add constraint s3 check (substring(a for 3) = 'x'), add constraint s4 check (substring(a, 2, 3) = 'x'), add constraint s5 check (substring(a from 'x.y') = 'x');
+alter table sy1 add constraint o1 check (overlay(a placing 'x' from 2) = 'x'), add constraint o2 check (overlay(a placing 'x' from 2 for i+1) = 'x'), add constraint o3 check (overlay(a, 'x', 2) = 'x'), add constraint p1 check (position('x' in a) > 0), add constraint p2 check (position('\x01'::bytea in e) > 0);
+alter table sy1 add constraint t1 check (trim(a) = 'x'), add constraint t2 check (trim(both from a) = 'x'), add constraint t3 check (trim(leading 'y' from a) = 'x'), add constraint t4 check (trim(trailing 'y' from a) = 'x'), add constraint t5 check (btrim(a, 'y') = 'x');
+alter table sy1 add constraint t6 check (trim(a, 'y') = 'x');
+alter table sy1 add constraint n1 check (normalize(a) = 'x'), add constraint n2 check (normalize(a, nfd) = 'x'), add constraint n3 check (a is normalized), add constraint n4 check (a is not nfkc normalized);
+alter table sy1 add constraint x1 check (extract(epoch from b) > 0), add constraint x2 check (collation for (a) = 'x');
+alter table sy1 add constraint i1 check (g > interval '3' hour), add constraint i2 check (g > interval '3 4' day to hour), add constraint i3 check (g > interval '1:2:3.456' second(1)), add constraint i4 check (g > interval(2) '1.2345 s'), add constraint i5 check (g > '3 4:05'::interval day to minute), add constraint i6 check (g > cast(a as interval hour)), add constraint i7 check (g > a::interval(3)), add constraint i8 check (g > interval '2' year), add constraint i9 check (g > a::interval second(2));
+alter table sy1 add constraint z1 check (c > '2020-01-01'), add constraint z2 check (c > timestamptz '2020-01-01 00:00 America/New_York'), add constraint z3 check (c in ('2020-01-01', '2021-07-01')), add constraint z4 check (c <> all ('{2020-01-01,2021-07-01}')), add constraint z5 check (f > '10:00+02'), add constraint z6 check (f > '10:00'), add constraint z7 check (b > '2020-01-01 10:00'), add constraint z8 check (tstzrange(c,c) <> '[2020-01-01,2021-01-01)'), add constraint z9 check (c > '2020-01-01 00:00'::timestamp::timestamptz);
+select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'sy1'::regclass order by conname collate "C";
+set timezone to 'UTC';
+select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'sy1'::regclass and conname ~ '^z' order by conname collate "C";
+set timezone to 'America/New_York'; set datestyle to 'sql, dmy'; set intervalstyle to 'iso_8601';
+select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'sy1'::regclass and conname ~ '^[zi]' order by conname collate "C";
+\d sy1
+reset datestyle; reset intervalstyle;
+create table sy2(k int, c timestamptz default '2020-01-01', d timestamptz default timestamptz '2020-01-01 00:00' + interval '1' day, g interval default interval '3' hour, h interval default '1 2:03:04.5'::interval day to second(0), s interval day to hour default '3 4:05:06');
+create index on sy2(k) where c > '2020-01-01';
+select adnum, pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'sy2'::regclass order by 1;
+set timezone to 'UTC';
+select adnum, pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'sy2'::regclass order by 1;
+select pg_get_indexdef('sy2_k_idx'::regclass);
+insert into sy2(k) values (1); select * from sy2;
+create view sv1 as select b at time zone 'UTC' as x, c at time zone z as y, c at local as w, substring(a from 2 for 3) s, substring(a, 2) s2, overlay(a placing 'x' from 2) o, position('x' in a) p, trim(leading 'y' from a) t, normalize(a, nfd) n, a is nfc normalized n1 from sy1 where c > '2020-01-01' and g > interval '3' hour;
+select pg_get_viewdef('sv1'::regclass);
+set timezone to 'Asia/Tokyo';
+select pg_get_viewdef('sv1'::regclass, true);
+select timestamptz '2020-01-01 00:00+00' at time zone 'UTC' + interval '1 day', timestamp '2020-01-01' at time zone 'UTC' = timestamptz '2020-01-01 00:00+00';
+create index sy1i on sy1((b at time zone 'UTC'), (substring(a from 2 for 3)), (overlay(a placing 'x' from 2)), (position('x' in a)), (trim(leading 'y' from a)), (normalize(a, nfd)), (a is nfc normalized), (trim(a)));
+create statistics sy1s on (b at time zone 'UTC'), (trim(a, 'x')) from sy1;
+\restart
+set timezone to 'UTC';
+select pg_get_indexdef('sy1i'::regclass);
+select pg_get_statisticsobjdef(oid) from pg_statistic_ext where stxname = 'sy1s';
+select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'sy1'::regclass order by conname collate "C";

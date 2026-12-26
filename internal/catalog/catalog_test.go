@@ -31,9 +31,11 @@ func TestCatalogCreateLookupDrop(t *testing.T) {
 	if !ok || got.OID != tbl.OID {
 		t.Fatalf("LookupTable round-trip failed: ok=%v", ok)
 	}
-	col, ok := c.LookupColumn(got, "ABALANCE")
-	if !ok || col.Ordinal != 1 {
-		t.Fatalf("LookupColumn case-insensitive failed: ok=%v col=%+v", ok, col)
+	if col, ok := c.LookupColumn(got, "abalance"); !ok || col.Ordinal != 1 {
+		t.Fatalf("LookupColumn failed: ok=%v col=%+v", ok, col)
+	}
+	if _, ok := c.LookupColumn(got, "ABALANCE"); ok { // only the scanner folds names
+		t.Fatal("LookupColumn found a column whose name differs in case")
 	}
 
 	rfn := c.RelFileNode(got)
@@ -128,8 +130,11 @@ func TestCatalogAddColumn(t *testing.T) {
 	if col.Ordinal != 1 {
 		t.Fatalf("new column ordinal=%d want=1", col.Ordinal)
 	}
-	if _, err := c.AddColumn(tbl, Column{Name: "LABEL", Type: Type{Name: "text"}}); err == nil {
+	if _, err := c.AddColumn(tbl, Column{Name: "label", Type: Type{Name: "text"}}); err == nil {
 		t.Fatal("duplicate AddColumn should fail")
+	}
+	if _, err := c.AddColumn(tbl, Column{Name: "LABEL", Type: Type{Name: "text"}}); err != nil {
+		t.Fatalf("a name that differs in case is another column: %v", err)
 	}
 }
 
@@ -939,64 +944,6 @@ func TestPgBackendMemoryContextsPathArrayValues(t *testing.T) {
 	}
 }
 
-// TestViewConstraintDepTracking verifies the RegisterViewConstraintDep,
-// ViewsDependingOnConstraint, UnregisterViewConstraintDeps, and
-// DropPrimaryKeyConstraint methods used for functional_deps regress test
-// DROP CONSTRAINT RESTRICT enforcement. M0097-0036.
-func TestViewConstraintDepTracking(t *testing.T) {
-	c := NewInMemory()
-
-	const tableOID uint32 = 99001
-	const constraint = "articles_pkey"
-	const view1 = "fdv1"
-	const view2 = "fdv2"
-
-	// Initially no deps.
-	if deps := c.ViewsDependingOnConstraint(tableOID, constraint); len(deps) != 0 {
-		t.Fatalf("expected 0 deps, got %v", deps)
-	}
-
-	// Register two views.
-	c.RegisterViewConstraintDep(view1, tableOID, constraint)
-	c.RegisterViewConstraintDep(view2, tableOID, constraint)
-
-	deps := c.ViewsDependingOnConstraint(tableOID, constraint)
-	if len(deps) != 2 {
-		t.Fatalf("expected 2 deps, got %v", deps)
-	}
-	found1, found2 := false, false
-	for _, d := range deps {
-		if d == view1 {
-			found1 = true
-		}
-		if d == view2 {
-			found2 = true
-		}
-	}
-	if !found1 || !found2 {
-		t.Errorf("missing view in deps: %v", deps)
-	}
-
-	// Idempotent register.
-	c.RegisterViewConstraintDep(view1, tableOID, constraint)
-	if got := len(c.ViewsDependingOnConstraint(tableOID, constraint)); got != 2 {
-		t.Fatalf("idempotent register: expected 2 deps, got %d", got)
-	}
-
-	// Unregister view1.
-	c.UnregisterViewConstraintDeps(view1)
-	deps = c.ViewsDependingOnConstraint(tableOID, constraint)
-	if len(deps) != 1 || deps[0] != view2 {
-		t.Errorf("after unregister view1: expected [%s], got %v", view2, deps)
-	}
-
-	// Unregister view2 — map should be empty.
-	c.UnregisterViewConstraintDeps(view2)
-	if deps := c.ViewsDependingOnConstraint(tableOID, constraint); len(deps) != 0 {
-		t.Fatalf("after unregister all: expected 0 deps, got %v", deps)
-	}
-}
-
 // TestDropPrimaryKeyConstraint verifies that DropPrimaryKeyConstraint removes
 // the PK index from the catalog. M0097-0036.
 func TestDropPrimaryKeyConstraint(t *testing.T) {
@@ -1216,132 +1163,6 @@ func TestFormatPartitionBoundListLiterals(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestCompareKeyToRangeBoundDisambiguation pins DU-002 slice 261: the routing
-// comparison must treat the partition KEY as a concrete value always, and use
-// the explicit per-element unbounded flags (not a string sentinel) to recognize
-// an unbounded bound edge. The pre-slice-261 helper inspected the key string for
-// "MINVALUE"/"MAXVALUE" and treated it as ±∞, so a real text key value
-// "MINVALUE" was mis-routed.
-func TestCompareKeyToRangeBoundDisambiguation(t *testing.T) {
-	t.Run("unbounded edge via flag ignores bound string", func(t *testing.T) {
-		// -∞: any key (even "MINVALUE") is greater.
-		if got := compareKeyToRangeBound("MINVALUE", "", true, false); got != 1 {
-			t.Errorf("key > -∞: got %d; want 1", got)
-		}
-		// +∞: any key (even "MAXVALUE") is less.
-		if got := compareKeyToRangeBound("MAXVALUE", "", true, true); got != -1 {
-			t.Errorf("key < +∞: got %d; want -1", got)
-		}
-	})
-
-	t.Run("real text key 'MINVALUE' is concrete, not -∞", func(t *testing.T) {
-		// Bound is a concrete text value "m"; key "MINVALUE" must compare as the
-		// string it is ("MINVALUE" < "m" lexicographically), NOT as -∞.
-		if got := compareKeyToRangeBound("MINVALUE", "m", false, false); got >= 0 {
-			t.Errorf("text key \"MINVALUE\" vs \"m\": got %d; want <0 (concrete string compare)", got)
-		}
-		// And against "AAA": "MINVALUE" > "AAA".
-		if got := compareKeyToRangeBound("MAXVALUE", "AAA", false, false); got <= 0 {
-			t.Errorf("text key \"MAXVALUE\" vs \"AAA\": got %d; want >0 (concrete string compare)", got)
-		}
-	})
-
-	t.Run("tuple routing: unbounded FROM edge admits any key", func(t *testing.T) {
-		// FROM (MINVALUE) TO (10): keyStrs={"5"} must satisfy >= FROM and < TO.
-		from := []string{"minvalue"}
-		fromUnb, fromMax := []bool{true}, []bool{false}
-		to := []string{"10"}
-		if !rangeStrTupleGE([]string{"5"}, from, fromUnb, fromMax) {
-			t.Errorf("5 >= (MINVALUE) should be true")
-		}
-		if !rangeStrTupleLT([]string{"5"}, to, nil, nil) {
-			t.Errorf("5 < (10) should be true")
-		}
-	})
-
-	t.Run("legacy fallback: nil flags fall back to bound string sentinel", func(t *testing.T) {
-		// Pre-slice-261 bounds have no flags; a bound element "MINVALUE" must
-		// still be recognized as -∞ via boundElemUnbounded's string fallback.
-		bound := []string{"MINVALUE"}
-		if !boundElemUnbounded(bound, nil, 0) {
-			t.Errorf("legacy bound \"MINVALUE\" with nil flags should be unbounded")
-		}
-		if got := compareKeyToRangeBound("anything", bound[0],
-			boundElemUnbounded(bound, nil, 0), boundElemUnboundMax(bound, nil, 0)); got != 1 {
-			t.Errorf("legacy -∞ fallback: got %d; want 1", got)
-		}
-	})
-}
-
-// TestRangeTupleMultiColumnOpenEdge exercises the multi-column RANGE routing path
-// where an unbounded MINVALUE/MAXVALUE edge sits on a NON-leading column, with a
-// concrete leading column — the exact bound shape pg_dump slice 262 round-trips
-// (FROM (MINVALUE, MINVALUE) TO (10, MAXVALUE)). Every prior routing test is
-// single-column, so the per-element flag tuples driving rangeStrTupleGE/LT across
-// a concrete prefix + open suffix were never directly exercised. DU-002 slice 262.
-func TestRangeTupleMultiColumnOpenEdge(t *testing.T) {
-	// pmc_lo: FROM (MINVALUE, MINVALUE) TO (10, MAXVALUE).
-	from := []string{"MINVALUE", "MINVALUE"}
-	fromUnb, fromMax := []bool{true, true}, []bool{false, false}
-	to := []string{"10", "MAXVALUE"}
-	toUnb, toMax := []bool{false, true}, []bool{false, true}
-
-	inLo := func(key []string) bool {
-		return rangeStrTupleGE(key, from, fromUnb, fromMax) &&
-			rangeStrTupleLT(key, to, toUnb, toMax)
-	}
-
-	t.Run("fully-open lower bound admits any key", func(t *testing.T) {
-		// (MINVALUE, MINVALUE) is −∞ on both columns: every key is >= it.
-		if !rangeStrTupleGE([]string{"5", "99"}, from, fromUnb, fromMax) {
-			t.Errorf("(5, 99) >= (MINVALUE, MINVALUE) should be true")
-		}
-		if !rangeStrTupleGE([]string{"-100", "-100"}, from, fromUnb, fromMax) {
-			t.Errorf("(-100, -100) >= (MINVALUE, MINVALUE) should be true")
-		}
-	})
-
-	t.Run("concrete prefix below upper bound is in-partition", func(t *testing.T) {
-		// Leading column 5 < 10, so the suffix never matters: in pmc_lo.
-		if !inLo([]string{"5", "99999"}) {
-			t.Errorf("(5, 99999) should route to pmc_lo")
-		}
-	})
-
-	t.Run("MAXVALUE suffix opens the whole second column at the boundary prefix", func(t *testing.T) {
-		// Upper bound (10, MAXVALUE): with leading column == 10, the trailing
-		// MAXVALUE (+∞) means EVERY (10, x) is strictly below the upper edge, so
-		// it stays in pmc_lo (PG treats the suffix edge as +∞).
-		if !inLo([]string{"10", "0"}) {
-			t.Errorf("(10, 0) should route to pmc_lo (10 == prefix, suffix < +∞)")
-		}
-		if !inLo([]string{"10", "999999"}) {
-			t.Errorf("(10, 999999) should route to pmc_lo (suffix still < +∞)")
-		}
-	})
-
-	t.Run("concrete prefix above upper bound is out-of-partition", func(t *testing.T) {
-		// Leading column 11 > 10: above the upper edge regardless of suffix.
-		if rangeStrTupleLT([]string{"11", "0"}, to, toUnb, toMax) {
-			t.Errorf("(11, 0) < (10, MAXVALUE) should be false")
-		}
-	})
-
-	t.Run("concrete prefix + MAXVALUE lower edge excludes equal-prefix keys", func(t *testing.T) {
-		// A sibling pmc_hi would start FROM (10, MAXVALUE): a key (10, x) is NOT
-		// >= (10, +∞) for any finite x — it belongs to pmc_lo, not pmc_hi. This
-		// is the mirror invariant that keeps the two partitions non-overlapping.
-		hiFrom := []string{"10", "MAXVALUE"}
-		hiUnb, hiMax := []bool{false, true}, []bool{false, true}
-		if rangeStrTupleGE([]string{"10", "5"}, hiFrom, hiUnb, hiMax) {
-			t.Errorf("(10, 5) >= (10, MAXVALUE) should be false (suffix +∞ excludes equal prefix)")
-		}
-		if !rangeStrTupleGE([]string{"11", "0"}, hiFrom, hiUnb, hiMax) {
-			t.Errorf("(11, 0) >= (10, MAXVALUE) should be true (leading column exceeds)")
-		}
-	})
 }
 
 // TestPgInheritsEmitsLegacyInheritanceRows pins DU-002 slice 170: a table

@@ -128,16 +128,22 @@ func createNestLoopPlan(p *Path) (Node, outputLayout) {
 	}
 
 	innerPath := p.Children[1]
-	if innerPath != nil && innerPath.RequiredOuter != 0 && innerPath.Kind == PathHashJoin {
-		// M0146-0049d3: a parameterised hash join inner (paramjoin.go).
+	if innerPath != nil && innerPath.Kind == PathMemoize && len(innerPath.Children) == 1 && innerPath.Children[0].Kind != PathIndexScan {
+		return createNestLoopMemoizePlan(p, innerPath)
+	}
+	if innerPath != nil && innerPath.RequiredOuter != 0 && (innerPath.Kind == PathHashJoin || innerPath.Kind == PathMergeJoin) {
+		// M0146-0049d3: a parameterised hash or merge join inner (paramjoin.go).
 		return createNestLoopParamJoinPlan(p, innerPath)
 	}
 	if innerPath != nil && innerPath.RequiredOuter != 0 && innerPath.Kind == PathParamAppend {
 		// M0146-0049: a parameterised Append inner (paramappend.go).
 		return createNestLoopParamAppendPlan(p, innerPath)
 	}
-	if innerPath != nil && innerPath.RequiredOuter != 0 && innerPath.Kind == PathForeign {
+	if innerPath != nil && innerPath.RequiredOuter != 0 && (innerPath.Kind == PathForeign || innerPath.Kind == PathAppendMember) {
 		return createNestLoopForeignPlan(p, innerPath)
+	}
+	if innerPath != nil && innerPath.RequiredOuter != 0 && innerPath.Kind == PathPrebuilt {
+		return createNestLoopLateralPlan(p, innerPath)
 	}
 	if innerPath != nil && innerPath.RequiredOuter != 0 {
 		return createNestLoopIndexJoinPlan(p, innerPath)
@@ -164,17 +170,120 @@ func createNestLoopPlan(p *Path) (Node, outputLayout) {
 		// nil when there is no clause at all — the cartesian pair, which is the
 		// one join a plain nested loop is the ONLY available path for
 		// (`Join.Predicate` is documented nil for CROSS JOIN, plan.go:812).
-		Predicate: in.joinPredicate("PathNestLoop", nil, p.Residual, p.ecClausesLast()),
-		schema:    in.publishedSchema(jt),
-		SJInfo:    p.SJInfo,
+		Predicate:   in.joinPredicate("PathNestLoop", nil, p.Residual, p.Jointype),
+		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
+		schema:      in.publishedSchema(jt),
+		SJInfo:      p.SJInfo,
 	}
 	return j, in.publishedLayout(jt)
+}
+
+// createNestLoopLateralPlan joins a leaf that reads columns of the statement
+// (baseRelInfo.lateral) to an outer side that has them. The leaf was planned one
+// level below the statement's row, and the join pushes its outer row instead of
+// it, so only the columns change. The join clauses become the leaf's filter, as
+// the parameterised subquery scan has them in PostgreSQL.
+func createNestLoopLateralPlan(p *Path, innerPath *Path) (Node, outputLayout) {
+	in := joinInputsFor(p, "PathNestLoop(lateral)", p.Children[0], innerPath)
+	jt := planJoinTypeFor(p, "PathNestLoop(lateral)")
+	if jt != JoinTypeSemi && jt != JoinTypeInner && jt != JoinTypeLeft && jt != JoinTypeAnti {
+		panic(fmt.Sprintf("createPlan: PathNestLoop(lateral) with jointype %v", jt))
+	}
+	outerIndex := in.outerLay.bindingIndex()
+	r := newPlanRewriter(func(e Expr, depth int) (Expr, bool) {
+		o, isOuter := e.(*OuterColumnRef)
+		if !isOuter || o.Level != depth+1 {
+			return e, false
+		}
+		pos, ok := outerIndex[o.Index]
+		if !ok {
+			panic(fmt.Sprintf("createPlan: a lateral leaf reads column %d (%s), which the outer side does not have", o.Index, o.Name))
+		}
+		o.Index = pos
+		return o, true
+	})
+	inner := r.node(in.inner, 0)
+	if r.failed {
+		panic("createPlan: a lateral leaf has an expression that is not enumerated in exprChildSlots")
+	}
+	if pred := in.joinPredicate("PathNestLoop(lateral)", nil, p.Residual, p.Jointype); pred != nil {
+		pred, ok := cloneExprRefs(pred, scopeIgnore, exprRewriter{Rewrite: func(e Expr) Expr {
+			switch c := e.(type) {
+			case *ColumnRef:
+				if c.Index < in.outerCols {
+					return &OuterColumnRef{pos: c.pos, Level: 1, Index: c.Index, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx}
+				}
+				c.Index -= in.outerCols
+			case *OuterColumnRef:
+				c.Level++
+			}
+			return e
+		}})
+		if !ok {
+			panic("createPlan: the clause of a lateral leaf has an expression that is not enumerated in exprChildSlots")
+		}
+		inner = &Filter{pos: inner.Pos(), Child: inner, Predicate: pred}
+	}
+	return &Join{
+		pos:         in.outer.Pos(),
+		Type:        jt,
+		Algo:        JoinAlgoNestedLoop,
+		Lateral:     true,
+		Left:        in.outer,
+		Right:       inner,
+		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
+		schema:      in.publishedSchema(jt),
+		SJInfo:      p.SJInfo,
+	}, in.publishedLayout(jt)
+}
+
+// createNestLoopMemoizePlan makes the join without the cache and puts a Memoize node
+// over its inner side. The cache of an index probe is a part of the
+// NestedLoopIndexJoin instead (createNestLoopIndexJoinPlan).
+func createNestLoopMemoizePlan(p *Path, memoPath *Path) (Node, outputLayout) {
+	info := memoPath.MemoizeInfo
+	if info == nil {
+		panic("createPlan: PathMemoize with no MemoizeInfo; the cache was never costed")
+	}
+	bare := *p
+	bare.Children = []*Path{p.Children[0], memoPath.Children[0]}
+	var n Node
+	var lay outputLayout
+	if bare.Children[1].Kind == PathBitmapHeapScan {
+		n, lay = createNestLoopParamJoinPlan(&bare, bare.Children[1])
+	} else {
+		n, lay = createNestLoopPlan(&bare)
+	}
+	j, ok := n.(*Join)
+	if !ok || !j.Lateral || (j.Type != JoinTypeInner && j.Type != JoinTypeLeft) {
+		panic(fmt.Sprintf("createPlan: PathMemoize below %T", n))
+	}
+	outerLay := lay[:len(j.Left.Output())]
+	keys := make([]Expr, len(info.keys))
+	for i, k := range info.keys {
+		keys[i] = bindOuterRow(k.expr, 0, outerLay, 1)
+	}
+	m := &Memoize{
+		pos:        j.Right.Pos(),
+		Child:      j.Right,
+		KeyExprs:   keys,
+		SingleRow:  p.InnerUnique,
+		EstEntries: info.estEntries,
+		Binary:     info.binary,
+	}
+	stampPlanCost(m, memoPath)
+	j.Right = m
+	return j, lay
 }
 
 // outerParamKey translates a probe-key expression onto the outer layout
 // (validating coordinates exactly as translateToLayout does — same
 // panics, same order) and then re-roots every same-scope ColumnRef as an
-// OuterColumnRef at level 1: PG's nestloop param. R25
+// OuterColumnRef of the loop being built: PG's nestloop param. Its level is
+// nestLoopParamLevel until moveBelowParamLoop has numbered the inner side, which
+// every caller must apply before it makes the join. R25
 // (plan-parity-fix-take2) decomposes `NestedLoopIndexJoin` into a
 // `Join{Lateral}` over a parameterized `IndexScan`, and the lateral
 // driver resolves outer references from its per-tuple pushed row
@@ -192,7 +301,7 @@ func outerParamKey(what string, e Expr, lay outputLayout, index map[int]int) Exp
 	out, ok := cloneExprRefs(t, scopeIgnore, exprRewriter{
 		Rewrite: func(n Expr) Expr {
 			if cr, isCol := n.(*ColumnRef); isCol {
-				return &OuterColumnRef{pos: cr.Pos(), Level: 1, Index: cr.Index,
+				return &OuterColumnRef{pos: cr.Pos(), Level: nestLoopParamLevel, Index: cr.Index,
 					Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx}
 			}
 			return n
@@ -374,11 +483,13 @@ func createNestLoopIndexJoinPlan(p *Path, innerPath *Path) (Node, outputLayout) 
 		// scope (BindLateralOuter contract, plan.go). Without it the
 		// generic nestloop would Materialize the probe once and replay
 		// it — returning every row for the first outer tuple's key.
-		Lateral:   true,
-		Left:      in.outer,
-		Right:     is,
-		Predicate: in.joinPredicate("PathNestLoop(NLI)", nil, p.Residual, p.ecClausesLast()),
-		schema:    in.publishedSchema(jtNLI),
+		Lateral:     true,
+		Left:        in.outer,
+		Right:       moveBelowParamLoop("NLI", is),
+		Predicate:   in.joinPredicate("PathNestLoop(NLI)", nil, p.Residual, p.Jointype),
+		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
+		schema:      in.publishedSchema(jtNLI),
 	}
 	return j, in.publishedLayout(jtNLI)
 }
@@ -420,14 +531,16 @@ func createNestLoopIndexJoinPlanFused(p *Path, innerPath *Path, memoPath *Path, 
 	// M0145-0007 slice 2: the elected-path route (fused index probe).
 	noteNLIBuilt(nliRouteSearch, jtNLI, innerPath.IndexInfo.Name)
 	nli := &NestedLoopIndexJoin{
-		pos:       in.outer.Pos(),
-		Type:      jtNLI,
-		Outer:     in.outer,
-		Inner:     is,
-		Predicate: in.joinPredicate("PathNestLoop(NLI)", nil, p.Residual, p.ecClausesLast()),
-		schema:    in.publishedSchema(jtNLI),
+		pos:         in.outer.Pos(),
+		Type:        jtNLI,
+		Outer:       in.outer,
+		Inner:       is,
+		Predicate:   in.joinPredicate("PathNestLoop(NLI)", nil, p.Residual, p.Jointype),
+		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
+		schema:      in.publishedSchema(jtNLI),
 	}
-	nli.InnerMemo = memoizeNodeFor(memoPath, is, keys)
+	nli.InnerMemo = memoizeNodeFor(memoPath, is, keys, p.InnerUnique)
 	stampPlanCost(nli.InnerMemo, memoPath)
 	return nli, in.publishedLayout(jtNLI)
 }
@@ -443,14 +556,10 @@ func createNestLoopIndexJoinPlanFused(p *Path, innerPath *Path, memoPath *Path, 
 // one column and probe on another — a cache that returns the wrong rows, not a
 // slow one.
 //
-// `SingleRow` is decided here and not on the path because it is a property of
-// the INDEX the probe ended up using (`Index.Unique` with every index column
-// bound), which is a fact about the built node; the path-level decision was only
-// ever whether a cache pays. (The deleted legacy `maybeAttachMemoize` applied
-// the same test; M0147-0051.)
-func memoizeNodeFor(memoPath *Path, is Node, keys []Expr) *Memoize {
-	idx, _, _, _ := nliInnerProbe(is)
-	singleRow := idx != nil && idx.Unique && len(keys) == len(idx.Columns)
+// singleRow is the join's InnerUnique, as create_memoize_path gets
+// extra->inner_unique: that join reads one row and leaves, so an entry has to be
+// complete then. Any other join reads to the end.
+func memoizeNodeFor(memoPath *Path, is Node, keys []Expr, singleRow bool) *Memoize {
 	return &Memoize{
 		pos:        is.Pos(),
 		Child:      is,
@@ -554,8 +663,10 @@ func createNestLoopBitmapJoinPlan(p *Path, innerPath *Path) (Node, outputLayout)
 		// Residual-only: the probe clauses moved onto the probe above (MOVE,
 		// not copy — R48 doctrine). In the corpus equi-probe shape Residual
 		// is nil and combineAnd(nil) is nil, so the join line vanishes.
-		Predicate: in.joinPredicate("PathNestLoop(NLI-bitmap)", nil, p.Residual, p.ecClausesLast()),
-		schema: in.publishedSchema(jt),
+		Predicate:   in.joinPredicate("PathNestLoop(NLI-bitmap)", nil, p.Residual, p.Jointype),
+		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
+		schema:      in.publishedSchema(jt),
 	}, in.publishedLayout(jt)
 }
 

@@ -1,0 +1,20 @@
+-- The columns of a row get their types when it is assigned, and records are compared by them.
+create type c as (a numeric, b text);
+create table t(i int, v c, ar numeric[]);
+insert into t values (1, (1.0, 'b'), '{1.0,2}'), (2, (1.00, 'b'), '{1,2.00}'), (3, (10, 'a'), '{10}'), (4, (9, null), null);
+select i from t where v in (select v from t where i = 2) order by i;
+select i from t where v in ((1, 'b'), (9, null));
+create table ins(a c, b numeric[], d c[]);
+insert into ins values (row(1/7.0::float8, 2.5), array[1/3.0::float8], array[row(1.5::float8, 3)::c]);
+insert into ins(a) values (row(1));
+insert into ins(a) values (row(1, 2, 3));
+insert into ins(a) values (row(true, 2));
+update ins set a = row(1/7.0::float8, 9);
+select * from ins;
+prepare p(numeric, c, int) as select $1, $2, $3;
+execute p(1/3.0::float8, row(1/3.0::float8, 3), 2.5::float8);
+select octet_length(''::bpchar), octet_length('a7 '::bpchar);
+create domain m3 as char(3);
+create domain n41 as numeric(4,1);
+select 'abc'::m3, 'abc '::text::m3, 1.26::n41;
+select 'abcd'::m3;

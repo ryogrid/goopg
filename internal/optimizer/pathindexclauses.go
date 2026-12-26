@@ -98,6 +98,9 @@ import (
 // a lossy index qual is one the index only approximates, which no B-tree
 // equality is.
 type indexPathClause struct {
+	// exprKey is the key, over the columns of the table, if it is an expression and
+	// ri its clause.
+	exprKey Expr
 	// ri is `IndexClause.rinfo`: the ORIGINAL clause, kept by identity so
 	// `createPlan` can tell that a clause it is about to place as a filter is
 	// already being applied by the probe (`is_redundant_with_indexclauses`).
@@ -162,6 +165,9 @@ type indexPathClause struct {
 	// the lossy bound on c0, local the comparison, which the scan checks
 	// exactly per entry (IndexScan.RowCompare).
 	rowCompare bool
+	// memberFirst is for a clause that filteredMemberPath checks: how it is
+	// written.
+	memberFirst bool
 }
 
 // indexPathClauses is `build_index_paths`' `index_clauses` accumulation

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"encoding/binary"
 	"errors"
 	"io"
 	"math"
@@ -43,9 +44,8 @@ func longMessage(typ byte) bool {
 	return false
 }
 
-// blockAllocator hands out payload memory. Small payloads share blocks, so that
-// a result of many short rows costs few allocations; the block size grows from
-// 1 kB so that a connection that only runs commands stays small.
+// blockAllocator hands out the memory of the messages before the first
+// ReadyForQuery. Small ones share a block.
 type blockAllocator struct {
 	block []byte
 	next  int
@@ -62,15 +62,6 @@ func (a *blockAllocator) alloc(n int) []byte {
 	p := a.block[:n:n]
 	a.block = a.block[n:]
 	return p
-}
-
-// payload implements libpq.FrameReader.PayloadBuffer: libpq's header sanity
-// checks, and no size limit below the protocol's own.
-func (a *blockAllocator) payload(typ byte, length uint32) ([]byte, error) {
-	if length < 4 || length > math.MaxInt32 || length > 30000 && !longMessage(typ) {
-		return nil, &syncLossError{typ, int32(length)}
-	}
-	return a.alloc(int(length) - 4), nil
 }
 
 // inbox is the queue between the reader goroutine and the session.
@@ -101,8 +92,8 @@ func (in *inbox) notify() {
 	}
 }
 
-// put queues a message, waiting for space; it returns false once the inbox is closed.
-func (in *inbox) put(m message) bool {
+// put queues messages, waiting for space; it returns false once the inbox is closed.
+func (in *inbox) put(msgs ...message) bool {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	for in.bytes >= queueLimit && !in.closed {
@@ -111,9 +102,16 @@ func (in *inbox) put(m message) bool {
 	if in.closed {
 		return false
 	}
-	in.msgs = append(in.msgs, m)
-	in.bytes += len(m.payload) + 5
-	in.notify()
+	in.msgs = append(in.msgs, msgs...)
+	rows := true
+	for _, m := range msgs {
+		in.bytes += len(m.payload) + 5
+		rows = rows && (m.typ == libpq.MsgDataRow || m.typ == libpq.MsgRowDescription)
+	}
+	// Nobody can use rows before the end of their result, so they wake nobody.
+	if !rows || in.bytes >= queueLimit {
+		in.notify()
+	}
 	return true
 }
 
@@ -157,16 +155,56 @@ func (in *inbox) close() {
 }
 
 // readLoop is the reader goroutine. It ends on the first read error, which for
-// a closed connection is the one Close provokes.
-func readLoop(fr *libpq.FrameReader, in *inbox) {
+// a closed connection is the one Close provokes. It reads into blocks and queues
+// the messages of a block together; their payloads stay where they were read.
+func readLoop(r io.Reader, in *inbox) {
+	block := make([]byte, 1<<10) // grows, so that a connection that only runs commands stays small
+	var msgs []message
+	start, end := 0, 0 // of what is read and not queued
 	for {
-		f, err := fr.ReadFrame()
+		n, err := r.Read(block[end:])
+		full := end+n == len(block)
+		end += n
+		need := 0 // bytes of the last message, if its length has arrived
+		for end-start >= 5 {
+			typ, length := block[start], binary.BigEndian.Uint32(block[start+1:])
+			// libpq's checks of a header, and no limit below the protocol's own.
+			if length < 4 || length > math.MaxInt32 || length > 30000 && !longMessage(typ) {
+				if len(msgs) == 0 || in.put(msgs...) {
+					in.fail(&syncLossError{typ, int32(length)})
+				}
+				return
+			}
+			if need = 1 + int(length); need > end-start {
+				break
+			}
+			msgs = append(msgs, message{typ, block[start+5 : start+need : start+need]})
+			start, need = start+need, 0
+		}
+		if len(msgs) > 0 {
+			if !in.put(msgs...) {
+				return
+			}
+			clear(msgs)
+			msgs = msgs[:0]
+		}
 		if err != nil {
+			if err == io.EOF && start < end {
+				err = io.ErrUnexpectedEOF
+			}
 			in.fail(err)
 			return
 		}
-		if !in.put(message{f.Type, f.Payload}) {
-			return
+		if full || start+need > len(block) {
+			size := len(block)
+			if size > maxBlock { // was made for one message
+				size = maxBlock
+			} else if full {
+				size = min(2*size, maxBlock)
+			}
+			next := make([]byte, max(size, need))
+			end = copy(next, block[start:end])
+			block, start = next, 0
 		}
 	}
 }

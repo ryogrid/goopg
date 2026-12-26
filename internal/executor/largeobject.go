@@ -159,7 +159,7 @@ func evalLoCreate(fn string, args []Datum, ctx *Context) (Datum, error) {
 	}
 	// LargeObjectCreate stamps get_user_default_acl's result into lomacl.
 	owner := currentRoleOID(im, ctx)
-	aclText, err := loDefaultACLText(im, owner)
+	aclText, err := loDefaultACLText(ctx, im, owner)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -214,7 +214,9 @@ func evalLoUnlink(args []Datum, ctx *Context) (Datum, error) {
 		}
 	}
 	// inv_drop's performDeletion also removes the object's comment.
-	im.SetComment(largeObjectRelationOID, loid, 0, "", commentDBOid(ctx))
+	if err := setComment(ctx, largeObjectRelationOID, loid, 0, ""); err != nil {
+		return Datum{}, err
+	}
 	return NewIntDatum(1), nil
 }
 
@@ -253,6 +255,9 @@ func evalHasLargeObjectPrivilege(args []Datum, ctx *Context, pos int) (Datum, er
 	if loCompatPrivileges(ctx) {
 		return NewBoolDatum(true), nil
 	}
-	obj := aclObject{owner: owner, aclText: acl, letters: "rw", defaultOwner: "rw"}
+	obj, err := largeObjectACLObject(im, owner, acl)
+	if err != nil {
+		return Datum{}, err
+	}
 	return NewBoolDatum(aclAnyHeld(im, role, obj, want)), nil
 }

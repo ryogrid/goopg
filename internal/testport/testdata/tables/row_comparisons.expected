@@ -1,0 +1,153 @@
+-- = and <> of two rows are comparisons of their elements (make_row_comparison_op).
+CREATE TABLE t (a int, b text, c numeric, PRIMARY KEY (a));
+CREATE TABLE
+INSERT INTO t VALUES (1, 'x', 1.5), (2, 'y', NULL), (3, NULL, 3);
+INSERT 0 3
+CREATE TABLE p (k int, v int) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE p_1 PARTITION OF p FOR VALUES IN (1, 2);
+CREATE TABLE
+CREATE TABLE p_2 PARTITION OF p FOR VALUES IN (3, 4);
+CREATE TABLE
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE (k, v) = (1, 2);
+           QUERY PLAN            
+---------------------------------
+ Seq Scan on p_1 p
+   Filter: ((k = 1) AND (v = 2))
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE ROW(k, v) = ROW(1, 2) AND v > 0;
+                 QUERY PLAN                  
+---------------------------------------------
+ Seq Scan on p_1 p
+   Filter: ((v > 0) AND (k = 1) AND (v = 2))
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE (k, v) <> (1, 2);
+               QUERY PLAN               
+----------------------------------------
+ Append
+   ->  Seq Scan on p_1
+         Filter: ((k <> 1) OR (v <> 2))
+   ->  Seq Scan on p_2
+         Filter: ((k <> 1) OR (v <> 2))
+(5 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE (k, v) < (1, 2);
+               QUERY PLAN                
+-----------------------------------------
+ Append
+   ->  Seq Scan on p_1
+         Filter: (ROW(k, v) < ROW(1, 2))
+   ->  Seq Scan on p_2
+         Filter: (ROW(k, v) < ROW(1, 2))
+(5 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM p JOIN t ON (p.k, p.v) = (t.a, 5);
+             QUERY PLAN              
+-------------------------------------
+ Hash Join
+   Hash Cond: (t.a = p.k)
+   ->  Seq Scan on t
+   ->  Hash
+         ->  Append
+               ->  Seq Scan on p_1
+                     Filter: (v = 5)
+               ->  Seq Scan on p_2
+                     Filter: (v = 5)
+(9 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE (k, v) IS DISTINCT FROM (1, 2);
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Append
+   ->  Seq Scan on p_1
+         Filter: ((k IS DISTINCT FROM 1) OR (v IS DISTINCT FROM 2))
+   ->  Seq Scan on p_2
+         Filter: ((k IS DISTINCT FROM 1) OR (v IS DISTINCT FROM 2))
+(5 rows)
+
+SET enable_seqscan = off;
+SET
+EXPLAIN (COSTS OFF) SELECT * FROM t WHERE (a, b) = (1, 'x');
+          QUERY PLAN          
+------------------------------
+ Index Scan using t_pkey on t
+   Index Cond: (a = 1)
+   Filter: (b = 'x'::text)
+(3 rows)
+
+SELECT a, (a, b) = (1, 'x') AS eq, (a, b) <> (1, 'x') AS ne, (a, b, c) = (2, 'y', NULL) AS n FROM t ORDER BY a;
+ a | eq | ne | n 
+---+----+----+---
+ 1 | t  | f  | f
+ 2 | f  | t  | 
+ 3 | f  | t  | f
+(3 rows)
+
+SELECT a, ROW(a) = ROW(1) AS one, (a, (b, c)) = (1, ('x'::text, 1.5)) AS nested FROM t WHERE b IS NOT NULL ORDER BY a;
+ a | one | nested 
+---+-----+--------
+ 1 | t   | t
+ 2 | f   | f
+(2 rows)
+
+SELECT a, count(*), (a, count(*)) = (1, 1) AS agg FROM t GROUP BY a HAVING (a, count(*)) <> (2, 1) ORDER BY a;
+ a | count | agg 
+---+-------+-----
+ 1 |     1 | t
+ 3 |     1 | f
+(2 rows)
+
+SELECT a, (a, rank() OVER (ORDER BY a)) = (2, 2) AS win FROM t ORDER BY a;
+ a | win 
+---+-----
+ 1 | f
+ 2 | t
+ 3 | f
+(3 rows)
+
+SELECT (1, 2) = (1, 2, 3);
+ERROR:  unequal number of entries in row expressions
+LINE 1: SELECT (1, 2) = (1, 2, 3);
+                      ^
+SELECT (1, 2) < (1, 2, 3);
+ERROR:  unequal number of entries in row expressions
+LINE 1: SELECT (1, 2) < (1, 2, 3);
+                      ^
+SELECT ROW() = ROW();
+ERROR:  cannot compare rows of zero length
+LINE 1: SELECT ROW() = ROW();
+                     ^
+SELECT ROW() IS DISTINCT FROM ROW();
+ ?column? 
+----------
+ f
+(1 row)
+
+SELECT (1, NULL) IS DISTINCT FROM (1, NULL) AS a, (1, NULL) IS NOT DISTINCT FROM (1, 2) AS b, (1, 2) IS NOT DISTINCT FROM (1, 2) AS c;
+ a | b | c 
+---+---+---
+ f | f | t
+(1 row)
+
+SELECT (1, 2) IS DISTINCT FROM (1, 2, 3);
+ERROR:  unequal number of entries in row expressions
+LINE 1: SELECT (1, 2) IS DISTINCT FROM (1, 2, 3);
+                      ^
+SELECT t1.a FROM t t1 JOIN t t2 ON (t1.*) = (t2.*) ORDER BY 1;
+ a 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+PREPARE q (int, text) AS SELECT a FROM t WHERE (a, b) = ($1, $2);
+PREPARE
+EXECUTE q (1, 'x');
+ a 
+---
+ 1
+(1 row)
+

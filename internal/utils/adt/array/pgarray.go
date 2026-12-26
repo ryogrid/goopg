@@ -36,65 +36,30 @@ import (
 	"github.com/goopg/goopg/internal/nodes"
 )
 
-// OutputStyle carries the three session GUCs that upstream's array element
-// output functions read. array_out (postgres/src/backend/utils/adt/
-// arrayfuncs.c) does not format anything itself: it calls the ELEMENT type's
-// own output function per element, so `timestamptz_out` inside an array honours
-// `TimeZone` and `DateStyle` exactly as it does for a scalar column, and
-// `date_out`/`timestamp_out` honour `DateStyle`. Verified against PG 18.3:
-//
-//	SET TimeZone='America/Los_Angeles'; SET DateStyle='Postgres, DMY';
-//	SELECT ARRAY['2020-06-15 10:00:00+00']::timestamptz[];
-//	  → {"Mon 15 Jun 03:00:00 2020 PDT"}
-//
-// goopg renders an array to text at HEAP-DECODE time rather than at output
-// time, and most decode sites (catalog reload, VACUUM, ANALYZE, DDL rescans)
-// have no session at all — hence an explicit parameter with a documented
-// default rather than an ambient lookup. The scan operators that DO hold a
-// *executor.Context pass the session's values; everything else passes
-// DefaultOutputStyle. M0119-0006.
+// OutputStyle says how the elements that hold OIDs are written. All other elements
+// have one form here: ISO dates, UTC, IntervalStyle postgres, hex bytea. Their form
+// in the session's style is made by the executor's output functions.
 type OutputStyle struct {
-	// Style and Order are the pair config.ParseDateStyleValue returns
-	// ("ISO"/"MDY", "German"/"DMY", …).
-	Style, Order string
-	// Zone is the raw `TimeZone` GUC spelling; "" means the boot default, UTC
-	// (config.FormatTimestampTZ resolves it).
-	Zone string
-	// RegOut renders a reg* array element's 4-byte OID as its name —
-	// executor.RegOut's contract (OID 0 → "-", an unresolvable OID → the
-	// numeric spelling). internal/pgarray is a leaf and cannot import the
-	// executor, so the executor threads the renderer in as a value from
-	// arrayOutputStyle; a nil renderer (the pgoutput decoder and pure-codec
-	// callers have no catalog) falls back to "-"/numeric. M0119-0006 reg*
-	// element slice.
+	// RegOut is the name of a reg* value, or nil for its number; OID 0 is "-".
 	RegOut func(typeName string, oid uint32) string
-	// ByteaMode selects the `bytea_output` GUC's rendering for a bytea array
-	// element: "" or "hex" (the default) → ByteaOutHex, "escape" →
-	// ByteaOutEscape. Any other/unrecognised spelling also falls back to hex,
-	// matching the scalar renderer (PG validates the enum at SET time, so the
-	// output path never needs to error). M0134-0001 S12.
-	ByteaMode string
+	// RegAsOID leaves RegOut to the roles in an aclitem.
+	RegAsOID bool
 }
 
-// DefaultOutputStyle is the boot-default rendering — ISO/MDY dates in UTC —
-// used by every decode site that has no session to read GUCs from. It is what
-// this package did unconditionally before OutputStyle existed, so a caller that
-// passes it gets byte-identical output to the pre-M0119-0006-42nd-slice code.
-func DefaultOutputStyle() OutputStyle { return OutputStyle{Style: "ISO", Order: "MDY"} }
+// DefaultOutputStyle writes OIDs as numbers.
+func DefaultOutputStyle() OutputStyle { return OutputStyle{} }
 
 // pgEpochUnixSec is 2000-01-01T00:00:00Z as a Unix timestamp — the origin both
 // the `date` (days) and `timestamp`/`timestamptz` (microseconds) images count
 // from.
 const pgEpochUnixSec = 946684800
 
-// FormatDateElem renders a `date` array element's stored day count the way
-// date_out does under the session DateStyle. The ±infinity sentinels are
-// DateStyle-independent, matching upstream's EncodeSpecialDate.
+// FormatDateElem renders a `date` array element's stored day count.
 //
 // The day count is applied with AddDate, not a Duration: `date` spans
 // 4713 BC .. 5874897 AD and that many days does not fit a time.Duration's
 // nanosecond int64.
-func FormatDateElem(days int32, st OutputStyle) string {
+func FormatDateElem(days int32) string {
 	switch days {
 	case math.MaxInt32:
 		return "infinity"
@@ -102,35 +67,29 @@ func FormatDateElem(days int32, st OutputStyle) string {
 		return "-infinity"
 	}
 	t := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, int(days))
-	return misc.FormatDate(t, st.Style, st.Order)
+	return misc.FormatDate(t, "ISO", "MDY")
 }
 
-// FormatTimestampElem renders a `timestamp` array element under the session
-// DateStyle (timestamp_out; print_tz=false — a zone-less timestamp never grows
-// an offset, whatever TimeZone says).
-func FormatTimestampElem(micros int64, st OutputStyle) string {
+// FormatTimestampElem renders a `timestamp` array element.
+func FormatTimestampElem(micros int64) string {
 	switch micros {
 	case math.MaxInt64:
 		return "infinity"
 	case math.MinInt64:
 		return "-infinity"
 	}
-	return misc.FormatTimestamp(timestampMicrosToTime(micros), st.Style, st.Order)
+	return misc.FormatTimestamp(timestampMicrosToTime(micros), "ISO", "MDY")
 }
 
-// FormatTimestampTZElem renders a `timestamptz` array element under BOTH the
-// session TimeZone and DateStyle (timestamptz_out). This is the arm the
-// 2026-08-12 deferral row was filed against: it used to render in UTC
-// unconditionally, so any session with another zone read a correct instant back
-// under the wrong offset.
-func FormatTimestampTZElem(micros int64, st OutputStyle) string {
+// FormatTimestampTZElem renders a `timestamptz` array element, in UTC.
+func FormatTimestampTZElem(micros int64) string {
 	switch micros {
 	case math.MaxInt64:
 		return "infinity"
 	case math.MinInt64:
 		return "-infinity"
 	}
-	return misc.FormatTimestampTZ(timestampMicrosToTime(micros), st.Style, st.Order, st.Zone)
+	return misc.FormatTimestampTZ(timestampMicrosToTime(micros), "ISO", "MDY", "UTC")
 }
 
 // timestampMicrosToTime converts the stored microseconds-since-2000 image to an
@@ -154,7 +113,7 @@ func timestampMicrosToTime(micros int64) time.Time {
 // catalog.Type{Name:<ELEMENT type>, IsArray:true}, so elemName here is the
 // element name — never "int4[]" and never "_int4".
 func ElemTypeInfo(elemName string) (oid uint32, size, align int, varlena, ok bool) {
-	switch strings.ToLower(elemName) {
+	switch elemName {
 	case "int2", "smallint":
 		return 21, 2, 2, false, true
 	case "int4", "integer", "int", "serial", "serial4":
@@ -266,8 +225,8 @@ func ElemTypeInfo(elemName string) (oid uint32, size, align int, varlena, ok boo
 		if !catalog.FixedLengthGeoTid() {
 			return 0, 0, 0, false, false
 		}
-		size, align, _ := fixedgeo.Width(strings.ToLower(elemName))
-		return fixedGeoElemOID[strings.ToLower(elemName)], size, align, false, true
+		size, align, _ := fixedgeo.Width(elemName)
+		return fixedGeoElemOID[elemName], size, align, false, true
 	default:
 		return 0, 0, 0, false, false
 	}
@@ -293,15 +252,32 @@ func RenderText(elemName string, payload []byte) (string, error) {
 // RenderTextStyled is RenderText with the session's DateStyle/TimeZone, which
 // upstream's array_out reaches through the element output functions it calls.
 func RenderTextStyled(elemName string, payload []byte, st OutputStyle) (string, error) {
+	// A column of a domain over an array type used to hold the text itself. No
+	// array has that many dimensions (ndim is its first byte).
+	if len(payload) > 0 && (payload[0] == '{' || payload[0] == '[') {
+		return string(payload), nil
+	}
 	if len(payload) < 20 {
 		// Empty / 0-dim array (ndim==0) → "{}".
 		return "{}", nil
 	}
-	if ndim := int32(binary.LittleEndian.Uint32(payload[0:4])); ndim == 0 {
+	ndim := int(int32(binary.LittleEndian.Uint32(payload[0:4])))
+	if ndim == 0 {
 		return "{}", nil
 	}
-	n := int(binary.LittleEndian.Uint32(payload[12:16]))
-	if n <= 0 {
+	if ndim < 0 || ndim > MaxDim || len(payload) < 12+8*ndim {
+		return "", fmt.Errorf("pgarray: invalid number of dimensions: %d", ndim)
+	}
+	var shape Value
+	for i := 0; i < ndim; i++ {
+		shape.Dims = append(shape.Dims, int(int32(binary.LittleEndian.Uint32(payload[12+4*i:]))))
+		shape.Lower = append(shape.Lower, int(int32(binary.LittleEndian.Uint32(payload[12+4*(ndim+i):]))))
+	}
+	n, tooLarge := itemCount(shape.Dims)
+	if tooLarge != nil {
+		return "", tooLarge
+	}
+	if n == 0 {
 		return "{}", nil
 	}
 	wantOID, size, align, varlena, ok := ElemTypeInfo(elemName)
@@ -326,40 +302,37 @@ func RenderTextStyled(elemName string, payload []byte, st OutputStyle) (string, 
 	// nonzero when the array carries a null bitmap right after lbound[0]:
 	// bit i clear = element i is NULL and has no data (ARR_NULLBITMAP).
 	// M0149-0046a.
-	elemData := payload[20:]
+	header := 12 + 8*ndim
+	elemData := payload[header:]
 	var nullBitmap []byte
 	if dataOffset := int(binary.LittleEndian.Uint32(payload[4:8])); dataOffset > 0 {
 		nb := (n + 7) / 8
-		if dataOffset-4 > len(payload) || 20+nb > len(payload) {
+		if dataOffset-4 > len(payload) || header+nb > len(payload) {
 			return "", fmt.Errorf("pgarray: dataoffset %d out of range for a %d-byte array", dataOffset, len(payload)+4)
 		}
-		nullBitmap = payload[20 : 20+nb]
+		nullBitmap = payload[header : header+nb]
 		elemData = payload[dataOffset-4:]
 	}
-	var sb strings.Builder
-	sb.WriteByte('{')
 	off := 0
-	for i := 0; i < n; i++ {
+	var failed error
+	text := shape.Render(ElemDelim(elemName), func(sb *strings.Builder, i int) {
+		if failed != nil {
+			return
+		}
 		if nullBitmap != nil && nullBitmap[i/8]&(1<<(i%8)) == 0 {
-			if i > 0 {
-				sb.WriteByte(ElemDelim(elemName))
-			}
 			sb.WriteString("NULL")
-			continue
+			return
 		}
 		off += alignPad(off, align)
 		s, adv, err := DecodeElemStyled(elemName, elemData[min(off, len(elemData)):], varlena, size, st)
 		if err != nil {
-			return "", err
-		}
-		if i > 0 {
-			sb.WriteByte(ElemDelim(elemName))
+			failed = err
+			return
 		}
 		sb.WriteString(s)
 		off += adv
-	}
-	sb.WriteByte('}')
-	return sb.String(), nil
+	})
+	return text, failed
 }
 
 // DecodeElem renders one in-array element and reports how many bytes it spans.
@@ -372,7 +345,7 @@ func DecodeElem(elemName string, data []byte, varlena bool, size int) (string, i
 // timetz_out are DateStyle-independent — confirmed against PG 18.3, where
 // `SET DateStyle='German'` leaves a time[] element as 10:00:00).
 func DecodeElemStyled(elemName string, data []byte, varlena bool, size int, st OutputStyle) (string, int, error) {
-	lower := strings.ToLower(elemName)
+	lower := elemName
 	if varlena {
 		if len(data) < 4 {
 			return "", 0, fmt.Errorf("truncated array text element")
@@ -400,7 +373,7 @@ func DecodeElemStyled(elemName string, data []byte, varlena bool, size int, st O
 			// be quoted safely). The backslash makes array_out quote it, so the
 			// element comes back as PG prints it: {"\\x0102"} under hex,
 			// {"\\000\\001..."}-shaped under escape. M0134-0001 S12.
-			return QuoteTextElem(ByteaOutStyled(data[4:sz], st.ByteaMode)), sz, nil
+			return QuoteTextElem(ByteaOutHex(data[4:sz])), sz, nil
 		}
 		// Quoted by the element type's own delimiter, the one RenderTextStyled
 		// joins with (';' for a legacy text-element box[]). M0149-0001k3.
@@ -466,13 +439,13 @@ func DecodeElemStyled(elemName string, data []byte, varlena bool, size int, st O
 	// function verbatim; QuoteTextElem then applies array_out's quoting, which
 	// is not optional for timestamp/timestamptz (their text contains a space).
 	case "date":
-		return QuoteTextElem(FormatDateElem(int32(binary.LittleEndian.Uint32(data[:4])), st)), 4, nil
+		return QuoteTextElem(FormatDateElem(int32(binary.LittleEndian.Uint32(data[:4])))), 4, nil
 	case "time":
 		return QuoteTextElem(datetime.FormatTime(int64(binary.LittleEndian.Uint64(data[:8])))), 8, nil
 	case "timestamp":
-		return QuoteTextElem(FormatTimestampElem(int64(binary.LittleEndian.Uint64(data[:8])), st)), 8, nil
+		return QuoteTextElem(FormatTimestampElem(int64(binary.LittleEndian.Uint64(data[:8])))), 8, nil
 	case "timestamptz":
-		return QuoteTextElem(FormatTimestampTZElem(int64(binary.LittleEndian.Uint64(data[:8])), st)), 8, nil
+		return QuoteTextElem(FormatTimestampTZElem(int64(binary.LittleEndian.Uint64(data[:8])))), 8, nil
 	case "timetz":
 		micros := int64(binary.LittleEndian.Uint64(data[:8]))
 		zone := int32(binary.LittleEndian.Uint32(data[8:12]))
@@ -491,7 +464,7 @@ func DecodeElemStyled(elemName string, data []byte, varlena bool, size int, st O
 		if oid == 0 {
 			return "-", 4, nil
 		}
-		if st.RegOut != nil {
+		if st.RegOut != nil && !st.RegAsOID {
 			return QuoteTextElem(st.RegOut(lower, oid)), 4, nil
 		}
 		return strconv.FormatUint(uint64(oid), 10), 4, nil
@@ -608,7 +581,7 @@ var fixedGeoElemOID = map[string]uint32{
 // for every other type goopg stores. array_in splits and array_out joins and
 // quotes on it. M0149-0001k3.
 func ElemDelim(elemName string) byte {
-	if strings.EqualFold(elemName, "box") {
+	if elemName == "box" {
 		return ';'
 	}
 	return ','

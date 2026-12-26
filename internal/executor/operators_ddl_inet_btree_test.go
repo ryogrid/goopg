@@ -136,13 +136,13 @@ var inetKeyOrderCorpus = []string{
 // btreeKeyTypeRejectionError, and the pre-existing scalar types must stay
 // accepted (the corpus below would regress them if the allow-list shrank).
 func TestSupportedBTreeKeyTypeAcceptsInet(t *testing.T) {
-	for _, typ := range []string{"inet", "cidr", "int4", "int8", "numeric", "text", "int2", "bool", "bytea"} {
+	for _, typ := range []string{"inet", "cidr", "int4", "int8", "numeric", "text", "int2", "bool", "bytea", "jsonb"} {
 		if !isSupportedBTreeKeyType(typ) {
 			t.Errorf("isSupportedBTreeKeyType(%q) = false, want true", typ)
 		}
 	}
 	// Non-vacuity: types with no btree opclass in PG must stay rejected.
-	for _, typ := range []string{"box", "point", "json", "jsonb"} {
+	for _, typ := range []string{"box", "point", "json"} {
 		if isSupportedBTreeKeyType(typ) {
 			t.Errorf("isSupportedBTreeKeyType(%q) = true, want false", typ)
 		}
@@ -289,7 +289,7 @@ func TestInetExpressionKeyGateAcceptsInet(t *testing.T) {
 	// createBTreeIndex resolves index expressions exactly like the build path:
 	// ResolveIndexPredicate populates the ColumnRef's Type, which
 	// ExprResultType then reports.
-	planExpr, err := optimizer.ResolveIndexPredicate(pe, tbl)
+	planExpr, err := optimizer.ResolveIndexPredicate(nil, pe, tbl)
 	if err != nil || planExpr == nil {
 		t.Fatalf("ResolveIndexPredicate: %v", err)
 	}

@@ -41,7 +41,7 @@ const (
 // overflowCodeForType maps a BinaryOp ResultType to its inline overflow code.
 // Mirrors the int2/int4 cases of the overflow switch in evalExprSlot.
 func overflowCodeForType(resultType string) uint8 {
-	switch strings.ToLower(resultType) {
+	switch resultType {
 	case "int2", "smallint":
 		return ovfInt2
 	case "int4", "integer", "int":
@@ -55,7 +55,7 @@ func overflowCodeForType(resultType string) uint8 {
 // path (the fast path's exact integer/decimal arithmetic diverges from
 // PostgreSQL float8 semantics), so such BinaryOps fall back to ExprAdapter.
 func isFloatResultType(resultType string) bool {
-	switch strings.ToLower(resultType) {
+	switch resultType {
 	case "float8", "double precision", "double", "float4", "real", "float":
 		return true
 	}
@@ -80,6 +80,7 @@ const (
 	ExprCoalesce                // childA = first argument, childB = the rest (another ExprCoalesce, or the last argument)
 	ExprOuterColumnRef          // payload[0:4] = int32 level, [4:8] = int32 column index; orig kept for the error path
 	ExprExecParamRef            // payload[0:4] = int32 PARAM_EXEC slot; orig kept for the error path
+	ExprTextOutput              // output = the output function of childA's type; the value is its text
 )
 
 // noExpr is the sentinel "no expression child" index, analogous to noChild.
@@ -99,7 +100,8 @@ const noExpr = int32(-1)
 // so it adds no retention.
 type ExprNode struct {
 	Kind    ExprKind
-	_pad    [3]byte
+	qual    bool // an AND of a qual: see buildQual
+	_pad    [2]byte
 	childA  int32        // left/only child index; noExpr if none
 	childB  int32        // right child index; noExpr if none
 	payload [40]byte     // per-Kind inline data (see constants above)
@@ -112,6 +114,7 @@ type ExprNode struct {
 	// caseInfo is the ExprCase node's arms (evalFastCase), nil for every
 	// other kind.
 	caseInfo *exprCaseInfo
+	output   *textOutput // of an ExprTextOutput
 }
 
 // exprTreeSlab is the flat slice of ExprNode for a single statement.
@@ -124,6 +127,38 @@ type exprTreeSlab []ExprNode
 // correctness is always preserved).
 func (s *exprTreeSlab) buildExpr(e optimizer.Expr) int32 {
 	return s.buildExprCtx(e, nil)
+}
+
+// buildQual is ExecInitQual: buildExprCtx for a condition whose reader rejects NULL
+// as it does false. Its evaluation stops at the first conjunct that is one of them.
+func (s *exprTreeSlab) buildQual(e optimizer.Expr, ctx *Context) int32 {
+	idx := s.buildExprCtx(e, ctx)
+	s.markQual(idx)
+	return idx
+}
+
+func (s *exprTreeSlab) markQual(idx int32) {
+	if idx == noExpr {
+		return
+	}
+	if n := &(*s)[idx]; n.Kind == ExprBinaryOp && parser.OpCode(n.payload[0]) == parser.OpAnd {
+		n.qual = true
+		s.markQual(n.childA)
+		s.markQual(n.childB)
+	}
+}
+
+// evalQual is evalExprSlot for such a condition.
+func evalQual(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) {
+	b, ok := e.(*optimizer.BinaryOp)
+	if !ok || b.Op != parser.OpAnd {
+		return evalExprSlot(e, slot, ctx)
+	}
+	v, err := evalQual(b.Left, slot, ctx)
+	if err != nil || v.IsNull() || v.Kind == KindBool && !v.BoolValue() {
+		return v, err
+	}
+	return evalQual(b.Right, slot, ctx)
 }
 
 // buildExprCtx is buildExpr with optional CONSTANT FOLDING.
@@ -160,6 +195,14 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		}
 	}
 	switch t := e.(type) {
+	case *optimizer.TypedStringLit:
+		if t.CacheValid {
+			if d, err := evalTypedStringLit(t, ctx); err == nil {
+				*s = append(*s, ExprNode{Kind: ExprConstVal, constVal: &d})
+				return int32(len(*s)) - 1
+			}
+		}
+
 	case *optimizer.ColumnRef:
 		idx := int32(len(*s))
 		// orig is kept so the bounds-check arm of evalFastExpr can raise the
@@ -222,18 +265,17 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		return idx
 
 	case *optimizer.BinaryOp:
-		// `||` with a reg*-typed operand renders that operand through its
-		// output function (regArgText) on the interpreted twin; the compiled
-		// payload has no bit left to carry it, so it keeps the adapter.
-		// M0149-0001h1a33.
-		if t.Op == parser.OpConcat && (isRegTypedExpr(t.Left) || isRegTypedExpr(t.Right)) {
+		// The compiled payload has no room for the types of the operands.
+		// concatOperandNodes compiles the usual case.
+		if t.Op == parser.OpConcat && (concatModeOf(t.Left, t.Right) != concatText && concatNeedsTypes(ctx, t) || ctx == nil && concatOfUserType(t)) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx
 		}
 		// Float-typed arithmetic must use evalExprSlot's float64 path; the
 		// fast path's exact arithmetic diverges from PostgreSQL float8 output.
-		if isFloatResultType(t.ResultType) {
+		// The containment operators of jsonb and ^ are found by their operands' types.
+		if isFloatResultType(t.ResultType) || isJSONBContains(t) || comparesArrayElems(t) || isNumericPower(t) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx
@@ -245,12 +287,11 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// the strings — producing "(abs,20)" >= "(abs,)" = TRUE instead of NULL.
 		// M0097-0128.
 		// ROW(...) calls take the same path (M0146-0080).
-		if _, okL := rowCtorElems(t.Left); okL {
-			if _, okR := rowCtorElems(t.Right); okR && isRowCompareOp(t.Op) {
-				idx := int32(len(*s))
-				*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
-				return idx
-			}
+		// So does the comparison of two records, which needs the types of their columns.
+		if isRowCompareOp(t.Op) && mayBeRecord(ctx, t.Left) && mayBeRecord(ctx, t.Right) {
+			idx := int32(len(*s))
+			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
+			return idx
 		}
 		// Row-constructor = (SELECT ...) must use evalExprSlot's element-wise
 		// comparison path (evalRowFuncCallVsSubqueryExpr). The fast path's
@@ -278,12 +319,20 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 				}
 			}
 		}
+		if isComparisonOpCode(t.Op) && comparesByImage(ctx, t.Left, t.Right) {
+			idx := int32(len(*s))
+			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
+			return idx
+		}
 		// Reserve this node's slot BEFORE recursing into children so the
 		// index is stable even if subsequent appends reallocate the slab.
 		idx := int32(len(*s))
 		*s = append(*s, ExprNode{Kind: ExprBinaryOp})
 		childA := s.buildExprCtx(t.Left, ctx)
 		childB := s.buildExprCtx(t.Right, ctx)
+		if t.Op == parser.OpConcat {
+			childA, childB = s.concatOperandNodes(ctx, t, childA, childB)
+		}
 		(*s)[idx].childA = childA
 		(*s)[idx].childB = childB
 		(*s)[idx].payload[0] = uint8(t.Op)
@@ -311,10 +360,10 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// MUST agree, which is why they share one helper.
 		binary.LittleEndian.PutUint32((*s)[idx].payload[8:], uint32(declaredBpcharTypmod(t.Left)))
 		binary.LittleEndian.PutUint32((*s)[idx].payload[12:], uint32(declaredBpcharTypmod(t.Right)))
-		if isBareStringLit(t.Left) {
+		if isUnknownOperand(t.Left) {
 			(*s)[idx].payload[16] |= 1
 		}
-		if isBareStringLit(t.Right) {
+		if isUnknownOperand(t.Right) {
 			(*s)[idx].payload[16] |= 2
 		}
 		// Bit 2: a comparison of two character-string operands, which
@@ -350,13 +399,26 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		}
 		return idx
 
+	case *optimizer.CastExpr:
+		child, out := noExpr, castOutput(ctx, t)
+		if out != nil {
+			child = s.buildExprCtx(t.Operand, ctx)
+		}
+		if child == noExpr {
+			idx := int32(len(*s))
+			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
+			return idx
+		}
+		return s.textOutputNode(child, out)
+
 	case *optimizer.CaseExpr:
 		// M0122-0012 slice 47: CASE compiles, so a CASE inside an aggregate
 		// argument, a projection or a qual no longer flattens the slot into a
 		// Row and re-boxes it for every branch it evaluates (evalCaseExpr's
-		// path through evalExprSlot). A malformed arm keeps the adapter.
+		// path through evalExprSlot). A malformed arm keeps the adapter, and so does
+		// one that compares key images.
 		for _, w := range t.Whens {
-			if w.When == nil || w.Then == nil {
+			if w.When == nil || w.Then == nil || t.Operand != nil && comparesByImage(ctx, t.Operand, w.When) {
 				idx := int32(len(*s))
 				*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 				return idx
@@ -368,13 +430,13 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		if t.Operand != nil {
 			ci.operand = s.buildExprCtx(t.Operand, ctx)
 			ci.opBP = declaredBpcharTypmod(t.Operand)
-			ci.opLit = isBareStringLit(t.Operand)
+			ci.opLit = isUnknownOperand(t.Operand)
 		}
 		for _, w := range t.Whens {
 			ci.whens = append(ci.whens, s.buildExprCtx(w.When, ctx))
 			ci.thens = append(ci.thens, s.buildExprCtx(w.Then, ctx))
 			ci.whenBP = append(ci.whenBP, declaredBpcharTypmod(w.When))
-			ci.whenLit = append(ci.whenLit, isBareStringLit(w.When))
+			ci.whenLit = append(ci.whenLit, isUnknownOperand(w.When))
 		}
 		if t.Else != nil {
 			ci.els = s.buildExprCtx(t.Else, ctx)
@@ -388,7 +450,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// (TPC-DS Q97's `ssci.customer_sk IS NOT NULL AND csci.customer_sk IS
 		// NULL`). A row-valued operand keeps the adapter: its field-wise rule
 		// (evalRowNullTest) is not the scalar test.
-		if _, isRow := t.Operand.(*optimizer.RowExpr); isRow || t.Operand == nil {
+		if t.Operand == nil || mayBeRecord(ctx, t.Operand) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx
@@ -419,21 +481,25 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 
 	case *optimizer.UnaryOp:
 		idx := int32(len(*s))
+		if isFloatNegation(t) {
+			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
+			return idx
+		}
 		*s = append(*s, ExprNode{Kind: ExprUnaryOp})
 		childA := s.buildExprCtx(t.Operand, ctx)
 		(*s)[idx].childA = childA
 		(*s)[idx].payload[0] = uint8(t.Op)
+		(*s)[idx].payload[1] = negationOverflow(t)
 		binary.LittleEndian.PutUint32((*s)[idx].payload[4:], uint32(int32(t.Pos())))
 		return idx
 
-	default:
-		// ExprAdapter: keep the original planner.Expr alive via orig and
-		// delegate to evalExprSlot at evaluation time. Covers CastExpr,
-		// FuncCall, CaseExpr, SubqueryExpr, InExpr, ExtractExpr, etc.
-		idx := int32(len(*s))
-		*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
-		return idx
 	}
+	// ExprAdapter: keep the original planner.Expr alive via orig and
+	// delegate to evalExprSlot at evaluation time. Covers CastExpr,
+	// FuncCall, CaseExpr, SubqueryExpr, InExpr, ExtractExpr, etc.
+	idx := int32(len(*s))
+	*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
+	return idx
 }
 
 // buildCoalesce compiles COALESCE(args...) as an ExprCoalesce chain: the
@@ -470,6 +536,14 @@ func evalFastColumnRefErr(n *ExprNode, slot SlotView, ctx *Context, colIdx, widt
 			"executor: compiled/interpreted ColumnRef bounds disagree at index %d (width %d)", colIdx, width)}
 	}
 	return Datum{}, &ExecError{Code: "XX000", Message: fmt.Sprintf("column ref %d out of slot range %d", colIdx, width)}
+}
+
+// column is the index of an ExprColumnRef, -1 for another node.
+func (n *ExprNode) column() int {
+	if n.Kind != ExprColumnRef {
+		return -1
+	}
+	return int(int32(binary.LittleEndian.Uint32(n.payload[:])))
 }
 
 // evalFastExpr evaluates the expression tree rooted at exprs[idx] against slot.
@@ -625,7 +699,7 @@ func evalFastExpr(exprs exprTreeSlab, idx int32, slot SlotView, ctx *Context) (D
 		// Found by the PS6.2 parity corpus (619 diffs, 2 root causes).
 		switch op {
 		case parser.OpAnd:
-			if left.Kind == KindBool && !left.BoolValue() {
+			if left.Kind == KindBool && !left.BoolValue() || n.qual && left.IsNull() {
 				return left, nil
 			}
 		case parser.OpOr:
@@ -710,7 +784,11 @@ func evalFastExpr(exprs exprTreeSlab, idx int32, slot SlotView, ctx *Context) (D
 		if err != nil {
 			return Datum{}, err
 		}
-		return evalUnary(op, operand, int(int32(binary.LittleEndian.Uint32(n.payload[4:]))))
+		result, err := evalUnary(op, operand, int(int32(binary.LittleEndian.Uint32(n.payload[4:]))))
+		if err == nil && n.payload[1] != 0 {
+			err = fastIntOverflow(n, &result)
+		}
+		return result, err
 
 	case ExprAdapter:
 		return evalExprSlot(n.orig, slot, ctx)
@@ -722,6 +800,13 @@ func evalFastExpr(exprs exprTreeSlab, idx int32, slot SlotView, ctx *Context) (D
 			return Datum{}, err
 		}
 		return NewBoolDatum(operand.IsNull() != (n.payload[0] == 1)), nil
+
+	case ExprTextOutput:
+		v, err := evalFastExpr(exprs, n.childA, slot, ctx)
+		if err != nil || v.IsNull() || v.Kind == KindBytes && n.payload[0] == 1 {
+			return v, err
+		}
+		return NewStringDatum(n.output.text(ctx, v)), nil
 
 	case ExprCase:
 		return evalFastCase(exprs, n.caseInfo, slot, ctx)
@@ -1027,6 +1112,24 @@ func fastCompareDatum(a, b *Datum) (int, bool) {
 	return 0, true
 }
 
+// negationOverflow is the width that the result of int2um or int4um has to fit, for
+// fastIntOverflow.
+func negationOverflow(x *optimizer.UnaryOp) uint8 {
+	if x.Op != parser.OpUnaryNeg {
+		return 0
+	}
+	if ic, ok := x.Operand.(*optimizer.IntegerConst); ok && ic.Value != -1<<31 {
+		return 0 // -(2147483648) is int4, but its operand is int8
+	}
+	switch optimizer.ExprType(x.Operand).Name {
+	case "int2", "smallint":
+		return ovfInt2
+	case "int4", "int", "integer":
+		return ovfInt4
+	}
+	return 0
+}
+
 // fastIntOverflow is the int2/int4 overflow check shared by the per-row
 // BinaryOp arm and evalFastBinaryApply.
 //
@@ -1093,7 +1196,7 @@ func exprFoldable(e optimizer.Expr) bool {
 	case *optimizer.UnaryOp:
 		return exprFoldable(x.Operand)
 	case *optimizer.CastExpr:
-		return exprFoldable(x.Operand)
+		return x.Elem == nil && exprFoldable(x.Operand)
 	case *optimizer.IsNullExpr:
 		return exprFoldable(x.Operand)
 	case *optimizer.IsBoolExpr:
@@ -1116,20 +1219,13 @@ func exprFoldable(e optimizer.Expr) bool {
 //     whether earlier rows were already returned. Left uncompiled, it raises
 //     per row exactly as before.
 //
-//  2. The value DEPENDS ON SESSION SETTINGS. This is a parallel-only
-//     wrong-answer hazard and it is not hypothetical: gatherOp Opens the
-//     leader's child with the session Context but each worker with a
-//     NewWorkerContext whose GetSetting is deliberately nil
-//     (parallel_worker_ctx.go). timeZoneFromCtx returns "" for such a
-//     Context, so a zone-less TIMESTAMPTZ literal reads as the session
-//     TimeZone in the leader and as the default zone in every worker — and
-//     folding would freeze those two DIFFERENT constants into two plans
-//     evaluating the same query.
+//  2. The value DEPENDS ON SESSION SETTINGS, which a statement can change
+//     while it runs (set_config), and of which a parallel worker knows only
+//     those in workerSettingNames.
 //
 // Rather than enumerate which types consult the session — a list that would
 // drift — the check is self-verifying: evaluate once with the caller's
-// Context and once with a settings-blind copy of it, which is precisely what
-// a worker sees. Fold only if both agree. Anything session-sensitive
+// Context and once with a settings-blind copy of it. Fold only if both agree. Anything session-sensitive
 // disagrees (or errors) and is declined.
 //
 // This mirrors the rule evalTypedStringLit already applies to its own cache:

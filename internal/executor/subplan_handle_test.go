@@ -210,20 +210,16 @@ func TestClassifySubPlanKinds(t *testing.T) {
 	}
 }
 
-// TestPlanContainsWorkTableScanSeesThroughIncrementalSort:
-// M0141-S7-exec-b — planContainsWorkTableScan (operators_cte_dml.go) must
-// see through an IncrementalSort exactly like it already does through Sort,
-// or a recursive CTE whose body picks up an Incremental Sort over its
-// WorkTableScan would wrongly be materialized instead of streamed (a
-// correctness bug, not a missed optimization: cteScanOp.Open decides
-// streaming vs. caching from this function's answer).
-func TestPlanContainsWorkTableScanSeesThroughIncrementalSort(t *testing.T) {
-	wts := &optimizer.WorkTableScan{}
-	plan := &optimizer.IncrementalSort{Child: wts}
-	if !planContainsWorkTableScan(plan) {
-		t.Fatal("planContainsWorkTableScan missed a WorkTableScan under an IncrementalSort")
+// TestReadsWorkTableSeesThroughIncrementalSort: a WITH query that reads the working table
+// of the recursive query around it is computed again in each round, whatever is above the
+// scan (M0141-S7-exec-b); one that has the RecursiveUnion in it is not.
+func TestReadsWorkTableSeesThroughIncrementalSort(t *testing.T) {
+	scan := &optimizer.WorkTableScan{Table: &optimizer.WorkTable{Name: "c"}}
+	plan := &optimizer.IncrementalSort{Child: scan}
+	if !optimizer.ReadsWorkTable(plan) {
+		t.Fatal("missed a WorkTableScan under an IncrementalSort")
 	}
-	if planContainsWorkTableScan(&optimizer.IncrementalSort{Child: &optimizer.SeqScan{}}) {
-		t.Fatal("planContainsWorkTableScan false-positived over an IncrementalSort with no WorkTableScan below it")
+	if optimizer.ReadsWorkTable(&optimizer.RecursiveUnion{Anchor: &optimizer.SeqScan{}, Recursive: plan, Table: scan.Table}) {
+		t.Fatal("the table is that of the plan itself")
 	}
 }

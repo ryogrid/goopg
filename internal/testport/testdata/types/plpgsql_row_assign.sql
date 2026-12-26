@@ -1,0 +1,12 @@
+set timezone to 'America/New_York';
+create type ct as (a timestamptz, b varchar(3), n numeric(4,1), i int, f bool);
+do $$ declare c ct := row('05/07/2020', 'abc', '1.26', '7', 't'); begin raise notice '%', c; end $$;
+do $$ declare c ct := row(now()::text::text, 12, 1.26::float8, 1.7, 'yes'::text); begin raise notice '%', c.n; raise notice '%', c.i; raise notice '%', c.f; end $$;
+do $$ declare c ct; begin c := row(null, 'abcd', 1, 1, null); end $$;
+do $$ declare c ct; begin c := row(null, 'abcd  '::text, 1, 1, null); end $$;
+do $$ declare c ct; begin c := row(null, 'a', 12345, 1, null); end $$;
+do $$ declare c ct; begin c := row(null, 'a', 1, 'x', null); end $$;
+do $$ declare c ct; begin c := row(null, 'a', 1, 'x'::text, null); end $$;
+do $$ declare c ct; begin c := row(null, 'a', 1); raise notice '%', c; end $$;
+do $$ declare c ct; begin c := row(null, 'a', 1, 2, null, 3); raise notice '%', c; end $$;
+drop type ct;

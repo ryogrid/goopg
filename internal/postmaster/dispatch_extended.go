@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/utils/errcodes"
@@ -25,13 +25,13 @@ import (
 //
 // Bind parameters go through the input function of their type (bindDatums) into
 // executor.Context.Params.
-func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, query string, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
+func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, query string, plans *planSource, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
 	// DROP DATABASE has real parser grammar (a generic no-op DDL absorption,
 	// DropCompatStmt) that would otherwise shadow tryHandleDatabaseDDL's real
 	// catalog-backed DROP entirely — see dispatchSimpleQueryViaExecutor's
 	// identical pre-parse check (dispatch.go) for the full explanation.
 	if kind, _ := classifyDatabaseDDL(query); kind == databaseDDLDrop {
-		if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), sess); handled {
+		if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess)}, sess); handled {
 			return res, qerr
 		}
 	}
@@ -49,30 +49,43 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// instead of bypassing it. Hoisted: Get and Put below must use the
 	// identical key.
 	declared := boundParamTypes(params)
-	cacheFP := extendedPlanFingerprint(sess, declared)
+	cacheable := s.pc != nil && !isTransactionOrCursorKeyword(leadingKeyword(query))
+	cacheKey := ""
+	if cacheable {
+		cacheKey = planCacheKey(query, connDBOid, s.extendedFingerprint(sess, declared))
+	}
 	var node optimizer.Node
+	var rels []optimizer.PlanRelation // of a cached plan
+	// Without parameters there is one plan. Otherwise plans chooses, for which it
+	// needs the values, except if they do not matter.
+	mode := ""
+	if len(params) > 0 {
+		mode = planCacheMode(sess)
+	}
+	lockEpoch := executor.ExclusiveLockEpoch()
 	var stmt parser.Stmt // nil on a cache hit
-	isMove := false
 	// Whether this Execute's statement takes a snapshot (stmtRequiresSnapshot).
 	// A cache hit is always a planned query or DML. M0095-0004i12.
 	takesSnapshot := true
-	if s.pc != nil && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
-		if cached, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
-			node = cached
+	if cacheable && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
+		if e, ok := s.pc.lookup(cacheKey); ok && (len(params) == 0 || e.valueFree && mode != "force_custom_plan") {
+			node, rels = e.node, e.rels
+			if len(params) > 0 {
+				plans.genericPlans++
+			}
 		}
 	}
 	if node == nil {
-		stmts, move, err := parseWithMove(query)
-		isMove = move
+		stmts, err := plans.parse(query)
 		if err != nil {
 			// CREATE/DROP/ALTER DATABASE and CREATE/DROP/ALTER ROLE are not
 			// parser grammar (same string-prefix wire-dispatch bypass the
 			// simple-query path uses in dispatchSimpleQueryViaExecutor) — try
 			// that bypass here too before surfacing a syntax error. M0119-0004.
-			if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), sess); handled {
+			if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit(), checks: sessionSettingChecks(sess)}, sess); handled {
 				return res, qerr
 			}
-			if res, qerr, handled := s.tryCompatNoopExtended(query, connTx.actingRole(), connTx.SessionUser); handled {
+			if res, qerr, handled := s.tryCompatNoopExtended(query, connTx.DBName, connTx.actingRole(), connTx.SessionUser); handled {
 				return res, qerr
 			}
 			msg, extra := syntaxErrorMsg(err)
@@ -105,7 +118,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			return nil, &extendedQueryError{Code: errcodes.SyntaxError, Message: "extended query may contain only one statement"}
 		}
 		stmt = stmts[0]
-		takesSnapshot = stmtRequiresSnapshot(stmt)
+		takesSnapshot = executor.StmtRequiresSnapshot(stmt)
 		// LISTEN / NOTIFY / UNLISTEN are handled at the server layer (the planner
 		// has no node for them). The simple path intercepts them before planning
 		// (dispatch.go:2671); the extended path must too, or they fail at
@@ -182,19 +195,25 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 	cursor := isCursorStmt(stmt) && connTx != nil
-	if err := s.resolveCurrentOfInStmt(connTx, stmt); err != nil {
-		return nil, newExtendedQueryError(err)
-	}
-	if stmt != nil && !cursor {
+	choose := stmt != nil && !cursor && len(params) > 0
+	if stmt != nil && !cursor && !choose {
 		var perr error
 		planCat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
-		node, perr = optimizer.PlanWithSettings(stmt, planCat, sessionPlannerSettings(sess))
-		if errors.Is(perr, optimizer.ErrFdwSessionRequired) {
+		if spc, ok := planCat.(*catalog.SearchPathCatalog); ok && s.cfg.TxnMgr != nil {
+			spc.TransactionXmin = func() storage.TransactionID {
+				if own.open {
+					return s.cfg.TxnMgr.TransactionXmin(own.tx)
+				}
+				return s.cfg.TxnMgr.TransactionXmin(connTx.Tx())
+			}
+		}
+		node, perr = optimizer.PlanWithSettings(stmt, planCat, sessionPlannerSettings(sess).WithContext(stmtCtx))
+		if errors.Is(perr, optimizer.ErrFdwSessionRequired) || perr == nil && optimizer.PlanIsPrivate(node) {
 			node, foreignPlanCat = nil, planCat
 		} else if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
-		} else if s.pc != nil && planCacheIsCacheable(node) && !isCurrentOfDML(stmt) {
-			s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node)
+		} else if cacheable && planCacheIsCacheable(node) {
+			s.pc.Put(cacheKey, node, lockEpoch)
 		}
 	}
 
@@ -205,16 +224,16 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// Begin/EndLocalTransaction hooks and the pending type-DDL queues.
 	txNode, isTxVerb := node.(*optimizer.Transaction)
 
-	if !isTxVerb && node != nil {
-		// P6: wrap AFTER the plan-cache read/write above, so the cache holds the
-		// SERIAL plan and the Gather is chosen per statement from this session's
-		// GUCs. See applyParallelPostPass in dispatch.go for why the placement
-		// matters.
-		//
-		// Note this path reads the GUCs from `sess` directly rather than from an
-		// executor context: on the extended protocol, planning happens ~40 lines
-		// before ectx exists.
-		node = optimizer.MaybeAddGather(node, optimizer.ParallelSettings{
+	// P6: wrap AFTER the plan-cache read/write above, so the cache holds the
+	// SERIAL plan and the Gather is chosen per statement from this session's
+	// GUCs. See applyParallelPostPass in dispatch.go for why the placement
+	// matters.
+	//
+	// Note this path reads the GUCs from `sess` directly rather than from an
+	// executor context: on the extended protocol, planning happens ~40 lines
+	// before ectx exists.
+	addGather := func(node optimizer.Node) optimizer.Node {
+		return optimizer.MaybeAddGather(node, optimizer.ParallelSettings{
 			MaxWorkersPerGather: sessionMaxParallelWorkersPerGather(sess),
 			MinTableScanBlocks:  sessionMinParallelTableScanSize(sess),
 			LeaderParticipates:  sessionParallelLeaderParticipation(sess),
@@ -225,6 +244,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			BlocksForIndex: parallelBlocksForIndexFrom(s.cfg.Catalog),
 		})
 	}
+	if !isTxVerb && node != nil {
+		node = addGather(node)
+	}
 
 	// An RR/SSI transaction pins its snapshot at its first snapshot-taking
 	// statement, not at BEGIN (see dispatch.go). M0095-0004i12.
@@ -233,7 +255,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		return nil, &extendedQueryError{Code: errcodes.SystemError, Message: err.Error()}
 	}
 
-	ectx := executor.NewContext()
+	ectx := s.newExecContext()
 	own.ectx = ectx
 	// Stage 9 (D4.2): tear down SubPlan rescan handles with the
 	// statement's Context (see dispatch.go for rationale).
@@ -249,6 +271,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	defer ectx.ReleaseSpillFiles()
 	ectx.Ctx = stmtCtx
 	wireNotices(ectx, w)
+	ectx.QueryText = query
 	// What the operators queued goes out before the ErrorResponse too.
 	sendQueued := func() {
 		for _, fields := range executorNoticeFrames(ectx) {
@@ -256,11 +279,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 	defer sendQueued()
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
+	ectx.Catalog = s.sessionCatalog(sess)
+	ectx.PubSub = pubSubOf(s.cfg.PubSub, sess)
 	s.wireExtensionRows(ectx, dbName) // per-database pg_extension (M0110-0003 gap #7c)
-	ectx.TxnMgr = s.cfg.TxnMgr
-	ectx.MultiXact = s.cfg.MultiXact
 	ectx.Tx = own.tx
 	// The connection's ProcArray slot. The simple path sets this from
 	// connTx.ProcNum (dispatch.go); the extended path must too, or
@@ -275,10 +296,13 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}
 	// A CALL or DO outside a block and a pipeline may end the transaction, as on
 	// the simple path.
+	ectx.IsolationChanged = own.isolationChanged
 	if own.open && !sess.InTransactionBlock() {
 		ectx.PLpgSQLCommitChain = own.chain
+		ectx.CommitBetweenRelations = own.betweenRelations(stmt)
 	}
 	ectx.Snap = snap
+	own.wireStatementLocks(ectx, lockEpoch)
 	ectx.Checkpointer = s.cfg.Checkpointer
 	if s.cfg.WalSummarizer != nil {
 		ectx.WalSummarizerState = s.walSummarizerStatus
@@ -301,13 +325,12 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			_, eff, ok := sess.Get(name)
 			return eff, ok
 		}
+		ectx.PlannerSettings = func() optimizer.PlannerSettings { return sessionPlannerSettings(sess) }
 		ectx.GetSettingDisplay = func(name string) (string, bool) {
 			_, eff, ok := sess.GetDisplay(name)
 			return eff, ok
 		}
-		ectx.SetSetting = func(name, value string, isLocal bool) error {
-			return sess.Set(name, value, isLocal)
-		}
+		ectx.SetSetting = sessionSetSetting(ectx, sess)
 		ectx.PushFunctionConfig = sessionPushFunctionConfig(sess)
 		ectx.PushSessionRole = func(role string) func() {
 			sess.PushRole(role)
@@ -371,10 +394,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		if bs := connTx.Session(); bs != nil {
 			ectx.Session = bs
 			ectx.SetCmdCounter(bs.CmdCounter())
-			ectx.CommandCounterIncrement()
-			ectx.CmdID = ectx.GetCurrentCommandId(true)
+			ectx.SetComboCIDStore(bs.ComboCIDStore())
 		}
-		ectx.TempTableShadows = connTx.TempTableShadows
 		ectx.PendingEnumValues = connTx.PendingEnumValues
 		ectx.PendingCreatedEnums = connTx.PendingCreatedEnums
 		// Transaction-scoped lock identity: a LOCK TABLE (or a maintenance
@@ -390,14 +411,19 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		// can only be used in transaction blocks". InExplicitTransaction()
 		// stays false on this throwaway, so the executor's own 25P01 guard is
 		// what fires. M0132-S10.
-		ectx.Session = executor.NewAutocommitUndoSession()
+		ectx.Session = executor.NewImplicitSession()
 	}
+	ectx.CommandCounterIncrement()
+	ectx.CmdID = ectx.GetCurrentCommandId(true)
 	// Seed the statement session's ON COMMIT {DELETE ROWS|DROP} registrations
 	// from the connection's persisted list (sibling of dispatch.go's seeding)
 	// so an autocommit CREATE TEMP TABLE ... ON COMMIT ... registration made
 	// by an earlier message reaches the explicit COMMIT of a later one.
 	// M0134-0072.
 	if bs, ok := ectx.Session.(*executor.BasicSession); ok {
+		if takesSnapshot {
+			bs.NoteSnapshot()
+		}
 		bs.SetOnCommitActions(connTx.OnCommitActions)
 	}
 	// Wire session-authorization/role tracking so a SET SESSION AUTHORIZATION
@@ -409,6 +435,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	if connTx != nil {
 		s.wireSetRole(sess, connTx, ectx)
 		wireSubxacts(sess, connTx, ectx)
+		defer wireSequences(ectx, connTx)()
 		// pg_notify(channel, payload) buffers into the connection's transaction
 		// so it publishes to LISTENers at commit, exactly like the NOTIFY
 		// statement. Mirrors dispatch.go's identical wiring (the simple path
@@ -426,8 +453,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	} else if ectx.Session != nil {
 		own.advisoryOwner = ectx.Session
 	}
-	ectx.PubSub = s.cfg.PubSub
-	ectx.WAL = s.cfg.WAL
+	ectx.Activity = s.cfg.Activity // shows what the statement waits for
+	ectx.EnableOpportunisticPrune = sessionOpportunisticPrune(sess)
 	ectx.SyncRep = s.cfg.SyncRep
 	ectx.SyncCommitMode = sessionSyncCommitMode(sess)
 	ectx.AsyncCommit = sessionAsyncCommit(sess)
@@ -448,6 +475,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		ectx.AlterSubscriptionSlot = s.alterSubscriptionSlot
 		ectx.StopSubscriptionWorker = s.applyLauncher.StopWorker
 	}
+	s.wireServerDDL(ectx, sess)
 	// ON COMMIT DROP at COMMIT changes the catalog with no DDL statement to
 	// trip the per-statement invalidation (sibling of the simple-query wiring
 	// in dispatch.go); runOnCommit calls this hook so a plan cached before the
@@ -482,8 +510,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	ectx.Params = datums
 
 	if cursor {
-		ectx.PlanCatalog = withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
-		res, err := s.extendedCursorStmt(stmtCtx, ectx, connTx, stmt, query, isMove)
+		// PerformCursorOpen plans with the values.
+		ectx.PlanCatalog = executor.WithParamValues(ectx, withParamTypes(withTransactionXmin(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), ectx), declared))
+		res, err := s.extendedCursorStmt(stmtCtx, ectx, connTx, stmt, query)
 		if err != nil {
 			return nil, newExtendedQueryError(err)
 		}
@@ -531,12 +560,46 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}
 
 	if foreignPlanCat != nil {
-		var perr error
-		node, perr = optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(foreignPlanCat, ectx), sessionPlannerSettings(sess))
+		n, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(foreignPlanCat, ectx), sessionPlannerSettings(sess).WithContext(stmtCtx))
 		if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
 		}
+		node = addGather(n)
 	}
+	custom := false
+	if choose {
+		var perr error
+		node, rels, custom, perr = s.planExtended(ectx, sess, stmt, query, cacheKey, lockEpoch, mode, plans,
+			withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared))
+		if perr != nil {
+			return nil, newPlannerExtendedQueryError(perr)
+		}
+		node = addGather(node)
+	}
+	node, err = executor.LockPlan(ectx, node, rels, s.snapshotRefresher(ectx), func() (optimizer.Node, error) {
+		if stmt == nil { // the plan came from the cache
+			stmts, err := parser.Parse(query)
+			if err != nil {
+				return nil, err
+			}
+			stmt = stmts[0]
+		}
+		cat := withParamTypes(withTransactionXmin(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), ectx), declared)
+		if custom {
+			cat = executor.WithParamValues(ectx, cat)
+		}
+		n, err := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(cat, ectx), sessionPlannerSettings(sess).WithContext(stmtCtx))
+		if err != nil {
+			return nil, err
+		}
+		return addGather(n), nil
+	})
+	if err != nil {
+		return nil, newPlannerExtendedQueryError(err)
+	}
+	held := ectx.HoldTables()
+	defer held.Release()
+	defer executor.UseIndexReadSets(ectx, node)()
 	op, err := executor.Build(node)
 	if err != nil {
 		return nil, newExtendedQueryError(err)
@@ -546,6 +609,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// cleanly (AfterTriggerEndQuery); any error exit discards them.
 	endAfterTriggers := executor.BeginAfterTriggerQuery(ectx)
 	defer func() { _ = endAfterTriggers(false) }()
+	executor.BorrowRows(op) // the loop below copies each row before the next
 	if err := op.Open(ectx); err != nil {
 		ectx.NoteStatementFailed()
 		_ = op.Close()
@@ -566,9 +630,12 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		res.Fields = make([]libpq.FieldDescription, len(schema))
 		for i, sc := range schema {
 			res.Fields[i] = wireFieldDescription(s.cfg.Catalog, connDBOid, sc.Name, sc.Type)
+			res.Fields[i].TableOID, res.Fields[i].ColumnAttNum = sc.OrigTable, uint16(sc.OrigCol) // resorigtbl / resorigcol (M0149-0001h1a40)
+			setWireTypeOverride(&res.Fields[i], sc.WireTypeOID)
 		}
 	}
 
+	out := schemaOutput(ectx, schema)
 	var rowCount int64
 	for {
 		slot, err := op.Next()
@@ -590,34 +657,13 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 				return nil, newExtendedQueryError(err)
 			}
 			cells := make([][]byte, len(row))
+			out.NextRow()
 			for i, d := range row {
 				if d.IsNull() {
 					cells[i] = nil
 					continue
 				}
-				// Render through the same per-type formatter the
-				// simple-query path uses (appendTypedCellText) so both
-				// wire protocols agree on float/date/time/timetz/bytea/
-				// regclass output, not just AppendValueText's generic
-				// fallback. M0119-0004 (dispatch_extended vs dispatch
-				// type-switch divergence).
-				if i < len(schema) {
-					cells[i] = s.appendSessionCellText(nil, d, schema[i].Type, ectx)
-					if cells[i] == nil {
-						// Non-null Datum rendered to zero bytes (empty
-						// string/bytea) on a nil dest buffer: append(nil, ...)
-						// with no bytes yields nil, indistinguishable from the
-						// d.IsNull() sentinel above. Coerce to a non-nil
-						// zero-length slice so the DataRow encoder emits
-						// length 0, not the NULL length -1 (M0134-datarow-empty-string).
-						cells[i] = []byte{}
-					}
-					continue
-				}
-				cells[i] = d.AppendValueText(nil)
-				if cells[i] == nil {
-					cells[i] = []byte{}
-				}
+				cells[i] = out.Append([]byte{}, i, d) // not nil, which is NULL
 			}
 			res.Rows = append(res.Rows, cells)
 			rowCount++
@@ -686,7 +732,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 //
 // Returns handled=false when query is not a DDL form this bypass
 // recognises, so the caller falls through to its normal syntax-error path.
-func (s *Server) tryHandleDatabaseOrRoleDDLExtended(query, dbName, actingRole string, sess *misc.SessionRegistry) (*extendedQueryResult, *extendedQueryError, bool) {
+func (s *Server) tryHandleDatabaseOrRoleDDLExtended(query, dbName, actingRole string, st *ddlCallState, sess *misc.SessionRegistry) (*extendedQueryResult, *extendedQueryError, bool) {
 	resolveCurrentGUC := currentGUCResolver(func(name string) (string, bool) {
 		if sess == nil {
 			return "", false
@@ -694,10 +740,7 @@ func (s *Server) tryHandleDatabaseOrRoleDDLExtended(query, dbName, actingRole st
 		_, eff, ok := sess.GetDisplay(name)
 		return eff, ok
 	})
-	if qerr := checkAlterSettingName(sess, query); qerr != nil {
-		return nil, qerr, true
-	}
-	if handled, notice, herr := s.tryHandleDatabaseDDL(query, dbName, actingRole, resolveCurrentGUC); handled {
+	if handled, notice, herr := s.tryHandleDatabaseDDLWith(st, query, dbName, actingRole, resolveCurrentGUC); handled {
 		if herr != nil {
 			hint, detail := "", ""
 			if de, ok := herr.(*databaseDDLError); ok {
@@ -706,22 +749,6 @@ func (s *Server) tryHandleDatabaseOrRoleDDLExtended(query, dbName, actingRole st
 			return nil, &extendedQueryError{Code: databaseDDLErrorSQLState(herr), Message: herr.Error(), Hint: hint, Detail: detail}, true
 		}
 		return &extendedQueryResult{CommandTag: databaseDDLCommandTag(query), Notice: notice}, nil, true
-	}
-	if handled, herr := s.tryHandleRoleDDL(query, dbName, resolveCurrentGUC, actingRole); handled {
-		if herr != nil {
-			return nil, &extendedQueryError{Code: roleErrorSQLState(herr), Message: herr.Error(), Detail: roleErrorDetail(herr)}, true
-		}
-		norm := normalizeCompatSQL(query)
-		var tag string
-		switch {
-		case strings.HasPrefix(norm, "create "):
-			tag = "CREATE ROLE"
-		case strings.HasPrefix(norm, "alter "):
-			tag = "ALTER ROLE"
-		default:
-			tag = "DROP ROLE"
-		}
-		return &extendedQueryResult{CommandTag: tag}, nil, true
 	}
 	return nil, nil, false
 }
@@ -740,13 +767,13 @@ func (s *Server) tryHandleDatabaseOrRoleDDLExtended(query, dbName, actingRole st
 //
 // Returns handled=false when query does not match any compatNoopCommandTag
 // prefix, so the caller falls through to its normal syntax-error path.
-func (s *Server) tryCompatNoopExtended(query string, actingRole, sessionUser string) (*extendedQueryResult, *extendedQueryError, bool) {
+func (s *Server) tryCompatNoopExtended(query, database, actingRole, sessionUser string) (*extendedQueryResult, *extendedQueryError, bool) {
 	tag, ok := compatNoopCommandTag(query)
 	if !ok {
 		return nil, nil, false
 	}
 	if tag == "CREATE SCHEMA" {
-		if werr := s.registerCompatNoopSchema(query, actingRole, sessionUser); werr != nil {
+		if werr := s.registerCompatNoopSchema(query, database, actingRole, sessionUser); werr != nil {
 			return nil, &extendedQueryError{Code: compatNoopSchemaErrorCode(werr), Message: werr.Error()}, true
 		}
 	}

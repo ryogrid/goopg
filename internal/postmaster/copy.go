@@ -239,7 +239,15 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		connDBName = connTx.DBName
 	}
 	planCat := sessionPlanCatalog(sess, s.cfg.Catalog, resolveConnDBOid(s.cfg.Catalog, connDBName))
-	node, err := optimizer.PlanWithSettings(stmts[0], planCat, sessionPlannerSettings(sess))
+	stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess)
+	streaming := false
+	defer func() {
+		if !streaming {
+			stmtCancel()
+		}
+	}()
+	lockEpoch := executor.ExclusiveLockEpoch()
+	node, err := optimizer.PlanWithSettings(stmts[0], planCat, sessionPlannerSettings(sess).WithContext(stmtCtx))
 	// Such a COPY is planned below, once ectx exists.
 	needsSession := errors.Is(err, optimizer.ErrFdwSessionRequired)
 	if err != nil && !needsSession {
@@ -278,7 +286,6 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	} else {
 		sess.BeginImplicitTransaction(false)
 	}
-	streaming := false
 	stmtDone := func() {}
 	defer func() {
 		if !streaming {
@@ -290,10 +297,9 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	if err != nil {
 		return nil, s.copyQueryError(w, e, errcodes.SystemError, err.Error())
 	}
-	ectx := executor.NewContext()
+	ectx := s.newExecContext()
 	defer ectx.CloseSubPlans()
 	own.ectx = ectx
-	stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess)
 	ectx.Ctx = stmtCtx
 	stmtDone = func() {
 		stmtCancel()
@@ -303,29 +309,26 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	if s.cfg.IsStandby != nil {
 		ectx.IsStandby = s.cfg.IsStandby()
 	}
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
-	ectx.TxnMgr = s.cfg.TxnMgr
-	ectx.MultiXact = s.cfg.MultiXact
+	ectx.Catalog = s.sessionCatalog(sess)
 	// The free space map and visibility map, as dispatch wires them for
 	// every other statement (M0146-0216). Without the FSM, COPY's
 	// RelationGetBufferForTuple could neither record a page it left nor find
 	// one with room, so it filled the heap strictly forward where PG's COPY
 	// returns to earlier pages; without the VM, a COPY into an all-visible
 	// page left the page's visibility bit set.
-	ectx.FSM = s.cfg.FSM
-	ectx.VM = s.cfg.VM
 	ectx.Tx = own.tx
-	ectx.Session = executor.NewAutocommitUndoSession()
+	ectx.Session = executor.NewImplicitSession()
 	if !own.open {
 		sess := connTx.Session()
 		ectx.Session = sess
 		ectx.SetCmdCounter(sess.CmdCounter())
-		ectx.CommandCounterIncrement()
-		ectx.CmdID = ectx.GetCurrentCommandId(true)
+		ectx.SetComboCIDStore(sess.ComboCIDStore())
 		ectx.TxnLockBackendID = connTx.LockBackendID
 	}
+	ectx.CommandCounterIncrement()
+	ectx.CmdID = ectx.GetCurrentCommandId(true)
 	ectx.Snap = snap
+	own.wireStatementLocks(ectx, lockEpoch)
 	// Session identity, exactly as dispatch wires every other statement: the
 	// pgstat relation counters (COPY's recordRelInsert staging/pending tiers)
 	// are keyed by sessionStatsID(ectx), and pg_stat_force_next_flush() from
@@ -355,18 +358,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		// PG (M0146-0054). The map is shared; the lastval scalars are saved
 		// back when the COPY ends (deferred below for the synchronous
 		// paths, copyInState.onDone for a CopyIn stream).
-		if connTx.SeqCurrVals == nil {
-			connTx.SeqCurrVals = map[string]int64{}
-		}
-		ectx.CurrSeqVals = connTx.SeqCurrVals
-		ectx.LastSeqVal = connTx.SeqLastVal
-		ectx.LastSeqSet = connTx.SeqLastSet
-		ectx.LastSeqName = connTx.SeqLastName
-		saveSeqState = func() {
-			connTx.SeqLastVal = ectx.LastSeqVal
-			connTx.SeqLastSet = ectx.LastSeqSet
-			connTx.SeqLastName = ectx.LastSeqName
-		}
+		saveSeqState = wireSequences(ectx, connTx)
 	}
 	// Deliver NOTICEs as they are raised (a COPY FROM's trigger RAISE
 	// NOTICE included), as dispatch wires every other statement's context;
@@ -388,6 +380,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 			_, eff, ok := sess.Get(name)
 			return eff, ok
 		}
+		ectx.PlannerSettings = func() optimizer.PlannerSettings { return sessionPlannerSettings(sess) }
 		ectx.GetSettingDisplay = func(name string) (string, bool) {
 			_, eff, ok := sess.GetDisplay(name)
 			return eff, ok
@@ -428,14 +421,20 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		}
 		return nil, e.readyForQuery(w)
 	}
-	if needsSession {
-		node, err := optimizer.PlanWithSettings(stmts[0], optimizer.WithFdwSession(planCat, ectx), sessionPlannerSettings(sess))
-		if err != nil {
-			code, msg := planErrorFields(err)
-			return nil, s.copyQueryError(w, e, code, msg, planErrorHintFields(err)...)
-		}
-		plan = node.(*optimizer.Copy)
+	planNow := func() (optimizer.Node, error) {
+		return optimizer.PlanWithSettings(stmts[0], optimizer.WithFdwSession(planCat, ectx), sessionPlannerSettings(sess).WithContext(ectx.Ctx))
 	}
+	if needsSession {
+		node, err = planNow()
+	}
+	if err == nil {
+		node, err = executor.LockPlan(ectx, node, nil, s.snapshotRefresher(ectx), planNow)
+	}
+	if err != nil {
+		code, msg := planErrorFields(err)
+		return nil, s.copyQueryError(w, e, code, msg, planErrorHintFields(err)...)
+	}
+	plan = node.(*optimizer.Copy)
 	switch plan.Direction {
 	case optimizer.CopyTo:
 		if plan.Endpoint == optimizer.CopyEndpointFile {
@@ -521,7 +520,13 @@ func (s *Server) runInlineCopy(r *libpq.FrameReader, w *libpq.FrameWriter, ectx 
 	// database even though the standalone path (dispatchCopyViaExecutor,
 	// fixed the same loop) and every other statement in the batch resolved
 	// it (M0122-0015a Rule-#2 twin: `BEGIN; COPY t1 TO STDOUT; COMMIT`).
-	node, perr := optimizer.PlanWithSettings(cs, ctxPlanCatalog(ectx, s.cfg.Catalog), ctxPlannerSettings(ectx))
+	planNow := func() (optimizer.Node, error) {
+		return optimizer.PlanWithSettings(cs, ctxPlanCatalog(ectx, s.cfg.Catalog), ctxPlannerSettings(ectx))
+	}
+	node, perr := planNow()
+	if perr == nil {
+		node, perr = executor.LockPlan(ectx, node, nil, s.snapshotRefresher(ectx), planNow)
+	}
 	if perr != nil {
 		code, msg := planErrorFields(perr)
 		return s.writeQueryError(w, code, msg, planErrorHintFields(perr)...)
@@ -616,13 +621,8 @@ func (s *Server) runInlineCopyFromStdin(r *libpq.FrameReader, w *libpq.FrameWrit
 		switch f.Type {
 		case libpq.MsgCopyData:
 			if from.IsBinary() {
-				done, perr := from.PushBinaryData(f.Payload)
-				if perr != nil {
+				if _, perr := from.PushBinaryData(f.Payload); perr != nil {
 					return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr), execErrDetailFields(perr)...)
-				}
-				if done {
-					// Binary trailer seen inside CopyData — same as CopyDone.
-					return w.WriteCommandComplete(fmt.Sprintf("COPY %d", from.RowsInserted()))
 				}
 				continue
 			}
@@ -650,10 +650,8 @@ func (s *Server) runInlineCopyFromStdin(r *libpq.FrameReader, w *libpq.FrameWrit
 					return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr), execErrDetailFields(perr)...)
 				}
 			}
-			if !from.IsBinary() {
-				if perr := from.Finish(); perr != nil {
-					return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr), execErrDetailFields(perr)...)
-				}
+			if perr := from.Finish(); perr != nil {
+				return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr), execErrDetailFields(perr)...)
 			}
 			return w.WriteCommandComplete(fmt.Sprintf("COPY %d", from.RowsInserted()))
 		case libpq.MsgCopyFail:
@@ -750,13 +748,8 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 			return false, nil
 		}
 		if st.fromExec.IsBinary() {
-			done, err := st.fromExec.PushBinaryData(f.Payload)
-			if err != nil {
+			if _, err := st.fromExec.PushBinaryData(f.Payload); err != nil {
 				return true, st.fail(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
-			}
-			if done {
-				// Trailer found inside CopyData — treat as CopyDone.
-				return true, st.complete(w, st.fromExec.RowsInserted())
 			}
 			return false, nil
 		}
@@ -991,6 +984,9 @@ func planErrorHintFields(err error) []libpq.ErrorField {
 	if pe.Hint != "" {
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldHint, Value: pe.Hint})
 	}
+	if pe.Context != "" {
+		fields = append(fields, libpq.ErrorField{Code: libpq.FieldWhere, Value: pe.Context})
+	}
 	// PlanError.Pos is 0-based (0 = unset); wire protocol FieldPosition is 1-based.
 	if pe.Pos > 0 {
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldPosition, Value: strconv.Itoa(pe.Pos + 1)})
@@ -1028,10 +1024,27 @@ func execErrDetailFields(err error) []libpq.ErrorField {
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldPosition, Value: strconv.Itoa(ee.Pos + 1)})
 	}
 	if ee.InternalQuery != "" {
-		if ee.InternalPos > 0 {
+		if ee.InternalPos > 0 || ee.AtStart {
 			fields = append(fields, libpq.ErrorField{Code: libpq.FieldInternalPosition, Value: strconv.Itoa(ee.InternalPos + 1)})
 		}
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldInternalQuery, Value: ee.InternalQuery})
+	}
+	return append(fields, errorObjectFields(ee.ErrorObject)...)
+}
+
+// errorObjectFields are the fields s, t, c, d and n, as far as they are set.
+func errorObjectFields(o executor.ErrorObject) []libpq.ErrorField {
+	var fields []libpq.ErrorField
+	for _, f := range []libpq.ErrorField{
+		{Code: libpq.FieldSchema, Value: o.Schema},
+		{Code: libpq.FieldTable, Value: o.Table},
+		{Code: libpq.FieldColumn, Value: o.Column},
+		{Code: libpq.FieldDataType, Value: o.DataType},
+		{Code: libpq.FieldConstraint, Value: o.Constraint},
+	} {
+		if f.Value != "" {
+			fields = append(fields, f)
+		}
 	}
 	return fields
 }
@@ -1062,6 +1075,7 @@ func newExtendedQueryError(err error) *extendedQueryError {
 			Hint:     ee.Hint,
 			Position: pos,
 			Context:  ee.Context,
+			Object:   ee.ErrorObject,
 		}
 	}
 	return &extendedQueryError{Code: execErrCode(err), Message: execErrMsg(err)}
@@ -1080,6 +1094,7 @@ func newPlannerExtendedQueryError(err error) *extendedQueryError {
 			Detail:   pe.Detail,
 			Hint:     pe.Hint,
 			Position: pos,
+			Context:  pe.Context,
 		}
 	}
 	var ee *executor.ExecError

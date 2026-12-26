@@ -1,0 +1,37 @@
+-- GROUP BY with keys that are constant or pinned, and windows over a remote grouping.
+create extension postgres_fdw;
+do $$ begin execute format('create server fgk_lb foreign data wrapper postgres_fdw options (dbname %L, host %L, port %L)', current_database(), '127.0.0.1', current_setting('port')); end $$;
+create user mapping for current_user server fgk_lb options (user 'postgres', password_required 'false');
+create table fgk_t (a int, b int, c text);
+insert into fgk_t select i, i % 4, 'c' || i % 3 from generate_series(1, 24) i;
+create foreign table fgk_f (a int, b int, c text) server fgk_lb options (table_name 'fgk_t', use_remote_estimate 'true');
+analyze fgk_t;
+explain (verbose, costs off) select count(b) w, b x, 5 y, 7.0 z from fgk_f group by 2, y, 9.0::int order by 2;
+select count(b) w, b x, 5 y, 7.0 z from fgk_f group by 2, y, 9.0::int order by 2;
+explain (verbose, costs off) select sum(a) from fgk_f where b = 1 group by b, c order by c;
+select sum(a) from fgk_f where b = 1 group by b, c order by c;
+explain (verbose, costs off) select b, sum(a), 'x'::text from fgk_f where b = 1 group by b, 3;
+select b, sum(a), 'x'::text from fgk_f where b = 1 group by b, 3;
+explain (verbose, costs off) select 5 y, sum(a) from fgk_f group by y;
+select 5 y, sum(a) from fgk_f group by y;
+select 5 y, sum(a) from fgk_f where a < 0 group by y;
+select sum(a) from fgk_f where b = 77 group by b;
+explain (verbose, costs off) select exists(select 1 from pg_class), sum(a) from fgk_f group by 1;
+select exists(select 1 from pg_class), sum(a) from fgk_f group by 1;
+explain (verbose, costs off) select b, sum(b), count(b) over (partition by b % 2) from fgk_f group by b order by 1;
+select b, sum(b), count(b) over (partition by b % 2) from fgk_f group by b order by 1;
+explain (verbose, costs off) select sum(a), rank() over (partition by b % 2 order by sum(a) desc), b + 1 from fgk_f group by b, c order by 1;
+select sum(a), rank() over (partition by b % 2 order by sum(a) desc), b + 1 from fgk_f group by b, c order by 1;
+explain (verbose, costs off) select max(b) over (partition by c), sum(max(a)) over (order by b) from fgk_f group by b, c order by 1, 2;
+select max(b) over (partition by c), sum(max(a)) over (order by b) from fgk_f group by b, c order by 1, 2;
+-- The order that the local grouping would have had is not that of the remote one.
+create table fgk_s (id int, v int, s text);
+insert into fgk_s values (7, 1, 'a'), (3, 9, null), (5, 2, 'a'), (4, 1, 'c'), (3, 1, 'b'), (9, 9, 'x');
+create foreign table fgk_g (id int, v int, s text) server fgk_lb options (table_name 'fgk_s', use_remote_estimate 'true');
+analyze fgk_s;
+explain (verbose, costs off) select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3;
+select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3;
+explain (verbose, costs off) select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3 limit 2;
+select id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3 limit 2;
+select distinct on (id, count(*)) id, count(*), max(s) from fgk_g where id <> v group by id order by 1, 2, 3;
+select id, count(*), max(s), row_number() over (order by id) from fgk_g where id <> v group by id order by 1, 2, 3;

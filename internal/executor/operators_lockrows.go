@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -14,21 +13,6 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
 )
-
-// rowWaitTimeoutError maps a WaitForXID error that must abort the statement —
-// the session's lock_timeout (lockwait.ErrLockTimeout) or statement_timeout
-// (context.DeadlineExceeded) — to its SQLSTATE-57014 ExecError, tagged with
-// the row's place. A plain client cancellation (context.Canceled)
-// returns nil: the long-standing row-lock behaviour is to give up on the row
-// silently when the connection goes away, so only the explicit timeouts
-// surface to the client. M0118-0009 (timeouts).
-func (o *lockRowsOp) rowWaitTimeoutError(werr error, what string, ptr storage.ItemPointer) *ExecError {
-	ee := lockWaitTimeoutError(werr)
-	if ee != nil { // XactLockTableWaitErrorCb
-		ee.Context = fmt.Sprintf("while locking "+what+" in relation \"%s\"", ptr.Block, ptr.Offset, o.lockRelName)
-	}
-	return ee
-}
 
 // lockRowsOp is the runtime for `SELECT … FOR UPDATE / FOR SHARE`
 // (M0021-0003 — Stage A). Acquires the upstream-canonical
@@ -130,6 +114,8 @@ type lockRowsOp struct {
 	// non-rightmost leaf sits mid-row, so the trailing-NumCtidCols trim is
 	// only a fallback for hand-built plans without marks. M0143-0009.
 	junkPos map[int]bool
+	// keepRows makes each entry remember its rows, for WHERE CURRENT OF.
+	keepRows bool
 	// marks are the junk columns of plan.Locks, if plan.Recheck is set.
 	marks []lockMark
 
@@ -184,6 +170,7 @@ type pendingLockedRow struct {
 	// row from newPtr so callers see the post-update values.
 	newPtr      storage.ItemPointer
 	newPtrValid bool
+	rows        []CursorRow // if keepRows is set
 }
 
 func newLockRowsOp(p *optimizer.LockRows, child Operator) *lockRowsOp {
@@ -262,6 +249,8 @@ func findFilterPred(op Operator) optimizer.Expr {
 		case *instrumentedOp:
 			op = v.inner
 		case *projectOp:
+			op = v.child
+		case *resultOp: // a one-time filter
 			op = v.child
 		default:
 			return nil
@@ -388,8 +377,12 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			return v, nil
 		case *bitmapHeapScanOp:
 			return v, nil
+		case *tidScanOp:
+			return v, nil
 		// Pass-through operators — recurse through the single child.
 		case *projectOp:
+			op = v.child
+		case *resultOp: // a one-time filter
 			op = v.child
 		case *filterOp:
 			op = v.child
@@ -438,7 +431,10 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			if bs, ok := unwrapNLIInner(v.inner).(*bitmapHeapScanOp); ok {
 				return bs, nil
 			}
-			return nliInnerIndexScan(v.inner), nil
+			if is := nliInnerIndexScan(v.inner); is != nil {
+				return is, nil
+			}
+			return nil, nil // the cache of an index-only scan
 		// Known non-TID terminals — legitimate, no error.
 		// A LockRows above one of these gets only the relation-level lock
 		// and the slot side-channel (drainAndStamp fallback).
@@ -463,6 +459,7 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			*tsTokenTypeOp,
 			*callOp,
 			*foreignScanOp,
+			*memoizeScanOp, // no scan stands on a cached row
 			*recursiveUnionOp:
 			return nil, nil
 		// Barrier / DML / utility operators — with the M0128-P6.1
@@ -482,73 +479,6 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			return nil, nil
 		default:
 			return nil, nil
-		}
-	}
-}
-
-// disableFilterReadAhead pins every filterOp between a currentTID consumer and
-// its scan leaves to the per-row path.
-//
-// A currentTIDProvider reports the position of the row its scan leaf produced
-// MOST RECENTLY. Every consumer (LockRows, the streaming NL join's ctid capture,
-// the hash join's preserved build-side ctids, setOp's delegation) reads it right
-// after pulling a row, and relies on nothing having been pulled since. The
-// filterOp batch path (M0122-0012) breaks that: it pulls up to filterBatchSize
-// rows before emitting the first, so the leaf's position belongs to a later row
-// — for a partitioned table possibly in another partition. The witness is
-// isolation spec insert-conflict-do-update-4: `SELECT … FOR UPDATE` over a
-// partitioned table locked the wrong (relation, ctid) pair and failed with
-// "short read at block".
-//
-// The descent mirrors findScanLeaf/findScanLeafForRel (single-child spine,
-// both setOp branches, both join sides, the NLI outer) so every
-// filterOp either walker can pass through is covered. It clears batchEnabled
-// directly as well as setting the sticky flag, because consumers call it after
-// the child's Open (which already chose the path) but before its first Next.
-func disableFilterReadAhead(op Operator) {
-	for op != nil {
-		switch v := op.(type) {
-		case *filterOp:
-			v.noReadAhead = true
-			v.batchEnabled = false
-			op = v.child
-		case *projectOp:
-			op = v.child
-		case *sortOp:
-			op = v.child
-		case *limitOp:
-			op = v.child
-		case *distinctOp:
-			op = v.child
-		case *distinctOnOp:
-			op = v.child
-		case *ordinalityOp:
-			op = v.child
-		case *windowOp:
-			op = v.child
-		case *projectSetOp:
-			op = v.child
-		case *materializeOp:
-			op = v.child
-		case *instrumentedOp:
-			op = v.inner
-		case *setOp:
-			disableFilterReadAhead(v.left)
-			op = v.right
-		case *asyncAppendOp:
-			for _, m := range v.members {
-				disableFilterReadAhead(m.op)
-			}
-			return
-		case *joinOp:
-			disableFilterReadAhead(v.left)
-			op = v.right
-		case *nestedLoopIndexJoinOp:
-			// The inner is an index probe (nliInner), not an operator tree —
-			// no filterOp can sit there.
-			op = v.outer
-		default:
-			return
 		}
 	}
 }
@@ -581,8 +511,15 @@ func findScanLeafForRel(op Operator, targetRel storage.RelFileNode, ctx *Context
 				return v, nil
 			}
 			return nil, nil
+		case *tidScanOp:
+			if v.rel == targetRel || ctx != nil && ctx.Catalog.RelFileNode(v.plan.Table) == targetRel {
+				return v, nil
+			}
+			return nil, nil
 		// Pass-through operators — recurse through the single child.
 		case *projectOp:
+			op = v.child
+		case *resultOp: // a one-time filter
 			op = v.child
 		case *filterOp:
 			op = v.child
@@ -707,6 +644,8 @@ func markJoinPreserveCTID(op Operator, targetRel storage.RelFileNode) error {
 	// Pass-through operators — recurse through the single child.
 	case *projectOp:
 		return markJoinPreserveCTID(v.child, targetRel)
+	case *resultOp:
+		return markJoinPreserveCTID(v.child, targetRel)
 	case *filterOp:
 		return markJoinPreserveCTID(v.child, targetRel)
 	case *sortOp:
@@ -724,6 +663,8 @@ func markJoinPreserveCTID(op Operator, targetRel storage.RelFileNode) error {
 	case *projectSetOp:
 		return markJoinPreserveCTID(v.child, targetRel)
 	case *materializeOp:
+		return markJoinPreserveCTID(v.child, targetRel)
+	case *memoizeScanOp:
 		return markJoinPreserveCTID(v.child, targetRel)
 	case *instrumentedOp:
 		return markJoinPreserveCTID(v.inner, targetRel)
@@ -858,36 +799,15 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 				Message: fmt.Sprintf(`cannot lock rows in materialized view "%s"`, lk.Table.Name),
 			}
 		}
-		rel := ctx.Catalog.RelFileNode(lk.Table)
-		var err error
-		switch lk.WaitPolicy {
-		case optimizer.LockWaitBlock, optimizer.LockWaitSkipLocked:
-			// SKIP LOCKED affects only per-row locks: the relation-level
-			// RowShareLock is always acquired with the normal blocking
-			// policy. Mirrors upstream — the LockWaitPolicy governs
-			// heap_lock_tuple, not the relation lock. The actual row
-			// skipping happens per-tuple in stampLock / stampLockInner.
-			// M0118-0003.
-			err = ctx.acquireRelLock(rel, lmgr.RowShareLock)
-		case optimizer.LockWaitNoWait:
-			// NOWAIT: try once and bail with 55P03 if the
-			// relation lock isn't immediately grantable.
-			// Mirrors upstream's "could not obtain lock on
-			// row" diagnostic at the relation-coarse layer
-			// goopg has today.
-			err = ctx.tryAcquireRelLock(rel, lmgr.RowShareLock)
-		default:
-			return &ExecError{
-				Code:    "XX000",
-				Pos:     o.plan.Pos(),
-				Message: "unexpected wait policy",
-			}
-		}
-		if err != nil {
-			if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
-				ee.Pos = o.plan.Pos()
-			}
+		if err := o.lockTable(lk, lk.Table); err != nil {
 			return err
+		}
+		for _, t := range lk.Leaves {
+			if t.OID != lk.Table.OID {
+				if err := o.lockTable(lk, t); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	// M0118-0009 (eval-plan-qual): if the first locked relation can land on the
@@ -896,10 +816,11 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 	// join(s) to preserve that relation's heap ctid through the build so the
 	// emitted slot carries it (recovered via the ms.hasCTID fallback in
 	// drainAndStamp). Must run BEFORE o.child.Open builds the hash table.
+	if err := o.findMarks(); err != nil {
+		return err
+	}
 	if o.plan.Recheck {
-		if err := o.findMarks(); err != nil {
-			return err
-		}
+		// The marks are enough.
 	} else if len(o.plan.Locks) > 0 && o.plan.Locks[0].Table != nil {
 		targetRel := ctx.Catalog.RelFileNode(o.plan.Locks[0].Table)
 		if err := markJoinPreserveCTID(o.child, targetRel); err != nil {
@@ -916,9 +837,6 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 	if err := o.child.Open(ctx); err != nil {
 		return err
 	}
-	// This operator reads the scan leaf's currentTID after every row it
-	// pulls; no filter below may read ahead of it.
-	disableFilterReadAhead(o.child)
 	// The rest finds the row of one table and its conditions. If the whole plan
 	// is computed again, neither is needed: the marks tell the rows.
 	if !o.plan.Recheck {
@@ -961,6 +879,35 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 		return ee
 	}
 	return nil
+}
+
+// lockTable locks a relation, or a member of its Append, as the clause says.
+func (o *lockRowsOp) lockTable(lk *optimizer.LockedRel, tbl *catalog.Table) error {
+	rel := o.ctx.Catalog.RelFileNode(tbl)
+	var err error
+	switch lk.WaitPolicy {
+	case optimizer.LockWaitBlock, optimizer.LockWaitSkipLocked:
+		// SKIP LOCKED affects only per-row locks: the relation-level
+		// RowShareLock is always acquired with the normal blocking
+		// policy. Mirrors upstream — the LockWaitPolicy governs
+		// heap_lock_tuple, not the relation lock. The actual row
+		// skipping happens per-tuple in lockVersion.
+		// M0118-0003.
+		err = o.ctx.acquireRelLock(rel, lmgr.RowShareLock)
+	case optimizer.LockWaitNoWait:
+		// NOWAIT: try once and bail with 55P03 if the
+		// relation lock isn't immediately grantable.
+		// Mirrors upstream's "could not obtain lock on
+		// row" diagnostic at the relation-coarse layer
+		// goopg has today.
+		err = o.ctx.tryAcquireRelLock(rel, lmgr.RowShareLock)
+	default:
+		err = &ExecError{Code: "XX000", Message: "unexpected wait policy"}
+	}
+	if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
+		ee.Pos = o.plan.Pos()
+	}
+	return err
 }
 
 // findLockedScan finds the scan of the first locked relation, and the conditions
@@ -1055,8 +1002,11 @@ func (o *lockRowsOp) findLockedScan(ctx *Context) error {
 			}
 		}
 		if probeRowLocal {
-			if idxPred := indexScanPredicate(ix.plan); idxPred != nil &&
-				filterPredMaxColRef(idxPred) < len(o.filterCols) {
+			idxPred, err := indexScanCondition(ix.plan)
+			if err != nil {
+				return err
+			}
+			if idxPred != nil && filterPredMaxColRef(idxPred) < len(o.filterCols) {
 				if o.filterPred == nil {
 					o.filterPred = idxPred
 				} else {
@@ -1115,7 +1065,7 @@ func (o *lockRowsOp) maybeRecordPgClassRowMark() *ExecError {
 	if ee := waitTableACLChange(o.ctx, relOID); ee != nil {
 		return ee
 	}
-	// Also block behind an uncommitted DROP TABLE deferred to COMMIT: PG's tuple
+	// Also block behind an uncommitted DROP TABLE: PG's tuple
 	// lock waits on the pg_class delete xmax, then finds the tuple gone once the
 	// DROP commits. intra-grant-inplace perm 10 (sfu3 waits behind drop1). Design
 	// 0118-0117.
@@ -1292,17 +1242,17 @@ func (o *lockRowsOp) drainAndStamp() error {
 		// than reconstructing it from the plan shape. Falls through to the
 		// walker/side-channel paths when no LockedRel has a wired CtidResno.
 		for i := range o.plan.Locks {
-			lk := &o.plan.Locks[i]
-			if lk.Table != nil && lk.CtidResno >= 0 && lk.CtidResno < len(row) {
-				if ptr, ok := parseRowCTID(row[lk.CtidResno]); ok {
-					entry.rel = o.ctx.Catalog.RelFileNode(lk.Table)
+			if m := &o.marks[i]; m.at >= 0 {
+				ptr, ok := parseRowCTID(row[m.at])
+				if tbl := m.table(row); ok && tbl != nil {
+					entry.rel = o.ctx.Catalog.RelFileNode(tbl)
 					entry.ptr = ptr
 					entry.haveTID = true
 					break
 				}
 			}
 		}
-		if o.scan != nil {
+		if o.scan != nil && !entry.haveTID {
 			if rel, ptr, ok := o.scan.currentTID(); ok {
 				entry.rel = rel
 				entry.ptr = ptr
@@ -1334,6 +1284,7 @@ func (o *lockRowsOp) drainAndStamp() error {
 				entry.newPtrValid = true
 			}
 		}
+		o.noteRows(&entry)
 		o.pending = append(o.pending, entry)
 		successCount++
 	}
@@ -1355,6 +1306,28 @@ func (o *lockRowsOp) drainAndStamp() error {
 type lockMark struct {
 	name string
 	at   int
+	// oidAt is the column with the OID of the row's table, or -1 if all rows are
+	// from the first of tables.
+	oidAt  int
+	tables []*catalog.Table
+}
+
+// table is the table of the locked row in the child's row, or nil if that is one
+// of a foreign table, whose wrapper locks it.
+func (m *lockMark) table(row Row) *catalog.Table {
+	if m.oidAt < 0 {
+		return m.tables[0]
+	}
+	if row[m.oidAt].IsNull() {
+		return nil
+	}
+	oid := uint32(row[m.oidAt].Int)
+	for _, t := range m.tables {
+		if t.OID == oid {
+			return t
+		}
+	}
+	return nil
 }
 
 func (o *lockRowsOp) findMarks() error {
@@ -1363,10 +1336,10 @@ func (o *lockRowsOp) findMarks() error {
 	for i := range o.plan.Locks {
 		name := o.plan.Locks[i].CtidName()
 		at := slices.IndexFunc(schema, func(c optimizer.SchemaColumn) bool { return c.Resjunk && c.Name == name })
-		if at < 0 {
+		if at < 0 && o.plan.Recheck && len(o.plan.Locks[i].Leaves) > 0 {
 			return &ExecError{Code: "XX000", Message: fmt.Sprintf("could not find junk %s column", name)}
 		}
-		o.marks[i] = lockMark{name, at}
+		o.marks[i] = lockMark{name, at, optimizer.TableoidMark(schema, name), o.plan.Locks[i].Leaves}
 	}
 	return nil
 }
@@ -1378,15 +1351,24 @@ func (o *lockRowsOp) lockAndRecheck(entry *pendingLockedRow) (bool, error) {
 	var newest map[string]storage.ItemPointer
 	for i := range o.plan.Locks {
 		lk := &o.plan.Locks[i]
-		name, at := o.marks[i].name, o.marks[i].at
+		m := &o.marks[i]
+		name, at := m.name, m.at
+		if at < 0 {
+			continue
+		}
 		tid, ok := newest[name]
 		if !ok {
 			if tid, ok = parseRowCTID(entry.row[at]); !ok {
 				continue
 			}
 		}
+		tbl := m.table(entry.row)
+		if tbl == nil {
+			continue
+		}
 		o.useLock(lk)
-		rel := o.ctx.Catalog.RelFileNode(lk.Table)
+		o.lockRelName = tbl.Name
+		rel := o.ctx.Catalog.RelFileNode(tbl)
 		successor, followed, skipped, err := o.stampLock(rel, tid)
 		if err != nil || skipped {
 			return false, err
@@ -1397,6 +1379,7 @@ func (o *lockRowsOp) lockAndRecheck(entry *pendingLockedRow) (bool, error) {
 			}
 			tid, newest[name] = successor, successor
 		}
+		o.noteRow(entry, tbl, tid)
 		if !entry.haveTID {
 			entry.rel, entry.ptr, entry.haveTID = rel, tid, true
 		}
@@ -1415,601 +1398,282 @@ func (o *lockRowsOp) lockAndRecheck(entry *pendingLockedRow) (bool, error) {
 	return ok, err
 }
 
-// stampLock acquires a tuple-level lock and stamps the lock-only xmax on the
-// heap tuple at ptr. Returns (successorPtr, followed, epqSkipped, err):
-//   - followed=false: stamped at ptr (or nothing stamped for dead-end cases)
-//   - followed=true: followed a committed-update CTID chain; successorPtr is the
-//     live tuple that was stamped. Caller should update entry.newPtr.
-//   - epqSkipped=true: EPQ recheck filter rejected the row; caller must not
-//     yield this row and should continue draining for more candidates.
+// lockStep is what lockVersion found out about one version of a row.
+type lockStep uint8
+
+const (
+	lockTaken  lockStep = iota // the version is locked
+	lockAgain                  // look at the same version again
+	lockFollow                 // the row has a newer version
+	lockSkip                   // there is no row any more, or it is not waited for
+)
+
+// stampLock is heapam_tuple_lock with TUPLE_LOCK_FLAG_FIND_LAST_VERSION: it
+// locks the row whose version at ptr the query has read. followed says that it
+// locked a newer version, at the returned place. skipped says that there is
+// nothing to lock: the row is gone, is locked by others under SKIP LOCKED, or
+// its newest version is not what the query looks for.
 //
-// When a real non-lock-only xmax from another xact is present:
-//   - If the xmax is still in-progress: waits for it (produces <waiting ...>
-//     in isolation tests) and then checks the final state.
-//   - If the xmax committed: follows the CTID chain to the live successor.
-//   - If the xmax aborted: the row is live; re-stamps at original ptr.
-func (o *lockRowsOp) stampLock(rel storage.RelFileNode, ptr storage.ItemPointer) (storage.ItemPointer, bool, bool, error) {
-	// M0093: SELECT FOR UPDATE/SHARE stamps lock-only xmax with the
-	// transaction's XID; materialise it BEFORE acquiring the tuple
-	// lock so the lock holder's identity is the real XID (mismatched
-	// holder identity breaks UPDATE's blocks-on-foreign-lock check).
+// A row is never returned unlocked: what the caller then writes would undo what
+// others have written to it.
+func (o *lockRowsOp) stampLock(rel storage.RelFileNode, ptr storage.ItemPointer) (newest storage.ItemPointer, followed, skipped bool, err error) {
+	// The lock is recorded with the transaction's XID.
 	if err := o.ctx.MaterializeWriterXID(); err != nil {
 		return storage.ItemPointer{}, false, false, err
 	}
-	// NO up-front tuple-tag acquire here. heap_lock_tuple takes the
-	// heavyweight LOCKTAG_TUPLE only when it is about to SLEEP on a
-	// conflicting holder (heap_acquire_tuplock right before
-	// XactLockTableWait / MultiXactIdWait) — a request that does not
-	// conflict with the tuple's current xmax must NEVER touch the tuple
-	// tag, or it queues behind an unrelated waiter that is parked holding
-	// it (tuplelock-upgrade-no-deadlock: s3's FOR KEY SHARE must complete
-	// at once while s2's FOR UPDATE waits on s1 holding the tag).
-	// stampLockInner therefore acquires the tag at its wait sites, via
-	// acquireTupleLockForWait. NOWAIT / SKIP LOCKED never sleep, so they
-	// never take the tag either — their fail-fast/skip arms fire off the
-	// persisted-xmax conflict alone, which is the same observable outcome
-	// as upstream's ConditionalLockTupleTagged/ConditionalXactLockTableWait
-	// pair. Check-then-stamp atomicity needs no tag: it is guaranteed by
-	// the page latch held across stampLockInner's conflict check and
-	// stamp. Design 0021-0012.
-	return o.stampLockInner(rel, ptr, 0)
-}
-
-// stampLockInner is the recursive inner loop for stampLock, bounded by depth
-// to prevent infinite chains. depth=0 on first call.
-func (o *lockRowsOp) stampLockInner(rel storage.RelFileNode, ptr storage.ItemPointer, depth int) (storage.ItemPointer, bool, bool, error) {
-	if depth > 16 {
-		return storage.ItemPointer{}, false, false, nil // chain too deep
-	}
-	slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
-	if err != nil {
-		return storage.ItemPointer{}, false, false, err
-	}
-	slot.Lock()
-	// M0100-0005f + M0100-0005-lcku: handle real non-lock-only xmax from
-	// another transaction. Two cases:
-	// (a) Non-key update (HeapKeysUpdated not set) AND our lock is FOR KEY SHARE:
-	//     preserve M0100-0005f semantics — skip stamping without waiting.
-	//     FOR KEY SHARE does not conflict with non-key-column updates.
-	// (b) Key-column update (HeapKeysUpdated set) OR our lock is FOR UPDATE:
-	//     wait for the updater, then follow the CTID chain (RC) or raise 40001 (RR/SER).
-	tup, gerr := storage.PageGetHeapTuple(slot.Page(), ptr.Offset)
-	if gerr == nil &&
-		tup.Header.Xmax != storage.InvalidTransactionID &&
-		!storage.IsHeapTupleLockOnly(tup.Header.Infomask) &&
-		!o.isSelfXID(tup.Header.Xmax) {
-
-		keysUpdated := (tup.Header.Infomask2 & storage.HeapKeysUpdated) != 0
-		keyConflict := o.lockStrength == storage.HeapXmaxExclLock || keysUpdated
-		if !keyConflict {
-			// Non-key update + FOR (KEY) SHARE: the two locks do not conflict
-			// (AccessShareLock vs ExclusiveLock). Rather than silently dropping
-			// our lock — M0100-0005f skipped here because the single-holder xmax
-			// had nowhere to record a second holder — combine our share locker
-			// with the in-progress/committed no-key updater into a MultiXactId
-			// that records BOTH (the updater-bearing MultiXact producer,
-			// M0118-0003). The combined set has an updater, so HintBits clears
-			// HEAP_XMAX_LOCK_ONLY: unlike the lock-only case this multi is NOT
-			// transparent to visibility, which is why every read / wait-on-
-			// deleter consumer was made multixact-aware first (producer gate,
-			// docs/design/0118-0002).
-			if o.ctx.MultiXact != nil && o.ctx.TxnMgr != nil {
-				multiPtr, formed, merr := o.stampMultiUpdaterLock(slot, ptr, tup.Header, keysUpdated)
-				if merr != nil {
-					slot.Unlock()
-					o.ctx.Pool.Unpin(slot)
-					return storage.ItemPointer{}, false, false, merr
-				}
-				if formed {
-					// heap_lock_updated_tuple: having combined our lock into the
-					// version the updater superseded, traverse the update chain
-					// forward and lock the newer version(s) too, so a later DELETE
-					// or key-UPDATE on the live successor honours our row lock
-					// (lock-update-traversal). Capture the forward pointer + the
-					// updater's xid from the original header before releasing the
-					// page; the lock-only combine above did not change either.
-					succ := tup.Header.CTID
-					prior := o.updaterXID(tup.Header)
-					hasSucc := succ.Block != storage.InvalidBlockNumber &&
-						(succ.Block != ptr.Block || succ.Offset != ptr.Offset)
-					slot.Unlock()
-					o.ctx.Pool.Unpin(slot)
-					if hasSucc && prior != storage.InvalidTransactionID {
-						// Walk the chain forward, WAITING on any conflicting
-						// in-flight updater (heap_lock_updated_tuple_rec). The
-						// blocked-then-woken locker (lock-update-delete s1l) must
-						// re-evaluate against the latest version: if the chain ends
-						// in a committed conflicting DELETE/key-UPDATE the row is
-						// gone for us (EvalPlanQual returns nothing), so we drop it
-						// instead of yielding the stale snapshot version.
-						outcome, latest, perr := o.propagateLockForward(rel, succ, prior)
-						if perr != nil {
-							return storage.ItemPointer{}, false, false, perr
-						}
-						switch outcome {
-						case chainLockDeleted:
-							// Latest version deleted by a committed conflicting
-							// txn — nothing to return.
-							return storage.ItemPointer{}, false, true, nil // epqSkipped
-						case chainLockUpdated:
-							// Latest version is `latest`; re-check the WHERE
-							// predicate against it (EvalPlanQualFetchRowMark). If
-							// it no longer qualifies, drop the row; otherwise yield
-							// the updated version.
-							if o.filterPred != nil && len(o.filterCols) > 0 {
-								if skip := o.epqRecheckFilter(rel, latest); skip {
-									return storage.ItemPointer{}, false, true, nil // epqSkipped
-								}
-							}
-							return latest, true, false, nil
-						}
-					}
-					return multiPtr, false, false, nil
-				}
-				// No surviving holder to combine with (updater gone/aborted):
-				// fall through to preserve the M0100-0005f skip below.
-			}
-			// Preserve M0100-0005f: do not overwrite the real updater's xmax.
-			slot.Unlock()
-			o.ctx.Pool.Unpin(slot)
-			return storage.ItemPointer{}, false, false, nil
+	prior := storage.InvalidTransactionID // who wrote ptr, if it was followed to
+	for {
+		if o.ctx.Ctx != nil && o.ctx.Ctx.Err() != nil {
+			return storage.ItemPointer{}, false, false, statementCanceled(o.ctx.Ctx.Err())
 		}
-
-		xmax := tup.Header.Xmax
-		ctid := tup.Header.CTID
-		infomask := tup.Header.Infomask
-		// MultiXact-aware updater handling (heap_lock_tuple's MultiXactIdWait):
-		// when the xmax is a MultiXactId the raw value is NOT a TransactionID, so
-		// it must not be fed to IsXIDActive / WaitForXID / HasAbortedXID. Resolve
-		// the real row-updater member for the abort/commit/chain decision below,
-		// and collect every OTHER still-active member whose lock we must also wait
-		// on (e.g. a surviving FOR KEY SHARE holder recorded alongside the
-		// updater). Without this an upgrading FOR UPDATE waiter ignores the
-		// co-holder and proceeds out of order: in tuplelock-upgrade-no-deadlock
-		// perms 2/3 the existing key-share holder s3 upgrading its own lock must
-		// complete before the pure waiter s2, because s2's FOR UPDATE still
-		// conflicts with s3's key-share membership even after the updater aborts.
-		var multiHolders []storage.TransactionID
-		if storage.IsHeapTupleXmaxMulti(infomask) {
-			updater := o.updaterXID(tup.Header)
-			// Wait only on co-members whose lock mode CONFLICTS with our request
-			// (MultiXactIdWait semantics), not on every active member. A surviving
-			// NON-conflicting locker recorded alongside the updater must NOT be
-			// waited on: in multixact-no-forget, after s2's no-key UPDATE aborts the
-			// row's xmax is a multi {s1 FOR KEY SHARE (active), s2 no-key-update
-			// (aborted)}; s3's FOR NO KEY UPDATE is compatible with KEY SHARE, so it
-			// must become grantable immediately once the aborted updater is resolved
-			// rather than blocking on s1 until s1 commits. A conflicting upgrader
-			// (s3's FOR UPDATE) still finds the key-share member conflicting and
-			// waits — preserving tuplelock-upgrade-no-deadlock perms 2/3. The updater
-			// itself is resolved as `xmax` and handled by the wait/abort logic below,
-			// so exclude it from this set. M0118-0009 (docs/design/0118-0016).
-			for _, hx := range o.conflictingLockHolders(xmax, infomask, tup.Header.Infomask2) {
-				if hx != updater {
-					multiHolders = append(multiHolders, hx)
-				}
-			}
-			xmax = updater
-		}
-		slot.Unlock()
-		o.ctx.Pool.Unpin(slot)
-
-		// Wait for any still-active CONFLICTING non-updater MultiXact lock member
-		// before the updater itself. An existing holder upgrading its own lock is
-		// excluded here (conflictingLockHolders skips self) and so proceeds ahead
-		// of a pure waiter, matching PostgreSQL's lock-release order. The wait
-		// policy is honoured exactly as for the updater wait below.
-		if len(multiHolders) > 0 {
-			switch o.waitPolicy {
-			case optimizer.LockWaitSkipLocked:
-				return storage.ItemPointer{}, false, true, nil // epqSkipped
-			case optimizer.LockWaitNoWait:
-				return storage.ItemPointer{}, false, false, &ExecError{
-					Code:    "55P03",
-					Pos:     o.plan.Pos(),
-					Message: fmt.Sprintf(`could not obtain lock on row in relation "%s"`, o.lockRelName),
-				}
-			}
-			// About to sleep on conflicting members: take the tuple tag first
-			// so concurrent waiters wake in arrival order (heap_acquire_tuplock
-			// before MultiXactIdWait). Skipped when we are already a member of
-			// the multi — an upgrader queueing behind a waiter that is itself
-			// waiting on our held lock would deadlock (design 0021-0012).
-			if err := o.acquireTupleLockForWait(rel, ptr, tup.Header); err != nil {
-				return storage.ItemPointer{}, false, false, err
-			}
-			qctx := o.ctx.Ctx
-			if qctx == nil {
-				qctx = context.Background()
-			}
-			for _, hx := range multiHolders {
-				if werr := o.ctx.TxnMgr.WaitForXID(qctx, hx); werr != nil {
-					if ee := o.rowWaitTimeoutError(werr, "tuple (%d,%d)", ptr); ee != nil {
-						return storage.ItemPointer{}, false, false, ee
-					}
-					// Plain client cancel — skip this row silently.
-					return storage.ItemPointer{}, false, false, nil
-				}
-			}
-			// Membership changed while we waited — re-evaluate from scratch.
-			return o.stampLockInner(rel, ptr, depth+1)
-		}
-
-		// Wait for in-progress updater to commit or abort. NOWAIT / SKIP LOCKED
-		// must not block here: when the chain-follow reaches a version whose xmax
-		// is an in-progress *real* update (the second, uncommitted UPDATE in
-		// skip-locked-4 / nowait-4), the wait policy has to be honoured exactly as
-		// it is for a lock-only conflict below — PostgreSQL's EvalPlanQualFetch
-		// skips (SKIP LOCKED) or ereports (NOWAIT) rather than waiting on the
-		// updater. The head version is reached the same way, so this also covers a
-		// plain FOR UPDATE NOWAIT/SKIP LOCKED on a directly in-progress update.
-		// M0118-0003.
-		isActive := o.ctx.TxnMgr != nil && o.ctx.TxnMgr.IsXIDActive(xmax)
-		if isActive {
-			switch o.waitPolicy {
-			case optimizer.LockWaitSkipLocked:
-				return storage.ItemPointer{}, false, true, nil // epqSkipped
-			case optimizer.LockWaitNoWait:
-				return storage.ItemPointer{}, false, false, &ExecError{
-					Code:    "55P03",
-					Pos:     o.plan.Pos(),
-					Message: fmt.Sprintf(`could not obtain lock on row in relation "%s"`, o.lockRelName),
-				}
-			}
-			// About to sleep on the in-progress updater: take the tuple tag
-			// first (heap_acquire_tuplock before XactLockTableWait) so waiters
-			// wake in arrival order; skipped when we already hold a lock
-			// membership on this tuple (design 0021-0012).
-			if err := o.acquireTupleLockForWait(rel, ptr, tup.Header); err != nil {
-				return storage.ItemPointer{}, false, false, err
-			}
-			qctx := o.ctx.Ctx
-			if qctx == nil {
-				qctx = context.Background()
-			}
-			if werr := o.ctx.TxnMgr.WaitForXID(qctx, xmax); werr != nil {
-				if ee := o.rowWaitTimeoutError(werr, "tuple (%d,%d)", ptr); ee != nil {
-					return storage.ItemPointer{}, false, false, ee
-				}
-				// Plain client cancel — skip this row silently.
-				return storage.ItemPointer{}, false, false, nil
-			}
-		}
-
-		// "Updater rolled back" covers two abort flavours: a whole-transaction
-		// ROLLBACK (HasAbortedXID, the top-level aborted set) AND a sub-transaction
-		// rolled back via ROLLBACK TO SAVEPOINT (IsAborted, the pg_subtrans map).
-		// A DELETE/UPDATE stamped inside a savepoint carries the sub-XID as xmax
-		// (effectiveWriterXID), so when that savepoint is rolled back the deletion
-		// never happened and the row is live at the original ptr — exactly the
-		// top-level-abort case. Without the IsAborted arm the subxid is neither
-		// active nor in the top-level aborted set, so the code below would treat the
-		// dead deletion as a committed one and follow the (chain-tail) CTID to "no
-		// live successor", dropping a row that is in fact still present
-		// (delete-abort-savept). M0118-0009 (docs/design/0118-0013).
-		if o.ctx.TxnMgr != nil && (o.ctx.TxnMgr.HasAbortedXID(xmax) || o.ctx.TxnMgr.IsAborted(xmax)) {
-			// Updater rolled back: row is live at original ptr. Stamp it.
-			ptr2, followed2, err2 := o.stampAtPtr(rel, ptr)
-			return ptr2, followed2, false, err2
-		}
-
-		// Updater committed: under RR/SER raise a serialization error.
-		// Under RC: follow CTID chain to find the live successor.
-		if o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
-			return storage.ItemPointer{}, false, false, &ExecError{
-				Code:    "40001",
-				Message: "could not serialize access due to concurrent update",
-			}
-		}
-		next := ctid
-		// No live successor when CTID is a chain-tail sentinel: self-pointing
-		// (the latest version), an invalid block, or a zero offset. A goopg
-		// DELETE leaves the original {InvalidBlockNumber,0} initial CTID in
-		// place (only UPDATE rewrites it via stampOldCtid), so a committed
-		// DELETE of a never-updated row reaches here with next.Block ==
-		// InvalidBlockNumber — following it would Pin a non-existent block and
-		// surface ErrShortRead. isChainTailCTID is the same test used by
-		// epqFollowChainFull. The committed updater deleted the row, so signal
-		// epqSkipped=true: the caller (drainAndStamp) drops the row rather than
-		// yielding the stale pre-delete version, matching PG's EvalPlanQual
-		// returning no tuple.
-		if isChainTailCTID(next, ptr.Block, ptr.Offset) {
-			// Chain-tail sentinel — deleted row, no live successor.
-			return storage.ItemPointer{}, false, true, nil // epqSkipped
-		}
-		// No tuple-tag acquire on the successor here: the recursive
-		// stampLockInner takes the tag itself iff it must wait on a
-		// conflicting holder of the successor version (design 0021-0012).
-		succ, _, succEPQSkipped, err := o.stampLockInner(rel, next, depth+1)
+		o.ctx.releaseTupleLock(rel, ptr)
+		step, next, writer, err := o.lockVersion(rel, ptr, prior)
 		if err != nil {
 			return storage.ItemPointer{}, false, false, err
 		}
-		if succ == (storage.ItemPointer{}) {
-			// Propagate epqSkipped from recursive call so callers further
-			// up the chain know the row was rejected by EPQ, not just deleted.
-			return storage.ItemPointer{}, false, succEPQSkipped, nil
+		switch step {
+		case lockSkip:
+			return storage.ItemPointer{}, false, true, nil
+		case lockFollow:
+			ptr, prior, followed = next, writer, true
+			continue
+		case lockAgain:
+			continue
 		}
-		// EPQ re-eval: re-evaluate filter predicate against the live successor
-		// row, matching PostgreSQL's EvalPlanQualFetchRowMark behaviour. This
-		// fires any side-effecting quals (e.g. noisy_oper NOTICEs) against the
-		// updated row values. If the filter no longer passes, skip the row and
-		// signal the caller to continue draining for more candidates.
-		if o.filterPred != nil && len(o.filterCols) > 0 {
-			if skip := o.epqRecheckFilter(rel, succ); skip {
-				return storage.ItemPointer{}, false, true, nil // epqSkipped
+		// EvalPlanQual, for a plan that is not computed again as a whole.
+		if followed && o.filterPred != nil && len(o.filterCols) > 0 {
+			if skip, err := o.epqRecheckFilter(rel, ptr); err != nil || skip {
+				return storage.ItemPointer{}, false, skip, err
 			}
 		}
-		// Indicate that the entry's row data should be refetched.
-		return succ, true, false, nil
+		return ptr, followed, false, nil
 	}
-
-	// Another transaction holds a row-level *lock* (lock-only xmax) on this
-	// tuple. Unlike a real updater (handled above) the row is not relocated,
-	// but a conflicting request must still honour the holder rather than
-	// silently overwriting its xmax. The lockmgr tuple lock is statement-scoped
-	// (released at each Query message's end in dispatch.go), so cross-statement
-	// conflict detection relies on this persisted lock-only xmax — the same
-	// durable signal the real-updater path reads above.
-	if gerr == nil &&
-		tup.Header.Xmax != storage.InvalidTransactionID &&
-		storage.IsHeapTupleLockOnly(tup.Header.Infomask) &&
-		!o.isSelfXID(tup.Header.Xmax) &&
-		tupleLockConflicts(o.lockMemberStatus(), tup.Header.Infomask, tup.Header.Infomask2) {
-
-		// Conflict resolution honours the wait policy (M0118-0003):
-		//   SKIP LOCKED -> drop the contended row silently.
-		//   NOWAIT      -> fail fast with 55P03 (relation-qualified).
-		//   blocking    -> wait for the holder to commit/abort, then retry
-		//     from the top. The holder may have committed its lock (released,
-		//     so we stamp our own), aborted (row live again), or upgraded to a
-		//     real update (the real-updater branch above takes over on retry).
-		//     Mirrors that branch's WaitForXID so the isolation scheduler sees
-		//     the step block (<waiting ...>) and resume on the holder's COMMIT.
-		// When the conflicting xmax is a MultiXactId (HEAP_XMAX_IS_MULTI), the
-		// holders are resolved through the shared member store — the raw value
-		// must NOT be passed to IsXIDActive / WaitForXID, which expect a single
-		// TransactionID from a different numbering space. M0118-0003.
-		// Wait only on the holders whose mode actually CONFLICTS with our
-		// request (MultiXactIdWait semantics): a multi may also name compatible
-		// co-holders — e.g. the same backend's top-level FOR KEY SHARE alongside
-		// a stronger savepoint sub-lock — and blocking on those would make us
-		// wait for an unrelated transaction to end rather than becoming grantable
-		// when the conflicting holder releases (tuplelock-upgrade-no-deadlock
-		// perm 9). docs/design/0118-0012.
-		conflicting := o.conflictingLockHolders(tup.Header.Xmax, tup.Header.Infomask, tup.Header.Infomask2)
-		if len(conflicting) > 0 {
-			slot.Unlock()
-			o.ctx.Pool.Unpin(slot)
-			switch o.waitPolicy {
-			case optimizer.LockWaitSkipLocked:
-				// SKIP LOCKED: silently drop the contended row.
-				return storage.ItemPointer{}, false, true, nil // epqSkipped
-			case optimizer.LockWaitNoWait:
-				return storage.ItemPointer{}, false, false, &ExecError{
-					Code:    "55P03",
-					Pos:     o.plan.Pos(),
-					Message: fmt.Sprintf(`could not obtain lock on row in relation "%s"`, o.lockRelName),
-				}
-			default:
-				// Blocking FOR UPDATE/FOR SHARE: wait for every still-active
-				// conflicting holder to finish (a multi may name several), then
-				// re-evaluate the tuple from scratch. A WaitForXID on a savepoint
-				// sub-lock holder returns as soon as ROLLBACK TO SAVEPOINT marks
-				// that subxid aborted (xidActiveWithSubxact + the MarkSubxactAborted
-				// broadcast), so the retry sees the reverted (weaker) membership.
-				//
-				// About to sleep: take the tuple tag first so concurrent waiters
-				// on this row wake in ARRIVAL order — a single WaitForXID
-				// broadcast wakes every waiter at once, and without the tag the
-				// re-stamp race is decided by Go scheduling (the historical
-				// TuplelockUpgradeNoDeadlock flake). Skipped when we are already
-				// a lock member (upgrade): queueing behind a waiter that is
-				// itself waiting on our held lock would deadlock, exactly
-				// heap_lock_tuple's skip_tuple_lock case (design 0021-0012).
-				if err := o.acquireTupleLockForWait(rel, ptr, tup.Header); err != nil {
-					return storage.ItemPointer{}, false, false, err
-				}
-				qctx := o.ctx.Ctx
-				if qctx == nil {
-					qctx = context.Background()
-				}
-				for _, hx := range conflicting {
-					if werr := o.ctx.TxnMgr.WaitForXID(qctx, hx); werr != nil {
-						if ee := o.rowWaitTimeoutError(werr, "tuple (%d,%d)", ptr); ee != nil {
-							return storage.ItemPointer{}, false, false, ee
-						}
-						// Plain client cancel — skip this row silently.
-						return storage.ItemPointer{}, false, false, nil
-					}
-				}
-				return o.stampLockInner(rel, ptr, depth+1)
-			}
-		}
-		// No conflicting holder still active (committed/aborted/non-conflicting):
-		// the conflicting lock(s) are released, so fall through and combine our
-		// lock-only xmax with any surviving compatible holders below.
-	}
-
-	// Tuple is live (no real updater xmax from another xact). Stamp it.
-	if gerr != nil {
-		slot.Unlock()
-		o.ctx.Pool.Unpin(slot)
-		return storage.ItemPointer{}, false, false, nil
-	}
-	// MultiXact producer (M0118-0003): if the tuple already carries a lock-only
-	// xmax from another transaction that does NOT conflict with our request
-	// (e.g. a second FOR SHARE holder), combine the holders into a MultiXactId
-	// rather than overwriting the existing holder's xmax. Reaching here with a
-	// foreign lock-only xmax implies tupleLockConflicts was false (a conflicting
-	// holder is handled by the wait/skip/nowait branch above), so the combined
-	// member set is lock-only and stays transparent to visibility — HintBits
-	// sets HEAP_XMAX_LOCK_ONLY whenever there is no updater member.
-	//
-	// The SAME backend upgrading its OWN lock inside a savepoint (s1 holds FOR
-	// KEY SHARE at the top level, then takes FOR NO KEY UPDATE under sub-XID f)
-	// must ALSO go through the producer so the outer-level member survives: a
-	// plain single-xmax overwrite below would discard the top-level KEY SHARE,
-	// and ROLLBACK TO f — which only aborts the sub-XID member — would then leave
-	// the row with no surviving lock at all, letting a conflicting waiter wake
-	// prematurely (delete-abort-savept-2 perms 1/2: s2's FOR UPDATE must keep
-	// waiting on the restored outer KEY SHARE until s1 commits). stampMultiLock
-	// keeps every active member whose xid differs from our current writerXID as a
-	// survivor, so it preserves the outer self lock; for a same-level self re-lock
-	// (no outer member, e.g. a plain FOR UPDATE re-acquire) it finds no survivor
-	// and returns combined=false, falling through to the single-holder stamp
-	// unchanged. M0118-0009 (docs/design/0118-0015).
-	if o.ctx.MultiXact != nil &&
-		tup.Header.Xmax != storage.InvalidTransactionID &&
-		storage.IsHeapTupleLockOnly(tup.Header.Infomask) &&
-		(!o.isSelfXID(tup.Header.Xmax) || o.hasOuterSelfLockMember(tup.Header)) {
-		multiPtr, combined, merr := o.stampMultiLock(slot, ptr, tup.Header)
-		if merr != nil {
-			slot.Unlock()
-			o.ctx.Pool.Unpin(slot)
-			return storage.ItemPointer{}, false, false, merr
-		}
-		if combined {
-			slot.Unlock()
-			o.ctx.Pool.Unpin(slot)
-			return multiPtr, false, false, nil
-		}
-		// No surviving active holder to combine with — fall through to the
-		// single-holder stamp below.
-	}
-	wxid := o.writerXID()
-	if err := storage.PageSetHeapTupleLockOnly(slot.Page(), ptr.Offset, wxid, o.lockStrength); err != nil {
-		slot.Unlock()
-		o.ctx.Pool.Unpin(slot)
-		return storage.ItemPointer{}, false, false, err
-	}
-	// FOR UPDATE reserves the key (HEAP_KEYS_UPDATED) so a later FOR KEY SHARE
-	// holder decodes it as StatusForUpdate and conflicts; the weaker strengths
-	// clear any stale bit from a prior FOR UPDATE lock on this line pointer.
-	if err := storage.PageSetHeapTupleLockKeysUpdated(slot.Page(), ptr.Offset, o.lockKeysUpdated); err != nil {
-		slot.Unlock()
-		o.ctx.Pool.Unpin(slot)
-		return storage.ItemPointer{}, false, false, err
-	}
-	clearVMAllFrozenForLock(o.ctx, slot)
-	derr := markHeapLockDirty(o.ctx.Pool, slot, rel, ptr.Block, ptr.Offset, wxid, o.lockStrength)
-	slot.Unlock()
-	o.ctx.Pool.Unpin(slot)
-	return ptr, false, false, derr
 }
 
-// stampAtPtr stamps a lock-only xmax at ptr. Used when the original updater's
-// xmax was aborted and the row is live (lockmgr lock already acquired by caller).
-func (o *lockRowsOp) stampAtPtr(rel storage.RelFileNode, ptr storage.ItemPointer) (storage.ItemPointer, bool, error) {
+// lockVersion is heap_lock_tuple for the version at ptr. prior is the
+// transaction that must have written it, if it was followed to. For lockFollow
+// it returns the next version and its writer.
+//
+// The check and the stamp are under one page lock. After each wait everything is
+// looked at again: the transaction that was waited for may have changed the row,
+// and another one that waited too may have got it first.
+func (o *lockRowsOp) lockVersion(rel storage.RelFileNode, ptr storage.ItemPointer, prior storage.TransactionID) (lockStep, storage.ItemPointer, storage.TransactionID, error) {
+	none := storage.ItemPointer{}
+	const noXID = storage.InvalidTransactionID
 	slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 	if err != nil {
-		return storage.ItemPointer{}, false, err
+		return lockSkip, none, noXID, err
 	}
 	slot.Lock()
+	unlock := func() {
+		slot.Unlock()
+		o.ctx.Pool.Unpin(slot)
+	}
 	tup, gerr := storage.PageGetHeapTuple(slot.Page(), ptr.Offset)
-	if gerr == nil && o.anotherRealUpdaterArrived(tup.Header) {
-		// Another real updater arrived while we waited — skip.
-		slot.Unlock()
-		o.ctx.Pool.Unpin(slot)
-		return storage.ItemPointer{}, false, nil
+	// An empty line pointer, or another row in it: the row was deleted and
+	// vacuumed away.
+	if gerr != nil || prior != noXID && tup.Header.Xmin != prior {
+		unlock()
+		return lockSkip, none, noXID, nil
 	}
-	if gerr != nil {
-		slot.Unlock()
-		o.ctx.Pool.Unpin(slot)
-		return storage.ItemPointer{}, false, nil
+	hdr := tup.Header
+	if prior != noXID && o.ctx.isOwnXID(hdr.Xmin) && transam.GetCmin(hdr, o.ctx.comboStore()) >= o.ctx.outputCommandID() {
+		unlock()
+		return lockSkip, none, noXID, nil // written by this command
 	}
-	// "Don't forget the lock": the aborted updater may have been recorded in a
-	// MultiXactId that ALSO names a still-active lock-only holder (s1's FOR KEY
-	// SHARE in multixact-no-forget). A plain single-locker overwrite below would
-	// discard that surviving member. stampMultiLock keeps every still-active
-	// member (dropping the aborted updater, which is no longer active) and adds
-	// our locker, so s1's lock survives into the new multi. It returns
-	// combined=false when there is no surviving holder (e.g. a single aborted
-	// updater with no co-locker, as in delete-abort-savept), in which case we
-	// fall through to the single-locker stamp unchanged. M0118-0009
-	// (docs/design/0118-0016).
-	if o.ctx.MultiXact != nil && tup.Header.Xmax != storage.InvalidTransactionID {
-		multiPtr, combined, merr := o.stampMultiLock(slot, ptr, tup.Header)
-		if merr != nil {
-			slot.Unlock()
-			o.ctx.Pool.Unpin(slot)
-			return storage.ItemPointer{}, false, merr
+	if o.holdsLock(hdr) {
+		unlock()
+		return lockTaken, none, noXID, nil
+	}
+
+	var wait []storage.TransactionID
+	updater := o.updaterXID(hdr)
+	status := transam.XidVisAborted
+	if updater != noXID && hdr.Infomask&storage.HeapXmaxInvalid == 0 {
+		status = o.ctx.xidStatus(updater)
+	}
+	switch {
+	case status == transam.XidVisAborted:
+	case o.isSelfXID(updater):
+		// Changed by this command, or by a later one of this transaction: it is
+		// left alone (ExecLockRows). Behind the version of another transaction are
+		// those that this one made; the last one counts.
+		next := hdr.CTID
+		unlock()
+		if prior == noXID || isChainTailCTID(next, ptr.Block, ptr.Offset) {
+			return lockSkip, none, noXID, nil
 		}
-		if combined {
-			// stampMultiLock already marked the page dirty.
-			slot.Unlock()
-			o.ctx.Pool.Unpin(slot)
-			return multiPtr, false, nil
+		if storage.IsMovedToAnotherPartition(next) {
+			return lockSkip, none, noXID, errMovedToAnotherPartition(0)
+		}
+		return lockFollow, next, updater, nil
+	case !multixact.StatusesConflict(updaterMemberStatus(hdr.Infomask2&storage.HeapKeysUpdated != 0), o.lockMemberStatus()):
+		return o.lockBesideUpdater(slot, rel, ptr, hdr, updater)
+	case status == transam.XidVisInProgress:
+		wait = append(wait, updater)
+	default:
+		unlock()
+		if o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
+			return lockSkip, none, noXID, errConcurrentUpdate()
+		}
+		if storage.IsMovedToAnotherPartition(hdr.CTID) {
+			return lockSkip, none, noXID, errMovedToAnotherPartition(0)
+		}
+		if isChainTailCTID(hdr.CTID, ptr.Block, ptr.Offset) {
+			return lockSkip, none, noXID, nil // deleted
+		}
+		return lockFollow, hdr.CTID, updater, nil
+	}
+
+	// Row locks of others, beside an updater or alone. Only those in the way are
+	// waited for.
+	if hdr.Xmax != noXID && (storage.IsHeapTupleLockOnly(hdr.Infomask) || storage.IsHeapTupleXmaxMulti(hdr.Infomask)) {
+		for _, xid := range o.conflictingLockHolders(hdr.Xmax, hdr.Infomask, hdr.Infomask2) {
+			if xid != updater {
+				wait = append(wait, xid)
+			}
+		}
+	}
+	if len(wait) == 0 {
+		defer unlock()
+		return lockTaken, none, noXID, o.stampOwnLock(slot, rel, ptr, hdr)
+	}
+	unlock()
+	switch o.waitPolicy {
+	case optimizer.LockWaitSkipLocked:
+		return lockSkip, none, noXID, nil
+	case optimizer.LockWaitNoWait:
+		return lockSkip, none, noXID, &ExecError{
+			Code:    "55P03",
+			Pos:     -1,
+			Message: fmt.Sprintf(`could not obtain lock on row in relation "%s"`, o.lockRelName),
+		}
+	}
+	// The tuple lock makes those that wait for the row get it in the order they
+	// came (heap_acquire_tuplock). One that need not wait must not take it, or it
+	// would queue behind an unrelated waiter; nor one that has a lock on the row,
+	// which the first in the queue may be waiting for (acquireTupleLockForWait).
+	if err := o.acquireTupleLockForWait(rel, ptr, hdr); err != nil {
+		return lockSkip, none, noXID, err
+	}
+	for _, xid := range wait {
+		if err := waitForXact(o.ctx, xid, &lockWait{waitLock, ptr, rel}); err != nil {
+			return lockSkip, none, noXID, err
+		}
+	}
+	return lockAgain, none, noXID, nil
+}
+
+// lockBesideUpdater locks a version whose updater, open or committed, is not in
+// the way: FOR KEY SHARE, and the key stays as it is. The newer versions are
+// locked too, so that nobody can delete the row (heap_lock_updated_tuple). The
+// version that the query has read stays its result. It gives the page back.
+func (o *lockRowsOp) lockBesideUpdater(slot *storage.Slot, rel storage.RelFileNode, ptr storage.ItemPointer, hdr storage.HeapTupleHeader, updater storage.TransactionID) (lockStep, storage.ItemPointer, storage.TransactionID, error) {
+	none := storage.ItemPointer{}
+	formed := false
+	var err error
+	if o.ctx.MultiXact != nil && o.ctx.TxnMgr != nil {
+		_, formed, err = o.stampMultiUpdaterLock(slot, ptr, hdr, false)
+	}
+	slot.Unlock()
+	o.ctx.Pool.Unpin(slot)
+	if err == nil && !formed && o.ctx.MultiXact != nil && o.ctx.TxnMgr != nil {
+		return lockAgain, none, storage.InvalidTransactionID, nil // the updater has just rolled back
+	}
+	if err != nil || !formed || isChainTailCTID(hdr.CTID, ptr.Block, ptr.Offset) {
+		return lockTaken, none, storage.InvalidTransactionID, err
+	}
+	outcome, err := o.propagateLockForward(rel, hdr.CTID, updater)
+	if err != nil || outcome == chainLockOK {
+		return lockTaken, none, storage.InvalidTransactionID, err
+	}
+	if o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
+		return lockSkip, none, storage.InvalidTransactionID, errConcurrentUpdate()
+	}
+	if outcome == chainLockDeleted {
+		return lockSkip, none, storage.InvalidTransactionID, nil
+	}
+	return lockFollow, hdr.CTID, updater, nil
+}
+
+func errConcurrentUpdate() *ExecError {
+	return &ExecError{Code: "40001", Message: "could not serialize access due to concurrent update"}
+}
+
+// holdsLock reports whether this transaction has a lock on the version that is
+// as strong as the wanted one. That lock stays; a weaker one in its place would
+// let others in.
+func (o *lockRowsOp) holdsLock(hdr storage.HeapTupleHeader) bool {
+	if hdr.Xmax == storage.InvalidTransactionID || hdr.Infomask&storage.HeapXmaxInvalid != 0 {
+		return false
+	}
+	held := func(m multixact.Member) bool {
+		return !m.Status.IsUpdate() && m.Status >= o.lockMemberStatus() && o.isSelfXID(m.Xid) &&
+			(o.ctx.TxnMgr == nil || !o.ctx.TxnMgr.IsAborted(m.Xid))
+	}
+	if storage.IsHeapTupleXmaxMulti(hdr.Infomask) {
+		if o.ctx.MultiXact == nil {
+			return false
+		}
+		members, _ := o.ctx.MultiXact.Members(multixact.MultiXactId(hdr.Xmax))
+		return slices.ContainsFunc(members, held)
+	}
+	return storage.IsHeapTupleLockOnly(hdr.Infomask) &&
+		held(multixact.Member{Xid: hdr.Xmax, Status: lockOnlyMemberStatus(hdr.Infomask, hdr.Infomask2)})
+}
+
+// stampOwnLock writes this transaction's row lock into the tuple, whose page
+// the caller holds locked, and keeps the locks of the transactions that are
+// still open. The caller has seen that none of them is in the way.
+func (o *lockRowsOp) stampOwnLock(slot *storage.Slot, rel storage.RelFileNode, ptr storage.ItemPointer, hdr storage.HeapTupleHeader) error {
+	if o.ctx.MultiXact != nil && hdr.Xmax != storage.InvalidTransactionID {
+		if _, combined, err := o.stampMultiLock(slot, ptr, hdr); err != nil || combined {
+			return err
 		}
 	}
 	wxid := o.writerXID()
 	if err := storage.PageSetHeapTupleLockOnly(slot.Page(), ptr.Offset, wxid, o.lockStrength); err != nil {
-		slot.Unlock()
-		o.ctx.Pool.Unpin(slot)
-		return storage.ItemPointer{}, false, err
+		return err
 	}
 	if err := storage.PageSetHeapTupleLockKeysUpdated(slot.Page(), ptr.Offset, o.lockKeysUpdated); err != nil {
-		slot.Unlock()
-		o.ctx.Pool.Unpin(slot)
-		return storage.ItemPointer{}, false, err
+		return err
 	}
-	clearVMAllFrozenForLock(o.ctx, slot)
-	derr := markHeapLockDirty(o.ctx.Pool, slot, rel, ptr.Block, ptr.Offset, wxid, o.lockStrength)
-	slot.Unlock()
-	o.ctx.Pool.Unpin(slot)
-	return ptr, false, derr
-}
-
-// anotherRealUpdaterArrived reports whether the tuple now carries a non-self
-// updater stamp that landed while we waited (used to skip re-stamping a row
-// another writer has since updated/deleted). A lock-only xmax — including a
-// lock-only multixact — is not an updater and is ignored. For an
-// updater-bearing multixact, t_xmax is a MultiXactId: resolve its updater
-// member rather than comparing the MultiXactId to our own XID.
-func (o *lockRowsOp) anotherRealUpdaterArrived(h storage.HeapTupleHeader) bool {
-	if h.Xmax == storage.InvalidTransactionID || storage.IsHeapTupleLockOnly(h.Infomask) {
-		return false
-	}
-	effXmax := h.Xmax
-	if storage.IsHeapTupleXmaxMulti(h.Infomask) {
-		effXmax = multixactUpdaterXID(o.ctx.MultiXact, h.Xmax)
-		if effXmax == storage.InvalidTransactionID {
-			// Unresolvable or locker-only multi — not a real updater.
-			return false
-		}
-	}
-	return !o.isSelfXID(effXmax)
+	return markHeapLockDirty(o.ctx, slot, rel, ptr.Block, ptr.Offset, wxid)
 }
 
 // epqRecheckFilter reads the heap tuple at (rel, ptr), decodes it using
 // o.filterCols, and re-evaluates o.filterPred. Returns true (skip) when the
-// predicate fails or the tuple cannot be read. Returns false (keep) when the
+// predicate fails or there is no tuple any more. Returns false (keep) when the
 // predicate passes — side-effecting quals fire as a result.
-func (o *lockRowsOp) epqRecheckFilter(rel storage.RelFileNode, ptr storage.ItemPointer) (skip bool) {
+func (o *lockRowsOp) epqRecheckFilter(rel storage.RelFileNode, ptr storage.ItemPointer) (skip bool, err error) {
 	slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 	if err != nil {
-		return true
+		return false, err
 	}
 	slot.RLock()
 	tup, gerr := storage.PageGetHeapTuple(slot.Page(), ptr.Offset)
 	slot.RUnlock()
 	o.ctx.Pool.Unpin(slot)
 	if gerr != nil {
-		return true
+		return true, nil
 	}
-	row, decErr := DecodeHeapTupleRow(o.filterCols, tup, nil)
+	row, decErr := wholeHeapRow(o.ctx, rel, o.filterCols, tup)
 	if decErr != nil {
-		return true
+		return false, unreadableTuple(rel, ptr, decErr)
 	}
-	pv, perr := evalExpr(o.filterPred, row, o.ctx)
-	if perr != nil || pv.IsNull() || pv.Kind != KindBool || !pv.BoolValue() {
-		return true
+	pv, perr := evalQual(o.filterPred, rowSlotView(row), o.ctx)
+	if perr != nil {
+		return false, perr
 	}
-	return false
+	if pv.IsNull() || pv.Kind != KindBool || !pv.BoolValue() {
+		return true, nil
+	}
+	return false, nil
 }
 
 // refetchRow reads and decodes the heap tuple at (rel, ptr) using the table
 // columns from o.plan.Locks. Returns nil when the relation is not in the lock
-// list or the tuple cannot be decoded.
+// list or there is no tuple any more.
 func (o *lockRowsOp) refetchRow(rel storage.RelFileNode, ptr storage.ItemPointer) (Row, error) {
 	var cols []catalog.Column
 	for i := range o.plan.Locks {
@@ -2035,8 +1699,9 @@ func (o *lockRowsOp) refetchRow(rel storage.RelFileNode, ptr storage.ItemPointer
 	row := make(Row, len(cols))
 	natts := int(tup.Header.Infomask2 & 0x07FF)
 	if err := DecodeRowIntoMctxPGTuple(row, cols, tup.Data, tup.Bitmap, natts, nil); err != nil {
-		return nil, err
+		return nil, unreadableTuple(rel, ptr, err)
 	}
+	applyEnumColumns(row, o.ctx.enumColumns(cols))
 	return cloneRowOwned(row), nil
 }
 
@@ -2106,7 +1771,7 @@ func (o *lockRowsOp) selfIsLockMember(hdr storage.HeapTupleHeader) bool {
 // placement — so concurrent waiters on the same row are granted in FIFO
 // arrival order when the holder ends. No-op when this backend is already
 // a lock member on the tuple (upgrade; see selfIsLockMember). The tag is
-// held until statement end (dispatch.go's executor.ReleaseTupleLocks),
+// held until the statement ends or locks another row (releaseTupleLock),
 // long enough for the winner to re-stamp before the next waiter re-probes.
 func (o *lockRowsOp) acquireTupleLockForWait(rel storage.RelFileNode, ptr storage.ItemPointer, hdr storage.HeapTupleHeader) error {
 	if o.selfIsLockMember(hdr) {
@@ -2380,7 +2045,7 @@ func (o *lockRowsOp) stampMultiLock(slot *storage.Slot, ptr storage.ItemPointer,
 	}
 	survivors = append(survivors, multixact.Member{Xid: wxid, Status: o.lockMemberStatus()})
 
-	multi, err := o.ctx.MultiXact.CreateFromMembers(survivors)
+	multi, err := o.ctx.createMulti(survivors)
 	if err != nil {
 		return storage.ItemPointer{}, false, err
 	}
@@ -2388,20 +2053,11 @@ func (o *lockRowsOp) stampMultiLock(slot *storage.Slot, ptr storage.ItemPointer,
 	if err := storage.PageSetHeapTupleXmaxMulti(slot.Page(), ptr.Offset, storage.TransactionID(multi), infomask, infomask2); err != nil {
 		return storage.ItemPointer{}, false, err
 	}
-	// MultiXact membership is process-shared in-memory state, not yet persisted
-	// through the heap-lock WAL record (which carries a single xid + strength, so
-	// logging one record for the strongest holder would mis-describe the multi on
-	// replay). Mark the page dirty without a logical lock record. Lock-only
-	// multixact state is transient — the holders' transactions do not survive a
-	// crash — so losing it on recovery is correct. WAL persistence of multixact
-	// members is deferred (see docs/design/0118-0002). M0118-0003.
-	clearVMAllFrozenForLock(o.ctx, slot)
-	o.ctx.Pool.MarkDirtyUnlogged(slot, "multixact lock stamp: transient in-memory membership, no WAL record (0118-0002)")
-	return ptr, true, nil
+	return ptr, true, markHeapLockDirty(o.ctx, slot, slot.Tag().Rel, ptr.Block, ptr.Offset, wxid)
 }
 
 // stampMultiUpdaterLock is the updater-bearing MultiXact producer
-// (M0118-0003) — the twin of stampMultiLock for branch (a) of stampLockInner,
+// (M0118-0003) — the twin of stampMultiLock for branch (a) of lockVersion,
 // where the tuple carries a real (non-lock-only) in-progress or committed
 // no-key updater xmax and our request is a shared (FOR KEY SHARE / FOR SHARE)
 // lock. FOR KEY SHARE does not conflict with a no-key update, so instead of
@@ -2467,7 +2123,7 @@ func (o *lockRowsOp) stampMultiUpdaterLock(slot *storage.Slot, ptr storage.ItemP
 	}
 	survivors = append(survivors, multixact.Member{Xid: wxid, Status: o.lockMemberStatus()})
 
-	multi, err := o.ctx.MultiXact.CreateFromMembers(survivors)
+	multi, err := o.ctx.createMulti(survivors)
 	if err != nil {
 		return storage.ItemPointer{}, false, err
 	}
@@ -2475,13 +2131,7 @@ func (o *lockRowsOp) stampMultiUpdaterLock(slot *storage.Slot, ptr storage.ItemP
 	if err := storage.PageSetHeapTupleXmaxMulti(slot.Page(), ptr.Offset, storage.TransactionID(multi), infomask, infomask2); err != nil {
 		return storage.ItemPointer{}, false, err
 	}
-	// Same WAL-persistence caveat as stampMultiLock: membership is in-memory
-	// process-shared state, marked dirty without a logical heap-lock record (the
-	// record carries a single xid + strength and cannot describe a multi). WAL
-	// persistence of multixact members is deferred (docs/design/0118-0002).
-	clearVMAllFrozenForLock(o.ctx, slot)
-	o.ctx.Pool.MarkDirtyUnlogged(slot, "multixact lock stamp: transient in-memory membership, no WAL record (0118-0002)")
-	return ptr, true, nil
+	return ptr, true, markHeapLockDirty(o.ctx, slot, slot.Tag().Rel, ptr.Block, ptr.Offset, wxid)
 }
 
 // updaterXID returns the transaction id of the *updater* recorded in a tuple's
@@ -2509,8 +2159,7 @@ const (
 	// chain. EvalPlanQual has nothing to return — the caller drops the row.
 	chainLockDeleted
 	// chainLockUpdated (TM_Updated): a committed conflicting key-UPDATE relocated
-	// the row; the returned ItemPointer is the next (newer) version the caller
-	// must re-check the WHERE predicate against (EvalPlanQualFetchRowMark).
+	// the row; the caller goes on to its newest version.
 	chainLockUpdated
 )
 
@@ -2576,7 +2225,7 @@ func (o *lockRowsOp) classifyChainConflict(hdr storage.HeapTupleHeader, self sto
 			if multixact.StatusesConflict(m.Status, reqStatus) {
 				return true, m.Xid, false
 			}
-		case o.ctx.TxnMgr.HasAbortedXID(m.Xid):
+		case o.ctx.TxnMgr.HasAbortedXID(m.Xid) || o.ctx.TxnMgr.IsAborted(m.Xid):
 			// Aborted: its lock/update is gone — no conflict.
 		default:
 			// Committed: a pure locker's lock is gone, but a committed update
@@ -2607,17 +2256,16 @@ func (o *lockRowsOp) classifyChainConflict(hdr storage.HeapTupleHeader, self sto
 // `priorXmax` is the update xid of the version we came from; each successor's
 // xmin must equal it for the chain to be contiguous (a mismatch means the line
 // pointer was recycled for an unrelated tuple, so we stop). lock-update-traversal.
-func (o *lockRowsOp) propagateLockForward(rel storage.RelFileNode, start storage.ItemPointer, priorXmax storage.TransactionID) (chainLockOutcome, storage.ItemPointer, error) {
+func (o *lockRowsOp) propagateLockForward(rel storage.RelFileNode, start storage.ItemPointer, priorXmax storage.TransactionID) (chainLockOutcome, error) {
 	cur := start
 	px := priorXmax
-	// The backstop bounds total iterations including wait-and-re-read retries
-	// (each wait re-reads the SAME version once the waited xact finishes), so it
-	// must exceed the pure chain-depth backstop in stampLockInner. Mirrors
-	// heap_lock_updated_tuple_rec's unbounded loop made finite for safety.
-	for hops := 0; hops < 64; hops++ {
+	for {
+		if o.ctx.Ctx != nil && o.ctx.Ctx.Err() != nil {
+			return chainLockOK, statementCanceled(o.ctx.Ctx.Err())
+		}
 		slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: cur.Block})
 		if err != nil {
-			return chainLockOK, storage.ItemPointer{}, err
+			return chainLockOK, err
 		}
 		slot.Lock()
 		tup, gerr := storage.PageGetHeapTuple(slot.Page(), cur.Offset)
@@ -2625,7 +2273,7 @@ func (o *lockRowsOp) propagateLockForward(rel storage.RelFileNode, start storage
 			// Successor pruned/vacuumed (its creator aborted): end of chain.
 			slot.Unlock()
 			o.ctx.Pool.Unpin(slot)
-			return chainLockOK, storage.ItemPointer{}, nil
+			return chainLockOK, nil
 		}
 		// Chain continuity: the successor must descend from the version we just
 		// locked (its xmin == that version's update xid). Otherwise the line
@@ -2633,14 +2281,14 @@ func (o *lockRowsOp) propagateLockForward(rel storage.RelFileNode, start storage
 		if px != storage.InvalidTransactionID && tup.Header.Xmin != px {
 			slot.Unlock()
 			o.ctx.Pool.Unpin(slot)
-			return chainLockOK, storage.ItemPointer{}, nil
+			return chainLockOK, nil
 		}
 		// Created by an aborted (sub)xact: the prior version was the last live one
 		// in the chain, so we are done.
 		if o.ctx.TxnMgr != nil && o.ctx.TxnMgr.HasAbortedXID(tup.Header.Xmin) {
 			slot.Unlock()
 			o.ctx.Pool.Unpin(slot)
-			return chainLockOK, storage.ItemPointer{}, nil
+			return chainLockOK, nil
 		}
 		// Conflict test on this version's xmax — the analog of
 		// test_lockmode_for_conflict inside heap_lock_updated_tuple_rec. A
@@ -2652,17 +2300,8 @@ func (o *lockRowsOp) propagateLockForward(rel storage.RelFileNode, start storage
 			if needWait {
 				slot.Unlock()
 				o.ctx.Pool.Unpin(slot)
-				qctx := o.ctx.Ctx
-				if qctx == nil {
-					qctx = context.Background()
-				}
-				if werr := o.ctx.TxnMgr.WaitForXID(qctx, waitXID); werr != nil {
-					if ee := o.rowWaitTimeoutError(werr, "updated version (%d,%d) of tuple", cur); ee != nil {
-						return chainLockOK, storage.ItemPointer{}, ee
-					}
-					// Plain client cancel — give up on the chain walk silently;
-					// the caller keeps the originally-locked version.
-					return chainLockOK, storage.ItemPointer{}, nil
+				if err := waitForXact(o.ctx, waitXID, &lockWait{waitLockUpdated, cur, rel}); err != nil {
+					return chainLockOK, err
 				}
 				continue // re-read the same version (cur/px unchanged) — goto l4
 			}
@@ -2672,10 +2311,13 @@ func (o *lockRowsOp) propagateLockForward(rel storage.RelFileNode, start storage
 					(ctid.Block == cur.Block && ctid.Offset == cur.Offset)
 				slot.Unlock()
 				o.ctx.Pool.Unpin(slot)
-				if deleted {
-					return chainLockDeleted, storage.ItemPointer{}, nil
+				if storage.IsMovedToAnotherPartition(ctid) {
+					return chainLockOK, errMovedToAnotherPartition(0)
 				}
-				return chainLockUpdated, ctid, nil
+				if deleted {
+					return chainLockDeleted, nil
+				}
+				return chainLockUpdated, nil
 			}
 		}
 		// No conflict (TM_Ok): stamp our lock on this version and advance.
@@ -2690,17 +2332,16 @@ func (o *lockRowsOp) propagateLockForward(rel storage.RelFileNode, start storage
 		if lerr := o.lockSuccessorVersion(slot, rel, cur, tup.Header); lerr != nil {
 			slot.Unlock()
 			o.ctx.Pool.Unpin(slot)
-			return chainLockOK, storage.ItemPointer{}, lerr
+			return chainLockOK, lerr
 		}
 		slot.Unlock()
 		o.ctx.Pool.Unpin(slot)
 		if !wasUpdated || nextPrior == storage.InvalidTransactionID {
-			return chainLockOK, storage.ItemPointer{}, nil // reached the latest version
+			return chainLockOK, nil // reached the latest version
 		}
 		cur = nextPtr
 		px = nextPrior
 	}
-	return chainLockOK, storage.ItemPointer{}, nil
 }
 
 // lockSuccessorVersion applies our row lock to one update-chain member whose page
@@ -2737,8 +2378,7 @@ func (o *lockRowsOp) lockSuccessorVersion(slot *storage.Slot, rel storage.RelFil
 	if err := storage.PageSetHeapTupleLockKeysUpdated(slot.Page(), ptr.Offset, o.lockKeysUpdated); err != nil {
 		return err
 	}
-	clearVMAllFrozenForLock(o.ctx, slot)
-	return markHeapLockDirty(o.ctx.Pool, slot, rel, ptr.Block, ptr.Offset, wxid, o.lockStrength)
+	return markHeapLockDirty(o.ctx, slot, rel, ptr.Block, ptr.Offset, wxid)
 }
 
 // clearVMAllFrozenForLock is heap_lock_tuple's visibility-map step: a row lock
@@ -2754,25 +2394,40 @@ func clearVMAllFrozenForLock(ctx *Context, slot *storage.Slot) {
 	ctx.VM.ClearAllFrozen(tag.Rel, tag.Block)
 }
 
-// markHeapLockDirty centralises the choice between
-// MarkDirtyChangeRecord (when LogHeapLock is wired) and the
-// conservative fallback MarkDirty (when none is). Mirrors
-// markHeapInsertDirty's shape — caller holds slot.Lock; the
-// change-record path reads page bytes inline, safe under
-// exclusive content latch.
+// markHeapLockDirty logs the row lock just stamped on lineSlot and clears the
+// page's all-frozen bit, which the record states as heap_lock_tuple's does. The
+// caller holds slot.Lock.
 func markHeapLockDirty(
-	pool *storage.Pool, slot *storage.Slot,
+	ctx *Context, slot *storage.Slot,
 	rel storage.RelFileNode, blk storage.BlockNumber,
-	lineSlot uint16, xmax storage.TransactionID, lockStrength uint16,
+	lineSlot uint16, xmax storage.TransactionID,
 ) error {
-	logLock := pool.LogHeapLock()
+	stamped, err := storage.PageTupleXmax(slot.Page(), lineSlot, xmax)
+	if err != nil {
+		return err
+	}
+	// No forward link of an update that rolled back. That of an update whose
+	// transaction is a member of the MultiXactId stays (heap_lock_tuple).
+	if stamped.Infomask&storage.HeapXmaxLockOnly != 0 {
+		if err := storage.PageSetHeapTupleCtid(slot.Page(), lineSlot, storage.ItemPointer{Block: blk, Offset: lineSlot}); err != nil {
+			return err
+		}
+	}
+	logLock := ctx.Pool.LogHeapLock()
 	if logLock == nil {
-		pool.MarkDirty(slot)
+		clearVMAllFrozenForLock(ctx, slot)
+		ctx.Pool.MarkDirty(slot)
 		return nil
 	}
-	return pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-		return logLock(rel, blk, lineSlot, xmax, lockStrength)
-	})
+	if err := ctx.Pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logLock(rel, blk, lineSlot, stamped, image)
+	}); err != nil {
+		return err
+	}
+	if ctx.VM != nil {
+		ctx.VM.ClearAllFrozenNoWAL(rel, blk)
+	}
+	return nil
 }
 
 func (o *lockRowsOp) Close() error {

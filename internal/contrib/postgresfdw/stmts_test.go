@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 const (

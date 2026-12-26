@@ -71,13 +71,13 @@ func Encode(lower, text string) ([]byte, error) {
 		return false
 	})
 	if len(fields) != n {
-		return nil, fmt.Errorf("invalid input syntax for type %s: %q", lower, text)
+		return nil, fmt.Errorf("invalid input syntax for type %s: \"%s\"", lower, text)
 	}
 	buf := make([]byte, 8*n)
 	for i, f := range fields {
 		v, err := strconv.ParseFloat(f, 64)
 		if err != nil && !isRangeErr(err) {
-			return nil, fmt.Errorf("invalid input syntax for type %s: %q", lower, text)
+			return nil, fmt.Errorf("invalid input syntax for type %s: \"%s\"", lower, text)
 		}
 		binary.LittleEndian.PutUint64(buf[8*i:], math.Float64bits(v))
 	}
@@ -97,15 +97,15 @@ func encodeTID(text string) ([]byte, error) {
 	s = strings.TrimSuffix(strings.TrimPrefix(s, "("), ")")
 	blk, off, ok := strings.Cut(s, ",")
 	if !ok {
-		return nil, fmt.Errorf("invalid input syntax for type tid: %q", text)
+		return nil, fmt.Errorf("invalid input syntax for type tid: \"%s\"", text)
 	}
 	b, err := strconv.ParseInt(strings.TrimSpace(blk), 10, 64)
 	if err != nil || b < math.MinInt32 || b > math.MaxUint32 {
-		return nil, fmt.Errorf("invalid input syntax for type tid: %q", text)
+		return nil, fmt.Errorf("invalid input syntax for type tid: \"%s\"", text)
 	}
 	o, err := strconv.ParseUint(strings.TrimSpace(off), 10, 16)
 	if err != nil {
-		return nil, fmt.Errorf("invalid input syntax for type tid: %q", text)
+		return nil, fmt.Errorf("invalid input syntax for type tid: \"%s\"", text)
 	}
 	block := uint32(b)
 	buf := make([]byte, 6)

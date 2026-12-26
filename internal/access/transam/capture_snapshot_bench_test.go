@@ -1,6 +1,7 @@
 package transam
 
 import (
+	"sync/atomic"
 	"testing"
 
 	"github.com/goopg/goopg/internal/storage"
@@ -61,4 +62,27 @@ func BenchmarkSnapshotClone(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkTransactions is what concurrent short writing transactions need of
+// the manager: two snapshots, a horizon and an xid each.
+func BenchmarkTransactions(b *testing.B) {
+	m := NewManager()
+	var proc atomic.Int32
+	b.SetParallelism(4)
+	b.RunParallel(func(pb *testing.PB) {
+		p := proc.Add(1)
+		for pb.Next() {
+			tx, err := m.Begin(IsolationReadCommitted, p)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			_, _ = m.SnapshotFor(tx)
+			tx.XID, _ = m.AssignXID(tx)
+			_, _ = m.SnapshotFor(tx)
+			_ = m.OldestXmin()
+			_ = m.Commit(tx)
+		}
+	})
 }

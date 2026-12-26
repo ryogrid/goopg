@@ -2,7 +2,7 @@ package optimizer
 
 import (
 	"reflect"
-	"strings"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -27,7 +27,8 @@ import (
 //
 //   - x is a comma-list item with no joins of its own, or the base of a FROM
 //     item whose first join is `INNER JOIN y ON …` (its ON clause moves to
-//     WHERE: an inner join at the bottom of the item filters the same rows);
+//     WHERE: an inner join at the bottom of the item filters the same rows;
+//     below a RIGHT or FULL join to the next inner join there);
 //     y is a comma-list item or an inner-joined item, never a nullable side.
 //   - Both are plain tables (no subquery, function, LATERAL, TABLESAMPLE,
 //     column aliases), with the same catalog table that is not a view,
@@ -94,7 +95,7 @@ func removeOneSelfJoin(s *parser.SelectStmt, cat catalog.Catalog) (*parser.Selec
 		if q == "" {
 			q = rv.Name
 		}
-		items[i].qual = strings.ToLower(q)
+		items[i].qual = q
 		items[i].orig = q
 		quals[items[i].qual]++
 		if rv.Lateral || rv.TableFunc != nil {
@@ -148,10 +149,8 @@ func selfJoinPlainTable(it *selfJoinItem, cat catalog.Catalog) bool {
 	if !ok || tbl == nil || tbl.View != nil || tbl.IsMatView || len(tbl.PartitionKey) > 0 || tbl.RowSecurity {
 		return false
 	}
-	if im := inMemoryCat(cat); im != nil {
-		if len(catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), currentTempOwner(cat))) > 0 {
-			return false
-		}
+	if hasInheritanceChildren(cat, tbl) {
+		return false
 	}
 	it.tbl = tbl
 	return true
@@ -166,13 +165,29 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 	var cols []string
 	for _, c := range conjuncts {
 		l, r, ok := columnEquality(c)
-		if !ok || l.Schema != "" || r.Schema != "" || !strings.EqualFold(l.Column, r.Column) {
+		if !ok || l.Schema != "" || r.Schema != "" || l.Column != r.Column {
 			continue
 		}
-		lq, rq := strings.ToLower(l.Table), strings.ToLower(r.Table)
+		lq, rq := l.Table, r.Table
 		if (lq == x.qual && rq == y.qual) || (lq == y.qual && rq == x.qual) {
 			if col, ok := cat.LookupColumn(x.tbl, l.Column); ok {
 				cols = append(cols, col.Name)
+			}
+		}
+	}
+	// The ON clause goes to WHERE. Below a RIGHT or FULL join it must stay:
+	// it goes to the next inner join there.
+	keepAt := -1
+	if caseB {
+		joins := s.FromExprs[x.ci].Joins[1:]
+		if last := slices.IndexFunc(joins, func(j parser.JoinExpr) bool {
+			return j.Type == parser.JoinRight || j.Type == parser.JoinFull
+		}); last >= 0 {
+			keepAt = slices.IndexFunc(joins[:last], func(j parser.JoinExpr) bool {
+				return j.Type == parser.JoinInner && j.On != nil
+			})
+			if keepAt < 0 {
+				return nil, false
 			}
 		}
 	}
@@ -183,7 +198,7 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 	// and no nested FROM may reuse x's qualifier.
 	colNames := map[string]bool{}
 	for _, c := range x.tbl.Columns {
-		colNames[strings.ToLower(c.Name)] = true
+		colNames[c.Name] = true
 	}
 	safe := true
 	fromQuals := 0
@@ -198,7 +213,7 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 				safe = false
 			}
 			if v.Table == "" {
-				lc := strings.ToLower(v.Column)
+				lc := v.Column
 				if colNames[lc] || lc == x.qual || lc == y.qual {
 					safe = false
 				}
@@ -208,7 +223,7 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 			if q == "" {
 				q = v.Name
 			}
-			if strings.EqualFold(q, x.qual) {
+			if q == x.qual {
 				fromQuals++
 			}
 		}
@@ -261,8 +276,29 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 	// (`(b IS NULL) AND (c IS NOT NULL)` for `x.c = y.c AND x.b IS NULL`).
 	// A repeated test appears once (the second link of a double removal
 	// derives `a IS NOT NULL` again).
-	before := append(splitParserConjuncts(s.Where, nil), splitParserConjuncts(movedOriginal(s, x, caseB), nil)...)
-	after := append(splitParserConjuncts(out.Where, nil), moved...)
+	before, after := splitParserConjuncts(s.Where, nil), splitParserConjuncts(out.Where, nil)
+	onBefore := splitParserConjuncts(movedOriginal(s, x, caseB), nil)
+	if keepAt >= 0 {
+		on, ok := mergeSelfJoinConjuncts(onBefore, moved, x.qual)
+		if !ok {
+			return nil, false
+		}
+		joins := out.FromExprs[x.ci].Joins
+		joins[keepAt].On = andParserConjuncts(append(on, joins[keepAt].On))
+	} else {
+		before, after = append(before, onBefore...), append(after, moved...)
+	}
+	where, ok := mergeSelfJoinConjuncts(before, after, x.qual)
+	if !ok {
+		return nil, false
+	}
+	out.Where = andParserConjuncts(where)
+	return out, true
+}
+
+// mergeSelfJoinConjuncts gives the conjuncts that the kept relation gets for
+// after, which are before with the relation removed renamed.
+func mergeSelfJoinConjuncts(before, after []parser.Expr, removed string) ([]parser.Expr, bool) {
 	if len(before) != len(after) {
 		return nil, false
 	}
@@ -272,7 +308,7 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 			derived = append(derived, &parser.IsNullExpr{Operand: b.Left, Negated: true})
 			continue
 		}
-		if conjunctReadsOnly(before[i], x.qual) {
+		if conjunctReadsOnly(before[i], removed) {
 			onlyX = append(onlyX, c)
 			continue
 		}
@@ -291,8 +327,7 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 			where = append(where, c)
 		}
 	}
-	out.Where = andParserConjuncts(where)
-	return out, true
+	return where, true
 }
 
 // movedOriginal is the ON clause rewriteSelfJoin moves to WHERE, as written
@@ -317,7 +352,7 @@ func conjunctReadsOnly(c parser.Expr, qual string) bool {
 			}
 			return
 		}
-		if !strings.EqualFold(cr.Table, qual) {
+		if cr.Table != qual {
 			ok = false
 		}
 		n++
@@ -328,19 +363,13 @@ func conjunctReadsOnly(c parser.Expr, qual string) bool {
 // selfJoinUniqueKeyCovered reports whether cols cover every column of an
 // immediate, non-partial unique index of tbl (relation_has_unique_index_for).
 func selfJoinUniqueKeyCovered(cat catalog.Catalog, tbl *catalog.Table, cols []string) bool {
-	for _, idx := range plannerIndexes(cat, tbl) {
-		if idx == nil || !idx.Unique || idx.HasPredicate || idx.Deferrable || len(idx.Columns) == 0 {
-			continue
-		}
+	// selfJoinPlainTable refused the parent of an inheritance tree.
+	for _, key := range provenUniqueKeys(cat, tbl, false) {
 		covered := true
-		for _, c := range idx.Columns {
-			if c == "" {
-				covered = false
-				break
-			}
+		for _, c := range key {
 			found := false
 			for _, have := range cols {
-				if strings.EqualFold(have, c) {
+				if have == c {
 					found = true
 					break
 				}
@@ -418,11 +447,11 @@ func renameParserQualifier(s *parser.SelectStmt, from, to string) (*parser.Selec
 			cp.Elem().Set(copyV(v.Elem(), depth+1))
 			switch n := cp.Interface().(type) {
 			case *parser.ColumnRef:
-				if strings.EqualFold(n.Table, from) {
+				if n.Table == from {
 					n.Table = to
 				}
 			case *parser.StarExpr:
-				if strings.EqualFold(n.Table, from) {
+				if n.Table == from {
 					n.Table = to
 				}
 			}

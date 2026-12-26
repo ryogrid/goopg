@@ -11,7 +11,8 @@ import "testing"
 //
 // The legacy shapes reproduced here (parseParenthesisedSelectStmt): `(S)`
 // alone is S stamped Parenthesized; anything written after the ')' — a set
-// operation, ORDER BY, LIMIT, OFFSET — hangs off a fresh WRAPPER node whose
+// operation, ORDER BY, LIMIT, OFFSET — belongs to S itself if it has no tail of
+// its own (gram.y drops the parentheses), and else to a fresh WRAPPER node whose
 // SetOpOperand is S, with ORDER BY / LIMIT / OFFSET lifted off a bare right
 // branch exactly as foldSetOps lifts them.
 func TestParenthesisedSetOpOperands(t *testing.T) {
@@ -30,6 +31,12 @@ func TestParenthesisedSetOpOperands(t *testing.T) {
 		"(SELECT 1 ORDER BY 1) LIMIT 1",
 		"(SELECT 1) LIMIT 2 OFFSET 1",
 		"(SELECT 1) OFFSET 3",
+		"(SELECT 1) FOR UPDATE",
+		"(SELECT 1) ORDER BY 1 LIMIT 2 FOR SHARE NOWAIT",
+		"(SELECT 1) FOR UPDATE LIMIT 1",
+		"(SELECT 1) FETCH FIRST 1 ROWS ONLY",
+		"(SELECT 1) OFFSET 1 LIMIT 2",
+		"(SELECT 1) LIMIT ALL",
 		"(SELECT 1) UNION (SELECT 2) ORDER BY 1",
 		"(SELECT 1) UNION SELECT 2 ORDER BY 1 LIMIT 1",
 		// A parenthesised RIGHT operand keeps its own clauses.
@@ -47,14 +54,8 @@ func TestParenthesisedSetOpOperands(t *testing.T) {
 	} {
 		assertParity(t, q)
 	}
-	// Legacy's trailingClauseFollowsParens admits exactly UNION / INTERSECT /
-	// EXCEPT / ORDER / LIMIT / OFFSET, in that order, with plain expressions.
-	// Widening past it would accept statements the legacy parser rejects.
+	// Not accepted after the parentheses.
 	for _, q := range []string{
-		"(SELECT 1) FOR UPDATE",
-		"(SELECT 1) FETCH FIRST 1 ROWS ONLY",
-		"(SELECT 1) OFFSET 1 LIMIT 2",
-		"(SELECT 1) LIMIT ALL",
 		"WITH c AS (SELECT 1) (SELECT 2)",
 	} {
 		assertBothReject(t, q)

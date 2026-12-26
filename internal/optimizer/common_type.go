@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -13,7 +14,7 @@ import (
 // aliases included: integer, bigint, double precision, character varying,
 // timestamp with time zone, ...) to the internal type name.
 func commonTypeCanonical(name string) string {
-	switch n := strings.ToLower(strings.TrimSpace(name)); n {
+	switch n := strings.TrimSpace(name); n {
 	case "smallint", "smallserial", "serial2":
 		return "int2"
 	case "integer", "int", "serial", "serial4":
@@ -48,7 +49,7 @@ func commonTypeCanonical(name string) string {
 // commonTypeCategory is pg_type.typcategory for the types select_common_type
 // is modelled over here, with the category's preferred type.
 func commonTypeCategory(name string) (category byte, preferred bool, ok bool) {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "int4", "int8", "numeric", "float4":
 		return 'N', false, true
 	case "float8":
@@ -72,7 +73,6 @@ func commonTypeCategory(name string) (category byte, preferred bool, ok bool) {
 // implicitlyCoercible reports pg_cast's implicit (or binary-coercible)
 // conversions among the modelled types — can_coerce_type(..., COERCION_IMPLICIT).
 func implicitlyCoercible(from, to string) bool {
-	from, to = strings.ToLower(from), strings.ToLower(to)
 	if from == to {
 		return true
 	}
@@ -96,7 +96,7 @@ func implicitlyCoercible(from, to string) bool {
 
 // commonTypeDisplayName is format_type_be's spelling for the error text.
 func commonTypeDisplayName(name string) string {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2":
 		return "smallint"
 	case "int4":
@@ -122,7 +122,7 @@ func commonTypeDisplayName(name string) string {
 	case "timetz":
 		return "time with time zone"
 	}
-	return strings.ToLower(name)
+	return name
 }
 
 // isUnknownTypedArg reports a NULL or an untyped string literal — the
@@ -176,10 +176,23 @@ func selectCommonType(context string, exprs []Expr) (ptype string, types []strin
 	return ptype, types, true, nil
 }
 
-// exprStartPos is exprLocation for a cast, which reports its operand's start.
+// ExprStartPos is for constants folded by the executor: errors point at the start of
+// the expression that they come from.
+func ExprStartPos(e Expr) int { return exprStartPos(e) }
+
+// exprStartPos is exprLocation for a cast or an operator, which start at their
+// operand.
 func exprStartPos(e Expr) int {
 	if c, ok := e.(*CastExpr); ok {
+		if _, row := anonymousRowElems(c.Operand); row {
+			return c.pos
+		}
 		return exprStartPos(c.Operand)
+	}
+	if b, ok := e.(*BinaryOp); ok && b.Left != nil {
+		if p := exprStartPos(b.Left); p > 0 {
+			return min(p, b.pos)
+		}
 	}
 	return e.Pos()
 }
@@ -215,7 +228,17 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 	switch strings.ToLower(fc.Name) {
 	case "nullif":
 		if len(fc.Args) == 2 {
-			fc.Args[0], fc.Args[1] = coerceTimestampOperands(fc.Args[0], fc.Args[1])
+			// The result has the type of the first argument as the operator =
+			// takes it. For an operator with two types the executor casts.
+			l, r := typedTimestampLiterals(fc.Args[0], fc.Args[1])
+			l, r = coerceArrayLiterals(l, r)
+			l, r = coerceLiteralOperand(l, r), coerceLiteralOperand(r, l)
+			fc.Args[0], fc.Args[1] = coerceEqualOperand(l, r), coerceEqualOperand(r, l)
+		}
+		return nil
+	case "array_cat":
+		if len(fc.Args) == 2 {
+			fc.Args[0], fc.Args[1] = coerceArrayLiterals(fc.Args[0], fc.Args[1])
 		}
 		return nil
 	case "coalesce":
@@ -224,10 +247,17 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 		context = "GREATEST"
 	case "least":
 		context = "LEAST"
+	case "array_construct":
+		context = "ARRAY"
 	default:
 		return nil
 	}
-	ptype, types, modelled, err := selectCommonType(context, fc.Args)
+	return coerceCommonType(context, fc.Args)
+}
+
+// coerceCommonType casts the expressions to their common type.
+func coerceCommonType(context string, args []Expr) error {
+	ptype, types, modelled, err := selectCommonType(context, args)
 	if err != nil || !modelled {
 		return err
 	}
@@ -236,18 +266,21 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 		// NULLs there is no literal to cast, so the first NULL carries it.
 		ptype = "text"
 		onlyNulls := true
-		for _, a := range fc.Args {
+		for _, a := range args {
 			if _, isNull := a.(*NullConst); !isNull {
 				onlyNulls = false
 				break
 			}
 		}
-		if onlyNulls && len(fc.Args) > 0 {
-			fc.Args[0] = &CastExpr{pos: fc.Args[0].Pos(), Operand: fc.Args[0], TargetType: "text", SourceType: "unknown"}
+		if onlyNulls && len(args) > 0 {
+			args[0] = &CastExpr{pos: args[0].Pos(), Operand: args[0], TargetType: "text", SourceType: "unknown"}
 			return nil
 		}
+		if context == "ARRAY" {
+			return nil // text, which is also what untyped literals are
+		}
 	}
-	for i, a := range fc.Args {
+	for i, a := range args {
 		if _, isNull := a.(*NullConst); isNull {
 			continue
 		}
@@ -261,7 +294,7 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 		if source == "" {
 			source = "unknown"
 		}
-		fc.Args[i] = &CastExpr{pos: a.Pos(), Operand: a, TargetType: ptype, SourceType: source}
+		args[i] = &CastExpr{pos: a.Pos(), Operand: a, TargetType: ptype, SourceType: source}
 	}
 	return nil
 }
@@ -310,20 +343,15 @@ func generateSeriesType(args []Expr) string {
 	return "int4"
 }
 
-// checkGenerateSeriesArgs rejects the call function resolution cannot settle:
-// three untyped literals fit both timestamp forms and nothing prefers one.
-func checkGenerateSeriesArgs(args []Expr, pos int) error {
-	if len(args) != 3 {
-		return nil
+// coerceSetFuncArgs chooses the overload of a built-in function that is not planned as
+// a FuncCall, and gives untyped literals among args its types.
+func coerceSetFuncArgs(cat catalog.Catalog, name string, args []Expr, pos int) error {
+	fc := &FuncCall{pos: pos, Args: args}
+	if err := checkBuiltinCall(fc, parser.ObjectName{Name: strings.ToLower(name)}, false, cat); err != nil || fc.Math != nil {
+		return err
 	}
-	for _, a := range args {
-		if _, ok := a.(*StringConst); !ok {
-			return nil
-		}
-	}
-	return &PlanError{Pos: pos, Code: "42725",
-		Message: "function generate_series(unknown, unknown, unknown) is not unique",
-		Hint:    "Could not choose a best candidate function. You might need to add explicit type casts."}
+	copy(args, fc.Args)
+	return nil
 }
 
 // coerceGenerateSeriesLiteral gives a literal argument the parameter's type, as
@@ -379,13 +407,89 @@ func typedTimestampLiteral(e Expr, typeName string) Expr {
 	return e
 }
 
-// coerceDatetimeArrayOperands casts a bare literal opposite a date or time array to
-// that array type, so its elements are read as the element type.
-func coerceDatetimeArrayOperands(l, r Expr) (Expr, Expr) {
+// coerceLiteralOperand gives the bare literal e the type of the other operand of
+// `=`, where a value of the type is not a text as the literal is written.
+func coerceLiteralOperand(e, other Expr) Expr {
+	lit, ok := e.(*StringConst)
+	t := exprType(other)
+	if !ok || t.IsArray {
+		return e
+	}
+	name := t.Name
+	switch name {
+	case "cidr":
+		name = "inet"
+	case "inet", "uuid", "macaddr", "macaddr8", "interval", "bytea", "bool", "money", "jsonb", "pg_lsn",
+		"int2", "int4", "int8", "numeric", "float4", "float8", "oid",
+		"int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange",
+		"int4multirange", "int8multirange", "nummultirange", "datemultirange", "tsmultirange", "tstzmultirange":
+	default:
+		return e
+	}
+	return &CastExpr{pos: lit.Pos(), Operand: lit, TargetType: name, SourceType: "unknown"}
+}
+
+// coerceEqualOperand casts e to the input type of the operator = between e and
+// other, if that is not the type of e (transformAExprNullIf).
+func coerceEqualOperand(e, other Expr) Expr {
+	from, to := scalarTypeName(e), equalOperandType(scalarTypeName(e), scalarTypeName(other))
+	if _, isNull := e.(*NullConst); isNull {
+		from = "unknown"
+		if to = scalarTypeName(other); to == "varchar" {
+			to = "text"
+		}
+	}
+	if to == "" || to == from {
+		return e
+	}
+	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from}
+}
+
+// equalOperandType is the type to which = casts a value of type t opposite one of
+// type other, or "". There is an operator for two integers of any size, for float4
+// and float8, for name and text, and for date, timestamp and timestamptz.
+func equalOperandType(t, other string) string {
+	float := other == "float4" || other == "float8"
+	switch t {
+	case "int2", "int4", "int8":
+		switch {
+		case float:
+			return "float8"
+		case other == "numeric" || other == "oid":
+			return other
+		}
+	case "numeric":
+		if float {
+			return "float8"
+		}
+	case "bpchar":
+		if other == "text" {
+			return "text"
+		}
+	case "varchar":
+		if other == "bpchar" {
+			return "bpchar"
+		}
+	case "time":
+		if other == "timetz" || other == "interval" {
+			return other
+		}
+	case "regclass", "regcollation", "regconfig", "regdictionary", "regnamespace", "regoper", "regoperator",
+		"regproc", "regprocedure", "regrole", "regtype":
+		if other == "oid" {
+			return "oid"
+		}
+	}
+	return ""
+}
+
+// coerceArrayLiterals casts a bare literal opposite an array to the type of the
+// array.
+func coerceArrayLiterals(l, r Expr) (Expr, Expr) {
 	cast := func(lit, other Expr) Expr {
 		s, ok := lit.(*StringConst)
 		t := exprType(other)
-		if !ok || !t.IsArray {
+		if !ok || !t.IsArray && !strings.HasSuffix(t.Name, "[]") {
 			return lit
 		}
 		switch n := commonTypeCanonical(strings.TrimSuffix(t.Name, "[]")); n {
@@ -404,17 +508,23 @@ func coerceDatetimeArrayOperands(l, r Expr) (Expr, Expr) {
 	return cast(l, r), cast(r, l)
 }
 
-// coerceTimestampOperands types a bare literal opposite a timestamp or timestamptz.
-func coerceTimestampOperands(l, r Expr) (Expr, Expr) {
-	if lr, ok := l.(*RowExpr); ok {
-		if rr, ok := r.(*RowExpr); ok && len(lr.Elems) == len(rr.Elems) {
+// coerceComparisonOperands types a bare literal opposite a timestamp or timestamptz, and
+// casts operands of two types that have to be compared in one.
+func coerceComparisonOperands(l, r Expr) (Expr, Expr) {
+	if lr, ok := RowConstructor(l); ok {
+		if rr, ok := RowConstructor(r); ok && len(lr.Elems) == len(rr.Elems) {
 			for i := range lr.Elems {
-				lr.Elems[i], rr.Elems[i] = coerceTimestampOperands(lr.Elems[i], rr.Elems[i])
+				lr.Elems[i], rr.Elems[i] = coerceComparisonOperands(lr.Elems[i], rr.Elems[i])
 				lr.Types[i], rr.Types[i] = exprType(lr.Elems[i]), exprType(rr.Elems[i])
 			}
 		}
 		return l, r
 	}
+	l, r = coerceMixedOperands(typedTimestampLiterals(l, r))
+	return coerceArrayLiterals(l, r)
+}
+
+func typedTimestampLiterals(l, r Expr) (Expr, Expr) {
 	if t := timestampLiteralType(l); t != "" {
 		return l, typedTimestampLiteral(r, t)
 	}

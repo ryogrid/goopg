@@ -15,6 +15,8 @@ const (
 	ACLFunction
 	ACLForeignDataWrapper
 	ACLForeignServer
+	ACLType
+	ACLDatabase
 )
 
 // ACLObject is an object whose ACL a GRANT or REVOKE changed. Name is set for
@@ -47,14 +49,6 @@ func SyncObjectACL(ctx *Context, obj ACLObject) error {
 		}
 		return resyncTableClassHeapRowForIndexSet(ctx, tbl)
 	case ACLSchema:
-		if err := syncSchemaACL(ctx, im, obj); err != nil || obj.OID >= catalog.FirstUserOID || dbOid == catalog.DefaultDBOid {
-			return err
-		}
-		// The store is keyed by OID, and public has the same one in every
-		// database, so its ACL is cluster-wide here. The default database's
-		// row is the one read back.
-		ctx.CurrentDatabaseOid = catalog.DefaultDBOid
-		defer func() { ctx.CurrentDatabaseOid = dbOid }()
 		return syncSchemaACL(ctx, im, obj)
 	case ACLFunction:
 		if r := im.Routines().LookupByOID(obj.OID); r != nil && obj.OID >= catalog.FirstUserOID {
@@ -71,6 +65,10 @@ func SyncObjectACL(ctx *Context, obj ACLObject) error {
 		if srv := im.LookupForeignServerByOID(obj.OID); srv != nil {
 			return writeForeignServerCatalogRow(ctx, srv)
 		}
+	case ACLDatabase:
+		return resyncDatabaseACLHeapRow(ctx, im, obj.OID)
+	case ACLType:
+		return syncTypeACL(ctx, im, obj.OID)
 	default:
 		return fmt.Errorf("SyncObjectACL: class %d", obj.Kind)
 	}
@@ -85,4 +83,31 @@ func syncSchemaACL(ctx *Context, im *catalog.InMemory, obj ACLObject) error {
 	}
 	stampByOID(ctx, pgNamespaceRel(ctx), obj.OID)
 	return syncSchemaToCatalogHeap(ctx, im, obj.Name, obj.OID, im.SchemaOwnerOID(obj.Name, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)))
+}
+
+func syncTypeACL(ctx *Context, im *catalog.InMemory, oid uint32) error {
+	var row Row
+	if t, ok := im.LookupEnumByOID(oid); ok {
+		if t.TempOwner != "" {
+			return nil // has no row
+		}
+		row = buildUserPGTypeRowForEnum(t)
+	} else if t, ok := im.LookupDomainByOID(oid); ok {
+		row = domainTypeRow(ctx, t)
+	} else if t, ok := im.LookupCompositeTypeByOID(oid); ok {
+		row = buildUserPGTypeRowForComposite(t)
+	} else if t, ok := im.LookupRangeTypeByOID(oid); ok {
+		row = buildUserPGTypeRowForRange(t)
+	} else {
+		return nil
+	}
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	deleteTypeFromCatalogHeap(ctx, tableCatalogHeapDBOid(ctx), oid, ctx.Tx.XID)
+	if err := writeTypeHeapRowWithIndexes(ctx, row); err != nil {
+		return err
+	}
+	mirrorTypeCatalogFiles(ctx)
+	return nil
 }

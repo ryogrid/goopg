@@ -1,0 +1,106 @@
+one place
+Tid Scan on ts
+  TID Cond: (ctid = '(1,1)'::tid)
+1
+Tid Scan on ts
+  TID Cond: ('(0,2)'::tid = ctid)
+2|(0,2)
+Tid Scan on ts
+  TID Cond: (ctid = '(0,1)'::tid)
+  Filter: (a > 3)
+1
+several
+Tid Scan on ts
+  TID Cond: (ctid = ANY ('{"(0,3)","(0,1)"}'::tid[]))
+1|(0,1)
+3|(0,3)
+Tid Scan on ts
+  TID Cond: (ctid = ANY ('{"(0,3)","(0,1)",NULL,"(0,3)"}'::tid[]))
+1|(0,1)
+3|(0,3)
+Tid Scan on ts
+  TID Cond: ((ctid = '(0,3)'::tid) OR (ctid = '(0,1)'::tid))
+1
+3
+Tid Scan on ts
+  TID Cond: ((ctid = '(0,3)'::tid) OR (ctid = '(0,1)'::tid))
+  Filter: (a > 1)
+3
+4
+places that have no row
+not for a Tid Scan
+Seq Scan on ts
+  Filter: ((ctid = '(0,3)'::tid) OR (a = 1))
+Aggregate
+  ->  Seq Scan on ts
+        Filter: (ctid <> ALL ('{"(0,3)"}'::tid[]))
+parameters
+Tid Scan on ts
+  TID Cond: (ctid = $1)
+5
+Tid Scan on ts
+  TID Cond: (ctid = ANY ($1))
+6
+7
+8
+22P02
+22P02
+subqueries
+Tid Scan on ts
+  TID Cond: (ctid = (InitPlan 1).col1)
+  InitPlan 1
+    ->  Result
+9
+Tid Scan on ts
+  TID Cond: (ctid = ANY ((InitPlan 1).col1))
+  InitPlan 1
+    ->  Seq Scan on ts ts_1
+          Filter: (a = ANY ('{11,10}'::integer[]))
+10
+11
+Seq Scan on places p
+  SubPlan 1
+    ->  Tid Scan on ts
+          TID Cond: (ctid = p.at)
+1|12
+2|
+3|15
+4|15
+1|27
+2|
+3|16
+4|
+1|12
+3|15
+4|15
+versions
+1|new
+1|x1
+2|x2
+other tables
+Append
+  ->  Tid Scan on tp1 tp_1
+        TID Cond: (ctid = '(0,2)'::tid)
+  ->  Tid Scan on tp2 tp_2
+        TID Cond: (ctid = '(0,2)'::tid)
+1
+5001
+5001
+1|160000|70b880b450bbc39abfdd304166b3eec1|1000
+Tid Scan on ts
+  TID Cond: (ctid = '(0,17)'::tid)
+17
+locks
+LockRows
+  ->  Tid Scan on ts
+        TID Cond: (ctid = '(0,18)'::tid)
+18
+18
+19
+privileges
+17
+42501 permission denied for table ts
+off
+Seq Scan on ts
+  Filter: (ctid = '(1,1)'::tid)
+1

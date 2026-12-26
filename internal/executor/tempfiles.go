@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"io"
 	"math/rand/v2"
 	"os"
 	"strings"
@@ -36,7 +37,7 @@ type tempFileRegistry struct {
 	// paths is a set rather than a slice: forget() is called on the hot
 	// eager-unlink path (once per finished hash-join batch), and a linear
 	// scan there would be quadratic in nbatch.
-	paths map[string]struct{}
+	paths map[string]io.Closer
 	// dir is the resolved spill directory, cached after the first
 	// MkdirAll so a query with 1024 batches makes one syscall, not 1024.
 	dir     string
@@ -45,7 +46,7 @@ type tempFileRegistry struct {
 }
 
 func newTempFileRegistry() *tempFileRegistry {
-	return &tempFileRegistry{paths: make(map[string]struct{})}
+	return &tempFileRegistry{paths: make(map[string]io.Closer)}
 }
 
 // dirFor resolves (and creates once) the directory spill files go into.
@@ -78,9 +79,9 @@ func (r *tempFileRegistry) dirFor(dataDir string, spcOid uint32) (string, error)
 	return r.dir, r.dirErr
 }
 
-func (r *tempFileRegistry) register(path string) {
+func (r *tempFileRegistry) register(path string, f io.Closer) {
 	r.mu.Lock()
-	r.paths[path] = struct{}{}
+	r.paths[path] = f
 	r.mu.Unlock()
 }
 
@@ -97,10 +98,11 @@ func (r *tempFileRegistry) forget(path string) {
 func (r *tempFileRegistry) release() int {
 	r.mu.Lock()
 	paths := r.paths
-	r.paths = make(map[string]struct{})
+	r.paths = make(map[string]io.Closer)
 	r.mu.Unlock()
 	n := 0
-	for p := range paths {
+	for p, f := range paths {
+		f.Close() // which its owner has usually done
 		if err := os.Remove(p); err == nil {
 			n++
 		}
@@ -162,12 +164,13 @@ func (c *Context) tempTablespaceOid() uint32 {
 
 const globalTablespaceOID = 1664 // GLOBALTABLESPACE_OID: never a temp tablespace
 
-// registerSpillFile takes ownership of path for the rest of the statement.
-func (c *Context) registerSpillFile(path string) {
+// registerSpillFile takes ownership of path and f, the open file, for the rest of the
+// statement.
+func (c *Context) registerSpillFile(path string, f io.Closer) {
 	if c == nil || c.tempFiles == nil {
 		return
 	}
-	c.tempFiles.register(path)
+	c.tempFiles.register(path, f)
 }
 
 // forgetSpillFile releases ownership of a path the operator just unlinked.

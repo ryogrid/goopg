@@ -50,7 +50,7 @@ var libpqConninfoOptions = []struct {
 // builtinFDWValidatorOID resolves a validator name to a built-in validator:
 // postgresql_fdw_validator, unqualified or pg_catalog-qualified.
 func builtinFDWValidatorOID(name parser.ObjectName) (uint32, bool) {
-	if (name.Schema == "" || strings.EqualFold(name.Schema, "pg_catalog")) &&
+	if (name.Schema == "" || name.Schema == "pg_catalog") &&
 		strings.EqualFold(name.Name, "postgresql_fdw_validator") {
 		return postgresqlFDWValidatorOID, true
 	}
@@ -81,7 +81,7 @@ func callFDWValidator(ctx *Context, validatorOID uint32, options []string, catal
 		return err
 	}
 	// OidFunctionCall2: void is NULL in LANGUAGE sql only.
-	if void := strings.EqualFold(r.ReturnType.Name, "void"); void && strings.EqualFold(r.Language, "sql") || !void && res.IsNull() {
+	if void := r.ReturnType.Name == "void"; void && strings.EqualFold(r.Language, "sql") || !void && res.IsNull() {
 		return &ExecError{Code: "XX000", Message: fmt.Sprintf("function %d returned NULL", validatorOID)}
 	}
 	return nil

@@ -1,0 +1,201 @@
+Parsed test spec with 2 sessions
+
+starting permutation: u2 lj c1 c2
+step u2: UPDATE aj_l SET a = 2, b = 'moved' WHERE a = 3;
+step lj: SELECT * FROM aj_l LEFT JOIN aj_r ON a = id WHERE id IS NULL ORDER BY a FOR UPDATE OF aj_l; <waiting ...>
+step c1: COMMIT;
+step lj: <... completed>
+a|b    |id|c
+-+-----+--+-
+2|moved|  | 
+4|x    |  | 
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ub lj c1 c2
+step ub: UPDATE aj_l SET b = 'new' WHERE a = 3;
+step lj: SELECT * FROM aj_l LEFT JOIN aj_r ON a = id WHERE id IS NULL ORDER BY a FOR UPDATE OF aj_l; <waiting ...>
+step c1: COMMIT;
+step lj: <... completed>
+a|b  |id|c
+-+---+--+-
+3|new|  | 
+4|x  |  | 
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: d lj c1 c2
+step d: DELETE FROM aj_l WHERE a = 3;
+step lj: SELECT * FROM aj_l LEFT JOIN aj_r ON a = id WHERE id IS NULL ORDER BY a FOR UPDATE OF aj_l; <waiting ...>
+step c1: COMMIT;
+step lj: <... completed>
+a|b|id|c
+-+-+--+-
+4|x|  | 
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: hj u2 lj c1 c2
+step hj: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step u2: UPDATE aj_l SET a = 2, b = 'moved' WHERE a = 3;
+step lj: SELECT * FROM aj_l LEFT JOIN aj_r ON a = id WHERE id IS NULL ORDER BY a FOR UPDATE OF aj_l; <waiting ...>
+step c1: COMMIT;
+step lj: <... completed>
+a|b    |id|c
+-+-----+--+-
+2|moved|  | 
+4|x    |  | 
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: mj u2 lj c1 c2
+step mj: SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step u2: UPDATE aj_l SET a = 2, b = 'moved' WHERE a = 3;
+step lj: SELECT * FROM aj_l LEFT JOIN aj_r ON a = id WHERE id IS NULL ORDER BY a FOR UPDATE OF aj_l; <waiting ...>
+step c1: COMMIT;
+step lj: <... completed>
+a|b    |id|c
+-+-----+--+-
+2|moved|  | 
+4|x    |  | 
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl u2 lj c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step u2: UPDATE aj_l SET a = 2, b = 'moved' WHERE a = 3;
+step lj: SELECT * FROM aj_l LEFT JOIN aj_r ON a = id WHERE id IS NULL ORDER BY a FOR UPDATE OF aj_l; <waiting ...>
+step c1: COMMIT;
+step lj: <... completed>
+a|b    |id|c
+-+-----+--+-
+2|moved|  | 
+4|x    |  | 
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl ix u2 lj c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step u2: UPDATE aj_l SET a = 2, b = 'moved' WHERE a = 3;
+step lj: SELECT * FROM aj_l LEFT JOIN aj_r ON a = id WHERE id IS NULL ORDER BY a FOR UPDATE OF aj_l; <waiting ...>
+step c1: COMMIT;
+step lj: <... completed>
+a|b    |id|c
+-+-----+--+-
+2|moved|  | 
+4|x    |  | 
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u2 rj c1 c2
+step u2: UPDATE aj_l SET a = 2, b = 'moved' WHERE a = 3;
+step rj: SELECT aj_r.*, a, b FROM aj_r RIGHT JOIN aj_l ON a = id AND c > 'x' WHERE id IS NULL ORDER BY a FOR UPDATE OF aj_l; <waiting ...>
+step c1: COMMIT;
+step rj: <... completed>
+id|c|a|b    
+--+-+-+-----
+  | |2|moved
+  | |4|x    
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: hj u2 rj c1 c2
+step hj: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step u2: UPDATE aj_l SET a = 2, b = 'moved' WHERE a = 3;
+step rj: SELECT aj_r.*, a, b FROM aj_r RIGHT JOIN aj_l ON a = id AND c > 'x' WHERE id IS NULL ORDER BY a FOR UPDATE OF aj_l; <waiting ...>
+step c1: COMMIT;
+step rj: <... completed>
+id|c|a|b    
+--+-+-+-----
+  | |2|moved
+  | |4|x    
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: mj ub rj c1 c2
+step mj: SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step ub: UPDATE aj_l SET b = 'new' WHERE a = 3;
+step rj: SELECT aj_r.*, a, b FROM aj_r RIGHT JOIN aj_l ON a = id AND c > 'x' WHERE id IS NULL ORDER BY a FOR UPDATE OF aj_l; <waiting ...>
+step c1: COMMIT;
+step rj: <... completed>
+id|c|a|b  
+--+-+-+---
+  | |3|new
+  | |4|x  
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl u2 rj c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step u2: UPDATE aj_l SET a = 2, b = 'moved' WHERE a = 3;
+step rj: SELECT aj_r.*, a, b FROM aj_r RIGHT JOIN aj_l ON a = id AND c > 'x' WHERE id IS NULL ORDER BY a FOR UPDATE OF aj_l; <waiting ...>
+step c1: COMMIT;
+step rj: <... completed>
+id|c|a|b    
+--+-+-+-----
+  | |2|moved
+  | |4|x    
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ub up c1 r c2
+step ub: UPDATE aj_l SET b = 'new' WHERE a = 3;
+step up: UPDATE aj_l SET b = aj_l.b || coalesce(c, '-') FROM aj_l x LEFT JOIN aj_r ON x.a = id WHERE id IS NULL AND aj_l.a = x.a; <waiting ...>
+step c1: COMMIT;
+step up: <... completed>
+step r: SELECT * FROM aj_l ORDER BY a, b;
+a|b   
+-+----
+1|x   
+2|x   
+3|new-
+4|x-  
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: u2 up c1 r c2
+step u2: UPDATE aj_l SET a = 2, b = 'moved' WHERE a = 3;
+step up: UPDATE aj_l SET b = aj_l.b || coalesce(c, '-') FROM aj_l x LEFT JOIN aj_r ON x.a = id WHERE id IS NULL AND aj_l.a = x.a; <waiting ...>
+step c1: COMMIT;
+step up: <... completed>
+step r: SELECT * FROM aj_l ORDER BY a, b;
+a|b    
+-+-----
+1|x    
+2|moved
+2|x    
+4|x-   
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl ix ub up c1 r c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step ub: UPDATE aj_l SET b = 'new' WHERE a = 3;
+step up: UPDATE aj_l SET b = aj_l.b || coalesce(c, '-') FROM aj_l x LEFT JOIN aj_r ON x.a = id WHERE id IS NULL AND aj_l.a = x.a; <waiting ...>
+step c1: COMMIT;
+step up: <... completed>
+step r: SELECT * FROM aj_l ORDER BY a, b;
+a|b   
+-+----
+1|x   
+2|x   
+3|new-
+4|x-  
+(4 rows)
+
+step c2: COMMIT;

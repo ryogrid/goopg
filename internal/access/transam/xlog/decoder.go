@@ -182,6 +182,15 @@ func (d *Decoder) ApplyChange(xid storage.TransactionID, c Change) {
 	}
 }
 
+// noteTransaction is SnapBuildProcessChange for a heap record that is not
+// decoded: its transaction is known, so that the plugin gets Begin and Commit
+// for it, as for one that changed only catalogs.
+func (d *Decoder) noteTransaction(xid storage.TransactionID, lsn uint64) {
+	if xid != storage.InvalidTransactionID {
+		d.buf.note(d.topLevel(xid), lsn)
+	}
+}
+
 // takeStreamErr returns and clears a stream callback failure.
 func (d *Decoder) takeStreamErr() error {
 	err := d.streamErr

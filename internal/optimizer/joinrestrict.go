@@ -25,9 +25,11 @@ package optimizer
 // search; only `=0` opts out. Validated in isolation by `joinrestrict_test.go`.
 
 import (
+	"slices"
 	"fmt"
 	"sort"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -39,6 +41,9 @@ const noEquivClass = -1
 // restrictInfo is one qual the join search reasons about — PG's RestrictInfo
 // reduced to the fields this search reads.
 type restrictInfo struct {
+	// origin is what forMembers has copied. The parameterized paths of the
+	// members know that one.
+	origin *restrictInfo
 	// clause is the predicate itself, carried whole so P5.4 can attach it to
 	// the join node it places the qual at.
 	clause Expr
@@ -163,12 +168,26 @@ type restrictInfo struct {
 
 	// onlyBesideRel, when set, is the relation (a SEMI join's RHS) this
 	// clause reads columns of that no semi/anti join above it emits: the
-	// clause applies only at a join one of whose inputs is exactly this
-	// relation (M0146-0127, semiecderive.go).
+	// clause applies only at joins whose inputs still have them (keepsRHS;
+	// M0146-0127, semiecderive.go).
 	onlyBesideRel RelSet
+	// semiLeft are the relations that must be there before that semijoin can be
+	// done as one: an input with only a part of them has joined the unique rows of
+	// onlyBesideRel, and has its columns.
+	semiLeft RelSet
+	// flipOf is the clause that this one is written the other way round.
+	flipOf *restrictInfo
 
-	// pushedDown is RINFO_IS_PUSHED_DOWN for a WHERE conjunct delayed above
-	// the outer joins whose nullable sides it reads (M0146-0224): it is a
+	// delayed marks a condition written above an outer join whose nullable side
+	// it reads (delayedquals.go): relids has both sides of that join, reads
+	// only the relations whose columns the condition has. asFilter is the
+	// condition at an outer join, with pushedDown.
+	delayed  bool
+	reads    RelSet
+	asFilter *restrictInfo
+
+	// pushedDown is RINFO_IS_PUSHED_DOWN for a delayed condition at an outer
+	// join (M0146-0224): it is a
 	// restriction of the joinrel that completes them, applied AFTER the
 	// outer join's null-extension. It sizes that joinrel through pselec and
 	// is charged as qp_qual by every join method, but it is never a hash,
@@ -176,6 +195,31 @@ type restrictInfo struct {
 	// unique-inner or semi/anti factor tests (innerrel_is_unique,
 	// compute_semi_anti_join_factors skip it).
 	pushedDown bool
+}
+
+// connects are the relations that the clause relates to each other: the relations
+// in the required_relids, which have only the number of an outer join besides.
+func (ri *restrictInfo) connects() RelSet {
+	if ri.delayed {
+		return ri.reads
+	}
+	return ri.relids
+}
+
+// atOuterJoin replaces the delayed conditions by their asFilter.
+func atOuterJoin(clauses []*restrictInfo) []*restrictInfo {
+	for i, ri := range clauses {
+		if ri == nil || !ri.delayed {
+			continue
+		}
+		if ri.asFilter == nil {
+			f := *ri
+			f.pushedDown = true
+			ri.asFilter = &f
+		}
+		clauses[i] = ri.asFilter
+	}
+	return clauses
 }
 
 // joinQualsOnly drops the pushed-down restrictions from a joinrel's clause
@@ -221,17 +265,12 @@ type restrictInfoList struct {
 	ecMembers map[int][]columnIdent
 	// ecPairs holds every member pair some clause in the list equates.
 	ecPairs map[[2]columnIdent]bool
-	// ecReduce enables reduceEquivClassJoinClauses. The search sets it
-	// only for a problem with no special joins: an outer join's nullable
-	// member is not equal to its class-mates once null-extended, so
-	// "each side's members are already equal" does not hold there.
-	ecReduce bool
+	// besidePairs are those of clauses with onlyBesideRel.
+	besidePairs map[[2]columnIdent]*restrictInfo
 	// flips caches reduceEquivClassJoinClauses' outer = inner copies of
 	// clauses written inner = outer, so a clause keeps one identity
 	// across the joinrel pairs that choose it (PG's ec_derives reuse).
 	flips map[*restrictInfo]*restrictInfo
-	// foreign says that foreignClausePlaces was applied.
-	foreign bool
 }
 
 // relsOverlap reports whether two relsets share a base relation (bms_overlap).
@@ -249,9 +288,35 @@ func relsSubset(sub, super RelSet) bool { return sub&^super == 0 }
 // A conjunct becomes a clause when it references two or more FROM items.
 // Single-rel and constant conjuncts are deliberately absent: they are already
 // inside the leaf nodes P5.1 wrapped, so admitting them here would let P5.6
-// charge their selectivity a second time.
+// charge their selectivity a second time. A clause whose sublink still reads the
+// statement's row (sublinkReadsRow) is evaluated above the tree.
 func buildRestrictInfos(conjuncts []Expr, inferredCount int, spans []leafSpan) *restrictInfoList {
 	return buildRestrictInfosExcluding(conjuncts, inferredCount, spans, 0)
+}
+
+// withScanEqualities is joins, those of all that are no conditions of one relation,
+// with the equalities between two columns of one relation at their places: these
+// make members of an equivalence class too.
+func withScanEqualities(all, joins []Expr) []Expr {
+	isJoin := make(map[Expr]bool, len(joins))
+	for _, e := range joins {
+		isJoin[e] = true
+	}
+	out := make([]Expr, 0, len(joins))
+	for _, e := range all {
+		if isJoin[e] {
+			delete(isJoin, e)
+			out = append(out, e)
+		} else if _, _, ok := ecEqualityIdents(e); ok {
+			out = append(out, e)
+		}
+	}
+	for _, e := range joins {
+		if isJoin[e] {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // buildRestrictInfosExcluding is buildRestrictInfos with `noEC` naming the
@@ -262,8 +327,18 @@ func buildRestrictInfos(conjuncts []Expr, inferredCount int, spans []leafSpan) *
 // l1.l_orderkey` is a plain join clause, not a member of {o_orderkey,
 // l1.l_orderkey, l2.l_orderkey}. Nothing outside an ANTI join can name its
 // RHS, so every clause touching the RHS is that join's own qual.
-func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []leafSpan, noEC RelSet) *restrictInfoList {
+//
+// nullable are the sides of the outer joins that they fill up with NULLs. A clause
+// between such a side and other relations is that of the outer join, which keeps a
+// row that does not fulfil it: it makes nothing equal. In
+// `a LEFT JOIN b ON a.x = b.k AND a.y = b.k`, a.x and a.y are not equal.
+func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []leafSpan, noEC RelSet, nullable ...RelSet) *restrictInfoList {
 	l := &restrictInfoList{}
+	isMember := func(relids RelSet) bool {
+		return !relsOverlap(relids, noEC) && !slices.ContainsFunc(nullable, func(side RelSet) bool {
+			return relsOverlap(relids, side) && !relsSubset(relids, side)
+		})
+	}
 
 	// explicitEnd mirrors buildJoinGraph's split: conjuncts at or after it are
 	// the synthesised tail.
@@ -277,18 +352,26 @@ func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []le
 	// member — M0146-0005do), explicit and inferred alike — the whole
 	// point of 04 §5 is that an inferred member is a full member of its class.
 	ec := newEquivClasses()
-	// order replays process_equivalence to record PG's member order;
-	// orderOf maps a member to its list in `order`.
-	var order [][]columnIdent
-	orderOf := map[columnIdent]int{}
+	order := memberOrder{}
 	l.ecPairs = map[[2]columnIdent]bool{}
 	// classKey remembers, per clause, the ident to look the class up by after
 	// all unions are done (a root chosen mid-build can be superseded).
 	classKey := make([]*columnIdent, 0, len(conjuncts))
 
+	equate := func(li, rid columnIdent) {
+		l.ecPairs[orderedPair(li, rid)] = true
+		order.equate(li, rid)
+	}
 	add := func(e Expr, inferred bool) {
 		relids, ok := relidsOfExpr(e, spans)
-		if !ok || relLevel(relids) < 2 {
+		if !ok || sublinkReadsRow(e) {
+			return
+		}
+		if relLevel(relids) < 2 {
+			// The scan checks it, so these members are equal in every join.
+			if li, rid, isECEq := ecEqualityIdents(e); isECEq && li != rid && isMember(relids) {
+				equate(li, rid)
+			}
 			return
 		}
 		ri := &restrictInfo{clause: e, relids: relids, inferred: inferred, ecID: noEquivClass}
@@ -322,28 +405,9 @@ func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []le
 		l.all = append(l.all, ri)
 
 		var key *columnIdent
-		if li, rid, isECEq := ecEqualityIdents(e); isECEq && ri.isEquijoin && !relsOverlap(relids, noEC) {
+		if li, rid, isECEq := ecEqualityIdents(e); isECEq && ri.isEquijoin && isMember(relids) {
 			ec.union(li, rid)
-			l.ecPairs[orderedPair(li, rid)] = true
-			i, lin := orderOf[li]
-			j, rin := orderOf[rid]
-			switch {
-			case !lin && !rin:
-				orderOf[li], orderOf[rid] = len(order), len(order)
-				order = append(order, []columnIdent{li, rid})
-			case lin && !rin:
-				orderOf[rid] = i
-				order[i] = append(order[i], rid)
-			case !lin && rin:
-				orderOf[li] = j
-				order[j] = append(order[j], li)
-			case i != j:
-				for _, m := range order[j] {
-					orderOf[m] = i
-				}
-				order[i] = append(order[i], order[j]...)
-				order[j] = nil
-			}
+			equate(li, rid)
 			k := li
 			key = &k
 		}
@@ -380,12 +444,26 @@ func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []le
 			continue
 		}
 		if li, _, ok := ecEqualityIdents(ri.clause); ok {
-			if i, in := orderOf[li]; in {
-				l.ecMembers[ri.ecID] = order[i]
+			if class := order[li]; class != nil {
+				l.ecMembers[ri.ecID] = class.members
 			}
 		}
 	}
 	return l
+}
+
+// dropVolatileKeys makes an equality with a volatile function an ordinary
+// condition: check_mergejoinable and check_hashjoinable (initsplan.c). As a key
+// it would be computed once for each input row, not for each pair. Such a
+// clause is in no equivalence class (ecMemberIdent takes no volatile function).
+func (l *restrictInfoList) dropVolatileKeys(cat catalog.Catalog) {
+	for _, ri := range l.all {
+		if ri.isEquijoin && exprListHasVolatileBuiltin([]Expr{ri.clause}, cat) {
+			ri.isEquijoin, ri.subplanKey = false, false
+			ri.leftKey, ri.rightKey = nil, nil
+			ri.leftRelids, ri.rightRelids = 0, 0
+		}
+	}
 }
 
 // assignEquivClasses gives every EC-member clause a dense, deterministic class
@@ -444,7 +522,7 @@ func (l *restrictInfoList) hasRelevantJoinClauseRelids(a, b RelSet) bool {
 		return false
 	}
 	for _, ri := range l.all {
-		if relsOverlap(ri.relids, a) && relsOverlap(ri.relids, b) {
+		if rels := ri.connects(); relsOverlap(rels, a) && relsOverlap(rels, b) {
 			return true
 		}
 	}
@@ -464,7 +542,9 @@ func (l *restrictInfoList) hasNoJoinClauseAtAll(rel *RelOptInfo) bool {
 		return true
 	}
 	for _, ri := range l.all {
-		if relsOverlap(ri.relids, rel.Relids) {
+		// One inside the relation is already applied (build_joinrel_joinlist,
+		// has_relevant_eclass_joinclause).
+		if rels := ri.connects(); relsOverlap(rels, rel.Relids) && !relsSubset(rels, rel.Relids) {
 			return false
 		}
 	}
@@ -500,12 +580,18 @@ func (l *restrictInfoList) clausesForAll(outer, inner RelSet) []*restrictInfo {
 		if !relsOverlap(ri.relids, outer) || !relsOverlap(ri.relids, inner) {
 			continue
 		}
-		if ri.onlyBesideRel != 0 && outer != ri.onlyBesideRel && inner != ri.onlyBesideRel {
+		if !ri.keepsRHS(outer) || !ri.keepsRHS(inner) {
 			continue
 		}
 		out = append(out, ri)
 	}
 	return out
+}
+
+// keepsRHS reports whether every path of the join input rels, if it has
+// onlyBesideRel, still has its columns.
+func (ri *restrictInfo) keepsRHS(rels RelSet) bool {
+	return !relsOverlap(rels, ri.onlyBesideRel) || rels == ri.onlyBesideRel || !relsSubset(ri.semiLeft, rels)
 }
 
 // dropRedundantSemiDerived keeps a semijoin-derived clause (M0146-0127) only
@@ -548,11 +634,7 @@ func dropRedundantSemiDerived(ris []*restrictInfo) []*restrictInfo {
 
 // buildJoinRelRestrictList is PG's build_joinrel_restrictlist (relnode.c:1285):
 // the clauses that become the joinrel's restriction list for a specific outer/
-// inner pair. It generalises clausesFor with outer-join clause distribution:
-// when sjinfo is non-nil (this is a special join), clauses on the nullable side
-// of the outer join are admitted as filter clauses for the join result — they
-// are computable at this level but must NOT be applied before the outer join
-// (they would incorrectly filter rows that should be null-extended).
+// inner pair. A clause on one side only was applied when that side was made.
 //
 // Dedup is by pointer equality (PG's list_append_unique_ptr: the same
 // RestrictInfo is linked into multiple input rels' joininfo lists, so two
@@ -576,39 +658,9 @@ func (l *restrictInfoList) buildJoinRelRestrictList(outer, inner RelSet, sjinfo 
 		if sjinfo == nil {
 			return base
 		}
-		return dedupRestrictInfoPtrs(append(base, l.nullableSideFilters(outer, inner, sjinfo)...))
+		return dedupRestrictInfoPtrs(base)
 	}
-	base := l.clausesFor(outer, inner)
-	return dedupRestrictInfoPtrs(append(base, l.nullableSideFilters(outer, inner, sjinfo)...))
-}
-
-// nullableSideFilters is buildJoinRelRestrictList's outer-join half: the
-// clauses computable at this join that reference only the nullable side.
-func (l *restrictInfoList) nullableSideFilters(outer, inner RelSet, sjinfo *SpecialJoinInfo) []*restrictInfo {
-	if l == nil || l.foreign {
-		return nil // see foreignClausePlaces
-	}
-
-	// For outer joins, also admit clauses on the nullable side as filter
-	// clauses. PG does this through per-rel joininfo distribution and
-	// required_relids inflation; goopg scans the flat list for clauses
-	// computable here that reference only the nullable side.
-	join := outer | inner
-	var extra []*restrictInfo
-	for _, ri := range l.all {
-		if !relsSubset(ri.relids, join) {
-			continue
-		}
-		// Already in base (touches both sides)? clausesFor already picked it.
-		if relsOverlap(ri.relids, outer) && relsOverlap(ri.relids, inner) {
-			continue
-		}
-		// Is this clause on the nullable side of this outer join?
-		if isOuterJoinFilterClause(ri.relids, sjinfo) {
-			extra = append(extra, ri)
-		}
-	}
-	return extra
+	return atOuterJoin(slices.Clone(dedupRestrictInfoPtrs(l.clausesFor(outer, inner))))
 }
 
 // reduceEquivClassJoinClauses is `generate_join_implied_equalities_normal`
@@ -620,14 +672,13 @@ func (l *restrictInfoList) nullableSideFilters(outer, inner RelSet, sjinfo *Spec
 // clause (TPC-DS Q74's Join Filter carried three equalities where PG's
 // has one).
 //
-// Fail-closed: a class keeps all its clauses unless every member on
-// each side comes from a distinct input rel, every pair of same-side
-// members is equated by some clause in the list (so a lower join already
-// applied it; the seam's transitive closure supplies these), and a
+// Fail-closed: a class keeps all its clauses unless every pair of same-side
+// members is equated by some clause in the list (so a lower join or the scan
+// already applied it; the seam's transitive closure supplies these), and a
 // clause for the chosen pair exists. Classes with a single applicable
 // clause are left as written.
 func (l *restrictInfoList) reduceEquivClassJoinClauses(outer, inner RelSet, base []*restrictInfo) []*restrictInfo {
-	if !l.ecReduce || len(base) < 2 {
+	if len(base) < 2 {
 		return base
 	}
 	count := map[int]int{}
@@ -686,7 +737,6 @@ func (l *restrictInfoList) equivClassJoinClause(id int, outer, inner RelSet, bas
 		relOf[rid] = ri.rightRelids
 	}
 	var om, im []columnIdent
-	seenRel := RelSet(0)
 	for _, m := range members {
 		r, ok := relOf[m]
 		if !ok || relLevel(r) != 1 {
@@ -695,19 +745,18 @@ func (l *restrictInfoList) equivClassJoinClause(id int, outer, inner RelSet, bas
 		if !relsSubset(r, outer|inner) {
 			continue
 		}
-		if relsOverlap(r, seenRel) {
-			return nil
-		}
-		seenRel |= r
 		if relsSubset(r, outer) {
 			om = append(om, m)
 		} else {
 			im = append(im, m)
 		}
 	}
-	if len(om) == 0 || len(im) == 0 || !l.allEquated(om) || !l.allEquated(im) {
+	if len(om) == 0 || len(im) == 0 || !l.connected(om, outer) || !l.connected(im, inner) {
 		return nil
 	}
+	// A column goes before an expression on each side: best_score of
+	// generate_join_implied_equalities_normal.
+	o, i := preferredMember(om), preferredMember(im)
 	for _, ri := range base {
 		if ri.ecID != id || !ri.isEquijoin {
 			continue
@@ -717,25 +766,92 @@ func (l *restrictInfoList) equivClassJoinClause(id int, outer, inner RelSet, bas
 			continue
 		}
 		switch {
-		case li == om[0] && rid == im[0]:
+		case li == o && rid == i:
 			return ri
-		case li == im[0] && rid == om[0]:
+		case li == i && rid == o:
 			return l.flipped(ri)
 		}
 	}
 	return nil
 }
 
-// allEquated reports whether every pair of ms is equated by a clause.
-func (l *restrictInfoList) allEquated(ms []columnIdent) bool {
-	for i := range ms {
-		for j := i + 1; j < len(ms); j++ {
-			if !l.ecPairs[orderedPair(ms[i], ms[j])] {
-				return false
+// preferredMember is the first column among ms, or the first member.
+func preferredMember(ms []columnIdent) columnIdent {
+	if i := slices.IndexFunc(ms, func(m columnIdent) bool { return !m.isExpr() }); i > 0 {
+		return ms[i]
+	}
+	return ms[0]
+}
+
+// written is ri, or the clause that it is another way to write or a copy of.
+func (ri *restrictInfo) written() *restrictInfo {
+	if ri.flipOf != nil {
+		ri = ri.flipOf
+	}
+	if ri.origin != nil {
+		ri = ri.origin
+	}
+	return ri
+}
+
+// oneClausePerEquatedClass is oneClausePerEquivClass for clauses that a join
+// checks: one clause says as much as the others of its class only if the members
+// on each side of the join are equal. Those of the condition of an IN are not
+// always: in `x.a + 1 IN (SELECT k.a FROM k WHERE k.a = x.a)` nothing below the
+// join equates x.a + 1 and x.a. Then all clauses of the class stay.
+func (l *restrictInfoList) oneClausePerEquatedClass(clauses []*restrictInfo, outer, inner RelSet) []*restrictInfo {
+	kept := oneClausePerEquivClass(clauses)
+	if l == nil || len(kept) == len(clauses) {
+		return kept
+	}
+	sides := map[int]*[2][]columnIdent{}
+	for _, ri := range clauses {
+		if ri == nil || ri.ecID == noEquivClass {
+			continue
+		}
+		left, right, ok := ecEqualityIdents(ri.clause)
+		if !ok {
+			continue
+		}
+		if relsOverlap(ri.leftRelids, inner) {
+			left, right = right, left
+		}
+		s := sides[ri.ecID]
+		if s == nil {
+			s = &[2][]columnIdent{}
+			sides[ri.ecID] = s
+		}
+		s[0], s[1] = append(s[0], left), append(s[1], right)
+	}
+	var out []*restrictInfo
+	for _, ri := range clauses {
+		if ri == nil {
+			continue
+		}
+		s := sides[ri.ecID]
+		if slices.Contains(kept, ri) || s != nil && !(l.connected(s[0], outer) && l.connected(s[1], inner)) {
+			out = append(out, ri)
+		}
+	}
+	return out
+}
+
+// connected reports whether clauses that every path of rels has checked make all of
+// ms, its members of a class, equal.
+func (l *restrictInfoList) connected(ms []columnIdent, rels RelSet) bool {
+	reached := ms[:1:1]
+	for i := 0; i < len(reached); i++ {
+		for _, m := range ms {
+			pair := orderedPair(reached[i], m)
+			if beside := l.besidePairs[pair]; beside != nil && !beside.keepsRHS(rels) {
+				continue
+			}
+			if !slices.Contains(reached, m) && l.ecPairs[pair] {
+				reached = append(reached, m)
 			}
 		}
 	}
-	return true
+	return !slices.ContainsFunc(ms, func(m columnIdent) bool { return !slices.Contains(reached, m) })
 }
 
 // flipped returns ri written the other way round (`r = l`), cached so the
@@ -762,33 +878,14 @@ func (l *restrictInfoList) flipped(ri *restrictInfo) *restrictInfo {
 		ecID:        ri.ecID,
 		// M0146-0127: the flipped clause reads the same RHS columns.
 		onlyBesideRel: ri.onlyBesideRel,
+		semiLeft:      ri.semiLeft,
+		flipOf:        ri,
 	}
 	if l.flips == nil {
 		l.flips = map[*restrictInfo]*restrictInfo{}
 	}
 	l.flips[ri] = f
 	return f
-}
-
-// isOuterJoinFilterClause reports whether a clause whose relids are a subset of
-// the joinrel's relids is a filter clause for an outer join — it references only
-// the nullable side and must be applied after the join, not before. PG encodes
-// this with incompatible_relids; goopg checks the nullable side directly.
-// M0128-P1.3.
-func isOuterJoinFilterClause(clauseRelids RelSet, sjinfo *SpecialJoinInfo) bool {
-	switch sjinfo.Jointype {
-	case parser.JoinLeft:
-		// RHS is nullable — clauses entirely in RHS are filter clauses.
-		return relsSubset(clauseRelids, sjinfo.SynRighthand) && !relsOverlap(clauseRelids, sjinfo.SynLefthand)
-	case parser.JoinFull:
-		// Both sides nullable — clauses entirely in either side are filter clauses.
-		return (relsSubset(clauseRelids, sjinfo.SynRighthand) && !relsOverlap(clauseRelids, sjinfo.SynLefthand)) ||
-			(relsSubset(clauseRelids, sjinfo.SynLefthand) && !relsOverlap(clauseRelids, sjinfo.SynRighthand))
-	case parser.JoinRight:
-		// LHS is nullable (RIGHT join = reversed LEFT).
-		return relsSubset(clauseRelids, sjinfo.SynLefthand) && !relsOverlap(clauseRelids, sjinfo.SynRighthand)
-	}
-	return false
 }
 
 // dedupRestrictInfoPtrs removes duplicate *restrictInfo entries by pointer
@@ -1082,9 +1179,36 @@ func (l *restrictInfoList) appendOJHeld(held []ojHeldQual, spans []leafSpan) {
 			continue
 		}
 		own, resolved := relidsOfExpr(h.clause, spans)
-		if !resolved || own == 0 || !relsSubset(own, scope) {
+		if !resolved || !relsSubset(own, scope) {
 			continue
 		}
 		l.all = append(l.all, &restrictInfo{clause: h.clause, relids: scope, ecID: noEquivClass, ojHeld: true})
 	}
+}
+
+// placeHeldClauses gives a condition of an outer join on its preserved side the
+// relids of the join that adds the nullable side (required_relids). With the
+// whole syntactic scope as relids it went to a later join if the search changed
+// the order.
+func (l *restrictInfoList) placeHeldClauses(sjis []*SpecialJoinInfo, spans []leafSpan) {
+	for _, ri := range l.all {
+		if !ri.ojHeld {
+			continue
+		}
+		own, ok := relidsOfExpr(ri.clause, spans)
+		if !ok {
+			continue
+		}
+		for _, sj := range sjis {
+			if (sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinAnti) && sj.SynLefthand|sj.SynRighthand == ri.relids {
+				ri.relids = own | sj.MinLefthand | sj.MinRighthand
+				break
+			}
+		}
+	}
+}
+
+// mergeKeys are the two sides as a merge join sorts them.
+func (ri *restrictInfo) mergeKeys() (left, right Expr) {
+	return orderedAs(ri.leftKey), orderedAs(ri.rightKey)
 }

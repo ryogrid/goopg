@@ -21,10 +21,12 @@ var catalogRebuildColumns = map[uint32]func() []catalog.Column{
 	3381: PGStatisticExtColumnsPG18,   // pg_statistic_ext
 	6106: PGPublicationRelColumnsPG18, // pg_publication_rel
 	3256: PGPolicyColumnsPG18,         // pg_policy
+	2620: PGTriggerColumnsPG18,        // pg_trigger
 	2601: PGAccessMethodColumnsPG18,   // pg_am
 	2602: PGAmopColumnsPG18,           // pg_amop
 	2603: PGAmprocColumnsPG18,         // pg_amproc
 	2608: PGDependColumnsPG18,         // pg_depend
+	2609: PGDescriptionColumnsPG18,    // pg_description
 }
 
 // reindexSystemCatalogs is REINDEX SYSTEM: ReindexMultipleTables
@@ -96,7 +98,7 @@ func (o *reindexOp) reindexCatalogIndex(catOID uint32, d catIdxDef, cols []catal
 
 	newRel := oldRel
 	newRel.RelOid = ctx.Catalog.AllocOID()
-	scheduled := createdRelationStorage(ctx, newRel, false)
+	scheduled := createdRewriteStorage(ctx, newRel, false)
 	metaSlot, blk, err := ctx.Pool.PinNew(newRel)
 	if err != nil {
 		return fmt.Errorf("reindex catalog index %d: extend: %w", d.oid, err)
@@ -166,7 +168,9 @@ func (o *reindexOp) fillCatalogIndex(catOID uint32, d catIdxDef, heapDB uint32, 
 				natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
 				row := make(Row, len(cols))
 				if err := DecodeRowIntoMctxPGTuple(row, cols, ht.Data, ht.Bitmap, natts, nil); err != nil {
-					continue
+					slot.Unlock()
+					ctx.Pool.Unpin(slot)
+					return unreadableTuple(heapRel, storage.ItemPointer{Block: b, Offset: ln}, err)
 				}
 				rows = append(rows, entry{storage.ItemPointer{Block: b, Offset: ln}, row})
 			}

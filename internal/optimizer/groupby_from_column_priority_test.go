@@ -10,7 +10,8 @@ import (
 // usingJoinGroupByCatalog builds t1(f1,f2)/t2(f1,f2) — the reduced shape of
 // PG's `aggregates.sql` "GROUP BY matching of join columns that are
 // type-coerced due to USING" block (postgres/src/test/regress/sql/
-// aggregates.sql, expected/aggregates.out:1544-1547).
+// aggregates.sql, expected/aggregates.out:1544-1547). With equal types the merged
+// column of a left join is t1.f1 itself.
 func usingJoinGroupByCatalog(t *testing.T) catalog.Catalog {
 	t.Helper()
 	c := catalog.NewInMemory()
@@ -21,7 +22,7 @@ func usingJoinGroupByCatalog(t *testing.T) catalog.Catalog {
 		t.Fatal(err)
 	}
 	if _, err := c.CreateTable(parser.ObjectName{Name: "t2"}, []catalog.Column{
-		{Name: "f1", Type: catalog.Type{Name: "int4"}},
+		{Name: "f1", Type: catalog.Type{Name: "int8"}},
 		{Name: "f2", Type: catalog.Type{Name: "int4"}},
 	}); err != nil {
 		t.Fatal(err)
@@ -42,10 +43,8 @@ func usingJoinGroupByCatalog(t *testing.T) catalog.Catalog {
 //
 // Before this fix, goopg's `resolveOrderBySubstitution` ran unconditionally
 // on the GROUP BY item, rewriting bare `f1` into the target list's `t1.f1`
-// before the USING-merge tracking loop (groupByMergedByName,
-// planner.go:6554-6568 pre-fix line numbers) ever saw it — starving the
-// M0097-0155 guard in resolveExprAfterAggregate and silently accepting the
-// query (verified FAIL-pre: returned `(0 rows)` instead of erroring).
+// before anything saw that the merged column is grouped, and accepted the query
+// (verified FAIL-pre: returned `(0 rows)` instead of erroring).
 func TestGroupByUsingMergedColumnRejectsQualifiedSelectRef(t *testing.T) {
 	cat := usingJoinGroupByCatalog(t)
 	stmt := parseOne(t, `select t1.f1 from t1 left join t2 using (f1) group by f1`)

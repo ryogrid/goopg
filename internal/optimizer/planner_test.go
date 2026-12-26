@@ -239,45 +239,6 @@ func TestPlanGroupByAliasAndPositional(t *testing.T) {
 	})
 }
 
-// M0127-P4.2 (design leftdeep-joins/07 §3) turned the RIGHT/FULL merge PIN
-// into a merge DEFAULT: with no row estimates on either side there is nothing
-// to price the sorts against, so merge stands — which is also what PG 18.3
-// picks for these very tables (Merge Right Join / Merge Full Join, verified
-// against the oracle). The pin's retirement is asserted by
-// TestPlanJoinRightFullTakesHashOnceCostable, not here.
-func TestPlanJoinKeepsMergeForRightFullWithoutStats(t *testing.T) {
-	cat := pgbenchCatalog(t)
-	cases := []struct {
-		sql string
-	}{
-		{"SELECT a.aid FROM pgbench_accounts a RIGHT JOIN pgbench_history h ON a.aid = h.aid"},
-		{"SELECT a.aid FROM pgbench_accounts a FULL JOIN pgbench_history h ON h.aid = a.aid"},
-	}
-	for _, tc := range cases {
-		node, err := Plan(parseOne(t, tc.sql), cat)
-		if err != nil {
-			t.Errorf("Plan(%q): %v", tc.sql, err)
-			continue
-		}
-		proj, ok := node.(*Project)
-		if !ok {
-			t.Errorf("%q: root=%T want *Project", tc.sql, node)
-			continue
-		}
-		j, ok := proj.Child.(*Join)
-		if !ok {
-			t.Errorf("%q: child=%T want *Join", tc.sql, proj.Child)
-			continue
-		}
-		if j.Algo != JoinAlgoMerge {
-			t.Errorf("%q: Algo=%v want JoinAlgoMerge", tc.sql, j.Algo)
-		}
-		if j.LeftKey == nil || j.RightKey == nil {
-			t.Errorf("%q: merge algo but LeftKey/RightKey nil", tc.sql)
-		}
-	}
-}
-
 func TestPlanSelectGroupByHaving(t *testing.T) {
 	cat := pgbenchCatalog(t)
 	sql := "SELECT a.aid, sum(h.delta) FROM pgbench_accounts a JOIN pgbench_history h ON a.aid = h.aid GROUP BY a.aid HAVING sum(h.delta) > 0"
@@ -586,14 +547,17 @@ func TestPlanUpdateSetDefaultColumnWithoutDefaultGivesNull(t *testing.T) {
 	}
 }
 
-// nextvalArg asserts e is a planner nextval(<seqName>) call and returns nothing
+// nextvalArg asserts e is a planner nextval(<sequence OID>) call and returns nothing
 // on success; otherwise it fails t. SERIAL / IDENTITY columns carry no catalog
 // DefaultExpr in goopg (the executor's auto-generation loop is authoritative for
 // OMITTED columns), so an explicit DEFAULT keyword must be rewritten to a
-// nextval('<table>_<column>_seq') call rather than NULL — else it collapses to
+// nextval() call on the column's sequence rather than NULL — else it collapses to
 // NULL and trips the SERIAL NOT NULL constraint.
-func nextvalArg(t *testing.T, e Expr, wantSeq string) {
+func nextvalArg(t *testing.T, e Expr, wantSeq int64) {
 	t.Helper()
+	if c, ok := e.(*CastExpr); ok && c.Assigned != nil && c.TargetType == "int4" {
+		e = c.Operand
+	}
 	fc, ok := e.(*FuncCall)
 	if !ok {
 		t.Fatalf("expr=%T want *FuncCall (nextval)", e)
@@ -604,21 +568,36 @@ func nextvalArg(t *testing.T, e Expr, wantSeq string) {
 	if len(fc.Args) != 1 {
 		t.Fatalf("nextval args=%d want 1", len(fc.Args))
 	}
-	sc, ok := fc.Args[0].(*StringConst)
+	oid, ok := fc.Args[0].(*IntegerConst)
 	if !ok {
-		t.Fatalf("nextval arg=%T want *StringConst", fc.Args[0])
+		t.Fatalf("nextval arg=%T want *IntegerConst", fc.Args[0])
 	}
-	if sc.Value != wantSeq {
-		t.Errorf("nextval arg=%q want %q", sc.Value, wantSeq)
+	if oid.Value != wantSeq {
+		t.Errorf("nextval arg=%d want %d", oid.Value, wantSeq)
+	}
+}
+
+// stubColumnSequence gives column of table a sequence with the OID 4711. The
+// executor, which knows the sequences, is not part of this package.
+func stubColumnSequence(t *testing.T, table, column string) {
+	t.Helper()
+	old := catalog.ColumnSequenceFunc
+	t.Cleanup(func() { catalog.ColumnSequenceFunc = old })
+	catalog.ColumnSequenceFunc = func(_ *catalog.InMemory, tbl *catalog.Table, col string, _ uint32) *catalog.Table {
+		if tbl.Name != table || col != column {
+			return nil
+		}
+		return &catalog.Table{OID: 4711}
 	}
 }
 
 // TestPlanInsertValuesDefaultSerialSubstitutesNextval: a bare DEFAULT in a
 // positional VALUES row (no column list) targeting a SERIAL column must be
-// rewritten to nextval('<table>_<col>_seq'), mirroring PostgreSQL where SERIAL's
+// rewritten to nextval(<the column's sequence>), mirroring PostgreSQL where SERIAL's
 // column default literally IS that call. Regression for the tuplelock-update
 // setup `INSERT INTO pktab VALUES (1, DEFAULT)` (M0118-0003).
 func TestPlanInsertValuesDefaultSerialSubstitutesNextval(t *testing.T) {
+	stubColumnSequence(t, "pktab", "data")
 	c := catalog.NewInMemory()
 	if _, err := c.CreateTable(parser.ObjectName{Name: "pktab"}, []catalog.Column{
 		{Name: "id", Type: catalog.Type{Name: "int4"}},
@@ -634,13 +613,14 @@ func TestPlanInsertValuesDefaultSerialSubstitutesNextval(t *testing.T) {
 	if len(values.Rows) != 1 || len(values.Rows[0]) != 2 {
 		t.Fatalf("values shape=%v", values.Rows)
 	}
-	nextvalArg(t, values.Rows[0][1], "pktab_data_seq")
+	nextvalArg(t, values.Rows[0][1], 4711)
 }
 
 // TestPlanUpdateSetDefaultSerialSubstitutesNextval: `UPDATE t SET data = DEFAULT`
 // on a SERIAL column must likewise resolve to nextval, not NULL. Regression for
 // the tuplelock-update chain step `UPDATE pktab SET data = DEFAULT` (M0118-0003).
 func TestPlanUpdateSetDefaultSerialSubstitutesNextval(t *testing.T) {
+	stubColumnSequence(t, "pktab", "data")
 	c := catalog.NewInMemory()
 	if _, err := c.CreateTable(parser.ObjectName{Name: "pktab"}, []catalog.Column{
 		{Name: "id", Type: catalog.Type{Name: "int4"}},
@@ -656,7 +636,7 @@ func TestPlanUpdateSetDefaultSerialSubstitutesNextval(t *testing.T) {
 	if len(upd.Set) != 2 {
 		t.Fatalf("Set len=%d want 2", len(upd.Set))
 	}
-	nextvalArg(t, upd.Set[1], "pktab_data_seq")
+	nextvalArg(t, upd.Child.(*Project).Targets[0], 4711)
 }
 
 // TestPlanInsertDefaultValuesExpandsToColumnDefaults: rung 17 — the
@@ -713,7 +693,7 @@ func TestPlanInsertDefaultValuesExpandsToColumnDefaults(t *testing.T) {
 // implicit column list, matching PostgreSQL's checkInsertTargets (it does
 // not filter attgenerated out of the default target list). `DEFAULT VALUES`
 // expands to one DefaultMarker per column including the generated one; the
-// executor still recomputes it via computeGeneratedColumns regardless of
+// executor still recomputes it via computeStoredGenerated regardless of
 // the placeholder that lands in its slot. Previously (through M0134-0186)
 // this excluded the generated column, which broke `INSERT INTO t VALUES
 // (v, DEFAULT)` — an explicit DEFAULT targeting the generated column's own
@@ -796,7 +776,7 @@ func TestPlanInsertValuesRejectsNonDefaultIntoGeneratedColumn(t *testing.T) {
 // time, exactly like the no-column-list padding above already does
 // for trailing columns. Before this fix `INSERT INTO t (y) VALUES
 // ('Y')` left column z out of the target list entirely and the
-// executor's `applyDefaultsForMissing` mini-evaluator (which cannot
+// executor's `fillMissingDefaults` mini-evaluator (which cannot
 // evaluate `currval`) silently filled it with NULL. §17 of
 // docs/design/0134-0005-constraints-sql-divergence.md.
 func TestPlanInsertExplicitColumnListOmittedDefaultColumnSubstituted(t *testing.T) {
@@ -847,7 +827,7 @@ func TestPlanInsertExplicitColumnListOmittedDefaultColumnSubstituted(t *testing.
 // M0134-0005j negative guard — a column with NO DefaultExpr that is
 // omitted from an explicit column list must NOT be appended by the
 // new substitution (it stays unmapped, so the executor's
-// applyDefaultsForMissing/NOT NULL machinery still handles it exactly
+// fillMissingDefaults/NOT NULL machinery still handles it exactly
 // as before — NULL for a nullable column, a constraint violation for
 // a NOT NULL one).
 func TestPlanInsertExplicitColumnListOmittedNoDefaultColumnStaysUnmapped(t *testing.T) {
@@ -1065,9 +1045,7 @@ func TestPlanUpdate(t *testing.T) {
 	if upd.Set[2] == nil {
 		t.Fatal("Set[abalance] should be populated")
 	}
-	if _, ok := upd.Child.(*Filter); !ok {
-		t.Fatalf("upd.Child=%T", upd.Child)
-	}
+	checkChangePlan(t, upd.Tree, upd.Child, 1)
 }
 
 // TestPlanDelete: simple DELETE plans into Delete(Filter(SeqScan)).
@@ -1078,8 +1056,25 @@ func TestPlanDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	del := node.(*Delete)
-	if _, ok := del.Child.(*Filter); !ok {
-		t.Errorf("del.Child=%T", del.Child)
+	checkChangePlan(t, del.Tree, del.Child, 0)
+}
+
+// checkChangePlan checks the child of an UPDATE or DELETE of one plain table: values
+// new ones, and the ctid of the row that they are for, of a filtered scan.
+func checkChangePlan(t *testing.T, tree *ModifyTree, child Node, values int) {
+	t.Helper()
+	if tree == nil || len(tree.List) != 1 || tree.Expanded || len(tree.SetColumns) != values {
+		t.Fatalf("tree=%+v", tree)
+	}
+	p, ok := child.(*Project)
+	if !ok {
+		t.Fatalf("child=%T", child)
+	}
+	if _, ok := p.Child.(*Filter); !ok {
+		t.Errorf("below the projection: %T", p.Child)
+	}
+	if tree.CtidAt < values || !p.Output()[tree.CtidAt].Resjunk || p.Output()[tree.CtidAt].Name != tree.Ctid {
+		t.Errorf("the ctid is not in column %d of %+v", tree.CtidAt, p.Output())
 	}
 }
 
@@ -1096,11 +1091,16 @@ func TestPlanDeleteUsing(t *testing.T) {
 		t.Fatal(err)
 	}
 	del := node.(*Delete)
-	if len(del.UsingTables) != 1 || del.UsingTables[0].Name != "pgbench_accounts" {
-		t.Fatalf("UsingTables=%+v", del.UsingTables)
+	n := del.Child
+	for {
+		p, ok := n.(*Project)
+		if !ok {
+			break
+		}
+		n = p.Child
 	}
-	if del.UsingPred == nil {
-		t.Fatal("UsingPred should be populated when USING + WHERE are present")
+	if j, ok := n.(*Join); !ok || len(j.HashKeys) == 0 && j.Predicate == nil {
+		t.Fatalf("no join by the condition, but %T", n)
 	}
 	if len(del.Returning) != 2 {
 		t.Fatalf("Returning len=%d want 2", len(del.Returning))
@@ -1347,6 +1347,8 @@ func findLateralJoin(n Node) *Join {
 		return findLateralJoin(x.Child)
 	case *Filter:
 		return findLateralJoin(x.Child)
+	case *Sort:
+		return findLateralJoin(x.Child)
 	}
 	return nil
 }
@@ -1540,6 +1542,29 @@ func TestPromoteIntTypeSerialFamily(t *testing.T) {
 	for _, tc := range cases {
 		if got := promoteIntType(tc.a, tc.b); got.Name != tc.want {
 			t.Errorf("promoteIntType(%q, %q) = %q, want %q", tc.a, tc.b, got.Name, tc.want)
+		}
+	}
+}
+
+// TestLocalChangeIsNoForeignPlan: a plan with a foreign table is not kept for the
+// next execution. That of an UPDATE or DELETE of a local table is.
+func TestLocalChangeIsNoForeignPlan(t *testing.T) {
+	c := catalog.NewInMemory()
+	if _, err := c.CreateTable(parser.ObjectName{Name: "t"}, []catalog.Column{{Name: "id", Type: catalog.Type{Name: "int4"}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{"UPDATE t SET id = 2 WHERE id = 1", "DELETE FROM t WHERE id = 1"} {
+		node, err := Plan(parseOne(t, sql), c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree := modifyTreeAt(node)
+		if tree == nil || HasForeignScan(node) {
+			t.Errorf("%s: tree %v, foreign %v", sql, tree != nil, HasForeignScan(node))
+			continue
+		}
+		if tree.foreign = true; !HasForeignScan(node) {
+			t.Errorf("%s: with a foreign member it is no foreign plan", sql)
 		}
 	}
 }

@@ -17,12 +17,12 @@ func TestPgStatFileRoundTripAndDiscard(t *testing.T) {
 	resetAllCumulativeStats()
 	defer resetAllCumulativeStats()
 	relStats.mu.Lock()
-	relStats.shared[16384] = &relStatCounters{numScans: 3, tuplesReturned: 100}
+	relStats.shared[relStatKey{16400, 16384}] = &relStatCounters{numScans: 3, tuplesReturned: 100}
 	relStats.mu.Unlock()
 	funcStats.mu.Lock()
 	funcStats.shared[16390] = &funcStatCounters{calls: 2}
 	funcStats.mu.Unlock()
-	dbStats.noteFlush(16400, []uint32{16384}, []uint32{16390})
+	dbStats.noteFlush(16400, []uint32{16390})
 
 	dir := t.TempDir()
 	WritePgStatFile(dir)
@@ -47,7 +47,7 @@ func TestPgStatFileRoundTripAndDiscard(t *testing.T) {
 			t.Errorf("%s stats missing after restore", kind)
 		}
 	}
-	if c, _ := relStats.get(16384); c.numScans != 3 || c.tuplesReturned != 100 {
+	if c, _ := relStats.get(relStatKey{16400, 16384}); c.numScans != 3 || c.tuplesReturned != 100 {
 		t.Errorf("relation counters %+v", c)
 	}
 

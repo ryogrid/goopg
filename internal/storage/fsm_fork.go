@@ -2,6 +2,7 @@ package storage
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -185,72 +186,112 @@ func RelForkPath(dataDir string, rfn RelFileNode) string {
 // WriteFSMFork writes a PG-compatible FSM fork file for one relation.
 // freeSpace is a slice indexed by heap block number; each entry is the
 // approximate free bytes available on that page.
-//
-// The file is written atomically (temp + rename) to path.
 func WriteFSMFork(path string, freeSpace []uint16) error {
-	return writeFSMFork(path, freeSpace, false)
+	return writeForkFile(path, fsmForkPages(freeSpace), false, true)
 }
 
-// writeFSMFork is WriteFSMFork with checksums: when the cluster has data
-// checksums enabled every FSM page carries pd_checksum for its block number,
-// as PG's buffer manager writes it (PageSetChecksumInplace) — a checksummed
-// cluster (a PG 18 primary's, by default) otherwise fails verification on
-// the next read of the fork. M0149-0010b.
-func writeFSMFork(path string, freeSpace []uint16, checksums bool) error {
-	if err := os.MkdirAll(filepath.Dir(path), fileperm.Dir()); err != nil {
-		return fmt.Errorf("fsm fork: mkdir: %w", err)
-	}
-
-	// Convert free bytes to categories.
+func fsmForkPages(freeSpace []uint16) [][]byte {
 	cats := make([]uint8, len(freeSpace))
 	for i, free := range freeSpace {
 		cats[i] = fsmSpaceAvailToCat(free)
 	}
-
 	// PG's physical layout (fsm_logical_to_physical). M0149-0016h.
-	pages := buildFSMTree(cats)
+	return buildFSMTree(cats)
+}
 
+// writeForkFile replaces the fork file at path (temp + rename), or removes it if
+// there are no pages. With checksums every page carries pd_checksum for its block
+// number, as PG's buffer manager writes it (PageSetChecksumInplace). sync is
+// pg_fsync's enableFsync.
+func writeForkFile(path string, pages [][]byte, checksums, sync bool) error {
+	w := forkWriter{checksums: checksums, sync: sync}
+	if err := w.write(path, pages); err != nil {
+		return err
+	}
+	return w.flush()
+}
+
+// forkWriter replaces many fork files. Files are synced in groups after they
+// are written: an fsync commits the file system's journal, and a write between
+// two of them would make the next one commit again.
+type forkWriter struct {
+	checksums, sync bool
+	pending         []pendingFork
+}
+
+type pendingFork struct {
+	tmp  *os.File
+	path string
+}
+
+const forkWriterGroup = 256 // files that are open at a time
+
+func (w *forkWriter) write(path string, pages [][]byte) error {
+	if len(pages) == 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("fork %q: %w", path, err)
+		}
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), fileperm.Dir()); err != nil {
+		return fmt.Errorf("fork %q: %w", path, err)
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
-		return fmt.Errorf("fsm fork: tempfile: %w", err)
+		return fmt.Errorf("fork %q: %w", path, err)
 	}
-	tmpName := tmp.Name()
-	// CreateTemp makes the file 0600; give it pg_file_create_mode.
-	if err := tmp.Chmod(fileperm.File()); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("fsm fork: tempfile: %w", err)
-	}
-	closed := false
-	defer func() {
-		if !closed {
-			_ = tmp.Close()
-		}
-		if _, err := os.Stat(tmpName); err == nil {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
+	err = tmp.Chmod(fileperm.File()) // CreateTemp makes the file 0600
 	for i, pg := range pages {
-		if checksums {
+		if err != nil {
+			break
+		}
+		if w.checksums {
 			pg = PageSetChecksumCopy(pg, BlockNumber(i))
 		}
-		if _, err := tmp.Write(pg); err != nil {
-			return fmt.Errorf("fsm fork: write page: %w", err)
-		}
+		_, err = tmp.Write(pg)
 	}
-
-	if err := tmp.Sync(); err != nil {
-		return fmt.Errorf("fsm fork: fsync: %w", err)
+	if err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return fmt.Errorf("fork %q: %w", path, err)
 	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("fsm fork: close: %w", err)
-	}
-	closed = true
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("fsm fork: rename: %w", err)
+	w.pending = append(w.pending, pendingFork{tmp, path})
+	if len(w.pending) >= forkWriterGroup {
+		return w.flush()
 	}
 	return nil
+}
+
+// flush makes the written files durable and puts them in their places. The
+// caller calls it at the end, also after a failed write.
+func (w *forkWriter) flush() error {
+	pending := w.pending
+	w.pending = nil
+	if w.sync {
+		for _, p := range pending {
+			_ = syncFileRangeHint(p.tmp) // only starts the writes early
+		}
+	}
+	var failed error
+	for _, p := range pending {
+		var err error
+		if w.sync && failed == nil {
+			err = p.tmp.Sync()
+		}
+		if cerr := p.tmp.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil && failed == nil {
+			err = os.Rename(p.tmp.Name(), p.path)
+		}
+		if err != nil && failed == nil {
+			failed = fmt.Errorf("fork %q: %w", p.path, err)
+		}
+		if failed != nil {
+			_ = os.Remove(p.tmp.Name())
+		}
+	}
+	return failed
 }
 
 // buildFSMTree lays the FSM fork out as PostgreSQL does (freespace.c):
@@ -332,60 +373,39 @@ func ReadFSMFork(path string) ([]uint16, error) {
 	return freeSpace, nil
 }
 
-// DeleteFSMFork removes the _fsm fork file for a relation.
-func DeleteFSMFork(path string) error {
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("fsm fork: remove %q: %w", path, err)
-	}
-	return nil
-}
-
-// FSMSaveForks writes per-relation FSM fork files for all tracked relations
-// under dataDir. Also removes stale fork files for relations no longer tracked.
-func (f *FSM) FSMSaveForks(dataDir string, prevKeys map[fsmKey]bool) error {
+// FSMSaveForks writes the FSM forks that changed since the last save, and removes
+// those of relations that DropRelation forgot. The checkpointer calls it, as PG's
+// checkpoint writes the dirty buffers of the fork. The files are written outside
+// the lock.
+func (f *FSM) FSMSaveForks(dataDir string) error {
 	if f == nil {
 		return nil
 	}
-	f.mu.RLock()
-	defer f.mu.RUnlock()
+	f.mu.Lock()
+	snap := make(map[fsmKey][]uint16, len(f.dirty))
+	for key := range f.dirty {
+		snap[key] = append([]uint16(nil), f.pages[key]...)
+	}
+	f.dirty = nil
+	f.mu.Unlock()
 
-	for key, pages := range f.pages {
-		rfn := RelFileNode{DBOid: key.DBOid, RelOid: key.RelOid, Fork: FSMFork}
-		path := RelForkPath(dataDir, rfn)
-		if err := writeFSMFork(path, pages, f.checksums.Load()); err != nil {
-			return fmt.Errorf("fsm: save fork for %d/%d: %w", key.DBOid, key.RelOid, err)
+	w := forkWriter{checksums: f.checksums.Load(), sync: !f.noSync.Load()}
+	var err error
+	for key, pages := range snap {
+		path := RelForkPath(dataDir, RelFileNode{DBOid: key.DBOid, RelOid: key.RelOid, Fork: FSMFork})
+		if err = w.write(path, fsmForkPages(pages)); err != nil {
+			break
 		}
 	}
-
-	// Remove stale fork files for relations no longer tracked.
-	if prevKeys != nil {
-		for key := range prevKeys {
-			if _, ok := f.pages[key]; ok {
-				continue // still tracked
-			}
-			rfn := RelFileNode{DBOid: key.DBOid, RelOid: key.RelOid, Fork: FSMFork}
-			path := RelForkPath(dataDir, rfn)
-			if err := DeleteFSMFork(path); err != nil {
-				return fmt.Errorf("fsm: delete stale fork for %d/%d: %w", key.DBOid, key.RelOid, err)
-			}
+	if err = errors.Join(err, w.flush()); err != nil {
+		f.mu.Lock()
+		for key := range snap {
+			f.touchLocked(key)
 		}
+		f.mu.Unlock()
+		return fmt.Errorf("fsm: %w", err)
 	}
-
 	return nil
-}
-
-// FSMRelations returns the set of relation keys currently tracked by the FSM.
-func (f *FSM) FSMRelations() map[fsmKey]bool {
-	if f == nil {
-		return nil
-	}
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	keys := make(map[fsmKey]bool, len(f.pages))
-	for k := range f.pages {
-		keys[k] = true
-	}
-	return keys
 }
 
 // FSMLoadForks scans dataDir for _fsm fork files and loads them into the FSM.
@@ -468,18 +488,12 @@ func (f *FSM) FSMLoadForks(dataDir string) error {
 	}
 
 	f.mu.Lock()
-	f.pages = loaded
-	// The chunk summaries describe the page arrays that were just replaced.
-	// Rebuild them here rather than leaving it to the first writer: readers
-	// only consult a summary, they never build one (review/260831 ST-6).
-	f.chunkMax = make(map[fsmKey][]uint16, len(loaded))
-	for key, pages := range loaded {
-		if len(pages) > fsmChunkBlocks {
-			f.chunkMax[key] = buildChunkMax(pages)
-		}
-	}
-	f.buildTreesLocked()
-	f.mu.Unlock()
+	defer f.mu.Unlock()
+	f.pages = make(map[fsmKey][]uint16, len(loaded))
+	f.chunkMax = make(map[fsmKey][]uint16)
+	f.trees = make(map[fsmKey]*fsmTree, len(loaded))
+	f.dirty = nil
+	f.addLocked(loaded)
 	return nil
 }
 

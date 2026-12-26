@@ -1,0 +1,13 @@
+create table ec(v varchar(5), a int);
+explain (costs off) select * from ec order by v collate "POSIX";
+explain (costs off) select a from ec order by v collate "POSIX";
+explain (costs off) select v collate "C" from ec order by v collate "C";
+explain (costs off) select v, v collate "C" from ec order by 2;
+explain (costs off) select v collate "C", v from ec order by 1 limit 4;
+explain (costs off) select * from ec where a > 2 order by v collate "C" limit 4;
+explain (costs off) select * from ec where a > 2 order by v collate "C" for update;
+explain (costs off) select v collate "C", max(v) from ec group by 1 order by 1;
+explain (costs off) select * from (select v, a from ec order by v collate "C" offset 0) s where a = 1;
+explain (costs off, verbose) select v, a from ec order by v collate "C", a;
+explain (costs off, verbose) select rank() over (order by v collate "C") from ec;
+drop table ec;

@@ -1,0 +1,24 @@
+-- ANY and ALL with an array on the left.
+create table ta (a int[], t text[], i int);
+insert into ta values ('{1,2}', '{x}', 1);
+select a = any('{1}') from ta;
+select a = any(null) from ta;
+select a = any(array[1,2]) from ta;
+select a = any(array[array[1,2]]) from ta;
+select a = all('{{1,2}}') from ta;
+select t = any('{x}') from ta;
+select i = any('{1}') from ta;
+select 1 = any(array['1','2']);
+select array[1] = any('{1}');
+select array[1,2] <> all('{1}');
+select '{1}'::int[] = any('{1}'::text[]);
+select i = any(1) from ta;
+select i = any(t) from ta;
+select 'x' = any(t) from ta;
+select '{1}' = any('{1}');
+select a = any(a) from ta;
+prepare p1 as select a = any($1) from ta;
+prepare p2(int[]) as select a = any($1) from ta;
+select 'foo' like any (array['%a', '%o']), 'foo' not like all (array['%a']), 'foo' ilike any ('{F%}'), 'foo' ~ any (array['^f']);
+select i like any (array['1']) from ta;
+select i = any (array['1', '2']::int[]), i = any (array[1.5, 2]::int[]), i::text = any (array[1]::text[]), a = any (array['1']::int[]) from ta;

@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"math"
 	"slices"
 
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -61,8 +62,6 @@ func (s *BeginStmt) Pos() int  { return s.pos }
 func (s *BeginStmt) stmtNode() {}
 
 // SetTransactionStmt — `SET [LOCAL] TRANSACTION transaction_mode ...`.
-// ISOLATION LEVEL and READ ONLY / READ WRITE reach the AST; DEFERRABLE is
-// accepted syntactically but ignored.  M0096-0002, M0149-0009a.
 type SetTransactionStmt struct {
 	pos            int
 	IsolationLevel string // "" = not specified; set isolation level on session
@@ -71,19 +70,28 @@ type SetTransactionStmt struct {
 	// wins); neither when the statement names no access mode. M0149-0009a.
 	ReadOnly  bool
 	ReadWrite bool
+	// Deferrable / NotDeferrable: likewise.
+	Deferrable    bool
+	NotDeferrable bool
 }
 
 func (s *SetTransactionStmt) Pos() int  { return s.pos }
 func (s *SetTransactionStmt) stmtNode() {}
 
-// CommitStmt — `COMMIT [WORK | TRANSACTION]`. Aliased by `END`.
-type CommitStmt struct{ pos int }
+// CommitStmt — `COMMIT [WORK | TRANSACTION] [AND [NO] CHAIN]`. Aliased by `END`.
+type CommitStmt struct {
+	pos   int
+	Chain bool
+}
 
 func (s *CommitStmt) Pos() int  { return s.pos }
 func (s *CommitStmt) stmtNode() {}
 
-// RollbackStmt — `ROLLBACK [WORK | TRANSACTION]`. Aliased by `ABORT`.
-type RollbackStmt struct{ pos int }
+// RollbackStmt — `ROLLBACK [WORK | TRANSACTION] [AND [NO] CHAIN]`. Aliased by `ABORT`.
+type RollbackStmt struct {
+	pos   int
+	Chain bool
+}
 
 func (s *RollbackStmt) Pos() int  { return s.pos }
 func (s *RollbackStmt) stmtNode() {}
@@ -133,6 +141,7 @@ type VacuumStmt struct {
 	NoIndexCleanup      bool
 	ForceIndexCleanup   bool
 	NoTruncate          bool
+	ForceTruncate       bool
 	NoProcessMain       bool
 	NoProcessToast      bool
 	SkipDatabaseStats   bool
@@ -144,6 +153,7 @@ type VacuumStmt struct {
 	// TargetCols is parallel to Targets; TargetCols[i] is nil when
 	// Targets[i] carries no column list.
 	TargetCols [][]string
+	TargetOnly []bool // parallel to Targets
 }
 
 func (s *VacuumStmt) Pos() int  { return s.pos }
@@ -158,6 +168,7 @@ type AnalyzeStmt struct {
 	// TargetCols is parallel to Targets; TargetCols[i] is nil when
 	// Targets[i] carries no column list.
 	TargetCols [][]string
+	TargetOnly []bool // parallel to Targets
 }
 
 func (s *AnalyzeStmt) Pos() int  { return s.pos }
@@ -248,23 +259,48 @@ func (s *DeallocateStmt) stmtNode() {}
 
 // ── CURSOR (M0097-0003) ─────────────────────────────────────────────────────
 
-// DeclareCursorStmt — `DECLARE name [SCROLL|NO SCROLL] CURSOR [WITH|WITHOUT HOLD] FOR query`.
+// DeclareCursorStmt — `DECLARE name [options] CURSOR [WITH|WITHOUT HOLD] FOR query`.
 type DeclareCursorStmt struct {
-	pos   int
-	Name  string
-	Query Stmt // the SELECT
+	pos     int
+	Name    string
+	Options CursorOptions
+	Query   Stmt // the SELECT statement
 }
 
 func (s *DeclareCursorStmt) Pos() int  { return s.pos }
 func (s *DeclareCursorStmt) stmtNode() {}
 
-// FetchStmt — `FETCH [FORWARD|BACKWARD] [ALL|n] [FROM|IN] cursor_name`.
-// Count < 0 means ALL (fetch all remaining rows).
+// CursorOptions are the CURSOR_OPT_ flags of a DECLARE CURSOR statement.
+type CursorOptions int64
+
+const (
+	CursorBinary CursorOptions = 1 << iota
+	CursorScroll
+	CursorNoScroll
+	CursorInsensitive
+	CursorAsensitive
+	CursorHold
+)
+
+type FetchDirection uint8
+
+const (
+	FetchForward FetchDirection = iota
+	FetchBackward
+	FetchAbsolute // Count is a row, from the end if it is negative
+	FetchRelative
+)
+
+// FetchAll is the Count of ALL.
+const FetchAll = math.MaxInt64
+
+// FetchStmt — `FETCH|MOVE [direction] [FROM|IN] cursor_name`.
 type FetchStmt struct {
 	pos        int
 	CursorName string
-	Count      int64 // < 0 means ALL
-	Forward    bool  // true = FORWARD (default), false = BACKWARD
+	Direction  FetchDirection
+	Count      int64
+	Move       bool
 }
 
 func (s *FetchStmt) Pos() int  { return s.pos }
@@ -283,6 +319,16 @@ func (s *CloseStmt) stmtNode() {}
 
 // MergeActionKind discriminates the action in a MERGE WHEN clause.
 type MergeActionKind int
+
+// OverridingKind is the OVERRIDING clause of an INSERT: which value an identity
+// column gets.
+type OverridingKind int
+
+const (
+	OverridingNotSet OverridingKind = iota
+	OverridingUserValue
+	OverridingSystemValue
+)
 
 const (
 	MergeActionUpdate MergeActionKind = iota + 1
@@ -308,7 +354,12 @@ type MergeWhenClause struct {
 
 	// For INSERT: column list and value expressions.
 	InsertColumns []string
+	// InsertColumnPos has the positions of InsertColumns.
+	InsertColumnPos []int
+	// InsertColumnPaths is InsertStmt.ColumnPaths for them.
+	InsertColumnPaths [][]Indirection `dump:"omitempty"`
 	InsertValues  []Expr // nil → DEFAULT VALUES
+	Overriding    OverridingKind `dump:"omitempty"`
 }
 
 func (w *MergeWhenClause) Pos() int { return w.pos }
@@ -324,6 +375,8 @@ type MergeStmt struct {
 	// Returning holds the RETURNING target list. M0097-0016.
 	// Parsed but not executed (v0 no-op).
 	Returning []ResTarget
+	// ReturningOptions are the entries of RETURNING WITH (…).
+	ReturningOptions []ReturningOption `dump:"omitempty"`
 	// With is a leading WITH clause (gram.y MergeStmt: opt_with_clause),
 	// whose CTEs the source, ON and WHEN clauses may reference. M0146-0085.
 	With *WithClause
@@ -351,6 +404,7 @@ const (
 // M0096-0012.
 type CreateTriggerStmt struct {
 	pos        int
+	Replace    bool // OR REPLACE
 	Name       string
 	Table      ObjectName
 	Timing     TriggerTiming
@@ -384,6 +438,7 @@ type CreateTriggerStmt struct {
 	// (lowercased). goopg records it for dump fidelity (the condition is not yet
 	// evaluated at trigger-firing time). DU-002 slice 329.
 	WhenExpr     Expr
+	WhenSQL      string // as written, for what cannot be deparsed
 	FuncName     ObjectName
 	FuncArgs     []string // trigger function arguments (EXECUTE PROCEDURE name('arg1', 'arg2'))
 	// IfNotExists: PostgreSQL 14+ only, not supported yet.
@@ -392,28 +447,19 @@ type CreateTriggerStmt struct {
 func (s *CreateTriggerStmt) Pos() int  { return s.pos }
 func (s *CreateTriggerStmt) stmtNode() {}
 
-// CreateRuleStmt — `CREATE RULE name AS ON {INSERT|UPDATE|DELETE} TO table
-// DO [ALSO|INSTEAD] NOTHING`. goopg does NOT implement the query-rewrite system;
-// this node is produced ONLY for the unconditional DO-NOTHING form (no WHERE
-// qualification, no action command) so that such a rule round-trips through
-// pg_dump (pg_rewrite → pg_get_ruledef → dumpRule). Every other CREATE RULE
-// form (action commands, conditional WHERE, ON SELECT view rules) still parses
-// to a CompatNoopStmt, exactly as before. DU-002 slice 324.
+// CreateRuleStmt is CREATE [OR REPLACE] RULE name AS ON event TO table
+// [WHERE qual] DO [ALSO | INSTEAD] {NOTHING | action | (action; ...)}.
 type CreateRuleStmt struct {
 	pos     int
 	Name    string
-	Event   string // "INSERT" | "UPDATE" | "DELETE"
+	Event   string // "SELECT" | "INSERT" | "UPDATE" | "DELETE"
 	Table   ObjectName
-	Instead bool // DO INSTEAD NOTHING (true) vs DO [ALSO] NOTHING (false)
-	// Qual is the optional WHERE qualification of a conditional DO-NOTHING rule
-	// (`ON UPDATE TO t WHERE (old.a <> new.a) DO INSTEAD NOTHING`), captured as a
-	// real expression AST so pg_get_ruledef can deparse it byte-identically to
-	// PostgreSQL. nil for the unconditional form. DU-002 slice 359.
-	Qual Expr
-	// RuleKind carries the COPY-DML rule-kind string the CompatNoop path would
-	// have recorded (e.g. "DO INSTEAD NOTHING", "DO ALSO"), so execCreateRule can
-	// register it identically via RegisterTableRuleKind.
-	RuleKind string
+	Instead bool
+	Replace bool
+	Qual    Expr // nil without WHERE
+	// Action is the source text of the actions, with their parentheses; "" is
+	// NOTHING.
+	Action string
 }
 
 func (s *CreateRuleStmt) Pos() int  { return s.pos }
@@ -430,6 +476,17 @@ type DropRuleStmt struct {
 
 func (s *DropRuleStmt) Pos() int  { return s.pos }
 func (s *DropRuleStmt) stmtNode() {}
+
+// AlterTriggerRenameStmt is ALTER TRIGGER Name ON Table RENAME TO NewName.
+type AlterTriggerRenameStmt struct {
+	pos     int
+	Name    string
+	Table   ObjectName
+	NewName string
+}
+
+func (s *AlterTriggerRenameStmt) Pos() int  { return s.pos }
+func (s *AlterTriggerRenameStmt) stmtNode() {}
 
 // AlterRuleRenameStmt — `ALTER RULE name ON table RENAME TO newname`. This is
 // the only ALTER RULE form in PG's grammar (gram.y AlterRuleStmt). Mirrors
@@ -734,6 +791,9 @@ type RangeVar struct {
 	// reference earlier FROM items, which is what makes a FROM
 	// permutation unsafe (planner/joinorder.go, M0125-0034)
 	GroupedJoinUnaliased bool // synthetic unaliased parenthesized JOIN; R104
+	// OfTarget marks the function of a `(f(...)).*` in the select list, which is
+	// no FROM item of the query: `*` and plain names do not see its columns.
+	OfTarget bool `dump:"omitempty"`
 
 	// TableSample carries a TABLESAMPLE clause written on this FROM item
 	// (M0134-0175). Upstream models this as a separate RangeTableSample node
@@ -742,6 +802,40 @@ type RangeVar struct {
 	// the sample descriptor hangs off the RangeVar instead. Nil when the
 	// item carries no TABLESAMPLE clause.
 	TableSample *RangeTableSample
+
+	// ViewBody is the query of the view that Name is, with conditions of this
+	// query in it. The planner sets it.
+	ViewBody *SelectStmt `dump:"omitempty"`
+
+	groupedJoin bool `dump:"omitempty"`
+}
+
+// InParentheses says that Subquery stands for a JOIN in parentheses, with or
+// without an alias.
+func (r RangeVar) InParentheses() bool { return r.groupedJoin }
+
+// GroupedJoin returns the join that Subquery stands for if its parentheses have
+// no alias. Such a join is planned as an operand of the join that r is in, and
+// its tables are visible there.
+func (r RangeVar) GroupedJoin() (FromExpr, bool) {
+	if !r.GroupedJoinUnaliased || r.Subquery == nil || len(r.Subquery.FromExprs) != 1 {
+		return FromExpr{}, false
+	}
+	return r.Subquery.FromExprs[0], true
+}
+
+// MayBeLateral reports whether r can read the FROM items before it: a LATERAL
+// subquery, a function, or a join that has one.
+func (r RangeVar) MayBeLateral() bool {
+	if r.GroupedJoinUnaliased || r.groupedJoin {
+		return slices.ContainsFunc(r.Subquery.FromExprs, FromExpr.MayBeLateral)
+	}
+	return r.Lateral || r.TableFunc != nil
+}
+
+// MayBeLateral is RangeVar.MayBeLateral for all of f.
+func (f FromExpr) MayBeLateral() bool {
+	return f.Base.MayBeLateral() || slices.ContainsFunc(f.Joins, func(j JoinExpr) bool { return j.Right.MayBeLateral() })
 }
 
 // RangeTableSample is a TABLESAMPLE clause — gram.y:14001's RangeTableSample.
@@ -769,13 +863,37 @@ type TableFuncRef struct {
 	Args           []Expr
 	WithOrdinality bool            // WITH ORDINALITY appends a bigint ordinal column
 	RowsFuncs      []RowsFromEntry // non-nil when ROWS FROM(...) syntax was used
+	// ColDefs is the column definition list written behind the alias of the item.
+	ColDefs []ColumnDefinition `dump:"omitempty"`
+	ArgNames       []string        `dump:"omitempty"` // as FuncCall.ArgNames
+	Variadic       bool            `dump:"omitempty"` // the last argument is marked VARIADIC
 }
 
 // RowsFromEntry is one function call in a ROWS FROM(...) list.
 type RowsFromEntry struct {
-	Name string
-	Args []Expr
+	pos      int
+	Name     string
+	Args     []Expr
+	ArgNames []string           `dump:"omitempty"` // as FuncCall.ArgNames
+	Variadic bool               `dump:"omitempty"` // the last argument is marked VARIADIC
+	ColDefs  []ColumnDefinition `dump:"omitempty"`
 }
+
+func (r RowsFromEntry) Pos() int { return r.pos }
+
+// ColumnDefinition is one column of the list that says what a function
+// returning record returns: a TableFuncElement of gram.y.
+type ColumnDefinition struct {
+	pos       int
+	Name      string
+	Type      ColumnType
+	SetOf     bool
+	Collation *ObjectName `dump:"omitempty"`
+	collPos   int
+}
+
+func (d ColumnDefinition) Pos() int          { return d.pos }
+func (d ColumnDefinition) CollationPos() int { return d.collPos }
 
 func (r TableFuncRef) Pos() int { return r.pos }
 
@@ -808,9 +926,32 @@ type JoinExpr struct {
 	Right   RangeVar
 	On      Expr
 	Using   []string
+	// UsingAlias names the merged columns, JOIN ... USING (x) AS UsingAlias.
+	UsingAlias string    `dump:"omitempty"`
+	written    *JoinType `dump:"omitempty"` // see Reduce
+	// NoMatch says of a RIGHT JOIN that conditions above keep only the rows without
+	// a match. For a LEFT JOIN that is JoinAnti.
+	NoMatch bool `dump:"omitempty"`
 }
 
 func (j JoinExpr) Pos() int { return j.pos }
+
+// Reduce gives the join another type because conditions above it make the two
+// equal. The columns that USING merges stay those of WrittenType.
+func (j *JoinExpr) Reduce(to JoinType) {
+	if j.written == nil {
+		was := j.Type
+		j.written = &was
+	}
+	j.Type = to
+}
+
+func (j JoinExpr) WrittenType() JoinType {
+	if j.written != nil {
+		return *j.written
+	}
+	return j.Type
+}
 
 // FromExpr is one FROM item plus its trailing JOIN chain.
 type FromExpr struct {
@@ -954,6 +1095,40 @@ type LockingClause struct {
 	Strength   LockStrength
 	Targets    []string
 	WaitPolicy LockWaitPolicy
+	// names are the Targets as written, with schema and position.
+	names []RangeVar `dump:"omitempty"`
+}
+
+// LockedOperand is SetOpOperand with the locking clauses written behind its
+// parentheses (insertSelectOptions).
+func (s *SelectStmt) LockedOperand() *SelectStmt {
+	if len(s.Locking) == 0 {
+		return s.SetOpOperand
+	}
+	op := *s.SetOpOperand
+	op.Locking = append(op.Locking[:len(op.Locking):len(op.Locking)], s.Locking...)
+	return &op
+}
+
+// Target is the i-th name behind OF as it was written.
+func (c *LockingClause) Target(i int) RangeVar {
+	if i < len(c.names) {
+		return c.names[i]
+	}
+	return RangeVar{pos: c.pos, Name: c.Targets[i]}
+}
+
+// String is LCS_asString.
+func (s LockStrength) String() string {
+	switch s {
+	case LockStrengthForNoKeyUpdate:
+		return "FOR NO KEY UPDATE"
+	case LockStrengthForShare:
+		return "FOR SHARE"
+	case LockStrengthForKeyShare:
+		return "FOR KEY SHARE"
+	}
+	return "FOR UPDATE"
 }
 
 // Pos returns the position of the leading `FOR` keyword.
@@ -998,7 +1173,8 @@ type SelectStmt struct {
 	// parenthesised set-op operand `( SetOpOperand )` and has no Targets /
 	// From / Where of its own. Its value IS the operand's value; its own
 	// SetOp / OrderBy / Limit / Offset slots carry whatever was written
-	// AFTER the closing ')'.
+	// AFTER the closing ')'. An operand without a SetOp, sort, limit, WITH or
+	// FOR of its own needs no such node: the parentheses mean nothing there.
 	//
 	// This is what makes goopg's set-op AST a TREE rather than a linked
 	// list. PostgreSQL needs no flag at all here: `select_with_parens` is a
@@ -1057,6 +1233,10 @@ type GroupingSetsSpec struct {
 	// planSelect re-enters on the head operand of a set-op chain, so the
 	// rewrite has to be idempotent. M0125-0048.
 	Flattened bool
+	// Items is the clause as it was written.
+	Items []*GroupingSet
+	// Distinct is GROUP BY DISTINCT: equal sets of the expansion count once.
+	Distinct bool
 	// Sets holds one entry per generated grouping set: the list of
 	// original GROUP BY expressions active in that set. ROLLUP(a,b,c)
 	// expands to the n+1 prefixes {a,b,c},{a,b},{a},{}; CUBE(a,b,c)
@@ -1068,6 +1248,22 @@ type GroupingSetsSpec struct {
 }
 
 func (g *GroupingSetsSpec) Pos() int { return g.pos }
+
+type GroupingSetKind uint8
+
+const (
+	GroupingSetSimple GroupingSetKind = iota // Exprs, or () without any
+	GroupingSetRollup
+	GroupingSetCube
+	GroupingSetSets
+)
+
+// GroupingSet is one element of a GROUP BY clause with grouping sets.
+type GroupingSet struct {
+	Kind  GroupingSetKind
+	Exprs []Expr
+	Items []*GroupingSet
+}
 
 // NamedWindowDef is one `name AS (window_definition)` item from a
 // SELECT statement's WINDOW clause.
@@ -1093,6 +1289,11 @@ type InsertStmt struct {
 	With    *WithClause
 	Target  RangeVar
 	Columns []string    // empty when no column list — INSERT defaults to declared order
+	// ColumnPos has the positions of Columns.
+	ColumnPos []int
+	// ColumnPaths has the parts of Columns that the values go to (`(a[1], f.x)`), nil if
+	// all are whole columns.
+	ColumnPaths [][]Indirection `dump:"omitempty"`
 	Rows    [][]Expr    // each row is a parenthesised tuple; nil when Select != nil or DefaultValues
 	Select  *SelectStmt // INSERT … SELECT support (M0096-0006); nil when Rows != nil
 	// DefaultValues is true for `INSERT INTO t DEFAULT VALUES` — the
@@ -1101,8 +1302,30 @@ type InsertStmt struct {
 	// DefaultMarkers sized to the target's insertable columns. M0103-0007
 	// rung 17.
 	DefaultValues bool
-	OnConflict    *OnConflictClause
+	Overriding    OverridingKind `dump:"omitempty"`
+	// Written is how many columns the rows had before the planner added those
+	// that take their default; 0 if it added none.
+	Written    int `dump:"omitempty"`
+	OnConflict *OnConflictClause
 	Returning     []ResTarget
+	// ReturningOptions are the entries of RETURNING WITH (…).
+	ReturningOptions []ReturningOption `dump:"omitempty"`
+}
+
+// ReturningOption is another name for the row before the change (OLD) or after
+// it (NEW) in a RETURNING list.
+type ReturningOption struct {
+	pos  int
+	New  bool
+	Name string
+}
+
+func (o ReturningOption) Pos() int { return o.pos }
+
+// returningClause is a RETURNING clause for the grammar.
+type returningClause struct {
+	options []ReturningOption
+	targets []ResTarget
 }
 
 // OnConflictAction enumerates the action the conflict resolver runs
@@ -1167,17 +1390,49 @@ func (c *OnConflictClause) Pos() int { return c.pos }
 func (s *InsertStmt) Pos() int  { return s.pos }
 func (s *InsertStmt) stmtNode() {}
 
+// Indirection is a step from a column to a part of it that a statement assigns to
+// (gram.y indirection_el): a field, `*` or a subscript, whose Base is nil.
+type Indirection struct {
+	Field     string              `dump:"omitempty"`
+	Star      bool                `dump:"omitempty"`
+	Subscript *ArraySubscriptExpr `dump:"omitempty"`
+}
+
 // UpdateAssign is one `column = expr` pair in an UPDATE SET clause.
 type UpdateAssign struct {
-	pos            int
-	Column         string   // single-column form: "col = expr"
-	TableQualifier string   // non-empty when user wrote "table.col = expr" (illegal; rejected in semantic layer)
-	Columns        []string // multi-column form: "(c1, c2, …) = (e1, e2, …)"
-	Expr           Expr     // RHS: single expr, or *RowExpr for multi-column form
-	// Subscript is the array subscript of `col[i] = expr` (gram.y
-	// set_target's opt_indirection; transformAssignmentIndirection), nil
-	// for a plain column target. M0149-0046i.
-	Subscript Expr
+	pos     int
+	Column  string        // single-column form: "col = expr"
+	Path    []Indirection `dump:"omitempty"` // the part of Column assigned to: "col[1].f = expr"
+	Columns []string      // multi-column form: "(c1, c2, …) = (e1, e2, …)"
+	// ColumnPos and ColumnPaths are those of Columns, as in InsertStmt.
+	ColumnPos   []int           `dump:"omitempty"`
+	ColumnPaths [][]Indirection `dump:"omitempty"`
+	Expr        Expr            // RHS: single expr, or *RowExpr for multi-column form
+}
+
+// AssignTarget is a column that a SET clause assigns to, or the part of it at Path.
+type AssignTarget struct {
+	Column string
+	Pos    int
+	Path   []Indirection
+}
+
+// Targets lists the columns of the clause.
+func (a *UpdateAssign) Targets() []AssignTarget {
+	if len(a.Columns) == 0 {
+		return []AssignTarget{{a.Column, a.pos, a.Path}}
+	}
+	out := make([]AssignTarget, len(a.Columns))
+	for i, c := range a.Columns {
+		out[i] = AssignTarget{Column: c, Pos: a.pos}
+		if i < len(a.ColumnPos) {
+			out[i].Pos = a.ColumnPos[i]
+		}
+		if i < len(a.ColumnPaths) {
+			out[i].Path = a.ColumnPaths[i]
+		}
+	}
+	return out
 }
 
 func (a UpdateAssign) Pos() int { return a.pos }
@@ -1199,6 +1454,8 @@ type UpdateStmt struct {
 	Where     Expr       // nil when absent
 	CurrentOf string     // cursor name for WHERE CURRENT OF cursor. M0097-0069.
 	Returning []ResTarget
+	// ReturningOptions are the entries of RETURNING WITH (…).
+	ReturningOptions []ReturningOption `dump:"omitempty"`
 }
 
 func (s *UpdateStmt) Pos() int  { return s.pos }
@@ -1218,6 +1475,8 @@ type DeleteStmt struct {
 	Where     Expr       // nil when absent
 	CurrentOf string     // cursor name for WHERE CURRENT OF cursor. M0097-0069.
 	Returning []ResTarget
+	// ReturningOptions are the entries of RETURNING WITH (…).
+	ReturningOptions []ReturningOption `dump:"omitempty"`
 }
 
 func (s *DeleteStmt) Pos() int  { return s.pos }
@@ -1233,6 +1492,8 @@ type ColumnType struct {
 	Name    string
 	Args    []int64
 	IsArray bool // true if type has [] array suffix (e.g. int[], text[]); M0097-0071
+	// OfColumn is the name of a column whose type this is (`t.a%TYPE`).
+	OfColumn []string `dump:"omitempty"`
 }
 
 func (c ColumnType) Pos() int { return c.pos }
@@ -1321,6 +1582,11 @@ type ColumnDef struct {
 	IdentityMax       *int64
 	IdentityCache     *int64
 	IdentityCycle     bool
+	// IdentityHasStart tells START WITH 0 from no START.
+	IdentityHasStart bool `dump:"omitempty"`
+	// SEQUENCE NAME, and "logged" or "unlogged".
+	IdentitySequence ObjectName `dump:"omitempty"`
+	IdentityLogged   string     `dump:"omitempty"`
 
 	// DefaultExpr holds the parsed AST of the column's DEFAULT clause when
 	// one was given (`col INT DEFAULT 0`). nil for columns without a DEFAULT.
@@ -1422,6 +1688,28 @@ type ColumnDef struct {
 	// `ALTER FOREIGN TABLE ONLY ... ALTER COLUMN ... OPTIONS (...)`. Empty for
 	// every non-foreign-table column. DU-002 slice 418.
 	FDWOptions []FDWOptionChange
+	// Constraints holds the CHECK, key and FOREIGN KEY constraints of the
+	// column as written. The fields above have the first one of each kind.
+	Constraints []TableConstraint `dump:"omitempty"`
+	// Conflict is the first contradiction in the constraints, such as two
+	// defaults.
+	Conflict *ColumnConflict `dump:"omitempty"`
+}
+
+// TableConstraint is a CHECK, PRIMARY KEY, UNIQUE, EXCLUDE or FOREIGN KEY
+// constraint of a table or a column. One of the pointers is set.
+type TableConstraint struct {
+	Pos        int
+	Check      *PartitionCheckConstraint
+	Key        *TableConstraintDef
+	ForeignKey *TableForeignKeyDef
+}
+
+// ColumnConflict is an error of transformColumnDefinition. The table that the
+// message names is known where the statement runs.
+type ColumnConflict struct {
+	Pos  int
+	What string // the message up to " for column"
 }
 
 func (c ColumnDef) Pos() int { return c.pos }
@@ -1542,9 +1830,8 @@ type CreateTableStmt struct {
 	// list that may follow `OF type_name`. Each entry's Name matches a field
 	// of the composite type named by OfType; Type is left zero since the
 	// column's type is derived from the composite field, not redeclared here.
-	// Table-level constraints in that same list (PRIMARY KEY/UNIQUE/CHECK/
-	// FOREIGN KEY/CONSTRAINT) are rejected at parse time — not yet supported.
-	// DU-002 slice 374 follow-up.
+	// Table-level constraints in that same list are in the fields of an
+	// ordinary CREATE TABLE. DU-002 slice 374 follow-up.
 	OfTypeColumnOptions []ColumnDef
 	// ColumnAliases holds the optional column-name list from
 	// `CREATE TABLE name (col1, col2, …) AS SELECT …`. When non-nil its
@@ -1612,6 +1899,12 @@ type CreateTableStmt struct {
 	// is the default (both false). Dump-fidelity only. DU-002 slice 142.
 	PrimaryKeyDeferrable        bool
 	PrimaryKeyInitiallyDeferred bool
+	// SecondPrimaryKeyPos is the position of a second PRIMARY KEY, which is an
+	// error, or 0.
+	SecondPrimaryKeyPos int `dump:"omitempty"`
+	// Constraints holds the constraints of the table and of its columns, all but
+	// NOT NULL, as written. The other fields have them by their kinds.
+	Constraints []TableConstraint `dump:"omitempty"`
 	// NamedConstraints holds explicitly named UNIQUE/PRIMARY KEY/EXCLUDE constraints,
 	// which may carry INCLUDE covering columns. The parser places named constraints
 	// here so the executor can use the constraint name as the index name. M0097-0023.
@@ -1685,7 +1978,7 @@ type PartitionByClause struct {
 // Only one of InValues, FromValues+ToValues, or Modulus+Remainder is populated.
 // M0096-0007; HASH bounds added M0097-0015.
 type PartitionOfClause struct {
-	pos    int
+	pos    int // of a HASH bound
 	Parent ObjectName
 	// LIST partitioning: FOR VALUES IN (v1, v2, …)
 	InValues []Expr
@@ -1697,49 +1990,18 @@ type PartitionOfClause struct {
 	Modulus   int64
 	Remainder int64
 	IsHash    bool
-	// UniqueColumns holds column names from the optional column-constraint list
-	// in PARTITION OF, e.g. `CREATE TABLE t1 PARTITION OF t (b UNIQUE) FOR VALUES IN (1)`.
-	// Each entry is a column name to create a unique index on. M0097-0028.
-	UniqueColumns []string
-	// NotNullColumns holds column names from the PARTITION OF column-constraint
-	// list that carry an explicit NOT NULL, e.g. `(b NOT NULL DEFAULT 1)`.
-	// Used to create named NOT NULL constraints on the child. M0097-0023.
-	NotNullColumns []string
-	// CheckConstraints holds named CHECK constraints from the PARTITION OF
-	// column-constraint list, e.g. `CONSTRAINT check_b CHECK (b > 0)`.
-	// Used to create local check constraints on the child. M0097-0023.
-	CheckConstraints []PartitionCheckConstraint
-	// ColDefaults holds per-column DEFAULT expression overrides declared in the
-	// PARTITION OF column-override list, e.g. `(b DEFAULT 1)`. M0097-0023.
-	ColDefaults []PartitionColDefault
-	// ColGeneratedExprs holds GENERATED ALWAYS AS expression overrides declared
-	// in the PARTITION OF column-override list, e.g.
-	// `(d WITH OPTIONS GENERATED ALWAYS AS (a + b + 1000) STORED)`. M0100-0010.
-	ColGeneratedExprs []PartitionColGenerated
-	// DuplicateColumn is non-empty when a column name appears more than once
-	// in the PARTITION OF column override list (e.g. `(b NOT NULL, b DEFAULT 1, ...)`).
-	// The executor returns an error when this is set.
-	DuplicateColumn string
+	// ColumnOptions holds the entries `col [WITH OPTIONS] constraint ...` of the
+	// element list, without a type. The table constraints of the list are on
+	// the CreateTableStmt.
+	ColumnOptions []ColumnDef
 }
 
-// PartitionColDefault holds a DEFAULT expression override for a single column
-// in a PARTITION OF column-override list. M0097-0023.
-type PartitionColDefault struct {
-	ColName string
-	Expr    Expr
-}
+// Pos is the position of a HASH bound.
+func (c *PartitionOfClause) Pos() int { return c.pos }
 
-// PartitionColGenerated holds a GENERATED ALWAYS AS expression override for a
-// single column in a PARTITION OF column-override list. M0100-0010.
-type PartitionColGenerated struct {
-	ColName string
-	Expr    string // raw SQL expression text (without wrapping parens)
-}
-
-// PartitionCheckConstraint is a named CHECK constraint declared in a PARTITION
-// OF column-override list. M0097-0023.
+// PartitionCheckConstraint is one CHECK constraint. M0097-0023.
 type PartitionCheckConstraint struct {
-	Name string // constraint name (from CONSTRAINT name CHECK (...))
+	Name string // "" if it has none
 	Expr string // raw SQL expression text
 	// NoInherit is true for `CONSTRAINT c CHECK (...) NO INHERIT` (PG18
 	// connoinherit='t'); the dumped constraintdef must re-emit the ` NO INHERIT`
@@ -1882,6 +2144,7 @@ const (
 //	[NO CYCLE | CYCLE] [OWNED BY column]`. M0097-0009.
 type CreateSequenceStmt struct {
 	pos         int
+	typePos     int
 	Name        ObjectName
 	IfNotExists bool
 	Temporary   bool
@@ -1895,6 +2158,9 @@ type CreateSequenceStmt struct {
 	OwnedBy     string // "table.column" or empty
 	Unlogged    bool   // CREATE UNLOGGED SEQUENCE — M0134-0069
 }
+
+// TypePos is the position of DataType.
+func (s *CreateSequenceStmt) TypePos() int { return s.typePos }
 
 func (s *CreateSequenceStmt) Pos() int  { return s.pos }
 func (s *CreateSequenceStmt) stmtNode() {}
@@ -2255,8 +2521,7 @@ type DropCompatStmt struct {
 	IfExists bool
 	Names    []ObjectName
 	Behavior DropBehavior
-	// ArgTypes holds parsed argument types for AGGREGATE and OPERATOR.
-	// AGGREGATE: [argtype]; OPERATOR: [leftType, rightType] ("" = missing/NONE).
+	// ArgTypes holds [leftType, rightType] of an OPERATOR ("" = missing/NONE).
 	ArgTypes []string
 	// UsingMethod holds the access method name for DROP OPERATOR CLASS/FAMILY.
 	// E.g. "btree", "hash", "gist". M0097-0071.
@@ -2269,51 +2534,46 @@ type DropCompatStmt struct {
 	TransformLang string
 }
 
-// CreateAggregateStmt is a minimal representation of CREATE AGGREGATE used to
-// validate that the basetype (input type) is specified.  Full aggregate
-// implementation is out of scope; we just reject missing basetype. M0097-regress.
+// CreateAggregateStmt is CREATE AGGREGATE. Args is nil if no input type is given,
+// and empty for (*) and BASETYPE = ANY.
 type CreateAggregateStmt struct {
 	pos             int
+	Replace         bool `dump:"omitempty"`
 	Name            ObjectName
-	HasBaseType     bool
-	BaseType        string // e.g. "int4"
-	Variadic        bool   // true when declared with VARIADIC arg (variadic agg)
-	SType           string // state type (e.g. "int4")
+	Args            []FunctionArg
+	OrderedSet      bool        // ORDER BY among the arguments
+	NumDirect       int         // arguments before ORDER BY
+	Hypothetical    bool
+	Unknown         []string `dump:"omitempty"` // options to warn about
+	SType           *ColumnType // state type
 	SFunc           string // state transition function name
 	FinalFunc       string // final function name
 	CombineFunc     string // combine function name (for parallel aggregation)
-	InitCond        string // initial condition string (e.g. "0" or "{0,0}")
+	InitCond        *string // nil without INITCOND
 	FinalFuncModify string // FINALFUNC_MODIFY: "read_only"/"shareable"/"read_write" (lower-cased, "" if unspecified)
 	Parallel        string // PARALLEL: "safe"/"restricted"/"unsafe" (lower-cased, "" if unspecified = unsafe)
 	SerialFunc      string // SERIALFUNC name ("" if unspecified)
+	BaseType        *ColumnType `dump:"omitempty"` // BASETYPE
+	NewStyle        bool        `dump:"omitempty"` // arguments before the options
+	DeserialFunc    string `dump:"omitempty"`
+	FinalFuncExtra  bool   `dump:"omitempty"`
+	SortOp          *OperatorName `dump:"omitempty"`
+	SSpace          int64  `dump:"omitempty"`
+	// Moving is what the options of a moving aggregate say, SType nil without MSTYPE.
+	Moving AggregateMoving `dump:"omitempty"`
+}
+
+// AggregateMoving has the options of CREATE AGGREGATE that start with M.
+type AggregateMoving struct {
+	SType                                     *ColumnType
+	SFunc, InvFunc, FinalFunc, FinalFuncModify string
+	FinalFuncExtra                            bool
+	InitCond                                  *string
+	SSpace                                    int64
 }
 
 func (s *CreateAggregateStmt) Pos() int  { return s.pos }
 func (s *CreateAggregateStmt) stmtNode() {}
-
-// AlterAggregateRenameStmt renames a user-defined aggregate. M0097-0035.
-// ALTER AGGREGATE name(argtype_list) RENAME TO newname
-type AlterAggregateRenameStmt struct {
-	pos     int
-	OldName ObjectName
-	NewName string
-}
-
-func (s *AlterAggregateRenameStmt) Pos() int  { return s.pos }
-func (s *AlterAggregateRenameStmt) stmtNode() {}
-
-// AlterAggregateOwnerStmt changes a user-defined aggregate's owner. M0119-0004
-// (DU-002, loop #57 ledger follow-up).
-// ALTER AGGREGATE name(argtype_list) OWNER TO { new_owner | CURRENT_ROLE |
-// CURRENT_USER | SESSION_USER }
-type AlterAggregateOwnerStmt struct {
-	pos      int
-	Name     ObjectName
-	NewOwner string // "current_user" sentinel resolves to the invoking role, mirrors AlterCollationStmt
-}
-
-func (s *AlterAggregateOwnerStmt) Pos() int  { return s.pos }
-func (s *AlterAggregateOwnerStmt) stmtNode() {}
 
 // CreateOpClassStmt models CREATE OPERATOR CLASS name [DEFAULT] FOR TYPE
 // type USING method [FAMILY family_name] AS entry [, entry ...]. Originally
@@ -2338,6 +2598,22 @@ type CreateOpClassStmt struct {
 
 func (s *CreateOpClassStmt) Pos() int  { return s.pos }
 func (s *CreateOpClassStmt) stmtNode() {}
+
+// AlterOpClassStmt is ALTER OPERATOR, OPERATOR CLASS or OPERATOR FAMILY ... RENAME TO,
+// OWNER TO or SET SCHEMA: one of the last three fields is set.
+type AlterOpClassStmt struct {
+	pos       int
+	Kind      string // "operator", "operator class" or "operator family"
+	Name      ObjectName
+	ArgTypes  []string // the operands of an operator, "" for none
+	Method    string
+	NewName   string
+	NewOwner  string // "current_user" for the current role
+	NewSchema string
+}
+
+func (s *AlterOpClassStmt) Pos() int  { return s.pos }
+func (s *AlterOpClassStmt) stmtNode() {}
 
 // AlterOpFamilyAddStmt models the ADD form of ALTER OPERATOR FAMILY name
 // USING method ADD entry [, entry ...] — the "loose member" statement that
@@ -2393,6 +2669,7 @@ type OpClassMember struct {
 	Schema           string // operator/function name's schema qualifier, "" if unqualified
 	Name             string // operator symbol or function name
 	LeftType         string // explicit lefttype, "" if unspecified
+	ArgTypes         []string // argument types of a FUNCTION entry's function, nil without a list
 	RightType        string // explicit righttype, "" if unspecified (or the operator is unary)
 	SortFamilySchema string // OPERATOR ... FOR ORDER BY family's schema qualifier, "" if unqualified or absent
 	SortFamilyName   string // OPERATOR ... FOR ORDER BY family name, "" if this is a FOR SEARCH (or bare) OPERATOR entry
@@ -2419,6 +2696,16 @@ type DoStmt struct {
 func (s *DoStmt) Pos() int  { return s.pos }
 func (s *DoStmt) stmtNode() {}
 
+// RoleStmt is CREATE or ALTER ROLE / USER / GROUP.
+type RoleStmt struct {
+	pos   int
+	Alter bool
+	Text  string // the statement, from Pos on
+}
+
+func (s *RoleStmt) Pos() int  { return s.pos }
+func (s *RoleStmt) stmtNode() {}
+
 // CompatNoopStmt is a compatibility stub for SQL statements that goopg
 // accepts syntactically but does not execute (GRANT, REVOKE, COMMENT ON,
 // SECURITY LABEL, etc.). The executor silently succeeds. M0097-0016.
@@ -2429,7 +2716,6 @@ type CompatNoopStmt struct {
 	ObjName   ObjectName // optional: primary object name for compat registry
 	ArgTypes  []string   // optional: arg types for operator compat registry (e.g. ["bigint","bigint"])
 	TableName ObjectName // optional: table name for rule compat registry
-	RuleKind  string     // optional: rule kind for COPY DML error messages (M0097-0140)
 	// SecurityLabelProvider is set (possibly to "") for a `SECURITY LABEL ...`
 	// statement (Tag == "SECURITY LABEL"); "" means no `FOR provider` clause was
 	// given. goopg loads no security-label providers at all, so the executor
@@ -2555,7 +2841,7 @@ type CompatNoopStmt struct {
 	TSDictOptions  []TSDictOption
 	// TSConfigParser carries a CREATE TEXT SEARCH CONFIGURATION statement's
 	// `( PARSER = parsername )` clause. goopg resolves only the one real
-	// built-in parser (catalog.BuiltinTSParserOID — "default"); CREATE TEXT
+	// built-in parser (catalog.DefaultTSParserOID — "default"); CREATE TEXT
 	// SEARCH PARSER is unimplemented (a C-function-loading feature with no
 	// analog here), so no user-defined parser can ever be named. Zero value
 	// when the statement is not a CREATE TEXT SEARCH CONFIGURATION. DU-002
@@ -2670,6 +2956,8 @@ type TypeACLChange struct {
 	TypeNames       []ObjectName
 	Grantees        []string // role list after TO|FROM ("PUBLIC" preserved verbatim)
 	WithGrantOption bool     // GRANT … WITH GRANT OPTION
+	GrantOptionFor  bool     // REVOKE GRANT OPTION FOR …
+	Cascade         bool     // REVOKE … CASCADE
 	GrantedBy       string   // optional explicit grantor; "" = current session role
 }
 
@@ -2689,6 +2977,8 @@ type DatabaseACLChange struct {
 	DatabaseNames   []string
 	Grantees        []string // role list after TO|FROM ("PUBLIC" preserved verbatim)
 	WithGrantOption bool     // GRANT … WITH GRANT OPTION
+	GrantOptionFor  bool     // REVOKE GRANT OPTION FOR …
+	Cascade         bool     // REVOKE … CASCADE
 	GrantedBy       string   // optional explicit grantor; "" = current session role
 }
 
@@ -2764,13 +3054,12 @@ type TSDictOption struct {
 //     dictionary's existing dictinitoption, per-key remove-then-maybe-add
 //     (catalog.InMemory.AlterTSDictOptions).
 //
-// OWNER TO stays an unimplemented compat no-op (pg_dump reads dictowner from
-// the catalog row set at CREATE time), matching the ALTER TEXT SEARCH
-// CONFIGURATION precedent.
+//   - "owner": OWNER TO newowner
 type AlterTSDictStmt struct {
 	pos       int
 	DictName  ObjectName
 	Action    string
+	NewOwner  string
 	NewName   string
 	NewSchema string
 	Options   []TSDictOption // for Action == "options"
@@ -2805,10 +3094,8 @@ func (s *AlterTSDictStmt) stmtNode() {}
 //     type) or REPLACE's single-OID substitution. Reuses the Dictionaries
 //     field, same shape as "addmapping".
 //
-// OWNER TO stays an unimplemented parsed-and-discarded compat no-op — it
-// needs no dedicated parse path since pg_dump always derives it from the
-// config's cfgowner catalog column (set at CREATE time), never from a
-// separate ALTER OWNER TO statement having been replayed.
+//   - "owner": OWNER TO newowner.
+//
 // DU-002 slice 446 (M0119-0004); rename/setschema/dropmapping added as a
 // slice 446 follow-up; replacedict added as a further follow-up; altermapping
 // added as a further follow-up still.
@@ -2819,6 +3106,7 @@ type AlterTSConfigStmt struct {
 	TokenTypes   []string
 	Dictionaries []ObjectName // for Action == "addmapping" | "altermapping"
 	IfExists     bool         // for Action == "dropmapping"
+	NewOwner     string       // for Action == "owner"
 	NewName      string       // for Action == "rename"
 	NewSchema    string       // for Action == "setschema"
 	OldDict      ObjectName   // for Action == "replacedict"
@@ -2844,6 +3132,8 @@ type ParameterACLChange struct {
 	ParamNames      []string // lower-cased dotted GUC names
 	Grantees        []string // role list after TO|FROM ("PUBLIC" preserved verbatim)
 	WithGrantOption bool     // GRANT … WITH GRANT OPTION
+	GrantOptionFor  bool     // REVOKE GRANT OPTION FOR …
+	Cascade         bool     // REVOKE … CASCADE
 	GrantedBy       string   // optional explicit grantor; "" = current session role
 }
 
@@ -2911,6 +3201,7 @@ type AlterDefaultPrivilegesStmt struct {
 	Grantees []string
 	// WithGrantOption is GRANT ... WITH GRANT OPTION.
 	WithGrantOption bool
+	Cascade         bool // REVOKE ... CASCADE
 }
 
 func (s *AlterDefaultPrivilegesStmt) Pos() int { return s.pos }
@@ -2962,6 +3253,8 @@ type CommentOnStmt struct {
 	Args        []FunctionArg // routine argument signature (ObjKind=function); nil for all other kinds
 	CastSource  string        // cast source type (ObjKind=cast); resolved to castsource OID at exec time
 	CastTarget  string        // cast target type (ObjKind=cast); resolved to casttarget OID at exec time
+	ArgTypes    []string      `dump:"omitempty"` // operand types (ObjKind=operator), "none" for a missing one
+	UsingMethod string        `dump:"omitempty"` // access method of an operator class or family; language of a transform
 	Description string        // comment text; empty string = IS NULL (delete comment)
 }
 
@@ -3060,12 +3353,12 @@ type AlterDomainStmt struct {
 	// Action selects the form: "rename" | "owner" | "renameconstraint" |
 	// "addconstraint" | "dropconstraint" | "setdefault" | "dropdefault".
 	Action            string
-	NewName           string // for Action == "rename"
+	NewName           string // for Action == "rename"; the schema for "schema"
 	NewOwner          string // for Action == "owner"; "current_user" sentinel like ALTER SCHEMA
 	ConstraintName    string // for Action == "renameconstraint": the existing constraint name; also the (optional) explicit name for "addconstraint", and the target name for "dropconstraint"
 	NewConstraintName string // for Action == "renameconstraint": the new constraint name
 	CheckExpr         string   // for Action == "addconstraint": raw CHECK predicate text (e.g. "VALUE > 0"), mirrors DomainCheckClause.Expr
-	CheckInValues     []string // for Action == "addconstraint": VALUE IN (...) shortcut form, mirrors DomainCheckClause.InValues
+	NotValid          bool     // for Action == "addconstraint": existing rows are not checked
 	IfExists          bool     // for Action == "dropconstraint": IF EXISTS
 	DefaultExpr       Expr     // for Action == "setdefault": the new DEFAULT expression AST, mirrors CreateDomainStmt.Default
 }
@@ -3077,6 +3370,7 @@ func (s *AlterDomainStmt) stmtNode() {}
 type LockTableRelation struct {
 	Schema string
 	Name   string
+	Only   bool `dump:"omitempty"` // not the children
 }
 
 // LockTableStmt — `LOCK [TABLE] [ONLY] rel [, ...] [IN lock_mode MODE] [NOWAIT]`.
@@ -3533,7 +3827,7 @@ const (
 	AlterTableAddNotNull
 	// AlterIndexAttachPartition — `ALTER INDEX parent ATTACH PARTITION child`.
 	// Registers child as a partition of parent in the index partition tree.
-	// ConstraintName holds the parent index name; ChildIndexName holds the child. M0097-0023.
+	// ConstraintName holds the parent index name; ChildIndex holds the child. M0097-0023.
 	AlterIndexAttachPartition
 	// AlterIndexSetReloptions — `ALTER INDEX name SET (param = value, …)`.
 	// Merges index-level storage parameters into the index's reloptions (e.g. GIN
@@ -3670,6 +3964,16 @@ const (
 	// typed table from its originating composite type by clearing
 	// pg_class.reloftype. PG grammar gram.y's `NOT OF`; M0134-0002 C2 slice 11.
 	AlterTableDropOf
+	// AlterTableAddIdentity — `ALTER COLUMN name ADD GENERATED ... AS IDENTITY`.
+	// Column has the kind and the options.
+	AlterTableAddIdentity
+	// AlterTableSetIdentity — `ALTER COLUMN name {SET GENERATED ... | SET
+	// sequence_option | RESTART}...`. Identity has the options.
+	AlterTableSetIdentity
+	AlterTableDropIdentity
+	// AlterTableSetExpression has the expression in Column.GeneratedExpr.
+	AlterTableSetExpression
+	AlterTableDropExpression
 )
 
 // FDWOptionVerb tags one entry of an `ALTER FOREIGN TABLE ... OPTIONS (...)`
@@ -3697,13 +4001,22 @@ type FDWOptionChange struct {
 // simpler ADD [COLUMN] coldef form, and the ADD CONSTRAINT name
 // FOREIGN KEY (cols) REFERENCES table (cols) shape HammerDB TPC-H
 // uses for its post-load FK pass.
+// IdentityChange is what AlterTableSetIdentity changes.
+type IdentityChange struct {
+	Generated string // "", "always" or "default"
+	Conflict  bool   // SET GENERATED was given twice
+	Sequence  *AlterSequenceStmt
+}
+
 type AlterTableAction struct {
 	pos            int
 	Kind           AlterTableActionKind
+	Behavior       DropBehavior // DROP COLUMN
 	ConstraintName string    // optional, ADD CONSTRAINT name PRIMARY KEY …
 	Columns        []string  // populated for AddPrimaryKey + AddForeignKey (local cols)
 	IncludeColumns []string  // non-key covering columns from INCLUDE (…) for PK/UNIQUE
 	Column         ColumnDef // populated for AddColumn
+	Identity       *IdentityChange `dump:"omitempty"`
 
 	// Foreign-key extras (only populated for AddForeignKey).
 	RefTable   ObjectName
@@ -3816,9 +4129,8 @@ type AlterTableAction struct {
 	// skips instead of raising 42701 (check_for_column_name_collision,
 	// postgres/src/backend/commands/tablecmds.c:7677-7684). M0134-0002 C2.
 	IfExists bool
-	// ChildIndexName is populated for AlterIndexAttachPartition and holds
-	// the name of the child index to attach. M0097-0023.
-	ChildIndexName string
+	// ChildIndex is the index that AlterIndexAttachPartition attaches.
+	ChildIndex ObjectName
 	// DetachPartitionChild is populated for AlterTableDetachPartition and
 	// holds the child table name. M0097-0028.
 	DetachPartitionChild ObjectName
@@ -4013,6 +4325,7 @@ type CopyStmt struct {
 	Endpoint   CopyEndpoint
 	Filename   string // filename or program command, when applicable
 	Options    []CopyOption
+	Where      Expr // of COPY FROM
 }
 
 func (s *CopyStmt) Pos() int  { return s.pos }
@@ -4129,6 +4442,7 @@ type AlterFunctionStmt struct {
 	Args        []FunctionArg // nil means no arg list given (applies to all overloads)
 	IsProcedure bool
 	IsRoutine   bool   // ALTER ROUTINE: applies to both functions and procedures (M0097-0022)
+	IsAggregate bool   `dump:"omitempty"` // ALTER AGGREGATE
 	RenameTo    string // RENAME TO new_name (M0097-0022)
 	NewOwner    string // OWNER TO new_owner; "current_user" sentinel for CURRENT_USER/SESSION_USER/CURRENT_ROLE (M0097-0150)
 	NewSchema   string // SET SCHEMA new_schema (M0097-0150)
@@ -4201,9 +4515,11 @@ func (s *CreateProcedureStmt) stmtNode() {}
 // Stage B (procedure follow-up) of M0015.
 type CallStmt struct {
 	pos      int
+	NamePos  int
 	Name     ObjectName
 	Args     []Expr   // expressions for IN arguments
 	ArgNames []string // parallel to Args; non-empty when caller used name=>val syntax
+	Variadic bool     `dump:"omitempty"` // the last argument is marked VARIADIC
 	// OUT/INOUT parameter result handling deferred
 }
 
@@ -4216,10 +4532,10 @@ type DropProcedureStmt struct {
 	pos      int
 	IfExists bool
 	Name     ObjectName
-	Names    []ObjectName  // additional names for multi-name DROP (DROP PROCEDURE a, b)
+	Extras   []DropFunctionItem // the others of DROP PROCEDURE a, b
 	Args     []FunctionArg // nil when no parenthesised arg list was given
 	Behavior DropBehavior
-	ObjKind  string // "procedure" or "routine" (default "procedure")
+	ObjKind  string // "procedure", "routine" or "aggregate" (default "procedure")
 }
 
 func (s *DropProcedureStmt) Pos() int  { return s.pos }
@@ -4244,10 +4560,8 @@ type CreateTypeStmt struct {
 	IsComposite     bool
 	CompositeFields []TypeField
 	// IsRange marks `CREATE TYPE name AS RANGE (subtype = ..., ...)`. `subtype`,
-	// `multirange_type_name`, `subtype_opclass`, and `collation` are captured
-	// and applied; `canonical`/`subtype_diff` are parsed (so they don't break
-	// the statement) but not yet applied — they require pre-created shell-type
-	// + function-signature validation support goopg doesn't have yet. DU-002
+	// `multirange_type_name`, `subtype_opclass`, `subtype_diff` and `collation`
+	// are captured and applied; `canonical` is refused. DU-002
 	// (M0110-0001, slice 429 follow-up sub-item (a)).
 	IsRange bool
 	// RangeSubtype is the space-joined subtype type-name tokens as written
@@ -4267,6 +4581,9 @@ type CreateTypeStmt struct {
 	// qualification dropped). Empty means "use the subtype's own default
 	// collation" (or InvalidOid for a non-collatable subtype).
 	RangeCollationName string
+	RangeSubtypeDiff   ObjectName
+	RangeCanonical     ObjectName
+	RangeUnknownOption string // the first that CREATE TYPE does not have
 	// HasOptions marks the "base type" stub form `CREATE TYPE name (opt =
 	// val, ...)` — as opposed to the bare shell form `CREATE TYPE name;`
 	// with no parenthesized option list. PG's DefineType (typecmds.c
@@ -4277,6 +4594,17 @@ type CreateTypeStmt struct {
 	// not exist" (with a shell-first hint) if no shell is present yet, or
 	// silently fills in an existing shell. M0134-0116.
 	HasOptions bool
+	Options    []TypeOption
+}
+
+// TypeOption is one element of CREATE TYPE name (...), a DefElem.
+type TypeOption struct {
+	Pos  int
+	Name string
+	// Kind is what the value was written as: 'n' a name, 's' a string, 'i' an
+	// integer, 'f' another number, 0 no value.
+	Kind          byte
+	Schema, Value string
 }
 
 func (s *CreateTypeStmt) Pos() int  { return s.pos }
@@ -4332,17 +4660,23 @@ type AlterTypeStmt struct {
 	// AlterType changes — receive, send, typmod_in, typmod_out, analyze,
 	// subscript, storage. nil when not a SET statement.
 	SetOptions map[string]string
+
+	NewSchema string `dump:"omitempty"` // SET SCHEMA
 }
 
 // AlterTypeAttrCmd is one attribute subcommand of an ALTER TYPE statement.
 // DU-002 slice 260 (multi-subcommand ALTER TYPE).
 type AlterTypeAttrCmd struct {
+	typePos   int
 	Kind      string // "add" | "drop" | "alter"
 	Name      string // target attribute name (lowercased)
 	Type      string // ADD/ALTER: the (space-joined) new type string
 	Collation string // ADD/ALTER: optional COLLATE name (empty when none)
 	IfExists  bool   // DROP: IF EXISTS → a missing attribute is a NOTICE, not an error
 }
+
+// TypePos is the position of the type.
+func (c AlterTypeAttrCmd) TypePos() int { return c.typePos }
 
 func (s *AlterTypeStmt) Pos() int  { return s.pos }
 func (s *AlterTypeStmt) stmtNode() {}
@@ -4370,7 +4704,7 @@ type CreateDomainStmt struct {
 	// Checks holds every CHECK constraint clause in declaration order. PG records
 	// each as a separate pg_constraint row (contype='c') and pg_dump re-emits them
 	// `ORDER BY conname`. A domain may carry several CHECKs, so this replaced the
-	// former single CheckExpr/CheckName/CheckInValues fields. DU-002 slice 385
+	// former single CheckExpr/CheckName fields. DU-002 slice 385
 	// (multi-CHECK; single-CHECK was slices 96/97).
 	Checks []DomainCheckClause
 
@@ -4403,13 +4737,11 @@ func (s *CreateDomainStmt) stmtNode() {}
 
 // DomainCheckClause is one CHECK constraint parsed from a CREATE DOMAIN. Each
 // becomes a separate pg_constraint row. Name is the explicit CONSTRAINT name
-// ("" → auto-generated `<domain>_check`[N]). Exactly one of Expr / InValues is
-// set: Expr is the raw generic predicate text (e.g. `VALUE > 0`); InValues holds
-// the allowed values from the `CHECK (VALUE IN (...))` form. DU-002 slice 385.
+// ("" → auto-generated `<domain>_check`[N]). Expr is the
+// raw predicate text (e.g. `VALUE > 0`). DU-002 slice 385.
 type DomainCheckClause struct {
-	Name     string
-	Expr     string
-	InValues []string
+	Name string
+	Expr string
 }
 
 // DropDomainStmt — DROP DOMAIN [IF EXISTS] name [CASCADE|RESTRICT]. M0097-0017.

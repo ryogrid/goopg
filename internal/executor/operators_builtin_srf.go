@@ -28,6 +28,8 @@ var builtinSRFFuncs = map[string]builtinSRFFunc{
 	"pg_ls_dir":    pgLsDir,
 	"pg_stat_file": pgStatFile,
 
+	"generate_subscripts": generateSubscripts,
+
 	"pg_logical_slot_get_binary_changes":  pgLogicalSlotGetBinaryChanges,
 	"pg_logical_slot_peek_binary_changes": pgLogicalSlotPeekBinaryChanges,
 	"pg_logical_slot_get_changes":         pgLogicalSlotGetChanges,
@@ -35,10 +37,29 @@ var builtinSRFFuncs = map[string]builtinSRFFunc{
 
 	"pg_timezone_names": pgTimezoneNames,
 
+	"pg_stat_get_activity": pgStatGetActivity,
+
 	"pg_get_loaded_modules":           pgGetLoadedModules,
 	"pg_available_extensions":         pgAvailableExtensions,
 	"pg_available_extension_versions": pgAvailableExtensionVersions,
 	"pg_extension_update_paths":       pgExtensionUpdatePaths,
+}
+
+// generateSubscripts is generate_subscripts (arrayfuncs.c) in a target list.
+func generateSubscripts(_ *Context, args []Datum) ([]Row, error) {
+	lower, n, err := arrayDimension(args[0].StringValue(), args[1].Int)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]Row, n)
+	for i := range rows {
+		k := int64(i)
+		if len(args) == 3 && args[2].BoolValue() {
+			k = n - 1 - k
+		}
+		rows[i] = Row{NewIntDatum(lower + k)}
+	}
+	return rows, nil
 }
 
 // pgTimezoneNames is datetime.c pg_timezone_names(): every zone of the tz
@@ -60,12 +81,14 @@ func pgTimezoneNames(_ *Context, _ []Datum) ([]Row, error) {
 
 // builtinSRFNotStrict names the functions whose NULL arguments are
 // meaningful (proisstrict = false): the slot-changes functions take NULL
-// upto_lsn / upto_nchanges for "no limit".
+// upto_lsn / upto_nchanges for "no limit", pg_stat_get_activity a NULL pid for
+// all backends.
 var builtinSRFNotStrict = map[string]bool{
 	"pg_logical_slot_get_binary_changes":  true,
 	"pg_logical_slot_peek_binary_changes": true,
 	"pg_logical_slot_get_changes":         true,
 	"pg_logical_slot_peek_changes":        true,
+	"pg_stat_get_activity":                true,
 }
 
 type builtinSRFScanOp struct {
@@ -291,8 +314,7 @@ func pgStatFile(ctx *Context, args []Datum) ([]Row, error) {
 	mtime := fi.ModTime().Truncate(time.Second)
 	atime, ctime := mtime, mtime
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		atime = time.Unix(st.Atim.Sec, 0)
-		ctime = time.Unix(st.Ctim.Sec, 0)
+		atime, ctime = statTimes(st)
 	}
 	return []Row{{
 		NewIntDatum(fi.Size()),

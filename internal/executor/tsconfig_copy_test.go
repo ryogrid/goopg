@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -65,7 +66,7 @@ func TestCreateTSConfigCopy(t *testing.T) {
 		t.Fatal("copy must allocate a distinct OID, not alias the source")
 	}
 
-	want := []uint32{userDictOID, catalog.BuiltinTSDictOID["simple"]}
+	want := []uint32{userDictOID, simpleTSDictOID}
 	got := mappingDictOIDs(im, "ts_copy_dst", "asciiword")
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Errorf("asciiword mapping DictOIDs = %v, want %v (copied)", got, want)
@@ -105,12 +106,11 @@ func TestCreateTSConfigCopy(t *testing.T) {
 	}
 }
 
-// TestCreateTSConfigCopyBuiltinLanguage guards the M0134-0068 fallback: real
-// PG's initdb seeds one pg_ts_config row per snowball language (`english`,
-// etc. — postgres/src/backend/snowball/snowball_create.sql), which goopg does
-// not model, so `COPY = english` must not 42704 like an unknown user
-// configuration. drop_if_exists.sql relies on `CREATE TEXT SEARCH
-// CONFIGURATION test_tsconfig_exists (COPY=english)` succeeding.
+// simpleTSDictOID is the OID of the dictionary simple in pg_ts_dict.dat.
+const simpleTSDictOID = 3765
+
+// TestCreateTSConfigCopyBuiltinLanguage: a copy of english has its mappings. (Before
+// goopg had text search the copy was empty.)
 func TestCreateTSConfigCopyBuiltinLanguage(t *testing.T) {
 	ctx, cat, cleanup := newDDLFixture(t)
 	defer cleanup()
@@ -133,11 +133,11 @@ func TestCreateTSConfigCopyBuiltinLanguage(t *testing.T) {
 	if xCfg == nil {
 		t.Fatal("expected configuration x to exist")
 	}
-	if xCfg.Parser != catalog.BuiltinTSParserOID["default"] {
-		t.Errorf("x.Parser = %d, want default parser %d", xCfg.Parser, catalog.BuiltinTSParserOID["default"])
+	if xCfg.Parser != catalog.DefaultTSParserOID {
+		t.Errorf("x.Parser = %d, want default parser %d", xCfg.Parser, catalog.DefaultTSParserOID)
 	}
-	if len(xCfg.Mappings) != 0 {
-		t.Errorf("x.Mappings = %v, want empty (no snowball stemming modeled)", xCfg.Mappings)
+	if len(xCfg.Mappings) != 19 || !slices.Equal(xCfg.Mappings[0].DictOIDs, []uint32{13227}) {
+		t.Errorf("x.Mappings = %v, want the 19 of english, the first with english_stem", xCfg.Mappings)
 	}
 
 	if err := runDDL(t, ctx, `DROP TEXT SEARCH CONFIGURATION x`); err != nil {

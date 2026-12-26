@@ -102,7 +102,7 @@ func descendSysBtreeToLeaf(ctx *Context, rel storage.RelFileNode, rootBlk uint32
 		// high key (P_HIKEY). Subsequent slots hold real (key, child)
 		// pairs; pick the last slot whose key is ≤ newKey.
 		first := firstDataSlot(page)
-		raw1, err := storage.PageGetItemRawNoCopy(page, first)
+		raw1, err := storage.PageGetItemRawAllowDeadNoCopy(page, first)
 		if err != nil {
 			slot.Unlock()
 			ctx.Pool.Unpin(slot)
@@ -110,7 +110,7 @@ func descendSysBtreeToLeaf(ctx *Context, rel storage.RelFileNode, rootBlk uint32
 		}
 		next := decodeChildFromTID(raw1)
 		for i := first + 1; i <= uint16(count); i++ {
-			raw, err := storage.PageGetItemRawNoCopy(page, i)
+			raw, err := storage.PageGetItemRawAllowDeadNoCopy(page, i)
 			if err != nil {
 				slot.Unlock()
 				ctx.Pool.Unpin(slot)
@@ -151,7 +151,7 @@ func collectAllLeafTuples(ctx *Context, rel storage.RelFileNode, rootBlk uint32,
 		// The leftmost page of a level is not rightmost once the level
 		// has siblings: its slot 1 is then the high key.
 		first := firstDataSlot(page)
-		raw, err := storage.PageGetItemRawNoCopy(page, first)
+		raw, err := storage.PageGetItemRawAllowDeadNoCopy(page, first)
 		if err != nil {
 			slot.Unlock()
 			ctx.Pool.Unpin(slot)
@@ -182,7 +182,7 @@ func collectAllLeafTuples(ctx *Context, rel storage.RelFileNode, rootBlk uint32,
 			startSlot = 2 // skip P_HIKEY
 		}
 		for i := startSlot; i <= uint16(count); i++ {
-			raw, err := storage.PageGetItemRawNoCopy(page, i)
+			raw, err := storage.PageGetItemRawAllowDeadNoCopy(page, i)
 			if err != nil {
 				slot.Unlock()
 				ctx.Pool.Unpin(slot)
@@ -252,6 +252,9 @@ func buildBulkSysBtreeLayout(sortedTuples [][]byte, tupleSize int, nkeyatts uint
 			break
 		}
 		end := pos + maxPerNonRM
+		if len(SysBtreePivot(sortedTuples[end-1], sortedTuples[end], nkeyatts)) > leafPayloadBytes-maxPerNonRM*bytesPerSlot-4 {
+			end--
+		}
 		leafGroups = append(leafGroups, sortedTuples[pos:end])
 		pos = end
 	}
@@ -269,7 +272,7 @@ func buildBulkSysBtreeLayout(sortedTuples [][]byte, tupleSize int, nkeyatts uint
 		}
 		var highKey []byte
 		if !isRightmost {
-			highKey = buildSysBtreeLeafHighKey(leafGroups[li+1][0], nkeyatts)
+			highKey = SysBtreePivot(group[len(group)-1], leafGroups[li+1][0], nkeyatts)
 		}
 		page, err := buildSysBtreeLeafPage(group, highKey, prev, next, false)
 		if err != nil {
@@ -289,10 +292,11 @@ func assembleSysBtreeLevels(leaves [][]byte, leafGroups [][][]byte, nkeyatts uin
 	for li := range leaves {
 		children[li] = sysBtreeLevelChild{block: uint32(li + 1)}
 		if li > 0 {
-			children[li].lowKey = leafGroups[li][0]
+			left := leafGroups[li-1]
+			children[li].lowKey = SysBtreePivot(left[len(left)-1], leafGroups[li][0], nkeyatts)
 		}
 	}
-	internal, rootBlock, level, err := layoutSysBtreeInternalLevels(children, uint32(nLeaves+1), nkeyatts)
+	internal, rootBlock, level, err := layoutSysBtreeInternalLevels(children, uint32(nLeaves+1))
 	if err != nil {
 		return nil, fmt.Errorf("%s: internal levels: %w", what, err)
 	}
@@ -376,6 +380,10 @@ func buildBulkSysBtreeLayoutVariable(sortedTuples [][]byte, nkeyatts uint16) ([]
 			return nil, fmt.Errorf("bulk layout (variable): tuple %d (size=%d) does not fit on a leaf (budget=%d)",
 				pos, len(sortedTuples[pos]), budget)
 		}
+		// A heap TID in the high key may need more than the reservation.
+		if end-pos > 1 && used+len(SysBtreePivot(sortedTuples[end-1], sortedTuples[end], nkeyatts))+4 > leafPayload {
+			end--
+		}
 		leafGroups = append(leafGroups, sortedTuples[pos:end])
 		pos = end
 	}
@@ -394,7 +402,7 @@ func buildBulkSysBtreeLayoutVariable(sortedTuples [][]byte, nkeyatts uint16) ([]
 		}
 		var highKey []byte
 		if !isRightmost {
-			highKey = buildSysBtreeLeafHighKey(leafGroups[li+1][0], nkeyatts)
+			highKey = SysBtreePivot(group[len(group)-1], leafGroups[li+1][0], nkeyatts)
 		}
 		page, err := buildSysBtreeLeafPage(group, highKey, prev, next, false)
 		if err != nil {
@@ -465,6 +473,11 @@ func rebuildSysBtreeWithNewEntry(ctx *Context, indexOID uint32, rel storage.RelF
 	if err != nil {
 		return fmt.Errorf("rebuild: bulk-build: %w", err)
 	}
+	return overwriteSysBtree(ctx, rel, imageBytes)
+}
+
+// overwriteSysBtree replaces the pages of a catalog btree with imageBytes.
+func overwriteSysBtree(ctx *Context, rel storage.RelFileNode, imageBytes []byte) error {
 	nPages := len(imageBytes) / storage.BlockSize
 	if nPages*storage.BlockSize != len(imageBytes) {
 		return fmt.Errorf("rebuild: image size %d not page-aligned", len(imageBytes))
@@ -554,10 +567,9 @@ func insertIntoExistingLeaf(ctx *Context, indexOID uint32, rel storage.RelFileNo
 	if hasHighKey {
 		dataStart = 2
 	}
-	newKey := indexTuple[sysIndexTupleHoff:]
 	insertSlot := uint16(count + 1)
 	for i := dataStart; i <= uint16(count); i++ {
-		raw, err := storage.PageGetItemRawNoCopy(page, i)
+		raw, err := storage.PageGetItemRawAllowDeadNoCopy(page, i)
 		if err != nil {
 			slot.Unlock()
 			ctx.Pool.Unpin(slot)
@@ -566,13 +578,12 @@ func insertIntoExistingLeaf(ctx *Context, indexOID uint32, rel storage.RelFileNo
 		if len(raw) <= sysIndexTupleHoff {
 			continue
 		}
-		existingKey := raw[sysIndexTupleHoff:]
-		if cmp(newKey, existingKey) < 0 {
+		if cmpSysBtreeLeaf(indexTuple, raw, cmp) < 0 {
 			insertSlot = i
 			break
 		}
 	}
-	if _, err := storage.PageInsertItemRawAt(page, insertSlot, indexTuple); err != nil {
+	if err := insertSysTupleAt(page, dataStart, insertSlot, indexTuple, cmp); err != nil {
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
 		return err

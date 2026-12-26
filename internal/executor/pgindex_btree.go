@@ -2,8 +2,6 @@ package executor
 
 import (
 	"fmt"
-	"sort"
-	"strings"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
@@ -382,15 +380,19 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 	if desc == nil {
 		return encodeCompositeBTreeKeyWithExprs(ctx, row, cols, keyExprs, pos)
 	}
-	keyCols := pgIndexKeyColumns(idx)
-	if len(keyCols) != desc.NKeyAtts() || len(cols) != len(keyCols) {
+	keyCols := cols
+	if indexHasExprKey(idx) {
+		keyCols = pgIndexKeyColumns(idx)
+	}
+	if len(keyCols) != desc.NKeyAtts() || len(cols) != len(keyCols) || len(cols) != len(idx.Columns) {
 		return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 			"indexBuildEntryKey: index %q: %d build columns / %d resolved key columns / %d descriptor attributes",
 			idx.Name, len(cols), len(keyCols), desc.NKeyAtts())}
 	}
-	vals := make([]Datum, len(keyCols))
+	var valBuf [4]Datum
+	vals := append(valBuf[:0], make([]Datum, len(keyCols))...)
 	for i, col := range keyCols {
-		if i < len(idx.Columns) && idx.Columns[i] == "" {
+		if idx.Columns[i] == "" {
 			// An expression key (expression_index_tuple_keys): evaluate it
 			// over the row, as FormIndexDatum does (M0148-0001c3a8).
 			var e optimizer.Expr
@@ -423,10 +425,10 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 		// The build's own column list and the descriptor's must be the same
 		// columns in the same order, or the key would describe a different
 		// index than the tree it is inserted into.
-		if cols[i] == nil || cols[i].Name != col.Name {
+		if cols[i] == nil || cols[i].Name != idx.Columns[i] {
 			return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 				"indexBuildEntryKey: index %q: build key column %d is %q, index key attribute %d is %q",
-				idx.Name, i+1, columnNameOrEmpty(cols[i]), i+1, col.Name)}
+				idx.Name, i+1, columnNameOrEmpty(cols[i]), i+1, idx.Columns[i])}
 		}
 		if col.Ordinal < 0 || col.Ordinal >= len(row) {
 			return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
@@ -506,7 +508,9 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 	// A row outside a partial arbiter's predicate is not in that index: it
 	// cannot conflict there (ExecCheckIndexConstraints skips the index) and
 	// files no entry — the nil key's existing meaning (M0148-0001c3).
-	if !indexPredicateAdmits(ctx, oc.ArbiterIndex, tbl, tbl.Columns, row) {
+	if ok, err := partialIndexAdmits(ctx, oc.ArbiterIndex, tbl, tbl.Columns, row); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, nil
 	}
 	idx := oc.ArbiterIndex
@@ -551,7 +555,7 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 				"arbiterKey: index %q: arbiter column %d has ordinal %d on a %d-column table / %d-column row",
 				idx.Name, i+1, ord, len(tbl.Columns), len(row))}
 		}
-		if !strings.EqualFold(tbl.Columns[ord].Name, keyCols[i].Name) {
+		if tbl.Columns[ord].Name != keyCols[i].Name {
 			return nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 				"arbiterKey: index %q: arbiter column %d is %q, index key attribute %d is %q",
 				idx.Name, i+1, tbl.Columns[ord].Name, i+1, keyCols[i].Name)}
@@ -603,19 +607,8 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 // are all distinct. The caller can use entries[result].KeyDesc to render PG's
 // "Key (…)=(…) is duplicated." DETAIL. M0134-0002 C3 slice 2.
 func sortBuildEntriesFindDuplicate(desc *nbtree.PGIndexKeyDesc, entries []nbtree.BulkEntry) int {
-	cmp := func(a, b []byte) int { return nbtree.CompareKeys(a, b) }
 	dup := func(a, b []byte) bool { return nbtree.CompareKeys(a, b) == 0 }
 	if desc != nil {
-		cmp = func(a, b []byte) int {
-			res, err := nbtree.ComparePGIndexTuples(desc, a, b)
-			if err != nil {
-				// Same total-order fallback indexFormat.compare makes: a sort
-				// predicate has nowhere to put an error, and an intransitive
-				// one is worse than a wrong one.
-				return nbtree.CompareKeys(a, b)
-			}
-			return res
-		}
 		dup = func(a, b []byte) bool {
 			res, err := nbtree.ComparePGIndexTupleKeyAttrs(desc, a, b)
 			if err != nil {
@@ -624,7 +617,7 @@ func sortBuildEntriesFindDuplicate(desc *nbtree.PGIndexKeyDesc, entries []nbtree
 			return res == 0
 		}
 	}
-	sort.SliceStable(entries, func(i, j int) bool { return cmp(entries[i].Key, entries[j].Key) < 0 })
+	nbtree.SortBulkEntries(desc, entries)
 	for i := 1; i < len(entries); i++ {
 		if dup(entries[i].Key, entries[i-1].Key) {
 			return i
@@ -662,6 +655,56 @@ func indexBTreeOptions(ctx *Context, idx *catalog.Index) nbtree.Options {
 	return opts
 }
 
+// indexAllEqualImage is _bt_allequalimage: whether keys that are equal are the
+// same bytes too, so that one of them can stand for all in a posting list. Of
+// the key types that goopg indexes, those named here have no btequalimage.
+func (ctx *Context) indexAllEqualImage(idx *catalog.Index) bool {
+	if idx == nil {
+		return true
+	}
+	if len(idx.IncludeColumns) > 0 {
+		return false
+	}
+	im, _ := underlyingInMemory(ctx.Catalog)
+	for i, name := range idx.Columns {
+		var col *catalog.Column
+		if name == "" {
+			col, _, _ = pgIndexExprKey(idx, i)
+		} else {
+			col = findColumnByName(idx.Table, name)
+		}
+		if col == nil || col.Type.IsArray {
+			return false
+		}
+		typ := col.Type.Name
+		if isNumericType(typ) || isFloat8Type(typ) || isIntervalTypeName(typ) || typ == "jsonb" {
+			return false
+		}
+		if !isSupportedBTreeKeyType(typ) {
+			if im == nil {
+				return false
+			}
+			if _, enum := im.LookupEnum(typ); !enum {
+				return false
+			}
+		}
+		if i < len(idx.ColOpClasses) && idx.ColOpClasses[i] != "" &&
+			ctx.Catalog.ResolveIndexColumnOpclassOID(idx.ColOpClasses[i], typ, catalog.AccessMethodOIDByName(idx.Method)) >= catalog.FirstUserOID {
+			return false
+		}
+		coll := col.Collation
+		if i < len(idx.ColCollations) && idx.ColCollations[i] != "" {
+			coll = idx.ColCollations[i]
+		}
+		if coll != "" && im != nil {
+			if c, ok := im.CollationAttrsByName(coll, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); ok && !c.Deterministic {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // openIndexBTree opens the btree backing a catalog index. It replaces the
 // engine's direct `btree.Open(ctx.Pool, idxRel)` calls: idxRel alone cannot
 // name a descriptor, idx can.
@@ -671,6 +714,10 @@ func indexBTreeOptions(ctx *Context, idx *catalog.Index) nbtree.Options {
 // REINDEX CONCURRENTLY builds into a shadow relfile that carries the same key
 // shape as the index it will replace.
 func openIndexBTree(ctx *Context, idx *catalog.Index, idxRel storage.RelFileNode) (*nbtree.BTree, error) {
+	// The new file REINDEX fills is in order.
+	if idx != nil && idx.Order != nil && idxRel == ctx.Catalog.IndexRelFileNode(idx) && idx.Order.Wrong() {
+		return nil, misorderedIndexError(idx)
+	}
 	return nbtree.OpenWithOptions(ctx.Pool, idxRel, indexBTreeOptions(ctx, idx))
 }
 
@@ -680,10 +727,16 @@ func openIndexBTree(ctx *Context, idx *catalog.Index, idxRel storage.RelFileNode
 func createIndexBTree(ctx *Context, idx *catalog.Index, idxRel storage.RelFileNode) (*nbtree.BTree, error) {
 	opts := indexBTreeOptions(ctx, idx)
 	opts.CreateXID = ctx.Tx.XID
+	opts.NoDedup = !ctx.indexAllEqualImage(idx)
 	markIndexUnlogged(ctx, idx, idxRel)
 	bt, err := nbtree.CreateWithOptions(ctx.Pool, idxRel, opts)
 	if err == nil {
 		err = buildEmptyIndexInitFork(ctx, idx, idxRel, opts)
+	}
+	if err == nil && idx != nil && idx.Order != nil {
+		order := idx.Order
+		recordCatalogUndo(ctx, func() { idx.Order = order })
+		idx.Order = nil
 	}
 	return bt, err
 }
@@ -726,9 +779,11 @@ func buildEmptyIndexInitFork(ctx *Context, idx *catalog.Index, idxRel storage.Re
 // REINDEX), installing the key descriptor so the build's own sort and the
 // later readers agree on the ordering — the one place where disagreeing would
 // produce a tree that is wrong from birth rather than wrong on the next write.
-func bulkCreateIndexBTree(ctx *Context, idx *catalog.Index, idxRel storage.RelFileNode, entries []nbtree.BulkEntry) (*nbtree.BTree, error) {
+func bulkCreateIndexBTree(ctx *Context, idx *catalog.Index, idxRel storage.RelFileNode, entries []nbtree.BulkEntry, distinct bool) (*nbtree.BTree, error) {
 	opts := indexBTreeOptions(ctx, idx)
+	opts.Distinct = distinct
 	opts.CreateXID = ctx.Tx.XID
+	opts.NoDedup = !ctx.indexAllEqualImage(idx)
 	markIndexUnlogged(ctx, idx, idxRel)
 	bt, err := nbtree.BulkCreateWithOptions(ctx.Pool, idxRel, entries, opts)
 	if err == nil {

@@ -74,6 +74,10 @@ func assertCorrelatedInKeepsBothConjuncts(t *testing.T, sql string) {
 	if j.LeftKey != nil {
 		conj++
 	}
+	// Or the class {x, y, z} has one of them at the join and y = z at the scan.
+	if f, ok := j.Right.(*Filter); ok && conj == 1 {
+		count(f.Predicate)
+	}
 	if conj < 2 {
 		t.Fatalf("semi join carries %d conjunct(s), want the IN equality AND the correlation qual: %s",
 			conj, planString(node))
@@ -90,7 +94,28 @@ func TestUnnestCorrelatedIn_RejectsOperandNotCorrelationColumn(t *testing.T) {
 // the operand's own column (`z = t1.x`) while the subquery SELECTs a
 // different column (`y`). Folding the correlation into a tautology would
 // silently match on `x = y` alone — wrong whenever a t2 row has y = x but
-// z != x — so the semi join must keep `z = t1.x` beside the IN equality.
+// z != x. As in PostgreSQL the equivalence class {x, y, z} puts `y = z` on the
+// scan of t2 and leaves one equality to the join.
 func TestUnnestCorrelatedIn_RejectsSelectNotCorrelationColumn(t *testing.T) {
-	assertCorrelatedInKeepsBothConjuncts(t, "SELECT x FROM t1 WHERE x IN (SELECT y FROM t2 WHERE z = t1.x)")
+	node, err := Plan(parseOne(t, "SELECT x FROM t1 WHERE x IN (SELECT y FROM t2 WHERE z = t1.x)"), threeColCorrelationCatalog(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := findFirstJoinByType(node, JoinTypeSemi)
+	if j == nil {
+		t.Fatalf("IN is not a semi join: %s", planString(node))
+	}
+	names := map[string]bool{}
+	if f, ok := j.Right.(*Filter); ok {
+		if eq, ok := f.Predicate.(*BinaryOp); ok && eq.Op == parser.OpEq {
+			for _, side := range []Expr{eq.Left, eq.Right} {
+				if c, ok := side.(*ColumnRef); ok {
+					names[c.Name] = true
+				}
+			}
+		}
+	}
+	if len(names) != 2 || !names["y"] || !names["z"] || j.Predicate == nil && j.LeftKey == nil {
+		t.Fatalf("want y = z on t2 and an equality with t1.x in the join: %s", planString(node))
+	}
 }

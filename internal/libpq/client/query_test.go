@@ -86,7 +86,7 @@ func TestSimpleQuery(t *testing.T) {
 		t.Errorf("result %+v", r)
 	}
 	if string(r.Value(0, 1)) != "x" || r.Value(1, 0) != nil || r.Value(1, 1) == nil || len(r.Value(1, 1)) != 0 || len(r.Row(1)) != 2 {
-		t.Errorf("cells %q: NULL is nil, the empty string is not", r.cells)
+		t.Errorf("cells %q: NULL is nil, the empty string is not", r.rows)
 	}
 	if r := get(t, c); r.Status != CommandOK || r.RowsAffected() != 7 {
 		t.Errorf("second result %+v", r)
@@ -544,5 +544,37 @@ func TestStringHidesSecrets(t *testing.T) {
 	c.pid = 5
 	if s := fmt.Sprintf("%v %+v %#v", c, c, c); strings.Contains(s, "hunter2") || !strings.Contains(s, "pid 5") {
 		t.Error(s)
+	}
+}
+
+func TestSendQueryAhead(t *testing.T) {
+	c := connectTo(t, func(s *fakeSession) {
+		s.recv()
+		s.recv()
+		s.raw(msg('E', errorBody("ERROR", "42601", "bad")) + msg('Z', "T") + complete("FETCH 0") + readyIdle)
+	})
+	if c.SendQueryAhead("FETCH") == nil {
+		t.Error("sent ahead without a command in progress")
+	}
+	send(t, c.SendQuery("DECLARE"))
+	send(t, c.SendQueryAhead("FETCH"))
+	if c.NextCommand() {
+		t.Error("the first command is not finished")
+	}
+	r, err := c.GetResultLast(testContext(t))
+	if err != nil || r.Status != FatalError || r.Err.SQLState != "42601" {
+		t.Fatalf("first command: %+v, %v", r, err)
+	}
+	if c.TransactionStatus() != TxActive || c.SendQuery("SELECT") == nil {
+		t.Error("the second command is in progress")
+	}
+	if !c.NextCommand() || c.NextCommand() {
+		t.Error("there is one more command")
+	}
+	if r, err = c.GetResultLast(testContext(t)); err != nil || r.Status != CommandOK || r.Tag != "FETCH 0" {
+		t.Errorf("second command: %+v, %v", r, err)
+	}
+	if c.TransactionStatus() != TxIdle || c.NextCommand() {
+		t.Error("nothing is left")
 	}
 }

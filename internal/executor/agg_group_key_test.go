@@ -10,7 +10,7 @@ import (
 // TestAppendGroupKeyMatchesSetGroupKey pins the allocation-free group key
 // (M0122-0012) to the string path it replaced in the hashed grouping loop:
 // datumKey per column, with bpchar padding stripped by trimStringDatum where
-// gkTrims says so, joined by setGroupKey. The bytes must be identical: they
+// gkForms says so, joined by setGroupKey. The bytes must be identical: they
 // are the group map's keys and the emission order's sort keys.
 func TestAppendGroupKeyMatchesSetGroupKey(t *testing.T) {
 	rng := rand.New(rand.NewSource(122012))
@@ -43,11 +43,11 @@ func TestAppendGroupKeyMatchesSetGroupKey(t *testing.T) {
 	}
 	sets := [][]int{nil, {0}, {1}, {0, 1}, {2, 0}, {0, 1, 2, 3}}
 	for trial := 0; trial < 3000; trial++ {
-		o := &aggregateOp{gkTrims: []bool{rng.Intn(2) == 0, rng.Intn(2) == 0, false, true}}
+		o := &aggregateOp{gkForms: keyForms{{trim: rng.Intn(2) == 0}, {trim: rng.Intn(2) == 0}, {}, {trim: true}}}
 		vals := Row{pick(), pick(), pick(), pick()}
 		keys := make([]string, len(vals))
 		for i, v := range vals {
-			if o.gkTrims[i] {
+			if o.gkForms[i].trim {
 				v = trimStringDatum(v)
 			}
 			keys[i] = datumKey(v)
@@ -74,7 +74,7 @@ func TestAppendGroupKeyMatchesSetGroupKey(t *testing.T) {
 // parts through appendGroupColKey and a reused buffer (sameSortedGroup),
 // instead of building evalGroupExprs' per-column datumKey strings for every
 // row. Each column's key must be exactly the part evalGroupExprs built
-// (datumKey, after trimStringDatum where gkTrims is set), and the group
+// (datumKey, after trimStringDatum where gkForms is set), and the group
 // decision must be sameGroupKey's, over the value kinds a group key takes —
 // NULL, bool, int, numeric, big numeric, padded and empty strings, bytes,
 // time, interval — with close pairs (equal after trimming, different kinds)
@@ -109,7 +109,7 @@ func TestSameSortedGroupMatchesSameGroupKey(t *testing.T) {
 	parts := func(o *aggregateOp, vals Row) []string {
 		keys := make([]string, len(vals))
 		for i, v := range vals {
-			if o.gkTrims[i] {
+			if o.gkForms[i].trim {
 				v = trimStringDatum(v)
 			}
 			keys[i] = datumKey(v)
@@ -118,7 +118,7 @@ func TestSameSortedGroupMatchesSameGroupKey(t *testing.T) {
 	}
 	same, differ := 0, 0
 	for trial := 0; trial < 5000; trial++ {
-		o := &aggregateOp{gkTrims: []bool{rng.Intn(2) == 0, rng.Intn(2) == 0, true}}
+		o := &aggregateOp{gkForms: keyForms{{trim: rng.Intn(2) == 0}, {trim: rng.Intn(2) == 0}, {trim: true}}}
 		cur, row := Row{pick(), pick(), pick()}, Row{pick(), pick(), pick()}
 		if rng.Intn(3) == 0 {
 			copy(row, cur)
@@ -126,7 +126,7 @@ func TestSameSortedGroupMatchesSameGroupKey(t *testing.T) {
 		curParts, rowParts := parts(o, cur), parts(o, row)
 		for i, v := range row {
 			if got := string(o.appendGroupColKey(nil, i, v)); got != rowParts[i] {
-				t.Fatalf("column %d value %v trim=%v: appendGroupColKey %q, evalGroupExprs part %q", i, v, o.gkTrims[i], got, rowParts[i])
+				t.Fatalf("column %d value %v trim=%v: appendGroupColKey %q, evalGroupExprs part %q", i, v, o.gkForms[i], got, rowParts[i])
 			}
 		}
 		// The group's parts as nextSorted keeps them: one buffer, per-column
@@ -138,7 +138,7 @@ func TestSameSortedGroupMatchesSameGroupKey(t *testing.T) {
 		}
 		want := sameGroupKey(curParts, rowParts)
 		if got := o.sameSortedGroup(row); got != want {
-			t.Fatalf("cur %v row %v trims %v: sameSortedGroup %v, sameGroupKey %v", cur, row, o.gkTrims, got, want)
+			t.Fatalf("cur %v row %v trims %v: sameSortedGroup %v, sameGroupKey %v", cur, row, o.gkForms, got, want)
 		}
 		if want {
 			same++

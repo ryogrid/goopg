@@ -1,0 +1,37 @@
+create schema sy; create schema os; set search_path = sy;
+create function os.pl(int, int) returns int language plpgsql immutable as 'begin return $1 + 10 * $2; end';
+create operator os.|+| (function = os.pl, leftarg = int, rightarg = int);
+create function os.gtx(int, int) returns bool language plpgsql immutable as 'begin return $1 > $2 + 5; end';
+create operator os.>>> (function = os.gtx, leftarg = int, rightarg = int);
+create function os.neg(int) returns int language plpgsql immutable as 'begin return -$1 * 2; end';
+create operator os.~~! (function = os.neg, rightarg = int);
+create function os.vol(int, int) returns int language plpgsql volatile as 'begin return $1; end';
+create operator os.??? (function = os.vol, leftarg = int, rightarg = int);
+set search_path = sy, os;
+create table g (a int, b int, c int generated always as (a |+| b) stored, d int generated always as (~~! a) stored);  insert into g(a,b) values (1,2),(3,4); update g set a = 5 where b = 4 returning *; select * from g order by a;
+create table gx (a int, c int generated always as (a ??? 1) stored);
+
+create table gz (a int, c int check (a |+| 1 > 5));
+alter table g add column e int generated always as (b |+| a) stored; select a, e from g order by a; alter table g alter column e set expression as (b |+| 1); select a, e from g order by a;
+create index gi on g ((a |+| b)); create unique index gu on g ((~~! a), b) where a >>> 0; insert into g(a,b) values (6,1); insert into g(a,b) values (7,1); insert into g(a,b) values (6,1); insert into g(a,b) values (1,2);
+create index gv on g ((a ??? b)); create index gw on g (a) where (a ??? b) > 1;
+select a from g where a |+| b = 21 order by a; set enable_seqscan = off; select a from g where a |+| b = 21 order by a; reset enable_seqscan;
+set search_path = sy;
+select pg_get_indexdef('gi'::regclass); select pg_get_indexdef('gu'::regclass); 
+insert into g(a,b) values (8,8) returning *; update g set b = 9 where a = 8 returning *; insert into g(a,b) values (6,1);
+set search_path = sy, os;
+select pg_get_indexdef('gi'::regclass); select pg_get_indexdef('gu'::regclass);
+create table p (a int, b int) partition by range ((a |+| b)); create table p1 partition of p for values from (0) to (50); create table p2 partition of p for values from (50) to (100); insert into p values (1,2),(1,6); insert into p values (1,20); select tableoid::regclass, * from p order by 1; update p set b = 7 where b = 2 returning tableoid::regclass, *; select pg_get_partkeydef('p'::regclass);
+explain (costs off) select * from p where a |+| b = 21; select * from p where a |+| b = 71 order by 1;
+create table h (a int) partition by hash ((~~! a)); create table h0 partition of h for values with (modulus 1, remainder 0); insert into h values (1); select * from h; create table l (a int, b int) partition by list ((a |+| b)); create table l1 partition of l for values in (11); insert into l values (1,1); insert into l values (1,2);
+create table px (a int) partition by range ((a ??? 1));
+create statistics st on (a |+| b), a from g; select pg_get_statisticsobjdef(oid) from pg_statistic_ext where stxname = 'st';
+alter table g drop column e; create table lk (like g including generated); insert into lk(a,b) values (1,1) returning *; \d lk
+drop operator |+| (int, int); drop operator os.~~! (none, int); drop function os.gtx(int, int);
+alter operator |+| (int, int) set schema sy; insert into g(a,b) values (9,9) returning *; select a from g where a |+| b = 99;
+insert into g(a,b) values (20,1) on conflict ((~~! a), b) where a >>> 0 do nothing returning a; insert into g(a,b) values (20,1) on conflict ((~~! a), b) where a >>> 0 do update set b = 3 returning a, b;
+alter table g alter a type bigint; alter table p alter a type bigint; reindex table g; vacuum full g; select a, c, d from g order by a, b;
+drop operator |+| (int, int) cascade; select * from g order by a, b limit 2;
+create operator os.|+| (function = os.pl, leftarg = int, rightarg = int); create table ck (a int check (a >>> 1), b int default 1 |+| 2); insert into ck values (9), (3); insert into ck values (9) returning *; create view v as select a, a |+| 1 as x from ck where a >>> 0; select * from v; alter operator os.>>> (int, int) set schema sy; insert into ck values (10); insert into ck values (2); select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'ck'::regclass; alter schema os rename to os2; select * from v; set search_path = sy, os2; select pg_get_viewdef('v'::regclass);
+drop operator >>> (int, int);
+set client_min_messages = error; drop schema sy, os2 cascade; select count(*) from pg_operator where oprname in ('|+|', '>>>', '~~!');

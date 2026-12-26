@@ -1,0 +1,54 @@
+create table t(id int, x bytea, i interval, n int generated always as (length(x)) stored, h interval(0), y interval year to month);
+CREATE TABLE
+insert into t(id,x,i,h,y) values (1,'\x01','1 mon -1 day 2:00','1.6 sec','13 months'), (2,'a\\b','P1D','-1 sec','2-1') returning *, length(x), t::text as row;
+ id |    x     |            i            | n |     h     |       y       | length |                               row                               
+----+----------+-------------------------+---+-----------+---------------+--------+-----------------------------------------------------------------
+  1 | \x01     | 1 mon -1 days +02:00:00 | 1 | 00:00:02  | 1 year 1 mon  |      1 | (1,"\\x01","1 mon -1 days +02:00:00",1,00:00:02,"1 year 1 mon")
+  2 | \x615c62 | 1 day                   | 3 | -00:00:01 | 2 years 1 mon |      3 | (2,"\\x615c62","1 day",3,-00:00:01,"2 years 1 mon")
+(2 rows)
+
+INSERT 0 2
+insert into t(id,x,i) select 3, '\x0203', '@ 1 hour ago' returning *;
+ id |   x    |     i     | n | h | y 
+----+--------+-----------+---+---+---
+  3 | \x0203 | -01:00:00 | 2 |   | 
+(1 row)
+
+INSERT 0 1
+update t set x = 'ab', i = '1 day 25:00' returning *;
+ id |   x    |       i        | n |     h     |       y       
+----+--------+----------------+---+-----------+---------------
+  1 | \x6162 | 1 day 25:00:00 | 2 | 00:00:02  | 1 year 1 mon
+  2 | \x6162 | 1 day 25:00:00 | 2 | -00:00:01 | 2 years 1 mon
+  3 | \x6162 | 1 day 25:00:00 | 2 |           | 
+(3 rows)
+
+UPDATE 3
+set intervalstyle = 'iso_8601'; insert into t(id,i) values (5,'-1:00') returning *;
+SET
+ id | x |   i   | n | h | y 
+----+---+-------+---+---+---
+  5 |   | PT-1H |   |   | 
+(1 row)
+
+INSERT 0 1
+insert into t(id,x) values (6,'\x0'); insert into t(id,x) values (6,'a\b');
+ERROR:  invalid hexadecimal data: odd number of digits
+LINE 1: insert into t(id,x) values (6,'\x0');
+                                      ^
+ERROR:  invalid input syntax for type bytea
+LINE 1: insert into t(id,x) values (6,'a\b');
+                                      ^
+insert into t(id,i) values (6,'nope');
+ERROR:  invalid input syntax for type interval: "nope"
+LINE 1: insert into t(id,i) values (6,'nope');
+                                      ^
+select * from t order by id;
+ id |   x    |    i    | n |   h   |   y   
+----+--------+---------+---+-------+-------
+  1 | \x6162 | P1DT25H | 2 | PT2S  | P1Y1M
+  2 | \x6162 | P1DT25H | 2 | PT-1S | P2Y1M
+  3 | \x6162 | P1DT25H | 2 |       | 
+  5 |        | PT-1H   |   |       | 
+(4 rows)
+

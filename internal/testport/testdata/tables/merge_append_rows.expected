@@ -1,0 +1,110 @@
+-- Rows and keys of nested merges stay what they were while the inputs are read on.
+create table ma (k int, t text, n numeric) partition by list (k);
+CREATE TABLE
+create table ma0 partition of ma for values in (0);
+CREATE TABLE
+create table ma1 partition of ma for values in (1);
+CREATE TABLE
+create table ma2 partition of ma for values in (2);
+CREATE TABLE
+create table ma3 partition of ma for values in (3);
+CREATE TABLE
+insert into ma select g%4, 'text '||(g/4*7919%1003), (g/4*7919%1003)::numeric/7 from generate_series(1,20000) g;
+INSERT 0 20000
+create index on ma (t);
+CREATE INDEX
+create index on ma (n, t);
+CREATE INDEX
+analyze ma;
+ANALYZE
+set enable_seqscan=off; set enable_sort=off; set enable_hashagg=off; set max_parallel_workers_per_gather=0;
+SET
+SET
+SET
+SET
+explain (costs off) select * from ma order by t;
+                  QUERY PLAN                  
+----------------------------------------------
+ Merge Append
+   Sort Key: ma.t
+   ->  Index Scan using ma0_t_idx on ma0 ma_1
+   ->  Index Scan using ma1_t_idx on ma1 ma_2
+   ->  Index Scan using ma2_t_idx on ma2 ma_3
+   ->  Index Scan using ma3_t_idx on ma3 ma_4
+(6 rows)
+
+select md5(string_agg(t||n::text||k, ',' order by o)), count(*) from (select *, row_number() over (order by n, t, k) o from ma) s;
+               md5                | count 
+----------------------------------+-------
+ 7ea1d7eef4d126be3eee5e7ea8564423 | 20000
+(1 row)
+
+select count(*), sum(case when t < l then 1 else 0 end) from (select t, lag(t) over (order by t) l from ma) s;
+ count | sum 
+-------+-----
+ 20000 |   0
+(1 row)
+
+select t, n, k from ma order by n, t limit 6;
+   t    |           n            | k 
+--------+------------------------+---
+ text 0 | 0.00000000000000000000 | 0
+ text 0 | 0.00000000000000000000 | 0
+ text 0 | 0.00000000000000000000 | 0
+ text 0 | 0.00000000000000000000 | 0
+ text 0 | 0.00000000000000000000 | 1
+ text 0 | 0.00000000000000000000 | 1
+(6 rows)
+
+select md5(string_agg(t||n::text, ',')) from (select n, t from ma order by n, t) s;
+               md5                
+----------------------------------
+ 2bdd1014e93a77d2361a2a9009e34825
+(1 row)
+
+-- A sorted INTERSECT and EXCEPT keep the keys of a group.
+reset all;
+RESET
+set enable_hashagg=off; set enable_indexonlyscan=off; set enable_indexscan=off; set enable_bitmapscan=off;
+SET
+SET
+SET
+SET
+explain (costs off) select distinct t from ma0 intersect select distinct t from ma2;
+            QUERY PLAN             
+-----------------------------------
+ SetOp Intersect
+   ->  Unique
+         ->  Sort
+               Sort Key: ma0.t
+               ->  Seq Scan on ma0
+   ->  Unique
+         ->  Sort
+               Sort Key: ma2.t
+               ->  Seq Scan on ma2
+(9 rows)
+
+select count(*), min(t), max(t) from (select distinct t from ma0 where n < 90 intersect select distinct t from ma3 where n > 50) s;
+ count |   min    |   max    
+-------+----------+----------
+   279 | text 351 | text 629
+(1 row)
+
+select count(*), min(t), max(t) from (select distinct t from ma0 where n < 90 intersect all select distinct t from ma3 where n > 50) s;
+ count |   min    |   max    
+-------+----------+----------
+   279 | text 351 | text 629
+(1 row)
+
+select count(*), min(t), max(t) from (select distinct t from ma0 where n < 90 except select distinct t from ma3 where n > 50) s;
+ count |  min   |   max   
+-------+--------+---------
+   351 | text 0 | text 99
+(1 row)
+
+select count(*), min(t), max(t) from (select distinct t from ma0 where n < 90 except all select distinct t from ma3 where n > 50) s;
+ count |  min   |   max   
+-------+--------+---------
+   351 | text 0 | text 99
+(1 row)
+

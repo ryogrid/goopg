@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -36,6 +37,9 @@ import (
 // query. The qualification itself — which relation a column came from — is
 // what this table is for and is unaffected.
 type explainNames struct {
+	// planID has the numbers of the plans of sublinks, if they are known.
+	planID map[optimizer.Node]int
+
 	// bySource maps statement-unique RTID → printed name. Entry 0 is never
 	// populated: RTID 0 means "no identity assigned" (scan kinds whose
 	// stamping lands in a later cut, nodes built outside a threaded
@@ -68,6 +72,12 @@ type explainNames struct {
 	// qualify. Low-probability; the guard narrows it, it does not close
 	// it.)
 	cols map[int32]map[string]bool
+	// aliases are the names that the query gave columns of a relation; plans
+	// have the relation's own.
+	aliases map[int32]map[string]string
+	// gone are the aliases, by SourceTableIdx, of relations that a Result
+	// without a FROM item replaced: they have no node and no name.
+	gone map[int16]map[string]string
 	// bySrc translates a column reference's per-level SourceTableIdx
 	// (the storage type every SchemaColumn and ColumnRef carries,
 	// M0071-0009) to the RTID registered for it. The planner's
@@ -134,6 +144,11 @@ func newExplainNames(n optimizer.Node) *explainNames {
 // newExplainNamesSized is newExplainNames given the statement's range-table
 // size from the planner (optimizer.Explain.RtableSize), 0 when unknown.
 func newExplainNamesSized(n optimizer.Node, rtableSize int, verbose bool) *explainNames {
+	return newExplainNamesOf(n, rtableSize, verbose, nil)
+}
+
+// newExplainNamesOf also has the numbers of the sublinks' plans.
+func newExplainNamesOf(n optimizer.Node, rtableSize int, verbose bool, planID map[optimizer.Node]int) *explainNames {
 	nm := &explainNames{
 		rtableSize: rtableSize,
 		verbose:    verbose,
@@ -145,6 +160,7 @@ func newExplainNamesSized(n optimizer.Node, rtableSize int, verbose bool) *expla
 		nodeLabels: map[string]string{},
 		parent:     map[string]optimizer.Node{},
 		scopes:     map[string]map[int16]int32{},
+		planID:     planID,
 	}
 	nm.collect(n)
 	return nm
@@ -204,18 +220,63 @@ func (nm *explainNames) name(src int16) string {
 // kind that carries no relation) always renders bare — there is nothing
 // truthful to print.
 func (nm *explainNames) column(src int16, colName string, prefix bool) string {
-	if !prefix {
+	if nm == nil {
 		return explainIdent(colName)
 	}
 	rtid, ok := nm.bySrc[src]
-	if !ok {
-		return explainIdent(colName)
+	if !ok || !nm.cols[rtid][colName] {
+		if a := nm.gone[src][colName]; a != "" {
+			return explainIdent(a)
+		}
+	}
+	if !prefix {
+		return explainIdent(nm.shown(rtid, colName))
 	}
 	rel := nm.bySource[rtid]
-	if rel == "" || !nm.cols[rtid][colName] {
+	if !ok || rel == "" || !nm.cols[rtid][colName] {
 		return explainIdent(colName)
 	}
-	return explainIdent(rel) + "." + explainIdent(colName)
+	return explainIdent(rel) + "." + explainIdent(nm.shown(rtid, colName))
+}
+
+// shown is the name to print for a column of the relation rtid.
+func (nm *explainNames) shown(rtid int32, colName string) string {
+	if a := nm.aliases[rtid][colName]; a != "" {
+		return a
+	}
+	return colName
+}
+
+// indexColumnShown is the name to print for a key column of the index that the
+// current node scans, its columns with the prefix of indexCondColumnPrefix.
+func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int, prefix string) string {
+	name := idx.Columns[i]
+	if _, e, ok := pgIndexExprKey(idx, i); ok {
+		// Its columns are those of the scan, which a Bitmap Index Scan has above it.
+		key, ok := optimizer.CloneExprReplacingColumnRefs(e, func(cr *optimizer.ColumnRef) optimizer.Expr {
+			return &optimizer.ColumnRef{Index: cr.Index, Name: cr.Name, Type: cr.Type}
+		})
+		if ok {
+			if nm := reg.names(); nm != nil {
+				for n := reg.currentNode(); n != nil; n = nm.parent[nodePtr(n)] {
+					if _, ok := explainNodeRTID(n); ok {
+						defer reg.enter(n)()
+						break
+					}
+				}
+			}
+			return formatExprQual(key, reg, prefix != "")
+		}
+	}
+	if nm := reg.names(); nm != nil && nm.aliases != nil {
+		for n := reg.currentNode(); n != nil; n = nm.parent[nodePtr(n)] {
+			if rtid, ok := explainNodeRTID(n); ok {
+				name = nm.shown(rtid, name)
+				break
+			}
+		}
+	}
+	return prefix + explainIdent(name)
 }
 
 // explainIdent is quote_identifier. A name that is the text of an expression,
@@ -241,11 +302,20 @@ func explainIdent(name string) string {
 // it), and stops at a CTE body's root. It falls back to column when no
 // scope names the column.
 func (nm *explainNames) columnIn(at optimizer.Node, src int16, colName string, prefix bool) string {
-	if !prefix || nm == nil {
+	if nm == nil || !prefix && nm.aliases == nil && nm.gone == nil {
 		return explainIdent(colName)
 	}
-	if q := nm.columnInScope(at, src, colName); q != "" {
-		return q
+	if src == 0 && !prefix {
+		// a qual of an inheritance child, moved below the reordering of its
+		// columns, has no source
+		if rtid, ok := explainNodeRTID(at); ok {
+			return explainIdent(nm.shown(rtid, colName))
+		}
+	}
+	if rtid, ok := nm.scopeRelation(at, src, colName); ok && prefix {
+		return explainIdent(nm.bySource[rtid]) + "." + explainIdent(nm.shown(rtid, colName))
+	} else if ok {
+		return explainIdent(nm.shown(rtid, colName))
 	}
 	return nm.column(src, colName, prefix)
 }
@@ -256,13 +326,30 @@ func (nm *explainNames) columnIn(at optimizer.Node, src int16, colName string, p
 // meet the consumer's alias there (TPC-DS Q75's `curr_yr.d_year`); a caller
 // with a positional resolution tries that first (M0146-0042).
 func (nm *explainNames) columnInScope(at optimizer.Node, src int16, colName string) string {
+	if rtid, ok := nm.scopeRelation(at, src, colName); ok {
+		return explainIdent(nm.bySource[rtid]) + "." + explainIdent(nm.shown(rtid, colName))
+	}
+	return ""
+}
+
+// scopeRelation is the relation whose column columnInScope prints.
+func (nm *explainNames) scopeRelation(at optimizer.Node, src int16, colName string) (int32, bool) {
 	if nm == nil {
-		return ""
+		return 0, false
+	}
+	if src == 0 {
+		// see columnIn
+		switch at.(type) {
+		case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan:
+			if rtid, _ := explainNodeRTID(at); nm.bySource[rtid] != "" && nm.cols[rtid][colName] {
+				return rtid, true
+			}
+		}
 	}
 	for n := at; n != nil; n = nm.parent[nodePtr(n)] {
 		if rtid, ok := nm.scopeSources(n)[src]; ok {
-			if rel := nm.bySource[rtid]; rel != "" && nm.cols[rtid][colName] {
-				return explainIdent(rel) + "." + explainIdent(colName)
+			if rel := nm.bySource[rtid]; rel != "" && (nm.cols[rtid][colName] || colName == "tableoid") {
+				return rtid, true
 			}
 		}
 		// M0146-0042: then every other relation the scope binds to src. An
@@ -273,14 +360,14 @@ func (nm *explainNames) columnInScope(at optimizer.Node, src int16, colName stri
 		// relation that has the column is the one the reference names.
 		for _, rtid := range nm.scopeLists[nodePtr(n)][src] {
 			if rel := nm.bySource[rtid]; rel != "" && nm.cols[rtid][colName] {
-				return explainIdent(rel) + "." + explainIdent(colName)
+				return rtid, true
 			}
 		}
 		if p := nm.parent[nodePtr(n)]; p != nil && explainLevelBoundary(p) {
 			break
 		}
 	}
-	return ""
+	return 0, false
 }
 
 // transparentCTEFor returns the inlined CTE reference a column at `at` with
@@ -355,7 +442,7 @@ func (nm *explainNames) scopeSources(n optimizer.Node) map[int16]int32 {
 		// A partitionwise / child-path Append stands for parent appendrels
 		// no plan node carries; they bind their sources in this scope as the
 		// parent SetOp would (M0148-0001c3a10).
-		if so, ok := x.(*optimizer.SetOp); ok {
+		if so, ok := x.(*optimizer.SetOp); ok && !so.SubpartitionMerge {
 			for _, par := range so.PartitionwiseParents {
 				if rtid, ok := explainNodeRTID(par); ok {
 					if src := appendRelSourceIdx(par); src != 0 {
@@ -408,8 +495,10 @@ func (nm *explainNames) collect(n optimizer.Node) {
 		src  int16
 		base string
 		node optimizer.Node
+		plan int // the number of the sublink's plan that it is in
 	}
 	var found []entry
+	plan := 0
 	// M0146-0109: multi-row VALUES nodes, in walk order, for their
 	// `"*VALUES*"` label numbering.
 	var valuesNodes []optimizer.Node
@@ -442,13 +531,27 @@ func (nm *explainNames) collect(n optimizer.Node) {
 			}
 			cteWalked[key] = true
 		}
+		if r, ok := node.(*optimizer.Result); ok && r.Child == nil {
+			for _, c := range r.Output() {
+				if c.Alias == "" {
+					continue
+				}
+				if nm.gone == nil {
+					nm.gone = map[int16]map[string]string{}
+				}
+				if nm.gone[c.SourceTableIdx] == nil {
+					nm.gone[c.SourceTableIdx] = map[string]string{}
+				}
+				nm.gone[c.SourceTableIdx][c.Name] = c.Alias
+			}
+		}
 		if v, ok := node.(*optimizer.Values); ok && v.RowCount() > 1 {
 			valuesNodes = append(valuesNodes, node)
 		}
 		// A partitionwise join's Append names its parent appendrels
 		// (apprelids) before the child joins' members, as
 		// ExplainPreScanNode adds them to rels_used (M0148-0001c3a9).
-		if so, ok := node.(*optimizer.SetOp); ok {
+		if so, ok := node.(*optimizer.SetOp); ok && !so.SubpartitionMerge {
 			for _, par := range so.PartitionwiseParents {
 				if base, ok := explainRelBaseName(par); ok {
 					if rtid, ok := explainNodeRTID(par); ok {
@@ -457,6 +560,10 @@ func (nm *explainNames) collect(n optimizer.Node) {
 					}
 				}
 			}
+		}
+		if t := treeOf(node); t != nil && t.Expanded && len(t.List) == 1 && !t.Pruned {
+			// The Append that has the name of the target is not in the plan.
+			found = append(found, entry{rtid: -1, base: t.Alias, node: node})
 		}
 		if base, ok := explainRelBaseName(node); ok {
 			if rtid, ok := explainNodeRTID(node); ok {
@@ -493,7 +600,17 @@ func (nm *explainNames) collect(n optimizer.Node) {
 		// bySrc pass below keeps the outer name on a per-level
 		// SourceTableIdx collision for exactly that reason.
 		for _, sp := range optimizer.NodeSubplans(node) {
+			outer, first := plan, len(found)
+			if id := nm.planID[sp]; id > 0 {
+				plan = id
+			}
 			walk(sp)
+			for i := first; i < len(found); i++ {
+				if found[i].plan == 0 {
+					found[i].plan = plan
+				}
+			}
+			plan = outer
 		}
 	}
 	walk(n)
@@ -503,6 +620,9 @@ func (nm *explainNames) collect(n optimizer.Node) {
 	// resolves to the same name it did before the migration. Only suffix
 	// assignment (below) moves to allocation order.
 	for _, e := range found {
+		if _, target := e.node.(*optimizer.Insert); target {
+			continue // RETURNING names it by what it is (TargetColumn)
+		}
 		if e.src != 0 {
 			if _, claimed := nm.bySrc[e.src]; !claimed {
 				nm.bySrc[e.src] = e.rtid
@@ -510,6 +630,19 @@ func (nm *explainNames) collect(n optimizer.Node) {
 		}
 	}
 	sort.SliceStable(found, func(i, j int) bool { return found[i].rtid < found[j].rtid })
+	// set_plan_references goes through the sublinks' plans by their numbers, which
+	// is not the order in which their relations were found.
+	var at []int
+	var inPlans []entry
+	for i, e := range found {
+		if e.plan > 0 {
+			at, inPlans = append(at, i), append(inPlans, e)
+		}
+	}
+	sort.SliceStable(inPlans, func(i, j int) bool { return inPlans[i].plan < inPlans[j].plan })
+	for i, e := range inPlans {
+		found[at[i]] = e
+	}
 	for _, e := range found {
 		nm.register(e.rtid, e.base, e.node)
 	}
@@ -547,10 +680,14 @@ func (nm *explainNames) collect(n optimizer.Node) {
 		labelSeen[ptr] = true
 		// A recursive CTE's self-reference sits in the CTE body, which goopg
 		// numbers before the outer query; PG names the outer reference first
-		// (`CTE Scan on x`, then `WorkTable Scan on x x_1`). Letting the
-		// working table claim first would suffix the outer scan instead, so
-		// it claims nothing here (M0146-0005cp; its own `_1` is ledgered).
+		// (`CTE Scan on x`, then `WorkTable Scan on x x_1`), so the working
+		// table claims its name behind the others (M0146-0005cp).
 		if cs, ok := e.node.(*optimizer.CTEScan); ok && isRecursiveSelfRef(cs) {
+			defer func(ptr, base string) {
+				if name := claimName(labelTaken, base); name != base {
+					nm.nodeLabels[ptr] = name
+				}
+			}(ptr, e.base)
 			continue
 		}
 		if name := claimName(labelTaken, e.base); name != e.base {
@@ -620,8 +757,26 @@ func (nm *explainNames) register(rtid int32, base string, node optimizer.Node) {
 	}
 	nm.seen[rtid] = true
 	cols := map[string]bool{}
-	for _, c := range node.Output() {
+	if in, ok := node.(*optimizer.Insert); ok {
+		for _, c := range in.Table.Columns {
+			cols[c.Name] = true
+		}
+	}
+	ios, _ := node.(*optimizer.IndexOnlyScan)
+	for i, c := range node.Output() {
 		cols[c.Name] = true
+		if ios != nil && i < len(ios.Covered) {
+			c.Name = ios.Covered[i].Name // the output can have that of a target
+		}
+		if c.Alias != "" && c.Alias != c.Name {
+			if nm.aliases == nil {
+				nm.aliases = map[int32]map[string]string{}
+			}
+			if nm.aliases[rtid] == nil {
+				nm.aliases[rtid] = map[string]string{}
+			}
+			nm.aliases[rtid][c.Name] = c.Alias
+		}
 	}
 	nm.cols[rtid] = cols
 	if nm.nodes == nil {
@@ -635,8 +790,32 @@ func (nm *explainNames) register(rtid int32, base string, node optimizer.Node) {
 // contributes to the range table — its FROM-clause alias when one was
 // written, else the relation's own name, matching what describePlan already
 // prints after `Seq Scan on` / `CTE Scan on`.
+func targetBaseName(t *catalog.Table, alias string, f *optimizer.ForeignTarget) string {
+	if alias == "" && f != nil {
+		alias = f.Alias
+	}
+	if alias == "" {
+		alias = t.Name
+	}
+	return alias
+}
+
 func explainRelBaseName(n optimizer.Node) (string, bool) {
 	switch p := n.(type) {
+	case *optimizer.Values:
+		if !p.IsCatalogScan() {
+			return "", false
+		}
+		if p.Alias != "" {
+			return p.Alias, true
+		}
+		return p.VirtualSource.Name, true
+	case *optimizer.Insert:
+		return targetBaseName(p.Table, p.Alias, p.Foreign), true
+	case *optimizer.Update:
+		return targetBaseName(p.Table, p.Alias, p.Foreign), true
+	case *optimizer.Delete:
+		return targetBaseName(p.Table, p.Alias, p.Foreign), true
 	case *optimizer.GenerateSeries:
 		// A function RTE's refname is its alias, else the function name
 		// (set_rtable_names / get_rte_alias).
@@ -644,6 +823,11 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 			return p.Alias, true
 		}
 		return "generate_series", true
+	case *optimizer.UserSrfScan:
+		if p.Alias != "" {
+			return p.Alias, true
+		}
+		return p.Routine.Name, true
 	case *optimizer.ForeignScan:
 		if p.Rels != nil {
 			return "", false // its relations have the names
@@ -651,27 +835,27 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 		if p.Alias != "" {
 			return p.Alias, true
 		}
-		return strings.ToLower(p.Table.Name), true
+		return p.Table.Name, true
 	case *optimizer.SeqScan:
 		if p.Alias != "" {
 			return p.Alias, true
 		}
 		if p.Table != nil {
-			return strings.ToLower(p.Table.Name), true
+			return p.Table.Name, true
 		}
 	case *optimizer.IndexScan:
 		if p.Alias != "" {
 			return p.Alias, true
 		}
 		if p.Table != nil {
-			return strings.ToLower(p.Table.Name), true
+			return p.Table.Name, true
 		}
 	case *optimizer.IndexOnlyScan:
 		if p.Alias != "" {
 			return p.Alias, true
 		}
 		if p.Table != nil {
-			return strings.ToLower(p.Table.Name), true
+			return p.Table.Name, true
 		}
 	case *optimizer.CTEScan:
 		if p.Alias != "" {
@@ -683,12 +867,17 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 			return p.Alias, true
 		}
 		return p.Name, true
+	case *optimizer.TidScan:
+		if p.Alias != "" {
+			return p.Alias, true
+		}
+		return p.Table.Name, true
 	case *optimizer.BitmapHeapScan:
 		if p.Alias != "" {
 			return p.Alias, true
 		}
 		if p.Table != nil {
-			return strings.ToLower(p.Table.Name), true
+			return p.Table.Name, true
 		}
 	case *optimizer.SetOp:
 		// An appendrel's parent RTE (Append/MergeAppend apprelids, which
@@ -747,6 +936,12 @@ func explainNodeRTID(n optimizer.Node) (int32, bool) {
 	switch p := n.(type) {
 	case *optimizer.SeqScan:
 		rtid = p.RTID
+	case *optimizer.Values:
+		if p.IsCatalogScan() {
+			rtid = p.RTID
+		}
+	case *optimizer.Insert:
+		rtid = p.RTID
 	case *optimizer.ForeignScan:
 		rtid = p.RTID
 	case *optimizer.IndexScan:
@@ -759,7 +954,11 @@ func explainNodeRTID(n optimizer.Node) (int32, bool) {
 		rtid = p.RTID
 	case *optimizer.BitmapHeapScan:
 		rtid = p.RTID
+	case *optimizer.TidScan:
+		rtid = p.RTID
 	case *optimizer.GenerateSeries:
+		rtid = p.RTID
+	case *optimizer.UserSrfScan:
 		rtid = p.RTID
 	case *optimizer.SetOp:
 		rtid = p.RTID
@@ -827,6 +1026,21 @@ func (nm *explainNames) resolveLabelInAncestorSrc(anc optimizer.Node, colName st
 		if node == nil || n > 1 {
 			return
 		}
+		if ap, ok := node.(*optimizer.SetOp); ok && len(ap.PartitionwiseParents) > 0 {
+			// Its columns are those of the parents, not of their members.
+			for _, c := range ap.Output() {
+				if c.Name != colName || src != 0 && c.SourceTableIdx != src {
+					continue
+				}
+				for _, par := range ap.PartitionwiseParents {
+					if name := nm.bySource[par.RTID]; name != "" && appendRelSourceIdx(par) == c.SourceTableIdx && name != hit {
+						n++
+						hit = name
+					}
+				}
+			}
+			return
+		}
 		if base, ok := explainRelBaseName(node); ok && (src == 0 || nodeHasSrc(node, src)) {
 			if d := nm.disambiguatedName(node); d != "" {
 				base = d
@@ -840,6 +1054,9 @@ func (nm *explainNames) resolveLabelInAncestorSrc(anc optimizer.Node, colName st
 					break
 				}
 			}
+		}
+		if ap, ok := node.(*optimizer.SetOp); ok && ap.RTID != 0 && ap.AppendRelName != "" && !ap.IsUnionAllAppendRel() {
+			return // a reference to a member is printed as one to the parent
 		}
 		for _, c := range nameChildren(node) {
 			walk(c)
@@ -873,6 +1090,9 @@ func (nm *explainNames) resolveInAncestor(anc optimizer.Node, colName string) st
 					break
 				}
 			}
+		}
+		if ap, ok := node.(*optimizer.SetOp); ok && ap.RTID != 0 && ap.AppendRelName != "" && !ap.IsUnionAllAppendRel() {
+			return // a reference to a member is printed as one to the parent
 		}
 		for _, c := range nameChildren(node) {
 			walk(c)
@@ -920,7 +1140,7 @@ func explainIsScanNode(n optimizer.Node) bool {
 	switch n.(type) {
 	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan,
 		*optimizer.CTEScan, *optimizer.MaterializedCTEScan,
-		*optimizer.BitmapHeapScan, *optimizer.ForeignScan:
+		*optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan:
 		return true
 	}
 	return false
@@ -984,6 +1204,16 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 	for n != nil && idx >= 0 {
 		switch p := n.(type) {
 		case *optimizer.SetOp:
+			// get_variable names the column of the topmost parent, if that is
+			// one of this Append (appendparents), else that of the first child.
+			if p.SubpartitionMerge {
+				crossed, n = true, p.Left
+				continue
+			}
+			if partial := partialAggregateBelow(p); partial != nil {
+				crossed, n = true, partial // groups, not rows, of the partitions
+				continue
+			}
 			// A join residual stops here: an appendrel (inheritance or
 			// partition) Var deparses with the PARENT's alias
 			// (`tuplesest_parted.b`, regress inherit), which the
@@ -1042,6 +1272,8 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 		case *optimizer.Filter:
 			n = p.Child
 		case *optimizer.Sort:
+			n = p.Child
+		case *optimizer.IncrementalSort:
 			n = p.Child
 		case *optimizer.Gather:
 			n = p.Child
@@ -1112,10 +1344,26 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 			if !ok {
 				return ""
 			}
+			if p.Mode == optimizer.AggModeFinal && p.PartialSource != nil {
+				n = p.Child // the partial groups have the key at the same place
+				continue
+			}
 			n, idx = p.Child, cr.Index
+		case *optimizer.Values:
+			if !crossed || idx >= len(p.Output()) || p.Output()[idx].Resjunk {
+				return ""
+			}
+			return relOutputNames([]optimizer.RelOutput{{Rel: p, Column: fmt.Sprintf("column%d", idx+1)}}, nm)[0]
 		default:
 			if !crossed {
 				return ""
+			}
+			if scan, ok := n.(*optimizer.ForeignScan); ok && scan.Rels != nil {
+				rel, col := scan.RelColumn(idx)
+				if rel == nil {
+					return ""
+				}
+				n, idx = rel, col
 			}
 			rtid, ok := explainNodeRTID(n)
 			if !ok {
@@ -1129,7 +1377,7 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 			if rel == "" || !nm.cols[rtid][col] {
 				return ""
 			}
-			return explainIdent(rel) + "." + explainIdent(col)
+			return explainIdent(rel) + "." + explainIdent(nm.shown(rtid, col))
 		}
 	}
 	return ""
@@ -1143,7 +1391,7 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 func joinOutputSide(j optimizer.Node, jt optimizer.JoinType, left, right optimizer.Node, idx int) (optimizer.Node, int) {
 	switch jt {
 	case optimizer.JoinTypeSemi, optimizer.JoinTypeAnti:
-		if left != nil && len(j.Output()) == len(left.Output()) && idx < len(left.Output()) {
+		if left != nil && idx < len(left.Output()) {
 			return left, idx
 		}
 		return nil, -1

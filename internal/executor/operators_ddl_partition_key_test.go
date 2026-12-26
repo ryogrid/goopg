@@ -72,6 +72,7 @@ func TestAlterTablePartitionKeyGuardAlterType(t *testing.T) {
 	defer cleanup()
 
 	for _, s := range []string{
+		"CREATE FUNCTION plusone(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1 + 1'",
 		"CREATE TABLE alt_pk (a int, b int) PARTITION BY RANGE (a)",
 		"CREATE TABLE alt_pk_expr (a int, b int) PARTITION BY RANGE (plusone(a))",
 		"CREATE TABLE alt_pk_plain (a int, b int) PARTITION BY RANGE (a)",

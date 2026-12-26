@@ -19,7 +19,7 @@ func TestInternalInsertFinishesChildSplit(t *testing.T) {
 	var calls []call
 	pool, err := storage.NewPool(mgr, storage.PoolConfig{
 		Slots: 256,
-		LogBtreeInsertUpper: func(rel storage.RelFileNode, blk storage.BlockNumber, offnum uint16, item []byte, childBlk storage.BlockNumber) (storage.LSN, error) {
+		LogBtreeInsertUpper: func(rel storage.RelFileNode, blk storage.BlockNumber, offnum uint16, item []byte, childBlk storage.BlockNumber, _ ...storage.Page) (storage.LSN, error) {
 			if offnum == 0 || len(item) == 0 {
 				t.Errorf("upper insert into %d: offnum %d, %d item bytes", blk, offnum, len(item))
 			}

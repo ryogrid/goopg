@@ -27,7 +27,7 @@ const (
 	OpMul // a * b
 	OpDiv // a / b
 	OpMod // a % b
-	OpPow // a ^ b (float8 exponentiation, PG dpow semantics)
+	OpPow // a ^ b (float8 or numeric)
 
 	// Binary text
 	OpConcat // a || b

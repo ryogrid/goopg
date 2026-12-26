@@ -1,0 +1,1023 @@
+#### 153 output,single
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*) FROM ev WHERE tenant = 'b' AND day >= '2026-08-01';
+-Aggregate
+-  Output: count(*)
+-  ->  Foreign Scan on public.ev_b2 ev
+-        Remote SQL: SELECT NULL FROM public.ev_2 WHERE ((day >= '2026-08-01')) AND ((tenant = 'b'))
++Foreign Scan
++  Output: (count(*))
++  Relations: Aggregate on (public.ev_b2 ev)
++  Remote SQL: SELECT count(*) FROM public.ev_2 WHERE ((day >= '2026-08-01')) AND ((tenant = 'b'))
+#### 154 single
+# SELECT count(*) FROM ev WHERE tenant = 'b' AND day >= '2026-08-01';
+ 51
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s2 < prepare: DECLARE c1 CURSOR FOR SELECT NULL FROM public.ev_2 WHERE ((day >= '2026-08-01')) AND ((tenant = 'b'))
++s2 < prepare: DECLARE c1 CURSOR FOR SELECT count(*) FROM public.ev_2 WHERE ((day >= '2026-08-01')) AND ((tenant = 'b'))
+ s2 < bind: 
+ s2 < FETCH 100 FROM c1
+ s2 < CLOSE c1
+ s2 < COMMIT TRANSACTION
+#### 173 partitionwise
+# SELECT count(*) FROM orders o WHERE cust = 10 AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.oid = o.oid);
+ 5
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
+-s1 < bind: 
+-s1 < FETCH 100 FROM c2
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.notes
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
+ s1 < bind: 
+ s1 < FETCH 100 FROM c1
+-s1 < CLOSE c1
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.notes
++s1 < bind: 
++s1 < FETCH 100 FROM c2
+ s1 < CLOSE c2
++s1 < CLOSE c1
+ s1 < COMMIT TRANSACTION
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s2 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
+-s2 < bind: 
+-s2 < FETCH 100 FROM c4
+-s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.notes
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
+ s2 < bind: 
+ s2 < FETCH 100 FROM c3
+-s2 < CLOSE c3
++s2 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.notes
++s2 < bind: 
++s2 < FETCH 100 FROM c4
+ s2 < CLOSE c4
++s2 < CLOSE c3
+ s2 < COMMIT TRANSACTION
+ s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
+-s3 < bind: 
+-s3 < FETCH 100 FROM c6
+-s3 < prepare: DECLARE c5 CURSOR FOR SELECT oid FROM public.notes
++s3 < prepare: DECLARE c5 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
+ s3 < bind: 
+ s3 < FETCH 100 FROM c5
+-s3 < CLOSE c5
++s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid FROM public.notes
++s3 < bind: 
++s3 < FETCH 100 FROM c6
+ s3 < CLOSE c6
++s3 < CLOSE c5
+ s3 < COMMIT TRANSACTION
+#### 181 output,partitionwise
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT v, w FROM ev JOIN ev2 USING (tenant) WHERE ev.day = ev2.day + 1 AND v < 10;
+ Append
+   ->  Hash Join
+-        Output: ev_2.v, ev2_2.w
++        Output: ev.v, ev2.w
+         Hash Cond: ((ev2_2.tenant = ev_2.tenant) AND ((ev2_2.day + 1) = ev_2.day))
+         ->  Append
+               ->  Foreign Scan on public.ev2_a1 ev2_2
+                     Output: ev2_2.w, ev2_2.tenant, ev2_2.day
+                     Remote SQL: SELECT tenant, day, w FROM public.ev2_1
+               ->  Foreign Scan on public.ev2_a2 ev2_3
+                     Output: ev2_3.w, ev2_3.tenant, ev2_3.day
+                     Remote SQL: SELECT tenant, day, w FROM public.ev2_2
+         ->  Hash
+-              Output: ev_2.v, ev_2.tenant, ev_2.day
++              Output: ev.v, ev.tenant, ev.day
+               ->  Append
+                     ->  Foreign Scan on public.ev_a1 ev_2
+                           Output: ev_2.v, ev_2.tenant, ev_2.day
+                           Remote SQL: SELECT tenant, day, v FROM public.ev_1 WHERE ((v < 10))
+                     ->  Foreign Scan on public.ev_a2 ev_3
+                           Output: ev_3.v, ev_3.tenant, ev_3.day
+                           Remote SQL: SELECT tenant, day, v FROM public.ev_2 WHERE ((v < 10))
+   ->  Hash Join
+-        Output: ev_5.v, ev2_5.w
++        Output: ev.v, ev2.w
+         Hash Cond: ((ev2_5.tenant = ev_5.tenant) AND ((ev2_5.day + 1) = ev_5.day))
+         ->  Append
+               ->  Foreign Scan on public.ev2_b1 ev2_5
+                     Output: ev2_5.w, ev2_5.tenant, ev2_5.day
+                     Remote SQL: SELECT tenant, day, w FROM public.ev2_1
+               ->  Foreign Scan on public.ev2_b2 ev2_6
+                     Output: ev2_6.w, ev2_6.tenant, ev2_6.day
+                     Remote SQL: SELECT tenant, day, w FROM public.ev2_2
+         ->  Hash
+-              Output: ev_5.v, ev_5.tenant, ev_5.day
++              Output: ev.v, ev.tenant, ev.day
+               ->  Append
+                     ->  Foreign Scan on public.ev_b1 ev_5
+                           Output: ev_5.v, ev_5.tenant, ev_5.day
+                           Remote SQL: SELECT tenant, day, v FROM public.ev_1 WHERE ((v < 10))
+                     ->  Foreign Scan on public.ev_b2 ev_6
+                           Output: ev_6.v, ev_6.tenant, ev_6.day
+                           Remote SQL: SELECT tenant, day, v FROM public.ev_2 WHERE ((v < 10))
+   ->  Hash Join
+-        Output: ev_8.v, ev2_8.w
++        Output: ev.v, ev2.w
+         Hash Cond: ((ev2_8.tenant = ev_8.tenant) AND ((ev2_8.day + 1) = ev_8.day))
+         ->  Append
+               ->  Foreign Scan on public.ev2_c1 ev2_8
+                     Output: ev2_8.w, ev2_8.tenant, ev2_8.day
+                     Remote SQL: SELECT tenant, day, w FROM public.ev2_1
+               ->  Foreign Scan on public.ev2_c2 ev2_9
+                     Output: ev2_9.w, ev2_9.tenant, ev2_9.day
+                     Remote SQL: SELECT tenant, day, w FROM public.ev2_2
+         ->  Hash
+-              Output: ev_8.v, ev_8.tenant, ev_8.day
++              Output: ev.v, ev.tenant, ev.day
+               ->  Append
+                     ->  Foreign Scan on public.ev_c1 ev_8
+                           Output: ev_8.v, ev_8.tenant, ev_8.day
+                           Remote SQL: SELECT tenant, day, v FROM public.ev_1 WHERE ((v < 10))
+                     ->  Foreign Scan on public.ev_c2 ev_9
+                           Output: ev_9.v, ev_9.tenant, ev_9.day
+                           Remote SQL: SELECT tenant, day, v FROM public.ev_2 WHERE ((v < 10))
+#### 198 output,partitionwise
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.qty, r.name FROM orders o JOIN items i USING (oid) JOIN regions r USING (region) WHERE o.cust = 5 AND i.line = 1 ORDER BY 1;
+ Sort
+   Output: o.oid, i.qty, r.name
+   Sort Key: o.oid
+   ->  Nested Loop
+         Output: o.oid, i.qty, r.name
+         Inner Unique: true
+         Join Filter: (r.region = o.region)
+         ->  Append
+               ->  Foreign Scan
+-                    Output: o_1.oid, o_1.region, i_1.qty
++                    Output: o_1.oid, i_1.qty, o_1.region
+                     Relations: (public.orders_1 o_1) INNER JOIN (public.items_1 i_1)
+                     Remote SQL: SELECT r6.oid, r6.region, r9.qty FROM (public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r9.line = 1)) AND ((r6.cust = 5))))
+               ->  Foreign Scan
+-                    Output: o_2.oid, o_2.region, i_2.qty
++                    Output: o_2.oid, i_2.qty, o_2.region
+                     Relations: (public.orders_2 o_2) INNER JOIN (public.items_2 i_2)
+                     Remote SQL: SELECT r7.oid, r7.region, r10.qty FROM (public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r10.line = 1)) AND ((r7.cust = 5))))
+               ->  Foreign Scan
+-                    Output: o_3.oid, o_3.region, i_3.qty
++                    Output: o_3.oid, i_3.qty, o_3.region
+                     Relations: (public.orders_3 o_3) INNER JOIN (public.items_3 i_3)
+                     Remote SQL: SELECT r8.oid, r8.region, r11.qty FROM (public.orders r8 INNER JOIN public.items r11 ON (((r8.oid = r11.oid)) AND ((r11.line = 1)) AND ((r8.cust = 5))))
+         ->  Materialize
+               Output: r.name, r.region
+               ->  Seq Scan on public.regions r
+                     Output: r.name, r.region
+#### 232 output,single
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM orders WHERE oid = 42 ORDER BY amount LIMIT 1;
+-Limit
++Foreign Scan on public.orders_1 orders
+   Output: orders.oid, orders.cust, orders.region, orders.d, orders.amount
+-  ->  Foreign Scan on public.orders_1 orders
+-        Output: orders.oid, orders.cust, orders.region, orders.d, orders.amount
+-        Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = 42)) ORDER BY amount ASC NULLS LAST
++  Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = 42)) ORDER BY amount ASC NULLS LAST LIMIT 1::bigint
+#### 233 single
+# SELECT * FROM orders WHERE oid = 42 ORDER BY amount LIMIT 1;
+ 42|42|C|02-12-2026|42
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = 42)) ORDER BY amount ASC NULLS LAST
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = 42)) ORDER BY amount ASC NULLS LAST LIMIT 1::bigint
+ s1 < bind: 
+ s1 < FETCH 100 FROM c1
+ s1 < CLOSE c1
+ s1 < COMMIT TRANSACTION
+#### 261 output,single
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*) FROM ev WHERE tenant = 'b' AND day >= '2026-08-01';
+-Aggregate
+-  Output: count(*)
+-  ->  Foreign Scan on public.ev_b2 ev
+-        Remote SQL: SELECT NULL FROM public.ev_2 WHERE ((day >= '2026-08-01')) AND ((tenant = 'b'))
++Foreign Scan
++  Output: (count(*))
++  Relations: Aggregate on (public.ev_b2 ev)
++  Remote SQL: SELECT count(*) FROM public.ev_2 WHERE ((day >= '2026-08-01')) AND ((tenant = 'b'))
+#### 262 single
+# SELECT count(*) FROM ev WHERE tenant = 'b' AND day >= '2026-08-01';
+ 51
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s2 < prepare: DECLARE c1 CURSOR FOR SELECT NULL FROM public.ev_2 WHERE ((day >= '2026-08-01')) AND ((tenant = 'b'))
++s2 < prepare: DECLARE c1 CURSOR FOR SELECT count(*) FROM public.ev_2 WHERE ((day >= '2026-08-01')) AND ((tenant = 'b'))
+ s2 < bind: 
+ s2 < FETCH 100 FROM c1
+ s2 < CLOSE c1
+ s2 < COMMIT TRANSACTION
+#### 281 partitionwise
+# SELECT count(*) FROM orders o WHERE cust = 10 AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.oid = o.oid);
+ 5
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
+-s1 < bind: 
+-s1 < FETCH 100 FROM c2
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.notes
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
+ s1 < bind: 
+ s1 < FETCH 100 FROM c1
+-s1 < CLOSE c1
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.notes
++s1 < bind: 
++s1 < FETCH 100 FROM c2
+ s1 < CLOSE c2
++s1 < CLOSE c1
+ s1 < COMMIT TRANSACTION
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s2 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
+-s2 < bind: 
+-s2 < FETCH 100 FROM c4
+-s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.notes
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
+ s2 < bind: 
+ s2 < FETCH 100 FROM c3
+-s2 < CLOSE c3
++s2 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.notes
++s2 < bind: 
++s2 < FETCH 100 FROM c4
+ s2 < CLOSE c4
++s2 < CLOSE c3
+ s2 < COMMIT TRANSACTION
+ s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
+-s3 < bind: 
+-s3 < FETCH 100 FROM c6
+-s3 < prepare: DECLARE c5 CURSOR FOR SELECT oid FROM public.notes
++s3 < prepare: DECLARE c5 CURSOR FOR SELECT oid FROM public.orders WHERE ((cust = 10))
+ s3 < bind: 
+ s3 < FETCH 100 FROM c5
+-s3 < CLOSE c5
++s3 < prepare: DECLARE c6 CURSOR FOR SELECT oid FROM public.notes
++s3 < bind: 
++s3 < FETCH 100 FROM c6
+ s3 < CLOSE c6
++s3 < CLOSE c5
+ s3 < COMMIT TRANSACTION
+#### 289 output,partitionwise
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT v, w FROM ev JOIN ev2 USING (tenant) WHERE ev.day = ev2.day + 1 AND v < 10;
+ Append
+   ->  Hash Join
+-        Output: ev_2.v, ev2_2.w
++        Output: ev.v, ev2.w
+         Hash Cond: ((ev2_2.tenant = ev_2.tenant) AND ((ev2_2.day + 1) = ev_2.day))
+         ->  Append
+               ->  Foreign Scan on public.ev2_a1 ev2_2
+                     Output: ev2_2.w, ev2_2.tenant, ev2_2.day
+                     Remote SQL: SELECT tenant, day, w FROM public.ev2_1
+               ->  Foreign Scan on public.ev2_a2 ev2_3
+                     Output: ev2_3.w, ev2_3.tenant, ev2_3.day
+                     Remote SQL: SELECT tenant, day, w FROM public.ev2_2
+         ->  Hash
+-              Output: ev_2.v, ev_2.tenant, ev_2.day
++              Output: ev.v, ev.tenant, ev.day
+               ->  Append
+                     ->  Foreign Scan on public.ev_a1 ev_2
+                           Output: ev_2.v, ev_2.tenant, ev_2.day
+                           Remote SQL: SELECT tenant, day, v FROM public.ev_1 WHERE ((v < 10))
+                     ->  Foreign Scan on public.ev_a2 ev_3
+                           Output: ev_3.v, ev_3.tenant, ev_3.day
+                           Remote SQL: SELECT tenant, day, v FROM public.ev_2 WHERE ((v < 10))
+   ->  Hash Join
+-        Output: ev_5.v, ev2_5.w
++        Output: ev.v, ev2.w
+         Hash Cond: ((ev2_5.tenant = ev_5.tenant) AND ((ev2_5.day + 1) = ev_5.day))
+         ->  Append
+               ->  Foreign Scan on public.ev2_b1 ev2_5
+                     Output: ev2_5.w, ev2_5.tenant, ev2_5.day
+                     Remote SQL: SELECT tenant, day, w FROM public.ev2_1
+               ->  Foreign Scan on public.ev2_b2 ev2_6
+                     Output: ev2_6.w, ev2_6.tenant, ev2_6.day
+                     Remote SQL: SELECT tenant, day, w FROM public.ev2_2
+         ->  Hash
+-              Output: ev_5.v, ev_5.tenant, ev_5.day
++              Output: ev.v, ev.tenant, ev.day
+               ->  Append
+                     ->  Foreign Scan on public.ev_b1 ev_5
+                           Output: ev_5.v, ev_5.tenant, ev_5.day
+                           Remote SQL: SELECT tenant, day, v FROM public.ev_1 WHERE ((v < 10))
+                     ->  Foreign Scan on public.ev_b2 ev_6
+                           Output: ev_6.v, ev_6.tenant, ev_6.day
+                           Remote SQL: SELECT tenant, day, v FROM public.ev_2 WHERE ((v < 10))
+   ->  Hash Join
+-        Output: ev_8.v, ev2_8.w
++        Output: ev.v, ev2.w
+         Hash Cond: ((ev2_8.tenant = ev_8.tenant) AND ((ev2_8.day + 1) = ev_8.day))
+         ->  Append
+               ->  Foreign Scan on public.ev2_c1 ev2_8
+                     Output: ev2_8.w, ev2_8.tenant, ev2_8.day
+                     Remote SQL: SELECT tenant, day, w FROM public.ev2_1
+               ->  Foreign Scan on public.ev2_c2 ev2_9
+                     Output: ev2_9.w, ev2_9.tenant, ev2_9.day
+                     Remote SQL: SELECT tenant, day, w FROM public.ev2_2
+         ->  Hash
+-              Output: ev_8.v, ev_8.tenant, ev_8.day
++              Output: ev.v, ev.tenant, ev.day
+               ->  Append
+                     ->  Foreign Scan on public.ev_c1 ev_8
+                           Output: ev_8.v, ev_8.tenant, ev_8.day
+                           Remote SQL: SELECT tenant, day, v FROM public.ev_1 WHERE ((v < 10))
+                     ->  Foreign Scan on public.ev_c2 ev_9
+                           Output: ev_9.v, ev_9.tenant, ev_9.day
+                           Remote SQL: SELECT tenant, day, v FROM public.ev_2 WHERE ((v < 10))
+#### 306 output,partitionwise
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.qty, r.name FROM orders o JOIN items i USING (oid) JOIN regions r USING (region) WHERE o.cust = 5 AND i.line = 1 ORDER BY 1;
+ Sort
+   Output: o.oid, i.qty, r.name
+   Sort Key: o.oid
+   ->  Hash Join
+         Output: o.oid, i.qty, r.name
+         Inner Unique: true
+         Hash Cond: (o.region = r.region)
+         ->  Append
+               ->  Foreign Scan
+-                    Output: o_1.oid, o_1.region, i_1.qty
++                    Output: o_1.oid, i_1.qty, o_1.region
+                     Relations: (public.orders_1 o_1) INNER JOIN (public.items_1 i_1)
+                     Remote SQL: SELECT r6.oid, r6.region, r9.qty FROM (public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r9.line = 1)) AND ((r6.cust = 5))))
+               ->  Foreign Scan
+-                    Output: o_2.oid, o_2.region, i_2.qty
++                    Output: o_2.oid, i_2.qty, o_2.region
+                     Relations: (public.orders_2 o_2) INNER JOIN (public.items_2 i_2)
+                     Remote SQL: SELECT r7.oid, r7.region, r10.qty FROM (public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r10.line = 1)) AND ((r7.cust = 5))))
+               ->  Foreign Scan
+-                    Output: o_3.oid, o_3.region, i_3.qty
++                    Output: o_3.oid, i_3.qty, o_3.region
+                     Relations: (public.orders_3 o_3) INNER JOIN (public.items_3 i_3)
+                     Remote SQL: SELECT r8.oid, r8.region, r11.qty FROM (public.orders r8 INNER JOIN public.items r11 ON (((r8.oid = r11.oid)) AND ((r11.line = 1)) AND ((r8.cust = 5))))
+         ->  Hash
+               Output: r.name, r.region
+               ->  Seq Scan on public.regions r
+                     Output: r.name, r.region
+#### 340 output,single
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM orders WHERE oid = 42 ORDER BY amount LIMIT 1;
+-Limit
++Foreign Scan on public.orders_1 orders
+   Output: orders.oid, orders.cust, orders.region, orders.d, orders.amount
+-  ->  Foreign Scan on public.orders_1 orders
+-        Output: orders.oid, orders.cust, orders.region, orders.d, orders.amount
+-        Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = 42)) ORDER BY amount ASC NULLS LAST
++  Remote SQL: SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = 42)) ORDER BY amount ASC NULLS LAST LIMIT 1::bigint
+#### 341 single
+# SELECT * FROM orders WHERE oid = 42 ORDER BY amount LIMIT 1;
+ 42|42|C|02-12-2026|42
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = 42)) ORDER BY amount ASC NULLS LAST
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid, cust, region, d, amount FROM public.orders WHERE ((oid = 42)) ORDER BY amount ASC NULLS LAST LIMIT 1::bigint
+ s1 < bind: 
+ s1 < FETCH 100 FROM c1
+ s1 < CLOSE c1
+ s1 < COMMIT TRANSACTION
+#### 365 output,partitionwise
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT sum(v), sum(w) FROM ev JOIN ev2 USING (tenant, day);
+ Finalize Aggregate
+   Output: sum(ev.v), sum(ev2.w)
+   ->  Append
+         ->  Partial Aggregate
+               Output: PARTIAL sum(ev.v), PARTIAL sum(ev2.w)
+               ->  Foreign Scan
+                     Output: ev.v, ev2.w
+                     Relations: (public.ev_a1 ev) INNER JOIN (public.ev2_a1 ev2)
+-                    Remote SQL: SELECT r5.v, r14.w FROM (public.ev_1 r5 INNER JOIN public.ev2_1 r14 ON (((r5.tenant = r14.tenant)) AND ((r14.day = r5.day))))
++                    Remote SQL: SELECT r5.v, r14.w FROM (public.ev_1 r5 INNER JOIN public.ev2_1 r14 ON (((r5.tenant = r14.tenant)) AND ((r5.day = r14.day))))
+         ->  Partial Aggregate
+               Output: PARTIAL sum(ev_1.v), PARTIAL sum(ev2_1.w)
+               ->  Foreign Scan
+                     Output: ev_1.v, ev2_1.w
+                     Relations: (public.ev_a2 ev_1) INNER JOIN (public.ev2_a2 ev2_1)
+-                    Remote SQL: SELECT r6.v, r15.w FROM (public.ev_2 r6 INNER JOIN public.ev2_2 r15 ON (((r6.tenant = r15.tenant)) AND ((r15.day = r6.day))))
++                    Remote SQL: SELECT r6.v, r15.w FROM (public.ev_2 r6 INNER JOIN public.ev2_2 r15 ON (((r6.tenant = r15.tenant)) AND ((r6.day = r15.day))))
+         ->  Partial Aggregate
+               Output: PARTIAL sum(ev_2.v), PARTIAL sum(ev2_2.w)
+               ->  Foreign Scan
+                     Output: ev_2.v, ev2_2.w
+                     Relations: (public.ev_b1 ev_2) INNER JOIN (public.ev2_b1 ev2_2)
+-                    Remote SQL: SELECT r8.v, r17.w FROM (public.ev_1 r8 INNER JOIN public.ev2_1 r17 ON (((r8.tenant = r17.tenant)) AND ((r17.day = r8.day))))
++                    Remote SQL: SELECT r8.v, r17.w FROM (public.ev_1 r8 INNER JOIN public.ev2_1 r17 ON (((r8.tenant = r17.tenant)) AND ((r8.day = r17.day))))
+         ->  Partial Aggregate
+               Output: PARTIAL sum(ev_3.v), PARTIAL sum(ev2_3.w)
+               ->  Foreign Scan
+                     Output: ev_3.v, ev2_3.w
+                     Relations: (public.ev_b2 ev_3) INNER JOIN (public.ev2_b2 ev2_3)
+-                    Remote SQL: SELECT r9.v, r18.w FROM (public.ev_2 r9 INNER JOIN public.ev2_2 r18 ON (((r9.tenant = r18.tenant)) AND ((r18.day = r9.day))))
++                    Remote SQL: SELECT r9.v, r18.w FROM (public.ev_2 r9 INNER JOIN public.ev2_2 r18 ON (((r9.tenant = r18.tenant)) AND ((r9.day = r18.day))))
+         ->  Partial Aggregate
+               Output: PARTIAL sum(ev_4.v), PARTIAL sum(ev2_4.w)
+               ->  Foreign Scan
+                     Output: ev_4.v, ev2_4.w
+                     Relations: (public.ev_c1 ev_4) INNER JOIN (public.ev2_c1 ev2_4)
+-                    Remote SQL: SELECT r11.v, r20.w FROM (public.ev_1 r11 INNER JOIN public.ev2_1 r20 ON (((r11.tenant = r20.tenant)) AND ((r20.day = r11.day))))
++                    Remote SQL: SELECT r11.v, r20.w FROM (public.ev_1 r11 INNER JOIN public.ev2_1 r20 ON (((r11.tenant = r20.tenant)) AND ((r11.day = r20.day))))
+         ->  Partial Aggregate
+               Output: PARTIAL sum(ev_5.v), PARTIAL sum(ev2_5.w)
+               ->  Foreign Scan
+                     Output: ev_5.v, ev2_5.w
+                     Relations: (public.ev_c2 ev_5) INNER JOIN (public.ev2_c2 ev2_5)
+-                    Remote SQL: SELECT r12.v, r21.w FROM (public.ev_2 r12 INNER JOIN public.ev2_2 r21 ON (((r12.tenant = r21.tenant)) AND ((r21.day = r12.day))))
++                    Remote SQL: SELECT r12.v, r21.w FROM (public.ev_2 r12 INNER JOIN public.ev2_2 r21 ON (((r12.tenant = r21.tenant)) AND ((r12.day = r21.day))))
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s1 < COMMIT TRANSACTION
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s2 < COMMIT TRANSACTION
+ s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s3 < COMMIT TRANSACTION
+#### 417 initplan
+# SELECT cust FROM orders WHERE oid = (SELECT max(id) FROM ref1);
+ 20
+ s1 < CLOSE c1
+ s1 < CLOSE c2
+ s1 < COMMIT TRANSACTION
+ s1 < FETCH 100 FROM c1
+ s1 < FETCH 100 FROM c2
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s1 < bind: 
+ s1 < bind: "20"
+ s1 < prepare: DECLARE c1 CURSOR FOR SELECT id FROM public.ref WHERE ((id IS NOT NULL)) ORDER BY id DESC NULLS FIRST
+ s1 < prepare: DECLARE c2 CURSOR FOR SELECT cust FROM public.orders WHERE ((oid = $1::integer))
+-s2 < COMMIT TRANSACTION
+-s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s3 < COMMIT TRANSACTION
+-s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+#### 432 traffic
+# SELECT r.id, (SELECT max(o.oid) FROM orders o WHERE o.cust = r.id) FROM ref1 r ORDER BY 1;
+ 1|3001
+ 2|1802
+ 3|1803
+ 4|1804
+ 5|1805
+ 6|1806
+ 7|1807
+ 8|1808
+ 9|1809
+ 10|1810
+ 11|1811
+ 12|1812
+ 13|1813
+ 14|1814
+ 15|1815
+ 16|1816
+ 17|1817
+ 18|1818
+ 19|1819
+ 20|1820
+ s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c1
+-s1 < CLOSE c4
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
++s1 < CLOSE c2
+ s1 < COMMIT TRANSACTION
+ s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c4
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
++s1 < FETCH 100 FROM c2
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s1 < bind: 
+ s1 < bind: "1"
+ s1 < bind: "10"
+ s1 < bind: "11"
+ s1 < bind: "12"
+ s1 < bind: "13"
+ s1 < bind: "14"
+ s1 < bind: "15"
+ s1 < bind: "16"
+ s1 < bind: "17"
+ s1 < bind: "18"
+ s1 < bind: "19"
+ s1 < bind: "2"
+ s1 < bind: "20"
+ s1 < bind: "3"
+ s1 < bind: "4"
+ s1 < bind: "5"
+ s1 < bind: "6"
+ s1 < bind: "7"
+ s1 < bind: "8"
+ s1 < bind: "9"
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s1 < prepare: DECLARE c4 CURSOR FOR SELECT id FROM public.ref ORDER BY id ASC NULLS LAST
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
+-s2 < CLOSE c2
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT id FROM public.ref ORDER BY id ASC NULLS LAST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s1 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
++s2 < CLOSE c3
+ s2 < COMMIT TRANSACTION
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
+-s2 < FETCH 100 FROM c2
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
++s2 < FETCH 100 FROM c3
+ s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s2 < bind: "1"
+ s2 < bind: "10"
+ s2 < bind: "11"
+ s2 < bind: "12"
+ s2 < bind: "13"
+ s2 < bind: "14"
+ s2 < bind: "15"
+ s2 < bind: "16"
+ s2 < bind: "17"
+ s2 < bind: "18"
+ s2 < bind: "19"
+ s2 < bind: "2"
+ s2 < bind: "20"
+ s2 < bind: "3"
+ s2 < bind: "4"
+ s2 < bind: "5"
+ s2 < bind: "6"
+ s2 < bind: "7"
+ s2 < bind: "8"
+ s2 < bind: "9"
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s2 < prepare: DECLARE c2 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
+-s3 < CLOSE c3
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s2 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
++s3 < CLOSE c4
+ s3 < COMMIT TRANSACTION
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
+-s3 < FETCH 100 FROM c3
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
++s3 < FETCH 100 FROM c4
+ s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ s3 < bind: "1"
+ s3 < bind: "10"
+ s3 < bind: "11"
+ s3 < bind: "12"
+ s3 < bind: "13"
+ s3 < bind: "14"
+ s3 < bind: "15"
+ s3 < bind: "16"
+ s3 < bind: "17"
+ s3 < bind: "18"
+ s3 < bind: "19"
+ s3 < bind: "2"
+ s3 < bind: "20"
+ s3 < bind: "3"
+ s3 < bind: "4"
+ s3 < bind: "5"
+ s3 < bind: "6"
+ s3 < bind: "7"
+ s3 < bind: "8"
+ s3 < bind: "9"
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+-s3 < prepare: DECLARE c3 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
++s3 < prepare: DECLARE c4 CURSOR FOR SELECT oid FROM public.orders WHERE ((oid IS NOT NULL)) AND ((cust = $1::integer)) ORDER BY oid DESC NULLS FIRST
+#### 435 async,output
+# EXPLAIN (VERBOSE, COSTS OFF) UPDATE orders SET region = lower(region) WHERE cust = 6 AND random() >= 0;
+ Update on public.orders
+   Foreign Update on public.orders_1
+     Remote SQL: UPDATE public.orders SET region = $2 WHERE ctid = $1
+   Foreign Update on public.orders_2
+     Remote SQL: UPDATE public.orders SET region = $2 WHERE ctid = $1
+   Foreign Update on public.orders_3
+     Remote SQL: UPDATE public.orders SET region = $2 WHERE ctid = $1
+   ->  Append
++        Filter: (random() >= '0'::double precision)
+         ->  Async Foreign Scan on public.orders_1
+               Output: lower(orders_1.region), orders_1.tableoid, orders_1.ctid, orders_1.*
+-              Filter: (random() >= '0'::double precision)
+               Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
+         ->  Async Foreign Scan on public.orders_2
+               Output: lower(orders_2.region), orders_2.tableoid, orders_2.ctid, orders_2.*
+-              Filter: (random() >= '0'::double precision)
+               Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
+         ->  Async Foreign Scan on public.orders_3
+               Output: lower(orders_3.region), orders_3.tableoid, orders_3.ctid, orders_3.*
+-              Filter: (random() >= '0'::double precision)
+               Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
+#### 445 output
+# EXPLAIN (VERBOSE, COSTS OFF) UPDATE orders SET region = lower(region) WHERE cust = 6 AND random() >= 0;
+ Update on public.orders
+   Foreign Update on public.orders_1
+     Remote SQL: UPDATE public.orders SET region = $2 WHERE ctid = $1
+   Foreign Update on public.orders_2
+     Remote SQL: UPDATE public.orders SET region = $2 WHERE ctid = $1
+   Foreign Update on public.orders_3
+     Remote SQL: UPDATE public.orders SET region = $2 WHERE ctid = $1
+   ->  Append
++        Filter: (random() >= '0'::double precision)
+         ->  Foreign Scan on public.orders_1
+               Output: lower(orders_1.region), orders_1.tableoid, orders_1.ctid, orders_1.*
+-              Filter: (random() >= '0'::double precision)
+               Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
+         ->  Foreign Scan on public.orders_2
+               Output: lower(orders_2.region), orders_2.tableoid, orders_2.ctid, orders_2.*
+-              Filter: (random() >= '0'::double precision)
+               Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
+         ->  Foreign Scan on public.orders_3
+               Output: lower(orders_3.region), orders_3.tableoid, orders_3.ctid, orders_3.*
+-              Filter: (random() >= '0'::double precision)
+               Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 6)) FOR UPDATE
+#### 453 inherit,output
+# EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM items i USING orders o WHERE o.oid = i.oid AND o.oid = 42;
+ Delete on public.items i
+   Foreign Delete on public.items_1 i_1
+     Remote SQL: DELETE FROM public.items WHERE ctid = $1
+   ->  Nested Loop
+         Output: o.ctid, i_1.tableoid, i_1.ctid, ((o.*)::orders), o.tableoid
+         ->  Foreign Scan on public.items_1 i_1
+-              Output: i_1.oid, i_1.tableoid, i_1.ctid
++              Output: i_1.tableoid, i_1.ctid, i_1.oid
+               Remote SQL: SELECT oid, ctid FROM public.items WHERE ((oid = 42)) FOR UPDATE
+         ->  Materialize
+-              Output: o.ctid, o.oid, ((o.*)::orders), o.tableoid
++              Output: o.ctid, ((o.*)::orders), o.tableoid, o.oid
+               ->  Foreign Scan on public.orders_1 o
+-                    Output: o.ctid, o.oid, o.*, o.tableoid
++                    Output: o.ctid, o.*, o.tableoid, o.oid
+                     Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((oid = 42))
+#### 471 single
+# SELECT count(*) FROM rb;
+ 150
+ s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s1 < prepare: DECLARE c1 CURSOR FOR SELECT NULL FROM public.rb_1
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT count(*) FROM public.rb_1
+ s1 < bind: 
+ s1 < FETCH 100 FROM c1
+-s1 < FETCH 100 FROM c1
+ s1 < CLOSE c1
+ s1 < COMMIT TRANSACTION
+#### 523 output,rowmark
+# EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.qty FROM orders o JOIN items i USING (oid) WHERE o.cust = 5 FOR UPDATE OF o;
+ LockRows
+-  Output: o.oid, i.qty, o.ctid, i.ctid, ((o.*)::orders), o.tableoid, ((i.*)::items), i.tableoid
++  Output: o.oid, i.qty, o.ctid, i.ctid, o.*, o.tableoid, i.*, i.tableoid
+   ->  Hash Join
+         Output: o.oid, i.qty, o.ctid, i.ctid, ((o.*)::orders), o.tableoid, ((i.*)::items), i.tableoid
+         Hash Cond: (i.oid = o.oid)
+         ->  Append
+               ->  Foreign Scan on public.items_1 i_1
+                     Output: i_1.qty, i_1.ctid, i_1.oid, i_1.*, i_1.tableoid
+                     Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
+               ->  Foreign Scan on public.items_2 i_2
+                     Output: i_2.qty, i_2.ctid, i_2.oid, i_2.*, i_2.tableoid
+                     Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
+               ->  Foreign Scan on public.items_3 i_3
+                     Output: i_3.qty, i_3.ctid, i_3.oid, i_3.*, i_3.tableoid
+                     Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
+         ->  Hash
+               Output: o.oid, o.ctid, ((o.*)::orders), o.tableoid
+               ->  Append
+                     ->  Foreign Scan on public.orders_1 o_1
+                           Output: o_1.oid, o_1.ctid, o_1.*, o_1.tableoid
+                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5)) FOR UPDATE
+                     ->  Foreign Scan on public.orders_2 o_2
+                           Output: o_2.oid, o_2.ctid, o_2.*, o_2.tableoid
+                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5)) FOR UPDATE
+                     ->  Foreign Scan on public.orders_3 o_3
+                           Output: o_3.oid, o_3.ctid, o_3.*, o_3.tableoid
+                           Remote SQL: SELECT oid, cust, region, d, amount, ctid FROM public.orders WHERE ((cust = 5)) FOR UPDATE
+#### 532 output,partitionwise
+# EXPLAIN (VERBOSE, COSTS OFF) WITH t AS (SELECT oid, sum(qty) q FROM items GROUP BY oid) SELECT o.oid, q FROM orders o JOIN t USING (oid) WHERE o.cust = 8;
+ Hash Join
+   Output: o.oid, (sum(items.qty))
+-  Hash Cond: (items.oid = o.oid)
++  Hash Cond: (t.oid = o.oid)
+   ->  Append
+         ->  Foreign Scan
+               Output: items.oid, (sum(items.qty))
+               Relations: Aggregate on (public.items_1 items)
+               Remote SQL: SELECT oid, sum(qty) FROM public.items GROUP BY 1
+         ->  Foreign Scan
+               Output: items_1.oid, (sum(items_1.qty))
+               Relations: Aggregate on (public.items_2 items_1)
+               Remote SQL: SELECT oid, sum(qty) FROM public.items GROUP BY 1
+         ->  Foreign Scan
+               Output: items_2.oid, (sum(items_2.qty))
+               Relations: Aggregate on (public.items_3 items_2)
+               Remote SQL: SELECT oid, sum(qty) FROM public.items GROUP BY 1
+   ->  Hash
+         Output: o.oid
+         ->  Append
+               ->  Foreign Scan on public.orders_1 o_1
+                     Output: o_1.oid
+                     Remote SQL: SELECT oid FROM public.orders WHERE ((cust = 8))
+               ->  Foreign Scan on public.orders_2 o_2
+                     Output: o_2.oid
+                     Remote SQL: SELECT oid FROM public.orders WHERE ((cust = 8))
+               ->  Foreign Scan on public.orders_3 o_3
+                     Output: o_3.oid
+                     Remote SQL: SELECT oid FROM public.orders WHERE ((cust = 8))

@@ -63,7 +63,7 @@ func PGStatisticExtColumnsPG18() []catalog.Column {
 		{Name: "stxkeys", Type: catalog.Type{Name: "int2vector"}, Ordinal: 5},
 		{Name: "stxstattarget", Type: catalog.Type{Name: "int2"}, Ordinal: 6},
 		{Name: "stxkind", Type: catalog.Type{Name: "char[]"}, Ordinal: 7},
-		{Name: "stxexprs", Type: catalog.Type{Name: "text"}, Ordinal: 8},
+		{Name: "stxexprs", Type: catalog.Type{Name: "pg_node_tree"}, Ordinal: 8},
 	}
 }
 
@@ -134,6 +134,13 @@ func syncStatisticExtRow(ctx *Context, obj *catalog.StatisticsObject) error {
 	exprsText := ""
 	if len(obj.Exprs) > 0 {
 		exprsText = formatTextArray(obj.Exprs)
+	}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok && obj.StoredExprs != "" {
+		if tbl, ok := im.LookupTableByOID(obj.TableOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); ok {
+			if tree, ok := storedStatisticsExprs(im, tbl, obj); ok {
+				exprsText = tree
+			}
+		}
 	}
 
 	row := Row{

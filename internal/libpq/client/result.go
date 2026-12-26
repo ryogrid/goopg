@@ -1,6 +1,7 @@
 package client
 
 import (
+	"encoding/binary"
 	"strconv"
 	"strings"
 )
@@ -64,22 +65,45 @@ type Result struct {
 	// ErrMsg is PQresultErrorMessage: the formatted text with trailing newline.
 	ErrMsg string
 
-	cells [][]byte // row-major; nil is NULL
-	ntups int
+	// rows are the values of each DataRow message as they came: the length, or
+	// -1 for NULL, and the bytes. dataRow has checked them.
+	rows [][]byte
 }
 
 // NumRows is PQntuples.
-func (r *Result) NumRows() int { return r.ntups }
+func (r *Result) NumRows() int { return len(r.rows) }
 
 // Value is PQgetvalue: a cell, or nil for NULL. The bytes are immutable and
 // stay valid as long as they are referenced; a small cell keeps the block of
 // up to 64 kB it was received in alive, so copy what outlives the result.
-func (r *Result) Value(row, col int) []byte { return r.cells[row*len(r.Columns)+col] }
+func (r *Result) Value(row, col int) []byte {
+	cell, rest := nextCell(r.rows[row])
+	for ; col > 0; col-- {
+		cell, rest = nextCell(rest)
+	}
+	return cell
+}
+
+func nextCell(p []byte) (cell, rest []byte) {
+	n := int32(binary.BigEndian.Uint32(p))
+	if p = p[4:]; n < 0 {
+		return nil, p
+	}
+	return p[:n:n], p[n:]
+}
 
 // Row returns the cells of one row.
-func (r *Result) Row(row int) [][]byte {
-	n := len(r.Columns)
-	return r.cells[row*n : (row+1)*n : (row+1)*n]
+func (r *Result) Row(row int) [][]byte { return r.AppendRow(nil, row) }
+
+// AppendRow appends the cells of one row to cells.
+func (r *Result) AppendRow(cells [][]byte, row int) [][]byte {
+	p := r.rows[row]
+	for range r.Columns {
+		var cell []byte
+		cell, p = nextCell(p)
+		cells = append(cells, cell)
+	}
+	return cells
 }
 
 // CmdTuples is PQcmdTuples: the row count of the command tag as text, or "".

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"math"
 	"math/big"
 	"math/rand"
@@ -55,7 +56,7 @@ func TestNumericDivUint128MatchesBigPath(t *testing.T) {
 		if err != nil {
 			t.Fatalf("big path error for %s / %s: %v", formatDatumDateStyle(a, nil), formatDatumDateStyle(b, nil), err)
 		}
-		if got.Scale != want.Scale || formatDatumDateStyle(got, nil) != formatDatumDateStyle(want, nil) {
+		if got.Flags != want.Flags || !bytes.Equal(got.Buf, want.Buf) || got.Int != want.Int || got.Scale != want.Scale || formatDatumDateStyle(got, nil) != formatDatumDateStyle(want, nil) {
 			t.Fatalf("%s / %s = %s (scale %d), want %s (scale %d)",
 				formatDatumDateStyle(a, nil), formatDatumDateStyle(b, nil),
 				formatDatumDateStyle(got, nil), got.Scale, formatDatumDateStyle(want, nil), want.Scale)
@@ -69,8 +70,8 @@ func TestNumericDivUint128MatchesBigPath(t *testing.T) {
 func TestNumericDivUint128RoundingAndDeclines(t *testing.T) {
 	n := func(m int64, s int16) Datum { return Datum{Kind: KindNumeric, Int: m, Scale: s} }
 	// 20/3 and -20/3 at rscale 16 round the trailing 6 up, away from zero;
-	// 10/-4 is exact. (A quotient below 1 takes rscale 20, whose 20 digits
-	// pass a uint64: the big path's case.)
+	// 10/-4 is exact. A quotient below 1 takes rscale 20, whose 20 digits
+	// pass an int64 or a uint64.
 	for _, c := range []struct {
 		a, b Datum
 		want string
@@ -79,6 +80,8 @@ func TestNumericDivUint128RoundingAndDeclines(t *testing.T) {
 		{n(-20, 0), n(3, 0), "-6.6666666666666667"},
 		{n(10, 0), n(-4, 0), "-2.5000000000000000"},
 		{n(10, 0), n(3, 0), "3.3333333333333333"},
+		{n(2, 0), n(3, 0), "0.66666666666666666667"},
+		{n(-1, 0), n(8, 0), "-0.12500000000000000000"},
 	} {
 		want, err := numericDivBig(c.a, c.b, 0)
 		if err != nil {
@@ -93,15 +96,13 @@ func TestNumericDivUint128RoundingAndDeclines(t *testing.T) {
 		}
 	}
 	// Declines: a zero divisor (numericDiv raises 22012 on the big path), a
-	// zero numerator, a magnitude past uint64, a quotient past int64, and a
-	// 20-digit quotient (2/3 at rscale 20).
+	// zero numerator, a magnitude past uint64, and a numerator past 128 bits.
 	huge := NewNumericBigDatum(new(big.Int).Lsh(big.NewInt(1), 70), 0)
 	for name, c := range map[string][2]Datum{
 		"zero divisor":   {n(5, 0), n(0, 0)},
 		"zero numerator": {n(0, 0), n(5, 0)},
 		"wide operand":   {huge, n(3, 0)},
 		"wide quotient":  {n(math.MaxInt64, 0), n(1, 18)},
-		"wide shift":     {n(2, 0), n(3, 0)},
 	} {
 		if _, ok := numericDivUint128(c[0], c[1]); ok {
 			t.Fatalf("%s: answered, want a decline", name)

@@ -127,6 +127,18 @@ func (m *Manager) ReplOriginProgress(id uint16) (uint64, bool) {
 	return st.RemoteLSN, true
 }
 
+// ReplOriginLocalLSN is the end of the local commit record of the last remote
+// transaction applied, 0 without one.
+func (m *Manager) ReplOriginLocalLSN(id uint16) uint64 {
+	s := &m.replOrigins
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st, ok := s.states[id]; ok {
+		return st.LocalLSN
+	}
+	return 0
+}
+
 // DropReplOrigin is replorigin_state_clear. Its WAL record
 // (XLOG_REPLORIGIN_DROP) is not written: an origin dropped after the last
 // checkpoint and before a crash comes back from the checkpoint file with its

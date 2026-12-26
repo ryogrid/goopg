@@ -35,7 +35,10 @@ package nodes
 //
 // Design: docs/design/0123-0004-pgnodes-query-serializer.md.
 
-import "github.com/goopg/goopg/internal/parser"
+import (
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
 
 // selectedColsBias is -FirstLowInvalidHeapAttributeNumber
 // (postgres/src/include/access/sysattr.h: FirstLowInvalidHeapAttributeNumber ==
@@ -87,6 +90,7 @@ type queryScope struct {
 	effName string
 	byName  map[string]ColumnInfo
 	used    map[int32]bool
+	oldNew  bool // OLD is varno 1 and NEW is 2 (trigger_qual.go)
 }
 
 // ResolveViewQuery converts a goopg view definition into the canonical
@@ -115,8 +119,10 @@ func ResolveViewQuery(sel *parser.SelectStmt, r RelationResolver) (*Query, error
 		}
 	}
 	rv := sel.From[0]
-	if rv.Subquery != nil || rv.TableFunc != nil || rv.Only ||
-		rv.Alias != "" || len(rv.Columns) != 0 {
+	// goopg's own alias for a name that it stored by OID is no AS clause.
+	stored := catalog.IsStoredName(rv.Schema) && rv.Alias == rv.Name
+	if rv.Subquery != nil || rv.TableFunc != nil || rv.Only || !stored && rv.Alias != "" ||
+		len(rv.Columns) != 0 && !(stored && catalog.HasOwnColumns(rv.Schema)) {
 		return nil, ErrUnsupported
 	}
 	rel, ok := r.LookupRelation(rv.Schema, rv.Name)
@@ -124,6 +130,17 @@ func ResolveViewQuery(sel *parser.SelectStmt, r RelationResolver) (*Query, error
 		return nil, ErrUnsupported
 	}
 
+	if stored {
+		as := *rel
+		as.Relname = rv.Alias
+		as.Columns = append([]ColumnInfo(nil), rel.Columns...)
+		for i := range as.Columns {
+			if i < len(rv.Columns) {
+				as.Columns[i].Name = rv.Columns[i]
+			}
+		}
+		rel = &as
+	}
 	scope := newQueryScope(rel)
 
 	// Target list: each ResTarget becomes a TargetEntry. A bare `*` or any
@@ -150,9 +167,11 @@ func ResolveViewQuery(sel *parser.SelectStmt, r RelationResolver) (*Query, error
 		quals = n
 	}
 
-	colnames := make([]string, len(rel.Columns))
-	for i, c := range rel.Columns {
-		colnames[i] = c.Name
+	colnames := make([]string, 0, len(rel.Columns))
+	for _, c := range rel.Columns {
+		if !catalog.IsLaterColumn(c.Name) {
+			colnames = append(colnames, c.Name)
+		}
 	}
 
 	rte := &RangeTblEntry{
@@ -395,7 +414,12 @@ func (s *queryScope) resolveColumnRef(c *parser.ColumnRef) (Node, uint32, error)
 	if c.Schema != "" {
 		return nil, 0, ErrUnsupported
 	}
-	if c.Table != "" && c.Table != s.effName {
+	varno := s.varno
+	switch {
+	case s.oldNew && c.Table == "old":
+	case s.oldNew && c.Table == "new":
+		varno = 2
+	case s.oldNew || c.Table != "" && c.Table != s.effName:
 		return nil, 0, ErrUnsupported
 	}
 	col, ok := s.byName[c.Column]
@@ -404,7 +428,7 @@ func (s *queryScope) resolveColumnRef(c *parser.ColumnRef) (Node, uint32, error)
 	}
 	s.used[col.Attno] = true
 	return &Var{
-		Varno:            s.varno,
+		Varno:            varno,
 		Varattno:         col.Attno,
 		Vartype:          col.TypeOID,
 		Vartypmod:        col.Typmod,
@@ -412,7 +436,7 @@ func (s *queryScope) resolveColumnRef(c *parser.ColumnRef) (Node, uint32, error)
 		Varnullingrels:   nil, // empty -> "(b)"
 		Varlevelsup:      0,
 		Varreturningtype: 0, // VAR_RETURNING_DEFAULT
-		Varnosyn:         s.varno,
+		Varnosyn:         varno,
 		Varattnosyn:      col.Attno,
 		Location:         -1,
 	}, col.TypeOID, nil

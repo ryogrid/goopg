@@ -26,7 +26,7 @@ func TestPgInputIsValidEnum(t *testing.T) {
 		{"purple", true},
 		{"mauve", false},
 		{"", false},
-		{"RED", true},   // case-insensitive
+		{"RED", false}, // labels are case-sensitive
 		{"MAUVE", false},
 	}
 

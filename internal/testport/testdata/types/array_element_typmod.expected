@@ -1,0 +1,36 @@
+-- The type modifier of an array holds for each element.
+create table cc(c char(2)[], t timestamp(0)[], ti time(0)[], iv interval(0)[], tz timestamptz(0)[], y interval year[]);
+CREATE TABLE
+copy cc(c) from stdin;
+ERROR:  value too long for type character(2)
+CONTEXT:  COPY cc, line 1, column c: "{a,abc}"
+copy cc from stdin;
+COPY 1
+insert into cc values ('{ab}', '{2020-01-01 00:00:00.7}', '{00:00:00.7}', '{00:00:00.7}', '{2020-01-01 00:00:00.7+02}', '{1 year 5 mons}');
+INSERT 0 1
+insert into cc(t, tz) values (array['2020-01-01 00:00:00.7'::timestamp], array[timestamptz '2020-01-01 00:00:00.7+02']) returning t;
+            t            
+-------------------------
+ {"2020-01-01 00:00:01"}
+(1 row)
+
+INSERT 0 1
+insert into cc(c) values ('{abc}');
+ERROR:  value too long for type character(2)
+set timezone = 'UTC';
+SET
+select * from cc;
+      c      |                t                 |     ti     |              iv              |             tz             |     y      
+-------------+----------------------------------+------------+------------------------------+----------------------------+------------
+ {"a ",NULL} | {"2020-01-01 00:00:01",infinity} | {24:00:00} | {"1 day 00:00:02",-infinity} | {"2019-12-31 22:00:01+00"} | {"1 year"}
+ {ab}        | {"2020-01-01 00:00:01"}          | {00:00:01} | {00:00:01}                   | {"2019-12-31 22:00:01+00"} | {"1 year"}
+             | {"2020-01-01 00:00:01"}          |            |                              | {"2019-12-31 22:00:01+00"} | 
+(3 rows)
+
+select t[1] = '2020-01-01 00:00:01' from cc where t[2] is null;
+ ?column? 
+----------
+ t
+ t
+(2 rows)
+

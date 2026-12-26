@@ -19,7 +19,7 @@ func TestEncodeBtreeInsertPGRoundTrip(t *testing.T) {
 	rel := storage.RelFileNode{DBOid: 33, RelOid: 44, Fork: storage.MainFork}
 	item := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06}
 
-	framed, err := EncodeBtreeInsertPG(rel, 9, 5, item)
+	framed, err := EncodeBtreeInsertPG(rel, 9, 5, 0, item)
 	if err != nil {
 		t.Fatal(err)
 	}

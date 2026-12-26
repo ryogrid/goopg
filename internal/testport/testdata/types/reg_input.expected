@@ -1,0 +1,418 @@
+-- Input and output of the reg* types: the value is an OID, the name is looked up
+-- when it is read and when it is written.
+\set SHOW_CONTEXT never
+create table t(a int); create schema s; create table s.u(a int);
+CREATE TABLE
+CREATE SCHEMA
+CREATE TABLE
+create collation s.co from "C"; create text search configuration s.tc (copy = english); create role reg_input_r;
+CREATE COLLATION
+CREATE TEXT SEARCH CONFIGURATION
+CREATE ROLE
+select '{t,s.u,pg_class}'::regclass[];
+     regclass     
+------------------
+ {t,s.u,pg_class}
+(1 row)
+
+select '{t,nope}'::regclass[];
+ERROR:  relation "nope" does not exist
+LINE 1: select '{t,nope}'::regclass[];
+               ^
+select 'nope'::regclass;
+ERROR:  relation "nope" does not exist
+LINE 1: select 'nope'::regclass;
+               ^
+select x from (values ('{nope}')) v(x) where x::regclass[] is null;
+ERROR:  relation "nope" does not exist
+select 'english'::regconfig, 'simple'::regdictionary, 's.tc'::regconfig;
+ regconfig | regdictionary | regconfig 
+-----------+---------------+-----------
+ english   | simple        | s.tc
+(1 row)
+
+select 'nope'::regconfig;
+ERROR:  text search configuration "nope" does not exist
+LINE 1: select 'nope'::regconfig;
+               ^
+select 'nope'::regdictionary;
+ERROR:  text search dictionary "nope" does not exist
+LINE 1: select 'nope'::regdictionary;
+               ^
+select 's.nope'::regconfig;
+ERROR:  text search configuration "s.nope" does not exist
+LINE 1: select 's.nope'::regconfig;
+               ^
+select 'x.nope'::regconfig;
+ERROR:  text search configuration "x.nope" does not exist
+LINE 1: select 'x.nope'::regconfig;
+               ^
+select 'a.b.c.d'::regconfig;
+ERROR:  improper qualified name (too many dotted names): a.b.c.d
+LINE 1: select 'a.b.c.d'::regconfig;
+               ^
+select 'C'::regcollation, '"C"'::regcollation, 's.co'::regcollation;
+ERROR:  collation "c" for encoding "UTF8" does not exist
+LINE 1: select 'C'::regcollation, '"C"'::regcollation, 's.co'::regco...
+               ^
+select 'nope'::regcollation;
+ERROR:  collation "nope" for encoding "UTF8" does not exist
+LINE 1: select 'nope'::regcollation;
+               ^
+select 'nope'::regnamespace;
+ERROR:  schema "nope" does not exist
+LINE 1: select 'nope'::regnamespace;
+               ^
+select 'nope'::regrole;
+ERROR:  role "nope" does not exist
+LINE 1: select 'nope'::regrole;
+               ^
+select 'nope'::regproc;
+ERROR:  function "nope" does not exist
+LINE 1: select 'nope'::regproc;
+               ^
+select 'nope'::regoper;
+ERROR:  operator does not exist: nope
+LINE 1: select 'nope'::regoper;
+               ^
+select 'nope'::regtype;
+ERROR:  type "nope" does not exist
+LINE 1: select 'nope'::regtype;
+               ^
+select 'nope(int)'::regprocedure;
+ERROR:  function "nope(int)" does not exist
+LINE 1: select 'nope(int)'::regprocedure;
+               ^
+select 'nope(int,int)'::regoperator;
+ERROR:  operator does not exist: nope(int,int)
+LINE 1: select 'nope(int,int)'::regoperator;
+               ^
+select 1259::regclass, 1259::oid::regclass, 'pg_class'::regclass::oid, 'pg_class'::regclass::int, 'pg_class'::regclass::int8;
+ regclass | regclass | oid  | int4 | int8 
+----------+----------+------+------+------
+ pg_class | pg_class | 1259 | 1259 | 1259
+(1 row)
+
+select 65::regproc, 96::regoper, 96::regoperator, 23::regtype, 65::regprocedure, 10::regrole, 11::regnamespace, 100::regcollation, 3748::regconfig, 3765::regdictionary;
+ regproc |   regoper    |    regoperator     | regtype |      regprocedure       | regrole  | regnamespace | regcollation | regconfig | regdictionary 
+---------+--------------+--------------------+---------+-------------------------+----------+--------------+--------------+-----------+---------------
+ int4eq  | pg_catalog.= | =(integer,integer) | integer | int4eq(integer,integer) | postgres | pg_catalog   | "default"    | simple    | simple
+(1 row)
+
+select 65::regproc::oid, 96::regoper::oid, 23::regtype::oid, 65::regprocedure::oid, 11::regnamespace::oid, 100::regcollation::oid, 3748::regconfig::oid, 3765::regdictionary::oid;
+ oid | oid | oid | oid | oid | oid | oid  | oid  
+-----+-----+-----+-----+-----+-----+------+------
+  65 |  96 |  23 |  65 |  11 | 100 | 3748 | 3765
+(1 row)
+
+select '-'::regclass, '0'::regclass, 0::regclass, '-'::regconfig, '0'::regcollation, 99999::regclass, 99999::regtype, 99999::regproc, 99999::regconfig;
+ regclass | regclass | regclass | regconfig | regcollation | regclass | regtype | regproc | regconfig 
+----------+----------+----------+-----------+--------------+----------+---------+---------+-----------
+ -        | -        | -        | -         | -            | 99999    | 99999   | 99999   | 99999
+(1 row)
+
+select 'pg_class'::regclass = 1259, 'pg_class'::regclass = 1259::oid, 1259 = any('{pg_class}'::regclass[]), 'pg_class'::regclass = any('{1259,1247}'), 'int4'::regtype = 23, 'int4in'::regproc = 42, '=(int4,int4)'::regoperator = 96;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+----------
+ t        | t        | t        | t        | t        | t        | t
+(1 row)
+
+select oid::regclass, relnamespace::regnamespace, relowner::regrole from pg_class where relname in ('pg_class','t') order by 1;
+   oid    | relnamespace | relowner 
+----------+--------------+----------
+ pg_class | pg_catalog   | postgres
+ t        | public       | postgres
+(2 rows)
+
+create table r(a regclass, b regtype[], c regproc, d regconfig, e regcollation, f regrole);
+CREATE TABLE
+insert into r values ('t','{int4,text}','int4in','english','"C"','reg_input_r'), (null,null,null,null,null,null),('nope','{}',null,null,null,null);
+ERROR:  relation "nope" does not exist
+LINE 1: ...,'reg_input_r'), (null,null,null,null,null,null),('nope','{}...
+                                                             ^
+insert into r values ('t','{int4,text}','int4in','english','"C"','reg_input_r');
+INSERT 0 1
+insert into r values ('t','{int4,nope}','int4in','english','"C"','reg_input_r');
+ERROR:  type "nope" does not exist
+LINE 1: insert into r values ('t','{int4,nope}','int4in','english','...
+                                  ^
+insert into r values ('t','{int4}','int4in','nope','"C"','reg_input_r');
+ERROR:  text search configuration "nope" does not exist
+LINE 1: insert into r values ('t','{int4}','int4in','nope','"C"','re...
+                                                    ^
+select * from r; select a::oid = 't'::regclass, b[1]::oid, c::oid, d::oid, e::oid from r;
+ a |       b        |   c    |    d    |  e  |      f      
+---+----------------+--------+---------+-----+-------------
+ t | {integer,text} | int4in | english | "C" | reg_input_r
+(1 row)
+
+ ?column? | b  | c  |   d   |  e  
+----------+----+----+-------+-----
+ t        | 23 | 42 | 13228 | 950
+(1 row)
+
+select pg_typeof('t'::regclass::text), 't'::regclass::text || 'x', 't'::text::regclass;
+ pg_typeof | ?column? | regclass 
+-----------+----------+----------
+ text      | tx       | t
+(1 row)
+
+select pg_input_is_valid('nope','regclass'), (pg_input_error_info('nope','regconfig')).*;
+ pg_input_is_valid |                     message                     | detail | hint | sql_error_code 
+-------------------+-------------------------------------------------+--------+------+----------------
+ f                 | text search configuration "nope" does not exist |        |      | 42704
+(1 row)
+
+select to_regclass('nope'), to_regtype('int4'), to_regproc('int4in'), to_regcollation('"C"');
+ to_regclass | to_regtype | to_regproc | to_regcollation 
+-------------+------------+------------+-----------------
+             | integer    | int4in     | "C"
+(1 row)
+
+create table q(a regnamespace, b regoper, c regoperator, d regconfig, e regdictionary, f regnamespace[], g regconfig[]);
+CREATE TABLE
+insert into q values ('pg_catalog','pg_catalog.||/','+(int4,int4)','english','simple','{public}','{english,simple}');
+INSERT 0 1
+insert into q values ('public','||/','+(int4,int4)','english','simple','{public}','{english,simple}'),(null,null,null,null,null,null,null),('-','0','0','-','-','{-}','{-}');
+INSERT 0 3
+insert into q(a,d) select 11::regnamespace, 'german';
+INSERT 0 1
+select * from q; select a::oid, b::oid, c::oid, d::oid, e::oid, f::oid[], g[1]::oid, a::text, d::text, d||'x' from q; create index on q(a); create index on q(c); set enable_seqscan=off; select a from q where a = 'pg_catalog'::regnamespace;
+     a      |  b  |         c          |    d    |   e    |    f     |        g         
+------------+-----+--------------------+---------+--------+----------+------------------
+ pg_catalog | ||/ | +(integer,integer) | english | simple | {public} | {english,simple}
+ public     | ||/ | +(integer,integer) | english | simple | {public} | {english,simple}
+            |     |                    |         |        |          | 
+ -          | 0   | 0                  | -       | -      | {-}      | {-}
+ pg_catalog |     |                    | german  |        |          | 
+(5 rows)
+
+  a   |  b  |  c  |   d   |  e   |   f    |   g   |     a      |    d    | ?column? 
+------+-----+-----+-------+------+--------+-------+------------+---------+----------
+   11 | 597 | 551 | 13228 | 3765 | {2200} | 13228 | pg_catalog | english | englishx
+ 2200 | 597 | 551 | 13228 | 3765 | {2200} | 13228 | public     | english | englishx
+      |     |     |       |      |        |       |            |         | 
+    0 |   0 |   0 |     0 |    0 | {0}    |     0 | -          | -       | -x
+   11 |     |     | 13236 |      |        |       | pg_catalog | german  | germanx
+(5 rows)
+
+CREATE INDEX
+CREATE INDEX
+SET
+     a      
+------------
+ pg_catalog
+ pg_catalog
+(2 rows)
+
+select a from q order by a; select c from q where c='+(int4,int4)'::regoperator;
+     a      
+------------
+ -
+ pg_catalog
+ pg_catalog
+ public
+ 
+(5 rows)
+
+         c          
+--------------------
+ +(integer,integer)
+ +(integer,integer)
+(2 rows)
+
+select a, count(*) from q group by a order by a; select d, count(*) from q group by d order by d; select d from q where d = 'german'::regconfig; select d from q where d::oid = 'german'::regconfig;
+     a      | count 
+------------+-------
+ -          |     1
+ pg_catalog |     2
+ public     |     1
+            |     1
+(4 rows)
+
+    d    | count 
+---------+-------
+ -       |     1
+ english |     2
+ german  |     1
+         |     1
+(4 rows)
+
+   d    
+--------
+ german
+(1 row)
+
+   d    
+--------
+ german
+(1 row)
+
+copy q to stdout; copy q(a,b,c,d,e) from stdin;
+pg_catalog	||/	+(integer,integer)	english	simple	{public}	{english,simple}
+public	||/	+(integer,integer)	english	simple	{public}	{english,simple}
+\N	\N	\N	\N	\N	\N	\N
+-	0	0	-	-	{-}	{-}
+pg_catalog	\N	\N	german	\N	\N	\N
+COPY 1
+create text search configuration tc (copy=english); create schema s2; create text search configuration s2.tc2 (copy=english); create text search dictionary s2.td (template=simple);
+CREATE TEXT SEARCH CONFIGURATION
+CREATE SCHEMA
+CREATE TEXT SEARCH CONFIGURATION
+CREATE TEXT SEARCH DICTIONARY
+select 'tc'::regconfig, 's2.tc2'::regconfig, 's2.td'::regdictionary, 's2.tc2'::regconfig::oid >= 16384; set search_path = s2; select 'tc2'::regconfig, 'td'::regdictionary, 'public.tc'::regconfig; 
+ regconfig | regconfig | regdictionary | ?column? 
+-----------+-----------+---------------+----------
+ tc        | s2.tc2    | s2.td         | t
+(1 row)
+
+SET
+ regconfig | regdictionary | regconfig 
+-----------+---------------+-----------
+ tc2       | td            | public.tc
+(1 row)
+
+prepare x(regclass) as select $1, $1::oid, $1::text; execute x('pg_class'); execute x(1259);
+PREPARE
+ ?column? | oid  |   text   
+----------+------+----------
+ pg_class | 1259 | pg_class
+(1 row)
+
+ ?column? | oid  |   text   
+----------+------+----------
+ pg_class | 1259 | pg_class
+(1 row)
+
+select format('%s %I', 'pg_class'::regclass, 'pg_type'::regclass), 'pg_class'::regclass || 'a', concat(1259::regclass, 11::regnamespace), array_agg(x) from (values (1259::regclass),(0)) v(x);
+      format      | ?column?  |       concat       |  array_agg   
+------------------+-----------+--------------------+--------------
+ pg_class pg_type | pg_classa | pg_classpg_catalog | {pg_class,-}
+(1 row)
+
+select '' ::regclass; select ' pg_class '::regclass; select (-1)::int4::oid::regclass; select 5000000000::regclass; select '5000000000'::regclass;
+ERROR:  invalid name syntax
+LINE 1: select '' ::regclass;
+               ^
+ regclass 
+----------
+ pg_class
+(1 row)
+
+  regclass  
+------------
+ 4294967295
+(1 row)
+
+ERROR:  OID out of range
+ERROR:  value "5000000000" is out of range for type oid
+LINE 1: select '5000000000'::regclass;
+               ^
+select '25 1082'::oidvector::regtype[], array[23,25]::oid[]::regtype[], proargtypes::regtype[], proallargtypes::regtype[] from pg_proc where oid=1299 or oid = 2;
+      regtype      |     array      | proargtypes | proallargtypes 
+-------------------+----------------+-------------+----------------
+ [0:1]={text,date} | {integer,text} | {}          | 
+(1 row)
+
+select x::regtype from unnest(array['int4','text[]']) x; select '{int4,"character varying"}'::regtype[]; select array['int4','text']::regtype[];
+    x    
+---------
+ integer
+ text[]
+(2 rows)
+
+            regtype            
+-------------------------------
+ {integer,"character varying"}
+(1 row)
+
+     array      
+----------------
+ {integer,text}
+(1 row)
+
+select case when 65::regproc::text = '-' then 1 end, 0::regproc::text, coalesce(null, 0::regproc), 65::regproc <> 0, 0::regproc is null, oprcode, oprcode::oid, oprcode = 65 , oprcode::regprocedure from pg_operator where oid = 96;
+ case | text | coalesce | ?column? | ?column? | oprcode | oprcode | ?column? |         oprcode         
+------+------+----------+----------+----------+---------+---------+----------+-------------------------
+      | -    | -        | t        | f        | int4eq  |      65 | t        | int4eq(integer,integer)
+(1 row)
+
+select min(x::oid), max(x) from (values (65::regproc)) v(x); select 65::regproc::varchar(3), 65::regproc::name; select cast('int4in' as regproc) , regproc 'int4in', regclass('pg_class'), regconfig('english');
+ min | max 
+-----+-----
+  65 |  65
+(1 row)
+
+ varchar |  name  
+---------+--------
+ int     | int4eq
+(1 row)
+
+ regproc | regproc | regclass | regconfig 
+---------+---------+----------+-----------
+ int4in  | int4in  | pg_class | english
+(1 row)
+
+-- operators show their schema when the search path does not lead to them
+reset search_path;
+RESET
+create operator ~=~ (function = int4eq, leftarg = int4, rightarg = int4);
+CREATE OPERATOR
+select '~=~(int4,int4)'::regoperator, '~=~(int4,int4)'::regoperator::text; set search_path = '';
+     regoperator      |         text         
+----------------------+----------------------
+ ~=~(integer,integer) | ~=~(integer,integer)
+(1 row)
+
+SET
+select 'public.~=~(int4,int4)'::regoperator, 'public.~=~(int4,int4)'::regoperator::text, 'public.t'::regclass; reset search_path;
+         regoperator         |            text             | regclass 
+-----------------------------+-----------------------------+----------
+ public.~=~(integer,integer) | public.~=~(integer,integer) | public.t
+(1 row)
+
+RESET
+-- the position of a literal that an assignment reads; the length coercion and values of rows have none
+create table i(a int, d date, v varchar(2), n numeric(3,1), b bit(2), e float8[]);
+CREATE TABLE
+insert into i values (1, null, 'a'), ('1x', null, 'b');
+ERROR:  invalid input syntax for type integer: "1x"
+LINE 1: insert into i values (1, null, 'a'), ('1x', null, 'b');
+                                              ^
+insert into i(d) select '2020-13-01';
+ERROR:  date/time field value out of range: "2020-13-01"
+LINE 1: insert into i(d) select '2020-13-01';
+                                ^
+HINT:  Perhaps you need a different "DateStyle" setting.
+insert into i(v) values ('abc');
+ERROR:  value too long for type character varying(2)
+insert into i(n) values ('100');
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 3, scale 1 must round to an absolute value less than 10^2.
+insert into i(b) values ('101');
+ERROR:  bit string length 3 does not match type bit(2)
+insert into i(a) select x::int from (values ('1x')) v(x);
+ERROR:  invalid input syntax for type integer: "1x"
+insert into i values (1);
+INSERT 0 1
+update i set a = 2, d = 'x';
+ERROR:  invalid input syntax for type date: "x"
+LINE 1: update i set a = 2, d = 'x';
+                                ^
+insert into i(a) values ('3x') on conflict do nothing;
+ERROR:  invalid input syntax for type integer: "3x"
+LINE 1: insert into i(a) values ('3x') on conflict do nothing;
+                                 ^
+select '-1'::oid, (-1)::int4::oid, 4294967295::oid::int4;
+    oid     |    oid     | int4 
+------------+------------+------
+ 4294967295 | 4294967295 |   -1
+(1 row)
+
+select '4294967296'::oid;
+ERROR:  value "4294967296" is out of range for type oid
+LINE 1: select '4294967296'::oid;
+               ^
+drop owned by reg_input_r; drop role reg_input_r;
+DROP OWNED
+DROP ROLE

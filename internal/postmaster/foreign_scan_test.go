@@ -294,12 +294,12 @@ func TestForeignScanLifecycle(t *testing.T) {
 	events("SELECT id FROM a WHERE 1/(id-3) > 5", "pq: division by zero (22012)", "begin(a) end(a)")
 	f.failAt["a"] = 2
 	events("SELECT * FROM a", "pq: connection lost (HV000)", "begin(a) end(a)")
-	events("SELECT a.id FROM b JOIN a ON a.id = b.id ORDER BY 1", "pq: connection lost (HV000)", "begin(a) begin(b) end(a) end(b)")
+	events("SELECT a.id FROM a JOIN b ON a.id = b.id ORDER BY 1", "pq: connection lost (HV000)", "begin(a) begin(b) rescan(b) end(a) end(b)")
 	delete(f.failAt, "a")
 	f.failBegin = "b"
 	events("SELECT * FROM b", "pq: could not connect (08001)", "begin(b)")
 	f.failBegin = ""
-	events("SELECT * FROM a, b", "", "begin(a) begin(b) end(a) end(b)")
+	events("SELECT * FROM a, b", "", "begin(a) begin(b) rescan(b) rescan(b) rescan(b) rescan(b) end(a) end(b)")
 }
 
 // TestForeignScanCursors keeps foreign scans open in portals.
@@ -434,6 +434,10 @@ func TestForeignScanRowMarks(t *testing.T) {
 		{"SELECT * FROM va FOR UPDATE", "a:UPDATE"},
 		{"SELECT * FROM va v, b FOR SHARE OF b, v", "a:SHARE b:SHARE"},
 		{"SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id LIMIT 1) FOR SHARE", "a:SHARE"},
+		{"SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id) FOR SHARE", "a:SHARE"},
+		{"SELECT * FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.id = a.id) FOR SHARE", "a:SHARE"},
+		{"SELECT * FROM a WHERE id IN (SELECT id FROM b) FOR SHARE", "a:SHARE"},
+		{"SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b, part WHERE b.id = a.id AND part.id = b.id) FOR UPDATE", "a:UPDATE"},
 		{"WITH w AS (SELECT * FROM a) SELECT w.id FROM w, b FOR SHARE", "b:SHARE"},
 		{"SELECT * FROM (SELECT * FROM a FOR UPDATE) s, b", "a:UPDATE"},
 		{"SELECT * FROM part FOR NO KEY UPDATE", "part1:NO KEY UPDATE part2:NO KEY UPDATE"},
@@ -470,15 +474,16 @@ func TestForeignScanExplain(t *testing.T) {
 	explain("(COSTS OFF)", "SELECT t FROM a x ORDER BY id", `Foreign Scan on a x
   Memory Conds: `)
 	explain("(COSTS OFF, VERBOSE)", "SELECT x.t, b.n FROM a x JOIN b ON x.id = b.id WHERE x.n > 1", `Hash Join
-  Output: b.id, b.n, b.t, x.id, x.n, x.t
+  Output: x.t, b.n
   Hash Cond: (b.id = x.id)
   ->  Foreign Scan on rem.b
-        Output: b.id, b.n
+        Output: b.id, b.n, b.t
         Memory Conds: 
         Memory Rows: 4
   ->  Hash
+        Output: x.t, x.id
         ->  Foreign Scan on rem.a x
-              Output: x.id, x.t
+              Output: x.t, x.id
               Memory Conds: n
               Memory Rows: 5`)
 	explain("(COSTS OFF, ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF)", "SELECT t FROM a WHERE id > 3 AND t IS NULL", `Foreign Scan on a (actual rows=0.00 loops=1)
@@ -488,48 +493,42 @@ func TestForeignScanExplain(t *testing.T) {
 	explain("(COSTS OFF, FORMAT JSON)", "SELECT t FROM a x WHERE id > 3", `[
   {
     "Plan": {
-      "Alias": "x",
-      "Disabled": false,
-      "Memory Conds": "id",
       "Node Type": "Foreign Scan",
       "Operation": "Select",
-      "Plan Rows": 333,
-      "Plan Width": 32,
+      "Parallel Aware": false,
+      "Async Capable": false,
       "Relation Name": "a",
-      "Startup Cost": 100,
-      "Total Cost": 200
+      "Alias": "x",
+      "Disabled": false,
+      "Memory Conds": "id"
     }
   }
 ]`)
-	explain("(COSTS OFF, VERBOSE, FORMAT YAML)", "SELECT t FROM a WHERE id > 3 AND t IS NULL", `- Plan:
-    Alias: "a"
-    Disabled: false
-    Filter: "(a.t IS NULL)"
-    Memory Conds: "id"
-    Memory Rows: 5
+	explain("(COSTS OFF, VERBOSE, FORMAT YAML)", "SELECT t FROM a WHERE id > 3 AND t IS NULL", `- Plan: 
     Node Type: "Foreign Scan"
     Operation: "Select"
-    Output:
-      - "t"
-    Plan Rows: 2
-    Plan Width: 32
+    Parallel Aware: false
+    Async Capable: false
     Relation Name: "a"
     Schema: "rem"
-    Startup Cost: 100
-    Total Cost: 200`)
+    Alias: "a"
+    Disabled: false
+    Output: 
+      - "t"
+    Filter: "(a.t IS NULL)"
+    Memory Conds: "id"
+    Memory Rows: 5`)
 	explain("(COSTS OFF, FORMAT XML)", "SELECT t FROM a WHERE id > 3", `<explain xmlns="http://www.postgresql.org/2009/explain">
   <Query>
     <Plan>
+      <Node-Type>Foreign Scan</Node-Type>
+      <Operation>Select</Operation>
+      <Parallel-Aware>false</Parallel-Aware>
+      <Async-Capable>false</Async-Capable>
+      <Relation-Name>a</Relation-Name>
       <Alias>a</Alias>
       <Disabled>false</Disabled>
       <Memory-Conds>id</Memory-Conds>
-      <Node-Type>Foreign Scan</Node-Type>
-      <Operation>Select</Operation>
-      <Plan-Rows>333</Plan-Rows>
-      <Plan-Width>32</Plan-Width>
-      <Relation-Name>a</Relation-Name>
-      <Startup-Cost>100</Startup-Cost>
-      <Total-Cost>200</Total-Cost>
     </Plan>
   </Query>
 </explain>`)

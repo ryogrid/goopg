@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -64,7 +65,7 @@ const (
 )
 
 type typeDepNode struct {
-	kind     string // "type", "arraytype", "domain", "function", "aggregate", "table", "column", "attribute"
+	kind     string // "type", "arraytype", "domain", "function", "aggregate", "cast", "table", "column", "attribute"
 	oid      uint32
 	classID  uint32
 	subID    int
@@ -75,6 +76,7 @@ type typeDepNode struct {
 	column   string                 // column / attribute name
 	comp     *catalog.CompositeType // attribute owner
 	domain   *catalog.Domain
+	cast     *catalog.Cast
 	internal bool
 	// Type-like nodes ("type", "domain", and their "arraytype"): the type's
 	// name and OIDs the dependents are matched against; elem links an array
@@ -95,15 +97,15 @@ type typeDepTarget struct {
 func depTypeRef(spelling string) (string, bool) {
 	s := strings.TrimSpace(spelling)
 	isArray := false
-	// CREATE TYPE ... AS keeps the parser's spaces: "st [ ]".
+	// CREATE TYPE ... AS keeps the parser's spaces: "os . st [ ]".
 	if i := strings.IndexByte(s, '['); i >= 0 {
 		s, isArray = strings.TrimSpace(s[:i]), true
 	}
 	if i := strings.IndexByte(s, '('); i >= 0 {
 		s = strings.TrimSpace(s[:i])
 	}
-	s = depTypeBaseName(s)
-	return strings.ToLower(strings.Trim(s, `"`)), isArray
+	s = strings.TrimSpace(depTypeBaseName(s))
+	return strings.Trim(s, `"`), isArray
 }
 
 // columnTypeRef is a column's declared type: the domain name when it was
@@ -129,7 +131,7 @@ func columnDomain(im *catalog.InMemory, dbOid uint32, col catalog.Column) *catal
 	if i := strings.IndexAny(ref, "[("); i >= 0 {
 		ref = strings.TrimSpace(ref[:i])
 	}
-	if d, ok := im.LookupDomain(strings.ToLower(strings.ReplaceAll(ref, `"`, "")), dbOid); ok {
+	if d, ok := im.LookupDomain(strings.ReplaceAll(ref, `"`, ""), dbOid); ok {
 		return d
 	}
 	return nil
@@ -161,9 +163,9 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 	}
 	var routines []*catalog.Routine
 	if rs := cat.Routines(); rs != nil {
-		routines = rs.List()
+		routines = rs.ListInDB(dbOid)
 	}
-	aggs := im.ListUserAggregates()
+	aggs := (&foreignDDL{ctx: ctx, im: im, dbOid: catalog.NamespaceDBOid(dbOid)}).aggregates()
 	tables := im.UserTableHandles(catalog.NamespaceDBOid(dbOid))
 	var comps []*catalog.CompositeType
 	for _, ct := range im.AllCompositeTypes() {
@@ -179,6 +181,16 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 		}
 	}
 	sort.Slice(domains, func(i, j int) bool { return domains[i].OID < domains[j].OID })
+	if owner := im.TypeTempOwner(oid); owner != "" {
+		// Only temporary objects of the session can use a temporary type. The
+		// names below may mean a permanent type of the same name.
+		schema := catalog.TempSchemaName(owner)
+		routines = slices.DeleteFunc(routines, func(r *catalog.Routine) bool { return r.Schema != schema })
+		aggs = slices.DeleteFunc(aggs, func(a *catalog.UserAggregate) bool { return im.SchemaNameForOID(a.NamespaceOID) != schema })
+		tables = slices.DeleteFunc(tables, func(t *catalog.Table) bool { return t.TempOwner != owner })
+		comps = slices.DeleteFunc(comps, func(c *catalog.CompositeType) bool { return c.TempOwner != owner })
+		domains = slices.DeleteFunc(domains, func(d *catalog.Domain) bool { return d.TempOwner != owner })
+	}
 
 	// matches reports whether a reference (static type t / OID tOID) names
 	// the type-like node base (its array type when wantArray).
@@ -192,14 +204,14 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 		name, isArray := depTypeBaseName(t.Name), t.IsArray
 		if strings.HasSuffix(name, "[]") {
 			name, isArray = strings.TrimSuffix(name, "[]"), true
-		} else if strings.HasPrefix(name, "_") && strings.EqualFold(name[1:], base.tname) {
+		} else if strings.HasPrefix(name, "_") && base.tname != "" && name[1:] == base.tname {
 			name, isArray = name[1:], true
 		}
-		return isArray == wantArray && strings.EqualFold(name, base.tname)
+		return base.tname != "" && isArray == wantArray && name == base.tname
 	}
 	matchesName := func(base *typeDepNode, spelling string, wantArray bool) bool {
 		name, isArray := depTypeRef(spelling)
-		return isArray == wantArray && name == strings.ToLower(base.tname)
+		return base.tname != "" && isArray == wantArray && name == base.tname
 	}
 	routineUses := func(base *typeDepNode, r *catalog.Routine, wantArray bool) bool {
 		for i, t := range r.ArgTypes {
@@ -213,28 +225,13 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 		}
 		return matches(base, r.ReturnType, r.ReturnTypeOID, wantArray)
 	}
-	aggResultType := func(a *catalog.UserAggregate) string {
-		if a.FinalFunc != "" {
-			for _, r := range routines {
-				if strings.EqualFold(r.Name, a.FinalFunc) {
-					rt := r.ReturnType.Name
-					if r.ReturnType.IsArray {
-						rt += "[]"
-					}
-					return rt
-				}
-			}
-			return ""
-		}
-		return a.SType
-	}
 	aggUses := func(base *typeDepNode, a *catalog.UserAggregate, wantArray bool) bool {
 		for _, t := range a.ArgTypes {
 			if matchesName(base, t, wantArray) {
 				return true
 			}
 		}
-		return matchesName(base, aggResultType(a), wantArray)
+		return matchesName(base, a.ResultType, wantArray)
 	}
 
 	nodes := map[string]*typeDepNode{}
@@ -249,12 +246,18 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 	}
 	fnNode := func(r *catalog.Routine) *typeDepNode {
 		return node("function", r.OID, 0, func() *typeDepNode {
-			return &typeDepNode{kind: "function", oid: r.OID, classID: depClassProc, desc: "function " + routineDependencyDesc(r), routine: r}
+			return &typeDepNode{kind: "function", oid: r.OID, classID: depClassProc, desc: "function " + routineDependencyDesc(r), routine: r, internal: isRangeConstructor(r)}
 		})
 	}
 	aggNode := func(a *catalog.UserAggregate) *typeDepNode {
 		return node("aggregate", a.OID, 0, func() *typeDepNode {
 			return &typeDepNode{kind: "aggregate", oid: a.OID, classID: depClassProc, desc: "function " + aggregateDependencyDesc(a), agg: a}
+		})
+	}
+	casts := im.ListCasts(dbOid)
+	castNode := func(c *catalog.Cast) *typeDepNode {
+		return node("cast", c.OID, 0, func() *typeDepNode {
+			return &typeDepNode{kind: "cast", oid: c.OID, classID: pgCastClassOID, desc: castDependencyDesc(ctx, c), cast: c}
 		})
 	}
 	arrayNode := func(base *typeDepNode) *typeDepNode {
@@ -287,6 +290,15 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 					out = append(out, aggNode(a))
 				}
 			}
+			for _, c := range casts {
+				typ := base.tOID
+				if wantArray {
+					typ = base.tArrayOID
+				}
+				if source, target := c.TypeOIDs(); typ != 0 && (source == typ || target == typ) {
+					out = append(out, castNode(c))
+				}
+			}
 			// A typed table (`CREATE TABLE … OF type`) depends on its
 			// type (heap_create_with_catalog records reloftype).
 			if !wantArray && base.tOID != 0 {
@@ -301,7 +313,7 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 			}
 			// Columns of the type (AddNewAttributeTuples records each
 			// attribute's dependency on atttypid).
-			lname := strings.ToLower(base.tname)
+			lname := base.tname
 			for _, tbl := range tables {
 				if tbl.IsSequence {
 					continue
@@ -314,8 +326,12 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 					// A column of a domain depends on that domain by OID
 					// (atttypid): with same-named domains in two schemas a
 					// name match would hit both. M0110-0001e2b.
-					if dom := columnDomain(im, dbOid, col); dom != nil && base.tOID != 0 {
-						if dom.OID != base.tOID || isArr != wantArray {
+					if row := col.Type.RowTypeOID; row != 0 && col.DeclaredTypeName == "" {
+						if row != base.tOID || isArr != wantArray {
+							continue
+						}
+					} else if dom := columnDomain(im, dbOid, col); dom != nil && base.tOID != 0 {
+						if dom.OID != base.tOID || im.IsArrayOfDomain(col.Type, dom, dbOid) != wantArray {
 							continue
 						}
 					} else if name != lname || isArr != wantArray {
@@ -367,13 +383,14 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 				}))
 			}
 		case "function":
-			name := n.routine.Name
+			for _, c := range casts {
+				if c.FuncOID == n.routine.OID {
+					out = append(out, castNode(c))
+				}
+			}
 			for _, a := range aggs {
-				for _, f := range []string{a.SFunc, a.FinalFunc, a.CombineFunc, a.SerialFunc} {
-					if f != "" && strings.EqualFold(depTypeBaseName(f), name) {
-						out = append(out, aggNode(a))
-						break
-					}
+				if slices.Contains(a.FunctionOIDs(), n.routine.OID) {
+					out = append(out, aggNode(a))
 				}
 			}
 		}
@@ -420,14 +437,18 @@ func depTypeBaseName(name string) string {
 // routineDependencyDesc is getObjectDescription's `name(argtypes)` for a
 // function: format_type names, `[]` for arrays, OUT arguments omitted.
 func routineDependencyDesc(r *catalog.Routine) string {
+	return routineDescription(r, func(i int) string { return dependencyTypeName(r.ArgTypes[i].Name, r.ArgTypes[i].IsArray) })
+}
+
+func routineDescription(r *catalog.Routine, argType func(i int) string) string {
 	parts := make([]string, 0, len(r.ArgTypes))
-	for i, t := range r.ArgTypes {
+	for i := range r.ArgTypes {
 		if i < len(r.ArgModes) && r.ArgModes[i] == "o" {
 			continue
 		}
-		parts = append(parts, dependencyTypeName(t.Name, t.IsArray))
+		parts = append(parts, argType(i))
 	}
-	return strings.ToLower(r.Name) + "(" + strings.Join(parts, ",") + ")"
+	return pgQuoteIdent(r.Name) + "(" + strings.Join(parts, ",") + ")"
 }
 
 // aggregateDependencyDesc is the same description for an aggregate's
@@ -437,13 +458,13 @@ func aggregateDependencyDesc(a *catalog.UserAggregate) string {
 	for _, t := range a.ArgTypes {
 		parts = append(parts, dependencyTypeName(strings.TrimSuffix(t, "[]"), strings.HasSuffix(t, "[]")))
 	}
-	return strings.ToLower(a.Name) + "(" + strings.Join(parts, ",") + ")"
+	return a.Name + "(" + strings.Join(parts, ",") + ")"
 }
 
 func dependencyTypeName(name string, isArray bool) string {
 	canon := dropCompatCanonicalType(name)
 	if canon == "" {
-		canon = strings.ToLower(depTypeBaseName(name))
+		canon = depTypeBaseName(name)
 	}
 	if isArray {
 		canon += "[]"
@@ -451,107 +472,12 @@ func dependencyTypeName(name string, isArray bool) string {
 	return canon
 }
 
-// dropTypeDependents applies reportDependentObjects to DROP TYPE: RESTRICT
-// with a reportable dependent is 2BP01; CASCADE reports them (one NOTICE, or
-// a count with a DETAIL list) and drops them in deletion order.
-func (o *ddlOp) dropTypeDependents(typeName string, oid, arrayOID uint32, cascade bool, pos int) error {
-	targets := typeDependentObjects(o.ctx, typeName, oid, arrayOID)
-	var reported []typeDepTarget
-	for i := len(targets) - 1; i >= 0; i-- {
-		if !targets[i].node.internal {
-			reported = append(reported, targets[i])
-		}
-	}
-	if len(reported) == 0 {
-		return nil
-	}
-	if !cascade {
-		lines := make([]string, len(reported))
-		for i, t := range reported {
-			lines[i] = t.node.desc + " depends on " + t.dependee.desc
-		}
-		return &ExecError{Code: "2BP01", Pos: pos,
-			Message: fmt.Sprintf("cannot drop type %s because other objects depend on it", typeName),
-			Detail:  strings.Join(lines, "\n"),
-			Hint:    "Use DROP ... CASCADE to drop the dependent objects too."}
-	}
-	if len(reported) == 1 {
-		o.ctx.AddNotice("drop cascades to " + reported[0].node.desc)
-	} else {
-		lines := make([]string, len(reported))
-		for i, t := range reported {
-			lines[i] = "drop cascades to " + t.node.desc
-		}
-		o.ctx.AddNoticeWithDetail(fmt.Sprintf("drop cascades to %d other objects", len(reported)), strings.Join(lines, "\n"))
-	}
-	im, _ := o.ctx.Catalog.(*catalog.InMemory)
-	rs := routineRegistry(o.ctx)
-	for _, t := range targets {
-		switch t.node.kind {
-		case "aggregate":
-			if im != nil && im.DropUserAggregate(t.node.agg.Name) && t.node.agg.OID != 0 {
-				deleteAggregateCatalogRows(o.ctx, t.node.agg.OID)
-			}
-		case "table":
-			name := parser.ObjectName{Schema: t.node.table.Schema, Name: t.node.table.Name}
-			if err := o.dropTableByRef(name, t.node.table, false); err != nil {
-				return err
-			}
-		case "column":
-			// The column, not its table (ATExecDropColumn via
-			// doDeletion's RemoveAttributeById). A table dropped earlier
-			// in this walk takes its columns with it.
-			tbl := t.node.table
-			if im == nil || !tableStillRegistered(im, o.ctx.CurrentDatabaseOid, tbl) {
-				continue
-			}
-			act := parser.AlterTableAction{Kind: parser.AlterTableDropColumn, ColumnName: t.node.column}
-			if err := o.dropColumn(tbl, act, false, true); err != nil {
-				return err
-			}
-		case "attribute":
-			if im == nil {
-				continue
-			}
-			if err := o.dropCompositeAttribute(im, t.node.comp, t.node.column); err != nil {
-				return err
-			}
-		case "domain":
-			if im == nil {
-				continue
-			}
-			o.dropDomainObject(im, t.node.domain)
-		case "function":
-			if rs == nil {
-				continue
-			}
-			if err := rs.DropRoutine(t.node.routine); err == nil {
-				if werr := o.walLogDropRoutine(t.node.routine.OID); werr != nil {
-					return werr
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// tableStillRegistered reports whether tbl is still a live relation of the
-// database (a cascade may have dropped it before reaching its column).
-func tableStillRegistered(im *catalog.InMemory, dbOid uint32, tbl *catalog.Table) bool {
-	for _, t := range im.UserTableHandles(catalog.NamespaceDBOid(dbOid)) {
-		if t == tbl {
-			return true
-		}
-	}
-	return false
-}
-
 // dropCompositeAttribute removes attribute name from composite type ct, as
 // ALTER TYPE … DROP ATTRIBUTE does (execAlterTypeAttrCmds' re-sync).
 func (o *ddlOp) dropCompositeAttribute(cat *catalog.InMemory, ct *catalog.CompositeType, name string) error {
 	fields := make([]catalog.CompositeField, 0, len(ct.Fields))
 	for _, f := range ct.Fields {
-		if !strings.EqualFold(f.Name, name) {
+		if f.Name != name {
 			fields = append(fields, f)
 		}
 	}

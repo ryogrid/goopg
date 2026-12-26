@@ -1,0 +1,108 @@
+create table ec(v varchar(5), a int);
+CREATE TABLE
+explain (costs off) select * from ec order by v collate "POSIX";
+          QUERY PLAN           
+-------------------------------
+ Sort
+   Sort Key: v COLLATE "POSIX"
+   ->  Seq Scan on ec
+(3 rows)
+
+explain (costs off) select a from ec order by v collate "POSIX";
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Sort
+   Sort Key: ((v)::character varying(5)) COLLATE "POSIX"
+   ->  Seq Scan on ec
+(3 rows)
+
+explain (costs off) select v collate "C" from ec order by v collate "C";
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Sort
+   Sort Key: ((v)::character varying(5)) COLLATE "C"
+   ->  Seq Scan on ec
+(3 rows)
+
+explain (costs off) select v, v collate "C" from ec order by 2;
+        QUERY PLAN         
+---------------------------
+ Sort
+   Sort Key: v COLLATE "C"
+   ->  Seq Scan on ec
+(3 rows)
+
+explain (costs off) select v collate "C", v from ec order by 1 limit 4;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Limit
+   ->  Sort
+         Sort Key: ((v)::character varying(5)) COLLATE "C"
+         ->  Seq Scan on ec
+(4 rows)
+
+explain (costs off) select * from ec where a > 2 order by v collate "C" limit 4;
+           QUERY PLAN            
+---------------------------------
+ Limit
+   ->  Sort
+         Sort Key: v COLLATE "C"
+         ->  Seq Scan on ec
+               Filter: (a > 2)
+(5 rows)
+
+explain (costs off) select * from ec where a > 2 order by v collate "C" for update;
+           QUERY PLAN            
+---------------------------------
+ LockRows
+   ->  Sort
+         Sort Key: v COLLATE "C"
+         ->  Seq Scan on ec
+               Filter: (a > 2)
+(5 rows)
+
+explain (costs off) select v collate "C", max(v) from ec group by 1 order by 1;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Sort
+   Sort Key: ((v)::character varying(5)) COLLATE "C"
+   ->  HashAggregate
+         Group Key: (v)::character varying(5)
+         ->  Seq Scan on ec
+(5 rows)
+
+explain (costs off) select * from (select v, a from ec order by v collate "C" offset 0) s where a = 1;
+             QUERY PLAN             
+------------------------------------
+ Subquery Scan on s
+   Filter: (s.a = 1)
+   ->  Sort
+         Sort Key: ec.v COLLATE "C"
+         ->  Seq Scan on ec
+(5 rows)
+
+explain (costs off, verbose) select v, a from ec order by v collate "C", a;
+                 QUERY PLAN                  
+---------------------------------------------
+ Sort
+   Output: v, a, ((v)::character varying(5))
+   Sort Key: ec.v COLLATE "C", ec.a
+   ->  Seq Scan on public.ec
+         Output: v, a, v
+(5 rows)
+
+explain (costs off, verbose) select rank() over (order by v collate "C") from ec;
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
+ WindowAgg
+   Output: rank() OVER w1, ((v)::character varying(5))
+   Window: w1 AS (ORDER BY ((ec.v)::character varying(5)) ROWS UNBOUNDED PRECEDING)
+   ->  Sort
+         Output: ((v)::character varying(5))
+         Sort Key: ((ec.v)::character varying(5)) COLLATE "C"
+         ->  Seq Scan on public.ec
+               Output: v
+(8 rows)
+
+drop table ec;
+DROP TABLE

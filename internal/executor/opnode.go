@@ -316,6 +316,7 @@ type filterState struct {
 	// the sort TID side-channel, so opOpen enables it on the spine below
 	// (markSlabSorts) before the child opens. EX3-05 Cut A.
 	needsCTID bool
+	early     *indexEarlyQual // as filterOp.early
 }
 
 // projectState is the per-node state for OpProject.
@@ -324,13 +325,22 @@ type projectState struct {
 	ctx       *Context
 	srcSlot   Slot         // temp slot for the child's output
 	outCells  []Datum      // persistent output buffer, reused across Next calls
-	targExprs []int32      // root indices into exprs slab (one per target)
+	targExprs []int32      // root indices into exprs slab (one per target), or deadTarget
 	exprs     exprTreeSlab // set at Open time from the shared opTreeSlab.exprs
 	// needsCTID is set at build time when any target contains a
 	// *optimizer.CTIDExpr (`SELECT ctid ... ORDER BY ...`). Same contract
 	// as filterState.needsCTID. EX3-05 Cut A.
 	needsCTID bool
+	// copyComputed is projectOp.copyComputed.
+	copyComputed bool
+	// ownCells is projectOp.ownCells.
+	ownCells bool
+	// ownNulls is optimizer.Project.OwnNulls.
+	ownNulls bool
 }
+
+// deadTarget stands for a target that no reader of the projection needs.
+const deadTarget int32 = -2
 
 // limitState is the per-node state for OpLimit.
 // WITH TIES support added M0097-0042: when withTies is true, continue emitting
@@ -347,6 +357,10 @@ type limitState struct {
 	skipped        int64
 	withTies       bool
 	inTiesPhase    bool
+	childPlan      optimizer.Node
+	childOpen      bool // the child was opened: not with LIMIT 0
+	boundErr       error
+	ctx            *Context
 }
 
 // opAdapterState wraps a legacy Operator for non-migrated operators.
@@ -469,6 +483,8 @@ type OpIterator struct {
 	ctx     *Context
 	// trig is the statement's AFTER trigger query level (M0146-0076).
 	trig stmtAfterTriggers
+	// held are the statement's tables.
+	held HeldTables
 	// readSets is the plan's index-scan read sets, computed on the first
 	// Open (M0122-0012 C34); prevReadSets is the Context's value it
 	// replaced, restored at Close so a nested statement leaves its caller's
@@ -496,6 +512,9 @@ func (it *OpIterator) Open(ctx *Context) error {
 	}
 	it.prevReadSets, ctx.indexReadSets = ctx.indexReadSets, it.readSets
 	it.trig = stmtAfterTriggers{}
+	if it.held.session == nil {
+		it.held = ctx.HoldTables()
+	}
 	saved := it.trig.swapIn(ctx)
 	err := opOpen(it.tree, it.rootIdx, ctx)
 	it.trig.noteErr(ctx, err)
@@ -522,6 +541,7 @@ func (it *OpIterator) Next() (TupleSlot, error) {
 
 // Close implements Operator.
 func (it *OpIterator) Close() error {
+	defer it.held.Release()
 	if it.ctx != nil {
 		it.ctx.indexReadSets = it.prevReadSets
 	}
@@ -689,41 +709,24 @@ func opOpen(tree *opTreeSlab, idx int32, ctx *Context) error {
 		s.offsetCount = 0
 		s.inTiesPhase = false
 		s.tieKeyVals = nil
-		if err := opOpen(tree, n.childA, ctx); err != nil {
-			return err
-		}
-		if s.limitExprIdx != noExpr {
-			v, err := evalFastExpr(tree.exprs, s.limitExprIdx, nil, ctx)
-			if err != nil {
-				return err
-			}
-			if v.IsNull() {
-				// NULL LIMIT means no limit (return all rows) — unless WITH TIES. M0097-0042.
-				if s.withTies {
-					return &ExecError{Code: "22004",
-						Message: "row count cannot be null in FETCH FIRST ... WITH TIES clause"}
+		s.ctx = ctx
+		s.limitCount, s.offsetCount, s.boundErr = evalLimitBounds(s.limitExprIdx, s.offsetExprIdx,
+			func(idx int32) (Datum, error) {
+				if idx == noExpr {
+					return NullDatum, nil
 				}
-			} else {
-				if v.Kind != KindInt {
-					return &ExecError{Code: "42804", Message: "LIMIT must be integer"}
-				}
-				s.limitCount = v.Int
-			}
+				return evalFastExpr(tree.exprs, idx, nil, ctx)
+			})
+		if s.boundErr != nil {
+			s.childOpen = false
+			return nil
 		}
-		if s.offsetExprIdx != noExpr {
-			v, err := evalFastExpr(tree.exprs, s.offsetExprIdx, nil, ctx)
-			if err != nil {
-				return err
-			}
-			// NULL OFFSET means no offset (start from beginning). M0097-0042.
-			if !v.IsNull() {
-				if v.Kind != KindInt {
-					return &ExecError{Code: "42804", Message: "OFFSET must be integer"}
-				}
-				s.offsetCount = v.Int
-			}
+		s.childOpen = s.limitCount != 0
+		if !s.childOpen {
+			return openSkippedScans(ctx, s.childPlan) // LIMIT_EMPTY
 		}
-		return nil
+		setSlabTupleBound(tree, n.childA, tuplesNeeded(s.limitCount, s.offsetCount, s.withTies))
+		return opOpen(tree, n.childA, ctx)
 
 	case OpUpdate:
 		s := n.state.(*updateOpState)
@@ -782,6 +785,11 @@ func opClose(tree *opTreeSlab, idx int32) error {
 		return opClose(tree, n.childA)
 
 	case OpLimit:
+		s := n.state.(*limitState)
+		if !s.childOpen {
+			return nil
+		}
+		s.childOpen = false
 		return opClose(tree, n.childA)
 
 	case OpUpdate:
@@ -896,6 +904,9 @@ func filterOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 		if !dst.HasRow {
 			return nil
 		}
+		if s.early != nil && s.early.judged {
+			return nil
+		}
 		v, err := evalFastExpr(s.exprs, s.predIdx, dst, s.ctx)
 		if err != nil {
 			return err
@@ -928,9 +939,33 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 	}
 	s.outCells = s.outCells[:ntargets]
 	for i, predIdx := range s.targExprs {
+		if predIdx == deadTarget {
+			s.outCells[i] = NullDatum
+			if seqScanDeformPoison {
+				s.outCells[i] = deformPoisonDatum()
+			}
+			continue
+		}
+		// evalFastExpr would return the Datum in memory for every column. An
+		// index out of range is left to it.
+		if predIdx != noExpr && !s.ownNulls && !seqScanDeformPoison {
+			if c := s.exprs[predIdx].column(); c >= 0 && c < len(s.srcSlot.Cells) {
+				s.outCells[i] = s.srcSlot.Cells[c]
+				if s.ownCells {
+					s.outCells[i] = ownComputedValue(s.outCells[i])
+				}
+				continue
+			}
+		}
 		v, err := evalFastExpr(s.exprs, predIdx, &s.srcSlot, s.ctx)
 		if err != nil {
 			return err
+		}
+		if s.ownCells || s.copyComputed && s.exprs[predIdx].Kind != ExprColumnRef {
+			v = ownComputedValue(v)
+		}
+		if s.ownNulls && v.IsNullExtended() {
+			v = NullDatum
 		}
 		s.outCells[i] = v
 	}
@@ -952,6 +987,12 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 // WITH TIES support added M0097-0042.
 func limitOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 	s := n.state.(*limitState)
+	if s.boundErr != nil {
+		return s.boundErr
+	}
+	if !s.childOpen {
+		return EOF
+	}
 	for s.skipped < s.offsetCount {
 		if err := opNext(tree, n.childA, dst); err != nil {
 			return err
@@ -978,8 +1019,11 @@ func limitOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 		}
 		// Evaluate ORDER BY key exprs on the new row and compare to tieKeyVals.
 		for i, idx := range s.tieKeyExprIdxs {
-			v, err := evalFastExpr(tree.exprs, idx, dst, nil)
-			if err != nil || !datumEquals(v, s.tieKeyVals[i]) {
+			v, err := evalFastExpr(tree.exprs, idx, dst, s.ctx)
+			if err != nil {
+				return err
+			}
+			if datumKey(v) != datumKey(s.tieKeyVals[i]) {
 				return EOF
 			}
 		}
@@ -993,11 +1037,11 @@ func limitOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 	if s.withTies && s.limitCount >= 0 && s.emitted == s.limitCount {
 		s.tieKeyVals = make(Row, len(s.tieKeyExprIdxs))
 		for i, idx := range s.tieKeyExprIdxs {
-			v, err := evalFastExpr(tree.exprs, idx, dst, nil)
+			v, err := evalFastExpr(tree.exprs, idx, dst, s.ctx)
 			if err != nil {
 				return err
 			}
-			s.tieKeyVals[i] = v
+			s.tieKeyVals[i] = ownComputedValue(v)
 		}
 	}
 	return nil

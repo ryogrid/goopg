@@ -326,8 +326,7 @@ func TestVerifyHeapPage_RedirectToRedirect(t *testing.T) {
 	}
 }
 
-// setCTID overwrites a tuple's t_ctid (block at off+12..16 as a uint32, offset
-// at off+16..18), making it point at a same-page successor for HOT-chain tests.
+// setCTID overwrites a tuple's t_ctid, making it point at a same-page successor for HOT-chain tests.
 func setCTID(t *testing.T, p storage.Page, slot uint16, block uint32, offset uint16) {
 	t.Helper()
 	item, err := storage.PageGetItemID(p, slot)
@@ -335,8 +334,7 @@ func setCTID(t *testing.T, p storage.Page, slot uint16, block uint32, offset uin
 		t.Fatalf("PageGetItemID(%d): %v", slot, err)
 	}
 	off := int(item.Offset)
-	binary.LittleEndian.PutUint32(p[off+12:off+16], block)
-	binary.LittleEndian.PutUint16(p[off+16:off+18], offset)
+	storage.PutItemPointer(p[off+12:off+18], storage.ItemPointer{Block: storage.BlockNumber(block), Offset: offset})
 }
 
 // setXmin overwrites a tuple's raw t_xmin (off+0..4).

@@ -90,12 +90,12 @@ func TestSplitJoinClauses_SameClauseKeysAtOnePairAndNotAnother(t *testing.T) {
 	a, b, c := relsetOf(0), relsetOf(1), relsetOf(2)
 	ri := equiClause(a, b|c)
 
-	keys, residual := splitJoinClauses(a, b|c, []*restrictInfo{ri})
+	keys, residual := splitJoinClauses(a, b|c, []*restrictInfo{ri}, true)
 	if len(keys) != 1 || len(residual) != 0 {
 		t.Fatalf("({a},{b,c}): got %d keys / %d residual, want 1 / 0", len(keys), len(residual))
 	}
 
-	keys, residual = splitJoinClauses(a|b, c, []*restrictInfo{ri})
+	keys, residual = splitJoinClauses(a|b, c, []*restrictInfo{ri}, true)
 	if len(keys) != 0 || len(residual) != 1 {
 		t.Fatalf("({a,b},{c}): got %d keys / %d residual, want 0 / 1", len(keys), len(residual))
 	}
@@ -108,7 +108,7 @@ func TestSplitJoinClauses_OperandOrderDoesNotMatter(t *testing.T) {
 	a, b := relsetOf(0), relsetOf(1)
 	ri := equiClause(a, b)
 	for _, tc := range []struct{ outer, inner RelSet }{{a, b}, {b, a}} {
-		keys, residual := splitJoinClauses(tc.outer, tc.inner, []*restrictInfo{ri})
+		keys, residual := splitJoinClauses(tc.outer, tc.inner, []*restrictInfo{ri}, true)
 		if len(keys) != 1 || len(residual) != 0 {
 			t.Fatalf("outer=%#08x inner=%#08x: got %d keys / %d residual, want 1 / 0",
 				uint32(tc.outer), uint32(tc.inner), len(keys), len(residual))
@@ -120,7 +120,7 @@ func TestSplitJoinClauses_OperandOrderDoesNotMatter(t *testing.T) {
 // no operand split to hash on, at any pair.
 func TestSplitJoinClauses_NonEquijoinIsAlwaysResidual(t *testing.T) {
 	a, b := relsetOf(0), relsetOf(1)
-	keys, residual := splitJoinClauses(a, b, []*restrictInfo{plainClause(a | b)})
+	keys, residual := splitJoinClauses(a, b, []*restrictInfo{plainClause(a | b)}, true)
 	if len(keys) != 0 || len(residual) != 1 {
 		t.Fatalf("got %d keys / %d residual, want 0 / 1", len(keys), len(residual))
 	}
@@ -323,7 +323,7 @@ func TestQualPlacementIsExactlyOncePerJoinTree(t *testing.T) {
 	for _, tr := range trees {
 		applied := map[*restrictInfo]int{}
 		count := func(outer, inner RelSet) {
-			keys, residual := splitJoinClauses(outer, inner, list.clausesFor(outer, inner))
+			keys, residual := splitJoinClauses(outer, inner, list.clausesFor(outer, inner), true)
 			for _, ri := range keys {
 				applied[ri]++
 			}

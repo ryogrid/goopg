@@ -37,6 +37,9 @@ func TestPort_PostgresFdwEvalPlanQual(t *testing.T) {
 	for _, spec := range []string{
 		"postgres/contrib/postgres_fdw/specs/eval_plan_qual.spec",
 		"internal/testport/testdata/isolation/specs/postgres_fdw_recheck.spec",
+		"internal/testport/testdata/isolation/specs/postgres_fdw_locked_partitions.spec",
+		"internal/testport/testdata/isolation/specs/postgres_fdw_locked_subqueries.spec",
+		"internal/testport/testdata/isolation/specs/postgres_fdw_tree_change.spec",
 	} {
 		t.Run(strings.TrimSuffix(filepath.Base(spec), ".spec"), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -72,7 +75,11 @@ func TestPort_PostgresFdwLockGroupedJoin(t *testing.T) {
 		t.Fatal(err)
 	}
 	explain := func(options, lock string) string {
-		rows, err := db.Query("EXPLAIN (" + options + ") SELECT l.i, ft.v, fu.v FROM l LEFT JOIN (ft JOIN fu ON ft.i = fu.i) ON l.i = ft.i FOR UPDATE OF " + lock)
+		join := " LEFT JOIN "
+		if lock != "l" {
+			join = " JOIN " // no lock on the nullable side
+		}
+		rows, err := db.Query("EXPLAIN (" + options + ") SELECT l.i, ft.v, fu.v FROM l" + join + "(ft JOIN fu ON ft.i = fu.i) ON l.i = ft.i FOR UPDATE OF " + lock)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -109,6 +116,27 @@ func TestPort_PostgresFdwLockGroupedJoin(t *testing.T) {
 			if strings.Contains(plan, s) {
 				t.Errorf("FOR UPDATE OF %s: %q in\n%s", tc.lock, s, plan)
 			}
+		}
+	}
+
+	// A row that is checked again has the tableoid of its foreign rows, which
+	// their copies do not have.
+	for _, from := range []string{
+		"l LEFT JOIN ft ON l.i = ft.i LEFT JOIN fu ON ft.i = fu.i AND fu.v = 'x'",
+		"l LEFT JOIN (ft LEFT JOIN fu ON ft.i = fu.i AND fu.v = 'x') ON l.i = ft.i",
+	} {
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec("UPDATE l SET i = i"); err != nil {
+			t.Fatal(err)
+		}
+		time.AfterFunc(500*time.Millisecond, func() { _ = tx.Commit() })
+		var got string
+		if err := db.QueryRow("SELECT concat_ws(' ', l.i, ft.v, coalesce(ft.tableoid::regclass::text, 'none'), coalesce(fu.tableoid::regclass::text, 'none')) FROM " +
+			from + " FOR UPDATE OF l").Scan(&got); err != nil || got != "1 t1 ft none" {
+			t.Errorf("%s: %q, %v", from, got, err)
 		}
 	}
 }

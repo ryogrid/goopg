@@ -3,6 +3,8 @@ package parser
 import (
 	"strconv"
 	"strings"
+
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // Expr is implemented by every expression-tree node.
@@ -279,6 +281,8 @@ type IntervalLit struct {
 	// unimplemented_feat #5(d-iv, interval typmod range/precision grammar).
 	HasPrec bool
 	Prec    int
+	// Typmod is that of the qualifier as in pg_attribute.atttypmod, 0 without one.
+	Typmod int64 `dump:"omitempty"`
 
 	// PreComputed marks a multi-field / HH:MM:SS embedded body
 	// (`interval '1 day 05:00:00'`, `interval '1 year 2 mons 3 days'`) that
@@ -331,10 +335,6 @@ type InExpr struct {
 	// array-operand check of M0122-0015f — `op ANY (non-array-expr)` is
 	// 42809 — skips these. Only set with the splicing sites.
 	SplicedArray bool
-	// SplicedCasts are the target types of the casts the splice discarded,
-	// `ANY (ARRAY['a']::bpchar[])`, outermost first. The executor does not
-	// need them; a remote server would.
-	SplicedCasts []string `dump:"omitempty"`
 }
 
 func (e *InExpr) Pos() int { return e.pos }
@@ -492,6 +492,9 @@ type CaseExpr struct {
 	Operand Expr // nil for the searched form
 	Whens   []CaseWhen
 	Else    Expr // nil if ELSE omitted
+	// PlaceHolder marks what the planner writes for an output of a subquery that an
+	// outer join can replace by NULL.
+	PlaceHolder bool `dump:"omitempty"`
 }
 
 func (e *CaseExpr) Pos() int { return e.pos }
@@ -551,6 +554,8 @@ type StarExpr struct {
 	pos    int
 	Schema string
 	Table  string
+
+	oldJoinOrder bool `dump:"omitempty"` // see OldJoinOrder
 }
 
 func (e *StarExpr) Pos() int { return e.pos }
@@ -571,6 +576,13 @@ type IndirectionStar struct {
 
 func (e *IndirectionStar) Pos() int { return e.pos }
 func (*IndirectionStar) exprNode()  {}
+
+// OfFunction says that the fields are those of a function's result, which
+// RewriteIndirectionStarTargets reads from FROM.
+func (e *IndirectionStar) OfFunction() bool {
+	fc, ok := e.Source.(*FuncCall)
+	return ok && !(fc.Name.Schema == "" && strings.EqualFold(fc.Name.Name, "row"))
+}
 
 // FieldSelect is composite field selection `(expr).field` — gram.y c_expr
 // `'(' a_expr ')' opt_indirection` with one attr_name step, which
@@ -644,6 +656,8 @@ type CastExpr struct {
 	// is dumped omitempty so the other casts' goldens are unchanged.
 	// M0149-0001h1a85, M0149-0001h1a85a.
 	typedLiteral bool `dump:"omitempty"`
+	// Assignment is set by PL/pgSQL for a value that is assigned to a variable.
+	Assignment bool `dump:"omitempty"`
 	typePos      int
 }
 
@@ -700,6 +714,40 @@ type FuncCall struct {
 	// argument; the actual spread-to-varargs semantics is deferred until a
 	// caller needs it.
 	Variadic []bool
+	// VariadicArray is the array of `VARIADIC ARRAY[...]`, whose elements Args
+	// holds: a function of the user gets the array itself.
+	VariadicArray Expr `dump:"omitempty"`
+	// ArgNames is parallel to Args if an argument was written `name => value`,
+	// with "" for the positional ones before it; else nil.
+	ArgNames []string `dump:"omitempty"`
+	// SQLSyntax is COERCE_SQL_SYNTAX: the call was written with keywords, as
+	// x AT TIME ZONE z.
+	SQLSyntax bool `dump:"omitempty"`
+}
+
+// ExplicitArray reports whether the last argument was marked VARIADIC and is
+// still the whole array.
+func (e *FuncCall) ExplicitArray() bool {
+	return e.VariadicArray == nil && len(e.Variadic) > 0 && e.Variadic[len(e.Variadic)-1]
+}
+
+// ArgListSQL joins the deparsed arguments of a call; names is nil or as
+// FuncCall.ArgNames, variadic marks the last argument.
+func ArgListSQL(args, names []string, variadic bool) string {
+	var b strings.Builder
+	for i, a := range args {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		if variadic && i == len(args)-1 {
+			b.WriteString("VARIADIC ")
+		}
+		if i < len(names) && names[i] != "" {
+			b.WriteString(sqlkeywords.QuoteIdentifier(names[i]) + " => ")
+		}
+		b.WriteString(a)
+	}
+	return b.String()
 }
 
 func (e *FuncCall) Pos() int { return e.pos }
@@ -791,9 +839,12 @@ type WindowDef struct {
 	// clause entry, both of which go through mergeWindowDef's SQL:2008
 	// override rules even when they add no clauses of their own.
 	IsBareRef bool
+	// Resolved says that the definition named by RefName has been copied in. A
+	// statement can be analyzed more than once.
+	Resolved bool `dump:"omitempty"`
 }
 
-// Pos returns the position of the leading `OVER` keyword.
+// Pos returns the position of the specification or, for a bare name, of the name.
 func (w *WindowDef) Pos() int { return w.pos }
 
 // ArraySubscriptExpr is `expr[index]` — array element access — or, when

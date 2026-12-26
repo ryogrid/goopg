@@ -26,7 +26,7 @@ func TestExplicitStringCastToBitPadsOrTruncates(t *testing.T) {
 	if err := runDDL(t, ctx, "CREATE TABLE bt (a bit(4))"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runQueryErr(t, ctx, "INSERT INTO bt VALUES ('10')"); execErrCode(err) != "22026" {
+	if _, err := runQueryErr(t, ctx, "INSERT INTO bt VALUES ('10')"); execErrCode(planErrorAsExec(err)) != "22026" {
 		t.Errorf("INSERT '10' into bit(4): err = %v, want 22026", err)
 	}
 }

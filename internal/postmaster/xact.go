@@ -7,6 +7,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/libpq"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage/lmgr/lockwait"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
@@ -19,19 +20,26 @@ import (
 // queue triggers, so the two repeat until neither has work left. isPrepare is PREPARE TRANSACTION. An error must
 // abort the transaction.
 func (s *Server) preCommit(ctx *executor.Context, connTx *connTxState, isPrepare bool) error {
-	if connTx == nil {
+	if ctx == nil {
 		return nil
 	}
-	if sess := connTx.Session(); sess != nil {
+	sess, _ := ctx.Session.(*executor.BasicSession)
+	if connTx != nil && connTx.Session() != nil {
+		sess = connTx.Session()
+	}
+	if sess != nil && sess.InExplicitTransaction() {
 		if err := executor.CommitSubxacts(ctx, sess, 0); err != nil {
 			return err
 		}
 	}
 	for {
-		if sess := connTx.Session(); sess != nil {
+		if sess != nil {
 			if err := runDeferredConstraints(ctx, sess); err != nil {
 				return err
 			}
+		}
+		if connTx == nil {
+			return nil
 		}
 		changed, err := connTx.preCommitPortals(ctx, isPrepare)
 		if err != nil {
@@ -92,8 +100,10 @@ type ownXact struct {
 
 // begin starts the transaction (StartTransaction) at the session's default
 // isolation level.
-func (x *ownXact) begin() error {
-	tx, err := x.s.cfg.TxnMgr.Begin(sessionDefaultIsolation(x.sess), x.slot...)
+func (x *ownXact) begin() error { return x.beginAt(sessionDefaultIsolation(x.sess)) }
+
+func (x *ownXact) beginAt(level transam.IsolationLevel) error {
+	tx, err := x.s.cfg.TxnMgr.Begin(level, x.slot...)
 	if err != nil {
 		return err
 	}
@@ -108,11 +118,11 @@ func (x *ownXact) begin() error {
 // beginNext starts the transaction that follows a COMMIT or ROLLBACK inside a
 // message or a procedure and points the statement's context and ctx, the one of
 // the running routine, at it.
-func (x *ownXact) beginNext(ctx *executor.Context) error {
-	if err := x.begin(); err != nil {
+func (x *ownXact) beginNext(ctx *executor.Context, level transam.IsolationLevel) error {
+	if err := x.beginAt(level); err != nil {
 		return err
 	}
-	snap, err := x.s.cfg.TxnMgr.SnapshotFor(x.tx)
+	snap, err := x.s.statementSnapshot(x.tx, false)
 	if err != nil {
 		return err // the caller reports it, which aborts x
 	}
@@ -180,7 +190,8 @@ func (x *ownXact) abort() {
 // chain is SPI_commit / SPI_rollback: it ends the transaction and starts the
 // next one for the procedure to go on in. Settings made with SET LOCAL and the
 // undo records of the statement's session end with the transaction.
-func (x *ownXact) chain(ctx *executor.Context, rollback bool) error {
+func (x *ownXact) chain(ctx *executor.Context, rollback, keepModes bool) error {
+	modes := ctx.XactModes()
 	if rollback {
 		x.abort()
 	} else if err := x.commit(); err != nil {
@@ -190,7 +201,33 @@ func (x *ownXact) chain(ctx *executor.Context, rollback bool) error {
 		bs.EndExplicitTransaction()
 	}
 	x.sess.BeginImplicitTransaction(false)
-	return x.beginNext(ctx)
+	ctx.Now = time.Now()
+	x.ectx.Now = ctx.Now
+	if !keepModes {
+		return x.beginNext(ctx, sessionDefaultIsolation(x.sess))
+	}
+	if err := x.beginNext(ctx, modes.Isolation); err != nil {
+		return err
+	}
+	ctx.SetXactModes(modes)
+	return nil
+}
+
+// isolationChanged is Context.IsolationChanged.
+func (x *ownXact) isolationChanged(level transam.IsolationLevel) {
+	if x.open {
+		x.tx.Isolation, x.ectx.Tx.Isolation = level, level
+	}
+}
+
+// betweenRelations is Context.CommitBetweenRelations for a statement sent by
+// the client, not by a function.
+func (x *ownXact) betweenRelations(stmt parser.Stmt) func(*executor.Context) error {
+	switch stmt.(type) {
+	case *parser.VacuumStmt, *parser.AnalyzeStmt, *parser.ClusterStmt, *parser.ReindexStmt:
+		return func(ctx *executor.Context) error { return x.chain(ctx, false, false) }
+	}
+	return nil
 }
 
 // finish is what commit and abort share once the transaction's fate is known.

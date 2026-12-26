@@ -128,9 +128,16 @@ type LogicalReceiverConfig struct {
 	// pgoutput messages. Required.
 	Apply *executor.ApplyWorker
 
+	// FlushPollFunc is wal_writer_delay: how often to look whether the last
+	// commits are flushed.
+	FlushPollFunc func() time.Duration
+
 	// StatusInterval throttles standby-status updates. Zero
 	// falls back to 10s.
 	StatusInterval time.Duration
+	// StatusIntervalFunc is asked again and again and comes before
+	// StatusInterval; 0 is only to answer the publisher's requests.
+	StatusIntervalFunc func() time.Duration
 
 	// DialTimeout caps the TCP dial + startup handshake. Zero
 	// falls back to 10s.
@@ -191,6 +198,12 @@ type LogicalReceiver struct {
 	inXact        atomic.Bool
 	lastSentWrite atomic.Uint64
 	lastSentFlush atomic.Uint64
+	lastSentApply atomic.Uint64
+	// unflushed is lsn_mapping: the applied transactions whose commit is not on
+	// disk yet; flushedRemote is the last one that is. Only the receive loop
+	// uses them.
+	unflushed     []flushPos
+	flushedRemote uint64
 
 	// mu guards the per-iteration connection state and the
 	// terminal-close flag.
@@ -934,8 +947,13 @@ func (r *LogicalReceiver) streamLoop(ctx context.Context) error {
 		return errLogicalReceiverClosed
 	}
 
-	statusTicker := time.NewTicker(r.cfg.StatusInterval)
-	defer statusTicker.Stop()
+	status := newStatusClock(r.cfg.StatusIntervalFunc, r.cfg.StatusInterval)
+	defer status.ticker.Stop()
+	// A worker before this one may have left an unflushed commit.
+	if len(r.unflushed) == 0 {
+		r.noteCommitted(r.applyLSN.Load())
+	}
+	var flushPoll <-chan time.Time
 
 	frames := make(chan libpq.Frame, 4)
 	errCh := make(chan error, 1)
@@ -964,9 +982,21 @@ func (r *LogicalReceiver) streamLoop(ctx context.Context) error {
 	}()
 
 	for {
+		// LogicalRepApplyLoop wakes after WalWriterDelay while a commit is not
+		// flushed: a publisher may wait for it.
+		if flushPoll == nil && len(r.unflushed) > 0 && r.cfg.FlushPollFunc != nil {
+			flushPoll = time.After(r.cfg.FlushPollFunc())
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-flushPoll:
+			flushPoll = nil
+			if r.reports() && r.statusMoved() {
+				if err := r.sendStatus(); err != nil {
+					return err
+				}
+			}
 		case f, ok := <-frames:
 			if !ok {
 				// The reader closes frames after its error, so every frame
@@ -982,7 +1012,10 @@ func (r *LogicalReceiver) streamLoop(ctx context.Context) error {
 			if err := r.handleFrame(f); err != nil {
 				return err
 			}
-		case <-statusTicker.C:
+		case <-status.ticker.C:
+			if !status.due() {
+				continue
+			}
 			if err := r.sendStatus(); err != nil {
 				return err
 			}
@@ -1060,6 +1093,7 @@ func (r *LogicalReceiver) handleCopyData(payload []byte) error {
 		// at exactly the right byte.
 		advanced := false
 		if commitLSN > 0 {
+			r.noteCommitted(commitLSN)
 			for {
 				cur := r.applyLSN.Load()
 				if commitLSN <= cur {
@@ -1080,7 +1114,7 @@ func (r *LogicalReceiver) handleCopyData(payload []byte) error {
 		// to converge. Send-error is swallowed: the next ticker tick
 		// retries, and the receiver's reconnect loop will surface
 		// hard link failures via the read side.
-		if advanced {
+		if advanced && r.reports() {
 			_ = r.sendStatus()
 		}
 	case libpq.ReplMsgKeepalive:
@@ -1104,7 +1138,7 @@ func (r *LogicalReceiver) handleCopyData(payload []byte) error {
 		// send_feedback(last_received, reply_requested, false): a
 		// requested reply is forced; otherwise one goes out only when
 		// the reported positions moved.
-		if ka.ReplyRequested || r.statusMoved() {
+		if ka.ReplyRequested || r.reports() && r.statusMoved() {
 			return r.sendStatus()
 		}
 	}
@@ -1121,48 +1155,75 @@ func (r *LogicalReceiver) noteReceived(lsn uint64) {
 	}
 }
 
+// flushPos is FlushPosition: a remote transaction and its local commit record.
+type flushPos struct{ remote, local uint64 }
+
+// noteCommitted is store_flush_position, for a commit that is not flushed yet
+// (synchronous_commit = off, the default of a subscription).
+func (r *LogicalReceiver) noteCommitted(remote uint64) {
+	local := r.cfg.Apply.LocalCommitLSN()
+	if remote > 0 && local > r.cfg.Apply.LocalFlushLSN() {
+		r.unflushed = append(r.unflushed, flushPos{remote, local})
+	} else if len(r.unflushed) == 0 {
+		r.flushedRemote = max(r.flushedRemote, remote)
+	}
+}
+
 // feedbackPositions is send_feedback's position choice (worker.c):
-// write is the last received position; flush and apply are the last
-// applied commit while a transaction is in progress
-// (have_pending_txes), and the last received position otherwise —
-// everything received has then been applied, so an idle subscriber
-// confirms up to the publisher's keepalive walEnd. goopg applies each
-// commit before reading the next frame, so the applied commit is also
-// its flushed position. No position goes backwards.
-func (r *LogicalReceiver) feedbackPositions() (write, flush uint64) {
-	apply := r.applyLSN.Load()
-	write = r.lastReceived.Load()
-	if write < apply {
-		write = apply
+// write is the last received position. While a transaction is in progress or
+// a commit waits for its local flush (have_pending_txes), apply is the last
+// applied commit, and flush the last one that is on this server's disk: the
+// publisher drops the WAL before it, so a crash here must not lose it.
+// Otherwise both are the last received position — everything received has then
+// been applied, so an idle subscriber confirms up to the publisher's keepalive
+// walEnd. No position goes backwards.
+//
+// inXact covers only Begin..Commit. Prepared and streamed transactions need
+// no such mark: until the message that ends them, the publisher sends nothing
+// at or past their end, and that message is applied before the next reply
+// (TestSubscriptionFeedbackHeldApply).
+func (r *LogicalReceiver) feedbackPositions() (write, flush, apply uint64) {
+	if len(r.unflushed) > 0 { // get_flush_position
+		done, n := r.cfg.Apply.LocalFlushLSN(), 0
+		for n < len(r.unflushed) && r.unflushed[n].local <= done {
+			r.flushedRemote = max(r.flushedRemote, r.unflushed[n].remote)
+			n++
+		}
+		r.unflushed = append(r.unflushed[:0], r.unflushed[n:]...)
 	}
-	flush = apply
-	if !r.inXact.Load() {
-		flush = write
+	apply = r.applyLSN.Load()
+	write = max(r.lastReceived.Load(), apply)
+	switch {
+	case len(r.unflushed) > 0:
+		flush = r.flushedRemote
+	case r.inXact.Load():
+		flush = apply
+	default:
+		flush, apply = write, write
 	}
-	if w := r.lastSentWrite.Load(); write < w {
-		write = w
-	}
-	if f := r.lastSentFlush.Load(); flush < f {
-		flush = f
-	}
-	return write, flush
+	return max(write, r.lastSentWrite.Load()), max(flush, r.lastSentFlush.Load()), max(apply, r.lastSentApply.Load())
 }
 
 // statusMoved reports whether a reply now would carry new positions.
 func (r *LogicalReceiver) statusMoved() bool {
-	write, flush := r.feedbackPositions()
-	return write != r.lastSentWrite.Load() || flush != r.lastSentFlush.Load()
+	write, flush, apply := r.feedbackPositions()
+	return write != r.lastSentWrite.Load() || flush != r.lastSentFlush.Load() || apply != r.lastSentApply.Load()
+}
+
+// reports is false with wal_receiver_status_interval = 0 (send_feedback).
+func (r *LogicalReceiver) reports() bool {
+	return r.cfg.StatusIntervalFunc == nil || r.cfg.StatusIntervalFunc() > 0
 }
 
 func (r *LogicalReceiver) sendStatus() error {
-	// 'r' carries write = last received, flush and apply = the
-	// confirmed position (send_feedback). flush_lsn drives the
-	// publisher's SyncRep wait queue (M0102-0005 / M0103-0005) and the
-	// slot's confirmed_flush_lsn. M0149-0040a.
-	write, flush := r.feedbackPositions()
+	// flush_lsn drives the publisher's SyncRep wait queue (M0102-0005 /
+	// M0103-0005) and the slot's confirmed_flush_lsn, apply_lsn those that
+	// wait with remote_apply. M0149-0040a.
+	write, flush, apply := r.feedbackPositions()
 	r.lastSentWrite.Store(write)
 	r.lastSentFlush.Store(flush)
-	frame := libpq.EncodeStandbyStatusUpdate(write, flush, flush, time.Now().UTC(), false)
+	r.lastSentApply.Store(apply)
+	frame := libpq.EncodeStandbyStatusUpdate(write, flush, apply, time.Now().UTC(), false)
 	r.mu.Lock()
 	w := r.w
 	r.mu.Unlock()

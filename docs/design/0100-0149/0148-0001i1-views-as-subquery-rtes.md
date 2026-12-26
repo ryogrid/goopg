@@ -72,7 +72,8 @@ The third row is a separate SRF\-targetlist issue; it is residue.
 
 ## Remaining (M0148\-0001i2)
 
-- **Pull\-up into the join search.** Simple, non\-barrier views are not
+- **Pull\-up into the join search.** *Done with postgres\_fdw's P17\-8
+  (`viewAsDerivedItem`), except below outer joins.* Before: simple, non\-barrier views are not
   pulled into the parent's join search (`expandDerivedPullups` works on the
   syntactic FROM list). PG flattens them, which can change the join order.
   The view\-owner `checkAsUser` must then travel with the pulled\-up RTEs.

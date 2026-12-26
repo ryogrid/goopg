@@ -51,8 +51,8 @@ func setupVacuumPermissionPartitions(t *testing.T, ctx *Context, cat catalog.Cat
 	if !ok {
 		t.Fatalf("catalog lost vchild2")
 	}
-	if parent.Owner != ownerRole || child1.Owner != ownerRole || child2.Owner != ownerRole {
-		t.Fatalf("setup: owners = %q/%q/%q, want all %q", parent.Owner, child1.Owner, child2.Owner, ownerRole)
+	if ownerName(ctx, parent) != ownerRole || ownerName(ctx, child1) != ownerRole || ownerName(ctx, child2) != ownerRole {
+		t.Fatalf("setup: owners = %q/%q/%q, want all %q", ownerName(ctx, parent), ownerName(ctx, child1), ownerName(ctx, child2), ownerRole)
 	}
 	return parent, child1, child2
 }
@@ -70,6 +70,7 @@ func TestVacuumPartitionChildDeniedEmitsWarningPerRelation(t *testing.T) {
 	im.RegisterRole("owner1")
 	im.RegisterRole("outsider")
 
+	allowCreateInPublic(t, ctx)
 	setupVacuumPermissionPartitions(t, ctx, cat, "owner1")
 
 	ctx.NonSuperuserRole = "outsider"
@@ -107,11 +108,12 @@ func TestVacuumPartitionChildMixedOwnershipSkipsOnlyDenied(t *testing.T) {
 	im.RegisterRole("owner1")
 	im.RegisterRole("other")
 
+	allowCreateInPublic(t, ctx)
 	parent, child1, child2 := setupVacuumPermissionPartitions(t, ctx, cat, "owner1")
 	// Reassign vchild2's ownership away from owner1 so owner1 no longer owns
 	// it — mirrors ALTER TABLE vchild2 OWNER TO other, done directly on the
 	// catalog handle for test brevity.
-	child2.Owner = "other"
+	child2.Owner = roleOID(ctx, "other")
 
 	ctx.NonSuperuserRole = "owner1"
 	ctx.Warnings = nil
@@ -154,6 +156,7 @@ func TestVacuumExplicitTargetGetsExactlyOneWarning(t *testing.T) {
 	im.RegisterRole("owner1")
 	im.RegisterRole("outsider")
 
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "owner1"
 	if err := runDDL(t, ctx, "CREATE TABLE plaintbl (a int)"); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
@@ -162,8 +165,8 @@ func TestVacuumExplicitTargetGetsExactlyOneWarning(t *testing.T) {
 	if !ok {
 		t.Fatalf("catalog lost plaintbl")
 	}
-	if tbl.Owner != "owner1" {
-		t.Fatalf("Owner = %q, want owner1", tbl.Owner)
+	if ownerName(ctx, tbl) != "owner1" {
+		t.Fatalf("Owner = %q, want owner1", ownerName(ctx, tbl))
 	}
 
 	ctx.NonSuperuserRole = "outsider"

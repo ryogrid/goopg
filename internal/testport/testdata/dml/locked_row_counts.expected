@@ -1,0 +1,237 @@
+-- FOR UPDATE does not change which rows a query returns, whatever the plan below
+-- LockRows is.
+create table b1(a int primary key, b int, c int, t text); insert into b1 select g, g%100, g%7, 'x'||g from generate_series(1,20000) g;
+CREATE TABLE
+INSERT 0 20000
+create table b2(a int primary key, b int, c int, t text); insert into b2 select g, g%100, g%7, 'x'||g from generate_series(1,20000) g;
+CREATE TABLE
+INSERT 0 20000
+create index on b1(b); create index on b1(b,c); create index on b2(b,c); create index on b2(c); create index on b2(t);
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+create table s1(a int, b int); insert into s1 select g, g from generate_series(1,20) g;
+CREATE TABLE
+INSERT 0 20
+create table pt(a int, b int, c int) partition by range(a); create table pt1 partition of pt for values from (0) to (1000);create table pt2 partition of pt for values from (1000) to (3000) partition by range(b); create table pt21 partition of pt2 for values from (0) to (50); create table pt22 partition of pt2 for values from (50) to (200);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+insert into pt select g, g%100, g%7 from generate_series(1,2999) g; create index on pt(a); create index on pt(b);
+INSERT 0 2999
+CREATE INDEX
+CREATE INDEX
+analyze;
+ANALYZE
+set enable_hashjoin=off; set enable_mergejoin=off;
+SET
+SET
+select count(*) from (select * from s1, b1 where s1.a=b1.a for update) x;
+ count 
+-------
+    20
+(1 row)
+
+select count(*) from (select * from s1 join b1 on s1.a=b1.b for update) x;
+ count 
+-------
+  4000
+(1 row)
+
+select count(*) from (select * from s1 left join b1 on s1.a=b1.b for update of s1) x;
+ count 
+-------
+  4000
+(1 row)
+
+select count(*) from (select * from s1 where exists (select 1 from b1 where s1.a=b1.b) for update of s1) x;
+ count 
+-------
+    20
+(1 row)
+
+select count(*) from (select * from s1 where not exists (select 1 from b1 where s1.a=b1.b and c=3) for update of s1) x;
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from (select * from b1, b2 where b1.b=b2.b and b2.c=b1.c and b1.a<50 for update of b1) x;
+ count 
+-------
+  1421
+(1 row)
+
+select count(*) from (select * from b1 where b=1 or c=2 for update) x;
+ count 
+-------
+  3029
+(1 row)
+
+select count(*) from (select * from b1 where (b,c) > (98,3) for update) x;
+ count 
+-------
+   286
+(1 row)
+
+select count(*) from (select * from b1 where b in (1,2,3) and c>3 for update) x;
+ count 
+-------
+   256
+(1 row)
+
+select count(*) from (select * from b1 where b between 1 and 3 and c in (1,2) for update) x;
+ count 
+-------
+   172
+(1 row)
+
+select count(*) from (select * from s1, b2 where b2.b in (s1.a, s1.b+1) for update) x;
+ count 
+-------
+  8000
+(1 row)
+
+select count(*) from (select s1.a from s1, b2 where b2.a =s1.a for update of s1) x;
+ count 
+-------
+    20
+(1 row)
+
+select count(*) from (select s1.a from s1, pt where pt.a =s1.a for update of s1) x;
+ count 
+-------
+    20
+(1 row)
+
+select count(*) from (select s1.a from s1, pt where pt.a =s1.a for update of pt) x;
+ count 
+-------
+    20
+(1 row)
+
+select count(*) from (select s1.a from s1, pt where pt.a =s1.a for update) x;
+ count 
+-------
+    20
+(1 row)
+
+select count(*) from (select * from pt order by a limit 5 for update) x;
+ count 
+-------
+     5
+(1 row)
+
+select count(*) from (select * from pt where a=5 for update) x;
+ count 
+-------
+     1
+(1 row)
+
+select count(*) from (select * from pt where a=5000 for update) x;
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from (select * from pt where false for update) x;
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from (select * from s1 a, s1 b, s1 c where a.a=b.b and b.a=c.a for update of b) x;
+ count 
+-------
+    20
+(1 row)
+
+select count(*) from (select * from b1 where a = (select max(a) from s1) for update) x;
+ count 
+-------
+     1
+(1 row)
+
+select count(*) from (select * from b1, s1 where b1.a = s1.a and b1.b > (select avg(b) from b2 where b2.c=b1.c) -45 for update of b1) x;
+ count 
+-------
+    16
+(1 row)
+
+select count(*) from (select * from b1 join s1 using (a) where t like 'x1%' for update) x;
+ count 
+-------
+    11
+(1 row)
+
+select count(*) from (select * from s1, lateral (select * from b1 where b1.b=s1.a limit 2) l for update of s1) x;
+ count 
+-------
+    40
+(1 row)
+
+select count(*) from (select * from s1, lateral (select * from b1 where b1.b=s1.a order by b1.a limit 2) l for update) x;
+ count 
+-------
+    40
+(1 row)
+
+select count(*) from (select * from b1 where b1.b in (select b from b2 where c=3) and a < 300 for update) x;
+ count 
+-------
+   299
+(1 row)
+
+select count(*) from (select * from s1 full join (select 7 as z) q on s1.a=q.z for update of s1) x;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+select count(*) from (select * from s1 where a=any(array(select b from b2 where a<10)) for update) x;
+ count 
+-------
+     9
+(1 row)
+
+select count(*) from (select * from b1 where ctid='(0,1)' for update) x;
+ count 
+-------
+     1
+(1 row)
+
+select count(*) from (select * from pg_class where relname='s1' for update) x;
+ count 
+-------
+     1
+(1 row)
+
+select count(*) from (select * from s1, pg_class where relname='s1' for update of s1) x;
+ count 
+-------
+    20
+(1 row)
+
+select count(*) from (select * from (select * from pt union all select * from pt) u, s1 where u.a=s1.a for update of s1) x;
+ count 
+-------
+    40
+(1 row)
+
+set enable_hashjoin=on; set enable_mergejoin=on; set enable_nestloop=off; set enable_partitionwise_join=on;
+SET
+SET
+SET
+SET
+select count(*) from (select * from pt p, pt q where p.a=q.a and p.b=q.b for update) x;
+ count 
+-------
+  2999
+(1 row)
+
+select count(*) from (select * from pt p left join pt q on p.a=q.a and p.b=q.b for update of p) x;
+ count 
+-------
+  2999
+(1 row)
+

@@ -56,7 +56,6 @@ const (
 	RmgrCLOG    Rmgr = 3 // RM_CLOG_ID — clog (pg_xact) truncation
 	RmgrDbase   Rmgr = 4 // RM_DBASE_ID — CREATE / DROP DATABASE (B4.6 Stage 3)
 	RmgrTblspc  Rmgr = 5 // RM_TBLSPC_ID  — tablespace create / drop (B4.1d)
-	// 6 reserved (MultiXact).
 	RmgrRelMap  Rmgr = 7  // RM_RELMAP_ID — pg_filenode.map updates (B0.4)
 	RmgrStandby Rmgr = 8  // RM_STANDBY_ID — RUNNING_XACTS snapshot markers
 	RmgrHeap2   Rmgr = 9  // RM_HEAP2_ID   — heap multi-insert / vacuum
@@ -79,6 +78,7 @@ const (
 	// replay dispatcher) rather than fail header validation, because a
 	// header-decode failure is read as end-of-WAL by readAllPageAware and
 	// would silently drop every following record.
+	RmgrMultiXact         Rmgr = 6  // RM_MULTIXACT_ID — pg_multixact
 	RmgrSPGist            Rmgr = 16 // RM_SPGIST_ID
 	RmgrBrin              Rmgr = 17 // RM_BRIN_ID
 	RmgrCommitTs          Rmgr = 18 // RM_COMMIT_TS_ID

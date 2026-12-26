@@ -84,3 +84,44 @@ func TestApplyRecordPGRedoSkipsAbsentPage(t *testing.T) {
 		})
 	}
 }
+
+// TestRedoHeapUpdateSkipsPageOfDroppedTable: the file of a table dropped or
+// truncated later is empty when its UPDATE is replayed. An earlier goopg left an
+// all-zero or an empty page in it before it gave up recovery.
+func TestRedoHeapUpdateSkipsPageOfDroppedTable(t *testing.T) {
+	const xid = storage.TransactionID(99)
+	tup := storage.NewHeapTuple(xid, storage.InvalidTransactionID, []byte("new"))
+	raw, err := tup.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, state := range []string{"no page", "zero page", "empty page"} {
+		mgr := storage.NewManager(storage.ManagerConfig{DataDir: t.TempDir()})
+		defer mgr.Close()
+		rel := storage.RelFileNode{DBOid: 1, RelOid: uint32(5410 + i), Fork: storage.MainFork}
+		page := make(storage.Page, storage.BlockSize)
+		if state == "empty page" {
+			if err := storage.InitPage(page); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if state != "no page" {
+			if _, err := mgr.Extend(rel, page); err != nil {
+				t.Fatal(err)
+			}
+		}
+		update, err := EncodeHeapHotUpdatePG(rel, 0, 1, 4, xid, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		insert, err := EncodeHeapInsertPG(rel, 0, 5, raw, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, record := range map[string][]byte{"update": update, "insert": insert} {
+			if err := applyPGRecordErr(t, mgr, record, 200); err != nil {
+				t.Errorf("%s, %s: %v", state, name, err)
+			}
+		}
+	}
+}

@@ -209,7 +209,7 @@ func orderedRowStrings(t *testing.T, ctx *Context, q string) []string {
 // against PG 18.3 (same table, same statements, plans and rows identical):
 // an Index Only Scan Backward (build_index_paths step 5 for the index-only
 // path), and a merge join in the descending direction over backward inputs
-// — the merge compares in the outer pathkey's direction (Path.MergeDesc),
+// — the merge compares in the outer pathkey's direction (Path.MergeOrder),
 // and the inner's backward path is useful because right_merge_direction
 // matches ORDER BY y.thousand DESC through the x.thousand = y.thousand class.
 func TestBackwardIndexOnlyAndDescendingMerge(t *testing.T) {

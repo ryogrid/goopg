@@ -85,6 +85,8 @@ func TestApplyWorkerFollowsLocalDDL(t *testing.T) {
 				}
 			}
 			apply(100, 0x100, relMsg, ins("1", "one"))
+			// The DDL here does not rewrite the row, so it must be gone.
+			apply(102, 0x180, &xlog.DecodedMessage{Kind: 'D', RelOID: remoteOID, OldTuple: []xlog.DecodedColumn{col("1"), col("one")}})
 			tc.ddl(t, im, tbl)
 			apply(101, 0x200, ins("2", "two")) // no new Relation message
 

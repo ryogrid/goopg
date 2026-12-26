@@ -5,10 +5,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/storage"
 )
 
 // pgDescriptionRow is one pg_description (objoid, classoid, objsubid,
@@ -29,7 +31,7 @@ func bootstrapPgDescription(dataDir string) error {
 		{Name: "objsubid", Type: catalog.Type{Name: "int4"}},
 		{Name: "description", Type: catalog.Type{Name: "text"}},
 	}
-	local := append(append([]pgDescriptionRow{}, catalog.PGInitdbDescriptions...), pgDescriptionInitdbTS...) // + snowball TS objects (slice 21)
+	local := catalog.PGInitdbDescriptions
 	rows := make([]executor.Row, len(local))
 	for i, r := range local {
 		rows[i] = executor.Row{executor.NewIntDatum(int64(r.ObjOID)), executor.NewIntDatum(int64(r.ClassOID)),
@@ -93,5 +95,38 @@ func writeDescriptionIndex(dataDir string, dirs []string, file string, rows []pg
 			return err
 		}
 	}
+	return nil
+}
+
+// reloadCommentsFromHeap reads pg_description of one database, or the shared
+// pg_shdescription for database 0.
+func reloadCommentsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog xidStatus, heapDBOid uint32) error {
+	relOID, name, cols := uint32(2609), "pg_description", executor.PGDescriptionColumnsPG18()
+	if heapDBOid == 0 {
+		relOID, name, cols = 2396, "pg_shdescription", executor.PGShdescriptionColumnsPG18()
+	}
+	raw, err := scanCatalogHeapRows(mgr, storage.RelFileNode{DBOid: heapDBOid, RelOid: relOID, Fork: storage.MainFork}, clog, name,
+		func(ht storage.HeapTuple, _ storage.ItemPointer) (any, bool, error) {
+			d := make(executor.Row, len(cols))
+			if err := executor.DecodeRowIntoMctxPGTuple(d, cols, ht.Data, ht.Bitmap, int(ht.Header.Infomask2&storage.HeapNattsMask), nil); err != nil {
+				return nil, false, err
+			}
+			r := catalog.CommentRow{ObjOID: uint32(d[0].Int), ClassOID: uint32(d[1].Int), Description: strings.Clone(d[len(d)-1].StringValue())}
+			if heapDBOid != 0 {
+				r.ObjSubID = int32(d[2].Int)
+			}
+			return r, false, nil
+		})
+	if err != nil {
+		return err
+	}
+	rows := make([]catalog.CommentRow, 0, len(raw))
+	for _, x := range raw {
+		rows = append(rows, x.(catalog.CommentRow))
+	}
+	if heapDBOid != 0 {
+		heapDBOid = catalog.NamespaceDBOid(heapDBOid)
+	}
+	cat.ReplaceComments(heapDBOid, rows)
 	return nil
 }

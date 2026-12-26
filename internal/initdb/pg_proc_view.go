@@ -19,7 +19,7 @@ import (
 
 // typeNameToOIDStr maps a Go/SQL type name to its PostgreSQL OID string.
 func typeNameToOIDStr(typName string) string {
-	switch strings.ToLower(typName) {
+	switch typName {
 	case "bool", "boolean":
 		return "16"
 	case "bytea":
@@ -145,7 +145,7 @@ func userRoutineTypeOIDStr(cat *catalog.InMemory, name string, resolved, routine
 		return s
 	}
 	oid := executor.PGProcTypeOID(cat, name, routineDB)
-	if oid == catalog.OIDText && !strings.EqualFold(strings.TrimSpace(name), "text") {
+	if oid == catalog.OIDText && strings.TrimSpace(name) != "text" {
 		// PGProcTypeOID's text fallback for an unresolved name: the view's
 		// convention for an unmapped spelling stays 0.
 		return "0"
@@ -303,7 +303,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 		Name:   "pg_proc",
 		Columns: []catalog.Column{
 			{Name: "oid", Type: catalog.Type{Name: "oid"}},
-			{Name: "proname", Type: catalog.Type{Name: "text"}},
+			{Name: "proname", Type: catalog.Type{Name: "name"}}, // name, as PG (M0149-0001h1a41)
 			{Name: "pronamespace", Type: catalog.Type{Name: "oid"}},
 			{Name: "prolang", Type: catalog.Type{Name: "oid"}},
 			{Name: "prorettype", Type: catalog.Type{Name: "oid"}},
@@ -312,11 +312,11 @@ func registerPgProcView(cat *catalog.InMemory) error {
 			{Name: "proacl", Type: catalog.Type{Name: "aclitem[]"}},
 			{Name: "proowner", Type: catalog.Type{Name: "oid"}},
 			{Name: "prosrc", Type: catalog.Type{Name: "text"}},
-			{Name: "provolatile", Type: catalog.Type{Name: "text"}},
+			{Name: "provolatile", Type: catalog.Type{Name: "char"}}, // "char" (M0149-0001h1a41)
 			{Name: "prosecdef", Type: catalog.Type{Name: "bool"}},
 			{Name: "proleakproof", Type: catalog.Type{Name: "bool"}},
 			{Name: "proisstrict", Type: catalog.Type{Name: "bool"}},
-			{Name: "prokind", Type: catalog.Type{Name: "text"}},
+			{Name: "prokind", Type: catalog.Type{Name: "char"}}, // "char" (M0149-0001h1a41)
 			{Name: "proretset", Type: catalog.Type{Name: "bool"}},
 			{Name: "probin", Type: catalog.Type{Name: "text"}},
 			{Name: "proconfig", Type: catalog.Type{Name: "text[]"}},
@@ -354,7 +354,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 	// FUNCTION in one database used to show in every database's pg_proc
 	// (M0122-0015d). The values operator asks VirtualRowsForDB with the
 	// connection's database; the static VirtualRows is the default one's.
-	rowsFor := func(dbOid uint32) [][]string {
+	rowsFor := func(cat *catalog.InMemory, dbOid uint32) [][]string {
 		db := catalog.NamespaceDBOid(dbOid)
 		// Every built-in pg_proc row a PG 18.3 initdb holds
 		// (pg_proc_view_rows_generated.go, M0149-0001h1a18) — the view used to
@@ -384,7 +384,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				continue
 			}
 			if oid, err := strconv.ParseUint(r[0], 10, 32); err == nil {
-				if acl := cat.ProcACLText(uint32(oid)); acl != "" && acl != r[7] {
+				if acl := cat.ObjectACLText(catalog.ObjectACLKey(db, uint32(oid))); acl != "" && acl != r[7] {
 					row := append([]string(nil), r...)
 					row[7] = acl
 					rows[i] = row
@@ -408,7 +408,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 			// pronamespace: use schema OID. public=2200, pg_catalog=11.
 			// For user-created schemas, look up the OID from the catalog.
 			ns := "2200" // default to public
-			switch strings.ToLower(r.Schema) {
+			switch r.Schema {
 			case "pg_catalog":
 				ns = "11"
 			case "public", "":
@@ -508,7 +508,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				userRoutineTypeOIDStr(cat, r.ReturnType.Name, r.ReturnTypeOID, r.DBOid),
 				strings.Join(inArgOIDs, " "),
 				fmt.Sprintf("%d", len(inArgOIDs)), // pronargs
-				cat.ProcACLText(r.OID, cat.RoleNameForOID(r.OwnerOrDefault())), // proacl: materialized from the GRANT store (NULL until first GRANT). DU-002 slice 345.
+				cat.ObjectACLText(catalog.ObjectACLKey(r.DBOid, r.OID)), // proacl: materialized from the GRANT store (NULL until first GRANT). DU-002 slice 345.
 				fmt.Sprintf("%d", r.OwnerOrDefault()), // proowner: ALTER FUNCTION/PROCEDURE ... OWNER TO, else bootstrap superuser. M0097-0150.
 				r.Body,
 				volatile,
@@ -524,7 +524,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				"",       // protrftypes: NULL (goopg supports no transforms)
 				parallel, // proparallel: 'u' unsafe (default), 's' safe, 'r' restricted
 				"-",      // prosupport: regproc InvalidOid renders '-' (no support function)
-				"0",      // provariadic: real variadic-element-type resolution not tracked (M0134-0147 ledger)
+				fmt.Sprint(executor.RoutineVariadicOID(cat, r)), // provariadic
 				fmt.Sprintf("%d", nargDefaults), // pronargdefaults
 				pgAllArgTypesLiteral(argOIDs, r.ArgModes), // proallargtypes
 				pgArgModesLiteral(r.ArgModes),             // proargmodes
@@ -539,23 +539,18 @@ func registerPgProcView(cat *catalog.InMemory) error {
 		// (syncAggregateToCatalogHeap, executor/operators_ddl.go) rather than a
 		// VirtualRows entry — pg_aggregate is heap-backed (161 BKI rows written at
 		// initdb), unlike pg_proc which is entirely virtual. DU-002 slice 405.
-		for _, agg := range cat.ListUserAggregates() {
-			argOIDs := make([]string, len(agg.ArgTypes))
-			for i, t := range agg.ArgTypes {
-				argOIDs[i] = typeNameToOIDStr(t)
-			}
-			// prorettype: PG's DefineAggregate uses the finalfunc's return type
-			// when one is given, else the state type (transtype).
-			rettype := agg.SType
-			if _, ft := executor.ResolveAggFuncOIDAndRetType(cat, agg.FinalFunc); ft != "" {
-				rettype = ft
+		for _, agg := range cat.ListUserAggregates(dbOid) {
+			r := executor.RoutineForAggregate(cat, agg, "")
+			argOIDs := make([]string, len(r.ArgTypeOIDs))
+			for i, t := range r.ArgTypeOIDs {
+				argOIDs[i] = fmt.Sprint(t)
 			}
 			rows = append(rows, []string{
 				fmt.Sprintf("%d", agg.OID),
 				agg.Name,
 				fmt.Sprintf("%d", agg.NamespaceOIDOrDefault()), // pronamespace: schema OID (DU-002 slice 405 resume point (a))
 				"12",   // prolang: internal
-				typeNameToOIDStr(rettype),
+				fmt.Sprint(r.ReturnTypeOID),
 				strings.Join(argOIDs, " "),
 				fmt.Sprintf("%d", len(agg.ArgTypes)),    // pronargs
 				"",                                      // proacl: NULL (default privileges)
@@ -574,19 +569,18 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				"",                                      // protrftypes: NULL
 				"u",                                     // proparallel: PG CREATE AGGREGATE default (unsafe)
 				"-",                                     // prosupport
-				"0", // provariadic: aggregate variadic-element-type resolution not tracked
+				fmt.Sprint(executor.RoutineVariadicOID(cat, r)), // provariadic
 				"0", // pronargdefaults: aggregate argument defaults not tracked
-				"",  // proallargtypes: NULL (no non-IN modes)
-				"",  // proargmodes: NULL (all-IN)
-				"",  // proargnames: NULL (unnamed)
+				pgAllArgTypesLiteral(argOIDs, r.ArgModes), // proallargtypes
+				pgArgModesLiteral(r.ArgModes), // proargmodes
+				pgArgNamesLiteral(r.ArgNames), // proargnames
 				"",  // proargdefaults: NULL (pronargdefaults=0)
 				"",  // prosqlbody: NULL (prokind='a' rows never carry an SQL body)
 			})
 		}
 		return rows
 	}
-	tbl.VirtualRows = func() [][]string { return rowsFor(catalog.DefaultDBOid) }
-	tbl.VirtualRowsForDB = rowsFor
+	tbl.SetRowsFor(cat, rowsFor)
 	return cat.RegisterVirtualTable(tbl)
 }
 

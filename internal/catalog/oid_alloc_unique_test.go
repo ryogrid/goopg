@@ -26,7 +26,7 @@ func TestSchemaAndNextObjectGetDistinctOIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if next := c.DefaultACLOID(10, 0, DefaultACLObjTypeRelation); next == ts {
+	if next := c.SetDefaultACL(DefaultACL{RoleOID: 10, ObjType: DefaultACLObjTypeRelation}).OID; next == ts {
 		t.Fatalf("tablespace oid %d reused by the next allocation", ts)
 	}
 }

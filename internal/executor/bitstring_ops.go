@@ -117,7 +117,7 @@ func bitShiftLeft(s string, n int64) string {
 
 // isBitSourceType reports a cast source typed bit or bit varying.
 func isBitSourceType(t string) (bit, varbit bool) {
-	switch strings.ToLower(t) {
+	switch t {
 	case "bit":
 		return true, false
 	case "varbit", "bit varying":

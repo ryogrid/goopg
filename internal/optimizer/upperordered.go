@@ -120,7 +120,11 @@ func createOrderedPaths(u *upperRels, input Node, keys []SortKey, pos int, cp co
 	// too — without re-deriving `searchedRelOf(input)`.
 	if sr := searchedRelOf(input); sr != nil {
 		ordered.SearchCandidates = sr.Pathlist
-		ordered.SearchCandidateClasses = sr.usefulKeys
+		if sr.CheapestTotal != nil {
+			// No path of the search has fewer, nor has the one that was chosen.
+			seed.DisabledNodes, seed.disabledBelow = sr.CheapestTotal.DisabledNodes, true
+		}
+		ordered.SearchCandidateClasses = searchedClassesOf(input, sr)
 		// M0141-S2b-2b: re-earn every OTHER candidate's ordering claim
 		// against this rel's own published schema, the same rule
 		// `stampSearchPathkeys` already applies to the single WINNING path
@@ -142,9 +146,11 @@ func createOrderedPaths(u *upperRels, input Node, keys []SortKey, pos int, cp co
 		traceOrderedCandidatePopulation(false, 0, 0)
 	}
 
-	addOrderedPaths(ordered, seed, input, pathkeysForSortKeys(keys), cp, limitTuples)
-	addOrderedAppendPaths(ordered, input, pathkeysForSortKeys(keys), cp, limitTuples)
-	addOrderedPartitionAppendPaths(ordered, input, pathkeysForSortKeys(keys), cp, u.catalog())
+	want := ordered.SearchCandidateClasses.dropRedundant(pathkeysForSortKeys(keys))
+	addOrderedPaths(ordered, seed, input, want, cp, limitTuples)
+	addOrderedAppendPaths(ordered, input, want, cp, limitTuples)
+	addOrderedMemberPaths(ordered, input, want, cp, u.catalog(), tupleFraction, limitTuples)
+	addOrderedPartitionAppendPaths(ordered, input, want, cp, u.catalog())
 	// M0140-0006b-2: the upper-rel Gather reader. No-op today (no producer
 	// files partial paths on the ORDERED rel), wired so a future one does
 	// not repeat 0006b's "producer with no reader" trap.
@@ -248,7 +254,10 @@ func addOrderedPaths(ordered *RelOptInfo, input *Path, statsNode Node, sortPathk
 			cs := newPrebuiltPath(ordered, cNode)
 			cs.Rows = cand.Rows
 			cs.Cost = cand.Cost
-			cs.Pathkeys = ordered.SearchCandidateKeys[i]
+			cs.DisabledNodes, cs.disabledBelow = cand.DisabledNodes, true
+			// The keys PG compares are those of the query: one of the path
+			// may name another member of the same equivalence class.
+			cs.Pathkeys = append(append([]PathKey(nil), sortPathkeys...), ordered.SearchCandidateKeys[i][len(sortPathkeys):]...)
 			addPath(ordered, cs, upperOrderedCandidateProducer)
 		}
 	}

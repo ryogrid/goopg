@@ -195,7 +195,7 @@ func (s *searchCtx) buildBitmapIndexChild(
 	// against each of the conjuncts below.
 	var partialPredicate Expr
 	if idx.HasPredicate {
-		resolved, err := ResolveIndexPredicateOf(idx, tbl)
+		resolved, err := ResolveIndexPredicateOf(s.cat, idx, tbl)
 		if err != nil || resolved == nil {
 			// Predicate resolution failed — skip this index.
 			return nil
@@ -214,6 +214,10 @@ func (s *searchCtx) buildBitmapIndexChild(
 	id, _, _ := scanLeafFor(leaf)
 	if partialPredicate != nil && !partialPredicateProvenBy(partialPredicate, conjuncts) {
 		return nil
+	}
+	view := newExprKeyView(s.cat, tbl, idx, leaf, conjuncts)
+	if view != nil {
+		tbl, idx, conjuncts = view.table, view.index, view.conjuncts
 	}
 	indexClauses, qualSelectivity := matchBitmapIndexQuals(s.cat, idx, tbl, conjuncts, id)
 	// M0148-0001c3a6 (i): an equality the leading array merges belongs to
@@ -325,7 +329,11 @@ func (s *searchCtx) buildBitmapIndexChild(
 	// Index geometry — same as the regular index scan cost model.
 	indexPages, indexTuples, treeHeight := estimateIndexGeometry(s.cat, idx, tbl, relTuples)
 
-	selectivity := qualSelectivity
+	clauses, named := indexClauses, idx
+	if view != nil {
+		clauses, named = view.leave(indexClauses), view.of
+	}
+	selectivity := withPartialPredicate(partialPredicate, clauses, leaf, qualSelectivity)
 	// The skip scan's descents and a reverted estimate's whole-index index
 	// side (btcostestimate's skip-array arm, as the plain skip path).
 	boundSel := 0.0
@@ -345,6 +353,8 @@ func (s *searchCtx) buildBitmapIndexChild(
 		selectivity:     selectivity,
 		correlation:     indexCorrelationFor(idx, leadingKeyStats(idx, tbl)),
 		totalTablePages: totalPages,
+
+		predicateInSelectivity: partialPredicate != nil,
 		// R1 (plan-parity-fix-take2): PG's cost_bitmap_heap_scan charges
 		// "the full freight for all the scan clauses" (assume-rechecked-
 		// always), so every local conjunct counts — not minus
@@ -366,9 +376,9 @@ func (s *searchCtx) buildBitmapIndexChild(
 		Cost:               idxCost,
 		IndexPathTotalCost: costIndexScan(s.cp, in).Total,
 		BitmapSelectivity:  selectivity,
-		IndexInfo:          idx,
+		IndexInfo:          named,
 		IndexScanDir:       NoMovementScanDirection,
-		IndexClauses:       indexClauses,
+		IndexClauses:       clauses,
 		PartialPredicate:   partialPredicate,
 		RequiredOuter:      0,
 		// create_bitmap_index_path: `rel->consider_parallel`. C-19a.
@@ -471,25 +481,15 @@ func matchBitmapIndexQuals(
 			if tbl.Columns[cr.Index].Name != colName {
 				continue
 			}
-			// An outer-level key must carry the column's own type: the probe
-			// encodes its Datum against the btree byte key uncast.
 			var local Expr
-			if t, isOuter := outerParamKeyType(val); isOuter {
-				ct := tbl.Columns[cr.Index].Type
-				if t.Name != ct.Name || t.IsArray != ct.IsArray {
+			if t, isOuter := runtimeKeyType(val); isOuter {
+				if !runtimeKeyFits(tbl.Columns[cr.Index].Type, t) {
 					continue
 				}
-				// M0146-0012: that same-type probe is exact, so the conjunct
+				// M0146-0012: that probe is exact, so the conjunct
 				// is the heap scan's recheck rather than a Filter beside it
 				// (createBitmapHeapScanPlan).
 				local = conj
-			} else if _, isIntCast := integerCastLiteral(val); isIntCast && !restrictionKeyUsable(cat, tbl.Columns[cr.Index], val) {
-				// M0148-0001c3a6 (i): an integer Const outside the column
-				// type's range cannot be encoded into the column's key (PG's
-				// cross-type compare finds no match); it stays a Filter.
-				continue
-			} else if comparesBpcharAsText(tbl.Columns[cr.Index].Type, val) {
-				continue
 			} else if restrictionKeyUsable(cat, tbl.Columns[cr.Index], val) {
 				// M0148-0001c3a1: a literal key the btree encoder takes
 				// exactly (restrictionKeyUsable — the plain restriction
@@ -498,6 +498,10 @@ func matchBitmapIndexQuals(
 				// list as PG's bitmapqualorig has it (create_bitmap_scan_plan):
 				// `Recheck Cond: (stringu1 = 'TVAAAA'::name)`, not a Filter.
 				local = conj
+			} else if !isEnumColumn(cat, tbl.Columns[cr.Index]) {
+				// The operator is not one of the index: the conjunct stays a
+				// Filter. A literal for an enum column can be probed.
+				continue
 			}
 			// Found an equality conjunct matching this index column.
 			stats := columnStatsByName(tbl, colName)
@@ -805,7 +809,7 @@ func (s *searchCtx) addParameterizedBitmapPaths(cat catalog.Catalog) {
 		if _, _, ok := absorbableLeafCond(rel.baseLeaf); !ok {
 			continue
 		}
-		cands := indexableJoinClausesFor(rel.Relids, s.clauses.all)
+		cands := indexableJoinClausesFor(rel.Relids, s.clauses.all, leafExprKeyOf(rel.baseLeaf))
 		if len(cands) == 0 {
 			continue
 		}
@@ -823,13 +827,14 @@ func (s *searchCtx) addParameterizedBitmapPaths(cat catalog.Catalog) {
 		}
 		maxEntries := bitmapMaxEntries(s.cp.workMem)
 		added := false
+		seenTbl, idxs := probeIndexes(cat, tbl, rel.baseLeaf, cands)
 		for _, req := range consideredParameterizations(cands) {
-			for _, idx := range plannerIndexes(cat, tbl) {
+			for _, idx := range idxs {
 				// A catalog-only index (gist/spgist/gin/brin) has nothing to scan (M0146-0069).
-				if !idx.HasStorage() {
+				if !idx.of.HasStorage() {
 					continue
 				}
-				if pth := s.buildOneParameterizedBitmapPath(rel, tbl, idx, cands, req,
+				if pth := s.buildOneParameterizedBitmapPath(rel, seenTbl, idx.seen, idx.of, cands, req,
 					relPages, relTuples, T, totalPages, maxEntries); pth != nil {
 					addPath(rel, pth, "bitmap.or")
 					added = true
@@ -843,7 +848,7 @@ func (s *searchCtx) addParameterizedBitmapPaths(cat catalog.Catalog) {
 }
 
 func (s *searchCtx) buildOneParameterizedBitmapPath(
-	rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
+	rel *RelOptInfo, tbl *catalog.Table, idx, of *catalog.Index,
 	cands []paramIndexClause, req RelSet,
 	relPages int64, relTuples, T, totalPages float64, maxEntries int,
 ) *Path {
@@ -882,6 +887,7 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 	if len(clauses) == 0 {
 		return nil
 	}
+	nameExprKeys(clauses, idx, rel.baseLeaf)
 	// Same NULL-key rule as the unparameterised bitmap and index producers.
 	if !indexUnboundKeysNotNull(tbl, idx, len(clauses)) {
 		return nil
@@ -892,28 +898,32 @@ func (s *searchCtx) buildOneParameterizedBitmapPath(
 	// The probe's path rows are its parameterised row count (ppi_rows) —
 	// cost_bitmap_tree_node's per-row charge (costBitmapIndexScan).
 	paramRows := clampRowEst(parameterizedBaserelRows(rel, nil, sel, false) * s.movableNonEquiJoinSelectivity(rel, req))
+	// `get_loop_count` (indxpath.c:2328): the smallest row count among the
+	// relations supplying the parameter. The repeated scans share pages of the
+	// index (btcostestimate) as well as of the heap.
+	loopCount := s.loopCountForKeys(rel, req, boundOuterKeys(bound))
 	idxCost, amTotal := costBitmapIndexScan(s.cp, indexScanInputs{
 		relPages: relPages, relTuples: relTuples, indexPages: indexPages,
 		indexTuples: indexTuples, treeHeight: treeHeight, selectivity: sel,
 		correlation: indexCorrelationFor(idx, leadingKeyStats(idx, tbl)), totalTablePages: totalPages,
 		numIndexQuals: float64(len(clauses)),
+		loopCount:     loopCount,
 	}, paramRows)
-	// `get_loop_count` (indxpath.c:2328): the smallest row count among the
-	// relations supplying the parameter. The path cost stays per-execution — PG
+	// The path cost stays per-execution — PG
 	// pro-rates inside `compute_bitmap_pages` — so the join above still
 	// multiplies by the outer row count without double-counting.
 	pagesFetched, tuplesFetched := computeBitmapPagesLooped(tuplesFetched, relTuples, T, indexPages, totalPages,
-		s.cp.effectiveCacheSize, maxEntries, s.loopCountForKeys(rel, req, boundOuterKeys(bound)))
+		s.cp.effectiveCacheSize, maxEntries, loopCount)
 	child := &Path{
 		Kind: PathBitmapIndexScan, Rel: rel, Rows: tuplesFetched, Cost: idxCost, BitmapIndexAMTotal: amTotal,
-		BitmapSelectivity: sel, IndexInfo: idx, IndexScanDir: NoMovementScanDirection,
+		BitmapSelectivity: sel, IndexInfo: of, IndexScanDir: NoMovementScanDirection,
 		IndexClauses: clauses, RequiredOuter: req,
 		ParallelSafe: rel.ParallelSafeForPath(),
 	}
 	return &Path{
 		Kind: PathBitmapHeapScan, Rel: rel,
 		Rows:          paramRows,
-		Cost:          costBitmapHeapScan(s.cp, idxCost, pagesFetched, tuplesFetched, T, relQualOpCount(rel)),
+		Cost:          costBitmapHeapScan(s.cp, idxCost, pagesFetched, tuplesFetched, T, s.paramQualOps(rel, req, nil)),
 		// B-17d: `cost_bitmap_heap_scan`'s own flag (costsize.c:1023), on
 		// top of the index child's count.
 		DisabledNodes: disabledNodesFor(!s.cp.enableBitmapScan, child),
@@ -961,11 +971,21 @@ func boundOuterKeys(bound map[string]paramIndexClause) []Expr {
 	return out
 }
 
-// bitmapConstKey is a bound the bitmap producers take: a literal, or an
+// bitmapConstKey is a bound the bitmap producers take: a literal, an
 // explicitly cast integer literal (`tenthous > 5000::int8`, a Const of the
-// cast's type in PG, M0148-0001c3a6 (i)).
+// cast's type in PG, M0148-0001c3a6 (i)), an array literal, or the output of an
+// InitPlan.
 func bitmapConstKey(e Expr) bool {
 	if isConstExpr(e) {
+		return true
+	}
+	if _, ok := initPlanKeyType(e); ok {
+		return true
+	}
+	if c, isCast := e.(*CastExpr); isCast && c.Compared {
+		return isConstExpr(c.Operand)
+	}
+	if _, ok := arrayCastLiteral(e); ok {
 		return true
 	}
 	_, ok := integerCastLiteral(e)

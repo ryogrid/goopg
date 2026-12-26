@@ -21,12 +21,15 @@ Bare `ANALYZE`/`VACUUM` and autovacuum skip foreign tables; they are analysed wh
 Status: done (`executor/foreign_analyze.go`, `postgresfdw/analyze.go`). A wrapper implements `FdwAnalyzeRoutine`; its acquisition function offers rows to a `SampleReservoir`,
 which never holds more than the wanted rows. For an inheritance tree or partitioned table with a foreign member goopg now does `acquire_inherited_sample_rows`: the result is stored
 with `stainherit` and shown by `pg_stats`, and is not used by the planner yet. Trees without a foreign member still get the summed sizes only, and children of a plain inheritance
-parent are analysed with it only in a tree with a foreign member. Differences: several tables are analysed in one transaction; `default_statistics_target` counts for foreign tables and their trees,
-and is still ignored for others; a column list is checked, but all columns are analysed.
+parent are analysed with it only in a tree with a foreign member. Difference: `default_statistics_target` counts for foreign tables and their trees,
+and is still ignored for others.
+
+As in `vacuum()`, `ANALYZE` and `VACUUM` commit after each relation outside a transaction block (`Context.CommitBetweenRelations`). A column list limits the columns:
+the others count as columns with the statistics target 0 (`columnsToAnalyze`) and keep the statistics they have.
 
 ## 3. TRUNCATE
 
-`postgresExecForeignTruncate` (:3005): foreign relations are grouped by server and sent as one statement each. PostgreSQL does that after truncating the local ones; goopg does it before, because an error could not always bring back a truncated local table; `truncatable` is honoured; `RESTART IDENTITY`, `CASCADE` passed on.
+`postgresExecForeignTruncate` (:3005): foreign relations are grouped by server and sent as one statement each. That comes after the local ones, as in `ExecuteTruncateGuts`; `truncatable` is honoured; `RESTART IDENTITY`, `CASCADE` passed on.
 
 ## 4. COPY
 

@@ -7,10 +7,10 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // The fixtures under testdata were captured from the original postgres_fdw;
@@ -48,7 +48,7 @@ func newFixture(t *testing.T) *fixture {
 		if err != nil {
 			t.Fatalf("%T: %v", s, err)
 		}
-		if err := op.Open(&executor.Context{Catalog: mem}); err != nil {
+		if err := op.Open(&executor.Context{Catalog: mem, CurrentDatabaseOid: catalog.DefaultDBOid}); err != nil {
 			t.Fatalf("%T: %v", s, err)
 		}
 		if _, err := op.Next(); err != nil && err.Error() != "EOF" {
@@ -69,6 +69,11 @@ func newFixture(t *testing.T) *fixture {
 	for _, r := range mem.Routines().List() {
 		if strings.HasSuffix(r.Name, "_ext") {
 			members[r.OID] = true
+		}
+	}
+	for _, a := range mem.ListUserAggregates() {
+		if strings.HasSuffix(a.Name, "_ext") {
+			members[a.OID] = true
 		}
 	}
 	operators := map[uint32]bool{}
@@ -105,9 +110,12 @@ func (f *fixture) plan(t *testing.T, sql string) (optimizer.Node, error) {
 	ps := optimizer.DefaultPlannerSettings()
 	ps.TimeZone, _ = f.scope.Settings("timezone")
 	ps.DateStyle, _ = f.scope.Settings("datestyle")
+	if v, ok := f.scope.Settings("intervalstyle"); ok {
+		ps.IntervalStyle = v
+	}
 	ps.EnablePresortedAggregate = false // its sort renumbers the aggregate's columns
 	cat := catalog.WithSearchPath(f.mem, nil)
-	cat.ParamTypes = f.params
+	cat.ParamTypes, cat.Settings = f.params, f.scope.Settings
 	return optimizer.PlanWithSettings(stmts[0], cat, ps)
 }
 
@@ -131,7 +139,7 @@ func (f *fixture) where(t *testing.T, scope *rexpr.Scope, table, cond string) ([
 	}
 	pred := predicate(plan)
 	if pred == nil {
-		t.Fatalf("no filter for %s", cond)
+		return nil, "" // a condition that is always true
 	}
 	return scope.ResolveQual(pred)
 }

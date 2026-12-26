@@ -804,6 +804,40 @@ func IntervalInfinitySentinel(body string) (months, days int32, micros int64, is
 	return IntervalNoBeginMonths, IntervalNoBeginDays, IntervalNoBeginMicros, true
 }
 
+// SQLStandardIntervalBody is the body that DecodeInterval reads in IntervalStyle
+// sql_standard: a sign before the first field holds for all fields when no other
+// field has one.
+func SQLStandardIntervalBody(body string) string { return PinIntervalBody(body, true) }
+
+// PinIntervalBody returns a body that is read in every IntervalStyle as body is in
+// sql_standard or in the others.
+func PinIntervalBody(body string, sqlStandard bool) string {
+	fields := strings.Fields(body)
+	if len(fields) < 2 || fields[0][0] != '-' {
+		return body
+	}
+	for _, f := range fields[1:] {
+		if f[0] == '-' || f[0] == '+' {
+			return body
+		}
+	}
+	sign := "+"
+	if sqlStandard {
+		sign = "-"
+	}
+	changed := false
+	for i, f := range fields[1:] {
+		if c := f[0]; c >= '0' && c <= '9' || c == '.' {
+			fields[i+1] = sign + f
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	return strings.Join(fields, " ")
+}
+
 func ParseIntervalBody(body string) (months, days int32, micros int64, ok bool) {
 	return ParseIntervalBodyWithDefault(body, "second")
 }
@@ -828,6 +862,19 @@ func ParseIntervalBodyWithDefault(body, defaultUnit string) (months, days int32,
 	// still infinity). unimplemented_feat #5(d-iv).
 	months, days, micros, st := ParseIntervalBodyStatus(body, defaultUnit)
 	return months, days, micros, st == IntervalOK
+}
+
+// minuteToSecond is the default unit "second" of interval minute to second, which
+// reads 1:02 as minutes and seconds.
+const minuteToSecond = "minute to second"
+
+// IntervalBodyUnit is the default unit for ParseIntervalBodyStatus under a typmod
+// whose low field is unit.
+func IntervalBodyUnit(typmod int64, unit string) string {
+	if int(typmod>>16)&intervalFullRange == intervalRangeMask("minute", "second") {
+		return minuteToSecond
+	}
+	return unit
 }
 
 // ParseIntervalBodyStatus is ParseIntervalBodyWithDefault with interval_in's
@@ -1187,6 +1234,10 @@ func decodeIntervalFieldsStatus(body, defaultUnit string) (months, days int32, m
 // decodeIntervalAccum is the field loop: it accumulates into a pg_itm_in
 // (itmAccum) through the overflow-checked Adjust* helpers.
 func decodeIntervalAccum(body, defaultUnit string) (acc itmAccum, st IntervalStatus) {
+	minutesFirst := defaultUnit == minuteToSecond
+	if minutesFirst {
+		defaultUnit = "second"
+	}
 	bad := func() (itmAccum, IntervalStatus) { return itmAccum{}, IntervalBadFormat }
 	overflow := func() (itmAccum, IntervalStatus) { return itmAccum{}, IntervalFieldOverflow }
 	// "ago" negates every field and may only be the last one (DecodeInterval's
@@ -1254,6 +1305,14 @@ func decodeIntervalAccum(body, defaultUnit string) (acc itmAccum, st IntervalSta
 			// stamps DTK_TIME_M (HOUR|MINUTE|all SECOND slots) whether or not a
 			// seconds subfield is present, so a time word collides with any
 			// preceding HOUR/MINUTE/SECOND field.
+			// DecodeTimeForInterval: mm:ss, which mm:ss.fff always is.
+			if strings.Count(f, ":") == 1 && (minutesFirst || strings.Contains(f, ".")) {
+				if f[0] == '-' || f[0] == '+' {
+					f = f[:1] + "0:" + f[1:]
+				} else {
+					f = "0:" + f
+				}
+			}
 			mu, tok := parseIntervalTimeToken(f)
 			if !tok || !add(imTime) {
 				return bad()
@@ -1327,7 +1386,18 @@ func decodeIntervalAccum(body, defaultUnit string) (acc itmAccum, st IntervalSta
 				// a second bare number, or a year-month field (whose forced
 				// DTK_MONTH type would collide with the number's own MONTH) — is
 				// the ambiguous type-carry case PostgreSQL rejects.
-				if strings.ContainsRune(fields[i+1], ':') {
+				//
+				// The same goes for a number before one of hours ('3 4' day to
+				// hour, '3 4 hours').
+				beforeHours := false
+				if _, _, number := ParseIntervalMagnitude(fields[i+1]); number {
+					next := defaultUnit
+					if i+2 < len(fields) {
+						next, _ = canonicalIntervalUnit(fields[i+2])
+					}
+					beforeHours = next == "hour"
+				}
+				if beforeHours || strings.ContainsRune(fields[i+1], ':') {
 					if _, uok := canonicalIntervalUnit("day"); !uok || !add(intervalUnitMask("day", fval != 0)) {
 						return bad()
 					}

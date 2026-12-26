@@ -6,7 +6,8 @@ import "testing"
 // `ALTER DOMAIN ... ADD CONSTRAINT` is rejected with PG's 0A000
 // (ERRCODE_FEATURE_NOT_SUPPORTED) "cannot alter type ... uses it" error
 // whenever a table column's type transitively contains the domain being
-// altered — not just when a column is declared directly as that domain.
+// altered. A column of the domain itself is validated instead
+// (testport/testdata/types/domains.sql).
 // Mirrors postgres/src/test/regress/sql/domain.sql's "Check that ALTER
 // DOMAIN tests columns of derived types" block (expected/domain.out:1092 and
 // the 4 further occurrences at lines 1098/1105/1113/1121). PG oracle:
@@ -17,13 +18,6 @@ func TestAlterDomainAddConstraintRejectsTransitiveColumnUse(t *testing.T) {
 		name  string
 		setup []string
 	}{
-		{
-			name: "plain domain column",
-			setup: []string{
-				`CREATE DOMAIN posint AS int4`,
-				`CREATE TABLE ddtest2(f1 posint)`,
-			},
-		},
 		{
 			name: "composite field",
 			setup: []string{

@@ -666,7 +666,8 @@ lists 37 differences.
   measurement conventions, so they are owner decisions, not loop work:
   - `work_mem` 512MB against PG's 4MB;
   - `max_parallel_workers_per_gather` 4 against 2;
-  - `enable_partitionwise_join` / `_aggregate` on against off;
+  - `enable_partitionwise_join` / `_aggregate` on against off \(PostgreSQL's
+    off since 2026\-12\-24, P17\-25\);
   - `jit` off against on.
 - The others are ledgered.
 

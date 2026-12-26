@@ -29,8 +29,8 @@ func TestUpperInputPathCost(t *testing.T) {
 	if got.StartupCost != 10 || got.TotalCost != 500 || got.PlanRows != 1000 {
 		t.Fatalf("Project over a stamped node: %+v, want the stamped path cost %+v", got, stamped)
 	}
-	if legacy := legacyDisplayCostOf(twice); !(legacy.TotalCost > got.TotalCost) {
-		t.Fatalf("fixture vacuous: the legacy Project estimate %+v does not exceed the stamped cost", legacy)
+	if legacy := legacyDisplayCostOf(twice); legacy.TotalCost != got.TotalCost {
+		t.Fatalf("a Project without a target of its own costs %+v, want the cost below it", legacy)
 	}
 	// A per-worker stamp is not the input path's whole cost: legacy fallback.
 	scan.setPlanCost(PlanCost{StartupCost: 10, TotalCost: 500, PlanRows: 1000, PerWorker: true})

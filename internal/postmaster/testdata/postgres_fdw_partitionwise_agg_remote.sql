@@ -1,0 +1,10 @@
+CREATE SCHEMA r;
+CREATE TABLE r.o1 (id int PRIMARY KEY, cust int, note text);
+CREATE TABLE r.o2 (note text, id int PRIMARY KEY, cust int);
+CREATE TABLE r.i1 (id int, line int, qty int);
+CREATE TABLE r.i2 (id int, line int, qty int);
+INSERT INTO r.o1 SELECT g, g % 7, 'o' || g FROM generate_series(1, 99) g;
+INSERT INTO r.o2 SELECT 'o' || g, g, g % 7 FROM generate_series(100, 199) g;
+INSERT INTO r.i1 SELECT g, l, g % 5 + l FROM generate_series(1, 99, 2) g, generate_series(1, 2) l;
+INSERT INTO r.i2 SELECT g, l, g % 5 + l FROM generate_series(100, 199, 2) g, generate_series(1, 2) l;
+ANALYZE;

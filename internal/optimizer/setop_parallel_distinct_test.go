@@ -27,6 +27,23 @@ func TestSetOpArmSortedThroughGatherMerge(t *testing.T) {
 	if setOpArmSortedAllCols(leader) {
 		t.Fatalf("a Gather Merge on a prefix of the columns is not")
 	}
+	// The sorted rows have b, a and a column that the arm does not read.
+	wide := Schema{{Name: "b", Type: int4}, {Name: "x", Type: int4}, {Name: "a", Type: int4}}
+	col := func(i int) *ColumnRef { return &ColumnRef{Index: i, Name: wide[i].Name, Type: int4} }
+	for _, c := range []struct {
+		keys []int
+		want bool
+	}{{[]int{2, 0}, true}, {[]int{0, 2}, false}, {[]int{2, 1}, false}, {[]int{2}, false}} {
+		var ks []SortKey
+		for _, k := range c.keys {
+			ks = append(ks, SortKey{Expr: col(k)})
+		}
+		gm := &GatherMerge{Child: &Values{schema: wide}, WorkersPlanned: 2, Keys: ks, schema: wide}
+		arm := &DistinctOn{Child: &Project{Child: gm, Targets: []Expr{col(2), col(0)}, schema: sch}, KeyCols: []int{0, 1}, schema: sch}
+		if got := setOpArmSortedAllCols(arm); got != c.want {
+			t.Errorf("a projection of rows sorted by the columns %v: %v", c.keys, got)
+		}
+	}
 }
 
 // TestEstimateRowsReadsStampedDistinctRows pins M0146-0005bg: a DISTINCT node

@@ -1,0 +1,238 @@
+== every direction
+3
+5
+4
+3
+4
+8
+8
+7
+1
+1
+1
+1
+2
+3
+2
+1
+2
+3
+2
+2
+2
+2
+8
+8
+7
+6
+5
+4
+3
+2
+1
+1
+2
+3
+4
+5
+6
+7
+8
+5
+4
+3
+2
+1
+1
+2
+3
+4
+5
+6
+7
+8
+8
+7
+6
+BEGIN
+DECLARE CURSOR
+MOVE 1
+MOVE 1
+MOVE 1
+MOVE 1
+MOVE 5
+MOVE 0
+MOVE 8
+MOVE 0
+MOVE 1
+MOVE 3
+MOVE 1
+MOVE 1
+6
+MOVE 0
+MOVE 1
+MOVE 0
+MOVE 3
+MOVE 2
+2
+COMMIT
+BEGIN
+DECLARE CURSOR
+MOVE 0
+MOVE 0
+ROLLBACK
+BEGIN
+DECLARE CURSOR
+MOVE 3
+4
+COMMIT
+BEGIN
+1
+DECLARE CURSOR
+2
+ROLLBACK
+BEGIN
+DECLARE CURSOR
+DECLARE CURSOR
+2
+1
+CLOSE CURSOR
+ROLLBACK
+== no scroll
+1
+2
+ERROR:  cursor can only scan forward
+HINT:  Declare it with SCROLL option to enable backward scan.
+ERROR:  portal "c" cannot be run
+ERROR:  portal "c" cannot be run
+ERROR:  portal "c" cannot be run
+ERROR:  portal "c" cannot be run
+ERROR:  portal "c" cannot be run
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  portal "c" cannot be run
+1
+5
+6
+ERROR:  cursor can only scan forward
+HINT:  Declare it with SCROLL option to enable backward scan.
+55000
+== what is scrollable
+c01|f|f|t
+c02|f|f|t
+c03|f|f|t
+c04|f|f|f
+c05|f|f|f
+c06|f|f|t
+c07|f|f|t
+c08|f|f|f
+c09|f|f|f
+c10|f|f|t
+c11|f|f|t
+c12|f|f|f
+c13|f|f|f
+c14|f|f|f
+c15|f|f|t
+c16|f|f|t
+c17|f|f|f
+c18|f|f|f
+c19|f|f|t
+c20|f|f|f
+c21|t|f|t
+c22|f|f|t
+c23|f|f|t
+c24|f|f|t
+c25|f|f|f
+c26|f|f|t
+c27|f|f|t
+declare c20 no scroll cursor for select * from t;
+t|t
+26
+c21|t|f|t
+0
+c1|f|f|t
+c2|f|f|t
+c3|f|f|t
+== options
+ERROR:  cannot specify both SCROLL and NO SCROLL
+ERROR:  cannot specify both ASENSITIVE and INSENSITIVE
+42P11
+ERROR:  DECLARE INSENSITIVE CURSOR ... FOR UPDATE is not valid
+DETAIL:  Insensitive cursors must be READ ONLY.
+42P11
+ERROR:  DECLARE SCROLL CURSOR ... FOR SHARE is not supported
+DETAIL:  Scrollable cursors must be READ ONLY.
+ERROR:  DECLARE CURSOR WITH HOLD ... FOR NO KEY UPDATE is not supported
+DETAIL:  Holdable cursors must be READ ONLY.
+ERROR:  DECLARE CURSOR must not contain data-modifying statements in WITH
+ERROR:  DECLARE CURSOR must not contain data-modifying statements in WITH
+ERROR:  DECLARE CURSOR can only be used in transaction blocks
+ERROR:  cursor "c" already exists
+1
+ERROR:  cursor "c" does not exist
+ERROR:  cursor "c" does not exist
+ERROR:  cursor "c" does not exist
+ERROR:  syntax error at or near "sideways"
+LINE 1: declare c cursor sideways for select 1;
+                         ^
+ERROR:  syntax error at or near "from"
+LINE 1: fetch sideways from c;
+                       ^
+5
+== held cursors
+1
+2
+3
+2
+8
+1
+6
+1
+2
+3
+ERROR:  cursor can only scan forward
+HINT:  Declare it with SCROLL option to enable backward scan.
+ERROR:  portal "c" cannot be run
+== rows changed after DECLARE
+3|r3
+4|r4
+5|r5
+6|r6
+1|r1
+2|r2
+3|r3
+4|r4
+5|r5
+6|r6
+7|r7
+8|r8
+== CURRENT OF
+3|q
+3|c
+5|q
+5|q
+4|q
+4|q
+8|q
+8|q
+ERROR:  cursor "c" is not positioned on a row
+== changes of the same transaction are not seen
+1|r1
+3|r3
+(0,1)|1|r1
+(0,2)|2|r2
+(0,3)|3|r3
+(0,8)|5|n
+(0,1)|1|r1
+(0,3)|3|r3
+(0,1)|1|r1
+(0,2)|2|r2
+(0,3)|3|r3
+(0,14)|5|n
+(0,15)|6|n
+1|r1
+2|r2
+3|r3
+1
+2
+3
+9

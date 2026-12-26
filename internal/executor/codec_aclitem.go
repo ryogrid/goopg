@@ -80,23 +80,7 @@ const aclRightsChars = "arwdDxtXUCTcsAm"
 // "rwU", "U*", "r*w") into an AclMode: each letter sets bit (1<<index), and a
 // trailing '*' additionally sets the grant-option bit (the same bit shifted up
 // by 32). Returns an error on an unrecognised privilege character.
-func aclModeFromPrivLetters(privs string) (uint64, error) {
-	var mode uint64
-	for i := 0; i < len(privs); i++ {
-		c := privs[i]
-		idx := strings.IndexByte(aclRightsChars, c)
-		if idx < 0 {
-			return 0, fmt.Errorf("aclitem: unknown privilege char %q in %q", string(c), privs)
-		}
-		bit := uint64(1) << uint(idx)
-		mode |= bit
-		if i+1 < len(privs) && privs[i+1] == '*' {
-			mode |= bit << aclGrantOptionShift
-			i++ // consume the '*'
-		}
-	}
-	return mode, nil
-}
+func aclModeFromPrivLetters(privs string) (uint64, error) { return aclitem.Mode(privs) }
 
 // aclModeToPrivLetters inverts aclModeFromPrivLetters: it renders an AclMode as
 // the aclitemout privilege string, emitting each set privilege letter in
@@ -111,34 +95,8 @@ func aclModeToPrivLetters(mode uint64) string { return aclitem.PrivLetters(mode)
 // aclitemout's PUBLIC rendering.
 func aclPutid(name string) string { return aclitem.Putid(name) }
 
-// splitTopLevelAclItems splits the comma-separated body of an aclitem array
-// (the text between the outer braces) into individual aclitem strings,
-// respecting double-quoted role names so a quoted name containing a comma is
-// not torn apart. Empty input yields a nil slice.
-func splitTopLevelAclItems(body string) []string {
-	body = strings.TrimSpace(body)
-	if body == "" {
-		return nil
-	}
-	var out []string
-	var cur strings.Builder
-	inQuote := false
-	for i := 0; i < len(body); i++ {
-		c := body[i]
-		switch {
-		case c == '"':
-			inQuote = !inQuote
-			cur.WriteByte(c)
-		case c == ',' && !inQuote:
-			out = append(out, cur.String())
-			cur.Reset()
-		default:
-			cur.WriteByte(c)
-		}
-	}
-	out = append(out, cur.String())
-	return out
-}
+// splitTopLevelAclItems splits the body of an aclitem array.
+func splitTopLevelAclItems(body string) []string { return aclitem.SplitArray(body) }
 
 // aclUnputid reverses aclPutid for a single grantee/grantor token: a
 // double-quoted token is unwrapped with doubled '"' collapsed; a bare token is
@@ -288,20 +246,11 @@ func decodeAclItemArrayText(blob []byte, resolveName func(oid uint32) string) (s
 	if err != nil {
 		return "", err
 	}
-	var sb strings.Builder
-	sb.WriteByte('{')
-	for i, item := range items {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		sb.WriteString(aclPutid(item.Grantee))
-		sb.WriteByte('=')
-		sb.WriteString(item.Privileges)
-		sb.WriteByte('/')
-		sb.WriteString(aclPutid(item.Grantor))
+	texts := make([]string, len(items))
+	for i, it := range items {
+		texts[i] = aclitem.Text(it.Grantee, it.Privileges, it.Grantor)
 	}
-	sb.WriteByte('}')
-	return sb.String(), nil
+	return aclitem.Array(texts), nil
 }
 
 // DecodeACLItemArray decodes a PG-native _aclitem ArrayType blob into
@@ -309,6 +258,22 @@ func decodeAclItemArrayText(blob []byte, resolveName func(oid uint32) string) (s
 // aclitemout and permits restart reload code to restore the existing ACL
 // registry without importing catalog into this codec package.
 func DecodeACLItemArray(blob []byte, resolveName func(oid uint32) string) ([]ACLItemText, error) {
+	items, err := DecodeACLItems(blob)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ACLItemText, len(items))
+	for i, it := range items {
+		if it.Grantee != aclPublicRoleOID {
+			out[i].Grantee = resolveName(it.Grantee)
+		}
+		out[i].Grantor, out[i].Privileges = resolveName(it.Grantor), aclModeToPrivLetters(it.Mode)
+	}
+	return out, nil
+}
+
+// DecodeACLItems decodes a PG-native _aclitem ArrayType blob.
+func DecodeACLItems(blob []byte) ([]catalog.ACLItem, error) {
 	if len(blob) < arrayHeaderSize {
 		// Too short to carry a header; treat as empty (matches the ndim==0 case).
 		return nil, nil
@@ -326,38 +291,41 @@ func DecodeACLItemArray(blob []byte, resolveName func(oid uint32) string) ([]ACL
 		return nil, fmt.Errorf("aclitem: truncated array body (have %d bytes, need %d for %d items)",
 			len(data), n*aclItemSize, n)
 	}
-	items := make([]ACLItemText, 0, n)
-	for i := 0; i < n; i++ {
-		off := i * aclItemSize
-		granteeOID := binary.LittleEndian.Uint32(data[off : off+4])
-		grantorOID := binary.LittleEndian.Uint32(data[off+4 : off+8])
-		mode := binary.LittleEndian.Uint64(data[off+8 : off+16])
-		granteeName := ""
-		if granteeOID != aclPublicRoleOID {
-			granteeName = resolveName(granteeOID)
-		}
-		items = append(items, ACLItemText{
-			Grantee: granteeName, Grantor: resolveName(grantorOID),
-			Privileges: aclModeToPrivLetters(mode),
-		})
+	items := make([]catalog.ACLItem, n)
+	for i := range items {
+		it := data[i*aclItemSize:]
+		items[i] = catalog.ACLItem{Grantee: binary.LittleEndian.Uint32(it), Grantor: binary.LittleEndian.Uint32(it[4:]), Mode: binary.LittleEndian.Uint64(it[8:])}
 	}
 	return items, nil
 }
 
-// aclDatum is an ACL text of the catalog's store as a heap column value: NULL
-// for "" (acldefault applies), else the _aclitem array. M0146-0161.
-func aclDatum(im *catalog.InMemory, text string) Datum {
-	if text == "" {
+// aclItemsDatum is an ACL as the aclitem[] value that a catalog row stores.
+func aclItemsDatum(items []aclItem) Datum {
+	if len(items) == 0 {
+		return NewBytesDatum(emptyACLBytes())
+	}
+	buf := make([]byte, arrayHeaderSize, arrayHeaderSize+len(items)*aclItemSize)
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(cap(buf))<<2) // varlena header
+	binary.LittleEndian.PutUint32(buf[4:8], 1)                   // ndim
+	binary.LittleEndian.PutUint32(buf[12:16], aclItemElemTypeOID)
+	binary.LittleEndian.PutUint32(buf[16:20], uint32(len(items))) // dims[0]
+	binary.LittleEndian.PutUint32(buf[20:24], 1)                  // lbound[0]
+	for _, it := range items {
+		buf = binary.LittleEndian.AppendUint32(buf, it.Grantee)
+		buf = binary.LittleEndian.AppendUint32(buf, it.Grantor)
+		buf = binary.LittleEndian.AppendUint64(buf, it.Mode)
+	}
+	return NewBytesDatum(buf)
+}
+
+// storedACLDatum is the ACL that the catalog has under k, NULL for the default
+// one.
+func storedACLDatum(im *catalog.InMemory, k catalog.ACLKey) Datum {
+	items, ok := im.ObjectACL(k)
+	if !ok {
 		return NullDatum
 	}
-	blob, err := encodeAclItemArrayText(text, func(role string) uint32 {
-		oid, _ := im.RoleOID(role)
-		return oid
-	})
-	if err != nil {
-		return NullDatum
-	}
-	return NewBytesDatum(blob)
+	return aclItemsDatum(items)
 }
 
 // ACLColumnIsNull reports whether an ACL column holds no ACL: NULL, or the

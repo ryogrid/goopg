@@ -2,7 +2,9 @@ package optimizer
 
 import (
 	"reflect"
+	"slices"
 	"sort"
+	"sync"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -31,8 +33,9 @@ import (
 // Before stripTrivialSubqueryScans runs, a *SubqueryScan wrapper marks
 // exactly the subqueries PG keeps as subquery RTEs (wrapped FROM subqueries
 // and wrapInlinedCTEScans' inlined CTEs), so the levels are visible here
-// and gone after the strip. Within one level the allocation order already
-// is rtindex order. Subplans follow glob->subplans' post-order (a nested
+// and gone after the strip. Within one level the order is that of rtOrder if it
+// has all of the level (numberRelations), and else that of allocation, which is
+// the same without pulled up subqueries and sublinks. Subplans follow glob->subplans' post-order (a nested
 // subplan finishes planning, and is appended, before the one holding it);
 // siblings go in allocation order (smallest RTID) — CTE bodies are
 // allocated before their consumers and sublink bodies as planning reaches
@@ -46,7 +49,7 @@ import (
 // SubqueryScan boundary. Their relations are a nested walk placed after the
 // level's own entries and before its kept subquery levels — where
 // pull_up_simple_subquery appends a pulled-up view's range table.
-func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
+func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool, rtOrder map[int32]rtPlace) {
 	if root == nil {
 		return
 	}
@@ -85,7 +88,7 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 			// A partitionwise join's Append stands for its two parent
 			// appendrels (apprelids): their RTEs stay in the range table
 			// although no plan node carries them (M0148-0001c3a9).
-			if so, ok := n.(*SetOp); ok {
+			if so, ok := n.(*SetOp); ok && !so.SubpartitionMerge {
 				for _, par := range so.PartitionwiseParents {
 					if par != nil && par.RTID != 0 {
 						own = append(own, par.RTID)
@@ -134,6 +137,10 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 					branches(x)
 					return
 				}
+			case *CTEDMLPrefix:
+				subs = append(subs, x.DMls...)
+				walk(x.Body)
+				return
 			case *CTEScan:
 				if x.Inlined() {
 					// An inlined single-reference CTE is a subquery RTE
@@ -160,7 +167,11 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 		} else {
 			walk(top)
 		}
-		sort.SliceStable(own, func(i, j int) bool { return own[i] < own[j] })
+		if slices.ContainsFunc(own, func(id int32) bool { p := rtOrder[id]; return p.table == nil || p.table != rtOrder[own[0]].table }) {
+			slices.Sort(own)
+		} else {
+			slices.SortStableFunc(own, func(a, b int32) int { return rtOrder[a].index - rtOrder[b].index })
+		}
 		ids = own
 		for _, p := range pulled {
 			pids, psubs := collectLevel(p)
@@ -194,15 +205,24 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 	}
 	ids, subs := collectLevel(root)
 	place(ids)
+	switch root.(type) {
+	case *Update, *Delete:
+		// The WHERE clause is resolved before SET and RETURNING, but planned after.
+		placeSubplans(NodeSubplans(root))
+	}
 	placeSubplans(subs)
 
 	remap := make(map[int32]int32, len(order))
 	for i, id := range order {
 		remap[id] = int32(i + 1)
 	}
+	if !slices.IsSorted(order) {
+		noteJoinOrder(root)
+	}
 	next := int32(len(order) + 1)
 	parentsDone := map[*SetOp]bool{}
 	foreignDone := map[*ForeignScan]bool{}
+	var locked []*LockRows
 	forEachPlanNodeDeep(root, func(n Node) {
 		if fs, ok := n.(*ForeignScan); ok {
 			for _, r := range fs.Rels {
@@ -211,20 +231,36 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 				}
 				foreignDone[r] = true
 			}
-			if fs.localJoin != nil {
-				// Its scans are of the same relations.
-				for _, leaf := range RecheckLeaves(fs.localJoin) {
-					f := rtidField(leaf)
-					r, ok := leaf.(*ForeignScan)
-					if !ok || foreignDone[r] || !f.IsValid() {
+			if _, agg := fs.Grouping(); agg != nil {
+				// What it groups is not in the plan.
+				for _, leaf := range RecheckLeaves(agg.Child) {
+					in, ok := leaf.(*ForeignScan)
+					if !ok {
 						continue
 					}
-					foreignDone[r] = true
-					if nw, ok := remap[int32(f.Int())]; ok {
-						f.SetInt(int64(nw))
+					for _, r := range in.BaseRels() {
+						if nw, ok := remap[r.RTID]; ok && r != fs && !foreignDone[r] {
+							r.RTID = nw
+						}
+						foreignDone[r] = true
 					}
 				}
 			}
+			if fs.localJoin != nil {
+				// Its scans are of the same relations, that of the target included.
+				for _, r := range foreignLeavesOf(fs.localJoin) {
+					if nw, ok := remap[r.RTID]; ok && !foreignDone[r] {
+						r.RTID = nw
+					}
+					foreignDone[r] = true
+				}
+			}
+		}
+		if lr, ok := n.(*LockRows); ok {
+			locked = append(locked, lr)
+		}
+		if t := modifyTreeAt(n); t != nil {
+			locked = append(locked, t.lock)
 		}
 		if so, ok := n.(*SetOp); ok {
 			for _, par := range so.PartitionwiseParents {
@@ -252,6 +288,27 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 		}
 		f.SetInt(int64(nw))
 	})
+	for _, lr := range locked {
+		for i := range lr.Locks {
+			if nw, ok := remap[lr.Locks[i].RTID]; ok {
+				lr.Locks[i].RTID = nw
+			}
+		}
+		members, rowTypes := map[int32]int32{}, map[int32]string{}
+		for id, parent := range lr.members {
+			nw, ok := remap[id]
+			if !ok {
+				continue // pruned
+			}
+			if members[nw] = remap[parent]; members[nw] == 0 {
+				members[nw] = -parent // no Append is left of it
+			}
+			if name := lr.rowTypes[id]; name != "" {
+				rowTypes[nw] = name
+			}
+		}
+		lr.members, lr.rowTypes = members, rowTypes
+	}
 }
 
 // genuineSetOp reports whether op is a set operation PG plans through
@@ -268,11 +325,26 @@ func rtidField(n Node) reflect.Value {
 	if v.Kind() != reflect.Ptr || v.IsNil() || v.Elem().Kind() != reflect.Struct {
 		return reflect.Value{}
 	}
-	f := v.Elem().FieldByName("RTID")
-	if !f.IsValid() || f.Kind() != reflect.Int32 || !f.CanSet() {
+	at := rtidFieldOf(v.Type().Elem())
+	if at < 0 {
 		return reflect.Value{}
 	}
-	return f
+	return v.Elem().Field(at)
+}
+
+var rtidFields sync.Map // of reflect.Type
+
+// rtidFieldOf is the number of the field RTID of a node type, or -1.
+func rtidFieldOf(t reflect.Type) int {
+	if at, ok := rtidFields.Load(t); ok {
+		return at.(int)
+	}
+	at := -1
+	if f, ok := t.FieldByName("RTID"); ok && len(f.Index) == 1 && f.Type.Kind() == reflect.Int32 {
+		at = f.Index[0]
+	}
+	rtidFields.Store(t, at)
+	return at
 }
 
 func nodeRTID(n Node) int32 {
@@ -292,6 +364,52 @@ func minRTID(n Node) int32 {
 		}
 	})
 	return m
+}
+
+// joinOrder tells which input of an inner join has the relation that comes first
+// in the FROM list.
+type joinOrder int8
+
+const (
+	joinOrderByRTID joinOrder = iota // the RTIDs have that order
+	joinOrderLeft
+	joinOrderRight
+)
+
+// noteJoinOrder sets joinOrder below root while the RTIDs still have the order of
+// the FROM list. PostgreSQL makes the target list of a join from the inputs in that
+// order (build_join_rel), and in its range table a pulled up subquery comes later.
+func noteJoinOrder(root Node) {
+	order := func(left, right Node) joinOrder {
+		if r := minRTID(right); r != 0 && r < minRTID(left) {
+			return joinOrderRight
+		}
+		return joinOrderLeft
+	}
+	forEachPlanNodeDeep(root, func(n Node) {
+		switch x := n.(type) {
+		case *Join:
+			x.joinOrder = order(x.Left, x.Right)
+		case *NestedLoopIndexJoin:
+			x.joinOrder = order(x.Outer, x.Inner)
+		}
+	})
+}
+
+// rightFirst reports whether the inner join n has the first relation on its right.
+func rightFirst(n, left, right Node) bool {
+	order := joinOrderByRTID
+	switch x := n.(type) {
+	case *Join:
+		order = x.joinOrder
+	case *NestedLoopIndexJoin:
+		order = x.joinOrder
+	}
+	if order != joinOrderByRTID {
+		return order == joinOrderRight
+	}
+	r := minRTID(right)
+	return r != 0 && r < minRTID(left)
 }
 
 // forEachPlanNodeDeep visits every plan node reachable from root through

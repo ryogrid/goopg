@@ -1,6 +1,10 @@
 package optimizer
 
-import "github.com/goopg/goopg/internal/catalog"
+import (
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+)
 
 // aggSplit is PG's AggSplit (nodes.h) as get_agg_clause_costs reads it.
 type aggSplit int
@@ -19,13 +23,17 @@ const (
 // aggCosts is AggClauseCosts' transCost.per_tuple and finalCost.per_tuple.
 type aggCosts struct {
 	transPerTuple, finalPerGroup float64
+	// transStates is the number of AggTransInfos (-1: that of the aggregates),
+	// transitionSpace what their states take outside of the hash table's tuple.
+	transStates     int
+	transitionSpace int
 }
 
 // legacyAggCosts is the pre-M0146-0221 pricing: one cpu_operator_cost per
 // aggregate, per input tuple and per group, in every split mode.
 func legacyAggCosts(cp costParams, nAggs int) aggCosts {
 	c := cp.cpuOperatorCost * float64(nAggs)
-	return aggCosts{transPerTuple: c, finalPerGroup: c}
+	return aggCosts{transPerTuple: c, finalPerGroup: c, transStates: -1}
 }
 
 // aggClauseCosts ports the function-cost half of get_agg_clause_costs
@@ -45,8 +53,8 @@ func legacyAggCosts(cp costParams, nAggs int) aggCosts {
 // arguments with compatible transitions (sum and avg of a numeric column)
 // share one AggTransInfo, as find_compatible_trans arranges.
 //
-// A call the table cannot resolve keeps the legacy one-unit-each pricing:
-// user-defined aggregates, and argument types it cannot name.
+// A call the table cannot resolve, because it cannot name an argument type,
+// keeps the legacy one-unit-each pricing.
 //
 // M0146-0228: per transition state, outside the combine step, the arguments'
 // and the FILTER's evaluation cost (cost_qual_eval_node, qualEvalOps) is added
@@ -59,6 +67,7 @@ func aggClauseCosts(cp costParams, agg *Aggregate, split aggSplit) aggCosts {
 		return aggCosts{}
 	}
 	var trans, final float64
+	states, space := 0, 0
 	type seenTrans struct {
 		key  string
 		call AggregateCall
@@ -79,8 +88,17 @@ func aggClauseCosts(cp costParams, agg *Aggregate, split aggSplit) aggCosts {
 		calls = append(calls, c)
 		cost, ok := aggCallCost(c)
 		if !ok {
-			trans++
-			final++
+			states++
+			if c.UserAgg != nil {
+				space += transStateSpace(c, c.UserAgg.SType, int(c.UserAgg.SSpace), c.UserAgg.SFunc == "array_append")
+			}
+			if c.userTransOps > 0 {
+				trans += c.userTransOps
+				final += c.userFinalOps
+			} else {
+				trans++
+				final++
+			}
 			if split != aggSplitFinalDeserial {
 				trans += aggInputEvalOps(c)
 			}
@@ -95,6 +113,8 @@ func aggClauseCosts(cp costParams, agg *Aggregate, split aggSplit) aggCosts {
 		}
 		if !shared {
 			transStates = append(transStates, seenTrans{key: cost.TransKey, call: c})
+			states++
+			space += transStateSpace(c, cost.TransType, cost.TransSpace, false)
 			switch split {
 			case aggSplitFinalDeserial:
 				trans += cost.Combine + cost.Deserial
@@ -109,7 +129,69 @@ func aggClauseCosts(cp costParams, agg *Aggregate, split aggSplit) aggCosts {
 			final += cost.Final
 		}
 	}
-	return aggCosts{transPerTuple: trans * cp.cpuOperatorCost, finalPerGroup: final * cp.cpuOperatorCost}
+	return aggCosts{transPerTuple: trans * cp.cpuOperatorCost, finalPerGroup: final * cp.cpuOperatorCost,
+		transStates: states, transitionSpace: space}
+}
+
+// transStateSpace is what get_agg_clause_costs adds to transitionSpace for one
+// transition state of the type typ: nothing when it is passed by value, else its
+// average width with the overhead of palloc, and for an internal one the size that
+// the aggregate declares or that of a memory context of its own.
+func transStateSpace(c AggregateCall, typ string, declared int, arrayAppend bool) int {
+	if typ == "internal" {
+		if declared > 0 {
+			return declared
+		}
+		return 8192 // ALLOCSET_DEFAULT_INITSIZE
+	}
+	t := catalog.Type{Name: strings.TrimPrefix(typ, "_"), IsArray: strings.HasPrefix(typ, "_")}
+	if elem, ok := strings.CutSuffix(typ, "[]"); ok {
+		t = catalog.Type{Name: elem, IsArray: true}
+	}
+	arg := c.InputType
+	if arg.Name == "" && c.Arg != nil {
+		arg, _ = ExprResultType(c.Arg)
+	}
+	if strings.HasPrefix(typ, "any") || normalizePushTypeName(arg.Name) == normalizePushTypeName(t.Name) && arg.IsArray == t.IsArray {
+		t = arg // with its typmod
+	}
+	if !t.IsArray && passedByValue(t.Name) {
+		return 0
+	}
+	width := declared
+	if width <= 0 && arrayAppend {
+		width = 1024 // ALLOCSET_SMALL_INITSIZE
+	} else if width <= 0 {
+		width = typeWidth(t)
+	}
+	return (width+7)&^7 + 16 // MAXALIGN, 2 * sizeof(void *)
+}
+
+// passedByValue is pg_type.typbyval of a type that can be the state of an aggregate.
+func passedByValue(name string) bool {
+	switch normalizePushTypeName(name) {
+	case "bool", "char", "int2", "int4", "int8", "oid", "float4", "float8", "money", "date", "time",
+		"timestamp", "timestamptz", "pg_lsn", "xid8", "xid", "cid", "":
+		return true
+	}
+	return false
+}
+
+// userAggOps is the procost of the transition function and of the final
+// function, which can be missing.
+func userAggOps(ua *catalog.UserAggregate, cat catalog.Catalog) (trans, final float64) {
+	cost := func(oid uint32) float64 {
+		if all := cat.Routines(); all != nil {
+			if r := all.LookupByOID(oid); r != nil {
+				return routineProCost(r)
+			}
+		}
+		return 1 // a built-in one
+	}
+	if trans = cost(ua.SFuncOID); ua.FinalFuncOID != 0 {
+		final = cost(ua.FinalFuncOID)
+	}
+	return max(trans, 1), final
 }
 
 // aggInputEvalOps is get_agg_clause_costs' input-expression charge for one
@@ -160,9 +242,9 @@ func aggArgTypeName(t catalog.Type) string {
 		return ""
 	}
 	if t.IsArray {
-		return t.Name + "[]"
+		return normalizePushTypeName(t.Name) + "[]"
 	}
-	return t.Name
+	return normalizePushTypeName(t.Name)
 }
 
 // sameAggArgs is the argument half of find_compatible_agg /

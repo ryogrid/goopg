@@ -35,7 +35,6 @@ package optimizer
 // whole story — the DS05 fixed-binary A/B moved 86 of 99 plans (09 §3.15).
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -167,7 +166,11 @@ func addConstEquatedColumns(colExprs map[string]Expr, rel *RelOptInfo) {
 	if colExprs == nil || rel == nil || rel.baseLeaf == nil {
 		return
 	}
-	for _, conj := range extractFilterConjuncts(rel.baseLeaf) {
+	addConstEquated(colExprs, extractFilterConjuncts(rel.baseLeaf))
+}
+
+func addConstEquated(colExprs map[string]Expr, conjuncts []Expr) {
+	for _, conj := range conjuncts {
 		name, ok := constEquatedColumn(conj)
 		if !ok {
 			continue
@@ -189,12 +192,12 @@ func constEquatedColumn(conj Expr) (string, bool) {
 	if !ok || x.Op != parser.OpEq {
 		return "", false
 	}
-	if cr, ok := x.Left.(*ColumnRef); ok && cr.Name != "" && isConstExpr(x.Right) {
+	if cr, ok := BelowComparedCast(x.Left).(*ColumnRef); ok && cr.Name != "" && isConstExpr(x.Right) {
 		if _, isNull := x.Right.(*NullConst); !isNull {
 			return cr.Name, true
 		}
 	}
-	if cr, ok := x.Right.(*ColumnRef); ok && cr.Name != "" && isConstExpr(x.Left) {
+	if cr, ok := BelowComparedCast(x.Right).(*ColumnRef); ok && cr.Name != "" && isConstExpr(x.Left) {
 		if _, isNull := x.Left.(*NullConst); !isNull {
 			return cr.Name, true
 		}
@@ -226,22 +229,30 @@ func addQueryPathkeyIndexExprs(out map[string]Expr, cat catalog.Catalog, tbl *ca
 	}
 	for i := range idx.Columns {
 		k := indexExprColumnKey(idx, i)
-		if k == "" || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
-			continue
-		}
 		if _, dup := out[k]; dup {
 			continue
 		}
-		for _, pk := range keys {
-			if _, isCol := pk.Expr.(*ColumnRef); isCol || !pathkeyExprOverTableAlone(pk.Expr, tbl, sourceIdx) {
-				continue
-			}
-			if keyMatchesTableColumn(cat, tbl, pk.Expr, "", idx.ColExprs[i]) {
-				out[k] = pk.Expr
-				break
-			}
+		if e, ok := queryPathkeyOfIndexExpr(cat, tbl, idx, i, keys, sourceIdx); ok {
+			out[k] = e
 		}
 	}
+}
+
+// queryPathkeyOfIndexExpr is the expression of the query pathkey that expression key
+// i of idx is.
+func queryPathkeyOfIndexExpr(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, i int, keys []PathKey, sourceIdx int16) (Expr, bool) {
+	if indexExprColumnKey(idx, i) == "" || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil || sourceIdx <= 0 {
+		return nil, false
+	}
+	for _, pk := range keys {
+		if _, isCol := pk.Expr.(*ColumnRef); isCol || !pathkeyExprOverTableAlone(pk.Expr, tbl, sourceIdx) {
+			continue
+		}
+		if keyMatchesTableColumn(cat, tbl, pk.Expr, "", idx.ColExprs[i]) {
+			return pk.Expr, true
+		}
+	}
+	return nil, false
 }
 
 // pathkeyExprOverTableAlone reports whether every column e reads is a column
@@ -251,7 +262,7 @@ func pathkeyExprOverTableAlone(e Expr, tbl *catalog.Table, sourceIdx int16) bool
 	visitColumnRefNodes(e, func(cr *ColumnRef) {
 		any = true
 		if cr.SourceTableIdx != sourceIdx || cr.Index < 0 || cr.Index >= len(tbl.Columns) ||
-			!strings.EqualFold(tbl.Columns[cr.Index].Name, cr.Name) {
+			tbl.Columns[cr.Index].Name != cr.Name {
 			ok = false
 		}
 	}, func() { ok = false })

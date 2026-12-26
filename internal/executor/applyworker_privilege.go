@@ -76,12 +76,7 @@ func applyTableAccess(ctx *Context, w *ApplyWorker, tbl *catalog.Table, action s
 		return nil
 	}
 	subOwner := w.applySubscriptionOwner()
-	tblOwner := catalog.BootstrapSuperuserOID
-	if tbl.Owner != "" {
-		if oid, ok := im.RoleOID(tbl.Owner); ok {
-			tblOwner = oid
-		}
-	}
+	tblOwner := tbl.OwnerOID()
 	// run_as_owner = true acts as the subscription owner throughout; false
 	// switches to the table owner (SwitchToUntrustedUser), which needs SET
 	// ROLE to it, and stays the subscription owner when the table owner
@@ -111,7 +106,7 @@ func applyTableAccess(ctx *Context, w *ApplyWorker, tbl *catalog.Table, action s
 	ctx.NonSuperuserRole = name
 	defer func() { ctx.NonSuperuserRole = saved }()
 	for _, priv := range privs {
-		if !dmlPrivilegePermittedAs(ctx, tbl, priv, name) {
+		if !dmlPrivilegePermittedAs(ctx, tbl, priv, user) {
 			return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for table %s", tbl.Name)}
 		}
 	}

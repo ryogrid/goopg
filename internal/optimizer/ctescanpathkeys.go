@@ -1,5 +1,7 @@
 package optimizer
 
+import "slices"
+
 // addCTEScanPathkeys gives every CTE-scan base relation's prebuilt path the
 // ordering its CTE body delivers, translated into this query's terms — PG's
 // set_cte_pathlist (allpaths.c), which since PG 17 hands the CTE scan path
@@ -94,7 +96,7 @@ func (s *searchCtx) convertLeafPathkeys(rel *RelOptInfo, relIdx int, bodyKeys []
 	if len(bodyKeys) == 0 {
 		return nil
 	}
-	colExprs := mergeableColumnExprsFor(rel.Relids, s.clausesAll())
+	colExprs := mergeableColumnExprsFor(rel.Relids, s.clausesAll(), leafExprKeyOf(rel.baseLeaf))
 	if relIdx < len(s.relInfos) {
 		addQueryPathkeyColumnExprs(colExprs, s.queryPathkeys, s.relInfos[relIdx].sourceIdx)
 	}
@@ -104,9 +106,15 @@ func (s *searchCtx) convertLeafPathkeys(rel *RelOptInfo, relIdx int, bodyKeys []
 		if !ok || cr.Index < 0 || cr.Index >= len(out) {
 			break
 		}
-		e, ok := colExprs[out[cr.Index].Name]
+		col := out[cr.Index]
+		e, ok := colExprs[col.Name]
 		if !ok {
 			break
+		}
+		// The output of a join can have the name twice.
+		named := func(c SchemaColumn) bool { return c.Name == col.Name }
+		if slices.ContainsFunc(out[:cr.Index], named) || slices.ContainsFunc(out[cr.Index+1:], named) {
+			e = &ColumnRef{Index: rel.baseOffset + cr.Index, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}
 		}
 		keys = append(keys, PathKey{Expr: e, SortAsc: bk.SortAsc, NullsFirst: bk.NullsFirst})
 	}
@@ -115,7 +123,7 @@ func (s *searchCtx) convertLeafPathkeys(rel *RelOptInfo, relIdx int, bodyKeys []
 
 // addSubproblemAltPaths files a searched sub-problem leaf's ordered runner-up
 // trees (RelOptInfo.altLeaves) as further prebuilt paths on its leaf rel,
-// each priced like the winner's leaf (costSubplanLeaf) and carrying its own
+// each priced like the winner's leaf (costSubproblemLeaf) and carrying its own
 // ordering (M0146-0148). PG's enclosing search reads the sub-problem's
 // RelOptInfo, so its sorted Gather Merge competes there beside the Gather; an
 // ordered path that costs a little more survives add_path on its pathkeys and
@@ -128,7 +136,7 @@ func (s *searchCtx) addSubproblemAltPaths(rel *RelOptInfo) {
 			continue
 		}
 		p := newPrebuiltPath(rel, alt)
-		p.Cost = costSubplanLeaf(s.cp, alt, rel.Rows)
+		p.Cost = costSubproblemLeaf(alt)
 		p.Pathkeys = keys
 		addPath(rel, p, "joinsearch.prebuilt.alt")
 		added = true
@@ -173,7 +181,7 @@ func (s *searchCtx) addSubqueryLeafAltPaths() {
 		return
 	}
 	for i, rel := range s.levelRels(1) {
-		if i < len(s.relInfos) && s.relInfos[i].subproblemAlts != nil {
+		if i < len(s.relInfos) && (s.relInfos[i].subproblemAlts != nil || s.relInfos[i].lateral != 0) {
 			continue
 		}
 		s.addSubqueryAltPaths(rel)
@@ -216,7 +224,7 @@ func (s *searchCtx) addSubqueryAltPaths(rel *RelOptInfo) {
 	}
 	added := false
 	for _, p := range rec.rel.Pathlist {
-		if p == rec.best || p.Kind != PathAgg || p.Agg == nil || len(p.Children) != 1 {
+		if p == rec.best || p.Kind != PathAgg || p.Agg == nil || p.Agg.Mode != rec.best.Agg.Mode || len(p.Children) != 1 {
 			continue
 		}
 		if !sameAggSpec(p.Agg, rec.best.Agg) {
@@ -237,7 +245,11 @@ func (s *searchCtx) addSubqueryAltPaths(rel *RelOptInfo) {
 		leaf := rebuild(&alt)
 		pp := newPrebuiltPath(rel, leaf)
 		pp.ParallelSafe = rel.ParallelSafeForPath() && p.ParallelSafe && !planHasGatherNode(leaf)
-		pp.Cost = costSubplanLeaf(s.cp, leaf, rel.Rows)
+		if i := relIndexOf(s, rel); i >= 0 && s.relInfos[i].trivialTarget {
+			pp.Cost = costSubproblemLeaf(leaf)
+		} else {
+			pp.Cost = costSubplanLeaf(s.cp, leaf, rel.Rows)
+		}
 		// convert_subquery_pathkeys is a function of the subquery path's
 		// pathkeys: an alternative ordered as the winner is converts to the
 		// winner's leaf ordering.

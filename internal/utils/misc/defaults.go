@@ -176,13 +176,18 @@ func BuildDefaultRegistry() *Registry {
 		Scope: ScopeSession | ScopeTransaction,
 	}))
 	r.MustRegister(NewVariable(Variable{
+		Name: "default_transaction_deferrable", Type: TypeBool, BootVal: "off",
+		Context: ContextUserset,
+		Scope:   ScopeSession | ScopeTransaction,
+	}))
+	r.MustRegister(NewVariable(Variable{
 		Name: "application_name", Type: TypeString, BootVal: "",
 		Context: ContextUserset, Flags: FlagReport,
 		Scope: ScopeSession | ScopeTransaction,
 	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "default_transaction_isolation", Type: TypeEnum, BootVal: "read committed",
-		EnumOptions: []string{"read uncommitted", "read committed", "repeatable read", "serializable"},
+		EnumOptions: []string{"serializable", "repeatable read", "read committed", "read uncommitted"},
 		Context:     ContextUserset,
 		Scope:       ScopeSession | ScopeTransaction,
 	}))
@@ -411,6 +416,12 @@ func BuildDefaultRegistry() *Registry {
 		Scope: ScopeSession,
 	}))
 
+	r.MustRegister(NewVariable(Variable{
+		Name: "createrole_self_grant", Type: TypeString, BootVal: "",
+		Context: ContextUserset, Scope: ScopeSession,
+		CheckFn: checkCreateRoleSelfGrant,
+	}))
+
 	// shared_buffers sizes the buffer pool. Upstream's default is 128
 	// MB; goopg matches that so cmd/goopg start with no postgresql.conf
 	// behaves like upstream initdb does. The native unit is KB (matches
@@ -436,7 +447,7 @@ func BuildDefaultRegistry() *Registry {
 	// because the config layer has no 8 kB block unit. Max is
 	// SLRU_MAX_ALLOWED_BUFFERS = 1 GiB / BLCKSZ.
 	r.MustRegister(NewVariable(Variable{
-		Name: "transaction_buffers", Type: TypeInt, BootVal: "0",
+		Name: "transaction_buffers", Type: TypeInt, Unit: UnitBlocks, BootVal: "0",
 		MinVal: 0, MaxVal: (1 << 30) / 8192,
 		Context: ContextPostmaster,
 		Scope:   ScopeServer,
@@ -447,7 +458,7 @@ func BuildDefaultRegistry() *Registry {
 	// it loads; goopg's subtransaction map is not an SLRU of this size.
 	// M0149-0016.
 	r.MustRegister(NewVariable(Variable{
-		Name: "subtransaction_buffers", Type: TypeInt, BootVal: "0",
+		Name: "subtransaction_buffers", Type: TypeInt, Unit: UnitBlocks, BootVal: "0",
 		MinVal: 0, MaxVal: (1 << 30) / 8192,
 		Context: ContextPostmaster,
 		Scope:   ScopeServer,
@@ -1100,9 +1111,15 @@ func BuildDefaultRegistry() *Registry {
 	// without a separate `SET` path.
 	r.MustRegister(NewVariable(Variable{
 		Name: "transaction_isolation", Type: TypeEnum, BootVal: "read committed",
-		EnumOptions: []string{"read uncommitted", "read committed", "repeatable read", "serializable"},
+		EnumOptions: []string{"serializable", "repeatable read", "read committed", "read uncommitted"},
 		Context:     ContextUserset, Flags: FlagReport,
 		Scope: ScopeSession | ScopeTransaction,
+	}))
+
+	r.MustRegister(NewVariable(Variable{
+		Name: "transaction_deferrable", Type: TypeBool, BootVal: "off",
+		Context: ContextUserset, Flags: FlagNotInSample | FlagDisallowInFile,
+		Scope:   ScopeSession | ScopeTransaction,
 	}))
 
 	// Opportunistic page pruning (M0046-0002). When on, the HOT-update
@@ -1382,7 +1399,7 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeSession,
 	}))
 	r.MustRegister(NewVariable(Variable{
-		Name: "autovacuum_naptime", Type: TypeInt, BootVal: "60",
+		Name: "autovacuum_naptime", Type: TypeInt, Unit: UnitS, BootVal: "60",
 		MinVal: 1, MaxVal: 2147483,
 		Context: ContextSigHup,
 		Scope:   ScopeSession,
@@ -1441,13 +1458,13 @@ func BuildDefaultRegistry() *Registry {
 	r.MustRegister(NewVariable(Variable{
 		Name: "autovacuum_max_workers", Type: TypeInt, BootVal: "3",
 		MinVal: 1, MaxVal: 262143,
-		Context: ContextSigHup, // PGC_SIGHUP (guc_tables.c); the autovacuum launcher does not read it yet
+		Context: ContextSigHup, // PGC_SIGHUP (guc_tables.c)
 		Scope:   ScopeSession,
 	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "autovacuum_work_mem", Type: TypeInt, Unit: UnitKB, BootVal: "-1",
 		MinVal: -1, MaxVal: 2147483647,
-		Context: ContextSigHup, // PGC_SIGHUP (guc_tables.c); the autovacuum launcher does not read it yet
+		Context: ContextSigHup, // PGC_SIGHUP (guc_tables.c)
 		Scope:   ScopeSession,
 	}))
 	r.MustRegister(NewVariable(Variable{
@@ -1480,7 +1497,6 @@ func BuildDefaultRegistry() *Registry {
 		"enable_material", "enable_partition_pruning",
 		// Additional planner method toggles present in catalog pg_settings
 		// but missing from the registry — needed so SET succeeds. M0097-0069.
-		"enable_partitionwise_join", "enable_partitionwise_aggregate",
 		"enable_parallel_hash", "enable_parallel_append",
 		"enable_gathermerge", "enable_incremental_sort",
 		// enable_memoize reaches the planner per statement through
@@ -1497,6 +1513,14 @@ func BuildDefaultRegistry() *Registry {
 			// All upstream enable_* planner-method GUCs are GUC_EXPLAIN
 			// (guc_tables.c).
 			Flags: FlagExplain,
+		}))
+	}
+	for _, name := range []string{"enable_partitionwise_join", "enable_partitionwise_aggregate"} {
+		r.MustRegister(NewVariable(Variable{
+			Name: name, Type: TypeBool, BootVal: "off",
+			Context: ContextUserset,
+			Scope:   ScopeSession | ScopeTransaction,
+			Flags:   FlagExplain,
 		}))
 	}
 

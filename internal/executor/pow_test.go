@@ -56,7 +56,7 @@ func TestPowNullPropagation(t *testing.T) {
 }
 
 // TestPowErrorGuards pins the two dpow domain errors: 0^negative and
-// negative^non-integer both raise SQLSTATE 22023 with PG's exact message
+// negative^non-integer both raise SQLSTATE 2201F with PG's exact message
 // text (not the divide-by-zero code, per dpow's own comment).
 func TestPowErrorGuards(t *testing.T) {
 	cases := []struct {
@@ -78,8 +78,8 @@ func TestPowErrorGuards(t *testing.T) {
 			t.Errorf("%s: err type=%T, want *ExecError", c.name, err)
 			continue
 		}
-		if ee.Code != "22023" {
-			t.Errorf("%s: SQLSTATE=%s want 22023", c.name, ee.Code)
+		if ee.Code != "2201F" {
+			t.Errorf("%s: SQLSTATE=%s want 2201F", c.name, ee.Code)
 		}
 		if ee.Message != c.wantMsg {
 			t.Errorf("%s: message=%q want %q", c.name, ee.Message, c.wantMsg)

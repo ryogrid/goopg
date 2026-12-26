@@ -225,6 +225,32 @@ class MidRunBuildBreakTest(unittest.TestCase):
         )
         self.assertIn("MUTATED mid-run", it.build_kills[0]["what"])
 
+    def test_timeout_panic_is_named(self):
+        # AI-20261223-011648-001: the 120 m -timeout panic left no --- FAIL
+        # line, so the stage fell through to "no parseable cause".
+        log = (
+            "=== RUN   TestPort_Recovery039EarlyRestart\n"
+            "--- PASS: TestPort_Recovery039EarlyRestart (12.00s)\n"
+            "=== RUN   TestPort_Recovery040StandbyFailoverSlotsSync\n"
+            "panic: test timed out after 2h0m0s\n"
+            "\trunning tests:\n"
+            "\t\tTestPort_Recovery040StandbyFailoverSlotsSync (2m47s)\n"
+            "\t\tTestPort_Recovery040StandbyFailoverSlotsSync/pg18-publisher-goopg-subscriber (25s)\n"
+            "\n"
+            "goroutine 1 [running]:\n"
+            "FAIL\tgithub.com/goopg/goopg/internal/testport\t7200.026s\n"
+        )
+        self.assertEqual(
+            summarize.go_test_timeouts(log),
+            [("2h0m0s", ["TestPort_Recovery040StandbyFailoverSlotsSync"])],
+        )
+        it = self._run_analyze(log)
+        timeouts = [r for r in it.regressions if r["subject"] == "testport/timeout"]
+        self.assertEqual(len(timeouts), 1)
+        self.assertIn("2h0m0s", timeouts[0]["what"])
+        self.assertIn("TestPort_Recovery040StandbyFailoverSlotsSync", timeouts[0]["what"])
+        self.assertNotIn("testport/stage", {r["subject"] for r in it.regressions})
+
     def test_no_build_error_leaves_every_fail_reported(self):
         clean = SYNTHETIC_TESTPORT_LOG.replace(
             "    pgbasebackup_port_test.go:316: init: init failed: # github.com/goopg/goopg/internal/planner\n"

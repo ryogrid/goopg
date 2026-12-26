@@ -1,0 +1,108 @@
+-- RETURNING, checks and triggers see the value, not how the literal was written.
+create table b(a int, f box, g box default '((0,0),(3,3))');
+CREATE TABLE
+insert into b values (1,'((0,0),(1,1))') returning *;
+ a |      f      |      g      
+---+-------------+-------------
+ 1 | (1,1),(0,0) | (3,3),(0,0)
+(1 row)
+
+INSERT 0 1
+insert into b values (2,'((0,0),(1,1))') on conflict do nothing returning *;
+ a |      f      |      g      
+---+-------------+-------------
+ 2 | (1,1),(0,0) | (3,3),(0,0)
+(1 row)
+
+INSERT 0 1
+insert into b select 3, '((0,0),(1,1))' returning *;
+ a |      f      |      g      
+---+-------------+-------------
+ 3 | (1,1),(0,0) | (3,3),(0,0)
+(1 row)
+
+INSERT 0 1
+insert into b select 4, '((0,0),(1,1))'::text::box returning *;
+ a |      f      |      g      
+---+-------------+-------------
+ 4 | (1,1),(0,0) | (3,3),(0,0)
+(1 row)
+
+INSERT 0 1
+prepare p(box) as insert into b values (5,$1) returning *;
+PREPARE
+execute p('((0,0),(1,1))');
+ a |      f      |      g      
+---+-------------+-------------
+ 5 | (1,1),(0,0) | (3,3),(0,0)
+(1 row)
+
+INSERT 0 1
+update b set f='((0,0),(2,2))' where a=1 returning *;
+ a |      f      |      g      
+---+-------------+-------------
+ 1 | (2,2),(0,0) | (3,3),(0,0)
+(1 row)
+
+UPDATE 1
+insert into b values (6,'garbage');
+ERROR:  invalid input syntax for type box: "garbage"
+LINE 1: insert into b values (6,'garbage');
+                                ^
+create table c(a circle, l lseg, p point, y polygon, pa path);
+CREATE TABLE
+insert into c values ('((0,0),1)','((0,0),(1,1))','1,2','(0,0),(1,1)','((0,0),(1,1))') returning *;
+     a     |       l       |   p   |       y       |      pa       
+-----------+---------------+-------+---------------+---------------
+ <(0,0),1> | [(0,0),(1,1)] | (1,2) | ((0,0),(1,1)) | ((0,0),(1,1))
+(1 row)
+
+INSERT 0 1
+insert into c values ('((0,0),1)','((0,0),(1,1))','1,2','(0,0),(1,1)','((0,0),(1,1))') on conflict do nothing returning *;
+     a     |       l       |   p   |       y       |      pa       
+-----------+---------------+-------+---------------+---------------
+ <(0,0),1> | [(0,0),(1,1)] | (1,2) | ((0,0),(1,1)) | ((0,0),(1,1))
+(1 row)
+
+INSERT 0 1
+create table n(i inet, c cidr, m macaddr, m8 macaddr8, u uuid, b bit(3), vb varbit, ch char(5), v varchar(3), j jsonb, mo money);
+CREATE TABLE
+insert into n values ('10.0.0.1/32','10.0.0.0/8','08-00-2b-01-02-03','08-00-2b-01-02-03','A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11','101','1','ab','abc','{"a":1,"b":2}','12.5') returning *;
+    i     |     c      |         m         |           m8            |                  u                   |  b  | vb |  ch   |  v  |        j         |   mo   
+----------+------------+-------------------+-------------------------+--------------------------------------+-----+----+-------+-----+------------------+--------
+ 10.0.0.1 | 10.0.0.0/8 | 08:00:2b:01:02:03 | 08:00:2b:ff:fe:01:02:03 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | 101 | 1  | ab    | abc | {"a": 1, "b": 2} | $12.50
+(1 row)
+
+INSERT 0 1
+create function show() returns trigger language plpgsql as $$ begin raise notice '% % %', new.f, new.u, new.j; return new; end $$;
+CREATE FUNCTION
+create table tr(f box, u uuid, j jsonb, check (f::text = '(1,1),(0,0)'));
+CREATE TABLE
+create trigger tr before insert or update on tr for each row execute function show();
+CREATE TRIGGER
+insert into tr values ('((0,0),(1,1))', '{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}', '{"b":1,"a":2}') returning *;
+NOTICE:  (1,1),(0,0) a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 {"a": 2, "b": 1}
+      f      |                  u                   |        j         
+-------------+--------------------------------------+------------------
+ (1,1),(0,0) | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | {"a": 2, "b": 1}
+(1 row)
+
+INSERT 0 1
+update tr set j = '{"b":1,"a":3}' returning *;
+NOTICE:  (1,1),(0,0) a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 {"a": 3, "b": 1}
+      f      |                  u                   |        j         
+-------------+--------------------------------------+------------------
+ (1,1),(0,0) | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | {"a": 3, "b": 1}
+(1 row)
+
+UPDATE 1
+insert into tr values ('((0,0),(1,1))', 'x', null);
+ERROR:  invalid input syntax for type uuid: "x"
+LINE 1: insert into tr values ('((0,0),(1,1))', 'x', null);
+                                                ^
+insert into tr values ('((0,0),(1,1))', null, '{');
+ERROR:  invalid input syntax for type json
+LINE 1: insert into tr values ('((0,0),(1,1))', null, '{');
+                                                      ^
+DETAIL:  The input string ended unexpectedly.
+CONTEXT:  JSON data, line 1: {

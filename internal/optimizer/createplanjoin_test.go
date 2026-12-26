@@ -497,7 +497,7 @@ func TestCreateMergeJoinPlanKeyOrderSurvivesFillJoinHashKeys(t *testing.T) {
 	for i, kp := range j.HashKeys {
 		before[i] = [2]int{kp.Left.(*ColumnRef).Index, kp.Right.(*ColumnRef).Index}
 	}
-	fillOneJoinHashKeys(j)
+	fillOneJoinHashKeys(j, nil)
 	if len(j.HashKeys) != len(before) {
 		t.Fatalf("the rebuild changed the key count: %d -> %d", len(before), len(j.HashKeys))
 	}
@@ -595,24 +595,10 @@ func TestCreateMergeJoinPlanPanics(t *testing.T) {
 			want: "propagates a parameter rather than binding it",
 		},
 		{
-			// M0148-0001c3a3 slice 4: a descending result is delivered
-			// (Path.MergeDesc); NULLS FIRST is not for a join that emits
-			// NULL-keyed outer rows, which the operator files last.
-			name: "nulls-first result ordering on a left join",
-			path: func() *Path {
-				p := cpjMergePath(cpjLeafPath(b), cpjLeafPath(a), []*restrictInfo{key}, nil,
-					[]PathKey{{Expr: col(2), SortAsc: false, NullsFirst: true}})
-				p.Jointype = parser.JoinLeft
-				p.MergeDesc = []bool{true}
-				return p
-			},
-			want: "result pathkey 0 is descending, nulls first",
-		},
-		{
 			name: "more merge directions than merge clauses",
 			path: func() *Path {
 				p := cpjMergePath(cpjLeafPath(b), cpjLeafPath(a), []*restrictInfo{key}, nil, asc)
-				p.MergeDesc = []bool{false, true}
+				p.MergeOrder = make([]MergeKeyOrder, 2)
 				return p
 			},
 			want: "carries 2 merge directions for 1 merge clauses",

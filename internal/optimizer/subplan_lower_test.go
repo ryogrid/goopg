@@ -78,28 +78,17 @@ func findArraySubqueryIn(node Node) *ArraySubqueryExpr {
 }
 
 // countRefsInPlan counts OuterColumnRef / ExecParamRef nodes reachable
-// in a sublink's inner plan via the lowering traversal itself, so the
-// assertion sees exactly what the executor's modelled paths see.
+// in a sublink's inner plan, not in the plans of sublinks nested in it.
 func countRefsInPlan(t *testing.T, plan Node) (outer, execParam int) {
 	t.Helper()
-	ok := lowerTraverseNode(plan, func(e Expr) (Expr, bool, bool) {
+	walkPlanExprs(plan, func(e Expr) {
 		switch e.(type) {
 		case *OuterColumnRef:
 			outer++
-			return e, true, true
 		case *ExecParamRef:
 			execParam++
-			return e, true, true
-		case *SubqueryExpr, *ExistsExpr, *InExpr, *ArraySubqueryExpr, *MultiAssignSubqRow:
-			// Do not descend into nested sublink plans here; the
-			// per-sublink assertions handle each level explicitly.
-			return e, true, true
 		}
-		return e, false, true
 	})
-	if !ok {
-		t.Fatalf("lowering traversal bailed on the probe plan — fixture drifted outside the modelled node set")
-	}
 	return outer, execParam
 }
 
@@ -152,20 +141,16 @@ func TestLowerSingleLevelExists(t *testing.T) {
 // grows a param whose Arg is itself an ExecParamRef.
 func TestLowerTwoLevelForwarding(t *testing.T) {
 	cat := threeTablesCatalog(t)
-	// The inner correlation is deliberately NON-equi (`t3.a > t1.x`):
-	// an equijoin inner would be decorrelated inside the outer subplan
-	// into a semi join carrying the Level-2 ref on a join predicate —
-	// the LATERAL shape the lowering analysis conservatively refuses.
-	// Non-equi-only correlation bails the unnest (M14), so both levels
-	// survive as a true SubPlan chain.
-	sql := "SELECT x FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.y = 1 AND EXISTS (SELECT 1 FROM t3 WHERE t3.a > t1.x))"
+	// The OR keeps the outer sublink from being pulled up; the inner one
+	// does not read the query around it.
+	sql := "SELECT x FROM t1 WHERE x = 0 OR EXISTS (SELECT 1 FROM t2 WHERE t2.y = 1 AND EXISTS (SELECT 1 FROM t3 WHERE t3.a > t1.x))"
 	node, err := Plan(parseOne(t, sql), cat)
 	if err != nil {
 		t.Fatal(err)
 	}
 	outerEx := findExistsExprIn(node)
 	if outerEx == nil {
-		t.Fatalf("outer ExistsExpr missing (hasNestedSub guard should keep it):\n%s", planString(node))
+		t.Fatalf("outer ExistsExpr missing:\n%s", planString(node))
 	}
 	if len(outerEx.ParParam) != 1 {
 		t.Fatalf("outer ParParam = %v, want exactly one forwarded slot", outerEx.ParParam)
@@ -205,10 +190,9 @@ func TestLowerTwoLevelForwarding(t *testing.T) {
 	}
 }
 
-// TestLowerArraySubqueryUntouched: excluded eval sites keep the stack
-// path — their plans must still contain OuterColumnRef and gain no
-// params anywhere.
-func TestLowerArraySubqueryUntouched(t *testing.T) {
+// TestLowerArraySubquery: an ARRAY sublink gets its outer reference as Arg, like
+// the other kinds.
+func TestLowerArraySubquery(t *testing.T) {
 	cat := threeTablesCatalog(t)
 	sql := "SELECT ARRAY(SELECT z FROM t2 WHERE t2.y = t1.x) FROM t1"
 	node, err := Plan(parseOne(t, sql), cat)
@@ -219,14 +203,9 @@ func TestLowerArraySubqueryUntouched(t *testing.T) {
 	if arr == nil {
 		t.Fatalf("ArraySubqueryExpr missing:\n%s", planString(node))
 	}
-	hasOuter := false
-	walkPlanExprs(arr.Plan, func(e Expr) {
-		if _, ok := e.(*OuterColumnRef); ok {
-			hasOuter = true
-		}
-	})
-	if !hasOuter {
-		t.Errorf("excluded ArraySubqueryExpr lost its OuterColumnRef — it must stay on the stack path")
+	outer, params := countRefsInPlan(t, arr.Plan)
+	if outer != 0 || params == 0 || len(arr.Args) != 1 || len(arr.ParParam) != 1 {
+		t.Errorf("%d outer references, %d parameters, ParParam %v, Args %v", outer, params, arr.ParParam, arr.Args)
 	}
 }
 
@@ -235,9 +214,8 @@ func TestLowerArraySubqueryUntouched(t *testing.T) {
 func TestLowerNonCorrelatedInvariant(t *testing.T) {
 	cat := threeTablesCatalog(t)
 	before := SubplanLowerMismatches()
-	// Two-column inner suppresses the non-correlated IN unnest
-	// (isUnnestableNonCorrelatedIn needs a single output column).
-	sql := "SELECT x FROM t1 WHERE x IN (SELECT y, z FROM t2 WHERE z > 0)"
+	// Under OR the IN is not pulled up.
+	sql := "SELECT x FROM t1 WHERE x = 5 OR x IN (SELECT y FROM t2 WHERE z > 0)"
 	node, err := Plan(parseOne(t, sql), cat)
 	if err != nil {
 		t.Fatal(err)

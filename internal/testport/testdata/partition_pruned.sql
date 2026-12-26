@@ -1,0 +1,6 @@
+-- A table with one partition is pruned like others.
+create table p (k int, v text) partition by range (k); create table p1 partition of p for values from (0) to (10);
+explain (costs off) select * from p where k = 99; explain (costs off) select * from p where k > 9 and k < 3; explain (costs off) select * from p where k = 5; explain (costs off) select * from p where k is null;
+create table p2 partition of p for values from (10) to (20); explain (costs off) select * from p where k = 99; explain (costs off) select * from p where k > 9 and k < 3; explain (costs off) select * from p where k = 15; explain (costs off) select * from p where k = 15 and k = 5; explain (costs off) select count(*) from p where k = 99; explain (costs off) select * from p, p x where p.k = x.k and p.k = 99;
+create table l (k text) partition by list (k); create table l1 partition of l for values in ('a'); explain (costs off) select * from l where k = 'b'; explain (costs off) select * from l where k in ('b','c');
+create table h (k int) partition by hash (k); create table h1 partition of h for values with (modulus 4, remainder 0); explain (costs off) select * from h where k = 1;explain (costs off) select * from h where k = 2;

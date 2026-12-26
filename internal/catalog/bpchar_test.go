@@ -21,7 +21,7 @@ func TestPadBpchar(t *testing.T) {
 		{"char(10) exact", Type{Name: "char", Args: []int64{10}}, "abcdefghij", "abcdefghij"},
 		{"bpchar(3)", Type{Name: "bpchar", Args: []int64{3}}, "x", "x  "},
 		{"character(3)", Type{Name: "character", Args: []int64{3}}, "xy", "xy "},
-		{"case-insensitive name", Type{Name: "CHAR", Args: []int64{4}}, "z", "z   "},
+		{"user type \"CHAR\"", Type{Name: "CHAR", Args: []int64{4}}, "z", "z"},
 
 		// The width counts CHARACTERS: `'あい'::char(5)` is octet_length 9 on
 		// PG (2 three-byte runes + 3 pad spaces), not 5.

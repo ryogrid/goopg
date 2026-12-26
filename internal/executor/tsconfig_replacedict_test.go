@@ -69,8 +69,8 @@ func TestAlterTSConfigReplaceDictForToken(t *testing.T) {
 	// The unscoped "word" mapping must be untouched — REPLACE only applies
 	// to the named token types when FOR is present.
 	got = mappingDictOIDs(im, "ts_repl_cfg", "word")
-	if len(got) != 1 || got[0] != catalog.BuiltinTSDictOID["simple"] {
-		t.Errorf("word mapping DictOIDs = %v, want [%d] (untouched)", got, catalog.BuiltinTSDictOID["simple"])
+	if len(got) != 1 || got[0] != simpleTSDictOID {
+		t.Errorf("word mapping DictOIDs = %v, want [%d] (untouched)", got, simpleTSDictOID)
 	}
 
 	// Unknown configuration raises 42704.

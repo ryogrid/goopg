@@ -104,6 +104,22 @@ func pgIndexIntWidthForOID(oid uint32, typLen int16) uint8 {
 	return w
 }
 
+// pgIndexAbbrevForOID is the abbreviation that goes with the comparator of
+// pgIndexComparatorForOID, or nil.
+func pgIndexAbbrevForOID(oid uint32) func([]byte) uint64 {
+	switch oid {
+	case catalog.OIDNumeric:
+		return nbtree.PGAbbrevNumeric
+	case catalog.OIDText, catalog.OIDVarChar, catalog.OIDBytea:
+		return nbtree.PGAbbrevText
+	case catalog.OIDBpChar:
+		return nbtree.PGAbbrevBpchar
+	case catalog.OIDUUID:
+		return nbtree.PGAbbrevUUID
+	}
+	return nil
+}
+
 // pgIndexKeyTypeOID resolves a key column's declared type to the built-in type
 // OID whose opclass orders it.
 //
@@ -125,7 +141,7 @@ func pgIndexKeyTypeOID(col *catalog.Column) (uint32, bool) {
 		// this guard an int4[] key would silently take the int4 comparator.
 		return 0, false
 	}
-	switch strings.ToLower(col.Type.Name) {
+	switch col.Type.Name {
 	case "bool", "boolean":
 		return catalog.OIDBool, true
 	case "bytea":
@@ -153,7 +169,7 @@ func pgIndexKeyTypeOID(col *catalog.Column) (uint32, bool) {
 		// spelling: the parser forces a length arg on the bpchar-equivalent
 		// unquoted `char`, so an argument-less `char` is the quoted, 1-byte
 		// catalog type. Same discriminator buildUserPGAttributeRow uses.
-		if strings.EqualFold(col.Type.Name, "char") && len(col.Type.Args) == 0 {
+		if col.Type.Name == "char" && len(col.Type.Args) == 0 {
 			return catalog.OIDChar, true
 		}
 		return catalog.OIDBpChar, true
@@ -243,7 +259,7 @@ func findColumnByName(tbl *catalog.Table, name string) *catalog.Column {
 		return nil
 	}
 	for j := range tbl.Columns {
-		if strings.EqualFold(tbl.Columns[j].Name, name) {
+		if tbl.Columns[j].Name == name {
 			return &tbl.Columns[j]
 		}
 	}
@@ -338,7 +354,8 @@ func buildPGIndexKeyDesc(idx *catalog.Index) (*nbtree.PGIndexKeyDesc, error) {
 			Desc:       desc,
 			NullsFirst: nullsFirst,
 			IntWidth:   pgIndexIntWidthForOID(typOID, ta.TypLen),
+			Abbrev:     pgIndexAbbrevForOID(typOID),
 		})
 	}
-	return &nbtree.PGIndexKeyDesc{Attrs: attrs}, nil
+	return nbtree.NewPGIndexKeyDesc(attrs), nil
 }

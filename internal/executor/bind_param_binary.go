@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -22,9 +21,11 @@ var binaryRecvTypes = map[string]bool{
 	"int2": true, "smallint": true, "int4": true, "integer": true, "int8": true, "bigint": true,
 	"float4": true, "real": true, "float8": true, "double precision": true, "numeric": true, "decimal": true,
 	"oid": true, "regproc": true, "regprocedure": true, "regclass": true, "regtype": true, "regrole": true,
-	"regcollation": true, "cid": true, "xid": true, "xid8": true, "uuid": true, "bool": true, "boolean": true,
+	"regcollation": true, "regnamespace": true, "regoper": true, "regoperator": true, "regconfig": true, "regdictionary": true,
+	"cid": true, "xid": true, "xid8": true, "uuid": true, "bool": true, "boolean": true,
 	"timestamp": true, "timestamptz": true, "time": true, "timetz": true, "date": true, "interval": true,
-	"jsonb": true, "bytea": true,
+	"jsonb": true, "bytea": true, "tsvector": true, "tsquery": true,
+	"bit": true, "varbit": true, "inet": true, "cidr": true, "macaddr": true, "macaddr8": true, "pg_lsn": true, "jsonpath": true,
 }
 
 // ErrBinaryLeftover says that a receive function did not take all bytes.
@@ -33,7 +34,7 @@ var ErrBinaryLeftover = errors.New("incorrect binary data format")
 // ReceiveBindParam is exec_bind_message's OidReceiveFunctionCall for a
 // binary-format parameter of type t. An enum's receive function takes its label.
 func ReceiveBindParam(cat catalog.Catalog, dbOid uint32, t catalog.Type, payload []byte) (Datum, error) {
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	enum := false
 	if !binaryRecvTypes[name] && !binaryTextTypes[name] && !t.IsArray {
 		if im, ok := underlyingInMemory(cat); ok {

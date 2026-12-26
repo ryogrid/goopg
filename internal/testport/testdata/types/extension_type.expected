@@ -1,0 +1,374 @@
+-- hstore, the type of an extension: with and without its schema, in public and in
+-- another schema, before and after ALTER EXTENSION ... SET SCHEMA.
+\set VERBOSITY default
+create table before (b hstore);
+ERROR:  type "hstore" does not exist
+LINE 1: create table before (b hstore);
+                               ^
+create table before (b public.hstore);
+ERROR:  type "public.hstore" does not exist
+LINE 1: create table before (b public.hstore);
+                               ^
+create schema x;
+CREATE SCHEMA
+create schema "Y y";
+CREATE SCHEMA
+create extension hstore with schema public;
+CREATE EXTENSION
+\dT+ hstore
+                                       List of data types
+ Schema |  Name  | Internal name | Size | Elements |  Owner   | Access privileges | Description 
+--------+--------+---------------+------+----------+----------+-------------------+-------------
+ public | hstore | hstore        | var  |          | postgres |                   | 
+(1 row)
+
+\dx+ nosuch
+error: Did not find any extension named "nosuch".
+create table t (a int primary key, b public.hstore, c hstore, d public.hstore[], e hstore[],
+  f public.hstore not null);
+CREATE TABLE
+create domain dom as public.hstore check (value is not null);
+CREATE DOMAIN
+create domain doma as hstore[];
+CREATE DOMAIN
+create type comp as (h public.hstore, n int);
+CREATE TYPE
+create table u (d dom, a doma, c comp);
+CREATE TABLE
+\d t
+                  Table "public.t"
+ Column |   Type   | Collation | Nullable | Default 
+--------+----------+-----------+----------+---------
+ a      | integer  |           | not null | 
+ b      | hstore   |           |          | 
+ c      | hstore   |           |          | 
+ d      | hstore[] |           |          | 
+ e      | hstore[] |           |          | 
+ f      | hstore   |           | not null | 
+Indexes:
+    "t_pkey" PRIMARY KEY, btree (a)
+
+\d comp
+           Composite type "public.comp"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ h      | hstore  |           |          | 
+ n      | integer |           |          | 
+
+insert into t values (1, 'b=>2, a=>1', '"x y"=>NULL', '{"a=>1","b=>2"}', null, 'k=>v');
+INSERT 0 1
+insert into t values (2, 'b=>', null, null, null, '');
+ERROR:  syntax error in hstore: unexpected end of string
+LINE 1: insert into t values (2, 'b=>', null, null, null, '');
+                                 ^
+insert into t values (3, '', 'a=>1,a=>2', '{}', null, 'k=>v');
+INSERT 0 1
+insert into u values ('a=>1', '{"b=>1"}', '("""c""=>""1""",2)');
+INSERT 0 1
+insert into u values (null);
+ERROR:  value for domain dom violates check constraint "dom_check"
+select * from t order by a;
+ a |         b          |      c      |                d                | e |    f     
+---+--------------------+-------------+---------------------------------+---+----------
+ 1 | "a"=>"1", "b"=>"2" | "x y"=>NULL | {"\"a\"=>\"1\"","\"b\"=>\"2\""} |   | "k"=>"v"
+ 3 |                    | "a"=>"1"    | {}                              |   | "k"=>"v"
+(2 rows)
+
+select * from u;
+    d     |        a         |         c          
+----------+------------------+--------------------
+ "a"=>"1" | {"\"b\"=>\"1\""} | ("""c""=>""1""",2)
+(1 row)
+
+select 'a=>1'::public.hstore, 'a=>1'::hstore, cast('b=>1' as public.hstore), '{"a=>1"}'::public.hstore[], 'c=>1'::dom;
+  hstore  |  hstore  |  hstore  |      hstore      |   dom    
+----------+----------+----------+------------------+----------
+ "a"=>"1" | "a"=>"1" | "b"=>"1" | {"\"a\"=>\"1\""} | "c"=>"1"
+(1 row)
+
+select public.hstore 'a=>1', hstore 'b=>2', pg_typeof(b), pg_typeof(d) from t where a = 1;
+  hstore  |  hstore  | pg_typeof | pg_typeof 
+----------+----------+-----------+-----------
+ "a"=>"1" | "b"=>"2" | hstore    | hstore[]
+(1 row)
+
+select 'a=>1'::x.hstore;
+ERROR:  type "x.hstore" does not exist
+LINE 1: select 'a=>1'::x.hstore;
+                       ^
+select 'a=>1'::text::hstore, (b)::text from t where a = 1;
+  hstore  |         b          
+----------+--------------------
+ "a"=>"1" | "a"=>"1", "b"=>"2"
+(1 row)
+
+create function f(public.hstore) returns hstore language sql as 'select $1';
+CREATE FUNCTION
+create function g(v hstore, public.hstore[]) returns public.hstore language plpgsql as 'declare r public.hstore := v; s hstore; begin s := r; return s; end';
+CREATE FUNCTION
+select f('b=>1,a=>1'), g('z=>1', null), pg_typeof(f(''));
+         f          |    g     | pg_typeof 
+--------------------+----------+-----------
+ "a"=>"1", "b"=>"1" | "z"=>"1" | hstore
+(1 row)
+
+\df f
+                       List of functions
+ Schema | Name | Result data type | Argument data types | Type 
+--------+------+------------------+---------------------+------
+ public | f    | hstore           | hstore              | func
+(1 row)
+
+\df g
+                       List of functions
+ Schema | Name | Result data type | Argument data types | Type 
+--------+------+------------------+---------------------+------
+ public | g    | hstore           | v hstore, hstore[]  | func
+(1 row)
+
+prepare p(public.hstore) as select $1, pg_typeof($1);
+PREPARE
+execute p('q=>1');
+ ?column? | pg_typeof 
+----------+-----------
+ "q"=>"1" | hstore
+(1 row)
+
+select atttypid::regtype, attlen, attalign, attstorage from pg_attribute where attrelid = 't'::regclass and attnum > 0 order by attnum;
+ atttypid | attlen | attalign | attstorage 
+----------+--------+----------+------------
+ integer  |      4 | i        | p
+ hstore   |     -1 | i        | x
+ hstore   |     -1 | i        | x
+ hstore[] |     -1 | i        | x
+ hstore[] |     -1 | i        | x
+ hstore   |     -1 | i        | x
+(6 rows)
+
+select typname, typnamespace::regnamespace, typlen, typtype, typcategory, typinput, typoutput, typreceive, typsend, typelem::regtype from pg_type where typname like '%hstore' and typname not like '%ghstore' order by 1;
+ typname | typnamespace | typlen | typtype | typcategory | typinput  | typoutput  | typreceive  |   typsend   | typelem 
+---------+--------------+--------+---------+-------------+-----------+------------+-------------+-------------+---------
+ _hstore | public       |     -1 | b       | A           | array_in  | array_out  | array_recv  | array_send  | hstore
+ hstore  | public       |     -1 | b       | U           | hstore_in | hstore_out | hstore_recv | hstore_send | -
+(2 rows)
+
+select hstore_in('b=>1,a=>1'), hstore_send('a=>1,b=>NULL');
+     hstore_in      |                   hstore_send                    
+--------------------+--------------------------------------------------
+ "a"=>"1", "b"=>"1" | \x00000002000000016100000001310000000162ffffffff
+(1 row)
+
+select pg_describe_object(classid, objid, objsubid), deptype from pg_depend where refclassid = 'pg_extension'::regclass
+  and refobjid = (select oid from pg_extension where extname = 'hstore') and classid = 'pg_type'::regclass and pg_describe_object(classid, objid, objsubid) not like '%ghstore%' order by 1;
+ pg_describe_object | deptype 
+--------------------+---------
+ type hstore        | e
+ type hstore[]      | e
+(2 rows)
+
+drop type hstore;
+ERROR:  cannot drop type hstore because extension hstore requires it
+HINT:  You can drop extension hstore instead.
+drop function hstore_in(cstring);
+ERROR:  cannot drop function hstore_in(cstring) because extension hstore requires it
+HINT:  You can drop extension hstore instead.
+alter table t add g public.hstore, alter c type public.hstore using c;
+ALTER TABLE
+select g from t where a = 1;
+ g 
+---
+ 
+(1 row)
+
+create table cp (like t);
+CREATE TABLE
+create table ctas as select b, d from t;
+SELECT 2
+\d ctas
+                Table "public.ctas"
+ Column |   Type   | Collation | Nullable | Default 
+--------+----------+-----------+----------+---------
+ b      | hstore   |           |          | 
+ d      | hstore[] |           |          | 
+
+create view v as select b, 'a=>1'::hstore as c from t;
+CREATE VIEW
+select * from v where b is not null order by b::text;
+         b          |    c     
+--------------------+----------
+                    | "a"=>"1"
+ "a"=>"1", "b"=>"2" | "a"=>"1"
+(2 rows)
+
+copy (select b, d from t order by a) to stdout;
+"a"=>"1", "b"=>"2"	{"\\"a\\"=>\\"1\\"","\\"b\\"=>\\"2\\""}
+	{}
+alter extension hstore set schema x;
+ALTER EXTENSION
+\d t
+                   Table "public.t"
+ Column |    Type    | Collation | Nullable | Default 
+--------+------------+-----------+----------+---------
+ a      | integer    |           | not null | 
+ b      | x.hstore   |           |          | 
+ c      | x.hstore   |           |          | 
+ d      | x.hstore[] |           |          | 
+ e      | x.hstore[] |           |          | 
+ f      | x.hstore   |           | not null | 
+ g      | x.hstore   |           |          | 
+Indexes:
+    "t_pkey" PRIMARY KEY, btree (a)
+
+select f('b=>1');
+    f     
+----------
+ "b"=>"1"
+(1 row)
+
+select 'a=>1'::public.hstore;
+ERROR:  type "public.hstore" does not exist
+LINE 1: select 'a=>1'::public.hstore;
+                       ^
+select 'a=>1'::x.hstore, '{"a=>1"}'::x.hstore[];
+  hstore  |      hstore      
+----------+------------------
+ "a"=>"1" | {"\"a\"=>\"1\""}
+(1 row)
+
+create table t2 (b hstore);
+ERROR:  type "hstore" does not exist
+LINE 1: create table t2 (b hstore);
+                           ^
+create table t2 (b x.hstore, c x.hstore[]);
+CREATE TABLE
+insert into t2 values ('a=>1', '{"b=>1"}');
+INSERT 0 1
+insert into t (a, b, f) values (4, 'n=>4', '');
+INSERT 0 1
+select * from t2;
+    b     |        c         
+----------+------------------
+ "a"=>"1" | {"\"b\"=>\"1\""}
+(1 row)
+
+select b, pg_typeof(b) from t where a = 4;
+    b     | pg_typeof 
+----------+-----------
+ "n"=>"4" | x.hstore
+(1 row)
+
+select b, c, pg_typeof(c) from v where b is not null order by b::text;
+         b          |    c     | pg_typeof 
+--------------------+----------+-----------
+                    | "a"=>"1" | x.hstore
+ "a"=>"1", "b"=>"2" | "a"=>"1" | x.hstore
+ "n"=>"4"           | "a"=>"1" | x.hstore
+(3 rows)
+
+set search_path = x, public;
+SET
+create table t3 (b hstore, c x.hstore);
+CREATE TABLE
+\d t3
+                   Table "x.t3"
+ Column |  Type  | Collation | Nullable | Default 
+--------+--------+-----------+----------+---------
+ b      | hstore |           |          | 
+ c      | hstore |           |          | 
+
+reset search_path;
+RESET
+drop extension hstore;
+ERROR:  cannot drop extension hstore because other objects depend on it
+DETAIL:  column e of table t depends on type x.hstore[]
+column d of table t depends on type x.hstore[]
+type doma depends on type x.hstore[]
+column a of table u depends on type doma
+column e of table cp depends on type x.hstore[]
+column d of table cp depends on type x.hstore[]
+column d of table ctas depends on type x.hstore[]
+column c of table t2 depends on type x.hstore[]
+column g of table t depends on type x.hstore
+column f of table t depends on type x.hstore
+column c of table t depends on type x.hstore
+column b of table t depends on type x.hstore
+type dom depends on type x.hstore
+column d of table u depends on type dom
+column h of composite type comp depends on type x.hstore
+function f(x.hstore) depends on type x.hstore
+function g(x.hstore,x.hstore[]) depends on type x.hstore
+column g of table cp depends on type x.hstore
+column f of table cp depends on type x.hstore
+column c of table cp depends on type x.hstore
+column b of table cp depends on type x.hstore
+column b of table ctas depends on type x.hstore
+view v depends on type x.hstore
+column b of table t2 depends on type x.hstore
+column c of table x.t3 depends on type x.hstore
+column b of table x.t3 depends on type x.hstore
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+drop extension hstore cascade;
+NOTICE:  drop cascades to 26 other objects
+DETAIL:  drop cascades to column e of table t
+drop cascades to column d of table t
+drop cascades to type doma
+drop cascades to column a of table u
+drop cascades to column e of table cp
+drop cascades to column d of table cp
+drop cascades to column d of table ctas
+drop cascades to column c of table t2
+drop cascades to column g of table t
+drop cascades to column f of table t
+drop cascades to column c of table t
+drop cascades to column b of table t
+drop cascades to type dom
+drop cascades to column d of table u
+drop cascades to column h of composite type comp
+drop cascades to function f(x.hstore)
+drop cascades to function g(x.hstore,x.hstore[])
+drop cascades to column g of table cp
+drop cascades to column f of table cp
+drop cascades to column c of table cp
+drop cascades to column b of table cp
+drop cascades to column b of table ctas
+drop cascades to view v
+drop cascades to column b of table t2
+drop cascades to column c of table x.t3
+drop cascades to column b of table x.t3
+DROP EXTENSION
+\d t
+                 Table "public.t"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           | not null | 
+Indexes:
+    "t_pkey" PRIMARY KEY, btree (a)
+
+create table after (b hstore);
+ERROR:  type "hstore" does not exist
+LINE 1: create table after (b hstore);
+                              ^
+create extension hstore schema "Y y";
+CREATE EXTENSION
+create table after (b "Y y".hstore, c "Y y".hstore[]);
+CREATE TABLE
+insert into after values ('a=>1', '{"b=>1"}');
+INSERT 0 1
+\d after
+                   Table "public.after"
+ Column |      Type      | Collation | Nullable | Default 
+--------+----------------+-----------+----------+---------
+ b      | "Y y".hstore   |           |          | 
+ c      | "Y y".hstore[] |           |          | 
+
+select * from after;
+    b     |        c         
+----------+------------------
+ "a"=>"1" | {"\"b\"=>\"1\""}
+(1 row)
+
+drop extension hstore cascade;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to column c of table after
+drop cascades to column b of table after
+DROP EXTENSION

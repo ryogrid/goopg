@@ -2,6 +2,7 @@ package plpgsql
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -99,8 +100,8 @@ func TestParseRequiresBegin(t *testing.T) {
 	if !ok {
 		t.Fatalf("err = %T, want *SyntaxError", err)
 	}
-	if !strings.Contains(se.Message, "BEGIN") {
-		t.Errorf("err = %v, want a 'BEGIN' diagnostic", err)
+	if se.Message != `syntax error at or near "RETURN"` {
+		t.Errorf("err = %v, want the error at RETURN", err)
 	}
 }
 
@@ -221,17 +222,17 @@ func TestParseSelectInto(t *testing.T) {
 	}{
 		{
 			src:         "BEGIN select test1.b into x from test1; END",
-			wantSQL:     "select test1.b  from test1",
+			wantSQL:     "select test1.b        from test1",
 			wantTargets: []string{"x"},
 		},
 		{
 			src:         "BEGIN select * into r from test1; END",
-			wantSQL:     "select *  from test1",
+			wantSQL:     "select *        from test1",
 			wantTargets: []string{"r"},
 		},
 		{
 			src:         "BEGIN select a, b into strict x, y from t where a = 1; END",
-			wantSQL:     "select a, b  from t where a = 1",
+			wantSQL:     "select a, b                  from t where a = 1",
 			wantTargets: []string{"x", "y"},
 			wantStrict:  true,
 		},
@@ -359,28 +360,28 @@ func TestParseDeclareTypeWithArgs(t *testing.T) {
 	}
 }
 
-// TestParseDeclareRejectsConstant pins the Stage A 4b deferral —
-// CONSTANT declarations surface a specific diagnostic instead of
-// a generic syntax error.
-func TestParseDeclareRejectsConstant(t *testing.T) {
-	_, err := Parse("DECLARE x CONSTANT int := 1; BEGIN END")
-	if err == nil {
-		t.Fatal("expected SyntaxError for CONSTANT")
+// TestParseDeclareConstantNotNull has the errors of the two words with their codes.
+func TestParseDeclareConstantNotNull(t *testing.T) {
+	blk, err := Parse("DECLARE x CONSTANT int := 1; y int NOT NULL = 2; BEGIN y := x; END")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(err.Error(), "Stage A 4b") {
-		t.Errorf("err = %v, want Stage-A-4b diagnostic", err)
+	if x, y := blk.Declarations[0], blk.Declarations[1]; !x.Constant || x.NotNull || y.Constant || !y.NotNull {
+		t.Errorf("declarations = %+v, %+v", x, y)
 	}
-}
-
-// TestParseDeclareRejectsNotNull: NOT NULL deferred to a later
-// slice; surface a specific diagnostic.
-func TestParseDeclareRejectsNotNull(t *testing.T) {
-	_, err := Parse("DECLARE x int NOT NULL; BEGIN END")
-	if err == nil {
-		t.Fatal("expected SyntaxError for NOT NULL")
-	}
-	if !strings.Contains(err.Error(), "Stage A 4b") {
-		t.Errorf("err = %v, want Stage-A-4b diagnostic", err)
+	for body, code := range map[string]string{
+		"DECLARE x int NOT NULL; BEGIN END":                                             "22004",
+		"DECLARE x CONSTANT int := 1; BEGIN x := 2; END":                                "22005",
+		"DECLARE x CONSTANT int := 1; BEGIN BEGIN SELECT 1 INTO x; END; END":            "22005",
+		"DECLARE x CONSTANT int := 1; BEGIN DECLARE x int; BEGIN x := 2; END; END":      "",
+		"DECLARE x CONSTANT int := 1; BEGIN FOR x IN 1..2 LOOP x := 3; END LOOP; END":   "",
+		"DECLARE x CONSTANT int := 1; BEGIN FOR x IN SELECT 1 LOOP NULL; END LOOP; END": "22005",
+	} {
+		_, err := Parse(body)
+		se, _ := err.(*SyntaxError)
+		if err != nil && se == nil || se == nil && code != "" || se != nil && se.Code != code {
+			t.Errorf("%s: %v, want SQLSTATE %q", body, err, code)
+		}
 	}
 }
 
@@ -418,8 +419,8 @@ func TestParseDeclareRequiresBegin(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected SyntaxError")
 	}
-	if !strings.Contains(err.Error(), "BEGIN") {
-		t.Errorf("err = %v, want a BEGIN diagnostic", err)
+	if err.Error() != "syntax error at end of input" {
+		t.Errorf("err = %v, want the error at the end", err)
 	}
 }
 
@@ -464,7 +465,7 @@ func TestParseNonDMLSQLCommandsAsEmbeddedSQL(t *testing.T) {
 	for _, stmt := range []string{
 		"lock table t", "LOCK t IN SHARE MODE", "notify ch", "listen ch",
 		"truncate t", "analyze t", "reindex table t", "cluster t",
-		"with q as (select 1) select * from q", "values (1)", "table t",
+		"with q as (select 1) select * from q", "values (1)",
 	} {
 		blk, err := Parse("BEGIN " + stmt + "; END")
 		if err != nil {
@@ -537,8 +538,8 @@ func TestParseIfMissingEndIf(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected SyntaxError")
 	}
-	if !strings.Contains(err.Error(), "END IF") {
-		t.Errorf("err = %v, want an 'END IF' diagnostic", err)
+	if err.Error() != `syntax error at or near ";"` {
+		t.Errorf("err = %v, want the error after END", err)
 	}
 }
 
@@ -642,8 +643,8 @@ func TestParseExecuteIntoStrict(t *testing.T) {
 	if !ex.Strict {
 		t.Errorf("Strict = false, want true")
 	}
-	if ex.IntoVar != "v_ret" {
-		t.Errorf("IntoVar = %q, want %q", ex.IntoVar, "v_ret")
+	if !slices.Equal(ex.Into, []string{"v_ret"}) {
+		t.Errorf("Into = %q, want v_ret", ex.Into)
 	}
 
 	// Plain INTO (no STRICT) must stay non-strict.
@@ -655,8 +656,8 @@ func TestParseExecuteIntoStrict(t *testing.T) {
 	if ex2.Strict {
 		t.Errorf("non-strict Strict = true, want false")
 	}
-	if ex2.IntoVar != "v_ret" {
-		t.Errorf("non-strict IntoVar = %q, want %q", ex2.IntoVar, "v_ret")
+	if !slices.Equal(ex2.Into, []string{"v_ret"}) {
+		t.Errorf("non-strict Into = %q, want v_ret", ex2.Into)
 	}
 }
 

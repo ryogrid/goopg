@@ -31,7 +31,7 @@ package optimizer
 //     Semi/Anti a planFromClause chain can carry) records a link and
 //     appends its right node as a SYNTHETIC leaf, matching the walk's
 //     opaque-RHS append;
-//   - any other join type (FULL) folds the accumulated chain into ONE
+//   - any other join type folds the accumulated chain into ONE
 //     opaque leaf — exactly the walk's "not an admitted join type" arm,
 //     which treats the whole node as a leaf;
 //   - link leaf ranges are recorded as indices into the leaf table;
@@ -97,6 +97,14 @@ func (t *jtScopeTable) addLeaf(n Node, synthetic bool) {
 	t.leaves = append(t.leaves, jtScopeLeaf{node: n, synthetic: synthetic})
 }
 
+func (t *jtScopeTable) replaceLeaf(from, to Node) {
+	for i := range t.leaves {
+		if t.leaves[i].node == from {
+			t.leaves[i].node = to
+		}
+	}
+}
+
 // jtScopeAddJoin records one built join node and appends its right subtree's
 // leaf. Mirrors the walk's dispatch on `jn.Type`:
 //
@@ -104,31 +112,37 @@ func (t *jtScopeTable) addLeaf(n Node, synthetic bool) {
 //     only when the join carries a qual (a nil-Predicate inner link is a
 //     pass-through, and a CROSS carrying one is a shape planFromItem never
 //     builds — the walk declines it, so the table poisons);
-//   - Left/Right: descendable — right side is one leaf, link recorded
+//   - Left/Right/Full: descendable — right side is one leaf, link recorded
 //     unconditionally (an outerChainLink exists even for a nil pred);
 //   - Semi/Anti: right side is a SYNTHETIC leaf, link recorded;
-//   - anything else (FULL): the whole accumulated chain folds into one
+//   - anything else: the whole accumulated chain folds into one
 //     opaque leaf — the walk treats the node as a leaf and everything
 //     inside it disappears from the flat problem.
-func (t *jtScopeTable) addJoin(jn *Join) {
+//
+// right is the table of a right side that is a join itself, else nil.
+func (t *jtScopeTable) addJoin(jn *Join, right *jtScopeTable) {
+	loLeft, loRight := 0, len(t.leaves)
 	switch jn.Type {
-	case JoinTypeInner, JoinTypeCross, JoinTypeLeft, JoinTypeRight:
-		t.addLeaf(jn.Right, false)
-		loRight := len(t.leaves) - 1
+	case JoinTypeInner, JoinTypeCross, JoinTypeLeft, JoinTypeRight, JoinTypeFull:
+		if right != nil {
+			t.appendTable(right)
+		} else {
+			t.addLeaf(jn.Right, false)
+		}
 		if jn.Type == JoinTypeCross && jn.Predicate != nil {
 			t.poisoned = true
 			return
 		}
-		if jn.Type == JoinTypeLeft || jn.Type == JoinTypeRight {
-			t.links = append(t.links, jtScopeLink{kind: jtLinkOuter, loLeft: 0, loRight: loRight, hiRight: len(t.leaves), jn: jn})
+		if jn.Type == JoinTypeLeft || jn.Type == JoinTypeRight || jn.Type == JoinTypeFull {
+			t.links = append(t.links, jtScopeLink{kind: jtLinkOuter, loLeft: loLeft, loRight: loRight, hiRight: len(t.leaves), jn: jn})
 			return
 		}
 		if jn.Predicate != nil {
-			t.links = append(t.links, jtScopeLink{kind: jtLinkInner, loLeft: 0, loRight: loRight, hiRight: len(t.leaves), jn: jn})
+			t.links = append(t.links, jtScopeLink{kind: jtLinkInner, loLeft: loLeft, loRight: loRight, hiRight: len(t.leaves), jn: jn})
 		}
 	case JoinTypeSemi, JoinTypeAnti:
 		t.addLeaf(jn.Right, true)
-		t.links = append(t.links, jtScopeLink{kind: jtLinkSemiAnti, loLeft: 0, loRight: len(t.leaves) - 1, hiRight: len(t.leaves), jn: jn})
+		t.links = append(t.links, jtScopeLink{kind: jtLinkSemiAnti, loLeft: loLeft, loRight: loRight, hiRight: len(t.leaves), jn: jn})
 	default:
 		// Fold: the whole node is one opaque leaf (the walk's
 		// "not an admitted join type" arm) — every leaf and link

@@ -53,7 +53,7 @@ func ssiRecordTupleRead(ctx *Context, rel storage.RelFileNode, block storage.Blo
 	if block == storage.InvalidBlockNumber || slot == 0 {
 		return nil
 	}
-	tag := transam.TupleLockTag(rel.DBOid, rel.RelOid, block, slot)
+	tag := transam.TupleLockTag(rel.DBOid, ctx.relidOf(rel), block, slot)
 	ctx.TxnMgr.AcquirePredicateLock(ctx.Tx.Handle, tag)
 	return ssiConflictOutOnWriters(ctx, writerXmin, writerXmax)
 }
@@ -492,7 +492,7 @@ func ssiRecordRelationRead(ctx *Context, rel storage.RelFileNode) {
 	if catalog.IsSystemRelation(rel.RelOid) {
 		return
 	}
-	tag := transam.RelationLockTag(rel.DBOid, rel.RelOid)
+	tag := transam.RelationLockTag(rel.DBOid, ctx.relidOf(rel))
 	ctx.TxnMgr.AcquirePredicateLock(ctx.Tx.Handle, tag)
 }
 
@@ -576,7 +576,7 @@ func ssiRecordTupleWrite(ctx *Context, rel storage.RelFileNode, block storage.Bl
 	if block == storage.InvalidBlockNumber || slot == 0 {
 		return nil
 	}
-	tag := transam.TupleLockTag(rel.DBOid, rel.RelOid, block, slot)
+	tag := transam.TupleLockTag(rel.DBOid, ctx.relidOf(rel), block, slot)
 	if err := ctx.TxnMgr.CheckForSerializableConflictInReportingFailure(ctx.Tx.Handle, tag); err != nil {
 		return ssiReadAbortError(err)
 	}
@@ -599,7 +599,7 @@ func ssiRecordTupleInsert(ctx *Context, rel storage.RelFileNode, block storage.B
 	if block == storage.InvalidBlockNumber {
 		return nil
 	}
-	tag := transam.PageLockTag(rel.DBOid, rel.RelOid, block)
+	tag := transam.PageLockTag(rel.DBOid, ctx.relidOf(rel), block)
 	if err := ctx.TxnMgr.CheckForSerializableConflictInReportingFailure(ctx.Tx.Handle, tag); err != nil {
 		return ssiReadAbortError(err)
 	}
@@ -634,7 +634,7 @@ func ssiRecordTableWrite(ctx *Context, rel storage.RelFileNode) error {
 	if catalog.IsSystemRelation(rel.RelOid) {
 		return nil
 	}
-	if err := ctx.TxnMgr.CheckTableForSerializableConflictInReportingFailure(ctx.Tx.Handle, rel.DBOid, rel.RelOid); err != nil {
+	if err := ctx.TxnMgr.CheckTableForSerializableConflictInReportingFailure(ctx.Tx.Handle, rel.DBOid, ctx.relidOf(rel)); err != nil {
 		return ssiReadAbortError(err)
 	}
 	return nil

@@ -40,11 +40,11 @@ func buildPageByKey(t *testing.T, f indexFormat, page storage.Page, items []item
 	recs := make([]replayInsertCase, 0, len(items))
 	for _, it := range items {
 		raw := f.marshal(it)
-		idx, err := insertItemSorted(f, page, it)
+		at, err := insertItemSorted(f, page, it)
 		if err != nil {
 			t.Fatalf("insertItemSorted: %v", err)
 		}
-		recs = append(recs, replayInsertCase{raw: raw, offnum: pgPhysOffnum(page, idx)})
+		recs = append(recs, replayInsertCase{raw: raw, offnum: pgPhysOffnum(page, at.lineIdx)})
 	}
 	return recs
 }

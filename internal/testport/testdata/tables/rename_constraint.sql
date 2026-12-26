@@ -1,0 +1,38 @@
+-- RENAME CONSTRAINT renames the inherited constraints too.
+\set VERBOSITY verbose
+create view cons as select conrelid::regclass as rel, conname, contype, conislocal as local, coninhcount as inh, connoinherit as no from pg_constraint where conrelid::regclass::text ~ '^(p|k|g|q|o)$' order by 1, 2;
+create table p (a int, b int not null, constraint ck check (b > 0), constraint cn check (a > 0) no inherit);
+create table k () inherits (p);
+create table g () inherits (k);
+alter table p rename constraint ck to ck2;
+alter table p rename constraint p_b_not_null to bnn;
+alter table p rename constraint cn to cn2;
+table cons;
+alter table only p rename constraint ck2 to ck3;
+alter table only p rename constraint cn2 to cn3;
+alter table k rename constraint ck2 to ck3;
+alter table k rename constraint bnn to ck3;
+alter table g rename constraint ck2 to ck3;
+alter table p rename constraint ck2 to bnn;
+alter table g add constraint taken check (a < 100);
+alter table p rename constraint ck2 to taken;
+alter table p rename constraint nosuch to x;
+begin;
+alter table p rename constraint ck2 to gone;
+rollback;
+table cons;
+insert into g values (1, -1);
+alter table k no inherit p;
+alter table k inherit p;
+table cons;
+create table o (b int not null, constraint ck2 check (b > 0));
+alter table g inherit o;
+alter table p rename constraint ck2 to ck4;
+alter table o rename constraint ck2 to ck4;
+create table q (a int, constraint qc check (a > 0)) partition by range (a);
+create table q1 partition of q for values from (0) to (10) partition by range (a);
+create table q2 partition of q1 for values from (0) to (5);
+alter table q rename constraint qc to qd;
+select conrelid::regclass, conname from pg_constraint where conname in ('qc', 'qd') order by 1;
+alter table q detach partition q1;
+alter table q attach partition q1 for values from (0) to (10);

@@ -1,0 +1,265 @@
+-- LATERAL subqueries as operands of joins, and joins in LATERAL subqueries
+set client_min_messages=warning;
+SET
+create extension postgres_fdw;
+CREATE EXTENSION
+DO $$ BEGIN
+  EXECUTE format('CREATE SERVER lb FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', port %L, dbname %L, fdw_startup_cost ''1000'')', current_setting('port'), current_database());
+  EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER lb OPTIONS (user %L, password_required ''false'')', current_user);
+END $$;
+DO
+create table la(k int, v int); insert into la select i, i%7 from generate_series(1,40) i;
+CREATE TABLE
+INSERT 0 40
+create table lb(k int, w int); insert into lb select i, i%5 from generate_series(1,50,3) i;
+CREATE TABLE
+INSERT 0 17
+create table lc(k int, x int); insert into lc select i, i%3 from generate_series(1,60,2) i;
+CREATE TABLE
+INSERT 0 30
+create foreign table a(k int, v int) server lb options (table_name 'la');
+CREATE FOREIGN TABLE
+create foreign table b(k int, w int) server lb options (table_name 'lb');
+CREATE FOREIGN TABLE
+create foreign table c(k int, x int) server lb options (table_name 'lc');
+CREATE FOREIGN TABLE
+analyze a; analyze b; analyze c;
+ANALYZE
+ANALYZE
+ANALYZE
+-- one side of the join is a shard's
+create table pa(k int, v int) partition by hash (k); create table pb(k int, w int) partition by hash (k); create table pc(k int, x int) partition by hash (k);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table la0(k int, v int); create table la1(k int, v int); create table lb0(k int, w int); create table lb1(k int, w int); create table lc0(k int, x int); create table lc1(k int, x int);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create foreign table pa0 partition of pa for values with (modulus 2, remainder 0) server lb options (table_name 'la0');
+CREATE FOREIGN TABLE
+create foreign table pa1 partition of pa for values with (modulus 2, remainder 1) server lb options (table_name 'la1');
+CREATE FOREIGN TABLE
+create foreign table pb0 partition of pb for values with (modulus 2, remainder 0) server lb options (table_name 'lb0');
+CREATE FOREIGN TABLE
+create foreign table pb1 partition of pb for values with (modulus 2, remainder 1) server lb options (table_name 'lb1');
+CREATE FOREIGN TABLE
+create foreign table pc0 partition of pc for values with (modulus 2, remainder 0) server lb options (table_name 'lc0');
+CREATE FOREIGN TABLE
+create foreign table pc1 partition of pc for values with (modulus 2, remainder 1) server lb options (table_name 'lc1');
+CREATE FOREIGN TABLE
+insert into pa select k, v from la; insert into pb select k, w from lb; insert into pc select k, x from lc;
+INSERT 0 40
+INSERT 0 17
+INSERT 0 30
+analyze pa; analyze pb; analyze pc;
+ANALYZE
+ANALYZE
+ANALYZE
+set enable_partitionwise_join = on;
+SET
+create function remote_sql(q text) returns setof text language plpgsql as $$ declare l text; begin for l in execute 'explain (verbose, costs off) ' || q loop if l like '%Remote SQL%' then return next trim(l); end if; end loop; end $$;
+CREATE FUNCTION
+\set q 'select a.k, s.w from pa a cross join lateral (select b.w from pb b where b.k = a.k) s'
+select * from remote_sql(:'q');
+                                            remote_sql                                            
+--------------------------------------------------------------------------------------------------
+ Remote SQL: SELECT r5.k, r7.w FROM (public.la0 r5 INNER JOIN public.lb0 r7 ON (((r5.k = r7.k))))
+ Remote SQL: SELECT r6.k, r8.w FROM (public.la1 r6 INNER JOIN public.lb1 r8 ON (((r6.k = r8.k))))
+(2 rows)
+
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |    sum    
+-------+-----------
+    14 | 168963342
+(1 row)
+
+\set q 'select a.k, s.w from pa a left join lateral (select b.w from pb b where b.k = a.k) s on true'
+select * from remote_sql(:'q');
+                                           remote_sql                                            
+-------------------------------------------------------------------------------------------------
+ Remote SQL: SELECT r5.k, r7.w FROM (public.la0 r5 LEFT JOIN public.lb0 r7 ON (((r7.k = r5.k))))
+ Remote SQL: SELECT r6.k, r8.w FROM (public.la1 r6 LEFT JOIN public.lb1 r8 ON (((r8.k = r6.k))))
+(2 rows)
+
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |     sum     
+-------+-------------
+    40 | -2541851654
+(1 row)
+
+\set q 'select a.k, s.* from pa a left join lateral (select b.w from pb b where b.k = a.k and b.w > 1) s on s.w < 4 where a.v = 3'
+select * from remote_sql(:'q');
+                                                                      remote_sql                                                                      
+------------------------------------------------------------------------------------------------------------------------------------------------------
+ Remote SQL: SELECT r5.k, r7.w FROM (public.la0 r5 LEFT JOIN public.lb0 r7 ON (((r7.k = r5.k)) AND ((r7.w > 1)) AND ((r7.w < 4)))) WHERE ((r5.v = 3))
+ Remote SQL: SELECT r6.k, r8.w FROM (public.la1 r6 LEFT JOIN public.lb1 r8 ON (((r8.k = r6.k)) AND ((r8.w > 1)) AND ((r8.w < 4)))) WHERE ((r6.v = 3))
+(2 rows)
+
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |    sum     
+-------+------------
+     6 | 6012161544
+(1 row)
+
+\set q 'select a.k, s.* from pa a cross join lateral (select b.w, c.x from pb b left join pc c on b.k = c.k where b.k = a.k) s'
+select * from remote_sql(:'q');
+                                                                          remote_sql                                                                          
+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Remote SQL: SELECT r7.k, r9.w, r11.x FROM ((public.la0 r7 INNER JOIN public.lb0 r9 ON (((r7.k = r9.k)))) LEFT JOIN public.lc0 r11 ON (((r9.k = r11.k))))
+ Remote SQL: SELECT r8.k, r10.w, r12.x FROM ((public.la1 r8 INNER JOIN public.lb1 r10 ON (((r8.k = r10.k)))) LEFT JOIN public.lc1 r12 ON (((r10.k = r12.k))))
+(2 rows)
+
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |     sum     
+-------+-------------
+    14 | -5572957452
+(1 row)
+
+\set q 'select a.k, s.* from pa a, lateral (select b.w, c.x from pb b left join pc c on b.k = c.k where b.k = a.k) s'
+select * from remote_sql(:'q');
+                                                                        remote_sql                                                                        
+----------------------------------------------------------------------------------------------------------------------------------------------------------
+ Remote SQL: SELECT r6.k, r8.w, r10.x FROM ((public.la0 r6 INNER JOIN public.lb0 r8 ON (((r6.k = r8.k)))) LEFT JOIN public.lc0 r10 ON (((r8.k = r10.k))))
+ Remote SQL: SELECT r7.k, r9.w, r11.x FROM ((public.la1 r7 INNER JOIN public.lb1 r9 ON (((r7.k = r9.k)))) LEFT JOIN public.lc1 r11 ON (((r9.k = r11.k))))
+(2 rows)
+
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |     sum     
+-------+-------------
+    14 | -5572957452
+(1 row)
+
+\set q 'select a.k, s.* from pa a join lateral (select b.k, b.w from pb b where b.k = a.k) s on true left join lateral (select c.x from pc c where c.k = s.k) t on true'
+select * from remote_sql(:'q');
+                                                                          remote_sql                                                                          
+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Remote SQL: SELECT r8.k, r10.k, r10.w FROM ((public.la0 r8 INNER JOIN public.lb0 r10 ON (((r8.k = r10.k)))) LEFT JOIN public.lc0 r12 ON (((r12.k = r10.k))))
+ Remote SQL: SELECT r9.k, r11.k, r11.w FROM ((public.la1 r9 INNER JOIN public.lb1 r11 ON (((r9.k = r11.k)))) LEFT JOIN public.lc1 r13 ON (((r13.k = r11.k))))
+(2 rows)
+
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |    sum     
+-------+------------
+    14 | 1188898648
+(1 row)
+
+\set q 'select a.k, s.w from pa a left join lateral (select b.w from pb b where b.k = a.k) s on true where s.w is null'
+select * from remote_sql(:'q');
+                                                       remote_sql                                                       
+------------------------------------------------------------------------------------------------------------------------
+ Remote SQL: SELECT r5.k, r7.w FROM (public.la0 r5 LEFT JOIN public.lb0 r7 ON (((r7.k = r5.k)))) WHERE ((r7.w IS NULL))
+ Remote SQL: SELECT r6.k, r8.w FROM (public.la1 r6 LEFT JOIN public.lb1 r8 ON (((r8.k = r6.k)))) WHERE ((r8.w IS NULL))
+(2 rows)
+
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |     sum     
+-------+-------------
+    26 | -2710814996
+(1 row)
+
+\set q 'select a.k, s.w, s.y from a join lateral (select b.w, a.v + b.w as y from b where b.k = a.k) s on s.w = 1'
+select * from remote_sql(:'q');
+                                                      remote_sql                                                       
+-----------------------------------------------------------------------------------------------------------------------
+ Remote SQL: SELECT r1.k, r4.w, r1.v FROM (public.la r1 INNER JOIN public.lb r4 ON (((r1.k = r4.k)) AND ((r4.w = 1))))
+(1 row)
+
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |    sum     
+-------+------------
+     3 | 1126187767
+(1 row)
+
+\set q 'select a.k, s.w, s.v from a left join lateral (select b.w, a.v from b where b.k = a.k) s on true'
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |    sum     
+-------+------------
+    40 | -296202393
+(1 row)
+
+\set q 'select a.k, s.w from a left join lateral (select b.w from b join c on b.k = c.k where c.x = a.v) s on true'
+select count(*) from remote_sql(:'q');
+ count 
+-------
+     1
+(1 row)
+
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |     sum     
+-------+-------------
+    88 | 16916594673
+(1 row)
+
+\set q 'select a.k, s.w from a left join lateral (select b.w from b left join c on b.k = c.k and c.x = a.v where b.k = a.k) s on true'
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |     sum     
+-------+-------------
+    40 | -2541851654
+(1 row)
+
+\set q 'select a.k, t.x from a left join b on a.k = b.k left join lateral (select c.x, coalesce(b.w, 9) as z from c where c.k = b.w) t on t.z > 1'
+select * from remote_sql(:'q');
+                                          remote_sql                                           
+-----------------------------------------------------------------------------------------------
+ Remote SQL: SELECT r1.k, r2.w FROM (public.la r1 LEFT JOIN public.lb r2 ON (((r1.k = r2.k))))
+ Remote SQL: SELECT k, x FROM public.lc
+(2 rows)
+
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |    sum    
+-------+-----------
+    40 | 682462147
+(1 row)
+
+\set q 'select a.k, s.x from a cross join lateral (select t.x from b cross join lateral (select c.x from c where c.k = b.k and c.x < a.v) t where b.k = a.k) s'
+select count(*) from remote_sql(:'q');
+ count 
+-------
+     1
+(1 row)
+
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |   sum    
+-------+----------
+     5 | -3983172
+(1 row)
+
+\set q 'select a.k, s.x from a left join lateral (select t.x from b left join lateral (select c.x from c where c.k = b.k and c.x < a.v) t on true where b.k = a.k) s on true'
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |    sum    
+-------+-----------
+    40 | 294362591
+(1 row)
+
+\set q 'select a.k, s.n from a left join lateral (select count(*) as n from b where b.w = a.v) s on true'
+select * from remote_sql(:'q');
+                              remote_sql                              
+----------------------------------------------------------------------
+ Remote SQL: SELECT k, v FROM public.la
+ Remote SQL: SELECT count(*) FROM public.lb WHERE ((w = $1::integer))
+(2 rows)
+
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |     sum     
+-------+-------------
+    40 | -9700250496
+(1 row)
+
+\set q 'select a.k, s.w from a cross join lateral (select b.w from b where b.k > a.k order by b.w, b.k limit 1) s'
+select * from remote_sql(:'q');
+                                                          remote_sql                                                          
+------------------------------------------------------------------------------------------------------------------------------
+ Remote SQL: SELECT k FROM public.la
+ Remote SQL: SELECT k, w FROM public.lb WHERE ((k > $1::integer)) ORDER BY w ASC NULLS LAST, k ASC NULLS LAST LIMIT 1::bigint
+(2 rows)
+
+select count(*), sum(hashtext(t::text)::int8) from (:q) t;
+ count |     sum      
+-------+--------------
+    40 | -12347295557
+(1 row)
+

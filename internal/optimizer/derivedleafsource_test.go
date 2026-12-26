@@ -10,9 +10,8 @@ import (
 // SourceTableIdx 0. Before, its root Project leaked the INNER scope's ids
 // (restarted at 1 per query level); an outer `ss1.x` reference (outer binding
 // id 1) then matched a sibling leg's `x` that happened to carry inner id 1,
-// and the by-(Name, SourceTableIdx) re-resolver moved it — regress join.sql's
-// "variable-free join alias" query panicked in
-// assertSearchedTreeNeedsNoReconcile.
+// and a lookup by (Name, SourceTableIdx) moved it — regress join.sql's
+// "variable-free join alias" query panicked.
 func TestDerivedLeafVariableFreeJoinAliasPlans(t *testing.T) {
 	stmts, err := parser.Parse("SELECT * FROM a a0 LEFT JOIN ((SELECT ax, ay + 0 AS x FROM a a1) s1 " +
 		"LEFT JOIN (SELECT cx, cy AS x FROM c) s2 USING (x)) s0 ON (a0.ax = s0.ax) ORDER BY a0.ax, x")

@@ -142,6 +142,13 @@ func TestCreatePublicationOwnerTracksEffectiveRole(t *testing.T) {
 		t.Fatal("app_owner not registered")
 	}
 
+	// CREATE on the database, and the ownership of the published table.
+	ctx.CurrentDatabase = "postgres"
+	for _, q := range []string{"GRANT CREATE ON DATABASE postgres TO app_owner", "ALTER TABLE items OWNER TO app_owner"} {
+		if err := runDDL(t, ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ctx.NonSuperuserRole = "app_owner"
 	if err := runDDL(t, ctx, "CREATE PUBLICATION p FOR TABLE items"); err != nil {
 		t.Fatalf("runDDL: %v", err)
@@ -174,7 +181,7 @@ func TestCreateSubscriptionOwnerTracksEffectiveRole(t *testing.T) {
 	im.GrantRoleMembership(rolePgCreateSubscription, roleOID, catalog.BootstrapSuperuserOID, nil, nil, nil)
 	ctx.CurrentDatabase = "postgres"
 	dbOid, _ := im.ResolveDatabaseOid("postgres")
-	im.GrantTablePrivilege(dbOid, "sub_owner", "CREATE")
+	grantCreateOnDatabase(im, dbOid, "sub_owner")
 
 	ctx.NonSuperuserRole = "sub_owner"
 	sql := "CREATE SUBSCRIPTION s CONNECTION 'host=remote dbname=app password=x' PUBLICATION p1 WITH (enabled = false)"

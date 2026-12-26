@@ -1,0 +1,1404 @@
+Parsed test spec with 2 sessions
+
+starting permutation: up p c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step p: SELECT * FROM rm_p FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step p: <... completed>
+ a|  b|t        
+--+---+---------
+ 1|101|one!     
+ 2|  2|two      
+11|101|eleven!  
+12|  2|twelve   
+21|  1|twentyone
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: up pq c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pq: SELECT * FROM rm_p WHERE b = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pq: <... completed>
+ a|b|t        
+--+-+---------
+21|1|twentyone
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: up pqo c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pqo: SELECT * FROM rm_p WHERE b < 50 ORDER BY t FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pqo: <... completed>
+ a|b|t        
+--+-+---------
+12|2|twelve   
+21|1|twentyone
+ 2|2|two      
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: up pql c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pql: SELECT * FROM rm_p WHERE b < 50 ORDER BY a LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pql: <... completed>
+ a|b|t     
+--+-+------
+ 2|2|two   
+12|2|twelve
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: up pt c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pt: SELECT tableoid::regclass, b, a FROM rm_p FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pt: <... completed>
+tableoid|  b| a
+--------+---+--
+rm_p1   |101| 1
+rm_p1   |  2| 2
+rm_p2   |101|11
+rm_p2   |  2|12
+rm_p3   |  1|21
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: up pj c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pj: SELECT * FROM rm_p, rm_o WHERE a = x ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pj: <... completed>
+ a|  b|t      | x|  y
+--+---+-------+--+---
+ 1|101|one!   | 1| 10
+ 2|  2|two    | 2| 20
+11|101|eleven!|11|110
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: up pjo c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pjo: SELECT * FROM rm_o, rm_p WHERE a = x ORDER BY a FOR UPDATE OF rm_o;
+ x|  y| a|b|t     
+--+---+--+-+------
+ 1| 10| 1|1|one   
+ 2| 20| 2|2|two   
+11|110|11|1|eleven
+(3 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: up pjb c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pjb: SELECT * FROM rm_p, rm_o WHERE a = x AND b = 1 ORDER BY a FOR UPDATE OF rm_p; <waiting ...>
+step c1: COMMIT;
+step pjb: <... completed>
+a|b|t|x|y
+-+-+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: up pjl c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pjl: SELECT * FROM rm_p LEFT JOIN rm_o ON a = x ORDER BY a FOR UPDATE OF rm_p; <waiting ...>
+step c1: COMMIT;
+step pjl: <... completed>
+ a|  b|t        | x|  y
+--+---+---------+--+---
+ 1|101|one!     | 1| 10
+ 2|  2|two      | 2| 20
+11|101|eleven!  |11|110
+12|  2|twelve   |  |   
+21|  1|twentyone|  |   
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: up ps c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step ps: SELECT p.*, q.b FROM rm_p p, rm_p q WHERE p.a = q.a ORDER BY p.a FOR UPDATE OF p; <waiting ...>
+step c1: COMMIT;
+step ps: <... completed>
+ a|  b|t        |b
+--+---+---------+-
+ 1|101|one!     |1
+ 2|  2|two      |2
+11|101|eleven!  |1
+12|  2|twelve   |2
+21|  1|twentyone|1
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: up pe c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pe: SELECT * FROM rm_p WHERE a IN (SELECT x FROM rm_o) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pe: <... completed>
+ a|  b|t      
+--+---+-------
+ 1|101|one!   
+ 2|  2|two    
+11|101|eleven!
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: dp pq c1 c2
+step dp: DELETE FROM rm_p WHERE a = 11;
+step pq: SELECT * FROM rm_p WHERE b = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pq: <... completed>
+ a|b|t        
+--+-+---------
+ 1|1|one      
+21|1|twentyone
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: dp pj c1 c2
+step dp: DELETE FROM rm_p WHERE a = 11;
+step pj: SELECT * FROM rm_p, rm_o WHERE a = x ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pj: <... completed>
+a|b|t  |x| y
+-+-+---+-+--
+1|1|one|1|10
+2|2|two|2|20
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: dp ps c1 c2
+step dp: DELETE FROM rm_p WHERE a = 11;
+step ps: SELECT p.*, q.b FROM rm_p p, rm_p q WHERE p.a = q.a ORDER BY p.a FOR UPDATE OF p; <waiting ...>
+step c1: COMMIT;
+step ps: <... completed>
+ a|b|t        |b
+--+-+---------+-
+ 1|1|one      |1
+ 2|2|two      |2
+12|2|twelve   |2
+21|1|twentyone|1
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: hj up pj c1 c2
+step hj: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pj: SELECT * FROM rm_p, rm_o WHERE a = x ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pj: <... completed>
+ a|  b|t      | x|  y
+--+---+-------+--+---
+ 1|101|one!   | 1| 10
+ 2|  2|two    | 2| 20
+11|101|eleven!|11|110
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: hj up pjb c1 c2
+step hj: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pjb: SELECT * FROM rm_p, rm_o WHERE a = x AND b = 1 ORDER BY a FOR UPDATE OF rm_p; <waiting ...>
+step c1: COMMIT;
+step pjb: <... completed>
+a|b|t|x|y
+-+-+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: hj up pjl c1 c2
+step hj: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pjl: SELECT * FROM rm_p LEFT JOIN rm_o ON a = x ORDER BY a FOR UPDATE OF rm_p; <waiting ...>
+step c1: COMMIT;
+step pjl: <... completed>
+ a|  b|t        | x|  y
+--+---+---------+--+---
+ 1|101|one!     | 1| 10
+ 2|  2|two      | 2| 20
+11|101|eleven!  |11|110
+12|  2|twelve   |  |   
+21|  1|twentyone|  |   
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: mj up pj c1 c2
+step mj: SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pj: SELECT * FROM rm_p, rm_o WHERE a = x ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pj: <... completed>
+ a|  b|t      | x|  y
+--+---+-------+--+---
+ 1|101|one!   | 1| 10
+ 2|  2|two    | 2| 20
+11|101|eleven!|11|110
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: mj up pjb c1 c2
+step mj: SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pjb: SELECT * FROM rm_p, rm_o WHERE a = x AND b = 1 ORDER BY a FOR UPDATE OF rm_p; <waiting ...>
+step c1: COMMIT;
+step pjb: <... completed>
+a|b|t|x|y
+-+-+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: mj up pjl c1 c2
+step mj: SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pjl: SELECT * FROM rm_p LEFT JOIN rm_o ON a = x ORDER BY a FOR UPDATE OF rm_p; <waiting ...>
+step c1: COMMIT;
+step pjl: <... completed>
+ a|  b|t        | x|  y
+--+---+---------+--+---
+ 1|101|one!     | 1| 10
+ 2|  2|two      | 2| 20
+11|101|eleven!  |11|110
+12|  2|twelve   |  |   
+21|  1|twentyone|  |   
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl up pj c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pj: SELECT * FROM rm_p, rm_o WHERE a = x ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pj: <... completed>
+ a|  b|t      | x|  y
+--+---+-------+--+---
+ 1|101|one!   | 1| 10
+ 2|  2|two    | 2| 20
+11|101|eleven!|11|110
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl up pjb c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pjb: SELECT * FROM rm_p, rm_o WHERE a = x AND b = 1 ORDER BY a FOR UPDATE OF rm_p; <waiting ...>
+step c1: COMMIT;
+step pjb: <... completed>
+a|b|t|x|y
+-+-+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl up pjl c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pjl: SELECT * FROM rm_p LEFT JOIN rm_o ON a = x ORDER BY a FOR UPDATE OF rm_p; <waiting ...>
+step c1: COMMIT;
+step pjl: <... completed>
+ a|  b|t        | x|  y
+--+---+---------+--+---
+ 1|101|one!     | 1| 10
+ 2|  2|two      | 2| 20
+11|101|eleven!  |11|110
+12|  2|twelve   |  |   
+21|  1|twentyone|  |   
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix up pq c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pq: SELECT * FROM rm_p WHERE b = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pq: <... completed>
+ a|b|t        
+--+-+---------
+21|1|twentyone
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ix up pj c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pj: SELECT * FROM rm_p, rm_o WHERE a = x ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pj: <... completed>
+ a|  b|t      | x|  y
+--+---+-------+--+---
+ 1|101|one!   | 1| 10
+ 2|  2|two    | 2| 20
+11|101|eleven!|11|110
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix up pjb c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pjb: SELECT * FROM rm_p, rm_o WHERE a = x AND b = 1 ORDER BY a FOR UPDATE OF rm_p; <waiting ...>
+step c1: COMMIT;
+step pjb: <... completed>
+a|b|t|x|y
+-+-+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix up ps c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step ps: SELECT p.*, q.b FROM rm_p p, rm_p q WHERE p.a = q.a ORDER BY p.a FOR UPDATE OF p; <waiting ...>
+step c1: COMMIT;
+step ps: <... completed>
+ a|  b|t        |b
+--+---+---------+-
+ 1|101|one!     |1
+ 2|  2|two      |2
+11|101|eleven!  |1
+12|  2|twelve   |2
+21|  1|twentyone|1
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: bm up pq c1 c2
+step bm: SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pq: SELECT * FROM rm_p WHERE b = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pq: <... completed>
+ a|b|t        
+--+-+---------
+21|1|twentyone
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ix nl up pjb c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pjb: SELECT * FROM rm_p, rm_o WHERE a = x AND b = 1 ORDER BY a FOR UPDATE OF rm_p; <waiting ...>
+step c1: COMMIT;
+step pjb: <... completed>
+a|b|t|x|y
+-+-+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: pw up ps c1 c2
+step pw: SET LOCAL enable_partitionwise_join = on;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step ps: SELECT p.*, q.b FROM rm_p p, rm_p q WHERE p.a = q.a ORDER BY p.a FOR UPDATE OF p; <waiting ...>
+step c1: COMMIT;
+step ps: <... completed>
+ a|  b|t        |b
+--+---+---------+-
+ 1|101|one!     |1
+ 2|  2|two      |2
+11|101|eleven!  |1
+12|  2|twelve   |2
+21|  1|twentyone|1
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: uone one c1 c2
+step uone: UPDATE rm_one SET b = b + 100 WHERE a = 1;
+step one: SELECT * FROM rm_one WHERE b = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step one: <... completed>
+a|b
+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: uone onej c1 c2
+step uone: UPDATE rm_one SET b = b + 100 WHERE a = 1;
+step onej: SELECT * FROM rm_one, rm_o WHERE a = x ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step onej: <... completed>
+a|  b|x| y
+-+---+-+--
+1|101|1|10
+2|  2|2|20
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ui i c1 c2
+step ui: UPDATE rm_i SET b = b + 100 WHERE a IN (1, 11);
+step i: SELECT * FROM rm_i FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step i: <... completed>
+ a|  b
+--+---
+ 1|101
+ 2|  2
+11|101
+12|  2
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: ui iq c1 c2
+step ui: UPDATE rm_i SET b = b + 100 WHERE a IN (1, 11);
+step iq: SELECT * FROM rm_i WHERE b = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step iq: <... completed>
+a|b
+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: ui ij c1 c2
+step ui: UPDATE rm_i SET b = b + 100 WHERE a IN (1, 11);
+step ij: SELECT * FROM rm_o, rm_i WHERE a = x ORDER BY a FOR UPDATE OF rm_i; <waiting ...>
+step c1: COMMIT;
+step ij: <... completed>
+ x|  y| a|  b
+--+---+--+---
+ 1| 10| 1|101
+ 2| 20| 2|  2
+11|110|11|101
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tf c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tf: SELECT * FROM rm_t, generate_series(1, 2) g WHERE a = g ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tf: <... completed>
+a|  b|n|g
+-+---+-+-
+1|101|1|1
+2|  2|2|2
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tfq c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tfq: SELECT * FROM rm_t, generate_series(1, 2) g WHERE b = g ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tfq: <... completed>
+a|b|n|g
+-+-+-+-
+2|2|2|2
+3|1| |1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tfl c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tfl: SELECT * FROM rm_t, generate_series(1, b) g ORDER BY a, g FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tfl: <... completed>
+a|  b|n|g
+-+---+-+-
+1|101|1|1
+2|  2|2|1
+2|  2|2|2
+3|  1| |1
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tff c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tff: SELECT * FROM rm_t, rm_f() g WHERE b = g ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tff: <... completed>
+a|b|n|g
+-+-+-+-
+2|2|2|2
+3|1| |1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tfs c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tfs: SELECT * FROM rm_t LEFT JOIN rm_f() g ON b = g ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tfs: <... completed>
+a|  b|n|g
+-+---+-+-
+1|101|1| 
+2|  2|2|2
+3|  1| |1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut to c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step to: SELECT * FROM rm_t, unnest(ARRAY[1, 2]) WITH ORDINALITY u(e, o) WHERE b = o ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step to: <... completed>
+a|b|n|e|o
+-+-+-+-+-
+2|2|2|2|2
+3|1| |1|1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tv c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tv: SELECT * FROM rm_t, (VALUES (1, 'x'), (2, 'y')) v(k, l) WHERE b = k ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tv: <... completed>
+a|b|n|k|l
+-+-+-+-+-
+2|2|2|2|y
+3|1| |1|x
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tw c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tw: WITH w AS MATERIALIZED (SELECT x, y FROM rm_o) SELECT * FROM rm_t, w WHERE b = x ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tw: <... completed>
+a|b|n|x| y
+-+-+-+-+--
+2|2|2|2|20
+3|1| |1|10
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut twi c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step twi: WITH w AS (SELECT x, count(*) FROM rm_o GROUP BY x) SELECT * FROM rm_t, w WHERE b = x ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step twi: <... completed>
+a|b|n|x|count
+-+-+-+-+-----
+2|2|2|2|    1
+3|1| |1|    1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut ta c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step ta: SELECT * FROM rm_t, (SELECT x, count(*) FROM rm_o GROUP BY x) s WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step ta: <... completed>
+a|b|n|x|count
+-+-+-+-+-----
+2|2|2|2|    1
+3|1| |1|    1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut td c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step td: SELECT * FROM rm_t, (SELECT DISTINCT x FROM rm_o) s WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step td: <... completed>
+a|b|n|x
+-+-+-+-
+2|2|2|2
+3|1| |1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tu c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tu: SELECT * FROM rm_t, (SELECT x FROM rm_o UNION ALL SELECT y FROM rm_o) s WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tu: <... completed>
+a|b|n|x
+-+-+-+-
+2|2|2|2
+3|1| |1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tud c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tud: SELECT * FROM rm_t, (SELECT x FROM rm_o UNION SELECT y FROM rm_o) s WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tud: <... completed>
+a|b|n|x
+-+-+-+-
+2|2|2|2
+3|1| |1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tl c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tl: SELECT * FROM rm_t, (SELECT x FROM rm_o ORDER BY x LIMIT 2) s WHERE b = x ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tl: <... completed>
+a|b|n|x
+-+-+-+-
+2|2|2|2
+3|1| |1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tr c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tr: SELECT * FROM rm_t, (SELECT x, row_number() OVER (ORDER BY y) FROM rm_o) s WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tr: <... completed>
+a|b|n|x|row_number
+-+-+-+-+----------
+2|2|2|2|         2
+3|1| |1|         1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tll c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tll: SELECT * FROM rm_t, LATERAL (SELECT count(*) FROM rm_o WHERE x = b) s ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tll: <... completed>
+a|  b|n|count
+-+---+-+-----
+1|101|1|    1
+2|  2|2|    1
+3|  1| |    1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut trc c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step trc: WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM r WHERE k < 3) SELECT * FROM rm_t, r WHERE b = k ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step trc: <... completed>
+a|b|n|k
+-+-+-+-
+2|2|2|2
+3|1| |1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tj c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tj: SELECT * FROM rm_t, rm_o WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tj: <... completed>
+a|b|n|x| y
+-+-+-+-+--
+2|2|2|2|20
+3|1| |1|10
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tsr c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tsr: SELECT generate_series(1, 2) g, a, b FROM rm_t WHERE b < 50 FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with set-returning functions in the target list
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: ut tni c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tni: SELECT * FROM rm_t WHERE NOT EXISTS (SELECT 1 FROM rm_o WHERE x = b + 100) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tni: <... completed>
+a|  b|n
+-+---+-
+1|101|1
+2|  2|2
+3|  1| 
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tnn c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tnn: SELECT * FROM rm_t WHERE b NOT IN (SELECT x + 100 FROM rm_o) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tnn: <... completed>
+a|b|n
+-+-+-
+2|2|2
+3|1| 
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tex c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tex: SELECT * FROM rm_t WHERE EXISTS (SELECT 1 FROM rm_o WHERE x = b) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tex: <... completed>
+a|b|n
+-+-+-
+2|2|2
+3|1| 
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tsq c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tsq: SELECT * FROM (SELECT a, b FROM rm_t WHERE b = 1) s FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tsq: <... completed>
+a|b
+-+-
+3|1
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ut tsl c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tsl: SELECT * FROM (SELECT a, b FROM rm_t WHERE b < 50 OFFSET 0) s, rm_o WHERE b = x FOR UPDATE OF s; <waiting ...>
+step c1: COMMIT;
+step tsl: <... completed>
+a|b|x| y
+-+-+-+--
+3|1|1|10
+2|2|2|20
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tab c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tab: SELECT * FROM rm_t WHERE a = 1 AND b = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tab: <... completed>
+a|b|n
+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tb c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tb: SELECT * FROM rm_t WHERE b = 1 ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tb: <... completed>
+a|b|n
+-+-+-
+3|1| 
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ut tal c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tal: SELECT * FROM rm_t AS r(k, l) WHERE k = 1 AND l = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tal: <... completed>
+k|l|n
+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut tcq c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tcq: SELECT * FROM rm_t WHERE b = 1 AND current_date > '2000-01-01' ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tcq: <... completed>
+a|b|n
+-+-+-
+3|1| 
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ut tc c1 c2
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tc: SELECT ctid, b FROM rm_t WHERE a = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tc: <... completed>
+ctid |  b
+-----+---
+(0,4)|101
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: hj ut tfq c1 c2
+step hj: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tfq: SELECT * FROM rm_t, generate_series(1, 2) g WHERE b = g ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tfq: <... completed>
+a|b|n|g
+-+-+-+-
+2|2|2|2
+3|1| |1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: hj ut tv c1 c2
+step hj: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tv: SELECT * FROM rm_t, (VALUES (1, 'x'), (2, 'y')) v(k, l) WHERE b = k ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tv: <... completed>
+a|b|n|k|l
+-+-+-+-+-
+2|2|2|2|y
+3|1| |1|x
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: hj ut ta c1 c2
+step hj: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step ta: SELECT * FROM rm_t, (SELECT x, count(*) FROM rm_o GROUP BY x) s WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step ta: <... completed>
+a|b|n|x|count
+-+-+-+-+-----
+2|2|2|2|    1
+3|1| |1|    1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: hj ut tu c1 c2
+step hj: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tu: SELECT * FROM rm_t, (SELECT x FROM rm_o UNION ALL SELECT y FROM rm_o) s WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tu: <... completed>
+a|b|n|x
+-+-+-+-
+2|2|2|2
+3|1| |1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: hj ut tj c1 c2
+step hj: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tj: SELECT * FROM rm_t, rm_o WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tj: <... completed>
+a|b|n|x| y
+-+-+-+-+--
+2|2|2|2|20
+3|1| |1|10
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: hj ut tll c1 c2
+step hj: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tll: SELECT * FROM rm_t, LATERAL (SELECT count(*) FROM rm_o WHERE x = b) s ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tll: <... completed>
+a|  b|n|count
+-+---+-+-----
+1|101|1|    1
+2|  2|2|    1
+3|  1| |    1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: hj ut tex c1 c2
+step hj: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tex: SELECT * FROM rm_t WHERE EXISTS (SELECT 1 FROM rm_o WHERE x = b) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tex: <... completed>
+a|b|n
+-+-+-
+2|2|2
+3|1| 
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: hj ut tni c1 c2
+step hj: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tni: SELECT * FROM rm_t WHERE NOT EXISTS (SELECT 1 FROM rm_o WHERE x = b + 100) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tni: <... completed>
+a|  b|n
+-+---+-
+1|101|1
+2|  2|2
+3|  1| 
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: hj ut tw c1 c2
+step hj: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tw: WITH w AS MATERIALIZED (SELECT x, y FROM rm_o) SELECT * FROM rm_t, w WHERE b = x ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tw: <... completed>
+a|b|n|x| y
+-+-+-+-+--
+2|2|2|2|20
+3|1| |1|10
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: mj ut tfq c1 c2
+step mj: SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tfq: SELECT * FROM rm_t, generate_series(1, 2) g WHERE b = g ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tfq: <... completed>
+a|b|n|g
+-+-+-+-
+2|2|2|2
+3|1| |1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: mj ut tv c1 c2
+step mj: SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tv: SELECT * FROM rm_t, (VALUES (1, 'x'), (2, 'y')) v(k, l) WHERE b = k ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tv: <... completed>
+a|b|n|k|l
+-+-+-+-+-
+2|2|2|2|y
+3|1| |1|x
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: mj ut ta c1 c2
+step mj: SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step ta: SELECT * FROM rm_t, (SELECT x, count(*) FROM rm_o GROUP BY x) s WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step ta: <... completed>
+a|b|n|x|count
+-+-+-+-+-----
+2|2|2|2|    1
+3|1| |1|    1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: mj ut tu c1 c2
+step mj: SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tu: SELECT * FROM rm_t, (SELECT x FROM rm_o UNION ALL SELECT y FROM rm_o) s WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tu: <... completed>
+a|b|n|x
+-+-+-+-
+2|2|2|2
+3|1| |1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: mj ut tj c1 c2
+step mj: SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tj: SELECT * FROM rm_t, rm_o WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tj: <... completed>
+a|b|n|x| y
+-+-+-+-+--
+2|2|2|2|20
+3|1| |1|10
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: mj ut tll c1 c2
+step mj: SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tll: SELECT * FROM rm_t, LATERAL (SELECT count(*) FROM rm_o WHERE x = b) s ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tll: <... completed>
+a|  b|n|count
+-+---+-+-----
+1|101|1|    1
+2|  2|2|    1
+3|  1| |    1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: mj ut tex c1 c2
+step mj: SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tex: SELECT * FROM rm_t WHERE EXISTS (SELECT 1 FROM rm_o WHERE x = b) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tex: <... completed>
+a|b|n
+-+-+-
+2|2|2
+3|1| 
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: mj ut tni c1 c2
+step mj: SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tni: SELECT * FROM rm_t WHERE NOT EXISTS (SELECT 1 FROM rm_o WHERE x = b + 100) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tni: <... completed>
+a|  b|n
+-+---+-
+1|101|1
+2|  2|2
+3|  1| 
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: mj ut tw c1 c2
+step mj: SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tw: WITH w AS MATERIALIZED (SELECT x, y FROM rm_o) SELECT * FROM rm_t, w WHERE b = x ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tw: <... completed>
+a|b|n|x| y
+-+-+-+-+--
+2|2|2|2|20
+3|1| |1|10
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl ut tfq c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tfq: SELECT * FROM rm_t, generate_series(1, 2) g WHERE b = g ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tfq: <... completed>
+a|b|n|g
+-+-+-+-
+2|2|2|2
+3|1| |1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl ut tv c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tv: SELECT * FROM rm_t, (VALUES (1, 'x'), (2, 'y')) v(k, l) WHERE b = k ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tv: <... completed>
+a|b|n|k|l
+-+-+-+-+-
+2|2|2|2|y
+3|1| |1|x
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl ut ta c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step ta: SELECT * FROM rm_t, (SELECT x, count(*) FROM rm_o GROUP BY x) s WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step ta: <... completed>
+a|b|n|x|count
+-+-+-+-+-----
+2|2|2|2|    1
+3|1| |1|    1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl ut tu c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tu: SELECT * FROM rm_t, (SELECT x FROM rm_o UNION ALL SELECT y FROM rm_o) s WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tu: <... completed>
+a|b|n|x
+-+-+-+-
+2|2|2|2
+3|1| |1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl ut tj c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tj: SELECT * FROM rm_t, rm_o WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tj: <... completed>
+a|b|n|x| y
+-+-+-+-+--
+2|2|2|2|20
+3|1| |1|10
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl ut tll c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tll: SELECT * FROM rm_t, LATERAL (SELECT count(*) FROM rm_o WHERE x = b) s ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tll: <... completed>
+a|  b|n|count
+-+---+-+-----
+1|101|1|    1
+2|  2|2|    1
+3|  1| |    1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl ut tex c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tex: SELECT * FROM rm_t WHERE EXISTS (SELECT 1 FROM rm_o WHERE x = b) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tex: <... completed>
+a|b|n
+-+-+-
+2|2|2
+3|1| 
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl ut tni c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tni: SELECT * FROM rm_t WHERE NOT EXISTS (SELECT 1 FROM rm_o WHERE x = b + 100) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tni: <... completed>
+a|  b|n
+-+---+-
+1|101|1
+2|  2|2
+3|  1| 
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl ut tw c1 c2
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tw: WITH w AS MATERIALIZED (SELECT x, y FROM rm_o) SELECT * FROM rm_t, w WHERE b = x ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tw: <... completed>
+a|b|n|x| y
+-+-+-+-+--
+2|2|2|2|20
+3|1| |1|10
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix ut tab c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tab: SELECT * FROM rm_t WHERE a = 1 AND b = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tab: <... completed>
+a|b|n
+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix ut tb c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tb: SELECT * FROM rm_t WHERE b = 1 ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tb: <... completed>
+a|b|n
+-+-+-
+3|1| 
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ix ut tal c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tal: SELECT * FROM rm_t AS r(k, l) WHERE k = 1 AND l = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tal: <... completed>
+k|l|n
+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix ut tj c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tj: SELECT * FROM rm_t, rm_o WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tj: <... completed>
+a|b|n|x| y
+-+-+-+-+--
+2|2|2|2|20
+3|1| |1|10
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix ut tex c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tex: SELECT * FROM rm_t WHERE EXISTS (SELECT 1 FROM rm_o WHERE x = b) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tex: <... completed>
+a|b|n
+-+-+-
+2|2|2
+3|1| 
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix ut tni c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tni: SELECT * FROM rm_t WHERE NOT EXISTS (SELECT 1 FROM rm_o WHERE x = b + 100) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tni: <... completed>
+a|  b|n
+-+---+-
+1|101|1
+2|  2|2
+3|  1| 
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix ut tnn c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tnn: SELECT * FROM rm_t WHERE b NOT IN (SELECT x + 100 FROM rm_o) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tnn: <... completed>
+a|b|n
+-+-+-
+2|2|2
+3|1| 
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix ut tll c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tll: SELECT * FROM rm_t, LATERAL (SELECT count(*) FROM rm_o WHERE x = b) s ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tll: <... completed>
+a|  b|n|count
+-+---+-+-----
+1|101|1|    1
+2|  2|2|    1
+3|  1| |    1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: un tnu c1 c2
+step un: UPDATE rm_t SET n = 7 WHERE a = 3;
+step tnu: SELECT * FROM rm_t WHERE n IS NULL FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tnu: <... completed>
+a|b|n
+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix un tnu c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step un: UPDATE rm_t SET n = 7 WHERE a = 3;
+step tnu: SELECT * FROM rm_t WHERE n IS NULL FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tnu: <... completed>
+a|b|n
+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix nl ut tj c1 c2
+step ix: SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tj: SELECT * FROM rm_t, rm_o WHERE b = x ORDER BY a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step tj: <... completed>
+a|b|n|x| y
+-+-+-+-+--
+2|2|2|2|20
+3|1| |1|10
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: bm ut tab c1 c2
+step bm: SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off;
+step ut: UPDATE rm_t SET b = b + 100 WHERE a = 1;
+step tab: SELECT * FROM rm_t WHERE a = 1 AND b = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step tab: <... completed>
+a|b|n
+-+-+-
+(0 rows)
+
+step c2: COMMIT;

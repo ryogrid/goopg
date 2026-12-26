@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -125,13 +126,16 @@ func pgProcArgOIDs(cat catalog.Catalog, r *catalog.Routine) []uint32 {
 // consulted first and the text fallback is kept only when they know nothing
 // either.
 func PGProcTypeOID(cat catalog.Catalog, spelling string, routineDB uint32) uint32 {
-	if oid, ok := pgProcPseudoTypeOIDs[strings.ToLower(strings.TrimSpace(spelling))]; ok {
+	if oid, ok := pgProcPseudoTypeOIDs[strings.TrimSpace(spelling)]; ok {
 		return oid
 	}
 	builtin := catalog.TypeNameToOID(spelling)
 	base, isArray := depTypeRef(spelling)
 	if builtin != catalog.OIDText || base == "text" || base == "" {
 		return builtin
+	}
+	if oid := RoutineTypeOID(cat, spelling); oid != 0 && oid < catalog.FirstUserOID { // TypeNameToOID does not know all, as bit[]
+		return oid
 	}
 	if oid := userTypeOID(cat, base, isArray, routineDB); oid != 0 {
 		return oid
@@ -357,7 +361,7 @@ func buildPGProcRow(cat catalog.Catalog, r *catalog.Routine, dbOid ...uint32) Ro
 		NewIntDatum(pgProcLangOID(r.Language)),                             // 5  prolang
 		NewIntDatum(cost),                                                  // 6  procost
 		NewIntDatum(rows),                                                  // 7  prorows
-		NewIntDatum(0),                                                     // 8  provariadic
+		NewIntDatum(int64(RoutineVariadicOID(cat, r))),                     // 8  provariadic
 		NewIntDatum(0),                                                     // 9  prosupport
 		NewStringDatum(kind),                                               // 10 prokind
 		NewBoolDatum(r.SecurityDefiner),                                    // 11 prosecdef
@@ -383,13 +387,35 @@ func buildPGProcRow(cat catalog.Catalog, r *catalog.Routine, dbOid ...uint32) Ro
 	}
 }
 
+// RoutineVariadicOID is pg_proc.provariadic.
+func RoutineVariadicOID(cat catalog.Catalog, r *catalog.Routine) uint32 {
+	for i, m := range r.ArgModes {
+		if m != "v" || i >= len(r.ArgTypeOIDs) {
+			continue
+		}
+		switch t := r.ArgTypeOIDs[i]; t {
+		case parsefunc.AnyArrayOID:
+			return parsefunc.AnyElementOID
+		case parsefunc.AnyCompatibleArrayOID:
+			return parsefunc.AnyCompatibleOID
+		case parsefunc.AnyOID:
+			return parsefunc.AnyOID
+		default:
+			if at := parsefunc.NewCatalog(cat).Type(t); at != nil {
+				return at.Elem
+			}
+		}
+	}
+	return 0
+}
+
 // procACLDatum is pg_proc.proacl for a user routine. M0146-0161.
 func procACLDatum(cat catalog.Catalog, r *catalog.Routine) Datum {
 	im, ok := underlyingInMemory(cat)
 	if !ok {
 		return NullDatum
 	}
-	return aclDatum(im, im.ProcACLText(r.OID, im.RoleNameForOID(r.OwnerOrDefault())))
+	return storedACLDatum(im, catalog.ObjectACLKey(r.DBOid, r.OID))
 }
 
 // pgProcArgMetaJSON serializes the Routine metadata the 30 physical columns
@@ -455,7 +481,7 @@ func mirrorProcCatalogFiles(ctx *Context) error {
 // row when OR REPLACE preserved the OID and a live row exists.
 func syncRoutineToCatalogHeap(ctx *Context, r *catalog.Routine) error {
 	rs := routineRegistry(ctx)
-	if rs == nil || ctx.Pool == nil {
+	if rs == nil || ctx.Pool == nil || isTempSchemaName(r.Schema) {
 		return nil
 	}
 	row := buildPGProcRow(ctx.Catalog, r, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
@@ -542,7 +568,7 @@ func deleteRoutineCatalogHeapRow(ctx *Context, oid uint32) error {
 		return err
 	}
 	xmax := effectiveWriterXID(ctx)
-	if err := storage.PageSetHeapTupleXmax(slot.Page(), tid.Offset, xmax); err != nil {
+	if err := setTupleDeleted(ctx, slot.Page(), tid.Offset, ht.Header, xmax); err != nil {
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
 		return err

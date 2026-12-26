@@ -1,0 +1,135 @@
+-- Assignments to parts of variables in PL/pgSQL.
+create function failing(code text) returns text language plpgsql as $$
+begin
+  execute 'do ' || quote_literal(code);
+  return 'no error';
+exception when others then return sqlstate || ' ' || sqlerrm;
+end $$;
+CREATE FUNCTION
+create type pair as (x int, y text);
+CREATE TYPE
+create type deep as (p pair, n int[], ps pair[]);
+CREATE TYPE
+create domain posints as int[] check (value[1] > 0);
+CREATE DOMAIN
+create table t (id int, a int[], c pair, d deep);
+CREATE TABLE
+do $$
+declare a int[] := '{1,2,3}'; b text[]; i int := 2; s text;
+begin
+  a[i] := 20; a[i + 2] = 40; raise notice '%', a;
+  a[2:3] := array[7, 8]; raise notice '%', a;
+  a[:i] := '{70,80}'; raise notice '%', a;
+  a[-1] := 5; raise notice '%', a;
+  b[2] := 'x "y"'; raise notice '% %', b, array_dims(b);
+  b[3] := i; b['1'] := now() is null; raise notice '%', b;
+  b[1:2] := array['p', 'q'];
+  b[a[2] - 79] := 'nested'; raise notice '%', b;
+  a := null; a[1:2] := '{1,2}'; a[1] := null; raise notice '%', a;
+  a := '{{1,2},{3,4}}'; a[2][1] := 30; raise notice '%', a;
+end $$;
+NOTICE:  {1,20,3,40}
+NOTICE:  {1,7,8,40}
+NOTICE:  {70,80,8,40}
+NOTICE:  [-1:4]={5,NULL,70,80,8,40}
+NOTICE:  [2:2]={"x \"y\""} [2:2]
+NOTICE:  {false,"x \"y\"",2}
+NOTICE:  {nested,q,2}
+NOTICE:  {NULL,2}
+NOTICE:  {{1,2},{30,4}}
+DO
+select failing($$ declare a int[]; begin a[null] := 1; end $$);
+                       failing                        
+------------------------------------------------------
+ 22004 array subscript in assignment must not be null
+(1 row)
+
+select failing($$ declare a int[] := '{{1}}'; begin a[1] := 1; end $$);
+                failing                 
+----------------------------------------
+ 2202E wrong number of array subscripts
+(1 row)
+
+select failing($$ declare a int[]; begin a[1] := 'x'; end $$);
+                     failing                      
+--------------------------------------------------
+ 22P02 invalid input syntax for type integer: "x"
+(1 row)
+
+select failing($$ declare a int; begin a[1] := 1; end $$);
+                                   failing                                    
+------------------------------------------------------------------------------
+ 42804 cannot subscript type integer because it does not support subscripting
+(1 row)
+
+select failing($$ declare a int[]; begin a[1].x := 1; end $$);
+                                             failing                                             
+-------------------------------------------------------------------------------------------------
+ 42804 cannot assign to field "x" of column "a" because its type integer is not a composite type
+(1 row)
+
+do $$
+declare d deep; p pair; ps pair[]; r record;
+begin
+  d.p.x := 1; d.n[2] := 5; d.ps[1].y := 'one'; raise notice '%', d;
+  d.p := row(3, 'three'); raise notice '% %', d, d.p;
+  p.x := 7; p.y := 'seven'; raise notice '%', p;
+  ps[1] := p; ps[2].x := 8; ps[2].y := 'eight'; raise notice '%', ps;
+  ps[1].y := null; raise notice '% %', ps, ps[1];
+  select 1 as i, '{1,2}'::int[] as arr, p as q into r;
+  r.arr[2] := 22; r.q.y := 'in record'; raise notice '% % %', r, r.arr, r.q;
+end $$;
+NOTICE:  ("(1,)",[2:2]={5},"{""(,one)""}")
+NOTICE:  ("(3,three)",[2:2]={5},"{""(,one)""}") (3,three)
+NOTICE:  (7,seven)
+NOTICE:  {"(7,seven)","(8,eight)"}
+NOTICE:  {"(7,)","(8,eight)"} (7,)
+NOTICE:  (1,"{1,22}","(7,""in record"")") {1,22} (7,"in record")
+DO
+select failing($$ declare r record; begin select 1 as i into r; r.z[1] := 2; end $$);
+              failing              
+-----------------------------------
+ 42703 record "r" has no field "z"
+(1 row)
+
+select failing($$ declare p pair; begin p.z.a := 2; end $$);
+              failing              
+-----------------------------------
+ 42703 record "p" has no field "z"
+(1 row)
+
+select failing($$ declare p deep; begin p.p.zz := 2; end $$);
+                                              failing                                              
+---------------------------------------------------------------------------------------------------
+ 42703 cannot assign to field "zz" of column "p" because there is no such column in data type pair
+(1 row)
+
+select failing($$ declare v posints := '{1}'; begin v[2] := 5; raise notice '%', v; v[1] := -1; end $$);
+NOTICE:  {1,5}
+                                 failing                                  
+--------------------------------------------------------------------------
+ 23514 value for domain posints violates check constraint "posints_check"
+(1 row)
+
+create function trg() returns trigger language plpgsql as $$
+begin
+  new.a[1] := new.id; new.c.x := new.id * 2; new.d.n[2] := 3;
+  return new;
+end $$;
+CREATE FUNCTION
+create trigger trg before insert or update on t for each row execute function trg();
+CREATE TRIGGER
+insert into t values (5, '{1,2}', '(1,a)') returning *;
+ id |   a   |   c    |       d       
+----+-------+--------+---------------
+  5 | {5,2} | (10,a) | (,[2:2]={3},)
+(1 row)
+
+INSERT 0 1
+update t set id = 6 returning *;
+ id |   a   |   c    |       d       
+----+-------+--------+---------------
+  6 | {6,2} | (12,a) | (,[2:2]={3},)
+(1 row)
+
+UPDATE 1

@@ -439,9 +439,7 @@ func TestPort_NotNullAttachPartitionStillClearsLocal(t *testing.T) {
 }
 
 // TestPort_NotNullInheritTransactionalFormAbsorbs guards M0134-0005r round 2:
-// ALTER TABLE … {NO} INHERIT issued inside an explicit transaction defers its
-// catalog mutation to COMMIT (ApplyPendingInheritanceChanges,
-// operators_ddl.go:7341, M0118-0008 alter-table-4) — that deferred path must
+// ALTER TABLE … {NO} INHERIT issued inside an explicit transaction must
 // run the SAME mergeNotNullOnAttach/unmergeNotNullOnDetach absorption as the
 // immediate (autocommit) path exercised by
 // TestPort_NotNullInheritAbsorbsButKeepsLocal /

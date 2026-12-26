@@ -1,0 +1,202 @@
+-- void is not NULL, but for a function in SQL; a set of void has no rows
+select pg_sleep(0) is null, pg_typeof(pg_sleep(0)), pg_sleep(0)::text = '', length(pg_sleep(0)::text);
+ ?column? | pg_typeof | ?column? | length 
+----------+-----------+----------+--------
+ f        | void      | t        |      0
+(1 row)
+
+create table t(i int);
+CREATE TABLE
+create function v1() returns void language sql as 'insert into t values (1)';
+CREATE FUNCTION
+create function v2() returns void language plpgsql as $$ begin insert into t values (2); end $$;
+CREATE FUNCTION
+create function v3() returns void language plpgsql as $$ begin return; end $$;
+CREATE FUNCTION
+create function v4() returns void language sql as 'select null::int';
+CREATE FUNCTION
+create function v5() returns void language sql as 'select 1 where false';
+CREATE FUNCTION
+create function v6() returns void language sql as '';
+CREATE FUNCTION
+create function v7() returns setof void language sql as 'select v2()';
+CREATE FUNCTION
+create function v8() returns void strict language plpgsql as $$ begin end $$;
+CREATE FUNCTION
+create function v9(int) returns void strict language plpgsql as $$ begin end $$;
+CREATE FUNCTION
+create function v10() returns void language sql as 'select v2()';
+CREATE FUNCTION
+create function v11() returns void language sql stable as 'select v3()';
+CREATE FUNCTION
+create procedure p1() language plpgsql as $$ begin end $$;
+CREATE PROCEDURE
+select v1() is null as v1, v2() is null as v2, v3() is null as v3, v4() is null as v4, v5() is null as v5, v6() is null as v6, v8() is null as v8, v9(1) is null as v9, v9(null) is null as v9n, v10() is null as v10, v11() is null as v11;
+ v1 | v2 | v3 | v4 | v5 | v6 | v8 | v9 | v9n | v10 | v11 
+----+----+----+----+----+----+----+----+-----+-----+-----
+ t  | f  | f  | t  | t  | t  | f  | f  | t   | f   | t
+(1 row)
+
+select v7() is null; select * from v7(); select * from v2(); select v2(), v1(), v4(); select v2()::text = '';
+ ?column? 
+----------
+(0 rows)
+
+ v7 
+----
+(0 rows)
+
+ v2 
+----
+ 
+(1 row)
+
+ v2 | v1 | v4 
+----+----+----
+    |    | 
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+select count(v1()), count(v2()), count(v4()), count(pg_sleep(0));
+ count | count | count | count 
+-------+-------+-------+-------
+     0 |     1 |     0 |     1
+(1 row)
+
+select row(v2(), v1(), 1); select x, x is null from v2() x; select array_agg(x::text) from v2() x;
+   row   
+---------
+ ("",,1)
+(1 row)
+
+ x | ?column? 
+---+----------
+   | f
+(1 row)
+
+ array_agg 
+-----------
+ {""}
+(1 row)
+
+select coalesce(v2()::text, 'null'), case when v2() is null then 1 else 2 end;
+ coalesce | case 
+----------+------
+          |    2
+(1 row)
+
+do $$ declare x text; r record; begin x := v2(); raise notice '[%] %', x, x is null; select v2() as a into r; raise notice '% %', r, r.a is null; perform v2(); raise notice '%', found; execute 'select v1()' into x; raise notice '%', x is null; end $$;
+NOTICE:  [] f
+NOTICE:  ("") f
+NOTICE:  t
+NOTICE:  t
+DO
+select pg_advisory_unlock_all() is null, pg_advisory_lock(1) is null, setseed(0.5) is null, pg_notify('a','b') is null, pg_advisory_xact_lock(2) is null, pg_stat_reset() is null, pg_stat_clear_snapshot() is null, pg_stat_reset_shared('io') is null, pg_stat_force_next_flush() is null;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+----------+----------+----------
+ f        | f        | f        | f        | f        | f        | f        | f        | f
+(1 row)
+
+begin; select txid_current() > 0; select pg_advisory_lock_shared(3) is null, pg_advisory_xact_lock_shared(4) is null; commit;
+BEGIN
+ ?column? 
+----------
+ t
+(1 row)
+
+ ?column? | ?column? 
+----------+----------
+ f        | f
+(1 row)
+
+COMMIT
+select pg_sleep_for('0 s') is null, pg_sleep_until(now()) is null;
+ ?column? | ?column? 
+----------+----------
+ f        | f
+(1 row)
+
+create view vv as select v2() as a; select a is null from vv; select v2() is not null and true from t limit 1; table t; 
+ERROR:  column "a" has pseudo-type void
+ERROR:  relation "vv" does not exist
+LINE 1: select a is null from vv;
+                              ^
+ ?column? 
+----------
+ t
+(1 row)
+
+ i 
+---
+ 1
+ 2
+ 2
+ 2
+ 2
+ 2
+ 2
+ 1
+ 2
+ 1
+ 2
+ 2
+ 1
+ 2
+ 2
+ 2
+ 2
+ 2
+ 2
+ 2
+ 1
+ 2
+(22 rows)
+
+drop view vv; drop procedure p1; drop function v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11; drop table t;
+ERROR:  view "vv" does not exist
+DROP PROCEDURE
+DROP FUNCTION
+DROP TABLE
+select pg_sleep_for('0.02 s') is null, pg_sleep_until(clock_timestamp()+'0.02 s') is null, pg_sleep_for(null) is null; select clock_timestamp() - now() > '0.03 s'\; select 1; select extract(year from date '2020-1-1'); select pg_sleep_for('0.01 s'::interval), pg_sleep_until('2000-1-1');
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ f        | f        | t
+(1 row)
+
+ ?column? 
+----------
+ f
+(1 row)
+
+ ?column? 
+----------
+        1
+(1 row)
+
+ extract 
+---------
+    2020
+(1 row)
+
+ pg_sleep_for | pg_sleep_until 
+--------------+----------------
+              | 
+(1 row)
+
+begin; select pg_sleep_for('30 milliseconds'); select statement_timestamp() - now() between '25 ms' and '1 s'; commit;
+BEGIN
+ pg_sleep_for 
+--------------
+ 
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+COMMIT

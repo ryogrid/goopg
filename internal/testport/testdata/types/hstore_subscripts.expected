@@ -1,0 +1,122 @@
+-- Subscripts of hstore, and arrays of it.
+create extension hstore;
+CREATE EXTENSION
+create type ch as (n int, h hstore);
+CREATE TYPE
+create domain dh as hstore check (value ? 'a');
+CREATE DOMAIN
+create table ts (id int, h hstore, c ch, d dh, a hstore[]);
+CREATE TABLE
+insert into ts (id, h['x'], h['y'], c.h['q']) values (1, 'one', null, 'deep');
+INSERT 0 1
+insert into ts (id, h, d) values (2, 'a=>1', 'a=>5');
+INSERT 0 1
+select * from ts order by id;
+ id |           h           |          c           |    d     | a 
+----+-----------------------+----------------------+----------+---
+  1 | "x"=>"one", "y"=>NULL | (,"""q""=>""deep""") |          | 
+  2 | "a"=>"1"              |                      | "a"=>"5" | 
+(2 rows)
+
+update ts set h['new'] = id, h['x'] = upper(h['x']), c.h['z'] = 'zz' where id = 1;
+UPDATE 1
+update ts set d['a'] = 'six', d['b'] = 7::text where id = 2;
+UPDATE 1
+update ts set h[null] = 'a';
+ERROR:  hstore subscript in assignment must not be null
+update ts set h['a']['b'] = 'a';
+ERROR:  hstore allows only one subscript
+update ts set h['a':'b'] = 'a';
+ERROR:  hstore allows only one subscript
+update ts set h['a'] = 5.5, h[1] = true where id = 2;
+UPDATE 1
+update ts set h['a'] = array[1];
+UPDATE 2
+update ts set h[array['a']] = 'x';
+UPDATE 2
+select * from ts order by id;
+ id |                             h                             |                  c                  |          d           | a 
+----+-----------------------------------------------------------+-------------------------------------+----------------------+---
+  1 | "a"=>"{1}", "x"=>"ONE", "y"=>NULL, "new"=>"1", "{a}"=>"x" | (,"""q""=>""deep"", ""z""=>""zz""") |                      | 
+  2 | "1"=>"true", "a"=>"{1}", "{a}"=>"x"                       |                                     | "a"=>"six", "b"=>"7" | 
+(2 rows)
+
+select h['a'], (h)['x'], h[1], h['a'::varchar], h[null], (c).h['q'], d['b'], ('k=>v'::hstore)['k'] from ts order by id;
+  h  |  h  |  h   |  h  | h |  h   | d | hstore 
+-----+-----+------+-----+---+------+---+--------
+ {1} | ONE |      | {1} |   | deep |   | v
+ {1} |     | true | {1} |   |      | 7 | v
+(2 rows)
+
+select h['a'] || '!' as x, pg_typeof(h['a']) from ts where h['x'] is not null or h['a'] = '5.5' order by h['x'];
+  x   | pg_typeof 
+------+-----------
+ {1}! | text
+(1 row)
+
+explain (costs off, verbose) select h['a'] from ts where h['a'] = '5.5';
+                QUERY PLAN                 
+-------------------------------------------
+ Seq Scan on public.ts
+   Output: h['a'::text]
+   Filter: (ts.h['a'::text] = '5.5'::text)
+(3 rows)
+
+create view vts as select id, h['a'] as v, h['x'] from ts;
+CREATE VIEW
+select * from vts order by id;
+ id |  v  |  h  
+----+-----+-----
+  1 | {1} | ONE
+  2 | {1} | 
+(2 rows)
+
+select h['a'][1] from ts;
+ERROR:  hstore allows only one subscript
+select h[2:3] from ts;
+ERROR:  hstore allows only one subscript
+select h[:] from ts;
+ERROR:  hstore allows only one subscript
+do $$ declare h hstore := 'a=>1'; k text := 'b'; n text; r ts; begin
+  h['b'] := 'two'; h[k || 'c'] := null; n := h[k]; raise notice '% % %', h, n, h['a'];
+  select * into r from ts where id = 1; r.h['x'] := 'plpgsql'; raise notice '%', r.h;
+  if h['a'] = '1' then raise notice 'yes'; end if;
+end $$;
+NOTICE:  "a"=>"1", "b"=>"two", "bc"=>NULL two 1
+NOTICE:  "a"=>"{1}", "x"=>"plpgsql", "y"=>NULL, "new"=>"1", "{a}"=>"x"
+NOTICE:  yes
+DO
+do $$ declare h hstore; begin h['b'] := 1; raise notice '%', h; h[null] := 1; end $$;
+NOTICE:  "b"=>"1"
+ERROR:  hstore subscript in assignment must not be null
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+create table th (h hstore, a hstore[]);
+CREATE TABLE
+insert into th values ('b=>1,a=>2', '{b=b}');
+ERROR:  syntax error in hstore, near "b" at position 2
+LINE 1: insert into th values ('b=>1,a=>2', '{b=b}');
+                                            ^
+insert into th values ('b=>1,a=>2', '{"b=>1,a=>2"}');
+INSERT 0 1
+copy th from stdin;
+ERROR:  syntax error in hstore, near "b" at position 2
+CONTEXT:  COPY th, line 1, column a: "{b=b}"
+copy th from stdin;
+COPY 1
+select * from th;
+         h          |                       a                       
+--------------------+-----------------------------------------------
+ "a"=>"2", "b"=>"1" | {"\"a\"=>\"2\", \"b\"=>\"1\""}
+ "a"=>"1", "b"=>"1" | {"\"a\"=>\"2\", \"b\"=>\"1\"","\"b\"=>\"c\""}
+(2 rows)
+
+select a[1] = 'a=>2,b=>1', a[1] -> 'b', a = array['a=>2,b=>1'::hstore] from th;
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ t        | 1        | t
+ t        | 1        | f
+(2 rows)
+
+copy th to stdout;
+"a"=>"2", "b"=>"1"	{"\\"a\\"=>\\"2\\", \\"b\\"=>\\"1\\""}
+"a"=>"1", "b"=>"1"	{"\\"a\\"=>\\"2\\", \\"b\\"=>\\"1\\"","\\"b\\"=>\\"c\\""}

@@ -42,7 +42,7 @@ func TestDecodeRowIntoMctxPGTupleUsesMissingValueForFastDefault(t *testing.T) {
 // TestDecodeRowIntoMctxPGTupleNoMissingValueDecodesNullForTrailing pins
 // the back-compat branch: when the new column has no MissingValue (added
 // via plain `ALTER TABLE ADD COLUMN col TYPE` with no DEFAULT, or with a
-// non-constant DEFAULT that constDefaultDatum couldn't evaluate), the
+// non-constant DEFAULT that cannot be stored), the
 // decoder must continue to emit NullDatum for trailing missing columns.
 func TestDecodeRowIntoMctxPGTupleNoMissingValueDecodesNullForTrailing(t *testing.T) {
 	cols := []catalog.Column{
@@ -62,41 +62,48 @@ func TestDecodeRowIntoMctxPGTupleNoMissingValueDecodesNullForTrailing(t *testing
 	}
 }
 
-// TestConstDefaultDatumLiteralCases pins the constant-default evaluator
-// across the literal shapes regress / TPC-H actually exercise.
-func TestConstDefaultDatumLiteralCases(t *testing.T) {
+// TestAddedDefaultLiteralCases pins what a literal DEFAULT gives the existing
+// rows of ALTER TABLE ... ADD COLUMN, for the shapes regress / TPC-H use.
+func TestAddedDefaultLiteralCases(t *testing.T) {
 	int8Type := catalog.Type{Name: "int8"}
 	textType := catalog.Type{Name: "text"}
 	numericType := catalog.Type{Name: "numeric"}
 	boolType := catalog.Type{Name: "bool"}
 
 	cases := []struct {
-		name   string
-		expr   parser.Expr
-		typ    catalog.Type
-		wantOK bool
-		check  func(d Datum) bool
+		name  string
+		expr  parser.Expr
+		typ   catalog.Type
+		check func(d Datum) bool
 	}{
-		{"int literal -> int8", &parser.IntegerConst{Value: 99}, int8Type, true,
+		{"int literal -> int8", &parser.IntegerConst{Value: 99}, int8Type,
 			func(d Datum) bool { return d.Kind == KindInt && d.Int == 99 }},
-		{"negative int -> int8", &parser.UnaryOp{Op: parser.OpUnaryNeg, Operand: &parser.IntegerConst{Value: 5}}, int8Type, true,
+		{"negative int -> int8", &parser.UnaryOp{Op: parser.OpUnaryNeg, Operand: &parser.IntegerConst{Value: 5}}, int8Type,
 			func(d Datum) bool { return d.Kind == KindInt && d.Int == -5 }},
-		{"string literal -> text", &parser.StringConst{Value: "hi"}, textType, true,
+		{"string literal -> text", &parser.StringConst{Value: "hi"}, textType,
 			func(d Datum) bool { return d.Kind == KindString && d.StringValue() == "hi" }},
-		{"bool true", &parser.BooleanConst{Value: true}, boolType, true,
+		{"bool true", &parser.BooleanConst{Value: true}, boolType,
 			func(d Datum) bool { return d.Kind == KindBool && d.BoolValue() }},
-		{"null", &parser.NullConst{}, int8Type, true, func(d Datum) bool { return d.IsNull() }},
-		{"decimal numeric", &parser.NumericConst{Value: "12.34"}, numericType, true,
+		{"null", &parser.NullConst{}, int8Type, func(d Datum) bool { return d.IsNull() }},
+		{"decimal numeric", &parser.NumericConst{Value: "12.34"}, numericType,
 			func(d Datum) bool { return d.Kind == KindNumeric && d.Int == 1234 && d.Scale == 2 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := constDefaultDatum(tc.expr, tc.typ)
-			if ok != tc.wantOK {
-				t.Fatalf("ok=%v want %v", ok, tc.wantOK)
+			o := &ddlOp{ctx: &Context{Catalog: catalog.NewInMemory()}}
+			add := &addedColumn{col: catalog.Column{Name: "c", Type: tc.typ, DefaultExpr: tc.expr}}
+			if err := o.resolveAddedDefault(add); err != nil {
+				t.Fatal(err)
 			}
-			if !ok {
-				return
+			if !add.once {
+				t.Fatal("a literal would rewrite the table")
+			}
+			got := add.value
+			if !got.IsNull() {
+				var ok bool
+				if got, ok = storableMissingValue(tc.typ, got); !ok {
+					t.Fatalf("%+v cannot be stored", add.value)
+				}
 			}
 			if !tc.check(got) {
 				t.Fatalf("unexpected datum %+v", got)

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
@@ -77,9 +78,8 @@ func uniqueCheckDeferToCommit(ctx *Context, idx *catalog.Index) bool {
 	if !ok {
 		return idx.InitiallyDeferred
 	}
-	// Outside a transaction block the statement's end is the COMMIT: nothing
-	// runs the queued checks after it. M0149-0124.
-	if !sess.InExplicitTransaction() {
+	// Nothing else runs the queued checks after the statement. M0149-0124.
+	if !ctx.defersChecks() {
 		return false
 	}
 	// M0134-0005g: SET CONSTRAINTS <name> DEFERRED keys BasicSession's
@@ -102,7 +102,7 @@ func uniqueCheckDeferToCommit(ctx *Context, idx *catalog.Index) bool {
 	}
 	cur := idx
 	for i := 0; i < maxPartitionParentWalk && cur.PartitionParentOID != 0; i++ {
-		parent, ok := im.LookupIndexByOID(cur.PartitionParentOID)
+		parent, ok := im.LookupIndexByOID(cur.PartitionParentOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !ok {
 			break
 		}
@@ -215,6 +215,46 @@ func RunStmtEndDeferredUniqueChecks(ctx *Context, sess *BasicSession) error {
 	return runAllDeferredUniqueChecks(ctx, checks)
 }
 
+// QueuedUniqueChecks is the number of unique checks that wait.
+func (ctx *Context) QueuedUniqueChecks() int {
+	if s, ok := ctx.Session.(*BasicSession); ok {
+		return len(s.deferredUniqChecks)
+	}
+	return 0
+}
+
+// CheckQueuedUnique is RunStmtEndDeferredUniqueChecks for a statement inside a function,
+// which found the first from checks in the queue.
+func (ctx *Context) CheckQueuedUnique(from int) error {
+	s, ok := ctx.Session.(*BasicSession)
+	if !ok || !ctx.hasStmtEndUnique(&from) || ctx.Pool == nil {
+		return nil
+	}
+	before := slices.Clip(s.deferredUniqChecks[:from])
+	s.deferredUniqChecks = slices.Clone(s.deferredUniqChecks[from:])
+	checks := s.TakeDeferredUniqueChecksStmtEnd()
+	s.deferredUniqChecks = append(before, s.deferredUniqChecks...)
+	if len(checks) == 0 {
+		return nil
+	}
+	return runAllDeferredUniqueChecks(ctx, checks)
+}
+
+// hasStmtEndUnique reports whether a check from *from on belongs to the end of the
+// statement, not to COMMIT. It moves *from over those that belong to COMMIT.
+func (ctx *Context) hasStmtEndUnique(from *int) bool {
+	s, ok := ctx.Session.(*BasicSession)
+	if !ok {
+		return false
+	}
+	for ; *from < len(s.deferredUniqChecks); *from++ {
+		if !s.deferredUniqChecks[*from].DeferToCommit {
+			return true
+		}
+	}
+	return false
+}
+
 // runAllDeferredUniqueChecks re-probes every queued deferred UNIQUE/PK key.
 func runAllDeferredUniqueChecks(ctx *Context, checks []DeferredUniqueCheck) error {
 	if len(checks) == 0 {
@@ -247,12 +287,12 @@ func runAllDeferredUniqueChecks(ctx *Context, checks []DeferredUniqueCheck) erro
 		if c.NNDKeyCols != nil {
 			// NULLS NOT DISTINCT candidate with NULL key column(s): no btree key,
 			// so re-scan the heap for its NULL pattern. 0119-0004-deferred-unique-nnd.
-			if err := waitForKeyHolders(ctx, 0, func() error { return recheckDeferredNNDUniqueKey(ctx, tbl, idx, c.NNDKeyCols, c.Detail) }); err != nil {
+			if err := waitForKeyHolders(ctx, func() error { return recheckDeferredNNDUniqueKey(ctx, tbl, idx, c.NNDKeyCols, c.Detail) }); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := waitForKeyHolders(ctx, 0, func() error { return recheckDeferredUniqueKey(ctx, tbl, idx, c.Key, c.Detail) }); err != nil {
+		if err := waitForKeyHolders(ctx, func() error { return recheckDeferredUniqueKey(ctx, tbl, idx, c.Key, c.Detail) }); err != nil {
 			return err
 		}
 	}
@@ -285,14 +325,17 @@ func recheckDeferredNNDUniqueKey(ctx *Context, tbl *catalog.Table, idx *catalog.
 			candKey:  nc.Key,
 		})
 	}
-	count, _ := scanNNDLiveMatches(ctx, tbl, rel, keyCols, 2)
+	count, _, err := scanNNDLiveMatches(ctx, tbl, rel, keyCols, 2)
+	if err != nil {
+		return err
+	}
 	if count >= 2 {
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23505",
 			Pos:     0,
 			Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
 			Detail:  detail,
-		}
+		}).aboutConstraint(tbl, idx.Name)
 	}
 	return nil
 }
@@ -328,14 +371,14 @@ func indexByNameOnTable(ctx *Context, tbl *catalog.Table, name string) *catalog.
 // duplicate as still live. A tuple with no HOT successor (isChainTailCTID) or
 // no successor at all IS the tail. Reuses isChainTailCTID for the "no
 // successor" test and maxCTIDChainWalk as the loop bound, and mirrors
-// epqFollowChainFull's per-hop traversal shape (Pin/RLock/copy/RUnlock/Unpin,
+// rowTarget.settle's per-hop traversal shape (Pin/RLock/copy/RUnlock/Unpin,
 // one page pinned at a time) — but WITHOUT its predicate/snapshot evaluation,
 // since this recheck needs only isLiveForUniqueCheck on the resolved tuple's
 // Xmin/Xmax, not full MVCC visibility. Defensive: bounded by maxCTIDChainWalk,
 // and on a missing/unreadable hop or chain exhaustion it falls back to the last
 // tuple it did resolve (never panics, never loops forever); ok is false only
 // when even the starting pointer could not be fetched.
-func resolveDeferredUniqueChainTail(ctx *Context, rel storage.RelFileNode, ptr storage.ItemPointer) (tailPtr storage.ItemPointer, tuple storage.HeapTuple, ok bool) {
+func resolveDeferredUniqueChainTail(ctx *Context, rel storage.RelFileNode, ptr storage.ItemPointer) (tailPtr storage.ItemPointer, tuple storage.HeapTuple, ok bool, err error) {
 	curBlk, curSlot := ptr.Block, ptr.Offset
 	var lastTup storage.HeapTuple
 	var lastPtr storage.ItemPointer
@@ -343,14 +386,14 @@ func resolveDeferredUniqueChainTail(ctx *Context, rel storage.RelFileNode, ptr s
 	for i := 0; i < maxCTIDChainWalk; i++ {
 		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: curBlk})
 		if perr != nil {
-			return lastPtr, lastTup, haveLast
+			return lastPtr, lastTup, haveLast, perr
 		}
 		slot.RLock()
 		tup, terr := storage.PageGetHeapTuple(slot.Page(), curSlot)
 		slot.RUnlock()
 		ctx.Pool.Unpin(slot)
 		if terr != nil {
-			return lastPtr, lastTup, haveLast
+			return lastPtr, lastTup, haveLast, nil
 		}
 		curPtr := storage.ItemPointer{Block: curBlk, Offset: curSlot}
 		lastTup, lastPtr, haveLast = tup, curPtr, true
@@ -358,10 +401,10 @@ func resolveDeferredUniqueChainTail(ctx *Context, rel storage.RelFileNode, ptr s
 			// Sentinel — no live successor reachable through this chain;
 			// judge the sentinel-bearing tuple itself (it is dead: xmax was
 			// stamped by the move).
-			return curPtr, tup, true
+			return curPtr, tup, true, nil
 		}
 		if isChainTailCTID(tup.Header.CTID, curBlk, curSlot) {
-			return curPtr, tup, true
+			return curPtr, tup, true, nil
 		}
 		if !tup.Header.IsHotUpdated() {
 			// A successor is stamped, but this link is NOT a HOT link (a
@@ -370,13 +413,13 @@ func resolveDeferredUniqueChainTail(ctx *Context, rel storage.RelFileNode, ptr s
 			// key-changing/non-HOT update clears it — PageStampUpdatedOldTuple
 			// / PageApplyHeapUpdateOldRedo). The successor already has its own
 			// separate index entry; stop here and judge THIS tuple.
-			return curPtr, tup, true
+			return curPtr, tup, true, nil
 		}
 		curBlk, curSlot = tup.Header.CTID.Block, tup.Header.CTID.Offset
 	}
 	// Chain walk exhausted (corruption backstop) — judge the last tuple
 	// resolved rather than looping forever.
-	return lastPtr, lastTup, haveLast
+	return lastPtr, lastTup, haveLast, nil
 }
 
 // recheckDeferredUniqueKey scans the index for key and counts the distinct live
@@ -404,10 +447,10 @@ func recheckDeferredUniqueKey(ctx *Context, tbl *catalog.Table, idx *catalog.Ind
 	// hazard, different call site.
 	seen := make(map[storage.ItemPointer]struct{})
 	live := 0
-	_ = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
-		tailPtr, tuple, ok := resolveDeferredUniqueChainTail(ctx, rel, ptr)
-		if !ok {
-			return true, nil
+	err = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
+		tailPtr, tuple, ok, err := resolveDeferredUniqueChainTail(ctx, rel, ptr)
+		if err != nil || !ok {
+			return err == nil, err
 		}
 		if _, dup := seen[tailPtr]; dup {
 			return true, nil
@@ -419,13 +462,16 @@ func recheckDeferredUniqueKey(ctx *Context, tbl *catalog.Table, idx *catalog.Ind
 		}
 		return true, nil
 	})
+	if err != nil {
+		return err
+	}
 	if live >= 2 {
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23505",
 			Pos:     0,
 			Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
 			Detail:  detail,
-		}
+		}).aboutConstraint(tbl, idx.Name)
 	}
 	return nil
 }

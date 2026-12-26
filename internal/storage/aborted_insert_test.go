@@ -3,8 +3,8 @@ package storage
 import "testing"
 
 // TestAbortedInsertIsDeadNotFrozen: a tuple whose inserter rolled back is
-// pruned whatever the horizon, and neither freezing nor the all-visible test
-// takes an xmin that is not known to have committed. P0-E15.
+// pruned whatever the horizon, and the all-visible test does not take an xmin
+// that is not known to have committed. P0-E15.
 func TestAbortedInsertIsDeadNotFrozen(t *testing.T) {
 	savedC, savedA := XidCommitted, XidAborted
 	defer func() { XidCommitted, XidAborted = savedC, savedA }()
@@ -31,7 +31,7 @@ func TestAbortedInsertIsDeadNotFrozen(t *testing.T) {
 		dead, live            int
 		allVisible, allFrozen bool
 	}{
-		{"committed", []TransactionID{committed}, 100, 0, 1, true, true},
+		{"committed", []TransactionID{committed}, 100, 0, 1, true, false},
 		{"frozen", []TransactionID{FrozenTransactionID}, 100, 0, 1, true, true},
 		{"aborted", []TransactionID{committed, aborted}, 100, 1, 1, false, false},
 		{"aborted, above the horizon", []TransactionID{aborted}, 5, 1, 0, false, false},
@@ -42,16 +42,7 @@ func TestAbortedInsertIsDeadNotFrozen(t *testing.T) {
 		if err != nil || len(res.Dead) != tc.dead || live != tc.live || res.ConflictHorizon != InvalidTransactionID {
 			t.Errorf("%s: prune = %+v, live %d, %v; want %d dead, %d live", tc.name, res, live, err, tc.dead, tc.live)
 		}
-		fs, err := PageFreezeOldTuples(p, 100)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for s := uint16(1); int(s) <= len(tc.xmins); s++ {
-			if ht, err := PageGetHeapTuple(p, s); err == nil && tc.xmins[s-1] != committed && tc.xmins[s-1] != ht.Header.Xmin {
-				t.Errorf("%s: xmin %d was frozen (%+v)", tc.name, tc.xmins[s-1], fs)
-			}
-		}
-		if v, f := PageAllVisible(p, 100), PageAllFrozen(p, 100); v != tc.allVisible || f != tc.allFrozen {
+		if v, f := PageAllVisible(p, 100), PageAllFrozen(p); v != tc.allVisible || f != tc.allFrozen {
 			t.Errorf("%s: all-visible %v, all-frozen %v; want %v, %v", tc.name, v, f, tc.allVisible, tc.allFrozen)
 		}
 	}

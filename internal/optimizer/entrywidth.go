@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -57,7 +56,7 @@ func buildAvgVarBytes(build *Path, retained Schema) float64 {
 	}
 	var sum float64
 	for _, c := range retained {
-		w, ok := widths[strings.ToLower(c.Name)]
+		w, ok := widths[c.Name]
 		if !ok {
 			// A column the relation's statistics do not describe: a
 			// computed Project target, a subquery output, a name a union
@@ -87,7 +86,7 @@ func tableColVarBytes(tbl *catalog.Table) map[string]float64 {
 	}
 	m := make(map[string]float64, n)
 	for i := 0; i < n; i++ {
-		m[strings.ToLower(tbl.Columns[i].Name)] = tbl.Stats.Columns[i].AvgWidth
+		m[tbl.Columns[i].Name] = tbl.Stats.Columns[i].AvgWidth
 	}
 	return m
 }

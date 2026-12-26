@@ -1,0 +1,18 @@
+set timezone = 'UTC';
+create table tl(a int, u uuid, t interval, n inet, m macaddr, b bytea, ts timestamptz, x tid, o oid, p point, mo money, bi bit(3), c "char", nm name, ti time);
+explain (costs off) select * from tl where ctid in ('(0,3)','(0,1)');
+explain (costs off) select * from tl where u in ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000002');
+explain (costs off) select * from tl where t in ('1 day','2 days');
+explain (costs off) select * from tl where n in ('1.2.3.4','::1');
+explain (costs off) select * from tl where m in ('08:00:2b:01:02:03','08:00:2b:01:02:04');
+explain (costs off) select * from tl where b in ('\x01','\x02');
+explain (costs off) select * from tl where x in ('(0,3)','(0,1)');
+explain (costs off) select * from tl where o in (1,2);
+explain (costs off) select * from tl where mo in ('1','2');
+explain (costs off) select * from tl where bi in ('101','111');
+explain (costs off) select * from tl where c in ('a','b');
+explain (costs off) select * from tl where nm in ('a','b');
+explain (costs off) select * from tl where ti in ('01:00','02:00');
+explain (costs off) select * from tl where ts in ('2020-01-01 00:00+00','2020-01-02 00:00+00');
+explain (costs off) select * from tl where ts not in ('2020-01-01 00:00+00',null);
+explain (costs off) select * from tl where c in ('a','{');

@@ -1,16 +1,17 @@
 package optimizer
 
 import (
+	"slices"
+	"errors"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/analyzer"
 )
 
 // jointreepullup.go — M0145-0003: sublink pull-up into the jointree
-// problem, the jointree pipeline's replacement for the chain-splice
-// route the legacy pipeline takes through unnest.go + the seam's
-// semi/anti link extraction.
+// problem. It is the only conversion of EXISTS and IN.
 //
 // This is `pull_up_sublinks` (postgres/src/backend/optimizer/plan/
 // subselect.c), not `pull_up_subqueries`: a WHERE-clause sublink whose
@@ -22,9 +23,7 @@ import (
 // of one problem — the leaf entries exist by CONSTRUCTION (bindings +
 // scans appended by the same pass that numbers them), not by
 // decomposing a finished plan tree whose leaf/spans relationship can
-// disagree with the walk. That is the difference the task statement
-// draws against the seam's synthetic-leaf splice: there is no
-// walk/decompose mismatch to decline on.
+// disagree with the walk.
 //
 // What this file produces is coordinate-agnostic bound material
 // (`jtPullup`): body leaf scans, body-local bound quals, and the
@@ -40,9 +39,7 @@ import (
 // relInfo estimation, `planJoinlistSearch`) runs unchanged.
 //
 // Decline posture: every check here fails CLOSED. A sublink that is
-// not pulled keeps its already-planned body and is processed by the
-// same machinery as today (post-search `unnestSubqueriesInPlan`, or
-// the SubPlan eval path) — a decline can only cost an optimisation,
+// not pulled keeps its already-planned body and stays a SubPlan — a decline can only cost an optimisation,
 // never change a result.
 
 // jtPullup records the WHERE-clause sublinks the jointree pipeline
@@ -71,6 +68,12 @@ type jtPullup struct {
 	// conjuncts stay in the predicate and the legacy tail handles
 	// them exactly as before.
 	pulled map[Expr]bool
+	// onPulled has the bodies of the sublinks in ON clauses of outer joins.
+	onPulled map[*parser.SelectStmt]bool
+	// scopes are the relations below the outer join for the conditions of these.
+	scopes map[Expr]RelSet
+	// places gets the place of the conditions of the bodies.
+	places qualPlaces
 	// base is the leaf-item index of the first pulled leaf — the
 	// joinlist's relation count at pull-up time, when the bodies'
 	// leaf items were appended to ctx.joinlist (M0145-0005 slice 2).
@@ -81,7 +84,20 @@ type jtPullup struct {
 	// sum of len(bodies[i].leafScans). Pulled leaves occupy the
 	// problem positions [base, base+nLeaves), in body order.
 	nLeaves int
+	// refused is the body classifyPulledQuals could not place, nil if it
+	// placed all or failed for another reason.
+	refused *jtPulledBody
 }
+
+// pullupMode is how pullUpSublinksIntoJointree treats one sublink. The search
+// starts with pullupFlat and goes down when it cannot place a body.
+type pullupMode uint8
+
+const (
+	pullupFlat    pullupMode = iota // the body's relations become leaves
+	pullupDerived                   // the body becomes one leaf
+	pullupKeep                      // the sublink stays a SubPlan
+)
 
 // jtPulledBody is one pulled sublink's bound material in BODY-LOCAL
 // coordinates. The leaf scans are the nodes planFromItem produced for
@@ -142,8 +158,7 @@ type jtPulledBody struct {
 	// from 1 like the outer query does, so without it a self-correlated
 	// EXISTS put two SourceTableIdx=1 tables in one plan and EXPLAIN
 	// (explain_names.go, first-wins per SourceTableIdx) printed
-	// `t1.a = t1.a`. The legacy unnest applies the same shift through
-	// remapSourceTableIdx.
+	// `t1.a = t1.a`.
 	srcOffset int16
 	// parent is the body this one was pulled out of, nil for a top-level
 	// body. It gives a nested body's Level-1 outer references a coordinate
@@ -175,6 +190,26 @@ type jtPulledBody struct {
 	// (`subqueryOutputIsUnique`), which the join selectivity reads through
 	// baseRelInfo.subqueryUniqueOutput (M0145-0008ab).
 	uniqueOutput bool
+	// lateral marks a derived body that reads columns of this statement. Its
+	// leaf is joined only as the inner side of a nested loop whose outer side
+	// has them (PG's LATERAL subquery RTE).
+	lateral bool
+	// scope is the FROM list of the pulled up subquery whose WHERE clause has the
+	// sublink, 0 for that of the statement.
+	scope RelSet
+	// query is that subquery.
+	query *parser.SelectStmt
+	// side is the side of an outer join whose ON clause has the sublink, 0 if there
+	// is none.
+	side RelSet
+	// opaque marks the leaves that are no scan of a relation, by leaf.
+	opaque []bool
+	// subquery is the sublink's body, the key of resolveContext.pullupModes.
+	subquery *parser.SelectStmt
+}
+
+func (pb *jtPulledBody) leafIsOpaque(k int) bool {
+	return pb.derived || k < len(pb.opaque) && pb.opaque[k]
 }
 
 // maxPulledSublinkDepth bounds the nested pull-up recursion. PG has no
@@ -182,6 +217,100 @@ type jtPulledBody struct {
 // is capped (`maxSearchRels`), so an unbounded nest builds a problem the seam
 // then declines wholesale.
 const maxPulledSublinkDepth = 3
+
+// takeInnerOnSublinks takes the conjuncts that the pull-up can turn into joins out
+// of the ON clauses of inner joins that no outer join can null-extend: they are
+// conditions of WHERE (pull_up_sublinks_jointree_recurse, JOIN_INNER). Each keeps
+// the tables that its ON clause sees.
+func takeInnerOnSublinks(n Node, at int, ctx *resolveContext) []Expr {
+	j, ok := n.(*Join)
+	if !ok {
+		return nil
+	}
+	var out []Expr
+	right := at + len(j.Left.Output())
+	switch j.Type {
+	case JoinTypeCross, JoinTypeInner:
+		out = takeInnerOnSublinks(j.Left, at, ctx)
+		if !j.Lateral {
+			out = append(out, takeInnerOnSublinks(j.Right, right, ctx)...)
+		}
+	case JoinTypeLeft, JoinTypeSemi, JoinTypeAnti:
+		return takeInnerOnSublinks(j.Left, at, ctx)
+	case JoinTypeRight:
+		if j.Lateral {
+			return nil
+		}
+		return takeInnerOnSublinks(j.Right, right, ctx)
+	default:
+		return nil
+	}
+	if j.Predicate == nil {
+		return out
+	}
+	var keep []Expr
+	for _, c := range splitAnd(j.Predicate) {
+		moved, ok := c, false
+		if in, isAny := anyPullupConjunct(c); isAny {
+			ok = in.Subquery != nil
+		} else if ex, _, isExists := existsPullupConjunct(c); isExists {
+			ok = ex.Subquery != nil
+		}
+		if ok {
+			moved, ok = shiftScopeColumns(c, at)
+		}
+		if !ok {
+			keep = append(keep, c)
+			continue
+		}
+		scope := *ctx
+		scope.bindings = nil
+		for _, b := range ctx.bindings {
+			if b.offset >= at && b.offset < at+len(j.Output()) {
+				scope.bindings = append(scope.bindings, b.inChain())
+			}
+		}
+		if ctx.pulledQualCtx == nil {
+			ctx.pulledQualCtx = map[Expr]*resolveContext{}
+		}
+		ctx.pulledQualCtx[moved] = &scope
+		out = append(out, moved)
+	}
+	if len(keep) < len(splitAnd(j.Predicate)) {
+		j.Predicate = combineAnd(keep)
+	}
+	return out
+}
+
+// shiftScopeColumns adds by to the positions of the columns that e reads of its own
+// scope, also from inside sublinks.
+func shiftScopeColumns(e Expr, by int) (Expr, bool) {
+	if by == 0 {
+		return e, true
+	}
+	var r *planRewriter
+	r = newPlanRewriter(func(n Expr, depth int) (Expr, bool) {
+		switch x := n.(type) {
+		case *ColumnRef:
+			if depth == 0 {
+				x.Index += by
+				return x, true
+			}
+		case *OuterColumnRef:
+			if depth > 0 && x.Level == depth {
+				if x.Index == CTIDIndex {
+					r.failed = true // it is no column of a joined row
+					return n, false
+				}
+				x.Index += by
+				return x, true
+			}
+		}
+		return n, false
+	})
+	out := r.expr(e, 0)
+	return out, !r.failed
+}
 
 // pullUpSublinksIntoJointree implements the EXISTS/NOT-EXISTS arm of
 // pull_up_sublinks for the jointree pipeline. It walks the top-level
@@ -196,11 +325,33 @@ const maxPulledSublinkDepth = 3
 // keeps its already-planned body and flows to the same downstream
 // machinery it always has.
 func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Catalog, ps PlannerSettings) *jtPullup {
-	if pred == nil || ctx == nil || cat == nil {
+	if ctx == nil || cat == nil || pred == nil && len(ctx.onSublinks) == 0 {
 		return nil
 	}
 	var pu *jtPullup
+	for _, s := range ctx.onSublinks {
+		s.ctx.pullupModes = ctx.pullupModes
+		var body *jtPulledBody
+		var reason string
+		var ok bool
+		if in, isAny := anyPullupConjunct(s.cond); isAny {
+			body, reason, ok = pullUpAnyBody(in, s.ctx, cat, ps, 0)
+		} else if ex, negated, isExists := existsPullupConjunct(s.cond); isExists {
+			body, reason, ok = pullUpExistsBody(ex, negated, s.ctx, cat, ps, 0)
+		}
+		notePullupDecline(reason)
+		if !ok {
+			continue
+		}
+		if pu == nil {
+			pu = &jtPullup{pulled: make(map[Expr]bool), onPulled: map[*parser.SelectStmt]bool{}, scopes: map[Expr]RelSet{}}
+		}
+		body.scope, body.side, body.query = s.side, s.side, queryOfSublink(s.cond, ctx.pulledDerived)
+		pu.bodies = append(pu.bodies, body)
+		pu.onPulled[sublinkBodyOf(s.cond)] = true
+	}
 	for _, c := range splitAnd(pred) {
+		checkInterrupts(ps.ctx)
 		// M0146-0028f: a conjunct of a pulled-up FROM subquery's WHERE binds
 		// its sublinks against the body's context, whose relations the
 		// statement's own lookup hides (pull_up_simple_subquery runs
@@ -209,6 +360,7 @@ func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Cata
 		bindCtx := ctx
 		if bc, ok := ctx.pulledQualCtx[c]; ok {
 			bindCtx = bc
+			bindCtx.pullupModes = ctx.pullupModes
 		}
 		// M0145-0003 ANY arm: `x IN (SELECT y FROM …)` is the other half
 		// of PG's pull-up scope (`pull_up_sublinks_qual_recurse` converts
@@ -225,6 +377,7 @@ func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Cata
 			if pu == nil {
 				pu = &jtPullup{pulled: make(map[Expr]bool)}
 			}
+			body.scope, body.query = scopeOfBindings(bindCtx, ctx)
 			pu.bodies = append(pu.bodies, body)
 			pu.pulled[c] = true
 			continue
@@ -253,6 +406,7 @@ func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Cata
 		if pu == nil {
 			pu = &jtPullup{pulled: make(map[Expr]bool)}
 		}
+		body.scope, body.query = scopeOfBindings(bindCtx, ctx)
 		pu.bodies = append(pu.bodies, body)
 		pu.pulled[c] = true
 	}
@@ -273,10 +427,14 @@ func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Cata
 	// walks. Depth-first, parent immediately before its children, because
 	// every downstream consumer assumes body order IS leaf order.
 	pu.bodies = flattenPulledBodies(pu.bodies, nil)
-	if !assignPulledSourceOffsets(pu.bodies, ctx) {
-		return nil
+	if bad := assignPulledSourceOffsets(pu.bodies, ctx); bad != nil {
+		if !ctx.demotePullup(bad) {
+			return nil
+		}
+		return pullUpSublinksIntoJointree(pred, ctx, cat, ps)
 	}
-	pu.base = ctx.joinlist.nrels()
+	written := ctx.joinlist
+	pu.base = written.nrels()
 	pos := pu.base
 	// M0146-0227 slice 2: pull_up_sublinks nests each converted sublink's
 	// JoinExpr over the previous one (j->larg = *jtlink; *jtlink = j), and
@@ -290,17 +448,23 @@ func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Cata
 	// body's rarg, which this fold does not model.
 	ctx.joinlist, pos = foldPulledBodyLeaves(ctx.joinlist, pos, pu.bodies, defaultCollapseLimits().joinCollapseLimit)
 	pu.nLeaves = pos - pu.base
+	if _, _, ok := ctx.joinlist.leafRange(); !ok && len(pu.onPulled) > 0 {
+		// The leaves of a part of the list have to follow each other. Those of
+		// sublinks come last, so only the last part can have some.
+		ctx.joinlist, ctx.onSublinks = written, nil
+		return pullUpSublinksIntoJointree(pred, ctx, cat, ps)
+	}
 	return pu
 }
 
 // assignPulledSourceOffsets gives every pulled body a SourceTableIdx range of
 // its own, past everything the emitting scope and the earlier bodies use, and
 // shifts the body's leaf scans (schemas and embedded refs, via
-// remapSourceTableIdx — the legacy unnest's own tool for this) and binding
+// remapSourceTableIdx) and binding
 // records into it. rebasePulledQual adds the same offset to the refs it
 // rebases, so a body's scans and the quals naming them keep agreeing. Returns
-// false when a leaf cannot be remapped, which declines the pull-up.
-func assignPulledSourceOffsets(bodies []*jtPulledBody, ctx *resolveContext) bool {
+// the body with a leaf that cannot be remapped, if any.
+func assignPulledSourceOffsets(bodies []*jtPulledBody, ctx *resolveContext) *jtPulledBody {
 	next := int16(0)
 	for _, c := range ctx.schema {
 		if c.SourceTableIdx > next {
@@ -329,12 +493,11 @@ func assignPulledSourceOffsets(bodies []*jtPulledBody, ctx *resolveContext) bool
 		pb.srcOffset = next
 		if pb.derived {
 			// M0145-0008aa: a derived leaf is a whole planned body, and
-			// remapSourceTableIdx covers only the node kinds the legacy
-			// unnest met (no Distinct, no set operations). The shift is
+			// remapSourceTableIdx does not cover every node kind (no
+			// Distinct, no set operations). The shift is
 			// EXPLAIN-naming hygiene, not a value dependency — the leaf is its
 			// own scope and the link qual reads it by position — so a body
-			// the remap cannot walk keeps its own numbering (offset 0), which
-			// is what the post-hoc route does with the same plan.
+			// the remap cannot walk keeps its own numbering (offset 0).
 			if shifted, err := remapSourceTableIdx(pb.leafScans[0], next); err == nil && shifted != nil {
 				pb.leafScans[0] = shifted
 			} else {
@@ -345,7 +508,7 @@ func assignPulledSourceOffsets(bodies []*jtPulledBody, ctx *resolveContext) bool
 			for i, leaf := range pb.leafScans {
 				shifted, err := remapSourceTableIdx(leaf, next)
 				if err != nil || shifted == nil {
-					return false
+					return pb
 				}
 				pb.leafScans[i] = shifted
 			}
@@ -357,7 +520,33 @@ func assignPulledSourceOffsets(bodies []*jtPulledBody, ctx *resolveContext) bool
 		}
 		next += bodyMax
 	}
-	return true
+	return nil
+}
+
+// scopeOfBindings has the leaves of the pulled up subquery with the context body in
+// the statement's FROM list, and the subquery; nothing if body is the statement's.
+func scopeOfBindings(body, stmt *resolveContext) (RelSet, *parser.SelectStmt) {
+	if body == stmt || len(body.bindings) == 0 {
+		return 0, nil
+	}
+	var find func(rels []*pulledDerivedRel) *parser.SelectStmt
+	find = func(rels []*pulledDerivedRel) *parser.SelectStmt {
+		for _, r := range rels {
+			if r.scope == body {
+				return r.body
+			}
+			if q := find(r.inner); q != nil {
+				return q
+			}
+		}
+		return nil
+	}
+	for i, b := range stmt.bindings {
+		if b.offset == body.bindings[0].offset {
+			return leafRangeRelSet(i, i+len(body.bindings)), find(stmt.pulledDerived)
+		}
+	}
+	return 0, nil
 }
 
 // flattenPulledBodies linearises the pull-up tree depth-first, stamping each
@@ -375,8 +564,14 @@ func flattenPulledBodies(bodies []*jtPulledBody, parent *jtPulledBody) []*jtPull
 		// flatten with THIS `parent` link and emit before `pb`. They
 		// are left on `pb.largChildren` afterwards: classifyPulledQuals
 		// needs the list to widen the parent's sjLeft.
+		for _, lc := range pb.largChildren {
+			lc.scope, lc.query, lc.side = pb.scope, pb.query, pb.side
+		}
 		out = append(out, flattenPulledBodies(pb.largChildren, parent)...)
 		out = append(out, pb)
+		for _, k := range kids {
+			k.side = pb.side
+		}
 		sub := flattenPulledBodies(kids, pb)
 		pb.subtreeLeaves = len(pb.leafScans)
 		for _, k := range sub {
@@ -390,9 +585,8 @@ func flattenPulledBodies(bodies []*jtPulledBody, parent *jtPulledBody) []*jtPull
 // existsPullupConjunct recognises the two conjunct shapes pull_up_sublinks
 // converts: a bare `*ExistsExpr` (EXISTS, or the Negated flag the parser
 // can set directly on it) and a `UnaryOp(OpNot, *ExistsExpr)` — the
-// parser's canonical spelling of `NOT EXISTS` (unnest.go:4516). The
-// effective negation flips once across the NOT wrapper, mirroring the
-// legacy unnest's `negated = !negated` at unnest.go:4778. Anything
+// parser's canonical spelling of `NOT EXISTS`. The
+// effective negation flips once across the NOT wrapper. Anything
 // else — an EXISTS under an OR, a doubly-wrapped NOT — is not a
 // top-level sublink conjunct and stays untouched, exactly as PG's
 // jointree-level recursion leaves it.
@@ -437,10 +631,93 @@ func existsPullupConjunct(c Expr) (*ExistsExpr, bool, bool) {
 // at, so a corpus run says which arm to build next instead of which arm looks
 // biggest. It is "" on success.
 func pullUpExistsBody(ex *ExistsExpr, negated bool, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
-	sub := ex.Subquery
-	if !sublinkBodyIsSimple(sub) {
+	mode := parent.pullupModes[pullupKeyOf(ex.Subquery)]
+	if mode == pullupKeep {
+		return nil, "exists-kept", false
+	}
+	// convert_EXISTS_sublink_to_join: a WITH clause would have to move too.
+	if ex.Subquery.With != nil {
+		return nil, "exists-with", false
+	}
+	sub, ok := simplifyExistsQuery(ex.Subquery, cat)
+	if !ok {
 		return nil, "body-not-simple", false
 	}
+	jointype := parser.JoinSemi
+	if negated {
+		jointype = parser.JoinAnti
+	}
+	sub = reduceBodyJoins(sub, false, cat)
+	why := "body-not-flat"
+	if mode == pullupFlat && sublinkBodyIsSimpleIn(sub, cat) {
+		var pb *jtPulledBody
+		if pb, why, ok = pullUpFlatExistsBody(sub, negated, parent, cat, ps, depth); ok {
+			pb.expr, pb.jointype, pb.subquery = ex, jointype, ex.Subquery
+			return pb, "", true
+		}
+		// These hold for the body as one leaf, too.
+		if why == "volatile-qual" || why == "no-level1-correlation" || why == "nested-spans-scopes" {
+			return nil, why, false
+		}
+	}
+	pb, _, why2, ok := pullUpDerivedLinks(sub, nil, parent, cat, ps, depth)
+	if !ok {
+		return nil, why + "/" + why2, false
+	}
+	pb.expr, pb.jointype, pb.subquery = ex, jointype, ex.Subquery
+	return pb, "", true
+}
+
+// simplifyExistsQuery is simplify_EXISTS_query (subselect.c): what cannot change
+// whether the body has a row is dropped. false if the body has a clause that can.
+// The callers have no use for a body without FROM or with VALUES.
+func simplifyExistsQuery(s *parser.SelectStmt, cat catalog.Catalog) (*parser.SelectStmt, bool) {
+	if s.SetOp != nil || s.SetOpOperand != nil || s.GroupingSets != nil || s.Having != nil || s.Offset != nil ||
+		s.WithTies || len(s.Locking) > 0 || len(s.ValuesRows) > 0 || len(s.From) == 0 && len(s.FromExprs) == 0 {
+		return nil, false
+	}
+	exprs := append([]parser.Expr(nil), s.GroupBy...)
+	exprs = append(exprs, s.DistinctOn...)
+	for _, t := range s.Targets {
+		exprs = append(exprs, t.Expr)
+	}
+	for _, o := range s.OrderBy {
+		exprs = append(exprs, o.Expr)
+	}
+	for _, e := range exprs {
+		if exprHasAggregate(e) || exprHasUserAggregate(e, cat) || parserExprHasWindowFunc(e) || analyzer.ExprHasSRF(e, cat) {
+			return nil, false
+		}
+	}
+	if s.Limit != nil {
+		lim := s.Limit
+		for {
+			c, isCast := lim.(*parser.CastExpr)
+			if !isCast {
+				break
+			}
+			lim = c.Operand
+		}
+		switch l := lim.(type) {
+		case *parser.NullConst:
+		case *parser.IntegerConst:
+			if l.Value <= 0 {
+				return nil, false
+			}
+		default:
+			return nil, false
+		}
+	}
+	out := *s
+	out.Targets = []parser.ResTarget{{Expr: parser.NewIntegerConst(s.Pos(), 1)}}
+	out.GroupBy, out.OrderBy, out.Distinct, out.DistinctOn, out.Limit = nil, nil, false, nil, nil
+	return &out, true
+}
+
+// pullUpFlatExistsBody makes the relations of a simplified EXISTS body leaves of
+// the search.
+func pullUpFlatExistsBody(sub *parser.SelectStmt, negated bool, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
+	sub = pushBodyQuals(sub, parent, cat)
 	bodyCtx, leafScans, leafWidths, onQuals, why, ok := bindPulledBodyScope(sub, parent, cat, ps)
 	if !ok {
 		return nil, "exists-" + why, false
@@ -449,20 +726,14 @@ func pullUpExistsBody(ex *ExistsExpr, negated bool, parent *resolveContext, cat 
 		// The rest of the subselect must not refer to the parent
 		// (subselect.c:1502). Level >= 2 is fine — it refers above the
 		// parent and decrements into place at integration.
-		if exprHasOuterRefAtLevel(q, 1) {
+		if exprReadsLevel(q, 1) {
 			return nil, "on-qual-parent-ref", false
 		}
 	}
-	// A WHERE-less body (an uncorrelated `EXISTS (SELECT … FROM t)`)
-	// contributes no conjuncts at all — resolveExpr must not be called on
-	// the nil Where (M0145-0005 slice 4 exposed the crash: single-table
-	// statements only reach this machinery once the isSimpleSingle bypass
-	// lifts). The empty conjunct set then declines at the correlation
-	// check below, exactly as an outer-local-only WHERE does.
 	var where Expr
 	if sub.Where != nil {
 		var err error
-		where, err = resolveExpr(sub.Where, bodyCtx)
+		where, err = resolveExpr(reduceInBodies(sub.Where, cat), bodyCtx)
 		if err != nil {
 			return nil, "where-not-resolvable", false
 		}
@@ -471,50 +742,452 @@ func pullUpExistsBody(ex *ExistsExpr, negated bool, parent *resolveContext, cat 
 		// eval_const_expressions over the sublink before pull-up — so a
 		// `d_moy BETWEEN 3 AND 3+3` bound costs one operator in
 		// order_qual_clauses' sort, as PG's `(d_moy <= 6)` does.
-		if where, err = foldQualConstants(where); err != nil {
+		if where, err = expandVirtualBody(where, sub, bodyCtx.bindings, cat); err != nil {
 			return nil, "where-not-resolvable", false
 		}
+		if where, err = foldQualConstants(where, cat); err != nil {
+			return nil, "where-not-resolvable", false
+		}
+	}
+	// `contain_vars_of_level(whereClause, 1)` — the correlation must
+	// live in the WHERE, and it must exist (subselect.c:1509).
+	if where == nil || !exprListReadsLevel(splitAnd(where), 1) {
+		return nil, "no-level1-correlation", false
 	}
 	quals := append(splitAnd(where), onQuals...)
 	if nestedBodySpansScopes(quals, depth) {
 		return nil, "nested-spans-scopes", false
 	}
-	quals, children, largChildren := extractNestedPullups(quals, bodyCtx, cat, ps, depth)
+	quals, children, largChildren := extractNestedPullups(quals, !negated, bodyCtx, cat, ps, depth)
 	if why, ok := bodyQualsAdmitSublinkList(quals, depth, cat); !ok {
 		return nil, why, false
 	}
 	if exprListHasVolatileBuiltin(quals, cat) {
 		return nil, "volatile-qual", false
 	}
-	// `contain_vars_of_level(whereClause, 1)` — the correlation must
-	// live in the WHERE, and it must exist (subselect.c:1509).
-	if !exprListHasOuterRefAtLevel(quals, 1) {
-		return nil, "no-level1-correlation", false
-	}
-	// The WHERE must also carry a conjunct that can actually become
-	// the link predicate — one reading a body-local column AND a
-	// Level-1 parent reference together. Without it the seam's
-	// semiAntiOnQualsOK gate declines on the nil pred anyway, but by
-	// then `pulled` has already suppressed the pre-DP arm for every
-	// other sublink in this WHERE; declining here instead leaves the
-	// statement exactly where the legacy pipeline would find it.
-	if !exprListHasLocalAndLevel1Ref(splitAnd(where)) {
-		return nil, "no-spanning-conjunct", false
-	}
-	jointype := parser.JoinSemi
-	if negated {
-		jointype = parser.JoinAnti
-	}
 	return &jtPulledBody{
-		expr:         ex,
-		jointype:     jointype,
 		leafScans:    leafScans,
 		leafWidths:   leafWidths,
+		opaque:       opaqueLeaves(leafScans),
 		bodyBindings: bodyCtx.bindings,
 		quals:        quals,
 		children:     children,
 		largChildren: largChildren,
 	}, "", true
+}
+
+// reduceBodyJoins makes inner joins of the outer joins in the FROM clause of a sublink's
+// body whose rows without a partner its WHERE clause refuses. With equals each of its
+// outputs is compared by = where it is used, and a NULL is equal to nothing.
+func reduceBodyJoins(sub *parser.SelectStmt, equals bool, cat catalog.Catalog) *parser.SelectStmt {
+	conds := splitParserConjuncts(sub.Where, nil)
+	if equals && isStrictOp(parser.OpEq, nil, nil, nil, cat) {
+		for _, t := range sub.Targets {
+			if t.Expr != nil {
+				conds = append(slices.Clip(conds), parser.NewIsNullExpr(t.Expr.Pos(), t.Expr, true))
+			}
+		}
+	}
+	from, changed := reduceFromJoins(sub.FromExprs, conds, cat)
+	if !changed {
+		return sub
+	}
+	out := *sub
+	out.FromExprs = from
+	return &out
+}
+
+// reduceInBodies is reduceBodyJoins for each `x IN (SELECT ...)` that has to be true for
+// the condition e to be. The body is planned by itself first, where a FULL JOIN could be
+// one that cannot be executed.
+func reduceInBodies(e parser.Expr, cat catalog.Catalog) parser.Expr {
+	conds, changed := splitParserConjuncts(e, nil), false
+	for i, c := range conds {
+		in, ok := c.(*parser.InExpr)
+		if !ok || !equalsBody(in) || !sublinkBodyIsPlain(in.Subquery, cat) {
+			continue
+		}
+		if sub := reduceBodyJoins(in.Subquery, true, cat); sub != in.Subquery {
+			cp := *in
+			cp.Subquery = sub
+			conds[i], changed = &cp, true
+		}
+	}
+	if !changed {
+		return e
+	}
+	return andParserConjuncts(conds)
+}
+
+// reduceFromJoins is reduceOuterJoins for a FROM clause below conds, and for its
+// simple subqueries, which PostgreSQL has pulled up before.
+func reduceFromJoins(items []parser.FromExpr, conds []parser.Expr, cat catalog.Catalog) ([]parser.FromExpr, bool) {
+	from, changed := slices.Clone(items), false
+	for i := range from {
+		item := &from[i]
+		if len(item.Joins) > 0 && len(conds) > 0 {
+			// An anti join needs its IS NULL test no more; the plan of the body sees to that.
+			if r, anti := reduceOuterJoins(*item, andParserConjuncts(conds), cat); len(anti) == 0 && joinTypesDiffer(*item, r) {
+				*item, changed = r, true
+			}
+		}
+		item.Joins = slices.Clone(item.Joins)
+		joins := make([]*parser.JoinExpr, len(item.Joins))
+		for k := range item.Joins {
+			joins[k] = &item.Joins[k]
+		}
+		for pos := range len(joins) + 1 {
+			rv := &item.Base
+			if pos > 0 {
+				rv = &joins[pos-1].Right
+			}
+			if rv.Subquery == nil {
+				continue
+			}
+			// The conditions that a row of the operand has to fulfil to be seen above:
+			// up to the join that can replace it by NULLs, that one's included.
+			nulls := nullingJoin(joins, pos)
+			var above []parser.Expr
+			if nulls == len(joins) {
+				above = slices.Clip(conds)
+			}
+			for k := max(pos-1, 0); k < len(joins) && k <= nulls; k++ {
+				if joins[k].Type == parser.JoinInner || k == nulls && joins[k].Type != parser.JoinFull {
+					above = splitParserConjuncts(joins[k].On, above)
+				}
+			}
+			var in []parser.FromExpr
+			var ok bool
+			if group, grouped := rv.GroupedJoin(); grouped {
+				in, ok = reduceFromJoins([]parser.FromExpr{group}, above, cat)
+			} else {
+				in, ok = reduceSubqueryJoins(*rv, above, cat)
+			}
+			if ok {
+				own := *rv.Subquery
+				own.FromExprs = in
+				rv.Subquery, changed = &own, true
+			}
+		}
+	}
+	return from, changed
+}
+
+// reduceSubqueryJoins is reduceFromJoins for the FROM clause of the subquery rv below the
+// conditions above on its outputs.
+func reduceSubqueryJoins(rv parser.RangeVar, above []parser.Expr, cat catalog.Catalog) ([]parser.FromExpr, bool) {
+	body, ok := simpleDerivedPullupBody(parser.FromExpr{Base: rv}, cat)
+	if !ok {
+		// One of its operands is not simple.
+		if body = rv.Subquery; !sublinkBodyIsPlain(body, cat) {
+			return nil, false
+		}
+	}
+	conds := splitParserConjuncts(body.Where, nil)
+	if rel, ok := bodyRel(rv.Alias, rv.Columns, body); ok {
+		for _, c := range conditionsOn(above, []chainRel{rel}) {
+			conds = append(slices.Clip(conds), c.in)
+		}
+	}
+	return reduceFromJoins(body.FromExprs, conds, cat)
+}
+
+// joinTypesDiffer compares an item with what reduceOuterJoins made of it.
+func joinTypesDiffer(a, b parser.FromExpr) bool {
+	for i, j := range a.Joins {
+		if j.Type != b.Joins[i].Type || j.NoMatch != b.Joins[i].NoMatch {
+			return true
+		}
+		if in, ok := j.Right.GroupedJoin(); ok {
+			if out, _ := b.Joins[i].Right.GroupedJoin(); joinTypesDiffer(in, out) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pullUpDerivedLinks makes a sublink's body, a simple SELECT, one leaf: the subquery
+// of its FROM clause and of the conditions that do not read the parent, with the
+// columns that the others and targets need. The conditions that read it become the join
+// clauses; the targets are returned over the columns of the leaf. PostgreSQL has the
+// FROM clause itself in the join; a body with an outer join, a merged column or a
+// LATERAL item has no flat list of relations here.
+func pullUpDerivedLinks(sub *parser.SelectStmt, targets []parser.ResTarget, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, []Expr, string, bool) {
+	fail := func(why string) (*jtPulledBody, []Expr, string, bool) { return nil, nil, why, false }
+	if sub.Where == nil {
+		return fail("no-level1-correlation")
+	}
+	if parent.rtScope != nil {
+		parent.rtScope.ctidPulled = true
+	}
+	// Without the WHERE, so that no outer join is reduced by a clause that is
+	// placed elsewhere.
+	from := *sub
+	from.Where = nil
+	node, bodyCtx, err := planPulledFrom(&from, false, parent, cat, ps)
+	if err != nil {
+		return fail("from-clause-not-plannable")
+	}
+	if refs := escapingRefs(node); !refs.ok || refs.own || refs.above {
+		return fail("from-clause-parent-ref")
+	}
+	var local, link []parser.Expr
+	var quals []Expr
+	leaf := *sub
+	leaf.Targets, leaf.Where = nil, nil
+	at := map[int]int{}
+	// overLeaf writes e over the columns of the leaf, which gets those that e reads.
+	overLeaf := func(e Expr, pos0 int) (Expr, bool) {
+		bad := false
+		out, ok := cloneExprRefs(e, scopeVeto, exprRewriter{Rewrite: func(x Expr) Expr {
+			switch r := x.(type) {
+			case *ColumnRef:
+				pos, seen := at[r.Index]
+				if !seen {
+					b, okB := bindingOfColumn(bodyCtx.bindings, r.Index)
+					if !okB || r.Index-b.offset >= len(b.table.Columns) {
+						bad = true
+						return x
+					}
+					name := b.alias
+					if name == "" {
+						name = b.table.Name
+					}
+					col := []string{b.table.Columns[r.Index-b.offset].Name}
+					if name != "" {
+						col = append([]string{name}, col...)
+					}
+					pos = len(leaf.Targets)
+					at[r.Index] = pos
+					leaf.Targets = append(leaf.Targets, parser.ResTarget{Expr: parser.NewColumnRef(pos0, col), Alias: col[len(col)-1]})
+				}
+				cp := *r
+				cp.Index, cp.SourceTableIdx = pos, 0
+				return &cp
+			case *CTIDExpr, *TableOidExpr, *RowExpr:
+				bad = true
+			}
+			return x
+		}})
+		return out, ok && !bad
+	}
+	for _, c := range splitParserAnd(sub.Where) {
+		q, err := resolveExpr(c, bodyCtx)
+		if err != nil {
+			return fail("where-not-resolvable")
+		}
+		if exprListHasVolatileBuiltin([]Expr{q}, cat) {
+			return fail("volatile-qual")
+		}
+		if !exprReadsLevel(q, 1) {
+			local = append(local, c)
+			continue
+		}
+		link = append(link, c)
+		if exprHasSublinkPlan(q) {
+			return fail("derived-link-sublink")
+		}
+		q, ok := overLeaf(q, c.Pos())
+		if !ok {
+			return fail("derived-link-shape")
+		}
+		quals = append(quals, q)
+	}
+	if len(link) == 0 {
+		return fail("no-level1-correlation")
+	}
+	outs := make([]Expr, len(targets))
+	for i, t := range targets {
+		if t.Expr == nil {
+			return fail("derived-target")
+		}
+		e, err := resolveExpr(t.Expr, bodyCtx)
+		if err != nil || exprListHasVolatileBuiltin([]Expr{e}, cat) || exprHasSublinkPlan(e) || exprReadsLevel(e, 1) {
+			return fail("derived-target")
+		}
+		var ok bool
+		if outs[i], ok = overLeaf(e, t.Expr.Pos()); !ok {
+			return fail("derived-target")
+		}
+	}
+	if len(leaf.Targets) == 0 {
+		leaf.Targets = []parser.ResTarget{{Expr: parser.NewIntegerConst(sub.Pos(), 1)}}
+	}
+	for _, c := range local {
+		if leaf.Where == nil {
+			leaf.Where = c
+		} else {
+			leaf.Where = parser.NewBinaryOp(c.Pos(), parser.OpAnd, leaf.Where, c)
+		}
+	}
+	pb, why, ok := planDerivedBody(&leaf, "", parent, cat, ps, depth)
+	if !ok {
+		return fail(why)
+	}
+	if pb.lateral || len(pb.leafScans[0].Output()) != len(leaf.Targets) {
+		return fail("derived-leaf-shape")
+	}
+	// The columns of the leaf are known now.
+	out := pb.leafScans[0].Output()
+	for _, list := range [][]Expr{quals, outs} {
+		for i, q := range list {
+			list[i], _ = cloneExprRefs(q, scopeVeto, exprRewriter{Rewrite: func(x Expr) Expr {
+				if r, isCol := x.(*ColumnRef); isCol {
+					r.SourceTableIdx = out[r.Index].SourceTableIdx
+				}
+				return x
+			}})
+		}
+	}
+	pb.quals = quals
+	return pb, outs, "", true
+}
+
+// planPulledFrom plans the FROM clause of a sublink's body with the parent's
+// columns visible at level 1. pull allows the subqueries in it to be pulled up.
+func planPulledFrom(sub *parser.SelectStmt, pull bool, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings) (Node, *resolveContext, error) {
+	st := mustPlanState(cat)
+	defer func(prev *resolveContext, lock lockScope, pulled bool) {
+		st.parent, st.lock, st.prune.pulled = prev, lock, pulled
+	}(st.parent, st.lock, st.prune.pulled)
+	st.prune.pulled = true
+	// The locking clauses of the query do not cover the tables of a sublink.
+	st.parent, st.lock = parent, lockScope{marks: len(st.lock.clauses) > 0 || st.lock.marks}
+	var node Node
+	var bodyCtx *resolveContext
+	var err error
+	if pull || len(sub.FromExprs) == 0 {
+		node, bodyCtx, err = planFromClause(sub, cat, ps, parent.rtScope)
+	} else {
+		node, bodyCtx, _, err = planFromClauseItems(sub, sub.FromExprs, &fromPullups{}, cat, ps, parent.rtScope)
+	}
+	if err == nil && bodyCtx == nil {
+		err = errNotPulled
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	bodyCtx.cat, bodyCtx.parent, bodyCtx.settings, bodyCtx.pullupModes = cat, parent, ps, parent.pullupModes
+	annotateForeignLeaves(node, sub, bodyCtx, cat)
+	if bodyCtx.rtable == nil {
+		numberRelations(node, nil, sub, bodyCtx, rtableScopeFrom(bodyCtx), cat)
+	}
+	return node, bodyCtx, nil
+}
+
+var errNotPulled = errors.New("no scope for the FROM clause")
+
+func bindingOfColumn(bs []rangeBinding, idx int) (rangeBinding, bool) {
+	for _, b := range bs {
+		if b.table != nil && idx >= b.offset && idx < b.offset+len(b.table.Columns) {
+			return b, true
+		}
+	}
+	return rangeBinding{}, false
+}
+
+func opaqueLeaves(leaves []Node) []bool {
+	out := make([]bool, len(leaves))
+	for i, l := range leaves {
+		switch x := l.(type) {
+		case *SeqScan, *ForeignScan, *CTEScan, *MaterializedCTEScan:
+		case *SetOp:
+			out[i] = !setOpExpandsTableHierarchy(x)
+		default:
+			out[i] = true
+		}
+	}
+	return out
+}
+
+// leafRefs tells what a leaf reads outside itself: a column of the scope it was
+// planned in (own), one of a scope above (above). ok is false if it holds an
+// expression that cannot be searched.
+type leafRefs struct{ own, above, ok bool }
+
+func escapingRefs(n Node) leafRefs {
+	var refs leafRefs
+	r := newPlanRewriter(func(e Expr, depth int) (Expr, bool) {
+		if o, isOuter := e.(*OuterColumnRef); isOuter {
+			refs.own = refs.own || o.Level == depth+1
+			refs.above = refs.above || o.Level > depth+1
+		}
+		return e, false
+	})
+	r.node(n, 0)
+	refs.ok = !r.failed
+	return refs
+}
+
+// lowerOuterRefs moves n out of a level it does not read.
+func lowerOuterRefs(n Node) (Node, bool) {
+	r := newPlanRewriter(func(e Expr, depth int) (Expr, bool) {
+		if o, isOuter := e.(*OuterColumnRef); isOuter && o.Level > depth+1 {
+			o.Level--
+			return o, true
+		}
+		return e, false
+	})
+	n = r.node(n, 0)
+	return n, !r.failed
+}
+
+// exprReadsLevel is contain_vars_of_level: whether e, or a sublink in it, reads
+// the query level hops further out.
+func exprReadsLevel(e Expr, level int) bool {
+	found := false
+	r := newPlanRewriter(func(x Expr, depth int) (Expr, bool) {
+		if o, isOuter := x.(*OuterColumnRef); isOuter && o.Level == depth+level {
+			found = true
+		}
+		return x, false
+	})
+	r.expr(e, 0)
+	return found || r.failed
+}
+
+// pullupKey identifies the body of a sublink. planExistsExpr hands out a new copy
+// of the statement at each planning, which has the FROM list of the original.
+type pullupKey struct {
+	exprs *parser.FromExpr
+	vars  *parser.RangeVar
+}
+
+func pullupKeyOf(s *parser.SelectStmt) (k pullupKey) {
+	if s != nil && len(s.FromExprs) > 0 {
+		k.exprs = &s.FromExprs[0]
+	} else if s != nil && len(s.From) > 0 {
+		k.vars = &s.From[0]
+	}
+	return k
+}
+
+// demotePullup makes the next pull-up treat the sublink of pb in the next
+// simpler way. false if there is none.
+func (ctx *resolveContext) demotePullup(pb *jtPulledBody) bool {
+	if pb == nil {
+		return false
+	}
+	key := pullupKeyOf(pb.subquery)
+	if key == (pullupKey{}) || ctx.pullupModes[key] == pullupKeep {
+		return false
+	}
+	if ctx.pullupModes == nil {
+		ctx.pullupModes = map[pullupKey]pullupMode{}
+	}
+	if pb.derived || ctx.pullupModes[key] == pullupDerived {
+		ctx.pullupModes[key] = pullupKeep
+	} else {
+		ctx.pullupModes[key] = pullupDerived
+	}
+	return true
+}
+
+// pushBodyQuals moves conditions of a body that is pulled up into the views and
+// subqueries of its FROM clause, as planSelect does for a body that is not.
+func pushBodyQuals(sub *parser.SelectStmt, parent *resolveContext, cat catalog.Catalog) *parser.SelectStmt {
+	return pushWhereQualsIntoSubqueries(pushWhereQualsIntoUnionAllItems(sub, cat, parent.rtScope), cat, parent.settings, parent.rtScope)
 }
 
 // bindPulledBodyScope builds the provisional resolve scope for a pulled
@@ -531,14 +1204,10 @@ func bindPulledBodyScope(sub *parser.SelectStmt, parent *resolveContext, cat cat
 	if parent.rtScope != nil {
 		parent.rtScope.ctidPulled = true // M0146-0238: spliced into a join
 	}
-	node, bodyCtx, err := planFromClause(sub, cat, ps, parent.rtScope)
-	if err != nil || bodyCtx == nil {
+	node, bodyCtx, err := planPulledFrom(sub, true, parent, cat, ps)
+	if err != nil {
 		return nil, nil, nil, nil, "from-clause-not-plannable", false
 	}
-	bodyCtx.cat = cat
-	bodyCtx.parent = parent
-	bodyCtx.settings = ps
-	annotateForeignLeaves(node, sub, bodyCtx, cat)
 	leafScans, onQuals, why, ok := flattenPulledBodyTree(node, len(bodyCtx.bindings))
 	if !ok {
 		return nil, nil, nil, nil, why, false
@@ -575,26 +1244,33 @@ func flattenPulledBodyTree(node Node, wantLeaves int) ([]Node, []Expr, string, b
 	var leaves []Node
 	var quals []Expr
 	why := ""
-	var walk func(n Node) bool
-	walk = func(n Node) bool {
+	var walk func(n Node, at int) bool
+	walk = func(n Node, at int) bool {
 		j, isJoin := n.(*Join)
 		if !isJoin {
 			leaves = append(leaves, n)
 			return true
 		}
-		if j.Type != JoinTypeInner && j.Type != JoinTypeCross {
+		if j.Type != JoinTypeInner && j.Type != JoinTypeCross || j.Lateral {
 			why = "body-outer-join"
 			return false
 		}
-		if !walk(j.Left) || !walk(j.Right) {
+		if !walk(j.Left, at) || !walk(j.Right, at+len(j.Left.Output())) {
 			return false
 		}
-		if j.Predicate != nil {
-			quals = append(quals, splitAnd(j.Predicate)...)
+		if j.Predicate == nil {
+			return true
 		}
+		// Its columns count from the join's own first one.
+		p, ok := shiftScopeColumns(j.Predicate, at)
+		if !ok {
+			why = "body-on-qual-shape"
+			return false
+		}
+		quals = append(quals, splitAnd(p)...)
 		return true
 	}
-	if !walk(node) {
+	if !walk(node, 0) {
 		return nil, nil, why, false
 	}
 	if len(leaves) != wantLeaves {
@@ -612,13 +1288,15 @@ func flattenPulledBodyTree(node Node, wantLeaves int) ([]Node, []Expr, string, b
 		// (M0145-0013). M0145-0011 scope (c) measured it behind a default-off
 		// knob; M0145-0008ac promoted it once the parameterised inner it
 		// needs through a join existed (M0146-0049d).
-		if _, isCTE := l.(*CTEScan); isCTE {
+		_, isCTE := l.(*CTEScan)
+		if _, dml := l.(*MaterializedCTEScan); isCTE || dml {
 			continue
 		}
-		// The leaf kind is named because it decides the remedy: a
-		// *Filter over a scan needs unwrapping, a derived item needs
-		// the opaque-body arm, a rewritten access path needs neither.
-		return nil, nil, "body-leaf-" + nliProbeIndexName(l), false
+		// Any other item is one leaf as it is (jtPulledBody.opaque), unless it
+		// reads the parent.
+		if refs := escapingRefs(l); !refs.ok || refs.own || refs.above {
+			return nil, nil, "body-leaf-" + nliProbeIndexName(l), false
+		}
 	}
 	return leaves, quals, "", true
 }
@@ -713,6 +1391,7 @@ func splicePulledLeaves(pu *jtPullup, nReal int, nprefix int, ctx *resolveContex
 	}
 	for i := range *onQuals {
 		(*onQuals)[i].belowNullable = shift((*onQuals)[i].belowNullable)
+		(*onQuals)[i].scope = shift((*onQuals)[i].scope)
 	}
 	return true
 }
@@ -748,7 +1427,7 @@ func shiftRelSetAbove(rs RelSet, base, delta int) RelSet {
 // spans is the problem's own leaf-span table — pulled leaves sit at
 // [pu.base, pu.base+nLeaves) in it, the positions splicePulledLeaves
 // assigned and the joinlist items name.
-func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolveContext, searchQuals *[]Expr) bool {
+func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolveContext, searchQuals *[]Expr, held *[]ojHeldQual, lateral map[int]RelSet, links []outerChainLink) bool {
 	if pu == nil || pu.nLeaves == 0 {
 		return true
 	}
@@ -771,13 +1450,25 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 	// (`qual-spans-neither`) — the band's rels are non-emitting and cannot
 	// be named from a sublink body, so the decline is defensive.
 	pos := pu.base
+	type onSide struct{ side, rhs RelSet }
+	var onSides []onSide // of the bodies so far that are sublinks of ON clauses
 	for _, pb := range pu.bodies {
 		n := len(pb.leafScans)
 		rhs := leafRangeRelSet(pos, pos+n)
 		pullSpans := spans[pos : pos+n]
 		bodyBase[pb] = pos
 		bodyN[pb] = n
-		leftBits := emittingBits
+		outer := emittingBits
+		if pb.side != 0 {
+			// The joins of sublinks deeper in that side belong to it.
+			outer = pb.side
+			for i := range onSides {
+				if side := onSides[i].side; side != pb.side && relsSubset(side, pb.side) {
+					outer |= onSides[i].rhs
+				}
+			}
+		}
+		leftBits := outer
 		for anc := pb.parent; anc != nil; anc = anc.parent {
 			ab, okA := bodyBase[anc]
 			an, okN := bodyN[anc]
@@ -802,7 +1493,9 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 			}
 			leftBits |= leafRangeRelSet(lb, lb+lc.subtreeLeaves)
 		}
-		var spanning []Expr
+		// Until the body is placed, it is what stands in the way.
+		pu.refused = pb
+		var spanning, outerOnly []Expr
 		for _, q := range pb.quals {
 			rebased, ok := rebasePulledQual(q, pb, pullSpans, emittingTotal, ctx, spans, baseOf)
 			if !ok {
@@ -813,6 +1506,14 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 			if !attributable || rs == 0 {
 				notePullupClassify("unattributable")
 				return false
+			}
+			pu.places.add(rebased, pb.scope)
+			if pb.side != 0 {
+				if sublinkReadsRow(rebased) {
+					notePullupClassify("on-qual-reads-row")
+					return false
+				}
+				pu.scopes[rebased] = leftBits | rhs
 			}
 			switch {
 			case relsOverlap(rs, leftBits) && relsOverlap(rs, rhs):
@@ -850,23 +1551,15 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 				}
 				*searchQuals = append(*searchQuals, rebased)
 			case relsSubset(rs, leftBits):
-				if pb.jointype == parser.JoinAnti {
+				if pb.jointype == parser.JoinAnti && sublinkReadsRow(rebased) {
 					notePullupClassify("anti-outer-local-qual")
 					return false
 				}
-				pu.outerQuals = append(pu.outerQuals, rebased)
+				outerOnly = append(outerOnly, rebased)
 			default:
 				notePullupClassify("qual-spans-neither")
 				return false
 			}
-		}
-		// A pulled body with no correlation clause left is the
-		// link-pred-nil decline the semiAntiChainLink arm enforced —
-		// uncorrelated bodies never reach here by the pull-up's own
-		// Level-1 gate, so this is defensive, not a new class.
-		if len(spanning) == 0 {
-			notePullupClassify("no-spanning-qual")
-			return false
 		}
 		for _, c := range spanning {
 			if !searchConsumes(c, spans) {
@@ -883,7 +1576,7 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 			// recurses the quals with `available_rels = child_rels`
 			// (prepjointree.c:682-693), so the child semijoin is ordered
 			// INSIDE the parent's right-hand side.
-			sjLeft = leftBits &^ emittingBits
+			sjLeft = leftBits &^ outer
 		}
 		// M0145-0008ae: `reduce_unique_semijoins` — a semijoin to a single
 		// rel that is unique for the join clauses gets no SpecialJoinInfo,
@@ -891,20 +1584,83 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 		// Under real grouping sets PG's pull-up wraps the RHS outputs in
 		// PlaceHolderVars (ctx.groupingSetsWrapAll), so neither proof sees a
 		// plain Var: the semijoin stays, and unique-ifying its RHS is paid.
-		if !ctx.groupingSetsWrapAll && pulledSemiRhsIsUnique(pb, sjRhs, spanning, spans, ctx.cat) {
+		var need RelSet
+		if pb.lateral {
+			for _, idx := range lateralColumns(pb.leafScans[0]) {
+				rs, ok := relidsOfExpr(&ColumnRef{Index: idx}, spans)
+				if !ok || !relsSubset(rs, outer) {
+					notePullupClassify("lateral-column")
+					return false
+				}
+				need |= rs
+			}
+			lateral[pos] = need
+		}
+		lower := ctx.joinInfoList
+		if pb.side != 0 {
+			lower = slices.DeleteFunc(slices.Clone(lower), func(o *SpecialJoinInfo) bool {
+				return o != nil && !relsSubset((o.SynLefthand|o.SynRighthand)&emittingBits, leftBits)
+			})
+		}
+		sj := pulledSemiJoinInfo(pb.jointype, sjRhs, sjLeft, spanning, outerOnly, need, spans, lower)
+		if pb.side != 0 {
+			ctx.joinInfoList = growSides(links, ctx.joinInfoList, pb.side, sj.MinLefthand, sjRhs)
+			onSides = append(onSides, onSide{pb.side, sjRhs})
+		}
+		if pb.jointype == parser.JoinAnti {
+			// A condition on the left side of an anti join is one of the join:
+			// rows that fail it are kept.
+			for _, q := range outerOnly {
+				*held = append(*held, ojHeldQual{clause: q, scopeCols: linkScopeCols(sj.MinLefthand|sj.MinRighthand, spans)})
+			}
+		} else {
+			pu.outerQuals = append(pu.outerQuals, outerOnly...)
+		}
+		if !pb.lateral && !ctx.groupingSetsWrapAll && pulledSemiRhsIsUnique(pb, sjRhs, spanning, *searchQuals, spans, ctx.cat) {
 			notePullupClassify("semijoin-reduced-to-inner")
 			pos += n
 			continue
 		}
-		if sj := pulledSemiJoinInfo(pb.jointype, sjRhs, sjLeft, spanning, spans); sj != nil && !joinInfoListHas(ctx.joinInfoList, sj) {
+		if !joinInfoListHas(ctx.joinInfoList, sj) {
 			// M0145-0008ab: a derived ANY_subquery proven distinct on its
 			// output unique-ifies for free — see SpecialJoinInfo.SemiRhsDistinct.
 			sj.SemiRhsDistinct = pb.derived && pb.distinct && pb.subtreeLeaves == 1 && !ctx.groupingSetsWrapAll
-			ctx.joinInfoList = append(ctx.joinInfoList, sj)
+			at := len(ctx.joinInfoList)
+			if pb.side != 0 {
+				// The lower join comes first.
+				at = slices.IndexFunc(ctx.joinInfoList, func(o *SpecialJoinInfo) bool {
+					return o != nil && relsSubset(sjRhs, o.SynLefthand|o.SynRighthand)
+				})
+				if at < 0 {
+					return false
+				}
+			}
+			ctx.joinInfoList = slices.Insert(slices.Clip(ctx.joinInfoList), at, sj)
 		}
 		pos += n
 	}
+	pu.refused = nil
+	// links have the leaves of all sublinks inside them now, so scopes need them too.
+	for c, scope := range pu.scopes {
+		for _, s := range onSides {
+			if relsSubset(s.side, scope) {
+				pu.scopes[c] |= s.rhs
+			}
+		}
+	}
 	return true
+}
+
+// lateralColumns are the columns of the statement that a lateral leaf reads.
+func lateralColumns(n Node) []int {
+	var out []int
+	newPlanRewriter(func(e Expr, depth int) (Expr, bool) {
+		if o, isOuter := e.(*OuterColumnRef); isOuter && o.Level == depth+1 {
+			out = append(out, o.Index)
+		}
+		return e, false
+	}).node(n, 0)
+	return out
 }
 
 // pulledSemiJoinInfo builds the SpecialJoinInfo for a pulled semi/anti
@@ -913,14 +1669,15 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 //
 //	syn_lefthand  = every emitting rel (the syntactic left scope)
 //	syn_righthand = the body's leaves
-//	min_lefthand  = clause relids ∩ left
+//	min_lefthand  = (clause relids and what the RHS reads laterally) ∩ left,
+//	                all of left if that is empty, with the lower outer joins
+//	                that have to come first
 //	min_righthand = the whole body — its own leaves are inner-joined,
 //	                so PG's inner_join_rels union covers them all
-//	lhs_strict    = a spanning clause exists (same approximation
-//	                existsUnnestSJInfo makes for params)
+//	lhs_strict    = a spanning clause exists
 //	semi_rhs_exprs / can_btree / can_hash = from the AND'ed equality
-//	clauses, mirroring inUnnestSJInfo's population.
-func pulledSemiJoinInfo(jointype parser.JoinType, rhs, emittingBits RelSet, spanning []Expr, allSpans []leafSpan) *SpecialJoinInfo {
+//	clauses.
+func pulledSemiJoinInfo(jointype parser.JoinType, rhs, emittingBits RelSet, spanning, outerOnly []Expr, need RelSet, allSpans []leafSpan, lower []*SpecialJoinInfo) *SpecialJoinInfo {
 	sj := &SpecialJoinInfo{
 		Jointype:     jointype,
 		SynLefthand:  emittingBits,
@@ -928,12 +1685,32 @@ func pulledSemiJoinInfo(jointype parser.JoinType, rhs, emittingBits RelSet, span
 		MinRighthand: rhs,
 		LhsStrict:    len(spanning) > 0,
 	}
-	for _, q := range spanning {
+	for _, q := range append(append([]Expr(nil), spanning...), outerOnly...) {
 		if rs, ok := relidsOfExpr(q, allSpans); ok {
 			sj.MinLefthand |= rs & emittingBits
 		}
 	}
-	if jointype != parser.JoinSemi {
+	sj.MinLefthand |= need & emittingBits
+	if sj.MinLefthand == 0 {
+		sj.MinLefthand = emittingBits
+	}
+	// A lower outer join whose nullable side the clauses read has to come first
+	// (make_outerjoininfo, "Lower OJ is in our LHS"); a FULL join always.
+	for _, other := range lower {
+		both := other.SynLefthand | other.SynRighthand
+		switch other.Jointype {
+		case parser.JoinLeft:
+			if relsOverlap(sj.MinLefthand, other.SynRighthand) {
+				sj.MinLefthand |= both & emittingBits
+			}
+		case parser.JoinFull:
+			if relsOverlap(emittingBits, both) {
+				sj.MinLefthand |= both & emittingBits
+			}
+		}
+	}
+	// A leaf with a parameter has no unique-ified path.
+	if jointype != parser.JoinSemi || need != 0 {
 		return sj
 	}
 	// compute_semijoin_info: AND'ed equality clauses with RHS vars on
@@ -952,9 +1729,9 @@ func pulledSemiJoinInfo(jointype parser.JoinType, rhs, emittingBits RelSet, span
 		rightRs, rok := relidsOfExpr(b.Right, allSpans)
 		switch {
 		case rok && relsSubset(rightRs, rhs) && (!lok || !relsOverlap(leftRs, rhs)):
-			rhsExprs = append(rhsExprs, b.Right)
+			rhsExprs = append(rhsExprs, uniqueOperand(b.Right))
 		case lok && relsSubset(leftRs, rhs) && (!rok || !relsOverlap(rightRs, rhs)):
-			rhsExprs = append(rhsExprs, b.Left)
+			rhsExprs = append(rhsExprs, uniqueOperand(b.Left))
 		default:
 			allEq = false
 		}
@@ -969,6 +1746,14 @@ func pulledSemiJoinInfo(jointype parser.JoinType, rhs, emittingBits RelSet, span
 		sj.SemiRhsProblemSpace = true
 	}
 	return sj
+}
+
+// uniqueOperand is e without a cast that keeps different values different.
+func uniqueOperand(e Expr) Expr {
+	if c, ok := e.(*CastExpr); ok && c.IsOperandCast() && (c.SourceType == "int2" || c.SourceType == "int4" || c.SourceType == "float4") {
+		return c.Operand
+	}
+	return e
 }
 
 // rebasePulledQual moves one bound body conjunct into problem space:
@@ -1119,7 +1904,7 @@ func rebasePulledQual(q Expr, pb *jtPulledBody, pullSpans []leafSpan, emittingTo
 	// becomes a hashed ANY over the inner columns (its ParParam/Args
 	// binding dissolves into the operand). Fail-open: an unconvertible
 	// EXISTS keeps the pre-lowered SubPlan form.
-	out = keptExistsToAnyQual(out)
+	out = keptExistsToAnyQual(out, ctx.cat)
 	return out, true
 }
 
@@ -1153,25 +1938,6 @@ func emittingBindingAt(ctx *resolveContext, idx int) (rangeBinding, bool) {
 	return rangeBinding{}, false
 }
 
-// exprHasOuterRefAtLevel reports whether e contains an OuterColumnRef
-// at exactly `level` hops from the current scope.
-func exprHasOuterRefAtLevel(e Expr, level int) bool {
-	if e == nil {
-		return false
-	}
-	found := false
-	ok := walkExprRefs(e, scopeIgnore, exprVisitor{
-		Visit: func(n Expr) bool {
-			if o, isOuter := n.(*OuterColumnRef); isOuter && o.Level == level {
-				found = true
-				return false
-			}
-			return true
-		},
-	})
-	return found || !ok
-}
-
 // nestedBodySpansScopes is convert_EXISTS_sublink_to_join's
 // `bms_is_subset(upper_varnos, available_rels)` test (subselect.c) for a
 // NESTED sublink (depth > 0): pull_up_sublinks_qual_recurse offers the
@@ -1182,21 +1948,20 @@ func exprHasOuterRefAtLevel(e Expr, level int) bool {
 // AND c.z = b.w))` plans as a semi join a ⋈ b with the inner EXISTS in its
 // Join Filter. M0146-0015c.
 func nestedBodySpansScopes(quals []Expr, depth int) bool {
-	if depth == 0 || !exprListHasOuterRefAtLevel(quals, 1) {
+	if depth == 0 || !exprListReadsLevel(quals, 1) {
 		return false
 	}
 	for level := 2; level <= maxPulledSublinkDepth+1; level++ {
-		if exprListHasOuterRefAtLevel(quals, level) {
+		if exprListReadsLevel(quals, level) {
 			return true
 		}
 	}
 	return false
 }
 
-// exprListHasOuterRefAtLevel is exprHasOuterRefAtLevel over a slice.
-func exprListHasOuterRefAtLevel(es []Expr, level int) bool {
+func exprListReadsLevel(es []Expr, level int) bool {
 	for _, e := range es {
-		if exprHasOuterRefAtLevel(e, level) {
+		if exprReadsLevel(e, level) {
 			return true
 		}
 	}
@@ -1253,13 +2018,9 @@ func bodyQualsAdmitSublinks(where Expr, onQuals []Expr, depth int, cat catalog.C
 // pre-lowered PARAM_EXEC slots whose Args are problem-space exprs
 // (pulledsublink.go). Admission is therefore per sublink, not per qual:
 //
-//   - a LOWERABLE sublink (scalar subquery, EXISTS, scalar-IN with a plan)
-//     must pass keptSubplanAdmissible — cloneable, no LATERAL inside, no
-//     volatile work inside, and every escaping ref landing on the body, a
-//     pulled ancestor, or the emitting scope;
-//   - an EXCLUDED eval-site kind (row-ctor IN, ARRAY subquery, multi-assign)
-//     cannot be re-based at all — it rides only while uncorrelated, exactly
-//     as before (the rebase's excluded check keeps refusing it otherwise).
+//   - a LOWERABLE sublink must pass keptSubplanAdmissible;
+//   - a multi-assignment cannot be re-based at all — it rides only while
+//     uncorrelated (the rebase's excluded check refuses it otherwise).
 func bodyQualsAdmitSublinkList(quals []Expr, depth int, cat catalog.Catalog) (string, bool) {
 	for _, q := range quals {
 		if !exprHasSublinkPlan(q) {
@@ -1274,7 +2035,7 @@ func bodyQualsAdmitSublinkList(quals []Expr, depth int, cat catalog.Catalog) (st
 				if handleFor(x) == nil {
 					return true // excluded kind — the rebase decides
 				}
-				if w, ok := keptSubplanAdmissible(x, depth, cat); !ok {
+				if w, ok := keptSubplanAdmissible(x, cat); !ok {
 					why = w
 					return false
 				}
@@ -1294,7 +2055,7 @@ func bodyQualsAdmitSublinkList(quals []Expr, depth int, cat catalog.Catalog) (st
 // from the parent's qual list, because its semantics now live in the child's
 // own semi/anti link. PG does this at prepjointree.c:682-693 (ANY), :736-747
 // (EXISTS) and :836-845 (the NOT arm).
-func extractNestedPullups(quals []Expr, bodyCtx *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) ([]Expr, []*jtPulledBody, []*jtPulledBody) {
+func extractNestedPullups(quals []Expr, allowLarg bool, bodyCtx *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) ([]Expr, []*jtPulledBody, []*jtPulledBody) {
 	if depth+1 >= maxPulledSublinkDepth {
 		return quals, nil, nil
 	}
@@ -1305,15 +2066,15 @@ func extractNestedPullups(quals []Expr, bodyCtx *resolveContext, cat catalog.Cat
 	// `&j->larg` under `available_rels1`, the scope THIS body converted
 	// into — before jtlink2 — `&j->rarg` under `child_rels`, this
 	// body's own rels (prepjointree.c:749-754). Binding the nested body
-	// against `bodyCtx.parent` IS the available-rels test: a reference
-	// to this body's own rels cannot resolve there (the arm declines),
-	// while a reference to the enclosing scope lands as a Level-1
+	// against `bodyCtx.parent` is for bodies that do not read this one; a
+	// reference to the enclosing scope lands as a Level-1
 	// correlation — exactly the semi/anti link the j->larg insert
 	// needs. Bounded to depth-1 children: deeper larg bindings name a
 	// pulled body's own scope rather than the emitting problem, and
-	// stay declined (M0146-0015b ledger).
+	// stay declined (M0146-0015b ledger). Below NOT EXISTS allowLarg is false: a
+	// row that the nested sublink removed would have to be kept.
 	largCtx := bodyCtx.parent
-	allowLarg := depth == 0 && largCtx != nil
+	allowLarg = allowLarg && depth == 0 && largCtx != nil
 	for _, q := range quals {
 		if in, okIn := anyPullupConjunct(q); okIn {
 			// No larg arm for ANY: the operand was bound against THIS
@@ -1334,7 +2095,9 @@ func extractNestedPullups(quals []Expr, bodyCtx *resolveContext, cat catalog.Cat
 			continue
 		}
 		if ex, negated, okEx := existsPullupConjunct(q); okEx && ex.Subquery != nil {
-			if allowLarg {
+			// The names of a body that reads this one could be found in the
+			// enclosing scope, too, and mean another table there.
+			if allowLarg && !exprReadsLevel(ex, 0) {
 				if child, _, ok := pullUpExistsBody(ex, negated, largCtx, cat, ps, depth+1); ok {
 					largChildren = append(largChildren, child)
 					continue
@@ -1378,52 +2141,9 @@ func exprListHasSublinkPlan(es []Expr) bool {
 	return false
 }
 
-// exprListHasLocalAndLevel1Ref reports whether any expression in es
-// carries both a same-scope `*ColumnRef` (a body-local column, in the
-// bound body's own space) and an `*OuterColumnRef{Level:1}` (a parent
-// reference) — the shape a pulled conjunct needs to become the
-// semi/anti link predicate after rebase.
-func exprListHasLocalAndLevel1Ref(es []Expr) bool {
-	for _, e := range es {
-		hasLocal, hasOuter := false, false
-		ok := walkExprRefs(e, scopeIgnore, exprVisitor{
-			Visit: func(n Expr) bool {
-				switch r := n.(type) {
-				case *ColumnRef:
-					hasLocal = true
-				case *OuterColumnRef:
-					if r.Level == 1 {
-						hasOuter = true
-					}
-				}
-				return !(hasLocal && hasOuter)
-			},
-		})
-		if ok && hasLocal && hasOuter {
-			return true
-		}
-	}
-	return false
-}
-
-// pullupVolatileBuiltins mirrors the executor's volatileBuiltins
-// (internal/executor/subplan.go:87-93) — the builtin names whose result
-// can change within one statement, PG's provolatile 'v'. User routines
-// resolve through the catalog below; names in neither place are plain
-// builtins and treated as non-volatile, matching subPlanExprVolatile's
-// resolution order (refusing to decline on every unknown builtin would
-// disable pull-up wholesale, the opposite of PG's explicit markings).
-var pullupVolatileBuiltins = map[string]bool{
-	"random": true, "setseed": true,
-	"nextval": true, "currval": true, "lastval": true, "setval": true,
-	"clock_timestamp": true, "timeofday": true,
-	"gen_random_uuid": true, "gen_random_bytes": true, "uuid_generate_v4": true,
-	"pg_sleep": true, "txid_current": true, "pg_notify": true,
-}
-
 // exprListHasVolatileBuiltin reports whether any expression in es calls
-// a volatile builtin (pullupVolatileBuiltins, or any name PG 18.3's
-// pg_proc.dat marks provolatile 'v' — catalog.BuiltinProcIsVolatile,
+// a volatile builtin (any name PG 18.3's
+// pg_proc.dat marks provolatile 'v' — catalog.FuncNameIsVolatile,
 // M0146-0007h) or a volatile registered routine — the planner-side
 // half of `contain_volatile_functions` for the pull-up gate. Registry
 // volatility uses the same fields subPlanExprVolatile reads
@@ -1438,24 +2158,13 @@ func exprListHasVolatileBuiltin(es []Expr, cat catalog.Catalog) bool {
 				return
 			}
 			name := strings.ToLower(f.Name)
-			if pullupVolatileBuiltins[name] || catalog.BuiltinProcIsVolatile(name) {
+			if catalog.FuncNameIsVolatile(name) {
 				volatile = true
 				return
 			}
-			if cat == nil {
-				return
-			}
-			if rs := cat.Routines(); rs != nil {
-				for _, r := range rs.LookupByName(parser.ObjectName{Name: name}) {
-					// Any overload volatile (or unmarked — the
-					// registry default, which PG treats as
-					// VOLATILE) taints the name, same as
-					// subPlanExprVolatile.
-					if r.Volatile == "v" || r.Volatile == "" {
-						volatile = true
-						return
-					}
-				}
+			// Unmarked is the registry's default, VOLATILE.
+			if r := f.Routine(cat); r != nil && (r.Volatile == "v" || r.Volatile == "") {
+				volatile = true
 			}
 		})
 		if volatile {
@@ -1497,19 +2206,32 @@ func splitAndExcludingPulled(pred Expr, pu *jtPullup) []Expr {
 //     an anti-join would emit the row). goopg's LEGACY unnest does convert
 //     `NOT IN`; that divergence is pre-existing and ledgered, and this arm
 //     does not extend it to the new pipeline.
-//   - `= ANY`-with-an-operator (`AnyOp`), `ALL`, and `x <> ANY(...)`
-//     (`NotEqualAny`) are refused by `inExprIsPlainEquality`, the same gate
-//     the legacy unnest uses: the link predicate this arm synthesises is an
-//     equality, so a non-equality ANY would be a different predicate.
+//   - `ALL`, for the same reason.
+//
+// `x op ANY (SELECT y ...)` is converted for every operator, as in PG; the link
+// predicate is `x op y`.
 func anyPullupConjunct(c Expr) (*InExpr, bool) {
 	in, ok := c.(*InExpr)
 	if !ok || in.Subquery == nil || in.Operand == nil {
 		return nil, false
 	}
-	if in.Negated || !inExprIsPlainEquality(in) {
+	if in.Negated || in.AllOp || !readsOwnLevel(in.Operand) {
 		return nil, false
 	}
 	return in, true
+}
+
+// readsOwnLevel reports whether the left side of `x IN (SELECT ...)` has a Var
+// of its query. Without one there is nothing to join on, and
+// convert_ANY_sublink_to_join (subselect.c) leaves the SubPlan.
+func readsOwnLevel(operand Expr) bool {
+	found := exprContainsColumnRef(operand)
+	walkExprTree(operand, func(x Expr) {
+		_, ctid := x.(*CTIDExpr)
+		_, tableoid := x.(*TableOidExpr)
+		found = found || ctid || tableoid
+	})
+	return found
 }
 
 // pullUpAnyBody is `convert_ANY_sublink_to_join` (subselect.c:1333) at
@@ -1541,7 +2263,10 @@ func anyPullupConjunct(c Expr) (*InExpr, bool) {
 // must be a single non-star expression, because the synthesised equality
 // needs exactly one body column to bind to.
 func pullUpAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
-	sub := in.Subquery
+	mode := parent.pullupModes[pullupKeyOf(in.Subquery)]
+	if mode == pullupKeep {
+		return nil, "any-kept", false
+	}
 	// `contain_volatile_functions(sublink->testexpr)` (subselect.c:1385):
 	// once the testexpr becomes a join clause its evaluation count is the
 	// join's, not once per outer row.
@@ -1558,64 +2283,123 @@ func pullUpAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, ps P
 	// only pull_up_subqueries later decides whether to flatten it. A body
 	// goopg cannot flatten therefore enters the search as that subquery RTE:
 	// one derived leaf.
-	if !sublinkBodyIsSimple(sub) {
-		return pullUpAnyDerivedBody(in, parent, cat, ps)
+	sub := in.Subquery // see reduceInBodies
+	if mode == pullupFlat && sublinkBodyIsSimpleIn(sub, cat) {
+		if pb, _, ok := pullUpFlatAnyBody(in, sub, parent, cat, ps, depth); ok {
+			return pb, "", true
+		}
 	}
-	if len(sub.Targets) != 1 || sub.Targets[0].Expr == nil {
-		return nil, "any-target-not-single", false
+	if sublinkBodyIsPlain(sub, cat) {
+		if pb, targets, _, ok := pullUpDerivedLinks(sub, sub.Targets, parent, cat, ps, depth); ok {
+			if links, _, ok := anyLinkQuals(in, targets); ok {
+				pb.expr, pb.subquery, pb.jointype, pb.quals = in, in.Subquery, parser.JoinSemi, append(pb.quals, links...)
+				return pb, "", true
+			}
+		}
 	}
+	return pullUpAnyDerivedBody(in, parent, cat, ps, depth)
+}
+
+func pullUpFlatAnyBody(in *InExpr, sub *parser.SelectStmt, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
+	sub = pushBodyQuals(sub, parent, cat)
 	bodyCtx, leafScans, leafWidths, onQuals, why, ok := bindPulledBodyScope(sub, parent, cat, ps)
 	if !ok {
 		return nil, "any-" + why, false
 	}
 	for _, q := range onQuals {
-		if exprHasOuterRefAtLevel(q, 1) {
+		if exprReadsLevel(q, 1) {
 			return nil, "any-on-qual-parent-ref", false
 		}
 	}
 	var where Expr
 	if sub.Where != nil {
 		var err error
-		where, err = resolveExpr(sub.Where, bodyCtx)
+		where, err = resolveExpr(reduceInBodies(sub.Where, cat), bodyCtx)
 		if err != nil {
 			return nil, "any-where-not-resolvable", false
 		}
 		// M0146-0042: constant folding, as the EXISTS arm above.
-		if where, err = foldQualConstants(where); err != nil {
+		if where, err = expandVirtualBody(where, sub, bodyCtx.bindings, cat); err != nil {
+			return nil, "any-where-not-resolvable", false
+		}
+		if where, err = foldQualConstants(where, cat); err != nil {
 			return nil, "any-where-not-resolvable", false
 		}
 	}
 	quals := append(splitAnd(where), onQuals...)
-	if nestedBodySpansScopes(quals, depth) {
+	if depth > 0 && exprListReadsLevel(quals, 2) {
+		// The operand is of the parent body, so both would be read.
 		return nil, "nested-spans-scopes", false
 	}
-	quals, children, largChildren := extractNestedPullups(quals, bodyCtx, cat, ps, depth)
+	quals, children, largChildren := extractNestedPullups(quals, true, bodyCtx, cat, ps, depth)
 	if why, ok := bodyQualsAdmitSublinkList(quals, depth, cat); !ok {
 		return nil, "any-" + why, false
 	}
-	if exprListHasVolatileBuiltin(quals, cat) {
+	// The body target, in body-local coordinates.
+	var targets []Expr
+	for _, t := range sub.Targets {
+		if t.Expr == nil {
+			return nil, "any-target-not-single", false
+		}
+		target, err := resolveExpr(t.Expr, bodyCtx)
+		if err != nil {
+			return nil, "any-target-not-resolvable", false
+		}
+		targets = append(targets, target)
+	}
+	// A volatile clause has to be evaluated once per row of the body, so it stays
+	// with it in one leaf; a volatile target makes the body non-simple in PG.
+	if exprListHasVolatileBuiltin(quals, cat) || exprListHasVolatileBuiltin(targets, cat) || exprListHasSublinkPlan(targets) {
 		return nil, "any-volatile-qual", false
 	}
-	// The body target, in body-local coordinates.
-	target, err := resolveExpr(sub.Targets[0].Expr, bodyCtx)
-	if err != nil {
-		return nil, "any-target-not-resolvable", false
+	links, why, ok := anyLinkQuals(in, targets)
+	if !ok {
+		return nil, why, false
 	}
-	outer, okOuter := outerOperandAsLevel1(in.Operand)
-	if !okOuter {
-		return nil, "any-operand-not-outer-columns", false
-	}
-	link := &BinaryOp{Op: parser.OpEq, Left: outer, Right: target}
 	return &jtPulledBody{
 		expr:         in,
+		subquery:     in.Subquery,
 		jointype:     parser.JoinSemi,
 		leafScans:    leafScans,
 		leafWidths:   leafWidths,
+		opaque:       opaqueLeaves(leafScans),
 		bodyBindings: bodyCtx.bindings,
-		quals:        append([]Expr{link}, quals...),
+		quals:        append(quals, links...),
 		children:     children,
 		largChildren: largChildren,
 	}, "", true
+}
+
+// anyLinkQuals is the testexpr of an ANY sublink over the columns of its body.
+func anyLinkQuals(in *InExpr, targets []Expr) ([]Expr, string, bool) {
+	op := in.AnyOp
+	switch {
+	case in.NotEqualAny:
+		op = parser.OpNe
+	case op == parser.OpUnknown:
+		op = parser.OpEq
+	}
+	operands := []Expr{in.Operand}
+	if row, isRow := in.Operand.(*RowExpr); isRow {
+		operands = row.Elems
+		// The columns of a row comparison other than = are no separate clauses.
+		if op != parser.OpEq && len(operands) != 1 {
+			return nil, "any-row-operator", false
+		}
+	}
+	if len(operands) != len(targets) {
+		return nil, "any-target-not-single", false
+	}
+	links := make([]Expr, len(operands))
+	for i, o := range operands {
+		outer, ok := outerOperandAsLevel1(o)
+		if !ok {
+			return nil, "any-operand-not-outer-columns", false
+		}
+		l, r := coerceMixedOperands(outer, targets[i])
+		links[i] = &BinaryOp{Op: op, Left: l, Right: r}
+	}
+	return links, "", true
 }
 
 // anyDerivedAlias is the range-table alias PG gives the subquery RTE it
@@ -1639,15 +2423,38 @@ const anyDerivedAlias = "ANY_subquery"
 // seam files it as the link predicate and the search may unique-ify the
 // leaf into an inner join (`create_unique_path`).
 //
-// One of PG's cases is refused: a CORRELATED body. PG marks that RTE
-// LATERAL (`use_lateral`, subselect.c:1357) and the search then needs a
-// parameterised path for it, which goopg's search does not build for a
-// derived leaf (the M0145-0010 family). The statement keeps the post-hoc
-// route instead, exactly as before this arm existed.
-func pullUpAnyDerivedBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings) (*jtPulledBody, string, bool) {
-	wrap := &parser.SelectStmt{FromExprs: []parser.FromExpr{{
-		Base: parser.RangeVar{Subquery: in.Subquery, Alias: anyDerivedAlias},
-	}}}
+// A body that reads this statement's columns is PG's LATERAL subquery RTE
+// (`use_lateral`, subselect.c:1357), see jtPulledBody.lateral.
+func pullUpAnyDerivedBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
+	pb, why, ok := planDerivedBody(in.Subquery, anyDerivedAlias, parent, cat, ps, depth)
+	if !ok {
+		return nil, why, false
+	}
+	var targets []Expr
+	for i, c := range pb.leafScans[0].Output() {
+		targets = append(targets, &ColumnRef{Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx})
+	}
+	links, why, ok := anyLinkQuals(in, targets)
+	if !ok {
+		return nil, why, false
+	}
+	if sq, ok := pb.leafScans[0].(*SubqueryScan); ok {
+		sq.anyLink = true
+	}
+	pb.expr, pb.subquery, pb.jointype, pb.quals = in, in.Subquery, parser.JoinSemi, links
+	if len(links) == 1 {
+		pb.distinct = queryIsDistinctForFirstColumn(in.Subquery, cat)
+		pb.uniqueOutput = subqueryOutputIsUnique(in.Subquery)
+	}
+	return pb, "", true
+}
+
+// planDerivedBody plans body as a subquery in FROM and makes it the one leaf of a
+// pulled body.
+func planDerivedBody(body *parser.SelectStmt, alias string, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
+	wrap := &parser.SelectStmt{FromExprs: []parser.FromExpr{{Base: parser.RangeVar{Subquery: body, Alias: alias}}},
+		// The join reads all columns of the body.
+		Targets: []parser.ResTarget{{Expr: parser.NewStarExpr(body.Pos(), "", "")}}}
 	// M0146-0058: the wrap is planned WITHOUT the FROM-subquery pull-up.
 	// The leaf must be the body's whole plan — PG's subquery RTE. Through
 	// planFromClause, M0146-0028's pull-up flattened a body
@@ -1655,42 +2462,30 @@ func pullUpAnyDerivedBody(in *InExpr, parent *resolveContext, cat catalog.Catalo
 	// is non-simple only to sublinkBodyIsSimple), leaving the body's bare
 	// scan as the leaf: its WHERE and target were lost and the link bound the
 	// raw column, a wrong answer.
-	node, bodyCtx, _, err := planFromClauseItems(wrap, wrap.FromExprs, nil, nil, cat, ps, parent.rtScope)
-	if err != nil || bodyCtx == nil || len(bodyCtx.bindings) != 1 {
+	node, bodyCtx, err := planPulledFrom(wrap, false, parent, cat, ps)
+	if err != nil || len(bodyCtx.bindings) != 1 {
 		return nil, "any-derived-not-plannable", false
 	}
 	if _, isJoin := node.(*Join); isJoin {
 		return nil, "any-derived-not-one-leaf", false
 	}
-	out := node.Output()
-	if len(out) != 1 {
-		return nil, "any-target-not-single", false
-	}
-	if planHasEscapingOuterRef(node, 1) {
+	refs := escapingRefs(node)
+	if !refs.ok || depth > 0 && (refs.own || refs.above) {
 		return nil, "any-derived-body-correlated", false
 	}
-	if sq, ok := node.(*SubqueryScan); ok {
-		sq.anyLink = true
+	if refs.above && !refs.own {
+		// The leaf runs in the parent's own scope, not below it.
+		var ok bool
+		if node, ok = lowerOuterRefs(node); !ok {
+			return nil, "any-derived-body-correlated", false
+		}
 	}
-	bodyCtx.cat = cat
-	bodyCtx.parent = parent
-	bodyCtx.settings = ps
-	outer, okOuter := outerOperandAsLevel1(in.Operand)
-	if !okOuter {
-		return nil, "any-operand-not-outer-columns", false
-	}
-	target := &ColumnRef{Index: 0, Name: out[0].Name, Type: out[0].Type, SourceTableIdx: out[0].SourceTableIdx}
-	link := &BinaryOp{Op: parser.OpEq, Left: outer, Right: target}
 	return &jtPulledBody{
-		expr:         in,
-		jointype:     parser.JoinSemi,
 		leafScans:    []Node{node},
-		leafWidths:   []int{len(out)},
+		leafWidths:   []int{len(node.Output())},
 		bodyBindings: bodyCtx.bindings,
-		quals:        []Expr{link},
 		derived:      true,
-		distinct:     queryIsDistinctForFirstColumn(in.Subquery, cat),
-		uniqueOutput: subqueryOutputIsUnique(in.Subquery),
+		lateral:      refs.own,
 	}, "", true
 }
 
@@ -1747,6 +2542,10 @@ func foldPulledBodyLeaves(jl joinlist, pos int, bodies []*jtPulledBody, joinLimi
 		for range pb.leafScans {
 			right = append(right, leafItem(pos))
 			pos++
+		}
+		if pb.side != 0 {
+			jl = jl.onSide(pb.side, right)
+			continue
 		}
 		if nested {
 			jl = append(jl, right...)

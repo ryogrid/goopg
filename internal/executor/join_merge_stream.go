@@ -29,22 +29,11 @@ package executor
 // this explicitly). The bound is what matters: a group is at most one distinct
 // key's worth of inner rows, where the old code held the whole side.
 //
-// Emission order is deliberately identical to the array implementation, so
-// that neither the regress `.out` files nor the TPC-DS SF0.5 checksums can
-// move under a change whose whole point is memory shape:
-//
-//	1. the merge proper, in key order; within an equal-key group, every
-//	   left row against every buffered inner row, then that left row's
-//	   null-extension if the residual rejected all of them, then the
-//	   group's unmatched inner rows;
-//	2. the tail: remaining left rows, then remaining right rows;
-//	3. the NULL-keyed rows: left, then right.
-//
-// (3) is why a NULL key is carried as a per-row flag that sorts AFTER every
-// real key rather than being filed in a side list as `buildMergeSide` did: a
-// stream cannot come back for a side list, but it can be told that the null
-// rows are last. The four-state tail below walks (2) and (3) in the old order
-// while holding one row per side.
+// Rows come out in key order; within an equal-key group, every left row against
+// every buffered inner row, then that left row's null-extension if the residual
+// rejected all of them, then the group's unmatched inner rows. A row with a NULL
+// key matches nothing and is emitted, for an outer join, where it stands in its
+// input: the result has the order of the outer input, which the planner relies on.
 
 import (
 	"fmt"
@@ -63,7 +52,7 @@ func errMergeKeyNil() error { return fmt.Errorf("merge join key is nil") }
 
 // mergeStreamRow is one row of a sorted merge side together with its evaluated
 // key tuple. nullKey marks a row with a NULL in ANY key column: it can match
-// nothing (the componentwise rule initMergeKeys documents) and sorts last.
+// nothing (the componentwise rule initMergeKeys documents).
 type mergeStreamRow struct {
 	row     Row
 	keys    []Datum
@@ -85,12 +74,9 @@ type mergeSortedSource struct {
 	child    Operator
 	isLeft   bool
 	keyExprs []optimizer.Expr
-	// keyTrims[i] flags a bpchar-typed key expression on this side: the
-	// merge's equality (compareMergeKeys on the evaluated key datums)
-	// must see the same bcTruelen image the scalar `=` sees, or a
-	// char(10) = char(20) merge pair can never meet — the merge-join
-	// sibling of the hash buildKeyTrim/probeKeyTrim flags. M0146.
-	keyTrims []bool
+	// forms are those of the keys on this side: the merge must see the same
+	// value as the operator =. M0146.
+	forms    keyForms
 	nkeys    int
 
 	// Widths of the merged column space this side's key expressions are
@@ -117,6 +103,124 @@ type mergeSortedSource struct {
 	cursors []*mergeRunCursor
 
 	sortErr error
+
+	// streaming: the child has the order of the keys and is read row by row.
+	streaming bool
+	prevKeys  []Datum
+	// The rows and keys of a streaming source are in memory that is used again:
+	// free has the rows that the join released, keyBufs the keys of the last row
+	// and of the one before it.
+	free    []Row
+	keyBufs [2][]Datum
+}
+
+// release gives a row back that next returned.
+func (s *mergeSortedSource) release(row Row) {
+	if s.streaming {
+		s.free = append(s.free, row)
+	}
+}
+
+// ownedRow copies the row of slot into a released one. Only the slice is used again:
+// the strings can be in the result, so they are new.
+func (s *mergeSortedSource) ownedRow(slot TupleSlot) Row {
+	var row Row
+	if n := len(s.free); n > 0 {
+		row, s.free = s.free[n-1][:0], s.free[:n-1]
+	}
+	row = appendSlotCells(row, slot)
+	for i := range row {
+		if row[i].ArenaID != 0 {
+			row[i] = row[i].MaterializeArena()
+		}
+	}
+	return row
+}
+
+// canStream says whether the plan's promise about the input's order is enough: the
+// order of the Sort, the index or the server must be that of compareMergeKeys.
+func (s *mergeSortedSource) canStream() bool {
+	o := s.o
+	if o.plan == nil || !o.plan.InputsSorted || s.nkeys == 0 {
+		return false
+	}
+	input := o.plan.Right
+	if s.isLeft {
+		input = o.plan.Left
+	}
+	_, sortedHere := input.(*optimizer.Sort)
+	for i, e := range s.keyExprs {
+		if i < len(o.mergeKeyText) && o.mergeKeyText[i] {
+			if !sortedHere { // a server may sort by another collation
+				return false
+			}
+			continue
+		}
+		t, ok := optimizer.ExprResultType(e)
+		if !ok || t.IsArray {
+			return false
+		}
+		switch t.Name {
+		case "int2", "smallint", "int4", "integer", "int", "int8", "bigint", "oid", "numeric", "decimal",
+			"float4", "real", "float8", "double precision", "date", "timestamp", "timestamp without time zone",
+			"timestamptz", "timestamp with time zone", "uuid":
+		default: // an enum, a row, a user's type: sorted by its operator class
+			return false
+		}
+	}
+	return true
+}
+
+func (s *mergeSortedSource) nullsFirst(key int) bool {
+	order := s.o.mergeKeyOrder
+	return key < len(order) && order[key].NullsFirst
+}
+
+func (s *mergeSortedSource) emitsUnmatched() bool {
+	switch s.o.plan.Type {
+	case optimizer.JoinTypeFull:
+		return true
+	case optimizer.JoinTypeLeft, optimizer.JoinTypeAnti:
+		return s.isLeft
+	case optimizer.JoinTypeRight:
+		return !s.isLeft
+	}
+	return false
+}
+
+// nextSorted is next for a streaming source.
+func (s *mergeSortedSource) nextSorted() (mergeStreamRow, error) {
+	for {
+		row, err := s.pull()
+		if err != nil {
+			return mergeStreamRow{}, err
+		}
+		keys, nullKey, err := s.keyRow(row)
+		if err != nil {
+			return mergeStreamRow{}, err
+		}
+		if nullKey {
+			if s.emitsUnmatched() {
+				return mergeStreamRow{row: row, keys: keys, nullKey: true}, nil
+			}
+			if s.prevKeys != nil && keys[0].IsNull() && !s.nullsFirst(0) {
+				return mergeStreamRow{}, EOF // the NULLs are last
+			}
+			s.release(row)
+			continue
+		}
+		if s.prevKeys != nil {
+			cmp, err := compareMergeKeys(s.prevKeys, keys, s.o.plan.Pos(), s.o.mergeKeyText, s.o.mergeKeyOrder)
+			if err != nil {
+				return mergeStreamRow{}, err
+			}
+			if cmp > 0 {
+				return mergeStreamRow{}, &ExecError{Code: "XX000", Message: "mergejoin input data is out of order"}
+			}
+		}
+		s.prevKeys = keys
+		return mergeStreamRow{row: row, keys: keys}, nil
+	}
 }
 
 // mergeRunCursor is one sorted run — a spill file or the in-memory tail —
@@ -136,9 +240,6 @@ type mergeRunCursor struct {
 
 func newMergeSortedSource(o *joinOp, child Operator, isLeft bool) (*mergeSortedSource, error) {
 	keyExprs := o.mergeSideKeyExprs(isLeft)
-	if len(keyExprs) == 0 {
-		return nil, errMergeKeyNil()
-	}
 	for _, e := range keyExprs {
 		if e == nil {
 			return nil, errMergeKeyNil()
@@ -149,20 +250,16 @@ func newMergeSortedSource(o *joinOp, child Operator, isLeft bool) (*mergeSortedS
 	// never disagree.
 	o.ensureMergeExprs()
 	other := o.mergeSideKeyExprs(!isLeft)
-	keyTrims := make([]bool, len(keyExprs))
+	forms := make(keyForms, len(keyExprs))
 	for i, e := range keyExprs {
-		otherBP := int64(0)
-		if i < len(other) {
-			otherBP = declaredBpcharTypmod(other[i])
-		}
-		keyTrims[i] = declaredBpcharTypmod(e) > 0 || (isBareStringLit(e) && otherBP > 0)
+		forms[i] = exprKeyForm(e, exprAt(other, i))
 	}
 	s := &mergeSortedSource{
 		o:        o,
 		child:    child,
 		isLeft:   isLeft,
 		keyExprs: keyExprs,
-		keyTrims: keyTrims,
+		forms:    forms,
 		nkeys:    len(keyExprs),
 		rowSlot:  SlotFromRow(child.Schema(), nil),
 	}
@@ -207,12 +304,18 @@ func (s *mergeSortedSource) pull() (Row, error) {
 	}
 	// Retention boundary: the run outlives the pull, so the row must be
 	// owned (the sortOp contract, M0071-0010 Stage B).
+	if s.streaming {
+		return s.ownedRow(slot), nil
+	}
 	return slot.Materialize().Row(), nil
 }
 
 // fill drains the child into sorted runs. Resident bytes never exceed the
 // budget: the chunk is sorted, written out and dropped each time it does.
 func (s *mergeSortedSource) fill(ctx *Context) error {
+	if s.streaming {
+		return nil
+	}
 	var chunkBytes int64
 	pulled := 0
 	for {
@@ -271,11 +374,22 @@ func (s *mergeSortedSource) keyRow(row Row) ([]Datum, bool, error) {
 	}
 	s.rowSlot.row = row
 	slot := s.keySlot.rebind(s.rowSlot, self, s.otherWidth, s.isLeft)
-	if len(s.keyBlock) < s.nkeys {
-		s.keyBlock = make([]Datum, mergeKeyBlockRows*s.nkeys)
+	var keys []Datum
+	if s.streaming {
+		if s.keyBufs[0] == nil {
+			s.keyBufs[0], s.keyBufs[1] = make([]Datum, s.nkeys), make([]Datum, s.nkeys)
+		}
+		keys = s.keyBufs[0]
+		if len(s.prevKeys) > 0 && &keys[0] == &s.prevKeys[0] {
+			keys = s.keyBufs[1]
+		}
+	} else {
+		if len(s.keyBlock) < s.nkeys {
+			s.keyBlock = make([]Datum, mergeKeyBlockRows*s.nkeys)
+		}
+		keys = s.keyBlock[:s.nkeys:s.nkeys]
+		s.keyBlock = s.keyBlock[s.nkeys:]
 	}
-	keys := s.keyBlock[:s.nkeys:s.nkeys]
-	s.keyBlock = s.keyBlock[s.nkeys:]
 	// E-05: compiled twin of the key evaluators (nodes compiled at
 	// source construction from the same keyExprs). Wrapper logic below
 	// (NULL → nullKey) is untouched; only dispatch changes. The length
@@ -286,6 +400,7 @@ func (s *mergeSortedSource) keyRow(row Row) ([]Datum, bool, error) {
 		nodes = s.o.mergeKeyNodesR
 	}
 	useCompiled := len(nodes) == len(s.keyExprs)
+	nullKey := false
 	for i, e := range s.keyExprs {
 		var v Datum
 		var err error
@@ -300,30 +415,42 @@ func (s *mergeSortedSource) keyRow(row Row) ([]Datum, bool, error) {
 		if v.IsNull() {
 			// A NULL in any key column makes that column's equality NULL,
 			// so the row matches nothing. It still has to be EMITTED for
-			// an outer side, which is what the nullKey flag buys: the row
-			// stays in the stream and sorts behind every real key.
-			return keys, true, nil
+			// an outer side, in its place.
+			nullKey, keys[i] = true, NullDatum
+			continue
 		}
-		if i < len(s.keyTrims) && s.keyTrims[i] {
-			v = trimStringDatum(v)
-		}
+		v = s.forms.of(s.o.ctx, i, v)
 		keys[i] = v
 	}
-	return keys, false, nil
+	return keys, nullKey, nil
 }
 
-// less is the run comparator: real keys before NULL-keyed rows, then the key
-// tuple lexicographically (compareMergeKeys — the same comparator the group
-// boundary uses, so the order the sides merge on and the equality that closes
-// a group cannot disagree).
+// less is the run comparator: the key tuple lexicographically (compareMergeKeys — the
+// same comparator the group boundary uses, so the order the sides merge on and the
+// equality that closes a group cannot disagree), the NULLs of each key in their place.
 func (s *mergeSortedSource) less(a, b mergeStreamRow) bool {
-	if a.nullKey != b.nullKey {
-		return !a.nullKey
+	from, text, order := 0, s.o.mergeKeyText, s.o.mergeKeyOrder
+	for i := range a.keys {
+		if !a.nullKey && !b.nullKey {
+			break
+		}
+		an, bn := a.keys[i].IsNull(), b.keys[i].IsNull()
+		if !an && !bn {
+			continue
+		}
+		cmp, err := compareMergeKeys(a.keys[from:i], b.keys[from:i], s.o.plan.Pos(), text[min(from, len(text)):], order[min(from, len(order)):])
+		if err != nil && s.sortErr == nil {
+			s.sortErr = err
+		}
+		if err != nil || cmp != 0 {
+			return cmp < 0
+		}
+		if an != bn {
+			return bn != s.nullsFirst(i)
+		}
+		from = i + 1
 	}
-	if a.nullKey {
-		return false
-	}
-	cmp, err := compareMergeKeys(a.keys, b.keys, s.o.plan.Pos(), s.o.mergeKeyText, s.o.mergeKeyDesc)
+	cmp, err := compareMergeKeys(a.keys[from:], b.keys[from:], s.o.plan.Pos(), text[min(from, len(text)):], order[min(from, len(order)):])
 	if err != nil {
 		if s.sortErr == nil {
 			s.sortErr = err
@@ -363,13 +490,10 @@ func (s *mergeSortedSource) flushRun() error {
 		payload = payload[:0]
 		if r.nullKey {
 			payload = append(payload, NewIntDatum(1))
-			for i := 0; i < s.nkeys; i++ {
-				payload = append(payload, NullDatum)
-			}
 		} else {
 			payload = append(payload, NewIntDatum(0))
-			payload = append(payload, r.keys...)
 		}
+		payload = append(payload, r.keys...)
 		payload = append(payload, r.row...)
 		if err := w.WriteRow(payload); err != nil {
 			w.Close()
@@ -394,6 +518,9 @@ func (s *mergeSortedSource) flushRun() error {
 
 // next yields the smallest remaining row of the side, EOF when drained.
 func (s *mergeSortedSource) next() (mergeStreamRow, error) {
+	if s.streaming {
+		return s.nextSorted()
+	}
 	if len(s.cursors) == 0 {
 		// The whole side fit the budget: no run merge, just the sorted tail.
 		if s.tailIdx >= len(s.tail) {
@@ -444,10 +571,7 @@ func (c *mergeRunCursor) advance() error {
 	}
 	n := c.src.nkeys
 	nullKey := !payload[0].IsNull() && payload[0].Int == 1
-	var keys []Datum
-	if !nullKey {
-		keys = payload[1 : 1+n : 1+n]
-	}
+	keys := payload[1 : 1+n : 1+n]
 	c.cur = mergeStreamRow{row: payload[1+n:], keys: keys, nullKey: nullKey}
 	c.live = true
 	return nil
@@ -475,16 +599,12 @@ func (s *mergeSortedSource) close() {
 // The join state machine
 // ---------------------------------------------------------------------------
 
-// Phases. The first three are the merge proper; the last four walk the tail in
-// the order the array implementation emitted it (see the file header).
+// Phases: the merge, and what is left of one side when the other has ended.
 const (
 	mjPhaseMerge = iota
 	mjPhaseGroup
 	mjPhaseGroupFill
-	mjPhaseTailLeftReal
-	mjPhaseTailRightReal
-	mjPhaseTailLeftNull
-	mjPhaseTailRightNull
+	mjPhaseTail
 	mjPhaseDone
 )
 
@@ -499,6 +619,8 @@ type mergeJoinStream struct {
 	nullRight Row
 	fillLeft  bool
 	fillRight bool
+	// leftOnly: a semi or anti join emits outer rows as they are.
+	leftOnly bool
 
 	phase int
 
@@ -526,23 +648,45 @@ type mergeJoinStream struct {
 	// residual rejects a whole large group makes progress without emitting
 	// anything, and that is exactly the case a cancel has to interrupt.
 	steps int
+
+	joined  Row // the pair that next returns, valid until the next call
+	emitted Row // an outer row that next returned as it is
+}
+
+func (m *mergeJoinStream) pair(a, b Row) Row {
+	m.joined = append(append(m.joined[:0], a...), b...)
+	return m.joined
+}
+
+// dropLeft lets go of the current outer row, which the caller can still return.
+func (m *mergeJoinStream) dropLeft() {
+	if m.emitted != nil { // of a step that returned nothing
+		m.left.release(m.emitted)
+	}
+	m.haveL, m.emitted = false, m.lr.row
 }
 
 func newMergeJoinStream(o *joinOp, leftWidth, rightWidth int,
 	left, right *mergeSortedSource) *mergeJoinStream {
+	semi, anti := o.plan.Type == optimizer.JoinTypeSemi, o.plan.Type == optimizer.JoinTypeAnti
 	return &mergeJoinStream{
+		leftOnly:  semi || anti,
 		o:         o,
 		left:      left,
 		right:     right,
 		nullLeft:  nullRow(leftWidth),
 		nullRight: nullRow(rightWidth),
-		fillLeft:  o.plan.Type == optimizer.JoinTypeLeft || o.plan.Type == optimizer.JoinTypeFull,
+		fillLeft:  o.plan.Type == optimizer.JoinTypeLeft || o.plan.Type == optimizer.JoinTypeFull || anti,
 		fillRight: o.plan.Type == optimizer.JoinTypeRight || o.plan.Type == optimizer.JoinTypeFull,
 	}
 }
 
 // next returns the join's next output row, or EOF.
 func (m *mergeJoinStream) next() (Row, error) {
+	if m.emitted != nil {
+		m.left.release(m.emitted)
+		m.emitted = nil
+	}
 	for {
 		// M0058-0005: the array implementation checked cancellation every
 		// 256 left rows; a streaming join checks every 256 state-machine
@@ -566,10 +710,8 @@ func (m *mergeJoinStream) next() (Row, error) {
 			row, ok, err = m.stepGroup()
 		case mjPhaseGroupFill:
 			row, ok, err = m.stepGroupFill()
-		case mjPhaseTailLeftReal, mjPhaseTailLeftNull:
-			row, ok, err = m.stepTailLeft()
-		case mjPhaseTailRightReal, mjPhaseTailRightNull:
-			row, ok, err = m.stepTailRight()
+		case mjPhaseTail:
+			row, ok, err = m.stepTail()
 		default:
 			return nil, EOF
 		}
@@ -580,6 +722,14 @@ func (m *mergeJoinStream) next() (Row, error) {
 			return row, nil
 		}
 	}
+}
+
+// unmatchedLeft is MJFillOuter.
+func (m *mergeJoinStream) unmatchedLeft() Row {
+	if m.leftOnly {
+		return m.lr.row
+	}
+	return m.pair(m.lr.row, m.nullRight)
 }
 
 // loadLeft / loadRight keep the one-tuple-per-side lookahead filled.
@@ -614,39 +764,41 @@ func (m *mergeJoinStream) loadRight() error {
 }
 
 // stepMerge is PG's EXEC_MJ_SKIP: compare the two current keys and advance the
-// lesser, null-extending it when its side is an outer one. A NULL-keyed row on
-// either side ends the merge, because both sides sort their NULL keys last and
-// a NULL key matches nothing.
+// lesser, null-extending it when its side is an outer one. A row with a NULL key
+// is such a row whatever the other side has (MJEVAL_NONMATCHABLE).
 func (m *mergeJoinStream) stepMerge() (Row, bool, error) {
 	if err := m.loadLeft(); err != nil {
 		return nil, false, err
 	}
+	if m.haveL && m.lr.nullKey {
+		return m.skipLeft()
+	}
+	if !m.haveL && !m.fillRight {
+		m.phase = mjPhaseDone
+		return nil, false, nil
+	}
 	if err := m.loadRight(); err != nil {
 		return nil, false, err
 	}
-	if !m.haveL || !m.haveR || m.lr.nullKey || m.rr.nullKey {
-		m.phase = mjPhaseTailLeftReal
+	if m.haveR && m.rr.nullKey {
+		return m.skipRight()
+	}
+	if !m.haveL || !m.haveR {
+		m.phase = mjPhaseTail
 		return nil, false, nil
 	}
-	cmp, err := compareMergeKeys(m.lr.keys, m.rr.keys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyDesc)
+	cmp, err := compareMergeKeys(m.lr.keys, m.rr.keys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyOrder)
 	if err != nil {
 		return nil, false, err
 	}
+	if cmp == 0 && m.o.mergeConstFalse {
+		cmp = 1 // mj_ConstFalseJoin
+	}
 	switch {
 	case cmp < 0:
-		m.haveL = false
-		if m.fillLeft {
-			return concatRows(m.lr.row, m.nullRight), true, nil
-		}
-		return nil, false, nil
+		return m.skipLeft()
 	case cmp > 0:
-		m.haveR = false
-		if m.fillRight {
-			merged := concatRows(m.nullLeft, m.rr.row)
-			m.o.coalesceUsingRow(merged)
-			return merged, true, nil
-		}
-		return nil, false, nil
+		return m.skipRight()
 	}
 	if err := m.bufferGroup(); err != nil {
 		return nil, false, err
@@ -676,17 +828,26 @@ func (m *mergeJoinStream) bufferGroup() error {
 		if !m.haveR || m.rr.nullKey {
 			break
 		}
-		cmp, err := compareMergeKeys(m.groupKeys, m.rr.keys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyDesc)
+		cmp, err := compareMergeKeys(m.groupKeys, m.rr.keys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyOrder)
 		if err != nil {
 			return err
 		}
 		if cmp != 0 {
 			break
 		}
-		if err := m.appendGroupRow(m.rr.row, limit); err != nil {
-			return err
+		// The first match decides, so a semi or anti join without another
+		// condition needs one row of the group.
+		if !m.leftOnly || m.o.mergeResidual != nil || m.groupCount == 0 {
+			if err := m.appendGroupRow(m.rr.row, limit); err != nil {
+				return err
+			}
+		} else {
+			m.right.release(m.rr.row)
 		}
 		m.haveR = false
+		if m.o.mergeResidual == nil && (m.o.plan.InnerUnique || m.leftOnly) {
+			break // skip_mark_restore: no need to look for more
+		}
 	}
 	if m.groupWriter != nil {
 		if err := m.groupWriter.Close(); err != nil {
@@ -733,7 +894,9 @@ func (m *mergeJoinStream) appendGroupRow(row Row, limit int64) error {
 		m.groupWriter = w
 		m.groupPath = w.Path()
 	}
-	return m.groupWriter.WriteRow(row)
+	err := m.groupWriter.WriteRow(row)
+	m.right.release(row)
+	return err
 }
 
 // groupRowAt returns the group's i-th inner row. Callers walk i upward, so the
@@ -775,7 +938,10 @@ func (m *mergeJoinStream) stepGroup() (Row, bool, error) {
 		}
 		i := m.groupIdx
 		m.groupIdx++
-		joined := concatRows(m.lr.row, g)
+		var joined Row
+		if !m.leftOnly || m.o.mergeResidual != nil {
+			joined = m.pair(m.lr.row, g)
+		}
 		ok, err := m.o.mergeResidualMatch(joined)
 		if err != nil {
 			return nil, false, err
@@ -784,8 +950,27 @@ func (m *mergeJoinStream) stepGroup() (Row, bool, error) {
 			return nil, false, nil
 		}
 		m.leftMatched = true
+		if m.leftOnly {
+			m.groupIdx = m.groupCount // one match decides
+			if m.fillLeft {
+				return nil, false, nil // an anti join
+			}
+			if marks := m.o.plan.InnerMarks(); len(marks) > 0 {
+				return rowWithMarks(m.lr.row, g, marks), true, nil
+			}
+			return m.lr.row, true, nil
+		}
 		if m.fillRight {
 			m.groupMatched[i] = true
+		}
+		if m.o.plan.NoMatch {
+			if !m.fillRight {
+				m.groupIdx = m.groupCount
+			}
+			return nil, false, nil
+		}
+		if m.o.plan.InnerUnique {
+			m.groupIdx = m.groupCount // single_match
 		}
 		return joined, true, nil
 	}
@@ -795,7 +980,7 @@ func (m *mergeJoinStream) stepGroup() (Row, bool, error) {
 	if !m.leftMatched && m.fillLeft {
 		// The key matched but the residual did not, which is still an
 		// UNMATCHED row for outer-join purposes.
-		out = concatRows(m.lr.row, m.nullRight)
+		out = m.unmatchedLeft()
 		emitted = true
 	}
 	if err := m.advanceOuterInGroup(); err != nil {
@@ -807,12 +992,12 @@ func (m *mergeJoinStream) stepGroup() (Row, bool, error) {
 // advanceOuterInGroup pulls the next outer row and decides whether the group
 // continues with it or is finished.
 func (m *mergeJoinStream) advanceOuterInGroup() error {
-	m.haveL = false
+	m.dropLeft()
 	if err := m.loadLeft(); err != nil {
 		return err
 	}
 	if m.haveL && !m.lr.nullKey {
-		cmp, err := compareMergeKeys(m.lr.keys, m.groupKeys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyDesc)
+		cmp, err := compareMergeKeys(m.lr.keys, m.groupKeys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyOrder)
 		if err != nil {
 			return err
 		}
@@ -845,9 +1030,7 @@ func (m *mergeJoinStream) stepGroupFill() (Row, bool, error) {
 		if m.groupMatched[i] {
 			continue
 		}
-		merged := concatRows(m.nullLeft, g)
-		m.o.coalesceUsingRow(merged)
-		return merged, true, nil
+		return m.pair(m.nullLeft, g), true, nil
 	}
 	return nil, false, m.endGroup()
 }
@@ -855,6 +1038,9 @@ func (m *mergeJoinStream) stepGroupFill() (Row, bool, error) {
 // endGroup releases the group's overflow file and returns to the merge.
 func (m *mergeJoinStream) endGroup() error {
 	m.releaseGroupFile()
+	for _, r := range m.groupMem {
+		m.right.release(r.row)
+	}
 	m.groupMem = m.groupMem[:0]
 	m.groupCount = 0
 	m.phase = mjPhaseMerge
@@ -876,67 +1062,46 @@ func (m *mergeJoinStream) releaseGroupFile() {
 	}
 }
 
-// stepTailLeft drains what is left of the outer side. It runs twice: once for
-// the real-keyed remainder (before the right side's remainder) and once for the
-// NULL-keyed rows (after it) — the order buildMergeSide's separate nullKey list
-// produced.
-func (m *mergeJoinStream) stepTailLeft() (Row, bool, error) {
-	realPhase := m.phase == mjPhaseTailLeftReal
-	if !m.fillLeft {
-		m.phase = m.nextTailPhase()
-		return nil, false, nil
+// skipLeft and skipRight pass a row that has no match.
+func (m *mergeJoinStream) skipLeft() (Row, bool, error) {
+	m.dropLeft()
+	if m.fillLeft {
+		return m.unmatchedLeft(), true, nil
 	}
-	if err := m.loadLeft(); err != nil {
-		return nil, false, err
-	}
-	if !m.haveL {
-		m.phase = m.nextTailPhase()
-		return nil, false, nil
-	}
-	if realPhase && m.lr.nullKey {
-		// Hold the row: the NULL-keyed remainder is emitted two phases
-		// later, after the right side's real remainder.
-		m.phase = mjPhaseTailRightReal
-		return nil, false, nil
-	}
-	m.haveL = false
-	return concatRows(m.lr.row, m.nullRight), true, nil
+	return nil, false, nil
 }
 
-func (m *mergeJoinStream) stepTailRight() (Row, bool, error) {
-	realPhase := m.phase == mjPhaseTailRightReal
-	if !m.fillRight {
-		m.phase = m.nextTailPhase()
-		return nil, false, nil
-	}
-	if err := m.loadRight(); err != nil {
-		return nil, false, err
-	}
-	if !m.haveR {
-		m.phase = m.nextTailPhase()
-		return nil, false, nil
-	}
-	if realPhase && m.rr.nullKey {
-		m.phase = mjPhaseTailLeftNull
-		return nil, false, nil
-	}
+func (m *mergeJoinStream) skipRight() (Row, bool, error) {
 	m.haveR = false
-	merged := concatRows(m.nullLeft, m.rr.row)
-	m.o.coalesceUsingRow(merged)
-	return merged, true, nil
+	var out Row
+	if m.fillRight {
+		out = m.pair(m.nullLeft, m.rr.row)
+	}
+	m.right.release(m.rr.row)
+	return out, m.fillRight, nil
 }
 
-func (m *mergeJoinStream) nextTailPhase() int {
-	switch m.phase {
-	case mjPhaseTailLeftReal:
-		return mjPhaseTailRightReal
-	case mjPhaseTailRightReal:
-		return mjPhaseTailLeftNull
-	case mjPhaseTailLeftNull:
-		return mjPhaseTailRightNull
-	default:
-		return mjPhaseDone
+// stepTail emits the rest of the side that has rows, if they belong to the result
+// (EXEC_MJ_ENDOUTER, EXEC_MJ_ENDINNER).
+func (m *mergeJoinStream) stepTail() (Row, bool, error) {
+	if m.fillLeft {
+		if err := m.loadLeft(); err != nil {
+			return nil, false, err
+		}
+		if m.haveL {
+			return m.skipLeft()
+		}
 	}
+	if m.fillRight {
+		if err := m.loadRight(); err != nil {
+			return nil, false, err
+		}
+		if m.haveR {
+			return m.skipRight()
+		}
+	}
+	m.phase = mjPhaseDone
+	return nil, false, nil
 }
 
 func (m *mergeJoinStream) close() {

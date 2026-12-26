@@ -1,0 +1,31 @@
+-- the join search starts with the right side of a RIGHT JOIN, which decides between plans of equal cost
+set client_min_messages=warning;
+create extension postgres_fdw;
+DO $$ BEGIN
+  EXECUTE format('CREATE SERVER lb FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', port %L, dbname %L)', current_setting('port'), current_database());
+  EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER lb OPTIONS (user %L, password_required ''false'')', current_user);
+END $$;
+create table l1(a int primary key, b int); insert into l1 select i, i%50 from generate_series(1,1000) i;
+create table l2(a int primary key, b int); insert into l2 select i, i%50 from generate_series(1,1000) i;
+create table l3(a int primary key, b int); insert into l3 select i, i%50 from generate_series(500,1500) i;
+create table l4(a int primary key, b int); insert into l4 select i, i%50 from generate_series(1,1000) i;
+create foreign table f1(a int, b int) server lb options (table_name 'l1');
+create foreign table f2(a int, b int) server lb options (table_name 'l2');
+create foreign table f3(a int, b int) server lb options (table_name 'l3');
+create foreign table f4(a int, b int) server lb options (table_name 'l4');
+analyze l1; analyze l2; analyze l3; analyze l4; analyze f1; analyze f2; analyze f3; analyze f4;
+explain (verbose, costs off) select f1.b, f2.b, f3.b from f1 right join f2 on f1.a = f2.a right join f3 on f2.a = f3.a;
+explain (verbose, costs off) select f1.b, f2.b, f3.b from f1 left join f2 on f1.a = f2.a right join f3 on f2.a = f3.a;
+explain (verbose, costs off) select f1.b, f2.b, f3.b from f1 join f2 on f1.a = f2.a right join f3 on f2.a = f3.a;
+explain (verbose, costs off) select f1.b, f2.b, f3.b from f1 right join f2 on f1.a = f2.a left join f3 on f2.a = f3.a;
+explain (verbose, costs off) select f1.b, f2.b, f3.b from f1 right join f2 on f1.a = f2.a join f3 on f2.a = f3.a;
+explain (verbose, costs off) select f1.b, f2.b, f3.b, f4.b from f1 right join f2 on f1.a = f2.a right join f3 on f2.a = f3.a right join f4 on f3.a = f4.a;
+explain (verbose, costs off) select f1.b, f2.b, f3.b, f4.b from f1 right join (f2 right join f3 on f2.a = f3.a) on f1.a = f3.a left join f4 on f3.a = f4.a;
+explain (verbose, costs off) select f1.b, f2.b from f1 right join f2 on f1.a = f2.a;
+explain (costs off) select l1.b, l2.b, l3.b from l1 right join l2 on l1.a = l2.a right join l3 on l2.a = l3.a;
+explain (costs off) select l1.b, l2.b, l3.b from l1 right join l2 on l1.b = l2.b right join l3 on l2.a = l3.a;
+explain (costs off) select l1.b, l2.b, l4.b from l1 right join l2 on l1.a = l2.a right join l4 on l2.a = l4.a;
+explain (costs off) select l1.b, l2.b, l4.b, l3.b from l1 join l2 on l1.a = l2.a right join l4 on l2.a = l4.a, l3 where l3.a = l4.b;
+explain (costs off) select * from l1 right join l2 on l1.b < 0;
+select count(*), sum(f1.b), sum(f2.b), sum(f3.b) from f1 right join f2 on f1.a = f2.a right join f3 on f2.a = f3.a;
+select count(*), sum(l1.b), sum(l2.b), sum(l3.b) from l1 right join l2 on l1.a = l2.a right join l3 on l2.a = l3.a;

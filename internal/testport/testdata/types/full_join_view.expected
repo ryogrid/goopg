@@ -1,0 +1,87 @@
+-- The conditions of a FULL JOIN are not looked at before the view is read.
+create table a (id int, k int, s text);
+CREATE TABLE
+create view q1 as select t2.id as y, 'a' as u from a t2 full join (select t6.k as y from a t6 group by t6.k) t5 on 5 = 3;
+CREATE VIEW
+\d q1
+                 View "public.q1"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ y      | integer |           |          | 
+ u      | text    |           |          | 
+
+create view q2 as select t2.id as y, 'a' as u from a t2 full join (select distinct t6.k as y from a t6) t5 on true;
+CREATE VIEW
+\d q2
+                 View "public.q2"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ y      | integer |           |          | 
+ u      | text    |           |          | 
+
+create view q3 as select t2.id as y, 'a' as u from a t2 full join (select t6.k as y from a t6 group by t6.k) t5 on t2.id = t5.y;
+CREATE VIEW
+\d q3
+                 View "public.q3"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ y      | integer |           |          | 
+ u      | text    |           |          | 
+
+select t2.id as y, 'a' as u from a t2 full join (select t6.k as y from a t6 group by t6.k) t5 on 5 = 3;
+ y | u 
+---+---
+(0 rows)
+
+select * from q1;
+ y | u 
+---+---
+(0 rows)
+
+create view q4 as select t2.id as y, 'a' as u, t5.* from a t2 full join a t5 on t2.id < t5.k and t2.s > 'a';
+CREATE VIEW
+\d q4
+                 View "public.q4"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ y      | integer |           |          | 
+ u      | text    |           |          | 
+ id     | integer |           |          | 
+ k      | integer |           |          | 
+ s      | text    |           |          | 
+
+select * from q4;
+ERROR:  FULL JOIN is only supported with merge-joinable or hash-joinable join conditions
+prepare p as select t2.id from a t2 full join a t5 on t2.id < t5.k;
+PREPARE
+create view q5 as select * from (select t2.id as y, 'a' as u from a t2 full join (select t6.k as y from a t6 group by t6.k) t5 on 5 = 3) x;
+CREATE VIEW
+insert into a values (1, 2, 'x');
+INSERT 0 1
+select * from q5;
+ y | u 
+---+---
+   | a
+ 1 | a
+(2 rows)
+
+create function f() returns setof int language sql as 'select t2.id from a t2 full join a t5 on t2.id < t5.k';
+CREATE FUNCTION
+create function g() returns setof int language sql as 'select t2.id from a t2 full join a t5 on 5 = 3';
+CREATE FUNCTION
+select * from g();
+ g 
+---
+  
+ 1
+(2 rows)
+
+create materialized view m as select t2.id as y, 'a' as u from a t2 full join a t5 on 5 = 3;
+SELECT 2
+select * from m;
+ y | u 
+---+---
+   | a
+ 1 | a
+(2 rows)
+

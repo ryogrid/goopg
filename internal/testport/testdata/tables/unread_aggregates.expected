@@ -1,0 +1,217 @@
+create table a (id int primary key, v int, w text); insert into a select i, i % 10, i from generate_series(1, 1000) i;
+CREATE TABLE
+INSERT 0 1000
+create function boom(int) returns int language plpgsql immutable as 'begin raise exception ''read''; end';
+CREATE FUNCTION
+create aggregate asum(int) (sfunc = int4pl, stype = int);
+CREATE AGGREGATE
+select count(*) from (select v, sum(boom(id)) from a group by v) x;
+ count 
+-------
+    10
+(1 row)
+
+select v from (select v, sum(boom(id)) s from a group by v) x order by 1 limit 2;
+ v 
+---
+ 0
+ 1
+(2 rows)
+
+select v from (select v, sum(boom(id)) s, asum(boom(id)) from a group by v order by v limit 2) x;
+ v 
+---
+ 0
+ 1
+(2 rows)
+
+select v from (select v, sum(id) s, sum(id) + 1 as t from a group by v having sum(id) > 50200 order by v) x;
+ v 
+---
+ 0
+ 8
+ 9
+(3 rows)
+
+select t from (select v, sum(id) s, sum(id) + 1 as t from a group by v having sum(id) > 50200 order by v) x;
+   t   
+-------
+ 50501
+ 50301
+ 50401
+(3 rows)
+
+select n from (select max(id) as n, min(id) + 1 as t from a) x;
+  n   
+------
+ 1000
+(1 row)
+
+select n, x is null from (select max(id) as n, min(id) + 1 as t from a) x;
+  n   | ?column? 
+------+----------
+ 1000 | f
+(1 row)
+
+select n from (select max(id) as n, min(v) over () from a group by v) x order by n limit 3;
+  n  
+-----
+ 991
+ 992
+ 993
+(3 rows)
+
+select v from (select v, asum(id) s from a group by v order by asum(id) desc limit 3) x;
+ v 
+---
+ 0
+ 9
+ 8
+(3 rows)
+
+select v from (select v, asum(id) s from a group by v order by 2 desc limit 3) x;
+ v 
+---
+ 0
+ 9
+ 8
+(3 rows)
+
+select v from (select v, asum(id) s from a group by v order by s desc limit 3) x;
+ v 
+---
+ 0
+ 9
+ 8
+(3 rows)
+
+select (select sum(q) from (select v q, count(*) n from a b where b.v = a.v group by v) y) from a where id < 4;
+ sum 
+-----
+   1
+   2
+   3
+(3 rows)
+
+select q from (select v q, count(*) n, sum(id) m from a group by v) y where m > 50200 and q > 1 order by q;
+ q 
+---
+ 8
+ 9
+(2 rows)
+
+select count(*) from (select sum(id), count(*) from a) x;
+ count 
+-------
+     1
+(1 row)
+
+select 1 from (select sum(id), count(*) from a where false) x;
+ ?column? 
+----------
+        1
+(1 row)
+
+select 1 from (select sum(id), count(*) from a where false having count(*) > 0) x;
+ ?column? 
+----------
+(0 rows)
+
+prepare p as select v from (select v, sum(id * $1) s from a group by v) x order by v limit 1; execute p(2); execute p(3);
+PREPARE
+ v 
+---
+ 0
+(1 row)
+
+ v 
+---
+ 0
+(1 row)
+
+create table t1 (a int, b int); insert into t1 select i % 50, i from generate_series(1, 1000) i; analyze t1;
+CREATE TABLE
+INSERT 0 1000
+ANALYZE
+explain (costs off) select u.a, t1.b from t1, (select a, a + 1 s, count(a) c from t1 group by a) u where t1.a = u.a and u.s > 0;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Hash Join
+   Hash Cond: (t1.a = u.a)
+   ->  Seq Scan on t1
+   ->  Hash
+         ->  Subquery Scan on u
+               ->  HashAggregate
+                     Group Key: t1_1.a
+                     ->  Seq Scan on t1 t1_1
+                           Filter: ((a + 1) > 0)
+(9 rows)
+
+explain (costs off) select u.a from (select a, a + 1 s, count(a) c from t1 group by a) u where u.s > 0;
+             QUERY PLAN              
+-------------------------------------
+ Subquery Scan on u
+   ->  HashAggregate
+         Group Key: t1.a
+         ->  Seq Scan on t1
+               Filter: ((a + 1) > 0)
+(5 rows)
+
+explain (costs off) select u.a from (select a, a + 1 s, sum(b) c from t1 group by a) u where u.c > 0 and u.a < 5;
+           QUERY PLAN            
+---------------------------------
+ Subquery Scan on u
+   ->  HashAggregate
+         Group Key: t1.a
+         Filter: (sum(t1.b) > 0)
+         ->  Seq Scan on t1
+               Filter: (a < 5)
+(6 rows)
+
+select u.a from (select a, a + 1 s, sum(b) c, max(b) m from t1 group by a) u where u.c > 10000 and u.a < 5 order by 1;
+ a 
+---
+ 0
+(1 row)
+
+select u.a from (select a, a + 1 s, sum(b) c, max(b) m from t1 group by a having min(b) > 2) u where u.a < 5 order by 1;
+ a 
+---
+ 0
+ 3
+ 4
+(3 rows)
+
+select u.a from (select a, a + 1 s, sum(b) c, max(b) m from t1 group by a having max(b) > 990) u where u.a < 60 order by 1;
+ a  
+----
+  0
+ 41
+ 42
+ 43
+ 44
+ 45
+ 46
+ 47
+ 48
+ 49
+(10 rows)
+
+select count(*) from (select v, count(id) + 1 as count, sum(boom(id)) as sum from a group by v) x;
+ count 
+-------
+    10
+(1 row)
+
+select count(x), sum(v) from (select v, sum(id) as count from a group by v) x;
+ count | sum 
+-------+-----
+    10 |  45
+(1 row)
+
+select count(x) from (select v, sum(id) as count from a group by v) x where v < 3;
+ count 
+-------
+     3
+(1 row)
+

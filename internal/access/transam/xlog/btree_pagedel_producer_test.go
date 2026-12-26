@@ -48,16 +48,16 @@ func TestVacuumEmitsPGPageDeletionPair(t *testing.T) {
 
 	pool, err := storage.NewPool(mgr, storage.PoolConfig{
 		Slots: 256,
-		LogBtreeVacuum: func(r storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16, updates []storage.BtreePostingUpdate) (storage.LSN, error) {
-			p, err := EncodeBtreeVacuumPG(r, blk, prePage, page, deleted, updates)
+		LogBtreeVacuum: func(r storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16, updates []storage.BtreePostingUpdate, images ...storage.Page) (storage.LSN, error) {
+			p, err := EncodeBtreeVacuumPG(r, blk, prePage, page, deleted, updates, images...)
 			return record(xlogBtreeVacuum, p, err)
 		},
-		LogBtreeNewRoot: func(r storage.RelFileNode, rootBlk storage.BlockNumber, rootPage storage.Page, leftChildBlk storage.BlockNumber, metaBlk storage.BlockNumber, metaPage storage.Page) (storage.LSN, error) {
-			p, err := EncodeBtreeNewRootPG(r, rootBlk, rootPage, leftChildBlk, metaBlk, metaPage)
+		LogBtreeNewRoot: func(r storage.RelFileNode, rootBlk storage.BlockNumber, rootPage storage.Page, leftChildBlk storage.BlockNumber, metaBlk storage.BlockNumber, metaPage storage.Page, images ...storage.Page) (storage.LSN, error) {
+			p, err := EncodeBtreeNewRootPG(r, rootBlk, rootPage, leftChildBlk, metaBlk, metaPage, images...)
 			return record(xlogBtreeNewRoot, p, err)
 		},
 		LogBtreeMarkPageHalfDead: func(r storage.RelFileNode, req storage.BtreeMarkPageHalfDeadRequest) (storage.LSN, error) {
-			p, err := EncodeBtreeMarkPageHalfDeadPG(r, req.LeafBlk, req.LeafPage, req.ParentBlk, req.POffset, req.TopParent)
+			p, err := EncodeBtreeMarkPageHalfDeadPG(r, req.LeafBlk, req.LeafPage, req.ParentBlk, req.POffset, req.TopParent, req.Images...)
 			return record(xlogBtreeMarkPageHalfDead, p, err)
 		},
 		LogBtreeUnlinkPage: func(r storage.RelFileNode, req storage.BtreeUnlinkPageRequest) (storage.LSN, error) {
@@ -70,6 +70,7 @@ func TestVacuumEmitsPGPageDeletionPair(t *testing.T) {
 				LeafPage:   req.LeafPage,
 				MetaBlk:    req.MetaBlk,
 				MetaPage:   req.MetaPage,
+				Images:     req.Images,
 			})
 			return record(xlogBtreeUnlinkPage, p, err)
 		},

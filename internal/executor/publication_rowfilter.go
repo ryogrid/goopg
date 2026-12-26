@@ -35,7 +35,7 @@ func EvalPublicationRowFilter(cat catalog.Catalog, dbOid, relOID uint32, cols []
 	}
 	virtual := map[string]string{}
 	if im, ok := cat.(*catalog.InMemory); ok && relOID != 0 {
-		if tbl, ok := im.LookupTableByOID(relOID); ok && tbl != nil {
+		if tbl, ok := im.LookupTableByOID(relOID, catalog.NamespaceDBOid(dbOid)); ok && tbl != nil {
 			for _, c := range tbl.Columns {
 				if c.GeneratedVirtual && c.GeneratedExpr != "" {
 					virtual[c.Name] = c.GeneratedExpr
@@ -47,10 +47,7 @@ func EvalPublicationRowFilter(cat catalog.Catalog, dbOid, relOID uint32, cols []
 	vals := make([]string, len(cols))
 	outer := make([]string, len(cols))
 	for i, c := range cols {
-		typeName := c.Type.Name
-		if c.Type.IsArray {
-			typeName += "[]"
-		}
+		typeName := rowValueTypeName(c.Type)
 		names[i] = pgQuoteIdent(c.Name)
 		if i < len(values) && values[i] != nil {
 			vals[i] = pgQuoteLiteral(*values[i]) + "::" + typeName

@@ -238,6 +238,8 @@ SELECT pg_create_logical_replication_slot('lsub1_slot', 'pgoutput', false, false
 	connstr1 := "port=" + primary.Port() + " host=" + primary.Host() + " user=" + primary.User()
 	standby1.AppendConf("primary_conninfo = '" + connstr1 + "'")
 	standby1.Reload()
+	// The postmaster reads the file a moment after the signal.
+	standby1.PollQueryUntil("postgres", "SELECT current_setting('primary_conninfo') !~ 'dbname'", "t")
 	_, stderr, _ = standby1.PSQLExit("postgres", "SELECT pg_sync_replication_slots();")
 	errLike(stderr, `ERROR:  replication slot synchronization requires "dbname" to be specified in "primary_conninfo"`,
 		"cannot sync slots if dbname is not specified in primary_conninfo")

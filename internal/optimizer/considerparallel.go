@@ -42,7 +42,6 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/parser"
 )
 
 // parallelModeOK is the query-wide gate `standard_planner` computes before any
@@ -227,6 +226,10 @@ func relConsiderParallel(leaf Node, tbl *catalog.Table, cat catalog.Catalog) boo
 		}
 		if !exprsParallelSafe(cat, x.Key, x.LowKey, x.HighKey) ||
 			!exprListParallelSafe(cat, x.Keys) || !exprListParallelSafe(cat, x.SAOPKeys) {
+			return false
+		}
+	case *TidScan:
+		if tableIsUnsafeForParallel(x.Table) || !exprListParallelSafe(cat, x.TidQuals) {
 			return false
 		}
 	case *BitmapHeapScan:
@@ -524,7 +527,7 @@ func isParallelSafeExpr(e Expr, cat catalog.Catalog) bool {
 			// A multi-assignment row subquery stays restricted: only the
 			// plain SubPlan forms are judged by their plan (OnScope below).
 			if safe {
-				if slots, ok := exprChildSlots(x); ok {
+				if slots, ok := exprChildSlots(nil, x); ok {
 					for _, sl := range slots {
 						if sl.kind == slotSubqRow {
 							safe = false
@@ -612,6 +615,8 @@ func subPlanParallelSafe(n Node, cat catalog.Catalog) bool {
 			ok = !tableIsUnsafeForParallel(x.Table)
 		case *BitmapHeapScan:
 			ok = !tableIsUnsafeForParallel(x.Table)
+		case *TidScan:
+			ok = !tableIsUnsafeForParallel(x.Table)
 		case *Project, *Filter, *Join, *NestedLoopIndexJoin, *Aggregate, *Sort,
 			*Distinct, *DistinctOn, *Limit, *Values:
 		default:
@@ -660,20 +665,11 @@ func funcCallIsParallelSafe(fc *FuncCall, cat catalog.Catalog) bool {
 	if parallelRestrictedBuiltins[bare] {
 		return false
 	}
-	if cat != nil {
-		if rs := cat.Routines(); rs != nil {
-			on := parser.ObjectName{Name: name}
-			if i := strings.LastIndexByte(name, '.'); i >= 0 {
-				on = parser.ObjectName{Schema: name[:i], Name: name[i+1:]}
-			}
-			for _, r := range rs.LookupByName(on) {
-				if !routineIsParallelSafe(r) {
-					return false
-				}
-			}
-		}
+	if fc.RoutineOID == 0 {
+		// Not bound yet (BindFuncCall): it could be any of them.
+		return DispatchesByName(bare) || cat == nil || cat.Routines() == nil || !cat.Routines().HasName(bare)
 	}
-	return true
+	return routineIsParallelSafe(fc.Routine(cat))
 }
 
 // routineIsParallelSafe reads `proparallel`. CREATE FUNCTION's default is

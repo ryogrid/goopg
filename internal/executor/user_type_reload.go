@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -60,12 +59,16 @@ func SetDomainBaseOID(im *catalog.InMemory, d *catalog.Domain, baseOID uint32) {
 	d.Base.Name = name
 	switch {
 	case isArray:
+		if elem, ok := im.LookupDomainByArrayOID(baseOID); ok {
+			d.Base.Name = im.DomainReference(elem)
+		}
 		d.Base.Name += "[]"
 		d.StorageTypType = 'A'
 	case kind == 'e':
 		d.BaseIsEnum = true
 	case kind == 'd':
 		if base, ok := im.LookupDomainByOID(baseOID); ok {
+			d.Base.Name = im.DomainReference(base)
 			d.BaseIsEnum, d.StorageTypType = base.BaseIsEnum, base.StorageTypType
 			if d.StorageOID = base.StorageOID; d.StorageOID == 0 {
 				if d.StorageOID = base.BaseOID; d.StorageOID == 0 {
@@ -103,8 +106,8 @@ func domainStorage(d *catalog.Domain) (oid uint32, attrs userTypeAttrs, typcateg
 
 // DomainColumnType is the storage type of a column declared over domain d, the
 // type resolveDomainColumnType gives it at CREATE TABLE: the base type below
-// any further domains, with its typmod.
-func DomainColumnType(im *catalog.InMemory, d *catalog.Domain) catalog.Type {
+// any further domains, with its typmod. isArray is for a column of d[].
+func DomainColumnType(im *catalog.InMemory, d *catalog.Domain, isArray bool) catalog.Type {
 	for range 64 {
 		base, ok := im.LookupDomainByOID(d.BaseOID)
 		if !ok || d.BaseOID == 0 {
@@ -113,7 +116,6 @@ func DomainColumnType(im *catalog.InMemory, d *catalog.Domain) catalog.Type {
 		d = base
 	}
 	t := d.Base
-	t.Name = strings.ToLower(t.Name)
 	t.Args = append([]int64(nil), t.Args...)
-	return t
+	return domainColumnType(catalog.Type{IsArray: isArray}, t.SplitArray())
 }

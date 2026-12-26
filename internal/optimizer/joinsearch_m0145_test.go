@@ -7,18 +7,8 @@ import (
 // M0145-0005 slice 1 — the jointree arm stops peeling the top-level outer
 // spine and hands the search the whole node tree and unpeeled joinlist.
 //
-// The reachability argument the slice rests on: since C-04a/b relaxed LEFT
-// and RIGHT to collapse-dependent, `joinPinned` pins only FULL (plus a
-// LEFT/RIGHT stacked over a FULL pin via `pinnedOverAPinnedSide`), and
-// `spineLinkSearchable` never certifies FULL — so a certified non-empty
-// spine was already unreachable. Flat outer spines were therefore searched
-// whole on BOTH arms before this slice (`a LEFT b LEFT c` deconstructs to
-// flat leaf items + two SpecialJoinInfos, the walk's `outerChainLink`s feed
-// the clause pool, `joinIsLegal` orders the DP). Slice 1 makes the knob arm
-// stop running the peel/splice machinery at all: pinned-top statements —
-// FULL or outer-over-FULL — decline downstream at `extractSearchLeaves`'s
-// leaf-count check or `makeRelFromJoinlist`'s `pinnedUnsearchable` arm, the
-// same `used=false` syntactic fall-back the peel's refusal produced.
+// `a LEFT b LEFT c` deconstructs to flat leaf items + two SpecialJoinInfos, the
+// walk's `outerChainLink`s feed the clause pool, `joinIsLegal` orders the DP.
 //
 // The fixture is `a LEFT JOIN b LEFT JOIN c`, the smallest two-link outer
 // spine: both links must survive as outer joins (an INNER drops the
@@ -81,6 +71,26 @@ func TestJointreeSearchesAFlatOuterSpine(t *testing.T) {
 	node, ctx := m0145LeftSpine(t, names, []int64{100_000, 50_000, 10})
 	out, residual, used := tryPGShapedJoinSearch(node, seamLocal(names, 0), ctx, nil)
 	m0145AssertSearchedOuterSpine(t, node, out, residual, used, names)
+}
+
+// A search that fails leaves the plan as written, whose foreign scans have to fetch
+// all columns.
+func TestFailedSearchKeepsForeignColumns(t *testing.T) {
+	names := []string{"a", "b", "c"}
+	node, ctx := m0145LeftSpine(t, names, []int64{100_000, 50_000, 10})
+	ctx.foreignNeed = &foreignNeed{}
+	for i, sj := range ctx.joinInfoList {
+		sj.MinLefthand = RelSet(0b111) &^ sj.MinRighthand // each waits for the other
+		if sj.MinRighthand == 0b111 || len(ctx.joinInfoList) != 2 {
+			t.Fatalf("link %d: %+v", i, sj)
+		}
+	}
+	if _, _, used := tryPGShapedJoinSearch(node, seamLocal(names, 0), ctx, nil); used {
+		t.Fatal("the search found an order")
+	}
+	if !ctx.foreignNeed.all {
+		t.Error("the foreign scans fetch only some columns")
+	}
 }
 
 // TestJointreeDeclinesAFullSpine is the fail-closed pin: a top-level FULL
@@ -152,8 +162,8 @@ func TestJointreeSearchesAFilterlessScope(t *testing.T) {
 // TestJointreePullsExistsOverSingleTable is the semantic witness the
 // floor lift unlocks: `FROM t WHERE EXISTS (…)` is a single-FROM-item
 // statement, so before slice 4 the EXISTS rode the isSimpleSingle bypass
-// and decorrelated only in the post-hoc unnest below — a Semi join the
-// search never saw. On the jointree arm it now pulls up into the one
+// and became a Semi join that the
+// search never saw. It is pulled up into the one
 // searched problem: a searched SEMI join with no residual ExistsExpr.
 func TestJointreePullsExistsOverSingleTable(t *testing.T) {
 	cat := jtpCatalog(t)
@@ -190,63 +200,20 @@ func TestJointreeAdmitsAOneRelProblem(t *testing.T) {
 	}
 }
 
-// TestJointreeSearchesADemotedAntiLink is M0145-0005 slice 6's headline
-// pin on the real planner: a mid-chain LEFT→ANTI demotion —
-// `jtp_o ANTI jtp_i ⋈ jtp_i2` — is a searched problem on the jointree
-// arm. The ANTI link's right side is a real deferred leaf item, so the
-// whole statement is one DP instead of a declined synthetic-tail
-// problem, and the demoted join plans to a searched left-only ANTI.
-func TestJointreeSearchesADemotedAntiLink(t *testing.T) {
-	cat := jtpCatalog(t)
-	const sql = `SELECT jtp_o.k FROM jtp_o ` +
-		`LEFT JOIN jtp_i ON jtp_o.k = jtp_i.j ` +
-		`JOIN jtp_i2 ON jtp_o.k = jtp_i2.j2 ` +
-		`WHERE jtp_i.j IS NULL`
-	node := planOnPipeline(t, sql, cat)
-	if !treeHasSearched(node) {
-		t.Fatalf("jointree arm left a demoted-ANTI chain unsearched; tree: %s", describePlanTree(node))
-	}
-	j := findSemiOrAntiJoin(node)
-	if j == nil || j.Type != JoinTypeAnti {
-		t.Fatalf("no ANTI join in the searched plan; tree: %s", describePlanTree(node))
-	}
-	// The demoted join still emits the preserved side only — the
-	// searched ANTI must not resurrect jtp_i's columns.
-	if got, want := len(j.Output()), len(j.Left.Output()); got != want {
-		t.Fatalf("ANTI output width %d, want %d (left only)", got, want)
-	}
-}
-
-// TestJointreeArmBypassesThePinnedSpineRoute is slice 7's pin: a WHERE
+// TestDeclinedSublinkIsSearchedOnce is slice 7's pin: a WHERE
 // sublink the pull-up declines (uncorrelated EXISTS — upstream's
 // contain_vars_of_level fails too, so the decline is parity, not a gap)
-// is eligible for the legacy S5a pre-DP route but must never reach
-// runJoinSearchBelowPinned on the jointree arm. The single-pass search
-// plans the FROM scope and the post-hoc unnest pins the spine above the
-// searched tree — no Phase A below a spine, no Phase B above it, no
-// splice-time re-resolution. The same statement on the legacy arm still
-// takes the route: the retirement is arm-scoped until M0145-0008.
-func TestJointreeArmBypassesThePinnedSpineRoute(t *testing.T) {
-	// Multi-relation FROM (the single-relation arm never had the S5a
-	// route) + an uncorrelated EXISTS: pull-up declines it
-	// (contain_vars_of_level fails, as upstream's does) while
-	// whereEligibleForPreDPUnnest accepts it — exactly the population
-	// S5a used to plan.
+// stays in WHERE and the statement is searched once.
+func TestDeclinedSublinkIsSearchedOnce(t *testing.T) {
 	const sql = `SELECT b1_k FROM big1, big2 WHERE b1_j = b2_j ` +
 		`AND EXISTS (SELECT 1 FROM inner_e)`
 
-	delete(sublinkRouteCounts, spineRouteLegacy)
-	delete(sublinkRouteCounts, spineRoutePosthoc)
+	delete(sublinkRouteCounts, spineRouteKept)
 	delete(sublinkRouteCounts, spineRouteJointree)
 
 	node := planOnPipeline(t, sql, preDPCatalog(t))
-	if n := sublinkRouteCounts[spineRouteLegacy]; n != 0 {
-		t.Fatalf("jointree arm entered runJoinSearchBelowPinned %d times — "+
-			"slice 7 retired the pinned-spine route on this arm", n)
-	}
-	if n := sublinkRouteCounts[spineRoutePosthoc]; n != 1 {
-		t.Fatalf("jointree-posthoc census fired %d times, want 1 — "+
-			"a declined pull-up must route to the post-hoc unnest", n)
+	if n := sublinkRouteCounts[spineRouteKept]; n != 1 {
+		t.Fatalf("%d statements kept their sublinks, want 1", n)
 	}
 	if node == nil {
 		t.Fatal("jointree arm returned a nil plan for a declined pull-up")

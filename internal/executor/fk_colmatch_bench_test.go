@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/storage"
 )
 
 // fkRowMatchesByName is the pre-EO1-11 implementation, kept here so the
@@ -18,7 +19,7 @@ func fkRowMatchesByName(cols []catalog.Column, fkCols []string, row Row, vals []
 	for i, name := range fkCols {
 		found := false
 		for j, c := range cols {
-			if strings.EqualFold(c.Name, name) {
+			if c.Name == name {
 				if j >= len(row) {
 					return false
 				}
@@ -69,7 +70,7 @@ func BenchmarkFKRowMatch(b *testing.B) {
 		idx := fkColumnIndexes(cols, fkCols)
 		b.ReportAllocs()
 		for b.Loop() {
-			if !fkRowMatchesAt(idx, row, vals) {
+			if ok, err := fkRowMatchesAt(nil, storage.RelFileNode{}, cols, idx, row, vals); err != nil || !ok {
 				b.Fatal("expected a match")
 			}
 		}
@@ -89,12 +90,15 @@ func TestFKRowMatchAtMatchesByName(t *testing.T) {
 		{"match", fkCols, vals, true},
 		{"value mismatch", fkCols, []Datum{NewIntDatum(999), vals[1]}, false},
 		{"unknown column", []string{"nosuchcol", fkCols[1]}, vals, false},
-		{"case-insensitive", []string{strings.ToUpper(fkCols[0]), fkCols[1]}, vals, true},
+		{"other case", []string{strings.ToUpper(fkCols[0]), fkCols[1]}, vals, false},
 		{"arity mismatch", fkCols, vals[:1], false},
 	}
 	for _, c := range cases {
 		want := fkRowMatchesByName(cols, c.fkCols, row, c.vals)
-		got := fkRowMatchesAt(fkColumnIndexes(cols, c.fkCols), row, c.vals)
+		got, err := fkRowMatchesAt(nil, storage.RelFileNode{}, cols, fkColumnIndexes(cols, c.fkCols), row, c.vals)
+		if err != nil {
+			t.Error(err)
+		}
 		if want != c.wantHit {
 			t.Fatalf("%s: the reference implementation says %v, the case expects %v", c.name, want, c.wantHit)
 		}

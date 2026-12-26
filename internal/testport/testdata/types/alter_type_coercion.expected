@@ -1,0 +1,114 @@
+create table i1(a interval hour to minute, b interval minute, c interval year, d interval second(1), e interval(2), f interval minute[], g interval day to hour);
+CREATE TABLE
+insert into i1 values ('2','3','4','1.234','1.234','{2,3}','5');
+INSERT 0 1
+insert into i1 values ('2'::text::interval,'3:4:5','4-5','1.234'::interval,'1.236'::interval,null,'1 5:06:07');
+INSERT 0 1
+copy i1 from stdin;
+COPY 1
+select * from i1; update i1 set a = '7', b='1 day 00:03:09'; select * from i1;
+    a     |    b     |    c    |     d      |      e      |          f          |       g        
+----------+----------+---------+------------+-------------+---------------------+----------------
+ 00:02:00 | 00:03:00 | 4 years | 00:00:01.2 | 00:00:01.23 | {00:00:00,00:00:00} | 05:00:00
+ 00:00:00 | 03:04:00 | 4 years | 00:00:01.2 | 00:00:01.24 |                     | 1 day 05:00:00
+ 00:02:00 | 00:03:00 | 4 years | 00:00:01.2 | 00:00:01.24 | {00:02:00,00:03:00} | 05:00:00
+(3 rows)
+
+UPDATE 3
+    a     |       b        |    c    |     d      |      e      |          f          |       g        
+----------+----------------+---------+------------+-------------+---------------------+----------------
+ 00:07:00 | 1 day 00:03:00 | 4 years | 00:00:01.2 | 00:00:01.23 | {00:00:00,00:00:00} | 05:00:00
+ 00:07:00 | 1 day 00:03:00 | 4 years | 00:00:01.2 | 00:00:01.24 |                     | 1 day 05:00:00
+ 00:07:00 | 1 day 00:03:00 | 4 years | 00:00:01.2 | 00:00:01.24 | {00:02:00,00:03:00} | 05:00:00
+(3 rows)
+
+copy i1 to stdout with; copy i1 to stdout with csv;
+00:07:00	1 day 00:03:00	4 years	00:00:01.2	00:00:01.23	{00:00:00,00:00:00}	05:00:00
+00:07:00	1 day 00:03:00	4 years	00:00:01.2	00:00:01.24	\N	1 day 05:00:00
+00:07:00	1 day 00:03:00	4 years	00:00:01.2	00:00:01.24	{00:02:00,00:03:00}	05:00:00
+00:07:00,1 day 00:03:00,4 years,00:00:01.2,00:00:01.23,"{00:00:00,00:00:00}",05:00:00
+00:07:00,1 day 00:03:00,4 years,00:00:01.2,00:00:01.24,,1 day 05:00:00
+00:07:00,1 day 00:03:00,4 years,00:00:01.2,00:00:01.24,"{00:02:00,00:03:00}",05:00:00
+insert into i1(a) values ('x'); insert into i1(a) values ('2 bla');
+ERROR:  invalid input syntax for type interval: "x"
+LINE 1: insert into i1(a) values ('x');
+                                  ^
+ERROR:  invalid input syntax for type interval: "2 bla"
+LINE 1: insert into i1(a) values ('2 bla');
+                                  ^
+create table ad(a int[] default '{1}', b varchar(3), c numeric(5,2)[], e text, i int);
+CREATE TABLE
+insert into ad values (default,'abc','{1.23}','5',4);
+INSERT 0 1
+alter table ad alter a type int; alter table ad alter i type int[]; alter table ad alter c type numeric(4,1); alter table ad alter c type numeric(4,1)[]; select * from ad;
+ERROR:  column "a" cannot be cast automatically to type integer
+HINT:  You might need to specify "USING a::integer".
+ERROR:  column "i" cannot be cast automatically to type integer[]
+HINT:  You might need to specify "USING i::integer[]".
+ERROR:  column "c" cannot be cast automatically to type numeric
+HINT:  You might need to specify "USING c::numeric(4,1)".
+ALTER TABLE
+  a  |  b  |   c   | e | i 
+-----+-----+-------+---+---
+ {1} | abc | {1.2} | 5 | 4
+(1 row)
+
+alter table ad alter e type integer; alter table ad alter e type numeric(5,2); alter table ad alter e type int using e::int; alter table ad alter b type int using b; alter table ad alter b type boolean using i; alter table ad alter i type boolean; alter table ad alter i type "char"; alter table ad alter i type text; alter table ad alter i type xml;
+ERROR:  column "e" cannot be cast automatically to type integer
+HINT:  You might need to specify "USING e::integer".
+ERROR:  column "e" cannot be cast automatically to type numeric
+HINT:  You might need to specify "USING e::numeric(5,2)".
+ALTER TABLE
+ERROR:  result of USING clause for column "b" cannot be cast automatically to type integer
+HINT:  You might need to add an explicit cast.
+ERROR:  result of USING clause for column "b" cannot be cast automatically to type boolean
+HINT:  You might need to add an explicit cast.
+ERROR:  column "i" cannot be cast automatically to type boolean
+HINT:  You might need to specify "USING i::boolean".
+ERROR:  column "i" cannot be cast automatically to type "char"
+HINT:  You might need to specify "USING i::"char"".
+ALTER TABLE
+ERROR:  column "i" cannot be cast automatically to type xml
+HINT:  You might need to specify "USING i::xml".
+alter table ad alter "e" type timestamp(3) with time zone;
+ERROR:  column "e" cannot be cast automatically to type timestamp with time zone
+HINT:  You might need to specify "USING e::timestamp(3) with time zone".
+create type en as enum('a','b'); create type co as (x int, y text); create domain dm as int check (value > 0);
+CREATE TYPE
+CREATE TYPE
+CREATE DOMAIN
+alter table ad add f text default 'a'; alter table ad alter f type en; alter table ad alter f drop default; alter table ad alter f type en using f::en; alter table ad alter f type co; alter table ad alter f type varchar(1); alter table ad alter f type co using row(1,f); alter table ad alter f type co using row(1,f)::co;
+ALTER TABLE
+ERROR:  column "f" cannot be cast automatically to type en
+HINT:  You might need to specify "USING f::en".
+ALTER TABLE
+ALTER TABLE
+ERROR:  column "f" cannot be cast automatically to type co
+HINT:  You might need to specify "USING f::co".
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+alter table ad alter e type dm; update ad set e=-1; alter table ad alter e type dm using -1; select * from ad; \d ad
+ALTER TABLE
+ERROR:  value for domain dm violates check constraint "dm_check"
+ERROR:  value for domain dm violates check constraint "dm_check"
+  a  |  b  |   c   | e | i |      f      
+-----+-----+-------+---+---+-------------
+ {1} | abc | {1.2} | 5 | 4 | (1,"(1,a)")
+(1 row)
+
+                            Table "public.ad"
+ Column |         Type         | Collation | Nullable |     Default      
+--------+----------------------+-----------+----------+------------------
+ a      | integer[]            |           |          | '{1}'::integer[]
+ b      | character varying(3) |           |          | 
+ c      | numeric(4,1)[]       |           |          | 
+ e      | dm                   |           |          | 
+ i      | text                 |           |          | 
+ f      | co                   |           |          | 
+
+drop table i1, ad; drop type en; drop type co; drop domain dm;
+DROP TABLE
+DROP TYPE
+DROP TYPE
+DROP DOMAIN

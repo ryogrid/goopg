@@ -76,6 +76,9 @@ type WalReceiverConfig struct {
 	// back to 10s, matching upstream's default
 	// `wal_receiver_status_interval`.
 	StatusInterval time.Duration
+	// StatusIntervalFunc is asked again and again and comes before
+	// StatusInterval; 0 is only to answer the primary's requests.
+	StatusIntervalFunc func() time.Duration
 
 	// DialTimeout caps how long Connect blocks on the TCP dial +
 	// startup handshake. Zero falls back to 10s.
@@ -636,8 +639,8 @@ func (r *WalReceiver) startStreaming() error {
 // the primary every `StatusInterval`. Returns the first error it
 // can't recover from; nil when ctx is cancelled cleanly.
 func (r *WalReceiver) Run(ctx context.Context) error {
-	statusTicker := time.NewTicker(r.cfg.StatusInterval)
-	defer statusTicker.Stop()
+	status := newStatusClock(r.cfg.StatusIntervalFunc, r.cfg.StatusInterval)
+	defer status.ticker.Stop()
 	// WalReceiverMain sends hot standby feedback right after streaming
 	// starts (XLogWalRcvSendHSFeedback(true)), then with each reply.
 	if err := r.sendHSFeedback(); err != nil {
@@ -698,7 +701,10 @@ func (r *WalReceiver) Run(ctx context.Context) error {
 				_ = r.Close()
 				return err
 			}
-		case <-statusTicker.C:
+		case <-status.ticker.C:
+			if !status.due() {
+				continue
+			}
 			if err := r.sendStatus(); err != nil {
 				_ = r.Close()
 				return err
@@ -972,19 +978,51 @@ type WalReceiverLauncherConfig struct {
 	// streaming started on has ended (*EndOfTimeline). It is the startup
 	// process's turn (rescanLatestTimeLine): it may move WAL onto a newer
 	// timeline before the walreceiver reconnects. When the WAL writer's
-	// timeline is unchanged afterwards, the reconnect waits
-	// wal_retrieve_retry_interval. nil only applies that wait.
+	// timeline is unchanged afterwards, the reconnect waits like after any
+	// other failure (retryWait). nil only applies that wait.
 	OnEndOfTimeline func(*EndOfTimeline)
 }
 
-// walRetrieveRetryInterval is wal_retrieve_retry_interval's default (5s):
-// how long the startup process waits before asking for WAL again after a
-// source had none.
-const walRetrieveRetryInterval = 5 * time.Second
+// retryWait is the end of the XLOG_FROM_STREAM case in WaitForWALToBecomeAvailable:
+// streaming is tried again at once if the failure before is longer ago than
+// wal_retrieve_retry_interval, and else when that time is over.
+type retryWait struct {
+	registry *misc.Registry
+	lastFail time.Time
+}
+
+func (r *retryWait) interval() time.Duration {
+	if r.registry != nil {
+		if v, ok := r.registry.Get("wal_retrieve_retry_interval"); ok {
+			if ms, err := strconv.Atoi(v.Value); err == nil {
+				return time.Duration(ms) * time.Millisecond
+			}
+		}
+	}
+	return 5 * time.Second
+}
+
+// left is how long to wait after a failure at now.
+func (r *retryWait) left(now time.Time) time.Duration {
+	return max(0, r.interval()-now.Sub(r.lastFail))
+}
+
+// wait returns false once ctx is cancelled.
+func (r *retryWait) wait(ctx context.Context) bool {
+	if d := r.left(time.Now()); d > 0 {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(d):
+		}
+	}
+	r.lastFail = time.Now()
+	return ctx.Err() == nil
+}
 
 // StartWalReceiver dials the primary identified by `primary_conninfo`
-// and runs a `WalReceiver` in a goroutine, reconnecting with
-// exponential backoff on transient failures. Returns once the
+// and runs a `WalReceiver` in a goroutine, reconnecting after
+// failures as retryWait says. Returns once the
 // goroutine is launched; the supplied `done` channel closes when
 // the goroutine exits (after the parent context is cancelled).
 // Upstream's equivalent is walreceiver.c's WalReceiverMain retry loop.
@@ -1000,7 +1038,7 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 		logger = slog.Default()
 	}
 	registry := cfg.Registry
-	conninfo, slotName, statusInterval := readWalReceiverGUCs(registry)
+	conninfo, slotName := readWalReceiverGUCs(registry)
 	addr, appName, user, sslmode := parsePrimaryConninfoFull(conninfo)
 	if addr == "" {
 		logger.Info("standby mode: primary_conninfo empty or missing host:port; walreceiver not started")
@@ -1008,12 +1046,10 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 		return
 	}
 	logger.Info("standby mode: starting walreceiver",
-		"primary", addr, "slot", slotName, "status_interval", statusInterval)
+		"primary", addr, "slot", slotName)
 	go func() {
 		defer close(done)
-		const baseBackoff = 500 * time.Millisecond
-		const maxBackoff = 30 * time.Second
-		backoff := baseBackoff
+		retry := &retryWait{registry: registry}
 		for {
 			if ctx.Err() != nil {
 				return
@@ -1022,7 +1058,7 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 			// connection uses their current values, and a reload that
 			// changes either restarts the walreceiver (StartupRereadConfig
 			// sets pendingWalRcvRestart). M0149-0077i.
-			conninfo, slotName, statusInterval = readWalReceiverGUCs(registry)
+			conninfo, slotName = readWalReceiverGUCs(registry)
 			addr, appName, user, sslmode = parsePrimaryConninfoFull(conninfo)
 			if appName == "" {
 				appName = fallbackApplicationName(registry)
@@ -1035,7 +1071,7 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(baseBackoff):
+				case <-time.After(walReceiverGUCPoll):
 				}
 				continue
 			}
@@ -1048,7 +1084,7 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 				SlotName:        slotName,
 				StartLSN:        startLSN,
 				WAL:             cfg.WAL,
-				StatusInterval:  statusInterval,
+				StatusIntervalFunc: statusIntervalOf(registrySetting(registry)),
 				DialTimeout:     10 * time.Second,
 				Receivers:       cfg.Receivers,
 				Activity:        cfg.Activity,
@@ -1063,7 +1099,7 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 			var eot *EndOfTimeline
 			if errors.As(err, &eot) {
 				runCancel()
-				if !followEndOfTimeline(ctx, cfg, logger, eot) {
+				if !followEndOfTimeline(ctx, cfg, logger, eot, retry) {
 					return
 				}
 				continue
@@ -1081,22 +1117,13 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 				} else {
 					logger.Warn("walreceiver dial failed; will retry",
 						"event", xlog.EventWalreceiverDialFailed,
-						"primary", addr, "err", err, "backoff", backoff)
+						"primary", addr, "err", err, "wait", retry.left(time.Now()))
 				}
-				select {
-				case <-ctx.Done():
+				if !retry.wait(ctx) {
 					return
-				case <-time.After(backoff):
-				}
-				if backoff < maxBackoff {
-					backoff *= 2
-					if backoff > maxBackoff {
-						backoff = maxBackoff
-					}
 				}
 				continue
 			}
-			backoff = baseBackoff
 			logger.Info("walreceiver connected",
 				"event", xlog.EventWalreceiverConnected,
 				"primary", addr, "slot", slotName,
@@ -1109,11 +1136,10 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 				return
 			}
 			if restarted.Load() {
-				backoff = baseBackoff
 				continue
 			}
 			if errors.As(runErr, &eot) {
-				if !followEndOfTimeline(ctx, cfg, logger, eot) {
+				if !followEndOfTimeline(ctx, cfg, logger, eot, retry) {
 					return
 				}
 				continue
@@ -1127,16 +1153,30 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 					"event", xlog.EventWalreceiverDisconnect,
 					"primary", addr, "apply_lsn", lastApplied)
 			}
+			if !retry.wait(ctx) {
+				return
+			}
 		}
 	}()
 }
 
-// readWalReceiverGUCs reads primary_conninfo, primary_slot_name and
-// wal_receiver_status_interval (default 10s; 0 keeps the default ticker).
-func readWalReceiverGUCs(registry *misc.Registry) (conninfo, slotName string, statusInterval time.Duration) {
-	statusInterval = 10 * time.Second
+func registrySetting(registry *misc.Registry) func(name string) (string, bool) {
 	if registry == nil {
-		return "", "", statusInterval
+		return nil
+	}
+	return func(name string) (string, bool) {
+		v, ok := registry.Get(name)
+		if !ok {
+			return "", false
+		}
+		return v.Display(), true
+	}
+}
+
+// readWalReceiverGUCs reads primary_conninfo and primary_slot_name.
+func readWalReceiverGUCs(registry *misc.Registry) (conninfo, slotName string) {
+	if registry == nil {
+		return "", ""
 	}
 	if v, ok := registry.Get("primary_conninfo"); ok {
 		conninfo = v.Display()
@@ -1144,12 +1184,7 @@ func readWalReceiverGUCs(registry *misc.Registry) (conninfo, slotName string, st
 	if v, ok := registry.Get("primary_slot_name"); ok {
 		slotName = v.Display()
 	}
-	if v, ok := registry.Get("wal_receiver_status_interval"); ok {
-		if secs, err := strconv.Atoi(v.Display()); err == nil && secs > 0 {
-			statusInterval = time.Duration(secs) * time.Second
-		}
-	}
-	return conninfo, slotName, statusInterval
+	return conninfo, slotName
 }
 
 // walReceiverGUCPoll is how often a connected walreceiver checks whether a
@@ -1174,7 +1209,7 @@ func watchWalReceiverGUCs(ctx context.Context, cancel context.CancelFunc, regist
 				return
 			case <-t.C:
 			}
-			c, sl, _ := readWalReceiverGUCs(registry)
+			c, sl := readWalReceiverGUCs(registry)
 			if c != conninfo || sl != slotName {
 				logger.Info("walreceiver restarting: primary_conninfo or primary_slot_name changed",
 					"slot", sl)
@@ -1190,10 +1225,10 @@ func watchWalReceiverGUCs(ctx context.Context, cancel context.CancelFunc, regist
 // followEndOfTimeline hands an ended timeline to cfg.OnEndOfTimeline and,
 // when the WAL writer stayed on the same timeline (no newer one to follow
 // yet, or recovery_target_timeline keeps it), waits
-// wal_retrieve_retry_interval before the next connection — WalReceiverMain
+// before the next connection — WalReceiverMain
 // waiting in WalRcvWaitForStartPosition for the startup process. It returns
 // false once ctx is cancelled.
-func followEndOfTimeline(ctx context.Context, cfg WalReceiverLauncherConfig, logger *slog.Logger, eot *EndOfTimeline) bool {
+func followEndOfTimeline(ctx context.Context, cfg WalReceiverLauncherConfig, logger *slog.Logger, eot *EndOfTimeline, retry *retryWait) bool {
 	before := cfg.WAL.TimelineID()
 	logger.Info(eot.Error(), "next_tli", eot.NextTLI, "next_tli_startpos", formatLSN(eot.StartLSN))
 	if cfg.OnEndOfTimeline != nil {
@@ -1202,12 +1237,7 @@ func followEndOfTimeline(ctx context.Context, cfg WalReceiverLauncherConfig, log
 	if cfg.WAL.TimelineID() != before {
 		return ctx.Err() == nil
 	}
-	select {
-	case <-ctx.Done():
-		return false
-	case <-time.After(walRetrieveRetryInterval):
-		return true
-	}
+	return retry.wait(ctx)
 }
 
 // parsePrimaryConninfo extracts the host:port from a libpq-style

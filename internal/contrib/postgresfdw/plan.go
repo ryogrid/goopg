@@ -6,11 +6,12 @@ import (
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/extension"
 	"github.com/goopg/goopg/internal/fdw"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // Port of the planning part of postgres_fdw.c. This file has base relations and
@@ -54,6 +55,8 @@ type relPrivate struct {
 	localCondsSel  float64
 	restrictOps    float64 // to evaluate all conditions, and
 	localOps       float64 // localConds, in cpu_operator_cost
+	restrictStart  float64 // once, for both: a hashed SubPlan
+	localStart     float64
 	rows           float64
 	width          int
 	startup, total float64
@@ -65,8 +68,6 @@ type relPrivate struct {
 	// remoteHaving are the conditions of HAVING that the server checks, as
 	// goopg's expressions.
 	remoteHaving []optimizer.Expr
-	// remoteSel is the selectivity of what the server checks.
-	remoteSel float64
 	// target are the output columns of a join in the order of the query.
 	target   []int
 	rowMarks []rowMark
@@ -117,7 +118,7 @@ func newRelPrivate(c *optimizer.FdwRelContext) (*relPrivate, error) {
 	if !ok {
 		return nil, internalError("postgres_fdw cannot plan outside a session")
 	}
-	p := &relPrivate{ctx: ctx, relStartup: -1, relTotal: -1, retrievedRows: -1, remoteSel: 1, relName: &relName{}}
+	p := &relPrivate{ctx: ctx, relStartup: -1, relTotal: -1, retrievedRows: -1, relName: &relName{}}
 	p.scanSettings = scanSettings{startupCost: defaultFdwStartupCost, tupleCost: defaultFdwTupleCost, fetchSize: defaultFetchSize}
 	server := &ServerInfo{}
 	var err error
@@ -142,7 +143,6 @@ func newRelPrivate(c *optimizer.FdwRelContext) (*relPrivate, error) {
 		Rels:       []rexpr.Rel{p.scopeRel(c, 0)},
 		Settings:   ctx.FdwSetting,
 		Now:        ctx.Now,
-		Bound:      boundParams(ctx, c.Env.Cat),
 		ParamTypes: map[int]uint32{},
 	}
 	return p, nil
@@ -150,7 +150,7 @@ func newRelPrivate(c *optimizer.FdwRelContext) (*relPrivate, error) {
 
 // scopeRel is the relation for expressions whose coordinates begin at offset.
 func (p *relPrivate) scopeRel(c *optimizer.FdwRelContext, offset int) rexpr.Rel {
-	return rexpr.Rel{RTIndex: c.Scan.RTIndex, Table: c.Scan.Table, Offset: offset, Ctid: c.Scan.CtidColumn}
+	return rexpr.Rel{RTIndex: c.Scan.RTIndex, Table: c.Scan.Table, Offset: offset, Ctid: c.Scan.CtidColumn, Tableoid: c.Scan.TableoidColumn}
 }
 
 var lockStrengths = map[optimizer.LockStrength]LockStrength{
@@ -158,29 +158,6 @@ var lockStrengths = map[optimizer.LockStrength]LockStrength{
 	optimizer.LockStrengthForShare:       LockForShare,
 	optimizer.LockStrengthForNoKeyUpdate: LockForNoKeyUpdate,
 	optimizer.LockStrengthForUpdate:      LockForUpdate,
-}
-
-// boundParams supplies the values of $n: a statement with a foreign scan is
-// planned for each execution, so its plan is a custom plan.
-func boundParams(ctx *executor.Context, cat catalog.Catalog) func(int) (rexpr.ParamValue, bool) {
-	if mode, _ := ctx.FdwSetting("plan_cache_mode"); mode == "force_generic_plan" || len(ctx.Params) == 0 {
-		return nil
-	}
-	params := ctx.Params
-	return func(id int) (rexpr.ParamValue, bool) {
-		if id < 1 || id > len(params) {
-			return rexpr.ParamValue{}, false
-		}
-		d := params[id-1]
-		if d.IsNull() {
-			// Folding would leave a condition without columns, which upstream
-			// checks before the scan and goopg after it. The remote server
-			// can use it as it is.
-			return rexpr.ParamValue{}, false
-		}
-		text, err := executor.ForeignOutput(ctx, optimizer.DeclaredParamType(cat, id), d)
-		return rexpr.ParamValue{Text: text}, err == nil
-	}
 }
 
 // GetForeignRelSize is postgresGetForeignRelSize.
@@ -200,6 +177,9 @@ func (Routine) GetForeignRelSize(c *optimizer.FdwRelContext) error {
 		// This checks that the user mapping exists before any use of it.
 		if p.conn, err = p.serverUser(c); err != nil {
 			return err
+		}
+		if draft := c.Env.Draft; draft != nil {
+			*draft, p.useRemoteEstimate = true, false
 		}
 	}
 
@@ -231,9 +211,6 @@ func (Routine) GetForeignRelSize(c *optimizer.FdwRelContext) error {
 	}
 	c.SetBaserelSizeEstimates()
 	p.rows, p.width, p.startup, p.total, err = p.estimatePathCostSize(c, nil, pathExtra{})
-	if c.Tuples > 0 {
-		p.remoteSel = math.Min(1, c.Rel.Rows/p.localCondsSel/c.Tuples)
-	}
 	return err
 }
 
@@ -252,11 +229,12 @@ func (p *relPrivate) setAttrsUsed(c *optimizer.FdwRelContext) error {
 		case !used:
 		case i < len(table):
 			p.rel.AttrsUsed[table[i].Ordinal+1] = true
+		case c.Scan.TableoidColumn && i == len(cols)-1: // known here
 		default:
 			p.rel.AttrsUsed[ctidAttNo] = true
 		}
 	}
-	if c.Scan.NeedCtid && !c.Scan.CtidColumn {
+	if (c.Scan.NeedCtid || c.Scan.MarkCtid) && !c.Scan.CtidColumn {
 		p.rel.AttrsUsed[ctidAttNo] = true
 	}
 	return nil
@@ -282,6 +260,10 @@ func (p *relPrivate) estimatePathCostSize(c *optimizer.FdwRelContext, joins *joi
 			ops += joins.localOps
 		}
 		total = e.total + ops*ps.CPUOperatorCost*e.rows
+		e.startup += p.localStart
+		if joins != nil {
+			e.startup += joins.localStart
+		}
 		if joins == nil && x.plain() {
 			p.retrievedRows, p.relStartup, p.relTotal = e.rows, e.startup, total
 		}
@@ -297,8 +279,8 @@ func (p *relPrivate) estimatePathCostSize(c *optimizer.FdwRelContext, joins *joi
 			// Cost as though this were a sequential scan. It is in the local
 			// costs of evaluating the conditions too, which is fine for a guess.
 			qualPerTuple := p.restrictOps * ps.CPUOperatorCost
-			p.relStartup = 0
-			p.relTotal = ps.SeqPageCost*float64(c.Pages) + (ps.CPUTupleCost+qualPerTuple)*c.Tuples
+			p.relStartup = p.restrictStart
+			p.relTotal = p.relStartup + ps.SeqPageCost*float64(c.Pages) + (ps.CPUTupleCost+qualPerTuple)*c.Tuples
 		case JoinRel:
 			p.joinCosts(c, ps)
 		case UpperRel:
@@ -409,7 +391,7 @@ type sortOrder struct {
 func (p *relPrivate) usefulPathkeys(c *optimizer.FdwRelContext) []sortOrder {
 	var out []sortOrder
 	if len(c.QueryPathkeys) > 0 {
-		if remote, ok := p.remoteSortKeys(c, c.QueryPathkeys); ok {
+		if remote, ok := p.remoteSortKeys(c, c.QueryPathkeys, false); ok {
 			out = append(out, sortOrder{c.QueryPathkeys, remote})
 		}
 	}
@@ -418,9 +400,13 @@ func (p *relPrivate) usefulPathkeys(c *optimizer.FdwRelContext) []sortOrder {
 	if !p.useRemoteEstimate {
 		return out
 	}
-	for _, k := range c.MergeKeys() {
+	merge, sorted, outer := c.MergeKeys(func(k optimizer.PathKey) bool {
+		_, ok := p.remoteSortKeys(c, []optimizer.PathKey{k}, true)
+		return ok
+	})
+	for i, k := range merge {
 		keys := []optimizer.PathKey{k}
-		if remote, ok := p.remoteSortKeys(c, keys); ok && len(remote) > 0 {
+		if remote, ok := p.remoteSortKeys(c, sorted[i:i+1], outer[i]); ok && len(remote) > 0 {
 			out = append(out, sortOrder{keys, remote})
 		}
 	}
@@ -429,32 +415,43 @@ func (p *relPrivate) usefulPathkeys(c *optimizer.FdwRelContext) []sortOrder {
 
 // remoteSortKeys translates path keys, which are in the coordinates of the join
 // search. A key whose column can have only one value is left out, as in
-// PostgreSQL's canonical path keys.
-func (p *relPrivate) remoteSortKeys(c *optimizer.FdwRelContext, keys []optimizer.PathKey) ([]SortKey, bool) {
+// PostgreSQL's canonical path keys, except with constants.
+func (p *relPrivate) remoteSortKeys(c *optimizer.FdwRelContext, keys []optimizer.PathKey, constants bool) ([]SortKey, bool) {
 	scope := *p.scope
 	if c.Join == nil {
 		scope.Rels = []rexpr.Rel{p.scopeRel(c, c.Offset)}
 	}
 	var out []SortKey
 	for _, k := range keys {
-		n, reason := scope.Resolve(k.Expr)
+		n, reason := scope.Resolve(optimizer.SortOperand(k.Expr))
+		if _, isConst := n.(*rexpr.Const); isConst && reason == "" {
+			continue // what a member of UNION ALL has for the column
+		}
 		if reason != "" || !p.hasVar(n) || containVolatileFunctions(p.cat, n) {
 			return nil, false
 		}
-		lt, _, gt, ok := p.cat.SortOperators(n.Type())
-		if !ok || !IsForeignSortKey(p.cat, p.rel, n, btreeFamily) {
+		op, family, ok := p.sortOperator(k, n)
+		if !ok || !IsForeignSortKey(p.cat, p.rel, n, family) {
 			return nil, false
 		}
-		if p.isConstant(n) || slices.ContainsFunc(out, func(o SortKey) bool { return rexpr.Equal(o.Expr, n) }) {
+		if !constants && p.isConstant(n) || slices.ContainsFunc(out, func(o SortKey) bool { return rexpr.Equal(o.Expr, n) }) {
 			continue
 		}
-		key := SortKey{Expr: n, SortOp: lt, NullsFirst: k.NullsFirst}
-		if !k.SortAsc {
-			key.SortOp = gt
-		}
-		out = append(out, key)
+		out = append(out, SortKey{Expr: n, SortOp: op, NullsFirst: k.NullsFirst})
 	}
 	return out, true
+}
+
+// sortOperator returns the operator of a pathkey and its operator family.
+func (p *relPrivate) sortOperator(k optimizer.PathKey, n rexpr.Node) (op, family uint32, ok bool) {
+	if u, ok := k.Expr.(*optimizer.SortUsing); ok {
+		return u.Op, u.Family, true
+	}
+	lt, _, gt, ok := p.cat.SortOperators(n.Type())
+	if !k.SortAsc {
+		lt = gt
+	}
+	return lt, btreeFamily, ok
 }
 
 // btreeFamily stands for the operator family of a default sort order. Only
@@ -490,6 +487,9 @@ type scanPrivate struct {
 	// rowCopies are the range table indexes of the relations whose rows the
 	// wholeRowAttNo in retrievedAttrs stand for, in the same order.
 	rowCopies []int
+	// rowColumns are the columns that take the fields of these rows, if the query
+	// uses the row itself.
+	rowColumns map[int][]int
 }
 
 const wholeRowAttNo = 0 // InvalidAttrNumber
@@ -541,6 +541,14 @@ func (Routine) GetForeignPlan(c *optimizer.FdwRelContext, best *optimizer.Path) 
 		priv.retrievedAttrs, priv.rowMarks = nil, p.rowMarks
 		for _, i := range p.target {
 			if i < 0 {
+				for _, r := range c.RowValues() {
+					if r.Rel.Scan.RTIndex == -i {
+						if priv.rowColumns == nil {
+							priv.rowColumns = map[int][]int{}
+						}
+						priv.rowColumns[-i] = r.Columns
+					}
+				}
 				priv.rowCopies = append(priv.rowCopies, -i)
 				i = wholeRowAttNo - 1
 			}
@@ -579,7 +587,7 @@ func (p *relPrivate) paramExprs(params *Params) (exprs []optimizer.Expr, types [
 
 // paramType is the type whose output function writes a parameter.
 func (p *relPrivate) paramType(e optimizer.Expr, oid uint32) catalog.Type {
-	if oid >= rexpr.FirstGenbkiObjectID {
+	if oid >= parsefunc.FirstGenbkiObjectID {
 		return optimizer.ExprType(e)
 	}
 	if t := p.cat.Type(oid); t != nil && t.Elem != 0 && t.Len == -1 {

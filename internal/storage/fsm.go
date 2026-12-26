@@ -41,6 +41,18 @@ type FSM struct {
 	// structure PG's own page searches walk. Every record below sets its
 	// leaf; only the PG* lookups read it.
 	trees map[fsmKey]*fsmTree
+	// dirty holds the relations whose fork file FSMSaveForks has to write, or to
+	// remove if they are no longer in pages.
+	dirty map[fsmKey]bool
+	// noSync mirrors fsync = off.
+	noSync atomic.Bool
+}
+
+func (f *FSM) touchLocked(key fsmKey) {
+	if f.dirty == nil {
+		f.dirty = make(map[fsmKey]bool)
+	}
+	f.dirty[key] = true
 }
 
 // fsmChunkBlocks is how many heap blocks one chunkMax entry summarises. 512
@@ -68,22 +80,18 @@ func (f *FSM) treeLocked(key fsmKey) *fsmTree {
 	return t
 }
 
-// buildTreesLocked rebuilds every relation's tree from a loaded flat array,
-// as the fully vacuumed FSM that FSMSaveForks wrote. Loaded values are
-// category lower bounds (fsm_space_cat_to_avail), so each slot keeps its
-// stored category.
-func (f *FSM) buildTreesLocked() {
-	f.trees = make(map[fsmKey]*fsmTree, len(f.pages))
-	for key, pages := range f.pages {
-		t := newFSMTree()
-		for blk, free := range pages {
-			if free > 0 {
-				t.record(BlockNumber(blk), int(free))
-			}
+// vacuumedFSMTree is the tree of a loaded flat array, as the fully vacuumed FSM
+// that FSMSaveForks wrote. Loaded values are category lower bounds
+// (fsm_space_cat_to_avail), so each slot keeps its stored category.
+func vacuumedFSMTree(pages []uint16) *fsmTree {
+	t := newFSMTree()
+	for blk, free := range pages {
+		if free > 0 {
+			t.record(BlockNumber(blk), int(free))
 		}
-		t.vacuumRange(0, BlockNumber(len(pages)))
-		f.trees[key] = t
 	}
+	t.vacuumRange(0, BlockNumber(len(pages)))
+	return t
 }
 
 // PGGetPageWithFreeSpace is PG's GetPageWithFreeSpace (freespace.c): the
@@ -301,6 +309,9 @@ func (f *FSM) recordFreeSpace(rel RelFileNode, blk BlockNumber, freeBytes uint16
 	}
 	old := pages[blk]
 	pages[blk] = freeBytes
+	if fsmSpaceAvailToCat(old) != fsmSpaceAvailToCat(freeBytes) {
+		f.touchLocked(key) // the fork holds categories
+	}
 
 	if len(pages) <= fsmChunkBlocks {
 		// Single-chunk relation: no summary is kept, and any summary left by
@@ -367,6 +378,7 @@ func (f *FSM) TruncateRel(rel RelFileNode, nblocks BlockNumber) {
 		return
 	}
 	f.pages[key] = pages[:nblocks]
+	f.touchLocked(key)
 	if int(nblocks) <= fsmChunkBlocks {
 		delete(f.chunkMax, key)
 		return
@@ -384,9 +396,67 @@ func (f *FSM) DropRelation(rel RelFileNode) {
 	key := fsmKeyFor(rel)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if _, ok := f.pages[key]; ok {
+		f.touchLocked(key)
+	}
+	f.forgetLocked(key)
+}
+
+func (f *FSM) forgetLocked(key fsmKey) {
 	delete(f.pages, key)
 	delete(f.chunkMax, key)
 	delete(f.trees, key)
+}
+
+// DropDatabase forgets the relations of a database whose directory is removed.
+func (f *FSM) DropDatabase(dbOid uint32) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for key := range f.pages {
+		if key.DBOid == dbOid {
+			f.forgetLocked(key)
+		}
+	}
+	for key := range f.dirty {
+		if key.DBOid == dbOid {
+			delete(f.dirty, key)
+		}
+	}
+}
+
+// CopyDatabase gives the relations of database dst, a copy of the files of src,
+// the map of the originals.
+func (f *FSM) CopyDatabase(src, dst uint32) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	pages := make(map[fsmKey][]uint16)
+	for key, p := range f.pages {
+		if key.DBOid == src {
+			pages[fsmKey{dst, key.RelOid}] = append([]uint16(nil), p...)
+		}
+	}
+	f.addLocked(pages)
+	for key := range pages {
+		f.touchLocked(key)
+	}
+}
+
+// addLocked enters pages read from fork files or copied.
+func (f *FSM) addLocked(loaded map[fsmKey][]uint16) {
+	for key, pages := range loaded {
+		f.pages[key] = pages
+		// Readers only consult a summary, they never build one (review/260831 ST-6).
+		if len(pages) > fsmChunkBlocks {
+			f.chunkMax[key] = buildChunkMax(pages)
+		}
+		f.trees[key] = vacuumedFSMTree(pages)
+	}
 }
 
 // SetChecksums tells the FSM whether the cluster has data checksums enabled,
@@ -394,5 +464,12 @@ func (f *FSM) DropRelation(rel RelFileNode) {
 func (f *FSM) SetChecksums(on bool) {
 	if f != nil {
 		f.checksums.Store(on)
+	}
+}
+
+// SetFsyncDisabled mirrors fsync = off.
+func (f *FSM) SetFsyncDisabled(off bool) {
+	if f != nil {
+		f.noSync.Store(off)
 	}
 }

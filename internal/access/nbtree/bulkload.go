@@ -2,7 +2,6 @@ package nbtree
 
 import (
 	"fmt"
-	"sort"
 
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -119,7 +118,7 @@ func BulkCreateNoDedup(pool *storage.Pool, rel storage.RelFileNode, entries []Bu
 			Prev: storage.InvalidBlockNumber, Next: storage.InvalidBlockNumber,
 			Level: 0, Flags: BTLeaf | BTRoot,
 		})
-		if err := initMetaPage(metaSlot.Page(), rootBlk, 0); err != nil {
+		if err := bt.initMetaPage(metaSlot.Page(), rootBlk, 0); err != nil {
 			rootSlot.Unlock()
 			pool.Unpin(rootSlot)
 			metaSlot.Unlock()
@@ -139,7 +138,7 @@ func BulkCreateNoDedup(pool *storage.Pool, rel storage.RelFileNode, entries []Bu
 	for i, e := range entries {
 		items[i] = item{ptr: e.Ptr, key: append([]byte(nil), e.Key...)}
 	}
-	sort.SliceStable(items, func(i, j int) bool { return bt.format().compare(items[i].key, items[j].key) < 0 })
+	sortBulkItems(bt.format(), items)
 
 	// Build without dedup: each entry becomes a regular item.
 	leafRaws := bt.format().itemsToRawItems(items)
@@ -178,7 +177,7 @@ func BulkCreateNoDedup(pool *storage.Pool, rel storage.RelFileNode, entries []Bu
 	writeOpaque(rootSlot2.Page(), rootOp)
 	_ = bt.markDirtyWithPageRecord(rootSlot2, rootBlk)
 	bt.unpinW(rootSlot2)
-	if err := initMetaPage(metaSlot.Page(), rootBlk, rootLevel); err != nil {
+	if err := bt.initMetaPage(metaSlot.Page(), rootBlk, rootLevel); err != nil {
 		metaSlot.Unlock()
 		pool.Unpin(metaSlot)
 		return nil, err
@@ -189,9 +188,15 @@ func BulkCreateNoDedup(pool *storage.Pool, rel storage.RelFileNode, entries []Bu
 	return bt, nil
 }
 
+// sortBulkItems sorts by key and, as comparetup_index_btree does, equal keys by
+// TID: that of a heap-only tuple is its root's, so the heap's order is not enough.
+func sortBulkItems(f indexFormat, items []item) {
+	sortByKey(f, items, func(it *item) ([]byte, storage.ItemPointer) { return it.key, it.ptr })
+}
+
 // BulkCreateWithOptions is BulkCreate with explicit Options.
 func BulkCreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, entries []BulkEntry, opts Options) (*BTree, error) {
-	bt := &BTree{pool: pool, rel: rel, logSplit: opts.LogSplit, keyFmt: indexFormat{desc: opts.KeyDesc}}
+	bt := &BTree{pool: pool, rel: rel, logSplit: opts.LogSplit, keyFmt: indexFormat{desc: opts.KeyDesc, noDedup: opts.NoDedup}}
 
 	// Ensure the relation file starts at block 0.  A previous failed
 	// bulk build or WAL replay (recovery after a crash that left WAL
@@ -232,7 +237,7 @@ func BulkCreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, entries 
 			Level: 0,
 			Flags: BTLeaf | BTRoot,
 		})
-		if err := initMetaPage(metaSlot.Page(), rootBlk, 0); err != nil {
+		if err := bt.initMetaPage(metaSlot.Page(), rootBlk, 0); err != nil {
 			rootSlot.Unlock()
 			pool.Unpin(rootSlot)
 			metaSlot.Unlock()
@@ -261,16 +266,21 @@ func BulkCreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, entries 
 	// Convert entries to internal items and sort by key.
 	items := make([]item, len(entries))
 	for i, e := range entries {
-		items[i] = item{ptr: e.Ptr, key: append([]byte(nil), e.Key...)}
+		items[i] = item{ptr: e.Ptr, key: e.Key}
 	}
-	sort.SliceStable(items, func(i, j int) bool {
-		return bt.format().compare(items[i].key, items[j].key) < 0
-	})
+	if !opts.Distinct {
+		sortBulkItems(bt.format(), items)
+	}
 
 	// Phase 1: build leaf level with deduplication (M0047-0003).
 	// Same-key entries are grouped into posting-list items so a key
 	// with N duplicates occupies one page slot instead of N.
-	leafRaws := deduplicateToRawItems(bt.format(), items)
+	var leafRaws []rawItem
+	if opts.Distinct {
+		leafRaws = bt.format().itemsToRawItems(items)
+	} else {
+		leafRaws = deduplicateToRawItems(bt.format(), items)
+	}
 	leafLinks, err := bt.buildLevelRaw(leafRaws, BTLeaf, 0)
 	if err != nil {
 		metaSlot.Unlock()
@@ -319,7 +329,7 @@ func BulkCreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, entries 
 	bt.unpinW(rootSlot2)
 
 	// Write metapage with the final root.
-	if err := initMetaPage(metaSlot.Page(), rootBlk, rootLevel); err != nil {
+	if err := bt.initMetaPage(metaSlot.Page(), rootBlk, rootLevel); err != nil {
 		metaSlot.Unlock()
 		pool.Unpin(metaSlot)
 		return nil, err
@@ -737,9 +747,6 @@ func (bt *BTree) buildLevelRaw(raws []rawItem, flags uint16, level uint32) ([]bu
 		}
 		return raws[i].key
 	}
-	// See buildLevel: computed one iteration ahead so the reserve and the flush
-	// that spends it are the same bytes (3b-3d).
-	var pendingSep []byte
 
 	for i, ri := range raws {
 		if curSlot == nil {
@@ -768,14 +775,14 @@ func (bt *BTree) buildLevelRaw(raws []rawItem, flags uint16, level uint32) ([]bu
 				return nil, err
 			}
 		}
-		nextSep := separatorAt(i + 1)
 
 		// Capacity check: need room for a line pointer + the raw bytes, plus the
-		// body of the separator this page will have to carry.
+		// body of the separator this page will have to carry. The separator is
+		// formed only where the most that it can take does not fit.
 		h := storage.MustHeader(curSlot.Page())
 		free := int(h.Upper()) - int(h.Lower())
 		const itemIDSize = 4
-		need := itemIDSize + MaxAlign(len(ri.raw)) + bt.format().separatorReserve(nextSep)
+		need := itemIDSize + MaxAlign(len(ri.raw))
 		// Fill factor (perf-optimize-take3 candidate G, root cause). Packing a
 		// leaf to 100% means the FIRST later insert into it must split it, which
 		// is why an index built by CREATE INDEX / pgbench -i doubled in size
@@ -787,6 +794,9 @@ func (bt *BTree) buildLevelRaw(raws []rawItem, flags uint16, level uint32) ([]bu
 		if level == 0 {
 			need += leafFillFactorReserve(curSlot.Page())
 		}
+		if i+1 < len(raws) && free < need+MaxAlign(bt.format().bodySize(raws[i+1].key))+8 {
+			need += bt.format().separatorReserve(separatorAt(i + 1))
+		}
 		if free < need {
 			nextSlot, nextBlk, err := bt.pool.PinNew(bt.rel)
 			if err != nil {
@@ -794,7 +804,7 @@ func (bt *BTree) buildLevelRaw(raws []rawItem, flags uint16, level uint32) ([]bu
 				bt.pool.Unpin(curSlot)
 				return nil, fmt.Errorf("btree bulk raw: PinNew next: %w", err)
 			}
-			highKey := pendingSep
+			highKey := separatorAt(i)
 			if highKey == nil {
 				highKey = raws[i].key // i == 0; see buildLevel
 			}
@@ -823,7 +833,6 @@ func (bt *BTree) buildLevelRaw(raws []rawItem, flags uint16, level uint32) ([]bu
 			bt.pool.Unpin(curSlot)
 			return nil, fmt.Errorf("btree bulk raw: PageAddItemRaw: %w", err)
 		}
-		pendingSep = nextSep
 	}
 
 	if curSlot != nil {

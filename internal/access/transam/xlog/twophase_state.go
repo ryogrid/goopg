@@ -34,11 +34,29 @@ const twoPhaseHeaderSize = 72
 // uint8 rmid, (pad), uint16 info.
 const twoPhaseRecordOnDiskSize = 8
 
+// twoPhaseRMLock is TWOPHASE_RM_LOCK_ID, twoPhaseLockRecordSize
+// sizeof(TwoPhaseLockRecord), and xactStatsItemSize and invalMessageSize are
+// sizeof(xl_xact_stats_item) and sizeof(SharedInvalidationMessage).
+const (
+	twoPhaseRMLock         = 1
+	twoPhaseLockRecordSize = 20
+	xactStatsItemSize      = 16
+	invalMessageSize       = 16
+)
+
+// TwoPhaseLock is a relation lock that a prepared transaction holds. Mode is the
+// LOCKMODE.
+type TwoPhaseLock struct {
+	DB, Rel uint32
+	Mode    int32
+}
+
 // TwoPhaseState is the part of a prepared transaction's state goopg writes
 // and reads back.
 type TwoPhaseState struct {
 	XID        storage.TransactionID
 	Database   uint32
+	Locks      []TwoPhaseLock
 	PreparedAt int64 // TimestampTz, µs since 2000-01-01
 	Owner      uint32
 	GID        string
@@ -83,9 +101,9 @@ func relFileLocatorBytes(rels []storage.RelFileNode) []byte {
 
 // EncodeTwoPhaseState is StartPrepare + EndPrepare's state buffer, without
 // the trailing CRC: total_len counts it, as EndPrepare sets
-// hdr->total_len = records.total_len + sizeof(pg_crc32c). goopg registers no
-// resource-manager records (locks, pgstat, multixact, predicate locks) —
-// only the end sentinel.
+// hdr->total_len = records.total_len + sizeof(pg_crc32c). Of the resource
+// managers' records goopg writes those of the relation locks, not those of
+// pgstat, multixact and predicate locks.
 func EncodeTwoPhaseState(st TwoPhaseState) []byte {
 	gid := append([]byte(st.GID), 0)
 	hdr := make([]byte, twoPhaseHeaderSize)
@@ -119,6 +137,17 @@ func EncodeTwoPhaseState(st TwoPhaseState) []byte {
 	if len(st.AbortRels) > 0 {
 		buf = appendAligned(buf, relFileLocatorBytes(st.AbortRels))
 	}
+	for _, l := range st.Locks {
+		// AtPrepare_Locks: a TwoPhaseLockRecord, LOCKTAG and LOCKMODE.
+		rec := make([]byte, twoPhaseRecordOnDiskSize+twoPhaseLockRecordSize)
+		le.PutUint32(rec[0:], twoPhaseLockRecordSize)
+		rec[4] = twoPhaseRMLock
+		le.PutUint32(rec[8:], l.DB)
+		le.PutUint32(rec[12:], l.Rel)
+		rec[8+15] = 1 // DEFAULT_LOCKMETHOD; the type LOCKTAG_RELATION is 0
+		le.PutUint32(rec[8+16:], uint32(l.Mode))
+		buf = appendAligned(buf, rec)
+	}
 	// RegisterTwoPhaseRecord(TWOPHASE_RM_END_ID, 0, NULL, 0): len 0,
 	// rmid TWOPHASE_RM_END_ID (0), info 0.
 	buf = appendAligned(buf, make([]byte, twoPhaseRecordOnDiskSize))
@@ -134,6 +163,7 @@ type ParsedTwoPhaseState struct {
 	Owner      uint32
 	GID        string
 	Subxacts   []storage.TransactionID
+	Locks      []TwoPhaseLock
 	CommitRels []XactRelFileLocator
 	AbortRels  []XactRelFileLocator
 	TotalLen   uint32
@@ -145,8 +175,8 @@ type ParsedTwoPhaseState struct {
 
 // ParseTwoPhaseState decodes a two-phase state buffer — an XLOG_XACT_PREPARE
 // record's main data, or a pg_twophase file without its CRC — as
-// ProcessTwoPhaseBuffer / PrepareRedoAdd read it. Resource-manager records
-// after the fixed part are not interpreted.
+// ProcessTwoPhaseBuffer / PrepareRedoAdd read it. Of the resource managers'
+// records it returns the relation locks.
 func ParseTwoPhaseState(buf []byte) (ParsedTwoPhaseState, error) {
 	var out ParsedTwoPhaseState
 	le := binary.LittleEndian
@@ -219,7 +249,30 @@ func ParseTwoPhaseState(buf []byte) (ParsedTwoPhaseState, error) {
 	if out.AbortRels, err = rels(nabort); err != nil {
 		return out, err
 	}
-	return out, nil
+	for _, n := range []int{ncommitStats * xactStatsItemSize, nabortStats * xactStatsItemSize, ninval * invalMessageSize} {
+		if n > 0 {
+			if _, err = take(n); err != nil {
+				return out, err
+			}
+		}
+	}
+	for {
+		hdr, err := take(twoPhaseRecordOnDiskSize)
+		if err != nil {
+			return out, err
+		}
+		if hdr[4] == 0 { // TWOPHASE_RM_END_ID
+			return out, nil
+		}
+		data, err := take(int(le.Uint32(hdr)))
+		if err != nil {
+			return out, err
+		}
+		// Relation locks of the default method (LOCKTAG_RELATION).
+		if hdr[4] == twoPhaseRMLock && len(data) == twoPhaseLockRecordSize && data[14] == 0 && data[15] == 1 {
+			out.Locks = append(out.Locks, TwoPhaseLock{DB: le.Uint32(data), Rel: le.Uint32(data[4:]), Mode: int32(le.Uint32(data[16:]))})
+		}
+	}
 }
 
 // EncodeXactPreparePG builds the XLOG_XACT_PREPARE record for a two-phase

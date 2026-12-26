@@ -1,0 +1,20 @@
+-- min() and max() in a correlated subquery: the order of an index or the rows of the outer row.
+CREATE TABLE ei (id int PRIMARY KEY, a int, b int);
+INSERT INTO ei SELECT i, (i * 7919) % 5000, i % 100 FROM generate_series(1, 20000) i;
+CREATE INDEX ei_a ON ei (a);
+CREATE INDEX ei_b ON ei (b);
+CREATE TABLE ej (x int, y int);
+INSERT INTO ej SELECT i * 7, i % 2 FROM generate_series(1, 40) i;
+VACUUM ANALYZE ei; VACUUM ANALYZE ej;
+EXPLAIN (COSTS OFF) SELECT x, (SELECT max(id) FROM ei WHERE a = x) FROM ej;
+EXPLAIN (COSTS OFF) SELECT x, (SELECT max(id) FROM ei WHERE b = x) FROM ej;
+EXPLAIN (COSTS OFF) SELECT x, (SELECT min(b) FROM ei WHERE a % 2 = y) FROM ej;
+EXPLAIN (COSTS OFF) SELECT x, (SELECT max(id) FROM ei WHERE a > x) FROM ej;
+EXPLAIN (COSTS OFF) SELECT x, (SELECT max(a) FROM ei WHERE a < x) FROM ej;
+EXPLAIN (COSTS OFF) SELECT x, (SELECT min(id) FROM ei WHERE a < x AND b = 5 + y) FROM ej;
+SELECT count(*), sum(x), sum(m) FROM (SELECT x, (SELECT max(id) FROM ei WHERE a = x) AS m FROM ej) s;
+SELECT count(*), sum(x), sum(m) FROM (SELECT x, (SELECT max(id) FROM ei WHERE b = x) AS m FROM ej) s;
+SELECT count(*), sum(x), sum(m) FROM (SELECT x, (SELECT min(b) FROM ei WHERE a % 2 = y) AS m FROM ej) s;
+SELECT count(*), sum(x), sum(m) FROM (SELECT x, (SELECT max(id) FROM ei WHERE a > x) AS m FROM ej) s;
+SELECT count(*), sum(x), sum(m) FROM (SELECT x, (SELECT max(a) FROM ei WHERE a < x) AS m FROM ej) s;
+SELECT count(*), sum(x), sum(m) FROM (SELECT x, (SELECT min(id) FROM ei WHERE a < x AND b = 5 + y) AS m FROM ej) s;

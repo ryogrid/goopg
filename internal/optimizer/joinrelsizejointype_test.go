@@ -5,11 +5,7 @@ package optimizer
 // selectivity it depends on (`eqjoinsel_semi`, `neqjoinsel`'s semi arm), and
 // the left-only rel-level publication for SEMI/ANTI.
 //
-// Every arm is FORCED by hand. No SEMI/ANTI/RIGHT/FULL joinrel is searchable
-// today (SEMI/ANTI sit above the search, RIGHT is C-04b, FULL is declined at
-// path generation), and the LEFT arm is numerically the C-04a floor it
-// replaces — so these tests are the switch's whole falsifiable surface until
-// the admitting slices land. "An unwinnable path is an untested path."
+// Every arm is FORCED by hand. "An unwinnable path is an untested path."
 //
 // Expectations are derived from the fixture's named constants, never written
 // as row-count literals: the fixture is `jrsCatalog` (lineitem 6M raw, partsupp

@@ -43,7 +43,7 @@ func errCouldNotImplementGroupBy() error {
 }
 
 func groupingTypeName(t catalog.Type) string {
-	return strings.ToLower(strings.TrimSpace(t.Name))
+	return strings.TrimSpace(t.Name)
 }
 
 // groupingExprSortable / groupingExprHashable classify one grouping column

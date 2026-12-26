@@ -42,8 +42,8 @@ func TestTransformRegistry(t *testing.T) {
 	if !c.TransformExists("int", "sql") {
 		t.Error("TransformExists after register = false, want true")
 	}
-	// Case-insensitive key match.
-	if !c.TransformExists("INT", "SQL") {
+	// The type is named exactly, the language in any case.
+	if !c.TransformExists("int", "SQL") {
 		t.Error("TransformExists is not case-insensitive")
 	}
 	// Re-registering the same pair keeps the OID but refreshes func OIDs.

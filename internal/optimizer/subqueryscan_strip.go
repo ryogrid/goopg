@@ -37,7 +37,6 @@ package optimizer
 
 import (
 	"reflect"
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -220,6 +219,9 @@ func stripTrivialSubqueryScans(root Node, derived []Node, force bool) Node {
 	// Filter.
 	trivial := make(map[*SubqueryScan]bool, len(leaves))
 	for _, l := range leaves {
+		if l.scan.kept {
+			continue
+		}
 		if l.scan.appendRel != nil {
 			// M0146-0093: a member wrapper stays only where the appendrel
 			// exists in PG and its needed columns are not the member's
@@ -455,7 +457,7 @@ func subqueryStripTlistReset(n Node) bool {
 func leafLocalPosition(out Schema, cr *ColumnRef) (int, bool) {
 	pos := -1
 	for i, c := range out {
-		if !strings.EqualFold(c.Name, cr.Name) {
+		if c.Name != cr.Name {
 			continue
 		}
 		if pos >= 0 {
@@ -539,7 +541,8 @@ func stripSublinkBodies(root Node, derived []Node, force bool) {
 		seen[n] = true
 		for _, e := range nodeOwnExprs(n) {
 			walkExprTree(e, func(sub Expr) {
-				slots, ok := exprChildSlots(sub)
+				var buf [4]exprSlot
+				slots, ok := exprChildSlots(buf[:0], sub)
 				if !ok {
 					return
 				}
@@ -570,20 +573,36 @@ func stripPlanRebuild(n Node, trivial map[*SubqueryScan]bool) Node {
 		return nil
 	}
 	if sq, ok := n.(*SubqueryScan); ok && trivial[sq] {
-		return stripPlanRebuild(sq.Child, trivial)
+		body := stripPlanRebuild(sq.Child, trivial)
+		if _, ok := body.(interface{ setElided() }); ok {
+			body = shallowNode(body)
+			body.(interface{ setElided() }).setElided()
+		}
+		return body
 	}
 	return mapPlanChildren(n, func(c Node) Node {
 		return stripPlanRebuild(c, trivial)
 	})
 }
 
+func shallowNode(n Node) Node {
+	v := reflect.ValueOf(n)
+	cp := reflect.New(v.Elem().Type())
+	cp.Elem().Set(v.Elem())
+	return cp.Interface().(Node)
+}
+
 // mapPlanChildren returns a shallow copy of n with every child plan node
 // replaced by fn(child) — the rebuild twin of planChildNodes' reflection
 // over exported Node / []Node fields, so it covers every node kind
-// without a hand-maintained list.
+// without a hand-maintained list. A node of a kind without children stays itself:
+// the ModifyTree of an UPDATE or DELETE knows the scans that change a foreign table.
 func mapPlanChildren(n Node, fn func(Node) Node) Node {
 	v := reflect.ValueOf(n)
 	if v.Kind() != reflect.Ptr || v.IsNil() || v.Elem().Kind() != reflect.Struct {
+		return n
+	}
+	if len(childFieldsOf(v.Elem().Type())) == 0 {
 		return n
 	}
 	cp := reflect.New(v.Elem().Type())

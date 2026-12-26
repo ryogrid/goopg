@@ -108,8 +108,8 @@ func TestParseGrantAttrACL(t *testing.T) {
 			t.Fatalf("%q: AttrACL is nil, want populated", tc.sql)
 		}
 		// Nothing in the list is a table privilege.
-		if ns.ObjectACL != nil {
-			t.Errorf("%q: ObjectACL = %+v, want nil", tc.sql, ns.ObjectACL)
+		if ns.ObjectACL == nil || len(ns.ObjectACL.Privileges) != 0 {
+			t.Errorf("%q: ObjectACL = %+v, want one without privileges", tc.sql, ns.ObjectACL)
 		}
 		got := ns.AttrACL
 		if got.Revoke != tc.wantRevoke {

@@ -455,28 +455,28 @@ func TestJSONCollapsesProjectFilterWrappersLikeText(t *testing.T) {
 	// JSON: same tree — no wrapper Node Types anywhere, Filter preserved.
 	var types []string
 	var filters []string
-	var walkJSON func(m map[string]any)
-	walkJSON = func(m map[string]any) {
-		if nt, ok := m["Node Type"].(string); ok {
+	var walkJSON func(m explainGroup)
+	walkJSON = func(m explainGroup) {
+		if nt := m.text("Node Type"); nt != "" {
 			types = append(types, nt)
 		}
-		if f, ok := m["Filter"].(string); ok {
+		if f := m.text("Filter"); f != "" {
 			filters = append(filters, f)
 		}
-		if plans, ok := m["Plans"].([]map[string]any); ok {
-			for _, c := range plans {
+		if plans, ok := m.get("Plans").(explainList); ok {
+			for _, c := range plans.groups {
 				walkJSON(c)
 			}
 		}
 	}
-	obj := planToJSON(proj, parser.ExplainOptions{}, 0)
+	obj := explainStructure{}.plan(strings.Split(text, "\n"))
 	walkJSON(obj)
 	for _, nt := range types {
 		if nt == "Projection" || nt == "Filter" {
 			t.Errorf("JSON tree contains wrapper node type %q (types: %v)", nt, types)
 		}
 	}
-	if len(types) != 1 || !strings.HasPrefix(types[0], "Seq Scan on t") {
+	if len(types) != 1 || types[0] != "Seq Scan" {
 		t.Errorf("JSON tree = %v, want a single Seq Scan node", types)
 	}
 	if len(filters) != 1 || filters[0] != "(a = 42)" {

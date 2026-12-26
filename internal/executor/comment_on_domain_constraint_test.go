@@ -151,6 +151,7 @@ func TestCommentOnConstraintNonOwnerRejected(t *testing.T) {
 	im.RegisterRole("regress_constraint_comments")
 	im.RegisterRole("regress_constraint_comments_noaccess")
 
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "regress_constraint_comments"
 	if err := runDDL(t, ctx, `CREATE TABLE constraint_comments_tbl (a int CONSTRAINT the_constraint CHECK (a > 0))`); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
@@ -180,6 +181,7 @@ func TestCommentOnDomainConstraintNonOwnerRejected(t *testing.T) {
 	im.RegisterRole("regress_constraint_comments")
 	im.RegisterRole("regress_constraint_comments_noaccess")
 
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "regress_constraint_comments"
 	if err := runDDL(t, ctx, `CREATE DOMAIN constraint_comments_dom AS int CONSTRAINT the_constraint CHECK (value > 0)`); err != nil {
 		t.Fatalf("CREATE DOMAIN: %v", err)
@@ -210,6 +212,7 @@ func TestCommentOnConstraintOwnerStillAllowed(t *testing.T) {
 		im := cat.(*catalog.InMemory)
 		im.RegisterRole("alice")
 
+		allowCreateInPublic(t, ctx)
 		ctx.NonSuperuserRole = "alice"
 		if err := runDDL(t, ctx, `CREATE TABLE cc_owner_tbl (a int CONSTRAINT ck1 CHECK (a > 0))`); err != nil {
 			t.Fatalf("CREATE TABLE: %v", err)
@@ -241,6 +244,7 @@ func TestCommentOnConstraintOwnerStillAllowed(t *testing.T) {
 		im := cat.(*catalog.InMemory)
 		im.RegisterRole("alice")
 
+		allowCreateInPublic(t, ctx)
 		ctx.NonSuperuserRole = "alice"
 		if err := runDDL(t, ctx, `CREATE DOMAIN cc_owner_dom AS int CONSTRAINT ck1 CHECK (value > 0)`); err != nil {
 			t.Fatalf("CREATE DOMAIN: %v", err)

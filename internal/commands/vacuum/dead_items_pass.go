@@ -22,7 +22,7 @@ import (
 //
 // The first pass cannot mark a page with LP_DEAD items all-visible, so vis
 // decides here, as lazy_vacuum_heap_page does.
-func VacuumDeadItems(pool *storage.Pool, rel storage.RelFileNode, deadTIDs []storage.ItemPointer, vis Visibility) (int, error) {
+func VacuumDeadItems(pool *storage.Pool, rel storage.RelFileNode, deadTIDs []storage.ItemPointer, vis Visibility, delay *Delay) (int, error) {
 	if !storage.HeapLinePointerLifecycle() || len(deadTIDs) == 0 {
 		return 0, nil
 	}
@@ -36,6 +36,9 @@ func VacuumDeadItems(pool *storage.Pool, rel storage.RelFileNode, deadTIDs []sto
 	logCleanup := pool.LogHeapVacuumCleanup()
 	total := 0
 	for i := 0; i < len(tids); {
+		if err := delay.Point(); err != nil {
+			return total, err
+		}
 		blk := tids[i].Block
 		j := i
 		for j < len(tids) && tids[j].Block == blk {
@@ -45,6 +48,7 @@ func VacuumDeadItems(pool *storage.Pool, rel storage.RelFileNode, deadTIDs []sto
 		if err != nil {
 			return total, err
 		}
+		delay.Page(n > 0)
 		total += n
 		i = j
 	}

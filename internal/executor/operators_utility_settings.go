@@ -64,20 +64,17 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		// ExecSetVariableStmt: WarnNoTransactionBlock(isTopLevel, "SET
 		// LOCAL") before anything else. The value is still applied; the
 		// surrounding transaction's end discards it.
-		if stmt.Local && o.ctx.InTransactionBlock != nil && !o.ctx.InTransactionBlock() {
+		if stmt.Local && o.ctx.RoutineDepth == 0 && o.ctx.InTransactionBlock != nil && !o.ctx.InTransactionBlock() {
 			o.ctx.AddWarningWithHint("25P01", SetLocalOutsideBlockMessage, "")
 		}
-		// transaction_read_only is the current transaction's XactReadOnly,
-		// not a stored setting (check_transaction_read_only). M0149-0009a.
-		if strings.EqualFold(stmt.Name, "transaction_read_only") {
-			ro := !stmt.Default && gucBoolOn(stmt.Value)
-			if !stmt.Default && !gucBoolOn(stmt.Value) && !isGucBoolOff(stmt.Value) {
-				return nil, &ExecError{Code: "22023", Message: fmt.Sprintf("parameter %q requires a Boolean value", "transaction_read_only")}
-			}
+		if IsXactSetting(stmt.Name) {
 			if stmt.Default {
-				ro = DefaultXactReadOnly(o.ctx)
+				return nil, &ExecError{Code: "55P02", Message: fmt.Sprintf("parameter \"%s\" cannot be reset", strings.ToLower(stmt.Name))}
 			}
-			return nil, setTransactionReadOnly(o.ctx, ro)
+			if _, err := setXactSetting(o.ctx, stmt.Name, stmt.Value); err != nil {
+				return nil, err
+			}
+			return nil, EOF
 		}
 		// GUC_NOT_WHILE_SEC_REST (guc.c set_config_option): role and
 		// session_authorization cannot change inside a security-definer
@@ -190,6 +187,9 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 			}
 			return nil, EOF
 		}
+		if IsXactSetting(stmt.Name) {
+			return nil, &ExecError{Code: "55P02", Message: fmt.Sprintf("parameter \"%s\" cannot be reset", strings.ToLower(stmt.Name))}
+		}
 		// GUC_NOT_WHILE_SEC_REST (guc.c set_config_option): role and
 		// session_authorization cannot change inside a security-definer
 		// function (InLocalUserIdChange). M0146-0157.
@@ -271,22 +271,11 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		// rows. M0118-0009 (temp-schema-cleanup, design 0118-0091).
 		if stmt.Mode == "TEMP" || stmt.Mode == "ALL" {
 			if o.ctx != nil {
+				if err := DropSessionTempRelations(o.ctx); err != nil {
+					return nil, err
+				}
 				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-					owner := sessionTempOwner(o.ctx)
-					// Capture the temp tables' names before dropping them: a temp
-					// table's implicit composite rowtype is dropped with it, which
-					// cascades to any (possibly non-temp) routine that takes or
-					// returns that rowtype — e.g. the temp-schema-cleanup spec's
-					// uses_a_temp_type(just_give_me_a_type). PostgreSQL tracks this
-					// via pg_depend; goopg matches by the temp table's
-					// session-unique name. M0118-0009 (temp-schema-cleanup).
-					tempTypeNames := im.SessionTempTableNames(owner)
-					im.DropSessionTempObjects(owner)
-					if len(tempTypeNames) > 0 {
-						if rs := routineRegistry(o.ctx); rs != nil {
-							rs.DropRoutinesReferencingTypes(tempTypeNames)
-						}
-					}
+					im.DropSessionTempObjects(sessionTempOwner(o.ctx), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 				}
 			}
 		}
@@ -371,7 +360,7 @@ func (o *utilitySettingsOp) gucShortDescriptions() map[string]string {
 		return out
 	}
 	const shortDescCol = 4 // pg_settings column ordinal
-	for _, r := range tbl.VirtualRows() {
+	for _, r := range virtualRowsOf(o.ctx, tbl) {
 		if len(r) > shortDescCol {
 			out[strings.ToLower(r[0])] = r[shortDescCol]
 		}
@@ -406,7 +395,7 @@ func (o *utilitySettingsOp) execAlterSystem(stmt *parser.AlterSystemStmt) error 
 		if stmt.ResetAll {
 			return &ExecError{Code: "42501", Message: "permission denied to perform ALTER SYSTEM RESET ALL"}
 		}
-		if !parameterACLGrants(o.ctx, name, role, 'A') {
+		if !parameterACLGrants(o.ctx.Catalog, name, role, "ALTER SYSTEM") {
 			return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied to set parameter %q", name)}
 		}
 	}
@@ -421,52 +410,20 @@ func (o *utilitySettingsOp) execAlterSystem(stmt *parser.AlterSystemStmt) error 
 	return nil
 }
 
-// parameterACLGrants reports whether the parameter's pg_parameter_acl entry
-// grants privilege (an aclitem letter, e.g. 'A' for ALTER SYSTEM) to role or
-// to PUBLIC. A parameter with no entry grants nothing to a non-superuser,
-// which is upstream's default (pg_parameter_aclmask with no row).
-func parameterACLGrants(ctx *Context, name, role string, privilege byte) bool {
-	return parameterACLGrantsIn(ctx.Catalog, name, role, privilege)
-}
-
 // ParameterSetAllowed is the PGC_SUSET half of set_config_option's privilege
-// check for a non-superuser session role: role is a superuser, or holds SET on
-// the parameter (pg_parameter_aclcheck ACL_SET). The postmaster installs it as
-// the session registry's privilege hook. M0146-0158.
+// check for a session role: a superuser, or SET on the parameter. The
+// postmaster installs it as the session registry's privilege hook. M0146-0158.
 func ParameterSetAllowed(cat catalog.Catalog, role, name string) bool {
-	if im, ok := cat.(*catalog.InMemory); ok {
-		if oid, found := im.RoleOID(role); found && im.IsSuperuser(oid) {
-			return true
-		}
-	}
-	return parameterACLGrantsIn(cat, name, role, 's')
+	return parameterACLGrants(cat, name, role, "SET")
 }
 
-func parameterACLGrantsIn(cat catalog.Catalog, name, role string, privilege byte) bool {
-	im, ok := cat.(*catalog.InMemory)
+func parameterACLGrants(cat catalog.Catalog, name, role, priv string) bool {
+	im, ok := underlyingInMemory(cat)
 	if !ok {
 		return false
 	}
-	oid := im.ParameterACLOID(name)
-	if oid == 0 {
-		return false
-	}
-	text := strings.Trim(im.ParameterACLText(oid), "{}")
-	for _, item := range strings.Split(text, ",") {
-		eq := strings.IndexByte(item, '=')
-		if eq < 0 {
-			continue
-		}
-		grantee := strings.Trim(item[:eq], `"`)
-		privs := item[eq+1:]
-		if slash := strings.IndexByte(privs, '/'); slash >= 0 {
-			privs = privs[:slash]
-		}
-		if (grantee == "" || strings.EqualFold(grantee, role)) && strings.IndexByte(privs, privilege) >= 0 {
-			return true
-		}
-	}
-	return false
+	oid, found := im.RoleOID(role)
+	return found && roleHasParameterPriv(im, name, oid, aclPrivBits[priv])
 }
 
 // flattenFunctionConfigOps prepares CREATE/ALTER FUNCTION SET / RESET

@@ -1,0 +1,222 @@
+\set VERBOSITY verbose
+\pset null ~
+Null display is "~".
+create function fd(a int, b int default 2, c int default 3) returns int language sql as 'select a*100+b*10+c';
+CREATE FUNCTION
+create function h(int) returns int language sql as 'select 1'; create function h(int, int default 1) returns int language sql as 'select 2';
+CREATE FUNCTION
+CREATE FUNCTION
+create function f(int) returns text language sql as $$select 'int'$$; create function f(bigint) returns text language sql as $$select 'bigint'$$;
+CREATE FUNCTION
+CREATE FUNCTION
+create function fv(variadic int[]) returns int language sql as 'select array_length($1,1)';
+CREATE FUNCTION
+create function k(text, variadic int[]) returns text language sql as $$select $1||array_length($2,1)$$;
+CREATE FUNCTION
+create function pp(anyelement) returns anyelement language sql as 'select $1';
+CREATE FUNCTION
+create function pa(anyelement, anyarray) returns anyarray language sql as 'select $2';
+CREATE FUNCTION
+create function nn(a text, b text) returns int language sql as 'select 1'; create function nn(b text, a text, c int default 1) returns int language sql as 'select 2';
+CREATE FUNCTION
+CREATE FUNCTION
+create function ac(anycompatible, anycompatible) returns anycompatible language sql as 'select $1';
+CREATE FUNCTION
+create function acr(anycompatiblerange) returns int language sql as 'select 1';
+CREATE FUNCTION
+create function nv(x int, variadic v int[]) returns int language sql as 'select x + array_length(v,1)';
+CREATE FUNCTION
+create function lower(int) returns text language sql as $$select 'mine'$$;
+CREATE FUNCTION
+create procedure pr(int) language sql as 'select 1';
+CREATE PROCEDURE
+create function dd(a anyelement default 'x'::text) returns text language sql as $$select pg_typeof(a)::text$$;
+CREATE FUNCTION
+select fd(1, c => 5), fd(b => 4, a => 1), fd(1), fd(1,2,9);
+ fd  | fd  | fd  | fd  
+-----+-----+-----+-----
+ 125 | 143 | 123 | 129
+(1 row)
+
+select fd(x => 1);
+ERROR:  42883: function fd(x => integer) does not exist
+LINE 1: select fd(x => 1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select fd(1, a => 2);
+ERROR:  42883: function fd(integer, a => integer) does not exist
+LINE 1: select fd(1, a => 2);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select fd(b => 1);
+ERROR:  42883: function fd(b => integer) does not exist
+LINE 1: select fd(b => 1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select h(1);
+ERROR:  42725: function h(integer) is not unique
+LINE 1: select h(1);
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select h(1,2);
+ h 
+---
+ 2
+(1 row)
+
+select f(1), f(1::bigint), f(1::smallint), f(null::int8);
+ERROR:  42725: function f(smallint) is not unique
+LINE 1: select f(1), f(1::bigint), f(1::smallint), f(null::int8);
+                                   ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select f(1.5);
+ERROR:  42883: function f(numeric) does not exist
+LINE 1: select f(1.5);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select f('1');
+ERROR:  42725: function f(unknown) is not unique
+LINE 1: select f('1');
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select fv();
+ERROR:  42883: function fv() does not exist
+LINE 1: select fv();
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select fv(1), fv(1,2,3), fv(variadic array[1,2]), fv(variadic '{1,2,3}');
+ fv | fv | fv | fv 
+----+----+----+----
+  1 |  3 |  2 |  3
+(1 row)
+
+select k('1',2), k('1',2,3), k('1', variadic array[]::int[]);
+ k  | k  | k 
+----+----+---
+ 11 | 12 | ~
+(1 row)
+
+select pp(2::int8), pp('a'::text), pa(1, array[1,2]);
+ pp | pp |  pa   
+----+----+-------
+  2 | a  | {1,2}
+(1 row)
+
+select pp('a');
+ERROR:  42804: could not determine polymorphic type because input has type unknown
+select pa('1', array[1,2]);
+  pa   
+-------
+ {1,2}
+(1 row)
+
+select pa(1, array['a']);
+ERROR:  42883: function pa(integer, text[]) does not exist
+LINE 1: select pa(1, array['a']);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select nn(a => '1', b => '2');
+ERROR:  42725: function nn(a => unknown, b => unknown) is not unique
+LINE 1: select nn(a => '1', b => '2');
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select nn('1','2');
+ERROR:  42725: function nn(unknown, unknown) is not unique
+LINE 1: select nn('1','2');
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select ac(1, 2.5), ac('a', 'b'), ac(1, 2::int8);
+ ac | ac | ac 
+----+----+----
+  1 | a  |  1
+(1 row)
+
+select ac(1, 'x'::text);
+ERROR:  42883: function ac(integer, text) does not exist
+LINE 1: select ac(1, 'x'::text);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select acr(null);
+ERROR:  42804: could not determine polymorphic type anycompatiblerange because input has type unknown
+select nv(1, v => array[1]);
+ERROR:  42883: function nv(integer, v => integer[]) does not exist
+LINE 1: select nv(1, v => array[1]);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select nv(1, variadic v => array[1]);
+ nv 
+----
+  2
+(1 row)
+
+select nv(variadic v => array[1], x => 1);
+ERROR:  42601: syntax error at or near ","
+LINE 1: select nv(variadic v => array[1], x => 1);
+                                        ^
+select nv(v => array[1], variadic x => 1);
+ERROR:  42883: function nv(v => integer[], x => integer) does not exist
+LINE 1: select nv(v => array[1], variadic x => 1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select lower('ABC'), lower(1);
+ lower | lower 
+-------+-------
+ abc   | mine
+(1 row)
+
+select lower(true);
+ERROR:  42883: function lower(boolean) does not exist
+LINE 1: select lower(true);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select pr(1);
+ERROR:  42809: pr(integer) is a procedure
+LINE 1: select pr(1);
+               ^
+HINT:  To call a procedure, use CALL.
+select nosuch(1, 'a', b => 2.0);
+ERROR:  42883: function nosuch(integer, unknown, b => numeric) does not exist
+LINE 1: select nosuch(1, 'a', b => 2.0);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select nosch.f(1);
+ERROR:  3F000: schema "nosch" does not exist
+LINE 1: select nosch.f(1);
+               ^
+select dd(), dd(1);
+  dd  |   dd    
+------+---------
+ text | integer
+(1 row)
+
+select f(distinct 1);
+ERROR:  42809: DISTINCT specified, but f is not an aggregate function
+LINE 1: select f(distinct 1);
+               ^
+select f(*);
+ERROR:  42883: function f() does not exist
+LINE 1: select f(*);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select f(1 order by 1);
+ERROR:  42809: ORDER BY specified, but f is not an aggregate function
+LINE 1: select f(1 order by 1);
+               ^
+select f(1) filter (where true);
+ERROR:  42809: FILTER specified, but f is not an aggregate function
+LINE 1: select f(1) filter (where true);
+               ^
+select f(1) over ();
+ERROR:  42809: OVER specified, but f is not a window function nor an aggregate function
+LINE 1: select f(1) over ();
+               ^
+select row_number(a => 1);
+ERROR:  42883: function row_number(a => integer) does not exist
+LINE 1: select row_number(a => 1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select count(a => 1);
+ERROR:  42883: function count(a => integer) does not exist
+LINE 1: select count(a => 1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.

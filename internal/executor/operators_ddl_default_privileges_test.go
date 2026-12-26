@@ -12,7 +12,7 @@ import (
 // and a global (schemaOID 0) entry, and materializes exactly one
 // pg_default_acl row. M0110-0001 (DU-002 slice 438 follow-up).
 func TestExecAlterDefaultPrivilegesGrantMaterializesRow(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice")
 	op := &ddlOp{ctx: &Context{Catalog: cat}}
 
 	s := &parser.AlterDefaultPrivilegesStmt{
@@ -23,9 +23,9 @@ func TestExecAlterDefaultPrivilegesGrantMaterializesRow(t *testing.T) {
 	if err := op.execAlterDefaultPrivileges(s); err != nil {
 		t.Fatalf("expected GRANT to succeed, got %v", err)
 	}
-	entries := cat.DefaultACLEntries()
+	entries := cat.DefaultACLs(0)
 	if len(entries) != 1 {
-		t.Fatalf("DefaultACLEntries len = %d, want 1: %+v", len(entries), entries)
+		t.Fatalf("DefaultACLs len = %d, want 1: %+v", len(entries), entries)
 	}
 	if entries[0].RoleOID != 10 || entries[0].SchemaOID != 0 || entries[0].ObjType != catalog.DefaultACLObjTypeRelation {
 		t.Fatalf("unexpected entry: %+v", entries[0])
@@ -36,7 +36,7 @@ func TestExecAlterDefaultPrivilegesGrantMaterializesRow(t *testing.T) {
 // get_rolespec_oid: a FOR ROLE naming an unregistered role raises 42704 and
 // must not materialize any row.
 func TestExecAlterDefaultPrivilegesForRoleUnregisteredRejected(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice")
 	op := &ddlOp{ctx: &Context{Catalog: cat}}
 
 	s := &parser.AlterDefaultPrivilegesStmt{
@@ -50,7 +50,7 @@ func TestExecAlterDefaultPrivilegesForRoleUnregisteredRejected(t *testing.T) {
 	if !ok || execErr.Code != "42704" {
 		t.Fatalf("expected 42704 for unregistered FOR ROLE target, got %#v", err)
 	}
-	if got := cat.DefaultACLEntries(); len(got) != 0 {
+	if got := cat.DefaultACLs(0); len(got) != 0 {
 		t.Fatalf("a rejected GRANT must not materialize a row, got %+v", got)
 	}
 }
@@ -59,7 +59,7 @@ func TestExecAlterDefaultPrivilegesForRoleUnregisteredRejected(t *testing.T) {
 // schema-name lookup in this codebase: an unrecognized IN SCHEMA target
 // raises 3F000.
 func TestExecAlterDefaultPrivilegesInSchemaUnknownRejected(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice")
 	op := &ddlOp{ctx: &Context{Catalog: cat}}
 
 	s := &parser.AlterDefaultPrivilegesStmt{
@@ -79,7 +79,7 @@ func TestExecAlterDefaultPrivilegesInSchemaUnknownRejected(t *testing.T) {
 // OBJECTS sibling mirror SetDefaultACL's (aclchk.c) outright rejection of IN
 // SCHEMA combined with either namespace-independent object class.
 func TestExecAlterDefaultPrivilegesInSchemaWithSchemasRejected(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice")
 	op := &ddlOp{ctx: &Context{Catalog: cat}}
 
 	s := &parser.AlterDefaultPrivilegesStmt{
@@ -96,7 +96,7 @@ func TestExecAlterDefaultPrivilegesInSchemaWithSchemasRejected(t *testing.T) {
 }
 
 func TestExecAlterDefaultPrivilegesInSchemaWithLargeObjectsRejected(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice")
 	op := &ddlOp{ctx: &Context{Catalog: cat}}
 
 	s := &parser.AlterDefaultPrivilegesStmt{
@@ -118,7 +118,7 @@ func TestExecAlterDefaultPrivilegesInSchemaWithLargeObjectsRejected(t *testing.T
 // (get_user_default_acl). M0149-0001h1a; until then the default was accepted
 // and dropped because large objects had no storage.
 func TestExecAlterDefaultPrivilegesLargeObjectsMaterialize(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice")
 	op := &ddlOp{ctx: &Context{Catalog: cat}}
 
 	s := &parser.AlterDefaultPrivilegesStmt{
@@ -129,11 +129,11 @@ func TestExecAlterDefaultPrivilegesLargeObjectsMaterialize(t *testing.T) {
 	if err := op.execAlterDefaultPrivileges(s); err != nil {
 		t.Fatalf("LARGE OBJECTS default: %v", err)
 	}
-	got := cat.DefaultACLEntries()
+	got := cat.DefaultACLs(0)
 	if len(got) != 1 || got[0].ObjType != catalog.DefaultACLObjTypeLargeObject || got[0].RoleOID != 10 {
 		t.Fatalf("pg_default_acl entries = %+v, want one 'L' row for role 10", got)
 	}
-	if text := cat.DefaultACLText(got[0].OID, catalog.DefaultACLObjTypeLargeObject); text != "{postgres=rw/postgres,alice=r/postgres}" {
+	if text := cat.ACLItemsText(got[0].Items); text != "{postgres=rw/postgres,alice=r/postgres}" {
 		t.Fatalf("defaclacl = %q", text)
 	}
 }
@@ -142,7 +142,7 @@ func TestExecAlterDefaultPrivilegesLargeObjectsMaterialize(t *testing.T) {
 // execParameterACLChange's identical REVOKE-side gate: revoking a triple
 // that was never granted must not mint a hollow pg_default_acl row.
 func TestExecAlterDefaultPrivilegesRevokeNeverGrantedIsNoop(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice")
 	op := &ddlOp{ctx: &Context{Catalog: cat}}
 
 	s := &parser.AlterDefaultPrivilegesStmt{
@@ -154,7 +154,7 @@ func TestExecAlterDefaultPrivilegesRevokeNeverGrantedIsNoop(t *testing.T) {
 	if err := op.execAlterDefaultPrivileges(s); err != nil {
 		t.Fatalf("REVOKE on a never-granted default should be a no-op, got %v", err)
 	}
-	if got := cat.DefaultACLEntries(); len(got) != 0 {
+	if got := cat.DefaultACLs(0); len(got) != 0 {
 		t.Fatalf("REVOKE on a never-granted default must not materialize a row, got %+v", got)
 	}
 }
@@ -162,9 +162,9 @@ func TestExecAlterDefaultPrivilegesRevokeNeverGrantedIsNoop(t *testing.T) {
 // TestExecAlterDefaultPrivilegesGrantThenFullRevokeDropsRow confirms
 // SetDefaultACL's row-deletion behavior: once every grant on an entry is
 // revoked back to its implicit default, the pg_default_acl row disappears
-// from DefaultACLEntries entirely (not merely emptied).
+// from DefaultACLs entirely (not merely emptied).
 func TestExecAlterDefaultPrivilegesGrantThenFullRevokeDropsRow(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice")
 	op := &ddlOp{ctx: &Context{Catalog: cat}}
 
 	grant := &parser.AlterDefaultPrivilegesStmt{
@@ -175,7 +175,7 @@ func TestExecAlterDefaultPrivilegesGrantThenFullRevokeDropsRow(t *testing.T) {
 	if err := op.execAlterDefaultPrivileges(grant); err != nil {
 		t.Fatalf("GRANT failed: %v", err)
 	}
-	if got := cat.DefaultACLEntries(); len(got) != 1 {
+	if got := cat.DefaultACLs(0); len(got) != 1 {
 		t.Fatalf("expected 1 entry after GRANT, got %d: %+v", len(got), got)
 	}
 
@@ -188,7 +188,7 @@ func TestExecAlterDefaultPrivilegesGrantThenFullRevokeDropsRow(t *testing.T) {
 	if err := op.execAlterDefaultPrivileges(revoke); err != nil {
 		t.Fatalf("REVOKE failed: %v", err)
 	}
-	if got := cat.DefaultACLEntries(); len(got) != 0 {
+	if got := cat.DefaultACLs(0); len(got) != 0 {
 		t.Fatalf("expected 0 entries after full REVOKE, got %d: %+v", len(got), got)
 	}
 }
@@ -197,7 +197,7 @@ func TestExecAlterDefaultPrivilegesGrantThenFullRevokeDropsRow(t *testing.T) {
 // (IN SCHEMA given) GRANT materializes against the resolved namespace OID,
 // distinct from a global entry.
 func TestExecAlterDefaultPrivilegesInSchemaScopedEntry(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice")
 	op := &ddlOp{ctx: &Context{Catalog: cat}}
 
 	s := &parser.AlterDefaultPrivilegesStmt{
@@ -209,12 +209,51 @@ func TestExecAlterDefaultPrivilegesInSchemaScopedEntry(t *testing.T) {
 	if err := op.execAlterDefaultPrivileges(s); err != nil {
 		t.Fatalf("expected GRANT to succeed, got %v", err)
 	}
-	entries := cat.DefaultACLEntries()
+	entries := cat.DefaultACLs(0)
 	if len(entries) != 1 {
-		t.Fatalf("DefaultACLEntries len = %d, want 1: %+v", len(entries), entries)
+		t.Fatalf("DefaultACLs len = %d, want 1: %+v", len(entries), entries)
 	}
 	wantSchemaOID := cat.SchemaOID("public")
 	if entries[0].SchemaOID != wantSchemaOID || entries[0].SchemaOID == 0 {
 		t.Fatalf("expected schema-scoped entry with SchemaOID %d, got %+v", wantSchemaOID, entries[0])
+	}
+}
+
+// get_user_default_acl: the database's defaults replace acldefault, a schema's
+// are added to either.
+func TestUserDefaultACL(t *testing.T) {
+	cat := catalogWithRoles("alice")
+	ctx := &Context{Catalog: cat}
+	op := &ddlOp{ctx: ctx}
+	nsp := cat.SchemaOID("public")
+	acl := func() string {
+		t.Helper()
+		items, ok, err := userDefaultACL(ctx, cat, catalog.DefaultACLObjTypeRelation, 10, nsp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			return ""
+		}
+		return aclFormatItems(cat, items)
+	}
+	alter := func(s *parser.AlterDefaultPrivilegesStmt) {
+		t.Helper()
+		s.ObjType = "table"
+		if err := op.execAlterDefaultPrivileges(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := acl(); got != "" {
+		t.Fatalf("without a row: %s", got)
+	}
+	alter(&parser.AlterDefaultPrivilegesStmt{Schemas: []string{"public"}, Privileges: []string{"SELECT"}, Grantees: []string{"public"}})
+	if got := acl(); got != "{postgres=arwdDxtm/postgres,=r/postgres}" && got != "{=r/postgres,postgres=arwdDxtm/postgres}" {
+		t.Fatalf("schema only: %s", got)
+	}
+	alter(&parser.AlterDefaultPrivilegesStmt{Privileges: []string{"INSERT"}, Grantees: []string{"alice"}})
+	alter(&parser.AlterDefaultPrivilegesStmt{Revoke: true, Privileges: []string{"DELETE"}, Grantees: []string{"postgres"}})
+	if got := acl(); got != "{=r/postgres,postgres=arwDxtm/postgres,alice=a/postgres}" {
+		t.Fatalf("both: %s", got)
 	}
 }

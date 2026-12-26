@@ -42,7 +42,7 @@ func TestPublicationSchemaTables(t *testing.T) {
 		}
 		return out
 	}
-	got := names(PublicationSchemaTables(c, []string{"SCH1"}, DefaultDBOid))
+	got := names(PublicationSchemaTables(c, []string{"sch1"}, DefaultDBOid))
 	want := []string{"public.tab1_child1", "sch1.tab1"}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("PublicationSchemaTables = %v, want %v", got, want)

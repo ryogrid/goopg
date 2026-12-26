@@ -51,7 +51,7 @@ func checkTimeZone(value string) (string, error) {
 		months, days, micros, ok := IntervalParser(body)
 		if !ok {
 			// interval_in raises its own error from inside the check hook.
-			return "", &ValidationError{Code: "22007", Msg: fmt.Sprintf("invalid input syntax for type interval: %q", body)}
+			return "", &ValidationError{Code: "22007", Msg: fmt.Sprintf("invalid input syntax for type interval: \"%s\"", body)}
 		}
 		if months != 0 {
 			return "", invalid("Cannot specify months in time zone interval.")

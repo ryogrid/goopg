@@ -2,8 +2,8 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -22,6 +22,19 @@ type FdwExecRoutine interface {
 	// ExplainForeignScan adds the wrapper's own lines to EXPLAIN. It sees the
 	// plan only.
 	ExplainForeignScan(scan *optimizer.ForeignScan, es *ForeignExplain) error
+}
+
+// ForeignScanContinuer is a state that can take over from the ended one of the
+// same scan what a rescan in PostgreSQL keeps.
+type ForeignScanContinuer interface {
+	Continue(ended ForeignScanState)
+}
+
+// RowReusingScan is a ForeignScanState that can return each row in the memory of
+// the one before. After ReuseRow the row of Next is the caller's only until the
+// next call; its values stay.
+type RowReusingScan interface {
+	ReuseRow()
 }
 
 // ForeignScanState is a running foreign scan.
@@ -101,10 +114,18 @@ func foreignExplainProperties(scan *optimizer.ForeignScan, verbose bool, nm *exp
 
 // foreignModifyLabel completes the first line of an INSERT, UPDATE or DELETE.
 func foreignModifyLabel(t *optimizer.ForeignTarget, label string) string {
-	if t == nil || t.Alias == "" || strings.EqualFold(t.Alias, t.Table.Name) {
+	if t == nil || t.Alias == "" || t.Alias == t.Table.Name {
 		return label
 	}
 	return label + " " + sqlkeywords.QuoteIdentifier(t.Alias)
+}
+
+// modifyTargetLabel adds the alias of the target to label.
+func modifyTargetLabel(label string, t *catalog.Table, alias string) string {
+	if alias == "" || alias == t.Name {
+		return label
+	}
+	return label + " " + sqlkeywords.QuoteIdentifier(alias)
 }
 
 // foreignTargetOf is the target of a data-modifying node, if it is foreign.
@@ -118,18 +139,6 @@ func foreignTargetOf(n optimizer.Node) *optimizer.ForeignTarget {
 		return p.Foreign
 	}
 	return nil
-}
-
-// modifyTreeOf returns the members of the target of n, if there are foreign ones,
-// and the word for what is done with them.
-func modifyTreeOf(n optimizer.Node) (*optimizer.ModifyTree, string) {
-	switch p := n.(type) {
-	case *optimizer.Update:
-		return p.Tree, "Update"
-	case *optimizer.Delete:
-		return p.Tree, "Delete"
-	}
-	return nil, ""
 }
 
 // foreignModifyProperties is the part of show_modifytable_info for wrappers.
@@ -155,8 +164,8 @@ func foreignScanLabel(p *optimizer.ForeignScan, verbose bool, nm *explainNames) 
 	if dname := nm.disambiguatedName(p); dname != "" {
 		return node + scanTargetRef(rel, dname)
 	}
-	if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
-		return node + rel + " " + p.Alias
+	if p.Alias != "" && p.Alias != p.Table.Name {
+		return node + rel + " " + explainIdent(p.Alias)
 	}
 	return node + rel
 }
@@ -176,77 +185,60 @@ func foreignScanName(p *optimizer.ForeignScan) string {
 }
 
 func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]Row, nm *explainNames) {
+	addProps := func(indent string, props []explainProperty) {
+		for _, p := range props {
+			v, isText := p.value.(string)
+			if !isText {
+				v = strconv.FormatInt(p.value.(int64), 10)
+			}
+			*rows = append(*rows, Row{NewStringDatum(indent + p.label + ": " + v)})
+		}
+	}
 	var props []explainProperty
 	if scan, ok := n.(*optimizer.ForeignScan); ok {
 		props = foreignExplainProperties(scan, verbose, nm)
 	} else if t := foreignTargetOf(n); t != nil {
 		props = foreignModifyProperties(t, verbose)
-	} else if t, op := modifyTreeOf(n); t != nil {
+	} else if t := treeOf(n); t != nil && t.Expanded {
+		op := "Update"
+		if _, ok := n.(*optimizer.Delete); ok {
+			op = "Delete"
+		}
 		for _, m := range t.List {
 			line := indent
-			if f := m.Foreign(); f != nil {
+			if m.Foreign != nil {
 				line += "Foreign "
 			}
 			rel := explainRelName(m.Table, verbose)
 			if verbose {
 				rel = schemaQualify(rel)
 			}
-			*rows = append(*rows, Row{NewStringDatum(line + op + " on " + rel + " " + sqlkeywords.QuoteIdentifier(m.Alias))})
-			if m.Node != nil {
-				foreignExplainLines(m.Node, indent+"  ", verbose, rows, nm)
+			*rows = append(*rows, Row{NewStringDatum(line + op + " on " + scanTargetRef(rel, treeMemberName(m, nm)))})
+			if m.Foreign != nil {
+				addProps(indent+"  ", foreignModifyProperties(m.Foreign, verbose))
 			}
 		}
 	}
-	for _, p := range props {
-		v, isText := p.value.(string)
-		if !isText {
-			v = strconv.FormatInt(p.value.(int64), 10)
-		}
-		*rows = append(*rows, Row{NewStringDatum(indent + p.label + ": " + v)})
-	}
+	addProps(indent, props)
 }
 
-// foreignExplainObject adds a foreign scan's properties to a node of the other
-// formats.
-func foreignExplainObject(n optimizer.Node, verbose bool, obj map[string]any, nm *explainNames) {
-	scan, ok := n.(*optimizer.ForeignScan)
-	if !ok {
-		if t := foreignTargetOf(n); t != nil {
-			for _, p := range foreignModifyProperties(t, verbose) {
-				obj[p.label] = p.value
-			}
-		} else if t, _ := modifyTreeOf(n); t != nil {
-			var targets []any
-			for _, m := range t.List {
-				o := map[string]any{"Relation Name": m.Table.Name, "Alias": m.Alias}
-				if verbose {
-					o["Schema"], _, _ = strings.Cut(schemaQualify(m.Table.QualifiedName()), ".")
-				}
-				if m.Node != nil {
-					foreignExplainObject(m.Node, verbose, o, nm)
-				}
-				targets = append(targets, o)
-			}
-			obj["Target Tables"] = targets
-		}
-		return
+// modifyTargetRef is the name of a target with its alias.
+func modifyTargetRef(rel string, t *optimizer.ModifyTree) string {
+	if t == nil {
+		return rel
 	}
-	obj["Node Type"] = "Foreign Scan"
-	obj["Operation"] = map[optimizer.ForeignOp]string{optimizer.ForeignSelect: "Select",
-		optimizer.ForeignUpdate: "Update", optimizer.ForeignDelete: "Delete"}[scan.Operation]
-	if scan.Rels == nil {
-		obj["Relation Name"] = scan.Table.Name
-		if verbose {
-			obj["Schema"], _, _ = strings.Cut(schemaQualify(scan.Table.QualifiedName()), ".")
-		}
-		obj["Alias"] = scan.Table.Name
-		if scan.Alias != "" {
-			obj["Alias"] = scan.Alias
-		}
+	return scanTargetRef(rel, t.Alias)
+}
+
+// treeMemberName is the name of the member's scan.
+func treeMemberName(m optimizer.ModifyMember, nm *explainNames) string {
+	if name := nm.disambiguatedName(m.Scan); name != "" {
+		return name
 	}
-	for _, p := range foreignExplainProperties(scan, verbose, nm) {
-		obj[p.label] = p.value
+	if name, ok := explainRelBaseName(m.Scan); ok {
+		return name
 	}
+	return m.Table.Name
 }
 
 // EvalForeignExprs evaluates the expressions a wrapper left in its scan, for
@@ -272,37 +264,117 @@ func (c *Context) FdwSetting(name string) (string, bool) {
 }
 
 // FdwUserOID implements optimizer.FdwSession.
-func (c *Context) FdwUserOID(checkAsUser string, set bool) uint32 {
+func (c *Context) FdwUserOID(checkAsUser uint32, set bool) uint32 {
 	im, ok := c.Catalog.(*catalog.InMemory)
-	if !ok || set && checkAsUser == "" {
+	if !ok {
 		return catalog.BootstrapSuperuserOID
 	}
 	if !set {
 		return currentRoleOID(im, c)
 	}
-	oid, _ := im.RoleOID(checkAsUser)
-	return oid
+	return aclOwnerOrBootstrap(checkAsUser)
 }
 
 // foreignScanOp is nodeForeignscan.c.
 type foreignScanOp struct {
-	plan  *optimizer.ForeignScan
-	ctx   *Context
-	state ForeignScanState
-	ncols int
+	plan   *optimizer.ForeignScan
+	ctx    *Context
+	state  ForeignScanState
+	ncols  int
+	schema optimizer.Schema
 	// target is what a scan with an Operation changes.
 	target *optimizer.ForeignTarget
+	// member is set if that is a member of a changeTree. The scan then does the
+	// work when its first row is asked for, and returns none.
+	member  *foreignChangeOp
+	counted bool // by EXPLAIN ANALYZE
 	// areq is set if an Append runs the scan asynchronously.
 	areq *AsyncRequest
 	// vanished is set for an inheritance child dropped before it was locked.
 	vanished bool
+	// ended is the last state in the statement endedIn. A subplan and the inner
+	// side of a LATERAL join end their scans before they run them again.
+	ended   ForeignScanState
+	endedIn *Context
+	// owner ends the scan, if it is set; Close does not.
+	owner *foreignScanOwner
+
+	// borrowRows is set by markScanBorrowChain: whoever reads the scan is done
+	// with a row before it asks for the next one.
+	borrowRows bool
+	slot       MaterializedSlot
 }
 
 func newForeignScanOp(p *optimizer.ForeignScan) *foreignScanOp {
-	return &foreignScanOp{plan: p, ncols: len(p.Table.Columns)}
+	return &foreignScanOp{plan: p, ncols: len(p.Table.Columns), schema: p.Output()}
 }
 
 func (o *foreignScanOp) Schema() optimizer.Schema { return o.plan.Output() }
+
+// openForeignRels checks the privileges on the relations of a foreign scan and
+// locks them.
+func openForeignRels(ctx *Context, plan *optimizer.ForeignScan) error {
+	for _, rel := range plan.BaseRels() {
+		if !ctx.permsChecked && !rel.SkipPrivilegeCheck && !dmlPrivilegePermittedAs(ctx, rel.Table, "SELECT", selectPrivilegeCheckRole(ctx, rel.PrivilegeCheckRoleSet, rel.PrivilegeCheckRole)) {
+			return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for foreign table %s", rel.Table.Name)}
+		}
+	}
+	for _, rel := range plan.BaseRels() {
+		if err := ctx.acquireScanReadLockTxn(ctx.Catalog.RelFileNode(rel.Table)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// BeginForeignScans begins the foreign scans of node, which is to be opened with
+// ctx later: ExecutorStart does that when a cursor is declared, and with it the
+// remote transactions begin. A scan that is left out here begins when it is
+// opened.
+func BeginForeignScans(ctx *Context, node optimizer.Node) error {
+	scans := optimizer.ForeignScans(node)
+	if len(scans) == 0 {
+		return nil
+	}
+	pruned := prunedPartitions(ctx, node)
+	for _, scan := range scans {
+		routine, ok := scan.Routine.(FdwExecRoutine)
+		if !ok || !scan.Planned || scan.Operation != optimizer.ForeignSelect || vanished(ctx, scan) || ctx.begunScans[scan] != nil ||
+			slices.ContainsFunc(scan.BaseRels(), func(r *optimizer.ForeignScan) bool { return pruned[r.Table.OID] }) {
+			continue
+		}
+		if err := openForeignRels(ctx, scan); err != nil {
+			return err
+		}
+		state, err := routine.BeginForeignScan(ctx, scan)
+		if err != nil {
+			return err
+		}
+		if ctx.begunScans == nil {
+			ctx.begunScans = map[*optimizer.ForeignScan]ForeignScanState{}
+		}
+		ctx.begunScans[scan] = state
+	}
+	return nil
+}
+
+// vanished tells whether the child table of scan was dropped after the planning.
+func vanished(ctx *Context, scan *optimizer.ForeignScan) bool {
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok || !scan.SkipIfVanished {
+		return false
+	}
+	_, exists := im.LookupTableByOID(scan.Table.OID, catalog.NamespaceDBOid(scan.Table.DBOid))
+	return !exists
+}
+
+// EndForeignScans ends those scans of BeginForeignScans that nothing has opened.
+func (c *Context) EndForeignScans() {
+	for _, state := range c.begunScans {
+		_ = state.End()
+	}
+	c.begunScans = nil
+}
 
 // Open is ExecInitForeignScan, or ExecReScanForeignScan for an open scan.
 func (o *foreignScanOp) Open(ctx *Context) error {
@@ -322,36 +394,40 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 	if !ok {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf("foreign-data wrapper of \"%s\" cannot scan", tbl.Name)}
 	}
-	for _, rel := range o.plan.BaseRels() {
-		if !rel.SkipPrivilegeCheck && !dmlPrivilegePermittedAs(ctx, rel.Table, "SELECT", selectPrivilegeCheckRole(ctx, rel.PrivilegeCheckRoleSet, rel.PrivilegeCheckRole)) {
-			return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for foreign table %s", rel.Table.Name)}
-		}
+	if err := openForeignRels(ctx, o.plan); err != nil {
+		return err
 	}
 	o.ctx = ctx
-	for _, rel := range o.plan.BaseRels() {
-		if err := ctx.acquireScanReadLockTxn(ctx.Catalog.RelFileNode(rel.Table)); err != nil {
-			return err
-		}
+	if o.vanished = vanished(ctx, o.plan); o.vanished {
+		return nil
 	}
-	o.vanished = false
-	if o.plan.SkipIfVanished {
-		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if _, exists := im.LookupTableByOID(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)); !exists {
-				o.vanished = true
-				return nil
-			}
-		}
+	if o.owner == nil {
+		o.owner = ctx.ownForeignScan(o)
 	}
 	if o.plan.Operation == optimizer.ForeignSelect {
-		state, err := routine.BeginForeignScan(ctx, o.plan)
-		if err != nil {
-			return err
+		state := ctx.begunScans[o.plan]
+		if state != nil {
+			delete(ctx.begunScans, o.plan)
+		} else {
+			var err error
+			if state, err = routine.BeginForeignScan(ctx, o.plan); err != nil {
+				return err
+			}
+		}
+		if s, ok := state.(ForeignScanContinuer); ok && o.ended != nil && o.endedIn == ctx {
+			s.Continue(o.ended)
 		}
 		o.state = state
+		if r, ok := state.(RowReusingScan); ok && o.borrowRows {
+			r.ReuseRow()
+		}
 		if o.areq != nil {
 			return o.areq.setState(state)
 		}
 		return nil
+	}
+	if o.member = ctx.directTargets[o.plan]; o.member != nil {
+		o.target = o.member.target
 	}
 	if o.target == nil {
 		return &ExecError{Code: "XX000", Message: "foreign scan changes a table outside of an UPDATE or DELETE"}
@@ -369,6 +445,24 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 }
 
 func (o *foreignScanOp) Next() (TupleSlot, error) {
+	if o.member == nil {
+		return o.next()
+	}
+	if m := o.member; !m.done {
+		m.done, m.child, m.direct = true, directScan{o}, o
+		if err := m.runDirect(); err != nil {
+			return nil, err
+		}
+	}
+	return nil, EOF
+}
+
+// directScan is the scan below the work that foreignScanOp.Next does.
+type directScan struct{ *foreignScanOp }
+
+func (o directScan) Next() (TupleSlot, error) { return o.next() }
+
+func (o *foreignScanOp) next() (TupleSlot, error) {
 	if o.vanished {
 		return nil, EOF
 	}
@@ -389,15 +483,30 @@ func (o *foreignScanOp) Next() (TupleSlot, error) {
 	}
 	copies := row[o.ncols:]
 	row = row[:o.ncols:o.ncols]
-	if o.plan.CtidColumn {
+	if o.plan.CtidColumn || o.member != nil {
 		row = append(row[:o.ncols:o.ncols], NewStringDatum(fmt.Sprintf("(%d,%d)", tid.Block, tid.Offset)))
+	}
+	for _, k := range o.plan.Known {
+		row[k.Column] = Datum{Kind: KindInt, Int: int64(k.OID)}
+	}
+	if o.plan.TableoidColumn {
+		row = append(row[:len(row):len(row)], Datum{Kind: KindInt, Int: int64(o.plan.Table.OID)})
 	}
 	if o.plan.Operation == optimizer.ForeignSelect {
 		if err := computeVirtual(o.ctx, o.plan.Virtual, row); err != nil {
 			return nil, err
 		}
 	}
-	if o.plan.Marked() {
+	if identified, copied := o.plan.Identified(); identified && o.plan.Operation == optimizer.ForeignSelect {
+		row = append(row, rowMarkDatum(tid))
+		if copied {
+			text, err := foreignRowText(o.ctx, o.plan.Table.Columns, row)
+			if err != nil {
+				return nil, err
+			}
+			row = append(row, NewStringDatum(text))
+		}
+	} else if o.plan.Marked() && !identified {
 		if o.plan.Rels == nil {
 			text, err := foreignRowText(o.ctx, o.plan.Table.Columns, row)
 			if err != nil {
@@ -407,7 +516,11 @@ func (o *foreignScanOp) Next() (TupleSlot, error) {
 		}
 		row = append(row, copies...)
 	}
-	slot := SlotFromRow(o.plan.Output(), row)
+	slot := &o.slot
+	if !o.borrowRows {
+		slot = new(MaterializedSlot)
+	}
+	*slot = MaterializedSlot{schema: o.schema, row: row}
 	if o.plan.NeedCtid {
 		slot.ctidBlock, slot.ctidOff, slot.hasCTID = uint32(tid.Block), tid.Offset, true
 	}
@@ -431,7 +544,7 @@ func (o *foreignScanOp) end() error {
 		return nil
 	}
 	err := o.state.End()
-	o.state = nil
+	o.ended, o.endedIn, o.state = o.state, o.ctx, nil
 	if o.areq != nil {
 		o.areq.state = nil
 	}
@@ -439,6 +552,9 @@ func (o *foreignScanOp) end() error {
 }
 
 func (o *foreignScanOp) Close() error {
+	if o.owner != nil {
+		return nil
+	}
 	return o.end()
 }
 

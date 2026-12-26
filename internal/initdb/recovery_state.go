@@ -7,6 +7,8 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/access/transam/control"
+	"github.com/goopg/goopg/internal/access/transam/multixact"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
 
@@ -37,12 +39,11 @@ type startupRecoveryDecision struct {
 	// prevState is the DBState pg_control carried on entry, kept for the
 	// log line and for the post-replay stamp's before/after reporting.
 	prevState uint32
-	// nextMulti is pg_control's checkPointCopy.nextMulti — the MultiXactId
-	// the previous run would have handed out next. 0 when there is no
-	// usable control file; multixact.NewStoreAt clamps anything below
-	// FirstMultiXactId, so 0 degrades to the pre-M0131-S20.4 behaviour of
-	// starting the allocator at FirstMultiXactId. M0131-S20.4.
-	nextMulti uint32
+	// multis is the checkpoint's; zero when there is no usable control file.
+	multis multixact.Counters
+	// oldestXid and oldestXidDB are the checkpoint's too.
+	oldestXid   storage.TransactionID
+	oldestXidDB uint32
 }
 
 // beginRecovery reads pg_control, decides whether this start is a crash
@@ -94,9 +95,13 @@ func beginRecovery(dataDir string, archiveRecovery bool) (startupRecoveryDecisio
 	}
 
 	d := startupRecoveryDecision{
-		redoLSN:   cd.CheckPointCopyRedo,
-		prevState: cd.State,
-		nextMulti: cd.CheckPointCopyNextMulti,
+		redoLSN:         cd.CheckPointCopyRedo,
+		prevState:       cd.State,
+		multis: multixact.Counters{
+			Next: multixact.MultiXactId(cd.CheckPointCopyNextMulti), NextOffset: cd.CheckPointCopyNextMultiOffset,
+			Oldest: multixact.MultiXactId(cd.CheckPointCopyOldestMulti), OldestDB: cd.CheckPointCopyOldestMultiDB,
+		},
+		oldestXid: storage.TransactionID(cd.CheckPointCopyOldestXid), oldestXidDB: cd.CheckPointCopyOldestXidDB,
 	}
 	onlineCheckpoint := cd.CheckPointCopyRedo < cd.CheckPoint
 	d.crashRecovery = cd.State != control.DBStateShutdowned || onlineCheckpoint

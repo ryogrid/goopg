@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/goopg/goopg/internal/parser"
@@ -90,27 +91,31 @@ func TestSeamPlansALeftLinkBelowAnInnerLink(t *testing.T) {
 	rfjAssertBindingOrder(t, out, names)
 }
 
-// TestSeamDeclinesAnInnerOnQualReachingALinkBelowItsNullableSide is the
-// obligation the shape above carries, and it is a WRONG-ANSWER guard.
+// TestSeamInnerOnQualReadsANullableSideBelow is a wrong-answer guard.
 //
-// `a LEFT JOIN b ON a.a0 = b.b0 JOIN c ON b.b0 = c.c0`: the INNER link's qual
-// reads the LEFT link's NULLABLE side from ABOVE it.
-// `partitionConjunctsForJoinPlanning` has no nullable-side guard, and the
-// search is free to place a spanning clause at a join inside the nullable
-// side, so the seam declines rather than half-proving the placement. The
-// decline is exactly the pre-C-04c behaviour for this shape (fall back to the
-// syntactic tree), so nothing regresses; upstream's fix is the
-// `required_relids` widening, ledgered as the resume point.
-func TestSeamDeclinesAnInnerOnQualReachingALinkBelowItsNullableSide(t *testing.T) {
+// `a LEFT JOIN b ON a.a0 = b.b0 JOIN c ON b.b0 = c.c0`: the condition of the inner
+// join reads the nullable side of the LEFT join from above it, so it is no
+// condition of that join and is checked above it (required_relids of PostgreSQL
+// has the outer join).
+func TestSeamInnerOnQualReadsANullableSideBelow(t *testing.T) {
 	names := []string{"a", "b", "c"}
 	node, ctx := c04cBelowInner(t, names, []int64{100_000, 50_000, 10}, rfjEq(names, 1, 2))
-	pred := seamLocal(names, 0)
-	out, residual, used := tryPGShapedJoinSearch(node, pred, ctx, nil)
-	if used {
-		t.Fatal("the seam searched an INNER ON qual reading the nullable side of a LEFT link below it")
+	out, residual, used := tryPGShapedJoinSearch(node, seamLocal(names, 0), ctx, nil)
+	if !used || residual != nil {
+		t.Fatalf("used = %v, residual = %v", used, residual)
 	}
-	if out != node || residual != pred {
-		t.Fatal("the seam altered its inputs while declining")
+	if n := rfjOuterPreserving(out); n != 1 {
+		t.Fatalf("%d outer joins, want 1", n)
+	}
+	for _, j := range rfjJoins(out) {
+		if j.Type == JoinTypeLeft || j.Type == JoinTypeRight {
+			if got := seamEqualities(j); got["b0=c0"] || !got["a0=b0"] {
+				t.Errorf("the outer join and below: %v, want a0=b0 only", got)
+			}
+		}
+	}
+	if got := seamEqualities(out); !got["b0=c0"] {
+		t.Errorf("nothing checks b0 = c0: %v", got)
 	}
 }
 
@@ -253,16 +258,24 @@ func TestRebaseChainQualShiftsEveryColumnRef(t *testing.T) {
 	}
 }
 
-// TestRebaseChainQualDeclinesASublink pins the fail-closed half: a qual
-// carrying an inner plan is DECLINED, not shifted, because the inner plan's
-// coordinate space is not the one being shifted and no driver in this package
-// descends a subplan.
-func TestRebaseChainQualDeclinesASublink(t *testing.T) {
-	e := &BinaryOp{Op: parser.OpEq,
-		Left:  &ColumnRef{Name: "x", Index: 0},
-		Right: &SubqueryExpr{Plan: &SeqScan{}}}
-	if _, ok := rebaseChainQual(e, 3); ok {
-		t.Fatal("rebaseChainQual shifted a qual containing a sublink; the inner plan is a different coordinate space")
+// TestRebaseChainQualShiftsASublink: the columns that the plan of a sublink reads of
+// this scope are shifted too, those of its own are not.
+func TestRebaseChainQualShiftsASublink(t *testing.T) {
+	plan := func(outer int) Node {
+		return &Filter{Child: &SeqScan{}, Predicate: &BinaryOp{Op: parser.OpEq,
+			Left: &ColumnRef{Name: "y", Index: 1}, Right: &OuterColumnRef{Name: "x", Level: 1, Index: outer}}}
+	}
+	e := &BinaryOp{Op: parser.OpEq, Left: &ColumnRef{Name: "x", Index: 0}, Right: &SubqueryExpr{Plan: plan(2)}}
+	out, ok := rebaseChainQual(e, 3)
+	if !ok {
+		t.Fatal("declined")
+	}
+	got := out.(*BinaryOp)
+	if got.Left.(*ColumnRef).Index != 3 || !reflect.DeepEqual(got.Right.(*SubqueryExpr).Plan, plan(5)) {
+		t.Errorf("wrong columns: %+v, %+v", got.Left, got.Right.(*SubqueryExpr).Plan.(*Filter).Predicate)
+	}
+	if e.Left.(*ColumnRef).Index != 0 || !reflect.DeepEqual(e.Right.(*SubqueryExpr).Plan, plan(2)) {
+		t.Error("the original was changed")
 	}
 }
 

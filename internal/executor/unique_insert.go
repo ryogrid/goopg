@@ -1,11 +1,9 @@
 package executor
 
 import (
-	"context"
 	"encoding/binary"
 	"errors"
 	"hash/maphash"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -49,6 +47,9 @@ type uniqueProbe struct {
 	check func() error
 	// free reports, without waiting, that nobody holds the key.
 	free func() bool
+	// own is set to the row's place in the heap for a check that searches the
+	// heap and so finds the row itself.
+	own *storage.ItemPointer
 }
 
 // uniqueStripeOf is the stripe of key in idx. Equal keys always have the same
@@ -90,7 +91,7 @@ func uniqueKeyBytesDecide(idx *catalog.Index, cols []catalog.Column) bool {
 		if p < 0 || cols[p].Type.IsArray {
 			return false
 		}
-		switch strings.ToLower(cols[p].Type.Name) {
+		switch cols[p].Type.Name {
 		case "int2", "int4", "int8", "smallint", "integer", "int", "bigint", "oid", "bool", "boolean",
 			"date", "timestamp", "timestamptz", "uuid", "bytea":
 		case "text", "varchar", "bpchar", "name":
@@ -150,6 +151,33 @@ func takeUniqueProbe(ctx *Context, row Row, idx *catalog.Index) *uniqueProbe {
 // its slice does not inherit them.
 func dropUniqueProbes(ctx *Context) {
 	ctx.uniqueProbes, ctx.uniqueProbeRow = ctx.uniqueProbes[:0], nil
+	ctx.exprKeys = ctx.exprKeys[:0]
+}
+
+// exprKey is the key that a unique check computed for the row at row. The entry
+// is made of the same: FormIndexDatum runs once for both, and an expression can
+// be volatile, wait for a lock or print a message.
+type exprKey struct {
+	idxOID uint32
+	row    *Datum
+	key    []byte
+}
+
+func keepExprKey(ctx *Context, row Row, idx *catalog.Index, key []byte) {
+	if len(row) > 0 {
+		ctx.exprKeys = append(ctx.exprKeys, exprKey{idx.OID, &row[0], key})
+	}
+}
+
+// takeExprKey returns and forgets the key of row in idx.
+func takeExprKey(ctx *Context, row Row, idx *catalog.Index) ([]byte, bool) {
+	for i, k := range ctx.exprKeys {
+		if k.idxOID == idx.OID && len(row) > 0 && k.row == &row[0] {
+			ctx.exprKeys = append(ctx.exprKeys[:i], ctx.exprKeys[i+1:]...)
+			return k.key, true
+		}
+	}
+	return nil, false
 }
 
 // insertUnique runs insert, which files an entry in a unique index, in one step
@@ -176,63 +204,65 @@ func insertUnique(st *uniqueStripe, p *uniqueProbe, insert func() error) error {
 // noteKeyHolder remembers the open transaction, if any, that inserted or is
 // deleting a tuple a check counted as a conflict.
 func noteKeyHolder(ctx *Context, h storage.HeapTupleHeader) {
-	if ctx.TxnMgr == nil {
-		return
-	}
-	open := func(xid storage.TransactionID) bool {
-		return xid != storage.InvalidTransactionID && !xidIsSelf(ctx, xid) && ctx.TxnMgr.IsXIDActive(xid)
-	}
-	if open(h.Xmin) {
+	if openForeignXID(ctx, h.Xmin) {
 		ctx.uniqueHolder = h.Xmin
-		return
+	} else if xmax := openForeignDeleter(ctx, h); xmax != storage.InvalidTransactionID {
+		ctx.uniqueHolder = xmax
 	}
-	if storage.IsHeapTupleLockOnly(h.Infomask) {
-		return
+}
+
+// noteExclusionHolder is noteKeyHolder for the check of an exclusion constraint, at the
+// tuple ptr of rel.
+func noteExclusionHolder(ctx *Context, h storage.HeapTupleHeader, ptr storage.ItemPointer, rel storage.RelFileNode) {
+	if noteKeyHolder(ctx, h); ctx.uniqueHolder != storage.InvalidTransactionID {
+		ctx.exclusionWait = &lockWait{waitRecheckExclusion, ptr, rel}
 	}
+}
+
+// openForeignXID reports that xid is another transaction that is still open.
+func openForeignXID(ctx *Context, xid storage.TransactionID) bool {
+	return ctx.TxnMgr != nil && xid != storage.InvalidTransactionID && !xidIsSelf(ctx, xid) && ctx.TxnMgr.IsXIDActive(xid)
+}
+
+// openForeignDeleter is the other open transaction that deletes or updates the
+// tuple, or InvalidTransactionID.
+func openForeignDeleter(ctx *Context, h storage.HeapTupleHeader) storage.TransactionID {
 	xmax := h.Xmax
+	if xmax == storage.InvalidTransactionID || storage.IsHeapTupleLockOnly(h.Infomask) {
+		return storage.InvalidTransactionID
+	}
 	if storage.IsHeapTupleXmaxMulti(h.Infomask) {
 		xmax = multixactUpdaterXID(ctx.MultiXact, xmax)
 	}
-	if open(xmax) {
-		ctx.uniqueHolder = xmax
+	if !openForeignXID(ctx, xmax) {
+		return storage.InvalidTransactionID
 	}
+	return xmax
 }
 
 // waitForKeyHolders runs check until its result does not depend on an open
 // transaction: it waits for that one to end and checks again
 // (_bt_check_unique's xwait, check_exclusion_or_unique_constraint). Two
 // transactions that wait for each other are a deadlock.
-func waitForKeyHolders(ctx *Context, pos int, check func() error) error {
+func waitForKeyHolders(ctx *Context, check func() error) error {
 	for {
-		ctx.uniqueHolder = storage.InvalidTransactionID
+		ctx.uniqueHolder, ctx.exclusionWait = storage.InvalidTransactionID, nil
 		err := check()
 		holder := ctx.uniqueHolder
 		if err == nil || holder == storage.InvalidTransactionID {
 			return err
 		}
-		if ctx.Tx.XID != storage.InvalidTransactionID {
-			if registerWFGAndCheckCycle(ctx.Tx.XID, holder) {
-				return &ExecError{Code: "40P01", Pos: pos, Message: "deadlock detected"}
-			}
-		}
-		qctx := ctx.Ctx
-		if qctx == nil {
-			qctx = context.Background()
-		}
-		werr := ctx.TxnMgr.WaitForXID(qctx, holder)
-		if ctx.Tx.XID != storage.InvalidTransactionID {
-			deregisterWFG(ctx.Tx.XID)
-		}
-		if werr != nil {
+		if werr := waitForXact(ctx, holder, ctx.exclusionWait); werr != nil {
 			return werr
 		}
 	}
 }
 
-// isUniqueViolation reports a 23505 error.
+// isUniqueViolation reports a duplicate key, or a conflict with an EXCLUDE
+// constraint.
 func isUniqueViolation(err error) bool {
 	var ee *ExecError
-	return errors.As(err, &ee) && ee.Code == "23505"
+	return errors.As(err, &ee) && (ee.Code == "23505" || ee.Code == "23P01")
 }
 
 // insertUniqueEntry is insertUnique for a btree entry.

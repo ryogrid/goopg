@@ -166,13 +166,16 @@ func routineProRows(r *catalog.Routine) float64 {
 	return 1000
 }
 
-// routineProCost is a routine's procost: its COST clause, else 100 for the
-// SQL and PL/pgSQL routines a ProjectSet calls.
+// routineProCost is a routine's procost: its COST clause, else 1 for C and
+// 100 for any other language.
 func routineProCost(r *catalog.Routine) float64 {
 	if r != nil && r.Cost != "" {
 		if v, err := strconv.ParseFloat(r.Cost, 64); err == nil && v >= 0 {
 			return v
 		}
+	}
+	if r != nil && (r.Language == "c" || r.Language == "internal") {
+		return 1
 	}
 	return 100
 }
@@ -189,23 +192,12 @@ func srfCallOps(args []Expr, procost float64) (startup, perTuple float64) {
 	return startup, perTuple
 }
 
-// targetExprOps is qualEvalOps for a target-list expression. An ARRAY[...]
-// constructor is an ArrayExpr (or a folded Const) to PG and a subscript a
-// SubscriptingRef, neither of which cost_qual_eval charges, while goopg
-// resolves them to array_construct and array_subscript calls; those calls are
-// taken back out.
+// targetExprOps is qualEvalOps for a target-list expression, which may be nil.
 func targetExprOps(e Expr) (startup, perTuple float64) {
 	if e == nil {
 		return 0, 0
 	}
-	startup, perTuple = qualEvalOps(e)
-	walkExprRefs(e, scopeSignal, exprVisitor{Visit: func(x Expr) bool {
-		if fc, ok := x.(*FuncCall); ok && (fc.Name == "array_construct" || fc.Name == "array_subscript") {
-			perTuple--
-		}
-		return true
-	}})
-	return startup, perTuple
+	return qualEvalOps(e)
 }
 
 // projectSetSRFOps is the summed cost of the ProjectSet's SRF calls.
@@ -233,6 +225,10 @@ func projectSetSRFOps(n *ProjectSet) (startup, perTuple float64) {
 	}
 	for _, u := range n.UserSrfCols {
 		add(srfCallOps(u.Args, routineProCost(u.Routine)))
+	}
+	if below := n.SetsBelow(); below != nil {
+		// Only setrefs.c makes these arguments columns.
+		add(projectSetSRFOps(below))
 	}
 	return startup, perTuple
 }

@@ -37,12 +37,49 @@ type Stmt interface {
 //
 // Stage A 4a accepted the BEGIN/END skeleton with RETURN as the only
 // statement; 4b adds the optional DECLARE prefix and assignment so
-// trivial functions with locals (`x := 1; RETURN x;`) parse. Label
-// and EXCEPTION-block forms remain Stage A 4d+ scope.
+// trivial functions with locals (`x := 1; RETURN x;`) parse.
 type Block struct {
 	pos          int
+	Label        string
 	Declarations []*Declaration
 	Statements   []Stmt
+	// VariableConflict is what #variable_conflict says, on the outermost block.
+	VariableConflict string
+	// Declared are the declarations of the whole body, for its outermost block.
+	Declared []*Declaration
+	// Sources tell where the expressions of the whole body stand, for its outermost block.
+	Sources map[parser.Expr]Source
+	// Numbered tells whether the whole body has a parameter as $n, for its outermost block.
+	Numbered bool
+	// Returns are the RETURN statements of the whole body, for its outermost block.
+	Returns []Return
+	// Queries are the SQL statements of the whole body, for its outermost block.
+	Queries []Query
+}
+
+// Query is an SQL statement whose text begins at Pos.
+type Query struct {
+	Text   string
+	Pos    int
+	Select bool // of PERFORM: SELECT stands for that word
+}
+
+// Return is a RETURN, to check against the result type of the routine.
+type Return struct {
+	Kind string // "", "NEXT" or "QUERY"
+	Pos  int
+	// ValuePos is what follows RETURN: the value, or the semicolon if there is none.
+	ValuePos int
+	HasValue bool
+}
+
+// Source is the query of an expression as PostgreSQL makes it, which is a whole
+// assignment for the value of one. Offset is to add to the positions in the expression.
+type Source struct {
+	Text   string
+	Offset int
+	Assign bool
+	Query  bool // it is no expression, as in `x := a FROM t`
 }
 
 func (b *Block) Pos() int         { return b.pos }
@@ -52,19 +89,34 @@ func (b *Block) plpgsqlStmtNode() {}
 //
 //	varname [CONSTANT] type [NOT NULL] [DEFAULT expr | := expr] ';'
 //
-// Stage A 4b drops CONSTANT and NOT NULL — both surface a clean
-// "Stage A 4b" diagnostic so handwritten PL/pgSQL using them gets
-// a specific message instead of a generic syntax error. The future
-// 4c slice extends `Declaration` with the missing fields rather
-// than reshape the struct.
+// The parser refuses the assignments to a CONSTANT, as PostgreSQL's compiler does.
 type Declaration struct {
-	pos     int
-	Name    string
-	Type    parser.ColumnType
-	Default parser.Expr // nil when no DEFAULT / := initializer
+	pos      int
+	typePos  int
+	Name     string
+	Type     parser.ColumnType
+	// TypeOf is what stands before %TYPE, unless that is a variable declared in the body, or
+	// before %ROWTYPE, for which IsRow is set. Type then only tells whether it is an array.
+	TypeOf   []string
+	IsRow    bool
+	// AliasFor is the variable for which this is another name; there is no type then.
+	AliasFor []string
+	// Cursor is set for a bound cursor.
+	Cursor *CursorDecl
+	alias    *Declaration
+	outer    bool // it stands for a name of Outer
+	Default  parser.Expr // nil when no DEFAULT / := initializer
+	Constant bool
+	NotNull  bool
+	// Collate is the name after COLLATE.
+	Collate    parser.ObjectName
+	CollatePos int
 }
 
 func (d *Declaration) Pos() int { return d.pos }
+
+// TypePos is the position of the type in the body.
+func (d *Declaration) TypePos() int { return d.typePos }
 
 // AssignStmt is `target := value;`. Stage A 4b accepts simple
 // variable targets only; future slices extend this for record-
@@ -78,17 +130,17 @@ type AssignStmt struct {
 func (a *AssignStmt) Pos() int         { return a.pos }
 func (a *AssignStmt) plpgsqlStmtNode() {}
 
-// ArraySubscriptAssignStmt is `varname[idx] := value;` in PL/pgSQL.
-// Modifies element idx (1-based per PG) of the named array variable.
-type ArraySubscriptAssignStmt struct {
-	pos       int
-	VarName   string
-	Subscript parser.Expr
-	Value     parser.Expr
+// PartAssignStmt is `target[1:2].field := value;`, an assignment to a part of the
+// variable Target that a name with one dot does not say.
+type PartAssignStmt struct {
+	pos    int
+	Target string
+	Path   []parser.Indirection
+	Value  parser.Expr
 }
 
-func (a *ArraySubscriptAssignStmt) Pos() int         { return a.pos }
-func (a *ArraySubscriptAssignStmt) plpgsqlStmtNode() {}
+func (a *PartAssignStmt) Pos() int         { return a.pos }
+func (a *PartAssignStmt) plpgsqlStmtNode() {}
 
 // IfStmt is `IF condition THEN statements [ ELSIF condition THEN
 // statements ]* [ ELSE statements ] END IF;`.
@@ -109,10 +161,41 @@ type Elsif struct {
 	Then []Stmt
 }
 
+// CaseStmt is `CASE [test] WHEN expression [, ...] THEN statements ... [ ELSE statements ]
+// END CASE;`. With a test expression the conditions compare its value, which is in the
+// variable Var.
+type CaseStmt struct {
+	pos     int
+	Test    parser.Expr
+	Var     string
+	Whens   []CaseWhen
+	Else    []Stmt
+	HasElse bool
+}
+
+type CaseWhen struct {
+	Cond parser.Expr
+	Then []Stmt
+}
+
+func (c *CaseStmt) Pos() int         { return c.pos }
+func (c *CaseStmt) plpgsqlStmtNode() {}
+
+// AssertStmt is `ASSERT condition [, message];`.
+type AssertStmt struct {
+	pos     int
+	Cond    parser.Expr
+	Message parser.Expr
+}
+
+func (a *AssertStmt) Pos() int         { return a.pos }
+func (a *AssertStmt) plpgsqlStmtNode() {}
+
 // LoopStmt is `LOOP statements END LOOP;`. Stage A 4d adds the
 // bare loop; WHILE and FOR variants arrive in the same slice.
 type LoopStmt struct {
 	pos  int
+	Label string
 	Body []Stmt
 }
 
@@ -122,6 +205,7 @@ func (l *LoopStmt) plpgsqlStmtNode() {}
 // WhileStmt is `WHILE condition LOOP statements END LOOP;`.
 type WhileStmt struct {
 	pos  int
+	Label string
 	Cond parser.Expr
 	Body []Stmt
 }
@@ -134,6 +218,7 @@ func (w *WhileStmt) plpgsqlStmtNode() {}
 // FOR loops.
 type ForStmt struct {
 	pos     int
+	Label   string
 	Var     string
 	Reverse bool
 	Lower   parser.Expr
@@ -145,31 +230,34 @@ type ForStmt struct {
 func (f *ForStmt) Pos() int         { return f.pos }
 func (f *ForStmt) plpgsqlStmtNode() {}
 
-// ForSelectStmt is `FOR rec IN query LOOP stmts END LOOP;`.
-// M0097-0012: query cursor loop over a SQL SELECT result.
+// ForSelectStmt is `FOR target IN query LOOP stmts END LOOP;` or
+// `FOR target IN EXECUTE expr [USING expr, ...] LOOP ...`.
 type ForSelectStmt struct {
-	pos  int
-	Var  string // record variable name
-	SQL  string // raw SQL text of the SELECT query
-	Body []Stmt
+	pos     int
+	Label   string
+	Targets []string     // a record or a list of scalar variables
+	SQL     string       // the query, if Execute is nil
+	Execute *ExecuteStmt // its query and USING
+	Body    []Stmt
 }
 
 func (f *ForSelectStmt) Pos() int         { return f.pos }
 func (f *ForSelectStmt) plpgsqlStmtNode() {}
 
-// ExitStmt is `EXIT [ WHEN condition ];`. Stage A 4d only
-// supports exiting the innermost loop.
+// ExitStmt is `EXIT [ label ] [ WHEN condition ];`.
 type ExitStmt struct {
 	pos  int
+	Label string
 	Cond parser.Expr // optional
 }
 
 func (e *ExitStmt) Pos() int         { return e.pos }
 func (e *ExitStmt) plpgsqlStmtNode() {}
 
-// ContinueStmt is `CONTINUE [ WHEN condition ];`.
+// ContinueStmt is `CONTINUE [ label ] [ WHEN condition ];`.
 type ContinueStmt struct {
 	pos  int
+	Label string
 	Cond parser.Expr // optional
 }
 
@@ -230,6 +318,7 @@ func (g *GetDiagStmt) plpgsqlStmtNode() {}
 type TxControlStmt struct {
 	pos      int
 	Rollback bool // false = COMMIT, true = ROLLBACK
+	Chain    bool
 }
 
 func (t *TxControlStmt) Pos() int         { return t.pos }
@@ -258,6 +347,8 @@ type ReturnNextStmt struct {
 type ReturnQueryStmt struct {
 	pos        int
 	QuerySrc   string // raw SQL text of the SELECT
+	// Dynamic is RETURN QUERY EXECUTE; QuerySrc is empty then.
+	Dynamic *ExecuteStmt
 }
 
 func (s *ReturnQueryStmt) Pos() int           { return s.pos }
@@ -324,12 +415,12 @@ type ExceptionBlock struct {
 func (e *ExceptionBlock) Pos() int         { return e.pos }
 func (e *ExceptionBlock) plpgsqlStmtNode() {}
 
-// ExecuteStmt is `EXECUTE expr [INTO [STRICT] var] [USING expr, ...]`.
+// ExecuteStmt is `EXECUTE expr [INTO [STRICT] var, ...] [USING expr, ...]`.
 // Executes a dynamically-constructed SQL string. M0100-0005.
 type ExecuteStmt struct {
 	pos     int
 	Query   parser.Expr   // expression producing the SQL string
-	IntoVar string        // target variable name (empty if no INTO clause)
+	Into    []string      // target variables (empty if no INTO clause)
 	Strict  bool          // STRICT modifier on INTO (exactly one row required)
 	Using   []parser.Expr // USING argument expressions (may be nil)
 }
@@ -337,19 +428,16 @@ type ExecuteStmt struct {
 func (e *ExecuteStmt) Pos() int          { return e.pos }
 func (e *ExecuteStmt) plpgsqlStmtNode() {}
 
-// RaiseStmt is `RAISE [level] 'message'`. Level is "notice",
-// "warning", "exception" / "error" (default). NOTICE and WARNING are
-// silently discarded; ERROR/EXCEPTION surfaces an ExecError.
-// M0096-0012.
+// RaiseStmt is `RAISE [level] ...` (pl_gram.y stmt_raise). Level defaults to exception.
 type RaiseStmt struct {
 	pos           int
-	Level         string // "notice", "warning", "error"
-	Msg           string // format string and its arguments (raw text), "" when absent
-	ConditionName string // set when RAISE condition_name (not a level keyword)
-	SQLState      string // set when RAISE SQLSTATE 'xxxxx'
-	// Options are the USING clause's `name = expr` items in source order
-	// (pl_gram.y raise_using); Name is upper-case.
-	Options []RaiseOption
+	Level         string
+	HasFormat     bool
+	Format        string // the message with its % placeholders, as many as Params
+	Params        []parser.Expr
+	ConditionName string // RAISE condition_name
+	SQLState      string // RAISE SQLSTATE 'xxxxx'
+	Options       []RaiseOption
 	// ReRaise marks a bare `RAISE;` (re-throw the error being handled).
 	ReRaise bool
 }
@@ -357,8 +445,21 @@ type RaiseStmt struct {
 // RaiseOption is one `USING name = expr` item of a RAISE statement.
 type RaiseOption struct {
 	Name string // MESSAGE, DETAIL, HINT, ERRCODE, COLUMN, CONSTRAINT, DATATYPE, TABLE, SCHEMA
-	Expr string // expression source text
+	Expr parser.Expr
 }
 
 func (r *RaiseStmt) Pos() int          { return r.pos }
 func (r *RaiseStmt) plpgsqlStmtNode() {}
+
+// ForeachStmt is `FOREACH target [, ...] [SLICE n] IN ARRAY expression LOOP ... END LOOP`.
+type ForeachStmt struct {
+	pos     int
+	Label   string
+	Targets []string
+	Slice   int
+	Array   parser.Expr
+	Body    []Stmt
+}
+
+func (f *ForeachStmt) Pos() int         { return f.pos }
+func (f *ForeachStmt) plpgsqlStmtNode() {}

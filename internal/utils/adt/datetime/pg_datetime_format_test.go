@@ -122,3 +122,9 @@ func TestFormatTimeTZSignConvention(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatTimestampTZEra(t *testing.T) {
+	if got, want := FormatTimestampTZUTC(-64464465600000000), "0044-03-15 12:00:00+00 BC"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

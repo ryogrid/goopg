@@ -29,6 +29,7 @@ package optimizer
 import (
 	"math"
 	"math/bits"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -65,13 +66,16 @@ type paramIndexClause struct {
 //   - ONE operand's relids must be exactly `relids` — a single-rel operand of
 //     this rel. `a.x = b.y + c.z` at rel {b} fails here: the operand containing
 //     `b` also contains `c`, so no value of `b`'s column is being equated;
-//   - that operand must be a bare `*ColumnRef`, since `Index.Columns` names
-//     columns and an expression index is not a thing goopg's catalog has.
+//   - that operand must be a bare `*ColumnRef` or an expression that is a key
+//     of an index (exprkeyview.go).
 //
 // The outer operand needs no disjointness check of its own: `isEquijoin` is set
 // only when the two operand relsets are disjoint (joinrestrict.go), so an
 // operand equal to `relids` guarantees the other side is outside it.
-func indexableJoinClausesFor(relids RelSet, clauses []*restrictInfo) []paramIndexClause {
+//
+// exprKeyOf finds the key of an index that an operand is; nil if there are no
+// indexes on expressions.
+func indexableJoinClausesFor(relids RelSet, clauses []*restrictInfo, exprKeyOf func(Expr) *exprKey) []paramIndexClause {
 	var out []paramIndexClause
 	for _, ri := range clauses {
 		// M0146-0207: a SubPlan key is a hash clause only.
@@ -88,8 +92,21 @@ func indexableJoinClausesFor(relids RelSet, clauses []*restrictInfo) []paramInde
 		default:
 			continue
 		}
-		col, isCol := innerKey.(*ColumnRef)
-		if !isCol || col.Name == "" || outerKey == nil || outerRels == 0 {
+		if outerKey == nil || outerRels == 0 {
+			continue
+		}
+		col, _, isCol := comparedColumn(innerKey)
+		if !isCol && exprKeyOf != nil {
+			if k := exprKeyOf(innerKey); k != nil && sameBtreeFamily(k.typ, exprType(innerKey)) && sameBtreeFamily(k.typ, exprType(outerKey)) {
+				out = append(out, paramIndexClause{ri: ri, innerCol: k.name, innerKey: withoutRelabel(BelowComparedCast(innerKey)),
+					outerKey: outerKey, outerRels: outerRels})
+			}
+			continue
+		}
+		if !isCol || col.Name == "" {
+			continue
+		}
+		if !indexKeyTypeFits(col.Type, exprType(outerKey)) {
 			continue
 		}
 		out = append(out, paramIndexClause{
@@ -267,7 +284,7 @@ func (s *searchCtx) addParameterizedIndexPaths(cat catalog.Catalog) {
 		if _, _, ok := absorbableLeafCond(rel.baseLeaf); !ok {
 			continue
 		}
-		cands := indexableJoinClausesFor(rel.Relids, s.clauses.all)
+		cands := indexableJoinClausesFor(rel.Relids, s.clauses.all, leafExprKeyOf(rel.baseLeaf))
 		if len(cands) == 0 {
 			continue
 		}
@@ -354,7 +371,11 @@ func (s *searchCtx) addOneParameterizedIndexPath(rel *RelOptInfo, tbl *catalog.T
 	// on the same column were never chosen between by cost: TPC-H's bloated
 	// `order_customer_fkidx` (7.07 per probe) beat a compact twin (4.65) only
 	// because its name sorted first.
-	idxs := eligibleLeadingPrefixIndexes(cat, tbl, innerToOuter)
+	seenTbl, idxs := probeIndexes(cat, tbl, rel.baseLeaf, bound)
+	idxs = slices.DeleteFunc(idxs, func(ix probeIndex) bool {
+		_, ok := leadingPrefixProbeKeys(seenTbl, ix.seen, innerToOuter)
+		return !ok
+	})
 	if len(idxs) == 0 {
 		// No index starts a leading-prefix probe under this
 		// parameterisation — the only remaining way an index can drive the
@@ -364,7 +385,7 @@ func (s *searchCtx) addOneParameterizedIndexPath(rel *RelOptInfo, tbl *catalog.T
 		return s.addOneParameterizedSkipPath(rel, tbl, cat, innerToOuter, innerExprs, bound, req, relPages, relTuples, totalPages)
 	}
 	for _, idx := range idxs {
-		s.addParamIndexPathFor(rel, tbl, cat, idx, bound, innerExprs, req, relPages, relTuples, totalPages)
+		s.addParamIndexPathFor(rel, seenTbl, cat, idx.seen, idx.of, bound, innerExprs, req, relPages, relTuples, totalPages)
 	}
 	// The leading-prefix paths existing do not preclude a skip path on a
 	// DIFFERENT index — PG's `create_index_paths` offers every usable index
@@ -375,8 +396,8 @@ func (s *searchCtx) addOneParameterizedIndexPath(rel *RelOptInfo, tbl *catalog.T
 
 // addParamIndexPathFor builds the parameterised leading-prefix probe path on
 // one index idx — `build_index_paths` for a single IndexOptInfo — and offers it
-// to add_path.
-func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, cat catalog.Catalog, idx *catalog.Index, bound []paramIndexClause, innerExprs map[string]Expr, req RelSet, relPages int64, relTuples, totalPages float64) {
+// to add_path. tbl and idx are as probeIndexes shows them, of is the catalog's.
+func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, cat catalog.Catalog, idx, of *catalog.Index, bound []paramIndexClause, innerExprs map[string]Expr, req RelSet, relPages int64, relTuples, totalPages float64) {
 	// The probe binds a gapless leading prefix, which may be SHORTER than
 	// `bound`: a clause on a column past the first unbound one is not an index
 	// qual at all. Splitting the two selectivities is PG's own split — the
@@ -386,6 +407,7 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 	// costsize.c:5379). Sharing one number would either over-charge the probe
 	// or under-count the filter.
 	clauses := indexPathClauses(idx, bound)
+	nameExprKeys(clauses, idx, rel.baseLeaf)
 	probed := boundPrefixClauses(bound, clauses)
 	fullyBound := len(clauses) == len(idx.Columns)
 	sel := parameterizedIndexSelectivity(tbl, idx, probed, relTuples, fullyBound)
@@ -417,7 +439,7 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 	// Filter over its covered schema (M0146-0019a).
 	var ioCovered []catalog.Column
 	indexOnly := false
-	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && scanLeafIsBare(rel.baseLeaf) {
+	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && scanLeafIsBare(rel.baseLeaf) && !hasExprKeyColumn(idx) {
 		if needed := s.neededColumnsOfRel(rel, tbl); len(needed) > 0 {
 			ioCovered, indexOnly = indexCoversColumns(cat, idx, needed)
 		}
@@ -443,25 +465,7 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 		correlation:             indexCorrelationFor(idx, leadingKeyStats(idx, tbl)),
 		totalTablePages: totalPages,
 		loopCount:       s.loopCountForKeys(rel, req, paramOuterKeys(bound)),
-		// R1 (plan-parity-fix-take2): qpquals are the clauses evaluated on
-		// the HEAP tuple — PG's `cost_index` takes them as
-		// `baserestrictinfo + ppi_clauses` minus the index quals
-		// (costsize.c:806-820, `qpquals` built by `create_index_path`'s
-		// caller). Two disjoint populations here:
-		//   * every LOCAL conjunct (`rel.baseLeaf`'s Filter chain) — none
-		//     of them is an index qual on this path, since the index quals
-		//     come from the join clauses; `absorbableLeafCond` puts them in
-		//     `IndexScan.Cond`, which is PG's `Filter:` line, not
-		//     `Index Cond:`;
-		//   * the movable JOIN clauses the probe does not bind as index
-		//     quals — `bound` (all movable into `req`) minus `clauses` (the
-		//     gapless leading prefix that becomes the index qual). A clause
-		//     past the first gap still filters, on the heap.
-		// The two are counted, never subtracted from one another: `clauses`
-		// is drawn from `bound`, so `len(bound)-len(clauses) >= 0` and the
-		// count can never go negative (a negative would CREDIT the index
-		// path — the very asymmetry R1 removes).
-		numQualOps:    paramIndexQualOpCount(rel.baseLeaf, len(bound), len(clauses)),
+		numQualOps:    s.paramQualOps(rel, req, clauses),
 		numIndexQuals: float64(len(clauses)),
 	})
 	// take2 P4-01 Slice 1: the scan Target, computed from NeededCols at
@@ -481,7 +485,7 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 		// `IndexPath.indexinfo` / `indexscandir` (pathnodes.h:1845/1849): the
 		// index this path's cost and rows were computed FOR, named so P5.5's
 		// createPlan can re-emit exactly this probe rather than re-deriving one.
-		IndexInfo:    idx,
+		IndexInfo:    of,
 		IndexScanDir: dir,
 		// `IndexPath.indexclauses` (pathnodes.h:1846), re-presented in
 		// INDEX-COLUMN order by `indexPathClauses` (M0127-P5.5-b). `bound` is in
@@ -639,7 +643,7 @@ func (s *searchCtx) addParamSkipPathFor(rel *RelOptInfo, tbl *catalog.Table, cat
 		correlation:      indexCorrelationFor(idx, leadingKeyStats(idx, tbl)),
 		totalTablePages:  totalPages,
 		loopCount:        loopCount,
-		numQualOps:       paramIndexQualOpCount(rel.baseLeaf, len(bound), len(clauses)),
+		numQualOps:       s.paramQualOps(rel, req, clauses),
 		numIndexQuals:    float64(len(clauses)),
 		numSAScans:       numSA,
 		boundSelectivity: boundSel,
@@ -773,7 +777,7 @@ func indexSkipNullSafe(tbl *catalog.Table, idx *catalog.Index, skip, run int) bo
 	if tbl == nil || idx == nil {
 		return false
 	}
-	if catalog.IndexHasNullKeyedEntries(idx) {
+	if indexHasNullEntries(idx) {
 		return true
 	}
 	for i := 0; i < len(idx.Columns); i++ {
@@ -1242,7 +1246,7 @@ func columnTypeByName(tbl *catalog.Table, name string) string {
 	}
 	for i := range tbl.Columns {
 		if tbl.Columns[i].Name == name {
-			return tbl.Columns[i].Type.Name
+			return statTypeName(tbl.Columns[i].Type)
 		}
 	}
 	return ""

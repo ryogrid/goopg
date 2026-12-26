@@ -3,7 +3,7 @@ package parser
 import "testing"
 
 // TestAsyncAndLastClasses pins P5.14 — LISTEN / NOTIFY / UNLISTEN, DROP
-// LANGUAGE, and the ONE ALTER MATERIALIZED VIEW form that has a real AST.
+// LANGUAGE, and ALTER MATERIALIZED VIEW.
 //
 // With this wave every statement class in the regress corpus that legacy
 // answers with a real AST node is routed. What stays on the legacy path is now
@@ -18,11 +18,12 @@ func TestAsyncAndLastClasses(t *testing.T) {
 		"DROP LANGUAGE l", "DROP LANGUAGE IF EXISTS l CASCADE",
 		"ALTER MATERIALIZED VIEW mv SET SCHEMA s",
 		"ALTER MATERIALIZED VIEW s.mv SET SCHEMA t",
+		"ALTER MATERIALIZED VIEW mv RENAME TO m2",
+		"ALTER MATERIALIZED VIEW IF EXISTS mv RENAME COLUMN a TO b",
+		"ALTER MATERIALIZED VIEW mv OWNER TO r",
+		"ALTER MATERIALIZED VIEW mv SET (fillfactor = 50)",
+		"ALTER MATERIALIZED VIEW mv SET ACCESS METHOD heap2",
 		} {
 		assertParity(t, q)
 	}
-	// Every other ALTER MATERIALIZED VIEW form is a CompatNoopStmt in legacy.
-	assertNotRouted(t, "ALTER MATERIALIZED VIEW mv RENAME TO m2")
-	assertNotRouted(t, "ALTER MATERIALIZED VIEW mv OWNER TO r")
-	assertNotRouted(t, "ALTER MATERIALIZED VIEW mv SET ACCESS METHOD heap2")
 }

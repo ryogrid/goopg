@@ -1,0 +1,20 @@
+-- int2vector and oidvector are arrays (pg_index.indkey), and pg_input_is_valid for arrays
+create table t(a int, b text, c int, primary key (c, a)); create index on t(b, a);
+select indexrelid::regclass, unnest(indkey) k from pg_index where indrelid = 't'::regclass order by 1, 2;
+select i.indexrelid::regclass, k, n from pg_index i, unnest(i.indkey) with ordinality u(k, n) where indrelid = 't'::regclass order by 1, 3;
+select a.attname from pg_index i join lateral unnest(i.indkey) k on true join pg_attribute a on a.attrelid = i.indrelid and a.attnum = k where i.indrelid = 't'::regclass order by 1;
+select a.attname from pg_index i join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any(i.indkey) where i.indrelid = 't'::regclass and indisprimary order by 1;
+select unnest('11 22 33'::int2vector), pg_typeof(unnest('11 22 33'::int2vector)); select unnest('11 22'::oidvector), pg_typeof(unnest('11 22'::oidvector));
+select * from unnest('1 2'::int2vector, '3 4 5'::oidvector) u(a, b); select unnest(proargtypes)::regtype from pg_proc where proname = 'int4pl';
+select (indkey::int2[])[0:1], indkey[0], array_length(indkey, 1), cardinality(indkey), array_lower(indkey,1) from pg_index where indrelid = 't'::regclass order by indexrelid;
+select array(select unnest(indkey)) from pg_index where indrelid = 't'::regclass order by 1; select array_position(indkey, 1::int2) from pg_index where indrelid = 't'::regclass order by 1;
+select pg_input_is_valid('{1,2', 'integer[]'), pg_input_is_valid('{1,zed}', 'integer[]'), pg_input_is_valid('{1,2}', 'int[]'), pg_input_is_valid('{a,"b}', 'text[]');
+select * from pg_input_error_info('{1,zed}', 'integer[]'); select * from pg_input_error_info('{1,2', 'integer[]'); select * from pg_input_error_info('{1.55,2}', 'numeric(2,1)[]');
+select 1::int2 = any('3 1'::int2vector), 5 = any('3 1'::int2vector), 9 <> all ('3 1'::oidvector), 1 = any (1);
+select 1::int2 = any('3 1'::int2vector), 5 = any('3 1'::int2vector), 9::oid <> all ('3 1'::oidvector), 3::oid = all ('3 1'::oidvector);
+select 1 = any(indkey), 9 <> all (indkey), array_to_string(indkey, '/'), array_to_string(indclass, '/') is null from pg_index where indrelid='t'::regclass order by indexrelid;
+select c.relname, array_agg(a.attname order by array_position(i.indkey, a.attnum)) from pg_index i join pg_class c on c.oid = i.indexrelid join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any(i.indkey) where i.indrelid = 't'::regclass group by 1 order by 1;
+select a.attname from pg_constraint k join pg_attribute a on a.attrelid = k.conrelid and a.attnum = any(k.conkey) where conrelid = 't'::regclass and contype = 'p' order by 1; select unnest(conkey) from pg_constraint where conrelid = 't'::regclass and contype = 'p';
+select a.attname from generate_subscripts((select indkey from pg_index where indexrelid = 't_pkey'::regclass), 1) g join pg_index i on indexrelid = 't_pkey'::regclass join pg_attribute a on a.attrelid = i.indrelid and a.attnum = i.indkey[g] order by g;
+select proname from pg_proc where 'int4'::regtype = any (proargtypes) and proname = 'int4pl';
+select 1 = any (''::int2vector), 1 <> all (''::int2vector), 1 = any(i) from (values ('1'::int2vector), ('2 1'), (''), (null)) v(i);

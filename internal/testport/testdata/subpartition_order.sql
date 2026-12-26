@@ -1,0 +1,38 @@
+-- Tables whose partitions are partitioned themselves, read in the order of the keys.
+create table lv(t text, d int, v int) partition by list(t);
+create table lv_a partition of lv for values in ('a') partition by range(d); create table lv_a1 partition of lv_a for values from (0) to (100); create table lv_a2 partition of lv_a for values from (100) to (200);
+create table lv_b partition of lv for values in ('b') partition by range(d); create table lv_b1 partition of lv_b for values from (0) to (100); create table lv_b2 partition of lv_b for values from (100) to (200);
+create table rv(t int, d int, v int) partition by range(t);
+create table rv_a partition of rv for values from (0) to (10) partition by hash(d); create table rv_a1 partition of rv_a for values with (modulus 2, remainder 0); create table rv_a2 partition of rv_a for values with (modulus 2, remainder 1);
+create table rv_b partition of rv for values from (10) to (20) partition by hash(d); create table rv_b1 partition of rv_b for values with (modulus 2, remainder 0); create table rv_b2 partition of rv_b for values with (modulus 2, remainder 1);
+create table rv_c partition of rv for values from (20) to (30);
+insert into lv select case when i%2=0 then 'a' else 'b' end, i%200, i from generate_series(1,20000) i; insert into rv select i%30, i%700, i from generate_series(1,20000) i;
+create index on lv(t,d); create index on rv(t,d); analyze lv; analyze rv;
+create table n3(t int, d int, h int, v int) partition by range(t);
+create table n3_a partition of n3 for values from (0) to (10) partition by range(t,d); create table n3_a1 partition of n3_a for values from (0,0) to (5,100) partition by list(h); create table n3_a1x partition of n3_a1 for values in (0,1); create table n3_a1y partition of n3_a1 for values in (2,3);
+create table n3_a2 partition of n3_a for values from (5,100) to (10,0);
+create table n3_b(v int, h int, t int, d int) partition by list(h); create table n3_b1 partition of n3_b for values in (0,2); create table n3_b2 partition of n3_b for values in (1,3); alter table n3 attach partition n3_b for values from (10) to (20);
+create table n3_c partition of n3 for values from (20) to (30);
+insert into n3 select i%30, i%700, i%4, i from generate_series(1,20000) i; create index on n3(t,d,v); analyze n3;
+create index on n3_c(d);
+
+set max_parallel_workers_per_gather = 0;
+explain (costs off) select t, d from lv order by t, d limit 300;
+select count(*), md5(string_agg(q::text, ' ')) from (select t, d from lv order by t, d limit 300) q;
+explain (costs off) select t, d from lv order by t, d;
+select count(*), md5(string_agg(q::text, ' ')) from (select t, d from lv order by t, d) q;
+explain (costs off) select t, d from rv order by t, d limit 300;
+select count(*), md5(string_agg(q::text, ' ')) from (select t, d from rv order by t, d limit 300) q;
+explain (costs off) select t, d from rv order by t desc, d desc limit 300;
+select count(*), md5(string_agg(q::text, ' ')) from (select t, d from rv order by t desc, d desc limit 300) q;
+explain (costs off) select t, d, count(*) from rv group by t, d order by t, d limit 300;
+select count(*), md5(string_agg(q::text, ' ')) from (select t, d, count(*) from rv group by t, d order by t, d limit 300) q;
+explain (costs off) select t, d from rv where v < 5000 order by t, d limit 300;
+select count(*), md5(string_agg(q::text, ' ')) from (select t, d from rv where v < 5000 order by t, d limit 300) q;
+select count(*), md5(string_agg(q::text, ' ')) from (select t, d from rv where t < 7 order by t, d limit 300) q;
+select count(*), md5(string_agg(q::text, ' ')) from (select t, d, v from n3 order by t, d, v limit 700) q;
+select count(*), md5(string_agg(q::text, ' ')) from (select t, d, v from n3 order by t, d, v) q;
+select count(*), md5(string_agg(q::text, ' ')) from (select t, d, v from n3 order by t desc, d desc, v desc limit 900) q;
+select count(*), md5(string_agg(q::text, ' ')) from (select tableoid::regclass, t, v from n3 where h = 1 order by t, d, v) q;
+select count(*), md5(string_agg(q::text, ' ')) from (select a.t, a.d, a.v, b.v from n3 a join rv b on a.t = b.t and a.d = b.d where a.v < 3000 order by a.t, a.d, a.v, b.v limit 200) q;
+select count(*), md5(string_agg(q::text, ' ')) from (select max(t), min(t) from n3) q;

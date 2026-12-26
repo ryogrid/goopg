@@ -17,7 +17,6 @@ import (
 	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
@@ -48,7 +47,7 @@ func PGSequenceColumnsPG18() []catalog.Column {
 
 // seqTypIDForDataType maps the sequence AS type to seqtypid.
 func seqTypIDForDataType(dataType string) int64 {
-	switch strings.ToLower(dataType) {
+	switch dataType {
 	case "smallint", "int2":
 		return 21
 	case "integer", "int", "int4":
@@ -97,7 +96,7 @@ type seqHeapEntry struct {
 var seqHeapTIDs sync.Map // seqKey → seqHeapEntry
 
 func seqDefSig(seqrelid uint32, p xlog.SequenceStatePayload) string {
-	return fmt.Sprintf("%d|%s|%d|%d|%d|%d|%d|%v", seqrelid, p.DataType, p.Start, p.Increment, p.Max, p.Min, p.Cache, p.Cycle)
+	return fmt.Sprintf("%d|%s|%d|%d|%d|%d|%d|%v|%d|%s", seqrelid, p.DataType, p.Start, p.Increment, p.Max, p.Min, p.Cache, p.Cycle, p.OwnerTable, p.OwnerColumn)
 }
 
 // pgSequenceRel returns the pg_sequence heap relfile for the catalog-write DB.
@@ -115,18 +114,25 @@ func pgSequenceRel(ctx *Context) storage.RelFileNode {
 // catalog's usual lookup rules. Returns 0 when unknown (temp sequences,
 // embedded setups) — no heap row is written then.
 func sequenceRelOIDForName(cat catalog.Catalog, name string, dbOid uint32) uint32 {
+	if tbl := sequenceRelForName(cat, name, dbOid); tbl != nil {
+		return tbl.OID
+	}
+	return 0
+}
+
+func sequenceRelForName(cat catalog.Catalog, name string, dbOid uint32) *catalog.Table {
 	im, ok := cat.(*catalog.InMemory)
 	if !ok {
-		return 0
+		return nil
 	}
 	schema, bare := "", name
 	if i := lastDotIndex(name); i >= 0 {
 		schema, bare = name[:i], name[i+1:]
 	}
-	if tbl, ok := im.LookupTable(parser.ObjectName{Schema: schema, Name: bare}, dbOid); ok && tbl != nil && tbl.IsSequence {
-		return tbl.OID
+	if tbl, ok := im.LookupTable(catalog.ExplicitName(schema, bare), dbOid); ok && tbl != nil && tbl.IsSequence {
+		return tbl
 	}
-	return 0
+	return nil
 }
 
 func lastDotIndex(s string) int {
@@ -223,7 +229,7 @@ func dropSequenceCatalogHeapRow(ctx *Context, name string, dbOid uint32) {
 		return
 	}
 	xmax := effectiveWriterXID(ctx)
-	if err := storage.PageSetHeapTupleXmax(slot.Page(), e.tid.Offset, xmax); err != nil {
+	if err := setTupleDeleted(ctx, slot.Page(), e.tid.Offset, ht.Header, xmax); err != nil {
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
 		return
@@ -249,7 +255,7 @@ func dropSequenceRelation(ctx *Context, name parser.ObjectName, dbOid uint32) {
 		}
 		deleteSequenceOwnedByDependRow(ctx, tbl.OID, ctx.Tx.XID)
 	}
-	_ = ctx.Catalog.DropTable(parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}, dbOid)
+	_ = ctx.Catalog.DropTable(tbl.ExplicitName(), dbOid)
 }
 
 // SeedSequenceHeapTID is the startup reload hook (initdb): records the live
@@ -285,7 +291,7 @@ func buildSequenceDataTuple(lastValue, logCnt int64, isCalled bool) ([]byte, err
 }
 
 // WriteSequencePageAndLog rewrites the sequence relation's single page
-// (base/<db>/<seqrelid> block 0, PG's fill_seq_fork_with_data shape) and
+// (base/<db>/<relfilenode> block 0, PG's fill_seq_fork_with_data shape) and
 // journals it as XLOG_SEQ_LOG (B1.3b — replacing RecordKindSequenceState).
 // A zero seqrelid (registry-only sequence in a pre-conversion dir, or a
 // temporary sequence) is a silent no-op.
@@ -307,8 +313,8 @@ func writeSequenceForkAndLog(ctx *Context, name string, dbOid uint32, fork stora
 	if ctx == nil || ctx.Pool == nil || ctx.Catalog == nil {
 		return
 	}
-	seqrelid := sequenceRelOIDForName(ctx.Catalog, name, dbOid)
-	if seqrelid == 0 {
+	seq := sequenceRelForName(ctx.Catalog, name, dbOid)
+	if seq == nil {
 		return
 	}
 	tupleBytes, err := buildSequenceDataTuple(lastValue, logCnt, isCalled)
@@ -319,12 +325,12 @@ func writeSequenceForkAndLog(ctx *Context, name string, dbOid uint32, fork stora
 	// session's physical database oid>, e.g. base/5 for postgres sessions —
 	// same as every user table's heap file), NOT the catalog-heap base/1 +
 	// mirror scheme: PG's seq_redo and the promoted standby's nextval both
-	// address base/<dbOid>/<seqrelid> directly.
+	// address base/<dbOid>/<relfilenode> directly.
 	physDBOid := ctx.CurrentDatabaseOid
 	if physDBOid == 0 {
 		physDBOid = dbOid
 	}
-	rel := storage.RelFileNode{DBOid: physDBOid, RelOid: seqrelid, Fork: fork}
+	rel := storage.RelFileNode{DBOid: physDBOid, RelOid: seq.FileOID(), Fork: fork}
 	// An unlogged sequence's main page is written without WAL; its init fork
 	// is logged (fill_seq_fork_with_data). M0149-0003.
 	if sequenceIsUnlogged(ctx, name, dbOid) {
@@ -376,45 +382,25 @@ func writeSequenceForkAndLog(ctx *Context, name string, dbOid uint32, fork stora
 	ctx.Pool.Unpin(slot)
 }
 
-// syncSequenceOwnedByDependRow resolves p.OwnedBy ("table.column" or
-// "schema.table.column") to (tableOID, attnum) and maintains the pg_depend
-// auto row. Empty OwnedBy stamps any existing row (OWNED BY NONE).
+// syncSequenceOwnedByDependRow maintains the pg_depend row that ties the
+// sequence to the column it belongs to.
 func syncSequenceOwnedByDependRow(ctx *Context, seqrelid uint32, p xlog.SequenceStatePayload) {
-	if p.OwnedBy == "" {
+	tbl, at := ownerColumn(ctx.Catalog, p)
+	if tbl == nil {
 		if ctx.MaterializeWriterXID() == nil {
 			deleteSequenceOwnedByDependRow(ctx, seqrelid, ctx.Tx.XID)
 			mirrorDependCatalogFiles(ctx)
 		}
 		return
 	}
-	lastDot := strings.LastIndex(p.OwnedBy, ".")
-	if lastDot < 0 {
-		return
+	// An identity column's sequence is an internal dependency of it ('i'), a
+	// serial or OWNED BY sequence an auto one ('a'). getIdentitySequence looks
+	// only for 'i' (M0149-0003).
+	deptype := "a"
+	if tbl.Columns[at].IdentityColumn {
+		deptype = "i"
 	}
-	tblName, colName := p.OwnedBy[:lastDot], p.OwnedBy[lastDot+1:]
-	obj := parser.ObjectName{Name: tblName}
-	if i := strings.LastIndex(tblName, "."); i >= 0 {
-		obj = parser.ObjectName{Schema: tblName[:i], Name: tblName[i+1:]}
-	}
-	tbl, ok := ctx.Catalog.LookupTable(obj, catalog.NamespaceDBOid(p.DBOid))
-	if !ok || tbl == nil {
-		return
-	}
-	for i := range tbl.Columns {
-		if strings.EqualFold(tbl.Columns[i].Name, colName) {
-			// An identity column's sequence is an internal dependency of it
-			// ('i', DEPENDENCY_INTERNAL); a serial or OWNED BY sequence an
-			// auto one ('a'). getIdentitySequence looks only for 'i', so a
-			// PG server found no sequence for an identity column goopg
-			// created (M0149-0003).
-			deptype := "a"
-			if tbl.Columns[i].IdentityColumn {
-				deptype = "i"
-			}
-			if writeSequenceOwnedByDependRow(ctx, seqrelid, tbl.OID, int32(i+1), deptype) == nil {
-				mirrorDependCatalogFiles(ctx)
-			}
-			return
-		}
+	if writeSequenceOwnedByDependRow(ctx, seqrelid, tbl.OID, int32(at+1), deptype) == nil {
+		mirrorDependCatalogFiles(ctx)
 	}
 }

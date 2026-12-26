@@ -3,13 +3,23 @@
 # package with NO -run filter (ci/design/02 §A: 4 of the 60 must-pass rows are
 # TestE2E_Failover*, which a TestPort_-only filter would silently skip).
 # Covers the 60 port/yes rows + regress (232 subtests) + isolation (121).
+#
+# Sharded since 2026-12-23 (AI-20261223-011648-001): one 120 m invocation
+# timed out every night from 2026-12-12 on, because the M0149 recovery and
+# subscription TAP ports alone take ~2 h, so 161 of 663 tests, including
+# TestPort_RegressSuite, never started. The package now runs as three
+# sequential invocations, each with its own 120 m budget: TestPort_Recovery*,
+# TestPort_Subscription*, and the complement (-skip of both prefixes), so the
+# union is still the whole package with no -run filter on the rest. All three
+# append to the same go-test.log, which summarize.py parses as one log.
 set -uo pipefail
 source "${REPO_ROOT}/ci/batch/lib/common.sh"
 
 mkdir -p "${RUN_DIR}/testport"
 REGRESS_DIFF_DIR="${RUN_DIR}/testport/regress-diffs"
 mkdir -p "${REGRESS_DIFF_DIR}"
-progress "S1.H" "testport start (unit=goopg-nightly-testport high=6G max=8G timeout=120m)"
+TESTPORT_SHARD_TIMEOUT="${TESTPORT_SHARD_TIMEOUT:-120m}"
+progress "S1.H" "testport start (unit=goopg-nightly-testport high=6G max=8G; 3 shards, timeout=${TESTPORT_SHARD_TIMEOUT} each)"
 
 # Compile+run inside the pinned worktree when the orchestrator provides one
 # (same live-tree build-break phantom class as units/race). The worktree's
@@ -28,16 +38,30 @@ rc=0
 # test's normal start budget (20 s in most suites): under this lane's co-load a
 # server still working through its catalog-heap reload overran 20 s
 # (AI-20261023-005128-001; ~2 s on an idle host) and was filed as a regression.
-( cd "${TEST_ROOT}" && \
-  PGCTLTIMEOUT=60 \
-  GOOPG_REGRESS_DIFF_DIR="${REGRESS_DIFF_DIR}" \
-  GOOPG_CG_UNIT=goopg-nightly-testport GOOPG_MEM_HIGH=6G GOOPG_MEM_MAX=8G \
-  GOOPG_MEM_SWAP_MAX=0 GOMEMLIMIT=5GiB \
-      "${REPO_ROOT}/scripts/goopg-test-run.sh" \
-      go test -v -timeout 120m ./internal/testport/ \
-) > "${RUN_DIR}/testport/go-test.log" 2>&1 || rc=$?
-
-stop_scope goopg-nightly-testport
+: > "${RUN_DIR}/testport/go-test.log"
+run_shard() {
+    local label="$1"; shift
+    local src=0
+    progress "S1.H" "testport shard ${label} start"
+    echo "=== testport shard ${label}: go test -v -timeout ${TESTPORT_SHARD_TIMEOUT} $* ./internal/testport/" \
+        >> "${RUN_DIR}/testport/go-test.log"
+    ( cd "${TEST_ROOT}" && \
+      PGCTLTIMEOUT=60 \
+      GOOPG_REGRESS_DIFF_DIR="${REGRESS_DIFF_DIR}" \
+      GOOPG_CG_UNIT=goopg-nightly-testport GOOPG_MEM_HIGH=6G GOOPG_MEM_MAX=8G \
+      GOOPG_MEM_SWAP_MAX=0 GOMEMLIMIT=5GiB \
+          "${REPO_ROOT}/scripts/goopg-test-run.sh" \
+          go test -v -timeout "${TESTPORT_SHARD_TIMEOUT}" "$@" ./internal/testport/ \
+    ) >> "${RUN_DIR}/testport/go-test.log" 2>&1 || src=$?
+    stop_scope goopg-nightly-testport
+    progress "S1.H" "testport shard ${label} rc=${src}"
+    if [[ ${rc} -eq 0 && ${src} -ne 0 ]]; then
+        rc=${src}
+    fi
+}
+run_shard recovery -run '^TestPort_Recovery'
+run_shard subscription -run '^TestPort_Subscription'
+run_shard rest -skip '^TestPort_(Recovery|Subscription)'
 
 # NOTE: the former GOOPG_WAL_CANONICAL=on "canonical resume lane" was removed
 # when canonical WAL emission + the knob were deleted (docs/design/

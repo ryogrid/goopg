@@ -20,9 +20,9 @@ package catalog
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -46,7 +46,8 @@ type Routine struct {
 	// resolution / ALTER/DROP lookups are unaffected.
 	ArgTypeSchemas   []string
 	// ArgTypeOIDs is parallel to ArgTypes: the resolved pg_type OID for each
-	// argument type, NON-ZERO only for the one ambiguous spelling `char` AND its
+	// argument type, NON-ZERO for user-defined types, which can be renamed and
+	// move to another schema, and else for the one ambiguous spelling `char` AND its
 	// array forms (a bare `char` → OIDBpChar 1042, a quoted `"char"` → OIDChar
 	// 18 — deferral row 1351; bare `char[]` → OIDArrayBpChar 1014, quoted
 	// `"char"[]` → OIDArrayChar 1002 — deferral row 1364). Every other spelling
@@ -61,7 +62,7 @@ type Routine struct {
 	ArgDefaults     []string // parallel to ArgTypes; raw SQL expression for DEFAULT, "" = no default
 	ReturnType      Type
 	// ReturnTypeOID is the resolved pg_type OID for the RETURN type, NON-ZERO
-	// only for the one ambiguous spelling `char` AND its array forms (a bare
+	// for a user-defined type and else for the one ambiguous spelling `char` AND its array forms (a bare
 	// `char` → OIDBpChar 1042, a quoted `"char"` → OIDChar 18 — deferral row
 	// 1361, sibling of ArgTypeOIDs/row 1351; bare `char[]` → OIDArrayBpChar
 	// 1014, quoted `"char"[]` → OIDArrayChar 1002 — deferral row 1364). Every
@@ -89,6 +90,10 @@ type Routine struct {
 	IsWindow        bool   // true when created with WINDOW attribute
 	BeginAtomic     bool   // PG14 BEGIN ATOMIC ... END body (no AS keyword)
 	IsReturnForm    bool   // PG14 RETURN expr body (stored as "SELECT expr" internally)
+	// InPGCatalog says that the statement which made the routine named
+	// pg_catalog. Without it a routine there can be one that a session of an
+	// older version made in pg_temp (TakeTempLeftovers).
+	InPGCatalog bool `json:",omitempty"`
 	KindChar        string // prokind: 'f'=function, 'p'=procedure, 'w'=window, 'a'=aggregate
 	// Aggregate carries the full UserAggregate definition on the
 	// synthesized prokind='a' pg_proc row (B2.2 slice 2). It rides the
@@ -112,6 +117,11 @@ type Routine struct {
 	// enterRoutineConfig (M0146-0155); see
 	// docs/design/0100-0149/m0146-0155-function-set-clauses.md.
 	Config []string
+
+	// BodyPath is the search_path in effect at the CREATE of a BEGIN ATOMIC or
+	// RETURN body. PostgreSQL binds the names in it then; goopg keeps the text.
+	// nil when an older version of goopg made the routine.
+	BodyPath []string `json:",omitempty"`
 
 	// Dependency tracking populated at CREATE FUNCTION time for information_schema views.
 	SequenceDeps    []RoutineSeqDep   // sequences referenced via nextval/currval
@@ -187,56 +197,6 @@ func (r *Routine) NumInputArgs() int {
 	return n
 }
 
-// acceptsArgs reports whether a call may give r n arguments, and how many of
-// its parameters then take their default.
-func (r *Routine) acceptsArgs(n int) (defaults int, ok bool) {
-	in, withDefault := 0, 0
-	for i := range r.ArgTypes {
-		mode := ""
-		if i < len(r.ArgModes) {
-			mode = r.ArgModes[i]
-		}
-		if mode == "o" {
-			continue
-		}
-		if mode == "v" {
-			return 0, n >= in
-		}
-		in++
-		if i < len(r.ArgDefaults) && r.ArgDefaults[i] != "" {
-			withDefault++
-		} else {
-			withDefault = 0
-		}
-	}
-	return in - n, n <= in && in-n <= withDefault
-}
-
-// SelectByArity returns the routine called name that a call with n arguments
-// means as far as their number tells, and the default expressions of the
-// parameters it does not give. An exact match wins over one with defaults, then
-// the older routine. nil when no routine of that name accepts n arguments.
-func (rs *Routines) SelectByArity(name parser.ObjectName, n int) (*Routine, []string) {
-	var best *Routine
-	bestDefaults := 0
-	for _, r := range rs.LookupByName(name) {
-		d, ok := r.acceptsArgs(n)
-		if ok && (best == nil || d < bestDefaults || d == bestDefaults && r.OID < best.OID) {
-			best, bestDefaults = r, d
-		}
-	}
-	if best == nil || bestDefaults == 0 {
-		return best, nil
-	}
-	var defaults []string
-	for i, d := range best.ArgDefaults {
-		if d != "" && (i >= len(best.ArgModes) || best.ArgModes[i] != "o") {
-			defaults = append(defaults, d)
-		}
-	}
-	return best, defaults[len(defaults)-bestDefaults:]
-}
-
 func (r *Routine) Signature() string {
 	var parts []string
 	for i, t := range r.ArgTypes {
@@ -259,25 +219,24 @@ func (r *Routine) Signature() string {
 // REPLACE f(integer) finds a routine registered as f(int4) — a PG 18.3
 // primary's pg_proc row replayed on a goopg standby names its types by OID
 // (pgProcRowRoutine). Names that are not builtin types (user types) keep
-// their lowercased spelling. `char` is left alone: unquoted it is bpchar,
+// their spelling. `char` is left alone: unquoted it is bpchar,
 // quoted it is the one-byte "char", and the name alone cannot tell them
 // apart. AI-20261209-094030-005 / M0149-0123.
 func signatureTypeName(name string) string {
-	lower := strings.ToLower(name)
-	base, suffix := lower, ""
+	base, suffix := name, ""
 	if strings.HasSuffix(base, "[]") {
 		base, suffix = strings.TrimSuffix(base, "[]"), "[]"
 	}
 	if base == "char" {
-		return lower
+		return name
 	}
 	oid := TypeNameToOID(base)
 	if oid == OIDText && base != "text" {
-		return lower
+		return name
 	}
 	canon := OIDToTypeName(oid)
 	if canon == "text" && oid != OIDText {
-		return lower
+		return name
 	}
 	return canon + suffix
 }
@@ -286,8 +245,10 @@ func signatureTypeName(name string) string {
 // single RWMutex — routine cardinality is tiny relative to table
 // rowcounts.
 type Routines struct {
-	*routineStore
-	mu catalogLock // see InMemory.mu
+	*routineStore // the live state, or what viewer sees of it
+	*sharedState[routineStore]
+	mu     catalogLock // see InMemory.mu
+	viewer string      // see InMemory.viewer
 
 	// db is the database this handle resolves calls that pass no dbOid
 	// against (0 = DefaultDBOid). pg_proc is per-database in PostgreSQL, so
@@ -296,13 +257,18 @@ type Routines struct {
 	// and the planner's SearchPathCatalog and the executor's
 	// routineRegistry return such handles. M0146-0156.
 	db uint32
+
+	// temp is the temporary schema of the handle's session, which it finds as
+	// pg_temp; "" without a session.
+	temp string
 }
 
 // routineStore is the registry state every database's handle shares.
 type routineStore struct {
-	rw      sync.RWMutex        // taken through Routines.mu
 	byKey   map[string]*Routine // schema.name(argtypes) → routine
 	byName  map[string][]string // schema.name → list of overload keys
+	byOID   map[uint32]*Routine
+	names   map[string]int // number of routines by lower-case name
 	nextOID uint32
 
 	// allocOID / advanceOID, when set, route routine OIDs through the owning
@@ -334,10 +300,51 @@ func (rs *Routines) InDB(dbOid uint32) *Routines {
 	if rs == nil {
 		return nil
 	}
-	h := &Routines{routineStore: rs.routineStore, db: NamespaceDBOid(dbOid)}
-	h.mu = catalogLock{rw: &rs.rw, captures: rs.mu.captures, record: rs.mu.record}
+	h := rs.handle()
+	h.db = NamespaceDBOid(dbOid)
 	return h
 }
+
+func (rs *Routines) handle() *Routines {
+	h := &Routines{routineStore: rs.live, sharedState: rs.sharedState, db: rs.db, temp: rs.temp, viewer: rs.viewer}
+	h.mu = catalogLock{rw: &rs.rw, captures: rs.mu.captures, record: rs.mu.record, version: &rs.version, writer: rs.mu.writer}
+	h.mu.reader = rs.reads(&h.routineStore, rs.viewer)
+	return h
+}
+
+// seenBy returns a handle that does not see the changes of transactions in
+// progress other than viewer's (uncommitted.go).
+func (rs *Routines) seenBy(viewer string) *Routines {
+	if rs == nil || viewer == "" || rs.viewer != "" {
+		return rs
+	}
+	h := rs.handle()
+	h.viewer = viewer
+	h.mu.reader = rs.reads(&h.routineStore, viewer)
+	return h
+}
+
+// forSession returns a handle whose pg_temp is the temporary schema of owner.
+func (rs *Routines) forSession(owner string) *Routines {
+	if rs == nil || owner == "" || rs.temp != "" {
+		return rs
+	}
+	h := rs.handle()
+	h.temp = TempNamespaceName(owner)
+	return h
+}
+
+// schemaOf is the schema of name in the keys, "" when it has none.
+func (rs *Routines) schemaOf(name parser.ObjectName) string {
+	if name.Schema == "pg_temp" && rs.temp != "" {
+		return rs.temp
+	}
+	return name.Schema
+}
+
+// anywhere reports whether a search without a schema may find r: never in a
+// temporary schema (FuncnameGetCandidates).
+func (r *Routine) anywhere() bool { return !IsTempSchemaName(r.Schema) }
 
 // dbFor resolves the database a call addresses: an explicit dbOid wins, then
 // the handle's own database, then DefaultDBOid.
@@ -403,10 +410,17 @@ const FirstRoutineOID uint32 = 1 << 17
 func NewRoutines() *Routines {
 	st := &routineStore{
 		byKey:   make(map[string]*Routine),
+		byOID:   make(map[uint32]*Routine),
+		names:   make(map[string]int),
 		byName:  make(map[string][]string),
 		nextOID: FirstRoutineOID,
 	}
-	return &Routines{routineStore: st, mu: catalogLock{rw: &st.rw}}
+	sh := &sharedState[routineStore]{live: st}
+	sh.finish = func(_ *viewBuilder, view *routineStore, _ map[any]any, _ uint64) {
+		view.byOID, view.names = map[uint32]*Routine{}, map[string]int{}
+		view.reindex()
+	}
+	return &Routines{routineStore: st, sharedState: sh, mu: catalogLock{rw: &sh.rw, version: &sh.version}}
 }
 
 // shareOIDCounter makes the registry draw routine OIDs from alloc and report
@@ -438,18 +452,29 @@ func nameKey(dbOid uint32, schema, name string) string {
 // language / return type in-place (preserving the OID so any
 // existing references stay valid).
 func (rs *Routines) Create(r *Routine, orReplace bool) (*Routine, error) {
+	return rs.create(r, func(*Routine) bool { return orReplace })
+}
+
+// CreateReplacing is Create with orReplace for a caller that has looked at the
+// routine to replace: another one than oid is an error, and 0 stands for none.
+func (rs *Routines) CreateReplacing(r *Routine, oid uint32) (*Routine, error) {
+	return rs.create(r, func(old *Routine) bool { return old.OID == oid })
+}
+
+func (rs *Routines) create(r *Routine, replace func(old *Routine) bool) (*Routine, error) {
 	if r == nil {
 		return nil, fmt.Errorf("Routines.Create: nil routine")
 	}
 	if r.Name == "" {
 		return nil, fmt.Errorf("Routines.Create: empty routine name")
 	}
-	schema := r.Schema
+	schema := rs.schemaOf(parser.ObjectName{Schema: r.Schema})
 	if schema == "" {
 		schema = "public"
 	}
 	clone := *r
 	clone.Schema = schema
+	clone.InPGCatalog = schema == "pg_catalog"
 	clone.Language = strings.ToLower(clone.Language)
 	if clone.DBOid == 0 {
 		clone.DBOid = rs.dbFor(nil)
@@ -481,7 +506,7 @@ func (rs *Routines) Create(r *Routine, orReplace bool) (*Routine, error) {
 	}
 	defer rs.mu.Unlock()
 	if existing, ok := rs.byKey[k]; ok {
-		if !orReplace {
+		if !replace(existing) {
 			return nil, fmt.Errorf("%w: %s%s", ErrRoutineExists, clone.QualifiedName(), signature)
 		}
 		// Cannot change a function to a procedure or vice versa, or change
@@ -496,7 +521,7 @@ func (rs *Routines) Create(r *Routine, orReplace bool) (*Routine, error) {
 		// contract (ProcedureCreate keeps proowner when replacing).
 		clone.OID = existing.OID
 		clone.Owner = existing.Owner
-		rs.byKey[k] = &clone
+		rs.put(k, &clone)
 		return &clone, nil
 	}
 	if freshOID != 0 {
@@ -505,7 +530,7 @@ func (rs *Routines) Create(r *Routine, orReplace bool) (*Routine, error) {
 		clone.OID = rs.nextOID
 		rs.nextOID++
 	}
-	rs.byKey[k] = &clone
+	rs.put(k, &clone)
 	nk := nameKey(clone.DBOid, schema, clone.Name)
 	rs.byName[nk] = append(rs.byName[nk], k)
 	return &clone, nil
@@ -559,7 +584,7 @@ func (rs *Routines) createDuringRecoveryLocked(r *Routine) *Routine {
 		nk := nameKey(clone.DBOid, schema, clone.Name)
 		rs.byName[nk] = append(rs.byName[nk], k)
 	}
-	rs.byKey[k] = &clone
+	rs.put(k, &clone)
 	if clone.OID >= rs.nextOID {
 		rs.nextOID = clone.OID + 1
 	}
@@ -575,7 +600,7 @@ func (rs *Routines) DropAllInDB(dbOid uint32) {
 		if r.DBOid != dbOid {
 			continue
 		}
-		delete(rs.byKey, k)
+		rs.remove(k)
 		delete(rs.heapTIDs, r.OID)
 	}
 	prefix := routineDBPrefix(dbOid)
@@ -598,7 +623,7 @@ func (rs *Routines) DropByOIDDuringRecovery(oid uint32) {
 		if r.OID != oid {
 			continue
 		}
-		delete(rs.byKey, k)
+		rs.remove(k)
 		nk := nameKey(r.DBOid, r.Schema, r.Name)
 		keys := rs.byName[nk]
 		for i, kk := range keys {
@@ -681,8 +706,8 @@ func (rs *Routines) LookupWithArgModes(name parser.ObjectName, argTypes []Type, 
 	db := rs.dbFor(dbOid)
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
-	if name.Schema != "" {
-		r, ok := rs.byKey[routineKey(db, name.Schema, name.Name, sig)]
+	if schema := rs.schemaOf(name); schema != "" {
+		r, ok := rs.byKey[routineKey(db, schema, name.Name, sig)]
 		return r, ok
 	}
 	// No schema: search all schemas. Try public first for compatibility,
@@ -691,7 +716,7 @@ func (rs *Routines) LookupWithArgModes(name parser.ObjectName, argTypes []Type, 
 		return r, ok
 	}
 	for _, r := range rs.byKey {
-		if r.DBOid == db && strings.EqualFold(r.Name, name.Name) && r.Signature() == sig {
+		if r.DBOid == db && r.Name == name.Name && r.anywhere() && r.Signature() == sig {
 			return r, true
 		}
 	}
@@ -705,8 +730,15 @@ func (rs *Routines) LookupByName(name parser.ObjectName, dbOid ...uint32) []*Rou
 	db := rs.dbFor(dbOid)
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
-	if name.Schema != "" {
-		keys := rs.byName[nameKey(db, name.Schema, name.Name)]
+	if IsStoredName(name.Schema) {
+		oid, _ := StoredOID(name.Schema)
+		if r := rs.byOID[oid]; r != nil && r.DBOid == db {
+			return []*Routine{r}
+		}
+		return nil
+	}
+	if schema := rs.schemaOf(name); schema != "" {
+		keys := rs.byName[nameKey(db, schema, name.Name)]
 		out := make([]*Routine, 0, len(keys))
 		for _, k := range keys {
 			if r, ok := rs.byKey[k]; ok {
@@ -718,7 +750,7 @@ func (rs *Routines) LookupByName(name parser.ObjectName, dbOid ...uint32) []*Rou
 	// No schema specified: collect matches from all schemas.
 	var out []*Routine
 	for _, r := range rs.byKey {
-		if r.DBOid == db && strings.EqualFold(r.Name, name.Name) {
+		if r.DBOid == db && r.Name == name.Name && r.anywhere() {
 			out = append(out, r)
 		}
 	}
@@ -732,7 +764,7 @@ func (rs *Routines) LookupByName(name parser.ObjectName, dbOid ...uint32) []*Rou
 func (rs *Routines) Drop(name parser.ObjectName, argTypes []Type, dbOid ...uint32) error {
 	stub := &Routine{Name: name.Name, ArgTypes: argTypes}
 	signature := stub.Signature()
-	schema := name.Schema
+	schema := rs.schemaOf(name)
 	db := rs.dbFor(dbOid)
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
@@ -742,7 +774,7 @@ func (rs *Routines) Drop(name parser.ObjectName, argTypes []Type, dbOid ...uint3
 			schema = "public"
 		} else {
 			for _, r := range rs.byKey {
-				if r.DBOid == db && strings.EqualFold(r.Name, name.Name) && r.Signature() == signature {
+				if r.DBOid == db && r.Name == name.Name && r.anywhere() && r.Signature() == signature {
 					schema = r.Schema
 					break
 				}
@@ -756,7 +788,7 @@ func (rs *Routines) Drop(name parser.ObjectName, argTypes []Type, dbOid ...uint3
 	if _, ok := rs.byKey[k]; !ok {
 		return fmt.Errorf("%w: %s.%s%s", ErrRoutineNotFound, schema, name.Name, signature)
 	}
-	delete(rs.byKey, k)
+	rs.remove(k)
 	nk := nameKey(db, schema, name.Name)
 	keys := rs.byName[nk]
 	for i, kk := range keys {
@@ -777,7 +809,7 @@ func (rs *Routines) Drop(name parser.ObjectName, argTypes []Type, dbOid ...uint3
 // caller surfaces the upstream "function name is not unique"
 // SQLSTATE 42725. When schema is empty, searches all schemas.
 func (rs *Routines) DropByName(name parser.ObjectName, dbOid ...uint32) error {
-	schema := name.Schema
+	schema := rs.schemaOf(name)
 	db := rs.dbFor(dbOid)
 	prefix := routineDBPrefix(db)
 	rs.mu.Lock()
@@ -788,7 +820,7 @@ func (rs *Routines) DropByName(name parser.ObjectName, dbOid ...uint32) error {
 		var allKeys []string
 		for nk, keys := range rs.byName {
 			// nameKey = "<dbOid>\x00schema.name"; check dbOid prefix + name suffix
-			if strings.HasPrefix(nk, prefix) && strings.HasSuffix(nk, "."+strings.ToLower(name.Name)) {
+			if strings.HasPrefix(nk, prefix) && !strings.HasPrefix(nk, prefix+"pg_temp_") && strings.HasSuffix(nk, "."+name.Name) {
 				allKeys = append(allKeys, keys...)
 			}
 		}
@@ -798,7 +830,7 @@ func (rs *Routines) DropByName(name parser.ObjectName, dbOid ...uint32) error {
 		case 1:
 			k := allKeys[0]
 			r := rs.byKey[k]
-			delete(rs.byKey, k)
+			rs.remove(k)
 			if r != nil {
 				nk := nameKey(r.DBOid, r.Schema, name.Name)
 				delete(rs.byName, nk)
@@ -814,7 +846,7 @@ func (rs *Routines) DropByName(name parser.ObjectName, dbOid ...uint32) error {
 		return fmt.Errorf("%w: %s.%s", ErrRoutineNotFound, schema, name.Name)
 	case 1:
 		k := keys[0]
-		delete(rs.byKey, k)
+		rs.remove(k)
 		delete(rs.byName, nameKey(db, schema, name.Name))
 		return nil
 	default:
@@ -837,7 +869,7 @@ func (rs *Routines) DropRoutine(r *Routine) error {
 	if _, ok := rs.byKey[k]; !ok {
 		return fmt.Errorf("%w: %s.%s%s", ErrRoutineNotFound, schema, r.Name, sig)
 	}
-	delete(rs.byKey, k)
+	rs.remove(k)
 	nk := nameKey(r.DBOid, schema, r.Name)
 	keys := rs.byName[nk]
 	for i, kk := range keys {
@@ -859,7 +891,7 @@ func (rs *Routines) DropRoutine(r *Routine) error {
 // error contract as DropByName: ErrRoutineNotFound / ErrRoutineAmbiguous. When
 // schema is empty, searches all schemas.
 func (rs *Routines) ResolveByName(name parser.ObjectName, dbOid ...uint32) (*Routine, error) {
-	schema := name.Schema
+	schema := rs.schemaOf(name)
 	db := rs.dbFor(dbOid)
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
@@ -867,7 +899,7 @@ func (rs *Routines) ResolveByName(name parser.ObjectName, dbOid ...uint32) (*Rou
 		prefix := routineDBPrefix(db)
 		var allKeys []string
 		for nk, keys := range rs.byName {
-			if strings.HasPrefix(nk, prefix) && strings.HasSuffix(nk, "."+strings.ToLower(name.Name)) {
+			if strings.HasPrefix(nk, prefix) && !strings.HasPrefix(nk, prefix+"pg_temp_") && strings.HasSuffix(nk, "."+name.Name) {
 				allKeys = append(allKeys, keys...)
 			}
 		}
@@ -907,7 +939,7 @@ func (rs *Routines) ResolveBySig(name parser.ObjectName, argTypes []Type, dbOid 
 func (rs *Routines) ResolveBySigWithArgModes(name parser.ObjectName, argTypes []Type, argModes []string, dbOid ...uint32) (*Routine, error) {
 	stub := &Routine{Name: name.Name, ArgTypes: argTypes, ArgModes: argModes}
 	signature := stub.Signature()
-	schema := name.Schema
+	schema := rs.schemaOf(name)
 	db := rs.dbFor(dbOid)
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
@@ -916,7 +948,7 @@ func (rs *Routines) ResolveBySigWithArgModes(name parser.ObjectName, argTypes []
 			schema = "public"
 		} else {
 			for _, r := range rs.byKey {
-				if r.DBOid == db && strings.EqualFold(r.Name, name.Name) && r.Signature() == signature {
+				if r.DBOid == db && r.Name == name.Name && r.anywhere() && r.Signature() == signature {
 					schema = r.Schema
 					break
 				}
@@ -933,67 +965,37 @@ func (rs *Routines) ResolveBySigWithArgModes(name parser.ObjectName, argTypes []
 	return r, nil
 }
 
-// DropRoutinesReferencingTypes drops every registered routine whose argument
-// or return type name matches one of typeNames (case-insensitive), returning
-// the dropped routines. It backs temporary-object cleanup (DISCARD TEMP /
-// backend exit): dropping a temporary table also drops its implicit composite
-// rowtype, which in PostgreSQL cascades (via pg_depend) to any function that
-// takes or returns that rowtype — e.g. the spec's
-// uses_a_temp_type(just_give_me_a_type). goopg has no OID-level type-dependency
-// graph, so the temp table's (session-unique) name is the dependency signal;
-// callers pass the names of the just-dropped temp tables. M0118-0009
-// (temp-schema-cleanup).
-func (rs *Routines) DropRoutinesReferencingTypes(typeNames []string) []*Routine {
-	if len(typeNames) == 0 {
-		return nil
-	}
+// RoutinesReferencingTypes returns the routines of the database with an
+// argument or a return type of one of these names. goopg has no pg_depend
+// entry for them, so the name is all there is; the caller decides which of
+// the routines mean the type it drops.
+func (rs *Routines) RoutinesReferencingTypes(typeNames []string, dbOid ...uint32) []*Routine {
 	want := make(map[string]bool, len(typeNames))
 	for _, n := range typeNames {
 		if n != "" {
-			want[strings.ToLower(n)] = true
+			want[n] = true
 		}
 	}
 	if len(want) == 0 {
 		return nil
 	}
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	var dropped []*Routine
-	for k, r := range rs.byKey {
-		if r == nil {
+	db := rs.dbFor(dbOid)
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	var out []*Routine
+	for _, r := range rs.byKey {
+		if r == nil || r.DBOid != db {
 			continue
 		}
-		referenced := want[strings.ToLower(r.ReturnType.Name)]
-		if !referenced {
-			for _, at := range r.ArgTypes {
-				if want[strings.ToLower(at.Name)] {
-					referenced = true
-					break
-				}
-			}
+		used := want[r.ReturnType.Name]
+		for _, at := range r.ArgTypes {
+			used = used || want[at.Name]
 		}
-		if !referenced {
-			continue
+		if used {
+			out = append(out, r)
 		}
-		delete(rs.byKey, k)
-		schema := r.Schema
-		if schema == "" {
-			schema = "public"
-		}
-		nk := nameKey(r.DBOid, schema, r.Name)
-		keys := rs.byName[nk]
-		for i, kk := range keys {
-			if kk == k {
-				rs.byName[nk] = append(keys[:i], keys[i+1:]...)
-				break
-			}
-		}
-		if len(rs.byName[nk]) == 0 {
-			delete(rs.byName, nk)
-		}
-		dropped = append(dropped, r)
 	}
-	return dropped
+	return out
 }
 
 // List returns every registered routine in deterministic OID order.
@@ -1002,12 +1004,37 @@ func (rs *Routines) DropRoutinesReferencingTypes(typeNames []string) []*Routine 
 func (rs *Routines) LookupByOID(oid uint32) *Routine {
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
-	for _, r := range rs.byKey {
-		if r.OID == oid {
-			return r
-		}
+	return rs.byOID[oid]
+}
+
+func (rs *routineStore) put(key string, r *Routine) {
+	rs.remove(key)
+	rs.byKey[key] = r
+	rs.byOID[r.OID] = r
+	rs.names[r.Name]++
+}
+
+func (rs *routineStore) remove(key string) {
+	r := rs.byKey[key]
+	if r == nil {
+		return
 	}
-	return nil
+	if rs.byOID[r.OID] == r {
+		delete(rs.byOID, r.OID)
+	}
+	name := r.Name
+	if rs.names[name]--; rs.names[name] == 0 {
+		delete(rs.names, name)
+	}
+	delete(rs.byKey, key)
+}
+
+// HasName reports whether some routine of any database has this name. It is the
+// cheap answer for most calls, which are of built-in functions.
+func (rs *Routines) HasName(name string) bool {
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	return len(rs.names) > 0 && rs.names[name] > 0
 }
 
 // ErrRoutineNameConflict is returned by RenameRoutine/SetSchema when a
@@ -1031,14 +1058,12 @@ func (rs *Routines) RenameRoutine(r *Routine, newName string) error {
 	// Duplicate-name guard: PG rejects a rename that collides with an
 	// existing routine of the same signature in the same schema
 	// (IsThereFunctionInNamespace) instead of silently displacing it.
-	if conflictKey := routineKey(r.DBOid, r.Schema, newName, r.Signature()); conflictKey != oldKey {
-		if existing, ok := rs.byKey[conflictKey]; ok && existing != r {
-			return ErrRoutineNameConflict
-		}
+	if _, ok := rs.byKey[routineKey(r.DBOid, r.Schema, newName, r.Signature())]; ok {
+		return ErrRoutineNameConflict
 	}
 	oldNK := nameKey(r.DBOid, r.Schema, r.Name)
 	// Remove old key from byKey and byName.
-	delete(rs.byKey, oldKey)
+	rs.remove(oldKey)
 	oldList := rs.byName[oldNK]
 	for i, k := range oldList {
 		if k == oldKey {
@@ -1054,9 +1079,28 @@ func (rs *Routines) RenameRoutine(r *Routine, newName string) error {
 	newKey := routineKey(r.DBOid, r.Schema, r.Name, r.Signature())
 	newNK := nameKey(r.DBOid, r.Schema, newName)
 	// Insert under new key and name.
-	rs.byKey[newKey] = r
+	rs.put(newKey, r)
 	rs.byName[newNK] = append(rs.byName[newNK], newKey)
 	return nil
+}
+
+// Retype changes the types in a routine's signature, after ALTER TYPE RENAME,
+// the schemas of the parameters' types and the parameters' defaults.
+func (rs *Routines) Retype(r *Routine, args []Type, schemas, defaults []string, result Type) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	oldKey := routineKey(r.DBOid, r.Schema, r.Name, r.Signature())
+	r.ArgTypes, r.ArgTypeSchemas, r.ArgDefaults, r.ReturnType = args, schemas, defaults, result
+	newKey := routineKey(r.DBOid, r.Schema, r.Name, r.Signature())
+	if newKey == oldKey || rs.byKey[oldKey] != r {
+		return
+	}
+	delete(rs.byKey, oldKey)
+	rs.byKey[newKey] = r
+	keys := rs.byName[nameKey(r.DBOid, r.Schema, r.Name)]
+	if i := slices.Index(keys, oldKey); i >= 0 {
+		keys[i] = newKey
+	}
 }
 
 // SetSchema changes the Schema of a routine (ALTER FUNCTION/PROCEDURE/
@@ -1078,7 +1122,7 @@ func (rs *Routines) SetSchema(r *Routine, newSchema string) error {
 		}
 	}
 	oldNK := nameKey(r.DBOid, r.Schema, r.Name)
-	delete(rs.byKey, oldKey)
+	rs.remove(oldKey)
 	oldList := rs.byName[oldNK]
 	for i, k := range oldList {
 		if k == oldKey {
@@ -1092,7 +1136,7 @@ func (rs *Routines) SetSchema(r *Routine, newSchema string) error {
 	r.Schema = newSchema
 	newKey := routineKey(r.DBOid, r.Schema, r.Name, r.Signature())
 	newNK := nameKey(r.DBOid, r.Schema, r.Name)
-	rs.byKey[newKey] = r
+	rs.put(newKey, r)
 	rs.byName[newNK] = append(rs.byName[newNK], newKey)
 	return nil
 }
@@ -1215,9 +1259,16 @@ func (rs *Routines) List() []*Routine {
 	return out
 }
 
+// ListInDB is List for the routines of one database. What looks for routines by
+// the names they use must not find those of another one.
+func (rs *Routines) ListInDB(dbOid uint32) []*Routine {
+	db := NamespaceDBOid(dbOid)
+	return slices.DeleteFunc(rs.List(), func(r *Routine) bool { return NamespaceDBOid(r.DBOid) != db })
+}
+
 // normalizeDropType normalizes type aliases to canonical names for DROP matching.
 func normalizeDropType(t string) string {
-	switch strings.ToLower(t) {
+	switch t {
 	case "int", "integer":
 		return "int4"
 	case "bigint":
@@ -1231,7 +1282,7 @@ func normalizeDropType(t string) string {
 	case "float4", "real":
 		return "float4"
 	}
-	return strings.ToLower(t)
+	return t
 }
 
 // LookupDropCandidates returns routines matching a DROP arg list using
@@ -1261,16 +1312,17 @@ func (rs *Routines) LookupDropCandidates(name parser.ObjectName, args []parser.F
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
 
+	schema := rs.schemaOf(name)
 	var cands []*Routine
 	for _, r := range rs.byKey {
 		if r.DBOid != db {
 			continue
 		}
 		// Name must match
-		if !strings.EqualFold(r.Name, name.Name) {
+		if r.Name != name.Name {
 			continue
 		}
-		if name.Schema != "" && !strings.EqualFold(r.Schema, name.Schema) {
+		if schema != "" && r.Schema != schema || schema == "" && !r.anywhere() {
 			continue
 		}
 		// Full arg count must match (including OUT params)
@@ -1304,6 +1356,162 @@ func (rs *Routines) LookupDropCandidates(name parser.ObjectName, args []parser.F
 	return cands
 }
 
+// CompositeColumns lists the fields of a composite type: CREATE TYPE ... AS (...),
+// or the row type of a table or view. A domain has those of its base type.
+func CompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
+	if cols, ok := OwnCompositeColumns(cat, typ); ok || cat == nil || typ.IsArray || typ.Name == "" {
+		return cols, ok
+	}
+	im := BaseInMemory(cat)
+	if im == nil {
+		return nil, false
+	}
+	if _, ok := BuiltinTypeOIDByFormatName(typ.Name); ok {
+		return nil, false
+	}
+	if d, ok := im.LookupDomain(typ.Name); ok && !d.Base.IsArray && d.Base.Name != typ.Name {
+		return CompositeColumns(cat, d.Base)
+	}
+	return nil, false
+}
+
+// OwnCompositeColumns is CompositeColumns for a composite type itself, not for a domain.
+func OwnCompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
+	if cat == nil || typ.IsArray || typ.Name == "" {
+		return nil, false
+	}
+	if typ.RowTypeOID != 0 {
+		if im := BaseInMemory(cat); im != nil {
+			if tbl, _, ok := im.LookupTableByRowTypeOID(typ.RowTypeOID); ok {
+				return tbl.Columns, true
+			}
+		}
+	}
+	name := typ.Name
+	if fs := cat.LookupCompositeTypeFields(name); len(fs) > 0 {
+		cols := make([]Column, len(fs))
+		for i, f := range fs {
+			cols[i] = Column{Name: f.Name, Type: compositeColumnType(cat, f.ColType), Ordinal: i}
+		}
+		return cols, true
+	}
+	rel := parser.ObjectName{Name: name}
+	if schema, bare, ok := strings.Cut(typ.Name, "."); ok {
+		rel = parser.ObjectName{Schema: schema, Name: bare}
+	}
+	if tbl, ok := cat.LookupTable(rel); ok && tbl != nil {
+		return tbl.Columns, true
+	}
+	if rel.Schema != "" { // the registry of CREATE TYPE has names without a schema
+		if fs := cat.LookupCompositeTypeFields(rel.Name); len(fs) > 0 {
+			return OwnCompositeColumns(cat, Type{Name: rel.Name})
+		}
+	}
+	return nil, false
+}
+
+// compositeColumnType is CompositeFieldType with the schema of a domain, since two
+// schemas can have one of the same name.
+func compositeColumnType(cat Catalog, colType string) Type {
+	t := CompositeFieldType(colType)
+	name, _, _ := strings.Cut(colType, "[")
+	name, _, _ = strings.Cut(name, "(")
+	if !strings.Contains(name, ".") {
+		return t
+	}
+	name = strings.ReplaceAll(strings.TrimSpace(name), " . ", ".")
+	if im := BaseInMemory(cat); im != nil {
+		if d, ok := im.LookupDomain(name, databaseOf(cat)); ok {
+			t.Name = im.DomainReference(d)
+		}
+	}
+	return t
+}
+
+func databaseOf(cat Catalog) uint32 {
+	if sp, ok := cat.(*SearchPathCatalog); ok {
+		return NamespaceDBOid(sp.DBOid)
+	}
+	return DefaultDBOid
+}
+
+// DomainBase is the type under t if t is a domain, else t.
+func DomainBase(cat Catalog, t Type) Type {
+	if im := BaseInMemory(cat); im != nil && !t.IsArray {
+		if base, ok := im.DomainBaseType(t.Name, databaseOf(cat)); ok {
+			return base
+		}
+	}
+	return t
+}
+
+// CompositeFieldType converts a CompositeField.ColType string (parser tokens
+// joined by spaces: "integer", "numeric ( 10 , 2 )", "text [ ]") into a
+// catalog type: the base name, single-spaced, plus the modifiers and the array flag.
+func CompositeFieldType(colType string) Type {
+	s := strings.TrimSpace(colType)
+	isArray := false
+	if i := strings.IndexByte(s, '['); i >= 0 {
+		isArray = true
+		s = s[:i]
+	}
+	var args []int64
+	if i := strings.IndexByte(s, '('); i >= 0 {
+		mods, _, _ := strings.Cut(s[i+1:], ")")
+		for _, m := range strings.Split(mods, ",") {
+			if n, err := strconv.ParseInt(strings.TrimSpace(m), 10, 64); err == nil {
+				args = append(args, n)
+			}
+		}
+		s = s[:i]
+	}
+	// A schema-qualified field type ("public . tst_comp_basic_t", as the
+	// parser joins the tokens) names the type by its bare name for the
+	// lookups below — the sibling of the executor's
+	// compositeFieldBaseTypeName. Without it `((a).a).a` on a nested
+	// composite field was 42809 "… which is not a composite type"
+	// (subscription/t/002_types.pl, M0149-0046j).
+	if i := strings.LastIndexByte(s, '.'); i >= 0 {
+		s = s[i+1:]
+	}
+	return Type{Name: strings.Join(strings.Fields(s), " "), Args: args, IsArray: isArray}
+}
+
+// routineRow is the columns of the composite type that r returns, nil if it returns
+// none. out are its output parameters.
+func routineRow(cat Catalog, r *Routine, out []Column) []Column {
+	t := r.ReturnType
+	if len(out) > 1 {
+		return nil
+	} else if len(out) == 1 {
+		t = out[0].Type
+	}
+	return RowTypeColumns(cat, t)
+}
+
+// RowTypeColumns is CompositeColumns for a type that may be a built-in one, of which
+// a table can have the name.
+func RowTypeColumns(cat Catalog, t Type) []Column {
+	// TypeNameToOID gives text for a name it does not know.
+	if name := t.Name; name == "" || name == "text" || name == "record" || TypeNameToOID(name) != OIDText {
+		return nil
+	}
+	comp, _ := CompositeColumns(cat, t)
+	return comp
+}
+
+// RoutineReturnsRow reports that a value of r is a row, whose fields are the columns
+// of RoutineResultColumns, also if there is only one.
+func RoutineReturnsRow(cat Catalog, r *Routine) bool {
+	var out []Column
+	for i, mode := range r.ArgModes {
+		if (mode == "o" || mode == "b") && i < len(r.ArgTypes) {
+			out = append(out, Column{Type: r.ArgTypes[i]})
+		}
+	}
+	return len(out) > 1 || len(routineRow(cat, r, out)) > 0
+}
+
 // RoutineResultColumns lists the columns a FROM-clause call of r produces —
 // get_expr_result_type / get_func_result_type (funcapi.c) as
 // transformRangeFunction (parse_clause.c) uses them: one column per output
@@ -1312,6 +1520,9 @@ func (rs *Routines) LookupDropCandidates(name parser.ObjectName, args []parser.F
 // type named alias. colAliases rename positionally. The planner's
 // FROM-function binding and the parse analyzer's scope both use it, so the
 // two agree on the names a query may reference (M0146-0165).
+//
+// An output parameter that is alone and has a composite type is the result itself,
+// so its columns are the function's.
 func RoutineResultColumns(cat Catalog, r *Routine, alias string, colAliases []string) []Column {
 	// If the routine has OUT parameters, expand them as separate columns
 	// (matches PostgreSQL's treatment of SETOF record functions with named
@@ -1333,6 +1544,12 @@ func RoutineResultColumns(cat Catalog, r *Routine, alias string, colAliases []st
 			outCols = append(outCols, Column{Name: name, Type: typ, Ordinal: len(outCols)})
 		}
 	}
+	if comp := routineRow(cat, r, outCols); comp != nil {
+		outCols = slices.Clone(comp)
+		for i := range outCols {
+			outCols[i].Ordinal = i
+		}
+	}
 	if len(outCols) > 0 {
 		for i := range outCols {
 			if i < len(colAliases) {
@@ -1344,18 +1561,6 @@ func RoutineResultColumns(cat Catalog, r *Routine, alias string, colAliases []st
 	retTypeName := r.ReturnType.Name
 	if retTypeName == "" {
 		retTypeName = "text"
-	}
-	// If the return type is a composite (table) type, expand its columns.
-	if compTbl, ok := cat.LookupTable(parser.ObjectName{Name: retTypeName}); ok && len(compTbl.Columns) > 0 {
-		compositeCols := make([]Column, len(compTbl.Columns))
-		copy(compositeCols, compTbl.Columns)
-		for i := range compositeCols {
-			compositeCols[i].Ordinal = i
-			if i < len(colAliases) {
-				compositeCols[i].Name = colAliases[i]
-			}
-		}
-		return compositeCols
 	}
 	colName := alias
 	if len(colAliases) > 0 {

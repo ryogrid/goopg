@@ -312,7 +312,7 @@ func (t *TestDecoding) tuple(b *strings.Builder, rel *RelationDef, raw []byte, s
 // embedded quotes doubled (standard_conforming_strings on).
 func printLiteral(b *strings.Builder, t catalog.Type, s string) {
 	if !t.IsArray {
-		switch strings.ToLower(t.Name) {
+		switch t.Name {
 		case "int2", "smallint", "int4", "int", "integer", "int8", "bigint", "oid",
 			"float4", "real", "float8", "double precision", "numeric", "decimal":
 			b.WriteString(s)
@@ -359,7 +359,7 @@ func qualifiedName(rel *RelationDef) string {
 // a catalog's do not. Unlike pgoutput, test_decoding has no publication
 // check, so a materialized view's heap writes are printed too.
 func relationIsLogicallyLogged(rel *RelationDef) bool {
-	switch strings.ToLower(rel.Schema) {
+	switch rel.Schema {
 	case "pg_catalog", "information_schema", "pg_toast":
 		return false
 	}

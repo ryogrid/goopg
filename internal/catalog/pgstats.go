@@ -4,6 +4,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 )
 
 // PGStatsRowsForDBOid builds the pg_stats view row set for the tables in the
@@ -50,9 +51,23 @@ func (c *InMemory) PGStatsRowsForDBOid(dbOid uint32) [][]string {
 	}
 	sort.Strings(keys)
 
-	out := make([][]string, 0, len(keys))
+	relations := make([]*Table, 0, len(keys))
 	for _, k := range keys {
-		t := c.ns(dbOid).tables[k]
+		relations = append(relations, c.ns(dbOid).tables[k])
+	}
+	// The statistics of index expressions stand under the index's name.
+	var indexes []*Table
+	for _, idx := range c.ns(dbOid).indexes {
+		if idx.KeyRelation != nil {
+			t := *idx.KeyRelation
+			t.Schema, t.Name = idx.Schema, idx.Name
+			indexes = append(indexes, &t)
+		}
+	}
+	slices.SortFunc(indexes, func(a, b *Table) int { return strings.Compare(a.Schema+"."+a.Name, b.Schema+"."+b.Name) })
+
+	out := make([][]string, 0, len(keys))
+	for _, t := range append(relations, indexes...) {
 		if t == nil || t.Stats == nil || len(t.Stats.Columns)+len(t.Stats.InhColumns) == 0 {
 			continue
 		}
@@ -73,6 +88,9 @@ func (c *InMemory) PGStatsRowsForDBOid(dbOid uint32) [][]string {
 			// NULL upstream and buildUserPGStatisticRow's caller writes no
 			// pg_statistic row, so pg_stats shows no row either.
 			if col.StatTarget != nil && *col.StatTarget == 0 {
+				continue
+			}
+			if !cs.Collected() {
 				continue
 			}
 
@@ -142,4 +160,10 @@ func (c *InMemory) PGStatsRowsForDBOid(dbOid uint32) [][]string {
 		}
 	}
 	return out
+}
+
+// Collected reports whether ANALYZE has seen the column: one that a column list
+// left out has all fields zero.
+func (s *ColumnStats) Collected() bool {
+	return s.NDistinct != 0 || s.NDistinctFrac != 0 || s.NullFrac != 0 || s.AvgWidth != 0 || len(s.MCV) > 0 || len(s.Histogram) > 0
 }

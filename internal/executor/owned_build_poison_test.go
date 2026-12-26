@@ -658,15 +658,13 @@ func TestOwnedBuildPoisonIdentityDecline(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// (c) Unknown-target fallback: the lateral outer statement's needed set is
-// unknown, so no outer build may narrow.
+// (c) LATERAL: what the body reads is known, so the outer builds narrow and
+// keep the columns that the body reads.
 // ---------------------------------------------------------------------------
 
-// TestOwnedBuildPoisonUnknownTargetFallback pins the unknown-target
-// fallback: a lateral rangevar declines the needed collector
-// (NeededColsKnown false), so the outer statement falls back
-// bit-identically — no narrowing Project outside the lateral body.
-func TestOwnedBuildPoisonUnknownTargetFallback(t *testing.T) {
+// TestOwnedBuildPoisonLateralKeepsWhatTheBodyReads: supplier keeps s_suppkey,
+// which only the LATERAL body reads.
+func TestOwnedBuildPoisonLateralKeepsWhatTheBodyReads(t *testing.T) {
 	plan := obpPlan(t, obpLateralCatalog(t), obpLateralSQL)
 	var unknown obpUnknown
 	lat := obpFindLateral(plan, &unknown)
@@ -676,11 +674,17 @@ func TestOwnedBuildPoisonUnknownTargetFallback(t *testing.T) {
 	}
 	outer := obpNarrowBuildsExcept(plan, lat.Right, &unknown)
 	obpNoUnknown(t, unknown)
-	if len(outer) != 0 {
-		for _, b := range outer {
-			t.Errorf("outer narrow build %v outside the lateral body; unknown outer targets must fall back",
-				obpProjectNames(b.proj))
+	supplier := false
+	for _, b := range outer {
+		if names := obpNameSet(b.proj); names["s_name"] {
+			supplier = true
+			if !names["s_suppkey"] {
+				t.Errorf("the build %v lacks s_suppkey", obpProjectNames(b.proj))
+			}
 		}
+	}
+	if !supplier {
+		t.Error("no narrow build of supplier")
 	}
 }
 

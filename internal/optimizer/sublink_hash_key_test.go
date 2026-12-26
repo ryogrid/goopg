@@ -35,7 +35,7 @@ func TestParamSubPlanEqualityIsAHashKey(t *testing.T) {
 	if ri.leftRelids != relsetOf(1) || ri.rightRelids != relsetOf(0) {
 		t.Fatalf("operand relids %#x / %#x, want partsupp / part", ri.leftRelids, ri.rightRelids)
 	}
-	keys, residual := splitJoinClauses(relsetOf(0), relsetOf(1), l.all)
+	keys, residual := splitJoinClauses(relsetOf(0), relsetOf(1), l.all, true)
 	if len(keys) != 1 || len(residual) != 0 {
 		t.Fatalf("split at part ⋈ partsupp: %d keys, %d residual; want the clause as the key", len(keys), len(residual))
 	}
@@ -53,17 +53,17 @@ func TestParamSubPlanEqualityIsAHashKey(t *testing.T) {
 		t.Errorf("mergeableKeys: %d keys, %d residual; want the SubPlan key demoted", len(mkeys), len(mres))
 	}
 	// ...as do the parameterised index probes.
-	if got := indexableJoinClausesFor(relsetOf(1), l.all); len(got) != 0 {
+	if got := indexableJoinClausesFor(relsetOf(1), l.all, nil); len(got) != 0 {
 		t.Errorf("indexableJoinClausesFor: %d clauses, want none for a SubPlan key", len(got))
 	}
 
 	// A SubPlan that still reads its outer row through OuterColumnRef (not
-	// lowered) stays a residual, as before.
+	// lowered) knows only the statement's row: no clause of a searched join.
 	raw := &SubqueryExpr{Plan: &Filter{Child: &SeqScan{}, Predicate: &BinaryOp{Op: parser.OpEq,
 		Left: &ColumnRef{Name: "ps_partkey", Index: 0}, Right: &OuterColumnRef{Name: "p_partkey", Index: 0, Level: 1}}}}
 	cross := &BinaryOp{Op: parser.OpEq, Left: supplycost, Right: &BinaryOp{Op: parser.OpAdd, Left: raw, Right: &ColumnRef{Name: "p_partkey", Index: 0}}}
-	if l2 := buildRestrictInfos([]Expr{cross}, 0, spans); len(l2.all) != 1 || l2.all[0].isEquijoin {
-		t.Errorf("unlowered sublink equality became an equijoin")
+	if l2 := buildRestrictInfos([]Expr{cross}, 0, spans); len(l2.all) != 0 {
+		t.Errorf("an unlowered sublink equality became a join clause")
 	}
 }
 
@@ -86,7 +86,7 @@ func TestHashKeySideReadsSubPlanArgs(t *testing.T) {
 		&BinaryOp{Op: parser.OpEq, Left: &ColumnRef{Name: "p_partkey", Index: 0}, Right: &ColumnRef{Name: "ps_partkey", Index: 2}},
 		&BinaryOp{Op: parser.OpEq, Left: supplycost, Right: sub},
 	})
-	pairs := splitAllEqualitiesForHash(pred, leftWidth)
+	pairs := splitAllEqualitiesForHash(pred, leftWidth, nil)
 	if len(pairs) != 2 || pairs[1].Left != sub || pairs[1].Right != supplycost {
 		t.Fatalf("key pairs %+v, want the SubPlan pair oriented SubPlan (left) = ps_supplycost (right)", pairs)
 	}

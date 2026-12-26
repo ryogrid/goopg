@@ -15,7 +15,10 @@ func AppendMembers(top *SetOp) []Node {
 }
 
 func appendMembers(p *SetOp, members []Node, inner []*SetOp) ([]Node, []*SetOp) {
-	for _, side := range [...]Node{p.Left, p.Right} {
+	for i, side := range [...]Node{p.Left, p.Right} {
+		if p.removed[i] {
+			continue
+		}
 		if l, ok := side.(*SetOp); ok && l.All && l.Op == parser.SetOpUnion &&
 			(len(l.MergeKeys) > 0) == (len(p.MergeKeys) > 0) {
 			members, inner = appendMembers(l, members, append(inner, l))
@@ -33,22 +36,13 @@ func markAsyncAppends(root Node, cat catalog.Catalog) {
 	var tops []*SetOp
 	below := map[*SetOp]bool{} // not to be marked
 	forEachPlanNodeDeep(root, func(n Node) {
-		if r, ok := n.(*Result); ok && r.OneTimeFilter != nil {
-			// goopg has one gating Result above the Append where PostgreSQL
-			// has one in each member.
-			child := r.Child
-			for f, ok := child.(*Filter); ok; f, ok = child.(*Filter) {
-				child = f.Child
-			}
-			if gated, ok := child.(*SetOp); ok {
-				below[gated] = true
-			}
-		}
 		so, ok := n.(*SetOp)
 		if !ok || !so.All || so.Op != parser.SetOpUnion || len(so.MergeKeys) > 0 || so.ParallelAware {
 			return
 		}
-		tops = append(tops, so)
+		if !so.ordered {
+			tops = append(tops, so)
+		}
 		_, inner := appendMembers(so, nil, nil)
 		for _, l := range inner {
 			below[l] = true

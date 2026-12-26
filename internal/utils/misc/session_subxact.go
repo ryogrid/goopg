@@ -68,6 +68,7 @@ func restoreLayer(layer map[string]string, key string, prior *string) {
 	} else {
 		layer[key] = *prior
 	}
+	noteChange()
 }
 
 func (x *gucSubxact) record(key string, p gucPrior) {

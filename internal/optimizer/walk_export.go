@@ -1,5 +1,7 @@
 package optimizer
 
+import "slices"
+
 // WalkPlanExprs invokes fn on every expression (recursively, via
 // WalkExprTree) attached to every plan node walkPlanExprs models.
 // Exported for the executor's SubPlan cacheability classifier
@@ -8,6 +10,12 @@ package optimizer
 // Note: fn does NOT descend into a sublink expression's inner Plan —
 // callers that need that recurse explicitly on the sublink node.
 func WalkPlanExprs(n Node, fn func(Expr)) { walkPlanExprs(n, fn) }
+
+// PlanChildren returns the child nodes of n.
+func PlanChildren(n Node) []Node {
+	kids, _ := planChildNodes(n)
+	return kids
+}
 
 // WalkPlanExprsDeep is WalkPlanExprs that also descends into every
 // sublink's inner Plan, at any depth. The executor's worker launch uses it
@@ -87,7 +95,8 @@ func CloneExprReplacingColumnRefs(e Expr, replace func(*ColumnRef) Expr) (Expr, 
 // qualifier). This is what keeps the walker-inventory gate
 // (exprwalk_inventory_test.go) from counting a new RC-1a site here.
 func ExprSubplans(e Expr) []Node {
-	slots, ok := exprChildSlots(e)
+	var buf [4]exprSlot
+	slots, ok := exprChildSlots(buf[:0], e)
 	if !ok {
 		return nil
 	}
@@ -141,33 +150,30 @@ type SublinkRef struct {
 // de-duplication. EXPLAIN's PG plan_id numbering reads the expression
 // (an EXISTS→ANY conversion takes two ids, M0146-0005bv).
 func NodeSublinks(n Node) []SublinkRef {
+	if v, ok := n.(*Values); ok && v.plain() {
+		return nil
+	}
 	exprs := nodeOwnExprs(n)
 	if len(exprs) == 0 {
 		return nil
 	}
 	var out []SublinkRef
-	seen := map[Node]struct{}{}
-	collect := func(sub Expr) {
-		for _, sp := range ExprSubplans(sub) {
-			if sp == nil {
-				continue
-			}
-			if _, ok := seen[sp]; ok {
-				continue
-			}
-			seen[sp] = struct{}{}
-			out = append(out, SublinkRef{Expr: sub, Plan: sp})
+	collect := func(sub Expr, plan Node) {
+		if !slices.ContainsFunc(out, func(r SublinkRef) bool { return r.Plan == plan }) {
+			out = append(out, SublinkRef{Expr: sub, Plan: plan})
 		}
 	}
 	for _, e := range exprs {
-		if e == nil {
-			continue
+		// Not walkExprTree first: its hand list stops at an IN list / `= ANY (…)`
+		// operand, which hid `k = ANY (ARRAY(SELECT …))`'s initplan from initplan
+		// placement, charging and plan_id numbering (M0122-0021).
+		if e != nil && !visitSublinks(e, collect) {
+			walkExprTree(e, func(sub Expr) {
+				for _, plan := range ExprSubplans(sub) {
+					collect(sub, plan)
+				}
+			})
 		}
-		// walkSameScopeExprs, not walkExprTree: the latter's hand list
-		// stops at an IN list / `= ANY (…)` operand, which hid
-		// `k = ANY (ARRAY(SELECT …))`'s initplan from initplan placement,
-		// charging and plan_id numbering (M0122-0021). seen de-duplicates.
-		walkSameScopeExprs(e, collect)
 	}
 	return out
 }
@@ -231,6 +237,8 @@ func nodeOwnExprs(n Node) []Expr {
 		if t.OneTimeFilter != nil {
 			exprs = append(exprs, t.OneTimeFilter)
 		}
+	case *ForeignScan:
+		exprs = append(exprs, t.FdwExprs...)
 	case *Filter:
 		if t.Predicate != nil {
 			exprs = append(exprs, t.Predicate)
@@ -296,6 +304,8 @@ func nodeOwnExprs(n Node) []Expr {
 			exprs = append(exprs, t.Cond)
 		}
 		exprs = append(exprs, t.BitmapQual...)
+	case *TidScan:
+		exprs = append(exprs, t.TidQuals...)
 	case *BitmapIndexScan:
 		if t.Key != nil {
 			exprs = append(exprs, t.Key)
@@ -350,8 +360,10 @@ func nodeOwnExprs(n Node) []Expr {
 			exprs = append(exprs, t.UsingPred)
 		}
 	case *Merge:
-		if t.On != nil {
-			exprs = append(exprs, t.On)
+		for _, e := range []Expr{t.On, t.TargetQual, t.ViewCheckQual} {
+			if e != nil {
+				exprs = append(exprs, e)
+			}
 		}
 		exprs = append(exprs, t.Returning...)
 		for _, c := range t.Clauses {

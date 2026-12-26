@@ -69,8 +69,10 @@ package optimizer
 // observer.
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -82,6 +84,8 @@ import (
 // at any depth: they are subscripts into THESE slices, whatever sub-problem is
 // being planned.
 type joinlistProblem struct {
+	// joinRels is the length of join_rel_list after the searches of the sub-lists.
+	joinRels int
 	// bindings / scans / relInfos are the three parallel per-FROM-item slices
 	// the pre-search pipeline already assembles (bushy.go:184-196) — the same
 	// trio `buildInitialRels` takes, in the same order a joinlist leaf's `rel`
@@ -94,12 +98,9 @@ type joinlistProblem struct {
 	// coordinates. Every problem filters it for itself; see the file header.
 	conjuncts []Expr
 
-	// pushedDownQuals are WHERE conjuncts, in binding coordinates, that
-	// reach the nullable sides of outer joins and can only be evaluated once
-	// every FROM item has been joined (M0146-0224). The root problem's full
-	// joinrel carries them as pushed-down restrictions; the plan still
-	// applies them in the Filter above the searched tree.
-	pushedDownQuals []Expr
+	// delayedQuals are the conditions above outer joins that read their
+	// nullable sides, in binding coordinates.
+	delayedQuals []delayedQual
 
 	// ojHeldQuals are outer-join ON conjuncts that reference only the join's
 	// preserved side (M0147-0053), each with the outer join's scope. They
@@ -113,6 +114,9 @@ type joinlistProblem struct {
 	// base restrictions, the product of their selectivities, by which the
 	// clause's own join selectivity is divided (M0146-0005 slice 4).
 	orClauseSelDivisor map[Expr]float64
+
+	// holderCols has a column of each relation that a PlaceHolder is computed from.
+	holderCols [][]int
 
 	// semiRHSOperand maps each equality the seam derived through a SEMI
 	// join's qual (M0146-0127, semiRHSImpliedEqualities) to its RHS-side
@@ -142,6 +146,8 @@ type joinlistProblem struct {
 	// `buildInitialRels` can store it on the search context. nil for
 	// inner-join-only FROM clauses. M0128-P1.2.
 	joinInfoList []*SpecialJoinInfo
+	// leafRanks is the place of each leaf in PostgreSQL's joinlist, nil for the same.
+	leafRanks []int
 
 	// tupleFraction is the query's `root->tuple_fraction`, applied to the
 	// TOP-level problem only (see makeRelFromJoinlist).
@@ -169,11 +175,14 @@ type joinlistProblem struct {
 	// querypathkeys.go) to `searchCtx`. It is a property of the STATEMENT,
 	// so every sub-problem of one statement shares it — the same rule
 	// neededCols follows.
-	queryPathkeys []PathKey
+	queryPathkeys    []PathKey
+	queryPathkeysCut bool
 	// groupPathkeys / distinctPathkeys carry `root->group_pathkeys` and
 	// `distinct_pathkeys` the same way (M0146-0223).
 	groupPathkeys    []PathKey
 	distinctPathkeys []PathKey
+	target           targetCost // of the topmost rel (scanJoinTarget)
+	selectColumns    []*parser.ColumnRef
 
 	// spineAbove reports that a pinned outer spine sits above this
 	// problem's tree: the spine's ON quals read the searched subtree's
@@ -188,9 +197,7 @@ type joinlistProblem struct {
 
 	// corrAbove reports that this problem's statement reads an outer query
 	// level (a current-scope OuterColumnRef in its WHERE or searched ON
-	// quals): post-hoc machinery above the tree reads body-local columns no
-	// statement-level collector can see — the unnest rewrite's decorrelated
-	// group keys and probe keys. Parent-aware narrowing is declined here
+	// quals). Parent-aware narrowing is declined here, see exprHasOuterRef
 	// (the Slice-2 arms still run). Set by the seam, which owns the
 	// resolved predicate; subquery interiors are stepped over, so only the
 	// body's own correlation declines it. Take2 P4-01 Slice 3.
@@ -229,6 +236,8 @@ type joinlistRel struct {
 	// that is the slice's gate. nil for a leaf item, which has no searched
 	// rel of its own.
 	rel *RelOptInfo
+	// partition makes the partitioning of rel for the enclosing problem.
+	partition func(s *searchCtx, rel *RelOptInfo, i int) *relPartition
 	// lo, hi is the half-open range of FROM items this rel covers. Contiguity
 	// is an invariant, checked where it is established.
 	lo, hi int
@@ -274,13 +283,13 @@ func planJoinlistSearch(jl joinlist, prob *joinlistProblem) (Node, *RelOptInfo, 
 	// nobody, taggable by nothing, and running the one-relation protocol on it
 	// panicked at plan time. Declining leaves it exactly as the short-circuit
 	// always left it.
-	// M0148-0001c3a10: a partitioned table's appendrel is searched too —
-	// set_append_rel_pathlist plans its partitions as child rels, and the
+	// M0148-0001c3a10: an appendrel is searched too —
+	// set_append_rel_pathlist plans its members as child rels, and the
 	// Append over their cheapest paths (index and bitmap included) must be
 	// able to win. SetOp embeds the searched-tree tag.
 	_, _, rebuildable := scanLeafFor(r.node)
 	if !rebuildable {
-		if so, _ := appendRelLeafNode(r.node); so != nil && so.partScheme != nil {
+		if so, _ := appendRelLeafNode(r.node); so != nil && (so.partScheme != nil || isInheritanceAppendRel(so) || r.info.appendrel) {
 			rebuildable = true
 		}
 	}
@@ -378,27 +387,6 @@ func makeRelFromJoinlist(jl joinlist, prob *joinlistProblem, tupleFraction float
 		switch {
 		case it.isLeaf():
 			r, err = prob.leafRel(it.rel)
-		case it.pinnedUnsearchable():
-			// M0127-P5.9-s: the search builds INNER joins for the types it has
-			// no jointype-aware producer for, so planning such a pinned outer
-			// subproblem would emit an inner join where the statement wrote an
-			// outer one and drop its unmatched rows. C-04a took LEFT out of
-			// that set — see `pinnedUnsearchable`. Upstream cannot reach
-			// this: its joinlist member IS the `JoinExpr`, and
-			// `make_rel_from_joinlist` hands a pinned one to
-			// `make_join_rel`/`join_is_legal`, which honour `jointype`.
-			//
-			// Refusing here is a decline of the whole statement, not of this
-			// item — `planJoinlistSearch`'s error makes the seam fall back to
-			// the syntactic tree (03 §4.2), which still carries the outer join
-			// on its own node. C-04c admitted the last positional shapes the
-			// peel could not lift out (below an inner link, non-first comma
-			// item), so what reaches this arm is a join type the search has no
-			// producer for — FULL — rather than a LEFT/RIGHT link in an
-			// awkward place.
-			return joinlistRel{}, fmt.Errorf(
-				"join search: joinlist item %d is a pinned %s join, which the search cannot rebuild",
-				i, joinTypeName(it.jointype))
 		default:
 			// C-04b, and it closes a hole C-04a opened: a pinned LEFT/RIGHT
 			// item — a link over a FULL pin; before take3 C-06 retired
@@ -466,7 +454,7 @@ func joinInfoListHas(list []*SpecialJoinInfo, sj *SpecialJoinInfo) bool {
 		return false
 	}
 	for _, x := range list {
-		if x == sj {
+		if x == sj || x != nil && x.grownFrom == sj {
 			return true
 		}
 	}
@@ -623,6 +611,15 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	itemSpans := make([]leafSpan, len(items))
 	for i, it := range items {
 		bindings[i], scans[i], infos[i] = it.binding, it.node, it.info
+		infos[i].trivialTarget = infos[i].localFilter == nil && trivialSubqueryTarget(scans[i], it.binding.alias, prob.selectColumns, prob.neededCols)
+		if sub, ok := scans[i].(*SubqueryScan); ok && infos[i].isSemiAntiSyntheticLeaf {
+			// Of the subquery of an IN or EXISTS only the join clauses read
+			// columns, and not the select list.
+			infos[i].trivialTarget = infos[i].localFilter == nil && !sub.resjunk && sub.appendRel == nil && len(sub.Output()) == 1
+		}
+		if infos[i].trivialTarget {
+			scans[i].(*SubqueryScan).trivial = true
+		}
 		sp, okSp := leafSpanWindow(prob.leafSpans, it.lo, it.hi)
 		if !okSp {
 			return joinlistRel{}, fmt.Errorf(
@@ -630,6 +627,22 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 				it.lo, it.hi)
 		}
 		itemSpans[i] = sp
+	}
+	for i := range infos {
+		if infos[i].lateral == 0 {
+			continue
+		}
+		var need RelSet
+		for k, it := range items {
+			if r := leafRangeRelSet(it.lo, it.hi); relsOverlap(infos[i].lateral, r) {
+				need |= RelSet(1) << uint(k)
+				infos[i].lateral &^= r
+			}
+		}
+		if infos[i].lateral != 0 {
+			return joinlistRel{}, errors.New("join search: a LATERAL leaf reads a relation outside its problem")
+		}
+		infos[i].lateral = need
 	}
 
 	// C-04a fix (Q72): `root->join_info_list` is written in STATEMENT-LEAF
@@ -655,7 +668,21 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	if err != nil {
 		return joinlistRel{}, err
 	}
-	hasForeign, err := s.sizeForeignRels(prob.cat, prob.queryPathkeys)
+	if prob.leafRanks != nil {
+		s.itemRank = make([]int, len(items))
+		for i, it := range items {
+			s.itemRank[i] = slices.Min(prob.leafRanks[it.lo:it.hi])
+		}
+	}
+	for i, it := range items {
+		// The joins above can still be offered to the wrapper of this one.
+		if it.rel != nil && it.rel.foreign != nil && it.rel.foreign.Join != nil {
+			s.findRel(RelSet(1) << uint(i)).foreign = it.rel.foreign
+		}
+		s.findRel(RelSet(1) << uint(i)).partItem = it.partition
+	}
+	s.conjuncts, s.joinRelsBefore = prob.conjuncts, prob.joinRels
+	hasForeign, err := s.sizeForeignRels(prob.cat)
 	if err != nil {
 		return joinlistRel{}, err
 	}
@@ -666,7 +693,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	for i, info := range infos {
 		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && info.sourceIdx >= 0 && info.table != nil {
 			baseRows[info.sourceIdx] = rel.Rows
-			baseVars[info.sourceIdx] = subproblemBaseVar{table: info.table, tuples: float64(info.baseRows), rows: rel.Rows}
+			baseVars[info.sourceIdx] = subproblemBaseVar{table: info.statistics(), tuples: float64(info.baseRows), rows: rel.Rows}
 		}
 		for k, v := range info.subproblemBaseRows {
 			baseRows[k] = v
@@ -683,44 +710,26 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// M0146-0027: the same item-coordinate windows, published for
 	// `usefulPathkeysForRelation`'s relidsOfExpr attribution.
 	s.itemSpans = itemSpans
+	for _, cols := range prob.holderCols {
+		if at := relsAt(cols, itemSpans); at != 0 {
+			s.holders = append(s.holders, at)
+		}
+	}
 	// `addParameterizedIndexPaths` reads `s.clauses`, and `joinSearch` sets it
 	// — so the list is published here, before the producers that consume it,
 	// and handed to `joinSearch` as well rather than left implicit.
 	// M0146-0200: an ANTI join's qual is never a class member (it is
 	// outerjoin-delayed in PG's distribute_qual_to_rels), so its RHS's
 	// clauses stay out of the equivalence classes.
-	s.clauses = buildRestrictInfosExcluding(prob.conjuncts, 0, itemSpans, antiRighthands(sjis))
+	s.clauses = buildRestrictInfosExcluding(prob.conjuncts, 0, itemSpans, antiRighthands(sjis), nullableSides(sjis)...)
+	s.clauses.dropVolatileKeys(prob.cat)
+	s.outsideKeys = outsideKeysOf(prob.conjuncts, itemSpans, prob.leafSpans)
 	s.clauses.appendOJHeld(prob.ojHeldQuals, itemSpans)
-	if hasForeign {
-		s.clauses.foreignClausePlaces(sjis, itemSpans)
+	s.clauses.placeHeldClauses(sjis, itemSpans)
+	s.clauses.appendDelayed(prob.delayedQuals, items, itemSpans)
+	for _, sj := range sjis {
+		s.clauses.dropEqualUniqueExprs(sj)
 	}
-	// M0146-0224: the delayed WHERE conjuncts, on the root problem only —
-	// the joinrel of every FROM item is where check_outerjoin_delay places
-	// them. One that does not resolve to this problem's items is left to
-	// the Filter above, unpriced, as before.
-	if lo == 0 && hi == len(prob.bindings) && len(prob.pushedDownQuals) > 0 {
-		full := RelSet(1)<<uint(len(items)) - 1
-		var pushed []*restrictInfo
-		for _, q := range prob.pushedDownQuals {
-			relids, ok := relidsOfExpr(q, itemSpans)
-			if !ok || !relsSubset(relids, full) {
-				pushed = nil
-				break
-			}
-			pushed = append(pushed, &restrictInfo{clause: q, relids: full, ecID: noEquivClass, pushedDown: true})
-		}
-		if len(pushed) > 0 {
-			s.pushedDown, s.pushedDownRelids = pushed, full
-		}
-	}
-	// M0146-0022: one clause per equivalence class at an inner join, only
-	// where no special join can null-extend a class member. M0146-0128: a
-	// SEMI join null-extends nothing (PG's distribute_qual_to_rels makes its
-	// qual an ordinary class member), so a problem whose special joins are
-	// all SEMI reduces too. M0146-0200: nor does an ANTI join — its RHS is
-	// never visible above it and, with its qual kept out of the classes, is
-	// never a class member.
-	s.clauses.ecReduce = onlySemiOrAntiJoins(sjis)
 	s.orClauseSelDivisor = prob.orClauseSelDivisor
 	// M0146-0127: a clause derived through a semijoin's qual reads the RHS's
 	// columns, which exist only where the RHS is a whole join input.
@@ -728,16 +737,33 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		if rhs, derived := prob.semiRHSOperand[ri.clause]; derived {
 			if r, ok := relidsOfExpr(rhs, itemSpans); ok && r != 0 {
 				ri.onlyBesideRel = r
+				if li, rid, ok := ecEqualityIdents(ri.clause); ok {
+					if s.clauses.besidePairs == nil {
+						s.clauses.besidePairs = map[[2]columnIdent]*restrictInfo{}
+					}
+					s.clauses.besidePairs[orderedPair(li, rid)] = ri
+				}
+				for _, sj := range sjis {
+					if sj.Jointype == parser.JoinSemi && sj.SynRighthand == r {
+						ri.semiLeft = sj.MinLefthand
+					}
+				}
 				s.semiDerivedRHS |= r
 			}
 		}
 	}
 	// C-07: `root->query_pathkeys`, published beside the clause list because
 	// `hasUsefulPathkeys` reads both.
-	s.queryPathkeys = prob.queryPathkeys
+	s.queryPathkeys, s.queryPathkeysCut = prob.queryPathkeys, prob.queryPathkeysCut
+	if lo == 0 && hi == len(prob.bindings) {
+		s.queryPathkeys = s.pathkeyUsefulnessFor(RelSet(1)<<uint(s.nrels) - 1).dropRedundant(s.queryPathkeys)
+	} else {
+		s.partOfQuery = true
+	}
 	s.groupPathkeys, s.distinctPathkeys = prob.groupPathkeys, prob.distinctPathkeys
 	// M0146-0005b: set_cte_pathlist's converted pathkeys on the CTE-scan
 	// leaves, now that the clause list and query pathkeys it reads exist.
+	s.target = prob.target
 	s.addCTEScanPathkeys()
 	s.neededCols, s.neededColsKnown = prob.neededCols, prob.neededColsKnown
 	s.outputCols, s.outputColsKnown = prob.outputCols, prob.outputColsKnown
@@ -779,6 +805,8 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// already filed onto the leaf rel (jointreeappendrel.go). Inert on
 	// the legacy arm, which never sets the mark.
 	s.addAppendRelPartialPaths()
+	s.setBaseRelsConsiderStartup()
+	s.sizeForeignAppendRels(prob.cat)
 	if hasForeign {
 		if err := s.addForeignPaths(prob.cat); err != nil {
 			return joinlistRel{}, err
@@ -812,6 +840,9 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	//
 	// It runs before the level-2 search reads `CheapestTotal` (DESIGN.md §5;
 	// the GOOPG_GATHER_PATHS `off`/`top` arms were retired at M0147-0046).
+	if s.nrels == 1 {
+		s.applyScanJoinTarget(s.findRel(1))
+	}
 	s.addBaseRelGatherPaths()
 	// GEQO: when the query has >= geqo_threshold base relations and geqo is
 	// enabled, use the genetic query optimizer instead of the DP search.
@@ -828,11 +859,14 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 			if effort < 1 {
 				effort = 5
 			}
-			return geqoSearch(s, builder, effort)
+			p, err := geqoSearch(s, builder, effort)
+			prob.joinRels += s.nrels - 1
+			return p, err
 		}
 		if _, err := s.joinSearch(s.clauses, builder); err != nil {
 			return nil, err
 		}
+		prob.joinRels += s.joinRelCount()
 		return s.finalPath()
 	}()
 	if err != nil {
@@ -847,7 +881,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	for i := range items {
 		bit := RelSet(1) << uint(i)
 		for _, sj := range sjis {
-			if sj != nil && (sj.Jointype == parser.JoinSemi || sj.Jointype == parser.JoinAnti) &&
+			if sj.dropsInner() &&
 				sj.SynRighthand&bit != 0 {
 				semiAntiRHSItem[i] = true
 				break
@@ -881,7 +915,9 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 				return col, true
 			}
 			if !prob.neededColsKnown {
-				return SchemaColumn{}, false
+				// Below a star a join of partitions leaves out the tableoid
+				// (dropConstants).
+				return col, col.Name == "tableoid" && prob.neededCols[neededBareStarOnlyKey] && !neededColumnNamedFor(prob.neededCols, "", "tableoid")
 			}
 			// M0146-0005bq-b: attributed to this leaf's alias, the same
 			// rule the index-only producer used to prune it — another
@@ -893,12 +929,15 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 				if qual == "" && id.table != nil {
 					qual = id.table.Name
 				}
+			} else if so, _ := appendRelLeafNode(scans[i]); so != nil && setOpExpandsTableHierarchy(so) {
+				qual = so.AppendRelName // childNeededColumns has the same name
 			}
 			if prob.outputColsKnown && prob.outputCols != nil {
-				if neededColumnNamedFor(prob.outputCols, qual, col.Name) {
-					return SchemaColumn{}, false
+				// Either set can hold a name for the sake of another relation,
+				// so the column is read only if both have it.
+				if !neededColumnNamedFor(prob.outputCols, qual, col.Name) {
+					return col, true
 				}
-				return col, true
 			}
 			if neededColumnNamedFor(prob.neededCols, qual, col.Name) {
 				return SchemaColumn{}, false
@@ -907,10 +946,17 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		}
 		return SchemaColumn{}, false
 	}
+	if s.cp.enablePartitionwiseAggregate {
+		s.partitionOf(p.Rel) // of a single table; that of a join is known
+	}
 	node := createPlanAtSearchRootRange(p, base, width, fill)
 	// M0146-0148: the sub-problem's ordered runner-up paths, rebuilt on
 	// demand by the enclosing problem (baseRelInfo.subproblemAlts).
 	alts := func() []Node { return subproblemAltTrees(p, node, base, width, fill) }
+	var partition func(s *searchCtx, rel *RelOptInfo, i int) *relPartition
+	if len(items) > 1 && p.Rel != nil && p.Rel.part != nil {
+		partition = p.Rel.part.asItem(s, p.Rel, func(m *Path) Node { return buildSubproblemAltTree(m, base, width, fill) })
+	}
 	return joinlistRel{
 		// The hole-filler licenses a PADDED boundary slot for exactly the
 		// coordinates a narrowed leaf legitimately dropped. Take2 P4-01
@@ -931,6 +977,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		// this boundary performs (file header; ledgered).
 		binding: rangeBinding{offset: base},
 		info:    baseRelInfo{bindingIdx: -1, sourceIdx: -1, subproblemAlts: alts, subproblemBaseRows: baseRows, subproblemBaseVars: baseVars},
+		partition: partition,
 		lo:      lo,
 		hi:      hi,
 		// R21 slice 1: the chosen path's parent rel — the search's own
@@ -939,37 +986,31 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	}, nil
 }
 
-// onlySemiJoins reports whether every special join is a SEMI join — none can
-// null-extend an equivalence-class member (M0146-0128).
-// onlySemiOrAntiJoins reports whether every special join is SEMI or ANTI —
-// none of them null-extends a relation visible above it (M0146-0200).
-func onlySemiOrAntiJoins(sjis []*SpecialJoinInfo) bool {
-	for _, sj := range sjis {
-		if sj == nil || (sj.Jointype != parser.JoinSemi && sj.Jointype != parser.JoinAnti) {
-			return false
-		}
-	}
-	return true
-}
-
 // antiRighthands is the union of the ANTI joins' syntactic right-hand sides.
 func antiRighthands(sjis []*SpecialJoinInfo) RelSet {
 	var r RelSet
 	for _, sj := range sjis {
-		if sj != nil && sj.Jointype == parser.JoinAnti {
+		if sj.dropsInner() && sj.Jointype == parser.JoinAnti {
 			r |= sj.SynRighthand
 		}
 	}
 	return r
 }
 
-func onlySemiJoins(sjis []*SpecialJoinInfo) bool {
+// nullableSides are the sides that the outer joins fill up with NULLs.
+func nullableSides(sjis []*SpecialJoinInfo) (sides []RelSet) {
 	for _, sj := range sjis {
-		if sj == nil || sj.Jointype != parser.JoinSemi {
-			return false
+		if sj == nil {
+			continue
+		}
+		if sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull || sj.NullsInner {
+			sides = append(sides, sj.SynRighthand)
+		}
+		if sj.Jointype == parser.JoinFull {
+			sides = append(sides, sj.SynLefthand)
 		}
 	}
-	return true
+	return sides
 }
 
 // maxSubproblemAlts bounds how many ordered runner-up trees a sub-problem

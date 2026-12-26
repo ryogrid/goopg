@@ -28,8 +28,16 @@ func TestApplyBinaryTupleColumns(t *testing.T) {
 func TestBinaryInputUnavailable(t *testing.T) {
 	ctx, _, cleanup := newStorageFixture(t)
 	defer cleanup()
-	if err := runDDL(t, ctx, "CREATE TYPE myvarchar"); err != nil {
-		t.Fatal(err)
+	for _, sql := range []string{
+		"CREATE TYPE myvarchar",
+		"CREATE FUNCTION myvarcharin(cstring) RETURNS myvarchar LANGUAGE internal IMMUTABLE AS 'varcharin'",
+		"CREATE FUNCTION myvarcharout(myvarchar) RETURNS cstring LANGUAGE internal IMMUTABLE AS 'varcharout'",
+		"CREATE FUNCTION myvarcharrecv(internal) RETURNS myvarchar LANGUAGE internal IMMUTABLE AS 'varcharrecv'",
+		"CREATE TYPE myvarchar (input = myvarcharin, output = myvarcharout)",
+	} {
+		if err := runDDL(t, ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
 	}
 	cols := []catalog.Column{{Name: "a", Type: catalog.Type{Name: "myvarchar"}}}
 	err := BinaryInputUnavailable(ctx.Catalog, cols, ctx.CurrentDatabaseOid)

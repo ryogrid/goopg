@@ -1,0 +1,23 @@
+-- Unique indexes over calls of functions: the check, ON CONFLICT, UPDATE and the messages.
+create function f(text) returns text immutable language plpgsql as 'begin return $1; end';
+create table a1(k text, v int); create unique index on a1(f(k)); insert into a1 values('a',1); insert into a1 values('a',1);
+create table a2(k text, v int); create unique index on a2((v+1)); insert into a2 values('a',1); insert into a2 values('a',1);
+create table a3(k text, v int); create unique index on a3(lower(k),(v+1)); insert into a3 values('a',1); insert into a3 values('a',1);
+create table a4(k text, v int); create unique index on a4(lower(k),v); insert into a4 values('a',1); insert into a4 values('a',1);
+create table a5(k text, v int); create unique index on a5(k,(v+1)); insert into a5 values('a',1); insert into a5 values('a',1);
+create table a6(k text, v int); create unique index on a6((v+1),(v+2)); insert into a6 values('a',1); insert into a6 values('a',1);
+create table a7(k text, v int); create unique index on a7(lower(k), upper(k)); insert into a7 values('a',1); insert into a7 values('a',1);
+create table a8(k text, v int); create unique index on a8(f(k), f(k)); insert into a8 values('a',1); insert into a8 values('a',1);
+create function g(text) returns text immutable language sql as 'select lower($1)';
+create table b1(id int primary key, k text, v int, z int); create unique index bi on b1(g(k), (v+1));
+insert into b1 values (1,'a',1,0),(2,'b',1,0),(3,'A',2,0);
+insert into b1 values (4,'A',1,0);
+update b1 set z=z+1; update b1 set z=z+1 where id=1; update b1 set v=v where id=2; update b1 set v=v+1;
+update b1 set k='A' where id=1; update b1 set k='B' where id=1; update b1 set k='b' where id=3;
+insert into b1 values (5,'q',1,0),(6,'Q',1,0);
+insert into b1 values (7,null,1,0),(8,null,1,0);
+insert into b1 values (9,'A',2,0) on conflict do nothing;
+begin; delete from b1 where id=1; insert into b1 values (10,'a',2,0); rollback; insert into b1 values (10,'a',2,0);
+delete from b1 where id=1; insert into b1 values (10,'a',2,0); select * from b1 order by id;
+create table b2(k text); insert into b2 values('x'),('X'); create unique index on b2(g(k)); delete from b2 where k='X'; create unique index on b2(g(k)); insert into b2 values('X');
+create table b3(k text); create index on b3(g(k)); insert into b3 values('x'),('X'); select * from b3 where g(k)='x';

@@ -43,9 +43,9 @@ func TestImplicitRowConstructor(t *testing.T) {
 	// `'(' a_expr ')' opt_indirection`); the implicit row `(a, b)` takes no
 	// indirection in PG either (implicit_row), so `(a, b).f1` stays an error.
 	assertParity(t, "SELECT (a).b FROM t")
+	assertParity(t, "SELECT (a, b) OVERLAPS (c, d)")
 	for _, q := range []string{
 		"SELECT (a, b).f1 FROM t",
-		"SELECT (a, b) OVERLAPS (c, d)",
 	} {
 		assertBothReject(t, q)
 	}
@@ -70,10 +70,10 @@ func TestWholeRowStarExpression(t *testing.T) {
 		"SELECT count(t.*) FROM t",
 		"SELECT n.* AS x FROM t n",
 		"SELECT * FROM t",
+		"SELECT (n).* FROM t n", // the planner expands it
 	} {
 		assertParity(t, q)
 	}
-	assertBothReject(t, "SELECT (n).* FROM t n")
 }
 
 // TestIdentitySequenceOptions pins `GENERATED ... AS IDENTITY (START WITH n

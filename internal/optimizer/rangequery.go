@@ -104,6 +104,7 @@ func rangeBoundOf(e Expr) (key string, isLo bool, col *ColumnRef, ok bool) {
 // estimate a non-Const), PG collapses it to DEFAULT_RANGE_INEQ_SEL 0.005
 // where two separate factors gave 0.111 (M0146-0184).
 func normalizeColumnPseudoConstRange(l, r Expr) (*ColumnRef, bool, bool) {
+	l, r = comparedOperand(l), comparedOperand(r)
 	if cr, ok := l.(*ColumnRef); ok && isRangePseudoConstant(r) {
 		return cr, false, true
 	}
@@ -180,6 +181,16 @@ func rangeVarKey(cr *ColumnRef) string {
 // bit-identical to the pre-B-05b one.
 func conjunctionSelectivity(conjuncts []Expr, child Node) float64 {
 	extSel, estimated := statextClauselistSelectivity(conjuncts, child)
+	bound := child
+	for i, c := range conjuncts {
+		if e, scan := bindExprKeys(c, child); scan != child {
+			if bound == child {
+				conjuncts = append([]Expr(nil), conjuncts...)
+			}
+			conjuncts[i], bound = e, scan // all have the same columns
+		}
+	}
+	child = bound
 	var groups []*rangeQueryClause
 	find := func(key string) *rangeQueryClause {
 		for _, g := range groups {

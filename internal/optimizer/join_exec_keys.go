@@ -42,9 +42,9 @@ type JoinExecKeys struct {
 	// per-column datumKey strings.
 	Int64Keys bool
 
-	// Desc marks the merge keys compared descending, aligned with Keys
-	// (ExecMergeKeyPlan only; nil is all ascending).
-	Desc []bool
+	// Order is the order of the merge keys, aligned with Keys; nil is all
+	// ascending, nulls last. ExecMergeKeyPlan only.
+	Order []MergeKeyOrder
 }
 
 // ExecHashKeyPlan derives the executor's key/residual split for this join.
@@ -87,11 +87,11 @@ func (n *Join) ExecHashKeyPlan() JoinExecKeys {
 	keys := make([]JoinKeyPair, 0, len(pairs))
 	safe := make([]JoinKeyPair, 0, len(pairs))
 	for i, p := range pairs {
-		hashSafe := n.pairIsHashSafe(p)
+		hashSafe := p.Enum || n.pairIsHashSafe(p)
 		if i == 0 || hashSafe {
 			keys = append(keys, p)
 		}
-		if hashSafe {
+		if hashSafe || i == 0 && n.sameKeyIsEqual(p) {
 			safe = append(safe, p)
 		}
 	}
@@ -128,10 +128,9 @@ func (n *Join) ExecHashKeyPlan() JoinExecKeys {
 // scalar type, with the machine-integer family treated as one — is exactly the
 // set for which `compareDatum` returns 0 iff the operator is true: numeric goes
 // through `numericCmp`, the int lane through `Int`, bytea through
-// `bytes.Compare`, timestamps through the `KindTime` arm. The types that would
-// break it (float's `-0.0`, bpchar's trailing spaces, arrays, composites) are
-// already excluded there for the identical reason, so a second whitelist would
-// be a second thing to keep in sync rather than a sharper rule.
+// `bytes.Compare`, timestamps through the `KindTime` arm. The types whose equal
+// values can have different hash keys (float's `-0.0`) compare as equal, so
+// that sameKeyIsEqual admits them here.
 //
 // `Int64Keys` is left false: it selects the hash path's fixed-width packing,
 // which has no analogue in a comparator-driven merge.
@@ -158,29 +157,41 @@ func (n *Join) ExecMergeKeyPlan() JoinExecKeys {
 	keys := make([]JoinKeyPair, 0, len(pairs))
 	safe := make([]JoinKeyPair, 0, len(pairs))
 	for i, p := range pairs {
-		mergeSafe := n.pairIsHashSafe(p)
-		if i == 0 || mergeSafe {
-			// Keys[0] leads unconditionally: it is the pair goopg has
-			// sorted on since M0003, and an exotic-typed lead key keeps
-			// its per-pair residual re-check exactly as today.
-			keys = append(keys, p)
-			// M0148-0001c3a3 slice 4: the key's merge direction.
-			if i < len(n.MergeKeyDesc) && n.MergeKeyDesc[i] {
-				if out.Desc == nil {
-					out.Desc = make([]bool, len(keys)-1, len(pairs))
-				}
-				out.Desc = append(out.Desc, true)
-			} else if out.Desc != nil {
-				out.Desc = append(out.Desc, false)
-			}
+		mergeSafe := p.Enum || n.pairIsHashSafe(p) || n.sameKeyIsEqual(p)
+		if i > 0 && !mergeSafe {
+			// The inputs have the order of all pairs: without this one, they have
+			// no order by those after it.
+			break
 		}
+		// Keys[0] leads unconditionally: an exotic-typed lead key keeps its
+		// per-pair residual re-check.
+		keys = append(keys, p)
 		if mergeSafe {
 			safe = append(safe, p)
 		}
 	}
 	out.Keys = keys
+	out.Order = n.MergeKeyOrders[:min(len(keys), len(n.MergeKeyOrders))]
 	out.Residual = n.residualExcluding(safe)
 	return out
+}
+
+// sameKeyIsEqual says that values with the same key are equal by the operator, so
+// that there is nothing left to check. Equal values can have different keys
+// (-0.0 and 0.0): that is no reason to check again a pair that is the key anyway.
+func (n *Join) sameKeyIsEqual(p JoinKeyPair) bool {
+	lt, lok := n.keyExprType(p.Left)
+	rt, rok := n.keyExprType(p.Right)
+	if !lok || !rok || lt.IsArray || rt.IsArray || !strings.EqualFold(lt.Name, rt.Name) {
+		return false
+	}
+	switch strings.ToLower(lt.Name) {
+	case "xid", "cid", "tid", "float4", "real", "float8", "double precision", "money",
+		"interval", "time", "time without time zone", "timetz", "time with time zone",
+		"inet", "cidr", "macaddr", "macaddr8":
+		return true
+	}
+	return false
 }
 
 // pairIsHashSafe reports whether folding this equi-pair into the hash key is
@@ -203,11 +214,29 @@ func (n *Join) pairIsHashSafe(p JoinKeyPair) bool {
 	if !lok || !rok || lt.IsArray || rt.IsArray {
 		return false
 	}
-	ln, rn := strings.ToLower(lt.Name), strings.ToLower(rt.Name)
+	ln, rn := lt.Name, rt.Name
 	if isMachineIntTypeName(ln) && isMachineIntTypeName(rn) {
 		return true
 	}
+	if isBlankPaddedType(lt) && isBlankPaddedType(rt) {
+		return true
+	}
 	return ln == rn && isHashSafeTypeName(ln)
+}
+
+func isBlankPaddedType(t catalog.Type) bool {
+	return t.Name == "bpchar" || t.Name == "character" || t.Name == "char" && len(t.Args) > 0
+}
+
+// unpadded casts an argument of type char(n) to the text that the function takes.
+func unpadded(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	if t := exprType(e); t.IsArray || !isBlankPaddedType(t) {
+		return e
+	}
+	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: "text", SourceType: "bpchar", Explicit: true}
 }
 
 // isHashSafeTypeName whitelists the types whose datumKey encoding is a
@@ -218,11 +247,9 @@ func (n *Join) pairIsHashSafe(p JoinKeyPair) bool {
 //
 //   - float4/float8: `-0.0 = 0.0` is true and NaN's behaviour is operator-
 //     specific, but their datumKey forms differ.
-//   - json, arrays, composites, ranges: no equality operator at all, or one
+//   - json, arrays, composites: no equality operator at all, or one
 //     that is structural rather than byte-wise.
 //   - domains: need base-type resolution first.
-//   - oid: unsigned in PG and its datum representation is not pinned yet
-//     (the same exclusion `isMachineIntTypeName` already makes).
 //
 // R50 Slice A admitted the bpchar family (`char`, `bpchar`,
 // `character` — one family under three display names, design
@@ -242,16 +269,16 @@ func (n *Join) pairIsHashSafe(p JoinKeyPair) bool {
 func isHashSafeTypeName(name string) bool {
 	switch name {
 	case "numeric", "decimal",
-		"text", "varchar", "character varying", "name",
+		"text", "varchar", "character varying", "name", "oid",
 		"char", "bpchar", "character",
 		"bool", "boolean",
 		"date",
 		"timestamp", "timestamp without time zone",
 		"timestamptz", "timestamp with time zone",
-		"bytea", "uuid":
+		"bytea", "uuid", "jsonb": // jsonb and ranges by their key image
 		return true
 	}
-	return false
+	return catalog.IsBuiltinRangeType(name)
 }
 
 // keyExprType resolves a key expression's static type in the MERGED

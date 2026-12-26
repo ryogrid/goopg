@@ -68,26 +68,10 @@ func noteNLIBuilt(route string, jt JoinType, probe string) {
 		route, nliCensusJoinTypeName(jt), probe)
 }
 
-// Sublink-planning routes, reported under the same env gate. The pinned-spine
-// route (`runJoinSearchBelowPinned`, predp.go) is the LEGACY answer to
-// pre-DP unnesting, and it is the only live caller of the splice/re-resolution
-// family — `spliceSearchedSpine`, `layoutPosMap`, `remapByPosMap`,
-// `remapOuterRefsInSubplan`, `remapSublinkOuterRefs`. M0145-0001 assigned that
-// family to M0145-0007 ("single lowering translates once"), so how often the
-// route fires is the same kind of question the NLI census answered: a family
-// with no live route retires at the cutover, one that still plans corpus
-// statements does not.
-//
-// M0145-0005 slice 7 retired the route on the JOINTREE arm — the planner's
-// S5a gate is `!jointree`-guarded, so `pinned-spine` can only fire on the
-// legacy pipeline now. A jointree statement whose pull-up declined every
-// sublink conjunct takes the single-pass Filter arm plus the post-hoc unnest
-// instead, and reports `jointree-posthoc`; the family itself stays until the
-// M0145-0008 cutover deletes the legacy pipeline wholesale.
+// How the sublinks of a statement are planned, reported under the same env gate.
 const (
-	spineRouteLegacy   = "pinned-spine"     // runJoinSearchBelowPinned + post-search splice (legacy arm only)
-	spineRouteJointree = "jointree-pullup"  // sublinks pulled into the IR before the search
-	spineRoutePosthoc  = "jointree-posthoc" // pull-up declined; post-search unnest pins the spine
+	spineRouteJointree = "jointree-pullup" // some are joins of the search
+	spineRouteKept     = "subplan"         // none is
 )
 
 // sublinkRouteCounts is noteSublinkRoute's test-visible twin: bumped on

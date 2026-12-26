@@ -1,0 +1,262 @@
+-- the forms of set-returning SQL functions in FROM
+create table t (id int primary key, a int, b text); insert into t select g, g % 10, 'x' || g from generate_series(1, 200) g; analyze t;
+CREATE TABLE
+INSERT 0 200
+ANALYZE
+create function ft(int) returns setof t language sql stable as 'select * from t where id = $1';
+CREATE FUNCTION
+create function fr() returns table (p int, q text) language sql stable as 'select t.id, t.b from t where id < 3';
+CREATE FUNCTION
+select * from fr() as r(k, l, m); select * from fr() with ordinality as r(k, l, m); select * from fr() with ordinality as r(k, l, m, n);
+ERROR:  table "r" has 2 columns available but 3 columns specified
+ k | l  | m 
+---+----+---
+ 1 | x1 | 1
+ 2 | x2 | 2
+(2 rows)
+
+ERROR:  table "r" has 3 columns available but 4 columns specified
+prepare p(int) as select * from ft($1); set plan_cache_mode = force_generic_plan; explain (costs off) execute p(9); execute p(9);
+PREPARE
+SET
+     QUERY PLAN      
+---------------------
+ Seq Scan on t
+   Filter: (id = $1)
+(2 rows)
+
+ id | a | b  
+----+---+----
+  9 | 9 | x9
+(1 row)
+
+create function fvc() returns setof varchar language sql stable as 'select b::varchar(2) from t where id = 100';
+CREATE FUNCTION
+create table c2 as select * from fvc(); select atttypmod from pg_attribute where attrelid = 'c2'::regclass and attnum = 1; select * from fvc();
+SELECT 1
+ atttypmod 
+-----------
+        -1
+(1 row)
+
+ fvc 
+-----
+ x1
+(1 row)
+
+create function fnum(numeric(3,1)) returns setof numeric language sql stable as 'select $1'; select * from fnum(1.234);
+CREATE FUNCTION
+ fnum  
+-------
+ 1.234
+(1 row)
+
+create function fpar(id int) returns setof int language sql stable as 'select fpar.id + t.id from t where t.id < 3'; select * from fpar(10);
+CREATE FUNCTION
+ fpar 
+------
+   11
+   12
+(2 rows)
+
+create function finout(inout x int, out y int) returns setof record language sql stable as 'select $1 + id, a from t where id < 3'; select y, x from finout(3) order by x;
+CREATE FUNCTION
+ y | x 
+---+---
+ 1 | 4
+ 2 | 5
+(2 rows)
+
+create function ford() returns setof int language sql stable as 'select id from t order by a, id limit 2'; select * from ford(); select * from ford(), ford() x(z);
+CREATE FUNCTION
+ ford 
+------
+   10
+   20
+(2 rows)
+
+ ford | z  
+------+----
+   10 | 10
+   10 | 20
+   20 | 10
+   20 | 20
+(4 rows)
+
+create function fdup() returns table (a int, b int) language sql stable as 'select id, id from t where id < 3'; select * from fdup() order by b desc;
+CREATE FUNCTION
+ a | b 
+---+---
+ 2 | 2
+ 1 | 1
+(2 rows)
+
+create function fgrp(int) returns table (a int, n bigint) language sql stable as 'select a, count(*) from t where id <= $1 group by 1 order by 1'; select * from fgrp(12) limit 3; select sum(n) from fgrp(12);
+CREATE FUNCTION
+ a | n 
+---+---
+ 0 | 1
+ 1 | 2
+ 2 | 2
+(3 rows)
+
+ sum 
+-----
+  12
+(1 row)
+
+create function fwin() returns table (i int, r bigint) language sql stable as 'select id, row_number() over (order by id desc) from t'; select * from fwin() where i = 200;
+CREATE FUNCTION
+  i  | r 
+-----+---
+ 200 | 1
+(1 row)
+
+create function fsub() returns setof int language sql stable as 'select id from t where a = (select max(a) from t t2) and id < 30'; select * from fsub() order by 1; select count(*) from t where id in (select * from fsub());
+CREATE FUNCTION
+ fsub 
+------
+    9
+   19
+   29
+(3 rows)
+
+ count 
+-------
+     3
+(1 row)
+
+create function fcte() returns setof int language sql stable as 'with q as (select id from t where id < 3) select id from q'; select * from fcte();
+CREATE FUNCTION
+ fcte 
+------
+    1
+    2
+(2 rows)
+
+create function fdist() returns setof int language sql stable as 'select distinct a from t'; select * from fdist() order by 1 limit 2;
+CREATE FUNCTION
+ fdist 
+-------
+     0
+     1
+(2 rows)
+
+create function fimm(int) returns setof int language sql immutable as 'select $1 union all select $1 + 1'; select * from fimm(1); explain (costs off) select * from fimm(1);
+CREATE FUNCTION
+ fimm 
+------
+    1
+    2
+(2 rows)
+
+  QUERY PLAN  
+--------------
+ Append
+   ->  Result
+   ->  Result
+(3 rows)
+
+create function fstar() returns setof t language sql stable as 'select t.* from t where id = 7'; select * from fstar(); select x.b, x from fstar() x;
+CREATE FUNCTION
+ id | a | b  
+----+---+----
+  7 | 7 | x7
+(1 row)
+
+ b  |    x     
+----+----------
+ x7 | (7,7,x7)
+(1 row)
+
+select a, (select string_agg(id::text, ',' order by id) from fcte() c(id)) from t where id = 1;
+ a | string_agg 
+---+------------
+ 1 | 1,2
+(1 row)
+
+create view v as select f.b, id from fstar() f where f.a = 7; select * from v; 
+CREATE VIEW
+ b  | id 
+----+----
+ x7 |  7
+(1 row)
+
+delete from t using fcte() c(i) where t.id = c.i returning t.id; insert into t select * from fr() as f(p, q), generate_series(1,1) on conflict do nothing;
+ id 
+----
+  1
+  2
+(2 rows)
+
+DELETE 2
+ERROR:  column "a" is of type integer but expression is of type text
+LINE 1: insert into t select * from fr() as f(p, q), generate_series...
+                             ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t select p + 1000, p, q from (select 1 p, 'z' q) x returning *;
+  id  | a | b 
+------+---+---
+ 1001 | 1 | z
+(1 row)
+
+INSERT 0 1
+begin; declare c cursor for select * from fstar(); fetch c; commit;
+BEGIN
+DECLARE CURSOR
+ id | a | b  
+----+---+----
+  7 | 7 | x7
+(1 row)
+
+COMMIT
+create function fpl() returns int language plpgsql as 'declare n int := 0; r record; begin for r in select * from fdist() loop n := n + r.fdist; end loop; return n; end'; select fpl();
+CREATE FUNCTION
+ fpl 
+-----
+  45
+(1 row)
+
+alter table t add column z int default 5; select * from fstar(); select * from ft(8);
+ALTER TABLE
+ id | a | b  | z 
+----+---+----+---
+  7 | 7 | x7 | 5
+(1 row)
+
+ id | a | b  | z 
+----+---+----+---
+  8 | 8 | x8 | 5
+(1 row)
+
+create temp table u (id int); insert into u values (1); create function fu() returns setof int language sql stable as 'select id from u'; select * from fu();
+CREATE TABLE
+INSERT 0 1
+CREATE FUNCTION
+ fu 
+----
+  1
+(1 row)
+
+create schema s; create table s.w (id int); insert into s.w values (42); create table w (id int); create function fw() returns setof int language sql stable as 'select id from w'; select * from fw(); set search_path = s, public; select * from fw();
+CREATE SCHEMA
+CREATE TABLE
+INSERT 0 1
+CREATE TABLE
+CREATE FUNCTION
+ fw 
+----
+(0 rows)
+
+SET
+ fw 
+----
+ 42
+(1 row)
+
+create or replace function public.fw() returns setof int language sql stable set search_path = public as 'select id from w'; select * from fw();
+CREATE FUNCTION
+ fw 
+----
+(0 rows)
+

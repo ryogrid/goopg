@@ -276,7 +276,7 @@ func TestToastRelationRenameViaAlter(t *testing.T) {
 
 	// regclass renders the renamed, schema-qualified index name.
 	rows = runQuery(t, ctx,
-		`SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = (SELECT oid::text FROM pg_class WHERE relname = 'reind_con_toast')`)
+		`SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = (SELECT oid FROM pg_class WHERE relname = 'reind_con_toast')`)
 	if len(rows) != 1 {
 		t.Fatalf("expected 1 row from the spec join, got %d", len(rows))
 	}

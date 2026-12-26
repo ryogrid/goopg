@@ -1,0 +1,363 @@
+Limit
+  ->  Nested Loop
+        ->  Index Scan using la_pkey on la
+              Filter: (x = 3)
+        ->  Aggregate
+              ->  Bitmap Heap Scan on lb
+                    Recheck Cond: (a = la.id)
+                    ->  Bitmap Index Scan on lb_a_idx
+                          Index Cond: (a = la.id)
+3|6
+13|6
+23|6
+33|6
+43|6
+Limit
+  ->  Incremental Sort
+        Sort Key: la.id, s.id
+        Presorted Key: la.id
+        ->  Nested Loop Left Join
+              ->  Index Scan using la_pkey on la
+                    Filter: (x = 3)
+              ->  Subquery Scan on s
+                    Filter: (s.id > 4400)
+                    ->  Limit
+                          ->  Sort
+                                Sort Key: lb.id
+                                ->  Bitmap Heap Scan on lb
+                                      Recheck Cond: (a = la.id)
+                                      ->  Bitmap Index Scan on lb_a_idx
+                                            Index Cond: (a = la.id)
+3|
+13|
+23|
+33|
+43|
+53|
+63|
+73|
+83|
+Incremental Sort
+  Sort Key: la.id, s.g
+  Presorted Key: la.id
+  ->  Nested Loop
+        ->  Index Scan using la_pkey on la
+              Index Cond: (id < 6)
+        ->  Function Scan on generate_series s
+1|1
+2|1
+2|2
+3|1
+3|2
+3|3
+4|1
+4|2
+4|3
+4|4
+5|1
+5|2
+5|3
+5|4
+5|5
+Aggregate
+  ->  Nested Loop
+        ->  Hash Join
+              Hash Cond: (la.id = lc.id)
+              ->  Seq Scan on la
+              ->  Hash
+                    ->  Seq Scan on lc
+        ->  Subquery Scan on s
+              Filter: (s.g > 3)
+              ->  Result
+192|5792
+500
+Sort
+  Sort Key: la.id
+  ->  Nested Loop
+        ->  Nested Loop
+              ->  Bitmap Heap Scan on la
+                    Recheck Cond: (id < 5)
+                    ->  Bitmap Index Scan on la_pkey
+                          Index Cond: (id < 5)
+              ->  Aggregate
+                    ->  Index Only Scan using lb_a_idx on lb
+                          Index Cond: (a = la.id)
+        ->  Result
+1|10|11
+2|10|12
+3|10|13
+4|10|14
+40
+Index Scan using la_pkey on la
+  Index Cond: (id < 8)
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop
+                ->  Seq Scan on lc
+                      Filter: (b = la.x)
+                ->  Aggregate
+                      ->  Bitmap Heap Scan on lb
+                            Recheck Cond: (a = lc.id)
+                            Filter: (z < la.x)
+                            ->  Bitmap Index Scan on lb_a_idx
+                                  Index Cond: (a = lc.id)
+1|0
+2|4
+3|8
+4|12
+5|16
+6|20
+7|24
+1
+2
+3
+4
+5
+1703
+5196
+500
+200
+6
+7
+8
+9
+16
+17
+18
+19
+26
+27
+28
+29
+36
+37
+38
+39
+46
+47
+48
+49
+56
+57
+58
+59
+66
+67
+68
+69
+76
+77
+78
+79
+86
+87
+88
+89
+96
+97
+98
+99
+106
+107
+108
+109
+116
+117
+118
+119
+126
+127
+128
+129
+136
+137
+138
+139
+146
+147
+148
+149
+156
+157
+158
+159
+166
+167
+168
+169
+176
+177
+178
+179
+186
+187
+188
+189
+196
+197
+198
+199
+206
+207
+208
+209
+216
+217
+218
+219
+226
+227
+228
+229
+236
+237
+238
+239
+246
+247
+248
+249
+256
+257
+258
+259
+266
+267
+268
+269
+276
+277
+278
+279
+286
+287
+288
+289
+296
+297
+298
+299
+306
+307
+308
+309
+316
+317
+318
+319
+326
+327
+328
+329
+336
+337
+338
+339
+346
+347
+348
+349
+356
+357
+358
+359
+366
+367
+368
+369
+376
+377
+378
+379
+386
+387
+388
+389
+396
+397
+398
+399
+406
+407
+408
+409
+416
+417
+418
+419
+426
+427
+428
+429
+436
+437
+438
+439
+446
+447
+448
+449
+456
+457
+458
+459
+466
+467
+468
+469
+476
+477
+478
+479
+486
+487
+488
+489
+496
+497
+498
+499
+1|10
+2|10
+3|10
+4|10
+Index Only Scan using la_pkey on la
+  Index Cond: (id < 4)
+  SubPlan 1
+    ->  Group
+          ->  Index Only Scan using lb_a_idx on lb
+                Index Cond: (a = la.id)
+1|1
+2|2
+3|3
+Index Only Scan using la_pkey on la
+  Index Cond: (id < 4)
+  SubPlan 1
+    ->  GroupAggregate
+          ->  Bitmap Heap Scan on lb
+                Recheck Cond: (a = la.id)
+                ->  Bitmap Index Scan on lb_a_idx
+                      Index Cond: (a = la.id)
+1|32
+2|26
+3|29
+1|1|6
+1|1|5
+2|2|6
+2|2|5
+3|3|6
+3|3|5
+1|1|6
+1|1|5
+2|2|6
+2|2|5
+3|3|6
+3|3|5
+1|1
+2|2
+3|3
+5
+Sort
+  Sort Key: a
+  ->  Seq Scan on lb
+        Filter: ((a)::double precision = '5'::double precision)

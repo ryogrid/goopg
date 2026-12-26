@@ -1,0 +1,374 @@
+tgrelid|tgname|clone|tgenabled|tgnargs|tgtype
+p|ta|f|O|0|29
+p|tb|f|O|2|31
+p|ts|f|O|0|28
+p|tw|f|O|0|17
+p1|ta|t|O|0|29
+p1|tb|t|O|2|31
+p1|tw|t|O|0|17
+p2|own|f|O|0|7
+p2|ta|t|O|0|29
+p2|tb|t|O|2|31
+p2|tw|t|O|0|17
+p3|ta|t|O|0|29
+p3|tb|t|O|2|31
+p3|tw|t|O|0|17
+p31|ta|t|O|0|29
+p31|tb|t|O|2|31
+p31|tw|t|O|0|17
+p3d|ta|t|O|0|29
+p3d|tb|t|O|2|31
+p3d|tw|t|O|0|17
+pd|ta|t|O|0|29
+pd|tb|t|O|2|31
+pd|tw|t|O|0|17
+(23 rows)
+NOTICE:  tb BEFORE INSERT on p1 (ROW) old=<NULL> new=(1,a,1)
+NOTICE:  own BEFORE INSERT on p2 (ROW) old=<NULL> new=(1,b,2)
+NOTICE:  tb BEFORE INSERT on p2 (ROW) old=<NULL> new=(1,b,2)
+NOTICE:  tb BEFORE INSERT on p31 (ROW) old=<NULL> new=(3,c,1)
+NOTICE:  tb BEFORE INSERT on p3d (ROW) old=<NULL> new=(2,d,3)
+NOTICE:  tb BEFORE INSERT on pd (ROW) old=<NULL> new=(e,9,1)
+NOTICE:  ta AFTER INSERT on p1 (ROW) old=<NULL> new=(1,a,1)
+NOTICE:  ta AFTER INSERT on p2 (ROW) old=<NULL> new=(1,b,2)
+NOTICE:  ta AFTER INSERT on p31 (ROW) old=<NULL> new=(3,c,1)
+NOTICE:  ta AFTER INSERT on p3d (ROW) old=<NULL> new=(2,d,3)
+NOTICE:  ta AFTER INSERT on pd (ROW) old=<NULL> new=(e,9,1)
+NOTICE:  ts AFTER INSERT on p (STATEMENT) old=<NULL> new=<NULL>
+NOTICE:  own BEFORE INSERT on p2 (ROW) old=<NULL> new=(5,direct,2)
+NOTICE:  tb BEFORE INSERT on p2 (ROW) old=<NULL> new=(5,direct,2)
+NOTICE:  ta AFTER INSERT on p2 (ROW) old=<NULL> new=(5,direct,2)
+NOTICE:  tb BEFORE INSERT on p31 (ROW) old=<NULL> new=(3,via3,1)
+NOTICE:  ta AFTER INSERT on p31 (ROW) old=<NULL> new=(3,via3,1)
+NOTICE:  tb BEFORE UPDATE on p1 (ROW) old=(1,a,1) new=(1,a!,1)
+NOTICE:  tb BEFORE UPDATE on p2 (ROW) old=(1,b,2) new=(1,b!,2)
+NOTICE:  tb BEFORE UPDATE on p2 (ROW) old=(5,direct,2) new=(5,direct!,2)
+NOTICE:  ta AFTER UPDATE on p1 (ROW) old=(1,a,1) new=(1,a!,1)
+NOTICE:  tw AFTER UPDATE on p1 (ROW) old=(1,a,1) new=(1,a!,1)
+NOTICE:  ta AFTER UPDATE on p2 (ROW) old=(1,b,2) new=(1,b!,2)
+NOTICE:  tw AFTER UPDATE on p2 (ROW) old=(1,b,2) new=(1,b!,2)
+NOTICE:  ta AFTER UPDATE on p2 (ROW) old=(5,direct,2) new=(5,direct!,2)
+NOTICE:  tw AFTER UPDATE on p2 (ROW) old=(5,direct,2) new=(5,direct!,2)
+NOTICE:  ts AFTER UPDATE on p (STATEMENT) old=<NULL> new=<NULL>
+NOTICE:  tb BEFORE UPDATE on p1 (ROW) old=(1,a!,1) new=(2,a!,1)
+NOTICE:  tb BEFORE DELETE on p1 (ROW) old=(1,a!,1) new=<NULL>
+NOTICE:  own BEFORE INSERT on p2 (ROW) old=<NULL> new=(1,a!,2)
+NOTICE:  tb BEFORE INSERT on p2 (ROW) old=<NULL> new=(1,a!,2)
+NOTICE:  ta AFTER DELETE on p1 (ROW) old=(1,a!,1) new=<NULL>
+NOTICE:  ta AFTER INSERT on p2 (ROW) old=<NULL> new=(1,a!,2)
+NOTICE:  ts AFTER UPDATE on p (STATEMENT) old=<NULL> new=<NULL>
+NOTICE:  tb BEFORE UPDATE on p31 (ROW) old=(3,c,1) new=(3,c,2)
+NOTICE:  tb BEFORE DELETE on p31 (ROW) old=(3,c,1) new=<NULL>
+NOTICE:  tb BEFORE INSERT on p3d (ROW) old=<NULL> new=(2,c,3)
+NOTICE:  tb BEFORE UPDATE on p31 (ROW) old=(3,via3,1) new=(3,via3,2)
+NOTICE:  tb BEFORE DELETE on p31 (ROW) old=(3,via3,1) new=<NULL>
+NOTICE:  tb BEFORE INSERT on p3d (ROW) old=<NULL> new=(2,via3,3)
+NOTICE:  tb BEFORE UPDATE on p3d (ROW) old=(2,d,3) new=(3,d,3)
+NOTICE:  ta AFTER DELETE on p31 (ROW) old=(3,c,1) new=<NULL>
+NOTICE:  ta AFTER INSERT on p3d (ROW) old=<NULL> new=(2,c,3)
+NOTICE:  ta AFTER DELETE on p31 (ROW) old=(3,via3,1) new=<NULL>
+NOTICE:  ta AFTER INSERT on p3d (ROW) old=<NULL> new=(2,via3,3)
+NOTICE:  ta AFTER UPDATE on p3d (ROW) old=(2,d,3) new=(3,d,3)
+NOTICE:  ts AFTER UPDATE on p (STATEMENT) old=<NULL> new=<NULL>
+NOTICE:  tb BEFORE DELETE on p3d (ROW) old=(2,c,3) new=<NULL>
+NOTICE:  tb BEFORE DELETE on p3d (ROW) old=(2,via3,3) new=<NULL>
+NOTICE:  tb BEFORE DELETE on p3d (ROW) old=(3,d,3) new=<NULL>
+NOTICE:  ta AFTER DELETE on p3d (ROW) old=(2,c,3) new=<NULL>
+NOTICE:  ta AFTER DELETE on p3d (ROW) old=(2,via3,3) new=<NULL>
+NOTICE:  ta AFTER DELETE on p3d (ROW) old=(3,d,3) new=<NULL>
+NOTICE:  ts AFTER DELETE on p (STATEMENT) old=<NULL> new=<NULL>
+NOTICE:  tb BEFORE INSERT on p1 (ROW) old=<NULL> new=(1,z,1)
+NOTICE:  ta AFTER INSERT on p1 (ROW) old=<NULL> new=(1,z,1)
+NOTICE:  ts AFTER INSERT on p (STATEMENT) old=<NULL> new=<NULL>
+NOTICE:  tb BEFORE UPDATE on p1 (ROW) old=(1,z,1) new=(1,m,1)
+NOTICE:  own BEFORE INSERT on p2 (ROW) old=<NULL> new=(5,n,2)
+NOTICE:  tb BEFORE INSERT on p2 (ROW) old=<NULL> new=(5,n,2)
+NOTICE:  ta AFTER UPDATE on p1 (ROW) old=(1,z,1) new=(1,m,1)
+NOTICE:  tw AFTER UPDATE on p1 (ROW) old=(1,z,1) new=(1,m,1)
+NOTICE:  ta AFTER INSERT on p2 (ROW) old=<NULL> new=(5,n,2)
+NOTICE:  ts AFTER UPDATE on p (STATEMENT) old=<NULL> new=<NULL>
+NOTICE:  ts AFTER INSERT on p (STATEMENT) old=<NULL> new=<NULL>
+NOTICE:  tb BEFORE INSERT on p1 (ROW) old=<NULL> new=(1,copy,1)
+NOTICE:  tb BEFORE INSERT on p3d (ROW) old=<NULL> new=(7,copy,3)
+NOTICE:  ta AFTER INSERT on p1 (ROW) old=<NULL> new=(1,copy,1)
+NOTICE:  ta AFTER INSERT on p3d (ROW) old=<NULL> new=(7,copy,3)
+NOTICE:  ts AFTER INSERT on p (STATEMENT) old=<NULL> new=<NULL>
+ERROR:  cannot drop trigger tb on table p1 because trigger tb on table p requires it
+HINT:  You can drop trigger tb on table p instead.
+ERROR:  cannot drop trigger tb on table p31 because trigger tb on table p3 requires it
+HINT:  You can drop trigger tb on table p3 instead.
+tgrelid|tgenabled
+p|O
+p1|D
+p2|O
+p3|O
+p31|O
+p3d|O
+pd|O
+(7 rows)
+tgrelid|tgenabled
+p|D
+p1|D
+p2|D
+p3|D
+p31|D
+p3d|D
+pd|D
+(7 rows)
+tgrelid|tgenabled
+p|O
+p1|D
+p2|D
+p3|D
+p31|D
+p3d|D
+pd|D
+(7 rows)
+tgrelid|tgname|tgenabled
+p|ta|O
+p|tb|O
+p|ts|O
+p|tw|O
+p1|ta|O
+p1|tb|O
+p1|tw|O
+p2|own|O
+p2|ta|O
+p2|tb|O
+p2|tw|O
+p3|ta|O
+p3|tb|O
+p3|tw|O
+p31|ta|O
+p31|tb|O
+p31|tw|O
+p3d|ta|O
+p3d|tb|O
+p3d|tw|O
+pd|ta|O
+pd|tb|O
+pd|tw|O
+(23 rows)
+ERROR:  cannot rename trigger "tb" on table "p1"
+HINT:  Rename the trigger on the partitioned table "p" instead.
+ERROR:  trigger "own" for relation "p2" already exists
+ERROR:  trigger "nope" for table "p" does not exist
+tgrelid|tgname
+p|ta
+p|tq
+p|ts
+p|tw
+p1|ta
+p1|tq
+p1|tw
+p2|own
+p2|ta
+p2|tq
+p2|tw
+p3|ta
+p3|tq
+p3|tw
+p31|ta
+p31|tq
+p31|tw
+p3d|ta
+p3d|tq
+p3d|tw
+pd|ta
+pd|tq
+pd|tw
+(23 rows)
+ERROR:  trigger "own" for relation "p2" already exists
+ERROR:  trigger "tq" for relation "p1" is an internal or a child trigger
+NOTICE:  tq BEFORE INSERT on p1 (ROW) old=<NULL> new=(1,rep,1)
+NOTICE:  ts BEFORE INSERT on p1 (ROW) old=<NULL> new=(1,rep,1)
+NOTICE:  ta AFTER INSERT on p1 (ROW) old=<NULL> new=(1,rep,1)
+tgrelid|tgname|clone
+p|ta|f
+p|tq|f
+p|ts|f
+p|tw|f
+p1|ta|t
+p1|tq|t
+p1|ts|t
+p1|tw|t
+p2|own|f
+pd|ta|t
+pd|tq|t
+pd|ts|t
+pd|tw|t
+(13 rows)
+ERROR:  cannot drop function tf() because other objects depend on it
+DETAIL:  trigger tq on table p depends on function tf()
+trigger ta on table p depends on function tf()
+trigger ts on table p depends on function tf()
+trigger tw on table p depends on function tf()
+trigger own on table p2 depends on function tf()
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+NOTICE:  ts BEFORE INSERT on q1 (ROW) old=<NULL> new=(4,mv,1)
+ERROR:  moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported
+DETAIL:  Before executing trigger "zz", the row was to be in partition "public.q1".
+NOTICE:  own BEFORE INSERT on p2 (ROW) old=<NULL> new=(1,mv,2)
+NOTICE:  ts BEFORE INSERT on p2 (ROW) old=<NULL> new=(1,mv,2)
+ERROR:  new row for relation "p2" violates partition constraint
+DETAIL:  Failing row contains (3, mv, 1).
+ERROR:  ROW triggers with transition tables are not supported on partitions
+ERROR:  trigger "tt" prevents table "q2" from becoming a partition
+DETAIL:  ROW triggers with transition tables are not supported on partitions.
+NOTICE:  ts BEFORE INSERT on p1 (ROW) old=<NULL> new=(1,def,1)
+ERROR:  moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported
+DETAIL:  Before executing trigger "zz", the row was to be in partition "public.p1".
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+tgrelid|tgname|tgdeferrable|tginitdeferred|?column?
+p|ct|t|t|t
+p1|ct|t|t|t
+p2|ct|t|t|t
+pd|ct|t|t|t
+q1|ct|t|t|t
+(5 rows)
+NOTICE:  drop cascades to 6 other objects
+DETAIL:  drop cascades to trigger ta on table p
+drop cascades to trigger ts on table p
+drop cascades to trigger tw on table p
+drop cascades to trigger own on table p2
+drop cascades to trigger tt on table q2
+drop cascades to trigger ct on table p
+tgrelid|tgname
+p|zz
+p1|zz
+p2|zz
+p2|zz2
+pd|zz
+q1|zz
+(6 rows)
+tgrelid|tgname
+p|zz
+p1|zz
+p2|zz
+p2|zz2
+pd|zz
+q1|zz
+(6 rows)
+tgrelid|tgname|clone
+p|t2|f
+p1|t2|t
+p2|t2|t
+(3 rows)
+NOTICE:  t2 AFTER INSERT on p1 old=<NULL> new=(1,x)
+NOTICE:  t2 AFTER INSERT on p2 old=<NULL> new=(y,2)
+NOTICE:  tb BEFORE INSERT on p2 old=<NULL> new=(in,2)
+NOTICE:  t3 AFTER INSERT on p2 old=<NULL> new=(in,2)
+tgrelid|tgname|clone
+p|t2|f
+p1|t2|t
+p2|t2|t
+(3 rows)
+NOTICE:  t2 AFTER INSERT on p2 old=<NULL> new=(t2,2)
+NOTICE:  t2 AFTER INSERT on p1 old=<NULL> new=(1,t2)
+ERROR:  trigger "bad" for relation "p2" already exists
+tgrelid|tgname|clone
+p|t2|f
+p1|t2|t
+p2|bad|f
+p2|t2|t
+(4 rows)
+ERROR:  trigger "t2" for relation "p3" already exists
+ERROR:  insert or update on table "kd" violates foreign key constraint "k_a_fkey"
+DETAIL:  Key (a)=(1) is not present in table "r".
+ERROR:  duplicate key value violates unique constraint "kd_a_key"
+DETAIL:  Key (a)=(1) already exists.
+ERROR:  insert or update on table "kd" violates foreign key constraint "k_a_fkey"
+DETAIL:  Key (a)=(2) is not present in table "r".
+ERROR:  insert or update on table "kd" violates foreign key constraint "k_a_fkey"
+DETAIL:  Key (a)=(2) is not present in table "r".
+Partitioned table "public.p"
+Column|Type|Collation|Nullable|Default
+a|integer|||
+b|text|||
+Partition key: LIST (a)
+Triggers:
+    t2 AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION tf()
+Number of partitions: 2 (Use \d+ to list them.)
+Table "public.p1"
+Column|Type|Collation|Nullable|Default
+a|integer|||
+b|text|||
+Partition of: p FOR VALUES IN (1)
+Triggers:
+    t2 AFTER INSERT ON p1 FOR EACH ROW EXECUTE FUNCTION tf(), ON TABLE p
+NOTICE:  vt2 INSTEAD OF INSERT on v old=<NULL> new=(1,v)
+NOTICE:  t2 AFTER INSERT on p1 old=<NULL> new=(1,c1)
+NOTICE:  t2 AFTER INSERT on p1 old=<NULL> new=(1,y)
+NOTICE:  t2 AFTER INSERT on p1 old=<NULL> new=(1,t2)
+ERROR:  cannot rename inherited column "b"
+NOTICE:  tw AFTER UPDATE on p1 old=(1,x) new=(1,w)
+NOTICE:  tw AFTER UPDATE on p1 old=(1,t2) new=(1,w)
+NOTICE:  tw AFTER UPDATE on p1 old=(1,c1) new=(1,w)
+NOTICE:  tw AFTER UPDATE on p1 old=(1,y) new=(1,w)
+NOTICE:  tw AFTER UPDATE on p1 old=(1,t2) new=(1,w)
+pg_get_triggerdef
+CREATE TRIGGER tw AFTER UPDATE OF b ON public.p FOR EACH ROW WHEN ((new.b <> old.b)) EXECUTE FUNCTION tf()
+CREATE TRIGGER tw AFTER UPDATE OF b ON public.p1 FOR EACH ROW WHEN ((new.b <> old.b)) EXECUTE FUNCTION tf()
+CREATE TRIGGER tw AFTER UPDATE OF b ON public.p2 FOR EACH ROW WHEN ((new.b <> old.b)) EXECUTE FUNCTION tf()
+(3 rows)
+NOTICE:  t2 AFTER INSERT on p51 old=<NULL> new=(5,q)
+ERROR:  cannot drop desired object(s) because other objects depend on them
+DETAIL:  trigger tw on table p depends on column b of table p
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+NOTICE:  drop cascades to trigger tw on table p
+tgrelid|tgname|clone
+p|t2|f
+p1|t2|t
+p2|bad|f
+p2|t2|t
+p3|t2|f
+(5 rows)
+ERROR:  INSERT trigger's WHEN condition cannot reference OLD values
+LINE 1: ...1 before insert or update on t for each row when (old.a is n...
+                                                             ^
+ERROR:  DELETE trigger's WHEN condition cannot reference NEW values
+LINE 1: ...2 before delete or update on t for each row when (new.a is n...
+                                                             ^
+ERROR:  statement trigger's WHEN condition cannot reference column values
+LINE 1: ...er x3 before update on t for each statement when (new.a is n...
+                                                             ^
+ERROR:  BEFORE trigger's WHEN condition cannot reference NEW generated columns
+LINE 1: ... trigger x4 before update on t for each row when (new.g > 1)...
+                                                             ^
+DETAIL:  Column "g" is a generated column.
+ERROR:  BEFORE trigger's WHEN condition cannot reference NEW generated columns
+LINE 1: ... trigger x5 before update on t for each row when (new is not...
+                                                             ^
+DETAIL:  A whole-row reference is used and the table contains generated columns.
+ERROR:  BEFORE trigger's WHEN condition cannot reference NEW generated columns
+LINE 1: ... trigger x6 before update on t for each row when (new.* is d...
+                                                             ^
+DETAIL:  A whole-row reference is used and the table contains generated columns.
+ERROR:  BEFORE trigger's WHEN condition cannot reference NEW system columns
+LINE 1: ... trigger x9 before update on t for each row when (new.ctid i...
+                                                             ^
+ERROR:  cannot use subquery in trigger WHEN condition
+LINE 1: ...trigger x10 before update on t for each row when (exists (se...
+                                                             ^
+ERROR:  column new.nope does not exist
+LINE 1: ...trigger x11 before update on t for each row when (new.nope =...
+                                                             ^
+ERROR:  argument of WHEN must be type boolean, not type integer
+LINE 1: ...trigger x12 before update on t for each row when (new.a) exe...
+                                                             ^
+ERROR:  missing FROM-clause entry for table "h"
+LINE 1: ...trigger x13 before update on t for each row when (h.a = 1) e...
+                                                             ^
+ERROR:  aggregate functions are not allowed in trigger WHEN conditions
+LINE 1: ...trigger x15 before update on t for each row when (max(new.a)...
+                                                             ^
+ERROR:  column reference "a" is ambiguous
+LINE 1: ...trigger x16 before update on t for each row when (a = 1) exe...
+                                                             ^
+ERROR:  column "a" specified more than once
+ERROR:  column "zz" of relation "t" does not exist
+tgname
+x14
+x7
+x8
+(3 rows)

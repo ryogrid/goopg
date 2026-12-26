@@ -1,6 +1,9 @@
 package datetime
 
-import "math"
+import (
+	"fmt"
+	"math"
+)
 
 // AdjustIntervalForTypmod applies an interval column's declared typmod to the
 // interval's three fields — months, days and the sub-day micros — exactly as
@@ -26,15 +29,17 @@ import "math"
 // column typmod: the one divergence from the time function is that an interval
 // typmod carries a RANGE, so "apply at input" means zeroing fields, not merely
 // rounding one. M0119-0006 (63rd slice).
-func AdjustIntervalForTypmod(months, days int32, micros int64, typmod int32) (int32, int32, int64) {
+//
+// ok is false if the rounding overflows ("interval out of range").
+func AdjustIntervalForTypmod(months, days int32, micros int64, typmod int32) (_, _ int32, _ int64, ok bool) {
 	if typmod < 0 {
-		return months, days, micros
+		return months, days, micros, true
 	}
 	// Typmod has no effect on infinite intervals (PG INTERVAL_NOT_FINITE): the
 	// ±infinity sentinel is all three fields at their signed extreme.
 	if (months == math.MaxInt32 && days == math.MaxInt32 && micros == math.MaxInt64) ||
 		(months == math.MinInt32 && days == math.MinInt32 && micros == math.MinInt64) {
-		return months, days, micros
+		return months, days, micros, true
 	}
 
 	rng := intervalRange(typmod)
@@ -70,24 +75,30 @@ func AdjustIntervalForTypmod(months, days int32, micros int64, typmod int32) (in
 	default:
 		// PG errors "unrecognized interval typmod" — unreachable for a declared
 		// column typmod (see above); leave unchanged rather than guessing.
-		return months, days, micros
+		return months, days, micros, true
 	}
 
 	// Sub-second precision rounding, only when a precision was declared.
 	if prec != intervalFullPrecision {
 		if prec < 0 || prec > maxIntervalPrecision {
-			return months, days, micros
+			return months, days, micros, true
 		}
 		scale := intervalScales[prec]
 		offset := intervalOffsets[prec]
 		if micros >= 0 {
+			if micros > math.MaxInt64-offset {
+				return 0, 0, 0, false
+			}
 			micros += offset
 		} else {
+			if micros < math.MinInt64+offset {
+				return 0, 0, 0, false
+			}
 			micros -= offset
 		}
 		micros -= micros % scale
 	}
-	return months, days, micros
+	return months, days, micros, true
 }
 
 // Interval typmod packing/unpacking constants (postgres/src/include/utils/timestamp.h).
@@ -134,3 +145,44 @@ var intervalScales = [maxIntervalPrecision + 1]int64{1000000, 100000, 10000, 100
 // intervalOffsets[p] = 10^(6-p) / 2: the half-quantum added before the integer
 // division to produce half-away-from-zero rounding. Mirrors IntervalOffsets.
 var intervalOffsets = [maxIntervalPrecision + 1]int64{500000, 50000, 5000, 500, 50, 5, 0}
+
+// intervalFields is intervaltypmodout's switch.
+var intervalFields = map[int]string{
+	intervalMaskYear: " year", intervalMaskMonth: " month", intervalMaskDay: " day",
+	intervalMaskHour: " hour", intervalMaskMinute: " minute", intervalMaskSecond: " second",
+	intervalMaskYear | intervalMaskMonth:                                         " year to month",
+	intervalMaskDay | intervalMaskHour:                                           " day to hour",
+	intervalMaskDay | intervalMaskHour | intervalMaskMinute:                      " day to minute",
+	intervalMaskDay | intervalMaskHour | intervalMaskMinute | intervalMaskSecond: " day to second",
+	intervalMaskHour | intervalMaskMinute:                                        " hour to minute",
+	intervalMaskHour | intervalMaskMinute | intervalMaskSecond:                   " hour to second",
+	intervalMaskMinute | intervalMaskSecond:                                      " minute to second",
+}
+
+// IntervalTypmodSQL is intervaltypmodout: what follows "interval" in the name of
+// the type.
+func IntervalTypmodSQL(typmod int64) string {
+	if typmod < 0 {
+		return ""
+	}
+	fields := intervalFields[int(typmod>>16)&0x7FFF]
+	if p := typmod & 0xFFFF; p != 0xFFFF {
+		return fmt.Sprintf("%s(%d)", fields, p)
+	}
+	return fields
+}
+
+// IntervalLeastField is intervaltypmodleastfield: 0 SECOND, 1 MINUTE, 2 HOUR,
+// 3 DAY, 4 MONTH, 5 YEAR.
+func IntervalLeastField(typmod int64) int {
+	if typmod < 0 {
+		return 0
+	}
+	fields := int(typmod>>16) & intervalFullRange
+	for i, mask := range []int{intervalMaskSecond, intervalMaskMinute, intervalMaskHour, intervalMaskDay, intervalMaskMonth, intervalMaskYear} {
+		if fields&mask != 0 {
+			return i
+		}
+	}
+	return 0
+}

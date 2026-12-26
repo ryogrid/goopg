@@ -314,7 +314,7 @@ func TestCreateTableTableLevelCompositeForeignKey(t *testing.T) {
 	if err := runDDL(t, ctx, `CREATE TABLE bar (a integer, b integer, PRIMARY KEY (a, b))`); err != nil {
 		t.Fatalf("CREATE TABLE bar: %v", err)
 	}
-	// Anonymous table-level composite FK (auto-named <table>_<firstcol>_fkey).
+	// Anonymous table-level composite FK (auto-named <table>_<columns>_fkey).
 	if err := runDDL(t, ctx, `CREATE TABLE baz (x integer, y integer, `+
 		`FOREIGN KEY (x, y) REFERENCES bar (a, b) ON DELETE CASCADE)`); err != nil {
 		t.Fatalf("CREATE TABLE baz: %v", err)
@@ -337,8 +337,8 @@ func TestCreateTableTableLevelCompositeForeignKey(t *testing.T) {
 		t.Fatalf("expected 1 FK on baz, got %d", len(bazTbl.ForeignKeys))
 	}
 	bazFK := bazTbl.ForeignKeys[0]
-	if bazFK.Name != "baz_x_fkey" {
-		t.Errorf("anonymous composite FK name = %q, want %q", bazFK.Name, "baz_x_fkey")
+	if bazFK.Name != "baz_x_y_fkey" {
+		t.Errorf("anonymous composite FK name = %q, want %q", bazFK.Name, "baz_x_y_fkey")
 	}
 	if len(bazFK.Columns) != 2 || bazFK.Columns[0] != "x" || bazFK.Columns[1] != "y" {
 		t.Errorf("FK Columns = %v, want [x y]", bazFK.Columns)
@@ -366,13 +366,13 @@ func TestCreateTableTableLevelCompositeForeignKey(t *testing.T) {
 	}
 	var r []string
 	for _, row := range pgcon.VirtualRows() {
-		if row[3] == "f" && row[1] == "baz_x_fkey" {
+		if row[3] == "f" && row[1] == "baz_x_y_fkey" {
 			r = row
 			break
 		}
 	}
 	if r == nil {
-		t.Fatal("no contype='f' row for baz_x_fkey")
+		t.Fatal("no contype='f' row for baz_x_y_fkey")
 	}
 	if r[11] != fmt.Sprintf("%d", barTbl.OID) {
 		t.Errorf("confrelid = %q, want %d (bar)", r[11], barTbl.OID)

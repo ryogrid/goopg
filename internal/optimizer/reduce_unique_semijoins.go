@@ -24,14 +24,20 @@ import (
 //     link clause is `operand = col0`, and `jtPulledBody.distinct` is
 //     `query_is_distinct_for` on col0 (M0145-0008ab).
 //   - RTE_RELATION — a base-table leaf with a non-partial UNIQUE index whose
-//     every column is equated, by a plain `=` between same-typed columns, to
+//     every column is equated, by a plain `=` between operands of one type, to
 //     something on the left-hand side (`relation_has_unique_index_for`).
+//   - RTE_SUBQUERY in the FROM of a body that is pulled up itself, such as a view
+//     with GROUP BY: groupedLeafDistinctFor and setOpLeafDistinctFor.
 //
 // Everything else answers false, which keeps the SpecialJoinInfo — the
 // pre-M0145-0008ae behaviour, never a wrong answer. Restriction clauses that
 // equate an RHS column to a constant (which PG's index proof also accepts) are
 // not used: a missed proof only keeps the semijoin.
-func pulledSemiRhsIsUnique(pb *jtPulledBody, rhs RelSet, spanning []Expr, spans []leafSpan, cat catalog.Catalog) bool {
+//
+// quals are the conditions known so far. An equality whose class has a constant
+// gives no join clause (generate_base_implied_equalities_const), and without
+// a join clause innerrel_is_unique makes no attempt.
+func pulledSemiRhsIsUnique(pb *jtPulledBody, rhs RelSet, spanning, quals []Expr, spans []leafSpan, cat catalog.Catalog) bool {
 	if pb == nil || pb.jointype != parser.JoinSemi {
 		return false
 	}
@@ -41,6 +47,13 @@ func pulledSemiRhsIsUnique(pb *jtPulledBody, rhs RelSet, spanning []Expr, spans 
 		return false
 	}
 	// The RHS column names the equality clauses equate to the left side.
+	fixed := map[columnIdent]bool{}
+	for _, q := range quals {
+		if m, _, id := memberIsFixed(q, true); m != nil {
+			fixed[id] = true
+		}
+	}
+	joined := false
 	var rhsCols []string
 	for _, q := range spanning {
 		b, ok := q.(*BinaryOp)
@@ -51,14 +64,17 @@ func pulledSemiRhsIsUnique(pb *jtPulledBody, rhs RelSet, spanning []Expr, spans 
 		if inner == nil {
 			continue
 		}
-		if oc, isCol := other.(*ColumnRef); !isCol || oc.Type.Name != inner.Type.Name {
-			// Keep the proof to same-typed column pairs, whose `=` is the
+		if exprType(other).Name != inner.Type.Name {
+			// Keep the proof to operands of the same type, whose `=` is the
 			// operator the unique index (or the grouping) itself used.
 			continue
 		}
 		rhsCols = append(rhsCols, inner.Name)
+		id, _ := memberKey(inner)
+		otherID, _ := memberKey(other)
+		joined = joined || !fixed[id] && !fixed[otherID]
 	}
-	if len(rhsCols) == 0 {
+	if !joined {
 		return false
 	}
 	if pb.derived {
@@ -66,12 +82,21 @@ func pulledSemiRhsIsUnique(pb *jtPulledBody, rhs RelSet, spanning []Expr, spans 
 		// RHS column is col0.
 		return pb.distinct
 	}
+	pairs := make([]joinKeyPair, len(rhsCols))
+	for i, name := range rhsCols {
+		pairs[i] = joinKeyPair{rel: [2]int{0, -1}, col: [2]string{name}}
+	}
+	// A view or another subquery in the FROM of the body: query_is_distinct_for.
+	if leaf := pb.leafScans[0]; setOpLeafDistinctFor(leaf, 0, pairs) || groupedLeafDistinctFor(leaf, 0, pairs) {
+		return true
+	}
 	// A foreign table has no unique index.
 	scan, ok := pb.leafScans[0].(*SeqScan)
 	if !ok || scan.Table == nil {
 		return false
 	}
-	for _, key := range uniqueKeyColumnSets(cat, scan.Table) {
+	// The leaf is a scan of the one table: an inheritance tree is an append.
+	for _, key := range provenUniqueKeys(cat, scan.Table, false) {
 		if columnsCover(rhsCols, key) {
 			return true
 		}

@@ -1,0 +1,49 @@
+Seq Scan on ej
+  SubPlan 1
+    ->  Aggregate
+          ->  Bitmap Heap Scan on ei
+                Recheck Cond: (a = ej.x)
+                ->  Bitmap Index Scan on ei_a
+                      Index Cond: (a = ej.x)
+Seq Scan on ej
+  SubPlan 2
+    ->  Result
+          InitPlan 1
+            ->  Limit
+                  ->  Index Scan Backward using ei_pkey on ei
+                        Filter: (b = ej.x)
+Seq Scan on ej
+  SubPlan 2
+    ->  Result
+          InitPlan 1
+            ->  Limit
+                  ->  Index Scan using ei_b on ei
+                        Index Cond: (b IS NOT NULL)
+                        Filter: ((a % 2) = ej.y)
+Seq Scan on ej
+  SubPlan 2
+    ->  Result
+          InitPlan 1
+            ->  Limit
+                  ->  Index Scan Backward using ei_pkey on ei
+                        Filter: (a > ej.x)
+Seq Scan on ej
+  SubPlan 2
+    ->  Result
+          InitPlan 1
+            ->  Limit
+                  ->  Index Only Scan Backward using ei_a on ei
+                        Index Cond: ((a IS NOT NULL) AND (a < ej.x))
+Seq Scan on ej
+  SubPlan 2
+    ->  Result
+          InitPlan 1
+            ->  Limit
+                  ->  Index Scan using ei_pkey on ei
+                        Filter: ((a < ej.x) AND (b = (5 + ej.y)))
+40|5740|677460
+40|5740|279335
+40|5740|20
+40|5740|799960
+40|5740|5700
+40|5740|70784

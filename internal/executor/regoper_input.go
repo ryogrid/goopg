@@ -125,6 +125,10 @@ func regoperIn(raw string, ctx *Context, pos int) (Datum, error) {
 	if !ok {
 		return NullDatum, &ExecError{Code: "42602", Pos: pos, Message: "invalid name syntax"}
 	}
+	schema = realTempSchema(ctx, schema)
+	if err := checkSchemaUsage(ctx, schema, pos); err != nil {
+		return NullDatum, err
+	}
 	cands := regoperCandidates(ctx, schema, name)
 	switch {
 	case len(cands) == 0:
@@ -162,6 +166,9 @@ func regParseNameAndArgTypes(s string, allowNone bool, ctx *Context, pos int) (s
 	var ok bool
 	if schema, name, ok = splitRegQualifiedName(s[:open]); !ok {
 		return "", "", nil, &ExecError{Code: "42602", Pos: pos, Message: "invalid name syntax"}
+	}
+	if ctx != nil {
+		schema = realTempSchema(ctx, schema)
 	}
 	rest := s[open+1:]
 	end := len(rest) - 1
@@ -251,6 +258,9 @@ func regoperatorIn(raw string, ctx *Context, pos int) (Datum, error) {
 			Hint: "Provide two argument types for operator."}
 	}
 	// OpernameGetOprid: the first exact (left, right) match along the path.
+	if err := checkSchemaUsage(ctx, schema, pos); err != nil {
+		return NullDatum, err
+	}
 	for _, c := range regoperCandidates(ctx, schema, name) {
 		if c.left == args[0] && c.right == args[1] {
 			return NewIntDatum(int64(c.oid)), nil

@@ -356,7 +356,10 @@ func loOpenCheck(ctx *Context, loid uint32, write bool) error {
 		return err
 	}
 	role := currentRoleOID(im, ctx)
-	obj := aclObject{owner: owner, aclText: acl, letters: "rw", defaultOwner: "rw"}
+	obj, err := largeObjectACLObject(im, owner, acl)
+	if err != nil {
+		return err
+	}
 	if !aclAnyHeld(im, role, obj, []privWant{{letter: 'r'}}) ||
 		(write && !aclAnyHeld(im, role, obj, []privWant{{letter: 'w'}})) {
 		return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for large object %d", loid)}

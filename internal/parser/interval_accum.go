@@ -43,7 +43,7 @@ func IntervalInputError(st IntervalStatus, body string) (code, message string) {
 	case IntervalOutOfRange:
 		return "22008", "interval out of range"
 	default:
-		return "22007", fmt.Sprintf("invalid input syntax for type interval: %q", body)
+		return "22007", fmt.Sprintf("invalid input syntax for type interval: \"%s\"", body)
 	}
 }
 

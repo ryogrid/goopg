@@ -211,6 +211,9 @@ func routeBatch(src string, toks []Token) ([]Stmt, bool, error) {
 // fragment — the compat token scanners for the classes the grammar
 // deliberately does not own (see the playbook §12.4).
 func parseOneLegacyFragment(src string, frag []Token) (Stmt, error) {
+	if st := roleStmtOf(src, frag); st != nil {
+		return st, nil
+	}
 	var p parser
 	p.tokens = frag
 	p.idx = 0
@@ -389,8 +392,9 @@ var routedCreatePairs = map[string]map[string]bool{
 		"sequence": true, "type": true, "domain": true, // P5.10
 		"index": true, // P5.12
 		"view": true, // P5.13
-		"materialized": true, // P5.14 (SET SCHEMA only, see alterMatviewRouted)
+		"materialized": true, // P5.14
 		"event": true, // P7.2 — ALTER EVENT TRIGGER
+		"trigger": true,
 		"system": true, // M0122-0008 — ALTER SYSTEM
 		"large": true}, // M0149-0001h1a — ALTER LARGE OBJECT … OWNER TO (legacy rejected every form)
 	"drop": {"table": true, "index": true, "view": true, "materialized": true, // P5.1
@@ -470,12 +474,6 @@ func secondKeywordRouted(frag []Token, key string) bool {
 	if key == "alter" && second == "index" {
 		return alterIndexRouted(frag)
 	}
-	if key == "alter" && second == "view" {
-		return alterViewRouted(frag)
-	}
-	if key == "alter" && second == "materialized" {
-		return alterMatviewRouted(frag)
-	}
 	return true
 }
 
@@ -484,6 +482,26 @@ func secondKeywordRouted(frag []Token, key string) bool {
 func userMappingRouted(frag []Token) bool {
 	return len(frag) > 3 && eqFold(frag[1].Value, "user") && eqFold(frag[2].Value, "mapping") &&
 		(eqFold(frag[3].Value, "for") || eqFold(frag[3].Value, "if"))
+}
+
+// roleStmtOf returns a CREATE or ALTER ROLE / USER / GROUP as its text, which
+// the server reads (postmaster/role_stmt.go), and nil for anything else.
+func roleStmtOf(src string, frag []Token) Stmt {
+	if len(frag) < 2 || !isWordTok(frag[0]) || !isWordTok(frag[1]) || userMappingRouted(frag) {
+		return nil
+	}
+	alter := eqFold(frag[0].Value, "alter")
+	if !alter && !eqFold(frag[0].Value, "create") {
+		return nil
+	}
+	if o := frag[1].Value; !eqFold(o, "role") && !eqFold(o, "user") && !eqFold(o, "group") {
+		return nil
+	}
+	pos, end := frag[0].Pos, fragEndPos(src, frag)
+	if end < len(src) && src[end] == ';' {
+		end++ // a syntax error is at the semicolon
+	}
+	return &RoleStmt{pos: pos, Alter: alter, Text: src[pos:end]}
 }
 
 // commentRouted gates COMMENT ON by its object kind. parseCommentOnTail's
@@ -553,12 +571,8 @@ func alterDomainRouted(frag []Token) bool {
 			continue
 		}
 		if seen == 3 && act == "set" {
-			// SET has three spellings and the grammar covers only two.
-			// `SET SCHEMA` is a relation operation ddl.go answers with a
-			// CompatNoopStmt from a skip-to-semicolon scan, so routing it
-			// turned a working statement into a 42601.
 			switch strings.ToLower(tok.Value) {
-			case "not", "default":
+			case "not", "default", "schema":
 				return true
 			}
 			return false
@@ -620,61 +634,6 @@ func alterIndexRouted(frag []Token) bool {
 		}
 	}
 	return false
-}
-
-// alterViewActions names the ALTER VIEW actions the grammar covers; legacy
-// falls through to a skip-to-semicolon no-op for the rest. Unlike ALTER INDEX,
-// ALTER VIEW takes IF EXISTS, so the scan skips that pair first.
-var alterViewActions = map[string]bool{
-	"rename": true, "owner": true, "set": true, "reset": true, "alter": true,
-}
-
-func alterViewRouted(frag []Token) bool {
-	// frag is ALTER VIEW [IF EXISTS] <name> <action> ...; the name may be dotted.
-	rest := frag[2:]
-	if len(rest) >= 2 && strings.EqualFold(rest[0].Value, "if") && strings.EqualFold(rest[1].Value, "exists") {
-		rest = rest[2:]
-	}
-	seen := 0
-	for _, tok := range rest {
-		if tok.Kind == TokenSymbol && tok.Value == "." {
-			seen = 0 // a dot means the name continues
-			continue
-		}
-		if tok.Kind != TokenKeyword && tok.Kind != TokenIdent {
-			continue
-		}
-		seen++
-		if seen == 2 {
-			return alterViewActions[strings.ToLower(tok.Value)]
-		}
-	}
-	return false
-}
-
-// alterMatviewRouted — only `ALTER MATERIALIZED VIEW <name> SET SCHEMA <s>`
-// has a real AST; legacy answers every other form with a CompatNoopStmt built
-// by a skip-to-semicolon scan.
-func alterMatviewRouted(frag []Token) bool {
-	words := make([]string, 0, 4)
-	seen := 0
-	for _, tok := range frag[3:] { // past ALTER MATERIALIZED VIEW
-		if tok.Kind == TokenSymbol && tok.Value == "." {
-			seen = 0 // a dot means the name continues
-			continue
-		}
-		if tok.Kind != TokenKeyword && tok.Kind != TokenIdent {
-			continue
-		}
-		seen++
-		if seen >= 2 {
-			words = append(words, strings.ToLower(tok.Value))
-			if len(words) == 2 {
-				break
-			}
-		}
-	}
-	return len(words) == 2 && words[0] == "set" && words[1] == "schema"
 }
 
 // createRoutineRouted vetoes the two CREATE FUNCTION / PROCEDURE sub-forms the
@@ -872,16 +831,7 @@ func alterActionRouted(a []string) bool {
 		if at(i) == "column" {
 			i++
 		}
-		if at(i) == "" {
-			return false
-		}
-		i++ // the column name
-		switch at(i) {
-		case "type", "set", "drop", "reset", "add", "options":
-			return true
-		default:
-			return false
-		}
+		return at(i) != ""
 	case "rename":
 		return true // TO / [COLUMN] old TO new / CONSTRAINT old TO new
 	case "validate":

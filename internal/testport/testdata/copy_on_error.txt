@@ -1,0 +1,55 @@
+NOTICE:  skipping row due to data type incompatibility at line 2 for column "i": "x"
+NOTICE:  skipping row due to data type incompatibility at line 3 for column "n": "12345"
+NOTICE:  skipping row due to data type incompatibility at line 4 for column "v": "abcd"
+NOTICE:  skipping row due to data type incompatibility at line 6 for column "i": "99999999999"
+NOTICE:  skipping row due to data type incompatibility at line 7 for column "x": "0"
+NOTICE:  skipping row due to data type incompatibility at line 8 for column "x": null input
+NOTICE:  6 rows were skipped due to data type incompatibility
+NOTICE:  skipping row due to data type incompatibility at line 1 for column "d": "2024-02-30"
+NOTICE:  skipping row due to data type incompatibility at line 2 for column "c": "abc"
+NOTICE:  skipping row due to data type incompatibility at line 3 for column "ts": "2024-01-01 99:00"
+NOTICE:  skipping row due to data type incompatibility at line 4 for column "u": "zz"
+NOTICE:  skipping row due to data type incompatibility at line 5 for column "j": "{"a":"
+NOTICE:  5 rows were skipped due to data type incompatibility
+NOTICE:  skipping row due to data type incompatibility at line 1 for column "a": "{1,x}"
+NOTICE:  skipping row due to data type incompatibility at line 2 for column "a": "{1,2"
+NOTICE:  skipping row due to data type incompatibility at line 3 for column "b": "maybe"
+NOTICE:  skipping row due to data type incompatibility at line 4 for column "m": "happy"
+NOTICE:  skipping row due to data type incompatibility at line 5 for column "r": "[5,1)"
+NOTICE:  skipping row due to data type incompatibility at line 6 for column "y": "long"
+NOTICE:  6 rows were skipped due to data type incompatibility
+NOTICE:  skipping row due to data type incompatibility at line 1 for column "by": "\xzz"
+NOTICE:  skipping row due to data type incompatibility at line 2 for column "rc": "nosuch"
+NOTICE:  skipping row due to data type incompatibility at line 3 for column "iv": "1 foo"
+NOTICE:  skipping row due to data type incompatibility at line 4 for column "ip": "1.2.3"
+NOTICE:  skipping row due to data type incompatibility at line 5 for column "va": "{abc}"
+NOTICE:  skipping row due to data type incompatibility at line 6 for column "f": "1e999"
+NOTICE:  skipping row due to data type incompatibility at line 7 for column "s": "40000"
+NOTICE:  7 rows were skipped due to data type incompatibility
+1|1|1.3|abc||||||||||1||||||||
+5|1|1.0|abc||||||||||1||||||||
+9|||||||||||||9||||||||
+16||||ab|2024-02-29|2024-01-01 10:00:00+00|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|{"a": 1}|||||1||||||||
+27|||||||||{1,2}|t|sad|[1,6)|1|abc|||||||
+38|||||||||||||1||\x01|e|1 day|1.2.3.4|{ab}|1000|4
+NOTICE:  1 row was skipped due to data type incompatibility
+ERROR:  skipped more than REJECT_LIMIT (1) rows due to data type incompatibility
+CONTEXT:  COPY f, line 2, column a: "y"
+ERROR:  missing data for column "c"
+CONTEXT:  COPY f, line 1: "6	1"
+ERROR:  extra data after last expected column
+CONTEXT:  COPY f, line 1: "6	1	1	1"
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  COPY f, line 1, column a: "x"
+ERROR:  COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE
+ERROR:  only ON_ERROR STOP is allowed in BINARY mode
+NOTICE:  BEFORE STATEMENT INSERT
+NOTICE:  1 row was skipped due to data type incompatibility
+NOTICE:  AFTER ROW INSERT
+NOTICE:  AFTER STATEMENT INSERT
+1|x
+y|3
+2|q|
+5|1|1
+6|1|7
+8|1|1

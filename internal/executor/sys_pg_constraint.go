@@ -19,11 +19,13 @@ package executor
 //   - Table constraints stay registry-only until B3.
 
 import (
+	"bytes"
 	"encoding/binary"
 	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/nodes"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -281,7 +283,7 @@ func buildPGConstraintRowForTableCheck(tbl *catalog.Table, nc catalog.NamedCheck
 func buildPGConstraintRowForNotNull(tbl *catalog.Table, nc catalog.NamedNotNullConstraint) (Row, error) {
 	var colOrd int16
 	for i, col := range tbl.Columns {
-		if strings.EqualFold(col.Name, nc.ColName) {
+		if col.Name == nc.ColName {
 			colOrd = int16(i + 1)
 			break
 		}
@@ -351,7 +353,10 @@ func buildPGConstraintRowForNotNull(tbl *catalog.Table, nc catalog.NamedNotNullC
 // guard exists for defensive symmetry with buildPGConstraintRowForNotNull,
 // not a documented PG scenario).
 func buildPGConstraintRowForUnique(tbl *catalog.Table, idx *catalog.Index) (Row, error) {
-	conkeyDatum := NullDatum
+	conkeyDatum, contype := NullDatum, "u"
+	if idx.Primary {
+		contype = "p"
+	}
 	if len(idx.Columns) > 0 {
 		attnums := make([]int16, 0, len(idx.Columns))
 		resolved := true
@@ -362,7 +367,7 @@ func buildPGConstraintRowForUnique(tbl *catalog.Table, idx *catalog.Index) (Row,
 			}
 			ord, found := int16(0), false
 			for i, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, colName) {
+				if col.Name == colName {
 					ord = int16(i + 1)
 					found = true
 					break
@@ -386,7 +391,7 @@ func buildPGConstraintRowForUnique(tbl *catalog.Table, idx *catalog.Index) (Row,
 		NewIntDatum(int64(idx.OID)),                    // 1  oid
 		NewStringDatum(idx.Name),                       // 2  conname
 		NewIntDatum(int64(catalog.PublicNamespaceOID)), // 3  connamespace
-		NewStringDatum("u"),                            // 4  contype
+		NewStringDatum(contype),                        // 4  contype
 		NewBoolDatum(idx.Deferrable),                   // 5  condeferrable
 		NewBoolDatum(idx.InitiallyDeferred),            // 6  condeferred
 		NewBoolDatum(true),                             // 7  conenforced
@@ -426,7 +431,7 @@ func buildPGConstraintRowForUnique(tbl *catalog.Table, idx *catalog.Index) (Row,
 //     constraint (pg_get_constraintdef decompiles conkey+conexclop instead),
 //     so the column is otherwise unused and safe to repurpose. Without this,
 //     reload would restore idx.IsExclusion but leave idx.ExclusionOp empty,
-//     which checkExclusionConstraintsForInsert's switch (no default case)
+//     which checkExclusionConstraint's switch (no default case)
 //     silently treats as "no enforcement" — restoring the metadata but not
 //     the runtime check, worse than an obviously-missing feature.
 //   - the gate for which indexes get a row is idx.IsExclusion alone, not
@@ -446,7 +451,7 @@ func buildPGConstraintRowForExclude(tbl *catalog.Table, idx *catalog.Index) (Row
 			}
 			ord, found := int16(0), false
 			for i, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, colName) {
+				if col.Name == colName {
 					ord = int16(i + 1)
 					found = true
 					break
@@ -554,6 +559,51 @@ func stampUniqueConstraintRows(ctx *Context, dbOid, relOID uint32, xmax storage.
 	})
 }
 
+// stampPrimaryKeyConstraintRow is stampUniqueConstraintRows for the row
+// PostgreSQL wrote for the primary key, and returns that row.
+func stampPrimaryKeyConstraintRow(ctx *Context, dbOid, relOID uint32, xmax storage.TransactionID) Row {
+	rel := storage.RelFileNode{DBOid: dbOid, RelOid: pgConstraintRelOID, Fork: storage.MainFork}
+	cols := PGConstraintColumnsPG18()
+	var old Row
+	stampCatalogRowsTuple(ctx, rel, xmax, func(ht storage.HeapTuple) bool {
+		if !catalogTupleLive(ctx, ht.Header) {
+			return false // of a transaction that was rolled back
+		}
+		natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
+		decoded := make(Row, len(cols))
+		if err := DecodeRowIntoMctxPGTuple(decoded, cols, bytes.Clone(ht.Data), bytes.Clone(ht.Bitmap), natts, nil); err != nil ||
+			decoded[3].StringValue() != "p" || uint32(decoded[8].Int) != relOID {
+			return false
+		}
+		old = decoded
+		return true
+	})
+	return old
+}
+
+// rewritePrimaryKeyRow writes back what stampPrimaryKeyConstraintRow returned,
+// with today's column numbers. The row of a key that is gone stays
+// deleted, and the result is false.
+func rewritePrimaryKeyRow(ctx *Context, tbl *catalog.Table, row Row) (bool, error) {
+	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+		if idx.OID != uint32(row[10].Int) {
+			continue
+		}
+		keys := make([]int16, len(idx.Columns))
+		for i, c := range idx.Columns {
+			keys[i] = int16(tableColumnIndex(tbl, c) + 1)
+		}
+		conkey, err := int2ArrayDatum(keys)
+		if err != nil {
+			return false, err
+		}
+		row[1], row[20] = NewStringDatum(idx.Name), conkey
+		_, err = writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(), row)
+		return true, err
+	}
+	return false, nil
+}
+
 // writeNotNullConstraintRow journals one named NOT NULL constraint as a
 // pg_constraint heap INSERT into the TABLE's database (same per-DB routing as
 // writeCheckConstraintRow, M0143-0003d).
@@ -589,7 +639,18 @@ func stampNotNullConstraintRows(ctx *Context, dbOid, relOID uint32, xmax storage
 // pgConstraintTableRel — same per-DB routing writeForeignKeyConstraintRow
 // uses, R126's precedent, M0143-0003b).
 func writeCheckConstraintRow(ctx *Context, tbl *catalog.Table, nc catalog.NamedCheckConstraint) error {
-	_, err := writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(), buildPGConstraintRowForTableCheck(tbl, nc))
+	row := buildPGConstraintRowForTableCheck(tbl, nc)
+	if tree := storedCheck(ctx.Catalog, tbl, nc); tree != "" {
+		row[27] = NewStringDatum(tree)
+		if keys := nodes.VarColumns(tree); len(keys) > 0 {
+			conkey, err := int2ArrayDatum(keys)
+			if err != nil {
+				return err
+			}
+			row[20] = conkey
+		}
+	}
+	_, err := writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(), row)
 	return err
 }
 
@@ -639,14 +700,17 @@ func resolveFKCatalogKeys(ctx *Context, tbl *catalog.Table, fk catalog.ForeignKe
 	// another schema, while the view still displayed it: the exact bug this
 	// round exists to fix, reproduced one schema over.
 	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	refTbl := im.LookupTableByNameAnySchema(fk.RefTable, dbOid)
+	refTbl := im.ReferencedTable(&fk, dbOid)
+	if refTbl == nil {
+		refTbl = im.LookupTableByNameAnySchema(fk.RefTable, dbOid)
+	}
 	if refTbl == nil {
 		return 0, nil, nil, nil, false
 	}
 
 	attnum := func(t *catalog.Table, name string) (int16, bool) {
 		for i, col := range t.Columns {
-			if strings.EqualFold(col.Name, name) {
+			if col.Name == name {
 				return int16(i + 1), true
 			}
 		}
@@ -710,7 +774,7 @@ func buildPGConstraintRowForDomainNotNull(d *catalog.Domain) Row {
 // writeDomainNotNullConstraintRow journals d's not-null constraint row; a
 // no-op when the domain has none. M0110-0001e.
 func writeDomainNotNullConstraintRow(ctx *Context, d *catalog.Domain) error {
-	if d == nil || d.NotNullOID == 0 {
+	if d == nil || d.NotNullOID == 0 || d.TempOwner != "" {
 		return nil
 	}
 	_, err := writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(),
@@ -719,6 +783,9 @@ func writeDomainNotNullConstraintRow(ctx *Context, d *catalog.Domain) error {
 }
 
 func writeDomainCheckConstraintRow(ctx *Context, d *catalog.Domain, chk catalog.DomainCheck) error {
+	if d.TempOwner != "" {
+		return nil
+	}
 	_, err := writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(),
 		buildPGConstraintRowForDomainCheck(d, chk))
 	return err

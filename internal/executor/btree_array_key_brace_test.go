@@ -2,13 +2,9 @@ package executor
 
 import "testing"
 
-// TestArrayIndexQuotedBraceElement pins review/260831-2 EC-3: the
-// multidimensional-array refusal in encodeArrayBTreeKey scanned the RAW
-// literal for a `{`, ignoring quoting, so an ordinary 1-D text[] value whose
-// element merely contains a brace (`{"a{b"}`) could not be probed —
-// `0A000 btree v0 cannot index multidimensional array column "a"` — while PG
-// 18.3 indexes it and the equality probe returns the row. A genuinely nested
-// literal must still be refused.
+// TestArrayIndexQuotedBraceElement: a brace in a quoted element does not make an
+// array nested, and a nested array is looked up in the index as well
+// (review/260831-2 EC-3).
 func TestArrayIndexQuotedBraceElement(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
@@ -29,11 +25,7 @@ func TestArrayIndexQuotedBraceElement(t *testing.T) {
 		t.Errorf("count = %v, want 1 (PG 18.3 returns 1)", rows)
 	}
 
-	// A real nested (2-D) literal: PG 18.3 accepts it as a 2-D text[] and
-	// array_eq finds no 1-D row equal to it — count 0, no error. Since the
-	// unknown literal is cast to the column's array type (M0149-0046k) the
-	// one-row table is not probed through the index at all; the previous
-	// assertion pinned goopg's 0A000 refusal, not PG's answer.
+	// A nested literal: array_eq finds no one-dimensional row equal to it.
 	rows, err = runSQLCtxErr(t, ctx, `SELECT count(*) FROM zbrace WHERE a = '{{1,2},{3,4}}'`)
 	if err != nil {
 		t.Fatalf("nested literal: %v (PG 18.3 returns count 0)", err)

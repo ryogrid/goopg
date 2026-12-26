@@ -1,0 +1,31 @@
+-- The type of a domain's column through subqueries, what a CHECK refuses, and types
+-- in schemas that are missing or not on the search path.
+create domain d1 as int check (value > 0);
+create table td(c d1);
+insert into td values (3);
+select (select pg_typeof(c) from td), pg_typeof((select c from td)), pg_typeof((select c from (select c from td) s)), pg_typeof((select c + 1 from td));
+select pg_typeof((select c from td)), count(*) from td;
+create domain d2 as int;
+alter domain d2 add check (value > 'x');
+alter domain d2 add check (nofunc(value));
+alter domain d2 add check (value);
+alter domain d2 add check (value/0 > 1);
+create domain d3 as int check (value + 1);
+create domain d3 as int check (nofunc(value));
+create domain d3 as d1 check (value < 10);
+select 5::d3;
+select 15::d3;
+create schema x;
+create type x.ee as enum ('a', 'b');
+create domain x.dd as int;
+select 'a'::ee;
+select 1::dd;
+create table tx(c ee);
+create table tx(c dd);
+create function fx(ee) returns int language sql as 'select 1';
+select 1::nosch.foo;
+select null::nosch.foo[];
+create table t9(a nosch.foo);
+select nosch.foo '1';
+set search_path = x, public;
+select 'a'::ee, 1::dd;

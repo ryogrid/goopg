@@ -1,0 +1,76 @@
+-- names that need quotes, options, hidden names and owners
+create schema tsz; create text search dictionary tsz."My D" (template = simple, accept = 1);
+CREATE SCHEMA
+CREATE TEXT SEARCH DICTIONARY
+create text search dictionary tsz.d2 (template = simple, accept = '1');
+ERROR:  accept requires a Boolean value
+create text search dictionary tsz.d2 (template = simple, "Accept" = false);
+ERROR:  unrecognized simple dictionary parameter: "Accept"
+select dictinitoption from pg_ts_dict where dictnamespace = 'tsz'::regnamespace;
+ dictinitoption 
+----------------
+ accept = 1
+(1 row)
+
+select get_current_ts_config(), pg_typeof(get_current_ts_config());
+ get_current_ts_config | pg_typeof 
+-----------------------+-----------
+ english               | regconfig
+(1 row)
+
+create text search configuration tsz.c2 (copy = english); alter text search configuration tsz.c2 alter mapping for asciiword with tsz."My D";
+CREATE TEXT SEARCH CONFIGURATION
+ALTER TEXT SEARCH CONFIGURATION
+set default_text_search_config = 'tsz.c2'; show default_text_search_config; select to_tsvector('The Dogs'), get_current_ts_config();
+SET
+ default_text_search_config 
+----------------------------
+ tsz.c2
+(1 row)
+
+   to_tsvector    | get_current_ts_config 
+------------------+-----------------------
+ 'dogs':2 'the':1 | tsz.c2
+(1 row)
+
+create role tsr; create text search dictionary d (template = simple); alter text search dictionary d owner to tsr;
+CREATE ROLE
+CREATE TEXT SEARCH DICTIONARY
+ALTER TEXT SEARCH DICTIONARY
+select dictowner::regrole from pg_ts_dict where dictname='d'; select classid::regclass, deptype from pg_shdepend where refobjid = 'tsr'::regrole;
+ dictowner 
+-----------
+ tsr
+(1 row)
+
+  classid   | deptype 
+------------+---------
+ pg_ts_dict | o
+(1 row)
+
+drop role tsr;
+ERROR:  role "tsr" cannot be dropped because some objects depend on it
+DETAIL:  owner of text search dictionary d
+alter text search dictionary d owner to postgres; drop role tsr;
+ALTER TEXT SEARCH DICTIONARY
+DROP ROLE
+create role tsr; create text search configuration c (parser = default); alter text search configuration c owner to tsr;
+CREATE ROLE
+CREATE TEXT SEARCH CONFIGURATION
+ALTER TEXT SEARCH CONFIGURATION
+drop role tsr; select cfgowner::regrole from pg_ts_config where cfgname = 'c'; alter text search configuration c owner to tsr; drop owned by tsr; select count(*) from pg_ts_config where cfgname = 'c'; drop role tsr;
+ERROR:  role "tsr" cannot be dropped because some objects depend on it
+DETAIL:  owner of text search configuration c
+ cfgowner 
+----------
+ tsr
+(1 row)
+
+ALTER TEXT SEARCH CONFIGURATION
+DROP OWNED
+ count 
+-------
+     0
+(1 row)
+
+DROP ROLE

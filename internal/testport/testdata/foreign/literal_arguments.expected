@@ -1,0 +1,605 @@
+-- An untyped literal has the type of the parameter that a built-in function has for it.
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$begin execute format('create server lb foreign data wrapper postgres_fdw options (host %L, port %L, dbname %L)', '127.0.0.1', current_setting('port'), current_database()); end$$;
+DO
+create user mapping for current_user server lb options (user 'postgres');
+CREATE USER MAPPING
+create table t (id int, n numeric, s text, d timestamp, x int[], j jsonb);
+CREATE TABLE
+insert into t select i, i / 2.0, repeat('ab', i), timestamp '2020-01-01' + i * interval '1 day', array[i, i + 1], jsonb_build_object('a', i) from generate_series(1, 4) i;
+INSERT 0 4
+create foreign table ft (id int, n numeric, s text, d timestamp, x int[], j jsonb) server lb options (table_name 't');
+CREATE FOREIGN TABLE
+select repeat(s, '2'), left(s, '-1'), substr(s, '2', '2'), split_part(s, 'b', '1'), lpad(s, '9', '*'), overlay(s placing 'x' from '1') from t order by id;
+      repeat      |  left   | substr | split_part |   lpad    | overlay  
+------------------+---------+--------+------------+-----------+----------
+ abab             | a       | b      | a          | *******ab | xb
+ abababab         | aba     | ba     | a          | *****abab | xbab
+ abababababab     | ababa   | ba     | a          | ***ababab | xbabab
+ abababababababab | abababa | ba     | a          | *abababab | xbababab
+(4 rows)
+
+explain (verbose, costs off) select id from ft where left(s, '1') = 'a' and repeat(s, '2') <> 'x' and substr(s, '2') > '' and array_length(x, '1') = 2;
+                                                                                QUERY PLAN                                                                                 
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan on public.ft
+   Output: id
+   Remote SQL: SELECT id FROM public.t WHERE ((repeat(s, 2) <> 'x'::text)) AND ((substr(s, 2) > ''::text)) AND (("left"(s, 1) = 'a'::text)) AND ((array_length(x, 1) = 2))
+(3 rows)
+
+select id from ft where left(s, '1') = 'a' and repeat(s, '2') <> 'x' and substr(s, '2') > '' and array_length(x, '1') = 2 order by 1;
+ id 
+----
+  1
+  2
+  3
+  4
+(4 rows)
+
+explain (verbose, costs off) select sum('2'::int), string_agg(left(s, '1'), ',' order by s), percentile_cont('0.5') within group (order by n) from ft;
+                                                                                         QUERY PLAN                                                                                          
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: (sum(2)), (string_agg("left"(s, 1), ','::text ORDER BY s)), (percentile_cont('0.5'::double precision) WITHIN GROUP (ORDER BY ((n)::double precision)))
+   Relations: Aggregate on (public.ft)
+   Remote SQL: SELECT sum(2), string_agg("left"(s, 1), ','::text ORDER BY s ASC NULLS LAST), percentile_cont(0.5::double precision) WITHIN GROUP (ORDER BY (n) ASC NULLS LAST) FROM public.t
+(4 rows)
+
+select sum('2'::int), string_agg(left(s, '1'), ',' order by s), percentile_cont('0.5') within group (order by n) from ft;
+ sum | string_agg | percentile_cont 
+-----+------------+-----------------
+   8 | a,a,a,a    |            1.25
+(1 row)
+
+explain (verbose, costs off) update ft set s = left(s, '1') where substr(s, '2') = 'b';
+                                         QUERY PLAN                                          
+---------------------------------------------------------------------------------------------
+ Update on public.ft
+   ->  Foreign Update on public.ft
+         Remote SQL: UPDATE public.t SET s = "left"(s, 1) WHERE ((substr(s, 2) = 'b'::text))
+(3 rows)
+
+update ft set s = left(s, '1') where substr(s, '2') = 'b' returning *;
+ id |           n            | s |          d          |   x   |    j     
+----+------------------------+---+---------------------+-------+----------
+  1 | 0.50000000000000000000 | a | 2020-01-02 00:00:00 | {1,2} | {"a": 1}
+(1 row)
+
+UPDATE 1
+select ntile('2') over (order by id), lag(id, '1', '0') over (order by id), lead(id, '1') over (order by id), nth_value(id, '2') over (order by id), first_value('x') over (), sum(id) filter (where left(s, '1') = 'a') over (order by id) from t;
+ERROR:  could not determine polymorphic type because input has type unknown
+select array_append(x, '7'), array_prepend('7', x), array_remove(x, '2'), array_replace(x, '2', '9'), array_position(x, '3'), array_positions(x, '3'), array_cat(x, '{8,9}'), x || '{8}' from t order by id;
+ array_append | array_prepend | array_remove | array_replace | array_position | array_positions | array_cat | ?column? 
+--------------+---------------+--------------+---------------+----------------+-----------------+-----------+----------
+ {1,2,7}      | {7,1,2}       | {1}          | {1,9}         |                | {}              | {1,2,8,9} | {1,2,8}
+ {2,3,7}      | {7,2,3}       | {3}          | {9,3}         |              2 | {2}             | {2,3,8,9} | {2,3,8}
+ {3,4,7}      | {7,3,4}       | {3,4}        | {3,4}         |              1 | {1}             | {3,4,8,9} | {3,4,8}
+ {4,5,7}      | {7,4,5}       | {4,5}        | {4,5}         |                | {}              | {4,5,8,9} | {4,5,8}
+(4 rows)
+
+select array_append(x, 'q') from t;
+ERROR:  invalid input syntax for type integer: "q"
+LINE 1: select array_append(x, 'q') from t;
+                               ^
+select array_cat(x, '{q}') from t;
+ERROR:  invalid input syntax for type integer: "q"
+LINE 1: select array_cat(x, '{q}') from t;
+                            ^
+select date_trunc('month', d), age(d, '2019-01-01'), age('2020-02-02', d), date_part('day', d), to_char(d, 'YYYY'), date_bin('15 days', d, '2001-01-01') from t where id = 1;
+     date_trunc      |     age      |  age  | date_part | to_char |      date_bin       
+---------------------+--------------+-------+-----------+---------+---------------------
+ 2020-01-01 00:00:00 | 1 year 1 day | 1 mon |         2 | 2020    | 2019-12-23 00:00:00
+(1 row)
+
+select make_interval(days => '10'), make_interval('1'), make_timestamp('2020', '1', '2', '3', '4', '5.5'), make_time('1', '2', '3');
+ make_interval | make_interval |    make_timestamp     | make_time 
+---------------+---------------+-----------------------+-----------
+ 10 days       | 1 year        | 2020-01-02 03:04:05.5 | 01:02:03
+(1 row)
+
+select generate_series('1', '3');
+ERROR:  function generate_series(unknown, unknown) is not unique
+LINE 1: select generate_series('1', '3');
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select generate_series('1', 3), generate_series(1, '3', '2');
+ generate_series | generate_series 
+-----------------+-----------------
+               1 |               1
+               2 |               3
+               3 |                
+(3 rows)
+
+select * from generate_series(1, 6, '2') g;
+ g 
+---
+ 1
+ 3
+ 5
+(3 rows)
+
+select * from generate_series('1', 6, 2) g;
+ g 
+---
+ 1
+ 3
+ 5
+(3 rows)
+
+select generate_series('2020-01-01'::timestamp, '2020-01-02', '12 hours');
+   generate_series   
+---------------------
+ 2020-01-01 00:00:00
+ 2020-01-01 12:00:00
+ 2020-01-02 00:00:00
+(3 rows)
+
+select * from generate_series('2020-01-01'::timestamp, '2020-01-02', '12 hours');
+   generate_series   
+---------------------
+ 2020-01-01 00:00:00
+ 2020-01-01 12:00:00
+ 2020-01-02 00:00:00
+(3 rows)
+
+select * from generate_subscripts(array[4, 5], '1');
+ generate_subscripts 
+---------------------
+                   1
+                   2
+(2 rows)
+
+select * from unnest('{1,2}'::int[], '{a,b}'::text[]);
+ unnest | unnest 
+--------+--------
+      1 | a
+      2 | b
+(2 rows)
+
+select unnest('{1,2}');
+ERROR:  function unnest(unknown) is not unique
+LINE 1: select unnest('{1,2}');
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select * from unnest('{1,2}');
+ERROR:  function unnest(unknown) is not unique
+LINE 1: select * from unnest('{1,2}');
+                      ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select * from string_to_table('a,b', ',');
+ string_to_table 
+-----------------
+ a
+ b
+(2 rows)
+
+select * from regexp_split_to_table('a,b', ',');
+ regexp_split_to_table 
+-----------------------
+ a
+ b
+(2 rows)
+
+select * from json_to_recordset('[{"a":1}]') as x(a int);
+ a 
+---
+ 1
+(1 row)
+
+select bool_and('t'), bool_or('f'), every('t'), bit_and('3'::int), max('b'), min('a'), count('x') from t;
+ bool_and | bool_or | every | bit_and | max | min | count 
+----------+---------+-------+---------+-----+-----+-------
+ t        | f       | t     |       3 | b   | a   |     4
+(1 row)
+
+select avg('3') from t;
+ERROR:  function avg(unknown) is not unique
+LINE 1: select avg('3') from t;
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select corr('1', '2'), regr_count('1', 2) from t;
+ corr | regr_count 
+------+------------
+      |          4
+(1 row)
+
+select sum('3') over () from t;
+ERROR:  function sum(unknown) is not unique
+LINE 1: select sum('3') over () from t;
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select stddev('3') from t;
+ stddev 
+--------
+      0
+(1 row)
+
+select array_agg('a') from t;
+ERROR:  function array_agg(unknown) is not unique
+LINE 1: select array_agg('a') from t;
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select json_agg('a'), jsonb_agg('b') from t where id < 3;
+ERROR:  could not determine polymorphic type because input has type unknown
+select string_agg('a', 'b') from t;
+ string_agg 
+------------
+ abababa
+(1 row)
+
+select num_nonnulls('1', null, 2), concat('a', 1, null), concat_ws(',', 'a', 2), format('%s %s', 'a', '1');
+ num_nonnulls | concat | concat_ws | format 
+--------------+--------+-----------+--------
+            2 | a1     | a,2       | a 1
+(1 row)
+
+select concat(variadic array['a', 'b']), jsonb_extract_path('{"a": {"b": 1}}', 'a', 'b'), jsonb_extract_path('{"a": {"b": 1}}', variadic '{a,b}');
+ concat | jsonb_extract_path | jsonb_extract_path 
+--------+--------------------+--------------------
+ ab     | 1                  | 1
+(1 row)
+
+select greatest('1', 2), least('1', 2), coalesce('1', 2), nullif('1', 1);
+ greatest | least | coalesce | nullif 
+----------+-------+----------+--------
+        2 |     1 |        1 |       
+(1 row)
+
+select setseed('0.5'), pg_sleep('0');
+ setseed | pg_sleep 
+---------+----------
+         | 
+(1 row)
+
+select bit_count('\x01'), get_byte('\x0102', '1'), set_byte('\x0102'::bytea, '1', '3'), encode('\x01', 'hex'), decode('01', 'hex'), substr('\x010203'::bytea, '2');
+ERROR:  function bit_count(unknown) is not unique
+LINE 1: select bit_count('\x01'), get_byte('\x0102', '1'), set_byte(...
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+create sequence sq; select nextval('sq'), setval('sq', '5'), currval('sq'), setval('sq', '7', 'f'), nextval('sq');
+CREATE SEQUENCE
+ nextval | setval | currval | setval | nextval 
+---------+--------+---------+--------+---------
+       1 |      5 |       5 |      7 |       7
+(1 row)
+
+select txid_visible_in_snapshot('5', '10:20:'), pg_size_pretty('100'), pg_size_bytes('1 kB'), random('1', '1'), xid8('5');
+ERROR:  function pg_size_pretty(unknown) is not unique
+LINE 1: select txid_visible_in_snapshot('5', '10:20:'), pg_size_pret...
+                                                        ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select int4range('1', '5'), range_merge('[1,2]'::int4range, '[4,5]'), isempty('[1,1]'::int4range), int4range('1', '5', '[]'), lower('[1,2]'::int4range), numrange('1.5', '2.5') @> '2'::numeric;
+ int4range | range_merge | isempty | int4range | lower | ?column? 
+-----------+-------------+---------+-----------+-------+----------
+ [1,5)     | [1,6)       | f       | [1,6)     |     1 | t
+(1 row)
+
+select regexp_count('abab', 'a', '2'), regexp_instr('abab', 'a', '2'), regexp_substr('abab', 'b', '3'), regexp_replace('abab', 'a', 'x', '2'), regexp_replace('abab', 'a', 'x', '1', '2');
+ERROR:  invalid regular expression option: "2"
+HINT:  If you meant to use regexp_replace() with a start parameter, cast the fourth argument to integer explicitly.
+select numeric_send('1.5'), int4send('5'), int4_to_char, 1 from (select to_char('5', '99') as int4_to_char) x;
+ERROR:  function to_char(unknown, unknown) is not unique
+LINE 1: ....5'), int4send('5'), int4_to_char, 1 from (select to_char('5...
+                                                             ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+set timezone = 'UTC';
+SET
+select repeat('ab', 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select repeat('ab', 'zz');
+                            ^
+select repeat('ab', '2');
+ repeat 
+--------
+ abab
+(1 row)
+
+select lpad('ab', 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select lpad('ab', 'zz');
+                          ^
+select left('ab', 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select left('ab', 'zz');
+                          ^
+select left('ab', '1');
+ left 
+------
+ a
+(1 row)
+
+select substr('abcd', '2');
+ substr 
+--------
+ bcd
+(1 row)
+
+select substr('abcd', '2', 'x');
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select substr('abcd', '2', 'x');
+                                   ^
+select substring('abcd', 'zz');
+ substring 
+-----------
+ 
+(1 row)
+
+select chr('zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select chr('zz');
+                   ^
+select chr('65');
+ chr 
+-----
+ A
+(1 row)
+
+select make_date('x', 1, 1);
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select make_date('x', 1, 1);
+                         ^
+select make_date('2020', '1', '1');
+ make_date  
+------------
+ 2020-01-01
+(1 row)
+
+select round(1.5, 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select round(1.5, 'zz');
+                          ^
+select round(1.555, '1');
+ round 
+-------
+   1.6
+(1 row)
+
+select split_part('a,b', ',', 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select split_part('a,b', ',', 'zz');
+                                      ^
+select split_part('a,b', ',', '2');
+ split_part 
+------------
+ b
+(1 row)
+
+select to_char(1, 5);
+ERROR:  function to_char(integer, integer) does not exist
+LINE 1: select to_char(1, 5);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select array_length(array[1], '1');
+ array_length 
+--------------
+            1
+(1 row)
+
+select array_append(array[1], 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select array_append(array[1], 'zz');
+                                      ^
+select array_append(array[1], '2');
+ array_append 
+--------------
+ {1,2}
+(1 row)
+
+select array_position(array[1,2], '2');
+ array_position 
+----------------
+              2
+(1 row)
+
+select array_position(array[1,2], 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select array_position(array[1,2], 'zz');
+                                          ^
+select mod(5, 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select mod(5, 'zz');
+                      ^
+select mod(5, '3');
+ mod 
+-----
+   2
+(1 row)
+
+select power(2, 'zz');
+ERROR:  invalid input syntax for type double precision: "zz"
+LINE 1: select power(2, 'zz');
+                        ^
+select power(2, '3');
+ power 
+-------
+     8
+(1 row)
+
+select date_part('day', 'zz');
+ERROR:  function date_part(unknown, unknown) is not unique
+LINE 1: select date_part('day', 'zz');
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select age('zz');
+ERROR:  function age(unknown) is not unique
+LINE 1: select age('zz');
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select age(timestamp '2020-01-01', 'zz');
+ERROR:  invalid input syntax for type timestamp: "zz"
+LINE 1: select age(timestamp '2020-01-01', 'zz');
+                                           ^
+select pg_sleep('zz');
+ERROR:  invalid input syntax for type double precision: "zz"
+LINE 1: select pg_sleep('zz');
+                        ^
+select generate_series('zz', 3);
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select generate_series('zz', 3);
+                               ^
+select generate_series('1', 3);
+ generate_series 
+-----------------
+               1
+               2
+               3
+(3 rows)
+
+select * from generate_series(1, '3');
+ generate_series 
+-----------------
+               1
+               2
+               3
+(3 rows)
+
+select * from generate_series(date '2020-01-01', '2020-01-02', '1 day');
+    generate_series     
+------------------------
+ 2020-01-01 00:00:00+00
+ 2020-01-02 00:00:00+00
+(2 rows)
+
+select * from generate_series(1, 5, 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select * from generate_series(1, 5, 'zz');
+                                            ^
+select jsonb_array_length('zz');
+ERROR:  invalid input syntax for type json
+LINE 1: select jsonb_array_length('zz');
+                                  ^
+DETAIL:  Token "zz" is invalid.
+CONTEXT:  JSON data, line 1: zz
+select jsonb_build_object('a', 'zz');
+ jsonb_build_object 
+--------------------
+ {"a": "zz"}
+(1 row)
+
+select width_bucket(5, 1, 10, 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select width_bucket(5, 1, 10, 'zz');
+                                      ^
+select concat_ws(',', 'zz', 1);
+ concat_ws 
+-----------
+ zz,1
+(1 row)
+
+select setseed('zz');
+ERROR:  invalid input syntax for type double precision: "zz"
+LINE 1: select setseed('zz');
+                       ^
+select format('%s', 'zz');
+ format 
+--------
+ zz
+(1 row)
+
+select overlay('abc' placing 'x' from 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select overlay('abc' placing 'x' from 'zz');
+                                              ^
+select substring('abc' from 'zz');
+ substring 
+-----------
+ 
+(1 row)
+
+select substring('abc' from 2 for 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select substring('abc' from 2 for 'zz');
+                                          ^
+select extract(day from 'zz');
+ERROR:  function pg_catalog.extract(unknown, unknown) is not unique
+LINE 1: select extract(day from 'zz');
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select has_table_privilege('zz', 'select');
+ERROR:  relation "zz" does not exist
+select bit_length('zz'), octet_length('zz');
+ bit_length | octet_length 
+------------+--------------
+         16 |            2
+(1 row)
+
+select sqrt('zz');
+ERROR:  invalid input syntax for type double precision: "zz"
+LINE 1: select sqrt('zz');
+                    ^
+select sqrt('4');
+ sqrt 
+------
+    2
+(1 row)
+
+select ln('zz');
+ERROR:  invalid input syntax for type double precision: "zz"
+LINE 1: select ln('zz');
+                  ^
+select trunc(1.5, 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select trunc(1.5, 'zz');
+                          ^
+select get_bit('\x01', 'zz');
+ERROR:  function get_bit(unknown, unknown) is not unique
+LINE 1: select get_bit('\x01', 'zz');
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select btrim('zz', 5);
+ERROR:  function btrim(unknown, integer) does not exist
+LINE 1: select btrim('zz', 5);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select num_nulls('zz');
+ num_nulls 
+-----------
+         0
+(1 row)
+
+select pg_typeof(repeat('ab', '2'));
+ pg_typeof 
+-----------
+ text
+(1 row)
+
+select ntile('zz') over ();
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select ntile('zz') over ();
+                     ^
+select ntile('2') over ();
+ ntile 
+-------
+     1
+(1 row)
+
+select nth_value(1, 'zz') over ();
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select nth_value(1, 'zz') over ();
+                            ^
+select nth_value(1, '1') over ();
+ nth_value 
+-----------
+         1
+(1 row)
+
+select lead(1, '1') over ();
+ lead 
+------
+     
+(1 row)
+
+select lead(1, 1, 'zz') over ();
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: select lead(1, 1, 'zz') over ();
+                          ^
+select string_agg('a', 5);
+ERROR:  function string_agg(unknown, integer) does not exist
+LINE 1: select string_agg('a', 5);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select percentile_cont('zz') within group (order by 1.0);
+ERROR:  invalid input syntax for type double precision: "zz"
+LINE 1: select percentile_cont('zz') within group (order by 1.0);
+                               ^

@@ -2,6 +2,8 @@ package executor
 
 import (
 	"testing"
+
+	"github.com/goopg/goopg/internal/catalog"
 )
 
 // TestArrayAggStringAggHonorDateStyle pins the next M-NIGHTLY DateStyle
@@ -39,7 +41,7 @@ func TestArrayAggStringAggHonorDateStyle(t *testing.T) {
 	if got, want := rows[0][0].Format(), "14.07.2026, 15.07.2026"; got != want {
 		t.Errorf("string_agg = %q, want %q (German DateStyle)", got, want)
 	}
-	if got, want := rows[0][1].Format(), "{14.07.2026,15.07.2026}"; got != want {
+	if got, want := OutputText(ctx, catalog.Type{Name: "date", IsArray: true}, rows[0][1]), "{14.07.2026,15.07.2026}"; got != want {
 		t.Errorf("array_agg = %q, want %q (German DateStyle)", got, want)
 	}
 }

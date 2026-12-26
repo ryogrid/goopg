@@ -1,6 +1,6 @@
 package xlog
 
-// no_logical_insert.go — HEAP_INSERT_NO_LOGICAL for goopg's in-place table
+// no_logical_insert.go — HEAP_INSERT_NO_LOGICAL for goopg's table
 // rewrites. M0149-0061l.
 //
 // PG rewrites a table (ALTER TABLE ... ALTER COLUMN TYPE, a rewriting ADD
@@ -10,15 +10,14 @@ package xlog
 // TOAST rows are HEAP_INSERT_NO_LOGICAL, which leaves
 // XLH_INSERT_CONTAINS_NEW_TUPLE clear so DecodeInsert ignores them).
 //
-// goopg rewrites in place: it truncates the table's own relfilenode and
-// re-inserts every row through the ordinary insert path, so without a mark
-// each re-inserted row reached subscribers as a fresh INSERT
+// goopg has no relrewrite: the new file's rows go through the ordinary insert
+// path, so without a mark each of them reached subscribers as a fresh INSERT
 // (013_partition.pl: the subscriber's insert_exists loop after the
 // publisher's ALTER TABLE tab5 DROP COLUMN b). The rewrite registers its
-// (relation, xid) here for the duration of the re-insert; the heap-insert
-// WAL hook then leaves XLH_INSERT_CONTAINS_NEW_TUPLE clear, exactly as
-// heap_insert does under HEAP_INSERT_NO_LOGICAL, and Classify skips the
-// record as DecodeInsert does.
+// (new file, xid) here for the duration of the copy; the heap-insert WAL hook
+// then leaves XLH_INSERT_CONTAINS_NEW_TUPLE clear, exactly as heap_insert
+// does under HEAP_INSERT_NO_LOGICAL, and Classify skips the record as
+// DecodeInsert does.
 
 import (
 	"sync"

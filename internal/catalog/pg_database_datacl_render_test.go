@@ -19,12 +19,8 @@ func TestPGDatabaseRendersNonLiveDatabaseDatacl(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateDatabase: %v", err)
 	}
-	// Seed the same shape execDatabaseACLChange produces for a GRANT.
-	for _, p := range []string{"TEMPORARY", "CONNECT"} {
-		c.GrantTablePrivilege(otherOid, "PUBLIC", p)
-	}
-	c.GrantTablePrivilege(otherOid, "r1", "CONNECT")
-	c.GrantTablePrivilege(c.DBOID(), "PUBLIC", "CONNECT")
+	c.SetObjectACL(ACLKey{OID: otherOid}, []ACLItem{{Grantor: 10, Mode: 1 << 11}})
+	c.SetObjectACL(ACLKey{OID: c.DBOID()}, []ACLItem{{Grantee: 10, Grantor: 10, Mode: 1 << 11}})
 
 	tbl, ok := c.ns(DefaultDBOid).tables["pg_catalog.pg_database"]
 	if !ok {
@@ -36,10 +32,10 @@ func TestPGDatabaseRendersNonLiveDatabaseDatacl(t *testing.T) {
 		got[row[datnameIdx]] = row[dataclIdx]
 	}
 
-	if want := c.DatabaseACLText(otherOid); got["otherdb"] != want || want == "" {
+	if want := c.ObjectACLText(ACLKey{OID: otherOid}); got["otherdb"] != want || want == "" {
 		t.Errorf("otherdb datacl rendered %q; want the projected ACL %q", got["otherdb"], want)
 	}
-	if want := c.DatabaseACLText(c.DBOID()); got["postgres"] != want || want == "" {
+	if want := c.ObjectACLText(ACLKey{OID: c.DBOID()}); got["postgres"] != want || want == "" {
 		t.Errorf("postgres datacl rendered %q; want %q", got["postgres"], want)
 	}
 	// A database with no ACL must stay NULL, not render an empty array:

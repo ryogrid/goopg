@@ -108,12 +108,9 @@ func TestDeclaredParamTypeReachesPlanner(t *testing.T) {
 	if got := value(simpleStmt(t, conn, r, `EXECUTE p('(1,x)')`)); got != "x" {
 		t.Errorf("EXECUTE: got %q, want x", got)
 	}
-	// The types belong to the EXECUTE alone.
-	if f := simpleStmt(t, conn, r, `PREPARE q AS SELECT ($1).label`); hasError(f) {
-		t.Fatalf("PREPARE q: %+v", f)
-	}
-	if f := simpleStmt(t, conn, r, `EXECUTE q('(1,x)')`); !hasError(f) {
-		t.Errorf("EXECUTE q: $1 is untyped, want an error")
+	// The types belong to the EXECUTE alone, and nothing gives $1 a type here.
+	if f := simpleStmt(t, conn, r, `PREPARE q AS SELECT ($1).label`); !hasError(f) {
+		t.Errorf("PREPARE q: $1 is untyped, want an error")
 	}
 
 	ct := cat.(*catalog.InMemory).LookupCompositeType("lab")

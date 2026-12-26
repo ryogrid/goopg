@@ -27,9 +27,9 @@ func TestPGShdependRows(t *testing.T) {
 		c.mu.Unlock()
 	}
 	for _, db := range []uint32{16385, 16391} {
-		add(db, &Table{Schema: "public", Name: "tab_foobar", OID: 16387, Owner: "role_foobar",
+		add(db, &Table{Schema: "public", Name: "tab_foobar", OID: 16387, Owner: role,
 			Policies: []PolicyInfo{{Name: "pol_foobar", OID: 16390, Roles: []uint32{role}}}})
-		add(db, &Table{Schema: "public", Name: "tab_super", OID: 16400, Owner: "postgres",
+		add(db, &Table{Schema: "public", Name: "tab_super", OID: 16400, Owner: 10,
 			Policies: []PolicyInfo{{Name: "pol_public", OID: 16401, Roles: []uint32{0}}}})
 		add(db, &Table{Schema: "public", Name: "tab_default", OID: 16402})
 	}

@@ -1,7 +1,9 @@
 package optimizer
 
 import (
+	"context"
 	"math"
+	"math/bits"
 
 	"github.com/goopg/goopg/internal/executor/hashsize"
 	"github.com/goopg/goopg/internal/parser"
@@ -33,6 +35,11 @@ import (
 // test asserts the two agree. Threaded from the session at path-generation time
 // (C3.2/C4); until then the defaults are used.
 type costParams struct {
+	ctx context.Context // of the statement
+	// innerUnique is extra->inner_unique of the pair of relations whose join
+	// paths are being made (JoinPathExtraData): the inner one has at most one
+	// row for a row of the outer one. Each join path keeps it.
+	innerUnique       bool
 	seqPageCost       float64
 	randomPageCost    float64
 	cpuTupleCost      float64
@@ -66,6 +73,8 @@ type costParams struct {
 	// session in scope (the same gap `ParallelSettings` exists to bridge for
 	// the parallel post-pass). Deferral ledger 2026-08-05 M0127-P5.7-a.
 	workMem int64
+	// hashMemMultiplier is the GUC that workMem contains; 0 if it is 1.
+	hashMemMultiplier float64
 
 	// enable* are PG's planner-method GUCs (take2 P2-05, B-17a/B-17d). True
 	// means the method is enabled; a disabled method still PRODUCES its path
@@ -86,6 +95,8 @@ type costParams struct {
 	enableMemoize bool
 	// enablePartitionwiseJoin is PlannerSettings.EnablePartitionwiseJoin.
 	enablePartitionwiseJoin bool
+	// enablePartitionwiseAggregate is PlannerSettings.EnablePartitionwiseAggregate.
+	enablePartitionwiseAggregate bool
 	// keepAppendRelsWhole is PlannerSettings.KeepAppendRelsWhole.
 	keepAppendRelsWhole bool
 	// enableMaterial is `enable_material`, a GENERATION gate in PG: the
@@ -101,6 +112,7 @@ type costParams struct {
 	enableSeqScan    bool
 	enableIndexScan  bool
 	enableBitmapScan bool
+	enableTidScan    bool // create_tidscan_paths' gate
 	// enableGatherMerge is `enable_gathermerge` (C-19d): cost_gather_merge's
 	// own flag (costsize.c:536, `path->path.disabled_nodes = input_disabled_
 	// nodes + (enable_gathermerge ? 0 : 1)`). It is the COUNTING form of
@@ -153,6 +165,7 @@ func defaultCostParams() costParams {
 		// executor's buildGeometry calls. Writing the bare default here again
 		// is what let the two drift apart in the first place.
 		workMem:         hashsize.HashMemLimit(hashsize.DefaultMemLimitBytes, hashsize.DefaultHashMemMultiplier),
+		hashMemMultiplier: hashsize.DefaultHashMemMultiplier,
 		enableHashJoin:  true,
 		enableParallelHash: true,
 		enableMergeJoin: true,
@@ -162,9 +175,9 @@ func defaultCostParams() costParams {
 		enableSeqScan:   true,
 		enableIndexScan: true,
 		enableBitmapScan: true,
+		enableTidScan:    true,
 		enableGatherMerge: true,
 		enableMemoize:   true,
-		enablePartitionwiseJoin: true,
 		enableMaterial:  true,
 		geqo:            GeqoEnabled(),
 		geqoThreshold:   GeqoThreshold(),
@@ -368,8 +381,8 @@ func costSortRunWithWidth(cp costParams, inputRows float64, ncols int, avgVarByt
 			// never spills. Without a bound output == tuples and this
 			// is the old condition exactly.
 			npages := math.Ceil(inputBytes / blockSizeBytes)
-			nruns := inputBytes / float64(cp.workMem)
-			mergeorder := tuplesortMergeOrder(cp.workMem)
+			nruns := inputBytes / float64(cp.sortMem())
+			mergeorder := tuplesortMergeOrder(cp.sortMem())
 			logRuns := 1.0
 			if nruns > mergeorder {
 				logRuns = math.Ceil(math.Log(nruns) / math.Log(mergeorder))
@@ -397,11 +410,20 @@ func costSortRunWithWidth(cp costParams, inputRows float64, ncols int, avgVarByt
 	return Cost{Startup: startup, Total: startup + cp.cpuOperatorCost*tuples}
 }
 
+// sortMem is work_mem itself, the memory of a sort or a tuplestore: only hash tables
+// get hash_mem_multiplier times as much.
+func (cp costParams) sortMem() int64 {
+	if cp.hashMemMultiplier > 1 {
+		return int64(float64(cp.workMem) / cp.hashMemMultiplier)
+	}
+	return cp.workMem
+}
+
 func sortByteBranch(cp costParams, tuples, output, inputBytes, outputBytes float64, valid bool) string {
 	if !valid || cp.workMem <= 0 {
 		return "unknown-width"
 	}
-	sortMemBytes := float64(cp.workMem)
+	sortMemBytes := float64(cp.sortMem())
 	if outputBytes > sortMemBytes {
 		return "disk"
 	}
@@ -518,7 +540,7 @@ func costIncrementalSort(cp costParams, inputCost Cost, inputTuples float64, inp
 // path: PG plans GROUP BY ROLLUP / GROUPING SETS through
 // create_groupingsets_path whether or not there are aggregates, so every
 // group pays its cpu_tuple_cost emit.
-func costAggSortedRollup(cp costParams, inputRows, inputStartup, inputTotal float64, numGroupCols int, numGroups float64, nAggs int) Cost {
+func costAggSortedRollup(cp costParams, inputRows, inputStartup, inputTotal float64, numGroupCols int, numGroups float64, ac aggCosts) Cost {
 	tuples := inputRows
 	if tuples < 0 {
 		tuples = 0
@@ -527,15 +549,29 @@ func costAggSortedRollup(cp costParams, inputRows, inputStartup, inputTotal floa
 	if groups < 1 {
 		groups = 1
 	}
-	per := cp.cpuOperatorCost * float64(nAggs)
-	total := inputTotal + per*tuples + cp.cpuOperatorCost*float64(numGroupCols)*tuples +
-		per*groups + cp.cpuTupleCost*groups
+	total := inputTotal + ac.transPerTuple*tuples + cp.cpuOperatorCost*float64(numGroupCols)*tuples +
+		ac.finalPerGroup*groups + cp.cpuTupleCost*groups
 	return Cost{Startup: inputStartup, Total: total}
 }
 
 func costAgg(cp costParams, strategy AggStrategy, inputRows, inputStartup, inputTotal float64, numGroupCols int, numGroups float64, nAggs int, inWidth int) Cost {
 	return costAggClause(cp, strategy, inputRows, inputStartup, inputTotal, numGroupCols, numGroups, nAggs, inWidth,
 		legacyAggCosts(cp, nAggs))
+}
+
+// costAggNode is costAggClause for one of the arms of agg. A GROUP BY of
+// constants only (GroupedNoKeys) goes through the arms of the plain aggregate,
+// but PostgreSQL has AGG_SORTED with no columns there, or a Group without
+// aggregates: the group starts with its first row. Serial, partial and finalize
+// arms have to agree, or one of them wins by its startup cost alone.
+func costAggNode(cp costParams, agg *Aggregate, strategy AggStrategy, inputRows, inputStartup, inputTotal float64, numGroupCols int, numGroups float64, inWidth int, ac aggCosts) Cost {
+	if agg.GroupedNoKeys && numGroupCols == 0 {
+		if len(agg.Aggs) == 0 && !agg.DroppedAggs {
+			return Cost{Startup: inputStartup, Total: inputTotal}
+		}
+		strategy = AggStrategySorted
+	}
+	return costAggClause(cp, strategy, inputRows, inputStartup, inputTotal, numGroupCols, numGroups, len(agg.Aggs), inWidth, ac)
 }
 
 // costAggClause is cost_agg (costsize.c) over the AggClauseCosts that
@@ -582,6 +618,9 @@ func costAggClause(cp costParams, strategy AggStrategy, inputRows, inputStartup,
 		startup += groupCmpPerTuple * tuples
 	}
 	total := startup + finalPerGroup*groups + cp.cpuTupleCost*groups
+	if numGroupCols == 0 {
+		startup += finalPerGroup // AGG_PLAIN has its one row done then
+	}
 
 	// SPILL ARM (R3, plan-parity-fix-take2) — `cost_agg`'s AGG_HASHED tail
 	// (costsize.c:2783-2840). This arm used to be absent, and the comment
@@ -627,13 +666,12 @@ func costAggClause(cp costParams, strategy AggStrategy, inputRows, inputStartup,
 	// `year_total` store arm (2.6M groups) priced a 3 GB hash table, spilled,
 	// and lost to a parallel sort where PG's 213-byte rows fit in 1 GB and
 	// hash. The fix2r guard widening (a fixed-width input prices a real
-	// footprint) stands: any known width fires the arm. inWidth == 0 means
-	// "no width estimate" (`addDistinctPaths`) and still declines.
+	// footprint) stands: any known width fires the arm.
 	//
 	// The arm never changes which rows a plan returns, only its cost.
 	if strategy == AggStrategyHashed && inWidth > 0 {
 		width := float64(inWidth)
-		entry := hashAggEntrySize(nAggs, width)
+		entry := ac.hashEntrySize(nAggs, width)
 		memLimit, ngroupsLimit, numPartitions := hashAggSetLimits(cp, entry, groups)
 		nbatches := math.Max(groups*entry/memLimit, groups/ngroupsLimit)
 		nbatches = math.Max(math.Ceil(nbatches), 1)
@@ -665,11 +703,9 @@ func costAggClause(cp costParams, strategy AggStrategy, inputRows, inputStartup,
 // the MAXALIGNed minimal tuple, and one AggStatePerGroupData per transition.
 // (Before M0141-S2a-fix2r-a the TupleHashEntrySize term was omitted.)
 //
-// transitionSpace is 0 — goopg
-// has no per-aggregate transition-space estimate, and PG's own expression
-// degrades to the same when it is 0. Getting it wrong can only UNDER-charge,
-// never invent a spill that PG would not see.
-func hashAggEntrySize(numTrans int, tupleWidth float64) float64 {
+// transitionSpace is allocated outside of the tuple, by an AllocSet, which rounds
+// up to a power of two.
+func hashAggEntrySize(numTrans int, tupleWidth float64, transitionSpace int) float64 {
 	const (
 		tupleHashEntrySize       = 16 // sizeof(TupleHashEntryData)
 		sizeofMinimalTupleHeader = 16 // MAXALIGN(SizeofMinimalTupleHeader)
@@ -679,7 +715,19 @@ func hashAggEntrySize(numTrans int, tupleWidth float64) float64 {
 	tupleSize := float64(sizeofMinimalTupleHeader) + tupleWidth
 	// MAXALIGN(tupleSize)
 	tupleChunk := math.Ceil(tupleSize/maxAlign) * maxAlign
-	return tupleHashEntrySize + tupleChunk + float64(numTrans*perGroupDataSize)
+	chunk := 0
+	if transitionSpace > 0 {
+		chunk = 8 + 1<<bits.Len(uint(transitionSpace-1)) // CHUNKHDRSZ, pg_nextpower2_size_t
+	}
+	return tupleHashEntrySize + tupleChunk + float64(numTrans*perGroupDataSize) + float64(chunk)
+}
+
+// hashEntrySize is hashAggEntrySize for the aggregates that ac is the cost of.
+func (ac aggCosts) hashEntrySize(nAggs int, tupleWidth float64) float64 {
+	if ac.transStates >= 0 {
+		nAggs = ac.transStates
+	}
+	return hashAggEntrySize(nAggs, tupleWidth, ac.transitionSpace)
 }
 
 // hashAggSetLimits is `hash_agg_set_limits` (nodeAgg.c:1809). `cp.workMem` is
@@ -825,10 +873,10 @@ type hashJoinInputs struct {
 
 	// outerAvgVarBytes / innerAvgVarBytes are the average total variable-width
 	// payload per row of each side — the `avgVarBytes` parameter of
-	// innerBucketSize is `innerbucketsize` from estimate_hash_bucket_stats:
-	// the share of the inner relation in one bucket. Zero means "no usable
-	// statistic" and suppresses the bucket-walk term entirely. take2 P2-11.
-	innerBucketSize float64
+	// innerBuckets give `innerbucketsize`, the share of the inner relation in
+	// one bucket. None means "no usable statistic" and suppresses the
+	// bucket-walk term entirely. take2 P2-11.
+	innerBuckets hashKeyBuckets
 
 	// final carries the fail-closed INNER-only evidence that selects the
 	// inner-unique branch of final_cost_hashjoin. Its zero value preserves the
@@ -888,11 +936,15 @@ func (in hashJoinInputs) hashGeometryInputs(cp costParams) (float64, int64) {
 // as one that does not — which is the distinction that decides the plan.
 // leftdeep-joins 04 §4, 06 §5.
 func hashJoinCost(cp costParams, in hashJoinInputs) Cost {
-	if in.final.uniquePathInner {
-		geoRows, geoMem := in.hashGeometryInputs(cp)
-		if g, ok := pgHashGeometry(geoRows, in.innerWidth, geoMem); ok && g.virtualBuckets > 0 {
-			in.innerBucketSize = 1.0 / float64(g.virtualBuckets)
-		}
+	geoRows, geoMem := in.hashGeometryInputs(cp)
+	geometry, geometryOK := pgHashGeometry(geoRows, in.innerWidth, geoMem)
+	virtualBuckets := math.Inf(1)
+	if geometryOK && geometry.virtualBuckets > 0 {
+		virtualBuckets = float64(geometry.virtualBuckets)
+	}
+	innerBucketSize, innerMcvFreq := in.innerBuckets.fraction(virtualBuckets), in.innerBuckets.mcvFreq()
+	if in.final.uniquePathInner && geometryOK {
+		innerBucketSize, innerMcvFreq = 1/virtualBuckets, 0
 	}
 	// Build: read + hash every inner row, all before the first probe.
 	build := (cp.cpuOperatorCost*float64(in.numHashClauses)+cp.cpuTupleCost)*in.innerRows + in.inner.Total
@@ -918,7 +970,7 @@ func hashJoinCost(cp costParams, in hashJoinInputs) Cost {
 	// bucket. Without it a hash join on a low-ndistinct key is priced exactly
 	// like one on a unique key, which is the degeneracy Q78 hit.
 	//
-	// innerBucketSize == 0 means "no usable statistic"; the term is then
+	// innerBuckets == nil means "no usable statistic"; the term is then
 	// SKIPPED rather than guessed, so a stats-less plan costs exactly as it did
 	// before this change.
 	if in.final.innerUnique || in.final.earlyExit {
@@ -926,9 +978,9 @@ func hashJoinCost(cp costParams, in hashJoinInputs) Cost {
 		// relation coordinates; outerRows is this serial or partial candidate's
 		// path coordinate.
 		outerMatched := math.RoundToEven(in.outerRows * in.final.outerMatchFrac)
-		if in.innerBucketSize > 0 {
+		if innerBucketSize > 0 {
 			innerScanFrac := 2.0 / (math.Max(1.0, in.final.matchCount) + 1.0)
-			bucketTuples := clampRowEst(in.innerRows * in.innerBucketSize * innerScanFrac)
+			bucketTuples := clampRowEst(in.innerRows * innerBucketSize * innerScanFrac)
 			run += hashQual * outerMatched * bucketTuples * 0.5
 		}
 		// PG's hashjointuples in this branch is outer_matched_rows, not the
@@ -944,8 +996,7 @@ func hashJoinCost(cp costParams, in hashJoinInputs) Cost {
 		// R91: final_cost_hashjoin prices unmatched inner-unique probes against
 		// PG's packed-tuple virtual buckets, not Goopg's map capacity. The
 		// bucket walk pays hash_qual_cost.per_tuple (hashQual).
-		geoRows, geoMem := in.hashGeometryInputs(cp)
-		if geometry, ok := pgHashGeometry(geoRows, in.innerWidth, geoMem); ok {
+		if geometryOK {
 			unmatched := in.outerRows - outerMatched
 			if unmatched > 0 {
 				bucketTuples := clampRowEst(in.innerRows / float64(geometry.virtualBuckets))
@@ -953,8 +1004,8 @@ func hashJoinCost(cp costParams, in hashJoinInputs) Cost {
 			}
 		}
 	} else {
-		if in.innerBucketSize > 0 {
-			bucketTuples := clampRowEst(in.innerRows * in.innerBucketSize)
+		if innerBucketSize > 0 {
+			bucketTuples := clampRowEst(in.innerRows * innerBucketSize)
 			run += hashQual * in.outerRows * bucketTuples * 0.5
 		}
 		// PG's hashjointuples here is approx_tuple_count over the hash
@@ -966,11 +1017,20 @@ func hashJoinCost(cp costParams, in hashJoinInputs) Cost {
 		run += (cp.cpuTupleCost + in.qualPerTuple) * tuples
 	}
 
+	// The rows of the most common value are all in one batch. If they do not fit
+	// into the memory, hash only if there is no other way.
+	if in.innerWidth > 0 && relationByteSize(clampRowEst(in.innerRows*innerMcvFreq), in.innerWidth) > float64(cp.workMem) {
+		startup += disableCost
+	}
+
 	batchStartup, batchRun := hashJoinBatchCost(cp, in)
 	startup += batchStartup
 	run += batchRun
 	return Cost{Startup: startup, Total: startup + run}
 }
+
+// disableCost is disable_cost of costsize.c.
+const disableCost = 1e10
 
 // hashJoinInitialCost is initial_cost_hashjoin (costsize.c): the build, the
 // probe's hashing and the batch I/O — everything hashJoinCost charges before
@@ -1168,7 +1228,7 @@ func mergeJoinCost(cp costParams, outer, inner Cost, outerRows, innerRows, outpu
 		materialize = true
 	case !mi.sorted && !mi.markRestore:
 		materialize = true
-	case cp.enableMaterial && mi.sorted && mi.bytes > float64(cp.workMem):
+	case cp.enableMaterial && mi.sorted && mi.bytes > float64(cp.sortMem()):
 		materialize = true
 	}
 	if materialize {
@@ -1249,7 +1309,7 @@ func mergeInnerFor(ip *Path, sorted bool, jt parser.JoinType, innerUnique bool, 
 		sorted:          sorted,
 		markRestore:     execSupportsMarkRestore(ip),
 		skipMarkRestore: (jt == parser.JoinSemi || jt == parser.JoinAnti || innerUnique) && len(residual) == 0,
-		bytes:           relationByteSize(ip.Rows, pathAvgVarBytes(ip), pathNCols(ip)),
+		bytes:           relationByteSize(ip.Rows, pathWidth(ip)),
 	}
 }
 

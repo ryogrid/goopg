@@ -194,7 +194,7 @@ func TestTupleVisibleNonLockXmaxRegression(t *testing.T) {
 // must resolve the updater member through the MultiXact store and judge
 // visibility against that real updater xid — mirroring upstream
 // HeapTupleSatisfiesMVCC's HEAP_XMAX_IS_MULTI handling and the executor's
-// isConcurrentlyUpdated twin (sibling-paths rule).
+// heapTupleUpdateStatus twin (sibling-paths rule).
 func TestTupleVisibleMultiXact(t *testing.T) {
 	// xid < 10 is seen as committed; 15 is in-progress; >= 20 is in the future.
 	snap := Snapshot{

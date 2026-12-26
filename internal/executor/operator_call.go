@@ -29,6 +29,10 @@ func evalOperatorCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (d Dat
 		d, err = evalExprSlot(x.BinaryForm(x.Args[0], x.Args[1]), slot, ctx)
 		return d, true, err
 	case op.ProcSchema == "":
+		if p, ok := builtinProcs[op.Proc]; ok {
+			d, err = callBuiltinProc(p, x, slot, ctx)
+			return d, true, err
+		}
 		return Datum{}, false, nil
 	}
 	args := make([]Datum, len(x.Args))
@@ -56,6 +60,9 @@ func callOperatorRoutine(x *optimizer.FuncCall, args []Datum, ctx *Context) (Dat
 	if err := checkRoutineExecute(ctx, r, r.Name); err != nil {
 		return Datum{}, err
 	}
+	if r.Language == "c" {
+		defer ctx.setCallArgs(x.Args)()
+	}
 	return executeStoredRoutine(r, args, ctx, x.Pos())
 }
 
@@ -69,7 +76,7 @@ func evalOperatorArray(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 	if err != nil || arr.IsNull() {
 		return NullDatum, err
 	}
-	items, err := collectInValues(&optimizer.InExpr{Operand: x.Args[0], List: []optimizer.Expr{x.Args[1]}, Quantified: true}, slotToRow(slot), ctx)
+	items, err := collectInValues(&optimizer.InExpr{Operand: x.Args[0], List: []optimizer.Expr{x.Args[1]}, Quantified: true}, slot, ctx)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -95,6 +102,8 @@ func evalOperatorArray(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 			switch {
 			case x.Op.Code != parser.OpUnknown:
 				res, err = evalBinary(x.Op.Code, left, it, x.Pos(), ctx)
+			case isTextSearchQueryFunc(x.Op.ProcName):
+				res, err = callTextSearchQueryFunc(ctx, x.Op.ProcName, x, []Datum{left, it})
 			case x.Op.ProcSchema == "":
 				return Datum{}, &ExecError{Code: "0A000", Pos: x.Pos(), Message: "operator " + x.Op.Name + " is not supported with " + x.Op.Quantifier}
 			default:

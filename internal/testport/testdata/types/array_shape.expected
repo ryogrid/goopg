@@ -1,0 +1,412 @@
+-- Arrays with several dimensions or with other lower bounds: input, storage, functions.
+create table t0(k int, a int[], b text[]); insert into t0 values (1,'[0:1]={1,2}','{{a,"b,c"},{NULL,d}}'),(2,'{{1,2},{3,4}}','{}'),(3,'[-1:0][2:3]={{1,2},{3,4}}','[3:3]={"x y"}'); select * from t0; select k, a[0], a[1:1], a[1][1], array_lower(a,1), array_dims(a), b[3] from t0; select a::text from t0; copy t0 to stdout; select '[0:1]={1,2}'::int[], a||5 from t0 where k=1;
+CREATE TABLE
+INSERT 0 3
+ k |             a             |          b           
+---+---------------------------+----------------------
+ 1 | [0:1]={1,2}               | {{a,"b,c"},{NULL,d}}
+ 2 | {{1,2},{3,4}}             | {}
+ 3 | [-1:0][2:3]={{1,2},{3,4}} | [3:3]={"x y"}
+(3 rows)
+
+ k | a |    a    | a | array_lower | array_dims  |  b  
+---+---+---------+---+-------------+-------------+-----
+ 1 | 1 | {2}     |   |           0 | [0:1]       | 
+ 2 |   | {{1,2}} | 1 |           1 | [1:2][1:2]  | 
+ 3 |   | {}      |   |          -1 | [-1:0][2:3] | x y
+(3 rows)
+
+             a             
+---------------------------
+ [0:1]={1,2}
+ {{1,2},{3,4}}
+ [-1:0][2:3]={{1,2},{3,4}}
+(3 rows)
+
+1	[0:1]={1,2}	{{a,"b,c"},{NULL,d}}
+2	{{1,2},{3,4}}	{}
+3	[-1:0][2:3]={{1,2},{3,4}}	[3:3]={"x y"}
+    int4     |   ?column?    
+-------------+---------------
+ [0:1]={1,2} | [0:2]={1,2,5}
+(1 row)
+
+select '[0:1]={1,2}'::int[]; select '{{1,2},{3,4}}'::int[]; select ' { {1 , 2}, { 3,4} } '::int[]; select '[1:2]={1,2}'::int[]; select '{{1,2},{3}}'::int[]; select '{1,{2}}'::int[]; select '[0:2]={1,2}'::int[]; select '[2:1]={}'::int[];
+    int4     
+-------------
+ [0:1]={1,2}
+(1 row)
+
+     int4      
+---------------
+ {{1,2},{3,4}}
+(1 row)
+
+     int4      
+---------------
+ {{1,2},{3,4}}
+(1 row)
+
+ int4  
+-------
+ {1,2}
+(1 row)
+
+ERROR:  malformed array literal: "{{1,2},{3}}"
+LINE 1: select '{{1,2},{3}}'::int[];
+               ^
+DETAIL:  Multidimensional arrays must have sub-arrays with matching dimensions.
+ERROR:  malformed array literal: "{1,{2}}"
+LINE 1: select '{1,{2}}'::int[];
+               ^
+DETAIL:  Multidimensional arrays must have sub-arrays with matching dimensions.
+ERROR:  malformed array literal: "[0:2]={1,2}"
+LINE 1: select '[0:2]={1,2}'::int[];
+               ^
+DETAIL:  Specified array dimensions do not match array contents.
+ERROR:  upper bound cannot be less than lower bound
+LINE 1: select '[2:1]={}'::int[];
+               ^
+select unnest('{{1,2},{3,4}}'::int[]); select unnest('[5:6]={7,8}'::int[]); select 3 = any('{{1,2},{3,4}}'::int[]); select '[0:1]={1,2}'::int[] = '{1,2}'::int[]; select '{{1,2}}'::int[] < '{1,3}'::int[];
+ unnest 
+--------
+      1
+      2
+      3
+      4
+(4 rows)
+
+ unnest 
+--------
+      7
+      8
+(2 rows)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+ ?column? 
+----------
+ f
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+select array_dims('[0:1]={1,2}'::int[]), array_upper('{{1,2},{3,4}}'::int[],2), cardinality('{{1,2},{3,4}}'::int[]), array_ndims('{{1,2},{3,4}}'::int[]), array_length('{{1,2},{3,4}}'::int[],1);
+ array_dims | array_upper | cardinality | array_ndims | array_length 
+------------+-------------+-------------+-------------+--------------
+ [0:1]      |           2 |           4 |           2 |            2
+(1 row)
+
+select ('{{1,2},{3,4}}'::int[])[1:1][2:2], ('{{1,2},{3,4}}'::int[])[2:2], ('[0:3]={1,2,3,4}'::int[])[1:2], ('{{1,2},{3,4}}'::int[])[1][2];
+ int4  |  int4   | int4  | int4 
+-------+---------+-------+------
+ {{2}} | {{3,4}} | {2,3} |    2
+(1 row)
+
+select '[0:1]={1,2}'::int[] || 3, 0 || '[0:1]={1,2}'::int[], '{{1,2}}'::int[] || '{3,4}'::int[], array_append('[2:3]={1,2}'::int[],9), '[0:1]={1,2}'::int[] || '[0:1]={3,4}'::int[];
+   ?column?    |   ?column?    |   ?column?    | array_append  |    ?column?     
+---------------+---------------+---------------+---------------+-----------------
+ [0:2]={1,2,3} | [0:2]={0,1,2} | {{1,2},{3,4}} | [2:4]={1,2,9} | [0:3]={1,2,3,4}
+(1 row)
+
+select array_to_string('{{1,2},{3,NULL}}'::int[], '-','n'), array_position('[4:5]={1,2}'::int[],2), array_remove('[4:5]={1,2}'::int[],2), array_replace('{{1,2},{3,4}}'::int[],1,9);
+ array_to_string | array_position | array_remove | array_replace 
+-----------------+----------------+--------------+---------------
+ 1-2-3-n         |              5 | [4:4]={1}    | {{9,2},{3,4}}
+(1 row)
+
+select '{{1,2},{3,4}}'::int[]::text[], '{{1.5,2},{3,4}}'::numeric[]::int[]; select '{{1,2},{3,4}}'::int[] @> '{{4}}'::int[], '{{1,2}}'::int[] && '{2}'::int[];
+     text      |     int4      
+---------------+---------------
+ {{1,2},{3,4}} | {{2,2},{3,4}}
+(1 row)
+
+ ?column? | ?column? 
+----------+----------
+ t        | t
+(1 row)
+
+select array_agg(a) from (values ('{1,2}'::int[]),('{3,4}')) v(a); select array[array[1,2],array[3,4]], array['{1,2}'::int[],'{3,4}'], array_fill(7,array[2,2],array[0,3]);
+   array_agg   
+---------------
+ {{1,2},{3,4}}
+(1 row)
+
+     array     |     array     |        array_fill        
+---------------+---------------+--------------------------
+ {{1,2},{3,4}} | {{1,2},{3,4}} | [0:1][3:4]={{7,7},{7,7}}
+(1 row)
+
+select '{{1,2,3},{4,5,6}}'::int[] as a into t4;
+SELECT 1
+select a[1:2][2:3], a[:1][2], a[2:][2:2], a[1:1], a[3:4], a[null:2], a[2:2][:] , (a[1:2])[1:1] from t4;
+       a       |    a    |   a   |     a     | a  | a |     a     |     a     
+---------------+---------+-------+-----------+----+---+-----------+-----------
+ {{2,3},{5,6}} | {{1,2}} | {{5}} | {{1,2,3}} | {} |   | {{4,5,6}} | {{1,2,3}}
+(1 row)
+
+explain (verbose, costs off) select a[1:2][2], a[:2] from t4 where a[1:1] is not null;
+            QUERY PLAN             
+-----------------------------------
+ Seq Scan on public.t4
+   Output: a[1:2][1:2], a[:2]
+   Filter: (t4.a[1:1] IS NOT NULL)
+(3 rows)
+
+select '{a}' in ('{a}'), 'a' in ('{a}'), '{a,b}' = '{a,b}';
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ t        | f        | t
+(1 row)
+
+select array_remove('{1,2,1,null}'::int[],1), array_remove('{1,2,1,null}'::int[],null), array_replace('{1,2,null}'::int[],null,5), array_replace('{a,b}'::text[],'a',null);
+ array_remove | array_remove | array_replace | array_replace 
+--------------+--------------+---------------+---------------
+ {2,NULL}     | {1,2,1}      | {1,2,5}       | {NULL,b}
+(1 row)
+
+select array_remove('{{1}}'::int[],1);
+ERROR:  removing elements from multidimensional arrays is not supported
+select array['{1}'::int[], null], array['{}'::int[], '{}'::int[]];
+ERROR:  multidimensional arrays must have array expressions with matching dimensions
+select array['{1,2}'::int[], '{3}'];
+ERROR:  multidimensional arrays must have array expressions with matching dimensions
+select array[]::int[] || '{{1}}'::int[], '{{1,2}}'::int[] || '{{3}}'::int[];
+ERROR:  cannot concatenate incompatible arrays
+DETAIL:  Arrays with differing element dimensions are not compatible for concatenation.
+select '{{1,2}}'::int[] || '{1,2,3}'::int[];
+ERROR:  cannot concatenate incompatible arrays
+DETAIL:  Arrays with differing dimensions are not compatible for concatenation.
+select '{{1,2}}'::int[] || 1;
+ERROR:  argument must be empty or one-dimensional array
+select array_append('{{1,2}}'::int[], 1);
+ERROR:  argument must be empty or one-dimensional array
+select 1 || '[0:1]={1,2}'::int[], '[-2147483648:-2147483647]={1,2}'::int[] || 3;
+   ?column?    |             ?column?              
+---------------+-----------------------------------
+ [0:2]={1,1,2} | [-2147483648:-2147483646]={1,2,3}
+(1 row)
+
+select * from generate_subscripts('[3:5]={1,2,3}'::int[],1), generate_subscripts('{{1,2}}'::int[],2) b;
+ generate_subscripts | b 
+---------------------+---
+                   3 | 1
+                   3 | 2
+                   4 | 1
+                   4 | 2
+                   5 | 1
+                   5 | 2
+(6 rows)
+
+select generate_subscripts('[3:5]={1,2,3}'::int[],1,true), generate_subscripts('{{1,2}}'::int[],3);
+ generate_subscripts | generate_subscripts 
+---------------------+---------------------
+                   5 |                    
+                   4 |                    
+                   3 |                    
+(3 rows)
+
+select array_fill(null::int, array[2,2]), array_fill(1, array[]::int[]), array_fill('a b'::text, '{2}', '{5}');
+        array_fill         | array_fill |     array_fill      
+---------------------------+------------+---------------------
+ {{NULL,NULL},{NULL,NULL}} | {}         | [5:6]={"a b","a b"}
+(1 row)
+
+select array_fill(1, array[2], array[1,2]);
+ERROR:  wrong number of array subscripts
+DETAIL:  Low bound array has different size than dimensions array.
+select array_fill(1, null);
+ERROR:  dimension array or low bound array cannot be null
+select array_fill(1, '{1,null}');
+ERROR:  dimension values cannot be null
+select array_fill(1, '{-1}');
+ERROR:  array size exceeds the maximum allowed (134217727)
+select unnest('{{"NULL",null},{"{x}","a,b"}}'::text[]);
+ unnest 
+--------
+ NULL
+ 
+ {x}
+ a,b
+(4 rows)
+
+select 'x' = any('{{"x",y},{z,w}}'::text[]), 'NULL' = any('{"NULL"}'::text[]), 'q' = any('{"NULL"}'::text[]), 'q' = any('{NULL}'::text[]);
+ ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------
+ t        | t        | f        | 
+(1 row)
+
+select array_to_string('{{a,b},{c,null}}'::text[], '-', '*'), array_to_string('{"NULL",null}'::text[], ',');
+ array_to_string | array_to_string 
+-----------------+-----------------
+ a-b-c-*         | NULL
+(1 row)
+
+select a, b, a < b, a = b from (values ('{1,2}'::int[], '{10}'::int[]), ('{1,2}','{1,2,3}'), ('{{1,2}}','{1,2}'), ('[0:1]={1,2}','{1,2}'), ('{a,b}'::text[]::text::int[],'{}')) v(a,b);
+ERROR:  invalid input syntax for type integer: "a"
+select a from (values ('{1,2}'::int[]), ('{{1,2}}'), ('[0:1]={1,2}'), ('{1,null}'), ('{}'), ('{1}')) v(a) order by 1;
+      a      
+-------------
+ {}
+ {1}
+ [0:1]={1,2}
+ {1,2}
+ {{1,2}}
+ {1,NULL}
+(6 rows)
+
+select array_agg(x) from (values ('{1,2}'::int[]), ('{3,4}')) v(x);
+   array_agg   
+---------------
+ {{1,2},{3,4}}
+(1 row)
+
+select array_positions('[2:4]={1,2,1}'::int[], 1), array_position('{{1}}'::int[],1);
+ERROR:  searching for elements in multidimensional arrays is not supported
+select cardinality('{{1,2},{3,4}}'::int[]), cardinality('{}'::int[]), array_ndims('{}'::int[]), array_dims('{}'::int[]), array_length('{{1,2,3}}'::int[],2);
+ cardinality | cardinality | array_ndims | array_dims | array_length 
+-------------+-------------+-------------+------------+--------------
+           4 |           0 |             |            |            3
+(1 row)
+
+select '{{1,2},{3,4}}'::int[]::text[], '[0:1]={1.6,2}'::numeric[]::int[], '{{1,2}}'::text::int[];
+     text      |    int4     |  int4   
+---------------+-------------+---------
+ {{1,2},{3,4}} | [0:1]={2,2} | {{1,2}}
+(1 row)
+
+select '{(1,2),(3,4);(5,6),(7,8)}'::box[], ('{(1,2),(3,4);(5,6),(7,8)}'::box[])[2], ('{(1,2),(3,4);(5,6),(7,8)}'::box[])[2:2];
+            box            |     box     |      box      
+---------------------------+-------------+---------------
+ {(3,4),(1,2);(7,8),(5,6)} | (7,8),(5,6) | {(7,8),(5,6)}
+(1 row)
+
+select '1 2 3'::int2vector, ('1 2 3'::int2vector)[0], ('1 2 3'::int2vector)[0:1];
+ int2vector | int2vector | int2vector 
+------------+------------+------------
+ 1 2 3      |          1 | {1,2}
+(1 row)
+
+select ('abc'::name)[0:1];
+ERROR:  slices of fixed-length arrays not implemented
+select '{1,x}'::int[];
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select '{1,x}'::int[];
+               ^
+select '{{1,2},{3}}'::int[];
+ERROR:  malformed array literal: "{{1,2},{3}}"
+LINE 1: select '{{1,2},{3}}'::int[];
+               ^
+DETAIL:  Multidimensional arrays must have sub-arrays with matching dimensions.
+select '{ "a" , b c ,"d\"e" , nUll }'::text[], '{}'::text[], ' { } '::int[];
+         text          | text | int4 
+-----------------------+------+------
+ {a,"b c","d\"e",NULL} | {}   | {}
+(1 row)
+
+select '{a,,b}'::text[];
+ERROR:  malformed array literal: "{a,,b}"
+LINE 1: select '{a,,b}'::text[];
+               ^
+DETAIL:  Unexpected "," character.
+select ''::int[];
+ERROR:  malformed array literal: ""
+LINE 1: select ''::int[];
+               ^
+DETAIL:  Array value must start with "{" or dimension information.
+select 'a'::text[];
+ERROR:  malformed array literal: "a"
+LINE 1: select 'a'::text[];
+               ^
+DETAIL:  Array value must start with "{" or dimension information.
+select '{1,2}x'::int[];
+ERROR:  malformed array literal: "{1,2}x"
+LINE 1: select '{1,2}x'::int[];
+               ^
+DETAIL:  Junk after closing right brace.
+do $$ declare a int[] := '{{1,2},{3,4}}'; begin raise notice '% % %', a[1:2][2:2], a[2][1], a[1:1]; end $$;
+NOTICE:  {{2},{4}} 3 {{1,2}}
+DO
+create table tt(id int, a int[], b text[], c varchar(2)[], d numeric(4,1)[]);
+CREATE TABLE
+insert into tt values (1,'{{1,2},{3,4}}','[0:1]={"a,b",null}','{{ab,cd}}','{{1.25,2.34}}');
+INSERT 0 1
+insert into tt values (2, array[array[1],array[2]], array[array['x','y z']], null, null);
+INSERT 0 1
+insert into tt values (3, null, null, '{abc}', null);
+ERROR:  value too long for type character varying(2)
+select * from tt;
+ id |       a       |         b          |     c     |      d      
+----+---------------+--------------------+-----------+-------------
+  1 | {{1,2},{3,4}} | [0:1]={"a,b",NULL} | {{ab,cd}} | {{1.3,2.3}}
+  2 | {{1},{2}}     | {{x,"y z"}}        |           | 
+(2 rows)
+
+select a[1][1], b[0], c[1:1], d[1][2] from tt;
+ a |  b  |     c     |  d  
+---+-----+-----------+-----
+ 1 | a,b | {{ab,cd}} | 2.3
+ 1 |     |           |    
+(2 rows)
+
+copy tt to stdout;
+1	{{1,2},{3,4}}	[0:1]={"a,b",NULL}	{{ab,cd}}	{{1.3,2.3}}
+2	{{1},{2}}	{{x,"y z"}}	\N	\N
+select a, count(*) from tt group by a order by 1;
+       a       | count 
+---------------+-------
+ {{1},{2}}     |     1
+ {{1,2},{3,4}} |     1
+(2 rows)
+
+select '((1,2),3)'::circle, '(1,2),(3,4)'::box, '(1,x)'::box;
+ERROR:  invalid input syntax for type box: "(1,x)"
+LINE 1: select '((1,2),3)'::circle, '(1,2),(3,4)'::box, '(1,x)'::box...
+                                                        ^
+update tt set a = a || '{{5,6}}'::int[] where id = 1 returning a;
+          a          
+---------------------
+ {{1,2},{3,4},{5,6}}
+(1 row)
+
+UPDATE 1
+select t.id from tt t join tt u on t.a = u.a order by 1;
+ id 
+----
+  1
+  2
+(2 rows)
+
+vacuum full tt;
+VACUUM
+select id, a, b from tt order by id;
+ id |          a          |         b          
+----+---------------------+--------------------
+  1 | {{1,2},{3,4},{5,6}} | [0:1]={"a,b",NULL}
+  2 | {{1},{2}}           | {{x,"y z"}}
+(2 rows)
+
+select array_agg(a order by id) from tt where id < 0;
+ array_agg 
+-----------
+ 
+(1 row)
+
+select array_agg(x) from (values ('[0:1]={1,2}'::int[]), ('[0:1]={3,4}')) v(x);
+        array_agg         
+--------------------------
+ [1:2][0:1]={{1,2},{3,4}}
+(1 row)
+
+select array(select x from (values ('[2:2]={1}'::int[])) v(x));
+      array       
+------------------
+ [1:1][2:2]={{1}}
+(1 row)
+

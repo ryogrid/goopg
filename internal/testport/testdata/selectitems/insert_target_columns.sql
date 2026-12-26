@@ -1,0 +1,21 @@
+-- the target columns are checked before the SELECT
+begin;
+create table ut (a int, b int);
+create table up (a int, b int) partition by range (a);
+create table up1 partition of up default;
+create view utv as select a as va, b as vb from ut;
+savepoint s;
+insert into ut (y) select z from nosuch;
+rollback to s;
+insert into ut (y) select z from ut;
+rollback to s;
+insert into ut (a, a) select z from ut;
+rollback to s;
+insert into ut (y) select 1 returning q;
+rollback to s;
+insert into utv (a) select z from ut;
+rollback to s;
+insert into utv (va, vb) select 1, 2;
+insert into up (zz) select z from up;
+rollback to s;
+rollback;

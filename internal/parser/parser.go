@@ -415,12 +415,13 @@ func buildTypeACLChange(revoke, isDomain bool, toks []Token) *TypeACLChange {
 	tac := &TypeACLChange{
 		Revoke:          revoke,
 		IsDomain:        isDomain,
-		Privileges:      splitTokPrivileges(toks[:onIdx]),
 		TypeNames:       splitTokObjectNames(toks[nameStart:sepIdx]),
 		Grantees:        splitTokRoles(toks[roleStart:roleEnd]),
 		WithGrantOption: withGrantOption,
 		GrantedBy:       grantedBy,
 	}
+	tac.GrantOptionFor, tac.Privileges = splitTokGrantOptionFor(revoke, toks[:onIdx])
+	tac.Cascade = tokIndexOf(toks, roleEnd, "cascade") >= 0
 	if len(tac.Privileges) == 0 || len(tac.TypeNames) == 0 || len(tac.Grantees) == 0 {
 		return nil
 	}
@@ -447,12 +448,7 @@ func buildLargeObjectACLChange(revoke bool, toks []Token) *LargeObjectACLChange 
 	roleStart := sepIdx + 1
 	roleEnd, withGrantOption, grantedBy := scanGrantTrailingClause(toks, roleStart)
 	lc := &LargeObjectACLChange{Revoke: revoke, WithGrantOption: withGrantOption, GrantedBy: grantedBy}
-	privToks := toks[:onIdx]
-	if revoke && len(privToks) >= 3 && strings.EqualFold(privToks[0].Value, "grant") &&
-		strings.EqualFold(privToks[1].Value, "option") && strings.EqualFold(privToks[2].Value, "for") {
-		lc.GrantOptionFor, privToks = true, privToks[3:]
-	}
-	lc.Privileges = splitTokPrivileges(privToks)
+	lc.GrantOptionFor, lc.Privileges = splitTokGrantOptionFor(revoke, toks[:onIdx])
 	for _, run := range splitTokRuns(toks[nameStart:sepIdx]) {
 		var b strings.Builder
 		for _, tk := range run {
@@ -461,15 +457,21 @@ func buildLargeObjectACLChange(revoke bool, toks []Token) *LargeObjectACLChange 
 		lc.Objects = append(lc.Objects, b.String())
 	}
 	lc.Grantees = splitTokRoles(toks[roleStart:roleEnd])
-	for _, tk := range toks[roleEnd:] {
-		if strings.EqualFold(tk.Value, "cascade") {
-			lc.Cascade = true
-		}
-	}
+	lc.Cascade = tokIndexOf(toks, roleEnd, "cascade") >= 0
 	if len(lc.Privileges) == 0 || len(lc.Objects) == 0 || len(lc.Grantees) == 0 {
 		return nil
 	}
 	return lc
+}
+
+// splitTokGrantOptionFor reads the privileges of a GRANT or REVOKE, and
+// whether GRANT OPTION FOR comes before them.
+func splitTokGrantOptionFor(revoke bool, toks []Token) (bool, []string) {
+	if revoke && len(toks) >= 3 && strings.EqualFold(toks[0].Value, "grant") &&
+		strings.EqualFold(toks[1].Value, "option") && strings.EqualFold(toks[2].Value, "for") {
+		return true, splitTokPrivileges(toks[3:])
+	}
+	return false, splitTokPrivileges(toks)
 }
 
 // grantObjectClass reads the object class and, for ON ALL … IN SCHEMA, the
@@ -512,7 +514,7 @@ func grantObjectClass(toks []Token) (class string, allInSchema bool, n int) {
 // buildObjectACLChange parses a GRANT / REVOKE (toks: every token after the
 // keyword, no ';') on an object class grantObjectClass knows. Column
 // privileges in the list are left to buildAttrACLChange. It returns nil for
-// another class, an unparseable form, and a list of column privileges only.
+// another class and for an unparseable form.
 // M0146-0161a.
 func (p *parser) buildObjectACLChange(revoke bool, toks []Token) *ObjectACLChange {
 	index := func(from int, kw string) int {
@@ -575,7 +577,7 @@ func (p *parser) buildObjectACLChange(revoke bool, toks []Token) *ObjectACLChang
 			oc.Cascade = true
 		}
 	}
-	if len(oc.Privileges) == 0 || len(oc.Objects)+len(oc.Routines) == 0 || len(oc.Grantees) == 0 {
+	if len(oc.Privileges) == 0 && !grantHasColumnList(toks) || len(oc.Objects)+len(oc.Routines) == 0 || len(oc.Grantees) == 0 {
 		return nil
 	}
 	return oc
@@ -605,12 +607,13 @@ func buildDatabaseACLChange(revoke bool, toks []Token) *DatabaseACLChange {
 	roleEnd, withGrantOption, grantedBy := scanGrantTrailingClause(toks, roleStart)
 	dac := &DatabaseACLChange{
 		Revoke:          revoke,
-		Privileges:      splitTokPrivileges(toks[:onIdx]),
 		DatabaseNames:   splitTokRoles(toks[nameStart:sepIdx]),
 		Grantees:        splitTokRoles(toks[roleStart:roleEnd]),
 		WithGrantOption: withGrantOption,
 		GrantedBy:       grantedBy,
 	}
+	dac.GrantOptionFor, dac.Privileges = splitTokGrantOptionFor(revoke, toks[:onIdx])
+	dac.Cascade = tokIndexOf(toks, roleEnd, "cascade") >= 0
 	if len(dac.Privileges) == 0 || len(dac.DatabaseNames) == 0 || len(dac.Grantees) == 0 {
 		return nil
 	}
@@ -662,12 +665,13 @@ func buildParameterACLChange(revoke bool, toks []Token) *ParameterACLChange {
 	roleEnd, withGrantOption, grantedBy := scanGrantTrailingClause(toks, roleStart)
 	pac := &ParameterACLChange{
 		Revoke:          revoke,
-		Privileges:      splitTokPrivileges(toks[:onIdx]),
 		ParamNames:      splitTokDottedNames(toks[nameStart:sepIdx]),
 		Grantees:        splitTokRoles(toks[roleStart:roleEnd]),
 		WithGrantOption: withGrantOption,
 		GrantedBy:       grantedBy,
 	}
+	pac.GrantOptionFor, pac.Privileges = splitTokGrantOptionFor(revoke, toks[:onIdx])
+	pac.Cascade = tokIndexOf(toks, roleEnd, "cascade") >= 0
 	if len(pac.Privileges) == 0 || len(pac.ParamNames) == 0 || len(pac.Grantees) == 0 {
 		return nil
 	}
@@ -791,6 +795,7 @@ func buildAlterDefaultPrivileges(toks []Token) (*AlterDefaultPrivilegesStmt, err
 			roleEnd = j
 		case "cascade", "restrict":
 			roleEnd = j
+			stmt.Cascade = strings.EqualFold(toks[j].Value, "cascade")
 		default:
 			continue
 		}
@@ -987,9 +992,13 @@ func buildAttrACLChange(revoke bool, toks []Token) *AttrACLChange {
 	}
 	roleStart := sepIdx + 1
 	roleEnd, withGrantOption, grantedBy := scanGrantTrailingClause(toks, roleStart)
+	privToks := toks[:onIdx]
+	if revoke && len(privToks) >= 3 && strings.EqualFold(privToks[0].Value, "grant") {
+		privToks = privToks[3:] // GRANT OPTION FOR
+	}
 	aac := &AttrACLChange{
 		Revoke:          revoke,
-		Privileges:      splitTokColumnPrivileges(toks[:onIdx]),
+		Privileges:      splitTokColumnPrivileges(privToks),
 		TableNames:      splitTokObjectNames(toks[nameStart:sepIdx]),
 		Grantees:        splitTokRoles(toks[roleStart:roleEnd]),
 		WithGrantOption: withGrantOption,
@@ -1311,7 +1320,7 @@ func (p *parser) parseStatement() (Stmt, error) {
 		return p.parseParenthesisedSelectStmt()
 	}
 	if t.Kind != TokenKeyword && t.Kind != TokenIdent {
-		return nil, p.errAtCur("expected statement")
+		return nil, p.errSyntaxAtCur()
 	}
 	if t.Kind != TokenKeyword {
 		goto identLedStatement
@@ -1361,10 +1370,6 @@ identLedStatement:
 				mode = "TEMP"
 			}
 			return &DiscardStmt{pos: t.Pos, Mode: mode}, nil
-		case "fetch":
-			return p.parseFetchCursor()
-		case "move":
-			return p.parseMoveCursor()
 		case "close":
 			return p.parseCloseCursor()
 		case "refresh":
@@ -1463,35 +1468,16 @@ identLedStatement:
 				// PG's `GRANT <role> TO PUBLIC`, always rejected by PG itself)
 				// falls back to the pre-existing no-op. M0119-0004-ACLHEAP.
 				ns.RoleMembership = buildRoleMembershipChange(strings.EqualFold(t.Value, "revoke"), toks)
+				ns.Tag += " ROLE"
 			}
 			return ns, nil
 		case "comment":
 			p.advance() // consume "comment" token
-			// COMMENT ON {TABLE|INDEX|COLUMN|CONSTRAINT} … IS 'text'|NULL
-			// For supported object types, return a CommentOnStmt so the executor
-			// stores the description in pg_description. Unsupported types are
-			// accepted as a silent no-op. M0097-0023.
 			if !p.acceptKeyword(KwOn) {
-				// bare COMMENT (no ON) — skip to semicolon
-				for p.cur().Kind != TokenEOF {
-					if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-						break
-					}
-					p.advance()
-				}
-				return &CompatNoopStmt{pos: t.Pos, Tag: "COMMENT"}, nil
+				return nil, p.errSyntaxAtCur()
 			}
-			if cs, ok, err := p.parseCommentOnTail(t.Pos); ok || err != nil {
-				return cs, err
-			}
-			// Unsupported object type — consume rest as no-op.
-			for p.cur().Kind != TokenEOF {
-				if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-					break
-				}
-				p.advance()
-			}
-			return &CompatNoopStmt{pos: t.Pos, Tag: "COMMENT"}, nil
+			cs, _, err := p.parseCommentOnTail(t.Pos)
+			return cs, err
 		case "security":
 			// SECURITY LABEL [FOR provider] ON <object> IS 'text'|NULL. goopg
 			// loads no security-label providers (no C extension mechanism to
@@ -2023,6 +2009,10 @@ func (p *parser) parseOperatorName() (ObjectName, error) {
 // here — the latter simply falls through to parseOperatorName. DU-002
 // slice 407.
 func (p *parser) parseOperatorRefName() (ObjectName, error) {
+	if t := p.cur(); t.Kind == TokenStringLit {
+		p.advance()
+		return ObjectName{pos: t.Pos, Name: t.Value}, nil
+	}
 	if t := p.cur(); t.Kind == TokenIdent && strings.EqualFold(t.Value, "operator") &&
 		p.peek(1).Kind == TokenSymbol && p.peek(1).Value == "(" {
 		p.advance() // OPERATOR
@@ -2169,96 +2159,6 @@ func (p *parser) parseSetValueAtoms() ([]string, error) {
 
 // ── Cursor DDL (M0097-0003) ─────────────────────────────────────────────────
 
-// parseFetchCursor parses FETCH direction cursor_name.
-// Supports all PG directions: NEXT, PRIOR, FIRST, LAST, ABSOLUTE n,
-// RELATIVE n, FORWARD [n|ALL], BACKWARD [n|ALL], ALL, n. M0097-0069.
-func (p *parser) parseFetchCursor() (Stmt, error) {
-	pos := p.cur().Pos
-	p.advance() // consume "fetch"
-
-	count := int64(1) // default: NEXT = 1
-	forward := true
-
-	switch {
-	case p.acceptIdentKeyword("next"):
-		count = 1
-	case p.acceptIdentKeyword("prior"):
-		forward = false
-		count = 1
-	case p.acceptIdentKeyword("first"):
-		count = 1
-	case p.acceptIdentKeyword("last"):
-		forward = false
-		count = 1
-	case p.acceptIdentKeyword("absolute"):
-		// Optional leading '-' (unary minus token) before the literal, e.g.
-		// `FETCH ABSOLUTE -1`. M0134-0056.
-		if p.cur().Kind == TokenIntLit || (p.cur().Kind == TokenOperator && p.cur().Value == "-") {
-			var err error
-			count, err = p.parseSignedIntLit()
-			if err != nil {
-				return nil, err
-			}
-		}
-	case p.acceptIdentKeyword("relative"):
-		// Optional leading '-' (unary minus token) before the literal, e.g.
-		// `FETCH RELATIVE -1`. M0134-0056.
-		if p.cur().Kind == TokenIntLit || (p.cur().Kind == TokenOperator && p.cur().Value == "-") {
-			var err error
-			count, err = p.parseSignedIntLit()
-			if err != nil {
-				return nil, err
-			}
-		}
-	case p.acceptIdentKeyword("forward"):
-		if p.acceptKeyword(KwAll) {
-			count = -1
-		} else if p.cur().Kind == TokenIntLit {
-			var err error
-			count, err = p.parseIntLit()
-			if err != nil {
-				return nil, err
-			}
-		}
-	case p.acceptIdentKeyword("backward"):
-		forward = false
-		if p.acceptKeyword(KwAll) {
-			count = -1
-		} else if p.cur().Kind == TokenIntLit {
-			var err error
-			count, err = p.parseIntLit()
-			if err != nil {
-				return nil, err
-			}
-		}
-	case p.acceptKeyword(KwAll):
-		count = -1
-	default:
-		if p.cur().Kind == TokenIntLit {
-			var err error
-			count, err = p.parseIntLit()
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	// FROM or IN (optional)
-	if !p.acceptKeyword(KwFrom) {
-		p.acceptKeyword(KwIn)
-	}
-
-	// cursor name
-	nameToken := p.cur()
-	if nameToken.Kind != TokenIdent && nameToken.Kind != TokenKeyword {
-		return nil, p.errAtCur("expected cursor name")
-	}
-	cursorName := nameToken.Value
-	p.advance()
-
-	return &FetchStmt{pos: pos, CursorName: cursorName, Count: count, Forward: forward}, nil
-}
-
 // parseCommentOnTail dispatches on the object type after "COMMENT ON".
 // Returns (stmt, true, nil) for supported types (TABLE, INDEX, COLUMN, CONSTRAINT).
 // Returns (nil, false, nil) for unsupported types (caller skips to semicolon).
@@ -2307,12 +2207,11 @@ func (p *parser) parseCommentOnTail(pos int) (Stmt, bool, error) {
 	case p.acceptKeyword(KwConstraint):
 		cs.ObjKind = "constraint"
 		// constraint name
-		tok := p.cur()
-		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
-			return nil, true, p.errAtCur("expected constraint name")
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, true, err
 		}
-		cs.SubName = tok.Value
-		p.advance()
+		cs.SubName = identText(tok)
 		// ON table (or ON DOMAIN domain — mirrors the top-level COMMENT ON
 		// DOMAIN case above: an optional "domain" ident-keyword before the
 		// object name distinguishes a domain constraint from a table one, so
@@ -2335,12 +2234,11 @@ func (p *parser) parseCommentOnTail(pos int) (Stmt, bool, error) {
 		// COMMENT ON CONSTRAINT — a bare trigger name followed by ON <table>.
 		// DU-002 slice 370.
 		cs.ObjKind = "trigger"
-		tok := p.cur()
-		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
-			return nil, true, p.errAtCur("expected trigger name")
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, true, err
 		}
-		cs.SubName = tok.Value
-		p.advance()
+		cs.SubName = identText(tok)
 		if !p.acceptKeyword(KwOn) {
 			return nil, true, p.errAtCur("expected ON after trigger name in COMMENT ON TRIGGER")
 		}
@@ -2356,12 +2254,11 @@ func (p *parser) parseCommentOnTail(pos int) (Stmt, bool, error) {
 		// COMMENT ON TRIGGER/CONSTRAINT — a bare policy name followed by ON
 		// <table>. DU-002 slice 371.
 		cs.ObjKind = "policy"
-		tok := p.cur()
-		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
-			return nil, true, p.errAtCur("expected policy name")
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, true, err
 		}
-		cs.SubName = tok.Value
-		p.advance()
+		cs.SubName = identText(tok)
 		if !p.acceptKeyword(KwOn) {
 			return nil, true, p.errAtCur("expected ON after policy name in COMMENT ON POLICY")
 		}
@@ -2377,12 +2274,11 @@ func (p *parser) parseCommentOnTail(pos int) (Stmt, bool, error) {
 		// COMMENT ON TRIGGER/POLICY — a bare rule name followed by ON <table>.
 		// DU-002 slice 372.
 		cs.ObjKind = "rule"
-		tok := p.cur()
-		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
-			return nil, true, p.errAtCur("expected rule name")
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, true, err
 		}
-		cs.SubName = tok.Value
-		p.advance()
+		cs.SubName = identText(tok)
 		if !p.acceptKeyword(KwOn) {
 			return nil, true, p.errAtCur("expected ON after rule name in COMMENT ON RULE")
 		}
@@ -2574,8 +2470,110 @@ func (p *parser) parseCommentOnTail(pos int) (Stmt, bool, error) {
 			return nil, true, err
 		}
 		cs.Args = args
+	case p.acceptIdentKeyword("aggregate"), p.acceptIdentKeyword("procedure"), p.acceptKeyword(KwProcedure), p.acceptIdentKeyword("routine"):
+		cs.ObjKind = strings.ToLower(p.peek(-1).Value)
+		name, err := p.parseObjectName()
+		if err != nil {
+			return nil, true, err
+		}
+		cs.ObjName = name
+		if cs.ObjKind == "aggregate" && p.cur().Kind == TokenSymbol && p.cur().Value == "(" && p.peek(1).Value == "*" {
+			p.advance()
+			p.advance()
+			if !p.acceptSymbol(")") {
+				return nil, true, p.errSyntaxAtCur()
+			}
+			cs.Args = []FunctionArg{}
+		} else if cs.Args, err = p.parseFunctionArgList(); err != nil {
+			return nil, true, err
+		}
+	case p.acceptIdentKeyword("operator"):
+		if p.acceptIdentKeyword("class") || p.acceptIdentKeyword("family") {
+			cs.ObjKind = "operator " + strings.ToLower(p.peek(-1).Value)
+			name, err := p.parseObjectName()
+			if err != nil {
+				return nil, true, err
+			}
+			cs.ObjName = name
+			if !p.acceptKeyword(KwUsing) {
+				return nil, true, p.errSyntaxAtCur()
+			}
+			method, err := p.parseIdent()
+			if err != nil {
+				return nil, true, err
+			}
+			cs.UsingMethod = identText(method)
+			break
+		}
+		cs.ObjKind = "operator"
+		name, args, err := p.parseOperatorWithArgs()
+		if err != nil {
+			return nil, true, err
+		}
+		cs.ObjName, cs.ArgTypes = name, args
+	case p.acceptIdentKeyword("text"):
+		if !p.acceptIdentKeyword("search") {
+			return nil, true, p.errSyntaxAtCur()
+		}
+		kind := strings.ToLower(p.cur().Value)
+		switch kind {
+		case "configuration", "dictionary", "parser", "template":
+		default:
+			return nil, true, p.errSyntaxAtCur()
+		}
+		p.advance()
+		cs.ObjKind = "text search " + kind
+		name, err := p.parseObjectName()
+		if err != nil {
+			return nil, true, err
+		}
+		cs.ObjName = name
+	case p.acceptIdentKeyword("transform"):
+		cs.ObjKind = "transform"
+		if !p.acceptKeyword(KwFor) {
+			return nil, true, p.errSyntaxAtCur()
+		}
+		cs.CastSource = p.parseSimpleTypeName(KwLanguage)
+		if !p.acceptKeyword(KwLanguage) {
+			return nil, true, p.errSyntaxAtCur()
+		}
+		lang, err := p.parseIdent()
+		if err != nil {
+			return nil, true, err
+		}
+		cs.UsingMethod = identText(lang)
+	case p.acceptIdentKeyword("conversion"):
+		cs.ObjKind = "conversion"
+		name, err := p.parseObjectName()
+		if err != nil {
+			return nil, true, err
+		}
+		cs.ObjName = name
 	default:
-		return nil, false, nil
+		switch kind := strings.ToLower(p.cur().Value); kind {
+		case "event":
+			p.advance()
+			if !p.acceptKeyword(KwTrigger) {
+				return nil, true, p.errSyntaxAtCur()
+			}
+			cs.ObjKind = "event trigger"
+		case "procedural":
+			p.advance()
+			if !p.acceptKeyword(KwLanguage) {
+				return nil, true, p.errSyntaxAtCur()
+			}
+			cs.ObjKind = "language"
+		case "database", "language", "publication", "role", "subscription", "tablespace":
+			p.advance()
+			cs.ObjKind = kind
+		default:
+			return nil, true, p.errSyntaxAtCur()
+		}
+		name, err := p.parseIdent()
+		if err != nil {
+			return nil, true, err
+		}
+		cs.ObjName = ObjectName{pos: name.Pos, Name: identText(name)}
 	}
 	// IS 'text' | IS NULL
 	if !p.acceptKeyword(KwIs) {
@@ -2592,32 +2590,6 @@ func (p *parser) parseCommentOnTail(pos int) (Stmt, bool, error) {
 		p.advance()
 	}
 	return cs, true, nil
-}
-
-// parseMoveCursor parses MOVE [direction] [count] [FROM|IN] cursor_name.
-// MOVE repositions a cursor without returning rows; executed as a no-op.
-func (p *parser) parseMoveCursor() (Stmt, error) {
-	pos := p.cur().Pos
-	p.advance() // consume "move"
-	// Consume optional direction and count tokens.
-	p.acceptIdentKeyword("forward")
-	p.acceptIdentKeyword("backward")
-	p.acceptIdentKeyword("prior")
-	p.acceptKeyword(KwAll)
-	if p.cur().Kind == TokenIntLit {
-		if _, err := p.parseIntLit(); err != nil {
-			return nil, err
-		}
-	}
-	// Consume optional FROM or IN.
-	if !p.acceptKeyword(KwFrom) {
-		p.acceptKeyword(KwIn)
-	}
-	// Consume cursor name.
-	if p.cur().Kind == TokenIdent || p.cur().Kind == TokenKeyword {
-		p.advance()
-	}
-	return &CompatNoopStmt{pos: pos, Tag: "MOVE"}, nil
 }
 
 // parseCloseCursor parses CLOSE {cursor_name|ALL}.
@@ -2649,8 +2621,7 @@ func (p *parser) parseLockTable(pos int) (*LockTableStmt, error) {
 	// parse relation list: [ONLY] schema.table [*] [, ...]
 	var rels []LockTableRelation
 	for {
-		// skip optional ONLY keyword
-		p.acceptIdentKeyword("only")
+		only := p.acceptIdentKeyword("only")
 		// relation name: must be ident or keyword (for reserved-word table names)
 		tok := p.cur()
 		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
@@ -2673,7 +2644,7 @@ func (p *parser) parseLockTable(pos int) (*LockTableStmt, error) {
 		if p.cur().Kind == TokenSymbol && p.cur().Value == "*" {
 			p.advance()
 		}
-		rels = append(rels, LockTableRelation{Schema: schema, Name: name})
+		rels = append(rels, LockTableRelation{Schema: schema, Name: name, Only: only})
 		if p.cur().Kind != TokenSymbol || p.cur().Value != "," {
 			break
 		}

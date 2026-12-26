@@ -222,13 +222,12 @@ func TestAlterDomainAddConstraint(t *testing.T) {
 		t.Errorf("Checks after unnamed ADD CHECK = %+v, want second entry named addconstest_domain_check", d.Checks)
 	}
 
-	// CHECK (VALUE IN (...)) shortcut form synthesizes the ScalarArrayOpExpr
-	// text, same as CREATE DOMAIN's own IN-list handling.
+	// CHECK (VALUE IN (...)) is stored as written, like that of CREATE DOMAIN.
 	if err := runDDL(t, ctx, `ALTER DOMAIN addconstest_domain ADD CONSTRAINT allowed_check CHECK (VALUE IN (1, 2, 3))`); err != nil {
 		t.Fatalf("ALTER DOMAIN ... ADD CONSTRAINT ... IN: %v", err)
 	}
-	if len(d.Checks) != 3 || d.Checks[2].Expr != "VALUE = ANY (ARRAY[1, 2, 3])" {
-		t.Errorf("Checks after IN-list ADD CONSTRAINT = %+v, want third entry's Expr = VALUE = ANY (ARRAY[1, 2, 3])", d.Checks)
+	if len(d.Checks) != 3 || d.Checks[2].Expr != "VALUE in ( 1 , 2 , 3 )" {
+		t.Errorf("Checks after IN-list ADD CONSTRAINT = %+v, want the third entry as written", d.Checks)
 	}
 
 	// NOT VALID is parsed and discarded (no existing-data validation either way).
@@ -386,37 +385,16 @@ func TestAlterDomainSetDropDefault(t *testing.T) {
 	}
 }
 
-// TestAlterDomainUnmodelledFormsAreNoop guards a regression discovered while
-// implementing SET/DROP DEFAULT: the parser's shared "unmodelled ALTER
-// DOMAIN form" fallback (SET SCHEMA — the last form goopg doesn't track yet)
-// used to return a bare, nameless *parser.AlterTableStmt, which the
-// executor's generic ALTER TABLE path tried to resolve as a relation lookup
-// and rejected with a spurious 42P01 "relation \"\" does not exist" — even
-// though the statement was meant to be a harmless no-op, same as every other
-// not-yet-modelled ALTER ... tail in this file. The same fallback shape
-// (return &AlterTableStmt{pos} with no Name) existed at 12 sites across
-// internal/parser/ddl.go for other ALTER object kinds; this test pins the
-// ALTER DOMAIN instance of the fix (routing through CompatNoopStmt instead,
-// which short-circuits before any lookup). SET/DROP NOT NULL used to be
-// covered here too, until the SET/DROP NOT NULL follow-up gave them real
-// behavior — see TestAlterDomainSetDropNotNull.
-func TestAlterDomainUnmodelledFormsAreNoop(t *testing.T) {
-	ctx, cat, cleanup := newDDLFixture(t)
+// ALTER DOMAIN ... SET SCHEMA was accepted without doing anything.
+func TestAlterDomainSetSchemaNeedsTheSchema(t *testing.T) {
+	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
-
-	if _, ok := cat.(*catalog.InMemory); !ok {
-		t.Fatal("catalog is not *InMemory")
-	}
-	if err := runDDL(t, ctx, `CREATE DOMAIN unmodelledtest_domain AS int`); err != nil {
+	if err := runDDL(t, ctx, `CREATE DOMAIN setschematest_domain AS int`); err != nil {
 		t.Fatalf("CREATE DOMAIN: %v", err)
 	}
-
-	for _, sql := range []string{
-		`ALTER DOMAIN unmodelledtest_domain SET SCHEMA other_schema`,
-	} {
-		if err := runDDL(t, ctx, sql); err != nil {
-			t.Errorf("%s: got error %v, want no-op success", sql, err)
-		}
+	err := runDDL(t, ctx, `ALTER DOMAIN setschematest_domain SET SCHEMA other_schema`)
+	if ee, ok := err.(*ExecError); !ok || ee.Code != "3F000" {
+		t.Errorf("SET SCHEMA to a missing schema: %v, want 3F000", err)
 	}
 }
 

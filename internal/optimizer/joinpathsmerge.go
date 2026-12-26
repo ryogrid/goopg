@@ -48,15 +48,18 @@ package optimizer
 // pathkeys would charge for a two-column sort where one column does the work,
 // and would then fail to match a one-column ordered input.
 //
-// goopg's `restrictInfo.ecID` is the same fact, so the dedupe carries over
-// directly. Clauses with `noEquivClass` fall back to comparing the outer-side
-// key EXPRESSION, which is the same statement one level down: two clauses that
-// induce the same sort key are one pathkey whether the search knows they are one
-// equivalence class or merely sees the same expression. PG never needs that
+// `equivalentWithin` of the outer rel is the same fact. Other clauses are compared
+// by the outer-side key EXPRESSION, which is the same statement one level down: two
+// clauses that induce the same sort key are one pathkey whether the search knows they
+// are one equivalence class or merely sees the same expression. PG never needs that
 // fallback because a canonical pathkey is per-EC by construction; goopg's
 // pathkeys are syntactic (pathkeys.go, design ch. 04 §2.1) and so can collide
 // without the classifier having said so.
-import "github.com/goopg/goopg/internal/parser"
+import (
+	"slices"
+
+	"github.com/goopg/goopg/internal/parser"
+)
 
 type mergeKeyGroup struct {
 	outerKey PathKey
@@ -80,13 +83,13 @@ type mergeKeyGroup struct {
 // `select_mergejoin_clauses` records that per clause in `outer_is_left`
 // (joinpath.c:2258); here it is recomputed per pair for the same reason
 // `isKeyableFor` is — the same clause faces the other way at a different pair.
-func mergeKeyGroups(keys []*restrictInfo, outer RelSet) []mergeKeyGroup {
+//
+// u holds the equivalence classes the outer rel enforces. The class id of the
+// clause does not say that: in `a LEFT JOIN b ON a.x = b.x AND a.y = b.x` both
+// clauses have one class, but a.x and a.y differ in rows of a, so a is sorted by
+// both (PG has an equivalence class for each side of such a clause).
+func mergeKeyGroups(keys []*restrictInfo, outer RelSet, u *pathkeyUsefulness) []mergeKeyGroup {
 	var groups []mergeKeyGroup
-	// Index of the group already emitted for an equivalence class. Only
-	// populated for real classes; `noEquivClass` clauses fall through to the
-	// expression comparison below.
-	byEC := map[int]int{}
-
 	for _, ri := range keys {
 		if ri == nil || ri.leftKey == nil || ri.rightKey == nil {
 			// A key clause with no recorded operand split cannot be a merge
@@ -97,27 +100,22 @@ func mergeKeyGroups(keys []*restrictInfo, outer RelSet) []mergeKeyGroup {
 			// hash key and/or a residual on the other arms' paths.
 			return nil
 		}
-		outerExpr, innerExpr := ri.leftKey, ri.rightKey
+		outerExpr, innerExpr := ri.mergeKeys()
 		if !relsSubset(ri.leftRelids, outer) {
-			outerExpr, innerExpr = ri.rightKey, ri.leftKey
+			outerExpr, innerExpr = innerExpr, outerExpr
 		}
 
-		if ri.ecID != noEquivClass {
-			if g, ok := byEC[ri.ecID]; ok {
-				groups[g].clauses = append(groups[g].clauses, ri)
-				continue
-			}
-		}
 		// PG's `pathkey_is_redundant` check in `make_inner_pathkeys_for_merge`
 		// (pathkeys.c:1918), reached here through expression identity.
-		if g := indexOfOuterKey(groups, outerExpr); g >= 0 {
+		g := indexOfOuterKey(groups, outerExpr)
+		if g < 0 {
+			g = indexOfEquivalentOuterKey(groups, outerExpr, u)
+		}
+		if g >= 0 {
 			groups[g].clauses = append(groups[g].clauses, ri)
 			continue
 		}
 
-		if ri.ecID != noEquivClass {
-			byEC[ri.ecID] = len(groups)
-		}
 		groups = append(groups, mergeKeyGroup{
 			// `make_canonical_pathkey(..., COMPARE_LT, false)`
 			// (pathkeys.c:1819): ascending, nulls last. A merge join needs only
@@ -150,10 +148,11 @@ func mergeInnerExpr(ri *restrictInfo, outer RelSet) Expr {
 	if ri == nil || ri.leftKey == nil || ri.rightKey == nil {
 		return nil
 	}
+	left, right := ri.mergeKeys()
 	if relsSubset(ri.leftRelids, outer) {
-		return ri.rightKey
+		return right
 	}
-	return ri.leftKey
+	return left
 }
 
 // mergeInnerSortKeys is `make_inner_pathkeys_for_merge` (pathkeys.c:1858): the
@@ -228,15 +227,8 @@ func mergeInnerSortKeys(groups []mergeKeyGroup, outerKeys []PathKey, outer RelSe
 // them all only because their pathkeys are mutually incomparable; on cost alone
 // all but one would be pruned.
 //
-// PG orders the base list by an EC "popularity" score and by `query_pathkeys`
-// (`select_outer_pathkeys_for_merge`, pathkeys.c:1724-1826) so that the FIRST
-// ordering is the most promising one. Neither input is available at this seam:
-// goopg's pathkeys are syntactic rather than EC-canonical, so there are no
-// `ec_members` to count future join partners in, and the search boundary has no
-// `query_pathkeys` (03 §10 — the top-level sort is applied outside the searched
-// subtree). The base order is therefore the clause order, which is stable and
-// deterministic; the heuristic is a ranking of paths that all get generated
-// anyway, so its absence costs a tie-break, not a path. Ledgered.
+// selectOuterPathkeys orders the base list, so that the first ordering is the most
+// promising one.
 func sortInnerAndOuter(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams, jt parser.JoinType, innerUnique bool, keys, residual []*restrictInfo, mergeTuplesFor func([]*restrictInfo) float64, scanSelFor func([]*restrictInfo) mergeScanSel, paramSrc RelSet, mu mergeUnique) {
 	// "If unique-ification is requested, do it and then handle as a plain
 	// inner join" (joinpath.c:1402-1418).
@@ -257,7 +249,7 @@ func sortInnerAndOuter(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costP
 		partialOK = i != nil && i.ParallelSafe
 		partialInner = i
 	}
-	groups := mergeKeyGroups(keys, outer.Relids)
+	groups := mergeKeyGroups(keys, outer.Relids, relUsefulKeys(outer))
 	if len(groups) == 0 {
 		// PG's `if (extra->mergeclause_list == NIL) return` (:1372). A pair
 		// with no mergeable equality has no merge path, which is why the
@@ -265,14 +257,18 @@ func sortInnerAndOuter(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costP
 		// pathlist non-empty.
 		return
 	}
+	groups = s.selectOuterPathkeys(groups, joinrel)
 	for front := range groups {
 		ordered := rotateToFront(groups, front)
+		matched := make([]mergeOuterMatch, len(ordered))
 		outerKeys := make([]PathKey, len(ordered))
 		var mergeClauses []*restrictInfo
 		for i, g := range ordered {
 			outerKeys[i] = g.outerKey
 			mergeClauses = append(mergeClauses, g.clauses...)
+			matched[i] = mergeOuterMatch{group: g, outerKey: g.outerKey}
 		}
+		mergeOrder := mergeOrderFor(matched)
 		// `make_inner_pathkeys_for_merge` rather than one key per group: a
 		// group that serves several clauses with DIFFERENT inner operands owes
 		// the inner an ordering on each of them, or the merge compares on a
@@ -284,16 +280,78 @@ func sortInnerAndOuter(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costP
 		// pathkeys makes that a property of the construction instead of a
 		// check — the groups partition `keys`, so the concatenation is a
 		// permutation of it.
-		addMergeJoinPath(s, joinrel, o, i, outer, inner, cp, jt, innerUnique, outerKeys, innerKeys, mergeClauses, residual, mergeTuplesFor, scanSelFor, paramSrc)
+		addMergeJoinPath(s, joinrel, o, i, outer, inner, cp, jt, innerUnique, outerKeys, innerKeys, mergeClauses, mergeOrder, residual, mergeTuplesFor, scanSelFor, paramSrc)
 		// E-20 Cut 3: PG's `sort_inner_and_outer` loop offers a partial
 		// mergejoin per ordering (`cheapest_partial_outer` +
 		// `cheapest_safe_inner`, joinpath.c:1535-1545), beside the serial
 		// offer above. The delivered ordering here IS the loop's ordering
 		// (resultKeys == outerKeys), exactly as the serial call passes.
 		if partialOK {
-			addPartialMergeJoinPath(s, joinrel, outer, inner, cp, jt, innerUnique, outerKeys, outerKeys, innerKeys, mergeClauses, residual, mergeTuplesFor, scanSelFor, paramSrc, partialInner)
+			addPartialMergeJoinPath(s, joinrel, outer, inner, cp, jt, innerUnique, outerKeys, outerKeys, innerKeys, mergeClauses, mergeOrder, residual, mergeTuplesFor, scanSelFor, paramSrc, partialInner)
 		}
 	}
+}
+
+// selectOuterPathkeys is select_outer_pathkeys_for_merge: first the order of the
+// query, if the keys have all of it or are all in its beginning, then the keys by
+// the number of relations still to be joined on them.
+func (s *searchCtx) selectOuterPathkeys(groups []mergeKeyGroup, joinrel *RelOptInfo) []mergeKeyGroup {
+	if s == nil || s.clauses == nil {
+		return groups
+	}
+	u := s.pathkeyUsefulnessFor(joinrel.Relids)
+	var out []mergeKeyGroup
+	used := make([]bool, len(groups))
+	nclauses := 0
+	for _, g := range groups {
+		nclauses += len(g.clauses)
+	}
+	complete := true
+	for _, pk := range s.queryPathkeys {
+		at := slices.IndexFunc(groups, func(g mergeKeyGroup) bool {
+			return exprEqual(g.outerKey.Expr, pk.Expr) || u.sameClass(g.outerKey.Expr, pk.Expr)
+		})
+		if at < 0 || used[at] {
+			complete = false
+			break
+		}
+		used[at] = true
+		g := groups[at]
+		g.outerKey.SortAsc, g.outerKey.NullsFirst = pk.SortAsc, pk.NullsFirst
+		g.innerKey.SortAsc, g.innerKey.NullsFirst = pk.SortAsc, pk.NullsFirst
+		out = append(out, g)
+	}
+	if !complete || s.queryPathkeysCut {
+		if len(out) == nclauses {
+			return out
+		}
+		out, used = nil, make([]bool, len(groups))
+	}
+	scores := make([]int, len(groups))
+	for i, g := range groups {
+		class := u.ecClassOf(g.outerKey.Expr)
+		if class < 0 {
+			continue
+		}
+		seen := map[string]bool{}
+		for _, m := range u.ecMembers {
+			if m.id == class && !relsOverlap(m.relids, joinrel.Relids) && !seen[m.key] {
+				seen[m.key] = true
+				scores[i]++
+			}
+		}
+	}
+	for len(out) < len(groups) {
+		best := -1
+		for i := range groups {
+			if !used[i] && (best < 0 || scores[i] > scores[best]) {
+				best = i
+			}
+		}
+		used[best] = true
+		out = append(out, groups[best])
+	}
+	return out
 }
 
 // rotateToFront returns `groups` with element `front` moved to the head and the
@@ -336,7 +394,7 @@ func rotateToFront(groups []mergeKeyGroup, front int) []mergeKeyGroup {
 //     goopg keeps it whole, which can only leave `addPath` distinguishing two
 //     paths PG would have merged — more paths considered, never fewer, and
 //     never a different winner on cost. Ledgered.
-func addMergeJoinPath(s *searchCtx, joinrel *RelOptInfo, o, i *Path, outer, inner *RelOptInfo, cp costParams, jt parser.JoinType, innerUnique bool, outerKeys, innerKeys []PathKey, mergeClauses, residual []*restrictInfo, mergeTuplesFor func([]*restrictInfo) float64, scanSelFor func([]*restrictInfo) mergeScanSel, paramSrc RelSet) {
+func addMergeJoinPath(s *searchCtx, joinrel *RelOptInfo, o, i *Path, outer, inner *RelOptInfo, cp costParams, jt parser.JoinType, innerUnique bool, outerKeys, innerKeys []PathKey, mergeClauses []*restrictInfo, mergeOrder []MergeKeyOrder, residual []*restrictInfo, mergeTuplesFor func([]*restrictInfo) float64, scanSelFor func([]*restrictInfo) mergeScanSel, paramSrc RelSet) {
 	if o == nil || i == nil {
 		return
 	}
@@ -347,7 +405,7 @@ func addMergeJoinPath(s *searchCtx, joinrel *RelOptInfo, o, i *Path, outer, inne
 	// sort keys ARE the result's pathkeys. The arm that consumes an ordering it
 	// did not choose (P5.4c-ii-c) passes a different pair, which is why
 	// `tryMergeJoinPath` takes the two separately.
-	tryMergeJoinPath(joinrel, o, i, outer.Relids, inner.Relids, cp, jt, innerUnique, outerKeys, outerKeys, innerKeys, mergeClauses, nil, residual, mergeTuplesFor, scanSelFor, paramSrc)
+	tryMergeJoinPath(joinrel, o, i, outer.Relids, inner.Relids, cp, jt, innerUnique, outerKeys, outerKeys, innerKeys, mergeClauses, mergeOrder, residual, mergeTuplesFor, scanSelFor, paramSrc)
 }
 
 // buildJoinPathkeys is the ONE rule of `build_join_pathkeys` (pathkeys.c:1295)
@@ -402,7 +460,7 @@ func buildJoinPathkeysRule(jt parser.JoinType, outerKeys []PathKey) []PathKey {
 // `outerSortKeys` / `innerSortKeys` are PG's `outersortkeys` / `innersortkeys`
 // with PG's NIL convention: an empty list means "this side needs no sort". The
 // explicit re-check below (:1091-1097) makes passing them harmless either way.
-func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids RelSet, cp costParams, jt parser.JoinType, innerUnique bool, resultKeys, outerSortKeys, innerSortKeys []PathKey, mergeClauses []*restrictInfo, mergeDesc []bool, residual []*restrictInfo, mergeTuplesFor func([]*restrictInfo) float64, scanSelFor func([]*restrictInfo) mergeScanSel, paramSrc RelSet) {
+func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids RelSet, cp costParams, jt parser.JoinType, innerUnique bool, resultKeys, outerSortKeys, innerSortKeys []PathKey, mergeClauses []*restrictInfo, mergeOrder []MergeKeyOrder, residual []*restrictInfo, mergeTuplesFor func([]*restrictInfo) float64, scanSelFor func([]*restrictInfo) mergeScanSel, paramSrc RelSet) {
 	if o == nil || i == nil {
 		return
 	}
@@ -412,7 +470,7 @@ func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids 
 	// `param_source_rels` (C-08 derivation, computed once per
 	// addPathsToJoinrel call).
 	req := calcNonNestloopRequiredOuter(o, i)
-	if req != 0 && !relsOverlap(req, paramSrc) {
+	if req != 0 && (!relsOverlap(req, paramSrc) || !paramJoinLeafOK(o) || !paramJoinLeafOK(i)) {
 		return
 	}
 
@@ -430,9 +488,8 @@ func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids 
 	// which the refusal above has ruled out UNLESS this joinrel's
 	// param_source_rels wants it (C-08). An admitted parameterised merge
 	// therefore carries the full `joinrel.Rows` with no `ppi_rows` sizer
-	// (costing-only overestimate, safe direction; ledgered as the merge
-	// half of the NLI P5.6 deferral — `createPlan` panics loud on a
-	// parameterised merge that ever got chosen, so no wrong-plan path).
+	// (an overestimate; ledgered as the merge half of the NLI P5.6
+	// deferral).
 	// `mergejointuples` (costsize.c:3960-4045), NOT joinrel.Rows.
 	//
 	// joinrel.Rows is what survives EVERY join clause. The merge operator emits
@@ -463,6 +520,9 @@ func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids 
 	}
 	cost, matInner := mergeJoinCost(cp, op.Cost, ip.Cost, op.Rows, ip.Rows, mergeTuples, scanSel,
 		mergeInnerFor(ip, ip != i, jt, innerUnique, mergeClauses, residual))
+	if matInner && req != 0 {
+		return // the Material would keep the rows of the first parameter
+	}
 	if matInner && ip == i {
 		// create_mergejoin_plan's Material above the inner (createplan.c:4659).
 		// An explicitly sorted inner PG would also shield (sorted and over
@@ -477,12 +537,13 @@ func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids 
 
 	addPath(joinrel, &Path{
 		Kind:          PathMergeJoin,
+		InnerUnique:   cp.innerUnique,
 		Jointype:      jt, // C-03b; see addHashJoinPath.
 		DisabledNodes: disabledNodesFor(!cp.enableMergeJoin, op, ip),
-		Rel:      joinrel,
-		Rows:     joinrel.Rows,
-		Cost:     cost,
-		Pathkeys: buildJoinPathkeysFor(joinrel, jt, resultKeys),
+		Rel:           joinrel,
+		Rows:          joinrel.Rows,
+		Cost:          cost,
+		Pathkeys:      buildJoinPathkeysFor(joinrel, jt, resultKeys),
 		// Children[0] is the outer (streaming left) side, Children[1] the
 		// inner — the same convention the hash and nested-loop arms use, so
 		// P5.5's createPlan reads one layout for every join kind. When a side
@@ -494,7 +555,7 @@ func tryMergeJoinPath(joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids 
 		OuterRelids:   outerRelids,
 		InnerRelids:   innerRelids,
 		HashKeys:      mergeClauses,
-		MergeDesc:     mergeDesc,
+		MergeOrder:     mergeOrder,
 		Residual:      residual,
 		RequiredOuter: req,
 			// create_mergejoin_path (pathnode.c:2660). C-19a.

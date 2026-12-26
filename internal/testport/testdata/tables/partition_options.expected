@@ -1,0 +1,442 @@
+-- PARTITION OF with column options and table constraints.
+\set VERBOSITY verbose
+create table rf(a int primary key, x int unique);
+CREATE TABLE
+insert into rf values (1,1);
+INSERT 0 1
+create table p(a int, b text, c int default 3) partition by list (a);
+CREATE TABLE
+\echo == column forms
+== column forms
+create table c1 partition of p (b not null) for values in (1);
+CREATE TABLE
+create table c2 partition of p (b constraint nn not null) for values in (2);
+CREATE TABLE
+create table c3 partition of p (b null) for values in (3);
+CREATE TABLE
+create table c4 partition of p (b check (c > 5)) for values in (4);
+CREATE TABLE
+create table c5 partition of p (b constraint ck check (c > 5) no inherit) for values in (5);
+CREATE TABLE
+create table c6 partition of p (b check (c > 5) not enforced) for values in (6);
+CREATE TABLE
+create table c7 partition of p (b unique) for values in (7);
+CREATE TABLE
+create table c8 partition of p (b constraint uu unique) for values in (8);
+CREATE TABLE
+create table c9 partition of p (b unique nulls not distinct) for values in (9);
+CREATE TABLE
+create table c10 partition of p (b primary key) for values in (10);
+CREATE TABLE
+create table c11 partition of p (b constraint pp primary key) for values in (11);
+CREATE TABLE
+create table c12 partition of p (c references rf) for values in (12);
+CREATE TABLE
+create table c13 partition of p (c constraint fk references rf(x) on delete cascade deferrable initially deferred) for values in (13);
+CREATE TABLE
+create table c14 partition of p (c default 9 not null check (c > 0)) for values in (14);
+CREATE TABLE
+create table c15 partition of p (c with options constraint a1 not null constraint a2 check (c > 0) constraint a3 check (c < 100)) for values in (15);
+CREATE TABLE
+create table c16 partition of p (c generated always as (a * 2) stored) for values in (16);
+ERROR:  42611: child column "c" specifies generation expression
+HINT:  A child table column cannot be generated unless its parent column is.
+create table c17 partition of p (c generated always as (a * 2) virtual) for values in (17);
+ERROR:  42611: child column "c" specifies generation expression
+HINT:  A child table column cannot be generated unless its parent column is.
+create table c18 partition of p (c generated always as identity) for values in (18);
+ERROR:  0A000: identity columns are not supported on partitions
+create table c19 partition of p (b collate "C") for values in (19);
+CREATE TABLE
+create table c20 partition of p (c constraint dd default 7) for values in (20);
+CREATE TABLE
+create table c21 partition of p (b not null no inherit) for values in (21);
+CREATE TABLE
+create table c22 partition of p (c unique deferrable) for values in (22);
+CREATE TABLE
+create table c23 partition of p (c int) for values in (23);
+ERROR:  42601: syntax error at or near "int"
+LINE 1: create table c23 partition of p (c int) for values in (23);
+                                           ^
+create table c24 partition of p (c with options) for values in (24);
+CREATE TABLE
+create table c25 partition of p (c) for values in (25);
+CREATE TABLE
+create table c26 partition of p () for values in (26);
+ERROR:  42601: syntax error at or near ")"
+LINE 1: create table c26 partition of p () for values in (26);
+                                         ^
+\echo == table forms
+== table forms
+create table c30 partition of p (check (c > 0)) for values in (30);
+CREATE TABLE
+create table c31 partition of p (check (c > 0) no inherit) for values in (31);
+CREATE TABLE
+create table c32 partition of p (constraint n1 check (c > 0) no inherit) for values in (32);
+CREATE TABLE
+create table c33 partition of p (constraint n1 check (c > 0) not enforced) for values in (33);
+CREATE TABLE
+create table c34 partition of p (unique (b)) for values in (34);
+CREATE TABLE
+create table c35 partition of p (constraint u1 unique (b, c) include (a)) for values in (35);
+CREATE TABLE
+create table c36 partition of p (primary key (a, c)) for values in (36);
+CREATE TABLE
+create table c37 partition of p (constraint k1 primary key (a) deferrable initially deferred) for values in (37);
+CREATE TABLE
+create table c38 partition of p (foreign key (c) references rf) for values in (38);
+CREATE TABLE
+create table c39 partition of p (constraint f1 foreign key (c) references rf (x) on update cascade) for values in (39);
+CREATE TABLE
+create table c40 partition of p (exclude using btree (c with =)) for values in (40);
+CREATE TABLE
+create table c41 partition of p (constraint e1 exclude using btree (c with =) where (c > 5)) for values in (41);
+CREATE TABLE
+create table c42 partition of p (not null b) for values in (42);
+CREATE TABLE
+create table c43 partition of p (constraint nnn not null b) for values in (43);
+CREATE TABLE
+create table c44 partition of p (not null b no inherit) for values in (44);
+CREATE TABLE
+create table c45 partition of p (unique nulls not distinct (b)) for values in (45);
+CREATE TABLE
+create table c46 partition of p (check (c > 0), check (c < 100), b not null, unique (b), constraint z check (a > 0)) for values in (46);
+CREATE TABLE
+create table c47 partition of p (like rf) for values in (47);
+ERROR:  42601: syntax error at or near "like"
+LINE 1: create table c47 partition of p (like rf) for values in (47)...
+                                         ^
+create table c48 partition of p (check (c > 0) not valid) for values in (48);
+CREATE TABLE
+create table c49 partition of p (foreign key (c) references rf not valid) for values in (49);
+CREATE TABLE
+\echo == errors
+== errors
+create table c60 partition of p (nope not null) for values in (60);
+ERROR:  42703: column "nope" does not exist
+create table c61 partition of p (nope default 1) for values in (61);
+ERROR:  42703: column "nope" does not exist
+create table c62 partition of p (nope unique) for values in (62);
+ERROR:  42703: column "nope" does not exist
+create table c63 partition of p (unique (nope)) for values in (63);
+ERROR:  42703: column "nope" named in key does not exist
+LINE 1: create table c63 partition of p (unique (nope)) for values i...
+                                         ^
+create table c64 partition of p (primary key (nope)) for values in (64);
+ERROR:  42703: column "nope" named in key does not exist
+LINE 1: create table c64 partition of p (primary key (nope)) for val...
+                                         ^
+create table c66 partition of p (foreign key (nope) references rf) for values in (66);
+ERROR:  42703: column "nope" referenced in foreign key constraint does not exist
+create table c67 partition of p (c default 1, c not null) for values in (67);
+ERROR:  42701: column "c" specified more than once
+create table c68 partition of p (primary key (a), primary key (c)) for values in (68);
+ERROR:  42P16: multiple primary keys for table "c68" are not allowed
+LINE 1: create table c68 partition of p (primary key (a), primary ke...
+                                                          ^
+create table c69 partition of p (c primary key, primary key (a)) for values in (69);
+ERROR:  42P16: multiple primary keys for table "c69" are not allowed
+LINE 1: create table c69 partition of p (c primary key, primary key ...
+                                                        ^
+create table c70 partition of p (constraint q check (a > 0), constraint q check (c > 0)) for values in (70);
+ERROR:  42710: check constraint "q" already exists
+create table c71 partition of p (c null not null) for values in (71);
+ERROR:  42601: conflicting NULL/NOT NULL declarations for column "c" of table "c71"
+LINE 1: create table c71 partition of p (c null not null) for values...
+                                                ^
+create table c72 partition of p (c primary key null) for values in (72);
+ERROR:  42601: conflicting NULL/NOT NULL declarations for column "c" of table "c72"
+LINE 1: create table c72 partition of p (c primary key null) for val...
+                                                       ^
+create table c73 partition of p (c default 1 default 2) for values in (73);
+ERROR:  42601: multiple default values specified for column "c" of table "c73"
+LINE 1: create table c73 partition of p (c default 1 default 2) for ...
+                                                     ^
+create table c74 partition of p (constraint q unique (a), constraint q unique (c)) for values in (74);
+ERROR:  42P07: relation "q" already exists
+create table c75 partition of p (not null nope) for values in (75);
+ERROR:  42703: column "nope" of relation "c75" does not exist
+create table c76 partition of p (c check (c > 0) no inherit) for values in (76) partition by list (c);
+ERROR:  42P16: cannot add NO INHERIT constraint to partitioned table "c76"
+create table c77 partition of p (check (c > 0) no inherit) for values in (77) partition by list (c);
+ERROR:  42P16: cannot add NO INHERIT constraint to partitioned table "c77"
+create table c79 partition of p (unique (b, c)) for values in (79) partition by list (c);
+CREATE TABLE
+create table c80 partition of p (c check (c > 0), unique (c), foreign key (c) references rf) for values in (80) partition by list (c);
+CREATE TABLE
+create table c82 partition of p (c compression pglz) for values in (82);
+ERROR:  42601: syntax error at or near "compression"
+LINE 1: create table c82 partition of p (c compression pglz) for val...
+                                           ^
+create table c83 partition of p (c storage plain) for values in (83);
+ERROR:  42601: syntax error at or near "storage"
+LINE 1: create table c83 partition of p (c storage plain) for values...
+                                           ^
+create table c84 partition of p (c references nope) for values in (84);
+ERROR:  42P01: relation "nope" does not exist
+\set VERBOSITY default
+\echo == data
+== data
+insert into p values (1, null);
+ERROR:  null value in column "b" of relation "c1" violates not-null constraint
+DETAIL:  Failing row contains (1, null, 3).
+insert into p values (4,'x');
+ERROR:  new row for relation "c4" violates check constraint "c4_c_check"
+DETAIL:  Failing row contains (4, x, 3).
+insert into p values (5,'x');
+ERROR:  new row for relation "c5" violates check constraint "ck"
+DETAIL:  Failing row contains (5, x, 3).
+insert into p values (6,'x');
+INSERT 0 1
+insert into p values (7,'x'),(7,'x');
+ERROR:  duplicate key value violates unique constraint "c7_b_key"
+DETAIL:  Key (b)=(x) already exists.
+insert into p values (8,'x'),(8,'x');
+ERROR:  duplicate key value violates unique constraint "uu"
+DETAIL:  Key (b)=(x) already exists.
+insert into p values (9,null),(9,null);
+ERROR:  duplicate key value violates unique constraint "c9_b_key"
+DETAIL:  Key (b)=(null) already exists.
+insert into p values (10,null);
+ERROR:  null value in column "b" of relation "c10" violates not-null constraint
+DETAIL:  Failing row contains (10, null, 3).
+insert into p values (11,'x'),(11,'x');
+ERROR:  duplicate key value violates unique constraint "pp"
+DETAIL:  Key (b)=(x) already exists.
+insert into p values (12,'x',5);
+ERROR:  insert or update on table "c12" violates foreign key constraint "c12_c_fkey"
+DETAIL:  Key (c)=(5) is not present in table "rf".
+insert into p values (12,'x',1);
+INSERT 0 1
+insert into p values (13,'x',5);
+ERROR:  insert or update on table "c13" violates foreign key constraint "fk"
+DETAIL:  Key (c)=(5) is not present in table "rf".
+insert into p values (14,'x');
+INSERT 0 1
+insert into p values (14,'x',-1);
+ERROR:  new row for relation "c14" violates check constraint "c14_c_check"
+DETAIL:  Failing row contains (14, x, -1).
+insert into p values (15,'x',-1);
+ERROR:  new row for relation "c15" violates check constraint "a2"
+DETAIL:  Failing row contains (15, x, -1).
+insert into p values (15,'x',101);
+ERROR:  new row for relation "c15" violates check constraint "a3"
+DETAIL:  Failing row contains (15, x, 101).
+insert into p values (16,'x'),(17,'x'),(18,'x');
+ERROR:  no partition of relation "p" found for row
+DETAIL:  Partition key of the failing row contains (a) = (16).
+insert into p values (16,'x');
+ERROR:  no partition of relation "p" found for row
+DETAIL:  Partition key of the failing row contains (a) = (16).
+insert into p values (17,'x');
+ERROR:  no partition of relation "p" found for row
+DETAIL:  Partition key of the failing row contains (a) = (17).
+insert into c18(b,a) values ('x',18);
+ERROR:  relation "c18" does not exist
+LINE 1: insert into c18(b,a) values ('x',18);
+                    ^
+insert into c20(b,a) values ('x',20);
+INSERT 0 1
+insert into p values (30,'x',-1);
+ERROR:  new row for relation "c30" violates check constraint "c30_c_check"
+DETAIL:  Failing row contains (30, x, -1).
+insert into p values (32,'x',-1);
+ERROR:  new row for relation "c32" violates check constraint "n1"
+DETAIL:  Failing row contains (32, x, -1).
+insert into p values (33,'x',-1);
+INSERT 0 1
+insert into p values (34,'x',-1),(34,'x',-1);
+ERROR:  duplicate key value violates unique constraint "c34_b_key"
+DETAIL:  Key (b)=(x) already exists.
+insert into p values (35,'x',-1),(35,'x',-1);
+ERROR:  duplicate key value violates unique constraint "u1"
+DETAIL:  Key (b, c)=(x, -1) already exists.
+insert into p values (36,'x',-1),(36,'x',-1);
+ERROR:  duplicate key value violates unique constraint "c36_pkey"
+DETAIL:  Key (a, c)=(36, -1) already exists.
+insert into p values (38,'x',5);
+ERROR:  insert or update on table "c38" violates foreign key constraint "c38_c_fkey"
+DETAIL:  Key (c)=(5) is not present in table "rf".
+insert into p values (39,'x',5);
+ERROR:  insert or update on table "c39" violates foreign key constraint "f1"
+DETAIL:  Key (c)=(5) is not present in table "rf".
+insert into p values (40,'x',5),(40,'x',5);
+ERROR:  conflicting key value violates exclusion constraint "c40_c_excl"
+DETAIL:  Key (c)=(5) conflicts with existing key (c)=(5).
+insert into p values (41,'x',9),(41,'x',9);
+ERROR:  conflicting key value violates exclusion constraint "e1"
+DETAIL:  Key (c)=(9) conflicts with existing key (c)=(9).
+insert into p values (41,'x',1),(41,'x',1);
+INSERT 0 2
+insert into p values (42);
+ERROR:  null value in column "b" of relation "c42" violates not-null constraint
+DETAIL:  Failing row contains (42, null, 3).
+insert into p values (46,'x',-1);
+ERROR:  new row for relation "c46" violates check constraint "c46_c_check"
+DETAIL:  Failing row contains (46, x, -1).
+insert into p values (46,'x',1000);
+ERROR:  new row for relation "c46" violates check constraint "c46_c_check1"
+DETAIL:  Failing row contains (46, x, 1000).
+insert into p values (80,'x',1);
+ERROR:  no partition of relation "c80" found for row
+DETAIL:  Partition key of the failing row contains (c) = (1).
+insert into p values (80,'x',1);
+ERROR:  no partition of relation "c80" found for row
+DETAIL:  Partition key of the failing row contains (c) = (1).
+delete from rf;
+ERROR:  update or delete on table "rf" violates foreign key constraint "c12_c_fkey" on table "c12"
+DETAIL:  Key (a)=(1) is still referenced from table "c12".
+select conrelid::regclass::text r, conname, contype, case when contype in ('c','n') then connoinherit end ni, conislocal l, coninhcount ih, conenforced e, condeferrable d, condeferred dd, convalidated v, case when contype <> 'n' then pg_get_constraintdef(oid) end def from pg_constraint where conrelid >= 16384 order by conrelid::regclass::text collate "C", conname collate "C";
+  r  |    conname     | contype | ni | l | ih | e | d | dd | v |                                       def                                        
+-----+----------------+---------+----+---+----+---+---+----+---+----------------------------------------------------------------------------------
+ c1  | c1_b_not_null  | n       | f  | t |  0 | t | f | f  | t | 
+ c10 | c10_b_not_null | n       | f  | t |  0 | t | f | f  | t | 
+ c10 | c10_pkey       | p       |    | t |  0 | t | f | f  | t | PRIMARY KEY (b)
+ c11 | c11_b_not_null | n       | f  | t |  0 | t | f | f  | t | 
+ c11 | pp             | p       |    | t |  0 | t | f | f  | t | PRIMARY KEY (b)
+ c12 | c12_c_fkey     | f       |    | t |  0 | t | f | f  | t | FOREIGN KEY (c) REFERENCES rf(a)
+ c13 | fk             | f       |    | t |  0 | t | t | t  | t | FOREIGN KEY (c) REFERENCES rf(x) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
+ c14 | c14_c_check    | c       | f  | t |  0 | t | f | f  | t | CHECK ((c > 0))
+ c14 | c14_c_not_null | n       | f  | t |  0 | t | f | f  | t | 
+ c15 | a1             | n       | f  | t |  0 | t | f | f  | t | 
+ c15 | a2             | c       | f  | t |  0 | t | f | f  | t | CHECK ((c > 0))
+ c15 | a3             | c       | f  | t |  0 | t | f | f  | t | CHECK ((c < 100))
+ c2  | nn             | n       | f  | t |  0 | t | f | f  | t | 
+ c21 | c21_b_not_null | n       | t  | t |  0 | t | f | f  | t | 
+ c22 | c22_c_key      | u       |    | t |  0 | t | t | f  | t | UNIQUE (c) DEFERRABLE
+ c30 | c30_c_check    | c       | f  | t |  0 | t | f | f  | t | CHECK ((c > 0))
+ c31 | c31_c_check    | c       | t  | t |  0 | t | f | f  | t | CHECK ((c > 0)) NO INHERIT
+ c32 | n1             | c       | t  | t |  0 | t | f | f  | t | CHECK ((c > 0)) NO INHERIT
+ c33 | n1             | c       | f  | t |  0 | f | f | f  | f | CHECK ((c > 0)) NOT ENFORCED
+ c34 | c34_b_key      | u       |    | t |  0 | t | f | f  | t | UNIQUE (b)
+ c35 | u1             | u       |    | t |  0 | t | f | f  | t | UNIQUE (b, c) INCLUDE (a)
+ c36 | c36_a_not_null | n       | f  | t |  0 | t | f | f  | t | 
+ c36 | c36_c_not_null | n       | f  | t |  0 | t | f | f  | t | 
+ c36 | c36_pkey       | p       |    | t |  0 | t | f | f  | t | PRIMARY KEY (a, c)
+ c37 | c37_a_not_null | n       | f  | t |  0 | t | f | f  | t | 
+ c37 | k1             | p       |    | t |  0 | t | t | t  | t | PRIMARY KEY (a) DEFERRABLE INITIALLY DEFERRED
+ c38 | c38_c_fkey     | f       |    | t |  0 | t | f | f  | t | FOREIGN KEY (c) REFERENCES rf(a)
+ c39 | f1             | f       |    | t |  0 | t | f | f  | t | FOREIGN KEY (c) REFERENCES rf(x) ON UPDATE CASCADE
+ c4  | c4_c_check     | c       | f  | t |  0 | t | f | f  | t | CHECK ((c > 5))
+ c40 | c40_c_excl     | x       |    | t |  0 | t | f | f  | t | EXCLUDE USING btree (c WITH =)
+ c41 | e1             | x       |    | t |  0 | t | f | f  | t | EXCLUDE USING btree (c WITH =) WHERE ((c > 5))
+ c42 | c42_b_not_null | n       | f  | t |  0 | t | f | f  | t | 
+ c43 | nnn            | n       | f  | t |  0 | t | f | f  | t | 
+ c44 | c44_b_not_null | n       | t  | t |  0 | t | f | f  | t | 
+ c45 | c45_b_key      | u       |    | t |  0 | t | f | f  | t | UNIQUE NULLS NOT DISTINCT (b)
+ c46 | c46_b_key      | u       |    | t |  0 | t | f | f  | t | UNIQUE (b)
+ c46 | c46_b_not_null | n       | f  | t |  0 | t | f | f  | t | 
+ c46 | c46_c_check    | c       | f  | t |  0 | t | f | f  | t | CHECK ((c > 0))
+ c46 | c46_c_check1   | c       | f  | t |  0 | t | f | f  | t | CHECK ((c < 100))
+ c46 | z              | c       | f  | t |  0 | t | f | f  | t | CHECK ((a > 0))
+ c48 | c48_c_check    | c       | f  | t |  0 | t | f | f  | t | CHECK ((c > 0))
+ c49 | c49_c_fkey     | f       |    | t |  0 | t | f | f  | t | FOREIGN KEY (c) REFERENCES rf(a)
+ c5  | ck             | c       | t  | t |  0 | t | f | f  | t | CHECK ((c > 5)) NO INHERIT
+ c6  | c6_c_check     | c       | f  | t |  0 | f | f | f  | f | CHECK ((c > 5)) NOT ENFORCED
+ c7  | c7_b_key       | u       |    | t |  0 | t | f | f  | t | UNIQUE (b)
+ c79 | c79_b_c_key    | u       |    | t |  0 | t | f | f  | t | UNIQUE (b, c)
+ c8  | uu             | u       |    | t |  0 | t | f | f  | t | UNIQUE (b)
+ c80 | c80_c_check    | c       | f  | t |  0 | t | f | f  | t | CHECK ((c > 0))
+ c80 | c80_c_fkey     | f       |    | t |  0 | t | f | f  | t | FOREIGN KEY (c) REFERENCES rf(a)
+ c80 | c80_c_key      | u       |    | t |  0 | t | f | f  | t | UNIQUE (c)
+ c9  | c9_b_key       | u       |    | t |  0 | t | f | f  | t | UNIQUE NULLS NOT DISTINCT (b)
+ rf  | rf_a_not_null  | n       | f  | t |  0 | t | f | f  | t | 
+ rf  | rf_pkey        | p       |    | t |  0 | t | f | f  | t | PRIMARY KEY (a)
+ rf  | rf_x_key       | u       |    | t |  0 | t | f | f  | t | UNIQUE (x)
+(54 rows)
+
+select tablename, indexname, indexdef from pg_indexes where schemaname = 'public' order by tablename collate "C", indexname collate "C";
+ tablename |  indexname  |                                    indexdef                                    
+-----------+-------------+--------------------------------------------------------------------------------
+ c10       | c10_pkey    | CREATE UNIQUE INDEX c10_pkey ON public.c10 USING btree (b)
+ c11       | pp          | CREATE UNIQUE INDEX pp ON public.c11 USING btree (b)
+ c22       | c22_c_key   | CREATE UNIQUE INDEX c22_c_key ON public.c22 USING btree (c)
+ c34       | c34_b_key   | CREATE UNIQUE INDEX c34_b_key ON public.c34 USING btree (b)
+ c35       | u1          | CREATE UNIQUE INDEX u1 ON public.c35 USING btree (b, c) INCLUDE (a)
+ c36       | c36_pkey    | CREATE UNIQUE INDEX c36_pkey ON public.c36 USING btree (a, c)
+ c37       | k1          | CREATE UNIQUE INDEX k1 ON public.c37 USING btree (a)
+ c40       | c40_c_excl  | CREATE INDEX c40_c_excl ON public.c40 USING btree (c)
+ c41       | e1          | CREATE INDEX e1 ON public.c41 USING btree (c) WHERE (c > 5)
+ c45       | c45_b_key   | CREATE UNIQUE INDEX c45_b_key ON public.c45 USING btree (b) NULLS NOT DISTINCT
+ c46       | c46_b_key   | CREATE UNIQUE INDEX c46_b_key ON public.c46 USING btree (b)
+ c7        | c7_b_key    | CREATE UNIQUE INDEX c7_b_key ON public.c7 USING btree (b)
+ c79       | c79_b_c_key | CREATE UNIQUE INDEX c79_b_c_key ON ONLY public.c79 USING btree (b, c)
+ c8        | uu          | CREATE UNIQUE INDEX uu ON public.c8 USING btree (b)
+ c80       | c80_c_key   | CREATE UNIQUE INDEX c80_c_key ON ONLY public.c80 USING btree (c)
+ c9        | c9_b_key    | CREATE UNIQUE INDEX c9_b_key ON public.c9 USING btree (b) NULLS NOT DISTINCT
+ rf        | rf_pkey     | CREATE UNIQUE INDEX rf_pkey ON public.rf USING btree (a)
+ rf        | rf_x_key    | CREATE UNIQUE INDEX rf_x_key ON public.rf USING btree (x)
+(18 rows)
+
+select attrelid::regclass::text r, attname, attnotnull, atthasdef, attidentity, attgenerated from pg_attribute where attrelid >= 16384 and attnum > 0 and (attnotnull or atthasdef) and (select relkind in ('r', 'p') from pg_class where oid = attrelid) order by attrelid::regclass::text collate "C", attnum;
+  r  | attname | attnotnull | atthasdef | attidentity | attgenerated 
+-----+---------+------------+-----------+-------------+--------------
+ c1  | b       | t          | f         |             | 
+ c1  | c       | f          | t         |             | 
+ c10 | b       | t          | f         |             | 
+ c10 | c       | f          | t         |             | 
+ c11 | b       | t          | f         |             | 
+ c11 | c       | f          | t         |             | 
+ c12 | c       | f          | t         |             | 
+ c13 | c       | f          | t         |             | 
+ c14 | c       | t          | t         |             | 
+ c15 | c       | t          | t         |             | 
+ c19 | c       | f          | t         |             | 
+ c2  | b       | t          | f         |             | 
+ c2  | c       | f          | t         |             | 
+ c20 | c       | f          | t         |             | 
+ c21 | b       | t          | f         |             | 
+ c21 | c       | f          | t         |             | 
+ c22 | c       | f          | t         |             | 
+ c24 | c       | f          | t         |             | 
+ c25 | c       | f          | t         |             | 
+ c3  | c       | f          | t         |             | 
+ c30 | c       | f          | t         |             | 
+ c31 | c       | f          | t         |             | 
+ c32 | c       | f          | t         |             | 
+ c33 | c       | f          | t         |             | 
+ c34 | c       | f          | t         |             | 
+ c35 | c       | f          | t         |             | 
+ c36 | a       | t          | f         |             | 
+ c36 | c       | t          | t         |             | 
+ c37 | a       | t          | f         |             | 
+ c37 | c       | f          | t         |             | 
+ c38 | c       | f          | t         |             | 
+ c39 | c       | f          | t         |             | 
+ c4  | c       | f          | t         |             | 
+ c40 | c       | f          | t         |             | 
+ c41 | c       | f          | t         |             | 
+ c42 | b       | t          | f         |             | 
+ c42 | c       | f          | t         |             | 
+ c43 | b       | t          | f         |             | 
+ c43 | c       | f          | t         |             | 
+ c44 | b       | t          | f         |             | 
+ c44 | c       | f          | t         |             | 
+ c45 | c       | f          | t         |             | 
+ c46 | b       | t          | f         |             | 
+ c46 | c       | f          | t         |             | 
+ c48 | c       | f          | t         |             | 
+ c49 | c       | f          | t         |             | 
+ c5  | c       | f          | t         |             | 
+ c6  | c       | f          | t         |             | 
+ c7  | c       | f          | t         |             | 
+ c79 | c       | f          | t         |             | 
+ c8  | c       | f          | t         |             | 
+ c80 | c       | f          | t         |             | 
+ c9  | c       | f          | t         |             | 
+ p   | c       | f          | t         |             | 
+ rf  | a       | t          | f         |             | 
+(55 rows)
+
+select tableoid::regclass, * from p order by 2, 3, 4;
+ tableoid | a  | b | c  
+----------+----+---+----
+ c6       |  6 | x |  3
+ c12      | 12 | x |  1
+ c14      | 14 | x |  3
+ c20      | 20 | x |  7
+ c33      | 33 | x | -1
+ c41      | 41 | x |  1
+ c41      | 41 | x |  1
+(7 rows)
+

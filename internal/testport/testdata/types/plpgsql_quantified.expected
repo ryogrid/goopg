@@ -1,0 +1,13 @@
+do $$ declare a int[] := '{1,2,3}'; i int := 2; r int; begin
+  raise notice '% % % % %', i = any(a), i > all(a), i <> all(a), i < any(a), 5 = any(a);
+  raise notice '% % %', i in (1,2), i not in (1,2), i = any('{1,2}');
+  if i > all(a) then raise notice 'wrong'; end if;
+  a := array(select g from generate_series(1,3) g order by g desc); raise notice '%', a;
+  foreach r in array array(select g from generate_series(1,2) g) loop raise notice '%', r; end loop;
+end $$;
+NOTICE:  t f f t f
+NOTICE:  t f t
+NOTICE:  {3,2,1}
+NOTICE:  1
+NOTICE:  2
+DO

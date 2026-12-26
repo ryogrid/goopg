@@ -15,6 +15,8 @@ package executor
 // because nothing spilled proves nothing).
 
 import (
+	"math"
+	"math/big"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -369,6 +371,8 @@ func TestBatchingDeclinesShapesItDoesNotYetSupport(t *testing.T) {
 // between the two groups visible at all: a row count on the INNER case would
 // look perfect either way.
 func TestFillingJoinsKeepOuterOnlyBatches(t *testing.T) {
+	testKeepJoinBatches = true
+	defer func() { testKeepJoinBatches = false }()
 	const lw, rw = 2, 2
 	buildRows := intKeyRows(40, 1, "b")      // every build row keys on 0
 	probeRows := intKeyRows(1200, 1200, "p") // 1200 distinct probe keys
@@ -401,11 +405,41 @@ func TestFillingJoinsKeepOuterOnlyBatches(t *testing.T) {
 			if bs.nbatch < 8 {
 				t.Fatalf("precondition: nbatch=%d, too few batches to leave any outer-only", bs.nbatch)
 			}
-			if bs.outerSpilled == 0 {
-				t.Fatalf("precondition: no probe row reached a batch file")
+			// An outer row that nothing can match is saved only for a join that emits it.
+			if fills := tc.typ == optimizer.JoinTypeLeft || tc.typ == optimizer.JoinTypeAnti; fills != (bs.outerSpilled > 100) {
+				t.Errorf("%d probe rows reached a batch file", bs.outerSpilled)
 			}
 			assertSameRows(t, want, got)
 		})
+	}
+}
+
+// A build that was estimated for many batches and fits in one is probed in one.
+func TestBatchesOfASmallBuildAreJoined(t *testing.T) {
+	const lw, rw = 2, 2
+	for _, tc := range []struct {
+		name  string
+		build int
+		one   bool
+	}{{"small", 60, true}, {"none", 0, true}, {"large", 40000, false}} {
+		for _, typ := range []optimizer.JoinType{optimizer.JoinTypeInner, optimizer.JoinTypeSemi, optimizer.JoinTypeLeft,
+			optimizer.JoinTypeAnti, optimizer.JoinTypeRight, optimizer.JoinTypeFull} {
+			t.Run(fmt.Sprintf("%s/%v", tc.name, typ), func(t *testing.T) {
+				buildRows := intKeyRows(tc.build, max(tc.build/2, 1), "b")
+				probeRows := intKeyRows(3000, 1500, "p")
+				plan := batchJoinPlan(lw, len(probeRows), 200000)
+				plan.Type = typ
+				want, _ := runBatchJoin(t, plan, probeRows, buildRows, lw, rw, unboundedWorkMem)
+				got, bs := runBatchJoin(t, plan, probeRows, buildRows, lw, rw, 512<<10)
+				if bs == nil || bs.origNBatch < 8 {
+					t.Fatal("precondition: one batch from the start")
+				}
+				if one := bs.nbatch == 1; tc.build > 0 && one != tc.one || one && bs.outerSpilled > 0 {
+					t.Errorf("%d batches, %d outer rows saved", bs.nbatch, bs.outerSpilled)
+				}
+				assertSameRows(t, want, got)
+			})
+		}
 	}
 }
 
@@ -520,6 +554,7 @@ func TestJoinBatchHashFollowsTheCanonicalKey(t *testing.T) {
 		{"int", NewIntDatum(1230)},
 		{"numeric scale 0", NewNumericInt64Datum(1230, 0)},
 		{"numeric trailing zeros", NewNumericInt64Datum(123000, 2)},
+		{"numeric past int64", newNumeric(new(big.Int).Mul(big.NewInt(1230), new(big.Int).Exp(big.NewInt(10), big.NewInt(25), nil)), 25)},
 	}
 	want := joinBatchHash(cases[0].d)
 	for _, c := range cases {
@@ -530,6 +565,13 @@ func TestJoinBatchHashFollowsTheCanonicalKey(t *testing.T) {
 		if got := hashKeyString(datumKey(c.d)); got != want {
 			t.Errorf("%s: hashing the canonical key gives %#x, joinBatchHash gives %#x",
 				c.name, got, want)
+		}
+	}
+	past, _ := new(big.Int).SetString("9223372036854775808", 10)
+	for _, d := range []Datum{NewIntDatum(0), NewIntDatum(-7), NewIntDatum(math.MinInt64), NewIntDatum(math.MaxInt64),
+		NewNumericInt64Datum(15, 1), newNumeric(past, 0), NewStringDatum("m:1230:0"), NewStringDatum("7")} {
+		if got, want := hashKeyBytes([]byte(datumKey(d))), joinBatchHash(d); got != want {
+			t.Errorf("%s: %#x by its key, %#x by its value", d.Format(), got, want)
 		}
 	}
 	if joinBatchHash(NewStringDatum("1230")) == want {

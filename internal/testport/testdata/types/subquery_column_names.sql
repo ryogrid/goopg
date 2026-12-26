@@ -1,0 +1,25 @@
+-- The columns of a subquery without an alias have the names of FigureColname.
+create type c2 as (key text, value int);
+create function e2(int) returns setof c2 language sql as $$ select 'k' || i, i from generate_series(1, $1) i $$;
+create function e3(int, out key text, out value int) returns setof record language sql as $$ select 'k' || i, i from generate_series(1, $1) i $$;
+create function e4(int, out key text, out value int) language sql as $$ select 'k' || $1, $1 $$;
+select key from (select (e2(2)).key) s;
+select key from (select (e3(2)).key) s;
+select key from (select (e4(2)).key) s;
+select (e3(2)).key;
+select (e3(2)).*;
+select k.value from (select (e3(2)).*) k;
+create table tk (c c2, n int);
+insert into tk values (row('a',1), 5);
+select value from (select (c).value from tk) s;
+select s.key, "?column?" from (select (c).key, n + 1 from tk) s;
+select "case" from (select case when n > 1 then 1 end from tk) s;
+select int4 from (select '5'::int4) s;
+with s as (select (c).key, exists (select 1), array[n] from tk) select key, exists, array from s;
+with s as (select (c).key, exists (select 1), array[n] from tk) select key, s.exists, s.array from s;
+with s as materialized (select n * 2, -n from tk) select "?column?" from s;
+with recursive r as (select n + 0 from tk union all select "?column?" + 1 from r where "?column?" < 8) select * from r;
+select "row", max from (select row(n, 1), (select max(n) from tk) from tk) s;
+create view vk as select (c).key from tk;
+select key from vk;
+select "?column?1" from (select n + 1 from tk) s;

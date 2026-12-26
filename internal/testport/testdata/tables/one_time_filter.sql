@@ -1,0 +1,30 @@
+-- A condition without columns is a one-time filter in every member of an Append.
+\pset footer off
+create table p(a int, b int) partition by range(a); create table p1 partition of p for values from (0) to (10); create table p2(b int, a int); alter table p attach partition p2 for values from (10) to (20);
+insert into p select i, i from generate_series(0,19) i; create index on p(a); analyze p;
+create table i0(a int, b int); create table i1(c int) inherits (i0); insert into i0 values (1,1); insert into i1 values (2,2,2); create table t3(x int);
+explain (costs off) select * from p where current_user = session_user;
+explain (costs off) select * from p where a > 3 and current_user = session_user;
+select count(*) from p where a > 3 and current_user = session_user;
+explain (costs off) select * from i0 where current_user = session_user and exists (select 1 from t3);
+select * from i0 where current_user = session_user and exists (select 1 from t3);
+explain (costs off) select * from i0 where not exists (select 1 from t3) and b = 2;
+select * from i0 where not exists (select 1 from t3) and b = 2;
+explain (costs off) select * from (select * from i0 where b < 10 union all select a, b from p) s where current_user = session_user;
+explain (costs off) select * from p, t3 where current_user = session_user;
+explain (costs off) select * from p where current_user = session_user order by a;
+explain (costs off) select count(*) from p where current_user <> session_user;
+select count(*) from p where current_user <> session_user;
+explain (costs off) select * from p left join t3 on t3.x = p.a where current_user = session_user;
+prepare s(int) as select * from p where a = $1 and current_user = session_user;
+set plan_cache_mode = force_generic_plan;
+explain (costs off) execute s(3);
+execute s(3);
+explain (analyze, costs off, timing off, summary off, buffers off) execute s(12);
+explain (costs off) select * from p where current_user = session_user for update;
+begin;
+select a from p where a > 17 and current_user = session_user for update;
+select a from p where a > 17 and current_user <> session_user for update;
+commit;
+select ctid, tableoid::regclass, a from p where a in (1, 11) and current_user = session_user;
+select * from (select a, b from i0 union all select b, a from p offset 0) s where current_user <> session_user;

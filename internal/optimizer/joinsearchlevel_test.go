@@ -204,16 +204,14 @@ func TestJoinSearchClauselessEagerCartesian(t *testing.T) {
 	// old=c (clauseless branch, NO offset): both a and b.
 	wantSets(t, levelSets(s, 2), []RelSet{rA | rB, rA | rC, rB | rC}, "level 2")
 
-	// Level 3 shows the other side of the same rule, and it is not obvious:
-	// {a,b} ⋈ c is NOT offered, because `have_relevant_joinclause({a,b},{c})`
-	// is false — c participates in no clause at all — and {a,b} is not itself
-	// clauseless, so it never reaches the else-branch. PG enumerates exactly
-	// this way; {a,b,c} is instead reached from {a,c} ⋈ b and {b,c} ⋈ a, both
-	// of which the a=b clause makes relevant.
+	// At level 3 {a,b} is clauseless too: a=b is applied inside it, so it is no part
+	// of its joininfo (build_joinrel_joinlist) and has_relevant_eclass_joinclause is
+	// false. It is crossed with c, as {a,c} and {b,c} are joined by a=b.
 	want := []recordedPair{
 		{rA | rB, rA, rB}, {rA | rB, rB, rA},
 		{rA | rC, rC, rA}, {rA | rC, rA, rC},
 		{rB | rC, rC, rB}, {rB | rC, rB, rC},
+		{rA | rB | rC, rA | rB, rC}, {rA | rB | rC, rC, rA | rB},
 		{rA | rB | rC, rA | rC, rB}, {rA | rB | rC, rB, rA | rC},
 		{rA | rB | rC, rB | rC, rA}, {rA | rB | rC, rA, rB | rC},
 	}

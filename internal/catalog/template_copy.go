@@ -22,6 +22,8 @@ type TemplateObjects struct {
 	Servers    []*ForeignServer
 	Mappings   []*UserMapping
 	Extensions []Extension
+	// DefaultACLs are the rows of pg_default_acl, not registered yet.
+	DefaultACLs []DefaultACL
 	// Members maps the new address of a member to the new OID of its extension.
 	// Relations and types are missing until AddRelationMembers.
 	Members map[ObjectAddress]uint32
@@ -33,7 +35,8 @@ type TemplateObjects struct {
 }
 
 const (
-	classPgOperator      = 2617
+	OperatorRelationId   = 2617
+	classPgOperator      = OperatorRelationId
 	classPgFdw           = 2328
 	classPgForeignServer = 1417
 )
@@ -44,7 +47,7 @@ func (c *InMemory) HasTemplateObjects(dbOid uint32, name string) bool {
 	db := NamespaceDBOid(dbOid)
 	if slices.ContainsFunc(c.routines.List(), func(r *Routine) bool { return r.DBOid == db }) ||
 		len(c.ListUserOperators(db)) > 0 || len(c.ListForeignDataWrappers(db)) > 0 ||
-		len(c.ListForeignServers(db)) > 0 || len(c.UserSchemasInDB(db)) > 0 {
+		len(c.ListForeignServers(db)) > 0 || len(c.DefaultACLs(db)) > 0 || len(c.UserSchemasInDB(db)) > 0 {
 		return true
 	}
 	return !slices.EqualFunc(c.ListExtensions(name), c.ListExtensions("template0"), sameExtension)
@@ -62,9 +65,10 @@ func sameExtension(a, b Extension) bool {
 func (c *InMemory) CopyTemplateObjects(src, dst uint32, srcName, dstName string) (*TemplateObjects, error) {
 	src, dst = NamespaceDBOid(src), NamespaceDBOid(dst)
 	t := &TemplateObjects{OIDs: make(map[ObjectAddress]uint32), Members: make(map[ObjectAddress]uint32), src: src}
+	c.copyInitdbACLs(src, dst)
 
 	for _, r := range c.routines.List() {
-		if r.DBOid != src {
+		if r.DBOid != src || IsTempSchemaName(r.Schema) {
 			continue
 		}
 		n := *r
@@ -116,13 +120,17 @@ func (c *InMemory) CopyTemplateObjects(src, dst uint32, srcName, dstName string)
 		}
 		t.Mappings = append(t.Mappings, created)
 	}
+	for _, d := range c.DefaultACLs(src) {
+		d.OID, d.DBOid = 0, dst
+		t.DefaultACLs = append(t.DefaultACLs, d)
+	}
 	return t, c.copyExtensions(t, dst, srcName, dstName)
 }
 
 // copyOperators copies the operators, whose links among each other need every
 // new OID first.
 func (c *InMemory) copyOperators(t *TemplateObjects, dst uint32) {
-	olds := c.ListUserOperators(t.src)
+	olds := slices.DeleteFunc(c.ListUserOperators(t.src), func(op *UserOperator) bool { return c.IsTempNamespace(op.NamespaceOID) })
 	c.mu.Lock()
 	for _, op := range olds {
 		n := *op
@@ -241,7 +249,7 @@ func (t *TemplateObjects) copied(c *InMemory, class, old, oid, dst uint32) {
 	t.OIDs[ObjectAddress{class, old}] = oid
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.copyACLLocked(old, oid)
+	c.copyACLLocked(ObjectACLKey(t.src, old), ObjectACLKey(dst, oid))
 	c.copyCommentLocked(class, old, oid, t.src, dst)
 }
 
@@ -251,34 +259,29 @@ func (c *InMemory) copyCommentLocked(class, old, oid, src, dst uint32) {
 	}
 }
 
-// CopyObjectACL gives a copied object the privileges of the original.
-func (c *InMemory) CopyObjectACL(old, oid uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.copyACLLocked(old, oid)
-}
-
-// copyACLLocked copies what forgetACLLocked forgets.
-func (c *InMemory) copyACLLocked(old, oid uint32) {
-	if acl, ok := c.tableACLs[old]; ok {
-		byRole := make(map[string]map[string]bool, len(acl))
-		for role, privileges := range acl {
-			byRole[role] = maps.Clone(privileges)
+// CopyComments gives database dst the comments of the template, the ones on its
+// relations and what belongs to them included; newOID finds the relations that
+// have a new OID.
+func (c *InMemory) CopyComments(t *TemplateObjects, dst uint32, newOID func(old ObjectAddress) uint32) {
+	db := NamespaceDBOid(dst)
+	src := make(map[commentKey]string)
+	c.mu.RLock()
+	for k, text := range c.comments {
+		if k.DBOid == t.src {
+			src[k] = text
 		}
-		c.tableACLs[oid] = byRole
 	}
-	copyEntry(c.tableACLGrantor, old, oid, maps.Clone)
-	copyEntry(c.tableACLOrder, old, oid, slices.Clone)
-	copyEntry(c.aclItems, old, oid, slices.Clone)
-	same := func(b bool) bool { return b }
-	copyEntry(c.relACLEmptied, old, oid, same)
-	copyEntry(c.relACLOwnerRevoked, old, oid, same)
-	copyEntry(c.aclOwnerDisplay, old, oid, func(s string) string { return s })
-}
-
-func copyEntry[V any](m map[uint32]V, old, oid uint32, clone func(V) V) {
-	if v, ok := m[old]; ok {
-		m[oid] = clone(v)
+	c.mu.RUnlock()
+	for k, text := range src {
+		k.DBOid, k.ObjOID = db, t.oid(k.ClassOID, k.ObjOID)
+		if k.ClassOID == RelationRelationId {
+			if oid := newOID(ObjectAddress{k.ClassOID, k.ObjOID}); oid != 0 {
+				k.ObjOID = oid
+			}
+		}
+		c.mu.Lock()
+		c.comments[k] = text
+		c.mu.Unlock()
 	}
 }
 
@@ -287,4 +290,5 @@ func (c *InMemory) dropDatabaseForeignLocked(db uint32) {
 	maps.DeleteFunc(c.fdws, func(_ string, f *ForeignDataWrapper) bool { return f.DBOid == db })
 	maps.DeleteFunc(c.foreignServers, func(_ string, s *ForeignServer) bool { return s.DBOid == db })
 	maps.DeleteFunc(c.userMappings, func(_ string, m *UserMapping) bool { return m.DBOid == db })
+	c.dropDefaultACLsLocked(db)
 }

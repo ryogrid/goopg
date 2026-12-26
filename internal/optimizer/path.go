@@ -17,6 +17,8 @@ package optimizer
 // add_path (:464) folds in pathkeys, parallel_safe, and required-outer relids.
 
 import (
+	"slices"
+
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -98,6 +100,8 @@ const (
 	PathBitmapHeapScan
 	PathBitmapAnd
 	PathBitmapOr
+	// PathTidScan reads the rows at given places (tidscan.go).
+	PathTidScan
 
 	// PathFinalizeAgg is C-19g's upper-rel-resident partial-aggregation
 	// candidate (partialaggupper.go): the whole
@@ -172,6 +176,9 @@ const (
 	// PathForeign is a ForeignPath: what a foreign-data wrapper offers for its
 	// relation (fdwapi.go).
 	PathForeign
+	// PathAppendMember is a path of an appendrel's member with the member's
+	// columns put in the place of the appendrel's (appendrelmember.go).
+	PathAppendMember
 )
 
 // Path is one way to produce a relation, with a cost and an ordering. It is kept
@@ -182,17 +189,30 @@ type Path struct {
 
 	// paramAppend is a PathParamAppend's member carrier (paramappend.go).
 	paramAppend *paramAppendInfo
-	// pwParents is a PathPartitionwiseAppend's two parent appendrels
+	// tidQuals are a PathTidScan's conditions.
+	tidQuals []Expr
+	// pwParents are a PathPartitionwiseAppend's parent appendrels
 	// (partitionwisejoin.go).
 	pwParents []*SetOp
 	// pwFills, per child join, are the parent-layout columns the child's
 	// bare scans do not emit (tableoid) and the constant each takes.
 	pwFills []map[int]Expr
+	// pwNumbers are the numbers of those members of a UNION ALL that keep their
+	// query level (SetOp.appendMemberLeft), 0 for the others.
+	pwNumbers []int
+	// member is a PathAppendMember's translation.
+	member *appendMember
+	// pwLevel is the appendrel of a partition that is partitioned itself, of
+	// which this is the Append of its grouped partitions: it has a name.
+	pwLevel *SetOp
 	// pwMerge makes a PathPartitionwiseAppend a Merge Append over its
 	// children in Pathkeys order (M0148-0001c3a10 slice 5,
 	// addMergeAppendRelChildPaths); children that do not deliver the
 	// ordering are PathSort paths.
 	pwMerge bool
+	// mergeKeys are the keys of a pwMerge in the columns of its children, if
+	// Pathkeys are in others.
+	mergeKeys []PathKey
 	// paramSink is set, only while a nested loop lowers a parameterised join
 	// inner (createNestLoopParamJoinPlan, M0146-0049d3), on every
 	// parameterised path of that inner; createPlanNode records each
@@ -204,6 +224,8 @@ type Path struct {
 	// not a MaterialPath: PG plans that inner under the join's own flags, so
 	// it gets no CP_SMALL_TLIST (Materialize.mergeJoinInner).
 	mergeJoinMaterial bool
+	// InnerUnique is JoinPath.inner_unique (costParams.innerUnique).
+	InnerUnique bool
 	// ParamFilter is a parameterised hash join's ppi clauses that no input
 	// enforces — get_joinrel_parampathinfo's equivalence-class clause between
 	// the required-outer rel and the probe side (M0146-0135). Applied as a
@@ -242,11 +264,7 @@ type Path struct {
 
 	// SJInfo carries the Semi/Anti join's SpecialJoinInfo from the DP search
 	// through to the *Join node createNestLoopPlan/createHashJoinPlan build
-	// (M0142-0008a-3i-plumbing-c16, design doc §51.1). unnestExistsExpr's
-	// direct construction path already stamps Join.SJInfo itself; this field
-	// is the missing carrier for the SEPARATE case where the search
-	// reorders/rebuilds the Semi/Anti join as part of a *Path (join_paths.go)
-	// rather than reusing the syntactic Join node verbatim — without it, the
+	// (M0142-0008a-3i-plumbing-c16, design doc §51.1) — without it, the
 	// rebuilt Join loses its SJInfo and extractSearchLeaves's SynLefthand/
 	// MinLefthand rebuild (joinsearchseam.go) has nothing to write into.
 	SJInfo *SpecialJoinInfo
@@ -357,6 +375,8 @@ type Path struct {
 	// copies it verbatim onto `IncrementalSort.PresortedCount`. Zero for
 	// every other kind.
 	PresortedCount int
+	// WindowInput is what the input of a PathWindow costs with its Sort.
+	WindowInput Cost
 
 	Rel *RelOptInfo
 
@@ -473,6 +493,9 @@ type Path struct {
 	// order, so adding a further enable_* later is a data change at the
 	// producer, not a code change to the comparison.
 	DisabledNodes int
+	// disabledBelow: DisabledNodes counts nodes of the finished plan in node,
+	// which are marked already.
+	disabledBelow bool
 
 	// RequiredOuter is the set of outer relations a parameterized path depends on
 	// (the minimal analogue of PG's ParamPathInfo, design ch. 03 §3.1). Empty for
@@ -495,12 +518,12 @@ type Path struct {
 	// expressions and its residual predicate.
 	HashKeys []*restrictInfo
 	Residual []*restrictInfo
-	// MergeDesc marks, per HashKeys clause of a merge path, a descending
-	// merge — PG's per-mergeclause sort strategy (MergePath's
+	// MergeOrder gives, per HashKeys clause of a merge path, the direction and
+	// the place of the NULLs — PG's per-mergeclause sort strategy (MergePath's
 	// path_mergeclauses with the outer pathkey's pk_cmptype). Nil is all
-	// ascending. M0148-0001c3a3 slice 4: an outer ordered DESC (a backward
+	// ascending, nulls last. M0148-0001c3a3 slice 4: an outer ordered DESC (a backward
 	// index scan, a DESC index) merges in its own direction.
-	MergeDesc []bool
+	MergeOrder []MergeKeyOrder
 
 	// IndexInfo / IndexScanDir are `IndexPath.indexinfo` and
 	// `IndexPath.indexscandir` (pathnodes.h:1845/1849), the two facts
@@ -613,23 +636,37 @@ type RelOptInfo struct {
 	// pathkeyClass, when set, reports whether two pathkey expressions belong
 	// to the same equivalence class of this rel's search — PG's canonical
 	// pathkeys (make_canonical_pathkey) make `ORDER BY a.x` and `ORDER BY b.y`
-	// one pathkey once `a.x = b.y` merged them. Only set on a join rel whose
-	// problem has no null-extending special join (restrictInfoList.ecReduce),
-	// where every row carries equal values in all of a class's members.
-	// M0146-0185.
+	// one pathkey once `a.x = b.y` merged them: every row carries equal values in all of a
+	// class's members, or NULL in all of them. M0146-0185.
 	pathkeyClass func(a, b Expr) bool
 	// foreign is set for a relation its foreign-data wrapper plans.
 	foreign *FdwRelContext
+	// memberForeign is the foreign side of the partition that is the input of an
+	// aggregate (partitionwiseagg.go).
+	memberForeign *foreignPart
+	// part is the partitioning, once partKnown is set (partitionOf).
+	part      *relPartition
+	partKnown bool
+	// memberScan is the scan of a member of an appendrel, and memberOf the way
+	// from its columns to those of the relation.
+	memberScan *RelOptInfo
+	memberOf   *appendMember
+	// partItem makes part if the relation is a join search of its own.
+	partItem func(s *searchCtx, rel *RelOptInfo, i int) *relPartition
+
+	// memberKeys and memberNeeded are for the table of an appendrel's member:
+	// the query's path keys by the name of the column, and the columns that the
+	// statement reads. Neither can be found by the names of the statement.
+	memberKeys   map[string]Expr
+	memberNeeded []catalog.Column
 	// ecWant is the search's EXPLAIN orientation of its equivalence-class
 	// equalities (orientECJoinClauses), recorded on the search's own upper
 	// rel so a candidate rebuilt from this rel's paths after the seam
 	// (searchedBoundaryRebuild) prints its clauses as the committed tree
 	// does (M0146-0042a). nil elsewhere.
+	// targetApplied: the paths compute the scan/join target.
+	targetApplied bool
 	ecWant ecOrientation
-	// pricedPushedDown: this joinrel's clause list carried the problem's
-	// pushed-down WHERE restrictions, so its rows and every path's cost
-	// already include them (M0146-0224).
-	pricedPushedDown bool
 	Relids RelSet
 	Rows   float64
 	Width  int
@@ -778,7 +815,8 @@ type RelOptInfo struct {
 	// (its usefulKeys), so the ORDERED rel compares SearchCandidateKeys and
 	// the seed's ordering with sortPathkeys the way PG's canonical pathkeys
 	// do (M0146-0134). nil wherever the candidates are not a searched rel's
-	// (electOrderedGrouping's aggregate candidates): syntactic comparison.
+	// (electOrderedGrouping's aggregate candidates) or the input numbers its
+	// columns anew (searchedClassesOf): syntactic comparison.
 	SearchCandidateClasses *pathkeyUsefulness
 
 	// BoundaryFill is the hole-filler closure this rel's boundary publication
@@ -865,11 +903,7 @@ type RelOptInfo struct {
 	// pathlist, and P5.7-b's fractional selection is precisely the consumer
 	// that makes the difference visible.
 	//
-	// ConsiderParamStartup stays false: PG sets it per base rel in
-	// `set_base_rel_consider_startup` (allpaths.c:247) from the outer-join
-	// `SpecialJoinInfo` list, and 03 §4.4's pin keeps special joins out of the
-	// search entirely, so nothing can set it truthfully yet (ledger row
-	// 2026-08-05).
+	// ConsiderParamStartup is set per base rel by setBaseRelsConsiderStartup.
 	ConsiderStartup      bool
 	ConsiderParamStartup bool
 
@@ -955,6 +989,23 @@ type rangeTblEntry struct {
 	// cost triple over them (joinrelNarrowedWidths, M0146-0234).
 	publishedMembers []*RelOptInfo
 	joinNarrow       narrowedWidths
+	// nullsInner are the anti joins of the query with NullsInner.
+	nullsInner []*SpecialJoinInfo
+}
+
+// noMatch reports whether p is an anti join that was an outer join as written, so
+// that it returns the columns of its right side as NULLs (Join.NoMatch).
+func (p *Path) noMatch() bool {
+	if p.Jointype != parser.JoinAnti && p.Jointype != parser.JoinRightAnti || p.Rel == nil || len(p.Children) != 2 {
+		return false
+	}
+	outer, inner := p.Children[0].Rel, p.Children[1].Rel
+	if p.Jointype == parser.JoinRightAnti {
+		outer, inner = inner, outer
+	}
+	return outer != nil && inner != nil && slices.ContainsFunc(p.Rel.nullsInner, func(sj *SpecialJoinInfo) bool {
+		return relsSubset(inner.Relids, sj.SynRighthand) && !relsSubset(outer.Relids, sj.SynRighthand)
+	})
 }
 
 // publishedBaseMembers is the base relations rel's row carries: itself for a

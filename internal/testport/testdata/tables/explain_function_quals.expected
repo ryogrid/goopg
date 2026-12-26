@@ -1,0 +1,110 @@
+-- A condition that is a function call, a COALESCE or a cast has no parentheses.
+create table t(a int, b text, c bool);
+CREATE TABLE
+create function here(int) returns bool language plpgsql immutable as 'begin return true; end';
+CREATE FUNCTION
+explain (costs off) select * from t where here(a);
+    QUERY PLAN     
+-------------------
+ Seq Scan on t
+   Filter: here(a)
+(2 rows)
+
+explain (costs off) select a,count(*) from t group by a having here(max(a));
+       QUERY PLAN       
+------------------------
+ HashAggregate
+   Group Key: a
+   Filter: here(max(a))
+   ->  Seq Scan on t
+(4 rows)
+
+explain (costs off) select a,count(*) from t group by a having here(a+1);
+          QUERY PLAN           
+-------------------------------
+ HashAggregate
+   Group Key: a
+   ->  Seq Scan on t
+         Filter: here((a + 1))
+(4 rows)
+
+explain (costs off) select * from t where starts_with(b,'x');
+             QUERY PLAN              
+-------------------------------------
+ Seq Scan on t
+   Filter: starts_with(b, 'x'::text)
+(2 rows)
+
+explain (costs off) select * from t where here(a) and c;
+        QUERY PLAN         
+---------------------------
+ Seq Scan on t
+   Filter: (c AND here(a))
+(2 rows)
+
+explain (costs off) select * from t where not here(a);
+       QUERY PLAN        
+-------------------------
+ Seq Scan on t
+   Filter: (NOT here(a))
+(2 rows)
+
+explain (costs off) select * from t where here(a) is true;
+         QUERY PLAN          
+-----------------------------
+ Seq Scan on t
+   Filter: (here(a) IS TRUE)
+(2 rows)
+
+explain (costs off) select * from t where coalesce(c, true);
+         QUERY PLAN          
+-----------------------------
+ Seq Scan on t
+   Filter: COALESCE(c, true)
+(2 rows)
+
+explain (costs off) select * from t where case when a=1 then c else true end;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Seq Scan on t
+   Filter: CASE WHEN (a = 1) THEN c ELSE true END
+(2 rows)
+
+explain (costs off) select a,bool_and(c) from t group by a having bool_and(c);
+      QUERY PLAN       
+-----------------------
+ HashAggregate
+   Group Key: a
+   Filter: bool_and(c)
+   ->  Seq Scan on t
+(4 rows)
+
+explain (costs off) select a,bool_and(c) from t group by a having coalesce(bool_and(c),true);
+              QUERY PLAN               
+---------------------------------------
+ HashAggregate
+   Group Key: a
+   Filter: COALESCE(bool_and(c), true)
+   ->  Seq Scan on t
+(4 rows)
+
+explain (costs off) select * from t t1 left join t t2 on here(t1.a+t2.a);
+             QUERY PLAN             
+------------------------------------
+ Nested Loop Left Join
+   Join Filter: here((t1.a + t2.a))
+   ->  Seq Scan on t t1
+   ->  Materialize
+         ->  Seq Scan on t t2
+(5 rows)
+
+explain (costs off) select * from t where a::text::bool;
+           QUERY PLAN           
+--------------------------------
+ Seq Scan on t
+   Filter: ((a)::text)::boolean
+(2 rows)
+
+drop table t; drop function here;
+DROP TABLE
+DROP FUNCTION

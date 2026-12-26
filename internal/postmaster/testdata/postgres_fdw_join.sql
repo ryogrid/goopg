@@ -48,6 +48,9 @@ SELECT y IS NULL, y.* IS NULL, x.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHER
 SELECT x.id, n FROM t1 x LEFT JOIN nulls n ON x.id = coalesce(n.x, 2) WHERE x.id < 4
 SELECT n IS NULL, n::text IS NULL, x.id FROM t1 x LEFT JOIN nulls n ON x.id = coalesce(n.x, 2) WHERE x.id < 4
 SELECT x.id, y.ctid IS NULL, x.tableoid::regclass, y.tableoid::regclass FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3
+SELECT x.id, y.id FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.tableoid IS NULL OR y.tableoid IS NULL ORDER BY 1, 2
+SELECT l.a, y.tableoid::regclass, y.id FROM loc l LEFT JOIN t2 y ON l.a = y.id AND y.tableoid = 't2'::regclass
+SELECT x.id, y.tableoid::regclass FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3 FOR UPDATE OF x
 # full and nested joins
 \plan SELECT x.id, y.c FROM t1 x FULL JOIN t2 y ON x.id = y.a
 SELECT x.id, y.c FROM t1 x FULL JOIN t2 y ON x.id = y.a
@@ -81,9 +84,12 @@ SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR UPDATE
 \plan SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR SHARE OF y
 SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR SHARE OF y
 SELECT x.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR UPDATE OF x
+SELECT x.id FROM t1 x WHERE x.id < 5 AND EXISTS (SELECT 1 FROM t2 y WHERE y.id = x.id) FOR UPDATE
+SELECT l.a FROM loc l WHERE EXISTS (SELECT 1 FROM t2 y WHERE y.id = l.a) FOR UPDATE
 # parameters
 SELECT l.a, (SELECT y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = l.a) FROM loc l
 \ext SELECT x.id, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = $1::int | 4
+\ext SELECT x.id, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = $1 | 4
 PREPARE j(int) AS SELECT x.id, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = $1
 EXECUTE j(2)
 EXECUTE j(4)
@@ -110,3 +116,55 @@ RESET ROLE
 SELECT x.id, y.n FROM t1 x JOIN bad y ON x.id = y.id
 SELECT x.id, z.n FROM t1 x LEFT JOIN bad AS z(id, n) ON x.id = z.id
 SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id AND 1 / (x.id - y.id) > 0
+# columns by relation, not by name
+SELECT x.id, y.id FROM t1 x JOIN (SELECT * FROM t2 WHERE a < 3) y ON x.id = y.id
+SELECT x.id, s.id, u.a FROM t1 x JOIN (SELECT id FROM t2 WHERE a > 0) s ON x.id = s.id JOIN (SELECT id AS a FROM t3 WHERE d > 'd') u ON u.a = s.id
+SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE EXISTS (SELECT 1 FROM loc a WHERE b = 'l' || y.w)
+SELECT x.id, (SELECT max(b) FROM loc WHERE a = x.a) FROM t1 x JOIN t2 y ON x.id = y.id
+SELECT s.a, s.k FROM (SELECT x.id AS a, y.w AS k FROM t1 x JOIN t2 y ON x.id = y.a WHERE x.b <> y.c) s WHERE s.k > 1
+SELECT x.id, z.d FROM t1 x JOIN t3 z ON x.id = z.id JOIN LATERAL (SELECT c, a FROM t2 WHERE t2.id = x.a) y ON y.a = z.a ORDER BY z.a
+SELECT s.id FROM (SELECT q.id, q.a FROM (SELECT y.id, y.a FROM t2 y JOIN t3 z ON y.w = z.id WHERE y.c <> z.d OR z.a = y.a) q WHERE q.a > 0) s JOIN t1 x ON x.id = s.id
+SELECT y.id AS a, x.id FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY a
+SELECT x.id, (SELECT count(*) FROM (SELECT 1 FROM loc GROUP BY GROUPING SETS ((x.a), ())) s) FROM t1 x JOIN t2 y ON x.id = y.id
+SELECT x.id, (SELECT y.a FROM (SELECT y.c AS a) q) FROM t1 x JOIN t2 y ON x.id = y.id
+SELECT x.id, (SELECT row(x) IS NULL) FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5
+SELECT x.id, (SELECT count(s.v) FROM loc JOIN LATERAL (SELECT loc.a + x.a AS v) s ON true) FROM t1 x JOIN t2 y ON x.id = y.id
+SELECT x.id, (SELECT max(b) FROM loc ORDER BY max(b) || x.b) FROM t1 x JOIN t2 y ON x.id = y.id
+SELECT x.id, (SELECT sum(l.a) OVER (PARTITION BY x.a) FROM loc l LIMIT 1) FROM t1 x JOIN t2 y ON x.id = y.id
+SELECT count(*), (SELECT max(x.a) FROM loc LIMIT 1) FROM t1 x JOIN t2 y ON x.id = y.id
+SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id GROUP BY x.id HAVING (SELECT max(y.w) FROM loc LIMIT 1) > 2 ORDER BY 1
+# the outputs of subqueries under an outer join
+\plan SELECT x.id, s.c FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2 y WHERE EXISTS (SELECT 1 FROM t3 z WHERE z.id = y.id)) s ON x.id = s.id
+SELECT x.id, s.c FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2 y WHERE EXISTS (SELECT 1 FROM t3 z WHERE z.id = y.id)) s ON x.id = s.id
+SELECT s.w, x.id FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2) s ON x.id = s.id AND s.a > 0 WHERE s.c IS NULL OR s.c < 'c1'
+SELECT x.id, (SELECT max(l.b) FROM loc l WHERE l.a = s.w) FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2) s ON x.id = s.id
+SELECT x.id, s FROM t1 x LEFT JOIN (SELECT id, w FROM t2) s ON x.id = s.id WHERE x.id < 5
+SELECT x.id FROM t1 x LEFT JOIN (SELECT id, w FROM t2) s ON x.id = s.id WHERE odd(s.w) OR s.w IS NULL
+SELECT count(*), sum(w) FROM t1 x LEFT JOIN (SELECT id AS k, a AS l, w FROM t2) s ON x.id = s.k
+SELECT x.id, s.w FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2) s ON x.id = s.id ORDER BY s.w DESC, x.id
+SELECT x.id, s.w FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2) s ON x.id = s.id WHERE s.w IS NULL OR s.w > random() - 1 ORDER BY s.w NULLS FIRST, x.id
+SELECT x.id, s.w FROM t1 x LEFT JOIN (SELECT id, a, c, w FROM t2) s ON x.id = s.id WHERE s.w IS NULL OR s.w > random() - 1 ORDER BY s.w, x.id OFFSET 1 LIMIT 4
+# a semi join that a join above needs the inner columns of
+\plan SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id IN (SELECT r.id FROM t2 r JOIN t3 s ON r.id = s.id) ORDER BY x.id LIMIT 5
+SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id IN (SELECT r.id FROM t2 r JOIN t3 s ON r.id = s.id) ORDER BY x.id LIMIT 5
+# the value of an InitPlan is one parameter for both sides
+\plan SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = (SELECT 7)
+SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = (SELECT 7)
+SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = (SELECT 7) AND y.id = (SELECT 8)
+SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = (SELECT 7) AND y.a < (SELECT 100) AND x.id < (SELECT 8)
+# the members of an equivalence class: the conditions of JOIN/ON come before those of WHERE
+\plan SELECT 1 FROM t1 x, t2 y JOIN t3 z ON y.id = z.id WHERE x.id = y.id
+\plan SELECT 1 FROM t1 x JOIN t2 y ON x.id = y.id JOIN t3 z ON y.id = z.id WHERE x.id = z.id
+\plan SELECT 1 FROM t1 x, (t2 y JOIN t3 z ON y.id = z.id) JOIN t2 w ON w.id = y.id WHERE x.id = w.id
+# two columns of one relation in a class
+\plan SELECT 1 FROM t1 x, (SELECT y.id FROM t2 y JOIN t3 z ON y.id = z.id WHERE y.id = z.a) s WHERE x.id = s.id AND x.a = s.id
+SELECT x.b FROM t1 x, (SELECT y.id FROM t2 y JOIN t3 z ON y.id = z.id WHERE y.id = z.a) s WHERE x.id = s.id AND x.a = s.id
+\plan SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.a = x.id
+SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.a = x.id
+# LATERAL: the subquery is an item of the join search
+\plan SELECT x.id, s.c FROM t1 x, LATERAL (SELECT c FROM t2 y WHERE y.id = x.id OFFSET 0) s WHERE x.a = 1
+SELECT x.id, s.c FROM t1 x, LATERAL (SELECT c FROM t2 y WHERE y.id = x.id OFFSET 0) s WHERE x.a = 1
+SELECT x.id, s.n, z.d FROM t1 x LEFT JOIN LATERAL (SELECT count(*) AS n FROM t2 y WHERE y.a = x.id) s ON s.n > 0 JOIN t3 z ON z.id = x.id WHERE x.id < 9
+SELECT x.id, s.c FROM t1 x JOIN t3 z ON z.id = x.id, LATERAL (SELECT y.c FROM t2 y WHERE y.a = z.a ORDER BY y.id DESC LIMIT 1) s WHERE x.id < 9
+SELECT x.id, g.k, y.c FROM t1 x, LATERAL generate_series(1, x.a) g(k), t2 y WHERE y.id = g.k AND x.id < 9
+SELECT x.id, y.id FROM t1 x FULL JOIN (t2 y CROSS JOIN LATERAL (SELECT y.a + 1 AS k OFFSET 0) s) ON x.id = s.k WHERE x.id < 5 OR y.id < 5

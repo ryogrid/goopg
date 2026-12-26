@@ -8,6 +8,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
@@ -49,29 +50,29 @@ func TestPlanCacheSeparatesRandomPageCost(t *testing.T) {
 
 	// First execution under A: miss, then mark (doorkeeper admits on second
 	// sighting, so the first Put stores nothing).
-	if _, ok := pc.Get(keyA); ok {
+	if _, _, ok := pc.Get(keyA); ok {
 		t.Fatal("first execution must miss")
 	}
-	pc.Put(keyA, planA)
-	if _, ok := pc.Get(keyA); ok {
+	pc.Put(keyA, planA, executor.ExclusiveLockEpoch())
+	if _, _, ok := pc.Get(keyA); ok {
 		t.Fatal("first Put is only a doorkeeper mark: second execution must still miss")
 	}
 
 	// Same SQL under B plans and caches independently — B must neither see
 	// A's mark nor publish over it.
-	if _, ok := pc.Get(keyB); ok {
+	if _, _, ok := pc.Get(keyB); ok {
 		t.Fatal("B must miss: A's entry is under a different key")
 	}
-	pc.Put(keyB, planB)
-	pc.Put(keyB, planB)
-	gotB, ok := pc.Get(keyB)
+	pc.Put(keyB, planB, executor.ExclusiveLockEpoch())
+	pc.Put(keyB, planB, executor.ExclusiveLockEpoch())
+	gotB, _, ok := pc.Get(keyB)
 	if !ok || gotB != optimizer.Node(planB) {
 		t.Fatal("B's plan must be cached under B's key")
 	}
 
 	// Third execution under A (same SET): hit, and it is A's plan, not B's.
-	pc.Put(keyA, planA)
-	gotA, ok := pc.Get(keyA)
+	pc.Put(keyA, planA, executor.ExclusiveLockEpoch())
+	gotA, _, ok := pc.Get(keyA)
 	if !ok {
 		t.Fatal("third same-SET execution must hit")
 	}

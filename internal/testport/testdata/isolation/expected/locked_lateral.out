@@ -1,0 +1,694 @@
+Parsed test spec with 2 sessions
+
+starting permutation: u2 ju c1 c2
+step u2: UPDATE sj_l SET a = 2 WHERE a = 1;
+step ju: SELECT * FROM sj_l JOIN (SELECT * FROM sj_y UNION ALL SELECT * FROM sj_z) u ON id = a FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step ju: <... completed>
+a|b|id|c
+-+-+--+-
+2|x| 2|y
+2|x| 2|y
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u7001 ju c1 c2
+step u7001: UPDATE sj_l SET a = 7001 WHERE a = 1;
+step ju: SELECT * FROM sj_l JOIN (SELECT * FROM sj_y UNION ALL SELECT * FROM sj_z) u ON id = a FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step ju: <... completed>
+   a|b|  id|c
+----+-+----+-
+7001|x|7001|z
+   2|x|   2|y
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u77000 ju c1 c2
+step u77000: UPDATE sj_l SET a = 77000 WHERE a = 1;
+step ju: SELECT * FROM sj_l JOIN (SELECT * FROM sj_y UNION ALL SELECT * FROM sj_z) u ON id = a FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step ju: <... completed>
+a|b|id|c
+-+-+--+-
+2|x| 2|y
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ub ju c1 c2
+step ub: UPDATE sj_l SET b = 'new' WHERE a = 1;
+step ju: SELECT * FROM sj_l JOIN (SELECT * FROM sj_y UNION ALL SELECT * FROM sj_z) u ON id = a FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step ju: <... completed>
+a|b  |id|c
+-+---+--+-
+1|new| 1|y
+2|x  | 2|y
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u2 lu c1 c2
+step u2: UPDATE sj_l SET a = 2 WHERE a = 1;
+step lu: SELECT * FROM sj_l LEFT JOIN (SELECT * FROM sj_y UNION ALL SELECT * FROM sj_z) u ON id = a FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step lu: <... completed>
+a|b|id|c
+-+-+--+-
+2|x| 2|y
+2|x| 2|y
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u7001 lu c1 c2
+step u7001: UPDATE sj_l SET a = 7001 WHERE a = 1;
+step lu: SELECT * FROM sj_l LEFT JOIN (SELECT * FROM sj_y UNION ALL SELECT * FROM sj_z) u ON id = a FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step lu: <... completed>
+   a|b|  id|c
+----+-+----+-
+7001|x|7001|z
+   2|x|   2|y
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u77000 lu c1 c2
+step u77000: UPDATE sj_l SET a = 77000 WHERE a = 1;
+step lu: SELECT * FROM sj_l LEFT JOIN (SELECT * FROM sj_y UNION ALL SELECT * FROM sj_z) u ON id = a FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step lu: <... completed>
+    a|b|id|c
+-----+-+--+-
+77000|x|  | 
+    2|x| 2|y
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ub lu c1 c2
+step ub: UPDATE sj_l SET b = 'new' WHERE a = 1;
+step lu: SELECT * FROM sj_l LEFT JOIN (SELECT * FROM sj_y UNION ALL SELECT * FROM sj_z) u ON id = a FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step lu: <... completed>
+a|b  |id|c
+-+---+--+-
+1|new| 1|y
+2|x  | 2|y
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u2 la c1 c2
+step u2: UPDATE sj_l SET a = 2 WHERE a = 1;
+step la: SELECT * FROM sj_l, LATERAL (SELECT * FROM sj_y WHERE id = a UNION ALL SELECT * FROM sj_z WHERE id = a) u FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step la: <... completed>
+a|b|id|c
+-+-+--+-
+2|x| 2|y
+2|x| 2|y
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u7001 la c1 c2
+step u7001: UPDATE sj_l SET a = 7001 WHERE a = 1;
+step la: SELECT * FROM sj_l, LATERAL (SELECT * FROM sj_y WHERE id = a UNION ALL SELECT * FROM sj_z WHERE id = a) u FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step la: <... completed>
+   a|b|  id|c
+----+-+----+-
+7001|x|7001|z
+   2|x|   2|y
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u77000 la c1 c2
+step u77000: UPDATE sj_l SET a = 77000 WHERE a = 1;
+step la: SELECT * FROM sj_l, LATERAL (SELECT * FROM sj_y WHERE id = a UNION ALL SELECT * FROM sj_z WHERE id = a) u FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step la: <... completed>
+a|b|id|c
+-+-+--+-
+2|x| 2|y
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ub la c1 c2
+step ub: UPDATE sj_l SET b = 'new' WHERE a = 1;
+step la: SELECT * FROM sj_l, LATERAL (SELECT * FROM sj_y WHERE id = a UNION ALL SELECT * FROM sj_z WHERE id = a) u FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step la: <... completed>
+a|b  |id|c
+-+---+--+-
+1|new| 1|y
+2|x  | 2|y
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u2 ld c1 c2
+step u2: UPDATE sj_l SET a = 2 WHERE a = 1;
+step ld: SELECT * FROM sj_l, LATERAL (SELECT * FROM sj_y WHERE id = a ORDER BY id LIMIT 1) u FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step ld: <... completed>
+a|b|id|c
+-+-+--+-
+2|x| 1|y
+2|x| 2|y
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u7001 ld c1 c2
+step u7001: UPDATE sj_l SET a = 7001 WHERE a = 1;
+step ld: SELECT * FROM sj_l, LATERAL (SELECT * FROM sj_y WHERE id = a ORDER BY id LIMIT 1) u FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step ld: <... completed>
+   a|b|id|c
+----+-+--+-
+7001|x| 1|y
+   2|x| 2|y
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u77000 ld c1 c2
+step u77000: UPDATE sj_l SET a = 77000 WHERE a = 1;
+step ld: SELECT * FROM sj_l, LATERAL (SELECT * FROM sj_y WHERE id = a ORDER BY id LIMIT 1) u FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step ld: <... completed>
+    a|b|id|c
+-----+-+--+-
+77000|x| 1|y
+    2|x| 2|y
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ub ld c1 c2
+step ub: UPDATE sj_l SET b = 'new' WHERE a = 1;
+step ld: SELECT * FROM sj_l, LATERAL (SELECT * FROM sj_y WHERE id = a ORDER BY id LIMIT 1) u FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step ld: <... completed>
+a|b  |id|c
+-+---+--+-
+1|new| 1|y
+2|x  | 2|y
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u2 eu c1 c2
+step u2: UPDATE sj_l SET a = 2 WHERE a = 1;
+step eu: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM (SELECT * FROM sj_y UNION ALL SELECT * FROM sj_z) u WHERE id = a) FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step eu: <... completed>
+a|b
+-+-
+2|x
+2|x
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u7001 eu c1 c2
+step u7001: UPDATE sj_l SET a = 7001 WHERE a = 1;
+step eu: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM (SELECT * FROM sj_y UNION ALL SELECT * FROM sj_z) u WHERE id = a) FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step eu: <... completed>
+   a|b
+----+-
+7001|x
+   2|x
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u77000 eu c1 c2
+step u77000: UPDATE sj_l SET a = 77000 WHERE a = 1;
+step eu: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM (SELECT * FROM sj_y UNION ALL SELECT * FROM sj_z) u WHERE id = a) FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step eu: <... completed>
+a|b
+-+-
+2|x
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ub eu c1 c2
+step ub: UPDATE sj_l SET b = 'new' WHERE a = 1;
+step eu: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM (SELECT * FROM sj_y UNION ALL SELECT * FROM sj_z) u WHERE id = a) FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step eu: <... completed>
+a|b  
+-+---
+1|new
+2|x  
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u2 ed c1 c2
+step u2: UPDATE sj_l SET a = 2 WHERE a = 1;
+step ed: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM (SELECT DISTINCT id FROM sj_y) u WHERE id = a) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step ed: <... completed>
+a|b
+-+-
+2|x
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: u7001 ed c1 c2
+step u7001: UPDATE sj_l SET a = 7001 WHERE a = 1;
+step ed: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM (SELECT DISTINCT id FROM sj_y) u WHERE id = a) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step ed: <... completed>
+a|b
+-+-
+2|x
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: u77000 ed c1 c2
+step u77000: UPDATE sj_l SET a = 77000 WHERE a = 1;
+step ed: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM (SELECT DISTINCT id FROM sj_y) u WHERE id = a) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step ed: <... completed>
+a|b
+-+-
+2|x
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ub ed c1 c2
+step ub: UPDATE sj_l SET b = 'new' WHERE a = 1;
+step ed: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM (SELECT DISTINCT id FROM sj_y) u WHERE id = a) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step ed: <... completed>
+a|b  
+-+---
+1|new
+2|x  
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u2 sf c1 c2
+step u2: UPDATE sj_l SET a = 2 WHERE a = 1;
+step sf: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM generate_series(a, 3) g WHERE g = a OR g = 3) FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step sf: <... completed>
+a|b
+-+-
+2|x
+2|x
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u7001 sf c1 c2
+step u7001: UPDATE sj_l SET a = 7001 WHERE a = 1;
+step sf: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM generate_series(a, 3) g WHERE g = a OR g = 3) FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step sf: <... completed>
+a|b
+-+-
+2|x
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: u77000 sf c1 c2
+step u77000: UPDATE sj_l SET a = 77000 WHERE a = 1;
+step sf: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM generate_series(a, 3) g WHERE g = a OR g = 3) FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step sf: <... completed>
+a|b
+-+-
+2|x
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ub sf c1 c2
+step ub: UPDATE sj_l SET b = 'new' WHERE a = 1;
+step sf: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM generate_series(a, 3) g WHERE g = a OR g = 3) FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step sf: <... completed>
+a|b  
+-+---
+1|new
+2|x  
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u2 sa c1 c2
+step u2: UPDATE sj_l SET a = 2 WHERE a = 1;
+step sa: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM LATERAL (SELECT count(*) n FROM sj_y WHERE id = a) c WHERE n > 0) FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step sa: <... completed>
+a|b
+-+-
+2|x
+2|x
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u7001 sa c1 c2
+step u7001: UPDATE sj_l SET a = 7001 WHERE a = 1;
+step sa: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM LATERAL (SELECT count(*) n FROM sj_y WHERE id = a) c WHERE n > 0) FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step sa: <... completed>
+a|b
+-+-
+2|x
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: u77000 sa c1 c2
+step u77000: UPDATE sj_l SET a = 77000 WHERE a = 1;
+step sa: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM LATERAL (SELECT count(*) n FROM sj_y WHERE id = a) c WHERE n > 0) FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step sa: <... completed>
+a|b
+-+-
+2|x
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ub sa c1 c2
+step ub: UPDATE sj_l SET b = 'new' WHERE a = 1;
+step sa: SELECT * FROM sj_l WHERE EXISTS (SELECT FROM LATERAL (SELECT count(*) n FROM sj_y WHERE id = a) c WHERE n > 0) FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step sa: <... completed>
+a|b  
+-+---
+1|new
+2|x  
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u2 lg c1 c2
+step u2: UPDATE sj_l SET a = 2 WHERE a = 1;
+step lg: SELECT * FROM sj_l, LATERAL (SELECT id FROM sj_y WHERE id = a UNION ALL SELECT max(id) + 1 FROM sj_y WHERE id <= a UNION ALL SELECT * FROM generate_series(a, a) LIMIT 9) u WHERE id > 0 FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step lg: <... completed>
+a|b|id
+-+-+--
+2|x| 1
+2|x| 2
+2|x| 1
+2|x| 2
+2|x| 3
+2|x| 2
+(6 rows)
+
+step c2: COMMIT;
+
+starting permutation: u7001 lg c1 c2
+step u7001: UPDATE sj_l SET a = 7001 WHERE a = 1;
+step lg: SELECT * FROM sj_l, LATERAL (SELECT id FROM sj_y WHERE id = a UNION ALL SELECT max(id) + 1 FROM sj_y WHERE id <= a UNION ALL SELECT * FROM generate_series(a, a) LIMIT 9) u WHERE id > 0 FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step lg: <... completed>
+   a|b|id
+----+-+--
+7001|x| 1
+7001|x| 2
+7001|x| 1
+   2|x| 2
+   2|x| 3
+   2|x| 2
+(6 rows)
+
+step c2: COMMIT;
+
+starting permutation: u77000 lg c1 c2
+step u77000: UPDATE sj_l SET a = 77000 WHERE a = 1;
+step lg: SELECT * FROM sj_l, LATERAL (SELECT id FROM sj_y WHERE id = a UNION ALL SELECT max(id) + 1 FROM sj_y WHERE id <= a UNION ALL SELECT * FROM generate_series(a, a) LIMIT 9) u WHERE id > 0 FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step lg: <... completed>
+    a|b|id
+-----+-+--
+77000|x| 1
+77000|x| 2
+77000|x| 1
+    2|x| 2
+    2|x| 3
+    2|x| 2
+(6 rows)
+
+step c2: COMMIT;
+
+starting permutation: ub lg c1 c2
+step ub: UPDATE sj_l SET b = 'new' WHERE a = 1;
+step lg: SELECT * FROM sj_l, LATERAL (SELECT id FROM sj_y WHERE id = a UNION ALL SELECT max(id) + 1 FROM sj_y WHERE id <= a UNION ALL SELECT * FROM generate_series(a, a) LIMIT 9) u WHERE id > 0 FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step lg: <... completed>
+a|b  |id
+-+---+--
+1|new| 1
+1|new| 2
+1|new| 1
+2|x  | 2
+2|x  | 3
+2|x  | 2
+(6 rows)
+
+step c2: COMMIT;
+
+starting permutation: u2 lh c1 c2
+step u2: UPDATE sj_l SET a = 2 WHERE a = 1;
+step lh: SELECT * FROM sj_l, LATERAL (SELECT id FROM sj_y WHERE id = a UNION ALL SELECT max(id) + 1 FROM sj_y WHERE id <= a UNION ALL SELECT * FROM generate_series(a, a)) u ORDER BY a, b, id FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step lh: <... completed>
+a|b|id
+-+-+--
+2|x| 2
+2|x| 2
+2|x| 2
+2|x| 2
+2|x| 2
+2|x| 3
+(6 rows)
+
+step c2: COMMIT;
+
+starting permutation: u7001 lh c1 c2
+step u7001: UPDATE sj_l SET a = 7001 WHERE a = 1;
+step lh: SELECT * FROM sj_l, LATERAL (SELECT id FROM sj_y WHERE id = a UNION ALL SELECT max(id) + 1 FROM sj_y WHERE id <= a UNION ALL SELECT * FROM generate_series(a, a)) u ORDER BY a, b, id FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step lh: <... completed>
+   a|b|  id
+----+-+----
+7001|x|5001
+7001|x|5001
+7001|x|5001
+   2|x|   2
+   2|x|   2
+   2|x|   3
+(6 rows)
+
+step c2: COMMIT;
+
+starting permutation: u77000 lh c1 c2
+step u77000: UPDATE sj_l SET a = 77000 WHERE a = 1;
+step lh: SELECT * FROM sj_l, LATERAL (SELECT id FROM sj_y WHERE id = a UNION ALL SELECT max(id) + 1 FROM sj_y WHERE id <= a UNION ALL SELECT * FROM generate_series(a, a)) u ORDER BY a, b, id FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step lh: <... completed>
+    a|b|  id
+-----+-+----
+77000|x|5001
+77000|x|5001
+77000|x|5001
+    2|x|   2
+    2|x|   2
+    2|x|   3
+(6 rows)
+
+step c2: COMMIT;
+
+starting permutation: ub lh c1 c2
+step ub: UPDATE sj_l SET b = 'new' WHERE a = 1;
+step lh: SELECT * FROM sj_l, LATERAL (SELECT id FROM sj_y WHERE id = a UNION ALL SELECT max(id) + 1 FROM sj_y WHERE id <= a UNION ALL SELECT * FROM generate_series(a, a)) u ORDER BY a, b, id FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step lh: <... completed>
+a|b  |id
+-+---+--
+1|new| 1
+1|new| 1
+1|new| 1
+2|x  | 2
+2|x  | 2
+2|x  | 3
+(6 rows)
+
+step c2: COMMIT;
+
+starting permutation: u2 ln c1 c2
+step u2: UPDATE sj_l SET a = 2 WHERE a = 1;
+step ln: SELECT * FROM sj_l, LATERAL ((SELECT id FROM sj_y WHERE id = a UNION SELECT id FROM sj_z WHERE id = a) UNION ALL SELECT id FROM sj_y WHERE id = a) u FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step ln: <... completed>
+a|b|id
+-+-+--
+2|x| 1
+2|x| 1
+2|x| 2
+2|x| 2
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: u7001 ln c1 c2
+step u7001: UPDATE sj_l SET a = 7001 WHERE a = 1;
+step ln: SELECT * FROM sj_l, LATERAL ((SELECT id FROM sj_y WHERE id = a UNION SELECT id FROM sj_z WHERE id = a) UNION ALL SELECT id FROM sj_y WHERE id = a) u FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step ln: <... completed>
+   a|b|id
+----+-+--
+7001|x| 1
+7001|x| 1
+   2|x| 2
+   2|x| 2
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: u77000 ln c1 c2
+step u77000: UPDATE sj_l SET a = 77000 WHERE a = 1;
+step ln: SELECT * FROM sj_l, LATERAL ((SELECT id FROM sj_y WHERE id = a UNION SELECT id FROM sj_z WHERE id = a) UNION ALL SELECT id FROM sj_y WHERE id = a) u FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step ln: <... completed>
+    a|b|id
+-----+-+--
+77000|x| 1
+77000|x| 1
+    2|x| 2
+    2|x| 2
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: ub ln c1 c2
+step ub: UPDATE sj_l SET b = 'new' WHERE a = 1;
+step ln: SELECT * FROM sj_l, LATERAL ((SELECT id FROM sj_y WHERE id = a UNION SELECT id FROM sj_z WHERE id = a) UNION ALL SELECT id FROM sj_y WHERE id = a) u FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step ln: <... completed>
+a|b  |id
+-+---+--
+1|new| 1
+1|new| 1
+2|x  | 2
+2|x  | 2
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: u2 up c1 c2
+step u2: UPDATE sj_l SET a = 2 WHERE a = 1;
+step up: SELECT * FROM sj_l JOIN (SELECT id FROM sj_y UNION ALL SELECT id FROM sj_q) u ON id = a FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step up: <... completed>
+a|b|id
+-+-+--
+2|x| 2
+2|x| 2
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u7001 up c1 c2
+step u7001: UPDATE sj_l SET a = 7001 WHERE a = 1;
+step up: SELECT * FROM sj_l JOIN (SELECT id FROM sj_y UNION ALL SELECT id FROM sj_q) u ON id = a FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step up: <... completed>
+   a|b|  id
+----+-+----
+7001|x|7001
+   2|x|   2
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u77000 up c1 c2
+step u77000: UPDATE sj_l SET a = 77000 WHERE a = 1;
+step up: SELECT * FROM sj_l JOIN (SELECT id FROM sj_y UNION ALL SELECT id FROM sj_q) u ON id = a FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step up: <... completed>
+a|b|id
+-+-+--
+2|x| 2
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ub up c1 c2
+step ub: UPDATE sj_l SET b = 'new' WHERE a = 1;
+step up: SELECT * FROM sj_l JOIN (SELECT id FROM sj_y UNION ALL SELECT id FROM sj_q) u ON id = a FOR UPDATE OF sj_l; <waiting ...>
+step c1: COMMIT;
+step up: <... completed>
+a|b  |id
+-+---+--
+1|new| 1
+2|x  | 2
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: u2 pp c1 c2
+step u2: UPDATE sj_l SET a = 2 WHERE a = 1;
+step pp: SELECT * FROM sj_l JOIN sj_q ON id = a FOR UPDATE OF sj_l;
+a|b|id
+-+-+--
+(0 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: u7001 pp c1 c2
+step u7001: UPDATE sj_l SET a = 7001 WHERE a = 1;
+step pp: SELECT * FROM sj_l JOIN sj_q ON id = a FOR UPDATE OF sj_l;
+a|b|id
+-+-+--
+(0 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: u77000 pp c1 c2
+step u77000: UPDATE sj_l SET a = 77000 WHERE a = 1;
+step pp: SELECT * FROM sj_l JOIN sj_q ON id = a FOR UPDATE OF sj_l;
+a|b|id
+-+-+--
+(0 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: ub pp c1 c2
+step ub: UPDATE sj_l SET b = 'new' WHERE a = 1;
+step pp: SELECT * FROM sj_l JOIN sj_q ON id = a FOR UPDATE OF sj_l;
+a|b|id
+-+-+--
+(0 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;

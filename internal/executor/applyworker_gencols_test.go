@@ -43,7 +43,9 @@ func TestComputeGeneratedColumnsOverwritesReplicatedRow(t *testing.T) {
 		{Name: "b", Type: catalog.Type{Name: "int4"}, Ordinal: 1, GeneratedExpr: "a * 22", GeneratedAlways: true},
 	}
 	row := Row{NewIntDatum(4), NullDatum}
-	_ = computeGeneratedColumns(cols, row)
+	if err := computeStoredGenerated(nil, nil, cols, row); err != nil {
+		t.Fatal(err)
+	}
 	if row[1].IsNull() || row[1].Int != 88 {
 		t.Fatalf("b = %v, want 88", row[1])
 	}

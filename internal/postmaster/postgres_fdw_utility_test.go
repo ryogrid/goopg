@@ -10,21 +10,6 @@ import (
 
 const fdwUtilityFile = "testdata/postgres_fdw_utility.txt"
 
-var fdwUtilityDiffers = differs(map[string][]string{
-	"ANALYZE of several tables is one transaction, not one for each table": {
-		`ANALYZE few, never`, `ANALYZE inh`, `ANALYZE p`, `ANALYZE`, `ANALYZE VERBOSE p`,
-	},
-	"the column list is checked before the first table is analyzed": {`ANALYZE few (nosuch)`, `ANALYZE few (b, b)`},
-	"on local tables too: a relative n_distinct is stored as a number": {
-		`SELECT attname, n_distinct FROM pg_stats WHERE tablename = 'few' ORDER BY attname`,
-		`SELECT attname, inherited, n_distinct FROM pg_stats WHERE tablename = 'inh' ORDER BY 1, 2`,
-	},
-	"on local tables too: the SQLSTATE of the warning": {`ANALYZE bobs`},
-	"on local tables too: timestamp has no typmod, names of types have no case": {
-		`SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull FROM pg_attribute a WHERE a.attrelid = 'kinds.k'::regclass AND attnum > 0 ORDER BY attnum`,
-	},
-})
-
 func TestPostgresFdwUtility(t *testing.T) {
 	oracle := os.Getenv("GOOPG_PGFDW_ORACLE")
 	remote := startRemote(t, localInstallBin(t))
@@ -48,5 +33,5 @@ func TestPostgresFdwUtility(t *testing.T) {
 		}
 		return
 	}
-	compareFdwSteps(t, steps, fdwUtilityFile, fdwUtilityDiffers)
+	compareFdwSteps(t, steps, fdwUtilityFile, nil)
 }

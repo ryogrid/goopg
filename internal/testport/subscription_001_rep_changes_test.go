@@ -334,6 +334,8 @@ func runSubscriptionRepChanges(t *testing.T, pub, sub *tapnode.Node) {
 	// optimization (DEBUG1 messages).
 	pub.AppendConf("log_min_messages = debug1")
 	pub.Reload()
+	// The reload is a signal; the INSERT must not be decoded before it.
+	wantPoll(t, pub, "SHOW log_min_messages", "debug1", "reload")
 	logPub = pub.LogSize()
 	P("INSERT INTO tab_notrep VALUES (11)")
 	catchup("tap_sub")

@@ -523,7 +523,7 @@ func parityResolve(t *testing.T, predicate string) optimizer.Expr {
 	if !ok {
 		t.Fatalf("parse %q: not a SelectStmt", predicate)
 	}
-	e, err := optimizer.ResolveIndexPredicate(sel.Where, parityTable())
+	e, err := optimizer.ResolveIndexPredicate(nil, sel.Where, parityTable())
 	if err != nil {
 		t.Fatalf("resolve %q: %v", predicate, err)
 	}

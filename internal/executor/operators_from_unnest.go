@@ -46,7 +46,9 @@ func (o *fromUnnestOp) Open(ctx *Context) error {
 			if arrD.IsNull() {
 				arrays[i] = nil
 			} else {
-				arrays[i] = expandArrayDatum(arrD)
+				if arrays[i], err = unnestDatum(ctx, arrExpr, arrD); err != nil {
+					return err
+				}
 			}
 			if len(arrays[i]) > maxLen {
 				maxLen = len(arrays[i])
@@ -60,7 +62,7 @@ func (o *fromUnnestOp) Open(ctx *Context) error {
 				if pos < len(arr) {
 					elem := arr[pos]
 					if j < len(out) {
-						elem = coerceUnnestElem(elem, out[j].Type.Name)
+						elem = coerceUnnestElem(ctx, elem, out[j].Type.Name)
 					}
 					row[j] = elem
 				} else {
@@ -86,10 +88,13 @@ func (o *fromUnnestOp) Open(ctx *Context) error {
 	if out := o.plan.Output(); len(out) > 0 {
 		elemType = out[0].Type.Name
 	}
-	elems := expandArrayDatum(arrD)
+	elems, err := unnestDatum(ctx, o.plan.ArrExpr, arrD)
+	if err != nil {
+		return err
+	}
 	o.rows = make([]Row, len(elems))
 	for i, elem := range elems {
-		o.rows[i] = Row{coerceUnnestElem(elem, elemType)}
+		o.rows[i] = Row{coerceUnnestElem(ctx, elem, elemType)}
 	}
 	return nil
 }
@@ -107,12 +112,22 @@ func (o *fromUnnestOp) Open(ctx *Context) error {
 //
 // hash "s:16403" against the numeric key and match nothing. Casting the element
 // to its declared type keeps the FROM-unnest path in sync with how scalar
-// values of that type are produced elsewhere. Only the numeric/oid/bool family
-// (where the divergence exists) is coerced; text-family elements stay strings
+// values of that type are produced elsewhere. Only the types whose values are not
+// strings are coerced; text-family elements stay strings
 // (both join sides are already strings), and a cast failure falls back to the
 // raw element so a malformed synthetic array never aborts the scan.
-func coerceUnnestElem(d Datum, typeName string) Datum {
-	if d.IsNull() || !unnestElemNeedsTyping(typeName) {
+// Values of the types of elemInput depend on settings in their output.
+func coerceUnnestElem(ctx *Context, d Datum, typeName string) Datum {
+	if d.IsNull() || d.Kind != KindString {
+		return d
+	}
+	if base, err := domainInputType(ctx, typeName); err == nil {
+		typeName = base
+	}
+	if v, ok := elemInput(ctx, typeName, d.StringValue()); ok {
+		return v
+	}
+	if !unnestElemNeedsTyping(typeName) {
 		return d
 	}
 	if c, err := evalCast(d, typeName, 0, nil); err == nil {
@@ -122,9 +137,10 @@ func coerceUnnestElem(d Datum, typeName string) Datum {
 }
 
 func unnestElemNeedsTyping(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "oid", "xid", "xid8",
-		"float", "float4", "real", "float8", "double precision":
+		"float", "float4", "real", "float8", "double precision",
+		"date", "time", "timetz", "timestamp", "timestamptz", "interval", "uuid", "bytea":
 		return true
 	}
 	return isIntegerTypeName(typeName) || isNumericType(typeName) || isBoolTypeName(typeName)
@@ -141,9 +157,22 @@ func (o *fromUnnestOp) Next() (TupleSlot, error) {
 	return SlotFromRow(nil, row), nil
 }
 
-// expandArrayDatum parses a Datum containing an array and returns its scalar elements.
-// For multi-dimensional arrays (e.g. {{1},{2},{3}}), elements are recursively flattened
-// to scalars, matching PostgreSQL's unnest() semantics. M0097-0035.
+// unnestDatum is array_unnest or multirange_unnest of the value of e.
+func unnestDatum(ctx *Context, e optimizer.Expr, d Datum) ([]Datum, error) {
+	t := optimizer.ExprType(e)
+	if t.IsArray || strings.HasSuffix(t.Name, "[]") || !isMultirangeTypeName(ctx, t.Name) {
+		return expandArrayDatum(d), nil
+	}
+	texts, err := splitMultirange(d.StringValue(), e.Pos())
+	out := make([]Datum, len(texts))
+	for i, t := range texts {
+		out[i] = NewStringDatum(t)
+	}
+	return out, err
+}
+
+// expandArrayDatum returns the elements of an array, those of all its dimensions
+// (array_unnest).
 func expandArrayDatum(d Datum) []Datum {
 	var elems []Datum
 	var sv string
@@ -155,16 +184,11 @@ func expandArrayDatum(d Datum) []Datum {
 	default:
 		return elems
 	}
-	parts := parseTextArray(sv)
-	for _, p := range parts {
-		if p == "NULL" {
+	for _, e := range parseTextArrayElems(sv) {
+		if !e.Quoted && strings.EqualFold(e.Text, "NULL") {
 			elems = append(elems, NullDatum)
-		} else if len(p) >= 2 && p[0] == '{' && p[len(p)-1] == '}' {
-			// Nested array element — recursively flatten (PG unnest flattens all dims).
-			inner := expandArrayDatum(NewStringDatum(p))
-			elems = append(elems, inner...)
 		} else {
-			elems = append(elems, NewStringDatum(p))
+			elems = append(elems, NewStringDatum(e.Text))
 		}
 	}
 	return elems

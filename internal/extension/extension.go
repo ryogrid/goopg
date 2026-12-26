@@ -48,7 +48,7 @@ var extensions = []*Extension{
 		Comment: "PL/pgSQL procedural language", Schema: "pg_catalog",
 		Superuser: true, Trusted: true, Scripts: builtinScripts("1.0"),
 	},
-	// goopg implements the next three without catalog rows for their members.
+	// goopg implements amcheck and injection_points without catalog rows for their members.
 	{
 		Name: "amcheck", DefaultVersion: "1.4", ModulePathname: "$libdir/amcheck",
 		Comment:     "functions for verifying relation integrity",
@@ -59,7 +59,7 @@ var extensions = []*Extension{
 		Name: "hstore", DefaultVersion: "1.8", ModulePathname: "$libdir/hstore",
 		Comment:     "data type for storing sets of (key, value) pairs",
 		Relocatable: true, Superuser: true, Trusted: true,
-		Scripts: builtinScripts("1.4", "1.1--1.2", "1.2--1.3", "1.3--1.4", "1.4--1.5", "1.5--1.6", "1.6--1.7", "1.7--1.8"),
+		Scripts: embeddedScripts("hstore"),
 	},
 	{
 		Name: "injection_points", DefaultVersion: "1.0", ModulePathname: "$libdir/injection_points",

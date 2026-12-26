@@ -47,8 +47,8 @@ func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek, binary bool, 
 	}
 	// pg_logical_slot_get_changes_guts: CheckLogicalDecodingRequirements
 	// before the slot is acquired. M0149-0039.
-	if s.standbyWalLevelInsufficient() {
-		return nil, &executor.ExecError{Code: "55000", Message: standbyWalLevelMsg}
+	if msg := s.walLevelInsufficient(); msg != "" {
+		return nil, &executor.ExecError{Code: "55000", Message: msg}
 	}
 	if err := s.cfg.Slots.Acquire(slotName, pid); err != nil {
 		if errors.Is(err, xlog.ErrSlotNotFound) {
@@ -114,6 +114,11 @@ func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek, binary bool, 
 	snap := xlog.BuildCatalogSnapshot(im, executor.RegOutRendererVisible(im,
 		func(schema string) bool { return schema == "" || schema == "pg_catalog" || schema == "public" },
 		dbOidVar...), dbOidVar...)
+	history := s.cfg.WAL.DecodingHistory()
+	if err := history.Load(context.Background(), s.cfg.WALDirPath, s.cfg.WALSegmentSize, slot.RestartLSN); err != nil {
+		return nil, err
+	}
+	snap.UseHistory(history)
 	col := &sqlChangeCollector{}
 	var dec *xlog.Decoder
 	if textual {

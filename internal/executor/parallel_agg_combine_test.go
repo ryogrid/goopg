@@ -151,7 +151,7 @@ func (h *aggHarness) run(values []Datum, parts int) (serial, combined Datum) {
 	}
 	acc := states[0]
 	for i := 1; i < parts; i++ {
-		if err := combineAggRuntime(optimizer.AggregateCall{Name: h.name}, &acc, &states[i], nil); err != nil {
+		if err := combineAggRuntime(call, &acc, &states[i], nil); err != nil {
 			h.t.Fatalf("%s combine: %v", h.name, err)
 		}
 	}

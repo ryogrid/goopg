@@ -1,0 +1,431 @@
+-- CREATE TABLE, CREATE TABLE OF and ADD COLUMN with constraints. Parentheses
+-- and casts are taken out of the expressions, which goopg does not write as
+-- PostgreSQL does.
+\set VERBOSITY verbose
+create table rf(a int primary key, x int unique);
+CREATE TABLE
+create table rg(a int primary key, x int unique);
+CREATE TABLE
+create type ty as (a int, b text, c int);
+CREATE TYPE
+create table t1(a int check (a > 0) check (a < 10));
+CREATE TABLE
+create table t2(a int constraint df default 7, b int);
+CREATE TABLE
+create table t3(a int constraint pp primary key);
+CREATE TABLE
+create table t4(a int constraint ff references rf);
+CREATE TABLE
+create table t5(a int references rf references rg);
+CREATE TABLE
+create table t6(a int null not null);
+ERROR:  42601: conflicting NULL/NOT NULL declarations for column "a" of table "t6"
+LINE 1: create table t6(a int null not null);
+                                   ^
+create table t7(a int primary key null);
+ERROR:  42601: conflicting NULL/NOT NULL declarations for column "a" of table "t7"
+LINE 1: create table t7(a int primary key null);
+                                          ^
+create table t8(a int default 1 default 2);
+ERROR:  42601: multiple default values specified for column "a" of table "t8"
+LINE 1: create table t8(a int default 1 default 2);
+                                        ^
+create table t10(a int, check (a > 0) not valid);
+CREATE TABLE
+create table t11(a int, check (a > 0) no inherit not valid);
+CREATE TABLE
+create table t12(a int primary key, primary key (a));
+ERROR:  42P16: multiple primary keys for table "t12" are not allowed
+LINE 1: create table t12(a int primary key, primary key (a));
+                                            ^
+create table t13(a int, primary key (a), primary key (a));
+ERROR:  42P16: multiple primary keys for table "t13" are not allowed
+LINE 1: create table t13(a int, primary key (a), primary key (a));
+                                                 ^
+create table t14(a int primary key, b int primary key);
+ERROR:  42P16: multiple primary keys for table "t14" are not allowed
+LINE 1: create table t14(a int primary key, b int primary key);
+                                                  ^
+create table t15(a int, primary key (nope));
+ERROR:  42703: column "nope" named in key does not exist
+LINE 1: create table t15(a int, primary key (nope));
+                                ^
+create table t16(a int, unique (a), unique (a));
+CREATE TABLE
+create table t17(a int, constraint q check (a > 0), constraint q check (a < 9));
+ERROR:  42710: check constraint "q" already exists
+create table t18(a int constraint q check (a > 0) constraint q check (a < 9));
+ERROR:  42710: check constraint "q" already exists
+create table t19(a int, b text check (b <> 'XY'), check (b <> 'Zz'));
+CREATE TABLE
+create table t20(a int constraint x1 check (a > 0) no inherit constraint x2 check (a < 0) not enforced);
+CREATE TABLE
+create table t21(a int); alter table t21 add column c int check (c > 0) check (c < 10) constraint pq primary key;
+CREATE TABLE
+ALTER TABLE
+create table t22(a int); alter table t22 add column c int constraint fq references rf constraint df default 1;
+CREATE TABLE
+ALTER TABLE
+create table t24(a int, foreign key (a) references rf not valid);
+CREATE TABLE
+create table t25(a int constraint u1 unique constraint u2 unique);
+CREATE TABLE
+create table t26(a int unique, unique(a));
+CREATE TABLE
+create table t27(a int, b int, constraint nn not null a, not null b no inherit);
+CREATE TABLE
+create table t28(a int generated always as (1) stored default 3);
+ERROR:  42601: both default and generation expression specified for column "a" of table "t28"
+LINE 1: ...te table t28(a int generated always as (1) stored default 3)...
+                                                             ^
+create table o1 of ty (a primary key);
+CREATE TABLE
+create table o2 of ty (a with options primary key, b with options, c with options check (c > 0) check (c < 10));
+CREATE TABLE
+create table o3 of ty (a with options unique, c with options references rf);
+CREATE TABLE
+create table o4 of ty (b not null, constraint z check (b <> 'XyZ'));
+CREATE TABLE
+create table o5 of ty (not null b, constraint z foreign key (c) references rf);
+CREATE TABLE
+create table o6 of ty (exclude using btree (c with =), constraint z unique (b));
+CREATE TABLE
+create table o7 of ty (nope not null);
+ERROR:  42703: column "nope" does not exist
+create table o8 of ty (c generated always as (a * 2) stored);
+ERROR:  0A000: generated columns are not supported on typed tables
+create table o9 of ty (c generated always as identity);
+ERROR:  0A000: identity columns are not supported on typed tables
+create table o10 of ty (a, b with options);
+CREATE TABLE
+create table o11 of ty (a not null, a default 3);
+ERROR:  42701: column "a" specified more than once
+create table o12 of ty (a int);
+ERROR:  42601: syntax error at or near "int"
+LINE 1: create table o12 of ty (a int);
+                                  ^
+create table o13 of ty (a constraint a1 not null constraint a2 check (a > 0) constraint a3 unique);
+CREATE TABLE
+create table o14 of ty (a storage plain);
+ERROR:  42601: syntax error at or near "storage"
+LINE 1: create table o14 of ty (a storage plain);
+                                  ^
+create table o15 of ty (check (b <> 'XyZ'), check (c > 0) no inherit, check (c > 1) not enforced);
+CREATE TABLE
+create table pg(a int, b text) partition by list (a);
+CREATE TABLE
+create table u1x partition of pg (b check (b <> 'XyZ')) for values in (1);
+CREATE TABLE
+create table u2x partition of pg (constraint z check (b <> 'XyZ')) for values in (2);
+CREATE TABLE
+\set VERBOSITY default
+insert into pg values (1, 'XyZ');
+ERROR:  new row for relation "u1x" violates check constraint "u1x_b_check"
+DETAIL:  Failing row contains (1, XyZ).
+insert into pg values (2, 'XyZ');
+ERROR:  new row for relation "u2x" violates check constraint "z"
+DETAIL:  Failing row contains (2, XyZ).
+insert into pg values (1, 'xyz');
+INSERT 0 1
+create table pgg(a int, b text, d text generated always as (b || 'x') stored) partition by list (a);
+CREATE TABLE
+create table u3 partition of pgg (d generated always as (b || 'QqQ') stored) for values in (1);
+CREATE TABLE
+create table u4 partition of pgg (d generated always as (b || 'QqQ') virtual) for values in (2);
+ERROR:  column "d" inherits from generated column of different kind
+DETAIL:  Parent column is STORED, child column is VIRTUAL.
+create table u5 partition of pgg (d generated always as (b || 'QqQ')) for values in (3);
+ERROR:  column "d" inherits from generated column of different kind
+DETAIL:  Parent column is STORED, child column is VIRTUAL.
+create table u6 partition of pgg (d default 'x') for values in (4);
+ERROR:  column "d" inherits from generated column but specifies default
+create table u7 partition of pgg (d generated always as identity) for values in (5);
+ERROR:  identity columns are not supported on partitions
+create table u8 partition of pgg (d generated by default as (b || 'QqQ') stored) for values in (6);
+ERROR:  for a generated column, GENERATED ALWAYS must be specified
+LINE 1: create table u8 partition of pgg (d generated by default as ...
+                                                      ^
+create table u9 partition of pgg (d not null) for values in (7);
+CREATE TABLE
+create table pgv(a int, b text, d text generated always as (b || 'x') virtual) partition by list (a);
+CREATE TABLE
+create table u10 partition of pgv (d generated always as (b || 'QqQ') stored) for values in (1);
+ERROR:  column "d" inherits from generated column of different kind
+DETAIL:  Parent column is VIRTUAL, child column is STORED.
+create table u11 partition of pgv (d generated always as (b || 'QqQ') virtual) for values in (2);
+CREATE TABLE
+insert into pgg values (1,'a'),(2,'a'),(3,'a'),(4,'a'),(5,'a'),(6,'a');
+ERROR:  no partition of relation "pgg" found for row
+DETAIL:  Partition key of the failing row contains (a) = (2).
+insert into pgv values (2,'a');
+INSERT 0 1
+select * from pgg order by 1; select * from u11;
+ a | b | d 
+---+---+---
+(0 rows)
+
+ a | b |  d   
+---+---+------
+ 2 | a | aQqQ
+(1 row)
+
+\set VERBOSITY verbose
+create table pch(a int, constraint kk check (a > 0), constraint kn check (a < 1000) not enforced) partition by list (a);
+CREATE TABLE
+create table u20 partition of pch (constraint kk check (a > 0)) for values in (1);
+NOTICE:  00000: merging constraint "kk" with inherited definition
+CREATE TABLE
+create table u21 partition of pch (constraint kk check (a > 1)) for values in (2);
+ERROR:  42710: constraint "kk" for relation "u21" already exists
+create table u22 partition of pch (constraint kk check (a > 0) no inherit) for values in (3);
+ERROR:  42P17: constraint "kk" conflicts with inherited constraint on relation "u22"
+create table u23 partition of pch (constraint kk check (a > 0) not enforced) for values in (4);
+ERROR:  42P17: constraint "kk" conflicts with NOT ENFORCED constraint on relation "u23"
+create table u24 partition of pch (constraint kn check (a < 1000)) for values in (5);
+NOTICE:  00000: merging constraint "kn" with inherited definition
+CREATE TABLE
+create table u25 partition of pch (constraint kn check (a < 1000) not enforced) for values in (6);
+NOTICE:  00000: merging constraint "kn" with inherited definition
+CREATE TABLE
+create table u26 partition of pch (constraint kk check (a > 0), constraint kk check (a > 0)) for values in (7);
+NOTICE:  00000: merging constraint "kk" with inherited definition
+ERROR:  42710: check constraint "kk" already exists
+create table u27 partition of pch (constraint kk unique (a)) for values in (8);
+ERROR:  42710: constraint "kk" for relation "u27" already exists
+create table pnn(a int, b int constraint pnb not null, c int unique) partition by list (c);
+CREATE TABLE
+create table u30 partition of pnn (b not null) for values in (1);
+CREATE TABLE
+create table u31 partition of pnn (b constraint oth not null) for values in (2);
+CREATE TABLE
+create table u32 partition of pnn (b not null no inherit) for values in (3);
+ERROR:  42804: cannot define not-null constraint with NO INHERIT on column "b"
+DETAIL:  The column has an inherited not-null constraint.
+create table u33 partition of pnn (c unique) for values in (4);
+CREATE TABLE
+create table u34 partition of pnn (c primary key) for values in (5);
+CREATE TABLE
+create table u35 partition of pnn (b null) for values in (6);
+CREATE TABLE
+create table ppk(a int primary key, b int) partition by list (a);
+CREATE TABLE
+create table u40 partition of ppk (primary key (a)) for values in (1);
+ERROR:  42P16: multiple primary keys for table "u40" are not allowed
+create table u41 partition of ppk (b primary key) for values in (2);
+ERROR:  42P16: multiple primary keys for table "u41" are not allowed
+create table u42 partition of ppk (a not null) for values in (3);
+CREATE TABLE
+create table u43 partition of ppk (a unique) for values in (4);
+CREATE TABLE
+create table u44 partition of ppk (foreign key (b) references ppk) for values in (5);
+CREATE TABLE
+\set VERBOSITY default
+insert into t1 values (-1); insert into t1 values (20);
+ERROR:  new row for relation "t1" violates check constraint "t1_a_check"
+DETAIL:  Failing row contains (-1).
+ERROR:  new row for relation "t1" violates check constraint "t1_a_check1"
+DETAIL:  Failing row contains (20).
+insert into t2(b) values (1); select * from t2;
+INSERT 0 1
+ a | b 
+---+---
+ 7 | 1
+(1 row)
+
+insert into t5 values (3);
+ERROR:  insert or update on table "t5" violates foreign key constraint "t5_a_fkey"
+DETAIL:  Key (a)=(3) is not present in table "rf".
+insert into o2(a,c) values (1,-1); insert into o2(a,c) values (1,20); insert into o2(a,c) values (null,2);
+ERROR:  new row for relation "o2" violates check constraint "o2_c_check"
+DETAIL:  Failing row contains (1, null, -1).
+ERROR:  new row for relation "o2" violates check constraint "o2_c_check1"
+DETAIL:  Failing row contains (1, null, 20).
+ERROR:  null value in column "a" of relation "o2" violates not-null constraint
+DETAIL:  Failing row contains (null, null, 2).
+insert into o2(a,c) values (1,2); insert into o2(a,c) values (1,2); select * from o2;
+INSERT 0 1
+ERROR:  duplicate key value violates unique constraint "o2_pkey"
+DETAIL:  Key (a)=(1) already exists.
+ a | b | c 
+---+---+---
+ 1 |   | 2
+(1 row)
+
+insert into o3 values (1,'x',7);
+ERROR:  insert or update on table "o3" violates foreign key constraint "o3_c_fkey"
+DETAIL:  Key (c)=(7) is not present in table "rf".
+insert into t21 values (1,-1); insert into t21 values (1,11);
+ERROR:  new row for relation "t21" violates check constraint "t21_c_check"
+DETAIL:  Failing row contains (1, -1).
+ERROR:  new row for relation "t21" violates check constraint "t21_c_check1"
+DETAIL:  Failing row contains (1, 11).
+select conrelid::regclass::text r, conname, contype, case when contype in ('c','n') then connoinherit end ni, case when contype <> 'u' and contype <> 'p' then conislocal end l, case when contype <> 'u' and contype <> 'p' then coninhcount end ih, conenforced e, condeferrable d, condeferred dd, convalidated v, case when contype <> 'n' then regexp_replace(pg_get_constraintdef(oid), '::text|[()]', '', 'g') end def from pg_constraint where conrelid >= 16384 and conname !~ '_fkey_[1-3]$' order by conrelid::regclass::text collate "C", conname collate "C";
+  r  |    conname     | contype | ni | l | ih | e | d | dd | v |              def              
+-----+----------------+---------+----+---+----+---+---+----+---+-------------------------------
+ o1  | o1_a_not_null  | n       | f  | t |  0 | t | f | f  | t | 
+ o1  | o1_pkey        | p       |    |   |    | t | f | f  | t | PRIMARY KEY a
+ o13 | a1             | n       | f  | t |  0 | t | f | f  | t | 
+ o13 | a2             | c       | f  | t |  0 | t | f | f  | t | CHECK a > 0
+ o13 | a3             | u       |    |   |    | t | f | f  | t | UNIQUE a
+ o15 | o15_b_check    | c       | f  | t |  0 | t | f | f  | t | CHECK b <> 'XyZ'
+ o15 | o15_c_check    | c       | t  | t |  0 | t | f | f  | t | CHECK c > 0 NO INHERIT
+ o15 | o15_c_check1   | c       | f  | t |  0 | f | f | f  | f | CHECK c > 1 NOT ENFORCED
+ o2  | o2_a_not_null  | n       | f  | t |  0 | t | f | f  | t | 
+ o2  | o2_c_check     | c       | f  | t |  0 | t | f | f  | t | CHECK c > 0
+ o2  | o2_c_check1    | c       | f  | t |  0 | t | f | f  | t | CHECK c < 10
+ o2  | o2_pkey        | p       |    |   |    | t | f | f  | t | PRIMARY KEY a
+ o3  | o3_a_key       | u       |    |   |    | t | f | f  | t | UNIQUE a
+ o3  | o3_c_fkey      | f       |    | t |  0 | t | f | f  | t | FOREIGN KEY c REFERENCES rfa
+ o4  | o4_b_not_null  | n       | f  | t |  0 | t | f | f  | t | 
+ o4  | z              | c       | f  | t |  0 | t | f | f  | t | CHECK b <> 'XyZ'
+ o5  | o5_b_not_null  | n       | f  | t |  0 | t | f | f  | t | 
+ o5  | z              | f       |    | t |  0 | t | f | f  | t | FOREIGN KEY c REFERENCES rfa
+ o6  | o6_c_excl      | x       |    | t |  0 | t | f | f  | t | EXCLUDE USING btree c WITH =
+ o6  | z              | u       |    |   |    | t | f | f  | t | UNIQUE b
+ pch | kk             | c       | f  | t |  0 | t | f | f  | t | CHECK a > 0
+ pch | kn             | c       | f  | t |  0 | f | f | f  | f | CHECK a < 1000 NOT ENFORCED
+ pnn | pnb            | n       | f  | t |  0 | t | f | f  | t | 
+ pnn | pnn_c_key      | u       |    |   |    | t | f | f  | t | UNIQUE c
+ ppk | ppk_a_not_null | n       | f  | t |  0 | t | f | f  | t | 
+ ppk | ppk_pkey       | p       |    |   |    | t | f | f  | t | PRIMARY KEY a
+ rf  | rf_a_not_null  | n       | f  | t |  0 | t | f | f  | t | 
+ rf  | rf_pkey        | p       |    |   |    | t | f | f  | t | PRIMARY KEY a
+ rf  | rf_x_key       | u       |    |   |    | t | f | f  | t | UNIQUE x
+ rg  | rg_a_not_null  | n       | f  | t |  0 | t | f | f  | t | 
+ rg  | rg_pkey        | p       |    |   |    | t | f | f  | t | PRIMARY KEY a
+ rg  | rg_x_key       | u       |    |   |    | t | f | f  | t | UNIQUE x
+ t1  | t1_a_check     | c       | f  | t |  0 | t | f | f  | t | CHECK a > 0
+ t1  | t1_a_check1    | c       | f  | t |  0 | t | f | f  | t | CHECK a < 10
+ t10 | t10_a_check    | c       | f  | t |  0 | t | f | f  | t | CHECK a > 0
+ t11 | t11_a_check    | c       | t  | t |  0 | t | f | f  | t | CHECK a > 0 NO INHERIT
+ t16 | t16_a_key      | u       |    |   |    | t | f | f  | t | UNIQUE a
+ t19 | t19_b_check    | c       | f  | t |  0 | t | f | f  | t | CHECK b <> 'XY'
+ t19 | t19_b_check1   | c       | f  | t |  0 | t | f | f  | t | CHECK b <> 'Zz'
+ t20 | x1             | c       | t  | t |  0 | t | f | f  | t | CHECK a > 0 NO INHERIT
+ t20 | x2             | c       | f  | t |  0 | f | f | f  | f | CHECK a < 0 NOT ENFORCED
+ t21 | pq             | p       |    |   |    | t | f | f  | t | PRIMARY KEY c
+ t21 | t21_c_check    | c       | f  | t |  0 | t | f | f  | t | CHECK c > 0
+ t21 | t21_c_check1   | c       | f  | t |  0 | t | f | f  | t | CHECK c < 10
+ t21 | t21_c_not_null | n       | f  | t |  0 | t | f | f  | t | 
+ t22 | fq             | f       |    | t |  0 | t | f | f  | t | FOREIGN KEY c REFERENCES rfa
+ t24 | t24_a_fkey     | f       |    | t |  0 | t | f | f  | t | FOREIGN KEY a REFERENCES rfa
+ t25 | u1             | u       |    |   |    | t | f | f  | t | UNIQUE a
+ t26 | t26_a_key      | u       |    |   |    | t | f | f  | t | UNIQUE a
+ t27 | nn             | n       | f  | t |  0 | t | f | f  | t | 
+ t27 | t27_b_not_null | n       | t  | t |  0 | t | f | f  | t | 
+ t3  | pp             | p       |    |   |    | t | f | f  | t | PRIMARY KEY a
+ t3  | t3_a_not_null  | n       | f  | t |  0 | t | f | f  | t | 
+ t4  | ff             | f       |    | t |  0 | t | f | f  | t | FOREIGN KEY a REFERENCES rfa
+ t5  | t5_a_fkey      | f       |    | t |  0 | t | f | f  | t | FOREIGN KEY a REFERENCES rfa
+ t5  | t5_a_fkey1     | f       |    | t |  0 | t | f | f  | t | FOREIGN KEY a REFERENCES rga
+ u1x | u1x_b_check    | c       | f  | t |  0 | t | f | f  | t | CHECK b <> 'XyZ'
+ u20 | kk             | c       | f  | f |  1 | t | f | f  | t | CHECK a > 0
+ u20 | kn             | c       | f  | f |  1 | f | f | f  | f | CHECK a < 1000 NOT ENFORCED
+ u24 | kk             | c       | f  | f |  1 | t | f | f  | t | CHECK a > 0
+ u24 | kn             | c       | f  | f |  1 | t | f | f  | t | CHECK a < 1000
+ u25 | kk             | c       | f  | f |  1 | t | f | f  | t | CHECK a > 0
+ u25 | kn             | c       | f  | f |  1 | f | f | f  | f | CHECK a < 1000 NOT ENFORCED
+ u2x | z              | c       | f  | t |  0 | t | f | f  | t | CHECK b <> 'XyZ'
+ u30 | u30_b_not_null | n       | f  | t |  1 | t | f | f  | t | 
+ u30 | u30_c_key      | u       |    |   |    | t | f | f  | t | UNIQUE c
+ u31 | oth            | n       | f  | t |  1 | t | f | f  | t | 
+ u31 | u31_c_key      | u       |    |   |    | t | f | f  | t | UNIQUE c
+ u33 | pnb            | n       | f  | f |  1 | t | f | f  | t | 
+ u33 | u33_c_key      | u       |    |   |    | t | f | f  | t | UNIQUE c
+ u33 | u33_c_key1     | u       |    |   |    | t | f | f  | t | UNIQUE c
+ u34 | pnb            | n       | f  | f |  1 | t | f | f  | t | 
+ u34 | u34_c_key      | u       |    |   |    | t | f | f  | t | UNIQUE c
+ u34 | u34_c_not_null | n       | f  | t |  0 | t | f | f  | t | 
+ u34 | u34_pkey       | p       |    |   |    | t | f | f  | t | PRIMARY KEY c
+ u35 | pnb            | n       | f  | f |  1 | t | f | f  | t | 
+ u35 | u35_c_key      | u       |    |   |    | t | f | f  | t | UNIQUE c
+ u42 | u42_a_not_null | n       | f  | t |  1 | t | f | f  | t | 
+ u42 | u42_pkey       | p       |    |   |    | t | f | f  | t | PRIMARY KEY a
+ u43 | ppk_a_not_null | n       | f  | f |  1 | t | f | f  | t | 
+ u43 | u43_a_key      | u       |    |   |    | t | f | f  | t | UNIQUE a
+ u43 | u43_pkey       | p       |    |   |    | t | f | f  | t | PRIMARY KEY a
+ u44 | ppk_a_not_null | n       | f  | f |  1 | t | f | f  | t | 
+ u44 | u44_b_fkey     | f       |    | t |  0 | t | f | f  | t | FOREIGN KEY b REFERENCES ppka
+ u44 | u44_pkey       | p       |    |   |    | t | f | f  | t | PRIMARY KEY a
+ u9  | u9_d_not_null  | n       | f  | t |  0 | t | f | f  | t | 
+(86 rows)
+
+select tablename, indexname, indexdef from pg_indexes where schemaname = 'public' order by tablename collate "C", indexname collate "C";
+ tablename | indexname  |                             indexdef                             
+-----------+------------+------------------------------------------------------------------
+ o1        | o1_pkey    | CREATE UNIQUE INDEX o1_pkey ON public.o1 USING btree (a)
+ o13       | a3         | CREATE UNIQUE INDEX a3 ON public.o13 USING btree (a)
+ o2        | o2_pkey    | CREATE UNIQUE INDEX o2_pkey ON public.o2 USING btree (a)
+ o3        | o3_a_key   | CREATE UNIQUE INDEX o3_a_key ON public.o3 USING btree (a)
+ o6        | o6_c_excl  | CREATE INDEX o6_c_excl ON public.o6 USING btree (c)
+ o6        | z          | CREATE UNIQUE INDEX z ON public.o6 USING btree (b)
+ pnn       | pnn_c_key  | CREATE UNIQUE INDEX pnn_c_key ON ONLY public.pnn USING btree (c)
+ ppk       | ppk_pkey   | CREATE UNIQUE INDEX ppk_pkey ON ONLY public.ppk USING btree (a)
+ rf        | rf_pkey    | CREATE UNIQUE INDEX rf_pkey ON public.rf USING btree (a)
+ rf        | rf_x_key   | CREATE UNIQUE INDEX rf_x_key ON public.rf USING btree (x)
+ rg        | rg_pkey    | CREATE UNIQUE INDEX rg_pkey ON public.rg USING btree (a)
+ rg        | rg_x_key   | CREATE UNIQUE INDEX rg_x_key ON public.rg USING btree (x)
+ t16       | t16_a_key  | CREATE UNIQUE INDEX t16_a_key ON public.t16 USING btree (a)
+ t21       | pq         | CREATE UNIQUE INDEX pq ON public.t21 USING btree (c)
+ t25       | u1         | CREATE UNIQUE INDEX u1 ON public.t25 USING btree (a)
+ t26       | t26_a_key  | CREATE UNIQUE INDEX t26_a_key ON public.t26 USING btree (a)
+ t3        | pp         | CREATE UNIQUE INDEX pp ON public.t3 USING btree (a)
+ u30       | u30_c_key  | CREATE UNIQUE INDEX u30_c_key ON public.u30 USING btree (c)
+ u31       | u31_c_key  | CREATE UNIQUE INDEX u31_c_key ON public.u31 USING btree (c)
+ u33       | u33_c_key  | CREATE UNIQUE INDEX u33_c_key ON public.u33 USING btree (c)
+ u33       | u33_c_key1 | CREATE UNIQUE INDEX u33_c_key1 ON public.u33 USING btree (c)
+ u34       | u34_c_key  | CREATE UNIQUE INDEX u34_c_key ON public.u34 USING btree (c)
+ u34       | u34_pkey   | CREATE UNIQUE INDEX u34_pkey ON public.u34 USING btree (c)
+ u35       | u35_c_key  | CREATE UNIQUE INDEX u35_c_key ON public.u35 USING btree (c)
+ u42       | u42_pkey   | CREATE UNIQUE INDEX u42_pkey ON public.u42 USING btree (a)
+ u43       | u43_a_key  | CREATE UNIQUE INDEX u43_a_key ON public.u43 USING btree (a)
+ u43       | u43_pkey   | CREATE UNIQUE INDEX u43_pkey ON public.u43 USING btree (a)
+ u44       | u44_pkey   | CREATE UNIQUE INDEX u44_pkey ON public.u44 USING btree (a)
+(28 rows)
+
+select attrelid::regclass::text r, attname, attnotnull, atthasdef, attidentity, attgenerated from pg_attribute where attrelid >= 16384 and attnum > 0 and (attnotnull or atthasdef) and (select relkind in ('r', 'p') from pg_class where oid = attrelid) order by attrelid::regclass::text collate "C", attnum;
+  r  | attname | attnotnull | atthasdef | attidentity | attgenerated 
+-----+---------+------------+-----------+-------------+--------------
+ o1  | a       | t          | f         |             | 
+ o13 | a       | t          | f         |             | 
+ o2  | a       | t          | f         |             | 
+ o4  | b       | t          | f         |             | 
+ o5  | b       | t          | f         |             | 
+ pgg | d       | f          | t         |             | s
+ pgv | d       | f          | t         |             | v
+ pnn | b       | t          | f         |             | 
+ ppk | a       | t          | f         |             | 
+ rf  | a       | t          | f         |             | 
+ rg  | a       | t          | f         |             | 
+ t2  | a       | f          | t         |             | 
+ t21 | c       | t          | f         |             | 
+ t22 | c       | f          | t         |             | 
+ t27 | a       | t          | f         |             | 
+ t27 | b       | t          | f         |             | 
+ t3  | a       | t          | f         |             | 
+ u11 | d       | f          | t         |             | v
+ u3  | d       | f          | t         |             | s
+ u30 | b       | t          | f         |             | 
+ u31 | b       | t          | f         |             | 
+ u33 | b       | t          | f         |             | 
+ u34 | b       | t          | f         |             | 
+ u34 | c       | t          | f         |             | 
+ u35 | b       | t          | f         |             | 
+ u42 | a       | t          | f         |             | 
+ u43 | a       | t          | f         |             | 
+ u44 | a       | t          | f         |             | 
+ u9  | d       | t          | t         |             | s
+(29 rows)
+
+select adrelid::regclass::text r, adnum, regexp_replace(pg_get_expr(adbin, adrelid), '::text|[()]', '', 'g') from pg_attrdef order by adrelid::regclass::text collate "C", adnum;
+  r  | adnum | regexp_replace 
+-----+-------+----------------
+ pgg |     3 | b || 'x'
+ pgv |     3 | b || 'x'
+ t2  |     1 | 7
+ t22 |     2 | 1
+ u11 |     3 | b || 'QqQ'
+ u3  |     3 | b || 'QqQ'
+ u9  |     3 | b || 'x'
+(7 rows)
+

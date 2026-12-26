@@ -1,0 +1,287 @@
+-- Names, duplicates and errors of constraints.
+create table rf(a int primary key); insert into rf values (1),(2),(3);
+CREATE TABLE
+INSERT 0 3
+create table p(a int, b int) partition by list (a);
+CREATE TABLE
+create table p1 partition of p (b references rf) for values in (1);
+CREATE TABLE
+create table p2 partition of p (foreign key (b) references rf on delete cascade) for values in (2) partition by list (b);
+CREATE TABLE
+create table p21 partition of p2 for values in (1,9);
+CREATE TABLE
+create table p22 partition of p2 (b references rf deferrable initially deferred) for values in (2,8);
+CREATE TABLE
+create table p3 partition of p for values in (3);
+CREATE TABLE
+insert into p values (1,9);
+ERROR:  insert or update on table "p1" violates foreign key constraint "p1_b_fkey"
+DETAIL:  Key (b)=(9) is not present in table "rf".
+insert into p1 values (1,9);
+ERROR:  insert or update on table "p1" violates foreign key constraint "p1_b_fkey"
+DETAIL:  Key (b)=(9) is not present in table "rf".
+insert into p values (1,1),(3,9);
+INSERT 0 2
+update p set b=9 where a=1;
+ERROR:  insert or update on table "p1" violates foreign key constraint "p1_b_fkey"
+DETAIL:  Key (b)=(9) is not present in table "rf".
+update p1 set b=9;
+ERROR:  insert or update on table "p1" violates foreign key constraint "p1_b_fkey"
+DETAIL:  Key (b)=(9) is not present in table "rf".
+update p set a=1 where a=3;
+ERROR:  insert or update on table "p1" violates foreign key constraint "p1_b_fkey"
+DETAIL:  Key (b)=(9) is not present in table "rf".
+insert into p values (2,9);
+ERROR:  insert or update on table "p21" violates foreign key constraint "p2_b_fkey"
+DETAIL:  Key (b)=(9) is not present in table "rf".
+insert into p2 values (2,9);
+ERROR:  insert or update on table "p21" violates foreign key constraint "p2_b_fkey"
+DETAIL:  Key (b)=(9) is not present in table "rf".
+insert into p values (2,8);
+ERROR:  insert or update on table "p22" violates foreign key constraint "p2_b_fkey"
+DETAIL:  Key (b)=(8) is not present in table "rf".
+insert into p values (2,1),(2,2);
+INSERT 0 2
+update p set b = 8 where b = 2;
+ERROR:  insert or update on table "p22" violates foreign key constraint "p2_b_fkey"
+DETAIL:  Key (b)=(8) is not present in table "rf".
+begin; update p set b=8 where b=2; delete from p where b=8; commit;
+BEGIN
+ERROR:  insert or update on table "p22" violates foreign key constraint "p2_b_fkey"
+DETAIL:  Key (b)=(8) is not present in table "rf".
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+select tableoid::regclass,* from p order by 1,2,3;
+ tableoid | a | b 
+----------+---+---
+ p1       | 1 | 1
+ p21      | 2 | 1
+ p22      | 2 | 2
+ p3       | 3 | 9
+(4 rows)
+
+delete from rf where a=1;
+ERROR:  update or delete on table "rf" violates foreign key constraint "p1_b_fkey" on table "p1"
+DETAIL:  Key (a)=(1) is still referenced from table "p1".
+delete from p1; delete from rf where a=1;
+DELETE 1
+DELETE 1
+select tableoid::regclass,* from p order by 1,2,3;
+ tableoid | a | b 
+----------+---+---
+ p22      | 2 | 2
+ p3       | 3 | 9
+(2 rows)
+
+copy p from stdin;
+ERROR:  insert or update on table "p1" violates foreign key constraint "p1_b_fkey"
+DETAIL:  Key (b)=(7) is not present in table "rf".
+merge into p using (values (1,7)) v(x,y) on false when not matched then insert values (x,y);
+ERROR:  insert or update on table "p1" violates foreign key constraint "p1_b_fkey"
+DETAIL:  Key (b)=(7) is not present in table "rf".
+\set VERBOSITY verbose
+create table m(a int, b int, constraint x check (a>0) no inherit, constraint y foreign key(b) references rf, unique(a,b), unique(b,a), unique(a,b) , primary key(b));
+CREATE TABLE
+select conname, contype from pg_constraint where conrelid='m'::regclass and contype<>'n' order by 1;
+  conname  | contype 
+-----------+---------
+ m_a_b_key | u
+ m_b_a_key | u
+ m_pkey    | p
+ x         | c
+ y         | f
+(5 rows)
+
+create table m2(a int, foreign key (nope) references rf);
+ERROR:  42703: column "nope" referenced in foreign key constraint does not exist
+create table m3(a int, primary key(a,a));
+ERROR:  42701: column "a" appears twice in primary key constraint
+LINE 1: create table m3(a int, primary key(a,a));
+                               ^
+create table m4(a int, unique(a) include (zz));
+ERROR:  42703: column "zz" named in key does not exist
+LINE 1: create table m4(a int, unique(a) include (zz));
+                               ^
+create table m5(a int check (m5 is not null and tableoid > 0 and m5.a > 0));
+CREATE TABLE
+alter table m add check (zz > 1);
+ERROR:  42703: column "zz" does not exist
+alter table m add constraint x check (a > 5);
+ERROR:  42710: constraint "x" for relation "m" already exists
+alter table m add constraint x unique (a);
+ERROR:  42710: constraint "x" for relation "m" already exists
+alter table m add constraint y foreign key (a) references rf;
+ERROR:  42710: constraint "y" for relation "m" already exists
+alter table m add foreign key (b) references rf;
+ALTER TABLE
+alter table m add unique(a), add unique(a);
+ALTER TABLE
+alter table m add column c int check (c > 0) check (c > 1) unique references rf references rf(a) constraint u2 unique;
+ALTER TABLE
+alter table m add column d int null not null;
+ERROR:  42601: conflicting NULL/NOT NULL declarations for column "d" of table "m"
+LINE 1: alter table m add column d int null not null;
+                                            ^
+alter table m add column e int default 1 default 2;
+ERROR:  42601: multiple default values specified for column "e" of table "m"
+LINE 1: alter table m add column e int default 1 default 2;
+                                                 ^
+alter table m add column f int primary key;
+ERROR:  42P16: multiple primary keys for table "m" are not allowed
+select conname, contype, pg_get_constraintdef(oid) from pg_constraint where conrelid='m'::regclass and contype<>'n' order by 1;
+  conname   | contype |       pg_get_constraintdef       
+------------+---------+----------------------------------
+ m_a_b_key  | u       | UNIQUE (a, b)
+ m_a_key    | u       | UNIQUE (a)
+ m_a_key1   | u       | UNIQUE (a)
+ m_b_a_key  | u       | UNIQUE (b, a)
+ m_b_fkey   | f       | FOREIGN KEY (b) REFERENCES rf(a)
+ m_c_check  | c       | CHECK ((c > 0))
+ m_c_check1 | c       | CHECK ((c > 1))
+ m_c_fkey   | f       | FOREIGN KEY (c) REFERENCES rf(a)
+ m_c_fkey1  | f       | FOREIGN KEY (c) REFERENCES rf(a)
+ m_pkey     | p       | PRIMARY KEY (b)
+ u2         | u       | UNIQUE (c)
+ x          | c       | CHECK ((a > 0)) NO INHERIT
+ y          | f       | FOREIGN KEY (b) REFERENCES rf(a)
+(13 rows)
+
+\set VERBOSITY default
+insert into m values (1,1,0);
+ERROR:  new row for relation "m" violates check constraint "m_c_check"
+DETAIL:  Failing row contains (1, 1, 0).
+\set VERBOSITY verbose
+create table ip(a int default 3, b int, constraint k check (a > 0), constraint n check (b > 0) not enforced);
+CREATE TABLE
+create table i1(a int default 5) inherits (ip);
+NOTICE:  00000: merging column "a" with inherited definition
+CREATE TABLE
+insert into i1(b) values (1); select * from i1;
+INSERT 0 1
+ a | b 
+---+---
+ 5 | 1
+(1 row)
+
+create table i2(constraint k check (a > 1)) inherits (ip);
+ERROR:  42710: constraint "k" for relation "i2" already exists
+create table i3(constraint k check (a>0), constraint n check (b > 0)) inherits (ip);
+NOTICE:  00000: merging constraint "k" with inherited definition
+NOTICE:  00000: merging constraint "n" with inherited definition
+CREATE TABLE
+create table i4(constraint k check (a>0) no inherit) inherits (ip);
+ERROR:  42P17: constraint "k" conflicts with inherited constraint on relation "i4"
+create table ip2(a int, constraint k check (a > 1));
+CREATE TABLE
+create table i5() inherits (ip, ip2);
+NOTICE:  00000: merging multiple inherited definitions of column "a"
+ERROR:  42710: check constraint name "k" appears multiple times but with different expressions
+create table ip3(a int, constraint k check (a > 0), constraint n check (b2 > 0), b2 int);
+CREATE TABLE
+create table i6() inherits (ip, ip3);
+NOTICE:  00000: merging multiple inherited definitions of column "a"
+ERROR:  42710: check constraint name "n" appears multiple times but with different expressions
+create table i7(like ip including constraints) inherits (ip);
+NOTICE:  00000: merging column "a" with inherited definition
+NOTICE:  00000: merging column "b" with inherited definition
+NOTICE:  00000: merging constraint "k" with inherited definition
+NOTICE:  00000: merging constraint "n" with inherited definition
+CREATE TABLE
+create table i8(like ip including constraints, constraint k check (a > 3));
+ERROR:  42710: constraint "k" for relation "i8" already exists
+select conrelid::regclass::text r, conname, conislocal, coninhcount, conenforced, convalidated, connoinherit, pg_get_constraintdef(oid) from pg_constraint where conrelid::regclass::text ~ '^i' and contype='c' order by 1,2;
+  r  | conname | conislocal | coninhcount | conenforced | convalidated | connoinherit |     pg_get_constraintdef     
+-----+---------+------------+-------------+-------------+--------------+--------------+------------------------------
+ i1  | k       | f          |           1 | t           | t            | f            | CHECK ((a > 0))
+ i1  | n       | f          |           1 | f           | f            | f            | CHECK ((b > 0)) NOT ENFORCED
+ i3  | k       | t          |           1 | t           | t            | f            | CHECK ((a > 0))
+ i3  | n       | t          |           1 | t           | t            | f            | CHECK ((b > 0))
+ i7  | k       | t          |           1 | t           | t            | f            | CHECK ((a > 0))
+ i7  | n       | t          |           1 | f           | f            | f            | CHECK ((b > 0)) NOT ENFORCED
+ ip  | k       | t          |           0 | t           | t            | f            | CHECK ((a > 0))
+ ip  | n       | t          |           0 | f           | f            | f            | CHECK ((b > 0)) NOT ENFORCED
+ ip2 | k       | t          |           0 | t           | t            | f            | CHECK ((a > 1))
+ ip3 | k       | t          |           0 | t           | t            | f            | CHECK ((a > 0))
+ ip3 | n       | t          |           0 | t           | t            | f            | CHECK ((b2 > 0))
+(11 rows)
+
+create table "Q x"("A b" int not null check ("A b" > 0) unique, primary key("A b"));
+CREATE TABLE
+select conname from pg_constraint where conrelid='"Q x"'::regclass order by 1;
+     conname      
+------------------
+ Q x_A b_check
+ Q x_A b_not_null
+ Q x_pkey
+(3 rows)
+
+prepare s as select 1;
+PREPARE
+create function mk() returns void language plpgsql as $$ begin create table lk(like rf including all); drop table lk; end $$;
+CREATE FUNCTION
+select mk(); select mk();
+ mk 
+----
+ 
+(1 row)
+
+ mk 
+----
+ 
+(1 row)
+
+create table e1(a int primary key, b int references e1, c int, foreign key (c) references e1);
+CREATE TABLE
+\set VERBOSITY default
+insert into e1 values (1,1,1),(2,1,3);
+ERROR:  insert or update on table "e1" violates foreign key constraint "e1_c_fkey"
+DETAIL:  Key (c)=(3) is not present in table "e1".
+\set VERBOSITY verbose
+create table if not exists e1(a int null not null);
+NOTICE:  42P07: relation "e1" already exists, skipping
+CREATE TABLE
+create table e2(a int null not null);
+ERROR:  42601: conflicting NULL/NOT NULL declarations for column "a" of table "e2"
+LINE 1: create table e2(a int null not null);
+                                   ^
+create table t9(a serial default 4);
+ERROR:  42601: multiple default values specified for column "a" of table "t9"
+create table t10(a int, constraint t10_a_check check (a>1), check (a>0));
+CREATE TABLE
+select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid='t10'::regclass order by 1;
+   conname    | pg_get_constraintdef 
+--------------+----------------------
+ t10_a_check  | CHECK ((a > 1))
+ t10_a_check1 | CHECK ((a > 0))
+(2 rows)
+
+create table t11 (a int primary key deferrable initially deferred, b int unique not deferrable, c int references rf not deferrable initially immediate);
+CREATE TABLE
+create table t12 (a int check (a>0) deferrable);
+ERROR:  42601: misplaced DEFERRABLE clause
+LINE 1: create table t12 (a int check (a>0) deferrable);
+                                            ^
+create table t12 (a int unique deferrable not deferrable);
+ERROR:  42601: multiple DEFERRABLE/NOT DEFERRABLE clauses not allowed
+LINE 1: create table t12 (a int unique deferrable not deferrable);
+                                                  ^
+create table t12 (a int unique not deferrable initially deferred);
+ERROR:  42601: constraint declared INITIALLY DEFERRED must be DEFERRABLE
+LINE 1: create table t12 (a int unique not deferrable initially defe...
+                                                      ^
+create table t12 (a int unique initially deferred initially immediate);
+ERROR:  42601: multiple INITIALLY IMMEDIATE/DEFERRED clauses not allowed
+LINE 1: create table t12 (a int unique initially deferred initially ...
+                                                          ^
+create table t12 (a int initially deferred);
+ERROR:  42601: misplaced INITIALLY DEFERRED clause
+LINE 1: create table t12 (a int initially deferred);
+                                ^
+create table t12 (a int not enforced);
+ERROR:  42601: misplaced NOT ENFORCED clause
+LINE 1: create table t12 (a int not enforced);
+                                ^
+create table t12 (a int check (a>0) not enforced enforced);
+ERROR:  42601: multiple ENFORCED/NOT ENFORCED clauses not allowed
+LINE 1: create table t12 (a int check (a>0) not enforced enforced);
+                                                         ^

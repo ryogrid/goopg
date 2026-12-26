@@ -340,11 +340,11 @@ func TestSplitEqualityForHashMatchesFirstPair(t *testing.T) {
 	const leftWidth = 3
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			all := splitAllEqualitiesForHash(tc.pred, leftWidth)
+			all := splitAllEqualitiesForHash(tc.pred, leftWidth, nil)
 			if len(all) != tc.wantPairs {
 				t.Fatalf("splitAllEqualitiesForHash = %d pairs, want %d", len(all), tc.wantPairs)
 			}
-			l, r, ok := splitEqualityForHash(tc.pred, leftWidth)
+			l, r, ok := splitEqualityForHash(tc.pred, leftWidth, nil)
 			if ok != (tc.wantPairs > 0) {
 				t.Fatalf("splitEqualityForHash ok=%v, want %v", ok, tc.wantPairs > 0)
 			}

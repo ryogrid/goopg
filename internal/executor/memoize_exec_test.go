@@ -175,7 +175,7 @@ func TestMemoizeOverflowPassThrough(t *testing.T) {
 	defer cleanup()
 
 	savedWorkMem := ctx.WorkMem
-	ctx.WorkMem = 100 // budget = WorkMem/4 = 25 bytes < any entry
+	ctx.WorkMem = 10 // times hash_mem_multiplier: 20 bytes < any entry
 	defer func() { ctx.WorkMem = savedWorkMem }()
 
 	rows, err := runQueryWithErr(ctx, memoizeJoinSQL)

@@ -9,7 +9,7 @@ package executor
 // OID). Its ADD MAPPING entries live in pg_ts_config_map, one row per
 // (token type, dictionary) — mapcfg = the config's OID, maptokentype = the
 // numeric token type (catalog.TSTokenTypeID), mapseqno = the dictionary's
-// index in the token's DictOIDs run, mapdict = the pg_ts_dict OID (durable
+// place in the token's DictOIDs run, from 1, mapdict = the pg_ts_dict OID (durable
 // since B3.5). goopg stores the mappings inline on UserTSConfig, so any
 // mapping mutation re-syncs the whole config_map row-set. Column layouts:
 // postgres/src/include/catalog/pg_ts_config.h, pg_ts_config_map.h.
@@ -162,11 +162,12 @@ func syncTSConfigMapRows(ctx *Context, uc *catalog.UserTSConfig) error {
 		if !ok {
 			continue
 		}
-		for seq, dictOID := range m.DictOIDs {
+		for i, dictOID := range m.DictOIDs {
+			seq := i + 1 // counts from 1
 			row := Row{
 				NewIntDatum(int64(uc.OID)),
 				NewIntDatum(int64(tokID)),
-				NewIntDatum(int64(seq)),
+				NewIntDatum(int64(seq + 1)),
 				NewIntDatum(int64(dictOID)),
 			}
 			tid, err := writeHeapRowCanonical(ctx, pgTSConfigMapRel(ctx), PGTSConfigMapColumnsPG18(), row)
@@ -174,7 +175,7 @@ func syncTSConfigMapRows(ctx *Context, uc *catalog.UserTSConfig) error {
 				return err
 			}
 			if err := insertCanonicalSysBtreeLeaf(ctx, pgTSConfigMapIndexOID,
-				buildIndexTupleOidInt4Int4Key(uint32(tid.Block), tid.Offset, uc.OID, int32(tokID), int32(seq)),
+				buildIndexTupleOidInt4Int4Key(uint32(tid.Block), tid.Offset, uc.OID, int32(tokID), int32(seq+1)),
 				cmpKeyOidInt4Int4); err != nil {
 				return err
 			}

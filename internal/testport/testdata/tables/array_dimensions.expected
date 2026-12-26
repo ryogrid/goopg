@@ -1,0 +1,489 @@
+set timezone = 'UTC';
+SET
+\pset null NULL
+Null display is "NULL".
+create table a(id int, t text[], i int[], n numeric(4,1)[], d date[], b bool[], v varchar(3)[], x box[], ts timestamptz[]);
+CREATE TABLE
+insert into a(id,t) values (1,'{{a,b},{c,d}}'),(2,'[0:1]={a,b}'),(3,'{{{"x y",NULL},{"NULL","{"}}}'),(4,'{ "a" , b , c d }'),(5,'{}'),(6,array[array['p','q'],array['r',null]]),(7,'[-1:0][3:4]={{1,2},{3,4}}'),(8,'{a\,b,"c\"d",\NULL}');
+INSERT 0 8
+update a set i='{{1,2},{3,4}}', n='[2:3]={1.25,-3}', d='{{2024-02-29},{infinity}}', b='{{t},{f}}', v='{{abc},{NULL}}', x='{{(1,1),(0,0)};{(3,3),(2,2)}}', ts='{{2024-02-29 12:00}}' where id=1 returning *;
+ id |       t       |       i       |        n         |             d             |     b     |       v        |               x               |              ts              
+----+---------------+---------------+------------------+---------------------------+-----------+----------------+-------------------------------+------------------------------
+  1 | {{a,b},{c,d}} | {{1,2},{3,4}} | [2:3]={1.3,-3.0} | {{2024-02-29},{infinity}} | {{t},{f}} | {{abc},{NULL}} | {{(1,1),(0,0)};{(3,3),(2,2)}} | {{"2024-02-29 12:00:00+00"}}
+(1 row)
+
+UPDATE 1
+select * from a order by id;
+ id |               t               |       i       |        n         |             d             |     b     |       v        |               x               |              ts              
+----+-------------------------------+---------------+------------------+---------------------------+-----------+----------------+-------------------------------+------------------------------
+  1 | {{a,b},{c,d}}                 | {{1,2},{3,4}} | [2:3]={1.3,-3.0} | {{2024-02-29},{infinity}} | {{t},{f}} | {{abc},{NULL}} | {{(1,1),(0,0)};{(3,3),(2,2)}} | {{"2024-02-29 12:00:00+00"}}
+  2 | [0:1]={a,b}                   | NULL          | NULL             | NULL                      | NULL      | NULL           | NULL                          | NULL
+  3 | {{{"x y",NULL},{"NULL","{"}}} | NULL          | NULL             | NULL                      | NULL      | NULL           | NULL                          | NULL
+  4 | {a,b,"c d"}                   | NULL          | NULL             | NULL                      | NULL      | NULL           | NULL                          | NULL
+  5 | {}                            | NULL          | NULL             | NULL                      | NULL      | NULL           | NULL                          | NULL
+  6 | {{p,q},{r,NULL}}              | NULL          | NULL             | NULL                      | NULL      | NULL           | NULL                          | NULL
+  7 | [-1:0][3:4]={{1,2},{3,4}}     | NULL          | NULL             | NULL                      | NULL      | NULL           | NULL                          | NULL
+  8 | {"a,b","c\"d","NULL"}         | NULL          | NULL             | NULL                      | NULL      | NULL           | NULL                          | NULL
+(8 rows)
+
+select id, array_dims(t), array_ndims(t), array_lower(t,1), array_upper(t,2), array_length(t,1), array_length(t,2), array_length(t,3), array_length(t,0), cardinality(t) from a order by id;
+ id |   array_dims    | array_ndims | array_lower | array_upper | array_length | array_length | array_length | array_length | cardinality 
+----+-----------------+-------------+-------------+-------------+--------------+--------------+--------------+--------------+-------------
+  1 | [1:2][1:2]      |           2 |           1 |           2 |            2 |            2 |         NULL |         NULL |           4
+  2 | [0:1]           |           1 |           0 |        NULL |            2 |         NULL |         NULL |         NULL |           2
+  3 | [1:1][1:2][1:2] |           3 |           1 |           2 |            1 |            2 |            2 |         NULL |           4
+  4 | [1:3]           |           1 |           1 |        NULL |            3 |         NULL |         NULL |         NULL |           3
+  5 | NULL            |        NULL |        NULL |        NULL |         NULL |         NULL |         NULL |         NULL |           0
+  6 | [1:2][1:2]      |           2 |           1 |           2 |            2 |            2 |         NULL |         NULL |           4
+  7 | [-1:0][3:4]     |           2 |          -1 |           4 |            2 |            2 |         NULL |         NULL |           4
+  8 | [1:3]           |           1 |           1 |        NULL |            3 |         NULL |         NULL |         NULL |           3
+(8 rows)
+
+select id, t[1], t[0], t[2][1], t[1:1], t[2:2][1:1], t[:1], t[0:], t[1:2][2], t[2][:1], t[5:6], t[null:1] from a order by id;
+ id |  t   |  t   |  t   |               t               |   t   |               t               |               t               |               t               |        t         | t  |  t   
+----+------+------+------+-------------------------------+-------+-------------------------------+-------------------------------+-------------------------------+------------------+----+------
+  1 | NULL | NULL | c    | {{a,b}}                       | {{c}} | {{a,b}}                       | {{a,b},{c,d}}                 | {{a,b},{c,d}}                 | {{a},{c}}        | {} | NULL
+  2 | b    | a    | NULL | {b}                           | {}    | {a,b}                         | {a,b}                         | {}                            | {}               | {} | NULL
+  3 | NULL | NULL | NULL | {{{"x y",NULL},{"NULL","{"}}} | {}    | {{{"x y",NULL},{"NULL","{"}}} | {{{"x y",NULL},{"NULL","{"}}} | {{{"x y",NULL},{"NULL","{"}}} | {{{"x y",NULL}}} | {} | NULL
+  4 | a    | NULL | NULL | {a}                           | {}    | {a}                           | {a,b,"c d"}                   | {}                            | {}               | {} | NULL
+  5 | NULL | NULL | NULL | {}                            | {}    | {}                            | {}                            | {}                            | {}               | {} | NULL
+  6 | NULL | NULL | r    | {{p,q}}                       | {{r}} | {{p,q}}                       | {{p,q},{r,NULL}}              | {{p,q},{r,NULL}}              | {{p},{r}}        | {} | NULL
+  7 | NULL | NULL | NULL | {}                            | {}    | {{1,2},{3,4}}                 | {{3,4}}                       | {}                            | {}               | {} | NULL
+  8 | a,b  | NULL | NULL | {"a,b"}                       | {}    | {"a,b"}                       | {"a,b","c\"d","NULL"}         | {}                            | {}               | {} | NULL
+(8 rows)
+
+select id, u from a, unnest(t) u order by 1, u collate "C";
+ id |  u   
+----+------
+  1 | a
+  1 | b
+  1 | c
+  1 | d
+  2 | a
+  2 | b
+  3 | NULL
+  3 | x y
+  3 | {
+  3 | NULL
+  4 | a
+  4 | b
+  4 | c d
+  6 | p
+  6 | q
+  6 | r
+  6 | NULL
+  7 | 1
+  7 | 2
+  7 | 3
+  7 | 4
+  8 | NULL
+  8 | a,b
+  8 | c"d
+(24 rows)
+
+select id, t || 'z'::text, 'y'::text || t from a where id in (2,4,5) order by id;
+ id |   ?column?    |   ?column?    
+----+---------------+---------------
+  2 | [0:2]={a,b,z} | [0:2]={y,a,b}
+  4 | {a,b,"c d",z} | {y,a,b,"c d"}
+  5 | {z}           | {y}
+(3 rows)
+
+select id, t || array['m','n'], array['m','n'] || t from a where id in (1,2,4,5,6) order by id;
+ id |        ?column?        |        ?column?        
+----+------------------------+------------------------
+  1 | {{a,b},{c,d},{m,n}}    | {{m,n},{a,b},{c,d}}
+  2 | [0:3]={a,b,m,n}        | {m,n,a,b}
+  4 | {a,b,"c d",m,n}        | {m,n,a,b,"c d"}
+  5 | {m,n}                  | {m,n}
+  6 | {{p,q},{r,NULL},{m,n}} | {{m,n},{p,q},{r,NULL}}
+(5 rows)
+
+select t || array['m'] from a where id = 1;
+ERROR:  cannot concatenate incompatible arrays
+DETAIL:  Arrays with differing dimensions are not compatible for concatenation.
+select array_append(t,'z'), array_prepend('z',t), array_cat(t,t) from a where id=2;
+ array_append  | array_prepend |    array_cat    
+---------------+---------------+-----------------
+ [0:2]={a,b,z} | [0:2]={z,a,b} | [0:3]={a,b,a,b}
+(1 row)
+
+select t, count(*) from a group by t order by t collate "C";
+               t               | count 
+-------------------------------+-------
+ {}                            |     1
+ [-1:0][3:4]={{1,2},{3,4}}     |     1
+ [0:1]={a,b}                   |     1
+ {{a,b},{c,d}}                 |     1
+ {a,b,"c d"}                   |     1
+ {"a,b","c\"d","NULL"}         |     1
+ {{p,q},{r,NULL}}              |     1
+ {{{"x y",NULL},{"NULL","{"}}} |     1
+(8 rows)
+
+select array_to_string(t,','), to_json(t), t::text from a order by id;
+ array_to_string |            to_json            |               t               
+-----------------+-------------------------------+-------------------------------
+ a,b,c,d         | [["a","b"],["c","d"]]         | {{a,b},{c,d}}
+ a,b             | ["a","b"]                     | [0:1]={a,b}
+ x y,NULL,{      | [[["x y",null],["NULL","{"]]] | {{{"x y",NULL},{"NULL","{"}}}
+ a,b,c d         | ["a","b","c d"]               | {a,b,"c d"}
+                 | []                            | {}
+ p,q,r           | [["p","q"],["r",null]]        | {{p,q},{r,NULL}}
+ 1,2,3,4         | [["1","2"],["3","4"]]         | [-1:0][3:4]={{1,2},{3,4}}
+ a,b,c"d,NULL    | ["a,b","c\"d","NULL"]         | {"a,b","c\"d","NULL"}
+(8 rows)
+
+select array_remove(t,'a'), array_position(t,'b'), array_positions(t,'b') from a where id in (2,4) order by id;
+ array_remove | array_position | array_positions 
+--------------+----------------+-----------------
+ [0:0]={b}    |              1 | {1}
+ {b,"c d"}    |              2 | {2}
+(2 rows)
+
+select array_remove(t,'a') from a where id=1; select array_position(t,'a') from a where id=1;
+ERROR:  removing elements from multidimensional arrays is not supported
+ERROR:  searching for elements in multidimensional arrays is not supported
+insert into a(id,t) values (9,'{{a,b},{c}}'); insert into a(id,t) values (9,'{{a,b},c}');insert into a(id,t) values (9,'{a,{b}}');insert into a(id,i) values (9,'{a}');insert into a(id,i) values (9,'{{1},{x}}');
+ERROR:  malformed array literal: "{{a,b},{c}}"
+LINE 1: insert into a(id,t) values (9,'{{a,b},{c}}');
+                                      ^
+DETAIL:  Multidimensional arrays must have sub-arrays with matching dimensions.
+ERROR:  malformed array literal: "{{a,b},c}"
+LINE 1: insert into a(id,t) values (9,'{{a,b},c}');
+                                      ^
+DETAIL:  Multidimensional arrays must have sub-arrays with matching dimensions.
+ERROR:  malformed array literal: "{a,{b}}"
+LINE 1: insert into a(id,t) values (9,'{a,{b}}');
+                                      ^
+DETAIL:  Multidimensional arrays must have sub-arrays with matching dimensions.
+ERROR:  invalid input syntax for type integer: "a"
+LINE 1: insert into a(id,i) values (9,'{a}');
+                                      ^
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: insert into a(id,i) values (9,'{{1},{x}}');
+                                      ^
+insert into a(id,t) values (9,'[1:3]={a,b}'); insert into a(id,t) values (9,'[2:1]={a,b}');insert into a(id,t) values (9,'[1:2]{a,b}');insert into a(id,t) values (9,'{a,b');insert into a(id,t) values (9,'{a,b}}');insert into a(id,t) values (9,'{"a"b}');insert into a(id,t) values (9,'{a"b"}');insert into a(id,t) values (9,'{a,,b}');insert into a(id,t) values (9,'{a,}');insert into a(id,t) values (9,'x');insert into a(id,t) values (9,'{{{{{{{1}}}}}}}');insert into a(id,t) values (9,'{{},{}}') returning t;
+ERROR:  malformed array literal: "[1:3]={a,b}"
+LINE 1: insert into a(id,t) values (9,'[1:3]={a,b}');
+                                      ^
+DETAIL:  Specified array dimensions do not match array contents.
+ERROR:  upper bound cannot be less than lower bound
+LINE 1: insert into a(id,t) values (9,'[2:1]={a,b}');
+                                      ^
+ERROR:  malformed array literal: "[1:2]{a,b}"
+LINE 1: insert into a(id,t) values (9,'[1:2]{a,b}');
+                                      ^
+DETAIL:  Missing "=" after array dimensions.
+ERROR:  malformed array literal: "{a,b"
+LINE 1: insert into a(id,t) values (9,'{a,b');
+                                      ^
+DETAIL:  Unexpected end of input.
+ERROR:  malformed array literal: "{a,b}}"
+LINE 1: insert into a(id,t) values (9,'{a,b}}');
+                                      ^
+DETAIL:  Junk after closing right brace.
+ERROR:  malformed array literal: "{"a"b}"
+LINE 1: insert into a(id,t) values (9,'{"a"b}');
+                                      ^
+DETAIL:  Incorrectly quoted array element.
+ERROR:  malformed array literal: "{a"b"}"
+LINE 1: insert into a(id,t) values (9,'{a"b"}');
+                                      ^
+DETAIL:  Incorrectly quoted array element.
+ERROR:  malformed array literal: "{a,,b}"
+LINE 1: insert into a(id,t) values (9,'{a,,b}');
+                                      ^
+DETAIL:  Unexpected "," character.
+ERROR:  malformed array literal: "{a,}"
+LINE 1: insert into a(id,t) values (9,'{a,}');
+                                      ^
+DETAIL:  Unexpected "}" character.
+ERROR:  malformed array literal: "x"
+LINE 1: insert into a(id,t) values (9,'x');
+                                      ^
+DETAIL:  Array value must start with "{" or dimension information.
+ERROR:  number of array dimensions exceeds the maximum allowed (6)
+LINE 1: insert into a(id,t) values (9,'{{{{{{{1}}}}}}}');
+                                      ^
+ t  
+----
+ {}
+(1 row)
+
+INSERT 0 1
+select '{{1,2},{3,4}}'::int[] = '{1,2,3,4}', '{{1,2},{3,4}}'::int[] < '{{1,3}}', '[0:1]={1,2}'::int[] = '{1,2}', '[0:1]={1,2}'::int[] > '{1,2}', '{{1,2}}'::int[] @> '{2}', 2 = any('{{1,2},{3,4}}'::int[]);
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------
+ f        | t        | f        | f        | t        | t
+(1 row)
+
+select array_fill(7, array[2,3]), array_fill('a b'::text, array[2], array[0]), array_fill(null::int, array[2]), array_fill(1,'{}'), array_fill(1,array[0]);
+    array_fill     |     array_fill      | array_fill  | array_fill | array_fill 
+-------------------+---------------------+-------------+------------+------------
+ {{7,7,7},{7,7,7}} | [0:1]={"a b","a b"} | {NULL,NULL} | {}         | {}
+(1 row)
+
+select array_fill(1, array[1,2], array[1]); select array_fill(1, null);
+ERROR:  wrong number of array subscripts
+DETAIL:  Low bound array has different size than dimensions array.
+ERROR:  dimension array or low bound array cannot be null
+select array[array[1,2],array[3]]; select array[array[1,2],null]; select array['{1,2}'::int[],'{3,4}']; select array[null::int[]], array['{}'::int[]];
+ERROR:  multidimensional arrays must have array expressions with matching dimensions
+ERROR:  multidimensional arrays must have array expressions with matching dimensions
+     array     
+---------------
+ {{1,2},{3,4}}
+(1 row)
+
+ array | array 
+-------+-------
+ {}    | {}
+(1 row)
+
+select '{{1,2},{3,4}}'::int[]::text[], '{{1.5,2}}'::numeric[]::int[], array[[1,2],[3,4]]::float8[], '[0:1]={1,2}'::int[]::bigint[];
+     text      |  int4   |     array     |    int8     
+---------------+---------+---------------+-------------
+ {{1,2},{3,4}} | {{2,2}} | {{1,2},{3,4}} | [0:1]={1,2}
+(1 row)
+
+update a set t[3]='zz' where id in (2,4,5) returning id,t; update a set t[-1]='yy' where id = 2 returning t; update a set t[1]='zz' where id=1;
+ id |          t          
+----+---------------------
+  2 | [0:3]={a,b,NULL,zz}
+  4 | {a,b,zz}
+  5 | [3:3]={zz}
+(3 rows)
+
+UPDATE 3
+            t            
+-------------------------
+ [-1:3]={yy,a,b,NULL,zz}
+(1 row)
+
+UPDATE 1
+ERROR:  wrong number of array subscripts
+select array_agg(i) from a where id=1; select array_agg(x) from (values ('{1,2}'::int[]),('{3,4}')) v(x);
+    array_agg    
+-----------------
+ {{{1,2},{3,4}}}
+(1 row)
+
+   array_agg   
+---------------
+ {{1,2},{3,4}}
+(1 row)
+
+create table c as select id, t, i from a; select * from c order by id; 
+SELECT 9
+ id |               t               |       i       
+----+-------------------------------+---------------
+  1 | {{a,b},{c,d}}                 | {{1,2},{3,4}}
+  2 | [-1:3]={yy,a,b,NULL,zz}       | NULL
+  3 | {{{"x y",NULL},{"NULL","{"}}} | NULL
+  4 | {a,b,zz}                      | NULL
+  5 | [3:3]={zz}                    | NULL
+  6 | {{p,q},{r,NULL}}              | NULL
+  7 | [-1:0][3:4]={{1,2},{3,4}}     | NULL
+  8 | {"a,b","c\"d","NULL"}         | NULL
+  9 | {}                            | NULL
+(9 rows)
+
+copy a(id,t,i) to stdout; 
+3	{{{"x y",NULL},{"NULL","{"}}}	\N
+6	{{p,q},{r,NULL}}	\N
+7	[-1:0][3:4]={{1,2},{3,4}}	\N
+8	{"a,b","c\\"d","NULL"}	\N
+1	{{a,b},{c,d}}	{{1,2},{3,4}}
+9	{}	\N
+4	{a,b,zz}	\N
+5	[3:3]={zz}	\N
+2	[-1:3]={yy,a,b,NULL,zz}	\N
+create index on a(id); analyze a; select id,t from a where id = 7;
+CREATE INDEX
+ANALYZE
+ id |             t             
+----+---------------------------
+  7 | [-1:0][3:4]={{1,2},{3,4}}
+(1 row)
+
+prepare p(text[]) as insert into a(id,t) values (10,$1) returning t; execute p('{{1,2},{3,4}}');
+PREPARE
+       t       
+---------------
+ {{1,2},{3,4}}
+(1 row)
+
+INSERT 0 1
+select row(t,i)::text from a where id=1;
+                row                
+-----------------------------------
+ ("{{a,b},{c,d}}","{{1,2},{3,4}}")
+(1 row)
+
+select t from a where t = '{{a,b},{c,d}}'; select id from a where t[1][2]='b' or t[2]='b' order by id;
+       t       
+---------------
+ {{a,b},{c,d}}
+(1 row)
+
+ id 
+----
+  1
+  4
+(2 rows)
+
+select '{1.5,2}'::numeric[]::int[];
+ int4  
+-------
+ {2,2}
+(1 row)
+
+select n::int[] from (select '{1.5,2.5}'::numeric[]) t(n);
+   n   
+-------
+ {2,3}
+(1 row)
+
+create table tn(n numeric[], i int[]); insert into tn values ('{1.5,2.5}'); select n::int[] from tn;
+CREATE TABLE
+INSERT 0 1
+   n   
+-------
+ {2,3}
+(1 row)
+
+do $$ declare q text[] := '{a,b}'; r text; begin q[2] := 'x'; raise notice '%', q; end $$;
+NOTICE:  {a,x}
+DO
+do $$ declare q text[] := '{a,b}'; r text; begin q[2] := 'x'; q[4] := 'y'; q[0] := 'w'; raise notice '% %', q, q[1:2]; end $$;
+NOTICE:  [0:4]={w,a,x,NULL,y} {a,x}
+DO
+do $$ declare q text[] := '{{a,b},{c,d}}'; r text; begin raise notice '% % %', q, q[2][1],array_dims(q); end $$;
+NOTICE:  {{a,b},{c,d}} c [1:2][1:2]
+DO
+do $$ declare q text[]; begin q[2] := 'x'; raise notice '%', q; end $$;
+NOTICE:  [2:2]={x}
+DO
+create table ck(a int[] check (a[1:2][1:1] <> '{{5}}'), g int[] generated always as (a[2:2]) stored);
+CREATE TABLE
+insert into ck values ('{{1,2},{3,4}}') returning *;
+       a       |    g    
+---------------+---------
+ {{1,2},{3,4}} | {{3,4}}
+(1 row)
+
+INSERT 0 1
+insert into ck values ('{{5,6}}');
+ERROR:  new row for relation "ck" violates check constraint "ck_a_check"
+DETAIL:  Failing row contains ({{5,6}}, {}).
+copy ck(a) from stdin;
+COPY 2
+select * from ck;
+           a            |    g     
+------------------------+----------
+ {{1,2},{3,4}}          | {{3,4}}
+ {{7,8},{9,10},{11,12}} | {{9,10}}
+ [3:4]={1,2}            | {}
+(3 rows)
+
+select generate_subscripts('[0:1]={1,2}'::int[],1);
+ generate_subscripts 
+---------------------
+                   0
+                   1
+(2 rows)
+
+select generate_subscripts('{{1,2,3},{3,4,5}}'::int[],2);
+ generate_subscripts 
+---------------------
+                   1
+                   2
+                   3
+(3 rows)
+
+select * from generate_subscripts('{{1,2,3},{3,4,5}}'::int[],2) g;
+ g 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+select * from generate_subscripts('[3:5]={1,2,3}'::int[],1,true) g;
+ g 
+---
+ 5
+ 4
+ 3
+(3 rows)
+
+select * from generate_subscripts('{1,2}'::int[],2) g; select * from generate_subscripts('{1,2}'::int[],0) g; select * from generate_subscripts('{}'::int[],1) g;
+ g 
+---
+(0 rows)
+
+ g 
+---
+(0 rows)
+
+ g 
+---
+(0 rows)
+
+select * from unnest('{"NULL",NULL,"{a}","a,b"}'::text[]) u; select unnest('{"NULL",NULL,"{a}","a,b"}'::text[]) u;
+  u   
+------
+ NULL
+ NULL
+ {a}
+ a,b
+(4 rows)
+
+  u   
+------
+ NULL
+ NULL
+ {a}
+ a,b
+(4 rows)
+
+select * from unnest('{{1,2},{3,4}}'::int[]) with ordinality;
+ unnest | ordinality 
+--------+------------
+      1 |          1
+      2 |          2
+      3 |          3
+      4 |          4
+(4 rows)
+
+select '{"NULL"}'::text[] @> '{NULL}', '{NULL}'::text[] && '{NULL}', '{{1,2},{3,4}}'::int[] @> '{4,1}', '{"{a"}'::text[] <@ '{"{a",b}', '[0:1]={1,2}'::int[] && '{2}', '{NULL,1}'::int[] @> '{NULL}';
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------
+ f        | f        | t        | t        | t        | f
+(1 row)
+
+select format('%s %s', variadic '{"NULL",NULL}'::text[]), concat(variadic '{{a,b},{c,d}}'::text[]), concat_ws(',', variadic '[0:1]={a,b}'::text[]);
+ format | concat | concat_ws 
+--------+--------+-----------
+ NULL   | abcd   | a,b
+(1 row)
+
+select '{{a,b},{c,d}}'::name[], array_to_json('{{1,2},{3,4}}'::int[]), to_jsonb('{{1,2},{3,4}}'::int[]), array_to_json('[0:1]={1,2}'::int[]);
+     name      | array_to_json |     to_jsonb     | array_to_json 
+---------------+---------------+------------------+---------------
+ {{a,b},{c,d}} | [[1,2],[3,4]] | [[1, 2], [3, 4]] | [1,2]
+(1 row)
+
+select x from (values ('{{1,2}}'::int[])) v(x) where 2 = any(x);
+    x    
+---------
+ {{1,2}}
+(1 row)
+
+select (array[1,2,3])[2:3][1:1], ((array[1,2,3])[2:3])[1:1], ((array[1,2,3])[2:3])[1], ((array[1,2,3])[2:])[2:];
+ array | array | array | array 
+-------+-------+-------+-------
+ {}    | {2}   |     2 | {3}
+(1 row)
+

@@ -68,9 +68,9 @@ func TestExplainPlanningTimeIsPlannerDuration(t *testing.T) {
 		sql, want string
 	}{
 		{"EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)" + q, "Planning Time: 1234.568 ms"},
-		{"EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON)" + q, `"Planning Time": 1234.56789`},
+		{"EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON)" + q, `"Planning Time": 1234.568`},
 		{"EXPLAIN (SUMMARY ON, COSTS OFF)" + q, "Planning Time: 1234.568 ms"},
-		{"EXPLAIN (SUMMARY ON, COSTS OFF, FORMAT JSON)" + q, `"Planning Time": 1234.56789`},
+		{"EXPLAIN (SUMMARY ON, COSTS OFF, FORMAT JSON)" + q, `"Planning Time": 1234.568`},
 	} {
 		if out := run(c.sql); !strings.Contains(out, c.want) {
 			t.Fatalf("%s: output lacks %q:\n%s", c.sql, c.want, out)

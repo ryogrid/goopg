@@ -20,20 +20,22 @@ var scanBorrowDisabled = false
 // itself or freshly computed:
 //   - group keys: MaterializeArena'd at group creation (aggregateOp.Open);
 //   - count / sum / avg: counters or freshly computed sums (numericAdd
-//     always builds a new value);
-//   - min / max: MaterializeArena'd when stored.
+//     always builds a new value), and so are the sums of a variance;
+//   - min / max and passthrough columns: MaterializeArena'd when stored.
 //
-// Everything else is refused, because it can keep an input value as is:
-// passthrough columns (stored from the group's first row undetached), user
+// Everything else is refused, because it can keep an input value as is: user
 // aggregates (an sfunc may return its argument as the state), DISTINCT
 // (seen-sets), ordered and ordered-set aggregates (collected rows), and the
 // sorted strategy (the current group's key spans rows). A Finalize node reads
 // a Gather, never a scan.
 func aggregateBorrowsScanRows(agg *optimizer.Aggregate) bool {
-	if scanBorrowDisabled || agg == nil || agg.Mode == optimizer.AggModeFinal || len(agg.Passthrough) > 0 ||
-		agg.Strategy == optimizer.AggStrategySorted {
+	if scanBorrowDisabled || agg == nil || agg.Mode == optimizer.AggModeFinal || agg.Strategy == optimizer.AggStrategySorted {
 		return false
 	}
+	return aggsKeepNoRow(agg)
+}
+
+func aggsKeepNoRow(agg *optimizer.Aggregate) bool {
 	for i := range agg.Aggs {
 		a := &agg.Aggs[i]
 		if a.UserAgg != nil || a.Distinct || a.WithinGroup || len(a.OrderBy) > 0 || len(a.WithinGroupOrderBy) > 0 {
@@ -42,10 +44,20 @@ func aggregateBorrowsScanRows(agg *optimizer.Aggregate) bool {
 		switch strings.ToLower(a.Name) {
 		case "count", "sum", "avg", "min", "max":
 		default:
-			return false
+			if !isVarianceAgg(a.Name) {
+				return false
+			}
 		}
 	}
 	return true
+}
+
+func isVarianceAgg(name string) bool {
+	switch strings.ToLower(name) {
+	case "var_pop", "var_samp", "variance", "stddev_pop", "stddev_samp", "stddev":
+		return true
+	}
+	return false
 }
 
 // aggregateBorrowsGatherRows reports whether agg reads each input row before
@@ -63,28 +75,53 @@ func aggregateBorrowsGatherRows(agg *optimizer.Aggregate) bool {
 	if scanBorrowDisabled || agg == nil || agg.Mode == optimizer.AggModeFinal {
 		return false
 	}
-	for i := range agg.Aggs {
-		a := &agg.Aggs[i]
-		if a.UserAgg != nil || a.Distinct || a.WithinGroup || len(a.OrderBy) > 0 || len(a.WithinGroupOrderBy) > 0 {
-			return false
-		}
-		switch strings.ToLower(a.Name) {
-		case "count", "sum", "avg", "min", "max":
-		default:
-			return false
-		}
-	}
-	return true
+	return aggsKeepNoRow(agg)
 }
 
-// markGatherMergeBorrow sets borrowOut on a Gather Merge that is op itself.
+// markGatherMergeBorrow sets borrowOut on a Gather Merge that is op itself, and
+// does the same for a foreign scan or a Merge Append, which can have a projection.
 func markGatherMergeBorrow(op Operator) {
 	if io, ok := op.(*instrumentedOp); ok {
 		op = io.inner
 	}
-	if gm, ok := op.(*gatherMergeOp); ok {
-		gm.borrowOut = true
+	switch o := op.(type) {
+	case *gatherMergeOp:
+		o.borrowOut = true
+	case *foreignScanOp: // its values are its own, too
+		o.borrowRows = true
+	case *projectOp:
+		if givesOwnValues(o.child) {
+			markGatherMergeBorrow(o.child)
+		}
+	case *setOp:
+		if o.mergesAll() && !scanBorrowDisabled {
+			o.mergeBorrow = max(o.mergeBorrow, mergeBorrowsRows)
+			markGatherMergeBorrow(o.left)
+			markGatherMergeBorrow(o.right)
+		}
 	}
+}
+
+// BorrowRows lets the scans under op, which is not open yet, return rows that are
+// valid only until the next one. The caller has to copy what it keeps
+// (TupleSlot.Materialize).
+func BorrowRows(op Operator) {
+	if it, ok := op.(*OpIterator); ok {
+		op = it.tree.borrowBelow(it.rootIdx)
+	}
+	markScanBorrowChain(op)
+}
+
+// givesOwnValues tells whether op is a foreign scan or a Merge Append.
+func givesOwnValues(op Operator) bool {
+	if io, ok := op.(*instrumentedOp); ok {
+		op = io.inner
+	}
+	if s, ok := op.(*setOp); ok {
+		return s.mergesAll()
+	}
+	_, ok := op.(*foreignScanOp)
+	return ok
 }
 
 // markScanBorrowChain hands the seq scan at the bottom of op the borrow
@@ -105,8 +142,8 @@ func markGatherMergeBorrow(op Operator) {
 //     probe row emits build rows only (PG's HJ_FILL_INNER_TUPLES).
 //
 // A parameterised nested loop (NestedLoopIndexJoin) passes its outer rows
-// through the same way. Anything else stops the descent, a Filter included
-// (its batch path reads ahead). A Gather ends it too, after marking its leader tree (see
+// through the same way. Anything else stops the descent, a Filter included.
+// A Gather ends it too, after marking its leader tree (see
 // gatherOp.borrowLeader).
 //
 // Besides a borrowing aggregate, two roots start a descent: a hash join's
@@ -136,9 +173,15 @@ func markScanBorrowChain(op Operator) {
 			// (M0122-0012 C21).
 			o.borrowRows = true
 			return
+		case *foreignScanOp:
+			// Only the row is reused, its values are memory of their own.
+			o.borrowRows = true
+			return
 		case *projectOp:
-			o.copyComputed = true
+			o.copyComputed, o.ownCells = true, false
 			op = o.child
+		case *opNodeOperator:
+			op = o.tree.borrowBelow(o.idx)
 		case *joinOp:
 			if o.plan != nil && o.plan.Algo == optimizer.JoinAlgoNestedLoop {
 				// The streaming nested loops (join_nl_stream.go, and
@@ -155,11 +198,18 @@ func markScanBorrowChain(op Operator) {
 				// The loop's own output passes up the same chain, so it is
 				// borrowed too: the joined pair is emitted from the reused
 				// buffer, not cloned per row (M0122-0012 slice 37).
-				o.nlOuterBorrowed = true
+				//
+				// A LATERAL inner side that computes something from the outer
+				// row is different: substr() of a borrowed value points into
+				// the scan's page without an ArenaID, and whoever keeps the
+				// joined row cannot see that. The loop then has its own copy
+				// of the outer row.
+				o.nlOuterBorrowed = !o.plan.Lateral || onlyScansTables(o.plan.Right)
 				o.nlEmitBorrowed = true
 				op = o.left
 				continue
 			}
+			o.replayBorrowed = true
 			op = joinBorrowProbeChild(o)
 		case *nestedLoopIndexJoinOp:
 			// The parameterised nested loop copies only the outer row's
@@ -182,25 +232,113 @@ func markScanBorrowChain(op Operator) {
 			// calls — it drains one branch, then the other — so both branches
 			// pass the borrow on (M0122-0012 slice 51; TPC-DS Q71's Parallel
 			// Append over three Parallel Hash Joins cloned every probe row).
-			// A Merge Append (nextMerge) holds each side's front row across
-			// calls, and the other set operations buffer, so they stop the
-			// walk.
-			if o.streaming && len(o.plan.MergeKeys) == 0 {
+			// A Merge Append (nextMerge) holds each side's front row, but asks
+			// that side again only when the row is used up. The other set
+			// operations buffer, so they stop the walk.
+			if o.mergesAll() {
+				o.mergeBorrow = mergeBorrowsCells
+			}
+			if o.streaming {
 				markScanBorrowChain(o.left)
 				markScanBorrowChain(o.right)
 			}
 			return
 		case *asyncAppendOp:
 			for _, m := range o.members {
-				if m.areq == nil {
-					markScanBorrowChain(m.op)
-				}
+				markScanBorrowChain(m.op) // a member is asked again only when its row is used up
 			}
 			return
 		default:
 			return
 		}
 	}
+}
+
+// readsJoinCells reports whether the rows of n can have cells of a join below
+// it. A hash join keeps the strings of its build side in memory that it gives
+// back when it is closed or built again, and that can be before the statement
+// ends: an Append closes each child at its end, a nested loop builds its inner
+// side once for every outer row. A value computed from such a cell can point
+// into it (ownComputedValue).
+func readsJoinCells(n optimizer.Node) bool {
+	switch p := n.(type) {
+	case *optimizer.Join, *optimizer.NestedLoopIndexJoin:
+		return true
+	case *optimizer.Project:
+		return readsJoinCells(p.Child)
+	case *optimizer.Filter:
+		return readsJoinCells(p.Child)
+	case *optimizer.Limit:
+		return readsJoinCells(p.Child)
+	case *optimizer.LockRows:
+		return readsJoinCells(p.Child)
+	case *optimizer.SubqueryScan:
+		return readsJoinCells(p.Child)
+	case *optimizer.ProjectSet:
+		return readsJoinCells(p.Child)
+	case *optimizer.DistinctOn:
+		return readsJoinCells(p.Child)
+	case *optimizer.Gather:
+		return readsJoinCells(p.Child)
+	case *optimizer.CTEDMLPrefix:
+		return readsJoinCells(p.Body)
+	case *optimizer.Result:
+		return p.Child != nil && readsJoinCells(p.Child)
+	case *optimizer.SetOp:
+		return readsJoinCells(p.Left) || readsJoinCells(p.Right)
+	}
+	return false
+}
+
+// onlyScansTables reports that the rows of n hold columns of tables and nothing that
+// was computed, so that none of them shares memory with a row n was opened for.
+func onlyScansTables(n optimizer.Node) bool {
+	switch p := n.(type) {
+	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.TidScan, *optimizer.ForeignScan:
+		return true
+	case *optimizer.Filter:
+		return onlyScansTables(p.Child)
+	case *optimizer.Materialize:
+		return onlyScansTables(p.Child)
+	case *optimizer.Memoize: // if not, what it keeps is computed from the join's copy
+		return onlyScansTables(p.Child)
+	case *optimizer.Project:
+		for _, t := range p.Targets {
+			if _, isColumn := t.(*optimizer.ColumnRef); !isColumn {
+				return false
+			}
+		}
+		return onlyScansTables(p.Child)
+	case *optimizer.Join:
+		return onlyScansTables(p.Left) && onlyScansTables(p.Right)
+	case *optimizer.NestedLoopIndexJoin:
+		return onlyScansTables(p.Outer) && onlyScansTables(p.Inner)
+	case *optimizer.SetOp:
+		return onlyScansTables(p.Left) && onlyScansTables(p.Right)
+	}
+	return false
+}
+
+// borrowBelow walks the slab's projections above idx's first operator as
+// markScanBorrowChain does, and returns that operator.
+func (tree *opTreeSlab) borrowBelow(idx int32) Operator {
+	for idx != noChild {
+		n := &tree.ops[idx]
+		switch s := n.state.(type) {
+		case *projectState:
+			s.copyComputed, s.ownCells = true, false
+			idx = n.childA
+		case *seqScanOp:
+			return s
+		case *joinOpState:
+			return s.op
+		case *opAdapterState:
+			return s.op
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 // joinBorrowBuildChild is the build-side child of a non-lateral hash join,

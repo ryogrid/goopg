@@ -127,8 +127,8 @@ func TestDefaultPartitionSecondLiveConflictStillRejected(t *testing.T) {
 	if !ok {
 		t.Fatalf("err type = %T, want *ExecError: %v", err, err)
 	}
-	if ee.Code != "42P16" {
-		t.Fatalf("SQLSTATE = %q, want 42P16: %v", ee.Code, ee)
+	if ee.Code != "42P17" {
+		t.Fatalf("SQLSTATE = %q, want 42P17: %v", ee.Code, ee)
 	}
 	if !strings.Contains(ee.Message, `existing default partition "t_dpc_def"`) {
 		t.Fatalf("message = %q, want it to name existing default partition t_dpc_def", ee.Message)

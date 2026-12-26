@@ -41,11 +41,11 @@ func TestExecDatabaseACLChangeReachesNonConnectedDatabase(t *testing.T) {
 	}
 
 	want := "{=Tc/postgres,postgres=CTc/postgres,r1=c/postgres}"
-	if got := cat.DatabaseACLText(otherOid); got != want {
+	if got := cat.ObjectACLText(catalog.ACLKey{OID: otherOid}); got != want {
 		t.Errorf("otherdb datacl = %q; want %q", got, want)
 	}
 	// The connected database must be untouched: the grant named otherdb.
-	if got := cat.DatabaseACLText(cat.DBOID()); got != "" {
+	if got := cat.ObjectACLText(catalog.ACLKey{OID: cat.DBOID()}); got != "" {
 		t.Errorf("connected database's datacl = %q; want it untouched (empty)", got)
 	}
 }
@@ -74,10 +74,10 @@ func TestExecDatabaseACLChangeAppliesToEveryNamedDatabase(t *testing.T) {
 		t.Fatalf("execDatabaseACLChange: %v", err)
 	}
 	want := "{=Tc/postgres,postgres=CTc/postgres,r1=c/postgres}"
-	if got := cat.DatabaseACLText(aOid); got != want {
+	if got := cat.ObjectACLText(catalog.ACLKey{OID: aOid}); got != want {
 		t.Errorf("dba datacl = %q; want %q", got, want)
 	}
-	if got := cat.DatabaseACLText(bOid); got != want {
+	if got := cat.ObjectACLText(catalog.ACLKey{OID: bOid}); got != want {
 		t.Errorf("dbb datacl = %q; want %q", got, want)
 	}
 }
@@ -117,7 +117,7 @@ func TestExecDatabaseACLChangeUnknownDatabaseErrors(t *testing.T) {
 	if want := `database "nosuchdb" does not exist`; ee.Message != want {
 		t.Errorf("message = %q; want %q", ee.Message, want)
 	}
-	if got := cat.DatabaseACLText(goodOid); got != "" {
+	if got := cat.ObjectACLText(catalog.ACLKey{OID: goodOid}); got != "" {
 		t.Errorf("dbgood datacl = %q; want it untouched — the statement errored", got)
 	}
 }
@@ -153,7 +153,7 @@ func TestExecDatabaseACLChangeRevokeReachesNonConnectedDatabase(t *testing.T) {
 		t.Fatalf("REVOKE: %v", err)
 	}
 	want := "{=Tc/postgres,postgres=CTc/postgres}"
-	if got := cat.DatabaseACLText(otherOid); got != want {
+	if got := cat.ObjectACLText(catalog.ACLKey{OID: otherOid}); got != want {
 		t.Errorf("otherdb datacl after REVOKE = %q; want %q", got, want)
 	}
 }

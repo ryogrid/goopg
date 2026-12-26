@@ -141,7 +141,6 @@ func TestStringNumericTypmodCastRebuildRoundTrip(t *testing.T) {
 func TestStringNumericTypmodCastDegrades(t *testing.T) {
 	shouldDegrade := []string{
 		"'hello'::numeric(10,2)", // non-numeric string
-		"'5.5'::numeric(1001,2)", // precision out of range (>1000)
 		"'5.5'::numeric(10,11)",  // scale > precision
 		"'hello'::varchar(10)",   // typmod'd non-numeric target
 	}

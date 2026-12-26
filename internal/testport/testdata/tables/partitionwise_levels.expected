@@ -1,0 +1,372 @@
+-- Partitions that are partitioned themselves are joined and grouped level by level.
+SET enable_partitionwise_join = on;
+SET
+SET enable_partitionwise_aggregate = on;
+SET
+SET max_parallel_workers_per_gather = 0;
+SET
+CREATE TABLE l1 (t text, d int, v int, w numeric) PARTITION BY LIST (t);
+CREATE TABLE
+CREATE TABLE l1a PARTITION OF l1 FOR VALUES IN ('a') PARTITION BY RANGE (d);
+CREATE TABLE
+CREATE TABLE l1a1 PARTITION OF l1a FOR VALUES FROM (0) TO (50);
+CREATE TABLE
+CREATE TABLE l1a2 (w numeric, v int, t text, d int);
+CREATE TABLE
+ALTER TABLE l1a ATTACH PARTITION l1a2 FOR VALUES FROM (50) TO (100);
+ALTER TABLE
+CREATE TABLE l1b (d int, w numeric, t text, v int) PARTITION BY RANGE (d);
+CREATE TABLE
+CREATE TABLE l1b1 PARTITION OF l1b FOR VALUES FROM (0) TO (50);
+CREATE TABLE
+CREATE TABLE l1b2 PARTITION OF l1b FOR VALUES FROM (50) TO (100);
+CREATE TABLE
+ALTER TABLE l1 ATTACH PARTITION l1b FOR VALUES IN ('b');
+ALTER TABLE
+CREATE TABLE l1c PARTITION OF l1 FOR VALUES IN ('c');
+CREATE TABLE
+CREATE TABLE l2 (d int, t text, x int) PARTITION BY LIST (t);
+CREATE TABLE
+CREATE TABLE l2a PARTITION OF l2 FOR VALUES IN ('a') PARTITION BY RANGE (d);
+CREATE TABLE
+CREATE TABLE l2a1 PARTITION OF l2a FOR VALUES FROM (0) TO (50);
+CREATE TABLE
+CREATE TABLE l2a2 PARTITION OF l2a FOR VALUES FROM (50) TO (100);
+CREATE TABLE
+CREATE TABLE l2b PARTITION OF l2 FOR VALUES IN ('b') PARTITION BY RANGE (d);
+CREATE TABLE
+CREATE TABLE l2b1 PARTITION OF l2b FOR VALUES FROM (0) TO (50);
+CREATE TABLE
+CREATE TABLE l2b2 PARTITION OF l2b FOR VALUES FROM (50) TO (100);
+CREATE TABLE
+CREATE TABLE l2c PARTITION OF l2 FOR VALUES IN ('c');
+CREATE TABLE
+INSERT INTO l1 SELECT substr('abc', i % 3 + 1, 1), i % 100, i, i / 4.0 FROM generate_series(0, 2999) i;
+INSERT 0 3000
+INSERT INTO l2 SELECT i % 100, substr('abc', i % 3 + 1, 1), i FROM generate_series(0, 299) i WHERE i % 5 > 0;
+INSERT 0 240
+ANALYZE l1;
+ANALYZE
+ANALYZE l2;
+ANALYZE
+-- Both keys: down to the lowest partitions.
+EXPLAIN (COSTS OFF) SELECT v, x FROM l1 JOIN l2 ON l1.t = l2.t AND l1.d = l2.d;
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Append
+   ->  Hash Join
+         Hash Cond: ((l1_1.t = l2_1.t) AND (l1_1.d = l2_1.d))
+         ->  Seq Scan on l1a1 l1_1
+         ->  Hash
+               ->  Seq Scan on l2a1 l2_1
+   ->  Hash Join
+         Hash Cond: ((l1_2.t = l2_2.t) AND (l1_2.d = l2_2.d))
+         ->  Seq Scan on l1a2 l1_2
+         ->  Hash
+               ->  Seq Scan on l2a2 l2_2
+   ->  Hash Join
+         Hash Cond: ((l1_3.t = l2_3.t) AND (l1_3.d = l2_3.d))
+         ->  Seq Scan on l1b1 l1_3
+         ->  Hash
+               ->  Seq Scan on l2b1 l2_3
+   ->  Hash Join
+         Hash Cond: ((l1_4.t = l2_4.t) AND (l1_4.d = l2_4.d))
+         ->  Seq Scan on l1b2 l1_4
+         ->  Hash
+               ->  Seq Scan on l2b2 l2_4
+   ->  Hash Join
+         Hash Cond: ((l1_5.t = l2_5.t) AND (l1_5.d = l2_5.d))
+         ->  Seq Scan on l1c l1_5
+         ->  Hash
+               ->  Seq Scan on l2c l2_5
+(26 rows)
+
+SELECT count(*), sum(v), sum(x), sum(w) FROM l1 JOIN l2 ON l1.t = l2.t AND l1.d = l2.d;
+ count |   sum   |  sum   |             sum             
+-------+---------+--------+-----------------------------
+  2400 | 3600000 | 360000 | 900000.00000000000000000000
+(1 row)
+
+SELECT count(*), sum(v), sum(x), sum(w) FROM l1 JOIN l2 USING (t, d);
+ count |   sum   |  sum   |             sum             
+-------+---------+--------+-----------------------------
+  2400 | 3600000 | 360000 | 900000.00000000000000000000
+(1 row)
+
+SELECT count(*), sum(v), count(x) FROM l1 LEFT JOIN l2 USING (t, d);
+ count |   sum   | count 
+-------+---------+-------
+  3000 | 4498500 |  2400
+(1 row)
+
+SELECT count(*), sum(v), count(x) FROM l1 FULL JOIN l2 ON l1.t = l2.t AND l1.d = l2.d AND v < 90;
+ count |   sum   | count 
+-------+---------+-------
+  3168 | 4498500 |   240
+(1 row)
+
+SELECT count(*), sum(v) FROM l1 WHERE EXISTS (SELECT 1 FROM l2 WHERE l1.t = l2.t AND l1.d = l2.d);
+ count |   sum   
+-------+---------
+  2400 | 3600000
+(1 row)
+
+SELECT count(*), sum(v) FROM l1 WHERE NOT EXISTS (SELECT 1 FROM l2 WHERE l1.t = l2.t AND l1.d = l2.d);
+ count |  sum   
+-------+--------
+   600 | 898500
+(1 row)
+
+-- One key: the partitions of the first level.
+SELECT count(*), sum(v), sum(x) FROM l1 JOIN l2 ON l1.t = l2.t AND l1.v = l2.x;
+ count |  sum  |  sum  
+-------+-------+-------
+   240 | 36000 | 36000
+(1 row)
+
+SELECT t, d, v, x FROM l1 JOIN l2 USING (t, d) WHERE v < 12 ORDER BY v, x;
+ t | d  | v  | x  
+---+----+----+----
+ b |  1 |  1 |  1
+ c |  2 |  2 |  2
+ a |  3 |  3 |  3
+ b |  4 |  4 |  4
+ a |  6 |  6 |  6
+ b |  7 |  7 |  7
+ c |  8 |  8 |  8
+ a |  9 |  9 |  9
+ c | 11 | 11 | 11
+(9 rows)
+
+SELECT l1.*, l2.* FROM l1 JOIN l2 USING (t, d) WHERE v BETWEEN 50 AND 56 ORDER BY v, x;
+ t | d  | v  |          w          | d  | t | x  
+---+----+----+---------------------+----+---+----
+ a | 51 | 51 | 12.7500000000000000 | 51 | a | 51
+ b | 52 | 52 | 13.0000000000000000 | 52 | b | 52
+ c | 53 | 53 | 13.2500000000000000 | 53 | c | 53
+ a | 54 | 54 | 13.5000000000000000 | 54 | a | 54
+ c | 56 | 56 | 14.0000000000000000 | 56 | c | 56
+(5 rows)
+
+-- A constant for one of the keys: no clause compares the two columns then.
+CREATE TABLE h1 (a int, b int, v int) PARTITION BY HASH (a, b);
+CREATE TABLE
+CREATE TABLE h1_0 PARTITION OF h1 FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE
+CREATE TABLE h1_1 PARTITION OF h1 FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+CREATE TABLE
+CREATE TABLE h2 (b int, a int, w int) PARTITION BY HASH (a, b);
+CREATE TABLE
+CREATE TABLE h2_0 PARTITION OF h2 FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE
+CREATE TABLE h2_1 PARTITION OF h2 FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+CREATE TABLE
+INSERT INTO h1 SELECT i % 5, i, i FROM generate_series(1, 400) i;
+INSERT 0 400
+INSERT INTO h2 SELECT i, i % 5, -i FROM generate_series(1, 400) i;
+INSERT 0 400
+ANALYZE h1;
+ANALYZE
+ANALYZE h2;
+ANALYZE
+EXPLAIN (COSTS OFF) SELECT h1.a, h1.b, v, w FROM h1 JOIN h2 ON h1.a = h2.a AND h1.b = h2.b WHERE h1.a = 3;
+               QUERY PLAN                
+-----------------------------------------
+ Append
+   ->  Hash Join
+         Hash Cond: (h1_1.b = h2_1.b)
+         ->  Seq Scan on h1_0 h1_1
+               Filter: (a = 3)
+         ->  Hash
+               ->  Seq Scan on h2_0 h2_1
+                     Filter: (a = 3)
+   ->  Hash Join
+         Hash Cond: (h1_2.b = h2_2.b)
+         ->  Seq Scan on h1_1 h1_2
+               Filter: (a = 3)
+         ->  Hash
+               ->  Seq Scan on h2_1 h2_2
+                     Filter: (a = 3)
+(15 rows)
+
+SELECT count(*), sum(v), sum(w) FROM h1 JOIN h2 ON h1.a = h2.a AND h1.b = h2.b WHERE h1.a = 3;
+ count |  sum  |  sum   
+-------+-------+--------
+    80 | 16040 | -16040
+(1 row)
+
+SELECT count(*), sum(v), sum(w) FROM h1 JOIN h2 ON h1.b = h2.b WHERE h1.a = 3 AND h2.a = 4;
+ count | sum | sum 
+-------+-----+-----
+     0 |     |    
+(1 row)
+
+-- Groups: whole where the key is there, partial below.
+EXPLAIN (COSTS OFF) SELECT t, d, count(*), sum(v) FROM l1 GROUP BY t, d;
+            QUERY PLAN             
+-----------------------------------
+ Append
+   ->  HashAggregate
+         Group Key: l1.t, l1.d
+         ->  Seq Scan on l1a1 l1
+   ->  HashAggregate
+         Group Key: l1_1.t, l1_1.d
+         ->  Seq Scan on l1a2 l1_1
+   ->  HashAggregate
+         Group Key: l1_2.t, l1_2.d
+         ->  Seq Scan on l1b1 l1_2
+   ->  HashAggregate
+         Group Key: l1_3.t, l1_3.d
+         ->  Seq Scan on l1b2 l1_3
+   ->  HashAggregate
+         Group Key: l1_4.t, l1_4.d
+         ->  Seq Scan on l1c l1_4
+(16 rows)
+
+EXPLAIN (COSTS OFF) SELECT t, count(*), sum(v) FROM l1 GROUP BY t;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Append
+   ->  Finalize GroupAggregate
+         Group Key: l1_1.t
+         ->  Sort
+               Sort Key: l1_1.t
+               ->  Append
+                     ->  Partial HashAggregate
+                           Group Key: l1_1.t
+                           ->  Seq Scan on l1a1 l1_1
+                     ->  Partial HashAggregate
+                           Group Key: l1_2.t
+                           ->  Seq Scan on l1a2 l1_2
+   ->  Finalize GroupAggregate
+         Group Key: l1_4.t
+         ->  Sort
+               Sort Key: l1_4.t
+               ->  Append
+                     ->  Partial HashAggregate
+                           Group Key: l1_4.t
+                           ->  Seq Scan on l1b1 l1_4
+                     ->  Partial HashAggregate
+                           Group Key: l1_5.t
+                           ->  Seq Scan on l1b2 l1_5
+   ->  HashAggregate
+         Group Key: l1_6.t
+         ->  Seq Scan on l1c l1_6
+(26 rows)
+
+SELECT t, count(*), sum(v), sum(w), avg(w), min(v), max(d) FROM l1 GROUP BY t ORDER BY t;
+ t | count |   sum   |             sum             |           avg            | min | max 
+---+-------+---------+-----------------------------+--------------------------+-----+-----
+ a |  1000 | 1498500 | 374625.00000000000000000000 | 374.62500000000000000000 |   0 |  99
+ b |  1000 | 1499500 | 374875.00000000000000000000 | 374.87500000000000000000 |   1 |  99
+ c |  1000 | 1500500 | 375125.00000000000000000000 | 375.12500000000000000000 |   2 |  99
+(3 rows)
+
+SELECT t, d, count(*), sum(v), avg(w) FROM l1 GROUP BY t, d HAVING sum(v) > 29500 ORDER BY t, d;
+ t | d | count | sum | avg 
+---+---+-------+-----+-----
+(0 rows)
+
+SELECT d, count(*), sum(v), sum(w) FROM l1 GROUP BY d ORDER BY d DESC LIMIT 4;
+ d  | count |  sum  |          sum           
+----+-------+-------+------------------------
+ 99 |    30 | 46470 | 11617.5000000000000000
+ 98 |    30 | 46440 | 11610.0000000000000000
+ 97 |    30 | 46410 | 11602.5000000000000000
+ 96 |    30 | 46380 | 11595.0000000000000000
+(4 rows)
+
+SELECT count(*), sum(v), sum(w), max(t) FROM l1;
+ count |   sum   |             sum              | max 
+-------+---------+------------------------------+-----
+  3000 | 4498500 | 1124625.00000000000000000000 | c
+(1 row)
+
+SELECT t, count(*), sum(x), sum(w) FROM l1 JOIN l2 USING (t, d) GROUP BY t ORDER BY t;
+ t | count |  sum   |             sum             
+---+-------+--------+-----------------------------
+ a |   800 | 120000 | 300000.00000000000000000000
+ b |   800 | 119000 | 299750.00000000000000000000
+ c |   800 | 121000 | 300250.00000000000000000000
+(3 rows)
+
+SELECT t, d, count(*), sum(x) FROM l1 JOIN l2 USING (t, d) GROUP BY t, d ORDER BY 4 DESC, 1, 2 LIMIT 5;
+ t | d  | count | sum  
+---+----+-------+------
+ c | 99 |    10 | 2990
+ b | 98 |    10 | 2980
+ a | 97 |    10 | 2970
+ c | 96 |    10 | 2960
+ a | 94 |    10 | 2940
+(5 rows)
+
+SELECT t, tableoid::regclass, count(*) FROM l1 GROUP BY 1, 2 ORDER BY 1, 2;
+ t | tableoid | count 
+---+----------+-------
+ a | l1a1     |   500
+ a | l1a2     |   500
+ b | l1b1     |   500
+ b | l1b2     |   500
+ c | l1c      |  1000
+(5 rows)
+
+SELECT DISTINCT t FROM l1 ORDER BY 1;
+ t 
+---
+ a
+ b
+ c
+(3 rows)
+
+-- One partition, or one of a level, is left.
+SELECT t, count(*), sum(v) FROM l1 WHERE t = 'b' GROUP BY t;
+ t | count |   sum   
+---+-------+---------
+ b |  1000 | 1499500
+(1 row)
+
+SELECT t, d, count(*) FROM l1 WHERE t = 'b' AND d > 97 GROUP BY t, d ORDER BY d;
+ t | d  | count 
+---+----+-------
+ b | 98 |    10
+ b | 99 |    10
+(2 rows)
+
+SELECT count(*), sum(x) FROM l1 JOIN l2 USING (t, d) WHERE t = 'a' AND d < 40;
+ count |  sum  
+-------+-------
+   320 | 38400
+(1 row)
+
+SELECT count(*), sum(x) FROM l1 JOIN l2 USING (t, d) WHERE t = 'a' AND d = 60;
+ count | sum 
+-------+-----
+     0 |    
+(1 row)
+
+SELECT count(*), sum(x) FROM l1 JOIN l2 USING (t, d) WHERE t = 'zz';
+ count | sum 
+-------+-----
+     0 |    
+(1 row)
+
+UPDATE l1 SET v = v + 1000 FROM l2 WHERE l1.t = l2.t AND l1.d = l2.d AND x < 20;
+UPDATE 160
+SELECT count(*), sum(v) FROM l1;
+ count |   sum   
+-------+---------
+  3000 | 4658500
+(1 row)
+
+DELETE FROM l1 USING l2 WHERE l1.t = l2.t AND l1.d = l2.d AND x > 150;
+DELETE 1200
+SELECT t, count(*), sum(v) FROM l1 GROUP BY t ORDER BY t;
+ t | count |  sum   
+---+-------+--------
+ a |   600 | 918500
+ b |   600 | 930000
+ c |   600 | 920000
+(3 rows)
+
+DROP TABLE l1, l2, h1, h2;
+DROP TABLE

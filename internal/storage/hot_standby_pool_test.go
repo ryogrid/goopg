@@ -63,3 +63,49 @@ func TestHotStandbyPoolFollowsReplay(t *testing.T) {
 	}
 	pool.Unpin(s)
 }
+
+// TestHotStandbyPoolDropsTruncatedPages: a page that was read before replay cut
+// its block off must not be served once the block exists again.
+func TestHotStandbyPoolDropsTruncatedPages(t *testing.T) {
+	mgr := NewManager(ManagerConfig{DataDir: t.TempDir()})
+	defer mgr.Close()
+	pool, err := NewPool(mgr, PoolConfig{Slots: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.OnForkTruncated = pool.ReplayTruncated
+	pool.SetHotStandby(true)
+	rel := RelFileNode{DBOid: 1, RelOid: 20000, Fork: MainFork}
+	if err := mgr.CreateFile(rel); err != nil {
+		t.Fatal(err)
+	}
+	page := make(Page, BlockSize)
+	if err := InitPage(page); err != nil {
+		t.Fatal(err)
+	}
+	read := func(blk BlockNumber) byte {
+		t.Helper()
+		s, err := pool.Pin(BufferTag{Rel: rel, Block: blk})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Unpin(s)
+		return s.Page()[BlockSize-1]
+	}
+	page[BlockSize-1] = 1
+	if _, err := mgr.ExtendBatch(rel, page, 2); err != nil {
+		t.Fatal(err)
+	}
+	read(0)
+	read(1)
+	if err := mgr.TruncateRelationTo(rel, 1); err != nil {
+		t.Fatal(err)
+	}
+	page[BlockSize-1] = 2
+	if _, err := mgr.Extend(rel, page); err != nil {
+		t.Fatal(err)
+	}
+	if a, b := read(0), read(1); a != 1 || b != 2 {
+		t.Errorf("the pages are %d and %d, want 1 and 2", a, b)
+	}
+}

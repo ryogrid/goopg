@@ -7,6 +7,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -879,7 +880,7 @@ func TestPgBuildBtreeBulkLoadTwoLeafLayoutMatchesPG18(t *testing.T) {
 
 
 // TestPgBuildBtreeLeafHighKeyMatchesPGPivotEncoding pins the exact byte
-// layout `pgBuildBtreeLeafHighKey` produces against a known data tuple,
+// layout `executor.SysBtreePivot` produces against a known data tuple,
 // guarding the invariants that PG's `_bt_check_natts` (nbtutils.c:4163)
 // requires for V4 heapkeyspace leaf P_HIKEY entries:
 //
@@ -900,7 +901,8 @@ func TestPgBuildBtreeLeafHighKeyMatchesPGPivotEncoding(t *testing.T) {
 	// must be non-zero so we can verify they're treated as don't-care bytes
 	// by the pivot transform (they sit in ip_blkid which pivots ignore).
 	src := pgBuildIndexTupleOidInt2Key(0x4242 /* heapBlk */, 0xBEEF /* heapOff */, 12345 /* oid */, 7 /* int2 */)
-	hi := pgBuildBtreeLeafHighKey(src, 2)
+	left := pgBuildIndexTupleOidInt2Key(0x4242, 1, 12345, 6)
+	hi := executor.SysBtreePivot(left, src, 2)
 
 	if len(hi) != len(src) {
 		t.Fatalf("output size = %d, want %d (size must be preserved)", len(hi), len(src))
@@ -932,7 +934,7 @@ func TestPgBuildBtreeLeafHighKeyMatchesPGPivotEncoding(t *testing.T) {
 		}
 	}
 
-	// Verify the source tuple itself is unmodified — `pgBuildBtreeLeafHighKey`
+	// Verify the source tuple itself is unmodified — `executor.SysBtreePivot`
 	// must allocate a new buffer (the caller passes a tuple that is also
 	// stored on the same leaf as a data tuple; mutating it would corrupt the
 	// leaf's data area).

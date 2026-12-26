@@ -19,7 +19,6 @@ package optimizer
 // (`createAggPlan`, createplansimple.go).
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -104,6 +103,11 @@ func createGroupingPaths(u *upperRels, aggNode *Aggregate, having Expr, cat cata
 	// when the rel carries rows.
 	if sr := searchedJoinInputRelOf(child); sr != nil && sr.Rows > 0 {
 		seed.Rows = sr.Rows
+		// The rows of the path: an Append of joins of partitions has those of
+		// its members, which are not the estimate of the rel.
+		if pc := upperInputPathCost(child); pc.CostSet && pc.PlanRows > 0 {
+			seed.Rows = pc.PlanRows
+		}
 	}
 
 	// M0146-0005u: `input_rel->cheapest_total_path` (planner.c:7122 — the
@@ -152,6 +156,17 @@ func createGroupingPaths(u *upperRels, aggNode *Aggregate, having Expr, cat cata
 	if best == nil {
 		return nil, errCouldNotImplementGroupBy()
 	}
+	var whole Node
+	partitionwise, filtered, err := addPartitionwiseGroupingPaths(grouped, aggNode, having, cat, cp, ps, tupleFraction)
+	if err != nil {
+		return nil, err
+	}
+	if partitionwise != nil && !filtered {
+		best = partitionwise
+	} else if partitionwise != nil {
+		// aggNode still gets the best plan without: an ORDER BY may bring it back.
+		whole, _ = createPlanNode(partitionwise)
+	}
 	node, _ := createPlanNode(best)
 	built, ok := node.(*Aggregate)
 	if !ok || built == nil {
@@ -174,6 +189,9 @@ func createGroupingPaths(u *upperRels, aggNode *Aggregate, having Expr, cat cata
 	// search, which offers a derived leaf over this aggregate the rel's other
 	// surviving paths (set_subquery_pathlist).
 	recordGroupedRel(cat, aggNode, grouped, best)
+	if whole != nil {
+		return whole, nil
+	}
 	return aggNode, nil
 }
 
@@ -496,6 +514,22 @@ func bestCoveringAggSet(grouppathkeys []PathKey, candidates [][]PathKey) ([]Path
 	return bestpathkeys, bestaggs
 }
 
+// addPresortedPlainAggPaths adds an aggregate without groups over each path of the
+// input that comes in the order want of its sorted aggregates, or in a part of it
+// (add_paths_to_grouping_rel, make_ordered_path).
+func addPresortedPlainAggPaths(grouped *RelOptInfo, aggNode *Aggregate, child Node, want []PathKey, inputRows float64, inWidth int, cp costParams, split aggSplit) {
+	for _, in := range presortedInputs(grouped, child, want, inputRows, cp) {
+		spec := *aggNode
+		addAggPath(grouped, &Path{
+			Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &spec,
+			Rel: grouped, Rows: 1, DisabledNodes: in.DisabledNodes,
+			Cost: costAggNode(cp, &spec, AggStrategyHashed, inputRows, in.Cost.Startup, in.Cost.Total,
+				0, 1, inWidth, aggClauseCosts(cp, &spec, split)),
+			Pathkeys: in.Pathkeys, Children: []*Path{in},
+		}, groupAggSearchProducer)
+	}
+}
+
 // groupKeysSortKeys is one SortKey per group expression, in the order and
 // direction a plain sorted aggregate consumes: PG's processed_groupClause
 // (Aggregate.GroupClause, groupclause.go — ORDER BY's prefix first, each key
@@ -597,7 +631,7 @@ func aggInputPGWidth(child Node, agg *Aggregate) int {
 	for _, c := range cols {
 		// stawidth is an int32 in pg_statistic; ANALYZE truncates its
 		// average the same way.
-		if sw := int(stawidths[strings.ToLower(c.Name)]); sw > 0 {
+		if sw := int(stawidths[c.Name]); sw > 0 {
 			w += sw
 			continue
 		}
@@ -660,6 +694,10 @@ func inputPathParallelSafe(grouped *RelOptInfo, n Node) bool {
 }
 
 func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child Node, cat catalog.Catalog, cp costParams, ps PlannerSettings) {
+	split := aggSplitSimple
+	if aggNode.Mode == AggModePartial {
+		split = aggSplitInitialSerial
+	}
 	inputRows := seed.Rows
 	inputStartup, inputTotal := seed.Cost.Startup, seed.Cost.Total
 	numGroups := grouped.Rows
@@ -724,7 +762,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 			wantKeys := pathkeysForSortKeys(presortedKeys)
 			var seedUseful *pathkeyUsefulness
 			if sr := searchedJoinInputRelOf(child); sr != nil {
-				seedUseful = sr.usefulKeys
+				seedUseful = searchedClassesOf(child, sr)
 			}
 			if seedKeys := inputNodePathkeys(child); len(seedKeys) > 0 &&
 				func() bool { c, _ := seedUseful.countContainedIn(seedKeys, wantKeys); return c }() {
@@ -755,10 +793,13 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 		addAggPath(grouped, &Path{
 			Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &plainSpec,
 			Rel: grouped, Rows: 1,
-			Cost: costAggClause(cp, AggStrategyHashed, inputRows, plainStartup, plainTotal,
-				0, 1, len(plainSpec.Aggs), inWidth, aggClauseCosts(cp, &plainSpec, aggSplitSimple)),
+			Cost: costAggNode(cp, &plainSpec, AggStrategyHashed, inputRows, plainStartup, plainTotal,
+				0, 1, inWidth, aggClauseCosts(cp, &plainSpec, split)),
 			Pathkeys: input.Pathkeys, Children: []*Path{input},
 		}, producer)
+		if presorted {
+			addPresortedPlainAggPaths(grouped, aggNode, child, pathkeysForSortKeys(presortedKeys), inputRows, inWidth, cp, split)
+		}
 		return
 	}
 
@@ -824,7 +865,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 			// cheapest input: none, an Incremental Sort, or a Sort.
 			var seedUseful *pathkeyUsefulness
 			if sr := searchedJoinInputRelOf(child); sr != nil {
-				seedUseful = sr.usefulKeys
+				seedUseful = searchedClassesOf(child, sr)
 			}
 			// M0148-0001e: get_useful_group_keys_orderings (pathkeys.c) — the
 			// written order, plus the keys reordered to the input's pathkeys
@@ -844,7 +885,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 						Kind: PathAgg, AggStrategy: AggStrategySorted, Agg: &presortedSpec,
 						Rel: grouped, Rows: numGroups,
 						Cost: costAggClause(cp, AggStrategySorted, inputRows, sorted.Cost.Startup, sorted.Cost.Total,
-							len(presortedSpec.GroupExprs), numGroups, len(presortedSpec.Aggs), inWidth, aggClauseCosts(cp, &presortedSpec, aggSplitSimple)),
+							len(presortedSpec.GroupExprs), numGroups, len(presortedSpec.Aggs), inWidth, aggClauseCosts(cp, &presortedSpec, split)),
 						// M0146-0189: the group keys' pathkeys, as every other
 						// grouping arm files (the sort and search-candidate arms,
 						// the partial split). The seed's own keys name the same
@@ -885,18 +926,19 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 						Kind: PathAgg, AggStrategy: AggStrategySorted, Agg: &sortSpec,
 						Rel: grouped, Rows: numGroups,
 						Cost: costAggClause(cp, AggStrategySorted, inputRows, sortedInput.Cost.Startup, sortedInput.Cost.Total,
-							len(sortSpec.GroupExprs), numGroups, len(sortSpec.Aggs), inWidth, aggClauseCosts(cp, &sortSpec, aggSplitSimple)),
+							len(sortSpec.GroupExprs), numGroups, len(sortSpec.Aggs), inWidth, aggClauseCosts(cp, &sortSpec, split)),
 						Pathkeys: sortedInput.Pathkeys, Children: []*Path{sortedInput},
 					}, groupAggSortedProducer)
 				}
 			}
 			if sr := searchedJoinInputRelOf(child); sr != nil {
+				classes := searchedClassesOf(child, sr)
 				candKeys := validatedSearchCandidateKeys(sr.Pathlist, child.Output())
 				for i, cand := range sr.Pathlist {
 					if i >= len(candKeys) {
 						continue
 					}
-					for _, ord := range groupKeyOrderings(sr.usefulKeys, candKeys[i], keys, groupKeyPositions(aggNode), cp, ps, aggNode.GroupExprs) {
+					for _, ord := range groupKeyOrderings(classes, candKeys[i], keys, groupKeyPositions(aggNode), cp, ps, aggNode.GroupExprs) {
 						groupPathkeys := pathkeysForSortKeys(ord.keys)
 						// make_ordered_path: a presorted runner-up feeds the
 						// aggregate as-is, a partially presorted one through an
@@ -907,7 +949,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 						// classes, as PG's canonical pathkeys compare — Q64's
 						// input ordered on cs_item_sk is presorted for the
 						// group key i_item_sk the join equates it with.
-						contained, nCommon := sr.usefulKeys.countContainedIn(candKeys[i], groupPathkeys)
+						contained, nCommon := classes.countContainedIn(candKeys[i], groupPathkeys)
 						if !contained && (nCommon == 0 || !cp.enableIncrementalSort) {
 							continue
 						}
@@ -917,7 +959,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 						}
 						cs := newPrebuiltPath(grouped, cNode)
 						cs.ParallelSafe = grouped.ParallelSafeForPath() && cand.ParallelSafe
-						cs.Rows = inputRows
+						cs.Rows = cand.Rows
 						cs.Cost = cand.Cost
 						cs.Pathkeys = candKeys[i]
 						in := cs
@@ -932,8 +974,8 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 						addAggPath(grouped, &Path{
 							Kind: PathAgg, AggStrategy: AggStrategySorted, Agg: &candSpec,
 							Rel: grouped, Rows: numGroups,
-							Cost: costAggClause(cp, AggStrategySorted, inputRows, in.Cost.Startup, in.Cost.Total,
-								len(candSpec.GroupExprs), numGroups, len(candSpec.Aggs), inWidth, aggClauseCosts(cp, &candSpec, aggSplitSimple)),
+							Cost: costAggClause(cp, AggStrategySorted, cs.Rows, in.Cost.Startup, in.Cost.Total,
+								len(candSpec.GroupExprs), numGroups, len(candSpec.Aggs), inWidth, aggClauseCosts(cp, &candSpec, split)),
 							Pathkeys: groupPathkeys, Children: []*Path{in},
 						}, groupAggSearchProducer)
 					}
@@ -950,7 +992,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 					Rel: grouped, Rows: numGroups,
 					DisabledNodes: ma.DisabledNodes,
 					Cost: costAggClause(cp, AggStrategySorted, inputRows, ma.Cost.Startup, ma.Cost.Total,
-						len(maSpec.GroupExprs), numGroups, len(maSpec.Aggs), inWidth, aggClauseCosts(cp, &maSpec, aggSplitSimple)),
+						len(maSpec.GroupExprs), numGroups, len(maSpec.Aggs), inWidth, aggClauseCosts(cp, &maSpec, split)),
 					Pathkeys: pathkeysForSortKeys(keys), Children: []*Path{ma},
 				}, groupAggMergeProducer)
 			}
@@ -978,7 +1020,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 					Kind: PathAgg, AggStrategy: AggStrategySorted, Agg: idxSpec,
 					Rel: grouped, Rows: numGroups,
 					Cost: costAggClause(cp, AggStrategySorted, inputRows, idxSeed.Cost.Startup, idxSeed.Cost.Total,
-						len(idxSpec.GroupExprs), numGroups, len(idxSpec.Aggs), idxWidth, aggClauseCosts(cp, idxSpec, aggSplitSimple)),
+						len(idxSpec.GroupExprs), numGroups, len(idxSpec.Aggs), idxWidth, aggClauseCosts(cp, idxSpec, split)),
 					Pathkeys: pathkeysForSortKeys(keys), Children: []*Path{idxSeed},
 				}, groupAggSortedIdxProducer)
 			}
@@ -1100,7 +1142,7 @@ func addGroupingPaths(grouped *RelOptInfo, seed *Path, aggNode *Aggregate, child
 		// R47 slice 1: per-candidate spec clone (see PLAIN arm).
 		hashSpec := *aggNode
 		hashCost := costAggClause(cp, AggStrategyHashed, inputRows, inputStartup, inputTotal,
-			len(hashSpec.GroupExprs), numGroups, len(hashSpec.Aggs), inWidth, aggClauseCosts(cp, &hashSpec, aggSplitSimple))
+			len(hashSpec.GroupExprs), numGroups, len(hashSpec.Aggs), inWidth, aggClauseCosts(cp, &hashSpec, split))
 		if aggNode.GroupingSets != nil {
 			if c, ok := groupingSetsHashedCost(cp, &hashSpec, inputRows, inputStartup, inputTotal, inWidth); ok {
 				hashCost = c
@@ -1145,7 +1187,7 @@ func groupingSetsHashTooBig(cp costParams, a *Aggregate, seed *Path, numGroups f
 	if _, ok := rollupSortKeys(a); !ok {
 		return false
 	}
-	size := hashAggEntrySize(len(a.Aggs), float64(pathWidth(seed))) * numGroups
+	size := aggClauseCosts(cp, a, aggSplitSimple).hashEntrySize(len(a.Aggs), float64(pathWidth(seed))) * numGroups
 	return size > float64(cp.workMem)
 }
 
@@ -1172,7 +1214,7 @@ func groupingSetsHashedCost(cp costParams, a *Aggregate, inputRows, inputStartup
 	if !ok {
 		return Cost{}, false
 	}
-	nAggs := len(a.Aggs)
+	nAggs, ac := len(a.Aggs), aggClauseCosts(cp, a, aggSplitSimple)
 	empty := 0
 	for _, set := range a.GroupingSets {
 		if len(set) == 0 {
@@ -1188,19 +1230,19 @@ func groupingSetsHashedCost(cp costParams, a *Aggregate, inputRows, inputStartup
 		}
 		g := float64(perSet[i])
 		if first {
-			cost = costAgg(cp, AggStrategyHashed, inputRows, inputStartup, inputTotal, len(set), g, nAggs, inWidth)
+			cost = costAggClause(cp, AggStrategyHashed, inputRows, inputStartup, inputTotal, len(set), g, nAggs, inWidth, ac)
 			if mixed {
 				// cost_agg AGG_MIXED: the sorted arm's startup plus the
 				// spill tail's startup share (the hashed arm's startup less
 				// its blocking CPU part).
-				blocking := inputTotal + cp.cpuOperatorCost*float64(nAggs)*inputRows +
+				blocking := inputTotal + ac.transPerTuple*inputRows +
 					cp.cpuOperatorCost*float64(len(set))*inputRows
 				cost.Startup = inputStartup + (cost.Startup - blocking)
 			}
 			first = false
 			continue
 		}
-		c := costAgg(cp, AggStrategyHashed, inputRows, 0, 0, len(set), g, nAggs, inWidth)
+		c := costAggClause(cp, AggStrategyHashed, inputRows, 0, 0, len(set), g, nAggs, inWidth, ac)
 		cost.Total += c.Total
 	}
 	if first {
@@ -1209,7 +1251,7 @@ func groupingSetsHashedCost(cp costParams, a *Aggregate, inputRows, inputStartup
 		return Cost{}, false
 	}
 	if empty > 0 {
-		c := costAggSortedRollup(cp, inputRows, 0, 0, 0, float64(empty), nAggs)
+		c := costAggSortedRollup(cp, inputRows, 0, 0, 0, float64(empty), ac)
 		cost.Total += c.Total
 	}
 	return cost, true
@@ -1300,7 +1342,7 @@ func indexOrderedAggInput(aggNode *Aggregate, child Node, cat catalog.Catalog) (
 		clone.Child = filtClone
 	}
 	seqScan, ok := scanChild.(*SeqScan)
-	if !ok || seqScan.Table == nil {
+	if !ok || seqScan.Table == nil || seqScan.TableSample != nil {
 		return nil, nil, false
 	}
 	for _, idx := range plannerIndexes(cat, seqScan.Table) {

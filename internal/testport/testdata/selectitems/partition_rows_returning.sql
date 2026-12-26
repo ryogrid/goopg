@@ -1,0 +1,10 @@
+create table p (a int primary key, b text) partition by range (a); create table p1 partition of p for values from (0) to (100); create table p2 partition of p for values from (100) to (200);
+create table q (a int primary key, b text) partition by range (a); create table q1 partition of q for values from (0) to (100); create table q2 partition of q for values from (100) to (200);
+create table u (x int, y text);
+insert into p select i, i from generate_series(0, 199) i; insert into q select i, i from generate_series(0, 199) i; insert into u select i, i from generate_series(0, 199) i; vacuum analyze p, q, u;
+explain (verbose, costs off) update p set b = 'x' where a = 3 returning old.b, new.b, p;
+explain (verbose, costs off) delete from p using u where u.x = p.a returning p, u;
+explain (verbose, costs off) delete from u using p where u.x = p.a returning p, u;
+explain (verbose, costs off) update u set y = p.b from p where u.x = p.a returning p, u, p is null;
+explain (verbose, costs off) update p set b = q.b from q where q.a = p.a returning p, q;
+explain (verbose, costs off) update p set b = 'x' where a = 3 returning p is null, (p).b, old, new;

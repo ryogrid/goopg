@@ -94,18 +94,19 @@ func TestAnalyzeOnConflictAcceptsConstraintTarget(t *testing.T) {
 	}
 }
 
-// TestAnalyzeOnConflictRejectsNonUniqueConstraint — pinning
-// upstream's "is not a unique constraint" rule (42P10): a regular
-// non-unique index can't arbitrate conflicts.
-func TestAnalyzeOnConflictRejectsNonUniqueConstraint(t *testing.T) {
+// TestAnalyzeOnConflictRejectsPlainIndex: ON CONSTRAINT takes the name of a
+// constraint; an index, unique or not, is none.
+func TestAnalyzeOnConflictRejectsPlainIndex(t *testing.T) {
 	cat := analyzerCatalog(t)
 	tbl, _ := cat.LookupTable(parser.ObjectName{Name: "pgbench_accounts"})
-	if _, err := cat.CreateIndex(parser.ObjectName{Name: "pgbench_accounts_idx"}, tbl, []string{"aid"}, false, "btree", false); err != nil {
-		t.Fatal(err)
+	for name, unique := range map[string]bool{"pgbench_accounts_idx": false, "pgbench_accounts_uidx": true} {
+		if _, err := cat.CreateIndex(parser.ObjectName{Name: name}, tbl, []string{"aid"}, unique, "btree", false); err != nil {
+			t.Fatal(err)
+		}
+		expectAnalyzeCode(t, cat,
+			"INSERT INTO pgbench_accounts (aid) VALUES (1) ON CONFLICT ON CONSTRAINT "+name+" DO NOTHING",
+			"42704")
 	}
-	expectAnalyzeCode(t, cat,
-		"INSERT INTO pgbench_accounts (aid) VALUES (1) ON CONFLICT ON CONSTRAINT pgbench_accounts_idx DO NOTHING",
-		"42P10")
 }
 
 // TestAnalyzeOnConflictRejectsConstraintOnDifferentTable — the
@@ -211,42 +212,24 @@ func TestAnalyzeOnConflictAcceptsExclusionConstraintArbiter(t *testing.T) {
 	}
 }
 
-// TestAnalyzeOnConflictRejectsDeferrableExclusionArbiter (M0134-0005af,
-// bucket F8) pins the NEW 55000 check: a deferrable (INITIALLY DEFERRED)
-// exclusion — or unique — constraint may not be used as an ON CONFLICT
-// arbiter, matching PG's indimmediate-keyed check (execIndexing.c:604-610).
-func TestAnalyzeOnConflictRejectsDeferrableExclusionArbiter(t *testing.T) {
+// TestAnalyzeOnConflictExclusionUpdate: an exclusion constraint cannot be the
+// arbiter of DO UPDATE (infer_arbiter_indexes). That a deferrable one is no
+// arbiter at all is found when a row is inserted (ExecCheckIndexConstraints),
+// see testport's exclusion_arbiter.sql.
+func TestAnalyzeOnConflictExclusionUpdate(t *testing.T) {
 	cat := analyzerCatalog(t)
 	tbl, _ := cat.LookupTable(parser.ObjectName{Name: "pgbench_accounts"})
-	idx, err := cat.CreateIndex(parser.ObjectName{Name: "pgbench_accounts_dexcl"}, tbl, []string{"aid"}, false, "btree", false)
+	idx, err := cat.CreateIndex(parser.ObjectName{Name: "pgbench_accounts_excl"}, tbl, []string{"aid"}, false, "btree", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx.IsExclusion = true
-	idx.ExclusionOp = "="
-	idx.Deferrable = true
-	idx.InitiallyDeferred = true
+	idx.IsExclusion, idx.ExclusionOp, idx.Deferrable = true, "=", true
 	expectAnalyzeCode(t, cat,
 		`INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 0)
-			ON CONFLICT ON CONSTRAINT pgbench_accounts_dexcl DO NOTHING`,
-		"55000")
-}
-
-// TestAnalyzeOnConflictRejectsDeferrableUniqueArbiter is the sibling of
-// TestAnalyzeOnConflictRejectsDeferrableExclusionArbiter for a plain unique
-// constraint: the 55000 check applies to both kinds (PG's DETAIL wording
-// covers "deferrable unique constraints/exclusion constraints" together).
-func TestAnalyzeOnConflictRejectsDeferrableUniqueArbiter(t *testing.T) {
-	cat := analyzerCatalog(t)
-	tbl, _ := cat.LookupTable(parser.ObjectName{Name: "pgbench_accounts"})
-	idx, err := cat.CreateIndex(parser.ObjectName{Name: "pgbench_accounts_duniq"}, tbl, []string{"aid"}, true, "btree", false)
-	if err != nil {
-		t.Fatal(err)
+			ON CONFLICT ON CONSTRAINT pgbench_accounts_excl DO UPDATE SET abalance = 1`,
+		"42809")
+	if err := Analyze(parseOne(t, `INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 0)
+		ON CONFLICT ON CONSTRAINT pgbench_accounts_excl DO NOTHING`), cat); err != nil {
+		t.Fatalf("deferrable arbiter refused before execution: %v", err)
 	}
-	idx.Deferrable = true
-	idx.InitiallyDeferred = true
-	expectAnalyzeCode(t, cat,
-		`INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 0)
-			ON CONFLICT ON CONSTRAINT pgbench_accounts_duniq DO NOTHING`,
-		"55000")
 }

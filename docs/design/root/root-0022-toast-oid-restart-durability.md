@@ -97,6 +97,29 @@ was loaded; a reseed failure is logged and non-fatal (matches the sibling
 immediately below it), leaving the pre-fix behavior rather than blocking
 startup.
 
+## Replaced: chunk_ids are checked per relation
+
+`SeedToastOIDCounter` ran at start and went through `cat.AllTables()`, which lists the tables of
+the default database only. In every other database the chunk_ids started again at 1 after a
+restart, and a new value was read as the old one of the same chunk_id, without an error. A standby
+seeded its counter when it started, not when it was promoted, so there the same happened in all
+databases.
+
+`executor.toastNewID` replaces it. The first value that a process stores in a TOAST relation scans
+that relation once and moves the counter past the chunk_ids in it. No caller has to remember to do
+it: restart, crash recovery, promotion, `CREATE DATABASE ... TEMPLATE`, rewrites and logical apply
+all store values through this function. When the counter wraps around at 2^32, each chunk_id is
+looked up in a set of those in use, read from the relation. This stands for `GetNewOidWithIndex` in
+`toast_save_datum`: goopg has no index on chunk_id, so the last key or a single chunk_id cannot be
+looked up.
+
+Cost: a start no longer reads the TOAST relations. The first large value stored in a relation after
+a start waits for the scan of that relation (240 MB in the cache of the operating system: 0.4 s).
+Later ones cost nothing measurable.
+
+`chunk_id` is written as `oid`; it was `int4`, with the same bytes, and a chunk_id from 2^31 on was
+an error.
+
 ## Semantics and caveats
 
 - This closes the *counter-reset* collision class. It does **not** add
@@ -105,7 +128,7 @@ startup.
   as upstream's own dependence on VACUUM for TOAST GC, but goopg has no
   TOAST-aware VACUUM pass at all yet). Orphans inflate the TOAST relation
   but, after this fix, can never collide with a live value's `chunk_id`.
-- `MaxToastChunkIDInRel`'s full-relation scan is O(rows) per table at every
+- (Before the check per relation, see above.) `MaxToastChunkIDInRel`'s full-relation scan is O(rows) per table at every
   startup. Acceptable at WordPress/typical-goopg-instance scale (mirrors
   the cost already paid by `loadStatisticsFromHeap`/`loadUserIndexesFromHeap`
   in the same startup path); a pathologically large TOAST relation would

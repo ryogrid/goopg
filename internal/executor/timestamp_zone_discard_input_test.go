@@ -89,10 +89,8 @@ func TestTSZoneModeForType(t *testing.T) {
 		want     tsZoneMode
 	}{
 		{"timestamptz", tsApplyZone},
-		{"TIMESTAMPTZ", tsApplyZone},
 		{"timestamp with time zone", tsApplyZone},
 		{"timestamp", tsDiscardZone},
-		{"TIMESTAMP", tsDiscardZone},
 		{"date", tsDiscardZone},
 		{"", tsDiscardZone},
 	} {

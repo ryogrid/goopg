@@ -1,0 +1,58 @@
+-- The type of a column as the type of an argument.
+create domain dt as timestamp;
+CREATE DOMAIN
+create table t5 (a int, b text, "C" dt, d int[]);
+CREATE TABLE
+create function ft(t5.a%type) returns t5.b%type language sql as 'select $1::text';
+NOTICE:  type reference t5.a%TYPE converted to integer
+NOTICE:  type reference t5.b%TYPE converted to text
+CREATE FUNCTION
+create function ft2(x public.t5.a%type, out y t5."C"%type) language sql as 'select null::timestamp';
+NOTICE:  type reference public.t5.a%TYPE converted to integer
+NOTICE:  type reference t5.C%TYPE converted to dt
+CREATE FUNCTION
+create function ft5(variadic x t5.d%type) returns int language sql as 'select $1[1]';
+NOTICE:  type reference t5.d%TYPE converted to integer[]
+CREATE FUNCTION
+create function ft7(x int) returns setof t5.a%type language sql as 'select 1';
+NOTICE:  type reference t5.a%TYPE converted to integer
+CREATE FUNCTION
+create procedure pt(x t5.a%type) language sql as 'select 1';
+NOTICE:  type reference t5.a%TYPE converted to integer
+CREATE PROCEDURE
+\set VERBOSITY terse
+create function ft3(x t5.nosuch%type) returns int language sql as 'select 1';
+ERROR:  column "nosuch" of relation "t5" does not exist at character 23
+create function ft4(x nosuch.a%type) returns int language sql as 'select 1';
+ERROR:  relation "nosuch" does not exist
+\set VERBOSITY default
+\df ft*
+                       List of functions
+ Schema | Name | Result data type | Argument data types  | Type 
+--------+------+------------------+----------------------+------
+ public | ft   | text             | integer              | func
+ public | ft2  | dt               | x integer, OUT y dt  | func
+ public | ft5  | integer          | VARIADIC x integer[] | func
+ public | ft7  | SETOF integer    | x integer            | func
+(4 rows)
+
+\df pt
+                       List of functions
+ Schema | Name | Result data type | Argument data types | Type 
+--------+------+------------------+---------------------+------
+ public | pt   |                  | IN x integer        | proc
+(1 row)
+
+select ft(1), ft5(3, 4);
+ ft | ft5 
+----+-----
+ 1  |   3
+(1 row)
+
+alter function ft(t5.a%type) rename to ftr;
+NOTICE:  type reference t5.a%TYPE converted to integer
+ALTER FUNCTION
+alter table t5 alter a type text;
+ALTER TABLE
+drop function ftr(int);
+DROP FUNCTION

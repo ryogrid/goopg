@@ -278,7 +278,7 @@ type Config struct {
 	RecoveredPrepared []initdb.RecoveredPrepared
 
 	// AutovacuumLauncher, when set, is started as a background
-	// goroutine during Run. nil disables autovacuum.
+	// goroutine during Run. It follows the setting autovacuum itself.
 	AutovacuumLauncher *autovacuum.Launcher
 
 	// WalSummarizer, when set, runs the WAL summarizer while summarize_wal
@@ -416,6 +416,9 @@ type Server struct {
 	// timer (tablesync_retry.go); a newer refresh replaces it.
 	tableSyncRetryMu sync.Mutex
 	tableSyncRetry   map[uint32]*time.Timer
+	// tableSyncs holds {subscription, relation} of the table copies that run
+	// or wait for their lock.
+	tableSyncs sync.Map
 
 	listener net.Listener
 	ready    chan struct{} // closed once listener is bound
@@ -461,12 +464,6 @@ type Server struct {
 	controlListener *control.Listener
 	controlPath     string
 
-	// rolesMu guards the in-memory role set used by CREATE/DROP ROLE.
-	// Pre-populated with "postgres" on construction. Roles are tracked
-	// in memory only; persistence via pg_auth is deferred.
-	rolesMu sync.RWMutex
-	roles   map[string]struct{}
-
 	// pc is the cross-session normalized-query plan cache. M0098-0005.
 	// nil when the server is in protocol-only mode (no catalog/storage).
 	pc *planCache
@@ -510,7 +507,6 @@ func New(cfg Config) *Server {
 		cfg:           cfg,
 		ready:         make(chan struct{}),
 		cancelReg:     newCancelRegistry(),
-		roles:         map[string]struct{}{"postgres": {}},
 		notify:        newNotifyHub(),
 		preparedXacts: newPreparedXactStore(),
 		walsndStopping: make(chan struct{}),
@@ -522,18 +518,16 @@ func New(cfg Config) *Server {
 	} else if lvl != logStmtNone {
 		cfg.Logger.Info("statement logging enabled", "log_statement", strings.ToLower(strings.TrimSpace(cfg.LogStatement)))
 	}
-	// Seed the connection-time role set from the catalog role registry, which
-	// initdb.Open restored from the pg_authid heap + role WAL records
-	// (root-0021) — so roles created before a restart keep authenticating.
-	if im, ok := cfg.Catalog.(*catalog.InMemory); ok && im != nil {
-		for _, rs := range im.AllRoleStates() {
-			s.roles[rs.Name] = struct{}{}
-		}
-	}
 	s.nextPID.Store(0)
 	// Initialize plan cache when storage handles are present (M0098-0005).
 	if cfg.hasStorage() {
 		s.pc = newPlanCache()
+		if im, ok := cfg.Catalog.(*catalog.InMemory); ok {
+			s.pc.personal = im.IndexesHeldBack
+		}
+		if im, ok := cfg.Catalog.(*catalog.InMemory); ok {
+			s.pc.personal = im.IndexesHeldBack
+		}
 	}
 	// M0100-0006b: wire spec-insert registry cleanup on transaction end.
 	if cfg.TxnMgr != nil {
@@ -591,6 +585,9 @@ func New(cfg Config) *Server {
 		// pg_subscription_rel durability (M0149-0061m): every tablesync
 		// state change is journaled to the subscription database's heap.
 		cfg.PubSub.SetSubscriptionRelHook(s.journalSubscriptionRel)
+		if cfg.WAL != nil {
+			cfg.WAL.DecodingHistory().Start(cfg.IsStandby)
+		}
 		s.applyLauncher = replication.NewApplyLauncher(replication.ApplyLauncherConfig{
 			PubSub:  cfg.PubSub,
 			Catalog: cfg.Catalog,
@@ -598,18 +595,10 @@ func New(cfg Config) *Server {
 			TxnMgr:  cfg.TxnMgr,
 			Slots:   cfg.Slots,
 			Logger:  cfg.Logger,
-			Setting: func(name string) (string, bool) {
-				if cfg.Registry == nil {
-					return "", false
-				}
-				v, ok := cfg.Registry.Get(name)
-				if !ok {
-					return "", false
-				}
-				return v.Display(), true
-			},
+			SettingFor:  s.workerSetting,
 			Subscribers: cfg.WalSubscribers,
 			NextPID:     func() uint32 { return s.nextPID.Add(1) },
+			OpenProc:    s.openApplyProc,
 			// Two-phase apply (M0149-0068b).
 			PersistSubscription: s.persistSubscriptionRow,
 			ApplyPrepared:       applyPreparedHooks{s: s},
@@ -623,6 +612,7 @@ func New(cfg Config) *Server {
 	// replication.WriteQueryErrorFunc.
 	s.replHandler = replication.NewHandler(
 		replication.Config{
+			WalLevel: cfg.WalLevel,
 			// GetActiveWalLevelOnStandby: the primary's wal_level as the
 			// replayed XLOG_PARAMETER_CHANGE left it in pg_control.
 			// M0149-0039.
@@ -686,9 +676,7 @@ func New(cfg Config) *Server {
 			IsStandby:      func() bool { return s.cfg.IsStandby != nil && s.cfg.IsStandby() },
 		}, s.writeQueryError),
 	)
-	for _, rp := range cfg.RecoveredPrepared {
-		s.preparedXacts.putRecovered(rp)
-	}
+	s.AddRecoveredPrepared(cfg.RecoveredPrepared)
 	s.walsndHardCtx, s.walsndHardCancel = context.WithCancel(context.Background())
 	return s
 }
@@ -710,48 +698,6 @@ func (s *Server) Addr() *net.TCPAddr { return s.addr.Load() }
 func (s *Server) Ready() <-chan struct{} { return s.ready }
 
 // Run binds the listener and serves connections until ctx is cancelled or
-// registerRole adds a role to the in-memory role set.
-// If the role already exists this is a no-op (idempotent).
-func (s *Server) registerRole(name string) {
-	s.rolesMu.Lock()
-	s.roles[name] = struct{}{}
-	s.rolesMu.Unlock()
-}
-
-// unregisterRole removes a role from the in-memory role set.
-// Returns an error if the role does not exist and ifExists is false.
-func (s *Server) unregisterRole(name string, ifExists bool) error {
-	s.rolesMu.Lock()
-	defer s.rolesMu.Unlock()
-	if _, ok := s.roles[name]; !ok {
-		if ifExists {
-			return nil
-		}
-		return fmt.Errorf("role %q does not exist", name)
-	}
-	delete(s.roles, name)
-	return nil
-}
-
-// roleExists reports whether a role is in the in-memory set.
-func (s *Server) roleExists(name string) bool {
-	s.rolesMu.RLock()
-	_, ok := s.roles[name]
-	s.rolesMu.RUnlock()
-	return ok
-}
-
-// allRoles returns a snapshot of all role names in the set.
-func (s *Server) allRoles() []string {
-	s.rolesMu.RLock()
-	defer s.rolesMu.RUnlock()
-	out := make([]string, 0, len(s.roles))
-	for name := range s.roles {
-		out = append(out, name)
-	}
-	return out
-}
-
 // a non-recoverable Accept error occurs. It returns nil on a clean shutdown
 // (ctx cancelled), or the underlying error otherwise.
 func (s *Server) Run(ctx context.Context) error {
@@ -779,6 +725,10 @@ func (s *Server) Run(ctx context.Context) error {
 			s.cfg.Logger.Info("removed stray temporary files", "count", n,
 				"dir", file.Dir(s.cfg.DataDir))
 		}
+	}
+
+	if err := s.dropTempLeftovers(); err != nil {
+		return fmt.Errorf("drop objects of ended temporary schemas: %w", err)
 	}
 
 	close(s.ready)
@@ -809,7 +759,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// Start the apply-worker auto-launcher if logical replication
 	// is wired. M0103-0002. Lifetime is bound to runCtx so a STOP
 	// from the control plane drains every in-flight apply worker.
-	if s.applyLauncher != nil {
+	if s.applyLauncher != nil && s.maxLogicalReplicationWorkers() > 0 {
 		go s.applyLauncher.Run(runCtx)
 	}
 
@@ -819,7 +769,7 @@ func (s *Server) Run(ctx context.Context) error {
 		defer s.cfg.WalSummarizer.Stop()
 	}
 	if s.cfg.AutovacuumLauncher != nil {
-		s.cfg.AutovacuumLauncher.SetLogger(s.cfg.Logger)
+		s.wireAutovacuum(s.cfg.AutovacuumLauncher)
 		go func() {
 			if err := s.cfg.AutovacuumLauncher.Run(runCtx); err != nil &&
 				!errors.Is(err, context.Canceled) {
@@ -1076,7 +1026,8 @@ func (s *Server) shuttingDown() bool {
 //   - a fast stop: the statement's cancellation becomes die()'s FATAL 57P01
 //     "terminating connection due to administrator command" —
 //     ProcessInterrupts checks ProcDiePending before QueryCancelPending, so
-//     the client never sees "canceling statement due to user request".
+//     the client never sees "canceling statement due to user request";
+//   - pg_terminate_backend: the same.
 //
 // It returns errShutdownSent when it wrote the message (the caller closes
 // the connection without writing anything else), nil otherwise.
@@ -1087,6 +1038,9 @@ func (s *Server) shutdownEndsStatement(w *libpq.FrameWriter, code errcodes.Code)
 	}
 	if code == errcodes.QueryCanceled && s.shuttingDown() {
 		s.writeFatal(w, errcodes.AdminShutdown, "terminating connection due to administrator command")
+		return errShutdownSent
+	}
+	if code == errcodes.QueryCanceled && w.Terminated != nil && w.Terminated() {
 		return errShutdownSent
 	}
 	return nil
@@ -1157,6 +1111,19 @@ func (s *Server) summarizeWALEnabled() bool {
 	}
 	v, ok := s.cfg.Registry.Get("summarize_wal")
 	return ok && v.Display() == "on"
+}
+
+// maxLogicalReplicationWorkers: with none, PostgreSQL starts no launcher
+// (ApplyLauncherRegister).
+func (s *Server) maxLogicalReplicationWorkers() int {
+	if s.cfg.Registry != nil {
+		if v, ok := s.cfg.Registry.Get("max_logical_replication_workers"); ok {
+			if n, err := strconv.Atoi(v.Value); err == nil {
+				return n
+			}
+		}
+	}
+	return 4
 }
 
 func (s *Server) stopControlPlane() {
@@ -1469,8 +1436,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 
 	// M0110-0003 (AC-002 gap #7b): reject a connection whose role does not exist,
 	// mirroring PG's InitializeSessionUserId FATAL 28000 `role "%s" does not
-	// exist` (utils/init/miscinit.c). goopg's in-memory role set (seeded with
-	// `postgres`, maintained by CREATE/DROP ROLE) together with any UserStore
+	// exist` (utils/init/miscinit.c). The catalog's roles together with any UserStore
 	// (pg_auth) account form the runtime authority for which roles exist. The
 	// trust auth method never consults either store, so without this an unknown
 	// role would connect and the backend would exit 0 — pg_amcheck's
@@ -1483,7 +1449,10 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// keep their prior behaviour.
 	if user != "" && !isReplication {
 		if _, isRegistry := s.cfg.Catalog.(databaseRegistry); isRegistry {
-			known := s.roleExists(user)
+			known := false
+			if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+				known = im.HasRole(user)
+			}
 			if !known && s.cfg.UserStore != nil {
 				if _, ok := s.cfg.UserStore.Lookup(user); ok {
 					known = true
@@ -1572,6 +1541,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 		procNum, slotErr = s.cfg.TxnMgr.AcquireConnSlot()
 		if slotErr != nil {
 			s.cfg.Logger.Warn("connection rejected: proc slots exhausted", "err", slotErr)
+			s.writeFatal(w, errcodes.TooManyConnections, "sorry, too many clients already")
 			return
 		}
 		defer s.cfg.TxnMgr.ReleaseConnSlot(procNum)
@@ -1582,8 +1552,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	}
 	reg := s.cfg.Activity
 	if reg != nil {
-		clientAddr := raw.RemoteAddr().String()
-		clientPort := ""
+		clientAddr, clientPort := "", "-1" // of a Unix socket
 		if taddr, ok := raw.RemoteAddr().(*net.TCPAddr); ok {
 			clientAddr = taddr.IP.String()
 			clientPort = fmt.Sprintf("%d", taddr.Port)
@@ -2120,9 +2089,7 @@ func (s *Server) sendStartupReply(w *libpq.FrameWriter, sess *misc.SessionRegist
 // rollbackOpenTxnOnTeardown aborts an explicit transaction that is still open
 // when the connection's dispatch loop exits. It mirrors the dispatch
 // `planner.TxRollback` path (roll back the TxnMgr transaction, undo
-// in-transaction enum DDL, clear per-connection state — any DROP
-// FUNCTION/PROCEDURE deferred to COMMIT is discarded by `connTx.End()`'s
-// `EndExplicitTransaction`). The critical effect is `TxnMgr.Rollback`, which
+// in-transaction enum DDL, clear per-connection state). The critical effect is `TxnMgr.Rollback`, which
 // clears the XID from
 // the ProcArray and broadcasts `commitCond` — releasing every backend blocked
 // in WaitForXID on this transaction's XID. A no-op when no explicit
@@ -2142,11 +2109,10 @@ func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Log
 		connTx.XactCallbacks.AbortSubs(sess.NestLevel(), 2)
 	}
 	if sess := connTx.Session(); sess != nil && s.cfg.Catalog != nil {
-		ectx := executor.NewContext()
+		ectx := s.newExecContext()
 		defer ectx.CloseSubPlans()
 		ectx.Ctx = context.Background() // the connection's is cancelled
-		ectx.Pool, ectx.Catalog, ectx.TxnMgr = s.cfg.Pool, s.cfg.Catalog, s.cfg.TxnMgr
-		ectx.WAL, ectx.VM, ectx.FSM, ectx.Tx = s.cfg.WAL, s.cfg.VM, s.cfg.FSM, connTx.Tx()
+		ectx.Tx = connTx.Tx()
 		if s.pc != nil {
 			ectx.OnCommitDDL = s.pc.Invalidate
 		}
@@ -2162,15 +2128,11 @@ func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Log
 	}
 }
 
-// cleanupSessionTempObjects drops every temporary object owned by sess at
-// backend exit, mirroring PostgreSQL's RemoveTempRelations: the session's temp
-// tables (and their implicit composite rowtypes), the non-temp routines that
-// depend on those rowtypes (the same name-keyed cascade DISCARD TEMP uses, since
-// goopg has no OID-level pg_depend graph), and finally the temp namespace
-// registration itself (unlike DISCARD TEMP, which keeps the namespace for reuse).
-// A no-op for a session that never created a temporary object. The owner token
-// matches executor.sessionTempOwner ("s"+UniqueID). M0118-0009.
-func (s *Server) cleanupSessionTempObjects(sess *misc.SessionRegistry) {
+// cleanupSessionTempObjects is RemoveTempRelationsCallback at backend exit: it
+// drops the session's temporary relations in a transaction of its own, then
+// the namespace, which DISCARD TEMP keeps. A session without temporary
+// objects does nothing here.
+func (s *Server) cleanupSessionTempObjects(sess *misc.SessionRegistry, connTx *connTxState, logger *slog.Logger) {
 	if sess == nil || s.cfg.Catalog == nil {
 		return
 	}
@@ -2183,17 +2145,43 @@ func (s *Server) cleanupSessionTempObjects(sess *misc.SessionRegistry) {
 		return
 	}
 	owner := "s" + strconv.FormatUint(id, 10)
-	// Capture the temp tables' names BEFORE dropping them: a temp table's
-	// implicit composite rowtype dies with it and cascades to any routine
-	// referencing that rowtype (e.g. the spec's uses_a_temp_type).
-	tempTypeNames := im.SessionTempTableNames(owner)
-	im.DropSessionTempObjects(owner)
-	if len(tempTypeNames) > 0 {
-		if rs := im.Routines(); rs != nil {
-			rs.DropRoutinesReferencingTypes(tempTypeNames)
+	dbOid := resolveConnDBOid(s.cfg.Catalog, connTx.DBName)
+	if im.TempNamespaceOID(owner) != 0 {
+		if err := s.dropTempRelations(sess, connTx, dbOid); err != nil && logger != nil {
+			logger.Warn("could not drop the temporary objects of a session", "err", err)
 		}
 	}
+	im.DropSessionTempObjects(owner, catalog.NamespaceDBOid(dbOid))
 	im.DropTempNamespace(owner)
+}
+
+func (s *Server) dropTempRelations(sess *misc.SessionRegistry, connTx *connTxState, dbOid uint32) error {
+	if s.cfg.TxnMgr == nil {
+		return nil
+	}
+	tx, err := s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted)
+	if err != nil {
+		return err
+	}
+	ectx := s.newExecContext()
+	defer ectx.CloseSubPlans()
+	ectx.Ctx = context.Background() // the connection's is cancelled
+	ectx.Catalog, ectx.Tx = s.sessionCatalog(sess), tx
+	ectx.CurrentDatabaseOid = dbOid
+	ectx.AdvisorySessionIdentity = sess
+	if ectx.Snap, err = s.cfg.TxnMgr.SnapshotFor(tx); err != nil {
+		_ = s.cfg.TxnMgr.Rollback(tx)
+		return err
+	}
+	// Commit even after an error: what was dropped is out of the catalog.
+	err = executor.DropSessionTempRelations(ectx)
+	if cerr := s.cfg.TxnMgr.Commit(ectx.Tx); cerr != nil {
+		return errors.Join(err, cerr)
+	}
+	if s.pc != nil {
+		s.pc.Invalidate()
+	}
+	return err
 }
 
 func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWriter, sess *misc.SessionRegistry, logger *slog.Logger, isReplication, replDatabase bool, appName, dbName string, sessCtx *mmgr.Context, pid uint32, procNum int32, loginUser string, scramKeys *auth.SCRAMKeys) {
@@ -2217,11 +2205,22 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// LoginUser/SessionUser seed the session_user()/current_user() identity
 	// from the same StartupMessage "user" value already written into the
 	// session_authorization GUC (server.go, checkAuth caller) so the two
-	// cannot drift. LoginUser is immutable; SessionUser moves with SET/RESET
+	// cannot drift. LoginUser changes only with the name of the role; SessionUser moves with SET/RESET
 	// SESSION AUTHORIZATION. M0134-0009.
 	connTx.LoginUser = loginUser
 	connTx.SessionUser = loginUser
+	if im := s.roleCatalog(); im != nil {
+		connTx.noteRole(im, loginUser)
+	}
 	s.refreshSessionRole(connTx)
+	sess.SchemaUsage = func() func(string) bool {
+		role := connTx.NonSuperuserRole
+		if role == "" {
+			return nil
+		}
+		dbOid := resolveConnDBOid(s.cfg.Catalog, dbName)
+		return func(schema string) bool { return executor.SchemaUsable(s.sessionCatalog(sess), role, dbOid, schema) }
+	}
 	// PostgresMain reports STATE_IDLE before it reads the first command
 	// (pgstat_report_activity(STATE_IDLE, NULL)), so a walsender that has not
 	// run a replication command yet shows state idle. M0149-0078c.
@@ -2243,6 +2242,10 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// connTxState.End() at COMMIT/ROLLBACK (and on teardown via
 	// rollbackOpenTxnOnTeardown).
 	connTx.LockBackendID = lmgr.BackendID(s.nextBackendID.Add(1))
+	connTx.StmtFastLocks, connTx.TxnFastLocks = executor.NewFastPathLocks(), executor.NewFastPathLocks()
+	// Runs after the deferred rollback of an open transaction.
+	defer connTx.StmtFastLocks.Close()
+	defer connTx.TxnFastLocks.Close()
 	// Every ReadyForQuery on this connection now reports the live transaction
 	// status ('I'/'T'/'E') instead of a hard-coded 'I'. libpq surfaces the byte
 	// as PQtransactionStatus; pgbench reads it after a failed command to decide
@@ -2289,13 +2292,12 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// pgstat_shutdown_hook: the backend's pending statistics are flushed at
 	// exit. Registered early so it runs after the teardown defers below (the
 	// open-transaction rollback folds its staged counts first). M0149-0032e.
-	defer func() {
-		var dbOid uint32
-		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && im != nil {
-			dbOid = im.DatabaseOid(connTx.DBName)
-		}
-		executor.FlushSessionStats(sess.UniqueID(), dbOid)
-	}()
+	var dbOid uint32
+	if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && im != nil {
+		dbOid = im.DatabaseOid(connTx.DBName)
+	}
+	stats := executor.NewStatsReporter(sess.UniqueID(), dbOid)
+	defer stats.Close()
 	// Map this connection's transaction-scoped lock identity to its backend PID
 	// so transaction-scoped relation locks (LOCK TABLE / DDL / scan-read ACCESS
 	// SHARE) held on the executor's tableLockMgr surface in pg_locks with a PID
@@ -2324,7 +2326,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// ordering: a peer waiting on the same advisory lock only unblocks once the
 	// catalog is clean. Registered AFTER the advisory-release defer so LIFO runs
 	// it FIRST. M0118-0009 (temp-schema-cleanup process-exit permutation).
-	defer s.cleanupSessionTempObjects(sess)
+	defer s.cleanupSessionTempObjects(sess, connTx, logger)
 	// On connection teardown (client disconnect, EOF, read error, admin
 	// shutdown — every `return` from the loop below), roll back any still-open
 	// explicit transaction so its XID is released from the ProcArray and any
@@ -2332,14 +2334,15 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// client that abandons a connection mid-transaction — e.g. pgbench dropping
 	// a connection after a client-level abort — leaves its XID in-progress
 	// forever, deadlocking every concurrent backend waiting on it via
-	// epqWait → WaitForXID (the pgbench TPC-B UPDATE-contention hang).
+	// waitForRowHolder → WaitForXID (the pgbench TPC-B UPDATE-contention hang).
 	defer s.rollbackOpenTxnOnTeardown(connTx, logger)
 	// A backend's portals go before its transaction is rolled back
 	// (AtAbort_Portals at proc exit): their plans close and their temp files
 	// are unlinked, instead of being drained by the rollback. Deferred after
 	// the rollback, so it runs first. M0149-0031d.
 	defer connTx.cursorsDrop("", true)
-	prepStmts := newPreparedStatements() // per-connection prepared statements (M0096-0006)
+	prepStmts := newPreparedStatements(extended.statements) // per-connection prepared statements (M0096-0006)
+	extended.prepared = prepStmts
 	var copyIn *copyInState
 	// reportTermination tells the client why a read was cut short, when a
 	// shutdown or pg_terminate_backend did it.
@@ -2354,6 +2357,14 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			s.writeTerminationFatal(w, logger, entry, dbName)
 		}
 	}
+	w.Terminated = func() bool {
+		if ctx.Err() == nil {
+			return false
+		}
+		s.writeTerminationFatal(w, logger, entry, dbName)
+		return true
+	}
+	ready := true
 	for {
 		if ctx.Err() != nil {
 			if s.immediateStopping.Load() {
@@ -2363,7 +2374,15 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			}
 			return
 		}
+		idle := ready && copyIn == nil && !connTx.InExplicit()
+		if idle {
+			stats.Idle()
+		}
 		f, err := r.ReadFrame()
+		if idle {
+			stats.Busy()
+		}
+		ready = f.Type == libpq.MsgQuery || f.Type == libpq.MsgSync
 		if err != nil {
 			if errors.Is(err, libpq.ErrFrameTooLarge) {
 				// The oversized payload was already drained by ReadFrame so the
@@ -2457,6 +2476,17 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				// CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use') imports its
 				// snapshot into. M0149-0069a1.
 				replCtx := replication.WithTxnSession(queryCtx, replTxnSession{connTx: connTx, mgr: s.cfg.TxnMgr})
+				// has_privs_of_role(GetUserId(), …) for BASE_BACKUP TARGET
+				// 'server' (bbsink_server_new: pg_write_server_files).
+				// M0095-0005h.
+				replCtx = backup.WithHasPrivsOfRole(replCtx, func(roleOID uint32) bool {
+					im, ok := s.cfg.Catalog.(*catalog.InMemory)
+					if !ok {
+						return false
+					}
+					uid, ok := im.RoleOID(connTx.SessionUser)
+					return ok && im.HasPrivsOfRole(uid, roleOID)
+				})
 				handled, err := s.replHandler.HandleCommand(ctx, replCtx, r, w, f.Payload, appName, dbName, replDatabase, procNum, int32(pid))
 				if reg := s.cfg.Activity; reg != nil && (handled || err != nil) {
 					reg.UpdateState(procNum, "idle", "")
@@ -2565,7 +2595,9 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			}
 		case libpq.MsgParse:
 			usage := startStatementUsage(sess)
+			endMessage := extended.beginMessage(ctx, entry, sess)
 			em := s.handleParseFrame(extended, f.Payload, sess)
+			endMessage()
 			if em != nil {
 				// M0132-S5: PostgreSQL aborts an open block from its top-level
 				// error handler, so a Parse/Bind/Describe error inside a block
@@ -2597,7 +2629,9 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			}
 			s.showUsage(usage, "BIND MESSAGE STATISTICS", sess, connTx)
 		case libpq.MsgDescribe:
+			endMessage := extended.beginMessage(ctx, entry, sess)
 			em, err := s.handleDescribeFrame(extended, f.Payload, w, sess, connTx)
+			endMessage()
 			if err != nil {
 				return
 			}

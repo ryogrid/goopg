@@ -41,7 +41,6 @@ func runDMLRows(t *testing.T, ctx *Context, sql string) []Row {
 	ctx.CommandCounterIncrement()
 	ctx.CmdID = ctx.GetCurrentCommandId(true)
 	ctx.CTERowCache = nil
-	ctx.MaterializedCTEs = nil
 
 	stmts, err := parser.Parse(sql)
 	if err != nil {
@@ -185,7 +184,7 @@ func TestCTEDMLOuterSelectCannotSeeCTEInsert(t *testing.T) {
 		t.Errorf("outer SELECT count = %v, want 1 — it saw the CTE's insert", got)
 	}
 	// The CTE's own RETURNING output is not fenced: it is replayed from
-	// ctx.MaterializedCTEs, never re-read from the heap.
+	// the CTE's own rows, never re-read from the heap.
 	got = runDMLRows(t, ctx,
 		"WITH x AS (INSERT INTO fs VALUES (16) RETURNING a) SELECT a FROM x")
 	if len(got) != 1 || got[0][0].Int != 16 {

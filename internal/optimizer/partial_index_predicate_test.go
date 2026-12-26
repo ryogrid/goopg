@@ -132,7 +132,7 @@ func TestPartialIndexNotChosenForNonImpliedQual(t *testing.T) {
 
 	// Direct helper assertion: the resolved predicate proves nothing against
 	// `unique1 = 50`.
-	resolvedPred, err := ResolveIndexPredicate(idx.Predicate, tbl)
+	resolvedPred, err := ResolveIndexPredicate(nil, idx.Predicate, tbl)
 	if err != nil {
 		t.Fatalf("ResolveIndexPredicate: %v", err)
 	}

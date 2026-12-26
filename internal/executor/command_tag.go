@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"strings"
+
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -59,6 +61,8 @@ func DDLCommandTag(stmt parser.Stmt) string {
 		return "LOAD"
 	case *parser.CreateCollationStmt:
 		return "CREATE COLLATION"
+	case *parser.AlterOpClassStmt:
+		return "ALTER " + strings.ToUpper(stmt.(*parser.AlterOpClassStmt).Kind)
 	case *parser.AlterCollationStmt:
 		return "ALTER COLLATION"
 	case *parser.AlterConversionStmt:
@@ -69,8 +73,6 @@ func DDLCommandTag(stmt parser.Stmt) string {
 		return "ALTER TEXT SEARCH DICTIONARY"
 	case *parser.CreateAggregateStmt:
 		return "CREATE AGGREGATE"
-	case *parser.AlterAggregateRenameStmt, *parser.AlterAggregateOwnerStmt:
-		return "ALTER AGGREGATE"
 	case *parser.CreateTablespaceStmt:
 		return "CREATE TABLESPACE"
 	case *parser.DropTablespaceStmt:
@@ -89,6 +91,11 @@ func DDLCommandTag(stmt parser.Stmt) string {
 		return "ALTER OPERATOR FAMILY"
 	case *parser.CreateOpClassStmt:
 		return "CREATE OPERATOR CLASS"
+	case *parser.RoleStmt:
+		if stmt.(*parser.RoleStmt).Alter {
+			return "ALTER ROLE"
+		}
+		return "CREATE ROLE"
 	case *parser.AlterDefaultPrivilegesStmt:
 		return "ALTER DEFAULT PRIVILEGES"
 	}
@@ -157,6 +164,8 @@ func StmtCommandTag(stmt parser.Stmt) (string, bool) {
 		return "CREATE PROCEDURE", true
 	case *parser.AlterFunctionStmt:
 		switch {
+		case v.IsAggregate:
+			return "ALTER AGGREGATE", true
 		case v.IsRoutine:
 			return "ALTER ROUTINE", true
 		case v.IsProcedure:
@@ -166,9 +175,14 @@ func StmtCommandTag(stmt parser.Stmt) (string, bool) {
 	case *parser.DropFunctionStmt:
 		return "DROP FUNCTION", true
 	case *parser.DropProcedureStmt:
+		if v.ObjKind != "" {
+			return "DROP " + strings.ToUpper(v.ObjKind), true
+		}
 		return "DROP PROCEDURE", true
 	case *parser.CreateTriggerStmt:
 		return "CREATE TRIGGER", true
+	case *parser.AlterTriggerRenameStmt:
+		return "ALTER TRIGGER", true
 	case *parser.DropTriggerStmt:
 		return "DROP TRIGGER", true
 	case *parser.CreateEventTriggerStmt:
@@ -254,7 +268,6 @@ var dropCompatTags = map[string]string{
 	"foreign table":             "DROP FOREIGN TABLE",
 	"foreign-data wrapper":      "DROP FOREIGN DATA WRAPPER",
 	"user mapping":              "DROP USER MAPPING",
-	"aggregate":                 "DROP AGGREGATE",
 	"operator class":            "DROP OPERATOR CLASS",
 	"operator family":           "DROP OPERATOR FAMILY",
 	"operator":                  "DROP OPERATOR",

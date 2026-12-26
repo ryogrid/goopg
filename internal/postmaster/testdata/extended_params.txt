@@ -196,6 +196,101 @@ SELECT CASE WHEN id = 1 THEN $1 ELSE 'q' END FROM t WHERE id < 3 ORDER BY id | 0
   = 02001
   = q
   SELECT 2
+SELECT CASE WHEN id = 1 THEN $1 ELSE 2.5 END FROM t WHERE id < 3 ORDER BY id | 7
+  types 1700
+  = 7
+  = 2.5
+  SELECT 2
+SELECT CASE WHEN id = 1 THEN 1 WHEN id = 2 THEN $1 END FROM t WHERE id < 3 ORDER BY id | 7
+  types 23
+  = 1
+  = 7
+  SELECT 2
+SELECT CASE WHEN id = 1 THEN $1 ELSE $2 END FROM t WHERE id < 3 ORDER BY id | 7 | 8
+  types 25 25
+  = 7
+  = 8
+  SELECT 2
+SELECT coalesce($1, 'q'), coalesce($2, $3), coalesce(NULL, $4) | 7 | 8 | 9 | 10
+  types 25 25 25 25
+  = 7|8|10
+  SELECT 1
+SELECT greatest($1, 'q'), least($2, $3) | 7 | 8 | 9
+  types 25 25 25
+  = q|8
+  SELECT 1
+SELECT ARRAY[$1, 'q'], ARRAY[$2, $3] | 7 | 8 | 9
+  types 25 25 25
+  = {7,q}|{8,9}
+  SELECT 1
+SELECT ARRAY[$1, 2.5], greatest($2, 3) | 7 | 8
+  types 1700 23
+  = {7,2.5}|8
+  SELECT 1
+VALUES ($1, 'a'), ('q', $2) | 7 | 8
+  types 25 25
+  = 7|a
+  = q|8
+  SELECT 2
+VALUES ($1), ($2) | 7 | 8
+  types 25 25
+  = 7
+  = 8
+  SELECT 2
+VALUES (1), ($1) | 7
+  types 23
+  = 1
+  = 7
+  SELECT 2
+SELECT $1 UNION ALL SELECT 'q' | 7
+  types 25
+  = 7
+  = q
+  SELECT 2
+SELECT $1 UNION ALL SELECT $2 | 7 | 8
+  types 25 25
+  = 7
+  = 8
+  SELECT 2
+SELECT 1 UNION ALL SELECT $1 | 7
+  types 23
+  = 1
+  = 7
+  SELECT 2
+SELECT $1 UNION ALL SELECT 1.5 | 7
+  types 1700
+  = 7
+  = 1.5
+  SELECT 2
+SELECT 1 UNION ALL SELECT $1 UNION ALL SELECT 2.5 | 7
+  types 23
+  = 1
+  = 7
+  = 2.5
+  SELECT 3
+SELECT id FROM t WHERE id = 1 UNION ALL SELECT $1 | 7
+  types 23
+  = 1
+  = 7
+  SELECT 2
+SELECT * FROM (SELECT 1 AS x UNION ALL SELECT $1) s | 7
+  types 23
+  = 1
+  = 7
+  SELECT 2
+SELECT $1 EXCEPT SELECT id FROM t WHERE id = 1 | 7
+  types 23
+  = 7
+  SELECT 1
+SELECT $1, $2 UNION SELECT $3, NULL ORDER BY 1 | 7 | 8 | 9
+  types 25 25 25
+  = 7|8
+  = 9|NULL
+  SELECT 2
+SELECT x FROM (SELECT $1 AS x) s | 7
+  types 25
+  = 7
+  SELECT 1
 SELECT CASE $1 WHEN '02001' THEN 'y' ELSE 'n' END | 02001
   types 25
   = y

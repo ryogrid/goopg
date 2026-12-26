@@ -70,6 +70,7 @@ func TestTemplateCloneEquivalence(t *testing.T) {
 		"goopg_system_identifier":       true, // re-randomized per clone (checked below)
 		"global/pg_control":             true, // sysid+CRC rewritten (checked below)
 		"pg_wal/" + bootstrapWALSegment: true, // long-header sysid rewritten (checked below)
+		"pg_stat/pgstat.stat":           true, // holds the time of its initdb
 	}
 
 	directFiles := hashTree(t, direct.dataDir)
@@ -222,7 +223,7 @@ func hashTree(t *testing.T, root string) map[string]string {
 
 func readSysID(t *testing.T, dataDir string) uint64 {
 	t.Helper()
-	b := readFileBytes(t, filepath.Join(dataDir, "global", "system_identifier"))
+	b := readFileBytes(t, filepath.Join(dataDir, "goopg_system_identifier"))
 	if len(b) != 8 {
 		t.Fatalf("system_identifier: %d bytes, want 8", len(b))
 	}

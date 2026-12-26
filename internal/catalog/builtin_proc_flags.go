@@ -38,6 +38,17 @@ func BuiltinProcIsVolatile(name string) bool {
 	return builtinVolatileProcs[strings.ToLower(name)]
 }
 
+// FuncNameIsVolatile is BuiltinProcIsVolatile with the functions of extensions
+// that goopg evaluates without a routine entry. The planner and the executor
+// share it: whether a call may be moved, sorted by or cached is one question.
+func FuncNameIsVolatile(name string) bool {
+	switch strings.ToLower(name) {
+	case "gen_random_bytes", "uuid_generate_v4":
+		return true
+	}
+	return BuiltinProcIsVolatile(name)
+}
+
 // IsBuiltinProcName reports whether name is a PG 18.3 built-in function
 // (any overload in pg_proc.dat). Case-insensitive.
 func IsBuiltinProcName(name string) bool {

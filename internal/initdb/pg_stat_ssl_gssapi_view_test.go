@@ -47,7 +47,8 @@ func TestPgStatSslView(t *testing.T) {
 		t.Fatalf("rows = %d, want 1 (client backend only)", len(rows))
 	}
 	row := rows[0]
-	want := []string{"101", "f", "", "", "", "", "", ""}
+	null := catalog.VirtualNull
+	want := []string{"101", "f", null, null, null, null, null, null}
 	for i := range want {
 		if row[i] != want[i] {
 			t.Errorf("%s = %q, want %q", wantCols[i], row[i], want[i])
@@ -91,7 +92,7 @@ func TestPgStatGssapiView(t *testing.T) {
 		t.Fatalf("rows = %d, want 1 (client backend only)", len(rows))
 	}
 	row := rows[0]
-	want := []string{"201", "f", "", "f", "f"}
+	want := []string{"201", "f", catalog.VirtualNull, "f", "f"}
 	for i := range want {
 		if row[i] != want[i] {
 			t.Errorf("%s = %q, want %q", wantCols[i], row[i], want[i])

@@ -21,6 +21,14 @@ type pgGUC struct {
 	Context Context
 }
 
+// isPostgresGUC reports a parameter of PostgreSQL itself, by any of its names.
+func isPostgresGUC(name string) bool {
+	name = strings.ToLower(name)
+	_, old := mapOldGUCNames[name]
+	_, known := pgGUCs[name]
+	return old || known
+}
+
 var (
 	builtinRegOnce sync.Once
 	builtinReg     *Registry

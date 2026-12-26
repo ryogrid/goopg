@@ -211,7 +211,7 @@ func TestWindowAggregateFunctionsBoolAndOrArrayAgg(t *testing.T) {
 
 // TestWindowNonAggregateNonWindowFuncStillErrors is the negative twin: a
 // scalar function (not a window function, not an aggregate) with OVER()
-// still raises 0A000 — PostgreSQL's ParseFuncOrColumn/transformWindowFuncCall
+// still raises 42809 — PostgreSQL's ParseFuncOrColumn/transformWindowFuncCall
 // reject exactly this class of name, and the M0134-0022b widening of
 // analyzeWindowFuncCall's default arm must not blanket-accept everything.
 func TestWindowNonAggregateNonWindowFuncStillErrors(t *testing.T) {
@@ -220,9 +220,9 @@ func TestWindowNonAggregateNonWindowFuncStillErrors(t *testing.T) {
 
 	_, err := runQueryWithErr(ctx, "SELECT abs(x) OVER () FROM (VALUES(1)) v(x)")
 	if err == nil {
-		t.Fatalf("abs(x) OVER () did not error, want 0A000")
+		t.Fatalf("abs(x) OVER () did not error, want 42809")
 	}
-	if !strings.Contains(err.Error(), "0A000") {
-		t.Fatalf("err = %q, want it to carry SQLSTATE 0A000", err.Error())
+	if !strings.Contains(err.Error(), "42809") {
+		t.Fatalf("err = %q, want it to carry SQLSTATE 42809", err.Error())
 	}
 }

@@ -93,7 +93,7 @@ func evalPgReplicationOriginAdvance(x *optimizer.FuncCall, slot SlotView, ctx *C
 	lsn, perr := parsePgLSN(args[1].StringValue())
 	if perr != nil {
 		return Datum{}, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type pg_lsn: %q", args[1].StringValue())}
+			Message: fmt.Sprintf("invalid input syntax for type pg_lsn: \"%s\"", args[1].StringValue())}
 	}
 	name := args[0].StringValue()
 	id, ok := replOriginByName(ctx, name)

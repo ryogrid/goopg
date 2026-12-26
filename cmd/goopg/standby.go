@@ -642,6 +642,12 @@ func (sc *standbyController) finalizePromotion() error {
 		walArchiver.Notify(xlog.TimelineHistoryFileName(newTLI))
 	}
 
+	if err := sc.rt.MultiXact.CatchUp(false); err != nil {
+		return fmt.Errorf("promote: %w", err)
+	}
+	if err := sc.rt.ReloadForkMaps(); err != nil {
+		return fmt.Errorf("promote: %w", err)
+	}
 	if err := initdb.RemoveStandbySignal(sc.rt.DataDir); err != nil {
 		return fmt.Errorf("promote: remove standby.signal: %w", err)
 	}
@@ -1091,6 +1097,12 @@ type archiveRecoveryEnd struct {
 func promoteAfterRecovery(rt *initdb.Runtime, end archiveRecoveryEnd, logger *slog.Logger) error {
 	if rt.DataDir == "" {
 		return nil
+	}
+	if err := rt.MultiXact.CatchUp(false); err != nil {
+		return fmt.Errorf("promote after recovery: %w", err)
+	}
+	if err := rt.ReloadForkMaps(); err != nil {
+		return fmt.Errorf("promote after recovery: %w", err)
 	}
 	oldTLI, err := initdb.LoadOrCreateTimelineID(rt.DataDir)
 	if err != nil {
@@ -1739,7 +1751,7 @@ func restoreReplayedPrepared(rt *initdb.Runtime, logger *slog.Logger, known []in
 		st, _ := xlog.ParseTwoPhaseState(p.State)
 		logger.Info("recovering prepared transaction", "xid", p.XID, "gid", p.GID, "subxacts", len(p.Subxacts))
 		out = append(out, initdb.RecoveredPrepared{
-			GID: p.GID, XID: p.XID, Tx: tx, Database: st.Database, Owner: st.Owner, PreparedAt: st.PreparedAt,
+			GID: p.GID, XID: p.XID, Tx: tx, Database: st.Database, Owner: st.Owner, PreparedAt: st.PreparedAt, Locks: st.Locks,
 		})
 	}
 	return out

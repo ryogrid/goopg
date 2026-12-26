@@ -180,7 +180,7 @@ func TestParseCreateFunctionMultiWordArgTypes(t *testing.T) {
 		// the packed INTERVAL_TYPMOD rides in Args (YEAR TO MONTH, full prec).
 		{`CREATE FUNCTION f(interval year to month) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$`, "", "interval", []int64{(6 << 16) | 0xFFFF}},
 		// The `name type` form still wins when the name is present.
-		{`CREATE FUNCTION f(a bit) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$`, "a", "bit", nil},
+		{`CREATE FUNCTION f(a bit) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$`, "a", "bit", []int64{1}},
 		{`CREATE FUNCTION f(a double precision) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$`, "a", "float8", nil},
 		{`CREATE FUNCTION f(b timestamp with time zone) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$`, "b", "timestamptz", nil},
 	}

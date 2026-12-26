@@ -31,7 +31,7 @@ func isFKErr(err error) bool {
 //
 // Root cause (tmp/ralph-handoffs/m0134-0005h-probe/report.md): the deferred
 // FK queue always records the partitioned ROOT's table name (FK definitions
-// live only on the root — checkFKInsertForConstraints,
+// live only on the root — fkEvent.run,
 // internal/executor/operators_fk.go), and the COMMIT-tier scan
 // (fullTableFKCheck, operators_fk.go) scanned ONLY that exact table object.
 // A partitioned root has zero physical blocks, so the scan found nothing and
@@ -380,5 +380,38 @@ func TestPort_PartitionedAddForeignKeySatisfiedSucceeds(t *testing.T) {
 	}
 	if err := runSQLSimple(t, c, "DROP TABLE fk_parent"); err != nil {
 		t.Fatalf("drop parent: %v", err)
+	}
+}
+
+// A partition can have a deferred foreign key of its own: its rows are checked, and
+// none of the other partitions. The table is not altered while a check is due.
+func TestPort_DeferredFKOfOnePartition(t *testing.T) {
+	c := newCluster(t, "partowndeferfk")
+	mustInitStart(t, c)
+	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
+	if err := runSQLSimple(t, c, `create table ra (i int primary key); insert into ra values (1);
+		create table pa (k int, v int) partition by list (k);
+		create table pa1 partition of pa for values in (1);
+		create table pa2 partition of pa for values in (2);
+		alter table pa1 add constraint own foreign key (v) references ra deferrable initially deferred;
+		insert into pa values (2, 99)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		sql  string
+		want string
+	}{
+		{"insert into pa values (1, 1)", ""},
+		{"insert into pa values (1, 1); alter table pa alter v type bigint", `cannot ALTER TABLE "pa1" because it has pending trigger events`},
+		{"insert into pa values (1, 7)", `violates foreign key constraint "own"`},
+		{"insert into pa values (1, 7); alter table pa alter v type int", `cannot ALTER TABLE "pa1" because it has pending trigger events`},
+	} {
+		err := runSQLSimple(t, c, "begin; "+tc.sql+"; commit")
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: %v, want %q", tc.sql, err, tc.want)
+		}
+		if err != nil {
+			_ = runSQLSimple(t, c, "rollback")
+		}
 	}
 }

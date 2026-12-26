@@ -1,0 +1,15 @@
+create temp table a(id int,k int,v int,s text); insert into a values (1,0,1,'a'),(2,1,null,'b'),(3,1,2,null),(4,2,2,'c'),(5,null,3,'a'),(6,3,null,null),(7,3,3,'ab'),(8,4,0,''),(9,null,null,'b'),(10,2,2,'c');
+create temp table b(x int, y int, p text); insert into b select i%50, i%47, repeat('x',100) from generate_series(1,3000) i; create index on b(x); analyze a; analyze b;
+set enable_hashjoin=off; set enable_mergejoin=off; set enable_seqscan=off;
+select count(*) from a t2 left join a t3 on t2.v = t3.k and t2.k = t3.k, b t4 where t2.k = t4.x and t4.y = t2.v;
+select count(*), count(t4.x) from a t2 left join b t4 on t2.v = t4.x and t2.k = t4.x;
+select count(*) from a t2 left join a t3 on t2.v = t3.k and t2.k = t3.k left join b t4 on t2.k = t4.x and t4.y = t2.v;
+reset enable_hashjoin; set enable_nestloop=off;
+select count(*) from a t2 left join a t3 on t2.v = t3.k and t2.k = t3.k, b t4 where t2.k = t4.x and t4.y = t2.v;
+reset enable_mergejoin; set enable_hashjoin=off;
+select count(*) from a t2 left join a t3 on t2.v = t3.k and t2.k = t3.k, b t4 where t2.k = t4.x and t4.y = t2.v;
+reset all;
+select count(*) from a t2 left join (values (1), (2), (null)) t3(k) on t2.v = t3.k and t2.k = t3.k, lateral (select t5.id as k, t2.v as k1 from a t5 offset 0) t4 where (t2.k = t4.k1 and t4.k = t2.v);
+select count(*) from a t2 left join (values (1), (2), (null)) t3(k) on t2.v = t3.k and t2.k = t3.k, lateral (select t5.id as k, t5.v as k1 from a t5 where t5.id<>t2.id offset 0) t4 where (t2.k = t4.k1 and t4.k = t2.v);
+select count(*) from a t2 left join (values (1), (2), (null)) t3(k) on t2.v = t3.k and t2.k = t3.k, (select t5.id as k, t5.v as k1 from a t5 offset 0) t4 where (t2.k = t4.k1 and t4.k = t2.v);
+select count(*) from a t2 left join a t3 on t2.v = t3.k and t2.k = t3.k, a t4 where (t2.k = t4.v and t4.id = t2.v);

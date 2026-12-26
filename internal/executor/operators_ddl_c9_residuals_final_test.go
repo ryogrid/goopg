@@ -268,7 +268,7 @@ func TestC9DropConstraintOnlyDoesNotCascade(t *testing.T) {
 	// test — which is about DROP ... ONLY, not ADD — seeds with a plain
 	// (non-ONLY) ADD that cascades to the child normally (the child copy is
 	// inherited, InhCount=1).
-	if err := runDDL(t, ctx, "ALTER TABLE p ADD CONSTRAINT check_b CHECK (b <> 'zz')"); err != nil {
+	if err := runDDL(t, ctx, "ALTER TABLE p ADD CONSTRAINT check_b CHECK (b <> 99)"); err != nil {
 		t.Fatalf("ADD CONSTRAINT check_b: %v", err)
 	}
 	if n, _, _ := checkB("c"); n != 1 {
@@ -293,7 +293,7 @@ func TestC9DropConstraintOnlyDoesNotCascade(t *testing.T) {
 	// P2: the plain (recursive) drop deletes the child's own row outright.
 	// Re-add to the parent; the child's now-local copy (from P1) merges back
 	// to inherited (InhCount=1, IsLocal=false).
-	if err := runDDL(t, ctx, "ALTER TABLE p ADD CONSTRAINT check_b CHECK (b <> 'zz')"); err != nil {
+	if err := runDDL(t, ctx, "ALTER TABLE p ADD CONSTRAINT check_b CHECK (b <> 99)"); err != nil {
 		t.Fatalf("ADD CONSTRAINT check_b: %v", err)
 	}
 	if n, _, _ := checkB("c"); n != 1 {

@@ -8,7 +8,7 @@ import (
 // TestUpdateCoercesDateLiteralBeforeFKCheck pins the UPDATE-side half of the
 // M-NIGHTLY 2026-07-15 follow-up: insertOp.Next's coercion switch was
 // extended to date/timestamp/timestamptz/numeric, but every UPDATE new-row
-// construction site (updateViaIndex, updateOp.Next, updateWithFrom) built
+// construction site (updateViaIndex, updateOp.Next, updateRow) built
 // newRow straight from evalExpr(Set[i], ...) with no column-type coercion at
 // all — an UPDATE ... SET on a DATE column left the FK-violation DETAIL line
 // rendering the raw un-reformatted literal, ignoring `SET datestyle`, unlike

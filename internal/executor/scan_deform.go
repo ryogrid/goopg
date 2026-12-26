@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"slices"
+
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 )
@@ -177,6 +179,17 @@ func deformScanVisit(e optimizer.Expr, visit func(idx int)) bool {
 			}
 		}
 		return true
+	case *optimizer.CaseExpr:
+		parts := []optimizer.Expr{x.Operand, x.Else}
+		for _, w := range x.Whens {
+			parts = append(parts, w.When, w.Then)
+		}
+		for _, p := range parts {
+			if p != nil && !deformScanVisit(p, visit) {
+				return false
+			}
+		}
+		return true
 	case *optimizer.SubqueryExpr:
 		args, ok := deformSublinkArgs(x)
 		if !ok {
@@ -268,7 +281,7 @@ func deformSortKeyExprs(keys []optimizer.SortKey) []optimizer.Expr {
 	}
 	out := make([]optimizer.Expr, 0, len(keys))
 	for i := range keys {
-		out = append(out, keys[i].Expr)
+		out = append(out, keys[i].Source())
 	}
 	return out
 }
@@ -393,6 +406,12 @@ func deformProjectBelow(p *optimizer.Project, incoming int, live []bool) int {
 			}
 		}
 	}
+	if w := rowMarksFrom(p.Child); w >= 0 {
+		targets = slices.DeleteFunc(slices.Clone(targets), func(e optimizer.Expr) bool {
+			c, ok := e.(*optimizer.ColumnRef)
+			return ok && c.Index >= w
+		})
+	}
 	if isIdentityProject(p) {
 		// Identity targets are genuine consumers in child-output
 		// space (a root SELECT a,b reads columns 0..1 of the leaf
@@ -414,6 +433,23 @@ func deformProjectBelow(p *optimizer.Project, incoming int, live []bool) int {
 	// lineitem column order makes TPC-H Q17's probe projection
 	// reordered, so all 16 columns were deformed and cloned per row.
 	return deformFoldRefs(deformBoundNone, targets...)
+}
+
+// rowMarksFrom is where the junk columns with the identity of the row begin in the
+// output of a scan, or -1. They are not in the tuple, so they need no deforming.
+func rowMarksFrom(n optimizer.Node) int {
+	for {
+		f, ok := n.(*optimizer.Filter)
+		if !ok {
+			break
+		}
+		n = f.Child
+	}
+	switch n.(type) {
+	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.BitmapHeapScan:
+		return slices.IndexFunc(n.Output(), func(c optimizer.SchemaColumn) bool { return c.Resjunk })
+	}
+	return -1
 }
 
 // projectLiveSet marks the targets of p that its consumers read, or returns
@@ -474,7 +510,7 @@ func projectLiveSet(p *optimizer.Project, consumers []optimizer.Expr) []bool {
 // enumerate) and collects their column references. It gives up on anything
 // that can read the row as a whole or outside its cells: a whole-row or
 // negative ColumnRef, a merge whole-row reference, a ctid / tableoid read, or
-// a sublink (an unlowered one pushes the entire outer row). Columns past the
+// a sublink that gets the entire outer row (readsWholeRow). Columns past the
 // highest reference are left out of the mask, which reads them as dead.
 func consumerLiveColumns(consumers []optimizer.Expr) []bool {
 	live := []bool{}
@@ -496,6 +532,8 @@ func consumerLiveColumns(consumers []optimizer.Expr) []bool {
 				live[r.Index] = true
 			case *optimizer.SubqueryExpr, *optimizer.MergeWholeRowRef, *optimizer.CTIDExpr, *optimizer.TableOidExpr:
 				known = false
+			default:
+				known = known && !readsWholeRow(x)
 			}
 		})
 		if !ok || !known {
@@ -503,6 +541,23 @@ func consumerLiveColumns(consumers []optimizer.Expr) []bool {
 		}
 	}
 	return live
+}
+
+// readsWholeRow says that x is a sublink, other than a scalar one, whose plan reads
+// the row it is evaluated for through Context.OuterRows, as its references were not
+// made parameters: the columns are not among the expressions of x.
+func readsWholeRow(x optimizer.Expr) bool {
+	switch s := x.(type) {
+	case *optimizer.InExpr:
+		return s.Plan != nil && !s.IsNonCorrelated && len(s.ParParam) == 0
+	case *optimizer.ExistsExpr:
+		return !s.IsNonCorrelated && len(s.ParParam) == 0
+	case *optimizer.ArraySubqueryExpr:
+		return !s.IsNonCorrelated && len(s.ParParam) == 0
+	case *optimizer.MultiAssignSubqElem:
+		return s.Row != nil && !s.Row.IsNonCorrelated
+	}
+	return false
 }
 
 // aggConsumerExprs is every expression a plain or partial Aggregate evaluates
@@ -722,7 +777,7 @@ func deformSplitPredicate(pred optimizer.Expr, leftW, rightW int) (left, right i
 // residual half; the keys inside it double-cover by union, which is safe.
 func deformJoinBounds(p *optimizer.Join, incoming int) (left, right int) {
 	leftW, rightW := deformSideWidth(p.Left), deformSideWidth(p.Right)
-	if leftW <= 0 || rightW <= 0 {
+	if leftW <= 0 || rightW <= 0 || len(p.InnerMarks()) > 0 {
 		return deformBoundFull, deformBoundFull
 	}
 	var leftAbove, rightAbove int
@@ -744,46 +799,80 @@ func deformJoinBounds(p *optimizer.Join, incoming int) (left, right int) {
 	return left, deformUnionBound(rightAbove, deformUnionBound(rightKeys, rightSplit))
 }
 
-// joinLeftConsumers translates the consumers of a join's merged (left++right)
-// output into the expressions that read its LEFT rows, for buildCompleteChild:
-// one ColumnRef per live left column, plus the join's own readers of the left
-// row — the merged-space predicate (folded into the live set) and the left
-// halves of its equi-key pairs, which evaluate positionally against left rows
+// joinConsumers translates the consumers of a join's merged (left++right)
+// output into the expressions that read its left and its right rows, for
+// buildCompleteChild: one ColumnRef per live column of the side, plus the join's
+// own readers of the row — the merged-space predicate (folded into the live set)
+// and the side's halves of the equi-key pairs, which evaluate positionally
 // (deformPositionalKeys). ok is false — build the join normally — for a join
 // type whose output is not that layout, a LATERAL or null-aware join, a
 // layout the side widths do not account for, or consumers whose reads
 // consumerLiveColumns cannot enumerate.
-func joinLeftConsumers(p *optimizer.Join, consumers []optimizer.Expr) ([]optimizer.Expr, bool) {
+func joinConsumers(p *optimizer.Join, consumers []optimizer.Expr) (left, right []optimizer.Expr, ok bool) {
 	switch p.Type {
 	case optimizer.JoinTypeInner, optimizer.JoinTypeLeft, optimizer.JoinTypeCross:
 	default:
-		return nil, false
+		return nil, nil, false
 	}
-	if p.Lateral || p.NullAware || len(p.UsingLeftCols) > 0 {
-		return nil, false
+	if p.Lateral || p.NullAware {
+		return nil, nil, false
 	}
 	leftW, rightW := deformSideWidth(p.Left), deformSideWidth(p.Right)
 	if leftW <= 0 || rightW <= 0 || len(p.Output()) != leftW+rightW {
-		return nil, false
+		return nil, nil, false
 	}
 	live := consumerLiveColumns(append(append([]optimizer.Expr(nil), consumers...), p.Predicate))
 	if live == nil {
-		return nil, false
+		return nil, nil, false
 	}
+	left, right = columnRefs(readSetSlice(live, 0, leftW)), columnRefs(readSetSlice(live, leftW, leftW+rightW))
+	if len(p.HashKeys) > 0 {
+		for _, k := range p.HashKeys {
+			left, right = append(left, k.Left), append(right, k.Right)
+		}
+	} else {
+		left, right = append(left, p.LeftKey), append(right, p.RightKey)
+	}
+	return left, right, true
+}
+
+// columnRefs reads the columns of set.
+func columnRefs(set []bool) []optimizer.Expr {
 	var out []optimizer.Expr
-	for i := range min(len(live), leftW) {
-		if live[i] {
+	for i, read := range set {
+		if read {
 			out = append(out, &optimizer.ColumnRef{Index: i})
 		}
 	}
-	if len(p.HashKeys) > 0 {
-		for _, k := range p.HashKeys {
-			out = append(out, k.Left)
-		}
-	} else {
-		out = append(out, p.LeftKey)
+	return out
+}
+
+// nliReadSets splits what the parent of a NestedLoopIndexJoin reads of its rows over
+// the outer side and the probe. nil is every column. The probe's keys read the
+// outer row.
+func nliReadSets(p *optimizer.NestedLoopIndexJoin, need []bool) (outer, inner []bool) {
+	outerW, innerW := deformSideWidth(p.Outer), deformNLIInnerWidth(p.Inner)
+	if need == nil || outerW <= 0 || innerW <= 0 {
+		return nil, nil
 	}
-	return out, true
+	switch p.Type {
+	case optimizer.JoinTypeInner, optimizer.JoinTypeLeft:
+		if len(p.Output()) != outerW+innerW {
+			return nil, nil
+		}
+	case optimizer.JoinTypeSemi, optimizer.JoinTypeAnti:
+		if len(p.Output()) != outerW || len(p.InnerMarks()) > 0 {
+			return nil, nil
+		}
+	default:
+		return nil, nil
+	}
+	pred, keys := exprReadSet([]optimizer.Expr{p.Predicate}), lateralOuterReadSet(p.Inner)
+	all := readSetFit(readSetUnion(need, pred), outerW+innerW)
+	if all == nil {
+		return nil, nil
+	}
+	return readSetFit(readSetUnion(readSetSlice(all, 0, outerW), keys), outerW), readSetSlice(all, outerW, outerW+innerW)
 }
 
 // deformLateralOuterRefs is the left-side bound a LATERAL join's inner reads
@@ -846,6 +935,8 @@ func deformLateralOuterRefs(right optimizer.Node) int {
 				if !r.IsNonCorrelated || len(r.ParParam) > 0 {
 					known = false
 				}
+			default:
+				known = known && !readsWholeRow(x)
 			}
 		})
 		return ok && known
@@ -979,7 +1070,7 @@ func deformIndexLeafBound(incoming int, cond optimizer.Expr, index *catalog.Inde
 		return bound
 	}
 	if index != nil && table != nil {
-		for _, kc := range index.Columns {
+		for _, kc := range append(indexExpressionColumns(index, table), index.Columns...) {
 			for j, tc := range table.Columns {
 				if tc.Name == kc {
 					if j > bound {

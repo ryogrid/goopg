@@ -2,7 +2,6 @@ package executor
 
 import (
 	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -28,6 +27,10 @@ type copyToFormat struct {
 	// CSV output. forceQuoteAll is the `FORCE QUOTE *` form.
 	forceQuote    map[string]bool
 	forceQuoteAll bool
+	// forceNotNull and forceNull are COPY FROM's options FORCE_NOT_NULL and
+	// FORCE_NULL for each field.
+	forceNotNull, forceNull []bool
+	headerMatch             bool // COPY FROM checks the names of the header
 }
 
 // copyToFormatFromOptions interprets the parsed COPY options into a
@@ -38,9 +41,9 @@ func copyToFormatFromOptions(opts []parser.CopyOption) copyToFormat {
 	f := copyToFormat{
 		delim:   '\t',
 		quote:   '"',
-		escape:  '"',
 		nullStr: `\N`,
 	}
+	var haveDelim, haveNull bool
 	for _, o := range opts {
 		switch strings.ToLower(o.Name) {
 		case "format":
@@ -55,8 +58,10 @@ func copyToFormatFromOptions(opts []parser.CopyOption) copyToFormat {
 			// Bare HEADER, or HEADER true/on. "match" is an input-only
 			// directive; for output it behaves as a header line too.
 			f.header = o.Bool || copyOptionTruthy(o.Value)
+			f.headerMatch = strings.EqualFold(o.Value, "match")
 		case "delimiter":
 			if len(o.Value) > 0 {
+				haveDelim = true
 				f.delim = o.Value[0]
 			}
 		case "quote":
@@ -68,6 +73,7 @@ func copyToFormatFromOptions(opts []parser.CopyOption) copyToFormat {
 				f.escape = o.Value[0]
 			}
 		case "null":
+			haveNull = true
 			f.nullStr = o.Value
 		case "default":
 			f.hasDefault, f.defaultStr = true, o.Value
@@ -86,12 +92,15 @@ func copyToFormatFromOptions(opts []parser.CopyOption) copyToFormat {
 	}
 	// CSV defaults differ from TEXT: comma delimiter, empty NULL string.
 	if f.csv {
-		if f.delim == '\t' {
+		if !haveDelim {
 			f.delim = ','
 		}
-		if f.nullStr == `\N` {
+		if !haveNull {
 			f.nullStr = ""
 		}
+	}
+	if f.escape == 0 {
+		f.escape = f.quote
 	}
 	return f
 }
@@ -108,14 +117,14 @@ func copyOptionTruthy(v string) bool {
 func (f copyToFormat) hasHeader() bool { return f.header }
 
 // appendHeader writes the column-name header line. CSV column names follow
-// CSV quoting rules (but never force-quote); TEXT names use text escaping.
+// CSV quoting rules, without FORCE_QUOTE; TEXT names use text escaping.
 func (f copyToFormat) appendHeader(dst []byte, cols []catalog.Column) []byte {
 	for i, c := range cols {
 		if i > 0 {
 			dst = append(dst, f.delim)
 		}
 		if f.csv {
-			dst = appendCsvField(dst, c.Name, false, f.delim, f.quote, f.escape)
+			dst = appendCsvField(dst, c.Name, c.Name == f.nullStr, f.delim, f.quote, f.escape)
 		} else {
 			dst = appendCopyTextEscaped(dst, c.Name)
 		}
@@ -123,13 +132,11 @@ func (f copyToFormat) appendHeader(dst []byte, cols []catalog.Column) []byte {
 	return append(dst, '\n')
 }
 
-// EncodeCopyCsvRow renders one row in CSV format per the supplied format
-// settings. NULL fields are written as the (unquoted) null string; all
-// other fields are quoted when they need it or when force-quote applies.
-// dateStyle/dateOrder select DATE column rendering, same as EncodeCopyTextRow.
-// byteaMode selects the `bytea_output` GUC's rendering, same as
-// EncodeCopyTextRow (M0134-0001 S12).
-func EncodeCopyCsvRow(dst []byte, row Row, cols []catalog.Column, f copyToFormat, dateStyle, dateOrder, timeZone, byteaMode string, cat catalog.Catalog, qualify bool, visible ...func(schema string) bool) ([]byte, error) {
+// appendCopyCsvRow is CopyOneRowTo for the format csv: NULL is the NULL string
+// without quotes, other values are quoted when they need it or FORCE_QUOTE
+// asks for it.
+func appendCopyCsvRow(dst []byte, row Row, cols []catalog.Column, f copyToFormat, out *RowOutput) ([]byte, error) {
+	out.NextRow()
 	for i, c := range cols {
 		if i > 0 {
 			dst = append(dst, f.delim)
@@ -139,15 +146,13 @@ func EncodeCopyCsvRow(dst []byte, row Row, cols []catalog.Column, f copyToFormat
 			dst = append(dst, f.nullStr...)
 			continue
 		}
-		s, err := datumToCopyText(c.Type, d, dateStyle, dateOrder, timeZone, byteaMode, cat, qualify, visible...)
-		if err != nil {
-			return nil, err
+		if d.Kind == KindToastPointer {
+			return nil, errToastPointerOutput
 		}
-		// Force-quote when the rendered text would otherwise be
-		// indistinguishable from NULL (matches f.nullStr unquoted) or,
-		// on a single-column row, from the COPY end-of-data marker `\.`
-		// (postgres/src/backend/commands/copyto.c CopyAttributeOutCSV).
-		fq := f.forceQuoteAll || f.forceQuote[c.Name] || s == f.nullStr || (len(cols) == 1 && s == "\\.")
+		s := out.text(i, d)
+		// Quotes tell the value from NULL and, in a row of one column, from the
+		// end marker (CopyAttributeOutCSV).
+		fq := f.forceQuoteAll || f.forceQuote[c.Name] || string(s) == f.nullStr || (len(cols) == 1 && string(s) == "\\.")
 		dst = appendCsvField(dst, s, fq, f.delim, f.quote, f.escape)
 	}
 	return append(dst, '\n'), nil
@@ -171,32 +176,17 @@ var errCsvIncompleteRecord = errors.New("COPY CSV: record continues on the next 
 // input functions through datumsFromCopyFields, so the CSV and TEXT readers
 // cannot drift on the GUC-dependent types. M0119-0006 (48th slice).
 func DecodeCopyCsvRow(line []byte, cols []catalog.Column, f copyToFormat, timeZone string) (Row, error) {
-	row, _, err := decodeCopyCsvRowDefaults(line, cols, f, timeZone)
-	return row, err
-}
-
-// decodeCopyCsvRowDefaults is DecodeCopyCsvRow that also reports which fields
-// matched the DEFAULT marker (nil when none did).
-func decodeCopyCsvRowDefaults(line []byte, cols []catalog.Column, f copyToFormat, timeZone string) (Row, []bool, error) {
 	if len(cols) == 0 {
-		row, err := decodeZeroColumnCopyRow(line)
-		return row, nil, err
+		return decodeZeroColumnCopyRow(line)
 	}
 	fields, err := parseCopyCsvFields(line, f)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	// Upstream reports the two field-count mismatches with distinct
-	// messages (copyfromparse.c NextCopyFrom / CopyReadAttributesCSV);
-	// the TEXT reader's own message is left as it was.
-	if len(fields) > len(cols) {
-		return nil, nil, errCopyExtraData
+	if err := checkCopyFieldCount(fields, cols); err != nil {
+		return nil, err
 	}
-	if len(fields) < len(cols) {
-		return nil, nil, fmt.Errorf("missing data for column %q", cols[len(fields)].Name)
-	}
-	row, err := datumsFromCopyFields(fields, cols, timeZone)
-	return row, copyDefaultMask(fields), err
+	return datumsFromCopyFields(fields, cols, timeZone)
 }
 
 // parseCopyCsvFields splits one CSV record into fields, mirroring
@@ -211,7 +201,8 @@ func decodeCopyCsvRowDefaults(line []byte, cols []catalog.Column, f copyToFormat
 //   - the NULL rule keys on quoting, not on content: an UNQUOTED field
 //     whose raw text equals the null string is SQL NULL, while a quoted
 //     field is never NULL (so with the CSV default null string, `,,` is
-//     two NULLs but `"",""` is two empty strings).
+//     two NULLs but `"",""` is two empty strings), unless FORCE_NULL or
+//     FORCE_NOT_NULL say otherwise.
 func parseCopyCsvFields(line []byte, f copyToFormat) ([]copyField, error) {
 	var out []copyField
 	pos := 0
@@ -260,7 +251,17 @@ func parseCopyCsvFields(line []byte, f copyToFormat) ([]copyField, error) {
 		if foundDelim {
 			rawEnd--
 		}
-		if !sawQuote && string(field) == f.nullStr {
+		isNull := string(field) == f.nullStr
+		if i := len(out); sawQuote {
+			isNull = isNull && i < len(f.forceNull) && f.forceNull[i]
+		} else if isNull && i < len(f.forceNotNull) && f.forceNotNull[i] {
+			out, isNull = append(out, copyField{bytes: []byte(f.nullStr)}), false
+			if !foundDelim {
+				break
+			}
+			continue
+		}
+		if isNull {
 			out = append(out, copyField{isNull: true})
 		} else if f.hasDefault && string(line[rawStart:rawEnd]) == f.defaultStr {
 			// CopyReadAttributesCSV compares the RAW field (quotes included)
@@ -287,7 +288,7 @@ func parseCopyCsvFields(line []byte, f copyToFormat) ([]copyField, error) {
 // return. Embedded quote and escape characters are prefixed by the escape
 // character (which defaults to the quote character, yielding doubled
 // quotes). Mirrors PostgreSQL's CopyAttributeOutCSV. M0097-0024.
-func appendCsvField(dst []byte, s string, force bool, delim, quote, escape byte) []byte {
+func appendCsvField[T string | []byte](dst []byte, s T, force bool, delim, quote, escape byte) []byte {
 	needQuote := force
 	if !needQuote {
 		for i := 0; i < len(s); i++ {

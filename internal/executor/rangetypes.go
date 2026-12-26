@@ -6,8 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/goopg/goopg/internal/utils/adt/array"
-	"github.com/goopg/goopg/internal/utils/misc"
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // Range type input, output and the range constructor functions.
@@ -93,7 +94,7 @@ var builtinRangeTypes = map[string]builtinRangeType{
 // goopg writes pg_range.rngcanonical = 0 for them (see sys_pg_range.go), so
 // applying one here would diverge from what the catalog advertises.
 func lookupRangeTypeForIO(name string, ctx *Context) (builtinRangeType, bool) {
-	lower := strings.ToLower(strings.TrimSpace(name))
+	lower := strings.TrimSpace(name)
 	if after, ok := strings.CutPrefix(lower, "pg_catalog."); ok {
 		lower = after
 	}
@@ -109,6 +110,18 @@ func lookupRangeTypeForIO(name string, ctx *Context) (builtinRangeType, bool) {
 	return builtinRangeType{}, false
 }
 
+func isMultirangeTypeName(ctx *Context, name string) bool {
+	switch name {
+	case "int4multirange", "int8multirange", "nummultirange", "datemultirange", "tsmultirange", "tstzmultirange":
+		return true
+	}
+	if ctx == nil || ctx.Catalog == nil || parsefunc.IsBuiltinType(name) {
+		return false
+	}
+	_, ok := ctx.Catalog.LookupRangeTypeByMultirangeName(name)
+	return ok
+}
+
 // rangeBound mirrors upstream's RangeBound (rangetypes.h:60-66).
 type rangeBound struct {
 	val       Datum
@@ -119,7 +132,7 @@ type rangeBound struct {
 
 func rangeMalformed(input, detail string, pos int) error {
 	return &ExecError{Code: "22P02", Pos: pos,
-		Message: fmt.Sprintf("malformed range literal: %q", input),
+		Message: fmt.Sprintf("malformed range literal: \"%s\"", input),
 		Detail:  detail}
 }
 
@@ -348,20 +361,22 @@ func rangeMakeText(info builtinRangeType, lower, upper rangeBound, empty bool, p
 		if err != nil {
 			return "", err
 		}
+		if info.canonical != rangeCanonicalNone && rangeHasLbound(flags) && rangeHasUbound(flags) {
+			// (1,2) of integers has nothing between its bounds.
+			if c, err := rangeCmpBoundValues(lower, upper, pos); err != nil {
+				return "", err
+			} else if c == 0 && flags&(rangeFlagLbInc|rangeFlagUbInc) != rangeFlagLbInc|rangeFlagUbInc {
+				flags = rangeFlagEmpty
+			}
+		}
 	}
 
 	var lbText, ubText string
 	if rangeHasLbound(flags) {
-		var err error
-		if lbText, err = rangeBoundOut(lower.val, pos, ctx); err != nil {
-			return "", err
-		}
+		lbText = fieldText(ctx, catalog.Type{Name: info.subtype}, lower.val)
 	}
 	if rangeHasUbound(flags) {
-		var err error
-		if ubText, err = rangeBoundOut(upper.val, pos, ctx); err != nil {
-			return "", err
-		}
+		ubText = fieldText(ctx, catalog.Type{Name: info.subtype}, upper.val)
 	}
 	return rangeDeparse(flags, lbText, ubText), nil
 }
@@ -393,7 +408,7 @@ func rangeCanonicalize(info builtinRangeType, flags byte, lower, upper rangeBoun
 		return flags, lower, upper, nil
 	}
 	// Lower bound: exclusive → inclusive by adding one step.
-	if rangeHasLbound(flags) && flags&rangeFlagLbInc == 0 {
+	if rangeHasLbound(flags) && flags&rangeFlagLbInc == 0 && !infiniteDate(info, lower.val) {
 		v, err := rangeBoundStep(info.canonical, lower.val, pos)
 		if err != nil {
 			return 0, lower, upper, err
@@ -402,7 +417,7 @@ func rangeCanonicalize(info builtinRangeType, flags byte, lower, upper rangeBoun
 		flags |= rangeFlagLbInc
 	}
 	// Upper bound: inclusive → exclusive by adding one step.
-	if rangeHasUbound(flags) && flags&rangeFlagUbInc != 0 {
+	if rangeHasUbound(flags) && flags&rangeFlagUbInc != 0 && !infiniteDate(info, upper.val) {
 		v, err := rangeBoundStep(info.canonical, upper.val, pos)
 		if err != nil {
 			return 0, lower, upper, err
@@ -411,6 +426,11 @@ func rangeCanonicalize(info builtinRangeType, flags byte, lower, upper rangeBoun
 		flags &^= rangeFlagUbInc
 	}
 	return flags, lower, upper, nil
+}
+
+// infiniteDate tells a bound that daterange_canonical leaves as it is.
+func infiniteDate(info builtinRangeType, d Datum) bool {
+	return info.canonical == rangeCanonicalDate && d.Kind == KindTime && (d.Int == math.MaxInt64 || d.Int == math.MinInt64)
 }
 
 // rangeBoundStep adds one to a discrete bound value, raising the subtype's own
@@ -438,11 +458,6 @@ func rangeBoundStep(kind rangeCanonicalKind, d Datum, pos int) (Datum, error) {
 		if d.Kind != KindTime {
 			return d, nil
 		}
-		// ±infinity dates are NOT stepped (DATE_NOT_FINITE guard in
-		// daterange_canonical).
-		if d.Int == math.MaxInt64 || d.Int == math.MinInt64 {
-			return d, nil
-		}
 		next := d.TimeValue().AddDate(0, 0, 1)
 		// IS_VALID_DATE — upstream's upper limit is 5874898-01-01 exclusive.
 		if next.Year() > 5874897 {
@@ -457,29 +472,15 @@ func rangeBoundStep(kind rangeCanonicalKind, d Datum, pos int) (Datum, error) {
 // Its errors are the SUBTYPE's errors, verbatim — `'[a,4)'::int4range` is
 // `invalid input syntax for type integer: "a"` in PG, not a range error.
 func rangeBoundIn(info builtinRangeType, s string, pos int, ctx *Context) (Datum, error) {
-	return evalCast(NewStringDatum(s), info.subtype, pos, ctx)
+	return rangeElement(info, NewStringDatum(s), pos, ctx)
 }
 
-// rangeBoundOut runs the subtype's output function over one bound value.
-// `::text` is goopg's spelling of "the type's output function".
-func rangeBoundOut(d Datum, pos int, ctx *Context) (string, error) {
-	out, err := evalCast(d, "text", pos, ctx)
-	if err != nil {
-		return "", err
+// rangeElement is d as a value of the subtype.
+func rangeElement(info builtinRangeType, d Datum, pos int, ctx *Context) (Datum, error) {
+	if d.Kind != KindString || ctx == nil {
+		return evalCast(d, info.subtype, pos, ctx)
 	}
-	if out.IsNull() {
-		return "", nil
-	}
-	// evalCast's "text" arm converts the kinds that need a session GUC to
-	// render (KindTime needs DateStyle/TimeZone, KindBytes needs
-	// bytea_output) and returns every OTHER kind unchanged — KindNumeric and
-	// KindInterval come back as themselves, not as a string. Datum.Format is
-	// the renderer for those, so take it whenever the cast did not actually
-	// produce a string; calling StringValue on a KindNumeric yields "".
-	if s, ok := datumAsString(out); ok {
-		return s, nil
-	}
-	return out.Format(), nil
+	return evalCastValue(ctx, optimizer.NewCastExpr(pos, nil, info.subtype, false), d)
 }
 
 // rangeIn is range_in (rangetypes.c:90): parse, run the subtype's input
@@ -533,7 +534,7 @@ func rangeConstructorFlags(s string, pos int) (lowerInc, upperInc bool, err erro
 }
 
 // evalRangeConstructor implements range_constructor2 / range_constructor3 for
-// the six built-in range types (pg_proc.dat OIDs 3840/3841, 3844/3845,
+// a user's range type and the six built-in ones (pg_proc.dat OIDs 3840/3841, 3844/3845,
 // 3933/3934, 3937/3938, 3941/3942, 3945/3946 — all already present in goopg's
 // pg_proc seed, which is why they resolve in the catalog but used to 42883 at
 // execution: the catalog advertised a function the executor never implemented).
@@ -541,7 +542,7 @@ func rangeConstructorFlags(s string, pos int) (lowerInc, upperInc bool, err erro
 // Both are proisstrict = 'f': a NULL bound means an INFINITE bound, not a NULL
 // result. A NULL flags argument, however, is its own error.
 func evalRangeConstructor(name string, args []Datum, pos int, ctx *Context) (Datum, error) {
-	info, ok := builtinRangeTypes[name]
+	info, ok := lookupRangeTypeForIO(name, ctx)
 	if !ok {
 		return Datum{}, &ExecError{Code: "42883", Pos: pos,
 			Message: fmt.Sprintf("function %s does not exist", name)}
@@ -588,51 +589,4 @@ func evalRangeConstructor(name string, args []Datum, pos int, ctx *Context) (Dat
 		return Datum{}, err
 	}
 	return NewStringDatum(text), nil
-}
-
-// restyleRangeText re-renders a stored tstzrange / tsrange / daterange text
-// under the session output style: each finite bound goes back through its
-// subtype's output (timestamptz_out in the session TimeZone and DateStyle,
-// timestamp_out / date_out in the DateStyle) and the range is deparsed again
-// (range_out). Text that does not parse, and infinite or absent bounds, are
-// kept as stored. M0149-0046e.
-func restyleRangeText(rangeType, s string, st array.OutputStyle) string {
-	flags, lb, ub, err := rangeParse(s, 0)
-	if err != nil || flags&rangeFlagEmpty != 0 {
-		return s
-	}
-	subtype := builtinRangeTypes[rangeType].subtype
-	out := func(b string) (string, bool) {
-		switch strings.ToLower(strings.TrimSpace(b)) {
-		case "infinity", "-infinity":
-			return b, true
-		}
-		d, err := evalCast(NewStringDatum(b), subtype, 0, nil)
-		if err != nil || d.IsNull() || d.Kind != KindTime {
-			return b, false
-		}
-		switch rangeType {
-		case "tstzrange":
-			return misc.FormatTimestampTZ(d.TimeValue(), st.Style, st.Order, st.Zone), true
-		case "tsrange":
-			return misc.FormatTimestamp(d.TimeValue(), st.Style, st.Order), true
-		default:
-			return misc.FormatDate(d.TimeValue(), st.Style, st.Order), true
-		}
-	}
-	if rangeHasLbound(flags) {
-		v, ok := out(lb)
-		if !ok {
-			return s
-		}
-		lb = v
-	}
-	if rangeHasUbound(flags) {
-		v, ok := out(ub)
-		if !ok {
-			return s
-		}
-		ub = v
-	}
-	return rangeDeparse(flags, lb, ub)
 }

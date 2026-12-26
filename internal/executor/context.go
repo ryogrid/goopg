@@ -5,12 +5,15 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
+	"github.com/goopg/goopg/internal/tsearch"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/commands/vacuum"
 	"github.com/goopg/goopg/internal/executor/kvcache"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/storage/lmgr/lockwait"
@@ -27,6 +30,16 @@ import (
 // Open / Next call. It is constructed by the wire-protocol path at
 // statement start and torn down at statement end.
 type Context struct {
+	// creating is the table that CREATE TABLE makes. The constraints and the partition
+	// key may already use its row type.
+	creating parser.ObjectName
+	// portal marks the context of a cursor's plan (NewPortalContext).
+	portal bool
+	// caseTest is the value of a CaseTestExpr.
+	caseTest Datum
+	// permsChecked says that checkPlanPermissions accepted the running
+	// statement; a plan that did not pass there is checked by its scans.
+	permsChecked bool
 	// Ctx, when non-nil, is the per-query cancellable context. Operators
 	// poll Ctx.Err() periodically to detect query cancellation
 	// (CancelRequest / psql Ctrl-C → SQLSTATE 57014).
@@ -38,10 +51,11 @@ type Context struct {
 	// PREPARE whose statement is being executed: PG reads its literals at
 	// PREPARE, so planning at EXECUTE must read them the same way.
 	PreparedLiterals *PreparedLiteralSettings
-	// Now is the wall-clock value `current_timestamp` and friends
-	// resolve to. Captured once at statement start so retries see
-	// consistent values, matching upstream.
+	// Now is the start of the transaction, the value of `current_timestamp` and
+	// friends. A transaction starts at the time of the message that begins it.
 	Now time.Time
+	// StatementNow is when the client's message came.
+	StatementNow time.Time
 	// MaxRows caps the number of rows the executor produces. Zero
 	// means unlimited. The extended-query protocol's Execute message
 	// passes through here.
@@ -67,6 +81,13 @@ type Context struct {
 	// M0134-0131 (infinite_recurse.sql).
 	RoutineDepth int
 
+	// recordResult is set for the call of a function that returns record. The
+	// function takes it and puts its rows there.
+	recordResult *recordResult
+	// recordArgs are the fields of the arguments that the parameters of type record
+	// of the called function take.
+	recordArgs []recordArg
+
 	// Mctx is the statement-level memory context (M0107-0001).
 	// Operators acquire child ExprContexts from it for per-row
 	// scratch; nil disables mctx-backed arena Datums (tests that
@@ -82,12 +103,17 @@ type Context struct {
 	// calling planner.Plan so that unqualified table names resolve via the
 	// session's search_path. Falls back to Catalog when nil. M0097-0022.
 	PlanCatalog catalog.Catalog
+	// callerPlanCatalog is PlanCatalog of the session while PlanCatalog has the
+	// search path of a function body (Routine.BodyPath).
+	callerPlanCatalog catalog.Catalog
+	aggRoutines       map[aggRoutineKey]aggFunc
+
 	TxnMgr      *transam.Manager
 	Tx          transam.Transaction
 	Snap        transam.Snapshot
 
 	// MultiXact is the process-shared MultiXact member store (the SLRU
-	// analog). It is consulted by the row-locking path (stampLockInner) to
+	// analog). It is consulted by the row-locking path (lockVersion) to
 	// (a) combine a new lock holder with an existing active lock holder into a
 	// MultiXactId rather than overwriting it, and (b) resolve a tuple's
 	// MultiXactId xmax back to its member transactions when checking lock
@@ -127,6 +153,8 @@ type Context struct {
 	// `OuterRows[len(OuterRows)-Level]` — Level 1 is the
 	// innermost outer scope.
 	OuterRows []Row
+	// outerTIDs are the ctids of those rows that have one (pushOuterRow).
+	outerTIDs []outerTID
 
 	// Sublink result caches (Stage 10, D4.4/D4.5). Two stores over one
 	// shared byte budget (subqBudget, capped at WorkMem/4 per ch.06
@@ -153,9 +181,23 @@ type Context struct {
 	subqCacheScoped *kvcache.Cache
 	subqCacheScope  int // OuterRows len for subqCacheScoped's entries
 
+	// begunScans are the foreign scans that BeginForeignScans has begun.
+	begunScans map[*optimizer.ForeignScan]ForeignScanState
+
 	// inListConsts holds each literal value-list IN's evaluated items for
 	// the statement (inListItems, expr.go).
 	inListConsts map[*optimizer.InExpr]*inListConst
+	// lastInText is the list that was probed last, with its items: a scan has
+	// most often only one.
+	lastInText      *optimizer.InExpr
+	lastInTextItems *inListText
+
+	// inImageTypes holds the results of inOperandImageType.
+	inImageTypes map[*optimizer.InExpr]inImage
+
+	// concatOps holds the results of concatOpOf.
+	concatOps map[*optimizer.BinaryOp]*concatOp
+
 	// inListPlanMeta holds each subquery IN's per-item comparison metadata
 	// (inListItemsEval): uniform across the items, so it is built once and
 	// resliced per row instead of allocated at the subquery's result size
@@ -198,11 +240,26 @@ type Context struct {
 	// O(1) lookups per outer row, avoiding O(N²) correlated SeqScan patterns
 	// even when no btree index exists. Keys are datumKey(inner_col_value);
 	// values are the projected result datum.
-	CorrSubqHashMaps map[*optimizer.SubqueryExpr]map[string]Datum
+	CorrSubqHashMaps map[*optimizer.SubqueryExpr]map[string]corrSubqValue
 	// partKeyExprs caches each partition key expression resolved against
 	// its partitioned table, so tuple routing resolves it once per
 	// statement, not once per row (P0-E31).
 	partKeyExprs map[parser.Expr]optimizer.Expr
+
+	// generatedCols and columnDefaults hold compiled generation expressions, by
+	// the column list they are for, and DEFAULTs of the statement's targets.
+	generatedCols  map[*catalog.Column]generatedCols
+	enumCols       map[columnList][]*catalog.EnumType // see enumColumns
+	columnDefaults map[parser.Expr]optimizer.Expr
+	// parentVirtual holds the virtual columns of a table for rows of another one
+	// that is below it, by their column lists.
+	parentVirtual map[[2]*catalog.Column][]optimizer.VirtualColumn
+	// domainCheckers holds the compiled constraints of each domain by its name.
+	domainCheckers map[string]*domainChecker
+	// tableChecks holds the compiled CHECK constraints of each table written.
+	tableChecks map[*catalog.Table]tableChecks
+	// domainColumns are the columns with such constraints.
+	domainColumns map[columnList][]domainColumn
 
 	// SubPlanHandles keeps each sublink's inner operator tree built
 	// (and, where safe, open) across outer rows — the Stage-9 (D4.2)
@@ -211,6 +268,7 @@ type Context struct {
 	// statement-dispatch seam. Nil until a sublink executes with the
 	// engine enabled (GOOPG_SUBPLAN_RESCAN, default on).
 	SubPlanHandles map[optimizer.Expr]*subPlanHandle
+	scanOwners     []*foreignScanOwner
 
 	// SubPlanStats records, per sublink expression, what its
 	// evaluation actually cost during this statement. It exists
@@ -278,6 +336,16 @@ type Context struct {
 	// SortWorkerStats below. EX0-03c.
 	SortStats map[*optimizer.Sort]SortStat
 
+	// HashAggStats is set by EXPLAIN ANALYZE, for the hashed aggregations and DISTINCTs.
+	HashAggStats map[optimizer.Node]*hashAggStat
+
+	// CTEStorage is the size of the tuplestores of WITH queries, for EXPLAIN ANALYZE.
+	CTEStorage map[string]*storageStat
+
+	// StorageStats is the size of the tuplestores of a node, for EXPLAIN ANALYZE;
+	// only a recursive union has two.
+	StorageStats map[optimizer.Node]*[2]storageStat
+
 	// SortWorkerStats carries one entry per worker per executed Sort node,
 	// folded post-join in MergeWorkerContext with each worker's explicit
 	// fan-out slot (never bare call order). Rendered as
@@ -298,9 +366,11 @@ type Context struct {
 	// MultiAssignSubqCache caches the result row of a MultiAssignSubqRow
 	// evaluation (tuple SET subquery). Keyed by *planner.MultiAssignSubqRow
 	// pointer (as uintptr). Cleared by the update executor at the start of
-	// each row's SET evaluation so correlated subqueries are re-evaluated
-	// per row while non-correlated ones are evaluated once per row.
+	// each row's SET evaluation. Only for correlated subqueries.
 	MultiAssignSubqCache map[uintptr][]Datum
+
+	// directTargets are the scans below the statement that change a foreign table.
+	directTargets map[*optimizer.ForeignScan]*foreignChangeOp
 
 	// StatsTarget is the effective `default_statistics_target`
 	// GUC value for the current statement. ANALYZE uses
@@ -310,6 +380,11 @@ type Context struct {
 	// registry; tests leave it zero unless they care about
 	// sample-size behaviour.
 	StatsTarget int
+
+	// VacuumDelay paces the running VACUUM or ANALYZE. Autovacuum says that
+	// it is that of an autovacuum worker.
+	VacuumDelay *vacuum.Delay
+	Autovacuum  bool
 
 	// ── parallel-query settings (docs/design/parallel-query, P1) ──────────
 	//
@@ -403,14 +478,31 @@ type Context struct {
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
 
+	// tsConfigs has the text search configurations that the statement uses.
+	tsConfigs map[uint32]*tsearch.Config
+	// keyEncoders are the key images of the types that the statement compares
+	// (key_image.go).
+	keyEncoders *keyEncoderCache
+
+	// replacedClassFlags has, between deleteCatalogRowsForOID and
+	// syncTableToCatalogHeap, what the ended pg_class rows said that goopg does
+	// not keep in memory.
+	replacedClassFlags map[uint32]*pgClassFlags
+	// replacedPrimaryKeys has, over the same time, the pg_constraint row of the
+	// table's primary key, if PostgreSQL wrote one: goopg itself writes none.
+	replacedPrimaryKeys map[uint32]Row
+
 	// uniqueProbes are the passed unique checks of the row whose first datum
 	// is uniqueProbeRow, until its index entries are inserted
 	// (unique_insert.go). M0149-0124.
 	uniqueProbes   []uniqueProbe
 	uniqueProbeRow *Datum
+	exprKeys       []exprKey // likewise the keys that the checks evaluated
 	// uniqueHolder is an open transaction that decides a conflict the last
 	// check found (noteKeyHolder).
 	uniqueHolder storage.TransactionID
+	// exclusionWait is what to report if the wait for it fails.
+	exclusionWait *lockWait
 
 	// heapFillfactorCache memoises the `fillfactor` reloption per relation
 	// OID for this session — goopg's stand-in for the rd_options PG reads off
@@ -470,15 +562,34 @@ type Context struct {
 	// registration (no real blocking lock). M0118-0003 (lock-nowait).
 	TxnLockBackendID lmgr.BackendID
 
+	// FastLocks holds the weak relation locks of a statement outside a
+	// transaction block. The server releases them, with BackendID's locks, once
+	// the statement's transaction has ended; nil when nobody does, and then such
+	// a lock is only waited for.
+	FastLocks *lmgr.FastPathLocks
+
+	// TxnFastLocks is the same for the locks of a transaction block
+	// (TxnLockBackendID).
+	TxnFastLocks *lmgr.FastPathLocks
+
+	// LockEpoch is ExclusiveLockEpoch from before the statement's snapshot was
+	// taken and its plan was made; see LockPlan.
+	LockEpoch uint64
+	// lockedTables are the tables that the statement LockPlan was last called for
+	// opens; the statement's root takes them when it starts.
+	lockedTables []TableUse
+	// CursorUses says whether an open cursor of the session reads the table.
+	CursorUses func(oid uint32) bool
+	// PlanRels are the relations of the cached plan about to run.
+	PlanRels []optimizer.PlanRelation
+
 	// ProcNum is the backend's slot index in the Manager's ProcArray.
 	// Set once per connection in serveConn and carried on every ectx so
 	// operators that call TxnMgr.Begin (e.g. execBegin) can supply it.
 	ProcNum int32
 
-	// WorkTableRows is set by RecursiveUnionOp during fixpoint
-	// iteration and read by WorkTableScanOp to produce rows from
-	// the current working table. M0016-0004 (recursive CTE).
-	WorkTableRows []Row
+	// workTables are those of the recursive queries whose recursive term is running.
+	workTables map[*optimizer.WorkTable]*workTable
 
 	// WorkMem is the per-operator memory budget in bytes for
 	// spill-to-disk. Zero means unlimited (no spill). Defaults to
@@ -501,6 +612,10 @@ type Context struct {
 	// nil means SQL built-ins like current_setting() cannot resolve
 	// session state in this context.
 	GetSetting func(name string) (string, bool)
+
+	// PlannerSettings returns the planner settings of the session, for the
+	// statements in functions; nil means the defaults.
+	PlannerSettings func() optimizer.PlannerSettings
 
 	// SetSetting applies a session or transaction-local GUC mutation.
 	// Wired by the server so SQL built-ins like set_config() can mutate
@@ -578,6 +693,7 @@ type Context struct {
 	LoadedModules    func() []string
 	CheckSettingName func(name string) error
 	plpgsqlLoaded    bool
+	callArgs         []optimizer.Expr // see setCallArgs
 
 	// ReloadConfig re-reads the configuration files into the running server
 	// (pg_reload_conf(); upstream SIGHUPs the postmaster). Wired by the
@@ -600,7 +716,8 @@ type Context struct {
 	InTransactionBlock func() bool
 
 	// PLpgSQLCommitChain commits (rollback=false) or rolls back (rollback=true)
-	// the current transaction and immediately begins a fresh one, updating
+	// the current transaction and immediately begins a fresh one (with the
+	// same characteristics if keepModes), updating
 	// Tx and Snap of ctx, the context the statement runs in, and of the
 	// client's statement. It backs PL/pgSQL `COMMIT;` / `ROLLBACK;`
 	// transaction-control statements in a non-atomic execution context (a
@@ -608,7 +725,15 @@ type Context struct {
 	// installed by the dispatch ONLY when the statement runs in auto-commit
 	// mode; inside an explicit BEGIN block and in a routine that a query calls
 	// it is nil, so the runtime raises SQLSTATE 2D000 (invalid transaction termination). M0118-0008.
-	PLpgSQLCommitChain func(ctx *Context, rollback bool) error
+	PLpgSQLCommitChain func(ctx *Context, rollback, keepModes bool) error
+
+	// IsolationChanged tells the owner of the transaction its new level.
+	IsolationChanged func(transam.IsolationLevel)
+
+	// CommitBetweenRelations commits and begins the next transaction, for a
+	// VACUUM or ANALYZE outside a transaction block, which handles each
+	// relation in a transaction of its own (vacuum.c). nil for others.
+	CommitBetweenRelations func(ctx *Context) error
 
 	// XactCallbacks is the session's transaction callbacks (RegisterXactCallback).
 	// Nil where there is no client session, and in parallel workers.
@@ -633,11 +758,6 @@ type Context struct {
 	// after verifying all tuples are universally visible.
 	VM *storage.VisibilityMap
 
-	// FreezeMinAge is the vacuum_freeze_min_age GUC value (M0046-0005).
-	// VACUUM rewrites xmin → FrozenTransactionID for tuples older than
-	// currentXID − FreezeMinAge. Zero disables freezing.
-	FreezeMinAge int64
-
 	// Notices accumulates NOTICE messages emitted during statement execution
 	// (e.g. "table X does not exist, skipping" from DROP IF EXISTS).
 	// The server reads this after each statement and emits NoticeResponse
@@ -650,6 +770,12 @@ type Context struct {
 	// the first continuation as the DETAIL field and psql formats the rest as
 	// plain continuation lines in its output. M0097-0020.
 	NoticesWithDetail []NoticeWithDetail
+
+	// QueryText is what the client sent, to which the positions of errors refer.
+	QueryText string
+
+	// errContexts is error_context_stack.
+	errContexts *errContextEntry
 
 	// SendNotice, when non-nil, sends a NOTICE or WARNING to the client at once,
 	// as ereport does, so that it arrives before anything that may block and
@@ -665,19 +791,26 @@ type Context struct {
 	Warnings []string
 	// WarningsWithHint are WARNINGs that carry their own SQLSTATE and a HINT
 	// (errcode + errhint in an upstream ereport(WARNING, ...)); Warnings above
-	// always go out as 55000 with no hint.
+	// always go out as 01000 with no hint.
 	WarningsWithHint []WarningWithHint
 
 	// Sequence session state — maps sequence key → last nextval result
 	// for currval(); LastSeqVal/LastSeqSet track the lastval() return. M0097-0009.
 	CurrSeqVals map[string]int64
+
+	// Cursor gives the position of an open cursor of the session, for WHERE
+	// CURRENT OF; nil if there is no such cursor.
+	Cursor func(name string) (*CursorPosition, error)
+
+	// Portals are the cursors of the session, nil if it has none.
+	Portals Portals
+
+	// CursorRows returns the rows of pg_cursors.
+	CursorRows func() [][]string
 	LastSeqVal  int64
 	LastSeqSet  bool
 	LastSeqName string // name of sequence that produced LastSeqVal (for drop-detection)
 
-	// TempTableShadows maps table name → original permanent *catalog.Table for
-	// CREATE TEMP TABLE shadowing. Populated by execCreateTable; restored on DROP.
-	TempTableShadows map[string]*catalog.Table
 	// PendingEnumValues tracks enum labels added via ALTER TYPE … ADD VALUE inside
 	// the current explicit transaction.  They must not be used until COMMIT.
 	// map[enumTypeName][label]=true.  Nil when not in an explicit transaction.
@@ -807,6 +940,14 @@ type Context struct {
 	// (root-0021; the recurring sibling-path trap). Set by dispatch.
 	OnRoleDropped func(name string)
 
+	// RoleDDL runs CREATE / ALTER ROLE in the statement's transaction.
+	RoleDDL func(c *Context, s *parser.RoleStmt) error
+	// CompatDDL runs the statements the grammar does not have and the server
+	// layer handles from their text: CREATE / ALTER ROLE, ALTER DATABASE and
+	// CREATE SCHEMA. PL/pgSQL offers it what the parser refuses. handled is
+	// false for any other text.
+	CompatDDL func(c *Context, sql string) (handled bool, err error)
+
 	// OnCommitDDL, when non-nil, notifies the server layer that the COMMIT
 	// transaction pass ran a catalog-changing DDL (an ON COMMIT DROP). The
 	// plan cache holds plans referencing the dropped temp relation (e.g. a
@@ -840,36 +981,21 @@ type Context struct {
 	// or a non-empty refusal (promotion triggered). M0149-0013.
 	RecoveryPause func(action string) (state string, promoteTriggered bool)
 
-	// MaterializedCTEs holds rows from data-modifying CTEs (INSERT/UPDATE/DELETE/MERGE
-	// with RETURNING). Populated by cteDMLPrefixOp before the outer query runs.
-	// Key is the lowercase CTE name; value is the materialized RETURNING rows.
-	MaterializedCTEs map[string][][]Datum
-
-	// CTERowCache holds rows materialized from regular (SELECT) CTEs when the same
-	// CTE is referenced more than once in a query. The first CTEScan for a given
-	// declaration buffers all rows here; subsequent scans replay from the buffer.
-	//
-	// Key is planner.CTEScan.DeclKey — the DECLARATION (declaring
-	// CommonTableExpr's source offset plus its name), not the name alone. It
-	// was the bare name until M0125-0050, which made two unrelated `WITH x`
-	// declarations in disjoint scopes share one buffer so the second replayed
-	// the first's rows (goopg answered 1,1 where PG answers 1,2). Value is the
-	// materialized row set (nil = not yet filled).
-	CTERowCache map[string][]Row
-
-	// CTEStableCache is CTERowCache for a CTE whose body reads no outer
-	// value (optimizer.PlanHasOuterRef false). A LATERAL join swaps
-	// CTERowCache per outer tuple, so that a body reading the outer row is
-	// re-materialised; a body that reads none would be recomputed for
-	// nothing. PG clears a CTE's tuplestore on rescan only when its plan
-	// has changed parameters (ExecReScanCteScan, nodeCtescan.c), so an
-	// uncorrelated body is materialised once per statement, wherever it is
-	// scanned. M0146-0049d2.
-	CTEStableCache map[string][]Row
+	// CTERowCache are the WITH queries that read outer values, for the present ones: a
+	// LATERAL join and a correlated sublink have their own. startedCTEs are the
+	// others, which run once in the statement, whichever scan of them is first: PG
+	// starts a CTE again only when its parameters change (ExecReScanCteScan).
+	// M0146-0049d2.
+	CTERowCache cteCache
+	startedCTEs cteCache
 
 	// afterTrigQuery is the current query level's AFTER trigger queue
 	// (after_trigger.go, M0146-0076); nil when no statement root opened one.
 	afterTrigQuery *afterTriggerQuery
+
+	// riCrosscheck is the transaction's snapshot while a foreign key query runs
+	// with a newer one (beginRIQuery).
+	riCrosscheck *transam.Snapshot
 
 	// CmdID is this context's command id RELATIVE to the enclosing statement's
 	// `estate->es_output_cid`: 0 while the statement's own plan (its CTEs and
@@ -907,6 +1033,10 @@ type Context struct {
 	// within this transaction at different command ids. Initialized
 	// lazily on first access; cleared per transaction. M0129-S8.3.
 	comboCIDStore transam.ComboCIDStore
+	// comboCIDs is the store in use: the transaction's (SetComboCIDStore), or
+	// the own one above. A child context copies the pointer, so a function
+	// body and its caller agree on what a combo id means.
+	comboCIDs *transam.ComboCIDStore
 
 	// pendingDMLCTEs is the cteDMLPrefixOp currently driving this statement,
 	// or nil. It is how a MaterializedCTEScan demands the DML CTE it reads:
@@ -930,6 +1060,9 @@ type Context struct {
 	// later explicit ROLLBACK). Reset per statement. Design 0118-0115
 	// (intra-grant-inplace perm 8).
 	DeadlockVictim bool
+
+	// heldTupleLocks are the tuple locks of the statement (acquireTupleLock).
+	heldTupleLocks []heldTupleLock
 
 	// PrepStmtsRows, when non-nil, is called by the valuesOp that backs
 	// pg_prepared_statements to return the session's current prepared
@@ -955,146 +1088,11 @@ type Context struct {
 	// isolation slice 4; see docs/design/0122-0018-per-database-catalog-namespace.md).
 	CurrentDatabaseOid uint32
 
-	// ExtensionRows, when non-nil, is called by the valuesOp that backs
-	// pg_extension to return the rows visible in CurrentDatabase. pg_extension is
-	// per-database in PostgreSQL but goopg shares one in-memory catalog, so the
-	// server wires this to catalog.ExtensionRowsForDB(CurrentDatabase) to filter
-	// the global registry per connecting database. M0110-0003 (AC-002 gap #7c).
-	ExtensionRows func() [][]string
-
-	// PgClassRows, when non-nil, is called by the valuesOp that backs pg_class
-	// to return the rows visible to this connection: CurrentDatabaseOid's own
-	// tables/indexes rather than always DefaultDBOid's (catalog.InMemory's
-	// PGClassRowsForDBOid, mirroring ExtensionRows above). Wired by the server
-	// to close over CurrentDatabaseOid. M0122-0007 4e.
-	PgClassRows func() [][]string
-
-	// PgIndexesRows / PgTablesRows mirror PgClassRows above for the pg_indexes
-	// and pg_tables views: each lists CurrentDatabaseOid's own tables/indexes
-	// rather than always DefaultDBOid's (catalog.InMemory's
-	// PGIndexesRowsForDBOid / PGTablesRowsForDBOid). Wired by the server to
-	// close over CurrentDatabaseOid. M0122-0007 4e follow-up 24.
-	PgIndexesRows func() [][]string
-	PgTablesRows  func() [][]string
-
-	// PgConstraintRows mirrors PgClassRows above for the pg_constraint table:
-	// it lists CurrentDatabaseOid's own tables'/indexes' constraints rather
-	// than always DefaultDBOid's (catalog.InMemory's
-	// PGConstraintRowsForDBOid). Wired by the server to close over
-	// CurrentDatabaseOid. M0122-0007 4e follow-up 25.
-	PgConstraintRows func() [][]string
-
-	// PgIndexRows mirrors PgConstraintRows above for the pg_index catalog
-	// table: it lists CurrentDatabaseOid's own indexes rather than always
-	// DefaultDBOid's (catalog.InMemory's PGIndexRowsForDBOid). Wired by the
-	// server to close over CurrentDatabaseOid. M0122-0007 4e follow-up 26.
-	PgIndexRows func() [][]string
-
-	// PgAttrdefRows / PgDependRows mirror PgIndexRows above for the pg_attrdef
-	// and pg_depend catalog tables: each lists CurrentDatabaseOid's own column
-	// defaults / dependency rows rather than always DefaultDBOid's
-	// (catalog.InMemory's PGAttrdefRowsForDBOid / PGDependRowsForDBOid). Both
-	// must be wired with the SAME dbOid so their oid numbering stays in
-	// lockstep (see PGAttrdefRowsForDBOid's doc comment). Wired by the server
-	// to close over CurrentDatabaseOid. M0122-0007 4e follow-up 27.
-	PgAttrdefRows func() [][]string
-	PgDependRows  func() [][]string
-
-	// PgInheritsRows mirrors PgIndexRows above for the pg_inherits catalog
-	// table: it lists CurrentDatabaseOid's own inheritance/partition
-	// parent-child rows rather than always DefaultDBOid's (catalog.InMemory's
-	// PGInheritsRowsForDBOid). Wired by the server to close over
-	// CurrentDatabaseOid. M0122-0007 4e follow-up 28.
-	PgInheritsRows func() [][]string
-
-	// PgPolicyRows mirrors PgInheritsRows above for the pg_policy catalog
-	// table: it lists CurrentDatabaseOid's own tables' row-level-security
-	// policies rather than always DefaultDBOid's (catalog.InMemory's
-	// PGPolicyRowsForDBOid). Wired by the server to close over
-	// CurrentDatabaseOid. M0122-0007 4e follow-up 29.
-	PgPolicyRows func() [][]string
-
-	// PgTriggerRows mirrors PgPolicyRows above for the pg_trigger catalog
-	// table: it lists CurrentDatabaseOid's own tables' triggers rather than
-	// always DefaultDBOid's (catalog.InMemory's PGTriggerRowsForDBOid). Wired
-	// by the server to close over CurrentDatabaseOid. M0122-0007 4e
-	// follow-up 30.
-	PgTriggerRows func() [][]string
-
-	// PgRewriteRows mirrors PgTriggerRows above for the pg_rewrite catalog
-	// table: it lists CurrentDatabaseOid's own tables' CREATE RULE DO-NOTHING
-	// rules rather than always DefaultDBOid's (catalog.InMemory's
-	// PGRewriteRowsForDBOid). Wired by the server to close over
-	// CurrentDatabaseOid. M0122-0007 4e follow-up 31.
-	PgRewriteRows func() [][]string
-
-	// PgForeignTableRows mirrors PgRewriteRows above for the pg_foreign_table
-	// catalog table: it lists CurrentDatabaseOid's own foreign tables rather
-	// than always DefaultDBOid's (catalog.InMemory's
-	// PGForeignTableRowsForDBOid). Wired by the server to close over
-	// CurrentDatabaseOid. M0122-0007 4e follow-up 32.
-	PgForeignTableRows func() [][]string
-
-	// PgSequenceRows mirrors PgForeignTableRows above for the pg_sequence
-	// catalog table: it lists CurrentDatabaseOid's own sequences rather than
-	// always DefaultDBOid's (catalog.InMemory's PGSequenceRowsForDBOid).
-	// Wired by the server to close over CurrentDatabaseOid. M0122-0007 4e
-	// follow-up 34.
-	PgSequenceRows func() [][]string
-
-	// PgForeignServerRows mirrors PgForeignTableRows above for the
-	// pg_foreign_server catalog table: it lists CurrentDatabaseOid's own
-	// CREATE SERVER'd servers rather than always DefaultDBOid's
-	// (catalog.InMemory's PGForeignServerRowsForDBOid). Wired by the server
-	// to close over CurrentDatabaseOid. M0122-0007 4e follow-up 36.
-	PgForeignServerRows func() [][]string
-
-	// PgCollationRows mirrors PgForeignServerRows above for the pg_collation
-	// catalog table: it lists CurrentDatabaseOid's own CREATE COLLATION'd
-	// collations (plus the shared BKI-pinned builtins) rather than always
-	// DefaultDBOid's (catalog.InMemory's PGCollationRowsForDBOid). Wired by
-	// the server to close over CurrentDatabaseOid. M0122-0007 4e follow-up
-	// (DU-002 round-trip probe unblock).
-	PgCollationRows func() [][]string
-
-	// PgConversionRows mirrors PgCollationRows above for the pg_conversion
-	// catalog table: it lists CurrentDatabaseOid's own CREATE [DEFAULT]
-	// CONVERSION'd conversions rather than always DefaultDBOid's
-	// (catalog.InMemory's PGConversionRowsForDBOid). Wired by the server to
-	// close over CurrentDatabaseOid. M0122-0007 4e follow-up (DU-002
-	// round-trip probe unblock).
-	PgConversionRows func() [][]string
-
-	// PgTSDictRows mirrors PgConversionRows above for the pg_ts_dict catalog
-	// table: it lists CurrentDatabaseOid's own CREATE TEXT SEARCH
-	// DICTIONARY'd dictionaries (plus the shared BKI-pinned "simple" builtin)
-	// rather than always DefaultDBOid's (catalog.InMemory's
-	// PGTSDictRowsForDBOid). Wired by the server to close over
-	// CurrentDatabaseOid. M0122-0007 4e follow-up (DU-002 round-trip probe
-	// unblock).
-	PgTSDictRows func() [][]string
-
-	// PgTSConfigRows mirrors PgTSDictRows above for the pg_ts_config catalog
-	// table: it lists CurrentDatabaseOid's own CREATE TEXT SEARCH
-	// CONFIGURATION'd configurations rather than always DefaultDBOid's
-	// (catalog.InMemory's PGTSConfigRowsForDBOid). Wired by the server to
-	// close over CurrentDatabaseOid. M0122-0007 4e follow-up (DU-002
-	// round-trip probe unblock).
-	PgTSConfigRows func() [][]string
-
-	// PgPublicationRows mirrors PgTSDictRows above for the pg_publication
-	// catalog table: it lists CurrentDatabaseOid's own CREATE PUBLICATION'd
-	// publications rather than always DefaultDBOid's (catalog.PubSub's
-	// PublicationsForDBOid). Wired by the server to close over
-	// CurrentDatabaseOid. M0119-0004 (DU-002 per-DB publication scoping).
-	PgPublicationRows func() [][]string
-
-	// PgSubscriptionRows mirrors PgPublicationRows above for the
-	// pg_subscription catalog table: it lists CurrentDatabaseOid's own CREATE
-	// SUBSCRIPTION'd subscriptions rather than always DefaultDBOid's
-	// (catalog.PubSub's SubscriptionsForDBOid). Wired by the server to close
-	// over CurrentDatabaseOid. M0119-0004 (DU-002 per-DB subscription scoping).
-	PgSubscriptionRows func() [][]string
+	// DatabaseRows, when non-nil, returns the rows that a system catalog has in
+	// CurrentDatabaseOid. The databases share one in-memory catalog, and VirtualRows
+	// gives the rows of the default database. ok is false for a catalog without rows
+	// of its own for each database.
+	DatabaseRows func(table string) (rows [][]string, ok bool)
 
 	// NonSuperuserRole, when non-empty, means the session is currently running
 	// under a non-superuser role (set via SET SESSION AUTHORIZATION or SET
@@ -1104,6 +1102,8 @@ type Context struct {
 	// holds the SET SESSION AUTHORIZATION target (which is also the session
 	// user in that case). See EffectiveUserName/SessionUserName below.
 	NonSuperuserRole string
+	// allSchemas lifts the check of USAGE on schemas; see withAllSchemas.
+	allSchemas bool
 
 	// SetRoleIsActive mirrors PostgreSQL's SetRoleIsActive flag
 	// (miscinit.c): true while a SET ROLE (as opposed to a plain SET SESSION
@@ -1411,12 +1411,30 @@ func (c *Context) ResetCommandCounter() {
 // within this transaction at different command ids. Mirrors PostgreSQL's
 // comboCids (combocid.c). M0129-S8.3.
 func (c *Context) comboStore() *transam.ComboCIDStore {
-	return &c.comboCIDStore
+	if c.comboCIDs == nil {
+		c.comboCIDs = &c.comboCIDStore
+	}
+	return c.comboCIDs
+}
+
+// SetComboCIDStore gives the context the store of the open transaction: the
+// combo ids on the pages outlive the statement that made them.
+func (c *Context) SetComboCIDStore(ext *transam.ComboCIDStore) { c.comboCIDs = ext }
+
+// outputCommandID is es_output_cid: the command id a statement writes into the
+// rows it changes. A function that the statement calls advances the counter,
+// but not this.
+func (c *Context) outputCommandID() storage.CommandId {
+	cid := c.GetCurrentCommandId(true)
+	if c.CmdID != storage.InvalidCommandId {
+		return c.CmdID
+	}
+	return cid
 }
 
 // ResetComboCIDStore clears the combo CID store for a new transaction.
 func (c *Context) ResetComboCIDStore() {
-	c.comboCIDStore.Reset()
+	c.comboStore().Reset()
 }
 
 // CommitTransaction commits tx through TxnMgr, choosing the synchronous or
@@ -1443,7 +1461,7 @@ type SettingValue struct {
 // PostgreSQL's real-time notice delivery). M0100-0005.
 func (c *Context) AddNotice(msg string) {
 	if c.SendNotice != nil {
-		c.SendNotice("NOTICE", "00000", msg, "", "", "")
+		c.SendNotice("NOTICE", "00000", msg, "", "", c.noticeContext(""))
 		return
 	}
 	c.Notices = append(c.Notices, msg)
@@ -1457,7 +1475,7 @@ func (c *Context) AddNoticeFields(code, msg, detail, hint string) {
 	}
 	switch {
 	case c.SendNotice != nil:
-		c.SendNotice("NOTICE", code, msg, detail, hint, "")
+		c.SendNotice("NOTICE", code, msg, detail, hint, c.noticeContext(""))
 	case code == "00000" && detail == "" && hint == "":
 		c.AddNotice(msg)
 	default:
@@ -1525,7 +1543,7 @@ func (c *Context) AddWarningWithHintInline(code, msg, hint string) {
 // possible; where is its CONTEXT, which the queue does not keep.
 func (c *Context) AddWarningFields(code, msg, detail, hint, where string) {
 	if c.SendNotice != nil {
-		c.SendNotice("WARNING", code, msg, detail, hint, where)
+		c.SendNotice("WARNING", code, msg, detail, hint, c.noticeContext(where))
 		return
 	}
 	c.WarningsWithHint = append(c.WarningsWithHint, WarningWithHint{Code: code, Message: msg, Hint: hint, Detail: detail})
@@ -1569,7 +1587,7 @@ func (c *Context) acquireRelLock(rel storage.RelFileNode, mode lmgr.Mode) error 
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
 	}
-	tag := lmgr.LockTag{DB: rel.DBOid, Rel: rel.RelOid}
+	tag := c.relLockTag(rel)
 	err := c.LockMgr.Acquire(lockCtx, c.BackendID, tag, mode)
 	if c.Activity != nil {
 		c.Activity.WaitEventEnd(c.ProcNum)
@@ -1595,6 +1613,9 @@ func (c *Context) acquireRelLock(rel storage.RelFileNode, mode lmgr.Mode) error 
 // tuple tag are independent map keys, so relation-level
 // locking and tuple-level locking don't accidentally block
 // each other. Same SQLSTATE mappings as acquireRelLock.
+//
+// The lock lasts until the statement ends or goes on to another row
+// (releaseTupleLock).
 func (c *Context) acquireTupleLock(rel storage.RelFileNode, ptr storage.ItemPointer, mode lmgr.Mode) error {
 	lm, backend, timeout := c.tupleLockManager()
 	if lm == nil {
@@ -1604,14 +1625,36 @@ func (c *Context) acquireTupleLock(rel storage.RelFileNode, ptr storage.ItemPoin
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
 	}
-	tag := tupleLockTag(rel, ptr)
+	tag := c.tupleLockTag(rel, ptr)
 	// LockTuple's ProcSleep shows as Lock:tuple in pg_stat_activity; report
 	// it only for an actual wait, so an uncontended row lock (the common case
 	// on this hot path) touches no wait-event state. TryAcquire keeps
 	// Acquire's FIFO rule, so trying first changes no grant order
 	// (M-NIGHTLY AI-20261020-013101-002, tuplelock-upgrade-no-deadlock).
+	if c.Tx.XID != storage.InvalidTransactionID {
+		tupleLockXIDs.Store(backend, c.Tx.XID)
+	}
+	held := heldTupleLock{tag: tag, mode: mode, ptr: ptr, rel: rel}
 	if lm.TryAcquire(backend, tag, mode) == nil {
+		c.heldTupleLocks = append(c.heldTupleLocks, held)
 		return nil
+	}
+	// Who has the lock may wait for a transaction that waits for this one. The
+	// lock manager sees no transactions.
+	if xid := c.Tx.XID; xid != storage.InvalidTransactionID {
+		blockers := func() (out []storage.TransactionID) {
+			for _, b := range lm.Blockers(backend, tag, mode) {
+				if v, ok := tupleLockXIDs.Load(b); ok {
+					out = append(out, v.(storage.TransactionID))
+				}
+			}
+			return out
+		}
+		defer c.noteLockWaiter(xid)()
+		if registerTupleLockWait(xid, blockers) {
+			return errDeadlock()
+		}
+		defer deregisterTupleLockWait(xid)
 	}
 	if c.Activity != nil {
 		c.Activity.WaitEventStart(c.ProcNum, activity.WaitTypeLock, activity.WaitTupleLock)
@@ -1621,15 +1664,46 @@ func (c *Context) acquireTupleLock(rel storage.RelFileNode, ptr storage.ItemPoin
 		c.Activity.WaitEventEnd(c.ProcNum)
 	}
 	if err == nil {
+		c.heldTupleLocks = append(c.heldTupleLocks, held)
 		return nil
 	}
 	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
+		return errDeadlock()
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
 	}
 	return &ExecError{Code: "XX000", Message: err.Error()}
+}
+
+// heldTupleLock is a tuple lock that acquireTupleLock got.
+type heldTupleLock struct {
+	tag  lmgr.LockTag
+	mode lmgr.Mode
+	rel  storage.RelFileNode
+	ptr  storage.ItemPointer
+}
+
+// tupleLockXIDs has the transaction of each backend that took a tuple lock.
+var tupleLockXIDs sync.Map
+
+// releaseTupleLock gives the tuple locks back, except that of the row at ptr
+// (UnlockTupleTuplock). The statement has got the other rows, or has given them
+// up; if it kept their locks, those behind it would wait for its other rows too.
+func (c *Context) releaseTupleLock(rel storage.RelFileNode, ptr storage.ItemPointer) {
+	if len(c.heldTupleLocks) == 0 {
+		return
+	}
+	lm, backend, _ := c.tupleLockManager()
+	var kept []heldTupleLock // new, since copies of the context share the old one
+	for _, h := range c.heldTupleLocks {
+		if h.rel == rel && h.ptr == ptr {
+			kept = append(kept, h)
+		} else {
+			lm.Release(backend, h.tag, h.mode)
+		}
+	}
+	c.heldTupleLocks = kept
 }
 
 // tupleLockManager selects the lock manager and backend identity that
@@ -1668,10 +1742,10 @@ func (c *Context) tupleLockManager() (*lmgr.LockManager, lmgr.BackendID, time.Du
 // relation tag (Block=0, Offset=0) are independent so
 // AccessShareLock / RowExclusiveLock at the relation never
 // blocks tuple-level acquirers.
-func tupleLockTag(rel storage.RelFileNode, ptr storage.ItemPointer) lmgr.LockTag {
+func (c *Context) tupleLockTag(rel storage.RelFileNode, ptr storage.ItemPointer) lmgr.LockTag {
 	return lmgr.LockTag{
 		DB:     rel.DBOid,
-		Rel:    rel.RelOid,
+		Rel:    c.relidOf(rel),
 		Block:  uint32(ptr.Block) + 1, // shift so Block=0 isn't an alias for "relation tag"
 		Offset: uint32(ptr.Offset) + 1,
 	}
@@ -1688,7 +1762,7 @@ func (c *Context) tryAcquireRelLock(rel storage.RelFileNode, mode lmgr.Mode) err
 	if c.LockMgr == nil {
 		return nil
 	}
-	tag := lmgr.LockTag{DB: rel.DBOid, Rel: rel.RelOid}
+	tag := c.relLockTag(rel)
 	err := c.LockMgr.TryAcquire(c.BackendID, tag, mode)
 	if err == nil {
 		return nil
@@ -1737,6 +1811,8 @@ func ReleaseTupleLocks(b lmgr.BackendID) {
 		return
 	}
 	tableLockMgr.ReleaseAll(b)
+	tupleLockXIDs.Delete(b)
+	statementLockPIDs.Delete(b)
 }
 
 // acquireRelLockTxn acquires a LOCK TABLE relation lock on the dedicated
@@ -1765,7 +1841,10 @@ func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, now
 	if c.TxnLockBackendID == 0 {
 		return nil
 	}
-	tag := lmgr.LockTag{DB: rel.DBOid, Rel: rel.RelOid}
+	tag := c.relLockTag(rel)
+	if c.TxnFastLocks.Acquire(c.TxnLockBackendID, tag, mode) {
+		return nil
+	}
 	if nowait {
 		err := tableLockMgr.TryAcquire(c.TxnLockBackendID, tag, mode)
 		if err == nil {
@@ -1783,7 +1862,7 @@ func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, now
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
 	}
-	err := tableLockMgr.AcquireWithTimeout(lockCtx, c.TxnLockBackendID, tag, mode, c.deadlockTimeout())
+	err := c.waitRelLock(lockCtx, c.TxnLockBackendID, tag, mode)
 	if c.Activity != nil {
 		c.Activity.WaitEventEnd(c.ProcNum)
 	}
@@ -1900,7 +1979,7 @@ func (c *Context) acquireWriteLockTxn(rel storage.RelFileNode) error {
 	// concurrent DML write must register one — whereas a bare LOCK TABLE on the
 	// parent must not (it never touches the toast rel). M0118-0008
 	// (reindex-concurrently-toast, design 0118-0088).
-	if im, ok := c.Catalog.(*catalog.InMemory); ok {
+	if im, ok := underlyingInMemory(c.Catalog); ok {
 		if toastRel, has := im.ToastRelFileNode(rel); has {
 			if err := c.acquireRelLockMaybeTransient(toastRel, lmgr.RowExclusiveLock); err != nil {
 				return err
@@ -1910,23 +1989,18 @@ func (c *Context) acquireWriteLockTxn(rel storage.RelFileNode) error {
 	return nil
 }
 
-// acquireDDLLockTxn takes a transaction-scoped heavyweight lock in the requested
-// mode on a relation a DDL statement is about to alter, so the lock is held
-// until COMMIT/ROLLBACK and conflicting concurrent DML/DDL blocks. CREATE
-// TRIGGER uses ShareRowExclusiveLock (conflicts with concurrent writes but not
-// reads or SELECT ... FOR UPDATE), mirroring PostgreSQL. Same confinement as the
-// scan/write siblings: a no-op outside an explicit transaction and for system
-// catalogs. M0118-0008.
+// acquireDDLLockTxn takes the lock of a DDL statement on a relation to the end
+// of the transaction, outside a transaction block too: goopg changes the
+// catalog in place, so a table dropped or indexed under an open writer loses
+// the writer's rows. System catalogs are not locked.
 func (c *Context) acquireDDLLockTxn(rel storage.RelFileNode, mode lmgr.Mode) error {
-	// PG takes (and logs) the lock in every transaction, autocommit too; the
-	// log does not depend on goopg's autocommit no-op below. M0149-0031a.
 	if mode == lmgr.AccessExclusiveLock {
 		c.logAccessExclusiveLock(rel)
 	}
-	if c.TxnLockBackendID == 0 || rel.RelOid < firstNormalObjectOID {
+	if rel.RelOid < firstNormalObjectOID {
 		return nil
 	}
-	return c.acquireRelLockTxn(rel, mode, false)
+	return c.acquireRelLockHeld(rel, mode)
 }
 
 // acquireSequenceLockTxn takes the heavyweight ROW EXCLUSIVE lock that nextval()
@@ -1976,7 +2050,7 @@ func (c *Context) acquireRelLockMaybeTransient(rel storage.RelFileNode, mode lmg
 	if c.BackendID == 0 {
 		return nil
 	}
-	tag := lmgr.LockTag{DB: rel.DBOid, Rel: rel.RelOid}
+	tag := c.relLockTag(rel)
 	// perf-optimize-take3 candidate A. This whole function is
 	// acquire-then-immediately-release, so its only observable contract is
 	// "block if something conflicting is held right now". When no strong lock
@@ -1990,9 +2064,24 @@ func (c *Context) acquireRelLockMaybeTransient(rel storage.RelFileNode, mode lmg
 	// Note this also removes the Lock:relation wait-event window, which was
 	// being reported around every acquire whether or not it blocked; upstream
 	// reports no wait for an uncontended fast-path grant either.
-	if tableLockMgr.NoConflictFastPath(tag, mode) {
+	//
+	// With slots to keep it in, the lock is held to the end of the statement
+	// instead (fastpath_held.go): what the statement scans or writes must not
+	// lose its file to a concurrent TRUNCATE or ALTER TABLE.
+	hold := c.FastLocks != nil && lmgr.EligibleForFastPath(mode)
+	if hold {
+		if c.FastLocks.Acquire(c.BackendID, tag, mode) {
+			return nil
+		}
+	} else if tableLockMgr.NoConflictFastPath(tag, mode) {
 		return nil
 	}
+	return c.acquireStatementRelLock(tag, mode, hold)
+}
+
+// acquireStatementRelLock takes a lock in the lock table under the statement's
+// BackendID, and releases it at once unless hold.
+func (c *Context) acquireStatementRelLock(tag lmgr.LockTag, mode lmgr.Mode, hold bool) error {
 	if c.Activity != nil {
 		c.Activity.WaitEventStart(c.ProcNum, activity.WaitTypeLock, activity.WaitRelationLock)
 	}
@@ -2000,12 +2089,17 @@ func (c *Context) acquireRelLockMaybeTransient(rel storage.RelFileNode, mode lmg
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
 	}
-	err := tableLockMgr.AcquireWithTimeout(lockCtx, c.BackendID, tag, mode, c.deadlockTimeout())
+	if pid := c.backendPID(); pid != "" {
+		statementLockPIDs.Store(c.BackendID, pid)
+	}
+	err := c.waitRelLock(lockCtx, c.BackendID, tag, mode)
 	if c.Activity != nil {
 		c.Activity.WaitEventEnd(c.ProcNum)
 	}
 	if err == nil {
-		tableLockMgr.Release(c.BackendID, tag, mode)
+		if !hold {
+			tableLockMgr.Release(c.BackendID, tag, mode)
+		}
 		return nil
 	}
 	if err == lmgr.ErrDeadlockDetected {
@@ -2016,6 +2110,63 @@ func (c *Context) acquireRelLockMaybeTransient(rel storage.RelFileNode, mode lmg
 	}
 	return &ExecError{Code: "XX000", Message: err.Error()}
 }
+
+// lockRelationExclusive takes AccessExclusiveLock on rel until the end of the
+// transaction, outside a transaction block too: a statement that gives a
+// relation a new file keeps readers out until its commit or rollback has
+// settled which file is the relation's.
+func (c *Context) lockRelationExclusive(rel storage.RelFileNode) error {
+	if rel.RelOid < firstNormalObjectOID {
+		return nil
+	}
+	c.logAccessExclusiveLock(rel)
+	return c.acquireRelLockHeld(rel, lmgr.AccessExclusiveLock)
+}
+
+// acquireRelLockHeld takes a lock to the end of the transaction, outside a
+// transaction block too, where the end of the statement releases it.
+func (c *Context) acquireRelLockHeld(rel storage.RelFileNode, mode lmgr.Mode) error {
+	if c.TxnLockBackendID != 0 {
+		return c.acquireRelLockTxn(rel, mode, false)
+	}
+	if c.BackendID == 0 {
+		return nil
+	}
+	return c.acquireStatementRelLock(c.relLockTag(rel), mode, c.FastLocks != nil)
+}
+
+// releaseStatementRelLock gives a lock of acquireRelLockHeld back before the
+// end of a statement that runs outside a transaction block.
+func (c *Context) releaseStatementRelLock(rel storage.RelFileNode, mode lmgr.Mode) {
+	if c.TxnLockBackendID == 0 && c.BackendID != 0 && c.FastLocks != nil {
+		tableLockMgr.Release(c.BackendID, c.relLockTag(rel), mode)
+	}
+}
+
+// relidOf is the OID of the relation whose file is rel. Everything that
+// outlives a change of the file — locks, predicate locks, caches — is keyed by
+// it.
+func (c *Context) relidOf(rel storage.RelFileNode) uint32 {
+	if im, ok := underlyingInMemory(c.Catalog); ok {
+		return im.RelidByRelfilenumber(rel)
+	}
+	return rel.RelOid
+}
+
+// relLockTag is SET_LOCKTAG_RELATION for the relation whose file is rel.
+func (c *Context) relLockTag(rel storage.RelFileNode) lmgr.LockTag {
+	return lmgr.LockTag{DB: rel.DBOid, Rel: c.relidOf(rel)}
+}
+
+// ExclusiveLockEpoch moves whenever an AccessExclusiveLock on a relation is
+// granted or released; see lmgr.LockManager.ExclusiveEpoch.
+func ExclusiveLockEpoch() uint64 { return tableLockMgr.ExclusiveEpoch() }
+
+// PlansOutdated moves ExclusiveLockEpoch (catalog.InMemory.SetPlansOutdated).
+func PlansOutdated() { tableLockMgr.CatalogChanged() }
+
+// NewFastPathLocks returns the fast-path lock slots for one connection.
+func NewFastPathLocks() *lmgr.FastPathLocks { return tableLockMgr.NewFastPathLocks() }
 
 // tryAcquireMaintenanceLock is the conditional (non-blocking) lock acquire that
 // backs VACUUM/ANALYZE (SKIP_LOCKED): it mirrors PostgreSQL's
@@ -2043,7 +2194,7 @@ func (c *Context) tryAcquireMaintenanceLock(rel storage.RelFileNode, mode lmgr.M
 	if backend == 0 {
 		return true
 	}
-	tag := lmgr.LockTag{DB: rel.DBOid, Rel: rel.RelOid}
+	tag := c.relLockTag(rel)
 	if err := tableLockMgr.TryAcquire(backend, tag, mode); err != nil {
 		return false
 	}
@@ -2076,7 +2227,7 @@ func (c *Context) waitForRelationLockers(rel storage.RelFileNode) error {
 	if rel.RelOid < firstNormalObjectOID {
 		return nil
 	}
-	tag := lmgr.LockTag{DB: rel.DBOid, Rel: rel.RelOid}
+	tag := c.relLockTag(rel)
 	lockCtx := context.Background()
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
@@ -2174,9 +2325,8 @@ func checkInterrupts(ctx *Context) error {
 
 // lockWaitTimeoutError is the subset of lockWaitCancelError that recognises
 // only the two *timeout* causes — lock_timeout and statement_timeout — and
-// returns nil for a plain client cancellation. Lock-wait sites that retry on
-// connection teardown (epqWait, the row-lock chain walk) use it so only an
-// explicit timeout aborts the statement. M0118-0009.
+// returns nil for a plain client cancellation. A wait must not end on it alone:
+// after a cancel the lock is not held either. M0118-0009.
 func lockWaitTimeoutError(err error) *ExecError {
 	switch {
 	case errors.Is(err, lockwait.ErrLockTimeout):
@@ -2256,7 +2406,13 @@ func NewContext() *Context {
 	// registry from birth. Allocating here rather than lazily is what makes
 	// it safe to share with parallel workers — a lazily-installed registry
 	// would be a write to a field those workers read concurrently.
-	return &Context{Now: time.Now(), tempFiles: newTempFileRegistry(), CmdID: storage.InvalidCommandId}
+	now := time.Now()
+	c := &Context{Now: now, StatementNow: now, tempFiles: newTempFileRegistry(), CmdID: storage.InvalidCommandId}
+	c.comboCIDs = &c.comboCIDStore
+	// Child contexts are copies; the pointer makes the counter one for the
+	// statement and the functions it calls, as currentCommandId is.
+	c.cmdCounterExt = &c.cmdCounter
+	return c
 }
 
 // MaterializeWriterXID ensures the context's transaction has a real
@@ -2267,7 +2423,7 @@ func NewContext() *Context {
 //
 // CRITICAL invariant — call this BEFORE any of:
 //
-//   - isConcurrentlyUpdated (M0090 concurrent-xmax race check). Calling
+//   - heapTupleUpdateStatus (M0090 concurrent-xmax race check). Calling
 //     after the check would silently feed it XID=0, producing false
 //     negatives that let orphan visible tuples slip through.
 //   - storage.NewHeapTuple(ctx.Tx.XID, ...) — would stamp xmin = 0
@@ -2341,13 +2497,15 @@ func sessionTempOwner(ctx *Context) string {
 	return ""
 }
 
-// PreparedLiteralSettings is the TimeZone and DateStyle a prepared statement
-// was parsed under.
+// PreparedLiteralSettings are the settings and the time a prepared statement was
+// parsed under.
 type PreparedLiteralSettings struct {
 	TimeZone  string
 	DateStyle string
 	// TimezoneAbbreviations is timezone_abbreviations at PREPARE (M0149-0001h1a82).
 	TimezoneAbbreviations string
+	IntervalStyle         string
+	Now                   time.Time
 }
 
 // LogicalSlotChange is one row of pg_logical_slot_{get,peek}_binary_changes:
@@ -2398,7 +2556,7 @@ func (c *Context) logAccessExclusiveLock(rel storage.RelFileNode) {
 		dbOid = storage.StorageDBOid(c.CurrentDatabaseOid)
 	}
 	payload, err := xlog.EncodeStandbyLockPG(xid, []xlog.StandbyLock{{
-		Xid: xid, DbOid: dbOid, RelOid: rel.RelOid,
+		Xid: xid, DbOid: dbOid, RelOid: c.relidOf(rel),
 	}})
 	if err != nil {
 		return

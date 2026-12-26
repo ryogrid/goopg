@@ -2,12 +2,12 @@ package executor
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +19,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/utils/mmgr"
+	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
@@ -27,36 +28,7 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// maxEPQRetries is the maximum number of EvalPlanQual re-checks before
-// escalating to SQLSTATE 40001. M0098-0004.
-const maxEPQRetries = 3
-
-// maxEPQRetriesRC is the EvalPlanQual re-check backstop under READ COMMITTED.
-// PostgreSQL never surfaces a serialization failure for plain UPDATE/DELETE
-// row contention under READ COMMITTED — it blocks (XactLockTableWait) and
-// re-evaluates against the latest row version until it can apply the change.
-// goopg mirrors that here: each re-check is paced by epqWait blocking on the
-// current xmax holder, and the wait-for-graph still breaks genuine deadlock
-// cycles. This high backstop exists only to bound a pathological livelock
-// (sustained lapping with no holder ever yielding) rather than to enforce a
-// first-update-wins policy; under any realistic workload the update applies
-// long before it is reached. Hitting it under high pgbench TPC-B contention
-// was the "current transaction is aborted" client-abort cascade.
-const maxEPQRetriesRC = 100000
-
-// epqRetryLimit returns the EvalPlanQual retry budget before escalating to a
-// serialization failure, by isolation level. READ COMMITTED retries (blocking)
-// essentially until success; REPEATABLE READ / SERIALIZABLE surface 40001
-// promptly to preserve first-update-wins semantics.
-func epqRetryLimit(iso transam.IsolationLevel) int {
-	if iso == transam.IsolationReadCommitted {
-		return maxEPQRetriesRC
-	}
-	return maxEPQRetries
-}
-
-// maxWFGHops is the maximum chain length walked during WFG cycle detection.
-// Limits the O(N) scan to a constant bound under adversarial workloads.
+// maxWFGHops bounds the dump of a cycle (dumpWFGCycle), not the search for one.
 const maxWFGHops = 64
 
 // Process-global wait-for graph for EPQ deadlock detection.
@@ -64,23 +36,21 @@ const maxWFGHops = 64
 var (
 	wfgMu        sync.Mutex
 	waitForGraph = make(map[storage.TransactionID]storage.TransactionID)
+	// tupleLockWaits has the transactions that wait for a tuple lock, with a
+	// function for those in the way, which change while it waits.
+	tupleLockWaits = make(map[storage.TransactionID]func() []storage.TransactionID)
 )
 
 // errTupleAlreadyModified builds PostgreSQL's TM_SelfModified error for a DML
-// statement that reached — via an EvalPlanQual chain-follow — a row version a
-// LATER command of its own execution wrote. Upstream raises it from
+// statement that reached a row which a LATER command of its own execution has
+// changed. Upstream raises it from
 // nodeModifyTable.c `ExecUpdate` (line 2656 in PG 18.3) and `ExecDelete` with
 // ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION, whose SQLSTATE is 27000 (09000 is
 // ERRCODE_TRIGGERED_ACTION_EXCEPTION — a different class; goopg used it until
 // this was first exercised end-to-end). Message and hint are verbatim upstream.
-//
-// A constructor rather than a package-level sentinel because the Pos varies per
-// call site and *ExecError is mutable: stamping Pos on a shared value would be
-// a data race between concurrent backends.
-func errTupleAlreadyModified(verb string, pos int) *ExecError {
+func errTupleAlreadyModified(verb string) *ExecError {
 	return &ExecError{
 		Code:    "27000",
-		Pos:     pos,
 		Message: "tuple to be " + verb + " was already modified by an operation triggered by the current command",
 		Hint:    "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.",
 	}
@@ -103,7 +73,7 @@ func errTupleAlreadyModified(verb string, pos int) *ExecError {
 var wfgDebug = os.Getenv("GOOPG_DEBUG_WFG") == "1"
 
 // wfgEdgeInfo is the per-edge provenance kept only while wfgDebug is on: when
-// the edge was registered and which epqWait call site created it. Held in a
+// the edge was registered and which call site created it. Held in a
 // side map so the hot path keeps its plain XID→XID edge.
 type wfgEdgeInfo struct {
 	since  time.Time
@@ -111,9 +81,9 @@ type wfgEdgeInfo struct {
 	target string
 }
 
-// wfgDebugTarget records, per waiting XID, the exact tuple its next epqWait is
+// wfgDebugTarget records, per waiting XID, the exact tuple its next wait is
 // about to block on. Written by wfgNoteTarget at the call site (which has the
-// RelFileNode/block/slot epqWait itself never sees) and folded into the cycle
+// RelFileNode/block/slot) and folded into the cycle
 // dump. Debug-only (GOOPG_DEBUG_WFG=1).
 var wfgDebugTarget = make(map[storage.TransactionID]string)
 
@@ -138,7 +108,7 @@ var wfgDebugInfo = make(map[storage.TransactionID]wfgEdgeInfo)
 var wfgDebugActivity atomic.Pointer[activity.ActivityRegistry]
 
 // registerWFGAndCheckCycle adds the edge myXID→blockingXID and walks the
-// graph up to maxWFGHops looking for a cycle (deadlock). Returns true when
+// graph looking for a cycle (deadlock). Returns true when
 // a cycle is detected; the edge is removed before returning (caller must NOT
 // call deregisterWFG). Returns false when no cycle is found; the caller must
 // call deregisterWFG after the wait completes.
@@ -149,33 +119,66 @@ func registerWFGAndCheckCycle(myXID, blockingXID storage.TransactionID) bool {
 	if wfgDebug {
 		wfgDebugInfo[myXID] = wfgEdgeInfo{since: time.Now(), site: wfgCallSite(), target: wfgDebugTarget[myXID]}
 	}
-	cur := blockingXID
-	for i := 0; i < maxWFGHops; i++ {
-		if cur == myXID {
-			if wfgDebug {
-				dumpWFGCycle(myXID, blockingXID)
-				delete(wfgDebugInfo, myXID)
-			}
-			delete(waitForGraph, myXID)
+	if !wfgReaches(blockingXID, myXID) {
+		return false
+	}
+	if wfgDebug {
+		dumpWFGCycle(myXID, blockingXID)
+		delete(wfgDebugInfo, myXID)
+	}
+	delete(waitForGraph, myXID)
+	return true
+}
+
+// wfgReaches reports whether from is, or waits for, to. Called with wfgMu held.
+func wfgReaches(from, to storage.TransactionID) bool {
+	seen := map[storage.TransactionID]bool{}
+	todo := []storage.TransactionID{from}
+	for len(todo) > 0 {
+		cur := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if cur == to {
 			return true
 		}
-		next, ok := waitForGraph[cur]
-		if !ok {
+		if cur == storage.InvalidTransactionID || seen[cur] {
+			continue
+		}
+		seen[cur] = true
+		if next, ok := waitForGraph[cur]; ok {
+			todo = append(todo, next)
+		} else if blockers, ok := relLockWaits[cur]; ok {
+			todo = append(todo, blockers()...)
+		} else if resolve, ok := tupleLockWaits[cur]; ok {
+			todo = append(todo, resolve()...)
+		} else if resolve, ok := wfgPseudo[cur]; ok {
 			// A pseudo node (a logical-replication leader apply worker,
 			// whose "wait" is on whatever its current transaction or the
 			// parallel worker it is finishing waits for) resolves its edge
 			// on demand. M0149-0063c.
-			resolve, pok := wfgPseudo[cur]
-			if !pok {
-				return false
-			}
-			if next = resolve(); next == storage.InvalidTransactionID {
-				return false
-			}
+			todo = append(todo, resolve())
 		}
-		cur = next
 	}
 	return false
+}
+
+// registerTupleLockWait is registerWFGAndCheckCycle for the wait for a tuple
+// lock; blockers names those that have it or are to get it first.
+func registerTupleLockWait(myXID storage.TransactionID, blockers func() []storage.TransactionID) (deadlock bool) {
+	wfgMu.Lock()
+	defer wfgMu.Unlock()
+	for _, xid := range blockers() {
+		if wfgReaches(xid, myXID) {
+			return true
+		}
+	}
+	tupleLockWaits[myXID] = blockers
+	return false
+}
+
+func deregisterTupleLockWait(myXID storage.TransactionID) {
+	wfgMu.Lock()
+	delete(tupleLockWaits, myXID)
+	wfgMu.Unlock()
 }
 
 // registerWFGFeedingCheckCycle is registerWFGAndCheckCycle for a waiter that
@@ -284,8 +287,8 @@ func deregisterWFG(myXID storage.TransactionID) {
 	wfgMu.Unlock()
 }
 
-// wfgCallSite names the epqWait/waitPgClassInplaceXID caller that created the
-// current edge (skip: wfgCallSite, registerWFGAndCheckCycle, epqWait).
+// wfgCallSite names the waitForXact/waitPgClassInplaceXID caller that created the
+// current edge (skip: wfgCallSite, registerWFGAndCheckCycle, waitForXact).
 func wfgCallSite() string {
 	if _, file, line, ok := runtime.Caller(3); ok {
 		return filepath.Base(file) + ":" + strconv.Itoa(line)
@@ -307,7 +310,7 @@ func wfgCallSite() string {
 // holder commits or aborts. The caller must have materialised its own writer
 // XID so the edge it registers is observable by the peer closing the cycle.
 // Design 0118-0114 (intra-grant-inplace perms 7-8).
-func waitPgClassInplaceXID(ctx *Context, blockingXID storage.TransactionID) (deadlock bool, timeout *ExecError) {
+func waitPgClassInplaceXID(ctx *Context, blockingXID storage.TransactionID) (deadlock bool, interrupted *ExecError) {
 	if ctx == nil || ctx.TxnMgr == nil || ctx.Ctx == nil {
 		return false, nil
 	}
@@ -315,6 +318,7 @@ func waitPgClassInplaceXID(ctx *Context, blockingXID storage.TransactionID) (dea
 		return false, nil
 	}
 	if ctx.Tx.XID != storage.InvalidTransactionID {
+		defer ctx.noteLockWaiter(ctx.Tx.XID)()
 		if registerWFGAndCheckCycle(ctx.Tx.XID, blockingXID) {
 			// We are the deadlock victim. Flag the statement so the wire
 			// dispatch layer aborts this transaction's XID in place on the
@@ -327,230 +331,9 @@ func waitPgClassInplaceXID(ctx *Context, blockingXID storage.TransactionID) (dea
 		defer deregisterWFG(ctx.Tx.XID)
 	}
 	if werr := ctx.TxnMgr.WaitForXID(ctx.Ctx, blockingXID); werr != nil {
-		if ee := lockWaitTimeoutError(werr); ee != nil {
-			return false, ee
-		}
-		// Plain cancellation (connection close / statement timeout via ctx):
-		// fall through; the caller proceeds as if the holder finished.
+		return false, statementCanceled(werr)
 	}
 	return false, nil
-}
-
-// epqWait detects deadlock cycles via the wait-for graph (WFG), blocks on
-// the holder XID, then refreshes the snapshot. Returns true if a deadlock
-// cycle is confirmed — caller must immediately escalate to SQLSTATE 40001.
-// Returns false otherwise (caller retries via the EPQ loop).
-//
-// WFG cycle detection (M0099-0004) provides earlier deadlock identification:
-// a confirmed 2-node cycle (TX1→TX2, TX2→TX1) yields 40001 immediately for
-// one participant. WaitForXID blocks until the holder commits or aborts —
-// all callers release page pins before reaching here, so no pin-hold
-// deadlock is possible. Context cancellation (connection close, query
-// timeout) is propagated via commitCond.Broadcast inside WaitForXID.
-// M0098-0004, M0099-0004, M0100-0003.
-// The second result, timeout, is non-nil when the wait was aborted by the
-// session's lock_timeout or statement_timeout: the caller must surface it
-// (SQLSTATE 57014) instead of retrying. A plain client cancellation is still
-// swallowed (returns false, nil) so connection teardown falls through to the
-// snapshot refresh + caller retry as before. M0118-0009.
-func epqWait(ctx *Context, xmax storage.TransactionID) (deadlock bool, timeout *ExecError) {
-	if ctx.TxnMgr == nil {
-		return false, nil
-	}
-	if ctx.Tx.XID != storage.InvalidTransactionID {
-		if wfgDebug && ctx.Activity != nil {
-			wfgDebugActivity.CompareAndSwap(nil, ctx.Activity)
-		}
-		if registerWFGAndCheckCycle(ctx.Tx.XID, xmax) {
-			return true, nil
-		}
-		defer deregisterWFG(ctx.Tx.XID)
-	}
-	// PG parity: block until the holder transaction commits or aborts.
-	// All four call sites release page pins before reaching here
-	// (verified at lines 923-924, 1159-1160, 1333-1334, 1520-1521).
-	if ctx.Ctx != nil {
-		if werr := ctx.TxnMgr.WaitForXID(ctx.Ctx, xmax); werr != nil {
-			if ee := lockWaitTimeoutError(werr); ee != nil {
-				return false, ee
-			}
-			// Plain cancellation: treat as a non-deadlock signal and fall
-			// through to the snapshot refresh + caller retry.
-		}
-	}
-	// Refresh the snapshot so the next epqRecheckVisible call sees any
-	// committed changes from the conflicting transaction.
-	if snap, serr := ctx.TxnMgr.SnapshotFor(ctx.Tx); serr == nil {
-		ctx.Snap = snap.Clone()
-	}
-	return false, nil
-}
-
-// epqRecheckVisible re-reads the tuple at (rel, blk, slot) and reports
-// whether it is still visible under the current snapshot. Returns false if
-// the row was committed by the conflicting transaction (skip the row),
-// true if the conflicting transaction aborted (row is still live, retry).
-// M0098-0004.
-func epqRecheckVisible(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber, slot uint16) (bool, error) {
-	s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-	if err != nil {
-		return false, err
-	}
-	s.RLock()
-	tup, gerr := storage.PageGetHeapTuple(s.Page(), slot)
-	s.RUnlock()
-	ctx.Pool.Unpin(s)
-	if gerr != nil {
-		return false, nil // page read error → treat as not visible
-	}
-	return ctx.tupleVisible(&tup.Header), nil
-}
-
-// epqXmaxSettled classifies a concurrent modifier xid for an EvalPlanQual
-// recheck under REPEATABLE READ / SERIALIZABLE, using the transaction manager
-// authoritatively rather than the (frozen) snapshot's InProgress set. It must be
-// called only AFTER epqWait has returned, i.e. xmax is no longer running.
-//
-// The trap it closes: a transaction that began AFTER our frozen RR/SSI snapshot
-// is absent from snap.InProgress, so the legacy "absent ⇒ aborted" shortcut
-// (`!snap.HasInProgress(xmax)`) misclassifies a concurrently-COMMITTED updater
-// as aborted and proceeds with our write — a silent lost update where PG raises
-// SQLSTATE 40001. Consulting the manager makes the decision robust to the timing
-// at which the RR/SSI snapshot was pinned. 0118-0105.
-//
-// Returns aborted=true when xmax rolled back (caller proceeds with its write);
-// committed=true when xmax committed (caller raises 40001); both false when xmax
-// is still active (caller retries). When no manager is wired (unit-test paths)
-// both are false so callers fall back to their legacy snapshot heuristic.
-func epqXmaxSettled(ctx *Context, xmax storage.TransactionID) (aborted, committed bool) {
-	if ctx.TxnMgr == nil {
-		return false, false
-	}
-	// A subtransaction may be rolled back in a transaction that commits.
-	if ctx.TxnMgr.HasAbortedXID(xmax) || ctx.TxnMgr.IsAborted(xmax) {
-		return true, false
-	}
-	if ctx.TxnMgr.IsXIDActive(xmax) {
-		return false, false
-	}
-	return false, true
-}
-
-// epqSerializationErr builds the SQLSTATE 40001 error for an EvalPlanQual abort,
-// distinguishing a concurrent DELETE from a concurrent UPDATE by the original
-// tuple's CTID: goopg leaves a DELETE'd tuple's CTID at the initial
-// {InvalidBlockNumber,0} (stampOldCtid only runs on UPDATE), so an
-// InvalidBlockNumber block means the row was deleted. 0118-0105.
-func epqSerializationErr(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber, slot uint16, pos int) *ExecError {
-	errMsg := "could not serialize access due to concurrent update"
-	if sp, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk}); perr == nil {
-		sp.RLock()
-		if ot, gerr := storage.PageGetHeapTuple(sp.Page(), slot); gerr == nil {
-			// A never-updated row is a chain tail — self-pointing t_ctid (PG
-			// convention) or the legacy {Invalid,0} sentinel; DELETE leaves
-			// t_ctid untouched. A real successor t_ctid means UPDATE.
-			if isChainTailCTID(ot.Header.CTID, blk, slot) {
-				errMsg = "could not serialize access due to concurrent delete"
-			}
-		}
-		sp.RUnlock()
-		ctx.Pool.Unpin(sp)
-	}
-	return &ExecError{Code: "40001", Pos: pos, Message: errMsg}
-}
-
-// epqFollowHOT follows the HOT chain from (rel, blk, slot) to find the
-// latest visible version after a concurrent UPDATE committed (M0100-0004).
-// Re-evaluates pred (WHERE) against the latest tuple; returns the slot,
-// decoded row, and true if a matching version was found. Returns (0, nil,
-// false) when the chain terminates, the tuple is dead, or WHERE fails.
-//
-// Only valid for HOT updates (same-page chain). For cross-page (non-HOT)
-// updates the old tuple has no HeapHotUpdated and followHOTChain returns
-// not-found — the row is skipped (v0 compromise).
-// epqFollowHOT follows the HOT chain from (rel, blk, slot) to find the latest
-// visible version of the row, evaluates pred against it, and returns
-// (newSlot, row, hotFound, predOk). hotFound is true when the HOT chain was
-// traversed regardless of pred result; predOk is true when pred passed.
-// Callers must NOT fall through to epqFollowChain when hotFound=true, because
-// the HOT chain and CTID chain share the same tail tuple — a second evaluation
-// would emit duplicate side-effecting NOTICE calls.
-// origSnap, if non-nil, is used temporarily for predicate evaluation —
-// matching PostgreSQL's EvalPlanQual semantics where the chain-follow uses a
-// refreshed snapshot but sub-plan quals run against the original BEGIN-time
-// snapshot (so correlated subqueries see pre-commit values).
-func epqFollowHOT(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber,
-	slot uint16, cols []catalog.Column, pred optimizer.Expr, origSnap *transam.Snapshot) (uint16, Row, bool, bool) {
-	s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-	if err != nil {
-		return 0, nil, false, false
-	}
-	s.RLock()
-	latestTup, latestSlot, found := followHOTChain(s.Page(), slot, ctx.Snap, ctx.Tx.XID, ctx.MultiXact, ctx.CmdID, ctx.comboStore(), ctx.subxactResolver())
-	s.RUnlock()
-	ctx.Pool.Unpin(s)
-	if !found {
-		return 0, nil, false, false // no HOT chain — caller may try epqFollowChain
-	}
-	latestRow, decErr := DecodeHeapTupleRow(cols, latestTup, nil)
-	if decErr != nil {
-		return 0, nil, true, false // HOT chain found but decode failed
-	}
-	if pred != nil {
-		var pv Datum
-		var perr error
-		// Wrap latestRow in a MaterializedSlot with the successor CTID so that
-		// CTIDExpr predicates (e.g. WHERE ctid = '(0,3)') evaluate against the
-		// NEW tuple's TID rather than the original. Without this, CTID conditions
-		// in UPDATE WHERE always return NULL after EPQ chain-follow (M0100-0010).
-		ms := &MaterializedSlot{
-			row:       latestRow,
-			hasCTID:   true,
-			ctidBlock: uint32(blk),
-			ctidOff:   latestSlot,
-		}
-		if origSnap != nil {
-			// Temporarily restore the original snapshot so correlated
-			// sub-plans (EXISTS, scalar subqueries) evaluate against
-			// pre-commit data, matching PG's EvalPlanQual behaviour.
-			savedSnap := ctx.Snap
-			ctx.Snap = *origSnap
-			pv, perr = evalExprSlot(pred, ms, ctx)
-			ctx.Snap = savedSnap
-		} else {
-			pv, perr = evalExprSlot(pred, ms, ctx)
-		}
-		if perr != nil || pv.IsNull() || pv.Kind != KindBool || !pv.BoolValue() {
-			return 0, nil, true, false // HOT chain found but pred failed
-		}
-	}
-	return latestSlot, latestRow, true, true
-}
-
-// epqSlotMovedToAnotherPartition reports whether the tuple at
-// (rel, blk, slot) carries the upstream "moved to another partition"
-// sentinel in its t_ctid (block=Invalid, offset=MovedPartitionsOffsetNumber).
-// EPQ retries (UPDATE/DELETE/LockRows) consult this after detecting that
-// the original tuple's xmax committed and `epqFollowHOT` returned
-// not-found — if the sentinel is set, the row was UPDATEd into a different
-// partition relation, and the caller must raise the upstream
-// `tuple to be locked was already moved to another partition due to
-// concurrent update` error instead of silently skipping the row.
-// Returns false on any read error (caller falls back to skip).
-func epqSlotMovedToAnotherPartition(ctx *Context, rel storage.RelFileNode,
-	blk storage.BlockNumber, slot uint16) bool {
-	s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-	if err != nil {
-		return false
-	}
-	s.RLock()
-	tup, gerr := storage.PageGetHeapTuple(s.Page(), slot)
-	s.RUnlock()
-	ctx.Pool.Unpin(s)
-	if gerr != nil {
-		return false
-	}
-	return storage.IsMovedToAnotherPartition(tup.Header.CTID)
 }
 
 // maxCTIDChainWalk bounds the CROSS-page t_ctid chain walks below. Unlike a
@@ -566,7 +349,7 @@ const maxCTIDChainWalk = 1 << 20
 
 // epqChainCheckMovedPartition walks the UPDATE chain starting at (rel, blk,
 // slot) via t_ctid and reports whether any tuple in the chain carries the
-// moved-to-another-partition sentinel.  Unlike `epqSlotMovedToAnotherPartition`
+// moved-to-another-partition sentinel.  Unlike `storage.IsMovedToAnotherPartition`
 // (single-slot check), this follows the chain across pages — required when a
 // row was updated multiple times in the same xact and only the LAST in-xact
 // version's t_ctid was stamped with the sentinel.  Example: s1 does UPDATE
@@ -674,32 +457,6 @@ func epqChainCheckMovedPartition(ctx *Context, rel storage.RelFileNode,
 	return false
 }
 
-// epqFollowChain walks the cross-page t_ctid chain starting at (rel, blk,
-// slot) to find the latest tuple version that is visible to ctx.Snap and
-// matches pred. Used as a fallback when epqFollowHOT (HOT same-page chain)
-// returns not-found because the concurrent UPDATE was non-HOT and therefore
-// links via raw t_ctid rather than the HeapHotUpdated bit (M0100-0005z).
-//
-// origSnap, if non-nil, is used temporarily for predicate evaluation —
-// matching PostgreSQL's EvalPlanQual semantics where correlated sub-plans
-// (EXISTS, scalar subqueries) run against the original BEGIN-time snapshot.
-//
-// Returns (newBlk, newSlot, row, true) when a matching version is found,
-// or (0, 0, nil, false) when the chain terminates (sentinel, self-CTID,
-// invalid offset, or chain depth exceeded) without finding a visible match.
-//
-// Predicate is evaluated only at the chain tail (the latest version); upstream
-// EPQ semantics: if the latest visible version still matches WHERE, the
-// updater proceeds against it; otherwise the row is skipped.
-func epqFollowChain(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber,
-	slot uint16, cols []catalog.Column, pred optimizer.Expr, origSnap *transam.Snapshot) (storage.BlockNumber, uint16, Row, bool) {
-	_, found, movedPart := epqFollowChainFull(ctx, rel, blk, slot, cols, pred, origSnap)
-	if movedPart {
-		return 0, 0, nil, false
-	}
-	return found.blk, found.slot, found.row, found.ok
-}
-
 type epqChainResult struct {
 	blk  storage.BlockNumber
 	slot uint16
@@ -716,7 +473,7 @@ type epqChainResult struct {
 //     a tail here), or
 //   - points at (curBlk, curSlot) itself (the latest version self-CTID).
 //
-// Shared by epqFollowChainFull (EPQ chain walk) and lockRowsOp.stampLockInner
+// Shared by rowTarget.settle (EPQ chain walk) and lockRowsOp.lockVersion
 // (FOR UPDATE/SHARE chain-follow after a committed updater) so both sibling
 // paths terminate identically; following a sentinel CTID would Pin a
 // non-existent block and surface storage.ErrShortRead.
@@ -725,220 +482,9 @@ func isChainTailCTID(ctid storage.ItemPointer, curBlk storage.BlockNumber, curSl
 		(ctid.Block == curBlk && ctid.Offset == curSlot)
 }
 
-// epqFollowChainFull walks the t_ctid chain and returns the live successor row.
-// movedPart is true if the chain ended because of a moved-partition sentinel.
-// origSnap, if non-nil, is used temporarily for predicate evaluation so that
-// correlated sub-plans run against the original snapshot (PG EvalPlanQual semantics).
-func epqFollowChainFull(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber,
-	slot uint16, cols []catalog.Column, pred optimizer.Expr, origSnap *transam.Snapshot) (relNode storage.RelFileNode, found epqChainResult, movedPart bool) {
-	const maxChain = maxCTIDChainWalk
-	curBlk, curSlot := blk, slot
-	for i := 0; i < maxChain; i++ {
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: curBlk})
-		if err != nil {
-			return rel, epqChainResult{}, false
-		}
-		s.RLock()
-		tup, gerr := storage.PageGetHeapTuple(s.Page(), curSlot)
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-		if gerr != nil {
-			return rel, epqChainResult{}, false
-		}
-		// Sentinel: row was moved to another partition.
-		// Report this to the caller so it can raise the appropriate error.
-		if storage.IsMovedToAnotherPartition(tup.Header.CTID) {
-			return rel, epqChainResult{}, true
-		}
-		ctid := tup.Header.CTID
-		// Chain terminates when CTID is invalid (no successor stamped) or
-		// points at self (latest version sentinel). At the tail, evaluate
-		// visibility + predicate against this tuple.
-		atTail := isChainTailCTID(ctid, curBlk, curSlot)
-		if atTail {
-			if !ctx.tupleVisible(&tup.Header) {
-				return rel, epqChainResult{}, false
-			}
-			row, decErr := DecodeHeapTupleRow(cols, tup, nil)
-			if decErr != nil {
-				return rel, epqChainResult{}, false
-			}
-			if pred != nil {
-				var pv Datum
-				var perr error
-				if origSnap != nil {
-					// Temporarily restore the original snapshot so correlated
-					// sub-plans (EXISTS, scalar subqueries) evaluate against
-					// pre-commit data, matching PG's EvalPlanQual behaviour.
-					savedSnap := ctx.Snap
-					ctx.Snap = *origSnap
-					pv, perr = evalExpr(pred, row, ctx)
-					ctx.Snap = savedSnap
-				} else {
-					pv, perr = evalExpr(pred, row, ctx)
-				}
-				if perr != nil || pv.IsNull() || pv.Kind != KindBool || !pv.BoolValue() {
-					return rel, epqChainResult{}, false
-				}
-			}
-			return rel, epqChainResult{blk: curBlk, slot: curSlot, row: row, ok: true}, false
-		}
-		// Follow the link to the next version.
-		curBlk = ctid.Block
-		curSlot = ctid.Offset
-	}
-	return rel, epqChainResult{}, false
-}
-
-// epqChainPendingWriter walks the t_ctid chain from (blk, slot) to its tail and
-// reports the XID of a still-IN-PROGRESS transaction that owns the tail version,
-// i.e. the reason epqFollowHOT/epqFollowChain just failed to produce a live
-// successor.
-//
-// Why this exists (M0131-S32.1). The EvalPlanQual retry loop treats "chain
-// follow found nothing" as "the row is gone" and SKIPS the row — silently, while
-// still reporting `UPDATE 1`. That conflation is wrong whenever the chain tip was
-// written by a transaction that has not committed yet: with N sessions updating
-// one row, session D waits for A, refreshes its snapshot, walks to A's new
-// version — and by then B has already replaced it with a version B has not
-// committed. The tail is invisible, chain-follow reports not-found, and D's
-// increment is DROPPED. At 8 sessions × 200 increments that lost 1112 of 1946
-// write attempts (analysis/concurrent-hotrow.sh).
-//
-// Upstream never skips here: ExecUpdate loops on TM_Updated, and
-// heap_lock_tuple/EvalPlanQualFetch block on the in-progress updater
-// (XactLockTableWait) before re-fetching, so the update is applied to whatever
-// version wins (postgres/src/backend/executor/nodeModifyTable.c ExecUpdate,
-// access/heap/heapam.c heap_lock_tuple). Under READ COMMITTED that wait is
-// unbounded; goopg's caller paces it with epqWait + the maxEPQRetriesRC backstop.
-//
-// Only an in-progress XMIN counts. A tail whose xmin ABORTED, or whose xmax
-// committed (a real DELETE), means there is genuinely nothing to update, and the
-// caller's existing skip is correct.
-func epqChainPendingWriter(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber,
-	slot uint16) (storage.TransactionID, bool) {
-	curBlk, curSlot := blk, slot
-	for i := 0; i < maxCTIDChainWalk; i++ {
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: curBlk})
-		if err != nil {
-			return 0, false
-		}
-		s.RLock()
-		tup, gerr := storage.PageGetHeapTuple(s.Page(), curSlot)
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-		if gerr != nil {
-			return 0, false
-		}
-		if storage.IsMovedToAnotherPartition(tup.Header.CTID) {
-			return 0, false
-		}
-		if isChainTailCTID(tup.Header.CTID, curBlk, curSlot) {
-			xmin := tup.Header.Xmin
-			if xmin == storage.InvalidTransactionID || ctx.isOwnXID(xmin) {
-				return 0, false
-			}
-			// epqXmaxSettled classifies any XID authoritatively via the
-			// transaction manager (not by snapshot membership, which misses a
-			// writer that started after our refresh — 0118-0105).
-			aborted, committed := epqXmaxSettled(ctx, xmin)
-			if aborted || committed {
-				return 0, false
-			}
-			return xmin, true
-		}
-		curBlk, curSlot = tup.Header.CTID.Block, tup.Header.CTID.Offset
-	}
-	return 0, false
-}
-
-// epqChainTailLiveButUnseen reports whether the t_ctid chain from (blk, slot)
-// ends at a version that is LIVE (xmin committed, not deleted) but which our
-// current snapshot cannot see yet.
-//
-// Why this exists (M0131-S32.3). Both chain-follow helpers decide which version
-// is "the latest" by SNAPSHOT visibility — epqFollowHOT passes ctx.Snap to
-// followHOTChain, and epqFollowChainFull calls mvcc.TupleVisible at the tail.
-// That is wrong for an EvalPlanQual re-fetch. The EPQ loop refreshes ctx.Snap,
-// then walks the chain; if the winning writer commits in the window BETWEEN the
-// refresh and the walk, its version is live on the page but outside our
-// snapshot, so both helpers report not-found. epqChainPendingWriter then reports
-// "not pending" (the writer has committed, so it is neither in-flight nor
-// aborted), and the caller takes the silent skip — the statement's write is
-// DROPPED while it still reports `UPDATE 1`. Measured at 6 lost increments in
-// 42487 pgbench transactions on 5 hot rows, matching epq_chain_notfound exactly.
-//
-// Upstream has no such window because EvalPlanQual does not use a snapshot to
-// find the latest version at all: heap_lock_tuple follows t_ctid until it
-// reaches a version whose xmax is invalid or aborted, whatever its xmin commit
-// time (postgres/src/backend/access/heap/heapam.c heap_lock_tuple, and
-// EvalPlanQualFetch in executor/execMain.c). Only the *qual* is re-evaluated
-// against the original snapshot.
-//
-// Returning true tells the caller to refresh its snapshot and take another EPQ
-// lap rather than skip. The predicate is deliberately narrow so it cannot
-// livelock: it is false once the version IS visible (the next lap makes it so),
-// false for a genuinely deleted row, and false for an aborted/in-flight writer
-// (epqChainPendingWriter owns that case).
-func epqChainTailLiveButUnseen(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber,
-	slot uint16) bool {
-	curBlk, curSlot := blk, slot
-	for i := 0; i < maxCTIDChainWalk; i++ {
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: curBlk})
-		if err != nil {
-			return false
-		}
-		s.RLock()
-		tup, gerr := storage.PageGetHeapTuple(s.Page(), curSlot)
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-		if gerr != nil {
-			return false
-		}
-		if storage.IsMovedToAnotherPartition(tup.Header.CTID) {
-			return false
-		}
-		if !isChainTailCTID(tup.Header.CTID, curBlk, curSlot) {
-			curBlk, curSlot = tup.Header.CTID.Block, tup.Header.CTID.Offset
-			continue
-		}
-		xmin := tup.Header.Xmin
-		if xmin == storage.InvalidTransactionID || ctx.isOwnXID(xmin) {
-			return false
-		}
-		// Only a COMMITTED creator qualifies: in-flight is epqChainPendingWriter's
-		// case (wait for it), aborted means there is nothing live here.
-		if aborted, committed := epqXmaxSettled(ctx, xmin); aborted || !committed {
-			return false
-		}
-		// A committed xmax on a chain-tail version is a real DELETE (an UPDATE
-		// would have stamped t_ctid at the successor, so this would not be the
-		// tail) — skipping the row is then correct.
-		if xmax := tup.Header.Xmax; xmax != storage.InvalidTransactionID && !ctx.isOwnXID(xmax) {
-			if aborted, committed := epqXmaxSettled(ctx, xmax); committed && !aborted {
-				return false
-			}
-		}
-		return !ctx.tupleVisible(&tup.Header)
-	}
-	return false
-}
-
-// epqRefreshSnapForRetry refreshes ctx.Snap under READ COMMITTED so the next
-// EvalPlanQual lap sees everything committed since the last refresh. A no-op at
-// RR/Serializable, where the snapshot is frozen for the whole transaction.
-func epqRefreshSnapForRetry(ctx *Context) {
-	if ctx.Tx.Isolation != transam.IsolationReadCommitted || ctx.TxnMgr == nil {
-		return
-	}
-	if newSnap, err := ctx.TxnMgr.SnapshotFor(ctx.Tx); err == nil {
-		ctx.Snap = newSnap
-	}
-}
-
 // stampOldCtid updates the t_ctid field of the tuple at (rel, blk, slot)
 // to point at newPtr. Called after a non-HOT cross-page UPDATE writes the
-// new tuple version, so that EPQ chain followers (epqFollowChain) can
+// new tuple version, so that EPQ chain followers (rowTarget.settle) can
 // locate the latest version. Visibility (xmin/xmax) is untouched.
 //
 // Errors that would corrupt the page are returned to the caller; transient
@@ -952,6 +498,13 @@ func stampOldCtid(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber
 	}
 	s.Lock()
 	cerr := storage.PageSetHeapTupleCtid(s.Page(), slot, newPtr)
+	if cerr == nil {
+		// The page may have been written since the version was marked deleted.
+		// Without the link a waiting UPDATE takes the row for deleted.
+		ctx.Pool.MarkDirty(s)
+	}
+	old, gerr := storage.PageGetHeapTupleNoCopy(s.Page(), slot)
+	hdr := old.Header
 	s.Unlock()
 	ctx.Pool.Unpin(s)
 	if cerr != nil {
@@ -960,16 +513,59 @@ func stampOldCtid(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber
 		}
 		return cerr
 	}
-	return nil
+	if gerr != nil || !storage.IsHeapTupleXmaxMulti(hdr.Infomask) {
+		return nil
+	}
+	return lockNewVersion(ctx, rel, newPtr, hdr)
+}
+
+// lockNewVersion gives the version at ptr, made by an update that is not HOT, the
+// locks that others have on the old one, whose header is old. Else they would end
+// when the updater commits. Who locks the row from now on follows the link and
+// locks the new version itself.
+func lockNewVersion(ctx *Context, rel storage.RelFileNode, ptr storage.ItemPointer, old storage.HeapTupleHeader) error {
+	lockers, err := survivingLockersForUpdate(ctx, old, false)
+	if err != nil || len(lockers) == 0 {
+		return err
+	}
+	s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
+	if err != nil {
+		return err
+	}
+	defer ctx.Pool.Unpin(s)
+	s.Lock()
+	defer s.Unlock()
+	tup, err := storage.PageGetHeapTupleNoCopy(s.Page(), ptr.Offset)
+	if err != nil {
+		return err
+	}
+	now, err := survivingLockersForUpdate(ctx, tup.Header, false)
+	if err != nil {
+		return err
+	}
+	for _, m := range now {
+		if !slices.Contains(lockers, m) {
+			lockers = append(lockers, m)
+		}
+	}
+	multi, err := ctx.createMulti(lockers)
+	if err != nil {
+		return err
+	}
+	infomask, infomask2 := multixact.HintBits(lockers)
+	if err := storage.PageSetHeapTupleXmaxMulti(s.Page(), ptr.Offset, storage.TransactionID(multi), infomask, infomask2); err != nil {
+		return err
+	}
+	return markHeapLockDirty(ctx, s, rel, ptr.Block, ptr.Offset, effectiveWriterXID(ctx))
 }
 
 // errMovedToAnotherPartition is the canonical PG error raised when EPQ
 // rechecks (UPDATE/DELETE/SELECT FOR UPDATE/triggers/lockRows) walk to a
 // tuple that has been cross-partition UPDATEd by a concurrent committed
-// transaction. SQLSTATE 0A000 matches upstream `errcode_for_partition`.
+// transaction (heapam_tuple_lock, ExecUpdate, RI triggers).
 func errMovedToAnotherPartition(pos int) *ExecError {
 	return &ExecError{
-		Code:    "0A000",
+		Code:    "40001",
 		Pos:     pos,
 		Message: "tuple to be locked was already moved to another partition due to concurrent update",
 	}
@@ -1057,7 +653,7 @@ type seqScanOp struct {
 	// grant is checked against tbl: set when this scan sits inside an inlined,
 	// non-security_invoker view (planner.SeqScan.PrivilegeCheckRole/Set).
 	// M0122-0008 (view-owner privilege gap).
-	privilegeCheckRole    string
+	privilegeCheckRole    uint32
 	privilegeCheckRoleSet bool
 
 	// inheritParentOID is the inheritance parent this child scan was expanded
@@ -1185,6 +781,7 @@ type seqScanOp struct {
 	// construction. pfIdx == noExpr means "use the interpreter", which is what
 	// the non-fast Build path and any compile failure fall back to.
 	pfSlab exprTreeSlab
+	pageQual *pageQual
 	pfIdx  int32
 	// lead is the qual's leading-conjunct stage (scanQualLead), planned in
 	// Open after pfSlab.
@@ -1246,9 +843,19 @@ type seqScanOp struct {
 	// in this struct stays per-worker — the pin, the decode buffer, the
 	// emitted slot, the per-page arena and the ring.
 	// P4 of docs/design/parallel-query/ (chapter 04).
-	pscan   *parallelScanState
-	slotMax int
-	pinned  *storage.Slot
+	pscan  *parallelScanState
+	pinned *storage.Slot
+	// vis has the visible tuples of the page (preparePage), and visAt is the next one.
+	// visXIDs has their xmin and xmax if gistSSIIdxOID is set.
+	vis     []visibleTuple
+	visAt   int
+	visXIDs [][2]storage.TransactionID
+	// snap and cmdID are the snapshot of the scan. All its rows are seen with it,
+	// whatever the statement does between two of them.
+	snap  transam.Snapshot
+	cmdID storage.CommandId
+	// pageTuple is the tuple that preparePage looks at.
+	pageTuple storage.HeapTuple
 	// pinTag / pinTracked: the pinned page as registered with the standby
 	// pin registry (noteStandbyPin), so replay can find the backend whose
 	// pin delays it. M0149-0031c.
@@ -1401,7 +1008,7 @@ func validateInheritedColumnTypes(im *catalog.InMemory, parent, child *catalog.T
 			if child.Columns[i].Dropped {
 				continue
 			}
-			if strings.EqualFold(child.Columns[i].Name, pc.Name) {
+			if child.Columns[i].Name == pc.Name {
 				cc = &child.Columns[i]
 				break
 			}
@@ -1428,9 +1035,9 @@ func validateInheritedColumnTypes(im *catalog.InMemory, parent, child *catalog.T
 // compared (a coarser check than PostgreSQL's exact atttypmod) so the only thing
 // that can trip validateInheritedColumnTypes is a genuine base-type change.
 func canonicalTypeClass(im *catalog.InMemory, t catalog.Type) string {
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	if im != nil {
-		name = strings.ToLower(im.ResolveColumnType(name))
+		name = im.ResolveColumnType(name)
 	}
 	switch name {
 	case "int", "integer", "int4", "serial", "serial4":
@@ -1477,14 +1084,12 @@ func (o *seqScanOp) Schema() optimizer.Schema { return o.schema }
 
 // gistRowMatches evaluates the GiST spatial-SSI predicate against an
 // already-decoded leaf-local row, returning whether the row matches the scan's
-// spatial filter. Used only in gist-SSI mode (gistSSIIdxOID != 0); returns false
-// on any eval error or non-boolean result. Design 0118-0137.
+// spatial filter. Used only in gist-SSI mode (gistSSIIdxOID != 0). A row for which
+// the predicate fails counts as a match: the filter reports the error if the row
+// is visible, and an unneeded lock does no harm. Design 0118-0137.
 func (o *seqScanOp) gistRowMatches(row Row) bool {
 	res, err := evalExpr(o.ssiGistPred, row, o.ctx)
-	if err != nil || res.Kind != KindBool {
-		return false
-	}
-	return res.BoolValue()
+	return err != nil || res.Kind == KindBool && res.BoolValue()
 }
 
 // gistTupleMatches decodes an INVISIBLE tuple into the reusable gist scratch row
@@ -1574,7 +1179,7 @@ func (o *seqScanOp) extractGinSearchKeys(colName string) ([]string, bool) {
 	}
 	// `col @> array[...]`: Left is the gin column, Right is the constant array.
 	lc, lok := bin.Left.(*optimizer.ColumnRef)
-	if !lok || !strings.EqualFold(lc.Name, colName) {
+	if !lok || lc.Name != colName {
 		return nil, false
 	}
 	d, err := evalExpr(bin.Right, nil, o.ctx)
@@ -1606,7 +1211,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 		}
 		o.releaseScanState()
 	}
-	if o.tbl != nil && !dmlPrivilegePermittedAs(ctx, o.tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.privilegeCheckRoleSet, o.privilegeCheckRole)) {
+	if o.tbl != nil && !ctx.permsChecked && !dmlPrivilegePermittedAs(ctx, o.tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.privilegeCheckRoleSet, o.privilegeCheckRole)) {
 		return &ExecError{Code: "42501", Pos: o.pos, Message: fmt.Sprintf("permission denied for table %s", o.tbl.Name)}
 	}
 	if err := refuseForeignHeap(ctx, o.tbl); err != nil {
@@ -1792,13 +1397,17 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	o.pfSlab, o.pfIdx = nil, noExpr
 	if o.qualSet && o.qual != nil {
 		var slab exprTreeSlab
-		if idx := slab.buildExprCtx(o.qual, ctx); idx != noExpr {
+		if idx := slab.buildQual(o.qual, ctx); idx != noExpr {
 			o.pfSlab, o.pfIdx = slab, idx
 		}
 	}
 	o.lead = scanQualLead{idx: noExpr}
 	if o.prefilterSet && o.pfIdx != noExpr && !scanSkipDisabled {
 		o.lead = planScanQualLead(o.pfSlab, o.pfIdx, o.qual, o.colInfo)
+	}
+	o.pageQual = nil
+	if o.pfIdx != noExpr && o.gistSSIIdxOID == 0 && o.ginSSIIdxOID == 0 && !scanSkipDisabled && !pageQualDisabled && !scanPrefilterForceLate.Load() {
+		o.pageQual = planPageQual(ctx, o.pfSlab, o.pfIdx, o.qual, o.cols, o.colInfo)
 	}
 	// M0118-0001: a SERIALIZABLE seq scan takes a relation-level SIREAD
 	// predicate lock so a concurrent writer's INSERT of a matching row forms
@@ -1873,7 +1482,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// (detach-partition-concurrently-3).
 	if o.lockParentOID != 0 {
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if parentTbl, ok2 := im.LookupTableByOID(o.lockParentOID); ok2 {
+			if parentTbl, ok2 := im.LookupTableByOID(o.lockParentOID, catalog.NamespaceDBOid(o.tbl.DBOid)); ok2 {
 				if err := ctx.acquireScanReadLockTxn(ctx.Catalog.RelFileNode(parentTbl)); err != nil {
 					if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
 						ee.Pos = o.pos
@@ -1894,7 +1503,8 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	o.pscan.setBoundary(n)
 	o.curBlock = 0
 	o.curSlot = 0
-	o.slotMax = 0
+	o.vis, o.visAt = o.vis[:0], 0
+	o.snap, o.cmdID = ctx.Snap, ctx.CmdID
 	// TABLESAMPLE (M0134-0175). Built here rather than in newSeqScanOp because
 	// the arguments are expressions that need a live Context to evaluate, and
 	// upstream likewise defers them to BeginSampleScan (nodeSamplescan.c:225)
@@ -1925,7 +1535,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// Two consequences worth stating rather than discovering: this removes
 	// pool-pollution protection for exactly the large relations the ring
 	// exists to protect, and — because the hint-bit path is gated on
-	// `o.pinned != nil`, which is nil under the ring — it turns hint-bit
+	// `o.pinned != nil`, which is nil for the ring's private pages — it turns hint-bit
 	// writing ON for those scans. Both are latched and PG-consistent, but
 	// neither is implied by the phrase "disable a buffering strategy".
 	if o.pscan == nil && ctx.Pool != nil && int(n) > ctx.Pool.Capacity()/4 {
@@ -1940,24 +1550,8 @@ func (o *seqScanOp) Open(ctx *Context) error {
 // Open so the two release paths cannot drift. Position fields are left to
 // the caller.
 func (o *seqScanOp) releaseScanState() {
-	if o.ring != nil {
-		o.ring.Close()
-		o.ring = nil
-		o.activePage = nil
-	} else if o.pinned != nil {
-		// M0100-0005e: page RLock is now scoped per tuple inside
-		// Next() (acquired before PageGetHeapTuple, released before
-		// yielding the slot). At Close-time we hold only the pin
-		// — drop it. A double-RUnlock here surfaces as
-		// `sync: RUnlock of unlocked RWMutex` for any consumer
-		// (e.g. Limit, top-N Sort, or any client that closes
-		// before exhausting the scan). M0100-0005y caught this
-		// via `SELECT tableoid::regclass FROM t LIMIT 1`.
-		o.dropPin()
-		o.ctx.Pool.Unpin(o.pinned)
-		o.pinned = nil
-		o.activePage = nil
-	}
+	o.releasePinned()
+	o.ring = nil
 	if o.scanRow != nil {
 		// EX1-01: scrub tail poison before the pooled row is released so
 		// a poisoned buffer never leaks into a later flag-off scan.
@@ -1983,16 +1577,8 @@ func (o *seqScanOp) releaseScanState() {
 // scan is not finished; statReturned keeps accumulating and Close
 // records the total once.
 func (o *seqScanOp) rewind() error {
-	if o.ring != nil {
-		o.ring.Close()
-		o.ring = nil
-		o.activePage = nil
-	} else if o.pinned != nil {
-		o.dropPin()
-		o.ctx.Pool.Unpin(o.pinned)
-		o.pinned = nil
-		o.activePage = nil
-	}
+	o.releasePinned()
+	o.ring = nil
 	if o.scanRow != nil {
 		// EX1-01: same poison scrub as releaseScanState.
 		scrubDeformPoison(o.scanRow)
@@ -2010,7 +1596,7 @@ func (o *seqScanOp) rewind() error {
 	o.pscan.setBoundary(n)
 	o.curBlock = 0
 	o.curSlot = 0
-	o.slotMax = 0
+	o.snap, o.cmdID = o.ctx.Snap, o.ctx.CmdID
 	o.sctx.Reset()
 	if o.pscan == nil && o.ctx.Pool != nil && int(n) > o.ctx.Pool.Capacity()/4 {
 		o.ring = storage.NewScanRing(o.ctx.Pool, o.rel)
@@ -2085,31 +1671,21 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				}
 			}
 			if o.ring != nil {
-				// Ring strategy: cache hit → pool slot (with RLock);
+				// Ring strategy: cache hit → pool slot (pinned);
 				// cache miss → private ring buffer (no pool eviction).
 				page, err := o.ring.AcquirePage(o.curBlock)
 				if err != nil {
 					return nil, err
 				}
 				o.activePage = page
+				if o.pinned = o.ring.Slot(); o.pinned != nil {
+					o.notePin(storage.BufferTag{Rel: rel, Block: o.curBlock})
+				}
 			} else {
 				slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: o.curBlock})
 				if err != nil {
 					return nil, err
 				}
-				// Pin only — the page RLock is now scoped per tuple
-				// decode (see inner loop). Holding the RLock across
-				// full-page iteration would block concurrent writers
-				// for the duration of any blocking parent (e.g.
-				// SELECT FOR KEY SHARE whose WHERE clause calls
-				// pg_advisory_lock()), creating cross-session
-				// deadlocks. M0100-0005 lock-committed-update fix:
-				// release the RLock immediately after each tuple is
-				// materialised so writers on the same page can
-				// proceed while the parent operator processes the
-				// yielded slot. Page eviction is still prevented by
-				// the pin alone.
-				//
 				// heap_prepare_pagescan's heap_page_prune_opt: prune the
 				// page on the way in when it is short of space and holds
 				// prunable tuples (M0145-0008t). Ring-buffer pages are
@@ -2119,149 +1695,25 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				o.activePage = slot.Page()
 				o.notePin(storage.BufferTag{Rel: rel, Block: o.curBlock})
 			}
-			page := o.activePage
-			if storage.IsNew(page) {
-				o.releasePinned()
-				o.advanceBlock()
-				continue
-			}
-			// Brief RLock around the line-pointer count read; the
-			// count is captured into o.slotMax so the per-tuple loop
-			// can iterate without holding the RLock between yields.
-			if o.pinned != nil {
-				o.pinned.RLock()
-			}
-			count, err := storage.PageLinePointerCount(page)
-			if o.pinned != nil {
-				o.pinned.RUnlock()
-			}
-			if err != nil {
+			if err := o.preparePage(); err != nil {
 				o.releasePinned()
 				return nil, err
 			}
-			o.slotMax = count
-			o.curSlot = 1
 		}
-		for int(o.curSlot) <= o.slotMax {
-			// TABLESAMPLE offset filter (bernoulli_nextsampletuple). Placed
-			// before the page RLock so a rejected offset costs a hash and
-			// nothing else.
-			if o.sampler != nil && !o.sampler.sampleTuple(uint32(o.curBlock), o.curSlot) {
-				o.curSlot++
+		for o.visAt < len(o.vis) {
+			v := &o.vis[o.visAt]
+			o.visAt++
+			o.curSlot = v.slot + 1
+			// TABLESAMPLE offset filter (bernoulli_nextsampletuple).
+			if o.sampler != nil && !o.sampler.sampleTuple(uint32(o.curBlock), v.slot) {
 				continue
 			}
-			page := o.activePage
-			// Brief RLock around tuple decode + arena copy. After
-			// release, parent operators (filterOp / lockRowsOp /
-			// projectOp) can run user-defined predicates that block
-			// on advisory or row-level locks without pinning the
-			// page in shared mode — a critical correctness property
-			// for SELECT … FOR KEY SHARE on a row whose UPDATE is
-			// in flight on the same page.
-			if o.pinned != nil {
-				o.pinned.RLock()
-			}
-			// Zero-copy read (M0122-0012), as PG reads a tuple in place under
-			// its buffer pin: the tuple's Data/Bitmap alias the page bytes.
-			// Safe because every use of them below happens before this tuple's
-			// RUnlock: decode, detoast and cloneRowOwnedPrefix all run under
-			// the RLock, and only tuple.Header (a value copy) is read after it.
-			// No decode arm produces a Datum aliasing the tuple bytes (varlenas
-			// land in the per-page arena or owned memory;
-			// TestDecodedRowDoesNotAliasSourceBuffer). A ring-buffer page is a
-			// private copy that stays valid until the scan leaves the page.
-			// The copy into a scratch buffer this replaced was ~6 % of a
-			// TPC-H Q1 scan. The tuple header and slices are filled in
-			// place rather than returned by value (M0122-0012 C48), as
-			// heapgettup_pagemode fills the scan's HeapTupleData.
-			var tuple storage.HeapTuple
-			err := storage.PageGetHeapTupleNoCopyInto(page, o.curSlot, &tuple)
-			o.curSlot++
-			if err != nil {
-				if o.pinned != nil {
-					o.pinned.RUnlock()
-				}
-				// Corrupt or unsupported tuples are silently
-				// skipped — scanning should not fail on
-				// partial page writes or WAL-replay debris.
-				continue
-			}
-			// The header and the snapshot go by pointer, as
-			// HeapTupleSatisfiesVisibility takes them (M0122-0012 C49).
-			if !transam.TupleVisibleSubxactPtr(&tuple.Header, &o.ctx.Snap, o.ctx.Tx.XID, o.ctx.TxnMgr, o.ctx.CmdID, o.ctx.comboStore(), o.ctx.MultiXact) {
-				// M0118-0002 (design 0118-0137): in GiST spatial-SSI mode the
-				// invisible-tuple conflict-out is gated by the spatial predicate —
-				// only a concurrent insert that MATCHES this scan's region forms the
-				// reader→inserter rw-edge (a relation-wide conflict-out would
-				// re-introduce the false positives the grid-cell locking removes).
-				// The decode reads tuple.Data, which views the page bytes, so it must
-				// happen before the RUnlock.
-				if o.gistSSIIdxOID != 0 {
-					gistMatch := o.gistTupleMatches(tuple)
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
-					if gistMatch {
-						if err := ssiRecordInvisibleTupleRead(o.ctx, rel, tuple.Header.Xmin); err != nil {
-							return nil, err
-						}
-					}
-					continue
-				}
-				// M0118-0002 (design 0118-0140): in GIN key-grain-SSI mode the
-				// reader→inserter rw-edge is formed write-side (the INSERT
-				// conflicts-in on the search-key page), so the relation-wide
-				// invisible-tuple conflict-out is suppressed — it would re-introduce
-				// the false positives the per-key locking removes.
-				if o.ginSSIIdxOID != 0 {
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
-					continue
-				}
-				if o.pinned != nil {
-					o.pinned.RUnlock()
-				}
-				// M0118-0001: SSI phantom conflict-out. The tuple is physically
-				// present but invisible to us because a concurrent transaction
-				// inserted it; register the reader→inserter rw-edge so an
-				// INSERT-before-READ ordering still forms the dangerous structure
-				// (heapam.c HeapCheckForSerializableConflictOut, !visible path).
-				if err := ssiRecordInvisibleTupleRead(o.ctx, rel, tuple.Header.Xmin); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			// M0115-0004: lazily cache HeapXminCommitted in the on-page infomask
-			// after visibility is confirmed. Only cache when xmin was confirmed
-			// via the snapshot — NOT when visibility is due to the self-visible
-			// path (xmin == our own XID or sub-xact ancestor), because that
-			// tuple may still be rolled back via ROLLBACK TO SAVEPOINT.
-			needsXminHintBit := o.pinned != nil &&
-				tuple.Header.Infomask&storage.HeapXminCommitted == 0 &&
-				tuple.Header.Infomask&storage.HeapXminInvalid == 0 &&
-				!transam.IsSelfXID(tuple.Header.Xmin, o.ctx.Tx.XID, o.ctx.TxnMgr)
-			// M0104-0007: SSI read-path hook. Tuple is visible to this
-			// reader — install a tuple-grain SIREAD predicate lock and an
-			// rw-conflict edge to the producing writer (xmin). Helper
-			// short-circuits to a single inline check for RC/RR readers.
-			// curSlot was already advanced past the just-fetched slot.
-			// M0118-0001: a non-nil error means this read closed a dangerous
-			// structure to an already-committed writer and the reader must
-			// abort mid-statement (40001). Release the per-tuple page RLock
-			// before returning; Close()/the pin handles buffer release.
-			// M0118-0002 (design 0118-0137): in GiST spatial-SSI mode the heap
-			// per-tuple SIREAD is replaced by a grid-cell SIREAD on the index,
-			// taken below once the row is decoded (taking the heap lock here too
-			// would coarsen to a heap-page lock and re-introduce false positives).
-			if o.gistSSIIdxOID == 0 && o.ginSSIIdxOID == 0 {
-				if err := ssiRecordTupleRead(o.ctx, rel, o.curBlock, o.curSlot-1, tuple.Header.Xmin, tuple.Header.Xmax); err != nil {
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
-					return nil, err
-				}
-			}
+			// The tuple is read in place under the pin, without the content lock, as
+			// in heapgettup_pagemode: its body does not change while the page is
+			// pinned. A ring page is a private copy until the scan leaves it.
+			// No decode arm gives a Datum that aliases the bytes of the page
+			// (TestDecodedRowDoesNotAliasSourceBuffer).
+			data, bitmap := v.body(o.activePage)
 			// M0054-0005a: decode into the reusable o.scanRow
 			// buffer. M0073-0004: route varchar / char / text /
 			// bytea payload through the per-page arena so per-
@@ -2278,11 +1730,11 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// columns or were stored before ALTER TABLE ADD COLUMN expanded
 			// the schema. HeapNattsMask = 0x07FF; storedNatts==0 means natts
 			// was not explicitly set (legacy goopg rows without PG format).
-			storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
+			storedNatts := int(v.natts)
 			// HEAP_HASEXTERNAL: only a tuple carrying it can decode to a
 			// TOAST pointer, so the per-row prefix walks below run only then
 			// (M0122-0012 C51; PG guards toast work with HeapTupleHasExternal).
-			hasExternal := tuple.Header.Infomask&storage.HeapHasExternal != 0
+			hasExternal := v.external
 			// EX1-01: the narrowed survivor width. Unset (0) or full
 			// width takes the exact pre-EX1-01 path below; otherwise
 			// only [0, deformBound) is deformed and the tail keeps its
@@ -2298,7 +1750,21 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// row is the invariant; an early attempt that ERRORED produces no
 			// verdict and is retried late.
 			earlyDecided := false
-			if o.prefilterSet {
+			verdict := pageUnknown
+			if o.pageQual != nil {
+				whole := o.pageQual.whole
+				switch verdict = o.pageQualJudges(data, bitmap, storedNatts); {
+				case verdict == pageReject:
+					o.statReturned++
+					if o.filterRemoved != nil {
+						*o.filterRemoved++
+					}
+					continue
+				case verdict == pagePass && whole:
+					earlyDecided = true
+				}
+			}
+			if o.prefilterSet && !earlyDecided {
 				// Two-phase deform, PG's slot_getsomeattrs discipline: decode
 				// only the columns the predicate reads, test it, and pay for
 				// the remaining columns (and the deep copy below) only on the
@@ -2310,13 +1776,10 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				// values — so it must not escape this block.
 				// The lead conjunct first, on its own columns
 				// (scanQualLead): a FALSE lead is the qual's verdict.
-				if o.lead.idx != noExpr && o.leadRejects(tuple.Data, tuple.Bitmap, storedNatts) {
+				if verdict == pageUnknown && o.lead.idx != noExpr && o.leadRejects(data, bitmap, storedNatts) {
 					o.statReturned++
 					if o.filterRemoved != nil {
 						*o.filterRemoved++
-					}
-					if o.pinned != nil {
-						o.pinned.RUnlock()
 					}
 					continue
 				}
@@ -2324,11 +1787,8 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				if o.pfInfo != nil {
 					info = o.pfInfo
 				}
-				off, derr := o.decodeScanRowRangeInfo(info, tuple.Data, tuple.Bitmap, storedNatts, 0, o.prefilter.MaxCols, 0)
+				off, derr := o.decodeScanRowRangeInfo(info, data, bitmap, storedNatts, 0, o.prefilter.MaxCols, 0)
 				if derr != nil {
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
 					return nil, scanDecodeError(derr)
 				}
 				// A toasted value in the prefix would be judged un-detoasted,
@@ -2356,9 +1816,6 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 							if o.filterRemoved != nil {
 								*o.filterRemoved++
 							}
-							if o.pinned != nil {
-								o.pinned.RUnlock()
-							}
 							continue
 						}
 					}
@@ -2375,10 +1832,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				if o.pfInfo != nil {
 					from, off = 0, 0
 				}
-				if _, derr := o.decodeScanRowRange(tuple.Data, tuple.Bitmap, storedNatts, from, survivorBound, off); derr != nil {
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
+				if _, derr := o.decodeScanRowRange(data, bitmap, storedNatts, from, survivorBound, off); derr != nil {
 					return nil, scanDecodeError(derr)
 				}
 				// EX1-01: stamp the undeformed tail when the debug flag is
@@ -2397,21 +1851,15 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				if o.probeDeferInfo != nil {
 					first = o.probeDeferInfo
 				}
-				off, derr := o.decodeScanRowRangeInfo(first, tuple.Data, tuple.Bitmap, storedNatts, 0, from, 0)
+				off, derr := o.decodeScanRowRangeInfo(first, data, bitmap, storedNatts, 0, from, 0)
 				if derr != nil {
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
 					return nil, scanDecodeError(derr)
 				}
 				if scanNeedsDetoast(hasExternal, o.scanRow, from) {
 					if o.probeDeferInfo != nil {
 						from, off = 0, 0
 					}
-					if _, derr := o.decodeScanRowRangeInfo(o.colInfo, tuple.Data, tuple.Bitmap, storedNatts, from, survivorBound, off); derr != nil {
-						if o.pinned != nil {
-							o.pinned.RUnlock()
-						}
+					if _, derr := o.decodeScanRowRangeInfo(o.colInfo, data, bitmap, storedNatts, from, survivorBound, off); derr != nil {
 						return nil, scanDecodeError(derr)
 					}
 				} else {
@@ -2419,7 +1867,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 						o.scanRow[i] = NullDatum
 					}
 					o.deferPending = true
-					o.deferData, o.deferBitmap, o.deferNatts, o.deferBound, o.deferOff = tuple.Data, tuple.Bitmap, storedNatts, survivorBound, off
+					o.deferData, o.deferBitmap, o.deferNatts, o.deferBound, o.deferOff = data, bitmap, storedNatts, survivorBound, off
 					o.deferRows++
 					if o.deferRows >= probeDeferDisarmRows && 2*o.deferFinished >= o.deferRows {
 						o.probeDeferFrom = 0 // later rows decode eagerly
@@ -2427,17 +1875,11 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				}
 				poisonDeformTail(o.scanRow, survivorBound)
 			} else if survivorBound < len(o.cols) {
-				if _, derr := o.decodeScanRowRange(tuple.Data, tuple.Bitmap, storedNatts, 0, survivorBound, 0); derr != nil {
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
+				if _, derr := o.decodeScanRowRange(data, bitmap, storedNatts, 0, survivorBound, 0); derr != nil {
 					return nil, scanDecodeError(derr)
 				}
 				poisonDeformTail(o.scanRow, survivorBound)
-			} else if err := o.decodeScanRow(tuple.Data, tuple.Bitmap, storedNatts); err != nil {
-				if o.pinned != nil {
-					o.pinned.RUnlock()
-				}
+			} else if err := o.decodeScanRow(data, bitmap, storedNatts); err != nil {
 				return nil, scanDecodeError(err)
 			}
 			row := o.scanRow
@@ -2458,10 +1900,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 		if scanNeedsDetoast(hasExternal, row, survivorBound) {
 			detoasted, err := DetoastRowBound(o.ctx, rel, o.cols, row, survivorBound)
 				if err != nil {
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
-					continue // skip undetoastable tuple
+					return nil, err
 				}
 				row = detoasted
 			}
@@ -2469,8 +1908,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// tuple matching the spatial predicate takes a grid-cell SIREAD on the
 			// GiST index (the phantom mechanism) plus the reader→writer conflict-out
 			// (the write-before-read edge). Done after decode so the point value is
-			// available; the page RLock is still held, so release it before any
-			// 40001 mid-statement abort, exactly like the heap hook above.
+			// available.
 			if o.gistSSIIdxOID != 0 && o.gistSSIColIdx < len(row) {
 				if o.gistRowMatches(row) {
 					if row[o.gistSSIColIdx].Kind == KindString {
@@ -2478,20 +1916,12 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 							ssiRecordGistGridRead(o.ctx, o.rel.DBOid, o.gistSSIIdxOID, pt[0], pt[1])
 						}
 					}
-					if serr := ssiConflictOutTupleRead(o.ctx, tuple.Header.Xmin, tuple.Header.Xmax); serr != nil {
-						if o.pinned != nil {
-							o.pinned.RUnlock()
-						}
+					if serr := ssiConflictOutTupleRead(o.ctx, o.visXIDs[o.visAt-1][0], o.visXIDs[o.visAt-1][1]); serr != nil {
 						return nil, serr
 					}
 				}
 			}
-			// M0100-0005 lock-committed-update fix: materialize the
-			// row (deep-copy arena-backed Datums into owned bytes)
-			// BEFORE releasing the page RLock. The yielded slot
-			// must be safe to read after the page becomes writable
-			// to other sessions; a concurrent UPDATE could otherwise
-			// tear the bytes the parent is decoding.
+			// The row is a copy: the parent can keep it after the scan left the page.
 			//
 			// M0145-0008f: only the deformed survivor window is detached;
 			// the undeformed tail is stale and never read (EX1-03a).
@@ -2524,14 +1954,11 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 					}
 				}
 			}
-			if o.pinned != nil {
-				o.pinned.RUnlock()
-			}
 			// M0119-0004-ACLHEAP: render the heap-backed pg_type.typacl blob
 			// (KindBytes _aclitem ArrayType, written by a USAGE GRANT/REVOKE)
 			// to canonical aclitemout text, resolving grantee/grantor OIDs back
 			// to role names via the catalog. row was deep-copied by
-			// cloneRowOwned above, so this post-RUnlock mutation is safe. Dormant
+			// cloneRowOwned above, so this mutation is safe. Dormant
 			// for an unpopulated (NULL) typacl and every non-pg_type scan (-1).
 			if o.typeACLColIdx >= 0 && o.typeACLColIdx < len(row) {
 				if d := row[o.typeACLColIdx]; d.Kind == KindBytes {
@@ -2561,16 +1988,6 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 						row[o.dbACLColIdx] = NewStringDatum(txt)
 					}
 				}
-			}
-			// M0115-0004: write HeapXminCommitted to the on-page infomask.
-			// Acquire WLock briefly; o.pinned pin prevents eviction between
-			// RUnlock and Lock. The write is not WAL-logged (re-derived on
-			// recovery from pg_xact).
-			if needsXminHintBit {
-				o.pinned.Lock()
-				storage.SetXminHintBit(o.activePage, o.curSlot-1, true)
-				o.pinned.Unlock()
-				o.ctx.Pool.MarkDirtyHintBit(o.pinned)
 			}
 			// M0092-0007: stack-aliased slot reused across
 			// Next() calls; matches the M0092-0002 contract
@@ -2605,9 +2022,8 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// Reached when the qual could not be judged EARLY (an
 			// early-ineligible expression kind, a live post-decode rewrite, a
 			// toasted prefix) or when the early attempt errored. Rejecting
-			// here and continuing the per-tuple loop is safe: the page RLock
-			// was already released above and the loop re-takes it per tuple,
-			// and the per-page arena is reset only at the block boundary.
+			// here and continuing the per-tuple loop is safe: the per-page arena
+			// is reset only at the block boundary.
 			//
 			// statReturned is incremented ABOVE this on purpose: pg_stat's
 			// tuples_returned mirrors seq_tup_read, which counts tuples READ,
@@ -2684,14 +2100,12 @@ func (o *seqScanOp) currentTID() (storage.RelFileNode, storage.ItemPointer, bool
 }
 
 func (o *seqScanOp) releasePinned() {
+	o.vis, o.visAt = o.vis[:0], 0
 	if o.ring != nil {
+		o.dropPin()
 		o.ring.ReleasePage()
-		o.activePage = nil
+		o.pinned, o.activePage = nil, nil
 	} else if o.pinned != nil {
-		// M0100-0005: page RLock is now scoped per tuple inside
-		// Next() (acquired before PageGetHeapTuple, released
-		// before yielding the slot). When releasePinned runs we
-		// hold only the pin — drop it.
 		o.dropPin()
 		o.ctx.Pool.Unpin(o.pinned)
 		o.pinned = nil
@@ -2703,16 +2117,13 @@ func (o *seqScanOp) releasePinned() {
 // xmin = ctx.Tx.XID, and writes them through the buffer pool. Each
 // successful insert bumps RowsAffected.
 type insertOp struct {
+	leaves       routedLeaves
 	plan         *optimizer.Insert
 	ctx          *Context
 	child        Operator
 	rowsAffected int64
-	done         bool
 
-	// retRows / retIdx: collected RETURNING rows; iterated via Next()
-	// after all inserts are applied (M0100-0005).
-	retRows []Row
-	retIdx  int
+	returned
 	// retTID is the TID RETURNING's `ctid` reads: the tuple just written
 	// (INSERT/UPDATE) or just deleted (DELETE). Set right before the row's
 	// RETURNING evaluation, which consumes it. M0149-0001h1a84.
@@ -2768,6 +2179,11 @@ func withOldNew(ctx *Context, row Row, at int, oldRow, newRow Row, tid Datum) Ro
 	copy(out[:at], row)
 	copy(out[at:], oldRow)
 	copy(out[at+n+1:], newRow)
+	for i := at; i < len(out); i++ {
+		if out[i].IsNullExtended() {
+			out[i] = NullDatum // a stored NULL, wherever it was read
+		}
+	}
 	if newRow == nil {
 		out[at+n] = tid
 	} else {
@@ -2811,45 +2227,16 @@ func (o *insertOp) appendInsertRetRow(row Row) error {
 	if err != nil {
 		return err
 	}
-	o.retRows = append(o.retRows, retRow)
-	return nil
+	return o.add(retRow)
 }
 
 // dmlPrivilegePermitted reports whether the session's effective role may run
-// an INSERT/UPDATE/DELETE against tbl. Mirrors PostgreSQL's ExecCheckRTPerms:
-// the bootstrap superuser — a session that has NOT done SET ROLE/SET SESSION
-// AUTHORIZATION to a non-superuser — always passes; a non-superuser role must
-// own tbl (Table.Owner, case-insensitive) or hold the named privilege via
-// GRANT (internal/catalog's tableACLs, the same store TRUNCATE/MAINTAIN
-// already consult). Checked before any lock is acquired, matching
-// PostgreSQL's pre-lock ACL check (M0118-0008 truncate-conflict precedent).
-// M0097-0040.
+// a command that needs priv on tbl (ExecCheckOneRelPerms); a superuser always
+// may. Checked before any lock is acquired, as in PostgreSQL.
 func dmlPrivilegePermitted(ctx *Context, tbl *catalog.Table, priv string) bool {
-	return dmlPrivilegePermittedAs(ctx, tbl, priv, ctx.NonSuperuserRole)
+	return dmlPrivilegePermittedAs(ctx, tbl, priv, privilegeRole(ctx))
 }
 
-// dmlPrivilegePermittedAs is dmlPrivilegePermitted with an explicit
-// checkRole: the three SELECT-gated scan operators (seqScanOp, indexScanOp,
-// indexOnlyScanOp) pass the *view owner* here instead of ctx.NonSuperuserRole
-// when the scan sits inside an inlined, non-security_invoker view —
-// PostgreSQL runs a view's underlying-table reads as the view owner, not the
-// querying role (planner.tagViewOwnerScans stamps the override at plan
-// time), so `GRANT SELECT ON view TO role` alone (no matching base-table
-// grant) still lets role query through it. The querying session's own
-// superuser bypass always wins regardless of checkRole — a superuser
-// session runs everything as itself, view-owner semantics or not.
-// M0122-0008 (view-owner privilege gap).
-//
-// The owner bypass below is conditional, not unconditional: PostgreSQL's
-// object-owner privilege is a revocable implicit aclitem materialized by
-// acldefault() at creation time, not a hard-coded bypass in aclcheck
-// (postgres/src/backend/utils/adt/acl.c pg_class_aclcheck never
-// special-cases "is this role the owner" — only the *_ownercheck functions
-// used for DDL like ALTER/DROP hard-code an owner bypass, and those are
-// untouched here). So once an explicit REVOKE has touched the owner's
-// implicit default ACL (IsOwnerACLRevoked), the owner's remaining rights
-// come from the materialized owner ACL entry instead of an automatic true.
-// M0134-0069 bucket 7.
 // publicRevokedCatalogs are the system tables PG's initdb strips PUBLIC's
 // SELECT from: pg_authid (initdb.c setup_auth), pg_largeobject
 // (setup_privileges), and system_views.sql's REVOKE ALL ... FROM public on
@@ -2902,7 +2289,7 @@ func isPublicRevokedCatalog(tbl *catalog.Table) bool {
 		return true
 	}
 	return (tbl.OID == 0 || catalog.IsSystemRelation(tbl.OID)) &&
-		strings.EqualFold(tbl.Schema, "pg_catalog") &&
+		tbl.Schema == "pg_catalog" &&
 		(publicRevokedCatalogNames[strings.ToLower(tbl.Name)] || publicRevokedViewFunctions[strings.ToLower(tbl.Name)] != "")
 }
 
@@ -2941,81 +2328,31 @@ func checkRevokedFunctionExecute(ctx *Context, procOID uint32, name string) erro
 	if !ok {
 		return &ExecError{Code: "XX000", Message: name + ": catalog unavailable"}
 	}
-	obj := aclObject{owner: catalog.BootstrapSuperuserOID, aclText: procACLText(im, procOID, ""),
-		letters: "X", defaultOwner: "X"}
+	obj := storedACLObject(im, catalog.ObjectACLKey(ctx.CurrentDatabaseOid, procOID), aclObject{owner: catalog.BootstrapSuperuserOID, defaultOwner: "X"})
 	if !aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{'X', false}}) {
 		return &ExecError{Code: "42501", Message: "permission denied for function " + name}
 	}
 	return nil
 }
 
-// roleOIDPgReadAllData is ROLE_PG_READ_ALL_DATA.
-const roleOIDPgReadAllData = 6181
 const roleOIDPgReadAllStats = 3375
 
-func dmlPrivilegePermittedAs(ctx *Context, tbl *catalog.Table, priv, checkRole string) bool {
+// dmlPrivilegePermittedAs is dmlPrivilegePermitted for another role: the
+// owner of the view that the scan belongs to. The owner of tbl has no bypass,
+// only an entry in its privileges, which can be revoked.
+func dmlPrivilegePermittedAs(ctx *Context, tbl *catalog.Table, priv string, role uint32) bool {
 	if ctx.NonSuperuserRole == "" {
 		return true // bootstrap superuser session: full privileges
 	}
-	if checkRole == "" {
-		return true // effective role is the bootstrap superuser (e.g. a superuser-owned view)
-	}
-	if checkRole != ctx.NonSuperuserRole {
-		// A view owned by a superuser other than the bootstrap one.
-		if im, ok := underlyingInMemory(ctx.Catalog); ok {
-			if oid, found := im.RoleOID(checkRole); found && im.IsSuperuser(oid) {
-				return true
-			}
-		}
-	}
-	if priv == "SELECT" && isPublicRevokedCatalog(tbl) {
-		// initdb / system_views.sql REVOKE ALL ... FROM PUBLIC on these
-		// catalogs (pg_authid's password hashes, pg_largeobject's data,
-		// pg_statistic's sampled values, ...). Only an explicit grant, the
-		// owner (the bootstrap superuser) or pg_read_all_data
-		// (pg_class_aclmask_ext) reads them.
-		if ctx.Catalog.HasTablePrivilege(tbl.OID, checkRole, priv) {
-			return true
-		}
-		if im, ok := underlyingInMemory(ctx.Catalog); ok {
-			if m, ok := im.RoleOID(checkRole); ok {
-				return im.HasPrivsOfRole(m, roleOIDPgReadAllData) ||
-					statsReadableViews[tbl.Name] && im.HasPrivsOfRole(m, roleOIDPgReadAllStats)
-			}
-		}
-		return false
-	}
-	if priv == "SELECT" && tbl != nil && catalog.IsSystemRelation(tbl.OID) {
-		// PostgreSQL seeds every system catalog/view with an implicit PUBLIC
-		// SELECT grant at initdb time (pg_init_privs) so any role can read
-		// pg_catalog/information_schema for introspection (psql \d, pg_dump,
-		// driver metadata queries). goopg has no per-catalog default-ACL
-		// seeding, so mirror that outcome by always permitting SELECT on
-		// relations below FirstNormalObjectId. M0097-0040 SELECT follow-up.
-		return true
-	}
-	if tbl.Owner != "" && (strings.EqualFold(tbl.Owner, checkRole) || roleHasPrivsOfOwner(ctx, checkRole, tbl.Owner)) {
-		if !ctx.Catalog.IsOwnerACLRevoked(tbl.OID) {
-			return true
-		}
-		// The owner's remaining aclitem, or a privilege the owner's own role
-		// reaches through PUBLIC / its memberships (aclmask over relacl).
-		return ctx.Catalog.HasOwnerPrivilege(tbl.OID, priv) || ctx.Catalog.HasTablePrivilege(tbl.OID, checkRole, priv)
-	}
-	return ctx.Catalog.HasTablePrivilege(tbl.OID, checkRole, priv)
-}
-
-// roleHasPrivsOfOwner is pg_class_aclmask's owner test for a non-owner:
-// has_privs_of_role(role, owner) — a member through INHERIT memberships holds
-// the owner's implicit privileges (M0149-0058a, 033_run_as_table_owner).
-func roleHasPrivsOfOwner(ctx *Context, role, owner string) bool {
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
 		return false
 	}
-	r, ok1 := im.RoleOID(role)
-	o, ok2 := im.RoleOID(owner)
-	return ok1 && ok2 && r != o && !im.IsSuperuser(r) && im.HasPrivsOfRole(r, o)
+	letter := tablePrivNames[priv]
+	if priv == "USAGE" {
+		letter = 'U' // of a sequence
+	}
+	return aclAnyHeld(im, role, relationACLObject(im, tbl, tbl.OID), []privWant{{letter: letter}})
 }
 
 // dmlPrivilegePermittedAsAny is dmlPrivilegePermittedAs but ORs the check
@@ -3024,7 +2361,7 @@ func roleHasPrivsOfOwner(ctx *Context, role, owner string) bool {
 // lastval's ACL_SELECT | ACL_USAGE). Delegates to dmlPrivilegePermittedAs for
 // each privilege so the owner/bootstrap-superuser-bypass/HasTablePrivilege
 // core logic is never duplicated. M0134-0069 bucket 5.
-func dmlPrivilegePermittedAsAny(ctx *Context, tbl *catalog.Table, checkRole string, privs ...string) bool {
+func dmlPrivilegePermittedAsAny(ctx *Context, tbl *catalog.Table, checkRole uint32, privs ...string) bool {
 	for _, priv := range privs {
 		if dmlPrivilegePermittedAs(ctx, tbl, priv, checkRole) {
 			return true
@@ -3037,16 +2374,27 @@ func dmlPrivilegePermittedAsAny(ctx *Context, tbl *catalog.Table, checkRole stri
 // operator should check: the view owner when the scan was tagged by
 // planner.tagViewOwnerScans (roleSet), otherwise the querying session's own
 // role. M0122-0008 (view-owner privilege gap).
-func selectPrivilegeCheckRole(ctx *Context, roleSet bool, role string) string {
+func selectPrivilegeCheckRole(ctx *Context, roleSet bool, role uint32) uint32 {
 	if roleSet {
-		return role
+		return aclOwnerOrBootstrap(role)
 	}
-	return ctx.NonSuperuserRole
+	return privilegeRole(ctx)
+}
+
+// privilegeRole is the current user. Without a privilege check to make, for a
+// superuser, nobody asks for the role.
+func privilegeRole(ctx *Context) uint32 {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || ctx.NonSuperuserRole == "" {
+		return catalog.BootstrapSuperuserOID
+	}
+	oid, _ := im.RoleOID(ctx.NonSuperuserRole)
+	return oid // aclPublicRole if it was dropped under the session
 }
 
 // storedForeign takes a row that was routed to foreign table leaf.
 func (o *insertOp) storedForeign(leaf *catalog.Table) func(Row, Datum) error {
-	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
+	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
 		o.retTID, o.hasRetTID = tid, has
 		return o.appendInsertRetRow(row)
 	})
@@ -3060,7 +2408,7 @@ func (o *insertOp) Open(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "Insert requires storage handles in Context"}
 	}
 	o.ctx = ctx
-	if !dmlPrivilegePermitted(ctx, o.plan.Table, "INSERT") {
+	if !ctx.permsChecked && !dmlPrivilegePermitted(ctx, o.plan.Table, "INSERT") {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
 	if err := refuseForeignTarget(ctx, optimizer.ForeignInsertRefused, o.plan.Table); err != nil {
@@ -3104,13 +2452,12 @@ func (o *insertOp) Close() error {
 // its typed Datum. Skips NULL values and array-typed columns (an array
 // column's value is a "{...}" text literal, not a scalar — coercing it to
 // the element type would misparse it; M0118-0002). Shared by insertOp.Next
-// and every UPDATE new-row construction site (updateViaIndex, updateOp.Next,
-// updateWithFrom — main path and EPQ retry); pattern_sibling_paths_must_agree.
+// and every UPDATE new-row construction site (updateOp.newVersion); pattern_sibling_paths_must_agree.
 // isTextLikeColumnType reports a string column type (text, varchar,
 // bpchar / char(n), name): the targets of PG's automatic I/O conversion
 // assignment cast.
 func isTextLikeColumnType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "text", "varchar", "character varying", "bpchar", "char", "character", "name":
 		return true
 	}
@@ -3125,14 +2472,14 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 		// A composite column (or an array of one) takes record_in per field
 		// (M0149-0046c): ROW(1.0,'a',1) into a (float8, text, int) column is
 		// stored as (1,a,1), as PG's assignment coercion stores it.
-		if row[i].Kind == KindString && !col.Type.IsArray && isHstoreTypeName(col.Type.Name) {
+		if row[i].Kind == KindString && isHstoreTypeName(col.Type.Name) {
 			// hstore_in: an hstore column stores the canonical pair text
 			// (sorted, deduplicated, quoted). M0149-0046f.
-			out, herr := hstoreIn(row[i].StringValue(), pos)
+			out, herr := typedFieldInput(ctx, col.Type, row[i].StringValue(), pos)
 			if herr != nil {
 				return herr
 			}
-			row[i] = NewStringDatum(out)
+			row[i] = out
 			continue
 		}
 		if row[i].Kind == KindString {
@@ -3163,10 +2510,13 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 					return cerr
 				}
 				row[i] = coerced
+				if types := ctx.enumColumns(cols); types != nil {
+					applyEnumColumns(row[i:i+1], types[i:i+1])
+				}
 				continue
 			}
-			if _, ok := compositeCastTarget(ctx, col.Type.Name); ok {
-				target := col.Type.Name
+			if _, ok := compositeCastTarget(ctx, columnTypeName(ctx, col.Type)); ok {
+				target := columnTypeName(ctx, col.Type)
 				if col.Type.IsArray {
 					target += "[]"
 				}
@@ -3183,7 +2533,16 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			// is part of the stored value the RETURNING row shows.
 			// M0149-0001h1a46.
 			if row[i].Kind == KindString {
-				coerced, ok, cerr := coerceArrayTextTypmod(col.Type, row[i].StringValue())
+				// A literal has the spelling of the session, the index key and
+				// the output function take the canonical one.
+				if hasInputValue(col.Type.Name) {
+					canonical, cerr := evalCast(row[i], col.Type.Name+"[]", pos, ctx)
+					if cerr != nil {
+						return cerr
+					}
+					row[i] = canonical
+				}
+				coerced, ok, cerr := coerceArrayTextTypmod(ctx, col.Type, row[i].StringValue())
 				if cerr != nil {
 					return cerr
 				}
@@ -3203,7 +2562,7 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 		}
 		var coerced Datum
 		var cerr error
-		switch strings.ToLower(col.Type.Name) {
+		switch col.Type.Name {
 		case "int2", "smallint", "smallserial", "serial2":
 			coerced, cerr = evalCast(row[i], "int2", pos, ctx)
 		case "int4", "integer", "int", "serial", "serial4":
@@ -3251,7 +2610,13 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			// INSERT path. Parse through the SAME ParseIntervalBody tokenizer
 			// encodeValuePG uses (not evalCast's limited `<n> <unit>` arm), then
 			// apply AdjustIntervalForTypmod exactly as interval_in does at input.
-			coerced, cerr = roundIntervalDatumToTypmod(row[i], intervalColumnTypmod(col.Type))
+			v := row[i]
+			if v.Kind == KindString {
+				if v, cerr = evalCast(v, "interval", pos, ctx); cerr != nil {
+					return cerr
+				}
+			}
+			coerced, cerr = roundIntervalDatumToTypmod(v, intervalColumnTypmod(col.Type))
 		case "numeric", "decimal":
 			coerced, cerr = evalCast(row[i], "numeric", pos, ctx)
 			// The column's numeric(p,s) typmod rounds and pads the stored
@@ -3260,13 +2625,28 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			if prec, scale, ok := numericColumnTypmod(col.Type); ok && cerr == nil {
 				coerced, cerr = applyNumericTypmod(coerced, prec, scale)
 			}
-		case "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation":
+		case "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation",
+			"regnamespace", "regoper", "regoperator", "regconfig", "regdictionary":
 			// M0119-0006 (reg* + cid 4-byte storage): resolve a bare quoted name
 			// literal to its OID before the heap arm stores it — a reg* name must
 			// be a catalog lookup (regclassin/regtypein/regprocin/regrolein/
 			// regcollationin), not the numeric parse encodeValuePG's oid arm would
 			// otherwise run on it. (67th slice: regrole/regcollation joined.)
 			coerced, cerr = regIdentifierInput(row[i], col.Type.Name, ctx, pos)
+		case "point", "lseg", "box", "line", "circle", "path", "polygon", "inet", "cidr", "macaddr", "macaddr8":
+			// RETURNING, triggers and constraints see what the output function
+			// prints, not the spelling of the input.
+			if row[i].Kind != KindString {
+				continue
+			}
+			var text string
+			text, cerr = coerceTextLikeDatum(col.Type, row[i])
+			coerced = NewStringDatum(text)
+		case "uuid", "jsonb", "bytea":
+			if row[i].Kind != KindString {
+				continue
+			}
+			coerced, cerr = evalCast(row[i], col.Type.Name, pos, ctx)
 		default:
 			continue
 		}
@@ -3293,15 +2673,10 @@ func applyDefaultNumericTypmods(cols []catalog.Column, row Row, missing []bool, 
 }
 
 func (o *insertOp) Next() (TupleSlot, error) {
-	if o.done {
-		if len(o.plan.Returning) > 0 && o.retIdx < len(o.retRows) {
-			row := o.retRows[o.retIdx]
-			o.retIdx++
-			return SlotFromRow(o.plan.ReturningSchema, row), nil
-		}
-		return nil, EOF
-	}
-	o.done = true
+	return o.nextReturned(o.plan.ReturningSchema, o.insertRows)
+}
+
+func (o *insertOp) insertRows() error {
 	rel := o.ctx.Catalog.RelFileNode(o.plan.Table)
 	cols := o.plan.Table.Columns
 	isPartitioned := o.plan.Table.PartitionMethod != ""
@@ -3314,15 +2689,15 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			defer bsess.UnmarkTableActive(o.plan.Table.OID)
 		}
 		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "insert", nil); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	// insertMissing[i]=true for every target column the source row does
 	// not provide. Computed once per Open since ColumnIndex is immutable
-	// across rows; applyDefaultsForMissing reads it to evaluate per-column
+	// across rows; fillMissingDefaults reads it to evaluate per-column
 	// DEFAULT expressions (rung 14). Generated and SERIAL columns are
-	// marked missing too, but applyDefaultsForMissing leaves them alone
-	// (DefaultExpr is nil for those) so the existing computeGeneratedColumns
+	// marked missing too, but fillMissingDefaults leaves them alone
+	// (DefaultExpr is nil for those) so the existing computeStoredGenerated
 	// / nextval paths below stay authoritative.
 	insertMissing := make([]bool, len(cols))
 	for i := range insertMissing {
@@ -3333,20 +2708,20 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			insertMissing[tgtIdx] = false
 		}
 	}
+	unchecked := uncheckedColumns(cols, o.plan.Uncertain, insertMissing)
 	if isPartitioned {
 		o.route = newForeignRouter(o.ctx, o.plan.Table, "insert", o.plan.Returning, o.plan.OldNewAt, o.plan.ViewCheckQual)
 		if o.route != nil {
 			o.route.opts.PrivilegeCheckRole, o.route.opts.PrivilegeCheckRoleSet = o.plan.CheckRole, o.plan.CheckRoleSet
 		}
 	}
-	parts := newPartitionTriggers(o.ctx, o.plan.Table)
 	for {
 		srcSlot, err := o.child.Next()
 		if err == EOF {
 			break
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		src := slotRow(srcSlot)
 		// Reorder source row -> table column order via plan.ColumnIndex.
@@ -3366,7 +2741,9 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// runs, mirroring upstream ExecInitStoredGenerated/ExecComputeStoredGenerated
 		// ordering. The same helper rung 13 uses on the apply path applies
 		// here: missing[i]=true for every column NOT in plan.ColumnIndex.
-		applyDefaultsForMissing(cols, row, insertMissing, ctxSeqDBOid(o.ctx))
+		if err := fillMissingDefaults(o.ctx, o.plan.Table, row, insertMissing); err != nil {
+			return err
+		}
 
 		// Auto-generate values for SERIAL / BIGSERIAL / SMALLSERIAL columns
 		// and GENERATED [ALWAYS|BY DEFAULT] AS IDENTITY columns.
@@ -3375,7 +2752,9 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// (column in INSERT target list but value is NULL) must NOT trigger
 		// auto-generation — it falls through to the NOT NULL check below.
 		// Shared with the upsert (INSERT ... ON CONFLICT) sibling path (root-0020).
-		autoGenerateSerialValues(o.ctx, o.plan.Table.Name, cols, row, insertMissing)
+		if err := autoGenerateSerialValues(o.ctx, o.plan.Table, cols, row, insertMissing); err != nil {
+			return err
+		}
 
 		// Type coercion: coerce explicitly-provided literal values to the
 		// column's declared type before FK/CHECK/domain/NOT-NULL constraint
@@ -3389,11 +2768,26 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// 2026-07-15 follow-up). Shared with every UPDATE new-row
 		// construction site via coerceRowForConstraintChecks
 		// (pattern_sibling_paths_must_agree).
-		if err := coerceRowForConstraintChecks(cols, row, func(i int) bool { return !insertMissing[i] }, o.ctx, o.plan.Pos()); err != nil {
-			return nil, err
+		if err := coerceAssigned(cols, row, func(i int) bool { return !insertMissing[i] }, o.ctx, o.plan.Pos(), func(i int) optimizer.Expr {
+			return assignedBy(o.plan, o.child, i)
+		}); err != nil {
+			return err
 		}
 		if err := applyDefaultNumericTypmods(cols, row, insertMissing, o.ctx, o.plan.Pos()); err != nil {
-			return nil, err
+			return err
+		}
+		if o.plan.Table.View != nil {
+			newRow, ok, err := insteadOfTriggers(o.ctx, o.plan.Table, "insert", nil, row, o.plan.ViewCheckQual, o.plan.ViewCheckNames)
+			if err != nil {
+				return err
+			}
+			if ok {
+				o.rowsAffected++
+				if err := o.appendInsertRetRow(newRow); err != nil {
+					return err
+				}
+			}
+			continue
 		}
 
 		if o.route != nil {
@@ -3401,94 +2795,48 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// one has only the former.
 			leaf, err := o.route.foreignLeafFor(row)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if leaf != nil {
 				if err := o.route.insert(leaf, row, o.storedForeign(leaf)); err != nil {
-					return nil, err
+					return err
 				}
 				continue
 			}
-			if len(o.plan.Table.Triggers) > 0 {
-				if err := o.route.flush(); err != nil {
-					return nil, err
-				}
-			}
 		}
 
-		// BEFORE INSERT triggers (M0096-0012).
-		if len(o.plan.Table.Triggers) > 0 {
+		// BEFORE INSERT triggers (M0096-0012). Those for a partition are its own,
+		// below.
+		if !isPartitioned && len(o.plan.Table.Triggers) > 0 {
 			newRow, ok, err := fireTriggers(o.ctx, o.plan.Table, "before", "insert", nil, row)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if !ok {
 				continue // trigger returned NULL — skip this row
 			}
 			row = newRow
-			if err := o.route.localStays(row); err != nil {
-				return nil, err
-			}
 		}
 
-		if parts != nil {
-			newRow, ok, err := parts.beforeRow(row, o.route.flush)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue
-			}
-			row = newRow
-		}
-
-		// Compute generated columns (GENERATED ALWAYS AS … STORED). Must run
-		// AFTER before-insert triggers (which see the pre-generation row, same
-		// as upstream ExecBRInsertTriggers before ExecComputeStoredGenerated)
-		// and BEFORE any constraint enforcement below — NOT NULL/CHECK on a
-		// generated column must see its computed value, not the placeholder
-		// NULL left by the DEFAULT-marker substitution. Moved up from just
-		// before partition routing (M0134-0187); still runs before routing,
-		// since PARTITION BY may key on a generated column's value.
-		// M0096-0008.
-		_ = computeGeneratedColumns(cols, row)
-
-		// NOT NULL constraint enforcement.
-		// For partitioned tables, defer until after routing so the error names
-		// the leaf partition (matches PG behavior).
+		// Generated columns: after the BEFORE triggers, which do not see them, and
+		// before the constraints. A row for a partition is computed and checked
+		// there: the partition can have other expressions and constraints.
 		if !isPartitioned {
-			for i, col := range cols {
-				if col.NotNull && i < len(row) && row[i].IsNull() {
-					return nil, &ExecError{
-						Code:    "23502",
-						Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, o.plan.Table.Name),
-						Detail:  formatRowForDetail(o.ctx, cols, row),
-					}
-				}
+			if err := computeStoredGenerated(o.ctx, o.plan.Table, cols, row); err != nil {
+				return err
 			}
 		}
 
-		// CHECK constraint enforcement (M0097-0014).
-		if len(o.plan.Table.CheckConstraints) > 0 {
-			if err := checkConstraints(o.ctx, o.plan.Table, row); err != nil {
-				return nil, err
-			}
-		}
-
-		// Domain NOT NULL / CHECK constraint enforcement for domain-typed
-		// columns (M0122-0005). Deferred for partitioned tables until after
-		// routing, matching the NOT NULL check above.
 		if !isPartitioned {
-			if err := checkDomainConstraintsForRow(o.ctx, cols, row); err != nil {
-				return nil, err
+			if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, cols, row, unchecked); err != nil {
+				return err
 			}
 		}
 
-		// WITH CHECK OPTION enforcement: the INSERT's original target was a
-		// CHECK OPTION view rewritten onto Table. M0119-0004 slice-365 follow-up.
-		if o.plan.ViewCheckQual != nil {
-			if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckName, row); err != nil {
-				return nil, err
+		// WITH CHECK OPTION of the view that the INSERT named.
+		if o.plan.ViewCheckQual != nil && !isPartitioned {
+			if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
+				return withFailingRow(o.ctx, err, cols, row)
 			}
 		}
 
@@ -3504,33 +2852,19 @@ func (o *insertOp) Next() (TupleSlot, error) {
 				var routeErr error
 				routedPart, routeErr = routeToPartition(o.plan.Table, row, im, o.ctx)
 				if routeErr != nil {
-					return nil, routeErr
-				}
-				if routedPart == nil {
-					return nil, &ExecError{Code: "23514", Pos: o.plan.Pos(),
-						Message: fmt.Sprintf("no partition of relation %q found for row", o.plan.Table.Name)}
+					return routeErr
 				}
 				// Lock every intermediate partition along the routing path (esp. a
 				// sub-partitioned DEFAULT) so a concurrent ATTACH PARTITION that holds
 				// ACCESS EXCLUSIVE on the default blocks this routed INSERT — and vice
 				// versa — until one transaction commits, then the live catalog is
 				// re-checked. partition-concurrent-attach (design 0118-0079).
-				if lerr := lockRoutingPathPartitions(o.ctx, o.plan.Table, routedPart); lerr != nil {
+				if lerr := o.leaves.lock(o.ctx, o.plan.Table, routedPart); lerr != nil {
 					if ee, ok := lerr.(*ExecError); ok && ee.Pos == 0 {
 						ee.Pos = o.plan.Pos()
 					}
-					return nil, lerr
+					return lerr
 				}
-			}
-		}
-
-		// FK referential integrity check (M0096-0011): verify parent rows exist
-		// before writing.  Uses the plan table's ForeignKeys (parent partition's
-		// FKs apply to routed child inserts too).  reportTbl = routedPart so
-		// the MESSAGE names the leaf partition when partition-routed.
-		if len(o.plan.Table.ForeignKeys) > 0 {
-			if err := checkFKInsert(o.ctx, o.plan.Table, routedPart, row); err != nil {
-				return nil, err
 			}
 		}
 
@@ -3541,41 +2875,43 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// Partition children may have columns in a different order (ATTACH
 			// PARTITION allows mismatched column order). M0096-0013.
 			partRow := remapRowForPartition(o.plan.Table.Columns, partTable.Columns, row)
+			partRow, ok, err := beforeInsertInPartition(o.ctx, partTable, partRow, o.route.flush)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			// The partition may have another generation expression.
+			if err := computeStoredGenerated(o.ctx, partTable, partTable.Columns, partRow); err != nil {
+				return err
+			}
 			// Default-partition constraint (M0118-0008, design 0118-0078): a row
 			// routed to (or directly inserted into) a default partition must not
 			// belong to a non-default sibling. After a concurrent ATTACH PARTITION
 			// commits, the new sibling is visible by the time this INSERT's lock is
 			// granted, so re-routing claims the row and we raise 23514 —
 			// partition-concurrent-attach.
-			if cerr := checkDefaultPartitionInsertConstraint(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); cerr != nil {
-				return nil, cerr
+			if cerr := checkRoutedRow(o.ctx, o.plan.Table, partTable, partRow); cerr != nil {
+				return cerr
 			}
-			// NOT NULL check at the leaf partition level (PG names the child table).
-			for i, col := range partTable.Columns {
-				if col.NotNull && i < len(partRow) && partRow[i].IsNull() {
-					return nil, &ExecError{
-						Code:    "23502",
-						Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, partTable.Name),
-						Detail:  formatRowForDetail(o.ctx, partTable.Columns, partRow),
-					}
+			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow, unchecked); err != nil {
+				return err
+			}
+			if row, err = rowOfParent(o.ctx, o.plan.Table, partTable.Columns, partRow); err != nil {
+				return err
+			}
+			if o.plan.ViewCheckQual != nil {
+				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
+					return withFailingRow(o.ctx, err, cols, row)
 				}
 			}
-			// Domain NOT NULL / CHECK constraint enforcement at the leaf
-			// partition level (PG names the child table). M0122-0005.
-			if err := checkDomainConstraintsForRow(o.ctx, partTable.Columns, partRow); err != nil {
-				return nil, err
-			}
-			// Recompute generated columns using partition child's schema.
-			_ = computeGeneratedColumns(partTable.Columns, partRow)
 			if uerr := checkUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
-				return nil, uerr
-			}
-			if uerr := checkExclusionConstraintsForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
-				return nil, uerr
+				return uerr
 			}
 			ptr, werr := writeHeapRowReturning(o.ctx, targetRel, partTable.Columns, partRow)
 			if werr != nil {
-				return nil, werr
+				return werr
 			}
 			o.retTID, o.hasRetTID = ptr, true
 			// M0104-0007 / M0118-0001: SSI write-path hook on the newly
@@ -3584,42 +2920,35 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// lock (page or relation grain), and aborts this INSERT in place
 			// (40001) when it closes a dangerous structure to a committed pivot.
 			if serr := ssiRecordTupleInsert(o.ctx, targetRel, ptr.Block); serr != nil {
-				return nil, serr
+				return serr
 			}
 			// SSI hash-index bucket conflict-in (design 0118-0099): forms the
 			// rw-edge against a SERIALIZABLE reader holding the inserted value's
 			// bucket SIREAD on a hash index.
 			if serr := ssiRecordHashIndexInsert(o.ctx, partTable, partTable.Columns, partRow, targetRel.DBOid); serr != nil {
-				return nil, serr
+				return serr
 			}
 			// SSI GiST grid-cell conflict-in (design 0118-0137): forms the rw-edge
 			// against a SERIALIZABLE reader holding the inserted point's grid-cell
 			// SIREAD on a GiST index.
 			if serr := ssiRecordGistIndexInsert(o.ctx, partTable, partTable.Columns, partRow, targetRel.DBOid); serr != nil {
-				return nil, serr
+				return serr
 			}
 			// SSI GIN key-grain conflict-in (design 0118-0140): forms the rw-edge
 			// against a SERIALIZABLE reader holding a matching search-key SIREAD on
 			// a GIN index.
 			if serr := ssiRecordGinIndexInsert(o.ctx, partTable, partTable.Columns, partRow, targetRel.DBOid); serr != nil {
-				return nil, serr
+				return serr
 			}
 			if err := maintainUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, ptr); err != nil {
-				return nil, err
+				return err
 			}
-			if parts != nil {
-				if err := queueAfterRowTriggers(o.ctx, partTable, "insert", nil, partRow, nil); err != nil {
-					return nil, err
-				}
-			}
-			if len(o.plan.Table.Triggers) > 0 {
-				if err := queueAfterRowTriggers(o.ctx, o.plan.Table, "insert", nil, row, nil); err != nil {
-					return nil, err
-				}
+			if err := queueAfterRowEvent(o.ctx, partTable, "insert", nil, partRow, nil, fkCheckOf(o.ctx, o.plan.Table, partTable, ptr, nil, row, o.plan.Table.ForeignKeys)); err != nil {
+				return err
 			}
 			o.retFrom = partTable
 			if err := o.appendInsertRetRow(row); err != nil {
-				return nil, err
+				return err
 			}
 			o.rowsAffected++
 			continue
@@ -3629,79 +2958,66 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// partition constraint — a direct INSERT into a leaf default partition must
 		// not write a row owned by a non-default sibling (design 0118-0078). No-op
 		// for non-partition-child tables (the walk exits when there is no parent).
-		if cerr := checkDefaultPartitionInsertConstraint(o.ctx, o.plan.Table, cols, row, o.plan.Pos()); cerr != nil {
-			return nil, cerr
+		if cerr := checkPartitionConstraint(o.ctx, o.plan.Table, cols, row, nil); cerr != nil {
+			return cerr
 		}
 		if uerr := checkUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, o.plan.Pos()); uerr != nil {
-			return nil, uerr
-		}
-		if uerr := checkExclusionConstraintsForInsert(o.ctx, o.plan.Table, cols, row, o.plan.Pos()); uerr != nil {
-			return nil, uerr
+			return uerr
 		}
 		ptr, werr := writeHeapRowReturning(o.ctx, targetRel, cols, row)
 		if werr != nil {
-			return nil, werr
+			return werr
 		}
 		o.retTID, o.hasRetTID = ptr, true
 		// M0104-0007 / M0118-0001: SSI write-path hook for the non-partitioned
 		// insert path; aborts in place (40001) on a committed-pivot structure.
 		if serr := ssiRecordTupleInsert(o.ctx, targetRel, ptr.Block); serr != nil {
-			return nil, serr
+			return serr
 		}
 		// SSI hash-index bucket conflict-in (design 0118-0099): forms the rw-edge
 		// against a SERIALIZABLE reader holding the inserted value's bucket SIREAD
 		// on a hash index.
 		if serr := ssiRecordHashIndexInsert(o.ctx, o.plan.Table, cols, row, targetRel.DBOid); serr != nil {
-			return nil, serr
+			return serr
 		}
 		// SSI GiST grid-cell conflict-in (design 0118-0137): forms the rw-edge
 		// against a SERIALIZABLE reader holding the inserted point's grid-cell
 		// SIREAD on a GiST index.
 		if serr := ssiRecordGistIndexInsert(o.ctx, o.plan.Table, cols, row, targetRel.DBOid); serr != nil {
-			return nil, serr
+			return serr
 		}
 		// SSI GIN key-grain conflict-in (design 0118-0140): forms the rw-edge
 		// against a SERIALIZABLE reader holding a matching search-key SIREAD on a
 		// GIN index.
 		if serr := ssiRecordGinIndexInsert(o.ctx, o.plan.Table, cols, row, targetRel.DBOid); serr != nil {
-			return nil, serr
+			return serr
 		}
 		if err := maintainUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, ptr); err != nil {
-			return nil, err
+			return err
 		}
-		// AFTER INSERT triggers (M0097-0140), queued to the end of the
-		// query (M0146-0076).
-		if len(o.plan.Table.Triggers) > 0 {
-			if err := queueAfterRowTriggers(o.ctx, o.plan.Table, "insert", nil, row, nil); err != nil {
-				return nil, err
-			}
+		// AFTER INSERT triggers (M0097-0140) and foreign keys, queued to the
+		// end of the query (M0146-0076).
+		if err := queueAfterRowEvent(o.ctx, o.plan.Table, "insert", nil, row, nil, fkCheckOf(o.ctx, o.plan.Table, o.plan.Table, ptr, nil, row, o.plan.Table.ForeignKeys)); err != nil {
+			return err
 		}
 		if err := o.appendInsertRetRow(row); err != nil {
-			return nil, err
+			return err
 		}
 		o.rowsAffected++
 	}
 	if o.route != nil {
 		n, err := o.route.finish()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		o.rowsAffected += n
 	}
 	if len(o.plan.Table.Triggers) > 0 {
 		if err := queueAfterStatementTriggers(o.ctx, o.plan.Table, "insert", nil); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	// Yield the first RETURNING row inline (subsequent rows come from the
-	// done-branch in Next()). Without RETURNING, return EOF as before so
-	// the wire layer issues `INSERT N`.
-	if len(o.plan.Returning) > 0 && o.retIdx < len(o.retRows) {
-		row := o.retRows[o.retIdx]
-		o.retIdx++
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	return nil, EOF
+	return nil
 }
 
 // formatRowForDetail formats a row for NOT NULL violation DETAIL messages.
@@ -3722,50 +3038,16 @@ func formatRowForDetail(ctx *Context, cols []catalog.Column, row Row) string {
 	return "Failing row contains (" + strings.Join(parts, ", ") + ")."
 }
 
-// detailValueText renders one non-NULL value of a constraint-violation
-// DETAIL ("Failing row contains (…)", "Key (…)=(…)") with its column type's
-// output function under the session's DateStyle, TimeZone and bytea_output.
-// PG's ExecBuildSlotValueDescription and BuildIndexValueDescription call
-// OidOutputFunctionCall per value; Datum.Format rendered a date as
-// 01-02-2020, a timestamp with six fraction digits, and a time with a
-// 1970-01-01 date (M0146-0083). datumToCopyText is the typed output path
-// COPY TO uses; on an error it falls back to Format.
+// detailValueText is the text of a value in a DETAIL ("Failing row contains (…)",
+// "Key (…)=(…)").
 func detailValueText(ctx *Context, typ catalog.Type, d Datum) string {
-	if ctx != nil && d.Kind == KindInt && !typ.IsArray && isRegIdentifierTypeName(typ.Name) {
-		return RegOutSession(ctx, typ.Name, uint32(d.Int))
+	// A row rejected before it is stored can hold a default or a literal as text.
+	if v, err := inputOfText(ctx, typ, d); err == nil {
+		d = v
 	}
-	dateStyle, dateOrder := dateStyleFromCtx(ctx)
-	timeZone := timeZoneFromCtx(ctx)
-	byteaMode := "hex"
-	var cat catalog.Catalog
-	qualify := false
-	var visible func(string) bool
-	if ctx != nil {
-		if ctx.GetSetting != nil {
-			if v, ok := ctx.GetSetting("bytea_output"); ok {
-				byteaMode = v
-			}
-		}
-		cat = ctx.Catalog
-		qualify = !RegObjectSchemaVisible(ctx, "public")
-		visible = func(s string) bool { return RegObjectSchemaVisible(ctx, s) }
-	}
-	// A row rejected before storage can still hold a DEFAULT or literal as
-	// its input text ('1 day 2 hours' for an interval column). PG has
-	// already run the type's input function by then, so do the same before
-	// rendering.
-	if d.Kind == KindString && !isTextTypeName(strings.ToLower(typ.Name)) && typ.Name != "" && !typ.IsArray {
-		if cv, err := evalCast(d, typ.Name, 0, ctx); err == nil && !cv.IsNull() {
-			d = cv
-		}
-	}
-	if s, err := datumToCopyText(typ, d, dateStyle, dateOrder, timeZone, byteaMode, cat, qualify, visible); err == nil {
-		return s
-	}
-	return d.Format()
+	return OutputText(ctx, typ, d)
 }
 
-// routeToPartition finds the partition child table that matches the given row
 // remapRowForPartition reorders a row from the parent's column layout to the
 // partition child's column layout. PostgreSQL's ATTACH PARTITION allows the
 // child to have columns in a different order (as long as names and types match).
@@ -3787,12 +3069,12 @@ func remapRowForPartition(parentCols, childCols []catalog.Column, row Row) Row {
 	byName := make(map[string]Datum, len(parentCols))
 	for i, c := range parentCols {
 		if i < len(row) {
-			byName[strings.ToLower(c.Name)] = row[i]
+			byName[c.Name] = row[i]
 		}
 	}
 	out := make(Row, len(childCols))
 	for i, c := range childCols {
-		if v, ok := byName[strings.ToLower(c.Name)]; ok {
+		if v, ok := byName[c.Name]; ok {
 			out[i] = v
 		} else {
 			out[i] = NullDatum
@@ -3809,27 +3091,32 @@ func partitionColOrderMatches(parentCols, childCols []catalog.Column) bool {
 		return false
 	}
 	for i := range parentCols {
-		if !strings.EqualFold(parentCols[i].Name, childCols[i].Name) {
+		if parentCols[i].Name != childCols[i].Name {
 			return false
 		}
 	}
 	return true
 }
 
-// based on the parent's partition key. Returns nil if no partition matches.
+// routeToPartition finds the partition child table that matches the given row
+// based on the parent's partition key.
 // M0096-0007.
 func routeToPartition(parent *catalog.Table, row Row, im *catalog.InMemory, ctx *Context) (*catalog.Table, error) {
-	leaf, err := routeToAnyPartition(parent, row, im, ctx)
-	if err != nil || leaf == nil || leaf.ForeignServerName == "" {
+	leaf, err := findLeafPartition(ctx, parent, row)
+	if err != nil || leaf.ForeignServerName == "" {
 		return leaf, err
 	}
 	return nil, refuseForeignTarget(ctx, optimizer.ForeignInsertRefused, leaf)
 }
 
 // routeToAnyPartition is routeToPartition for callers that can insert into
-// foreign partitions.
+// foreign partitions. It returns nil if no partition takes the row.
 func routeToAnyPartition(parent *catalog.Table, row Row, im *catalog.InMemory, ctx *Context) (*catalog.Table, error) {
-	return routeToPartitionDepth(parent, row, im, ctx, 0)
+	leaf, err := findLeafPartition(ctx, parent, row)
+	if isNoPartition(err) {
+		return nil, nil
+	}
+	return leaf, err
 }
 
 // partitionKeyExprValue computes a partition key expression's value for row,
@@ -3845,7 +3132,7 @@ func partitionKeyExprValue(ctx *Context, parent *catalog.Table, key parser.Expr,
 		e = ctx.partKeyExprs[key]
 	}
 	if e == nil {
-		resolved, err := optimizer.ResolveIndexPredicate(key, parent)
+		resolved, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(ctx), key, parent)
 		if err != nil || resolved == nil {
 			return evalPartitionKeyExpr(key, parent.Columns, row)
 		}
@@ -3870,7 +3157,7 @@ func evalPartitionKeyExpr(expr parser.Expr, cols []catalog.Column, row Row) (Dat
 	switch x := expr.(type) {
 	case *parser.ColumnRef:
 		for i, col := range cols {
-			if strings.EqualFold(col.Name, x.Column) {
+			if col.Name == x.Column {
 				if i < len(row) {
 					return row[i], nil
 				}
@@ -3995,170 +3282,10 @@ func collectDMLPartitionLeaves(im *catalog.InMemory, parentOID uint32, detachEpo
 	return leaves
 }
 
-// routeToPartitionDepth recurses through nested partition hierarchies. The
-// depth guard (max 8) prevents infinite loops on circular catalog states.
-func routeToPartitionDepth(parent *catalog.Table, row Row, im *catalog.InMemory, ctx *Context, depth int) (*catalog.Table, error) {
-	if (len(parent.PartitionKey) == 0 && len(parent.PartitionKeyExprs) == 0) || depth > 8 {
-		return nil, nil
-	}
-
-	// resolvePartitionKeyDatum returns the datum for the i-th partition key entry,
-	// either by reading the named column or evaluating the key expression. M0097-0023.
-	resolvePartitionKeyDatum := func(i int) (Datum, error) {
-		if i < len(parent.PartitionKeyExprs) && parent.PartitionKeyExprs[i] != nil {
-			return partitionKeyExprValue(ctx, parent, parent.PartitionKeyExprs[i], row)
-		}
-		keyColName := parent.PartitionKey[i]
-		for j, col := range parent.Columns {
-			if strings.EqualFold(col.Name, keyColName) {
-				if j < len(row) {
-					return row[j], nil
-				}
-				return NullDatum, nil
-			}
-		}
-		return NullDatum, nil
-	}
-
-	// Find the column index for the first partition key (used by LIST/HASH).
-	keyDatum, err := resolvePartitionKeyDatum(0)
-	if err != nil {
-		return nil, err
-	}
-
-	var child *catalog.Table
-	switch parent.PartitionMethod {
-	case "LIST":
-		keyStr := partitionKeyDatumToListStr(keyDatum)
-		child = im.FindPartitionForValue(parent.OID, keyStr, parent.DBOid)
-		// Also try short boolean format if no match with long format.
-		if child == nil && keyDatum.Kind == KindBool {
-			short := "f"
-			if keyDatum.Int != 0 {
-				short = "t"
-			}
-			child = im.FindPartitionForValue(parent.OID, short, parent.DBOid)
-		}
-	case "RANGE":
-		// Build a string-formatted key tuple covering all partition key columns.
-		// This supports both single-column (PartitionKey len=1) and multi-column
-		// (PartitionKey len>1) RANGE partitioning.
-		keyStrs := make([]string, 0, len(parent.PartitionKey))
-		for ki := range parent.PartitionKey {
-			d, kerr := resolvePartitionKeyDatum(ki)
-			if kerr != nil {
-				return nil, kerr
-			}
-			switch d.Kind {
-			case KindInt:
-				keyStrs = append(keyStrs, fmt.Sprintf("%d", d.Int))
-			case KindString:
-				keyStrs = append(keyStrs, d.StringValue())
-			case KindNumeric:
-				keyStrs = append(keyStrs, d.StringValue())
-			case KindBool:
-				// The bound text a boolean bound stores (exprToString):
-				// "false" < "true" lexically, which is bool's order.
-				keyStrs = append(keyStrs, partitionKeyDatumToListStr(d))
-			default:
-				if d.IsNull() {
-					keyStrs = append(keyStrs, "null")
-				} else {
-					keyStrs = append(keyStrs, d.Format())
-				}
-			}
-		}
-		child = im.FindRangePartitionForDatums(parent.OID, keyStrs, parent.DBOid)
-	case "HASH":
-		// Fold the hash of ALL partition-key columns (not just column 0) via
-		// the shared satisfies_hash_partition() algorithm, then match against
-		// each partition's (modulus, remainder) bound — mirrors PG's
-		// satisfies_hash_partition()/compute_partition_hash_value() in
-		// postgres/src/backend/partitioning/partbounds.c. M0134-0053.
-		rowHash, herr := computeHashPartitionRowHash(parent, im, ctx, 0, resolvePartitionKeyDatum)
-		if herr != nil {
-			return nil, herr
-		}
-		child = im.FindHashPartitionByHash(parent.OID, rowHash, parent.DBOid)
-	}
-	// Snapshot-relative partition visibility: a child marked detach-pending by an
-	// in-progress ALTER TABLE … DETACH PARTITION … CONCURRENTLY is invisible to
-	// any statement whose snapshot epoch is at or after the detach epoch, so
-	// routing an INSERT to it must fail with "no partition found" — exactly as the
-	// SELECT-side planner expansion omits it (sibling-paths discipline). A
-	// REPEATABLE READ transaction (snapshot frozen before the detach) keeps routing
-	// to it. Design 0118-0059 (M0118-0008 detach-partition-concurrently-1, s3ins2).
-	if child != nil && ctx != nil && child.DetachPendingEpoch != 0 &&
-		ctx.Snap.PartitionDetachEpoch >= child.DetachPendingEpoch {
-		child = nil
-	}
-	if child == nil {
-		return nil, nil
-	}
-	// Recurse into nested partitions (multi-level partition hierarchies).
-	// The child row may need to be remapped to the child's column order first.
-	if len(child.PartitionKey) > 0 {
-		childRow := remapRowForPartition(parent.Columns, child.Columns, row)
-		if nested, err := routeToPartitionDepth(child, childRow, im, ctx, depth+1); err != nil {
-			return nil, err
-		} else if nested != nil {
-			return nested, nil
-		}
-	}
-	return child, nil
-}
-
-// checkDefaultPartitionInsertConstraint enforces a DEFAULT partition's partition
-// constraint at INSERT time: a row written into (or routed to) a default partition
-// must NOT belong to any of its non-default sibling partitions. PostgreSQL attaches
-// this implicit constraint (the negation of every sibling's bounds) to the default
-// partition and checks it on every insert — direct or partition-routed — via
-// ExecPartitionCheck. goopg has no per-row partition-constraint expression, so we
-// reconstruct the check from the live catalog: walk the leaf's partition ancestry
-// and, for every ancestor that is a DEFAULT partition, re-route the row's
-// corresponding parent partition-key value through the parent's scheme; if it lands
-// on a non-default sibling, the default's constraint is violated.
-//
-// This is what makes partition-concurrent-attach fail correctly: when a concurrent
-// ALTER TABLE … ATTACH PARTITION commits while this INSERT is blocked on the default
-// partition's lock, the newly attached non-default sibling is visible by the time
-// the lock is granted, so the re-routing now claims the row and we raise 23514 —
-// exactly as PG (design 0118-0078). leafCols/leafRow are in the routed leaf's column
-// order; a partition child always carries every ancestor partition-key column by
-// name, so an ancestor's key resolves directly from a leaf-ordered row. Returns nil
-// when no default ancestor claims the row (the normal case, including ordinary
-// routing to a default that legitimately owns the value).
-func checkDefaultPartitionInsertConstraint(ctx *Context, leaf *catalog.Table, leafCols []catalog.Column, leafRow Row, pos int) error {
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
-	}
-	cur := leaf
-	for guard := 0; cur != nil && cur.PartitionParentOID != 0 && guard < 8; guard++ {
-		parent, ok := im.LookupTableByOID(cur.PartitionParentOID)
-		if !ok || parent == nil {
-			break
-		}
-		if isDefaultPartitionChild(cur) {
-			sib := routePartitionKeyToImmediateChild(parent, leafCols, leafRow, im, ctx)
-			if sib != nil && sib.OID != cur.OID {
-				return &ExecError{Code: "23514", Pos: pos,
-					Message: fmt.Sprintf("new row for relation %q violates partition constraint", cur.Name),
-					Detail:  formatRowForDetail(ctx, leafCols, leafRow)}
-			}
-		}
-		cur = parent
-	}
-	return nil
-}
-
-// lockRoutingPathPartitions takes a transaction-scoped ROW EXCLUSIVE lock on every
-// INTERMEDIATE partition the router descended through on the way from the named
-// INSERT target down to the routed leaf — i.e. every node strictly between the two.
-// The named target itself is already locked in insertOp.Open and the leaf is the
-// heap-write target (its locking is unchanged), so this fills in only the
-// in-between partitions, mirroring PostgreSQL, where ExecInsert opens every
-// partition a tuple is routed into in RowExclusiveLock.
+// lockRoutingPathPartitions locks the leaf that a row goes to and every partition
+// between it and the named target in ROW EXCLUSIVE mode for the transaction, as
+// ExecInitPartitionInfo opens them. The target itself is locked already. Without
+// the leaf's lock a VACUUM or TRUNCATE of the leaf would not know of the row.
 //
 // The load-bearing case is an intermediate DEFAULT partition that is itself
 // sub-partitioned (partition-concurrent-attach): an INSERT INTO tpart whose row
@@ -4173,112 +3300,44 @@ func checkDefaultPartitionInsertConstraint(ctx *Context, leaf *catalog.Table, le
 // (checkDefaultPartitionDataConflict) finds the rows and raises 23P01 (perm 3).
 //
 // RowExclusive is self-compatible and conflicts only with DDL-grade lock modes, so
-// ordinary concurrent partitioned INSERTs never block each other. A single-level
-// partitioned table (leaf's parent IS the named target) has no intermediates, so
-// this is a no-op there. M0118-0008 (design 0118-0079).
+// ordinary concurrent partitioned INSERTs never block each other. M0118-0008
+// (design 0118-0079).
 func lockRoutingPathPartitions(ctx *Context, named, leaf *catalog.Table) error {
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok || named == nil || leaf == nil || leaf.PartitionParentOID == 0 {
-		return nil
+	if err := checkForeignDroppedColumn(leaf); err != nil {
+		return err
 	}
-	cur, found := im.LookupTableByOID(leaf.PartitionParentOID)
-	for guard := 0; found && cur != nil && cur.OID != named.OID && guard < 8; guard++ {
+	im, _ := underlyingInMemory(ctx.Catalog)
+	for cur := leaf; cur != nil && cur != named && (named == nil || cur.OID != named.OID); {
 		if err := ctx.acquireWriteLockTxn(ctx.Catalog.RelFileNode(cur)); err != nil {
 			return err
 		}
-		if cur.PartitionParentOID == 0 {
+		if cur.PartitionParentOID == 0 || im == nil {
 			break
 		}
-		cur, found = im.LookupTableByOID(cur.PartitionParentOID)
+		cur, _ = im.LookupTableByOID(cur.PartitionParentOID, catalog.NamespaceDBOid(cur.DBOid))
 	}
 	return nil
 }
 
-// isDefaultPartitionChild reports whether t is a DEFAULT partition.
-func isDefaultPartitionChild(t *catalog.Table) bool {
-	for _, pb := range t.PartitionBounds {
-		if pb.IsDefault {
-			return true
-		}
-	}
-	return false
+// routedLeaves remembers the partitions a statement has locked for its rows.
+type routedLeaves struct {
+	last   *catalog.Table
+	locked map[*catalog.Table]bool
 }
 
-// routePartitionKeyToImmediateChild routes a row to the IMMEDIATE partition child
-// of parent (no recursion into sub-partitions), reading parent's partition-key
-// columns by NAME from leafCols/leafRow. Returns nil for unsupported key shapes
-// (expression keys, HASH) so the caller never raises a false-positive constraint
-// violation.
-func routePartitionKeyToImmediateChild(parent *catalog.Table, leafCols []catalog.Column, leafRow Row, im *catalog.InMemory, ctx *Context) *catalog.Table {
-	if len(parent.PartitionKey) == 0 {
-		return nil // expression-key partitioning: out of scope, no false positive
+func (r *routedLeaves) lock(ctx *Context, named, leaf *catalog.Table) error {
+	if leaf == r.last || r.locked[leaf] {
+		r.last = leaf
+		return nil
 	}
-	resolve := func(name string) (Datum, bool) {
-		for idx, c := range leafCols {
-			if strings.EqualFold(c.Name, name) && idx < len(leafRow) {
-				return leafRow[idx], true
-			}
-		}
-		return NullDatum, false
+	if err := lockRoutingPathPartitions(ctx, named, leaf); err != nil {
+		return err
 	}
-	switch parent.PartitionMethod {
-	case "RANGE":
-		keyStrs := make([]string, 0, len(parent.PartitionKey))
-		for _, kc := range parent.PartitionKey {
-			d, ok := resolve(kc)
-			if !ok {
-				return nil
-			}
-			keyStrs = append(keyStrs, partitionKeyDatumToRangeStr(d))
-		}
-		return im.FindRangePartitionForDatums(parent.OID, keyStrs, parent.DBOid)
-	case "LIST":
-		d, ok := resolve(parent.PartitionKey[0])
-		if !ok {
-			return nil
-		}
-		return im.FindPartitionForValue(parent.OID, partitionKeyDatumToListStr(d), parent.DBOid)
+	if r.locked == nil {
+		r.locked = map[*catalog.Table]bool{}
 	}
+	r.last, r.locked[leaf] = leaf, true
 	return nil
-}
-
-// partitionKeyDatumToRangeStr formats a datum the way FindRangePartitionForDatums
-// expects (mirrors the RANGE arm of routeToPartitionDepth).
-func partitionKeyDatumToRangeStr(d Datum) string {
-	switch d.Kind {
-	case KindInt:
-		return fmt.Sprintf("%d", d.Int)
-	case KindString, KindNumeric:
-		return d.StringValue()
-	default:
-		if d.IsNull() {
-			return "null"
-		}
-		return d.Format()
-	}
-}
-
-// partitionKeyDatumToListStr formats a datum the way FindPartitionForValue expects.
-// This is the single formatter used by BOTH the LIST arm of
-// routeToPartitionDepth and routePartitionKeyToImmediateChild — do not let
-// them drift apart again (M0134-0012).
-func partitionKeyDatumToListStr(d Datum) string {
-	switch d.Kind {
-	case KindInt:
-		return fmt.Sprintf("%d", d.Int)
-	case KindString:
-		return d.StringValue()
-	case KindBool:
-		if d.Int != 0 {
-			return "true"
-		}
-		return "false"
-	default:
-		if d.IsNull() {
-			return "null"
-		}
-		return d.Format()
-	}
 }
 
 // extractScanAndPredicate walks an Update/Delete child plan and pulls
@@ -4316,40 +3375,48 @@ func extractScan(child optimizer.Node) (seq *optimizer.SeqScan, pred optimizer.E
 		// but also return the IndexScan so the caller can use
 		// the B-tree directly.
 		scan := &optimizer.SeqScan{Table: c.Table}
-		return scan, indexScanPredicate(c), c, nil
+		pred, err := indexScanCondition(c)
+		return scan, pred, c, err
 	case *optimizer.Filter:
 		switch inner := c.Child.(type) {
 		case *optimizer.SeqScan:
 			return inner, c.Predicate, nil, nil
 		case *optimizer.IndexScan:
 			scan := &optimizer.SeqScan{Table: inner.Table}
-			idxPred := indexScanPredicate(inner)
-			var combined optimizer.Expr
-			if idxPred == nil {
-				// No synthesised predicate (e.g. catalog-inconsistency
-				// fallback) — the Filter predicate alone is the full
-				// condition.
-				combined = c.Predicate
-			} else {
-				combined = &optimizer.BinaryOp{
-					Op:    parser.OpAnd,
-					Left:  c.Predicate,
-					Right: idxPred,
-				}
+			idxPred, err := indexScanCondition(inner)
+			if err != nil {
+				return nil, nil, nil, err
 			}
-			return scan, combined, inner, nil
+			if idxPred == nil {
+				return scan, c.Predicate, inner, nil
+			}
+			return scan, &optimizer.BinaryOp{
+				Op:    parser.OpAnd,
+				Left:  c.Predicate,
+				Right: idxPred,
+			}, inner, nil
 		}
 		return nil, nil, nil, &ExecError{Code: "XX000", Pos: c.Pos(), Message: "Update/Delete: Filter child is not SeqScan or IndexScan"}
 	}
 	return nil, nil, nil, &ExecError{Code: "XX000", Pos: child.Pos(), Message: "Update/Delete: unsupported child plan"}
 }
 
-// indexScanColumnRef resolves the given index-column name against the
-// IndexScan's output schema, returning a ColumnRef bound to the correct
-// table-output ordinal. Factored out of indexScanPredicate because every
-// bound-reconstruction branch (equality, multi-key equality, range) needs
-// the same lookup. Returns ok=false on catalog inconsistency (index
-// references a column not on the table's output schema).
+// indexScanCondition is indexScanPredicate for a change or a row lock, which must
+// not go on without the condition: it would take every row.
+func indexScanCondition(ix *optimizer.IndexScan) (optimizer.Expr, error) {
+	pred := indexScanPredicate(ix)
+	if pred == nil && (indexScanCompares(ix) || ix.LeadingNullTest != optimizer.IndexNullTestNone) {
+		return nil, &ExecError{Code: "XX000", Message: fmt.Sprintf("index \"%s\" does not match the columns of its scan", ix.Index.Name)}
+	}
+	return pred, nil
+}
+
+// indexScanCompares reports whether a key of the index is compared with a value.
+func indexScanCompares(ix *optimizer.IndexScan) bool {
+	return ix.Key != nil || len(ix.Keys) > 0 || len(ix.SAOPKeys) > 0 || ix.LowKey != nil || ix.HighKey != nil
+}
+
+// indexScanColumnRef is the output column of ix with the given name.
 func indexScanColumnRef(ix *optimizer.IndexScan, col string) (*optimizer.ColumnRef, bool) {
 	out := ix.Output()
 	for i, sc := range out {
@@ -4358,6 +3425,31 @@ func indexScanColumnRef(ix *optimizer.IndexScan, col string) (*optimizer.ColumnR
 		}
 	}
 	return nil, false
+}
+
+// indexScanKey is key column i of the index over the output of ix: a column or
+// the expression of the index. ok is false when the output lacks a column of it.
+func indexScanKey(ix *optimizer.IndexScan, i int) (key optimizer.Expr, ok bool) {
+	if i >= len(ix.Index.Columns) {
+		return nil, false
+	}
+	if ix.Index.Columns[i] != "" {
+		return indexScanColumnRef(ix, ix.Index.Columns[i])
+	}
+	_, e, ok := pgIndexExprKey(ix.Index, i)
+	if !ok {
+		return nil, false
+	}
+	found := true
+	key, ok = optimizer.CloneExprReplacingColumnRefs(e, func(cr *optimizer.ColumnRef) optimizer.Expr {
+		ref, ok := indexScanColumnRef(ix, cr.Name)
+		if !ok {
+			found = false
+			return cr
+		}
+		return ref
+	})
+	return key, ok && found
 }
 
 // indexScanPredicate synthesises a predicate from a planner.IndexScan
@@ -4388,28 +3480,53 @@ func indexScanColumnRef(ix *optimizer.IndexScan, col string) (*optimizer.ColumnR
 // scanMatching with NO predicate — i.e. it matches every row — so new
 // IndexScan bound shapes must be added here, not left to fall through.
 func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
+	pred := indexScanBounds(ix)
+	if ix.LeadingNullTest == optimizer.IndexNullTestNone || pred == nil && indexScanCompares(ix) {
+		return pred
+	}
+	key, ok := indexScanKey(ix, len(ix.RangePrefix))
+	if !ok {
+		return nil
+	}
+	kinds := []optimizer.IndexNullTest{ix.LeadingNullTest}
+	for _, t := range ix.ExtraNullTests {
+		kinds = append(kinds, t.Kind)
+	}
+	for _, kind := range kinds {
+		var test optimizer.Expr = &optimizer.IsNullExpr{Operand: key, Negated: kind == optimizer.IndexNullTestIsNotNull}
+		if pred != nil {
+			test = &optimizer.BinaryOp{Op: parser.OpAnd, Left: pred, Right: test}
+		}
+		pred = test
+	}
+	return pred
+}
+
+// indexScanBounds is the part of indexScanPredicate that compares with keys.
+func indexScanBounds(ix *optimizer.IndexScan) optimizer.Expr {
 	switch {
 	case ix.Key != nil:
-		col := ix.Index.Columns[0]
-		ref, ok := indexScanColumnRef(ix, col)
+		ref, ok := indexScanKey(ix, 0)
 		if !ok {
 			return nil
 		}
-		return &optimizer.BinaryOp{Op: parser.OpEq, Left: ref, Right: ix.Key}
+		return optimizer.NewComparison(parser.OpEq, ref, ix.Key)
 
 	case len(ix.Keys) != 0:
 		var combined optimizer.Expr
 		for i, key := range ix.Keys {
-			if i >= len(ix.Index.Columns) {
+			// A skip scan's keys are those of the columns after the prefix.
+			at := ix.SkipPrefix + i
+			if at >= len(ix.Index.Columns) {
 				// Catalog inconsistency (more keys than indexed
 				// columns) — conservative: drop the predicate.
 				return nil
 			}
-			ref, ok := indexScanColumnRef(ix, ix.Index.Columns[i])
+			ref, ok := indexScanKey(ix, at)
 			if !ok {
 				return nil
 			}
-			eq := &optimizer.BinaryOp{Op: parser.OpEq, Left: ref, Right: key}
+			eq := optimizer.NewComparison(parser.OpEq, ref, key)
 			if combined == nil {
 				combined = eq
 			} else {
@@ -4420,8 +3537,8 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 
 	case len(ix.SAOPKeys) != 0:
 		// B-14 (P2-09a): ScalarArrayOp probe — rebuild `col IN (keys)`
-		// so the SeqScan fallback (updateViaIndex requires Key and
-		// declines this shape) still filters exactly the probed rows.
+		// so the SeqScan fallback (of targets
+		// without a ModifyTree) still filters exactly the probed rows.
 		// The reconstructed InExpr carries ANY (OR) semantics by its
 		// zero value, matching the probe's union-of-descents.
 		// M0148-0001c3a4 (b): an equality prefix (RangePrefix) puts the
@@ -4434,29 +3551,30 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 		}
 		var combined optimizer.Expr
 		for i, key := range ix.RangePrefix {
-			pref, pok := indexScanColumnRef(ix, ix.Index.Columns[i])
+			pref, pok := indexScanKey(ix, i)
 			if !pok {
 				return nil
 			}
-			eq := &optimizer.BinaryOp{Op: parser.OpEq, Left: pref, Right: key}
+			eq := optimizer.NewComparison(parser.OpEq, pref, key)
 			if combined == nil {
 				combined = eq
 			} else {
 				combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: eq}
 			}
 		}
-		col := ix.Index.Columns[np]
-		ref, ok := indexScanColumnRef(ix, col)
+		ref, ok := indexScanKey(ix, np)
 		if !ok {
 			return nil
 		}
 		keys := make([]optimizer.Expr, 0, len(ix.SAOPKeys))
 		keys = append(keys, ix.SAOPKeys...)
-		var in optimizer.Expr = &optimizer.InExpr{Operand: ref, List: keys}
+		quantified := optimizer.SAOPArrayKey(keys)
+		var in optimizer.Expr = &optimizer.InExpr{Operand: ref, List: keys, Quantified: quantified}
 		if ix.SAOPOp != parser.OpUnknown && ix.SAOPOp != parser.OpEq {
 			// M0148-0001c3a4 (a): `col op ANY (keys)`.
-			in = &optimizer.InExpr{Operand: ref, List: keys, AnyOp: ix.SAOPOp}
+			in = &optimizer.InExpr{Operand: ref, List: keys, AnyOp: ix.SAOPOp, Quantified: quantified}
 		}
+		in = optimizer.CoerceInList(in.(*optimizer.InExpr))
 		if combined == nil {
 			combined = in
 		} else {
@@ -4468,13 +3586,13 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 			if q.Array != nil {
 				qe = &optimizer.InExpr{Operand: ref, List: append([]optimizer.Expr(nil), q.Array...)}
 			} else {
-				qe = &optimizer.BinaryOp{Op: q.Op, Left: ref, Right: q.Key}
+				qe = optimizer.NewComparison(q.Op, ref, q.Key)
 			}
 			combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: qe}
 		}
 		// M0145-0029: a SAOP probe's bounds sit on the index column after it.
 		if (ix.LowKey != nil || ix.HighKey != nil) && len(ix.Index.Columns) > np+1 {
-			ref2, ok2 := indexScanColumnRef(ix, ix.Index.Columns[np+1])
+			ref2, ok2 := indexScanKey(ix, np+1)
 			if !ok2 {
 				return nil
 			}
@@ -4483,14 +3601,14 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 				if ix.LowOp == parser.OpGt {
 					op = parser.OpGt
 				}
-				combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: &optimizer.BinaryOp{Op: op, Left: ref2, Right: ix.LowKey}}
+				combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: optimizer.NewComparison(op, ref2, ix.LowKey)}
 			}
 			if ix.HighKey != nil {
 				op := parser.OpLe
 				if ix.HighOp == parser.OpLt {
 					op = parser.OpLt
 				}
-				combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: &optimizer.BinaryOp{Op: op, Left: ref2, Right: ix.HighKey}}
+				combined = &optimizer.BinaryOp{Op: parser.OpAnd, Left: combined, Right: optimizer.NewComparison(op, ref2, ix.HighKey)}
 			}
 		}
 		return combined
@@ -4509,14 +3627,13 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 		if np >= len(ix.Index.Columns) {
 			return nil
 		}
-		col := ix.Index.Columns[np]
 		var combined optimizer.Expr
 		for i, key := range ix.RangePrefix {
-			ref, ok := indexScanColumnRef(ix, ix.Index.Columns[i])
+			ref, ok := indexScanKey(ix, i)
 			if !ok {
 				return nil
 			}
-			eq := &optimizer.BinaryOp{Op: parser.OpEq, Left: ref, Right: key}
+			eq := optimizer.NewComparison(parser.OpEq, ref, key)
 			if combined == nil {
 				combined = eq
 			} else {
@@ -4524,7 +3641,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 			}
 		}
 		if ix.LowKey != nil {
-			ref, ok := indexScanColumnRef(ix, col)
+			ref, ok := indexScanKey(ix, np)
 			if !ok {
 				return nil
 			}
@@ -4532,7 +3649,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 			if ix.LowOp == parser.OpGt {
 				op = parser.OpGt
 			}
-			low := &optimizer.BinaryOp{Op: op, Left: ref, Right: ix.LowKey}
+			low := optimizer.NewComparison(op, ref, ix.LowKey)
 			if combined == nil {
 				combined = low
 			} else {
@@ -4540,7 +3657,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 			}
 		}
 		if ix.HighKey != nil {
-			ref, ok := indexScanColumnRef(ix, col)
+			ref, ok := indexScanKey(ix, np)
 			if !ok {
 				return nil
 			}
@@ -4548,7 +3665,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 			if ix.HighOp == parser.OpLt {
 				op = parser.OpLt
 			}
-			high := &optimizer.BinaryOp{Op: op, Left: ref, Right: ix.HighKey}
+			high := optimizer.NewComparison(op, ref, ix.HighKey)
 			if combined == nil {
 				combined = high
 			} else {
@@ -4558,7 +3675,7 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 		// M0148-0001c3a4 (i): the array on the second column behind the
 		// range.
 		if ts := ix.TrailingSAOP; ts != nil && combined != nil && len(ix.Index.Columns) > 1 {
-			ref, ok := indexScanColumnRef(ix, ix.Index.Columns[1])
+			ref, ok := indexScanKey(ix, 1)
 			if !ok {
 				return nil
 			}
@@ -4587,43 +3704,15 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 	return nil
 }
 
-// hotUpdateEligible returns true when a HOT update is legal for the
-// given Update plan: no column that is being changed participates in
-// any index on the target table. When this returns true the executor
-// may write the new tuple version to the same page as the old one and
-// skip any index inserts. If no indexes exist, all updates are
-// HOT-eligible (the same-page placement is still beneficial for
-// space reuse even without an index-cost saving).
-// idxRowHasConcurrentXmax peeks at the page under a brief RLock to check
-// whether the tuple at (blk, slot) has a concurrent (non-self) xmax stamp.
-// This is used before firing a BEFORE UPDATE trigger: if a concurrent xmax is
-// present (DELETE or UPDATE in flight), we defer the trigger to the EPQ loop
-// so it only fires when EPQ confirms the row will actually be written.
-func idxRowHasConcurrentXmax(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber, slot uint16) bool {
-	s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-	if err != nil {
-		return false
-	}
-	s.RLock()
-	t, gerr := storage.PageGetHeapTuple(s.Page(), slot)
-	s.RUnlock()
-	ctx.Pool.Unpin(s)
-	if gerr != nil {
-		return false
-	}
-	return ctx.concurrentlyUpdated(t.Header)
-}
-
 func hotUpdateEligible(plan *optimizer.Update, ctx *Context) bool {
-	if updateChangesIndexKeys(plan, ctx) {
+	if updateSetsIndexColumn(plan, ctx, false) {
 		return false
 	}
 	// RelationGetIndexAttrBitmap's HOT-blocking set also holds the INCLUDE
 	// columns and the predicate's columns (M0148-0001c3): changing an
 	// INCLUDE column must refresh the stored value, and changing a
 	// predicate column can move the row into or out of a partial index.
-	// Neither is a KEY attribute, so updateChangesIndexKeys (the lock
-	// strength and HEAP_KEYS_UPDATED) leaves them out.
+	// Neither is a KEY attribute, so updateSetsIndexColumn leaves them out.
 	for _, idx := range ctx.Catalog.IndexesOnTable(plan.Table, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		attrs := append(append([]string(nil), idx.IncludeColumns...), indexPredicateColumns(idx, plan.Table)...)
 		// …and the columns its key expressions read (M0148-0001c3a8b).
@@ -4639,12 +3728,21 @@ func hotUpdateEligible(plan *optimizer.Update, ctx *Context) bool {
 	return true
 }
 
-// updateChangesIndexKeys reports whether the UPDATE assigns an index key
-// column — goopg's INDEX_ATTR_BITMAP_KEY: the update is then a key update
-// (StatusUpdate, HEAP_KEYS_UPDATED) that conflicts with FOR KEY SHARE.
-func updateChangesIndexKeys(plan *optimizer.Update, ctx *Context) bool {
+// isKeyIndex says whether a foreign key can refer to the columns of idx. They
+// are INDEX_ATTR_BITMAP_KEY: an update that changes them conflicts with FOR KEY
+// SHARE (isKey in RelationGetIndexAttrBitmap).
+func isKeyIndex(idx *catalog.Index) bool {
+	return idx != nil && (idx.Unique || idx.Primary) && !idx.HasPredicate && !slices.Contains(idx.Columns, "")
+}
+
+// updateSetsIndexColumn reports whether the UPDATE assigns a key column of an
+// index, or with keys, of an index that a foreign key can refer to.
+func updateSetsIndexColumn(plan *optimizer.Update, ctx *Context, keys bool) bool {
 	indexes := ctx.Catalog.IndexesOnTable(plan.Table, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	for _, idx := range indexes {
+		if keys && !isKeyIndex(idx) {
+			continue
+		}
 		for _, idxCol := range idx.Columns {
 			for i, set := range plan.Set {
 				if set == nil {
@@ -4704,132 +3802,18 @@ func markHeapHotUpdateDirty(
 		pool.MarkDirty(slot)
 		return nil
 	}
-	// MarkDirtyLogicalChange — see markHeapInsertDirty for the
-	// rationale.
-	return pool.MarkDirtyLogicalChange(slot, func() (storage.LSN, error) {
-		return logHot(rel, blk, oldLineSlot, newLineSlot, xmax, tupleBytes, oldTuple)
+	old, err := storage.PageTupleXmax(slot.Page(), oldLineSlot, xmax)
+	if err != nil {
+		return err
+	}
+	// The lockers of the old version may be on the new one.
+	tupleBytes, err = storage.PageGetItemRaw(slot.Page(), newLineSlot)
+	if err != nil {
+		return err
+	}
+	return pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logHot(rel, blk, oldLineSlot, newLineSlot, old, tupleBytes, oldTuple, image)
 	})
-}
-
-// isSelfModifiedWrite reports whether the tuple carries a write intent
-// (update/delete) stamped by myXID itself — upstream's TM_SelfModified, which
-// makes ExecUpdate/ExecDelete skip the row instead of writing a second new
-// version (postgres/src/backend/executor/nodeModifyTable.c).
-//
-// It is the sibling-safe form of the M0131-S32.1 guard: both the index-scan and
-// the seq-scan update loops call THIS function, so the two can no longer drift
-// apart. It reproduces the structure of upstream HeapTupleSatisfiesUpdate
-// (postgres/src/backend/access/heap/heapam_visibility.c), which reaches the raw
-// "is this xmax mine?" comparison only after two earlier arms have returned:
-//
-//   - HEAP_XMAX_IS_MULTI has its own branch, so a raw Xmax holding a
-//     MultiXactId is never compared against a TransactionId. The two live in
-//     different id spaces; a numeric collision would skip an unrelated row.
-//   - HEAP_XMAX_IS_LOCKED_ONLY returns TM_BeingModified, *not* TM_SelfModified.
-//     A row this transaction merely LOCKED (SELECT ... FOR UPDATE / FOR NO KEY
-//     UPDATE) is still updatable by it.
-//
-// The missing LOCKED_ONLY arm is what M-NIGHTLY AI-20260813-005117-012 caught:
-// `BEGIN; SELECT ... FOR UPDATE; UPDATE <key column> ...;` silently reported
-// UPDATE 0. Only a key-changing update is HOT-ineligible, so it is the one
-// shape that falls through to this guard — a non-key update takes the HOT path
-// and never reaches it, which is why the bug stayed narrow enough to survive.
-func isSelfModifiedWrite(h storage.HeapTupleHeader, myXID storage.TransactionID) bool {
-	if h.Xmax == storage.InvalidTransactionID {
-		return false
-	}
-	if storage.IsHeapTupleXmaxMulti(h.Infomask) {
-		return false
-	}
-	if storage.IsHeapTupleLockOnly(h.Infomask) {
-		return false
-	}
-	return h.Xmax == myXID
-}
-
-// isConcurrentlyUpdated reports whether the tuple has been updated or
-// deleted by a transaction OTHER than myXID. Used under the page's
-// exclusive Lock by the UPDATE / DELETE / HOT-update paths to detect
-// the concurrent-xmax-stamp race that produces orphan visible tuples
-// in MVCC (M0090-0002).
-//
-// snap is the current statement snapshot; it is passed for context but
-// the aborted-xmax disambiguation is handled in the EPQ retry loops
-// (see updateOp, deleteOp): when epqRecheckVisible finds the row still
-// visible AND snap.HasInProgress(xmax) is false, the xmax was aborted,
-// so the loop breaks instead of retrying → avoids permanent 40001 on
-// rolled-back HOT update chains (M0099 fix).
-//
-// A lock-only xmax (SELECT FOR UPDATE) is NOT treated as a concurrent
-// update — the lock holder does not own the row's write intent.
-//
-// mxs is the process-shared multixact store (nil only in unit tests that
-// build single-xid headers). When the xmax is an updater-bearing
-// multixact (IS_MULTI && !LOCK_ONLY), the real updater xid is resolved
-// from the member store before the abort/self checks — the raw
-// MultiXactId must never be fed to a single-xid API (myXID equality,
-// snap.HasAborted). Mirrors activeLockHolders' multi resolution. M0118-0003.
-func isConcurrentlyUpdated(h storage.HeapTupleHeader, myXID storage.TransactionID, snap *transam.Snapshot, mxs *multixact.Store) bool {
-	// effXmax is the transaction id that actually updated/deleted the
-	// tuple. For an updater-bearing multixact xmax, h.Xmax is a
-	// MultiXactId, not a transaction id — resolve the updater member.
-	effXmax := h.Xmax
-	if storage.IsHeapTupleXmaxMulti(h.Infomask) && !storage.IsHeapTupleLockOnly(h.Infomask) {
-		if mxs == nil {
-			// Cannot resolve the multi; the IS_MULTI/!LOCK_ONLY bits say an
-			// updater is present, so conservatively treat the row as
-			// concurrently updated (forces an EPQ recheck under lock).
-			return true
-		}
-		members, ok := mxs.Members(multixact.MultiXactId(h.Xmax))
-		if !ok {
-			return true
-		}
-		upd, has := multixact.GetUpdateXid(members)
-		if !has {
-			// Only lockers in the multi (no updater) — not a concurrent
-			// update. (An all-locker multi should carry LOCK_ONLY; handle
-			// the inconsistent case defensively rather than mis-reading the
-			// MultiXactId as a deleter.)
-			return false
-		}
-		effXmax = upd
-	}
-
-	// "Our own xmax stamp" — re-update in the same transaction is
-	// always legal, regardless of HeapHotUpdated or other bits set
-	// by our prior write.
-	if effXmax != storage.InvalidTransactionID && effXmax == myXID {
-		return false
-	}
-	// Beyond this point, any xmax/HOT marker is from a DIFFERENT
-	// transaction.
-	if h.IsHotUpdated() {
-		// M0100-0005: If the HOT-updating transaction already aborted, the
-		// HeapHotUpdated flag is stale — the row is not actually "concurrently
-		// updated", so proceed directly without EPQ retry.
-		if snap != nil && effXmax != storage.InvalidTransactionID && snap.HasAborted(effXmax) {
-			return false
-		}
-		return true
-	}
-	if effXmax == storage.InvalidTransactionID {
-		return false
-	}
-	if h.Infomask&storage.HeapXmaxInvalid != 0 {
-		// Xmax is hinted as not-a-deleter; matches the
-		// HeapXmaxInvalid semantics defined in heap.go:64.
-		return false
-	}
-	if storage.IsHeapTupleLockOnly(h.Infomask) {
-		return false
-	}
-	// If the deleting/updating transaction already aborted, the xmax is stale
-	// — the row was never actually deleted or updated. M0100-0007.
-	if snap != nil && snap.HasAborted(effXmax) {
-		return false
-	}
-	return true
 }
 
 // multixactUpdaterXID resolves the update-member transaction id of an
@@ -4878,17 +3862,17 @@ func multixactFirstActiveMember(mxs *multixact.Store, txnMgr *transam.Manager, o
 }
 
 // concurrentModifierXID resolves the transaction id an UPDATE / DELETE / MERGE
-// EvalPlanQual wait must block on for a tuple that isConcurrentlyUpdated has
+// EvalPlanQual wait must block on for a tuple that heapTupleUpdateStatus has
 // just flagged. For a single-xid xmax it is the xmax itself; for an
 // updater-bearing MultiXactId (IS_MULTI && !LOCK_ONLY) the raw t_xmax is a
 // MultiXactId — NOT a transaction id — so the real updater member is resolved
-// from the member store before it ever reaches epqWait / WaitForXID / the
+// from the member store before it ever reaches waitForRowHolder / WaitForXID / the
 // wait-for graph / snap.HasInProgress / HasAbortedXID / IsXIDActive. This is the
-// write-path twin of stampLockInner's read-side multi resolution (commit
-// ab3881e8) and of isConcurrentlyUpdated's own resolution (which the caller has
+// write-path twin of lockVersion's read-side multi resolution (commit
+// ab3881e8) and of heapTupleUpdateStatus's own resolution (which the caller has
 // already run, so an updater member is present). Falls back to the raw xmax only
 // when the multi is unresolvable (store nil / membership lost after a restart),
-// matching the conservative path isConcurrentlyUpdated took to return true.
+// matching the conservative path heapTupleUpdateStatus took to return true.
 // M0118-0004.
 func concurrentModifierXID(hdr storage.HeapTupleHeader, mxs *multixact.Store) storage.TransactionID {
 	if storage.IsHeapTupleXmaxMulti(hdr.Infomask) && !storage.IsHeapTupleLockOnly(hdr.Infomask) {
@@ -4952,7 +3936,7 @@ func stampUpdaterXmaxPreservingLockers(ctx *Context, hdr storage.HeapTupleHeader
 	}
 	// Re-add our writer as the updater member alongside the preserved lockers.
 	members := append(survivors, multixact.Member{Xid: effectiveWriterXID(ctx), Status: updaterMemberStatus(keysUpdated)})
-	multi, err := ctx.MultiXact.CreateFromMembers(members)
+	multi, err := ctx.createMulti(members)
 	if err != nil {
 		return 0, 0, 0, false, err
 	}
@@ -4990,11 +3974,10 @@ func survivingLockersForUpdate(ctx *Context, hdr storage.HeapTupleHeader, keysUp
 	if ctx.MultiXact == nil || ctx.TxnMgr == nil {
 		return nil, nil
 	}
-	// Only the lock-only case is preserved here. A non-lock-only (updater-bearing)
-	// xmax means a concurrent modify, which isConcurrentlyUpdated/EPQ handles
-	// upstream of the stamp; reaching the stamp with such an xmax is not this
-	// producer's concern.
-	if hdr.Xmax == storage.InvalidTransactionID || !storage.IsHeapTupleLockOnly(hdr.Infomask) {
+	// An updater here has rolled back, or the row could not be changed. The
+	// others that a multixact names still have their locks.
+	if hdr.Xmax == storage.InvalidTransactionID ||
+		!storage.IsHeapTupleLockOnly(hdr.Infomask) && !storage.IsHeapTupleXmaxMulti(hdr.Infomask) {
 		return nil, nil
 	}
 
@@ -5017,6 +4000,9 @@ func survivingLockersForUpdate(ctx *Context, hdr storage.HeapTupleHeader, keysUp
 	ourTop := ctx.TxnMgr.TopLevelXid(ourXID)
 	survivors := make([]multixact.Member, 0, len(existing)+1)
 	for _, m := range existing {
+		if m.Status.IsUpdate() {
+			continue
+		}
 		if m.Xid == ourXID {
 			continue // exactly our writer: re-added by the updater-stamp caller
 		}
@@ -5033,6 +4019,32 @@ func survivingLockersForUpdate(ctx *Context, hdr storage.HeapTupleHeader, keysUp
 		survivors = append(survivors, m)
 	}
 	return survivors, nil
+}
+
+// createMulti is the store's CreateFromMembers with PostgreSQL's errors.
+func (c *Context) createMulti(members []multixact.Member) (multixact.MultiXactId, error) {
+	multi, err := c.MultiXact.CreateFromMembers(members)
+	var wrap *multixact.WraparoundError
+	if !errors.As(err, &wrap) {
+		return multi, err
+	}
+	e := &ExecError{Code: "54000", Message: wrap.Error()}
+	if wrap.Members != 0 {
+		noun := "members"
+		if wrap.Left == 1 {
+			noun = "member"
+		}
+		e.Detail = fmt.Sprintf("This command would create a multixact with %d members, but the remaining space is only enough for %d %s.", wrap.Members, wrap.Left, noun)
+		e.Hint = fmt.Sprintf(`Execute a database-wide VACUUM in database with OID %d with reduced "vacuum_multixact_freeze_min_age" and "vacuum_multixact_freeze_table_age" settings.`, wrap.OldestDB)
+		return multi, e
+	}
+	if im, ok := c.Catalog.(*catalog.InMemory); ok {
+		if name, ok := im.DatabaseNameByDisplayOID(wrap.OldestDB); ok {
+			e.Message = fmt.Sprintf("database is not accepting commands that assign new MultiXactIds to avoid wraparound data loss in database \"%s\"", name)
+		}
+	}
+	e.Hint = "Execute a database-wide VACUUM in that database.\nYou might also need to commit or roll back old prepared transactions, or drop stale replication slots."
+	return multi, e
 }
 
 // carryForwardLockersToNewTuple stamps the new tuple version (at newSlot, already
@@ -5052,7 +4064,7 @@ func carryForwardLockersToNewTuple(ctx *Context, page storage.Page, oldHdr stora
 	if err != nil || len(lockers) == 0 {
 		return err
 	}
-	multi, err := ctx.MultiXact.CreateFromMembers(lockers)
+	multi, err := ctx.createMulti(lockers)
 	if err != nil {
 		return err
 	}
@@ -5077,19 +4089,22 @@ func stampUpdaterXmaxNonHOT(ctx *Context, page storage.Page, slot uint16, hdr st
 		if cerr := storage.PageSetHeapTupleXmaxMulti(page, slot, storage.TransactionID(multi), im, im2); cerr != nil {
 			return cerr
 		}
+		if cerr := storage.PageClearHeapTupleHotUpdated(page, slot); cerr != nil {
+			return cerr
+		}
 		// M0129-S8.3: stamp the deleting command id (cmax) on the old
 		// tuple. Mirrors PG's heap_delete / heap_update calling
 		// HeapTupleHeaderSetCmax after the xmax write, so the visibility
 		// check can reveal the pre-image (cmax >= curcid) while hiding
 		// tuples inserted by later commands (cmin >= curcid).
-		return storage.PageSetHeapTupleCmax(page, slot, ctx.GetCurrentCommandId(true), false)
+		return stampCmax(ctx, page, slot, hdr)
 	}
 	if serr := storage.PageSetHeapTupleXmax(page, slot, effectiveWriterXID(ctx)); serr != nil {
 		return serr
 	}
 	// M0129-S8.3: stamp the deleting command id (cmax) on the old tuple.
 	// See the multi-path comment above for the visibility rationale.
-	if cerr := storage.PageSetHeapTupleCmax(page, slot, ctx.GetCurrentCommandId(true), false); cerr != nil {
+	if cerr := stampCmax(ctx, page, slot, hdr); cerr != nil {
 		return cerr
 	}
 	// A key-changing UPDATE / DELETE must mark the old tuple HEAP_KEYS_UPDATED so
@@ -5128,10 +4143,15 @@ func stampUpdaterXmaxNonHOT(ctx *Context, page storage.Page, slot uint16, hdr st
 // M-NIGHTLY AI-20260809-020705-018 (isolation spec merge-update, permutation
 // `pa_merge1 pa_merge2a c1 pa_select2 c2`).
 func stampMovedPartitionOldTuple(ctx *Context, page storage.Page, slot uint16) error {
+	old, err := storage.PageGetHeapTupleNoCopy(page, slot)
+	if err != nil {
+		return err
+	}
+	hdr := old.Header
 	if err := storage.PageSetHeapTupleMovedPartition(page, slot, effectiveWriterXID(ctx)); err != nil {
 		return err
 	}
-	return storage.PageSetHeapTupleCmax(page, slot, ctx.GetCurrentCommandId(true), false)
+	return stampCmax(ctx, page, slot, hdr)
 }
 
 // tryApplyHOTUpdate attempts a same-page HOT update of the tuple at
@@ -5146,23 +4166,80 @@ func stampMovedPartitionOldTuple(ctx *Context, page storage.Page, slot uint16) e
 // acquires and releases it internally.
 // hotUpdateLogsOldTuple reports whether a HOT update of rel must log its
 // old tuple: RelationIsLogicallyLogged at wal_level = logical with REPLICA
-// IDENTITY FULL (heap_update → ExtractReplicaIdentity, heapam.c).
-func hotUpdateLogsOldTuple(ctx *Context, rel storage.RelFileNode) bool {
+// IDENTITY FULL, or with an out-of-line value that can belong to the identity
+// (heap_update → ExtractReplicaIdentity, heapam.c).
+func hotUpdateLogsOldTuple(ctx *Context, rel storage.RelFileNode, old *storage.HeapTuple) bool {
+	tbl := logicallyLoggedTable(ctx, rel)
+	return tbl != nil && (catalog.ReplIdentOrDefault(tbl.ReplicaIdentity)[0] == 'f' || old.Header.Infomask&storage.HeapHasExternal != 0)
+}
+
+// logicallyLoggedTable returns the table of rel if its changes are decoded
+// (RelationIsLogicallyLogged).
+func logicallyLoggedTable(ctx *Context, rel storage.RelFileNode) *catalog.Table {
 	if ctx.GetSetting == nil || rel.RelOid < catalog.FirstNormalObjectId {
-		return false
+		return nil
 	}
 	if lvl, ok := ctx.GetSetting("wal_level"); !ok || !strings.EqualFold(lvl, "logical") {
-		return false
+		return nil
 	}
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
-		return false
+		return nil
 	}
-	tbl, found := im.LookupTableByOID(rel.RelOid, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	tbl, found := im.LookupTableByOID(ctx.relidOf(rel), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	if !found || tbl == nil || tbl.Temp || tbl.Unlogged {
-		return false
+		return nil
 	}
-	return catalog.ReplIdentOrDefault(tbl.ReplicaIdentity)[0] == 'f'
+	return tbl
+}
+
+// loggedOldTuple is the tuple that a change logs for its old row, with the
+// out-of-line values of the replica identity in it (ExtractReplicaIdentity): the
+// decoder cannot read the TOAST table.
+func loggedOldTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, tup storage.HeapTuple) ([]byte, error) {
+	if tup.Header.Infomask&storage.HeapHasExternal == 0 {
+		return tup.MarshalBinary()
+	}
+	tbl := logicallyLoggedTable(ctx, rel)
+	im, _ := underlyingInMemory(ctx.Catalog)
+	if tbl == nil || im == nil {
+		return tup.MarshalBinary()
+	}
+	row, err := DecodeHeapTupleRow(cols, tup, nil)
+	if err != nil {
+		return nil, err
+	}
+	ident := xlog.IdentityColumns(im, tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	flattened := false
+	for i, c := range cols {
+		if row[i].Kind != KindToastPointer || ident != nil && !ident[c.Name] {
+			continue
+		}
+		one, err := DetoastRow(ctx, rel, cols[i:i+1], Row{row[i]})
+		if err != nil {
+			return nil, err
+		}
+		row[i], flattened = one[0], true
+	}
+	if !flattened {
+		return tup.MarshalBinary()
+	}
+	body, err := EncodeRowPGCtx(cols, row, ctx, 0)
+	if err != nil {
+		return nil, err
+	}
+	flat := storage.NewHeapTuple(tup.Header.Xmin, tup.Header.Xmax, body)
+	if bitmap := NullBitmapPG(row); bitmap != nil {
+		flat = storage.NewHeapTupleWithNulls(tup.Header.Xmin, tup.Header.Xmax, bitmap, body)
+	}
+	flat.Header.SetNatts(len(cols))
+	if pgRowHasVarWidth(cols, row) {
+		flat.Header.Infomask |= storage.HeapHasVarWidth
+	}
+	if pgRowHasExternal(cols, row) {
+		flat.Header.Infomask |= storage.HeapHasExternal
+	}
+	return flat.MarshalBinary()
 }
 
 func tryApplyHOTUpdate(
@@ -5189,7 +4266,7 @@ func tryApplyHOTUpdateOut(
 	outSlot *uint16,
 ) (bool, error) {
 	// M0093: materialise the transaction's XID BEFORE the
-	// isConcurrentlyUpdated race check (line 646). Calling it
+	// heapTupleUpdateStatus race check (line 646). Calling it
 	// after would feed XID=0 into the check, letting a foreign
 	// xmax stamp slip through as a false negative (orphan visible
 	// tuples — the M0090 invariant we explicitly guard).
@@ -5203,21 +4280,13 @@ func tryApplyHOTUpdateOut(
 	// raw value in place and fails with "tuple too large for line pointer"
 	// instead of externalizing it — surfaced by fixing the SET-eval
 	// detoast bug above (M0134-0129, indirect_toast.sql).
-	var toastErr error
-	newRow, toastErr = ToastLargeColumnsIfNeeded(ctx, rel, cols, newRow)
-	if toastErr != nil {
-		return false, &ExecError{Code: "XX000", Message: toastErr.Error()}
-	}
+	//
 	// Always encode in PG-native physical format (M0111-0002): one on-disk
 	// heap-tuple format for HOT and non-HOT updates alike. goopg reads it back
 	// by selecting the decoder from the tuple header (natts/bitmap).
-	body, encErr := EncodeRowPGCtx(cols, newRow, ctx, 0)
+	newRow, body, encErr := toastAndEncodeRow(ctx, rel, cols, newRow, 0)
 	if encErr != nil {
-		var ee *ExecError
-		if errors.As(encErr, &ee) {
-			return false, ee
-		}
-		return false, &ExecError{Code: "XX000", Message: encErr.Error()}
+		return false, encErr
 	}
 	bitmap := NullBitmapPG(newRow)
 	// xmin = effective writer XID (sub-XID inside an open savepoint) so a HOT new
@@ -5248,7 +4317,7 @@ func tryApplyHOTUpdateOut(
 		tup.Header.Infomask |= storage.HeapHasExternal
 	}
 	// M0129-S8.3c: stamp the inserting command id (cmin).
-	tup.Header.SetCmin(ctx.GetCurrentCommandId(true))
+	tup.Header.SetCmin(ctx.outputCommandID())
 	tupleBytes, err := tup.MarshalBinary()
 	if err != nil {
 		return false, err
@@ -5275,38 +4344,18 @@ func tryApplyHOTUpdateOut(
 		return false, nil
 	}
 
-	// M0090-0002: under the exclusive Lock the page is frozen.
-	// Re-read the old tuple and detect whether ANOTHER transaction
-	// has already stamped xmax / set HeapHotUpdated. Without this
-	// check, two concurrent HOT-updates of the same row both call
-	// PageStampHotOldTuple — the second one OVERWRITES the first's
-	// xmax + CTID, orphaning the first's new tuple in a state
-	// where it remains visible under MVCC. The accumulated orphans
-	// are the cause of the pgbench scale-100 1,610-visible-rows
-	// symptom in pgbench_branches.
-	//
-	// EvalPlanQual (M0098-0004, M0099-0004): on concurrent xmax conflict,
-	// wait for the conflicting transaction (with deadlock detection) and
-	// fall back to the delete+insert path so it can re-check visibility.
-	if oldTuple, gerr := storage.PageGetHeapTuple(s.Page(), oldSlot); gerr == nil &&
-		ctx.concurrentlyUpdated(oldTuple.Header) {
-		xmax := concurrentModifierXID(oldTuple.Header, ctx.MultiXact)
+	// M0090-0002: under the exclusive Lock the page is frozen, so what is in
+	// the way of the change now is all there is. The caller waits for it.
+	oldTuple, gerr := storage.PageGetHeapTuple(s.Page(), oldSlot)
+	changeable := gerr == nil
+	if changeable {
+		st, _ := ctx.heapTupleUpdateStatus(&oldTuple.Header, storage.ItemPointer{Block: blk, Offset: oldSlot})
+		changeable = st == tmOK && len(conflictingRowLockHolders(ctx, oldTuple.Header, multixact.StatusNoKeyUpdate)) == 0
+	}
+	if !changeable {
 		s.Unlock()
 		ctx.Pool.Unpin(s)
-		if wfgDebug {
-			wfgNoteTarget(ctx.Tx.XID, rel, blk, oldSlot, oldTuple.Header)
-		}
-		if dl, terr := epqWait(ctx, xmax); terr != nil {
-			return false, terr
-		} else if dl {
-			// Deadlock detected — surface 40001 immediately rather than
-			// looping into the delete+insert EPQ path.
-			return false, &ExecError{
-				Code:    "40001",
-				Message: "could not serialize access due to concurrent update (deadlock)",
-			}
-		}
-		return false, nil // fall back to delete+insert; caller re-checks
+		return false, nil
 	}
 	newSlot, addErr := storage.PageAddHeapTuple(s.Page(), tup)
 	if addErr != nil && errors.Is(addErr, storage.ErrNoSpaceInPage) {
@@ -5344,48 +4393,41 @@ func tryApplyHOTUpdateOut(
 	// e.g. FOR KEY SHARE), preserve it into a {updater + survivors} MultiXactId
 	// instead of clobbering it with the plain single-xid stamp (M0118-0004
 	// producer). A HOT update never changes a key column, so the updater status
-	// is always no-key (keysUpdated=false). The HeapHotUpdate WAL record still
-	// carries the single updater xid (markHeapHotUpdateDirty below), so crash
-	// recovery degrades to the single-xid stamp — correct, since the transient
-	// lockers do not survive a crash (multixact WAL persistence deferred; see
-	// docs/design/0118-0002).
+	// is always no-key (keysUpdated=false).
 	// heap_update logs the old tuple for logical decoding when the
 	// relation's replica identity is FULL (ExtractReplicaIdentity); captured
 	// before the stamp below rewrites its xmax. A HOT update changes no key
 	// column, so DEFAULT / USING INDEX identities need none.
 	var oldImage []byte
-	if hotUpdateLogsOldTuple(ctx, rel) {
-		if t, terr := storage.PageGetHeapTuple(s.Page(), oldSlot); terr == nil {
-			oldImage, _ = t.MarshalBinary()
+	if hotUpdateLogsOldTuple(ctx, rel, &oldTuple) {
+		var err error
+		if oldImage, err = loggedOldTuple(ctx, rel, cols, oldTuple); err != nil {
+			s.Unlock()
+			ctx.Pool.Unpin(s)
+			return false, err
 		}
 	}
 	stampErr := func() error {
-		if oldHdrTup, herr := storage.PageGetHeapTuple(s.Page(), oldSlot); herr == nil {
-			// Carry the old tuple's non-conflicting lockers forward onto the new
-			// version BEFORE re-stamping the old tuple's xmax (the stamp below
-			// rewrites it). A HOT update never changes a key column, so the
-			// updater status is no-key (keysUpdated=false) and a FOR KEY SHARE
-			// holder is preserved (multixact-no-forget). M0118-0009.
-			if cerr := carryForwardLockersToNewTuple(ctx, s.Page(), oldHdrTup.Header, newSlot, false); cerr != nil {
-				return cerr
-			}
-			multi, im, im2, ok, perr := stampUpdaterXmaxPreservingLockers(ctx, oldHdrTup.Header, false)
-			if perr != nil {
-				return perr
-			}
-			if ok {
-				if serr := storage.PageStampHotOldTupleMulti(s.Page(), oldSlot, storage.TransactionID(multi), im, im2, effectiveWriterXID(ctx), blk, newSlot); serr != nil {
-					return serr
-				}
-				// M0129-S8.3: stamp cmax on the HOT old tuple.
-				return storage.PageSetHeapTupleCmax(s.Page(), oldSlot, ctx.GetCurrentCommandId(true), false)
-			}
+		// Carry the old tuple's non-conflicting lockers forward onto the new
+		// version BEFORE re-stamping the old tuple's xmax (the stamp below
+		// rewrites it). A HOT update never changes a key column, so the
+		// updater status is no-key (keysUpdated=false) and a FOR KEY SHARE
+		// holder is preserved (multixact-no-forget). M0118-0009.
+		if cerr := carryForwardLockersToNewTuple(ctx, s.Page(), oldTuple.Header, newSlot, false); cerr != nil {
+			return cerr
 		}
-		if serr := storage.PageStampHotOldTuple(s.Page(), oldSlot, effectiveWriterXID(ctx), blk, newSlot); serr != nil {
+		multi, im, im2, ok, perr := stampUpdaterXmaxPreservingLockers(ctx, oldTuple.Header, false)
+		if perr != nil {
+			return perr
+		}
+		if ok {
+			if serr := storage.PageStampHotOldTupleMulti(s.Page(), oldSlot, storage.TransactionID(multi), im, im2, effectiveWriterXID(ctx), blk, newSlot); serr != nil {
+				return serr
+			}
+		} else if serr := storage.PageStampHotOldTuple(s.Page(), oldSlot, effectiveWriterXID(ctx), blk, newSlot); serr != nil {
 			return serr
 		}
-		// M0129-S8.3: stamp cmax on the HOT old tuple.
-		return storage.PageSetHeapTupleCmax(s.Page(), oldSlot, ctx.GetCurrentCommandId(true), false)
+		return stampCmax(ctx, s.Page(), oldSlot, oldTuple.Header)
 	}()
 	if stampErr != nil {
 		// Clean up the orphan new tuple: PageAddHeapTuple already
@@ -5438,23 +4480,14 @@ func tryApplyHOTUpdateOut(
 // when HOT is ineligible or the page is full.
 type updateOp struct {
 	plan         *optimizer.Update
+	set, check   memberExprs     // SET and WITH CHECK OPTION
 	updCols      map[string]bool // updateColumns' cache
 	scan         *optimizer.SeqScan
 	pred         optimizer.Expr
 	ctx          *Context
 	rowsAffected int64
-	done         bool
 
-	// idxScan, when non-nil, is the IndexScan from the child plan.
-	// updateOp uses the B-tree to find matching tuples (O(log n))
-	// instead of the full SeqScan path (O(n)). Set by newUpdateOp
-	// when the planner produced an IndexScan.
-	idxScan *optimizer.IndexScan
-
-	// retRows / retIdx: collected RETURNING rows; iterated via Next()
-	// after all updates are applied (M0100-0005).
-	retRows []Row
-	retIdx  int
+	returned
 	// retTID is the TID RETURNING's `ctid` reads: the tuple just written
 	// (INSERT/UPDATE) or just deleted (DELETE). Set right before the row's
 	// RETURNING evaluation, which consumes it. M0149-0001h1a84.
@@ -5462,17 +4495,32 @@ type updateOp struct {
 	retOldTID storage.ItemPointer // of the version that was replaced
 	hasRetTID bool
 	foreignParts
+
+	// What prepare finds out.
+	hot, keysChanged bool
+	unchecked        func(*catalog.Column) bool // uncheckedColumns
+	fks              []catalog.ForeignKey // those whose check may be needed
+	isPartition      bool                 // the target is a partition
+
+	// given are the values of a foreign key action for columns that the plan has a
+	// placeholder for.
+	given map[int]Datum
+
+	merge *mergeRow // set if this is an action of a MERGE
 }
 
 // RowsAffected satisfies executor.RowCounter.
 func (o *updateOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newUpdateOp(p *optimizer.Update) (*updateOp, error) {
-	scan, pred, idxScan, err := extractScan(p.Child)
+	if p.Table.View != nil || p.Tree != nil {
+		return &updateOp{plan: p}, nil
+	}
+	scan, pred, _, err := extractScan(p.Child)
 	if err != nil {
 		return nil, err
 	}
-	return &updateOp{plan: p, scan: scan, pred: pred, idxScan: idxScan}, nil
+	return &updateOp{plan: p, scan: scan, pred: pred}, nil
 }
 
 func (o *updateOp) Schema() optimizer.Schema { return o.plan.ReturningSchema }
@@ -5490,12 +4538,15 @@ func (o *updateOp) childFKsToRecheck() []catalog.ForeignKey {
 	if len(tbl.ForeignKeys) == 0 {
 		return nil
 	}
+	if o.plan.Table.PartitionMethod != "" || tableHasTrigger(tbl, "before", "update", true) {
+		return tbl.ForeignKeys // a trigger may change other columns too
+	}
 	var out []catalog.ForeignKey
 	for _, fk := range tbl.ForeignKeys {
 		for _, fc := range fk.Columns {
 			idx := -1
 			for i, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, fc) {
+				if col.Name == fc {
 					idx = i
 					break
 				}
@@ -5507,21 +4558,6 @@ func (o *updateOp) childFKsToRecheck() []catalog.ForeignKey {
 		}
 	}
 	return out
-}
-
-// recheckChildFKs verifies that newRow's modified FK key values still reference
-// an existing parent row. newRow must be aligned to o.plan.Table.Columns; pass
-// scanTbl so rows that came from an inheritance child (different column layout)
-// are skipped — those children carry their own FKs and are not exercised here.
-// M0118-0008 (detach-partition-concurrently-4).
-func (o *updateOp) recheckChildFKs(fks []catalog.ForeignKey, newRow Row, scanTbl *catalog.Table) error {
-	if len(fks) == 0 {
-		return nil
-	}
-	if scanTbl != nil && scanTbl != o.plan.Table {
-		return nil
-	}
-	return checkFKInsertForConstraints(o.ctx, o.plan.Table, nil, newRow, fks)
 }
 
 // appendUpdateRetRow evaluates the plan's RETURNING expressions against
@@ -5548,9 +4584,11 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 	// resolve it here rather than let it fall through to AppendValueText's
 	// `?datum kind=N?` fallback.
 	if needsDetoast(newRow) {
-		if dr, derr := DetoastRow(o.ctx, o.ctx.Catalog.RelFileNode(o.plan.Table), o.plan.Table.Columns, newRow); derr == nil {
-			newRow = dr
+		dr, err := DetoastRow(o.ctx, o.ctx.Catalog.RelFileNode(o.plan.Table), o.plan.Table.Columns, newRow)
+		if err != nil {
+			return err
 		}
+		newRow = dr
 	}
 	evalRow := newRow
 	if len(fromPortion) > 0 {
@@ -5575,14 +4613,14 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 	if err != nil {
 		return err
 	}
-	o.retRows = append(o.retRows, retRow)
-	return nil
+	return o.add(retRow)
 }
 
-// storedForeign takes a row that was moved to foreign table leaf.
-func (o *updateOp) storedForeign(leaf *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
-	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
-		o.retTID, o.hasRetTID = tid, has
+// storedForeign takes a row that was moved from one table to foreign table leaf.
+func (o *updateOp) storedForeign(leaf, from *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
+	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
+		o.retTID, o.hasRetTID, o.retOldFrom = tid, has, from
+		defer func() { o.retOldFrom = nil }()
 		return o.appendUpdateRetRowWithFrom(oldRow, row, fromPortion)
 	})
 }
@@ -5595,7 +4633,7 @@ func (o *updateOp) Open(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "Update requires storage handles in Context"}
 	}
 	o.ctx = ctx
-	if !dmlPrivilegePermitted(ctx, o.plan.Table, "UPDATE") {
+	if !ctx.permsChecked && !dmlPrivilegePermitted(ctx, o.plan.Table, "UPDATE") {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
 	if o.plan.Tree == nil {
@@ -5630,7 +4668,7 @@ func (o *updateOp) Close() error {
 	return o.tree.close()
 }
 
-// nextVirtualPgDatabase implements `UPDATE pg_database SET ... WHERE ...`
+// updateVirtualPgDatabase implements `UPDATE pg_database SET ... WHERE ...`
 // against the Virtual (no physical heap) pg_database table. goopg's
 // pg_database is entirely computed by VirtualRows() — there is no
 // RelFileNode/heap-tuple machinery to scan or rewrite, so this reads the
@@ -5642,11 +4680,11 @@ func (o *updateOp) Close() error {
 // datconnlimit errors rather than silently discarding the write, since
 // pretending an unsupported column persisted would be worse than refusing it.
 // M-NIGHTLY AI-20260707-000712-004 follow-up / AC-002 residual #1.
-func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
+func (o *updateOp) updateVirtualPgDatabase() error {
 	tbl := o.plan.Table
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
-		return nil, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "pg_database UPDATE requires an InMemory catalog"}
+		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "pg_database UPDATE requires an InMemory catalog"}
 	}
 	datnameOrd, connLimitOrd := -1, -1
 	for i, c := range tbl.Columns {
@@ -5663,11 +4701,11 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 			if i < len(tbl.Columns) {
 				colName = tbl.Columns[i].Name
 			}
-			return nil, &ExecError{Code: "0A000", Pos: o.plan.Pos(),
+			return &ExecError{Code: "0A000", Pos: o.plan.Pos(),
 				Message: fmt.Sprintf("UPDATE pg_database is only supported for the datconnlimit column (got %q)", colName)}
 		}
 	}
-	for _, rawRow := range tbl.VirtualRows() {
+	for _, rawRow := range virtualRowsOf(o.ctx, tbl) {
 		row := make(Row, len(tbl.Columns))
 		for j := range tbl.Columns {
 			cell := ""
@@ -5676,14 +4714,14 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 			}
 			v, err := evalExpr(optimizer.TypedVirtualCell(o.plan.Pos(), cell, tbl.Columns[j].Type.Name), nil, o.ctx)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			row[j] = v
 		}
 		if o.pred != nil {
-			v, err := evalExpr(o.pred, row, o.ctx)
+			v, err := evalQual(o.pred, rowSlotView(row), o.ctx)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if v.IsNull() || v.Kind != KindBool || !v.BoolValue() {
 				continue
@@ -5697,10 +4735,10 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 		if connLimitOrd >= 0 && o.plan.Set[connLimitOrd] != nil {
 			newVal, err := evalExpr(o.plan.Set[connLimitOrd], row, o.ctx)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if newVal.IsNull() {
-				return nil, &ExecError{Code: "23502", Pos: o.plan.Pos(),
+				return &ExecError{Code: "23502", Pos: o.plan.Pos(),
 					Message: "null value in column \"datconnlimit\" violates not-null constraint"}
 			}
 			datname := ""
@@ -5717,16 +4755,16 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 			row[connLimitOrd] = newVal
 		}
 		if err := o.appendUpdateRetRow(oldRow, row); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return nil, EOF
+	return nil
 }
 
-// nextVirtualPgAmproc implements `UPDATE pg_amproc SET amproc = ... WHERE
+// updateVirtualPgAmproc implements `UPDATE pg_amproc SET amproc = ... WHERE
 // ...` against the Virtual (no physical heap) pg_amproc table — the same
 // "read from VirtualRows(), evaluate o.pred/o.plan.Set, persist through a
-// dedicated InMemory mutator" shape as nextVirtualPgDatabase above. This is
+// dedicated InMemory mutator" shape as updateVirtualPgDatabase above. This is
 // the exact statement pg_amcheck's upstream 005_opclass_damage.pl uses to
 // inject corruption (`UPDATE pg_catalog.pg_amproc SET amproc =
 // 'int4_desc_cmp'::regproc WHERE amproc = 'int4_asc_cmp'::regproc`); only
@@ -5735,11 +4773,11 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 // M0119-0006 (005_opclass_damage UPDATE-path prerequisite — the btree AM
 // still has no per-index comparator dispatch to make a corrupted amproc
 // observable, a separate, larger gap tracked in the deferral ledger).
-func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
+func (o *updateOp) updateVirtualPgAmproc() error {
 	tbl := o.plan.Table
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
-		return nil, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "pg_amproc UPDATE requires an InMemory catalog"}
+		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "pg_amproc UPDATE requires an InMemory catalog"}
 	}
 	oidOrd, amprocOrd := -1, -1
 	for i, c := range tbl.Columns {
@@ -5756,11 +4794,11 @@ func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
 			if i < len(tbl.Columns) {
 				colName = tbl.Columns[i].Name
 			}
-			return nil, &ExecError{Code: "0A000", Pos: o.plan.Pos(),
+			return &ExecError{Code: "0A000", Pos: o.plan.Pos(),
 				Message: fmt.Sprintf("UPDATE pg_amproc is only supported for the amproc column (got %q)", colName)}
 		}
 	}
-	for _, rawRow := range tbl.VirtualRows() {
+	for _, rawRow := range virtualRowsOf(o.ctx, tbl) {
 		row := make(Row, len(tbl.Columns))
 		for j := range tbl.Columns {
 			cell := ""
@@ -5769,14 +4807,14 @@ func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
 			}
 			v, err := evalExpr(optimizer.TypedVirtualCell(o.plan.Pos(), cell, tbl.Columns[j].Type.Name), nil, o.ctx)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			row[j] = v
 		}
 		if o.pred != nil {
-			v, err := evalExpr(o.pred, row, o.ctx)
+			v, err := evalQual(o.pred, rowSlotView(row), o.ctx)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if v.IsNull() || v.Kind != KindBool || !v.BoolValue() {
 				continue
@@ -5790,10 +4828,10 @@ func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
 		if amprocOrd >= 0 && o.plan.Set[amprocOrd] != nil {
 			newVal, err := evalExpr(o.plan.Set[amprocOrd], row, o.ctx)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if newVal.IsNull() {
-				return nil, &ExecError{Code: "23502", Pos: o.plan.Pos(),
+				return &ExecError{Code: "23502", Pos: o.plan.Pos(),
 					Message: "null value in column \"amproc\" violates not-null constraint"}
 			}
 			oid := uint32(0)
@@ -5806,643 +4844,10 @@ func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
 			row[amprocOrd] = newVal
 		}
 		if err := o.appendUpdateRetRow(oldRow, row); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return nil, EOF
-}
-
-// updateViaIndex uses the B-tree to find the tuple to update (O(log n))
-// instead of scanning all pages. Falls back to the path in Next() when
-// no IndexScan is available.
-func (o *updateOp) updateViaIndex(rel storage.RelFileNode, cols []catalog.Column) (TupleSlot, error) {
-	ix := o.idxScan
-	idxRel := o.ctx.Catalog.IndexRelFileNode(ix.Index)
-	tree, err := openIndexBTree(o.ctx, ix.Index, idxRel)
-	if err != nil {
-		return nil, &ExecError{Code: "XX000", Pos: ix.Pos(), Message: err.Error()}
-	}
-
-	// Evaluate the index key — same logic as indexScanOp.lookupKey.
-	v, err := evalExpr(ix.Key, nil, o.ctx)
-	if err != nil {
-		return nil, err
-	}
-	if v.IsNull() {
-		return nil, nil
-	}
-	col, ok := o.ctx.Catalog.LookupColumn(ix.Table, ix.Index.Columns[0])
-	if !ok {
-		return nil, &ExecError{Code: "XX000", Pos: ix.Pos(),
-			Message: fmt.Sprintf("indexed column %q not found on table %q", ix.Index.Columns[0], ix.Table.Name)}
-	}
-	keyBytes, encErr := o.ctx.indexProbeKey(ix.Index, []indexProbeKeyPart{{col: col, val: v, pos: ix.Key.Pos()}})
-	if encErr != nil {
-		return nil, encErr
-	}
-
-	// Scan the B-tree for matching entries.
-	type pendingUpdate struct {
-		blk    storage.BlockNumber
-		slot   uint16
-		newRow Row
-		oldRow Row // for BEFORE UPDATE trigger firing
-	}
-	pending := make([]pendingUpdate, 0, 1) // pre-alloc for common 1-row match
-	heapRel := rel
-	// M-NIGHTLY 2026-07-15 UPDATE-side follow-up: only columns this
-	// statement's SET clause actually touches need coercion — an untouched
-	// column's value came straight from storage and is already typed.
-	setCol := func(i int) bool { return i < len(o.plan.Set) && o.plan.Set[i] != nil }
-
-	hiBytes := keyBytes
-	if len(ix.Index.Columns) > 1 {
-		hiBytes = o.ctx.compositeUpperBound(ix.Index, keyBytes)
-	}
-	err = tree.RangeScan(keyBytes, hiBytes, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
-		slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: heapRel, Block: ptr.Block})
-		if err != nil {
-			return false, err
-		}
-		slot.RLock()
-		// Follow the HOT chain: the index pointer may be stale (pointing
-		// to an earlier version whose CTID leads to the live version).
-		tuple, actualSlot, found := followHOTChain(slot.Page(), ptr.Offset, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.MultiXact, o.ctx.CmdID, o.ctx.comboStore(), o.ctx.subxactResolver())
-		slot.RUnlock()
-		o.ctx.Pool.Unpin(slot)
-		if !found {
-			return true, nil
-		}
-		// No tuple-tag acquire on a foreign lock-only holder here: the
-		// write path sleeps (and takes the tag, FIFO, member-skip) in
-		// waitForConflictingRowLock, which the caller runs before the
-		// stamp — acquiring up front on a possibly NON-conflicting held
-		// lock would queue behind an unrelated parked waiter (design
-		// 0021-0012).
-		var decRow Row
-		decRow, err = make(Row, len(cols)), nil
-		decNatts := int(tuple.Header.Infomask2 & 0x07FF)
-		if decErr := DecodeRowIntoMctxPGTuple(decRow, cols, tuple.Data, tuple.Bitmap, decNatts, nil); decErr != nil {
-			return true, nil // skip undecodable tuple (consistent with scanMatching)
-		}
-		row := decRow
-
-		// The B-tree scan only matches the index's own equality key (ix.Key);
-		// a residual predicate (e.g. a view's WHERE qual wrapping the planned
-		// IndexScan in a Filter) must still be evaluated here — the EPQ
-		// recheck path below re-applies o.pred on a concurrent update, but the
-		// common uncontended case never reaches it. M0119-0004/root-0025.
-		if o.pred != nil {
-			v, err := evalExpr(o.pred, row, o.ctx)
-			if err != nil {
-				return false, err
-			}
-			if v.IsNull() || v.Kind != KindBool || !v.BoolValue() {
-				return true, nil
-			}
-		}
-
-		// Build new row from SET expressions.
-		// Clear multi-column subquery cache so each row gets a fresh evaluation.
-		clear(o.ctx.MultiAssignSubqCache)
-		newRow := make(Row, len(cols))
-		for i := range cols {
-			if o.plan.Set[i] == nil {
-				newRow[i] = row[i]
-				continue
-			}
-			v, err := evalExpr(o.plan.Set[i], row, o.ctx)
-			if err != nil {
-				return false, err
-			}
-			newRow[i] = v
-		}
-		// M-NIGHTLY 2026-07-15 UPDATE-side follow-up: coerce freshly-SET
-		// literal values to their declared column type — the same step
-		// insertOp.Next already applies to VALUES-clause literals — before
-		// FK/CHECK/domain/NOT-NULL constraint checks run below.
-		if err := coerceRowForConstraintChecks(cols, newRow, setCol, o.ctx, o.plan.Pos()); err != nil {
-			return false, err
-		}
-		// Recompute GENERATED ALWAYS AS … STORED columns after SET. M0096-0008.
-		_ = computeGeneratedColumns(cols, newRow)
-		// WITH CHECK OPTION enforcement — see the identical check in the
-		// SeqScan path's per-row callback for the rationale.
-		if o.plan.ViewCheckQual != nil {
-			if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckName, newRow); err != nil {
-				return false, err
-			}
-		}
-		// AI-20260810-011258-006: one physical tuple must be updated AT MOST
-		// ONCE by a single UPDATE. A non-HOT update inserts a fresh index entry
-		// while the old entry stays until VACUUM, so a repeatedly-updated row
-		// accumulates SEVERAL live index entries for the same key. Each is
-		// scanned here and each resolves — via followHOTChain — to the SAME live
-		// tuple, so without this guard `UPDATE … SET bal = bal + :d WHERE aid=?`
-		// applied the delta once per surviving index entry (pgbench TPC-B
-		// balance drift), and the per-tuple xmax stamps it issued for the
-		// duplicates made two clients wait on each other's leftovers in the same
-		// hot page — the false deadlocks in this action item. Upstream cannot
-		// hit this: ExecUpdate is driven by the plan's tuple stream and
-		// heap_update on an already-self-updated tuple returns TM_SelfModified
-		// (postgres/src/backend/access/heap/heapam.c), it does not re-apply.
-		for i := range pending {
-			if pending[i].blk == ptr.Block && pending[i].slot == actualSlot {
-				return true, nil
-			}
-		}
-		pending = append(pending, pendingUpdate{
-			blk:    ptr.Block,
-			slot:   actualSlot, // use live slot, not the index-pointed slot
-			newRow: newRow,
-			oldRow: cloneRow(row),
-		})
-		return true, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	// Modification phase: HOT update when eligible, else delete+insert.
-	hotEligible := hotUpdateEligible(o.plan, o.ctx)
-	keysChanged := updateChangesIndexKeys(o.plan, o.ctx)
-	idxTbl := o.plan.Table
-	// M0118-0003 (write-path half): an UPDATE that changes an index *key*
-	// column (keysChanged — INCLUDE and predicate columns block HOT but are
-	// not key columns, so this matches the HEAP_KEYS_UPDATED stamp
-	// below) is a StatusUpdate that conflicts with every lock strength; a no-key
-	// UPDATE is a StatusNoKeyUpdate that does NOT conflict with FOR KEY SHARE.
-	// Classify once so the write-path wait matches how the locker decoded it.
-	updReqStatus := multixact.StatusNoKeyUpdate
-	if keysChanged {
-		updReqStatus = multixact.StatusUpdate
-	}
-	fksToRecheckIdx := o.childFKsToRecheck()
-	for _, pu := range pending {
-		// Honour a row lock propagated forward onto this live version by
-		// heap_lock_updated_tuple before writing: wait for every still-active
-		// foreign holder whose strength conflicts with this UPDATE. A lock-only
-		// xmax does not relocate the row, so pu.blk/pu.slot stay valid.
-		if err := waitForConflictingRowLock(o.ctx, rel, pu.blk, pu.slot, updReqStatus, o.plan.Pos()); err != nil {
-			return nil, err
-		}
-		// Fire BEFORE UPDATE trigger if the row has no concurrent xmax (i.e. a
-		// HOT-eligible write or a plain non-concurrent update). When a concurrent
-		// xmax is present (concurrent DELETE / UPDATE in progress), defer the
-		// trigger to the EPQ loop so it only fires when EPQ confirms the row will
-		// actually be written. M0100-0005-merge-delete-fix.
-		trigFiredViaIdx := false
-		if len(idxTbl.Triggers) > 0 && !idxRowHasConcurrentXmax(o.ctx, rel, pu.blk, pu.slot) {
-			retRow, ok, err := fireTriggersCols(o.ctx, idxTbl, "before", "update", pu.oldRow, pu.newRow, o.updateColumns())
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue // RETURN NULL — skip this row
-			}
-			pu.newRow = retRow
-			trigFiredViaIdx = true
-		}
-		// RI_FKey_check: the new FK key value must reference an existing parent
-		// row. M0118-0008 (detach-partition-concurrently-4).
-		if err := o.recheckChildFKs(fksToRecheckIdx, pu.newRow, idxTbl); err != nil {
-			return nil, err
-		}
-		// NOT NULL / CHECK / domain constraint enforcement on the finalized
-		// new row, before attempting either write path below (M0122-0005
-		// follow-up — UPDATE previously enforced none of these). Checked
-		// here — rather than only in the "!used" non-HOT branch further
-		// down — so a HOT update (which never reaches that branch) cannot
-		// bypass it.
-		if cerr := checkRowConstraintsForWrite(o.ctx, idxTbl, cols, pu.newRow); cerr != nil {
-			return nil, cerr
-		}
-		used := false
-		if hotEligible {
-			var err error
-			var hotSlot uint16
-			used, err = tryApplyHOTUpdateOut(o.ctx, rel, cols, pu.blk, pu.slot, pu.newRow, &hotSlot)
-			if err != nil {
-				return nil, err
-			}
-			if used {
-				o.retTID, o.hasRetTID = storage.ItemPointer{Block: pu.blk, Offset: hotSlot}, true
-			}
-		}
-		epqSkip := false
-		if !used {
-			// HOT ineligible or page full — fall back to normal delete+insert.
-			// EvalPlanQual retry loop (M0098-0004): retry up to maxEPQRetries
-			// times when a concurrent xmax conflict is detected.
-			epqDoUpdate := false // set when abort confirmed; bypasses EPQ on next iter
-			for epqRetry := 0; ; epqRetry++ {
-				s, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: pu.blk})
-				if err != nil {
-					return nil, err
-				}
-				s.Lock()
-				// M0090-0002: detect concurrent xmax-stamp under the
-				// exclusive Lock before our own stamp. Capture old tuple
-				// bytes for WAL logical record (M0094-0002).
-				oldTup, oldGerr := storage.PageGetHeapTuple(s.Page(), pu.slot)
-				// M0131-S32.1 TM_SelfModified guard. After an EPQ chain-follow two
-				// pending entries of the SAME statement can converge on one physical
-				// tuple. isConcurrentlyUpdated deliberately ignores our OWN xmax, so
-				// without this the second entry re-stamps a tuple we already killed
-				// and inserts a SECOND new version — leaving two live rows for one
-				// logical row (the pgbench_branches "~10x over-applied" signature).
-				// Upstream heap_update returns TM_SelfModified for a tuple this
-				// command already updated and ExecUpdate skips the row
-				// (postgres/src/backend/executor/nodeModifyTable.c).
-				//
-				// M-NIGHTLY AI-20260813-005117-012: the IS_MULTI / LOCKED_ONLY
-				// exclusions live in isSelfModifiedWrite so this guard and its
-				// seq-scan twin below cannot drift apart.
-				if oldGerr == nil && o.ctx.isSelfModifiedWrite(oldTup.Header) {
-					s.Unlock()
-					o.ctx.Pool.Unpin(s)
-					epqSkip = true
-					break
-				}
-				// M0100-0005: when epqDoUpdate is set (abort confirmed on previous
-				// iteration), skip the EPQ check and fall through to the update code.
-				if !epqDoUpdate && oldGerr == nil && o.ctx.concurrentlyUpdated(oldTup.Header) {
-					xmax := concurrentModifierXID(oldTup.Header, o.ctx.MultiXact)
-					s.Unlock()
-					o.ctx.Pool.Unpin(s)
-					if epqRetry >= epqRetryLimit(o.ctx.Tx.Isolation) {
-						return nil, &ExecError{
-							Code:    "40001",
-							Pos:     o.plan.Pos(),
-							Message: "could not serialize access due to concurrent update",
-						}
-					}
-					// Save origSnap before epqWait: epqWait itself refreshes
-					// ctx.Snap (so epqRecheckVisible sees committed changes), so
-					// origSnap must be captured here — before that first refresh —
-					// to hold the true query-start snapshot. epqFollowHOT uses it
-					// to evaluate sub-plan quals (EXISTS, scalar subqueries) with
-					// the original snapshot, matching PG's EvalPlanQual semantics
-					// (chain-follow uses refreshed snapshot; qual eval uses origSnap).
-					origSnap := o.ctx.Snap
-					if wfgDebug {
-						wfgNoteTarget(o.ctx.Tx.XID, rel, pu.blk, pu.slot, oldTup.Header)
-					}
-						if dl, terr := epqWait(o.ctx, xmax); terr != nil {
-						terr.Pos = o.plan.Pos()
-						return nil, terr
-					} else if dl {
-						return nil, &ExecError{
-							Code:    "40001",
-							Pos:     o.plan.Pos(),
-							Message: "could not serialize access due to concurrent update (deadlock)",
-						}
-					}
-					// RC: refresh snapshot again so committed deletes/updates are
-					// visible without relying on the frozen BEGIN-time snapshot.
-					// Without this, the committed xmax stays in snap.InProgress
-					// and epqRecheckVisible returns true indefinitely (tight loop
-					// until maxEPQRetries → spurious 40001). M0100-0005-merge-delete.
-					if o.ctx.Tx.Isolation == transam.IsolationReadCommitted && o.ctx.TxnMgr != nil {
-						if newSnap, snapErr := o.ctx.TxnMgr.SnapshotFor(o.ctx.Tx); snapErr == nil {
-							o.ctx.Snap = newSnap
-						}
-					}
-					// M0100-0004: EPQ chain-following for RC; 40001 for RR.
-					visible, _ := epqRecheckVisible(o.ctx, rel, pu.blk, pu.slot)
-					if visible {
-						if o.ctx.Tx.Isolation != transam.IsolationReadCommitted && o.ctx.TxnMgr != nil {
-							// RR/SSI: classify xmax authoritatively, not by snapshot
-							// membership — a committer that started after our frozen
-							// snapshot is absent from snap.InProgress (0118-0105).
-							aborted, committed := epqXmaxSettled(o.ctx, xmax)
-							if aborted {
-								epqDoUpdate = true
-								continue
-							}
-							if committed {
-								return nil, epqSerializationErr(o.ctx, rel, pu.blk, pu.slot, o.plan.Pos())
-							}
-							continue // still active; retry
-						}
-						// RC (or no manager): legacy snapshot heuristic.
-						// xmax aborted; row still exists at original slot.
-						if !o.ctx.Snap.HasInProgress(xmax) {
-							// M0100-0005: mark as do-update and retry so the
-							// update code (PageSetHeapTupleXmax + writeHeapRow)
-							// executes on the next iteration, bypassing EPQ.
-							epqDoUpdate = true
-							continue
-						}
-						// M0100-0011: RR/Serializable firstSnap is frozen at BEGIN;
-						// HasInProgress may still return true for an XID that has
-						// since aborted. Confirm via the manager's global abort list.
-						if o.ctx.TxnMgr != nil && o.ctx.TxnMgr.HasAbortedXID(xmax) {
-							epqDoUpdate = true
-							continue
-						}
-						continue // still in-progress; retry
-					}
-					// Concurrent tx committed — row was updated or deleted.
-					if o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
-						errMsg := "could not serialize access due to concurrent update"
-						if sp, perr := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: pu.blk}); perr == nil {
-							sp.RLock()
-							if ot, gerr := storage.PageGetHeapTuple(sp.Page(), pu.slot); gerr == nil {
-								ctid := ot.Header.CTID
-								// A never-updated row is a chain tail (self-pointing t_ctid or the
-								// legacy {Invalid,0} sentinel); a real successor t_ctid means UPDATE.
-								if isChainTailCTID(ctid, pu.blk, pu.slot) {
-									errMsg = "could not serialize access due to concurrent delete"
-								}
-							}
-							sp.RUnlock()
-							o.ctx.Pool.Unpin(sp)
-						}
-						return nil, &ExecError{Code: "40001", Pos: o.plan.Pos(),
-							Message: errMsg}
-					}
-					// RC: follow HOT chain and re-evaluate WHERE + SET.
-					// Before deciding the chain terminated, check the
-					// moved-to-another-partition sentinel on the old slot —
-					// cross-partition UPDATEs leave no HOT chain because the
-					// new version lives in a different relation. PG raises a
-					// distinct error in that case.
-					if epqSlotMovedToAnotherPartition(o.ctx, rel, pu.blk, pu.slot) {
-						return nil, errMovedToAnotherPartition(o.plan.Pos())
-					}
-					newBlk := pu.blk
-					newSlot, baseRow, hotFound, predOk := epqFollowHOT(o.ctx, rel, pu.blk, pu.slot, cols, o.pred, &origSnap)
-					chainFound := predOk
-					if !chainFound && !hotFound {
-						// Non-HOT cross-page chain (M0100-0005z): fall back
-						// to raw t_ctid chain walk.
-						if cBlk, cSlot, cRow, cFound := epqFollowChain(o.ctx, rel, pu.blk, pu.slot, cols, o.pred, &origSnap); cFound {
-							newBlk, newSlot, baseRow, chainFound = cBlk, cSlot, cRow, true
-						}
-					}
-					if !chainFound {
-						// M0131-S32.1: not-found does NOT mean the row is gone.
-						// If the chain tip belongs to a transaction still in
-						// flight, PG's ExecUpdate would block on it and re-fetch
-						// (nodeModifyTable.c) — skipping here silently DROPS this
-						// statement's write while still reporting `UPDATE 1`.
-						// Wait for that writer and re-run the EPQ loop; the RC
-						// budget (maxEPQRetriesRC) bounds a pathological lap.
-						if pendXID, pending := epqChainPendingWriter(o.ctx, rel, pu.blk, pu.slot); pending &&
-							epqRetry < epqRetryLimit(o.ctx.Tx.Isolation) {
-							if dl, terr := epqWait(o.ctx, pendXID); terr != nil {
-								terr.Pos = o.plan.Pos()
-								return nil, terr
-							} else if dl {
-								return nil, &ExecError{
-									Code:    "40001",
-									Pos:     o.plan.Pos(),
-									Message: "could not serialize access due to concurrent update (deadlock)",
-								}
-							}
-							if o.ctx.Tx.Isolation == transam.IsolationReadCommitted && o.ctx.TxnMgr != nil {
-								if newSnap, snapErr := o.ctx.TxnMgr.SnapshotFor(o.ctx.Tx); snapErr == nil {
-									o.ctx.Snap = newSnap
-								}
-							}
-							continue
-						}
-						// M0131-S32.3: same silent drop, one commit-window later.
-						// The tail is LIVE but its writer committed after our
-						// last snapshot refresh, so the snapshot-driven
-						// chain-follow reports not-found while nobody is in
-						// flight for epqChainPendingWriter to wait on.
-						if epqRetry < epqRetryLimit(o.ctx.Tx.Isolation) &&
-							epqChainTailLiveButUnseen(o.ctx, rel, pu.blk, pu.slot) {
-							epqRefreshSnapForRetry(o.ctx)
-							continue
-						}
-						epqSkip = true
-						break
-					}
-					// Re-bind SET expressions against the latest row.
-					for i := range cols {
-						if i < len(o.plan.Set) && o.plan.Set[i] != nil {
-							v, e := evalExpr(o.plan.Set[i], baseRow, o.ctx)
-							if e != nil {
-								return nil, e
-							}
-							pu.newRow[i] = v
-						} else {
-							pu.newRow[i] = baseRow[i]
-						}
-					}
-					if err := coerceRowForConstraintChecks(cols, pu.newRow, setCol, o.ctx, o.plan.Pos()); err != nil {
-						return nil, err
-					}
-					_ = computeGeneratedColumns(cols, pu.newRow)
-					pu.blk = newBlk
-					pu.slot = newSlot
-					continue // re-run loop to stamp xmax on new slot
-				}
-				var oldTupleBytes []byte
-				if oldGerr == nil {
-					oldTupleBytes, _ = oldTup.MarshalBinary()
-				}
-				if oldGerr != nil {
-					// PageGetHeapTuple failed for this slot
-					// (e.g. concurrent prune / page compaction
-					// invalidated it after scan-time). Skip.
-					s.Unlock()
-					o.ctx.Pool.Unpin(s)
-					epqSkip = true
-					break
-				}
-				// Fire BEFORE UPDATE trigger after EPQ validation confirms the row
-				// will be updated. Fires at most once per pending update. Unlock
-				// the page first so trigger SQL can proceed safely.
-				if !trigFiredViaIdx && len(idxTbl.Triggers) > 0 {
-					trigFiredViaIdx = true
-					s.Unlock()
-					o.ctx.Pool.Unpin(s)
-					retRow, trigOK, trigErr := fireTriggersCols(o.ctx, idxTbl, "before", "update", pu.oldRow, pu.newRow, o.updateColumns())
-					if trigErr != nil {
-						// s already unlocked/unpinned above before firing.
-						return nil, trigErr
-					}
-					if !trigOK {
-						// RETURN NULL — skip this row
-						epqSkip = true
-						break
-					}
-					pu.newRow = retRow
-					// Re-pin for the write.
-					var rerr error
-					s, rerr = o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: pu.blk})
-					if rerr != nil {
-						return nil, rerr
-					}
-					s.Lock()
-					// Re-check for concurrent modification during trigger execution.
-					freshTup, freshErr := storage.PageGetHeapTuple(s.Page(), pu.slot)
-					if freshErr != nil || o.ctx.concurrentlyUpdated(freshTup.Header) {
-						s.Unlock()
-						o.ctx.Pool.Unpin(s)
-						if freshErr != nil {
-							epqSkip = true
-							break
-						}
-						// Concurrent update during trigger — EPQ-retry with same trigger skip.
-						continue
-					}
-					// Refresh oldTupleBytes from re-pinned page.
-					if freshErr == nil {
-						oldTupleBytes, _ = freshTup.MarshalBinary()
-					}
-				}
-				// Determine if this UPDATE is a cross-partition move so we
-				// can stamp the moved-partition sentinel (M0100-0005n) and route
-				// the write to the correct destination partition.
-				targetWriteRel := rel
-				targetWriteCols := cols
-				var destPartIdx *catalog.Table
-				isCrossPartitionMoveIdx := false
-				if imW, ok := o.ctx.Catalog.(*catalog.InMemory); ok && len(idxTbl.PartitionKey) > 0 {
-					dp, dpErr := routeToPartition(idxTbl, pu.newRow, imW, o.ctx)
-					if dpErr != nil {
-						return nil, dpErr
-					}
-					if dp != nil {
-						dpRel := o.ctx.Catalog.RelFileNode(dp)
-						if dpRel != rel {
-							isCrossPartitionMoveIdx = true
-						}
-						targetWriteRel = dpRel
-						targetWriteCols = dp.Columns
-						destPartIdx = dp
-						_ = computeGeneratedColumns(dp.Columns, pu.newRow)
-					}
-				}
-				var stampIdxErr error
-				if isCrossPartitionMoveIdx {
-					stampIdxErr = stampMovedPartitionOldTuple(o.ctx, s.Page(), pu.slot)
-				} else if oldHdrTup, herr := storage.PageGetHeapTuple(s.Page(), pu.slot); herr == nil {
-					// Preserve a pre-existing non-conflicting foreign locker into a
-					// {updater + survivors} multi (M0118-0004 producer). Non-HOT
-					// UPDATE is treated key-changing by goopg (KeysUpdated stamped
-					// below), so the updater status is StatusUpdate (keysUpdated=true).
-					stampIdxErr = stampUpdaterXmaxNonHOT(o.ctx, s.Page(), pu.slot, oldHdrTup.Header, keysChanged)
-				} else {
-					stampIdxErr = storage.PageSetHeapTupleXmax(s.Page(), pu.slot, effectiveWriterXID(o.ctx))
-					if stampIdxErr == nil {
-						// M0129-S8.3: stamp cmax on the fallback path
-						// (PageGetHeapTuple failed — plain xmax stamp
-						// without locker preservation).
-						stampIdxErr = storage.PageSetHeapTupleCmax(s.Page(), pu.slot, o.ctx.GetCurrentCommandId(true), false)
-					}
-				}
-				if stampIdxErr != nil {
-					s.Unlock()
-					o.ctx.Pool.Unpin(s)
-					if errors.Is(stampIdxErr, storage.ErrUnsupportedItem) || errors.Is(stampIdxErr, storage.ErrInvalidSlot) {
-						// Concurrent UPDATE/DELETE or opportunistic
-						// prune flipped this slot out of LP_NORMAL
-						// after scan-time. Skip the row.
-						epqSkip = true
-						break
-					}
-					return nil, stampIdxErr
-				}
-				derr := markHeapDeleteDirtyAndClearVM(o.ctx, s, rel, pu.blk, pu.slot, effectiveWriterXID(o.ctx), oldTupleBytes)
-				s.Unlock()
-				o.ctx.Pool.Unpin(s)
-				if derr != nil {
-					return nil, derr
-				}
-				// Check unique constraints AFTER stamping xmax so isLiveForUniqueCheck
-				// treats the old row version as dead. Mirrors the normal seqscan update path.
-				// Skip indexes whose key columns are unchanged: a no-key-change UPDATE
-				// cannot violate its own uniqueness, and probing would spuriously flag a
-				// concurrently-updated sibling version of the same key as a live duplicate
-				// (pgbench TPC-B UPDATE pgbench_tellers contention). Cross-partition moves
-				// force a full probe against the destination relation.
-				{
-					chkTbl := idxTbl
-					if destPartIdx != nil {
-						chkTbl = destPartIdx
-					}
-					if uerr := checkUniqueIndexesForUpdate(o.ctx, chkTbl, targetWriteCols, pu.oldRow, pu.newRow, isCrossPartitionMoveIdx, o.plan.Pos()); uerr != nil {
-						return nil, uerr
-					}
-				}
-				newPtr, werr := writeHeapRowReturning(o.ctx, targetWriteRel, targetWriteCols, pu.newRow)
-				if werr != nil {
-					return nil, werr
-				}
-				o.retTID, o.hasRetTID = newPtr, true
-				// Maintain unique/PK btree entries for the new row version.
-				if destPartIdx != nil {
-					if err := maintainUniqueIndexesForInsert(o.ctx, destPartIdx, targetWriteCols, pu.newRow, newPtr); err != nil {
-						return nil, err
-					}
-				} else {
-					if err := maintainUniqueIndexesForInsert(o.ctx, idxTbl, cols, pu.newRow, newPtr); err != nil {
-						return nil, err
-					}
-				}
-				// M0100-0005z: link old tuple to new version via t_ctid for
-				// EPQ chain followers (non-cross-partition only).
-				if !isCrossPartitionMoveIdx {
-					if cerr := stampOldCtid(o.ctx, rel, pu.blk, pu.slot, newPtr); cerr != nil {
-						return nil, cerr
-					}
-				}
-				// Mark HeapKeysUpdated when an indexed column changed (HOT was
-				// not eligible). FOR KEY SHARE uses this bit to decide whether to
-				// wait on this xmax. Mirrors upstream heap_update's HEAP_KEYS_UPDATED
-				// stamping via PageSetHeapTupleKeysUpdated.
-				if keysChanged && !isCrossPartitionMoveIdx {
-					if s2, perr := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: pu.blk}); perr == nil {
-						s2.Lock()
-						_ = storage.PageSetHeapTupleKeysUpdated(s2.Page(), pu.slot)
-						s2.Unlock()
-						o.ctx.Pool.Unpin(s2)
-					}
-				}
-				break
-			}
-		}
-		if !epqSkip {
-			// M0118-0001: SSI write-path hook on the prior live slot, mirroring
-			// the seqscan-based updateOp path (operators_storage.go ~3210). The
-			// index-based UPDATE path previously skipped this, so a SERIALIZABLE
-			// UPDATE driven by a PRIMARY KEY / index lookup never installed the
-			// rw-conflict-in edge from concurrent SIREAD holders — a sibling-path
-			// gap that made total-cash's `wy2`-before-`rxy1` permutations miss the
-			// dangerous structure. The conflict target is the OLD tuple's
-			// (rel, blk, slot), the same slot a concurrent reader predicate-locks.
-			if serr := ssiRecordTupleWrite(o.ctx, rel, pu.blk, pu.slot); serr != nil {
-				return nil, serr
-			}
-			// AFTER UPDATE triggers (M0097-0140), queued to the end of the query
-			// (M0146-0076).
-			if len(idxTbl.Triggers) > 0 {
-				if err := queueAfterRowTriggers(o.ctx, idxTbl, "update", pu.oldRow, pu.newRow, o.updateColumns()); err != nil {
-					return nil, err
-				}
-			}
-			o.retOldTID = storage.ItemPointer{Block: pu.blk, Offset: pu.slot}
-			if err := o.appendUpdateRetRow(pu.oldRow, pu.newRow); err != nil {
-				return nil, err
-			}
-			o.syncPgClassRelStats(pu.newRow) // M0146-0064
-			o.rowsAffected++
-		}
-	}
-	// M0100-0005: yield first RETURNING row inline; subsequent rows
-	// are iterated by the o.done branch in updateOp.Next().
-	if o.retIdx < len(o.retRows) {
-		row := o.retRows[o.retIdx]
-		o.retIdx++
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	return nil, EOF
+	return nil
 }
 
 // Next fires the statement-level triggers around the operator's single
@@ -6450,21 +4855,19 @@ func (o *updateOp) updateViaIndex(rel storage.RelFileNode, cols []catalog.Column
 // once every row is processed (fireBSTriggers / fireASTriggers,
 // nodeModifyTable.c; M0146-0076). They fire even when no row matches.
 func (o *updateOp) Next() (TupleSlot, error) {
-	if o.done || len(o.plan.Table.Triggers) == 0 {
-		return o.next()
-	}
-	updCols := o.updateColumns()
-	if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "update", updCols); err != nil {
-		return nil, err
-	}
-	slot, err := o.next()
-	if err != nil && err != EOF {
-		return slot, err
-	}
-	if qerr := queueAfterStatementTriggers(o.ctx, o.plan.Table, "update", updCols); qerr != nil {
-		return nil, qerr
-	}
-	return slot, err
+	return o.nextReturned(o.plan.ReturningSchema, func() error {
+		if len(o.plan.Table.Triggers) == 0 {
+			return o.updateRows()
+		}
+		updCols := o.updateColumns()
+		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "update", updCols); err != nil {
+			return err
+		}
+		if err := o.updateRows(); err != nil {
+			return err
+		}
+		return queueAfterStatementTriggers(o.ctx, o.plan.Table, "update", updCols)
+	})
 }
 
 // updateColumns is the UPDATE's target column set, which decides whether a
@@ -6476,17 +4879,7 @@ func (o *updateOp) updateColumns() map[string]bool {
 	return o.updCols
 }
 
-func (o *updateOp) next() (TupleSlot, error) {
-	if o.done {
-		// Subsequent calls: iterate through RETURNING rows (M0100-0005).
-		if o.retIdx >= len(o.retRows) {
-			return nil, EOF
-		}
-		row := o.retRows[o.retIdx]
-		o.retIdx++
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	o.done = true
+func (o *updateOp) updateRows() error {
 	// pg_database has no physical heap backing (Table.Virtual, rows come
 	// from VirtualRows()) — route through a dedicated read/match/write path
 	// instead of the physical-heap machinery below. Scoped to pg_database
@@ -6496,995 +4889,24 @@ func (o *updateOp) next() (TupleSlot, error) {
 	if tbl := o.plan.Table; tbl.Virtual && tbl.Schema == "pg_catalog" {
 		switch tbl.Name {
 		case "pg_database":
-			return o.nextVirtualPgDatabase()
+			return o.updateVirtualPgDatabase()
 		case "pg_amproc":
-			return o.nextVirtualPgAmproc()
+			return o.updateVirtualPgAmproc()
 		}
 	}
-	// M0093: UPDATE is unconditionally a write — materialise the
-	// transaction's XID before the scan so selfRowLockMember /
-	// isConcurrentlyUpdated / tuple-lock acquisition see the real
-	// XID (zero would cause false-negative race detection and
-	// would mis-classify our own locks as foreign).
+	// The transaction id has to be known before the first look at a row's xmax.
 	if err := o.ctx.MaterializeWriterXID(); err != nil {
-		return nil, err
+		return err
 	}
-	tbl := o.plan.Table
-	cols := tbl.Columns
-	rel := o.ctx.Catalog.RelFileNode(tbl)
-
-	// UPDATE … FROM: nested-loop cross-product path. M0097-0065.
-	if len(o.plan.FromScans) > 0 {
-		return o.updateWithFrom(rel, cols)
+	if err := o.updateLocal(); err != nil {
+		return err
 	}
-
-	// Collect parent + partition/inheritance children up front. M0096-0013.
-	// For inheritance children, track a column-map so SET/WHERE/RETURNING
-	// expressions (resolved against parent ordinals) work on child rows. M0097-0078.
-	updateScanTables := []*catalog.Table{tbl}
-	var inheritChildOIDs map[uint32]bool
-	// UPDATE ONLY skips inheritance/partition children entirely — mirrors
-	// planScanRangeVar's `!rv.Only` gate (internal/optimizer/planner.go) and
-	// PG's expand_inherited_rtentry, which is gated on the identical
-	// rte->inh flag for both inheritance and partitioning. M0134-0005ao.
-	if imU, ok := o.ctx.Catalog.(*catalog.InMemory); ok && !o.plan.Only {
-		leaves := collectDMLPartitionLeaves(imU, tbl.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(tbl.DBOid))
-		updateScanTables = append(updateScanTables, leaves...)
-		// A partition whose columns are in a different order from the
-		// parent's (ATTACH of a table created separately) takes the
-		// inheritance child's remap: WHERE / SET / RETURNING evaluate in
-		// the parent's column space and the new row maps back to the
-		// leaf (PG's ExecInitUpdate child-to-root attribute map). It used
-		// to evaluate the parent's expressions against the leaf's raw
-		// column order, so `UPDATE parent SET a = 2 WHERE a = 1` matched
-		// nothing in such a leaf. M0149-0061.
-		for _, leaf := range leaves {
-			if !partitionColOrderMatches(cols, leaf.Columns) {
-				if inheritChildOIDs == nil {
-					inheritChildOIDs = map[uint32]bool{}
-				}
-				inheritChildOIDs[leaf.OID] = true
-			}
-		}
-		// Drop other-session temp inheritance children (RELATION_IS_OTHER_TEMP).
-		// Design 0118-0036 (M0118-0008 inherit-temp).
-		inheritChildren := catalog.AccessibleInheritanceChildren(imU.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), sessionTempOwner(o.ctx))
-		updateScanTables = append(updateScanTables, inheritChildren...)
-		if len(inheritChildren) > 0 {
-			if inheritChildOIDs == nil {
-				inheritChildOIDs = make(map[uint32]bool, len(inheritChildren))
-			}
-			for _, ic := range inheritChildren {
-				inheritChildOIDs[ic.OID] = true
-			}
-		}
-	}
-
-	updateScanTables = o.tree.locals(updateScanTables)
-	if err := o.begin(o.ctx, o.plan); err != nil {
-		return nil, err
-	}
-	if err := refuseForeignTarget(o.ctx, optimizer.ForeignUpdateRefused, updateScanTables...); err != nil {
-		return nil, err
-	}
-
-	// Use IndexScan (B-tree) when available — O(log n) instead of O(n).
-	// Only safe when tbl has no partition/inheritance children: updateViaIndex
-	// walks exactly one B-tree scoped to tbl's own storage, so a matching row
-	// living in a child would be silently skipped (M0119-0004 discovery,
-	// root-0025 item 5 follow-up — `.ralph/deferral_ledger.md`). With
-	// children present, fall through to the multi-table SeqScan path below,
-	// which already fans out correctly.
-	//
-	// `Key != nil` is the second precondition, and it is not cosmetic:
-	// updateViaIndex probes ONE equality key (`evalExpr(ix.Key, …)` — the same
-	// shape as indexScanOp.lookupKey's single-key branch). A planner-produced
-	// range scan (`WHERE id BETWEEN a AND b` → LowKey/HighKey, Key nil) and a
-	// composite equality probe (`Keys`, Key nil) both leave Key unset, and
-	// dereferencing it panicked the backend with a nil-pointer deref inside
-	// evalExprSlot — a crashed connection for an ordinary ranged UPDATE
-	// (M0131-S27 discovery: the forward crash E2E's post-checkpoint
-	// `UPDATE … WHERE id BETWEEN 600 AND 650`). The SeqScan path below handles
-	// every predicate shape, so falling through is correct, not a workaround;
-	// teaching updateViaIndex to drive a range/composite probe is the
-	// performance follow-up recorded in the deferral ledger.
-	if o.idxScan != nil && o.idxScan.Key != nil && len(updateScanTables) == 1 && o.plan.Tree == nil {
-		return o.updateViaIndex(rel, cols)
-	}
-
-	// Fallback: full SeqScan path (also used for a parent table with
-	// partition/inheritance children, even when tbl itself has a usable index).
-
-	// Two passes: first collect (block, slot, newRow) tuples to
-	// rewrite, then issue the writes. Doing the writes in-line during
-	// the scan would re-encounter our own newly inserted tuples on
-	// later pages — pgbench's UPDATE-then-SELECT-self pattern would
-	// loop forever. The two-pass approach trades a bit of memory for
-	// straightforward iteration semantics.
-	type pendingUpdate struct {
-		rel            storage.RelFileNode
-		blk            storage.BlockNumber
-		slot           uint16
-		cols           []catalog.Column // columns of the source relation
-		newRow         Row
-		retRow         Row            // parent-aligned row for RETURNING (nil = use newRow); M0097-0078
-		inheritColMap  []int          // parent→child col mapping; non-nil only for inherit/partition children
-		oldRow         Row            // for BEFORE UPDATE trigger firing
-		scanTbl        *catalog.Table // table the row came from (M0100-0005o: partition-child triggers)
-		beforeFired    bool           // BEFORE trigger already fired in Phase 1 (M0100-0011)
-		// childColMap maps newRow (the source relation's column order)
-		// back to the parent's, for partition routing; nil when the two
-		// orders agree. M0149-0061.
-		childColMap []int
-	}
-	pending := make([]pendingUpdate, 0, 1)
-	// M-NIGHTLY 2026-07-15 UPDATE-side follow-up: only columns this
-	// statement's SET clause actually touches need coercion — an untouched
-	// column's value came straight from storage and is already typed.
-	setCol := func(i int) bool { return i < len(o.plan.Set) && o.plan.Set[i] != nil }
-
-	for _, scanTbl := range updateScanTables {
-		scanRel := o.ctx.Catalog.RelFileNode(scanTbl)
-		scanCols := scanTbl.Columns
-		if scanTbl != tbl {
-			if err := o.ctx.acquireRelLock(scanRel, lmgr.RowExclusiveLock); err != nil {
-				return nil, err
-			}
-		}
-		captureRel := scanRel
-		captureCols := scanCols
-		isInheritChild := inheritChildOIDs != nil && inheritChildOIDs[scanTbl.OID]
-		// For inheritance children, pass nil predicate to scanMatching and apply
-		// it manually after remapping the child row to parent ordinals. M0097-0078.
-		var inheritColMap []int
-		if isInheritChild {
-			inheritColMap = buildInheritColMap(cols, captureCols)
-		}
-		scanPred := o.pred
-		if isInheritChild {
-			scanPred = nil
-		}
-		// EX1-03b: attribute the SET-clause column reads once per scanned
-		// table (plan-fixed, not row-dependent) so the per-row eval-row
-		// build below can resolve just those attributes via DetoastAttr.
-		// A declined shape (fullRow=true) keeps the exact pre-EX1-03
-		// whole-row behaviour. Skipped for inheritance children, whose
-		// SET exprs evaluate in parent column space (remapped below).
-		var setRefCols []int
-		var setRefsFullRow bool
-		if !isInheritChild {
-			setRefCols, setRefsFullRow = updateSetRefCols(o.plan.Set, len(captureCols))
-		}
-		if err := scanMatching(o.ctx, scanRel, scanTbl.OID, scanCols, scanPred, func(blk storage.BlockNumber, slot uint16, row Row) error {
-			// Clear multi-column subquery cache so each row gets a fresh evaluation.
-			clear(o.ctx.MultiAssignSubqCache)
-			evalRow, childRow := row, row
-			if isInheritChild {
-				// Detoast in the child's own column/toast-relation space
-				// BEFORE remapping to parent ordinals — same rationale as
-				// the non-inherit branch below (M0134-0129 discovery):
-				// o.pred / SET-clause exprs referencing an out-of-line
-				// column must see the real value, not a raw
-				// KindToastPointer datum.
-				detoastedChildRow := row
-				if needsDetoast(row) {
-					if dr, derr := DetoastRow(o.ctx, scanRel, scanCols, row); derr == nil {
-						detoastedChildRow = dr
-					}
-				}
-				childRow = detoastedChildRow
-				evalRow = remapChildRowToParent(detoastedChildRow, inheritColMap)
-				if o.pred != nil {
-					v, _ := evalExpr(o.pred, evalRow, o.ctx)
-					if v.IsNull() || v.Kind != KindBool || !v.BoolValue() {
-						return nil
-					}
-				}
-			}
-			var newRow, parentNewRow Row
-			if isInheritChild {
-				// Evaluate SET exprs in parent column space, then map back to child.
-				parentNewRow = make(Row, len(cols))
-				for pi := range cols {
-					if pi < len(o.plan.Set) && o.plan.Set[pi] != nil {
-						v, err := evalExpr(o.plan.Set[pi], evalRow, o.ctx)
-						if err != nil {
-							return err
-						}
-						parentNewRow[pi] = v
-					} else {
-						parentNewRow[pi] = evalRow[pi]
-					}
-				}
-				if err := coerceRowForConstraintChecks(cols, parentNewRow, setCol, o.ctx, o.plan.Pos()); err != nil {
-					return err
-				}
-				newRow = remapParentRowToChild(parentNewRow, row, cols, captureCols)
-			} else {
-				nCols := len(captureCols)
-				newRow = make(Row, nCols)
-				// SET-clause expressions are evaluated against a detoasted
-				// view of the row (lazily built on first use) so a
-				// self-reference like `SET f1 = '-'||f1||'-'` sees the real
-				// TOASTed value instead of the raw KindToastPointer datum —
-				// which previously stringified to the `?datum kind=N?`
-				// AppendValueText fallback and durably wrote that garbage
-				// back as the new column value (M0134-0129 discovery,
-				// indirect_toast.sql). Untouched columns keep passing
-				// through the RAW `row[i]` below (not detoastRow) so an
-				// unmodified out-of-line value keeps its existing TOAST
-				// pointer instead of being needlessly re-toasted — mirrors
-				// PG's behaviour of leaving an unchanged TOASTed datum alone.
-				// EX1-03b: the eval row itself is attr-lazy — only the
-				// SET-referenced attributes are resolved via DetoastAttr
-				// (siblings stay pointers); a declined SET shape falls back
-				// to whole-row detoast inside detoastUpdateEvalRow.
-				var detoastedRow Row
-				for i := range captureCols {
-					setIdx := i
-					if setIdx < len(o.plan.Set) && o.plan.Set[setIdx] != nil {
-						if detoastedRow == nil {
-							dr, derr := detoastUpdateEvalRow(o.ctx, scanRel, captureCols, row, setRefCols, setRefsFullRow)
-							if derr != nil {
-								return derr
-							}
-							detoastedRow = dr
-						}
-						v, err := evalExpr(o.plan.Set[setIdx], detoastedRow, o.ctx)
-						if err != nil {
-							return err
-						}
-						newRow[i] = v
-					} else {
-						if i < len(row) {
-							newRow[i] = row[i]
-						}
-					}
-				}
-				if err := coerceRowForConstraintChecks(captureCols, newRow, setCol, o.ctx, o.plan.Pos()); err != nil {
-					return err
-				}
-				// scanTbl==tbl or a partition child: PG requires a partition's
-				// columns to exactly mirror the partitioned table's layout (only
-				// traditional multiple-inheritance children can add/reorder
-				// columns), so newRow is already in the base table's ordinal
-				// space — no remap needed.
-				parentNewRow = newRow
-			}
-			_ = computeGeneratedColumns(captureCols, newRow)
-
-			// WITH CHECK OPTION enforcement, checked against parentNewRow (the
-			// base table's own column ordinal space that ViewCheckQual was
-			// resolved against) so it applies uniformly to the parent's own
-			// rows, partition-child rows, and inheritance-child rows alike.
-			// M0119-0004 slice-365 / root-0025 deferred item 5.
-			if o.plan.ViewCheckQual != nil {
-				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckName, parentNewRow); err != nil {
-					return err
-				}
-			}
-
-			// M0100-0011: Phase 1 EPQ for all isolation levels — wait for any
-			// in-progress xmax before processing the next row, so BEFORE trigger
-			// and subsequent-row NOTICEs interleave correctly (PG per-row order).
-			// RC: follow HOT chain after concurrent commit. RR/SSI: raise 40001.
-			writeBlk, writeSlot := blk, slot
-			// Triggers of the child, and what checks its indexes, take its own
-			// column order.
-			oldRow := cloneRow(evalRow)
-			if isInheritChild {
-				oldRow = cloneRow(childRow)
-			}
-			beforeFiredP1 := false
-			if !isInheritChild {
-				// M0131-S32.2: this EPQ loop runs INSIDE the scan callback, and
-				// epqWait refreshes ctx.Snap — the very snapshot scanMatching is
-				// using to decide which tuples to hand us. Leaking the refreshed
-				// snapshot back into the scan lets the rest of the scan see
-				// versions committed after statement start, so the SAME logical
-				// row can be handed to this callback twice (once as the old
-				// version, once as a successor written by another session) and the
-				// statement then writes BOTH — forking one logical row into two
-				// live versions (the over-application signature). Upstream keeps
-				// the scan's snapshot fixed for the whole statement and confines
-				// the EPQ re-fetch to the updating tuple
-				// (postgres/src/backend/executor/execMain.c EvalPlanQual*), so the
-				// refreshed snapshot must not outlive this loop.
-				scanSnap := o.ctx.Snap
-				for epqRetry := 0; ; epqRetry++ {
-					s, perr := o.ctx.Pool.Pin(storage.BufferTag{Rel: captureRel, Block: writeBlk})
-					if perr != nil {
-						return perr
-					}
-					s.Lock()
-					tupHdr, tErr := storage.PageGetHeapTuple(s.Page(), writeSlot)
-					noConflict := tErr != nil || !o.ctx.concurrentlyUpdated(tupHdr.Header)
-					xmax := concurrentModifierXID(tupHdr.Header, o.ctx.MultiXact)
-					s.Unlock()
-					o.ctx.Pool.Unpin(s)
-					if noConflict {
-						break
-					}
-					// Save origSnap before epqWait: epqWait refreshes ctx.Snap, so
-					// origSnap must be captured here to hold the query-start snapshot.
-					// epqFollowHOT/Chain use it to evaluate sub-plan quals (EXISTS,
-					// scalar subqueries) with the original snapshot, matching PG's
-					// EvalPlanQual semantics.
-					origSnap := o.ctx.Snap
-					if epqRetry >= epqRetryLimit(o.ctx.Tx.Isolation) {
-						return &ExecError{Code: "40001", Pos: o.plan.Pos(),
-							Message: "could not serialize access due to concurrent update"}
-					}
-					if dl, terr := epqWait(o.ctx, xmax); terr != nil {
-						terr.Pos = o.plan.Pos()
-						return terr
-					} else if dl {
-						return &ExecError{Code: "40001", Pos: o.plan.Pos(),
-							Message: "could not serialize access due to concurrent update (deadlock)"}
-					}
-					visible, _ := epqRecheckVisible(o.ctx, captureRel, writeBlk, writeSlot)
-					if visible {
-						if o.ctx.Tx.Isolation != transam.IsolationReadCommitted && o.ctx.TxnMgr != nil {
-							// RR/SSI: classify xmax authoritatively, not by snapshot
-							// membership — a committer that started after our frozen
-							// snapshot is absent from snap.InProgress (0118-0105).
-							aborted, committed := epqXmaxSettled(o.ctx, xmax)
-							if aborted {
-								break // xmax aborted; row unchanged
-							}
-							if committed {
-								// frozen snapshot is stale; serialize-fail.
-								return epqSerializationErr(o.ctx, captureRel, writeBlk, writeSlot, o.plan.Pos())
-							}
-							continue // still active; retry
-						}
-						// RC (or no manager): legacy snapshot heuristic.
-						if !o.ctx.Snap.HasInProgress(xmax) {
-							break // xmax aborted; row unchanged
-						}
-						if o.ctx.TxnMgr != nil && o.ctx.TxnMgr.HasAbortedXID(xmax) {
-							break // xmax globally aborted; row unchanged
-						}
-						continue
-					}
-					// Concurrent tx committed (visible=false via fresh RC snapshot).
-					if o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
-						// Distinguish update vs delete: chain-tail t_ctid (self or
-						// {Invalid,0}) means never-updated; a successor means UPDATE.
-						errMsg := "could not serialize access due to concurrent update"
-						if sp, perr := o.ctx.Pool.Pin(storage.BufferTag{Rel: captureRel, Block: writeBlk}); perr == nil {
-							sp.RLock()
-							if ot, gerr := storage.PageGetHeapTuple(sp.Page(), writeSlot); gerr == nil {
-								ctid := ot.Header.CTID
-								if isChainTailCTID(ctid, writeBlk, writeSlot) {
-									errMsg = "could not serialize access due to concurrent delete"
-								}
-							}
-							sp.RUnlock()
-							o.ctx.Pool.Unpin(sp)
-						}
-						return &ExecError{Code: "40001", Pos: o.plan.Pos(), Message: errMsg}
-					}
-					// RC: follow HOT chain and re-evaluate WHERE + SET.
-					if epqSlotMovedToAnotherPartition(o.ctx, captureRel, writeBlk, writeSlot) {
-						return errMovedToAnotherPartition(o.plan.Pos())
-					}
-					newBlk := writeBlk
-					newSlot, baseRow, hotFound, predOk := epqFollowHOT(o.ctx, captureRel, writeBlk, writeSlot, captureCols, o.pred, &origSnap)
-					found := predOk
-					if !found && !hotFound {
-						if cBlk, cSlot, cRow, cFound := epqFollowChain(o.ctx, captureRel, writeBlk, writeSlot, captureCols, o.pred, &origSnap); cFound {
-							newBlk, newSlot, baseRow, found = cBlk, cSlot, cRow, true
-						}
-					}
-					if !found {
-						// M0131-S32.2: the SeqScan arm's scan-phase EPQ loop had
-						// the same defect S32.1 fixed in the write-phase loops —
-						// a failed chain-follow was read as "row deleted by a
-						// concurrent tx" and the row was dropped from `pending`
-						// silently, so the statement reported `UPDATE 0` while a
-						// live successor existed. Under contention the tip is
-						// routinely owned by a writer that has not committed yet
-						// (its xmin is invisible to any snapshot), which is not a
-						// delete. PG blocks on that updater (XactLockTableWait in
-						// heap_lock_tuple, driven by ExecUpdate's TM_Updated loop)
-						// and re-fetches. Do the same: wait, refresh the RC
-						// snapshot, and re-run the loop; epqRetryLimit bounds it.
-						// epqWait already refreshes ctx.Snap on return, so the
-						// retry re-walks the chain under a snapshot that includes
-						// the writer we just waited for.
-						if pendXID, inflight := epqChainPendingWriter(o.ctx, captureRel, writeBlk, writeSlot); inflight &&
-							epqRetry < epqRetryLimit(o.ctx.Tx.Isolation) {
-							if dl, terr := epqWait(o.ctx, pendXID); terr != nil {
-								terr.Pos = o.plan.Pos()
-								return terr
-							} else if dl {
-								return &ExecError{Code: "40001", Pos: o.plan.Pos(),
-									Message: "could not serialize access due to concurrent update (deadlock)"}
-							}
-							continue
-						}
-						// M0131-S32.3: the chain tail may be a LIVE version whose
-						// writer committed after our last snapshot refresh. Both
-						// chain-follow helpers pick "the latest version" by
-						// snapshot visibility, so such a tail reads as not-found
-						// while epqChainPendingWriter (correctly) reports nobody
-						// in flight — and the row is dropped. Refresh and re-lap.
-						if epqRetry < epqRetryLimit(o.ctx.Tx.Isolation) &&
-							epqChainTailLiveButUnseen(o.ctx, captureRel, writeBlk, writeSlot) {
-							epqRefreshSnapForRetry(o.ctx)
-							continue
-						}
-						o.ctx.Snap = scanSnap
-						return nil // row genuinely deleted by concurrent tx
-					}
-					clear(o.ctx.MultiAssignSubqCache)
-					for i := range captureCols {
-						if i < len(o.plan.Set) && o.plan.Set[i] != nil {
-							v, e := evalExpr(o.plan.Set[i], baseRow, o.ctx)
-							if e != nil {
-								return e
-							}
-							newRow[i] = v
-						} else {
-							if i < len(baseRow) {
-								newRow[i] = baseRow[i]
-							}
-						}
-					}
-					if err := coerceRowForConstraintChecks(captureCols, newRow, setCol, o.ctx, o.plan.Pos()); err != nil {
-						return err
-					}
-					_ = computeGeneratedColumns(captureCols, newRow)
-					oldRow = cloneRow(baseRow)
-					writeBlk, writeSlot = newBlk, newSlot
-					continue
-				}
-				// Hand the scan back its own snapshot (see scanSnap above).
-				o.ctx.Snap = scanSnap
-				if len(scanTbl.Triggers) > 0 {
-					ret, ok, err := fireTriggersCols(o.ctx, scanTbl, "before", "update", oldRow, newRow, o.updateColumns())
-					if err != nil {
-						return err
-					}
-					if !ok {
-						return nil // RETURN NULL — skip row
-					}
-					newRow = ret
-				}
-				beforeFiredP1 = true
-			}
-
-			// Parent-aligned retRow so RETURNING exprs (parent ordinals) evaluate correctly.
-			var retRow Row
-			var storedColMap []int
-			if isInheritChild && len(o.plan.Returning) > 0 {
-				retRow = remapChildRowToParent(newRow, inheritColMap)
-				storedColMap = inheritColMap
-			}
-			pending = append(pending, pendingUpdate{
-				rel: captureRel, blk: writeBlk, slot: writeSlot, cols: captureCols,
-				newRow: newRow, retRow: retRow, inheritColMap: storedColMap, oldRow: oldRow,
-				scanTbl: scanTbl, beforeFired: beforeFiredP1, childColMap: inheritColMap,
-			})
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-	}
-	if len(pending) == 0 {
-	}
-	hotEligibleSeq := hotUpdateEligible(o.plan, o.ctx)
-	// M0118-0003 (write-path half): classify this UPDATE for the row-lock wait
-	// exactly as updateViaIndex does (key-column change → StatusUpdate, else
-	// StatusNoKeyUpdate), so a propagated FOR KEY SHARE lock blocks a key-UPDATE
-	// but not a no-key UPDATE — the same key-change signal that stamps
-	// HEAP_KEYS_UPDATED. INCLUDE and predicate columns block HOT but are not
-	// key columns, so a no-key UPDATE stays no-key here (M0148-0001c3).
-	keysChangedSeq := updateChangesIndexKeys(o.plan, o.ctx)
-	updReqStatusSeq := multixact.StatusNoKeyUpdate
-	if keysChangedSeq {
-		updReqStatusSeq = multixact.StatusUpdate
-	}
-	fksToRecheckSeq := o.childFKsToRecheck()
-	for _, pu := range pending {
-		if err := o.reach(pu.scanTbl, &o.retRows); err != nil {
-			return nil, err
-		}
-		// Honour a row lock propagated forward onto this live version by
-		// heap_lock_updated_tuple before writing: wait for every still-active
-		// conflicting foreign holder. A lock-only xmax does not relocate the
-		// row, so pu.blk/pu.slot stay valid.
-		puWaitRel := pu.rel
-		if puWaitRel == (storage.RelFileNode{}) {
-			puWaitRel = rel
-		}
-		if err := waitForConflictingRowLock(o.ctx, puWaitRel, pu.blk, pu.slot, updReqStatusSeq, o.plan.Pos()); err != nil {
-			return nil, err
-		}
-		// Fire BEFORE UPDATE triggers (e.g. RAISE NOTICE) before writing.
-		// M0100-0005o: when the row came from a partition/inheritance child,
-		// fire that child's triggers — partition-key-update-1.spec defines
-		// `footrg_mod_a` on `footrg1`, not on the parent `footrg`.
-		scanTblForTrig := pu.scanTbl
-		if scanTblForTrig == nil {
-			scanTblForTrig = tbl
-		}
-		if !pu.beforeFired && len(scanTblForTrig.Triggers) > 0 {
-			retRow, ok, err := fireTriggersCols(o.ctx, scanTblForTrig, "before", "update", pu.oldRow, pu.newRow, o.updateColumns())
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue // RETURN NULL — skip this row
-			}
-			pu.newRow = retRow
-			if pu.retRow != nil {
-				pu.retRow = inParentOrder(pu.newRow, pu.inheritColMap)
-			}
-		}
-		// RI_FKey_check: the new FK key value must reference an existing parent
-		// row (after BEFORE triggers may have rewritten it). M0118-0008.
-		if err := o.recheckChildFKs(fksToRecheckSeq, pu.newRow, pu.scanTbl); err != nil {
-			return nil, err
-		}
-		puRel := pu.rel
-		if puRel == (storage.RelFileNode{}) {
-			puRel = rel
-		}
-		puCols := pu.cols
-		if puCols == nil {
-			puCols = cols
-		}
-		// NOT NULL / CHECK / domain constraint enforcement on the finalized
-		// new row, before attempting either write path below (M0122-0005
-		// follow-up — UPDATE previously enforced none of these). Checked here
-		// — rather than only in the "!used" non-HOT branch further down — so
-		// a HOT update (which never reaches that branch) cannot bypass it.
-		toForeign := false
-		if o.route != nil {
-			routeRow := pu.newRow
-			if pu.childColMap != nil {
-				routeRow = remapChildRowToParent(pu.newRow, pu.childColMap)
-			}
-			dest, err := o.destination(routeRow)
-			if err != nil {
-				return nil, err
-			}
-			toForeign = dest != nil
-		}
-		if !toForeign {
-			chkTblSeq := pu.scanTbl
-			if chkTblSeq == nil {
-				chkTblSeq = tbl
-			}
-			if cerr := checkRowConstraintsForWrite(o.ctx, chkTblSeq, puCols, pu.newRow); cerr != nil {
-				return nil, cerr
-			}
-		}
-		used := false
-		if hotEligibleSeq && puRel == rel {
-			var err error
-			var hotSlot uint16
-			used, err = tryApplyHOTUpdateOut(o.ctx, rel, cols, pu.blk, pu.slot, pu.newRow, &hotSlot)
-			if err != nil {
-				return nil, err
-			}
-			if used {
-				o.retTID, o.hasRetTID = storage.ItemPointer{Block: pu.blk, Offset: hotSlot}, true
-			}
-		}
-		epqSkipSeq := false
-		movedAway := false
-		var movedTo *catalog.Table // the partition, if it is another one
-		if !used {
-			// EvalPlanQual retry loop (M0098-0004).
-			epqDoUpdateSeq := false // abort-confirmed bypass flag
-			for epqRetry := 0; ; epqRetry++ {
-				s, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: puRel, Block: pu.blk})
-				if err != nil {
-					return nil, err
-				}
-				s.Lock()
-				oldTup, oldGerr := storage.PageGetHeapTuple(s.Page(), pu.slot)
-				// M0131-S32.1 TM_SelfModified guard. After an EPQ chain-follow two
-				// pending entries of the SAME statement can converge on one physical
-				// tuple. isConcurrentlyUpdated deliberately ignores our OWN xmax, so
-				// without this the second entry re-stamps a tuple we already killed
-				// and inserts a SECOND new version — leaving two live rows for one
-				// logical row (the pgbench_branches "~10x over-applied" signature).
-				// Upstream heap_update returns TM_SelfModified for a tuple this
-				// command already updated and ExecUpdate skips the row
-				// (postgres/src/backend/executor/nodeModifyTable.c).
-				//
-				// M-NIGHTLY AI-20260813-005117-012: shares isSelfModifiedWrite
-				// with the index-scan twin above so the pair cannot diverge.
-				if oldGerr == nil && o.ctx.isSelfModifiedWrite(oldTup.Header) {
-					s.Unlock()
-					o.ctx.Pool.Unpin(s)
-					epqSkipSeq = true
-					break
-				}
-				if !epqDoUpdateSeq && oldGerr == nil && o.ctx.concurrentlyUpdated(oldTup.Header) {
-					xmax := concurrentModifierXID(oldTup.Header, o.ctx.MultiXact)
-					s.Unlock()
-					o.ctx.Pool.Unpin(s)
-					if epqRetry >= epqRetryLimit(o.ctx.Tx.Isolation) {
-						return nil, &ExecError{
-							Code:    "40001",
-							Pos:     o.plan.Pos(),
-							Message: "could not serialize access due to concurrent update",
-						}
-					}
-					if dl, terr := epqWait(o.ctx, xmax); terr != nil {
-						terr.Pos = o.plan.Pos()
-						return nil, terr
-					} else if dl {
-						return nil, &ExecError{
-							Code:    "40001",
-							Pos:     o.plan.Pos(),
-							Message: "could not serialize access due to concurrent update (deadlock)",
-						}
-					}
-					// M0100-0004: EPQ chain-following for RC; 40001 for RR.
-					visible, _ := epqRecheckVisible(o.ctx, puRel, pu.blk, pu.slot)
-					if visible {
-						if o.ctx.Tx.Isolation != transam.IsolationReadCommitted && o.ctx.TxnMgr != nil {
-							// RR/SSI: classify xmax authoritatively, not by snapshot membership —
-							// a committer that started after our frozen snapshot is absent from
-							// snap.InProgress (0118-0105).
-							aborted, committed := epqXmaxSettled(o.ctx, xmax)
-							if aborted {
-								epqDoUpdateSeq = true
-								continue // bypass EPQ on next iter; update code executes
-							}
-							if committed {
-								return nil, epqSerializationErr(o.ctx, puRel, pu.blk, pu.slot, o.plan.Pos())
-							}
-							continue // still active; retry
-						}
-						// RC (or no manager): legacy snapshot heuristic.
-						if !o.ctx.Snap.HasInProgress(xmax) {
-							epqDoUpdateSeq = true
-							continue // bypass EPQ on next iter; update code executes
-						}
-						if o.ctx.TxnMgr != nil && o.ctx.TxnMgr.HasAbortedXID(xmax) {
-							epqDoUpdateSeq = true
-							continue // bypass EPQ on next iter; update code executes
-						}
-						continue
-					}
-					// Concurrent tx committed — row was updated or deleted.
-					if o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
-						// Distinguish UPDATE vs DELETE: chain-tail t_ctid (self or
-						// {Invalid,0}) means never-updated; a successor means UPDATE.
-						errMsg := "could not serialize access due to concurrent update"
-						if sp, perr := o.ctx.Pool.Pin(storage.BufferTag{Rel: puRel, Block: pu.blk}); perr == nil {
-							sp.RLock()
-							if ot, gerr := storage.PageGetHeapTuple(sp.Page(), pu.slot); gerr == nil {
-								ctid := ot.Header.CTID
-								if isChainTailCTID(ctid, pu.blk, pu.slot) {
-									errMsg = "could not serialize access due to concurrent delete"
-								}
-							}
-							sp.RUnlock()
-							o.ctx.Pool.Unpin(sp)
-						}
-						return nil, &ExecError{Code: "40001", Pos: o.plan.Pos(),
-							Message: errMsg}
-					}
-					// RC: follow HOT chain and re-evaluate WHERE + SET.
-					// Cross-partition UPDATE sentinel check (see comment in the
-					// idxScan EPQ branch).
-					if epqSlotMovedToAnotherPartition(o.ctx, puRel, pu.blk, pu.slot) {
-						return nil, errMovedToAnotherPartition(o.plan.Pos())
-					}
-					newBlk := pu.blk
-					newSlot, baseRow, hotFound, predOk := epqFollowHOT(o.ctx, puRel, pu.blk, pu.slot, puCols, o.pred, nil)
-					chainFound := predOk
-					if !chainFound && !hotFound {
-						// Non-HOT cross-page chain (M0100-0005z): updates that
-						// land on a different page leave no HeapHotUpdated bit;
-						// followHOTChain terminates immediately. Walk the raw
-						// t_ctid chain instead.
-						if cBlk, cSlot, cRow, cFound := epqFollowChain(o.ctx, puRel, pu.blk, pu.slot, puCols, o.pred, nil); cFound {
-							newBlk, newSlot, baseRow, chainFound = cBlk, cSlot, cRow, true
-						}
-					}
-					if !chainFound {
-						// M0131-S32.1: not-found does NOT mean the row is gone.
-						// If the chain tip belongs to a transaction still in
-						// flight, PG's ExecUpdate would block on it and re-fetch
-						// (nodeModifyTable.c) — skipping here silently DROPS this
-						// statement's write while still reporting `UPDATE 1`.
-						// Wait for that writer and re-run the EPQ loop; the RC
-						// budget (maxEPQRetriesRC) bounds a pathological lap.
-						if pendXID, pending := epqChainPendingWriter(o.ctx, puRel, pu.blk, pu.slot); pending &&
-							epqRetry < epqRetryLimit(o.ctx.Tx.Isolation) {
-							if dl, terr := epqWait(o.ctx, pendXID); terr != nil {
-								terr.Pos = o.plan.Pos()
-								return nil, terr
-							} else if dl {
-								return nil, &ExecError{
-									Code:    "40001",
-									Pos:     o.plan.Pos(),
-									Message: "could not serialize access due to concurrent update (deadlock)",
-								}
-							}
-							if o.ctx.Tx.Isolation == transam.IsolationReadCommitted && o.ctx.TxnMgr != nil {
-								if newSnap, snapErr := o.ctx.TxnMgr.SnapshotFor(o.ctx.Tx); snapErr == nil {
-									o.ctx.Snap = newSnap
-								}
-							}
-							continue
-						}
-						// M0131-S32.3: see the index-arm site above — a tail that
-						// is live but committed after our last snapshot refresh
-						// must be re-lapped, not skipped.
-						if epqRetry < epqRetryLimit(o.ctx.Tx.Isolation) &&
-							epqChainTailLiveButUnseen(o.ctx, puRel, pu.blk, pu.slot) {
-							epqRefreshSnapForRetry(o.ctx)
-							continue
-						}
-						epqSkipSeq = true
-						break
-					}
-					// Re-bind SET expressions against the latest row.
-					clear(o.ctx.MultiAssignSubqCache)
-					for i := range puCols {
-						setIdx := i
-						if setIdx < len(o.plan.Set) && o.plan.Set[setIdx] != nil {
-							v, e := evalExpr(o.plan.Set[setIdx], baseRow, o.ctx)
-							if e != nil {
-								return nil, e
-							}
-							pu.newRow[i] = v
-						} else {
-							if i < len(baseRow) {
-								pu.newRow[i] = baseRow[i]
-							}
-						}
-					}
-					if err := coerceRowForConstraintChecks(puCols, pu.newRow, setCol, o.ctx, o.plan.Pos()); err != nil {
-						return nil, err
-					}
-					_ = computeGeneratedColumns(puCols, pu.newRow)
-					// M0100-0005aa: refresh OLD with the EPQ-refetched row so any
-					// BEFORE DELETE trigger fired later (cross-partition move) sees
-					// the concurrent updater's changes — partition-key-update-4.spec
-					// perm 2's BEFORE DELETE trigger reads OLD.b and inserts it into
-					// triglog; without the refresh OLD still reflects the row as it
-					// looked at scan-time, before s2's update2.
-					pu.oldRow = cloneRow(baseRow)
-					// Refresh the parent-aligned retRow so RETURNING reflects the
-					// EPQ-rechecked values rather than the stale scan-time snapshot.
-					if pu.retRow != nil && pu.inheritColMap != nil {
-						pu.retRow = remapChildRowToParent(pu.newRow, pu.inheritColMap)
-					}
-					pu.blk = newBlk
-					pu.slot = newSlot
-					continue // re-run loop to stamp xmax on new slot
-				}
-				var oldTupleBytes []byte
-				if oldGerr == nil {
-					oldTupleBytes, _ = oldTup.MarshalBinary()
-				}
-				// For partition key UPDATE: route new row to correct partition.
-				// Compute the destination FIRST so we know whether to stamp
-				// the moved-partition sentinel on the old slot.
-				targetWriteRel := puRel
-				targetWriteCols := puCols
-				var destPart, foreignDest *catalog.Table
-				var foreignRow Row
-				isCrossPartitionMove := false
-				if imW, ok := o.ctx.Catalog.(*catalog.InMemory); ok && len(tbl.PartitionKey) > 0 {
-					// Route on the parent-ordered row; a moved row is
-					// written in the destination's own column order
-					// (ExecCrossPartitionUpdate's tuple conversion).
-					// M0149-0061.
-					routeRow := pu.newRow
-					if pu.childColMap != nil {
-						routeRow = remapChildRowToParent(pu.newRow, pu.childColMap)
-					}
-					var routeErr error
-					destPart, routeErr = routeToAnyPartition(tbl, routeRow, imW, o.ctx)
-					if destPart != nil && destPart.ForeignServerName != "" {
-						if routeErr = o.tree.checkRoute(destPart); routeErr == nil {
-							foreignDest, foreignRow = destPart, routeRow
-							destPart, isCrossPartitionMove = nil, true
-						}
-					}
-					if routeErr != nil {
-						s.Unlock()
-						o.ctx.Pool.Unpin(s)
-						return nil, routeErr
-					}
-					if destPart != nil {
-						destRel := o.ctx.Catalog.RelFileNode(destPart)
-						if destRel != puRel {
-							isCrossPartitionMove = true
-							pu.newRow = remapRowForPartition(cols, destPart.Columns, routeRow)
-						}
-						targetWriteRel = destRel
-						targetWriteCols = destPart.Columns
-						_ = computeGeneratedColumns(destPart.Columns, pu.newRow)
-						if isCrossPartitionMove && len(o.plan.Returning) > 0 {
-							movedTo = destPart
-							pu.retRow = remapRowForPartition(destPart.Columns, cols, pu.newRow)
-						}
-					}
-				}
-				// M0100-0005aa: cross-partition UPDATE = DELETE + INSERT internally,
-				// so BEFORE DELETE triggers on the source partition must fire
-				// (matches upstream ExecCrossPartitionUpdate -> ExecDelete).
-				// partition-key-update-4.spec perm 2 has a BEFORE DELETE on the
-				// source leaf footrg1 that records OLD into triglog.  Fires AFTER
-				// the EPQ refetch so OLD reflects the concurrent updater's
-				// committed changes.
-				if isCrossPartitionMove && pu.scanTbl != nil && len(pu.scanTbl.Triggers) > 0 {
-					_, ok, err := fireTriggers(o.ctx, pu.scanTbl, "before", "delete", pu.oldRow, nil)
-					if err != nil {
-						s.Unlock()
-						o.ctx.Pool.Unpin(s)
-						return nil, err
-					}
-					if !ok {
-						// RETURN NULL — suppress the row.
-						s.Unlock()
-						o.ctx.Pool.Unpin(s)
-						epqSkipSeq = true
-						break
-					}
-				}
-				var stampErr error
-				if isCrossPartitionMove {
-					stampErr = stampMovedPartitionOldTuple(o.ctx, s.Page(), pu.slot)
-				} else if oldHdrTup, herr := storage.PageGetHeapTuple(s.Page(), pu.slot); herr == nil {
-					// Preserve a pre-existing non-conflicting foreign locker into a
-					// {updater + survivors} multi (M0118-0004 producer). Non-HOT
-					// UPDATE is key-changing in goopg, so keysUpdated=true.
-					stampErr = stampUpdaterXmaxNonHOT(o.ctx, s.Page(), pu.slot, oldHdrTup.Header, keysChangedSeq)
-				} else {
-					stampErr = storage.PageSetHeapTupleXmax(s.Page(), pu.slot, effectiveWriterXID(o.ctx))
-					if stampErr == nil {
-						// M0129-S8.3: stamp cmax on the fallback path.
-						stampErr = storage.PageSetHeapTupleCmax(s.Page(), pu.slot, o.ctx.GetCurrentCommandId(true), false)
-					}
-				}
-				if stampErr != nil {
-					s.Unlock()
-					o.ctx.Pool.Unpin(s)
-					if errors.Is(stampErr, storage.ErrUnsupportedItem) {
-						continue
-					}
-					return nil, stampErr
-				}
-				derr := markHeapDeleteDirtyAndClearVM(o.ctx, s, puRel, pu.blk, pu.slot, effectiveWriterXID(o.ctx), oldTupleBytes)
-				s.Unlock()
-				o.ctx.Pool.Unpin(s)
-				if derr != nil {
-					return nil, derr
-				}
-				if foreignDest != nil {
-					if err := o.route.insert(foreignDest, foreignRow, o.storedForeign(foreignDest, inParentOrder(pu.oldRow, pu.childColMap), nil)); err != nil {
-						return nil, err
-					}
-					movedAway = true
-					break
-				}
-				// Check unique constraints on the new row AFTER stamping xmax on the
-				// old tuple (so isLiveForUniqueCheck treats the old version as dead).
-				// Skip indexes whose key columns are unchanged: a no-key-change UPDATE
-				// cannot violate its own uniqueness, and probing would spuriously flag a
-				// concurrently-updated sibling version of the same key as a live duplicate
-				// (pgbench TPC-B UPDATE pgbench_tellers contention). Cross-partition moves
-				// force a full probe against the destination relation.
-				{
-					chkTbl := pu.scanTbl
-					if chkTbl == nil {
-						chkTbl = tbl
-					}
-					if destPart != nil {
-						chkTbl = destPart
-					}
-					if uerr := checkUniqueIndexesForUpdate(o.ctx, chkTbl, targetWriteCols, pu.oldRow, pu.newRow, isCrossPartitionMove, o.plan.Pos()); uerr != nil {
-						return nil, uerr
-					}
-				}
-				// M0100-0005t: capture the new ItemPointer so we can maintain the
-				// destination partition's unique/PK indexes after a cross-partition
-				// (or in-place partition) UPDATE.  Without this, ON CONFLICT
-				// arbiters and the runtime unique-constraint check both miss the
-				// freshly-moved row on the destination leaf.
-				newPtr, werr := writeHeapRowReturning(o.ctx, targetWriteRel, targetWriteCols, pu.newRow)
-				if werr != nil {
-					return nil, werr
-				}
-				o.retTID, o.hasRetTID = newPtr, true
-				if destPart != nil {
-					if err := maintainUniqueIndexesForInsert(o.ctx, destPart, targetWriteCols, pu.newRow, newPtr); err != nil {
-						return nil, err
-					}
-				} else if pu.scanTbl != nil {
-					// Non-partition in-place UPDATE: maintain unique/PK btree entries for
-					// the new row version. Enables ON CONFLICT arbiters and unique-constraint
-					// checks to find the live committed row after a concurrent UPDATE.
-					if err := maintainUniqueIndexesForInsert(o.ctx, pu.scanTbl, targetWriteCols, pu.newRow, newPtr); err != nil {
-						return nil, err
-					}
-				}
-				// M0100-0005z: link the old tuple to the new version via t_ctid
-				// for in-place (non-cross-partition) updates so EPQ chain
-				// followers can locate the latest version. Cross-partition
-				// moves stamp a sentinel into t_ctid above and must not be
-				// overwritten here.
-				if !isCrossPartitionMove {
-					if cerr := stampOldCtid(o.ctx, puRel, pu.blk, pu.slot, newPtr); cerr != nil {
-						return nil, cerr
-					}
-				}
-				break // success — exit epq retry loop
-			} // end epq retry loop
-		} // end if !used
-		if !epqSkipSeq {
-			// M0104-0007: SSI write-path hook on the prior live slot of the
-			// updated tuple. Covers both HOT-update (in-place new version,
-			// xmax stamped on old) and non-HOT (xmax stamp + writeHeapRow)
-			// paths — the rw-conflict target is the SLOT that any concurrent
-			// SERIALIZABLE reader would have predicate-locked.
-			if serr := ssiRecordTupleWrite(o.ctx, puRel, pu.blk, pu.slot); serr != nil {
-				return nil, serr
-			}
-			if movedAway {
-				// The router counts the row, if a trigger did not drop it, and
-				// has it for RETURNING.
-				if err := queueAfterRowTriggers(o.ctx, pu.scanTbl, "delete", pu.oldRow, nil, nil); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			// AFTER UPDATE triggers (M0097-0140), queued to the end of the query
-			// (M0146-0076).
-			scanTblForAfterTrig := pu.scanTbl
-			if scanTblForAfterTrig == nil {
-				scanTblForAfterTrig = tbl
-			}
-			if len(scanTblForAfterTrig.Triggers) > 0 {
-				if err := queueAfterRowTriggers(o.ctx, scanTblForAfterTrig, "update", pu.oldRow, pu.newRow, o.updateColumns()); err != nil {
-					return nil, err
-				}
-			}
-			o.retFrom, o.retOldTID = pu.scanTbl, storage.ItemPointer{Block: pu.blk, Offset: pu.slot}
-			if movedTo != nil {
-				o.retFrom = movedTo
-			}
-			// Use parent-aligned retRow for RETURNING when available (inheritance
-			// children store a remapped row so RETURNING exprs work correctly). M0097-0078.
-			if pu.retRow != nil {
-				if err := o.appendUpdateRetRow(inParentOrder(pu.oldRow, pu.childColMap), pu.retRow); err != nil {
-					return nil, err
-				}
-			} else {
-				if err := o.appendUpdateRetRow(pu.oldRow, pu.newRow); err != nil {
-					return nil, err
-				}
-			}
-			o.syncPgClassRelStats(pu.newRow) // M0146-0064
-			o.rowsAffected++
-		}
-	}
-	n, err := o.end(&o.retRows)
+	n, err := o.end()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	o.rowsAffected += n
-	// M0100-0005: yield first RETURNING row inline.
-	if o.retIdx < len(o.retRows) {
-		row := o.retRows[o.retIdx]
-		o.retIdx++
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	return nil, EOF
+	return nil
 }
 
 // deleteOp scans the target relation and stamps xmax on visible
@@ -7495,39 +4917,35 @@ type deleteOp struct {
 	pred         optimizer.Expr
 	ctx          *Context
 	rowsAffected int64
-	done         bool
-	idxScan      *optimizer.IndexScan
-	retRows      []Row
-	retIdx       int
+	returned
 	// retTID is the TID RETURNING's `ctid` reads: the tuple just written
 	// (INSERT/UPDATE) or just deleted (DELETE). Set right before the row's
 	// RETURNING evaluation, which consumes it. M0149-0001h1a84.
 	retTID    storage.ItemPointer
 	hasRetTID bool
 	foreignParts
+
+	merge *mergeRow // set if this is an action of a MERGE
 }
 
 // RowsAffected satisfies executor.RowCounter.
 func (o *deleteOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newDeleteOp(p *optimizer.Delete) (*deleteOp, error) {
-	scan, pred, idxScan, err := extractScan(p.Child)
+	if p.Table.View != nil || p.Tree != nil {
+		return &deleteOp{plan: p}, nil
+	}
+	scan, pred, _, err := extractScan(p.Child)
 	if err != nil {
 		return nil, err
 	}
-	return &deleteOp{plan: p, scan: scan, pred: pred, idxScan: idxScan}, nil
+	return &deleteOp{plan: p, scan: scan, pred: pred}, nil
 }
 
 // tryPgClassCatalogDelete handles `DELETE FROM pg_class WHERE { relname = '<rel>'
-// | oid = <n> }` as a transaction-deferred table drop (intra-grant-inplace perm
-// 10). PostgreSQL's heap_delete on the pg_class tuple stamps its delete xmax and
-// keeps the row visible until the deleting transaction commits; a concurrent
-// rowmark or in-place updater waits on that xmax, then finds the tuple gone once
-// the delete commits. goopg has no pg_class heap, so we record the deleting
-// transaction's writer XID as the pg_class delete xmax (a concurrent
-// SELECT … FOR UPDATE waits on it via waitTablePendingDrop) and defer the actual
-// catalog removal to COMMIT (the relation stays visible to other sessions until
-// then). Returns handled=true when the delete targeted pg_class and was applied
+// | oid = <n> }` as a drop of the table (intra-grant-inplace perm
+// 10). A concurrent SELECT … FOR UPDATE of the row waits for the transaction
+// (waitTablePendingDrop). Returns handled=true when the delete targeted pg_class and was applied
 // (or matched no live relation); false to fall through to the generic delete.
 // Design 0118-0117.
 func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
@@ -7538,9 +4956,8 @@ func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	// Deferral requires an explicit transaction block — outside one (autocommit)
-	// no spec exercises this, so fall through to the generic (no-op) path rather
-	// than dropping the relation out from under the virtual catalog.
+	// Outside a transaction block, fall through to the generic (no-op) path
+	// rather than dropping the relation out from under the virtual catalog.
 	bsess, isBasic := o.ctx.Session.(*BasicSession)
 	if !isBasic || !bsess.InExplicitTransaction() {
 		return false, nil
@@ -7552,21 +4969,18 @@ func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
 		// the generic heap scan against the virtual catalog.
 		return true, nil
 	}
-	tbl, found := im.LookupTableByOID(oid)
+	tbl, found := im.LookupTableByOID(oid, ctxSeqDBOid(o.ctx))
 	if !found || tbl == nil {
 		return true, nil // already gone → 0 rows affected
 	}
-	if err := o.ctx.MaterializeWriterXID(); err != nil {
+	done := recordCatalogChanges(o.ctx, false)
+	err := (&ddlOp{ctx: o.ctx}).dropTableByRef(parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}, tbl)
+	if conflict := done(); err == nil {
+		err = conflict
+	}
+	if err != nil {
 		return false, err
 	}
-	// Record the pg_class delete xmax BEFORE deferring so a concurrent rowmark
-	// that records itself and then waits (waitTablePendingDrop) observes our XID.
-	im.SetTablePendingDropXID(tbl.OID, uint32(o.ctx.Tx.XID))
-	bsess.AddPendingTableDrop(PendingTableDrop{
-		Name:           parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name},
-		Table:          tbl,
-		SavepointDepth: bsess.SavepointDepth(),
-	})
 	o.rowsAffected++
 	return true, nil
 }
@@ -7603,7 +5017,7 @@ func (o *deleteOp) pgClassDeleteTargetOID() (uint32, bool) {
 		}
 	case "relname":
 		if name := d.StringValue(); name != "" {
-			if tbl, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Name: name}); ok && tbl != nil {
+			if tbl, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Name: name}, ctxSeqDBOid(o.ctx)); ok && tbl != nil {
 				return tbl.OID, true
 			}
 		}
@@ -7612,12 +5026,6 @@ func (o *deleteOp) pgClassDeleteTargetOID() (uint32, bool) {
 }
 
 func (o *deleteOp) Schema() optimizer.Schema { return o.plan.ReturningSchema }
-
-// appendDeleteRetRow evaluates RETURNING expressions against the old row
-// (before deletion) and appends to o.retRows (M0100-0005).
-func (o *deleteOp) appendDeleteRetRow(oldRow Row) error {
-	return o.appendDeleteRetRowWithUsing(oldRow, nil)
-}
 
 // appendDeleteRetRowWithUsing is the DELETE … USING variant (M0097-0076):
 // RETURNING expressions may reference columns from joined USING tables.
@@ -7642,8 +5050,7 @@ func (o *deleteOp) appendDeleteRetRowWithUsing(oldRow Row, usingPortion Row) err
 	if err != nil {
 		return err
 	}
-	o.retRows = append(o.retRows, retRow)
-	return nil
+	return o.add(retRow)
 }
 
 func (o *deleteOp) Open(ctx *Context) error {
@@ -7654,7 +5061,7 @@ func (o *deleteOp) Open(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "Delete requires storage handles in Context"}
 	}
 	o.ctx = ctx
-	if !dmlPrivilegePermitted(ctx, o.plan.Table, "DELETE") {
+	if !ctx.permsChecked && !dmlPrivilegePermitted(ctx, o.plan.Table, "DELETE") {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
 	if o.plan.Tree == nil {
@@ -7694,37 +5101,21 @@ func (o *deleteOp) Close() error {
 // once every row is processed (fireBSTriggers / fireASTriggers,
 // nodeModifyTable.c; M0146-0076). They fire even when no row matches.
 func (o *deleteOp) Next() (TupleSlot, error) {
-	if o.done || len(o.plan.Table.Triggers) == 0 {
-		return o.next()
-	}
-	if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "delete", nil); err != nil {
-		return nil, err
-	}
-	slot, err := o.next()
-	if err != nil && err != EOF {
-		return slot, err
-	}
-	if qerr := queueAfterStatementTriggers(o.ctx, o.plan.Table, "delete", nil); qerr != nil {
-		return nil, qerr
-	}
-	return slot, err
+	return o.nextReturned(o.plan.ReturningSchema, func() error {
+		if len(o.plan.Table.Triggers) == 0 {
+			return o.deleteRows()
+		}
+		if err := fireBeforeStatementTriggers(o.ctx, o.plan.Table, "delete", nil); err != nil {
+			return err
+		}
+		if err := o.deleteRows(); err != nil {
+			return err
+		}
+		return queueAfterStatementTriggers(o.ctx, o.plan.Table, "delete", nil)
+	})
 }
 
-func (o *deleteOp) next() (TupleSlot, error) {
-	if o.done {
-		// Subsequent calls: iterate RETURNING rows (M0100-0005).
-		if o.retIdx >= len(o.retRows) {
-			return nil, EOF
-		}
-		row := o.retRows[o.retIdx]
-		o.retIdx++
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	// DELETE … USING: nested-loop cross-product path. M0097-0076.
-	if len(o.plan.UsingScans) > 0 {
-		return o.deleteWithUsing()
-	}
-	o.done = true
+func (o *deleteOp) deleteRows() error {
 	// intra-grant-inplace perm 10: `DELETE FROM pg_class WHERE relname = '<rel>'`
 	// is a virtual-catalog tuple delete. goopg serves pg_class from the virtual
 	// builder (no heap), so the generic scan below would match nothing; handle it
@@ -7732,427 +5123,25 @@ func (o *deleteOp) next() (TupleSlot, error) {
 	// xmax a concurrent rowmark (SELECT … FROM pg_class … FOR UPDATE) waits on.
 	// Design 0118-0117.
 	if handled, herr := o.tryPgClassCatalogDelete(); herr != nil {
-		return nil, herr
+		return herr
 	} else if handled {
-		return nil, EOF
+		return nil
 	}
 	// M0093: DELETE is unconditionally a write — materialise the
 	// transaction's XID before the scan so foreign-lock checks see
 	// the real XID.
 	if err := o.ctx.MaterializeWriterXID(); err != nil {
-		return nil, err
+		return err
 	}
-	tbl := o.plan.Table
-	rel := o.ctx.Catalog.RelFileNode(tbl)
-
-	type victim struct {
-		rel         storage.RelFileNode
-		blk         storage.BlockNumber
-		slot        uint16
-		row         Row
-		retRow      Row              // parent-aligned row for RETURNING (nil = use row); M0097-0078
-		cols        []catalog.Column // for EPQ chain-following (M0100-0004)
-		scanTbl     *catalog.Table   // table the row came from (M0100-0005o: partition-child triggers)
-		beforeFired bool             // BEFORE trigger already fired in Phase 1 (M0100-0011)
+	if err := o.deleteLocal(); err != nil {
+		return err
 	}
-	// Collect victims from parent + partition/inheritance children. M0096-0013.
-	// For inheritance children, remap rows to parent ordinals for predicate/RETURNING. M0097-0078.
-	var victims []victim
-	scanTables := []*catalog.Table{tbl}
-	var delInheritChildOIDs map[uint32]bool
-	// DELETE FROM ONLY skips inheritance/partition children entirely — see
-	// updateOp.Next's identical gate. M0134-0005ao.
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && !o.plan.Only {
-		delLeaves := collectDMLPartitionLeaves(im, tbl.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(tbl.DBOid))
-		scanTables = append(scanTables, delLeaves...)
-		// A partition laid out in a different column order takes the
-		// inheritance child's remap, as in updateOp.Next (M0149-0061).
-		for _, leaf := range delLeaves {
-			if !partitionColOrderMatches(tbl.Columns, leaf.Columns) {
-				if delInheritChildOIDs == nil {
-					delInheritChildOIDs = map[uint32]bool{}
-				}
-				delInheritChildOIDs[leaf.OID] = true
-			}
-		}
-		// Drop other-session temp inheritance children (RELATION_IS_OTHER_TEMP).
-		// Design 0118-0036 (M0118-0008 inherit-temp).
-		delInheritChildren := catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), sessionTempOwner(o.ctx))
-		scanTables = append(scanTables, delInheritChildren...)
-		if len(delInheritChildren) > 0 {
-			if delInheritChildOIDs == nil {
-				delInheritChildOIDs = make(map[uint32]bool, len(delInheritChildren))
-			}
-			for _, ic := range delInheritChildren {
-				delInheritChildOIDs[ic.OID] = true
-			}
-		}
-	}
-	scanTables = o.tree.locals(scanTables)
-	if err := refuseForeignTarget(o.ctx, optimizer.ForeignDeleteRefused, scanTables...); err != nil {
-		return nil, err
-	}
-	if err := o.tree.read(); err != nil {
-		return nil, err
-	}
-	for _, scanTbl := range scanTables {
-		scanRel := o.ctx.Catalog.RelFileNode(scanTbl)
-		if scanTbl != tbl {
-			if err := o.ctx.acquireRelLock(scanRel, lmgr.RowExclusiveLock); err != nil {
-				return nil, err
-			}
-		}
-		captureRel := scanRel // capture for closure
-		captureCols := scanTbl.Columns
-		captureTbl := scanTbl
-		isDelInheritChild := delInheritChildOIDs != nil && delInheritChildOIDs[scanTbl.OID]
-		var delInheritColMap []int
-		if isDelInheritChild {
-			delInheritColMap = buildInheritColMap(tbl.Columns, captureCols)
-		}
-		delScanPred := o.pred
-		if isDelInheritChild {
-			delScanPred = nil // apply predicate manually after row remapping
-		}
-		if err := scanMatching(o.ctx, scanRel, scanTbl.OID, scanTbl.Columns, delScanPred, func(blk storage.BlockNumber, slot uint16, row Row) error {
-			var retRow Row
-			if isDelInheritChild {
-				parentAligned := remapChildRowToParent(row, delInheritColMap)
-				if o.pred != nil {
-					v, _ := evalExpr(o.pred, parentAligned, o.ctx)
-					if v.IsNull() || v.Kind != KindBool || !v.BoolValue() {
-						return nil
-					}
-				}
-				if len(o.plan.Returning) > 0 {
-					retRow = parentAligned
-				}
-			}
-			// M0100-0011: Phase 1 inline EPQ for RC non-inheritance rows.
-			// Wait for any in-progress xmax BEFORE scanMatching processes the
-			// next row, so WHERE NOTICEs and trigger NOTICEs interleave per PG's
-			// per-row scan semantics (key-a EPQ → key-b scan, not key-b before
-			// key-a's EPQ wait).
-			// M0100-0011: Phase 1 EPQ for all isolation levels — same rationale
-			// as updateOp Phase 1: block on in-progress xmax before processing
-			// the next row so BEFORE trigger + subsequent NOTICEs stay in order.
-			deleteBlk, deleteSlot, deleteRow := blk, slot, row
-			beforeFiredDel := false
-			if !isDelInheritChild {
-				for epqRetry := 0; ; epqRetry++ {
-					s, perr := o.ctx.Pool.Pin(storage.BufferTag{Rel: captureRel, Block: deleteBlk})
-					if perr != nil {
-						return perr
-					}
-					s.Lock()
-					tupHdr, tErr := storage.PageGetHeapTuple(s.Page(), deleteSlot)
-					noConflict := tErr != nil || !o.ctx.concurrentlyUpdated(tupHdr.Header)
-					xmax := concurrentModifierXID(tupHdr.Header, o.ctx.MultiXact)
-					s.Unlock()
-					o.ctx.Pool.Unpin(s)
-					if noConflict {
-						break
-					}
-					if epqRetry >= epqRetryLimit(o.ctx.Tx.Isolation) {
-						return &ExecError{Code: "40001", Pos: o.plan.Pos(),
-							Message: "could not serialize access due to concurrent update"}
-					}
-					if dl, terr := epqWait(o.ctx, xmax); terr != nil {
-						terr.Pos = o.plan.Pos()
-						return terr
-					} else if dl {
-						return &ExecError{Code: "40001", Pos: o.plan.Pos(),
-							Message: "could not serialize access due to concurrent update (deadlock)"}
-					}
-					visible, _ := epqRecheckVisible(o.ctx, captureRel, deleteBlk, deleteSlot)
-					if visible {
-						if o.ctx.Tx.Isolation != transam.IsolationReadCommitted && o.ctx.TxnMgr != nil {
-							// RR/SSI: classify xmax authoritatively, not by snapshot membership —
-							// a committer that started after our frozen snapshot is absent from
-							// snap.InProgress (0118-0105).
-							aborted, committed := epqXmaxSettled(o.ctx, xmax)
-							if aborted {
-								break // xmax aborted; row unchanged, proceed with delete
-							}
-							if committed {
-								return epqSerializationErr(o.ctx, captureRel, deleteBlk, deleteSlot, o.plan.Pos())
-							}
-							continue // still active; retry
-						}
-						// RC (or no manager): legacy snapshot heuristic.
-						if !o.ctx.Snap.HasInProgress(xmax) {
-							break // xmax aborted; row unchanged, proceed with delete
-						}
-						if o.ctx.TxnMgr != nil && o.ctx.TxnMgr.HasAbortedXID(xmax) {
-							break // xmax aborted; row unchanged, proceed with delete
-						}
-						continue
-					}
-					// Concurrent tx committed — row was updated or deleted.
-					if o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
-						return &ExecError{Code: "40001", Pos: o.plan.Pos(),
-							Message: "could not serialize access due to concurrent update"}
-					}
-					if epqSlotMovedToAnotherPartition(o.ctx, captureRel, deleteBlk, deleteSlot) {
-						return errMovedToAnotherPartition(o.plan.Pos())
-					}
-					newBlk := deleteBlk
-					newSlot, newRow, hotFound, predOk := epqFollowHOT(o.ctx, captureRel, deleteBlk, deleteSlot, captureCols, o.pred, nil)
-					found := predOk
-					if !found && !hotFound {
-						if cBlk, cSlot, cRow, cFound := epqFollowChain(o.ctx, captureRel, deleteBlk, deleteSlot, captureCols, o.pred, nil); cFound {
-							newBlk, newSlot, newRow, found = cBlk, cSlot, cRow, true
-						}
-					}
-					if !found {
-						return nil // row deleted (or predicate no longer matches) via concurrent tx
-					}
-					deleteBlk, deleteSlot, deleteRow = newBlk, newSlot, cloneRow(newRow)
-					break
-				}
-				trigTbl := captureTbl
-				if trigTbl == nil {
-					trigTbl = tbl
-				}
-				if len(trigTbl.Triggers) > 0 {
-					_, ok, err := fireTriggers(o.ctx, trigTbl, "before", "delete", cloneRow(deleteRow), nil)
-					if err != nil {
-						return err
-					}
-					if !ok {
-						return nil // trigger returned NULL — skip deletion
-					}
-				}
-				beforeFiredDel = true
-			}
-			victims = append(victims, victim{rel: captureRel, blk: deleteBlk, slot: deleteSlot, row: cloneRow(deleteRow), retRow: retRow, cols: captureCols, scanTbl: captureTbl, beforeFired: beforeFiredDel})
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-	}
-	// Fire BEFORE DELETE triggers and enforce FK constraints. M0096-0011/0012.
-	// M0100-0005o: triggers may be defined on a partition/inheritance child
-	// rather than the parent; fire the source-relation's triggers.
-	filtered := victims[:0]
-	for _, v := range victims {
-		trigTbl := v.scanTbl
-		if trigTbl == nil {
-			trigTbl = tbl
-		}
-		if !v.beforeFired && len(trigTbl.Triggers) > 0 {
-			_, ok, err := fireTriggers(o.ctx, trigTbl, "before", "delete", v.row, nil)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue // trigger returned NULL — skip deletion
-			}
-		}
-		if err := enforceFKOnDelete(o.ctx, tbl, v.row); err != nil {
-			return nil, err
-		}
-		filtered = append(filtered, v)
-	}
-	victims = filtered
-	for _, v := range victims {
-		if err := o.reach(v.scanTbl, &o.retRows); err != nil {
-			return nil, err
-		}
-		victimRel := v.rel
-		if victimRel == (storage.RelFileNode{}) {
-			victimRel = rel // fallback to parent rel
-		}
-		// M0118-0003 (write-path half): honour a row lock propagated forward
-		// onto this live version by heap_lock_updated_tuple. A DELETE conflicts
-		// with every lock strength incl. FOR KEY SHARE, so wait for every
-		// still-active foreign holder before stamping our xmax. The lock-only
-		// xmax does not relocate the row, so v.blk/v.slot stay valid; a genuine
-		// concurrent updater is handled by the isConcurrentlyUpdated EPQ loop
-		// below (this only covers pure row locks the lockmgr already released).
-		if err := waitForConflictingRowLock(o.ctx, victimRel, v.blk, v.slot, multixact.StatusUpdate, o.plan.Pos()); err != nil {
-			return nil, err
-		}
-		// EvalPlanQual retry loop (M0098-0004): on concurrent xmax conflict,
-		// wait for the conflicting transaction and re-check visibility.
-		epqSkipDel := false
-		epqDoDelete := false // abort-confirmed bypass flag
-		for epqRetry := 0; ; epqRetry++ {
-			s, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: victimRel, Block: v.blk})
-			if err != nil {
-				return nil, err
-			}
-			s.Lock()
-			// M0090-0002: detect concurrent xmax-stamp under the
-			// exclusive Lock before our own stamp.
-			oldTup, oldGerr := storage.PageGetHeapTuple(s.Page(), v.slot)
-			if !epqDoDelete && oldGerr == nil && o.ctx.concurrentlyUpdated(oldTup.Header) {
-				xmax := concurrentModifierXID(oldTup.Header, o.ctx.MultiXact)
-				s.Unlock()
-				o.ctx.Pool.Unpin(s)
-				if epqRetry >= epqRetryLimit(o.ctx.Tx.Isolation) {
-					return nil, &ExecError{
-						Code:    "40001",
-						Pos:     o.plan.Pos(),
-						Message: "could not serialize access due to concurrent update",
-					}
-				}
-				if dl, terr := epqWait(o.ctx, xmax); terr != nil {
-					terr.Pos = o.plan.Pos()
-					return nil, terr
-				} else if dl {
-					return nil, &ExecError{
-						Code:    "40001",
-						Pos:     o.plan.Pos(),
-						Message: "could not serialize access due to concurrent update (deadlock)",
-					}
-				}
-				// M0100-0004: EPQ chain-following for RC; 40001 for RR.
-				visible, _ := epqRecheckVisible(o.ctx, victimRel, v.blk, v.slot)
-				if visible {
-					if o.ctx.Tx.Isolation != transam.IsolationReadCommitted && o.ctx.TxnMgr != nil {
-						// RR/SSI: classify xmax authoritatively, not by snapshot membership —
-						// a committer that started after our frozen snapshot is absent from
-						// snap.InProgress (0118-0105).
-						aborted, committed := epqXmaxSettled(o.ctx, xmax)
-						if aborted {
-							epqDoDelete = true
-							continue // bypass EPQ on next iter; delete code executes
-						}
-						if committed {
-							return nil, epqSerializationErr(o.ctx, victimRel, v.blk, v.slot, o.plan.Pos())
-						}
-						continue // still active; retry
-					}
-					// RC (or no manager): legacy snapshot heuristic.
-					if !o.ctx.Snap.HasInProgress(xmax) {
-						epqDoDelete = true
-						continue // bypass EPQ on next iter; delete code executes
-					}
-					if o.ctx.TxnMgr != nil && o.ctx.TxnMgr.HasAbortedXID(xmax) {
-						epqDoDelete = true
-						continue // bypass EPQ on next iter; delete code executes
-					}
-					continue
-				}
-				// Concurrent tx committed — row was updated or deleted.
-				if o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
-					return nil, &ExecError{Code: "40001", Pos: o.plan.Pos(),
-						Message: "could not serialize access due to concurrent update"}
-				}
-				// RC: follow HOT chain and re-evaluate WHERE.
-				// Cross-partition UPDATE sentinel check: if the victim row was
-				// moved to a different partition by a concurrent committed UPDATE,
-				// raise the upstream "moved to another partition" error rather
-				// than silently skipping the row.
-				if epqSlotMovedToAnotherPartition(o.ctx, victimRel, v.blk, v.slot) {
-					return nil, errMovedToAnotherPartition(o.plan.Pos())
-				}
-				victimCols := v.cols
-				if victimCols == nil {
-					victimCols = tbl.Columns
-				}
-				newBlk := v.blk
-				newSlot, newRow, hotFound, predOk := epqFollowHOT(o.ctx, victimRel, v.blk, v.slot, victimCols, o.pred, nil)
-				chainFound := predOk
-				if !chainFound && !hotFound {
-					// Non-HOT cross-page chain (M0100-0005z).
-					if cBlk, cSlot, cRow, cFound := epqFollowChain(o.ctx, victimRel, v.blk, v.slot, victimCols, o.pred, nil); cFound {
-						newBlk, newSlot, newRow, chainFound = cBlk, cSlot, cRow, true
-					}
-				}
-				if !chainFound {
-					epqSkipDel = true
-					break
-				}
-				v.blk = newBlk
-				v.slot = newSlot
-				if newRow != nil {
-					v.row = newRow // update for correct RETURNING after chain-follow
-				}
-				continue // re-run loop to stamp xmax on new slot
-			}
-			var oldTupleBytes []byte
-			if oldGerr == nil {
-				oldTupleBytes, _ = oldTup.MarshalBinary()
-			}
-			var delStampErr error
-			if oldGerr == nil {
-				// Preserve a pre-existing non-conflicting foreign locker (M0118-0004
-				// producer). A DELETE is StatusUpdate (keysUpdated=true), which
-				// conflicts with every lock mode, so this is a no-op unless a
-				// non-conflicting locker somehow survives; wired for sibling-path
-				// parity with the UPDATE delete-half.
-				delStampErr = stampUpdaterXmaxNonHOT(o.ctx, s.Page(), v.slot, oldTup.Header, true)
-			} else {
-				delStampErr = storage.PageSetHeapTupleXmax(s.Page(), v.slot, effectiveWriterXID(o.ctx))
-				if delStampErr == nil {
-					// M0129-S8.3: stamp cmax on the fallback path.
-					delStampErr = storage.PageSetHeapTupleCmax(s.Page(), v.slot, o.ctx.GetCurrentCommandId(true), false)
-				}
-			}
-			if err := delStampErr; err != nil {
-				s.Unlock()
-				o.ctx.Pool.Unpin(s)
-				if errors.Is(err, storage.ErrUnsupportedItem) {
-					epqSkipDel = true
-					break
-				}
-				return nil, err
-			}
-			derr := markHeapDeleteDirtyAndClearVM(o.ctx, s, victimRel, v.blk, v.slot, effectiveWriterXID(o.ctx), oldTupleBytes)
-			s.Unlock()
-			o.ctx.Pool.Unpin(s)
-			if derr != nil {
-				return nil, derr
-			}
-			break // success — exit epq retry loop
-		} // end epq retry loop
-		if !epqSkipDel {
-			// M0104-0007: SSI write-path hook on the deleted tuple's slot.
-			// The rw-conflict target is the slot a concurrent SERIALIZABLE
-			// reader would have predicate-locked before the xmax stamp.
-			if serr := ssiRecordTupleWrite(o.ctx, victimRel, v.blk, v.slot); serr != nil {
-				return nil, serr
-			}
-			// AFTER DELETE triggers (M0097-0140), queued to the end of the query
-			// (M0146-0076).
-			if len(tbl.Triggers) > 0 {
-				delRow := v.row
-				if v.retRow != nil {
-					delRow = v.retRow
-				}
-				if err := queueAfterRowTriggers(o.ctx, tbl, "delete", delRow, nil, nil); err != nil {
-					return nil, err
-				}
-			}
-			// Use parent-aligned retRow for RETURNING when available (inheritance children). M0097-0078.
-			o.retTID, o.hasRetTID = storage.ItemPointer{Block: v.blk, Offset: v.slot}, true
-			o.retFrom = v.scanTbl
-			if v.retRow != nil {
-				if err := o.appendDeleteRetRow(v.retRow); err != nil {
-					return nil, err
-				}
-			} else {
-				if err := o.appendDeleteRetRow(v.row); err != nil {
-					return nil, err
-				}
-			}
-			o.rowsAffected++
-		}
-	}
-	n, err := o.end(&o.retRows)
+	n, err := o.end()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	o.rowsAffected += n
-	// M0100-0005: yield first RETURNING row inline.
-	if o.retIdx < len(o.retRows) {
-		row := o.retRows[o.retIdx]
-		o.retIdx++
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	return nil, EOF
+	return nil
 }
 
 // collectNodeRows opens the given plan node, drains it into a Row slice, then
@@ -8178,1034 +5167,9 @@ func collectNodeRows(node optimizer.Node, ctx *Context) ([]Row, error) {
 		if err != nil {
 			return nil, err
 		}
-		rows = append(rows, cloneRow(slot.Row()))
+		rows = append(rows, cloneRowOwned(slot.Row()))
 	}
 	return rows, nil
-}
-
-// rowDedupKey identifies a physical row across a possibly multi-relation
-// scan (target table + inheritance children): a bare (block, slot) pair
-// collides across relations since every table numbers its own blocks from
-// 0. Shared by updateWithFrom and deleteViaUsing's inheritance fan-out.
-type rowDedupKey struct {
-	tag  storage.BufferTag
-	slot uint16
-}
-
-// updateWithFrom implements UPDATE … FROM by collecting all FROM-table rows
-// into memory, then doing a nested-loop cross-product against each target
-// table row, applying o.plan.FromPred to find matching combinations, and
-// scheduling the rewrite. M0097-0065.
-func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Column) (TupleSlot, error) {
-	// Step 1: collect all rows from each FROM table.
-	type fromRows struct {
-		rows []Row
-	}
-	fromSets := make([]fromRows, len(o.plan.FromScans))
-	for i, fromNode := range o.plan.FromScans {
-		rows, err2 := collectNodeRows(fromNode, o.ctx)
-		if err2 != nil {
-			return nil, err2
-		}
-		fromSets[i] = fromRows{rows: rows}
-	}
-
-	// Step 2: scan target table (parent + inheritance children) without predicate;
-	// for each target row, cross-product with FROM-table rows. M0097-0065, M0097-0078.
-	type pendingUpdate struct {
-		srcRel  storage.RelFileNode // source relation — xmax is stamped here
-		rel     storage.RelFileNode // destination relation — new row is written here
-		tgtCols []catalog.Column   // columns of destination relation
-		tbl     *catalog.Table     // catalog table for source relation (nil = parent)
-		blk     storage.BlockNumber
-		slot    uint16
-		newRow  Row
-		retNewRow   Row // parent-aligned new row for RETURNING (nil = use newRow); M0097-0078
-		oldRow      Row
-		fromPortion Row // joined FROM-table columns for RETURNING; nil when RETURNING absent
-		srcTbl      *catalog.Table
-		colMap      []int // parent→source column mapping, nil if the orders agree
-		foreignRow  Row   // the row in the parent's order, if tbl is a foreign table
-	}
-	if err := o.begin(o.ctx, o.plan); err != nil {
-		return nil, err
-	}
-	var pending []pendingUpdate
-	tgtColCount := len(tgtCols)
-	needFromForReturning := len(o.plan.Returning) > 0
-	// M-NIGHTLY 2026-07-15 UPDATE-side follow-up: only columns this
-	// statement's SET clause actually touches need coercion — an untouched
-	// column's value came straight from storage and is already typed.
-	setCol := func(i int) bool { return i < len(o.plan.Set) && o.plan.Set[i] != nil }
-
-	// Collect inheritance children and partition children for the FROM target scan.
-	// Partition children share the parent's column ordinals (no remapping), but may
-	// have overridden GeneratedExpr values — use child.Columns for generated-column
-	// recomputation. M0097-0078, M0100-0010.
-	type fromScanTarget struct {
-		rel    storage.RelFileNode
-		cols   []catalog.Column
-		colMap []int // nil = parent/partition child (no remapping); set for inheritance children
-		tbl    *catalog.Table
-	}
-	fromScanTargets := []fromScanTarget{{rel: rel, cols: tgtCols, tbl: o.plan.Table}}
-	// UPDATE ONLY … FROM skips inheritance/partition children entirely — see
-	// updateOp.Next's identical gate. M0134-0005ao.
-	if imFrom, ok := o.ctx.Catalog.(*catalog.InMemory); ok && !o.plan.Only {
-		// Partition children: same column ordinals as parent, possibly overridden
-		// GeneratedExpr. Recurses through sub-partitioned intermediate nodes to
-		// leaf partitions. M0134-0005aq.
-		for _, pc := range o.tree.locals(collectDMLPartitionLeaves(imFrom, o.plan.Table.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(o.plan.Table.DBOid))) {
-			if err := refuseForeignTarget(o.ctx, optimizer.ForeignUpdateRefused, pc); err != nil {
-				return nil, err
-			}
-			if err := o.ctx.acquireRelLock(o.ctx.Catalog.RelFileNode(pc), lmgr.RowExclusiveLock); err != nil {
-				return nil, err
-			}
-			fst := fromScanTarget{rel: o.ctx.Catalog.RelFileNode(pc), cols: pc.Columns, tbl: pc}
-			if !partitionColOrderMatches(tgtCols, pc.Columns) {
-				fst.colMap = buildInheritColMap(tgtCols, pc.Columns)
-			}
-			fromScanTargets = append(fromScanTargets, fst)
-		}
-		// Inheritance children: require column remapping. Drop other-session
-		// temp children (RELATION_IS_OTHER_TEMP). Design 0118-0036.
-		for _, ic := range o.tree.locals(catalog.AccessibleInheritanceChildren(imFrom.InheritanceChildren(o.plan.Table.OID, catalog.NamespaceDBOid(o.plan.Table.DBOid)), sessionTempOwner(o.ctx))) {
-			if err := refuseForeignTarget(o.ctx, optimizer.ForeignUpdateRefused, ic); err != nil {
-				return nil, err
-			}
-			if err := o.ctx.acquireRelLock(o.ctx.Catalog.RelFileNode(ic), lmgr.RowExclusiveLock); err != nil {
-				return nil, err
-			}
-			fromScanTargets = append(fromScanTargets, fromScanTarget{
-				rel:    o.ctx.Catalog.RelFileNode(ic),
-				cols:   ic.Columns,
-				colMap: buildInheritColMap(tgtCols, ic.Columns),
-				tbl:    ic,
-			})
-		}
-	}
-
-	if o.plan.Table.ForeignServerName != "" {
-		fromScanTargets = fromScanTargets[1:] // the tree has it as a member
-	}
-	for _, fst := range fromScanTargets {
-		fst := fst // capture
-		if err := scanMatching(o.ctx, fst.rel, 0, fst.cols, nil, func(blk storage.BlockNumber, slot uint16, rawRow Row) error {
-			// For inheritance children: remap raw child row to parent col positions so
-			// FromPred and SET exprs (which use parent ordinals) evaluate correctly. M0097-0078.
-			var tgtRow Row
-			if fst.colMap != nil {
-				tgtRow = remapChildRowToParent(rawRow, fst.colMap)
-			} else {
-				tgtRow = rawRow
-			}
-			// Build all combinations of FROM rows via recursive enumeration.
-			var recurse func(depth int, combinedRow Row) error
-			recurse = func(depth int, combinedRow Row) error {
-				if depth == len(fromSets) {
-					// Full combined row available; evaluate predicate.
-					if o.plan.FromPred != nil {
-						v, _ := evalExpr(o.plan.FromPred, combinedRow, o.ctx)
-						if v.IsNull() || v.Kind != KindBool || !v.BoolValue() {
-							return nil
-						}
-					}
-					// Clear multi-column subquery cache so each combined row gets a fresh evaluation.
-					clear(o.ctx.MultiAssignSubqCache)
-					// Predicate passed: compute new row in parent column space.
-					parentNewRow := make(Row, tgtColCount)
-					for i := range tgtCols {
-						if i < len(o.plan.Set) && o.plan.Set[i] != nil {
-							v, err := evalExpr(o.plan.Set[i], combinedRow, o.ctx)
-							if err != nil {
-								return err
-							}
-							parentNewRow[i] = v
-						} else if i < len(tgtRow) {
-							parentNewRow[i] = tgtRow[i]
-						}
-					}
-					if err := coerceRowForConstraintChecks(tgtCols, parentNewRow, setCol, o.ctx, o.plan.Pos()); err != nil {
-						return err
-					}
-					// For inheritance children, map back to child column order for writing.
-					var actualNewRow Row
-					var retNewRow Row
-					if fst.colMap != nil {
-						actualNewRow = remapParentRowToChild(parentNewRow, rawRow, tgtCols, fst.cols)
-						retNewRow = parentNewRow // RETURNING exprs use parent ordinals
-					} else {
-						actualNewRow = parentNewRow
-					}
-					// Determine write destination: may be a different partition if the
-					// partition key changed (cross-partition move). M0100-0010.
-					writeRel := fst.rel
-					writeCols := fst.cols
-					writeTbl := fst.tbl
-					var foreignRow Row
-					if fst.tbl != nil && fst.tbl.PartitionParentOID != 0 {
-						// fst is a partition child; check if the new row still routes here.
-						if im2, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-							parentTbl, parentOK := o.routingRoot(im2, fst.tbl)
-							if parentOK {
-								destPart, routeErr := routeToAnyPartition(parentTbl, parentNewRow, im2, o.ctx)
-								if routeErr != nil {
-									return routeErr
-								}
-								if destPart != nil && destPart.OID != fst.tbl.OID {
-									writeRel = o.ctx.Catalog.RelFileNode(destPart)
-									writeCols = destPart.Columns
-									writeTbl = destPart
-									actualNewRow = remapRowForPartition(tgtCols, destPart.Columns, parentNewRow)
-									retNewRow = parentNewRow
-									if destPart.ForeignServerName != "" {
-										if err := o.tree.checkRoute(destPart); err != nil {
-											return err
-										}
-										foreignRow = parentNewRow
-									}
-								}
-							}
-						}
-					}
-					_ = computeGeneratedColumns(writeCols, actualNewRow)
-					// WITH CHECK OPTION enforcement: parentNewRow is always in the
-					// base table's own column ordinal space regardless of fst
-					// (tgtRow was remapped from child to parent ordinals above for
-					// inheritance children; partition children and the base table
-					// itself already share that layout), so the check applies
-					// uniformly to parent, partition-child, and inheritance-child
-					// rows alike. root-0025 deferred item 5 closed.
-					if o.plan.ViewCheckQual != nil {
-						if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckName, parentNewRow); err != nil {
-							return err
-						}
-					}
-					var fromPortion Row
-					if needFromForReturning && len(combinedRow) > tgtColCount {
-						fromPortion = cloneRow(combinedRow[tgtColCount:])
-					}
-					pending = append(pending, pendingUpdate{
-						srcRel: fst.rel, rel: writeRel, tgtCols: writeCols, tbl: writeTbl,
-						blk: blk, slot: slot,
-						newRow: actualNewRow, retNewRow: retNewRow,
-						oldRow: cloneRow(rawRow), fromPortion: fromPortion,
-						srcTbl: fst.tbl, colMap: fst.colMap, foreignRow: foreignRow,
-					})
-					return nil
-				}
-				for _, fromRow := range fromSets[depth].rows {
-					next := append(combinedRow[:len(combinedRow):len(combinedRow)], fromRow...)
-					if err := recurse(depth+1, next); err != nil {
-						return err
-					}
-				}
-				return nil
-			}
-			// Start recursion with the (parent-aligned) target row as base.
-			return recurse(0, append(Row(nil), tgtRow...))
-		}); err != nil {
-			return nil, err
-		}
-	}
-
-	// Step 3: apply pending updates. M0097-0065.
-	// pu.srcRel = relation where xmax is stamped (source of the row).
-	// pu.rel    = relation where the new row is written (destination; may differ on cross-partition move).
-	// pu.tgtCols = columns of the destination relation. M0097-0078, M0100-0010.
-	hotEligible := hotUpdateEligible(o.plan, o.ctx)
-	// Classify once so the write-path wait (below) matches how a locker
-	// decoded it, mirroring updateViaIndex/updateOp.Next (M0119-0009).
-	keysChangedFrom := updateChangesIndexKeys(o.plan, o.ctx)
-	updReqStatusFrom := multixact.StatusNoKeyUpdate
-	if keysChangedFrom {
-		updReqStatusFrom = multixact.StatusUpdate
-	}
-	fksToRecheckFrom := o.childFKsToRecheck()
-	seen := make(map[rowDedupKey]bool)
-	for _, pu := range pending {
-		puSrcRel := pu.srcRel
-		if puSrcRel == (storage.RelFileNode{}) {
-			puSrcRel = rel
-		}
-		puRel := pu.rel
-		if puRel == (storage.RelFileNode{}) {
-			puRel = rel
-		}
-		puCols := pu.tgtCols
-		if puCols == nil {
-			puCols = tgtCols
-		}
-		// Keyed by (relation, block, slot) — NOT just (block, slot): distinct
-		// inheritance-child relations each number their own blocks from 0, so
-		// two different tables' rows can share the same (blk, slot) pair. A
-		// bare (blk, slot) key falsely treats a child table's row as "already
-		// updated by an earlier FROM match" and silently skips it.
-		key := rowDedupKey{tag: storage.BufferTag{Rel: puSrcRel, Block: pu.blk}, slot: pu.slot}
-		if seen[key] {
-			continue // already updated by an earlier FROM match
-		}
-		seen[key] = true
-		if err := o.reach(pu.srcTbl, &o.retRows); err != nil {
-			return nil, err
-		}
-
-		// Honour a row lock propagated forward onto this live version by
-		// heap_lock_updated_tuple before writing: wait for every still-active
-		// foreign holder whose strength conflicts with this UPDATE (M0118-0003
-		// write-path wait, wired here for UPDATE...FROM sibling-path parity —
-		// M0119-0009; the plain updateViaIndex/updateOp.Next paths already had
-		// this, updateWithFrom did not).
-		if err := waitForConflictingRowLock(o.ctx, puSrcRel, pu.blk, pu.slot, updReqStatusFrom, o.plan.Pos()); err != nil {
-			return nil, err
-		}
-
-		// Fire BEFORE UPDATE triggers.
-		if len(o.plan.Table.Triggers) > 0 {
-			retRow, ok, err := fireTriggersCols(o.ctx, o.plan.Table, "before", "update", pu.oldRow, pu.newRow, o.updateColumns())
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue
-			}
-			pu.newRow = retRow
-			if pu.foreignRow != nil {
-				pu.foreignRow = remapRowForPartition(puCols, tgtCols, retRow)
-			}
-		}
-		// RI_FKey_check: the new FK key value must reference an existing parent
-		// row. M0118-0008 (detach-partition-concurrently-4).
-		if err := o.recheckChildFKs(fksToRecheckFrom, pu.newRow, pu.tbl); err != nil {
-			return nil, err
-		}
-		// NOT NULL / CHECK / domain constraint enforcement on the finalized
-		// new row, before attempting either write path below (M0122-0005
-		// follow-up — UPDATE previously enforced none of these). Checked
-		// here — rather than only in the "!used" non-HOT branch further down
-		// — so a HOT update (which never reaches that branch) cannot bypass
-		// it. puCols/pu.tbl already describe the destination (partition-
-		// routed) relation's own column layout.
-		if pu.foreignRow == nil {
-			chkTblFrom := pu.tbl
-			if chkTblFrom == nil {
-				chkTblFrom = o.plan.Table
-			}
-			if cerr := checkRowConstraintsForWrite(o.ctx, chkTblFrom, puCols, pu.newRow); cerr != nil {
-				return nil, cerr
-			}
-		}
-		used := false
-		// TM_SelfModified guard: before attempting HOT (which skips
-		// the non-HOT path where the concurrent-modification check
-		// lives), verify that the old tuple wasn't already stamped
-		// by our own transaction through a different sub-command
-		// (e.g. a function called from a CTE's RETURNING clause).
-		// Do a quick RLock probe — the HOT path does its own
-		// Pin+Lock later. M0129-S2.
-		{
-			if ts, tsErr := o.ctx.Pool.Pin(storage.BufferTag{Rel: puSrcRel, Block: pu.blk}); tsErr == nil {
-				ts.RLock()
-				if tsTup, tsGerr := storage.PageGetHeapTuple(ts.Page(), pu.slot); tsGerr == nil {
-					if o.ctx.isOwnXID(tsTup.Header.Xmax) {
-						cmax := transam.GetCmax(tsTup.Header, o.ctx.comboStore())
-						ts.RUnlock()
-						o.ctx.Pool.Unpin(ts)
-						// cmax == live CID (post-function-sync) → same sub-command → skip silently.
-						// cmax != live CID → different sub-command (e.g. a volatile function
-						// in RETURNING) → raise TM_SelfModified.
-						// Uses GetCurrentCommandId(true), not CmdID: cmdCounter is synced
-						// back from the child after a volatile function returns, so it
-						// reflects function-driven command-counter advances. AI-007.
-						liveCID := o.ctx.GetCurrentCommandId(true)
-						if cmax != liveCID {
-							return nil, errTupleAlreadyModified("updated", o.plan.Pos())
-						}
-						continue // same CID — silently skip this row (mirrors PG TM_Ok)
-					}
-				}
-				ts.RUnlock()
-				o.ctx.Pool.Unpin(ts)
-			}
-		}
-		if hotEligible && puSrcRel == rel && puRel == rel {
-			var err error
-			var hotSlot uint16
-			used, err = tryApplyHOTUpdateOut(o.ctx, rel, tgtCols, pu.blk, pu.slot, pu.newRow, &hotSlot)
-			if err != nil {
-				return nil, err
-			}
-			if used {
-				o.retTID, o.hasRetTID = storage.ItemPointer{Block: pu.blk, Offset: hotSlot}, true
-			}
-		}
-		if !used {
-			// Non-HOT update: stamp xmax on old tuple (in source rel), write new tuple
-			// to destination rel (which may differ for cross-partition moves). M0100-0010.
-			s, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: puSrcRel, Block: pu.blk})
-			if err != nil {
-				return nil, err
-			}
-			s.Lock()
-			oldTup, oldGerr := storage.PageGetHeapTuple(s.Page(), pu.slot)
-			if oldGerr != nil {
-				s.Unlock()
-				o.ctx.Pool.Unpin(s)
-				continue // slot gone (concurrent prune)
-			}
-			if o.ctx.concurrentlyUpdated(oldTup.Header) {
-				xmax := concurrentModifierXID(oldTup.Header, o.ctx.MultiXact)
-				s.Unlock()
-				o.ctx.Pool.Unpin(s)
-				// EPQ: wait for the concurrent transaction and recheck. M0100-0010.
-				if o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
-					return nil, &ExecError{Code: "40001", Pos: o.plan.Pos(),
-						Message: "could not serialize access due to concurrent update"}
-				}
-				origSnap := o.ctx.Snap
-				if dl, terr := epqWait(o.ctx, xmax); terr != nil {
-					terr.Pos = o.plan.Pos()
-					return nil, terr
-				} else if dl {
-					return nil, &ExecError{Code: "40P01", Pos: o.plan.Pos(),
-						Message: "deadlock detected"}
-				}
-				// Re-check: follow HOT chain for the latest version in the source relation.
-				newSlot, epqRow, hotFound, _ := epqFollowHOT(o.ctx, puSrcRel, pu.blk, pu.slot, pu.srcTbl.Columns, nil, &origSnap)
-				epqBlk := pu.blk
-				if !hotFound {
-					// HOT chain failed. Check for moved-partition sentinel before
-					// trying the CTID chain (non-HOT same-partition update). M0100-0010.
-					if epqSlotMovedToAnotherPartition(o.ctx, puSrcRel, pu.blk, pu.slot) {
-						return nil, &ExecError{Code: "55000", Pos: o.plan.Pos(),
-							Message: "tuple to be locked was already moved to another partition due to concurrent update"}
-					}
-					cBlk, cSlot, cRow, cFound := epqFollowChain(o.ctx, puSrcRel, pu.blk, pu.slot, pu.srcTbl.Columns, nil, &origSnap)
-					if !cFound {
-						continue // row deleted or chain exhausted
-					}
-					epqBlk, newSlot, epqRow = cBlk, cSlot, cRow
-				}
-				// TM_SelfModified guard: the EPQ chain can lead into a
-				// version our own transaction wrote through a different
-				// sub-command (e.g. a function called from a CTE's
-				// RETURNING clause). Re-pin at the new slot and check cmax.
-				// Different CID → error; same CID → skip silently. AI-007.
-				if tms, tmsErr := o.ctx.Pool.Pin(storage.BufferTag{Rel: puSrcRel, Block: epqBlk}); tmsErr == nil {
-					tms.RLock()
-					if tmsTup, tmsGerr := storage.PageGetHeapTuple(tms.Page(), newSlot); tmsGerr == nil {
-						if o.ctx.isOwnXID(tmsTup.Header.Xmax) {
-							cmax := transam.GetCmax(tmsTup.Header, o.ctx.comboStore())
-							liveCID := o.ctx.GetCurrentCommandId(true)
-							tms.RUnlock()
-							o.ctx.Pool.Unpin(tms)
-							if cmax != liveCID {
-								return nil, errTupleAlreadyModified("updated", o.plan.Pos())
-							}
-							// Same CID: TM_SelfModified — skip silently.
-							continue
-						}
-					}
-					tms.RUnlock()
-					o.ctx.Pool.Unpin(tms)
-				}
-				// Re-evaluate predicate against the new row + FROM portion.
-				srcRow := epqRow
-				if pu.colMap != nil {
-					epqRow = remapChildRowToParent(epqRow, pu.colMap)
-				}
-				epqCombined := append(append(Row(nil), epqRow...), pu.fromPortion...)
-				if o.plan.FromPred != nil {
-					v, _ := evalExpr(o.plan.FromPred, epqCombined, o.ctx)
-					if v.IsNull() || v.Kind != KindBool || !v.BoolValue() {
-						continue
-					}
-				}
-				// Re-compute SET expressions against the EPQ-fetched row.
-				parentNewRow := make(Row, tgtColCount)
-				for i := range tgtCols {
-					if i < len(o.plan.Set) && o.plan.Set[i] != nil {
-						v, evalErr := evalExpr(o.plan.Set[i], epqCombined, o.ctx)
-						if evalErr != nil {
-							return nil, evalErr
-						}
-						parentNewRow[i] = v
-					} else if i < len(epqRow) {
-						parentNewRow[i] = epqRow[i]
-					}
-				}
-				if err := coerceRowForConstraintChecks(tgtCols, parentNewRow, setCol, o.ctx, o.plan.Pos()); err != nil {
-					return nil, err
-				}
-				// Re-route to partition if partition key changed. M0100-0010.
-				epqWriteRel := puSrcRel
-				epqWriteCols := pu.srcTbl.Columns
-				pu.newRow = parentNewRow
-				if pu.colMap != nil {
-					pu.newRow = remapParentRowToChild(parentNewRow, srcRow, tgtCols, epqWriteCols)
-				}
-				pu.foreignRow = nil
-				if pu.srcTbl.PartitionParentOID != 0 {
-					if im2, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-						parentTbl, parentOK := o.routingRoot(im2, pu.srcTbl)
-						if parentOK {
-							destPart, routeErr := routeToAnyPartition(parentTbl, parentNewRow, im2, o.ctx)
-							if routeErr != nil {
-								return nil, routeErr
-							}
-							if destPart != nil && destPart.OID != pu.srcTbl.OID {
-								epqWriteRel = o.ctx.Catalog.RelFileNode(destPart)
-								epqWriteCols = destPart.Columns
-								pu.newRow = remapRowForPartition(tgtCols, epqWriteCols, parentNewRow)
-								if destPart.ForeignServerName != "" {
-									if err := o.tree.checkRoute(destPart); err != nil {
-										return nil, err
-									}
-									pu.tbl, pu.foreignRow = destPart, parentNewRow
-								}
-							}
-						}
-					}
-				}
-				_ = computeGeneratedColumns(epqWriteCols, pu.newRow)
-				pu.retNewRow = parentNewRow
-				pu.oldRow = cloneRow(srcRow)
-				pu.blk = epqBlk
-				pu.slot = newSlot
-				puRel = epqWriteRel
-				puCols = epqWriteCols
-			} else {
-				// No concurrent modification: the Pin+Lock taken above still
-				// targets the right (block, slot) and must be released before
-				// the unconditional re-Pin+Lock below re-acquires it — without
-				// this, the re-Lock deadlocks against the lock this same
-				// goroutine is still holding (M-NIGHTLY with-regress hang;
-				// only reachable when puSrcRel != rel, i.e. a row sourced from
-				// an inheritance child, since same-rel rows take the HOT path
-				// above and never reach here).
-				s.Unlock()
-				o.ctx.Pool.Unpin(s)
-				// TM_SelfModified guard: isConcurrentlyUpdated already ruled
-				// out a foreign xmax, but the tuple may carry our own xmax
-				// from a different sub-command (e.g. a function called from a
-				// CTE's RETURNING clause). A live tuple has xmax=Invalid; a
-				// stale HOT-updated tuple has a foreign xmax (aborted). Only
-				// our own xmax here means the tuple was already modified by
-				// a sub-command of our transaction. Compare cmax against live CID.
-				// M0129-S2 / AI-007.
-				if o.ctx.isOwnXID(oldTup.Header.Xmax) {
-					cmax := transam.GetCmax(oldTup.Header, o.ctx.comboStore())
-					liveCID := o.ctx.GetCurrentCommandId(true)
-					if cmax != liveCID {
-						return nil, errTupleAlreadyModified("updated", o.plan.Pos())
-					}
-					continue // same CID — silently skip this row
-				}
-			}
-			var oldTupleBytes []byte
-			s, err = o.ctx.Pool.Pin(storage.BufferTag{Rel: puSrcRel, Block: pu.blk})
-			if err != nil {
-				return nil, err
-			}
-			s.Lock()
-			oldTup, oldGerr = storage.PageGetHeapTuple(s.Page(), pu.slot)
-			if oldGerr != nil {
-				s.Unlock()
-				o.ctx.Pool.Unpin(s)
-				continue
-			}
-			oldTupleBytes, _ = oldTup.MarshalBinary()
-			// Preserve a pre-existing non-conflicting foreign locker into a
-			// {updater + survivors} multi (M0118-0004 producer); plain single-xid
-			// stamp otherwise. keysUpdated=true (non-HOT write).
-			stampErr := stampUpdaterXmaxNonHOT(o.ctx, s.Page(), pu.slot, oldTup.Header, keysChangedFrom)
-			if stampErr != nil {
-				s.Unlock()
-				o.ctx.Pool.Unpin(s)
-				if errors.Is(stampErr, storage.ErrUnsupportedItem) || errors.Is(stampErr, storage.ErrInvalidSlot) {
-					continue
-				}
-				return nil, stampErr
-			}
-			derr := markHeapDeleteDirtyAndClearVM(o.ctx, s, puSrcRel, pu.blk, pu.slot, effectiveWriterXID(o.ctx), oldTupleBytes)
-			s.Unlock()
-			o.ctx.Pool.Unpin(s)
-			if derr != nil {
-				return nil, derr
-			}
-			if pu.foreignRow != nil {
-				// The router counts the row and has it for RETURNING.
-				if serr := ssiRecordTupleWrite(o.ctx, puSrcRel, pu.blk, pu.slot); serr != nil {
-					return nil, serr
-				}
-				if err := o.route.insert(pu.tbl, pu.foreignRow, o.storedForeign(pu.tbl, inParentOrder(pu.oldRow, pu.colMap), pu.fromPortion)); err != nil {
-					return nil, err
-				}
-				if err := queueAfterRowTriggers(o.ctx, pu.srcTbl, "delete", pu.oldRow, nil, nil); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			// For cross-partition move: also need to handle stampOldCtid from srcRel to new location.
-			isCrossPartMove := puSrcRel != puRel
-			// Unique constraints, after the old version is stamped deleted, as the
-			// other UPDATE paths check them. M0149-0124.
-			if !isCrossPartMove {
-				if uerr := checkUniqueIndexesForUpdate(o.ctx, o.plan.Table, puCols, pu.oldRow, pu.newRow, false, o.plan.Pos()); uerr != nil {
-					return nil, uerr
-				}
-			}
-			newPtr, werr := writeHeapRowReturning(o.ctx, puRel, puCols, pu.newRow)
-			if werr != nil {
-				return nil, werr
-			}
-			o.retTID, o.hasRetTID = newPtr, true
-			if isCrossPartMove {
-				if cerr := stampOldCtid(o.ctx, puSrcRel, pu.blk, pu.slot, newPtr); cerr != nil {
-					return nil, cerr
-				}
-			}
-			if err := maintainUniqueIndexesForInsert(o.ctx, o.plan.Table, puCols, pu.newRow, newPtr); err != nil {
-				return nil, err
-			}
-			if !isCrossPartMove {
-				if cerr := stampOldCtid(o.ctx, puSrcRel, pu.blk, pu.slot, newPtr); cerr != nil {
-					return nil, cerr
-				}
-			}
-		}
-		if serr := ssiRecordTupleWrite(o.ctx, puSrcRel, pu.blk, pu.slot); serr != nil {
-			return nil, serr
-		}
-		// AFTER UPDATE triggers, queued to the end of the query (M0146-0076);
-		// the same table the BEFORE triggers above fired on.
-		if len(o.plan.Table.Triggers) > 0 {
-			if err := queueAfterRowTriggers(o.ctx, o.plan.Table, "update", pu.oldRow, pu.newRow, o.updateColumns()); err != nil {
-				return nil, err
-			}
-		}
-		o.rowsAffected++
-		// Use retNewRow for RETURNING when available (inheritance children). M0097-0078.
-		retForRet, retOld := pu.newRow, pu.oldRow
-		if pu.retNewRow != nil {
-			retOld = inParentOrder(pu.oldRow, pu.colMap)
-			retForRet = pu.retNewRow
-		}
-		o.retFrom, o.retOldTID = pu.srcTbl, storage.ItemPointer{Block: pu.blk, Offset: pu.slot}
-		if err := o.appendUpdateRetRowWithFrom(retOld, retForRet, pu.fromPortion); err != nil {
-			return nil, err
-		}
-	}
-	n, err := o.end(&o.retRows)
-	if err != nil {
-		return nil, err
-	}
-	o.rowsAffected += n
-
-	o.done = true
-	if o.retIdx < len(o.retRows) {
-		row := o.retRows[o.retIdx]
-		o.retIdx++
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	return nil, EOF
-}
-
-// routingRoot is the partitioned table that a changed row of leaf is routed
-// from. Its columns are in the order of the target's.
-func (o *updateOp) routingRoot(im *catalog.InMemory, leaf *catalog.Table) (*catalog.Table, bool) {
-	if o.plan.Table.PartitionMethod != "" {
-		return o.plan.Table, true
-	}
-	return im.LookupTableByOID(leaf.PartitionParentOID)
-}
-
-// deleteWithUsing implements DELETE … USING by collecting all USING-table
-// rows into memory, then doing a nested-loop cross-product against each
-// target table row, applying o.plan.UsingPred to find matching
-// combinations, and stamping xmax on the matched target tuples.
-// M0097-0076. Mirrors updateOp.updateWithFrom.
-func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
-	o.done = true
-	// DELETE is unconditionally a write — materialise the transaction's
-	// XID before the scan so foreign-lock checks see the real XID.
-	if err := o.ctx.MaterializeWriterXID(); err != nil {
-		return nil, err
-	}
-	tbl := o.plan.Table
-	rel := o.ctx.Catalog.RelFileNode(tbl)
-	tgtCols := tbl.Columns
-	tgtColCount := len(tgtCols)
-
-	// Step 1: collect all rows from each USING table.
-	type usingRows struct {
-		rows []Row
-	}
-	usingSets := make([]usingRows, len(o.plan.UsingScans))
-	for i, usingNode := range o.plan.UsingScans {
-		rows, err2 := collectNodeRows(usingNode, o.ctx)
-		if err2 != nil {
-			return nil, err2
-		}
-		usingSets[i] = usingRows{rows: rows}
-	}
-
-	// Step 2: scan target table (parent + inheritance children) without predicate;
-	// cross-product with USING-table rows to collect victims. M0097-0076, M0097-0078.
-	type victim struct {
-		rel          storage.RelFileNode // source relation (parent or child)
-		blk          storage.BlockNumber
-		slot         uint16
-		oldRow       Row // raw row in source table column order (for xmax stamping)
-		retOldRow    Row // parent-aligned row for RETURNING (nil = use oldRow); M0097-0078
-		usingPortion Row              // joined USING-table columns for RETURNING; nil when RETURNING absent
-			cols         []catalog.Column // source relation columns for EPQ chain-following (M0129-S2)
-			tbl          *catalog.Table
-		}
-	var victims []victim
-	seen := make(map[rowDedupKey]bool)
-
-	// Collect inheritance children for the USING target scan. M0097-0078.
-	type usingScanTarget struct {
-		rel    storage.RelFileNode
-		cols   []catalog.Column
-		colMap []int // nil = parent; set for inheritance children
-		tbl    *catalog.Table
-	}
-	usingScanTargets := []usingScanTarget{{rel: rel, cols: tgtCols, tbl: tbl}}
-	// DELETE FROM ONLY … USING skips inheritance children entirely — see
-	// updateOp.Next's identical gate. M0134-0005ao.
-	if imDel, ok := o.ctx.Catalog.(*catalog.InMemory); ok && !o.plan.Only {
-		// Partition children: same column ordinals as parent (no remapping).
-		// Mirrors updateOp.updateWithFrom's partition loop and deleteOp.Next's
-		// partition-leaf collection. Recurses through sub-partitioned
-		// intermediate nodes to leaf partitions. M0134-0005ap, M0134-0005aq.
-		for _, pc := range o.tree.locals(collectDMLPartitionLeaves(imDel, tbl.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(tbl.DBOid))) {
-			if err := refuseForeignTarget(o.ctx, optimizer.ForeignDeleteRefused, pc); err != nil {
-				return nil, err
-			}
-			if err := o.ctx.acquireRelLock(o.ctx.Catalog.RelFileNode(pc), lmgr.RowExclusiveLock); err != nil {
-				return nil, err
-			}
-			ust := usingScanTarget{rel: o.ctx.Catalog.RelFileNode(pc), cols: pc.Columns, tbl: pc}
-			if !partitionColOrderMatches(tgtCols, pc.Columns) {
-				ust.colMap = buildInheritColMap(tgtCols, pc.Columns)
-			}
-			usingScanTargets = append(usingScanTargets, ust)
-		}
-		// Drop other-session temp inheritance children. Design 0118-0036.
-		for _, ic := range o.tree.locals(catalog.AccessibleInheritanceChildren(imDel.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), sessionTempOwner(o.ctx))) {
-			if err := refuseForeignTarget(o.ctx, optimizer.ForeignDeleteRefused, ic); err != nil {
-				return nil, err
-			}
-			if err := o.ctx.acquireRelLock(o.ctx.Catalog.RelFileNode(ic), lmgr.RowExclusiveLock); err != nil {
-				return nil, err
-			}
-			usingScanTargets = append(usingScanTargets, usingScanTarget{
-				rel:    o.ctx.Catalog.RelFileNode(ic),
-				cols:   ic.Columns,
-				colMap: buildInheritColMap(tgtCols, ic.Columns),
-				tbl:    ic,
-			})
-		}
-	}
-
-	if tbl.ForeignServerName != "" {
-		usingScanTargets = usingScanTargets[1:] // the tree has it as a member
-	}
-	if err := o.tree.read(); err != nil {
-		return nil, err
-	}
-	for _, ust := range usingScanTargets {
-		ust := ust // capture
-		if err := scanMatching(o.ctx, ust.rel, 0, ust.cols, nil, func(blk storage.BlockNumber, slot uint16, rawRow Row) error {
-			// Keyed by (relation, block, slot) — see rowDedupKey: a bare
-			// (blk, slot) key collides across different inheritance-child
-			// relations and silently drops victims from the DELETE.
-			key := rowDedupKey{tag: storage.BufferTag{Rel: ust.rel, Block: blk}, slot: slot}
-			if seen[key] {
-				return nil
-			}
-			// For inheritance children: remap to parent column positions so
-			// UsingPred (which uses parent ordinals) evaluates correctly. M0097-0078.
-			var tgtRow Row
-			if ust.colMap != nil {
-				tgtRow = remapChildRowToParent(rawRow, ust.colMap)
-			} else {
-				tgtRow = rawRow
-			}
-			// Cross-product enumeration via recursion.
-			var recurse func(depth int, combinedRow Row) error
-			recurse = func(depth int, combinedRow Row) error {
-				if seen[key] {
-					return nil
-				}
-				if depth == len(usingSets) {
-					if o.plan.UsingPred != nil {
-						v, _ := evalExpr(o.plan.UsingPred, combinedRow, o.ctx)
-						if v.IsNull() || v.Kind != KindBool || !v.BoolValue() {
-							return nil
-						}
-					}
-					var usingPortion Row
-					if len(combinedRow) > tgtColCount {
-						usingPortion = cloneRow(combinedRow[tgtColCount:])
-					}
-					// For inheritance children, store parent-aligned tgtRow for RETURNING. M0097-0078.
-					var retOldRow Row
-					if ust.colMap != nil {
-						retOldRow = cloneRow(tgtRow)
-					}
-					victims = append(victims, victim{
-						rel: ust.rel, blk: blk, slot: slot,
-						oldRow: cloneRow(rawRow), retOldRow: retOldRow,
-						usingPortion: usingPortion,
-						cols: ust.cols, tbl: ust.tbl,
-					})
-					seen[key] = true
-					return nil
-				}
-				for _, useRow := range usingSets[depth].rows {
-					next := append(combinedRow[:len(combinedRow):len(combinedRow)], useRow...)
-					if err := recurse(depth+1, next); err != nil {
-						return err
-					}
-					if seen[key] {
-						return nil
-					}
-				}
-				return nil
-			}
-			return recurse(0, append(Row(nil), tgtRow...))
-		}); err != nil {
-			return nil, err
-		}
-	}
-
-	// Step 3: apply pending deletes. Uses v.rel for child tables. M0097-0076, M0097-0078.
-	for _, v := range victims {
-		if err := o.reach(v.tbl, &o.retRows); err != nil {
-			return nil, err
-		}
-		vRel := v.rel
-		if vRel == (storage.RelFileNode{}) {
-			vRel = rel
-		}
-		// Honour a row lock propagated forward onto this live version before
-		// writing (M0118-0003 write-path wait, wired here for DELETE...USING
-		// sibling-path parity — M0119-0009; the plain deleteOp.Next path
-		// already had this, deleteWithUsing did not). DELETE is always
-		// StatusUpdate — conflicts with every lock strength.
-		if err := waitForConflictingRowLock(o.ctx, vRel, v.blk, v.slot, multixact.StatusUpdate, o.plan.Pos()); err != nil {
-			return nil, err
-		}
-
-		// Fire BEFORE DELETE triggers and enforce FK constraints.
-		if len(tbl.Triggers) > 0 {
-			_, ok, err := fireTriggers(o.ctx, tbl, "before", "delete", v.oldRow, nil)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue
-			}
-		}
-		if err := enforceFKOnDelete(o.ctx, tbl, v.oldRow); err != nil {
-			return nil, err
-		}
-		// EvalPlanQual retry loop (M0129-S2): on concurrent xmax conflict,
-		// wait for the conflicting transaction, follow the t_ctid chain,
-		// re-evaluate both WHERE and USING predicates, and retry the stamp.
-		// Mirror of deleteOp.Next stamp-phase EPQ. M0129-S2.
-		epqSkipDel := false
-		epqDoDelete := false // abort-confirmed bypass flag
-		for epqRetry := 0; ; epqRetry++ {
-			s, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: vRel, Block: v.blk})
-			if err != nil {
-				return nil, err
-			}
-			s.Lock()
-			oldTup, oldGerr := storage.PageGetHeapTuple(s.Page(), v.slot)
-			if oldGerr != nil {
-				s.Unlock()
-				o.ctx.Pool.Unpin(s)
-				epqSkipDel = true
-				break
-			}
-			if !epqDoDelete && o.ctx.concurrentlyUpdated(oldTup.Header) {
-				xmax := concurrentModifierXID(oldTup.Header, o.ctx.MultiXact)
-				s.Unlock()
-				o.ctx.Pool.Unpin(s)
-				if epqRetry >= epqRetryLimit(o.ctx.Tx.Isolation) {
-					return nil, &ExecError{
-						Code:    "40001",
-						Pos:     o.plan.Pos(),
-						Message: "could not serialize access due to concurrent update",
-					}
-				}
-				if dl, terr := epqWait(o.ctx, xmax); terr != nil {
-					terr.Pos = o.plan.Pos()
-					return nil, terr
-				} else if dl {
-					return nil, &ExecError{
-						Code:    "40001",
-						Pos:     o.plan.Pos(),
-						Message: "could not serialize access due to concurrent update (deadlock)",
-					}
-				}
-				visible, _ := epqRecheckVisible(o.ctx, vRel, v.blk, v.slot)
-				if visible {
-					if o.ctx.Tx.Isolation != transam.IsolationReadCommitted && o.ctx.TxnMgr != nil {
-						aborted, committed := epqXmaxSettled(o.ctx, xmax)
-						if aborted {
-							epqDoDelete = true
-							continue
-						}
-						if committed {
-							return nil, epqSerializationErr(o.ctx, vRel, v.blk, v.slot, o.plan.Pos())
-						}
-						continue
-					}
-					// RC (or no manager): legacy snapshot heuristic.
-					if !o.ctx.Snap.HasInProgress(xmax) {
-						epqDoDelete = true
-						continue
-					}
-					if o.ctx.TxnMgr != nil && o.ctx.TxnMgr.HasAbortedXID(xmax) {
-						epqDoDelete = true
-						continue
-					}
-					continue
-				}
-				// Concurrent tx committed — row was updated or deleted.
-				if o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
-					return nil, &ExecError{
-						Code:    "40001",
-						Pos:     o.plan.Pos(),
-						Message: "could not serialize access due to concurrent update",
-					}
-				}
-				// RC: cross-partition UPDATE sentinel check.
-				if epqSlotMovedToAnotherPartition(o.ctx, vRel, v.blk, v.slot) {
-					return nil, errMovedToAnotherPartition(o.plan.Pos())
-				}
-				// Follow HOT chain, then non-HOT chain. Re-evaluate both
-				// the WHERE predicate (o.pred) and the USING join predicate
-				// (o.plan.UsingPred) against the re-fetched live version.
-				victimCols := v.cols
-				if victimCols == nil {
-					victimCols = tbl.Columns
-				}
-				newBlk := v.blk
-				newSlot, newRow, hotFound, predOk := epqFollowHOT(o.ctx, vRel, v.blk, v.slot, victimCols, nil, nil)
-				chainFound := predOk
-				if !hotFound {
-					if cBlk, cSlot, cRow, cFound := epqFollowChain(o.ctx, vRel, v.blk, v.slot, victimCols, nil, nil); cFound {
-						newBlk, newSlot, newRow, chainFound = cBlk, cSlot, cRow, true
-					}
-				}
-				if !chainFound {
-					epqSkipDel = true
-					break
-				}
-				// TM_SelfModified guard: the EPQ chain can lead into a
-				// version our own transaction wrote through a different
-				// sub-command (e.g. a function called from a CTE's
-				// RETURNING clause). Re-pin at the new slot and check cmax.
-				// Different CID → error; same CID → skip silently.
-				if tms, tmsErr := o.ctx.Pool.Pin(storage.BufferTag{Rel: vRel, Block: newBlk}); tmsErr == nil {
-					tms.RLock()
-					if tmsTup, tmsGerr := storage.PageGetHeapTuple(tms.Page(), newSlot); tmsGerr == nil {
-						if o.ctx.isOwnXID(tmsTup.Header.Xmax) {
-							cmax := transam.GetCmax(tmsTup.Header, o.ctx.comboStore())
-							liveCID := o.ctx.GetCurrentCommandId(true)
-							tms.RUnlock()
-							o.ctx.Pool.Unpin(tms)
-							if cmax != liveCID {
-								return nil, errTupleAlreadyModified("deleted", o.plan.Pos())
-							}
-							// Same CID: TM_SelfModified — skip silently.
-							epqSkipDel = true
-							break
-						}
-					}
-					tms.RUnlock()
-					o.ctx.Pool.Unpin(tms)
-				}
-				// Re-evaluate USING join predicate against new row + USING portion.
-				if o.plan.UsingPred != nil {
-					epqCombined := append(append(Row(nil), newRow...), v.usingPortion...)
-					uv, _ := evalExpr(o.plan.UsingPred, epqCombined, o.ctx)
-					if uv.IsNull() || uv.Kind != KindBool || !uv.BoolValue() {
-						epqSkipDel = true
-						break
-					}
-				}
-				// Row survived EPQ: update victim and retry stamp.
-				v.blk, v.slot = newBlk, newSlot
-				v.oldRow = cloneRow(newRow)
-				v.retOldRow = nil // EPQ-fetched row is in source-table layout
-				continue
-			}
-			oldTupleBytes, _ := oldTup.MarshalBinary()
-			// Preserve a pre-existing non-conflicting foreign locker (M0118-0004
-			// producer). DELETE is StatusUpdate (keysUpdated=true) → no-op unless a
-			// non-conflicting locker survives; wired for sibling-path parity.
-			if stampErr := stampUpdaterXmaxNonHOT(o.ctx, s.Page(), v.slot, oldTup.Header, true); stampErr != nil {
-				s.Unlock()
-				o.ctx.Pool.Unpin(s)
-				if errors.Is(stampErr, storage.ErrUnsupportedItem) {
-					epqSkipDel = true
-					break
-				}
-				return nil, stampErr
-			}
-			derr := markHeapDeleteDirtyAndClearVM(o.ctx, s, vRel, v.blk, v.slot, effectiveWriterXID(o.ctx), oldTupleBytes)
-			s.Unlock()
-			o.ctx.Pool.Unpin(s)
-			if derr != nil {
-				return nil, derr
-			}
-			break
-		}
-		if epqSkipDel {
-			continue
-		}
-		if serr := ssiRecordTupleWrite(o.ctx, vRel, v.blk, v.slot); serr != nil {
-			return nil, serr
-		}
-		// AFTER DELETE triggers, queued to the end of the query (M0146-0076).
-		if len(tbl.Triggers) > 0 {
-			if err := queueAfterRowTriggers(o.ctx, tbl, "delete", v.oldRow, nil, nil); err != nil {
-				return nil, err
-			}
-		}
-		// Use parent-aligned retOldRow for RETURNING when available. M0097-0078.
-		delRetRow := v.oldRow
-		if v.retOldRow != nil {
-			delRetRow = v.retOldRow
-		}
-		o.retTID, o.hasRetTID = storage.ItemPointer{Block: v.blk, Offset: v.slot}, true
-		o.retFrom = v.tbl
-		if err := o.appendDeleteRetRowWithUsing(delRetRow, v.usingPortion); err != nil {
-			return nil, err
-		}
-		o.rowsAffected++
-	}
-	n, err := o.end(&o.retRows)
-	if err != nil {
-		return nil, err
-	}
-	o.rowsAffected += n
-
-	// Yield first RETURNING row inline.
-	if o.retIdx < len(o.retRows) {
-		row := o.retRows[o.retIdx]
-		o.retIdx++
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	return nil, EOF
 }
 
 // scanMatching sequentially scans `rel`, decoding every visible tuple, applying
@@ -9215,12 +5179,21 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 // the whole call is one sequential scan reading every visible tuple, recorded
 // (numscans + tuples_returned) at clean completion. M0118-0009 (`stats`, rung 6).
 func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []catalog.Column, pred optimizer.Expr, fn func(blk storage.BlockNumber, slot uint16, row Row) error) error {
+	return scanMatchingAt(ctx, rel, statOID, cols, pred, nil, fn)
+}
+
+// scanMatchingAt is scanMatching for the row at a place only, unless at is nil.
+func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []catalog.Column, pred optimizer.Expr, at *storage.ItemPointer, fn func(blk storage.BlockNumber, slot uint16, row Row) error) error {
 	nBlocks, err := ctx.Pool.NBlocks(rel)
 	if err != nil {
 		return err
 	}
+	first := storage.BlockNumber(0)
+	if at != nil {
+		first, nBlocks = at.Block, min(nBlocks, at.Block+1)
+	}
 	var examined int64 // visible tuples read across all blocks (tuples_returned)
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
+	for blk := first; blk < nBlocks; blk++ {
 		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 		if err != nil {
 			return err
@@ -9248,7 +5221,11 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 		}
 		var visible []visibleTuple
 		scanRow := make(Row, len(cols))
+		enums := ctx.enumColumns(cols)
 		for slot := uint16(1); slot <= uint16(count); slot++ {
+			if at != nil && slot != at.Offset {
+				continue
+			}
 			tuple, err := storage.PageGetHeapTuple(page, slot)
 			if err != nil {
 				if errors.Is(err, storage.ErrUnsupportedItem) || errors.Is(err, storage.ErrInvalidSlot) {
@@ -9286,10 +5263,13 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 			}
 			storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
 			if err := DecodeRowIntoMctxPGTuple(scanRow, cols, tuple.Data, tuple.Bitmap, storedNatts, nil); err != nil {
-				continue // skip undecodable tuples (e.g. schema mismatch)
+				s.RUnlock()
+				ctx.Pool.Unpin(s)
+				return unreadableTuple(rel, storage.ItemPointer{Block: blk, Offset: slot}, err)
 			}
 			rowCopy := make(Row, len(cols))
 			copy(rowCopy, scanRow)
+			applyEnumColumns(rowCopy, enums)
 			visible = append(visible, visibleTuple{
 				slot: slot,
 				row:  rowCopy,
@@ -9313,8 +5293,8 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 				// pass through with their existing TOAST pointer intact.
 				predRow := vt.row
 				if needsDetoast(predRow) {
-					if dr, derr := DetoastRow(ctx, rel, cols, predRow); derr == nil {
-						predRow = dr
+					if predRow, err = DetoastRow(ctx, rel, cols, predRow); err != nil {
+						return err
 					}
 				}
 				predSlot := &MaterializedSlot{
@@ -9323,7 +5303,7 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 					ctidBlock: uint32(blk),
 					ctidOff:   vt.slot,
 				}
-				v, err := evalExprSlot(pred, predSlot, ctx)
+				v, err := evalQual(pred, predSlot, ctx)
 				if err != nil {
 					return err
 				}
@@ -9361,7 +5341,7 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 // that lock across statements. The lockmgr tuple tag is statement-scoped
 // (ReleaseAll at each Query message's end), so a cross-statement holder has
 // already dropped it — cross-statement blocking instead rides this persisted
-// lock-only xmax, the same durable signal stampLockInner's wait branch reads.
+// lock-only xmax, the same durable signal lockVersion's wait branch reads.
 //
 // reqStatus is StatusUpdate for a DELETE or a key-column UPDATE (conflicts with
 // every lock strength incl. FOR KEY SHARE) and StatusNoKeyUpdate for a no-key
@@ -9372,16 +5352,18 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 // GOTCHA: a MultiXactId and a TransactionID share the uint32 space and
 // HEAP_XMAX_IS_MULTI is the only disambiguator, so a multi xmax is resolved
 // through the member store and never handed to IsXIDActive directly. A real
-// updater/deleter (xmax not lock-only) is left to the isConcurrentlyUpdated /
+// updater/deleter (xmax not lock-only) is left to the heapTupleUpdateStatus /
 // EPQ path; this helper only covers pure row locks.
 func conflictingRowLockHolders(ctx *Context, h storage.HeapTupleHeader, reqStatus multixact.Status) []storage.TransactionID {
 	if ctx.TxnMgr == nil {
 		return nil
 	}
-	if h.Xmax == storage.InvalidTransactionID || ctx.isOwnXID(h.Xmax) {
+	if h.Xmax == storage.InvalidTransactionID || !storage.IsHeapTupleXmaxMulti(h.Infomask) && ctx.isOwnXID(h.Xmax) {
 		return nil
 	}
-	if !storage.IsHeapTupleLockOnly(h.Infomask) {
+	// The updater in a multixact may have rolled back, and the others that it
+	// names still have their locks.
+	if !storage.IsHeapTupleLockOnly(h.Infomask) && !storage.IsHeapTupleXmaxMulti(h.Infomask) {
 		return nil
 	}
 	if storage.IsHeapTupleXmaxMulti(h.Infomask) {
@@ -9457,15 +5439,15 @@ func selfRowLockMember(ctx *Context, h storage.HeapTupleHeader) bool {
 
 // waitForConflictingRowLock blocks the current write until no still-active
 // foreign transaction holds a conflicting row lock on (rel,blk,slot). It is the
-// write-path counterpart to the lock-only wait branch in stampLockInner: a row
+// write-path counterpart to the lock-only wait branch in lockVersion: a row
 // lock propagated forward by heap_lock_updated_tuple onto a live version must
 // stall a conflicting UPDATE / DELETE until the holder commits or aborts (the
 // heap_update / heap_delete MultiXactIdWait / XactLockTableWait step). A
 // lock-only xmax never relocates the row, so blk/slot stay valid across the
 // wait; a genuine concurrent updater is still handled by the caller's EPQ loop.
-// Each holder is waited on via epqWait, which registers a wait-for-graph edge,
+// Each holder is waited on via waitForRowHolder, which registers a wait-for-graph edge,
 // so a lock cycle surfaces as a 40001 deadlock rather than hanging.
-func waitForConflictingRowLock(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber, slot uint16, reqStatus multixact.Status, pos int) error {
+func waitForConflictingRowLock(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber, slot uint16, reqStatus multixact.Status) error {
 	tupleTagged := false
 	for {
 		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
@@ -9505,12 +5487,8 @@ func waitForConflictingRowLock(ctx *Context, rel storage.RelFileNode, blk storag
 			tupleTagged = true
 		}
 		for _, hx := range holders {
-			if dl, terr := epqWait(ctx, hx); terr != nil {
-				terr.Pos = pos
-				return terr
-			} else if dl {
-				return &ExecError{Code: "40001", Pos: pos,
-					Message: "could not serialize access due to concurrent update (deadlock)"}
+			if err := waitForXact(ctx, hx, &lockWait{waitLock, storage.ItemPointer{Block: blk, Offset: slot}, rel}); err != nil {
+				return err
 			}
 		}
 	}
@@ -9581,7 +5559,7 @@ func indexRowKeyValuesOpt(idx *catalog.Index, cols []catalog.Column, row Row, ke
 		var col *catalog.Column
 		var colOrd int
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) {
+			if cols[i].Name == idxColName {
 				col = &cols[i]
 				colOrd = i
 				break
@@ -9620,7 +5598,7 @@ func indexRowKeyValuesOpt(idx *catalog.Index, cols []catalog.Column, row Row, ke
 
 // maintainUniqueIndexesForInsert updates all unique/primary btree indexes
 // on tbl after a heap row has been inserted at ptr. Ensures that subsequent
-// index scans (updateViaIndex, planIndexScanFromWhere) can locate the row.
+// index scans (planIndexScanFromWhere) can locate the row.
 // M0100-0005. A row that cannot be filed in one of them fails the statement, as
 // in PG: an index without an entry for a visible row gives wrong results and
 // lets duplicates in. M0149-0098.
@@ -9631,7 +5609,9 @@ func maintainUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []cat
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		// A partial index files only the rows its predicate admits
 		// (ExecInsertIndexTuples, M0148-0001c3).
-		if !indexPredicateAdmits(ctx, idx, tbl, cols, row) {
+		if ok, err := partialIndexAdmits(ctx, idx, tbl, cols, row); err != nil {
+			return err
+		} else if !ok {
 			continue
 		}
 		if _, err := insertIndexEntry(ctx, idx, tbl, cols, row, ptr); err != nil {
@@ -9660,6 +5640,14 @@ func openIndexForInsert(ctx *Context, idx *catalog.Index, ptr storage.ItemPointe
 // its key. The key is nil when the row has no entry: a NULL key in an index
 // that does not store them.
 func insertIndexEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer) ([]byte, error) {
+	if idx.IsExclusion && idx.ExclusionOp == "&&" {
+		// There is no entry: the others find the row in the heap.
+		if p := takeUniqueProbe(ctx, row, idx); p != nil {
+			*p.own = ptr
+			return nil, insertUnique(p.stripe, p, func() error { return nil })
+		}
+		return nil, nil
+	}
 	tree, err := openIndexForInsert(ctx, idx, ptr)
 	if tree == nil || err != nil {
 		return nil, err
@@ -9673,8 +5661,11 @@ func insertIndexEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols
 		// (idx.Columns[i] == ""); evaluate the stored ColExprs. Only the blob
 		// format needs this: a tuple-format index evaluates its expressions in
 		// indexEntryKey. M0100-0005, M0130-S11.4 slice 3b-2c-ii-B2-c-vii.
-		if key, err = encodeExprIndexKey(ctx, idx, tbl, row); err != nil {
-			return nil, indexRowError(err, idx, ptr, 0)
+		var known bool
+		if key, known = takeExprKey(ctx, row, idx); !known {
+			if key, err = encodeExprIndexKey(ctx, idx, tbl, row); err != nil {
+				return nil, indexRowError(err, idx, ptr, 0)
+			}
 		}
 	}
 	p := takeUniqueProbe(ctx, row, idx)
@@ -9721,7 +5712,7 @@ func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, ro
 			var col *catalog.Column
 			var colOrd int
 			for j := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[j].Name, colName) {
+				if tbl.Columns[j].Name == colName {
 					col = &tbl.Columns[j]
 					colOrd = j
 					break
@@ -9741,7 +5732,7 @@ func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, ro
 			out = append(out, keyPart...)
 		} else if i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
 			// Expression column — resolve then evaluate.
-			planExpr, err := optimizer.ResolveIndexPredicate(*idx.ColExprs[i], tbl)
+			planExpr, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(ctx), *idx.ColExprs[i], tbl)
 			if err != nil || planExpr == nil {
 				return nil, err
 			}
@@ -9774,7 +5765,7 @@ func rowHasNullKeyColumn(idx *catalog.Index, cols []catalog.Column, row Row) boo
 			continue
 		}
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) && i < len(row) {
+			if cols[i].Name == idxColName && i < len(row) {
 				if row[i].IsNull() {
 					return true
 				}
@@ -9800,7 +5791,7 @@ func nndKeyColumnsEqual(idx *catalog.Index, cols []catalog.Column, oldRow, newRo
 		ord := -1
 		var col *catalog.Column
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) {
+			if cols[i].Name == idxColName {
 				ord = i
 				col = &cols[i]
 				break
@@ -9844,7 +5835,7 @@ func nndDetail(ctx *Context, idx *catalog.Index, cols []catalog.Column, row Row)
 		colNames = append(colNames, pgQuoteIdent(idxCol))
 		val := "null"
 		for i, col := range cols {
-			if strings.EqualFold(col.Name, idxCol) && i < len(row) {
+			if col.Name == idxCol && i < len(row) {
 				if !row[i].IsNull() {
 					val = detailValueText(ctx, col.Type, row[i])
 				}
@@ -9872,15 +5863,15 @@ func nndDetail(ctx *Context, idx *catalog.Index, cols []catalog.Column, row Row)
 // ON CONFLICT follow-up slice (design 0119-0004 §2.1); the plain INSERT/UPDATE
 // callers only consume the boolean. Mirrors the heap-scan pattern of
 // checkGistOverlapExclusion. Design 0119-0004.
-func checkNullsNotDistinctViaHeapScan(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode) (storage.ItemPointer, bool) {
+func checkNullsNotDistinctViaHeapScan(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode) (storage.ItemPointer, bool, error) {
 	keyCols, ok := resolveNNDKeyColsFromRow(tbl, idx, cols, row)
 	if !ok {
-		return storage.ItemPointer{}, false
+		return storage.ItemPointer{}, false, nil
 	}
 	// Immediate check: the candidate row is not yet inserted, so the FIRST live
 	// matching tuple is the duplicate (stopAt=1).
-	count, ptr := scanNNDLiveMatches(ctx, tbl, rel, keyCols, 1)
-	return ptr, count >= 1
+	count, ptr, err := scanNNDLiveMatches(ctx, tbl, rel, keyCols, 1)
+	return ptr, count >= 1, err
 }
 
 // nndKeyCol is one resolved index key column for a NULLS NOT DISTINCT heap scan:
@@ -9907,7 +5898,7 @@ func resolveNNDKeyColsFromRow(tbl *catalog.Table, idx *catalog.Index, cols []cat
 		var candVal Datum
 		foundCand := false
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) && i < len(row) {
+			if cols[i].Name == idxColName && i < len(row) {
 				candVal = row[i]
 				foundCand = true
 				break
@@ -9934,7 +5925,7 @@ func resolveNNDKeyColsFromRow(tbl *catalog.Table, idx *catalog.Index, cols []cat
 // and *catalog.Column (case-insensitive), or (-1, nil) if absent.
 func nndTableColumn(tbl *catalog.Table, name string) (int, *catalog.Column) {
 	for j := range tbl.Columns {
-		if strings.EqualFold(tbl.Columns[j].Name, name) {
+		if tbl.Columns[j].Name == name {
 			return j, &tbl.Columns[j]
 		}
 	}
@@ -9948,85 +5939,32 @@ func nndTableColumn(tbl *catalog.Table, name string) (int, *catalog.Column) {
 // ItemPointer. Shared by the immediate NND check (stopAt=1: any match is a dup)
 // and the deferred-at-COMMIT recheck (stopAt=2: the candidate row is itself one
 // match, so ≥2 is the violation). 0119-0004-deferred-unique-nnd.
-func scanNNDLiveMatches(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, keyCols []nndKeyCol, stopAt int) (int, storage.ItemPointer) {
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return 0, storage.ItemPointer{}
-	}
-	matches := 0
-	var first storage.ItemPointer
-	decRow := make(Row, len(tbl.Columns))
-	for b := storage.BlockNumber(0); b < nBlocks; b++ {
-		s, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: b})
-		if perr != nil {
-			continue
-		}
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		count, cerr := storage.PageLinePointerCount(page)
-		if cerr != nil {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tup, terr := storage.PageGetHeapTuple(page, slotIdx)
-			if terr != nil {
+func scanNNDLiveMatches(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, keyCols []nndKeyCol, stopAt int) (matches int, first storage.ItemPointer, err error) {
+	holds := func(h *storage.HeapTupleHeader) bool { return tupleHoldsUniqueKey(ctx, *h) }
+	err = scanHeap(ctx, rel, tbl.Columns, holds, func(ptr storage.ItemPointer, tuple storage.HeapTuple, row Row) (bool, error) {
+		for _, kc := range keyCols {
+			if kc.tblOrd >= len(row) || row[kc.tblOrd].IsNull() != kc.candNull {
+				return false, nil
+			}
+			if kc.candNull {
 				continue
 			}
-			if !tupleHoldsUniqueKey(ctx, tup.Header) {
-				continue
+			key, err := indexColumnFingerprint(row[kc.tblOrd], kc.col)
+			if err != nil {
+				return false, err
 			}
-			storedNatts := int(tup.Header.Infomask2 & 0x07FF)
-			if decErr := DecodeRowIntoMctxPGTuple(decRow, tbl.Columns, tup.Data, tup.Bitmap, storedNatts, nil); decErr != nil {
-				continue
-			}
-			match := true
-			for _, kc := range keyCols {
-				if kc.tblOrd >= len(decRow) {
-					match = false
-					break
-				}
-				existVal := decRow[kc.tblOrd]
-				if kc.candNull {
-					if !existVal.IsNull() {
-						match = false
-						break
-					}
-					continue
-				}
-				if existVal.IsNull() {
-					match = false
-					break
-				}
-				existKey, eerr := indexColumnFingerprint(existVal, kc.col)
-				if eerr != nil || !bytes.Equal(existKey, kc.candKey) {
-					match = false
-					break
-				}
-			}
-			if match {
-				noteKeyHolder(ctx, tup.Header)
-				if matches == 0 {
-					first = storage.ItemPointer{Block: b, Offset: slotIdx}
-				}
-				matches++
-				if matches >= stopAt {
-					s.RUnlock()
-					ctx.Pool.Unpin(s)
-					return matches, first
-				}
+			if !bytes.Equal(key, kc.candKey) {
+				return false, nil
 			}
 		}
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-	}
-	return matches, first
+		noteKeyHolder(ctx, tuple.Header)
+		if matches == 0 {
+			first = ptr
+		}
+		matches++
+		return matches >= stopAt, nil
+	})
+	return matches, first, err
 }
 
 // checkUniqueIndexesForInsert enforces unique-constraint violations at INSERT
@@ -10061,12 +5999,14 @@ func checkUniqueIndexesForInsertExcept(ctx *Context, tbl *catalog.Table, cols []
 	dropUniqueProbes(ctx)
 	rel := ctx.Catalog.RelFileNode(tbl)
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if !idx.Unique && !idx.Primary || exceptOID != 0 && idx.OID == exceptOID {
+		if !idx.Unique && !idx.Primary && !idx.IsExclusion || exceptOID != 0 && idx.OID == exceptOID {
 			continue
 		}
 		// A row outside a partial unique index's predicate is not in the
 		// index and cannot conflict there (M0148-0001c3).
-		if !indexPredicateAdmits(ctx, idx, tbl, cols, row) {
+		if ok, err := partialIndexAdmits(ctx, idx, tbl, cols, row); err != nil {
+			return err
+		} else if !ok {
 			continue
 		}
 		if err := checkUniqueIndex(ctx, tbl, idx, cols, row, rel, pos); err != nil {
@@ -10140,17 +6080,27 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 	dropUniqueProbes(ctx)
 	rel := ctx.Catalog.RelFileNode(tbl)
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if !idx.Unique && !idx.Primary {
+		if !idx.Unique && !idx.Primary && !idx.IsExclusion {
 			continue
 		}
 		// A partial unique index constrains only the rows its predicate
 		// admits; an update that moves a row INTO the predicate must be
 		// probed even with its key unchanged (M0148-0001c3).
-		if !indexPredicateAdmits(ctx, idx, tbl, cols, newRow) {
+		if ok, err := partialIndexAdmits(ctx, idx, tbl, cols, newRow); err != nil {
+			return err
+		} else if !ok {
 			continue
 		}
-		newlyAdmitted := idx.HasPredicate && oldRow != nil && !indexPredicateAdmits(ctx, idx, tbl, cols, oldRow)
-		if !forceAll && oldRow != nil && !newlyAdmitted && !indexKeyColumnsChanged(idx, cols, oldRow, newRow, ctx.Catalog) {
+		newlyAdmitted := false
+		if idx.HasPredicate && oldRow != nil {
+			was, err := partialIndexAdmits(ctx, idx, tbl, cols, oldRow)
+			if err != nil {
+				return err
+			}
+			newlyAdmitted = !was
+		}
+		if !forceAll && oldRow != nil && !newlyAdmitted &&
+			(indexHasExprKey(idx) && indexColumnsEqual(idx, cols, oldRow, newRow) || !indexKeyColumnsChanged(idx, cols, oldRow, newRow, ctx.Catalog)) {
 			// Key columns unchanged — cannot collide with itself. Skip the probe.
 			continue
 		}
@@ -10164,17 +6114,37 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 	return nil
 }
 
+// uniqueProbeKey is indexRowProbeKey for every index: the entries of an index
+// over an expression without a known type, such as a call of a user's function,
+// have a key of their own (insertIndexEntry).
+func uniqueProbeKey(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row) ([]byte, error) {
+	key, err := ctx.indexRowProbeKey(idx, cols, row)
+	if key == nil && err == nil && ctx.pgIndexKeyDesc(idx) == nil {
+		return encodeExprIndexKey(ctx, idx, tbl, row)
+	}
+	return key, err
+}
+
 // checkUniqueIndex checks row's key in the unique index idx, or queues the
 // check of a deferrable constraint. The passed check is kept for the insert of
 // the entry (unique_insert.go).
 func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode, pos int) error {
+	if idx.Order.Wrong() {
+		return misorderedIndexError(idx)
+	}
+	if idx.IsExclusion {
+		return checkExclusionConstraint(ctx, tbl, idx, cols, row, rel, pos)
+	}
 	tree, err := openIndexBTree(ctx, idx, ctx.Catalog.IndexRelFileNode(idx))
 	if err != nil {
 		return nil
 	}
-	key, err := ctx.indexRowProbeKey(idx, cols, row)
+	key, err := uniqueProbeKey(ctx, tbl, idx, cols, row)
 	if err != nil {
-		return nil
+		return nil // it fails again, and with the row, when the entry is made
+	}
+	if indexHasExprKey(idx) && ctx.pgIndexKeyDesc(idx) == nil {
+		keepExprKey(ctx, row, idx, key)
 	}
 	if key == nil {
 		// A row with a NULL key column has no probe key: NULLs do not collide.
@@ -10196,21 +6166,21 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 		// rows is how many live rows hold the key; the repeated check runs
 		// after the row itself was written.
 		check := func(rows int) error {
-			if n, _ := scanNNDLiveMatches(ctx, tbl, rel, keyCols, rows); n < rows {
-				return nil
+			if n, _, err := scanNNDLiveMatches(ctx, tbl, rel, keyCols, rows); err != nil || n < rows {
+				return err
 			}
-			return &ExecError{
+			return (&ExecError{
 				Code:    "23505",
 				Pos:     pos,
 				Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
 				Detail:  nndDetail(ctx, idx, cols, row),
-			}
+			}).aboutConstraint(tbl, idx.Name)
 		}
 		p := beginUniqueProbe(ctx, idx, cols, nil)
-		if err := waitForKeyHolders(ctx, pos, func() error { return check(1) }); err != nil {
+		if err := waitForKeyHolders(ctx, func() error { return check(1) }); err != nil {
 			return err
 		}
-		p.check = func() error { return waitForKeyHolders(ctx, pos, func() error { return check(2) }) }
+		p.check = func() error { return waitForKeyHolders(ctx, func() error { return check(2) }) }
 		p.free = func() bool { return check(2) == nil }
 		keepUniqueProbe(ctx, row, p)
 		return nil
@@ -10223,64 +6193,50 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 	}
 	detail := func() string { return buildUniqueConstraintDetail(ctx, idx, cols, row) }
 	p := beginUniqueProbe(ctx, idx, cols, key)
-	p.check = func() error { return uniqueCheckWithWait(ctx, rel, tree, key, idx.Name, detail, pos) }
+	p.check = func() error { return uniqueCheckWithWait(ctx, tbl, rel, tree, key, idx.Name, detail, pos) }
 	if err := p.check(); err != nil {
 		return err
 	}
 	p.free = func() bool {
-		holder, live, _ := scanUniqueKey(ctx, rel, tree, key)
-		return holder == storage.InvalidTransactionID && !live
+		holder, live, _, err := scanUniqueKey(ctx, rel, tree, key)
+		return err == nil && holder == storage.InvalidTransactionID && !live
 	}
 	keepUniqueProbe(ctx, row, p)
 	return nil
 }
 
-// checkExclusionConstraintsForInsert enforces exclusion-constraint violations at
-// INSERT time. For btree EXCLUDE ... WITH = constraints (equality exclusion),
-// this is equivalent to a uniqueness check. Returns 23P01 (exclusion_violation)
-// if a live tuple with the same exclusion-column values already exists.
-func checkExclusionConstraintsForInsert(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, pos int) error {
-	if ctx.Catalog == nil || ctx.Pool == nil {
+// checkExclusionConstraint is checkUniqueIndex for the index of an EXCLUDE
+// constraint: 23P01 if a live row conflicts with row. For EXCLUDE ... WITH = on
+// a btree this is a uniqueness check.
+func checkExclusionConstraint(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode, pos int) error {
+	// DEFERRABLE INITIALLY DEFERRED (or SET CONSTRAINTS … DEFERRED): queue the
+	// candidate for a COMMIT-time re-probe instead of raising now, so a
+	// transient conflict resolved before COMMIT is allowed. 0119-0004.
+	if excludeCheckDeferred(ctx, idx) {
+		queueDeferredExclusionCheck(ctx, tbl, idx, cols, row)
 		return nil
 	}
-	rel := ctx.Catalog.RelFileNode(tbl)
-	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if !idx.IsExclusion {
-			continue
+	switch idx.ExclusionOp {
+	case "=":
+		tree, err := openIndexBTree(ctx, idx, ctx.Catalog.IndexRelFileNode(idx))
+		if err != nil {
+			return nil
 		}
-		// DEFERRABLE INITIALLY DEFERRED (or SET CONSTRAINTS … DEFERRED): queue the
-		// candidate for a COMMIT-time re-probe instead of raising now, so a
-		// transient conflict resolved before COMMIT is allowed. 0119-0004.
-		if excludeCheckDeferred(ctx, idx) {
-			queueDeferredExclusionCheck(ctx, tbl, idx, cols, row)
-			continue
+		key, err := uniqueProbeKey(ctx, tbl, idx, cols, row)
+		if err != nil || key == nil {
+			return nil
 		}
-		switch idx.ExclusionOp {
-		case "=":
-			idxRel := ctx.Catalog.IndexRelFileNode(idx)
-			tree, err := openIndexBTree(ctx, idx, idxRel)
-			if err != nil {
-				continue
-			}
-			key, err := ctx.indexRowProbeKey(idx, cols, row)
-			if err != nil || key == nil {
-				continue
-			}
-			detail := buildExclusionConstraintDetail(ctx, idx, cols, row)
-			p := beginUniqueProbe(ctx, idx, cols, key)
-			once := func() error { return exclusionCheckOnce(ctx, rel, tree, key, idx.Name, detail, pos) }
-			p.check = func() error { return waitForKeyHolders(ctx, pos, once) }
-			if raiseErr := p.check(); raiseErr != nil {
-				return raiseErr
-			}
-			p.free = func() bool { return once() == nil }
-			keepUniqueProbe(ctx, row, p)
-		case "&&":
-			// GiST overlap exclusion: seqscan heap and check box overlap.
-			if raiseErr := checkGistOverlapExclusion(ctx, tbl, idx, cols, row, rel, pos); raiseErr != nil {
-				return raiseErr
-			}
+		detail := buildExclusionConstraintDetail(ctx, idx, cols, row)
+		p := beginUniqueProbe(ctx, idx, cols, key)
+		once := func() error { return exclusionCheckOnce(ctx, tbl, rel, tree, key, idx.Name, detail, pos) }
+		p.check = func() error { return waitForKeyHolders(ctx, once) }
+		if err := p.check(); err != nil {
+			return err
 		}
+		p.free = func() bool { return once() == nil }
+		keepUniqueProbe(ctx, row, p)
+	case "&&":
+		return checkGistOverlapExclusion(ctx, tbl, idx, cols, row, rel, pos)
 	}
 	return nil
 }
@@ -10323,79 +6279,52 @@ func checkGistOverlapExclusion(ctx *Context, tbl *catalog.Table, idx *catalog.In
 	if excColIdx < 0 {
 		return nil
 	}
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return nil
+	holds := func(h *storage.HeapTupleHeader) bool { return tupleHoldsUniqueKey(ctx, *h) }
+	var own storage.ItemPointer
+	once := func() error {
+		return scanHeap(ctx, rel, tbl.Columns, holds, func(ptr storage.ItemPointer, tup storage.HeapTuple, old Row) (bool, error) {
+			if own.Offset != 0 && ptr == own {
+				return false, nil
+			}
+			existBoxStr, ok := datumAsString(old[excColIdx])
+			if !ok {
+				return false, nil
+			}
+			exUR, exLL, ok := parseBoxText(existBoxStr)
+			if !ok || !boxesOverlap(newUR, newLL, exUR, exLL) {
+				return false, nil
+			}
+			if in, err := partialIndexAdmits(ctx, idx, tbl, tbl.Columns, old); err != nil || !in {
+				return false, err
+			}
+			noteExclusionHolder(ctx, tup.Header, ptr, rel)
+			return true, (&ExecError{
+				Code:    "23P01",
+				Pos:     pos,
+				Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
+				Detail: fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
+					pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr),
+			}).aboutConstraint(tbl, idx.Name)
+		})
 	}
-	decRow := make(Row, len(tbl.Columns))
-	for b := storage.BlockNumber(0); b < nBlocks; b++ {
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: b})
-		if err != nil {
-			continue
-		}
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		count, cerr := storage.PageLinePointerCount(page)
-		if cerr != nil {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tup, terr := storage.PageGetHeapTuple(page, slotIdx)
-			if terr != nil {
-				continue
-			}
-			if !tupleHoldsUniqueKey(ctx, tup.Header) {
-				continue
-			}
-			storedNatts := int(tup.Header.Infomask2 & 0x07FF)
-			if decErr := DecodeRowIntoMctxPGTuple(decRow, tbl.Columns, tup.Data, tup.Bitmap, storedNatts, nil); decErr != nil {
-				continue
-			}
-			if excColIdx >= len(decRow) {
-				continue
-			}
-			existBoxStr, ok2 := datumAsString(decRow[excColIdx])
-			if !ok2 {
-				continue
-			}
-			exUR, exLL, ok3 := parseBoxText(existBoxStr)
-			if !ok3 {
-				continue
-			}
-			// Check overlap: !(a.ur < b.ll || b.ur < a.ll) on both axes.
-			if !(newUR[0] < exLL[0] || exUR[0] < newLL[0] || newUR[1] < exLL[1] || exUR[1] < newLL[1]) {
-				s.RUnlock()
-				ctx.Pool.Unpin(s)
-				detail := fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
-					pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr)
-				return &ExecError{
-					Code:    "23P01",
-					Pos:     pos,
-					Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
-					Detail:  detail,
-				}
-			}
-		}
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
+	// Boxes that overlap are not equal, so the whole index is one stripe.
+	p := beginUniqueProbe(ctx, idx, cols, nil)
+	p.check = func() error { return waitForKeyHolders(ctx, once) }
+	if err := p.check(); err != nil {
+		return err
 	}
+	p.free, p.own = func() bool { return once() == nil }, &own
+	keepUniqueProbe(ctx, row, p)
 	return nil
 }
 
 // exclusionCheckOnce probes a btree exclusion index for a conflicting live tuple.
-func exclusionCheckOnce(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName, detail string, pos int) error {
+func exclusionCheckOnce(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName, detail string, pos int) error {
 	liveConflict := false
-	_ = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
+	err := tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
 		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 		if perr != nil {
-			return true, nil
+			return false, perr
 		}
 		slot.RLock()
 		// The index entry references the update-chain ROOT — a committed
@@ -10403,10 +6332,10 @@ func exclusionCheckOnce(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTre
 		// liveness check runs per member (M0143-0010, same defect class as
 		// uniqueCheckWithWait).
 		stop := false
-		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, _ uint16) bool {
+		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, at uint16) bool {
 			if tupleHoldsUniqueKey(ctx, tuple.Header) {
 				liveConflict = true
-				noteKeyHolder(ctx, tuple.Header)
+				noteExclusionHolder(ctx, tuple.Header, storage.ItemPointer{Block: ptr.Block, Offset: at}, rel)
 				stop = true
 				return false
 			}
@@ -10416,13 +6345,16 @@ func exclusionCheckOnce(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTre
 		ctx.Pool.Unpin(slot)
 		return !stop, nil
 	})
+	if err != nil {
+		return err
+	}
 	if liveConflict {
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23P01",
 			Pos:     pos,
 			Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idxName),
 			Detail:  detail,
-		}
+		}).aboutConstraint(tbl, idxName)
 	}
 	return nil
 }
@@ -10451,12 +6383,12 @@ func buildExclusionConstraintDetail(ctx *Context, idx *catalog.Index, cols []cat
 }
 
 // scanUniqueKey looks for the first row holding key: one that another open
-// transaction inserted (its xid is returned), or a live one.
-func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte) (inflightXmin storage.TransactionID, liveConflict bool, conflictPtr storage.ItemPointer) {
-	_ = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
+// transaction inserted or is deleting (its xid is returned), or a live one.
+func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte) (holder storage.TransactionID, liveConflict bool, conflictPtr storage.ItemPointer, err error) {
+	err = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
 		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 		if perr != nil {
-			return true, nil
+			return false, perr
 		}
 		slot.RLock()
 		// The index entry references the update-chain ROOT: after a
@@ -10466,19 +6398,22 @@ func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, ke
 		// each member is checked in chain order.
 		stop := false
 		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, mslot uint16) bool {
-			xmin := tuple.Header.Xmin
 			// In-flight other-xact insert: must wait. A sub-XID of our own
 			// transaction tree must never enter this branch (the row is live and
 			// the caller raises 23505 instead), or the wait blocks forever on
 			// goopg's own subtransaction. M0134-0077.
-			if ctx.TxnMgr != nil && xmin != storage.InvalidTransactionID &&
-				!xidIsSelf(ctx, xmin) &&
-				ctx.TxnMgr.IsXIDActive(xmin) {
-				inflightXmin = xmin
+			if openForeignXID(ctx, tuple.Header.Xmin) {
+				holder = tuple.Header.Xmin
 				stop = true
 				return false
 			}
 			if tupleHoldsUniqueKey(ctx, tuple.Header) {
+				// Whether the key stays is decided by the open deleter.
+				if xmax := openForeignDeleter(ctx, tuple.Header); xmax != storage.InvalidTransactionID {
+					holder = xmax
+					stop = true
+					return false
+				}
 				liveConflict = true
 				conflictPtr = storage.ItemPointer{Block: ptr.Block, Offset: mslot}
 				stop = true
@@ -10490,28 +6425,32 @@ func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, ke
 		ctx.Pool.Unpin(slot)
 		return !stop, nil
 	})
-	return inflightXmin, liveConflict, conflictPtr
+	return holder, liveConflict, conflictPtr, err
 }
 
 // uniqueCheckWithWait probes a unique btree for a conflicting live tuple.
-// If the conflict row was inserted by another in-flight xact (xmin is active
-// and not ours), it waits for that xact to commit or abort then re-checks:
-//   - Committed + SERIALIZABLE/RR → 40001 serialization failure
-//   - Committed + RC              → 23505 unique violation
-//   - Aborted                     → no conflict, continue
+// If the conflict row was inserted or is being deleted by another in-flight
+// xact, it waits for that xact to commit or abort then re-checks:
+//   - the key stays: 23505, or 40001 when a SERIALIZABLE writer is a pivot
+//   - the key is gone: no conflict, continue
 //
 // Mirrors upstream heap_check_unique's WaitForLockersMultiple path that
 // produces the <waiting ...> interleaving seen in read-write-unique.spec.
 // detail renders the DETAIL only when a conflict is raised: the typed output
 // path is too costly for every insert into a unique index (M0146-0083).
-func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName string, detail func() string, pos int) error {
-	var inflightXmin storage.TransactionID
+func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName string, detail func() string, pos int) error {
+	var holder storage.TransactionID
 	var liveConflict bool
 	var conflictPtr storage.ItemPointer
-	scanOnce := func() { inflightXmin, liveConflict, conflictPtr = scanUniqueKey(ctx, rel, tree, key) }
+	scanOnce := func() (err error) {
+		holder, liveConflict, conflictPtr, err = scanUniqueKey(ctx, rel, tree, key)
+		return err
+	}
 
-	scanOnce()
-	if inflightXmin != storage.InvalidTransactionID {
+	if err := scanOnce(); err != nil {
+		return err
+	}
+	if holder != storage.InvalidTransactionID {
 		// _bt_check_unique → XactLockTableWait: the wait joins the
 		// wait-for graph, and a cycle is PG's "deadlock detected" (40P01)
 		// instead of a wait that never ends. M0149-0063c.
@@ -10520,21 +6459,14 @@ func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 		// is waited for too, as _bt_check_unique retries. Taking it for a
 		// committed duplicate failed every one of several transactions that
 		// wrote the key at once, so none of them stored it. M0149-0124.
-		for inflightXmin != storage.InvalidTransactionID {
-			if ctx.Tx.XID != storage.InvalidTransactionID {
-				if registerWFGAndCheckCycle(ctx.Tx.XID, inflightXmin) {
-					return &ExecError{Code: "40P01", Pos: pos, Message: "deadlock detected"}
-				}
+		for holder != storage.InvalidTransactionID {
+			// PostgreSQL names the new tuple, which goopg stores after the check.
+			if err := waitForXact(ctx, holder, nil); err != nil {
+				return err
 			}
-			// Block until the other transaction commits or rolls back.
-			werr := ctx.TxnMgr.WaitForXID(ctx.Ctx, inflightXmin)
-			if ctx.Tx.XID != storage.InvalidTransactionID {
-				deregisterWFG(ctx.Tx.XID)
+			if err := scanOnce(); err != nil {
+				return err
 			}
-			if werr != nil {
-				return werr
-			}
-			scanOnce()
 		}
 		if liveConflict {
 			if ctx.Tx.Isolation == transam.IsolationSerializable {
@@ -10574,14 +6506,6 @@ func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 						Hint:    "The transaction might succeed if retried.",
 					}
 				}
-			} else if ctx.Tx.Isolation == transam.IsolationRepeatableRead {
-				return &ExecError{
-					Code:    "40001",
-					Pos:     pos,
-					Message: "could not serialize access due to read/write dependencies among transactions",
-					Detail:  "Reason code: Canceled on identification as a pivot, during write.",
-					Hint:    "The transaction might succeed if retried.",
-				}
 			}
 		} else {
 			// Other xact rolled back — no conflict.
@@ -10590,12 +6514,12 @@ func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 	}
 
 	if liveConflict {
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23505",
 			Pos:     pos,
 			Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idxName),
 			Detail:  detail(),
-		}
+		}).aboutConstraint(tbl, idxName)
 	}
 	return nil
 }
@@ -10636,11 +6560,11 @@ func buildUniqueConstraintDetail(ctx *Context, idx *catalog.Index, cols []catalo
 func buildInheritColMap(parentCols, childCols []catalog.Column) []int {
 	childByName := make(map[string]int, len(childCols))
 	for i, c := range childCols {
-		childByName[strings.ToLower(c.Name)] = i
+		childByName[c.Name] = i
 	}
 	m := make([]int, len(parentCols))
 	for i, pc := range parentCols {
-		if ci, ok := childByName[strings.ToLower(pc.Name)]; ok {
+		if ci, ok := childByName[pc.Name]; ok {
 			m[i] = ci
 		} else {
 			m[i] = -1
@@ -10669,11 +6593,11 @@ func remapChildRowToParent(childRow Row, colMap []int) Row {
 func remapParentRowToChild(parentRow Row, childRaw Row, parentCols, childCols []catalog.Column) Row {
 	parentByName := make(map[string]int, len(parentCols))
 	for i, pc := range parentCols {
-		parentByName[strings.ToLower(pc.Name)] = i
+		parentByName[pc.Name] = i
 	}
 	out := make(Row, len(childCols))
 	for ci, cc := range childCols {
-		if pi, ok := parentByName[strings.ToLower(cc.Name)]; ok {
+		if pi, ok := parentByName[cc.Name]; ok {
 			out[ci] = parentRow[pi]
 		} else if ci < len(childRaw) {
 			out[ci] = childRaw[ci]
@@ -10854,7 +6778,6 @@ func writeHeapRowReturning(ctx *Context, rel storage.RelFileNode, cols []catalog
 // preparedHeapTuple is a row turned into its on-disk heap tuple — toasted,
 // encoded and stamped — but not yet placed on a page.
 type preparedHeapTuple struct {
-	tuple storage.HeapTuple
 	bytes []byte
 }
 
@@ -10877,41 +6800,36 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 	}
 
 	// TOAST oversized column values before encoding (M0046-0006).
-	var toastErr error
-	row, toastErr = ToastLargeColumnsIfNeeded(ctx, rel, cols, row)
-	if toastErr != nil {
-		return none, &ExecError{Code: "XX000", Message: toastErr.Error()}
-	}
-
+	//
 	// Always encode in PG-native physical format (M0111-0002): a single
 	// on-disk heap-tuple format, byte-valid for a PG standby's
 	// heap_deform_tuple. goopg reads it back by selecting the decoder from the
 	// tuple header (natts/bitmap) in DecodeRowIntoMctxPGTuple.
-	body, encErr := EncodeRowPGCtx(cols, row, ctx, 0)
-	if encErr != nil {
-		// Preserve ExecError (e.g. 22P02 invalid input, 22003 out of range)
-		// so the SQLSTATE and message reach the client unchanged.
-		var ee *ExecError
-		if errors.As(encErr, &ee) {
-			return none, ee
-		}
-		return none, &ExecError{Code: "XX000", Message: encErr.Error()}
-	}
 	bitmap := NullBitmapPG(row)
+	hoff := (storage.SizeOfHeapTupleHeaderData + len(bitmap) + 7) &^ 7
+	row, tupleBytes, encErr := toastAndEncodeRow(ctx, rel, cols, row, hoff)
+	if encErr != nil {
+		return none, encErr
+	}
 	// xmin = the effective writer XID: inside an open savepoint this is the
 	// current sub-XID, so a row inserted in a savepoint (incl. an UPDATE's new
 	// version) disappears when that savepoint is rolled back — its sub-XID flips
 	// aborted and the subxact-aware visibility check hides it (aborted-keyrevoke,
 	// M0118-0009). Outside a savepoint it equals ctx.Tx.XID, so this is a no-op.
-	xmin := effectiveWriterXID(ctx)
-	var tuple storage.HeapTuple
+	tuple := storage.HeapTuple{
+		Header: storage.HeapTupleHeader{
+			Xmin:     effectiveWriterXID(ctx),
+			CTID:     storage.ItemPointer{Block: storage.InvalidBlockNumber},
+			Infomask: storage.HeapXmaxInvalid,
+			Hoff:     uint8(hoff),
+		},
+		Bitmap: bitmap,
+		Data:   tupleBytes[hoff:],
+	}
 	if len(bitmap) > 0 {
-		tuple = storage.NewHeapTupleWithNulls(xmin, storage.InvalidTransactionID, bitmap, body)
-	} else {
-		tuple = storage.NewHeapTuple(xmin, storage.InvalidTransactionID, body)
+		tuple.Header.Infomask |= storage.HeapHasNull
 	}
 	tuple.Header.SetNatts(len(cols))
-	tuple.Header.Infomask |= storage.HeapXmaxInvalid
 	// HEAP_HASVARWIDTH: PG18's nocachegetattr fast path crashes when
 	// this bit is missing on a TupleDesc with varlena attrs. Mirrors
 	// PG's heap_fill_tuple (postgres/src/backend/access/common/
@@ -10931,12 +6849,11 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 	// GetCurrentCommandId(true) marks the counter as used so the next
 	// CommandCounterIncrement actually advances, matching PG.s heap_insert
 	// calling GetCurrentCommandId(true) before stamping cmin.
-	tuple.Header.SetCmin(ctx.GetCurrentCommandId(true))
-	tupleBytes, err := tuple.MarshalBinary()
-	if err != nil {
+	tuple.Header.SetCmin(ctx.outputCommandID())
+	if err := tuple.MarshalInto(tupleBytes); err != nil {
 		return none, err
 	}
-	return preparedHeapTuple{tuple: tuple, bytes: tupleBytes}, nil
+	return preparedHeapTuple{bytes: tupleBytes}, nil
 }
 
 // placeHeapTuple is writeHeapRowReturning's second half: choose a page with
@@ -10944,7 +6861,7 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 // it there and WAL-log the insert.
 func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple) (storage.ItemPointer, error) {
 	var ptr storage.ItemPointer
-	tuple, tupleBytes := pt.tuple, pt.bytes
+	tupleBytes := pt.bytes
 
 	// Emits the native RecordKindHeapInsert WAL record so the logical
 	// decoder sees the change.
@@ -11003,7 +6920,7 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 			return false, nil
 		}
 		wasEmpty := int(storage.MustHeader(slot.Page()).Lower()) == storage.SizeOfPageHeaderData
-		if lineSlot, err := storage.PageAddHeapTuple(slot.Page(), tuple); err == nil {
+		if lineSlot, err := storage.PageAddMarshaledTuple(slot.Page(), tupleBytes); err == nil {
 			appendedToEmpty = wasEmpty
 			derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
 			// Update FSM with remaining free space (M0046-0003).
@@ -11089,6 +7006,7 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 	unlock, contended := lockHeapExtend(rel, ctx.ProcNum)
 	defer unlock()
 
+loop:
 	// Re-consult the FSM after taking the extend lock — a concurrent
 	// stripe may have just batch-extended and registered fresh
 	// candidates ([[0107-0007g]] §3 step 5). Picking one of those
@@ -11138,11 +7056,10 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 		if appended {
 			return ptr, nil
 		}
-		// Unreachable: ExtendRelationBatch pre-inits every page with
-		// max free space, so PageAddHeapTuple cannot return
-		// ErrNoSpaceInPage on the first insert. A non-nil err would
-		// have been returned by tryAppendToBlock above.
-		return ptr, &ExecError{Code: "XX000", Message: "freshly batch-extended page did not accept tuple"}
+		if err := checkFilledByOthers(ctx, rel, firstBlk); err != nil {
+			return ptr, err
+		}
+		goto loop
 	}
 
 	// Uncontended single-extender path: PinNew avoids the post-extend
@@ -11155,10 +7072,14 @@ func placeHeapTuple(ctx *Context, rel storage.RelFileNode, pt preparedHeapTuple)
 		return ptr, err
 	}
 	slot.Lock()
-	lineSlot, err := storage.PageAddHeapTuple(slot.Page(), tuple)
+	lineSlot, err := storage.PageAddMarshaledTuple(slot.Page(), tupleBytes)
 	if err != nil {
+		retry := filledByOthers(slot.Page(), err)
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
+		if retry {
+			goto loop
+		}
 		return ptr, err
 	}
 	derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
@@ -11280,6 +7201,7 @@ func writeHeapRowReturningPG(ctx *Context, rel storage.RelFileNode, cols []catal
 	unlock, contended := lockHeapExtend(rel, ctx.ProcNum)
 	defer unlock()
 
+loop:
 	if fsmBlk, ok := selectFSMCandidatePage(ctx.FSM, ctx.Pool, rel, minFreeBytes); ok {
 		appended, err := tryAppendToBlock(fsmBlk)
 		if err != nil {
@@ -11316,7 +7238,10 @@ func writeHeapRowReturningPG(ctx *Context, rel storage.RelFileNode, cols []catal
 		if appended {
 			return ptr, nil
 		}
-		return ptr, &ExecError{Code: "XX000", Message: "freshly batch-extended page did not accept tuple"}
+		if err := checkFilledByOthers(ctx, rel, firstBlk); err != nil {
+			return ptr, err
+		}
+		goto loop
 	}
 
 	slot, blk, err := ctx.Pool.PinNewWithXID(rel, ctx.Tx.XID)
@@ -11326,8 +7251,12 @@ func writeHeapRowReturningPG(ctx *Context, rel storage.RelFileNode, cols []catal
 	slot.Lock()
 	lineSlot, err := storage.PageAddHeapTuple(slot.Page(), tuple)
 	if err != nil {
+		retry := filledByOthers(slot.Page(), err)
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
+		if retry {
+			goto loop
+		}
 		return ptr, err
 	}
 	derr := markHeapInsertDirty(ctx.Pool, slot, logHeap, rel, blk, lineSlot, tupleBytes)
@@ -11390,7 +7319,7 @@ func buildCatalogPGHeapTuple(ctx *Context, cols []catalog.Column, row Row) (stor
 	// GetCurrentCommandId(true) marks the counter as used so the next
 	// CommandCounterIncrement actually advances, matching PG.s heap_insert
 	// calling GetCurrentCommandId(true) before stamping cmin.
-	tuple.Header.SetCmin(ctx.GetCurrentCommandId(true))
+	tuple.Header.SetCmin(ctx.outputCommandID())
 	tupleBytes, err := tuple.MarshalBinary()
 	if err != nil {
 		return tuple, nil, err
@@ -11470,8 +7399,8 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 		if logUpdate == nil {
 			ctx.Pool.MarkDirty(oldSlotBuf)
 		} else {
-			derr = ctx.Pool.MarkDirtyLogicalChange(oldSlotBuf, func() (storage.LSN, error) {
-				return logUpdate(rel, oldTID.Block, oldTID.Offset, oldTID.Block, newSlot, xmax, tupleBytes)
+			derr = ctx.Pool.MarkDirtyChangeRecordImage(oldSlotBuf, func(image storage.Page) (storage.LSN, error) {
+				return logUpdate(rel, oldTID.Block, oldTID.Offset, oldTID.Block, newSlot, xmax, tupleBytes, false, image)
 			})
 		}
 		if ctx.FSM != nil {
@@ -11523,7 +7452,7 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 		}
 		return s, blk, nil
 	}
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; ; attempt++ {
 		newBuf, newBlk, err := pinNewTarget(attempt > 0)
 		if err != nil {
 			return newTID, err
@@ -11561,12 +7490,22 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 		}
 		newSlot, aerr := storage.PageAddHeapTuple(newBuf.Page(), tuple)
 		if aerr != nil {
+			retry := filledByOthers(newBuf.Page(), aerr)
 			unlockBoth()
-			if errors.Is(aerr, storage.ErrNoSpaceInPage) {
-				continue // last block was full — extend on the retry
+			if retry {
+				continue // extend, until no other session fills the new page first
 			}
 			return newTID, aerr
 		}
+		// The first tuple of a page makes the page when it is replayed
+		// (log_heap_update's XLOG_HEAP_INIT_PAGE); a standby has no such page
+		// yet, and PostgreSQL ends with a PANIC without this.
+		lines, err := storage.PageLinePointerCount(newBuf.Page())
+		if err != nil {
+			unlockBoth()
+			return newTID, err
+		}
+		initPage := newSlot == 1 && lines == 1
 		if err := storage.PageSetHeapTupleCtid(newBuf.Page(), newSlot, storage.ItemPointer{Block: newBlk, Offset: newSlot}); err != nil {
 			unlockBoth()
 			return newTID, err
@@ -11576,26 +7515,15 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 			return newTID, err
 		}
 		var derr error
-		var recLSN storage.LSN
 		if logUpdate == nil {
 			ctx.Pool.MarkDirty(newBuf)
-		} else {
-			derr = ctx.Pool.MarkDirtyLogicalChange(newBuf, func() (storage.LSN, error) {
-				lsn, lerr := logUpdate(rel, oldTID.Block, oldTID.Offset, newBlk, newSlot, xmax, tupleBytes)
-				recLSN = lsn
-				return lsn, lerr
-			})
-		}
-		// The OLD page was mutated too (PageStampUpdatedOldTuple above) and is
-		// described by the SAME record — so it must carry that record's LSN,
-		// not just a dirty bit. A plain MarkDirty here left pd_lsn stale
-		// whenever the page had already been imaged this checkpoint epoch,
-		// which both breaks WAL-before-data for the xmax stamp and makes a
-		// replaying PG re-apply the record over the page (M0131-S26).
-		if recLSN != 0 {
-			ctx.Pool.MarkDirtyCoveredByRecordLocked(oldBuf, recLSN)
-		} else {
 			ctx.Pool.MarkDirty(oldBuf)
+		} else {
+			// One record describes both pages (log_heap_update: block 0 the
+			// new version's, block 1 the old one's).
+			derr = ctx.Pool.LogChange(func(images []storage.Page) (storage.LSN, error) {
+				return logUpdate(rel, oldTID.Block, oldTID.Offset, newBlk, newSlot, xmax, tupleBytes, initPage, images...)
+			}, storage.ChangeBlock{Slot: newBuf, WillInit: initPage}, storage.ChangeBlock{Slot: oldBuf})
 		}
 		if ctx.FSM != nil {
 			ctx.FSM.RecordFreeSpaceForPage(rel, newBlk, newBuf.Page())
@@ -11610,11 +7538,10 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 		}
 		return storage.ItemPointer{Block: newBlk, Offset: newSlot}, nil
 	}
-	return newTID, &ExecError{Code: "XX000", Message: "catalog update: freshly extended page did not accept tuple"}
 }
 
 // markHeapInsertDirty centralises the choice between
-// MarkDirtyChangeRecord (when a heap-insert WAL hook is wired)
+// the change record (when a heap-insert WAL hook is wired)
 // and the conservative fallback MarkDirty (when none is). The
 // caller must hold slot.Lock; the change-record path also reads
 // the page bytes inline, which is safe under exclusive content
@@ -11632,16 +7559,15 @@ func markHeapInsertDirty(
 	// this is the single choke point every fresh-insert path funnels through.
 	// Both the stored page AND tupleBytes are stamped: goopg's native
 	// RecordKindHeapInsert carries the whole tuple verbatim, so redo must
-	// reconstruct the same self-pointing t_ctid (and the FPI captured below by
-	// MarkDirtyLogicalChange must see it too). isChainTailCTID treats a
+	// reconstruct the same self-pointing t_ctid (and the page image attached
+	// below must have it too). isChainTailCTID treats a
 	// self-pointing t_ctid identically to the old sentinel. Caller holds slot.Lock.
 	self := storage.ItemPointer{Block: blk, Offset: lineSlot}
 	if err := storage.PageSetHeapTupleCtid(slot.Page(), lineSlot, self); err != nil {
 		return err
 	}
 	if len(tupleBytes) >= 18 {
-		binary.LittleEndian.PutUint32(tupleBytes[12:16], uint32(blk))
-		binary.LittleEndian.PutUint16(tupleBytes[16:18], lineSlot)
+		storage.PutItemPointer(tupleBytes[12:18], self)
 	}
 
 	if logHeap == nil {
@@ -11658,14 +7584,14 @@ func markHeapInsertDirty(
 	if cnt, cerr := storage.PageLinePointerCount(slot.Page()); cerr == nil && cnt == 1 {
 		initPage = true
 	}
-	// MarkDirtyLogicalChange (not MarkDirtyChangeRecord): the logical
-	// HeapInsert record MUST always be emitted so the M0008 logical
-	// decoder sees the per-row change. MarkDirtyChangeRecord would
-	// suppress the logical record on first-dirty-in-epoch in favour
-	// of a bare PageImage — fine for redo, fatal for logical
-	// replication. See docs/design/0103-0018-heap-fpi-and-logical-record-coexistence.md.
-	return pool.MarkDirtyLogicalChange(slot, func() (storage.LSN, error) {
-		return logHeap(rel, blk, lineSlot, tupleBytes, initPage)
+	if initPage {
+		// Redo builds the page from the record (REGBUF_WILL_INIT): no image.
+		return pool.MarkDirtyWillInitRecord(slot, func() (storage.LSN, error) {
+			return logHeap(rel, blk, lineSlot, tupleBytes, true)
+		})
+	}
+	return pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logHeap(rel, blk, lineSlot, tupleBytes, false, image)
 	})
 }
 
@@ -11673,8 +7599,8 @@ func markHeapInsertDirty(
 // stamp paths (UPDATE old image + DELETE). oldTuple carries the
 // pre-delete heap-tuple bytes for logical replication; pass nil
 // when not needed (DDL, UPSERT). When the pool has a LogHeapDelete
-// hook configured, subsequent dirties of the same page in an epoch
-// emit a logical record instead of a full FPI.
+// hook configured, it emits the change record, with the page's image
+// when one is due.
 func markHeapDeleteDirty(
 	pool *storage.Pool, slot *storage.Slot,
 	rel storage.RelFileNode, blk storage.BlockNumber,
@@ -11686,10 +7612,12 @@ func markHeapDeleteDirty(
 		pool.MarkDirty(slot)
 		return nil
 	}
-	// MarkDirtyLogicalChange — see markHeapInsertDirty for the
-	// rationale.
-	return pool.MarkDirtyLogicalChange(slot, func() (storage.LSN, error) {
-		return logDel(rel, blk, lineSlot, xmax, oldTuple)
+	stamped, err := storage.PageTupleXmax(slot.Page(), lineSlot, xmax)
+	if err != nil {
+		return err
+	}
+	return pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logDel(rel, blk, lineSlot, stamped, oldTuple, image)
 	})
 }
 

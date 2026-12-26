@@ -67,7 +67,7 @@ func applyRelSizeFallback(info *baseRelInfo, binding rangeBinding, scan Node, lo
 	if info == nil || info.filteredRows > 0 {
 		return
 	}
-	rows := relSizeFallbackRows(cat, binding.table)
+	rows := relSizeFallbackRows(cat, binding.relation())
 	if rows <= 0 {
 		return
 	}
@@ -177,14 +177,26 @@ func typeWidth(t catalog.Type) int {
 	switch t.Name {
 	case "bool", "boolean":
 		return 1
-	case "int2", "smallint":
+	case "int2", "smallint", "smallserial", "serial2":
 		return 2
-	case "int4", "integer", "int", "date", "float4", "real", "oid":
+	case "int4", "integer", "int", "serial", "serial4", "date", "float4", "real", "oid", "xid", "cid",
+		"regclass", "regproc", "regprocedure", "regoper", "regoperator", "regtype",
+		"regrole", "regnamespace", "regconfig", "regdictionary", "regcollation":
 		return 4
-	case "int8", "bigint", "float8", "double precision", "double",
+	case "int8", "bigint", "bigserial", "serial8", "float8", "double precision", "double",
 		"money", "time", "timestamp", "timestamptz", "timestamp with time zone",
-		"timestamp without time zone":
+		"timestamp without time zone", "time without time zone", "xid8", "pg_lsn", "macaddr8":
 		return 8
+	case "tid", "macaddr":
+		return 6
+	case "timetz", "time with time zone":
+		return 12
+	case "uuid", "interval", "point":
+		return 16
+	case "line", "circle":
+		return 24
+	case "box", "lseg":
+		return 32
 	case "name":
 		return 64 // NAMEDATALEN; typlen > 0, so no sliding scale
 	case "numeric", "decimal":
@@ -275,6 +287,24 @@ func tupleWidth(cols []SchemaColumn) int {
 		w = 1
 	}
 	return w
+}
+
+// columnsWidth is set_rel_width: tupleWidth with the average widths of the
+// statistics, by column name, where there are any. The scan of a partitioned
+// table always has tableoid; a statement that reads it is narrowed to its columns.
+func columnsWidth(cols []SchemaColumn, avg map[string]float64) int {
+	w := 0
+	for _, c := range cols {
+		if c.Name == "tableoid" {
+			continue
+		}
+		if a := int(avg[c.Name]); a > 0 {
+			w += a
+		} else {
+			w += typeWidth(c.Type)
+		}
+	}
+	return max(w, 1)
 }
 
 // relSizeInputs is the argument set of PostgreSQL's
@@ -520,7 +550,7 @@ func estimateTableRowsFallback(cat catalog.Catalog, tbl *catalog.Table) int64 {
 		}
 		return 0
 	}
-	if rows > float64(math.MaxInt64) {
+	if rows >= float64(math.MaxInt64) {
 		return math.MaxInt64
 	}
 	return int64(rows)

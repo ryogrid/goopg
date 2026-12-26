@@ -1,0 +1,238 @@
+Append
+  ->  Seq Scan on p p_1
+        Filter: (a = 5)
+  ->  Seq Scan on c1 p_2
+        Filter: (a = 5)
+  ->  Seq Scan on c31 p_3
+        Filter: (a = 5)
+c31|5|c31
+(11,c2)|c2
+Append
+  ->  Seq Scan on p p_1
+        Filter: (a = 25)
+  ->  Seq Scan on c3 p_2
+        Filter: (a = 25)
+  ->  Seq Scan on c31 p_3
+        Filter: (a = 25)
+Append
+  ->  Seq Scan on p p_1
+        Filter: (a IS NULL)
+  ->  Seq Scan on c1 p_2
+        Filter: (a IS NULL)
+  ->  Seq Scan on c2 p_3
+        Filter: (a IS NULL)
+  ->  Seq Scan on c3 p_4
+        Filter: (a IS NULL)
+  ->  Seq Scan on c4 p_5
+        Filter: (a IS NULL)
+  ->  Seq Scan on c31 p_6
+        Filter: (a IS NULL)
+Seq Scan on p
+  Filter: (a = 25)
+Seq Scan on c1
+  Filter: (a = 25)
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Append
+  ->  Seq Scan on p p_1
+        Filter: (a = 5)
+  ->  Seq Scan on c1 p_2
+        Filter: (a = 5)
+  ->  Seq Scan on c2 p_3
+        Filter: (a = 5)
+  ->  Seq Scan on c3 p_4
+        Filter: (a = 5)
+  ->  Seq Scan on c4 p_5
+        Filter: (a = 5)
+  ->  Seq Scan on c31 p_6
+        Filter: (a = 5)
+Result
+  One-Time Filter: false
+Hash Left Join
+  Hash Cond: (c1.a = p.a)
+  ->  Seq Scan on c1
+  ->  Hash
+        ->  Append
+              ->  Seq Scan on p p_1
+                    Filter: (a = 13)
+              ->  Seq Scan on c2 p_2
+                    Filter: (a = 13)
+              ->  Seq Scan on c31 p_3
+                    Filter: (a = 13)
+1|c1|11|c2
+2|c1||
+Aggregate
+  ->  Append
+        ->  Seq Scan on p p_1
+              Filter: (a = 5)
+        ->  Seq Scan on c1 p_2
+              Filter: (a = 5)
+        ->  Seq Scan on c31 p_3
+              Filter: (a = 5)
+c2|12|u
+12|u
+5|c31
+Append
+  ->  Seq Scan on p p_1
+        Filter: (a = 5)
+  ->  Seq Scan on c1 p_2
+        Filter: (a = 5)
+  ->  Seq Scan on c31 p_3
+        Filter: (a = 5)
+Append
+  ->  Seq Scan on p p_1
+        Filter: (a = 5)
+  ->  Seq Scan on c1 p_2
+        Filter: (a = 5)
+  ->  Seq Scan on c31 p_3
+        Filter: (a = 5)
+5|c31
+Append
+  ->  Seq Scan on p p_1
+        Filter: (a = 5)
+  ->  Seq Scan on c1 p_2
+        Filter: (a = 5)
+  ->  Seq Scan on c31 p_3
+        Filter: (a = 5)
+Append
+  ->  Seq Scan on p p_1
+        Filter: (a = 5)
+  ->  Seq Scan on c1 p_2
+        Filter: (a = 5)
+  ->  Seq Scan on c2 p_3
+        Filter: (a = 5)
+  ->  Seq Scan on c31 p_4
+        Filter: (a = 5)
+5|nn
+5|c31
+Append
+  ->  Seq Scan on p p_1
+        Filter: (a = 5)
+  ->  Seq Scan on c1 p_2
+        Filter: (a = 5)
+  ->  Seq Scan on c2 p_3
+        Filter: (a = 5)
+  ->  Seq Scan on c31 p_4
+        Filter: (a = 5)
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Seq Scan on nn
+  Filter: (c IS NULL)
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Seq Scan on nn
+  Filter: (c = ANY ('{-1,0,3}'::integer[]))
+Insert on nn
+  ->  Result
+        One-Time Filter: false
+Seq Scan on nn x
+  Filter: (NOT (ANY (a = (hashed SubPlan 1).col1)))
+  SubPlan 1
+    ->  Result
+          One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Seq Scan on pt1
+  Filter: (a = 15)
+Result
+  One-Time Filter: false
+Seq Scan on pt2 pt
+  Filter: (b = 1)
+GroupAggregate
+  Group Key: pt.a
+  ->  Sort
+        Sort Key: pt.a
+        ->  Seq Scan on pt2 pt
+              Filter: (b = 1)
+Result
+  One-Time Filter: false
+Seq Scan on c
+  Filter: ((a > 2) AND (a = 1))
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Hash Left Join
+  Hash Cond: (c.a = a)
+  ->  Seq Scan on c
+  ->  Hash
+        ->  Result
+              One-Time Filter: false
+Result
+  One-Time Filter: false
+Aggregate
+  ->  Result
+        One-Time Filter: false
+Result
+  One-Time Filter: false
+Seq Scan on c
+  Filter: (((a = 1) AND (a = 2)) OR (c = 3))
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Seq Scan on c
+Limit
+  ->  Sort
+        Sort Key: b
+        ->  Result
+              One-Time Filter: false
+Seq Scan on c
+  Filter: ((a = 1) AND ((a)::numeric = 1.0))
+Result
+  One-Time Filter: false
+HashAggregate
+  Group Key: b
+  ->  Result
+        One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Hash Join
+  Hash Cond: (c.a = d.a)
+  ->  Seq Scan on c
+        Filter: (a > 5)
+  ->  Hash
+        ->  Seq Scan on d
+              Filter: (a < 3)
+Hash Left Join
+  Hash Cond: (c.a = a)
+  ->  Seq Scan on c
+  ->  Hash
+        ->  Result
+              One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false

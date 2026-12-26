@@ -8,10 +8,9 @@ package executor
 // path reaches this with no slab changes at all, and each worker builds its own
 // operator tree from the shared (read-only) plan.
 //
-// The three things that are easy to get wrong here, all in Close:
+// The two things that are easy to get wrong here, both in Close
+// (ParallelGroup.Shutdown):
 //
-//   - drain BEFORE joining, or a worker blocked on a channel send never
-//     observes cancellation and Close deadlocks;
 //   - join on EVERY path — early LIMIT, error, cancellation — because worker
 //     lifetime is strictly nested inside the statement (the statement arena is
 //     released by a defer in the dispatcher and cascades to worker arenas);
@@ -70,6 +69,8 @@ func (t queueTID) stamp(s *MaterializedSlot) {
 
 // gatherOp implements planner.Gather.
 type gatherOp struct {
+	scripted bool // a test: the children are not plans and have no scan
+
 	plan   *optimizer.Gather
 	ctx    *Context
 	schema optimizer.Schema
@@ -77,6 +78,11 @@ type gatherOp struct {
 	// buildChild constructs a fresh operator tree over the partial plan for
 	// one worker. Injected so tests can drive the operator without a planner.
 	buildChild func(scope *instrumenter) (Operator, error)
+
+	// bound, when hasBound is set, is how many rows the reader takes at most:
+	// no participant has to return more (setTupleBound).
+	bound    int64
+	hasBound bool
 
 	// borrowLeader is set when Gather sits under a borrowing chain
 	// (markScanBorrowChain): the leader's own rows pass straight up, so its
@@ -111,10 +117,6 @@ type gatherOp struct {
 	closed   bool
 	drainErr error
 	launched int
-
-	// closerStarted records that the goroutine which closes o.ch is running.
-	// Open guarantees it before returning on ANY path — see startChannelCloser.
-	closerStarted bool
 
 	// leaderRuns / leaderChild implement parallel_leader_participation: the
 	// leader executes a share of the partial plan itself before falling back
@@ -171,7 +173,11 @@ func (o *gatherOp) setInstrumentScope(s *instrumenter) { o.scope = s }
 // handoff, no mutex (M-NIGHTLY-instrumentscope-race-fix).
 func (o *gatherOp) buildChildForSlot(slot int, wctx *Context) (Operator, error) {
 	if o.scope == nil {
-		return o.buildChild(nil)
+		op, err := o.buildChild(nil)
+		if err == nil && o.hasBound {
+			setTupleBound(op, o.bound)
+		}
+		return op, err
 	}
 	fresh := &instrumenter{timing: o.scope.timing, table: make(nodeStatsTable)}
 	op, err := o.buildChild(fresh)
@@ -187,6 +193,9 @@ func (o *gatherOp) buildChildForSlot(slot int, wctx *Context) (Operator, error) 
 	if slot >= 0 && slot < len(o.workerTables) {
 		o.workerTables[slot] = fresh.table
 	}
+	if o.hasBound {
+		setTupleBound(op, o.bound)
+	}
 	return op, nil
 }
 
@@ -200,51 +209,6 @@ func (o *gatherOp) Schema() optimizer.Schema { return o.schema }
 // ANALYZE renders as PG's `Workers Launched:`. It can be lower than
 // WorkersPlanned once the cluster-wide cap is honoured (P6).
 func (o *gatherOp) WorkersLaunched() int { return o.launched }
-
-// collectBitmapScans walks an operator tree and collects all bitmapHeapScanOp
-// nodes into dst.
-// Follows the same explicit-type-switch pattern as collectShareableJoins.
-func collectBitmapScans(op Operator, dst *[]*bitmapHeapScanOp) {
-	switch x := op.(type) {
-	case *bitmapHeapScanOp:
-		*dst = append(*dst, x)
-	case *filterOp:
-		collectBitmapScans(x.child, dst)
-	case *projectOp:
-		collectBitmapScans(x.child, dst)
-	case *sortOp:
-		collectBitmapScans(x.child, dst)
-	case *incrementalSortOp:
-		collectBitmapScans(x.child, dst)
-	case *aggregateOp:
-		collectBitmapScans(x.child, dst)
-	case *instrumentedOp:
-		collectBitmapScans(x.inner, dst)
-	case *setOp:
-		// M0140-0006c-2: descend both branches so this collection and the
-		// plan-side gate (HasBitmapScan, via parallelChildren) agree on
-		// what sits under a SetOp. bitmapPrebuildTargets re-collects per
-		// branch to attribute each bitmap to its own leaf claim set; this
-		// flat walk only decides whether ANY bitmap sits below.
-		collectBitmapScans(x.left, dst)
-		collectBitmapScans(x.right, dst)
-	case *joinOp:
-		if probeSideIsLeft(x.plan) {
-			collectBitmapScans(x.left, dst)
-		} else {
-			collectBitmapScans(x.right, dst)
-		}
-	case *nestedLoopIndexJoinOp:
-		// M0142-0005a: descend the partial OUTER only — the bitmap a
-		// driving scan under it needs is leader-prebuilt and page-claimed;
-		// the re-probed inner takes no claim. A non-capable shape
-		// contributes nothing: the claim walks refuse it, so it never
-		// reaches workers.
-		if optimizer.NestedLoopIndexJoinIsPartialCapable(x.plan) {
-			collectBitmapScans(x.outer, dst)
-		}
-	}
-}
 
 // prebuildHashJoins publishes shared hash tables on ctx for the duration of
 // this Gather. The leader's own child tree reads them from ctx directly, which
@@ -264,7 +228,23 @@ func (o *gatherOp) prebuildHashJoins(ctx *Context) error {
 	return nil
 }
 
+// reset takes back what the last run left, for a Gather that is opened again
+// (ExecReScanGather): the inner side of a nested loop runs once for each outer
+// row. Without it the new channel had no closer and the statement hung.
+func (o *gatherOp) reset() {
+	if o.group == nil {
+		o.closed = false // by a Close without an Open
+		return
+	}
+	_ = o.Close()
+	o.group, o.ch, o.parallelClaimSet = nil, nil, nil
+	o.cur, o.curTIDs, o.curIdx = nil, nil, 0
+	o.closed, o.selfCancelled, o.leaderRuns = false, false, false
+	o.drainErr, o.workerTables = nil, nil
+}
+
 func (o *gatherOp) Open(ctx *Context) error {
+	o.reset()
 	o.ctx = ctx
 	o.slot = MaterializedSlot{schema: o.schema}
 
@@ -299,16 +279,12 @@ func (o *gatherOp) Open(ctx *Context) error {
 	// and the goroutine launches (which is the publication edge that makes
 	// unlocked reads of the tables safe).
 	if err := o.prebuildHashJoins(ctx); err != nil {
-		// No worker has been launched yet, so Wait returns at once — but the
-		// closer still has to run, or Close's drain has nothing to end it.
-		o.startChannelCloser()
 		return err
 	}
 
 	// S5.6: pre-build the bitmap scan (if any) so workers share the result
 	// rather than each running their own index scan.
 	if err := o.prebuildBitmap(ctx, o.plan.Child, o.buildChild, o.prebuildScope()); err != nil {
-		o.startChannelCloser()
 		return err
 	}
 
@@ -316,7 +292,6 @@ func (o *gatherOp) Open(ctx *Context) error {
 	// hands them the values (ExecInitParallelPlan's initParam).
 	initPlans, err := prepareWorkerInitPlans(ctx, o.plan.Child)
 	if err != nil {
-		o.startChannelCloser()
 		return err
 	}
 
@@ -360,18 +335,12 @@ func (o *gatherOp) Open(ctx *Context) error {
 	}
 
 	// Close the channel once every worker has finished, so Next() sees a clean
-	// end-of-stream rather than having to count workers.
-	//
-	// This starts HERE — after the last group.Go, before anything that can
-	// still fail — and not at the end of Open, because Close's drain loop
-	// (`for range o.ch`) terminates only when someone closes o.ch. When the
-	// closer was started last, every error return below skipped it and left a
-	// live channel with no closer: the statement then hung forever INSIDE
-	// Close, at 0 % CPU, with the real error never reaching the client. That
-	// is what M0127-P5.9's Q17 "hang" was — >20 min parked in gatherOp.Close
-	// while the workers had all exited. The invariant is now: once o.ch
-	// exists, a closer for it exists on every path out of Open.
-	o.startChannelCloser()
+	// end-of-stream rather than having to count workers. After the last
+	// group.Go: an empty group's Wait returns immediately.
+	go func(group *ParallelGroup, ch chan rowBatch) {
+		_ = group.Wait()
+		close(ch)
+	}(o.group, o.ch)
 
 	if o.leaderRuns {
 		// EX0-03b: leader instrumented site — fresh table into slot n.
@@ -387,7 +356,9 @@ func (o *gatherOp) Open(ctx *Context) error {
 		}
 		// The leader takes blocks from the same allocator as the workers —
 		// it is a peer, not an extra full scan.
-		o.attachAll(child)
+		if err := o.divide(child); err != nil && n > 0 && !o.scripted {
+			return err
+		}
 		if err := child.Open(ctx); err != nil {
 			_ = child.Close()
 			return parallelLeaderOpenError(o.group, err)
@@ -396,26 +367,6 @@ func (o *gatherOp) Open(ctx *Context) error {
 	}
 
 	return nil
-}
-
-// startChannelCloser closes o.ch once every launched worker has finished, so
-// Next() sees a clean end-of-stream rather than having to count workers, and so
-// Close's drain always terminates.
-//
-// Idempotent, and it MUST be called after the last group.Go: an empty group's
-// Wait returns immediately, so starting it earlier would close the channel out
-// from under a worker that has not sent yet (a send on a closed channel panics
-// the process, since the panic happens in a goroutine the connection's
-// recover() does not cover).
-func (o *gatherOp) startChannelCloser() {
-	if o.closerStarted {
-		return
-	}
-	o.closerStarted = true
-	go func() {
-		_ = o.group.Wait()
-		close(o.ch)
-	}()
 }
 
 // runWorker builds this worker's own operator tree and streams materialised
@@ -433,7 +384,9 @@ func (o *gatherOp) runWorker(idx int, wctx *Context) error {
 	// one, and that copies the row and its arena payloads (the queue is an
 	// ownership boundary), so the worker's tree may borrow.
 	markScanBorrowChain(child)
-	o.attachAll(child)
+	if err := o.divide(child); err != nil && !o.scripted {
+		return err
+	}
 	defer func() { _ = child.Close() }()
 	if err := child.Open(wctx); err != nil {
 		return err
@@ -543,7 +496,10 @@ func (o *gatherOp) Next() (TupleSlot, error) {
 			o.leaderChild = nil
 			continue
 		}
-		batch, ok := <-o.ch
+		batch, ok, err := receiveRow(o.ctx, o.ch)
+		if err != nil {
+			return nil, err
+		}
 		if !ok {
 			// Every worker has finished and the closer has run, so the
 			// group's error is settled.
@@ -579,16 +535,9 @@ func (o *gatherOp) Close() error {
 		o.leaderChild = nil
 	}
 
-	// Order matters and is the whole reason this method is interesting.
-	// 1. Cancel, so workers stop producing.
+	// Worker lifetime is strictly nested inside the statement.
 	o.selfCancelled = true
-	o.group.Cancel()
-	// 2. Drain, so a worker blocked mid-send can observe the cancellation.
-	//    Skipping this is the classic Go shutdown deadlock.
-	for range o.ch { //nolint:revive // draining for shutdown, values discarded
-	}
-	// 3. Join. Worker lifetime is strictly nested inside the statement.
-	err := o.group.Wait()
+	err := o.group.Shutdown()
 
 	// EX0-03b (new): fold the per-site fresh tables post-join (the Wait
 	// above supplies the happens-before edge) into the Context-keyed
@@ -597,9 +546,9 @@ func (o *gatherOp) Close() error {
 	foldPrebuildStats(o.ctx, o.prebuildTable)
 	o.prebuildTable = nil
 
-	// 4. Fold per-worker notices back, then release the arenas the leader
-	//    allocated. Both happen after the join, which supplies the
-	//    happens-before edge.
+	// Fold per-worker notices back, then release the arenas the leader
+	// allocated. Both happen after the join, which supplies the
+	// happens-before edge.
 	for _, w := range o.workers {
 		MergeWorkerContext(o.ctx, w)
 	}

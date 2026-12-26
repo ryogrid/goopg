@@ -1,6 +1,11 @@
 package optimizer
 
-import "github.com/goopg/goopg/internal/executor/hashsize"
+import (
+	"context"
+	"time"
+
+	"github.com/goopg/goopg/internal/executor/hashsize"
+)
 
 // PlannerSettings is the per-statement planner context: the session-settable
 // values goopg's cost model reads, PG's PlannerGlobal analogue.
@@ -26,6 +31,17 @@ import "github.com/goopg/goopg/internal/executor/hashsize"
 //
 // design: docs/design/not_ralph/planner_refactor_take2/impl/P2-A-planner-context.md
 type PlannerSettings struct {
+	ctx context.Context // of the statement, see WithContext
+
+	// TupleFraction is the part of the rows that the statement will read, as the
+	// tuple_fraction of standard_planner: 0 for all. Only a cursor has another
+	// value, see ForCursor. The query levels below do not inherit it.
+	TupleFraction float64
+	// CursorTupleFraction is the GUC cursor_tuple_fraction.
+	CursorTupleFraction float64
+	// Verbose is set for EXPLAIN (VERBOSE), which shows more than is executed.
+	Verbose bool
+
 	SeqPageCost       float64
 	RandomPageCost    float64
 	CPUTupleCost      float64
@@ -73,13 +89,6 @@ type PlannerSettings struct {
 	// the input's disabled_nodes count (costsize.c:2144). The producer
 	// (sortPathFor) still builds the Sort path when off, so a query whose
 	// only legal plan sorts still plans.
-	//
-	// There is deliberately no EnableMaterial SESSION wire: M0146-0010 added
-	// the Material path and reads the toggle through cp.enableMaterial
-	// (materialize.go), but no registry bridge carries the GUC into
-	// PlannerSettings — the flag exists so tests can close the producer, not
-	// because a session can reach it yet. Deferred with the rest of the
-	// P2-02 remainder.
 	EnableSort bool
 
 	// EnableIncrementalSort is PG's `enable_incremental_sort` (default on).
@@ -93,18 +102,20 @@ type PlannerSettings struct {
 	// EnableMaterial is PG's `enable_material` — a generation gate at the
 	// producer (joinpath.c:1897), not a counted flag like the methods above:
 	// the matpath is simply never created when it is off.
-	// PlannerSettings.costParams copies it; nothing sets it from the session.
 	EnableMaterial bool
 
 	// EnableSeqScan / EnableIndexScan / EnableBitmapScan are PG's
 	// `enable_seqscan` / `enable_indexscan` / `enable_bitmapscan` (B-17d):
 	// the scan producers' own flags, counted rather than gating the
 	// producer (costsize.c:295, 560, 1023). The generation gates that stay
-	// gates — enable_indexonlyscan, enable_memoize, and the vacuous TID and
-	// incremental-sort halves (no producer exists) — are NOT here.
+	// gates — enable_indexonlyscan, enable_memoize, and the vacuous
+	// incremental-sort half (no producer exists) — are NOT here.
 	EnableSeqScan    bool
 	EnableIndexScan  bool
 	EnableBitmapScan bool
+	// EnableTidScan is PG's `enable_tidscan`, a generation gate
+	// (create_tidscan_paths).
+	EnableTidScan bool
 
 	// EnableGatherMerge is PG's `enable_gathermerge` (C-19d): cost_gather_
 	// merge's own flag (costsize.c:536), counted onto the path's
@@ -130,6 +141,12 @@ type PlannerSettings struct {
 	// abbreviation set a literal's zone abbreviation is read from
 	// (M0149-0001h1a82). "" means Default.
 	TimezoneAbbreviations string
+	// IntervalStyle is the one that literals are read in; empty leaves them to the
+	// execution.
+	IntervalStyle string
+	// LiteralClock is the time that now, today, tomorrow and yesterday mean in a
+	// literal. Zero leaves them to the execution.
+	LiteralClock time.Time
 
 	// EnableHashAgg / EnablePresortedAggregate / Geqo / GeqoThreshold are the
 	// remaining P2-02c bridges. Same defect as EnableMemoize below: each
@@ -167,16 +184,25 @@ type PlannerSettings struct {
 
 	// EnablePartitionwiseJoin is `enable_partitionwise_join`: whether the
 	// search builds partition-by-partition joins (try_partitionwise_join,
-	// M0148-0001c3a9). goopg's GUC default is on (owner-gated, see GUC
-	// defaults); PG's is off.
+	// M0148-0001c3a9). Off by default, as in PG.
 	EnablePartitionwiseJoin bool
+
+	// EnablePartitionwiseAggregate is `enable_partitionwise_aggregate`.
+	EnablePartitionwiseAggregate bool
+
+	// EnablePartitionPruning is `enable_partition_pruning`: whether partitions
+	// that hold no row a condition is true for are left out.
+	EnablePartitionPruning bool
+
+	// ConstraintExclusion is `constraint_exclusion` (relexcluded.go).
+	ConstraintExclusion ConstraintExclusion
 
 	// EnableAsyncAppend is `enable_async_append`: whether an Append may run
 	// foreign scans asynchronously (asyncappend.go).
 	EnableAsyncAppend bool
 
-	// KeepAppendRelsWhole is set by the planner (never by a GUC) for a
-	// row-locking SELECT and for UPDATE / DELETE / MERGE: their EPQ recheck
+	// KeepAppendRelsWhole is set by the planner (never by a GUC) for
+	// UPDATE / DELETE / MERGE: their EPQ recheck
 	// reads a restriction kept above the appendrel's scan chain
 	// (planTakesRowMarksOrModifies), so no path may move it into a member —
 	// neither a partitionwise join nor a per-member child scan
@@ -257,19 +283,33 @@ type PlannerSettings struct {
 	// through the lateral-context arm, and is the same appendrel in PG.
 	// The fold reads it; planSelectImpl clears it in every member scope.
 	appendrelLabel bool
+	// subquery is set for a subquery in FROM, and only for its own level.
+	subquery *subqueryUse
 
-	// scalarSublinkBody marks the settings handed to a scalar sublink's
-	// body (planSubqueryExpr), M0146-0012: PG makes a correlated outer
-	// reference a PARAM_EXEC Param with no relids, so `col = outer.x`
-	// in the body is a base restriction of col's relation
-	// (distribute_qual_to_rels) and match_clause_to_indexcol binds it as
-	// an index key (is_pseudo_constant_for_index, indxpath.c). A
-	// multi-relation scope otherwise keeps correlated conjuncts above the
-	// search, because the post-planning EXISTS→ANY pass reads the
-	// correlation off the body's top quals; a scalar body has no such
-	// consumer. Read once by planSelectWithSettings and cleared, so the
-	// body's own nested scopes plan as before.
-	scalarSublinkBody bool
+	// existsSublinkBody marks the settings handed to the body of an EXISTS
+	// (planExistsExpr). PG makes a reference to an outer query a Param without
+	// relids, so `col = outer.x` is a base restriction of col's relation
+	// (distribute_qual_to_rels). In a body with several relations that reads a WITH
+	// query it stays above the search, because planHashedExists leaves that to the
+	// later pass of exists_to_any.go, which reads the correlation off the top quals. Read once by
+	// planSelectWithSettings and cleared.
+	existsSublinkBody bool
+}
+
+// ForCursor returns the settings for the query of DECLARE CURSOR: a plan that is fast
+// for the first rows (CURSOR_OPT_FAST_PLAN) and has no workers, since a portal can be
+// suspended between two FETCH.
+func (ps PlannerSettings) ForCursor() PlannerSettings {
+	ps.MaxParallelWorkersPerGather = 0
+	switch f := ps.CursorTupleFraction; {
+	case f >= 1:
+		ps.TupleFraction = 0
+	case f <= 0:
+		ps.TupleFraction = 1e-10
+	default:
+		ps.TupleFraction = f
+	}
+	return ps
 }
 
 // DefaultPlannerSettings returns the settings a statement plans under when no
@@ -282,6 +322,7 @@ func DefaultPlannerSettings() PlannerSettings {
 	cp := defaultCostParams()
 	return PlannerSettings{
 		TimeZone:  "UTC",      // TimeZone BootVal (internal/utils/misc/defaults.go)
+		CursorTupleFraction: 0.1,
 		DateStyle: "ISO, MDY", // DateStyle BootVal
 		TimezoneAbbreviations: "Default", // timezone_abbreviations BootVal
 		EnableHashJoin:  true,
@@ -294,9 +335,10 @@ func DefaultPlannerSettings() PlannerSettings {
 		EnableSeqScan:    true,
 		EnableIndexScan:  true,
 		EnableBitmapScan: true,
+		EnableTidScan:    true,
 		EnableGatherMerge: true,
 		EnableMemoize:   true,
-		EnablePartitionwiseJoin: true,
+		EnablePartitionPruning:  true,
 		EnableAsyncAppend: true,
 		EnableMaterial:  true,
 
@@ -339,6 +381,7 @@ func DefaultPlannerSettings() PlannerSettings {
 // the boundary the postmaster fills.
 func (ps PlannerSettings) costParams() costParams {
 	return costParams{
+		ctx:                ps.ctx,
 		seqPageCost:        ps.SeqPageCost,
 		randomPageCost:     ps.RandomPageCost,
 		cpuTupleCost:       ps.CPUTupleCost,
@@ -351,6 +394,7 @@ func (ps PlannerSettings) costParams() costParams {
 		// same figure the executor's buildGeometry solves for. Computing it
 		// here rather than at each cost site keeps the two on one expression.
 		workMem: hashsize.HashMemLimit(ps.WorkMem, ps.HashMemMultiplier),
+		hashMemMultiplier: ps.HashMemMultiplier,
 		// P2-05: the producers take costParams, not PlannerSettings, so the
 		// method toggles ride along with the cost inputs they are weighed
 		// against.
@@ -363,9 +407,11 @@ func (ps PlannerSettings) costParams() costParams {
 		enableSeqScan:    ps.EnableSeqScan,
 		enableIndexScan:  ps.EnableIndexScan,
 		enableBitmapScan: ps.EnableBitmapScan,
+		enableTidScan:    ps.EnableTidScan,
 		enableGatherMerge: ps.EnableGatherMerge,
 		enableMemoize:   ps.EnableMemoize,
 		enablePartitionwiseJoin: ps.EnablePartitionwiseJoin && !ps.KeepAppendRelsWhole,
+		enablePartitionwiseAggregate: ps.EnablePartitionwiseAggregate && !ps.KeepAppendRelsWhole,
 		keepAppendRelsWhole:     ps.KeepAppendRelsWhole,
 		enableMaterial:  ps.EnableMaterial,
 		geqo:            ps.Geqo,

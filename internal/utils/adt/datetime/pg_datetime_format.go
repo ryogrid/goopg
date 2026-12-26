@@ -99,7 +99,11 @@ func FormatTimestampTZUTC(micros int64) string {
 	case math.MinInt64:
 		return "-infinity"
 	}
-	return FormatTimestamp(micros) + "+00"
+	text := FormatTimestamp(micros)
+	if ad, bc := strings.CutSuffix(text, " BC"); bc {
+		return ad + "+00 BC"
+	}
+	return text + "+00"
 }
 
 // FormatTimeTZ renders a TIMETZ as timetz_out does: the LOCAL time of day

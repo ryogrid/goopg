@@ -106,6 +106,16 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		func(schema string) bool { return schema == "" || schema == "pg_catalog" || schema == "public" },
 		dbOidVar...), dbOidVar...)
 
+	if s.cfg.Slots != nil {
+		if sl, err := s.cfg.Slots.Get(args.SlotName); err == nil {
+			history := s.cfg.WAL.DecodingHistory()
+			if err := history.Load(ctx, walDir, segSize, sl.RestartLSN); err != nil {
+				return s.writeStreamingError(w, errcodes.InternalError, err.Error())
+			}
+			snap.UseHistory(history)
+		}
+	}
+
 	// Adapter wraps each pgoutput message in a `'w'` CopyData
 	// frame so it lands on the wire in the shape the subscriber's
 	// LogicalReceiver consumes.
@@ -279,12 +289,13 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 			s.logDecodingStart(sl)
 		}
 	}
-	// Logical decoding's positions (M0149-0040b): a pgoutput message
-	// goes out at the LSN of the record being decoded — goopg decodes a
-	// transaction at its commit record, so its Begin, changes and Commit
-	// all carry that record's end (txn->end_lsn for the Commit) — and
-	// sentPtr follows the end of each record read, which keepalives
-	// report (WalSndKeepalive).
+	// Logical decoding's positions (M0149-0040b): only the message that ends
+	// a transaction carries the end of its commit or prepare record; Begin
+	// and the changes go out at their own positions (SetWriteLocationHook
+	// below). sentPtr, which keepalives report, reaches the end of a record
+	// only after that record's messages are written. A subscriber confirms
+	// what it has received, so either one running ahead would lose a
+	// transaction in a crash.
 	dec.SetRecordHooks(func(rec xlog.Record) { adapter.setWriteLocation(rec.EndLSN) },
 		func(rec xlog.Record) { adapter.advanceSent(rec.EndLSN) })
 
@@ -789,12 +800,12 @@ func (f *publicationFilter) CheckColumnLists(rel *xlog.RelationDef) error {
 		}
 		var cols []string
 		list, has := pub.Columns[q]
-		if !has && rel.Schema == "" {
-			list, has = pub.Columns["public."+rel.Name]
+		if !has {
+			list, has = pub.Columns["public."+q]
 		}
 		bySchema := false
 		for _, sch := range pub.Schemas {
-			if strings.EqualFold(sch, rel.Schema) || (rel.Schema == "" && strings.EqualFold(sch, "public")) {
+			if sch == memberSchema(rel.Schema) {
 				bySchema = true
 			}
 		}
@@ -835,18 +846,18 @@ func publicationCovers(pub *catalog.Publication, rel *xlog.RelationDef, q string
 		return true
 	}
 	for _, t := range pub.Tables {
-		if t == q {
+		if t = memberName(t); t == q {
 			return true
 		}
 		for _, anc := range rel.AncestorNames {
-			if t == anc {
+			if t == memberName(anc) {
 				return true
 			}
 		}
 	}
 	for _, sch := range pub.Schemas {
 		for _, rs := range append([]string{rel.Schema}, rel.AncestorSchemas...) {
-			if strings.EqualFold(sch, rs) || (rs == "" && strings.EqualFold(sch, "public")) {
+			if sch == memberSchema(rs) {
 				return true
 			}
 		}
@@ -874,9 +885,9 @@ func (f *publicationFilter) PublishAsAncestor(rel *xlog.RelationDef) (uint32, bo
 		}
 		sch := ""
 		if i < len(rel.AncestorSchemas) {
-			sch = strings.ToLower(rel.AncestorSchemas[i])
+			sch = rel.AncestorSchemas[i]
 		}
-		if f.viaRootTables[name] || f.viaRootSchemas[sch] {
+		if f.viaRootTables[memberName(name)] || f.viaRootSchemas[memberSchema(sch)] {
 			return rel.AncestorOIDs[i], true
 		}
 	}
@@ -893,7 +904,7 @@ func (f *publicationFilter) schemaFlags(rel *xlog.RelationDef) (allowFlags, bool
 	var out allowFlags
 	found := false
 	for _, sch := range append([]string{rel.Schema}, rel.AncestorSchemas...) {
-		if fl, ok := f.bySchema[strings.ToLower(sch)]; ok {
+		if fl, ok := f.bySchema[memberSchema(sch)]; ok {
 			out = unionFlags(out, fl)
 			found = true
 		}
@@ -942,7 +953,7 @@ func (f *publicationFilter) Allows(rel *xlog.RelationDef, kind xlog.ChangeKind) 
 	// A partition of a published partitioned table (publish_via_partition_root
 	// = false: published as itself). M0149-0054b.
 	for _, anc := range rel.AncestorNames {
-		if flags, ok := f.byTable[anc]; ok && flags.allowsKind(kind) {
+		if flags, ok := f.byTable[memberName(anc)]; ok && flags.allowsKind(kind) {
 			return true
 		}
 	}
@@ -1093,25 +1104,26 @@ func buildPublicationFilterMissing(ps *catalog.PubSub, names []string, missing f
 				if out.viaRootTables == nil {
 					out.viaRootTables = map[string]bool{}
 				}
-				out.viaRootTables[q] = true
+				out.viaRootTables[memberName(q)] = true
 			}
 			for _, sch := range pub.Schemas {
 				if out.viaRootSchemas == nil {
 					out.viaRootSchemas = map[string]bool{}
 				}
-				out.viaRootSchemas[strings.ToLower(sch)] = true
+				out.viaRootSchemas[sch] = true
 			}
 		}
 		for _, sch := range pub.Schemas {
 			if out.bySchema == nil {
 				out.bySchema = map[string]allowFlags{}
 			}
-			k := strings.ToLower(sch)
+			k := sch
 			out.bySchema[k] = unionFlags(out.bySchema[k], flags)
 		}
-		for _, qname := range pub.Tables {
+		for _, member := range pub.Tables {
+			qname := memberName(member)
 			out.byTable[qname] = unionFlags(out.byTable[qname], flags)
-			if cols, ok := pub.Columns[qname]; ok {
+			if cols, ok := pub.Columns[member]; ok {
 				if out.colLists == nil {
 					out.colLists = map[string][]string{}
 				}
@@ -1148,6 +1160,9 @@ type livePublicationFilter struct {
 	gen    uint64
 	loaded bool
 	cur    *publicationFilter
+	// lsn is the end of the change to be decided; cur holds for the changes in
+	// (after, until].
+	lsn, after, until uint64
 	// cat evaluates the publications' row filters (M0149-0059c).
 	cat catalog.Catalog
 }
@@ -1167,12 +1182,21 @@ func newLivePublicationFilter(ps *catalog.PubSub, names []string, dbOid ...uint3
 	return &livePublicationFilter{ps: ps, names: names, dbOid: dbOid}
 }
 
-// load (re)builds the filter when it has not been loaded yet or the
-// registry generation moved.
+// SetPosition implements xlog.PositionedFilter.
+func (f *livePublicationFilter) SetPosition(lsn uint64) (changed bool) {
+	f.lsn = lsn
+	was := f.cur
+	return f.load() != was && was != nil
+}
+
+// load (re)builds the filter when it has not been loaded yet, the registry
+// generation moved, or the change is outside the positions it is valid for.
 func (f *livePublicationFilter) load() *publicationFilter {
-	if g := f.ps.PublicationGeneration(); !f.loaded || g != f.gen {
+	if g := f.ps.PublicationGeneration(); !f.loaded || g != f.gen || f.lsn != 0 && (f.lsn <= f.after || f.lsn > f.until) {
 		f.gen, f.loaded = g, true
-		f.cur = buildPublicationFilterMissing(f.ps, f.names, func(name string) {
+		var ps *catalog.PubSub
+		ps, f.after, f.until = f.ps.PublicationsAt(f.lsn)
+		f.cur = buildPublicationFilterMissing(ps, f.names, func(name string) {
 			slog.Warn(fmt.Sprintf("skipped loading publication \"%s\"", name),
 				"detail", "The publication does not exist at this point in the WAL.",
 				"hint", "Create the publication if it does not exist.")
@@ -1220,14 +1244,25 @@ func unionFlags(a, b allowFlags) allowFlags {
 	}
 }
 
-// relQualifiedName renders a wal.RelationDef the same way
-// catalog.PubSub stores publication-table names ("schema.name")
-// so the lookup is byte-equal.
+// relQualifiedName is the name of rel as the filter compares it (memberName).
 func relQualifiedName(rel *xlog.RelationDef) string {
 	if rel.Schema == "" {
 		return rel.Name
 	}
-	return rel.Schema + "." + rel.Name
+	return memberName(rel.Schema + "." + rel.Name)
+}
+
+// memberName is the common form of the name of a publication's table: the schema
+// public is left out. A catalog entry made since the start of the server has no
+// name for that schema, one that was read at the start has, and the definitions
+// from the WAL may have either.
+func memberName(qname string) string { return strings.TrimPrefix(qname, "public.") }
+
+func memberSchema(name string) string {
+	if name == "" {
+		return "public"
+	}
+	return name
 }
 
 // splitPublicationNames parses the `publication_names` option

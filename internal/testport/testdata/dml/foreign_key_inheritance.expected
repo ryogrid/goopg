@@ -1,0 +1,230 @@
+-- A foreign key does not see the inheritance children of its tables, but all
+-- partitions of them.
+create table pk (a int primary key);
+CREATE TABLE
+create table pk_child (b int) inherits (pk);
+CREATE TABLE
+insert into pk values (1), (2);
+INSERT 0 2
+insert into pk_child values (5), (2);
+INSERT 0 2
+create table fk (x int references pk on delete cascade on update cascade);
+CREATE TABLE
+create table fk_child () inherits (fk);
+CREATE TABLE
+insert into fk values (1), (2);
+INSERT 0 2
+insert into fk values (5);
+ERROR:  insert or update on table "fk" violates foreign key constraint "fk_x_fkey"
+DETAIL:  Key (x)=(5) is not present in table "pk".
+insert into fk_child values (5), (9), (2);
+INSERT 0 3
+delete from only pk where a = 2;
+DELETE 1
+select tableoid::regclass, * from fk order by 1, 2;
+ tableoid | x 
+----------+---
+ fk       | 1
+ fk_child | 2
+ fk_child | 5
+ fk_child | 9
+(4 rows)
+
+update pk set a = 11 where a = 1;
+UPDATE 1
+select tableoid::regclass, * from fk order by 1, 2;
+ tableoid | x  
+----------+----
+ fk       | 11
+ fk_child |  2
+ fk_child |  5
+ fk_child |  9
+(4 rows)
+
+delete from pk_child;
+DELETE 2
+create table fk2 (x int);
+CREATE TABLE
+create table fk2_child () inherits (fk2);
+CREATE TABLE
+insert into fk2 values (11);
+INSERT 0 1
+insert into fk2_child values (77);
+INSERT 0 1
+alter table fk2 add foreign key (x) references pk;
+ALTER TABLE
+insert into pk_child values (6);
+INSERT 0 1
+insert into fk2 values (6);
+ERROR:  insert or update on table "fk2" violates foreign key constraint "fk2_x_fkey"
+DETAIL:  Key (x)=(6) is not present in table "pk".
+delete from only pk where a = 11;
+ERROR:  update or delete on table "pk" violates foreign key constraint "fk2_x_fkey" on table "fk2"
+DETAIL:  Key (a)=(11) is still referenced from table "fk2".
+insert into fk2_child values (12);
+INSERT 0 1
+insert into pk values (12);
+INSERT 0 1
+delete from only pk where a = 12;
+DELETE 1
+-- the same with partitions
+create table pp (a int primary key) partition by range (a);
+CREATE TABLE
+create table pp1 partition of pp for values from (0) to (10) partition by range (a);
+CREATE TABLE
+create table pp11 partition of pp1 for values from (0) to (5);
+CREATE TABLE
+insert into pp values (3);
+INSERT 0 1
+create table fp (x int) partition by list (x);
+CREATE TABLE
+create table fp1 partition of fp for values in (3, 4);
+CREATE TABLE
+insert into fp values (3);
+INSERT 0 1
+alter table fp add foreign key (x) references pp;
+ALTER TABLE
+insert into fp values (4);
+ERROR:  insert or update on table "fp1" violates foreign key constraint "fp_x_fkey"
+DETAIL:  Key (x)=(4) is not present in table "pp".
+delete from pp;
+ERROR:  update or delete on table "pp11" violates foreign key constraint "fp_x_fkey_2" on table "fp"
+DETAIL:  Key (a)=(3) is still referenced from table "fp".
+insert into fp1 values (4);
+ERROR:  insert or update on table "fp1" violates foreign key constraint "fp_x_fkey"
+DETAIL:  Key (x)=(4) is not present in table "pp".
+alter table fp drop constraint fp_x_fkey;
+ALTER TABLE
+insert into fp values (4);
+INSERT 0 1
+alter table fp add foreign key (x) references pp;
+ERROR:  insert or update on table "fp1" violates foreign key constraint "fp_x_fkey"
+DETAIL:  Key (x)=(4) is not present in table "pp".
+-- rows that go to a partition directly, and a partition that is detached
+create table pq (a int primary key);
+CREATE TABLE
+insert into pq values (3);
+INSERT 0 1
+create table f0 (x int references pq) partition by list (x);
+CREATE TABLE
+create table f01 partition of f0 for values in (3, 4);
+CREATE TABLE
+insert into f01 values (4);
+ERROR:  insert or update on table "f01" violates foreign key constraint "f0_x_fkey"
+DETAIL:  Key (x)=(4) is not present in table "pq".
+create table f1 (x int) partition by list (x);
+CREATE TABLE
+create table f11 partition of f1 for values in (3, 4);
+CREATE TABLE
+alter table f1 add foreign key (x) references pq;
+ALTER TABLE
+insert into f11 values (4);
+ERROR:  insert or update on table "f11" violates foreign key constraint "f1_x_fkey"
+DETAIL:  Key (x)=(4) is not present in table "pq".
+update f11 set x = 4;
+UPDATE 0
+create table f12 partition of f1 for values in (5);
+CREATE TABLE
+insert into f12 values (5);
+ERROR:  insert or update on table "f12" violates foreign key constraint "f1_x_fkey"
+DETAIL:  Key (x)=(5) is not present in table "pq".
+create table f13 (x int);
+CREATE TABLE
+alter table f1 attach partition f13 for values in (6);
+ALTER TABLE
+insert into f13 values (6);
+ERROR:  insert or update on table "f13" violates foreign key constraint "f1_x_fkey"
+DETAIL:  Key (x)=(6) is not present in table "pq".
+create table f14 partition of f1 for values in (7,8) partition by list (x);
+CREATE TABLE
+create table f141 partition of f14 for values in (7);
+CREATE TABLE
+insert into f14 values (7);
+ERROR:  insert or update on table "f141" violates foreign key constraint "f1_x_fkey"
+DETAIL:  Key (x)=(7) is not present in table "pq".
+insert into f141 values (7);
+ERROR:  insert or update on table "f141" violates foreign key constraint "f1_x_fkey"
+DETAIL:  Key (x)=(7) is not present in table "pq".
+create table f142 (x int);
+CREATE TABLE
+insert into f142 values (8);
+INSERT 0 1
+alter table f14 attach partition f142 for values in (8);
+ERROR:  insert or update on table "f142" violates foreign key constraint "f1_x_fkey"
+DETAIL:  Key (x)=(8) is not present in table "pq".
+alter table f1 detach partition f12;
+ALTER TABLE
+insert into f12 values (5);
+ERROR:  insert or update on table "f12" violates foreign key constraint "f1_x_fkey"
+DETAIL:  Key (x)=(5) is not present in table "pq".
+insert into f1 values (3); 
+INSERT 0 1
+insert into f11 values (3);
+INSERT 0 1
+update f11 set x = 4;
+ERROR:  insert or update on table "f11" violates foreign key constraint "f1_x_fkey"
+DETAIL:  Key (x)=(4) is not present in table "pq".
+delete from pq;
+ERROR:  update or delete on table "pq" violates foreign key constraint "f1_x_fkey" on table "f1"
+DETAIL:  Key (a)=(3) is still referenced from table "f1".
+begin;
+BEGIN
+alter table f1 detach partition f14;
+ALTER TABLE
+insert into f141 values (7);
+ERROR:  insert or update on table "f141" violates foreign key constraint "f1_x_fkey"
+DETAIL:  Key (x)=(7) is not present in table "pq".
+rollback;
+ROLLBACK
+begin;
+BEGIN
+alter table f1 detach partition f14;
+ALTER TABLE
+insert into f14 values (7);
+ERROR:  insert or update on table "f141" violates foreign key constraint "f1_x_fkey"
+DETAIL:  Key (x)=(7) is not present in table "pq".
+rollback;
+ROLLBACK
+truncate f1;
+TRUNCATE TABLE
+insert into pq values (7);
+INSERT 0 1
+insert into f141 values (7);
+INSERT 0 1
+delete from pq where a = 7;
+ERROR:  update or delete on table "pq" violates foreign key constraint "f1_x_fkey" on table "f1"
+DETAIL:  Key (a)=(7) is still referenced from table "f1".
+alter table f1 detach partition f14;
+ALTER TABLE
+delete from pq where a = 7;
+ERROR:  update or delete on table "pq" violates foreign key constraint "f1_x_fkey" on table "f14"
+DETAIL:  Key (a)=(7) is still referenced from table "f14".
+delete from f141;
+DELETE 1
+delete from pq where a = 7;
+DELETE 1
+begin;
+BEGIN
+alter table f0 alter constraint f0_x_fkey deferrable initially deferred;
+ALTER TABLE
+insert into f01 values (4);
+INSERT 0 1
+insert into pq values (4);
+INSERT 0 1
+commit;
+COMMIT
+begin;
+BEGIN
+insert into f01 values (4);
+INSERT 0 1
+delete from pq where a = 4;
+DELETE 1
+commit;
+ERROR:  insert or update on table "f01" violates foreign key constraint "f0_x_fkey"
+DETAIL:  Key (x)=(4) is not present in table "pq".
+select * from f0;
+ x 
+---
+ 4
+(1 row)
+

@@ -53,6 +53,7 @@ func TestCreateViewStampsCreatingRoleAsOwner(t *testing.T) {
 	if err := runDDL(t, ctx, "CREATE TABLE ownersrc (a int)"); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "alice"
 	if err := runDDL(t, ctx, "CREATE VIEW vowner AS SELECT a FROM ownersrc"); err != nil {
 		t.Fatalf("CREATE VIEW: %v", err)
@@ -61,8 +62,8 @@ func TestCreateViewStampsCreatingRoleAsOwner(t *testing.T) {
 	if !ok {
 		t.Fatalf("catalog lost the vowner relation after CREATE VIEW")
 	}
-	if tbl.Owner != "alice" {
-		t.Errorf("Owner = %q after CREATE VIEW by alice, want %q", tbl.Owner, "alice")
+	if ownerName(ctx, tbl) != "alice" {
+		t.Errorf("Owner = %q after CREATE VIEW by alice, want %q", ownerName(ctx, tbl), "alice")
 	}
 
 	// CREATE OR REPLACE VIEW run by a different (bootstrap) session must
@@ -76,8 +77,8 @@ func TestCreateViewStampsCreatingRoleAsOwner(t *testing.T) {
 	if !ok {
 		t.Fatalf("catalog lost the vowner relation after CREATE OR REPLACE VIEW")
 	}
-	if tbl.Owner != "alice" {
-		t.Errorf("Owner = %q after CREATE OR REPLACE VIEW by bootstrap superuser, want unchanged %q", tbl.Owner, "alice")
+	if ownerName(ctx, tbl) != "alice" {
+		t.Errorf("Owner = %q after CREATE OR REPLACE VIEW by bootstrap superuser, want unchanged %q", ownerName(ctx, tbl), "alice")
 	}
 }
 
@@ -100,6 +101,7 @@ func TestViewOwnerPrivilegeGrantsThroughView(t *testing.T) {
 	}
 	// alice owns the view and holds her own SELECT grant on the base table;
 	// bob (the querying role below) is granted SELECT on the view only.
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "alice"
 	if err := runDDL(t, ctx, "CREATE VIEW v_base AS SELECT a FROM base_t"); err != nil {
 		t.Fatalf("CREATE VIEW: %v", err)
@@ -120,7 +122,7 @@ func TestViewOwnerPrivilegeGrantsThroughView(t *testing.T) {
 	if !ok {
 		t.Fatalf("catalog lost the base_t relation")
 	}
-	im.GrantTablePrivilege(baseTbl.OID, "alice", "SELECT")
+	grantOn(im, baseTbl, "alice", "SELECT")
 	if err := openSelect(t, ctx, "SELECT a FROM v_base"); err != nil {
 		t.Fatalf("expected success once the view owner (alice) has SELECT on base_t, got %v", err)
 	}

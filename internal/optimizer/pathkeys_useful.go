@@ -297,6 +297,7 @@ func (s *searchCtx) buildPathkeyUsefulness(joinrelids RelSet) *pathkeyUsefulness
 		if ri == nil || !ri.isEquijoin || ri.subplanKey || ri.leftKey == nil || ri.rightKey == nil {
 			continue
 		}
+		left, right := ri.mergeKeys()
 		id := ri.ecID
 		if id == noEquivClass {
 			id = next
@@ -311,14 +312,29 @@ func (s *searchCtx) buildPathkeyUsefulness(joinrelids RelSet) *pathkeyUsefulness
 						nulledIDs[k] = n
 					}
 					u.classMembers = append(u.classMembers,
-						u.newClassMember(ri.leftKey, ri.leftRelids, n), u.newClassMember(ri.rightKey, ri.rightRelids, n))
+						u.newClassMember(left, ri.leftRelids, n), u.newClassMember(right, ri.rightRelids, n))
 				}
 			}
 		}
-		classes[id] = append(classes[id], member{ri.leftKey, ri.leftRelids}, member{ri.rightKey, ri.rightRelids})
+		classes[id] = append(classes[id], member{left, ri.leftRelids}, member{right, ri.rightRelids})
 		if ri.ecID != noEquivClass {
 			u.ecMembers = append(u.ecMembers,
-				u.newClassMember(ri.leftKey, ri.leftRelids, id), u.newClassMember(ri.rightKey, ri.rightRelids, id))
+				u.newClassMember(left, ri.leftRelids, id), u.newClassMember(right, ri.rightRelids, id))
+		}
+	}
+	linkClassMembers(u.classMembers)
+	// The clause of an outer join has the class of each of its keys
+	// (initialize_mergeclause_eclasses): what is equal to its left key serves it too.
+	for id, ms := range classes {
+		if id < s.clauses.nclasses {
+			continue
+		}
+		for _, m := range ms {
+			for other := 0; other < s.clauses.nclasses; other++ {
+				if relsSubset(m.relids, joinrelids) && slices.ContainsFunc(classes[other], func(o member) bool { return exprEqual(o.expr, m.expr) }) {
+					classes[id] = append(classes[id], slices.DeleteFunc(slices.Clone(classes[other]), func(o member) bool { return !relsSubset(o.relids, joinrelids) })...)
+				}
+			}
 		}
 	}
 	for _, ms := range classes {
@@ -338,7 +354,98 @@ func (s *searchCtx) buildPathkeyUsefulness(joinrelids RelSet) *pathkeyUsefulness
 			}
 		}
 	}
+	// A join above the search can merge by these, and by what is equal to them.
+	for _, k := range s.outsideKeys {
+		if !relsSubset(k.relids, joinrelids) {
+			continue
+		}
+		u.mergeExprs = append(u.mergeExprs, k.expr)
+		for id, ms := range classes {
+			if id < s.clauses.nclasses && slices.ContainsFunc(ms, func(m member) bool { return exprEqual(m.expr, k.expr) }) {
+				for _, m := range ms {
+					if m.relids != 0 && relsSubset(m.relids, joinrelids) && !exprEqual(m.expr, k.expr) {
+						u.mergeExprs = append(u.mergeExprs, m.expr)
+					}
+				}
+			}
+		}
+	}
 	return u
+}
+
+type outsideKey struct {
+	expr   Expr
+	relids RelSet
+}
+
+// outsideKeysOf returns the sides that are of the items of those equalities whose
+// other side is of leaves that are in no item. PostgreSQL's sub-problems of a FULL
+// JOIN or of join_collapse_limit see all clauses of the query.
+func outsideKeysOf(conjuncts []Expr, items, leaves []leafSpan) (out []outsideKey) {
+	if len(items) < 2 {
+		return nil
+	}
+	for _, c := range conjuncts {
+		eq, ok := c.(*BinaryOp)
+		if !ok || eq.Op != parser.OpEq || exprCarriesSublink(eq) {
+			continue
+		}
+		for _, side := range [][2]Expr{{eq.Left, eq.Right}, {eq.Right, eq.Left}} {
+			own, ok := relidsOfExpr(side[0], items)
+			if !ok || own == 0 {
+				continue
+			}
+			if _, inside := relidsOfExpr(side[1], items); inside {
+				continue
+			}
+			if other, ok := relidsOfExpr(side[1], leaves); ok && other != 0 {
+				out = append(out, outsideKey{orderedAs(side[0]), own})
+			}
+		}
+	}
+	return out
+}
+
+// linkClassMembers gives the members of a class, which come as the two sides of
+// each clause, one id only if clauses lead from one to the other. In {s, w} the
+// clauses s.x = w.y and s.k = w.k of one class do not make s.x and s.k equal: the
+// clause that does so can join a relation that is not in there yet.
+func linkClassMembers(ms []classMember) {
+	type memberOf struct {
+		id  int
+		key any
+	}
+	ids := make(map[memberOf]int, len(ms))
+	parent := make([]int, 0, len(ms))
+	find := func(i int) int {
+		for parent[i] != i {
+			i = parent[i]
+		}
+		return i
+	}
+	node := func(m *classMember) int {
+		k := memberOf{m.id, m.expr}
+		if m.keyOK {
+			k.key = m.key
+		}
+		n, seen := ids[k]
+		if !seen {
+			n = len(parent)
+			parent = append(parent, n)
+			ids[k] = n
+		}
+		return n
+	}
+	nodes := make([]int, len(ms))
+	for i := range ms {
+		nodes[i] = node(&ms[i])
+		if i%2 == 1 {
+			parent[find(nodes[i])] = find(nodes[i-1])
+		}
+	}
+	for i := range ms {
+		ms[i].id = find(nodes[i])
+	}
 }
 
 // nullableSidesOf names the outer joins that have all of relids on a nullable
@@ -652,6 +759,51 @@ func (u *pathkeyUsefulness) equivalentWithin(a, b Expr) bool {
 		}
 	}
 	return ida >= 0 && ida == idb
+}
+
+// readAbove writes keys with the members of their equivalence classes by which the
+// query sorts or groups: its output has these, while a join need not return another
+// member that only its own condition reads.
+func (u *pathkeyUsefulness) readAbove(keys []PathKey) []PathKey {
+	if u == nil {
+		return keys
+	}
+	out := slices.Clone(keys)
+	for i := range out {
+		for _, list := range [][]PathKey{u.queryPathkeys, u.groupPathkeys, u.distinctPathkeys} {
+			at := slices.IndexFunc(list, func(q PathKey) bool { return u.equivalentWithin(out[i].Expr, q.Expr) })
+			if at >= 0 {
+				out[i].Expr = list[at].Expr
+				break
+			}
+		}
+	}
+	return out
+}
+
+// dropRedundant is make_pathkeys_for_sortclauses' use of pathkey_is_redundant for
+// equivalence classes: a key that equals an earlier one on every row of the rel
+// orders nothing.
+func (u *pathkeyUsefulness) dropRedundant(keys []PathKey) []PathKey {
+	if u == nil || len(u.classMembers) == 0 {
+		return keys
+	}
+	var out []PathKey
+	for i, k := range keys {
+		redundant := slices.ContainsFunc(keys[:i], func(e PathKey) bool {
+			return !e.GroupingNulled && !k.GroupingNulled && u.equivalentWithin(e.Expr, k.Expr)
+		})
+		if redundant && out == nil {
+			out = slices.Clone(keys[:i])
+		}
+		if !redundant && out != nil {
+			out = append(out, k)
+		}
+	}
+	if out == nil {
+		return keys
+	}
+	return out
 }
 
 // countContainedIn is pathkeys_count_contained_in over this rel's classes:

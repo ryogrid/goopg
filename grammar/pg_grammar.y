@@ -82,6 +82,9 @@
 %type <node>	func_table_expr
 %type <rfes>	row_from_list
 %type <rfe>	row_from_entry_one
+%type <node>	opt_func_alias
+%type <cdef>	column_definition
+%type <cdefs>	column_definitions
 
 %type <strs>	pk_cols uq_cols col_alias_list cte_col_list opt_name_list_p
 %type <onames>	drop_name_list
@@ -91,12 +94,12 @@
 %type <ival>	trig_timing
 %type <b>	opt_initially
 %type <expr>	opt_trig_when
-%type <strs>	opt_trig_args trig_arg_list drop_arg_types aggr_arg_types oper_argtypes opt_policy_to policy_role_list
+%type <strs>	opt_trig_args trig_arg_list drop_arg_types oper_argtypes opt_policy_to policy_role_list
 %type <str>	ext_name opt_policy_as opt_policy_for
 %type <strs>	trigger_toggle trigger_target
 %type <str>	opt_trigger_mode
 %type <strs>	fn_body_list
-%type <nodes>	ext_opts alter_ext_opts alter_seq_opts
+%type <nodes>	ext_opts alter_ext_opts alter_seq_opts identity_changes
 %type <stmt>	copy_inner
 %type <strs>	opt_copy_cols
 %type <ival>	copy_dir
@@ -105,41 +108,45 @@
 %type <copt>	copy_opt
 %type <str>	copy_opt_name copy_opt_value copy_trail_flag copy_trail_str alter_idx_col
 %type <node>	alter_view_action
-%type <node>	alter_seq_opt alter_type_action alter_domain_action opt_enum_pos attr_cmd
+%type <node>	alter_seq_opt seq_change identity_change alter_type_action alter_domain_action opt_enum_pos attr_cmd
 %type <nodes>	attr_cmd_list
 %type <strs>	type_set_list type_set_elem
+%type <topts>	type_opt_list type_opt type_opt_value
+%type <str>	type_opt_name
 %type <str>	type_set_arg
 %type <node>	ext_opt
 %type <expr>	opt_policy_using opt_policy_check
-%type <str>	ext_member_kind drop_compat_kind opclass_or_family drop_arg_type aggr_arg_type op_char
+%type <str>	ext_member_kind drop_compat_kind opclass_or_family drop_arg_type op_char
 %type <qn>	any_operator_name qual_op
 %type <str>	trig_arg comment_text alter_routine_kind alter_fn_owner
 %type <fargs>	opt_comment_args
 %type <qn>	trig_func
-%type <strs>	enum_val_list
+%type <strs>	enum_val_list column_type_ref
 %type <tflds>	type_field_list
 %type <tfld>	type_field
-%type <str>	opt_field_collate range_opt_value
+%type <str>	opt_field_collate range_opt_value typmod_list type_zone words_type_name opt_typmod_p
 %type <node>	range_opt seq_opt domain_constraint
 %type <nodes>	range_opt_list domain_constraints seq_opts
 %type <str>	seq_owner
 %type <mwc>	merge_when_clause merge_match
 %type <mwcs>	merge_when_list
 %type <node>	merge_action
-%type <strs>	merge_ins_cols
+%type <tgts>	merge_ins_cols insert_columns set_target_list
+%type <tgt>	set_target
+%type <path>	opt_indirection indirection_el
 %type <expr>	opt_merge_and
-%type <node>	fetch_arg opt_vacuum_opts vacuum_kw_opts vacuum_kw_opt vacuum_opt_list vacuum_opt opt_vacuum_targets vacuum_target_list vacuum_target
+%type <node>	fetch_arg opt_vacuum_opts vacuum_kw_opts vacuum_kw_opt vacuum_opt_list vacuum_opt opt_vacuum_targets vacuum_target_list vacuum_target vacuum_relation
 %type <str>	vacuum_opt_name opt_opt_value
-%type <strs>	opt_prep_types prep_type_list lock_mode_words
+%type <strs>	opt_prep_types prep_type_list lock_mode_words column_type_ref
 %type <str>	cursor_ref reindex_kind opt_cluster_using lock_mode_word opt_lock_mode
-%type <i64>	fetch_count
+%type <i64>	fetch_count cursor_options opt_cursor_hold
 %type <node>	opt_reindex_opts reindex_opt_list reindex_opt
 %type <b>	opt_verbose_kw opt_nowait
 %type <lrels>	lock_rel_list
 %type <lrel>	lock_rel
-%type <node>	at_constraint at_constr_tail fn_type fn_return fn_attrs fn_attrs1 fn_attr func_arg fn_drop_item opt_call_named_args call_named_arg_list call_named_arg
-%type <fargs>	opt_func_args func_arg_list_p
-%type <fitems>	fn_drop_extras
+%type <node>	at_constraint at_constr_tail fn_type fn_return fn_attrs fn_attrs1 fn_attr func_arg func_arg_plain fn_drop_item
+%type <fargs>	opt_func_args func_arg_list_p aggr_args
+%type <fitems>	fn_drop_extras aggr_drop_list
 %type <str>	fn_param_name fn_number fn_lang_name fn_set_values fn_config_name
 %type <node>	fn_config_value
 %type <ival>	fn_arg_mode
@@ -151,19 +158,18 @@
 %type <expr>	arbiter_elem
 %type <node>	explain_opt_list explain_opt
 %type <str>	explain_opt_name explain_opt_value
-%type <node>	group_by_item group_by_list gs_list gs_elem fk_set_act opt_check_option tbl_check_tail
+%type <node>	group_by_item group_by_list gs_list gs_elem grouping_set fk_set_act opt_check_option tbl_check_tail
 %type <strs>	opt_fk_set_cols
 %type <b>	opt_fk_match opt_enforced opt_gen_storage
 %type <strs>	opt_view_with
 %type <ctt>	ct_tail_list ct_tail_item
 %type <str>	opt_tablespace opt_idx_tablespace check_body opt_ins_alias
-%type <expr>	func_arg_expr
+%type <node>	func_arg_expr func_arg_list opt_func_arg_list
 %type <exprs>	array_expr array_expr_list substr_list overlay_list position_list
 %type <exprs>	trim_list
 %type <str>	sort_using_op constr_name func_name_keyword opt_part_opclass
-%type <node>	part_elem part_elem_list opt_subpartition_by ctas_source into_clause paren_tail partof_elem partof_elem_list partof_col_opts of_col_opt opt_identity_seq_opts identity_seq_opt_list identity_seq_opt
+%type <node>	part_elem part_elem_list opt_subpartition_by ctas_source into_clause paren_tail paren_limit opt_identity_seq_opts identity_seq_opt_list identity_seq_opt
 %type <i64>	signed_iconst
-%type <expr>	opt_paren_limit opt_paren_offset
 %type <exprs>	opt_execute_params
 
 %type <strs>	constr_name_list pub_name_list
@@ -171,7 +177,6 @@
 %type <node>	trunc_name_list trunc_name
 %type <exprs>	opt_func_call_args
 %type <node>	opt_call_args call_arg_list call_arg
-%type <exprs>	opt_func_arg_list func_arg_list
 %type <rvar>	relation_expr_opt_alias
 %type <qn>	qualified_name
 %type <expr>	a_expr c_expr where_clause having_clause b_expr name_or_call field_select_expr
@@ -203,8 +208,8 @@
 %type <strs>	opt_include
 %type <b>	opt_unique_nnd
 %type <node>	opt_for_locking for_locking_clause for_locking_item for_locking_strength opt_lock_wait_policy
-%type <strs>	opt_locked_rels
-%type <exprs>	values_item_list
+%type <node>	opt_locked_rels locked_rel_list
+%type <exprs>	values_item_list default_list
 %type <expr>	values_item
 %type <ival>	like_op
 %type <str>	attr_name
@@ -219,7 +224,7 @@
 %type <node>	opt_inline_handler opt_plang_validator
 %type <str>	am_type
 %type <strs>	evtrig_when evtrig_filter_list evtrig_sconst_list
-%type <stmt>	explainable_stmt merge_stmt copy_stmt alter_system_stmt alter_index_stmt alter_view_stmt listen_stmt notify_stmt unlisten_stmt alter_matview_stmt alter_sequence_stmt alter_type_stmt alter_domain_stmt drop_misc_stmt drop_database_stmt create_extension_stmt alter_extension_stmt ext_member load_stmt alter_schema_stmt alter_large_object_stmt create_policy_stmt create_trigger_stmt drop_trigger_stmt comment_stmt alter_function_stmt create_type_stmt drop_type_stmt create_domain_stmt drop_domain_stmt create_sequence_stmt do_stmt create_function_stmt drop_function_stmt call_stmt savepoint_stmt checkpoint_stmt discard_stmt deallocate_stmt prepare_stmt execute_stmt close_stmt declare_stmt fetch_stmt analyze_stmt vacuum_stmt reindex_stmt cluster_stmt lock_stmt tx_begin tx_commit tx_rollback alter_table_stmt create_index_stmt drop_index_stmt create_table_stmt_as drop_table_stmt truncate_stmt create_table_stmt delete_stmt delete_core update_stmt update_core insert_stmt insert_core set_stmt show_stmt reset_stmt create_view_stmt drop_view_stmt create_matview_stmt
+%type <stmt>	explainable_stmt merge_stmt copy_stmt alter_system_stmt alter_index_stmt alter_view_stmt listen_stmt notify_stmt unlisten_stmt alter_matview_stmt alter_sequence_stmt alter_type_stmt alter_domain_stmt drop_misc_stmt drop_database_stmt create_extension_stmt alter_extension_stmt ext_member load_stmt alter_schema_stmt alter_large_object_stmt create_policy_stmt create_trigger_stmt drop_trigger_stmt alter_trigger_stmt comment_stmt alter_function_stmt create_type_stmt drop_type_stmt create_domain_stmt drop_domain_stmt create_sequence_stmt do_stmt create_function_stmt drop_function_stmt call_stmt savepoint_stmt checkpoint_stmt discard_stmt deallocate_stmt prepare_stmt execute_stmt close_stmt declare_stmt fetch_stmt analyze_stmt vacuum_stmt reindex_stmt cluster_stmt lock_stmt tx_begin tx_commit tx_rollback alter_table_stmt create_index_stmt drop_index_stmt create_table_stmt_as drop_table_stmt truncate_stmt create_table_stmt delete_stmt delete_core update_stmt update_core insert_stmt insert_core set_stmt show_stmt reset_stmt create_view_stmt drop_view_stmt create_matview_stmt
 
 %type <telems>	opt_of_elements of_element_list
 %type <b>	alter_table_kind
@@ -233,10 +238,11 @@
 %type <ctt>	ft_partition_of
 %type <node>	import_qualification
 %type <node>	of_element
-%type <node>	table_element_list table_element col_type_name col_constraints col_constraint
+%type <node>	table_element_list table_element table_constraint col_type_name col_constraints col_constraint
 %type <strs>	str_pair_list
 %type <str>	str_pair
-%type <isrc>	insert_source
+%type <isrc>	insert_source insert_select
+%type <ival>	override_kind
 %type <oct>	opt_arbiter
 %type <ualist> update_set_list
 %type <ua>	update_assign
@@ -247,19 +253,21 @@
 %type <strs>	str_pair_list
 %type <str>	str_pair with_value opt_using_method
 %type <node>	upd_where del_where
-%type <b>	set_scope
+%type <b>	set_scope opt_transaction_chain
 %type <str>	set_eq_to
 %type <strs>
 %type <rvars>	opt_upd_from opt_using_list
 %type <rvars>	upd_from_list
 %type <oc>	opt_on_conflict
-%type <targets>	opt_returning
+%type <returning>	opt_returning
+%type <retopts>	returning_with_clause returning_options
+%type <b>	returning_option_kind
 %type <strs>	colid_list
 %type <node>	insert_rest
 %type <ct>	cast_target cast_typename
 %type <ivq>	interval_qual
 %type <str>	iv_field
-%type <ival>	opt_array_tail
+%type <ival>	opt_array_tail opt_array_bounds
 %type <exprs>	expr_list
 %type <expr>
 %type <node>	opt_select_limit select_limit limit_clause offset_clause
@@ -287,7 +295,7 @@ root:
 		}
 	| stmt_list
 		{
-			yylex.(*lexerState).out = $1
+			yylex.(*lexerState).out = val($1)
 		}
 
 /* stmt = explainable_stmt + ANALYZE. The split exists because EXPLAIN's
@@ -311,11 +319,11 @@ stmt:
 stmt_list:
 		stmt
 			{
-				$$ = []Stmt{topLevelSelect($1)}
+				$$ = box([]Stmt{topLevelSelect($1)})
 			}
 	| stmt_list ';' stmt
 			{
-				$$ = append($1, topLevelSelect($3))
+				$$ = box(append(val($1), topLevelSelect($3)))
 			}
 	| stmt_list ';'
 			{
@@ -548,6 +556,7 @@ explainable_stmt:
 				$$ = $1
 			}
 	| drop_trigger_stmt
+	| alter_trigger_stmt
 			{
 				$$ = $1
 			}
@@ -700,40 +709,43 @@ select_no_parens:
 			}
 	| select_with_parens paren_tail
 			{
-				$$ = parenGroup($<p>1, $1.(*SelectStmt), $2.(*parenTail))
+				$$ = parenGroup(yylex.(*lexerState), $<p>1, $1.(*SelectStmt), $2.(*parenTail))
 			}
 
 /* What may follow a parenthesised left operand: legacy's
    trailingClauseFollowsParens (select.go:982) admits exactly UNION /
-   INTERSECT / EXCEPT / ORDER / LIMIT / OFFSET, in that fixed order and with
-   plain a_expr limits — no FETCH, no FOR, no LIMIT ALL, no OFFSET-then-LIMIT.
-   Wider than that would ACCEPT statements the legacy parser rejects. */
+   INTERSECT / EXCEPT / ORDER, select_limit and the locking clauses. */
 paren_tail:
 		setop_op SelectStmt
 			{
 				rt, _ := $2.(*SelectStmt)
 				$$ = &parenTail{op: $1.(*opSpec), right: rt}
 			}
-	| ORDER BY sort_by_list opt_paren_limit opt_paren_offset
+	| ORDER BY sort_by_list
 			{
-				$$ = &parenTail{orderBy: $3, limit: $4, offset: $5}
+				$$ = &parenTail{orderBy: val($3)}
 			}
-	| LIMIT a_expr opt_paren_offset
+	| ORDER BY sort_by_list paren_limit
 			{
-				$$ = &parenTail{limit: $2, offset: $3}
+				t := $4.(*parenTail)
+				t.orderBy = val($3)
+				$$ = t
 			}
-	| OFFSET a_expr
+	| paren_limit
 			{
-				$$ = &parenTail{offset: $2}
+				$$ = $1
 			}
 
-opt_paren_limit:
-		/* empty */     { $$ = (Expr)(nil) }
-	| LIMIT a_expr      { $$ = $2 }
-
-opt_paren_offset:
-		/* empty */     { $$ = (Expr)(nil) }
-	| OFFSET a_expr     { $$ = $2 }
+paren_limit:
+		select_limit opt_for_locking
+			{
+				$$ = &parenTail{limit: $1.(*selectLimit), locking: $2}
+			}
+	| for_locking_clause opt_select_limit
+			{
+				sl, _ := $2.(*selectLimit)
+				$$ = &parenTail{limit: sl, locking: $1}
+			}
 
 select_bare:
 		/* TERMINAL-ESCAPE RULE: this alternative must exist so the
@@ -769,7 +781,7 @@ base_select:
 		simple_select opt_sort_clause
 			{
 				m := $1.(*SelectStmt)
-				m.OrderBy = $2
+				m.OrderBy = val($2)
 				if err := rewriteIndirectionStars(yylex, m); err != nil {
 					return 1
 				}
@@ -785,24 +797,18 @@ base_select:
 	| simple_select opt_sort_clause select_limit opt_for_locking
 			{
 				m := $1.(*SelectStmt)
-				m.OrderBy = $2
-				if sl, ok := $3.(*selectLimit); ok && sl != nil {
-					m.Limit = sl.count
-					m.Offset = sl.offset
-					m.WithTies = sl.withTies
-				}
+				m.OrderBy = val($2)
 				m.Locking, _ = $4.([]*LockingClause)
+				$3.(*selectLimit).apply(yylex.(*lexerState), m)
 				$$ = m
 			}
 	| simple_select opt_sort_clause for_locking_clause opt_select_limit
 			{
 				m := $1.(*SelectStmt)
-				m.OrderBy = $2
+				m.OrderBy = val($2)
 				m.Locking, _ = $3.([]*LockingClause)
-				if sl, ok := $4.(*selectLimit); ok && sl != nil {
-					m.Limit = sl.count
-					m.Offset = sl.offset
-					m.WithTies = sl.withTies
+				if sl, ok := $4.(*selectLimit); ok {
+					sl.apply(yylex.(*lexerState), m)
 				}
 				$$ = m
 			}
@@ -871,7 +877,7 @@ for_locking_item:
 				/* $<p>1 — the FOR keyword, which propagates through
 				   for_locking_strength's first terminal. */
 				$$ = NewLockingClause($<p>1,
-					$1.(LockStrength), $2, $3.(LockWaitPolicy))
+					$1.(LockStrength), asRangeVars($2), $3.(LockWaitPolicy))
 			}
 
 for_locking_strength:
@@ -882,7 +888,12 @@ for_locking_strength:
 
 opt_locked_rels:
 		/* empty */           { $$ = nil }
-	| OF colid_list           { $$ = $2 }
+	| OF locked_rel_list      { $$ = $2 }
+
+/* qualified_name_list; a schema is refused by the analysis. */
+locked_rel_list:
+		qualified_name                        { $$ = []RangeVar{lockedRel($1)} }
+	| locked_rel_list ',' qualified_name      { $$ = append($1.([]RangeVar), lockedRel($3)) }
 
 opt_lock_wait_policy:
 		/* empty */           { $$ = LockWaitBlock }
@@ -1003,7 +1014,7 @@ simple_select:
 				// Flatten each comma-item into legacy's dual representation:
 				// s.From carries Base plus every JoinExpr.Right; s.FromExprs
 				// preserves the JOIN chains (planner reads structure here).
-				for _, fe := range $6 {
+				for _, fe := range val($6) {
 					s.FromExprs = append(s.FromExprs, fe)
 					s.From = append(s.From, fe.Base)
 					for _, jn := range fe.Joins {
@@ -1016,8 +1027,8 @@ simple_select:
 					s.GroupingSets = gc.sets
 				}
 				s.Having = $9
-				if len($10) > 0 {
-					s.WindowClause = $10
+				if len(val($10)) > 0 {
+					s.WindowClause = val($10)
 				}
 				// SELECT ... INTO is CREATE TABLE ... AS in disguise; the
 				// wrap happens at the SelectStmt rule, once ORDER BY / LIMIT
@@ -1038,7 +1049,7 @@ simple_select:
 			{
 				// The VALUES keyword, same convention as the SELECT arm.
 				s := NewSelectStmt($<p>1)
-				s.ValuesRows = $2
+				s.ValuesRows = val($2)
 				$$ = s
 			}
 	| TABLE qualified_name
@@ -1069,11 +1080,11 @@ opt_sort_clause:
 sort_by_list:
 		SortBy
 			{
-				$$ = []SortBy{$1}
+				$$ = box([]SortBy{*$1})
 			}
 	| sort_by_list ',' SortBy
 			{
-				$$ = append($1, $3)
+				$$ = box(append(val($1), *$3))
 			}
 
 /* The operator after USING: gram.y's qual_all_Op, plus the plain or
@@ -1181,7 +1192,10 @@ identity_seq_opt_list:
 			}
 
 identity_seq_opt:
-		START opt_with_kw signed_iconst   { n := $3; $$ = func(o *identityOpts) { o.start = n } }
+		START opt_with_kw signed_iconst   { n := $3; $$ = func(o *identityOpts) { o.start, o.hasStart = n, true } }
+	| SEQUENCE NAME_P qualified_name      { n := objectNameFromQn($3); $$ = func(o *identityOpts) { o.name = n } }
+	| LOGGED                              { $$ = func(o *identityOpts) { o.logged = "logged" } }
+	| UNLOGGED                            { $$ = func(o *identityOpts) { o.logged = "unlogged" } }
 	| INCREMENT opt_by_kw signed_iconst   { n := $3; $$ = func(o *identityOpts) { o.inc = &n } }
 	| MINVALUE signed_iconst              { n := $2; $$ = func(o *identityOpts) { o.min = &n } }
 	| MAXVALUE signed_iconst              { n := $2; $$ = func(o *identityOpts) { o.max = &n } }
@@ -1238,18 +1252,13 @@ substr_list:
 			{
 				$$ = []Expr{$1, NewIntegerConst($<p>1, 1), NewCastExpr($<p>3, $3, ObjectName{Name: "int4"}, nil)}
 			}
-	| expr_list                            { $$ = $1 }
 
 overlay_list:
 		a_expr PLACING a_expr FROM a_expr              { $$ = []Expr{$1, $3, $5} }
 	| a_expr PLACING a_expr FROM a_expr FOR a_expr     { $$ = []Expr{$1, $3, $5, $7} }
-	| expr_list                                        { $$ = $1 }
 
 position_list:
 		b_expr IN_P b_expr                 { $$ = []Expr{$3, $1} }
-	/* b_expr first in both alternatives, so the reduce after the first
-	   argument is the same either way; an a_expr here would reduce/reduce. */
-	| b_expr ',' expr_list                 { $$ = append([]Expr{$1}, $3...) }
 
 explain_opt_list:
 		explain_opt                        { $$ = []*explainOpt{$1.(*explainOpt)} }
@@ -1300,15 +1309,15 @@ sort_using_op:
 SortBy:
 		a_expr
 			{
-				$$ = NewSortBy($<p>1, $1, false, "")
+				$$ = box(NewSortBy($<p>1, $1, false, ""))
 			}
 	| a_expr ASC
 			{
-				$$ = NewSortBy($<p>1, $1, false, "")
+				$$ = box(NewSortBy($<p>1, $1, false, ""))
 			}
 	| a_expr DESC
 			{
-				$$ = NewSortBy($<p>1, $1, true, "")
+				$$ = box(NewSortBy($<p>1, $1, true, ""))
 			}
 	/* NULLS FIRST|LAST without an explicit ASC/DESC — gram.y's sortby is
 	   `a_expr opt_asc_desc opt_nulls_order`, so both parts are optional
@@ -1316,53 +1325,53 @@ SortBy:
 	/* ORDER BY x USING op — gram.y sortby's first alternative. */
 	| a_expr USING sort_using_op
 			{
-				$$ = newSortUsing($<p>1, $1, $3, $<p>3)
+				$$ = box(newSortUsing($<p>1, $1, $3, $<p>3))
 			}
 	| a_expr USING sort_using_op NULLS_LA FIRST_P
 			{
-				$$ = newSortUsing($<p>1, $1, $3, $<p>3)
+				$$ = box(newSortUsing($<p>1, $1, $3, $<p>3))
 				v := true
 				$$.NullsFirst = &v
 			}
 	| a_expr USING sort_using_op NULLS_LA LAST_P
 			{
-				$$ = newSortUsing($<p>1, $1, $3, $<p>3)
+				$$ = box(newSortUsing($<p>1, $1, $3, $<p>3))
 				v := false
 				$$.NullsFirst = &v
 			}
 	| a_expr NULLS_LA FIRST_P
 			{
-				$$ = NewSortBy($<p>1, $1, false, "")
+				$$ = box(NewSortBy($<p>1, $1, false, ""))
 				v := true
 				$$.NullsFirst = &v
 			}
 	| a_expr NULLS_LA LAST_P
 			{
-				$$ = NewSortBy($<p>1, $1, false, "")
+				$$ = box(NewSortBy($<p>1, $1, false, ""))
 				v := false
 				$$.NullsFirst = &v
 			}
 	| a_expr ASC NULLS_LA FIRST_P
 			{
-				$$ = NewSortBy($<p>1, $1, false, "")
+				$$ = box(NewSortBy($<p>1, $1, false, ""))
 				v := true
 				$$.NullsFirst = &v
 			}
 	| a_expr ASC NULLS_LA LAST_P
 			{
-				$$ = NewSortBy($<p>1, $1, false, "")
+				$$ = box(NewSortBy($<p>1, $1, false, ""))
 				v := false
 				$$.NullsFirst = &v
 			}
 	| a_expr DESC NULLS_LA FIRST_P
 			{
-				$$ = NewSortBy($<p>1, $1, true, "")
+				$$ = box(NewSortBy($<p>1, $1, true, ""))
 				v := true
 				$$.NullsFirst = &v
 			}
 	| a_expr DESC NULLS_LA LAST_P
 			{
-				$$ = NewSortBy($<p>1, $1, true, "")
+				$$ = box(NewSortBy($<p>1, $1, true, ""))
 				v := false
 				$$.NullsFirst = &v
 			}
@@ -1423,7 +1432,7 @@ limit_clause:
 			{
 				/* Countless form: the row count defaults to one
 				   (gram.y makeIntConst(1, -1)). */
-				$$ = &selectLimit{count: NewIntegerConst($<p>3, 1), withTies: true, set: true}
+				$$ = &selectLimit{count: NewIntegerConst($<p>3, 1), withTies: true, tiesPos: $<p>4, set: true}
 			}
 	| FETCH first_or_next row_or_rows ONLY
 			{
@@ -1432,7 +1441,7 @@ limit_clause:
 			}
 	| FETCH first_or_next select_fetch_first_value row_or_rows WITH TIES
 			{
-				$$ = &selectLimit{count: $3, withTies: true, set: true}
+				$$ = &selectLimit{count: $3, withTies: true, tiesPos: $<p>5, set: true}
 			}
 
 offset_clause:
@@ -1458,6 +1467,10 @@ select_limit_value:
 		a_expr
 			{
 				$$ = $1
+			}
+	| ALL
+			{
+				$$ = NewNullConst($<p>1) /* no limit */
 			}
 
 select_offset_value:
@@ -1527,11 +1540,11 @@ opt_target_list:
 target_list:
 		target_el
 			{
-				$$ = []ResTarget{$1}
+				$$ = []ResTarget{*$1}
 			}
 	| target_list ',' target_el
 			{
-				$$ = append($1, $3)
+				$$ = append($1, *$3)
 			}
 
 /* target_el — gram.y :17251-17287: AS alias, bare-label alias, bare expr, */
@@ -1539,22 +1552,22 @@ target_list:
 target_el:
 		a_expr AS as_col_label
 			{
-				$$ = NewResTarget($<p>1, $3, $1)
+				$$ = box(NewResTarget($<p>1, $3, $1))
 			}
 	| a_expr BareColLabel
 			{
-				$$ = NewResTarget($<p>1, $2, $1)
+				$$ = box(NewResTarget($<p>1, $2, $1))
 			}
 	| a_expr
 			{
-				$$ = NewResTarget($<p>1, "", $1)
+				$$ = box(NewResTarget($<p>1, "", $1))
 			}
 	| '*'
 			{
 				/* $<p>1, not lastConsumedPos(): this alternative can reduce
 				   without a lookahead having been read, and the stale value
 				   was the token BEFORE the star. */
-				$$ = NewResTarget($<p>1, "", NewStarExpr($<p>1, "", ""))
+				$$ = box(NewResTarget($<p>1, "", NewStarExpr($<p>1, "", "")))
 			}
 
 
@@ -1572,11 +1585,11 @@ opt_from_clause:
 from_list:
 		table_ref
 			{
-				$$ = []FromExpr{$1}
+				$$ = box([]FromExpr{*$1})
 			}
 	| from_list ',' table_ref
 			{
-				$$ = append($1, $3)
+				$$ = box(append(val($1), *$3))
 			}
 
 /* table_ref — gram.y :13600 area. Shape note: upstream nests joined tables
@@ -1588,7 +1601,7 @@ from_list:
 table_ref:
 		base_table_ref
 			{
-				$$ = NewFromExpr($1.Pos(), $1, nil)
+				$$ = box(NewFromExpr($1.Pos(), *$1, nil))
 			}
 	/* The right operand is a table_ref, as in gram.y's joined_table: in
 	   `a JOIN b JOIN c ON p ON q` the first ON ends the inner join. A join on
@@ -1599,12 +1612,12 @@ table_ref:
 				if jq, ok := $4.(*joinQual); ok && jq != nil {
 					q = *jq
 				}
-				j := buildJoin(yylex.(*lexerState), $2, joinOperand(yylex.(*lexerState), $3), q)
+				j := buildJoin(yylex.(*lexerState), $2, joinOperand(yylex.(*lexerState), *$3), q)
 				$$.Joins = append($1.Joins, j)
 			}
 	| table_ref join_no_qual base_table_ref
 			{
-				j := buildJoin(yylex.(*lexerState), $2, $3, joinQual{})
+				j := buildJoin(yylex.(*lexerState), $2, *$3, joinQual{})
 				$$.Joins = append($1.Joins, j)
 			}
 
@@ -1702,7 +1715,7 @@ join_no_qual:
 				$$.pos = $<p>1
 			}
 
-/* join_qual — ON a_expr | USING '(' cols ')'. */
+/* join_qual — ON a_expr | USING '(' cols ')' [AS alias]. */
 join_qual:
 		ON a_expr
 			{
@@ -1711,6 +1724,10 @@ join_qual:
 	| USING '(' col_alias_list ')'
 			{
 				$$ = &joinQual{using: $3}
+			}
+	| USING '(' col_alias_list ')' AS ColId
+			{
+				$$ = &joinQual{using: $3, alias: $6}
 			}
 
 col_alias_list:
@@ -1764,30 +1781,30 @@ opt_repeatable_clause:
 relation_expr_opt_alias:
 		qualified_name %prec UMINUS
 			{
-				$$ = rangeVarFromName($1, "")
+				$$ = box(rangeVarFromName($1, ""))
 			}
 	| qualified_name ColId
 			{
-				$$ = rangeVarFromName($1, $2)
+				$$ = box(rangeVarFromName($1, $2))
 			}
 	| qualified_name AS ColId
 			{
-				$$ = rangeVarFromName($1, $3)
+				$$ = box(rangeVarFromName($1, $3))
 			}
 	/* `person*` — gram.y relation_expr's inheritance-star form. It asks for
 	   descendants explicitly, which is already the default, so PG and legacy
 	   both parse it and record nothing; RangeVar.Only stays false. */
 	| qualified_name '*'
 			{
-				$$ = rangeVarFromName($1, "")
+				$$ = box(rangeVarFromName($1, ""))
 			}
 	| qualified_name '*' ColId
 			{
-				$$ = rangeVarFromName($1, $3)
+				$$ = box(rangeVarFromName($1, $3))
 			}
 	| qualified_name '*' AS ColId
 			{
-				$$ = rangeVarFromName($1, $4)
+				$$ = box(rangeVarFromName($1, $4))
 			}
 	/* Alias with a COLUMN-alias list — gram.y alias_clause's
 	   `AS ColId '(' name_list ')'` / `ColId '(' name_list ')'`. RangeVar.Columns
@@ -1796,13 +1813,13 @@ relation_expr_opt_alias:
 			{
 				rv := rangeVarFromName($1, $2)
 				rv.Columns = $4
-				$$ = rv
+				$$ = box(rv)
 			}
 	| qualified_name AS ColId '(' col_alias_list ')'
 			{
 				rv := rangeVarFromName($1, $3)
 				rv.Columns = $5
-				$$ = rv
+				$$ = box(rv)
 			}
 
 /* base_table_ref — gram.y :13600 alternatives, P1.2 subset: plain relation
@@ -1826,21 +1843,21 @@ base_table_ref:
 	   category. */
 	| relation_expr_opt_alias tablesample_clause
 			{
-				rv := $1
+				rv := *$1
 				if ts, ok := $2.(*RangeTableSample); ok {
 					rv.TableSample = ts
 				}
-				$$ = rv
+				$$ = box(rv)
 			}
 	| ONLY qualified_name opt_alias_ident
 			{
 				rv := rangeVarFromName($2, $3)
 				rv.Only = true
-				$$ = rv
+				$$ = box(rv)
 			}
 	| '(' table_ref ')' opt_derived_alias
 			{
-				fe := $2
+				fe := *$2
 				lateral := false
 				alias := ""
 				var cols []string
@@ -1853,7 +1870,7 @@ base_table_ref:
 				// here created an unresolvable S/R against nested groups).
 				pos := $<p>1
 				sub := syntheticParenSelect(pos, fe)
-				$$ = groupedJoinRangeVar(yylex.(*lexerState), pos, sub, alias, cols, lateral)
+				$$ = box(groupedJoinRangeVar(yylex.(*lexerState), pos, sub, alias, cols, lateral))
 			}
 	| select_with_parens opt_derived_alias
 			{
@@ -1872,7 +1889,7 @@ base_table_ref:
 					alias, cols = da.alias, da.cols
 					lateral = da.lateral
 				}
-				$$ = derivedRangeVar(yylex.(*lexerState), pos, sub, alias, cols, lateral)
+				$$ = box(derivedRangeVar(yylex.(*lexerState), pos, sub, alias, cols, lateral))
 			}
 	| LATERAL_P select_with_parens opt_derived_alias
 			{
@@ -1894,47 +1911,11 @@ base_table_ref:
 					alias, cols = da.alias, da.cols
 					lateral = lateral || da.lateral
 				}
-				$$ = derivedRangeVar(yylex.(*lexerState), pos, sub, alias, cols, lateral)
+				$$ = box(derivedRangeVar(yylex.(*lexerState), pos, sub, alias, cols, lateral))
 			}
 
-	| func_table_expr opt_derived_alias
-			{
-				lateral := false
-				alias := ""
-				var cols []string
-				if da, ok := $2.(*derivedAlias); ok && da != nil {
-					alias, cols = da.alias, da.cols
-					lateral = da.lateral
-				}
-				ft, _ := $1.(*funcTable)
-				if ft == nil {
-					ft = &funcTable{ref: NewTableFuncRef(0, "__missing__", nil, false, nil)}
-				}
-				rv := NewRangeVar(ft.ref.Pos(), ft.schema, "", alias)
-				rv.TableFunc = ft.ref
-				rv.Lateral = lateral
-				rv.Columns = cols
-				$$ = rv
-			}
-	| LATERAL_P func_table_expr opt_derived_alias
-			{
-				lateral := false
-				alias := ""
-				var cols []string
-				if da, ok := $3.(*derivedAlias); ok && da != nil {
-					alias, cols = da.alias, da.cols
-					lateral = da.lateral
-				}
-				ft, _ := $2.(*funcTable)
-				if ft == nil {
-					ft = &funcTable{ref: NewTableFuncRef(0, "__missing__", nil, false, nil)}
-				}
-				rv := NewRangeVar(ft.ref.Pos(), ft.schema, "", alias)
-				rv.TableFunc = ft.ref
-				rv.Lateral = lateral
-				rv.Columns = cols
-				$$ = rv
-			}
+	| func_table_expr opt_func_alias            { $$ = box(funcRangeVar($1, $2)) }
+	| LATERAL_P func_table_expr opt_func_alias  { $$ = box(funcRangeVar($2, $3)) }
 
 /* func_table_expr — gram.y func_table :13930ish subset: name(args)
    [WITH ORDINALITY] and ROWS FROM(name(args), ...) [WITH ORDINALITY].
@@ -1943,19 +1924,19 @@ func_table_expr:
 		qualified_name '(' opt_func_arg_list ')'
 			{
 				ft := splitFuncName($1)
-				ft.ref = newTableFuncRef($1.pos, funcTableName(ft.schema, ft.name), $3, false, nil)
+				ft.ref = tableFuncCall($1.pos, funcTableName(ft.schema, ft.name), $3.(*callArgs), false)
 				$$ = ft
 			}
 	| qualified_name '(' opt_func_arg_list ')' WITH_LA ORDINALITY
 			{
 				ft := splitFuncName($1)
-				ft.ref = newTableFuncRef($1.pos, funcTableName(ft.schema, ft.name), $3, true, nil)
+				ft.ref = tableFuncCall($1.pos, funcTableName(ft.schema, ft.name), $3.(*callArgs), true)
 				$$ = ft
 			}
 	| ROWS FROM '(' row_from_list ')' opt_with_ordinality
 			{
 				ord := $6 == ordYes
-				$$ = &funcTable{ref: newTableFuncRef($<p>2, "", nil, ord, $4)}
+				$$ = &funcTable{ref: newTableFuncRef($<p>2, "", nil, ord, val($4))}
 			}
 
 /* opt_ordinality — gram.y :14069: WITH_LA (base_yylex substitutes
@@ -1968,41 +1949,39 @@ opt_with_ordinality:
 row_from_list:
 		row_from_entry_one
 			{
-				$$ = []RowsFromEntry{$1}
+				$$ = box([]RowsFromEntry{*$1})
 			}
 	| row_from_list ',' row_from_entry_one
 			{
-				$$ = append($1, $3)
+				$$ = box(append(val($1), *$3))
 			}
 
 row_from_entry_one:
 		qualified_name '(' opt_func_arg_list ')'
 			{
-				$$ = RowsFromEntry{Name: rowsFromName($1.parts), Args: $3}
+				$$ = box(rowsFromCall($1.pos, rowsFromName($1.parts), $3.(*callArgs)))
+			}
+	| qualified_name '(' opt_func_arg_list ')' AS '(' column_definitions ')'
+			{
+				$$ = box(rowsFromCall($1.pos, rowsFromName($1.parts), $3.(*callArgs)))
+				$$.ColDefs = val($7)
 			}
 
 opt_func_arg_list:
-		/* empty */ { $$ = nil }
+		/* empty */ { $$ = (*callArgs)(nil) }
 	| func_arg_list { $$ = $1 }
 
 /* func_arg_expr — gram.y :16160: a positional argument or a named one
-   (`name => value`, `name := value`). Legacy DROPS the name and keeps the
-   value, as call_arg does for expression-position calls. */
+   (`name => value`, `name := value`), as call_arg. */
 func_arg_expr:
-		a_expr                          { $$ = $1 }
-	| a_expr EQUALS_GREATER a_expr      { $$ = $3 }
-	| a_expr COLON_EQUALS a_expr        { $$ = $3 }
-	| VARIADIC a_expr                   { $$ = $2 } /* legacy keeps the array unflagged on a table function */
+		a_expr                          { $$ = callArg{expr: $1} }
+	| a_expr EQUALS_GREATER a_expr      { $$ = namedArg(yylex, $1, $<p>2, "=>", $3) }
+	| a_expr COLON_EQUALS a_expr        { $$ = namedArg(yylex, $1, $<p>2, ":=", $3) }
+	| VARIADIC func_arg_expr            { $$ = variadicArg(yylex, $<p>1, $2.(callArg)) }
 
 func_arg_list:
-		func_arg_expr
-			{
-				$$ = []Expr{$1}
-			}
-	| func_arg_list ',' func_arg_expr
-			{
-				$$ = append($1, $3)
-			}
+		func_arg_expr                   { $$ = appendTableArg(yylex, nil, $1.(callArg)) }
+	| func_arg_list ',' func_arg_expr   { $$ = appendTableArg(yylex, $1.(*callArgs).more(yylex, $<p>2), $3.(callArg)) }
 
 /* opt_derived_alias — AS alias / bare IDENT / +column list; missing alias
    triggers the synthetic __sq_<pos> fallback (legacy :1427-1432 mirrors
@@ -2033,9 +2012,32 @@ opt_derived_alias:
 			{
 				$$ = &derivedAlias{alias: $1, cols: $3}
 			}
-	| IDENT '(' col_alias_list ')'
+
+/* opt_func_alias — gram.y func_alias_clause, column_definitions is its
+   TableFuncElementList. */
+opt_func_alias:
+		opt_derived_alias                          { $$ = $1 }
+	| AS '(' column_definitions ')'            { $$ = &derivedAlias{defs: val($3)} }
+	| AS ColId '(' column_definitions ')'      { $$ = &derivedAlias{alias: $2, defs: val($4)} }
+	| ColId '(' column_definitions ')'         { $$ = &derivedAlias{alias: $1, defs: val($3)} }
+
+column_definitions:
+		column_definition                          { $$ = box([]ColumnDefinition{*$1}) }
+	| column_definitions ',' column_definition { $$ = box(append(val($1), *$3)) }
+
+column_definition:
+		ColId col_type_name
+			{ $$ = box(columnDefinition(yylex, $<p>1, $1, $2, $<p>2)) }
+	| ColId SETOF col_type_name
 			{
-				$$ = &derivedAlias{alias: $1, cols: $3}
+				$$ = box(columnDefinition(yylex, $<p>1, $1, $3, $<p>3))
+				$$.SetOf = true
+			}
+	| column_definition COLLATE qualified_name
+			{
+				name := objectNameFromQn($3)
+				$$ = $1
+				$$.Collation, $$.collPos = &name, $<p>2
 			}
 
 opt_alias_ident:
@@ -2046,8 +2048,7 @@ opt_alias_ident:
 /* group_clause / group_by_list / group_by_item — gram.y :13456-13484.
    P1.3 subset: plain a_expr items. empty_grouping_set / CUBE / ROLLUP /
    GROUPING SETS carry legacy expansion machinery and are tracked as TODO
-   P1.3a; set_quantifier (GROUP BY DISTINCT/ALL, PG18) is a documented
-   legacy divergence (legacy parser rejects it) — see difftest_known_diffs. */
+   P1.3a. */
 group_clause:
 		/* empty */
 			{
@@ -2056,6 +2057,18 @@ group_clause:
 	| GROUP_P BY group_by_list
 			{
 				$$ = buildGroupClause($<p>3, $3.([]*groupItem))
+			}
+	| GROUP_P BY ALL group_by_list
+			{
+				$$ = buildGroupClause($<p>4, $4.([]*groupItem))
+			}
+	| GROUP_P BY DISTINCT group_by_list
+			{
+				gc := buildGroupClause($<p>4, $4.([]*groupItem))
+				if gc.sets != nil {
+					gc.sets.Distinct = true
+				}
+				$$ = gc
 			}
 
 group_by_list:
@@ -2080,52 +2093,31 @@ group_by_item:
 			{
 				$$ = plainGroupItem($1)
 			}
-	| '(' ')'
+	| grouping_set
 			{
-				$$ = &groupItem{alts: [][]Expr{{}}, construct: true}
-			}
-	| ROLLUP '(' expr_list ')'
-			{
-				u := groupingUnits($3)
-				$$ = &groupItem{flat: flattenUnits(u), alts: rollupAlternatives(u), construct: true}
-			}
-	| ROLLUP '(' ')'
-			{
-				$$ = &groupItem{alts: rollupAlternatives(nil), construct: true}
-			}
-	| CUBE '(' expr_list ')'
-			{
-				u := groupingUnits($3)
-				$$ = &groupItem{flat: flattenUnits(u), alts: cubeAlternatives(u), construct: true}
-			}
-	| CUBE '(' ')'
-			{
-				$$ = &groupItem{alts: cubeAlternatives(nil), construct: true}
-			}
-	| GROUPING SETS '(' gs_list ')'
-			{
-				alts := $4.([][]Expr)
-				$$ = &groupItem{flat: flattenUnits(alts), alts: alts, construct: true}
+				$$ = $1
 			}
 
-/* One GROUPING SETS operand contributes one or more sets: nested ROLLUP /
-   CUBE expand in place, `()` is the empty set, `(a, b)` is a RowExpr. */
+grouping_set:
+		'(' ')'                        { $$ = groupingSetItem(GroupingSetSimple, nil) }
+	| ROLLUP '(' expr_list ')'         { $$ = groupingSetItem(GroupingSetRollup, groupingUnits($3)) }
+	| ROLLUP '(' ')'                   { $$ = groupingSetItem(GroupingSetRollup, nil) }
+	| CUBE '(' expr_list ')'           { $$ = groupingSetItem(GroupingSetCube, groupingUnits($3)) }
+	| CUBE '(' ')'                     { $$ = groupingSetItem(GroupingSetCube, nil) }
+	| GROUPING SETS '(' gs_list ')'    { $$ = groupingSetsItem($4.([]*groupItem)) }
+
+/* One GROUPING SETS operand contributes one or more sets: nested ones expand
+   in place, `()` is the empty set, `(a, b)` is a RowExpr. */
 gs_list:
-		gs_elem                  { $$ = $1 }
-	| gs_list ',' gs_elem        { $$ = append($1.([][]Expr), $3.([][]Expr)...) }
+		gs_elem                  { $$ = []*groupItem{$1.(*groupItem)} }
+	| gs_list ',' gs_elem        { $$ = append($1.([]*groupItem), $3.(*groupItem)) }
 
 gs_elem:
 		a_expr
 			{
-				if r, ok := $1.(*RowExpr); ok {
-					$$ = [][]Expr{r.Elems}
-				} else {
-					$$ = [][]Expr{{$1}}
-				}
+				$$ = groupingSetItem(GroupingSetSimple, groupingUnits([]Expr{$1}))
 			}
-	| '(' ')'                          { $$ = [][]Expr{{}} }
-	| ROLLUP '(' expr_list ')'         { $$ = rollupAlternatives(groupingUnits($3)) }
-	| CUBE '(' expr_list ')'           { $$ = cubeAlternatives(groupingUnits($3)) }
+	| grouping_set                     { $$ = $1 }
 
 /* sort_clause — gram.y :13196 (mandatory ORDER BY variant). */
 sort_clause:
@@ -2147,11 +2139,15 @@ opt_with_clause:
 with_clause:
 		WITH cte_list
 			{
-				$$ = NewWithClause($<p>1, false, $2)
+				$$ = NewWithClause($<p>1, false, val($2))
+			}
+	| WITH_LA cte_list
+			{
+				$$ = NewWithClause($<p>1, false, val($2))
 			}
 	| WITH RECURSIVE cte_list
 			{
-				$$ = NewWithClause($<p>1, true, $3)
+				$$ = NewWithClause($<p>1, true, val($3))
 			}
 
 cte_list:
@@ -2161,7 +2157,7 @@ cte_list:
 				if ci == nil || ci.cte == nil {
 					ci = &cteItem{cte: NewCommonTableExpr(0, "", nil, nil)}
 				}
-				$$ = []*CommonTableExpr{ci.cte}
+				$$ = box([]*CommonTableExpr{ci.cte})
 			}
 	| cte_list ',' cte_item
 			{
@@ -2169,7 +2165,7 @@ cte_list:
 				if ci == nil || ci.cte == nil {
 					ci = &cteItem{cte: NewCommonTableExpr(0, "", nil, nil)}
 				}
-				$$ = append($1, ci.cte)
+				$$ = box(append(val($1), ci.cte))
 			}
 
 /* cte_item — gram.y :13030ish subset: SELECT body only (DML bodies arrive
@@ -2241,17 +2237,17 @@ opt_window_clause:
 window_definition_list:
 		window_definition
 			{
-				$$ = []NamedWindowDef{$1}
+				$$ = box([]NamedWindowDef{val($1)})
 			}
 	| window_definition_list ',' window_definition
 			{
-				$$ = append($1, $3)
+				$$ = box(append(val($1), val($3)))
 			}
 
 window_definition:
 		ColId AS '(' opt_window_spec ')'
 			{
-				$$ = NamedWindowDef{Name: $1, Def: windowAt($4, $<p>1)}
+				$$ = box(NamedWindowDef{Name: $1, Def: windowAt($4, $<p>3)})
 			}
 
 /* Upstream's window_specification shape, verbatim (gram.y :16417): ONE rule
@@ -2268,7 +2264,7 @@ opt_window_spec:
 				wd := NewWindowDef(yylex.(*lexerState).lastConsumedPos())
 				wd.RefName = $1
 				wd.PartitionBy = $2
-				wd.OrderBy = $3
+				wd.OrderBy = val($3)
 				if fr := $4; fr != nil {
 					wd.Frame = fr
 				}
@@ -2398,7 +2394,7 @@ qualified_name:
 				   whether or not a lookahead was taken. */
 				$$ = qname{parts: []string{$1}, pos: $<p>1}
 			}
-	| qualified_name '.' ColId
+	| qualified_name '.' attr_name
 			{
 				$$ = qname{parts: append($1.parts, $3), pos: $1.pos}
 			}
@@ -2515,11 +2511,11 @@ a_expr:
 			{
 				$$ = NewIsBoolExpr($<p>2, $1, false, false, true)
 			}
-	| a_expr IS DISTINCT FROM b_expr %prec IS
+	| a_expr IS DISTINCT FROM a_expr %prec IS
 			{
 				$$ = NewIsDistinctFromExpr($<p>2, $1, $5, false)
 			}
-	| a_expr IS NOT DISTINCT FROM b_expr %prec IS
+	| a_expr IS NOT DISTINCT FROM a_expr %prec IS
 			{
 				$$ = NewIsDistinctFromExpr($<p>2, $1, $6, true)
 			}
@@ -2598,23 +2594,19 @@ a_expr:
 	   alone. Only the productions were missing — the %left AT precedence
 	   declaration was already there from the verbatim block — so every
 	   spelling was a hard 42601. Like TRIM these are SYNTHESISED calls, so
-	   Variadic stays nil.
-
-	   %prec Op, NOT %prec AT: legacy parses the zone with
-	   parseExprPrec(precCompare+1) (select.go:2455), which binds LOOSER than
-	   '+' and '*', so `x AT TIME ZONE 'UTC' + interval '1 day'` means
-	   timezone('UTC' + interval, x) there and timezone('UTC', x) + interval
-	   under upstream's %left AT. Upstream is the saner reading, but this is a
-	   migration and the routed parser must not disagree with the parser it
-	   replaces; Op sits below '+' and above the comparisons, which reproduces
-	   legacy's binding exactly. */
-	| a_expr AT TIME ZONE a_expr %prec Op
+	   Variadic stays nil. */
+	| a_expr AT TIME ZONE a_expr %prec AT
 			{
 				$$ = specialFormCall($<p>2, "timezone", []Expr{tzZone(yylex, $5), $1})
 			}
-	| a_expr AT LOCAL %prec Op
+	| a_expr AT LOCAL %prec AT
 			{
 				$$ = specialFormCall($<p>2, "timezone", []Expr{$1})
+			}
+	/* gram.y: row OVERLAPS row. A row is a c_expr here. */
+	| c_expr OVERLAPS c_expr
+			{
+				$$ = overlapsCall(yylex, $<p>2, $1, $3)
 			}
 	| a_expr Op a_expr
 			{
@@ -2651,6 +2643,22 @@ a_expr:
 			{ $$ = quantifiedAny(yylex, $<p>2, $1, OpCode($2), nil, $5, $<p>5) }
 	| a_expr like_op ALL '(' expr_list ')'
 			{ $$ = quantifiedAll(yylex, $<p>2, $1, OpCode($2), $5, $<p>5) }
+	| a_expr like_op any_or_some select_with_parens
+			{
+				sub, _ := $4.(*SelectStmt)
+				if sub == nil {
+					sub = NewSelectStmt(0)
+				}
+				$$ = quantifiedAny(yylex, $<p>2, $1, OpCode($2), sub, nil, 0)
+			}
+	| a_expr like_op ALL select_with_parens
+			{
+				sub, _ := $4.(*SelectStmt)
+				if sub == nil {
+					sub = NewSelectStmt(0)
+				}
+				$$ = NewInExpr($<p>2, $1, false, OpCode($2), true, sub, nil)
+			}
 	| a_expr subq_op ANY '(' expr_list ')'
 			{
 				$$ = quantifiedOp(yylex, $<p>2, $1, $2, false, $5, $<p>5)
@@ -2693,21 +2701,20 @@ a_expr:
 				// $3.args is the datetime targets' INLINE typmod
 				// (`timestamp(3) with time zone`), which cannot ride the
 				// trailing `'(' ICONST ')'` alternatives below.
-				$$ = castTo(yylex, $1, $3, nil, $<p>3, $<p>2)
+				$$ = castTo(yylex, $1, *$3, nil, $<p>3, $<p>2)
 			}
-	| a_expr TYPECAST cast_typename '(' ICONST ')'
+	| a_expr TYPECAST cast_typename '(' ICONST ')' opt_array_tail
 			{
 				/* castTo, NOT an inline float fold: this arm carried its own
 				   copy that folded float(p) without opt_float's two range
 				   checks, so `'3'::float(54)` silently became float8 and
 				   `float(0)` became float4 — both hard 22023 errors upstream.
 				   One implementation, one behaviour. */
-				$$ = castTo(yylex, $1, $3, []int64{int64($5)}, $<p>3, $<p>2)
+				$$ = castTo(yylex, $1, $3.withArrays($7), []int64{int64($5)}, $<p>3, $<p>2)
 			}
-	| a_expr TYPECAST cast_typename '(' ICONST ',' ICONST ')'
+	| a_expr TYPECAST cast_typename '(' ICONST ',' signed_iconst ')' opt_array_tail
 			{
-				tm := typmodsFor($3.name, []int64{int64($5), int64($7)}, 2)
-				$$ = NewCastExpr($<p>2, $1, ObjectName{Schema: $3.schema, Name: $3.name}, tm)
+				$$ = castTo(yylex, $1, $3.withArrays($9), []int64{int64($5), $7}, $<p>3, $<p>2)
 			}
 
 	/* Subscripts — gram.y :15040ff opt_slice_bound forms: base[i],
@@ -2716,21 +2723,26 @@ a_expr:
 			{
 				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, false, $3, nil), $<p>2)
 			}
+	/* `$1[1].f`, `t.c[1].f`: an indirection of several steps. */
+	| a_expr '[' a_expr ']' '.' attr_name
+			{
+				$$ = NewFieldSelect($1.Pos(), subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, false, $3, nil), $<p>2), $6)
+			}
 	| a_expr '[' a_expr ':' a_expr ']'
 			{
-				$$ = NewArraySubscriptExpr($<p>2, $1, true, $3, $5)
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, $3, $5), $<p>2)
 			}
 	| a_expr '[' ':' a_expr ']'
 			{
-				$$ = NewArraySubscriptExpr($<p>2, $1, true, nil, $4)
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, nil, $4), $<p>2)
 			}
 	| a_expr '[' a_expr ':' ']'
 			{
-				$$ = NewArraySubscriptExpr($<p>2, $1, true, $3, nil)
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, $3, nil), $<p>2)
 			}
 	| a_expr '[' ':' ']'
 			{
-				$$ = NewArraySubscriptExpr($<p>2, $1, true, nil, nil)
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, true, nil, nil), $<p>2)
 			}
 
 	/* [NOT] SIMILAR TO [+ ESCAPE] — gram.y :15080-15115; constant folding
@@ -2853,6 +2865,10 @@ field_select_expr:
 			{
 				$$ = NewFieldSelect($<p>1, $2, $5)
 			}
+	| PARAM '.' attr_name
+			{
+				$$ = NewFieldSelect($<p>1, NewParamRef($<p>1, $1), $3)
+			}
 	| field_select_expr '.' attr_name
 			{
 				$$ = NewFieldSelect($1.Pos(), $1, $3)
@@ -2889,6 +2905,10 @@ c_expr:
 	| '(' a_expr ')' '.' '*'
 			{
 				$$ = NewIndirectionStar($<p>1, $2)
+			}
+	| PARAM '.' '*'
+			{
+				$$ = NewIndirectionStar($<p>1, NewParamRef($<p>1, $1))
 			}
 	/* `(expr).field[.field…]` — composite field selection (field_select_expr). */
 	| field_select_expr
@@ -2962,7 +2982,7 @@ c_expr:
 				if buildIntervalLit($<p>1, $5) == nil {
 					$$ = NewCastExpr($<p>5, NewStringConst($<p>5, $5), ObjectName{Name: "interval"}, nil)
 				} else {
-					$$ = NewIntervalLitQualified($<p>1, $5, "second", true, $3)
+					$$ = NewIntervalLitQualified($<p>1, $5, "second", true, min($3, 6), colTypmodArgs(&typeWithArgs{ct: castType{name: "interval"}}, int64(min($3, 6)))[0])
 				}
 			}
 	| INTERVAL SCONST
@@ -2998,7 +3018,10 @@ c_expr:
 	   expression is expected, so option lists (`OPTIONS (host 'x')`) are
 	   untouched. M0149-0001h1a85. */
 	| IDENT SCONST
-			{ $$ = newTypedLitCast($<p>2, $2, ObjectName{Name: $1}, $<p>1) }
+			{
+				rejectTypeName(yylex, "", $1, nil, $<p>1)
+				$$ = newTypedLitCast($<p>2, $2, ObjectName{Name: $1}, $<p>1)
+			}
 	/* NCHAR Sconst and NATIONAL CHARACTER Sconst — gram.y ConstCharacter
 	   Sconst; both are bpchar. */
 	| NCHAR SCONST
@@ -3075,10 +3098,6 @@ c_expr:
 			{ $$ = buildIntervalQualified($<p>1, $2, "hour", "second", $7) }
 	| INTERVAL SCONST MINUTE_P TO SECOND_P '(' ICONST ')'
 			{ $$ = buildIntervalQualified($<p>1, $2, "minute", "second", $7) }
-	| EXTRACT '(' extract_field FROM a_expr ')'
-			{
-				$$ = NewExtractExpr($<p>1, $3, $5)
-			}
 	/* Scalar subquery. %prec UMINUS is what lets ')' SHIFT (nested parens,
 	   `((SELECT 1))`) over reducing to c_expr — gram.y :16220 does the same.
 	   No stamp: legacy's scalar-subquery path calls parseSelect inside its own
@@ -3100,25 +3119,6 @@ c_expr:
 	| name_or_call
 			{
 				$$ = $1
-			}
-	| CAST '(' a_expr AS cast_typename ')'
-			{
-				$$ = castTo(yylex, $3, $5, nil, $<p>5, $<p>1)
-			}
-	/* CAST(x AS t(n)) / CAST(x AS t(p,s)) — SIBLING of the `a_expr TYPECAST
-	   cast_typename '(' ... ')'` alternatives, which have carried typmods since
-	   P2.5. Only the '::' spelling did: `CAST(x AS decimal(15,4))` was a syntax
-	   error, and SELECT is routed, so it broke five TPC-DS queries
-	   (Q18/Q49/Q61/Q75/Q90). Float-precision folding is kept identical to the
-	   TYPECAST arm — legacy collapses float(p) into float4/float8. */
-	| CAST '(' a_expr AS cast_typename '(' ICONST ')' ')'
-			{
-				$$ = castTo(yylex, $3, $5, []int64{int64($7)}, $<p>5, $<p>1)
-			}
-	| CAST '(' a_expr AS cast_typename '(' ICONST ',' ICONST ')' ')'
-			{
-				tm := typmodsFor($5.name, []int64{int64($7), int64($9)}, 2)
-				$$ = NewCastExpr($<p>1, $3, ObjectName{Schema: $5.schema, Name: $5.name}, tm)
 			}
 	| func_expr_common_subexpr
 			{
@@ -3154,19 +3154,25 @@ func_expr_common_subexpr:
 	   fold has to happen here for the same reason. */
 		SUBSTRING '(' substr_list ')'
 			{ $$ = substringCall(yylex, $<p>1, $3) }
+	| SUBSTRING '(' expr_list ')'
+			{ $$ = plainCall(substringCall(yylex, $<p>1, $3)) }
 	| SUBSTRING '(' a_expr SIMILAR a_expr ESCAPE a_expr ')'
 			{ $$ = substringSimilar(yylex, $<p>1, $3, $5, $7) }
 	| OVERLAY '(' overlay_list ')'
 			{ $$ = specialFormCall($<p>1, "overlay", $3) }
+	| OVERLAY '(' expr_list ')'
+			{ $$ = plainCall(specialFormCall($<p>1, "overlay", $3)) }
 	| POSITION '(' position_list ')'
 			{ $$ = specialFormCall($<p>1, "position", $3) }
+	/* b_expr first in both alternatives, so the reduce after the first
+	   argument is the same either way; an a_expr here would reduce/reduce. */
+	| POSITION '(' b_expr ',' expr_list ')'
+			{ $$ = plainCall(specialFormCall($<p>1, "position", append([]Expr{$3}, $5...))) }
 	/* TRIM — gram.y :15900ff. The direction keyword picks the target function
 	   (btrim / ltrim / rtrim) and trim_list REVERSES the operands: the string
 	   to trim ends up first and the trim characters after it, because gram.y
 	   builds it with lappend($3, $1). Legacy reproduces that ordering, so the
-	   port has to as well. Note `TRIM(x)` and `TRIM(x, y)` are NOT accepted by
-	   legacy — trim_list's bare expr_list alternative is what covers the
-	   FROM-less spelling upstream, and legacy simply requires the FROM. */
+	   port has to as well. */
 	| TRIM '(' BOTH trim_list ')'
 			{
 				$$ = specialFormCall($<p>1, "btrim", $4)
@@ -3183,6 +3189,10 @@ func_expr_common_subexpr:
 			{
 				$$ = specialFormCall($<p>1, "btrim", $3)
 			}
+	| COLLATION FOR '(' a_expr ')'
+			{
+				$$ = specialFormCall($<p>1, "pg_collation_for", []Expr{$4})
+			}
 	/* NORMALIZE(str [, form]) — gram.y :15896ff, COERCE_SQL_SYNTAX rewrite to
 	   normalize(text[, text]). unicode_normal_form supplies the uppercase form
 	   name as a plain StringConst arg, matching makeStringConst($5, @5). */
@@ -3193,6 +3203,28 @@ func_expr_common_subexpr:
 	| NORMALIZE '(' a_expr ',' unicode_normal_form ')'
 			{
 				$$ = specialFormCall($<p>1, "normalize", []Expr{$3, NewStringConst($<p>5, $5)})
+			}
+	| EXTRACT '(' extract_field FROM a_expr ')'
+			{
+				$$ = NewExtractExpr($<p>1, $3, $5)
+			}
+	| CAST '(' a_expr AS cast_typename ')'
+			{
+				$$ = castTo(yylex, $3, *$5, nil, $<p>5, $<p>1)
+			}
+	/* CAST(x AS t(n)) / CAST(x AS t(p,s)) — SIBLING of the `a_expr TYPECAST
+	   cast_typename '(' ... ')'` alternatives, which have carried typmods since
+	   P2.5. Only the '::' spelling did: `CAST(x AS decimal(15,4))` was a syntax
+	   error, and SELECT is routed, so it broke five TPC-DS queries
+	   (Q18/Q49/Q61/Q75/Q90). Float-precision folding is kept identical to the
+	   TYPECAST arm — legacy collapses float(p) into float4/float8. */
+	| CAST '(' a_expr AS cast_typename '(' ICONST ')' opt_array_tail ')'
+			{
+				$$ = castTo(yylex, $3, $5.withArrays($9), []int64{int64($7)}, $<p>5, $<p>1)
+			}
+	| CAST '(' a_expr AS cast_typename '(' ICONST ',' signed_iconst ')' opt_array_tail ')'
+			{
+				$$ = castTo(yylex, $3, $5.withArrays($11), []int64{int64($7), $9}, $<p>5, $<p>1)
 			}
 	| sql_value_func_name
 			{
@@ -3207,15 +3239,10 @@ func_expr_common_subexpr:
    Keep this list and internal/parser/select.go:4753-4762 in sync: they are
    sibling paths (encode/decode-style) and a name present in only one of
    them is a silent parity diff. */
-/* gram.y's trim_list has a third, FROM-less alternative (`expr_list`) that
-   makes `TRIM(x)` and `TRIM(x, y)` legal upstream. It is deliberately NOT
-   ported: legacy rejects both, so admitting them would widen the routed parser
-   past the parser it replaces — and it costs a shift/reduce conflict, because
-   `TRIM(` then has to choose between starting an expr_list and starting the
-   `a_expr FROM ...` alternative. */
 trim_list:
 		a_expr FROM expr_list   { $$ = append($3, $1) }
 	| FROM expr_list            { $$ = $2 }
+	| expr_list                 { $$ = $1 }
 
 /* unicode_normal_form — gram.y :16789ff. Bare unquoted identifiers (NFC is an
    unreserved keyword, not a string literal), fed as a StringConst arg to
@@ -3307,7 +3334,7 @@ b_expr:
 	   strings.sql writes POSITION('x'::bytea IN ''::bytea). */
 	| b_expr TYPECAST cast_typename
 			{
-				$$ = castTo(yylex, $1, $3, nil, $<p>3, $<p>2)
+				$$ = castTo(yylex, $1, *$3, nil, $<p>3, $<p>2)
 			}
 	| b_expr '^' b_expr
 			{
@@ -3345,19 +3372,16 @@ opt_call_args:
 	| call_arg_list                    { $$ = $1 }
 
 call_arg_list:
-		call_arg                       { $$ = appendCallArg(nil, $1.(callArg)) }
-	| call_arg_list ',' call_arg       { $$ = appendCallArg($1.(*callArgs), $3.(callArg)) }
+		call_arg                       { $$ = appendCallArg(yylex, nil, $1.(callArg)) }
+	| call_arg_list ',' call_arg       { $$ = appendCallArg(yylex, $1.(*callArgs).more(yylex, $<p>2), $3.(callArg)) }
 
+/* The name is an a_expr rather than a ColId so that it cannot be ambiguous
+   with the positional alternative; namedArg takes the name out of it. */
 call_arg:
 		a_expr                         { $$ = callArg{expr: $1} }
-	| VARIADIC a_expr                  { $$ = callArg{expr: $2, variadic: true} }
-	/* Named arguments `name => value` / `name := value`. Legacy DROPS the name
-	   and keeps only the value (PostgreSQL maps named arguments positionally
-	   for built-ins; internal/parser/select.go parseFuncCallTail). Written with
-	   an a_expr on the left rather than ColId so it cannot be ambiguous with
-	   the plain-argument alternative above. */
-	| a_expr EQUALS_GREATER a_expr     { $$ = callArg{expr: $3} }
-	| a_expr COLON_EQUALS a_expr       { $$ = callArg{expr: $3} }
+	| VARIADIC call_arg                { $$ = variadicArg(yylex, $<p>1, $2.(callArg)) }
+	| a_expr EQUALS_GREATER a_expr     { $$ = namedArg(yylex, $1, $<p>2, "=>", $3) }
+	| a_expr COLON_EQUALS a_expr       { $$ = namedArg(yylex, $1, $<p>2, ":=", $3) }
 
 /* name_or_call — merged ColumnRef/FuncCall disambiguation: after
    qualified_name, seeing '(' shifts into FuncCall; anything else reduces
@@ -3412,7 +3436,7 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, nil, true)
 				fc.Filter = $5.(Expr)
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $7)
+				fc.Over = NewBareWindowRef($<p>7, $7)
 				$$ = fc
 			}
 	| qualified_name '(' '*' ')' filter_clause OVER '(' opt_window_spec ')'
@@ -3420,21 +3444,21 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, nil, true)
 				fc.Filter = $5.(Expr)
-				fc.Over = windowAt($8, $<p>6)
+				fc.Over = windowAt($8, $<p>7)
 				$$ = fc
 			}
 	| qualified_name '(' '*' ')' OVER ColId
 			{
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, nil, true)
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $6)
+				fc.Over = NewBareWindowRef($<p>6, $6)
 				$$ = fc
 			}
 	| qualified_name '(' '*' ')' OVER '(' opt_window_spec ')'
 			{
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, nil, true)
-				fc.Over = windowAt($7, $<p>5)
+				fc.Over = windowAt($7, $<p>6)
 				$$ = fc
 			}
 	| qualified_name '(' DISTINCT expr_list ')' OVER '(' opt_window_spec ')'
@@ -3442,7 +3466,7 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $4, false)
 				fc.Distinct = true
-				fc.Over = windowAt($8, $<p>6)
+				fc.Over = windowAt($8, $<p>7)
 				$$ = fc
 			}
 	| qualified_name '(' DISTINCT expr_list ')'
@@ -3466,14 +3490,14 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $4, false)
 				fc.Distinct = true
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $7)
+				fc.Over = NewBareWindowRef($<p>7, $7)
 				$$ = fc
 			}
 	| qualified_name '(' opt_call_args ')' OVER ColId
 			{
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $6)
+				fc.Over = NewBareWindowRef($<p>6, $6)
 				$$ = fc
 			}
 	/* ONE arm over opt_window_spec, replacing six hand-inlined spellings of
@@ -3485,14 +3509,14 @@ name_or_call:
 			{
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
-				fc.Over = windowAt($7, $<p>5)
+				fc.Over = windowAt($7, $<p>6)
 				$$ = fc
 			}
 	| qualified_name '(' call_arg_list ORDER BY sort_by_list ')'
 			{
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
-				fc.OrderBy = $6
+				fc.OrderBy = val($6)
 				$$ = fc
 			}
 	/* ... and with a window on top. gram.y reaches this through one
@@ -3503,16 +3527,16 @@ name_or_call:
 			{
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
-				fc.OrderBy = $6
-				fc.Over = windowAt($10, $<p>8)
+				fc.OrderBy = val($6)
+				fc.Over = windowAt($10, $<p>9)
 				$$ = fc
 			}
 	| qualified_name '(' call_arg_list ORDER BY sort_by_list ')' OVER ColId
 			{
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
-				fc.OrderBy = $6
-				fc.Over = NewBareWindowRef(yylex.(*lexerState).lastConsumedPos(), $9)
+				fc.OrderBy = val($6)
+				fc.Over = NewBareWindowRef($<p>9, $9)
 				$$ = fc
 			}
 	/* expr_list, like the other DISTINCT alternatives — a call_arg_list here
@@ -3522,7 +3546,7 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $4, false)
 				fc.Distinct = true
-				fc.OrderBy = $7
+				fc.OrderBy = val($7)
 				$$ = fc
 			}
 	/* gram.y's func_expr = func_application within_group_clause filter_clause
@@ -3536,7 +3560,7 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $4, false)
 				fc.Distinct = true
-				fc.OrderBy = $7
+				fc.OrderBy = val($7)
 				fc.Filter = $9.(Expr)
 				$$ = fc
 			}
@@ -3545,9 +3569,9 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $4, false)
 				fc.Distinct = true
-				fc.OrderBy = $7
+				fc.OrderBy = val($7)
 				fc.Filter = $9.(Expr)
-				fc.Over = NewBareWindowRef($<p>10, $11)
+				fc.Over = NewBareWindowRef($<p>11, $11)
 				$$ = fc
 			}
 	| qualified_name '(' DISTINCT expr_list ORDER BY sort_by_list ')' filter_clause OVER '(' opt_window_spec ')'
@@ -3555,9 +3579,9 @@ name_or_call:
 				ft := splitFuncName($1)
 				fc := NewFuncCall($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $4, false)
 				fc.Distinct = true
-				fc.OrderBy = $7
+				fc.OrderBy = val($7)
 				fc.Filter = $9.(Expr)
-				fc.Over = windowAt($12, $<p>10)
+				fc.Over = windowAt($12, $<p>11)
 				$$ = fc
 			}
 	| qualified_name '(' opt_call_args ')' filter_clause
@@ -3574,7 +3598,7 @@ name_or_call:
 				_ = ft
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
 				fc.Filter = $5.(Expr)
-				fc.Over = NewBareWindowRef($<p>6, $7)
+				fc.Over = NewBareWindowRef($<p>7, $7)
 				$$ = fc
 			}
 	| qualified_name '(' opt_call_args ')' filter_clause OVER '(' opt_window_spec ')'
@@ -3583,7 +3607,7 @@ name_or_call:
 				_ = ft
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
 				fc.Filter = $5.(Expr)
-				fc.Over = windowAt($8, $<p>6)
+				fc.Over = windowAt($8, $<p>7)
 				$$ = fc
 			}
 	/* args-ORDER-BY × FILTER (+OVER) cells — `sum(two order by two) filter
@@ -3592,7 +3616,7 @@ name_or_call:
 			{
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
-				fc.OrderBy = $6
+				fc.OrderBy = val($6)
 				fc.Filter = $8.(Expr)
 				$$ = fc
 			}
@@ -3600,18 +3624,18 @@ name_or_call:
 			{
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
-				fc.OrderBy = $6
+				fc.OrderBy = val($6)
 				fc.Filter = $8.(Expr)
-				fc.Over = NewBareWindowRef($<p>9, $10)
+				fc.Over = NewBareWindowRef($<p>10, $10)
 				$$ = fc
 			}
 	| qualified_name '(' call_arg_list ORDER BY sort_by_list ')' filter_clause OVER '(' opt_window_spec ')'
 			{
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
-				fc.OrderBy = $6
+				fc.OrderBy = val($6)
 				fc.Filter = $8.(Expr)
-				fc.Over = windowAt($11, $<p>9)
+				fc.Over = windowAt($11, $<p>10)
 				$$ = fc
 			}
 	| qualified_name '(' opt_call_args ')' within_group_clause
@@ -3663,7 +3687,7 @@ name_or_call:
 				})
 				ft := splitFuncName($1)
 				fc := callFuncExpr($1.pos, ObjectName{pos: $1.pos, Schema: ft.schema, Name: ft.name}, $3.(*callArgs))
-				fc.OrderBy = $6
+				fc.OrderBy = val($6)
 				$$ = fc
 			}
 
@@ -3684,7 +3708,7 @@ within_group_clause:
 				   rank() call and resolved to "function rank does not
 				   exist". canonDump does print WithinGroup; no parity case
 				   covered the form. */
-				$$ = $6
+				$$ = val($6)
 			}
 
 /* subq_op — gram.y :15150 subquery_Op subset: comparison operators legal
@@ -3830,12 +3854,12 @@ extract_field:
    visible, the mid-rule trap documented in the playbook. A bare INTERVAL keeps
    reaching cast_ident instead. */
 interval_qual:
-		iv_field                              { $$ = ivQual{hi: $1, prec: -1} }
+		iv_field                              { $$ = box(ivQual{hi: $1, prec: -1}) }
 	/* A single field may carry its own precision (`interval second(2)`), which
 	   is NOT the same as `interval(2)`: the range mask differs. */
-	| iv_field '(' ICONST ')'                 { $$ = ivQual{hi: $1, prec: $3} }
-	| iv_field TO iv_field                    { $$ = ivQual{hi: $1, lo: $3, prec: -1} }
-	| iv_field TO iv_field '(' ICONST ')'     { $$ = ivQual{hi: $1, lo: $3, prec: $5} }
+	| iv_field '(' ICONST ')'                 { $$ = box(ivQual{hi: $1, prec: $3}) }
+	| iv_field TO iv_field                    { $$ = box(ivQual{hi: $1, lo: $3, prec: -1}) }
+	| iv_field TO iv_field '(' ICONST ')'     { $$ = box(ivQual{hi: $1, lo: $3, prec: $5}) }
 
 iv_field:
 		YEAR_P     { $$ = "year" }
@@ -3847,46 +3871,46 @@ iv_field:
 
 cast_target:
 		cast_ident
-			{ $$ = castType{name: $1} }
+			{ $$ = box(castType{name: $1}) }
 	| DOUBLE_P double_tail
-			{ $$ = castType{name: "float8"} }
+			{ $$ = box(castType{name: "float8"}) }
 	| character_word VARYING
-			{ $$ = castType{name: "varchar"} }
+			{ $$ = box(castType{name: "varchar"}) }
 	| NATIONAL character_word VARYING
-			{ $$ = castType{name: "varchar"} }
+			{ $$ = box(castType{name: "varchar"}) }
 	| character_word
-			{ $$ = castType{name: lowerIdent($1)} }
+			{ $$ = box(castType{name: lowerIdent($1)}) }
 	| NATIONAL character_word
-			{ $$ = castType{name: "character"} }
+			{ $$ = box(castType{name: "character"}) }
 	| BIT VARYING
-			{ $$ = castType{name: "varbit"} }
+			{ $$ = box(castType{name: "varbit"}) }
 	| BIT
-			{ $$ = castType{name: "bit"} }
+			{ $$ = box(castType{name: "bit"}) }
 	| TIME opt_tzmark
-			{ $$ = castType{name: tzJoin("time", $2)} }
+			{ $$ = box(castType{name: tzJoin("time", $2)}) }
 	| TIMESTAMP opt_tzmark
-			{ $$ = castType{name: tzJoin("timestamp", $2)} }
+			{ $$ = box(castType{name: tzJoin("timestamp", $2)}) }
 	/* gram.y ConstDatetime's counted forms. The precision sits BEFORE the tz
 	   mark, so col_type_name's trailing typmod suffix cannot express them and
 	   `time(2) with time zone` was a hard 42601. */
 	| TIME '(' ICONST ')' opt_tzmark
-			{ $$ = castType{name: tzJoin("time", $5), args: []int64{int64($3)}} }
+			{ $$ = box(castType{name: tzJoin("time", $5), args: []int64{int64($3)}}) }
 	| TIMESTAMP '(' ICONST ')' opt_tzmark
-			{ $$ = castType{name: tzJoin("timestamp", $5), args: []int64{int64($3)}} }
+			{ $$ = box(castType{name: tzJoin("timestamp", $5), args: []int64{int64($3)}}) }
 	| IDENT '.' ColId
-			{ $$ = castType{schema: $1, name: $3} }
+			{ $$ = box(castType{schema: $1, name: $3}) }
 	/* INTERVAL <hi> [TO <lo>] [(p)] — gram.y ConstInterval opt_interval. The
 	   fields cannot ride col_type_name's trailing typmod suffix (they are bare
 	   keywords, not a parenthesised number), so `interval year to month` was a
 	   hard 42601 in EVERY routed position: column definitions and casts alike. */
 	| INTERVAL interval_qual
 			{
-				c, cl, ok := IntervalQualTypmods($2.hi, $2.lo, $2.prec)
+				typmod, ok := IntervalQualTypmod($2.hi, $2.lo, $2.prec)
 				if !ok {
 					yylex.Error("invalid interval field combination")
 					return 1
 				}
-				$$ = castType{name: "interval", args: []int64{c}, ivCol: []int64{cl}}
+				$$ = box(castType{name: "interval", args: []int64{typmod}})
 			}
 
 /* cast_typename — cast_target plus optional array suffixes ("int[]" folds
@@ -3894,13 +3918,18 @@ cast_target:
 cast_typename:
 		cast_target opt_array_tail
 			{
-				$$ = $1.withArrays($2)
+				$$ = box($1.withArrays($2))
 			}
 
 opt_array_tail:
+		opt_array_bounds
+	| ARRAY %prec UMINUS       { $$ = 1 } /* '[' is of the type */
+	| ARRAY '[' ICONST ']'     { $$ = 1 }
+
+opt_array_bounds:
 		/* empty */          { $$ = 0 }
-	| '[' ']' opt_array_tail { $$ = $3 + 1 }
-	| '[' ICONST ']' opt_array_tail { $$ = $4 + 1 } /* bounds are not enforced (gram.y opt_array_bounds) */
+	| '[' ']' opt_array_bounds { $$ = $3 + 1 }
+	| '[' ICONST ']' opt_array_bounds { $$ = $4 + 1 } /* bounds are not enforced (gram.y opt_array_bounds) */
 
 character_word:
 		CHARACTER  { $$ = "character" }
@@ -3933,6 +3962,7 @@ cast_ident:
 	| REAL          { $$ = "real" }
 	| NUMERIC       { $$ = "numeric" }
 	| DECIMAL_P     { $$ = "decimal" }
+	| DEC           { $$ = "decimal" }
 	| BOOLEAN_P     { $$ = "boolean" }
 	| INTERVAL      { $$ = "interval" }
 	| UNKNOWN       { $$ = "unknown" }
@@ -3959,11 +3989,11 @@ cast_ident:
 values_rows:
 		'(' values_item_list ')'
 			{
-				$$ = [][]Expr{$2}
+				$$ = box([][]Expr{$2})
 			}
 	| values_rows ',' '(' values_item_list ')'
 			{
-				$$ = append($1, $4)
+				$$ = box(append(val($1), $4))
 			}
 
 /* values_item — a VALUES row may carry the DEFAULT placeholder
@@ -3986,10 +4016,7 @@ insert_stmt:
 			{
 				is := $1.(*InsertStmt)
 				is.OnConflict = $2
-				if len($3) > 0 {
-					NewInsertReturning(is, $3)
-				}
-				$$ = is
+				$$ = setReturning(is, *$3)
 			}
 
 /* insert_rest folds the optional column list INTO the source alternative
@@ -4003,29 +4030,31 @@ insert_core:
 		INSERT INTO qualified_name opt_ins_alias insert_rest
 			{
 				src := $5.(*insRest)
-				rv, cols := insertTarget($3, $4, src.cols)
-				is := NewInsertStmt($<p>1, rv, cols, src.src.rows)
+				is := NewInsertStmt($<p>1, rangeVarFromName($3, $4), nil, src.src.rows)
+				is.Columns, is.ColumnPos, is.ColumnPaths = splitTargets(src.cols)
 				if src.src.sel != nil {
 					SetInsertSelect(is, src.src.sel)
 				}
 				if src.src.def {
 					SetInsertDefaultValues(is)
 				}
+				is.Overriding = src.overriding
 				$$ = is
 			}
 	| with_clause INSERT INTO qualified_name opt_ins_alias insert_rest
 			{
 				src := $6.(*insRest)
-				rv, cols := insertTarget($4, $5, src.cols)
 				/* $<p>2 — the INSERT keyword. $<p>1 is with_clause, whose
 				   own offset is the WITH at the start of the statement. */
-				is := NewInsertStmt($<p>2, rv, cols, src.src.rows)
+				is := NewInsertStmt($<p>2, rangeVarFromName($4, $5), nil, src.src.rows)
+				is.Columns, is.ColumnPos, is.ColumnPaths = splitTargets(src.cols)
 				if src.src.sel != nil {
 					SetInsertSelect(is, src.src.sel)
 				}
 				if src.src.def {
 					SetInsertDefaultValues(is)
 				}
+				is.Overriding = src.overriding
 				is.With = $1
 				$$ = is
 			}
@@ -4038,7 +4067,7 @@ opt_on_conflict:
 	| ON CONFLICT opt_arbiter DO NOTHING
 			{ $$ = NewOnConflictClauseAt($<p>1, $3, OnConflictNothing, nil, nil) }
 	| ON CONFLICT opt_arbiter DO UPDATE SET update_set_list opt_update_where
-			{ $$ = NewOnConflictClauseAt($<p>1, $3, OnConflictUpdate, $7, $8) }
+			{ $$ = NewOnConflictClauseAt($<p>1, $3, OnConflictUpdate, val($7), $8) }
 
 opt_arbiter:
 		/* empty */               { $$ = nil }
@@ -4052,25 +4081,36 @@ opt_arbiter:
 	| ON CONSTRAINT ColId { $$ = arbiterAt(NewOnConflictTarget(nil, $3, nil), $<p>1) }
 
 update_set_list:
-		update_assign                   { $$ = []UpdateAssign{$1} }
-	| update_set_list ',' update_assign { $$ = append($1, $3) }
+		update_assign                   { $$ = box([]UpdateAssign{*$1}) }
+	| update_set_list ',' update_assign { $$ = box(append(val($1), *$3)) }
+
+/* set_target — gram.y: a column, or a part of one: a.f, a[1], a[2:3].f. */
+set_target:
+		ColId opt_indirection    { $$ = box(setTarget{name: $1, pos: $<p>1, path: val($2)}) }
+
+set_target_list:
+		set_target                      { $$ = box([]setTarget{*$1}) }
+	| set_target_list ',' set_target    { $$ = box(append(val($1), *$3)) }
+
+opt_indirection:
+		/* empty */                         { $$ = nil }
+	| opt_indirection indirection_el    { $$ = box(append(val($1), val($2)...)) }
+
+indirection_el:
+		'.' attr_name                { $$ = box([]Indirection{{Field: $2}}) }
+	| '.' '*'                        { $$ = box([]Indirection{{Star: true}}) }
+	| '[' a_expr ']'                 { $$ = box(subscriptStep($<p>1, false, $2, nil)) }
+	| '[' a_expr ':' a_expr ']'      { $$ = box(subscriptStep($<p>1, true, $2, $4)) }
+	| '[' ':' a_expr ']'             { $$ = box(subscriptStep($<p>1, true, nil, $3)) }
+	| '[' a_expr ':' ']'             { $$ = box(subscriptStep($<p>1, true, $2, nil)) }
+	| '[' ':' ']'                    { $$ = box(subscriptStep($<p>1, true, nil, nil)) }
 
 update_assign:
-		ColId '=' a_expr
-			{ $$ = *NewUpdateAssignAt($<p>1, $1, "", nil, $3) }
+		set_target '=' a_expr
+			{ $$ = box(assignTo(*$1, $3)) }
 	/* `SET col = DEFAULT` — the DEFAULT placeholder is not an a_expr. */
-	| ColId '=' DEFAULT
-			{ $$ = *NewUpdateAssignAt($<p>1, $1, "", nil, NewDefaultMarker($<p>3)) }
-	| ColId '.' ColId '=' a_expr
-			{ $$ = *NewUpdateAssignAt($<p>1, $3, $1, nil, $5) }
-	/* `col[i] = expr` — an array element target (gram.y set_target's
-	   opt_indirection subscript; transformAssignmentIndirection). M0149-0046i. */
-	| ColId '[' a_expr ']' '=' a_expr
-			{
-				ua := NewUpdateAssignAt($<p>1, $1, "", nil, $6)
-				ua.Subscript = $3
-				$$ = *ua
-			}
+	| set_target '=' DEFAULT
+			{ $$ = box(assignTo(*$1, NewDefaultMarker($<p>3))) }
 	/* Multi-column form `(c1, c2) = (e1, e2)` / `= (subquery)` / `= ROW(...)`
 	   — gram.y set_clause's `'(' set_target_list ')' '=' a_expr`. The RHS is
 	   whatever the expression grammar makes of it: a RowExpr for `(1, 2)`, a
@@ -4078,8 +4118,17 @@ update_assign:
 	   a single parenthesised value `(a) = (1)` is a one-element RowExpr there,
 	   which the expression grammar cannot tell from `1` — multiSetRHS checks
 	   the token stream for the '('. */
-	| '(' colid_list ')' '=' a_expr
-			{ $$ = *NewUpdateAssignAt($<p>1, "", "", $2, multiSetRHS(yylex, $5, $<p>5)) }
+	| '(' set_target_list ')' '=' a_expr
+			{ $$ = box(assignRow($<p>1, val($2), multiSetRHS(yylex, $5, $<p>5))) }
+	| '(' set_target_list ')' '=' '(' default_list ')'
+			{ $$ = box(assignRow($<p>1, val($2), NewRowExpr($<p>5, $6))) }
+
+/* A row that has DEFAULT, which only an assignment takes. */
+default_list:
+		DEFAULT                          { $$ = []Expr{NewDefaultMarker($<p>1)} }
+	| expr_list ',' DEFAULT              { $$ = append($1, NewDefaultMarker($<p>3)) }
+	| default_list ',' DEFAULT           { $$ = append($1, NewDefaultMarker($<p>3)) }
+	| default_list ',' a_expr            { $$ = append($1, $3) }
 
 opt_update_where:
 		/* empty */   { $$ = nil }
@@ -4087,11 +4136,25 @@ opt_update_where:
 
 /* opt_returning — gram.y :17340 returning_clause. */
 opt_returning:
-		/* empty */               { $$ = nil }
+		/* empty */               { $$ = box(returningClause{}) }
 	/* target_list, NOT opt_target_list: gram.y's returning_clause (:12377)
 	   requires at least one item, and so does legacy — sharing the optional
 	   form here would make the yacc parser accept a bare RETURNING. */
-	| RETURNING target_list   { $$ = $2 }
+	| RETURNING returning_with_clause target_list   { $$ = box(returningClause{options: val($2), targets: $3}) }
+
+returning_with_clause:
+		/* empty */                  { $$ = nil }
+	| WITH '(' returning_options ')' { $$ = $3 }
+
+returning_options:
+		returning_option_kind AS ColId
+			{ $$ = box([]ReturningOption{{pos: $<p>1, New: $1, Name: $3}}) }
+	| returning_options ',' returning_option_kind AS ColId
+			{ $$ = box(append(val($1), ReturningOption{pos: $<p>3, New: $3, Name: $5})) }
+
+returning_option_kind:
+		OLD   { $$ = false }
+	| NEW     { $$ = true }
 
 /* gram.y insert_target: the alias needs AS, so it cannot be mistaken for a
    column list or a parenthesised source. */
@@ -4101,13 +4164,29 @@ opt_ins_alias:
 
 insert_rest:
 		insert_source                       { $$ = &insRest{src: $1} }
-	| '(' colid_list ')' insert_source     { $$ = &insRest{cols: $2, src: $4} }
+	| insert_columns insert_source          { $$ = &insRest{cols: val($1), src: $2} }
+	| OVERRIDING override_kind VALUE_P insert_select
+			{ $$ = &insRest{overriding: OverridingKind($2), src: $4} }
+	| insert_columns OVERRIDING override_kind VALUE_P insert_select
+			{ $$ = &insRest{cols: val($1), overriding: OverridingKind($3), src: $5} }
+
+insert_columns:
+		'(' set_target_list ')'         { $$ = $2 }
+
+override_kind:
+		USER                     { $$ = int(OverridingUserValue) }
+	| SYSTEM_P                   { $$ = int(OverridingSystemValue) }
 
 colid_list:
 		ColId                    { $$ = []string{$1} }
 	| colid_list ',' ColId       { $$ = append($1, $3) }
 
 insert_source:
+		insert_select            { $$ = $1 }
+	| DEFAULT VALUES
+			{ i := &insSrc{def: true}; $$ = i }
+
+insert_select:
 		SelectStmt
 			{
 				// Upstream parses INSERT's source as a full select_stmt; a
@@ -4115,7 +4194,7 @@ insert_source:
 				// executor see legacy's InsertStmt.Rows shape.
 				sel, _ := $1.(*SelectStmt)
 				i := &insSrc{}
-				if sel != nil && len(sel.ValuesRows) > 0 {
+				if isBareValues(sel) {
 					i.rows = sel.ValuesRows
 					sel.ValuesRows = nil
 				} else if sel != nil {
@@ -4123,8 +4202,6 @@ insert_source:
 				}
 				$$ = i
 			}
-	| DEFAULT VALUES
-			{ i := &insSrc{def: true}; $$ = i }
 
 /* update_stmt — P3.2 (gram.y :17400 subset): [WITH] UPDATE [ONLY] name
    [alias] SET assignments [FROM tables] WHERE expr|CURRENT OF cursor
@@ -4132,13 +4209,7 @@ insert_source:
    plain range-var list (joins in UPDATE FROM stay deferred). */
 update_stmt:
 		update_core opt_returning
-			{
-				u := $1.(*UpdateStmt)
-				if len($2) > 0 {
-					u.Returning = $2
-				}
-				$$ = u
-			}
+			{ $$ = setReturning($1, *$2) }
 
 update_core:
 		UPDATE qualified_name opt_upd_alias SET update_set_list opt_upd_from upd_where
@@ -4146,11 +4217,11 @@ update_core:
 				rv := rangeVarFromName($2, $3)
 				w := $7.(*updWhere)
 				if w.currentOf != "" {
-					u := NewUpdateStmt($<p>1, rv, $5, $6, nil)
+					u := NewUpdateStmt($<p>1, rv, val($5), val($6), nil)
 					SetUpdateWhereCurrentOf(u, w.currentOf)
 					$$ = u
 				} else {
-					$$ = NewUpdateStmt($<p>1, rv, $5, $6, w.expr)
+					$$ = NewUpdateStmt($<p>1, rv, val($5), val($6), w.expr)
 				}
 			}
 	/* The leading UPDATE keyword was MISSING from this alternative, so
@@ -4161,11 +4232,11 @@ update_core:
 				rv.Only = true
 				w := $8.(*updWhere)
 				if w.currentOf != "" {
-					u := NewUpdateStmt($<p>1, rv, $6, $7, nil)
+					u := NewUpdateStmt($<p>1, rv, val($6), val($7), nil)
 					SetUpdateWhereCurrentOf(u, w.currentOf)
 					$$ = u
 				} else {
-					$$ = NewUpdateStmt($<p>1, rv, $6, $7, w.expr)
+					$$ = NewUpdateStmt($<p>1, rv, val($6), val($7), w.expr)
 				}
 			}
 	| with_clause UPDATE qualified_name opt_upd_alias SET update_set_list opt_upd_from upd_where
@@ -4174,10 +4245,10 @@ update_core:
 				w := $8.(*updWhere)
 				var u *UpdateStmt
 				if w.currentOf != "" {
-					u = NewUpdateStmt($<p>2, rv, $6, $7, nil)
+					u = NewUpdateStmt($<p>2, rv, val($6), val($7), nil)
 					SetUpdateWhereCurrentOf(u, w.currentOf)
 				} else {
-					u = NewUpdateStmt($<p>2, rv, $6, $7, w.expr)
+					u = NewUpdateStmt($<p>2, rv, val($6), val($7), w.expr)
 				}
 				u.With = $1
 				$$ = u
@@ -4197,8 +4268,8 @@ opt_upd_from:
 /* The FROM list of UPDATE and the USING list of DELETE. Their nodes hold
    relations only, so a join is the group that it is in parentheses. */
 upd_from_list:
-		table_ref                     { $$ = []RangeVar{joinOperand(yylex.(*lexerState), $1)} }
-	| upd_from_list ',' table_ref    { $$ = append($1, joinOperand(yylex.(*lexerState), $3)) }
+		table_ref                     { $$ = box([]RangeVar{joinOperand(yylex.(*lexerState), *$1)}) }
+	| upd_from_list ',' table_ref    { $$ = box(append(val($1), joinOperand(yylex.(*lexerState), *$3))) }
 
 /* upd_where / del_where — the empty alternative was MISSING, so an
    unqualified `UPDATE t SET x = 1` or `DELETE FROM t` was a syntax error on
@@ -4214,13 +4285,7 @@ upd_where:
    UPDATE's SET). */
 delete_stmt:
 		delete_core opt_returning
-			{
-				d := $1.(*DeleteStmt)
-				if len($2) > 0 {
-					d.Returning = $2
-				}
-				$$ = d
-			}
+			{ $$ = setReturning($1, *$2) }
 
 delete_core:
 		DELETE_P FROM qualified_name opt_upd_alias opt_using_list del_where
@@ -4228,11 +4293,11 @@ delete_core:
 				rv := rangeVarFromName($3, $4)
 				w := $6.(*updWhere)
 				if w.currentOf != "" {
-					d := NewDeleteStmt($<p>1, rv, $5, nil)
+					d := NewDeleteStmt($<p>1, rv, val($5), nil)
 					SetDeleteWhereCurrentOf(d, w.currentOf)
 					$$ = d
 				} else {
-					$$ = NewDeleteStmt($<p>1, rv, $5, w.expr)
+					$$ = NewDeleteStmt($<p>1, rv, val($5), w.expr)
 				}
 			}
 	| DELETE_P FROM ONLY qualified_name opt_upd_alias opt_using_list del_where
@@ -4241,11 +4306,11 @@ delete_core:
 				rv.Only = true
 				w := $7.(*updWhere)
 				if w.currentOf != "" {
-					d := NewDeleteStmt($<p>1, rv, $6, nil)
+					d := NewDeleteStmt($<p>1, rv, val($6), nil)
 					SetDeleteWhereCurrentOf(d, w.currentOf)
 					$$ = d
 				} else {
-					$$ = NewDeleteStmt($<p>1, rv, $6, w.expr)
+					$$ = NewDeleteStmt($<p>1, rv, val($6), w.expr)
 				}
 			}
 	| with_clause DELETE_P FROM qualified_name opt_upd_alias opt_using_list del_where
@@ -4254,10 +4319,10 @@ delete_core:
 				w := $7.(*updWhere)
 				var d *DeleteStmt
 				if w.currentOf != "" {
-					d = NewDeleteStmt($<p>2, rv, $6, nil)
+					d = NewDeleteStmt($<p>2, rv, val($6), nil)
 					SetDeleteWhereCurrentOf(d, w.currentOf)
 				} else {
-					d = NewDeleteStmt($<p>2, rv, $6, w.expr)
+					d = NewDeleteStmt($<p>2, rv, val($6), w.expr)
 				}
 				d.With = $1
 				$$ = d
@@ -4276,123 +4341,12 @@ del_where:
 col_constraints:
 		/* empty */                    { $$ = &colConstraints{} }
 	| col_constraints col_constraint
-			{
-				cc := $1.(*colConstraints)
-				k := $2.(*colConstraint)
-				switch k.kind {
-				case "storage", "compression", "fdwoptions":
-				default:
-					cc.sawQual = true
-				}
-				switch k.kind {
-				case "pk", "uq", "uq_nnd", "fk":
-					if cc.keyPos == 0 {
-						cc.keyPos = $<p>2
-					}
-				}
-				/* Every non-attribute element becomes the one a following
-				   [NOT] ENFORCED binds to (parse_utilcmd.c's lastprimarycon).
-				   CHECK and FOREIGN KEY are the only two that accept it. */
-				switch k.kind {
-				case "attr_deferrable", "attr_not_deferrable", "attr_initially_deferred",
-					"attr_initially_immediate", "attr_enforced", "attr_not_enforced",
-					"attr_not_valid", "collate", "compression", "storage", "fdwoptions":
-				case "check", "check_noinh":
-					noteConstraintElem(cc, "check")
-				case "fk":
-					noteConstraintElem(cc, "fk")
-				default:
-					noteConstraintElem(cc, k.kind)
-				}
-				switch k.kind {
-				case "nn":
-					cc.notNull, cc.nnName = true, k.name
-					cc.nnOccur = append(cc.nnOccur, colNotNullOccurrence{name: k.name, pos: $<p>2})
-				case "nn_noinh":
-					cc.notNull, cc.nnNoInherit, cc.nnName = true, true, k.name
-					cc.nnOccur = append(cc.nnOccur, colNotNullOccurrence{name: k.name, noInherit: true, pos: $<p>2})
-				case "pk":
-					cc.primary = true // legacy drops a CONSTRAINT name here
-				case "uq":
-					cc.unique, cc.uqName = true, k.name
-				case "def":
-					// Legacy DROPS a named default outright
-					// (`CONSTRAINT df DEFAULT 1` leaves DefaultExpr nil).
-					if k.name == "" {
-						cc.defExpr = k.expr
-					}
-				case "check":
-					cc.checkText, cc.checkName = k.text, k.name
-				case "check_noinh":
-					cc.checkText, cc.checkName, cc.checkNoInherit = k.text, k.name, true
-				case "attr_not_enforced":
-					// The attribute binds to the constraint it FOLLOWS: after a
-					// REFERENCES it is the FK's, otherwise the CHECK's.
-					if noteEnforcedAttr(yylex, cc, true, $<p>2) {
-						if cc.lastWasFK {
-							cc.fkNotEnforced = true
-						} else {
-							cc.checkNotEnforced = true
-						}
-					}
-				case "attr_enforced":
-					if noteEnforcedAttr(yylex, cc, false, $<p>2) {
-						if cc.lastWasFK {
-							cc.fkNotEnforced = false
-						} else {
-							cc.checkNotEnforced = false
-						}
-					}
-				case "attr_not_valid":
-					cc.fkNotValid = true
-				case "null":
-					// nothing to record
-				case "storage":
-					cc.storage = k.text
-				case "collate":
-					cc.collation = k.text
-				case "compression":
-					cc.compression = k.text
-				case "fdwoptions":
-					if cc.sawQual || cc.fdwOptions != nil {
-						raiseErr(yylex, &SyntaxError{Pos: $<p>2, Raw: true, Message: "syntax error at or near \"OPTIONS\""})
-					}
-					cc.fdwOptions = k.fdwOptions
-				case "fk":
-					cc.fk, cc.lastWasFK = k.fk, true
-				case "uq_nnd":
-					// The CONSTRAINT name applies here exactly as it does to a
-					// plain UNIQUE; dropping it lost
-					// `CONSTRAINT u UNIQUE NULLS NOT DISTINCT`'s name.
-					cc.unique, cc.nullsNotDistinct, cc.uqName = true, true, k.name
-				case "attr_deferrable":
-					cc.deferrable = true
-				case "attr_not_deferrable":
-					cc.deferrable, cc.initiallyDeferred = false, false
-				case "attr_initially_deferred":
-					// INITIALLY DEFERRED implies DEFERRABLE (legacy
-					// parseConstraintDeferrable, internal/parser/ddl.go).
-					cc.deferrable, cc.initiallyDeferred = true, true
-				case "attr_initially_immediate":
-					cc.initiallyDeferred = false
-				case "gen":
-					cc.genAlways, cc.genExpr = true, k.text
-				case "gen_virtual":
-					cc.genAlways, cc.genExpr, cc.genVirtual = true, k.text, true
-				case "identity_always":
-					cc.identity, cc.identityAlways, cc.identitySeq = true, true, k.seq
-				case "identity_default":
-					cc.identity, cc.identityAlways, cc.identitySeq = true, false, k.seq
-				}
-				$$ = cc
-			}
+			{ cc := $1.(*colConstraints); cc.add(yylex, $2.(*colConstraint), $<p>2); $$ = cc }
 
 col_constraint:
 		NOT NULL_P        { $$ = &colConstraint{kind: "nn"} }
 	| NOT NULL_P NO INHERIT { $$ = &colConstraint{kind: "nn_noinh"} }
-	/* `CONSTRAINT name` prefix — gram.y ColConstraint. Legacy records the name
-	   only for NOT NULL, UNIQUE and CHECK; on PRIMARY KEY, DEFAULT and
-	   REFERENCES it is parsed and dropped, which the merge above mirrors. */
+	/* `CONSTRAINT name` prefix — gram.y ColConstraint. */
 	| CONSTRAINT ColId col_constraint
 			{
 				c := $3.(*colConstraint)
@@ -4407,7 +4361,7 @@ col_constraint:
 	| COMPRESSION ColId   { $$ = &colConstraint{kind: "compression", text: $2} }
 	/* gram.y columnDef has create_generic_options between the storage clauses
 	   and ColQualList; col_constraints' action keeps that order. */
-	| OPTIONS '(' generic_option_list ')'   { $$ = &colConstraint{kind: "fdwoptions", fdwOptions: $3} }
+	| OPTIONS '(' generic_option_list ')'   { $$ = &colConstraint{kind: "fdwoptions", fdwOptions: val($3)} }
 	/* PRIMARY KEY / UNIQUE / DEFAULT used to sit at the END of fk_kw below:
 	   the FK rules (opt_ref_cols … fk_kw) were inserted between REFERENCES
 	   and these three alternatives, so yacc read them as fk_kw alternatives.
@@ -4440,17 +4394,13 @@ col_constraint:
 				}
 				$$ = &colConstraint{kind: k, text: joinLegacyTokens(yylex, $<p>4, $<p>6)}
 			}
-	/* GENERATED BY DEFAULT AS (expr): legacy records it exactly like ALWAYS. */
-	| GENERATED BY DEFAULT AS '(' a_expr ')' opt_gen_storage
-			{
-				k := "gen"
-				if $8 {
-					k = "gen_virtual"
-				}
-				$$ = &colConstraint{kind: k, text: joinLegacyTokens(yylex, $<p>5, $<p>7)}
-			}
 	| GENERATED ALWAYS AS IDENTITY_P opt_identity_seq_opts
 			{ $$ = &colConstraint{kind: "identity_always", seq: $5.(*identityOpts)} }
+	| GENERATED BY DEFAULT AS '(' a_expr ')' opt_gen_storage
+			{
+				raiseErr(yylex, &SyntaxError{Pos: $<p>2, Raw: true, Message: "for a generated column, GENERATED ALWAYS must be specified"})
+				$$ = &colConstraint{kind: "gen"}
+			}
 	| GENERATED BY DEFAULT AS IDENTITY_P opt_identity_seq_opts
 			{ $$ = &colConstraint{kind: "identity_default", seq: $6.(*identityOpts)} }
 	| DEFERRABLE          { $$ = &colConstraint{kind: "attr_deferrable"} }

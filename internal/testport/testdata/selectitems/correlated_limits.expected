@@ -1,0 +1,96 @@
+-- LIMIT and OFFSET of a sublink that read the query above, over sets, aggregates and
+-- window functions
+create table a (id int primary key, v int);
+CREATE TABLE
+insert into a select i, i % 3 from generate_series(1, 6) i;
+INSERT 0 6
+analyze a;
+ANALYZE
+select (select generate_series(1, 3) limit 1 offset a.v) from a order by id;
+ generate_series 
+-----------------
+               2
+               3
+               1
+               2
+               3
+               1
+(6 rows)
+
+select (select generate_series(1, 3) order by 1 desc limit 1 offset a.v) from a order by id;
+ generate_series 
+-----------------
+               2
+               1
+               3
+               2
+               1
+               3
+(6 rows)
+
+explain (costs off, verbose) select (select generate_series(1, 3) limit 1 offset a.v) from a;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Seq Scan on public.a
+   Output: (SubPlan 1)
+   SubPlan 1
+     ->  Limit
+           Output: (generate_series(1, 3))
+           ->  ProjectSet
+                 Output: generate_series(1, 3)
+                 ->  Result
+(8 rows)
+
+select (select sum(v) over () from a b limit 1 offset a.v) from a;
+ sum 
+-----
+   6
+   6
+   6
+   6
+   6
+   6
+(6 rows)
+
+select id, (select count(*) from a b limit 1 offset a.v / 2) from a;
+ id | count 
+----+-------
+  1 |     6
+  2 |      
+  3 |     6
+  4 |     6
+  5 |      
+  6 |     6
+(6 rows)
+
+select id, (select b.v from a b group by b.v order by 1 limit 1 offset a.v) from a;
+ id | v 
+----+---
+  1 | 1
+  2 | 2
+  3 | 0
+  4 | 1
+  5 | 2
+  6 | 0
+(6 rows)
+
+select id, (select max(b.id) + a.id from a b group by b.v order by b.v limit a.v / 2) from a order by 1;
+ id | ?column? 
+----+----------
+  1 |         
+  2 |        8
+  3 |         
+  4 |         
+  5 |       11
+  6 |         
+(6 rows)
+
+select id, (select distinct generate_series(1, b.v) from a b order by 1 limit 1 offset a.v - 1) from a where v > 0 order by 1;
+ id | generate_series 
+----+-----------------
+  1 |               1
+  2 |               2
+  4 |               1
+  5 |               2
+(4 rows)
+

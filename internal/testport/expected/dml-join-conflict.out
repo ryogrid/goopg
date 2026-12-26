@@ -1,0 +1,655 @@
+Parsed test spec with 2 sessions
+
+starting permutation: u1 uf2 c1 sel
+step u1: UPDATE t SET b = b + 1;
+step uf2: UPDATE t SET b = t.b + s.y FROM s WHERE s.x = t.a AND t.b < 50 RETURNING *; <waiting ...>
+step c1: COMMIT;
+step uf2: <... completed>
+a|  b|x|  y
+-+---+-+---
+1|111|1|100
+2|221|2|200
+3|331|3|300
+(3 rows)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a|  b
+--------+-+---
+t       |1|111
+t       |2|221
+c       |3|331
+(3 rows)
+
+
+starting permutation: u1 uf2 r1 sel
+step u1: UPDATE t SET b = b + 1;
+step uf2: UPDATE t SET b = t.b + s.y FROM s WHERE s.x = t.a AND t.b < 50 RETURNING *; <waiting ...>
+step r1: ROLLBACK;
+step uf2: <... completed>
+a|  b|x|  y
+-+---+-+---
+1|110|1|100
+2|220|2|200
+3|330|3|300
+(3 rows)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a|  b
+--------+-+---
+t       |1|110
+t       |2|220
+c       |3|330
+(3 rows)
+
+
+starting permutation: k1 uf2 c1 sel
+step k1: UPDATE t SET a = 7 WHERE a = 1;
+step uf2: UPDATE t SET b = t.b + s.y FROM s WHERE s.x = t.a AND t.b < 50 RETURNING *; <waiting ...>
+step c1: COMMIT;
+step uf2: <... completed>
+a|  b|x|  y
+-+---+-+---
+2|220|2|200
+3|330|3|300
+(2 rows)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a|  b
+--------+-+---
+t       |2|220
+c       |3|330
+t       |7| 10
+(3 rows)
+
+
+starting permutation: n1 uf2 c1 sel
+step n1: UPDATE t SET b = 99 WHERE a = 1;
+step uf2: UPDATE t SET b = t.b + s.y FROM s WHERE s.x = t.a AND t.b < 50 RETURNING *; <waiting ...>
+step c1: COMMIT;
+step uf2: <... completed>
+a|  b|x|  y
+-+---+-+---
+2|220|2|200
+3|330|3|300
+(2 rows)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a|  b
+--------+-+---
+t       |1| 99
+t       |2|220
+c       |3|330
+(3 rows)
+
+
+starting permutation: d1 uf2 c1 sel
+step d1: DELETE FROM t WHERE a <> 2;
+step uf2: UPDATE t SET b = t.b + s.y FROM s WHERE s.x = t.a AND t.b < 50 RETURNING *; <waiting ...>
+step c1: COMMIT;
+step uf2: <... completed>
+a|  b|x|  y
+-+---+-+---
+2|220|2|200
+(1 row)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a|  b
+--------+-+---
+t       |2|220
+(1 row)
+
+
+starting permutation: u1 du2 c1 sel
+step u1: UPDATE t SET b = b + 1;
+step du2: DELETE FROM t USING s WHERE s.x = t.a AND t.b < 50 RETURNING *; <waiting ...>
+step c1: COMMIT;
+step du2: <... completed>
+a| b|x|  y
+-+--+-+---
+1|11|1|100
+2|21|2|200
+3|31|3|300
+(3 rows)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a|b
+--------+-+-
+(0 rows)
+
+
+starting permutation: n1 du2 c1 sel
+step n1: UPDATE t SET b = 99 WHERE a = 1;
+step du2: DELETE FROM t USING s WHERE s.x = t.a AND t.b < 50 RETURNING *; <waiting ...>
+step c1: COMMIT;
+step du2: <... completed>
+a| b|x|  y
+-+--+-+---
+2|20|2|200
+3|30|3|300
+(2 rows)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a| b
+--------+-+--
+t       |1|99
+(1 row)
+
+
+starting permutation: d1 du2 c1 sel
+step d1: DELETE FROM t WHERE a <> 2;
+step du2: DELETE FROM t USING s WHERE s.x = t.a AND t.b < 50 RETURNING *; <waiting ...>
+step c1: COMMIT;
+step du2: <... completed>
+a| b|x|  y
+-+--+-+---
+2|20|2|200
+(1 row)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a|b
+--------+-+-
+(0 rows)
+
+
+starting permutation: u1 m2 c1 sel
+step u1: UPDATE t SET b = b + 1;
+step m2: MERGE INTO t USING (SELECT DISTINCT ON (x) * FROM s ORDER BY x, y) s ON t.a = s.x WHEN MATCHED AND t.b > 50 THEN DELETE WHEN MATCHED THEN UPDATE SET b = t.b + y WHEN NOT MATCHED THEN INSERT VALUES (x, y) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET b = -1 RETURNING merge_action(), t.*; <waiting ...>
+step c1: COMMIT;
+step m2: <... completed>
+merge_action|a|  b
+------------+-+---
+UPDATE      |1|111
+UPDATE      |2|221
+UPDATE      |3|331
+(3 rows)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a|  b
+--------+-+---
+t       |1|111
+t       |2|221
+c       |3|331
+(3 rows)
+
+
+starting permutation: n1 m2 c1 sel
+step n1: UPDATE t SET b = 99 WHERE a = 1;
+step m2: MERGE INTO t USING (SELECT DISTINCT ON (x) * FROM s ORDER BY x, y) s ON t.a = s.x WHEN MATCHED AND t.b > 50 THEN DELETE WHEN MATCHED THEN UPDATE SET b = t.b + y WHEN NOT MATCHED THEN INSERT VALUES (x, y) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET b = -1 RETURNING merge_action(), t.*; <waiting ...>
+step c1: COMMIT;
+step m2: <... completed>
+merge_action|a|  b
+------------+-+---
+DELETE      |1| 99
+UPDATE      |2|220
+UPDATE      |3|330
+(3 rows)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a|  b
+--------+-+---
+t       |2|220
+c       |3|330
+(2 rows)
+
+
+starting permutation: k1 m2 c1 sel
+step k1: UPDATE t SET a = 7 WHERE a = 1;
+step m2: MERGE INTO t USING (SELECT DISTINCT ON (x) * FROM s ORDER BY x, y) s ON t.a = s.x WHEN MATCHED AND t.b > 50 THEN DELETE WHEN MATCHED THEN UPDATE SET b = t.b + y WHEN NOT MATCHED THEN INSERT VALUES (x, y) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET b = -1 RETURNING merge_action(), t.*; <waiting ...>
+step c1: COMMIT;
+step m2: <... completed>
+merge_action|a|  b
+------------+-+---
+UPDATE      |7| -1
+INSERT      |1|100
+UPDATE      |2|220
+UPDATE      |3|330
+(4 rows)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a|  b
+--------+-+---
+t       |1|100
+t       |2|220
+c       |3|330
+t       |7| -1
+(4 rows)
+
+
+starting permutation: d1 m2 c1 sel
+step d1: DELETE FROM t WHERE a <> 2;
+step m2: MERGE INTO t USING (SELECT DISTINCT ON (x) * FROM s ORDER BY x, y) s ON t.a = s.x WHEN MATCHED AND t.b > 50 THEN DELETE WHEN MATCHED THEN UPDATE SET b = t.b + y WHEN NOT MATCHED THEN INSERT VALUES (x, y) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET b = -1 RETURNING merge_action(), t.*; <waiting ...>
+step c1: COMMIT;
+step m2: <... completed>
+merge_action|a|  b
+------------+-+---
+INSERT      |1|100
+UPDATE      |2|220
+INSERT      |3|300
+(3 rows)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a|  b
+--------+-+---
+t       |1|100
+t       |2|220
+t       |3|300
+(3 rows)
+
+
+starting permutation: u1 o2 c1 sel
+step u1: UPDATE t SET b = b + 1;
+step o2: INSERT INTO t VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = t.b + excluded.b RETURNING *; <waiting ...>
+step c1: COMMIT;
+step o2: <... completed>
+a| b
+-+--
+1|16
+(1 row)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a| b
+--------+-+--
+t       |1|16
+t       |2|21
+c       |3|31
+(3 rows)
+
+
+starting permutation: k1 o2 c1 sel
+step k1: UPDATE t SET a = 7 WHERE a = 1;
+step o2: INSERT INTO t VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = t.b + excluded.b RETURNING *; <waiting ...>
+step c1: COMMIT;
+step o2: <... completed>
+a|b
+-+-
+1|5
+(1 row)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a| b
+--------+-+--
+t       |1| 5
+t       |2|20
+c       |3|30
+t       |7|10
+(4 rows)
+
+
+starting permutation: d1 o2 c1 sel
+step d1: DELETE FROM t WHERE a <> 2;
+step o2: INSERT INTO t VALUES (1, 5) ON CONFLICT (a) DO UPDATE SET b = t.b + excluded.b RETURNING *; <waiting ...>
+step c1: COMMIT;
+step o2: <... completed>
+a|b
+-+-
+1|5
+(1 row)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a| b
+--------+-+--
+t       |1| 5
+t       |2|20
+(2 rows)
+
+
+starting permutation: b2 u1 uf2 c1 c2 sel
+step b2: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS one;
+one
+---
+  1
+(1 row)
+
+step u1: UPDATE t SET b = b + 1;
+step uf2: UPDATE t SET b = t.b + s.y FROM s WHERE s.x = t.a AND t.b < 50 RETURNING *; <waiting ...>
+step c1: COMMIT;
+step uf2: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c2: COMMIT;
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a| b
+--------+-+--
+t       |1|11
+t       |2|21
+c       |3|31
+(3 rows)
+
+
+starting permutation: b2 d1 du2 c1 c2 sel
+step b2: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS one;
+one
+---
+  1
+(1 row)
+
+step d1: DELETE FROM t WHERE a <> 2;
+step du2: DELETE FROM t USING s WHERE s.x = t.a AND t.b < 50 RETURNING *; <waiting ...>
+step c1: COMMIT;
+step du2: <... completed>
+ERROR:  could not serialize access due to concurrent delete
+step c2: COMMIT;
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a| b
+--------+-+--
+t       |2|20
+(1 row)
+
+
+starting permutation: b2 u1 m2 c1 c2 sel
+step b2: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS one;
+one
+---
+  1
+(1 row)
+
+step u1: UPDATE t SET b = b + 1;
+step m2: MERGE INTO t USING (SELECT DISTINCT ON (x) * FROM s ORDER BY x, y) s ON t.a = s.x WHEN MATCHED AND t.b > 50 THEN DELETE WHEN MATCHED THEN UPDATE SET b = t.b + y WHEN NOT MATCHED THEN INSERT VALUES (x, y) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET b = -1 RETURNING merge_action(), t.*; <waiting ...>
+step c1: COMMIT;
+step m2: <... completed>
+merge_action|a|  b
+------------+-+---
+UPDATE      |1|111
+UPDATE      |2|221
+UPDATE      |3|331
+(3 rows)
+
+step c2: COMMIT;
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a|  b
+--------+-+---
+t       |1|111
+t       |2|221
+c       |3|331
+(3 rows)
+
+
+starting permutation: p1u pu2 c1 psel
+step p1u: UPDATE p SET b = b + 1;
+step pu2: UPDATE p SET b = p.b + s.y FROM s WHERE s.x = p.a AND s.y <> 101 RETURNING p.*; <waiting ...>
+step c1: COMMIT;
+step pu2: <... completed>
+a|  b
+-+---
+1|111
+2|221
+(2 rows)
+
+step psel: SELECT tableoid::regclass, * FROM p ORDER BY a, b;
+tableoid|a|  b
+--------+-+---
+p1      |1|111
+p2      |2|221
+(2 rows)
+
+
+starting permutation: p1m pu2 c1 psel
+step p1m: UPDATE p SET a = 2 WHERE a = 1;
+step pu2: UPDATE p SET b = p.b + s.y FROM s WHERE s.x = p.a AND s.y <> 101 RETURNING p.*; <waiting ...>
+step c1: COMMIT;
+step pu2: <... completed>
+ERROR:  tuple to be locked was already moved to another partition due to concurrent update
+step psel: SELECT tableoid::regclass, * FROM p ORDER BY a, b;
+tableoid|a| b
+--------+-+--
+p2      |2|10
+p2      |2|20
+(2 rows)
+
+
+starting permutation: p1d pu2 c1 psel
+step p1d: DELETE FROM p;
+step pu2: UPDATE p SET b = p.b + s.y FROM s WHERE s.x = p.a AND s.y <> 101 RETURNING p.*; <waiting ...>
+step c1: COMMIT;
+step pu2: <... completed>
+a|b
+-+-
+(0 rows)
+
+step psel: SELECT tableoid::regclass, * FROM p ORDER BY a, b;
+tableoid|a|b
+--------+-+-
+(0 rows)
+
+
+starting permutation: p1u pm2 c1 psel
+step p1u: UPDATE p SET b = b + 1;
+step pm2: UPDATE p SET a = 3 - a RETURNING *; <waiting ...>
+step c1: COMMIT;
+step pm2: <... completed>
+a| b
+-+--
+2|11
+1|21
+(2 rows)
+
+step psel: SELECT tableoid::regclass, * FROM p ORDER BY a, b;
+tableoid|a| b
+--------+-+--
+p1      |1|21
+p2      |2|11
+(2 rows)
+
+
+starting permutation: p1m pm2 c1 psel
+step p1m: UPDATE p SET a = 2 WHERE a = 1;
+step pm2: UPDATE p SET a = 3 - a RETURNING *; <waiting ...>
+step c1: COMMIT;
+step pm2: <... completed>
+ERROR:  tuple to be locked was already moved to another partition due to concurrent update
+step psel: SELECT tableoid::regclass, * FROM p ORDER BY a, b;
+tableoid|a| b
+--------+-+--
+p2      |2|10
+p2      |2|20
+(2 rows)
+
+
+starting permutation: p1u pd2 c1 psel
+step p1u: UPDATE p SET b = b + 1;
+step pd2: DELETE FROM p USING s WHERE s.x = p.a AND s.y <> 101 RETURNING p.*; <waiting ...>
+step c1: COMMIT;
+step pd2: <... completed>
+a| b
+-+--
+1|11
+2|21
+(2 rows)
+
+step psel: SELECT tableoid::regclass, * FROM p ORDER BY a, b;
+tableoid|a|b
+--------+-+-
+(0 rows)
+
+
+starting permutation: p1m pd2 c1 psel
+step p1m: UPDATE p SET a = 2 WHERE a = 1;
+step pd2: DELETE FROM p USING s WHERE s.x = p.a AND s.y <> 101 RETURNING p.*; <waiting ...>
+step c1: COMMIT;
+step pd2: <... completed>
+ERROR:  tuple to be locked was already moved to another partition due to concurrent update
+step psel: SELECT tableoid::regclass, * FROM p ORDER BY a, b;
+tableoid|a| b
+--------+-+--
+p2      |2|10
+p2      |2|20
+(2 rows)
+
+
+starting permutation: f1 fd2 c1 fsel
+step f1: INSERT INTO fk VALUES (2, 2);
+step fd2: DELETE FROM pk; <waiting ...>
+step c1: COMMIT;
+step fd2: <... completed>
+step fsel: SELECT pk.a, fk.a AS fa, fk.b FROM pk FULL JOIN fk USING (a) ORDER BY 1, 2, 3;
+a|fa|b
+-+--+-
+(0 rows)
+
+
+starting permutation: f1 fk2 c1 fsel
+step f1: INSERT INTO fk VALUES (2, 2);
+step fk2: UPDATE pk SET a = a + 10; <waiting ...>
+step c1: COMMIT;
+step fk2: <... completed>
+step fsel: SELECT pk.a, fk.a AS fa, fk.b FROM pk FULL JOIN fk USING (a) ORDER BY 1, 2, 3;
+ a|fa|b
+--+--+-
+11|11|1
+12|12|2
+(2 rows)
+
+
+starting permutation: f1 fk2 r1 fsel
+step f1: INSERT INTO fk VALUES (2, 2);
+step fk2: UPDATE pk SET a = a + 10; <waiting ...>
+step r1: ROLLBACK;
+step fk2: <... completed>
+step fsel: SELECT pk.a, fk.a AS fa, fk.b FROM pk FULL JOIN fk USING (a) ORDER BY 1, 2, 3;
+ a|fa|b
+--+--+-
+11|11|1
+12|  | 
+(2 rows)
+
+
+starting permutation: f1k fi2 c1 fsel
+step f1k: UPDATE pk SET a = 5 WHERE a = 1;
+step fi2: INSERT INTO fk VALUES (1, 3); <waiting ...>
+step c1: COMMIT;
+step fi2: <... completed>
+ERROR:  insert or update on table "fk" violates foreign key constraint "fk_a_fkey"
+step fsel: SELECT pk.a, fk.a AS fa, fk.b FROM pk FULL JOIN fk USING (a) ORDER BY 1, 2, 3;
+a|fa|b
+-+--+-
+2|  | 
+5| 5|1
+(2 rows)
+
+
+starting permutation: f1k fi2 r1 fsel
+step f1k: UPDATE pk SET a = 5 WHERE a = 1;
+step fi2: INSERT INTO fk VALUES (1, 3); <waiting ...>
+step r1: ROLLBACK;
+step fi2: <... completed>
+step fsel: SELECT pk.a, fk.a AS fa, fk.b FROM pk FULL JOIN fk USING (a) ORDER BY 1, 2, 3;
+a|fa|b
+-+--+-
+1| 1|1
+1| 1|3
+2|  | 
+(3 rows)
+
+
+starting permutation: f1u fk2 c1 fsel
+step f1u: UPDATE fk SET b = 8;
+step fk2: UPDATE pk SET a = a + 10; <waiting ...>
+step c1: COMMIT;
+step fk2: <... completed>
+step fsel: SELECT pk.a, fk.a AS fa, fk.b FROM pk FULL JOIN fk USING (a) ORDER BY 1, 2, 3;
+ a|fa|b
+--+--+-
+11|11|8
+12|  | 
+(2 rows)
+
+
+starting permutation: f1u fd2 c1 fsel
+step f1u: UPDATE fk SET b = 8;
+step fd2: DELETE FROM pk; <waiting ...>
+step c1: COMMIT;
+step fd2: <... completed>
+step fsel: SELECT pk.a, fk.a AS fa, fk.b FROM pk FULL JOIN fk USING (a) ORDER BY 1, 2, 3;
+a|fa|b
+-+--+-
+(0 rows)
+
+
+starting permutation: u1 w2 c1 sel
+step u1: UPDATE t SET b = b + 1;
+step w2: WITH w AS (UPDATE t SET b = b + 1000 WHERE a = 1 RETURNING *) UPDATE t SET b = w.b + 1 FROM w WHERE t.a < 3 RETURNING *; <waiting ...>
+step c1: COMMIT;
+step w2: <... completed>
+a|   b|a|   b
+-+----+-+----
+2|1012|1|1011
+(1 row)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a|   b
+--------+-+----
+t       |1|1011
+t       |2|1012
+c       |3|  31
+(3 rows)
+
+
+starting permutation: u1 w2f c1 sel
+step u1: UPDATE t SET b = b + 1;
+step w2f: WITH w AS (UPDATE t SET b = b + 1000 WHERE a = 1 RETURNING *, again(5)) DELETE FROM t USING w WHERE t.a < 3 RETURNING *; <waiting ...>
+step c1: COMMIT;
+step w2f: <... completed>
+ERROR:  tuple to be deleted was already modified by an operation triggered by the current command
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a| b
+--------+-+--
+t       |1|11
+t       |2|21
+c       |3|31
+(3 rows)
+
+
+starting permutation: u1 w2d c1 sel
+step u1: UPDATE t SET b = b + 1;
+step w2d: WITH w AS (DELETE FROM t WHERE a = 1 RETURNING *) UPDATE t SET b = w.b + 1 FROM w WHERE t.a < 3 RETURNING *; <waiting ...>
+step c1: COMMIT;
+step w2d: <... completed>
+a| b|a| b
+-+--+-+--
+2|12|1|11
+(1 row)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a| b
+--------+-+--
+t       |2|12
+c       |3|31
+(2 rows)
+
+
+starting permutation: u1 t2 c1 sel
+step u1: UPDATE t SET b = b + 1;
+step t2: UPDATE t SET b = b * 2 WHERE ctid = '(0,1)' RETURNING *; <waiting ...>
+step c1: COMMIT;
+step t2: <... completed>
+a|b
+-+-
+(0 rows)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a| b
+--------+-+--
+t       |1|11
+t       |2|21
+c       |3|31
+(3 rows)
+
+
+starting permutation: u1 t2 r1 sel
+step u1: UPDATE t SET b = b + 1;
+step t2: UPDATE t SET b = b * 2 WHERE ctid = '(0,1)' RETURNING *; <waiting ...>
+step r1: ROLLBACK;
+step t2: <... completed>
+a| b
+-+--
+1|20
+3|60
+(2 rows)
+
+step sel: SELECT tableoid::regclass, * FROM t ORDER BY a, b;
+tableoid|a| b
+--------+-+--
+t       |1|20
+t       |2|20
+c       |3|60
+(3 rows)
+

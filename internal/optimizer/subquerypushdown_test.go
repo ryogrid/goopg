@@ -116,11 +116,8 @@ func TestSubqueryPushQualDeclines(t *testing.T) {
 			"select u.a, t1.b from t1, (select a, count(a) c from t1 group by a) u " +
 				"where t1.a = u.a and u.c > random()"},
 		{"non-aggregate child (set op)",
-			"select u.a, t1.b from t1, (select a from t1 union select a from t1) u " +
+			"select u.a, t1.b from t1, (select a from t1 except select a from t1) u " +
 				"where t1.a = u.a and u.a > 0"},
-		{"non-passthrough targetlist",
-			"select u.a, t1.b from t1, (select a, a + 1 s, count(a) c from t1 group by a) u " +
-				"where t1.a = u.a and u.s > 0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			plan := planSQL(t, cat, tc.sql)
@@ -136,6 +133,16 @@ func TestSubqueryPushQualDeclines(t *testing.T) {
 	}
 }
 
+// TestSubqueryPushQualIntoWhere: a condition on an expression over the grouping
+// columns is checked before the rows are grouped.
+func TestSubqueryPushQualIntoWhere(t *testing.T) {
+	plan := planSQL(t, subqueryScanFixture(t),
+		"select u.a, u.c, t1.b from t1, (select a, a + 1 s, count(a) c from t1 group by a) u where t1.a = u.a and u.s > 0")
+	if len(cipBodyLeafFilters(plan)) != 1 || findFilterOnAgg(plan) != nil {
+		t.Errorf("the condition is not on the scan below the aggregation")
+	}
+}
+
 // TestSubqueryPushQualFullJoin — a qual on the nullable side of a FULL
 // join must evaluate on null-extended rows, so it lives as a join-level
 // Filter above the join; sinking it into the subquery's aggregate would
@@ -147,7 +154,7 @@ func TestSubqueryPushQualFullJoin(t *testing.T) {
 	cat := subqueryScanFixture(t)
 	plan := planSQL(t, cat,
 		"select t1.a from t1 full join (select a, count(a) c from t1 group by a) u "+
-			"on t1.a = u.a where u.c > 0")
+			"on t1.a = u.a where u.c is null")
 	if findFilterOnAgg(plan) != nil {
 		t.Error("nullable-side qual sank into the subquery's aggregate — " +
 			"it must evaluate post-null-extension at the join level")

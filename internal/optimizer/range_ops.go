@@ -1,101 +1,102 @@
 package optimizer
 
-import "github.com/goopg/goopg/internal/parser"
+import (
+	"strings"
 
-// builtinRangeTypeNames are the six range types of pg_range.dat.
-var builtinRangeTypeNames = map[string]bool{
-	"int4range": true, "int8range": true, "numrange": true,
-	"daterange": true, "tsrange": true, "tstzrange": true,
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
+)
+
+// isRangeType tells a range or multirange type.
+func isRangeType(cat catalog.Catalog, t catalog.Type) bool {
+	if t.IsArray || t.Name == "" || t.Name == "text" {
+		return false
+	}
+	if parsefunc.IsBuiltinType(t.Name) {
+		return catalog.IsBuiltinRangeType(t.Name)
+	}
+	if cat == nil || catalog.TypeNameToOID(t.Name) != catalog.OIDText {
+		return false
+	}
+	_, ok := cat.LookupRangeType(t.Name)
+	if !ok {
+		_, ok = cat.LookupRangeTypeByMultirangeName(t.Name)
+	}
+	return ok
 }
 
-// RangeOperandType is the range type of an operand of a range operator, or "".
-func RangeOperandType(e Expr) string {
-	t := exprType(e)
-	if t.IsArray {
-		return ""
+const multirangeUnnestOID = 1293
+
+// multirangeOf is the multirange type of a range type, and another type itself.
+func multirangeOf(cat catalog.Catalog, t catalog.Type) catalog.Type {
+	if parsefunc.IsBuiltinType(t.Name) {
+		if name, ok := strings.CutSuffix(t.Name, "range"); ok && !strings.HasSuffix(name, "multi") {
+			t.Name = name + "multirange"
+		}
+	} else if r, ok := cat.LookupRangeType(t.Name); ok {
+		t.Name = r.MultirangeName
 	}
-	if n := commonTypeCanonical(t.Name); builtinRangeTypeNames[n] {
-		return n
-	}
-	return ""
+	return t
 }
 
-// rangeOpCall resolves an operator with a range operand to its pg_operator
-// function (rangetypes.c), by static type as oper() does. An untyped literal
-// beside a range takes the range's type, which is how PG resolves
-// `r && '[1,5)'`.
-func rangeOpCall(pos int, op parser.OpCode, l, r Expr) (Expr, bool) {
-	lt, rt := RangeOperandType(l), RangeOperandType(r)
-	if lt == "" && rt == "" {
-		return nil, false
+// multirangeElement is the range type of a multirange type, "" for another type.
+func multirangeElement(cat catalog.Catalog, t catalog.Type) (out catalog.Type) {
+	if t.IsArray || t.Name == "" || t.Name == "text" {
+		return out
 	}
-	literal := func(e Expr, typ string) Expr {
-		if sc, ok := e.(*StringConst); ok {
-			// Explicit: parse analysis turns it into a Const of the range type,
-			// which EXPLAIN prints with its type label.
-			return &CastExpr{pos: sc.Pos(), Operand: sc, TargetType: typ, SourceType: "unknown", Explicit: true}
+	if parsefunc.IsBuiltinType(t.Name) {
+		if name, ok := strings.CutSuffix(t.Name, "multirange"); ok && !strings.HasPrefix(name, "any") {
+			out.Name = name + "range"
 		}
-		return e
+	} else if cat != nil {
+		if r, ok := cat.LookupRangeTypeByMultirangeName(t.Name); ok {
+			out.Name = r.Name
+		}
 	}
-	_, lUntyped := l.(*StringConst)
-	_, rUntyped := r.(*StringConst)
-	if lt != "" && rUntyped {
-		r, rt = literal(r, lt), lt
-	} else if rt != "" && lUntyped {
-		l, lt = literal(l, rt), rt
-	}
-	both := lt != "" && rt != ""
-	fn, ret := "", "bool"
-	switch op {
-	case parser.OpContains:
-		if lt == "" {
-			return nil, false
-		}
-		fn = "range_contains_elem"
-		if both {
-			fn = "range_contains"
-		}
-	case parser.OpContainedBy:
-		if rt == "" {
-			return nil, false
-		}
-		fn = "elem_contained_by_range"
-		if both {
-			fn = "range_contained_by"
-		}
-	case parser.OpOverlap, parser.OpBitShiftLeft, parser.OpBitShiftRight, parser.OpOverLeft,
-		parser.OpOverRight, parser.OpAdjacent, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-		// = and <> stay ordinary operators: the canonical text already
-		// compares equal for the discrete types, and joins key on them.
-		if !both {
-			return nil, false
-		}
-		fn = map[parser.OpCode]string{
-			parser.OpOverlap: "range_overlaps", parser.OpBitShiftLeft: "range_before",
-			parser.OpBitShiftRight: "range_after", parser.OpOverLeft: "range_overleft",
-			parser.OpOverRight: "range_overright", parser.OpAdjacent: "range_adjacent",
-			parser.OpLt: "range_lt",
-			parser.OpLe: "range_le", parser.OpGt: "range_gt", parser.OpGe: "range_ge",
-		}[op]
-	case parser.OpAdd, parser.OpMul, parser.OpSub:
-		if !both {
-			return nil, false
-		}
-		fn = map[parser.OpCode]string{parser.OpAdd: "range_union", parser.OpMul: "range_intersect",
-			parser.OpSub: "range_minus"}[op]
-		ret = lt
-	default:
-		return nil, false
-	}
-	// The range type rides in the name: constant folding can turn a range
-	// operand into an untyped string, and the executor needs the subtype.
-	typ := lt
-	if typ == "" {
-		typ = rt
-	}
-	return &FuncCall{pos: pos, Name: fn + RangeOpTypeSep + typ, Args: []Expr{l, r}, ReturnType: ret, Operator: op.String()}, true
+	return out
 }
 
-// RangeOpTypeSep separates a range operator function's name from the range
-// type it was resolved for ("range_overlaps|int4range").
-const RangeOpTypeSep = "|"
+// unnestType is the type of a row of unnest(e).
+func unnestType(cat catalog.Catalog, e Expr) catalog.Type {
+	if t := multirangeElement(cat, exprType(e)); t.Name != "" {
+		return t
+	}
+	return unnestElemType(e)
+}
+
+// containsUnknown tells x @> y and x <@ y where one operand has no type and the other a
+// type without own operators of these names: ranges and multiranges have both.
+func containsUnknown(code parser.OpCode, args []Expr) bool {
+	if len(args) != 2 || code != parser.OpContains && code != parser.OpContainedBy {
+		return false
+	}
+	unknown := func(e Expr) bool {
+		return isUntypedLiteral(e) || exprType(e).Name == UnknownTypeName
+	}
+	a, b := args[0], args[1]
+	if unknown(a) {
+		a, b = b, a
+	}
+	if unknown(a) || !unknown(b) {
+		return false
+	}
+	switch t := exprType(a); t.Name {
+	case "int2", "int4", "int8", "numeric", "float4", "float8", "text", "varchar", "bpchar", "date", "timestamp", "timestamptz", "bool":
+		return !t.IsArray
+	}
+	return false
+}
+
+// mixedRanges tells a range or multirange next to an operand of another type.
+func mixedRanges(cat catalog.Catalog, args []Expr) bool {
+	if len(args) != 2 || !isRangeType(cat, exprType(args[0])) && !isRangeType(cat, exprType(args[1])) {
+		return false
+	}
+	for _, e := range args {
+		if t := exprType(e); isUntypedLiteral(e) || t.Name == "" || t.Name == UnknownTypeName {
+			return false
+		}
+	}
+	return exprType(args[0]).Name != exprType(args[1]).Name
+}

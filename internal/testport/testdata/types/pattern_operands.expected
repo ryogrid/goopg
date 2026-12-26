@@ -1,0 +1,138 @@
+create domain dt as text; create domain di as int; create type mood as enum('a','b'); create table rx(a int, b text, c char(3), n name, q "char", y bytea, d dt, i di, m mood, j jsonb, t date, u uuid);
+CREATE DOMAIN
+CREATE DOMAIN
+CREATE TYPE
+CREATE TABLE
+insert into rx values (1,'a','a','a','a','a','a',1,'a','1','2020-1-1',null);
+INSERT 0 1
+select a ~ '1' from rx; select b ~ 'a', c ~ 'a', n ~ 'a', q ~ 'a', d ~ 'a' from rx; select b ~ n, b ~* c, b !~ b, b !~* d, c ~ c, n ~ n from rx; select b ~ q from rx;
+ERROR:  operator does not exist: integer ~ unknown
+LINE 1: select a ~ '1' from rx;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------
+ t        | t        | t        | t        | t
+(1 row)
+
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------
+ t        | t        | f        | f        | t        | t
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+select y ~ 'a' from rx; select i ~ '1' from rx; select m ~ 'a' from rx; select j ~ '1' from rx; select t ~ '2' from rx; select u !~ 'a' from rx; select b ~ a from rx; select b ~ 1 from rx; select 1 !~* 'a'; select true ~ 'a'; select '1' ~ 1; select null ~ 'a', 'a' ~ null; select 1.5 ~* '1'; select a like '1' from rx; select y like 'a', y not like '\\x' from rx; select y ilike 'a' from rx; select t like '2' from rx; select m like 'a' from rx;select true not ilike 'a';
+ERROR:  operator does not exist: bytea ~ unknown
+LINE 1: select y ~ 'a' from rx;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: di ~ unknown
+LINE 1: select i ~ '1' from rx;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: mood ~ unknown
+LINE 1: select m ~ 'a' from rx;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: jsonb ~ unknown
+LINE 1: select j ~ '1' from rx;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: date ~ unknown
+LINE 1: select t ~ '2' from rx;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: uuid !~ unknown
+LINE 1: select u !~ 'a' from rx;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: text ~ integer
+LINE 1: select b ~ a from rx;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: text ~ integer
+LINE 1: select b ~ 1 from rx;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: integer !~* unknown
+LINE 1: select 1 !~* 'a';
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: boolean ~ unknown
+LINE 1: select true ~ 'a';
+                    ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: unknown ~ integer
+LINE 1: select '1' ~ 1;
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ ?column? | ?column? 
+----------+----------
+          | 
+(1 row)
+
+ERROR:  operator does not exist: numeric ~* unknown
+LINE 1: select 1.5 ~* '1';
+                   ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: integer ~~ unknown
+LINE 1: select a like '1' from rx;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ ?column? | ?column? 
+----------+----------
+ t        | t
+(1 row)
+
+ERROR:  operator does not exist: bytea ~~* unknown
+LINE 1: select y ilike 'a' from rx;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: date ~~ unknown
+LINE 1: select t like '2' from rx;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: mood ~~ unknown
+LINE 1: select m like 'a' from rx;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: boolean !~~* unknown
+LINE 1: select true not ilike 'a';
+                    ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+prepare z as select $1 ~ 'a'; execute z('ab'); prepare z2(int) as select $1 ~ 'a'; 
+PREPARE
+ ?column? 
+----------
+ t
+(1 row)
+
+ERROR:  operator does not exist: integer ~ unknown
+LINE 1: prepare z2(int) as select $1 ~ 'a';
+                                     ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+do $$ declare k int := 3; begin if k ~ '3' then raise notice 'y'; end if; end $$;
+ERROR:  operator does not exist: integer ~ unknown
+LINE 1: k ~ '3'
+          ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  k ~ '3'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at IF
+do $$ declare k text := 3; begin if k ~ '3' then raise notice 'y'; end if; if k::name ~* k then raise notice 'z'; end if; end $$;
+NOTICE:  y
+NOTICE:  z
+DO
+select relname ~ 'pg_cl' from pg_class where relname ~ '^pg_class$' and relkind ~ 'r';
+ ?column? 
+----------
+ t
+(1 row)
+
+drop table rx; drop type mood; drop domain dt, di;
+DROP TABLE
+DROP TYPE
+DROP DOMAIN

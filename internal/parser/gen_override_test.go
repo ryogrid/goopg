@@ -20,15 +20,15 @@ func TestPartitionColGeneratedExprParsed(t *testing.T) {
 	if poc == nil {
 		t.Fatal("no PartitionOf")
 	}
-	if len(poc.ColGeneratedExprs) != 1 {
-		t.Fatalf("expected 1 ColGeneratedExprs, got %d: %v", len(poc.ColGeneratedExprs), poc.ColGeneratedExprs)
+	if len(poc.ColumnOptions) != 1 {
+		t.Fatalf("expected 1 ColumnOptions, got %d: %v", len(poc.ColumnOptions), poc.ColumnOptions)
 	}
-	cg := poc.ColGeneratedExprs[0]
-	if cg.ColName != "d" {
-		t.Errorf("expected ColName=d, got %q", cg.ColName)
+	cg := poc.ColumnOptions[0]
+	if cg.Name != "d" || !cg.GeneratedAlways || cg.GeneratedVirtual {
+		t.Errorf("expected a stored generated column d, got %+v", cg)
 	}
-	if cg.Expr != "a + b + 1000" {
-		t.Errorf("expected Expr='a + b + 1000', got %q", cg.Expr)
+	if cg.GeneratedExpr != "a + b + 1000" {
+		t.Errorf("expected GeneratedExpr='a + b + 1000', got %q", cg.GeneratedExpr)
 	}
 }
 

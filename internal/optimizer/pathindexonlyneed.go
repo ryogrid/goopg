@@ -27,6 +27,8 @@ package optimizer
 // wrong-answer bug if reused here (rule #2).
 
 import (
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -48,6 +50,97 @@ func neededColumnNames(s *parser.SelectStmt) (map[string]bool, bool) {
 	return dst, true
 }
 
+// withStarColumns is collect(s), neededColumnNames or outputColumnNames, with `*` and
+// `t.*` of the select list as the columns of the tables that they are for, if other
+// relations take part: those of IN and EXISTS, or tables that no star is for.
+func withStarColumns(collect func(*parser.SelectStmt) (map[string]bool, bool), s *parser.SelectStmt, ctx *resolveContext) (map[string]bool, bool) {
+	s = withoutPulledLateral(s, ctx.pulledDerived)
+	if names, ok := starColumns(collect, s, ctx); ok {
+		return names, true
+	}
+	names, ok := collect(withoutPulledStars(s, ctx.pulledDerived))
+	if !ok {
+		return nil, false
+	}
+	for _, t := range s.Targets {
+		if star, ok := t.Expr.(*parser.StarExpr); ok && star.Table != "" {
+			for _, r := range ctx.pulledDerived {
+				if r.alias != star.Table {
+					continue
+				}
+				for _, name := range r.names {
+					names[name], names[neededQualKey(r.alias, name)] = true, true
+				}
+			}
+		}
+	}
+	return names, true
+}
+
+// starColumns is withStarColumns if each star is of tables with known columns.
+func starColumns(collect func(*parser.SelectStmt) (map[string]bool, bool), s *parser.SelectStmt, ctx *resolveContext) (map[string]bool, bool) {
+	plain := withoutStarTargets(s, true)
+	if plain == s {
+		return collect(s)
+	}
+	names, ok := collect(plain)
+	if !ok {
+		return nil, false
+	}
+	unread := false // a table that no star is for
+	stars := make([]*parser.StarExpr, 0, len(s.Targets))
+	for _, t := range s.Targets {
+		if star, ok := t.Expr.(*parser.StarExpr); ok {
+			stars = append(stars, star)
+		}
+	}
+	found := map[*parser.StarExpr]bool{}
+	for _, rv := range groupedFromItems(s.From) {
+		qual := rv.Alias
+		if qual == "" {
+			qual = rv.Name
+		}
+		read := false
+		for _, star := range stars {
+			if star.Table == "" || star.Table == qual {
+				found[star], read = true, true
+			}
+		}
+		if !read {
+			unread = true
+			continue
+		}
+		if at := slices.IndexFunc(ctx.pulledDerived, func(r *pulledDerivedRel) bool { return r.alias == qual }); at >= 0 {
+			unread = true // addPulledBodyColumnNames has what the body reads
+			for _, name := range ctx.pulledDerived[at].names {
+				names[name], names[neededQualKey(qual, name)] = true, true
+			}
+			continue
+		}
+		known := false
+		for i := range ctx.bindings {
+			b := &ctx.bindings[i]
+			if b.alias != qual && (b.alias != "" || b.table == nil || b.table.Name != qual) {
+				continue
+			}
+			if b.table == nil || b.base != nil || len(b.star)+len(b.viewCols) > 0 {
+				return nil, false
+			}
+			known = true
+			for _, c := range b.table.Columns {
+				names[c.Name], names[neededQualKey(qual, c.Name)] = true, true
+			}
+		}
+		if !known {
+			return nil, false
+		}
+	}
+	if len(found) < len(stars) || !unread && !hasParserSublink(s.Where) {
+		return nil, false // a star of an outer query or of a join, or everything is read
+	}
+	return names, true
+}
+
 // M0146-0005bq-b — per-relation attribution for the qualified references.
 //
 // The name set over-states on purpose (file header), but for a table read
@@ -64,10 +157,13 @@ func neededColumnNames(s *parser.SelectStmt) (map[string]bool, bool) {
 // relation by the same alias still counts for A: over-stating, never under.
 const neededMarkersKey = "\x00markers"
 
-func neededUnqualKey(col string) string { return "\x00u\x00" + strings.ToLower(col) }
+// neededWholeRowKey marks a relation that is read as a whole row.
+func neededWholeRowKey(qual string) string { return "\x00w\x00" + qual }
+
+func neededUnqualKey(col string) string { return "\x00u\x00" + col }
 
 func neededQualKey(qual, col string) string {
-	return "\x00q\x00" + strings.ToLower(qual) + "\x00" + strings.ToLower(col)
+	return "\x00q\x00" + qual + "\x00" + col
 }
 
 // neededColumnNamedFor reports whether column col of the relation read under
@@ -99,7 +195,7 @@ func neededColumnNamedFor(needed map[string]bool, qual, col string) bool {
 //   - the statement: its own references (the collectors do not descend into
 //     FROM subqueries; sublinks are included and see these relations), and
 //     the columns of its own FROM relations;
-//   - each pulled-up derived body: the names collected from the body alone,
+//   - each pulled-up derived body, at every depth: the names collected from the body alone,
 //     and the columns of the body's own FROM relations — a non-LATERAL
 //     derived table does not see its parent's FROM list.
 //
@@ -113,6 +209,12 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 	if ctx == nil || s == nil || cat == nil {
 		return
 	}
+	if ctx.neededColsKnown && !addSublinkRows(ctx.neededCols, cat) {
+		ctx.neededCols, ctx.neededColsKnown = nil, false
+	}
+	if ctx.outputColsKnown && !addSublinkRows(ctx.outputCols, cat) {
+		ctx.outputCols, ctx.outputColsKnown = nil, false
+	}
 	var sets []map[string]bool
 	if ctx.neededColsKnown && ctx.neededCols != nil {
 		sets = append(sets, ctx.neededCols)
@@ -123,11 +225,9 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 	if len(sets) == 0 {
 		return
 	}
-	pulledNames := map[string][]string{}
 	pulledBodies := map[string]*parser.SelectStmt{}
 	for _, r := range ctx.pulledDerived {
-		pulledNames[strings.ToLower(r.alias)] = r.names
-		pulledBodies[strings.ToLower(r.alias)] = r.body
+		pulledBodies[r.alias] = r.body
 	}
 	lookup := func(rv parser.RangeVar) *catalog.Table {
 		if rv.Subquery != nil || rv.TableFunc != nil || rv.Name == "" {
@@ -139,42 +239,98 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 		}
 		return t
 	}
+	// keep adds every column of rv to the sets.
+	var keep func(rv parser.RangeVar, depth int)
+	keep = func(rv parser.RangeVar, depth int) {
+		qual := rv.Alias
+		if qual == "" {
+			qual = rv.Name
+		}
+		add := func(cols []catalog.Column) {
+			for _, set := range sets {
+				for _, c := range cols {
+					set[c.Name] = true
+					set[neededQualKey(qual, c.Name)] = true
+				}
+			}
+		}
+		// The names the FROM item gives its columns, `AS t (c1, c2)`
+		// included.
+		for _, b := range ctx.bindings {
+			if b.table != nil && b.alias == qual {
+				add(b.table.Columns)
+			}
+		}
+		if t := lookup(rv); t != nil {
+			add(t.Columns)
+		}
+		// P0-E28: a derived table named bare (a whole-row reference)
+		// reads every column its body selects; over-keep every column of
+		// the body's own FROM tables (the safe direction), whether the
+		// body was pulled up or not.
+		if rv.Subquery == nil || depth > 16 {
+			return
+		}
+		body := pulledBodies[qual]
+		if body == nil {
+			body = rv.Subquery
+		}
+		for _, in := range groupedFromItems(body.From) {
+			keep(in, depth+1)
+		}
+	}
 	// expandScope expands, in every set, each relation of `from` that the
 	// scope's own references name bare while no relation of the scope has a
-	// column of that name.
-	expandScope := func(stmt *parser.SelectStmt) {
+	// column of that name. pulled are the pulled-up tables of `from`.
+	expandScope := func(stmt *parser.SelectStmt, pulled []*pulledDerivedRel) {
+		pulledNames := map[string][]string{}
+		for _, r := range pulled {
+			pulledNames[r.alias] = r.names
+		}
 		written := make(map[string]bool, 16)
 		written[neededMarkersKey] = true
-		if !collectStmtColumnNames(stmt, written) {
+		if !collectStmtColumnNames(withoutStarTargets(stmt, true), written) { // a star is no name of a relation
 			// Unaccounted references: assume every relation is read whole.
 			written = nil
 		}
+		// The bodies of LATERAL ones can name the relations here too.
+		var lateral func([]*pulledDerivedRel)
+		lateral = func(pulled []*pulledDerivedRel) {
+			for _, r := range pulled {
+				if r.left != nil && r.body != nil && written != nil && !collectStmtColumnNames(withoutStarTargets(r.body, true), written) {
+					written = nil
+				}
+				lateral(r.inner)
+			}
+		}
+		lateral(pulled)
+		rels := groupedFromItems(stmt.From)
 		visible := map[string]bool{}
-		for _, rv := range stmt.From {
+		for _, rv := range rels {
 			switch {
-			case rv.Subquery != nil && pulledNames[strings.ToLower(rv.Alias)] != nil:
+			case rv.Subquery != nil && pulledNames[rv.Alias] != nil:
 				// A pulled body's names already apply its alias list,
 				// leading columns renamed and the rest kept (M0146-0028g).
-				for _, n := range pulledNames[strings.ToLower(rv.Alias)] {
-					visible[strings.ToLower(n)] = true
+				for _, n := range pulledNames[rv.Alias] {
+					visible[n] = true
 				}
 			case len(rv.Columns) > 0:
 				for _, c := range rv.Columns {
-					visible[strings.ToLower(c)] = true
+					visible[c] = true
 				}
 			case rv.Subquery != nil:
-				for _, n := range pulledNames[strings.ToLower(rv.Alias)] {
-					visible[strings.ToLower(n)] = true
+				for _, n := range pulledNames[rv.Alias] {
+					visible[n] = true
 				}
 			default:
 				if t := lookup(rv); t != nil {
 					for _, c := range t.Columns {
-						visible[strings.ToLower(c.Name)] = true
+						visible[c.Name] = true
 					}
 				}
 			}
 		}
-		for _, rv := range stmt.From {
+		for _, rv := range rels {
 			qual := rv.Alias
 			if qual == "" {
 				qual = rv.Name
@@ -182,67 +338,69 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 			if written != nil && !written[neededUnqualKey(qual)] {
 				continue
 			}
-			if visible[strings.ToLower(qual)] {
-				continue
-			}
-			// The names the FROM item gives its columns, `AS t (c1, c2)`
-			// included.
-			for _, b := range ctx.bindings {
-				if b.table == nil || !strings.EqualFold(b.alias, qual) {
-					continue
-				}
-				for _, set := range sets {
-					for _, c := range b.table.Columns {
-						set[c.Name] = true
-						set[neededQualKey(qual, c.Name)] = true
-					}
-				}
-			}
-			// P0-E28: a derived table named bare (a whole-row reference)
-			// reads every column its body selects; over-keep every column of
-			// the body's own FROM tables (the safe direction), whether the
-			// body was pulled up or not.
-			body := pulledBodies[strings.ToLower(qual)]
-			if body == nil {
-				body = rv.Subquery
-			}
-			if rv.Subquery != nil && body != nil {
-				for _, brv := range body.From {
-					bt := lookup(brv)
-					if bt == nil {
-						continue
-					}
-					bqual := brv.Alias
-					if bqual == "" {
-						bqual = brv.Name
-					}
-					for _, set := range sets {
-						for _, c := range bt.Columns {
-							set[c.Name] = true
-							set[neededQualKey(bqual, c.Name)] = true
-						}
-					}
-				}
-				continue
-			}
-			tbl := lookup(rv)
-			if tbl == nil {
+			if visible[qual] {
 				continue
 			}
 			for _, set := range sets {
-				for _, c := range tbl.Columns {
-					set[c.Name] = true
-					set[neededQualKey(qual, c.Name)] = true
-				}
+				set[neededWholeRowKey(qual)] = true
+			}
+			keep(rv, 0)
+		}
+	}
+	expandScope(withoutPulledStars(withoutPulledLateral(s, ctx.pulledDerived), ctx.pulledDerived), ctx.pulledDerived)
+	var expandBodies func([]*pulledDerivedRel)
+	expandBodies = func(pulled []*pulledDerivedRel) {
+		for _, r := range pulled {
+			if r.body != nil {
+				expandScope(withoutPulledStars(r.body, r.inner), r.inner)
+			}
+			expandBodies(r.inner)
+		}
+	}
+	expandBodies(ctx.pulledDerived)
+	for _, set := range sets {
+		addTableColumnNames(set, ctx.bindings)
+	}
+	if ctx.neededColsKnown {
+		addVirtualSources(ctx, cat)
+	}
+}
+
+// addTableColumnNames adds to the needed names, which are those of the
+// statement, the tables' own names of the columns that have an alias.
+func addTableColumnNames(set map[string]bool, bindings []rangeBinding) {
+	added := map[string]bool{}
+	for i := range bindings {
+		b := &bindings[i]
+		if b.base == nil {
+			continue
+		}
+		qual := b.alias
+		if qual == "" {
+			qual = b.table.Name
+		}
+		for k, c := range b.table.Columns {
+			if neededColumnNamedFor(set, qual, c.Name) || neededColumnNamedFor(set, qual, c.Name) {
+				added[b.base.Columns[k].Name] = true
+				added[neededQualKey(qual, b.base.Columns[k].Name)] = true
 			}
 		}
 	}
-	expandScope(s)
-	for _, r := range ctx.pulledDerived {
-		if r.body != nil {
-			expandScope(r.body)
+	maps.Copy(set, added)
+}
+
+// groupedFromItems is from with the tables of a join in parentheses without an
+// alias in its place: they are relations of the same scope.
+func groupedFromItems(from []parser.RangeVar) []parser.RangeVar {
+	var out []parser.RangeVar
+	for _, rv := range from {
+		if _, ok := rv.GroupedJoin(); ok {
+			out = append(out, groupedFromItems(rv.Subquery.From)...)
+		} else {
+			out = append(out, rv)
 		}
 	}
+	return out
 }
 
 // outputColumnNames returns every column name read ABOVE the statement's
@@ -342,15 +500,23 @@ func collectOutputColumnNames(s *parser.SelectStmt, dst map[string]bool) bool {
 	if !collectSublinkOuterNames(s.Where, dst) {
 		return false
 	}
-	for i := range s.FromExprs {
-		for j := range s.FromExprs[i].Joins {
-			jn := &s.FromExprs[i].Joins[j]
-			if jn.Natural {
+	return !slices.ContainsFunc(s.FromExprs, func(it parser.FromExpr) bool { return !collectJoinSublinkNames(it, dst) })
+}
+
+func collectJoinSublinkNames(it parser.FromExpr, dst map[string]bool) bool {
+	if !collectRangeVarColumnNames(&it.Base, dst) {
+		return false
+	}
+	for _, jn := range it.Joins {
+		if inner, ok := jn.Right.GroupedJoin(); ok {
+			if !collectJoinSublinkNames(inner, dst) {
 				return false
 			}
-			if !collectSublinkOuterNames(jn.On, dst) {
-				return false
-			}
+		} else if !collectRangeVarColumnNames(&jn.Right, dst) {
+			return false
+		}
+		if jn.Natural || !collectSublinkOuterNames(jn.On, dst) {
+			return false
 		}
 	}
 	return true
@@ -437,15 +603,15 @@ func collectSublinkOuterNames(e parser.Expr, dst map[string]bool) bool {
 			}
 		}
 		if x.Subquery != nil {
-			return collectStmtColumnNames(x.Subquery, dst)
+			return collectSublinkBodyNames(x.Subquery, dst)
 		}
 		return true
 	case *parser.ExtractExpr:
 		return collectSublinkOuterNames(x.Source, dst)
 	case *parser.ExistsExpr:
-		return collectStmtColumnNames(existsBodyForColumns(x.Subquery), dst)
+		return collectSublinkBodyNames(existsBodyForColumns(x.Subquery), dst)
 	case *parser.SubqueryExpr:
-		return collectStmtColumnNames(scalarBodyForColumns(x.Inner), dst)
+		return collectSublinkBodyNames(scalarBodyForColumns(x.Inner), dst)
 	default:
 		return false
 	}
@@ -472,6 +638,176 @@ func collectWithBodyColumnNames(w *parser.WithClause, dst map[string]bool) bool 
 		}
 	}
 	return true
+}
+
+// collectSublinkBodyNames is collectStmtColumnNames for the query of a sublink,
+// with the derived tables of its FROM list: they may read the outer query's
+// columns, and when the sublink becomes a join they are pulled up with it.
+func collectSublinkBodyNames(s *parser.SelectStmt, dst map[string]bool) bool {
+	if !collectStmtColumnNames(s, dst) {
+		return false
+	}
+	for _, rv := range groupedFromItems(s.From) {
+		qual := rv.Alias
+		if qual == "" {
+			qual = rv.Name
+		}
+		if len(rv.Columns) > 0 && rv.Subquery == nil && rv.TableFunc == nil {
+			dst[neededAliasPrefix+strings.Join(append([]string{rv.Schema, rv.Name, qual}, rv.Columns...), "\x00")] = true
+		}
+		if rv.Subquery == nil && rv.TableFunc == nil && rv.Name != "" {
+			dst[neededViewPrefix+rv.Schema+"\x00"+rv.Name] = true
+		}
+		if !dst[neededUnqualKey(qual)] {
+			continue
+		}
+		if rv.Subquery != nil {
+			// The row of a subquery is read by the names of its outputs.
+			names, ok := targetOutputNames(rv.Subquery)
+			if !ok || len(rv.Subquery.ValuesRows) > 0 {
+				return false
+			}
+			for n := range names {
+				dst[n], dst[neededUnqualKey(n)] = true, true
+			}
+			for _, t := range rv.Subquery.Targets {
+				dst[t.Alias], dst[neededUnqualKey(t.Alias)] = true, true
+			}
+			for _, n := range rv.Columns {
+				dst[n], dst[neededUnqualKey(n)] = true, true
+			}
+			continue
+		}
+		if s.With != nil {
+			return false
+		}
+		dst[neededRowPrefix+strings.Join(append([]string{rv.Schema, rv.Name, qual}, rv.Columns...), "\x00")] = true
+	}
+	return collectFromBodyNames(s, dst)
+}
+
+// neededRowPrefix marks a relation of a sublink's body whose row may be read as a
+// whole. The join that the sublink becomes keeps all its columns
+// (expandWholeRowColumnNames).
+const neededRowPrefix = "\x00r\x00"
+
+// neededAliasPrefix marks a table of a sublink's body whose columns have other
+// names there.
+const neededAliasPrefix = "\x00a\x00"
+
+// neededViewPrefix marks a relation of a sublink's body. If it is a view, the
+// columns that its query reads are needed too, for a view is pulled up like a
+// subquery.
+const neededViewPrefix = "\x00v\x00"
+
+// addSublinkViews adds to set the names in the views marked in it.
+func addSublinkViews(set map[string]bool, cat catalog.Catalog) bool {
+	seen := map[string]bool{}
+	for {
+		var views []*parser.SelectStmt
+		for k := range set {
+			name, ok := strings.CutPrefix(k, neededViewPrefix)
+			if !ok || seen[k] {
+				continue
+			}
+			seen[k] = true
+			schema, rel, _ := strings.Cut(name, "\x00")
+			if _, cte := plannedCTEsOf(cat)[rel]; cte && schema == "" {
+				continue
+			}
+			if t, ok := cat.LookupTable(parser.ObjectName{Schema: schema, Name: rel}); ok && t != nil && t.View != nil && !t.IsMatView {
+				views = append(views, t.View)
+			}
+		}
+		if len(views) == 0 {
+			return true
+		}
+		for _, v := range views {
+			if !collectDerivedBodyNames(v, set) {
+				return false
+			}
+		}
+	}
+}
+
+// addSublinkRows adds to set the columns of the relations marked in it. It
+// reports false when it does not know them.
+func addSublinkRows(set map[string]bool, cat catalog.Catalog) bool {
+	if !addSublinkViews(set, cat) {
+		return false
+	}
+	var rows []string
+	var aliased []rangeBinding
+	for k := range set {
+		if strings.HasPrefix(k, neededAliasPrefix) {
+			f := strings.Split(k[len(neededAliasPrefix):], "\x00")
+			if _, cte := plannedCTEsOf(cat)[f[1]]; cte && f[0] == "" {
+				continue // its plan has the names of the query
+			}
+			if t, ok := cat.LookupTable(parser.ObjectName{Schema: f[0], Name: f[1]}); ok {
+				aliased = append(aliased, rangeBinding{table: aliasedTable(parser.RangeVar{Columns: f[3:]}, t), base: t, alias: f[2]})
+			}
+		}
+		if strings.HasPrefix(k, neededRowPrefix) {
+			rows = append(rows, k[len(neededRowPrefix):])
+		}
+	}
+	for _, r := range rows {
+		f := strings.Split(r, "\x00")
+		if _, cte := plannedCTEsOf(cat)[f[1]]; cte && f[0] == "" {
+			return false
+		}
+		t, ok := cat.LookupTable(parser.ObjectName{Schema: f[0], Name: f[1]})
+		if !ok {
+			return false
+		}
+		names := slices.Clone(f[3:])
+		for _, c := range t.Columns {
+			names = append(names, c.Name)
+		}
+		for _, n := range names {
+			set[n] = true
+			set[neededQualKey(f[2], n)] = true
+		}
+	}
+	addTableColumnNames(set, aliased)
+	return true
+}
+
+func collectFromBodyNames(s *parser.SelectStmt, dst map[string]bool) bool {
+	for i := range s.From {
+		if q := s.From[i].Subquery; q != nil && !collectDerivedBodyNames(q, dst) {
+			return false
+		}
+	}
+	return true
+}
+
+func collectDerivedBodyNames(q *parser.SelectStmt, dst map[string]bool) bool {
+	for _, row := range q.ValuesRows {
+		for _, e := range row {
+			if !collectExprColumnNames(e, dst) {
+				return false
+			}
+		}
+	}
+	if q.SetOp == nil && q.SetOpOperand == nil && len(q.ValuesRows) == 0 {
+		return collectSublinkBodyNames(q, dst)
+	}
+	// An arm of a set operation is planned by itself: a star there reads its
+	// own tables only, and ORDER BY names output columns.
+	if q.SetOp != nil && !collectDerivedBodyNames(q.SetOp.Right, dst) {
+		return false
+	}
+	if q.SetOpOperand != nil {
+		return collectDerivedBodyNames(q.SetOpOperand, dst)
+	}
+	if len(q.ValuesRows) != 0 {
+		return true
+	}
+	arm := *scalarBodyForColumns(q)
+	arm.SetOp, arm.OrderBy = nil, nil
+	return collectSublinkBodyNames(&arm, dst)
 }
 
 // collectStmtColumnNames walks one SELECT's non-FROM clauses. Derived tables
@@ -524,31 +860,41 @@ func collectStmtColumnNames(s *parser.SelectStmt, dst map[string]bool) bool {
 	}
 	// ON clauses: a column that appears ONLY in an ON clause is still read by
 	// the scan beneath it.
-	for i := range s.FromExprs {
-		if !collectRangeVarColumnNames(&s.FromExprs[i].Base) {
+	for _, it := range s.FromExprs {
+		if !collectJoinColumnNames(it, dst) {
 			return false
-		}
-		for j := range s.FromExprs[i].Joins {
-			jn := &s.FromExprs[i].Joins[j]
-			if !collectRangeVarColumnNames(&jn.Right) {
-				return false
-			}
-			// USING(c) and NATURAL both name columns on both sides; NATURAL
-			// does not even spell them out, so it declines.
-			if jn.Natural {
-				return false
-			}
-			for _, u := range jn.Using {
-				dst[u] = true
-				dst[neededUnqualKey(u)] = true
-			}
-			if !collectExprColumnNames(jn.On, dst) {
-				return false
-			}
 		}
 	}
 	for i := range s.From {
-		if !collectRangeVarColumnNames(&s.From[i]) {
+		if !collectRangeVarColumnNames(&s.From[i], dst) {
+			return false
+		}
+	}
+	return true
+}
+
+func collectJoinColumnNames(it parser.FromExpr, dst map[string]bool) bool {
+	if !collectRangeVarColumnNames(&it.Base, dst) {
+		return false
+	}
+	for _, jn := range it.Joins {
+		if inner, ok := jn.Right.GroupedJoin(); ok {
+			if !collectJoinColumnNames(inner, dst) {
+				return false
+			}
+		} else if !collectRangeVarColumnNames(&jn.Right, dst) {
+			return false
+		}
+		// USING(c) and NATURAL both name columns on both sides; NATURAL
+		// does not even spell them out, so it declines.
+		if jn.Natural {
+			return false
+		}
+		for _, u := range jn.Using {
+			dst[u] = true
+			dst[neededUnqualKey(u)] = true
+		}
+		if !collectExprColumnNames(jn.On, dst) {
 			return false
 		}
 	}
@@ -556,13 +902,25 @@ func collectStmtColumnNames(s *parser.SelectStmt, dst map[string]bool) bool {
 }
 
 // collectRangeVarColumnNames accounts for one FROM item. A plain table or a
-// derived table (planned by its own planSelect) contributes nothing; anything
+// derived table (planned by its own planSelect) contributes nothing, a LATERAL
+// item and a function what they may read of the items to their left; anything
 // that can hide an expression declines.
-func collectRangeVarColumnNames(rv *parser.RangeVar) bool {
+func collectRangeVarColumnNames(rv *parser.RangeVar, dst map[string]bool) bool {
 	if rv == nil {
 		return true
 	}
-	return rv.TableFunc == nil && rv.TableSample == nil && !rv.Lateral
+	if rv.TableSample != nil {
+		return false
+	}
+	if f := rv.TableFunc; f != nil {
+		args := slices.Clone(f.Args)
+		for _, r := range f.RowsFuncs {
+			args = append(args, r.Args...)
+		}
+		return !slices.ContainsFunc(args, func(e parser.Expr) bool { return !collectExprColumnNames(e, dst) })
+	}
+	// A star without a name is the columns of the body's own items.
+	return !rv.Lateral || rv.Subquery != nil && collectDerivedBodyNames(scalarBodyForColumns(rv.Subquery), dst)
 }
 
 // collectExprColumnNames adds every `ColumnRef.Column` in e to dst. Returns
@@ -573,13 +931,19 @@ func collectExprColumnNames(e parser.Expr, dst map[string]bool) bool {
 	}
 	switch x := e.(type) {
 	case *parser.ColumnRef:
-		dst[x.Column] = true
-		// M0146-0005bq-b: which relation the name was read FROM, as far as
-		// the text says — see neededQualKey.
-		if x.Table == "" {
-			dst[neededUnqualKey(x.Column)] = true
-		} else {
-			dst[neededQualKey(x.Table, x.Column)] = true
+		names := []string{x.Column}
+		if catalog.IsHeaderColumn(x.Column) {
+			names = append(names, "ctid", "tableoid") // what it is read by
+		}
+		for _, name := range names {
+			dst[name] = true
+			// M0146-0005bq-b: which relation the name was read FROM, as far as
+			// the text says — see neededQualKey.
+			if x.Table == "" {
+				dst[neededUnqualKey(name)] = true
+			} else {
+				dst[neededQualKey(x.Table, name)] = true
+			}
 		}
 		return true
 
@@ -647,7 +1011,7 @@ func collectExprColumnNames(e parser.Expr, dst map[string]bool) bool {
 		if x.Subquery != nil {
 			// A correlated subquery reads OUTER columns by name, so its own
 			// walk keeps those in this set too.
-			return collectStmtColumnNames(x.Subquery, dst)
+			return collectSublinkBodyNames(x.Subquery, dst)
 		}
 		return true
 	case *parser.ExtractExpr:
@@ -661,9 +1025,9 @@ func collectExprColumnNames(e parser.Expr, dst map[string]bool) bool {
 		// exactly the plan take2 P4-01 is justified by.
 		return collectExprColumnNames(x.Source, dst)
 	case *parser.ExistsExpr:
-		return collectStmtColumnNames(existsBodyForColumns(x.Subquery), dst)
+		return collectSublinkBodyNames(existsBodyForColumns(x.Subquery), dst)
 	case *parser.SubqueryExpr:
-		return collectStmtColumnNames(scalarBodyForColumns(x.Inner), dst)
+		return collectSublinkBodyNames(scalarBodyForColumns(x.Inner), dst)
 	default:
 		// `StarExpr`, `IndirectionStar`, `RowExpr`, the array forms, and any
 		// node added after this file was written. Declining is the only answer
@@ -755,7 +1119,7 @@ func existsBodyForColumns(sub *parser.SelectStmt) *parser.SelectStmt {
 
 // neededBareStarOnlyKey marks a needed-column set published while
 // neededColsKnown is false: the statement's set is untrustworthy only because
-// of bare `*` targets, and the map holds every OTHER column name it reads
+// of its `*` and `t.*` targets, and the map holds every OTHER column name it reads
 // (system columns included). A consumer that can stand in for the star with
 // a relation's own full column list — a partition child rel's bare scan
 // (childNeededColumns, M0148-0001c3a10 slice 7) — may use it; every other
@@ -763,14 +1127,15 @@ func existsBodyForColumns(sub *parser.SelectStmt) *parser.SelectStmt {
 const neededBareStarOnlyKey = "\x00barestaronly"
 
 // addBareStarOnlyNeededColumns publishes the bare-star-only set: when the
-// needed set is unknown, the walk is retried with the statement's bare `*`
-// targets dropped (scalarBodyForColumns) and over every pulled-up body; only
+// needed set is unknown, the walk is retried with the statement's `*` and `t.*`
+// targets dropped and over every pulled-up body; only
 // when all of that walks is the set published, under neededBareStarOnlyKey.
 func addBareStarOnlyNeededColumns(ctx *resolveContext, s *parser.SelectStmt) {
 	if ctx == nil || ctx.neededColsKnown || s == nil {
 		return
 	}
-	stripped := scalarBodyForColumns(s)
+	// `t.*` has no other columns than `*`; one of an outer query reads none here.
+	stripped := withoutStarTargets(s, true)
 	if stripped == s {
 		return
 	}
@@ -779,10 +1144,11 @@ func addBareStarOnlyNeededColumns(ctx *resolveContext, s *parser.SelectStmt) {
 		return
 	}
 	for _, r := range ctx.pulledDerived {
-		if !collectStmtColumnNames(r.body, m) {
+		if !collectPulledColumnNames(r, m, false) {
 			return
 		}
 	}
+	ctx.rtScope.addMarkerNames(m)
 	m[neededBareStarOnlyKey] = true
 	ctx.neededCols = m
 }
@@ -799,12 +1165,17 @@ func addBareStarOnlyNeededColumns(ctx *resolveContext, s *parser.SelectStmt) {
 // qualified star (`t.*`) may name an outer relation and is still walked —
 // which declines.
 func scalarBodyForColumns(sub *parser.SelectStmt) *parser.SelectStmt {
+	return withoutStarTargets(sub, false)
+}
+
+// withoutStarTargets is sub without its `*` targets, and without `t.*` if qualified.
+func withoutStarTargets(sub *parser.SelectStmt, qualified bool) *parser.SelectStmt {
 	if sub == nil || len(sub.Targets) == 0 {
 		return sub
 	}
 	keep := make([]parser.ResTarget, 0, len(sub.Targets))
 	for _, t := range sub.Targets {
-		if st, ok := t.Expr.(*parser.StarExpr); ok && st.Schema == "" && st.Table == "" {
+		if st, ok := t.Expr.(*parser.StarExpr); ok && (qualified || st.Schema == "" && st.Table == "") {
 			continue
 		}
 		keep = append(keep, t)

@@ -5,7 +5,9 @@
 package activity
 
 import (
+	"context"
 	"fmt"
+	"runtime/pprof"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -19,6 +21,10 @@ import (
 // BackgroundWorkerSlots is the number of extra slots reserved beyond the
 // regular-backend range for system background workers (WAL writer, etc.).
 const BackgroundWorkerSlots = 16
+
+// LogicalWorkerSlots is the number of slots for logical replication workers,
+// which come after those of the system background workers.
+const LogicalWorkerSlots = 256
 
 // Background worker slot indices (relative to bgBase).
 const (
@@ -35,7 +41,9 @@ const (
 	// WalReceiverIdx is the standby's walreceiver, held while it streams.
 	// M0149-0078f.
 	WalReceiverIdx = 6
-	// Indices 7–15 available for future workers.
+	// StartupIdx is the standby's startup process, held while it replays.
+	StartupIdx = 7
+	// Indices 8–15 available for future workers.
 )
 
 // activitySlot is a 64-byte cache-line-aligned per-backend state block.
@@ -172,6 +180,9 @@ type ActivityRegistry struct {
 	nReg   int            // number of regular backend slots
 	bgBase int32          // first background-worker slot index
 
+	// logicalMu guards the choice of a free logical replication worker slot.
+	logicalMu sync.Mutex
+
 	// pid → procNum mapping; updated only at Register / Unregister (rare).
 	// Hot-path WaitEventStart callers that already hold procNum bypass this.
 	pidMu  sync.RWMutex
@@ -182,16 +193,12 @@ type ActivityRegistry struct {
 	// runtimeshim.Nanotime() readings — monotonic since the
 	// runtime started, which is ~10× cheaper than time.Now() on the
 	// per-frame WaitEvent path. Snapshot() converts each stored
-	// reading to a wall-clock nanos value via wallEpoch + (mono - monoEpoch)
+	// reading to a wall-clock nanos value via wallOffset + mono
 	// for wire-format output (pg_stat_activity expects wall-clock
 	// timestamps).
 	//
-	// The two epochs are captured atomically-as-possible in
-	// NewActivityRegistry. Sub-microsecond skew between the two reads
-	// is acceptable: pg_stat_activity timestamps are intended for
-	// human consumption at second/millisecond resolution.
-	monoEpoch int64
-	wallEpoch int64
+	// wallOffset follows the wall clock (see followClock).
+	wallOffset atomic.Int64
 
 	// trackIOTimingFastPath gates LookupTrackedGoroutine's expensive
 	// goroutine-map lookup. It starts false (matching track_io_timing's
@@ -208,20 +215,23 @@ type ActivityRegistry struct {
 // regular backends plus BackgroundWorkerSlots for system background workers.
 // nRegular should equal mvcc.DefaultProcArraySize (1024).
 func NewActivityRegistry(nRegular int) *ActivityRegistry {
-	total := nRegular + BackgroundWorkerSlots
-	// Capture the mono↔wall epoch as tightly as possible. Any skew
-	// between the two reads (typically tens of nanoseconds) shifts
-	// every subsequent Snapshot timestamp by the same constant
-	// amount — irrelevant for pg_stat_activity consumers.
-	monoEpoch := runtimeshim.Nanotime()
-	wallEpoch := time.Now().UnixNano()
-	return &ActivityRegistry{
-		slots:     make([]activitySlot, total),
-		nReg:      nRegular,
-		bgBase:    int32(nRegular),
-		pidMap:    make(map[string]int32),
-		monoEpoch: monoEpoch,
-		wallEpoch: wallEpoch,
+	total := nRegular + BackgroundWorkerSlots + LogicalWorkerSlots
+	r := &ActivityRegistry{
+		slots:  make([]activitySlot, total),
+		nReg:   nRegular,
+		bgBase: int32(nRegular),
+		pidMap: make(map[string]int32),
+	}
+	r.followClock(time.Now().UnixNano(), runtimeshim.Nanotime())
+	return r
+}
+
+// followClock sets the difference between the clocks, both read now, anew when the
+// wall clock was set. A smaller deviation is kept, so that the same start time is
+// the same in every snapshot.
+func (r *ActivityRegistry) followClock(wall, mono int64) {
+	if d := wall - mono; max(d-r.wallOffset.Load(), r.wallOffset.Load()-d) > int64(time.Millisecond) {
+		r.wallOffset.Store(d)
 	}
 }
 
@@ -247,6 +257,22 @@ func (r *ActivityRegistry) ReleaseBackground(idx int, pid string) {
 	delete(r.pidMap, pid)
 	r.pidMu.Unlock()
 }
+
+// RegisterLogicalWorker claims a free logical replication worker slot and
+// returns its procNum, or false when there is none. Unregister releases it.
+func (r *ActivityRegistry) RegisterLogicalWorker(b *Backend) (int32, bool) {
+	r.logicalMu.Lock()
+	defer r.logicalMu.Unlock()
+	for i := int(r.logicalBase()); i < len(r.slots); i++ {
+		if r.slots[i].cold.Load() == nil {
+			r.RegisterAt(int32(i), b)
+			return int32(i), true
+		}
+	}
+	return 0, false
+}
+
+func (r *ActivityRegistry) logicalBase() int32 { return r.bgBase + BackgroundWorkerSlots }
 
 // ——— Regular backend lifecycle ——————————————————————————————————————————
 
@@ -457,6 +483,7 @@ func (r *ActivityRegistry) GetBackendTypeByPID(pid string) string {
 // Snapshot returns a point-in-time copy of all active backend records.
 // WaitEventType and WaitEvent are now populated from the atomic hot-path state.
 func (r *ActivityRegistry) Snapshot() []Backend {
+	r.followClock(time.Now().UnixNano(), runtimeshim.Nanotime())
 	out := make([]Backend, 0, 32)
 	for i := range r.slots {
 		s := &r.slots[i]
@@ -513,9 +540,12 @@ func (r *ActivityRegistry) Snapshot() []Backend {
 // self-excluding cousin CountOtherDBBackends (used by DROP DATABASE).
 // O(len(slots)); intended for connect-time use (once per TCP connection),
 // not the per-frame WaitEvent hot path. M0119-0006 (AC-002 residual #2).
+//
+// Logical replication workers are not counted: they are no connections for
+// datconnlimit, and a database with a subscription is not dropped anyway.
 func (r *ActivityRegistry) CountByDatName(name string) int32 {
 	var n int32
-	for i := range r.slots {
+	for i := range r.slots[:r.logicalBase()] {
 		if c := r.slots[i].cold.Load(); c != nil && c.DatName == name {
 			n++
 		}
@@ -531,7 +561,7 @@ func (r *ActivityRegistry) monoToWall(mono int64) int64 {
 	if mono == 0 {
 		return 0
 	}
-	return r.wallEpoch + (mono - r.monoEpoch)
+	return r.wallOffset.Load() + mono
 }
 
 // ——— Internal helpers ——————————————————————————————————————————————————
@@ -935,10 +965,35 @@ func SetCurrentGoroutine(reg *ActivityRegistry, procNum int32) {
 	goroutineActivityMu.Lock()
 	goroutineActivityMap[id] = goroutineActivityEntry{reg: reg, procNum: procNum}
 	goroutineActivityMu.Unlock()
+	if _, backend := gls.BackendID(); !backend && reg == globalRegistry.Load() {
+		gls.SetWorkerID(procNum) // so that the map is not needed
+	}
+}
+
+// SwapCurrentGoroutine is SetCurrentGoroutine for a while: restore puts back
+// what the goroutine had.
+func SwapCurrentGoroutine(reg *ActivityRegistry, procNum int32) (restore func()) {
+	id := goroutineID()
+	goroutineActivityMu.Lock()
+	defer goroutineActivityMu.Unlock()
+	old, had := goroutineActivityMap[id]
+	goroutineActivityMap[id] = goroutineActivityEntry{reg: reg, procNum: procNum}
+	return func() {
+		goroutineActivityMu.Lock()
+		defer goroutineActivityMu.Unlock()
+		if had {
+			goroutineActivityMap[id] = old
+		} else {
+			delete(goroutineActivityMap, id)
+		}
+	}
 }
 
 // ClearCurrentGoroutine removes the calling goroutine's entry.
 func ClearCurrentGoroutine() {
+	if _, worker := gls.WorkerID(); worker {
+		pprof.SetGoroutineLabels(context.Background())
+	}
 	id := goroutineID()
 	goroutineActivityMu.Lock()
 	delete(goroutineActivityMap, id)
@@ -971,6 +1026,9 @@ func LookupByBackendID() (*ActivityRegistry, int32, bool) {
 		return nil, 0, false
 	}
 	procNum, ok := gls.BackendID()
+	if !ok {
+		procNum, ok = gls.WorkerID()
+	}
 	if !ok {
 		return nil, 0, false
 	}

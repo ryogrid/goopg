@@ -12,7 +12,7 @@ import (
 // client that drops its connection with an explicit transaction still open
 // must have that transaction rolled back on teardown, so its XID is released
 // from the ProcArray. Otherwise every concurrent backend blocked in
-// WaitForXID on that XID (via epqWait during UPDATE contention) hangs forever.
+// WaitForXID on that XID (via waitForRowHolder during UPDATE contention) hangs forever.
 //
 // The test mirrors a client that ran BEGIN + a write (in-progress XID) and
 // then disconnected without COMMIT/ROLLBACK: after rollbackOpenTxnOnTeardown

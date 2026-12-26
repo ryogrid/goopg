@@ -1,0 +1,106 @@
+-- ANY and ALL with an array on the left.
+create table ta (a int[], t text[], i int);
+CREATE TABLE
+insert into ta values ('{1,2}', '{x}', 1);
+INSERT 0 1
+select a = any('{1}') from ta;
+ERROR:  could not find array type for data type integer[]
+LINE 1: select a = any('{1}') from ta;
+                 ^
+select a = any(null) from ta;
+ERROR:  could not find array type for data type integer[]
+LINE 1: select a = any(null) from ta;
+                 ^
+select a = any(array[1,2]) from ta;
+ERROR:  operator does not exist: integer[] = integer
+LINE 1: select a = any(array[1,2]) from ta;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select a = any(array[array[1,2]]) from ta;
+ERROR:  operator does not exist: integer[] = integer
+LINE 1: select a = any(array[array[1,2]]) from ta;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select a = all('{{1,2}}') from ta;
+ERROR:  could not find array type for data type integer[]
+LINE 1: select a = all('{{1,2}}') from ta;
+                 ^
+select t = any('{x}') from ta;
+ERROR:  could not find array type for data type text[]
+LINE 1: select t = any('{x}') from ta;
+                 ^
+select i = any('{1}') from ta;
+ ?column? 
+----------
+ t
+(1 row)
+
+select 1 = any(array['1','2']);
+ERROR:  operator does not exist: integer = text
+LINE 1: select 1 = any(array['1','2']);
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select array[1] = any('{1}');
+ERROR:  could not find array type for data type integer[]
+LINE 1: select array[1] = any('{1}');
+                        ^
+select array[1,2] <> all('{1}');
+ERROR:  could not find array type for data type integer[]
+LINE 1: select array[1,2] <> all('{1}');
+                          ^
+select '{1}'::int[] = any('{1}'::text[]);
+ERROR:  operator does not exist: integer[] = text
+LINE 1: select '{1}'::int[] = any('{1}'::text[]);
+                            ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select i = any(1) from ta;
+ERROR:  op ANY/ALL (array) requires array on right side
+LINE 1: select i = any(1) from ta;
+                 ^
+select i = any(t) from ta;
+ERROR:  operator does not exist: integer = text
+LINE 1: select i = any(t) from ta;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 'x' = any(t) from ta;
+ ?column? 
+----------
+ t
+(1 row)
+
+select '{1}' = any('{1}');
+ ?column? 
+----------
+ f
+(1 row)
+
+select a = any(a) from ta;
+ERROR:  operator does not exist: integer[] = integer
+LINE 1: select a = any(a) from ta;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+prepare p1 as select a = any($1) from ta;
+ERROR:  could not find array type for data type integer[]
+LINE 1: prepare p1 as select a = any($1) from ta;
+                               ^
+prepare p2(int[]) as select a = any($1) from ta;
+ERROR:  operator does not exist: integer[] = integer
+LINE 1: prepare p2(int[]) as select a = any($1) from ta;
+                                      ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 'foo' like any (array['%a', '%o']), 'foo' not like all (array['%a']), 'foo' ilike any ('{F%}'), 'foo' ~ any (array['^f']);
+ ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------
+ t        | t        | t        | t
+(1 row)
+
+select i like any (array['1']) from ta;
+ERROR:  operator does not exist: integer ~~ text
+LINE 1: select i like any (array['1']) from ta;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select i = any (array['1', '2']::int[]), i = any (array[1.5, 2]::int[]), i::text = any (array[1]::text[]), a = any (array['1']::int[]) from ta;
+ERROR:  operator does not exist: integer[] = integer
+LINE 1: ..., 2]::int[]), i::text = any (array[1]::text[]), a = any (arr...
+                                                             ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.

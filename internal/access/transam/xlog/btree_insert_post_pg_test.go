@@ -1,6 +1,7 @@
 package xlog
 
 import (
+	"bytes"
 	"encoding/binary"
 	"strings"
 	"testing"
@@ -13,8 +14,7 @@ import (
 //
 // The leaf insert whose heap TID fell INSIDE an existing posting list, so the
 // primary split that posting to make room (nbtinsert.c `_bt_insertonpg`,
-// postingoff > 0). goopg never emits it — its own duplicate-key inserts APPEND
-// to a posting — so before this slice it fell into RM_BTREE's `default:` arm
+// postingoff > 0). goopg did not emit it then, so before this slice it fell into RM_BTREE's `default:` arm
 // and, since S16.3, REFUSED the start unless every mutated block carried a
 // full-page image. Deduplication is on by default in every real PG index whose
 // opclass allows it, so this opcode is ordinary traffic in a real crash tail,
@@ -64,6 +64,19 @@ func buildBtreeInsertPostPG(t *testing.T, rel storage.RelFileNode, blk storage.B
 		t.Fatalf("assembleXLogRecord: %v", err)
 	}
 	return framePGAssembled(RmgrBtree, xlogBtreeInsertPost, 0, body)
+}
+
+// TestEncodeBtreeInsertPostPG: goopg's own record is PostgreSQL's.
+func TestEncodeBtreeInsertPostPG(t *testing.T) {
+	rel := storage.RelFileNode{DBOid: 1, RelOid: 5201, Fork: storage.MainFork}
+	item := nbtree.PGBTItemRaw([]byte("dup"), tid(7, 25))
+	got, err := EncodeBtreeInsertPG(rel, 3, 2, 2, item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := buildBtreeInsertPostPG(t, rel, 3, 2, 2, item); !bytes.Equal(got, want) {
+		t.Errorf("got  %x\nwant %x", got, want)
+	}
 }
 
 func tid(block storage.BlockNumber, off uint16) storage.ItemPointer {

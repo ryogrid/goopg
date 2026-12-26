@@ -2,7 +2,7 @@ package optimizer
 
 import (
 	"fmt"
-	"strings"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -61,18 +61,19 @@ func (c *FdwRelContext) joinClauses() []FdwJoinClause {
 	nullable := false
 	// The conditions of an outer or anti join make no equivalence class, and
 	// they cannot move into the side whose rows it keeps.
-	var outerJoined, kept RelSet
+	var kept RelSet
+	var outerSides []RelSet
 	for _, sj := range s.joinInfoList {
 		if sj.Jointype == parser.JoinSemi {
 			continue
 		}
-		outerJoined |= sj.SynRighthand
+		outerSides = append(outerSides, sj.SynRighthand)
 		if relsSubset(c.Rel.Relids, sj.SynLefthand) {
 			kept |= sj.SynRighthand
 		}
 		if sj.Jointype == parser.JoinFull {
 			nullable, kept = true, kept|sj.SynLefthand|sj.SynRighthand
-			outerJoined |= sj.SynLefthand
+			outerSides = append(outerSides, sj.SynLefthand)
 		} else if sj.Jointype != parser.JoinAnti && relsSubset(c.Rel.Relids, sj.SynRighthand) {
 			nullable = true
 		}
@@ -88,8 +89,12 @@ func (c *FdwRelContext) joinClauses() []FdwJoinClause {
 		if nullable && c.keyOf(ri) == nil {
 			continue
 		}
+		// A condition between tables of the same side is one of an inner join.
+		crosses := slices.ContainsFunc(outerSides, func(side RelSet) bool {
+			return relsOverlap(ri.relids, side) && !relsSubset(ri.relids, side)
+		})
 		jc := FdwJoinClause{Expr: ri.clause, Outer: ri.relids &^ c.Rel.Relids,
-			Implied: ri.isEquijoin && !relsOverlap(ri.relids, outerJoined), ri: ri, class: ri.ecID}
+			Implied: ri.isEquijoin && !crosses, ri: ri, class: ri.ecID}
 		if ri.ecID == noEquivClass {
 			jc.class = -2 - i // goopg makes no class if the types' names differ
 		}
@@ -106,10 +111,10 @@ func (c *FdwRelContext) joinClauses() []FdwJoinClause {
 }
 
 // canBindOuter reports whether the scan's own expressions still mean the same
-// below one more level of outer rows (deepenOuterRefs).
+// below one more level of outer rows (raiseOuterRefs).
 func (c *FdwRelContext) canBindOuter() bool {
 	for _, q := range c.Restrict {
-		if exprHasSublinkPlan(q) {
+		if _, ok := raiseOuterRefs(q); !ok {
 			return false
 		}
 	}
@@ -130,7 +135,7 @@ func (c *FdwRelContext) isConstant(column int) bool {
 					vars = true
 				}
 			})
-			if cr, ok := side[0].(*ColumnRef); ok && cr.Index == column && known && !vars {
+			if cr, ok := BelowComparedCast(side[0]).(*ColumnRef); ok && cr.Index == column && known && !vars {
 				return true
 			}
 		}
@@ -149,7 +154,7 @@ func (c *FdwRelContext) keyOf(ri *restrictInfo) *ColumnRef {
 	} else if ri.rightRelids == c.Rel.Relids {
 		key = ri.rightKey
 	}
-	cr, _ := key.(*ColumnRef)
+	cr, _ := BelowComparedCast(key).(*ColumnRef)
 	return cr
 }
 
@@ -232,7 +237,7 @@ func (s *searchCtx) indexedKey(ri *restrictInfo, rel RelSet) bool {
 	if ri.leftRelids != rel {
 		key = ri.rightKey
 	}
-	cr, ok := key.(*ColumnRef)
+	cr, ok := BelowComparedCast(key).(*ColumnRef)
 	if !ok {
 		return false
 	}
@@ -243,7 +248,7 @@ func (s *searchCtx) indexedKey(ri *restrictInfo, rel RelSet) bool {
 		}
 		for _, idx := range plannerIndexes(s.cat, tbl) {
 			for _, col := range idx.Columns {
-				if strings.EqualFold(col, cr.Name) {
+				if col == cr.Name {
 					return true
 				}
 			}
@@ -254,13 +259,15 @@ func (s *searchCtx) indexedKey(ri *restrictInfo, rel RelSet) bool {
 
 // MergeKeys returns the ascending orders by one key that a merge join of the
 // relation could use (get_useful_ecs_for_relation), except the one the query
-// asks for.
-func (c *FdwRelContext) MergeKeys() []PathKey {
+// asks for. outer has those that only clauses of outer joins need: PostgreSQL
+// takes these also if the key has one value. sorted is the member of the class of
+// each key to sort by, the first one that ships accepts (find_em_for_rel).
+func (c *FdwRelContext) MergeKeys(ships func(PathKey) bool) (keys, sorted []PathKey, outer []bool) {
 	s := c.search
 	if s == nil || s.clauses == nil {
-		return nil
+		return nil, nil, nil
 	}
-	var out []PathKey
+	out := keys
 	classes := map[int]bool{}
 	known := func(e Expr) bool {
 		for _, k := range out {
@@ -272,8 +279,11 @@ func (c *FdwRelContext) MergeKeys() []PathKey {
 	}
 	if len(c.QueryPathkeys) == 1 {
 		for _, ri := range s.clauses.all {
-			if ri != nil && ri.isEquijoin && ri.ecID != noEquivClass &&
-				(exprEqual(ri.leftKey, c.QueryPathkeys[0].Expr) || exprEqual(ri.rightKey, c.QueryPathkeys[0].Expr)) {
+			if ri == nil || !ri.isEquijoin || ri.ecID == noEquivClass {
+				continue
+			}
+			left, right := ri.mergeKeys()
+			if exprEqual(left, c.QueryPathkeys[0].Expr) || exprEqual(right, c.QueryPathkeys[0].Expr) {
 				classes[ri.ecID] = true
 			}
 		}
@@ -282,9 +292,9 @@ func (c *FdwRelContext) MergeKeys() []PathKey {
 		if ri == nil || !ri.isEquijoin || ri.subplanKey || ri.ecID != noEquivClass && classes[ri.ecID] {
 			continue
 		}
-		key := ri.leftKey
+		key, right := ri.mergeKeys()
 		if !relsSubset(ri.leftRelids, c.Rel.Relids) || relsOverlap(ri.rightRelids, c.Rel.Relids) {
-			key = ri.rightKey
+			key = right
 			if !relsSubset(ri.rightRelids, c.Rel.Relids) || relsOverlap(ri.leftRelids, c.Rel.Relids) {
 				continue
 			}
@@ -294,9 +304,39 @@ func (c *FdwRelContext) MergeKeys() []PathKey {
 		}
 		if !known(key) && !(len(c.QueryPathkeys) == 1 && exprEqual(key, c.QueryPathkeys[0].Expr)) {
 			out = append(out, PathKey{Expr: key, SortAsc: true})
+			outer = append(outer, ri.ecID == noEquivClass)
 		}
 	}
-	return out
+	// `a LEFT JOIN b ON … AND a.x = 1`: a.x has a class of its own there.
+	for _, ri := range s.clauses.all {
+		if eq, ok := ri.clause.(*BinaryOp); ok && ri.ojHeld && eq.Op == parser.OpEq && relsOverlap(ri.relids, c.Rel.Relids) {
+			for _, side := range [][2]Expr{{eq.Left, eq.Right}, {eq.Right, eq.Left}} {
+				rels, ok := relidsOfExpr(side[0], s.itemSpans)
+				none, constant := relidsOfExpr(side[1], s.itemSpans)
+				if key := orderedAs(side[0]); ok && constant && none == 0 && rels != 0 && relsSubset(rels, c.Rel.Relids) && !known(key) {
+					out, outer = append(out, PathKey{Expr: key, SortAsc: true}), append(outer, false)
+				}
+			}
+		}
+	}
+	for _, k := range s.outsideKeys {
+		if relsSubset(k.relids, c.Rel.Relids) && !known(k.expr) && !(len(c.QueryPathkeys) == 1 && exprEqual(k.expr, c.QueryPathkeys[0].Expr)) {
+			out, outer = append(out, PathKey{Expr: k.expr, SortAsc: true}), append(outer, true)
+		}
+	}
+	sorted = slices.Clone(out)
+	u := s.pathkeyUsefulnessFor(c.Rel.Relids)
+	for i := range sorted {
+		takes := func(e Expr) bool {
+			k := sorted[i]
+			k.Expr = e
+			return ships(k)
+		}
+		if m := s.firstMemberIn(u, sorted[i].Expr, c.Rel.Relids, takes); m != nil {
+			sorted[i].Expr = m
+		}
+	}
+	return out, sorted, outer
 }
 
 // JoinSelectivity is clauselist_selectivity for join clauses.
@@ -332,30 +372,36 @@ func createNestLoopForeignPlan(p *Path, innerPath *Path) (Node, outputLayout) {
 	}
 	in := joinInputsFor(p, kind, outerPath, innerPath)
 	outerLay := in.lay[:len(in.outer.Output())]
-	bindForeignParams(in.inner, innerPath.Rel, outerLay)
+	bindForeignParams(in.inner, innerPath.Rel, outerLay, 1)
 	return &Join{
-		pos:       in.outer.Pos(),
-		Type:      jt,
-		Algo:      JoinAlgoNestedLoop,
-		Lateral:   true,
-		Left:      in.outer,
-		Right:     in.inner,
-		Predicate: in.joinPredicate(kind, nil, p.Residual, p.ecClausesLast()),
-		schema:    in.publishedSchema(jt),
-		SJInfo:    p.SJInfo,
+		pos:         in.outer.Pos(),
+		Type:        jt,
+		Algo:        JoinAlgoNestedLoop,
+		Lateral:     true,
+		Left:        in.outer,
+		Right:       in.inner,
+		Predicate:   in.joinPredicate(kind, nil, p.Residual, p.Jointype),
+		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
+		schema:      in.publishedSchema(jt),
+		SJInfo:      p.SJInfo,
 	}, in.publishedLayout(jt)
 }
 
 // bindForeignParams rewrites the expressions of a parameterized scan that
 // createForeignScanPlan just built. In them the columns of the join search are
 // still the original ones, and those of the relation in LocalQuals are the
-// scan's.
-func bindForeignParams(n Node, rel *RelOptInfo, outerLay outputLayout) {
+// scan's. level is 1, or nestLoopParamLevel for a scan that moveBelowParamLoop
+// still has to see.
+func bindForeignParams(n Node, rel *RelOptInfo, outerLay outputLayout, level int) {
+	if pr, isProject := n.(*Project); isProject { // createAppendMemberPlan
+		n = pr.Child
+	}
 	scan, ok := n.(*ForeignScan)
 	if f, isFilter := n.(*Filter); isFilter {
 		scan, ok = f.Child.(*ForeignScan)
 		if ok {
-			f.Predicate = bindOuterRow(f.Predicate, len(scan.schema), outerLay)
+			f.Predicate = bindOuterRow(f.Predicate, len(scan.schema), outerLay, level)
 		}
 	}
 	if !ok {
@@ -364,12 +410,12 @@ func bindForeignParams(n Node, rel *RelOptInfo, outerLay outputLayout) {
 	// FdwExprs are values for the remote server: no column of the relation.
 	exprs := make([]Expr, len(scan.FdwExprs))
 	for i, e := range scan.FdwExprs {
-		exprs[i] = bindOuterRow(e, 0, outerLay)
+		exprs[i] = bindOuterRow(e, 0, outerLay, level)
 	}
 	scan.FdwExprs = exprs
 	recheck := make([]Expr, len(scan.recheck))
 	for i, e := range scan.recheck {
-		recheck[i] = bindOuterRow(e, len(scan.schema), outerLay)
+		recheck[i] = bindOuterRow(e, len(scan.schema), outerLay, level)
 	}
 	scan.recheck = recheck
 }
@@ -377,9 +423,12 @@ func bindForeignParams(n Node, rel *RelOptInfo, outerLay outputLayout) {
 // bindOuterRow makes the columns from index own on, which are own more than
 // their coordinate in the join search, references to the outer row, and moves
 // the outer references that are there already one level out.
-func bindOuterRow(e Expr, own int, outerLay outputLayout) Expr {
+func bindOuterRow(e Expr, own int, outerLay outputLayout, level int) Expr {
 	index := outerLay.bindingIndex()
-	out, ok := deepenOuterRefs(e)
+	out, ok := e, true
+	if level == 1 {
+		out, ok = raiseOuterRefs(e)
+	}
 	if ok {
 		out, ok = cloneExprRefs(out, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
 			cr, isCol := n.(*ColumnRef)
@@ -390,7 +439,7 @@ func bindOuterRow(e Expr, own int, outerLay outputLayout) Expr {
 			if !found {
 				panic(fmt.Sprintf("createPlan: column %s is not in the outer row of a foreign scan", cr.Name))
 			}
-			return &OuterColumnRef{pos: cr.Pos(), Level: 1, Index: at,
+			return &OuterColumnRef{pos: cr.Pos(), Level: level, Index: at,
 				Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx}
 		}})
 	}

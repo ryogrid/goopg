@@ -1,0 +1,254 @@
+-- the right to execute a function that is inlined
+create table tr (id int, a int); insert into tr select g, g from generate_series(1, 4) g; grant select on tr to public;
+CREATE TABLE
+INSERT 0 4
+GRANT
+create function sec(int) returns int language sql immutable as 'select $1 + 1000';
+CREATE FUNCTION
+create view vsec as select sec(a) s from tr; grant select on vsec to public;
+CREATE VIEW
+GRANT
+create function psec() returns bigint language plpgsql as 'begin return (select sum(sec(a)) from tr); end';
+CREATE FUNCTION
+create function dsec() returns bigint language sql security definer as 'select sum(sec(a)) from tr';
+CREATE FUNCTION
+revoke execute on function sec(int) from public;
+REVOKE
+create role rl_a; create role rl_b;
+CREATE ROLE
+CREATE ROLE
+grant execute on function sec(int) to rl_a;
+GRANT
+prepare p as select sum(sec(a)) from tr;
+PREPARE
+execute p; execute p; execute p; execute p; execute p; execute p; execute p;
+ sum  
+------
+ 4010
+(1 row)
+
+ sum  
+------
+ 4010
+(1 row)
+
+ sum  
+------
+ 4010
+(1 row)
+
+ sum  
+------
+ 4010
+(1 row)
+
+ sum  
+------
+ 4010
+(1 row)
+
+ sum  
+------
+ 4010
+(1 row)
+
+ sum  
+------
+ 4010
+(1 row)
+
+select sum(sec(a)) from tr; select sum(sec(a)) from tr; select sum(sec(a)) from tr;
+ sum  
+------
+ 4010
+(1 row)
+
+ sum  
+------
+ 4010
+(1 row)
+
+ sum  
+------
+ 4010
+(1 row)
+
+select sum(sec(a)) from tr \bind \g
+ sum  
+------
+ 4010
+(1 row)
+
+select sum(sec(a)) from tr \bind \g
+ sum  
+------
+ 4010
+(1 row)
+
+select sum(sec(a)) from tr \parse n1
+
+\bind_named n1 \g
+ sum  
+------
+ 4010
+(1 row)
+
+select sum(s) from vsec; select sum(s) from vsec;
+ sum  
+------
+ 4010
+(1 row)
+
+ sum  
+------
+ 4010
+(1 row)
+
+select psec(); select psec(); select dsec();
+ psec 
+------
+ 4010
+(1 row)
+
+ psec 
+------
+ 4010
+(1 row)
+
+ dsec 
+------
+ 4010
+(1 row)
+
+set role rl_a;
+SET
+execute p;
+ sum  
+------
+ 4010
+(1 row)
+
+select sum(sec(a)) from tr;
+ sum  
+------
+ 4010
+(1 row)
+
+select sum(sec(a)) from tr \bind \g
+ sum  
+------
+ 4010
+(1 row)
+
+\bind_named n1 \g
+ sum  
+------
+ 4010
+(1 row)
+
+select sum(s) from vsec; select dsec();
+ sum  
+------
+ 4010
+(1 row)
+
+ dsec 
+------
+ 4010
+(1 row)
+
+set role rl_b;
+SET
+select sum(sec(a)) from tr;
+ERROR:  permission denied for function sec
+select sum(sec(a)) from tr \bind \g
+ERROR:  permission denied for function sec
+select sum(s) from vsec; select dsec();
+ERROR:  permission denied for function sec
+ dsec 
+------
+ 4010
+(1 row)
+
+select sec(1);
+ERROR:  permission denied for function sec
+reset role;
+RESET
+revoke execute on function sec(int) from rl_a;
+REVOKE
+set role rl_a;
+SET
+select sum(sec(a)) from tr;
+ERROR:  permission denied for function sec
+select sum(sec(a)) from tr \bind \g
+ERROR:  permission denied for function sec
+select sum(s) from vsec; select dsec();
+ERROR:  permission denied for function sec
+ dsec 
+------
+ 4010
+(1 row)
+
+reset role;
+RESET
+select sum(sec(a)) from tr; execute p; select psec();
+ sum  
+------
+ 4010
+(1 row)
+
+ sum  
+------
+ 4010
+(1 row)
+
+ psec 
+------
+ 4010
+(1 row)
+
+create or replace function sec(int) returns int language sql immutable as 'select $1 + 1';
+CREATE FUNCTION
+select sum(sec(a)) from tr; execute p; select psec(); select sum(s) from vsec;
+ sum 
+-----
+  14
+(1 row)
+
+ sum 
+-----
+  14
+(1 row)
+
+ psec 
+------
+   14
+(1 row)
+
+ sum 
+-----
+  14
+(1 row)
+
+\bind_named n1 \g
+ sum 
+-----
+  14
+(1 row)
+
+alter function sec(int) security definer;
+ALTER FUNCTION
+execute p;
+ sum 
+-----
+  14
+(1 row)
+
+drop view vsec; drop function sec(int);
+DROP VIEW
+DROP FUNCTION
+execute p;
+ERROR:  function sec(integer) does not exist
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+drop role rl_a, rl_b;
+DROP ROLE

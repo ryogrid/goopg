@@ -245,7 +245,7 @@ SELECT * FROM apt WHERE a % 100 = 7 ORDER BY a;
 SELECT b, count(*), sum(a) FROM apt GROUP BY b ORDER BY b;
 SELECT count(*) FROM (SELECT * FROM apt LIMIT 60) s;
 SELECT loc.id, (SELECT count(*) FROM apt WHERE a < loc.id * 40) FROM loc ORDER BY 1 LIMIT 3;
-UPDATE apt SET b = 'u' || a WHERE a IN (1, 501) RETURNING *;
+WITH u AS (UPDATE apt SET b = 'u' || a WHERE a IN (1, 501) RETURNING *) SELECT * FROM u ORDER BY a;
 INSERT INTO apt VALUES (490, 'new1'), (990, 'new2') RETURNING *;
 DELETE FROM apt WHERE a IN (490, 990) RETURNING *;
 # password

@@ -8,7 +8,6 @@ package executor
 
 import (
 	"math"
-	"strings"
 
 	"github.com/goopg/goopg/internal/optimizer"
 )
@@ -194,7 +193,7 @@ func (o *generateSeriesOp) emit(val Datum) TupleSlot {
 }
 
 func seriesIsInteger(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "numeric", "timestamp", "timestamptz":
 		return false
 	}
@@ -249,7 +248,7 @@ func seriesFiniteNumeric(d Datum, what string, ctx *Context) (Datum, error) {
 func newDatumSeries(typeName string, args [4]Datum, hasStep, hasZone bool, ctx *Context) (*datumSeries, error) {
 	s := &datumSeries{}
 	var err error
-	if strings.EqualFold(typeName, "numeric") {
+	if typeName == "numeric" {
 		s.numeric = true
 		if s.current, err = seriesFiniteNumeric(args[0], "start value", ctx); err != nil {
 			return nil, err
@@ -273,7 +272,7 @@ func newDatumSeries(typeName string, args [4]Datum, hasStep, hasZone bool, ctx *
 		s.descending = sign < 0
 		return s, nil
 	}
-	target := strings.ToLower(typeName)
+	target := typeName
 	if s.current, err = evalCast(args[0], target, 0, ctx); err != nil {
 		return nil, err
 	}
@@ -378,22 +377,39 @@ func (o *generateSubscriptsOp) Next() (TupleSlot, error) {
 			o.done = true
 			return nil, EOF
 		}
-		elems := parseTextArray(arrDatum.StringValue())
-		n := int64(len(elems))
+		dim := NewIntDatum(1)
+		if o.plan.Dim != nil {
+			if dim, err = evalExpr(o.plan.Dim, nil, o.ctx); err != nil {
+				return nil, err
+			}
+		}
+		if dim.IsNull() {
+			o.done = true
+			return nil, EOF
+		}
+		lower, n, err := arrayDimension(arrDatum.StringValue(), dim.Int)
+		if err != nil {
+			return nil, err
+		}
 		reversed := false
 		if o.plan.Reversed != nil {
 			rv, rerr := evalExpr(o.plan.Reversed, nil, o.ctx)
-			if rerr == nil && rv.Kind == KindBool && rv.BoolValue() {
-				reversed = true
+			if rerr != nil {
+				return nil, rerr
 			}
+			if rv.IsNull() {
+				o.done = true
+				return nil, EOF
+			}
+			reversed = rv.Kind == KindBool && rv.BoolValue()
 		}
 		if reversed {
-			o.current = n
-			o.stop = 1
+			o.current = lower + n - 1
+			o.stop = lower
 			o.step = -1
 		} else {
-			o.current = 1
-			o.stop = n
+			o.current = lower
+			o.stop = lower + n - 1
 			o.step = 1
 		}
 		o.started = true

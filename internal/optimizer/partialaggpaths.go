@@ -264,7 +264,6 @@ func createPartialGroupingPaths(agg *Aggregate, workers int, leaderParticipates 
 	seed.ParallelSafe = true
 	seed.ParallelWorkers = workers
 
-	nAggs := len(agg.Aggs)
 	nGroupCols := len(agg.GroupExprs)
 	inWidth := aggInputPGWidth(child, agg)
 	strategy := agg.Strategy
@@ -279,8 +278,8 @@ func createPartialGroupingPaths(agg *Aggregate, workers int, leaderParticipates 
 
 	// ── the PARTIAL arm: create_agg_path(… AGGSPLIT_INITIAL_SERIAL …),
 	// planner.c:7606. Per-worker rows in, per-worker groups out.
-	partialCost := costAggClause(cp, strategy, perWorkerRows, seed.Cost.Startup, seed.Cost.Total,
-		nGroupCols, partialGroups, nAggs, inWidth, aggClauseCosts(cp, agg, aggSplitInitialSerial))
+	partialCost := costAggNode(cp, agg, strategy, perWorkerRows, seed.Cost.Startup, seed.Cost.Total,
+		nGroupCols, partialGroups, inWidth, aggClauseCosts(cp, agg, aggSplitInitialSerial))
 	partialPath := &Path{
 		Kind: PathAgg, AggStrategy: strategy, Agg: agg,
 		Rel: partialRel, Rows: partialGroups, Cost: partialCost,
@@ -320,8 +319,8 @@ func createPartialGroupingPaths(agg *Aggregate, workers int, leaderParticipates 
 	t.split = &Path{
 		Kind: PathAgg, AggStrategy: strategy, Agg: agg,
 		Rel: grouped, Rows: finalGroups,
-		Cost: costAggClause(cp, strategy, t.crossedRows, gatherAbove.Startup, gatherAbove.Total,
-			nGroupCols, finalGroups, nAggs, inWidth, aggClauseCosts(cp, agg, aggSplitFinalDeserial)),
+		Cost: costAggNode(cp, agg, strategy, t.crossedRows, gatherAbove.Startup, gatherAbove.Total,
+			nGroupCols, finalGroups, inWidth, aggClauseCosts(cp, agg, aggSplitFinalDeserial)),
 		Children: []*Path{gatherPath},
 	}
 	addPath(grouped, t.split, partialAggSplitProducer)
@@ -341,8 +340,8 @@ func createPartialGroupingPaths(agg *Aggregate, workers int, leaderParticipates 
 	t.noSplit = &Path{
 		Kind: PathAgg, AggStrategy: strategy, Agg: agg,
 		Rel: grouped, Rows: finalGroups,
-		Cost: costAggClause(cp, strategy, inputRows, nsGatherCost.Startup, nsGatherCost.Total,
-			nGroupCols, finalGroups, nAggs, inWidth, aggClauseCosts(cp, agg, aggSplitSimple)),
+		Cost: costAggNode(cp, agg, strategy, inputRows, nsGatherCost.Startup, nsGatherCost.Total,
+			nGroupCols, finalGroups, inWidth, aggClauseCosts(cp, agg, aggSplitSimple)),
 		Children: []*Path{nsGather},
 	}
 	addPath(grouped, t.noSplit, partialAggNoSplitProducer)

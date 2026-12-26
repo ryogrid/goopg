@@ -89,7 +89,7 @@ func TestPartialMergeJoinSite1OffersPreorderedShapes(t *testing.T) {
 	mergeTuplesFor, scanSelFor := pmjClosures(s, joinrel, outer, inner)
 	addPartialMergeJoinPath(s, joinrel, outer, inner, s.cp, parser.JoinInner, false,
 		[]PathKey{{Expr: col(1), SortAsc: true}}, []PathKey{{Expr: col(1), SortAsc: true}}, []PathKey{{Expr: col(2), SortAsc: true}},
-		keys, nil, mergeTuplesFor, scanSelFor, 0, nil)
+		keys, nil, nil, mergeTuplesFor, scanSelFor, 0, nil)
 
 	got := pmjPartials(joinrel.PartialPathlist)
 	if len(got) != 1 {
@@ -133,7 +133,7 @@ func TestPartialMergeJoinSite1SortsUnsortedOuterPerWorker(t *testing.T) {
 	mergeTuplesFor, scanSelFor := pmjClosures(s, joinrel, outer, inner)
 	addPartialMergeJoinPath(s, joinrel, outer, inner, s.cp, parser.JoinInner, false,
 		[]PathKey{{Expr: col(1), SortAsc: true}}, []PathKey{{Expr: col(1), SortAsc: true}}, []PathKey{{Expr: col(2), SortAsc: true}},
-		keys, nil, mergeTuplesFor, scanSelFor, 0, nil)
+		keys, nil, nil, mergeTuplesFor, scanSelFor, 0, nil)
 	got := pmjPartials(joinrel.PartialPathlist)
 	if len(got) != 1 {
 		t.Fatalf("unordered partial outer filed %d paths, want 1 over a per-worker Sort", len(got))
@@ -162,7 +162,7 @@ func TestPartialMergeJoinRefusesRightAndFull(t *testing.T) {
 		mergeTuplesFor, scanSelFor := pmjClosures(s, joinrel, outer, inner)
 		addPartialMergeJoinPath(s, joinrel, outer, inner, s.cp, jt, false,
 			[]PathKey{{Expr: col(1), SortAsc: true}}, []PathKey{{Expr: col(1), SortAsc: true}}, []PathKey{{Expr: col(2), SortAsc: true}},
-			keys, nil, mergeTuplesFor, scanSelFor, 0, nil)
+			keys, nil, nil, mergeTuplesFor, scanSelFor, 0, nil)
 		if got := pmjPartials(joinrel.PartialPathlist); len(got) != 0 {
 			t.Errorf("jointype %v filed %d partial merge paths, want none", jt, len(got))
 		}
@@ -229,7 +229,7 @@ func TestPartialMergeJoinRefusals(t *testing.T) {
 		ok := []PathKey{{Expr: col(1), SortAsc: true}}
 		ik := []PathKey{{Expr: col(2), SortAsc: true}}
 		addPartialMergeJoinPath(s, joinrel, outer, inner, s.cp, parser.JoinInner, false,
-			ok, ok, ik, keys, nil, mergeTuplesFor, scanSelFor, 0, nil)
+			ok, ok, ik, keys, nil, nil, mergeTuplesFor, scanSelFor, 0, nil)
 	}
 
 	t.Run("nil search", func(t *testing.T) {
@@ -238,7 +238,7 @@ func TestPartialMergeJoinRefusals(t *testing.T) {
 		mergeTuplesFor, scanSelFor := pmjClosures(s, joinrel, outer, inner)
 		ok := []PathKey{{Expr: col(1), SortAsc: true}}
 		addPartialMergeJoinPath(nil, joinrel, outer, inner, s.cp, parser.JoinInner, false,
-			ok, ok, []PathKey{{Expr: col(2), SortAsc: true}}, keys, nil, mergeTuplesFor, scanSelFor, 0, nil)
+			ok, ok, []PathKey{{Expr: col(2), SortAsc: true}}, keys, nil, nil, mergeTuplesFor, scanSelFor, 0, nil)
 		if got := pmjPartials(joinrel.PartialPathlist); len(got) != 0 {
 			t.Fatalf("nil search filed %d paths", len(got))
 		}

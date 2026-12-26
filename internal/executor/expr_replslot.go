@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/access/transam/control"
@@ -166,6 +167,10 @@ func evalPgCreateLogicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, ct
 		return Datum{}, &ExecError{Code: "0A000", Pos: x.Pos(),
 			Message: "replication slots are not configured on this server"}
 	}
+	// CheckLogicalDecodingRequirements (logical.c).
+	if lvl, ok := ctx.GetSetting("wal_level"); ok && !strings.EqualFold(lvl, "logical") {
+		return Datum{}, &ExecError{Code: "55000", Message: `logical decoding requires "wal_level" >= "logical"`}
+	}
 	nameD, err := evalExprSlot(x.Args[0], slot, ctx)
 	if err != nil {
 		return Datum{}, err
@@ -317,7 +322,7 @@ func evalPgReplicationSlotAdvance(x *optimizer.FuncCall, slot SlotView, ctx *Con
 	target, err := parsePgLSN(lsnD.StringValue())
 	if err != nil {
 		return Datum{}, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type pg_lsn: %q", lsnD.StringValue())}
+			Message: fmt.Sprintf("invalid input syntax for type pg_lsn: \"%s\"", lsnD.StringValue())}
 	}
 	if target == 0 {
 		return Datum{}, &ExecError{Code: "22023", Message: "invalid target WAL LSN"}

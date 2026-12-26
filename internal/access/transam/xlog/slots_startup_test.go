@@ -7,9 +7,9 @@ import (
 )
 
 // TestSlotsCheckStartupRequirements pins RestoreSlotFromDisk's startup
-// refusal (slot.c), M0149-0039: a logical slot on a standby with hot_standby
-// off stops the server with PG's message and hint; a primary, or a standby
-// with hot_standby on, is fine.
+// refusal (slot.c), M0149-0039: a logical slot below wal_level logical, or on a
+// standby with hot_standby off, stops the server with PG's message and hint; a
+// primary, or a standby with hot_standby on, is fine.
 func TestSlotsCheckStartupRequirements(t *testing.T) {
 	s, err := OpenSlots(t.TempDir())
 	if err != nil {
@@ -26,6 +26,8 @@ func TestSlotsCheckStartupRequirements(t *testing.T) {
 		wantMsg, wantHint string
 	}{
 		{"logical", false, false, "", ""},
+		{"replica", false, true, `logical replication slot "logi" exists, but "wal_level" < "logical"`, `Change "wal_level" to be "logical" or higher.`},
+		{"minimal", true, true, `logical replication slot "logi" exists, but "wal_level" < "logical"`, `Change "wal_level" to be "logical" or higher.`},
 		{"logical", true, true, "", ""},
 		{"logical", true, false, `logical replication slot "logi" exists on the standby, but "hot_standby" = "off"`, `Change "hot_standby" to be "on".`},
 	} {

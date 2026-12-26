@@ -12,12 +12,18 @@ import (
 // fakeIOTimingOp is a minimal Operator stub for
 // TestInstrumentedOpAccountsIOTime: it produces zero rows, existing purely
 // so instrumentedOp has something to wrap while exercising the real
-// Open/Next/Close accountBuffers diffing path.
-type fakeIOTimingOp struct{}
+// Open/Next/Close stopUsage diffing path.
+type fakeIOTimingOp struct{ next func() }
 
 func (fakeIOTimingOp) Schema() optimizer.Schema  { return nil }
 func (fakeIOTimingOp) Open(*Context) error     { return nil }
-func (fakeIOTimingOp) Next() (TupleSlot, error) { return nil, EOF }
+func (o fakeIOTimingOp) Next() (TupleSlot, error) {
+	if o.next != nil {
+		o.next()
+	}
+	return nil, EOF
+}
+
 func (fakeIOTimingOp) Close() error            { return nil }
 
 // TestExplainBuffersAnalyzeTextLine pins the M0122-0003 BUFFERS slice: under
@@ -290,7 +296,7 @@ func TestExplainBuffersAnalyzeJSONIncludesPlanningGroup(t *testing.T) {
 
 // TestExplainBuffersPlanningGroupIncludesLocalTempBlocks extends the
 // "Planning" group coverage above: the Local/Temp Blocks terms
-// (planningBufferUsageJSON) are also always-zero-but-present, same rationale
+// (explainStructure.usage) are also always-zero-but-present, same rationale
 // as TestExplainBuffersJSONAlwaysIncludesLocalTempBlocks's per-node case.
 func TestExplainBuffersPlanningGroupIncludesLocalTempBlocks(t *testing.T) {
 	ctx, cleanup := newVMFixture(t)
@@ -383,8 +389,8 @@ func TestExplainIOTimingsOffByDefault(t *testing.T) {
 }
 
 // TestInstrumentedOpAccountsIOTime exercises the real
-// instrumentedOp.accountBuffers diffing added for I/O Timings: adding
-// wall-clock time to a Pool between a node's Open and Close — mirroring what
+// nodeStats.stopUsage diffing added for I/O Timings: adding
+// wall-clock time to a Pool in a call of a node — mirroring what
 // a real track_io_timing-gated wait-event hook (OnPinDone/OnFlushDone/
 // OnExtendDone) would do mid-execution — must roll into that node's
 // bufReadTimeNs/bufWriteTimeNs, and formatIOTimingsLine must render it. This
@@ -403,14 +409,18 @@ func TestInstrumentedOpAccountsIOTime(t *testing.T) {
 	defer func() { _ = pool.Close(); _ = mgr.Close() }()
 
 	stats := &nodeStats{}
-	op := &instrumentedOp{inner: fakeIOTimingOp{}, plan: &optimizer.Values{}, stats: stats}
+	op := &instrumentedOp{inner: fakeIOTimingOp{next: func() {
+		pool.AddReadTimeNanos(3_000_000)
+		pool.AddWriteTimeNanos(1_000_000)
+	}}, plan: &optimizer.Values{}, stats: stats}
 
 	if err := op.Open(&Context{Pool: pool}); err != nil {
 		t.Fatal(err)
 	}
 
-	pool.AddReadTimeNanos(3_000_000)
-	pool.AddWriteTimeNanos(1_000_000)
+	// What others do between two calls is not the node's.
+	pool.AddReadTimeNanos(5_000_000)
+	pool.AddWriteTimeNanos(5_000_000)
 
 	if _, err := op.Next(); err != EOF {
 		t.Fatalf("Next() err = %v, want EOF", err)
@@ -452,18 +462,18 @@ func TestExplainIOTimingsJSONOmittedWithoutAccumulatedTime(t *testing.T) {
 
 // TestPlanToJSONWithStatsRendersIOTimingsWhenNonzero is the FORMAT
 // JSON/XML/YAML sibling of TestInstrumentedOpAccountsIOTime: pins
-// planToJSONWithStats's "Shared I/O Read Time"/"Shared I/O Write Time"
+// explainStructure.usage's "Shared I/O Read Time"/"Shared I/O Write Time"
 // properties directly against a synthetic stats table, avoiding the same
 // pre-seeding-lands-in-the-baseline problem a full SQL round trip would hit.
 func TestPlanToJSONWithStatsRendersIOTimingsWhenNonzero(t *testing.T) {
 	n := &optimizer.Values{}
 	stats := nodeStatsTable{n: {bufReadTimeNs: 2_000_000, bufWriteTimeNs: 500_000}}
-	obj := planToJSONWithStats(n, parser.ExplainOptions{Buffers: true}, stats, true, 0)
-	if got, ok := obj["Shared I/O Read Time"].(float64); !ok || got != 2.0 {
-		t.Errorf("Shared I/O Read Time = %v, want 2.0", obj["Shared I/O Read Time"])
+	obj := explainedProps(n, parser.ExplainOptions{Buffers: true}, stats, true)
+	if got := obj.get("Shared I/O Read Time"); got != explainNumber("2.000") {
+		t.Errorf("Shared I/O Read Time = %v, want 2.0", obj.get("Shared I/O Read Time"))
 	}
-	if got, ok := obj["Shared I/O Write Time"].(float64); !ok || got != 0.5 {
-		t.Errorf("Shared I/O Write Time = %v, want 0.5", obj["Shared I/O Write Time"])
+	if got := obj.get("Shared I/O Write Time"); got != explainNumber("0.500") {
+		t.Errorf("Shared I/O Write Time = %v, want 0.5", obj.get("Shared I/O Write Time"))
 	}
 }
 
@@ -477,12 +487,12 @@ func TestPlanToJSONWithStatsRendersIOTimingsWhenNonzero(t *testing.T) {
 func TestPlanToJSONWithStatsRendersIOTimingsWhenTrackIOTimingOnEvenAtZero(t *testing.T) {
 	n := &optimizer.Values{}
 	stats := nodeStatsTable{n: {}}
-	obj := planToJSONWithStats(n, parser.ExplainOptions{Buffers: true}, stats, true, 0)
-	if got, ok := obj["Shared I/O Read Time"].(float64); !ok || got != 0 {
-		t.Errorf("Shared I/O Read Time = %v, want 0 (present)", obj["Shared I/O Read Time"])
+	obj := explainedProps(n, parser.ExplainOptions{Buffers: true}, stats, true)
+	if got := obj.get("Shared I/O Read Time"); got != explainNumber("0.000") {
+		t.Errorf("Shared I/O Read Time = %v, want 0 (present)", obj.get("Shared I/O Read Time"))
 	}
-	if got, ok := obj["Shared I/O Write Time"].(float64); !ok || got != 0 {
-		t.Errorf("Shared I/O Write Time = %v, want 0 (present)", obj["Shared I/O Write Time"])
+	if got := obj.get("Shared I/O Write Time"); got != explainNumber("0.000") {
+		t.Errorf("Shared I/O Write Time = %v, want 0 (present)", obj.get("Shared I/O Write Time"))
 	}
 }
 
@@ -495,11 +505,11 @@ func TestPlanToJSONWithStatsRendersIOTimingsWhenTrackIOTimingOnEvenAtZero(t *tes
 func TestPlanToJSONWithStatsOmitsIOTimingsWhenTrackIOTimingOff(t *testing.T) {
 	n := &optimizer.Values{}
 	stats := nodeStatsTable{n: {bufReadTimeNs: 2_000_000, bufWriteTimeNs: 500_000}}
-	obj := planToJSONWithStats(n, parser.ExplainOptions{Buffers: true}, stats, false, 0)
-	if _, ok := obj["Shared I/O Read Time"]; ok {
+	obj := explainedProps(n, parser.ExplainOptions{Buffers: true}, stats, false)
+	if obj.get("Shared I/O Read Time") != nil {
 		t.Errorf("Shared I/O Read Time present with trackIOTiming=false, want absent")
 	}
-	if _, ok := obj["Shared I/O Write Time"]; ok {
+	if obj.get("Shared I/O Write Time") != nil {
 		t.Errorf("Shared I/O Write Time present with trackIOTiming=false, want absent")
 	}
 }
@@ -515,14 +525,13 @@ func TestPlanToJSONWithStatsOmitsIOTimingsWhenTrackIOTimingOff(t *testing.T) {
 func TestPlanToJSONWithStatsIncludesLocalTempIOTimingWhenTrackIOTimingOn(t *testing.T) {
 	n := &optimizer.Values{}
 	stats := nodeStatsTable{n: {}}
-	obj := planToJSONWithStats(n, parser.ExplainOptions{Buffers: true}, stats, true, 0)
+	obj := explainedProps(n, parser.ExplainOptions{Buffers: true}, stats, true)
 	for _, key := range []string{
 		"Local I/O Read Time", "Local I/O Write Time",
 		"Temp I/O Read Time", "Temp I/O Write Time",
 	} {
-		got, ok := obj[key].(float64)
-		if !ok || got != 0 {
-			t.Errorf("%s = %v, want 0 (present)", key, obj[key])
+		if obj.get(key) != explainNumber("0.000") {
+			t.Errorf("%s = %v, want 0 (present)", key, obj.get(key))
 		}
 	}
 }
@@ -533,33 +542,32 @@ func TestPlanToJSONWithStatsIncludesLocalTempIOTimingWhenTrackIOTimingOn(t *test
 func TestPlanToJSONWithStatsOmitsLocalTempIOTimingWhenTrackIOTimingOff(t *testing.T) {
 	n := &optimizer.Values{}
 	stats := nodeStatsTable{n: {}}
-	obj := planToJSONWithStats(n, parser.ExplainOptions{Buffers: true}, stats, false, 0)
+	obj := explainedProps(n, parser.ExplainOptions{Buffers: true}, stats, false)
 	for _, key := range []string{
 		"Local I/O Read Time", "Local I/O Write Time",
 		"Temp I/O Read Time", "Temp I/O Write Time",
 	} {
-		if _, ok := obj[key]; ok {
+		if obj.get(key) != nil {
 			t.Errorf("%s present with trackIOTiming=false, want absent", key)
 		}
 	}
 }
 
 // TestPlanningBufferUsageJSONIncludesIOTimingWhenTrackIOTimingOn pins
-// planningBufferUsageJSON's new trackIOTiming parameter: the "Planning"
+// explainStructure.usage's new trackIOTiming parameter: the "Planning"
 // group (planning-time buffer usage, always zero — goopg's planner never
 // touches the buffer pool during cost estimation) must also gain the six
 // Shared/Local/Temp I/O Read/Write Time properties once track_io_timing is
 // on, matching the per-node behavior pinned above.
 func TestPlanningBufferUsageJSONIncludesIOTimingWhenTrackIOTimingOn(t *testing.T) {
-	obj := planningBufferUsageJSON(true)
+	obj := explainStructure{opts: parser.ExplainOptions{Buffers: true}, io: true}.usage(explainBuffers{counts: map[string]string{}})
 	for _, key := range []string{
 		"Shared I/O Read Time", "Shared I/O Write Time",
 		"Local I/O Read Time", "Local I/O Write Time",
 		"Temp I/O Read Time", "Temp I/O Write Time",
 	} {
-		got, ok := obj[key].(float64)
-		if !ok || got != 0 {
-			t.Errorf("%s = %v, want 0 (present)", key, obj[key])
+		if obj.get(key) != explainNumber("0.000") {
+			t.Errorf("%s = %v, want 0 (present)", key, obj.get(key))
 		}
 	}
 }
@@ -568,13 +576,13 @@ func TestPlanningBufferUsageJSONIncludesIOTimingWhenTrackIOTimingOn(t *testing.T
 // of the above: with track_io_timing off, none of the six I/O timing
 // properties appear in the "Planning" group.
 func TestPlanningBufferUsageJSONOmitsIOTimingWhenTrackIOTimingOff(t *testing.T) {
-	obj := planningBufferUsageJSON(false)
+	obj := explainStructure{opts: parser.ExplainOptions{Buffers: true}}.usage(explainBuffers{counts: map[string]string{}})
 	for _, key := range []string{
 		"Shared I/O Read Time", "Shared I/O Write Time",
 		"Local I/O Read Time", "Local I/O Write Time",
 		"Temp I/O Read Time", "Temp I/O Write Time",
 	} {
-		if _, ok := obj[key]; ok {
+		if obj.get(key) != nil {
 			t.Errorf("%s present with trackIOTiming=false, want absent", key)
 		}
 	}

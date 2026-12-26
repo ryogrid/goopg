@@ -86,15 +86,13 @@ func TestRelNarrowedWidthsDeclines(t *testing.T) {
 	}
 }
 
-// Case coordinates: neededKeepSet matches names case-SENSITIVELY while
-// ColVarBytes is lowercase-keyed, so the ToLower conversion is required. A
-// mixed-case column must still be attributed, not declined.
-func TestRelNarrowedWidthsLowercasesColVarLookup(t *testing.T) {
-	rel := ncRel([]string{"MixedCase", "b"}, ncNeeded("MixedCase"), true,
-		map[string]float64{"mixedcase": 42, "b": 100})
+// Columns whose names differ only in case are two columns, each with its width.
+func TestRelNarrowedWidthsKeepsCaseApart(t *testing.T) {
+	rel := ncRel([]string{"MixedCase", "mixedcase"}, ncNeeded("MixedCase"), true,
+		map[string]float64{"MixedCase": 42, "mixedcase": 100})
 	got := relNarrowedWidths(rel)
 	if !got.ok {
-		t.Fatal("mixed-case column must be attributed via ToLower, not declined")
+		t.Fatal("mixed-case column must be attributed, not declined")
 	}
 	if math.Abs(got.avgVarBytes-42) > 1e-9 {
 		t.Errorf("avgVarBytes = %v, want 42", got.avgVarBytes)
@@ -324,7 +322,7 @@ func TestGetMemoizePathDeclinesIndexOnlyInner(t *testing.T) {
 	if len(inner.IndexClauses) != 0 {
 		t.Fatal("fixture: an index-only path is expected to carry no index clauses")
 	}
-	if _, ok := memoizeCacheKeys(&searchCtx{}, inner, RelSet(0)); ok {
+	if _, _, ok := memoizeCacheKeys(&searchCtx{}, inner, RelSet(0), nil); ok {
 		t.Fatal("memoizeCacheKeys must decline an inner with no IndexClauses; " +
 			"getMemoizePath's pathNCols swap is no longer inert with the flag off")
 	}
@@ -792,7 +790,7 @@ func TestDerivedLeafColumnWidthFollowsSubqueryVars(t *testing.T) {
 		t.Fatalf("a materialized CTE took a statistics width; PG uses the type default")
 	}
 	inl := &CTEScan{Name: "c", Child: body, schema: body.schema,
-		cte: &plannedCTE{name: "c", body: body, schema: body.schema, inlineEligible: true, selectOwned: true, refs: 1}}
+		cte: &plannedCTE{name: "c", body: body, schema: body.schema, inlineEligible: true, refs: 1}}
 	if w, ok := derivedLeafColumnWidth(inl, 0); !ok || w != 17 {
 		t.Fatalf("inlined CTE output width = %d, %v; want 17 (an RTE_SUBQUERY)", w, ok)
 	}

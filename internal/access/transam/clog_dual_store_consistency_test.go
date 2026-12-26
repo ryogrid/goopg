@@ -411,19 +411,8 @@ func TestCLogTruncateKeepsStoresConsistent(t *testing.T) {
 		t.Errorf("SLRU segment 0001 (holds cutoff page) must be retained: %v", err)
 	}
 
-	// (c) Truncated-away XIDs return Unknown via GetStatus once their entire
-	// bank has been dropped. This is the documented invariant — callers
-	// short-circuit XIDs below OldestClogXid() as committed/frozen before
-	// consulting GetStatus, so Unknown here is correct, not data loss.
-	//
-	// Note on granularity: TruncateCLOG drops in-memory banks only when a bank
-	// (xidsPerBank == 128K XIDs) lies ENTIRELY below the cutoff page; the bank
-	// straddling the cutoff is kept intact. So XIDs in the half-open window
-	// [firstDroppedBankBoundary, oldest) that share the retained straddling
-	// bank still read their real status from memory — which is exactly why
-	// callers must gate on OldestClogXid() rather than trust GetStatus for the
-	// pre-horizon range. We therefore only assert Unknown for XIDs whose whole
-	// bank was dropped.
+	// (c) Of the transactions before the horizon only committed ones are left in
+	// the tables, frozen or not.
 	wholeBankDropped := []storage.TransactionID{
 		FirstNormalTransactionID, // bank 0
 		50000,                    // bank 0
@@ -433,8 +422,8 @@ func TestCLogTruncateKeepsStoresConsistent(t *testing.T) {
 		if xid >= oldest {
 			t.Fatalf("test setup error: wholeBankDropped xid %d >= oldest %d", xid, oldest)
 		}
-		if got := c.GetStatus(xid); got != TxnStatusUnknown {
-			t.Errorf("post-truncate GetStatus(%d) = %d, want Unknown (whole-bank-dropped invariant)", xid, got)
+		if got := c.GetStatus(xid); got != TxnStatusCommitted {
+			t.Errorf("post-truncate GetStatus(%d) = %d, want Committed", xid, got)
 		}
 	}
 

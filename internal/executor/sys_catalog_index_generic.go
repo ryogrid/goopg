@@ -62,6 +62,8 @@ var catalogIndexDefs = map[uint32][]catIdxDef{
 		{2680, []catIdxKey{{0, catKeyOid}, {2, catKeyInt4}}}, // pg_inherits_relid_seqno_index
 		{2187, []catIdxKey{{1, catKeyOid}}},                  // pg_inherits_parent_index
 	},
+	// pg_partitioned_table (3350): partrelid 0.
+	3350: {{3351, []catIdxKey{{0, catKeyOid}}}}, // pg_partitioned_table_partrelid_index
 	// pg_auth_members (1261, shared): oid 0, roleid 1, member 2, grantor 3.
 	1261: {
 		{6303, []catIdxKey{{0, catKeyOid}}},
@@ -108,6 +110,12 @@ var catalogIndexDefs = map[uint32][]catIdxDef{
 		{3257, []catIdxKey{{0, catKeyOid}}},                  // pg_policy_oid_index
 		{3258, []catIdxKey{{2, catKeyOid}, {1, catKeyName}}}, // pg_policy_polrelid_polname_index
 	},
+	// pg_trigger (2620): oid 0, tgrelid 1, tgname 3, tgconstraint 10.
+	2620: {
+		{2702, []catIdxKey{{0, catKeyOid}}},                  // pg_trigger_oid_index
+		{2701, []catIdxKey{{1, catKeyOid}, {3, catKeyName}}}, // pg_trigger_tgrelid_tgname_index
+		{2699, []catIdxKey{{10, catKeyOid}}},                 // pg_trigger_tgconstraint_index
+	},
 	// pg_am (2601): oid 0, amname 1.
 	2601: {
 		{2652, []catIdxKey{{0, catKeyOid}}},  // pg_am_oid_index
@@ -121,6 +129,16 @@ var catalogIndexDefs = map[uint32][]catIdxDef{
 	// pg_largeobject_loid_pn_index (M0149-0001h1a slice 2: data pages).
 	2613: {{2683, []catIdxKey{{0, catKeyOid}, {1, catKeyInt4}}}},
 	2603: {{2757, []catIdxKey{{0, catKeyOid}}}},
+	// pg_default_acl: oid 0, defaclrole 1, defaclnamespace 2, defaclobjtype 3.
+	pgDefaultACLRelOID: {
+		{pgDefaultACLRoleNspObjIndexOID, []catIdxKey{{1, catKeyOid}, {2, catKeyOid}, {3, catKeyChar}}},
+		{pgDefaultACLOidIndexOID, []catIdxKey{{0, catKeyOid}}},
+	},
+	// pg_parameter_acl: oid 0; storeParameterACL keeps the index on parname.
+	pgParameterACLRelOID: {{pgParameterACLOidIndexOID, []catIdxKey{{0, catKeyOid}}}},
+	// pg_description_o_c_o_index and, shared, pg_shdescription_o_c_index.
+	pgDescriptionRelOID:   {{2675, []catIdxKey{{0, catKeyOid}, {1, catKeyOid}, {2, catKeyInt4}}}},
+	pgShdescriptionRelOID: {{2397, []catIdxKey{{0, catKeyOid}, {1, catKeyOid}}}},
 	// pg_depend (2608): classid 0, objid 1, objsubid 2, refclassid 3,
 	// refobjid 4, refobjsubid 5.
 	2608: {

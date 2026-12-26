@@ -1,0 +1,55 @@
+-- An UPDATE changes indexed columns that SET does not name: a trigger does, or the
+-- column is a generated one.
+create table ht(a int primary key, b int); insert into ht values(1,1);
+CREATE TABLE
+INSERT 0 1
+create function chg() returns trigger language plpgsql as $$ begin new.a=new.a+100; return new; end $$;
+CREATE FUNCTION
+create trigger t before update on ht for each row execute function chg();
+CREATE TRIGGER
+update ht set b=2; set enable_seqscan=off; select * from ht where a=101; select * from ht where a=1;insert into ht values (101,0); table ht;
+UPDATE 1
+SET
+  a  | b 
+-----+---
+ 101 | 2
+(1 row)
+
+ a | b 
+---+---
+(0 rows)
+
+ERROR:  duplicate key value violates unique constraint "ht_pkey"
+DETAIL:  Key (a)=(101) already exists.
+  a  | b 
+-----+---
+ 101 | 2
+(1 row)
+
+drop table ht;
+DROP TABLE
+create table hg(a int, g int generated always as (a*2) stored); create unique index on hg(g); insert into hg values(1); update hg set a=5; select * from hg where g=10; insert into hg values(5); drop table hg;
+CREATE TABLE
+CREATE INDEX
+INSERT 0 1
+UPDATE 1
+ a | g  
+---+----
+ 5 | 10
+(1 row)
+
+ERROR:  duplicate key value violates unique constraint "hg_g_idx"
+DETAIL:  Key (g)=(10) already exists.
+DROP TABLE
+create table hi(a int, b int); create table hc(primary key(a)) inherits(hi); insert into hc values(1,1); update hi set a=2; select * from hc where a=2; insert into hc values(2,0); 
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1
+UPDATE 1
+ a | b 
+---+---
+ 2 | 1
+(1 row)
+
+ERROR:  duplicate key value violates unique constraint "hc_pkey"
+DETAIL:  Key (a)=(2) already exists.

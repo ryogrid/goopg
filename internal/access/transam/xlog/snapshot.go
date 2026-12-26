@@ -26,7 +26,6 @@
 package xlog
 
 import (
-	"strings"
 	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -123,6 +122,8 @@ type CatalogSnapshot struct {
 	// live (tests, no catalog) keeps the snapshot frozen.
 	live  *catalog.InMemory
 	dbOid []uint32
+	// history has the definitions that DDL replaced (relhistory.go).
+	history *DecodingHistory
 	// RegOut renders a reg* column value's 4-byte OID as its NAME (PG's text-mode
 	// pgoutput serializes a reg* value through its typoutput — regclassout etc. —
 	// via OidOutputFunctionCall, proto.c:848; the numeric OID is BINARY mode's
@@ -190,6 +191,11 @@ func relationDefFor(c *catalog.InMemory, t *catalog.Table, dbOid ...uint32) *Rel
 	return def
 }
 
+// IdentityColumns names the columns of t's replica identity; nil means all.
+func IdentityColumns(c *catalog.InMemory, t *catalog.Table, dbOid ...uint32) map[string]bool {
+	return identityColumns(c, t, catalog.ReplIdentOrDefault(t.ReplicaIdentity)[0], dbOid...)
+}
+
 // identityColumns is the column set logicalrep_write_attrs flags as replica
 // identity (RelationGetIdentityKeyBitmap): every column under FULL (nil
 // means all), the primary key's columns under DEFAULT, the
@@ -227,7 +233,7 @@ func (s *CatalogSnapshot) Lookup(rel storage.RelFileNode) (*RelationDef, bool) {
 		return nil, false
 	}
 	s.mu.RLock()
-	def, ok := s.rels[rel.RelOid]
+	def, ok := s.rels[s.live.RelidByRelfilenumber(rel)]
 	s.mu.RUnlock()
 	return def, ok
 }
@@ -256,7 +262,8 @@ func (s *CatalogSnapshot) Current(rel storage.RelFileNode) (def *RelationDef, ch
 	if s.live == nil || rel.RelOid < catalog.FirstNormalObjectId {
 		return def, false, ok
 	}
-	t, found := s.live.LookupTableByOID(rel.RelOid, s.dbOid...)
+	relid := s.live.RelidByRelfilenumber(rel)
+	t, found := s.live.LookupTableByOID(relid, s.dbOid...)
 	if !found {
 		return def, false, ok
 	}
@@ -265,7 +272,7 @@ func (s *CatalogSnapshot) Current(rel storage.RelFileNode) (def *RelationDef, ch
 	}
 	fresh := relationDefFor(s.live, t, s.dbOid...)
 	s.mu.Lock()
-	s.rels[rel.RelOid] = fresh
+	s.rels[relid] = fresh
 	s.mu.Unlock()
 	return fresh, true, true
 }
@@ -282,7 +289,7 @@ func relationDefMatches(def *RelationDef, t *catalog.Table) bool {
 	for i, col := range t.Columns {
 		dc := def.Columns[i]
 		if dc.Name != col.Name || dc.Dropped != col.Dropped || dc.NotNull != col.NotNull || dc.Type.IsArray != col.Type.IsArray ||
-			!strings.EqualFold(dc.Type.Name, col.Type.Name) {
+			dc.Type.Name != col.Type.Name {
 			return false
 		}
 	}

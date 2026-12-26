@@ -184,9 +184,12 @@ func (c *CLog) IsEmpty() bool {
 // GetStatus returns the recorded status for xid. Returns TxnStatusUnknown if
 // xid has no entry (transaction never finished or XID is out of range).
 func (c *CLog) GetStatus(xid storage.TransactionID) TxnStatus {
+	// Truncated: only committed transactions are left in the tables.
+	if oldest := c.OldestClogXid(); oldest != 0 && xid >= FirstNormalTransactionID && storage.XIDPrecedes(xid, oldest) {
+		return TxnStatusCommitted
+	}
 	// The buffer pool is the sole live store (M0117-0006 Part C); an unwritten
-	// lane faults in as all-zero (= in-progress = Unknown). Callers still
-	// short-circuit xid < OldestClogXid()/FirstNormalTransactionID upstream.
+	// lane faults in as all-zero (= in-progress = Unknown).
 	if st, ok := c.statusCache.lookup(xid); ok {
 		return st
 	}
@@ -277,7 +280,7 @@ func (c *CLog) DidCommit(xid storage.TransactionID, parentOf func(storage.Transa
 // parent transaction. It is not !DidCommit: for a running transaction both are
 // false (transam.h's warning on TransactionIdDidAbort). P0-E15.
 func (c *CLog) DidAbort(xid storage.TransactionID, subs *SubxactMap) bool {
-	for hops := 0; xid >= FirstNormalTransactionID && hops < 1<<16; hops++ {
+	for xid >= FirstNormalTransactionID {
 		if subs != nil && subs.IsAborted(xid) {
 			return true
 		}
@@ -400,6 +403,16 @@ func (c *CLog) MarkUnknownAsAbortedExcept(highXID storage.TransactionID, keep fu
 		return nil
 	}
 	return p.flushDirty()
+}
+
+// StartAt is what StartupXLOG does with oldestXid of pg_control: the status of
+// older transactions is truncated. A goopg before P14-34 did not write it there,
+// but its first file tells.
+func (c *CLog) StartAt(oldestXid storage.TransactionID) {
+	c.AdvanceOldestClogXid(max(oldestXid, FirstNormalTransactionID))
+	if first := c.firstRetainedSLRUXID(); first > FirstNormalTransactionID {
+		c.AdvanceOldestClogXid(first)
+	}
 }
 
 // firstRetainedSLRUXID returns the lowest XID still covered by an on-disk

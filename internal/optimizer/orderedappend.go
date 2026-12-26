@@ -12,10 +12,10 @@ import (
 // APPEND_CPU_COST_MULTIPLIER per tuple for the Merge Append's own overhead.
 // PG treats a single stream as two ("N = (n_streams < 2) ? 2.0 : n_streams").
 func mergeAppendCost(cp costParams, streams int, rows, inputStartup, inputTotal float64) Cost {
-	n := float64(streams)
-	if n < 2 {
-		n = 2
+	if streams == 1 { // create_merge_append_path: nothing to merge
+		return Cost{Startup: inputStartup, Total: inputTotal}
 	}
+	n := max(float64(streams), 2)
 	logN := math.Log2(n)
 	comparison := 2.0 * cp.cpuOperatorCost
 	startup := comparison * n * logN
@@ -132,6 +132,12 @@ func orderedAppendInput(rel *RelOptInfo, child Node, keys []SortKey, cp costPara
 	var chain Node = inputs[0]
 	for _, in := range inputs[1:] {
 		chain = &SetOp{pos: head.pos, Left: chain, Right: in, Op: parser.SetOpUnion, All: true, MergeKeys: mergeKeys}
+	}
+	chain.(*SetOp).partitioned = head.partitioned
+	if isMemberAppend(head) {
+		top := chain.(*SetOp)
+		top.RTID, top.AppendRelName = head.RTID, head.AppendRelName
+		top.PartitionwiseParents, top.SubpartitionMerge = head.PartitionwiseParents, head.SubpartitionMerge
 	}
 	merge := newPrebuiltPath(rel, chain)
 	merge.Rows = rows

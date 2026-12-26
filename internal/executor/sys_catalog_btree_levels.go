@@ -37,12 +37,12 @@ import (
 // sysBtreeLevelChild is one child page as its parent level sees it.
 type sysBtreeLevelChild struct {
 	block  uint32
-	lowKey []byte // data-tuple form; nil for the leftmost child (minus infinity)
+	lowKey []byte // pivot (SysBtreePivot); nil for the leftmost child (minus infinity)
 }
 
 // layoutSysBtreeInternalLevels returns the internal pages (in block order,
 // starting at firstBlock), the root block and the tree level of the root.
-func layoutSysBtreeInternalLevels(children []sysBtreeLevelChild, firstBlock uint32, nkeyatts uint16) ([][]byte, uint32, uint32, error) {
+func layoutSysBtreeInternalLevels(children []sysBtreeLevelChild, firstBlock uint32) ([][]byte, uint32, uint32, error) {
 	if len(children) < 2 {
 		return nil, 0, 0, fmt.Errorf("internal levels need at least two children, got %d", len(children))
 	}
@@ -96,7 +96,7 @@ func layoutSysBtreeInternalLevels(children []sysBtreeLevelChild, firstBlock uint
 			downlinks := make([][]byte, len(g))
 			downlinks[0] = buildSysBtreeMinusInfDownlink(g[0].block)
 			for i := 1; i < len(g); i++ {
-				downlinks[i] = buildSysBtreeInternalDownlink(g[i].lowKey, g[i].block, nkeyatts)
+				downlinks[i] = SysBtreeDownlink(g[i].lowKey, g[i].block)
 			}
 			var highKey []byte
 			prev, nextSib := uint32(pNoneBlock), uint32(pNoneBlock)
@@ -105,7 +105,7 @@ func layoutSysBtreeInternalLevels(children []sysBtreeLevelChild, firstBlock uint
 			}
 			if gi < len(groups)-1 {
 				nextSib = blk + 1
-				highKey = buildSysBtreeLeafHighKey(groups[gi+1][0].lowKey, nkeyatts)
+				highKey = groups[gi+1][0].lowKey
 			}
 			page, err := buildSysBtreeInternalPage(downlinks, highKey, prev, nextSib, level, isRootLevel)
 			if err != nil {

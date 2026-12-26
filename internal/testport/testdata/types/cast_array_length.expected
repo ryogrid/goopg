@@ -1,0 +1,216 @@
+select '{{1,2},{3,4}}'::int[][];
+     int4      
+---------------
+ {{1,2},{3,4}}
+(1 row)
+
+select '{1,2}'::int array;
+ int4  
+-------
+ {1,2}
+(1 row)
+
+select '{1,2}'::int array[4];
+ int4  
+-------
+ {1,2}
+(1 row)
+
+select '{1,2}'::int[3];
+ int4  
+-------
+ {1,2}
+(1 row)
+
+select '{{1,2},{3,4}}'::int[2][2], '{a}'::character varying(3)[];
+     int4      | varchar 
+---------------+---------
+ {{1,2},{3,4}} | {a}
+(1 row)
+
+select '{ab}'::char[], '{1:2:3.456}'::time(0)[], array['abc']::varchar(2)[], array[1.25,2]::numeric(3,1)[], '{99.99}'::numeric(2,1)[];
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 2, scale 1 must round to an absolute value less than 10^1.
+select array[1,2]::varchar(1)[], '{abc}'::varchar(2)[] = '{ab}'::varchar[], pg_typeof('{ab}'::varchar(1)[]);
+ array | ?column? |      pg_typeof      
+-------+----------+---------------------
+ {1,2} | t        | character varying[]
+(1 row)
+
+create table ta as select '{abc}'::varchar(2)[] a, '{1}'::numeric(3,1)[] n; \d ta
+SELECT 1
+                        Table "public.ta"
+ Column |          Type          | Collation | Nullable | Default 
+--------+------------------------+-----------+----------+---------
+ a      | character varying(2)[] |           |          | 
+ n      | numeric(3,1)[]         |           |          | 
+
+explain (verbose, costs off) select '{abc}'::varchar(2)[], a::varchar(1)[] from ta;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Seq Scan on public.ta
+   Output: '{ab}'::character varying(2)[], (a)::character varying(1)[]
+(2 rows)
+
+create view va as select '{abc}'::varchar(2)[] a, a::varchar(1)[] b, '{1}'::numeric(3,1)[] c from ta; \d+ va
+CREATE VIEW
+                                     View "public.va"
+ Column |          Type          | Collation | Nullable | Default | Storage  | Description 
+--------+------------------------+-----------+----------+---------+----------+-------------
+ a      | character varying(2)[] |           |          |         | extended | 
+ b      | character varying(1)[] |           |          |         | extended | 
+ c      | numeric(3,1)[]         |           |          |         | extended | 
+View definition:
+ SELECT '{abc}'::character varying(2)[] AS a,
+    a::character varying(1)[] AS b,
+    '{1}'::numeric(3,1)[] AS c
+   FROM ta;
+
+select * from va; drop table ta cascade;
+  a   |  b  |   c   
+------+-----+-------
+ {ab} | {a} | {1.0}
+(1 row)
+
+NOTICE:  drop cascades to view va
+DROP TABLE
+do $$ declare x varchar[]; begin x := '{abc,d}'::varchar(2)[]; raise notice '%', x; end $$;
+NOTICE:  {ab,d}
+DO
+set timezone='Asia/Tokyo';
+SET
+select '{abcd,ef}'::char(3)[], '{abcd,ef}'::varchar(2)[], '{1.25,2.36}'::numeric(4,1)[], '{101}'::bit(3)[], '{1 day}'::interval hour[];
+   bpchar    | varchar |  numeric  |  bit  | interval  
+-------------+---------+-----------+-------+-----------
+ {abc,"ef "} | {ab,ef} | {1.3,2.4} | {101} | {"1 day"}
+(1 row)
+
+select cast('{abcd,ef}' as varchar(2)[]), cast('{2020-01-01 1:2:3.456}' as timestamp(1)[]), '{1:2:3.456}'::time(1)[];
+ varchar |         timestamp         |     time     
+---------+---------------------------+--------------
+ {ab,ef} | {"2020-01-01 01:02:03.5"} | {01:02:03.5}
+(1 row)
+
+select '{{1,2},{3,4}}'::int[][], '{1,2}'::int array, '{1,2}'::int array[4], '{1,2}'::int[3], '{a}'::character varying(3)[];
+     int4      | int4  | int4  | int4  | varchar 
+---------------+-------+-------+-------+---------
+ {{1,2},{3,4}} | {1,2} | {1,2} | {1,2} | {a}
+(1 row)
+
+select '{1:2:3.456}'::time(1) with time zone[], '{1}'::double precision[], '{ab}'::"char"[], '{x}'::bpchar(3)[], '{1}'::dec(3,1)[], '{1}'::bit varying(3)[];
+     timetz      | float8 | char | bpchar  | numeric | varbit 
+-----------------+--------+------+---------+---------+--------
+ {01:02:03.5+09} | {1}    | {a}  | {"x  "} | {1.0}   | {1}
+(1 row)
+
+select width_bucket(5, array[1,3,4,10]), width_bucket(5.5::float8, array[1,3,4,10]::float8[]), width_bucket('b'::text, array['a','c']), width_bucket(1, array[]::int[]), width_bucket(5, array[3,4,null]), width_bucket(5, array[[3,4],[5,6]]), width_bucket(now(), array[now()]);
+ERROR:  thresholds array must not contain NULLs
+select width_bucket(null::int, array[1,2]), width_bucket(1.5, array[1,2,3]);
+ width_bucket | width_bucket 
+--------------+--------------
+              |            1
+(1 row)
+
+select width_bucket(5, '{1,3,4,10}'), width_bucket('5', array[1,2]);
+ width_bucket | width_bucket 
+--------------+--------------
+            3 |            2
+(1 row)
+
+create table s1(p int, q text); insert into s1 values (1,'a');
+CREATE TABLE
+INSERT 0 1
+create view v1(u,w) as select p, q from s1; create view v2 as select p, q from s1;
+CREATE VIEW
+CREATE VIEW
+select row_to_json(s) from v1 s; select row_to_json(s) from v1 s(x,y); select row_to_json(s) from v2 s(x); select row_to_json(s) from s1 s(x,y); select to_jsonb(s) from (select 1 a, 2 b) s(c,d);
+   row_to_json   
+-----------------
+ {"u":1,"w":"a"}
+(1 row)
+
+   row_to_json   
+-----------------
+ {"u":1,"w":"a"}
+(1 row)
+
+   row_to_json   
+-----------------
+ {"p":1,"q":"a"}
+(1 row)
+
+   row_to_json   
+-----------------
+ {"p":1,"q":"a"}
+(1 row)
+
+     to_jsonb     
+------------------
+ {"c": 1, "d": 2}
+(1 row)
+
+select s from v1 s(x,y); select row_to_json(s.*) from v1 s(x,y); select json_agg(s) from v1 s(x,y);
+   s   
+-------
+ (1,a)
+(1 row)
+
+   row_to_json   
+-----------------
+ {"u":1,"w":"a"}
+(1 row)
+
+     json_agg      
+-------------------
+ [{"u":1,"w":"a"}]
+(1 row)
+
+create table at1(b varchar[], c text[], d int[]); insert into at1 values ('{1,2}', '{3}', '{4}');
+CREATE TABLE
+INSERT 0 1
+alter table at1 alter b type int[]; alter table at1 alter c type int; alter table at1 alter d type int; alter table at1 alter d type bigint[]; alter table at1 alter d type text; alter table at1 alter b type text[];
+ERROR:  column "b" cannot be cast automatically to type integer[]
+HINT:  You might need to specify "USING b::integer[]".
+ERROR:  column "c" cannot be cast automatically to type integer
+HINT:  You might need to specify "USING c::integer".
+ERROR:  column "d" cannot be cast automatically to type integer
+HINT:  You might need to specify "USING d::integer".
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+select * from at1;
+   b   |  c  |  d  
+-------+-----+-----
+ {1,2} | {3} | {4}
+(1 row)
+
+create table iv(i interval hour to minute, j interval minute, k interval second(1), l interval year);
+CREATE TABLE
+copy iv from stdin;
+COPY 2
+insert into iv values ('2','2','2.36','2'), ('1 2:03:04','1 2:03:04','1 2:03:04.56','1-2 3');
+INSERT 0 2
+select * from iv; select interval '2' hour to minute, '2'::interval minute, '{2,3}'::interval minute[];
+       i        |       j        |        k         |    l    
+----------------+----------------+------------------+---------
+ 00:02:00       | 00:02:00       | 00:00:02.4       | 2 years
+ 01:30:00       | 00:05:00       |                  | 3 years
+ 00:02:00       | 00:02:00       | 00:00:02.4       | 2 years
+ 1 day 02:03:00 | 1 day 02:03:00 | 1 day 02:03:04.6 | 4 years
+(4 rows)
+
+ interval | interval |      interval       
+----------+----------+---------------------
+ 00:02:00 | 00:02:00 | {00:00:00,00:00:00}
+(1 row)
+
+copy s1 to stdout with ; copy s1 to stdout with (format csv); copy s1 to stdout with csv header;
+1	a
+1,a
+p,q
+1,a
+drop table s1, at1, iv cascade;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to view v1
+drop cascades to view v2
+DROP TABLE

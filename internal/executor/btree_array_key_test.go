@@ -7,6 +7,7 @@ import (
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // arrayKeyOracleOrder is the ordering PostgreSQL 18.3 itself reports for these
@@ -70,16 +71,25 @@ func TestEncodeArrayBTreeKeyTextElements(t *testing.T) {
 	}
 }
 
-// TestEncodeArrayBTreeKeyDeclinesMultidim pins the deliberate refusal: goopg's
-// array codec only ever writes ndim=1/lbound=1, so array_cmp's dimensionality
-// tie-breaks cannot be reproduced and a nested literal must be declined rather
-// than flattened into a key that claims an order it does not have.
-func TestEncodeArrayBTreeKeyDeclinesMultidim(t *testing.T) {
-	col := &catalog.Column{Name: "a", Type: catalog.Type{Name: "int4", IsArray: true}}
-	if _, err := encodeBTreeKeyForColumn(nil, NewStringDatum("{{1,2},{3,4}}"), col, 0); err == nil {
-		t.Fatal("multidimensional array literal was accepted as a B-tree key")
-	} else if err.Code != "0A000" {
-		t.Errorf("multidim array key error code = %s, want 0A000", err.Code)
+// TestEncodeArrayBTreeKeyShapes: arrays with the same elements are ordered by the
+// number of dimensions, their lengths and their lower bounds, as PostgreSQL 18.3
+// orders these, and the key gives the array back.
+func TestEncodeArrayBTreeKeyShapes(t *testing.T) {
+	col := catalog.Column{Name: "a", Type: catalog.Type{Name: "int4", IsArray: true}}
+	order := []string{"{1}", "[0:1]={1,2}", "{1,2}", "[2:3]={1,2}", "{{1,2}}", "{{1},{2}}", "{{{1,2}}}", "{{1,2},{3,4}}", "{1,2,3,5}", "{{1,NULL}}"}
+	var prev []byte
+	for i, lit := range order {
+		k, err := encodeBTreeKeyForColumn(nil, NewStringDatum(lit), &col, 0)
+		if err != nil {
+			t.Fatalf("encode %s: %v", lit, err)
+		}
+		if i > 0 && bytes.Compare(prev, k) >= 0 {
+			t.Errorf("key(%s)=%x is not below key(%s)=%x", order[i-1], prev, lit, k)
+		}
+		prev = k
+		if d, w, err := decodeArrayBTreeKey(k, col, array.DefaultOutputStyle()); err != nil || w != len(k) || d.StringValue() != lit {
+			t.Errorf("decode of %s = %v, %d of %d bytes, %v", lit, d, w, len(k), err)
+		}
 	}
 }
 

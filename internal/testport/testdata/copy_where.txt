@@ -1,0 +1,62 @@
+ERROR:  division by zero
+CONTEXT:  COPY t, line 1: "1	x"
+2|two|3|7
+2|two|3|7
+2|two|3|7
+3|three|4|7
+3|three|4|7
+ERROR:  generated columns are not supported in COPY FROM WHERE conditions
+DETAIL:  Column "g" is a generated column.
+ERROR:  generated columns are not supported in COPY FROM WHERE conditions
+DETAIL:  Column "g" is a generated column.
+ERROR:  cannot use subquery in COPY FROM WHERE condition
+LINE 1: copy t (a) from stdin where a in (select 1);
+                                      ^
+ERROR:  cannot use subquery in COPY FROM WHERE condition
+LINE 1: copy t (a) from stdin where a = (select 1);
+                                        ^
+ERROR:  cannot use subquery in COPY FROM WHERE condition
+LINE 1: copy t (a) from stdin where exists (select 1);
+                                    ^
+ERROR:  aggregate functions are not allowed in COPY FROM WHERE conditions
+LINE 1: copy t (a) from stdin where max(a) > 1;
+                                    ^
+ERROR:  window functions are not allowed in COPY FROM WHERE conditions
+LINE 1: copy t (a) from stdin where row_number() over () > 1;
+                                    ^
+ERROR:  set-returning functions are not allowed in COPY FROM WHERE conditions
+LINE 1: copy t (a) from stdin where generate_series(1,2) > 1;
+                                    ^
+ERROR:  set-returning functions are not allowed in COPY FROM WHERE conditions
+LINE 1: copy t (a) from stdin where srf() > 1;
+                                    ^
+ERROR:  grouping operations are not allowed in COPY FROM WHERE conditions
+LINE 1: copy t (a) from stdin where grouping(a) > 1;
+                                    ^
+ERROR:  argument of WHERE must be type boolean, not type integer
+LINE 1: copy t (a) from stdin where a;
+                                    ^
+ERROR:  column "nope" does not exist
+LINE 1: copy t (a) from stdin where nope = 1;
+                                    ^
+ERROR:  missing FROM-clause entry for table "x"
+LINE 1: copy t (a) from stdin where x.a = 1;
+                                    ^
+ERROR:  WHERE clause not allowed with COPY TO
+LINE 1: copy t to stdout where a = 1;
+                         ^
+ERROR:  cannot copy from partitioned table "p"
+HINT:  Try the COPY (SELECT ...) TO variant.
+1	a
+2	b
+1	a
+2	b
+NOTICE:  BEFORE (5,,,7)
+NOTICE:  v (5,x)
+ERROR:  permission denied for table p
+ERROR:  permission denied for table p
+1|a
+2|b
+3|c
+4|c
+5|c

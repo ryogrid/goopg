@@ -1,0 +1,17 @@
+create table t(ia int[], i int, ta text[], va varchar[], i8a int8[], da date[]);
+insert into t values ('{1,2}', 1, '{a,b}', '{a,b}', '{1,2}', '{2020-01-01}');
+select i from t where ia = array[1,2];
+select i from t where array[1,3] > ia and ia < array[2] and ia <> array[1];
+select i from t where ta = array['a','b'];
+select i from t where va = array['a','b'];
+select i from t where va = ta;
+select i from t where ia = i8a;
+select i from t where ia = ta;
+select i from t where ia = array['1','2'];
+select i from t where ia = i;
+select i from t where da = array[date '2020-01-01'];
+select i from t where i8a = array[1,2];
+select i from t where i8a = array[1,2]::int8[];
+select array[1,2] = array[1.0,2.0], array[1,2]::int8[] = array[1,2];
+update t set i = 2 where ia = array[1,2];
+delete from t where ia = array[1,2] returning i;

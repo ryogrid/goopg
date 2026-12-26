@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser/analyzer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // Fixed-width 4-byte "object identifier" storage family.
@@ -235,7 +237,7 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 	name := strings.TrimSpace(v.StringValue())
 	// regoperin / regoperatorin take digits as an OID but no "-" shorthand
 	// (parseNumericOid). M0149-0001h1a14.
-	if lt := strings.ToLower(typeName); lt == "regoper" || lt == "regoperator" {
+	if lt := typeName; lt == "regoper" || lt == "regoperator" {
 		if ctx == nil || ctx.Catalog == nil {
 			return v, nil
 		}
@@ -252,14 +254,16 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 	// M0119-0006 (67th slice).
 	if oid, ok, err := parseRegDashOrOid(name); ok {
 		if err != nil {
-			return NullDatum, err
+			return NullDatum, withPos(err, pos)
 		}
 		return NewIntDatum(int64(oid)), nil
 	}
 	if ctx == nil || ctx.Catalog == nil {
 		return v, nil
 	}
-	switch strings.ToLower(typeName) {
+	switch typeName {
+	case "regconfig", "regdictionary":
+		return textSearchIn(ctx, typeName, name, pos)
 	case "regclass":
 		connDBOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
 		segs, nameOK := splitRegIdentifiers(name)
@@ -280,7 +284,7 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		// database, since PG has no cross-database references. The message quotes
 		// the WHOLE dotted name, unlike the miss message below.
 		if len(segs) == 3 {
-			if !strings.EqualFold(segs[0], ctx.CurrentDatabase) {
+			if segs[0] != ctx.CurrentDatabase {
 				return NullDatum, &ExecError{Code: "0A000", Pos: pos,
 					Message: fmt.Sprintf("cross-database references are not implemented: %q", strings.Join(segs, "."))}
 			}
@@ -291,6 +295,9 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 			rel = segs[0]
 		} else {
 			schema, rel = segs[0], segs[1]
+		}
+		if err := checkSchemaUsage(ctx, schema, pos); err != nil {
+			return NullDatum, err
 		}
 		objName := parser.ObjectName{Schema: schema, Name: rel}
 		// An unqualified name walks the session's search_path
@@ -367,10 +374,16 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		if oid, ok := regtypeQuotedBuiltin(name); ok {
 			return NewIntDatum(int64(oid)), nil
 		}
+		suffix := ""
+		if elem, ok := strings.CutSuffix(name, "[]"); ok && strings.HasSuffix(strings.TrimSpace(elem), `"`) {
+			name, suffix = strings.TrimSpace(elem), "[]"
+		}
 		schema, typeName, nameOK := splitRegQualifiedName(name)
 		if !nameOK {
 			return NullDatum, &ExecError{Code: "42602", Pos: pos, Message: "invalid name syntax"}
 		}
+		typeName += suffix
+		schema = realTempSchema(ctx, schema)
 		// regtypein (regproc.c:1176) runs parseTypeString on the raw text, so a
 		// double-quoted name must be unquoted first; splitting also hands
 		// userTypeOIDForName a bare name, letting a schema-qualified user type
@@ -389,20 +402,23 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		// resolved by bare name once its schema is known to exist — no worse
 		// than before, and PG-correct for every schema-less spelling. The
 		// residual is the missing per-schema type namespace, not this arm.
+		if err := checkSchemaUsage(ctx, schema, pos); err != nil {
+			return NullDatum, err
+		}
 		if schema != "" && !schemaExistsForReg(ctx, schema) {
 			return NullDatum, &ExecError{Code: "3F000", Pos: pos,
 				Message: fmt.Sprintf("schema %q does not exist", schema)}
 		}
-		builtinVisible := schema == "" || strings.EqualFold(schema, "pg_catalog")
+		builtinVisible := schema == "" || schema == "pg_catalog"
 		if oid := catalog.TypeNameToOID(typeName); builtinVisible &&
-			(oid != catalog.OIDText || strings.EqualFold(typeName, "text")) {
+			(oid != catalog.OIDText || typeName == "text") {
 			return NewIntDatum(int64(oid)), nil
 		}
 		// Every other pg_catalog type by its format_type spelling (cstring,
 		// anyelement, int4range — TypeNameToOID knows only a subset).
 		// M0149-0001h1a22.
 		if builtinVisible {
-			if oid, ok := catalog.BuiltinTypeOIDByFormatName(strings.ToLower(typeName)); ok {
+			if oid, ok := catalog.BuiltinTypeOIDByFormatName(typeName); ok {
 				return NewIntDatum(int64(oid)), nil
 			}
 			// A typname: "_aclitem" (aclitem[]), a quoted keyword "any".
@@ -415,13 +431,26 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		// answer to their schema, or bare when it is on search_path.
 		// M0149-0001h1a85a.
 		if oid, ok := catalog.InformationSchemaTypeOID(typeName); ok &&
-			(strings.EqualFold(schema, "information_schema") || schema == "" && informationSchemaOnPath(ctx)) {
+			(schema == "information_schema" || schema == "" && informationSchemaOnPath(ctx)) {
 			return NewIntDatum(int64(oid)), nil
 		}
-		if !strings.EqualFold(schema, "pg_catalog") {
+		if schema != "pg_catalog" {
+			if schema != "" { // several schemas can have a domain of the name
+				if d, ok := ctx.Catalog.LookupDomain(schema + "." + typeName); ok {
+					return NewIntDatum(int64(d.OID)), nil
+				}
+			}
 			if oid, ok := userTypeOIDForName(ctx.Catalog, typeName); ok &&
 				userTypeOnPath(ctx, oid, schema) {
 				return NewIntDatum(int64(oid)), nil
+			}
+			if elem, isArray := strings.CutSuffix(typeName, "[]"); isArray {
+				elem = strings.TrimSpace(elem)
+				if oid, ok := userTypeOIDForName(ctx.Catalog, elem); ok && userTypeOnPath(ctx, oid, schema) {
+					if oid = parsefunc.NewCatalog(ctx.Catalog).TypeOID(catalog.Type{Name: elem, IsArray: true}); oid != 0 {
+						return NewIntDatum(int64(oid)), nil
+					}
+				}
 			}
 			if oid, ok := relationRowtypeForName(ctx, schema, typeName); ok {
 				return NewIntDatum(int64(oid)), nil
@@ -439,7 +468,7 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		// original string, parens and quotes included (regproc.c:112, regproc.c
 		// :279) — so the message below uses `raw`, not the parsed form.
 		raw := name
-		if strings.EqualFold(typeName, "regprocedure") {
+		if typeName == "regprocedure" {
 			// parseNameAndArgTypes' syntax errors (22P02: a missing paren, an
 			// empty or unbalanced type name) come before any lookup.
 			if _, _, _, perr := regParseNameAndArgTypes(raw, false, ctx, pos); perr != nil {
@@ -452,6 +481,10 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		schema, fn, nameOK := splitRegQualifiedName(name)
 		if !nameOK {
 			return NullDatum, &ExecError{Code: "42602", Pos: pos, Message: "invalid name syntax"}
+		}
+		schema = realTempSchema(ctx, schema)
+		if err := checkSchemaUsage(ctx, schema, pos); err != nil {
+			return NullDatum, err
 		}
 		// Thread the connection's dbOid into the routine lookup — the 4e-series
 		// routine registry keys routines by (dbOid, schema, name), so an
@@ -466,7 +499,7 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		// regprocedure, by its argument types (M0149-0001h1a32).
 		if rs := routineRegistry(ctx); rs != nil {
 			oid, found, err := resolveUserRoutineOnPath(rs, schema, fn, raw,
-				strings.EqualFold(typeName, "regprocedure"), ctx, connDBOid, pos)
+				typeName == "regprocedure", ctx, connDBOid, pos)
 			if err != nil {
 				return NullDatum, err
 			}
@@ -478,8 +511,8 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		// shortcut: LookupBuiltinProc answers one overload per name, so
 		// 'exp(double precision)' must not resolve to exp(numeric)
 		// (FunctionIsVisible's round trip relies on it). M0149-0001h1a32.
-		if strings.EqualFold(typeName, "regprocedure") &&
-			(schema == "" || strings.EqualFold(schema, "pg_catalog")) {
+		if typeName == "regprocedure" &&
+			(schema == "" || schema == "pg_catalog") {
 			if args, ok := regprocedureArgTypes(raw, ctx); ok {
 				if oid, found := builtinProcByArgs(fn, args); found {
 					return NewIntDatum(int64(oid)), nil
@@ -492,8 +525,8 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		// The full pg_proc.dat seed (M0149-0001h1a13): regprocedurein matches
 		// the exact signature (LookupFuncWithArgs over the parsed arg types);
 		// regprocin needs a unique name (42725 "more than one function named").
-		if schema == "" || strings.EqualFold(schema, "pg_catalog") {
-			if strings.EqualFold(typeName, "regprocedure") {
+		if schema == "" || schema == "pg_catalog" {
+			if typeName == "regprocedure" {
 				if args, ok := regprocedureArgTypes(raw, ctx); ok {
 					if oid, found := catalog.LookupProcForNode(strings.ToLower(fn), args); found {
 						return NewIntDatum(int64(oid)), nil
@@ -506,16 +539,6 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 				}
 				return NewIntDatum(int64(oid)), nil
 			}
-		}
-		// CREATE AGGREGATE routines never land in the Routines() registry
-		// (they live in their own userAggregates map — see
-		// InMemory.RegisterUserAggregate) even though writeAggregateCatalogRows
-		// gives them a real pg_proc heap row with prokind='a'. Without this
-		// fallback, `'myavg'::regproc` (and any pg_aggregate query keyed off
-		// it, per create_aggregate.sql) misses despite the pg_proc row being
-		// visible to a plain SELECT. M0134-0108.
-		if agg, ok := ctx.Catalog.LookupUserAggregateByName(fn); ok {
-			return NewIntDatum(int64(agg.OID)), nil
 		}
 		return NullDatum, &ExecError{Code: "42883", Pos: pos,
 			Message: fmt.Sprintf("function %q does not exist", raw)}
@@ -567,6 +590,9 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		if !nameOK {
 			return NullDatum, &ExecError{Code: "42602", Pos: pos, Message: "invalid name syntax"}
 		}
+		if err := checkSchemaUsage(ctx, schema, pos); err != nil {
+			return NullDatum, err
+		}
 		var oid uint32
 		if schema != "" {
 			if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
@@ -575,7 +601,7 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 				}
 			}
 			// The seeded collations live in pg_catalog.
-			if oid == 0 && strings.EqualFold(schema, "pg_catalog") {
+			if oid == 0 && schema == "pg_catalog" {
 				oid, _ = catalog.BuiltinCollationOIDByName(coll)
 			}
 		} else if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
@@ -588,6 +614,14 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 			Message: fmt.Sprintf("collation %q for encoding %q does not exist", regDisplayName(schema, coll), "UTF8")}
 	}
 	return v, nil
+}
+
+// withPos adds the position of a literal to the error of its input function.
+func withPos(err error, pos int) error {
+	if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
+		ee.Pos = pos
+	}
+	return err
 }
 
 // parseRegDashOrOid mirrors upstream parseDashOrOid (regproc.c:1865-1882): a
@@ -696,6 +730,19 @@ func RegOutVisible(typeName string, oid uint32, cat catalog.Catalog, visible fun
 // RegOutSession is RegOutVisible for the search_path and the database of a
 // session.
 func RegOutSession(ctx *Context, typeName string, oid uint32) string {
+	switch typeName {
+	case "regoper": // looks for the operator on the search_path itself
+		return regoperOut(oid, ctx)
+	case "regoperator":
+		return regoperatorOut(oid, ctx)
+	case "regconfig", "regdictionary":
+		// Another object of the name can hide this one, though its schema is in the path.
+		if visible, exists := textSearchVisible(ctx, typeName, oid); exists {
+			im, _ := underlyingInMemory(ctx.Catalog)
+			name, _ := textSearchName(im, typeName, oid, func(string) bool { return !visible }, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+			return name
+		}
+	}
 	return RegOutVisible(typeName, oid, ctx.Catalog, func(s string) bool { return RegObjectSchemaVisible(ctx, s) },
 		catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 }
@@ -753,7 +800,7 @@ func RegOutRendererVisible(cat catalog.Catalog, visible func(schema string) bool
 // arglist, the base-RegOut behavior). dbOid scopes the database-local relation
 // lookups (see RegOut).
 func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func(schema string) bool, argVisible func(schema string) bool, dbOid ...uint32) string {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "regoper":
 		return regoperOut(oid, &Context{Catalog: cat})
 	case "regoperator":
@@ -763,7 +810,14 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 		return "-"
 	}
 	im, hasIM := cat.(*catalog.InMemory)
-	switch strings.ToLower(typeName) {
+	qualifySchema := qualify
+	qualify = func(schema string) bool {
+		if schema == "" { // the objects of public do not name it
+			schema = "public"
+		}
+		return qualifySchema(schema)
+	}
+	switch typeName {
 	case "regclass":
 		if hasIM {
 			// dbOid-scope the pg_class lookup so a relation owned by ANOTHER
@@ -773,10 +827,12 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 			// 33). Empty dbOid keeps the DefaultDBOid default for the SELECT/COPY
 			// siblings, whose callers predate the scoping.
 			if tbl, ok := im.LookupTableByOID(oid, dbOid...); ok {
-				return regOutQualified(tbl.Schema, tbl.Name, qualify(tbl.Schema))
+				own, hidden := im.TempVisibility(tbl.Schema, tbl.Name, dbOid...)
+				return regOutQualified(cmp.Or(tbl.Schema, "public"), tbl.Name, !own && (hidden || qualify(tbl.Schema)))
 			}
 			if idx, ok := im.LookupIndexByOID(oid, dbOid...); ok {
-				return regOutQualified(idx.Schema, idx.Name, qualify(idx.Schema))
+				own, hidden := im.TempVisibility(idx.Schema, idx.Name, dbOid...)
+				return regOutQualified(cmp.Or(idx.Schema, "public"), idx.Name, !own && (hidden || qualify(idx.Schema)))
 			}
 			// A synthetic TOAST relation OID (parent OID + 100M) or TOAST index
 			// OID (+200M) lives only in the virtual pg_class builder, not
@@ -816,11 +872,10 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 			// input-side fallback just above (Hard-won Rule #2). Without this,
 			// an aggfnoid::regproc render (create_aggregate.sql's catalog
 			// SELECTs) falls through to the raw-OID pass-through below instead
-			// of PG's resolved name. M0134-0108. UserAggregate carries no
-			// per-object schema today, so this always renders bare/unqualified
-			// (matching the common public-schema case the test exercises).
+			// of PG's resolved name. M0134-0108.
 			if agg, ok := cat.LookupUserAggregateByOID(oid); ok {
-				return pgQuoteIdent(agg.Name)
+				schema := aggregateSchemaName(cat, agg)
+				return regOutQualified(schema, agg.Name, qualify(schema))
 			}
 		}
 	case "regprocedure":
@@ -847,8 +902,25 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 			// 1342). Base RegOut passes a nil predicate (bare arglist).
 			return regOutQualified(schema, name, qualify(schema)) + "(" + regprocedureArglist(argTypes, argVisible) + ")"
 		}
+		if cat != nil {
+			if agg, ok := cat.LookupUserAggregateByOID(oid); ok {
+				args, schema := make([]string, len(agg.ArgTypes)), aggregateSchemaName(cat, agg)
+				for i, t := range agg.ArgTypes {
+					args[i] = RegtypeName(cat, RoutineTypeOID(cat, t), func(s string) bool { return argVisible != nil && !argVisible(s) })
+				}
+				return regOutQualified(schema, agg.Name, qualify(schema)) + "(" + strings.Join(args, ",") + ")"
+			}
+		}
 	case "regtype":
 		return RegtypeName(cat, oid, qualify)
+	case "regconfig", "regdictionary":
+		db := uint32(catalog.DefaultDBOid)
+		if len(dbOid) > 0 {
+			db = dbOid[0]
+		}
+		if name, ok := textSearchName(im, typeName, oid, qualify, db); ok {
+			return name
+		}
 	case "regnamespace":
 		// regnamespaceout (regproc.c): quote_identifier(schema name), the
 		// OID itself for a dangling one. M0149-0001h1a13.
@@ -994,17 +1066,18 @@ func splitArraySuffix(name string) (base string, isArray bool) {
 // IsRegIdentifierTypeName is isRegIdentifierTypeName for other packages.
 func IsRegIdentifierTypeName(name string) bool { return isRegIdentifierTypeName(name) }
 
-// isRegIdentifierTypeName reports whether name is one of the six reg* types
-// with a name→OID seam (regproc/regprocedure/regclass/regtype/regrole/
-// regcollation). `oid` and `cid` are numeric-only and deliberately excluded.
+// isRegIdentifierTypeName reports whether name is one of the reg* types. `oid` and `cid` are numeric-only and deliberately excluded.
 // Shared by the COPY FROM coerce filter and the COPY TO renderer guard so the
 // two COPY directions agree on the family; the encode/align arms (codec.go)
 // keep their own WIDER list because they also cover oid/cid. M0119-0006 (68th
 // slice).
 func isRegIdentifierTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	if len(name) < 7 || name[0]|0x20 != 'r' {
+		return false // most names, and this runs for every value
+	}
+	switch name {
 	case "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation",
-		"regnamespace", "regoper", "regoperator":
+		"regnamespace", "regoper", "regoperator", "regconfig", "regdictionary":
 		return true
 	}
 	return false
@@ -1050,45 +1123,30 @@ func lookupTableOnSearchPath(ctx *Context, name parser.ObjectName, dbOid uint32)
 }
 
 func init() {
-	// typenameType for the analyzer's typed-literal check: the regtype input
-	// resolver, which knows built-in, user, array and qualified names.
-	// M0149-0001h1a85.
-	//
-	// The check only refuses a name that is no type at all: it has no
-	// session, so it cannot apply search_path, and an unqualified user type
-	// of that name in any schema is accepted (the cast itself resolves it).
-	// Array spellings check their element type; float and dec are the SQL
-	// aliases gram.y rewrites. M0149-0001h1a85a.
-	analyzer.TypeNameExists = func(cat catalog.Catalog, schema, name string) bool {
-		for strings.HasSuffix(name, "[]") {
-			name = strings.TrimSuffix(name, "[]")
-		}
-		if name == "" {
-			return true
-		}
-		if schema == "" {
-			switch strings.ToLower(name) {
-			case "float", "dec":
-				return true
+	analyzer.ResolveColumnDefinition = resolveColumnDefinition
+}
+
+// sessionTypeScope peels catalog wrappers down to the in-memory catalog and
+// returns it with the outermost search-path layer that carries a path (nil
+// when there is none).
+func sessionTypeScope(cat catalog.Catalog) (*catalog.InMemory, *catalog.SearchPathCatalog) {
+	var sp *catalog.SearchPathCatalog
+	for cur := cat; cur != nil; {
+		switch x := cur.(type) {
+		case *catalog.InMemory:
+			return x, sp
+		case *catalog.SearchPathCatalog:
+			if sp == nil && x.GetSchemas != nil {
+				sp = x
 			}
 		}
-		full := quoteRegIdentPart(name)
-		if schema != "" {
-			full = quoteRegIdentPart(schema) + "." + full
+		u, ok := cur.(interface{ Unwrap() catalog.Catalog })
+		if !ok {
+			return nil, sp
 		}
-		if d, err := regIdentifierInput(NewStringDatum(full), "regtype", &Context{Catalog: cat}, 0); err == nil && d.Kind == KindInt {
-			return true
-		}
-		if schema == "" {
-			if _, ok := userTypeOIDForName(cat, name); ok {
-				return true
-			}
-			if _, ok := cat.LookupTable(parser.ObjectName{Name: name}); ok {
-				return true // a table's row type
-			}
-		}
-		return false
+		cur = u.Unwrap()
 	}
+	return nil, sp
 }
 
 // quoteRegIdentPart double-quotes a name part that is not a plain lower-case
@@ -1109,7 +1167,7 @@ func informationSchemaOnPath(ctx *Context) bool {
 		return false
 	}
 	for _, sch := range searchPathSchemas(ctx) {
-		if strings.EqualFold(sch, "information_schema") {
+		if sch == "information_schema" {
 			return true
 		}
 	}

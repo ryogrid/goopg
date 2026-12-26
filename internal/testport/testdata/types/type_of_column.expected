@@ -1,0 +1,41 @@
+-- %TYPE in signatures, also of tables named by keywords.
+create table t(a int, b varchar(4)); create table "begin"(a int); create table abort(a int);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create function g1(x t.a%type) returns table(y t.b%type, z t.a%type) language sql as 'select ''a''::varchar, 1';
+NOTICE:  type reference t.a%TYPE converted to integer
+NOTICE:  type reference t.b%TYPE converted to character varying
+NOTICE:  type reference t.a%TYPE converted to integer
+CREATE FUNCTION
+create function g2(x t.a%type, w t.b%type) returns t.a%type language sql as 'select 1';
+NOTICE:  type reference t.a%TYPE converted to integer
+NOTICE:  type reference t.b%TYPE converted to character varying
+NOTICE:  type reference t.a%TYPE converted to integer
+CREATE FUNCTION
+create function g3(x nota.a%type) returns int language sql as 'select 1';
+ERROR:  relation "nota" does not exist
+create function g4(x t.nocol%type) returns int language sql as 'select 1';
+ERROR:  column "nocol" of relation "t" does not exist
+LINE 1: create function g4(x t.nocol%type) returns int language sql ...
+                             ^
+create function g5(x begin.a%type) returns int language sql as 'select 1';
+NOTICE:  type reference begin.a%TYPE converted to integer
+CREATE FUNCTION
+create function g6(x abort.a%type) returns begin.a%type language sql as 'select 1';
+create function g7(x a%type) returns int language sql as 'select 1';
+create function g8(x public.t.a%type) returns setof public.t.a%type language sql as 'select 1';
+create function g9(x nosch.t.a%type) returns int language sql as 'select 1';
+create function g10() returns nota.a%type language sql as 'select 1';
+create function g11(x out t.a%type, inout y t.b%type) language sql as 'select 1,''a''::varchar';
+create function g12(x t.a%type[]) returns int language sql as 'select 1';
+create procedure g13(x t.a%type) language sql as 'select 1';
+drop function g2(t.a%type, t.b%type);
+alter function g1(t.a%type) rename to g1b;
+comment on function g1b(t.a%type) is 'x';
+do $$ declare x t.a%type; y t.nocol%type; begin end $$;
+do $$ declare x begin.a%type := 1; begin raise notice '%', x; end $$;
+create table tt(x t.a%type);
+ERROR:  syntax error at or near "%"
+LINE 2: create function g7(x a%type) returns int language sql as 'se...
+                              ^

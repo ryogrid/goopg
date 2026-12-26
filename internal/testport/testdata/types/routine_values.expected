@@ -1,0 +1,185 @@
+-- A variable takes the value of a query, too, through the assignment cast and with its
+-- own length.
+create function i1() returns text language plpgsql as 'declare i int; t text; d date; n numeric(6,2); v varchar(2); r regclass; b bool; begin select 1.5, true, ''2020-02-03 10:00''::timestamp, 1.239, ''pg_class''::regclass, ''yes''::text into i, t, d, n, r, b; return concat_ws(''|'', i, t, d, n, r, b); end';
+CREATE FUNCTION
+select i1();
+                i1                 
+-----------------------------------
+ 2|true|2020-02-03|1.24|pg_class|t
+(1 row)
+
+create function i2() returns text language plpgsql as 'declare i int; o text; begin for i in select 1.5 union all select 2.4 loop o := concat(o, i, '';''); end loop; return o; end';
+CREATE FUNCTION
+select i2();
+  i2  
+------
+ 2;2;
+(1 row)
+
+create function i4() returns text language plpgsql as 'declare t text; o text; begin for t in select x::oid::regclass from unnest(array[1259,1249]) x loop o := concat(o, t, '';''); end loop; return o; end';
+CREATE FUNCTION
+select i4();
+           i4           
+------------------------
+ pg_class;pg_attribute;
+(1 row)
+
+create function i5() returns text language plpgsql as 'declare t text; begin execute ''select 1259::regclass, true'' into t; return t; end';
+CREATE FUNCTION
+select i5();
+    i5    
+----------
+ pg_class
+(1 row)
+
+create function i7() returns text language plpgsql as 'declare i int; begin execute ''select 1.5'' into i; return i; end';
+CREATE FUNCTION
+select i7();
+ i7 
+----
+ 2
+(1 row)
+
+create table ii(a numeric);
+CREATE TABLE
+create function i8() returns text language plpgsql as 'declare i int; t text; begin insert into ii values (4.6) returning a into i; insert into ii values (1259) returning a::int::oid::regclass into t; return i || t; end';
+CREATE FUNCTION
+select i8();
+    i8     
+-----------
+ 5pg_class
+(1 row)
+
+create type ct as (a int, b text);
+CREATE TYPE
+create function i9() returns text language plpgsql as 'declare r ct; begin select 1.5, 1259::regclass into r; return r.a || r.b || r::text; end';
+CREATE FUNCTION
+select i9();
+          i9           
+-----------------------
+ 2pg_class(2,pg_class)
+(1 row)
+
+create function ib(out a int, out b text) language plpgsql as 'begin select 1.5, 1259::regclass into a, b; end';
+CREATE FUNCTION
+select * from ib();
+ a |    b     
+---+----------
+ 2 | pg_class
+(1 row)
+
+create function v1() returns text language plpgsql as 'declare v varchar(2); begin select ''abc'' into v; return v; exception when others then return sqlerrm; end';
+CREATE FUNCTION
+select v1();
+                      v1                      
+----------------------------------------------
+ value too long for type character varying(2)
+(1 row)
+
+create function v2() returns text language plpgsql as 'declare i int; begin select ''x''::text into i; return i; exception when others then return sqlerrm; end';
+CREATE FUNCTION
+select v2();
+                     v2                     
+--------------------------------------------
+ invalid input syntax for type integer: "x"
+(1 row)
+
+do $$ declare n numeric(6,2) := 1.239; v varchar(3); c char(4) := 'ab'; t timestamp(0) := '2020-01-01 00:00:00.7'; begin raise notice '% [%] %', n, c, t; n := 3.456; raise notice '%', n; begin v := 'abcd'; raise notice '%', v; exception when others then raise notice '% %', sqlstate, sqlerrm; end; v := 'ab'; raise notice '%', v; begin n := 12345.6; exception when others then raise notice '% %', sqlstate, sqlerrm; end; end $$;
+NOTICE:  1.24 [ab  ] 2020-01-01 00:00:01
+NOTICE:  3.46
+NOTICE:  22001 value too long for type character varying(3)
+NOTICE:  ab
+NOTICE:  22003 numeric field overflow
+DO
+do $$ declare v name; r regclass := 'pg_class'; w varchar; begin v := r; w := r; raise notice '% %', v, w; end $$;
+NOTICE:  pg_class pg_class
+DO
+create function r1(oid) returns text language plpgsql as 'declare r text = $1::regclass; s text; t name; begin select $1::regtype::text, $1::regclass into s, t; return r || s || t; end';
+CREATE FUNCTION
+select r1(23);
+     r1      
+-------------
+ 23integer23
+(1 row)
+
+create function r2(oid) returns text language plpgsql as 'declare r text = relname::text || reltype::regtype from pg_class where oid = $1; begin return r; end';
+CREATE FUNCTION
+select r2(1249);
+            r2            
+--------------------------
+ pg_attributepg_attribute
+(1 row)
+
+create function r3(d date) returns text language plpgsql as 'declare r text = max(d) from pg_class; begin return r; end';
+CREATE FUNCTION
+select r3('2020-02-03');
+     r3     
+------------
+ 2020-02-03
+(1 row)
+
+create function pd(a int = 3, b text = 'x') returns text language sql as 'select $1 || $2';
+CREATE FUNCTION
+select pd(), pd(4), pd(b => 'y');
+ pd | pd | pd 
+----+----+----
+ 3x | 4x | 3y
+(1 row)
+
+-- the statement of an EXECUTE does not see the parameters of the function
+create function dy(text) returns setof text language plpgsql as 'declare l text; begin for l in execute $1 loop return next l; end loop; end';
+CREATE FUNCTION
+select dy('select 1');
+ dy 
+----
+ 1
+(1 row)
+
+do $$ begin perform dy('select $1'); exception when others then raise notice '% %', sqlstate, sqlerrm; end $$;
+NOTICE:  42P02 there is no parameter $1
+DO
+create function dz(text) returns void language plpgsql as 'begin execute $1; end';
+CREATE FUNCTION
+do $$ begin perform dz('select $1'); exception when others then raise notice '% %', sqlstate, sqlerrm; end $$;
+NOTICE:  42P02 there is no parameter $1
+DO
+create function du(int) returns text language plpgsql as 'declare r text; begin execute ''select $1 + 1'' into r using $1 * 10; return r; end';
+CREATE FUNCTION
+select du(4);
+ du 
+----
+ 41
+(1 row)
+
+create function d1(a int = 1, b int) returns int language sql as 'select $1';
+ERROR:  input parameters after one with a default value must also have defaults
+LINE 1: create function d1(a int = 1, b int) returns int language sq...
+                                      ^
+create function d1(out int = 20) language sql as 'select 1';
+ERROR:  only input parameters can have default values
+LINE 1: create function d1(out int = 20) language sql as 'select 1';
+                           ^
+create function d1(a int = 1, out b int) language sql as 'select $1';
+CREATE FUNCTION
+create function d2(variadic a int[], b int) returns int language sql as 'select 1';
+ERROR:  VARIADIC parameter must be the last input parameter
+LINE 1: create function d2(variadic a int[], b int) returns int lang...
+                                             ^
+create function d2(variadic a int[], out b int) language sql as 'select 1';
+CREATE FUNCTION
+create procedure p1(a int default 1, out b int) language sql as 'select 1';
+ERROR:  procedure OUT parameters cannot appear after one with a default value
+LINE 1: create procedure p1(a int default 1, out b int) language sql...
+                                             ^
+create procedure p1(a int default 1, inout b int) language sql as 'select 1';
+ERROR:  input parameters after one with a default value must also have defaults
+LINE 1: create procedure p1(a int default 1, inout b int) language s...
+                                             ^
+create procedure p1(variadic a int[], out b int) language sql as 'select 1';
+ERROR:  VARIADIC parameter must be the last parameter
+LINE 1: create procedure p1(variadic a int[], out b int) language sq...
+                                              ^
+create procedure p1(variadic a int[], b int) language sql as 'select 1';
+ERROR:  VARIADIC parameter must be the last input parameter
+LINE 1: create procedure p1(variadic a int[], b int) language sql as...
+                                              ^

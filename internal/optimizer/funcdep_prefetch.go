@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"reflect"
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -46,10 +45,7 @@ func prefetchFuncDepPassthroughs(s *parser.SelectStmt, agg *aggregateSurface) {
 	// is a GROUP BY expression, and descending into it would add
 	// `i_item_desc` (determined by the item primary key) for nothing.
 	isGroupKey := func(e parser.Expr) bool {
-		if _, ok := agg.groupByExpr[parserExprKey(e)]; ok {
-			return true
-		}
-		_, ok := agg.groupByExprQual[qualifiedGroupKey(e)]
+		_, ok := agg.groupSlot(e)
 		return ok
 	}
 	for _, t := range s.Targets {
@@ -60,6 +56,10 @@ func prefetchFuncDepPassthroughs(s *parser.SelectStmt, agg *aggregateSurface) {
 			_, _, _ = resolveTargetsAfterAggregate([]parser.ResTarget{t}, agg)
 			continue
 		}
+		if item, ok := t.Expr.(*starItem); ok {
+			_, _ = resolveExprAfterAggregate(item, agg)
+			continue
+		}
 		walkParserColumnRefs(reflect.ValueOf(t.Expr), visit, isGroupKey, 0)
 	}
 	for _, o := range s.OrderBy {
@@ -68,6 +68,26 @@ func prefetchFuncDepPassthroughs(s *parser.SelectStmt, agg *aggregateSurface) {
 	for _, e := range s.DistinctOn {
 		walkParserColumnRefs(reflect.ValueOf(e), visit, isGroupKey, 0)
 	}
+}
+
+// ParserColumnRefs visits every column reference of an expression without
+// subqueries, such as that of an index or a constraint.
+func ParserColumnRefs(e parser.Expr, visit func(*parser.ColumnRef)) {
+	walkParserColumnRefs(reflect.ValueOf(&e), visit, func(parser.Expr) bool { return false }, 0)
+}
+
+// collectParserColumns visits the columns of a query level that e reads, also in
+// aggregates.
+func collectParserColumns(e parser.Expr, visit func(*parser.ColumnRef)) {
+	walkParserColumnRefs(reflect.ValueOf(&e), visit, func(x parser.Expr) bool {
+		if fc, ok := x.(*parser.FuncCall); ok && isAggregateFunc(fc) {
+			for _, a := range fc.Args {
+				collectParserColumns(a, visit)
+			}
+			return true
+		}
+		return false
+	}, 0)
 }
 
 // walkParserColumnRefs visits every *parser.ColumnRef reachable from v through
@@ -104,7 +124,7 @@ func walkParserColumnRefs(v reflect.Value, visit func(*parser.ColumnRef), stop f
 			// a composite column `(c).p` the visit resolves nothing and its
 			// result is discarded, so the operand's own walk still runs.
 			if name := fieldSelectRelationRef(x.Arg); name != "" {
-				visit(parser.NewColumnRef(x.Pos(), []string{name, strings.ToLower(x.Field)}))
+				visit(parser.NewColumnRef(x.Pos(), []string{name, x.Field}))
 			}
 		case *parser.FuncCall:
 			if isAggregateFunc(x) {
@@ -123,4 +143,17 @@ func walkParserColumnRefs(v reflect.Value, visit func(*parser.ColumnRef), stop f
 			walkParserColumnRefs(v.Index(i), visit, stop, depth+1)
 		}
 	}
+}
+
+func hasParserSublink(e parser.Expr) (found bool) {
+	walkParserColumnRefs(reflect.ValueOf(e), func(*parser.ColumnRef) {}, func(e parser.Expr) bool {
+		switch x := e.(type) {
+		case *parser.SubqueryExpr, *parser.ExistsExpr, *parser.ArraySubqueryExpr:
+			found = true
+		case *parser.InExpr:
+			found = found || x.Subquery != nil
+		}
+		return found
+	}, 0)
+	return found
 }

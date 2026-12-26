@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -166,7 +165,7 @@ func relNarrowedColumns(rel *RelOptInfo) ([]keptColumn, bool) {
 			// Coordinate conversion, not an aside: neededKeepSet matches column
 			// names case-SENSITIVELY, while ColVarBytes is lowercase-keyed
 			// (tableColVarBytes).
-			w, found := colVar[strings.ToLower(col.Name)]
+			w, found := colVar[col.Name]
 			if !found {
 				// Unattributed column — decline the whole rel rather than
 				// contribute a silent zero.
@@ -176,7 +175,7 @@ func relNarrowedColumns(rel *RelOptInfo) ([]keptColumn, bool) {
 			// comment above.
 			kc.varBytes = w
 		}
-		if aw := colVar[strings.ToLower(col.Name)]; aw > 0 {
+		if aw := colVar[col.Name]; aw > 0 {
 			kc.width = int(aw)
 		} else if w, ok := derivedLeafColumnWidth(rel.baseLeaf, i); ok {
 			kc.width = w
@@ -430,21 +429,21 @@ func (s *searchCtx) narrowBaseRelCostWidths() {
 		if r == nil || r.baseLeaf == nil {
 			continue
 		}
-		narrowed := s.baseRelNarrowedWidths(r)
-		if !narrowed.ok {
-			continue
-		}
-		for _, p := range r.Pathlist {
-			if p == nil || p.NCols > 0 {
-				continue // index-only: already narrower, leave it
+		s.baseRelNarrowedWidths(r).applyToPathsOf(r)
+	}
+}
+
+// applyToPathsOf stamps the triple onto the paths of a rel, but for the
+// index-only ones: they are narrower already.
+func (n narrowedWidths) applyToPathsOf(rel *RelOptInfo) {
+	if !n.ok {
+		return
+	}
+	for _, paths := range [][]*Path{rel.Pathlist, rel.PartialPathlist} {
+		for _, p := range paths {
+			if p != nil && p.NCols == 0 {
+				n.applyTo(p)
 			}
-			narrowed.applyTo(p)
-		}
-		for _, p := range r.PartialPathlist {
-			if p == nil || p.NCols > 0 {
-				continue
-			}
-			narrowed.applyTo(p)
 		}
 	}
 }
@@ -472,6 +471,13 @@ func narrowJoinWidths(p *Path) {
 	if p.NCols > 0 {
 		return
 	}
+	// M0146-0234: the joinrel's own build_joinrel_tlist triple, the same for
+	// every path of the rel (rule 3), when it could be derived. That includes a
+	// partitionwise join's Append and a join on a foreign server.
+	if p.Rel != nil && p.Rel.joinNarrow.ok {
+		p.Rel.joinNarrow.applyTo(p)
+		return
+	}
 	// An explicit WHITELIST, never "has two children" and never "has a
 	// Jointype". `parser.JoinInner` is the ZERO VALUE, and `PathSetOp` has
 	// exactly two children, so either of those tests would read a set-op as an
@@ -482,12 +488,6 @@ func narrowJoinWidths(p *Path) {
 		return
 	}
 	if len(p.Children) != 2 {
-		return
-	}
-	// M0146-0234: the joinrel's own build_joinrel_tlist triple, the same for
-	// every path of the rel (rule 3), when it could be derived.
-	if p.Rel != nil && p.Rel.joinNarrow.ok {
-		p.Rel.joinNarrow.applyTo(p)
 		return
 	}
 	outer, inner := p.Children[0], p.Children[1]
@@ -515,18 +515,15 @@ func narrowJoinWidths(p *Path) {
 
 	// SEMI/ANTI publish the LHS only — the same rule the rel level applies via
 	// `joinPublishesInner`. Keyed on Jointype because the SpecialJoinInfo is
-	// not in scope at the constructors. JoinRight publishes BOTH sides;
-	// JoinFull never produces a path today, but is deliberately in the
-	// publishes-both arm so a future FULL executor cannot silently inherit the
-	// SEMI branch by falling through.
-	if p.Jointype == parser.JoinSemi || p.Jointype == parser.JoinAnti {
+	// not in scope at the constructors. RIGHT and FULL publish BOTH sides.
+	if p.Jointype == parser.JoinSemi || p.Jointype == parser.JoinAnti && !p.noMatch() {
 		p.NCols = pathNCols(outer)
 		p.AvgVarBytes = pathAvgVarBytes(outer)
 		p.OutputWidth = pathWidth(outer)
 		return
 	}
 	// M0146-0005dj: the right forms publish the INNER (the hashed LHS).
-	if p.Jointype == parser.JoinRightSemi || p.Jointype == parser.JoinRightAnti {
+	if p.Jointype == parser.JoinRightSemi || p.Jointype == parser.JoinRightAnti && !p.noMatch() {
 		p.NCols = pathNCols(inner)
 		p.AvgVarBytes = pathAvgVarBytes(inner)
 		p.OutputWidth = pathWidth(inner)
@@ -624,7 +621,7 @@ func subqueryVarWidth(idx int, n Node, depth int) (int, bool) {
 		return 0, false
 	}
 	switch x := n.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan, *ForeignScan:
 		tbl := scanTable(x)
 		out := x.Output()
 		if tbl == nil || idx >= len(out) {
@@ -676,7 +673,7 @@ func subqueryVarWidth(idx int, n Node, depth int) (int, bool) {
 		if x.Left == nil || x.Right == nil {
 			return 0, false
 		}
-		if lw := len(x.Left.Output()); idx >= lw {
+		if lw := x.leftOutputWidth(); idx >= lw {
 			return subqueryVarWidth(idx-lw, x.Right, depth+1)
 		}
 		return subqueryVarWidth(idx, x.Left, depth+1)

@@ -21,11 +21,11 @@ func TestMemoizeCallsAreTheOuterPathRows(t *testing.T) {
 	inner, _ := memoInnerRel(innerRelids, outerRelids, 1)
 	ip := inner.CheapestParameterized[1]
 
-	serial := getMemoizePath(s, outer, outer.CheapestTotal, ip, cp)
+	serial := getMemoizePath(s, outer, outer.CheapestTotal, ip, nil, cp)
 	partialOuter := *outer.CheapestTotal
 	partialOuter.Rows = 2000
 	partialOuter.ParallelWorkers = 4
-	partial := getMemoizePath(s, outer, &partialOuter, ip, cp)
+	partial := getMemoizePath(s, outer, &partialOuter, ip, nil, cp)
 	if serial == nil || partial == nil {
 		t.Fatalf("memoize path missing: serial=%v partial=%v", serial, partial)
 	}
@@ -33,8 +33,8 @@ func TestMemoizeCallsAreTheOuterPathRows(t *testing.T) {
 		t.Fatalf("per-worker rescan %.4f not above the serial %.4f; calls still read the rel's rows",
 			pathRescanTotal(partial), pathRescanTotal(serial))
 	}
-	nd, def := memoizeKeyNDistinct(s, ip, outer.Relids)
-	want, _ := costMemoizeRescan(cp, ip.Cost, ip.Rows, 2000, nd, def, pathNCols(ip), len(ip.IndexClauses), pathWidth(ip), memoizeKeyWidths(s, ip, outer.Relids))
+	nd, def := memoizeKeyNDistinct(s, testMemoizeKeys(t, s, ip, outer.Relids))
+	want, _ := costMemoizeRescan(cp, ip.Cost, ip.Rows, 2000, nd, def, pathNCols(ip), len(ip.IndexClauses), pathWidth(ip), memoizeKeyWidths(s, testMemoizeKeys(t, s, ip, outer.Relids)))
 	if got := pathRescanTotal(partial); got != want.Total {
 		t.Fatalf("per-worker rescan %.6f, want costMemoizeRescan at 2000 calls %.6f", got, want.Total)
 	}

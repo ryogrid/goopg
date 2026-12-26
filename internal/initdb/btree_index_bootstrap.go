@@ -22,6 +22,7 @@ import (
 	"strconv"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -255,6 +256,9 @@ func pgBuildBtreeBulkLoad(sortedTuples [][]byte, nkeyatts uint16) ([]byte, error
 			break
 		}
 		end := pos + maxTuplesPerNonRightmostLeaf
+		if len(executor.SysBtreePivot(sortedTuples[end-1], sortedTuples[end], nkeyatts)) > fixedIndexTupleSize {
+			end--
+		}
 		leafGroups = append(leafGroups, sortedTuples[pos:end])
 		pos = end
 	}
@@ -297,12 +301,11 @@ func pgBuildBtreeBulkLoad(sortedTuples [][]byte, nkeyatts uint16) ([]byte, error
 		// For our unique 16-byte indexes nkeyatts == nattrs, so there's no
 		// suffix to truncate and no heap-TID tiebreaker (firstright always
 		// strictly > lastleft on the prior leaf). For a non-unique index
-		// where consecutive tuples could tie on all keys, PG would append a
-		// heap-TID tiebreaker (BT_PIVOT_HEAP_TID_ATTR) here. None of the
-		// nailed indexes currently bulk-loaded need that.
+		// SysBtreePivot appends a heap TID where consecutive tuples tie on
+		// all keys.
 		var highKey []byte
 		if !isRightmost {
-			highKey = pgBuildBtreeLeafHighKey(leafGroups[li+1][0], nkeyatts)
+			highKey = executor.SysBtreePivot(group[len(group)-1], leafGroups[li+1][0], nkeyatts)
 		}
 		page, err := pgBuildBtreeLeafPage(group, highKey, prevBlock, nextBlock)
 		if err != nil {
@@ -315,8 +318,7 @@ func pgBuildBtreeBulkLoad(sortedTuples [][]byte, nkeyatts uint16) ([]byte, error
 	downlinks := make([][]byte, nLeaves)
 	downlinks[0] = pgBuildBtreeMinusInfinityDownlink(1 /* child block */)
 	for li := 1; li < nLeaves; li++ {
-		childBlock := uint32(li + 1)
-		downlinks[li] = pgBuildBtreeInternalDownlink(leafGroups[li][0], childBlock, nkeyatts)
+		downlinks[li] = leafDownlink(leafGroups, li, nkeyatts)
 	}
 	rootPage, err := pgBuildBtreeInternalRootPage(downlinks)
 	if err != nil {
@@ -371,6 +373,9 @@ func pgBuildBtreeBulkLoadSized(sortedTuples [][]byte, tupleSize int, nkeyatts ui
 			break
 		}
 		end := pos + maxPerNonRM
+		if len(executor.SysBtreePivot(sortedTuples[end-1], sortedTuples[end], nkeyatts)) > leafPayloadBytes-maxPerNonRM*bytesPerSlot-4 {
+			end--
+		}
 		leafGroups = append(leafGroups, sortedTuples[pos:end])
 		pos = end
 	}
@@ -389,7 +394,7 @@ func pgBuildBtreeBulkLoadSized(sortedTuples [][]byte, tupleSize int, nkeyatts ui
 		}
 		var highKey []byte
 		if !isRightmost {
-			highKey = pgBuildBtreeLeafHighKey(leafGroups[li+1][0], nkeyatts)
+			highKey = executor.SysBtreePivot(group[len(group)-1], leafGroups[li+1][0], nkeyatts)
 		}
 		page, err := pgBuildBtreeLeafPage(group, highKey, prevBlock, nextBlock)
 		if err != nil {
@@ -401,7 +406,7 @@ func pgBuildBtreeBulkLoadSized(sortedTuples [][]byte, tupleSize int, nkeyatts ui
 	downlinks := make([][]byte, nLeaves)
 	downlinks[0] = pgBuildBtreeMinusInfinityDownlink(1)
 	for li := 1; li < nLeaves; li++ {
-		downlinks[li] = pgBuildBtreeInternalDownlink(leafGroups[li][0], uint32(li+1), nkeyatts)
+		downlinks[li] = leafDownlink(leafGroups, li, nkeyatts)
 	}
 	rootPage, err := pgBuildBtreeInternalRootPage(downlinks)
 	if err != nil {
@@ -543,78 +548,10 @@ func pgBuildBtreeMinusInfinityDownlink(childBlock uint32) []byte {
 	return out
 }
 
-// pgBuildBtreeInternalDownlink builds a non-leftmost downlink tuple: a
-// full copy of the child page's first data tuple (PG's bulk-load copies
-// the leaf's `btps_lowkey` upward when finishing a leaf, see
-// `nbtsort.c:960 _bt_buildadd(wstate, state->btps_next, state->btps_lowkey,…)`),
-// with the heap-TID `ip_blkid` overwritten to the child block, `ip_posid`
-// set to `nkeyatts & BT_OFFSET_MASK`, and `INDEX_ALT_TID_MASK` set in
-// `t_info` (required on BTREE v4 pivots — see `BTreeTupleSetNAtts` in
-// nbtree.h).
-//
-// dataTuple must be the leaf's first data tuple verbatim (16 bytes).
-func pgBuildBtreeInternalDownlink(dataTuple []byte, childBlock uint32, nkeyatts uint16) []byte {
-	out := make([]byte, len(dataTuple))
-	copy(out, dataTuple)
-	le := binary.LittleEndian
-	// Overwrite ip_blkid with child block (struct-order bi_hi/bi_lo).
-	le.PutUint16(out[0:2], uint16(childBlock>>16))
-	le.PutUint16(out[2:4], uint16(childBlock&0xFFFF))
-	// ip_posid encodes nkeyatts in the low 12 bits (BT_OFFSET_MASK = 0x0FFF).
-	le.PutUint16(out[4:6], nkeyatts&btOffsetMask)
-	// Preserve the tuple's existing data layout; flip on INDEX_ALT_TID_MASK
-	// while keeping the size bits intact. t_info size bits cover the whole
-	// 16-byte tuple already (set by the data-tuple builder), so we OR in
-	// the pivot flag without touching the low 13 bits.
-	tinfo := le.Uint16(out[6:8])
-	le.PutUint16(out[6:8], tinfo|indexAltTIDMask)
-	return out
-}
-
-// pgBuildBtreeLeafHighKey transforms a leaf data tuple into a PG18-compatible
-// leaf P_HIKEY pivot tuple. PG18 V4 heapkeyspace btrees require leaf high
-// keys to satisfy `BTreeTupleIsPivot()` (INDEX_ALT_TID_MASK set in t_info and
-// BT_IS_POSTING NOT set in ip_posid), otherwise `_bt_check_natts`
-// (`postgres/src/backend/access/nbtree/nbtutils.c:4163`) returns false and
-// every PG backend aborts at `nbtsearch.c:707` the first time `_bt_compare`
-// descends past the multi-leaf root. Step 3av's `pgBuildBtreeBulkLoad` shipped
-// with a verbatim data-tuple copy for the high key, which was silently
-// accepted by every prior nailed index because they all fit on a single
-// leaf-root (no high key emitted). Step 3aw pushed
-// `pg_attribute_relid_attnum_index` (OID 2659) past the 407-tuple cap so the
-// slow path activated and the latent bug surfaced as
-//
-//	TRAP: failed Assert("_bt_check_natts(rel, key->heapkeyspace, page, offnum)"),
-//	File: "nbtsearch.c", Line: 707
-//
-// during `RelationCacheInitializePhase3 → systable_getnext` on every standby
-// backend startup.
-//
-// Encoding (mirrors a non-truncated heapkeyspace pivot with no heap-TID
-// tiebreaker — BT_PIVOT_HEAP_TID_ATTR clear, so the original heap TID
-// previously held in t_tid.ip_blkid becomes don't-care metadata bytes that
-// PG ignores for pivot tuples):
-//
-//   - t_info |= INDEX_ALT_TID_MASK (preserve low 13 size bits intact)
-//   - ip_posid = nkeyatts (low 12 bits; status bits cleared)
-//   - Key payload (bytes [8..]) and total tuple size unchanged
-//
-// `nkeyatts` must match the index's `indnkeyatts` (1 for pure-oid indexes,
-// 2 for the oid+int2 composite). Tuples returned by this helper round-trip
-// `BTreeTupleIsPivot == true`, `BTreeTupleGetNAtts == nkeyatts`, and
-// `BTreeTupleGetHeapTID == NULL`, which is exactly what
-// `_bt_check_natts`'s heapkeyspace pivot branch expects.
-func pgBuildBtreeLeafHighKey(dataTuple []byte, nkeyatts uint16) []byte {
-	out := make([]byte, len(dataTuple))
-	copy(out, dataTuple)
-	le := binary.LittleEndian
-	// ip_posid: low 12 bits = nkeyatts; clear status bits (no BT_IS_POSTING,
-	// no BT_PIVOT_HEAP_TID_ATTR).
-	le.PutUint16(out[4:6], nkeyatts&btOffsetMask)
-	// t_info: OR in INDEX_ALT_TID_MASK; preserve size bits in the low 13.
-	tinfo := le.Uint16(out[6:8])
-	le.PutUint16(out[6:8], tinfo|indexAltTIDMask)
-	return out
+// leafDownlink is the parent's link to leaf li (at block li+1), li > 0.
+func leafDownlink(leafGroups [][][]byte, li int, nkeyatts uint16) []byte {
+	left := leafGroups[li-1]
+	return executor.SysBtreeDownlink(executor.SysBtreePivot(left[len(left)-1], leafGroups[li][0], nkeyatts), uint32(li+1))
 }
 
 // pgBuildBtreeMetapageWithRoot mirrors makeBtreeRootPage but takes a

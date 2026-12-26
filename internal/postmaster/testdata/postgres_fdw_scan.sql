@@ -354,6 +354,8 @@ EXPLAIN SELECT * FROM ft1 ORDER BY c3
 \sql SELECT * FROM few, ft1 WHERE ft1.c1 = few.b
 \sql SELECT * FROM few, ft1 WHERE few.b + 1 = ft1.c1
 \sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 = 7
+\sql SELECT * FROM (SELECT b, a FROM few OFFSET 0) x, ft1 WHERE x.b = ft1.c1 AND x.a = ft1.c2
+SELECT ft1.c1, ft1.c2 FROM (SELECT b, a FROM few UNION ALL SELECT 48, 8 OFFSET 0) x, ft1 WHERE x.b = ft1.c1 AND x.a = ft1.c2
 \sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c3 = few.t
 \sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + few.a)
 \sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 > few.a

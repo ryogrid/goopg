@@ -55,6 +55,8 @@ func hotChainContinues(prev, next storage.HeapTupleHeader) bool {
 // ItemIDRedirect line pointers (created by opportunistic pruning when a chain
 // root is freed) are followed transparently — the redirect leads to the live
 // chain tip, skipping the freed slots.
+// Only the start of a chain can be one: further on it is the root of another
+// row, which got the slot after the update that made the link was rolled back.
 func followHOTChain(page storage.Page, startSlot uint16, snap transam.Snapshot, xid storage.TransactionID, mxs *multixact.Store, curcid storage.CommandId, combo *transam.ComboCIDStore, subx transam.SubxactResolver) (storage.HeapTuple, uint16, bool) {
 	// A chain visits distinct slots of ONE page, so MaxHeapTuplesPerPage is
 	// both the tightest correct cycle guard and the only bound PG's
@@ -72,7 +74,7 @@ func followHOTChain(page storage.Page, startSlot uint16, snap transam.Snapshot, 
 		if err != nil {
 			return storage.HeapTuple{}, 0, false
 		}
-		if item.Flags == storage.ItemIDRedirect {
+		if item.Flags == storage.ItemIDRedirect && i == 0 {
 			// Pruning converted this slot to a redirect. Follow it.
 			next := item.Offset // Offset holds the redirect target slot
 			if next == cur {
@@ -123,7 +125,7 @@ func followHOTChainNoCopy(page storage.Page, startSlot uint16, snap transam.Snap
 		if err != nil {
 			return storage.HeapTuple{}, 0, false
 		}
-		if item.Flags == storage.ItemIDRedirect {
+		if item.Flags == storage.ItemIDRedirect && i == 0 {
 			next := item.Offset
 			if next == cur {
 				return storage.HeapTuple{}, 0, false
@@ -159,8 +161,8 @@ func followHOTChainNoCopy(page storage.Page, startSlot uint16, snap transam.Snap
 }
 
 // eachHeapChainMember iterates the same-page update chain rooted at
-// startSlot on an already content-RLocked page: ItemIDRedirect stubs are
-// followed transparently and every ItemIDNormal member is yielded to fn in
+// startSlot on an already content-RLocked page: an ItemIDRedirect at
+// startSlot is followed and every ItemIDNormal member is yielded to fn in
 // chain order. A false return from fn ends the walk; a true return
 // continues to the member's HOT successor (IsHotUpdated → CTID.Offset) when
 // one exists, and ends it otherwise. A missing slot, a non-normal
@@ -180,7 +182,7 @@ func eachHeapChainMember(page storage.Page, startSlot uint16, fn func(t storage.
 		if err != nil {
 			return
 		}
-		if item.Flags == storage.ItemIDRedirect {
+		if item.Flags == storage.ItemIDRedirect && i == 0 {
 			next := item.Offset
 			if next == cur {
 				return
@@ -235,7 +237,7 @@ func heapChainDeadToAll(page storage.Page, startSlot uint16, oldestXmin storage.
 		if err != nil {
 			return false
 		}
-		if item.Flags == storage.ItemIDRedirect {
+		if item.Flags == storage.ItemIDRedirect && i == 0 {
 			next := item.Offset
 			if next == cur {
 				return false
@@ -288,6 +290,9 @@ func (o *indexScanOp) flushKills() {
 }
 
 type indexScanOp struct {
+	heapPin      *storage.Slot // see unpinHeap
+	heapPinBlock storage.BlockNumber
+
 	// cond is plan.Cond compiled for the per-row filter (C43).
 	cond compiledCond
 	// filterRemoved counts the visible tuples cond rejected — PG's
@@ -310,6 +315,8 @@ type indexScanOp struct {
 
 	plan *optimizer.IndexScan
 	ctx  *Context
+	// early is the condition of the Filter above, nil if that evaluates it alone.
+	early *indexEarlyQual
 	// enumTypes[i] is non-nil when Table.Columns[i] is a user-defined enum,
 	// resolved ONCE in openPrep. Before this existed, Next() asked the
 	// catalog per column PER ROW — 17.94% of TPC-H CPU on a schema with no
@@ -408,18 +415,11 @@ type indexScanOp struct {
 	// groups, unlike SAOP's possibly-duplicated array elements.
 	skip btreeSkipEnum
 
-	// pidx is the shared leaf-block claim set when this scan is a Gather
-	// worker's driving scan (C-19c, the plain-index-scan sibling of the IOS's
-	// M0134-0189 field); nil for a serial scan, and a nil receiver claims
-	// every block (parallel_scan.go). leafMemo caches this worker's verdicts.
-	//
-	// Only the single-range site in Rescan consults it. The SAOP multi-descent
-	// (rescanSAOP) and the NLI-driven re-probe are never a Gather's driving
-	// scan — the planner's drivingScan (optimizer/parallel.go) admits a plain
-	// index scan only as a bare range/full scan — so those sites stay serial
-	// by construction rather than by a filter they do not apply.
-	pidx     *parallelIndexScanState
-	leafMemo leafClaimMemo
+	// pidx is what the participants share when this scan is the driving scan of a
+	// Gather; nil for a serial scan (parallel_scan.go).
+	pidx *parallelIndexScanState
+
+	searches *int64 // EXPLAIN ANALYZE's count of descents
 
 	// M0054-0006a: state captured at Open() time and reused across
 	// Rescan() calls when the index probe is driven by an outer row
@@ -483,6 +483,8 @@ type indexScanOp struct {
 // setFilterRemoveCounter implements filterRemoveCounter: the probe owns its
 // Cond, so it owns the rejection count, as seqScanOp does for its absorbed
 // qual.
+func (o *indexScanOp) setIndexSearchCounter(n *int64) { o.searches = n }
+
 func (o *indexScanOp) setFilterRemoveCounter(p *int64) { o.filterRemoved = p }
 
 func newIndexScanOp(p *optimizer.IndexScan) *indexScanOp {
@@ -515,13 +517,6 @@ func (o *indexScanOp) Open(ctx *Context) error {
 	return o.Rescan(nil, 0)
 }
 
-// ownsLeaf reports whether this worker processes entries from leaf block blk
-// (C-19c). The memo makes the shared claim a once-per-leaf cost; see
-// leafClaimMemo.
-func (o *indexScanOp) ownsLeaf(blk storage.BlockNumber) bool {
-	return o.leafMemo.owns(o.pidx, blk)
-}
-
 // openPrep does the one-time setup that is independent of any outer
 // row binding: context capture, relation lock acquisition, and
 // btree.Open. NLI parents call this directly and then issue
@@ -531,7 +526,7 @@ func (o *indexScanOp) openPrep(ctx *Context) error {
 	if ctx.Pool == nil || ctx.Catalog == nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "IndexScan requires storage handles in Context"}
 	}
-	if o.plan.Table != nil && !dmlPrivilegePermittedAs(ctx, o.plan.Table, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
+	if o.plan.Table != nil && !ctx.permsChecked && !dmlPrivilegePermittedAs(ctx, o.plan.Table, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
 	if err := refuseForeignHeap(ctx, o.plan.Table); err != nil {
@@ -554,6 +549,9 @@ func (o *indexScanOp) openPrep(ctx *Context) error {
 	} else {
 		o.enumTypes = nil
 		o.colInfo = nil
+	}
+	if o.early != nil {
+		o.early.open(ctx, o.colInfo, o.enumTypes != nil)
 	}
 	// The TID batch keeps its capacity across Open/Close (M0122-0012 slice
 	// 81): a parameterised inner scan under a lateral join is closed and
@@ -620,6 +618,7 @@ func (o *indexScanOp) openPrep(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
 	o.tree = tree
+	tree.CountSearches(o.searches)
 	return nil
 }
 
@@ -639,6 +638,7 @@ func (o *indexScanOp) BindOuter(slot SlotView, outerWidth int) {
 // Rescan(nil, 0); the M0054-0006 NLI path calls Open once then Rescan
 // per outer row.
 func (o *indexScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
+	o.unpinHeap(true)
 	// M0142-0005b: the SSI gap-lock decision is deferred — the previous
 	// scan's verdict (if any) is recorded before its state is reset.
 	o.finalizeIndexScanSSI()
@@ -714,11 +714,11 @@ func (o *indexScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 	// the SAOP arm on purpose: a plan carrying both shapes is a planner bug,
 	// and rescanSkip's shape check is what reports it rather than silently
 	// running the SAOP half.
-	if o.plan.Backward && ((o.plan.SkipPrefix > 0 && !o.skipRangeScan()) || len(o.plan.SAOPKeys) > 0 || o.pidx != nil) {
-		// PG runs these backward too (array keys and skip arrays in reverse,
-		// a parallel scan's backward seize); goopg's planner does not
-		// produce them yet, so one reaching here is a planner bug.
-		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "backward index scan with a ScalarArrayOp, skip or parallel probe is not supported"}
+	if o.plan.Backward && ((o.plan.SkipPrefix > 0 && !o.skipRangeScan()) || len(o.plan.SAOPKeys) > 0) {
+		// PG runs these backward too (array keys and skip arrays in reverse);
+		// goopg's planner does not produce them yet, so one reaching here is a
+		// planner bug.
+		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "backward index scan with a ScalarArrayOp or skip probe is not supported"}
 	}
 	if o.plan.SkipPrefix > 0 && !o.skipRangeScan() {
 		return o.rescanSkip()
@@ -814,10 +814,10 @@ func (o *indexScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		// EXCLUSIVE so the whole equal-key group is skipped. (Tuple-format
 		// compositeUpperBound is a no-op; this matters for blob-format indexes.)
 		if len(o.plan.Index.Columns) > 1 {
-			if loBytes != nil && o.plan.LowOp == parser.OpGt {
+			if loBytes != nil && o.rangeLoExcl {
 				loBytes = o.ctx.compositeUpperBound(o.plan.Index, loBytes)
 			}
-			if hiBytes != nil && o.plan.HighOp != parser.OpLt {
+			if hiBytes != nil && !o.rangeHiExcl {
 				hiBytes = o.ctx.compositeUpperBound(o.plan.Index, hiBytes)
 			}
 		}
@@ -830,13 +830,8 @@ func (o *indexScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 	// (PG's index_getnext_tid model). HOT-chain follow + decode + detoast
 	// stay per Next() as M0092-0001 made them.
 	//
-	// C-19c: under a Gather the leaf filter partitions the TID stream across
-	// workers by index leaf block, exactly as the index-only scan's Open does
-	// (operators_indexonly.go). nil for a serial scan.
-	var leafFilter func(storage.BlockNumber) bool
-	if o.pidx != nil {
-		leafFilter = o.ownsLeaf
-	}
+	// The participants of a Gather share the position (parallelIndexScanState).
+	shared := o.pidx.scan(loBytes, hiBytes, loExcl, hiExcl)
 	// The cursor is re-aimed, not reallocated, per rescan (M0122-0012 slice
 	// 80): PG's btrescan reuses the scan's one BTScanOpaque, and a
 	// parameterised inner index scan rescans once per outer row.
@@ -844,7 +839,7 @@ func (o *indexScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		// M0148-0001c3a3: the same bounds, walked from the high end down
 		// (nbtree.ReverseScanCursor, _bt_lock_and_validate_left's
 		// concurrent-split recovery on every left step).
-		rcur, rerr := o.tree.NewReverseScanCursor(loBytes, hiBytes, loExcl, hiExcl)
+		rcur, rerr := o.tree.NewReverseScanCursor(loBytes, hiBytes, loExcl, hiExcl, shared)
 		if rerr != nil {
 			return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: rerr.Error()}
 		}
@@ -853,7 +848,7 @@ func (o *indexScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		if o.curSpare == nil {
 			o.curSpare = new(nbtree.ScanCursor)
 		}
-		if err := o.tree.ResetScanCursor(o.curSpare, loBytes, hiBytes, loExcl, hiExcl, leafFilter); err != nil {
+		if err := o.tree.ResetScanCursor(o.curSpare, loBytes, hiBytes, loExcl, hiExcl, shared); err != nil {
 			return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 		}
 		o.cur, o.rcur = o.curSpare, nil
@@ -993,7 +988,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 	if np >= len(sp.index.Columns) {
 		return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("SAOP probe on %q: an equality prefix of %d keys leaves no array column", sp.index.Name, np)}
 	}
-	col, ok := ctx.Catalog.LookupColumn(sp.table, sp.index.Columns[np])
+	col, ok := indexKeyColumnAt(ctx, sp.table, sp.index, np)
 	if !ok {
 		return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("indexed column %q not found on table %q", sp.index.Columns[np], sp.table.Name)}
 	}
@@ -1003,11 +998,11 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 	}
 	prefixParts := make([]indexProbeKeyPart, 0, np)
 	for i, pe := range sp.prefix {
-		pcol, pfound := ctx.Catalog.LookupColumn(sp.table, sp.index.Columns[i])
+		pcol, pfound := indexKeyColumnAt(ctx, sp.table, sp.index, i)
 		if !pfound {
 			return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: fmt.Sprintf("indexed column %q not found on table %q", sp.index.Columns[i], sp.table.Name)}
 		}
-		pv, perr := evalExprSlot(pe, outerSlot, ctx)
+		pv, _, perr := ctx.evalProbeBound(pcol, parser.OpEq, pe, outerSlot)
 		if perr != nil {
 			return nil, perr
 		}
@@ -1021,10 +1016,27 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 		ke    optimizer.Expr
 		parts []indexProbeKeyPart
 		key   []byte
+		// clamped: the element lies beyond the column's range, on the side
+		// where an inequality with it holds for every value.
+		clamped bool
 	}
-	elems := make([]saopElem, 0, len(sp.elems))
-	for _, ke := range sp.elems {
-		v, err := evalExprSlot(ke, outerSlot, ctx)
+	elemOp := sp.op
+	switch elemOp {
+	case parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+	default:
+		elemOp = parser.OpEq
+	}
+	elemExprs, err := ctx.saopArrayElems(*col, sp.elems, outerSlot)
+	if err != nil {
+		return nil, err
+	}
+	elems := make([]saopElem, 0, len(elemExprs))
+	for _, ke := range elemExprs {
+		raw, err := evalExprSlot(ke, outerSlot, ctx)
+		if err != nil {
+			return nil, err
+		}
+		v, _, err := ctx.probeBound(col, elemOp, raw, ke)
 		if err != nil {
 			return nil, err
 		}
@@ -1036,7 +1048,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 		if encErr != nil {
 			return nil, encErr
 		}
-		elems = append(elems, saopElem{ke: ke, parts: parts, key: key})
+		elems = append(elems, saopElem{ke: ke, parts: parts, key: key, clamped: v.Kind == KindInt && v.Int != raw.Int})
 	}
 	if tree != nil && len(elems) > 1 {
 		sort.SliceStable(elems, func(i, j int) bool { return tree.CompareLowBound(elems[i].key, elems[j].key) < 0 })
@@ -1044,6 +1056,8 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 		for _, e := range elems[1:] {
 			if tree.CompareLowBound(e.key, uniq[len(uniq)-1].key) != 0 {
 				uniq = append(uniq, e)
+			} else if e.clamped {
+				uniq[len(uniq)-1] = e
 			}
 		}
 		elems = uniq
@@ -1056,23 +1070,23 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 			return nil, &ExecError{Code: "XX000", Pos: sp.pos, Message: "ScalarArrayOp column quals without an index tree to compare them"}
 		}
 		reversed := rangeColumnReversed(ctx, sp.index, np)
-		qualKey := func(e optimizer.Expr) ([]byte, bool, error) {
-			v, err := evalExprSlot(e, outerSlot, ctx)
+		qualKey := func(op parser.OpCode, e optimizer.Expr) ([]byte, parser.OpCode, bool, error) {
+			v, op, err := ctx.evalProbeBound(col, op, e, outerSlot)
 			if err != nil || v.IsNull() {
-				return nil, false, err
+				return nil, op, false, err
 			}
 			k, encErr := ctx.indexProbeKey(sp.index, append(append(make([]indexProbeKeyPart, 0, np+1), prefixParts...), indexProbeKeyPart{col: col, val: v, pos: e.Pos()}))
 			if encErr != nil {
-				return nil, false, encErr
+				return nil, op, false, encErr
 			}
-			return k, true, nil
+			return k, op, true, nil
 		}
 		for _, q := range sp.colQuals {
 			var keep []saopElem
 			if q.Array != nil {
 				var keys [][]byte
 				for _, ae := range q.Array {
-					k, ok, err := qualKey(ae)
+					k, _, ok, err := qualKey(parser.OpEq, ae)
 					if err != nil {
 						return nil, err
 					}
@@ -1089,7 +1103,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 					}
 				}
 			} else {
-				k, ok, err := qualKey(q.Key)
+				k, op, ok, err := qualKey(q.Op, q.Key)
 				if err != nil {
 					return nil, err
 				}
@@ -1103,7 +1117,7 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 						c = -c
 					}
 					var admit bool
-					switch q.Op {
+					switch op {
 					case parser.OpLt:
 						admit = c < 0
 					case parser.OpLe:
@@ -1378,7 +1392,7 @@ func (o *indexScanOp) nextLeafBatch() (more bool, err error) {
 			o.tids = o.tids[:0]
 			o.poss = o.poss[:0]
 			o.idx = 0
-			more, werr := o.skip.walkLeaf(o.ctx, o.tree, o.plan.Index, o.plan.SkipPrefix, o.plan.Pos(), "indexScanOp", nil, o.scanAppendEntry)
+			more, werr := o.skip.walkLeaf(o.ctx, o.tree, o.plan.Index, o.plan.SkipPrefix, o.plan.Pos(), "indexScanOp", o.pidx, o.scanAppendEntry)
 			if werr != nil {
 				return false, werr
 			}
@@ -1422,7 +1436,7 @@ func (o *indexScanOp) nextLeafBatch() (more bool, err error) {
 				if !ok {
 					return false, nil
 				}
-				cur, cerr := o.tree.NewScanCursor(lo, hi, false, false, nil)
+				cur, cerr := o.tree.NewScanCursor(lo, hi, false, false, o.pidx.scan(lo, hi, false, false))
 				if cerr != nil {
 					return false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: cerr.Error()}
 				}
@@ -1439,11 +1453,13 @@ func (o *indexScanOp) nextLeafBatch() (more bool, err error) {
 			o.saopIdx++
 			// Each element's own exclusivity (indexRangeBounds); an
 			// unbounded element's prefix window is inclusive.
-			cur, cerr := o.tree.NewScanCursor(b[0], b[1], x[0], x[1], nil)
-			if cerr != nil {
+			if o.curSpare == nil {
+				o.curSpare = new(nbtree.ScanCursor)
+			}
+			if cerr := o.tree.NextWindow(o.curSpare, b[0], b[1], x[0], x[1], o.pidx.scan(b[0], b[1], x[0], x[1])); cerr != nil {
 				return false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: cerr.Error()}
 			}
-			o.cur = cur
+			o.cur = o.curSpare
 			continue
 		}
 		o.tids = o.tids[:0]
@@ -1462,6 +1478,31 @@ func (o *indexScanOp) nextLeafBatch() (more bool, err error) {
 		}
 		return true, nil
 	}
+}
+
+// pinHeap pins the heap page of the next tuple, or returns the one that is still pinned.
+func (o *indexScanOp) pinHeap(blk storage.BlockNumber) (*storage.Slot, error) {
+	if o.heapPin != nil && o.heapPinBlock == blk {
+		return o.heapPin, nil
+	}
+	o.unpinHeap(true)
+	slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: o.heapRel, Block: blk})
+	if err != nil {
+		return nil, err
+	}
+	o.heapPin, o.heapPinBlock = slot, blk
+	return slot, nil
+}
+
+// unpinHeap keeps the pin, if not forced, for a next tuple on the same page.
+// heapam_index_fetch_tuple keeps the last one until the scan ends. Here a scan that
+// nobody asks again must not hinder VACUUM.
+func (o *indexScanOp) unpinHeap(force bool) {
+	if o.heapPin == nil || !force && o.idx < len(o.tids) && o.tids[o.idx].Block == o.heapPinBlock {
+		return
+	}
+	o.ctx.Pool.Unpin(o.heapPin)
+	o.heapPin = nil
 }
 
 func (o *indexScanOp) Next() (TupleSlot, error) {
@@ -1488,7 +1529,7 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 		}
 		ptr := o.tids[o.idx]
 		o.idx++
-		slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: o.heapRel, Block: ptr.Block})
+		slot, err := o.pinHeap(ptr.Block)
 		if err != nil {
 			return nil, err
 		}
@@ -1536,7 +1577,7 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 				}
 			}
 			slot.RUnlock()
-			o.ctx.Pool.Unpin(slot)
+			o.unpinHeap(false)
 			// Tuple invisible (deleted / not yet committed at snap);
 			// register the SSI conflict-out then skip this TID.
 			if invisXmin != storage.InvalidTransactionID {
@@ -1560,20 +1601,37 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 			survivorBound = o.deformBound
 		}
 		var decErr error
-		if survivorBound < len(cols) {
+		rejected, from, off := false, 0, 0
+		if o.early != nil {
+			rejected, from, off, decErr = o.early.rejects(o, &tuple, int(tuple.Header.Infomask2&storage.HeapNattsMask))
+		}
+		if rejected || decErr != nil {
+			// nothing more to decode
+		} else if survivorBound < len(cols) || from > 0 {
 			// Tuple-decompose + range-decode by name: there is NO HeapTuple
 			// range helper, so natts comes from Infomask2 at this site.
 			natts := int(tuple.Header.Infomask2 & storage.HeapNattsMask)
-			_, decErr = decodeRowRangeInfo(o.scanRow, cols, o.colInfo, tuple.Data, tuple.Bitmap, natts, nil, o.arrayStyle, 0, survivorBound, 0)
+			_, decErr = decodeRowRangeInfo(o.scanRow, cols, o.colInfo, tuple.Data, tuple.Bitmap, natts, nil, o.arrayStyle, from, survivorBound, off)
 			poisonDeformTail(o.scanRow, survivorBound)
 		} else {
 			natts2 := int(tuple.Header.Infomask2 & storage.HeapNattsMask)
 			decErr = decodeRowIntoInfo(o.scanRow, cols, o.colInfo, tuple.Data, tuple.Bitmap, natts2, nil, o.arrayStyle)
 		}
 		slot.RUnlock()
-		o.ctx.Pool.Unpin(slot)
+		o.unpinHeap(false)
 		if decErr != nil {
-			continue // skip undecodable tuple (consistent with scanMatching)
+			return nil, unreadableTuple(o.heapRel, storage.ItemPointer{Block: ptr.Block, Offset: actualSlot}, decErr)
+		}
+		if rejected {
+			if err := o.ssiRead(tuple.Header.Xmin, tuple.Header.Xmax, ptr.Block, actualSlot); err != nil {
+				return nil, err
+			}
+			if o.early.rejected++; o.early.rejected&0xFFF == 0 && o.ctx.Ctx != nil {
+				if err := o.ctx.Ctx.Err(); err != nil {
+					return nil, statementCanceled(err)
+				}
+			}
+			continue
 		}
 		row := o.scanRow
 		// Convert KindString enum column values to KindEnum (sort order) so
@@ -1590,8 +1648,7 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 	if needsDetoastPrefix(row, survivorBound) {
 		detoasted, err := DetoastRowBound(o.ctx, o.heapRel, o.plan.Table.Columns, row, survivorBound)
 			if err != nil {
-				// Skip undetoastable tuple, try the next TID.
-				continue
+				return nil, err
 			}
 			row = detoasted
 		}
@@ -1642,16 +1699,7 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 		// structure to an already-committed writer and must abort the scan
 		// mid-statement (40001). The heap page RLock/pin was already released
 		// above (after the decode), so just propagate the error.
-		if o.hashBucketScan {
-			// Conflict-out only: the bucket-grain SIREAD on the index (Open)
-			// covers the phantom; a heap tuple SIREAD here would coarsen to a
-			// heap-page lock and re-introduce the different-bucket false positive
-			// (design 0118-0099). The write-before-read same-bucket edge still
-			// forms via this conflict-out against the in-flight inserter's xmin.
-			if err := ssiConflictOutTupleRead(o.ctx, tuple.Header.Xmin, tuple.Header.Xmax); err != nil {
-				return nil, err
-			}
-		} else if err := ssiRecordTupleRead(o.ctx, o.heapRel, ptr.Block, actualSlot, tuple.Header.Xmin, tuple.Header.Xmax); err != nil {
+		if err := o.ssiRead(tuple.Header.Xmin, tuple.Header.Xmax, ptr.Block, actualSlot); err != nil {
 			return nil, err
 		}
 		if !keepRow {
@@ -1686,7 +1734,22 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 	}
 }
 
+// ssiRead is the SSI hook for a visible tuple that was read, also for one that the
+// condition rejects.
+func (o *indexScanOp) ssiRead(xmin, xmax storage.TransactionID, block storage.BlockNumber, off uint16) error {
+	if o.hashBucketScan {
+		// Conflict-out only: the bucket-grain SIREAD on the index (Open)
+		// covers the phantom; a heap tuple SIREAD here would coarsen to a
+		// heap-page lock and re-introduce the different-bucket false positive
+		// (design 0118-0099). The write-before-read same-bucket edge still
+		// forms via this conflict-out against the in-flight inserter's xmin.
+		return ssiConflictOutTupleRead(o.ctx, xmin, xmax)
+	}
+	return ssiRecordTupleRead(o.ctx, o.heapRel, block, off, xmin, xmax)
+}
+
 func (o *indexScanOp) Close() error {
+	o.unpinHeap(true)
 	o.finalizeIndexScanSSI() // M0142-0005b: record the deferred gap-lock decision
 	o.flushKills()           // C3-S3: mark pending kills before releasing state
 	// Capacity kept for a re-Open (see openPrep).
@@ -1768,12 +1831,15 @@ func (o *indexScanOp) lookupKeys() ([]byte, bool, error) {
 			return nil, false, nil
 		}
 		colName := o.plan.Index.Columns[i]
-		col, found := o.probeForm.colAt(o.ctx, o.plan.Table, colName, i)
+		col, found := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index, i)
 		if !found {
 			return nil, false, &ExecError{
 				Code: "XX000", Pos: o.plan.Pos(),
 				Message: fmt.Sprintf("indexed column %q not found on table %q", colName, o.plan.Table.Name),
 			}
+		}
+		if v, err = o.ctx.probeValue(col, v, ke); err != nil || v.IsNull() {
+			return nil, false, err
 		}
 		parts = append(parts, indexProbeKeyPart{col: col, val: v, pos: ke.Pos()})
 	}
@@ -1797,9 +1863,12 @@ func (o *indexScanOp) lookupKey() ([]byte, bool, error) {
 	// probe encoding matches what backfill stored. The index is
 	// always single-column in v0 (createSingleColumnBTreeIndex
 	// enforces this).
-	col, ok := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index.Columns[0], 0)
+	col, ok := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index, 0)
 	if !ok {
 		return nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf("indexed column %q not found on table %q", o.plan.Index.Columns[0], o.plan.Table.Name)}
+	}
+	if v, err = o.ctx.probeValue(col, v, o.plan.Key); err != nil || v.IsNull() {
+		return nil, false, err
 	}
 	parts := []indexProbeKeyPart{{col: col, val: v, pos: o.plan.Key.Pos()}}
 	key, encErr := o.probeForm.form(o.ctx, o.plan.Index, parts)
@@ -1875,7 +1944,7 @@ func (ctx *Context) indexRangeBounds(sp indexRangeSpec, outerSlot SlotView) (loK
 				Message: fmt.Sprintf("indexed column %q not found on table %q", sp.index.Columns[i], sp.table.Name),
 			}
 		}
-		v, evalErr := evalExprSlot(ke, outerSlot, ctx)
+		v, _, evalErr := ctx.evalProbeBound(pcol, parser.OpEq, ke, outerSlot)
 		if evalErr != nil {
 			return nil, nil, false, false, false, evalErr
 		}
@@ -1907,8 +1976,9 @@ func (ctx *Context) indexRangeBounds(sp indexRangeSpec, outerSlot SlotView) (loK
 	// DESC in its byte order, so it never swaps.) Before this the DESC case
 	// used the ascending ends: `a > 97` on (a DESC) returned 2910 of 3000
 	// rows instead of 60, and BETWEEN returned none.
-	valueKey := func(e optimizer.Expr) ([]byte, bool, error) {
-		v, evalErr := evalExprSlot(e, outerSlot, ctx)
+	valueKey := func(e optimizer.Expr, op *parser.OpCode) ([]byte, bool, error) {
+		v, boundOp, evalErr := ctx.evalProbeBound(col, *op, e, outerSlot)
+		*op = boundOp
 		if evalErr != nil {
 			return nil, false, evalErr
 		}
@@ -1924,7 +1994,7 @@ func (ctx *Context) indexRangeBounds(sp indexRangeSpec, outerSlot SlotView) (loK
 	}
 	var vLo, vHi []byte
 	if sp.low != nil {
-		k, present, kerr := valueKey(sp.low)
+		k, present, kerr := valueKey(sp.low, &sp.lowOp)
 		if kerr != nil {
 			return nil, nil, false, false, false, kerr
 		}
@@ -1934,7 +2004,7 @@ func (ctx *Context) indexRangeBounds(sp indexRangeSpec, outerSlot SlotView) (loK
 		vLo = k
 	}
 	if sp.high != nil {
-		k, present, kerr := valueKey(sp.high)
+		k, present, kerr := valueKey(sp.high, &sp.highOp)
 		if kerr != nil {
 			return nil, nil, false, false, false, kerr
 		}

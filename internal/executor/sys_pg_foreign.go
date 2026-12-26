@@ -116,7 +116,7 @@ func writeFdwCatalogRow(ctx *Context, fdw *catalog.ForeignDataWrapper) error {
 	}
 	fdwACL := NullDatum
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
-		fdwACL = aclDatum(im, im.ForeignDataWrapperACLText(fdw.OID, im.RoleNameForOID(owner)))
+		fdwACL = storedACLDatum(im, catalog.ObjectACLKey(fdw.DBOid, fdw.OID))
 	}
 	row := Row{
 		NewIntDatum(int64(fdw.OID)),
@@ -168,7 +168,7 @@ func writeForeignServerCatalogRow(ctx *Context, srv *catalog.ForeignServer) erro
 		NewIntDatum(int64(im.ForeignDataWrapperOID(srv.FdwName, srv.DBOid))),
 		textPtrDatum(srv.Type),
 		textPtrDatum(srv.Version),
-		aclDatum(im, im.ForeignServerACLText(srv.OID, im.RoleNameForOID(owner))), // srvacl (M0146-0161)
+		storedACLDatum(im, catalog.ObjectACLKey(srv.DBOid, srv.OID)), // srvacl (M0146-0161)
 		optionsDatum(srv.Options),
 	}
 	tid, err := writeHeapRowCanonical(ctx, sysForeignRel(ctx, pgForeignServerRelOID), PGForeignServerColumnsPG18(), row)

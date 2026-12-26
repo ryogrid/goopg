@@ -16,45 +16,10 @@ const fdwModifyFile = "testdata/postgres_fdw_modify.txt"
 
 // fdwModifyDiffers is like fdwScanDiffers. What the server stores is the same.
 var fdwModifyDiffers = differs(map[string][]string{
-	"EXPLAIN writes INSERT, Result and target lists differently for local tables too": {
-		`EXPLAIN INSERT INTO t (a) VALUES (1)`, `EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO t (a, b) VALUES (1, 'x') RETURNING a`,
-		`EXPLAIN (VERBOSE, COSTS OFF) UPDATE t2 SET c = 1 WHERE localf(a) = 3 RETURNING a`,
-		`\sql INSERT INTO t2 SELECT a + 200, b, c FROM t2 WHERE a < 100`, `\sql UPDATE v t2 SET vb = 'v' WHERE localf(va) = 6`,
-		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) UPDATE t2 SET c = 7 WHERE a = 3`,
-		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) INSERT INTO batch VALUES (1, 'x')`,
-	},
-	"a constant is converted when it is assigned, not while planning, so the error comes later": {
-		`INSERT INTO t (a) VALUES (99999999999)`, `INSERT INTO t (a, c) VALUES (22, 123456789012)`,
-		`UPDATE types SET ch = 'abcdef' WHERE id = 1`, `UPDATE types SET vc = 'abcdef' WHERE id = 1`,
-	},
-	"other words for the same error, on local tables too": {
-		`UPDATE t2 SET c = l.x FROM LATERAL (SELECT t2.a + 1 AS x) l`, `UPDATE t2 x SET c = 1 FROM t2 x WHERE x.a = 1`,
-		`UPDATE t2 SET c = 'x'`, `UPDATE t2 SET c = b`,
-	},
-	"the scans end in another order": {
-		`UPDATE t2 SET c = o.a FROM t2 AS o WHERE t2.a = o.a AND o.a > 299 RETURNING t2.a, t2.c, o.a, o.c`,
-	},
-	"a view's table has another number, and the join condition is sent although constants imply it": {
-		`UPDATE v SET vb = t2.b || 'x' FROM t2 WHERE v.va = t2.a AND t2.a = 300 RETURNING t2.a, v.va, vb, t2.b`,
-		`DELETE FROM v USING t2 WHERE v.va = t2.a AND t2.a = 301 RETURNING v.*, t2.b`,
-	},
 	"the columns of a row are fetched, not the row": {
 		`UPDATE other.t2 SET c = o.c + localf(1) FROM public.t2 o WHERE t2.a = 300 AND o.a = t2.a RETURNING t2.c`,
 	},
-	"permissions are checked when a scan starts, not before all of them": {`UPDATE uq SET b = 'x' FROM t WHERE t.a = 1`},
-	"a subquery in RETURNING makes all columns come back": {
-		`INSERT INTO t2 VALUES (302, 'x', 1) RETURNING a, (SELECT count(*) FROM loc WHERE loc.a < t2.c + 2)`,
-		`DELETE FROM t2 WHERE a = 302 RETURNING a, (SELECT max(b) FROM loc WHERE loc.a = t2.c)`,
-	},
-	"extra_float_digits has no effect on a column, of local tables too": {
-		`UPDATE types SET dd = '29.02.2020', f8 = 1.0 / 3 WHERE id = 1 RETURNING dd, f8`,
-	},
-	"DELETE on a local table filters what USING reads after the scan": {`DELETE FROM loc USING t2 WHERE t2.a = loc.a AND t2.a = 2`},
-	"a NULL parameter is not made a constant":                         {`EXECUTE upd(110, NULL)`},
-	"refused before the scan starts":                                  {`UPDATE t2 SET a = 1 WHERE CURRENT OF c`},
-	"notices have no context, for local tables too": {
-		"\\copy trg FROM STDIN | 20\tcopy | 13\tgone | -1\tnull", "\\copy trg FROM STDIN | 21\tcopy | -1\tnull | 22\tx",
-	},
+	"refused before the scan starts": {`UPDATE t2 SET a = 1 WHERE CURRENT OF c`},
 })
 
 // TestPostgresFdwModify runs testdata/postgres_fdw_modify.sql; see

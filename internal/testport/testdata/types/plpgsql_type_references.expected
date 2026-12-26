@@ -1,0 +1,175 @@
+-- %TYPE and %ROWTYPE in PL/pgSQL.
+create type tcol as (p int, q text); create domain dpos as int check (value > 0);
+CREATE TYPE
+CREATE DOMAIN
+create table tyt(a int, b numeric(5,2), c varchar(3), d dpos, e tcol, f int[], g char(4)); insert into tyt values (1,2.5,'x',3,'(1,z)','{1,2}','ab');
+CREATE TABLE
+INSERT 0 1
+do $$ declare x tyt.b%type; begin x := 1.234; raise notice '%', x; end $$;
+NOTICE:  1.23
+DO
+do $$ declare x tyt%rowtype; begin select * into x from tyt; raise notice '% % %', x, x.b, x.e; x.b := 1.239; raise notice '%', x.b; end $$;
+NOTICE:  (1,2.50,x,3,"(1,z)","{1,2}","ab  ") 2.50 (1,z)
+NOTICE:  1.24
+DO
+do $$ declare y numeric(4,1); x y%type; z y%type[]; begin x := 1.26; z := '{1.26}'; raise notice '% %', x, z; end $$;
+NOTICE:  1.3 {1.3}
+DO
+do $$ declare x tyt.b%type[]; begin x := '{1.234}'; raise notice '%', x; end $$;
+NOTICE:  {1.23}
+DO
+do $$ declare x tyt.d%type; begin x := -1; end $$;
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x public.tyt.c%type; begin x := 'abcd'; end $$;
+ERROR:  value too long for type character varying(3)
+CONTEXT:  PL/pgSQL assignment "x := 'abcd'"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x tyt.e%type; begin x := '(5,y)'; raise notice '% %', x, x.q; end $$;
+NOTICE:  (5,y) y
+DO
+do $$ declare x tyt.f%type; y tyt.g%type := 'k'; begin x := '{5}'; raise notice '% [%]', x || 1, y; end $$;
+NOTICE:  {5,1} [k   ]
+DO
+do $$ declare x nosuch%type; begin end $$;
+ERROR:  variable "nosuch" does not exist
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+do $$ declare x nosuch%rowtype; begin end $$;
+ERROR:  relation "nosuch" does not exist
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+do $$ declare x public.nosuch%rowtype; begin end $$;
+ERROR:  relation "public.nosuch" does not exist
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+do $$ declare x nosuch.a%type; begin end $$;
+ERROR:  relation "nosuch" does not exist
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+do $$
+declare
+ y int;
+ x tyt.zz%type; begin end $$;
+ERROR:  column "zz" of relation "tyt" does not exist
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 4
+do $$ declare a int; begin declare a text; b a%type := 'q'; begin raise notice '%', b; end; end $$;
+NOTICE:  q
+DO
+do $$ begin for i in 1..2 loop declare k i%type := 2.6; begin raise notice '%', k; end; end loop; end $$;
+NOTICE:  3
+NOTICE:  3
+DO
+do $$ declare r record; s r%type; begin s := row(1,2); raise notice '%', s; end $$;
+NOTICE:  (1,2)
+DO
+create function tf(p numeric(3,1), out o text) as $$ declare x p%type := 1.234; y o%type; begin o := x || '|' || pg_typeof(y); end $$ language plpgsql; select tf(1);
+CREATE FUNCTION
+     tf     
+------------
+ 1.234|text
+(1 row)
+
+create function tf2(p tyt) returns text as $$ declare x p%type := p; y tyt[]; z tyt%rowtype[]; begin x.a := 9; y := array[x]; z := y; return z; end $$ language plpgsql; select tf2(t) from tyt t;
+CREATE FUNCTION
+                      tf2                      
+-----------------------------------------------
+ {"(9,2.50,x,3,\"(1,z)\",\"{1,2}\",\"ab  \")"}
+(1 row)
+
+create function tf3() returns text as $$ declare x tyt.zz%type; begin return 1; end $$ language plpgsql;
+ERROR:  column "zz" of relation "tyt" does not exist
+CONTEXT:  compilation of PL/pgSQL function "tf3" near line 1
+create function tf4() returns text as $$
+declare x tyt.a%type := 3;
+begin return x; end $$ language plpgsql; select tf4();
+CREATE FUNCTION
+ tf4 
+-----
+ 3
+(1 row)
+
+create function tf5() returns trigger as $$ declare x tyt; n tg_op%type; begin n := tg_op; raise notice '% %', n, new.b; return new; end $$ language plpgsql;
+CREATE FUNCTION
+create trigger t before insert on tyt for each row execute function tf5(); insert into tyt(b) values (1);
+CREATE TRIGGER
+NOTICE:  INSERT 1.00
+INSERT 0 1
+create table "Q t"("A b" int); do $$ declare x "Q t"."A b"%type := '7'; begin raise notice '%', x+1; end $$;
+CREATE TABLE
+NOTICE:  8
+DO
+drop table "Q t"; drop function tf2; drop table tyt cascade; drop type tcol; drop domain dpos; drop function tf, tf4, tf5;
+DROP TABLE
+DROP FUNCTION
+DROP TABLE
+DROP TYPE
+DROP DOMAIN
+DROP FUNCTION
+-- The length and the precision of fields.
+create domain dpos as int check (value > 0); create type tcol as (b numeric(5,2), c varchar(3), d dpos);
+CREATE DOMAIN
+CREATE TYPE
+do $$ declare x numeric(5,2)[]; begin x := '{1.234}'; raise notice '%', x; end $$;
+NOTICE:  {1.23}
+DO
+do $$ declare x numeric(5,2)[]; begin x := array[1.234]; raise notice '%', x; end $$;
+NOTICE:  {1.23}
+DO
+do $$ declare x tcol; begin x.b := 1.239; raise notice '%', x.b; end $$;
+NOTICE:  1.24
+DO
+do $$ declare x tcol; begin x := row(1.239,'a',1); raise notice '%', x.b; end $$;
+NOTICE:  1.24
+DO
+do $$ declare x tcol; begin x.c := 'abcd'; raise notice '%', x.c; end $$;
+ERROR:  value too long for type character varying(3)
+CONTEXT:  PL/pgSQL assignment "x.c := 'abcd'"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x tcol; begin x := row(1.2,'abcd',1); raise notice '%', x.c; end $$;
+ERROR:  value too long for type character varying(3)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x dpos; begin x := -1; end $$;
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x varchar(3); begin x := 'abcd'; end $$;
+ERROR:  value too long for type character varying(3)
+CONTEXT:  PL/pgSQL assignment "x := 'abcd'"
+PL/pgSQL function inline_code_block line 1 at assignment
+drop type tcol; drop domain dpos;
+DROP TYPE
+DROP DOMAIN
+create table ty3(b numeric(5,2), c varchar(3), f numeric(4,1)[]); insert into ty3 values (1,'a','{1}');
+CREATE TABLE
+INSERT 0 1
+do $$ declare r record; begin select * into r from ty3; r.b := 1.239; raise notice '% %', r.b, r; end $$;
+NOTICE:  1.24 (1.24,a,{1.0})
+DO
+do $$ declare r record; begin select * into r from ty3; r.f := '{1.29}'; raise notice '% %', r.f, r; end $$;
+NOTICE:  {1.3} (1.00,a,{1.3})
+DO
+do $$ declare r record; begin select * into r from ty3; r.c := 'abcd'; end $$;
+ERROR:  value too long for type character varying(3)
+CONTEXT:  PL/pgSQL assignment "r.c := 'abcd'"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x numeric(3,1); begin x := '1234.5'; end $$;
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 3, scale 1 must round to an absolute value less than 10^2.
+CONTEXT:  PL/pgSQL assignment "x := '1234.5'"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x numeric(3,1); begin x := 1234.5; end $$;
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 3, scale 1 must round to an absolute value less than 10^2.
+CONTEXT:  PL/pgSQL assignment "x := 1234.5"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x numeric(5,2)[]; begin x[2] := 1.239; raise notice '%', x; end $$;
+NOTICE:  [2:2]={1.24}
+DO
+do $$ declare x varchar(2)[]; begin x := array['abc']; end $$;
+ERROR:  value too long for type character varying(2)
+CONTEXT:  PL/pgSQL assignment "x := array['abc']"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; begin x := 'z'; end $$;
+ERROR:  invalid input syntax for type integer: "z"
+LINE 1: x := 'z'
+             ^
+QUERY:  x := 'z'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+drop table ty3;
+DROP TABLE

@@ -92,6 +92,14 @@ type RelationFilter interface {
 	Allows(rel *RelationDef, kind ChangeKind) bool
 }
 
+// PositionedFilter is implemented by a RelationFilter that depends on the place
+// of a change in the WAL. SetPosition is called before the change that ends at
+// lsn, and returns whether the answers may differ from those for the one before:
+// the Relation messages are then sent again, as after an invalidation.
+type PositionedFilter interface {
+	SetPosition(lsn uint64) (changed bool)
+}
+
 // GenColsFilter is implemented by a RelationFilter that knows the
 // publications' publish_generated_columns: PublishesStoredGenerated
 // reports whether rel's publications publish its STORED generated columns
@@ -371,6 +379,7 @@ func (p *PgOutput) Change(c Change) error {
 		// the walsender. M0149-0042b.
 		return nil
 	}
+	p.positionFilter(c.LSN)
 	if p.filter != nil && !p.filter.Allows(rel, c.Kind) {
 		// Out of the slot's publication set (or excluded by
 		// publish=... flags). No `R` is emitted either —
@@ -438,11 +447,11 @@ func (p *PgOutput) Change(c Change) error {
 		}
 		p.emittedRel[rel.OID] = struct{}{}
 	}
-	ext := p.newTupleExternal(c)
+	ext := p.newTupleExternal(rel, c, outcome == rowFilterAsInsert)
 	switch outcome {
 	case rowFilterAsInsert:
-		// c is still the UPDATE, so an unchanged value goes out as
-		// unchanged here too, as in PG.
+		// c is still the UPDATE, so an unchanged value that is not in the old
+		// tuple goes out as unchanged here too, as in PG.
 		return p.writeInsert(rel, c.NewTuple, ext)
 	case rowFilterAsDelete:
 		return p.writeDelete(rel, c.OldTuple)
@@ -456,6 +465,15 @@ func (p *PgOutput) Change(c Change) error {
 		return p.writeUpdate(rel, c.OldTuple, c.NewTuple, ext)
 	}
 	return fmt.Errorf("pgoutput: unknown change kind %d", c.Kind)
+}
+
+// positionFilter tells the filter which change it is asked about. It is called
+// only for a relation that can be published, as get_rel_sync_entry, which loads
+// the publications and warns about a missing one.
+func (p *PgOutput) positionFilter(lsn uint64) {
+	if pf, ok := p.filter.(PositionedFilter); ok && pf.SetPosition(lsn) {
+		clear(p.emittedRel)
+	}
 }
 
 // truncate is pgoutput_truncate: of the truncated relations, those that
@@ -473,6 +491,7 @@ func (p *PgOutput) truncate(c Change) error {
 		if changed {
 			delete(p.emittedRel, rel.OID)
 		}
+		p.positionFilter(c.LSN)
 		if p.filter != nil && !p.filter.Allows(rel, ChangeTruncate) {
 			continue
 		}
@@ -529,7 +548,7 @@ func relationIsPublishable(rel *RelationDef) bool {
 		// (is_publishable_class, bug #15044). M0149-0045.
 		return false
 	}
-	switch strings.ToLower(rel.Schema) {
+	switch rel.Schema {
 	case "pg_catalog", "information_schema", "pg_toast":
 		return false
 	}
@@ -1001,27 +1020,28 @@ func pgoDecodePhysicalValue(t catalog.Type, data []byte, regOut func(string, uin
 			return nil, 0, fmt.Errorf("timestamp: short read")
 		}
 		micros := int64(binary.LittleEndian.Uint64(data[:8]))
-		ts := pgoPhysEpoch().Add(time.Duration(micros) * time.Microsecond)
-		return []byte(ts.UTC().Format("2006-01-02 15:04:05.000000")), 8, nil
+		if t.Name == "timestamptz" { // the zone of the subscriber can be another
+			return []byte(datetime.FormatTimestampTZUTC(micros)), 8, nil
+		}
+		return []byte(datetime.FormatTimestamp(micros)), 8, nil
 	case "date":
 		if len(data) < 4 {
 			return nil, 0, fmt.Errorf("date: short read")
 		}
 		days := int32(binary.LittleEndian.Uint32(data[:4]))
-		ts := pgoPhysEpoch().AddDate(0, 0, int(days))
-		return []byte(ts.UTC().Format("2006-01-02 15:04:05.000000")), 4, nil
+		return []byte(datetime.FormatDate(days)), 4, nil
 	case "time":
 		if len(data) < 8 {
 			return nil, 0, fmt.Errorf("time: short read")
 		}
 		micros := int64(binary.LittleEndian.Uint64(data[:8]))
-		return []byte(time.UnixMicro(micros).UTC().Format("15:04:05.000000")), 8, nil
+		return []byte(datetime.FormatTime(micros)), 8, nil
 	case "timetz":
 		if len(data) < 12 {
 			return nil, 0, fmt.Errorf("timetz: short read")
 		}
 		micros := int64(binary.LittleEndian.Uint64(data[:8]))
-		return []byte(time.UnixMicro(micros).UTC().Format("15:04:05.000000")), 12, nil
+		return []byte(datetime.FormatTimeTZ(micros, int32(binary.LittleEndian.Uint32(data[8:12])))), 12, nil
 	case "interval":
 		// Sibling of executor.encodeValuePG's "interval" arm: PG's fixed
 		// 16-byte {time int64, day int32, month int32}. Before interval columns
@@ -1098,8 +1118,8 @@ func pgoDecodePhysicalValue(t catalog.Type, data []byte, regOut func(string, uin
 		return []byte(cash.Out(int64(binary.LittleEndian.Uint64(data[:8])))), 8, nil
 	}
 	if catalog.FixedLengthGeoTid() {
-		if _, _, ok := fixedgeo.Width(strings.ToLower(t.Name)); ok {
-			txt, n, err := fixedgeo.Decode(strings.ToLower(t.Name), data)
+		if _, _, ok := fixedgeo.Width(t.Name); ok {
+			txt, n, err := fixedgeo.Decode(t.Name, data)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -1132,6 +1152,13 @@ func pgoDecodePhysicalValue(t catalog.Type, data []byte, regOut func(string, uin
 		out[0], out[1] = '\\', 'x'
 		hex.Encode(out[2:], payload)
 		return out, n, nil
+	}
+	// These are stored as the digits of the OID.
+	switch t.Name {
+	case "regnamespace", "regoper", "regoperator", "regconfig", "regdictionary":
+		if oid, err := strconv.ParseUint(string(payload), 10, 32); err == nil && regOut != nil {
+			return []byte(regOut(t.Name, uint32(oid))), n, nil
+		}
 	}
 	// A real PG publisher emits all N characters of a bpchar in the change
 	// message. Since M0143-0007b goopg's own heap image is padded too, so this
@@ -1266,7 +1293,7 @@ func newTupleConv(leaf, root *RelationDef) (*tupleConv, bool) {
 	for i, rc := range root.Columns {
 		perm[i] = -1
 		for j, lc := range leaf.Columns {
-			if lc.Name == rc.Name && lc.Type.IsArray == rc.Type.IsArray && strings.EqualFold(lc.Type.Name, rc.Type.Name) {
+			if lc.Name == rc.Name && lc.Type.IsArray == rc.Type.IsArray && lc.Type.Name == rc.Type.Name {
 				perm[i] = j
 				break
 			}
@@ -1364,7 +1391,7 @@ func sameTupleLayout(a, b *RelationDef) bool {
 	}
 	for i := range a.Columns {
 		x, y := a.Columns[i], b.Columns[i]
-		if x.Name != y.Name || x.Dropped != y.Dropped || x.Typmod != y.Typmod || x.Type.IsArray != y.Type.IsArray || !strings.EqualFold(x.Type.Name, y.Type.Name) {
+		if x.Name != y.Name || x.Dropped != y.Dropped || x.Typmod != y.Typmod || x.Type.IsArray != y.Type.IsArray || x.Type.Name != y.Type.Name {
 			return false
 		}
 	}

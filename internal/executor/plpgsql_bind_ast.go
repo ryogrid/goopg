@@ -1,59 +1,238 @@
 package executor
 
 import (
+	"fmt"
 	"reflect"
 	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
-// PL/pgSQL variable binding over a parsed SQL tree (M0146-0072).
+// PL/pgSQL variable binding over a parsed SQL tree (M0146-0072, P15-28).
 //
-// PostgreSQL plans every PL/pgSQL expression as a query whose variable
-// references are parameters (pl_exec.c exec_prepare_plan,
-// plpgsql_param_ref), so a variable read inside a sublink — a scalar
-// subquery, EXISTS, an IN subquery, a WITH clause and its CTE bodies — sees
-// the variable's current value. goopg's SQL fallback for such expressions
-// (evalScalarSubquery / evalExprViaSQL) planned the tree untouched, so any
-// variable inside it failed `column "i" does not exist`. These helpers
-// return a copy of the tree with every variable reference replaced by a
-// typed literal of the variable's current value — the same binding the
-// statement path's text substitution (substitutePlpgsqlFrameVarsInSQL)
-// gives an embedded SQL statement, and with the same precedence: a frame
-// variable wins over a column of the same name.
-//
-// The copy is copy-on-write: only nodes on a path to a replaced reference
-// are cloned, so the routine's cached body AST is never modified.
+// PostgreSQL plans every PL/pgSQL expression and statement as a query whose variable
+// references are parameters (pl_exec.c exec_prepare_plan, plpgsql_param_ref). These
+// helpers return a copy of the tree with every reference to a variable replaced by a
+// typed literal of the variable's current value. The copy is copy-on-write: only nodes on
+// a path to a replaced reference are cloned, so the routine's cached body AST is never
+// modified.
 
-// bindPlpgsqlFrameVarsInExpr returns e with the frame's variables bound.
-func bindPlpgsqlFrameVarsInExpr(e parser.Expr, frame *plpgsqlFrame) parser.Expr {
-	if e == nil || frame == nil {
+// bindStatement puts the values of the variables into stmt. A statement without
+// variables in PostgreSQL, a utility command, is left as it is, but not the query in it.
+func (f *plpgsqlFrame) bindStatement(ctx *Context, stmt parser.Stmt) (parser.Stmt, error) {
+	f.bindCatalog(ctx)
+	switch x := stmt.(type) {
+	case *parser.SelectStmt, *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt, *parser.MergeStmt, *parser.CallStmt:
+		names := &frameNames{f: f}
+		stmt, err := f.bindCurrentOf(stmt)
+		if err != nil {
+			return nil, err
+		}
+		if len(f.params) > 0 {
+			v, _ := rewriteExprValue(reflect.ValueOf(stmt), func(e parser.Expr) (parser.Expr, bool) {
+				if x, ok := e.(*parser.ParamRef); ok && x.Number >= 1 && x.Number <= len(f.params) {
+					return names.literal(x.Pos(), f.params[x.Number-1].slot), true
+				}
+				return nil, false
+			}, 0)
+			stmt = v.Interface().(parser.Stmt)
+		}
+		out, both := bindParamNames(ctxPlanCatalog(ctx), stmt, names)
+		if names.err != nil {
+			return nil, names.err
+		}
+		if ins, ok := stmt.(*parser.InsertStmt); ok && ins.OnConflict != nil && ins.OnConflict.Target != nil && both == nil {
+			for _, c := range ins.OnConflict.Target.Columns { // expressions in the grammar of PostgreSQL
+				if x := parser.NewColumnRef(0, []string{c}); c != "" && names.param(x) != nil {
+					both = x
+				}
+			}
+		}
+		switch f.conflict {
+		case "use_column":
+			return out, nil
+		case "use_variable":
+			if both != nil {
+				nv, _ := rewriteExprValue(reflect.ValueOf(out), func(e parser.Expr) (parser.Expr, bool) {
+					if x, ok := e.(*parser.ColumnRef); ok {
+						to := names.param(x)
+						return to, to != nil
+					}
+					return nil, false
+				}, 0)
+				return nv.Interface().(parser.Stmt), nil
+			}
+		}
+		if both != nil {
+			name := both.Column
+			if both.Table != "" {
+				name = both.Table + "." + name
+			}
+			return nil, &ExecError{Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", name),
+				Detail: "It could refer to either a PL/pgSQL variable or a table column."}
+		}
+		return out, nil
+	case *parser.ExplainStmt:
+		inner, err := f.bindStatement(ctx, x.Inner)
+		if err != nil {
+			return nil, err
+		}
+		out := *x
+		out.Inner = inner
+		return &out, nil
+	case *parser.CreateTableStmt:
+		if x.SelectSource == nil {
+			return stmt, nil
+		}
+		inner, err := f.bindSelect(ctx, x.SelectSource)
+		if err != nil {
+			return nil, err
+		}
+		out := *x
+		out.SelectSource = inner
+		return &out, nil
+	}
+	return stmt, nil
+}
+
+// bindSelect is bindStatement for a query in an expression.
+func (f *plpgsqlFrame) bindSelect(ctx *Context, s *parser.SelectStmt) (*parser.SelectStmt, error) {
+	if s == nil || f == nil {
+		return s, nil
+	}
+	out, err := f.bindStatement(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	return out.(*parser.SelectStmt), nil
+}
+
+// frameNames are the names that a query can use for the variables of a frame.
+type frameNames struct {
+	f   *plpgsqlFrame
+	err error
+}
+
+// param is plpgsql_post_column_ref: a variable, a field of a record or row variable, or
+// one of these with the name of the function.
+func (n *frameNames) param(x *parser.ColumnRef) parser.Expr {
+	if x.Column == "" || x.Column == "*" {
+		return nil
+	}
+	name, field, ok := n.f.resolveColumn(x)
+	switch {
+	case !ok:
+		if x.Column == "found" && x.Schema == "" && (x.Table == "" || x.Table == n.f.function) {
+			return parser.NewBooleanConst(x.Pos(), n.f.found)
+		}
+		return nil
+	case field == "":
+		if strings.HasPrefix(name, "_old_") || strings.HasPrefix(name, "_new_") {
+			return nil
+		}
+		fi, _ := n.f.lookup(name)
+		if n.f.types[fi].Name == "record" && !n.f.values[fi].IsNull() {
+			return n.row(x.Pos(), name)
+		}
+		return n.literal(x.Pos(), fi)
+	}
+	if e := n.field(x.Pos(), name, field); e != nil {
 		return e
 	}
-	return rewriteParserExpr(e, frameVarReplacer(frame))
+	if n.err == nil {
+		n.err = n.f.noField(name, field)
+	}
+	return nil
 }
 
-// bindPlpgsqlFrameVarsInSelect returns s with the frame's variables bound.
-func bindPlpgsqlFrameVarsInSelect(s *parser.SelectStmt, frame *plpgsqlFrame) *parser.SelectStmt {
-	if s == nil || frame == nil {
-		return s
+func (n *frameNames) field(pos int, table, column string) parser.Expr {
+	if fi, ok := n.f.cell(table, column); ok {
+		return n.literal(pos, fi)
 	}
-	nv, changed := rewriteExprValue(reflect.ValueOf(s), frameVarReplacer(frame), 0)
-	if !changed {
-		return s
-	}
-	return nv.Interface().(*parser.SelectStmt)
-}
-
-func frameVarReplacer(frame *plpgsqlFrame) func(parser.Expr) (parser.Expr, bool) {
-	return func(x parser.Expr) (parser.Expr, bool) {
-		if cr, ok := x.(*parser.ColumnRef); ok {
-			return frameVarLiteral(cr, frame)
+	if le, err := lowerPLpgSQLExpr(&parser.ColumnRef{Table: table, Column: column}, n.f); err == nil {
+		d, err := evalExpr(le, n.f.values, NewContext())
+		if err != nil {
+			n.err = err
+			return nil
 		}
-		return nil, false
+		return typedDatumLiteral(pos, d, optimizer.ExprType(le), n.f.cat)
 	}
+	return nil
+}
+
+// fields are the columns of `x.*` for a record variable x.
+func (n *frameNames) fields(x *parser.StarExpr) (out []parser.ResTarget) {
+	if table, ok := n.f.resolveStar(x); ok {
+		return n.fieldsOf(x.Pos(), table)
+	}
+	return nil
+}
+
+func (n *frameNames) fieldsOf(pos int, table string) (out []parser.ResTarget) {
+	var names []string
+	if n.f.isTriggerRow(table) {
+		for _, c := range n.f.trig.Cols {
+			if !c.Dropped {
+				names = append(names, c.Name)
+			}
+		}
+	} else {
+		for _, c := range n.f.fieldsOf(table) {
+			names = append(names, c.Name)
+		}
+	}
+	for _, name := range names {
+		e := n.field(pos, table, name)
+		if e == nil {
+			return nil
+		}
+		out = append(out, parser.ResTarget{Alias: name, Expr: e})
+	}
+	return out
+}
+
+// star is a record variable as one value.
+func (n *frameNames) star(x *parser.StarExpr) parser.Expr {
+	if name, ok := n.f.resolveStar(x); ok {
+		return n.row(x.Pos(), name)
+	}
+	return nil
+}
+
+// row is the record variable name as one value.
+func (n *frameNames) row(pos int, name string) parser.Expr {
+	fields := n.fieldsOf(pos, name)
+	if fields == nil {
+		return nil
+	}
+	if fi, ok := n.f.lookup(name); ok && n.f.types[fi].Name != "record" {
+		return n.literal(pos, fi)
+	}
+	row := make([]parser.Expr, len(fields))
+	for i, t := range fields {
+		row[i] = t.Expr
+	}
+	return parser.NewRowExpr(pos, row)
+}
+
+func (n *frameNames) literal(pos, i int) parser.Expr {
+	e := typedDatumLiteral(pos, n.f.values[i], n.f.types[i], n.f.cat)
+	if name := n.f.collations[i]; name != "" {
+		return parser.NewCollateExpr(pos, e, name)
+	}
+	return e
+}
+
+// variableRef reads the variable in slot i. One with a collation needs the planner.
+func (f *plpgsqlFrame) variableRef(i int, x *parser.ColumnRef) (optimizer.Expr, error) {
+	if f.collations[i] != "" {
+		return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "a variable with COLLATE is read by the interpreter"})
+	}
+	return &optimizer.ColumnRef{Index: i, Name: x.Column, Type: f.types[i]}, nil
 }
 
 // rewriteParserExpr returns a copy of e in which every expression node for
@@ -72,141 +251,22 @@ func rewriteParserExpr(e parser.Expr, repl func(parser.Expr) (parser.Expr, bool)
 	return nv.Interface().(parser.Expr)
 }
 
-var parserExprType = reflect.TypeOf((*parser.Expr)(nil)).Elem()
-
+// rewriteExprValue is parser.RewriteExprValue.
 func rewriteExprValue(v reflect.Value, repl func(parser.Expr) (parser.Expr, bool), depth int) (reflect.Value, bool) {
-	if depth > 400 || !v.IsValid() {
-		return v, false
-	}
-	switch v.Kind() {
-	case reflect.Interface:
-		if v.IsNil() {
-			return v, false
-		}
-		if v.Type() == parserExprType {
-			if lit, ok := repl(v.Interface().(parser.Expr)); ok {
-				nv := reflect.New(v.Type()).Elem()
-				nv.Set(reflect.ValueOf(lit))
-				return nv, true
-			}
-		}
-		inner, changed := rewriteExprValue(v.Elem(), repl, depth+1)
-		if !changed {
-			return v, false
-		}
-		nv := reflect.New(v.Type()).Elem()
-		nv.Set(inner)
-		return nv, true
-	case reflect.Ptr:
-		if v.IsNil() {
-			return v, false
-		}
-		inner, changed := rewriteExprValue(v.Elem(), repl, depth+1)
-		if !changed {
-			return v, false
-		}
-		np := reflect.New(v.Type().Elem())
-		np.Elem().Set(inner)
-		return np, true
-	case reflect.Struct:
-		var cp reflect.Value
-		changed := false
-		for i := 0; i < v.NumField(); i++ {
-			if !v.Type().Field(i).IsExported() {
-				continue
-			}
-			nf, ch := rewriteExprValue(v.Field(i), repl, depth+1)
-			if !ch {
-				continue
-			}
-			if !changed {
-				cp = reflect.New(v.Type()).Elem()
-				cp.Set(v)
-				changed = true
-			}
-			cp.Field(i).Set(nf)
-		}
-		if !changed {
-			return v, false
-		}
-		return cp, true
-	case reflect.Slice:
-		if v.IsNil() {
-			return v, false
-		}
-		var ns reflect.Value
-		changed := false
-		for i := 0; i < v.Len(); i++ {
-			ne, ch := rewriteExprValue(v.Index(i), repl, depth+1)
-			if !ch {
-				continue
-			}
-			if !changed {
-				ns = reflect.MakeSlice(v.Type(), v.Len(), v.Len())
-				reflect.Copy(ns, v)
-				changed = true
-			}
-			ns.Index(i).Set(ne)
-		}
-		if !changed {
-			return v, false
-		}
-		return ns, true
-	}
-	return v, false
-}
-
-// frameVarLiteral is the bound value for a column reference that names a
-// frame variable: a bare `i`, or `r.f` for a record variable r.
-func frameVarLiteral(cr *parser.ColumnRef, frame *plpgsqlFrame) (parser.Expr, bool) {
-	if cr.Schema != "" || cr.Column == "" || cr.Column == "*" {
-		return nil, false
-	}
-	if cr.Table == "" {
-		fi, ok := frame.lookup(cr.Column)
-		if !ok {
-			return nil, false
-		}
-		return typedDatumLiteral(cr.Pos(), frame.values[fi], frame.types[fi]), true
-	}
-	if !frame.isRecordVar(cr.Table) {
-		return nil, false
-	}
-	fi, ok := frame.lookup("_" + strings.ToLower(cr.Table) + "_" + strings.ToLower(cr.Column))
-	if !ok {
-		return nil, false
-	}
-	return typedDatumLiteral(cr.Pos(), frame.values[fi], frame.types[fi]), true
+	return parser.RewriteExprValue(v, repl, depth)
 }
 
 // typedDatumLiteral spells d as a literal of type t — PG's parameter of the
-// variable's declared type. A record-typed value stays an untyped literal
-// (an anonymous record has no input function).
-func typedDatumLiteral(pos int, d Datum, t catalog.Type) parser.Expr {
-	name := strings.ToLower(t.Name)
-	untyped := name == "" || name == "unknown" || name == "record"
-	var lit parser.Expr
-	switch {
-	case d.IsNull():
-		lit = parser.NewNullConst(pos)
-	case d.Kind == KindString:
-		lit = parser.NewStringConst(pos, d.StringValue())
-	case d.Kind == KindBool:
-		lit = parser.NewStringConst(pos, strconv.FormatBool(d.BoolValue()))
-	case d.Kind == KindInt && (untyped || !t.IsArray && isIntegerTypeName(name)):
-		if untyped {
-			return parser.NewIntegerConst(pos, d.Int)
+// variable's declared type.
+func typedDatumLiteral(pos int, d Datum, t catalog.Type, cat catalog.Catalog) parser.Expr {
+	if d.Kind == KindInt && isIntegerTypeName(t.Name) && !t.IsArray && parsefunc.BuiltinTypeName(t.Name) == "int4" {
+		if d.Int < 0 {
+			return parser.NewCastExpr(pos, parser.NewStringConst(pos, strconv.FormatInt(d.Int, 10)), parser.ObjectName{Name: "int4"}, nil)
 		}
-		lit = parser.NewStringConst(pos, strconv.FormatInt(d.Int, 10))
-	default:
-		lit = parser.NewStringConst(pos, d.Format())
+		return parser.NewIntegerConst(pos, d.Int)
 	}
-	if untyped {
-		return lit
+	if e, err := parser.ParseExpr(typedSQLLiteral(d, t, cat)); err == nil {
+		return e
 	}
-	typeName := t.Name
-	if t.IsArray {
-		typeName += "[]"
-	}
-	return parser.NewCastExpr(pos, lit, parser.ObjectName{Name: typeName}, nil)
+	return parser.NewStringConst(pos, literalText(t, d))
 }

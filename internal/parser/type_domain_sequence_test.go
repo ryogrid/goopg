@@ -12,8 +12,6 @@ import "testing"
 //
 //   - a composite field's type is stored as RAW TEXT, so
 //     `character varying(20)` comes back as "character varying ( 20 )".
-//   - `CHECK (VALUE IN (...))` is recognised specially: Expr stays empty and
-//     the literals land in InValues.
 //   - a base type's option list reaches the AST only as HasOptions; every
 //     option is parsed and discarded.
 func TestTypeDomainSequenceDDL(t *testing.T) {

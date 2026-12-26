@@ -1,8 +1,10 @@
 package xlog
 
 import (
+	"bytes"
 	"encoding/binary"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/goopg/goopg/internal/storage"
@@ -29,6 +31,10 @@ func TestParseTwoPhaseStatePG18File(t *testing.T) {
 	}
 	if len(st.Subxacts) != 2 || st.Subxacts[0] != 754 || st.Subxacts[1] != 755 {
 		t.Fatalf("subxacts = %v", st.Subxacts)
+	}
+	// The transaction's own lock on its xid is not among them.
+	if len(st.Locks) != 1 || st.Locks[0] != (TwoPhaseLock{DB: 5, Rel: 16384, Mode: 3}) {
+		t.Fatalf("locks = %v", st.Locks)
 	}
 	if int(st.TotalLen) != len(raw) {
 		t.Fatalf("total_len %d, file is %d bytes", st.TotalLen, len(raw))
@@ -66,6 +72,24 @@ func TestEncodeTwoPhaseStateMatchesPG18Layout(t *testing.T) {
 	back, err := ParseTwoPhaseState(got)
 	if err != nil || back.GID != "gx1" || len(back.Subxacts) != 2 {
 		t.Fatalf("round trip: %+v %v", back, err)
+	}
+}
+
+// The lock record is PG's, but for the padding after it, and it comes back.
+func TestTwoPhaseStateLocks(t *testing.T) {
+	raw, err := os.ReadFile("testdata/pg18_twophase_00000000000002F1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pgRecord = 0x78 // the file has that of the transaction's xid before it
+	locks := []TwoPhaseLock{{DB: 5, Rel: 16384, Mode: 3}, {DB: 0, Rel: 1262, Mode: 1}}
+	got := EncodeTwoPhaseState(TwoPhaseState{XID: 753, Database: 5, Owner: 10, GID: "gx1", Locks: locks})
+	if rec := got[72+8:]; !bytes.Equal(rec[:28], raw[pgRecord:pgRecord+28]) {
+		t.Errorf("lock record % x, PG's % x", rec[:28], raw[pgRecord:pgRecord+28])
+	}
+	back, err := ParseTwoPhaseState(got)
+	if err != nil || !slices.Equal(back.Locks, locks) {
+		t.Errorf("round trip: %v %v", back.Locks, err)
 	}
 }
 

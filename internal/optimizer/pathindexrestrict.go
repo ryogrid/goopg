@@ -28,6 +28,8 @@ package optimizer
 // range or SAOP column is not built yet — ledgered.
 
 import (
+	"slices"
+	"maps"
 	"sort"
 	"strings"
 
@@ -67,7 +69,7 @@ func (s *searchCtx) addRestrictionIndexPaths(cat catalog.Catalog) {
 		relPages := baseRelPages(tbl, relTuples)
 		var colExprs map[string]Expr
 		if s.hasUsefulPathkeys(rel) {
-			colExprs = mergeableColumnExprsFor(rel.Relids, s.clausesAll())
+			colExprs = mergeableColumnExprsFor(rel.Relids, s.clausesAll(), leafExprKeyOf(rel.baseLeaf))
 			addQueryPathkeyColumnExprs(colExprs, s.queryPathkeys, s.relInfos[i].sourceIdx)
 			addConstEquatedColumns(colExprs, rel)
 		}
@@ -77,7 +79,7 @@ func (s *searchCtx) addRestrictionIndexPaths(cat catalog.Catalog) {
 			if !idx.HasStorage() {
 				continue
 			}
-			if s.addOneRestrictionIndexPath(cat, rel, tbl, idx, conjuncts, colExprs, relPages, relTuples, totalPages) {
+			if s.addRestrictionPathsOf(cat, rel, tbl, idx, conjuncts, colExprs, relPages, relTuples, totalPages) {
 				added = true
 			}
 		}
@@ -85,6 +87,30 @@ func (s *searchCtx) addRestrictionIndexPaths(cat catalog.Catalog) {
 			setCheapest(rel)
 		}
 	}
+}
+
+// addRestrictionPathsOf adds the index path for one index, with its expression keys
+// when the conditions have them.
+func (s *searchCtx) addRestrictionPathsOf(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
+	conjuncts []Expr, colExprs map[string]Expr, relPages int64, relTuples, totalPages float64) bool {
+	if v := newExprKeyView(cat, tbl, idx, rel.baseLeaf, conjuncts); v != nil {
+		ordered := colExprs
+		if colExprs != nil {
+			ordered = maps.Clone(colExprs)
+			if r, ok := s.baseRelIndex2(rel.Relids); ok && rel.memberKeys == nil {
+				for i := range idx.Columns {
+					if e, ok := queryPathkeyOfIndexExpr(cat, tbl, idx, i, s.queryPathkeys, s.relInfos[r].sourceIdx); ok {
+						ordered[v.index.Columns[i]] = e
+					}
+				}
+			}
+			addConstEquated(ordered, v.conjuncts)
+		}
+		if s.addOneRestrictionIndexPath(cat, rel, v.table, v.index, v, v.conjuncts, ordered, relPages, relTuples, totalPages) {
+			return true
+		}
+	}
+	return s.addOneRestrictionIndexPath(cat, rel, tbl, idx, nil, conjuncts, colExprs, relPages, relTuples, totalPages)
 }
 
 // restrictionEqualityPrefix binds `idx`'s gapless leading prefix to the local
@@ -148,7 +174,7 @@ func restrictionEqualityOn(cat catalog.Catalog, tbl *catalog.Table, idx *catalog
 // prefix, or an unbound key column that may hold NULLs (the byte-key btree
 // keeps no NULL-keyed entry — indexSkipNullSafe).
 func restrictionSkipRun(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr) ([]indexPathClause, int) {
-	if !isBTreeIndex(idx) || len(idx.Columns) < 2 {
+	if !isBTreeIndex(idx) || len(idx.Columns) < 2 || hasExprKeyColumn(idx) {
 		return nil, 0
 	}
 	if restrictionEqualityOn(cat, tbl, idx, 0, conjuncts) != nil {
@@ -183,6 +209,12 @@ func restrictionSkipRun(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.In
 	return clauses, skip
 }
 
+// lossyKeyType says that the index key of the type does not give the value back
+// (indexKeyColumnIsDecodable in the executor).
+func lossyKeyType(name string) bool {
+	return name == "interval" || name == "jsonb" || catalog.IsBuiltinRangeType(name)
+}
+
 // restrictionSkipRange is PG 18's skip scan with a RANGE on a non-leading
 // column (M0148-0001c3a4 (j)): `tenthous < 2` on (thousand, tenthous) is an
 // index qual, with a skip array over thousand (nbtpreprocesskeys.c
@@ -194,14 +226,14 @@ func restrictionSkipRun(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.In
 // against the bounds, so neither the skipped nor the range column may be an
 // interval (its key does not decode).
 func restrictionSkipRange(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr) ([]indexPathClause, int) {
-	if !isBTreeIndex(idx) || idx.DeclaredHash || len(idx.Columns) < 2 {
+	if !isBTreeIndex(idx) || idx.DeclaredHash || len(idx.Columns) < 2 || hasExprKeyColumn(idx) {
 		return nil, 0
 	}
 	for pos := 0; pos < len(idx.Columns); pos++ {
 		if idx.Columns[pos] == "" {
 			return nil, 0
 		}
-		if col, ok := tableColumnByName(tbl, idx.Columns[pos]); !ok || strings.EqualFold(col.Type.Name, "interval") {
+		if col, ok := tableColumnByName(tbl, idx.Columns[pos]); !ok || lossyKeyType(col.Type.Name) {
 			return nil, 0
 		}
 		if restrictionEqualityOn(cat, tbl, idx, pos, conjuncts) != nil ||
@@ -215,6 +247,12 @@ func restrictionSkipRange(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.
 		}
 		if pos == 0 {
 			return nil, 0
+		}
+		rangeCol, _ := tableColumnByName(tbl, idx.Columns[pos])
+		for _, c := range rng {
+			if c.local == nil || keyChangesOperator(rangeCol, c.key) {
+				return nil, 0
+			}
 		}
 		for i := 0; i < pos; i++ {
 			if i < len(idx.ColDescending) && idx.ColDescending[i] {
@@ -294,7 +332,8 @@ func restrictionRangeOnColumnLocal(cat catalog.Catalog, tbl *catalog.Table, idx 
 		if cr.Index < 0 || cr.Index >= len(tbl.Columns) || tbl.Columns[cr.Index].Name != lead {
 			continue
 		}
-		if !restrictionKeyUsable(cat, tbl.Columns[cr.Index], val) {
+		exact := restrictionKeyUsable(cat, tbl.Columns[cr.Index], val)
+		if !exact && !lossyRangeKey(tbl.Columns[cr.Index], val) {
 			continue
 		}
 		op := bin.Op
@@ -302,7 +341,7 @@ func restrictionRangeOnColumnLocal(cat catalog.Catalog, tbl *catalog.Table, idx 
 			op = swapInequalityOp(op)
 		}
 		c := &indexPathClause{indexCol: pos, key: val, op: op}
-		if withLocal {
+		if withLocal && exact {
 			c.local = conj
 		}
 		switch op {
@@ -361,7 +400,7 @@ func clauseSource(c indexPathClause, conjuncts []Expr) Expr {
 		return c.local
 	}
 	for _, conj := range conjuncts {
-		if bin, ok := conj.(*BinaryOp); ok && c.key != nil && (bin.Left == c.key || bin.Right == c.key) {
+		if bin, ok := conj.(*BinaryOp); ok && c.key != nil && (isKeyOperand(bin.Left, c.key) || isKeyOperand(bin.Right, c.key)) {
 			return conj
 		}
 	}
@@ -437,10 +476,10 @@ func restrictionSAOPOnColumn(cat catalog.Catalog, tbl *catalog.Table, idx *catal
 			// multi-descent probe skips it (ScalarArrayOp semantics), so it
 			// does not stop the list from being an index qual — PG keeps
 			// `col = ANY ('{7,NULL}')` as the Index Cond (M0146-0060).
-			if _, isNull := e.(*NullConst); isNull {
+			if _, isNull := e.(*NullConst); isNull || SAOPArrayKey(list) {
 				continue
 			}
-			if !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) {
+			if !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) || ineq && keyChangesOperator(tbl.Columns[cr.Index], e) {
 				usable = false
 				break
 			}
@@ -497,7 +536,7 @@ func rangeIndexSelectivity(leaf Node, conjuncts []Expr, clauses []indexPathClaus
 		}
 		for _, conj := range conjuncts {
 			bin, ok := conj.(*BinaryOp)
-			if ok && (bin.Left == c.key || bin.Right == c.key) {
+			if ok && (isKeyOperand(bin.Left, c.key) || isKeyOperand(bin.Right, c.key)) {
 				quals = append(quals, conj)
 				break
 			}
@@ -543,7 +582,7 @@ func restrictionNullTestOnColumn(idx *catalog.Index, pos int, conjuncts []Expr) 
 		kind := IndexNullTestIsNull
 		if nt.Negated {
 			kind = IndexNullTestIsNotNull
-		} else if !catalog.IndexHasNullKeyedEntries(idx) {
+		} else if !indexHasNullEntries(idx) {
 			continue
 		}
 		return &indexPathClause{indexCol: pos, local: conj, nullTest: kind}
@@ -618,16 +657,22 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 	// with no Var of the indexed relation and no volatile function. The
 	// executor encodes the bound value against the column type at run time,
 	// as it always did for the rule-based producer's $n keys (M0146-0060).
-	if _, isParam := val.(*ParamRef); isParam {
-		return true
+	if p, isParam := val.(*ParamRef); isParam {
+		return indexKeyTypeFits(col.Type, p.Type) && !comparesBpcharAsText(col.Type, val)
+	}
+	if lit, isTyped := val.(*TypedStringLit); isTyped && !indexKeyTypeFits(col.Type, catalog.Type{Name: lit.Type}) {
+		return false
 	}
 	// A constant cast — `'reg_idx'` resolved as `'reg_idx'::regclass` — is a
 	// Const after PG's eval_const_expressions, so it is an index qual there.
 	// The executor evaluates the key expression once per scan; the cast must
 	// already produce the column's own type, since the probe encodes the
 	// key's Datum against the column with no further coercion (M0146-0060).
+	if t, isRuntime := runtimeKeyType(val); isRuntime {
+		return runtimeKeyFits(col.Type, t)
+	}
 	if c, isCast := val.(*CastExpr); isCast {
-		if isConstantPlanExpr(c) && castTargetIsColumnType(c, col) {
+		if (isConstantPlanExpr(c) || c.IsOperandCast()) && (castTargetIsColumnType(c, col) || crossTypeKey(col.Type, catalog.Type{Name: c.TargetType})) {
 			return true
 		}
 		// M0148-0001c3a6 (i): `int4col = 3::int8` meets integer_ops'
@@ -649,19 +694,13 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 			}
 		}
 	}
-	if t, isOuter := outerParamKeyType(val); isOuter {
-		// The probe encodes the key's runtime Datum against the column's
-		// btree byte key with no cast in between, so an outer key must carry
-		// the column's own type; a cross-type comparison stays a filter.
-		return t.Name == col.Type.Name && t.IsArray == col.Type.IsArray
-	}
 	if !isConstExpr(val) {
 		return false
 	}
 	if _, isBool := val.(*BooleanConst); isBool {
 		// `b = true` on a boolean column is an index qual
 		// (M0148-0001c3a5 (d)); on any other column it is not.
-		return !col.Type.IsArray && (strings.EqualFold(col.Type.Name, "bool") || strings.EqualFold(col.Type.Name, "boolean"))
+		return !col.Type.IsArray && (col.Type.Name == "bool" || col.Type.Name == "boolean")
 	}
 	// M0146-0061: a numeric literal against an integer column is
 	// `(col)::numeric op const` in PG — btree integer_ops has no numeric
@@ -674,18 +713,23 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 	if comparesBpcharAsText(col.Type, val) {
 		return false
 	}
-	if _, isStr := val.(*StringConst); isStr {
-		if im := inMemoryCat(cat); im != nil {
-			if _, isEnum := im.LookupEnum(col.Type.Name); isEnum {
-				return false
-			}
-		}
+	if _, isStr := val.(*StringConst); isStr && isEnumColumn(cat, col) {
+		return false
 	}
 	return true
 }
 
+func isEnumColumn(cat catalog.Catalog, col catalog.Column) bool {
+	im := inMemoryCat(cat)
+	if im == nil {
+		return false
+	}
+	_, isEnum := im.LookupEnum(col.Type.Name)
+	return isEnum
+}
+
 // comparesBpcharAsText reports whether a comparison of a bpchar column with val
-// is text's: val is a text constant, so the operator reads `(col)::text`, which
+// is text's: val is a text constant or parameter, so the operator reads `(col)::text`, which
 // bpchar_ops cannot index. A bpchar probe would also lose rows, 'ab' < 'ab '
 // being true for text and false for bpchar.
 func comparesBpcharAsText(col catalog.Type, val Expr) bool {
@@ -695,38 +739,63 @@ func comparesBpcharAsText(col catalog.Type, val Expr) bool {
 	if sc, ok := val.(*StringConst); ok {
 		return !sc.IsUntyped()
 	}
+	if p, ok := val.(*ParamRef); ok {
+		oid := catalog.TypeNameToOID(p.Type.Name)
+		return !p.Type.IsArray && (oid == catalog.OIDText || oid == catalog.OIDVarChar)
+	}
 	lit, ok := val.(*TypedStringLit)
-	return ok && (strings.EqualFold(lit.Type, "text") || strings.EqualFold(lit.Type, "varchar"))
+	return ok && (lit.Type == "text" || lit.Type == "varchar")
 }
 
 // partialIndexUsable reports whether idx may be scanned for a relation whose
 // restriction is conjuncts: always for a plain index, and for a partial index
 // only when a conjunct proves its predicate.
-func partialIndexUsable(tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr) bool {
+func partialIndexUsable(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr) bool {
 	if !idx.HasPredicate {
 		return true
 	}
-	resolved, err := ResolveIndexPredicateOf(idx, tbl)
+	resolved, err := ResolveIndexPredicateOf(cat, idx, tbl)
 	if err != nil || resolved == nil {
 		return false
 	}
 	return partialPredicateProvenBy(resolved, conjuncts)
 }
 
-// castTargetIsColumnType reports whether a cast produces the column's type —
-// compared by pg_type OID where both names resolve, else by name — with the
-// array flag matching.
+// castTargetIsColumnType reports whether a cast produces the column's type.
 func castTargetIsColumnType(c *CastExpr, col catalog.Column) bool {
-	target := strings.ToLower(strings.TrimSpace(c.TargetType))
-	if strings.HasSuffix(target, "[]") != col.Type.IsArray {
+	return sameKeyType(catalog.Type{Name: c.TargetType}, col.Type)
+}
+
+// runtimeKeyFits reports whether a value of type val that is known when the scan
+// starts can be a key of a column of type col. Types that are not built in must
+// be the same.
+func runtimeKeyFits(col, val catalog.Type) bool {
+	if sameKeyType(val, col) {
+		return true
+	}
+	builtIn := func(t catalog.Type) bool { // TypeNameToOID takes other types for text
+		return !t.IsArray && (catalog.TypeNameToOID(t.Name) != catalog.OIDText || t.Name == "text")
+	}
+	return builtIn(col) && builtIn(val) && indexKeyTypeFits(col, val)
+}
+
+// sameKeyType compares types by pg_type OID where both names resolve, else by
+// name, with the array flag matching.
+func sameKeyType(a, b catalog.Type) bool {
+	plain := func(t catalog.Type) (string, bool) {
+		n := strings.TrimSpace(t.Name)
+		elem := strings.TrimSuffix(n, "[]")
+		return elem, t.IsArray || elem != n
+	}
+	an, aArray := plain(a)
+	bn, bArray := plain(b)
+	if aArray != bArray {
 		return false
 	}
-	target = strings.TrimSuffix(target, "[]")
-	colName := strings.ToLower(col.Type.Name)
-	if a, b := catalog.TypeNameToOID(target), catalog.TypeNameToOID(colName); a != 0 && b != 0 {
-		return a == b
+	if x, y := catalog.TypeNameToOID(an), catalog.TypeNameToOID(bn); x != 0 && y != 0 {
+		return x == y
 	}
-	return target == colName
+	return an == bn
 }
 
 // restrictionIndexSelectivity is the index quals' selectivity alone
@@ -752,8 +821,9 @@ func restrictionIndexSelectivity(tbl *catalog.Table, idx *catalog.Index, clauses
 }
 
 // addOneRestrictionIndexPath builds the equality-prefix path for one index, or
-// declines. Returns whether a path was added.
-func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index,
+// declines. Returns whether a path was added. tbl, idx and conjuncts are those of
+// view, when there is one.
+func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptInfo, tbl *catalog.Table, idx *catalog.Index, view *exprKeyView,
 	conjuncts []Expr, colExprs map[string]Expr, relPages int64, relTuples, totalPages float64) bool {
 	if idx == nil || len(idx.Columns) == 0 {
 		return false
@@ -762,7 +832,7 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 	// predicate (PG's `predOK`, check_index_predicates in indxpath.c) — the
 	// bitmap producer's partialPredicateProvenBy. An unproven one would
 	// silently drop the rows it does not index (M0146-0060).
-	if !partialIndexUsable(tbl, idx, conjuncts) {
+	if view == nil && !partialIndexUsable(cat, tbl, idx, conjuncts) {
 		return false
 	}
 	clauses := restrictionEqualityPrefix(cat, tbl, idx, conjuncts)
@@ -940,6 +1010,16 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 			boundSel = 1
 		}
 	}
+	named := idx
+	if view != nil {
+		clauses, named = view.leave(clauses), view.of
+	}
+	withPredicate := false
+	if named.HasPredicate {
+		if pred, err := ResolveIndexPredicateOf(cat, named, tbl); err == nil {
+			sel, withPredicate = withPartialPredicate(pred, clauses, rel.baseLeaf, sel), true
+		}
+	}
 	qpquals := localQualOpCount(rel.baseLeaf) - indexClausesEvalOps(clauses)
 	if qpquals < 0 {
 		qpquals = 0
@@ -960,6 +1040,8 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 		numIndexQuals:    indexQualCount(clauses),
 		numSAScans:       numSAScans,
 		boundSelectivity: boundSel,
+
+		predicateInSelectivity: withPredicate && boundSel == 0,
 	}
 	cost := costIndexScan(s.cp, in)
 	tgt, tgtKnown := scanPathTarget(rel)
@@ -972,7 +1054,7 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 		Rows:          rel.Rows,
 		Cost:          cost,
 		Pathkeys:      keys,
-		IndexInfo:     idx,
+		IndexInfo:     named,
 		IndexScanDir:  dir,
 		IndexClauses:  clauses,
 		RequiredOuter: 0,
@@ -993,6 +1075,44 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 		}
 	}
 	return true
+}
+
+// withPartialPredicate is add_predicate_to_index_quals (selfuncs.c): sel, the
+// selectivity of the clauses, with that of the conditions of the index's predicate
+// that the clauses do not imply.
+func withPartialPredicate(pred Expr, clauses []indexPathClause, leaf Node, sel float64) float64 {
+	if pred == nil {
+		return sel
+	}
+	var quals []Expr
+	for _, c := range clauses {
+		if c.local != nil {
+			quals = append(quals, c.local)
+		}
+		for _, q := range c.saopColQuals {
+			if q.local != nil {
+				quals = append(quals, q.local)
+			}
+		}
+	}
+	all := slices.Clone(quals)
+	for _, p := range flattenExprAnd(pred) {
+		if len(quals) == 0 || !predicateImpliedBy(combineAnd(quals), p) {
+			all = append(all, p)
+		}
+	}
+	if len(all) == len(quals) {
+		return sel
+	}
+	// Two bounds of one column are one range, also when one is the predicate's.
+	own := 1.0
+	if len(quals) > 0 {
+		own = conjunctionSelectivity(quals, leaf)
+	}
+	if own <= 0 {
+		return sel
+	}
+	return clampSelectivity(sel * conjunctionSelectivity(all, leaf) / own)
 }
 
 // boundIndexColumns is how many leading index columns the clauses bind: one
@@ -1017,7 +1137,7 @@ func indexUnboundKeysNullSafe(tbl *catalog.Table, idx *catalog.Index, bound int,
 	if tbl == nil || idx == nil {
 		return false
 	}
-	if catalog.IndexHasNullKeyedEntries(idx) {
+	if indexHasNullEntries(idx) {
 		return true
 	}
 	for i := bound; i < len(idx.Columns); i++ {
@@ -1089,7 +1209,7 @@ func indexUnboundKeysNotNull(tbl *catalog.Table, idx *catalog.Index, bound int) 
 	// An index that stores NULL-keyed entries (a tuple-format index in a
 	// cluster with null_keyed_index_entries) misses no row, so no key column
 	// needs to be NOT NULL. store-null-keys S3.
-	if catalog.IndexHasNullKeyedEntries(idx) {
+	if indexHasNullEntries(idx) {
 		return true
 	}
 	for i := bound; i < len(idx.Columns); i++ {
@@ -1127,11 +1247,11 @@ func indexUnboundKeysNotNull(tbl *catalog.Table, idx *catalog.Index, bound int) 
 // shared `normalizeColumnConst` keeps its literal-only contract: the
 // selectivity code reads MCVs and histograms through it.
 func normalizeColumnIndexKey(l, r Expr) (*ColumnRef, Expr, bool, bool) {
-	if cr, ok := l.(*ColumnRef); ok && isIndexKeyOperand(r) {
-		return cr, coercedLiteralKey(r), false, true
+	if cr, to, ok := comparedColumn(l); ok && isIndexKeyOperand(r) {
+		return cr, keyComparedAs(coercedLiteralKey(r), to), false, true
 	}
-	if cr, ok := r.(*ColumnRef); ok && isIndexKeyOperand(l) {
-		return cr, coercedLiteralKey(l), true, true
+	if cr, to, ok := comparedColumn(r); ok && isIndexKeyOperand(l) {
+		return cr, keyComparedAs(coercedLiteralKey(l), to), true, true
 	}
 	return nil, nil, false, false
 }
@@ -1145,7 +1265,7 @@ func normalizeColumnIndexKey(l, r Expr) (*ColumnRef, Expr, bool, bool) {
 // An explicit or non-literal cast is kept as is (M0146-0060).
 func coercedLiteralKey(e Expr) Expr {
 	c, ok := e.(*CastExpr)
-	if !ok || c.Explicit {
+	if !ok || c.Explicit || c.Compared {
 		return e
 	}
 	if _, isStr := c.Operand.(*StringConst); isStr {
@@ -1165,28 +1285,43 @@ func isIndexKeyOperand(e Expr) bool {
 	if _, isParam := e.(*ParamRef); isParam {
 		return true
 	}
-	if c, isCast := e.(*CastExpr); isCast && isConstantPlanExpr(c) {
+	if c, isCast := e.(*CastExpr); isCast && (isConstantPlanExpr(c) || c.IsOperandCast() && isIndexKeyOperand(c.Operand)) {
 		return true
 	}
 	// `-3::int8` (M0148-0001c3a6 (i)): restrictionKeyUsable decides.
 	if _, isIntCast := integerCastLiteral(e); isIntCast {
 		return true
 	}
-	_, isOuter := outerParamKeyType(e)
+	_, isOuter := runtimeKeyType(e)
 	return isOuter
 }
 
-// outerParamKeyType reports whether e is a correlated outer-level reference —
-// constant for one execution of the scan, re-evaluated when the enclosing
-// SubPlan re-runs it — and returns its type.
-func outerParamKeyType(e Expr) (catalog.Type, bool) {
+// runtimeKeyType reports whether e is a value that is known when the scan
+// starts and not to the planner, and returns its type: a correlated outer-level
+// reference, evaluated again when the enclosing SubPlan runs again, or the
+// output of an InitPlan, which may have a cast on it. postgres_fdw asks for the
+// costs of a parameterised scan with `((SELECT null::integer)::integer)`.
+func runtimeKeyType(e Expr) (catalog.Type, bool) {
 	if o, ok := e.(*OuterColumnRef); ok {
 		return o.Type, true
 	}
 	if p, ok := e.(*ExecParamRef); ok {
 		return p.Type, true
 	}
-	return catalog.Type{}, false
+	return initPlanKeyType(e)
+}
+
+// initPlanKeyType is runtimeKeyType for the output of an InitPlan alone.
+func initPlanKeyType(e Expr) (catalog.Type, bool) {
+	sub := e
+	if c, ok := e.(*CastExpr); ok {
+		sub = c.Operand
+	}
+	if x, ok := sub.(*SubqueryExpr); !ok || !SublinkIsInitPlan(x) {
+		return catalog.Type{}, false
+	}
+	t := exprType(e)
+	return t, t.Name != "" && t.Name != "unknown"
 }
 
 // indexKeyEqSelectivity is the selectivity of `col = key` for an index
@@ -1194,7 +1329,14 @@ func outerParamKeyType(e Expr) (catalog.Type, bool) {
 // a key unknown at plan time takes PG's `var_eq_non_const` average, which is
 // what `eqsel` computes when the other operand is a Param.
 func indexKeyEqSelectivity(stats *catalog.ColumnStats, key Expr, rawRows float64, typeName string) float64 {
-	if _, isOuter := outerParamKeyType(key); isOuter {
+	if c, ok := key.(*CastExpr); ok && c.IsOperandCast() && !isConstExpr(c.Operand) {
+		key = c.Operand
+	}
+	_, isOuter := runtimeKeyType(key)
+	if _, isParam := key.(*ParamRef); isOuter || isParam {
+		return varEqNonConstSelectivity(stats, rawRows)
+	}
+	if _, isParam := key.(*ParamRef); isParam {
 		return varEqNonConstSelectivity(stats, rawRows)
 	}
 	return eqSelectivityForColumn(stats, key, rawRows, typeName)
@@ -1320,7 +1462,7 @@ func prefixEqualitySAOP(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.In
 func booleanIndexQual(conj Expr) (string, bool, bool) {
 	boolCol := func(e Expr) (string, bool) {
 		cr, ok := e.(*ColumnRef)
-		if !ok || cr.Name == "" || cr.Type.IsArray || !strings.EqualFold(cr.Type.Name, "bool") && !strings.EqualFold(cr.Type.Name, "boolean") {
+		if !ok || cr.Name == "" || cr.Type.IsArray || cr.Type.Name != "bool" && cr.Type.Name != "boolean" {
 			return "", false
 		}
 		return cr.Name, true
@@ -1424,7 +1566,7 @@ func equalityMergedIntoLeadingSAOP(cat catalog.Catalog, tbl *catalog.Table, idx 
 // the column already has a bound of that direction (one probe bound per
 // direction).
 func restrictionRowCompare(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr, have []indexPathClause) *indexPathClause {
-	if idx.DeclaredHash || len(idx.Columns) < 2 {
+	if idx.DeclaredHash || len(idx.Columns) < 2 || hasExprKeyColumn(idx) {
 		return nil
 	}
 	for _, conj := range conjuncts {
@@ -1438,8 +1580,8 @@ func restrictionRowCompare(cat catalog.Catalog, tbl *catalog.Table, idx *catalog
 		default:
 			continue
 		}
-		lr, lok := bin.Left.(*RowExpr)
-		rr, rok := bin.Right.(*RowExpr)
+		lr, lok := RowConstructor(bin.Left)
+		rr, rok := RowConstructor(bin.Right)
 		if !lok || !rok {
 			continue
 		}
@@ -1461,7 +1603,7 @@ func restrictionRowCompare(cat catalog.Catalog, tbl *catalog.Table, idx *catalog
 			if _, isNull := v.(*NullConst); isNull {
 				continue
 			}
-			if !bitmapConstKey(v) || !restrictionKeyUsable(cat, tbl.Columns[cr.Index], v) {
+			if !bitmapConstKey(v) || !restrictionKeyUsable(cat, tbl.Columns[cr.Index], v) || keyChangesOperator(tbl.Columns[cr.Index], v) {
 				match = false
 				break
 			}

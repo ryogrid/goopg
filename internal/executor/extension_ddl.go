@@ -155,7 +155,9 @@ func (c *createExtension) create(name string, wanted *string, parents []string) 
 		return none, err
 	}
 	if control.Comment != "" {
-		c.d.im.SetComment(pgExtensionRelOID, e.OID, 0, control.Comment, commentDBOid(c.ctx))
+		if err := setComment(c.ctx, pgExtensionRelOID, e.OID, 0, control.Comment); err != nil {
+			return none, err
+		}
 	}
 	if err := c.runExtensionScript(c.d, e.OID, control, "", start, requiredSchemas, schema); err != nil {
 		return none, err
@@ -404,7 +406,7 @@ func (o *ddlOp) runSQL(sql string) error {
 }
 
 func (o *ddlOp) runStmt(stmt parser.Stmt) error {
-	plan, err := optimizer.Plan(stmt, ctxPlanCatalog(o.ctx))
+	plan, err := planNested(o.ctx, stmt)
 	if err != nil {
 		return err
 	}
@@ -465,16 +467,16 @@ func recordCurrentExtension(ctx *Context, class, oid uint32) error {
 	return addExtensionMember(ctx, im, catalog.ObjectAddress{Class: class, OID: oid}, ctx.CurrentExtension)
 }
 
-// routineToReplace finds the routine that creating r in an extension script
-// will replace.
-func routineToReplace(ctx *Context, rs *catalog.Routines, r *catalog.Routine) *catalog.Routine {
-	if ctx.CurrentExtension == 0 {
+// recordNewMember is recordCurrentExtension for an object that may be a member already: an
+// operator that was named before it was made.
+func recordNewMember(ctx *Context, im *catalog.InMemory, class, oid uint32) error {
+	if ctx.CurrentExtension == 0 || im.ExtensionOf(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), catalog.ObjectAddress{Class: class, OID: oid}) != 0 {
 		return nil
 	}
-	old, _ := rs.LookupWithArgModes(parser.ObjectName{Schema: r.Schema, Name: r.Name}, r.ArgTypes, r.ArgModes, r.DBOid)
-	return old
+	return recordCurrentExtension(ctx, class, oid)
 }
 
+// recordRoutineMembership makes r a member unless it replaced one.
 func (o *ddlOp) recordRoutineMembership(r, replaced *catalog.Routine) error {
 	if o.ctx.CurrentExtension == 0 {
 		return nil
@@ -488,6 +490,31 @@ func (o *ddlOp) recordRoutineMembership(r, replaced *catalog.Routine) error {
 	}
 	m := d.routineMember(r)
 	return checkReplacedMember(o.ctx, d.im, m.addr, m.desc)
+}
+
+// createMemberType makes the type a member of the extension whose script created it;
+// err is what creating it returned.
+func (o *ddlOp) createMemberType(name string, err error) error {
+	if err != nil || o.ctx.CurrentExtension == 0 {
+		return err
+	}
+	d, err := o.foreignDDL()
+	if err != nil {
+		return err
+	}
+	m := d.namedType(name)
+	if m == nil {
+		return nil
+	}
+	for _, a := range append([]catalog.ObjectAddress{m.addr}, m.types...) {
+		if d.im.ExtensionOf(d.dbOid, a) == o.ctx.CurrentExtension {
+			continue // was a shell
+		}
+		if err := addExtensionMember(o.ctx, d.im, a, o.ctx.CurrentExtension); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func addExtensionMember(ctx *Context, im *catalog.InMemory, obj catalog.ObjectAddress, ext uint32) error {
@@ -543,11 +570,14 @@ func (o *ddlOp) execAlterExtensionSchema(s *parser.AlterExtensionSchemaStmt) err
 		if m == nil || m.schema == "" {
 			continue // gone, or not in a schema
 		}
+		if m.schema == s.Schema && obj.Class == pgTypeRelOID {
+			continue // moved with its array type
+		}
 		if m.schema != oldSchema {
 			return &ExecError{Code: "0A000", Message: fmt.Sprintf("extension \"%s\" does not support SET SCHEMA", e.Name),
 				Detail: fmt.Sprintf("%s is not in the extension's schema \"%s\"", m.desc, oldSchema)}
 		}
-		if err := o.moveMember(m, s.Schema); err != nil {
+		if err := o.moveMember(d, m, s.Schema); err != nil {
 			return err
 		}
 	}

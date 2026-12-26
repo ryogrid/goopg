@@ -94,22 +94,22 @@ func TestDistinctOnKeyMatchesConcatenatedDatumKeys(t *testing.T) {
 	}
 	for trial := 0; trial < 3000; trial++ {
 		o := &distinctOnOp{
-			plan:     &optimizer.DistinctOn{KeyCols: []int{2, 0, 5, 1}},
-			keyTrims: []bool{rng.Intn(2) == 0, false, true, rng.Intn(2) == 0},
+			plan:  &optimizer.DistinctOn{KeyCols: []int{2, 0, 5, 1}},
+			forms: keyForms{{trim: rng.Intn(2) == 0}, {}, {trim: true}, {trim: rng.Intn(2) == 0}},
 		}
 		row := Row{pick(), pick(), pick()}
 		var want string
 		for ki, idx := range o.plan.KeyCols {
 			if idx >= 0 && idx < len(row) {
 				v := row[idx]
-				if o.keyTrims[ki] {
+				if o.forms[ki].trim {
 					v = trimStringDatum(v)
 				}
 				want += datumKey(v) + "\x00"
 			}
 		}
 		if got := string(o.appendDistinctOnKey(nil, row)); got != want {
-			t.Fatalf("row %v trims %v: appendDistinctOnKey %q, concatenated %q", row, o.keyTrims, got, want)
+			t.Fatalf("row %v forms %v: appendDistinctOnKey %q, concatenated %q", row, o.forms, got, want)
 		}
 	}
 }

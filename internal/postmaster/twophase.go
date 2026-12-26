@@ -41,6 +41,7 @@ package postmaster
 // hand-off.
 
 import (
+	"github.com/goopg/goopg/internal/catalog"
 	"fmt"
 	"sync"
 
@@ -95,6 +96,10 @@ func (p *preparedXactStore) putRecovered(r initdb.RecoveredPrepared) {
 // server started — a standby's promotion (RecoverPreparedTransactions).
 func (s *Server) AddRecoveredPrepared(list []initdb.RecoveredPrepared) {
 	for _, rp := range list {
+		if len(rp.Locks) > 0 {
+			rp.LockID = s.newLockID()
+			executor.RecoverRelationLocks(rp.LockID, rp.Locks)
+		}
 		s.preparedXacts.putRecovered(rp)
 	}
 }
@@ -270,6 +275,9 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 	if sess := connTx.Session(); sess != nil {
 		sess.RelocateTransaction(newTx)
 	}
+	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
+		im.KeepUncommitted()
+	}
 	px := connTx.DetachPrepared(st.Gid, newTx)
 	connTx.XactCallbacks.Prepare()
 	// The prepared transaction is the dummy PGPROC of PostgreSQL's
@@ -278,6 +286,7 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 	// were taken under, and the connection gets a fresh one, so a later
 	// statement on this same connection waits for them like any other
 	// backend (037_invalid_database's DROP DATABASE). M0149-0005.
+	connTx.TxnFastLocks.MoveToTable()
 	executor.UnregisterLockBackendPID(px.LockBackendID)
 	connTx.LockBackendID = lmgr.BackendID(s.nextBackendID.Add(1))
 	executor.RegisterLockBackendPID(connTx.LockBackendID, connTx.BackendPID)
@@ -320,7 +329,7 @@ func (s *Server) logPrepare(ctx *executor.Context, connTx *connTxState, tx trans
 	if ctx != nil {
 		db = ctx.CurrentDatabaseOid
 	}
-	_, end, err := s.writePrepareRecord(tx, gid, db, s.resolveActingRoleOID(connTx.actingRole()))
+	_, end, err := s.writePrepareRecord(tx, gid, db, s.resolveActingRoleOID(connTx.actingRole()), connTx.LockBackendID)
 	if err != nil {
 		return err
 	}
@@ -337,7 +346,7 @@ func (s *Server) logPrepare(ctx *executor.Context, connTx *connTxState, tx trans
 // its two-phase state is written as an XLOG_XACT_PREPARE record and flushed,
 // and the manager registers it as prepared. It returns the xid and the
 // record's end.
-func (s *Server) writePrepareRecord(tx transam.Transaction, gid string, db, owner uint32) (storage.TransactionID, uint64, error) {
+func (s *Server) writePrepareRecord(tx transam.Transaction, gid string, db, owner uint32, lockID lmgr.BackendID) (storage.TransactionID, uint64, error) {
 	xid, err := s.cfg.TxnMgr.AssignXID(tx)
 	if err != nil {
 		return 0, 0, fmt.Errorf("PREPARE TRANSACTION: assign xid: %w", err)
@@ -355,6 +364,7 @@ func (s *Server) writePrepareRecord(tx transam.Transaction, gid string, db, owne
 		Owner:           owner,
 		GID:             gid,
 		Subxacts:        subxacts,
+		Locks:           executor.HeldRelationLocks(lockID),
 		CommitRels:      s.cfg.TxnMgr.PendingRelDeletes(xid),
 		AbortRels:       s.cfg.TxnMgr.PendingAbortRelDeletes(xid),
 		OriginLSN:       origin.LSN,
@@ -429,6 +439,7 @@ func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Contex
 			s.preparedXacts.putRecovered(rp)
 			return s.writeQueryError(w, errcodes.InternalError, ferr.Error())
 		}
+		executor.ReleaseTableLocks(rp.LockID)
 		// FinishPreparedTransaction → SyncRepWaitForLSN: the finish record
 		// waits for the synchronous standbys like any commit (M0149-0016).
 		if ctx != nil && ctx.SyncRep != nil && ctx.WAL != nil &&
@@ -466,7 +477,7 @@ func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Contex
 	defer func() {
 		ctx.Session, ctx.Tx, ctx.Snap = saved.Session, saved.Tx, saved.Snap
 		ctx.PendingEnumValues, ctx.PendingCreatedEnums = saved.PendingEnumValues, saved.PendingCreatedEnums
-		ctx.TxnLockBackendID = saved.TxnLockBackendID
+		ctx.TxnLockBackendID, ctx.TxnFastLocks = saved.TxnLockBackendID, saved.TxnFastLocks
 		ctx.BeginLocalTransaction, ctx.EndLocalTransaction = saved.BeginLocalTransaction, saved.EndLocalTransaction
 	}()
 	ctx.Session = px.Session()
@@ -476,7 +487,7 @@ func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Contex
 	}
 	ctx.PendingEnumValues = px.PendingEnumValues
 	ctx.PendingCreatedEnums = px.PendingCreatedEnums
-	ctx.TxnLockBackendID = px.LockBackendID
+	ctx.TxnLockBackendID, ctx.TxnFastLocks = px.LockBackendID, nil
 	// The parked holder owns its own session/lock lifecycle via px.End() inside
 	// the canonical finalise path; the originating connection's SET LOCAL scope
 	// is unrelated to this backend's context, so suppress EndLocalTransaction.

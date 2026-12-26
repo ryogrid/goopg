@@ -3,9 +3,13 @@ package optimizer
 import (
 	"math"
 	"sort"
+	"strings"
+	"sync"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor/hashsize"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // minArraySizeForHashedSAOP is clauses.c's MIN_ARRAY_SIZE_FOR_HASHED_SAOP: an
@@ -34,9 +38,7 @@ const defaultArrayLength = 10
 // and are not entered); an expression type it does not know aborts the walk
 // and the count gathered so far stands.
 //
-// Casts count 0: goopg's CastExpr does not say whether PG would build a free
-// RelabelType, a cast function (1) or a CoerceViaIO (2); the free reading is
-// the common one for the text-family casts TPC-DS filters carry.
+// A cast costs what castOps says.
 func qualEvalOps(e Expr) (startup, perTuple float64) {
 	return qualEvalOpsPriced(e, true)
 }
@@ -52,9 +54,14 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 			if n.Op != parser.OpAnd && n.Op != parser.OpOr {
 				perTuple++
 				perTuple += implicitNumericCoercionOps(n.Left, n.Right)
+				if l, ok := n.Left.(*FuncCall); ok && l.Name == "row" && len(l.Args) > 1 {
+					if r, ok := n.Right.(*FuncCall); ok && r.Name == "row" {
+						perTuple += float64(len(l.Args) - 1) // a RowCompareExpr: one operator per pair
+					}
+				}
 			}
 		case *CastExpr:
-			perTuple += numericFamilyCastOps(n)
+			perTuple += castOps(n)
 		case *UnaryOp:
 			if n.Op != parser.OpNot {
 				perTuple++
@@ -63,6 +70,15 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 			cost := 1.0
 			if n.Op != nil {
 				cost = n.Op.Cost
+			} else if n.RoutineOID != 0 {
+				cost = n.Cost
+			} else if textSearchConversion(n.Name) {
+				cost = 100
+			} else {
+				switch strings.ToLower(n.Name) {
+				case "coalesce", "row", "array_construct", "array_subscript", "array_slice", HstoreFetchFunc, FieldSelectFuncName:
+					cost = 0 // no functions in PostgreSQL, so cost_qual_eval_walker has no charge
+				}
 			}
 			perTuple += cost
 		case *IsDistinctFromExpr:
@@ -93,8 +109,8 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 				perTuple++
 				return true
 			}
-			length := len(n.List)
-			if length == 0 {
+			length := len(estimatedElements(n))
+			if length == 0 || runtimeArrayOperand(n) {
 				length = defaultArrayLength
 			}
 			if length >= minArraySizeForHashedSAOP && allConstExprs(n.List) {
@@ -111,7 +127,7 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 			}
 		case *ArraySubqueryExpr:
 			if priceSublinks {
-				s, p := subPlanCostOps(n.Plan, sublinkExpr, false)
+				s, p := subPlanCostOps(n.Plan, sublinkExpr, len(n.ParParam) > 0)
 				startup += s
 				perTuple += p
 			}
@@ -148,7 +164,7 @@ func conjunctsEvalOps(conjuncts []Expr) (startup, perTuple float64) {
 // 2 float, 3 numeric, 0 anything else.
 func numericFamily(t string) int {
 	switch t {
-	case "int2", "int4", "int8", "smallint", "integer", "bigint":
+	case "int2", "int4", "int8", "int", "smallint", "integer", "bigint":
 		return 1
 	case "float4", "float8", "real", "double precision":
 		return 2
@@ -196,27 +212,33 @@ func implicitNumericCoercionOps(l, r Expr) float64 {
 	return 1
 }
 
-// numericFamilyCastOps prices a CastExpr between two numeric-family types:
-// a function cast (procost 1) unless its operand folds to a constant. Other
-// casts keep the free reading (see qualEvalOps).
-func numericFamilyCastOps(c *CastExpr) float64 {
-	if c == nil || c.Operand == nil {
+// castOps prices a CastExpr by the way find_coercion_pathway takes: a function
+// call costs 1, two for a cast that goes through the text of the value, and a
+// relabelled value costs nothing, like a constant, which is folded.
+func castOps(c *CastExpr) float64 {
+	if c == nil || c.Operand == nil || isPlanTimeConst(c.Operand) {
 		return 0
 	}
 	src := c.SourceType
-	if src == "" {
-		if t, ok := ExprResultType(c.Operand); ok && !t.IsArray {
-			src = t.Name
+	if src == "" || src == "unknown" {
+		t, ok := ExprResultType(c.Operand)
+		if !ok || t.IsArray {
+			return 0
 		}
+		src = t.Name
 	}
-	if numericFamily(src) == 0 || numericFamily(c.TargetType) == 0 || src == c.TargetType {
-		return 0
+	path, _ := builtinTypes().FindCoercionPathway(catalog.TypeNameToOID(strings.ToLower(c.TargetType)),
+		catalog.TypeNameToOID(strings.ToLower(src)), parsefunc.CoerceExplicit)
+	switch path {
+	case parsefunc.PathFunc:
+		return 1
+	case parsefunc.PathViaIO:
+		return 2
 	}
-	if isPlanTimeConst(c.Operand) {
-		return 0
-	}
-	return 1
+	return 0
 }
+
+var builtinTypes = sync.OnceValue(func() *parsefunc.Catalog { return parsefunc.NewCatalog(nil) })
 
 // isPlanTimeConst reports whether eval_const_expressions folds e to a
 // constant: no column, parameter or function call anywhere in it, and no
@@ -236,6 +258,15 @@ func isPlanTimeConst(e Expr) bool {
 		return true
 	}})
 	return walked && constant
+}
+
+// arrayOfUnknownLength reports an array that is made at run time.
+func arrayOfUnknownLength(e Expr) bool {
+	if _, ok := e.(*ArraySubqueryExpr); ok {
+		return true
+	}
+	t, ok := ExprResultType(e)
+	return ok && t.IsArray && !isPlanTimeConst(e)
 }
 
 func allConstExprs(es []Expr) bool {
@@ -407,6 +438,9 @@ func inSubPlanHashed(x *InExpr) bool {
 // the further arrays merged into it as column quals (M0148-0001c3a4 (i)).
 func saopDescents(c indexPathClause) float64 {
 	n := math.Max(float64(len(c.saop)), 1)
+	if SAOPArrayKey(c.saop) {
+		n = defaultArrayLength
+	}
 	for _, q := range c.saopColQuals {
 		if l := float64(len(q.array)); l > 1 {
 			n *= l

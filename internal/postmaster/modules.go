@@ -3,7 +3,6 @@ package postmaster
 import (
 	"fmt"
 	"log/slog"
-	"strings"
 
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/extension"
@@ -17,28 +16,6 @@ func wireModules(ctx *executor.Context, sess *misc.SessionRegistry) {
 	ctx.LoadModule = sess.LoadModule
 	ctx.LoadedModules = sess.LoadedModules
 	ctx.CheckSettingName = sess.CheckAssignableName
-}
-
-// checkAlterSettingName refuses ALTER DATABASE / ROLE ... SET of a custom name
-// that the session may not create, such as one under a loaded library's
-// reserved prefix. nil for any other statement.
-func checkAlterSettingName(sess *misc.SessionRegistry, sql string) *extendedQueryError {
-	if sess == nil {
-		return nil
-	}
-	name := ""
-	if op, ok := parseAlterRoleConfig(sql); ok && !op.reset && !op.resetAll {
-		name = op.configName
-	} else if op, ok := parseAlterDatabaseConfig(sql); ok && !op.reset && !op.resetAll {
-		name = op.configName
-	}
-	if !strings.Contains(name, ".") {
-		return nil
-	}
-	if err := sess.CheckAssignableName(name); err != nil {
-		return gucSetError(err)
-	}
-	return nil
 }
 
 // preloadSessionModules is process_session_preload_libraries.

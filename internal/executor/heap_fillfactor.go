@@ -34,7 +34,7 @@ func (ctx *Context) heapFillfactor(rel storage.RelFileNode) int {
 	}
 	ff := storage.HeapDefaultFillfactor
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok && im != nil {
-		if tbl, _, found := im.LookupTableByOIDAllDBs(rel.RelOid); found && tbl != nil {
+		if tbl, _, found := im.LookupTableByOIDAllDBs(im.RelidByRelfilenumber(rel)); found && tbl != nil {
 			// catalog.Table.Fillfactor keeps PG's "unset" convention as 0
 			// (operators_ddl.go's CREATE TABLE path only assigns a non-zero
 			// value when WITH (fillfactor=N) was given), and the DDL path has
@@ -51,13 +51,12 @@ func (ctx *Context) heapFillfactor(rel storage.RelFileNode) int {
 	return ff
 }
 
-// invalidateHeapFillfactor drops the memoised fillfactor for relOID so the
-// next insert re-reads it from the catalog. Called by the ALTER TABLE
+// invalidateHeapFillfactor drops the memoised fillfactors, which are keyed by
+// file number, so the next insert re-reads its table's from the catalog. Called by the ALTER TABLE
 // SET/RESET reloptions path, which is the only way an existing relation's
 // fillfactor can change.
-func (ctx *Context) invalidateHeapFillfactor(relOID uint32) {
-	if ctx == nil || ctx.heapFillfactorCache == nil {
-		return
+func (ctx *Context) invalidateHeapFillfactor() {
+	if ctx != nil {
+		clear(ctx.heapFillfactorCache)
 	}
-	delete(ctx.heapFillfactorCache, relOID)
 }

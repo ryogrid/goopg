@@ -1,12 +1,15 @@
 package executor
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
@@ -34,11 +37,19 @@ const (
 	foreignInputInt8
 	foreignInputBool
 	foreignInputText
+	foreignInputVarchar
+	foreignInputBpchar
+	foreignInputNumeric
+	foreignInputFloat4
+	foreignInputFloat8
+	foreignInputDate
+	foreignInputTimestamp
+	foreignInputTimestamptz
+	foreignInputUUID
 )
 
 // NewForeignInput prepares the conversion for the columns of a table.
 func NewForeignInput(ctx *Context, cols []catalog.Column) *ForeignInput {
-	style := arrayOutputStyle(ctx)
 	// The text is in ISO style, whatever the session uses.
 	iso := *ctx
 	iso.GetSetting = func(name string) (string, bool) {
@@ -55,9 +66,22 @@ func NewForeignInput(ctx *Context, cols []catalog.Column) *ForeignInput {
 		}
 	}
 	enums, _ := resolveEnumColumns(ctx.Catalog, cols)
-	in := &ForeignInput{ctx: &iso, enums: enums, cols: cols, kinds: make([]foreignInputKind, len(cols)), style: style}
+	in := &ForeignInput{ctx: &iso, enums: enums, cols: cols, kinds: make([]foreignInputKind, len(cols)), style: arrayOutputStyle(ctx)}
 	for i, c := range cols {
-		if c.Type.IsArray || c.DeclaredTypeName != "" || len(c.Type.Args) > 0 {
+		if c.Type.IsArray || c.DeclaredTypeName != "" {
+			continue
+		}
+		switch c.Type.Name {
+		case "numeric", "decimal":
+			in.kinds[i] = foreignInputNumeric
+		case "varchar", "character varying":
+			in.kinds[i] = foreignInputVarchar
+		case "bpchar", "char", "character":
+			if len(c.Type.Args) > 0 {
+				in.kinds[i] = foreignInputBpchar
+			}
+		}
+		if len(c.Type.Args) > 0 {
 			continue
 		}
 		switch c.Type.Name {
@@ -71,42 +95,243 @@ func NewForeignInput(ctx *Context, cols []catalog.Column) *ForeignInput {
 			in.kinds[i] = foreignInputBool
 		case "text":
 			in.kinds[i] = foreignInputText
+		case "float4", "real":
+			in.kinds[i] = foreignInputFloat4
+		case "float8", "double precision":
+			in.kinds[i] = foreignInputFloat8
+		case "date":
+			in.kinds[i] = foreignInputDate
+		case "timestamp", "timestamp without time zone":
+			in.kinds[i] = foreignInputTimestamp
+		case "timestamptz", "timestamp with time zone":
+			in.kinds[i] = foreignInputTimestamptz
+		case "uuid":
+			in.kinds[i] = foreignInputUUID
 		}
 	}
 	return in
 }
 
 // Value converts the value of column i; nil is NULL, which a domain can reject.
-func (in *ForeignInput) Value(i int, text []byte) (Datum, error) {
-	col := &in.cols[i]
-	if text == nil {
-		if col.DeclaredTypeName == "" {
-			return NullDatum, nil
+func (in *ForeignInput) Value(i int, text []byte) (d Datum, err error) {
+	err = in.Read(&d, i, text)
+	return d, err
+}
+
+// Read is Value into *d.
+func (in *ForeignInput) Read(d *Datum, i int, text []byte) (err error) {
+	switch {
+	case text == nil:
+		*d = NullDatum
+		if in.cols[i].DeclaredTypeName != "" {
+			err = in.domain(i, NullDatum)
 		}
-		return NullDatum, in.domain(i, NullDatum)
+	case !in.serverText(d, i, text):
+		*d, err = in.store(i, NewStringDatum(string(text)))
 	}
-	bits := 0
+	return err
+}
+
+// serverText converts text in the spelling that a server's output function gives
+// to a value of the usual size, as store does. Everything else it leaves to store.
+func (in *ForeignInput) serverText(d *Datum, i int, text []byte) (ok bool) {
 	switch in.kinds[i] {
 	case foreignInputText:
-		return NewStringDatum(string(text)), nil
+		*d = NewStringDatum(string(text))
+		return true
+	case foreignInputVarchar:
+		args := in.cols[i].Type.Args
+		if len(args) == 0 || int64(len(text)) <= args[0] || int64(utf8.RuneCount(text)) <= args[0] {
+			*d = NewStringDatum(string(text))
+			return true
+		}
+	case foreignInputBpchar:
+		if int64(utf8.RuneCount(text)) == in.cols[i].Type.Args[0] {
+			*d = NewStringDatum(string(text))
+			return true
+		}
 	case foreignInputBool:
 		if len(text) == 1 && (text[0] == 't' || text[0] == 'f') {
-			return NewBoolDatum(text[0] == 't'), nil
+			*d = NewBoolDatum(text[0] == 't')
+			return true
 		}
-	case foreignInputInt2:
-		bits = 16
-	case foreignInputInt4:
-		bits = 32
-	case foreignInputInt8:
-		bits = 64
-	}
-	if bits != 0 {
-		if v, err := strconv.ParseInt(string(text), 10, bits); err == nil {
-			return NewIntDatum(v), nil
+	case foreignInputInt2, foreignInputInt4, foreignInputInt8:
+		v, scale, ok := serverNumber(text)
+		if !ok || scale != 0 || text[len(text)-1] == '.' {
+			return false
 		}
+		*d = NewIntDatum(v)
+		return in.kinds[i] == foreignInputInt8 || v == int64(int32(v)) && (in.kinds[i] == foreignInputInt4 || v == int64(int16(v)))
+	case foreignInputNumeric:
+		v, scale, ok := serverNumber(text)
+		if ok && len(in.cols[i].Type.Args) > 0 {
+			prec, want, _ := numericColumnTypmod(in.cols[i].Type)
+			ok = int(scale) == want && (prec >= len(int64Powers) || max(v, -v) < int64Powers[prec])
+		}
+		*d = NewNumericInt64Datum(v, scale)
+		return ok
+	case foreignInputFloat4:
+		*d, ok = floatServerText(text, 32)
+		return ok
+	case foreignInputFloat8:
+		*d, ok = floatServerText(text, 64)
+		return ok
+	case foreignInputDate:
+		if len(text) == 10 {
+			if days, ok := isoDays(text); ok {
+				*d, ok = newDateDatumFromPGDays(days)
+				return ok
+			}
+		}
+	case foreignInputTimestamp:
+		if micros, ok := isoMicros(text); ok {
+			*d = Datum{Kind: KindTime, Int: micros}
+			return true
+		}
+	case foreignInputTimestamptz:
+		// The connection has the time zone GMT.
+		if utc, found := bytes.CutSuffix(text, []byte("+00")); found {
+			if micros, ok := isoMicros(utc); ok {
+				*d = Datum{Kind: KindTime, Int: micros, TimeSub: TimeSubTimestampTZ}
+				return true
+			}
+		}
+	case foreignInputUUID:
+		if len(text) != 36 {
+			return false
+		}
+		for j, c := range text {
+			dash := j == 8 || j == 13 || j == 18 || j == 23
+			if dash != (c == '-') || !dash && !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+				return false
+			}
+		}
+		*d = NewStringDatum(string(text))
+		return true
 	}
+	return false
+}
 
-	return in.store(i, NewStringDatum(string(text)))
+// serverNumber reads an integer or a numeric of at most 18 digits, without an
+// exponent, as its digits and its scale.
+func serverNumber(text []byte) (v int64, scale int16, ok bool) {
+	neg := len(text) > 0 && text[0] == '-'
+	if neg {
+		text = text[1:]
+	}
+	if len(text) == 0 || len(text) > 40 { // longer ones are rare, and zeros in front are not counted
+		return 0, 0, false
+	}
+	dot, digits := -1, 0
+	for i, c := range text {
+		if '0' <= c && c <= '9' {
+			if v = v*10 + int64(c-'0'); v != 0 {
+				digits++
+			}
+			if digits > 18 {
+				return 0, 0, false
+			}
+		} else if c == '.' && dot < 0 && len(text) > 1 {
+			dot = i
+		} else {
+			return 0, 0, false
+		}
+	}
+	if dot >= 0 {
+		scale = int16(len(text) - dot - 1)
+	}
+	if neg {
+		v = -v
+	}
+	return v, scale, true
+}
+
+var int64Powers = [...]int64{1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18}
+
+func floatServerText(text []byte, bits int) (Datum, bool) {
+	for _, c := range text {
+		if (c < '0' || c > '9') && c != '.' && c != '-' && c != '+' && c != 'e' {
+			return Datum{}, false
+		}
+	}
+	f, err := strconv.ParseFloat(string(text), bits)
+	if err != nil || f == 0 && bytes.ContainsAny(text, "123456789") { // out of range
+		return Datum{}, false
+	}
+	return floatTextDatum(PGFloatOut(f, bits)), true
+}
+
+// twoDigits is the number in text[at:at+2], or a number too large for its place.
+func twoDigits(text []byte, at int) int {
+	a, b := text[at]-'0', text[at+1]-'0'
+	if a > 9 || b > 9 {
+		return 1000
+	}
+	return int(a)*10 + int(b)
+}
+
+// isoDays reads YYYY-MM-DD at the start of text as days since 2000-01-01.
+func isoDays(text []byte) (int32, bool) {
+	if len(text) < 10 || text[4] != '-' || text[7] != '-' {
+		return 0, false
+	}
+	century, year, month, day := twoDigits(text, 0), twoDigits(text, 2), twoDigits(text, 5), twoDigits(text, 8)
+	if century > 99 || year > 99 || century+year == 0 || month < 1 || month > 12 || day < 1 || day > 31 {
+		return 0, false
+	}
+	year += century * 100
+	days := date2j(year, month, day)
+	if day > 28 {
+		next := date2j(year+month/12, month%12+1, 1)
+		if days >= next {
+			return 0, false
+		}
+	}
+	return int32(days) + pgDateMinDay, true
+}
+
+// isoMicros reads YYYY-MM-DD HH:MM:SS[.ffffff] as microseconds since 2000-01-01.
+func isoMicros(text []byte) (int64, bool) {
+	days, ok := isoDays(text)
+	if !ok || len(text) < 19 || len(text) == 20 || len(text) > 26 || text[10] != ' ' || text[13] != ':' || text[16] != ':' {
+		return 0, false
+	}
+	h, m, s := twoDigits(text, 11), twoDigits(text, 14), twoDigits(text, 17)
+	if h > 23 || m > 59 || s > 59 {
+		return 0, false
+	}
+	micros := int64(0)
+	if len(text) > 19 {
+		if text[19] != '.' {
+			return 0, false
+		}
+		for j := 20; j < 26; j++ {
+			micros *= 10
+			if j < len(text) {
+				if text[j] < '0' || text[j] > '9' {
+					return 0, false
+				}
+				micros += int64(text[j] - '0')
+			}
+		}
+	}
+	return (int64(days)*86400+int64(h*3600+m*60+s))*1e6 + micros, true
+}
+
+// isoDateTime reads a date or a timestamp without time zone in the form that all
+// settings of DateStyle and TimeZone read alike.
+func isoDateTime(typ string, text []byte) (Datum, bool) {
+	switch {
+	case typ == "timestamp":
+		if micros, ok := isoMicros(text); ok {
+			return Datum{Kind: KindTime, Int: micros}, true
+		}
+	case typ == "date" && len(text) == 10:
+		if days, ok := isoDays(text); ok {
+			return newDateDatumFromPGDays(days)
+		}
+	}
+	return Datum{}, false
 }
 
 // Datum converts a value that is to be assigned to column i, as Value does with
@@ -126,6 +351,38 @@ func (in *ForeignInput) Datum(i int, d Datum) (Datum, error) {
 		}
 	case foreignInputInt8:
 		if d.Kind == KindInt {
+			return d, nil
+		}
+	case foreignInputInt4:
+		if d.Kind == KindInt && d.Int == int64(int32(d.Int)) {
+			return d, nil
+		}
+	case foreignInputInt2:
+		if d.Kind == KindInt && d.Int == int64(int16(d.Int)) {
+			return d, nil
+		}
+	case foreignInputNumeric:
+		if d.Kind == KindNumeric && d.Flags == 0 && len(in.cols[i].Type.Args) == 0 {
+			return d, nil
+		}
+	case foreignInputVarchar:
+		if args := in.cols[i].Type.Args; d.Kind == KindString && (len(args) == 0 || int64(utf8.RuneCountInString(d.StringValue())) <= args[0]) {
+			return d, nil
+		}
+	case foreignInputBpchar:
+		if d.Kind == KindString && int64(utf8.RuneCountInString(d.StringValue())) <= in.cols[i].Type.Args[0] {
+			return NewStringDatum(catalog.PadBpchar(in.cols[i].Type, d.StringValue())), nil
+		}
+	case foreignInputTimestamp:
+		if d.Kind == KindTime && d.TimeSub == 0 {
+			return d, nil
+		}
+	case foreignInputTimestamptz:
+		if d.Kind == KindTime && d.TimeSub == TimeSubTimestampTZ && d.Int != math.MaxInt64 && d.Int != math.MinInt64 {
+			return d, nil
+		}
+	case foreignInputDate:
+		if d.IsDate() {
 			return d, nil
 		}
 	}
@@ -151,7 +408,7 @@ func (in *ForeignInput) store(i int, d Datum) (Datum, error) {
 		return NullDatum, err
 	}
 	// What a tuple stores and gives back is what the rest of the executor
-	// expects: padded, canonical, arrays in the style of the session.
+	// expects: padded, canonical.
 	data, err := EncodeRowPGCtx(cols, row, in.ctx, 0)
 	if err != nil {
 		return NullDatum, err
@@ -188,31 +445,23 @@ func ForeignOutput(ctx *Context, typ catalog.Type, d Datum) (string, error) {
 	if d.IsNull() {
 		return "", errors.New("NULL has no text")
 	}
-	cat, zone := ctx.Catalog, timeZoneFromCtx(ctx)
 	if d.Kind == KindString && (typ.IsArray || foreignOutputNested(ctx, typ)) {
-		// The text was made under the session's settings; make it again.
-		cols := []catalog.Column{{Name: "v", Type: typ}}
-		if data, err := EncodeRowPGCtx(cols, Row{d}, ctx, 0); err == nil {
-			st := arrayOutputStyle(ctx)
-			st.Style, st.Order, st.ByteaMode = "ISO", "MDY", "hex"
-			out := Row{NullDatum}
-			if _, err := DecodeRowRangeIntoMctxPGTupleStyled(out, cols, data, nil, 1, nil, st, 0, 1, 0); err == nil {
-				d = out[0]
-			}
+		// It can be a parameter in the client's spelling.
+		name := typ.Name
+		if typ.IsArray {
+			name += "[]"
+		}
+		if v, err := evalCast(d, name, 0, ctx); err == nil {
+			d = v
 		}
 	}
-	s, err := datumToCopyText(typ, d, "ISO", "MDY", zone, "hex", cat, true)
-	if err != nil && d.Kind == KindString {
-		// A parameter the client sent as text.
-		if d, err = evalCast(d, typ.Name, 0, ctx); err != nil {
-			return "", err
-		}
-		s, err = datumToCopyText(typ, d, "ISO", "MDY", zone, "hex", cat, true)
-	}
+	d, err := inputOfText(ctx, typ, d) // a parameter the client sent
 	if err != nil {
-		return "", &ExecError{Code: "XX000", Message: fmt.Sprintf("could not convert a value of type %s to text: %v", typ.Name, err)}
+		return "", err
 	}
-	return s, nil
+	style := storedOutputStyle
+	style.Zone = timeZoneFromCtx(ctx)
+	return outputTextStyled(ctx, typ, d, &style), nil
 }
 
 // foreignOutputNested reports the types that hold values of other types.
@@ -220,7 +469,7 @@ func foreignOutputNested(ctx *Context, typ catalog.Type) bool {
 	if rangeColumnType(ctx, typ.Name) {
 		return true
 	}
-	_, ok := compositeCastTarget(ctx, typ.Name)
+	_, ok := compositeCastTarget(ctx, columnTypeName(ctx, typ))
 	return ok
 }
 

@@ -447,9 +447,8 @@ func collectJoinQualNames(p *Path) (map[string]bool, bool) {
 // above-root residual (the seam's residual-hits-pad fallback), upper consumers
 // (the out seed, which over-states on any doubt), late pushdown duplicates
 // (positional name validation, declining on a dropped column), and the
-// translateToLayout plan-time panic as the final tripwire. LATERAL leaves
-// never reach this walk: the seam declines lateral chains before any search
-// runs, and a lateral rangevar declines the needed set the narrowing requires.
+// translateToLayout plan-time panic as the final tripwire. What a
+// LATERAL leaf reads is in both sets (collectRangeVarColumnNames).
 // Correlated (outer-ref-reading) statements never reach it either: the seam
 // marks them corrAbove, declining parent-aware narrowing there, because the
 // unnest machinery reads body-local columns above the body tree (group keys,
@@ -489,11 +488,10 @@ func joinSubtreeNarrowable(p *Path) bool {
 // affects. An unwalkable expression declines (true): an uninventoried reader
 // must keep its columns, the Slice-2 precedent (F3).
 //
-// Take2 P4-01 Slice 3: the correlated-statement decline. A WHERE/ON reference
-// to an outer level means post-hoc machinery above this problem's tree reads
-// body-local columns no statement-level collector can see — the unnest
-// rewrite's decorrelated group keys and probe keys (TPC-H Q2's ps_partkey).
-// Such a problem narrows by the Slice-2 arms only.
+// Take2 P4-01 Slice 3: the correlated-statement decline: a statement whose
+// WHERE/ON reads an outer level narrows by the Slice-2 arms only. The reader
+// it protects, the rewrite of finished subplans into joins, is gone
+// (P16-8); lifting the decline changes widths and is not done yet.
 func exprHasOuterRef(e Expr) bool {
 	if e == nil {
 		return false

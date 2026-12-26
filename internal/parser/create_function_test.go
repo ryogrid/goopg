@@ -66,10 +66,7 @@ func TestCreateFunctionFamily(t *testing.T) {
 	} {
 		assertParity(t, q)
 	}
-	// gram.y allows `= expr` as an argument default; legacy did not, so this
-	// grammar rejects it too rather than silently widening the accepted
-	// language.
-	assertBothReject(t, "CREATE FUNCTION f(a int = 3) RETURNS int LANGUAGE sql AS 'x'")
+	assertParity(t, "CREATE FUNCTION f(a int = 3) RETURNS int LANGUAGE sql AS 'x'")
 	// gram.y makes RETURNS optional (the executor derives the result type from
 	// the OUT / INOUT parameters, or raises 42P13 without them — M0146-0165).
 	assertParity(t, "CREATE FUNCTION f(OUT a int, OUT b int) LANGUAGE sql AS 'x'")

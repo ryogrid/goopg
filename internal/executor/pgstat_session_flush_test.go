@@ -9,7 +9,7 @@ import "testing"
 // database.
 func TestFlushSessionStatsAtExit(t *testing.T) {
 	const sid, oid, db = 990001, 990002, 5
-	relStats.recordScan(sid, oid, 3)
+	relStats.recordScan(sid, relStatKey{db, oid}, 3)
 	if ok, _ := haveStats("relation", db, oid); ok {
 		t.Fatal("pending stats visible before the flush")
 	}

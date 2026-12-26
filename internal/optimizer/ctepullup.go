@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"reflect"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -29,7 +28,7 @@ import (
 // of FromExprs, is skipped). A nested WITH that shadows the name is
 // NOT subtracted, and an AST too deep to walk reports a large count: both only
 // overcount, which declines the pull-up.
-func countCTEReferences(s *parser.SelectStmt, name string) int {
+func countCTEReferences(s parser.Stmt, name string) int {
 	n := 0
 	var walk func(v reflect.Value, depth int)
 	walk = func(v reflect.Value, depth int) {
@@ -51,14 +50,20 @@ func countCTEReferences(s *parser.SelectStmt, name string) int {
 		case reflect.Struct:
 			if v.CanInterface() {
 				if rv, ok := v.Interface().(parser.RangeVar); ok && rv.Subquery == nil &&
-					rv.Schema == "" && strings.EqualFold(rv.Name, name) {
+					rv.Schema == "" && rv.Name == name {
 					n++
 				}
 			}
 			// SelectStmt.From is the v0 planner's flattened copy of
 			// FromExprs; walking both would count every FROM reference
 			// twice.
-			skipFrom := false
+			skipFrom, changes := false, false
+			if v.CanInterface() {
+				switch v.Interface().(type) {
+				case parser.InsertStmt, parser.UpdateStmt, parser.DeleteStmt, parser.MergeStmt:
+					changes = true
+				}
+			}
 			if v.CanInterface() {
 				if sel, ok := v.Interface().(parser.SelectStmt); ok && len(sel.FromExprs) > 0 {
 					skipFrom = true
@@ -68,6 +73,9 @@ func countCTEReferences(s *parser.SelectStmt, name string) int {
 			for i := 0; i < v.NumField(); i++ {
 				if skipFrom && t.Field(i).Name == "From" {
 					continue
+				}
+				if changes && t.Field(i).Name == "Target" {
+					continue // no CTE can be changed
 				}
 				if f := v.Field(i); f.CanInterface() {
 					walk(f, depth+1)
@@ -83,19 +91,6 @@ func countCTEReferences(s *parser.SelectStmt, name string) int {
 	return n
 }
 
-// stampCTEReferenceCounts records astRefs on every entry the statement's own
-// WITH list declared (a recursive WITH is never inlined and is skipped).
-func stampCTEReferenceCounts(s *parser.SelectStmt, cat catalog.Catalog) {
-	if s == nil || s.With == nil || s.With.Recursive {
-		return
-	}
-	for _, cte := range s.With.CTEs {
-		if e := plannedCTEsOf(cat)[strings.ToLower(cte.Name)]; e != nil {
-			e.astRefs = countCTEReferences(s, cte.Name)
-		}
-	}
-}
-
 // cteAsDerivedItem returns `it` rewritten as the derived table PG's
 // inline_cte makes of a CTE reference, when the CTE is inline_cte's single
 // reference (inlinable's gates, with the AST reference count in place of the
@@ -108,8 +103,8 @@ func cteAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr,
 		rv.TableFunc != nil || rv.TableSample != nil || len(rv.Columns) > 0 || len(it.Joins) > 0 {
 		return it, nil, false
 	}
-	e := plannedCTEsOf(cat)[strings.ToLower(rv.Name)]
-	singleRef := e != nil && e.astRefs == 1 && e.inlineEligible && e.selectOwned &&
+	e := plannedCTEsOf(cat)[rv.Name]
+	singleRef := e != nil && e.astRefs == 1 && e.inlineEligible &&
 		e.materialized != "materialized" && !e.volatile && !e.isDML
 	if e == nil || !(singleRef || e.inlinesEachReference()) || e.query == nil ||
 		len(e.aliasColumns) > 0 || !cteBodyNamesResolveAsDeclared(e, cat) {
@@ -153,11 +148,11 @@ func cteBodyNamesResolveAsDeclared(e *plannedCTE, cat catalog.Catalog) bool {
 	inScope := plannedCTEsOf(cat)
 	ok := true
 	complete := walkParserRangeVarNames(e.query, func(name string) {
-		key := strings.ToLower(name)
+		key := name
 		var declared *plannedCTE
 		if e.declScope != nil {
 			declared = e.declScope[key]
-		} else if key == strings.ToLower(e.name) {
+		} else if key == e.name {
 			ok = false
 			return
 		} else {
@@ -199,7 +194,13 @@ func walkParserRangeVarNames(s *parser.SelectStmt, fn func(string)) bool {
 					fn(rv.Name)
 				}
 			}
-			skipFrom := false
+			skipFrom, changes := false, false
+			if v.CanInterface() {
+				switch v.Interface().(type) {
+				case parser.InsertStmt, parser.UpdateStmt, parser.DeleteStmt, parser.MergeStmt:
+					changes = true
+				}
+			}
 			if v.CanInterface() {
 				if sel, ok := v.Interface().(parser.SelectStmt); ok && len(sel.FromExprs) > 0 {
 					skipFrom = true
@@ -209,6 +210,9 @@ func walkParserRangeVarNames(s *parser.SelectStmt, fn func(string)) bool {
 			for i := 0; i < v.NumField(); i++ {
 				if skipFrom && t.Field(i).Name == "From" {
 					continue
+				}
+				if changes && t.Field(i).Name == "Target" {
+					continue // no CTE can be changed
 				}
 				if f := v.Field(i); f.CanInterface() {
 					walk(f, depth+1)

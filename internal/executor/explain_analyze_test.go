@@ -205,24 +205,3 @@ func TestRowsPerLoopIsPGsPerLoopAverage(t *testing.T) {
 		}
 	}
 }
-
-// TestRound2MatchesExplainPropertyFloatNdigits2: the JSON/XML/YAML
-// "Actual Rows" field needs an explicit round to match PG's
-// `ExplainPropertyFloat(qlabel, unit, value, 2, es)` (explain_format.c:250,
-// `"%.*f"` with ndigits=2) — encoding/json prints a float64 at full
-// precision, unlike fmt's "%.2f" verb the text renderer already uses.
-func TestRound2MatchesExplainPropertyFloatNdigits2(t *testing.T) {
-	cases := []struct {
-		in, want float64
-	}{
-		{9969.0 / 10082.0, 0.99},
-		{2.0 / 3.0, 0.67},
-		{1, 1},
-		{0, 0},
-	}
-	for _, c := range cases {
-		if got := round2(c.in); got != c.want {
-			t.Errorf("round2(%v) = %v, want %v", c.in, got, c.want)
-		}
-	}
-}

@@ -18,6 +18,7 @@
 package initdb
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -28,6 +29,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -241,7 +243,8 @@ func defaultGoopgFeatures() []byte {
 		storage.VMWALLoggedFeature + "\n" + clogCompleteHistoryFeature + "\n" +
 		PostgresCatalogsAtBase5Feature + "\n" + Template1AtBase1Feature + "\n" +
 		catalog.FixedLengthGeoTidFeature + "\n" + catalog.FixedLengthMoneyFeature + "\n" +
-		catalog.FixedLengthAclItemFeature + "\n" + catalog.ExpressionIndexTupleKeysFeature + "\n")
+		catalog.FixedLengthAclItemFeature + "\n" + catalog.ExpressionIndexTupleKeysFeature + "\n" +
+		multiXactWALFeature + "\n" + ctidHalvesFeature + "\n" + frozenIDsFeature + "\n")
 }
 
 // clogCompleteHistoryFeature says this binary's initdb created the cluster:
@@ -271,13 +274,14 @@ func readGoopgFeatures(dataDir string) map[string]bool {
 	return out
 }
 
-// addGoopgFeature records capability name in dataDir's marker file, creating
+// addGoopgFeature records capability names in dataDir's marker file, creating
 // the file for a cluster older than it. The rewrite is atomic (temp + fsync +
 // rename): a torn marker must read as "capability absent", the conservative
 // side for every capability. M0146-0063.
-func addGoopgFeature(dataDir, name string) error {
+func addGoopgFeature(dataDir string, names ...string) error {
 	have := readGoopgFeatures(dataDir)
-	if have[name] {
+	names = slices.DeleteFunc(names, func(n string) bool { return have[n] })
+	if len(names) == 0 {
 		return nil
 	}
 	path := filepath.Join(dataDir, goopgFeaturesFile)
@@ -288,7 +292,7 @@ func addGoopgFeature(dataDir, name string) error {
 	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
 		raw = append(raw, '\n')
 	}
-	raw = append(raw, []byte(name+"\n")...)
+	raw = append(raw, []byte(strings.Join(names, "\n")+"\n")...)
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
@@ -378,8 +382,8 @@ type Options struct {
 	// TextSearchConfig, when non-empty, seeds
 	// default_text_search_config in postgresql.conf as
 	// 'pg_catalog.<value>', mirroring upstream initdb's
-	// -T/--text-search-config (initdb.c:1343-1346, 3347). When empty the
-	// template's commented-out default is left untouched.
+	// -T/--text-search-config (initdb.c:1343-1346, 3347). When empty it
+	// follows from lc_ctype.
 	TextSearchConfig string
 
 	// AllowGroupAccess, when true, relaxes the data directory so the
@@ -1142,12 +1146,11 @@ func Init(opts Options) error {
 	if err := os.WriteFile(hbaPath, buildPgHBAConf(authHost, authLocal), fileperm.File()); err != nil {
 		return fmt.Errorf("goopg init: write %q: %w", hbaPath, err)
 	}
-	// Seed any --text-search-config / --set GUC overrides into the
+	// Seed the text search configuration and any --set GUC overrides into the
 	// just-written postgresql.conf, mirroring upstream initdb's
 	// setup_config (initdb.c). password_encryption is seeded to md5 when an
-	// md5 auth method was chosen (initdb.c:1402-1413). No-op when no
-	// relevant option was given.
-	if err := seedPostgresqlConf(abs, opts.TextSearchConfig, passwordEncryption, opts.AllowGroupAccess, locale.localeGUCSettings(), opts.ExtraGUC); err != nil {
+	// md5 auth method was chosen (initdb.c:1402-1413).
+	if err := seedPostgresqlConf(abs, cmp.Or(opts.TextSearchConfig, textSearchConfigOf(locale.ctype)), passwordEncryption, opts.AllowGroupAccess, locale.localeGUCSettings(), opts.ExtraGUC); err != nil {
 		return fmt.Errorf("goopg init: seed postgresql.conf: %w", err)
 	}
 	// The bootstrap backend initdb runs next reads this postgresql.conf, so a

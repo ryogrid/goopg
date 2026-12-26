@@ -1,0 +1,290 @@
+-- the columns of row marks below LockRows: of tables in FROM, and of an IN whose rows are made unique
+set client_min_messages=warning;
+SET
+create extension postgres_fdw;
+CREATE EXTENSION
+DO $$ BEGIN
+  EXECUTE format('CREATE SERVER lb FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', port %L, dbname %L)', current_setting('port'), current_database());
+  EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER lb OPTIONS (user %L, password_required ''false'')', current_user);
+END $$;
+DO
+create table foo (f1 int, f2 int); create table bar(f1 int, f2 int);
+CREATE TABLE
+CREATE TABLE
+create table loct1 (f1 int, f2 int, f3 int); create table loct2 (f1 int, f2 int, f3 int); create table loct4 (f1 int, f2 int, f3 int);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create foreign table foo2 (f3 int) inherits (foo) server lb options (table_name 'loct1');
+CREATE FOREIGN TABLE
+create foreign table bar2 (f3 int) inherits (bar) server lb options (table_name 'loct2');
+CREATE FOREIGN TABLE
+insert into foo values(1,1),(3,3); insert into bar select i,i from generate_series(1,6) i; insert into loct1 values (2,2,2),(4,4,4); insert into loct2 values(7,7,7); insert into loct4 values (5,5,5);
+INSERT 0 2
+INSERT 0 6
+INSERT 0 2
+INSERT 0 1
+INSERT 0 1
+create foreign table foo2f (f3 int) inherits (foo2) server lb options (table_name 'loct4');
+CREATE FOREIGN TABLE
+analyze foo; analyze bar; analyze foo2; analyze bar2; analyze foo2f;
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+ANALYZE
+explain (verbose, costs off) select * from bar where f1 in (select f1 from foo2) for share;
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ LockRows
+   Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.tableoid
+   ->  Nested Loop Semi Join
+         Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.tableoid
+         Join Filter: (bar.f1 = foo2.f1)
+         ->  Append
+               ->  Seq Scan on public.bar bar_1
+                     Output: bar_1.f1, bar_1.f2, bar_1.ctid, bar_1.*, bar_1.tableoid
+               ->  Foreign Scan on public.bar2 bar_2
+                     Output: bar_2.f1, bar_2.f2, bar_2.ctid, bar_2.*, bar_2.tableoid
+                     Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR SHARE
+         ->  Materialize
+               Output: foo2.*, foo2.f1, foo2.tableoid
+               ->  Append
+                     ->  Foreign Scan on public.foo2 foo2_1
+                           Output: foo2_1.*, foo2_1.f1, foo2_1.tableoid
+                           Remote SQL: SELECT f1, f2, f3 FROM public.loct1
+                     ->  Foreign Scan on public.foo2f foo2_2
+                           Output: foo2_2.*, foo2_2.f1, foo2_2.tableoid
+                           Remote SQL: SELECT f1, f2, f3 FROM public.loct4
+(20 rows)
+
+explain (verbose, costs off) select * from bar where f1 in (select f1 from foo) for share;
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ LockRows
+   Output: bar.f1, bar.f2, bar.ctid, foo.ctid, bar.*, bar.tableoid, foo.*, foo.tableoid
+   ->  Nested Loop Semi Join
+         Output: bar.f1, bar.f2, bar.ctid, foo.ctid, bar.*, bar.tableoid, foo.*, foo.tableoid
+         Join Filter: (bar.f1 = foo.f1)
+         ->  Append
+               ->  Seq Scan on public.bar bar_1
+                     Output: bar_1.f1, bar_1.f2, bar_1.ctid, bar_1.*, bar_1.tableoid
+               ->  Foreign Scan on public.bar2 bar_2
+                     Output: bar_2.f1, bar_2.f2, bar_2.ctid, bar_2.*, bar_2.tableoid
+                     Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR SHARE
+         ->  Materialize
+               Output: foo.ctid, foo.f1, foo.*, foo.tableoid
+               ->  Append
+                     ->  Seq Scan on public.foo foo_1
+                           Output: foo_1.ctid, foo_1.f1, foo_1.*, foo_1.tableoid
+                     ->  Foreign Scan on public.foo2 foo_2
+                           Output: foo_2.ctid, foo_2.f1, foo_2.*, foo_2.tableoid
+                           Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
+                     ->  Foreign Scan on public.foo2f foo_3
+                           Output: foo_3.ctid, foo_3.f1, foo_3.*, foo_3.tableoid
+                           Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct4
+(22 rows)
+
+explain (verbose, costs off) select bar.f2 from bar, foo2 where bar.f1 = foo2.f1 for update of bar;
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ LockRows
+   Output: bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.tableoid
+   ->  Nested Loop
+         Output: bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.tableoid
+         Join Filter: (bar.f1 = foo2.f1)
+         ->  Append
+               ->  Seq Scan on public.bar bar_1
+                     Output: bar_1.f2, bar_1.ctid, bar_1.f1, bar_1.*, bar_1.tableoid
+               ->  Foreign Scan on public.bar2 bar_2
+                     Output: bar_2.f2, bar_2.ctid, bar_2.f1, bar_2.*, bar_2.tableoid
+                     Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR UPDATE
+         ->  Materialize
+               Output: foo2.*, foo2.f1, foo2.tableoid
+               ->  Append
+                     ->  Foreign Scan on public.foo2 foo2_1
+                           Output: foo2_1.*, foo2_1.f1, foo2_1.tableoid
+                           Remote SQL: SELECT f1, f2, f3 FROM public.loct1
+                     ->  Foreign Scan on public.foo2f foo2_2
+                           Output: foo2_2.*, foo2_2.f1, foo2_2.tableoid
+                           Remote SQL: SELECT f1, f2, f3 FROM public.loct4
+(20 rows)
+
+insert into loct1 select 2,2,2 from generate_series(1,300); insert into bar select i,i from generate_series(1,4000) i; analyze bar; analyze foo2; explain (verbose, costs off) select * from bar where f1 in (select f1 from foo2) for share;
+INSERT 0 300
+INSERT 0 4000
+ANALYZE
+ANALYZE
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ LockRows
+   Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.tableoid
+   ->  Hash Join
+         Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.tableoid
+         Inner Unique: true
+         Hash Cond: (bar.f1 = foo2.f1)
+         ->  Append
+               ->  Seq Scan on public.bar bar_1
+                     Output: bar_1.f1, bar_1.f2, bar_1.ctid, bar_1.*, bar_1.tableoid
+               ->  Foreign Scan on public.bar2 bar_2
+                     Output: bar_2.f1, bar_2.f2, bar_2.ctid, bar_2.*, bar_2.tableoid
+                     Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR SHARE
+         ->  Hash
+               Output: foo2.*, foo2.f1, foo2.tableoid
+               ->  HashAggregate
+                     Output: foo2.*, foo2.f1, foo2.tableoid
+                     Group Key: foo2.f1
+                     ->  Append
+                           ->  Foreign Scan on public.foo2 foo2_1
+                                 Output: foo2_1.*, foo2_1.f1, foo2_1.tableoid
+                                 Remote SQL: SELECT f1, f2, f3 FROM public.loct1
+                           ->  Foreign Scan on public.foo2f foo2_2
+                                 Output: foo2_2.*, foo2_2.f1, foo2_2.tableoid
+                                 Remote SQL: SELECT f1, f2, f3 FROM public.loct4
+(24 rows)
+
+drop foreign table foo2f;
+DROP FOREIGN TABLE
+create table foo2l (f3 int) inherits (foo2); insert into foo2l select 6,6,6 from generate_series(1,300); analyze foo2l; analyze foo2;
+CREATE TABLE
+INSERT 0 300
+ANALYZE
+ANALYZE
+explain (verbose, costs off) select * from bar where f1 in (select f1 from foo2) for share;
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ LockRows
+   Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.ctid, foo2.tableoid
+   ->  Hash Join
+         Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.ctid, foo2.tableoid
+         Inner Unique: true
+         Hash Cond: (bar.f1 = foo2.f1)
+         ->  Append
+               ->  Seq Scan on public.bar bar_1
+                     Output: bar_1.f1, bar_1.f2, bar_1.ctid, bar_1.*, bar_1.tableoid
+               ->  Foreign Scan on public.bar2 bar_2
+                     Output: bar_2.f1, bar_2.f2, bar_2.ctid, bar_2.*, bar_2.tableoid
+                     Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR SHARE
+         ->  Hash
+               Output: foo2.*, foo2.f1, foo2.ctid, foo2.tableoid
+               ->  HashAggregate
+                     Output: foo2.*, foo2.f1, foo2.ctid, foo2.tableoid
+                     Group Key: foo2.f1
+                     ->  Append
+                           ->  Foreign Scan on public.foo2 foo2_1
+                                 Output: foo2_1.*, foo2_1.f1, foo2_1.ctid, foo2_1.tableoid
+                                 Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
+                           ->  Seq Scan on public.foo2l foo2_2
+                                 Output: foo2_2.*, foo2_2.f1, foo2_2.ctid, foo2_2.tableoid
+(23 rows)
+
+select * from bar where f1 in (select f1 from foo2) order by 1 for share;
+ f1 | f2 
+----+----
+  2 |  2
+  2 |  2
+  4 |  4
+  4 |  4
+  6 |  6
+  6 |  6
+(6 rows)
+
+explain (verbose, costs off) select bar.f2 from bar, foo2 where bar.f1 = foo2.f1 for update of bar;
+                                         QUERY PLAN                                         
+--------------------------------------------------------------------------------------------
+ LockRows
+   Output: bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.ctid, foo2.tableoid
+   ->  Hash Join
+         Output: bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.ctid, foo2.tableoid
+         Hash Cond: (foo2.f1 = bar.f1)
+         ->  Append
+               ->  Foreign Scan on public.foo2 foo2_1
+                     Output: foo2_1.*, foo2_1.f1, foo2_1.ctid, foo2_1.tableoid
+                     Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
+               ->  Seq Scan on public.foo2l foo2_2
+                     Output: foo2_2.*, foo2_2.f1, foo2_2.ctid, foo2_2.tableoid
+         ->  Hash
+               Output: bar.f2, bar.ctid, bar.f1, bar.*, bar.tableoid
+               ->  Append
+                     ->  Seq Scan on public.bar bar_1
+                           Output: bar_1.f2, bar_1.ctid, bar_1.f1, bar_1.*, bar_1.tableoid
+                     ->  Foreign Scan on public.bar2 bar_2
+                           Output: bar_2.f2, bar_2.ctid, bar_2.f1, bar_2.*, bar_2.tableoid
+                           Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR UPDATE
+(19 rows)
+
+explain (verbose, costs off) select bar.f2, foo2 from bar, foo2 where bar.f1 = foo2.f1 and foo2.f2 > 1 for update;
+                                              QUERY PLAN                                               
+-------------------------------------------------------------------------------------------------------
+ LockRows
+   Output: bar.f2, foo2.*, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.ctid, foo2.tableoid
+   ->  Hash Join
+         Output: bar.f2, foo2.*, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.ctid, foo2.tableoid
+         Hash Cond: (foo2.f1 = bar.f1)
+         ->  Append
+               ->  Foreign Scan on public.foo2 foo2_1
+                     Output: foo2_1.*, foo2_1.f1, foo2_1.ctid, foo2_1.tableoid
+                     Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1 WHERE ((f2 > 1)) FOR UPDATE
+               ->  Seq Scan on public.foo2l foo2_2
+                     Output: foo2_2.*, foo2_2.f1, foo2_2.ctid, foo2_2.tableoid
+                     Filter: (foo2_2.f2 > 1)
+         ->  Hash
+               Output: bar.f2, bar.ctid, bar.f1, bar.*, bar.tableoid
+               ->  Append
+                     ->  Seq Scan on public.bar bar_1
+                           Output: bar_1.f2, bar_1.ctid, bar_1.f1, bar_1.*, bar_1.tableoid
+                     ->  Foreign Scan on public.bar2 bar_2
+                           Output: bar_2.f2, bar_2.ctid, bar_2.f1, bar_2.*, bar_2.tableoid
+                           Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2 FOR UPDATE
+(20 rows)
+
+create table lt(a int primary key, b int); insert into lt select i, i from generate_series(1,100) i; analyze lt;
+CREATE TABLE
+INSERT 0 100
+ANALYZE
+explain (verbose, costs off) select ctid, * from lt for update;
+            QUERY PLAN            
+----------------------------------
+ LockRows
+   Output: ctid, a, b, ctid
+   ->  Seq Scan on public.lt
+         Output: ctid, a, b, ctid
+(4 rows)
+
+explain (verbose, costs off) select lt.ctid, lt, bar.f1 from lt, bar where lt.a = bar.f1 for update of lt;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ LockRows
+   Output: lt.ctid, lt.*, bar.f1, lt.ctid, bar.ctid, bar.*, bar.tableoid
+   ->  Hash Join
+         Output: lt.ctid, lt.*, bar.f1, lt.ctid, bar.ctid, bar.*, bar.tableoid
+         Inner Unique: true
+         Hash Cond: (bar.f1 = lt.a)
+         ->  Append
+               ->  Seq Scan on public.bar bar_1
+                     Output: bar_1.f1, bar_1.ctid, bar_1.*, bar_1.tableoid
+               ->  Foreign Scan on public.bar2 bar_2
+                     Output: bar_2.f1, bar_2.ctid, bar_2.*, bar_2.tableoid
+                     Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct2
+         ->  Hash
+               Output: lt.ctid, lt.*, lt.a
+               ->  Seq Scan on public.lt
+                     Output: lt.ctid, lt.*, lt.a
+(16 rows)
+
+explain (verbose, costs off) select bar2 from bar2, lt where bar2.f1 = lt.a for update;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ LockRows
+   Output: bar2.*, bar2.*, lt.ctid
+   ->  Nested Loop
+         Output: bar2.*, bar2.*, lt.ctid
+         Inner Unique: true
+         Join Filter: (lt.a = bar2.f1)
+         ->  Foreign Scan on public.bar2
+               Output: bar2.*, bar2.f1
+               Remote SQL: SELECT f1, f2, f3 FROM public.loct2 FOR UPDATE
+         ->  Seq Scan on public.lt
+               Output: lt.ctid, lt.a
+(11 rows)
+

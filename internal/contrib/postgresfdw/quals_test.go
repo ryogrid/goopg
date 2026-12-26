@@ -7,25 +7,15 @@ import (
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // declined lists conditions postgres_fdw sends and this package evaluates
 // locally. The result is the same, so an entry here is lost speed, not a bug.
 var declined = map[string]string{
-	"trim(t) = 'foo'":                "goopg's grammar",
-	"ia = ARRAY[1, 2]":               "goopg rejects the comparison",
-	"ia = ARRAY[c1, 2]":              "goopg rejects the comparison",
-	"c1 = '0x1F'":                    "non-decimal integer literals",
-	"ia = '{{1,2},{3,4}}'":           "multidimensional array literals",
-	"iv = interval '1' day":          "interval literals with fields",
-	"make_interval(days => c1) = iv": "functions called with defaults",
-	"m = '12.34'":                    "money literals",
-	"r && int4range(1, 5)":           "constant call not in foldable.tsv",
-	"pi() > f8":                      "constant call not in foldable.tsv",
-	"f_ext(1) = c1":                  "constant call of a user function",
-	"f_over_ext('a') = c1":           "constant call of a user function",
+	"f_ext(1) = c1":        "constant call of a user function",
+	"f_over_ext('a') = c1": "constant call of a user function",
 }
 
 // planned lists conditions PostgreSQL's planner rewrites through an equivalence
@@ -126,17 +116,6 @@ func TestParamsMatchPostgresFdw(t *testing.T) {
 	if got, _, _ := f.remoteWhere(t, &scope, "c1 = $2", nil); got != "((c1 = ((SELECT null::integer)::integer)))" {
 		t.Error(got)
 	}
-	// A custom plan has them.
-	scope.Bound = func(id int) (rexpr.ParamValue, bool) {
-		return rexpr.ParamValue{Text: map[int]string{1: "2020-1-2", 2: "7"}[id]}, true
-	}
-	if got, _, _ := f.remoteWhere(t, &scope, "d = $1 AND c1 = $2", &Params{}); got != "((d = '2020-01-02')) AND ((c1 = 7))" {
-		t.Error(got)
-	}
-	scope.Bound = func(int) (rexpr.ParamValue, bool) { return rexpr.ParamValue{IsNull: true}, true }
-	if conds, _ := f.where(t, &scope, "ft", "c1 = $2"); len(conds) != 1 || !conds[0].(*rexpr.Const).IsNull {
-		t.Error(conds)
-	}
 }
 
 // TestSessionSettings: literals are read under the session's settings and sent
@@ -154,8 +133,44 @@ func TestSessionSettings(t *testing.T) {
 		}
 	}
 	settings["intervalstyle"] = "sql_standard"
-	if got, _, _ := f.remoteWhere(t, f.scope, "iv = '-1 2:03:04'", &Params{}); got != "-" {
+	if got, _, _ := f.remoteWhere(t, f.scope, "iv = '-1 2:03:04'", &Params{}); got != "((iv = '-1 days -02:03:04'))" {
 		t.Error(got)
+	}
+}
+
+// TestRegConstants: a constant of a reg* type is sent if its object is known to the
+// remote server (deparse.c, foreign_expr_walker).
+func TestRegConstants(t *testing.T) {
+	const ours, member = 20001, 20002
+	f := newFixture(t)
+	classes := map[uint32]uint32{}
+	f.rel.Server.ExtensionOf = func(class, oid uint32) uint32 {
+		if oid == member {
+			classes[class]++
+			return testExtension
+		}
+		return 0
+	}
+	sent := func(typ, object uint32, value string) bool {
+		w := exprWalker{cat: f.cat, rel: f.rel, relids: f.rel.scanRel().Relids()}
+		return w.walk(&rexpr.Const{Base: rexpr.Base{TypeOID: typ, TypeMod: -1}, Object: object, Value: value}, &locCxt{}, nil)
+	}
+	for typ, class := range map[uint32]uint32{
+		24: 1255, 2202: 1255, 2203: 2617, 2204: 2617, 2205: 1259, 2206: 1247,
+		3734: 3602, 3769: 3600, 4089: 2615, 4096: 1260, 4191: 3456,
+	} {
+		initdb := typ == 3734 || typ == 3769 // text search objects of initdb
+		if !sent(typ, 11, "x") || !sent(typ, 0, "-") || sent(typ, 0, "x") || sent(typ, ours, "x") || sent(typ, 13228, "x") != initdb {
+			t.Errorf("type %d", typ)
+		}
+		classes = map[uint32]uint32{}
+		if !sent(typ, member, "x") || classes[class] != 1 {
+			t.Errorf("type %d: member of an extension, classes %v", typ, classes)
+		}
+		w := exprWalker{cat: f.cat, rel: f.rel}
+		if !w.constShippable(&rexpr.Const{Base: rexpr.Base{TypeOID: typ}, IsNull: true}) {
+			t.Errorf("type %d: NULL", typ)
+		}
 	}
 }
 

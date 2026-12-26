@@ -13,9 +13,9 @@ import "encoding/binary"
 // first catalog insert into such an index — CREATE TABLE / CREATE FUNCTION
 // on a goopg node promoted from a PG backup. M0149-0016.
 
-// tupleCmpFn compares a search key with a whole index tuple (header
-// included), so it can see whether the tuple is a truncated pivot.
-type tupleCmpFn func(newKey, item []byte) int
+// tupleCmpFn compares two whole index tuples (headers included), a new one and
+// a pivot, so it can see what the pivot holds.
+type tupleCmpFn func(newTuple, item []byte) int
 
 // pivotAwareCmp wraps a full-key comparator with _bt_compare's handling of
 // truncated pivots for indexOID. A non-nil conv says the index stores its
@@ -24,11 +24,11 @@ type tupleCmpFn func(newKey, item []byte) int
 func pivotAwareCmp(indexOID uint32, cmp keyCompareFn, conv sysKeyConv) tupleCmpFn {
 	meta, _ := keyMetaForSysBtree(indexOID)
 	nkeyatts := int(meta.nkeyatts)
-	return func(newKey, item []byte) int {
+	return func(newTuple, item []byte) int {
 		if len(item) < sysIndexTupleHoff {
 			return 1
 		}
-		payload := item[sysIndexTupleHoff:]
+		newKey, payload := newTuple[sysIndexTupleHoff:], item[sysIndexTupleHoff:]
 		natts, truncated := pivotNAtts(item, nkeyatts)
 		if truncated && natts == 0 {
 			return 1 // all attributes truncated: minus infinity
@@ -38,7 +38,15 @@ func pivotAwareCmp(indexOID uint32, cmp keyCompareFn, conv sysKeyConv) tupleCmpF
 			payload = conv(payload, natts)
 		}
 		if !truncated {
-			return cmp(newKey, payload)
+			if c := cmp(newKey, payload); c != 0 {
+				return c
+			}
+			// Equal keys: the heap TIDs decide; a pivot without one is smaller.
+			if binary.LittleEndian.Uint16(item[4:6])&btPivotHeapTIDAttr == 0 {
+				return 1
+			}
+			tid, _ := sysBtreeItemTIDs(newTuple)
+			return cmpHeapTID(tid, [6]byte(item[len(item)-6:]))
 		}
 		end, ok := sysBtreeKeyPrefixLen(indexOID, payload, natts)
 		if !ok || end > len(payload) {

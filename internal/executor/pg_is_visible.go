@@ -20,6 +20,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -48,8 +49,35 @@ func pgObjectIsVisible(fn string, arg Datum, ctx *Context) (result Datum, handle
 		return functionIsVisible(oid, ctx), true
 	case "pg_statistics_obj_is_visible":
 		return statisticsObjIsVisible(oid, ctx), true
+	case "pg_ts_config_is_visible", "pg_ts_dict_is_visible":
+		kind := "regconfig"
+		if fn == "pg_ts_dict_is_visible" {
+			kind = "regdictionary"
+		}
+		visible, exists := textSearchVisible(ctx, kind, oid)
+		return trueIfExists(visible, exists), true
+	case "pg_ts_parser_is_visible":
+		_, ok := catalog.TSParserByOID(oid)
+		return trueIfExists(true, ok), true
+	case "pg_ts_template_is_visible":
+		_, ok := catalog.TSTemplateByOID(oid)
+		return trueIfExists(true, ok), true
+	case "pg_operator_is_visible":
+		// Only a temporary operator is known to be hidden.
+		if im, ok := underlyingInMemory(ctx.Catalog); ok {
+			if op := im.LookupUserOperatorByOID(oid); op != nil && isTempSchemaName(userOperatorSchema(im, op)) {
+				return NewBoolDatum(false), true
+			}
+		}
 	}
 	return NullDatum, false
+}
+
+func trueIfExists(visible, exists bool) Datum {
+	if !exists {
+		return NullDatum
+	}
+	return NewBoolDatum(visible)
 }
 
 func visibleOIDArg(d Datum) (uint32, bool) {
@@ -101,7 +129,7 @@ func relationIsVisible(oid uint32, ctx *Context) Datum {
 		if schema == "" {
 			schema = "public"
 		}
-		return NewBoolDatum(RegObjectSchemaVisible(ctx, schema))
+		return NewBoolDatum(schema == ownTempSchema(ctx) || RegObjectSchemaVisible(ctx, schema))
 	} else {
 		return NullDatum
 	}
@@ -128,9 +156,10 @@ func functionIsVisible(oid uint32, ctx *Context) Datum {
 		return NewBoolDatum(roundTrips(spelling, "regprocedure", oid, ctx))
 	}
 	// A CREATE AGGREGATE routine carries no schema of its own (it lives
-	// in the public schema).
-	if _, ok := ctx.Catalog.LookupUserAggregateByOID(oid); ok {
-		return NewBoolDatum(RegObjectSchemaVisible(ctx, "public"))
+	// in the public schema), unless it is a temporary one.
+	if agg, ok := ctx.Catalog.LookupUserAggregateByOID(oid); ok {
+		temp := isTempSchemaName(ctx.Catalog.SchemaNameForOID(agg.NamespaceOID))
+		return NewBoolDatum(!temp && RegObjectSchemaVisible(ctx, "public"))
 	}
 	return NullDatum
 }
@@ -152,7 +181,7 @@ func statisticsObjIsVisible(oid uint32, ctx *Context) Datum {
 		schema = "public"
 	}
 	for _, s := range searchPathSchemas(ctx) {
-		if strings.EqualFold(s, schema) {
+		if s == schema {
 			return NewBoolDatum(true)
 		}
 		if _, rival := im.LookupStatistics(s + "." + obj.Name); rival {
@@ -177,7 +206,7 @@ func resolveUserRoutineOnPath(rs *catalog.Routines, schema, fn, raw string, proc
 	}
 	schemas := []string{schema}
 	if schema == "" {
-		schemas = searchPathSchemas(ctx)
+		schemas = functionPath(ctx)
 	}
 	var found []*catalog.Routine
 	seen := map[string]bool{}
@@ -186,6 +215,19 @@ func resolveUserRoutineOnPath(rs *catalog.Routines, schema, fn, raw string, proc
 			if procedure {
 				if !haveArgs || routineInputArgsMatch(r, want, ctx) {
 					return r.OID, true, nil
+				}
+				continue
+			}
+			if sig := r.Signature(); !seen[sig] {
+				seen[sig] = true
+				found = append(found, r)
+			}
+		}
+		for _, a := range ctx.Catalog.UserAggregatesNamed(parser.ObjectName{Schema: s, Name: fn}, db) {
+			r := RoutineForAggregate(ctx.Catalog, a, s)
+			if procedure {
+				if !haveArgs || slices.Equal(pgProcInputArgOIDs(ctx.Catalog, r), want) {
+					return a.OID, true, nil
 				}
 				continue
 			}
@@ -247,17 +289,22 @@ func routineInputArgsMatch(r *catalog.Routine, want []uint32, ctx *Context) bool
 // spelling must name the type's own schema; a bare one needs that schema
 // on the session's search_path. M0149-0001h1a32.
 func userTypeOnPath(ctx *Context, oid uint32, schema string) bool {
-	typSchema := "public"
-	userTypeNameForOID(ctx.Catalog, oid, func(s string) bool {
+	typSchema := userTypeSchema(ctx.Catalog, oid)
+	if schema != "" {
+		return schema == typSchema
+	}
+	return typSchema == ownTempSchema(ctx) || RegObjectSchemaVisible(ctx, typSchema)
+}
+
+func userTypeSchema(cat catalog.Catalog, oid uint32) string {
+	schema := "public"
+	userTypeNameForOID(cat, oid, func(s string) bool {
 		if s != "" {
-			typSchema = s
+			schema = s
 		}
 		return false
 	})
-	if schema != "" {
-		return strings.EqualFold(schema, typSchema)
-	}
-	return RegObjectSchemaVisible(ctx, typSchema)
+	return schema
 }
 
 // builtinProcByArgs is LookupFuncWithArgs over pg_catalog: the built-in
@@ -304,26 +351,6 @@ func regtypeQuotedBuiltin(name string) (uint32, bool) {
 		return 0, false
 	}
 	return catalog.BuiltinTypeOIDByFormatName(n)
-}
-
-// regArgText renders a reg*-typed argument of an "any"-taking text function
-// (concat, concat_ws, format) through its output function, as PG does
-// (concat_internal / text_format call the argument type's typoutput):
-// 'pt'::regclass contributes "pt", not its OID. Other values pass through.
-// M0149-0001h1a33.
-func regArgText(e optimizer.Expr, d Datum, ctx *Context) Datum {
-	if d.Kind != KindInt {
-		return d
-	}
-	t, ok := optimizer.ExprResultType(e)
-	if !ok || t.IsArray || !isRegIdentifierTypeName(t.Name) {
-		return d
-	}
-	out, err := evalCastTyped(d, "text", t.Name, 0, ctx)
-	if err != nil || out.Kind != KindString {
-		return d
-	}
-	return out
 }
 
 // isRegTypedExpr reports a statically reg*-typed scalar expression.

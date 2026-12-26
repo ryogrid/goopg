@@ -1,0 +1,412 @@
+-- a recursive query returns row by row, and all references read the same rows
+create table t(id int, k int); insert into t select g, g/2 from generate_series(1,15) g; create table w(id int); insert into w values (1),(2),(3);
+CREATE TABLE
+INSERT 0 15
+CREATE TABLE
+INSERT 0 3
+with recursive c(n) as (select 1 union all select n+1 from c where n<5000) select count(*), sum(n) from c;
+ count |   sum    
+-------+----------
+  5000 | 12502500
+(1 row)
+
+with recursive c(n) as (select 1 union all select n+1 from c) select * from c limit 3;
+ n 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+with recursive c(n) as (select 1 union all select n from c) select count(*) from (select * from c limit 3000) x;
+ count 
+-------
+  3000
+(1 row)
+
+with recursive c(n) as (select 1 union all select n+1 from c) select a.n, b.n from (select n from c limit 2) a, (select n from c offset 3 limit 2) b order by 1,2;
+ n | n 
+---+---
+ 1 | 4
+ 1 | 5
+ 2 | 4
+ 2 | 5
+(4 rows)
+
+with recursive c(n, r) as (select 1, random() union all select n+1, random() from c where n<20) select count(*) from c a join c b using (n) where a.r = b.r;
+ count 
+-------
+    20
+(1 row)
+
+with recursive c(n) as (select 1 union all select n+1 from c where n<4) select w.id, (select count(*) from c where n >= w.id), exists(select from c where n = w.id*2), (select max(n) from c where n < w.id) from w order by 1;
+ id | count | exists | max 
+----+-------+--------+-----
+  1 |     4 | t      |    
+  2 |     3 | t      |   1
+  3 |     2 | f      |   2
+(3 rows)
+
+with recursive c(n) as (select 1 union all select * from (with d as materialized (select n+1 as m from c where n<5) select d1.m from d d1 join d d2 on d1.m=d2.m) x) select * from c;
+ n 
+---
+ 1
+ 2
+ 3
+ 4
+ 5
+(5 rows)
+
+with recursive c(n) as (select 1 union all select m from (with d as materialized (select c.n, w.id from c join w on true) select d1.n*10+d2.id as m from d d1 join d d2 on d1.n=d2.n and d1.id=d2.id and d1.n < 20 and d1.id < 3) x) select * from c order by 1;
+  n  
+-----
+   1
+  11
+  12
+ 111
+ 112
+ 121
+ 122
+(7 rows)
+
+with recursive q as (select id, k from t where id<3 union all (with recursive x as (select id, k from t where id<3 union all (select * from q union all select * from x)) select * from x)) select * from q limit 32;
+ id | k 
+----+---
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+  1 | 0
+  2 | 1
+(32 rows)
+
+with recursive c(n) as (select 1 union all (with recursive e(m) as (select n from c where n < 4 union all select m+10 from e where m < 30) select m+1 from e)) select n, count(*) from c group by n order by n;
+ n  | count 
+----+-------
+  1 |     1
+  2 |     1
+  3 |     1
+  4 |     1
+ 12 |     1
+ 13 |     1
+ 14 |     1
+ 22 |     1
+ 23 |     1
+ 24 |     1
+ 32 |     1
+ 33 |     1
+ 34 |     1
+(13 rows)
+
+select w.id, x.* from w, lateral (with recursive c(n) as (select w.id union all select n*2 from c where n<10) select sum(n), count(*) from c) x order by 1;
+ id | sum | count 
+----+-----+-------
+  1 |  31 |     5
+  2 |  30 |     4
+  3 |  21 |     3
+(3 rows)
+
+select w.id, (with recursive c(n) as (select 1 union all select n+w.id from c where n<10) select array_agg(a.n order by a.n) from c a, c b where a.n=b.n) from w order by 1;
+ id |       array_agg        
+----+------------------------
+  1 | {1,2,3,4,5,6,7,8,9,10}
+  2 | {1,3,5,7,9,11}
+  3 | {1,4,7,10}
+(3 rows)
+
+with recursive tree as (select id, array[id] as path from t where k=0 union all select t.id, path||t.id from tree join t on t.k=tree.id) select * from tree order by path;
+ id |    path    
+----+------------
+  1 | {1}
+  2 | {1,2}
+  4 | {1,2,4}
+  8 | {1,2,4,8}
+  9 | {1,2,4,9}
+  5 | {1,2,5}
+ 10 | {1,2,5,10}
+ 11 | {1,2,5,11}
+  3 | {1,3}
+  6 | {1,3,6}
+ 12 | {1,3,6,12}
+ 13 | {1,3,6,13}
+  7 | {1,3,7}
+ 14 | {1,3,7,14}
+ 15 | {1,3,7,15}
+(15 rows)
+
+with recursive tree(id, d) as (select id, 0 from t where k=0 union select t.id, d+1 from tree, t where t.k=tree.id) select d, count(*) from tree group by d order by d;
+ d | count 
+---+-------
+ 0 |     1
+ 1 |     2
+ 2 |     4
+ 3 |     8
+(4 rows)
+
+with recursive a(n) as (select 1 union all select n+1 from a where n<3), b(n) as (select n from a where n>1 union all select n+10 from b where n<30), d as (select * from b) select (select count(*) from a), (select count(*) from b), (select sum(n) from d);
+ count | count | sum 
+-------+-------+-----
+     3 |     8 | 140
+(1 row)
+
+with recursive a(n) as (select 1 union all select n+1 from a where n<3), b(n) as (select n from a union all select b.n+a.n from b, a where b.n < 5) select n, count(*) from b group by 1 order by 1;
+ n | count 
+---+-------
+ 1 |     1
+ 2 |     2
+ 3 |     4
+ 4 |     7
+ 5 |    13
+ 6 |    11
+ 7 |     7
+(7 rows)
+
+begin; declare cc cursor for with recursive c(n) as (select 1 union all select n+1 from c) select * from c; fetch 2 from cc; fetch 2 from cc; move 2000 in cc; fetch 1 from cc; commit;
+BEGIN
+DECLARE CURSOR
+ n 
+---
+ 1
+ 2
+(2 rows)
+
+ n 
+---
+ 3
+ 4
+(2 rows)
+
+MOVE 2000
+  n   
+------
+ 2005
+(1 row)
+
+COMMIT
+set statement_timeout='300ms'; with recursive c(n) as (select 1 union all select n from c) select count(*) from c; with recursive c(n) as (select 1 union select n from c) select count(*) from c; with recursive c(n) as (select 1 union all select n from c where n > 5) select count(*) from c; reset statement_timeout;
+SET
+ERROR:  canceling statement due to statement timeout
+ count 
+-------
+     1
+(1 row)
+
+ count 
+-------
+     1
+(1 row)
+
+RESET
+create function f(int) returns int language plpgsql as $$ declare r record; s int := 0; begin for r in with recursive c(n) as (select 1 union all select n+1 from c) select n from c limit 5000 loop s := s + r.n; exit when r.n >= $1; end loop; return s; end $$; select f(10), f(2000);
+CREATE FUNCTION
+ f  |    f    
+----+---------
+ 55 | 2001000
+(1 row)
+
+create function g(int) returns table(a int) language sql as $$ with recursive c(n) as (select 1 union all select n+1 from c where n<$1) select n from c $$; select id, (select count(*) from g(id)) from w order by 1; select * from g(3), g(2) h;
+CREATE FUNCTION
+ id | count 
+----+-------
+  1 |     1
+  2 |     2
+  3 |     3
+(3 rows)
+
+ a | a 
+---+---
+ 1 | 1
+ 1 | 2
+ 2 | 1
+ 2 | 2
+ 3 | 1
+ 3 | 2
+(6 rows)
+
+with recursive c as (select union all select from c) select count(*) from (select from c limit 7) x;
+ count 
+-------
+     7
+(1 row)
+
+with recursive c(n) as (select id from w union all select n+1 from c where n < 5) update t set k = -c.n from c where c.n = t.id returning t.*;
+ id | k  
+----+----
+  1 | -1
+  2 | -2
+  3 | -3
+  4 | -4
+  5 | -5
+(5 rows)
+
+UPDATE 5
+with recursive c(n) as (select 1 union all select n+1 from c where n < 3), d as (delete from t using c where t.id = c.n returning t.id) select count(*) from d, c; select count(*) from t;
+ count 
+-------
+     9
+(1 row)
+
+ count 
+-------
+    12
+(1 row)
+
+with recursive c(n) as (select 1 union all select n+1 from c where n < 3) merge into w using c on w.id = c.n when matched then update set id = id+100 when not matched then insert values (c.n); select * from w order by 1;
+ERROR:  WITH RECURSIVE is not supported for MERGE statement
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+with recursive c(n) as (select 1::numeric union all select n+1 from c where n<3) select * from c;
+ n 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+with recursive c(n) as (select 'a' union all select n||'b' from c where length(n)<3) select n, pg_typeof(n) from c;
+  n  | pg_typeof 
+-----+-----------
+ a   | text
+ ab  | text
+ abb | text
+(3 rows)
+
+with recursive c(n) as (select 1 union all select n+1.5 from c where n<3) select * from c;
+ERROR:  recursive query "c" column 1 has type integer in non-recursive term but type numeric overall
+LINE 1: with recursive c(n) as (select 1 union all select n+1.5 from...
+                                       ^
+HINT:  Cast the output of the non-recursive term to the correct type.
+with recursive c(n) as (values (1),(2) union all select n+2 from c where n<4) select * from c;
+ n 
+---
+ 1
+ 2
+ 3
+ 4
+ 5
+(5 rows)
+
+with recursive c(n) as (values (1),(2) union values (3)) select * from c;
+ n 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+with recursive c as (select * from w union all select w.* from w join c on w.id = c.id+1) select * from c order by 1;
+ id 
+----
+  1
+  2
+  2
+  3
+  3
+  3
+(6 rows)
+
+with recursive c as not materialized (select id from w union all select id+1 from c where id<4) select count(*) from c, c d;
+ count 
+-------
+    81
+(1 row)
+
+explain (costs off) with recursive c(n) as (select 1 union all select n+1 from c where n<5) select * from c;
+              QUERY PLAN               
+---------------------------------------
+ CTE Scan on c
+   CTE c
+     ->  Recursive Union
+           ->  Result
+           ->  WorkTable Scan on c c_1
+                 Filter: (n < 5)
+(6 rows)
+
+explain (costs off) with recursive b as (select * from a where x>1), a as (select 1 as x union all select x+1 from a where x<3), z as (select id from t where id<3) select * from b, z;
+              QUERY PLAN               
+---------------------------------------
+ Nested Loop
+   CTE a
+     ->  Recursive Union
+           ->  Result
+           ->  WorkTable Scan on a a_1
+                 Filter: (x < 3)
+   ->  CTE Scan on a
+         Filter: (x > 1)
+   ->  Materialize
+         ->  Seq Scan on t
+               Filter: (id < 3)
+(11 rows)
+
+explain (costs off, verbose) with recursive c(n) as (select 1 union all select n+1 from c where n<5) select * from c a, c b;
+            QUERY PLAN             
+-----------------------------------
+ Nested Loop
+   Output: a.n, b.n
+   CTE c
+     ->  Recursive Union
+           ->  Result
+                 Output: 1
+           ->  WorkTable Scan on c
+                 Output: (c.n + 1)
+                 Filter: (c.n < 5)
+   ->  CTE Scan on c a
+         Output: a.n
+   ->  CTE Scan on c b
+         Output: b.n
+(13 rows)
+
+with a as (select 1, 2) select "?column?" from a;
+ERROR:  column reference "?column?" is ambiguous
+LINE 1: with a as (select 1, 2) select "?column?" from a;
+                                       ^
+with a as (select 1::int, now()::date is null, case when true then 1 end) select int4, "?column?", "case" from a;
+ int4 | ?column? | case 
+------+----------+------
+    1 | f        |    1
+(1 row)
+
+with a(x) as (select * from w order by 1 limit 1) select * from a union all select * from a;
+ x 
+---
+ 1
+ 1
+(2 rows)
+
+with recursive a as (with b as (select * from w) select count(*) from b) select * from a;
+ count 
+-------
+     3
+(1 row)
+

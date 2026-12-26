@@ -19,6 +19,8 @@ var builtinSRFSpecs = map[string]builtinSRFSpec{
 	// pg_ls_dir(dirname text [, missing_ok bool, include_dot_dirs bool])
 	// RETURNS SETOF text — the 1- and 3-argument pg_proc entries.
 	"pg_ls_dir": {minArgs: 1, maxArgs: 3},
+	// generate_subscripts(anyarray, int4 [, bool]) RETURNS SETOF int4.
+	"generate_subscripts": {minArgs: 2, maxArgs: 3},
 	// pg_stat_file(filename text [, missing_ok bool]) RETURNS record.
 	"pg_stat_file": {minArgs: 1, maxArgs: 2},
 	// pg_logical_slot_{get,peek}_binary_changes(slot_name name, upto_lsn
@@ -32,6 +34,8 @@ var builtinSRFSpecs = map[string]builtinSRFSpec{
 	// RETURNS SETOF record (datetime.c). psql's timezone completion calls
 	// it in FROM. M0095-0004d1.
 	"pg_timezone_names": {minArgs: 0, maxArgs: 0},
+
+	"pg_stat_get_activity": {minArgs: 1, maxArgs: 1},
 
 	"pg_get_loaded_modules":           {minArgs: 0, maxArgs: 0},
 	"pg_available_extensions":         {minArgs: 0, maxArgs: 0},
@@ -74,6 +78,9 @@ func planBuiltinSRF(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 			return nil, rangeBinding{}, err
 		}
 		args[i] = e
+	}
+	if err := coerceSetFuncArgs(cat, name, args, tf.Pos()); err != nil {
+		return nil, rangeBinding{}, err
 	}
 	alias := rv.Alias
 	if alias == "" {

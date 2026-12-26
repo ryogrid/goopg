@@ -1,13 +1,14 @@
 package optimizer
 
 import (
+	"cmp"
 	"math"
-	"sort"
-	"strconv"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/partition"
 )
 
 // M0148-0001c3a5 (a): generate_orderedappend_paths' partitions_are_ordered
@@ -175,19 +176,27 @@ func addOrderedPartitionAppendPaths(ordered *RelOptInfo, input Node, sortPathkey
 		}
 		groups[gi] = append(groups[gi], i)
 	}
-	bounds := make([][]int64, len(groups))
+	desc := describePartitions(cat, parent)
+	if !partitionsSound(desc) {
+		return
+	}
+	bounds := make([][]partition.Value, len(groups))
+	order := make([]int, len(groups))
 	for gi, g := range groups {
-		b, ok := rangeLowerBound(plans[g[0]].top, len(parent.PartitionKey))
-		if !ok {
+		if bounds[gi] = lowerBound(desc, plans[g[0]].top); bounds[gi] == nil {
 			return
 		}
-		bounds[gi] = b
+		order[gi] = gi
 	}
-	order := make([]int, len(groups))
-	for i := range order {
-		order[i] = i
+	var cmpErr error
+	slices.SortStableFunc(order, func(a, b int) int {
+		c, err := desc.Key.CompareLower(nil, bounds[a], bounds[b])
+		cmpErr = cmp.Or(cmpErr, err)
+		return c
+	})
+	if cmpErr != nil {
+		return
 	}
-	sort.SliceStable(order, func(a, b int) bool { return compareBoundTuples(bounds[order[a]], bounds[order[b]]) < 0 })
 	if backward {
 		for i, j := 0, len(order)-1; i < j; i, j = i+1, j-1 {
 			order[i], order[j] = order[j], order[i]
@@ -334,7 +343,7 @@ func keyMatchesTableColumn(cat catalog.Catalog, tbl *catalog.Table, key Expr, na
 			return false
 		}
 		for i, c := range tbl.Columns {
-			if strings.EqualFold(c.Name, name) {
+			if c.Name == name {
 				return cr.Index == i
 			}
 		}
@@ -409,7 +418,7 @@ func partitionParentOf(cat catalog.Catalog, child *catalog.Table) *catalog.Table
 	if !ok {
 		return nil
 	}
-	t, ok := lk.LookupTableByOID(child.PartitionParentOID)
+	t, ok := lk.LookupTableByOID(child.PartitionParentOID, catalog.NamespaceDBOid(child.DBOid))
 	if !ok {
 		return nil
 	}
@@ -483,50 +492,6 @@ func orderedMemberIndex(cat catalog.Catalog, tbl *catalog.Table, keys []Expr) *c
 	return nil
 }
 
-// rangeLowerBound is a range partition's lower bound tuple over the first n
-// key columns, integer-valued; MINVALUE sorts first. false for a default or
-// list partition, or a non-integer bound.
-func rangeLowerBound(tbl *catalog.Table, n int) ([]int64, bool) {
-	// A sub-partitioned partition carries its own bound beside its
-	// children's (ownPartitionBound, M0148-0001c3a8c).
-	b, ok := ownPartitionBound(tbl)
-	if !ok {
-		return nil, false
-	}
-	if b.IsDefault || b.IsHash || len(b.InValues) > 0 || len(b.FromValues) < n {
-		return nil, false
-	}
-	out := make([]int64, n)
-	for i := 0; i < n; i++ {
-		switch {
-		case i < len(b.FromUnbounded) && b.FromUnbounded[i] && !(i < len(b.FromUnboundMax) && b.FromUnboundMax[i]):
-			out[i] = math.MinInt64
-		case i < len(b.FromUnbounded) && b.FromUnbounded[i]:
-			out[i] = math.MaxInt64
-		default:
-			v, err := strconv.ParseInt(strings.TrimSpace(b.FromValues[i]), 10, 64)
-			if err != nil {
-				return nil, false
-			}
-			out[i] = v
-		}
-	}
-	return out, true
-}
-
-// compareBoundTuples orders two lower-bound tuples lexicographically.
-func compareBoundTuples(a, b []int64) int {
-	for i := range a {
-		switch {
-		case a[i] < b[i]:
-			return -1
-		case a[i] > b[i]:
-			return 1
-		}
-	}
-	return 0
-}
-
 // orderedMemberScan is a member's full ordered scan over idx: an Index Only
 // Scan when idx covers every column of the table (the SeqScan's schema, so
 // the member's Projects keep their positions), else an Index Scan; costed by
@@ -548,7 +513,7 @@ func orderedMemberScan(cat catalog.Catalog, cp costParams, seq *SeqScan, idx *ca
 		}
 		found := false
 		for _, ic := range idx.Columns {
-			if strings.EqualFold(ic, c.Name) {
+			if ic == c.Name {
 				found = true
 				break
 			}
@@ -581,6 +546,7 @@ func orderedMemberScan(cat catalog.Catalog, cp costParams, seq *SeqScan, idx *ca
 			Table:                 tbl,
 			Alias:                 seq.Alias,
 			RTID:                  seq.RTID,
+			LockParentOID:         seq.LockParentOID,
 			Index:                 idx,
 			Covered:               append([]catalog.Column(nil), tbl.Columns...),
 			Backward:              backward,
@@ -596,6 +562,7 @@ func orderedMemberScan(cat catalog.Catalog, cp costParams, seq *SeqScan, idx *ca
 		Table:                 tbl,
 		Alias:                 seq.Alias,
 		RTID:                  seq.RTID,
+		LockParentOID:         seq.LockParentOID,
 		Index:                 idx,
 		Backward:              backward,
 		schema:                seq.schema,

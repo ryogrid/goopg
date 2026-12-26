@@ -3,7 +3,7 @@ package executor
 import (
 	"strings"
 
-	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
@@ -62,20 +62,8 @@ type subPlanHandle struct {
 	opOpen    bool // op has been Opened and not yet Closed
 	built     bool // op is non-nil and usable
 	forExists bool // apply the lockRowsOp maxDrain=1 EXISTS optimisation
-}
-
-// volatileBuiltins are the builtin function names whose result can
-// change between two calls WITHIN one statement — PG's provolatile 'v'.
-// STABLE builtins (now, current_timestamp, statement_timestamp,
-// transaction_timestamp, current_date/time) are deliberately absent:
-// they are fixed for the statement, so serving them from a
-// per-statement cache is exactly PG's contract for STABLE.
-var volatileBuiltins = map[string]bool{
-	"random": true, "setseed": true,
-	"nextval": true, "currval": true, "lastval": true, "setval": true,
-	"clock_timestamp": true, "timeofday": true,
-	"gen_random_uuid": true, "gen_random_bytes": true, "uuid_generate_v4": true,
-	"pg_sleep": true, "txid_current": true, "pg_notify": true,
+	// foreign ends the foreign scans of a plan whose operators stay.
+	foreign foreignScanOwner
 }
 
 // subPlanExprVolatile reports whether expression e (recursively,
@@ -98,26 +86,17 @@ func subPlanExprVolatile(e optimizer.Expr, ctx *Context) bool {
 			return
 		}
 		switch x := sub.(type) {
+		case *optimizer.MergeActionExpr, *optimizer.MergeWholeRowRef, *optimizer.ReturningExpr:
+			vol = true // of the current row, which is no parameter
 		case *optimizer.FuncCall:
 			name := strings.ToLower(x.Name)
-			if volatileBuiltins[name] {
+			if catalog.FuncNameIsVolatile(name) {
 				vol = true
 				return
 			}
-			if ctx != nil && ctx.Catalog != nil {
-				if rs := routineRegistry(ctx); rs != nil {
-					for _, r := range rs.LookupByName(parser.ObjectName{Name: name}) {
-						// Any overload volatile (or unmarked — the
-						// registry default, which PG treats as
-						// VOLATILE) taints the name: overload
-						// resolution is type-driven and not worth
-						// replicating here.
-						if r.Volatile == "v" || r.Volatile == "" {
-							vol = true
-							break
-						}
-					}
-				}
+			// Unmarked is the registry's default, VOLATILE.
+			if r := boundRoutine(x, ctx); r != nil && (r.Volatile == "v" || r.Volatile == "") {
+				vol = true
 			}
 		case *optimizer.SubqueryExpr:
 			if x.Plan != nil && subPlanContainsVolatile(x.Plan, ctx) {
@@ -180,6 +159,8 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 		switch x := node.(type) {
 		case *optimizer.Filter:
 			walk(x.Child)
+		case *optimizer.SubqueryScan: // a label
+			walk(x.Child)
 		case *optimizer.Project:
 			walk(x.Child)
 		case *optimizer.Aggregate:
@@ -221,6 +202,12 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 			}
 			walk(x.Left)
 			walk(x.Right)
+		case *optimizer.SetOp:
+			if kind == rescanReOpen {
+				kind = rescanCloseOpen
+			}
+			walk(x.Left)
+			walk(x.Right)
 		case *optimizer.NestedLoopIndexJoin:
 			if kind == rescanReOpen {
 				kind = rescanCloseOpen
@@ -240,6 +227,10 @@ func classifySubPlan(n optimizer.Node, ctx *Context) (kind int, cacheable bool) 
 				kind = rescanRebuild
 				return
 			}
+			if kind == rescanReOpen {
+				kind = rescanCloseOpen
+			}
+		case *optimizer.TidScan:
 			if kind == rescanReOpen {
 				kind = rescanCloseOpen
 			}
@@ -271,6 +262,9 @@ func getSubPlanHandle(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 	if !ok {
 		kind, cacheable := classifySubPlan(plan, ctx)
 		h = &subPlanHandle{plan: plan, kind: kind, cacheable: cacheable, forExists: forExists}
+		if kind != rescanRebuild {
+			h.foreign.begin(ctx, appendForeignScans(nil, plan))
+		}
 		ctx.SubPlanHandles[key] = h
 	}
 	return h
@@ -336,6 +330,7 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 	case rescanCloseOpen:
 		stat.Rescans++
 		if h.opOpen {
+			keepHashTables(h.op, true)
 			_ = h.op.Close()
 			h.opOpen = false
 		}
@@ -372,22 +367,26 @@ func acquireSubPlanOp(ctx *Context, key optimizer.Expr, plan optimizer.Node, for
 // close tears down the handle's operator (idempotent).
 func (h *subPlanHandle) close() {
 	if h.built && h.op != nil {
+		keepHashTables(h.op, false)
 		_ = h.op.Close()
 	}
+	h.foreign.end()
 	h.op = nil
 	h.built = false
 	h.opOpen = false
 }
 
-// CloseSubPlans closes every SubPlan handle's operator tree and clears
-// the table. Called at the statement-dispatch teardown seam (simple and
+// CloseSubPlans closes every SubPlan handle's operator tree and those of the
+// WITH queries, and clears the tables. Called at the statement-dispatch teardown seam (simple and
 // extended protocol paths); Operator.Close never releases heavyweight
 // locks (design bundle ch.04 §10.5), so this is lock-safe at any point
 // after execution. Idempotent and nil-safe.
 func (c *Context) CloseSubPlans() {
-	if c == nil || c.SubPlanHandles == nil {
+	if c == nil {
 		return
 	}
+	c.startedCTEs.close(nil)
+	c.startedCTEs = nil
 	for _, h := range c.SubPlanHandles {
 		h.close()
 	}

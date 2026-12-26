@@ -151,3 +151,38 @@ func VMPageClearBits(p Page, heapBlk BlockNumber, bits uint8) (bool, error) {
 	p[byteIdx] &^= mask
 	return true, nil
 }
+
+// ReplayPage takes over a page that WAL replay wrote to the VM fork: on a hot
+// standby the map is in use meanwhile (PG's replay changes the one shared
+// buffer).
+func (v *VisibilityMap) ReplayPage(rel RelFileNode, vmBlk BlockNumber, page Page) {
+	if v == nil || len(page) != BlockSize {
+		return
+	}
+	bits := parseVMPage(page)
+	first := int(vmBlk) * vmMaxHeapPagesPerPage
+	key := vmKeyFor(rel)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	masks := v.pages[key]
+	if n := first + len(bits) - len(masks); n > 0 {
+		masks = append(masks, make([]uint8, n)...)
+	}
+	copy(masks[first:], bits)
+	v.pages[key] = masks
+}
+
+// ReplayTruncate is ReplayPage for a fork that replay cut to n pages.
+func (v *VisibilityMap) ReplayTruncate(rel RelFileNode, n BlockNumber) {
+	if v == nil {
+		return
+	}
+	key := vmKeyFor(rel)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if n == 0 {
+		delete(v.pages, key)
+	} else if keep := int(n) * vmMaxHeapPagesPerPage; keep < len(v.pages[key]) {
+		v.pages[key] = v.pages[key][:keep]
+	}
+}

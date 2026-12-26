@@ -1,0 +1,25 @@
+-- GROUP BY DISTINCT and GROUP BY ALL.
+create table gd (a int, b int, v int);
+insert into gd select i % 2, i % 3, i from generate_series(1, 12) i;
+select a, b, sum(v), grouping(a, b) from gd group by distinct rollup (a, b), rollup (a, b) order by 1, 2, 4;
+select a, b, sum(v), grouping(a, b) from gd group by all rollup (a, b), rollup (a) order by 1, 2, 4;
+select a, sum(v) from gd group by distinct a, rollup (a) order by 1;
+select a, sum(v) from gd group by distinct a order by 1;
+select b, a, sum(v) from gd group by distinct grouping sets ((a, b), (b, a), (), ()) order by 1, 2, 3;
+select sum(v) from gd group by distinct grouping sets ((), ());
+select distinct a, sum(v) from gd group by distinct cube (a, a) order by 1;
+explain (costs off) select a, b, sum(v) from gd group by distinct cube (a, b), cube (a);
+select a from gd group by distinct;
+create view gv as select a, count(*) from gd group by distinct rollup (a), rollup (a);
+select * from gv order by 1;
+select pg_get_viewdef('gv');
+create view gv2 as select a, b + 1 as c, grouping(a) as g, sum(v) from gd group by a, rollup ((a, b), v), cube (b, a), grouping sets ((a), (a, b), (), a, rollup (b, v), grouping sets (b, (v)));
+select count(*), sum(sum) from gv2;
+select pg_get_viewdef('gv2');
+create view gv3 as select count(*) from gd group by ();
+select pg_get_viewdef('gv3');
+create view gv4 as select a + 1 as x, count(*) from gd group by grouping sets (a + 1, ());
+select pg_get_viewdef('gv4');
+select pg_get_viewdef('gv4', true);
+create view gv5 as select a, (select 1 limit 1) as one, b + 1 as c from gd;
+select pg_get_viewdef('gv5') ilike '%select a%b + 1%' as whole;

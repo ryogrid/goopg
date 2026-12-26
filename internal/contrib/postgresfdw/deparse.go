@@ -4,11 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // The functions here have the names and the output of those in deparse.c.
@@ -147,7 +148,12 @@ func (d *deparser) targetList(tbl *catalog.Table, rtindex int, isReturning bool,
 			d.WriteString(" RETURNING ")
 		}
 	}
-	for _, c := range tbl.Columns {
+	columns := tbl.Columns
+	if byNumber := func(a, b catalog.Column) int { return a.Ordinal - b.Ordinal }; !slices.IsSortedFunc(columns, byNumber) {
+		// A partition that is read in the order of its parent's columns.
+		columns = slices.SortedFunc(slices.Values(columns), byNumber)
+	}
+	for _, c := range columns {
 		attno := c.Ordinal + 1
 		if c.Dropped || !used[0] && !used[attno] {
 			continue
@@ -398,7 +404,8 @@ func (d *deparser) valuesRow(tbl *catalog.Table, targetAttrs []int, pindex int) 
 		if isGenerated(tbl, attno) {
 			d.WriteString("DEFAULT")
 		} else {
-			d.printf("$%d", pindex)
+			d.WriteByte('$')
+			d.WriteString(strconv.Itoa(pindex))
 			pindex++
 		}
 	}

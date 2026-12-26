@@ -1,0 +1,394 @@
+-- The rows of a WITH query and of a recursion that do not fit in work_mem.
+create function lines(q text) returns setof text language plpgsql as $$
+declare l text;
+begin
+  for l in execute 'explain (analyze, costs off, timing off, summary off, buffers off) ' || q loop
+    return next regexp_replace(regexp_replace(l, '(Memory|Disk): \d+', '\1: N', 'g'), 'quicksort|external merge|external sort', 'sort');
+  end loop;
+end $$;
+CREATE FUNCTION
+create function ends(q text) returns setof text language sql as $$ select regexp_replace(l, 'Maximum Storage: \d+', 'Maximum Storage: N') from lines(q) l $$;
+CREATE FUNCTION
+create table t as select g as a, repeat(chr(97 + g % 26), g % 40) as s from generate_series(1, 5000) g;
+SELECT 5000
+create sequence s;
+CREATE SEQUENCE
+create function side(i int) returns int volatile language plpgsql as $$ begin raise notice 'side %', i; return i; end $$;
+CREATE FUNCTION
+select lines('with x as materialized (select 1 as a) select * from x');
+                   lines                   
+-------------------------------------------
+ CTE Scan on x (actual rows=1.00 loops=1)
+   Storage: Memory  Maximum Storage: 17kB
+   CTE x
+     ->  Result (actual rows=1.00 loops=1)
+(4 rows)
+
+select ends('with x as materialized (select a, s from t) select count(*) from x');
+                        ends                         
+-----------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   CTE x
+     ->  Seq Scan on t (actual rows=5000.00 loops=1)
+   ->  CTE Scan on x (actual rows=5000.00 loops=1)
+         Storage: Memory  Maximum Storage: NkB
+(5 rows)
+
+select ends('with x as materialized (select a, s from t) select * from x limit 3');
+                       ends                       
+--------------------------------------------------
+ Limit (actual rows=3.00 loops=1)
+   CTE x
+     ->  Seq Scan on t (actual rows=3.00 loops=1)
+   ->  CTE Scan on x (actual rows=3.00 loops=1)
+         Storage: Memory  Maximum Storage: NkB
+(5 rows)
+
+select ends('with x as materialized (select a from t where a < 100) select * from x a join x b using (a)');
+                          ends                           
+---------------------------------------------------------
+ Merge Join (actual rows=99.00 loops=1)
+   Merge Cond: (a.a = b.a)
+   CTE x
+     ->  Seq Scan on t (actual rows=99.00 loops=1)
+           Filter: (a < 100)
+           Rows Removed by Filter: 4901
+   ->  Sort (actual rows=99.00 loops=1)
+         Sort Key: a.a
+         Sort Method: sort  Memory: NkB
+         ->  CTE Scan on x a (actual rows=99.00 loops=1)
+               Storage: Memory  Maximum Storage: NkB
+   ->  Sort (actual rows=99.00 loops=1)
+         Sort Key: b.a
+         Sort Method: sort  Memory: NkB
+         ->  CTE Scan on x b (actual rows=99.00 loops=1)
+               Storage: Memory  Maximum Storage: NkB
+(16 rows)
+
+select ends('with x as materialized (select a from t where a < 100) select (select count(*) from x), (select max(a) from x) from x limit 1');
+                            ends                             
+-------------------------------------------------------------
+ Limit (actual rows=1.00 loops=1)
+   CTE x
+     ->  Seq Scan on t (actual rows=99.00 loops=1)
+           Filter: (a < 100)
+           Rows Removed by Filter: 4901
+   InitPlan 2
+     ->  Aggregate (actual rows=1.00 loops=1)
+           ->  CTE Scan on x x_1 (actual rows=99.00 loops=1)
+                 Storage: Memory  Maximum Storage: NkB
+   InitPlan 3
+     ->  Aggregate (actual rows=1.00 loops=1)
+           ->  CTE Scan on x x_2 (actual rows=99.00 loops=1)
+                 Storage: Memory  Maximum Storage: NkB
+   ->  CTE Scan on x (actual rows=1.00 loops=1)
+         Storage: Memory  Maximum Storage: NkB
+(15 rows)
+
+select lines('with recursive r(n) as (select 1 union all select n + 1 from r where n < 10) select count(*) from r');
+                               lines                               
+-------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   CTE r
+     ->  Recursive Union (actual rows=10.00 loops=1)
+           Storage: Memory  Maximum Storage: 33kB
+           ->  Result (actual rows=1.00 loops=1)
+           ->  WorkTable Scan on r r_1 (actual rows=0.90 loops=10)
+                 Filter: (n < 10)
+                 Rows Removed by Filter: 0
+   ->  CTE Scan on r (actual rows=10.00 loops=1)
+         Storage: Memory  Maximum Storage: 17kB
+(10 rows)
+
+select lines('with recursive r(n) as (select 1 union select n % 3 + 1 from r) select * from r');
+                              lines                               
+------------------------------------------------------------------
+ CTE Scan on r (actual rows=3.00 loops=1)
+   Storage: Memory  Maximum Storage: 17kB
+   CTE r
+     ->  Recursive Union (actual rows=3.00 loops=1)
+           Storage: Memory  Maximum Storage: 33kB
+           ->  Result (actual rows=1.00 loops=1)
+           ->  WorkTable Scan on r r_1 (actual rows=1.00 loops=3)
+(7 rows)
+
+-- each row is computed once, when the first scan needs it
+with x as materialized (select side(g) as a from generate_series(1, 9) g) select * from x limit 2;
+NOTICE:  side 1
+NOTICE:  side 2
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+with x as materialized (select side(g) as a from generate_series(1, 3) g) select p.a, q.a from x p, x q where q.a = p.a limit 2;
+NOTICE:  side 1
+NOTICE:  side 2
+NOTICE:  side 3
+ a | a 
+---+---
+ 1 | 1
+ 2 | 2
+(2 rows)
+
+with x as materialized (select nextval('s') as a from generate_series(1, 20) g) select count(*) from x p join x q using (a);
+ count 
+-------
+    20
+(1 row)
+
+select nextval('s');
+ nextval 
+---------
+      21
+(1 row)
+
+set work_mem = '64kB';
+SET
+select ends('with x as materialized (select a, s from t) select count(*) from x');
+                        ends                         
+-----------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   CTE x
+     ->  Seq Scan on t (actual rows=5000.00 loops=1)
+   ->  CTE Scan on x (actual rows=5000.00 loops=1)
+         Storage: Disk  Maximum Storage: NkB
+(5 rows)
+
+select ends('with recursive r(n) as (select 1 union all select n + 1 from r where n < 10) select count(*) from r');
+                               ends                                
+-------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   CTE r
+     ->  Recursive Union (actual rows=10.00 loops=1)
+           Storage: Memory  Maximum Storage: NkB
+           ->  Result (actual rows=1.00 loops=1)
+           ->  WorkTable Scan on r r_1 (actual rows=0.90 loops=10)
+                 Filter: (n < 10)
+                 Rows Removed by Filter: 0
+   ->  CTE Scan on r (actual rows=10.00 loops=1)
+         Storage: Memory  Maximum Storage: NkB
+(10 rows)
+
+select ends('with recursive r(n, s) as (select a, s from t union all select n + 5000, s from r where n < 20000) select count(*) from r');
+                                ends                                 
+---------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   CTE r
+     ->  Recursive Union (actual rows=24999.00 loops=1)
+           Storage: Disk  Maximum Storage: NkB
+           ->  Seq Scan on t (actual rows=5000.00 loops=1)
+           ->  WorkTable Scan on r r_1 (actual rows=3999.80 loops=5)
+                 Filter: (n < 20000)
+                 Rows Removed by Filter: 1000
+   ->  CTE Scan on r (actual rows=24999.00 loops=1)
+         Storage: Disk  Maximum Storage: NkB
+(10 rows)
+
+with x as materialized (select a, s from t) select count(*), sum(p.a), sum(length(q.s)) from x p join x q on q.a = p.a + 1 or q.a = p.a - 1000 and p.a % 1000 = 0 where p.a % 97 = 0 or p.a = 5000;
+ count |  sum   | sum 
+-------+--------+-----
+    52 | 133622 | 993
+(1 row)
+
+with x as materialized (select a, s from t) select p.a, md5(string_agg(q.s, ',' order by q.a)) from generate_series(1, 3) p(a), x q where q.a % 7 = p.a group by p.a order by 1;
+ a |               md5                
+---+----------------------------------
+ 1 | 7619a9a20039200ff0f6ff4db194845f
+ 2 | 594b2aa735e3a42ade3406d19147d1fe
+ 3 | 0239886c72c7f4502435d47f52f46e9d
+(3 rows)
+
+with x as materialized (select a, s from t) select a, (select s from x y where y.a = z.a - 30) from x z where a in (31, 2000, 4999, 60) order by a desc;
+  a   |               s                
+------+--------------------------------
+ 4999 | ddddddddd
+ 2000 | uuuuuuuuuu
+   60 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+   31 | b
+(4 rows)
+
+select p.a, y.* from generate_series(1, 3) p(a), lateral (with x as materialized (select a, s from t where t.a % 3 >= p.a - 1) select count(*), sum(x.a), min(z.a) from x join x z using (a)) y order by 1;
+ a | count |   sum    | min 
+---+-------+----------+-----
+ 1 |  5000 | 12502500 |   1
+ 2 |  3334 |  8336667 |   1
+ 3 |  1667 |  4169167 |   2
+(3 rows)
+
+select p.a, (with x as materialized (select a, s from t where t.a % 3 >= p.a - 1) select count(*) + sum(x.a) from x join x z using (a)) y from generate_series(1, 3) p(a) order by 1;
+ a |    y     
+---+----------
+ 1 | 12507500
+ 2 |  8340001
+ 3 |  4170834
+(3 rows)
+
+with recursive r(n, s) as (select a, s from t union all select n + 5000, s || 'x' from r where n < 20000) select count(*), sum(n), sum(length(s)) from r;
+ count |    sum    |  sum   
+-------+-----------+--------
+ 24999 | 312487500 | 537496
+(1 row)
+
+with recursive r(n, s) as (select a, s from t union select n % 7000 + 1000, s from r where n < 20000) select count(*), sum(n), sum(length(s)) from r;
+ count |    sum    |  sum   
+-------+-----------+--------
+ 35299 | 154846000 | 702000
+(1 row)
+
+with recursive r(n) as (select a from t union all (with c as materialized (select n + 5000 as n from r where n < 20000) select x.n from c x join c y using (n))) select count(*), sum(n) from r;
+ count |    sum    
+-------+-----------
+ 24999 | 312487500
+(1 row)
+
+create table u(a int, s text);
+CREATE TABLE
+with i as (insert into u select * from t returning a, s) select count(*), sum(p.a), sum(length(q.s)) from i p join i q using (a);
+ count |   sum    |  sum  
+-------+----------+-------
+  5000 | 12502500 | 97500
+(1 row)
+
+with i as (update u set a = a + 1 returning a, s), d as (delete from t where a % 2 = 0 returning a) select (select count(*) from i), (select sum(a) from d), (select max(length(s)) from i);
+ count |   sum   | max 
+-------+---------+-----
+  5000 | 6252500 |  39
+(1 row)
+
+select ends('with i as (update u set a = a + 1 returning a, s) select count(*) from i');
+                           ends                            
+-----------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   CTE i
+     ->  Update on u (actual rows=5000.00 loops=1)
+           ->  Seq Scan on u (actual rows=5000.00 loops=1)
+   ->  CTE Scan on i (actual rows=5000.00 loops=1)
+         Storage: Disk  Maximum Storage: NkB
+(6 rows)
+
+select ends('with i as (update u set a = a + 1 returning a, s) select 1');
+                           ends                            
+-----------------------------------------------------------
+ Result (actual rows=1.00 loops=1)
+   CTE i
+     ->  Update on u (actual rows=5000.00 loops=1)
+           ->  Seq Scan on u (actual rows=5000.00 loops=1)
+(4 rows)
+
+select count(*), sum(a) from u;
+ count |   sum    
+-------+----------
+  5000 | 12517500
+(1 row)
+
+-- a query that only another one reads, after the main plan
+create table v(a int, s text);
+CREATE TABLE
+create table w(a int);
+CREATE TABLE
+with i as (insert into v select * from u returning a), j as (insert into w select a from i returning a) select 1;
+ ?column? 
+----------
+        1
+(1 row)
+
+with recursive j as (insert into w select a from i returning a), i as (insert into v select * from u returning a) select 1;
+ ?column? 
+----------
+        1
+(1 row)
+
+select (select count(*) from v), (select count(*) from w), (select sum(a) from w);
+ count | count |   sum    
+-------+-------+----------
+ 10000 | 10000 | 25035000
+(1 row)
+
+select count(*) as files from pg_ls_dir('base/pgsql_tmp', true, false);
+ files 
+-------
+     0
+(1 row)
+
+begin;
+BEGIN
+declare c cursor for with x as materialized (select a, s from u) select count(*) over (), x.a from x, x y where x.a = y.a and y.a < 9;
+DECLARE CURSOR
+declare d scroll cursor for with recursive r(n, s) as (select a, s from (select * from u order by a) u union all select n + 5000, s from r) select n from r;
+DECLARE CURSOR
+fetch 2 from c;
+ count | a 
+-------+---
+     5 | 4
+     5 | 5
+(2 rows)
+
+fetch 2 from d;
+ n 
+---
+ 4
+ 5
+(2 rows)
+
+move 30000 in d;
+MOVE 30000
+fetch 1 from d;
+   n   
+-------
+ 30006
+(1 row)
+
+fetch absolute 3 from d;
+ n 
+---
+ 6
+(1 row)
+
+select count(*) > 0 as files from pg_ls_dir('base/pgsql_tmp', true, false);
+ files 
+-------
+ t
+(1 row)
+
+close c;
+CLOSE CURSOR
+close d;
+CLOSE CURSOR
+select count(*) as files from pg_ls_dir('base/pgsql_tmp', true, false);
+ files 
+-------
+     0
+(1 row)
+
+commit;
+COMMIT
+with x as materialized (select a, s from u) select sum(1 / (4000 - x.a)) from x, x y where x.a = y.a;
+ERROR:  division by zero
+with recursive r(n, s) as (select a, s from u union all select n + 5000, s from r) select sum(1 / (17000 - n)) from r;
+ERROR:  division by zero
+select count(*) as files from pg_ls_dir('base/pgsql_tmp', true, false);
+ files 
+-------
+     0
+(1 row)
+
+set statement_timeout = 300;
+SET
+with recursive r(n, s) as (select a, s from u union all select n + 5000, s from r) select count(*) from r;
+ERROR:  canceling statement due to statement timeout
+reset statement_timeout;
+RESET
+select count(*) as files from pg_ls_dir('base/pgsql_tmp', true, false);
+ files 
+-------
+     0
+(1 row)
+
+do $$ declare r record; n int := 0; begin
+  for r in with x as materialized (select a, s from u) select x.a from x, x y where x.a = y.a loop n := n + 1; exit when n = 7; end loop;
+  raise notice '% %', n, (select count(*) from pg_ls_dir('base/pgsql_tmp', true, false));
+end $$;
+NOTICE:  7 0
+DO

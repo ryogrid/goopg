@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"fmt"
 	"io/fs"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goopg/goopg/internal/testutil/freeport"
 	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
 
@@ -149,12 +149,10 @@ func TestPort_PgCtl001StartStop(t *testing.T) {
 	commandOK("pg_ctl initdb", "pg_ctl", "initdb", "--pgdata", data, "--options", "--no-sync")
 	commandOK("configure authentication", "pg_regress", "--config-auth", data)
 
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	port, err := freeport.Reserve()
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
 	conf, err := os.OpenFile(filepath.Join(data, "postgresql.conf"), os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatalf("postgresql.conf: %v", err)

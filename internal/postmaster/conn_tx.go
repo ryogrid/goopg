@@ -21,13 +21,14 @@ package postmaster
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/executor"
-	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/utils/mmgr"
 	"github.com/goopg/goopg/internal/access/transam"
@@ -39,35 +40,52 @@ import (
 // cursorEntry holds the state of an open SQL cursor. M0097-0042.
 // DECLARE opens the plan (openCursor); each FETCH pulls the rows it
 // needs into Rows and advances/retreats Pos.
-// Pos is the *next* row index for a forward fetch; ranges [0, len(Rows)].
+// Pos is the *next* row index for a forward fetch; ranges [0, pulled()].
 type cursorEntry struct {
-	SQL          string         // raw SQL containing the DECLARE … FOR <select>
-	Rows         []executor.Row // rows pulled so far
+	SQL          string         // the query string with the DECLARE
+	Rows         []executor.Row // rows pulled so far, without the first dropped
 	Schema       optimizer.Schema // output schema from the first execution
 	Pos          int            // current position: 0 = before first row, len(Rows) = past last
-	// AtEnd distinguishes "positioned past the last row" from "at the last
-	// row" (Pos == len(Rows) is ambiguous today: a past-end forward fetch
-	// leaves Pos unchanged). M0134-0074.
+	// AtEnd is portal->atEnd: behind the last row, where Pos is the number of
+	// rows, as it is on the last row.
 	AtEnd bool
-	// TIDs holds the per-row self-tid captured at materialization, in
-	// lockstep with Rows: TIDs[i] is the ctid of Rows[i]. Used to resolve
-	// UPDATE/DELETE … WHERE CURRENT OF at dispatch time. M0134-0074.
-	TIDs []storage.ItemPointer
+	// dropped counts the rows that dropPassed has given back.
+	dropped int
+	// again opens the plan a second time, with the snapshot of the DECLARE; nil
+	// if that could return other rows. keep is set once the cursor has gone back.
+	again func() error
+	keep  bool
+	// madeOf has the table rows that each of Rows was made of, for WHERE
+	// CURRENT OF, and tables says where to look for them.
+	madeOf [][]executor.CursorRow
+	tables *executor.CursorTables
+	// uses has the OIDs of the tables that the plan opens.
+	uses []executor.TableUse
 	// portal is the cursor's open plan while it still has rows to give
 	// (nil once exhausted, closed, or for a cursor materialised eagerly).
 	// FETCH pulls from it on demand (fillCursor). M0149-0031b.
 	portal *cursorPortal
-	// hold is WITH HOLD (CURSOR_OPT_HOLD).
-	hold bool
+	// options has either CursorScroll or CursorNoScroll once the plan is open.
+	options  parser.CursorOptions
+	declared time.Time
+	// failed: a FETCH had an error, and there can be no other (PORTAL_FAILED).
+	failed bool
 	// held marks a cursor its creating transaction has committed (portal
 	// createSubid == InvalidSubTransactionId): it holds all its rows and no
 	// later transaction end touches it.
 	held bool
+	// pinned: a loop of PL/pgSQL reads it.
+	pinned bool
+	// whole: the first FETCH runs the plan to its end (FillPortalStore).
+	whole bool
+	// forget drops what closes the cursor on ROLLBACK TO; may be nil.
+	forget func()
 }
 
 // connTxState is the per-connection explicit-transaction holder.
 // Zero value means "no explicit transaction active" (auto-commit mode).
 type connTxState struct {
+	started time.Time // the start of the open block, for now()
 	mu     sync.Mutex
 	active bool
 	failed bool // 25P02: in_failed_sql_transaction
@@ -97,9 +115,6 @@ type connTxState struct {
 	// packet). Assigned once at connection start; used to scope per-database
 	// catalogs such as pg_extension. M0110-0003 (AC-002 gap #7c).
 	DBName string
-	// TempTableShadows maps table name → original permanent *catalog.Table.
-	// Populated when CREATE TEMP TABLE shadows a permanent table. M0097-0003.
-	TempTableShadows map[string]*catalog.Table
 	// OnCommitActions carries the session's ON COMMIT {DELETE ROWS|DROP}
 	// registrations across messages. Autocommit CREATE TEMP TABLE ... ON
 	// COMMIT ... runs in a message-scoped throwaway session (dispatch.go
@@ -117,6 +132,8 @@ type connTxState struct {
 	// M0097-0042: cursor entries track materialized rows and position for
 	// FETCH FORWARD/BACKWARD support.
 	Cursors map[string]*cursorEntry
+	// unnamedPortals counts the cursors that got a name (unnamed_portal_count).
+	unnamedPortals int
 	// SeqCurrVals holds per-sequence last nextval values for currval().
 	// Session-scoped: persists across statements and transactions. M0097-0042.
 	SeqCurrVals map[string]int64
@@ -160,6 +177,11 @@ type connTxState struct {
 	// updated only by SET/RESET SESSION AUTHORIZATION — SET ROLE never
 	// touches it. M0134-0009.
 	SessionUser string
+	// roleOIDs are the roles by the names this session took them on under, as of
+	// catalog version rolesVersion: the names are what the fields here and their
+	// snapshots hold, and another session can rename the role (followRenames).
+	roleOIDs     map[string]uint32
+	rolesVersion uint64
 	// LocalRolePriorValue, when non-nil, is the NonSuperuserRole value
 	// captured just before the first SET LOCAL ROLE / SET LOCAL SESSION
 	// AUTHORIZATION within the current explicit transaction. End() restores
@@ -205,6 +227,10 @@ type connTxState struct {
 	// executor.ReleaseTableLocks) on COMMIT/ROLLBACK. Assigned once at
 	// connection start in runPostStartupLoop. M0118-0003 (lock-nowait).
 	LockBackendID lmgr.BackendID
+
+	// StmtFastLocks and TxnFastLocks are the connection's fast-path lock slots,
+	// for a statement outside a transaction block and for a block.
+	StmtFastLocks, TxnFastLocks *lmgr.FastPathLocks
 	// BackendPID is this connection's backend PID (the value in BackendKeyData /
 	// pg_backend_pid). Stamped once at connection start; used as the source PID
 	// of NOTIFY deliveries (the int32 of the 'A' NotificationResponse).
@@ -345,7 +371,7 @@ func (c *connTxState) Fail() {
 	// them and let End() release them on the eventual COMMIT/ROLLBACK. The
 	// release is idempotent: End() releases again under the same identity.
 	if c.sess != nil && c.sess.SavepointDepth() == 0 {
-		executor.ReleaseTableLocks(c.LockBackendID)
+		c.releaseTableLocks()
 	}
 	c.mu.Unlock()
 }
@@ -610,7 +636,7 @@ func (c *connTxState) End() {
 		// stable per-connection backend identity. Per-statement locks use a
 		// different (per-Query) BackendID and are released in dispatch.go;
 		// these survive until end-of-transaction. M0118-0003 (lock-nowait).
-		executor.ReleaseTableLocks(c.LockBackendID)
+		c.releaseTableLocks()
 		c.sess.EndExplicitTransaction()
 	}
 	c.active = false
@@ -737,8 +763,7 @@ type preparedStatementDef struct {
 	stmt       parser.Stmt
 	sql        string   // original PREPARE … AS … text for pg_prepared_statements
 	paramTypes []string // declared parameter types from PREPARE (…); nil = no declaration
-	// declared is PREPARE's own type list for the planner. paramTypes cannot
-	// serve: SetParamTypes replaces it with inferred names, without array marks.
+	// declared is the same list for the planner.
 	declared    []catalog.Type
 	resultTypes []string // inferred output column types; nil = unknown
 	// resultNames holds the output column names captured at PREPARE time,
@@ -752,6 +777,7 @@ type preparedStatementDef struct {
 	// literals is the TimeZone and DateStyle in force at PREPARE, under which
 	// EXECUTE plans the statement's date/time literals.
 	literals *executor.PreparedLiteralSettings
+	plans    *planSource
 }
 
 // SetLiteralSettings records the settings the statement's literals are read
@@ -771,10 +797,13 @@ func (ps *preparedStatements) SetLiteralSettings(name string, s *executor.Prepar
 type preparedStatements struct {
 	mu    sync.Mutex
 	stmts map[string]preparedStatementDef
+	// parsed has those of Parse messages (extendedState.statements), which share
+	// the names; the one without a name is not among them for SQL.
+	parsed map[string]*preparedStatement
 }
 
-func newPreparedStatements() *preparedStatements {
-	return &preparedStatements{stmts: make(map[string]preparedStatementDef)}
+func newPreparedStatements(parsed map[string]*preparedStatement) *preparedStatements {
+	return &preparedStatements{stmts: make(map[string]preparedStatementDef), parsed: parsed}
 }
 
 // Store saves the prepared statement. Returns false if a statement with that
@@ -782,18 +811,18 @@ func newPreparedStatements() *preparedStatements {
 func (ps *preparedStatements) Store(name string, stmt parser.Stmt, sql string, paramTypes []string) bool {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	if _, exists := ps.stmts[name]; exists {
+	if _, exists := ps.stmts[name]; exists || ps.parsed[name] != nil {
 		return false
 	}
-	ps.stmts[name] = preparedStatementDef{stmt: stmt, sql: sql, paramTypes: paramTypes, declared: declaredParamTypes(paramTypes)}
+	ps.stmts[name] = preparedStatementDef{stmt: stmt, sql: sql, paramTypes: paramTypes, declared: declaredParamTypes(paramTypes), plans: &planSource{}}
 	return true
 }
 
-// SetParamTypes updates the inferred parameter types for an existing prepared statement.
-func (ps *preparedStatements) SetParamTypes(name string, types []string) {
+// SetDeclaredTypes records the types that the use of the parameters gave them.
+func (ps *preparedStatements) SetDeclaredTypes(name string, types []catalog.Type, names []string) {
 	ps.mu.Lock()
 	if def, ok := ps.stmts[name]; ok {
-		def.paramTypes = types
+		def.declared, def.paramTypes = types, names
 		ps.stmts[name] = def
 	}
 	ps.mu.Unlock()
@@ -822,25 +851,26 @@ func (ps *preparedStatements) SetResultSchema(name string, names, types []string
 	ps.mu.Unlock()
 }
 
-// normPrepParamType maps SQL type aliases to PostgreSQL canonical type names
-// as shown in pg_prepared_statements.parameter_types.
-func normPrepParamType(t string) string {
-	switch strings.ToLower(t) {
-	case "int", "int4", "integer":
-		return "integer"
-	case "int2":
-		return "smallint"
-	case "int8":
-		return "bigint"
-	case "float", "float8", "double precision", "double":
-		return `"double precision"`
-	case "float4":
-		return "real"
-	case "bool":
-		return "boolean"
-	default:
-		return t
+// typeNames are the names of types as PREPARE has them.
+func typeNames(types []catalog.Type) []string {
+	names := make([]string, len(types))
+	for i, t := range types {
+		if names[i] = t.Name; t.IsArray {
+			names[i] += "[]"
+		}
 	}
+	return names
+}
+
+// typeArray is the text of a regtype[].
+func typeArray(names []string) string {
+	out := make([]string, len(names))
+	for i, n := range names {
+		if out[i] = n; strings.ContainsAny(n, ` ,"\\{}`) {
+			out[i] = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(n) + `"`
+		}
+	}
+	return "{" + strings.Join(out, ",") + "}"
 }
 
 // ListRows returns rows for the pg_prepared_statements virtual table.
@@ -854,16 +884,16 @@ func (ps *preparedStatements) ListRows() [][]string {
 		if len(def.paramTypes) > 0 {
 			normalized := make([]string, len(def.paramTypes))
 			for i, pt := range def.paramTypes {
-				normalized[i] = normPrepParamType(pt)
+				normalized[i] = formatTypeName(catalog.Type{Name: pt})
 			}
-			paramTypesArr = "{" + strings.Join(normalized, ",") + "}"
+			paramTypesArr = typeArray(normalized)
 		}
 		// pg_prepared_statements column order (ordinals 0–7):
 		//   0:name, 1:statement, 2:prepare_time, 3:parameter_types,
 		//   4:result_types, 5:from_sql, 6:generic_plans, 7:custom_plans
 		resultTypesArr := ""
 		if len(def.resultTypes) > 0 {
-			resultTypesArr = "{" + strings.Join(def.resultTypes, ",") + "}"
+			resultTypesArr = typeArray(def.resultTypes)
 		}
 		rows = append(rows, []string{
 			name,           // 0: name
@@ -872,9 +902,20 @@ func (ps *preparedStatements) ListRows() [][]string {
 			paramTypesArr,  // 3: parameter_types
 			resultTypesArr, // 4: result_types
 			"true",         // 5: from_sql
-			"0",            // 6: generic_plans
-			"0",            // 7: custom_plans
+			strconv.FormatInt(def.plans.genericPlans, 10), // 6: generic_plans
+			strconv.FormatInt(def.plans.customPlans, 10),  // 7: custom_plans
 		})
+	}
+	for name, p := range ps.parsed {
+		if name == "" {
+			continue
+		}
+		types := typeNames(p.DeclaredTypes)
+		for i, t := range types {
+			types[i] = formatTypeName(catalog.Type{Name: t})
+		}
+		rows = append(rows, []string{name, p.Query, "", typeArray(types), "", "false",
+			strconv.FormatInt(p.Plans.genericPlans, 10), strconv.FormatInt(p.Plans.customPlans, 10)})
 	}
 	// Sort by name for deterministic output matching pg_prepared_statements ORDER BY name.
 	sort.Slice(rows, func(i, j int) bool { return rows[i][0] < rows[j][0] })
@@ -885,39 +926,76 @@ func (ps *preparedStatements) Lookup(name string) (preparedStatementDef, bool) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	s, ok := ps.stmts[name]
+	if p := ps.parsed[name]; !ok && name != "" && p != nil {
+		stmts, err := parser.Parse(p.Query)
+		if err != nil || len(stmts) != 1 {
+			return s, false
+		}
+		s = preparedStatementDef{stmt: stmts[0], sql: p.Query, declared: p.DeclaredTypes, paramTypes: typeNames(p.DeclaredTypes), plans: &p.Plans}
+		return s, true
+	}
 	return s, ok
 }
 
-func (ps *preparedStatements) Delete(name string) {
+// has reports whether a statement has the name.
+func (ps *preparedStatements) has(name string) bool {
+	if ps == nil || name == "" {
+		return false
+	}
 	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	_, ok := ps.stmts[name]
+	return ok || ps.parsed[name] != nil
+}
+
+// Delete reports whether there was such a statement.
+func (ps *preparedStatements) Delete(name string) bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	_, ok := ps.stmts[name]
 	delete(ps.stmts, name)
-	ps.mu.Unlock()
+	if name != "" && ps.parsed[name] != nil {
+		delete(ps.parsed, name)
+		return true
+	}
+	return ok
 }
 
 func (ps *preparedStatements) DeleteAll() {
 	ps.mu.Lock()
 	ps.stmts = make(map[string]preparedStatementDef)
+	for name := range ps.parsed {
+		if name != "" {
+			delete(ps.parsed, name)
+		}
+	}
 	ps.mu.Unlock()
 }
 
 // cursorDeclare stores a named cursor's SELECT SQL text. A cursor declared in a
 // transaction block goes when the (sub)transaction is rolled back; one without
 // hold also goes when the transaction commits.
-func (c *connTxState) cursorDeclare(name, sql string, hold bool) {
-	entry := &cursorEntry{SQL: sql, hold: hold}
+func (c *connTxState) cursorDeclare(name, sql string, options parser.CursorOptions) {
+	c.cursorCreate(name, sql, options, c.Session())
+}
+
+// cursorCreate is cursorDeclare for a cursor that goes with a subtransaction of sess.
+func (c *connTxState) cursorCreate(name, sql string, options parser.CursorOptions, sess *executor.BasicSession) *cursorEntry {
+	entry := &cursorEntry{SQL: sql, options: options, declared: time.Now()}
 	c.mu.Lock()
 	if c.Cursors == nil {
 		c.Cursors = make(map[string]*cursorEntry)
 	}
-	c.Cursors[strings.ToLower(name)] = entry
+	c.Cursors[name] = entry
 	c.mu.Unlock()
-	if sess := c.Session(); sess != nil {
-		sess.RecordCursorClose(func() {
-			if cur, ok := c.cursorLookup(name); ok && cur == entry {
+	if sess != nil {
+		entry.forget = sess.RecordCursorClose(func() {
+			if cur, ok := c.cursorLookup(name); ok && cur == entry && !entry.held {
 				c.cursorsDrop(name, true)
 			}
 		})
 	}
+	return entry
 }
 
 // cursorLookup returns the cursor entry for a named cursor.
@@ -927,7 +1005,7 @@ func (c *connTxState) cursorLookup(name string) (*cursorEntry, bool) {
 	if c.Cursors == nil {
 		return nil, false
 	}
-	e, ok := c.Cursors[strings.ToLower(name)]
+	e, ok := c.Cursors[name]
 	return e, ok
 }
 
@@ -944,10 +1022,10 @@ func (c *connTxState) cursorsDrop(name string, abort bool) {
 		}
 		c.Cursors = nil
 	} else if c.Cursors != nil {
-		if e, ok := c.Cursors[strings.ToLower(name)]; ok {
+		if e, ok := c.Cursors[name]; ok {
 			closed = append(closed, e)
 		}
-		delete(c.Cursors, strings.ToLower(name))
+		delete(c.Cursors, name)
 	}
 	c.mu.Unlock()
 	closeCursorPortals(closed, abort)
@@ -965,7 +1043,7 @@ func (c *connTxState) preCommitPortals(stmt *executor.Context, isPrepare bool) (
 	for name, e := range c.Cursors {
 		switch {
 		case e.held:
-		case e.hold:
+		case e.options&parser.CursorHold != 0:
 			hold = append(hold, e)
 		default:
 			drop = append(drop, e)
@@ -979,10 +1057,9 @@ func (c *connTxState) preCommitPortals(stmt *executor.Context, isPrepare bool) (
 			Message: "cannot PREPARE a transaction that has created a cursor WITH HOLD"}
 	}
 	for _, e := range hold {
-		if err := fillCursor(stmt.Ctx, stmt, e, -1); err != nil {
+		if err := e.hold(stmt); err != nil {
 			return true, err
 		}
-		e.held = true
 	}
 	return len(hold)+len(drop) > 0, nil
 }
@@ -1004,4 +1081,10 @@ func (c *connTxState) dropPortals() {
 	}
 	c.mu.Unlock()
 	closeCursorPortals(drop, true)
+}
+
+// releaseTableLocks drops the relation locks of the transaction block.
+func (c *connTxState) releaseTableLocks() {
+	c.TxnFastLocks.Release()
+	executor.ReleaseTableLocks(c.LockBackendID)
 }

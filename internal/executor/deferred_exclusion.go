@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -27,7 +26,7 @@ import (
 // (BasicSession.deferredExclChecks) filled at INSERT time and drained at COMMIT.
 //
 //   - excludeCheckDeferred decides, per exclusion index, whether the INSERT-time
-//     enforcement site (checkExclusionConstraintsForInsert) should queue instead
+//     enforcement site (checkExclusionConstraint) should queue instead
 //     of raising immediately.
 //   - queueDeferredExclusionCheck captures the candidate's exclusion key (the
 //     encoded btree key for a `WITH =` constraint, or the box text for a
@@ -47,11 +46,11 @@ import (
 // be queued to COMMIT instead of raised now. It honours both the constraint's
 // declared DEFERRABLE INITIALLY {DEFERRED|IMMEDIATE} mode and any in-effect
 // SET CONSTRAINTS override on the session. Only a DEFERRABLE exclusion constraint
-// inside an explicit transaction can ever be deferred. Mirrors uniqueCheckDeferred
+// in a transaction that runs the checks can be deferred. Mirrors uniqueCheckDeferred
 // / fkCheckDeferred. 0119-0004.
 func excludeCheckDeferred(ctx *Context, idx *catalog.Index) bool {
 	if idx == nil || !idx.IsExclusion || !idx.Deferrable ||
-		ctx.Session == nil || !ctx.Session.InExplicitTransaction() {
+		!ctx.defersChecks() {
 		return false
 	}
 	if sess, ok := ctx.Session.(*BasicSession); ok {
@@ -76,7 +75,7 @@ func queueDeferredExclusionCheck(ctx *Context, tbl *catalog.Table, idx *catalog.
 			return // NULL key column never conflicts.
 		}
 		sess.AddDeferredExclusionCheck(DeferredExclusionCheck{
-			TableName:   tbl.Name,
+			TableOID:    tbl.OID,
 			IndexName:   idx.Name,
 			ExclusionOp: "=",
 			Key:         append([]byte(nil), key...),
@@ -88,7 +87,7 @@ func queueDeferredExclusionCheck(ctx *Context, tbl *catalog.Table, idx *catalog.
 			return // NULL box never conflicts.
 		}
 		sess.AddDeferredExclusionCheck(DeferredExclusionCheck{
-			TableName:   tbl.Name,
+			TableOID:    tbl.OID,
 			IndexName:   idx.Name,
 			ExclusionOp: "&&",
 			BoxStr:      boxStr,
@@ -152,7 +151,7 @@ func runAllDeferredExclusionChecks(ctx *Context, checks []DeferredExclusionCheck
 		defer func() { ctx.Snap = savedSnap }()
 	}
 	for _, c := range checks {
-		tbl, ok := im.LookupTable(parser.ObjectName{Name: c.TableName})
+		tbl, ok := im.LookupTableByOID(c.TableOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !ok {
 			continue
 		}
@@ -162,7 +161,7 @@ func runAllDeferredExclusionChecks(ctx *Context, checks []DeferredExclusionCheck
 		}
 		switch c.ExclusionOp {
 		case "=":
-			if err := waitForKeyHolders(ctx, 0, func() error { return recheckDeferredExclusionEq(ctx, tbl, idx, c.Key, c.Detail) }); err != nil {
+			if err := waitForKeyHolders(ctx, func() error { return recheckDeferredExclusionEq(ctx, tbl, idx, c.Key, c.Detail) }); err != nil {
 				return err
 			}
 		case "&&":
@@ -189,13 +188,13 @@ func recheckDeferredExclusionEq(ctx *Context, tbl *catalog.Table, idx *catalog.I
 	}
 	seen := make(map[storage.ItemPointer]struct{})
 	live := 0
-	_ = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
+	err = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
 		if _, dup := seen[ptr]; dup {
 			return true, nil
 		}
 		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 		if perr != nil {
-			return true, nil
+			return false, perr
 		}
 		slot.RLock()
 		// The index entry references the update-chain ROOT — a committed
@@ -205,10 +204,10 @@ func recheckDeferredExclusionEq(ctx *Context, tbl *catalog.Table, idx *catalog.I
 		// leave both the still-live root and its in-flight successor
 		// live-for-check, which would double-count a single row).
 		anyLive := false
-		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, _ uint16) bool {
+		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, at uint16) bool {
 			if tupleHoldsUniqueKey(ctx, tuple.Header) {
 				anyLive = true
-				noteKeyHolder(ctx, tuple.Header)
+				noteExclusionHolder(ctx, tuple.Header, storage.ItemPointer{Block: ptr.Block, Offset: at}, rel)
 				return false
 			}
 			return true // dead member — try the HOT successor
@@ -221,13 +220,16 @@ func recheckDeferredExclusionEq(ctx *Context, tbl *catalog.Table, idx *catalog.I
 		}
 		return true, nil
 	})
+	if err != nil {
+		return err
+	}
 	if live >= 2 {
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23P01",
 			Pos:     0,
 			Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
 			Detail:  detail,
-		}
+		}).aboutConstraint(tbl, idx.Name)
 	}
 	return nil
 }
@@ -261,73 +263,46 @@ func recheckDeferredExclusionOverlap(ctx *Context, tbl *catalog.Table, idx *cata
 		return nil
 	}
 	rel := ctx.Catalog.RelFileNode(tbl)
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return nil
-	}
 	overlapCount := 0
 	existBox := boxStr // default: equal-box conflict reports the candidate's box.
-	decRow := make(Row, len(tbl.Columns))
-	for b := storage.BlockNumber(0); b < nBlocks; b++ {
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: b})
-		if err != nil {
-			continue
+	holds := func(h *storage.HeapTupleHeader) bool { return tupleHoldsUniqueKey(ctx, *h) }
+	err := scanHeap(ctx, rel, tbl.Columns, holds, func(_ storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
+		existBoxStr, ok := datumAsString(row[excColIdx])
+		if !ok {
+			return false, nil
 		}
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
+		exUR, exLL, ok := parseBoxText(existBoxStr)
+		if !ok || !boxesOverlap(newUR, newLL, exUR, exLL) {
+			return false, nil
 		}
-		count, cerr := storage.PageLinePointerCount(page)
-		if cerr != nil {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
+		if in, err := partialIndexAdmits(ctx, idx, tbl, tbl.Columns, row); err != nil || !in {
+			return false, err
 		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tup, terr := storage.PageGetHeapTuple(page, slotIdx)
-			if terr != nil {
-				continue
-			}
-			if !tupleHoldsUniqueKey(ctx, tup.Header) {
-				continue
-			}
-			storedNatts := int(tup.Header.Infomask2 & 0x07FF)
-			if decErr := DecodeRowIntoMctxPGTuple(decRow, tbl.Columns, tup.Data, tup.Bitmap, storedNatts, nil); decErr != nil {
-				continue
-			}
-			if excColIdx >= len(decRow) {
-				continue
-			}
-			existBoxStr, ok2 := datumAsString(decRow[excColIdx])
-			if !ok2 {
-				continue
-			}
-			exUR, exLL, ok3 := parseBoxText(existBoxStr)
-			if !ok3 {
-				continue
-			}
-			if !(newUR[0] < exLL[0] || exUR[0] < newLL[0] || newUR[1] < exLL[1] || exUR[1] < newLL[1]) {
-				overlapCount++
-				if existBoxStr != boxStr {
-					existBox = existBoxStr
-				}
-			}
+		overlapCount++
+		if existBoxStr != boxStr {
+			existBox = existBoxStr
 		}
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
+		return false, nil
+	})
+	if err != nil {
+		return err
 	}
 	if overlapCount >= 2 {
 		detail := fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
 			pgQuoteIdent(excColName), boxStr, pgQuoteIdent(excColName), existBox)
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23P01",
 			Pos:     0,
 			Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
 			Detail:  detail,
-		}
+		}).aboutConstraint(tbl, idx.Name)
 	}
 	return nil
+}
+
+// boxesOverlap is box_ov for two boxes given by their upper right and lower left
+// corners, with the tolerance of geo_ops.h's FPle.
+func boxesOverlap(aUR, aLL, bUR, bLL [2]float64) bool {
+	le := func(a, b float64) bool { return a <= b+1.0e-06 }
+	return le(aLL[0], bUR[0]) && le(bLL[0], aUR[0]) && le(aLL[1], bUR[1]) && le(bLL[1], aUR[1])
 }

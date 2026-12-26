@@ -1,0 +1,107 @@
+Index Only Scan using sa_i_idx on sa
+  Index Cond: (i = ANY ($1))
+3
+5
+1
+2
+3
+4
+7
+8
+22P02
+22003
+5
+3
+22P02
+22P02
+Sort
+  Sort Key: t
+  ->  Bitmap Heap Scan on sa
+        Recheck Cond: (t = ANY ($1))
+        ->  Bitmap Index Scan on sa_t_idx
+              Index Cond: (t = ANY ($1))
+|NULL
+1|t1
+2|t2
+1|t1
+1
+10
+Sort
+  Sort Key: i
+  ->  Index Scan using sa_d_idx on sa
+        Index Cond: (d = ANY ($1))
+31
+59
+Sort
+  Sort Key: i
+  ->  Bitmap Heap Scan on sa
+        Recheck Cond: (u = ANY ($1))
+        ->  Bitmap Index Scan on sa_u_idx
+              Index Cond: (u = ANY ($1))
+1
+Sort
+  Sort Key: i
+  ->  Index Scan using sa_n_idx on sa
+        Index Cond: (n = ANY ($1))
+4
+10
+1
+2
+1
+2
+Index Only Scan using sa_i_idx on sa
+  Index Cond: (i < ANY ($1))
+1
+2
+3
+4
+5
+55
+50
+51
+2998
+0
+3
+4
+3
+5
+7
+Update on sa
+  ->  Index Scan using sa_i_idx on sa
+        Index Cond: (i = ANY ($1))
+3
+5
+7
+3
+5
+Index Only Scan using sa_i_idx on sa
+  Index Cond: (i = ANY ($1))
+3
+5
+3
+Nested Loop
+  ->  Index Only Scan using sa_i_idx on sa b
+        Index Cond: (i = ANY ($1))
+  ->  Index Only Scan using sa_i_idx on sa a
+        Index Cond: (i = b.i)
+3|3
+5|5
+1
+2
+1
+4
+4
+1
+2
+t|t|
+3
+5
+Delete on sa
+  ->  Index Scan using sa_i_idx on sa
+        Index Cond: (i = ANY ($1))
+9
+10
+1
+2
+1
+2

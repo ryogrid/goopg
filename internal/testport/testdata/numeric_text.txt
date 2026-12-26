@@ -1,0 +1,44 @@
+31|3|15|1000.50|-255|100000000000
+ERROR:  invalid input syntax for type numeric: "0x"
+LINE 1: select '0x'::numeric;
+               ^
+ERROR:  invalid input syntax for type numeric: "1__0"
+LINE 1: select '1__0'::numeric;
+               ^
+ERROR:  invalid input syntax for type numeric: "0x1.5"
+LINE 1: select '0x1.5'::numeric;
+               ^
+ERROR:  invalid input syntax for type numeric: "_1"
+LINE 1: select '_1'::numeric;
+               ^
+ERROR:  invalid input syntax for type numeric: "1_"
+LINE 1: select '1_'::numeric;
+               ^
+1
+31.0
+ERROR:  invalid input syntax for type numeric: "0x1g"
+LINE 1: select '0x1g'::numeric;
+               ^
+31
+79228162514264337593543950335
+{31}
+ERROR:  invalid input syntax for type double precision: "1_000"
+LINE 1: select '1_000'::float8;
+               ^
+16
+10|16
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 4, scale 1 cannot hold an infinite value.
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 4, scale 1 cannot hold an infinite value.
+NaN
+NaN|
+NaN|
+NaN|{NaN}
+ERROR:  invalid input syntax for type double precision: "0x"
+LINE 1: select '0x1.8p3'::float8, '0x'::float8;
+                                  ^
+255|-16
+ERROR:  invalid input syntax for type double precision: "0x1g"
+LINE 1: select '0x1g'::float8;
+               ^

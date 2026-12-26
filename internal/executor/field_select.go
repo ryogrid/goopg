@@ -27,16 +27,32 @@ func evalFieldSelect(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	text := v.StringValue()
 	fields, nulls, perr := parseRecordText(text)
 	if perr != nil {
-		return NullDatum, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("malformed record literal: %q", text), Detail: perr.Error()}
+		return NullDatum, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("malformed record literal: \"%s\"", text), Detail: perr.Error()}
 	}
 	idx := int(idxConst.Value)
 	if idx < 0 || idx >= len(fields) || nulls[idx] {
 		return NullDatum, nil
 	}
-	if x.ReturnType == "" || strings.EqualFold(x.ReturnType, "text") {
+	if x.ReturnType == "" || x.ReturnType == "text" {
 		return NewStringDatum(fields[idx]), nil
 	}
-	return evalCast(NewStringDatum(fields[idx]), x.ReturnType, x.Pos(), ctx)
+	typ, err := domainInputType(ctx, x.ReturnType)
+	if err != nil {
+		return NullDatum, err
+	}
+	if d, ok := elemInput(ctx, typ, fields[idx]); ok {
+		return d, nil
+	}
+	return evalCast(NewStringDatum(fields[idx]), typ, x.Pos(), ctx)
+}
+
+// RecordFields splits the text of a composite value into the texts of its fields.
+func RecordFields(s string) (fields []string, nulls []bool, err error) {
+	fields, nulls, err = parseRecordText(s)
+	if err != nil {
+		err = &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed record literal: \"%s\"", s)}
+	}
+	return fields, nulls, err
 }
 
 // parseRecordText splits a composite value's text form into its fields —
@@ -49,6 +65,14 @@ func parseRecordText(s string) ([]string, []bool, error) {
 	for i < len(s) && isRecordSpace(s[i]) {
 		i++
 	}
+	junk := func(i int) error {
+		for ; i < len(s); i++ {
+			if !isRecordSpace(s[i]) {
+				return fmt.Errorf("junk after right parenthesis")
+			}
+		}
+		return nil
+	}
 	if i >= len(s) || s[i] != '(' {
 		return nil, nil, fmt.Errorf("missing left parenthesis")
 	}
@@ -57,7 +81,7 @@ func parseRecordText(s string) ([]string, []bool, error) {
 	var nulls []bool
 	// "()" is a record with no columns.
 	if i < len(s) && s[i] == ')' {
-		return fields, nulls, nil
+		return fields, nulls, junk(i + 1)
 	}
 	for {
 		if i < len(s) && (s[i] == ',' || s[i] == ')') {
@@ -99,7 +123,7 @@ func parseRecordText(s string) ([]string, []bool, error) {
 			nulls = append(nulls, false)
 		}
 		if s[i] == ')' {
-			return fields, nulls, nil
+			return fields, nulls, junk(i + 1)
 		}
 		i++ // the comma
 	}

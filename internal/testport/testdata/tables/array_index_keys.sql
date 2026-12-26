@@ -1,0 +1,17 @@
+select x from (values ('{}'::int[]),('[-3:-3]={1}'::int[]),('[0:0]={1}'::int[]),('{1}'::int[]),('[2:2]={1}'::int[]),('{{1}}'::int[]),('[0:1]={1,2}'::int[]),('{1,2}'::int[]),('[2:3]={1,2}'::int[]),('{{1,2}}'::int[]),('[1:1][5:6]={{1,2}}'::int[]),('{{1},{2}}'::int[]),('{1,2,3,4}'::int[]),('{{1,2},{3,4}}'::int[]),('[2:3][1:2]={{1,2},{3,4}}'::int[]),('{{1,2},{3,NULL}}'::int[]),('[5:5][1:2]={{1,3}}'::int[])) v(x) order by x;
+create table t(a int[], b text[], n int); create index on t(a); create index on t(b,n); create unique index on t(a,n);
+insert into t select x, x::text[], 1 from (values ('{{1,2},{3,4}}'::int[]),('[0:1]={1,2}'),('{1,2}'),('{}'),(null),('{1,2,3,4}'),('{{1,2}}'),('{{1,NULL}}')) v(x);
+insert into t values ('[0:1]={1,2}','{}',1);
+analyze t; set enable_seqscan=off; set enable_bitmapscan=off;
+select a from t where a = '{{1,2},{3,4}}'; select a from t where a = '{1,2}'; select a from t where a='[0:1]={1,2}';
+select a from t order by a; select a from t order by a desc; select b,n from t where b >= '{1,2}' order by b,n;
+select a from t where a > '{1,2}' and a < '{{1,2},{3,4}}';
+update t set n=2 where a='{{1,2}}' returning *; delete from t where a = '[0:1]={1,2}' returning *;
+create index on t(a) where n = 1; select a from t where a >= '{}';
+create table u(a text[]); insert into u select array[[i::text,'x'],['y',i::text]] from generate_series(1,3000) i; insert into u select ('[0:0]={'||i||'}')::text[] from generate_series(1,3000) i;
+create index on u(a); select a from u where a='{{77,x},{y,77}}'; select a from u where a = '[0:0]={99}'; select count(*) from u where a >= '{5}'; set enable_indexscan=off; set enable_indexonlyscan=off;set enable_seqscan=on; select count(*) from u where a >= '{5}';
+select a from u where a = $${{5,x},{y,5}}$$;
+create table bits(b bit(3)[], v varbit(2)[]);
+insert into bits values ('{101,011}','{1,10}') returning *;
+insert into bits(b) values ('{1}');
+insert into bits(v) values ('{{1},{101}}');

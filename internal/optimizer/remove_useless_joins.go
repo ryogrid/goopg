@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"reflect"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -19,7 +18,7 @@ import (
 //     attr_needed of every inner attribute is within the join's relids),
 //     and
 //   - B is provably unique for the ON clause's equalities — they equate a
-//     set of B's columns covering a non-partial unique index to columns of
+//     set of B's columns covering a unique index (provesUnique) to columns of
 //     the other tables (rel_is_distinct_for → relation_has_unique_index_for).
 //
 // Then every preserved row matches at most one B row and keeps exactly one
@@ -62,7 +61,7 @@ func removeOneUselessLeftJoin(s *parser.SelectStmt, cat catalog.Catalog) (*parse
 			return nil, false
 		}
 		for _, j := range it.Joins {
-			if j.Right.Lateral || j.Right.TableFunc != nil {
+			if j.Right.MayBeLateral() {
 				// A later LATERAL item may read B; the name collector does
 				// not attribute FROM-clause function arguments.
 				return nil, false
@@ -80,7 +79,7 @@ func removeOneUselessLeftJoin(s *parser.SelectStmt, cat catalog.Catalog) (*parse
 		for k, j := range it.Joins {
 			flatIdx := pos
 			pos++
-			if !leftJoinIsRemovable(s, ci, k, j, tableMap, cat) {
+			if !leftJoinIsRemovable(s, ci, k, j, tableMap, cat) || hasInvalidLiteral(j.On, tableMap, cat) {
 				continue
 			}
 			out := *s
@@ -149,9 +148,9 @@ func leftJoinIsRemovable(s *parser.SelectStmt, ci, k int, j parser.JoinExpr, tab
 		var inner, other *parser.ColumnRef
 		var otherOwner string
 		switch {
-		case strings.EqualFold(lo, qual) && !strings.EqualFold(ro, qual):
+		case lo == qual && ro != qual:
 			inner, other, otherOwner = l, r, ro
-		case strings.EqualFold(ro, qual) && !strings.EqualFold(lo, qual):
+		case ro == qual && lo != qual:
 			inner, other, otherOwner = r, l, lo
 		default:
 			continue
@@ -169,7 +168,7 @@ func leftJoinIsRemovable(s *parser.SelectStmt, ci, k int, j parser.JoinExpr, tab
 		return false
 	}
 	unique := false
-	for _, key := range uniqueKeyColumnSets(cat, tbl) {
+	for _, key := range provenUniqueKeys(cat, tbl, !b.Only && hasInheritanceChildren(cat, tbl)) {
 		if columnsCover(bCols, key) {
 			unique = true
 			break
@@ -191,11 +190,11 @@ func leftJoinIsRemovable(s *parser.SelectStmt, ci, k int, j parser.JoinExpr, tab
 	if !ok {
 		return false
 	}
-	if needed[neededUnqualKey(qual)] || needed[strings.ToLower(qual)] {
+	if needed[neededUnqualKey(qual)] || needed[qual] {
 		return false
 	}
 	for _, col := range tbl.Columns {
-		if neededColumnNamedFor(needed, qual, strings.ToLower(col.Name)) || neededColumnNamedFor(needed, qual, col.Name) {
+		if neededColumnNamedFor(needed, qual, col.Name) || neededColumnNamedFor(needed, qual, col.Name) {
 			return false
 		}
 	}

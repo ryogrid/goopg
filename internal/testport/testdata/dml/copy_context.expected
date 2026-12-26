@@ -1,0 +1,519 @@
+-- the input functions run when a line is read; CONTEXT names the line and the column
+\set SHOW_CONTEXT always
+set datestyle = 'ISO, MDY';
+SET
+create schema s1; set search_path = s1;
+CREATE SCHEMA
+SET
+create domain pos as int check (value > 0); create type en as enum ('a','b'); create type co as (a int, b float8);
+CREATE DOMAIN
+CREATE TYPE
+CREATE TYPE
+create table t (a int, f float8, u uuid, p pos, e en, n numeric(3,1), c co, ar int[], d date);
+CREATE TABLE
+copy t(a) from stdin;
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  COPY t, line 1, column a: "x"
+copy t(f) from stdin;
+ERROR:  invalid input syntax for type double precision: "abc"
+CONTEXT:  COPY t, line 2, column f: "abc"
+copy t(u) from stdin;
+ERROR:  invalid input syntax for type uuid: "abc"
+CONTEXT:  COPY t, line 1, column u: "abc"
+copy t(p) from stdin;
+ERROR:  value for domain pos violates check constraint "pos_check"
+CONTEXT:  COPY t, line 2, column p: "-1"
+copy t(p) from stdin csv;
+ERROR:  invalid input syntax for type integer: "q"
+CONTEXT:  COPY t, line 1, column p: "q"
+copy t(e) from stdin;
+ERROR:  invalid input value for enum en: "c"
+CONTEXT:  COPY t, line 1, column e: "c"
+copy t(n) from stdin;
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 3, scale 1 must round to an absolute value less than 10^2.
+CONTEXT:  COPY t, line 1, column n: "1000"
+copy t(c) from stdin;
+ERROR:  invalid input syntax for type double precision: "x"
+CONTEXT:  COPY t, line 1, column c: "(1,x)"
+copy t(ar) from stdin;
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  COPY t, line 1, column ar: "{1,x}"
+copy t(d) from stdin;
+ERROR:  date/time field value out of range: "2020-13-45"
+HINT:  Perhaps you need a different "DateStyle" setting.
+CONTEXT:  COPY t, line 1, column d: "2020-13-45"
+copy t(a, f) from stdin;
+ERROR:  missing data for column "f"
+CONTEXT:  COPY t, line 1: "1"
+copy t(a, f) from stdin;
+ERROR:  extra data after last expected column
+CONTEXT:  COPY t, line 1: "1	2	3"
+copy t(a) from stdin;
+ERROR:  invalid input syntax for type integer: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+CONTEXT:  COPY t, line 1, column a: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..."
+copy t(a) from stdin csv;
+ERROR:  unterminated CSV quoted field
+CONTEXT:  COPY t, line 1: ""1
+"
+create table k (a int primary key check (a < 100), b text not null);
+CREATE TABLE
+copy k from stdin;
+ERROR:  new row for relation "k" violates check constraint "k_a_check"
+DETAIL:  Failing row contains (200, y).
+CONTEXT:  COPY k, line 2: "200	y"
+copy k from stdin;
+ERROR:  null value in column "b" of relation "k" violates not-null constraint
+DETAIL:  Failing row contains (2, null).
+CONTEXT:  COPY k, line 2: "2	\N"
+copy k from stdin;
+ERROR:  duplicate key value violates unique constraint "k_pkey"
+DETAIL:  Key (a)=(1) already exists.
+CONTEXT:  COPY k, line 3
+copy k(a) from stdin;
+ERROR:  null value in column "b" of relation "k" violates not-null constraint
+DETAIL:  Failing row contains (1, null).
+CONTEXT:  COPY k, line 1: "1"
+create function tn() returns trigger language plpgsql as $$ begin raise notice '% % % %', tg_when, tg_level, tg_op, case when tg_level = 'ROW' then new.a end; if tg_level = 'ROW' and new.a = 7 then raise exception 'seven'; end if; return new; end $$;
+CREATE FUNCTION
+create trigger bs before insert on k for each statement execute function tn();
+CREATE TRIGGER
+create trigger asx after insert on k for each statement execute function tn();
+CREATE TRIGGER
+copy k from stdin;
+NOTICE:  BEFORE STATEMENT INSERT <NULL>
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+NOTICE:  AFTER STATEMENT INSERT <NULL>
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+COPY 2
+copy k from stdin;
+NOTICE:  BEFORE STATEMENT INSERT <NULL>
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+ERROR:  invalid input syntax for type integer: "q"
+CONTEXT:  COPY k, line 1, column a: "q"
+create trigger br before insert on k for each row execute function tn();
+CREATE TRIGGER
+copy k from stdin;
+NOTICE:  BEFORE STATEMENT INSERT <NULL>
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+NOTICE:  BEFORE ROW INSERT 11
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+COPY k, line 1: "11	x"
+NOTICE:  BEFORE ROW INSERT 12
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+COPY k, line 2: "12	y"
+NOTICE:  AFTER STATEMENT INSERT <NULL>
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+COPY 2
+copy k from stdin;
+NOTICE:  BEFORE STATEMENT INSERT <NULL>
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+NOTICE:  BEFORE ROW INSERT 11
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+COPY k, line 1: "11	x"
+ERROR:  duplicate key value violates unique constraint "k_pkey"
+DETAIL:  Key (a)=(11) already exists.
+CONTEXT:  COPY k, line 1: "11	x"
+copy k from stdin;
+NOTICE:  BEFORE STATEMENT INSERT <NULL>
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+NOTICE:  BEFORE ROW INSERT 7
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+COPY k, line 1: "7	x"
+ERROR:  seven
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+COPY k, line 1: "7	x"
+drop trigger br on k; create trigger ar after insert on k for each row execute function tn();
+DROP TRIGGER
+CREATE TRIGGER
+copy k from stdin;
+NOTICE:  BEFORE STATEMENT INSERT <NULL>
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+NOTICE:  AFTER ROW INSERT 21
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+NOTICE:  AFTER ROW INSERT 22
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+NOTICE:  AFTER STATEMENT INSERT <NULL>
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+COPY 2
+copy k from stdin;
+NOTICE:  BEFORE STATEMENT INSERT <NULL>
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+NOTICE:  AFTER ROW INSERT 7
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+ERROR:  seven
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+create table pt (a int, b text) partition by list (a); create table pt1 partition of pt for values in (1); create table pt2 partition of pt for values in (2);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create trigger br before insert on pt2 for each row execute function tn();
+CREATE TRIGGER
+copy pt from stdin;
+NOTICE:  BEFORE ROW INSERT 2
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+COPY pt, line 2: "2	y"
+ERROR:  no partition of relation "pt" found for row
+DETAIL:  Partition key of the failing row contains (a) = (3).
+CONTEXT:  COPY pt, line 3: "3	z"
+copy t(a) from stdin (on_error ignore, log_verbosity verbose);
+NOTICE:  skipping row due to data type incompatibility at line 1 for column "a": "x"
+CONTEXT:  COPY t
+NOTICE:  skipping row due to data type incompatibility at line 3 for column "a": "y"
+CONTEXT:  COPY t
+NOTICE:  2 rows were skipped due to data type incompatibility
+COPY 1
+copy t(a) from stdin (on_error ignore, reject_limit 1);
+ERROR:  skipped more than REJECT_LIMIT (1) rows due to data type incompatibility
+CONTEXT:  COPY t, line 2, column a: "y"
+copy k from stdin where a / 0 = 1;
+NOTICE:  BEFORE STATEMENT INSERT <NULL>
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+ERROR:  division by zero
+CONTEXT:  COPY k, line 1: "50	x"
+create table df (a int, b int default 1/(random()*0)::int); 
+CREATE TABLE
+copy df(a) from stdin;
+ERROR:  division by zero
+CONTEXT:  COPY df, line 1: "1"
+create function cpf() returns void language plpgsql as $$ begin copy k from '/nosuch'; end $$; select cpf();
+CREATE FUNCTION
+ERROR:  could not open file "/nosuch" for reading: No such file or directory
+HINT:  COPY FROM instructs the PostgreSQL server process to read a file. You may want a client-side facility such as psql's \copy.
+CONTEXT:  SQL statement "copy k from '/nosuch'"
+PL/pgSQL function cpf() line 1 at SQL statement
+copy k from stdin (format csv, header match);
+NOTICE:  BEFORE STATEMENT INSERT <NULL>
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+ERROR:  column name mismatch in header line field 2: got "c", expected "b"
+CONTEXT:  COPY k, line 1: "a,c"
+copy k from stdin;
+NOTICE:  BEFORE STATEMENT INSERT <NULL>
+CONTEXT:  PL/pgSQL function tn() line 1 at RAISE
+ERROR:  null value in column "a" of relation "k" violates not-null constraint
+DETAIL:  Failing row contains (null, x).
+CONTEXT:  COPY k, line 1: "\N	x"
+create table fk (a int references k); copy fk from stdin;
+CREATE TABLE
+ERROR:  insert or update on table "fk" violates foreign key constraint "fk_a_fkey"
+DETAIL:  Key (a)=(99) is not present in table "k".
+copy t(a, f) from stdin (delimiter ',');
+ERROR:  value "99999999999" is out of range for type integer
+CONTEXT:  COPY t, line 2, column a: "99999999999"
+copy t(a) from stdin csv;
+ERROR:  extra data after last expected column
+CONTEXT:  COPY t, line 1: ","
+copy t(a) from stdin csv;
+ERROR:  invalid input syntax for type integer: ""
+CONTEXT:  COPY t, line 1, column a: ""
+-- WHERE, CHECK, triggers and partitions see values of the column's type
+create schema s2; set search_path = s2;
+CREATE SCHEMA
+SET
+create table f1 (f float8 check (f < 9.5), g float4, u uuid, j jsonb, i inet, a int[], v varchar(3), c char(4), p point, m macaddr, b bytea, bt bit(3), o oid, h text[], js json, x xml);
+CREATE TABLE
+copy f1(f) from stdin;
+ERROR:  new row for relation "f1" violates check constraint "f1_f_check"
+DETAIL:  Failing row contains (10, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null).
+CONTEXT:  COPY f1, line 1: "10"
+copy f1(f) from stdin;
+ERROR:  new row for relation "f1" violates check constraint "f1_f_check"
+DETAIL:  Failing row contains (10, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null).
+CONTEXT:  COPY f1, line 1: "1e1"
+copy f1(f,g) from stdin;
+ERROR:  new row for relation "f1" violates check constraint "f1_f_check"
+DETAIL:  Failing row contains (NaN, 1, null, null, null, null, null, null, null, null, null, null, null, null, null, null).
+CONTEXT:  COPY f1, line 3: "nan	1"
+copy f1(f) from stdin where f > 2;
+ERROR:  new row for relation "f1" violates check constraint "f1_f_check"
+DETAIL:  Failing row contains (10, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null).
+CONTEXT:  COPY f1, line 1: "10"
+copy f1(g) from stdin where g > 2;
+COPY 2
+copy f1(g) from stdin where g = 100;
+COPY 1
+copy f1(u) from stdin where u = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
+COPY 2
+copy f1(j) from stdin where j = '{"a":1,"b":2}';
+COPY 1
+copy f1(i) from stdin where i = '10.0.0.1/32';
+COPY 1
+copy f1(a) from stdin where a = '{1,2}';
+COPY 2
+copy f1(v) from stdin where length(v) < 4;
+ERROR:  value too long for type character varying(3)
+CONTEXT:  COPY f1, line 1, column v: "abcd"
+copy f1(v) from stdin where length(v) < 4;
+COPY 1
+copy f1(c) from stdin where c = 'a';
+COPY 1
+copy f1(m) from stdin where m = '08:00:2b:01:02:03';
+COPY 1
+copy f1(b) from stdin where b = 'abc'::bytea;
+COPY 2
+copy f1(bt) from stdin;
+ERROR:  bit string length 4 does not match type bit(3)
+CONTEXT:  COPY f1, line 1, column bt: "1010"
+copy f1(p) from stdin where p[0] = 1;
+COPY 1
+copy f1(p) from stdin;
+ERROR:  invalid input syntax for type point: "1;2"
+CONTEXT:  COPY f1, line 1, column p: "1;2"
+copy f1(j) from stdin;
+ERROR:  invalid input syntax for type json
+DETAIL:  The input string ended unexpectedly.
+CONTEXT:  JSON data, line 1: {"a"
+COPY f1, line 1, column j: "{"a""
+copy f1(js) from stdin;
+ERROR:  invalid input syntax for type json
+DETAIL:  The input string ended unexpectedly.
+CONTEXT:  JSON data, line 1: {"a"
+COPY f1, line 1, column js: "{"a""
+copy f1(i) from stdin;
+ERROR:  invalid input syntax for type inet: "300.1.1.1"
+CONTEXT:  COPY f1, line 1, column i: "300.1.1.1"
+copy f1(m) from stdin;
+ERROR:  invalid input syntax for type macaddr: "zz"
+CONTEXT:  COPY f1, line 1, column m: "zz"
+copy f1(v) from stdin;
+ERROR:  value too long for type character varying(3)
+CONTEXT:  COPY f1, line 1, column v: "abcdef"
+copy f1(c) from stdin;
+ERROR:  value too long for type character(4)
+CONTEXT:  COPY f1, line 1, column c: "abcdef"
+copy f1(b) from stdin;
+ERROR:  invalid hexadecimal digit: "z"
+CONTEXT:  COPY f1, line 1, column b: "\xzz"
+copy f1(o) from stdin where o = 5;
+ERROR:  invalid input syntax for type oid: "x"
+CONTEXT:  COPY f1, line 2, column o: "x"
+copy f1(h) from stdin where h = '{a,b}';
+ERROR:  malformed array literal: "{a"
+DETAIL:  Unexpected end of input.
+CONTEXT:  COPY f1, line 2, column h: "{a"
+select f,g,u,j,i,a,v,c,p,m,b,bt,o,h from f1;
+ f |  g  |                  u                   |        j         |    i     |   a   |  v  |  c   |   p   |         m         |    b     | bt | o | h 
+---+-----+--------------------------------------+------------------+----------+-------+-----+------+-------+-------------------+----------+----+---+---
+   |  10 |                                      |                  |          |       |     |      |       |                   |          |    |   | 
+   | 100 |                                      |                  |          |       |     |      |       |                   |          |    |   | 
+   | 100 |                                      |                  |          |       |     |      |       |                   |          |    |   | 
+   |     | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 |                  |          |       |     |      |       |                   |          |    |   | 
+   |     | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 |                  |          |       |     |      |       |                   |          |    |   | 
+   |     |                                      | {"a": 1, "b": 2} |          |       |     |      |       |                   |          |    |   | 
+   |     |                                      |                  | 10.0.0.1 |       |     |      |       |                   |          |    |   | 
+   |     |                                      |                  |          | {1,2} |     |      |       |                   |          |    |   | 
+   |     |                                      |                  |          | {1,2} |     |      |       |                   |          |    |   | 
+   |     |                                      |                  |          |       | abc |      |       |                   |          |    |   | 
+   |     |                                      |                  |          |       |     | a    |       |                   |          |    |   | 
+   |     |                                      |                  |          |       |     |      |       | 08:00:2b:01:02:03 |          |    |   | 
+   |     |                                      |                  |          |       |     |      |       |                   | \x616263 |    |   | 
+   |     |                                      |                  |          |       |     |      |       |                   | \x616263 |    |   | 
+   |     |                                      |                  |          |       |     |      | (1,2) |                   |          |    |   | 
+(15 rows)
+
+create table fk (f float8 primary key, g uuid); copy fk from stdin;
+CREATE TABLE
+ERROR:  duplicate key value violates unique constraint "fk_pkey"
+DETAIL:  Key (f)=(1) already exists.
+CONTEXT:  COPY fk, line 2
+create table fp (f float8) partition by range (f); create table fp1 partition of fp for values from (0) to (9.5); create table fp2 partition of fp for values from (9.5) to (100); copy fp from stdin;
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+COPY 2
+select tableoid::regclass, * from fp;
+ tableoid | f  
+----------+----
+ fp1      |  5
+ fp2      | 10
+(2 rows)
+
+create function tf() returns trigger language plpgsql as $$ begin raise notice '% % %', new.f + 1, new.u, new.a; new.f := new.f * 2; return new; end $$;
+CREATE FUNCTION
+create trigger t before insert on f1 for each row execute function tf();
+CREATE TRIGGER
+copy f1(f, u, a) from stdin;
+NOTICE:  2.5 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 {1,2}
+CONTEXT:  PL/pgSQL function tf() line 1 at RAISE
+COPY f1, line 1: "1.50	A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11	{ 1 , 2 }"
+ERROR:  invalid input syntax for type double precision: "abc"
+CONTEXT:  COPY f1, line 2, column f: "abc"
+create table gn (f float8, g float8 generated always as (f * 2) stored, h boolean generated always as (f > 9.5) stored); copy gn(f) from stdin;
+CREATE TABLE
+COPY 1
+select * from gn;
+ f  | g  | h 
+----+----+---
+ 10 | 20 | t
+(1 row)
+
+-- line numbers, files, functions, binary
+create schema s3; set search_path = s3;
+CREATE SCHEMA
+SET
+create table t (a int, b text, d int default 5);
+CREATE TABLE
+copy t(a,b) from stdin csv;
+ERROR:  invalid input syntax for type integer: "q"
+CONTEXT:  COPY t, line 5, column a: "q"
+copy t(a,b) from stdin csv;
+ERROR:  invalid input syntax for type integer: "q"
+CONTEXT:  COPY t, line 5, column a: "q"
+copy t(a,b) from stdin (format csv, header);
+ERROR:  invalid input syntax for type integer: "q"
+CONTEXT:  COPY t, line 2, column a: "q"
+copy t(a,b) from stdin (format csv, header);
+ERROR:  unterminated CSV quoted field
+CONTEXT:  COPY t, line 4: "1,"x
+y
+"
+copy t(a,b) from stdin;
+ERROR:  invalid input syntax for type integer: "q"
+CONTEXT:  COPY t, line 2, column a: "q"
+copy t(a,b) from stdin (default '\D');
+ERROR:  unexpected default marker in COPY data
+DETAIL:  Column "a" has no default value.
+CONTEXT:  COPY t, line 1: "\D	x"
+copy t(a,d) from stdin (default '\D');
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  COPY t, line 2, column a: "x"
+copy t(a,b) from stdin (encoding 'LATIN1');
+ERROR:  invalid input syntax for type integer: "q"
+CONTEXT:  COPY t, line 2, column a: "q"
+copy t from '/nosuch/x'; copy t to 'rel'; copy t to '/nosuch/x'; copy t from '/tmp'; copy t to '/tmp'; copy t from 'rel';
+ERROR:  could not open file "/nosuch/x" for reading: No such file or directory
+HINT:  COPY FROM instructs the PostgreSQL server process to read a file. You may want a client-side facility such as psql's \copy.
+ERROR:  relative path not allowed for COPY to file
+ERROR:  could not open file "/nosuch/x" for writing: No such file or directory
+HINT:  COPY TO instructs the PostgreSQL server process to write a file. You may want a client-side facility such as psql's \copy.
+ERROR:  "/tmp" is a directory
+ERROR:  could not open file "/tmp" for writing: Is a directory
+ERROR:  could not open file "rel" for reading: No such file or directory
+HINT:  COPY FROM instructs the PostgreSQL server process to read a file. You may want a client-side facility such as psql's \copy.
+create function f1() returns text language plpgsql as $$ declare n int; begin copy t to '/tmp/goopg_copy_XX'; get diagnostics n = row_count; delete from t; copy t from '/tmp/goopg_copy_XX'; return n || ' ' || found; end $$;
+CREATE FUNCTION
+select f1(); select count(*) from t;
+   f1    
+---------
+ 0 false
+(1 row)
+
+ count 
+-------
+     0
+(1 row)
+
+create function f2() returns void language plpgsql as $$ begin copy t to stdout; end $$; select f2();
+CREATE FUNCTION
+ERROR:  cannot COPY to/from client in PL/pgSQL
+CONTEXT:  PL/pgSQL function f2() line 1 at SQL statement
+create function f3() returns void language plpgsql as $$ begin execute 'copy t from stdin'; end $$; select f3();
+CREATE FUNCTION
+ERROR:  cannot COPY to/from client in PL/pgSQL
+CONTEXT:  PL/pgSQL function f3() line 1 at EXECUTE
+create function f4() returns void language sql as $$ copy t to stdout $$;  select f4();
+CREATE FUNCTION
+ERROR:  cannot COPY to/from client in an SQL function
+CONTEXT:  SQL function "f4" statement 1
+create function f5() returns void language sql as $$ copy t(a) to '/tmp/goopg_copy_XY' $$;  select f5();
+CREATE FUNCTION
+ f5 
+----
+ 
+(1 row)
+
+create function f6() returns void language plpgsql as $$ begin copy t(b) from '/tmp/goopg_copy_XY'; copy t(d) from '/tmp/goopg_copy_XX';  end $$; select f6();
+CREATE FUNCTION
+ f6 
+----
+ 
+(1 row)
+
+do $$ begin copy (select 1/0) to '/tmp/goopg_copy_XZ'; end $$;
+ERROR:  division by zero
+CONTEXT:  SQL statement "copy (select 1/0) to '/tmp/goopg_copy_XZ'"
+PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ declare n int; begin execute 'copy (select generate_series(1,5)) to ''/tmp/goopg_copy_XZ'''; get diagnostics n = row_count; raise notice '%', n; end $$;
+NOTICE:  5
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+DO
+copy t(a) to '/tmp/goopg_copy_B' (format binary); copy t(b) from '/tmp/goopg_copy_B' (format binary); create table u (a uuid, b int, c text); copy u(a) from '/tmp/goopg_copy_B' (format binary); copy u(a, b) from '/tmp/goopg_copy_B' (format binary);
+COPY 0
+COPY 0
+CREATE TABLE
+COPY 0
+COPY 0
+create domain pos as int check (value > 100); create table dm (a pos, b pos not null default 101); copy dm(a) from '/tmp/goopg_copy_B' (format binary);
+CREATE DOMAIN
+CREATE TABLE
+COPY 0
+create table dd (a pos default 5, b int); copy dd(b) from stdin;
+CREATE TABLE
+ERROR:  value for domain pos violates check constraint "pos_check"
+CONTEXT:  COPY dd, line 1: "1"
+copy dd(a, b) from stdin (default 'D');
+ERROR:  value for domain pos violates check constraint "pos_check"
+CONTEXT:  COPY dd, line 2, column a: "D"
+copy dd(a,b) from stdin (on_error ignore);
+NOTICE:  2 rows were skipped due to data type incompatibility
+COPY 2
+select * from dd;
+  a  | b 
+-----+---
+     | 3
+ 201 | 4
+(2 rows)
+
+set datestyle = 'SQL, DMY'; create table dt (d date); copy dt from stdin csv;
+SET
+CREATE TABLE
+COPY 1
+select * from dt;
+     d      
+------------
+ 13/02/2020
+(1 row)
+
+\! rm -f /tmp/goopg_copy_XX /tmp/goopg_copy_XY /tmp/goopg_copy_XZ /tmp/goopg_copy_B
+reset datestyle;
+RESET
+create schema s4; set search_path = s4;
+CREATE SCHEMA
+SET
+create table a (f float8, g float4, h float8);
+CREATE TABLE
+copy a from stdin;
+ERROR:  "1e400" is out of range for type double precision
+CONTEXT:  COPY a, line 1, column f: "1e400"
+copy a from stdin;
+ERROR:  "1e40" is out of range for type real
+CONTEXT:  COPY a, line 1, column g: "1e40"
+copy a from stdin;
+ERROR:  "1e-60" is out of range for type real
+CONTEXT:  COPY a, line 1, column g: "1e-60"
+copy a from stdin;
+ERROR:  invalid input syntax for type real: "1_0.5"
+CONTEXT:  COPY a, line 2, column g: "1_0.5"
+copy a from stdin;
+ERROR:  invalid input syntax for type double precision: ""
+CONTEXT:  COPY a, line 3, column h: ""
+copy a from stdin;
+COPY 3
+copy a from stdin;
+COPY 1
+copy a from stdin;
+ERROR:  invalid input syntax for type double precision: "1x"
+CONTEXT:  COPY a, line 1, column h: "1x"
+select * from a; create unique index on a (f); copy a from stdin;
+           f           |       g       |    h     
+-----------------------+---------------+----------
+                   NaN |     -Infinity | Infinity
+ 9.007199254740992e+15 | 1.6777216e+07 |       -0
+                   0.5 |             5 |   1e-320
+                    31 |             1 |        1
+(4 rows)
+
+CREATE INDEX
+ERROR:  duplicate key value violates unique constraint "a_f_idx"
+DETAIL:  Key (f)=(0.5) already exists.
+CONTEXT:  COPY a, line 1

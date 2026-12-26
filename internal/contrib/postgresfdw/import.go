@@ -101,7 +101,7 @@ func (Routine) ImportForeignSchema(ctx *executor.Context, stmt *parser.ImportFor
 	if err != nil {
 		return nil, err
 	}
-	conn, err := GetConnectionFor(ctx, srv.OID, ctx.FdwUserOID("", false), false)
+	conn, err := GetConnectionFor(ctx, srv.OID, ctx.FdwUserOID(0, false), false)
 	if err != nil {
 		return nil, err
 	}

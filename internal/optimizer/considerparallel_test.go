@@ -58,7 +58,13 @@ func TestConsiderParallel_SetAndClearedByShape(t *testing.T) {
 	sys.Virtual = true
 
 	eq := &BinaryOp{Op: parser.OpEq, Left: cpCol(0), Right: &IntegerConst{Value: 1}}
-	call := func(name string) Expr { return &FuncCall{Name: name, Args: []Expr{cpCol(0)}} }
+	call := func(name string) Expr {
+		fc := &FuncCall{Name: name, Args: []Expr{cpCol(0)}}
+		for _, r := range cat.Routines().LookupByName(parser.ObjectName{Name: name}) {
+			fc.RoutineOID = r.OID
+		}
+		return fc
+	}
 
 	cases := []struct {
 		name string

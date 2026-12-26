@@ -67,7 +67,6 @@ package optimizer
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -97,7 +96,8 @@ type scanIdentity struct {
 	// for the same reason smallDim is: it is a property of the RELATION, so
 	// a leaf rebuilt as a different physical scan must not lose it.
 	uniqueKeys            [][]string
-	privilegeCheckRole    string
+	exprKeys              []exprKey
+	privilegeCheckRole    uint32
 	privilegeCheckRoleSet bool
 
 	// The `*SeqScan`-only fields (M0127-P5.5-d). Populated only when the leaf's
@@ -256,6 +256,9 @@ func absorbableLeafCond(n Node) (Node, Expr, bool) {
 func scanIdentityOf(n Node) *scanIdentity {
 	switch s := n.(type) {
 	case *SeqScan:
+		if s.TableSample != nil {
+			return nil // a sample is read only by its own scan (set_tablesample_rel_pathlist)
+		}
 		return &scanIdentity{
 			pos:                   s.Pos(),
 			table:                 s.Table,
@@ -264,6 +267,7 @@ func scanIdentityOf(n Node) *scanIdentity {
 			schema:                s.Output(),
 			smallDim:              s.SmallDim,
 			uniqueKeys:            s.UniqueKeys,
+			exprKeys:              s.exprKeys,
 			privilegeCheckRole:    s.PrivilegeCheckRole,
 			privilegeCheckRoleSet: s.PrivilegeCheckRoleSet,
 			estRelRows:            s.EstRelRows,
@@ -284,8 +288,10 @@ func scanIdentityOf(n Node) *scanIdentity {
 			schema:                s.Output(),
 			smallDim:              s.SmallDim,
 			uniqueKeys:            s.UniqueKeys,
+			exprKeys:              s.exprKeys,
 			privilegeCheckRole:    s.PrivilegeCheckRole,
 			privilegeCheckRoleSet: s.PrivilegeCheckRoleSet,
+			lockParentOID:         s.LockParentOID,
 		}
 	case *ForeignScan:
 		if s.Rels != nil {
@@ -597,6 +603,7 @@ func createIndexScanPlan(p *Path) Node {
 			Table:                 id.table,
 			Alias:                 id.alias,
 			RTID:                  id.rtid,
+			LockParentOID:         id.lockParentOID,
 			Index:                 p.IndexInfo,
 			Covered:               append([]catalog.Column(nil), p.IndexOnlyCovered...),
 			schema:                schema,
@@ -609,7 +616,7 @@ func createIndexScanPlan(p *Path) Node {
 			// column at the covered column of the same name.
 			cond, ok := CloneExprReplacingColumnRefs(ioPrefixNullCond, func(cr *ColumnRef) Expr {
 				for i, sc := range schema {
-					if strings.EqualFold(sc.Name, cr.Name) {
+					if sc.Name == cr.Name {
 						return &ColumnRef{pos: cr.pos, Index: i, Name: sc.Name, Type: sc.Type, SourceTableIdx: sc.SourceTableIdx}
 					}
 				}
@@ -734,12 +741,14 @@ func createIndexScanPlan(p *Path) Node {
 		Backward: p.IndexScanDir == BackwardScanDirection,
 		// The alias, the schema and the small-dimension answer are the leaf's,
 		// not re-derived — see the file header for what each one's loss costs.
-		Alias:      id.alias,
-		RTID:       id.rtid,
-		Index:      p.IndexInfo,
-		schema:     id.schema,
-		SmallDim:   id.smallDim,
-		UniqueKeys: id.uniqueKeys,
+		Alias:         id.alias,
+		RTID:          id.rtid,
+		LockParentOID: id.lockParentOID,
+		Index:         p.IndexInfo,
+		schema:        id.schema,
+		SmallDim:      id.smallDim,
+		UniqueKeys:    id.uniqueKeys,
+		exprKeys:      id.exprKeys,
 		// Carried although `mhj_input_rewrite`'s equivalent substitution does
 		// not: the check role is what a view-owner scan is authorised AS
 		// (M0122-0008), and a scan that loses it is checked against the wrong
@@ -838,11 +847,13 @@ func createRangeIndexScanPlan(p *Path, id *scanIdentity, rewrap scanLeafRewrap) 
 		Table:                 id.table,
 		Alias:                 id.alias,
 		RTID:                  id.rtid,
+		LockParentOID:         id.lockParentOID,
 		Index:                 p.IndexInfo,
 		Backward:              p.IndexScanDir == BackwardScanDirection,
 		schema:                id.schema,
 		SmallDim:              id.smallDim,
 		UniqueKeys:            id.uniqueKeys,
+		exprKeys:              id.exprKeys,
 		PrivilegeCheckRole:    id.privilegeCheckRole,
 		PrivilegeCheckRoleSet: id.privilegeCheckRoleSet,
 	}
@@ -1035,6 +1046,7 @@ func createSAOPIndexScanPlan(p *Path, id *scanIdentity, rewrap scanLeafRewrap) N
 		Table:                 id.table,
 		Alias:                 id.alias,
 		RTID:                  id.rtid,
+		LockParentOID:         id.lockParentOID,
 		Index:                 p.IndexInfo,
 		SAOPKeys:              append([]Expr(nil), c.saop...),
 		SAOPOp:                c.saopOp,
@@ -1047,6 +1059,7 @@ func createSAOPIndexScanPlan(p *Path, id *scanIdentity, rewrap scanLeafRewrap) N
 		schema:                id.schema,
 		SmallDim:              id.smallDim,
 		UniqueKeys:            id.uniqueKeys,
+		exprKeys:              id.exprKeys,
 		PrivilegeCheckRole:    id.privilegeCheckRole,
 		PrivilegeCheckRoleSet: id.privilegeCheckRoleSet,
 	}

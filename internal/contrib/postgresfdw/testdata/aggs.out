@@ -41,3 +41,19 @@ json_object_agg(t, c1)	-
 sum(random())	-
 count(e)	-
 count(1)	count(1) FROM "S 1"."T 1"
+rank('10'::varchar) WITHIN GROUP (ORDER BY v)	rank('10'::character varying) WITHIN GROUP (ORDER BY v ASC NULLS LAST) FROM "S 1"."T 1"
+rank('10') WITHIN GROUP (ORDER BY v)	rank('10'::character varying) WITHIN GROUP (ORDER BY v ASC NULLS LAST) FROM "S 1"."T 1"
+rank(5) WITHIN GROUP (ORDER BY c1)	rank(5) WITHIN GROUP (ORDER BY c1 ASC NULLS LAST) FROM "S 1"."T 1"
+rank(5, 2.5) WITHIN GROUP (ORDER BY c1, c2 DESC)	rank(5, 2.5) WITHIN GROUP (ORDER BY c1 ASC NULLS LAST, (c2) DESC NULLS FIRST) FROM "S 1"."T 1"
+rank(5, 'a', 7) WITHIN GROUP (ORDER BY c1, t, i8 NULLS FIRST)	rank(5, 'a'::text, 7::bigint) WITHIN GROUP (ORDER BY c1 ASC NULLS LAST, t ASC NULLS LAST, i8 ASC NULLS FIRST) FROM "S 1"."T 1"
+dense_rank(1) WITHIN GROUP (ORDER BY i2)	dense_rank(1) WITHIN GROUP (ORDER BY (i2) ASC NULLS LAST) FROM "S 1"."T 1"
+percent_rank(1.5) WITHIN GROUP (ORDER BY f8)	percent_rank(1.5::double precision) WITHIN GROUP (ORDER BY f8 ASC NULLS LAST) FROM "S 1"."T 1"
+cume_dist('a', 'b') WITHIN GROUP (ORDER BY t, tc)	cume_dist('a'::text, 'b'::text) WITHIN GROUP (ORDER BY t ASC NULLS LAST, tc ASC NULLS LAST) FROM "S 1"."T 1"
+rank('a' COLLATE "C") WITHIN GROUP (ORDER BY t)	rank('a'::text) WITHIN GROUP (ORDER BY (t) ASC NULLS LAST) FROM "S 1"."T 1"
+rank('a') WITHIN GROUP (ORDER BY tc)	rank('a'::text) WITHIN GROUP (ORDER BY tc ASC NULLS LAST) FROM "S 1"."T 1"
+rank(1) WITHIN GROUP (ORDER BY c1) FILTER (WHERE c2 > 1)	rank(1) WITHIN GROUP (ORDER BY c1 ASC NULLS LAST) FILTER (WHERE (c2 > 1)) FROM "S 1"."T 1"
+percentile_cont(ARRAY[0.1, 0.9]) WITHIN GROUP (ORDER BY c1)	percentile_cont('{0.1,0.9}'::double precision[]) WITHIN GROUP (ORDER BY (c1) ASC NULLS LAST) FROM "S 1"."T 1"
+percentile_cont(ARRAY[0.1, 0.9]) WITHIN GROUP (ORDER BY iv)	percentile_cont('{0.1,0.9}'::double precision[]) WITHIN GROUP (ORDER BY iv ASC NULLS LAST) FROM "S 1"."T 1"
+least_ext(c1)	public.least_ext(VARIADIC ARRAY[c1]) FROM "S 1"."T 1"
+least_ext(c1, c2, 3)	public.least_ext(VARIADIC ARRAY[c1, c2, 3]) FROM "S 1"."T 1"
+least_local(c1)	-

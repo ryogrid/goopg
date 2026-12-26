@@ -199,27 +199,6 @@ func (o *transactionOp) execCommit() error {
 		}
 		return ssiErr
 	}
-	// M0118-0008: apply DROP INDEX removals deferred to COMMIT (the index's
-	// pg_class row + lock were kept visible to other sessions until now). Must
-	// run BEFORE TxnMgr.Commit so the drop WAL precedes the commit record and
-	// the pg_class xmax stamp uses the still-live XID.
-	if sess, isBas := o.ctx.Session.(*BasicSession); isBas {
-		ApplyPendingIndexDrops(o.ctx, sess)
-		// M0118-0008: register ATTACH PARTITION deferred to COMMIT (the new
-		// partition was invisible to other sessions until now).
-		ApplyPendingPartitionAttaches(o.ctx, sess)
-		// M0118-0008: apply ALTER TABLE {NO} INHERIT deferred to COMMIT (the
-		// inheritance link change was invisible to other sessions until now).
-		ApplyPendingInheritanceChanges(o.ctx, sess)
-		// M0118-0008 (alter-table-4 perm 3): apply DROP TABLE removals deferred to
-		// COMMIT (the table's catalog row + the dropper's AccessExclusiveLock were
-		// kept visible to other sessions until now).
-		ApplyPendingTableDrops(o.ctx, sess)
-		// M0118-0009 (`stats`): apply DROP FUNCTION removals deferred to COMMIT
-		// (the routine + its cumulative function-stats were kept visible/callable
-		// to other sessions until now).
-		ApplyDeferredRoutineDrops(o.ctx, sess)
-	}
 	if err := o.ctx.CommitTransaction(tx); err != nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
@@ -248,11 +227,6 @@ func (o *transactionOp) execCommit() error {
 	o.ctx.Session.EndExplicitTransaction()
 	if o.ctx.EndLocalTransaction != nil {
 		o.ctx.EndLocalTransaction(true)
-	}
-	// Clear pending truncate/sequence undos — they're committed.
-	if sess, isBas := o.ctx.Session.(*BasicSession); isBas {
-		sess.TakePendingTruncates()
-		sess.TakePendingSeqRestores()
 	}
 	globalRelLockMgr.ReleaseSession(o.ctx.Session)
 	o.clearCtxTransaction()
@@ -294,20 +268,6 @@ func (o *transactionOp) execRollback() error {
 		o.ctx.XactCallbacks.AbortSubs(sess.NestLevel(), 2)
 		// Undo DDL creates, TRUNCATE page snapshots, and RESTART IDENTITY.
 		ProcessRollbackUndos(o.ctx, sess)
-		// M0118-0009 (`stats`): discard DROP FUNCTION/PROCEDURE drops deferred to COMMIT —
-		// the routines were never removed from the registry (kept visible until
-		// commit), so ROLLBACK only needs to drop the deferred entries.
-		sess.TakeDeferredRoutineDrops()
-		// fk-partitioned-1 (design 0118-0120): a deferred ATTACH PARTITION never
-		// registers on ROLLBACK, so drop any in-flight-attach FK markers it set
-		// (the partition stays unattached; a concurrent DELETE must not keep
-		// waiting on this aborted attach — IsXIDActive already guards that, but
-		// clear the markers eagerly to keep the map bounded).
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			for _, a := range sess.TakePendingPartitionAttaches() {
-				im.ClearPendingAttachXID(a.ChildOID)
-			}
-		}
 	}
 	if err := o.ctx.TxnMgr.Rollback(tx); err != nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
@@ -365,18 +325,6 @@ func rollbackDDLCreate(ctx *Context, entry DDLUndoEntry) {
 	}
 	if entry.IsIndex {
 		_ = ctx.Catalog.DropIndex(entry.Name, dbOid)
-	} else if entry.ShadowedTable != nil {
-		// This CREATE recreated a name whose collision check was waived
-		// because it matched a same-transaction deferred DROP (M0134-0023):
-		// restore the table it displaced instead of leaving the slot empty —
-		// a bare DropTable here would lose the original already-committed
-		// table entirely. Mirrors the TempTableShadows restore precedent
-		// (restoreTempShadow / RegisterTable, operators_ddl.go).
-		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			im.RegisterTable(entry.ShadowedTable, dbOid)
-		} else {
-			_ = ctx.Catalog.DropTable(entry.Name, dbOid)
-		}
 	} else {
 		_ = ctx.Catalog.DropTable(entry.Name, dbOid)
 	}
@@ -405,8 +353,7 @@ func rollbackDDLCreate(ctx *Context, entry DDLUndoEntry) {
 
 // ProcessRollbackUndos runs all in-memory undo actions stored in sess:
 //  1. DDL creates (CREATE TABLE / CREATE INDEX) — remove from catalog + relfile
-//  2. TRUNCATE page snapshots — restore heap and index pages to pre-truncate state
-//  3. RESTART IDENTITY sequence counter restores
+//  2. RecordSavepointUndo, newest first
 //
 // Exported so dispatch.go's TxRollback shortcut path can call it with the
 // production-server Context (which has Pool set).  Must be called BEFORE
@@ -416,89 +363,7 @@ func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
 	for _, entry := range sess.TakePendingDDLCreates() {
 		rollbackDDLCreate(ctx, entry)
 	}
-	if ctx.Pool != nil {
-		// Newest first: a later snapshot of the same relation holds the
-		// rolled-back state an earlier one restores past. M0149-0105.
-		for _, entry := range sess.TakePendingTruncatesToDepth(0) {
-			restoreTruncateUndo(ctx, entry)
-		}
-	}
-	for _, sr := range sess.TakePendingSeqRestores() {
-		SetSequenceCurrentValue(sr.Name, sr.OldCurr, sr.OldCalled, sr.DBOid)
-		writeSequenceCounter(ctx, sr.Name, true)
-	}
-	// Restore catalog entries for any DROP TABLEs that happened inside savepoints.
-	// On full ROLLBACK these are all being undone (the top-level transaction aborts).
-	// M0097-0023. drop.Table is nil for an index-only entry (P0-E5/M0143-0008:
-	// ALTER TABLE DROP CONSTRAINT on an index-backed PRIMARY KEY/UNIQUE/EXCLUDE
-	// constraint) — RegisterTable would nil-deref on tbl.Name, so it is guarded.
-	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-		for _, drop := range sess.TakePendingDDLDrops() {
-			if drop.Table != nil {
-				im.RegisterTable(drop.Table, dbOid)
-			}
-			for _, idx := range drop.Indexes {
-				im.RestoreIndex(idx, dbOid)
-			}
-		}
-	}
-	// Restore *catalog.Index fields mutated in place by ALTER TABLE ADD
-	// CONSTRAINT ... {PRIMARY KEY|UNIQUE} USING INDEX (P0-E5/M0143-0008).
-	// A rename is undone first so the index-name maps agree with the
-	// restored Name before anything else reads them.
-	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		for _, e := range sess.TakePendingAlterIndexUndos() {
-			if e.Index.Name != e.OldName {
-				_ = im.RenameIndex(
-					parser.ObjectName{Schema: e.Index.Schema, Name: e.Index.Name},
-					parser.ObjectName{Schema: e.Index.Schema, Name: e.OldName},
-					e.DBOid)
-			}
-			e.Index.IsConstraint = e.IsConstraint
-			e.Index.Primary = e.Primary
-			e.Index.Deferrable = e.Deferrable
-			e.Index.InitiallyDeferred = e.InitiallyDeferred
-		}
-	}
-	// Restore NOT NULL state PRIMARY KEY synthesis mutated in place, on the
-	// ALTER's target table and any inheritance/partition child the cascade
-	// touched (P0-E5/M0143-0008).
-	// Restore relation statistics a pg_class UPDATE replaced, newest first so
-	// a relation updated twice ends at its pre-transaction Stats (M0146-0064).
-	relStats := sess.TakePendingRelStatsUndos()
-	for i := len(relStats) - 1; i >= 0; i-- {
-		relStats[i].Table.Stats = relStats[i].Stats
-	}
-	if len(relStats) > 0 && ctx.OnCommitDDL != nil {
-		ctx.OnCommitDDL() // plans cached under the rolled-back stats
-	}
-	for _, e := range sess.TakePendingNotNullUndos() {
-		for i, wasNotNull := range e.ColNotNull {
-			if i >= 0 && i < len(e.Table.Columns) {
-				e.Table.Columns[i].NotNull = wasNotNull
-			}
-		}
-		e.Table.NotNullConstraints = e.NotNullConstraints
-	}
-	// Restore CHECK/FOREIGN KEY/NOT NULL constraint state ALTER TABLE DROP
-	// CONSTRAINT mutated in place, on the dropped-from table and any
-	// inheritance/partition child the cascade touched (M0143-0008b).
-	for _, e := range sess.TakePendingDropConstraintUndos() {
-		e.Table.CheckConstraints = e.CheckConstraints
-		e.Table.NamedChecks = e.NamedChecks
-		e.Table.ForeignKeys = e.ForeignKeys
-		e.Table.NotNullConstraints = e.NotNullConstraints
-		for i, wasNotNull := range e.ColNotNull {
-			if i >= 0 && i < len(e.Table.Columns) {
-				e.Table.Columns[i].NotNull = wasNotNull
-			}
-		}
-	}
-	// Drop any ALTER TABLE {NO} INHERIT changes deferred to COMMIT — a ROLLBACK
-	// leaves the inheritance state untouched (and clears the catalog pending-change
-	// marks that bypass the plan cache). M0118-0008 (alter-table-4).
-	DiscardPendingInheritanceChanges(ctx, sess)
+
 	// The catalog changes and whatever else is keyed by savepoint depth, all
 	// of them. M0149-0006.
 	if sess.RunSavepointUndosToDepth(0) && ctx.OnCommitDDL != nil {
@@ -613,9 +478,7 @@ func (o *transactionOp) execRollbackTo() error {
 	return o.startSavepoint(sess)
 }
 
-// setTransactionOp applies a SET [LOCAL] TRANSACTION statement: the
-// isolation level and READ ONLY / READ WRITE (M0149-0009a); DEFERRABLE is
-// accepted by the parser but ignored here.
+// setTransactionOp applies a SET [LOCAL] TRANSACTION statement.
 type setTransactionOp struct {
 	stmt *parser.SetTransactionStmt
 	ctx  *Context
@@ -638,10 +501,18 @@ func (o *setTransactionOp) Next() (TupleSlot, error) {
 	if o.ctx == nil || o.ctx.Session == nil {
 		return nil, EOF
 	}
+	if o.ctx.RoutineDepth == 0 && o.ctx.InTransactionBlock != nil && !o.ctx.InTransactionBlock() {
+		o.ctx.AddWarningWithHint("25P01", "SET TRANSACTION can only be used in transaction blocks", "")
+	}
 	// READ ONLY / READ WRITE: transaction_read_only for the current block
 	// (check_transaction_read_only). M0149-0009a.
 	if o.stmt.ReadOnly || o.stmt.ReadWrite {
 		if err := setTransactionReadOnly(o.ctx, o.stmt.ReadOnly); err != nil {
+			return nil, err
+		}
+	}
+	if o.stmt.Deferrable || o.stmt.NotDeferrable {
+		if err := o.ctx.setDeferrable(o.stmt.Deferrable); err != nil {
 			return nil, err
 		}
 	}
@@ -652,10 +523,7 @@ func (o *setTransactionOp) Next() (TupleSlot, error) {
 	if err != nil {
 		return nil, &ExecError{Code: "0A000", Message: err.Error()}
 	}
-	if serr := o.ctx.Session.SetIsolationLevel(level); serr != nil {
-		return nil, &ExecError{Code: "0A000", Message: serr.Error()}
-	}
-	return nil, EOF
+	return nil, o.ctx.SetIsolation(level)
 }
 
 // setConstraintsOp applies a SET CONSTRAINTS { ALL | name [, ...] }
@@ -689,11 +557,7 @@ func (o *setConstraintsOp) Next() (TupleSlot, error) {
 	if !ok {
 		return nil, EOF
 	}
-	// Outside an explicit transaction block the surrounding single-statement
-	// transaction ends immediately, so the override has no lasting effect — PG
-	// treats this as a near no-op. Record nothing to avoid leaking state across
-	// autocommit statements.
-	if !sess.InExplicitTransaction() {
+	if !o.ctx.defersChecks() {
 		return nil, EOF
 	}
 	if o.stmt.All {

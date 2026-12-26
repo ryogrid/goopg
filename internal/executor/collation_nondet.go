@@ -55,16 +55,13 @@ func rowMatchesKeyCollated(row, keyRow Row, colls []*collate.Collator) bool {
 		if i >= len(row) {
 			return false
 		}
-		if k.IsNull() {
-			continue
-		}
 		if i < len(colls) && colls[i] != nil && row[i].Kind == KindString && k.Kind == KindString {
 			if colls[i].CompareString(row[i].StringValue(), k.StringValue()) != 0 {
 				return false
 			}
 			continue
 		}
-		if !applyDatumEqual(row[i], k) {
+		if !applyColumnMatches(row[i], k) {
 			return false
 		}
 	}

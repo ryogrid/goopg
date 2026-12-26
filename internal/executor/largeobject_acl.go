@@ -11,8 +11,8 @@ import (
 // GRANT / REVOKE … ON LARGE OBJECT (M0149-0001h1a slice 3): a port of
 // aclchk.c's ExecGrant_Largeobject. A large object's ACL lives only in its
 // pg_largeobject_metadata row (lomacl) — large-object OIDs are chosen by the
-// user and may equal any other object's OID, so goopg's OID-keyed ACL store
-// cannot hold them. Each statement:
+// user and may equal any other object's OID, so goopg's ACL store
+// does not hold them. Each statement:
 //
 //  1. resolves the objects (42704 "large object %u does not exist"), then the
 //     grantees (42704 role), then the privileges (0LP01 "invalid privilege
@@ -37,9 +37,14 @@ const (
 // loParseACL parses lomacl text, or builds acldefault('L', owner).
 func loParseACL(im *catalog.InMemory, text string, owner uint32) ([]aclItem, error) {
 	if text == "" {
-		return []aclItem{{grantee: owner, grantor: owner, mode: loPrivAll}}, nil
+		return []aclItem{{Grantee: owner, Grantor: owner, Mode: loPrivAll}}, nil
 	}
 	return aclParseItems(im, text)
+}
+
+func largeObjectACLObject(im *catalog.InMemory, owner uint32, text string) (aclObject, error) {
+	items, err := loParseACL(im, text, owner)
+	return aclObject{owner: owner, acl: items, stored: true}, err
 }
 
 // execLargeObjectACLChange runs GRANT / REVOKE … ON LARGE OBJECT.
@@ -162,35 +167,11 @@ func loACLDatum(ctx *Context, aclText string) (Datum, error) {
 }
 
 // loDefaultACLText is get_user_default_acl(OBJECT_LARGEOBJECT, owner,
-// InvalidOid) (aclchk.c): the owner's global pg_default_acl entry for
-// LARGE OBJECTS, or "" (NULL lomacl) when there is none or it equals
-// acldefault('L', owner). goopg renders a global entry's implicit owner
-// item and grantors as "postgres" (DefaultACLText); for another owner those
-// are re-pointed at the owner, as SetDefaultACL would have recorded them.
-func loDefaultACLText(im *catalog.InMemory, owner uint32) (string, error) {
-	if !im.HasDefaultACL(owner, 0, catalog.DefaultACLObjTypeLargeObject) {
-		return "", nil
-	}
-	text := im.DefaultACLText(im.DefaultACLOID(owner, 0, catalog.DefaultACLObjTypeLargeObject), catalog.DefaultACLObjTypeLargeObject)
-	if text == "" {
-		return "", nil
-	}
-	items, err := loParseACL(im, text, owner)
-	if err != nil {
+// InvalidOid) as text; "" is a NULL lomacl.
+func loDefaultACLText(ctx *Context, im *catalog.InMemory, owner uint32) (string, error) {
+	items, ok, err := userDefaultACL(ctx, im, catalog.DefaultACLObjTypeLargeObject, owner, 0)
+	if err != nil || !ok {
 		return "", err
-	}
-	if owner != 10 {
-		for i := range items {
-			if items[i].grantor == 10 {
-				items[i].grantor = owner
-			}
-			if items[i].grantee == 10 && i == 0 {
-				items[i].grantee = owner
-			}
-		}
-	}
-	if len(items) == 1 && items[0] == (aclItem{grantee: owner, grantor: owner, mode: loPrivAll}) {
-		return "", nil // equal to acldefault: the hardwired default (NULL)
 	}
 	return aclFormatItems(im, items), nil
 }
@@ -238,7 +219,7 @@ func (o *ddlOp) execAlterLargeObjectOwner(s *parser.AlterLargeObjectOwnerStmt) e
 		if role != owner && !im.HasPrivsOfRole(role, owner) {
 			return &ExecError{Code: "42501", Message: fmt.Sprintf("must be owner of large object %d", loid)}
 		}
-		if role != newOwner && !im.HasPrivsOfRole(role, newOwner) {
+		if !im.MemberCanSetRole(role, newOwner) {
 			return &ExecError{Code: "42501", Message: fmt.Sprintf("must be able to SET ROLE \"%s\"", im.RoleNameForOID(newOwner))}
 		}
 	}
@@ -248,27 +229,7 @@ func (o *ddlOp) execAlterLargeObjectOwner(s *parser.AlterLargeObjectOwnerStmt) e
 		if err != nil {
 			return err
 		}
-		var merged []aclItem
-		for _, it := range items {
-			if it.grantee == owner {
-				it.grantee = newOwner
-			}
-			if it.grantor == owner {
-				it.grantor = newOwner
-			}
-			dup := false
-			for i := range merged {
-				if merged[i].grantee == it.grantee && merged[i].grantor == it.grantor {
-					merged[i].mode |= it.mode
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				merged = append(merged, it)
-			}
-		}
-		newACL = aclFormatItems(im, merged)
+		newACL = aclFormatItems(im, catalog.ACLNewOwner(items, owner, newOwner))
 	}
 	return loRewriteMetadata(ctx, tbl, loid, newOwner, newACL)
 }

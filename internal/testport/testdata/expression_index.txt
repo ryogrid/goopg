@@ -1,0 +1,158 @@
+Index Scan using ei_a2 on ei  (cost=0.29..8.30 rows=1)
+  Index Cond: ((a * 2) = 20)
+10|10|Name10|2020-01-11|10
+Index Scan using ei_a2 on ei  (cost=0.29..8.30 rows=1)
+  Index Cond: ((a * 2) = 20)
+Index Scan using ei_a2 on ei  (cost=0.29..8.30 rows=1)
+  Index Cond: ((a * 2) = '20'::bigint)
+Index Scan using ei_a2 on ei  (cost=0.29..8.44 rows=9)
+  Index Cond: ((a * 2) < 20)
+9
+Index Scan using ei_a2 on ei  (cost=0.29..8.41 rows=6)
+  Index Cond: (((a * 2) >= 10) AND ((a * 2) <= 20))
+6|45
+Index Scan using ei_a2 on ei  (cost=0.29..16.92 rows=3)
+  Index Cond: ((a * 2) = ANY ('{10,20,31}'::integer[]))
+5
+10
+Index Scan using ei_a2 on ei  (cost=0.29..12.61 rows=2)
+  Index Cond: ((a * 2) = ANY ('{10,20}'::integer[]))
+5
+10
+Index Scan using ei_a2 on ei  (cost=0.29..8.31 rows=1)
+  Index Cond: ((a * 2) = 10)
+  Filter: (b = 5)
+5
+Index Scan using ei_low on ei  (cost=0.29..8.31 rows=1)
+  Index Cond: ((lower((t)::text) = 'name5'::text) AND (a = 5))
+5|5|Name5|2020-01-06|5
+Index Scan using ei_low on ei  (cost=0.29..12.33 rows=2)
+  Index Cond: ((lower((t)::text) = 'name5'::text) AND (a > 19000))
+19005|5|Name5|2020-04-15|5
+19505|5|Name5|2020-01-06|25
+Index Scan using ei_low on ei  (cost=0.29..24.65 rows=4)
+  Index Cond: ((lower((t)::text) = ANY ('{name5,name6}'::text[])) AND (a > 19000))
+19005
+19006
+19505
+19506
+Index Scan using ei_ba on ei  (cost=0.29..8.31 rows=1)
+  Index Cond: ((b = 7) AND ((a % 1000) = 107))
+107
+1107
+2107
+3107
+4107
+5107
+6107
+7107
+8107
+9107
+10107
+11107
+12107
+13107
+14107
+15107
+16107
+17107
+18107
+19107
+Index Scan using ei_ba on ei  (cost=0.29..8.31 rows=1)
+  Index Cond: ((b = 7) AND ((a % 1000) = 107) AND ((n + '1'::numeric) IS NULL))
+20
+0
+Index Scan using ei_part on ei
+  Index Cond: (abs((a - 1000)) = 5)
+1005
+Seq Scan on ei  (cost=0.00..493.00 rows=100)
+  Filter: (abs((a - 1000)) = 5)
+Index Scan using ei_part2 on ei
+  Index Cond: ((a + 1) = 70)
+  Filter: ((a * 2) > 120)
+69
+Seq Scan on ei  (cost=0.00..443.00 rows=100)
+  Filter: ((a + 1) = 70)
+Index Scan using ei_bool on ei  (cost=0.29..8.37 rows=100)
+  Index Cond: (((a % 5000) = 3) = true)
+3
+5003
+10003
+15003
+19996
+4
+Index Scan using ei_nn on ei  (cost=0.29..77.29 rows=2000)
+  Index Cond: (NULLIF(a, ((a / 10) * 10)) IS NULL)
+2000
+90
+Index Scan using ei_desc on ei  (cost=0.29..8.53 rows=14)
+  Index Cond: ((a * 7) > 139900)
+15
+Index Scan using ei_a2 on ei  (cost=0.29..8.77 rows=24)
+  Index Cond: ((a * 2) < 50)
+Index Scan Backward using ei_a2 on ei  (cost=0.29..8.77 rows=24)
+  Index Cond: ((a * 2) < 50)
+Index Scan using ei_low on ei  (cost=0.29..148.98 rows=40)
+  Index Cond: (lower((t)::text) = 'name5'::text)
+Index Scan using ei_a2 on public.ei
+  Output: a
+  Index Cond: ((ei.a * 2) = 20)
+Index Scan using ei_low on public.ei x
+  Output: a
+  Index Cond: ((lower((x.t)::text) = 'name5'::text) AND (x.a = 5))
+Index Scan using ei_a2 on ei  (cost=0.29..8.30 rows=1)
+  Index Cond: ((a * 2) = 20)
+(0,10)|ei|10
+Index Scan using ei_a2 on ei  (cost=0.30..8.31 rows=1)
+  Index Cond: ((a * 2) = (InitPlan 1).col1)
+  InitPlan 1
+    ->  Result  (cost=0.00..0.01 rows=1)
+10
+Index Scan using ei_a2 on ei
+  Index Cond: ((a * 2) = $1)
+10
+LockRows  (cost=0.29..8.31 rows=1)
+  ->  Index Scan using ei_a2 on ei  (cost=0.29..8.30 rows=1)
+        Index Cond: ((a * 2) = 20)
+10
+Update on ei  (cost=0.29..8.31 rows=0)
+  ->  Index Scan using ei_a2 on ei  (cost=0.29..8.31 rows=1)
+        Index Cond: ((a * 2) = 20)
+10|11|Name10|2020-01-11|10
+30001|11|Name10|2020-01-11|10
+Delete on ei  (cost=0.29..8.30 rows=0)
+  ->  Index Scan using ei_a2 on ei  (cost=0.29..8.30 rows=1)
+        Index Cond: ((a * 2) = 60002)
+19999
+19991
+a * 3 = 21|true true 85ccc4a05523bda96e7ad4d742d0ac3b
+a * 3 < 9|true true 43d9c26bd299eb3b4efe3d8ce0920143
+a * 3 >= 57|true true a8ee2cd1d7d53db2ec2a0754b16d6370
+a * 3 IN (3, 6, 300)|true true f0d83cb653f64ae1d294df857bf2b5f9
+a * 3 IS NULL|true true c811c451519e01ef6f37ee4e70f375db
+a * 3 = 24 AND id > 300|true true 4059c3b157457bfe8425ea7d1d32034e
+a * 3 = 27 AND id = 601|true true b2f627fff19fda463cb386442eac2b3d
+lower(t) = 't601' AND k > 0|true true b2f627fff19fda463cb386442eac2b3d
+lower(t) = 'u1' AND k = 1|true true c4ca4238a0b923820dcc509a6f75849b
+lower(t) > 't8' AND k = 1|true true bf148e1486c49a59407d1514e3db31f2
+lower(t) IS NULL AND k = 1|true true aa68c75c4a77c87f97fb686b2f068676
+nullif(a, 5) IS NULL|true true 305dd0d093f2f30c387d9b4a1c46000c
+nullif(a, 5) IS NOT NULL|true true a90344adcee43f1c09bbeaa7e1cb72af
+nullif(a, 5) > 18|true true a8ee2cd1d7d53db2ec2a0754b16d6370
+nullif(a, 5) <= 1|true true 7b5cdfc70964de21864fd7eded89f0bb
+nullif(a, 5) = 6 AND t || '.' = 'T6.'|true true 1679091c5a880faf6fb5e6087eb1b2dc
+nullif(a, 5) IS NULL AND t || '.' = 'C2.'|true true fba9d88164f3e2d9109ee770223212a0
+nullif(a, 5) = 6 AND t || '.' IS NULL|true true none
+a * 3 = NULL|false true none
+a * 3 BETWEEN 20 AND 10|true true none
+20|19
+Append
+  ->  Index Scan using pt1_expr_lower_idx on pt1 pt_1
+        Index Cond: (((a * 2) = 50) AND (lower(t) = 'p25'::text))
+  ->  Index Scan using pt2_expr_lower_idx on pt2 pt_2
+        Index Cond: (((a * 2) = 50) AND (lower(t) = 'p25'::text))
+25|P25|2
+25|P25|2
+26|P26|1
+25|x|2
+25|x|2

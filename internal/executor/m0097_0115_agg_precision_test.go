@@ -65,12 +65,17 @@ func TestCompareRowStrings(t *testing.T) {
 	if cmp >= 0 {
 		t.Errorf("(abc,...) should be < (abd,...), got cmp=%d", cmp)
 	}
+
+	// record_cmp and array_cmp put NULL last.
+	if compareRowStrings("(1,)", "(1,2)") <= 0 || compareRowStrings("(,)", "(,)") != 0 || compareArrayStrings("{1,NULL}", "{1,2}") <= 0 {
+		t.Error("NULL should come last")
+	}
 }
 
 // TestIsFloat4TypeName verifies the type name helper.
 func TestIsFloat4TypeName(t *testing.T) {
-	yes := []string{"float4", "real", "FLOAT4", "Real"}
-	no := []string{"float8", "double precision", "numeric", "int4", "text", "float"}
+	yes := []string{"float4", "real"}
+	no := []string{"float8", "double precision", "numeric", "int4", "text", "float", "Real"}
 	for _, name := range yes {
 		if !isFloat4TypeName(name) {
 			t.Errorf("isFloat4TypeName(%q) = false, want true", name)

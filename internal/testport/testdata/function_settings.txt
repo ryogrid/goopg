@@ -1,0 +1,21 @@
+Index Scan using la_pkey on la
+  Index Cond: (id = 5)
+Seq Scan on la
+  Filter: (id = 5)
+Index Scan using la_pkey on la
+  Index Cond: (id = 5)
+Seq Scan on la
+  Filter: (id = 5)
+off
+Seq Scan on la
+  Filter: (id = 5)
+Index Scan using la_pkey on la
+  Index Cond: (id = 5)
+Seq Scan on la
+  Filter: (id = 5)
+Index Scan using la_pkey on la
+  Index Cond: (id = 5)
+Seq Scan on la
+  Filter: (id = 5)
+off500
+2503

@@ -3,15 +3,15 @@ package optimizer
 import (
 	"math"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// The join search declines FROM lists with a FULL join, and outer joins nested
-// in ways its leaf list cannot express. Their joins stay as written. This pass
-// then offers each of them to the foreign data wrapper, from the bottom up.
+// The join search declines some FROM lists, such as those with a LATERAL item
+// that is not flattened. Their joins stay as written. This pass
+// then offers each of them to the foreign data wrapper, from the bottom up. What
+// the search has planned stays: it can rely on the order of a foreign join.
 
 // foreignTree is a part of such a FROM list: a relation or a join.
 type foreignTree struct {
@@ -27,6 +27,12 @@ type foreignTree struct {
 	need *foreignNeed
 	// inner marks the relations of a subquery, whose plan is node.
 	inner bool
+	// searched says that node is a join of the query itself, which the join search
+	// has planned.
+	searched bool
+	// read are the coordinates that the query reads of a subquery, other than in
+	// the conditions of its joins; nil if that is not known.
+	read map[int]bool
 	// scan and quals are those of a foreign relation.
 	scan  *ForeignScan
 	quals []Expr
@@ -40,6 +46,9 @@ type foreignTree struct {
 // pushForeignJoinTrees replaces joins of unplanned foreign scans in the FROM
 // list n by foreign joins.
 func pushForeignJoinTrees(n Node, ctx *resolveContext, cat catalog.Catalog) (Node, error) {
+	if len(searchedTreePathkeys(n)) > 0 {
+		return n, nil
+	}
 	b, t, err := foreignTreeOf(n, ctx, cat, false)
 	if t == nil || err != nil {
 		return n, noteFdwError(cat, err)
@@ -69,13 +78,16 @@ func foreignTreeOf(n Node, ctx *resolveContext, cat catalog.Catalog, onlySubquer
 	if st := planStateOf(cat); st == nil || !st.foreignLeaves || ctx.foreignNeed == nil {
 		return nil, nil, nil
 	}
-	b := &foreignTreeBuilder{cat: cat, need: ctx.foreignNeed, rtLen: ctx.foreignRTLen}
+	b := &foreignTreeBuilder{cat: cat, need: ctx.foreignNeed, rtLen: ctx.foreignRTLen, bodies: ctx.foreignBodies}
 	t := b.build(n)
 	if t.join == nil || t.inner || b.opaque || onlySubqueries && (b.other || !b.subqueries) {
 		return nil, nil, nil
 	}
 	for _, scan := range b.scans {
 		scan.rtableLen = b.rtLen
+	}
+	if !b.need.namesRow(ctx.bindings) {
+		t.setRead(b.need, t.otherNames(ctx), t.checked())
 	}
 	return b, t, b.offer(t)
 }
@@ -89,7 +101,8 @@ type foreignTreeBuilder struct {
 	need         *foreignNeed
 	next, number int
 	rtLen        int
-	all          []*foreignTree // the joins
+	bodies       []foreignRTBody // of the subqueries that come next
+	all          []*foreignTree  // the joins
 	scans        []*ForeignScan
 	names        []string // of the columns of the query's relations
 	// subqueries and other tell whether there are subqueries of foreign tables,
@@ -179,27 +192,196 @@ func moveToCoords(list []Expr, coords []int) ([]Expr, bool) {
 
 func (b *foreignTreeBuilder) leaf(n Node) *foreignTree {
 	for _, col := range n.Output() {
-		b.names = append(b.names, strings.ToLower(col.Name))
+		b.names = append(b.names, col.Name)
 	}
 	if scan, quals := foreignLeafOf(n); scan != nil && len(scan.schema) > 0 {
 		b.scans = append(b.scans, scan)
+		if len(b.bodies) > 0 && scan.relIndex >= b.bodies[0].first && scan.relIndex <= b.bodies[0].last {
+			b.bodies = b.bodies[1:]
+		}
 		first := b.next
 		return &foreignTree{node: n, coords: b.newCoords(len(scan.schema)), first: first, scan: scan, quals: quals}
 	}
 	next, all, scans := b.next, len(b.all), len(b.scans)
+	var place *foreignRTBody
+	bodies := b.bodies
+	if len(b.bodies) > 0 {
+		place, b.bodies = &b.bodies[0], b.bodies[1:]
+	}
 	if t := b.subquery(n); t != nil && len(t.coords) == len(n.Output()) {
+		if slices.ContainsFunc(b.scans[scans:], func(s *ForeignScan) bool { return s.need.sameQuery(b.need) }) {
+			// A join of this query that the join search planned: it has its numbers.
+			b.bodies = bodies
+			t.node, t.inner, t.searched, b.subqueries = n, true, true, true
+			return t
+		}
 		// The scans are copies: node keeps its own.
 		top := 0
 		for _, scan := range b.scans[scans:] {
 			top = max(top, scan.rtableLen, scan.RTIndex)
-			scan.RTIndex += b.rtLen
 		}
-		b.rtLen += top
+		first := b.rtLen + 1
+		switch {
+		case place != nil && place.last == b.rtLen:
+			// It can have more entries, from sublinks that became joins.
+			first = place.first
+			b.rtLen = max(b.rtLen, first+top-1)
+		case place != nil && top <= place.last-place.first+1:
+			first = place.first
+		default:
+			b.rtLen += top
+		}
+		for _, scan := range b.scans[scans:] {
+			scan.RTIndex += first - 1
+		}
 		t.node, t.inner, b.subqueries = n, true, true
 		return t
 	}
 	b.next, b.all, b.scans, b.other = next, b.all[:all], b.scans[:scans], true
 	return &foreignTree{node: n, coords: b.newCoords(len(n.Output()))}
+}
+
+// otherNames are the names of the relations below t that are not subqueries.
+func (t *foreignTree) otherNames(ctx *resolveContext) map[string]bool {
+	names := map[string]bool{}
+	if len(ctx.pulledDerived) > 0 {
+		return names // its names can mean another relation there
+	}
+	for _, l := range t.leaves() {
+		if !l.inner && l.scan != nil && l.scan.need.sameQuery(t.need) {
+			names[l.scan.nameInQuery()] = true
+			if l.scan.needKey != "" {
+				names[l.scan.needKey] = true
+			}
+		}
+	}
+	return names
+}
+
+// checked are the references in the conditions of t and of all below it.
+func (t *foreignTree) checked() map[foreignRefPos]bool {
+	out := map[foreignRefPos]bool{}
+	var walk func(x *foreignTree)
+	walk = func(x *foreignTree) {
+		for _, e := range slices.Concat(x.on, x.where, x.quals) {
+			walkForeignExpr(e, func(e Expr) {
+				if cr, ok := e.(*ColumnRef); ok {
+					out[foreignRefPos{cr.Name, cr.Pos()}] = true
+				}
+			})
+		}
+		if x.join != nil {
+			walk(x.left)
+			walk(x.right)
+		}
+	}
+	walk(t)
+	return out
+}
+
+// setRead sets read of the subqueries below t.
+func (t *foreignTree) setRead(need *foreignNeed, others map[string]bool, checked map[foreignRefPos]bool) {
+	switch {
+	case t.inner:
+		t.read = need.readOf(t.node, t.coords, others, checked)
+	case t.join != nil:
+		t.left.setRead(need, others, checked)
+		t.right.setRead(need, others, checked)
+	}
+}
+
+// namesRow reports a reference to the row of one of the relations by its name.
+func (need *foreignNeed) namesRow(bindings []rangeBinding) bool {
+	reads := func(refs *foreignRefs) bool {
+		return slices.ContainsFunc(bindings, func(b rangeBinding) bool {
+			return b.table != nil && refs.cols[markedName(b.alias, b.table)][""]
+		})
+	}
+	return need != nil && (reads(&need.refs) ||
+		slices.ContainsFunc(need.conjuncts, func(c foreignConjunct) bool { return reads(&c.refs) }))
+}
+
+// readOf finds the columns of the subquery n that the query reads. others are the
+// names of other relations. A condition that is not among those checked in the tree
+// is one of a LATERAL item beside it, which reads the row of the tree.
+func (need *foreignNeed) readOf(n Node, coords []int, others map[string]bool, checked map[foreignRefPos]bool) map[int]bool {
+	if need == nil || need.all || need.rows || need.rowCopies {
+		return nil
+	}
+	refs := []*foreignRefs{&need.refs}
+	for i := range need.conjuncts {
+		c := &need.conjuncts[i]
+		if c.sublink || c.ambiguous || slices.ContainsFunc(c.refs.at, func(r foreignRefPos) bool { return !checked[r] }) {
+			refs = append(refs, &c.refs)
+		}
+	}
+	read := map[int]bool{}
+	for _, r := range refs {
+		if len(r.whole) > 0 {
+			return nil
+		}
+		for i, col := range n.Output() {
+			for qual := range r.cols[col.Name] {
+				if !others[qual] {
+					read[coords[i]] = true
+				}
+			}
+		}
+	}
+	return read
+}
+
+// dropUnread takes the columns out of c.Needed that only the select list of a
+// subquery below t reads.
+func (t *foreignTree) dropUnread(c *FdwRelContext, open []Expr) {
+	for _, e := range open {
+		if exprHasSublinkPlan(e) {
+			return
+		}
+	}
+	var inOpen map[int]bool
+	var walk func(x *foreignTree)
+	walk = func(x *foreignTree) {
+		if x == nil {
+			return
+		}
+		if !x.inner {
+			walk(x.left)
+			walk(x.right)
+			return
+		}
+		if x.read == nil {
+			return
+		}
+		if inOpen == nil {
+			inOpen = map[int]bool{}
+			for _, e := range open {
+				walkForeignExpr(e, func(x Expr) {
+					if cr, ok := x.(*ColumnRef); ok {
+						inOpen[cr.Index] = true
+					}
+				})
+			}
+		}
+		for _, scan := range x.leaves() {
+			for i := range scan.coords {
+				if coord := scan.first + i; !x.read[coord] && !inOpen[coord] {
+					if at := c.OutputColumn(coord); at >= 0 {
+						c.Needed[at] = false
+					}
+				}
+			}
+		}
+	}
+	walk(t)
+}
+
+// leaves are the relations below t.
+func (t *foreignTree) leaves() []*foreignTree {
+	if t.join == nil {
+		return []*foreignTree{t}
+	}
+	return append(t.left.leaves(), t.right.leaves()...)
 }
 
 // subquery takes the plan n of a simple subquery apart, which only has foreign
@@ -243,7 +425,14 @@ func (b *foreignTreeBuilder) subquery(n Node) *foreignTree {
 			return nil
 		}
 		if t.join == nil {
-			return nil // not a plan of a simple subquery
+			// An ON condition on the subquery alone.
+			for i, q := range quals {
+				if quals[i], ok = shiftColumns(q, -t.first); !ok {
+					return nil
+				}
+			}
+			t.quals = append(slices.Clone(t.quals), quals...)
+			return t
 		}
 		t.where = append(t.where, quals...)
 		return t
@@ -265,7 +454,7 @@ func (b *foreignTreeBuilder) subquery(n Node) *foreignTree {
 }
 
 func (b *foreignTreeBuilder) subqueryScan(scan *ForeignScan, quals []Expr) *foreignTree {
-	if scan.need == nil || scan.barrier || scan.member || scan.RowMark != 0 || len(scan.schema) == 0 {
+	if scan.need == nil || scan.need == b.need || scan.barrier || scan.member || scan.RowMark != 0 || len(scan.schema) == 0 {
 		return nil
 	}
 	cp := *scan
@@ -324,7 +513,9 @@ func (b *foreignTreeBuilder) planned(c *FdwRelContext, at map[int]int) *foreignT
 	}
 	ok = true
 	t.on, t.where = move(c.Join.On), move(c.Join.Filters)
-	if !ok || t.right.need != t.need {
+	// The inner side of a semi join is of another query (EXISTS), which reads
+	// nothing of it above the join.
+	if !ok || !t.right.need.sameQuery(t.need) && t.join.Type != JoinTypeSemi {
 		return nil
 	}
 	b.all = append(b.all, t)
@@ -375,13 +566,8 @@ func (b *foreignTreeBuilder) offer(t *foreignTree) error {
 
 func (b *foreignTreeBuilder) offerJoin(t *foreignTree) error {
 	x, left, right := t.join, t.left.ctx, t.right.ctx
-	if left == nil || right == nil || !sameForeignServer(left, right) || x.Lateral || x.NullAware {
+	if left == nil || right == nil || !sameForeignServer(left, right) || x.Lateral || x.NullAware || x.NoMatch {
 		return nil
-	}
-	for _, in := range []*foreignTree{t.left, t.right} {
-		if in.join != nil && len(in.join.UsingLeftCols) > 0 {
-			return nil // a merged column only exists above the join
-		}
 	}
 	j := &FdwJoin{Outer: left, Inner: right}
 	switch x.Type {
@@ -394,8 +580,8 @@ func (b *foreignTreeBuilder) offerJoin(t *foreignTree) error {
 	case JoinTypeFull:
 		j.Type = parser.JoinFull
 	case JoinTypeSemi:
-		// Those of unnestSubqueriesInPlan have conditions outside Predicate.
-		if t.need == b.need {
+		// Without a condition of its own it is not worth a query.
+		if t.need.sameQuery(b.need) {
 			return nil
 		}
 		j.Type = parser.JoinSemi
@@ -410,6 +596,7 @@ func (b *foreignTreeBuilder) offerJoin(t *foreignTree) error {
 	j.FilterImplied = make([]bool, len(j.Filters))
 
 	rel := newRelOptInfo(1, foreignTreeRows(x, left, right), 0)
+	j.OnSel = min(1, rel.Rows/max(1, left.Rel.Rows*right.Rel.Rows))
 	c := newForeignJoinContext(left.Env, rel, j)
 	b.number++
 	c.joinNumber = b.number
@@ -447,21 +634,8 @@ func (b *foreignTreeBuilder) offerJoin(t *foreignTree) error {
 		}
 	}
 	c.Needed = foreignNeedAbove(c, func(n *foreignNeed) []Expr { return done[n] }, open)
+	t.dropUnread(c, open)
 	rel.Width = c.NeededWidth()
-	if len(x.UsingLeftCols) > 0 {
-		// The left column stands for the merged one, which nothing below the
-		// projection above the join may read.
-		if len(t.where) > 0 {
-			return nil
-		}
-		for i, l := range x.UsingLeftCols {
-			for _, col := range []int{l, x.UsingRightCols[i]} {
-				if at := c.OutputColumn(t.coords[col]); at >= 0 {
-					c.Needed[at] = true
-				}
-			}
-		}
-	}
 	if err := r.GetForeignJoinPaths(c); err != nil {
 		return err
 	}
@@ -531,6 +705,9 @@ func (b *foreignTreeBuilder) finish(t *foreignTree) (Node, error) {
 	if t.join == nil {
 		return t.node, nil
 	}
+	if t.searched || t.inner && len(inputNodePathkeys(t.node)) > 0 {
+		return t.node, nil // with an order that is needed, or with its numbers
+	}
 	if t.cheaper() {
 		return t.pushed()
 	}
@@ -565,11 +742,7 @@ func (t *foreignTree) pushed() (Node, error) {
 		n = &Filter{pos: scan.pos, Child: n, Predicate: combineAnd(local), LeafLocal: true}
 		stampPlanCost(n, best)
 	}
-	merged := map[int]int{}
-	for i, l := range t.join.UsingLeftCols {
-		merged[l] = t.join.UsingRightCols[i]
-	}
-	same := len(merged) == 0 && len(t.coords) == len(scan.schema)
+	same := len(t.coords) == len(scan.schema)
 	for i := range t.coords {
 		same = same && t.coords[i] == t.ctx.column(i)
 	}
@@ -590,11 +763,7 @@ func (t *foreignTree) pushed() (Node, error) {
 		return &ColumnRef{pos: scan.pos, Index: at, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}
 	}
 	for i := range out {
-		e := column(i)
-		if r, ok := merged[i]; ok {
-			e = &FuncCall{pos: scan.pos, Name: "coalesce", Args: []Expr{e, column(r)}}
-		}
-		p.Targets = append(p.Targets, e)
+		p.Targets = append(p.Targets, column(i))
 	}
 	stampPlanCost(p, best)
 	return p, nil

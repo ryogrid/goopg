@@ -2,7 +2,7 @@ package optimizer
 
 import (
 	"reflect"
-	"strings"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -32,6 +32,8 @@ type ForeignScan struct {
 	// the end, for EXPLAIN.
 	RTIndex int
 	RTID    int32
+	// relIndex is that of its relation: a partition has a number of its own.
+	relIndex int
 	// rtableLen is the length of the query's range table.
 	rtableLen int
 	// EstRelRows is the number of rows the node returns.
@@ -42,6 +44,19 @@ type ForeignScan struct {
 	// an expression directly above the scan reads.
 	CtidColumn bool
 	NeedCtid   bool
+	// MarkCtid asks the server for the ctid too, which nothing reads: the row mark
+	// of an inheritance parent has it for all members if one is a local table.
+	MarkCtid bool
+	// foreignRoot says that the root of its inheritance tree is a foreign table.
+	foreignRoot bool
+	// localMembers says that the tree also has tables of this server.
+	localMembers bool
+	// TableoidColumn says that the output has a column tableoid, the last one.
+	TableoidColumn bool
+	// marker says that tableoid is only read to see whether there is a row, and Known
+	// has such columns of a join that has a row of the table in each of its own.
+	marker bool
+	Known  []KnownColumn
 	// RowMark is the strongest FOR UPDATE/SHARE clause on the table, or zero.
 	RowMark LockStrength
 	// Operation is what the scan does instead of reading if the wrapper runs an
@@ -52,7 +67,7 @@ type ForeignScan struct {
 	LockParentOID         uint32
 	SkipIfVanished        bool
 	InheritParentOID      uint32
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	// SkipPrivilegeCheck is for the target of an UPDATE or DELETE that reads
 	// none of its columns.
@@ -79,6 +94,8 @@ type ForeignScan struct {
 	// server applies the query's LIMIT too, and grouping is the node whose work it
 	// does in an upper relation.
 	ctx      *FdwRelContext
+	// sized is the base relation as its wrapper sized it.
+	sized *FdwRelContext
 	path     *Path
 	limited  bool
 	grouping *Aggregate
@@ -97,14 +114,26 @@ type ForeignScan struct {
 
 	// need is what the query reads from its FROM list; nil means every column.
 	need *foreignNeed
+	// needKey is the relationKey its columns have in need. The relation can get
+	// another number later, when its query is pulled up.
+	needKey string
+	// outputs is set in a simple subquery until the query around it is known.
+	outputs *subqueryOutputs
 	// target marks the table that an UPDATE or DELETE changes. Its row mark is
 	// for the server and does not make it return whole rows.
 	target bool
-	// joinsHere keeps the joins of such a table on this side.
-	joinsHere bool
+	// tree is set if it is a member of the target, and ownNeed is what the
+	// statement reads of the members before it changes them.
+	tree    *ModifyTree
+	ownNeed *foreignNeed
 	// member marks a member of an appendrel: the query names its columns
 	// through the parent, unless renamed says that an alias list intervenes.
 	member, renamed bool
+	// parentName is the name of that parent in the query.
+	parentName string
+	// ownColumns are the columns that the parent does not have: its star does not
+	// name them.
+	ownColumns []bool
 	// barrier keeps the conditions of a query apart from those of the view the
 	// scan is in (security_barrier).
 	barrier bool
@@ -164,6 +193,19 @@ func (n *ForeignScan) addCtidColumn(sourceIdx int16) {
 		SchemaColumn{Name: "ctid", Type: catalog.Type{Name: "tid"}, SourceTableIdx: sourceIdx})
 }
 
+// KnownColumn is an output column of a join that is always OID, and that the remote
+// query leaves out.
+type KnownColumn struct {
+	Column int
+	OID    uint32
+}
+
+func (n *ForeignScan) addTableoidColumn(sourceIdx int16) {
+	n.TableoidColumn = true
+	n.schema = append(n.schema[:len(n.schema):len(n.schema)],
+		SchemaColumn{Name: "tableoid", Type: catalog.Type{Name: "oid"}, SourceTableIdx: sourceIdx})
+}
+
 // HasForeignScan reports whether a plan reads or modifies a foreign table
 // anywhere.
 func HasForeignScan(root Node) bool {
@@ -178,11 +220,17 @@ func HasForeignScan(root Node) bool {
 
 // memberLeaf is tableLeaf for a member of an appendrel. Its output has to match
 // the other members', so ctid is not a column but stays with the row.
-func memberLeaf(cat catalog.Catalog, scan *SeqScan, rv parser.RangeVar, scope *rtableScope) (Node, error) {
+func memberLeaf(cat catalog.Catalog, scan *SeqScan, parent *catalog.Table, rv parser.RangeVar, scope *rtableScope) (Node, error) {
 	n, err := tableLeaf(cat, scan)
 	if fs, ok := n.(*ForeignScan); ok {
 		fs.NeedCtid = scope.foreignCtidWants(rv.Alias, rv.Name)
 		fs.member, fs.renamed = true, len(rv.Columns) > 0
+		for _, c := range scan.Table.Columns {
+			fs.ownColumns = append(fs.ownColumns, !slices.ContainsFunc(parent.Columns, func(p catalog.Column) bool { return p.Name == c.Name && !p.Dropped }))
+		}
+		if fs.parentName = rv.Alias; fs.parentName == "" {
+			fs.parentName = rv.Name
+		}
 		if st := planStateOf(cat); st != nil && len(st.lock.clauses) > 0 {
 			name := rv.Alias
 			if name == "" {
@@ -202,13 +250,42 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 		return func() {}
 	}
 	owner, set, barrier := st.viewOwner, st.viewOwnerSet, st.viewBarrier
+	inView := st.inView
+	restoreScope := hideStatementScope(cat)
+	restoreUsage, restoreWatch := ignoreSchemaUsage(cat), pauseWatch(cat)
+	st.inView = true
 	st.viewBarrier = barrier || view.SecurityBarrier
 	if view.SecurityInvokerSet && view.SecurityInvoker {
-		st.viewOwner, st.viewOwnerSet = "", false
+		st.viewOwner, st.viewOwnerSet = 0, false
 	} else {
 		st.viewOwner, st.viewOwnerSet = view.Owner, true
 	}
-	return func() { st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier }
+	return func() {
+		st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier
+		st.inView = inView
+		restoreScope()
+		restoreUsage()
+		restoreWatch()
+	}
+}
+
+// hideStatementScope hides the CTEs and columns of the statement until the
+// returned function is called. The query of a view was parsed alone, and a name
+// in it never means one of the statement that uses the view.
+func hideStatementScope(cat catalog.Catalog) func() {
+	st := planStateOf(cat)
+	if st == nil {
+		return func() {}
+	}
+	ctes, parent, analyzerScope := st.ctes, st.parent, st.analyzerOuterScope
+	st.ctes, st.parent, st.analyzerOuterScope = nil, nil, nil
+	// Each reference to a view has WITH queries of its own; the parsed query is shared.
+	declarations := st.declarations
+	st.declarations = nil
+	return func() {
+		st.ctes, st.parent, st.analyzerOuterScope = ctes, parent, analyzerScope
+		st.declarations = declarations
+	}
 }
 
 // HasForeignCtid reports whether rows under root can carry the identity of a
@@ -223,46 +300,42 @@ func HasForeignCtid(root Node) bool {
 	return found
 }
 
-// storedColumn is column i of the binding if the binding is a table.
-func (b *rangeBinding) storedColumn(i int) *catalog.Column {
-	if b.table == nil || b.table.OID == 0 || b.table.View != nil {
-		return nil
-	}
-	return &b.table.Columns[i]
-}
-
-// foreignViewAsDerivedItem returns `it` as the subquery the rewriter makes of a
-// view reference, if the view only reads foreign tables and can be pulled up.
-// The statement's conditions then reach the remote query, and it fetches only
-// the columns that are used. Other views are planned on their own.
-func foreignViewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr, *catalog.Table, bool) {
+// viewAsDerivedItem returns `it` as the subquery the rewriter makes of a view
+// reference, if the view can be pulled up. The statement's conditions then reach
+// the scans, the partitions and the remote queries of its tables, and a foreign
+// scan fetches only the columns that are used.
+func viewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr, *catalog.Table, bool) {
 	rv := it.Base
 	if cat == nil || !pullupPlainRelation(parser.RangeVar{Name: rv.Name, Subquery: rv.Subquery, TableFunc: rv.TableFunc,
 		TableSample: rv.TableSample, Lateral: rv.Lateral, GroupedJoinUnaliased: rv.GroupedJoinUnaliased}) || len(it.Joins) > 0 {
 		return it, nil, false
 	}
-	if rv.Schema == "" && plannedCTEsOf(cat)[strings.ToLower(rv.Name)] != nil {
+	if rv.Schema == "" && plannedCTEsOf(cat)[rv.Name] != nil {
 		return it, nil, false
 	}
 	view, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 	// The conditions of a security barrier come first, whatever their cost.
 	if !ok || view == nil || view.View == nil || view.IsMatView || view.SecurityBarrier ||
-		len(rv.Columns) > len(view.Columns) {
+		len(rv.Columns) > len(view.Columns) || planStateOf(cat).schemaOnlyPlan() && circularView(view, cat) {
 		return it, nil, false
 	}
-	foreign := func(b parser.RangeVar) bool {
-		if !pullupPlainRelation(b) || b.Schema == "" && plannedCTEsOf(cat)[strings.ToLower(b.Name)] != nil {
+	cat = ViewCatalog(cat, view)
+	if st := planStateOf(cat); st != nil {
+		st.prune.queries = true
+	}
+	known := func(b parser.RangeVar) bool {
+		if !pullupPlainRelation(b) || b.Schema == "" && plannedCTEsOf(cat)[b.Name] != nil {
 			return false
 		}
 		t, ok := cat.LookupTable(parser.ObjectName{Schema: b.Schema, Name: b.Name})
-		return ok && t != nil && t.ForeignServerName != ""
+		return ok && t != nil && (!t.Virtual || t.View != nil) && t.UnreadableRule == ""
 	}
 	for _, f := range view.View.FromExprs {
-		if !foreign(f.Base) {
+		if !known(f.Base) {
 			return it, nil, false
 		}
 		for _, j := range f.Joins {
-			if !foreign(j.Right) {
+			if !known(j.Right) {
 				return it, nil, false
 			}
 		}
@@ -272,9 +345,13 @@ func foreignViewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.F
 		return it, nil, false
 	}
 	out := it
-	out.Base = parser.RangeVar{Alias: rv.Alias, Subquery: view.View}
+	query := view.View
+	if rv.ViewBody != nil {
+		query = rv.ViewBody // with conditions that left WHERE
+	}
+	out.Base = parser.RangeVar{Alias: rv.Alias, Subquery: query}
 	if out.Base.Alias == "" {
-		out.Base.Alias = strings.ToLower(view.Name)
+		out.Base.Alias = view.Name
 	}
 	for i, c := range view.Columns {
 		name := c.Name

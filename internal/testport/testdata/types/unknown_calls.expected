@@ -1,0 +1,494 @@
+-- A call that no built-in function takes is refused by parse analysis, also over an
+-- empty table.
+create table g1(a int, b text, d date, t time, tz timetz, v interval, ts timestamp, tsz timestamptz, n numeric, x varchar(5), bo bool, by bytea, ar int[]);
+CREATE TABLE
+select lower(1);
+ERROR:  function lower(integer) does not exist
+LINE 1: select lower(1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select lower(a) from g1;
+ERROR:  function lower(integer) does not exist
+LINE 1: select lower(a) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select a + 'x'::text from g1;
+ERROR:  operator does not exist: integer + text
+LINE 1: select a + 'x'::text from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select a from g1 where a + b > 1;
+ERROR:  operator does not exist: integer + text
+LINE 1: select a from g1 where a + b > 1;
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select upper(1.5);
+ERROR:  function upper(numeric) does not exist
+LINE 1: select upper(1.5);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select length(5);
+ERROR:  function length(integer) does not exist
+LINE 1: select length(5);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select substr(5,1);
+ERROR:  function substr(integer, integer) does not exist
+LINE 1: select substr(5,1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select md5(5);
+ERROR:  function md5(integer) does not exist
+LINE 1: select md5(5);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select btrim(a) from g1;
+ERROR:  function btrim(integer) does not exist
+LINE 1: select btrim(a) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select initcap(a) from g1;
+ERROR:  function initcap(integer) does not exist
+LINE 1: select initcap(a) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select ascii(a), repeat(a,2) from g1;
+ERROR:  function ascii(integer) does not exist
+LINE 1: select ascii(a), repeat(a,2) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select reverse(a) from g1;
+ERROR:  function reverse(integer) does not exist
+LINE 1: select reverse(a) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select lpad(a, 3) from g1;
+ERROR:  function lpad(integer, integer) does not exist
+LINE 1: select lpad(a, 3) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select replace(a, 'x','y') from g1;
+ERROR:  function replace(integer, unknown, unknown) does not exist
+LINE 1: select replace(a, 'x','y') from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select split_part(a,'x',1) from g1;
+ERROR:  function split_part(integer, unknown, integer) does not exist
+LINE 1: select split_part(a,'x',1) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select a || a from g1;
+ERROR:  operator does not exist: integer || integer
+LINE 1: select a || a from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select abs(b) from g1;
+ERROR:  function abs(text) does not exist
+LINE 1: select abs(b) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select char_length(a) from g1;
+ERROR:  function char_length(integer) does not exist
+LINE 1: select char_length(a) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select date_trunc(a, now()) from g1;
+ERROR:  function date_trunc(integer, timestamp with time zone) does not exist
+LINE 1: select date_trunc(a, now()) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select extract(day from a) from g1;
+ERROR:  function pg_catalog.extract(unknown, integer) does not exist
+LINE 1: select extract(day from a) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select upper(a::text), lower(now()) from g1;
+ERROR:  function lower(timestamp with time zone) does not exist
+LINE 1: select upper(a::text), lower(now()) from g1;
+                               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select left(a, 2) from g1;
+ERROR:  function left(integer, integer) does not exist
+LINE 1: select left(a, 2) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select strpos(a,'1') from g1;
+ERROR:  function strpos(integer, unknown) does not exist
+LINE 1: select strpos(a,'1') from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select to_char(b,'9') from g1;
+ERROR:  function to_char(text, unknown) does not exist
+LINE 1: select to_char(b,'9') from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select translate(a,'1','2') from g1;
+ERROR:  function translate(integer, unknown, unknown) does not exist
+LINE 1: select translate(a,'1','2') from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select octet_length(a) from g1;
+ERROR:  function octet_length(integer) does not exist
+LINE 1: select octet_length(a) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select encode(b,'hex') from g1;
+ERROR:  function encode(text, unknown) does not exist
+LINE 1: select encode(b,'hex') from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select age(a) from g1;
+ERROR:  function age(integer) does not exist
+LINE 1: select age(a) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select starts_with(a,'1') from g1;
+ERROR:  function starts_with(integer, unknown) does not exist
+LINE 1: select starts_with(a,'1') from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select sqrt(b) from g1;
+ERROR:  function sqrt(text) does not exist
+LINE 1: select sqrt(b) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select nosuch(1,2);
+ERROR:  function nosuch(integer, integer) does not exist
+LINE 1: select nosuch(1,2);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select chr(b) from g1;
+ERROR:  function chr(text) does not exist
+LINE 1: select chr(b) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select quote_literal(a), concat(a), format('%s',a) from g1;
+ quote_literal | concat | format 
+---------------+--------+--------
+(0 rows)
+
+select sum(b) from g1;
+ERROR:  function sum(text) does not exist
+LINE 1: select sum(b) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select avg(b) from g1;
+ERROR:  function avg(text) does not exist
+LINE 1: select avg(b) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select max(a), min(b), count(b,a) from g1;
+ERROR:  function count(text, integer) does not exist
+LINE 1: select max(a), min(b), count(b,a) from g1;
+                               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select string_agg(a, ',') from g1;
+ERROR:  function string_agg(integer, unknown) does not exist
+LINE 1: select string_agg(a, ',') from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select bool_and(a) from g1;
+ERROR:  function bool_and(integer) does not exist
+LINE 1: select bool_and(a) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select array_length(a,1) from g1;
+ERROR:  function array_length(integer, integer) does not exist
+LINE 1: select array_length(a,1) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select cardinality(b) from g1;
+ERROR:  function cardinality(text) does not exist
+LINE 1: select cardinality(b) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select extract(day from d), extract(hour from t), extract(epoch from v), extract(epoch from ts), date_part('day', d), date_part('hour',ts), extract(day from '2020-01-01'::timestamp) from g1;
+ extract | extract | extract | extract | date_part | date_part | extract 
+---------+---------+---------+---------+-----------+-----------+---------
+(0 rows)
+
+select position('a' in b), position('a' in x), position(by in by), overlay(b placing 'x' from 1 for 2), overlay(by placing by from 1), substring(b from 1 for 2), substring(b from 'a'), substring(x, 2), substring(by from 2), substring(b similar 'a' escape '#') from g1;
+ position | position | position | overlay | overlay | substring | substring | substring | substring | substring 
+----------+----------+----------+---------+---------+-----------+-----------+-----------+-----------+-----------
+(0 rows)
+
+select extract(day from n) from g1;
+ERROR:  function pg_catalog.extract(unknown, numeric) does not exist
+LINE 1: select extract(day from n) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select extract(day from b) from g1;
+ERROR:  function pg_catalog.extract(unknown, text) does not exist
+LINE 1: select extract(day from b) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select extract(day from 'x');
+ERROR:  function pg_catalog.extract(unknown, unknown) is not unique
+LINE 1: select extract(day from 'x');
+               ^
+HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
+select date_part(b, 'x');
+ERROR:  column "b" does not exist
+LINE 1: select date_part(b, 'x');
+                         ^
+select a + b from g1;
+ERROR:  operator does not exist: integer + text
+LINE 1: select a + b from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select b * 2 from g1;
+ERROR:  operator does not exist: text * integer
+LINE 1: select b * 2 from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select bo + 1 from g1;
+ERROR:  operator does not exist: boolean + integer
+LINE 1: select bo + 1 from g1;
+                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select n % b from g1;
+ERROR:  operator does not exist: numeric % text
+LINE 1: select n % b from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select -b from g1;
+ERROR:  operator does not exist: - text
+LINE 1: select -b from g1;
+               ^
+HINT:  No operator matches the given name and argument type. You might need to add an explicit type cast.
+select by + by from g1;
+ERROR:  operator does not exist: bytea + bytea
+LINE 1: select by + by from g1;
+                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select ar + 1 from g1;
+ERROR:  operator does not exist: integer[] + integer
+LINE 1: select ar + 1 from g1;
+                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select b - b from g1;
+ERROR:  operator does not exist: text - text
+LINE 1: select b - b from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select d + d from g1;
+ERROR:  operator does not exist: date + date
+LINE 1: select d + d from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select ts + ts from g1;
+ERROR:  operator does not exist: timestamp without time zone + timestamp without time zone
+LINE 1: select ts + ts from g1;
+                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select d * 2 from g1;
+ERROR:  operator does not exist: date * integer
+LINE 1: select d * 2 from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select t - 5 from g1;
+ERROR:  operator does not exist: time without time zone - integer
+LINE 1: select t - 5 from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select v / v from g1;
+ERROR:  operator does not exist: interval / interval
+LINE 1: select v / v from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select sum(b) over () from g1;
+ERROR:  function sum(text) does not exist
+LINE 1: select sum(b) over () from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select avg(bo) over () from g1;
+ERROR:  function avg(boolean) does not exist
+LINE 1: select avg(bo) over () from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select sum(d) from g1;
+ERROR:  function sum(date) does not exist
+LINE 1: select sum(d) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select avg(d) from g1;
+ERROR:  function avg(date) does not exist
+LINE 1: select avg(d) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select sum(x) from g1;
+ERROR:  function sum(character varying) does not exist
+LINE 1: select sum(x) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select count(a,b) over () from g1;
+ERROR:  function count(integer, text) does not exist
+LINE 1: select count(a,b) over () from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select sum(a,a) from g1;
+ERROR:  function sum(integer, integer) does not exist
+LINE 1: select sum(a,a) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select sum() from g1;
+ERROR:  function sum() does not exist
+LINE 1: select sum() from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select count() from g1;
+ERROR:  count(*) must be used to call a parameterless aggregate function
+LINE 1: select count() from g1;
+               ^
+select stddev(b) from g1;
+ERROR:  function stddev(text) does not exist
+LINE 1: select stddev(b) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select corr(a,b) from g1;
+ERROR:  function corr(integer, text) does not exist
+LINE 1: select corr(a,b) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select bit_and(b) from g1;
+ERROR:  function bit_and(text) does not exist
+LINE 1: select bit_and(b) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select every(a) from g1;
+ERROR:  function every(integer) does not exist
+LINE 1: select every(a) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select min(bo) from g1;
+ERROR:  function min(boolean) does not exist
+LINE 1: select min(bo) from g1;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select max(ar), min(ar), min(by) from g1;
+ max | min | min 
+-----+-----+-----
+     |     | 
+(1 row)
+
+select array_agg(a), json_agg(b), jsonb_object_agg(b,a), string_agg(b, x), string_agg(x,','), string_agg(by,by) from g1;
+ array_agg | json_agg | jsonb_object_agg | string_agg | string_agg | string_agg 
+-----------+----------+------------------+------------+------------+------------
+           |          |                  |            |            | 
+(1 row)
+
+select percentile_cont(0.5) within group (order by b) from g1;
+ERROR:  function percentile_cont(numeric, text) does not exist
+LINE 1: select percentile_cont(0.5) within group (order by b) from g...
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select t+t from g1;
+ERROR:  operator is not unique: time without time zone + time without time zone
+LINE 1: select t+t from g1;
+                ^
+HINT:  Could not choose a best candidate operator. You might need to add explicit type casts.
+select tz+tz from g1;
+ERROR:  operator does not exist: time with time zone + time with time zone
+LINE 1: select tz+tz from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select t+tz from g1;
+ ?column? 
+----------
+(0 rows)
+
+select tz-tz from g1;
+ERROR:  operator does not exist: time with time zone - time with time zone
+LINE 1: select tz-tz from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select t-tz from g1;
+ERROR:  operator does not exist: time without time zone - time with time zone
+LINE 1: select t-tz from g1;
+                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select ts+ts from g1;
+ERROR:  operator does not exist: timestamp without time zone + timestamp without time zone
+LINE 1: select ts+ts from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select ts+tsz from g1;
+ERROR:  operator does not exist: timestamp without time zone + timestamp with time zone
+LINE 1: select ts+tsz from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select d+ts from g1;
+ERROR:  operator does not exist: date + timestamp without time zone
+LINE 1: select d+ts from g1;
+                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select t+ts from g1;
+ ?column? 
+----------
+(0 rows)
+
+select ts+tz from g1;
+ERROR:  operator does not exist: timestamp without time zone + time with time zone
+LINE 1: select ts+tz from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select ts-t from g1;
+ ?column? 
+----------
+(0 rows)
+
+select t-ts from g1;
+ERROR:  operator does not exist: time without time zone - timestamp without time zone
+LINE 1: select t-ts from g1;
+                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select t-d from g1;
+ERROR:  operator does not exist: time without time zone - date
+LINE 1: select t-d from g1;
+                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select tz+d from g1;
+ ?column? 
+----------
+(0 rows)
+
+select d+tz from g1;
+ ?column? 
+----------
+(0 rows)
+
+select t+d from g1;
+ ?column? 
+----------
+(0 rows)
+
+select d+t from g1;
+ ?column? 
+----------
+(0 rows)
+
+select ts-d from g1;
+ ?column? 
+----------
+(0 rows)
+
+select tz-d from g1;
+ERROR:  operator does not exist: time with time zone - date
+LINE 1: select tz-d from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select d-t from g1;
+ ?column? 
+----------
+(0 rows)
+
+select tsz-tz from g1;
+ERROR:  operator does not exist: timestamp with time zone - time with time zone
+LINE 1: select tsz-tz from g1;
+                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select tz-tsz from g1;
+ERROR:  operator does not exist: time with time zone - timestamp with time zone
+LINE 1: select tz-tsz from g1;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.

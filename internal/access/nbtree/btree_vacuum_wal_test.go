@@ -31,7 +31,7 @@ type capturedVacuumEmission struct {
 	checkErr error
 }
 
-func (c *captureLogBtreeVacuum) emit(rel storage.RelFileNode, blk storage.BlockNumber, prePage storage.Page, page storage.Page, deleted []uint16, updates []storage.BtreePostingUpdate) (storage.LSN, error) {
+func (c *captureLogBtreeVacuum) emit(rel storage.RelFileNode, blk storage.BlockNumber, prePage storage.Page, page storage.Page, deleted []uint16, updates []storage.BtreePostingUpdate, images ...storage.Page) (storage.LSN, error) {
 	// M0130-S11.5c: when VACUUM names deleted offsets, replaying them against
 	// the pre-vacuum page must reproduce the page it wrote — the same question
 	// wal.EncodeBtreeVacuumPG asks before choosing the incremental form. Doing
@@ -174,10 +174,12 @@ func TestVacuumIndexPagesEmitsUnlinkRecord(t *testing.T) {
 	}
 	var unlinkEmissions []unlinkCap
 	logUnlink := func(rel storage.RelFileNode, req storage.BtreeUnlinkPageRequest) (storage.LSN, error) {
+		// The page is the buffer itself, which changes after the call.
+		req.TargetPage = append(storage.Page(nil), req.TargetPage...)
 		unlinkEmissions = append(unlinkEmissions, unlinkCap{rel: rel, req: req})
 		return storage.LSN(1234), nil
 	}
-	logNewRoot := func(rel storage.RelFileNode, rootBlk storage.BlockNumber, rootPage storage.Page, leftChildBlk storage.BlockNumber, metaBlk storage.BlockNumber, metaPage storage.Page) (storage.LSN, error) {
+	logNewRoot := func(rel storage.RelFileNode, rootBlk storage.BlockNumber, rootPage storage.Page, leftChildBlk storage.BlockNumber, metaBlk storage.BlockNumber, metaPage storage.Page, images ...storage.Page) (storage.LSN, error) {
 		// We don't need to track new-root events for this test.
 		return storage.LSN(1234), nil
 	}

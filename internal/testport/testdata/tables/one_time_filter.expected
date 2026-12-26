@@ -1,0 +1,222 @@
+-- A condition without columns is a one-time filter in every member of an Append.
+\pset footer off
+create table p(a int, b int) partition by range(a); create table p1 partition of p for values from (0) to (10); create table p2(b int, a int); alter table p attach partition p2 for values from (10) to (20);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+ALTER TABLE
+insert into p select i, i from generate_series(0,19) i; create index on p(a); analyze p;
+INSERT 0 20
+CREATE INDEX
+ANALYZE
+create table i0(a int, b int); create table i1(c int) inherits (i0); insert into i0 values (1,1); insert into i1 values (2,2,2); create table t3(x int);
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1
+INSERT 0 1
+CREATE TABLE
+explain (costs off) select * from p where current_user = session_user;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Append
+   ->  Result
+         One-Time Filter: (CURRENT_USER = SESSION_USER)
+         ->  Seq Scan on p1 p_1
+   ->  Result
+         One-Time Filter: (CURRENT_USER = SESSION_USER)
+         ->  Seq Scan on p2 p_2
+
+explain (costs off) select * from p where a > 3 and current_user = session_user;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Append
+   ->  Result
+         One-Time Filter: (CURRENT_USER = SESSION_USER)
+         ->  Seq Scan on p1 p_1
+               Filter: (a > 3)
+   ->  Result
+         One-Time Filter: (CURRENT_USER = SESSION_USER)
+         ->  Seq Scan on p2 p_2
+               Filter: (a > 3)
+
+select count(*) from p where a > 3 and current_user = session_user;
+ count 
+-------
+    16
+
+explain (costs off) select * from i0 where current_user = session_user and exists (select 1 from t3);
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Append
+   InitPlan 1
+     ->  Seq Scan on t3
+   ->  Result
+         One-Time Filter: ((CURRENT_USER = SESSION_USER) AND (InitPlan 1).col1)
+         ->  Seq Scan on i0 i0_1
+   ->  Result
+         One-Time Filter: ((CURRENT_USER = SESSION_USER) AND (InitPlan 1).col1)
+         ->  Seq Scan on i1 i0_2
+
+select * from i0 where current_user = session_user and exists (select 1 from t3);
+ a | b 
+---+---
+
+explain (costs off) select * from i0 where not exists (select 1 from t3) and b = 2;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Append
+   InitPlan 1
+     ->  Seq Scan on t3
+   ->  Result
+         One-Time Filter: (NOT (InitPlan 1).col1)
+         ->  Seq Scan on i0 i0_1
+               Filter: (b = 2)
+   ->  Result
+         One-Time Filter: (NOT (InitPlan 1).col1)
+         ->  Seq Scan on i1 i0_2
+               Filter: (b = 2)
+
+select * from i0 where not exists (select 1 from t3) and b = 2;
+ a | b 
+---+---
+ 2 | 2
+
+explain (costs off) select * from (select * from i0 where b < 10 union all select a, b from p) s where current_user = session_user;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Append
+   ->  Result
+         One-Time Filter: (CURRENT_USER = SESSION_USER)
+         ->  Append
+               ->  Seq Scan on i0 i0_1
+                     Filter: (b < 10)
+               ->  Seq Scan on i1 i0_2
+                     Filter: (b < 10)
+   ->  Result
+         One-Time Filter: (CURRENT_USER = SESSION_USER)
+         ->  Seq Scan on p1 p
+   ->  Result
+         One-Time Filter: (CURRENT_USER = SESSION_USER)
+         ->  Seq Scan on p2 p_1
+
+explain (costs off) select * from p, t3 where current_user = session_user;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Result
+   One-Time Filter: (CURRENT_USER = SESSION_USER)
+   ->  Nested Loop
+         ->  Seq Scan on t3
+         ->  Materialize
+               ->  Append
+                     ->  Seq Scan on p1 p_1
+                     ->  Seq Scan on p2 p_2
+
+explain (costs off) select * from p where current_user = session_user order by a;
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Sort
+   Sort Key: p.a
+   ->  Append
+         ->  Result
+               One-Time Filter: (CURRENT_USER = SESSION_USER)
+               ->  Seq Scan on p1 p_1
+         ->  Result
+               One-Time Filter: (CURRENT_USER = SESSION_USER)
+               ->  Seq Scan on p2 p_2
+
+explain (costs off) select count(*) from p where current_user <> session_user;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Aggregate
+   ->  Append
+         ->  Result
+               One-Time Filter: (CURRENT_USER <> SESSION_USER)
+               ->  Seq Scan on p1 p_1
+         ->  Result
+               One-Time Filter: (CURRENT_USER <> SESSION_USER)
+               ->  Seq Scan on p2 p_2
+
+select count(*) from p where current_user <> session_user;
+ count 
+-------
+     0
+
+explain (costs off) select * from p left join t3 on t3.x = p.a where current_user = session_user;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Result
+   One-Time Filter: (CURRENT_USER = SESSION_USER)
+   ->  Hash Right Join
+         Hash Cond: (t3.x = p.a)
+         ->  Seq Scan on t3
+         ->  Hash
+               ->  Append
+                     ->  Seq Scan on p1 p_1
+                     ->  Seq Scan on p2 p_2
+
+prepare s(int) as select * from p where a = $1 and current_user = session_user;
+PREPARE
+set plan_cache_mode = force_generic_plan;
+SET
+explain (costs off) execute s(3);
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Append
+   Subplans Removed: 1
+   ->  Result
+         One-Time Filter: (CURRENT_USER = SESSION_USER)
+         ->  Seq Scan on p1 p_1
+               Filter: (a = $1)
+
+execute s(3);
+ a | b 
+---+---
+ 3 | 3
+
+explain (analyze, costs off, timing off, summary off, buffers off) execute s(12);
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Append (actual rows=1.00 loops=1)
+   Subplans Removed: 1
+   ->  Result (actual rows=1.00 loops=1)
+         One-Time Filter: (CURRENT_USER = SESSION_USER)
+         ->  Seq Scan on p2 p_1 (actual rows=1.00 loops=1)
+               Filter: (a = $1)
+               Rows Removed by Filter: 9
+
+explain (costs off) select * from p where current_user = session_user for update;
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ LockRows
+   ->  Append
+         ->  Result
+               One-Time Filter: (CURRENT_USER = SESSION_USER)
+               ->  Seq Scan on p1 p_1
+         ->  Result
+               One-Time Filter: (CURRENT_USER = SESSION_USER)
+               ->  Seq Scan on p2 p_2
+
+begin;
+BEGIN
+select a from p where a > 17 and current_user = session_user for update;
+ a  
+----
+ 18
+ 19
+
+select a from p where a > 17 and current_user <> session_user for update;
+ a 
+---
+
+commit;
+COMMIT
+select ctid, tableoid::regclass, a from p where a in (1, 11) and current_user = session_user;
+ ctid  | tableoid | a  
+-------+----------+----
+ (0,2) | p1       |  1
+ (0,2) | p2       | 11
+
+select * from (select a, b from i0 union all select b, a from p offset 0) s where current_user <> session_user;
+ a | b 
+---+---
+

@@ -1,0 +1,144 @@
+-- Keys that are equal but not the same (1.0 and 1.00, -0 and 0, other values of
+-- INCLUDE columns) do not share a posting list, or an index-only scan returns
+-- one of them for all.
+SET enable_seqscan = off; SET enable_bitmapscan = off; SET max_parallel_workers_per_gather = 0;
+SET
+SET
+SET
+CREATE TABLE n (id int, x numeric, f float8, i interval);
+CREATE TABLE
+INSERT INTO n SELECT g, CASE WHEN g % 2 = 0 THEN 1.0 ELSE 1.00 END, CASE WHEN g % 2 = 0 THEN '-0' ELSE '0' END::float8,
+  CASE WHEN g % 2 = 0 THEN '1 day' ELSE '24 hours' END::interval FROM generate_series(1, 2000) g;
+INSERT 0 2000
+CREATE INDEX nx ON n (x);
+CREATE INDEX
+CREATE INDEX nf ON n (f);
+CREATE INDEX
+CREATE INDEX ni ON n (i);
+CREATE INDEX
+CREATE INDEX nxi ON n (id, x);
+CREATE INDEX
+CREATE INDEX ne ON n ((x + 1));
+CREATE INDEX
+CREATE TABLE d (k int, v int);
+CREATE TABLE
+INSERT INTO d SELECT g % 3, g FROM generate_series(1, 3000) g;
+INSERT 0 3000
+CREATE INDEX di ON d (k) INCLUDE (v);
+CREATE INDEX
+CREATE INDEX dk ON d (k);
+CREATE INDEX
+VACUUM ANALYZE n;
+VACUUM
+VACUUM ANALYZE d;
+VACUUM
+EXPLAIN (COSTS OFF) SELECT x::text, count(*) FROM n WHERE x = 1 GROUP BY 1 ORDER BY 1;
+                  QUERY PLAN                  
+----------------------------------------------
+ Sort
+   Sort Key: ((x)::text)
+   ->  HashAggregate
+         Group Key: (x)::text
+         ->  Index Only Scan using nx on n
+               Index Cond: (x = '1'::numeric)
+(6 rows)
+
+SELECT x::text, count(*) FROM n WHERE x = 1 GROUP BY 1 ORDER BY 1;
+  x   | count 
+------+-------
+ 1.0  |  1000
+ 1.00 |  1000
+(2 rows)
+
+SELECT f::text, count(*) FROM n WHERE f = 0 GROUP BY 1 ORDER BY 1;
+ f  | count 
+----+-------
+ -0 |  1000
+ 0  |  1000
+(2 rows)
+
+SELECT i::text, count(*) FROM n WHERE i = '1 day' GROUP BY 1 ORDER BY 1;
+    i     | count 
+----------+-------
+ 1 day    |  1000
+ 24:00:00 |  1000
+(2 rows)
+
+SELECT count(DISTINCT v), sum(v) FROM d WHERE k = 1;
+ count |   sum   
+-------+---------
+  1000 | 1499500
+(1 row)
+
+-- The same for an index that is filled row by row, and after its pages were split.
+CREATE TABLE m (x numeric, v int);
+CREATE TABLE
+CREATE INDEX mx ON m (x);
+CREATE INDEX
+CREATE INDEX mv ON m (v);
+CREATE INDEX
+INSERT INTO m SELECT CASE WHEN g % 2 = 0 THEN 1.0 ELSE 1.00 END, 7 FROM generate_series(1, 3000) g;
+INSERT 0 3000
+VACUUM ANALYZE m;
+VACUUM
+SELECT x::text, count(*) FROM m WHERE x = 1 GROUP BY 1 ORDER BY 1;
+  x   | count 
+------+-------
+ 1.0  |  1500
+ 1.00 |  1500
+(2 rows)
+
+SELECT relname, relpages FROM pg_class WHERE relname IN ('nx', 'nf', 'ni', 'nxi', 'di', 'dk', 'mx', 'mv') ORDER BY 1;
+ relname | relpages 
+---------+----------
+ di      |       11
+ dk      |        5
+ mv      |        5
+ mx      |       11
+ nf      |        8
+ ni      |       10
+ nx      |        8
+ nxi     |       10
+(8 rows)
+
+REINDEX TABLE m;
+REINDEX
+SELECT x::text, count(*) FROM m WHERE x = 1 GROUP BY 1 ORDER BY 1;
+  x   | count 
+------+-------
+ 1.0  |  1500
+ 1.00 |  1500
+(2 rows)
+
+CREATE TABLE j (j jsonb);
+CREATE TABLE
+INSERT INTO j SELECT CASE WHEN g % 2 = 0 THEN '1.0' ELSE '1.00' END::jsonb FROM generate_series(1, 2000) g;
+INSERT 0 2000
+CREATE INDEX jx ON j (j);
+CREATE INDEX
+VACUUM ANALYZE j;
+VACUUM
+EXPLAIN (COSTS OFF) SELECT j::text, count(*) FROM j WHERE j = '1' GROUP BY 1 ORDER BY 1;
+                 QUERY PLAN                 
+--------------------------------------------
+ Sort
+   Sort Key: ((j)::text)
+   ->  HashAggregate
+         Group Key: (j)::text
+         ->  Index Only Scan using jx on j
+               Index Cond: (j = '1'::jsonb)
+(6 rows)
+
+SELECT j::text, count(*) FROM j WHERE j = '1' GROUP BY 1 ORDER BY 1;
+  j   | count 
+------+-------
+ 1.0  |  1000
+ 1.00 |  1000
+(2 rows)
+
+SELECT relpages > 8 AS no_posting_lists FROM pg_class WHERE relname = 'jx';
+ no_posting_lists 
+------------------
+ t
+(1 row)
+

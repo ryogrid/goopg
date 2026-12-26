@@ -1,0 +1,22 @@
+-- A cast runs the input function of these types too, and an assigned literal at once.
+select 'x'::inet;
+select 'x'::cidr;
+select '{0,0,1}'::line;
+select '[(1,2),(3,4)]'::line, '10.1/16'::cidr, '10.1.2.3'::cidr, '10.1.2.3/8'::inet::cidr, '10.0.0.0/8'::cidr::inet;
+select '10.1.2.3/8'::cidr;
+create table t (a inet, b cidr, l line);
+insert into t(a) values ('192.168.1.2/300');
+insert into t(a) values (null), ('1234::1234::1234');
+update t set l = 'x';
+insert into t values ('10.1.2.3/8', '10.1.2.3/8'::inet), ('::1', '10/8');
+update t set b = a;
+select * from t;
+select '1 3'::int2vector::int2[], '1 3'::oidvector::oid[], ''::int2vector::int2[], '1 3'::int2vector::text, ' 1  3'::int2vector;
+select '1 x'::int2vector;
+select indkey::int2[], indkey[0] from pg_index where indexrelid = 'pg_class_oid_index'::regclass;
+select 'empty'::int4range::int4multirange, '[1,3)'::int4range::int4multirange;
+create type textrange as range (subtype = text, collation = "C");
+select 'empty'::textrange::textmultirange, '[a,b)'::textrange::textmultirange;
+select '[a,b)'::textrange::int4multirange;
+select '3.4'::numeric union select 'foo';
+select pg_typeof(path), path[1] is not null from pg_backend_memory_contexts limit 1;

@@ -63,8 +63,8 @@ func TestAlterSequenceOwnerTo(t *testing.T) {
 	if !ok {
 		t.Fatalf("catalog lost the seqown relation after OWNER TO")
 	}
-	if tbl.Owner != "alice" {
-		t.Errorf("Owner = %q, want %q", tbl.Owner, "alice")
+	if ownerName(ctx, tbl) != "alice" {
+		t.Errorf("Owner = %q, want %q", ownerName(ctx, tbl), "alice")
 	}
 }
 
@@ -82,8 +82,8 @@ func TestAlterSequenceOwnerToCurrentUser(t *testing.T) {
 	if !ok {
 		t.Fatalf("catalog lost the seqown2 relation after OWNER TO CURRENT_USER")
 	}
-	if tbl.Owner != "" {
-		t.Errorf("Owner = %q, want %q (bootstrap superuser sentinel)", tbl.Owner, "")
+	if ownerName(ctx, tbl) != "" {
+		t.Errorf("Owner = %q, want %q (bootstrap superuser sentinel)", ownerName(ctx, tbl), "")
 	}
 }
 

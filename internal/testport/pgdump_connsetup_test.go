@@ -1748,13 +1748,13 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	}
 
 	// Slice 293: a THREE-argument function-call generation expression
-	// (`concat(ka, la, ma)`) inherited onto a partition leaf. Slice 291 pinned
+	// (`translate(ka, la, ma)`) inherited onto a partition leaf. Slice 291 pinned
 	// the two-argument call-paren branch of joinGeneratedExprTokens (one comma in
 	// the argument list); this slice extends that to a REPEATED-comma argument
-	// list — `concat(ka, la, ma)` exercises the comma-spacing rule firing twice
+	// list — `translate(ka, la, ma)` exercises the comma-spacing rule firing twice
 	// inside a single call, proving the helper emits `, ` between every adjacent
-	// argument pair (`concat(ka, la, ma)`, not `concat(ka, la,ma)` or
-	// `concat(ka ,la ,ma)`) while keeping the single call paren tight. The
+	// argument pair (`translate(ka, la, ma)`, not `translate(ka, la,ma)` or
+	// `translate(ka ,la ,ma)`) while keeping the single call paren tight. The
 	// argument count is the only thing that varies from slice 291, so a
 	// regression that hard-coded the two-token argument list would corrupt the
 	// third argument's separator. goopg's stored source is what real pg_dump
@@ -1764,9 +1764,9 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// attgenerated ('s') forces attrdefs[].separate=false (pg_dump.c:9507) and
 	// ispartition forces shouldPrintColumn for every column, so the leaf pg3c_1
 	// inherits all three plain columns and prints `ka text`, `la text`, `ma text`,
-	// then the inline generated `na text GENERATED ALWAYS AS (concat(ka, la, ma)) STORED`.
+	// then the inline generated `na text GENERATED ALWAYS AS (translate(ka, la, ma)) STORED`.
 	// No rows are inserted, so this rides the dump-time deparse path only.
-	if err := runSQLSimple(t, c, "CREATE TABLE public.pg3c (ka text, la text, ma text, na text GENERATED ALWAYS AS (concat(ka, la, ma)) STORED) PARTITION BY LIST (ka)"); err != nil {
+	if err := runSQLSimple(t, c, "CREATE TABLE public.pg3c (ka text, la text, ma text, na text GENERATED ALWAYS AS (translate(ka, la, ma)) STORED) PARTITION BY LIST (ka)"); err != nil {
 		t.Fatalf("create LIST-partitioned table pg3c with three-arg function-call generated column: %v", err)
 	}
 	if err := runSQLSimple(t, c, "CREATE TABLE public.pg3c_1 PARTITION OF public.pg3c FOR VALUES IN ('a')"); err != nil {
@@ -1774,28 +1774,28 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	}
 
 	// Slice 294 (PRODUCTION fix): a function-call generation expression with a
-	// STRING-LITERAL argument (`concat(ka, '-', la)`) inherited onto a partition
+	// STRING-LITERAL argument (`translate(ka, '-', la)`) inherited onto a partition
 	// leaf. Slices 291–293 pinned the call-paren / comma-spacing branches of
 	// joinGeneratedExprTokens for IDENTIFIER arguments only. A string-literal
 	// argument exposed a latent bug: the lexer stores a literal's UNQUOTED body
 	// (`'-'` → Token.Value "-"), and the helper space-joined token values raw, so
-	// `concat(ka, '-', la)` would have round-tripped as the MALFORMED
-	// `concat(ka, -, la)` (the quotes dropped, the literal indistinguishable from
+	// `translate(ka, '-', la)` would have round-tripped as the MALFORMED
+	// `translate(ka, -, la)` (the quotes dropped, the literal indistinguishable from
 	// a minus operator). The fix re-quotes TokenStringLit tokens (doubling any
 	// embedded single quote) and gates the punctuation spacing rules on
 	// TokenSymbol so a literal body of ")"/","/"("/"." can't be mistaken for a
 	// punctuator. Because this test dumps a LIVE goopg server, real pg_dump reads
 	// goopg's stored generation source verbatim — so the assertion pins goopg's
-	// own canonical rendering `concat(ka, '-', la)` (goopg does not add the
+	// own canonical rendering `translate(ka, '-', la)` (goopg does not add the
 	// `::text` cast that real PG's pg_get_expr would inject; that divergence is
 	// out of scope, like the lowercase-function-name divergence of slices 290–293).
 	// Render path is otherwise identical to slices 281–293: attgenerated ('s')
 	// forces attrdefs[].separate=false (pg_dump.c:9507) and ispartition forces
 	// shouldPrintColumn for every column, so the leaf pglc_1 inherits both plain
 	// columns and prints `ka text`, `la text`, then the inline generated
-	// `na text GENERATED ALWAYS AS (concat(ka, '-', la)) STORED`. No rows are
+	// `na text GENERATED ALWAYS AS (translate(ka, '-', la)) STORED`. No rows are
 	// inserted, so this rides the dump-time deparse path only.
-	if err := runSQLSimple(t, c, "CREATE TABLE public.pglc (ka text, la text, na text GENERATED ALWAYS AS (concat(ka, '-', la)) STORED) PARTITION BY LIST (ka)"); err != nil {
+	if err := runSQLSimple(t, c, "CREATE TABLE public.pglc (ka text, la text, na text GENERATED ALWAYS AS (translate(ka, '-', la)) STORED) PARTITION BY LIST (ka)"); err != nil {
 		t.Fatalf("create LIST-partitioned table pglc with string-literal-argument function-call generated column: %v", err)
 	}
 	if err := runSQLSimple(t, c, "CREATE TABLE public.pglc_1 PARTITION OF public.pglc FOR VALUES IN ('a')"); err != nil {
@@ -1803,25 +1803,25 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	}
 
 	// Slice 295: a function-call generation expression whose string-literal
-	// argument's BODY IS A COMMA (`concat(ka, ',', la)`) inherited onto a
+	// argument's BODY IS A COMMA (`translate(ka, ',', la)`) inherited onto a
 	// partition leaf — the adversarial complement to slice 294. Here the literal
 	// `','` directly COLLIDES with the argument-separator comma. Slice 294's fix
 	// gates the punctuation spacing rules on TokenSymbol; this fixture exercises
 	// that gating on the ORACLE path. The pre-slice-294 Value-based switch would
 	// have matched the literal token's `,` value against the separator `,` case
 	// (noSpace) AND dropped its quotes, collapsing the three commas into the
-	// malformed `concat(ka,,,la)`. With the fix, the TokenStringLit literal is
+	// malformed `translate(ka,,,la)`. With the fix, the TokenStringLit literal is
 	// skipped by the symbol-only switch and re-quoted, so it renders distinctly
-	// as `concat(ka, ',', la)`. Because this test dumps a LIVE goopg server, real
+	// as `translate(ka, ',', la)`. Because this test dumps a LIVE goopg server, real
 	// pg_dump reads goopg's stored source verbatim, pinning goopg's own canonical
 	// rendering (no `::text` cast — that pg_get_expr divergence is out of scope,
 	// like slices 290–294). Render path is otherwise identical to slice 294:
 	// attgenerated ('s') forces attrdefs[].separate=false (pg_dump.c:9507) and
 	// ispartition forces shouldPrintColumn for every column, so the leaf pgkc_1
 	// inherits both plain columns and prints `ka text`, `la text`, then the
-	// inline generated `na text GENERATED ALWAYS AS (concat(ka, ',', la)) STORED`.
+	// inline generated `na text GENERATED ALWAYS AS (translate(ka, ',', la)) STORED`.
 	// No rows are inserted, so this rides the dump-time deparse path only.
-	if err := runSQLSimple(t, c, "CREATE TABLE public.pgkc (ka text, la text, na text GENERATED ALWAYS AS (concat(ka, ',', la)) STORED) PARTITION BY LIST (ka)"); err != nil {
+	if err := runSQLSimple(t, c, "CREATE TABLE public.pgkc (ka text, la text, na text GENERATED ALWAYS AS (translate(ka, ',', la)) STORED) PARTITION BY LIST (ka)"); err != nil {
 		t.Fatalf("create LIST-partitioned table pgkc with comma-literal-argument function-call generated column: %v", err)
 	}
 	if err := runSQLSimple(t, c, "CREATE TABLE public.pgkc_1 PARTITION OF public.pgkc FOR VALUES IN ('a')"); err != nil {
@@ -1829,16 +1829,16 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	}
 
 	// Slice 296: a function-call generation expression whose string-literal
-	// argument's BODY IS A SINGLE QUOTE (`concat(ka, '''', la)`) inherited onto a
+	// argument's BODY IS A SINGLE QUOTE (`translate(ka, '''', la)`) inherited onto a
 	// partition leaf — the adversarial complement to slices 294 (body `-`) and 295
 	// (body `,`). This is the only fixture that exercises slice 294's quote-DOUBLING
 	// (`strings.ReplaceAll(t.Value, "'", "''")` in joinGeneratedExprTokens.renderTok)
 	// on the ORACLE path. The lexer stores a literal's UNQUOTED, un-escaped body, so
 	// the SQL literal `''''` (four quotes = a literal containing one `'`) is stored
 	// as the single byte `'`. The pre-slice-294 helper space-joined that raw byte
-	// into the malformed `concat(ka, ', la)` (the lone `'` opening a phantom string
+	// into the malformed `translate(ka, ', la)` (the lone `'` opening a phantom string
 	// that swallows the rest of the expression); a fix that re-quoted but FORGOT to
-	// double the embedded quote would emit `concat(ka, ''', la)` (three quotes —
+	// double the embedded quote would emit `translate(ka, ''', la)` (three quotes —
 	// unbalanced). The fix re-quotes AND doubles, so the literal renders as the
 	// balanced four-quote `''''`. Because this test dumps a LIVE goopg server, real
 	// pg_dump reads goopg's stored source verbatim, pinning goopg's own canonical
@@ -1847,9 +1847,9 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// ('s') forces attrdefs[].separate=false (pg_dump.c:9507) and ispartition forces
 	// shouldPrintColumn for every column, so the leaf pgqc_1 inherits both plain
 	// columns and prints `ka text`, `la text`, then the inline generated
-	// `na text GENERATED ALWAYS AS (concat(ka, '''', la)) STORED`. No rows are
+	// `na text GENERATED ALWAYS AS (translate(ka, '''', la)) STORED`. No rows are
 	// inserted, so this rides the dump-time deparse path only.
-	if err := runSQLSimple(t, c, "CREATE TABLE public.pgqc (ka text, la text, na text GENERATED ALWAYS AS (concat(ka, '''', la)) STORED) PARTITION BY LIST (ka)"); err != nil {
+	if err := runSQLSimple(t, c, "CREATE TABLE public.pgqc (ka text, la text, na text GENERATED ALWAYS AS (translate(ka, '''', la)) STORED) PARTITION BY LIST (ka)"); err != nil {
 		t.Fatalf("create LIST-partitioned table pgqc with embedded-quote-literal-argument function-call generated column: %v", err)
 	}
 	if err := runSQLSimple(t, c, "CREATE TABLE public.pgqc_1 PARTITION OF public.pgqc FOR VALUES IN ('a')"); err != nil {
@@ -2291,7 +2291,8 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// the node reaches pg_attrdef.adbin. Before this slice neither renderer had
 	// a *RowExpr arm, so it fell through to fmt.Sprintf("%v", e) — a Go pointer
 	// string — corrupting the dumped DEFAULT. Both twins now emit the ROW(…)
-	// form PG's ruleutils always prints for a RowExpr. The `pair integer` column
+	// form PG's ruleutils always prints for a RowExpr. The `pair` column, of a
+	// composite type since an integer column cannot have this default,
 	// guards the row-constructor path end-to-end.
 	//
 	// Slice 180: a column DEFAULT that is an interval literal (`DEFAULT INTERVAL
@@ -2304,7 +2305,10 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// const-folded value as `'1 day'::interval`; both are valid, re-parseable SQL
 	// that round-trips). The `span interval` column guards the interval-literal
 	// path end-to-end.
-	if err := runSQLSimple(t, c, "CREATE TABLE public.defcol (id integer, status integer DEFAULT 0, created timestamptz DEFAULT now(), touched timestamptz DEFAULT CURRENT_TIMESTAMP, label text DEFAULT lpad('x', 5), meta jsonb DEFAULT '{}'::jsonb, vals integer[] DEFAULT ARRAY[1, 2, 3], grade integer DEFAULT CASE WHEN true THEN 1 ELSE 0 END, pair integer DEFAULT (1, 2), span interval DEFAULT INTERVAL '1' day, nflag boolean DEFAULT (1 IS NOT NULL), bflag boolean DEFAULT (true IS NOT TRUE), dflag boolean DEFAULT (1 IS DISTINCT FROM 2), calc integer DEFAULT (1 + 2) * 3)"); err != nil {
+	if err := runSQLSimple(t, c, "CREATE TYPE public.defpair AS (a integer, b integer)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSQLSimple(t, c, "CREATE TABLE public.defcol (id integer, status integer DEFAULT 0, created timestamptz DEFAULT now(), touched timestamptz DEFAULT CURRENT_TIMESTAMP, label text DEFAULT lpad('x', 5), meta jsonb DEFAULT '{}'::jsonb, vals integer[] DEFAULT ARRAY[1, 2, 3], grade integer DEFAULT CASE WHEN true THEN 1 ELSE 0 END, pair public.defpair DEFAULT (1, 2), span interval DEFAULT INTERVAL '1' day, nflag boolean DEFAULT (1 IS NOT NULL), bflag boolean DEFAULT (true IS NOT TRUE), dflag boolean DEFAULT (1 IS DISTINCT FROM 2), calc integer DEFAULT (1 + 2) * 3)"); err != nil {
 		t.Fatalf("create table defcol with function-call default: %v", err)
 	}
 
@@ -2955,7 +2959,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// (ruleutils.c:1564) after the operator/INCLUDE list and BEFORE the
 	// DEFERRABLE tail, so pg_get_constraintdef emits
 	// `EXCLUDE USING btree (a WITH =) WHERE (b > 0)` and pg_dump re-emits it as
-	// `ADD CONSTRAINT pex_excl EXCLUDE USING btree (a WITH =) WHERE (b > 0);`.
+	// `ADD CONSTRAINT pex_excl EXCLUDE USING btree (a WITH =) WHERE ((b > 0));`.
 	// The gap was at parse time: parseExcludeConstraint never consumed a trailing
 	// WHERE, so the predicate was silently dropped and a partial exclusion
 	// degraded on restore into one applying to EVERY row (a semantic change, not
@@ -4300,7 +4304,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// pg_catalog.default) followed by one ALTER ... ADD MAPPING per distinct
 	// token type. Unlike DICTIONARY (slice 437), this needed two new catalog
 	// dependencies to resolve: a live pg_ts_parser row for the built-in
-	// "default" parser (BuiltinTSParserOID, dumpTSConfig's own nspname/prsname
+	// "default" parser (DefaultTSParserOID, dumpTSConfig's own nspname/prsname
 	// lookup) and a live pg_ts_dict row for the built-in "simple" dictionary
 	// (BuiltinTSDictOID, the mapdict::regdictionary cast) — both previously
 	// absent, since goopg surfaced neither pg_ts_parser nor pg_ts_dict rows for
@@ -7050,8 +7054,8 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			if !strings.Contains(block, "ga integer") {
 				t.Errorf("pg_dump dropped the leaf's inherited partition-key column; want %q in pgna_1 block\n  block=%q", "ga integer", block)
 			}
-			if !strings.Contains(block, "gb integer GENERATED ALWAYS AS (ga * 2) STORED") {
-				t.Errorf("pg_dump dropped/corrupted the inline generated column on a partition leaf; want %q in pgna_1 block\n  block=%q", "gb integer GENERATED ALWAYS AS (ga * 2) STORED", block)
+			if !strings.Contains(block, "gb integer GENERATED ALWAYS AS ((ga * 2)) STORED") {
+				t.Errorf("pg_dump dropped/corrupted the inline generated column on a partition leaf; want %q in pgna_1 block\n  block=%q", "gb integer GENERATED ALWAYS AS ((ga * 2)) STORED", block)
 			}
 		} else {
 			t.Errorf("pg_dump missing CREATE TABLE public.pgna_1\n  full stdout=%q", res.Stdout)
@@ -7085,12 +7089,12 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			if !strings.Contains(block, "va integer") {
 				t.Errorf("pg_dump dropped the leaf's inherited partition-key column; want %q in pvna_1 block\n  block=%q", "va integer", block)
 			}
-			if !strings.Contains(block, "vb integer GENERATED ALWAYS AS (va * 2)") {
-				t.Errorf("pg_dump dropped/corrupted the inline virtual generated column on a partition leaf; want %q in pvna_1 block\n  block=%q", "vb integer GENERATED ALWAYS AS (va * 2)", block)
+			if !strings.Contains(block, "vb integer GENERATED ALWAYS AS ((va * 2))") {
+				t.Errorf("pg_dump dropped/corrupted the inline virtual generated column on a partition leaf; want %q in pvna_1 block\n  block=%q", "vb integer GENERATED ALWAYS AS ((va * 2))", block)
 			}
 			// A virtual generated column must NOT render a trailing STORED: a regression
 			// that mis-mapped attgenerated 'v'→'s' (pg_dump.c:17168) would surface here.
-			if strings.Contains(block, "vb integer GENERATED ALWAYS AS (va * 2) STORED") {
+			if strings.Contains(block, "vb integer GENERATED ALWAYS AS ((va * 2)) STORED") {
 				t.Errorf("pg_dump emitted a spurious trailing STORED on a VIRTUAL generated partition-leaf column\n  block=%q", block)
 			}
 		} else {
@@ -7127,8 +7131,8 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			if !strings.Contains(block, "gc integer") {
 				t.Errorf("pg_dump dropped an inherited plain column on a partition leaf; want %q in pgmc_1 block\n  block=%q", "gc integer", block)
 			}
-			if !strings.Contains(block, "gb integer GENERATED ALWAYS AS (ga + gc) STORED") {
-				t.Errorf("pg_dump dropped/corrupted the multi-attr inline generated column on a partition leaf; want %q in pgmc_1 block\n  block=%q", "gb integer GENERATED ALWAYS AS (ga + gc) STORED", block)
+			if !strings.Contains(block, "gb integer GENERATED ALWAYS AS ((ga + gc)) STORED") {
+				t.Errorf("pg_dump dropped/corrupted the multi-attr inline generated column on a partition leaf; want %q in pgmc_1 block\n  block=%q", "gb integer GENERATED ALWAYS AS ((ga + gc)) STORED", block)
 			}
 		} else {
 			t.Errorf("pg_dump missing CREATE TABLE public.pgmc_1\n  full stdout=%q", res.Stdout)
@@ -7152,9 +7156,9 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 				end = len(rest)
 			}
 			block := rest[:end]
-			gzIdx := strings.Index(block, "gz integer GENERATED ALWAYS AS (ya + yc) STORED")
+			gzIdx := strings.Index(block, "gz integer GENERATED ALWAYS AS ((ya + yc)) STORED")
 			if gzIdx < 0 {
-				t.Errorf("pg_dump dropped/corrupted the forward-reference inline generated column on a partition leaf; want %q in pgfr_1 block\n  block=%q", "gz integer GENERATED ALWAYS AS (ya + yc) STORED", block)
+				t.Errorf("pg_dump dropped/corrupted the forward-reference inline generated column on a partition leaf; want %q in pgfr_1 block\n  block=%q", "gz integer GENERATED ALWAYS AS ((ya + yc)) STORED", block)
 			}
 			yaIdx := strings.Index(block, "ya integer")
 			if yaIdx < 0 {
@@ -7193,9 +7197,9 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			if maIdx < 0 {
 				t.Errorf("pg_dump dropped an inherited plain column on a partition leaf; want %q in pgmx_1 block\n  block=%q", "ma integer", block)
 			}
-			mgIdx := strings.Index(block, "mg integer GENERATED ALWAYS AS (ma + 1 + mc) STORED")
+			mgIdx := strings.Index(block, "mg integer GENERATED ALWAYS AS (((ma + 1) + mc)) STORED")
 			if mgIdx < 0 {
-				t.Errorf("pg_dump dropped/corrupted the mid-position mixed-direction generated column on a partition leaf; want %q in pgmx_1 block\n  block=%q", "mg integer GENERATED ALWAYS AS (ma + 1 + mc) STORED", block)
+				t.Errorf("pg_dump dropped/corrupted the mid-position mixed-direction generated column on a partition leaf; want %q in pgmx_1 block\n  block=%q", "mg integer GENERATED ALWAYS AS (((ma + 1) + mc)) STORED", block)
 			}
 			mcIdx := strings.Index(block, "mc integer")
 			if mcIdx < 0 {
@@ -7239,9 +7243,9 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			if cbIdx < 0 {
 				t.Errorf("pg_dump dropped an inherited plain column on a partition leaf; want %q in pgcc_1 block\n  block=%q", "cb text", block)
 			}
-			ccIdx := strings.Index(block, "cc text GENERATED ALWAYS AS (ca || cb) STORED")
+			ccIdx := strings.Index(block, "cc text GENERATED ALWAYS AS ((ca || cb)) STORED")
 			if ccIdx < 0 {
-				t.Errorf("pg_dump dropped/corrupted the text-concatenation generated column on a partition leaf; want %q in pgcc_1 block\n  block=%q", "cc text GENERATED ALWAYS AS (ca || cb) STORED", block)
+				t.Errorf("pg_dump dropped/corrupted the text-concatenation generated column on a partition leaf; want %q in pgcc_1 block\n  block=%q", "cc text GENERATED ALWAYS AS ((ca || cb)) STORED", block)
 			}
 			// Attnum order: ca (1) before cb (2) before cc (3).
 			if caIdx >= 0 && cbIdx >= 0 && caIdx > cbIdx {
@@ -7280,9 +7284,9 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			if fbIdx < 0 {
 				t.Errorf("pg_dump dropped an inherited plain column on a partition leaf; want %q in pgpp_1 block\n  block=%q", "fb integer", block)
 			}
-			fcIdx := strings.Index(block, "fc integer GENERATED ALWAYS AS ((fa + fb) * 2) STORED")
+			fcIdx := strings.Index(block, "fc integer GENERATED ALWAYS AS (((fa + fb) * 2)) STORED")
 			if fcIdx < 0 {
-				t.Errorf("pg_dump dropped/corrupted the parenthesised generated column on a partition leaf; want %q in pgpp_1 block\n  block=%q", "fc integer GENERATED ALWAYS AS ((fa + fb) * 2) STORED", block)
+				t.Errorf("pg_dump dropped/corrupted the parenthesised generated column on a partition leaf; want %q in pgpp_1 block\n  block=%q", "fc integer GENERATED ALWAYS AS (((fa + fb) * 2)) STORED", block)
 			}
 			// Attnum order: fa (1) before fb (2) before fc (3).
 			if faIdx >= 0 && fbIdx >= 0 && faIdx > fbIdx {
@@ -7352,9 +7356,9 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			if dnIdx < 0 {
 				t.Errorf("pg_dump dropped an inherited plain column on a partition leaf; want %q in pgcl_1 block\n  block=%q", "dn text", block)
 			}
-			enIdx := strings.Index(block, "en text GENERATED ALWAYS AS (coalesce(cn, dn)) STORED")
+			enIdx := strings.Index(block, "en text GENERATED ALWAYS AS (COALESCE(cn, dn)) STORED")
 			if enIdx < 0 {
-				t.Errorf("pg_dump dropped/corrupted the two-arg function-call generated column on a partition leaf; want %q in pgcl_1 block\n  block=%q", "en text GENERATED ALWAYS AS (coalesce(cn, dn)) STORED", block)
+				t.Errorf("pg_dump dropped/corrupted the two-arg function-call generated column on a partition leaf; want %q in pgcl_1 block\n  block=%q", "en text GENERATED ALWAYS AS (COALESCE(cn, dn)) STORED", block)
 			}
 			// Attnum order: cn (1) before dn (2) before en (3).
 			if cnIdx >= 0 && dnIdx >= 0 && cnIdx > dnIdx {
@@ -7393,9 +7397,9 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			if hnIdx < 0 {
 				t.Errorf("pg_dump dropped an inherited plain column on a partition leaf; want %q in pgnc_1 block\n  block=%q", "hn text", block)
 			}
-			jnIdx := strings.Index(block, "jn text GENERATED ALWAYS AS (upper(coalesce(gn, hn))) STORED")
+			jnIdx := strings.Index(block, "jn text GENERATED ALWAYS AS (upper(COALESCE(gn, hn))) STORED")
 			if jnIdx < 0 {
-				t.Errorf("pg_dump dropped/corrupted the nested function-call generated column on a partition leaf; want %q in pgnc_1 block\n  block=%q", "jn text GENERATED ALWAYS AS (upper(coalesce(gn, hn))) STORED", block)
+				t.Errorf("pg_dump dropped/corrupted the nested function-call generated column on a partition leaf; want %q in pgnc_1 block\n  block=%q", "jn text GENERATED ALWAYS AS (upper(COALESCE(gn, hn))) STORED", block)
 			}
 			// Attnum order: gn (1) before hn (2) before jn (3).
 			if gnIdx >= 0 && hnIdx >= 0 && gnIdx > hnIdx {
@@ -7414,10 +7418,10 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// **Slice 293 (asserted):** THREE-argument function-call generation
 		// expression on a partition leaf. The leaf pg3c_1 must print `ka text`,
 		// `la text`, `ma text`, then the inline generated
-		// `na text GENERATED ALWAYS AS (concat(ka, la, ma)) STORED` — with the
+		// `na text GENERATED ALWAYS AS (translate(ka, la, ma)) STORED` — with the
 		// single call paren tight and BOTH argument commas spaced (`, `), matching
 		// what pg_get_expr returns for goopg's stored source. A regression that
-		// emitted only one separator (`concat(ka, la,ma)`) or stray paren spaces
+		// emitted only one separator (`translate(ka, la,ma)`) or stray paren spaces
 		// would fail the exact-substring check below.
 		if start := strings.Index(res.Stdout, "CREATE TABLE public.pg3c_1 ("); start >= 0 {
 			rest := res.Stdout[start:]
@@ -7438,9 +7442,9 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			if maIdx < 0 {
 				t.Errorf("pg_dump dropped an inherited plain column on a partition leaf; want %q in pg3c_1 block\n  block=%q", "ma text", block)
 			}
-			naIdx := strings.Index(block, "na text GENERATED ALWAYS AS (concat(ka, la, ma)) STORED")
+			naIdx := strings.Index(block, "na text GENERATED ALWAYS AS (translate(ka, la, ma)) STORED")
 			if naIdx < 0 {
-				t.Errorf("pg_dump dropped/corrupted the three-arg function-call generated column on a partition leaf; want %q in pg3c_1 block\n  block=%q", "na text GENERATED ALWAYS AS (concat(ka, la, ma)) STORED", block)
+				t.Errorf("pg_dump dropped/corrupted the three-arg function-call generated column on a partition leaf; want %q in pg3c_1 block\n  block=%q", "na text GENERATED ALWAYS AS (translate(ka, la, ma)) STORED", block)
 			}
 			// Attnum order: ka (1) before la (2) before ma (3) before na (4).
 			if kaIdx >= 0 && laIdx >= 0 && kaIdx > laIdx {
@@ -7462,12 +7466,12 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// **Slice 294 (asserted):** function-call generation expression with a
 		// STRING-LITERAL argument on a partition leaf. The leaf pglc_1 must print
 		// `ka text`, `la text`, then the inline generated
-		// `na text GENERATED ALWAYS AS (concat(ka, '-', la)) STORED` — with the
+		// `na text GENERATED ALWAYS AS (translate(ka, '-', la)) STORED` — with the
 		// literal RE-QUOTED (`'-'`, not the bare `-` the pre-fix helper would have
 		// emitted) and the surrounding commas spaced. The substring check below is
 		// the production-fix regression guard: before slice 294 the helper dropped
 		// the literal's quotes, so this block would have contained the malformed
-		// `concat(ka, -, la)`.
+		// `translate(ka, -, la)`.
 		if start := strings.Index(res.Stdout, "CREATE TABLE public.pglc_1 ("); start >= 0 {
 			rest := res.Stdout[start:]
 			end := strings.Index(rest, ");")
@@ -7483,14 +7487,14 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			if laIdx < 0 {
 				t.Errorf("pg_dump dropped an inherited plain column on a partition leaf; want %q in pglc_1 block\n  block=%q", "la text", block)
 			}
-			naIdx := strings.Index(block, "na text GENERATED ALWAYS AS (concat(ka, '-', la)) STORED")
+			naIdx := strings.Index(block, "na text GENERATED ALWAYS AS (translate(ka, '-'::text, la)) STORED")
 			if naIdx < 0 {
-				t.Errorf("pg_dump dropped/corrupted the string-literal-argument function-call generated column on a partition leaf; want %q in pglc_1 block\n  block=%q", "na text GENERATED ALWAYS AS (concat(ka, '-', la)) STORED", block)
+				t.Errorf("pg_dump dropped/corrupted the string-literal-argument function-call generated column on a partition leaf; want %q in pglc_1 block\n  block=%q", "na text GENERATED ALWAYS AS (translate(ka, '-'::text, la)) STORED", block)
 			}
 			// Guard against the pre-fix regression: the malformed bare-literal
-			// form must NOT appear (quotes were dropped → `concat(ka, -, la)`).
-			if strings.Contains(block, "concat(ka, -, la)") {
-				t.Errorf("pg_dump emitted the pre-slice-294 malformed generation expr with the string literal's quotes dropped; got %q in pglc_1 block\n  block=%q", "concat(ka, -, la)", block)
+			// form must NOT appear (quotes were dropped → `translate(ka, -, la)`).
+			if strings.Contains(block, "translate(ka, -, la)") {
+				t.Errorf("pg_dump emitted the pre-slice-294 malformed generation expr with the string literal's quotes dropped; got %q in pglc_1 block\n  block=%q", "translate(ka, -, la)", block)
 			}
 			// Attnum order: ka (1) before la (2) before na (3).
 			if kaIdx >= 0 && laIdx >= 0 && kaIdx > laIdx {
@@ -7510,12 +7514,12 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// string-literal argument's BODY IS A COMMA on a partition leaf — the
 		// adversarial complement to slice 294. The leaf pgkc_1 must print `ka text`,
 		// `la text`, then the inline generated
-		// `na text GENERATED ALWAYS AS (concat(ka, ',', la)) STORED` — with the
+		// `na text GENERATED ALWAYS AS (translate(ka, ',', la)) STORED` — with the
 		// comma literal RE-QUOTED and distinct from the separator commas. The
 		// regression guard below pins slice 294's TokenSymbol gating on the oracle
 		// path: a Value-based switch would have matched the literal `,` against the
 		// separator case and dropped its quotes, collapsing the block into the
-		// malformed `concat(ka,,,la)`.
+		// malformed `translate(ka,,,la)`.
 		if start := strings.Index(res.Stdout, "CREATE TABLE public.pgkc_1 ("); start >= 0 {
 			rest := res.Stdout[start:]
 			end := strings.Index(rest, ");")
@@ -7531,14 +7535,14 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			if laIdx < 0 {
 				t.Errorf("pg_dump dropped an inherited plain column on a partition leaf; want %q in pgkc_1 block\n  block=%q", "la text", block)
 			}
-			naIdx := strings.Index(block, "na text GENERATED ALWAYS AS (concat(ka, ',', la)) STORED")
+			naIdx := strings.Index(block, "na text GENERATED ALWAYS AS (translate(ka, ','::text, la)) STORED")
 			if naIdx < 0 {
-				t.Errorf("pg_dump dropped/corrupted the comma-literal-argument function-call generated column on a partition leaf; want %q in pgkc_1 block\n  block=%q", "na text GENERATED ALWAYS AS (concat(ka, ',', la)) STORED", block)
+				t.Errorf("pg_dump dropped/corrupted the comma-literal-argument function-call generated column on a partition leaf; want %q in pgkc_1 block\n  block=%q", "na text GENERATED ALWAYS AS (translate(ka, ','::text, la)) STORED", block)
 			}
 			// Guard against the pre-fix regression: the malformed collapsed-comma
 			// form must NOT appear (quotes dropped, literal merged into separators).
-			if strings.Contains(block, "concat(ka,,,la)") {
-				t.Errorf("pg_dump emitted the pre-slice-294 malformed generation expr with the comma literal collapsed into the separators; got %q in pgkc_1 block\n  block=%q", "concat(ka,,,la)", block)
+			if strings.Contains(block, "translate(ka,,,la)") {
+				t.Errorf("pg_dump emitted the pre-slice-294 malformed generation expr with the comma literal collapsed into the separators; got %q in pgkc_1 block\n  block=%q", "translate(ka,,,la)", block)
 			}
 			// Attnum order: ka (1) before la (2) before na (3).
 			if kaIdx >= 0 && laIdx >= 0 && kaIdx > laIdx {
@@ -7559,12 +7563,12 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// adversarial complement to slices 294 (body `-`) and 295 (body `,`), and the
 		// only fixture that exercises slice 294's quote-DOUBLING on the oracle path.
 		// The leaf pgqc_1 must print `ka text`, `la text`, then the inline generated
-		// `na text GENERATED ALWAYS AS (concat(ka, '''', la)) STORED` — the embedded
+		// `na text GENERATED ALWAYS AS (translate(ka, '''', la)) STORED` — the embedded
 		// quote DOUBLED to the balanced four-quote literal. The regression guards
 		// below pin renderTok's quote-doubling: a fix that re-quoted but forgot to
 		// double the embedded `'` would emit the unbalanced three-quote
-		// `concat(ka, ''', la)`; the pre-slice-294 raw space-join would emit the
-		// single-quote `concat(ka, ', la)` (the lone `'` opening a phantom string).
+		// `translate(ka, ''', la)`; the pre-slice-294 raw space-join would emit the
+		// single-quote `translate(ka, ', la)` (the lone `'` opening a phantom string).
 		if start := strings.Index(res.Stdout, "CREATE TABLE public.pgqc_1 ("); start >= 0 {
 			rest := res.Stdout[start:]
 			end := strings.Index(rest, ");")
@@ -7580,16 +7584,16 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			if laIdx < 0 {
 				t.Errorf("pg_dump dropped an inherited plain column on a partition leaf; want %q in pgqc_1 block\n  block=%q", "la text", block)
 			}
-			naIdx := strings.Index(block, "na text GENERATED ALWAYS AS (concat(ka, '''', la)) STORED")
+			naIdx := strings.Index(block, "na text GENERATED ALWAYS AS (translate(ka, ''''::text, la)) STORED")
 			if naIdx < 0 {
-				t.Errorf("pg_dump dropped/corrupted the embedded-quote-literal-argument function-call generated column on a partition leaf; want %q in pgqc_1 block\n  block=%q", "na text GENERATED ALWAYS AS (concat(ka, '''', la)) STORED", block)
+				t.Errorf("pg_dump dropped/corrupted the embedded-quote-literal-argument function-call generated column on a partition leaf; want %q in pgqc_1 block\n  block=%q", "na text GENERATED ALWAYS AS (translate(ka, ''''::text, la)) STORED", block)
 			}
 			// Guard against the forgot-to-double regression: the unbalanced
 			// three-quote form must NOT appear (embedded quote re-quoted but not
 			// doubled). `''''` contains `'''` as a substring, so match the full
 			// generated column text minus the trailing quote to isolate the bug.
-			if strings.Contains(block, "concat(ka, ''', la)") {
-				t.Errorf("pg_dump emitted the forgot-to-double malformed generation expr (embedded quote not doubled); got %q in pgqc_1 block\n  block=%q", "concat(ka, ''', la)", block)
+			if strings.Contains(block, "translate(ka, ''', la)") {
+				t.Errorf("pg_dump emitted the forgot-to-double malformed generation expr (embedded quote not doubled); got %q in pgqc_1 block\n  block=%q", "translate(ka, ''', la)", block)
 			}
 			// Attnum order: ka (1) before la (2) before na (3).
 			if kaIdx >= 0 && laIdx >= 0 && kaIdx > laIdx {
@@ -8115,8 +8119,8 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			// formatExprForAttrdef renders the call with its arguments recursively
 			// (string literal `'x'`, integer literal `5`, joined with `, `); a
 			// regression in argument rendering would drop the args or corrupt them.
-			if !strings.Contains(block, "DEFAULT lpad('x', 5)") {
-				t.Errorf("pg_dump dropped/corrupted the function-call default args; want %q in defcol block\n  block=%q", "DEFAULT lpad('x', 5)", block)
+			if !strings.Contains(block, "DEFAULT lpad('x'::text, 5)") {
+				t.Errorf("pg_dump dropped/corrupted the function-call default args; want %q in defcol block\n  block=%q", "DEFAULT lpad('x'::text, 5)", block)
 			}
 			// **Slice 176 (asserted):** a CAST-expression default. The `meta`
 			// column carries `DEFAULT '{}'::jsonb`. validateDefaultExpr accepts a
@@ -8142,8 +8146,8 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			// single-line CASE form. Before the fix the node fell through to
 			// fmt.Sprintf("%v", e), so the dumped DEFAULT was a corrupt Go pointer
 			// string. Assert the CASE survives intact.
-			if !strings.Contains(block, "DEFAULT CASE WHEN true THEN 1 ELSE 0 END") {
-				t.Errorf("pg_dump dropped/corrupted the case-expression default; want %q in defcol block\n  block=%q", "DEFAULT CASE WHEN true THEN 1 ELSE 0 END", block)
+			if !strings.Contains(block, "DEFAULT \nCASE\n    WHEN true THEN 1\n    ELSE 0\nEND") {
+				t.Errorf("pg_dump dropped/corrupted the case-expression default; want %q in defcol block\n  block=%q", "DEFAULT CASE WHEN true THEN 1 ELSE 0 END in lines", block)
 			}
 			// **Slice 179 (asserted):** a row-constructor default. The `pair`
 			// column carries `DEFAULT (1, 2)`, parsed as a *RowExpr.
@@ -8156,12 +8160,9 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			}
 			// **Slice 180 (asserted):** an interval-literal default. The `span`
 			// column carries `DEFAULT INTERVAL '1' day`, parsed as a *IntervalLit.
-			// validateDefaultExpr accepts it; both renderers now emit the native
-			// `INTERVAL '<n>' <unit>` form. Before the fix the node fell through to
-			// fmt.Sprintf("%v", e), so the dumped DEFAULT was a corrupt Go pointer
-			// string. Assert the interval literal survives intact.
-			if !strings.Contains(block, "DEFAULT INTERVAL '1' day") {
-				t.Errorf("pg_dump dropped/corrupted the interval-literal default; want %q in defcol block\n  block=%q", "DEFAULT INTERVAL '1' day", block)
+			// Checked against PostgreSQL 18.3, which prints the constant.
+			if !strings.Contains(block, "DEFAULT '1 day'::interval,") {
+				t.Errorf("pg_dump dropped/corrupted the interval-literal default; want %q in defcol block\n  block=%q", "DEFAULT '1 day'::interval,", block)
 			}
 			// **Slice 181 (asserted):** the boolean-test predicate family closes
 			// the last realistic fall-through-corruption gap in the column-DEFAULT
@@ -8613,7 +8614,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			// aware. The composite PK on `bar` and the composite FK on `baz`
 			// round-trip byte-identically.
 			"ADD CONSTRAINT bar_pkey PRIMARY KEY (a, b)",
-			"ADD CONSTRAINT baz_x_fkey FOREIGN KEY (x, y) REFERENCES public.bar(a, b) ON DELETE CASCADE",
+			"ADD CONSTRAINT baz_x_y_fkey FOREIGN KEY (x, y) REFERENCES public.bar(a, b) ON DELETE CASCADE",
 			// **Slice 54:** a user-defined schema and a table inside it must
 			// round-trip. pg_dump emits `CREATE SCHEMA s;` for every dumpable
 			// non-public namespace and fully qualifies the contained objects.
@@ -10157,7 +10158,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		if !strings.Contains(res.Stdout, "CREATE TABLE public.gen (") {
 			t.Errorf("pg_dump missing CREATE TABLE public.gen\n  full stdout=%q", res.Stdout)
 		}
-		if !strings.Contains(res.Stdout, "area integer GENERATED ALWAYS AS (w * h) STORED") {
+		if !strings.Contains(res.Stdout, "area integer GENERATED ALWAYS AS ((w * h)) STORED") {
 			t.Errorf("pg_dump dropped the GENERATED clause on a stored generated column\n  full stdout=%q", res.Stdout)
 		}
 		// **Slice 194 (asserted):** a VIRTUAL generated column round-trips with its
@@ -10168,10 +10169,10 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		if !strings.Contains(res.Stdout, "CREATE TABLE public.genv (") {
 			t.Errorf("pg_dump missing CREATE TABLE public.genv\n  full stdout=%q", res.Stdout)
 		}
-		if !strings.Contains(res.Stdout, "varea integer GENERATED ALWAYS AS (w + h)") {
+		if !strings.Contains(res.Stdout, "varea integer GENERATED ALWAYS AS ((w + h))") {
 			t.Errorf("pg_dump dropped the GENERATED clause on a virtual generated column\n  full stdout=%q", res.Stdout)
 		}
-		if strings.Contains(res.Stdout, "varea integer GENERATED ALWAYS AS (w + h) STORED") {
+		if strings.Contains(res.Stdout, "varea integer GENERATED ALWAYS AS ((w + h)) STORED") {
 			t.Errorf("pg_dump emitted STORED for a VIRTUAL generated column (attgenerated should be 'v')\n  full stdout=%q", res.Stdout)
 		}
 		// **Slice 60 (asserted):** a MATERIALIZED VIEW must round-trip. pg_dump
@@ -10242,25 +10243,25 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// slice-51/53 checks only assert the ADD CONSTRAINT TEXT is present; none
 		// pinned its POSITION relative to the two base tables. Empirically verified
 		// vs goopg's own pg_dump output: CREATE TABLE bar @16740 and baz @16927 both
-		// precede `ADD CONSTRAINT baz_x_fkey` @39048 (post-data). (strings.Index
+		// precede `ADD CONSTRAINT baz_x_y_fkey` @39048 (post-data). (strings.Index
 		// returns the first occurrence; each marker is a unique header.)
-		fkOff := strings.Index(res.Stdout, "ADD CONSTRAINT baz_x_fkey")
+		fkOff := strings.Index(res.Stdout, "ADD CONSTRAINT baz_x_y_fkey")
 		barOff := strings.Index(res.Stdout, "CREATE TABLE public.bar (")
 		bazOff := strings.Index(res.Stdout, "CREATE TABLE public.baz (")
 		switch {
 		case fkOff < 0:
-			t.Errorf("pg_dump missing ADD CONSTRAINT baz_x_fkey for FK dependency-order check\n  full stdout=%q", res.Stdout)
+			t.Errorf("pg_dump missing ADD CONSTRAINT baz_x_y_fkey for FK dependency-order check\n  full stdout=%q", res.Stdout)
 		case barOff < 0:
 			t.Errorf("pg_dump missing CREATE TABLE public.bar for FK dependency-order check\n  full stdout=%q", res.Stdout)
 		case bazOff < 0:
 			t.Errorf("pg_dump missing CREATE TABLE public.baz for FK dependency-order check\n  full stdout=%q", res.Stdout)
 		default:
 			if fkOff < barOff {
-				t.Errorf("pg_dump emitted the FK ADD CONSTRAINT before its REFERENCED table — unrestorable dump: baz_x_fkey at %d precedes CREATE TABLE public.bar at %d\n  full stdout=%q",
+				t.Errorf("pg_dump emitted the FK ADD CONSTRAINT before its REFERENCED table — unrestorable dump: baz_x_y_fkey at %d precedes CREATE TABLE public.bar at %d\n  full stdout=%q",
 					fkOff, barOff, res.Stdout)
 			}
 			if fkOff < bazOff {
-				t.Errorf("pg_dump emitted the FK ADD CONSTRAINT before its OWNING table — unrestorable dump: baz_x_fkey at %d precedes CREATE TABLE public.baz at %d\n  full stdout=%q",
+				t.Errorf("pg_dump emitted the FK ADD CONSTRAINT before its OWNING table — unrestorable dump: baz_x_y_fkey at %d precedes CREATE TABLE public.baz at %d\n  full stdout=%q",
 					fkOff, bazOff, res.Stdout)
 			}
 		}
@@ -10414,7 +10415,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// ` WHERE (b > 0)` after the operator list and before DEFERRABLE
 		// (ruleutils.c:1564). A regression dropping the clause would silently
 		// promote the partial exclusion to one applying to every row on restore.
-		if !strings.Contains(res.Stdout, "ADD CONSTRAINT pex_excl EXCLUDE USING btree (a WITH =) WHERE (b > 0);") {
+		if !strings.Contains(res.Stdout, "ADD CONSTRAINT pex_excl EXCLUDE USING btree (a WITH =) WHERE ((b > 0));") {
 			t.Errorf("pg_dump dropped the WHERE predicate on a partial EXCLUDE; missing the pex_excl line\n  full stdout=%q", res.Stdout)
 		}
 		// **Slice 311 (asserted):** a FOREIGN KEY with `ON DELETE SET NULL`
@@ -11040,7 +11041,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// MAPPING entries must round-trip through pg_dump. Verified byte-for-byte
 		// against real PG 18.3's own pg_dump output for the identical DDL: the
 		// PARSER clause resolves the bare `pg_catalog."default"` name via the
-		// built-in pg_ts_parser row (catalog.BuiltinTSParserOID), and dumpTSConfig
+		// built-in pg_ts_parser row (catalog.DefaultTSParserOID), and dumpTSConfig
 		// re-emits the two-token ADD MAPPING as two separate ALTER statements (one
 		// per distinct token type, even though both were added in a single input
 		// ALTER ... FOR asciiword, word WITH simple statement here) because it
@@ -11728,6 +11729,8 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// `DEFAULT;\n`; scrub that exact line first so this domain-only check stays
 		// precise.
 		dfltScrub := strings.ReplaceAll(res.Stdout, "ATTACH PARTITION public.pdef_def DEFAULT;\n", "")
+		// PostgreSQL begins a CASE on a line of its own.
+		dfltScrub = strings.ReplaceAll(dfltScrub, "DEFAULT \nCASE\n", "")
 		if strings.Contains(dfltScrub, "DEFAULT;\n") || strings.Contains(dfltScrub, "DEFAULT \n") {
 			t.Errorf("pg_dump emitted a spurious empty DEFAULT on the domain (slice-90 pg_get_expr(NULL) regressed)\n  full stdout=%q", res.Stdout)
 		}

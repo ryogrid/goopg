@@ -108,8 +108,8 @@ func TestRelationStatsPeekStagingNonAllocating(t *testing.T) {
 	const (
 		sess1 = uint64(11)
 		sess2 = uint64(12)
-		oidA  = uint32(600001)
 	)
+	oidA := relStatKey{5, 600001}
 
 	if _, found := m.peekStaging(sess1, oidA); found {
 		t.Fatalf("peekStaging on untouched OID must report not-found")
@@ -142,7 +142,7 @@ func TestPgStatGetXactTuplesInsertedSQL(t *testing.T) {
 	ctx, _, cleanup := newStorageFixture(t)
 	defer cleanup()
 
-	const oid = uint32(600101)
+	oid := relStatKey{5, 600101}
 
 	// Untouched OID: 0, never NULL.
 	rows := runQueryRows(t, ctx, "SELECT pg_stat_get_xact_tuples_inserted(600101)")

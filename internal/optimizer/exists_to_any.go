@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"os"
-	"strings"
 	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/parser"
@@ -29,8 +28,8 @@ import (
 //	         (ANY (c_customer_sk = (hashed SubPlan 4).col1)))
 //
 // The trigger for the class is the `OR` of `EXISTS`: an OR-ed sublink can
-// never become a semi-join (unnestExistsExpr requires a top-level
-// conjunct), and before this pass goopg had nothing between "unnest to a
+// never become a semi-join (the pull-up requires a top-level
+// conjunct), and before this pass goopg had nothing between "pull up to a
 // semi-join" and "re-execute per outer row".
 //
 // The conversion's output rides the EXISTING hashed-SubPlan machinery:
@@ -54,11 +53,10 @@ import (
 //
 // # Deliberate divergences from upstream (ledger rows, 2026-07-31)
 //
-//   - PG builds BOTH the plain and the hashed SubPlan and defers the
-//     choice to setrefs.c (AlternativeSubPlan). goopg has no alternative-
-//     subplan machinery and — per `M0125-0026` §C5 — no cardinality above
-//     base scans to choose with, so the conversion is unconditional when
-//     the shape matches, with GOOPG_EXISTS_TO_ANY=off as the escape.
+//   - Upstream converts an EXISTS only if the hashed form is the cheaper one.
+//     exists_hashed.go makes that choice before this pass; what it leaves is
+//     converted here whatever it costs, with GOOPG_EXISTS_TO_ANY=off as the
+//     escape.
 //   - Single correlation equality only. PG's testexpr can be a ROW
 //     comparison over N pairs; goopg's InExpr operand is single-column
 //     (see subplan_hash.go's "goopg's IN test expressions are
@@ -95,12 +93,8 @@ func existsToAnyEnabled() bool { return existsToAnyOn.Load() }
 // operand this pass synthesises is an ordinary host-scope ColumnRef, so
 // it must not be created while index-rewriting passes are still running.
 //
-// The walk always runs, independent of existsToAnyEnabled: besides the
-// gated EXISTS→ANY conversion it also re-resolves any SubPlan-bearing
-// InExpr's Operand index (fixInExprOperandIndex, M0125-0042), which is an
-// unconditional correctness fix, not an optimisation the kill switch should
-// disable. GOOPG_EXISTS_TO_ANY=off gates only the conversion itself, applied
-// at the *ExistsExpr case below.
+// GOOPG_EXISTS_TO_ANY=off gates only the conversion itself, applied at the
+// *ExistsExpr case below.
 func rewriteExistsToAny(root Node) Node {
 	rewriteExistsToAnyNode(root)
 	return root
@@ -223,15 +217,12 @@ func rewriteExistsToAnyNode(node Node) {
 //
 // `M0125-0026` §C3 names the trigger precisely: the class is `EXISTS OR
 // EXISTS`, and its control is Q69, whose three EXISTS are AND-ed and
-// which unnestExistsExpr turns into a proper `Hash Join (ANTI)/(SEMI)`
+// which the pull-up turns into a proper `Hash Join (ANTI)/(SEMI)`
 // chain that completes. An EXISTS that IS a top-level conjunct therefore
 // already has a better transformation available, and one that keeps the
 // body streaming instead of materialising it; converting it here would
 // pre-empt that pass on a shape it handles well. Where the semi-join
-// pull-up declines for a reason of its own — a correlation folded into an
-// IndexScan key, or one held in a Join.Predicate that
-// collectUnnestParamsAndResiduals' Filter-only walk never inspects — the
-// SubPlan survives exactly as it does today. Widening the conversion to
+// pull-up declines for a reason of its own the SubPlan survives exactly as it does today. Widening the conversion to
 // those is deferred (ledger row 2026-07-31): upstream converts
 // unconditionally because it can price both alternatives in setrefs.c,
 // and §C5 says goopg cannot.
@@ -264,7 +255,6 @@ func rewriteExistsToAnyQual(e Expr, hostRow Schema, underOr bool) Expr {
 		case *ExistsExpr:
 			rewriteExistsToAnyNode(s.Plan)
 		case *InExpr:
-			fixInExprOperandIndex(s, hostRow)
 			rewriteExistsToAnyNode(s.Plan)
 		case *SubqueryExpr:
 			rewriteExistsToAnyNode(s.Plan)
@@ -300,9 +290,7 @@ func existsToAny(ex *ExistsExpr, hostRow Schema) *InExpr {
 
 	// Exactly one correlation reference in the body's own scope, at
 	// Level 1 (the immediate host). Deeper sublinks may keep their own
-	// references as long as none reaches PAST the body — the same
-	// accounting rule collectUnnestParamsAndResiduals applies, and for
-	// the same reason: after the conversion the host row is no longer on
+	// references as long as none reaches PAST the body — after the conversion the host row is no longer on
 	// the OuterRows stack when the body runs.
 	var outerRefs []*OuterColumnRef
 	escapes := false
@@ -354,11 +342,10 @@ func existsToAny(ex *ExistsExpr, hostRow Schema) *InExpr {
 	// The sub-column must resolve — by index AND by name — in the
 	// holder's output schema, which is the row the projection added
 	// below is evaluated against. Name-check as well as bounds-check:
-	// an in-range index pointing at the wrong column is the silent case
-	// (the same reasoning as unnestExistsExpr's R3-4 validation).
+	// an in-range index pointing at the wrong column is the silent case.
 	baseSchema := base.Output()
 	if subCol.Index < 0 || subCol.Index >= len(baseSchema) ||
-		!strings.EqualFold(baseSchema[subCol.Index].Name, subCol.Name) {
+		baseSchema[subCol.Index].Name != subCol.Name {
 		return nil
 	}
 
@@ -370,9 +357,7 @@ func existsToAny(ex *ExistsExpr, hostRow Schema) *InExpr {
 	// so the index inside the body can be stale by the time this pass
 	// runs, and reading the stale slot yields a value set that matches
 	// nothing (TPC-DS Q35: 0 rows instead of 100, found by probe before
-	// this resolve existed). Same hazard, same remedy as M0071-0003 in
-	// unnestExistsExpr's residual lifting — except that a decline here is
-	// free, so ambiguity is refused rather than resolved by fallback.
+	// this resolve existed). A decline is free, so ambiguity is refused.
 	operandIdx, ok := resolveHostOperandIdx(hostRow, outerRef)
 	if !ok {
 		return nil
@@ -444,8 +429,8 @@ func existsToAny(ex *ExistsExpr, hostRow Schema) *InExpr {
 // joinedRowSchema is the row a join's predicate is evaluated against:
 // the left side's columns followed by the right side's. It is NOT the
 // join's Output() — a SEMI/ANTI join publishes only its left input, but
-// its predicate still sees the padded row (the convention
-// unnestExistsExpr encodes as `outerWidth + innerIndex`).
+// its predicate still sees the padded row (inner columns
+// at `outerWidth + innerIndex`).
 func joinedRowSchema(left, right Node) Schema {
 	ls, rs := left.Output(), right.Output()
 	out := make(Schema, 0, len(ls)+len(rs))
@@ -454,84 +439,17 @@ func joinedRowSchema(left, right Node) Schema {
 	return out
 }
 
-// resolveHostOperandIdx locates the outer reference's column in the row
-// the host qual is evaluated against, and reports false when it cannot
-// do so unambiguously.
-//
-// It is deliberately stricter than resolveOuterSchemaIdx (unnest.go),
-// which returns the caller's stale index as a last resort: that fallback
-// exists because its callers have already committed to a rewrite by the
-// time they resolve. This pass has not — declining leaves a correct, if
-// slow, SubPlan — so an ambiguous name is a decline, not a guess.
+// resolveHostOperandIdx is the place of the outer reference's column in the row the
+// host qual is evaluated against.
 func resolveHostOperandIdx(hostRow Schema, ref *OuterColumnRef) (int, bool) {
-	return resolveHostColumnIdx(hostRow, ref.Name, ref.Index, ref.SourceTableIdx)
+	return resolveHostColumnIdx(hostRow, ref.Name, ref.Index)
 }
 
-// resolveHostColumnIdx is the shared core of resolveHostOperandIdx and
-// fixInExprOperandIndex: locate a column by (name, recorded index,
-// source-table id) in the row a qual is evaluated against, declining on
-// ambiguity rather than guessing. One implementation for both an
-// OuterColumnRef (correlated EXISTS→ANY) and a plain ColumnRef (hand-written
-// IN (subquery) operand, M0125-0042) — the resolution rule is identical,
-// only the caller's Expr type differs.
-func resolveHostColumnIdx(hostRow Schema, name string, idx int, srcIdx int16) (int, bool) {
-	// Exact hit at the recorded index, confirmed by name and (when the
-	// binder recorded one) by FROM-binding identity.
-	if idx >= 0 && idx < len(hostRow) &&
-		strings.EqualFold(hostRow[idx].Name, name) &&
-		(srcIdx == 0 || hostRow[idx].SourceTableIdx == srcIdx) {
-		return idx, true
-	}
-	// SourceTableIdx disambiguates self-joins, where Name alone cannot.
-	if srcIdx != 0 {
-		found, n := -1, 0
-		for i, c := range hostRow {
-			if strings.EqualFold(c.Name, name) && c.SourceTableIdx == srcIdx {
-				found, n = i, n+1
-			}
-		}
-		if n == 1 {
-			return found, true
-		}
-		return 0, false
-	}
-	found, n := -1, 0
-	for i, c := range hostRow {
-		if strings.EqualFold(c.Name, name) {
-			found, n = i, n+1
-		}
-	}
-	if n == 1 {
-		return found, true
-	}
-	return 0, false
-}
-
-// fixInExprOperandIndex re-resolves a SubPlan-bearing InExpr's Operand
-// ColumnRef Index by Name against hostRow — the row the qual holding this
-// InExpr is evaluated against.
-//
-// M0125-0042: a hand-written `col IN (subquery)` predicate that cannot
-// unnest (an OR-ed pair, e.g.) keeps whatever Index the binder assigned
-// against a partial join layout during planning. Unlike an unnested single
-// IN, nothing routes it through a Name-based rebind afterwards, so a later
-// layout rewrite or bindings remap can leave it stale: right
-// Name, wrong column, silently — EXPLAIN still prints the Name, and
-// compareEq's cross-type coercion answers instead of raising when the stale
-// slot lands on a column of a different type. Skip the sublink's own Plan
-// (in.Plan): its indices are inner-scope and rewriteExistsToAnyNode walks
-// it separately under its own hostRow.
-func fixInExprOperandIndex(in *InExpr, hostRow Schema) {
-	if in.Plan == nil {
-		return
-	}
-	ref, ok := in.Operand.(*ColumnRef)
-	if !ok {
-		return
-	}
-	if idx, ok := resolveHostColumnIdx(hostRow, ref.Name, ref.Index, ref.SourceTableIdx); ok {
-		ref.Index = idx
-	}
+// resolveHostColumnIdx is idx if the column there has the name; if not, the sublink
+// keeps its SubPlan. It looks for no other column of that name: a subquery gives
+// columns other names, and then the only `c` of a row can be that of another table.
+func resolveHostColumnIdx(hostRow Schema, name string, idx int) (int, bool) {
+	return idx, idx >= 0 && idx < len(hostRow) && hostRow[idx].Name == name
 }
 
 // existsBodySpineSimple reports whether the EXISTS body's own spine is a

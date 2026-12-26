@@ -35,7 +35,7 @@ func isCharacterStringType(t catalog.Type) bool {
 	if t.IsArray {
 		return false
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "text", "varchar", "character varying", "bpchar", "character", "char", "name":
 		return true
 	}
@@ -78,12 +78,23 @@ func compareText(a, b Datum) int {
 
 // compareDatumTyped is compareDatum for values of expression e: when e is a
 // character string and the values' shape would make compareDatum guess, they
-// compare as plain strings.
+// compare as plain strings. The values of a type with a key image are images
+// already (evalSortKeyValue); compareValues is for others.
 func compareDatumTyped(a, b Datum, pos int, e optimizer.Expr) (int, error) {
 	if textShapeAmbiguous(a, b) && exprIsCharacterString(e) {
 		return compareText(a, b), nil
 	}
 	return compareDatum(a, b, pos)
+}
+
+// compareValues is compareDatumTyped for the values themselves.
+func compareValues(ctx *Context, a, b Datum, pos int, e optimizer.Expr) (int, error) {
+	if needImages(a, b) && !isTextColumn(e) {
+		if t, ok := keyImageType(e, nil); ok {
+			a, b = keyImage(ctx, t, a), keyImage(ctx, t, b)
+		}
+	}
+	return compareDatumTyped(a, b, pos, e)
 }
 
 // compareDatumPlain is compareDatum with the character-string decision

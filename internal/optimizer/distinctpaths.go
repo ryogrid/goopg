@@ -24,6 +24,8 @@ package optimizer
 // the second candidate below plus the arm mapping.
 
 import (
+	"slices"
+
 	"github.com/goopg/goopg/internal/catalog"
 )
 
@@ -84,6 +86,7 @@ func createDistinctPaths(u *upperRels, distinctNode *Distinct, cat catalog.Catal
 	}
 
 	addDistinctPaths(distinctRel, seed, distinctNode, child, cp, ps)
+	addPresortedDistinctPaths(distinctRel, inputRows, distinctNode, cp)
 	// M0146-0005bf: create_partial_distinct_paths dedups
 	// `input_rel->cheapest_partial_path` (planner.c:4897-4930), priced at
 	// that path's own per-worker cost — the aggregate split's M0146-0005ap
@@ -127,7 +130,7 @@ func sizeDistinctRelFromNode(rel *RelOptInfo, distinctNode *Distinct) {
 		return
 	}
 	cols := distinctNode.Output()
-	rows := estimateDistinctRows(cols, distinctNode.Child)
+	rows := estimateDistinctRows(distinctNode)
 	if rows < 1 {
 		rows = 1
 	}
@@ -135,48 +138,6 @@ func sizeDistinctRelFromNode(rel *RelOptInfo, distinctNode *Distinct) {
 	rel.Width = nodeTupleWidth(distinctNode)
 	rel.NCols = len(cols)
 	rel.AvgVarBytes = nodeAvgVarBytes(cols)
-}
-
-// distinctOutputSatisfiesOrder reports whether a DISTINCT node's output
-// already delivers a required ORDER BY, making the M0097-0046 outer Sort
-// redundant (R84). Sound iff ALL of the following hold:
-//
-//   - out is *Distinct (type-gate, fail-closed): its executor,
-//     distinctOp, hash-dedups then ALWAYS re-sorts ascending,
-//     NULLs last, over all columns — input order is destroyed,
-//     so the delivered order is exactly (c0 ASC NL, c1 ASC NL,
-//     …). *DistinctOn streams input order instead (different
-//     operator, different argument — out of scope here).
-//   - every required key is ASC with nulls-last (read from the
-//     effective SortKey entries — sortByNullsFirst already
-//     applied — never the raw parser flags).
-//   - the required keys are a positional prefix of the output:
-//     key i is a ColumnRef with Index == i, for positions
-//     0..n-1 in order. A full-row lexicographic ASC/NL order
-//     satisfies exactly its prefixes — ORDER BY (c1) alone is
-//     NOT satisfied by a (c0,c1) ordering.
-//
-// Anything else keeps the Sort. In particular DESC, explicit
-// NULLS FIRST, non-ColumnRef keys, and non-prefix keys all
-// decline — root-0036/DESC behavior is preserved by
-// construction.
-func distinctOutputSatisfiesOrder(out Node, outerKeys []SortKey) bool {
-	if _, ok := out.(*Distinct); !ok {
-		return false
-	}
-	if len(outerKeys) == 0 {
-		return false
-	}
-	for i, k := range outerKeys {
-		if k.Desc || k.NullsFirst {
-			return false
-		}
-		cr, ok := k.Expr.(*ColumnRef)
-		if !ok || cr.Index != i {
-			return false
-		}
-	}
-	return true
 }
 
 // distinctAllColKeys is one ascending SortKey per output column — the input
@@ -228,13 +189,15 @@ func distinctClauseKeys(orderKeys []SortKey, cols Schema) []SortKey {
 	return keys
 }
 
-// distinctAllKeyCols is every output position — the `DistinctOn.KeyCols`
-// for the unique candidate (full-row dedup).
-func distinctAllKeyCols(child Node) []int {
-	n := len(child.Output())
-	cols := make([]int, 0, n)
-	for i := 0; i < n; i++ {
-		cols = append(cols, i)
+// keyCols are the output columns to compare, for the unique candidate: those of
+// Keys, or all if they are all constant.
+func (n *Distinct) keyCols() []int {
+	all := !slices.Contains(n.Redundant, false)
+	var cols []int
+	for i := range n.schema {
+		if all || i >= len(n.Redundant) || !n.Redundant[i] {
+			cols = append(cols, i)
+		}
 	}
 	return cols
 }
@@ -268,6 +231,76 @@ func addDistinctPaths(distinctRel *RelOptInfo, seed *Path, distinctNode *Distinc
 	addPath(distinctRel, unique, distinctUniqueProducer)
 }
 
+// addPresortedDistinctPaths adds a Unique over each path of the input that comes
+// in the order of the DISTINCT keys, or in a part of it (make_ordered_path). The
+// keys are not reordered to fit a path (enable_distinct_reordering).
+func addPresortedDistinctPaths(rel *RelOptInfo, inputRows float64, distinctNode *Distinct, cp costParams) {
+	child := distinctNode.Child
+	keys := distinctNode.Keys()
+	want := pathkeysForSortKeys(keys)
+	for _, in := range presortedInputs(rel, child, want, inputRows, cp) {
+		addPath(rel, &Path{
+			Kind: PathDistinct, Distinct: distinctNode, Unique: true,
+			Rel: rel, Rows: rel.Rows, DisabledNodes: in.DisabledNodes,
+			Cost:     uniquePathCost(in.Cost.Startup, in.Cost.Total, inputRows, len(keys), cp),
+			Pathkeys: want, Children: []*Path{in},
+		}, distinctUniqueProducer)
+	}
+}
+
+// presortedInputs has the paths of the search below child that come in the order
+// want of child's output, and those that come in a part of it below an
+// Incremental Sort (make_ordered_path).
+func presortedInputs(rel *RelOptInfo, child Node, want []PathKey, inputRows float64, cp costParams) []*Path {
+	input := searchedJoinInputRelOf(child)
+	if input == nil || len(want) == 0 {
+		return nil
+	}
+	// The keys of the paths are in the columns of the search.
+	below, root := slices.Clone(want), child
+	for {
+		proj, ok := root.(*Project)
+		if !ok || proj.isFromJoinSearch() {
+			break
+		}
+		for i := range below {
+			e, ok := substituteProjectTargets(below[i].Expr, proj.Targets)
+			if !ok {
+				return nil
+			}
+			below[i].Expr = e
+		}
+		root = proj.Child
+	}
+	var out []*Path
+	have := validatedSearchCandidateKeys(input.Pathlist, root.Output())
+	for i, p := range input.Pathlist {
+		if p == nil || p.RequiredOuter != 0 {
+			continue
+		}
+		contained, common := input.usefulKeys.countContainedIn(have[i], below)
+		if !contained && (common == 0 || !cp.enableIncrementalSort) {
+			continue
+		}
+		n := searchedCandidateInput(child, p)
+		if n == nil {
+			continue
+		}
+		in := newPrebuiltPath(rel, n)
+		in.ParallelSafe = rel.ParallelSafeForPath() && p.ParallelSafe
+		in.Rows, in.Cost = inputRows, p.Cost
+		in.DisabledNodes, in.disabledBelow = p.DisabledNodes, true
+		if contained {
+			in.Pathkeys = want
+		} else {
+			in.Pathkeys = want[:common]
+			in = incrementalSortPathOver(rel, in, child, want, common, cp, -1)
+		}
+		out = append(out, in)
+	}
+	return out
+}
+
 // addUnionDistinctPaths is the same pair for a UNION (distinct), in
 // generate_union_paths' order: the hashed aggregate first, then Sort ->
 // Unique (prepunion.c, `if (can_hash)` precedes `if (can_sort)`).
@@ -290,8 +323,8 @@ func distinctCandidates(distinctRel *RelOptInfo, seed *Path, distinctNode *Disti
 		Kind: PathDistinct, Distinct: distinctNode,
 		Rel: distinctRel, Rows: numDistinct,
 		DisabledNodes: disabledNodesFor(!ps.EnableHashAgg, seed),
-		Cost: costAgg(cp, AggStrategyHashed, inputRows, seed.Cost.Startup, seed.Cost.Total,
-			len(child.Output()), numDistinct, 0, 0),
+		Cost: distinctTarget(child).over(cp, costAgg(cp, AggStrategyHashed, inputRows, seed.Cost.Startup, seed.Cost.Total,
+			len(distinctNode.Keys()), numDistinct, 0, nodeTupleWidth(child)), numDistinct),
 		Children: []*Path{seed},
 	}
 
@@ -308,10 +341,7 @@ func distinctCandidates(distinctRel *RelOptInfo, seed *Path, distinctNode *Disti
 	// as generate_union_paths does (`if (groupList != NIL) path =
 	// create_sort_path(...)`, prepunion.c) — M0141-S2b-4a.
 	sortInput := seed
-	keys := distinctAllColKeys(child)
-	if len(distinctNode.SortKeys) == len(keys) {
-		keys = distinctNode.SortKeys
-	}
+	keys := distinctNode.Keys()
 	if len(keys) > 0 {
 		sortInput = sortPathForBounded(seed, pathkeysForSortKeys(keys), cp, -1)
 	}
@@ -362,10 +392,7 @@ func addPartialDistinctPaths(u *upperRels, distinctRel *RelOptInfo, seed *Path, 
 	// derivation `distinctCandidates` makes for the serial Unique. A
 	// zero-column output is upstream's LIMIT-1 arm — declined here rather
 	// than modelled.
-	keys := distinctAllColKeys(child)
-	if len(distinctNode.SortKeys) == len(keys) {
-		keys = distinctNode.SortKeys
-	}
+	keys := distinctNode.Keys()
 	if len(keys) == 0 {
 		traceUpperGate("distinct-upper", "refused", "gate=keys")
 		return
@@ -435,10 +462,11 @@ func addPartialDistinctPaths(u *upperRels, distinctRel *RelOptInfo, seed *Path, 
 	}
 	// Upstream's numDistinctRows (planner.c:4897-4900): estimate_num_groups
 	// over the cheapest_partial_path's row count — the per-worker scale.
-	// Same ColumnRef-over-output-schema exprs estimateDistinctRows builds.
+	// Same exprs that estimateDistinctRows builds.
 	cols := child.Output()
 	exprs := make([]Expr, 0, len(cols))
-	for i, c := range cols {
+	for _, i := range distinctNode.keyCols() {
+		c := cols[i]
 		exprs = append(exprs, &ColumnRef{Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx})
 	}
 	partialGroups := float64(estimateNumGroups(exprs, child, int64(perWorkerRows)))
@@ -569,8 +597,8 @@ func addPartialDistinctPaths(u *upperRels, distinctRel *RelOptInfo, seed *Path, 
 		Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: hashSpec,
 		Rel: partialRel, Rows: partialGroups,
 		DisabledNodes: disabledNodesFor(!ps.EnableHashAgg, pseed),
-		Cost: costAgg(cp, AggStrategyHashed, perWorkerRows, pseed.Cost.Startup, pseed.Cost.Total,
-			len(cols), partialGroups, 0, 0),
+		Cost: distinctTarget(distinctNode.Child).over(cp, costAgg(cp, AggStrategyHashed, perWorkerRows, pseed.Cost.Startup, pseed.Cost.Total,
+			len(cols), partialGroups, 0, nodeTupleWidth(distinctNode.Child)), partialGroups),
 		ParallelSafe:    true,
 		ParallelWorkers: workers,
 		Children:        []*Path{pseed},

@@ -13,10 +13,6 @@ import (
 
 const templateObjectsFile = "testdata/template_objects.txt"
 
-var templateObjectsDiffer = differs(map[string][]string{
-	"for every view: all columns of its table are fetched": {"SELECT * FROM v ORDER BY x"},
-})
-
 func TestTemplateObjects(t *testing.T) {
 	oracle := os.Getenv("GOOPG_PGFDW_ORACLE")
 	remote := startRemote(t, localInstallBin(t))
@@ -50,5 +46,5 @@ func TestTemplateObjects(t *testing.T) {
 		}
 		return
 	}
-	compareFdwSteps(t, steps, templateObjectsFile, templateObjectsDiffer)
+	compareFdwSteps(t, steps, templateObjectsFile, differs(nil))
 }

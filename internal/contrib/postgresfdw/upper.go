@@ -3,8 +3,9 @@ package postgresfdw
 import (
 	"slices"
 
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // Port of the parts of postgres_fdw.c that push grouping, the last sort and
@@ -39,7 +40,7 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 		return nil
 	}
 	p := &relPrivate{scanSettings: in.scanSettings, ctx: in.ctx, cat: in.cat, userID: in.userID, conn: in.conn,
-		relStartup: -1, relTotal: -1, retrievedRows: -1, remoteSel: 1,
+		relStartup: -1, relTotal: -1, retrievedRows: -1,
 		relName: &relName{aggregate: in.relName}}
 	r := &RelInfo{Kind: UpperRel, Server: in.rel.Server, Outer: in.rel}
 	p.rel = r
@@ -80,11 +81,12 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 	for i := range u.ColumnAt {
 		u.ColumnAt[i] = -1
 	}
-	// add puts n on the target list unless it is there.
-	add := func(n rexpr.Node, e optimizer.Expr) int {
-		at := slices.IndexFunc(r.GroupedTlist, func(t rexpr.TargetEntry) bool { return rexpr.Equal(t.Expr, n) })
-		if at >= 0 {
-			return at
+	// add puts n on the target list, if it is not there or an item of GROUP BY.
+	add := func(n rexpr.Node, e optimizer.Expr, item bool) int {
+		if !item {
+			if at := p.tlistAt(n); at >= 0 {
+				return at
+			}
 		}
 		out := optimizer.FdwUpperColumn{Name: "?column?", Type: optimizer.ExprType(e), Expr: e}
 		if cr, ok := e.(*optimizer.ColumnRef); ok {
@@ -101,7 +103,7 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 		} else if scope.TypeOID(out.Type) != n.Type() {
 			// goopg would read the value as another type. For some aggregates
 			// (bool_and, percentile_cont) it only declares another one.
-			if _, ok := n.(*rexpr.Aggref); !ok || n.Type() >= rexpr.FirstGenbkiObjectID {
+			if _, ok := n.(*rexpr.Aggref); !ok || n.Type() >= parsefunc.FirstGenbkiObjectID {
 				return -1
 			}
 			out.Type = p.paramType(e, n.Type())
@@ -116,7 +118,7 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 		optimizer.AddColumns([]optimizer.Expr{e}, used)
 		for i := range used {
 			if used[i] && !isKey(i) {
-				if add(columns[i], c.UpperColumn(i)) < 0 {
+				if add(columns[i], c.UpperColumn(i), false) < 0 {
 					return false
 				}
 			}
@@ -128,7 +130,7 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 		u.TargetAt[i] = -1
 		n, reason := scope.Resolve(e)
 		if reason == "" && IsForeignExpr(p.cat, r, n) && !IsForeignParam(r, n) {
-			u.TargetAt[i] = add(n, e)
+			u.TargetAt[i] = add(n, e, slices.ContainsFunc(u.Clause, func(g optimizer.FdwGroupItem) bool { return g.Target == i }))
 		}
 		if u.TargetAt[i] < 0 && !parts(e) {
 			return nil
@@ -141,17 +143,20 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 			p.remoteHaving = append(p.remoteHaving, e)
 			continue
 		}
-		p.localConds = append(p.localConds, e)
+		p.addLocalCond(c, e)
 		if !parts(e) {
 			return nil
 		}
 	}
 	// All keys are sent, whether the query shows them or not.
-	for i, n := range columns {
-		if !isKey(i) {
-			continue
+	for i, g := range u.Clause {
+		n, at := columns[g.Column], -1
+		if g.Target >= 0 {
+			at = u.TargetAt[g.Target]
 		}
-		at := add(n, c.UpperColumn(i))
+		if at < 0 {
+			at = add(n, c.UpperColumn(g.Column), false)
+		}
 		if at < 0 {
 			return nil
 		}
@@ -166,7 +171,7 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 		}
 	}
 	for i, n := range columns {
-		u.ColumnAt[i] = slices.IndexFunc(r.GroupedTlist, func(t rexpr.TargetEntry) bool { return rexpr.Equal(t.Expr, n) })
+		u.ColumnAt[i] = p.tlistAt(n)
 	}
 	return p
 }
@@ -189,13 +194,13 @@ func tableColumn(c *optimizer.FdwRelContext, v *rexpr.Var) (*optimizer.ForeignSc
 // GetForeignFinalPath is add_foreign_ordered_paths and add_foreign_final_paths.
 func (Routine) GetForeignFinalPath(c *optimizer.FdwRelContext, f *optimizer.FdwFinal) (*optimizer.Path, error) {
 	p := c.Private.(*relPrivate)
-	x := pathExtra{finalSort: f.Sort}
+	x := pathExtra{finalSort: f.Sort && (f.HasLimit || p.rel.Kind == UpperRel)}
 	if f.Sort {
 		var ok bool
 		if p.rel.Kind == UpperRel {
 			x.sortKeys, ok = p.groupedSortKeys(f.SortKeys)
 		} else {
-			x.sortKeys, ok = p.remoteSortKeys(c, f.SortKeys)
+			x.sortKeys, ok = p.remoteSortKeys(c, f.SortKeys, false)
 		}
 		if !ok {
 			return nil, nil
@@ -233,25 +238,21 @@ func (Routine) GetForeignFinalPath(c *optimizer.FdwRelContext, f *optimizer.FdwF
 func (p *relPrivate) groupedSortKeys(keys []optimizer.PathKey) ([]SortKey, bool) {
 	var out []SortKey
 	for _, k := range keys {
-		n, reason := p.scope.Resolve(k.Expr)
+		n, reason := p.scope.Resolve(optimizer.SortOperand(k.Expr))
 		if reason != "" || containVolatileFunctions(p.cat, n) {
 			return nil, false
 		}
 		if _, isConst := n.(*rexpr.Const); isConst {
 			continue
 		}
-		lt, _, gt, ok := p.cat.SortOperators(n.Type())
-		if !ok || !IsForeignSortKey(p.cat, p.rel, n, btreeFamily) || p.tlistAt(n) < 0 {
+		op, family, ok := p.sortOperator(k, n)
+		if !ok || !IsForeignSortKey(p.cat, p.rel, n, family) || p.tlistAt(n) < 0 {
 			return nil, false
 		}
 		if slices.ContainsFunc(out, func(o SortKey) bool { return rexpr.Equal(o.Expr, n) }) {
 			continue
 		}
-		key := SortKey{Expr: n, SortOp: lt, NullsFirst: k.NullsFirst}
-		if !k.SortAsc {
-			key.SortOp = gt
-		}
-		out = append(out, key)
+		out = append(out, SortKey{Expr: n, SortOp: op, NullsFirst: k.NullsFirst})
 	}
 	return out, true
 }
@@ -275,12 +276,12 @@ func (p *relPrivate) groupingCosts(c *optimizer.FdwRelContext, ps *optimizer.Pla
 		rows = clampRowEst(p.retrievedRows * p.localCondsSel)
 	}
 	c.Rel.Rows = rows
-	p.relStartup = in.relStartup + (u.TransCost+ps.CPUOperatorCost*float64(len(u.GroupBy)))*inputRows
+	p.relStartup = in.relStartup + (u.TransCost+ps.CPUOperatorCost*float64(u.NumGroupKeys()))*inputRows
 	run := in.relTotal - in.relStartup + u.InputCost*inputRows
 	run += (u.FinalCost + ps.CPUTupleCost) * numGroups
 	_, remote := c.QualCost(p.remoteHaving)
-	_, local := c.QualCost(p.localConds)
-	run += remote*numGroups + local*p.retrievedRows + u.TargetCost*rows
+	run += remote*numGroups + p.localOps*ps.CPUOperatorCost*p.retrievedRows + u.TargetCost*rows
+	p.relStartup += p.localStart
 	p.relTotal = p.relStartup + run
 }
 

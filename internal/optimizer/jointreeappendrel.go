@@ -130,7 +130,7 @@ func (s *searchCtx) addAppendRelPartialPaths() {
 			s.trace.appendRel(rel.Relids, "unmarked")
 			continue
 		}
-		if !rel.ConsiderParallel {
+		if !rel.ConsiderParallel || s.relInfos[i].lateral != 0 {
 			s.trace.appendRel(rel.Relids, "no-cp")
 			continue
 		}

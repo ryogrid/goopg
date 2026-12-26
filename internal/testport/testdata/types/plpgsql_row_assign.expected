@@ -1,0 +1,36 @@
+set timezone to 'America/New_York';
+SET
+create type ct as (a timestamptz, b varchar(3), n numeric(4,1), i int, f bool);
+CREATE TYPE
+do $$ declare c ct := row('05/07/2020', 'abc', '1.26', '7', 't'); begin raise notice '%', c; end $$;
+NOTICE:  ("2020-05-07 00:00:00-04",abc,1.3,7,t)
+DO
+do $$ declare c ct := row(now()::text::text, 12, 1.26::float8, 1.7, 'yes'::text); begin raise notice '%', c.n; raise notice '%', c.i; raise notice '%', c.f; end $$;
+NOTICE:  1.3
+NOTICE:  2
+NOTICE:  t
+DO
+do $$ declare c ct; begin c := row(null, 'abcd', 1, 1, null); end $$;
+ERROR:  value too long for type character varying(3)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare c ct; begin c := row(null, 'abcd  '::text, 1, 1, null); end $$;
+ERROR:  value too long for type character varying(3)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare c ct; begin c := row(null, 'a', 12345, 1, null); end $$;
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 4, scale 1 must round to an absolute value less than 10^3.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare c ct; begin c := row(null, 'a', 1, 'x', null); end $$;
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare c ct; begin c := row(null, 'a', 1, 'x'::text, null); end $$;
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare c ct; begin c := row(null, 'a', 1); raise notice '%', c; end $$;
+NOTICE:  (,a,1.0,,)
+DO
+do $$ declare c ct; begin c := row(null, 'a', 1, 2, null, 3); raise notice '%', c; end $$;
+NOTICE:  (,a,1.0,2,)
+DO
+drop type ct;
+DROP TYPE

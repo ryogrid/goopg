@@ -79,7 +79,7 @@ func deduceNode(t ParamTyper, n Expr) {
 		settle(x.Operand, boolean)
 		return
 	case *BinaryOp:
-		if l, ok := x.Left.(*RowExpr); ok {
+		if l, ok := RowConstructor(x.Left); ok {
 			deduceRow(t, x.Op, l, x.Right)
 			return
 		}
@@ -87,6 +87,24 @@ func deduceNode(t ParamTyper, n Expr) {
 		for _, side := range []Expr{x.Left, x.Right} {
 			if c, ok := side.(*CastExpr); ok && !c.Explicit {
 				settle(c.Operand, exprType(c))
+			}
+		}
+	case *CaseExpr: // coerceCaseResults
+		results := []Expr{x.Else}
+		for _, w := range x.Whens {
+			results = append(results, w.Then)
+		}
+		for _, r := range results {
+			if c, ok := r.(*CastExpr); ok && !c.Explicit {
+				settle(c.Operand, exprType(c))
+			}
+		}
+	case *FuncCall:
+		if x.Op != nil { // resolved already, with the coercions of its operands
+			for _, a := range x.Args {
+				if c, ok := a.(*CastExpr); ok && !c.Explicit {
+					settle(c.Operand, exprType(c))
+				}
 			}
 		}
 	case *InExpr:
@@ -103,7 +121,8 @@ func deduceNode(t ParamTyper, n Expr) {
 			return
 		}
 	}
-	slots, ok := exprChildSlots(n)
+	var buf [4]exprSlot
+	slots, ok := exprChildSlots(buf[:0], n)
 	if !ok {
 		return
 	}
@@ -120,7 +139,7 @@ func deduceNode(t ParamTyper, n Expr) {
 	if !ok {
 		return
 	}
-	cs, _ := exprChildSlots(c)
+	cs, _ := exprChildSlots(buf[:0], c)
 	for i, s := range cs {
 		if s.expr == nil {
 			continue
@@ -179,11 +198,38 @@ func anyOpen(t ParamTyper, slots []exprSlot) bool {
 
 // deduceRow is make_row_comparison_op: one operator per pair.
 func deduceRow(t ParamTyper, op parser.OpCode, l *RowExpr, right Expr) {
-	r, ok := right.(*RowExpr)
+	r, ok := RowConstructor(right)
 	if !ok || len(l.Elems) != len(r.Elems) {
 		return
 	}
 	for i := range l.Elems {
 		deduceNode(t, &BinaryOp{Op: op, Left: l.Elems[i], Right: r.Elems[i]})
+	}
+}
+
+// deduceSetOpParams gives a parameter that is a column of one branch of a set
+// operation the type of the other branch, text if that is unknown as well.
+func deduceSetOpParams(cat catalog.Catalog, left, right Node, n int) {
+	t := paramTyper(cat)
+	if t == nil {
+		return
+	}
+	column := func(n Node, i int) (p *ParamRef, typ catalog.Type) {
+		if pr, ok := n.(*Project); ok {
+			if p = openParam(t, pr.Targets[i]); p != nil || isUntypedLiteral(pr.Targets[i]) {
+				return p, catalog.Type{Name: "text"}
+			}
+		}
+		return nil, n.Output()[i].Type
+	}
+	for i := 0; i < n; i++ {
+		lp, lt := column(left, i)
+		rp, rt := column(right, i)
+		if lp != nil {
+			t.Settle(lp.Number, rt)
+		}
+		if rp != nil {
+			t.Settle(rp.Number, lt)
+		}
 	}
 }

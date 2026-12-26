@@ -113,6 +113,9 @@ type searchCtx struct {
 	// parameterised inner that needs one of them may sit only under an
 	// outer path that kept its columns (paramOuterKeepsRHS).
 	semiDerivedRHS RelSet
+	// holders has the relations that each PlaceHolder is computed from, ph_eval_at
+	// without outer joins.
+	holders []RelSet
 
 	// joinrels is PG's `root->join_rel_level`: `joinrels[lev]` holds every
 	// RelOptInfo whose relset has exactly `lev` base rels. Index 0 is unused
@@ -166,19 +169,16 @@ type searchCtx struct {
 	// FROM order — the same correspondence `buildInitialRels` established when
 	// it derived relid `1<<i` from position i.
 	relInfos []baseRelInfo
+	// sizedMembers has the members that sizeForeignAppendRels made.
+	sizedMembers map[*RelOptInfo]*sizedAppend
 
 	// clauses is the join-clause bookkeeping the enumerator gates on — PG's
 	// per-rel `joininfo` lists, flattened (joinrestrict.go:91). nil is legal
 	// and means "no join qual anywhere", which phase 1's clauseless branch
 	// handles; every predicate on it is nil-safe. Set by `joinSearch`.
 	clauses *restrictInfoList
-	// pushedDown / pushedDownRelids are the WHERE conjuncts delayed above
-	// the outer joins they read and the joinrel that completes those joins:
-	// the whole problem (M0146-0224, tryJoinSearch). Set on the root problem
-	// only; that joinrel's clause list carries them as pushed-down
-	// restrictions.
-	pushedDown       []*restrictInfo
-	pushedDownRelids RelSet
+	// conjuncts are what clauses is made of, for what comes before that.
+	conjuncts []Expr
 
 	// builder is the sizing-and-costing collaborator `makeJoinRel` calls —
 	// P5.6's calcJoinrelSize and P5.4's add_paths_to_joinrel
@@ -203,6 +203,15 @@ type searchCtx struct {
 	// "no special joins" — a simple inner-join-only FROM clause — which is
 	// the fast path equivalent of an empty list. M0128-P1.2.
 	joinInfoList []*SpecialJoinInfo
+	nullsInner   []*SpecialJoinInfo // those with NullsInner
+	// joinRelsBefore is the number of join relations of the other searches of the
+	// query so far.
+	joinRelsBefore int
+	// memberJoins counts the joins of members (build_child_join_rel), which are in
+	// join_rel_list too.
+	memberJoins *int
+	// itemRank orders the initial rels, by relid (searchOrder); nil if they are in order.
+	itemRank []int
 	// fdwDerived has the side written first of the equivalence-class clauses
 	// that foreign relations have used (FdwRelContext.derive).
 	fdwDerived map[*restrictInfo]RelSet
@@ -233,6 +242,20 @@ type searchCtx struct {
 	// of the query, not of a relation. Read by `hasUsefulPathkeys`. Empty
 	// means "no special ordering requested", which is upstream's NIL.
 	queryPathkeys []PathKey
+	// partOfQuery says that the search is for some of the FROM clause's relations
+	// only: a joinlist inside another one.
+	partOfQuery bool
+	// outsideKeys are the sides of equalities with relations outside the search.
+	outsideKeys []outsideKey
+	// queryPathkeysCut says that the statement wants more than this. What a wrapper
+	// sorts has to be all of it.
+	queryPathkeysCut bool
+	target           targetCost // joinlistProblem.target
+	// foreignPathkeys says that queryPathkeys are in the columns of the scans of
+	// members (joinForeignMembers), and memberClauses are the originals of the
+	// clauses that forMembers has copied.
+	foreignPathkeys bool
+	memberClauses   []*restrictInfo
 	// groupPathkeys / distinctPathkeys are `root->group_pathkeys` and
 	// `distinct_pathkeys` (M0146-0223), read by truncate_useless_pathkeys'
 	// grouping and distinct arms (pathkeys_useful.go).
@@ -246,6 +269,11 @@ type searchCtx struct {
 	// planner assumed unconditionally. Consumed by `addIndexOnlyPaths`.
 	neededCols      map[string]bool
 	neededColsKnown bool
+
+	// volatileScans caches scanIsVolatile.
+	volatileScans map[*RelOptInfo]bool
+	// lateralKeys caches lateralLeafKeys.
+	lateralKeys map[*RelOptInfo][]*ColumnRef
 
 	// outputCols / outputColsKnown are the statement's ABOVE-TREE
 	// needed-column set (outputColumnNames), the union needed above the
@@ -284,13 +312,32 @@ func newSearchCtx(nrels int, cp costParams, joinInfoList []*SpecialJoinInfo) (*s
 	if nrels > maxSearchRels {
 		return nil, fmt.Errorf("join search: %d base relations exceeds the %d-relation relset width", nrels, maxSearchRels)
 	}
-	return &searchCtx{
+	s := &searchCtx{
 		joinrels:     make([][]*RelOptInfo, nrels+1),
+		memberJoins:  new(int),
 		relMap:       make(map[RelSet]*RelOptInfo),
 		nrels:        nrels,
 		cp:           cp,
 		joinInfoList: joinInfoList,
-	}, nil
+	}
+	for _, sj := range joinInfoList {
+		if sj != nil && sj.NullsInner {
+			s.nullsInner = append(s.nullsInner, sj)
+		}
+	}
+	return s, nil
+}
+
+// joinRelCount is the length of join_rel_list.
+func (s *searchCtx) joinRelCount() int {
+	n := 0
+	if s.memberJoins != nil {
+		n = *s.memberJoins
+	}
+	for lev := 2; lev < len(s.joinrels); lev++ {
+		n += len(s.joinrels[lev])
+	}
+	return n
 }
 
 // levelRels returns the rels at the given level, or nil when the level is out
@@ -466,6 +513,7 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			return nil, fmt.Errorf("join search: FROM item %d has no leaf node", i)
 		}
 		rows := initialRelRows(leaf, relInfos[i])
+		relInfos[i].filteredRows = int64(rows) // examine_variable reads vardata->rel->rows
 		width := nodeTupleWidth(leaf)
 		rel := newRelOptInfo(RelSet(1)<<uint(i), rows, width)
 		// The column count the hash geometry is solved for, from the same
@@ -476,15 +524,17 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 		// has never been ANALYZEd or is all-fixed-width — both are
 		// correct for hash sizing (M0128-P3.1).
 		ri := relInfos[i]
-		if ri.table != nil && ri.table.Stats != nil && len(ri.table.Stats.Columns) > 0 {
+		st := ri.statistics()
+		if st != nil && st.Stats != nil && len(st.Stats.Columns) > 0 {
 			var sum float64
-			for _, cs := range ri.table.Stats.Columns {
+			for _, cs := range st.Stats.Columns {
 				sum += cs.AvgWidth
 			}
 			rel.AvgVarBytes = sum
 			// The same widths unsummed, for the build-side narrowing
 			// (see RelOptInfo.ColVarBytes).
-			rel.ColVarBytes = tableColVarBytes(ri.table)
+			rel.ColVarBytes = tableColVarBytes(st)
+			rel.Width = columnsWidth(leaf.Output(), rel.ColVarBytes)
 		}
 		// `rel->consider_startup = (root->tuple_fraction > 0)`
 		// (relnode.c:211): a fast start is worth keeping paths for exactly when
@@ -515,24 +565,25 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			// M0146-0005az: a reference to a CTE that stays a CTE is
 			// cost_ctescan, not a sub-plan: its body is an initPlan.
 			p.Cost = c
-		} else if c, ok := appendRelSeqScanCost(cp, leaf, rel); ok && len(bindings) == 1 {
+		} else if c, ok := appendRelSeqScanCost(cp, leaf, rel); ok {
 			// M0148-0001c3a10 slice 9: a partitioned / inherited table's
 			// appendrel is cost_append over its members' seq scans, not the
 			// sub-plan floor below (which charged a cpu_tuple_cost per row at
 			// every UNION ALL link and every member's tableoid wrapper).
-			// Scope: an UNRESTRICTED appendrel that is the whole problem (one
-			// FROM item). Inside a join the honest Append cost exposes two
-			// missing PG mechanisms the floor happened to mask — plan-time
-			// pruning (k1) and expression partition-key tuple routing (P0-E31;
-			// regress partition_join 1879→1897 when applied everywhere) — and
-			// a restricted appendrel's members are priced below PG's while
-			// its child-rel paths are not (inherit's pm `order by a + 1`);
-			// ledgered.
+			// A restricted one has the paths of its members (addAppendRelChildPaths).
 			p.Cost = c
+		} else if ri.appendrel && len(bindings) == 1 {
+			// An Append, not a SubqueryScan over one. In a join it still has the
+			// price of the scan.
+			pc := upperInputPathCost(leaf)
+			p.Cost = Cost{Startup: pc.StartupCost, Total: pc.TotalCost}
+			p.DisabledNodes = prebuiltLeafDisabledNodes(cp, leaf)
 		} else if c, ok := costFunctionScanLeaf(cp, ri, leaf); ok {
 			// M0149-0001h1a80: a function scan is cost_functionscan, not a
 			// sub-plan.
 			p.Cost = c
+		} else if ri.subproblemAlts != nil || ri.trivialTarget {
+			p.Cost = costSubproblemLeaf(leaf)
 		} else if isSubplanLeaf(leaf) {
 			// M0144-0011b-1: a leaf that wraps a finished SUB-PLAN is not a
 			// relation and must not be priced as a scan of one — see
@@ -550,6 +601,10 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			// (costsize.c:295, 560, 1023). It was never counted, so a disabled
 			// method still won on cost (M0145-0029 follow-up).
 			p.DisabledNodes = prebuiltLeafDisabledNodes(cp, leaf)
+		}
+		if ri.lateral != 0 {
+			// PG's subquery scan path with required_outer = lateral_relids.
+			p.RequiredOuter, p.ParallelSafe = ri.lateral, false
 		}
 		addPath(rel, p, "joinsearch.prebuilt")
 		setCheapest(rel)
@@ -588,12 +643,13 @@ func appendRelSeqScanCost(cp costParams, leaf Node, rel *RelOptInfo) (Cost, bool
 		if !ok || scan.Table == nil || memberLocalFilter(m) != nil {
 			return Cost{}, false
 		}
-		pages, tuples := memberSeqScanSize(m, scan.Table)
+		pages, tuples := memberSeqScanSize(m, scan.Table, i == 0 && scan.Table.PartitionParentOID == 0)
 		mc := costSeqscan(cp, pages, tuples, 0)
 		if i == 0 {
 			c.Startup = mc.Startup
 		}
 		c.Total += mc.Total
+		scan.setPlanCost(PlanCost{StartupCost: mc.Startup, TotalCost: mc.Total, PlanRows: tuples, PlanWidth: TupleWidth(scan.Output())})
 	}
 	// The Append's rows are the members' rows summed — the rel's own size
 	// (set_append_rel_size).
@@ -601,12 +657,19 @@ func appendRelSeqScanCost(cp costParams, leaf Node, rel *RelOptInfo) (Cost, bool
 	return c, true
 }
 
+// hasInheritors says that tbl is no partitioned table and has children.
+func (s *searchCtx) hasInheritors(tbl *catalog.Table) bool {
+	im := inMemoryCat(s.cat)
+	return im != nil && tbl != nil && len(tbl.PartitionKey) == 0 && len(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0
+}
+
 // memberSeqScanSize is estimate_rel_size (plancat.c,
 // table_block_relation_estimate_size) for an appendrel member's table: the
 // live size when the table is ANALYZEd (liveRelSize), otherwise its current
 // block count through the 10-page heuristic for a never-vacuumed relation —
 // PG prices an empty regress partition at 10 pages and their tuple density.
-func memberSeqScanSize(member Node, tbl *catalog.Table) (int64, float64) {
+// parent marks the table whose children the others are.
+func memberSeqScanSize(member Node, tbl *catalog.Table, parent bool) (int64, float64) {
 	if p, t, ok := liveRelSize(tbl); ok {
 		return p, t
 	}
@@ -620,7 +683,7 @@ func memberSeqScanSize(member Node, tbl *catalog.Table) (int64, float64) {
 	}
 	in := relSizeInputs{
 		curpages:    blocks,
-		hasSubclass: len(tbl.PartitionKey) > 0,
+		hasSubclass: parent || len(tbl.PartitionKey) > 0,
 		fillfactor:  tbl.Fillfactor,
 		dataWidth:   tableDataWidth(tbl),
 	}
@@ -628,7 +691,7 @@ func memberSeqScanSize(member Node, tbl *catalog.Table) (int64, float64) {
 		in.relpages, in.reltuples, in.analyzed = int64(tbl.Stats.Pages), tbl.Stats.RowCount, tbl.Stats.Analyzed
 	}
 	pages, t := estimateRelSize(in)
-	if t < 1 {
+	if t < 1 && !parent {
 		t = tuples
 	}
 	return pages, t
@@ -695,6 +758,9 @@ func initialRelRows(leaf Node, info baseRelInfo) float64 {
 		// already-built join subtree: `filteredRows` was derived from a
 		// synthetic catalog.Table and means nothing, so read the subtree.
 		rows = EstimateRows(leaf)
+		if n, ok := restrictedAppendRows(leaf); ok {
+			rows = n
+		}
 		// A searched join tree (a join_collapse_limit sub-problem, or a
 		// subquery whose plan is the search's tree under row-preserving
 		// wrappers) carries the RelOptInfo the search sized. PG's enclosing
@@ -726,6 +792,20 @@ func initialRelRows(leaf Node, info baseRelInfo) float64 {
 		return 1
 	}
 	return float64(rows)
+}
+
+// restrictedAppendRows is set_append_rel_size: the condition on an appendrel is
+// estimated for each member, with the statistics of its table.
+func restrictedAppendRows(leaf Node) (int64, bool) {
+	so, f := appendRelLeafNode(leaf)
+	if so == nil || f == nil || f.Predicate == nil || so.Op != parser.SetOpUnion || !so.All {
+		return 0, false
+	}
+	var rows int64
+	for _, m := range restrictMembers(unionAllMembers(so), f, so.Output()) {
+		rows += max(EstimateRows(m), 1)
+	}
+	return rows, rows > 0
 }
 
 // leafBaseScan peels the `*Filter` wrappers off a search leaf and returns what
@@ -788,7 +868,7 @@ func isSubplanLeaf(leaf Node) bool {
 		return false
 	}
 	switch leafBaseScan(leaf).(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan:
 		return false
 	case *ForeignScan:
 		// Before planning it is a relation, whose paths the wrapper adds;
@@ -810,8 +890,14 @@ func isSubplanLeaf(leaf Node) bool {
 // sub-plan shape charged its 2 surviving rows. The qual term is
 // cost_qual_eval's (qualEvalOps), the currency every scan leaf uses.
 func costKeptCTEScanLeaf(cp costParams, ri baseRelInfo, leaf Node) (Cost, bool) {
-	cs, ok := leafBaseScan(leaf).(*CTEScan)
-	if !ok || cs.Inlined() {
+	cs := leafBaseScan(leaf)
+	switch x := cs.(type) {
+	case *CTEScan:
+		if x.Inlined() {
+			return Cost{}, false
+		}
+	case *MaterializedCTEScan:
+	default:
 		return Cost{}, false
 	}
 	tuples := float64(EstimateRows(cs))
@@ -866,6 +952,9 @@ func costKeptCTEScanLeaf(cp costParams, ri baseRelInfo, leaf Node) (Cost, bool) 
 // which is what the seq-scan fabrication amounted to.
 func costSubplanLeaf(cp costParams, leaf Node, rows float64) Cost {
 	chargeDerivedLeafLevel(leaf)
+	if c, ok := filteredSubqueryScanCost(cp, leaf); ok {
+		return c
+	}
 	sub := subplanLeafSubpathCost(leaf)
 	if rows < 0 {
 		rows = 0
@@ -874,6 +963,38 @@ func costSubplanLeaf(cp costParams, leaf Node, rows float64) Cost {
 		Startup: sub.StartupCost,
 		Total:   sub.TotalCost + cp.cpuTupleCost*rows,
 	}
+}
+
+// filteredSubqueryScanCost is cost_subqueryscan for a subquery with conditions of
+// its own: they and cpu_tuple_cost are charged for every row of the subpath.
+func filteredSubqueryScanCost(cp costParams, n Node) (Cost, bool) {
+	f, ok := n.(*Filter)
+	if !ok {
+		return Cost{}, false
+	}
+	switch c := f.Child.(type) {
+	case *SubqueryScan:
+	case *CTEScan:
+		if !c.Inlined() {
+			return Cost{}, false
+		}
+	default:
+		return Cost{}, false
+	}
+	sub, rows := subplanLeafSubpathCost(f.Child), float64(EstimateRows(f.Child))
+	startup, perTuple := qualEvalOps(f.Predicate)
+	init := InitPlanChargeOf(f)
+	out := Cost{Startup: sub.StartupCost + startup*cp.cpuOperatorCost + init}
+	out.Total = sub.TotalCost + startup*cp.cpuOperatorCost + init + (cp.cpuTupleCost+perTuple*cp.cpuOperatorCost)*rows
+	return out, true
+}
+
+// costSubproblemLeaf is the cost of a searched sub-problem: make_rel_from_joinlist
+// hands its joinrel to the enclosing search as it is, with no scan above it.
+func costSubproblemLeaf(leaf Node) Cost {
+	chargeDerivedLeafLevel(leaf)
+	sub := subplanLeafSubpathCost(leaf)
+	return Cost{Startup: sub.StartupCost, Total: sub.TotalCost}
 }
 
 // subplanLeafSubpathCost is the subpath cost cost_subqueryscan starts from
@@ -943,7 +1064,7 @@ func subplanLeafSubpathCost(leaf Node) PlanCost {
 // false, so their projection keeps its cpu_tuple_cost.
 func projectionCapableNode(n Node) bool {
 	switch x := n.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan, *Join, *NestedLoopIndexJoin,
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan, *ForeignScan, *Join, *NestedLoopIndexJoin,
 		*Aggregate, *WindowAgg, *Gather, *GatherMerge, *Result:
 		return true
 	case *Filter:
@@ -1019,4 +1140,21 @@ func prebuiltLeafDisabledNodes(cp costParams, leaf Node) int {
 		return disabledNodesFor(!cp.enableBitmapScan)
 	}
 	return 0
+}
+
+// setBaseRelsConsiderStartup is set_base_rel_consider_startup (allpaths.c): the only
+// relation on the inner side of a semi or anti join is read up to the first match
+// for each outer row, so a parameterized path of it that starts cheaply is kept.
+func (s *searchCtx) setBaseRelsConsiderStartup() {
+	rels := s.levelRels(1)
+	for _, sj := range s.joinInfoList {
+		if sj == nil || sj.Jointype != parser.JoinSemi && sj.Jointype != parser.JoinAnti {
+			continue
+		}
+		if r := sj.SynRighthand; r != 0 && r&(r-1) == 0 {
+			if i := bits.TrailingZeros32(uint32(r)); i < len(rels) && rels[i] != nil {
+				rels[i].ConsiderParamStartup = true
+			}
+		}
+	}
 }

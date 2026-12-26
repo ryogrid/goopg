@@ -40,7 +40,7 @@ func TestIndexProbeFormMatchesIndexProbeKey(t *testing.T) {
 		for call, n := range tc.widths {
 			parts := make([]indexProbeKeyPart, n)
 			for i := range n {
-				col, found := f.colAt(ctx, tbl, idx.Columns[i], i)
+				col, found := f.colAt(ctx, tbl, idx, i)
 				if !found {
 					t.Fatalf("%s: column %s not found", tc.index, idx.Columns[i])
 				}

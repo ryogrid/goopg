@@ -38,51 +38,18 @@ func TestNormalizeColumnIndexKeyAdmitsOuterRefs(t *testing.T) {
 		t.Error("a same-scope column is not a pseudo-constant key")
 	}
 
-	// The probe encodes the key uncast, so an outer key must carry the
-	// column's own type; an int8 outer value against an int4 column stays a
-	// filter.
+	// int4 = int8 is an operator of the index; int4 = numeric casts the column.
 	c := catalog.Column{Name: "k", Type: int4}
 	if !restrictionKeyUsable(nil, c, outer) {
 		t.Error("a same-typed outer key must be usable")
 	}
-	if restrictionKeyUsable(nil, c, &OuterColumnRef{Level: 1, Type: catalog.Type{Name: "int8"}}) {
-		t.Error("a cross-typed outer key must decline")
+	if !restrictionKeyUsable(nil, c, &OuterColumnRef{Level: 1, Type: catalog.Type{Name: "int8"}}) {
+		t.Error("an int8 outer key must be usable")
 	}
-}
-
-// TestCorrelationOnUnliftableJoinSide pins the unnest collectors' guard: a
-// correlated reference under a semi/anti join's RHS or an outer join's
-// nullable side cannot be hoisted to the unnested join, so both collectors
-// decline and the sublink stays a SubPlan.
-func TestCorrelationOnUnliftableJoinSide(t *testing.T) {
-	corr := func() Node {
-		return &Filter{Child: &SeqScan{}, Predicate: &BinaryOp{Op: parser.OpEq,
-			Left: &ColumnRef{Index: 0, Name: "c"}, Right: &OuterColumnRef{Level: 1, Index: 0, Name: "o"}}}
-	}
-	for name, tc := range map[string]struct {
-		n    Node
-		want bool
-	}{
-		"inner join":            {&Join{Type: JoinTypeInner, Left: &SeqScan{}, Right: corr()}, false},
-		"semi join RHS":         {&Join{Type: JoinTypeSemi, Left: &SeqScan{}, Right: corr()}, true},
-		"semi join LHS":         {&Join{Type: JoinTypeSemi, Left: corr(), Right: &SeqScan{}}, false},
-		"anti join RHS":         {&Join{Type: JoinTypeAnti, Left: &SeqScan{}, Right: corr()}, true},
-		"left join nullable":    {&Join{Type: JoinTypeLeft, Left: &SeqScan{}, Right: corr()}, true},
-		"right join nullable":   {&Join{Type: JoinTypeRight, Left: corr(), Right: &SeqScan{}}, true},
-		"full join":             {&Join{Type: JoinTypeFull, Left: corr(), Right: &SeqScan{}}, true},
-		"under aggregate":       {&Aggregate{Child: &Join{Type: JoinTypeSemi, Left: &SeqScan{}, Right: corr()}}, true},
-		"no join":               {corr(), false},
-		"left join ON has corr": {&Join{Type: JoinTypeLeft, Left: &SeqScan{}, Right: &SeqScan{}, Predicate: &OuterColumnRef{Level: 1}}, true},
-	} {
-		if got := correlationOnUnliftableJoinSide(tc.n); got != tc.want {
-			t.Errorf("%s: got %v, want %v", name, got, tc.want)
+	for _, name := range []string{"numeric", "float8", "mood"} {
+		if restrictionKeyUsable(nil, c, &OuterColumnRef{Level: 1, Type: catalog.Type{Name: name}}) {
+			t.Errorf("an outer key of type %s must decline", name)
 		}
-	}
-	if collectUnnestParamsAndResiduals(&Join{Type: JoinTypeSemi, Left: &SeqScan{}, Right: corr()}) != nil {
-		t.Error("collectUnnestParamsAndResiduals must decline a correlated semi RHS")
-	}
-	if collectUnnestParams(&Join{Type: JoinTypeSemi, Left: &SeqScan{}, Right: corr()}) != nil {
-		t.Error("collectUnnestParams must decline a correlated semi RHS")
 	}
 }
 

@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -26,16 +27,20 @@ type ForeignDirect struct {
 }
 
 // ForeignReturned is an output column of a join, and its place in a row for
-// RETURNING. Ref is the column in the coordinates of the join's conditions.
+// RETURNING. Ref is the column in the coordinates of the join's conditions. For
+// the row of the relation RowOf, Fields has the places of its columns.
 type ForeignReturned struct {
-	Ref   Expr
-	Place int
+	Ref    Expr
+	Place  int
+	RowOf  *ForeignScan
+	Fields []int
 }
 
 // scan is the scan that runs the command.
 func (d *ForeignDirect) scan(t *ForeignTarget) *ForeignScan {
 	n := *d.Scan
 	n.Operation = t.Op
+	n.rowCopies, n.recheck, n.localJoin, n.localCols, n.marked = nil, nil, nil, nil, false
 	if d.Table != nil {
 		n.Table, n.relCols, n.schema, n.Needed, n.Above = d.Table, d.relCols, nil, nil, nil
 		for _, c := range d.Table.Columns {
@@ -53,6 +58,9 @@ func (t *ForeignTarget) directJoin(p *Project, scan *ForeignScan) *ForeignDirect
 		return nil
 	}
 	target := scan.Rels[at]
+	if target.RTIndex != t.RTIndex {
+		return nil // the statement would change the table joined to itself
+	}
 	d := &ForeignDirect{Scan: scan}
 	for _, e := range p.Targets[:len(t.SetColumns)] {
 		moved, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
@@ -80,7 +88,7 @@ func (t *ForeignTarget) directJoin(p *Project, scan *ForeignScan) *ForeignDirect
 		d.Table.Columns = append(d.Table.Columns, col)
 		d.relCols = append(d.relCols, foreignRelCol{target, i})
 	}
-	for _, e := range p.Targets[len(p.Targets)-len(t.Extras):] {
+	for _, e := range p.Targets[t.extrasAt():][:len(t.Extras)] {
 		cr, ok := e.(*ColumnRef)
 		if !ok || cr.Index < 0 || cr.Index >= len(scan.relCols) {
 			return nil
@@ -92,11 +100,23 @@ func (t *ForeignTarget) directJoin(p *Project, scan *ForeignScan) *ForeignDirect
 	for i := range d.Table.Columns {
 		d.Table.Columns[i].Ordinal = i
 	}
-	for _, coord := range t.returnedOrder {
-		place := coord
+	placeOf := func(coord int) int {
 		if coord > n {
-			place = n + 1 + slices.Index(t.Extras, coord)
+			return n + 1 + slices.Index(t.Extras, coord)
 		}
+		return coord
+	}
+	for _, coord := range t.returnedOrder {
+		if coord < 0 {
+			var row ForeignReturned
+			for _, i := range t.returnedRows[-coord-1] {
+				row.Fields = append(row.Fields, placeOf(i))
+			}
+			row.RowOf = d.relCols[row.Fields[0]].rel
+			d.Joined = append(d.Joined, row)
+			continue
+		}
+		place := placeOf(coord)
 		if from[place] < 0 {
 			return nil
 		}
@@ -115,42 +135,67 @@ func (t *ForeignTarget) setReturnedOrder(returning []Expr) {
 			t.returnedOrder = append(t.returnedOrder, i)
 		}
 	}
+	inRow := map[Expr]bool{}
+	named := map[string]bool{}
 	for _, e := range returning {
 		walkForeignExpr(e, func(x Expr) {
-			if cr, ok := x.(*ColumnRef); ok {
+			if r, ok := x.(*RowExpr); ok {
+				if row := t.rowOfOther(r); row != nil {
+					for _, el := range r.Elems {
+						inRow[el] = true
+					}
+					if key := fmt.Sprint(row); !named[key] {
+						named[key] = true
+						t.returnedRows = append(t.returnedRows, row)
+						t.returnedOrder = append(t.returnedOrder, -len(t.returnedRows))
+					}
+				}
+			}
+			if cr, ok := x.(*ColumnRef); ok && !inRow[x] {
 				add(cr.Index)
 			}
 		})
 	}
 	for i := 0; i < t.Width; i++ {
-		add(i)
+		if !slices.ContainsFunc(t.returnedRows, func(row []int) bool { return slices.Contains(row, i) }) {
+			add(i)
+		}
 	}
 }
 
-// onlyInnerJoins reports whether c is a table, or made of such by inner joins.
-// The server cannot lock the target of a command on the nullable side of an outer
-// join, and PostgreSQL sends no semi join: a row mark reads its inner side.
-func (c *FdwRelContext) onlyInnerJoins() bool {
-	return c.Join == nil || c.Join.Type == parser.JoinInner && c.Join.Outer.onlyInnerJoins() && c.Join.Inner.onlyInnerJoins()
+// rowOfOther are the columns of r if it is the row of a relation that is joined to
+// the target.
+func (t *ForeignTarget) rowOfOther(r *RowExpr) []int {
+	if r.Constructor || r.Pulled {
+		return nil
+	}
+	var row []int
+	for _, el := range r.Elems {
+		cr, ok := el.(*ColumnRef)
+		if !ok || !slices.Contains(t.Extras, cr.Index) {
+			return nil
+		}
+		row = append(row, cr.Index)
+	}
+	return row
 }
 
-// targetJoinsSafe reports whether the joins of an UPDATE's or DELETE's target
-// can be left to the server; from is the FROM list of its subplan. goopg plans
-// some outer joins and pulled-up subqueries wrongly, also of local tables ("Joins
-// of the target" in docs/design/postgres-fdw/06-executor-and-dml.md). Nothing is
-// sent for such shapes, as a wrong row would be changed.
-func targetJoinsSafe(from Node, ctx *resolveContext) bool {
-	if len(ctx.pulledDerived) > 0 {
+// joinsOfTargetOK reports whether the server can join the target of a command as c
+// does: never on the nullable side of an outer join, where it cannot be locked,
+// and with no semi join, as in PostgreSQL, whose row mark reads the inner side.
+func (c *FdwRelContext) joinsOfTargetOK() bool {
+	if c.Join == nil {
+		return true
+	}
+	if c.Join.Type == parser.JoinSemi || !c.Join.Outer.joinsOfTargetOK() || !c.Join.Inner.joinsOfTargetOK() {
 		return false
 	}
-	safe := true
-	forEachPlanNodeDeep(from, func(n Node) {
-		if j, ok := n.(*Join); ok && j.Type != JoinTypeInner && j.Type != JoinTypeCross {
-			safe = false
-		}
-		if scan, ok := n.(*ForeignScan); ok && scan.Planned {
-			safe = false // of a subquery
-		}
-	})
-	return safe
+	isTarget := func(b *FdwRelContext) bool { return b.Scan.target }
+	switch {
+	case slices.ContainsFunc(c.Join.Outer.BaseContexts(), isTarget):
+		return c.Join.Type == parser.JoinInner || c.Join.Type == parser.JoinLeft
+	case slices.ContainsFunc(c.Join.Inner.BaseContexts(), isTarget):
+		return c.Join.Type == parser.JoinInner
+	}
+	return true
 }

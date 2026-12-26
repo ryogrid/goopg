@@ -1,0 +1,108 @@
+-- Joins by partitions where one of the tables has only one partition, and the
+-- sizes that the joins of partitions are costed with.
+SET enable_partitionwise_join = on;
+SET
+SET max_parallel_workers_per_gather = 0;
+SET
+CREATE TABLE a (v int, k int) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE a_1 PARTITION OF a FOR VALUES IN (1, 2);
+CREATE TABLE
+CREATE TABLE a_2 PARTITION OF a FOR VALUES IN (3, 4);
+CREATE TABLE
+CREATE TABLE b (k int, w int) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE b_1 PARTITION OF b FOR VALUES IN (1, 2);
+CREATE TABLE
+CREATE TABLE c (k int, w int) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE c_1 PARTITION OF c FOR VALUES IN (1, 2);
+CREATE TABLE
+CREATE TABLE c_2 PARTITION OF c FOR VALUES IN (3, 4);
+CREATE TABLE
+INSERT INTO a SELECT i, i % 4 + 1 FROM generate_series(1, 60) i;
+INSERT 0 60
+ANALYZE a;
+ANALYZE
+EXPLAIN (COSTS OFF) SELECT * FROM a JOIN b USING (k);
+          QUERY PLAN           
+-------------------------------
+ Hash Join
+   Hash Cond: (a.k = b.k)
+   ->  Seq Scan on a_1 a
+   ->  Hash
+         ->  Seq Scan on b_1 b
+(5 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM a JOIN c USING (k);
+             QUERY PLAN             
+------------------------------------
+ Append
+   ->  Hash Join
+         Hash Cond: (a_1.k = c_1.k)
+         ->  Seq Scan on a_1
+         ->  Hash
+               ->  Seq Scan on c_1
+   ->  Hash Join
+         Hash Cond: (a_2.k = c_2.k)
+         ->  Seq Scan on a_2
+         ->  Hash
+               ->  Seq Scan on c_2
+(11 rows)
+
+INSERT INTO b VALUES (1, 1), (2, 2), (1, 3);
+INSERT 0 3
+ANALYZE b;
+ANALYZE
+EXPLAIN (COSTS OFF) SELECT * FROM a JOIN b USING (k);
+          QUERY PLAN           
+-------------------------------
+ Hash Join
+   Hash Cond: (a.k = b.k)
+   ->  Seq Scan on a_1 a
+   ->  Hash
+         ->  Seq Scan on b_1 b
+(5 rows)
+
+SELECT count(*), sum(v), sum(w) FROM a JOIN b USING (k);
+ count | sum  | sum 
+-------+------+-----
+    45 | 1395 |  90
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT * FROM b LEFT JOIN a USING (k);
+          QUERY PLAN           
+-------------------------------
+ Hash Right Join
+   Hash Cond: (a.k = b.k)
+   ->  Seq Scan on a_1 a
+   ->  Hash
+         ->  Seq Scan on b_1 b
+(5 rows)
+
+SELECT count(*), sum(v), sum(w) FROM b LEFT JOIN a USING (k);
+ count | sum  | sum 
+-------+------+-----
+    45 | 1395 |  90
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT * FROM a LEFT JOIN b USING (k);
+          QUERY PLAN           
+-------------------------------
+ Hash Left Join
+   Hash Cond: (a.k = b.k)
+   ->  Append
+         ->  Seq Scan on a_1
+         ->  Seq Scan on a_2
+   ->  Hash
+         ->  Seq Scan on b_1 b
+(7 rows)
+
+SELECT count(*), sum(v), sum(w) FROM a LEFT JOIN b USING (k);
+ count | sum  | sum 
+-------+------+-----
+    75 | 2310 |  90
+(1 row)
+
+DROP TABLE a, b, c;
+DROP TABLE

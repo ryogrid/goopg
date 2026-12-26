@@ -49,78 +49,32 @@ const fdwScanFile = "testdata/postgres_fdw_scan.txt"
 // fdwScanDiffers lists the steps whose output is not PostgreSQL's. The rows are
 // the same but where the reason says so.
 var fdwScanDiffers = differs(map[string][]string{
-	"the values differ on local tables too: IntervalStyle has no effect": {
-		`SELECT f4, f8, ba, d, tiz, ts, tsz, iv, da, tza, tr FROM types WHERE id = 1`,
-	},
-	"EXPLAIN writes the filter or the join differently for local tables too": {
-		`EXPLAIN SELECT * FROM ft1 WHERE c2 = 5 AND isodd(c1)`,
-		`\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + few.a)`,
-		`\sql SELECT * FROM keyed k, ft1 WHERE k.b = 5 AND ft1.c2 = k.b AND k.a = ft1.c1`,
-		`\sql SELECT * FROM small WHERE isodd(a)`, `\sql SELECT b FROM small WHERE isodd(a) AND a > 1`,
-		`\sql SELECT * FROM ft1 WHERE c1 = c2 AND isodd(c1) AND c2 = 5`,
-		`\sql SELECT * FROM ft1 WHERE isodd(c1) ORDER BY c1`, `\sql SELECT * FROM (SELECT * FROM ft1 ORDER BY c1 OFFSET 0) x WHERE isodd(c2)`,
-		`\sql SELECT * FROM colls WHERE a = 'a' AND b < 'x' COLLATE "C"`,
-		`\sql SELECT * FROM types WHERE p = ROW(1, 'x')::pair`,
-		`\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR UPDATE OF l`, `\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR SHARE OF s`,
-		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) SELECT * FROM small WHERE a = 1`,
-	},
-	"DISTINCT and window functions sort what is sorted": {
-		`\sql SELECT DISTINCT c1 FROM ft1 ORDER BY c1`, `\sql SELECT c2, row_number() OVER (ORDER BY c1) FROM ft1`,
-	},
-	"another join method, and the column b of both": {
-		`SELECT v.a, w.b FROM vsmall v, vsmall w WHERE v.a = w.a ORDER BY 1`,
-		`SELECT v.a, i.b FROM vsmall v, vinv i WHERE v.a = i.a ORDER BY 1`,
-	},
-	"permissions are checked when a scan starts, not before all of them": {
-		`SELECT v.a FROM vsmall v, small s WHERE v.a = s.a`,
-	},
-	"an order by an expression that a view computes stays here": {
-		`SELECT * FROM vexpr WHERE k > 1 ORDER BY k`, `SELECT l.a, e.t FROM loc l JOIN vexpr e ON l.a = e.k ORDER BY 1`,
-	},
-	"a view with security_barrier is planned by itself": {`SELECT b FROM vbar WHERE a = 2`},
-	"goopg also plans the subquery by itself, and asks for its costs": {
-		`\sql SELECT * FROM few WHERE EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)`,
-		`\sql SELECT * FROM few WHERE NOT EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)`,
-		`SELECT few.a FROM few WHERE NOT EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)`,
-	},
-	"goopg has no Memoize above a foreign scan": {
-		`EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM few, ft1 WHERE few.b = ft1.c1`,
-	},
-	"a generic plan is made, with estimates, for each execution": {`EXECUTE re(6)`},
-	"conditions that contradict each other are sent":             {`\sql SELECT * FROM ft1 WHERE c1 = 1 AND c1 = 2`},
-	"a scan that a false condition prevents is not started": {
-		`SELECT * FROM small WHERE now() < '1990-01-01'`,
-	},
-	"a condition on a NULL parameter is not found to be false while planning": {
-		`EXECUTE p(NULL)`, `\ext SELECT * FROM small WHERE a = $1::int | NULL`,
-	},
-	"goopg runs a subquery again with other cursors, or not at all for a value it had": {
-		`SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 > o.a * 3) FROM few o`,
-		`SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + o.a)) FROM few o`,
-		`SELECT l.a, (SELECT b FROM small2 s WHERE s.a = l.a) FROM loc l`,
-		`SELECT l.a, (SELECT count(*) FROM (SELECT * FROM small2 s OFFSET 0) x WHERE x.a > 1 OR l.a IS NULL) FROM loc l`,
+	"a scan with the same value again keeps its rows": {
 		`SELECT l.a, x.b FROM loc l, LATERAL (SELECT b FROM small2 s WHERE s.a >= l.a ORDER BY a LIMIT 1) x`,
 		`SELECT l.a, x.b FROM loc l LEFT JOIN LATERAL (SELECT b FROM small2 s WHERE s.a = l.a OFFSET 0) x ON true`,
 	},
+	"EXPLAIN writes the filter or the join differently for local tables too": {
+		`\sql SELECT * FROM keyed k, ft1 WHERE k.b = 5 AND ft1.c2 = k.b AND k.a = ft1.c1`,
+	},
+	"another join method, and the column b of both": {
+		`SELECT v.a, i.b FROM vsmall v, vinv i WHERE v.a = i.a ORDER BY 1`,
+	},
+	"an order by an expression that a view computes stays here": {
+		`SELECT * FROM vexpr WHERE k > 1 ORDER BY k`,
+	},
+	"a view with security_barrier is planned by itself": {`SELECT b FROM vbar WHERE a = 2`},
+	"a generic plan is made, with estimates, for each execution": {`EXECUTE re(6)`},
+	"a scan that a false condition prevents is not started": {
+		`SELECT * FROM small WHERE now() < '1990-01-01'`,
+	},
+	"goopg runs a subquery again with other cursors, or not at all for a value it had": {
+		`SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + o.a)) FROM few o`,
+		`SELECT l.a, (SELECT b FROM small2 s WHERE s.a = l.a) FROM loc l`,
+		`SELECT l.a, (SELECT count(*) FROM (SELECT * FROM small2 s OFFSET 0) x WHERE x.a > 1 OR l.a IS NULL) FROM loc l`,
+	},
 	"another join order": {`SELECT l.a FROM loc l WHERE EXISTS (SELECT 1 FROM small2 s WHERE s.a = l.a)`},
-	"a cursor's plan is closed at its end, and FETCH ABSOLUTE does not go back from there, which is so for local tables too": {
-		`FETCH ALL FROM a`, `CLOSE a`, `FETCH ABSOLUTE 2 FROM a`, `FETCH NEXT FROM a`, `COMMIT`,
-	},
-	"a foreign table has no other system columns": {`SELECT xmin IS NULL, a FROM small WHERE a = 1`},
-})
-
-var fdwQualsDiffer = differs(map[string][]string{
-	"goopg does not accept the expression, on local tables either": {
-		`\where trim(t) = 'foo'`, `\where ia = ARRAY[1, 2]`, `\where ia = ARRAY[c1, 2]`,
-		`\where make_interval(days => c1) = iv`, `\where (d, d) OVERLAPS (d, d)`, `\where jsonb_typeof(jb) = 'object'`,
-		`\where host(ip) = 'x'`, `\where f_ext(1) = c1`,
-	},
-	"another error, or none, on local tables too": {
-		`\where to_number(t, '999') = 1`, `\where to_date(t, 'YYYY') = d`, `\where pt = pt`,
-	},
-	"checked here, with the same rows: the constant is not understood while planning": {
-		`\where c1 = '0x1F'`, `\where ia = '{{1,2},{3,4}}'`, `\where iv = interval '1' day`, `\where m = '12.34'`, `\where r && int4range(1, 5)`,
-		`\where f_strict_ext(c1, NULL) = 1`, `\where f_over_ext('a') = c1`, `\where pi() > f8`,
+	"a cursor's plan is closed at its end": {
+		`FETCH ALL FROM a`, `CLOSE a`, `COMMIT`,
 	},
 })
 
@@ -519,7 +473,7 @@ func TestPostgresFdwQuals(t *testing.T) {
 		}
 		return
 	}
-	compareFdwSteps(t, steps, file, fdwQualsDiffer)
+	compareFdwSteps(t, steps, file, nil)
 }
 
 func TestPostgresFdwScan(t *testing.T) {

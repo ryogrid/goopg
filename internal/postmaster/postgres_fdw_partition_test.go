@@ -14,32 +14,8 @@ const fdwPartitionFile = "testdata/postgres_fdw_partition.txt"
 
 // fdwPartitionDiffers is like fdwScanDiffers. What the server stores is the same.
 var fdwPartitionDiffers = differs(map[string][]string{
-	"no DETAIL for a row without a partition, for local tables too": {`INSERT INTO pt VALUES (1, 'x'), (9, 'none')`},
-	"refused before the scan starts":                                {`UPDATE pt SET b = 'c' WHERE CURRENT OF c`, `UPDATE bar SET f2 = NULL WHERE CURRENT OF c`},
-	"a scan below an append reads all columns": {
-		`SELECT tableoid::regclass, count(*) FROM bt GROUP BY 1 ORDER BY 1`, `SELECT tableoid::regclass, * FROM bar ORDER BY 1, 2`, `FETCH c`,
-	},
-	"notices and errors about partitions have no context, for local tables too": {
-		"\\copy bt FROM STDIN | 1\tfoo | 9\tbar", "\\copy tr FROM STDIN | 1\tcopy | 2\tcopy",
-		"\\copy tr FROM STDIN | 2\tcopy",
-	},
-	"a partitioned table below a view is used as the caller, for local partitions too": {
-		`INSERT INTO rw VALUES (1, 25)`, `UPDATE rw SET b = 26 WHERE a = 1 RETURNING *`,
-	},
-	"other tables are read once for each foreign member, and once for the local ones": {
-		`UPDATE bar SET f2 = f2 + 100 WHERE f1 IN (SELECT f1 FROM foo)`,
-		`UPDATE bar SET f2 = f2 + 100 FROM (SELECT f1 FROM foo UNION ALL SELECT f1 + 3 FROM foo) ss WHERE bar.f1 = ss.f1`,
-		`UPDATE parent SET b = parent.b || remt2.b FROM remt2 WHERE parent.a = remt2.a RETURNING *`,
-		`DELETE FROM parent USING remt2 WHERE parent.a = remt2.a RETURNING parent`,
-	},
-	"a local table keeps its rows in another order": {
-		`UPDATE bar SET f2 = f2 + 100 RETURNING *`, `UPDATE bar SET f2 = f2 + 100 RETURNING tableoid::regclass, *`,
-	},
-	"this trigger does not fire, for local children too": {`UPDATE bar SET f2 = f2 + 1`},
-	"EXPLAIN has other properties, for local tables too, and no counts for the append and the local members": {
-		`EXPLAIN (COSTS OFF, FORMAT JSON) DELETE FROM pt WHERE a > 1`,
-		`EXPLAIN (COSTS OFF, ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF) UPDATE pt SET b = b || 'y'`,
-	},
+	"refused before the scan starts": {`UPDATE pt SET b = 'c' WHERE CURRENT OF c`, `UPDATE bar SET f2 = NULL WHERE CURRENT OF c`},
+	"a trigger with transition tables is refused when it should fire (P14-17)": {`UPDATE bar SET f2 = f2 + 1`, `UPDATE tt SET b = b + 1 WHERE b = 0`},
 })
 
 // TestPostgresFdwPartition runs testdata/postgres_fdw_partition.sql; see
@@ -85,7 +61,7 @@ func TestPostgresFdwPartition(t *testing.T) {
 
 // withoutScanOrder leaves out of a reply when cursors are opened, read and
 // closed, and statements deallocated: an append here ends one scan before the
-// next, and the foreign members of a target are read before the first change.
+// next.
 // ORDER BY is not pushed into an append.
 func withoutScanOrder(reply string) string {
 	var first, rest []string

@@ -466,10 +466,10 @@ func btIndexHeapAllIndexed(x *optimizer.FuncCall, slot SlotView, ctx *Context, i
 		}
 		cols[i] = col
 	}
-	keyExprs := resolveIndexKeyExprs(tbl, idx)
+	keyExprs := resolveIndexKeyExprs(storedPlanCatalog(ctx), tbl, idx)
 	var predExpr optimizer.Expr
 	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(idx, tbl)
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(storedPlanCatalog(ctx), idx, tbl)
 	}
 
 	sctx := mmgr.Acquire(ctx.Mctx, mmgr.KindExpr)
@@ -516,7 +516,10 @@ func btIndexHeapAllIndexed(x *optimizer.FuncCall, slot SlotView, ctx *Context, i
 		// Partial index: rows outside the predicate legitimately have no entry.
 		if predExpr != nil {
 			pv, pErr := evalExpr(predExpr, row, ctx)
-			if pErr != nil || pv.IsNull() || pv.Kind != KindBool || !pv.BoolValue() {
+			if pErr != nil {
+				return nbtree.LeafEntry{}, false, pErr
+			}
+			if pv.IsNull() || pv.Kind != KindBool || !pv.BoolValue() {
 				return nbtree.LeafEntry{}, false, nil
 			}
 		}
@@ -678,7 +681,7 @@ func btIndexOpClassComparator(idx *catalog.Index, im *catalog.InMemory, ctx *Con
 		}
 		var col *catalog.Column
 		for j := range idx.Table.Columns {
-			if strings.EqualFold(idx.Table.Columns[j].Name, name) {
+			if idx.Table.Columns[j].Name == name {
 				col = &idx.Table.Columns[j]
 				break
 			}
@@ -748,7 +751,7 @@ func exprKeyColumnType(idx *catalog.Index, i int) (surrogate catalog.Type, allow
 	if i >= len(idx.ColExprs) || idx.ColExprs[i] == nil || idx.Table == nil {
 		return catalog.Type{}, false, false
 	}
-	planExpr, err := optimizer.ResolveIndexPredicate(*idx.ColExprs[i], idx.Table)
+	planExpr, err := optimizer.ResolveIndexPredicate(nil, *idx.ColExprs[i], idx.Table)
 	if err != nil || planExpr == nil {
 		return catalog.Type{}, false, false
 	}

@@ -1,0 +1,109 @@
+f|t|1.100000023841858
+t|f|1.1
+t|f|1.1
+f|f|2
+f|f|2.100000023841858
+t|f|1.1
+||
+f|f|-1.100000023841858
+ERROR:  parameter $1 of type boolean cannot be coerced to the expected type double precision
+LINE 1: execute a(true);
+                  ^
+HINT:  You will need to rewrite or cast the expression.
+f|t|1.1
+f|t|1.1
+t|t|2020-01-05 12:00:00
+f|f|2020-01-05 03:00:00
+f|f|2020-01-05 00:00:00
+t|t|2020-01-05 12:00:00+09
+f|f|2020-01-05 00:00:00+09
+t|t|2020-01-05 12:00:00+09
+t|t|t|t|f|3|2|a7x|t|t|f
+t|t|t|t|f|2|2|a7x|t|t|t
+f|f|f|f|f|0|0|x|f|f|f
+f|f|f|f
+t|t|t|t
+t|t|t|t
+t|t|3
+1
+1
+3|t
+2|f
+4|f
+3|t
+3|t
+3|t
+ERROR:  cannot use subquery in EXECUTE parameter
+LINE 1: execute k((select 3));
+                  ^
+ERROR:  aggregate functions are not allowed in EXECUTE parameters
+LINE 1: execute k(sum(3));
+                  ^
+ERROR:  parameter $1 of type text cannot be coerced to the expected type integer
+LINE 1: execute k('a'::text);
+                  ^
+HINT:  You will need to rewrite or cast the expression.
+ERROR:  column "id" does not exist
+LINE 1: execute k(id);
+                  ^
+abcdef
+abc
+1.1
+1.10
+2
+t|t
+t|t
+3|t
+1
+1
+1
+1
+1
+1
+1
+1
+-3|f
+f|f|-1.100000023841858
+2
+3
+ERROR:  parameter $3 of type boolean cannot be coerced to the expected type double precision
+LINE 1: execute w1(5::smallint, 10.5::float, false, 4::bigint, 'byte...
+                                             ^
+HINT:  You will need to rewrite or cast the expression.
+a|5|10.5|f|4
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: execute w2('x');
+                   ^
+ERROR:  parameter $1 of type boolean cannot be coerced to the expected type integer
+LINE 1: execute w2(true);
+                   ^
+HINT:  You will need to rewrite or cast the expression.
+ERROR:  parameter $1 of type text cannot be coerced to the expected type integer
+LINE 1: execute w2('1'::text);
+                   ^
+HINT:  You will need to rewrite or cast the expression.
+2
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: execute w3('{1,x}');
+                   ^
+ERROR:  parameter $1 of type integer cannot be coerced to the expected type integer[]
+LINE 1: execute w3(1);
+                   ^
+HINT:  You will need to rewrite or cast the expression.
+ERROR:  parameter $1 of type text[] cannot be coerced to the expected type integer[]
+LINE 1: execute w3(array['1']);
+                   ^
+HINT:  You will need to rewrite or cast the expression.
+ERROR:  parameter $1 of type integer cannot be coerced to the expected type boolean
+LINE 1: execute w4(1);
+                   ^
+HINT:  You will need to rewrite or cast the expression.
+ERROR:  invalid input syntax for type boolean: "q"
+LINE 1: execute w4('q');
+                   ^
+ERROR:  parameter $1 of type text cannot be coerced to the expected type boolean
+LINE 1: execute w4('t'::text);
+                   ^
+HINT:  You will need to rewrite or cast the expression.
+2020-02-02
+{"double precision[]"}

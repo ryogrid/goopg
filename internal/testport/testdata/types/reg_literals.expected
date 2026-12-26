@@ -1,0 +1,78 @@
+create table tp(id int, a int, s text); insert into tp select g, g%4, g from generate_series(1,30) g;
+CREATE TABLE
+INSERT 0 30
+select id from tp where '!~~*'::regoper is null;
+ERROR:  more than one operator named !~~*
+LINE 1: select id from tp where '!~~*'::regoper is null;
+                                ^
+select 'nosuch'::regclass from tp where false;
+ERROR:  relation "nosuch" does not exist
+LINE 1: select 'nosuch'::regclass from tp where false;
+               ^
+explain select 'nosuch'::regproc;
+ERROR:  function "nosuch" does not exist
+LINE 1: explain select 'nosuch'::regproc;
+                       ^
+select 'abs'::regproc, 'abs(int4)'::regprocedure, 'nosuch(int4)'::regprocedure;
+ERROR:  more than one function named "abs"
+LINE 1: select 'abs'::regproc, 'abs(int4)'::regprocedure, 'nosuch(in...
+               ^
+select 'nosuch'::regtype;
+ERROR:  type "nosuch" does not exist
+LINE 1: select 'nosuch'::regtype;
+               ^
+select s::regclass from tp where false;
+ s 
+---
+(0 rows)
+
+create view vq as select 'nosuch'::regclass;
+ERROR:  relation "nosuch" does not exist
+LINE 1: create view vq as select 'nosuch'::regclass;
+                                 ^
+create view vq as select 'pg_class'::regclass c, 'int4'::regtype, '+(int4,int4)'::regoperator;
+CREATE VIEW
+select * from vq;
+    c     | regtype |    regoperator     
+----------+---------+--------------------
+ pg_class | integer | +(integer,integer)
+(1 row)
+
+alter table tp alter column a set (n_distinct = -0.25); analyze tp;
+ALTER TABLE
+ANALYZE
+select attname, n_distinct from pg_stats where tablename = 'tp' order by 1;
+ attname | n_distinct 
+---------+------------
+ a       |      -0.25
+ id      |         -1
+ s       |         -1
+(3 rows)
+
+alter table tp alter column a set (n_distinct = -0.05), alter column id set (n_distinct = 7); analyze tp;
+ALTER TABLE
+ANALYZE
+select attname, n_distinct from pg_stats where tablename = 'tp' order by 1;
+ attname | n_distinct 
+---------+------------
+ a       |      -0.05
+ id      |          7
+ s       |         -1
+(3 rows)
+
+create role anna; set role anna;
+CREATE ROLE
+SET
+\set VERBOSITY verbose
+analyze tp; vacuum tp;
+WARNING:  01000: permission denied to analyze "tp", skipping it
+ANALYZE
+WARNING:  01000: permission denied to vacuum "tp", skipping it
+VACUUM
+reset role;
+RESET
+\set VERBOSITY default
+drop view vq; drop table tp; drop role anna;
+DROP VIEW
+DROP TABLE
+DROP ROLE

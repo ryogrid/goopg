@@ -51,12 +51,12 @@ func TestRoutineSignatureKeysBuiltinAliasesAlike(t *testing.T) {
 
 	for _, c := range []struct{ in, want string }{
 		{"integer", "int4"},
-		{"INT", "int4"},
+		{"int", "int4"},
 		{"character varying", "varchar"},
 		{"boolean", "bool"},
 		{"bigint[]", "int8[]"},
 		{"text", "text"},
-		{"MyType", "mytype"},     // a user type keeps its (lowercased) name
+		{"MyType", "MyType"},     // a user type keeps its name
 		{"mytype[]", "mytype[]"}, // and so does its array
 		{"char", "char"},         // bpchar or "char": ambiguous, left alone
 	} {

@@ -60,9 +60,9 @@ func rematerialiseVirtualRowsFromStrings(tbl *catalog.Table, raw [][]string) [][
 	return out
 }
 
-func rematerialiseVirtualRows(plan *optimizer.Values) [][]optimizer.Expr {
+func rematerialiseVirtualRows(ctx *Context, plan *optimizer.Values) [][]optimizer.Expr {
 	tbl := plan.VirtualSource
-	raw := tbl.VirtualRows()
+	raw := virtualRowsOf(ctx, tbl)
 	out := make([][]optimizer.Expr, len(raw))
 	for i, r := range raw {
 		cells := make([]optimizer.Expr, len(tbl.Columns))
@@ -81,6 +81,16 @@ func rematerialiseVirtualRows(plan *optimizer.Values) [][]optimizer.Expr {
 	return out
 }
 
+// virtualRowsOf returns the rows of a virtual table as the session sees them.
+func virtualRowsOf(ctx *Context, tbl *catalog.Table) [][]string {
+	if ctx != nil {
+		if im, ok := underlyingInMemory(ctx.Catalog); ok {
+			return im.VirtualRowsOf(tbl, ctx.CurrentDatabaseOid)
+		}
+	}
+	return tbl.VirtualRows()
+}
+
 func (o *valuesOp) Open(ctx *Context) error {
 	o.ctx = ctx
 	o.idx = 0
@@ -88,7 +98,7 @@ func (o *valuesOp) Open(ctx *Context) error {
 		tbl := o.plan.VirtualSource
 		// A virtual catalog PG revokes from PUBLIC (pg_authid) is checked
 		// like a heap scan of it would be.
-		if isPublicRevokedCatalog(tbl) && !dmlPrivilegePermitted(ctx, tbl, "SELECT") {
+		if !ctx.permsChecked && isPublicRevokedCatalog(tbl) && !dmlPrivilegePermitted(ctx, tbl, "SELECT") {
 			kind := "table"
 			if publicRevokedViewFunctions[tbl.Name] != "" {
 				kind = "view"
@@ -102,6 +112,10 @@ func (o *valuesOp) Open(ctx *Context) error {
 		// lister when available rather than the static empty VirtualRows.
 		if tbl.Name == "pg_prepared_statements" && ctx != nil && ctx.PrepStmtsRows != nil {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PrepStmtsRows())
+		} else if rows, ok := activityViewRowsFor(ctx, tbl); ok {
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, rows)
+		} else if tbl.Name == "pg_cursors" && tbl.Schema == "pg_catalog" && ctx != nil && ctx.CursorRows != nil {
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.CursorRows())
 		} else if tbl.Name == "pg_settings" && tbl.Schema == "pg_catalog" && ctx != nil && ctx.SettingsRows != nil {
 			// pg_settings shows the session's values (SET, startup options),
 			// as show_all_settings does. M0095-0004b3.
@@ -109,20 +123,17 @@ func (o *valuesOp) Open(ctx *Context) error {
 		} else if tbl.VirtualRowsForDB != nil && ctx != nil {
 			// A per-database virtual catalog (pg_proc): the connection's
 			// database's rows. M0122-0015d.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, tbl.VirtualRowsForDB(ctx.CurrentDatabaseOid))
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, virtualRowsOf(ctx, tbl))
 		} else if tbl.Name == "pg_namespace" && tbl.Schema == "pg_catalog" && ctx != nil {
 			// pg_namespace is per-database: the connecting database's user
 			// schemas, not the default database's. M0119-0006.
 			if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 				o.rows = rematerialiseVirtualRowsFromStrings(tbl, im.PGNamespaceRowsForDBOid(ctx.CurrentDatabaseOid))
 			} else {
-				o.rows = rematerialiseVirtualRows(o.plan)
+				o.rows = rematerialiseVirtualRows(ctx, o.plan)
 			}
-		} else if tbl.Name == "pg_extension" && ctx != nil && ctx.ExtensionRows != nil {
-			// pg_extension is per-database: use the per-connection,
-			// database-scoped lister so an extension installed in one database
-			// is invisible in another. M0110-0003 (AC-002 gap #7c).
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.ExtensionRows())
+		} else if rows, ok := databaseRows(ctx, tbl.Name); ok {
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, rows)
 		} else if tbl.Name == "pg_timezone_abbrevs" && tbl.Schema == "pg_catalog" && ctx != nil {
 			// pg_timezone_abbrevs_zone reads the session's TimeZone.
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, catalog.TimezoneAbbrevRows(timeZoneFromCtx(ctx), abbrevSetFromCtx(ctx)))
@@ -194,72 +205,6 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// statistics (pg_statistic), which the static DefaultDBOid VirtualRows
 			// fallback cannot scope. M0122-0003.
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, fetchStatsRows(ctx))
-		} else if tbl.Name == "pg_class" && ctx != nil && ctx.PgClassRows != nil {
-			// pg_class must list the connecting database's own tables/indexes,
-			// not always DefaultDBOid's — use the per-connection, dbOid-scoped
-			// lister. M0122-0007 4e.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgClassRows())
-		} else if tbl.Name == "pg_indexes" && ctx != nil && ctx.PgIndexesRows != nil {
-			// pg_indexes must list the connecting database's own indexes, not
-			// always DefaultDBOid's — mirrors the pg_class branch above.
-			// M0122-0007 4e follow-up 24.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgIndexesRows())
-		} else if tbl.Name == "pg_tables" && ctx != nil && ctx.PgTablesRows != nil {
-			// pg_tables must list the connecting database's own tables, not
-			// always DefaultDBOid's — mirrors the pg_class branch above.
-			// M0122-0007 4e follow-up 24.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgTablesRows())
-		} else if tbl.Name == "pg_constraint" && ctx != nil && ctx.PgConstraintRows != nil {
-			// pg_constraint must list the connecting database's own
-			// tables'/indexes' constraints, not always DefaultDBOid's —
-			// mirrors the pg_class branch above. M0122-0007 4e follow-up 25.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgConstraintRows())
-		} else if tbl.Name == "pg_index" && ctx != nil && ctx.PgIndexRows != nil {
-			// pg_index must list the connecting database's own indexes, not
-			// always DefaultDBOid's — mirrors the pg_constraint branch
-			// above. M0122-0007 4e follow-up 26.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgIndexRows())
-		} else if tbl.Name == "pg_attrdef" && ctx != nil && ctx.PgAttrdefRows != nil {
-			// pg_attrdef must list the connecting database's own tables'
-			// column defaults, not always DefaultDBOid's — mirrors the
-			// pg_index branch above. M0122-0007 4e follow-up 27.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgAttrdefRows())
-		} else if tbl.Name == "pg_depend" && ctx != nil && ctx.PgDependRows != nil {
-			// pg_depend must list the connecting database's own dependency
-			// rows, not always DefaultDBOid's — mirrors the pg_attrdef
-			// branch above. M0122-0007 4e follow-up 27.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgDependRows())
-		} else if tbl.Name == "pg_inherits" && ctx != nil && ctx.PgInheritsRows != nil {
-			// pg_inherits must list the connecting database's own
-			// inheritance/partition parent-child rows, not always
-			// DefaultDBOid's — mirrors the pg_depend branch above.
-			// M0122-0007 4e follow-up 28.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgInheritsRows())
-		} else if tbl.Name == "pg_policy" && ctx != nil && ctx.PgPolicyRows != nil {
-			// pg_policy must list the connecting database's own tables' RLS
-			// policies, not always DefaultDBOid's — mirrors the pg_inherits
-			// branch above. M0122-0007 4e follow-up 29.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgPolicyRows())
-		} else if tbl.Name == "pg_trigger" && ctx != nil && ctx.PgTriggerRows != nil {
-			// pg_trigger must list the connecting database's own tables'
-			// triggers, not always DefaultDBOid's — mirrors the pg_policy
-			// branch above. M0122-0007 4e follow-up 30.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgTriggerRows())
-		} else if tbl.Name == "pg_rewrite" && ctx != nil && ctx.PgRewriteRows != nil {
-			// pg_rewrite must list the connecting database's own tables'
-			// CREATE RULE DO-NOTHING rules, not always DefaultDBOid's —
-			// mirrors the pg_trigger branch above. M0122-0007 4e follow-up 31.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgRewriteRows())
-		} else if tbl.Name == "pg_foreign_table" && ctx != nil && ctx.PgForeignTableRows != nil {
-			// pg_foreign_table must list the connecting database's own
-			// foreign tables, not always DefaultDBOid's — mirrors the
-			// pg_rewrite branch above. M0122-0007 4e follow-up 32.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgForeignTableRows())
-		} else if tbl.Name == "pg_sequence" && ctx != nil && ctx.PgSequenceRows != nil {
-			// pg_sequence must list the connecting database's own
-			// sequences, not always DefaultDBOid's — mirrors the
-			// pg_foreign_table branch above. M0122-0007 4e follow-up 34.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgSequenceRows())
 		} else if tbl.Name == "pg_sequences" && ctx != nil {
 			// pg_sequences must list the connecting database's own sequences,
 			// not always DefaultDBOid's. Unlike pg_sequence (singular) above,
@@ -268,60 +213,26 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// directly rather than through a Context-field wire-up — mirrors
 			// the pg_stat_slru/pg_stat_io direct-call branches above.
 			// M0122-0007 4e follow-up 35.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, PGSequencesRows(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)))
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, PGSequencesRows(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), ctx.Catalog))
 		} else if tbl.Name == "sequences" && ctx != nil && tbl.Schema == "information_schema" {
 			// information_schema.sequences mirrors the pg_sequences branch
 			// above. M0122-0007 4e follow-up 35.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, InformationSchemaSequencesRows(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)))
-		} else if tbl.Name == "pg_foreign_server" && ctx != nil && ctx.PgForeignServerRows != nil {
-			// pg_foreign_server must list the connecting database's own
-			// CREATE SERVER'd servers, not always DefaultDBOid's — mirrors
-			// the pg_foreign_table branch above. M0122-0007 4e follow-up 36.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgForeignServerRows())
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, InformationSchemaSequencesRows(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), ctx.Catalog))
 		} else if tbl.Name == "pg_user_mappings" && ctx != nil {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, userMappingsViewRows(ctx))
-		} else if tbl.Name == "pg_collation" && ctx != nil && ctx.PgCollationRows != nil {
-			// pg_collation must list the connecting database's own CREATE
-			// COLLATION'd collations, not always DefaultDBOid's — mirrors
-			// the pg_foreign_server branch above. M0122-0007 4e follow-up
-			// (DU-002 round-trip probe unblock).
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgCollationRows())
-		} else if tbl.Name == "pg_conversion" && ctx != nil && ctx.PgConversionRows != nil {
-			// pg_conversion must list the connecting database's own CREATE
-			// [DEFAULT] CONVERSION'd conversions, not always DefaultDBOid's
-			// — mirrors the pg_collation branch above. M0122-0007 4e
-			// follow-up (DU-002 round-trip probe unblock).
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgConversionRows())
-		} else if tbl.Name == "pg_ts_dict" && ctx != nil && ctx.PgTSDictRows != nil {
-			// pg_ts_dict must list the connecting database's own CREATE TEXT
-			// SEARCH DICTIONARY'd dictionaries, not always DefaultDBOid's —
-			// mirrors the pg_conversion branch above. M0122-0007 4e
-			// follow-up (DU-002 round-trip probe unblock).
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgTSDictRows())
-		} else if tbl.Name == "pg_ts_config" && ctx != nil && ctx.PgTSConfigRows != nil {
-			// pg_ts_config must list the connecting database's own CREATE TEXT
-			// SEARCH CONFIGURATION'd configurations, not always DefaultDBOid's
-			// — mirrors the pg_ts_dict branch above. M0122-0007 4e
-			// follow-up (DU-002 round-trip probe unblock).
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgTSConfigRows())
-		} else if tbl.Name == "pg_publication" && ctx != nil && ctx.PgPublicationRows != nil {
-			// pg_publication must list the connecting database's own CREATE
-			// PUBLICATION'd publications, not always DefaultDBOid's — mirrors
-			// the pg_ts_config branch above. M0119-0004 (DU-002 per-DB
-			// publication scoping).
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgPublicationRows())
 		} else if rows, ok := publicationViewRows(ctx, tbl.Name); ok {
 			// pg_publication_rel / _namespace / _tables, per database too.
 			// M0149-0115.
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, rows)
-		} else if tbl.Name == "pg_subscription" && ctx != nil && ctx.PgSubscriptionRows != nil {
-			// pg_subscription must list the connecting database's own CREATE
-			// SUBSCRIPTION'd subscriptions, not always DefaultDBOid's —
-			// mirrors the pg_publication branch above. M0119-0004 (DU-002
-			// per-DB subscription scoping).
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgSubscriptionRows())
 		} else if tbl.VirtualRows != nil {
-			o.rows = rematerialiseVirtualRows(o.plan)
+			o.rows = rematerialiseVirtualRows(ctx, o.plan)
+		}
+		for _, cells := range o.rows { // a view shows expressions, as pg_indexes
+			for i, c := range cells {
+				if s, ok := c.(*optimizer.StringConst); ok && strings.Contains(s.Value, storedNameText) {
+					cells[i] = optimizer.TypedVirtualCell(0, displayOperators(ctx, s.Value), "text")
+				}
+			}
 		}
 	}
 	return nil
@@ -368,6 +279,12 @@ type projectOp struct {
 	// colRef[i] is target i's input column when the target is a bare
 	// ColumnRef, else -1 (projectColRefs; filled on first Next).
 	colRef []int
+	// varying are the targets that can differ from row to row. The others,
+	// constants and columns that a foreign scan leaves NULL, are evaluated for
+	// the first row after Open only: the row of a partition's foreign join has
+	// all columns of its tables, of which the query needs a few.
+	varying []int
+	first   bool
 	// fast holds the targets compiled for evalFastExpr, target i rooted at
 	// fastIdx[i] (filled on first Next, kept across re-Opens). Before
 	// M0122-0012 slice 70 every non-column target ran evalExprSlot per
@@ -386,6 +303,12 @@ type projectOp struct {
 	// with MaterializeArena. Such a target's string or bytes value is copied.
 	// P0-E12.
 	copyComputed bool
+	// ownCells is set for a projection of a scan if nobody above has asked for
+	// borrowed rows: the scan returns its own row then, and the projection copies
+	// the few values it returns, not the scan its whole row.
+	ownCells bool
+	// ownNulls is optimizer.Project.OwnNulls.
+	ownNulls bool
 }
 
 // projectColRefs maps each projection target that is a bare ColumnRef to its
@@ -407,8 +330,32 @@ func projectColRefs(targets []optimizer.Expr) []int {
 	return refs
 }
 
+// projectVarying lists the targets for projectOp.varying.
+func projectVarying(targets []optimizer.Expr, child Operator) []int {
+	if io, ok := child.(*instrumentedOp); ok {
+		child = io.inner
+	}
+	var needed []bool
+	if scan, ok := child.(*foreignScanOp); ok && scan.plan.Operation == optimizer.ForeignSelect && len(scan.plan.Virtual) == 0 {
+		needed = scan.plan.Needed
+	}
+	out := make([]int, 0, len(targets))
+	for i, t := range targets {
+		switch x := t.(type) {
+		case *optimizer.IntegerConst, *optimizer.NumericConst, *optimizer.StringConst, *optimizer.BooleanConst, *optimizer.NullConst:
+			continue
+		case *optimizer.ColumnRef:
+			if x.Index >= 0 && x.Index < len(needed) && !needed[x.Index] {
+				continue
+			}
+		}
+		out = append(out, i)
+	}
+	return out
+}
+
 func newProjectOp(plan *optimizer.Project, child Operator) *projectOp {
-	return &projectOp{child: child, targets: plan.Targets, schema: plan.Output()}
+	return &projectOp{child: child, targets: plan.Targets, schema: plan.Output(), ownNulls: plan.OwnNulls}
 }
 
 func (o *projectOp) Open(ctx *Context) error {
@@ -419,6 +366,7 @@ func (o *projectOp) Open(ctx *Context) error {
 	if exprTreeUsesCTID(o.targets...) {
 		markSortWantCTIDs(o.child)
 	}
+	o.first = true
 	if cap(o.out) < len(o.targets) {
 		o.out = acquireRow(len(o.targets))
 	} else {
@@ -458,12 +406,22 @@ func (o *projectOp) Next() (TupleSlot, error) {
 		for i, t := range o.targets {
 			o.fastIdx[i] = o.fast.buildExprCtx(t, o.ctx)
 		}
+		o.varying = projectVarying(o.targets, o.child)
+		o.first = true
 	}
 	var inRow Row
 	if ms, ok := inSlot.(*MaterializedSlot); ok {
 		inRow = ms.row
 	}
-	for i := range o.targets {
+	n := len(o.varying)
+	if o.first {
+		n = len(o.targets)
+	}
+	for k := range n {
+		i := k
+		if !o.first {
+			i = o.varying[k]
+		}
 		if o.live != nil && !o.live[i] {
 			continue
 		}
@@ -471,6 +429,9 @@ func (o *projectOp) Next() (TupleSlot, error) {
 			// evalExprSlot's ColumnRef arm for a *MaterializedSlot, copied
 			// in place; an out-of-range index takes that arm for its error.
 			o.out[i] = inRow[c]
+			if o.ownCells {
+				o.out[i] = ownComputedValue(inRow[c])
+			}
 			if seqScanDeformPoison {
 				checkDeformPoison(o.out[i])
 			}
@@ -480,31 +441,21 @@ func (o *projectOp) Next() (TupleSlot, error) {
 		if err != nil {
 			return nil, err
 		}
-		if o.copyComputed {
+		if o.copyComputed || o.ownCells {
 			v = ownComputedValue(v)
 		}
 		o.out[i] = v
 	}
-	// propagate hasCTID so downstream operators can access the row's TID.
-	switch v := inSlot.(type) {
-	case *Slot:
-		o.slot.hasCTID = v.hasCTID
-		o.slot.ctidBlock = v.ctidBlock
-		o.slot.ctidOff = v.ctidOff
-	case *MaterializedSlot:
-		o.slot.hasCTID = v.hasCTID
-		o.slot.ctidBlock = v.ctidBlock
-		o.slot.ctidOff = v.ctidOff
-	case *PackedSlot:
-		// R-0 site 5 (04 §9.1), D-03 — the sibling of opnode.go's
-		// fillFromTupleSlot switch. The two must agree; they are the pair
-		// pattern_sibling_paths_must_agree names.
-		o.slot.hasCTID = v.hasCTID
-		o.slot.ctidBlock = v.ctidBlock
-		o.slot.ctidOff = v.ctidOff
-	default:
-		o.slot.hasCTID = false
+	o.first = false
+	if o.ownNulls {
+		for i := range o.out {
+			if o.out[i].IsNullExtended() {
+				o.out[i] = NullDatum
+			}
+		}
 	}
+	// propagate hasCTID so downstream operators can access the row's TID.
+	o.slot.ctidBlock, o.slot.ctidOff, o.slot.hasCTID = slotCTID(inSlot)
 	// M0092-0002: the returned slot ALIASES o.out, which is
 	// overwritten on the next Next() call. Audited consumers
 	// (filterOp, limitOp, simple/extended-query loops, sortOp,
@@ -516,6 +467,20 @@ func (o *projectOp) Next() (TupleSlot, error) {
 	o.slot.schema = o.schema
 	o.slot.row = o.out
 	return &o.slot, nil
+}
+
+// slotCTID is the position of the row in s, if s has one. D-03: it must agree
+// with opnode.go's fillFromTupleSlot.
+func slotCTID(s TupleSlot) (block uint32, off uint16, ok bool) {
+	switch v := s.(type) {
+	case *Slot:
+		return v.ctidBlock, v.ctidOff, v.hasCTID
+	case *MaterializedSlot:
+		return v.ctidBlock, v.ctidOff, v.hasCTID
+	case *PackedSlot:
+		return v.ctidBlock, v.ctidOff, v.hasCTID
+	}
+	return 0, 0, false
 }
 
 // filterOp drops rows where the predicate doesn't evaluate to TRUE.
@@ -574,7 +539,7 @@ func (o *resultOp) Open(ctx *Context) error {
 		// no input row). A NULL/false result short-circuits the node — no rows,
 		// child never opened (nodeResult.c ExecResult: resconstantqual false →
 		// return NULL).
-		v, err := evalExpr(o.qual, nil, ctx)
+		v, err := evalQual(o.qual, rowSlotView(nil), ctx)
 		if err != nil {
 			return err
 		}
@@ -639,10 +604,11 @@ func (o *resultOp) Next() (TupleSlot, error) {
 			if err != nil {
 				return nil, err
 			}
-			o.out[i] = v
+			o.out[i] = ownComputedValue(v)
 		}
 		o.slot.schema = o.schema
 		o.slot.row = o.out
+		o.slot.ctidBlock, o.slot.ctidOff, o.slot.hasCTID = slotCTID(childSlot)
 		return &o.slot, nil
 	}
 	if o.emitted {
@@ -653,6 +619,9 @@ func (o *resultOp) Next() (TupleSlot, error) {
 		v, err := evalExpr(t, nil, o.ctx)
 		if err != nil {
 			return nil, err
+		}
+		if v.IsNullExtended() {
+			v = NullDatum // a value of this row, see Project.OwnNulls
 		}
 		o.out[i] = v
 	}
@@ -666,23 +635,8 @@ type filterOp struct {
 	pred          optimizer.Expr
 	ctx           *Context
 	filterRemoved *int64 // set by maybeInstrument; nil when not instrumented
-	batchEnabled  bool
-	batchRows     []*MaterializedSlot
-	batchLeft     []Datum
-	batchRight    []Datum
-	batchResults  []Datum
-	batchPos      int
-	batchRejected int
-	batchErr      error
-	batchNil      bool
-	// noReadAhead pins the per-row path: set by disableFilterReadAhead when a
-	// consumer above reads the scan leaf's CURRENT position (currentTID) in
-	// lockstep with the rows this operator emits. The batch path pulls up to
-	// filterBatchSize child rows before emitting the first, which moves that
-	// position past the row being emitted.
-	noReadAhead bool
 	// predExprs / predIdx are pred compiled once into an exprTreeSlab, the
-	// form the slab path's OpFilter evaluates (filterOpNext). nextPerRow
+	// form the slab path's OpFilter evaluates (filterOpNext). Next
 	// runs it through evalFastExpr instead of re-walking pred with the
 	// interpreted evaluator, which re-derives every static decision per row
 	// (the operands' declared bpchar widths and character-string types).
@@ -693,27 +647,20 @@ type filterOp struct {
 	// slice 40).
 	predExprs exprTreeSlab
 	predIdx   int32
+	early     *indexEarlyQual // set if an index scan below judges pred first
 }
 
 func newFilterOp(plan *optimizer.Filter, child Operator) *filterOp {
 	o := &filterOp{child: child, pred: plan.Predicate, predIdx: noExpr}
 	if plan.Predicate != nil {
-		o.predIdx = o.predExprs.buildExpr(plan.Predicate)
+		o.predIdx = o.predExprs.buildQual(plan.Predicate, nil)
 	}
+	o.early = earlyQualFor(plan.Predicate, child)
 	return o
 }
 
 func (o *filterOp) Open(ctx *Context) error {
 	o.ctx = ctx
-	o.batchEnabled = !o.noReadAhead && batchFilterEligible(o.pred)
-	o.batchRows = o.batchRows[:0]
-	o.batchLeft = o.batchLeft[:0]
-	o.batchRight = o.batchRight[:0]
-	o.batchResults = o.batchResults[:0]
-	o.batchPos = 0
-	o.batchRejected = 0
-	o.batchErr = nil
-	o.batchNil = false
 	// EX3-05 Cut A: same consumer contract as projectOp — a ctid predicate
 	// above a sort (`WHERE ctid = ...` over an ORDER BY subquery) reads the
 	// side-channel. The planner pushes quals below sorts, so this rarely
@@ -723,25 +670,16 @@ func (o *filterOp) Open(ctx *Context) error {
 	}
 	return o.child.Open(ctx)
 }
-func (o *filterOp) Schema() optimizer.Schema  { return o.child.Schema() }
-func (o *filterOp) Close() error {
-	o.batchRows = o.batchRows[:0]
-	o.batchLeft = o.batchLeft[:0]
-	o.batchRight = o.batchRight[:0]
-	o.batchResults = o.batchResults[:0]
-	return o.child.Close()
+func (o *filterOp) Schema() optimizer.Schema        { return o.child.Schema() }
+func (o *filterOp) Close() error                    { return o.child.Close() }
+func (o *filterOp) setFilterRemoveCounter(p *int64) {
+	o.filterRemoved = p
+	if o.early != nil {
+		o.early.removed = p
+	}
 }
-
-func (o *filterOp) setFilterRemoveCounter(p *int64) { o.filterRemoved = p }
 
 func (o *filterOp) Next() (TupleSlot, error) {
-	if o.batchEnabled {
-		return o.nextBatch()
-	}
-	return o.nextPerRow()
-}
-
-func (o *filterOp) nextPerRow() (TupleSlot, error) {
 	rejected := 0
 	for {
 		// M0062-followup: a highly-selective filter can drain millions
@@ -761,11 +699,14 @@ func (o *filterOp) nextPerRow() (TupleSlot, error) {
 			// done, no row to surface" — propagate without eval.
 			return nil, nil
 		}
+		if o.early != nil && o.early.judged {
+			return slot, nil
+		}
 		var v Datum
 		if len(o.predExprs) > 0 && o.predIdx != noExpr {
 			v, err = evalFastExpr(o.predExprs, o.predIdx, slot, o.ctx)
 		} else {
-			v, err = evalExprSlot(o.pred, slot, o.ctx)
+			v, err = evalQual(o.pred, slot, o.ctx)
 		}
 		if err != nil {
 			return nil, err
@@ -777,91 +718,6 @@ func (o *filterOp) nextPerRow() (TupleSlot, error) {
 			*o.filterRemoved++
 		}
 		rejected++
-	}
-}
-
-const filterBatchSize = 64
-
-// reserveBatchDatums retains the three same-length vectors for the operator's
-// lifetime. batchRows must still be copied because child slots are borrowed;
-// Datum operands are evaluator-owned scratch and are safe to overwrite on the
-// next refill once all surviving rows have been emitted.
-func (o *filterOp) reserveBatchDatums(n int) {
-	if cap(o.batchLeft) < n {
-		o.batchLeft = make([]Datum, n)
-	} else {
-		o.batchLeft = o.batchLeft[:n]
-	}
-	if cap(o.batchRight) < n {
-		o.batchRight = make([]Datum, n)
-	} else {
-		o.batchRight = o.batchRight[:n]
-	}
-	if cap(o.batchResults) < n {
-		o.batchResults = make([]Datum, n)
-	} else {
-		o.batchResults = o.batchResults[:n]
-	}
-}
-
-func (o *filterOp) nextBatch() (TupleSlot, error) {
-	for {
-		if o.batchPos < len(o.batchRows) {
-			slot := o.batchRows[o.batchPos]
-			o.batchPos++
-			return slot, nil
-		}
-		if o.batchErr != nil {
-			err := o.batchErr
-			o.batchErr = nil
-			return nil, err
-		}
-		if o.batchNil {
-			o.batchNil = false
-			return nil, nil
-		}
-
-		o.batchRows = o.batchRows[:0]
-		o.batchLeft = o.batchLeft[:0]
-		o.batchRight = o.batchRight[:0]
-		o.batchResults = o.batchResults[:0]
-		o.batchPos = 0
-		for len(o.batchRows) < filterBatchSize {
-			if o.batchRejected&0xFFF == 0 && o.ctx != nil && o.ctx.Ctx != nil {
-				if err := o.ctx.Ctx.Err(); err != nil {
-					return nil, statementCanceled(err)
-				}
-			}
-			slot, err := o.child.Next()
-			if err != nil {
-				o.batchErr = err
-				break
-			}
-			if slot == nil {
-				o.batchNil = true
-				break
-			}
-			o.batchRows = append(o.batchRows, snapshotBatchSlot(slot))
-		}
-		if len(o.batchRows) == 0 {
-			continue
-		}
-		o.reserveBatchDatums(len(o.batchRows))
-		if err := evalFilterBatch(o.pred, o.batchRows, o.ctx, o.batchLeft, o.batchRight, o.batchResults); err != nil {
-			return nil, err
-		}
-		kept := o.batchRows[:0]
-		for i, result := range o.batchResults {
-			if !result.IsNull() && result.Kind == KindBool && result.BoolValue() {
-				kept = append(kept, o.batchRows[i])
-				continue
-			}
-			if o.filterRemoved != nil {
-				*o.filterRemoved++
-			}
-			o.batchRejected++
-		}
-		o.batchRows = kept
 	}
 }
 
@@ -888,12 +744,16 @@ type limitOp struct {
 	tieKeyExprs []optimizer.Expr
 	tieKeyVals  Row // key values of last emitted row (set when emitted==limitCount)
 	inTiesPhase bool
+	childPlan   optimizer.Node
+	childOpen   bool // the child was opened: not with LIMIT 0
+	boundErr    error
 	ctx         *Context
 }
 
 func newLimitOp(plan *optimizer.Limit, child Operator) *limitOp {
 	return &limitOp{
 		child:       child,
+		childPlan:   plan.Child,
 		limitExpr:   plan.Limit,
 		offsetExpr:  plan.Offset,
 		limitCount:  -1,
@@ -915,54 +775,38 @@ func (o *limitOp) Open(ctx *Context) error {
 	o.tieKeyVals = nil
 	// The bounds themselves are per-execution too: a correlated LIMIT/OFFSET
 	// (`SELECT (SELECT ... LIMIT o.n) FROM o`) is re-evaluated on every Open,
-	// and a NULL result means "no limit" / "no offset". Without this reset the
-	// NULL arms below simply left the PREVIOUS outer row's bound in place, so
-	// the unlimited execution kept the earlier row count
+	// and a NULL result means "no limit" / "no offset"
 	// (review/260831-2 EO1-2).
-	o.limitCount = -1
-	o.offsetCount = 0
-	if err := o.child.Open(ctx); err != nil {
-		return err
+	o.limitCount, o.offsetCount, o.boundErr = evalLimitBounds(o.limitExpr, o.offsetExpr,
+		func(e optimizer.Expr) (Datum, error) { return evalLimitExpr(e, ctx) })
+	if o.boundErr != nil {
+		o.childOpen = false
+		return nil
 	}
-	if o.limitExpr != nil {
-		v, err := evalExpr(o.limitExpr, nil, ctx)
-		if err != nil {
-			return err
-		}
-		if v.IsNull() {
-			// NULL LIMIT means no limit (return all rows) — unless WITH TIES,
-			// which requires a concrete row count. M0097-0042.
-			if o.withTies {
-				return &ExecError{Code: "22004", Pos: o.limitExpr.Pos(),
-					Message: "row count cannot be null in FETCH FIRST ... WITH TIES clause"}
-			}
-		} else {
-			if v.Kind != KindInt {
-				return &ExecError{Code: "42804", Pos: o.limitExpr.Pos(), Message: "LIMIT must be integer"}
-			}
-			o.limitCount = v.Int
-		}
+	o.childOpen = o.limitCount != 0
+	if !o.childOpen {
+		return openSkippedScans(ctx, o.childPlan) // LIMIT_EMPTY
 	}
-	if o.offsetExpr != nil {
-		v, err := evalExpr(o.offsetExpr, nil, ctx)
-		if err != nil {
-			return err
-		}
-		// NULL OFFSET means no offset (start from beginning). M0097-0042.
-		if !v.IsNull() {
-			if v.Kind != KindInt {
-				return &ExecError{Code: "42804", Pos: o.offsetExpr.Pos(), Message: "OFFSET must be integer"}
-			}
-			o.offsetCount = v.Int
-		}
-	}
-	return nil
+	setTupleBound(o.child, tuplesNeeded(o.limitCount, o.offsetCount, o.withTies))
+	return o.child.Open(ctx)
 }
 
 func (o *limitOp) Schema() optimizer.Schema { return o.child.Schema() }
-func (o *limitOp) Close() error           { return o.child.Close() }
+func (o *limitOp) Close() error {
+	if !o.childOpen {
+		return nil
+	}
+	o.childOpen = false
+	return o.child.Close()
+}
 
 func (o *limitOp) Next() (TupleSlot, error) {
+	if o.boundErr != nil {
+		return nil, o.boundErr
+	}
+	if !o.childOpen {
+		return nil, EOF
+	}
 	for o.skipped < o.offsetCount {
 		if _, err := o.child.Next(); err != nil {
 			return nil, err
@@ -995,7 +839,11 @@ func (o *limitOp) Next() (TupleSlot, error) {
 			o.inTiesPhase = true
 		}
 		row := slotRow(slot)
-		if !o.tiesRowMatches(row) {
+		match, err := o.tiesRowMatches(row)
+		if err != nil {
+			return nil, err
+		}
+		if !match {
 			return nil, EOF
 		}
 		return slot, nil
@@ -1015,7 +863,7 @@ func (o *limitOp) Next() (TupleSlot, error) {
 			if err != nil {
 				return nil, err
 			}
-			o.tieKeyVals[i] = v
+			o.tieKeyVals[i] = ownComputedValue(v)
 		}
 	}
 	return slot, nil
@@ -1023,17 +871,23 @@ func (o *limitOp) Next() (TupleSlot, error) {
 
 // tiesRowMatches returns true when the supplied row has ORDER BY key values
 // equal to tieKeyVals (the boundary values saved from the last within-limit row).
-func (o *limitOp) tiesRowMatches(row Row) bool {
+func (o *limitOp) tiesRowMatches(row Row) (bool, error) {
 	for i, expr := range o.tieKeyExprs {
 		v, err := evalExpr(expr, row, o.ctx)
 		if err != nil {
-			return false
+			return false, err
 		}
-		if !datumEquals(v, o.tieKeyVals[i]) {
-			return false
+		if _, using := expr.(*optimizer.SortUsing); using && !v.IsNull() && !o.tieKeyVals[i].IsNull() {
+			if c, err := compareSortValues(o.ctx, expr, v, o.tieKeyVals[i], 0); err != nil || c != 0 {
+				return false, err
+			}
+			continue
+		}
+		if datumKey(v) != datumKey(o.tieKeyVals[i]) {
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 // sortOp buffers the child's output then sorts under the supplied
@@ -1061,6 +915,8 @@ type sortOp struct {
 	// compare as plain strings (lessKeyVals, M0122-0012 slice 60). A sortOp
 	// built without it compares through compareDatumTyped as before.
 	keyText []bool
+	records recordKeys
+	using   bool // a key has USING (anySortUsing)
 	// live, when set, marks the only columns of the input rows any reader
 	// of this sort's output reads (buildCompleteChild: its consumers and its
 	// keys). Only those cells are read and detached into the stored row; the
@@ -1084,6 +940,12 @@ type sortOp struct {
 	width      int // the input rows' width, from the first compact row
 	outRow     Row
 	rowChunk   rowChunk
+
+	// bound, when hasBound is set, is how many rows the reader takes at most
+	// (setTupleBound). topN says that this Open dropped rows because of it.
+	bound    int64
+	hasBound bool
+	topN     bool
 
 	// chunk size threshold for triggering a spill. Default 256 MiB.
 	chunkLimitBytes int64
@@ -1148,6 +1010,10 @@ type sortOp struct {
 	peakBytes int64
 
 	sortErr error
+
+	// unsorted: the input is to be sorted at the first Next, as in ExecSort. Only
+	// in a cursor's plan, where Open and Next belong to different statements.
+	unsorted bool
 }
 
 // sortCTID is the compact per-row TID side-channel carried through the
@@ -1179,7 +1045,7 @@ func materializeLiveRow(slot TupleSlot, live []bool) Row {
 }
 
 func newSortOp(plan *optimizer.Sort, child Operator) *sortOp {
-	return &sortOp{plan: plan, child: child, keys: plan.Keys, keyText: sortKeyTextFlags(plan.Keys)}
+	return &sortOp{plan: plan, child: child, keys: plan.Keys, keyText: sortKeyTextFlags(plan.Keys), using: anySortUsing(plan.Keys)}
 }
 
 // SortStat is the per-plan-node sort instrumentation EXPLAIN (ANALYZE)
@@ -1233,6 +1099,7 @@ func (o *sortOp) Open(ctx *Context) error {
 	// Rescan contract (see peakBytes' doc comment): a stale max from a
 	// previous Open must not survive into this one.
 	o.peakBytes = 0
+	o.topN = false
 	o.trackCTIDs = o.wantCTIDs || sortKeysUseCTID(o.keys)
 	// A `ctid` key reads the child's carried tid, so the child spine must
 	// keep it (a Gather below ships it only when marked) — M0146-0052.
@@ -1242,6 +1109,18 @@ func (o *sortOp) Open(ctx *Context) error {
 	if err := o.child.Open(ctx); err != nil {
 		return err
 	}
+	if o.unsorted = ctx != nil && ctx.portal; o.unsorted {
+		return nil
+	}
+	return o.sortInput()
+}
+
+// sortInput reads and sorts the child's rows.
+func (o *sortOp) sortInput() error {
+	ctx := o.ctx
+	// The key values of the last row that can still be returned, once
+	// more rows were read than the reader takes.
+	var threshold, probe []Datum
 	limit := o.chunkLimit()
 	var chunkBytes int64
 	pulled := 0
@@ -1271,6 +1150,26 @@ func (o *sortOp) Open(ctx *Context) error {
 		if err != nil {
 			return err
 		}
+		// kv has the keys of a row that passed the threshold: they are not
+		// evaluated again, a volatile key would change.
+		var kv []Datum
+		if threshold != nil {
+			if probe, err = o.sortKeyValsInto(probe, slot); err != nil {
+				return err
+			}
+			// An equal row came later, so it sorts behind.
+			if !o.lessKeyVals(probe, threshold) {
+				if o.sortErr != nil {
+					return o.sortErr
+				}
+				pulled++
+				continue
+			}
+			for i := range probe {
+				probe[i] = ownComputedValue(probe[i])
+			}
+			kv, probe = probe, nil
+		}
 		// Materialize at retention boundary: sortOp holds rows
 		// across many Next() calls, so the slot's lifetime
 		// contract requires us to take ownership of an
@@ -1291,9 +1190,10 @@ func (o *sortOp) Open(ctx *Context) error {
 				row[j] = slot.Get(c).MaterializeArena()
 			}
 			o.liveSlot.schema, o.liveSlot.row = slot.Schema(), o.expandInto(row)
-			kv, kerr := o.sortKeyValsView(&o.liveSlot)
-			if kerr != nil {
-				return kerr
+			if kv == nil {
+				if kv, err = o.sortKeyValsView(&o.liveSlot); err != nil {
+					return err
+				}
 			}
 			o.rows = append(o.rows, row)
 			o.keyvals = append(o.keyvals, kv)
@@ -1301,6 +1201,11 @@ func (o *sortOp) Open(ctx *Context) error {
 			pulled++
 			if chunkBytes > o.peakBytes {
 				o.peakBytes = chunkBytes
+			}
+			if o.boundReached(chunkBytes >= limit) {
+				if threshold, chunkBytes, err = o.dropBeyondBound(); err != nil {
+					return err
+				}
 			}
 			if chunkBytes >= limit {
 				o.expandCompactRows()
@@ -1324,9 +1229,10 @@ func (o *sortOp) Open(ctx *Context) error {
 		// Keys are evaluated on the slot, not the bare Row: a `ctid` key
 		// reads the slot's carried tid and would read NULL from the Row,
 		// leaving every key NULL and the input order unchanged (M0146-0052).
-		kv, kerr := o.sortKeyValsView(ms)
-		if kerr != nil {
-			return kerr
+		if kv == nil {
+			if kv, err = o.sortKeyValsView(ms); err != nil {
+				return err
+			}
 		}
 		o.rows = append(o.rows, row)
 		o.keyvals = append(o.keyvals, kv)
@@ -1342,6 +1248,11 @@ func (o *sortOp) Open(ctx *Context) error {
 		// max just before each flushChunk) and the final in-memory tail.
 		if chunkBytes > o.peakBytes {
 			o.peakBytes = chunkBytes
+		}
+		if o.boundReached(chunkBytes >= limit) {
+			if threshold, chunkBytes, err = o.dropBeyondBound(); err != nil {
+				return err
+			}
 		}
 		if chunkBytes >= limit {
 			if err := o.flushChunk(); err != nil {
@@ -1378,6 +1289,9 @@ func (o *sortOp) publishSortStat() {
 		return
 	}
 	st := SortStat{Method: "quicksort", SpaceType: "Memory"}
+	if o.topN {
+		st.Method = "top-N heapsort"
+	}
 	if len(o.spillFiles) > 0 {
 		st.Method, st.SpaceType = "external merge", "Disk"
 		var total int64
@@ -1413,12 +1327,20 @@ func (o *sortOp) sortKeyVals(row Row) ([]Datum, error) {
 // sortKeyValsView is sortKeyVals over a slot, so a key that reads the
 // slot's carried tid (`ctid`) sees it.
 func (o *sortOp) sortKeyValsView(view SlotView) ([]Datum, error) {
+	return o.sortKeyValsInto(nil, view)
+}
+
+// sortKeyValsInto is sortKeyValsView into kv, if kv has room for the keys.
+func (o *sortOp) sortKeyValsInto(kv []Datum, view SlotView) ([]Datum, error) {
 	if len(o.keys) == 0 {
 		return nil, nil
 	}
-	kv := make([]Datum, len(o.keys))
-	for i, k := range o.keys {
-		v, err := evalSortKeyValueSlot(k.Expr, view, o.ctx)
+	if len(kv) != len(o.keys) {
+		kv = make([]Datum, len(o.keys))
+	}
+	for i := range o.keys {
+		k := &o.keys[i]
+		v, err := evalSortKeyValueSlot(k.Source(), view, o.ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1432,7 +1354,9 @@ func (o *sortOp) sortKeyValsView(view SlotView) ([]Datum, error) {
 func sortKeyTextFlags(keys []optimizer.SortKey) []bool {
 	flags := make([]bool, len(keys))
 	for i, k := range keys {
-		flags[i] = exprIsCharacterString(k.Expr)
+		if _, using := k.Expr.(*optimizer.SortUsing); !using {
+			flags[i] = exprIsCharacterString(k.Expr)
+		}
 	}
 	return flags
 }
@@ -1474,10 +1398,12 @@ func (o *sortOp) lessKeyVals(a, b []Datum) bool {
 			cmp = strings.Compare(datumStringInPlace(pa), datumStringInPlace(pb))
 		} else {
 			var ok bool
-			if cmp, ok = fastCompareDatum(pa, pb); !ok {
+			if !o.using {
+				cmp, ok = fastCompareDatum(pa, pb)
+			}
+			if !ok {
 				var err error
-				k := &o.keys[i]
-				if cmp, err = compareDatumTyped(*pa, *pb, k.Expr.Pos(), k.Expr); err != nil {
+				if cmp, err = o.records.compare(o.ctx, o.keys, i, *pa, *pb); err != nil {
 					if o.sortErr == nil {
 						o.sortErr = err
 					}
@@ -1556,7 +1482,7 @@ func (o *sortOp) sortTailWithCTIDs() {
 // sortKeysUseCTID reports whether any sort key reads `ctid`.
 func sortKeysUseCTID(keys []optimizer.SortKey) bool {
 	for _, k := range keys {
-		if exprTreeUsesCTID(k.Expr) {
+		if exprTreeUsesCTID(k.Source()) {
 			return true
 		}
 	}
@@ -1596,7 +1522,7 @@ func (o *sortOp) sortKeyValsTID(row Row, c sortCTID) ([]Datum, error) {
 // distinctOn/ordinality/window/projectSet/materialize, plus the
 // instrumentedOp wrapper). A Gather or Gather Merge records the marker and
 // carries it into the participant trees it builds at Open. It stops at the
-// first operator with any other shape (joins, scans, set-ops, ...): those
+// first operator with any other shape (joins, scans, ...): those
 // either consume slots row-wise (CTIDExpr reads NULL there already) or
 // rebuild them (the CTID is already lost), so a sort below one has no live
 // consumer and staying disabled is observably identical. Idempotent: setting wantCTIDs twice is
@@ -1612,6 +1538,11 @@ func markSortWantCTIDs(op Operator) {
 		switch v := op.(type) {
 		case *sortOp:
 			v.wantCTIDs = true
+			op = v.child
+		case *incrementalSortOp:
+			v.wantCTIDs = true
+			op = v.child
+		case *resultOp:
 			op = v.child
 		case *projectOp:
 			op = v.child
@@ -1649,6 +1580,15 @@ func markSortWantCTIDs(op Operator) {
 			// A slab subtree under a legacy operator (the slab Sort's
 			// bridge): its own marker takes over.
 			markSlabSorts(v.tree, v.idx)
+			return
+		case *setOp:
+			// An Append can have sorts below it; its rows keep their TIDs.
+			markSortWantCTIDs(v.left)
+			op = v.right
+		case *asyncAppendOp:
+			for i := range v.members {
+				markSortWantCTIDs(v.members[i].op)
+			}
 			return
 		default:
 			return
@@ -1689,7 +1629,7 @@ func exprTreeUsesCTID(exprs ...optimizer.Expr) bool {
 // the CastExpr-sourced case (see the round-2 research report for why that's
 // a separate, larger slice).
 func isRegSortFamilyTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "regclass", "regproc", "regprocedure", "regtype", "regoper",
 		"regoperator", "regrole", "regnamespace", "regcollation",
 		"regconfig", "regdictionary":
@@ -1739,8 +1679,16 @@ func evalSortKeyValueSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum,
 	// same image the scalar `<`/`=` twins see. A char(20) 'x' and a
 	// char(5) 'x' must sort equal — and contiguous — or sorted-path
 	// grouping, DISTINCT ON and merge joins can never meet.
-	if declaredBpcharTypmod(e) > 0 {
-		v = trimStringDatum(v)
+	if v.Kind == KindString {
+		if declaredBpcharTypmod(e) > 0 {
+			return trimStringDatum(v), nil
+		}
+		if _, using := e.(*optimizer.SortUsing); using {
+			return v, nil // its function takes the value
+		}
+		if t, ok := keyImageType(e, nil); ok {
+			v = keyImage(ctx, t, v)
+		}
 	}
 	return v, nil
 }
@@ -1750,15 +1698,15 @@ func evalSortKeyValueSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum,
 // o.sortErr and returns false on error so the comparator stays
 // strict-weak-ordered for the rest of the sort.
 func (o *sortOp) lessRows(a, b Row) bool {
-	for _, k := range o.keys {
-		av, err := evalSortKeyValue(k.Expr, a, o.ctx)
+	for i, k := range o.keys {
+		av, err := evalSortKeyValue(k.Source(), a, o.ctx)
 		if err != nil {
 			if o.sortErr == nil {
 				o.sortErr = err
 			}
 			return false
 		}
-		bv, err := evalSortKeyValue(k.Expr, b, o.ctx)
+		bv, err := evalSortKeyValue(k.Source(), b, o.ctx)
 		if err != nil {
 			if o.sortErr == nil {
 				o.sortErr = err
@@ -1774,7 +1722,7 @@ func (o *sortOp) lessRows(a, b Row) bool {
 		if av.IsNull() && bv.IsNull() {
 			continue
 		}
-		cmp, err := compareDatumTyped(av, bv, k.Expr.Pos(), k.Expr)
+		cmp, err := o.records.compare(o.ctx, o.keys, i, av, bv)
 		if err != nil {
 			if o.sortErr == nil {
 				o.sortErr = err
@@ -1901,6 +1849,12 @@ func (o *sortOp) Close() error {
 }
 
 func (o *sortOp) Next() (TupleSlot, error) {
+	if o.unsorted {
+		o.unsorted = false
+		if err := o.sortInput(); err != nil {
+			return nil, err
+		}
+	}
 	if len(o.spillFiles) == 0 {
 		// Fully in-memory path.
 		if o.idx >= len(o.rows) {

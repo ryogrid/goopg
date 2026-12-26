@@ -20,7 +20,10 @@
 // See docs/design/0003-0001-planner-overview.md.
 package optimizer
 
-import "github.com/goopg/goopg/internal/parser"
+import (
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
 
 // pushPredicatesIntoCrossJoins is the entry point for the pass.
 // Returns the (possibly rewritten) tree. The caller passes the node
@@ -28,7 +31,7 @@ import "github.com/goopg/goopg/internal/parser"
 // the FROM-clause tree, but a raw Join is also accepted for the
 // FROM-clause-without-WHERE case where the JOIN ... ON itself has
 // the equality.
-func pushPredicatesIntoCrossJoins(node Node) Node {
+func pushPredicatesIntoCrossJoins(node Node, cat catalog.Catalog) Node {
 	f, ok := node.(*Filter)
 	if !ok {
 		return node
@@ -49,7 +52,7 @@ func pushPredicatesIntoCrossJoins(node Node) Node {
 	}
 	var remaining []Expr
 	for _, c := range conjuncts {
-		if !pushOneConjunct(f.Child, c) {
+		if !pushOneConjunct(f.Child, c, cat) {
 			remaining = append(remaining, c)
 		}
 	}
@@ -78,6 +81,10 @@ func collectScanOutputNames(n Node, names map[string]bool) {
 			names[col.Name] = true
 		}
 	case *IndexScan:
+		for _, col := range x.Output() {
+			names[col.Name] = true
+		}
+	case *TidScan:
 		for _, col := range x.Output() {
 			names[col.Name] = true
 		}
@@ -254,7 +261,7 @@ func allColumnRefNamesInScope(c Expr, j *Join) bool {
 // pushOneConjunct attempts to push a single conjunct down the join
 // tree. Returns true when the conjunct landed on a Join — the
 // caller drops it from the residual filter list.
-func pushOneConjunct(node Node, c Expr) bool {
+func pushOneConjunct(node Node, c Expr, cat catalog.Catalog) bool {
 	// M0127-P5.9-b (08 §3): a searched subtree is opaque to this pass. Its
 	// INTERNAL joins address their own per-joinrel layouts — only its root is
 	// republished in the statement's binding order (03 §10) — while `c` is
@@ -268,20 +275,20 @@ func pushOneConjunct(node Node, c Expr) bool {
 	if !ok {
 		return false
 	}
-	// Try children first so the deepest matching Join wins. The nullable side
+	// The deepest join that has all relations of c takes it. The nullable side
 	// of an outer join is out: c tests the rows after the join, and this moves
 	// it, not a copy.
-	inner := j.Type == JoinTypeInner || j.Type == JoinTypeCross
-	if (inner || j.Type == JoinTypeLeft || j.Type == JoinTypeSemi || j.Type == JoinTypeAnti) && pushOneConjunct(j.Left, c) {
-		return true
-	}
-	if (inner || j.Type == JoinTypeRight) && pushOneConjunct(j.Right, c) {
-		return true
-	}
 	leftWidth := len(j.Left.Output())
 	totalWidth := leftWidth + len(j.Right.Output())
-	side := classifyConjunctSide(c, leftWidth, totalWidth)
-	if side != sideMixed {
+	inner := j.Type == JoinTypeInner || j.Type == JoinTypeCross
+	switch side := classifyConjunctSide(c, leftWidth, totalWidth); {
+	case side == sideLeft && (inner || j.Type == JoinTypeLeft || j.Type == JoinTypeSemi || j.Type == JoinTypeAnti):
+		return pushOneConjunct(j.Left, c, cat)
+	case side == sideRight && (inner || j.Type == JoinTypeRight):
+		// The columns of a join on the right side count from its own first one.
+		shifted, ok := rebaseChainQual(c, -leftWidth)
+		return ok && pushOneConjunct(j.Right, shifted, cat)
+	case side != sideMixed:
 		return false
 	}
 	// Width-based classification can produce a sideMixed verdict for
@@ -323,14 +330,14 @@ func pushOneConjunct(node Node, c Expr) bool {
 		j.Type = JoinTypeInner
 		j.Predicate = c
 		// First try a direct equality decomposition.
-		lk, rk, okSplit := splitEqualityForHash(c, leftWidth)
+		lk, rk, okSplit := splitEqualityForHash(c, leftWidth, cat)
 		if !okSplit {
 			// M0058-0004: if the predicate is an OR-of-ANDs where every
 			// branch shares the same equijoin (Q19 shape), use that
 			// equijoin as the hash key. The full OR remains as the join
 			// predicate so non-key conjuncts in each branch still apply.
-			if eq := pickCommonOrEquijoin(c, leftWidth); eq != nil {
-				lk, rk, okSplit = splitEqualityForHash(eq, leftWidth)
+			if eq := pickCommonOrEquijoin(c, leftWidth, cat); eq != nil {
+				lk, rk, okSplit = splitEqualityForHash(eq, leftWidth, cat)
 			}
 		}
 		if okSplit {
@@ -501,6 +508,8 @@ func walkColumnRefsImpl(e Expr, onIdx func(int), onRef func(*ColumnRef), onOuter
 		walkColumnRefsImpl(x.Right, onIdx, onRef, onOuter)
 	case *CollateExpr:
 		walkColumnRefsImpl(x.Operand, onIdx, onRef, onOuter)
+	case *SortUsing:
+		walkColumnRefsImpl(x.Operand, onIdx, onRef, onOuter)
 	case *RowExpr:
 		for _, el := range x.Elems {
 			walkColumnRefsImpl(el, onIdx, onRef, onOuter)
@@ -513,10 +522,10 @@ func walkColumnRefsImpl(e Expr, onIdx func(int), onRef func(*ColumnRef), onOuter
 // every OR branch and that splits cleanly across the [0,leftWidth)
 // vs [leftWidth,...) ColumnRef-index boundary. Returns nil when no
 // such equijoin exists. (M0058-0004.)
-func pickCommonOrEquijoin(c Expr, leftWidth int) *BinaryOp {
+func pickCommonOrEquijoin(c Expr, leftWidth int, cat catalog.Catalog) *BinaryOp {
 	commons := plannerCommonEquijoinsAcrossOr(c)
 	for _, eq := range commons {
-		if _, _, ok := splitEqualityForHash(eq, leftWidth); ok {
+		if _, _, ok := splitEqualityForHash(eq, leftWidth, cat); ok {
 			return eq
 		}
 	}

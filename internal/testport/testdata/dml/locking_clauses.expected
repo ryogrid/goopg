@@ -1,0 +1,400 @@
+-- The refused locking clauses, and some that are allowed (CheckSelectLocking,
+-- transformLockingClause, make_outerjoininfo).
+CREATE TABLE lt (a int PRIMARY KEY, b int);
+CREATE TABLE
+INSERT INTO lt VALUES (1,10),(2,20);
+INSERT 0 2
+CREATE TABLE lu (a int, c int);
+CREATE TABLE
+INSERT INTO lu VALUES (1,100);
+INSERT 0 1
+CREATE VIEW lv AS SELECT * FROM lt;
+CREATE VIEW
+CREATE VIEW lva AS SELECT count(*) AS n FROM lt;
+CREATE VIEW
+CREATE VIEW lvg AS SELECT b FROM lt GROUP BY b;
+CREATE VIEW
+CREATE AGGREGATE lagg(int) (sfunc = int4pl, stype = int, initcond = '0');
+CREATE AGGREGATE
+SELECT DISTINCT b FROM lt FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with DISTINCT clause
+SELECT DISTINCT ON (b) b FROM lt FOR SHARE;
+ERROR:  FOR SHARE is not allowed with DISTINCT clause
+SELECT b FROM lt GROUP BY b FOR SHARE;
+ERROR:  FOR SHARE is not allowed with GROUP BY clause
+SELECT b FROM lt GROUP BY GROUPING SETS ((b),()) FOR SHARE;
+ERROR:  FOR SHARE is not allowed with GROUP BY clause
+SELECT 1 FROM lt HAVING true FOR KEY SHARE;
+ERROR:  FOR KEY SHARE is not allowed with HAVING clause
+SELECT count(*) FROM lt FOR NO KEY UPDATE;
+ERROR:  FOR NO KEY UPDATE is not allowed with aggregate functions
+SELECT lagg(b) FROM lt FOR NO KEY UPDATE;
+ERROR:  FOR NO KEY UPDATE is not allowed with aggregate functions
+SELECT abs(lagg(b)) FROM lt FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with aggregate functions
+SELECT CASE WHEN sum(b) > 1 THEN 1 END FROM lt FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with aggregate functions
+SELECT ARRAY[max(b)] FROM lt FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with aggregate functions
+SELECT 1 FROM lt ORDER BY count(*) FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with aggregate functions
+SELECT row_number() OVER () FROM lt FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with window functions
+SELECT b FROM lt ORDER BY row_number() OVER () FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with window functions
+SELECT generate_series(1,2) FROM lt FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with set-returning functions in the target list
+SELECT b FROM lt ORDER BY generate_series(1,2) FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with set-returning functions in the target list
+SELECT generate_series(1,2) FROM lt FOR UPDATE OF nope;
+ERROR:  FOR UPDATE is not allowed with set-returning functions in the target list
+SELECT b FROM lt UNION SELECT c FROM lu FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT
+SELECT b FROM lt UNION SELECT c FROM lu FOR UPDATE OF lt;
+ERROR:  FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT
+(SELECT b FROM lt FOR UPDATE) UNION ALL SELECT c FROM lu;
+ERROR:  FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT
+SELECT b FROM lt UNION ALL (SELECT c FROM lu FOR SHARE);
+ERROR:  FOR SHARE is not allowed with UNION/INTERSECT/EXCEPT
+SELECT 1 FOR UPDATE;
+ ?column? 
+----------
+        1
+(1 row)
+
+SELECT 1 FOR UPDATE OF x;
+ERROR:  relation "x" in FOR UPDATE clause not found in FROM clause
+LINE 1: SELECT 1 FOR UPDATE OF x;
+                               ^
+SELECT count(*) FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with aggregate functions
+VALUES (1) FOR UPDATE;
+ERROR:  FOR UPDATE cannot be applied to VALUES
+VALUES (1),(2) FOR SHARE;
+ERROR:  FOR SHARE cannot be applied to VALUES
+SELECT * FROM (SELECT count(*) FROM lt) s FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with aggregate functions
+SELECT * FROM (SELECT DISTINCT b FROM lt) s FOR SHARE;
+ERROR:  FOR SHARE is not allowed with DISTINCT clause
+SELECT * FROM (SELECT b FROM lt UNION SELECT c FROM lu) s FOR SHARE;
+ERROR:  FOR SHARE is not allowed with UNION/INTERSECT/EXCEPT
+SELECT * FROM (SELECT b FROM lt GROUP BY b) s, lu FOR UPDATE OF lu;
+ b  | a |  c  
+----+---+-----
+ 10 | 1 | 100
+ 20 | 1 | 100
+(2 rows)
+
+SELECT * FROM (SELECT b FROM lt GROUP BY b) s, lu FOR UPDATE OF s;
+ERROR:  FOR UPDATE is not allowed with GROUP BY clause
+SELECT * FROM (SELECT * FROM (SELECT count(*) FROM lt) x) s FOR KEY SHARE;
+ERROR:  FOR KEY SHARE is not allowed with aggregate functions
+SELECT * FROM (VALUES (1)) s FOR UPDATE;
+ column1 
+---------
+       1
+(1 row)
+
+SELECT * FROM (VALUES (1)) s FOR UPDATE OF s;
+ column1 
+---------
+       1
+(1 row)
+
+SELECT * FROM (VALUES (1),(2)) s(a) FOR UPDATE OF s;
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+SELECT * FROM lva FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with aggregate functions
+SELECT * FROM lvg FOR SHARE;
+ERROR:  FOR SHARE is not allowed with GROUP BY clause
+SELECT * FROM lvg, lu FOR SHARE OF lu;
+ b  | a |  c  
+----+---+-----
+ 10 | 1 | 100
+ 20 | 1 | 100
+(2 rows)
+
+SELECT * FROM lv ORDER BY a FOR UPDATE;
+ a | b  
+---+----
+ 1 | 10
+ 2 | 20
+(2 rows)
+
+SELECT * FROM lt FOR UPDATE OF nope;
+ERROR:  relation "nope" in FOR UPDATE clause not found in FROM clause
+LINE 1: SELECT * FROM lt FOR UPDATE OF nope;
+                                       ^
+SELECT * FROM lt FOR KEY SHARE OF nope;
+ERROR:  relation "nope" in FOR KEY SHARE clause not found in FROM clause
+LINE 1: SELECT * FROM lt FOR KEY SHARE OF nope;
+                                          ^
+SELECT * FROM lt x FOR SHARE OF lt;
+ERROR:  relation "lt" in FOR SHARE clause not found in FROM clause
+LINE 1: SELECT * FROM lt x FOR SHARE OF lt;
+                                        ^
+SELECT * FROM lt FOR UPDATE OF public.lt;
+ERROR:  FOR UPDATE must specify unqualified relation names
+LINE 1: SELECT * FROM lt FOR UPDATE OF public.lt;
+                                       ^
+SELECT * FROM lt FOR NO KEY UPDATE OF public.lt;
+ERROR:  FOR NO KEY UPDATE must specify unqualified relation names
+LINE 1: SELECT * FROM lt FOR NO KEY UPDATE OF public.lt;
+                                              ^
+SELECT * FROM lt JOIN lu USING (a) FOR UPDATE OF lt;
+ a | b  |  c  
+---+----+-----
+ 1 | 10 | 100
+(1 row)
+
+SELECT * FROM (lt JOIN lu USING (a)) j FOR UPDATE OF j;
+ERROR:  FOR UPDATE cannot be applied to a join
+LINE 1: SELECT * FROM (lt JOIN lu USING (a)) j FOR UPDATE OF j;
+                                                             ^
+SELECT * FROM (lt JOIN lu USING (a)) j FOR UPDATE OF lt;
+ a | b  |  c  
+---+----+-----
+ 1 | 10 | 100
+(1 row)
+
+SELECT * FROM generate_series(1,2) g FOR UPDATE;
+ g 
+---
+ 1
+ 2
+(2 rows)
+
+SELECT * FROM generate_series(1,2) g FOR UPDATE OF g;
+ERROR:  FOR UPDATE cannot be applied to a function
+LINE 1: SELECT * FROM generate_series(1,2) g FOR UPDATE OF g;
+                                                           ^
+SELECT * FROM lt, generate_series(1,2) g FOR UPDATE OF lt;
+ a | b  | g 
+---+----+---
+ 1 | 10 | 1
+ 2 | 20 | 1
+ 1 | 10 | 2
+ 2 | 20 | 2
+(4 rows)
+
+SELECT * FROM ROWS FROM (generate_series(1,2)) g FOR SHARE OF g;
+ERROR:  FOR SHARE cannot be applied to a function
+LINE 1: ...CT * FROM ROWS FROM (generate_series(1,2)) g FOR SHARE OF g;
+                                                                     ^
+WITH c AS (SELECT * FROM lt) SELECT * FROM c FOR UPDATE;
+ a | b  
+---+----
+ 1 | 10
+ 2 | 20
+(2 rows)
+
+WITH c AS (SELECT * FROM lt) SELECT * FROM c FOR UPDATE OF c;
+ERROR:  FOR UPDATE cannot be applied to a WITH query
+LINE 1: ...ITH c AS (SELECT * FROM lt) SELECT * FROM c FOR UPDATE OF c;
+                                                                     ^
+WITH c AS (SELECT count(*) FROM lt) SELECT * FROM lu, c FOR UPDATE;
+ a |  c  | count 
+---+-----+-------
+ 1 | 100 |     2
+(1 row)
+
+SELECT * FROM lt LEFT JOIN lu USING (a) FOR UPDATE;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+SELECT * FROM lt LEFT JOIN lu USING (a) ORDER BY 1 FOR UPDATE OF lt;
+ a | b  |  c  
+---+----+-----
+ 1 | 10 | 100
+ 2 | 20 |    
+(2 rows)
+
+SELECT * FROM lt LEFT JOIN lu USING (a) FOR SHARE OF lu;
+ERROR:  FOR SHARE cannot be applied to the nullable side of an outer join
+SELECT * FROM lt RIGHT JOIN lu USING (a) FOR KEY SHARE;
+ERROR:  FOR KEY SHARE cannot be applied to the nullable side of an outer join
+SELECT * FROM lt RIGHT JOIN lu USING (a) FOR KEY SHARE OF lu;
+ a | b  |  c  
+---+----+-----
+ 1 | 10 | 100
+(1 row)
+
+SELECT * FROM lt FULL JOIN lu USING (a) FOR NO KEY UPDATE;
+ERROR:  FOR NO KEY UPDATE cannot be applied to the nullable side of an outer join
+SELECT * FROM lt FULL JOIN lu USING (a) FOR NO KEY UPDATE OF lt;
+ERROR:  FOR NO KEY UPDATE cannot be applied to the nullable side of an outer join
+SELECT * FROM lt LEFT JOIN lu USING (a) WHERE lu.c = 100 FOR UPDATE;
+ a | b  |  c  
+---+----+-----
+ 1 | 10 | 100
+(1 row)
+
+SELECT * FROM lt LEFT JOIN lu ON lt.a = lu.a WHERE lu.c IS NULL FOR UPDATE OF lu;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+SELECT * FROM lt LEFT JOIN (SELECT * FROM lu) s USING (a) FOR UPDATE;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+SELECT * FROM lt LEFT JOIN lv USING (a) FOR UPDATE;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+SELECT * FROM lt LEFT JOIN lv USING (a) FOR UPDATE OF lv;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+SELECT * FROM (SELECT lt.* FROM lt LEFT JOIN lu USING (a)) s FOR UPDATE;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+SELECT * FROM lt LEFT JOIN generate_series(1,1) g ON g = a ORDER BY a FOR UPDATE;
+ a | b  | g 
+---+----+---
+ 1 | 10 | 1
+ 2 | 20 |  
+(2 rows)
+
+SELECT * FROM lt LEFT JOIN (VALUES (1)) v(x) ON x = a ORDER BY a FOR UPDATE;
+ a | b  | x 
+---+----+---
+ 1 | 10 | 1
+ 2 | 20 |  
+(2 rows)
+
+SELECT * FROM lt LEFT JOIN (VALUES (1)) v(x) ON x = a ORDER BY a FOR UPDATE OF v;
+ a | b  | x 
+---+----+---
+ 1 | 10 | 1
+ 2 | 20 |  
+(2 rows)
+
+SELECT * FROM lt WHERE EXISTS (SELECT count(*) FROM lu) ORDER BY a FOR UPDATE;
+ a | b  
+---+----
+ 1 | 10
+ 2 | 20
+(2 rows)
+
+SELECT (SELECT count(*) FROM lu) FROM lt FOR UPDATE;
+ count 
+-------
+     1
+     1
+(2 rows)
+
+SELECT lt.a, x.a FROM lt JOIN (lt AS y LEFT JOIN lu x ON x.a = y.a) ON y.a = lt.a FOR UPDATE;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+SELECT * FROM lt FOR UPDATE FOR SHARE OF nope;
+ERROR:  relation "nope" in FOR SHARE clause not found in FROM clause
+LINE 1: SELECT * FROM lt FOR UPDATE FOR SHARE OF nope;
+                                                 ^
+SELECT DISTINCT b FROM lt FOR SHARE FOR UPDATE;
+ERROR:  FOR SHARE is not allowed with DISTINCT clause
+CREATE VIEW lvl AS SELECT b FROM lt GROUP BY b FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with GROUP BY clause
+DECLARE c CURSOR WITH HOLD FOR SELECT * FROM lt FOR UPDATE;
+ERROR:  DECLARE CURSOR WITH HOLD ... FOR UPDATE is not supported
+DETAIL:  Holdable cursors must be READ ONLY.
+BEGIN;
+BEGIN
+DECLARE c SCROLL CURSOR FOR SELECT * FROM lt FOR UPDATE;
+ERROR:  DECLARE SCROLL CURSOR ... FOR UPDATE is not supported
+DETAIL:  Scrollable cursors must be READ ONLY.
+ROLLBACK;
+ROLLBACK
+INSERT INTO lu SELECT DISTINCT a, b FROM lt FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with DISTINCT clause
+SELECT DISTINCT b FROM lt LIMIT 1 FOR UPDATE SKIP LOCKED;
+ERROR:  FOR UPDATE is not allowed with DISTINCT clause
+(SELECT * FROM lt) FOR UPDATE;
+ a | b  
+---+----
+ 1 | 10
+ 2 | 20
+(2 rows)
+
+(SELECT * FROM lt) FOR UPDATE OF nope;
+ERROR:  relation "nope" in FOR UPDATE clause not found in FROM clause
+LINE 1: (SELECT * FROM lt) FOR UPDATE OF nope;
+                                         ^
+(SELECT DISTINCT b FROM lt) ORDER BY b FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with DISTINCT clause
+SELECT * FROM ((SELECT * FROM lt) LIMIT 1) s FOR UPDATE;
+ a | b  
+---+----
+ 1 | 10
+(1 row)
+
+SELECT * FROM ((SELECT count(*) FROM lt) LIMIT 1) s FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with aggregate functions
+SELECT * FROM lt LEFT JOIN (lu JOIN lv USING (a)) USING (a) FOR UPDATE;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+SELECT * FROM lt LEFT JOIN (lu JOIN lv USING (a)) USING (a) FOR UPDATE OF lu;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+SELECT * FROM lt LEFT JOIN (lu JOIN lv USING (a)) j USING (a) FOR UPDATE OF lv;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+SELECT * FROM lt LEFT JOIN (lu JOIN lv USING (a)) USING (a) WHERE c > 1 FOR UPDATE;
+ a | b  |  c  | b  
+---+----+-----+----
+ 1 | 10 | 100 | 10
+(1 row)
+
+SELECT * FROM lt x LEFT JOIN (SELECT a, c FROM lu) s ON s.a = x.a WHERE s.c = 100 FOR UPDATE;
+ a | b  | a |  c  
+---+----+---+-----
+ 1 | 10 | 1 | 100
+(1 row)
+
+SELECT * FROM (SELECT lt.*, lu.c FROM lt LEFT JOIN lu USING (a)) s WHERE c = 100 FOR UPDATE;
+ a | b  |  c  
+---+----+-----
+ 1 | 10 | 100
+(1 row)
+
+SELECT lt.* FROM lt LEFT JOIN lu ON lu.a = lt.a AND lu.c = 5 JOIN lu z ON z.c = lu.c FOR UPDATE;
+ a | b 
+---+---
+(0 rows)
+
+SELECT max(b) IS NULL FROM lt FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with aggregate functions
+SELECT ROW(count(*)) FROM lt FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with aggregate functions
+SELECT (array_agg(b))[1] FROM lt FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with aggregate functions
+SELECT * FROM (SELECT lt.*, lu.c FROM lt LEFT JOIN lu USING (a)) s WHERE c = 100 FOR UPDATE;
+ a | b  |  c  
+---+----+-----
+ 1 | 10 | 100
+(1 row)
+
+SELECT * FROM (SELECT lt.*, lu.c FROM lt LEFT JOIN lu USING (a)) s FOR UPDATE;
+ERROR:  FOR UPDATE cannot be applied to the nullable side of an outer join
+SELECT * FROM (SELECT lt.*, lu.c FROM lt LEFT JOIN lu USING (a) FOR UPDATE OF lt) s WHERE c = 100;
+ a | b  |  c  
+---+----+-----
+ 1 | 10 | 100
+(1 row)
+
+SELECT * FROM lt WHERE a IN (SELECT a FROM lu GROUP BY a) FOR UPDATE;
+ a | b  
+---+----
+ 1 | 10
+(1 row)
+
+SELECT * FROM (SELECT * FROM lt ORDER BY a LIMIT 1) s FOR UPDATE;
+ a | b  
+---+----
+ 1 | 10
+(1 row)
+
+SELECT * FROM (SELECT DISTINCT b FROM lt ORDER BY b LIMIT 1) s FOR UPDATE;
+ERROR:  FOR UPDATE is not allowed with DISTINCT clause
+BEGIN;
+BEGIN
+DECLARE c NO SCROLL CURSOR FOR SELECT * FROM lt ORDER BY a FOR SHARE;
+DECLARE CURSOR
+FETCH ALL FROM c;
+ a | b  
+---+----
+ 1 | 10
+ 2 | 20
+(2 rows)
+
+COMMIT;
+COMMIT

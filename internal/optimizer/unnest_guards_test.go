@@ -282,15 +282,8 @@ func TestGuardPlainExistsStillUnnests(t *testing.T) {
 	}
 }
 
-// --- Defensive belt ----------------------------------------------------
-
-// TestCountSublinksInExpr covers the belt's building block. The belt itself
-// (in unnestSubqueriesInPlan's driver loops) is a backstop for a *future*
-// find/remove mismatch: with every current gate bailing cleanly, no input
-// reaches it, so it cannot be exercised end-to-end without deliberately
-// breaking a gate. What is testable — and what the belt depends on — is
-// that the count sees sublinks at this level and does not descend into
-// their inner plans, where rewrites at this level cannot reach.
+// TestCountSublinksInExpr: the count sees the sublinks of this level and does
+// not descend into their plans.
 func TestCountSublinksInExpr(t *testing.T) {
 	cat := twoTablesCatalog(t)
 	// Two sublinks in one predicate, neither of them unnestable (both are

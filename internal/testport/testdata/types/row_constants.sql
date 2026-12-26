@@ -1,0 +1,14 @@
+create type pair as (a int, b text); create type outerp as (p pair, n numeric(4,1)); create table tp(id int, p pair, b varchar(10), a int, t text, o outerp);
+explain (costs off, verbose) select row(1,'x')::pair, row(1,null)::pair, row(a,'x')::pair, row(a,null)::pair, row(a,t)::pair, row(a,b)::pair, row(1.6,2)::pair, row(a::int8,b)::pair from tp;
+explain (costs off, verbose) select row(row(1,'x'),2)::outerp, row(row(a,'x'),2.55)::outerp, row(p,a)::outerp from tp;
+explain (costs off, verbose) select (row(1,'x')::pair).a, (row(a,'x')::pair).a, (row(a,'x')::pair).b, (p).a, row(1,'(a "b')::pair, row(1,'')::pair from tp;
+explain (costs off, verbose) insert into tp(id,p) values (1,row(1,'x')), (2, row(1.6, null));
+explain (costs off, verbose) insert into tp(p) values (row(1,'x'));
+explain (costs off, verbose) select * from tp where p in (row(1,'x')::pair, row(2,'y')::pair) or p = '(1,x)' or p is null;
+explain (costs off, verbose) select * from tp where p = row(1,a::text)::pair and (p).a = 3 and row(id,a) = row(1,2) and row(id,a) < row(1,2);
+explain (costs off, verbose) select * from tp where row(id,t) = p;
+explain (costs off, verbose) select array[row(1,'x')::pair, p], coalesce(p, row(1,'x')::pair), case when id = 1 then row(1,'x')::pair end from tp;
+create table tq(id int default 3, p pair default row(1,'x')::pair); 
+explain (costs off, verbose) insert into tq values (1); select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid='tq'::regclass order by adnum;
+create view vq as select row(1,'x')::pair as x, row(id,'x')::pair as y, row(id, 'x') as z from tp; select pg_get_viewdef('vq'::regclass);
+drop view vq; drop table tq, tp; drop type outerp; drop type pair;

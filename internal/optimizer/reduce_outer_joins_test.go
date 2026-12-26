@@ -3,8 +3,16 @@ package optimizer
 import (
 	"testing"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
+
+// reduceAll reduces the items in place.
+func reduceAll(from []parser.FromExpr, where parser.Expr, cat catalog.Catalog) {
+	for i := range from {
+		from[i], _ = reduceOuterJoins(from[i], where, cat)
+	}
+}
 
 // TestReduceOuterJoins is the M0128-P4.1 strict-qual demotion matrix. Each case
 // verifies that outer joins are demoted to inner only when a strict qual above
@@ -24,7 +32,7 @@ func TestReduceOuterJoinsLeftDemotion(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 5},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
 		t.Errorf("LEFT JOIN with strict WHERE on nullable side: got %v, want JoinInner", got)
@@ -45,7 +53,7 @@ func TestReduceOuterJoinsLeftNoDemotionPreservedSide(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 5},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("LEFT JOIN with strict WHERE on preserved side: got %v, want JoinLeft (no demotion)", got)
@@ -61,7 +69,7 @@ func TestReduceOuterJoinsLeftNoWhere(t *testing.T) {
 		},
 	}}
 
-	reduceOuterJoins(from, nil, nil)
+	reduceAll(from, nil, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("LEFT JOIN with no WHERE: got %v, want JoinLeft", got)
@@ -85,14 +93,14 @@ func TestReduceOuterJoinsRightDemotion(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 5},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
 		t.Errorf("RIGHT JOIN with strict WHERE on nullable (left) side: got %v, want JoinInner", got)
 	}
-	// After the flip, Base should be the original right side (b → preserved).
-	if got := from[0].Base.Name; got != "b" {
-		t.Errorf("RIGHT→LEFT flip: expected Base 'b', got %q", got)
+	// The sides stay as written.
+	if got := from[0].Base.Name; got != "a" {
+		t.Errorf("expected Base 'a', got %q", got)
 	}
 }
 
@@ -113,16 +121,15 @@ func TestReduceOuterJoinsRightNoDemotion(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 5},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
-	// After S9.4 flip: RIGHT(A,B) → LEFT(B,A). B is preserved, A is nullable.
-	// B is constrained (b.x = 5) but that doesn't demote LEFT further.
-	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
-		t.Errorf("RIGHT JOIN with strict WHERE on preserved side: got %v, want JoinLeft (after flip)", got)
+	// B is preserved and constrained (b.x = 5), which demotes nothing. The sides
+	// stay as written.
+	if got := from[0].Joins[0].Type; got != parser.JoinRight {
+		t.Errorf("RIGHT JOIN with strict WHERE on preserved side: got %v, want JoinRight", got)
 	}
-	// After the flip, Base should be B (the original right side → now preserved).
-	if got := from[0].Base.Name; got != "b" {
-		t.Errorf("RIGHT→LEFT flip: expected Base 'b', got %q", got)
+	if got := from[0].Base.Name; got != "a" {
+		t.Errorf("expected Base 'a', got %q", got)
 	}
 }
 
@@ -148,7 +155,7 @@ func TestReduceOuterJoinsFullDemotionBothSides(t *testing.T) {
 		},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
 		t.Errorf("FULL JOIN with strict WHERE on both sides: got %v, want JoinInner", got)
@@ -173,17 +180,17 @@ func TestReduceOuterJoinsFullDemotionOneSide(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 10},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
-	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
-		t.Errorf("FULL JOIN with strict WHERE on right side only: got %v, want JoinLeft", got)
+	// With the sides as written that is a RIGHT JOIN b.
+	if got := from[0].Joins[0].Type; got != parser.JoinRight {
+		t.Errorf("FULL JOIN with strict WHERE on right side only: got %v, want JoinRight", got)
 	}
-	// After FULL→RIGHT→LEFT flip: Base should be B, right should be A.
-	if got := from[0].Base.Name; got != "b" {
-		t.Errorf("FULL→RIGHT→LEFT flip: expected Base 'b', got %q", got)
+	if got := from[0].Base.Name; got != "a" {
+		t.Errorf("expected Base 'a', got %q", got)
 	}
-	if got := from[0].Joins[0].Right.Name; got != "a" {
-		t.Errorf("FULL→RIGHT→LEFT flip: expected Right 'a', got %q", got)
+	if got := from[0].Joins[0].Right.Name; got != "b" {
+		t.Errorf("expected Right 'b', got %q", got)
 	}
 }
 
@@ -200,7 +207,7 @@ func TestReduceOuterJoinsIsNotNull(t *testing.T) {
 		Negated: true, // IS NOT NULL
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
 		t.Errorf("LEFT JOIN with IS NOT NULL on nullable side: got %v, want JoinInner", got)
@@ -221,7 +228,7 @@ func TestReduceOuterJoinsIsNullNoDemotion(t *testing.T) {
 		Negated: false, // IS NULL
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("LEFT JOIN with IS NULL on nullable side: got %v, want JoinLeft (no demotion)", got)
@@ -251,7 +258,7 @@ func TestReduceOuterJoinsOrNoDemotion(t *testing.T) {
 		},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("LEFT JOIN with OR in WHERE: got %v, want JoinLeft (no demotion)", got)
@@ -274,7 +281,7 @@ func TestReduceOuterJoinsMultiJoinChain(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 5},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("multi-join: first LEFT JOIN with no constraint: got %v, want JoinLeft", got)
@@ -284,8 +291,8 @@ func TestReduceOuterJoinsMultiJoinChain(t *testing.T) {
 	}
 }
 
-func TestReduceOuterJoinsLikeNoDemotion(t *testing.T) {
-	// a LEFT JOIN b WHERE b.x LIKE 'foo' → no demotion (LIKE is not strict).
+func TestReduceOuterJoinsLikeDemotion(t *testing.T) {
+	// a LEFT JOIN b WHERE b.x LIKE 'foo' → INNER: textlike is strict.
 	from := []parser.FromExpr{{
 		Base: parser.RangeVar{Name: "a"},
 		Joins: []parser.JoinExpr{
@@ -298,10 +305,10 @@ func TestReduceOuterJoinsLikeNoDemotion(t *testing.T) {
 		Right: &parser.StringConst{Value: "foo"},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
-	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
-		t.Errorf("LEFT JOIN with LIKE in WHERE: got %v, want JoinLeft (no demotion)", got)
+	if got := from[0].Joins[0].Type; got != parser.JoinInner {
+		t.Errorf("LEFT JOIN with LIKE in WHERE: got %v, want JoinInner", got)
 	}
 }
 
@@ -319,7 +326,7 @@ func TestReduceOuterJoinsAliasDemotion(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 5},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
 		t.Errorf("LEFT JOIN with alias qual on nullable side: got %v, want JoinInner", got)
@@ -340,7 +347,7 @@ func TestReduceOuterJoinsNeOperator(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 5},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
 		t.Errorf("LEFT JOIN with <> on nullable side: got %v, want JoinInner", got)
@@ -349,7 +356,7 @@ func TestReduceOuterJoinsNeOperator(t *testing.T) {
 
 func TestReduceOuterJoinsEmptyFromExprs(t *testing.T) {
 	// Empty FromExprs: should not panic.
-	reduceOuterJoins(nil, &parser.BinaryOp{
+	reduceAll(nil, &parser.BinaryOp{
 		Op:    parser.OpEq,
 		Left:  &parser.ColumnRef{Table: "x", Column: "y"},
 		Right: &parser.IntegerConst{Value: 1},
@@ -370,7 +377,7 @@ func TestReduceOuterJoinsInnerUnaffected(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 5},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
 		t.Errorf("INNER JOIN should stay INNER: got %v", got)
@@ -416,7 +423,7 @@ func TestReduceOuterJoinsInnerOnPropagatesToRightDemotion(t *testing.T) {
 		},
 	}}
 
-	reduceOuterJoins(from, nil, nil) // no WHERE
+	reduceAll(from, nil, nil) // no WHERE
 
 	if got := from[0].Joins[1].Type; got != parser.JoinRight {
 		t.Errorf("RIGHT JOIN after INNER JOIN with strict ON (no WHERE): got %v, want JoinRight "+
@@ -453,7 +460,7 @@ func TestReduceOuterJoinsInnerOnPropagatesToLeftCheck(t *testing.T) {
 		},
 	}}
 
-	reduceOuterJoins(from, nil, nil)
+	reduceAll(from, nil, nil)
 
 	// c is the nullable side; it is NOT in accumulatedNN ({a, b}).
 	if got := from[0].Joins[1].Type; got != parser.JoinLeft {
@@ -481,7 +488,7 @@ func TestReduceOuterJoinsLeftOnDoesNotSelfDemote(t *testing.T) {
 		},
 	}}
 
-	reduceOuterJoins(from, nil, nil)
+	reduceAll(from, nil, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("LEFT JOIN with strict ON referencing only nullable side: got %v, want JoinLeft (no self-demotion)", got)
@@ -518,7 +525,7 @@ func TestReduceOuterJoinsMultiInnerOnChain(t *testing.T) {
 		},
 	}}
 
-	reduceOuterJoins(from, nil, nil)
+	reduceAll(from, nil, nil)
 
 	if got := from[0].Joins[2].Type; got != parser.JoinRight {
 		t.Errorf("RIGHT JOIN after two INNER joins with strict ONs (no WHERE): got %v, want JoinRight "+
@@ -561,7 +568,7 @@ func TestReduceOuterJoinsWhereCombinedWithInnerOnPropagation(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 5},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[1].Type; got != parser.JoinInner {
 		t.Errorf("LEFT JOIN with WHERE on nullable side + INNER ON propagation: got %v, want JoinInner", got)
@@ -592,7 +599,7 @@ func TestReduceOuterJoinsLeftOnDoesNotPropagate(t *testing.T) {
 		},
 	}}
 
-	reduceOuterJoins(from, nil, nil)
+	reduceAll(from, nil, nil)
 
 	if got := from[0].Joins[1].Type; got != parser.JoinRight {
 		t.Errorf("RIGHT JOIN after LEFT JOIN with strict ON (no WHERE): got %v, want JoinRight (LEFT ON does not propagate)", got)
@@ -634,7 +641,7 @@ func TestReduceOuterJoinsFullJoinResetsAccumulated(t *testing.T) {
 		},
 	}}
 
-	reduceOuterJoins(from, nil, nil)
+	reduceAll(from, nil, nil)
 
 	// FULL→LEFT demotion (left side constrained by propagated INNER→ON NN).
 	if got := from[0].Joins[1].Type; got != parser.JoinFull {
@@ -677,7 +684,7 @@ func TestReduceOuterJoinsLeftToAntiBasic(t *testing.T) {
 		Negated: false, // IS NULL
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinAnti {
 		t.Errorf("LEFT JOIN with IS NULL on nullable-side column in strict ON: got %v, want JoinAnti", got)
@@ -707,7 +714,7 @@ func TestReduceOuterJoinsLeftToAntiFixedConstant(t *testing.T) {
 		Negated: false,
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinAnti {
 		t.Errorf("LEFT JOIN with constant-eq ON + IS NULL WHERE on nullable side: got %v, want JoinAnti", got)
@@ -738,7 +745,7 @@ func TestReduceOuterJoinsLeftToAntiIsNullOnPreservedSideNoDemotion(t *testing.T)
 		Negated: false,
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("LEFT JOIN with IS NULL on preserved side: got %v, want JoinLeft (IS NULL on left, not right)", got)
@@ -762,7 +769,7 @@ func TestReduceOuterJoinsLeftToAntiIsNullWithoutOnClause(t *testing.T) {
 		Negated: false,
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("LEFT JOIN with IS NULL but no ON clause: got %v, want JoinLeft (no ON to intersect)", got)
@@ -802,7 +809,7 @@ func TestReduceOuterJoinsInnerWinsOverAnti(t *testing.T) {
 		},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	// INNER trumps ANTI because it's checked first.
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
@@ -833,7 +840,7 @@ func TestReduceOuterJoinsIsNotNullDoesNotBecomeAnti(t *testing.T) {
 		Negated: true, // IS NOT NULL
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
 		t.Errorf("LEFT JOIN with IS NOT NULL WHERE on nullable side: got %v, want JoinInner (IS NOT NULL = nonnullable, not forced-null)", got)
@@ -868,7 +875,7 @@ func TestReduceOuterJoinsForcedNullPropagationThroughInner(t *testing.T) {
 		},
 	}}
 
-	reduceOuterJoins(from, nil, nil)
+	reduceAll(from, nil, nil)
 
 	// c is nullable side. accumulatedFN = {b}. c is not in accumulatedFN → no ANTI.
 	if got := from[0].Joins[1].Type; got != parser.JoinLeft {
@@ -908,7 +915,7 @@ func TestReduceOuterJoinsAntiInMultiJoinChain(t *testing.T) {
 		Negated: false,
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("multi-join LEFT→ANTI: first LEFT (b): got %v, want JoinLeft (IS NULL not on b)", got)
@@ -947,7 +954,7 @@ func TestReduceOuterJoinsForcedNullWithOrNoDemotion(t *testing.T) {
 		},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("LEFT JOIN with IS NULL in OR: got %v, want JoinLeft (OR not examined for forced-null)", got)
@@ -956,9 +963,9 @@ func TestReduceOuterJoinsForcedNullWithOrNoDemotion(t *testing.T) {
 
 // ---- S9.4: RIGHT→LEFT flip tests ----
 
-func TestReduceOuterJoinsRightToLeftFlipFirstPosition(t *testing.T) {
-	// RIGHT JOIN at first position is flipped to LEFT.
-	// RIGHT(A,B) → LEFT(B,A): Base and Right are swapped.
+func TestReduceOuterJoinsRightKeepsWrittenSides(t *testing.T) {
+	// RIGHT JOIN at first position is examined as LEFT(B,A) and, if it is not
+	// reduced, gets its sides back: merged columns and later links refer to them.
 	from := []parser.FromExpr{{
 		Base: parser.RangeVar{Name: "a"},
 		Joins: []parser.JoinExpr{
@@ -966,25 +973,22 @@ func TestReduceOuterJoinsRightToLeftFlipFirstPosition(t *testing.T) {
 		},
 	}}
 
-	reduceOuterJoins(from, nil, nil)
+	reduceAll(from, nil, nil)
 
-	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
-		t.Errorf("RIGHT JOIN first position: got %v, want JoinLeft (flipped)", got)
+	if got := from[0].Joins[0].Type; got != parser.JoinRight {
+		t.Errorf("RIGHT JOIN first position: got %v, want JoinRight", got)
 	}
-	if got := from[0].Base.Name; got != "b" {
-		t.Errorf("RIGHT→LEFT flip: expected Base 'b', got %q", got)
+	if got := from[0].Base.Name; got != "a" {
+		t.Errorf("expected Base 'a', got %q", got)
 	}
-	if got := from[0].Joins[0].Right.Name; got != "a" {
-		t.Errorf("RIGHT→LEFT flip: expected Right 'a', got %q", got)
+	if got := from[0].Joins[0].Right.Name; got != "b" {
+		t.Errorf("expected Right 'b', got %q", got)
 	}
 }
 
-func TestReduceOuterJoinsRightFlipThenAnti(t *testing.T) {
-	// RIGHT(A,B) flipped to LEFT(B,A), then LEFT→ANTI because A is
-	// forced-null (IS NULL) AND nonnullable (strict ON clause).
-	// WHERE a.x IS NULL → accumulatedFN = {a}
-	// ON a.x = b.x → localNN = {a, b}
-	// LEFT→ANTI: accumulatedFN["a"]=true, localNN["a"]=true → ANTI
+func TestReduceOuterJoinsRightIsNotAnti(t *testing.T) {
+	// PostgreSQL makes an anti join of b LEFT JOIN a here. An anti join of this
+	// planner returns its left side, which is a.
 	from := []parser.FromExpr{{
 		Base: parser.RangeVar{Name: "a"},
 		Joins: []parser.JoinExpr{
@@ -1001,10 +1005,10 @@ func TestReduceOuterJoinsRightFlipThenAnti(t *testing.T) {
 		Negated: false,
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
-	if got := from[0].Joins[0].Type; got != parser.JoinAnti {
-		t.Errorf("RIGHT flip then ANTI: got %v, want JoinAnti", got)
+	if got := from[0].Joins[0].Type; got != parser.JoinRight {
+		t.Errorf("got %v, want JoinRight", got)
 	}
 }
 
@@ -1038,7 +1042,7 @@ func TestReduceOuterJoinsRightFlipInnerWinsOverAnti(t *testing.T) {
 		},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
 		t.Errorf("RIGHT flip, INNER wins over ANTI: got %v, want JoinInner", got)
@@ -1075,7 +1079,7 @@ func TestReduceOuterJoinsRightFlipMultiJoinChain(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 5},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	// First join: INNER stays INNER.
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
@@ -1107,13 +1111,14 @@ func TestReduceOuterJoinsFullRightFlipFirstPosition(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 10},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
-	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
-		t.Errorf("FULL→RIGHT→LEFT flip: got %v, want JoinLeft", got)
+	// The sides as written.
+	if got := from[0].Joins[0].Type; got != parser.JoinRight {
+		t.Errorf("FULL→RIGHT: got %v, want JoinRight", got)
 	}
-	if got := from[0].Base.Name; got != "b" {
-		t.Errorf("FULL→RIGHT→LEFT flip: expected Base 'b', got %q", got)
+	if got := from[0].Base.Name; got != "a" {
+		t.Errorf("expected Base 'a', got %q", got)
 	}
 }
 
@@ -1134,7 +1139,7 @@ func TestReduceOuterJoinsFullToLeftOnlyLeftConstrained(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 5},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("FULL→LEFT (only left constrained): got %v, want JoinLeft", got)
@@ -1168,7 +1173,7 @@ func TestReduceOuterJoinsFullDemotionBothSidesStructural(t *testing.T) {
 		},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
 		t.Errorf("FULL JOIN both sides constrained: got %v, want JoinInner", got)
@@ -1179,10 +1184,10 @@ func TestReduceOuterJoinsFullDemotionBothSidesStructural(t *testing.T) {
 	}
 }
 
-// R40/K69 — demotedForPlan now transplants the LEFT->ANTI verdict onto the
+// R40/K69 — reduceOuterJoins now transplants the LEFT->ANTI verdict onto the
 // PLAN tree (previously only INNER was transplanted; see the function's own
 // doc comment and TODO.md's K30/K69). No prior unit test exercised
-// demotedForPlan's transplant loop directly (only reduceOuterJoins' analysis
+// reduceOuterJoins's transplant loop directly (only reduceOuterJoins' analysis
 // side, above); these are new, not extensions.
 
 func TestDemotedForPlanTransplantsAntiAndReportsTable(t *testing.T) {
@@ -1206,19 +1211,19 @@ func TestDemotedForPlanTransplantsAntiAndReportsTable(t *testing.T) {
 		Negated: false,
 	}
 
-	out, antiCols := demotedForPlan(item, where, nil)
+	out, antiCols := reduceOuterJoins(item, where, nil)
 
 	if got := out.Joins[0].Type; got != parser.JoinAnti {
-		t.Errorf("demotedForPlan: got %v, want JoinAnti", got)
+		t.Errorf("reduceOuterJoins: got %v, want JoinAnti", got)
 	}
 	// COLUMN key, not table name: PG's ANTI rule is var-granular (R40/K69).
 	if !antiCols[makeColKey("b", "y")] {
-		t.Errorf("demotedForPlan: antiCols = %v, want the b.y key", antiCols)
+		t.Errorf("reduceOuterJoins: antiCols = %v, want the b.y key", antiCols)
 	}
-	// The source item is untouched (demotedForPlan returns a copy — same
+	// The source item is untouched (reduceOuterJoins returns a copy — same
 	// contract as before this round, unchanged by it).
 	if got := item.Joins[0].Type; got != parser.JoinLeft {
-		t.Errorf("demotedForPlan mutated its input: item.Joins[0].Type = %v, want unchanged JoinLeft", got)
+		t.Errorf("reduceOuterJoins mutated its input: item.Joins[0].Type = %v, want unchanged JoinLeft", got)
 	}
 }
 
@@ -1237,19 +1242,19 @@ func TestDemotedForPlanStillTransplantsInner(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 5},
 	}
 
-	out, antiCols := demotedForPlan(item, where, nil)
+	out, antiCols := reduceOuterJoins(item, where, nil)
 
 	if got := out.Joins[0].Type; got != parser.JoinInner {
-		t.Errorf("demotedForPlan: got %v, want JoinInner", got)
+		t.Errorf("reduceOuterJoins: got %v, want JoinInner", got)
 	}
 	if len(antiCols) != 0 {
-		t.Errorf("demotedForPlan: antiCols = %v, want empty", antiCols)
+		t.Errorf("reduceOuterJoins: antiCols = %v, want empty", antiCols)
 	}
 }
 
 // R40/K69 — stripForcingNullQuals drops only the specific top-level IS NULL
-// conjunct(s) that demotedForPlan already certified as forcing an ANTI
-// conversion, mirroring collectForcedNullWalk's top-level-AND-only descent
+// conjunct(s) that reduceOuterJoins already certified as forcing an ANTI
+// conversion, mirroring collectForcedNullColumnKeysWalk's top-level-AND-only descent
 // exactly (PG's own rule: prepjointree.c, "must be removed to prevent bogus
 // selectivity calculations").
 
@@ -1291,7 +1296,7 @@ func TestStripForcingNullQualsDropsEverythingToNil(t *testing.T) {
 }
 
 func TestStripForcingNullQualsLeavesOrNestedIsNullUntouched(t *testing.T) {
-	// (b.y IS NULL OR a.z = 7) — collectForcedNullWalk never descends into
+	// (b.y IS NULL OR a.z = 7) — collectForcedNullColumnKeysWalk never descends into
 	// OR, so this conjunct was never certified as forcing anything, and
 	// stripForcingNullQuals must not touch it even though b is in
 	// antiTables (a stale/unrelated antiTables entry, or the OR made the
@@ -1349,7 +1354,7 @@ func TestReduceOuterJoinsLeftToAntiRequiresTheSameColumn(t *testing.T) {
 	}}
 	where := &parser.IsNullExpr{Operand: &parser.ColumnRef{Table: "b", Column: "y"}}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("ON strict for b.id + WHERE forcing b.y: got %v, want JoinLeft "+
@@ -1377,7 +1382,7 @@ func TestReduceOuterJoinsLeftToAntiSameColumnStillConverts(t *testing.T) {
 	}}
 	where := &parser.IsNullExpr{Operand: &parser.ColumnRef{Table: "b", Column: "id"}}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinAnti {
 		t.Errorf("ON strict for b.id + WHERE forcing b.id: got %v, want JoinAnti", got)
@@ -1410,7 +1415,7 @@ func TestReduceOuterJoinsCoalesceIsNotNullKeepsFull(t *testing.T) {
 		},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinFull {
 		t.Errorf("FULL JOIN under coalesce(d.u1,e.u1) IS NOT NULL: got %v, want JoinFull", got)
@@ -1437,7 +1442,7 @@ func TestReduceOuterJoinsCoalesceConstIsNotNullKeepsLeft(t *testing.T) {
 		},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("LEFT JOIN under coalesce(e.u1,0) IS NOT NULL: got %v, want JoinLeft", got)
@@ -1463,7 +1468,7 @@ func TestReduceOuterJoinsStrictFuncIsNotNullStillDemotes(t *testing.T) {
 		},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
 		t.Errorf("LEFT JOIN under abs(e.u1) IS NOT NULL: got %v, want JoinInner", got)
@@ -1498,7 +1503,7 @@ func TestReduceOuterJoinsCoalesceIsNullDoesNotForce(t *testing.T) {
 		},
 	}
 
-	reduceOuterJoins(from, where, nil)
+	reduceAll(from, where, nil)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("LEFT JOIN under coalesce(d.u1,e.u1) IS NULL: got %v, want JoinLeft", got)
@@ -1527,4 +1532,53 @@ func TestNonNullableTablesNeedStrictOperands(t *testing.T) {
 			t.Errorf("%s: b cannot be missing: %v, want %v", cond, got, want)
 		}
 	}
+}
+
+// TestReduceOuterJoinsBelow: conditions reach the joins below, also those in
+// parentheses, through the sides that a join does not make NULL.
+func TestReduceOuterJoinsBelow(t *testing.T) {
+	for _, c := range []struct{ from, where, want string }{
+		{"a LEFT JOIN b ON a.x=b.x JOIN c ON b.x=c.x", "", "a INNER b INNER c"},
+		{"a LEFT JOIN b ON a.x=b.x LEFT JOIN c ON b.x=c.x", "c.x=1", "a INNER b INNER c"},
+		{"a LEFT JOIN b ON a.x=b.x LEFT JOIN c ON b.x=c.x", "", "a LEFT b LEFT c"},
+		{"a JOIN (b LEFT JOIN c ON b.x=c.x) ON a.x=c.x", "", "a INNER (b INNER c)"},
+		{"a LEFT JOIN (b LEFT JOIN c ON b.x=c.x) ON a.x=c.x", "", "a LEFT (b INNER c)"},
+		{"a LEFT JOIN (b LEFT JOIN c ON b.x=c.x) ON a.x=b.x", "", "a LEFT (b LEFT c)"},
+		{"a LEFT JOIN (b LEFT JOIN c ON b.x=c.x) ON a.x=b.x", "c.x=1", "a INNER (b INNER c)"},
+		{"a RIGHT JOIN (b LEFT JOIN c ON b.x=c.x) ON a.x=c.x", "", "a RIGHT (b LEFT c)"},
+		{"a FULL JOIN (b FULL JOIN c ON b.x=c.x) ON a.x=c.x", "", "a FULL (b FULL c)"},
+		{"a FULL JOIN (b FULL JOIN c ON b.x=c.x) ON a.x=c.x", "b.x=1", "a RIGHT (b LEFT c)"},
+		{"a FULL JOIN (b FULL JOIN c ON b.x=c.x) ON a.x=c.x", "a.x=1", "a LEFT (b RIGHT c)"},
+		{"a LEFT JOIN b ON a.x=b.x RIGHT JOIN c ON b.x=c.x", "", "a INNER b RIGHT c"},
+		{"a FULL JOIN b USING (x) JOIN c ON c.x=a.x", "", "a LEFT b INNER c"},
+		{"(a LEFT JOIN b ON a.x=b.x) JOIN c USING (x)", "b.x=1", "a INNER b INNER c"},
+	} {
+		sql := "SELECT 1 FROM " + c.from
+		if c.where != "" {
+			sql += " WHERE " + c.where
+		}
+		stmts, err := parser.Parse(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sel := stmts[0].(*parser.SelectStmt)
+		got, _ := reduceOuterJoins(sel.FromExprs[0], sel.Where, scopedTestCatalog(t))
+		if s := joinShape(got); s != c.want {
+			t.Errorf("%s WHERE %s: %s, want %s", c.from, c.where, s, c.want)
+		}
+	}
+}
+
+func joinShape(it parser.FromExpr) string {
+	s := it.Base.Name
+	for _, j := range it.Joins {
+		s += " " + map[parser.JoinType]string{parser.JoinInner: "INNER", parser.JoinLeft: "LEFT", parser.JoinRight: "RIGHT",
+			parser.JoinFull: "FULL", parser.JoinAnti: "ANTI"}[j.Type] + " "
+		if inner, ok := j.Right.GroupedJoin(); ok {
+			s += "(" + joinShape(inner) + ")"
+		} else {
+			s += j.Right.Name
+		}
+	}
+	return s
 }

@@ -84,7 +84,7 @@ package optimizer
 // So: derivation live and tested, gate complete, generation WIDENED.
 
 import (
-	"strings"
+	"slices"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -101,6 +101,9 @@ type queryPathkeySets struct {
 	distinct []PathKey
 	sort     []PathKey
 	setop    []PathKey
+	// cut says that the statement orders by more than the chosen list, whose next
+	// key the search does not know.
+	cut bool
 }
 
 // chooseQueryPathkeys is the tail of `standard_qp_callback` (planner.c:3600):
@@ -160,7 +163,7 @@ func deriveQueryPathkeys(s *parser.SelectStmt, ctx *resolveContext) []PathKey {
 // `distinct_pathkeys` (M0146-0223).
 func (ctx *resolveContext) setQueryPathkeys(s *parser.SelectStmt) {
 	sets := deriveQueryPathkeySets(s, ctx)
-	ctx.queryPathkeys = chooseQueryPathkeys(sets)
+	ctx.queryPathkeys, ctx.queryPathkeysCut = chooseQueryPathkeys(sets), sets.cut
 	ctx.groupPathkeys, ctx.distinctPathkeys = sets.group, sets.distinct
 }
 
@@ -172,15 +175,24 @@ func deriveQueryPathkeySets(s *parser.SelectStmt, ctx *resolveContext) queryPath
 		return queryPathkeySets{}
 	}
 	sets := queryPathkeySets{}
-	sets.sort = presearchPathkeys(sortClauseItems(s), s, ctx)
-	sets.group = presearchPathkeys(groupClauseItems(s), s, ctx)
+	var cutSort, cutGroup, cutWindow, cutDistinct bool
+	sets.sort, cutSort = presearchPathkeys(sortClauseItems(s), s, ctx)
+	sets.group, cutGroup = presearchPathkeys(groupClauseItems(s), s, ctx)
 	if s.GroupingSets == nil {
 		// remove_useless_groupby_columns returns early for grouping sets.
 		sets.group = pruneUselessGroupPathkeys(sets.group, ctx)
 		sets.group = adjustGroupPathkeysForGroupAgg(s, ctx, sets.group)
 	}
-	sets.window = presearchPathkeys(windowClauseItems(s), s, ctx)
-	sets.distinct = presearchPathkeys(distinctClauseItems(s), s, ctx)
+	sets.window, cutWindow = presearchPathkeys(windowClauseItems(s, ctx), s, ctx)
+	sets.distinct, cutDistinct = presearchPathkeys(distinctClauseItems(s), s, ctx)
+	switch {
+	case len(sets.group) > 0:
+		sets.cut = cutGroup
+	case len(sets.window) > 0:
+		sets.cut = cutGroup || cutWindow
+	default:
+		sets.cut = cutGroup || cutWindow || cutDistinct || cutSort
+	}
 	// `setop_pathkeys` is upstream's `qp_extra->setop`: the grouping order a
 	// subquery being planned AS A SET-OPERATION CHILD could usefully deliver
 	// to its parent's merge/unique step. goopg plans a set-op operand through
@@ -251,7 +263,7 @@ func adjustGroupPathkeysForGroupAgg(s *parser.SelectStmt, ctx *resolveContext, g
 			return group
 		}
 	}
-	calls, err := collectAggregateCalls(s, ctx.cat)
+	calls, _, err := ownAggCalls(s, ctx, ctx.cat)
 	if err != nil {
 		return group
 	}
@@ -288,10 +300,7 @@ func adjustGroupPathkeysForGroupAgg(s *parser.SelectStmt, ctx *resolveContext, g
 func orderedAggPresearchPathkeys(fc *parser.FuncCall, s *parser.SelectStmt, ctx *resolveContext) ([]PathKey, bool) {
 	items := make([]presearchSortItem, 0, len(fc.OrderBy)+len(fc.Args))
 	for _, sb := range fc.OrderBy {
-		if sb.UsingOp != "" {
-			return nil, false
-		}
-		items = append(items, presearchSortItem{expr: sb.Expr, desc: sb.Desc, nullsFirst: sortByNullsFirst(sb)})
+		items = append(items, presearchSortItem{expr: sb.Expr, desc: sb.Desc, nullsFirst: sortByNullsFirst(sb), using: usingOf(sb)})
 	}
 	if fc.Distinct {
 		for _, a := range fc.Args {
@@ -312,7 +321,10 @@ func orderedAggPresearchPathkeys(fc *parser.FuncCall, s *parser.SelectStmt, ctx 
 		if !ok {
 			return nil, false
 		}
-		pk := PathKey{Expr: col, SortAsc: !it.desc, NullsFirst: it.nullsFirst}
+		pk, ok := it.pathKey(col, ctx)
+		if !ok {
+			return nil, false
+		}
 		if pathkeyRedundantIn(pk, keys) {
 			continue
 		}
@@ -352,6 +364,24 @@ type presearchSortItem struct {
 	expr       parser.Expr
 	desc       bool
 	nullsFirst bool
+	using      *parser.SortBy // the item, if it has USING
+}
+
+func usingOf(sb parser.SortBy) *parser.SortBy {
+	if sb.UsingOp == "" {
+		return nil
+	}
+	return &sb
+}
+
+// pathKey is the item as a pathkey; col is its column. An operator that is no
+// ordering operator is reported when the ORDER BY is planned.
+func (it presearchSortItem) pathKey(col Expr, ctx *resolveContext) (PathKey, bool) {
+	if it.using == nil {
+		return PathKey{Expr: col, SortAsc: !it.desc, NullsFirst: it.nullsFirst}, true
+	}
+	k, err := sortKey(ctx.cat, *it.using, col)
+	return PathKey{Expr: k.Expr, SortAsc: !k.Desc, NullsFirst: k.NullsFirst}, err == nil
 }
 
 // defaultSortItem is a clause item with no direction of its own — a GROUP BY
@@ -371,18 +401,11 @@ func defaultSortItem(e parser.Expr) presearchSortItem {
 func sortClauseItems(s *parser.SelectStmt) []presearchSortItem {
 	items := make([]presearchSortItem, 0, len(s.OrderBy))
 	for _, sb := range s.OrderBy {
-		if sb.UsingOp != "" {
-			// `ORDER BY x USING op` names an ordering operator goopg cannot
-			// map to an index's ASC/DESC. STOP rather than guess: a pathkey
-			// list is a PREFIX contract, so an unexpressible key truncates it
-			// (the same rule `buildIndexPathkeys` applies to an unnameable
-			// index column).
-			break
-		}
 		items = append(items, presearchSortItem{
 			expr:       sb.Expr,
 			desc:       sb.Desc,
 			nullsFirst: sortByNullsFirst(sb),
+			using:      usingOf(sb),
 		})
 	}
 	return items
@@ -488,24 +511,27 @@ func groupingSetsClauseItems(s *parser.SelectStmt) []presearchSortItem {
 
 // distinctClauseItems is `parse->distinctClause`.
 //
-// `DISTINCT ON (…)` is the written list, in order (`transformDistinctOnClause`
-// requires the ORDER BY prefix to match it, and goopg enforces that at
-// planner.go:2016-2038). Plain `DISTINCT` is `transformDistinctClause`: every
+// For `DISTINCT ON (…)` see distinctOnClause. Plain `DISTINCT` is `transformDistinctClause`: every
 // ORDER BY item first, in ORDER BY order and with ORDER BY's directions, then
 // the remaining target-list entries with default ordering — which is why
 // `SELECT DISTINCT a, b … ORDER BY b` distinguishes on (b, a).
 func distinctClauseItems(s *parser.SelectStmt) []presearchSortItem {
 	if len(s.DistinctOn) > 0 {
-		sorts := sortClauseItems(s)
-		items := make([]presearchSortItem, 0, len(s.DistinctOn))
-		for i, e := range s.DistinctOn {
-			it := defaultSortItem(e)
-			// The validated ORDER BY prefix supplies the direction, exactly as
-			// `transformDistinctOnClause` reuses the matching sortClause entry.
-			if i < len(sorts) {
-				it.desc, it.nullsFirst = sorts[i].desc, sorts[i].nullsFirst
+		// The matching items of the ORDER BY first, with their directions
+		// (transformDistinctOnClause).
+		var items []presearchSortItem
+		has := func(list []presearchSortItem, e parser.Expr) bool {
+			return slices.ContainsFunc(list, func(it presearchSortItem) bool { return parserSortExprEqual(it.expr, e, s) })
+		}
+		for _, it := range sortClauseItems(s) {
+			if slices.ContainsFunc(s.DistinctOn, func(e parser.Expr) bool { return parserSortExprEqual(it.expr, e, s) }) {
+				items = append(items, it)
 			}
-			items = append(items, it)
+		}
+		for _, e := range s.DistinctOn {
+			if !has(items, e) {
+				items = append(items, defaultSortItem(e))
+			}
 		}
 		return items
 	}
@@ -537,27 +563,26 @@ func distinctClauseItems(s *parser.SelectStmt) []presearchSortItem {
 // window: its PARTITION BY keys, which the executor needs grouped and which
 // therefore carry the default ordering, followed by its ORDER BY keys.
 //
-// "First" is upstream's `linitial(activeWindows)`. goopg does not reorder
-// window specifications — `buildWindowStage` (planner.go:6666-6680) groups the
-// calls by specification key in TARGET-LIST order and chains the groups in
-// that order — so the bottom window is the specification of the first window
-// call the target list mentions, and `collectWindowCalls` returns exactly that
-// list in exactly that order.
-func windowClauseItems(s *parser.SelectStmt) []presearchSortItem {
+// "First" is upstream's `linitial(activeWindows)`, in the order that
+// buildWindowStage stacks the windows in (orderWindowDefsLikePG).
+func windowClauseItems(s *parser.SelectStmt, ctx *resolveContext) []presearchSortItem {
 	calls, err := collectWindowCalls(s)
 	if err != nil || len(calls) == 0 || calls[0].Over == nil {
 		return nil
 	}
-	w := calls[0].Over
+	defs := make([]*parser.WindowDef, 0, len(calls))
+	for _, c := range calls {
+		if c.Over != nil {
+			defs = append(defs, c.Over)
+		}
+	}
+	w := defs[orderWindowDefsLikePG(s, defs, ctx)[0]]
 	items := make([]presearchSortItem, 0, len(w.PartitionBy)+len(w.OrderBy))
 	for _, p := range w.PartitionBy {
 		items = append(items, defaultSortItem(p))
 	}
 	for _, ob := range w.OrderBy {
-		if ob.UsingOp != "" {
-			break
-		}
-		items = append(items, presearchSortItem{expr: ob.Expr, desc: ob.Desc, nullsFirst: sortByNullsFirst(ob)})
+		items = append(items, presearchSortItem{expr: ob.Expr, desc: ob.Desc, nullsFirst: sortByNullsFirst(ob), using: usingOf(ob)})
 	}
 	return items
 }
@@ -581,24 +606,35 @@ func windowClauseItems(s *parser.SelectStmt) []presearchSortItem {
 // BEFORE resolution is also what keeps this derivation free of side effects:
 // `resolveColumnRef` is a lexical-scope lookup, while the general
 // `resolveExpr` plans subqueries.
-func presearchPathkeys(items []presearchSortItem, s *parser.SelectStmt, ctx *resolveContext) []PathKey {
+func presearchPathkeys(items []presearchSortItem, s *parser.SelectStmt, ctx *resolveContext) (_ []PathKey, cut bool) {
 	var keys []PathKey
+	var classes *columnClasses
+	if len(items) > 0 && s.GroupingSets == nil && s.SetOp == nil && s.SetOpOperand == nil {
+		classes = newColumnClasses(s, ctx)
+	}
 	for _, it := range items {
+		if parserIsPlainConst(resolveOrderBySubstitution(it.expr, s.Targets)) {
+			continue // orders nothing
+		}
 		col, ok := resolvePresearchSortExpr(it.expr, s, ctx)
+		if !ok {
+			return keys, true
+		}
+		if cr, ok := col.(*ColumnRef); ok && classes.isConstant(cr.Index) {
+			continue
+		}
+		pk, ok := it.pathKey(col, ctx)
 		if !ok {
 			break
 		}
-		pk := PathKey{Expr: col, SortAsc: !it.desc, NullsFirst: it.nullsFirst}
 		// `make_pathkeys_for_sortclauses` appends only a non-redundant key.
-		// Only case 2 of `pathkey_is_redundant` can fire on a column
-		// reference; case 1 (a constant EquivalenceClass) cannot, which is
-		// why the shape filter above loses nothing.
+		// The search drops the keys that its equivalence classes make redundant.
 		if pathkeyRedundantIn(pk, keys) {
 			continue
 		}
 		keys = append(keys, pk)
 	}
-	return keys
+	return keys, false
 }
 
 // resolvePresearchSortExpr resolves one clause item to a column of the
@@ -656,9 +692,9 @@ func parserSortExprEqual(a, b parser.Expr, s *parser.SelectStmt) bool {
 	if !aok || !bok {
 		return false
 	}
-	return strings.EqualFold(ac.Column, bc.Column) &&
-		strings.EqualFold(ac.Table, bc.Table) &&
-		strings.EqualFold(ac.Schema, bc.Schema)
+	return ac.Column == bc.Column &&
+		ac.Table == bc.Table &&
+		ac.Schema == bc.Schema
 }
 
 // hasUsefulPathkeys is `has_useful_pathkeys` (pathkeys.c:2319), complete: is

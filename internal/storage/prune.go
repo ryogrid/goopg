@@ -1,5 +1,7 @@
 package storage
 
+import "slices"
+
 // PruneResult carries the actions taken by PagePruneOpt so the caller can
 // emit a WAL record with sufficient information for crash-safe replay.
 type PruneResult struct {
@@ -257,12 +259,31 @@ func TupleDeadToAll(hdr HeapTupleHeader, oldestXmin TransactionID) bool {
 	return XidCommitted != nil && XidCommitted(effXmax)
 }
 
+// recentlyDead says that hdr's deleter committed, but not before the horizon: a
+// snapshot may still see the tuple. xmax is the deleter.
+func recentlyDead(hdr HeapTupleHeader) (xmax TransactionID, dead bool) {
+	xmax = hdr.Xmax
+	if xmax == InvalidTransactionID || IsHeapTupleLockOnly(hdr.Infomask) {
+		return xmax, false
+	}
+	if IsHeapTupleXmaxMulti(hdr.Infomask) {
+		if ResolveMultiUpdater == nil {
+			return xmax, false
+		}
+		upd, hasUpdater, resolved := ResolveMultiUpdater(xmax)
+		if !resolved || !hasUpdater {
+			return xmax, false
+		}
+		xmax = upd
+	}
+	return xmax, XidCommitted != nil && XidCommitted(xmax)
+}
+
 // pagePruneCore is the shared dead-tuple reclamation kernel behind both
 // PagePruneOpt (opportunistic, gated on pd_prune_xid) and PageVacuumPrune
-// (VACUUM, unconditional). It builds the multixact/HOT-aware dead set,
-// converts dead chain roots to redirects, marks HOT-only and standalone dead
-// tuples unused, compacts the page, and clears pd_prune_xid. The second return
-// value is the number of surviving LP_NORMAL tuples on the page.
+// (VACUUM, unconditional): heap_page_prune_and_freeze without the freezing. It
+// compacts the page and clears pd_prune_xid. The second return value is the
+// number of surviving LP_NORMAL tuples on the page.
 func pagePruneCore(p Page, oldestXmin TransactionID, markUnusedNow bool) (PruneResult, int, error) {
 	var result PruneResult
 	// recordDead is heap_prune_record_dead_or_unused: a dead item that an
@@ -276,94 +297,118 @@ func pagePruneCore(p Page, oldestXmin TransactionID, markUnusedNow bool) (PruneR
 		}
 	}
 
-	isDead := func(hdr HeapTupleHeader) bool {
-		return TupleDeadToAll(hdr, oldestXmin)
-	}
-
 	count, err := PageLinePointerCount(p)
 	if err != nil {
 		return result, 0, err
 	}
-
-	liveNormals := 0
-	for idx := 0; idx < count; idx++ {
-		slot := uint16(idx + 1)
-		item, err := readItemID(p, idx)
+	type member struct {
+		hdr       HeapTupleHeader
+		normal    bool // has a tuple
+		dead      bool // to all
+		processed bool
+	}
+	items := make([]member, count+1)
+	normals, anyDead := 0, false
+	for slot := 1; slot <= count; slot++ {
+		item, err := readItemID(p, slot-1)
 		if err != nil {
 			return result, 0, err
-		}
-		if item.Flags == ItemIDRedirect {
-			// M0131-S31: a root that a PREVIOUS prune already turned into a
-			// redirect is still a chain root — upstream's heap_prune_chain
-			// starts from redirected roots too (`if (ItemIdIsRedirected(rootlp))`,
-			// postgres/src/backend/access/heap/pruneheap.c) and re-points the
-			// redirect at the surviving tip. Skipping it, as this loop did, lets
-			// the SAME pass mark the redirect's target unused (the target is a
-			// dead HEAP_ONLY tuple by then) while the redirect keeps addressing
-			// it: the index entry on the root resolves to an LP_UNUSED slot and
-			// the row silently disappears from every index scan while a seq scan
-			// still returns it. Two HOT updates of one row on a page that prunes
-			// were enough to lose it.
-			tip := pruneChainTip(p, item.Offset, isDead)
-			if tip != 0 && tip != item.Offset {
-				if err := PageSetItemIDRedirect(p, slot, tip); err != nil {
-					return result, 0, err
-				}
-				result.Redirects = append(result.Redirects, [2]uint16{slot, tip})
-			}
-			// tip == 0: the whole chain is dead. The index entry still points
-			// at the root, so it becomes LP_DEAD for index vacuum to clean up
-			// (heap_prune_chain, pruneheap.c; M0145-0008v).
-			if tip == 0 {
-				recordDead(slot)
-			}
-			continue
 		}
 		if item.Flags != ItemIDNormal {
 			continue
 		}
-		off := int(item.Offset)
-		ln := int(item.Length)
+		off, ln := int(item.Offset), int(item.Length)
 		if off < 0 || ln < 0 || off+ln > len(p) {
 			continue // skip corrupt items silently
 		}
-		// review/260831 ST-3: header-only (isDead / IsHeapOnly / IsHotUpdated /
-		// CTID); the page is exclusively content-locked for the whole call by
-		// contract and t dies with the iteration, so the copying decode's
-		// Data+Bitmap allocations were discarded immediately.
 		t, err := parseHeapTupleAlias(p[off : off+ln])
 		if err != nil {
 			continue
 		}
-		if !isDead(t.Header) {
-			liveNormals++
-			continue
-		}
-		result.advanceConflictHorizon(t.Header)
+		m := &items[slot]
+		m.hdr, m.normal, m.dead = t.Header, true, TupleDeadToAll(t.Header, oldestXmin)
+		normals++
+		anyDead = anyDead || m.dead
+	}
 
-		if t.Header.IsHeapOnly() {
-			// HOT-only: not pointed to by any index → mark unused.
-			result.Unused = append(result.Unused, slot)
-		} else if t.Header.IsHotUpdated() {
-			// HOT chain root: the B-tree index points here. Follow the
-			// chain to the live tip and create a redirect.
-			liveTip := pruneChainTip(p, t.Header.CTID.Offset, isDead)
-			if liveTip != 0 && liveTip != slot {
-				if err := PageSetItemIDRedirect(p, slot, liveTip); err != nil {
-					return result, 0, err
-				}
-				result.Redirects = append(result.Redirects, [2]uint16{slot, liveTip})
-			} else {
-				// Entire chain is dead or self-referencing: the index entry
-				// points at the root, so it becomes LP_DEAD.
-				recordDead(slot)
-			}
+	// heap_prune_chain. Transactions do not end in the order of their xids: one
+	// that waited for a row commits after a younger one. So a member can be dead
+	// to all while one before it is not, by its own xmax. It is, being followed by
+	// a dead one, and the root must then lead past the last dead member. Removing
+	// members one by one would cut the chain.
+	var chain []uint16
+	pruneChain := func(root uint16, redirect uint16) error {
+		chain = append(chain[:0], root)
+		slot, prior, deadTo := root, InvalidTransactionID, 0
+		if redirect != 0 {
+			slot = redirect
 		} else {
-			// Standalone dead tuple (non-HOT delete): an index entry points
-			// at it, so it becomes LP_DEAD.
-			recordDead(slot)
+			chain = chain[:0]
+		}
+		for slot >= 1 && int(slot) <= count {
+			m := &items[slot]
+			if m.processed || !m.normal {
+				break
+			}
+			// A frozen xmin does not say any more who wrote the tuple.
+			if prior != InvalidTransactionID && m.hdr.Xmin != prior && m.hdr.Xmin != FrozenTransactionID {
+				break
+			}
+			chain = append(chain, slot)
+			m.processed = true
+			xmax, gone := recentlyDead(m.hdr)
+			if m.dead {
+				deadTo = len(chain)
+				result.advanceConflictHorizon(m.hdr)
+			} else if !gone {
+				break
+			}
+			if xminAborted(m.hdr) || !m.hdr.IsHotUpdated() {
+				break
+			}
+			slot, prior = m.hdr.CTID.Offset, xmax
+		}
+		switch {
+		case redirect != 0 && len(chain) < 2, deadTo > 0 && deadTo == len(chain):
+			recordDead(root)
+			if len(chain) > 0 {
+				result.Unused = append(result.Unused, chain[1:]...)
+			}
+		case deadTo > 0:
+			if err := PageSetItemIDRedirect(p, root, chain[deadTo]); err != nil {
+				return err
+			}
+			result.Redirects = append(result.Redirects, [2]uint16{root, chain[deadTo]})
+			result.Unused = append(result.Unused, chain[1:deadTo]...)
+		}
+		return nil
+	}
+	for slot := 1; slot <= count; slot++ {
+		item, err := readItemID(p, slot-1)
+		if err != nil {
+			return result, 0, err
+		}
+		if item.Flags == ItemIDRedirect {
+			err = pruneChain(uint16(slot), item.Offset)
+		} else if m := &items[slot]; anyDead && m.normal && !m.processed && !m.hdr.IsHeapOnly() {
+			err = pruneChain(uint16(slot), 0)
+		}
+		if err != nil {
+			return result, 0, err
 		}
 	}
+	// Heap-only tuples of rolled back updates are in no chain. One that is dead,
+	// leads on, and is in no chain either belongs to a chain that is broken: it
+	// stays, as evidence.
+	for slot := 1; anyDead && slot <= count; slot++ {
+		m := &items[slot]
+		if m.dead && !m.processed && m.hdr.IsHeapOnly() && (xminAborted(m.hdr) || !m.hdr.IsHotUpdated()) {
+			result.advanceConflictHorizon(m.hdr)
+			result.Unused = append(result.Unused, uint16(slot))
+		}
+	}
+	slices.Sort(result.Unused)
+	liveNormals := normals
 
 	if result.Reclaimed() == 0 {
 		return result, liveNormals, nil
@@ -385,51 +430,4 @@ func pagePruneCore(p Page, oldestXmin TransactionID, markUnusedNow bool) (PruneR
 	// new dead-tuple xmax values accumulate.
 	MustHeader(p).SetPruneXID(0)
 	return result, vs.Live, nil
-}
-
-// pruneChainTip follows the CTID chain starting at startSlot and returns
-// the slot of the first tuple that is NOT dead (the live chain tip).
-// Returns 0 when the entire chain is dead or the chain exceeds the depth limit.
-func pruneChainTip(p Page, startSlot uint16, isDead func(HeapTupleHeader) bool) uint16 {
-	// A chain lives on one page, so MaxHeapTuplesPerPage is the tightest
-	// correct cycle guard; PG's heap_prune_chain sizes its chainitems[] array
-	// by exactly this bound. The arbitrary 64 used here until M0131-S32 made
-	// long chains unprunable, which is what kept the page permanently full
-	// (docs/design/0131-0025).
-	const maxChain = MaxHeapTuplesPerPage
-	cur := startSlot
-	for i := 0; i < maxChain; i++ {
-		item, err := readItemID(p, int(cur)-1)
-		if err != nil || item.Flags != ItemIDNormal {
-			return 0
-		}
-		off := int(item.Offset)
-		ln := int(item.Length)
-		if off < 0 || ln < 0 || off+ln > len(p) {
-			return 0
-		}
-		// review/260831 ST-4: header-only chain walk under the same page lock;
-		// a long HOT chain paid one tuple copy per hop.
-		t, err := parseHeapTupleAlias(p[off : off+ln])
-		if err != nil {
-			return 0
-		}
-		if !isDead(t.Header) {
-			return cur // live slot found
-		}
-		// M0131-S31: only a HOT successor lives on this page. A dead member whose
-		// update was non-HOT has a t_ctid naming a slot on a DIFFERENT block, and
-		// following its offset here lands on an unrelated tuple — which, if live,
-		// would make the redirect resolve the root's index entry to a foreign row.
-		// PG's heap_prune_chain stops for the same reason (`!HeapTupleHeaderIsHotUpdated`
-		// ends the chain, pruneheap.c).
-		if !t.Header.IsHotUpdated() {
-			return 0
-		}
-		if t.Header.CTID.Offset == cur {
-			return 0 // self-reference guard
-		}
-		cur = t.Header.CTID.Offset
-	}
-	return 0
 }

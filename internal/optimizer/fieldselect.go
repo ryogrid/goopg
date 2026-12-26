@@ -34,7 +34,7 @@ const FieldSelectFuncName = "__goopg_field_select"
 // The resolver's own precedence decides what a bare `(b)` names: a column
 // first, then a relation (transformColumnRef), as for any other reference.
 func resolveFieldSelect(x *parser.FieldSelect, ctx *resolveContext) (Expr, error) {
-	field := strings.ToLower(x.Field)
+	field := x.Field
 	arg, err := resolveExpr(x.Arg, ctx)
 	if err != nil {
 		return nil, err
@@ -42,15 +42,21 @@ func resolveFieldSelect(x *parser.FieldSelect, ctx *resolveContext) (Expr, error
 
 	// Whole-row reference to a relation: the RowExpr's elements are the
 	// relation's columns.
-	if relName, ok := fieldSelectRelationName(x.Arg, ctx); ok {
+	if relName, pulled, ok := fieldSelectRelationName(x.Arg, ctx); ok {
 		if row, isRow := arg.(*RowExpr); isRow {
-			for _, el := range row.Elems {
-				if strings.EqualFold(fieldSelectElemName(el), field) {
+			for i, el := range row.Elems {
+				name := fieldSelectElemName(el)
+				if i < len(row.Aliases) {
+					name = row.Aliases[i]
+				} else if pulled != nil {
+					name = pulled.names[i]
+				}
+				if name == field {
 					return el, nil
 				}
 			}
-			return nil, &PlanError{Pos: fieldSelectErrPos(x), Code: "42703",
-				Message: fmt.Sprintf("column %q not found in data type %s", field, relName)}
+			return nil, &PlanError{Pos: fieldSelectErrPos(x), Code: "42703", // unknown_attribute
+				Message: fmt.Sprintf("column %s.%s does not exist", relName, field)}
 		}
 	}
 
@@ -62,10 +68,10 @@ func resolveFieldSelect(x *parser.FieldSelect, ctx *resolveContext) (Expr, error
 // grouped-output resolution already maps onto its GROUP BY slot; any other
 // operand resolves through the aggregate surface first.
 func resolveFieldSelectAfterAggregate(x *parser.FieldSelect, agg *aggregateSurface) (Expr, error) {
-	if _, ok := fieldSelectRelationName(x.Arg, agg.input); ok {
+	if _, _, ok := fieldSelectRelationName(x.Arg, agg.input); ok {
 		if row, err := resolveExpr(x.Arg, agg.input); err == nil {
 			if _, isRow := row.(*RowExpr); isRow {
-				parts := []string{fieldSelectRelationRef(x.Arg), strings.ToLower(x.Field)}
+				parts := []string{fieldSelectRelationRef(x.Arg), x.Field}
 				if sx, ok := x.Arg.(*parser.StarExpr); ok && sx.Schema != "" {
 					parts = append([]string{sx.Schema}, parts...)
 				}
@@ -95,7 +101,7 @@ func fieldSelectRelationRef(arg parser.Expr) string {
 // fieldSelectOnArg selects the field from an already-resolved operand that is
 // not a relation's whole-row reference.
 func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Expr, error) {
-	field := strings.ToLower(x.Field)
+	field := x.Field
 	// Anonymous row constructor: fields f1..fN.
 	if elems, ok := anonymousRowElems(arg); ok {
 		if n, ok := anonymousRecordFieldOrdinal(field); ok && n <= len(elems) {
@@ -106,7 +112,12 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 	}
 
 	typ := exprType(arg)
-	if p, isParam := arg.(*ParamRef); isParam && (typ.Name == "" || strings.EqualFold(typ.Name, "unknown")) {
+	if p, isParam := arg.(*ParamRef); isParam && typ.Name == UnknownTypeName && paramTyper(ctx.cat) == nil {
+		if _, declared := paramDeclaredType(ctx.cat, p.Number); !declared {
+			return nil, &PlanError{Pos: p.pos, Code: "42P02", Message: fmt.Sprintf("there is no parameter $%d", p.Number)}
+		}
+	}
+	if p, isParam := arg.(*ParamRef); isParam && (typ.Name == "" || typ.Name == "unknown") {
 		// Inside a SQL function body $n carries the argument's declared type
 		// (sql_fn_parser_setup), so `($1).f` / `(s).f` selects from the
 		// argument's composite type. M0148-0001j4 item (3).
@@ -131,11 +142,11 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 		}
 		return nil, &PlanError{Pos: fieldSelectErrPos(x), Code: "42809",
 			Message: fmt.Sprintf("column notation .%s applied to type %s, which is not a composite type",
-				field, catalog.ArgTypeDisplayAlias(strings.ToLower(display)))}
+				field, catalog.ArgTypeDisplayAlias(display))}
 	}
 	idx := -1
 	for i, f := range fields {
-		if strings.EqualFold(f.name, field) {
+		if f.name == field {
 			idx = i
 			break
 		}
@@ -146,7 +157,7 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 				Message: fmt.Sprintf("could not identify column %q in record data type", field)}
 		}
 		return nil, &PlanError{Pos: fieldSelectErrPos(x), Code: "42703",
-			Message: fmt.Sprintf("column %q not found in data type %s", field, strings.ToLower(typ.Name))}
+			Message: fmt.Sprintf("column %q not found in data type %s", field, typ.Name)}
 	}
 	ft := fields[idx].typ
 
@@ -166,39 +177,43 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 
 // fieldSelectRelationName reports the relation a bare `(b)` / `(b.*)`
 // operand names, when it names one in scope and no column of that name
-// exists (a column wins, as in transformColumnRef).
-func fieldSelectRelationName(arg parser.Expr, ctx *resolveContext) (string, bool) {
+// exists (a column wins, as in transformColumnRef). A pulled-up item is returned
+// too, as the row's elements do not have the names of its columns.
+func fieldSelectRelationName(arg parser.Expr, ctx *resolveContext) (string, *pulledDerivedRel, bool) {
 	var name string
 	switch a := arg.(type) {
 	case *parser.ColumnRef:
 		if a.Table != "" || a.Schema != "" {
-			return "", false
+			return "", nil, false
 		}
 		name = a.Column
 	case *parser.StarExpr:
 		if a.Table == "" {
-			return "", false
+			return "", nil, false
 		}
 		name = a.Table
 	default:
-		return "", false
+		return "", nil, false
 	}
 	for cur := ctx; cur != nil; cur = cur.parent {
+		if r := pulledDerivedAliasMatches(cur, name, ""); r != nil {
+			return r.alias, r, true
+		}
 		for _, b := range cur.bindings {
+			if b.pulledHidden {
+				continue
+			}
 			alias := b.alias
 			if alias == "" && b.table != nil {
 				alias = b.table.Name
 			}
-			if !strings.EqualFold(alias, name) {
+			if alias != name {
 				continue
 			}
-			if b.table != nil && b.table.Name != "" {
-				return strings.ToLower(b.table.Name), true
-			}
-			return strings.ToLower(name), true
+			return name, nil, true
 		}
 	}
-	return "", false
+	return "", nil, false
 }
 
 // fieldSelectElemName is the column name a whole-row element reads. A shape
@@ -241,42 +256,28 @@ func anonymousRecordFieldOrdinal(field string) (int, bool) {
 // outParamRecordFields lists the fields of a user function call's record
 // result when the function has several output parameters: its OUT and INOUT
 // parameters in declaration order, as get_expr_result_type builds the
-// row type from proallargtypes / proargnames (funcapi.c). The candidate is
-// the overload whose input arity matches the call (M0146-0165).
+// row type from proallargtypes / proargnames (funcapi.c). M0146-0165.
 func outParamRecordFields(cat catalog.Catalog, arg Expr) ([]compositeField, bool) {
 	fc, ok := arg.(*FuncCall)
 	if !ok || cat == nil {
 		return nil, false
 	}
-	rs := cat.Routines()
-	if rs == nil {
+	r := fc.Routine(cat)
+	if r == nil {
 		return nil, false
 	}
-	name := parser.ObjectName{Name: fc.Name}
-	if dot := strings.LastIndexByte(fc.Name, '.'); dot > 0 {
-		name = parser.ObjectName{Schema: fc.Name[:dot], Name: fc.Name[dot+1:]}
-	}
-	for _, r := range rs.LookupByName(name) {
-		var fields []compositeField
-		for i, t := range r.ArgTypes {
-			mode := "i"
-			if i < len(r.ArgModes) && r.ArgModes[i] != "" {
-				mode = r.ArgModes[i]
-			}
-			if mode != "o" && mode != "b" {
-				continue
-			}
-			fname := ""
-			if i < len(r.ArgNames) {
-				fname = strings.ToLower(r.ArgNames[i])
-			}
-			fields = append(fields, compositeField{name: fname, typ: t})
+	var fields []compositeField
+	for i, t := range r.ArgTypes {
+		if i >= len(r.ArgModes) || r.ArgModes[i] != "o" && r.ArgModes[i] != "b" {
+			continue
 		}
-		if r.NumInputArgs() == len(fc.Args) && len(fields) > 1 {
-			return fields, true
+		fname := ""
+		if i < len(r.ArgNames) {
+			fname = r.ArgNames[i]
 		}
+		fields = append(fields, compositeField{name: fname, typ: t})
 	}
-	return nil, false
+	return fields, len(fields) > 1
 }
 
 type compositeField struct {
@@ -287,50 +288,12 @@ type compositeField struct {
 // compositeTypeFields lists typ's fields when it is a composite type: a
 // CREATE TYPE ... AS (...) type, or a table's row type.
 func compositeTypeFields(cat catalog.Catalog, typ catalog.Type) ([]compositeField, bool) {
-	if cat == nil || typ.IsArray || typ.Name == "" {
-		return nil, false
+	cols, ok := catalog.CompositeColumns(cat, typ)
+	out := make([]compositeField, len(cols))
+	for i, c := range cols {
+		out[i] = compositeField{name: c.Name, typ: c.Type}
 	}
-	name := strings.ToLower(typ.Name)
-	if fs := cat.LookupCompositeTypeFields(name); len(fs) > 0 {
-		out := make([]compositeField, len(fs))
-		for i, f := range fs {
-			out[i] = compositeField{name: strings.ToLower(f.Name), typ: compositeFieldType(f.ColType)}
-		}
-		return out, true
-	}
-	if tbl, ok := cat.LookupTable(parser.ObjectName{Name: name}); ok && tbl != nil && tbl.View == nil {
-		out := make([]compositeField, 0, len(tbl.Columns))
-		for _, c := range tbl.Columns {
-			out = append(out, compositeField{name: strings.ToLower(c.Name), typ: c.Type})
-		}
-		return out, true
-	}
-	return nil, false
-}
-
-// compositeFieldType converts a CompositeField.ColType string (parser tokens
-// joined by spaces: "integer", "numeric ( 10 , 2 )", "text [ ]") into a
-// catalog type: the base name, single-spaced, plus the array flag.
-func compositeFieldType(colType string) catalog.Type {
-	s := strings.ToLower(strings.TrimSpace(colType))
-	isArray := false
-	if i := strings.IndexByte(s, '['); i >= 0 {
-		isArray = true
-		s = s[:i]
-	}
-	if i := strings.IndexByte(s, '('); i >= 0 {
-		s = s[:i]
-	}
-	// A schema-qualified field type ("public . tst_comp_basic_t", as the
-	// parser joins the tokens) names the type by its bare name for the
-	// lookups below — the sibling of the executor's
-	// compositeFieldBaseTypeName. Without it `((a).a).a` on a nested
-	// composite field was 42809 "… which is not a composite type"
-	// (subscription/t/002_types.pl, M0149-0046j).
-	if i := strings.LastIndexByte(s, '.'); i >= 0 {
-		s = s[i+1:]
-	}
-	return catalog.Type{Name: strings.Join(strings.Fields(s), " "), IsArray: isArray}
+	return out, ok
 }
 
 // typeNameWithArray spells t as a cast target name.

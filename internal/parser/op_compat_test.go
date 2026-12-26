@@ -28,7 +28,7 @@ func TestParseGrantObjectACL(t *testing.T) {
 			Privileges: []string{"USAGE"}, Objects: []ObjectName{name("", "w")}, Grantees: []string{"bar"}}},
 		{"GRANT SELECT(a), INSERT ON t TO bar", &ObjectACLChange{ObjClass: "table",
 			Privileges: []string{"INSERT"}, Objects: []ObjectName{name("", "t")}, Grantees: []string{"bar"}}},
-		{"GRANT SELECT(a) ON t TO bar", nil},
+		{"GRANT SELECT(a) ON t TO bar", &ObjectACLChange{ObjClass: "table", Objects: []ObjectName{name("", "t")}, Grantees: []string{"bar"}}},
 		{"GRANT TEMP ON DATABASE postgres TO PUBLIC", nil},
 		{"GRANT USAGE ON LANGUAGE sql TO bar", nil},
 		{"GRANT a TO b", nil},
@@ -83,32 +83,6 @@ func TestParseCreateOperatorArgTypes(t *testing.T) {
 	}
 	if ns.ArgTypes[1] != "int8" {
 		t.Errorf("ArgTypes[1] = %q, want %q", ns.ArgTypes[1], "int8")
-	}
-}
-
-func TestParseCreateRuleTableName(t *testing.T) {
-	sql := `CREATE RULE test_rule_exists AS ON INSERT TO test_exists
-    DO INSTEAD
-    INSERT INTO test_exists VALUES (1, 'x')`
-	stmts, err := Parse(sql)
-	if err != nil {
-		t.Fatalf("Parse error: %v", err)
-	}
-	if len(stmts) != 1 {
-		t.Fatalf("Expected 1 stmt, got %d", len(stmts))
-	}
-	ns, ok := stmts[0].(*CompatNoopStmt)
-	if !ok {
-		t.Fatalf("Expected *CompatNoopStmt, got %T", stmts[0])
-	}
-	if ns.ObjType != "rule" {
-		t.Errorf("ObjType = %q, want %q", ns.ObjType, "rule")
-	}
-	if ns.ObjName.Name != "test_rule_exists" {
-		t.Errorf("ObjName.Name = %q, want %q", ns.ObjName.Name, "test_rule_exists")
-	}
-	if ns.TableName.Name != "test_exists" {
-		t.Errorf("TableName.Name = %q, want %q", ns.TableName.Name, "test_exists")
 	}
 }
 
@@ -526,28 +500,35 @@ func TestParseAlterOperatorSetImmutableAttr(t *testing.T) {
 	}
 }
 
-// TestParseAlterOperatorOwnerToIsNoop verifies ALTER OPERATOR ... OWNER TO
-// still parses as the pre-existing no-op compat stub (goopg does not track
-// per-operator ownership changes at ALTER time), and ALTER OPERATOR
-// CLASS/FAMILY are unaffected by the new SET(...) branch.
-func TestParseAlterOperatorOwnerToIsNoop(t *testing.T) {
-	for _, sql := range []string{
-		`ALTER OPERATOR === (int4, int4) OWNER TO someone`,
-		`ALTER OPERATOR === (int4, int4) SET SCHEMA other`,
-		`ALTER OPERATOR CLASS int4_ops USING btree OWNER TO someone`,
-		`ALTER OPERATOR FAMILY int4_ops USING btree RENAME TO int4_ops2`,
+func TestParseAlterOperatorClass(t *testing.T) {
+	name := ObjectName{Schema: "s", Name: "o"}
+	for sql, want := range map[string]AlterOpClassStmt{
+		`ALTER OPERATOR CLASS s.o USING btree OWNER TO someone`:       {Kind: "operator class", Name: name, Method: "btree", NewOwner: "someone"},
+		`ALTER OPERATOR CLASS s.o USING hash OWNER TO CURRENT_USER`:   {Kind: "operator class", Name: name, Method: "hash", NewOwner: "current_user"},
+		`ALTER OPERATOR FAMILY s.o USING btree RENAME TO p`:           {Kind: "operator family", Name: name, Method: "btree", NewName: "p"},
+		`ALTER OPERATOR FAMILY s.o USING btree SET SCHEMA t`:          {Kind: "operator family", Name: name, Method: "btree", NewSchema: "t"},
+		`ALTER OPERATOR s.=== (int4, NONE) OWNER TO someone`: {Kind: "operator", Name: ObjectName{Schema: "s", Name: "==="}, ArgTypes: []string{"int4", ""}, NewOwner: "someone"},
+		`ALTER OPERATOR s.=== (int4, int4) SET SCHEMA other`: {Kind: "operator", Name: ObjectName{Schema: "s", Name: "==="}, ArgTypes: []string{"int4", "int4"}, NewSchema: "other"},
 	} {
 		stmts, err := Parse(sql)
 		if err != nil {
-			t.Fatalf("%q: Parse error: %v", sql, err)
+			t.Errorf("%s: %v", sql, err)
+			continue
 		}
-		// A bare *AlterTableStmt no-op stub (no Name) used to reach the
-		// executor's generic ALTER TABLE path, which tried to resolve the
-		// empty relation name and raised a spurious 42P01 instead of
-		// succeeding silently — CompatNoopStmt short-circuits before any
-		// lookup happens.
-		if _, ok := stmts[0].(*CompatNoopStmt); !ok {
-			t.Errorf("%q: Expected *CompatNoopStmt (no-op stub), got %T", sql, stmts[0])
+		got, ok := stmts[0].(*AlterOpClassStmt)
+		if !ok {
+			t.Errorf("%s: got %T", sql, stmts[0])
+			continue
+		}
+		got.pos = 0
+		got.Name.pos = 0
+		if !reflect.DeepEqual(*got, want) {
+			t.Errorf("%s: %+v, want %+v", sql, *got, want)
+		}
+	}
+	for _, sql := range []string{`ALTER OPERATOR CLASS o USING btree`, `ALTER OPERATOR FAMILY o USING btree OWNER someone`, `ALTER OPERATOR === (int4, int4) RENAME TO o`} {
+		if _, err := Parse(sql); err == nil {
+			t.Errorf("%s: no error", sql)
 		}
 	}
 }

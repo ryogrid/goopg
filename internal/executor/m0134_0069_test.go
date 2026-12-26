@@ -112,11 +112,8 @@ func TestDropTableUnqualifiedIgnoresOtherSchemaDependents(t *testing.T) {
 }
 
 // TestDropTableTempShadowIgnoresPermanentViewDependents verifies the exact
-// M0134-0069 sequence.sql scenario: a CREATE TEMP TABLE t1 shadows an
-// earlier-created PERMANENT table also named t1 in the same catalog map
-// slot (catalog.go key() drops Schema for both "public" and "pg_temp", so
-// both key identically as bare "t1" — see docs comment at the RESTRICT
-// scan in execDropTable). A permanent view depending on the permanent t1
+// M0134-0069 sequence.sql scenario: a CREATE TEMP TABLE t1 hides an
+// earlier-created PERMANENT table also named t1. A permanent view depending on the permanent t1
 // must not block DROP TABLE t1 when t1 currently resolves to the TEMP
 // table, because PostgreSQL forbids a non-temp view from ever referencing
 // a temp relation (so the permanent view can only be depending on the
@@ -124,6 +121,7 @@ func TestDropTableUnqualifiedIgnoresOtherSchemaDependents(t *testing.T) {
 func TestDropTableTempShadowIgnoresPermanentViewDependents(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
+	asTempSession(ctx, 42)
 
 	if err := runDDL(t, ctx, `CREATE TABLE t1 (num int, name text)`); err != nil {
 		t.Fatalf("create permanent t1: %v", err)

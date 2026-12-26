@@ -164,16 +164,12 @@ func twoTablesCatalog(t *testing.T) catalog.Catalog {
 //
 // M0069-0005 update: non-correlated IN-subquery is now unnested
 // to a SemiJoin at planning time, so the test exercises the flag
-// on a plan where the unnest is suppressed (multi-column
-// subquery — `(y, z) IN (...)` shape via two-column SELECT
-// suppresses the unnest because the SemiJoin currently only
-// supports single-key joins).
+// on a plan where the unnest is suppressed (under OR).
 func TestPlanInExpr_NonCorrelatedFlag(t *testing.T) {
 	cat := twoTablesCatalog(t)
-	// Two-column inner Output() forces the unnest to bail
-	// (isUnnestableNonCorrelatedIn requires len(Output)==1)
-	// so the InExpr survives in the plan with IsNonCorrelated=true.
-	sql := "SELECT x FROM t1 WHERE x IN (SELECT y, z FROM t2 WHERE z > 0)"
+	// Under OR it is not pulled up, so the InExpr survives in the plan with
+	// IsNonCorrelated=true.
+	sql := "SELECT x FROM t1 WHERE x = 5 OR x IN (SELECT y FROM t2 WHERE z > 0)"
 	node, err := Plan(parseOne(t, sql), cat)
 	if err != nil {
 		t.Fatal(err)

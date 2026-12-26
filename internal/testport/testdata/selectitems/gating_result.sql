@@ -1,0 +1,15 @@
+create table a (id int primary key, v int, w text); create table b (id int primary key, v int, w text);
+insert into a select i, i, i from generate_series(1, 2000) i; insert into b select i, i, i from generate_series(1, 2000) i;
+vacuum analyze a, b;
+explain (verbose, costs off) select w, id from a where current_user = session_user;
+explain (verbose, costs off) select w, id from a where current_user = session_user order by v, id;
+explain (verbose, costs off) select b.w, a.v, a.id from a join b on a.id = b.id and current_user = session_user;
+explain (verbose, costs off) select b.w, a.v, a.id from a join b on a.id = b.id and current_user = session_user order by a.id limit 5;
+explain (verbose, costs off) select a.v + 1, b.w from a left join b on a.id = b.id and current_user = session_user;
+explain (verbose, costs off) select w || 'x', v + id from a where current_user = session_user;
+explain (verbose, costs off) select v, count(*) from a where current_user = session_user group by v;
+explain (verbose, costs off) select sum(v), max(w) from a where current_user = session_user;
+explain (verbose, costs off) select v, count(*) from a group by v having current_user = session_user;
+explain (verbose, costs off) select w, v from a where current_user = session_user union all select w, id from b;
+explain (verbose, costs off) select w, row_number() over (order by v) from a where current_user = session_user;
+explain (verbose, costs off) select w, (select b.w from b where b.id = a.v and current_user = session_user) from a;

@@ -60,10 +60,19 @@ func TestPort_PostgresFdwUpstream(t *testing.T) {
 	t.Setenv("PGUSER", "postgres")
 
 	t.Run("loopback", func(t *testing.T) {
-		s := openFdwPsql(t, bin, startUpstreamGoopg(t, repo))
+		port := startUpstreamGoopg(t, repo)
+		s := openFdwPsql(t, bin, port)
 		got := make([]string, len(steps))
 		for i, st := range steps {
 			got[i] = s.run(st.sql)
+			if strings.Contains(st.sql, "closed IS NOT false") && !strings.Contains(got[i], "| t      |") {
+				// While the cgroup of the server is short of memory, Linux does
+				// not send the FIN of a closed socket whose last data is not
+				// acknowledged yet, but adds it to the retransmission
+				// (tcp_send_fin), 200 ms later. PostgreSQL has that too.
+				time.Sleep(time.Second)
+				got[i] = s.run(st.sql)
+			}
 		}
 		compareFdwUpstream(t, "testdata/fdwupstream/loopback.diff", steps, want, got)
 	})
@@ -147,8 +156,15 @@ func openFdwPsql(t *testing.T, bin, port string, options ...string) *fdwPsql {
 	if out, err := exec.Command(psql[0], append(psql[1:len(psql):len(psql)], setup...)...).CombinedOutput(); err != nil {
 		t.Fatalf("create the database: %v\n%s", err, out)
 	}
+	return attachFdwPsql(t, bin, port, fdwUpstreamDB, options...)
+}
+
+// attachFdwPsql is openFdwPsql for a database that exists.
+func attachFdwPsql(t *testing.T, bin, port, db string, options ...string) *fdwPsql {
+	t.Helper()
+	psql := []string{filepath.Join(bin, "psql"), "-X", "-q", "-h", "127.0.0.1", "-p", port, "-U", "postgres"}
 	// Line buffering keeps the results and the messages in order.
-	cmd := exec.Command("stdbuf", append(append([]string{"-oL"}, psql...), "-v", "HIDE_TABLEAM=on", "-v", "HIDE_TOAST_COMPRESSION=on", "-d", fdwUpstreamDB)...)
+	cmd := exec.Command("stdbuf", append(append([]string{"-oL"}, psql...), "-v", "HIDE_TABLEAM=on", "-v", "HIDE_TOAST_COMPRESSION=on", "-d", db)...)
 	opts := "-c intervalstyle=postgres_verbose"
 	for _, o := range options {
 		opts += " -c " + o
@@ -377,6 +393,7 @@ func compareFdwUpstream(t *testing.T, file string, steps []fdwUpstreamStep, want
 	if err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
+	listed, order = renumberFdwDiffs(listed, order, steps)
 	update := os.Getenv("GOOPG_FDW_UPSTREAM_UPDATE") != ""
 	var b strings.Builder
 	statements, lines := 0, 0
@@ -451,7 +468,7 @@ func sameFdwLines(a, b string) bool {
 	return slices.Equal(x, y)
 }
 
-type fdwListedDiff struct{ reasons, diff string }
+type fdwListedDiff struct{ reasons, sql, diff string }
 
 func fdwListedSQL(sql string) string { return "# " + strings.ReplaceAll(sql, "\n", "\n# ") }
 
@@ -472,13 +489,49 @@ func readFdwDiffs(file string) (map[int]fdwListedDiff, []int, error) {
 			return listed, nil, fmt.Errorf("%s: %q: %w", file, head, err)
 		}
 		diff := strings.Split(body, "\n")
+		var sql []string
 		for len(diff) > 0 && strings.HasPrefix(diff[0], "# ") {
+			sql = append(sql, diff[0][2:])
 			diff = diff[1:]
 		}
-		listed[n] = fdwListedDiff{reasons, strings.Join(diff, "\n")}
+		listed[n] = fdwListedDiff{reasons, strings.Join(sql, "\n"), strings.Join(diff, "\n")}
 		order = append(order, n)
 	}
 	return listed, order, nil
+}
+
+// renumberFdwDiffs moves the entries to the lines where their statements are
+// now, so that a script can grow. The nth of the same statements stays that.
+func renumberFdwDiffs(listed map[int]fdwListedDiff, order []int, steps []fdwUpstreamStep) (map[int]fdwListedDiff, []int) {
+	at := map[string][]int{}
+	for _, st := range steps {
+		at[st.sql] = append(at[st.sql], st.line)
+	}
+	taken := map[int]bool{}
+	place := func(sql string, line int) int {
+		best := -1
+		for _, l := range at[sql] {
+			if l == line {
+				return l
+			}
+		}
+		for _, l := range at[sql] {
+			if !taken[l] && (best < 0 || max(l-line, line-l) < max(best-line, line-best)) {
+				best = l
+			}
+		}
+		return best
+	}
+	moved, lines := map[int]fdwListedDiff{}, []int{}
+	for _, line := range order {
+		if to := place(listed[line].sql, line); to >= 0 && !taken[to] {
+			taken[to] = true
+			moved[to], lines = listed[line], append(lines, to)
+			continue
+		}
+		moved[-line], lines = listed[line], append(lines, -line)
+	}
+	return moved, lines
 }
 
 // fdwLineDiff is a line diff with all common lines.
@@ -520,17 +573,10 @@ var fdwUpstreamReasons = map[string]string{
 	// Answers other than plans.
 	"order":      "the same rows in another order, for which the query does not ask",
 	"textsearch": "goopg has no text search functions, so to_tsvector is an error or cannot be sent",
-	"opclass":    "goopg cannot sort by an operator of a user-defined operator class (0A000)",
 	"wholerow":   "goopg fetches a whole row as its columns, so the error names the column",
-	"typeschema": "goopg's parse analysis knows a type by its name only and cannot print its schema",
-	"exclusion":  "goopg has no constraint_exclusion for plain tables",
-	"ddl":        "goopg's DDL is seen by other sessions before it commits: the remote session already misses the type that the transaction has dropped",
-	"cteorder":   "goopg runs a data-modifying WITH to its end before the main statement",
-	"activity":   "goopg has no pg_stat_get_activity() in FROM",
 
 	// Lines of plans that say the same in another way.
 	"output":  "goopg's nodes pass on the rows of their inputs, so Output lists those columns and not PostgreSQL's target list, with its order, expressions, whole rows and row marks",
-	"unique":  "goopg does not print Inner Unique",
 	"names":   "goopg names a column of a subquery or an inherited table, a parameter or an implicit cast differently in a condition or key",
 	"rtindex": "the numbers in r1 and s1 follow goopg's range table",
 	"catalog": "goopg shows a scan of a system catalog that it makes up in memory as Result",
@@ -545,18 +591,28 @@ var fdwUpstreamReasons = map[string]string{
 	// Plans of another shape with the same result.
 	"join":          "goopg chooses another join order or method, or joins a subquery, semijoin or cross join locally",
 	"sort":          "goopg sorts elsewhere: it does not push the order of a join of subqueries or with HAVING, sends a sort key more, or takes the order of a scan where PostgreSQL sorts",
-	"mergeappend":   "goopg sorts the result of UNION ALL and does not merge sorted inputs",
-	"param":         "goopg has no parameter of an outer relation in a foreign join or below an outer join, and so no Memoize there",
+	"param":         "goopg does not pull up a LATERAL subquery below an outer join, nor push the condition above it into it",
 	"group":         "goopg's costs prefer sorted grouping where PostgreSQL's prefer hashing, or the other way",
 	"aggregate":     "goopg does not push ordered-set and VARIADIC aggregates or expressions over aggregates; it pushes the parts",
-	"agglevel":      "an aggregate of the outer query inside a subquery is computed locally and shown without the subquery",
 	"limit":         "goopg does not push LIMIT over this semijoin",
 	"lock":          "goopg locks the rows of a local table below the join",
 	"epq":           "goopg has no local join plan below a foreign join for rechecks in UPDATE and DELETE, nor where the foreign join answers the whole locking query (design 06 §7)",
-	"subquery":      "goopg shows no Subquery Scan here",
+	"subquery":      "goopg shows no Subquery Scan here, or does not pull up a subquery below an outer join",
 	"dmljoin":       "goopg does not send a DELETE whose USING has an outer join as one statement",
 	"cte":           "goopg shows a data-modifying WITH as a node of its own",
 	"inherit":       "goopg plans an UPDATE or DELETE of an inheritance tree for every member, and PostgreSQL one join with an Append",
-	"partitionwise": "goopg has no partitionwise join or aggregation for foreign partitions",
-	"prune":         "goopg does not exclude partitions by < and has no pruning at run time",
+	"partitionwise": "goopg has no partitionwise aggregation",
+	"decided": "left as it is: another member of an equivalence class is named, paths of equal cost are taken in another order, or the join for rechecks has another shape; the rows and the traffic are the same",
+
+	// Partitioned tables (TestPort_PostgresFdwSharding).
+	"single":    "goopg plans the only partition that is left like a plain foreign table, so it also sends the LIMIT or the aggregate; PostgreSQL's upper relations belong to the parent",
+	"prune":     "goopg prunes with a function of constants when the execution starts, and does not prune a generic UPDATE",
+	"initplan":  "goopg shows an InitPlan at the first node that uses it, and sends max() where PostgreSQL reads the last row in order",
+	"async":     "goopg's scans below an UPDATE or DELETE are not asynchronous",
+	"estimate":  "goopg as the remote server estimates other costs with use_remote_estimate, so PostgreSQL chooses another plan",
+	"traffic":   "the same statements arrive at the shard in another order, or a scan that starts again has a new cursor number",
+	"route":      "goopg refuses to move a row to a foreign partition that the UPDATE changes too before it runs the BEFORE DELETE trigger, whose message is missing",
+	"multirange": "goopg has no multirange functions",
+	"transition": "goopg refuses a statement trigger with REFERENCING, so its rows are missing here and later",
+	"context":    "goopg does not name the PL/pgSQL statement in the CONTEXT of this error",
 }

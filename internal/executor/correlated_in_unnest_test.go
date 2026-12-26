@@ -49,10 +49,7 @@ func TestCorrelatedIn_OperandMismatchNotCorrelationColumn(t *testing.T) {
 
 // TestCorrelatedIn_SelfReferencingStillUnnests is the companion
 // positive case: when the subquery correlates on and selects the
-// SAME column as the IN operand, the fast unnest path remains
-// available (and correct) — this is the one shape
-// correlatedInOperandSafeToUnnest (internal/planner/unnest.go)
-// admits.
+// SAME column as the IN operand, it is a semi join too.
 func TestCorrelatedIn_SelfReferencingStillUnnests(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()

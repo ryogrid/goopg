@@ -13,7 +13,11 @@ func runSQL(t *testing.T, ctx *Context, sql string) []Row {
 	// pins es_output_cid so cmin/cmax stamps carry the current command id.
 	ctx.CommandCounterIncrement()
 	ctx.CmdID = ctx.GetCurrentCommandId(true)
-	op, err := Build(planOne(t, sql, ctx.Catalog))
+	cat := ctx.Catalog
+	if ctx.GetSetting != nil {
+		cat = ctxPlanCatalog(ctx) // literals are read under the settings
+	}
+	op, err := Build(planOne(t, sql, cat))
 	if err != nil {
 		t.Fatalf("Build(%q): %v", sql, err)
 	}

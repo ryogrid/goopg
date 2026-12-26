@@ -19,18 +19,6 @@ func (o *ddlOp) execRoleMembershipChange(rc *parser.RoleMembershipChange) error 
 	if !ok {
 		return nil
 	}
-	resolveRole := func(name string) (uint32, error) {
-		// A role-membership grantee/grantor has no PUBLIC special case —
-		// unlike an object-privilege ACL, PostgreSQL rejects PUBLIC here
-		// with the SAME "role does not exist" error as any other unknown
-		// name (get_rolespec_oid, acl.c), which RoleOID's plain lookup
-		// already produces since "public" is never registered as a role.
-		oid, ok := im.RoleOID(name)
-		if !ok {
-			return 0, &ExecError{Code: "42704", Message: fmt.Sprintf("role %q does not exist", name)}
-		}
-		return oid, nil
-	}
 	// currentUserID is check_role_membership_authorization's currentUserId
 	// (user.c: GetUserId(), captured once before any GRANTED BY override) —
 	// the actual invoking session role whose OWN privileges gate whether
@@ -49,7 +37,7 @@ func (o *ddlOp) execRoleMembershipChange(rc *parser.RoleMembershipChange) error 
 	explicitGrantorOid := uint32(0)
 	haveExplicitGrantor := rc.GrantedBy != ""
 	if haveExplicitGrantor {
-		oid, err := resolveRole(rc.GrantedBy)
+		oid, err := resolveMemberRole(im, rc.GrantedBy)
 		if err != nil {
 			return err
 		}
@@ -57,101 +45,209 @@ func (o *ddlOp) execRoleMembershipChange(rc *parser.RoleMembershipChange) error 
 	}
 	if rc.Revoke {
 		for _, roleName := range rc.Roles {
-			roleOid, err := resolveRole(roleName)
+			roleOid, err := resolveMemberRole(im, roleName)
 			if err != nil {
 				return err
 			}
 			if err := o.checkRoleMembershipAuthorization(im, currentUserID, roleOid, roleName, false); err != nil {
 				return err
 			}
-			grantorOid, err := o.checkRoleGrantor(im, currentUserID, roleOid, roleName, explicitGrantorOid, haveExplicitGrantor, false)
-			if err != nil {
+			if err := o.revokeRoleFrom(im, currentUserID, roleOid, roleName, explicitGrantorOid, haveExplicitGrantor, rc.Grantees, rc.RevokeOption, rc.Cascade); err != nil {
 				return err
-			}
-			for _, memberName := range rc.Grantees {
-				memberOid, err := resolveRole(memberName)
-				if err != nil {
-					return err
-				}
-				// A whole-row revoke ("") or `ADMIN OPTION FOR` ("admin")
-				// can cascade to grants memberOid itself made (as grantor)
-				// using the ADMIN OPTION being taken away; INHERIT/SET
-				// OPTION FOR never cascade (plan_single_revoke, user.c).
-				if rc.RevokeOption == "" || rc.RevokeOption == "admin" {
-					deps, blocked := im.RevokeRoleMembershipCascadeSet(roleOid, memberOid, grantorOid, rc.Cascade)
-					if blocked {
-						return &ExecError{Code: "2BP01", Message: "dependent privileges exist",
-							Hint: "Use CASCADE to revoke them too."}
-					}
-					for _, dep := range deps {
-						im.RevokeRoleMembership(roleOid, dep.MemberOID, dep.GrantorOID, "")
-						// B4.3: re-sync the pg_auth_members heap row (replaces kind 80).
-						if err := syncAuthMemberRow(o.ctx, im, roleOid, dep.MemberOID, dep.GrantorOID); err != nil {
-							return err
-						}
-					}
-				}
-				im.RevokeRoleMembership(roleOid, memberOid, grantorOid, rc.RevokeOption)
-				// B4.3: re-sync the pg_auth_members heap row (replaces kind 80).
-				if err := syncAuthMemberRow(o.ctx, im, roleOid, memberOid, grantorOid); err != nil {
-					return err
-				}
 			}
 		}
 		return nil
 	}
 	for _, roleName := range rc.Roles {
-		roleOid, err := resolveRole(roleName)
+		roleOid, err := resolveMemberRole(im, roleName)
 		if err != nil {
 			return err
 		}
 		if err := o.checkRoleMembershipAuthorization(im, currentUserID, roleOid, roleName, true); err != nil {
 			return err
 		}
-		grantorOid, err := o.checkRoleGrantor(im, currentUserID, roleOid, roleName, explicitGrantorOid, haveExplicitGrantor, true)
+		if err := o.grantRoleTo(im, currentUserID, roleOid, roleName, explicitGrantorOid, haveExplicitGrantor, rc.Grantees, rc.AdminOption, rc.InheritOption, rc.SetOption); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// resolveMemberRole is get_rolespec_oid for a role-membership statement:
+// PUBLIC is no role here, and RoleOID never knows it.
+func resolveMemberRole(im *catalog.InMemory, name string) (uint32, error) {
+	oid, ok := im.RoleOID(name)
+	if !ok {
+		return 0, &ExecError{Code: "42704", Message: fmt.Sprintf("role %q does not exist", name)}
+	}
+	return oid, nil
+}
+
+// grantRoleTo is AddRoleMems (commands/user.c) for one role.
+func (o *ddlOp) grantRoleTo(im *catalog.InMemory, currentUserID, roleOid uint32, roleName string, explicitGrantorOid uint32, haveExplicitGrantor bool, members []string, admin, inherit, set *bool) error {
+	grantorOid, err := o.checkRoleGrantor(im, currentUserID, roleOid, roleName, explicitGrantorOid, haveExplicitGrantor, true)
+	if err != nil {
+		return err
+	}
+	memberOids := make([]uint32, 0, len(members))
+	for _, memberName := range members {
+		memberOid, err := resolveMemberRole(im, memberName)
 		if err != nil {
 			return err
 		}
-		memberOids := make([]uint32, 0, len(rc.Grantees))
-		for _, memberName := range rc.Grantees {
-			memberOid, err := resolveRole(memberName)
-			if err != nil {
-				return err
-			}
-			// Reject a membership that would create a role-member cycle
-			// (including the trivial self-grant): roleOid must not already
-			// be a (transitive) member of memberOid, mirroring
-			// is_member_of_role_nosuper's check in AddRoleMems (user.c).
-			if im.RoleIsMemberOf(roleOid, memberOid) {
-				return &ExecError{Code: "0LP01", Message: fmt.Sprintf(
-					"role %q is a member of role %q", roleName, memberName)}
-			}
-			memberOids = append(memberOids, memberOid)
+		if memberOid == catalog.RoleOIDPgDatabaseOwner {
+			return &ExecError{Code: "0A000", Message: fmt.Sprintf("role %q cannot be a member of any role", memberName)}
 		}
+		// Reject a membership that would create a role-member cycle
+		// (including the trivial self-grant): roleOid must not already
+		// be a (transitive) member of memberOid, mirroring
+		// is_member_of_role_nosuper's check in AddRoleMems (user.c).
+		if im.RoleIsMemberOf(roleOid, memberOid) {
+			return &ExecError{Code: "0LP01", Message: fmt.Sprintf(
+				"role %q is a member of role %q", roleName, memberName)}
+		}
+		memberOids = append(memberOids, memberOid)
+	}
 
-		// Reject a WITH ADMIN TRUE grant that would create a member-grantor
-		// loop (AddRoleMems, user.c ~1751): a DIFFERENT circularity than the
-		// role-member check above — this one is about the ADMIN OPTION grant
-		// chain, checked once for the whole grantee batch, before any of
-		// this roleOid's grants are applied (matching AddRoleMems' ordering:
-		// per-member sanity checks, then one whole-batch admin check, then
-		// the catalog update loop). The bootstrap superuser can never be on
-		// either side of a circular grant.
-		if rc.AdminOption != nil && *rc.AdminOption && grantorOid != catalog.BootstrapSuperuserOID {
-			if im.GrantRoleWouldCreateGrantorCycle(roleOid, memberOids, grantorOid) {
-				return &ExecError{Code: "0LP01", Message: "ADMIN option cannot be granted back to your own grantor"}
+	// Reject a WITH ADMIN TRUE grant that would create a member-grantor
+	// loop (AddRoleMems, user.c ~1751): a DIFFERENT circularity than the
+	// role-member check above — this one is about the ADMIN OPTION grant
+	// chain, checked once for the whole grantee batch, before any of
+	// this roleOid's grants are applied (matching AddRoleMems' ordering:
+	// per-member sanity checks, then one whole-batch admin check, then
+	// the catalog update loop). The bootstrap superuser can never be on
+	// either side of a circular grant.
+	if admin != nil && *admin && grantorOid != catalog.BootstrapSuperuserOID {
+		if im.GrantRoleWouldCreateGrantorCycle(roleOid, memberOids, grantorOid) {
+			return &ExecError{Code: "0LP01", Message: "ADMIN option cannot be granted back to your own grantor"}
+		}
+	}
+
+	for _, memberOid := range memberOids {
+		im.GrantRoleMembership(roleOid, memberOid, grantorOid, admin, inherit, set)
+		// B4.3: journal the pg_auth_members heap row (replaces kind 79).
+		if err := syncAuthMemberRow(o.ctx, im, roleOid, memberOid, grantorOid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// revokeRoleFrom is DelRoleMems (commands/user.c) for one role.
+func (o *ddlOp) revokeRoleFrom(im *catalog.InMemory, currentUserID, roleOid uint32, roleName string, explicitGrantorOid uint32, haveExplicitGrantor bool, members []string, option string, cascade bool) error {
+	grantorOid, err := o.checkRoleGrantor(im, currentUserID, roleOid, roleName, explicitGrantorOid, haveExplicitGrantor, false)
+	if err != nil {
+		return err
+	}
+	for _, memberName := range members {
+		memberOid, err := resolveMemberRole(im, memberName)
+		if err != nil {
+			return err
+		}
+		// A whole-row revoke ("") or `ADMIN OPTION FOR` ("admin")
+		// can cascade to grants memberOid itself made (as grantor)
+		// using the ADMIN OPTION being taken away; INHERIT/SET
+		// OPTION FOR never cascade (plan_single_revoke, user.c).
+		if option == "" || option == "admin" {
+			deps, blocked := im.RevokeRoleMembershipCascadeSet(roleOid, memberOid, grantorOid, cascade)
+			if blocked {
+				return &ExecError{Code: "2BP01", Message: "dependent privileges exist",
+					Hint: "Use CASCADE to revoke them too."}
+			}
+			for _, dep := range deps {
+				im.RevokeRoleMembership(roleOid, dep.MemberOID, dep.GrantorOID, "")
+				// B4.3: re-sync the pg_auth_members heap row (replaces kind 80).
+				if err := syncAuthMemberRow(o.ctx, im, roleOid, dep.MemberOID, dep.GrantorOID); err != nil {
+					return err
+				}
 			}
 		}
+		im.RevokeRoleMembership(roleOid, memberOid, grantorOid, option)
+		// B4.3: re-sync the pg_auth_members heap row (replaces kind 80).
+		if err := syncAuthMemberRow(o.ctx, im, roleOid, memberOid, grantorOid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-		for _, memberOid := range memberOids {
-			im.GrantRoleMembership(roleOid, memberOid, grantorOid, rc.AdminOption, rc.InheritOption, rc.SetOption)
-			// B4.3: journal the pg_auth_members heap row (replaces kind 79).
-			if err := syncAuthMemberRow(o.ctx, im, roleOid, memberOid, grantorOid); err != nil {
+// NewRoleMemberships are the memberships CREATE ROLE makes along with a role.
+type NewRoleMemberships struct {
+	Role               string
+	Creator            uint32
+	CreatorName        string
+	CreatorIsSuperuser bool
+	SelfInherit        bool // createrole_self_grant
+	SelfSet            bool
+	AddTo              []string // IN ROLE
+	Members, Admins    []string // ROLE, ADMIN
+}
+
+// CreateRoleMemberships ports the second half of CreateRole (commands/user.c).
+func CreateRoleMemberships(ctx *Context, m NewRoleMemberships) error {
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	o := &ddlOp{ctx: ctx}
+	roleOid, err := resolveMemberRole(im, m.Role)
+	if err != nil {
+		return err
+	}
+	yes, no := true, false
+	for _, name := range m.AddTo {
+		oid, err := resolveMemberRole(im, name)
+		if err != nil {
+			return err
+		}
+		if err := o.checkRoleMembershipAuthorization(im, m.Creator, oid, name, true); err != nil {
+			return err
+		}
+		if err := o.grantRoleTo(im, m.Creator, oid, name, 0, false, []string{m.Role}, nil, nil, nil); err != nil {
+			return err
+		}
+	}
+	// A CREATEROLE user administers the roles it creates. The bootstrap
+	// superuser is the grantor, so the creator cannot revoke that.
+	if !m.CreatorIsSuperuser {
+		self := []string{m.CreatorName}
+		if err := o.grantRoleTo(im, catalog.BootstrapSuperuserOID, roleOid, m.Role, catalog.BootstrapSuperuserOID, true, self, &yes, &no, &no); err != nil {
+			return err
+		}
+		if m.SelfInherit || m.SelfSet {
+			if err := o.grantRoleTo(im, m.Creator, roleOid, m.Role, m.Creator, true, self, &no, &m.SelfInherit, &m.SelfSet); err != nil {
 				return err
 			}
 		}
 	}
+	// No permission check here: who may create the role may add any member.
+	if len(m.Members) > 0 {
+		if err := o.grantRoleTo(im, m.Creator, roleOid, m.Role, 0, false, m.Members, nil, nil, nil); err != nil {
+			return err
+		}
+	}
+	if len(m.Admins) > 0 {
+		return o.grantRoleTo(im, m.Creator, roleOid, m.Role, 0, false, m.Admins, &yes, nil, nil)
+	}
 	return nil
+}
+
+// AlterRoleMembers adds or drops members for ALTER GROUP and ALTER ROLE ...
+// USER; the caller has checked ADMIN OPTION.
+func AlterRoleMembers(ctx *Context, role string, currentUserID uint32, members []string, drop bool) error {
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	o := &ddlOp{ctx: ctx}
+	roleOid, err := resolveMemberRole(im, role)
+	if err != nil {
+		return err
+	}
+	if drop {
+		return o.revokeRoleFrom(im, currentUserID, roleOid, role, 0, false, members, "", false)
+	}
+	return o.grantRoleTo(im, currentUserID, roleOid, role, 0, false, members, nil, nil, nil)
 }
 
 // checkRoleMembershipAuthorization ports check_role_membership_authorization

@@ -384,7 +384,7 @@ func scanExtDataHeap(t *testing.T, ctx *Context) []Row {
 
 func TestExtStatsAnalyzeWritesDataRow(t *testing.T) {
 	ctx, tbl, obj := seedExtStatsFixture(t, []string{"ndistinct", "dependencies"}, nil)
-	if _, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, upstreamDefaultStatsTarget,
+	if _, _, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, upstreamDefaultStatsTarget,
 		rand.New(rand.NewSource(42)), ctx.MultiXact, ctx); err != nil {
 		t.Fatalf("analyzeRelationWith: %v", err)
 	}
@@ -441,7 +441,7 @@ func TestExtStatsAnalyzeWritesDataRow(t *testing.T) {
 func TestExtStatsTargetZeroSkipsWrite(t *testing.T) {
 	zero := 0
 	ctx, tbl, _ := seedExtStatsFixture(t, nil, &zero)
-	if _, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, upstreamDefaultStatsTarget,
+	if _, _, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, upstreamDefaultStatsTarget,
 		rand.New(rand.NewSource(42)), ctx.MultiXact, ctx); err != nil {
 		t.Fatalf("analyzeRelationWith: %v", err)
 	}
@@ -456,7 +456,7 @@ func TestExtStatsNoObjectWritesNothing(t *testing.T) {
 	ctx, tbl, _ := seedExtStatsFixture(t, nil, nil)
 	im := ctx.Catalog.(*catalog.InMemory)
 	im.DropStatistics("s_ab", "public")
-	if _, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, upstreamDefaultStatsTarget,
+	if _, _, err := analyzeRelationWith(ctx.Pool, ctx.TxnMgr, ctx.Catalog, tbl, upstreamDefaultStatsTarget,
 		rand.New(rand.NewSource(42)), ctx.MultiXact, ctx); err != nil {
 		t.Fatalf("analyzeRelationWith: %v", err)
 	}

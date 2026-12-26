@@ -1,6 +1,11 @@
 package optimizer
 
 import (
+	"math"
+	"strconv"
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -81,49 +86,6 @@ type limitEstimates struct {
 	offset int64
 }
 
-// preprocessLimit is `preprocess_limit` (planner.c:2577): fold the query's
-// LIMIT/OFFSET into the caller's tuple fraction.
-//
-// `lim` is the `*Limit` node above the join — goopg's already-resolved form of
-// upstream's `parse->limitCount` / `parse->limitOffset`. A nil node means no
-// LIMIT clause at all, which upstream expresses by not calling this function
-// (its first line asserts one of the two is present), so the fraction passes
-// through untouched.
-//
-// `tupleFraction` is what the CALLER already wanted, and it is not always 0:
-// upstream's `standard_planner` starts from `cursor_tuple_fraction` for a
-// declared cursor (planner.c:401), and a subquery inherits a fraction from the
-// query above it. goopg has no such caller yet — every call site passes 0 —
-// but the merge logic below is upstream's whole function precisely because the
-// caller-supplied case is what the arms are about, and reconstructing them
-// later from a simplified version is how the "use the smaller of the two"
-// asymmetries get lost.
-// limitBoundMovable reports whether a resolved LIMIT/OFFSET bound may be
-// planned above DISTINCT (R83): only position-independent bounds move.
-// Anything row- or scope-dependent (or of unexamined shape) keeps today's
-// order — the decline is fail-closed.
-//
-// M0137-0010 (02-open-problems.md C1): a *ParamRef (extended-protocol
-// bound parameter, e.g. `LIMIT $1`) is exactly as position-independent as
-// an *IntegerConst for this purpose — it is evaluated once per statement
-// execution and never varies per row or by outer scope, the same
-// property the IntegerConst-only guard was written to require. Leaving
-// it on the old order was never a correctness necessity, just an
-// unextended allowlist ("every corpus LIMIT is a plain integer literal");
-// R83's synthetic 150×'a'+50×'b' DISTINCT+LIMIT probe reproduces the
-// truncation bug for `LIMIT $1(=100)` exactly as it did for `LIMIT 100`
-// before this fix (TestDistinctLimitAppliesAboveDistinct_ParamRef).
-func limitBoundMovable(e Expr) bool {
-	if e == nil {
-		return true
-	}
-	if _, ok := e.(*IntegerConst); ok {
-		return true
-	}
-	_, ok := e.(*ParamRef)
-	return ok
-}
-
 // limitNeeded is PG's limit_needed (planner.c): a Limit node is planned only
 // when LIMIT is non-constant or a non-null constant, or OFFSET is non-constant
 // or a non-null constant other than 0 (M0146-0110). `OFFSET 0` with no LIMIT
@@ -158,6 +120,19 @@ func unwrapLimitConst(e Expr) Expr {
 	}
 }
 
+// preprocessLimit is `preprocess_limit` (planner.c:2577): fold the query's
+// LIMIT/OFFSET into the caller's tuple fraction.
+//
+// `lim` is the `*Limit` node above the join — goopg's already-resolved form of
+// upstream's `parse->limitCount` / `parse->limitOffset`. A nil node means no
+// LIMIT clause at all, which upstream expresses by not calling this function
+// (its first line asserts one of the two is present), so the fraction passes
+// through untouched.
+//
+// `tupleFraction` is what the CALLER already wanted, and it is not always 0:
+// upstream's `standard_planner` starts from `cursor_tuple_fraction` for a
+// declared cursor (planner.c:401), and a subquery inherits a fraction from the
+// query above it, which goopg does not do.
 func preprocessLimit(lim *Limit, tupleFraction float64) (float64, limitEstimates) {
 	est := limitEstimates{}
 	if lim == nil {
@@ -250,21 +225,21 @@ func preprocessLimit(lim *Limit, tupleFraction float64) (float64, limitEstimates
 // it be 0 would read as "no clause"), while a negative OFFSET is treated as
 // absent, which is also what the executor does with it.
 //
-// goopg reads the resolved expression directly where upstream calls
-// `estimate_expression_value`, which additionally CONST-FOLDS: `LIMIT 5 + 5`
-// and a bound `LIMIT $1` are constants to PG and are the 10% punt here (ledger
-// row 2026-08-05).
+// limitConstant is the part of `estimate_expression_value` that clauses need:
+// `LIMIT 5 + 5` and postgres_fdw's `LIMIT 10::bigint` are constants. A bound
+// `LIMIT $1` is one to PG as well, and the 10% punt here (ledger row
+// 2026-08-05).
 func limitClauseEstimate(e Expr, isCount bool) int64 {
 	if e == nil {
 		return 0
 	}
-	if _, isNull := e.(*NullConst); isNull {
-		// LIMIT ALL, and a null OFFSET, which the executor also ignores.
-		return 0
-	}
-	v, ok := constInt(e)
+	v, isNull, ok := limitConstant(e)
 	if !ok {
 		return -1
+	}
+	if isNull {
+		// LIMIT ALL, and a null OFFSET, which the executor also ignores.
+		return 0
 	}
 	if isCount {
 		if v <= 0 {
@@ -276,6 +251,42 @@ func limitClauseEstimate(e Expr, isCount bool) int64 {
 		return 0
 	}
 	return v
+}
+
+// limitConstant is the value of a clause that has only constants in it.
+func limitConstant(e Expr) (v int64, isNull, ok bool) {
+	e = FoldConstants(e)
+	if v, ok := constInt(e); ok {
+		return v, false, true
+	}
+	if _, null := e.(*NullConst); null {
+		return 0, true, true
+	}
+	cast, isCast := e.(*CastExpr)
+	if !isCast || !limitNumberType(cast.TargetType) {
+		return 0, false, false
+	}
+	var text string
+	if c, isNum := cast.Operand.(*NumericConst); isNum {
+		text = c.Value
+	} else if c, isString := cast.Operand.(*StringConst); isString {
+		text = c.Value
+	} else {
+		return limitConstant(cast.Operand)
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil || math.Abs(f) >= math.MaxInt64 {
+		return 0, false, false
+	}
+	return int64(math.Round(f)), false, true
+}
+
+func limitNumberType(name string) bool {
+	switch commonTypeCanonical(name) {
+	case "int2", "int4", "int8", "numeric", "float4", "float8":
+		return true
+	}
+	return false
 }
 
 // limitTuplesFromEstimates is the absolute half of `preprocess_limit`'s
@@ -313,43 +324,16 @@ func limitTuplesFromEstimates(count, offset int64, withTies bool) float64 {
 // limitTuplesForOrderedSort resolves the statement's LIMIT/OFFSET against
 // the FROM-clause context and returns the `limit_tuples` bound C-13b hands
 // the ORDERED upper rel, or -1. Resolution here mirrors the `*Limit` build
-// below (same `resolveExpr`, same `limitClauseEstimate` states: 0 absent,
-// positive estimate, -1 present-but-not-constant); on a resolution error it
-// returns -1 and the later build raises the error itself.
-func limitTuplesForOrderedSort(s *parser.SelectStmt, ctx *resolveContext) float64 {
-	if s == nil || s.WithTies {
+// below (same `limitClauseEstimate` states: 0 absent, positive estimate, -1
+// present-but-not-constant); on a resolution error it returns -1 and the later
+// build raises the error itself.
+func limitTuplesForOrderedSort(s *parser.SelectStmt, cat catalog.Catalog) float64 {
+	if s == nil || s.WithTies || len(s.DistinctOn) > 0 {
 		return -1
 	}
-	var count, offset int64
-	if s.Limit != nil {
-		count = limitBoundClause(s.Limit, ctx, true)
-	}
-	if s.Offset != nil {
-		offset = limitBoundClause(s.Offset, ctx, false)
-	}
+	count := limitClauseEstimate(limitParseConst(s.Limit, cat), true)
+	offset := limitClauseEstimate(limitParseConst(s.Offset, cat), false)
 	return limitTuplesFromEstimates(count, offset, false)
-}
-
-// limitBoundClause estimates one LIMIT/OFFSET clause for the bound. Only
-// bare literals (`*parser.IntegerConst`, `*parser.NullConst`) are resolved:
-// they resolve without touching subqueries or CTE references, while
-// anything else — a `LIMIT (SELECT …)`, a parameter, a column — would plan
-// or probe real work only to be discarded here (the `*Limit` build resolves
-// it again below). Skipping resolution is outcome-identical: goopg does not
-// const-fold LIMIT expressions (ledger 2026-08-05) and `constInt` accepts
-// only `*IntegerConst`, so every non-literal estimates as present-but-not-
-// constant (-1) through the resolver too.
-func limitBoundClause(e parser.Expr, ctx *resolveContext, isCount bool) int64 {
-	switch e.(type) {
-	case *parser.IntegerConst, *parser.NullConst:
-		r, err := resolveExpr(e, ctx)
-		if err != nil {
-			return -1
-		}
-		return limitClauseEstimate(r, isCount)
-	default:
-		return -1
-	}
 }
 
 // compareFractionalPathCosts is `compare_fractional_path_costs`

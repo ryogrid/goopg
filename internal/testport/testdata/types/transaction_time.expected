@@ -1,0 +1,175 @@
+-- now() is the start of the transaction, statement_timestamp() that of the message
+begin; create temp table x as select now() a; select pg_sleep(0.01); select now() = a, current_timestamp = a, localtimestamp = a::timestamp, statement_timestamp() > a from x; select pg_sleep(0.01)\; select now() = a from x; prepare p as select now() = a from x; execute p; commit;
+BEGIN
+SELECT 1
+ pg_sleep 
+----------
+ 
+(1 row)
+
+ ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------
+ t        | t        | t        | t
+(1 row)
+
+ pg_sleep 
+----------
+ 
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+PREPARE
+ ?column? 
+----------
+ t
+(1 row)
+
+COMMIT
+select now() > a from x; insert into x select now()\; select pg_sleep(0.01)\; select count(distinct a), bool_or(a=now()) from x; 
+ ?column? 
+----------
+ t
+(1 row)
+
+INSERT 0 1
+ pg_sleep 
+----------
+ 
+(1 row)
+
+ count | bool_or 
+-------+---------
+     2 | t
+(1 row)
+
+begin; select pg_sleep(0.01); select statement_timestamp() > now(), transaction_timestamp() = now(); commit;
+BEGIN
+ pg_sleep 
+----------
+ 
+(1 row)
+
+ ?column? | ?column? 
+----------+----------
+ t        | t
+(1 row)
+
+COMMIT
+select statement_timestamp() = now()\; select pg_sleep(0.01)\; select statement_timestamp() > now(), clock_timestamp() > statement_timestamp();
+ ?column? 
+----------
+ t
+(1 row)
+
+ pg_sleep 
+----------
+ 
+(1 row)
+
+ ?column? | ?column? 
+----------+----------
+ f        | t
+(1 row)
+
+do $$ begin perform pg_sleep(0.01); raise notice '%', statement_timestamp() = now(); commit; raise notice '% %', statement_timestamp() < now(), now() < clock_timestamp(); end $$;
+NOTICE:  t
+NOTICE:  t t
+DO
+create procedure sd() language plpgsql security definer as $$ begin commit; end $$; call sd(); 
+CREATE PROCEDURE
+ERROR:  invalid transaction termination
+CONTEXT:  PL/pgSQL function sd() line 1 at COMMIT
+create procedure cf() language plpgsql set work_mem = '1MB' as $$ begin commit; end $$; call cf(); 
+CREATE PROCEDURE
+ERROR:  invalid transaction termination
+CONTEXT:  PL/pgSQL function cf() line 1 at COMMIT
+create function st() returns bool language sql stable as $$ select statement_timestamp() > now() $$;
+CREATE FUNCTION
+begin; select pg_sleep(0.01); select st(); prepare x as select statement_timestamp() > now(); execute x; create view v as select statement_timestamp() > now() as b; select * from v; rollback;
+BEGIN
+ pg_sleep 
+----------
+ 
+(1 row)
+
+ st 
+----
+ t
+(1 row)
+
+PREPARE
+ ?column? 
+----------
+ t
+(1 row)
+
+CREATE VIEW
+ b 
+---
+ t
+(1 row)
+
+ROLLBACK
+drop function st; drop procedure sd, cf;
+DROP FUNCTION
+DROP PROCEDURE
+drop table x;
+DROP TABLE
+begin; create temp table y as select now() a; select pg_sleep(0.01); commit and chain; select now() > a, now() = statement_timestamp() from y; select pg_sleep(0.01); select now() < statement_timestamp(), now() < timeofday()::timestamptz; commit\; select now() = statement_timestamp();
+BEGIN
+SELECT 1
+ pg_sleep 
+----------
+ 
+(1 row)
+
+COMMIT
+ ?column? | ?column? 
+----------+----------
+ t        | f
+(1 row)
+
+ pg_sleep 
+----------
+ 
+(1 row)
+
+ ?column? | ?column? 
+----------+----------
+ t        | t
+(1 row)
+
+COMMIT
+ ?column? 
+----------
+ t
+(1 row)
+
+begin; declare c cursor for select statement_timestamp() > now(); select pg_sleep(0.01); fetch c; commit;
+BEGIN
+DECLARE CURSOR
+ pg_sleep 
+----------
+ 
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+COMMIT
+drop table y;
+DROP TABLE
+set timezone = 'America/New_York';
+SET
+select right(timeofday(), 3) in ('EST', 'EDT'), timeofday()::timestamptz between now() and now() + '10 s';
+ ?column? | ?column? 
+----------+----------
+ t        | t
+(1 row)
+

@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -37,6 +36,10 @@ type planState struct {
 	// ctes is the WITH list in scope (formerly the package-level planCTEs):
 	// nil when no WITH clause is in scope.
 	ctes map[string]*plannedCTE
+	// declarations are the numbers that declaration has given in the text being
+	// planned, lastDeclaration is the last one in the statement.
+	declarations    map[*parser.CommonTableExpr]int
+	lastDeclaration int
 	// parent is the outer resolveContext the next nested sub-SELECT's
 	// top-level context is seeded with (formerly planParent).
 	parent *resolveContext
@@ -50,6 +53,14 @@ type planState struct {
 	// rel's whole pathlist; an enclosing join search reads this record to
 	// offer a derived leaf the same surviving paths.
 	groupedRels map[*Aggregate]groupedRelRecord
+	// depth is the number of planWithRtableSize calls in progress: the body of
+	// a view is planned inside another statement.
+	depth int
+	// permsTaken says that statementPermissions ran for the statement.
+	permsTaken bool
+	unlocked   parser.Stmt // has no FOR UPDATE at any level, if set
+	// params numbers the PARAM_EXEC slots of the statement.
+	params paramAlloc
 	// schemaOnly says the plan is made for its row type only (WithSchemaOnly).
 	schemaOnly bool
 
@@ -59,16 +70,31 @@ type planState struct {
 	// viewOwner is the role whose privileges apply to the tables of the view
 	// body being planned (checkAsUser); viewOwnerSet is false outside a view
 	// and in a security_invoker view.
-	viewOwner    string
+	// noCasts says that userCasts has found the catalog without casts of users.
+	noCasts bool
+	// overCatalog says that a system catalog was in scope (noteCatalogs).
+	overCatalog bool
+	// uses records what the statement itself, not the views in it, calls (UsesOf).
+	uses         *Uses
+	viewOwner    uint32
 	viewOwnerSet bool
 	// viewBarrier is set inside a security_barrier view.
 	viewBarrier bool
+	// rowFunctions are the references that analyzeStmt makes calls of.
+	rowFunctions map[columnRefKey]bool
 	// foreignLeaves says that the statement has a ForeignScan, and fdwErr is
 	// the first error of a wrapper: the join search cannot return it, its
 	// caller falls back to another plan on any error.
 	foreignLeaves bool
+	// localFinal is a query whose ORDER BY and LIMIT stay here: build_minmax_path
+	// asks no wrapper for upper paths.
+	localFinal *parser.SelectStmt
+	// virtualMembers says that a projection has virtualMember.
+	virtualMembers bool
 	fdwErr        error
 	fdwMemo       map[any]any
+	// draft is FdwEnv.Draft.
+	draft *bool
 	// change is the UPDATE or DELETE of a foreign table whose subplan is being
 	// planned.
 	change *foreignChange
@@ -76,9 +102,40 @@ type planState struct {
 	// passLock what the level about to be planned inherits.
 	lock     lockScope
 	passLock inheritedLock
+	// passMarks says that the level about to be planned is a subquery that
+	// PostgreSQL pulls up into one that locks rows (lockScope.marks).
+	passMarks bool
 	// passGroup has the clauses themselves if that level is a join in
 	// parentheses: its relations are those of this query.
 	passGroup []*parser.LockingClause
+
+	prune pruneState
+
+	// unshared says that the plan has the result or the body of a function of a user.
+	unshared bool
+
+	// schemas are the names with a schema in constants that parse analysis has made
+	// values of a reg* type, in addition to parser.SchemaRefs.
+	schemas []parser.ObjectName
+	// perms are the relations of inlined functions.
+	perms []RelPermission
+	// inView is set inside the body of a view.
+	inView bool
+
+	// statement says that a whole statement is planned, not an expression that the
+	// executor may keep for every user.
+	statement bool
+	inline    inlining
+	// parallelUnsafe says that the statement calls a function that is PARALLEL UNSAFE.
+	parallelUnsafe bool
+	// indexFiles has what is known of the files of indexes.
+	indexFiles map[*catalog.Index]indexFile
+	// subqueryChecks are the conditions that a subquery in FROM has got from the
+	// query above it, which still has them (pushWhereQualsIntoSubqueries).
+	subqueryChecks map[*parser.SelectStmt][]pushedQual
+	// values are planned sublinks that conditions moved into subqueries read as $-1,
+	// $-2 (withoutValueSublinks).
+	values []Expr
 }
 
 // inheritedLock is the strongest lock that the query levels further out ask for
@@ -87,6 +144,9 @@ type inheritedLock struct {
 	strength LockStrength
 	parsed   parser.LockStrength // the same in the clause
 	wait     parser.LockWaitPolicy
+	// filtered says that the level outside has a WHERE clause, which PostgreSQL
+	// may use to reduce the outer joins of this one.
+	filtered bool
 	// marked says that the level outside locks the local relations itself, as it
 	// does for a join in parentheses.
 	marked bool
@@ -98,6 +158,10 @@ type inheritedLock struct {
 type lockScope struct {
 	inherited inheritedLock
 	clauses   []*parser.LockingClause
+	filtered  bool // the level has a WHERE clause
+	// marks says that this is a pulled up sublink or subquery of a level that locks rows:
+	// its tables are not locked, but have row marks.
+	marks bool
 }
 
 // on is the strongest lock on the relation called name.
@@ -108,12 +172,13 @@ func (l lockScope) passTo(name string) inheritedLock {
 	for _, lc := range l.clauses {
 		covers := len(lc.Targets) == 0
 		for _, t := range lc.Targets {
-			covers = covers || strings.EqualFold(t, name)
+			covers = covers || t == name
 		}
 		if s := lockStrengthFromParser(lc.Strength); covers && lockRank(s) > lockRank(best.strength) {
 			best = inheritedLock{strength: s, parsed: lc.Strength, wait: lc.WaitPolicy}
 		}
 	}
+	best.filtered = l.filtered || l.inherited.filtered
 	return best
 }
 

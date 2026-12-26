@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
+	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/access/transam"
@@ -13,12 +13,17 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// DeferredFKCheck records one FK constraint to be verified at COMMIT time.
-// DEFERRABLE INITIALLY DEFERRED constraints queue checks here instead of
-// enforcing immediately. M0096-0011.
+// DeferredFKCheck is the event of a deferred foreign key constraint, to be fired
+// at COMMIT or by SET CONSTRAINTS. M0096-0011.
 type DeferredFKCheck struct {
-	ChildTableName string
+	ChildOID uint32
 	FK             catalog.ForeignKey
+	// row is the referencing row that was stored, in the file rel, with the key
+	// vals. ref is there instead if a referenced row was updated or deleted.
+	row  *fkEvent
+	rel  storage.RelFileNode
+	vals []Datum
+	ref  *fkReference
 }
 
 // Session stores per-connection state the Transaction operator needs
@@ -53,202 +58,10 @@ type DDLUndoEntry struct {
 	Name    parser.ObjectName
 	RelOID  uint32 // physical relfile OID (= table.OID or index.OID)
 	IsIndex bool
-	// ShadowedTable is the *catalog.Table this CREATE displaced by overwriting
-	// a same-txn deferred-DROP's still-present map slot (M0134-0023;
-	// CancelPendingTableDropMatching). Non-nil only for a CREATE that recreated
-	// a name this same transaction had already DROPped. ROLLBACK restores it
-	// via InMemory.RegisterTable instead of leaving the slot empty, mirroring
-	// the TempTableShadows precedent (operators_ddl.go).
-	ShadowedTable *catalog.Table
 	// StorageScheduled marks a relation whose storage the transaction
 	// manager removes after the abort record (createdRelationStorage), so
 	// ROLLBACK leaves the file alone here.
 	StorageScheduled bool
-}
-
-// DDLDropUndoEntry records a DROP TABLE performed inside an active savepoint
-// so that ROLLBACK TO SAVEPOINT can restore the catalog entries. M0097-0023.
-// Table is nil for an index-only entry (P0-E5/M0143-0008: ALTER TABLE DROP
-// CONSTRAINT on an index-backed PRIMARY KEY/UNIQUE/EXCLUDE constraint, which
-// removes the *catalog.Index from the name-keyed registries — the same
-// map-removal shape as DROP INDEX — without dropping the table itself).
-type DDLDropUndoEntry struct {
-	Table          *catalog.Table
-	Indexes        []*catalog.Index
-	SavepointDepth int // subxactStack depth at time of drop
-}
-
-// AlterIndexUndoEntry captures the pre-mutation field values of an existing
-// *catalog.Index mutated in place by ALTER TABLE ADD CONSTRAINT ...
-// {PRIMARY KEY|UNIQUE} USING INDEX (adoptExistingIndexAsConstraint), so
-// ROLLBACK can restore them (P0-E5/M0143-0008). Unlike DDLUndoEntry/
-// DDLDropUndoEntry, the Index object is never added to or removed from the
-// catalog's name-keyed maps here — only its fields (and, on a constraint
-// rename, its map key) change — so undo means writing the snapshotted
-// values back onto the SAME live pointer instead of re-registering a
-// different one.
-type AlterIndexUndoEntry struct {
-	Index             *catalog.Index
-	DBOid             uint32
-	OldName           string // idx.Name before this call (may equal the current name)
-	IsConstraint      bool
-	Primary           bool
-	Deferrable        bool
-	InitiallyDeferred bool
-}
-
-// NotNullUndoEntry captures one table's pre-mutation NOT NULL state — the
-// per-column flags and the NotNullConstraints list — before PRIMARY KEY
-// NOT-NULL synthesis (finishPrimaryKeyConstraint / cascadeNotNullToChildren)
-// mutates it in place, so ROLLBACK can restore it verbatim
-// (P0-E5/M0143-0008). One entry per table touched: the ALTER's own target,
-// or an inheritance/partition descendant reached by the cascade.
-type NotNullUndoEntry struct {
-	Table              *catalog.Table
-	ColNotNull         map[int]bool // column index -> value before the ALTER
-	NotNullConstraints []catalog.NamedNotNullConstraint
-}
-
-// DropConstraintUndoEntry captures one table's pre-mutation CHECK/FOREIGN
-// KEY/NOT NULL constraint state — the CheckConstraints/NamedChecks/
-// ForeignKeys/NotNullConstraints slices and per-column NotNull flags —
-// wholesale, before `ALTER TABLE ... DROP CONSTRAINT` mutates any of them
-// in place (the CHECK, FOREIGN KEY, and NOT NULL branches of
-// execAlterTableDropConstraint), so ROLLBACK can restore the table's
-// constraint state verbatim (M0143-0008b). Unlike DDLDropUndoEntry (the
-// index-backed PK/UNIQUE/EXCLUDE forms P0-E5 already covered — pure
-// map-removal on the name-keyed index registries), these three forms
-// mutate fields/slices directly on a *catalog.Table pointer that stays live
-// and reachable throughout, so they need a wholesale snapshot-and-restore
-// instead — the DROP-direction sibling of NotNullUndoEntry/
-// snapshotNotNullState.
-type DropConstraintUndoEntry struct {
-	Table              *catalog.Table
-	CheckConstraints   []string
-	NamedChecks        []catalog.NamedCheckConstraint
-	ForeignKeys        []catalog.ForeignKey
-	NotNullConstraints []catalog.NamedNotNullConstraint
-	ColNotNull         map[int]bool
-}
-
-// PendingIndexDrop records a non-CONCURRENTLY DROP INDEX issued inside an
-// explicit transaction whose catalog removal is deferred until COMMIT. Until the
-// dropping transaction commits, the index stays in the shared catalog so other
-// sessions still observe its pg_class row and the dropper's AccessExclusiveLock
-// (PG transactional-DDL visibility; partition-drop-index-locking isolation
-// spec). The recorded fields are everything ApplyPendingIndexDrops needs to
-// perform the real removal at commit (catalog + relfile + WAL + pg_class xmax).
-// M0118-0008.
-type PendingIndexDrop struct {
-	Name           parser.ObjectName   // catalog lookup key passed to Catalog.DropIndex
-	OID            uint32              // index relation OID (WAL + pg_class xmax)
-	Schema         string              // index schema (WAL payload)
-	IdxName        string              // bare index name (WAL payload)
-	Rel            storage.RelFileNode // physical relfile to invalidate + drop
-	SavepointDepth int                 // savepoint depth at drop time (for ROLLBACK TO cancel)
-}
-
-// PendingPartitionAttach records an ALTER TABLE … ATTACH PARTITION issued inside
-// an explicit transaction whose catalog registration is deferred until COMMIT.
-// Until the attaching transaction commits, the new partition is NOT registered in
-// the shared catalog, so a concurrent session does not see it and an INSERT
-// routing through the parent falls to the parent's DEFAULT partition (PG
-// transactional-DDL visibility: an uncommitted ATTACH is invisible to other
-// snapshots, exactly what the partition-concurrent-attach isolation spec needs to
-// make s2's insert route to the default and block on the default-partition lock).
-// The recorded fields are everything ApplyPendingPartitionAttaches needs to
-// perform the real registration at commit. In autocommit the attach stays
-// immediate. M0118-0008.
-type PendingPartitionAttach struct {
-	ParentOID      uint32                   // partitioned parent table OID
-	ChildOID       uint32                   // attached child table OID
-	Bounds         []catalog.PartitionBound // child relpartbound (nil if none computed)
-	SavepointDepth int                      // savepoint depth at attach time (ROLLBACK TO cancel)
-}
-
-// PendingInheritanceChange records an ALTER TABLE … {NO} INHERIT issued inside an
-// explicit transaction whose catalog mutation (register/unregister the parent↔child
-// inheritance link) is deferred until COMMIT. Until the altering transaction
-// commits the shared catalog keeps the OLD inheritance state, so a concurrent
-// session scanning the parent still expands to the pre-change child set (and a
-// child being un-inherited stays scanned, blocking on the AccessExclusiveLock the
-// altering session holds on it) — PG transactional-DDL visibility, the
-// alter-table-4 isolation spec. In autocommit the mutation stays immediate.
-// ApplyPendingInheritanceChanges replays the recorded change at commit. M0118-0008.
-type PendingInheritanceChange struct {
-	ParentOID      uint32 // inheritance parent table OID
-	ChildOID       uint32 // inheritance child table OID
-	NoInherit      bool   // true = NO INHERIT (unregister); false = INHERIT (register)
-	SavepointDepth int    // savepoint depth at statement time (ROLLBACK TO cancel)
-}
-
-// PendingTableDrop records a DROP TABLE issued inside an explicit transaction
-// whose catalog/relfile/WAL removal is deferred until COMMIT. Until the dropping
-// transaction commits, the table stays in the shared catalog so a concurrent
-// session still expands the parent's inheritance tree to include it and blocks on
-// the AccessExclusiveLock the dropper holds on it (PG transactional-DDL
-// visibility, alter-table-4 isolation spec perm 3: `DROP TABLE c1` while a
-// concurrent `SELECT SUM(a) FROM p` runs — the reader identifies c1 as a child
-// before locking it, waits behind the drop, then skips the now-vanished child).
-// Deferral is gated narrowly (see dropTableByRef): only a leaf table with no
-// partition/inheritance children, no pending-detach state, and no temp shadow —
-// so cascade/partition removal keeps its immediate, ordered behaviour. In
-// autocommit the removal stays immediate. ApplyPendingTableDrops replays the
-// recorded removal at commit. Like the DROP INDEX deferral (PendingIndexDrop),
-// the dropping session itself also keeps seeing the table until commit — goopg's
-// shared catalog has no per-session MVCC visibility — a known limitation the
-// spec never exercises (s1 does not reference c1 after dropping it). M0118-0008.
-type PendingTableDrop struct {
-	Name           parser.ObjectName // catalog lookup key passed to dropTableByRefImmediate
-	Table          *catalog.Table    // resolved table (carries OID/Schema/Name for removal)
-	SavepointDepth int               // savepoint depth at drop time (for ROLLBACK TO cancel)
-}
-
-// DeferredRoutineDrop records a DROP FUNCTION issued inside an explicit
-// transaction whose registry removal AND cumulative function-stats drop are
-// deferred until COMMIT. Until the dropping transaction commits, the routine
-// stays in the shared registry so a concurrent session still resolves and calls
-// it (PG transactional-DDL visibility, `stats` isolation spec: s1 BEGINs, drops
-// test_stat_func, and s2 must still SELECT test_stat_func() until s1 commits;
-// the function's pg_stat_get_function_* counters likewise survive until then).
-// ApplyDeferredRoutineDrops performs the real removal at commit; ROLLBACK simply
-// discards the entry (the routine was never removed). Like PendingTableDrop, the
-// dropping session itself also keeps seeing the function until commit — goopg's
-// shared catalog has no per-session MVCC visibility — a limitation the spec
-// never exercises (s1 does not call test_stat_func after dropping it); a
-// CREATE FUNCTION of the same signature in the same transaction is handled by
-// TakeDeferredRoutineDropMatching (the deferred drop is applied early so the
-// recreate proceeds). M0118-0009 (`stats`).
-type DeferredRoutineDrop struct {
-	Routine        *catalog.Routine
-	SavepointDepth int
-}
-
-// relPageSnapshot captures the full page contents of one relation before
-// a TRUNCATE so that ROLLBACK can restore them.
-type relPageSnapshot struct {
-	Rel   storage.RelFileNode
-	Pages [][]byte // one entry per block; each slice is BlockSize bytes
-}
-
-// TruncateUndoEntry records the before-image of one table (heap + indexes)
-// truncated inside an explicit transaction. Used by ROLLBACK to restore.
-type TruncateUndoEntry struct {
-	Heap    relPageSnapshot
-	Indexes []relPageSnapshot
-	// Depth is the savepoint depth the truncate or rewrite ran at
-	// (RecordTruncate sets it): ROLLBACK TO restores the entries at or above
-	// its level, ROLLBACK all of them, RELEASE moves them to the parent's.
-	// M0149-0105.
-	Depth int
-}
-
-// SeqRestoreEntry records the pre-restart sequence counter for rollback.
-type SeqRestoreEntry struct {
-	Name      string
-	OldCurr   int64  // last_value before RESTART
-	OldCalled bool   // is_called before RESTART
-	DBOid     uint32 // owning database oid (M0122-0007 4e)
 }
 
 // OnCommitAction records one CREATE TEMP TABLE ... ON COMMIT {DELETE ROWS|DROP}
@@ -274,39 +87,32 @@ type BasicSession struct {
 	tx                  transam.Transaction
 	snap                transam.Snapshot
 	pendingDDL          []DDLUndoEntry             // DDL creates pending rollback
-	pendingTruncates    []TruncateUndoEntry        // heap/index page snapshots for TRUNCATE rollback
-	pendingSeqRestores  []SeqRestoreEntry          // sequence counter restores for RESTART IDENTITY rollback
-	savepointDDLDrops   []DDLDropUndoEntry         // DROP TABLE inside savepoints, for ROLLBACK TO (M0097-0023)
 	savepointUndos      []savepointUndo            // undo for ROLLBACK TO and ROLLBACK, by savepoint depth (M0149-0006)
 	undoing             bool                       // RunSavepointUndosToDepth is running
-	cursorCloses        []savepointUndo            // see RecordCursorClose (M0146-0205)
-	pendingIndexDrops   []PendingIndexDrop         // DROP INDEX deferred to COMMIT (M0118-0008)
-	pendingPartAttaches []PendingPartitionAttach   // ATTACH PARTITION deferred to COMMIT (M0118-0008)
-	pendingInheritChng  []PendingInheritanceChange // ALTER TABLE {NO} INHERIT deferred to COMMIT (M0118-0008)
-	pendingTableDrops   []PendingTableDrop         // DROP TABLE deferred to COMMIT (M0118-0008 alter-table-4)
-	deferRoutineDrops   []DeferredRoutineDrop      // DROP FUNCTION deferred to COMMIT (M0118-0009 stats)
+	cursorCloses        []*savepointUndo           // see RecordCursorClose (M0146-0205)
 	subxactStack        transam.SubxactStack          // savepoint stack (M0050-0004)
 	currentSubXid       storage.TransactionID      // 0 = use top-level tx.XID
 	subXidPending       bool                       // the innermost subtransaction has no id yet; see assignSubXids
 	subxactMarks        []subxactMark              // parallel to subxactStack
 	usedSubxids         bool                       // the transaction has assigned a subtransaction id
 	txFailed            bool                       // in_failed_sql_transaction (25P02)
-	txnReadOnly         bool                       // true while inside a READ ONLY transaction (M0097-0024)
+	modes               xactModes                  // characteristics of the transaction
 	deferredFKChecks    []DeferredFKCheck          // INITIALLY DEFERRED FK checks (M0096-0011)
 	deferredUniqChecks  []DeferredUniqueCheck      // INITIALLY DEFERRED UNIQUE/PK checks (0119-0004)
 	deferredTrigEvents  []DeferredTriggerEvent     // deferred constraint trigger events (P0-E14)
 	deferredExclChecks  []DeferredExclusionCheck   // INITIALLY DEFERRED EXCLUDE checks (0119-0004)
 	constraintsAllMode  int8                       // SET CONSTRAINTS ALL: 0 unset, 1 DEFERRED, 2 IMMEDIATE (0119-0004)
 	constraintDeferral  map[string]bool            // SET CONSTRAINTS <name>: per-constraint override (0119-0004)
-	activeQueryTables   map[uint32]bool            // OIDs of tables currently in active DML (M0097-0023)
+	activeMu            sync.Mutex                 // guards the next two
+	activeUses          [][]TableUse               // the tables of each running statement
+	activeQueryTables   map[uint32]int             // tables that get rows, with the number of statements
 	statsSnapshot       *funcStatSnapshot          // per-txn cumulative-stats snapshot (M0118-0009 stats_fetch_consistency)
+	// implicitXact is set for the transaction of a message without BEGIN.
+	implicitXact        bool
 	autocommitUndoScope bool                       // see NewAutocommitUndoSession / TracksDDLUndo (root-0024 residual, M0110-0001)
+	comboCIDs           transam.ComboCIDStore      // combo command ids of the transaction
 	cmdCounter          CommandCounter             // per-transaction command counter (M0129-S8.3)
 	onCommitActions     []OnCommitAction           // ON COMMIT {DELETE ROWS|DROP} registrations (M0134-0072)
-	pendingAlterIndex   []AlterIndexUndoEntry      // ALTER TABLE ADD CONSTRAINT ... USING INDEX field mutations pending rollback (P0-E5/M0143-0008)
-	pendingNotNullAlter []NotNullUndoEntry         // PRIMARY KEY NOT-NULL synthesis pending rollback (P0-E5/M0143-0008)
-	pendingRelStats     []RelStatsUndoEntry        // pg_class reltuples/relpages UPDATEs pending rollback (M0146-0064)
-	pendingDropConstAlt []DropConstraintUndoEntry  // ALTER TABLE DROP CONSTRAINT (CHECK/FK/NOT NULL) field mutations pending rollback (M0143-0008b)
 }
 
 // NewBasicSession constructs an explicit-transaction session state
@@ -331,6 +137,31 @@ func NewAutocommitUndoSession() *BasicSession {
 	return s
 }
 
+// NewImplicitSession is NewAutocommitUndoSession for a transaction whose commit runs the
+// deferred constraint checks of the session.
+func NewImplicitSession() *BasicSession {
+	s := NewAutocommitUndoSession()
+	s.implicitXact = true
+	return s
+}
+
+// defersChecks reports whether ctx's transaction runs deferred constraint checks when it
+// commits.
+func (ctx *Context) defersChecks() bool {
+	s, ok := ctx.Session.(*BasicSession)
+	return ok && (s.inTx || s.implicitXact)
+}
+
+// AdoptDeferred takes over the deferred checks of the statements before a BEGIN.
+func (s *BasicSession) AdoptDeferred(from *BasicSession) {
+	if s == from {
+		return
+	}
+	s.deferredFKChecks, s.deferredUniqChecks = from.deferredFKChecks, from.deferredUniqChecks
+	s.deferredExclChecks, s.deferredTrigEvents = from.deferredExclChecks, from.deferredTrigEvents
+	s.constraintsAllMode, s.constraintDeferral = from.constraintsAllMode, from.constraintDeferral
+}
+
 // SetIsolationLevel updates the default isolation level used by BEGIN.
 func (s *BasicSession) SetIsolationLevel(level transam.IsolationLevel) error {
 	switch level {
@@ -348,8 +179,8 @@ func (s *BasicSession) InExplicitTransaction() bool { return s.inTx }
 
 func (s *BasicSession) TracksDDLUndo() bool { return s.inTx || s.autocommitUndoScope }
 
-func (s *BasicSession) IsReadOnlyTxn() bool    { return s.txnReadOnly }
-func (s *BasicSession) SetReadOnlyTxn(v bool)  { s.txnReadOnly = v }
+func (s *BasicSession) IsReadOnlyTxn() bool   { return s.modes.readOnly }
+func (s *BasicSession) SetReadOnlyTxn(v bool) { s.modes.readOnly, s.modes.readOnlySet = v, true }
 
 func (s *BasicSession) CurrentTransaction() (transam.Transaction, transam.Snapshot, bool) {
 	if !s.inTx {
@@ -362,7 +193,9 @@ func (s *BasicSession) BeginExplicitTransaction(tx transam.Transaction, snap tra
 	s.tx = tx
 	s.snap = snap.Clone()
 	s.inTx = true
+	s.modes = xactModes{}
 	s.cmdCounter.Reset() // M0129-S8.3: fresh command counter per transaction
+	s.comboCIDs.Reset()
 	// MyXactFlags is per transaction (StartTransaction clears it); the
 	// connection reuses its session across blocks.
 	s.accessedTempNamespace = false
@@ -372,6 +205,38 @@ func (s *BasicSession) BeginExplicitTransaction(tx transam.Transaction, snap tra
 // so dispatch can seed a fresh Context with the correct prior-command state.
 // M0129-S8.3.
 func (s *BasicSession) CmdCounter() *CommandCounter { return &s.cmdCounter }
+
+// CommandIDs is the state of the command ids of a transaction.
+type CommandIDs struct {
+	counter CommandCounter
+	combo   transam.ComboCIDStore
+}
+
+// CommandIDs returns the state of the context's transaction.
+func (c *Context) CommandIDs() CommandIDs {
+	ids := CommandIDs{counter: c.cmdCounter}
+	if c.cmdCounterExt != nil {
+		ids.counter = *c.cmdCounterExt
+	}
+	if c.comboCIDs != nil {
+		ids.combo = *c.comboCIDs
+	}
+	return ids
+}
+
+// SetCommandIDs lets the session's transaction go on with ids.
+func (s *BasicSession) SetCommandIDs(ids CommandIDs) {
+	s.cmdCounter, s.comboCIDs = ids.counter, ids.combo
+}
+
+// UseCommandIDs makes the context count with the session.
+func (c *Context) UseCommandIDs(s *BasicSession) {
+	c.SetCmdCounter(s.CmdCounter())
+	c.SetComboCIDStore(s.ComboCIDStore())
+}
+
+// ComboCIDStore returns the combo command ids of the session's transaction.
+func (s *BasicSession) ComboCIDStore() *transam.ComboCIDStore { return &s.comboCIDs }
 
 // RelocateTransaction updates the session's cached transaction handle after the
 // transaction has been moved to a dedicated proc slot (PREPARE TRANSACTION
@@ -451,18 +316,10 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.tx = transam.Transaction{}
 	s.snap = transam.Snapshot{}
 	s.inTx = false
+	s.modes = xactModes{}
 	s.pendingDDL = nil
-	s.pendingTruncates = nil
-	s.pendingSeqRestores = nil
-	s.pendingRelStats = nil // committed (or already restored by ROLLBACK)
-	s.savepointDDLDrops = nil
 	s.savepointUndos = nil
 	s.cursorCloses = nil
-	s.pendingIndexDrops = nil
-	s.pendingPartAttaches = nil
-	s.pendingInheritChng = nil
-	s.pendingTableDrops = nil
-	s.deferRoutineDrops = nil
 	s.subxactStack = transam.SubxactStack{}
 	s.currentSubXid = 0
 	s.usedSubxids = false
@@ -477,12 +334,13 @@ func (s *BasicSession) EndExplicitTransaction() {
 	// AfterTriggerEndXact resets the deferral state at every txn boundary). 0119-0004.
 	s.constraintsAllMode = 0
 	s.constraintDeferral = nil
-	s.activeQueryTables = nil
+	s.activeQueryTables, s.activeUses = nil, nil
 	// Discard the per-transaction cumulative-stats snapshot — PG's AtEOXact_PgStat
 	// drops the stats snapshot at every transaction boundary so the next
 	// transaction reads live values again. M0118-0009 (stats_fetch_consistency).
 	s.statsSnapshot = nil
 	s.cmdCounter.Reset() // M0129-S8.3: reset command counter at transaction boundary
+	s.comboCIDs.Reset()
 }
 
 // ensureStatsSnapshot returns the session's per-transaction cumulative-stats
@@ -500,17 +358,8 @@ func (s *BasicSession) ensureStatsSnapshot() *funcStatSnapshot {
 // pg_stat_clear_snapshot(). M0118-0009.
 func (s *BasicSession) ClearStatsSnapshot() { s.statsSnapshot = nil }
 
-// AddDeferredFKCheck queues a FK constraint to be checked at COMMIT time.
-// M0096-0011.
+// AddDeferredFKCheck queues an event of a foreign key constraint. M0096-0011.
 func (s *BasicSession) AddDeferredFKCheck(check DeferredFKCheck) {
-	// Deduplicate: if an identical (ChildTableName, FK.Columns, FK.RefTable)
-	// check is already queued, skip — one full-table scan at COMMIT suffices.
-	for _, existing := range s.deferredFKChecks {
-		if existing.ChildTableName == check.ChildTableName &&
-			existing.FK.RefTable == check.FK.RefTable {
-			return
-		}
-	}
 	s.deferredFKChecks = append(s.deferredFKChecks, check)
 }
 
@@ -732,7 +581,7 @@ func (s *BasicSession) TakeDeferredUniqueChecksMatching(all bool, names []string
 // (...)=(...)." text for the 23P01 raised at COMMIT (built at recheck time for
 // the &&/overlap case, where the conflicting box is only known then). 0119-0004.
 type DeferredExclusionCheck struct {
-	TableName   string
+	TableOID    uint32
 	IndexName   string // == the EXCLUDE constraint name (SET CONSTRAINTS match key)
 	ExclusionOp string // "=" (btree) or "&&" (gist overlap)
 	Key         []byte // encoded btree key for ExclusionOp == "="
@@ -745,7 +594,7 @@ type DeferredExclusionCheck struct {
 // re-probe per distinct candidate suffices. 0119-0004.
 func (s *BasicSession) AddDeferredExclusionCheck(check DeferredExclusionCheck) {
 	for _, existing := range s.deferredExclChecks {
-		if existing.IndexName == check.IndexName &&
+		if existing.TableOID == check.TableOID && existing.IndexName == check.IndexName &&
 			bytes.Equal(existing.Key, check.Key) && existing.BoxStr == check.BoxStr {
 			return
 		}
@@ -912,27 +761,6 @@ func (s *BasicSession) releaseSubxactsFrom(idx int) {
 	for i := range s.cursorCloses {
 		s.cursorCloses[i].depth = min(s.cursorCloses[i].depth, depth)
 	}
-	for i := range s.pendingTruncates {
-		s.pendingTruncates[i].Depth = min(s.pendingTruncates[i].Depth, depth)
-	}
-	for i := range s.savepointDDLDrops {
-		s.savepointDDLDrops[i].SavepointDepth = min(s.savepointDDLDrops[i].SavepointDepth, depth)
-	}
-	for i := range s.pendingIndexDrops {
-		s.pendingIndexDrops[i].SavepointDepth = min(s.pendingIndexDrops[i].SavepointDepth, depth)
-	}
-	for i := range s.pendingPartAttaches {
-		s.pendingPartAttaches[i].SavepointDepth = min(s.pendingPartAttaches[i].SavepointDepth, depth)
-	}
-	for i := range s.pendingInheritChng {
-		s.pendingInheritChng[i].SavepointDepth = min(s.pendingInheritChng[i].SavepointDepth, depth)
-	}
-	for i := range s.pendingTableDrops {
-		s.pendingTableDrops[i].SavepointDepth = min(s.pendingTableDrops[i].SavepointDepth, depth)
-	}
-	for i := range s.deferRoutineDrops {
-		s.deferRoutineDrops[i].SavepointDepth = min(s.deferRoutineDrops[i].SavepointDepth, depth)
-	}
 	s.resetCurrentSubXid()
 }
 
@@ -977,107 +805,6 @@ func (s *BasicSession) TakePendingDDLCreates() []DDLUndoEntry {
 	return p
 }
 
-// RecordAlterIndexUndo records one *catalog.Index field-mutation snapshot
-// for potential rollback (P0-E5/M0143-0008).
-func (s *BasicSession) RecordAlterIndexUndo(e AlterIndexUndoEntry) {
-	s.pendingAlterIndex = append(s.pendingAlterIndex, e)
-}
-
-// TakePendingAlterIndexUndos drains and returns the pending index-field undo
-// list (P0-E5/M0143-0008).
-func (s *BasicSession) TakePendingAlterIndexUndos() []AlterIndexUndoEntry {
-	p := append([]AlterIndexUndoEntry(nil), s.pendingAlterIndex...)
-	s.pendingAlterIndex = nil
-	return p
-}
-
-// RecordNotNullUndo records one table's pre-mutation NOT NULL snapshot for
-// potential rollback (P0-E5/M0143-0008).
-func (s *BasicSession) RecordNotNullUndo(e NotNullUndoEntry) {
-	s.pendingNotNullAlter = append(s.pendingNotNullAlter, e)
-}
-
-// TakePendingNotNullUndos drains and returns the pending NOT NULL undo list
-// (P0-E5/M0143-0008).
-func (s *BasicSession) TakePendingNotNullUndos() []NotNullUndoEntry {
-	p := append([]NotNullUndoEntry(nil), s.pendingNotNullAlter...)
-	s.pendingNotNullAlter = nil
-	return p
-}
-
-// RecordRelStatsUndo records a relation's Stats before a pg_class UPDATE
-// replaced them, for ROLLBACK (M0146-0064).
-func (s *BasicSession) RecordRelStatsUndo(e RelStatsUndoEntry) {
-	s.pendingRelStats = append(s.pendingRelStats, e)
-}
-
-// TakePendingRelStatsUndos drains and returns the pending relation-stats undo
-// list (M0146-0064).
-func (s *BasicSession) TakePendingRelStatsUndos() []RelStatsUndoEntry {
-	p := s.pendingRelStats
-	s.pendingRelStats = nil
-	return p
-}
-
-// RecordDropConstraintUndo records one table's pre-mutation CHECK/FOREIGN
-// KEY/NOT NULL constraint snapshot for potential rollback (M0143-0008b).
-func (s *BasicSession) RecordDropConstraintUndo(e DropConstraintUndoEntry) {
-	s.pendingDropConstAlt = append(s.pendingDropConstAlt, e)
-}
-
-// TakePendingDropConstraintUndos drains and returns the pending DROP
-// CONSTRAINT undo list (M0143-0008b).
-func (s *BasicSession) TakePendingDropConstraintUndos() []DropConstraintUndoEntry {
-	p := append([]DropConstraintUndoEntry(nil), s.pendingDropConstAlt...)
-	s.pendingDropConstAlt = nil
-	return p
-}
-
-// RecordTruncate saves the before-image of a table (heap + indexes) so
-// ROLLBACK can restore them. Must be called BEFORE the physical truncation.
-func (s *BasicSession) RecordTruncate(e TruncateUndoEntry) {
-	e.Depth = s.SavepointDepth()
-	s.pendingTruncates = append(s.pendingTruncates, e)
-}
-
-// TakePendingTruncatesToDepth returns, newest first, and forgets the
-// truncate undo entries recorded at savepoint depth >= depth (ROLLBACK TO).
-// M0149-0105.
-func (s *BasicSession) TakePendingTruncatesToDepth(depth int) []TruncateUndoEntry {
-	var keep, run []TruncateUndoEntry
-	for _, e := range s.pendingTruncates {
-		if e.Depth >= depth {
-			run = append(run, e)
-		} else {
-			keep = append(keep, e)
-		}
-	}
-	s.pendingTruncates = keep
-	for i, j := 0, len(run)-1; i < j; i, j = i+1, j-1 {
-		run[i], run[j] = run[j], run[i]
-	}
-	return run
-}
-
-// TakePendingTruncates returns and clears the queued truncate undo entries.
-func (s *BasicSession) TakePendingTruncates() []TruncateUndoEntry {
-	t := s.pendingTruncates
-	s.pendingTruncates = nil
-	return t
-}
-
-// RecordSeqRestore records a sequence's current counter for RESTART IDENTITY rollback.
-func (s *BasicSession) RecordSeqRestore(e SeqRestoreEntry) {
-	s.pendingSeqRestores = append(s.pendingSeqRestores, e)
-}
-
-// TakePendingSeqRestores returns and clears the queued sequence restore entries.
-func (s *BasicSession) TakePendingSeqRestores() []SeqRestoreEntry {
-	r := s.pendingSeqRestores
-	s.pendingSeqRestores = nil
-	return r
-}
-
 // SavepointDepth returns the current number of active savepoint stack entries.
 func (s *BasicSession) SavepointDepth() int {
 	return s.subxactStack.Len()
@@ -1116,9 +843,19 @@ func (s *BasicSession) AdoptCatalogUndos(prior *BasicSession) {
 }
 
 // RecordCursorClose queues fn, which closes a cursor declared in the current
-// (sub)transaction, for when that is rolled back. M0146-0205.
-func (s *BasicSession) RecordCursorClose(fn func()) {
-	s.cursorCloses = append(s.cursorCloses, savepointUndo{depth: s.SavepointDepth(), fn: fn})
+// (sub)transaction, for when that is rolled back. forget is to be called when the
+// cursor has been closed before. M0146-0205.
+func (s *BasicSession) RecordCursorClose(fn func()) (forget func()) {
+	c := &savepointUndo{depth: s.SavepointDepth(), fn: fn}
+	s.cursorCloses = append(s.cursorCloses, c)
+	return func() {
+		for i := len(s.cursorCloses) - 1; i >= 0; i-- {
+			if s.cursorCloses[i] == c {
+				s.cursorCloses = slices.Delete(s.cursorCloses, i, i+1)
+				return
+			}
+		}
+	}
 }
 
 // runCursorClosesToDepth closes the cursors declared at savepoint depth >=
@@ -1126,8 +863,10 @@ func (s *BasicSession) RecordCursorClose(fn func()) {
 // AtSubAbort_Portals do: an open cursor pins a page of the relation it reads,
 // and the undo of a TRUNCATE could not discard that page.
 func (s *BasicSession) runCursorClosesToDepth(depth int) {
-	var keep []savepointUndo
-	for _, c := range s.cursorCloses {
+	var keep []*savepointUndo
+	closes := s.cursorCloses
+	s.cursorCloses = nil // the functions forget theirs
+	for _, c := range closes {
 		if c.depth >= depth {
 			c.fn()
 		} else {
@@ -1162,273 +901,47 @@ func (s *BasicSession) RunSavepointUndosToDepth(depth int) bool {
 	return len(run) > 0
 }
 
-// RecordDDLDrop records a DROP TABLE performed inside an active savepoint
-// so ROLLBACK TO SAVEPOINT can restore the catalog entries. M0097-0023.
-func (s *BasicSession) RecordDDLDrop(e DDLDropUndoEntry) {
-	s.savepointDDLDrops = append(s.savepointDDLDrops, e)
-}
-
-// RollbackDDLDropsToDepth returns all DDL drop entries recorded at
-// savepointDepth >= depth and removes them from the list.
-// Called by ROLLBACK TO SAVEPOINT to identify entries to restore.
-func (s *BasicSession) RollbackDDLDropsToDepth(depth int) []DDLDropUndoEntry {
-	var toUndo, keep []DDLDropUndoEntry
-	for _, e := range s.savepointDDLDrops {
-		if e.SavepointDepth >= depth {
-			toUndo = append(toUndo, e)
-		} else {
-			keep = append(keep, e)
-		}
-	}
-	s.savepointDDLDrops = keep
-	return toUndo
-}
-
-// TakePendingDDLDrops drains and returns all recorded DDL drop entries.
-// Called at full ROLLBACK time to restore all tables dropped inside savepoints.
-func (s *BasicSession) TakePendingDDLDrops() []DDLDropUndoEntry {
-	out := s.savepointDDLDrops
-	s.savepointDDLDrops = nil
-	return out
-}
-
-// AddPendingIndexDrop records a DROP INDEX whose catalog removal is deferred
-// until COMMIT (see PendingIndexDrop). M0118-0008.
-func (s *BasicSession) AddPendingIndexDrop(e PendingIndexDrop) {
-	s.pendingIndexDrops = append(s.pendingIndexDrops, e)
-}
-
-// TakePendingIndexDrops drains and returns the deferred DROP INDEX entries.
-// Called from the commit paths (ApplyPendingIndexDrops) to perform the real
-// removal; a full ROLLBACK simply lets EndExplicitTransaction discard them.
-// M0118-0008.
-func (s *BasicSession) TakePendingIndexDrops() []PendingIndexDrop {
-	out := s.pendingIndexDrops
-	s.pendingIndexDrops = nil
-	return out
-}
-
-// CancelPendingIndexDropsToDepth discards deferred DROP INDEX entries recorded
-// at savepoint depth >= depth, so ROLLBACK TO SAVEPOINT before a deferred DROP
-// INDEX does not still remove the index at the outer COMMIT. Mirrors
-// RollbackDDLDropsToDepth's convention. M0118-0008.
-func (s *BasicSession) CancelPendingIndexDropsToDepth(depth int) {
-	keep := s.pendingIndexDrops[:0]
-	for _, e := range s.pendingIndexDrops {
-		if e.SavepointDepth < depth {
-			keep = append(keep, e)
-		}
-	}
-	s.pendingIndexDrops = keep
-}
-
-// AddPendingPartitionAttach records an ATTACH PARTITION whose catalog
-// registration is deferred until COMMIT (see PendingPartitionAttach). M0118-0008.
-func (s *BasicSession) AddPendingPartitionAttach(e PendingPartitionAttach) {
-	s.pendingPartAttaches = append(s.pendingPartAttaches, e)
-}
-
-// TakePendingPartitionAttaches drains and returns the deferred ATTACH PARTITION
-// entries. Called from the commit paths (ApplyPendingPartitionAttaches) to
-// perform the real registration; a full ROLLBACK simply lets
-// EndExplicitTransaction discard them. M0118-0008.
-func (s *BasicSession) TakePendingPartitionAttaches() []PendingPartitionAttach {
-	out := s.pendingPartAttaches
-	s.pendingPartAttaches = nil
-	return out
-}
-
-// CancelPendingPartitionAttachesToDepth discards deferred ATTACH PARTITION
-// entries recorded at savepoint depth >= depth, so ROLLBACK TO SAVEPOINT before a
-// deferred ATTACH does not still register the partition at the outer COMMIT.
-// Mirrors CancelPendingIndexDropsToDepth. M0118-0008.
-func (s *BasicSession) CancelPendingPartitionAttachesToDepth(depth int) {
-	keep := s.pendingPartAttaches[:0]
-	for _, e := range s.pendingPartAttaches {
-		if e.SavepointDepth < depth {
-			keep = append(keep, e)
-		}
-	}
-	s.pendingPartAttaches = keep
-}
-
-// AddPendingInheritanceChange records an ALTER TABLE … {NO} INHERIT whose catalog
-// mutation is deferred until COMMIT (see PendingInheritanceChange). M0118-0008.
-func (s *BasicSession) AddPendingInheritanceChange(e PendingInheritanceChange) {
-	s.pendingInheritChng = append(s.pendingInheritChng, e)
-}
-
-// TakePendingInheritanceChanges drains and returns the deferred inheritance
-// changes. Called from the commit paths (ApplyPendingInheritanceChanges) to apply
-// the real catalog mutation, and from the rollback path (via
-// DiscardPendingInheritanceChanges) to discard them. M0118-0008.
-func (s *BasicSession) TakePendingInheritanceChanges() []PendingInheritanceChange {
-	out := s.pendingInheritChng
-	s.pendingInheritChng = nil
-	return out
-}
-
-// CancelPendingInheritanceChangesToDepth discards deferred inheritance changes
-// recorded at savepoint depth >= depth and returns the count discarded, so the
-// caller can drop the matching catalog pending-counter marks. Mirrors
-// CancelPendingPartitionAttachesToDepth. M0118-0008.
-func (s *BasicSession) CancelPendingInheritanceChangesToDepth(depth int) int {
-	keep := s.pendingInheritChng[:0]
-	cancelled := 0
-	for _, e := range s.pendingInheritChng {
-		if e.SavepointDepth < depth {
-			keep = append(keep, e)
-		} else {
-			cancelled++
-		}
-	}
-	s.pendingInheritChng = keep
-	return cancelled
-}
-
-// AddPendingTableDrop records a DROP TABLE whose catalog/relfile removal is
-// deferred until COMMIT (see PendingTableDrop). M0118-0008 (alter-table-4).
-func (s *BasicSession) AddPendingTableDrop(e PendingTableDrop) {
-	s.pendingTableDrops = append(s.pendingTableDrops, e)
-}
-
-// TakePendingTableDrops drains and returns the deferred DROP TABLE entries.
-// Called from the commit paths (ApplyPendingTableDrops) to perform the real
-// removal; a full ROLLBACK simply lets EndExplicitTransaction discard them.
-// M0118-0008 (alter-table-4).
-func (s *BasicSession) TakePendingTableDrops() []PendingTableDrop {
-	out := s.pendingTableDrops
-	s.pendingTableDrops = nil
-	return out
-}
-
-// CancelPendingTableDropsToDepth discards deferred DROP TABLE entries recorded at
-// savepoint depth >= depth, so ROLLBACK TO SAVEPOINT before a deferred DROP TABLE
-// does not still remove the table at the outer COMMIT. Mirrors
-// CancelPendingIndexDropsToDepth. M0118-0008 (alter-table-4).
-func (s *BasicSession) CancelPendingTableDropsToDepth(depth int) {
-	keep := s.pendingTableDrops[:0]
-	for _, e := range s.pendingTableDrops {
-		if e.SavepointDepth < depth {
-			keep = append(keep, e)
-		}
-	}
-	s.pendingTableDrops = keep
-}
-
-// CancelPendingTableDropMatching removes and returns the deferred DROP TABLE
-// entry (see PendingTableDrop) whose target name matches the given name, or nil
-// if none. execCreateTable calls this so a same-transaction DROP-then-CREATE of
-// the identical name proceeds cleanly: the deferred drop is cancelled now (the
-// recreate reuses the catalog map slot in place of it) instead of surviving to
-// delete the freshly created replacement at the outer COMMIT. Matching is
-// case-insensitive on name and schema (an empty schema on either side means
-// "public", matching how CreateTable/DropTable key their bare-schema entries).
-// M0134-0023.
-func (s *BasicSession) CancelPendingTableDropMatching(name parser.ObjectName) *PendingTableDrop {
-	wantSchema := strings.ToLower(name.Schema)
-	if wantSchema == "" {
-		wantSchema = "public"
-	}
-	wantName := strings.ToLower(name.Name)
-	for i, e := range s.pendingTableDrops {
-		var tSchema, tName string
-		if e.Table != nil {
-			tSchema, tName = e.Table.Schema, e.Table.Name
-		} else {
-			tSchema, tName = e.Name.Schema, e.Name.Name
-		}
-		tSchema = strings.ToLower(tSchema)
-		if tSchema == "" {
-			tSchema = "public"
-		}
-		tName = strings.ToLower(tName)
-		if tSchema == wantSchema && tName == wantName {
-			match := e
-			s.pendingTableDrops = append(s.pendingTableDrops[:i], s.pendingTableDrops[i+1:]...)
-			return &match
-		}
-	}
-	return nil
-}
-
-// AddDeferredRoutineDrop records a DROP FUNCTION whose registry removal and
-// cumulative-stats drop are deferred until COMMIT (see DeferredRoutineDrop).
-// M0118-0009 (`stats`).
-func (s *BasicSession) AddDeferredRoutineDrop(e DeferredRoutineDrop) {
-	s.deferRoutineDrops = append(s.deferRoutineDrops, e)
-}
-
-// TakeDeferredRoutineDrops drains and returns the deferred DROP FUNCTION
-// entries. The commit path (ApplyDeferredRoutineDrops) performs the real
-// removal; ROLLBACK calls this only to discard them (the routines were never
-// removed, so there is nothing to undo). M0118-0009 (`stats`).
-func (s *BasicSession) TakeDeferredRoutineDrops() []DeferredRoutineDrop {
-	out := s.deferRoutineDrops
-	s.deferRoutineDrops = nil
-	return out
-}
-
-// CancelDeferredRoutineDropsToDepth discards deferred DROP FUNCTION entries
-// recorded at savepoint depth >= depth, so ROLLBACK TO SAVEPOINT before a
-// deferred DROP FUNCTION does not still remove the function at the outer COMMIT.
-// Mirrors CancelPendingTableDropsToDepth. M0118-0009 (`stats`).
-func (s *BasicSession) CancelDeferredRoutineDropsToDepth(depth int) {
-	keep := s.deferRoutineDrops[:0]
-	for _, e := range s.deferRoutineDrops {
-		if e.SavepointDepth < depth {
-			keep = append(keep, e)
-		}
-	}
-	s.deferRoutineDrops = keep
-}
-
-// TakeDeferredRoutineDropMatching removes and returns the deferred DROP FUNCTION
-// entry whose target routine matches the given schema, name, and signature, or
-// nil if none. CREATE FUNCTION calls this so that a DROP-then-CREATE of the same
-// signature inside one transaction proceeds cleanly: the deferred drop is
-// applied early (the old routine removed now) instead of dropping the freshly
-// created routine at COMMIT. M0118-0009 (`stats`).
-func (s *BasicSession) TakeDeferredRoutineDropMatching(schema, name, signature string) *catalog.Routine {
-	for i, e := range s.deferRoutineDrops {
-		r := e.Routine
-		if r == nil {
-			continue
-		}
-		rSchema := r.Schema
-		if rSchema == "" {
-			rSchema = "public"
-		}
-		wantSchema := schema
-		if wantSchema == "" {
-			wantSchema = "public"
-		}
-		if strings.EqualFold(rSchema, wantSchema) && strings.EqualFold(r.Name, name) && r.Signature() == signature {
-			s.deferRoutineDrops = append(s.deferRoutineDrops[:i], s.deferRoutineDrops[i+1:]...)
-			return r
-		}
-	}
-	return nil
-}
-
-// MarkTableActive marks a table OID as currently being mutated by a DML
-// statement. Used by the DDL-during-active-query guard. M0097-0023.
+// MarkTableActive counts a statement that writes to the table, for checkTableNotInUse;
+// HoldTables does it for the tables of a plan. A parallel worker can run a statement of a function, too.
 func (s *BasicSession) MarkTableActive(oid uint32) {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
 	if s.activeQueryTables == nil {
-		s.activeQueryTables = make(map[uint32]bool)
+		s.activeQueryTables = make(map[uint32]int)
 	}
-	s.activeQueryTables[oid] = true
+	s.activeQueryTables[oid]++
 }
 
-// UnmarkTableActive clears the active-DML mark for a table OID.
+// UnmarkTableActive takes back one MarkTableActive.
 func (s *BasicSession) UnmarkTableActive(oid uint32) {
-	delete(s.activeQueryTables, oid)
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if n := s.activeQueryTables[oid]; n > 1 {
+		s.activeQueryTables[oid] = n - 1
+	} else {
+		delete(s.activeQueryTables, oid)
+	}
 }
 
-// IsTableActive reports whether a table OID is currently being mutated
-// by an active DML statement in this session.
-func (s *BasicSession) IsTableActive(oid uint32) bool {
-	return s.activeQueryTables[oid]
+// triggerPendingOn is AfterTriggerPendingOnRel: a deferred trigger or check of a
+// foreign key waits for a row of the table. The queues of the unique and exclusion
+// constraints do not count: PG's have only the rows that may be duplicates.
+func (s *BasicSession) triggerPendingOn(oid uint32) bool {
+	return slices.ContainsFunc(s.deferredFKChecks, func(c DeferredFKCheck) bool {
+		if c.ref != nil {
+			return c.ref.row.OID == oid
+		}
+		return c.row.stored.OID == oid // the partition, not the owner of the key
+	}) || slices.ContainsFunc(s.deferredTrigEvents, func(e DeferredTriggerEvent) bool { return e.TableOID == oid })
+}
+
+// uses reports whether a running statement of this session uses the table as u says.
+func (s *BasicSession) uses(u TableUse) bool {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	return s.activeQueryTables[u.OID] > 0 || slices.ContainsFunc(s.activeUses, func(uses []TableUse) bool {
+		return slices.ContainsFunc(uses, func(x TableUse) bool { return x.OID == u.OID && (x.Write || !u.Write) })
+	})
 }
 
 // MarkAccessedTempNamespace records that the transaction operated on a

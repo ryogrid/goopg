@@ -1,0 +1,137 @@
+create role zcr createrole login => ok
+create role zsup superuser => ok
+create role zplain => ok
+create role zmem in role zcr => ok
+set role zcr => ok
+create role zplain password 'x' => 42710 role "zplain" already exists
+create role zsup password 'x' => 42710 role "zsup" already exists
+create role zx in role zsup => 42501 permission denied to grant role "zsup" | Only roles with the SUPERUSER attribute may grant roles with the SUPERUSER attribute.
+create role zy in role zplain => 42501 permission denied to grant role "zplain" | Only roles with the ADMIN option on role "zplain" may grant this role.
+create role zz3 role zplain admin zcr => 0LP01 ADMIN option cannot be granted back to your own grantor
+create role zown createdb => 42501 permission denied to create role | Only roles with the CREATEDB attribute may create roles with the CREATEDB attribute.
+create role zown createrole login password 'a superuser b' connection limit 5 valid until '2030-01-01' role zplain => ok
+create role zown2 password null inherit nologin in group zown => ok
+create role zq superuser superuser => 42601 conflicting or redundant options
+create role zq foo => 42601 unrecognized role option "foo"
+create role zq connection limit -5 => 22023 invalid connection limit: -5
+create role zq unencrypted password 'x' => 0A000 UNENCRYPTED PASSWORD is no longer supported
+create role none => 42939 role name "none" is reserved
+create role public => 42939 role name "public" is reserved
+create role current_user => 42939 CURRENT_USER cannot be used as a role name here
+create role pg_x => 42939 role name "pg_x" is reserved | Role names starting with "pg_" are reserved.
+create role zq sysid => 42601 syntax error at end of input
+alter role zown nologin noinherit => ok
+alter role zown createdb => 42501 permission denied to alter role | Only roles with the CREATEDB attribute may change the CREATEDB attribute.
+alter role zown replication => 42501 permission denied to alter role | Only roles with the REPLICATION attribute may change the REPLICATION attribute.
+alter role zown bypassrls => 42501 permission denied to alter role | Only roles with the BYPASSRLS attribute may change the BYPASSRLS attribute.
+alter role zown superuser => 42501 permission denied to alter role | Only roles with the SUPERUSER attribute may change the SUPERUSER attribute.
+alter role zown nosuperuser => 42501 permission denied to alter role | Only roles with the SUPERUSER attribute may change the SUPERUSER attribute.
+alter role zplain login => 42501 permission denied to alter role | Only roles with the CREATEROLE attribute and the ADMIN option on role "zplain" may alter this role.
+alter role zplain password 'y' => 42501 permission denied to alter role | To change another role's password, the current user must have the CREATEROLE attribute and the ADMIN option on the role.
+alter role zsup nologin => 42501 permission denied to alter role | Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute.
+alter role zplain => ok
+alter role zsup => 42501 permission denied to alter role | Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute.
+alter role current_user password 'y' => ok
+alter role zcr nologin => 42501 permission denied to alter role | Only roles with the CREATEROLE attribute and the ADMIN option on role "zcr" may alter this role.
+alter role zown set work_mem='5MB' => ok
+alter role zown reset work_mem => ok
+alter role zplain set work_mem='5MB' => 42501 permission denied to alter role | Only roles with the CREATEROLE attribute and the ADMIN option on role "zplain" may alter this role.
+alter role zsup set work_mem='5MB' => 42501 permission denied to alter role | Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute.
+alter role current_user set work_mem='5MB' => ok
+alter role all set work_mem='5MB' => 42501 permission denied to alter setting | Only roles with the SUPERUSER attribute may alter settings globally.
+alter role all in database postgres set work_mem='5MB' => 42501 must be owner of database postgres
+alter role pg_monitor set work_mem='5MB' => 42939 role name "pg_monitor" is reserved | Cannot alter reserved roles.
+alter role pg_monitor nologin => 42939 role name "pg_monitor" is reserved | Cannot alter reserved roles.
+alter role zplain rename to zplain2 => 42501 permission denied to rename role | Only roles with the CREATEROLE attribute and the ADMIN option on role "zplain" may rename this role.
+alter role zsup rename to zsup3 => 42501 permission denied to rename role | Only roles with the SUPERUSER attribute may rename roles with the SUPERUSER attribute.
+alter role zown rename to zownr => ok
+alter role zownr rename to zown => ok
+alter role zcr rename to zcr2 => 0A000 current user cannot be renamed
+alter role zown rename to zplain => 42710 role "zplain" already exists
+alter role zown rename to pg_zown => 42939 role name "pg_zown" is reserved | Role names starting with "pg_" are reserved.
+alter group zown add user zmem => ok
+alter group zown drop user zmem => ok
+alter group zplain add user zcr => 42501 permission denied to alter role | Only roles with the ADMIN option on role "zplain" may add or drop members.
+alter group zplain drop user zcr => 42501 permission denied to alter role | Only roles with the ADMIN option on role "zplain" may add or drop members.
+alter group zown rename to zown9 => ok
+alter group zown9 rename to zown => ok
+alter user zown with createrole => ok
+alter user zown user zmem => ok
+drop role zplain => 42501 permission denied to drop role | Only roles with the CREATEROLE attribute and the ADMIN option on role "zplain" may drop this role.
+drop role zsup => 42501 permission denied to drop role | Only roles with the SUPERUSER attribute may drop roles with the SUPERUSER attribute.
+drop role zcr => 55006 current user cannot be dropped
+drop role zown2 => ok
+drop role zown, zplain => 42501 permission denied to drop role | Only roles with the CREATEROLE attribute and the ADMIN option on role "zplain" may drop this role.
+drop role nosuch => 42704 role "nosuch" does not exist
+drop role if exists nosuch, zplain => 42501 permission denied to drop role | Only roles with the CREATEROLE attribute and the ADMIN option on role "zplain" may drop this role.
+create database zd1 => 42501 permission denied to create database
+create database zd2 owner zplain => 42501 permission denied to create database
+reset role => ok
+set createrole_self_grant='set,inherit' => ok
+set role zcr => ok
+create role zself => ok
+reset role => ok
+reset createrole_self_grant => ok
+alter role zcr createdb => ok
+set role zcr => ok
+create database zd1 => ok
+create database zd2 owner zplain => 42501 must be able to SET ROLE "zplain"
+create database zd2 owner zself => ok
+create database zd2 owner nosuch => 42704 role "nosuch" does not exist
+create database zd3 template zd1 => ok
+alter database zd1 owner to zplain => 42501 must be able to SET ROLE "zplain"
+alter database zd1 owner to zself => ok
+alter database postgres set work_mem='4MB' => 42501 must be owner of database postgres
+alter database zd1 set work_mem='4MB' => ok
+alter database postgres owner to zcr => 42501 must be owner of database postgres
+alter database postgres connection limit 3 => 42501 must be owner of database postgres
+alter database postgres rename to zz => 42501 must be owner of database postgres
+alter database zd1 rename to zd1b => ok
+alter database zd1b rename to zd1 => ok
+alter database nosuch connection limit 3 => 3D000 database "nosuch" does not exist
+alter database nosuch owner to zcr => 3D000 database "nosuch" does not exist
+set role zmem => ok
+alter database zd1 set work_mem='3MB' => ok
+drop database zd1 => ok
+alter role zmem password 'q' => ok
+alter role zown password 'q' => 42501 permission denied to alter role | To change another role's password, the current user must have the CREATEROLE attribute and the ADMIN option on the role.
+create role q1 => 42501 permission denied to create role | Only roles with the CREATEROLE attribute may create roles.
+drop role zmem => 42501 permission denied to drop role | Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.
+drop role zown => 42501 permission denied to drop role | Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.
+alter role zmem rename to zmm => 0A000 current user cannot be renamed
+reset role => ok
+select datname, datdba::regrole from pg_database where datname like 'z%' order by 1 => ok zd2|zself / zd3|zcr
+select r.rolname,m.rolname,g.rolname,admin_option,inherit_option,set_option from pg_auth_members a join pg_roles r on r.oid=roleid join pg_roles m on m.oid=member join pg_roles g on g.oid=grantor where r.rolname like 'z%' order by 1,2,3 => ok zcr|zmem|postgres|false|true|true / zown|zcr|postgres|true|false|false / zown|zmem|zcr|false|true|true / zown|zplain|zcr|false|true|true / zself|zcr|postgres|true|false|false / zself|zcr|zcr|false|true|true
+select rolname,rolsuper,rolinherit,rolcreaterole,rolcreatedb,rolcanlogin,rolreplication,rolbypassrls,rolconnlimit from pg_roles where rolname like 'z%' order by 1 => ok zcr|false|true|true|true|true|false|false|-1 / zmem|false|true|false|false|false|false|false|-1 / zown|false|false|true|false|false|false|false|5 / zplain|false|true|false|false|false|false|false|-1 / zself|false|true|false|false|false|false|false|-1 / zsup|true|true|false|false|false|false|false|-1
+drop database if exists zd1 => ok
+drop database if exists zd2 => ok
+drop database if exists zd3 => ok
+drop role if exists zself,zx,zy,zz3,zp,zcr,zown,zown2,zmem,zsup,zplain => ok
+select rolname from pg_roles where rolname like 'z%' order by 1 => ok
+do $$ begin execute 'create role zdo'; end $$ => ok
+do $$ begin create role zdo2; end $$ => ok
+do $$ begin execute 'alter role zdo set work_mem=''3MB'''; end $$ => ok
+do $$ begin execute 'create database zdo'; end $$ => 25001 CREATE DATABASE cannot be executed from a function
+do $$ begin execute 'bogus'; end $$ => 42601 syntax error at or near "bogus"
+do $$ begin execute 'create role zdo3'; exception when others then raise notice '%', sqlerrm; end $$ => ok
+create function fr() returns void language plpgsql security definer as $$ begin execute 'create role zdo4 superuser'; end $$ => ok
+create role znob => ok
+set role znob => ok
+do $$ begin execute 'create role zdo5'; end $$ => 42501 permission denied to create role | Only roles with the CREATEROLE attribute may create roles.
+select fr() => ok
+reset role => ok
+do $$ begin execute 'create database zdo'; end $$ => 25001 CREATE DATABASE cannot be executed from a function
+select rolname,rolsuper from pg_roles where rolname like 'zdo%' order by 1 => ok zdo|false / zdo2|false / zdo3|false / zdo4|true
+do $$ begin execute 'drop role zdo'; end $$ => ok
+drop role zdo2 => ok
+drop role zdo3 => ok
+drop role zdo4 => ok
+drop function fr() => ok
+drop role znob => ok
+begin => ok
+create database zdox => 25001 CREATE DATABASE cannot run inside a transaction block
+rollback => ok
+create role zv valid until 'infinity' => ok
+alter role zv valid until 'bogus' => 22007 invalid input syntax for type timestamp with time zone: "bogus"
+select rolvaliduntil from pg_roles where rolname = 'zv' => ok infinity
+drop role zv => ok

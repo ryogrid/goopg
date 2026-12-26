@@ -1,0 +1,223 @@
+-- The fields that name the object of an error.
+\set VERBOSITY verbose
+\set SHOW_CONTEXT never
+create schema s1;
+CREATE SCHEMA
+create domain s1.nn as int not null;
+CREATE DOMAIN
+create domain pos as int constraint cc check (value > 0);
+CREATE DOMAIN
+create table s1.p (a int primary key, b int not null, c int constraint ck check (c > 0), d s1.nn default 1, e pos,
+  f text unique, g int unique nulls not distinct);
+CREATE TABLE
+create table ch (a int references s1.p, x int unique deferrable initially deferred);
+CREATE TABLE
+insert into s1.p (a) values (1);
+ERROR:  23502: null value in column "b" of relation "p" violates not-null constraint
+DETAIL:  Failing row contains (1, null, null, 1, null, null, null).
+SCHEMA NAME:  s1
+TABLE NAME:  p
+COLUMN NAME:  b
+insert into s1.p (a, b, c) values (1, 1, -1);
+ERROR:  23514: new row for relation "p" violates check constraint "ck"
+DETAIL:  Failing row contains (1, 1, -1, 1, null, null, null).
+SCHEMA NAME:  s1
+TABLE NAME:  p
+CONSTRAINT NAME:  ck
+insert into s1.p (a, b, d) values (1, 1, null);
+ERROR:  23502: domain s1.nn does not allow null values
+SCHEMA NAME:  s1
+DATATYPE NAME:  nn
+insert into s1.p (a, b, e) values (1, 1, -1);
+ERROR:  23514: value for domain pos violates check constraint "cc"
+SCHEMA NAME:  public
+DATATYPE NAME:  pos
+CONSTRAINT NAME:  cc
+insert into s1.p (a, b, f) values (1, 1, 'x');
+INSERT 0 1
+insert into s1.p (a, b, g) values (1, 1, 2);
+ERROR:  23505: duplicate key value violates unique constraint "p_pkey"
+DETAIL:  Key (a)=(1) already exists.
+SCHEMA NAME:  s1
+TABLE NAME:  p
+CONSTRAINT NAME:  p_pkey
+insert into s1.p (a, b, f, g) values (2, 1, 'x', 1);
+ERROR:  23505: duplicate key value violates unique constraint "p_f_key"
+DETAIL:  Key (f)=(x) already exists.
+SCHEMA NAME:  s1
+TABLE NAME:  p
+CONSTRAINT NAME:  p_f_key
+insert into s1.p (a, b) values (3, 1);
+ERROR:  23505: duplicate key value violates unique constraint "p_g_key"
+DETAIL:  Key (g)=(null) already exists.
+SCHEMA NAME:  s1
+TABLE NAME:  p
+CONSTRAINT NAME:  p_g_key
+update s1.p set b = null;
+ERROR:  23502: null value in column "b" of relation "p" violates not-null constraint
+DETAIL:  Failing row contains (1, null, null, 1, null, x, null).
+SCHEMA NAME:  s1
+TABLE NAME:  p
+COLUMN NAME:  b
+update s1.p set c = -1;
+ERROR:  23514: new row for relation "p" violates check constraint "ck"
+DETAIL:  Failing row contains (1, 1, -1, 1, null, x, null).
+SCHEMA NAME:  s1
+TABLE NAME:  p
+CONSTRAINT NAME:  ck
+update s1.p set e = -1;
+ERROR:  23514: value for domain pos violates check constraint "cc"
+SCHEMA NAME:  public
+DATATYPE NAME:  pos
+CONSTRAINT NAME:  cc
+insert into s1.p (a, b, f) values (1, 1, 'x') on conflict (f) do update set b = null;
+ERROR:  23502: null value in column "b" of relation "p" violates not-null constraint
+DETAIL:  Failing row contains (1, null, null, 1, null, x, null).
+SCHEMA NAME:  s1
+TABLE NAME:  p
+COLUMN NAME:  b
+copy s1.p (a, b) from stdin;
+ERROR:  23502: null value in column "b" of relation "p" violates not-null constraint
+DETAIL:  Failing row contains (9, null, null, 1, null, null, null).
+SCHEMA NAME:  s1
+TABLE NAME:  p
+COLUMN NAME:  b
+insert into ch values (7);
+ERROR:  23503: insert or update on table "ch" violates foreign key constraint "ch_a_fkey"
+DETAIL:  Key (a)=(7) is not present in table "p".
+SCHEMA NAME:  public
+TABLE NAME:  ch
+CONSTRAINT NAME:  ch_a_fkey
+insert into ch values (1);
+INSERT 0 1
+update ch set a = 9;
+ERROR:  23503: insert or update on table "ch" violates foreign key constraint "ch_a_fkey"
+DETAIL:  Key (a)=(9) is not present in table "p".
+SCHEMA NAME:  public
+TABLE NAME:  ch
+CONSTRAINT NAME:  ch_a_fkey
+delete from s1.p;
+ERROR:  23503: update or delete on table "p" violates foreign key constraint "ch_a_fkey" on table "ch"
+DETAIL:  Key (a)=(1) is still referenced from table "ch".
+SCHEMA NAME:  public
+TABLE NAME:  ch
+CONSTRAINT NAME:  ch_a_fkey
+update s1.p set a = 10;
+ERROR:  23503: update or delete on table "p" violates foreign key constraint "ch_a_fkey" on table "ch"
+DETAIL:  Key (a)=(1) is still referenced from table "ch".
+SCHEMA NAME:  public
+TABLE NAME:  ch
+CONSTRAINT NAME:  ch_a_fkey
+insert into ch values (77) \bind \g
+ERROR:  23503: insert or update on table "ch" violates foreign key constraint "ch_a_fkey"
+DETAIL:  Key (a)=(77) is not present in table "p".
+SCHEMA NAME:  public
+TABLE NAME:  ch
+CONSTRAINT NAME:  ch_a_fkey
+begin;
+BEGIN
+insert into ch values (null, 1), (null, 1);
+INSERT 0 2
+commit;
+ERROR:  23505: duplicate key value violates unique constraint "ch_x_key"
+DETAIL:  Key (x)=(1) already exists.
+SCHEMA NAME:  public
+TABLE NAME:  ch
+CONSTRAINT NAME:  ch_x_key
+create table et (r int, exclude (r with =));
+CREATE TABLE
+insert into et values (1);
+INSERT 0 1
+insert into et values (1);
+ERROR:  23P01: conflicting key value violates exclusion constraint "et_r_excl"
+DETAIL:  Key (r)=(1) conflicts with existing key (r)=(1).
+SCHEMA NAME:  public
+TABLE NAME:  et
+CONSTRAINT NAME:  et_r_excl
+-- partitions
+create table pt (a int, b int) partition by range (a);
+CREATE TABLE
+insert into pt values (1);
+ERROR:  23514: no partition of relation "pt" found for row
+DETAIL:  Partition key of the failing row contains (a) = (1).
+SCHEMA NAME:  public
+TABLE NAME:  pt
+create table pt1 partition of pt for values from (0) to (10);
+CREATE TABLE
+insert into pt1 values (20);
+ERROR:  23514: new row for relation "pt1" violates partition constraint
+DETAIL:  Failing row contains (20, null).
+SCHEMA NAME:  public
+TABLE NAME:  pt1
+create table ptd partition of pt default;
+CREATE TABLE
+insert into pt values (20, 1), (1, null);
+INSERT 0 2
+create table pt2 partition of pt for values from (10) to (30);
+ERROR:  23514: updated partition constraint for default partition "ptd" would be violated by some row
+SCHEMA NAME:  public
+TABLE NAME:  ptd
+create table pt3 (a int, b int);
+CREATE TABLE
+insert into pt3 values (500, 1);
+INSERT 0 1
+alter table pt attach partition pt3 for values from (100) to (200);
+ERROR:  23514: partition constraint of relation "pt3" is violated by some row
+SCHEMA NAME:  public
+TABLE NAME:  pt3
+-- existing rows
+alter table pt alter b set not null;
+ERROR:  23502: column "b" of relation "pt1" contains null values
+SCHEMA NAME:  public
+TABLE NAME:  pt1
+COLUMN NAME:  b
+alter table pt add constraint zz check (b > 5);
+ERROR:  23514: check constraint "zz" of relation "ptd" is violated by some row
+SCHEMA NAME:  public
+TABLE NAME:  ptd
+CONSTRAINT NAME:  zz
+insert into pt3 values (500, 1);
+INSERT 0 1
+create unique index u3 on pt3 (b);
+ERROR:  23505: could not create unique index "u3"
+DETAIL:  Key (b)=(1) is duplicated.
+SCHEMA NAME:  public
+TABLE NAME:  pt3
+CONSTRAINT NAME:  u3
+alter domain pos add check (value > 100);
+ALTER DOMAIN
+insert into s1.p (a, b, e) values (5, 5, 5);
+ERROR:  23514: value for domain pos violates check constraint "pos_check"
+SCHEMA NAME:  public
+DATATYPE NAME:  pos
+CONSTRAINT NAME:  pos_check
+alter domain pos add check (value > 100);
+ALTER DOMAIN
+select 0::pos;
+ERROR:  23514: value for domain pos violates check constraint "cc"
+SCHEMA NAME:  public
+DATATYPE NAME:  pos
+CONSTRAINT NAME:  cc
+select null::s1.nn;
+ERROR:  23502: domain s1.nn does not allow null values
+SCHEMA NAME:  s1
+DATATYPE NAME:  nn
+-- PL/pgSQL
+do $$ begin raise exception 'x' using column = 'c1', constraint = 'c2', datatype = 'd', table = 't', schema = 's'; end $$;
+ERROR:  P0001: x
+SCHEMA NAME:  s
+TABLE NAME:  t
+COLUMN NAME:  c1
+DATATYPE NAME:  d
+CONSTRAINT NAME:  c2
+do $$ begin raise exception 'x' using column = 'c1', column = 'c2'; end $$;
+ERROR:  42601: RAISE option already specified: COLUMN
+do $$ declare s text; t text; k text; n text; y text;
+begin
+  insert into s1.p (a, b, c) values (1, 1, -1);
+exception when others then
+  get stacked diagnostics s = schema_name, t = table_name, k = column_name, n = constraint_name, y = pg_datatype_name;
+  raise notice '% % [%] % [%]', s, t, k, n, y;
+end $$;
+NOTICE:  00000: s1 p [] ck []
+DO

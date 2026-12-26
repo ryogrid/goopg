@@ -58,7 +58,7 @@ func TestSublinkBodyIsSimpleAcceptsTheCorpusWitnesses(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if !sublinkBodyIsSimple(parseSelectForPullup(t, tc.sql)) {
+			if !sublinkBodyIsSimpleIn(parseSelectForPullup(t, tc.sql), nil) {
 				t.Fatal("sublinkBodyIsSimple = false, want true (a plain SELECT over base relations)")
 			}
 		})
@@ -112,7 +112,7 @@ func TestSublinkBodyIsSimpleRefusals(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if sublinkBodyIsSimple(parseSelectForPullup(t, tc.sql)) {
+			if sublinkBodyIsSimpleIn(parseSelectForPullup(t, tc.sql), nil) {
 				t.Fatalf("sublinkBodyIsSimple = true, want false (upstream refuses on %s)", tc.upstream)
 			}
 		})
@@ -128,7 +128,7 @@ func TestSublinkBodyIsSimpleRefusals(t *testing.T) {
 // wrong reason.
 func TestSublinkBodyIsSimpleWhereClauseCallsAreAllowed(t *testing.T) {
 	sel := parseSelectForPullup(t, `select * from t1 where upper(a) = 'X'`)
-	if !sublinkBodyIsSimple(sel) {
+	if !sublinkBodyIsSimpleIn(sel, nil) {
 		t.Fatal("sublinkBodyIsSimple = false, want true (a scalar call in WHERE is not an SRF risk)")
 	}
 }
@@ -137,8 +137,8 @@ func TestSublinkBodyIsSimpleWhereClauseCallsAreAllowed(t *testing.T) {
 // it to a caller's guard: a sublink whose parse tree was not retained must
 // read as "not pull-up-able", never as "simple".
 func TestSublinkBodyIsSimpleNilIsRefused(t *testing.T) {
-	if sublinkBodyIsSimple(nil) {
-		t.Fatal("sublinkBodyIsSimple(nil) = true, want false")
+	if sublinkBodyIsSimpleIn(nil, nil) {
+		t.Fatal("sublinkBodyIsSimpleIn(nil, nil) = true, want false")
 	}
 }
 
@@ -149,8 +149,7 @@ func TestSublinkBodyIsSimpleNilIsRefused(t *testing.T) {
 // `planExistsExpr`/`planInExpr` and unreachable from every later stage.
 //
 // The sublinks sit in the target list, not WHERE, deliberately: a WHERE
-// EXISTS over an eligible shape is rewritten to a pinned Semi join by
-// `unnestSubqueriesInPlan` and the ExistsExpr no longer exists to inspect.
+// EXISTS over an eligible shape is pulled up and the ExistsExpr no longer exists to inspect.
 // What is being pinned here is the resolver's assignment, which is the same
 // call either way.
 func TestSublinkParseTreeIsRetained(t *testing.T) {

@@ -294,9 +294,9 @@ func (e *SlotStartupError) Error() string { return e.Msg }
 
 // CheckStartupRequirements is the per-slot configuration check
 // RestoreSlotFromDisk (slot.c) makes while loading pg_replslot: a logical
-// slot needs, in standby mode, hot_standby on (else a primary that lowers wal_level could leave the standby's logical slots valid
+// slot needs wal_level logical and, in standby mode, hot_standby on (else a primary that lowers wal_level could leave the standby's logical slots valid
 // after promotion). The first offending slot, in name order, is reported.
-// walLevel is unused until the deferred wal_level checks land. M0149-0039.
+// M0149-0039.
 func (s *Slots) CheckStartupRequirements(walLevel string, standbyMode, hotStandby bool) error {
 	s.mu.Lock()
 	names := make([]string, 0, len(s.m))
@@ -310,11 +310,14 @@ func (s *Slots) CheckStartupRequirements(walLevel string, standbyMode, hotStandb
 		kind := s.m[n].Kind
 		s.mu.Unlock()
 		if kind == SlotLogical {
-			// PG's first check here, wal_level < logical, is deferred: goopg
-			// does not refuse to CREATE a logical slot below wal_level logical
-			// (CheckLogicalDecodingRequirements), so refusing to start on one
-			// would strand clusters goopg itself produced. See the deferral
-			// ledger (M0149-0039).
+			// The WAL written without logical information lacks what the slot
+			// needs: resumed later, it would leave out changes.
+			if !strings.EqualFold(walLevel, "logical") {
+				return &SlotStartupError{
+					Msg:  fmt.Sprintf(`logical replication slot "%s" exists, but "wal_level" < "logical"`, n),
+					Hint: `Change "wal_level" to be "logical" or higher.`,
+				}
+			}
 			if standbyMode && !hotStandby {
 				return &SlotStartupError{
 					Msg:  fmt.Sprintf(`logical replication slot "%s" exists on the standby, but "hot_standby" = "off"`, n),

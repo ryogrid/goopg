@@ -1,0 +1,196 @@
+-- EXPLAIN shows the casts that parse analysis adds to the arguments of functions and
+-- aggregates.
+create table t(c1 int, c2 int, c6 varchar(10), n numeric, f float4);
+CREATE TABLE
+explain (verbose, costs off) select sqrt(c2), sqrt(n), ln(c1), c1/2.5, round(n), power(c1, 2) from t;
+                                                                              QUERY PLAN                                                                               
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.t
+   Output: sqrt((c2)::double precision), sqrt(n), ln((c1)::double precision), ((c1)::numeric / 2.5), round(n, 0), power((c1)::double precision, '2'::double precision)
+(2 rows)
+
+explain (verbose, costs off) select c1 from t where sqrt(c2) > 3;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Seq Scan on public.t
+   Output: c1
+   Filter: (sqrt((t.c2)::double precision) > '3'::double precision)
+(3 rows)
+
+explain (verbose, costs off) select count(*) from t group by sqrt(c2);
+                     QUERY PLAN                     
+----------------------------------------------------
+ HashAggregate
+   Output: count(*), (sqrt((c2)::double precision))
+   Group Key: sqrt((t.c2)::double precision)
+   ->  Seq Scan on public.t
+         Output: sqrt((c2)::double precision)
+(5 rows)
+
+explain (verbose, costs off) select c2, percentile_cont(c2/10::numeric) within group (order by c1), percentile_cont(0.5) within group (order by f), percentile_disc(0.5) within group (order by c1) from t group by c2;
+                                                                                                                                             QUERY PLAN                                                                                                                                             
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ GroupAggregate
+   Output: c2, percentile_cont((((c2)::numeric / '10'::numeric))::double precision) WITHIN GROUP (ORDER BY ((c1)::double precision)), percentile_cont('0.5'::double precision) WITHIN GROUP (ORDER BY ((f)::double precision)), percentile_disc('0.5'::double precision) WITHIN GROUP (ORDER BY c1)
+   Group Key: t.c2
+   ->  Sort
+         Output: c2, c1, f
+         Sort Key: t.c2
+         ->  Seq Scan on public.t
+               Output: c2, c1, f
+(8 rows)
+
+explain (verbose, costs off) select percentile_cont(array[0.1,0.5]) within group (order by c1) from t;
+                                                 QUERY PLAN                                                  
+-------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: percentile_cont('{0.1,0.5}'::double precision[]) WITHIN GROUP (ORDER BY ((c1)::double precision))
+   ->  Seq Scan on public.t
+         Output: c1, c2, c6, n, f
+(4 rows)
+
+explain (verbose, costs off) select c1, rank(c1, c2) within group (order by c1, c2), dense_rank(1.5) within group (order by c1), cume_dist('a') within group (order by c6) from t group by c1, c2;
+                                                                                      QUERY PLAN                                                                                      
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ GroupAggregate
+   Output: c1, rank(c1, c2) WITHIN GROUP (ORDER BY c1, c2), dense_rank(1.5) WITHIN GROUP (ORDER BY ((c1)::numeric)), cume_dist('a'::character varying) WITHIN GROUP (ORDER BY c6), c2
+   Group Key: t.c1, t.c2
+   ->  Sort
+         Output: c1, c2, c6
+         Sort Key: t.c1, t.c2
+         ->  Seq Scan on public.t
+               Output: c1, c2, c6
+(8 rows)
+
+explain (verbose, costs off) select avg(c1), sum(f), stddev(c1), corr(c1, f), string_agg(c6, ','), array_agg(c1 order by c1 desc nulls last), regr_slope(c1, n), bool_and(c1 > 2), json_agg(c1), max(c6) from t;
+                                                                                                                                       QUERY PLAN                                                                                                                                       
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: avg(c1), sum(f), stddev(c1), corr((c1)::double precision, (f)::double precision), string_agg((c6)::text, ','::text), array_agg(c1 ORDER BY c1 DESC NULLS LAST), regr_slope((c1)::double precision, (n)::double precision), bool_and((c1 > 2)), json_agg(c1), max((c6)::text)
+   ->  Sort
+         Output: c1, f, c6, n
+         Sort Key: t.c1 DESC NULLS LAST
+         ->  Seq Scan on public.t
+               Output: c1, f, c6, n
+(7 rows)
+
+explain (verbose, costs off) select length(c6), lower(c6), upper(c6::text), substr(c6, 1, 2), concat(c1, c6), abs(c1), greatest(c1, n), coalesce(c6, 'x'), c6 || 'x', c1 || 'x', to_char(c1, '9'), left(c6, 2), mod(c1, 2), mod(c1, n) from t;
+                                                                                                                                                           QUERY PLAN                                                                                                                                                            
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.t
+   Output: length((c6)::text), lower((c6)::text), upper((c6)::text), substr((c6)::text, 1, 2), concat(c1, c6), abs(c1), GREATEST((c1)::numeric, n), COALESCE(c6, 'x'::character varying), ((c6)::text || 'x'::text), ((c1)::text || 'x'::text), to_char(c1, '9'::text), "left"((c6)::text, 2), mod(c1, 2), mod((c1)::numeric, n)
+(2 rows)
+
+-- an aggregate and a function that a foreign scan computes
+create extension postgres_fdw;
+CREATE EXTENSION
+create server lo foreign data wrapper postgres_fdw options (dbname 'x', host '127.0.0.1');
+CREATE SERVER
+create user mapping for public server lo options (user 'postgres');
+CREATE USER MAPPING
+create foreign table rt(c1 int, c2 int, n numeric, c5 timestamp) server lo options (table_name 'nosuch');
+CREATE FOREIGN TABLE
+explain (verbose, costs off) select sum(c2/10::numeric) from rt;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Foreign Scan
+   Output: (sum(((c2)::numeric / '10'::numeric)))
+   Relations: Aggregate on (public.rt)
+   Remote SQL: SELECT sum((c2 / 10::numeric)) FROM public.nosuch
+(4 rows)
+
+explain (verbose, costs off) select c2/10::numeric, sum(c1) from rt group by 1;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Foreign Scan
+   Output: (((c2)::numeric / '10'::numeric)), (sum(c1))
+   Relations: Aggregate on (public.rt)
+   Remote SQL: SELECT (c2 / 10::numeric), sum(c1) FROM public.nosuch GROUP BY 1
+(4 rows)
+
+explain (verbose, costs off) select c2, sum(c1) from rt group by c2 having sum(c2/10::numeric)>1;
+                                                   QUERY PLAN                                                   
+----------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: c2, (sum(c1))
+   Relations: Aggregate on (public.rt)
+   Remote SQL: SELECT c2, sum(c1) FROM public.nosuch GROUP BY 1 HAVING ((sum((c2 / 10::numeric)) > 1::numeric))
+(4 rows)
+
+explain (verbose, costs off) select c2, percentile_cont(c2/10::numeric) within group (order by c1), round(n), trunc(n) from rt where c2 < 10 group by c2, n order by c2;
+                                                                                                     QUERY PLAN                                                                                                      
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: c2, (percentile_cont((((c2)::numeric / '10'::numeric))::double precision) WITHIN GROUP (ORDER BY ((c1)::double precision))), (round(n, 0)), (trunc(n, 0)), n
+   Relations: Aggregate on (public.rt)
+   Remote SQL: SELECT c2, percentile_cont((c2 / 10::numeric)) WITHIN GROUP (ORDER BY (c1) ASC NULLS LAST), round(n, 0), trunc(n, 0), n FROM public.nosuch WHERE ((c2 < 10)) GROUP BY 1, 5 ORDER BY c2 ASC NULLS LAST
+(4 rows)
+
+explain (verbose, costs off) select count(c2) w, c2 x, 5 y, 7.0 z from rt group by 2, y, 9.0::int order by 2;
+                                                  QUERY PLAN                                                  
+--------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: (count(c2)), c2, 5, 7.0, 9
+   Relations: Aggregate on (public.rt)
+   Remote SQL: SELECT count(c2), c2, 5, 7.0, 9 FROM public.nosuch GROUP BY 2, 3, 5 ORDER BY c2 ASC NULLS LAST
+(4 rows)
+
+-- a sort by the operator of a user
+create operator family my_f using btree;
+CREATE OPERATOR FAMILY
+create function my_cmp(a int, b int) returns int language internal immutable as 'btint4cmp';
+CREATE FUNCTION
+create operator public.<^ (leftarg=int4, rightarg=int4, procedure=int4eq);
+CREATE OPERATOR
+create operator public.=^ (leftarg=int4, rightarg=int4, procedure=int4lt);
+CREATE OPERATOR
+create operator public.>^ (leftarg=int4, rightarg=int4, procedure=int4gt);
+CREATE OPERATOR
+create operator class my_ops for type int using btree family my_f as operator 1 public.<^, operator 3 public.=^, operator 5 public.>^, function 1 my_cmp(int, int);
+CREATE OPERATOR CLASS
+explain (verbose, costs off) select array_agg(c1 order by c1 using operator(public.<^)) from t;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Aggregate
+   Output: array_agg(c1 ORDER BY c1 USING <^ NULLS LAST)
+   ->  Sort
+         Output: c1
+         Sort Key: t.c1 USING <^
+         ->  Seq Scan on public.t
+               Output: c1
+(7 rows)
+
+explain (verbose, costs off) select array_agg(c1 order by c1 using operator(public.>^)) from t;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Aggregate
+   Output: array_agg(c1 ORDER BY c1 USING >^ NULLS FIRST)
+   ->  Sort
+         Output: c1
+         Sort Key: t.c1 USING >^
+         ->  Seq Scan on public.t
+               Output: c1
+(7 rows)
+
+explain (verbose, costs off) select array_agg(c1 order by c1 using operator(public.>^) nulls last), array_agg(c1 order by c1 using >) from t;
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Aggregate
+   Output: array_agg(c1 ORDER BY c1 USING >^ NULLS LAST), array_agg(c1 ORDER BY c1 DESC)
+   ->  Sort
+         Output: c1
+         Sort Key: t.c1 USING >^ NULLS LAST
+         ->  Seq Scan on public.t
+               Output: c1
+(7 rows)
+
+explain (verbose, costs off) select c1 from t order by c1 using operator(public.>^) nulls last;
+              QUERY PLAN              
+--------------------------------------
+ Sort
+   Output: c1
+   Sort Key: t.c1 USING >^ NULLS LAST
+   ->  Seq Scan on public.t
+         Output: c1
+(5 rows)
+

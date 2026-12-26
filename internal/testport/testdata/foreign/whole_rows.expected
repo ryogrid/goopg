@@ -1,0 +1,278 @@
+-- The name of a relation as a value: a join returns the row as one value, or NULL for a row that an outer join adds.
+create extension postgres_fdw;
+CREATE EXTENSION
+do $$ begin execute format('create server fdwr_lb foreign data wrapper postgres_fdw options (dbname %L, host %L, port %L)', current_database(), '127.0.0.1', current_setting('port')); end $$;
+DO
+create user mapping for current_user server fdwr_lb options (user 'postgres', password_required 'false');
+CREATE USER MAPPING
+create table fdwr_wa (id int primary key, "B b" text, gone int, n numeric, arr text[], d date); alter table fdwr_wa drop column gone;
+CREATE TABLE
+ALTER TABLE
+insert into fdwr_wa select i, case when i % 4 = 0 then null else 'x,"' || i end, i / 3.0, array['a', null, 'b"' || i], date '2024-01-01' + i from generate_series(1, 12) i;
+INSERT 0 12
+create table fdwr_wb (id int, v text); insert into fdwr_wb select i, 'v' || i from generate_series(1, 20, 3) i;
+CREATE TABLE
+INSERT 0 7
+create foreign table fdwr_fa (id int, "B b" text, x int, n numeric, arr text[], d date) server fdwr_lb options (table_name 'fdwr_wa'); alter foreign table fdwr_fa drop column x;
+CREATE FOREIGN TABLE
+ALTER FOREIGN TABLE
+create foreign table fdwr_fb (id int, v text) server fdwr_lb options (table_name 'fdwr_wb');
+CREATE FOREIGN TABLE
+set enable_hashjoin = off; set enable_mergejoin = off; set enable_nestloop = off;
+SET
+SET
+SET
+explain (verbose, costs off) select fdwr_fa from fdwr_fa where id < 6;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Foreign Scan on public.fdwr_fa
+   Output: fdwr_fa.*
+   Remote SQL: SELECT id, "B b", n, arr, d FROM public.fdwr_wa WHERE ((id < 6))
+(3 rows)
+
+select fdwr_fa from fdwr_fa where id < 6 order by id;
+                               fdwr_fa                               
+---------------------------------------------------------------------
+ (1,"x,""1",0.33333333333333333333,"{a,NULL,""b\\""1""}",2024-01-02)
+ (2,"x,""2",0.66666666666666666667,"{a,NULL,""b\\""2""}",2024-01-03)
+ (3,"x,""3",1.00000000000000000000,"{a,NULL,""b\\""3""}",2024-01-04)
+ (4,,1.3333333333333333,"{a,NULL,""b\\""4""}",2024-01-05)
+ (5,"x,""5",1.6666666666666667,"{a,NULL,""b\\""5""}",2024-01-06)
+(5 rows)
+
+explain (verbose, costs off) select a, b from fdwr_fa a left join fdwr_fb b on a.id = b.id order by a.id;
+                                                                                                                            QUERY PLAN                                                                                                                            
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: a.*, b.*, a.id
+   Sort Key: a.id
+   ->  Foreign Scan
+         Output: a.*, b.*, a.id
+         Relations: (public.fdwr_fa a) LEFT JOIN (public.fdwr_fb b)
+         Remote SQL: SELECT CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1."B b", r1.n, r1.arr, r1.d) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.v) END, r1.id FROM (public.fdwr_wa r1 LEFT JOIN public.fdwr_wb r2 ON (((r1.id = r2.id))))
+(7 rows)
+
+select a, b from fdwr_fa a left join fdwr_fb b on a.id = b.id order by a.id;
+                                  a                                  |    b     
+---------------------------------------------------------------------+----------
+ (1,"x,""1",0.33333333333333333333,"{a,NULL,""b\\""1""}",2024-01-02) | (1,v1)
+ (2,"x,""2",0.66666666666666666667,"{a,NULL,""b\\""2""}",2024-01-03) | 
+ (3,"x,""3",1.00000000000000000000,"{a,NULL,""b\\""3""}",2024-01-04) | 
+ (4,,1.3333333333333333,"{a,NULL,""b\\""4""}",2024-01-05)            | (4,v4)
+ (5,"x,""5",1.6666666666666667,"{a,NULL,""b\\""5""}",2024-01-06)     | 
+ (6,"x,""6",2.0000000000000000,"{a,NULL,""b\\""6""}",2024-01-07)     | 
+ (7,"x,""7",2.3333333333333333,"{a,NULL,""b\\""7""}",2024-01-08)     | (7,v7)
+ (8,,2.6666666666666667,"{a,NULL,""b\\""8""}",2024-01-09)            | 
+ (9,"x,""9",3.0000000000000000,"{a,NULL,""b\\""9""}",2024-01-10)     | 
+ (10,"x,""10",3.3333333333333333,"{a,NULL,""b\\""10""}",2024-01-11)  | (10,v10)
+ (11,"x,""11",3.6666666666666667,"{a,NULL,""b\\""11""}",2024-01-12)  | 
+ (12,,4.0000000000000000,"{a,NULL,""b\\""12""}",2024-01-13)          | 
+(12 rows)
+
+explain (verbose, costs off) select a, a.id from fdwr_fa a join fdwr_fb b on a.id = b.id order by a.id;
+                                                                                             QUERY PLAN                                                                                              
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: a.*, a.id
+   Sort Key: a.id
+   ->  Foreign Scan
+         Output: a.*, a.id
+         Relations: (public.fdwr_fa a) INNER JOIN (public.fdwr_fb b)
+         Remote SQL: SELECT CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1."B b", r1.n, r1.arr, r1.d) END, r1.id FROM (public.fdwr_wa r1 INNER JOIN public.fdwr_wb r2 ON (((r1.id = r2.id))))
+(7 rows)
+
+select a, a.id, a.n from fdwr_fa a join fdwr_fb b on a.id = b.id order by a.id;
+                                  a                                  | id |           n            
+---------------------------------------------------------------------+----+------------------------
+ (1,"x,""1",0.33333333333333333333,"{a,NULL,""b\\""1""}",2024-01-02) |  1 | 0.33333333333333333333
+ (4,,1.3333333333333333,"{a,NULL,""b\\""4""}",2024-01-05)            |  4 |     1.3333333333333333
+ (7,"x,""7",2.3333333333333333,"{a,NULL,""b\\""7""}",2024-01-08)     |  7 |     2.3333333333333333
+ (10,"x,""10",3.3333333333333333,"{a,NULL,""b\\""10""}",2024-01-11)  | 10 |     3.3333333333333333
+(4 rows)
+
+explain (verbose, costs off) select b from fdwr_fa a full join fdwr_fb b on a.id = b.id and a.id < 5 order by a.id, b.id;
+                                                                                             QUERY PLAN                                                                                              
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: b.*, a.id, b.id
+   Sort Key: a.id, b.id
+   ->  Foreign Scan
+         Output: b.*, a.id, b.id
+         Relations: (public.fdwr_fa a) FULL JOIN (public.fdwr_fb b)
+         Remote SQL: SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.v) END, r1.id, r2.id FROM (public.fdwr_wa r1 FULL JOIN public.fdwr_wb r2 ON (((r1.id < 5)) AND ((r1.id = r2.id))))
+(7 rows)
+
+select a is null, b is null, b, a.tableoid::regclass, b.tableoid::regclass from fdwr_fa a full join fdwr_fb b on a.id = b.id and a.id < 5 order by a.id, b.id;
+ ?column? | ?column? |    b     | tableoid | tableoid 
+----------+----------+----------+----------+----------
+ f        | f        | (1,v1)   | fdwr_fa  | fdwr_fb
+ f        | t        |          | fdwr_fa  | 
+ f        | t        |          | fdwr_fa  | 
+ f        | f        | (4,v4)   | fdwr_fa  | fdwr_fb
+ f        | t        |          | fdwr_fa  | 
+ f        | t        |          | fdwr_fa  | 
+ f        | t        |          | fdwr_fa  | 
+ f        | t        |          | fdwr_fa  | 
+ f        | t        |          | fdwr_fa  | 
+ f        | t        |          | fdwr_fa  | 
+ f        | t        |          | fdwr_fa  | 
+ f        | t        |          | fdwr_fa  | 
+ t        | f        | (7,v7)   |          | fdwr_fb
+ t        | f        | (10,v10) |          | fdwr_fb
+ t        | f        | (13,v13) |          | fdwr_fb
+ t        | f        | (16,v16) |          | fdwr_fb
+ t        | f        | (19,v19) |          | fdwr_fb
+(17 rows)
+
+explain (verbose, costs off) select count(a), count(b) from fdwr_fa a left join fdwr_fb b on a.id = b.id;
+                                                                                                                        QUERY PLAN                                                                                                                         
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: count(a.*), count(b.*)
+   ->  Foreign Scan
+         Output: a.*, b.*
+         Relations: (public.fdwr_fa a) LEFT JOIN (public.fdwr_fb b)
+         Remote SQL: SELECT CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1."B b", r1.n, r1.arr, r1.d) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.v) END FROM (public.fdwr_wa r1 LEFT JOIN public.fdwr_wb r2 ON (((r1.id = r2.id))))
+(6 rows)
+
+select count(a), count(b), count(*) from fdwr_fa a left join fdwr_fb b on a.id = b.id;
+ count | count | count 
+-------+-------+-------
+    12 |     4 |    12
+(1 row)
+
+select (a).n, row_to_json(b) from fdwr_fa a join fdwr_fb b on a.id = b.id order by a.id;
+           n            |     row_to_json     
+------------------------+---------------------
+ 0.33333333333333333333 | {"id":1,"v":"v1"}
+     1.3333333333333333 | {"id":4,"v":"v4"}
+     2.3333333333333333 | {"id":7,"v":"v7"}
+     3.3333333333333333 | {"id":10,"v":"v10"}
+(4 rows)
+
+explain (verbose, costs off) select (a)."B b" from fdwr_fa a join fdwr_fb b on a.id = b.id order by a.id;
+                                                       QUERY PLAN                                                        
+-------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: a."B b", a.id
+   Sort Key: a.id
+   ->  Foreign Scan
+         Output: a."B b", a.id
+         Relations: (public.fdwr_fa a) INNER JOIN (public.fdwr_fb b)
+         Remote SQL: SELECT r1."B b", r1.id FROM (public.fdwr_wa r1 INNER JOIN public.fdwr_wb r2 ON (((r1.id = r2.id))))
+(7 rows)
+
+explain (verbose, costs off) update fdwr_fb set v = 'q' where id = 4 returning fdwr_fb;
+                                          QUERY PLAN                                          
+----------------------------------------------------------------------------------------------
+ Update on public.fdwr_fb
+   Output: fdwr_fb.*
+   ->  Foreign Update on public.fdwr_fb
+         Remote SQL: UPDATE public.fdwr_wb SET v = 'q'::text WHERE ((id = 4)) RETURNING id, v
+(4 rows)
+
+update fdwr_fb set v = 'q' where id = 4 returning fdwr_fb, fdwr_fb.*;
+ fdwr_fb | id | v 
+---------+----+---
+ (4,q)   |  4 | q
+(1 row)
+
+UPDATE 1
+explain (verbose, costs off) delete from fdwr_fb where id = 7 returning fdwr_fb;
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Delete on public.fdwr_fb
+   Output: fdwr_fb.*
+   ->  Foreign Delete on public.fdwr_fb
+         Remote SQL: DELETE FROM public.fdwr_wb WHERE ((id = 7)) RETURNING id, v
+(4 rows)
+
+delete from fdwr_fb where id = 7 returning fdwr_fb;
+ fdwr_fb 
+---------
+ (7,v7)
+(1 row)
+
+DELETE 1
+explain (verbose, costs off) update fdwr_fb set v = a."B b" from fdwr_fa a where a.id = fdwr_fb.id returning fdwr_fb, a;
+                                                                                                        QUERY PLAN                                                                                                        
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Update on public.fdwr_fb
+   Output: fdwr_fb.*, a.*
+   ->  Foreign Update
+         Remote SQL: UPDATE public.fdwr_wb r1 SET v = r2."B b" FROM public.fdwr_wa r2 WHERE ((r1.id = r2.id)) RETURNING r1.id, r1.v, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2."B b", r2.n, r2.arr, r2.d) END
+(4 rows)
+
+update fdwr_fb set v = a."B b" from fdwr_fa a where a.id = fdwr_fb.id returning fdwr_fb, a;
+    fdwr_fb    |                                  a                                  
+---------------+---------------------------------------------------------------------
+ (1,"x,""1")   | (1,"x,""1",0.33333333333333333333,"{a,NULL,""b\\""1""}",2024-01-02)
+ (10,"x,""10") | (10,"x,""10",3.3333333333333333,"{a,NULL,""b\\""10""}",2024-01-11)
+ (4,)          | (4,,1.3333333333333333,"{a,NULL,""b\\""4""}",2024-01-05)
+(3 rows)
+
+UPDATE 3
+update fdwr_fb set v = 'x' where id < 10;
+UPDATE 2
+explain (verbose, costs off) select a from fdwr_fa a, fdwr_fb b where a.id = b.id for update of a;
+                                                                                                                              QUERY PLAN                                                                                                                               
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: a.*, a.*, b.*
+   Relations: (public.fdwr_fa a) INNER JOIN (public.fdwr_fb b)
+   Remote SQL: SELECT CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1."B b", r1.n, r1.arr, r1.d) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.v) END FROM (public.fdwr_wa r1 INNER JOIN public.fdwr_wb r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+(4 rows)
+
+select a from fdwr_fa a, fdwr_fb b where a.id = b.id order by a.id for update of a;
+                                  a                                  
+---------------------------------------------------------------------
+ (1,"x,""1",0.33333333333333333333,"{a,NULL,""b\\""1""}",2024-01-02)
+ (4,,1.3333333333333333,"{a,NULL,""b\\""4""}",2024-01-05)
+ (10,"x,""10",3.3333333333333333,"{a,NULL,""b\\""10""}",2024-01-11)
+(3 rows)
+
+select a, s.b from fdwr_fa a, lateral (select b from fdwr_fb b where b.id = a.id) s order by a.id;
+                                  a                                  |       b       
+---------------------------------------------------------------------+---------------
+ (1,"x,""1",0.33333333333333333333,"{a,NULL,""b\\""1""}",2024-01-02) | (1,x)
+ (4,,1.3333333333333333,"{a,NULL,""b\\""4""}",2024-01-05)            | (4,x)
+ (10,"x,""10",3.3333333333333333,"{a,NULL,""b\\""10""}",2024-01-11)  | (10,"x,""10")
+(3 rows)
+
+select distinct b from fdwr_fa a right join fdwr_fb b on a.id = b.id order by 1;
+       b       
+---------------
+ (1,x)
+ (4,x)
+ (10,"x,""10")
+ (13,v13)
+ (16,v16)
+ (19,v19)
+(6 rows)
+
+insert into fdwr_fb values (90, 'n') returning fdwr_fb;
+ fdwr_fb 
+---------
+ (90,n)
+(1 row)
+
+INSERT 0 1
+alter foreign table fdwr_fb drop column v; alter foreign table fdwr_fb add column v int;
+ALTER FOREIGN TABLE
+ALTER FOREIGN TABLE
+select fdwr_fb from fdwr_fb;
+ERROR:  invalid input syntax for type integer: "v13"
+CONTEXT:  column "v" of foreign table "fdwr_fb"
+select b from fdwr_fa a join fdwr_fb b on a.id = b.id;
+ERROR:  invalid input syntax for type integer: "x,"10"
+CONTEXT:  whole-row reference to foreign table "b"
+select b.v from fdwr_fa a join fdwr_fb b on a.id = b.id;
+ERROR:  invalid input syntax for type integer: "x,"10"
+CONTEXT:  column "v" of foreign table "b"
+drop table fdwr_wa, fdwr_wb; drop server fdwr_lb cascade;
+DROP TABLE
+NOTICE:  drop cascades to 3 other objects
+DETAIL:  drop cascades to user mapping for postgres on server fdwr_lb
+drop cascades to foreign table fdwr_fa
+drop cascades to foreign table fdwr_fb
+DROP SERVER

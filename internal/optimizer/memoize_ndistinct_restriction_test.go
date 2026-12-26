@@ -24,12 +24,12 @@ func TestMemoizeKeyNDistinctAppliesRestrictionTerm(t *testing.T) {
 	ip := inner.CheapestParameterized[1]
 
 	s.relInfos[0].filteredRows = tuples
-	if nd, def := memoizeKeyNDistinct(s, ip, outerRelids); def || nd != 1830 {
+	if nd, def := memoizeKeyNDistinct(s, testMemoizeKeys(t, s, ip, outerRelids)); def || nd != 1830 {
 		t.Fatalf("unfiltered outer: ndistinct = %v (default %v), want the column's 1830", nd, def)
 	}
 
 	s.relInfos[0].filteredRows = 88
-	nd, def := memoizeKeyNDistinct(s, ip, outerRelids)
+	nd, def := memoizeKeyNDistinct(s, testMemoizeKeys(t, s, ip, outerRelids))
 	if def || nd != 86 {
 		t.Fatalf("outer filtered to 88 rows: ndistinct = %v (default %v), want PG's 86", nd, def)
 	}
@@ -38,7 +38,7 @@ func TestMemoizeKeyNDistinctAppliesRestrictionTerm(t *testing.T) {
 	// not 86 squared.
 	dup := *ip
 	dup.IndexClauses = append(append([]indexPathClause(nil), ip.IndexClauses...), ip.IndexClauses[0])
-	if got, _ := memoizeKeyNDistinct(s, &dup, outerRelids); got != 86 {
+	if got, _ := memoizeKeyNDistinct(s, testMemoizeKeys(t, s, &dup, outerRelids)); got != 86 {
 		t.Fatalf("repeated key: ndistinct = %v, want 86", got)
 	}
 
@@ -46,7 +46,7 @@ func TestMemoizeKeyNDistinctAppliesRestrictionTerm(t *testing.T) {
 	// prices below the bare probe — the comparison PG's add_path makes.
 	cp := defaultCostParams()
 	outer := scanRel(outerRelids, 88, estScanPages(88, 32))
-	p := getMemoizePath(s, outer, outer.CheapestTotal, ip, cp)
+	p := getMemoizePath(s, outer, outer.CheapestTotal, ip, nil, cp)
 	if p == nil {
 		t.Fatal("no Memoize path for an eligible probe")
 	}
@@ -55,9 +55,8 @@ func TestMemoizeKeyNDistinctAppliesRestrictionTerm(t *testing.T) {
 	}
 }
 
-// TestClonedNLIKeepsItsCache pins M0146-0199's second half: the kept-sublink
-// rebase clones a SubPlan's plan through clonePlanReplacingOuter, and the
-// clone used to drop InnerMemo, so a join costed with PG's Memoize (TPC-DS
+// TestClonedNLIKeepsItsCache pins M0146-0199's second half: a copy
+// of a plan used to drop InnerMemo, so a join costed with PG's Memoize (TPC-DS
 // SF1 Q32, Nested Loop 996.41) ran and printed without one. The cache must
 // survive the clone and the offset remap, wrap the clone's own probe, and be
 // keyed on that probe's keys.
@@ -101,8 +100,6 @@ func TestClonedNLIKeepsItsCache(t *testing.T) {
 			t.Fatalf("%s: EstEntries %d, want 128", name, nli.InnerMemo.EstEntries)
 		}
 	}
-	cl, err := clonePlanReplacingOuter(orig, nil)
-	check("clonePlanReplacingOuter", cl, err)
 	rm, err := remapSourceTableIdx(orig, 2)
 	check("remapSourceTableIdx", rm, err)
 

@@ -97,30 +97,3 @@ func TestPageFreezeBySlotsEmptyListIsNoOp(t *testing.T) {
 		}
 	}
 }
-
-// TestPageFreezeOldTuplesReportsFrozenSlots pins that the
-// producer-side `PageFreezeOldTuples` populates `FrozenSlots`
-// with the same 1-based slot numbers a replay record needs.
-// (M0080-0001.)
-func TestPageFreezeOldTuplesReportsFrozenSlots(t *testing.T) {
-	page := make(Page, BlockSize)
-	_ = InitPage(page)
-	// 4 tuples: xmin 100, 200, 50, 300. FreezeBelow=150 → slots 1 & 3 freeze.
-	xmins := []TransactionID{100, 200, 50, 300}
-	for _, xmin := range xmins {
-		tup := NewHeapTuple(xmin, InvalidTransactionID, []byte("x"))
-		if _, err := PageAddHeapTuple(page, tup); err != nil {
-			t.Fatal(err)
-		}
-	}
-	stats, err := PageFreezeOldTuples(page, 150)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stats.Frozen != 2 {
-		t.Errorf("Frozen=%d, want 2", stats.Frozen)
-	}
-	if len(stats.FrozenSlots) != 2 || stats.FrozenSlots[0] != 1 || stats.FrozenSlots[1] != 3 {
-		t.Errorf("FrozenSlots=%v, want [1 3]", stats.FrozenSlots)
-	}
-}

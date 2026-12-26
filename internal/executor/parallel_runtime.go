@@ -266,14 +266,9 @@ func (g *ParallelGroup) fail(err error) {
 // see "context canceled" instead of the error that actually caused the query
 // to fail. Cancellation is a CONSEQUENCE of failure here, not a peer of it.
 //
-// Two obligations on the caller, both load-bearing:
-//
-//   - Drain whatever channel the workers send on BEFORE calling Wait, or a
-//     worker blocked on a send never observes cancellation and Wait deadlocks.
-//     That is the classic Go shutdown bug, and it is why the Gather operator's
-//     Close drains first.
-//   - Call Cancel first when terminating early (LIMIT satisfied, error above
-//     the Gather); Wait alone waits for workers to finish naturally.
+// A caller that terminates early (LIMIT satisfied, error above the Gather) uses
+// Shutdown: Wait alone waits for the workers to finish naturally, and for ever
+// if one of them waits for the caller to read its rows.
 //
 // Worker lifetime is strictly nested inside the statement: the statement mctx
 // is released by a defer in the dispatcher and cascades to the workers'
@@ -286,9 +281,37 @@ func (g *ParallelGroup) Wait() error {
 	return g.errBox.get()
 }
 
-// Cancel stops the workers without waiting. Wait must still be called, and the
-// caller must drain the workers' output channel first.
+// Cancel stops the workers without waiting. Wait must still be called.
 func (g *ParallelGroup) Cancel() { g.cancel() }
+
+// receiveRow waits for the next message of the workers. Their channel ends when
+// they do, and they end on a cancel request, but the leader looks at the
+// interrupt itself as well (WaitLatch with CHECK_FOR_INTERRUPTS): it has to
+// leave although a worker does not.
+func receiveRow[T any](ctx *Context, ch <-chan T) (msg T, ok bool, err error) {
+	select {
+	case msg, ok = <-ch:
+		return msg, ok, nil
+	default:
+	}
+	var done <-chan struct{}
+	if ctx != nil && ctx.Ctx != nil {
+		done = ctx.Ctx.Done()
+	}
+	select {
+	case msg, ok = <-ch:
+		return msg, ok, nil
+	case <-done:
+		return msg, false, statementCanceled(ctx.Ctx.Err())
+	}
+}
+
+// Shutdown stops the workers and joins them. A worker sends its rows only in a
+// select with the group's context, so nobody has to read what is left.
+func (g *ParallelGroup) Shutdown() error {
+	g.cancel()
+	return g.Wait()
+}
 
 // parallelLeaderOpenError picks the error a Gather returns when opening the
 // leader's own share failed with err. errParallelHashAbandoned only stops a

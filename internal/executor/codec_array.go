@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/adt/fixedgeo"
@@ -25,7 +24,7 @@ import (
 // PG-faithful. The blob round-trips back to the same "{1,2,3}" text on read.
 // M0118-0002 (predicate-gin enabler, design 0118-0138).
 //
-// Layout of a 1-D, no-NULL ArrayType (the only shape goopg writes today):
+// Layout of a 1-D, no-NULL ArrayType (n dimensions have n dims, then n lbounds):
 //
 //	[0:4]   varlena header   = total_size << 2   (uncompressed, LE)
 //	[4:8]   ndim             = 1
@@ -69,14 +68,25 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 		// still round-trips (the executor never type-checks element contents).
 		oid, align, varlena = 25, 4, true
 	}
-	parsed := parseTextArrayElemsDelim(d.StringValue(), array.ElemDelim(t.Name))
-	elems := make([]string, len(parsed))
-	isNull := make([]bool, len(parsed))
-	for i, pe := range parsed {
-		elems[i] = pe.Text
-		// ReadArrayStr: only the unquoted, unescaped token NULL (any case)
-		// is a NULL element; "NULL" quoted is the four-letter string.
-		isNull[i] = !pe.Quoted && strings.EqualFold(pe.Text, "NULL")
+	dims, lower := []int(nil), []int{1}
+	var elems []string
+	var isNull []bool
+	if text := d.StringValue(); arrayTextIsMultiDim(text) {
+		v, perr := array.Parse(text, array.ElemDelim(t.Name))
+		if perr != nil {
+			return nil, arrayInputError(perr, pos)
+		}
+		dims, lower = v.Dims, v.Lower
+		for _, e := range v.Elems {
+			elems, isNull = append(elems, e.Text), append(isNull, e.Null)
+		}
+	} else {
+		for _, pe := range parseTextArrayElemsDelim(text, array.ElemDelim(t.Name)) {
+			// ReadArrayStr: only the unquoted, unescaped token NULL (any case)
+			// is a NULL element; "NULL" quoted is the four-letter string.
+			elems, isNull = append(elems, pe.Text), append(isNull, !pe.Quoted && strings.EqualFold(pe.Text, "NULL"))
+		}
+		dims = []int{len(elems)}
 	}
 	if len(elems) == 0 {
 		return emptyArrayTypeBytes(oid), nil
@@ -86,7 +96,7 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 			if isNull[i] {
 				continue
 			}
-			ce, err := applyArrayElemTypmod(t, e)
+			ce, err := applyArrayElemTypmod(ctx, t, e)
 			if err != nil {
 				return nil, err
 			}
@@ -140,22 +150,25 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 	if pad := alignPad(len(body), align); pad > 0 {
 		body = append(body, make([]byte, pad)...)
 	}
-	dataStart := arrayHeaderSize
+	header := arrayHeaderSize + 8*(len(dims)-1)
+	dataStart := header
 	dataOffset := 0
 	if hasNulls {
-		dataStart = arrayHeaderSize + len(bitmap)
+		dataStart = header + len(bitmap)
 		dataStart += alignPad(dataStart, 8) // MAXALIGN
 		dataOffset = dataStart
 	}
 	total := dataStart + len(body)
 	buf := make([]byte, total)
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(total)<<2)
-	binary.LittleEndian.PutUint32(buf[4:8], 1)                    // ndim
-	binary.LittleEndian.PutUint32(buf[8:12], uint32(dataOffset))  // dataoffset (0 = no nulls)
-	binary.LittleEndian.PutUint32(buf[12:16], oid)                // elemtype
-	binary.LittleEndian.PutUint32(buf[16:20], uint32(len(elems))) // dims[0]
-	binary.LittleEndian.PutUint32(buf[20:24], 1)                  // lbound[0]
-	copy(buf[arrayHeaderSize:], bitmap)
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(dims)))
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(dataOffset)) // 0 = no nulls
+	binary.LittleEndian.PutUint32(buf[12:16], oid)               // elemtype
+	for i := range dims {
+		binary.LittleEndian.PutUint32(buf[16+4*i:], uint32(int32(dims[i])))
+		binary.LittleEndian.PutUint32(buf[16+4*(len(dims)+i):], uint32(int32(lower[i])))
+	}
+	copy(buf[header:], bitmap)
 	copy(buf[dataStart:], body)
 	return buf, nil
 }
@@ -165,10 +178,31 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 // with the column's typmod for every element (arrayfuncs.c ReadArrayStr →
 // InputFunctionCallSafe(..., typmod)): varchar(n) and char(n) check the length
 // (trailing spaces trimmed first) and char(n) pads; numeric(p,s) rounds and
-// checks the precision (apply_typmod). The scalar arms are the same code the
+// checks the precision (apply_typmod); the types of time round theirs. The scalar arms are the same code the
 // column paths use. M0149-0001h1a46.
-func applyArrayElemTypmod(t catalog.Type, e string) (string, error) {
-	switch strings.ToLower(t.Name) {
+func applyArrayElemTypmod(ctx *Context, t catalog.Type, e string) (string, error) {
+	t.IsArray = false
+	switch t.Name {
+	case "interval":
+		d, err := roundIntervalDatumToTypmod(NewStringDatum(e), intervalColumnTypmod(t))
+		if err != nil {
+			return "", err
+		}
+		return fieldText(ctx, t, d), nil
+	case "timestamp", "timestamp without time zone", "timestamptz", "timestamp with time zone":
+		d, err := evalCast(NewStringDatum(e), t.Name, 0, ctx)
+		if err != nil {
+			return "", err
+		}
+		return fieldText(ctx, t, roundTimestampDatumToPrecision(d, timeColumnPrecision(t))), nil
+	case "time", "time without time zone", "timetz", "time with time zone":
+		d, err := evalCast(NewStringDatum(e), t.Name, 0, ctx)
+		if err != nil {
+			return "", err
+		}
+		return fieldText(ctx, t, roundTimeDatumToPrecision(d, timeColumnPrecision(t))), nil
+	case "bit", "varbit", "bit varying":
+		return coerceTextLikeDatum(t, NewStringDatum(e))
 	case "varchar", "character varying":
 		return coerceTextLikeDatum(catalog.Type{Name: "varchar", Args: t.Args}, NewStringDatum(e))
 	case "bpchar", "char", "character":
@@ -187,52 +221,50 @@ func applyArrayElemTypmod(t catalog.Type, e string) (string, error) {
 		}
 		return e, nil
 	}
-	return e, nil
+	name, datetime := datetimeElemName(t.Name)
+	if !datetime || len(t.Args) == 0 {
+		return e, nil
+	}
+	d, err := evalCast(NewStringDatum(e), name, 0, nil)
+	if err != nil {
+		return "", err
+	}
+	switch name {
+	case "time", "timetz":
+		d = roundTimeDatumToPrecision(d, t.Args[0])
+	case "timestamp", "timestamptz":
+		d = roundTimestampDatumToPrecision(d, t.Args[0])
+	case "interval":
+		if d, err = roundIntervalDatumToTypmod(d, intervalColumnTypmod(t)); err != nil {
+			return "", err
+		}
+	}
+	return outputTextStyled(nil, catalog.Type{Name: name}, d, &CanonicalOutputStyle), nil
 }
 
-// coerceArrayTextTypmod applies an array column's element typmod to a
-// one-dimensional array literal before the row is stored, so the row a
-// RETURNING clause or a trigger sees already holds the rounded / padded
-// elements, as it does in PG (the input function ran with the typmod). It
-// reports ok=false for a value it leaves to the codec: a nested or
-// bounds-decorated literal, or a column without a typmod. The codec applies
-// the same typmod again (applyArrayElemTypmod is idempotent). M0149-0001h1a46.
-func coerceArrayTextTypmod(t catalog.Type, text string) (string, bool, error) {
+// coerceArrayTextTypmod applies an array column's element typmod to an array literal
+// before the row is stored, so the row a RETURNING clause or a trigger sees already
+// holds the rounded / padded elements, as it does in PG (the input function ran with the
+// typmod). It reports ok=false for a value it leaves to the codec, which applies the
+// same typmod again (applyArrayElemTypmod is idempotent). M0149-0001h1a46.
+func coerceArrayTextTypmod(ctx *Context, t catalog.Type, text string) (string, bool, error) {
 	if len(t.Args) == 0 {
 		return "", false, nil
 	}
-	body := strings.TrimSpace(text)
-	if !strings.HasPrefix(body, "{") || !strings.HasSuffix(body, "}") {
+	delim := array.ElemDelim(t.Name)
+	v, perr := array.Parse(text, delim)
+	if perr != nil {
 		return "", false, nil
 	}
-	inQuote, escaped := false, false
-	for _, c := range body[1:] {
-		switch {
-		case escaped:
-			escaped = false
-		case c == '\\':
-			escaped = true
-		case c == '"':
-			inQuote = !inQuote
-		case c == '{' && !inQuote:
-			return "", false, nil // nested: more than one dimension
+	for i := range v.Elems {
+		if e := &v.Elems[i]; !e.Null {
+			var err error
+			if e.Text, err = applyArrayElemTypmod(ctx, t, e.Text); err != nil {
+				return "", false, err
+			}
 		}
 	}
-	parsed := parseTextArrayElemsDelim(body, array.ElemDelim(t.Name))
-	elems := make([]string, len(parsed))
-	nulls := make([]bool, len(parsed))
-	for i, pe := range parsed {
-		nulls[i] = !pe.Quoted && strings.EqualFold(pe.Text, "NULL")
-		if nulls[i] {
-			continue
-		}
-		e, err := applyArrayElemTypmod(t, pe.Text)
-		if err != nil {
-			return "", false, err
-		}
-		elems[i] = e
-	}
-	return formatTextArrayWithNulls(elems, nulls), true, nil
+	return v.Text(delim), true, nil
 }
 
 func alignPad(off, align int) int {
@@ -247,7 +279,7 @@ func alignPad(off, align int) int {
 // Fixed-length elements are stored raw (no per-element length header); varlena
 // elements use a 4-byte varlena header (the form decodeTextArray expects).
 func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([]byte, error) {
-	lower := strings.ToLower(elemName)
+	lower := elemName
 	if varlena {
 		// numeric is the one varlena element whose body is NOT the text the
 		// user typed: like the scalar arm in encodeValuePG it stores PG's
@@ -258,7 +290,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 			body, nerr := nodes.NumericBodyFromText(strings.TrimSpace(e))
 			if nerr != nil {
 				return nil, &ExecError{Code: "22P02",
-					Message: fmt.Sprintf("invalid input syntax for type numeric: %q", e)}
+					Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", e)}
 			}
 			return array4ByteVarlenaBytes(body), nil
 		}
@@ -321,7 +353,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 		raw, ok := uuidBytesFromCanonical(s)
 		if !ok || !isValidUUIDStr(s) {
 			return nil, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", e)}
+				Message: fmt.Sprintf("invalid input syntax for type uuid: \"%s\"", e)}
 		}
 		return append([]byte(nil), raw[:]...), nil
 	case "interval":
@@ -340,7 +372,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "int2", "smallint":
 		v, err := strconv.ParseInt(strings.TrimSpace(e), 10, 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type smallint: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type smallint: \"%s\"", e)}
 		}
 		var b [2]byte
 		binary.LittleEndian.PutUint16(b[:], uint16(int16(v)))
@@ -348,7 +380,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "int4", "integer", "int", "serial", "serial4":
 		v, err := strconv.ParseInt(strings.TrimSpace(e), 10, 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type integer: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type integer: \"%s\"", e)}
 		}
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], uint32(int32(v)))
@@ -356,7 +388,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "int8", "bigint", "bigserial", "serial8":
 		v, err := strconv.ParseInt(strings.TrimSpace(e), 10, 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type bigint: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type bigint: \"%s\"", e)}
 		}
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], uint64(v))
@@ -364,7 +396,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "oid":
 		v, err := strconv.ParseUint(strings.TrimSpace(e), 10, 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type oid: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type oid: \"%s\"", e)}
 		}
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], uint32(v))
@@ -372,7 +404,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "float4", "real":
 		f, err := strconv.ParseFloat(strings.TrimSpace(e), 32)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type real: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type real: \"%s\"", e)}
 		}
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], math.Float32bits(float32(f)))
@@ -380,7 +412,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 	case "float8", "double precision", "double", "float":
 		f, err := strconv.ParseFloat(strings.TrimSpace(e), 64)
 		if err != nil {
-			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type double precision: %q", e)}
+			return nil, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type double precision: \"%s\"", e)}
 		}
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], math.Float64bits(f))
@@ -418,7 +450,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 		if err != nil {
 			return nil, err
 		}
-		oid, err := regIdentifierOIDFromDatum(d, strings.ToLower(elemName))
+		oid, err := regIdentifierOIDFromDatum(d, elemName)
 		if err != nil {
 			return nil, err
 		}
@@ -450,68 +482,23 @@ func array4ByteVarlenaBytes(body []byte) []byte {
 // decodeArrayValuePG inverts encodeArrayValuePG: it reads the ArrayType varlena
 // at the head of data and renders the canonical PG array text "{e1,e2,...}",
 // returning it as a KindString datum plus the number of bytes consumed.
-// arrayOutputStyle reads the two session GUCs an array element's output
-// function consults (upstream: array_out → the ELEMENT type's typoutput, so
-// `date_out`/`timestamp_out` see DateStyle and `timestamptz_out` sees both
-// DateStyle and TimeZone). Same GUC spellings and same boot-default fallbacks
-// as RunCopyTo's pair (internal/executor/copy.go), which is its sibling: a
-// COPY … TO and a SELECT of the same array column must print the same text.
+// arrayOutputStyle names the roles in an aclitem, which is text inside the
+// server. Nothing else in a tuple depends on the session.
 func arrayOutputStyle(ctx *Context) array.OutputStyle {
-	st := array.DefaultOutputStyle()
-	// Reg* element renderer, bound FIRST so a catalog-carrying ctx gets it even
-	// when the style GUCs are unreadable (nil GetSetting): an array of
-	// regclass/regtype/… is flattened to text at heap-decode time, so the
-	// OID→name renderer must be bound here, where the session catalog +
-	// search-path qualify + connection dbOid reach. It is the SAME renderer
-	// the scalar SELECT/COPY paths use, which is what keeps the array and
-	// scalar forms byte-identical — and SELECT and COPY TO (both consume the
-	// decoded text) agreeing with each other.
-	st.RegOut = arrayRegOutRenderer(ctx)
-	if ctx == nil || ctx.GetSetting == nil {
-		return st
-	}
-	if v, ok := ctx.GetSetting("datestyle"); ok {
-		st.Style, st.Order = misc.ParseDateStyleValue(v)
-	}
-	if v, ok := ctx.GetSetting("timezone"); ok {
-		st.Zone = v
-	}
-	if v, ok := ctx.GetSetting("bytea_output"); ok {
-		st.ByteaMode = v
-	}
-	return st
+	return array.OutputStyle{RegAsOID: true, RegOut: arrayRegOutRenderer(ctx)}
 }
 
-// arrayRegOutRenderer closes the executor's RegOut over the session catalog,
-// the search-path qualify rule COPY TO uses (!RegObjectSchemaVisible — the
-// sibling of the server package's publicSchemaVisible) and the connection's
-// dbOid (the 75th-slice per-DB scoping). Nil when no catalog is reachable
-// (pure-codec/pgoutput callers) — pgarray then falls back to "-"/numeric.
 func arrayRegOutRenderer(ctx *Context) func(typeName string, oid uint32) string {
 	if ctx == nil || ctx.Catalog == nil {
 		return nil
 	}
-	qualify := !RegObjectSchemaVisible(ctx, "public")
-	connDBOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	return func(typeName string, oid uint32) string {
-		return RegOut(typeName, oid, ctx.Catalog, qualify, connDBOid)
-	}
+	return func(typeName string, oid uint32) string { return RegOutSession(ctx, typeName, oid) }
 }
 
-// colsHaveArray reports whether any column is an array, so a scan pays the GUC
-// lookup only for the relations that can actually render one.
+// colsHaveArray reports whether a scan needs arrayOutputStyle.
 func colsHaveArray(cols []catalog.Column) bool {
 	for i := range cols {
-		// A scalar aclitem column renders its role OIDs through the same
-		// session renderer (st.RegOut) the array elements use. M0149-0001k2.
-		if cols[i].Type.IsArray || strings.EqualFold(cols[i].Type.Name, "aclitem") {
-			return true
-		}
-		// A date-time range column renders its bounds under the session
-		// DateStyle / TimeZone at decode time (restyleRangeText,
-		// M0149-0046e).
-		switch strings.ToLower(cols[i].Type.Name) {
-		case "tstzrange", "tsrange", "daterange":
+		if cols[i].Type.Name == "aclitem" {
 			return true
 		}
 	}
@@ -522,13 +509,7 @@ func decodeArrayValuePG(t catalog.Type, data []byte) (Datum, int, error) {
 	return decodeArrayValuePGStyled(t, data, array.DefaultOutputStyle())
 }
 
-// decodeArrayValuePGStyled is decodeArrayValuePG under an explicit session
-// output style. goopg renders an array to its "{…}" text at DECODE time, while
-// upstream renders it at OUTPUT time via array_out, so the session's
-// DateStyle/TimeZone — which a date/timestamp/timestamptz element's output
-// function reads — has to be carried down here. Decode sites with no session
-// (catalog reload, VACUUM, ANALYZE, DDL rescans) keep passing the default; see
-// pgarray.OutputStyle. M0119-0006.
+// decodeArrayValuePGStyled is decodeArrayValuePG with the names of roles.
 func decodeArrayValuePGStyled(t catalog.Type, data []byte, st array.OutputStyle) (Datum, int, error) {
 	payload, consumed, err := decodePhysicalPGVarlena(data)
 	if err != nil {
@@ -549,3 +530,8 @@ func decodeArrayValuePGStyled(t catalog.Type, data []byte, st array.OutputStyle)
 // quoted when empty, equal to the literal NULL, or containing a character that
 // would otherwise be ambiguous ({ } , " \ or whitespace).
 func quoteArrayTextElem(s string) string { return array.QuoteTextElem(s) }
+
+// arrayInputError is an error of array_in at pos.
+func arrayInputError(e *array.InputError, pos int) error {
+	return &ExecError{Code: e.Code, Pos: pos, Message: e.Message, Detail: e.Detail}
+}

@@ -28,7 +28,6 @@ package optimizer
 //     plan pointer.
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -89,7 +88,15 @@ type ParallelSettings struct {
 //
 // It never mutates root or anything below it.
 func MaybeAddGather(root Node, s ParallelSettings) Node {
-	return maybeAddGatherInner(root, s, false)
+	out := maybeAddGatherInner(root, s, false)
+	if out != root { // a new top has the statement's permissions too
+		if perms := findPermissions(root); perms != nil {
+			if h, ok := out.(permissionHolder); ok {
+				h.setRelPermissions(perms.relPermissions(), perms.schemaRefs())
+			}
+		}
+	}
+	return out
 }
 
 // maybeAddGatherInner is MaybeAddGather with the sublink-nesting rule
@@ -156,7 +163,7 @@ func maybeAddGatherInner(root Node, s ParallelSettings, ancGathered bool) Node {
 		// query under SERIALIZABLE from v12, and it was not cheap.
 		return StripGather(root)
 	}
-	if !statementIsParallelSafe(root) {
+	if h, ok := root.(permissionHolder); ok && h.isSerial() || !statementIsParallelSafe(root) {
 		return StripGather(root)
 	}
 
@@ -387,7 +394,7 @@ func indexOrderKeys(n Node) ([]SortKey, bool) {
 		}
 		src := int16(-1)
 		for _, c := range scanOut {
-			if strings.EqualFold(c.Name, col) {
+			if c.Name == col {
 				src = c.SourceTableIdx
 				break
 			}
@@ -397,7 +404,7 @@ func indexOrderKeys(n Node) ([]SortKey, bool) {
 		}
 		pos := -1
 		for j, c := range out {
-			if strings.EqualFold(c.Name, col) && c.SourceTableIdx == src {
+			if c.Name == col && c.SourceTableIdx == src {
 				pos = j
 				break
 			}
@@ -516,6 +523,11 @@ func subtreeHasUnsafeNode(n Node) bool {
 				unsafe = true
 				return
 			}
+		case *TidScan:
+			if tableIsUnsafeForParallel(x.Table) {
+				unsafe = true
+				return
+			}
 		}
 		for _, c := range parallelChildren(cur) {
 			walk(c)
@@ -532,8 +544,8 @@ func tableIsUnsafeForParallel(t *catalog.Table) bool {
 	}
 	if t.Temp {
 		// PG marks temp access parallel-restricted. goopg's shared address
-		// space might well make it safe — TempTableShadows is per-session
-		// state, not per-process — but "might well be safe" is not an
+		// space might well make it safe — temporary names are resolved by the
+		// session's catalog handle — but "might well be safe" is not an
 		// argument, and no analysis establishes one. Refused pending that.
 		return true
 	}
@@ -566,7 +578,7 @@ func findPartialSubtree(root Node, s ParallelSettings) (partialTarget, bool) {
 		// funnels ~5.9 M rows through the Gather into ONE leader-side
 		// aggregate to produce four groups, and measurement shows that serial
 		// tail pinning the query at ~7.1 s no matter how many workers run.
-		if agg, isAgg := cur.(*Aggregate); isAgg && aggregateSplitIsSafe(agg) &&
+		if agg, isAgg := cur.(*Aggregate); isAgg && aggregateSplitIsSafe(agg) && aggregateExprsParallelSafe(agg, nil) &&
 			drivingScan(agg.Child) != nil && !subtreeHasParallelRestrictedQual(agg.Child) {
 			// The gate has to run HERE, not after the walk. Refusing must let
 			// the loop fall through terminatesPartial(*Aggregate) and place
@@ -622,8 +634,8 @@ func findPartialSubtree(root Node, s ParallelSettings) (partialTarget, bool) {
 		// until after this walk has chosen a target.
 		if srt, isSort := cur.(*Sort); isSort && len(srt.Keys) > 0 &&
 			!s.DisableGatherMerge &&
-			drivingScan(srt.Child) != nil &&
-			partialSortRootPays(srt, computeParallelWorkers(srt.Child, s), s.LeaderParticipates) {
+			drivingScan(srt.Child) != nil && movedTargetsSafe(srt.Child) &&
+			partialSortRootPays(unplacedSort(srt), computeParallelWorkers(srt.Child, s), s.LeaderParticipates) {
 			return partialTarget{node: srt, mergeKeys: srt.Keys}, true
 		}
 		if terminatesPartial(cur) {
@@ -641,6 +653,11 @@ func findPartialSubtree(root Node, s ParallelSettings) (partialTarget, bool) {
 		// walk descends to the Sort itself instead, so P7 places a
 		// GatherMerge over it. Sorts OFF the spine — a join build side,
 		// replicated whole per worker — are unaffected, as before.
+		if p, ok := cur.(*Project); ok && !movedTargetsSafe(p) {
+			// The projection stays in the leader, above the Gather.
+			cur = p.Child
+			continue
+		}
 		if drivingScan(cur) != nil && !drivingScanCrossesSort(cur) {
 			return partialTarget{node: cur}, true
 		}
@@ -998,8 +1015,8 @@ func drivingScan(n Node) Node {
 		// the IOS is — it materialises its TID list through one leaf-chain
 		// walk (operators_index.go, M0092-0001) — so the IOS's leaf-block
 		// partition applies to it unchanged: attachParallelIndexScan hands
-		// the worker the shared claim set and RangeScanWithPosLeafFilter
-		// keeps only the leaves it owns. PG's counterpart is a Parallel
+		// the worker the shared position (nbtree.ParallelScan), from which it
+		// takes one leaf after the other. PG's counterpart is a Parallel
 		// Index Scan, which is `amcanparallel` (btree only) and never a
 		// bitmap input (build_index_paths, indxpath.c).
 		//
@@ -1009,9 +1026,7 @@ func drivingScan(n Node) Node {
 		// on what the probe fetches — PG's cost_index passes the fetched
 		// heap pages to compute_parallel_worker, which is what stops a
 		// 1-row probe on a large relation from gathering. Until C-19d makes
-		// that price the decider, the shape rule stands in for it. A SAOP
-		// scan is also the one site (rescanSAOP) that does not consult the
-		// leaf filter, so refusing it here is what keeps that site serial.
+		// that price the decider, the shape rule stands in for it.
 		// The NLI inner probe is not reached at all: terminatesPartial
 		// stops at *NestedLoopIndexJoin.
 		if !plainIndexScanIsPartialCapable(x) {
@@ -1437,6 +1452,11 @@ func joinProbeSideIsLeft(p *Join) bool {
 	return !buildLeft
 }
 
+// HashJoinIsPartialCapable is hashJoinIsPartialCapable for the executor: the
+// producers of a cooperative hash build (coopDrivingScan) share the probe side of
+// the joins below in the same way.
+func HashJoinIsPartialCapable(p *Join) bool { return hashJoinIsPartialCapable(p) }
+
 // hashJoinIsPartialCapable states which hash joins may run with a partial
 // probe side.
 //
@@ -1550,6 +1570,8 @@ func partialHashJoinNeedsSharedTable(jt parser.JoinType) bool {
 //     refuses. Refused rather than approximated.
 //
 // LATERAL is excluded on the same ground as the hash twin.
+func MergeJoinIsPartialCapable(p *Join) bool { return mergeJoinIsPartialCapable(p) }
+
 func mergeJoinIsPartialCapable(p *Join) bool {
 	if p == nil || p.Algo != JoinAlgoMerge || p.Lateral {
 		return false
@@ -1563,9 +1585,7 @@ func mergeJoinIsPartialCapable(p *Join) bool {
 
 // lateralProbeIsPartialProbe reports whether n is the bare parameterized
 // index probe R95 admits under a lateral join: an equality probe (Key or
-// Keys) with no SAOP multi-descent and no range bounds. SAOP is refused
-// because the `pidx` leaf filter is consulted only at the single-range
-// site (operators_index.go); range bounds are refused as
+// Keys) with no SAOP multi-descent and no range bounds; both are refused as
 // scope-minimization (Q96's probe is equality). Both halves apply to an
 // IndexOnlyScan as well.
 //
@@ -1602,8 +1622,31 @@ func lateralProbeIsPartialProbe(n Node) bool {
 		// rescan, as the fused NLI bitmap probe does (slice 27). PG's Q54
 		// runs this shape: Gather → NL(Parallel Seq Scan item, Append(…)).
 		return paramAppendIsPartialProbe(x)
+	case *Memoize:
+		// Each worker has its own cache.
+		probe := memoizedProbe(x)
+		if b, isBitmap := probe.(*BitmapHeapScan); isBitmap {
+			return nliBitmapProbeIsPartialProbe(b)
+		}
+		return lateralProbeIsPartialProbe(probe)
 	}
 	return false
+}
+
+// memoizedProbe returns what m keeps the rows of, without the Project that
+// drops the columns nothing above reads and the Filter of the scan.
+func memoizedProbe(m *Memoize) Node {
+	n := m.Child
+	for {
+		switch x := n.(type) {
+		case *Project:
+			n = x.Child
+		case *Filter:
+			n = x.Child
+		default:
+			return n
+		}
+	}
 }
 
 // paramAppendIsPartialProbe reports whether n is a UNION ALL tree whose
@@ -1633,14 +1676,22 @@ func paramAppendIsPartialProbe(so *SetOp) bool {
 }
 
 // LateralParamAppendProbe reports whether j is an admitted partial lateral
-// nested loop whose inner is a parameterised Append. Its inner may hold
-// bitmap probes: they are worker-private (no claim, no shared bitmap), so the
-// executor's claim walks admit them for this shape (M0146-0049e).
+// nested loop whose inner is a parameterised Append, or a Memoize over one or
+// over a bitmap probe. Its inner may hold bitmap probes: they are
+// worker-private (no claim, no shared bitmap), so the executor's claim walks
+// admit them for this shape (M0146-0049e).
 func LateralParamAppendProbe(j *Join) bool {
 	if !lateralProbeJoinIsPartialCapable(j) {
 		return false
 	}
-	_, ok := j.Right.(*SetOp)
+	right := j.Right
+	if m, ok := right.(*Memoize); ok {
+		right = memoizedProbe(m)
+		if _, isBitmap := right.(*BitmapHeapScan); isBitmap {
+			return true
+		}
+	}
+	_, ok := right.(*SetOp)
 	return ok
 }
 
@@ -1881,6 +1932,8 @@ func scanTable(n Node) *catalog.Table {
 	case *SeqScan:
 		return x.Table
 	case *BitmapHeapScan:
+		return x.Table
+	case *TidScan:
 		return x.Table
 	case *IndexOnlyScan:
 		return x.Table
@@ -2496,7 +2549,7 @@ func StripGather(n Node) Node {
 	case *Aggregate:
 		// The split shape, folded back before the generic single-child arm can
 		// see the Gather underneath it.
-		if x.Mode == AggModeFinal && x.PartialSource != nil {
+		if x.Mode == AggModeFinal && x.PartialSource != nil && !finalOverPartitions(x) {
 			src := x.PartialSource
 			c := *x
 			c.Mode = AggModeSimple
@@ -2727,7 +2780,7 @@ func unstampParallelScan(n Node) Node {
 // isBaseScanNode reports whether n scans one base relation directly.
 func isBaseScanNode(n Node) bool {
 	switch n.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *TidScan, *ForeignScan:
 		return true
 	}
 	return false
@@ -2779,8 +2832,22 @@ func partialSubtreeExprsParallelSafe(n Node) bool {
 	return safe
 }
 
-// subtreeHasParallelRestrictedQual reports whether a qual inside n — a
-// Filter, a join's residual, an index nested loop's residual — is not
+// aggregateExprsParallelSafe is make_grouping_rel's test for what the workers of
+// a partial aggregation evaluate.
+func aggregateExprsParallelSafe(agg *Aggregate, cat catalog.Catalog) bool {
+	if !exprListParallelSafe(cat, agg.GroupExprs) {
+		return false
+	}
+	for _, a := range agg.Aggs {
+		if !exprsParallelSafe(cat, a.Arg, a.Arg2, a.Filter) || !exprListParallelSafe(cat, a.ExtraArgs) {
+			return false
+		}
+	}
+	return true
+}
+
+// subtreeHasParallelRestrictedQual reports whether a qual or a target list inside
+// n — a Filter, a join's residual, an index nested loop's residual — is not
 // parallel-safe: a correlated SubPlan (PARAM_EXEC args, so
 // subplan->parallel_safe is false), a PARAM_EXEC Param, a restricted
 // function (M0146-0130). PG never builds a partial path for a rel holding
@@ -2804,6 +2871,11 @@ func subtreeHasParallelRestrictedQual(n Node) bool {
 			pred = x.Predicate
 		case *NestedLoopIndexJoin:
 			pred = x.Predicate
+		case *Project:
+			if !exprListParallelSafe(nil, x.Targets) {
+				restricted = true
+				return
+			}
 		}
 		if pred != nil && !isParallelSafeExpr(pred, nil) {
 			restricted = true

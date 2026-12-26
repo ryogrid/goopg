@@ -305,8 +305,8 @@
 #enable_hashagg = on
 #enable_material = on
 #enable_partition_pruning = on
-#enable_partitionwise_join = on
-#enable_partitionwise_aggregate = on
+#enable_partitionwise_join = off
+#enable_partitionwise_aggregate = off
 #enable_parallel_hash = on
 #enable_parallel_append = on
 #enable_gathermerge = on
@@ -433,6 +433,7 @@
 #check_function_bodies = on             # validate function bodies during creation
 #extra_float_digits = 1                 # float output precision adjustment
 #bytea_output = hex                     # bytea output format (hex or escape)
+#createrole_self_grant = ''             # set and/or inherit
 #max_parallel_maintenance_workers = 2   # max parallel workers for maintenance
 
 
@@ -507,6 +508,7 @@
                                         # read uncommitted | read committed |
                                         # repeatable read | serializable
 #default_transaction_read_only = off
+#default_transaction_deferrable = off
 #session_replication_role = 'origin'   # origin | replica | local
 #default_table_access_method = 'heap'   # accepted; goopg only implements heap
 #default_tablespace = ''                # accepted; goopg has no real tablespaces
@@ -534,8 +536,7 @@
                                         # C-locale by construction
 #lc_time = 'C'                          # accepted; internal/pgdatetime is
                                         # C-locale by construction
-#default_text_search_config = 'pg_catalog.simple'# accepted; goopg has no
-                                        # text-search configurations
+#default_text_search_config = 'pg_catalog.simple'
 #client_encoding = 'UTF8'               # actually defaults to whatever the
                                         # client negotiates at startup
 

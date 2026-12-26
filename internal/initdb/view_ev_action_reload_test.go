@@ -61,9 +61,9 @@ func TestRebuildViewFromEvAction(t *testing.T) {
 		if len(ev) < 2 || ev[0] != '(' || ev[1] != '{' {
 			t.Fatalf("canonical ev_action must open with %q, got %q", "({", ev[:min(2, len(ev))])
 		}
-		sel, canonical, ok := rebuildViewFromEvAction(ev)
-		if !ok || !canonical || sel == nil {
-			t.Fatalf("canonical => (canonical=%v, ok=%v, sel!=nil=%v)", canonical, ok, sel != nil)
+		sel, canonical, err := rebuildViewFromEvAction(ev, nil)
+		if err != nil || !canonical || sel == nil {
+			t.Fatalf("canonical => (canonical=%v, err=%v, sel!=nil=%v)", canonical, err, sel != nil)
 		}
 		if len(sel.From) != 1 || sel.From[0].Name != "bench_log" {
 			t.Fatalf("rebuilt FROM = %+v, want single bench_log", sel.From)
@@ -74,21 +74,21 @@ func TestRebuildViewFromEvAction(t *testing.T) {
 	})
 
 	t.Run("sql_text", func(t *testing.T) {
-		sel, canonical, ok := rebuildViewFromEvAction(sql)
-		if !ok || canonical || sel == nil {
-			t.Fatalf("sql text => (canonical=%v, ok=%v, sel!=nil=%v)", canonical, ok, sel != nil)
+		sel, canonical, err := rebuildViewFromEvAction(sql, nil)
+		if err != nil || canonical || sel == nil {
+			t.Fatalf("sql text => (canonical=%v, err=%v, sel!=nil=%v)", canonical, err, sel != nil)
 		}
 	})
 
 	t.Run("garbage_canonical", func(t *testing.T) {
-		if _, _, ok := rebuildViewFromEvAction("({QUERY :not-valid"); ok {
-			t.Fatal("malformed canonical ev_action must be ok=false")
+		if _, _, err := rebuildViewFromEvAction("({QUERY :not-valid", nil); err == nil {
+			t.Fatal("malformed canonical ev_action must be an error")
 		}
 	})
 
 	t.Run("garbage_sql", func(t *testing.T) {
-		if _, _, ok := rebuildViewFromEvAction("this is not sql ;;;"); ok {
-			t.Fatal("unparseable SQL ev_action must be ok=false")
+		if _, _, err := rebuildViewFromEvAction("this is not sql ;;;", nil); err == nil {
+			t.Fatal("unparseable SQL ev_action must be an error")
 		}
 	})
 }

@@ -21,6 +21,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // Rebuild converts a canonical scalar IR node back into a goopg default-
@@ -297,7 +298,12 @@ func rebuildFuncExprWith(f *FuncExpr, rec func(Node) (parser.Expr, error)) (pars
 		}
 		args = append(args, arg)
 	}
-	return &parser.FuncCall{Name: parser.ObjectName{Name: name}, Args: args}, nil
+	fn := parser.ObjectName{Name: name}
+	if !sqlkeywords.IsReservedForQuoting(name) { // CURRENT_USER is no function name
+		// A function of the same name may be first in search_path.
+		fn.Schema = "pg_catalog"
+	}
+	return &parser.FuncCall{Name: fn, Args: args}, nil
 }
 
 // rebuildRelabelType reconstructs a RELABELTYPE. The forward path emits two forms,
@@ -321,6 +327,9 @@ func rebuildRelabelType(r *RelabelType, rec func(Node) (parser.Expr, error)) (pa
 	case 2:
 		return rec(r.Arg)
 	case 1:
+		if r.Resulttype != OidNumeric || r.Resulttypmod != -1 {
+			return nil, fmt.Errorf("pgnodes: Rebuild: unsupported RelabelType to type %d", r.Resulttype)
+		}
 		inner, err := rec(r.Arg)
 		if err != nil {
 			return nil, err
@@ -683,6 +692,12 @@ func rebuildConst(c *Const) (parser.Expr, error) {
 		// point); an IntegerConst would resolve via resolveIntLiteral to an int4 Const
 		// and break it. A negative value lives inside the literal, not a unary minus.
 		return &parser.StringConst{Value: strconv.FormatInt(int64FromByvalWord(c.Datum), 10)}, nil
+	case OidRegclass:
+		// The OID, which regclassin reads too; the caller has the names.
+		return &parser.CastExpr{
+			Operand: &parser.StringConst{Value: strconv.FormatUint(uint64(uint32(int64FromByvalWord(c.Datum))), 10)},
+			Type:    parser.ObjectName{Name: "regclass"},
+		}, nil
 	case OidBool:
 		// The by-value word is 0 (false) or 1 (true); see datum.go:NewBoolConst.
 		return &parser.BooleanConst{Value: int64FromByvalWord(c.Datum) != 0}, nil

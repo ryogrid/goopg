@@ -21,7 +21,7 @@ func TestFSMSaveLoadRoundTrip(t *testing.T) {
 	src.RecordFreeSpace(relA, 2, 4096)
 	src.RecordFreeSpace(relB, 0, 8000)
 
-	if err := src.FSMSaveForks(dir, nil); err != nil {
+	if err := src.FSMSaveForks(dir); err != nil {
 		t.Fatalf("FSMSaveForks: %v", err)
 	}
 
@@ -74,19 +74,20 @@ func TestFSMSaveDeterministicOrdering(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
 
-	src := NewFSM()
-	for _, rel := range []RelFileNode{
-		{DBOid: 16384, RelOid: 16405, Fork: MainFork},
-		{DBOid: 16384, RelOid: 16402, Fork: MainFork},
-		{DBOid: 5, RelOid: 99, Fork: MainFork},
-	} {
-		src.RecordFreeSpace(rel, 1, 1234)
-	}
-	if err := src.FSMSaveForks(dirA, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := src.FSMSaveForks(dirB, nil); err != nil {
-		t.Fatal(err)
+	// A save writes only what changed since the last one, so each directory gets
+	// a map of its own.
+	for _, dir := range []string{dirA, dirB} {
+		src := NewFSM()
+		for _, rel := range []RelFileNode{
+			{DBOid: 16384, RelOid: 16405, Fork: MainFork},
+			{DBOid: 16384, RelOid: 16402, Fork: MainFork},
+			{DBOid: 5, RelOid: 99, Fork: MainFork},
+		} {
+			src.RecordFreeSpace(rel, 1, 1234)
+		}
+		if err := src.FSMSaveForks(dir); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Compare the fork files — same state should produce identical files.

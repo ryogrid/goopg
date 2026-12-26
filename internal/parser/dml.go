@@ -510,32 +510,9 @@ func (p *parser) parseAssign() (UpdateAssign, error) {
 	if err != nil {
 		return UpdateAssign{}, err
 	}
-	// Accept "table.col = expr" — store the qualifier so the semantic
-	// layer can produce the PG-compatible error + hint (SET targets
-	// must not be qualified with the relation name).
-	var tableQualifier string
-	if p.cur().Kind == TokenSymbol && p.cur().Value == "." {
-		p.advance() // consume '.'
-		subCol, serr := p.parseIdent()
-		if serr != nil {
-			return UpdateAssign{}, serr
-		}
-		tableQualifier = identText(col)
-		col = subCol
-	}
-	// `col[i] = expr`: an array element target (gram.y set_target with an
-	// opt_indirection subscript). M0149-0046i.
-	var subscript Expr
-	if p.cur().Kind == TokenSymbol && p.cur().Value == "[" {
-		p.advance() // consume '['
-		sub, serr := p.parseExpr()
-		if serr != nil {
-			return UpdateAssign{}, serr
-		}
-		if !p.acceptSymbol("]") {
-			return UpdateAssign{}, p.errAtCur("expected ']'")
-		}
-		subscript = sub
+	path, err := p.parseIndirection()
+	if err != nil {
+		return UpdateAssign{}, err
 	}
 	cur := p.cur()
 	if cur.Kind != TokenOperator || cur.Value != "=" {
@@ -549,13 +526,13 @@ func (p *parser) parseAssign() (UpdateAssign, error) {
 	if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwDefault {
 		t := p.cur()
 		p.advance()
-		return UpdateAssign{pos: pos, Column: identText(col), Expr: &DefaultMarker{pos: t.Pos}}, nil
+		return UpdateAssign{pos: pos, Column: identText(col), Path: path, Expr: &DefaultMarker{pos: t.Pos}}, nil
 	}
 	expr, err := p.parseExpr()
 	if err != nil {
 		return UpdateAssign{}, err
 	}
-	return UpdateAssign{pos: pos, Column: identText(col), TableQualifier: tableQualifier, Expr: expr, Subscript: subscript}, nil
+	return UpdateAssign{pos: pos, Column: identText(col), Path: path, Expr: expr}, nil
 }
 
 // parseDelete: DELETE FROM target [WHERE expr] [RETURNING target_list].
@@ -614,3 +591,44 @@ func (p *parser) parseDelete() (Stmt, error) {
 	}
 	return stmt, nil
 }
+
+// parseIndirection is gram.y's opt_indirection.
+func (p *parser) parseIndirection() ([]Indirection, error) {
+	var path []Indirection
+	for {
+		pos := p.cur().Pos
+		switch {
+		case p.acceptSymbol("."):
+			f, err := p.parseIdent()
+			if err != nil {
+				return nil, err
+			}
+			path = append(path, Indirection{Field: identText(f)})
+		case p.acceptSymbol("["):
+			var lower, upper Expr
+			var err error
+			if !p.atSliceColon() {
+				if lower, err = p.parseExpr(); err != nil {
+					return nil, err
+				}
+			}
+			slice := p.atSliceColon()
+			if slice {
+				p.advance()
+				if p.cur().Value != "]" {
+					if upper, err = p.parseExpr(); err != nil {
+						return nil, err
+					}
+				}
+			}
+			if !p.acceptSymbol("]") {
+				return nil, p.errAtCur("expected ']'")
+			}
+			path = append(path, subscriptStep(pos, slice, lower, upper)...)
+		default:
+			return path, nil
+		}
+	}
+}
+
+func (p *parser) atSliceColon() bool { return p.cur().Value == ":" }

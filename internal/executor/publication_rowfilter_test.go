@@ -46,7 +46,7 @@ func TestPublicationRowFilterDDL(t *testing.T) {
 	}
 	got := quals()
 	want := map[string]string{
-		"rf_t":      "((a > 10) AND (b <> 'x'))",
+		"rf_t":      "((a > 10) AND (b <> 'x'::text))",
 		"rf_parent": "(a > 15)",
 		"rf_child":  "(a > 15)",
 		"rf_only":   "<null>",

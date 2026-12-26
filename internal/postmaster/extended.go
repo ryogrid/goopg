@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -20,6 +21,7 @@ import (
 
 type extendedState struct {
 	statements   map[string]*preparedStatement
+	prepared     *preparedStatements // the same and those of PREPARE
 	portals      map[string]*portalState
 	syncRequired bool
 	// pendingCopyIn is a COPY FROM STDIN an Execute just started; the
@@ -28,20 +30,39 @@ type extendedState struct {
 	pendingCopyIn *copyInState
 	ProcNum       int32 // backend's ProcArray slot; forwarded to Begin calls
 	DBName       string // connection's database; scopes pg_extension (M0110-0003 gap #7c)
+	// ctx ends the message being handled: statement_timeout or a cancel.
+	ctx context.Context
+}
+
+// beginMessage gives a Parse or Describe message, which can plan its query, a
+// context that a CancelRequest and statement_timeout end.
+func (state *extendedState) beginMessage(ctx context.Context, entry *cancelEntry, sess *misc.SessionRegistry) (end func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	entry.setQueryCancel(cancel)
+	stmtCtx, _, stmtCancel := statementContext(ctx, sess)
+	state.ctx = stmtCtx
+	return func() {
+		entry.clearQueryCancel()
+		stmtCancel()
+		cancel()
+		state.ctx = nil
+	}
 }
 
 type preparedStatement struct {
 	Name       string
 	Query      string
 	ParamCount int
-	// ParamTypes is the input type Bind runs per parameter number
+	// ParamTypes is the input type Bind runs per parameter, $1 first
 	// (bindParamTypes). M0095-0004i4d.
-	ParamTypes map[int]string
+	ParamTypes []string
 	// DeclaredTypes are the Parse message's type OIDs as planner types
 	// (paramTypesFromOIDs), completed by deduceParamTypes. An entry without a
 	// name is a parameter whose use gives it no type.
 	DeclaredTypes []catalog.Type
 	ParamOIDs     []uint32 // what ParameterDescription reports
+	NoResult      bool     // returnsNothing; if false it is not known
+	Plans         planSource
 }
 
 type portalState struct {
@@ -56,8 +77,8 @@ type boundParam struct {
 	IsNull bool
 	Text   string
 	Type   catalog.Type // preparedStatement.DeclaredTypes; zero when it has none
-	// Received says that the value came in binary format; Datum is what the
-	// receive function made of it.
+	// Received says that Bind has converted the value: Datum is what the input or
+	// the receive function made of it.
 	Received bool
 	Datum    executor.Datum
 }
@@ -72,6 +93,7 @@ type extendedMessageError struct {
 	// Context is the CONTEXT (W) field: error-context lines, innermost
 	// first, one per line. M0095-0004i4a.
 	Context string
+	Object  executor.ErrorObject
 }
 
 type extendedQueryResult struct {
@@ -94,6 +116,7 @@ type extendedQueryError struct {
 	Hint     string // errhint text; "" = omit FieldHint
 	Position int    // 1-based byte offset; 0 = omit FieldPosition
 	Context  string // CONTEXT (W) field text; "" = omit. M0095-0004i4a.
+	Object   executor.ErrorObject
 }
 
 func newExtendedState() *extendedState {
@@ -132,6 +155,7 @@ func (s *Server) writeExtendedMessageError(w *libpq.FrameWriter, em *extendedMes
 	if em.Context != "" {
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldWhere, Value: em.Context})
 	}
+	fields = append(fields, errorObjectFields(em.Object)...)
 	s.logStatementError(em.Code, em.Message, em.Detail, em.Hint, em.Context)
 	return w.WriteErrorResponse(fields)
 }
@@ -169,7 +193,7 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 	// or Execute — and is not stored (an unnamed one replaces nothing).
 	// M0095-0004c1.
 	nparams := max(inferParamCount(query), len(declaredOIDs))
-	declaredTypes, deducedOIDs, em := s.analyzeAtParse(query, sess, state.DBName, paramTypesFromOIDs(s.cfg.Catalog, declaredOIDs), nparams)
+	a, em := s.analyzeAtParse(state.ctx, query, sess, state.DBName, paramTypesFromOIDs(s.cfg.Catalog, declaredOIDs), nparams)
 	if em != nil {
 		return em
 	}
@@ -179,18 +203,35 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 			s.logExtendedDuration(start, "parse", name, "", query, nil, false, sess)
 		}
 	}()
-	stmt := &preparedStatement{Name: name, Query: query, ParamCount: nparams, ParamTypes: bindParamTypes(query, declaredOIDs), DeclaredTypes: declaredTypes,
-		ParamOIDs: paramTypeOIDs(declaredOIDs, deducedOIDs, nparams)}
-	for i, t := range declaredTypes {
-		if t.Name != "" && !t.IsArray && stmt.ParamTypes[i+1] == "" {
-			stmt.ParamTypes[i+1] = executor.BindParamInputType(t.Name)
+	stmt := &preparedStatement{Name: name, Query: query, ParamCount: nparams, ParamTypes: make([]string, nparams), DeclaredTypes: a.types,
+		ParamOIDs: paramTypeOIDs(declaredOIDs, a.oids, nparams), NoResult: a.noResult, Plans: planSource{tree: a.tree, paramRows: a.paramRows}}
+	for n, t := range bindParamTypes(query, declaredOIDs, a.casts) {
+		if n >= 1 && n <= nparams {
+			stmt.ParamTypes[n-1] = t
 		}
+	}
+	for i, t := range a.types {
+		if t.Name != "" && !t.IsArray && stmt.ParamTypes[i] == "" {
+			stmt.ParamTypes[i] = executor.BindParamInputType(t.Name)
+		}
+	}
+	if state.prepared.has(name) {
+		return &extendedMessageError{Code: errcodes.DuplicatePstatement, Message: fmt.Sprintf("prepared statement %q already exists", name), Routine: "StorePreparedStatement"}
 	}
 	state.statements[name] = stmt
 	if name == "" {
 		delete(state.portals, "")
 	}
 	return nil
+}
+
+// interruptedMessage is the error of a message whose context has ended.
+func interruptedMessage(ctx context.Context) *extendedMessageError {
+	if ctx == nil || ctx.Err() == nil {
+		return nil
+	}
+	err := executor.StatementCanceled(ctx.Err())
+	return &extendedMessageError{Code: execErrCode(err), Message: execErrMsg(err), Routine: "ProcessInterrupts"}
 }
 
 // analyzeAtParse is the part of exec_parse_message's parse_analyze that goopg
@@ -203,30 +244,34 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 // statements the parser does not take (the string-prefix fast paths handle
 // some of them), utility statements, other planning failures — is left to
 // Execute, as before.
-func (s *Server) analyzeAtParse(query string, sess *misc.SessionRegistry, dbName string, declared []catalog.Type, nparams int) (types []catalog.Type, oids []uint32, em *extendedMessageError) {
+func (s *Server) analyzeAtParse(ctx context.Context, query string, sess *misc.SessionRegistry, dbName string, declared []catalog.Type, nparams int) (a analyzedStmt, em *extendedMessageError) {
+	a.types = declared
 	if !s.cfg.hasStorage() {
-		return declared, oids, nil
+		return a, nil
 	}
-	if _, _, _, empty := normalizeSimpleQuery(query); empty {
-		return declared, oids, nil
+	if strings.TrimSpace(query) == "" {
+		return a, nil
+	}
+	if kw := leadingKeyword(query); kw != "DECLARE" && kw != "PREPARE" && isTransactionOrCursorKeyword(kw) {
+		return a, nil // nothing to analyze
 	}
 	connDBOid := resolveConnDBOid(s.cfg.Catalog, dbName)
 	open := openParams(declared, nparams)
 	cacheable := s.pc != nil && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog)
 	paramKey := ""
 	if open && s.pc != nil {
-		paramKey = planCacheKey(query, connDBOid, extendedPlanFingerprint(sess, declared))
-		if types, ok := s.pc.params.get(paramKey); ok {
-			declared, oids, open = types.types, types.oids, false
+		paramKey = planCacheKey(query, connDBOid, s.extendedFingerprint(sess, declared))
+		if known, ok := s.pc.params.get(paramKey); ok {
+			a, open = known, false
 			if cacheable { // it has been analysed, and no DDL ran since
-				return declared, oids, nil
+				return a, nil
 			}
 		}
 	}
 	if cacheable && !open {
-		cacheFP := extendedPlanFingerprint(sess, declared)
-		if _, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
-			return declared, oids, nil
+		cacheFP := s.extendedFingerprint(sess, a.types)
+		if _, _, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
+			return a, nil
 		}
 	}
 	stmts, err := parser.Parse(query)
@@ -252,46 +297,62 @@ func (s *Server) analyzeAtParse(query string, sess *misc.SessionRegistry, dbName
 					em.Hint = f.Value
 				}
 			}
-			return nil, nil, em
+			return analyzedStmt{}, em
 		}
-		return declared, oids, nil
+		return a, nil
 	}
 	if len(stmts) != 1 {
-		return declared, oids, nil
+		return a, nil
 	}
+	a.casts = castParamTypes(stmts[0], query)
 	planCat := sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid)
 	query1 := analyzableStmt(stmts[0])
 	if query1 == nil {
-		return declared, oids, nil
+		return a, nil
 	}
+	a.noResult = returnsNothing(stmts[0])
 	var perr error
 	if open {
-		declared, oids, perr = deduceParamTypes(query1, planCat, connDBOid, declared, nparams, sessionPlannerSettings(sess))
-		if perr == nil && paramKey != "" {
-			s.pc.params.put(paramKey, paramTypes{declared, oids})
+		settings := sessionPlannerSettings(sess).WithContext(ctx)
+		if first, ok := firstRowOnly(query1); ok {
+			if a.types, a.oids, perr = deduceParamTypes(first, planCat, connDBOid, declared, nparams, settings); perr == nil {
+				rowParamTypes(query1.(*parser.InsertStmt), a.types, a.oids)
+				if query1 == stmts[0] {
+					a.tree, a.paramRows = query1, true
+				}
+			}
+		} else {
+			a.types, a.oids, perr = deduceParamTypes(query1, planCat, connDBOid, declared, nparams, settings)
+		}
+		if perr == nil && paramKey != "" && a.tree == nil { // what has a tree is soon found out again
+			s.pc.params.put(paramKey, a)
 		}
 	} else if query1 == stmts[0] {
-		_, perr = planForSchema(query1, withParamTypes(planCat, declared), sessionPlannerSettings(sess))
+		_, perr = planForSchema(query1, withParamTypes(planCat, a.types), sessionPlannerSettings(sess).WithContext(ctx))
+	}
+	if em := interruptedMessage(ctx); em != nil {
+		return analyzedStmt{}, em
 	}
 	if perr != nil && query1 == stmts[0] {
 		var pe *optimizer.PlanError
-		if !errors.As(perr, &pe) || !strings.HasPrefix(pe.Code, "42") {
-			return declared, oids, nil
+		if !errors.As(perr, &pe) || !strings.HasPrefix(pe.Code, "42") && !optimizer.IsSetPlacementError(pe) {
+			return a, nil
 		}
 		qe := newPlannerExtendedQueryError(perr)
-		return nil, nil, &extendedMessageError{
+		return analyzedStmt{}, &extendedMessageError{
 			Code:     qe.Code,
 			Message:  qe.Message,
 			Detail:   qe.Detail,
 			Hint:     qe.Hint,
 			Position: qe.Position,
+			Context:  qe.Context,
 			Routine:  "postmaster.handleParseFrame",
 		}
 	}
 	// The plan is not cached here: Execute plans through withTempAccessHook,
 	// which records temp-namespace access for PREPARE TRANSACTION's check, and
 	// a plan cached at Parse would let Execute skip that.
-	return declared, oids, nil
+	return a, nil
 }
 
 func (s *Server) handleBindFrame(state *extendedState, payload []byte, sess *misc.SessionRegistry) *extendedMessageError {
@@ -344,6 +405,7 @@ func (s *Server) handleBindFrame(state *extendedState, payload []byte, sess *mis
 			"postmaster.handleBindFrame",
 		)
 	}
+	var inputCtx executor.Context // the input functions run here need no session
 	params := make([]boundParam, 0, nParams)
 	for i := 0; i < int(nParams); i++ {
 		var declared catalog.Type
@@ -385,8 +447,12 @@ func (s *Server) handleBindFrame(state *extendedState, payload []byte, sess *mis
 		// exec_bind_message's OidInputFunctionCall: a value its type's input
 		// function rejects fails here, at Bind, with
 		// bind_param_error_callback's context. M0095-0004i4d.
-		if t := stmt.ParamTypes[i+1]; t != "" {
-			if verr := executor.ValidateBindParamInput(string(b), t); verr != nil {
+		if t := stmt.ParamTypes[i]; t != "" {
+			d, verr := executor.BindParamInput(&inputCtx, params[i].Text, t)
+			if verr == nil && (declared.Name == t || executor.BindParamInputType(declared.Name) == t) && !declared.IsArray && !d.IsNull() {
+				params[i].Received, params[i].Datum = true, d
+			}
+			if verr != nil {
 				em := &extendedMessageError{Code: errcodes.InvalidTextRepresentation, Message: verr.Error(), Routine: "postmaster.handleBindFrame"}
 				if ee, ok := verr.(*executor.ExecError); ok {
 					em.Code, em.Message, em.Detail, em.Hint = errcodes.Code(ee.Code), ee.Message, ee.Detail, ee.Hint
@@ -459,7 +525,10 @@ func (s *Server) handleDescribeFrame(state *extendedState, payload []byte, w *li
 		if err := w.WriteParameterDescription(stmt.ParamOIDs); err != nil {
 			return nil, err
 		}
-		fields := s.describeExtendedQuery(stmt.Query, sess, state.DBName, stmt.DeclaredTypes, connTx)
+		fields := s.describeStatement(state, stmt, sess, connTx)
+		if em := interruptedMessage(state.ctx); em != nil {
+			return em, nil
+		}
 		// nil = no result set (write/DDL/txn) → NoData; a non-nil but empty
 		// slice is a zero-column read (`SELECT FROM t`) → RowDescription with
 		// 0 fields, matching PostgreSQL.
@@ -482,7 +551,10 @@ func (s *Server) handleDescribeFrame(state *extendedState, payload []byte, w *li
 				Routine: "postmaster.handleDescribeFrame",
 			}, nil
 		}
-		fields := s.describeExtendedQuery(portal.Statement.Query, sess, state.DBName, portal.Statement.DeclaredTypes, connTx)
+		fields := s.describeStatement(state, portal.Statement, sess, connTx)
+		if em := interruptedMessage(state.ctx); em != nil {
+			return em, nil
+		}
 		// nil = no result set (write/DDL/txn) → NoData; a non-nil but empty
 		// slice is a zero-column read (`SELECT FROM t`) → RowDescription with
 		// 0 fields, matching PostgreSQL.
@@ -548,7 +620,7 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 	// ReadyForQuery — the client's Sync does. psql refuses COPY in a
 	// pipeline once it sees the copy response (psql 001_basic). M0095-0004c4.
 	if portal.Result == nil && s.cfg.hasStorage() {
-		if _, _, upper, empty := normalizeSimpleQuery(portal.Statement.Query); !empty && strings.HasPrefix(upper, "COPY ") {
+		if leadingKeyword(portal.Statement.Query) == "COPY" {
 			ext := &copyExt{}
 			st, cerr := s.dispatchCopyViaExecutor(ctx, w, portal.Statement.Query, connTx, sess, ext)
 			if cerr != nil && !errors.Is(cerr, errQueryErrorSent) {
@@ -574,7 +646,7 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 	}()
 
 	if portal.Result == nil {
-		res, qerr := s.executeExtendedQuery(ctx, w, sess, portal.Statement.Query, portal.Params, state.ProcNum, state.DBName, connTx)
+		res, qerr := s.executeExtendedQuery(ctx, w, sess, portal.Statement.Query, &portal.Statement.Plans, portal.Params, state.ProcNum, state.DBName, connTx)
 		if qerr != nil {
 			// M0132-S5: the extended message loop had no connTx.Fail() call
 			// site at all — its only 'Z' write is the plain ReadyForQuery, so
@@ -593,7 +665,7 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 				}
 				ctxText += pc
 			}
-			return &extendedMessageError{Code: qerr.Code, Message: qerr.Message, Detail: qerr.Detail, Hint: qerr.Hint, Position: qerr.Position, Context: ctxText, Routine: "postmaster.handleExecuteFrame"}, nil
+			return &extendedMessageError{Code: qerr.Code, Message: qerr.Message, Detail: qerr.Detail, Hint: qerr.Hint, Position: qerr.Position, Context: ctxText, Object: qerr.Object, Routine: "postmaster.handleExecuteFrame"}, nil
 		}
 		if len(res.WarnFields) > 0 {
 			if err := w.WriteNoticeResponse(res.WarnFields); err != nil {
@@ -686,7 +758,11 @@ func (s *Server) handleCloseFrame(state *extendedState, payload []byte) *extende
 
 	switch kind {
 	case 'S':
-		delete(state.statements, name)
+		if name == "" || state.prepared == nil {
+			delete(state.statements, name)
+		} else {
+			state.prepared.Delete(name)
+		}
 		for pname, p := range state.portals {
 			if p.Statement != nil && p.Statement.Name == name {
 				delete(state.portals, pname)
@@ -701,7 +777,7 @@ func (s *Server) handleCloseFrame(state *extendedState, payload []byte) *extende
 	}
 }
 
-func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, query string, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
+func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, query string, plans *planSource, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
 	trimmed, matchable, upper, empty := normalizeSimpleQuery(query)
 	if empty {
 		return &extendedQueryResult{Empty: true}, nil
@@ -788,7 +864,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 			// (gram.y:1764/:1774: bare rolename or DEFAULT only), so TO/=
 			// spellings must reach the parser-driven path for PG's 42601
 			// instead of being applied as a garbage role name. M0134-0155.
-			return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, params, procNum, dbName, connTx)
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, plans, params, procNum, dbName, connTx)
 		}
 		if !sess.InTransactionBlock() {
 			return &extendedQueryResult{CommandTag: "SET", WarnFields: setLocalOutsideBlockNotice()}, nil
@@ -806,7 +882,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 	// need the grammar; without this case the generic "SET " split read
 	// "TIME" as the parameter name. Mirrors the simple-query path. M0122-0008.
 	case strings.HasPrefix(upper, "SET TIME ZONE "), strings.HasPrefix(upper, "SET LOCAL TIME ZONE "):
-		return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, params, procNum, dbName, connTx)
+		return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, plans, params, procNum, dbName, connTx)
 	case strings.HasPrefix(upper, "SET LOCAL ROLE "), upper == "SET LOCAL ROLE":
 		if !sess.InTransactionBlock() {
 			return &extendedQueryResult{CommandTag: "SET", WarnFields: setLocalOutsideBlockNotice()}, nil
@@ -843,7 +919,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 		upper == "SET SESSION AUTHORIZATION":
 		if setAuthzGenericSetForm(matchable[len("SET SESSION AUTHORIZATION"):]) {
 			// See the SET LOCAL SESSION AUTHORIZATION case above. M0134-0155.
-			return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, params, procNum, dbName, connTx)
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, plans, params, procNum, dbName, connTx)
 		}
 		if err := s.setSessionAuthorizationFastPath(sess, connTx, matchable, "SET SESSION AUTHORIZATION", false); err != nil {
 			return nil, setRoleExtendedError(err)
@@ -914,7 +990,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 		}
 	}
 	if s.cfg.hasStorage() {
-		return s.executeExtendedQueryViaExecutor(ctx, w, sess, trimmed, params, procNum, dbName, connTx)
+		return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, plans, params, procNum, dbName, connTx)
 	}
 
 	if len(params) > 0 {
@@ -927,7 +1003,14 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 	}
 }
 
-func (s *Server) describeExtendedQuery(query string, sess *misc.SessionRegistry, dbName string, declared []catalog.Type, connTx *connTxState) []libpq.FieldDescription {
+func (s *Server) describeStatement(state *extendedState, stmt *preparedStatement, sess *misc.SessionRegistry, connTx *connTxState) []libpq.FieldDescription {
+	if stmt.NoResult {
+		return nil
+	}
+	return s.describeExtendedQuery(state.ctx, stmt.Query, sess, state.DBName, stmt.DeclaredTypes, connTx)
+}
+
+func (s *Server) describeExtendedQuery(ctx context.Context, query string, sess *misc.SessionRegistry, dbName string, declared []catalog.Type, connTx *connTxState) []libpq.FieldDescription {
 	_, matchable, upper, empty := normalizeSimpleQuery(query)
 	if empty {
 		return nil
@@ -967,11 +1050,14 @@ func (s *Server) describeExtendedQuery(query string, sess *misc.SessionRegistry,
 		}
 		return nil
 	}
+	if isTransactionOrCursorKeyword(leadingKeyword(query)) {
+		return nil
+	}
 	if s.cfg.hasStorage() {
 		// Plan the statement to learn its output schema. Errors here
 		// are non-fatal — we just fall back to NoData and let the
 		// follow-up Execute surface a real error.
-		if fields, ok := s.describeViaPlanner(query, sess, dbName, declared); ok {
+		if fields, ok := s.describeViaPlanner(ctx, query, sess, dbName, declared); ok {
 			return fields
 		}
 	}
@@ -984,7 +1070,7 @@ func (s *Server) describeExtendedQuery(query string, sess *misc.SessionRegistry,
 // empty schema (write-only statement, transaction verb, etc.) is
 // signalled to the wire layer as NoData. Errors return ok=false; the
 // real error will surface during Execute.
-func (s *Server) describeViaPlanner(query string, sess *misc.SessionRegistry, dbName string, declared []catalog.Type) ([]libpq.FieldDescription, bool) {
+func (s *Server) describeViaPlanner(ctx context.Context, query string, sess *misc.SessionRegistry, dbName string, declared []catalog.Type) ([]libpq.FieldDescription, bool) {
 	// M0132-S13: read the output schema from the cross-session plan cache when
 	// possible, so a per-iteration Describe (pgbench's PQexecPrepared sends a
 	// Describe Portal per execution) no longer re-parses+re-plans — the -S hot
@@ -997,11 +1083,15 @@ func (s *Server) describeViaPlanner(query string, sess *misc.SessionRegistry, db
 	connDBOid := resolveConnDBOid(s.cfg.Catalog, dbName)
 	// B-18 commit 1: keyed by planner context (see dispatch_extended.go) —
 	// Get and Put must use the identical fingerprint.
-	cacheFP := extendedPlanFingerprint(sess, declared)
+	cacheFP := s.extendedFingerprint(sess, declared)
+	lockEpoch := executor.ExclusiveLockEpoch()
 	var node optimizer.Node
+	keep := ""
 	if s.pc != nil && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
-		if cached, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
+		if cached, _, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
 			node = cached
+		} else if r, ok := s.pc.results.get(planCacheKey(query, connDBOid, cacheFP)); ok && r.epoch == lockEpoch {
+			return slices.Clone(r.fields), true
 		} else {
 			stmts, err := parser.Parse(query)
 			if err != nil || len(stmts) != 1 {
@@ -1009,12 +1099,15 @@ func (s *Server) describeViaPlanner(query string, sess *misc.SessionRegistry, db
 			}
 			var perr error
 			var schemaOnly bool
-			node, schemaOnly, perr = planForSchemaOnly(stmts[0], withParamTypes(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), declared), sessionPlannerSettings(sess))
+			planCat := withParamTypes(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), declared)
+			node, schemaOnly, perr = planForSchemaOnly(stmts[0], planCat, sessionPlannerSettings(sess).WithContext(ctx))
 			if perr != nil {
 				return nil, false
 			}
-			if !schemaOnly && planCacheIsCacheable(node) && !isCurrentOfDML(stmts[0]) {
-				s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node)
+			if !schemaOnly && planCacheIsCacheable(node) {
+				s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node, lockEpoch)
+			} else if schemaOnly || optimizer.HasForeignScan(node) {
+				keep = planCacheKey(query, connDBOid, cacheFP)
 			}
 		}
 	} else {
@@ -1023,7 +1116,7 @@ func (s *Server) describeViaPlanner(query string, sess *misc.SessionRegistry, db
 			return nil, false
 		}
 		var perr error
-		node, perr = planForSchema(stmts[0], withParamTypes(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), declared), sessionPlannerSettings(sess))
+		node, perr = planForSchema(stmts[0], withParamTypes(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), declared), sessionPlannerSettings(sess).WithContext(ctx))
 		if perr != nil {
 			return nil, false
 		}
@@ -1031,6 +1124,9 @@ func (s *Server) describeViaPlanner(query string, sess *misc.SessionRegistry, db
 	schema := node.Output()
 	if schema == nil {
 		// Write-only / DDL / transaction — no result set at all → NoData.
+		if keep != "" {
+			s.pc.results.put(keep, resultFields{nil, lockEpoch})
+		}
 		return nil, true
 	}
 	// A non-nil but zero-length schema is a zero-column read (e.g.
@@ -1040,6 +1136,11 @@ func (s *Server) describeViaPlanner(query string, sess *misc.SessionRegistry, db
 	fields := make([]libpq.FieldDescription, len(schema))
 	for i, sc := range schema {
 		fields[i] = wireFieldDescription(s.cfg.Catalog, connDBOid, sc.Name, sc.Type)
+		fields[i].TableOID, fields[i].ColumnAttNum = sc.OrigTable, uint16(sc.OrigCol) // resorigtbl / resorigcol (M0149-0001h1a40)
+		setWireTypeOverride(&fields[i], sc.WireTypeOID)
+	}
+	if keep != "" {
+		s.pc.results.put(keep, resultFields{slices.Clone(fields), lockEpoch})
 	}
 	return fields, true
 }
@@ -1078,7 +1179,8 @@ func normalizeSimpleQuery(query string) (trimmed string, matchable string, upper
 		return "", "", "", true
 	}
 	matchable = strings.TrimSpace(strings.TrimRight(trimmed, ";"))
-	upper = strings.ToUpper(matchable)
+	// Only the first words are looked at, or all of a short text.
+	upper = strings.ToUpper(matchable[:min(len(matchable), 100)])
 	return trimmed, matchable, upper, false
 }
 

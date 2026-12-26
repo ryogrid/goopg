@@ -53,3 +53,56 @@ func SeedRelationStorage(oid uint32) (filenode uint32, relkind string, shared bo
 	}
 	return 0, "", false, false
 }
+
+var seedViewNames = sync.OnceValue(func() map[string]bool {
+	m := map[string]bool{}
+	for _, r := range seedPgClassRows {
+		if len(r) > 17 && r[17] == "v" {
+			m[r[1]] = true
+		}
+	}
+	return m
+})
+
+// IsSystemCatalog is IsSystemClass for what is no view: a relation that only a
+// superuser may write, whatever has been granted.
+func IsSystemCatalog(t *Table) bool {
+	return t != nil && (t.Schema == "pg_catalog" || t.Schema == "pg_toast") && t.OID < FirstUserOID && !IsSystemView(t)
+}
+
+// IsSystemView reports whether t is a view that initdb makes. Most are virtual
+// tables here.
+func IsSystemView(t *Table) bool {
+	if t.Schema == "information_schema" && t.Virtual {
+		return true
+	}
+	return t.Schema == "pg_catalog" && (t.View != nil || t.Virtual && seedViewNames()[t.Name])
+}
+
+// HasSystemColumns reports whether t has ctid, tableoid and the other system
+// columns: a relation with an OID that is no view. The pg_catalog views are
+// virtual tables without a View here, as are some real catalogs; the kind comes
+// from the seeded pg_class row, by name because not all have their pinned OID.
+func HasSystemColumns(t *Table) bool {
+	return t != nil && t.OID != 0 && (t.View == nil || t.IsMatView) && !(t.Virtual && seedViewNames()[t.Name])
+}
+
+// SystemColumnType is the type of the system column with this name.
+func SystemColumnType(name string) (Type, bool) {
+	switch name {
+	case "tableoid":
+		return Type{Name: "oid"}, true
+	case "ctid":
+		return Type{Name: "tid"}, true
+	case "xmin", "xmax":
+		return Type{Name: "xid"}, true
+	case "cmin", "cmax":
+		return Type{Name: "cid"}, true
+	}
+	return Type{}, false
+}
+
+// IsHeaderColumn reports a system column that is a field of the tuple header.
+func IsHeaderColumn(name string) bool {
+	return name == "xmin" || name == "xmax" || name == "cmin" || name == "cmax"
+}

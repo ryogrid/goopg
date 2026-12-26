@@ -1,0 +1,122 @@
+create type ct as (a text);
+CREATE TYPE
+create cast (text as ct) with inout as implicit;
+CREATE CAST
+create cast (int4 as ct) with inout as implicit;
+CREATE CAST
+create table st (f1 int, f2 int, f3 float8);
+CREATE TABLE
+insert into st values (1,2,3),(2,3,4),(1,2,9);
+INSERT 0 3
+select row(1, 2) = (select f1, f2) as eq from st;
+ eq 
+----
+ t
+ f
+ t
+(3 rows)
+
+select row(1, 2) = (select 3, 4) as eq from st;
+ eq 
+----
+ f
+ f
+ f
+(3 rows)
+
+select row(1, 2) = (select f1, f2 from st);
+ERROR:  more than one row returned by a subquery used as an expression
+select (1, 2) = (select f1, f2 from st limit 1), (1,2) = (1,2), (1,2) < (1,3);
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ t        | t        | t
+(1 row)
+
+select f1, f3 from st upper where f3 in (select upper.f1 + f2 from st where f2 = cast(f3 as int)-1);
+ f1 | f3 
+----+----
+  1 |  3
+  2 |  4
+(2 rows)
+
+select f1, f3 from st upper where f3 in (select upper.f1 + f2 from st) or f1 = 0;
+ f1 | f3 
+----+----
+  1 |  3
+  2 |  4
+(2 rows)
+
+create temp table table_a(id integer);
+CREATE TABLE
+insert into table_a values (42);
+INSERT 0 1
+create temp view view_a as select * from table_a;
+CREATE VIEW
+select (select (a.*)::text) from view_a a;
+  a   
+------
+ (42)
+(1 row)
+
+create table dt (a int, d information_schema.cardinal_number);
+CREATE TABLE
+insert into dt values (1, 64);
+INSERT 0 1
+select * from dt where d = 64;
+ a | d  
+---+----
+ 1 | 64
+(1 row)
+
+select * from dt x join st y on y.f1 = x.a and x.d > y.f2;
+ a | d  | f1 | f2 | f3 
+---+----+----+----+----
+ 1 | 64 |  1 |  2 |  3
+ 1 | 64 |  1 |  2 |  9
+(2 rows)
+
+select d+1 from dt;
+ ?column? 
+----------
+       65
+(1 row)
+
+select * from (select 64::information_schema.cardinal_number as d1) x where d1 > 1;
+ d1 
+----
+ 64
+(1 row)
+
+select * from st t1, lateral (select t1.f1 + 63::information_schema.cardinal_number as d1) x join st z on z.f1 < d1;
+ f1 | f2 | f3 | d1 | f1 | f2 | f3 
+----+----+----+----+----+----+----
+  1 |  2 |  3 | 64 |  1 |  2 |  3
+  1 |  2 |  3 | 64 |  2 |  3 |  4
+  1 |  2 |  3 | 64 |  1 |  2 |  9
+  2 |  3 |  4 | 65 |  1 |  2 |  3
+  2 |  3 |  4 | 65 |  2 |  3 |  4
+  2 |  3 |  4 | 65 |  1 |  2 |  9
+  1 |  2 |  9 | 64 |  1 |  2 |  3
+  1 |  2 |  9 | 64 |  2 |  3 |  4
+  1 |  2 |  9 | 64 |  1 |  2 |  9
+(9 rows)
+
+select coalesce(f1, 0) = coalesce(f2, -1) from st;
+ ?column? 
+----------
+ f
+ f
+ f
+(3 rows)
+
+create table us(c ct); insert into us values ('3'),('5');
+CREATE TABLE
+ERROR:  malformed record literal: "3"
+LINE 1: insert into us values ('3'),('5');
+                               ^
+DETAIL:  Missing left parenthesis.
+select f1, f3 from st where f1 in (select c from us);
+ERROR:  operator does not exist: integer = ct
+LINE 1: select f1, f3 from st where f1 in (select c from us);
+                                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.

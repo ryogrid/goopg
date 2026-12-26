@@ -1,0 +1,66 @@
+-- the workers of an aggregation evaluate no parallel restricted function
+create table t as select g a, g%5 b from generate_series(1,100000) g; analyze t;
+SELECT 100000
+ANALYZE
+create function r1(int) returns int language plpgsql parallel restricted as 'begin return $1; end';
+CREATE FUNCTION
+create function s1(int) returns int language plpgsql parallel safe as 'begin return $1; end';
+CREATE FUNCTION
+create function u1(int) returns int language plpgsql as 'begin return $1; end';
+CREATE FUNCTION
+set parallel_setup_cost=0; set parallel_tuple_cost=0; set min_parallel_table_scan_size=0; set max_parallel_workers_per_gather=2;
+SET
+SET
+SET
+SET
+explain (costs off) select b, sum(r1(a)) from t group by b;
+             QUERY PLAN             
+------------------------------------
+ HashAggregate
+   Group Key: b
+   ->  Gather
+         Workers Planned: 2
+         ->  Parallel Seq Scan on t
+(5 rows)
+
+explain (costs off) select b, sum(s1(a)) from t group by b;
+                   QUERY PLAN                   
+------------------------------------------------
+ Finalize GroupAggregate
+   Group Key: b
+   ->  Gather Merge
+         Workers Planned: 2
+         ->  Sort
+               Sort Key: b
+               ->  Partial HashAggregate
+                     Group Key: b
+                     ->  Parallel Seq Scan on t
+(9 rows)
+
+explain (costs off) select b, sum(u1(a)) from t group by b;
+     QUERY PLAN      
+---------------------
+ HashAggregate
+   Group Key: b
+   ->  Seq Scan on t
+(3 rows)
+
+explain (costs off) select sum(a) filter (where r1(b) > 1) from t;
+             QUERY PLAN             
+------------------------------------
+ Aggregate
+   ->  Gather
+         Workers Planned: 2
+         ->  Parallel Seq Scan on t
+(4 rows)
+
+select b, sum(r1(a)) from t group by b order by b;
+ b |    sum     
+---+------------
+ 0 | 1000050000
+ 1 |  999970000
+ 2 |  999990000
+ 3 | 1000010000
+ 4 | 1000030000
+(5 rows)
+

@@ -1,0 +1,92 @@
+-- Groups that do not fit in hash_mem go through files.
+create table g(a int, n numeric, t text, f float8, d date, j jsonb, wide text);
+CREATE TABLE
+insert into g select i%9000, (i%7000)/case when i%7000=6999 then 4 else 1 end::numeric, 't'||i%5000, i%11, date '2020-01-01'+i%50, jsonb_build_object('a',i%30), repeat('w', i%100) from generate_series(1,60000) i;
+INSERT 0 60000
+insert into g select null, null, null, null, null, null, null from generate_series(1,5); insert into g values (1,'NaN',''), (2,'NaN','{1}'), (3, 5.00, 't1'), (4, 5.0, 't1');
+INSERT 0 5
+INSERT 0 4
+analyze g;
+ANALYZE
+set work_mem='64kB'; set enable_sort=off; set max_parallel_workers_per_gather=0;
+SET
+SET
+SET
+explain (costs off) select a, count(*) from g group by a;
+     QUERY PLAN      
+---------------------
+ HashAggregate
+   Group Key: a
+   ->  Seq Scan on g
+(3 rows)
+
+select count(*), sum(c), sum(s), min(a), max(a), md5(string_agg(coalesce(a::text,'-')||c||coalesce(s::text,'-'), ',' order by a)) from (select a, count(*) c, sum(n) s from g where n <> 'NaN' or n is null group by a offset 0) x;
+ count |  sum  |              sum               | min | max  |               md5                
+-------+-------+--------------------------------+-----+------+----------------------------------
+  9001 | 60007 | 203932016.00000000000000000000 |   0 | 8999 | cf85e17c1b0b59d4002194a955f9ce42
+(1 row)
+
+select count(*), md5(string_agg(coalesce(n::text,'-')||c||coalesce(m,'-')||coalesce(v::text,'-'), ',' order by n, c)) from (select n, count(*) c, max(t) m, avg(a) v from g where a > 5 or a is null group by n offset 0) x;
+ count |               md5                
+-------+----------------------------------
+  7001 | fca6fab16c33d4ae97ff9bf3356bec79
+(1 row)
+
+select count(*), md5(string_agg(coalesce(t,'-')||c||coalesce(m::text,'-')||coalesce(l,'-')||coalesce(array_to_string(r,'/'),'-'), ',' order by t)) from (select t, count(distinct a) c, sum(f) m, string_agg(n::text, ';' order by a, n, wide) l, array_agg(d order by d, a) r from g group by t offset 0) x;
+ count |               md5                
+-------+----------------------------------
+  5003 | 2dd986992ed12563cfd11eeac6cf1a9c
+(1 row)
+
+select count(*), md5(string_agg(x::text, ',' order by x::text)) from (select a, t, d, j, count(*) filter (where f > 3) c, bool_or(f=2) b, max(length(wide)), percentile_disc(0.5) within group (order by f), round(stddev(n),4) from g where n <> 'NaN' group by a, t, d, j offset 0) x;
+ count |               md5                
+-------+----------------------------------
+ 45002 | 6358a0eadd93b4c761cd217b8317d0e7
+(1 row)
+
+select count(*), sum(c) from (select t||a k, count(*) c from g group by 1 having count(*) > 1 offset 0) x;
+ count |  sum  
+-------+-------
+ 15005 | 30017
+(1 row)
+
+select count(*) from (select distinct a, t from g offset 0) x;
+ count 
+-------
+ 45005
+(1 row)
+
+select count(*), md5(string_agg(x::text, ',' order by x::text)) from (select t, (select count(*) from generate_series(1, min(g.a)%5)), max(g::text) from g group by t offset 0) x;
+ count |               md5                
+-------+----------------------------------
+  5003 | 0808c1f84034968210b296a71cdb5746
+(1 row)
+
+prepare p(int) as select count(*), sum(s) from (select a, sum(f*$1) s from g group by a offset 0) x; execute p(2); execute p(3);
+PREPARE
+ count |  sum   
+-------+--------
+  9001 | 599982
+(1 row)
+
+ count |  sum   
+-------+--------
+  9001 | 899973
+(1 row)
+
+select l.x, (select count(*) from (select a from g where g.a % l.x = 0 group by a offset 0) y) from (values (1),(2),(3)) l(x);
+ x | count 
+---+-------
+ 1 |  9000
+ 2 |  4500
+ 3 |  3000
+(3 rows)
+
+select count(*) from (select a from g group by a limit 3) x;
+ count 
+-------
+     3
+(1 row)
+
+drop table g;
+DROP TABLE

@@ -1,0 +1,29 @@
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Seq Scan on p1 p
+  Filter: (k = 5)
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Seq Scan on p2 p
+  Filter: (k = 15)
+Result
+  One-Time Filter: false
+Aggregate
+  ->  Result
+        One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Seq Scan on h1 h
+  Filter: (k = 1)
+Result
+  One-Time Filter: false

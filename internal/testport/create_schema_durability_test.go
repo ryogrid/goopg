@@ -460,10 +460,10 @@ func TestPort_CastSurvivesRestart(t *testing.T) {
 	if err := runSQLSimple(t, c, "CREATE CAST (int AS text) WITH FUNCTION b22_i2t(int) AS IMPLICIT"); err != nil {
 		t.Fatalf("CREATE CAST: %v", err)
 	}
-	if err := runSQLSimple(t, c, "CREATE CAST (int AS bool) WITH INOUT"); err != nil {
+	if err := runSQLSimple(t, c, "CREATE CAST (int AS date) WITH INOUT"); err != nil {
 		t.Fatalf("CREATE CAST 2: %v", err)
 	}
-	if err := runSQLSimple(t, c, "DROP CAST (int AS bool)"); err != nil {
+	if err := runSQLSimple(t, c, "DROP CAST (int AS date)"); err != nil {
 		t.Fatalf("DROP CAST: %v", err)
 	}
 
@@ -474,18 +474,17 @@ func TestPort_CastSurvivesRestart(t *testing.T) {
 		t.Fatalf("restart: %v", err)
 	}
 
-	// Numeric type OIDs (int4=23, text=25, bool=16), not 'int'::regtype:
+	// Numeric type OIDs (int4=23, text=25, date=1082), not 'int'::regtype:
 	// goopg's regtype input leaves builtin type NAMES as strings (only OID
 	// digits and user-type names resolve), so the oid-column comparison
 	// silently matches nothing (ledger: regtype-builtin-name-input gap).
-	// oid >= 16384 scopes to user casts — int4→bool has a BUILTIN pg_cast
-	// row (10034) that survives the user cast's drop.
+	// oid >= 16384 scopes to user casts.
 	if got := queryScalar(t, c,
 		"SELECT count(*) FROM pg_cast WHERE castsource = 23 AND casttarget = 25 AND oid >= 16384"); got != "1" {
 		t.Fatalf("post-restart pg_cast count = %q, want 1 (cast not reloaded)", got)
 	}
 	if got := queryScalar(t, c,
-		"SELECT count(*) FROM pg_cast WHERE castsource = 23 AND casttarget = 16 AND oid >= 16384"); got != "0" {
+		"SELECT count(*) FROM pg_cast WHERE castsource = 23 AND casttarget = 1082 AND oid >= 16384"); got != "0" {
 		t.Fatalf("post-restart dropped cast count = %q, want 0", got)
 	}
 }

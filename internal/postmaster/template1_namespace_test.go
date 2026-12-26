@@ -65,7 +65,7 @@ func TestTemplate1HasItsOwnNamespace(t *testing.T) {
 		if n, err := count(s, "postgres", "SELECT count(*) FROM pg_database WHERE datname='template1' AND oid=1"); err != nil || n != 1 {
 			t.Errorf("%s: template1's displayed pg_database.oid must stay 1: n=%d err=%v", phase, n, err)
 		}
-		if n, err := count(s, "postgres", "SELECT count(*) FROM pg_database WHERE datname='template1' AND datacl::text LIKE '%{=CTc/%'"); err != nil || n != 1 {
+		if n, err := count(s, "postgres", "SELECT count(*) FROM pg_database WHERE datname='template1' AND datacl::text LIKE '%{=Cc/%'"); err != nil || n != 1 {
 			t.Errorf("%s: GRANT CREATE ON DATABASE template1 TO PUBLIC not in datacl: n=%d err=%v", phase, n, err)
 		}
 		if n, err := count(s, "after_t1", "SELECT 1"); err != nil || n != 1 {

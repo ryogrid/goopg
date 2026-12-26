@@ -3,8 +3,6 @@ package executor
 import (
 	"fmt"
 	"math/big"
-	"strconv"
-	"strings"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
@@ -47,16 +45,14 @@ type indexOnlyScanOp struct {
 	ctx  *Context
 	rows []Row
 	idx  int
-	// pidx is the shared leaf-block claim set when this scan is a Gather
-	// worker's driving scan; nil for a serial scan, and a nil receiver
-	// claims every block (parallel_scan.go). M0134-0189.
+	// tids are the places of rows, kept for a cursor if keepTIDs is set.
+	tids     []storage.ItemPointer
+	keepTIDs bool
+	// pidx is what the participants share when this scan is the driving scan of a
+	// Gather; nil for a serial scan (parallel_scan.go).
 	pidx *parallelIndexScanState
-	// leafMemo caches this worker's verdict per leaf and the most recent one
-	// — see leafClaimMemo (parallel_scan.go) for why the shared set is
-	// consulted at most once per block per worker rather than once per entry
-	// (q16 1.6s -> 5.7s otherwise). Shared with the plain index scan since
-	// C-19c so the two partitions cannot drift.
-	leafMemo leafClaimMemo
+
+	searches *int64 // EXPLAIN ANALYZE's count of descents
 	// arrayStyle is the session DateStyle/TimeZone an array element's output
 	// function reads, resolved once in Open. M0119-0006.
 	arrayStyle array.OutputStyle
@@ -109,6 +105,8 @@ type indexOnlyScanOp struct {
 func (o *indexOnlyScanOp) setHeapFetchCounter(c *int64) { o.heapFetchCount = c }
 
 // setFilterRemoveCounter implements filterRemoveCounter (see indexScanOp's).
+func (o *indexOnlyScanOp) setIndexSearchCounter(n *int64) { o.searches = n }
+
 func (o *indexOnlyScanOp) setFilterRemoveCounter(p *int64) { o.filterRemoved = p }
 
 func newIndexOnlyScanOp(p *optimizer.IndexOnlyScan) *indexOnlyScanOp {
@@ -149,7 +147,7 @@ func (o *indexOnlyScanOp) openPrep(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(),
 			Message: "IndexOnlyScan requires storage handles"}
 	}
-	if o.plan.Table != nil && !dmlPrivilegePermittedAs(ctx, o.plan.Table, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
+	if o.plan.Table != nil && !ctx.permsChecked && !dmlPrivilegePermittedAs(ctx, o.plan.Table, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
 	if err := refuseForeignHeap(ctx, o.plan.Table); err != nil {
@@ -216,6 +214,7 @@ func (o *indexOnlyScanOp) openPrep(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
 	o.tree = tree
+	tree.CountSearches(o.searches)
 	return nil
 
 }
@@ -236,7 +235,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		// Defensive: openPrep must have run.
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "indexOnlyScanOp.Rescan called before Open"}
 	}
-	o.rows = o.rows[:0]
+	o.rows, o.tids = o.rows[:0], o.tids[:0]
 	o.idx = 0
 	o.touchedBlocks = nil
 	o.outerSlot = outerSlot
@@ -370,10 +369,10 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		// a bare prefix. The lo side is symmetric: pad only when EXCLUSIVE so
 		// the whole equal-key group is skipped.
 		if len(o.plan.Index.Columns) > 1 {
-			if loBytes != nil && o.plan.LowOp == parser.OpGt {
+			if loBytes != nil && o.rangeLoExcl {
 				loBytes = o.ctx.compositeUpperBound(o.plan.Index, loBytes)
 			}
-			if hiBytes != nil && o.plan.HighOp != parser.OpLt {
+			if hiBytes != nil && !o.rangeHiExcl {
 				hiBytes = o.ctx.compositeUpperBound(o.plan.Index, hiBytes)
 			}
 		}
@@ -439,7 +438,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 				return true, nil
 			}
 			if allVisible {
-				o.rows = append(o.rows, row)
+				o.addRow(row, ptr)
 				return true, nil
 			}
 		}
@@ -450,7 +449,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 				return false, &ExecError{Code: "XX000", Pos: o.plan.Pos(),
 					Message: fmt.Sprintf("IOS decode: %v", err)}
 			}
-			o.rows = append(o.rows, row)
+			o.addRow(row, ptr)
 			return true, nil
 		}
 
@@ -545,31 +544,23 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 				return true, nil
 			}
 		}
-		o.rows = append(o.rows, row)
+		o.addRow(row, storage.ItemPointer{Block: ptr.Block, Offset: actualSlot})
 		return true, nil
 	}
 
 	scanPosFn := func(key []byte, ptr storage.ItemPointer, _ nbtree.ScanPos) (bool, error) {
 		return scanFn(key, ptr)
 	}
-	// nil for a serial scan, so the scan behaves exactly as it always has.
-	var leafFilter func(storage.BlockNumber) bool
-	if o.pidx != nil {
-		leafFilter = o.ownsLeaf
-	}
-
-	// RangeScanWithPosLeafFilter rather than RangeScan: the leaf filter is
-	// what partitions the scan across workers, and the bounds semantics are
-	// identical — RangeScan is rangeScanPos with both ends inclusive. The two
-	// bool flags carry the bound strictness (M0134-0001 S4 class 8); they are
+	// The bool flags carry the bound strictness (M0134-0001 S4 class 8); they are
 	// false for every producer that leaves LowOp/HighOp at OpUnknown.
 	loExcl, hiExcl := o.plan.LowOp == parser.OpGt, o.plan.HighOp == parser.OpLt
 	if o.rangeBoundsSet {
 		loExcl, hiExcl = o.rangeLoExcl, o.rangeHiExcl
 	}
 	if saopWins != nil {
+		var cur nbtree.ScanCursor
 		for _, w := range saopWins {
-			if err := tree.RangeScanWithPosLeafFilter(w.lo, w.hi, w.loExcl, w.hiExcl, leafFilter, scanPosFn); err != nil {
+			if err := tree.ScanWindow(&cur, w.lo, w.hi, w.loExcl, w.hiExcl, o.pidx.scan(w.lo, w.hi, w.loExcl, w.hiExcl), scanPosFn); err != nil {
 				return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 			}
 		}
@@ -577,7 +568,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		// M0145-0008af: the skip scan's leaf walk (btree_skip.go walkLeaf) —
 		// the index scan's sibling walks the same groups lazily.
 		for {
-			more, err := skip.walkLeaf(ctx, tree, o.plan.Index, o.plan.SkipPrefix, o.plan.Pos(), "indexOnlyScanOp", leafFilter, scanPosFn)
+			more, err := skip.walkLeaf(ctx, tree, o.plan.Index, o.plan.SkipPrefix, o.plan.Pos(), "indexOnlyScanOp", o.pidx, scanPosFn)
 			if err != nil {
 				return err
 			}
@@ -594,11 +585,11 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 			if !ok {
 				break
 			}
-			if err := tree.RangeScanWithPosLeafFilter(lo, hi, false, false, leafFilter, scanPosFn); err != nil {
+			if err := tree.RangeScanShared(lo, hi, false, false, o.pidx.scan(lo, hi, false, false), scanPosFn); err != nil {
 				return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 			}
 		}
-	} else if err := tree.RangeScanWithPosLeafFilter(loBytes, hiBytes, loExcl, hiExcl, leafFilter, scanPosFn); err != nil {
+	} else if err := tree.RangeScanShared(loBytes, hiBytes, loExcl, hiExcl, o.pidx.scan(loBytes, hiBytes, loExcl, hiExcl), scanPosFn); err != nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
 
@@ -631,12 +622,6 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 // (storage.PageVacuumPrune + the LogHeapPruneOpt WAL hook / MarkDirty fallback)
 // but takes no relation lock and never touches the Visibility Map. Best-effort:
 // any error leaves the page untouched rather than failing the read.
-// ownsLeaf reports whether this worker processes entries from leaf block blk,
-// memoising the shared claim (leafClaimMemo).
-func (o *indexOnlyScanOp) ownsLeaf(blk storage.BlockNumber) bool {
-	return o.leafMemo.owns(o.pidx, blk)
-}
-
 func (o *indexOnlyScanOp) pruneTouchedTempPages(ctx *Context, heapRel storage.RelFileNode) {
 	if len(o.touchedBlocks) == 0 || ctx.Pool == nil || ctx.TxnMgr == nil {
 		return
@@ -683,6 +668,25 @@ func (o *indexOnlyScanOp) pruneTouchedTempPages(ctx *Context, heapRel storage.Re
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
 	}
+}
+
+func (o *indexOnlyScanOp) addRow(row Row, tid storage.ItemPointer) {
+	o.rows = append(o.rows, row)
+	if o.keepTIDs {
+		o.tids = append(o.tids, tid)
+	}
+}
+
+// currentTID is the place of the row that Next returned last, if keepTIDs is set.
+func (o *indexOnlyScanOp) currentTID() (storage.RelFileNode, storage.ItemPointer, bool) {
+	at := o.idx - 1
+	if o.plan.Backward {
+		at = o.idx + 1
+	}
+	if at < 0 || at >= len(o.tids) {
+		return storage.RelFileNode{}, storage.ItemPointer{}, false
+	}
+	return o.heapRel, o.tids[at], true
 }
 
 func (o *indexOnlyScanOp) Next() (TupleSlot, error) {
@@ -903,7 +907,7 @@ func decodeIndexKeyColumnStyled(key []byte, col catalog.Column, st array.OutputS
 			return NullDatum, 0, fmt.Errorf("btree: float8 key truncated, got %d bytes", len(key))
 		}
 		v, err := nbtree.DecodeFloat8(key[:8])
-		return NewStringDatum(strconv.FormatFloat(v, 'g', -1, 64)), 8, err
+		return floatTextDatum(PGFloatOut(v, 64)), 8, err
 	case isTimestampType(typeName) || isTimestamptzType(typeName):
 		// timestamp and timestamptz share the int64-micros key form. M0118-0001.
 		if len(key) < 8 {
@@ -940,7 +944,7 @@ func decodeIndexKeyColumnStyled(key []byte, col catalog.Column, st array.OutputS
 		}
 		return numericDatumFromBig(m, scale), n, nil
 	case isVarcharType(typeName), isCharType(typeName), isTextType(typeName), isNameType(typeName),
-		strings.ToLower(typeName) == "uuid":
+		typeName == "uuid":
 		raw, n, err := nbtree.DecodeVarcharLen(key)
 		return NewStringDatum(string(raw)), n, err
 	default:
@@ -1130,7 +1134,7 @@ func decodeBTreeKeyToDatumStyled(key []byte, col catalog.Column, st array.Output
 		if err != nil {
 			return NullDatum, err
 		}
-		return NewStringDatum(strconv.FormatFloat(v, 'g', -1, 64)), nil
+		return floatTextDatum(PGFloatOut(v, 64)), nil
 
 	case isNumericType(typeName):
 		// Sibling of the multi-column branch in decodeIndexKeyColumn — both
@@ -1144,7 +1148,7 @@ func decodeBTreeKeyToDatumStyled(key []byte, col catalog.Column, st array.Output
 		return numericDatumFromBig(m, scale), nil
 
 	case isVarcharType(typeName), isCharType(typeName), isTextType(typeName), isNameType(typeName),
-		strings.EqualFold(typeName, "uuid"):
+		typeName == "uuid":
 		// uuid rides EncodeVarchar (its canonical lowercase-hex text compares as
 		// uuid_cmp's memcmp does), and its sibling decodeIndexKeyColumn has
 		// always listed it here. Without this arm uuid reached the `default:`
@@ -1226,12 +1230,15 @@ func (o *indexOnlyScanOp) lookupKeys() ([]byte, bool, error) {
 			return nil, false, nil
 		}
 		colName := o.plan.Index.Columns[i]
-		col, found := o.probeForm.colAt(o.ctx, o.plan.Table, colName, i)
+		col, found := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index, i)
 		if !found {
 			return nil, false, &ExecError{
 				Code: "XX000", Pos: o.plan.Pos(),
 				Message: fmt.Sprintf("indexed column %q not found on table %q", colName, o.plan.Table.Name),
 			}
+		}
+		if v, err = o.ctx.probeValue(col, v, ke); err != nil || v.IsNull() {
+			return nil, false, err
 		}
 		parts = append(parts, indexProbeKeyPart{col: col, val: v, pos: ke.Pos()})
 	}
@@ -1254,10 +1261,13 @@ func (o *indexOnlyScanOp) lookupKey() ([]byte, bool, error) {
 	if v.IsNull() {
 		return nil, false, nil
 	}
-	col, ok := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index.Columns[0], 0)
+	col, ok := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index, 0)
 	if !ok {
 		return nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(),
 			Message: fmt.Sprintf("indexed column %q not found", o.plan.Index.Columns[0])}
+	}
+	if v, err = o.ctx.probeValue(col, v, o.plan.Key); err != nil || v.IsNull() {
+		return nil, false, err
 	}
 	parts := []indexProbeKeyPart{{col: col, val: v, pos: o.plan.Key.Pos()}}
 	k, encErr := o.probeForm.form(o.ctx, o.plan.Index, parts)
@@ -1276,7 +1286,7 @@ func (o *indexOnlyScanOp) lookupRangeBounds() (lo, hi []byte, ok bool, err error
 	if optimizer.NullTestsContradict(o.plan.LeadingNullTest, o.plan.ExtraNullTests) {
 		return nil, nil, false, nil
 	}
-	col, found := o.ctx.Catalog.LookupColumn(o.plan.Table, o.plan.Index.Columns[0])
+	col, found := o.probeForm.colAt(o.ctx, o.plan.Table, o.plan.Index, 0)
 	if !found {
 		return nil, nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(),
 			Message: fmt.Sprintf("indexed column %q not found", o.plan.Index.Columns[0])}
@@ -1284,8 +1294,10 @@ func (o *indexOnlyScanOp) lookupRangeBounds() (lo, hi []byte, ok bool, err error
 	// Value bounds → index-order bounds, as the index scan does
 	// (indexScanOp.lookupRangeBounds): a DESC column of a tuple-format index
 	// swaps the ends and their strictness.
-	valueKey := func(e optimizer.Expr) ([]byte, bool, error) {
-		v, evalE := evalExprSlot(e, o.outerSlot, o.ctx)
+	lowOp, highOp := o.plan.LowOp, o.plan.HighOp
+	valueKey := func(e optimizer.Expr, op *parser.OpCode) ([]byte, bool, error) {
+		v, boundOp, evalE := o.ctx.evalProbeBound(col, *op, e, o.outerSlot)
+		*op = boundOp
 		if evalE != nil {
 			return nil, false, evalE
 		}
@@ -1300,7 +1312,7 @@ func (o *indexOnlyScanOp) lookupRangeBounds() (lo, hi []byte, ok bool, err error
 	}
 	var vLo, vHi []byte
 	if o.plan.LowKey != nil {
-		k, present, kerr := valueKey(o.plan.LowKey)
+		k, present, kerr := valueKey(o.plan.LowKey, &lowOp)
 		if kerr != nil {
 			return nil, nil, false, kerr
 		}
@@ -1310,7 +1322,7 @@ func (o *indexOnlyScanOp) lookupRangeBounds() (lo, hi []byte, ok bool, err error
 		vLo = k
 	}
 	if o.plan.HighKey != nil {
-		k, present, kerr := valueKey(o.plan.HighKey)
+		k, present, kerr := valueKey(o.plan.HighKey, &highOp)
 		if kerr != nil {
 			return nil, nil, false, kerr
 		}
@@ -1319,7 +1331,7 @@ func (o *indexOnlyScanOp) lookupRangeBounds() (lo, hi []byte, ok bool, err error
 		}
 		vHi = k
 	}
-	loExcl, hiExcl := o.plan.LowOp == parser.OpGt, o.plan.HighOp == parser.OpLt
+	loExcl, hiExcl := lowOp == parser.OpGt, highOp == parser.OpLt
 	if rangeColumnReversed(o.ctx, o.plan.Index, 0) {
 		vLo, vHi = vHi, vLo
 		loExcl, hiExcl = hiExcl, loExcl

@@ -54,8 +54,10 @@ package optimizer
 //     not a formality.
 
 import (
+	"slices"
+	"fmt"
 	"math"
-	"strconv"
+	"math/bits"
 
 	"github.com/goopg/goopg/internal/executor/hashsize"
 )
@@ -77,6 +79,15 @@ type memoizePathInfo struct {
 	// exactly as `create_memoize_path` sets it (pathnode.c:1697-1698), because
 	// the FIRST execution is a guaranteed miss and costs the full probe.
 	rescan Cost
+	keys   []memoizeKey
+	binary bool
+}
+
+// memoizeKey is one of `param_exprs`: what the inner side reads of the outer row,
+// and the relations it comes from.
+type memoizeKey struct {
+	expr   Expr
+	relids RelSet
 }
 
 // memoizeEntryOverheadBytes is `ExecEstimateCacheEntryOverheadBytes`
@@ -219,10 +230,7 @@ func costMemoizeRescan(cp costParams, inner Cost, tuples, calls, ndistinct float
 //  4. no cache key at all (:711): for goopg that is an inner with no
 //     `IndexClauses`, i.e. an unparameterised path, which `addNLIPaths` has
 //     already excluded.
-//  5. SEMI/ANTI without `inner_unique` (:726): vacuous while §4.4 admits only
-//     INNER joins into the search. Written as a real test anyway, against the
-//     joinrel's own type, so relaxing the pin does not silently admit the shape
-//     PG refuses here.
+//  5. SEMI/ANTI without `inner_unique` (:726): nliMemoizeCandidate.
 //  6. the `inner_unique` ppi-serial coverage test (:752): applied by the NLI
 //     arm's caller (nliMemoizeCandidate, M0146-0222), which holds the pair's
 //     extra->inner_unique (extraInnerUnique) and its residual join clauses.
@@ -241,7 +249,10 @@ func costMemoizeRescan(cp costParams, inner Cost, tuples, calls, ndistinct float
 // their encoded form, which is the binary comparison PG switches into, so goopg
 // is unconditionally in the strict mode and never in the "logical" one. That is
 // a superset of what PG guarantees here, never a subset. Ledgered.
-func getMemoizePath(s *searchCtx, outer *RelOptInfo, outerPath, innerPath *Path, cp costParams) *Path {
+//
+// leafQuals are the join clauses that a LATERAL leaf checks itself
+// (createNestLoopLateralPlan).
+func getMemoizePath(s *searchCtx, outer *RelOptInfo, outerPath, innerPath *Path, leafQuals []*restrictInfo, cp costParams) *Path {
 	// take2 P2-02c: the per-STATEMENT setting, not a process global (the
 	// GOOPG_MEMOIZE global was retired at M0147-0044).
 	if !cp.enableMemoize {
@@ -257,24 +268,14 @@ func getMemoizePath(s *searchCtx, outer *RelOptInfo, outerPath, innerPath *Path,
 	if outer.Rows < memoizeMinCallsForCache {
 		return nil
 	}
-	// Gate 5 CANNOT BE WRITTEN, and that is a finding rather than an omission.
-	// `RelOptInfo` carries a relset, a cardinality and pathlists — there is no
-	// join-type field on it, because 03 §4.4 pins every non-INNER construct
-	// outside the search and a searched joinrel has therefore never needed to
-	// say what kind of join produced it. This is the same shape P5.9-s recorded
-	// on the joinlist. A SEMI/ANTI test here would be a test against a constant.
-	// The ledger row names `RelOptInfo` as the resume point: the type must be
-	// recorded on the joinrel before this gate is expressible, and until then
-	// the gate is discharged by construction, not by code.
-	//
 	// Gates 4, 7 and 8: the cache keys are the probe's own bound expressions,
 	// and each must be a bare column of the outer.
-	keys, ok := memoizeCacheKeys(s, innerPath, outer.Relids)
-	if !ok {
+	keys, binary, ok := memoizeCacheKeys(s, innerPath, outer.Relids, leafQuals)
+	if !ok || s.scanIsVolatile(innerPath) {
 		return nil
 	}
 
-	ndistinct, isDefault := memoizeKeyNDistinct(s, innerPath, outer.Relids)
+	ndistinct, isDefault := memoizeKeyNDistinct(s, keys)
 	// `calls` is the OUTER PATH's row count, not the rel's: PG passes
 	// `outer_path->rows` to create_memoize_path
 	// (postgres/src/backend/optimizer/path/joinpath.c:812-819, stored as
@@ -304,7 +305,7 @@ func getMemoizePath(s *searchCtx, outer *RelOptInfo, outerPath, innerPath *Path,
 		// index-only path is ever added, that pin fails rather than the
 		// narrowing-off arm silently re-pricing.
 		ndistinct, isDefault, pathNCols(innerPath), len(keys), pathWidth(innerPath),
-		memoizeKeyWidths(s, innerPath, outer.Relids))
+		memoizeKeyWidths(s, keys))
 
 	mp := &Path{
 		Kind: PathMemoize,
@@ -322,8 +323,9 @@ func getMemoizePath(s *searchCtx, outer *RelOptInfo, outerPath, innerPath *Path,
 		Cost:          Cost{Startup: innerPath.Cost.Startup + cp.cpuTupleCost, Total: innerPath.Cost.Total + cp.cpuTupleCost},
 		Pathkeys:      innerPath.Pathkeys,
 		RequiredOuter: innerPath.RequiredOuter,
+		DisabledNodes: innerPath.DisabledNodes,
 		Children:      []*Path{innerPath},
-		MemoizeInfo:   &memoizePathInfo{estEntries: est, rescan: rescan},
+		MemoizeInfo:   &memoizePathInfo{estEntries: est, rescan: rescan, keys: keys, binary: binary},
 		// create_memoize_path (pathnode.c:1694): `subpath->parallel_safe`.
 		// C-19a.
 		ParallelSafe: innerPath.ParallelSafe,
@@ -334,44 +336,154 @@ func getMemoizePath(s *searchCtx, outer *RelOptInfo, outerPath, innerPath *Path,
 	return mp
 }
 
-// memoizeCacheKeys is `paraminfo_get_equal_hashops` (joinpath.c:438) reduced to
-// the one key shape goopg's cache can hash: a bare column of the outer.
-//
-// It returns the key expressions in INDEX-COLUMN order — the order
-// `Path.IndexClauses` is already in, and the order `createPlan` builds
-// `IndexScan.Keys` in — so the cache key tuple and the probe key tuple are the
-// same list read twice rather than two lists that could disagree about which
-// value belongs to which column.
-//
-// Duplicate expressions are NOT collapsed. PG's `list_member` check (:503) does
-// collapse them, because a repeated cache key adds nothing to the key's
-// identity; goopg keeps them, because the list doubles as the probe's key list
-// where position IS the index column, and a collapsed list would bind the wrong
-// column. The cost of the difference is a marginally larger key, never a wrong
-// answer — and `costMemoizeRescan` is handed `len(keys)` so it prices the list
-// it will actually build.
-func memoizeCacheKeys(s *searchCtx, innerPath *Path, outerRelids RelSet) ([]Expr, bool) {
-	if innerPath == nil || len(innerPath.IndexClauses) == 0 {
-		return nil, false
+// memoizeCacheKeys is `paraminfo_get_equal_hashops` (joinpath.c:438): the outer
+// sides of all clauses that the parameterised inner path checks. A clause that is no
+// comparison of the two sides, or a type without hashing, makes it fail. binary is
+// binary_mode: a clause whose operator is no hashable `=` may tell values apart that
+// are equal. A LATERAL leaf adds what it reads of the outer row, always in binary
+// mode.
+func memoizeCacheKeys(s *searchCtx, innerPath *Path, outerRelids RelSet, leafQuals []*restrictInfo) (keys []memoizeKey, binary, ok bool) {
+	if s == nil || innerPath == nil {
+		return nil, false, false
 	}
-	keys := make([]Expr, 0, len(innerPath.IndexClauses))
-	for _, c := range innerPath.IndexClauses {
-		cr, ok := c.key.(*ColumnRef)
-		if !ok {
-			return nil, false
+	add := func(e Expr, relids RelSet, ri *restrictInfo) bool {
+		if e == nil || relids == 0 || exprCarriesSublink(e) || !groupingExprHashable(e) {
+			return false
 		}
-		// The key must be supplied by the OUTER. `addNLIPaths` has already
-		// established that the inner's whole parameterisation is contained in
-		// the outer's relset, so this is a restatement — but it is the
-		// restatement that makes "the cache key is an outer column" a checked
-		// fact rather than an inherited assumption, and `memoizeKeyNDistinct`
-		// below reads statistics on the strength of it.
-		if _, _, resolved := s.resolveJoinVarColumn(cr, memoizeKeyRelids(c, outerRelids)); !resolved {
-			return nil, false
+		binary = binary || !ri.isEquijoin
+		for _, k := range keys {
+			if exprEqual(k.expr, e) {
+				return true
+			}
 		}
-		keys = append(keys, cr)
+		keys = append(keys, memoizeKey{e, relids})
+		return true
 	}
-	return keys, true
+	// clause_sides_match_join
+	addClause := func(ri *restrictInfo, inner RelSet) bool {
+		left, right, l, r := ri.leftKey, ri.rightKey, ri.leftRelids, ri.rightRelids
+		if !ri.isEquijoin {
+			b, isBinary := ri.clause.(*BinaryOp)
+			if !isBinary {
+				return false
+			}
+			left, right, l, r = b.Left, b.Right, ri.opLeftRelids, ri.opRightRelids
+		}
+		switch {
+		case l != 0 && relsSubset(l, outerRelids) && r == inner:
+			return add(left, l, ri)
+		case r != 0 && relsSubset(r, outerRelids) && l == inner:
+			return add(right, r, ri)
+		}
+		return false
+	}
+	var collect func(p *Path) bool
+	collect = func(p *Path) bool {
+		switch {
+		case p == nil:
+			return false
+		case p.Kind == PathParamAppend:
+			for _, c := range p.Children {
+				if !collect(c) {
+					return false
+				}
+			}
+			return true
+		case p.Kind == PathBitmapHeapScan:
+			ip := paramProbeIndexPath(p)
+			return ip != nil && collect(ip)
+		case p.Kind == PathForeign && p.fdwParam != nil:
+			for _, jc := range p.fdwParam.Clauses {
+				if !addClause(jc.ri, p.Rel.Relids) {
+					return false
+				}
+			}
+			return true
+		}
+		if refs := s.lateralLeafKeys(p); refs != nil {
+			for _, ri := range leafQuals {
+				if !addClause(ri, p.Rel.Relids) {
+					return false
+				}
+			}
+			binary = true
+			for _, cr := range refs {
+				relids, known := relidsOfExpr(cr, s.itemSpans)
+				if !known || !relsSubset(relids, outerRelids) || !groupingExprHashable(cr) {
+					return false
+				}
+				if !slices.ContainsFunc(keys, func(k memoizeKey) bool { return exprEqual(k.expr, cr) }) {
+					keys = append(keys, memoizeKey{cr, relids})
+				}
+			}
+			return true
+		}
+		for _, c := range p.IndexClauses {
+			if c.ri == nil || !add(c.key, memoizeKeyRelids(c, outerRelids), c.ri) {
+				return false
+			}
+		}
+		return len(p.IndexClauses) > 0
+	}
+	if !collect(innerPath) || len(keys) == 0 {
+		return nil, false, false
+	}
+	return keys, binary, true
+}
+
+// scanIsVolatile says whether the scan p has a volatile function, which a cache hit
+// would not call. PostgreSQL does not look into a subquery.
+func (s *searchCtx) scanIsVolatile(p *Path) bool {
+	rel := p.Rel
+	if rel == nil {
+		return false
+	}
+	leaf := rel.baseLeaf
+	if leaf == nil {
+		leaf = p.node
+	}
+	if leaf == nil {
+		return false
+	}
+	v, known := s.volatileScans[rel]
+	if !known {
+		v = planHasVolatileExpr(leaf, s.cat)
+		if s.volatileScans == nil {
+			s.volatileScans = map[*RelOptInfo]bool{}
+		}
+		s.volatileScans[rel] = v
+	}
+	return v
+}
+
+// lateralLeafKeys is extract_lateral_vars_from_PHVs and lateral_vars: the columns
+// that the LATERAL leaf p reads of its siblings, in the coordinates of the search.
+// It is nil for any other path.
+func (s *searchCtx) lateralLeafKeys(p *Path) []*ColumnRef {
+	if p.Kind != PathPrebuilt || p.RequiredOuter == 0 || len(p.IndexClauses) > 0 {
+		return nil
+	}
+	keys, known := s.lateralKeys[p.Rel]
+	if known {
+		return keys
+	}
+	seen := map[int]bool{}
+	r := newPlanRewriter(func(e Expr, depth int) (Expr, bool) {
+		if o, isOuter := e.(*OuterColumnRef); isOuter && o.Level == depth+1 && !seen[o.Index] {
+			seen[o.Index] = true
+			keys = append(keys, &ColumnRef{pos: o.pos, Index: o.Index, Name: o.Name, Type: o.Type, SourceTableIdx: o.SourceTableIdx})
+		}
+		return e, false
+	})
+	r.node(p.node, 0)
+	if r.failed {
+		keys = nil
+	}
+	if s.lateralKeys == nil {
+		s.lateralKeys = map[*RelOptInfo][]*ColumnRef{}
+	}
+	s.lateralKeys[p.Rel] = keys
+	return keys
 }
 
 // memoizeKeyRelids answers which relation a probe key belongs to, by taking the
@@ -429,31 +541,38 @@ func memoizeKeyRelids(c indexPathClause, outerRelids RelSet) RelSet {
 // The second return is PG's `SELFLAG_USED_DEFAULT`, and it is sticky: if ANY
 // key column fell back on a default, the whole estimate is a guess and
 // `costMemoizeRescan` replaces it with `calls`.
-func memoizeKeyNDistinct(s *searchCtx, innerPath *Path, outerRelids RelSet) (float64, bool) {
+func memoizeKeyNDistinct(s *searchCtx, keys []memoizeKey) (float64, bool) {
+	type owner struct {
+		rel int
+		src int16 // a relation inside a sub-problem
+	}
 	type relKeys struct {
 		tuples, rows float64
 		nds          []float64
 	}
 	anyDefault := false
 	numdistinct := 1.0
-	var order []int
-	byRel := map[int]*relKeys{}
+	var order []owner
+	byRel := map[owner]*relKeys{}
 	seen := map[string]bool{}
-	for _, c := range innerPath.IndexClauses {
-		relids := memoizeKeyRelids(c, outerRelids)
-		v := s.examineJoinVar(c.key, relids)
+	for _, c := range memoizeKeyColumns(s, keys) {
+		v := s.examineJoinVar(c.cr, c.relids)
 		colND, isDefault := getVariableNumDistinct(v)
 		if isDefault {
 			anyDefault = true
 		}
-		i, cr, ok := s.resolveJoinVarColumn(c.key, relids)
-		if !ok || cr == nil {
+		rel, _, ok := s.resolveJoinVarColumn(c.cr, c.relids)
+		if !ok && (v.tuples <= 0 || relLevel(c.relids) != 1) {
 			// No single base relation to group under: the key multiplies in
-			// alone, as before.
+			// alone.
 			numdistinct *= colND
 			continue
 		}
-		dup := strconv.Itoa(i) + "\x00" + cr.Name
+		i := owner{rel: rel, src: -1}
+		if !ok {
+			i = owner{rel: bits.TrailingZeros32(uint32(c.relids)), src: c.cr.SourceTableIdx}
+		}
+		dup := fmt.Sprint(i, c.cr.Name)
 		if seen[dup] {
 			continue
 		}
@@ -502,6 +621,27 @@ func memoizeKeyNDistinct(s *searchCtx, innerPath *Path, outerRelids RelSet) (flo
 	return numdistinct, anyDefault
 }
 
+// memoizeKeyColumn is a column in a cache key and its relation.
+type memoizeKeyColumn struct {
+	cr     *ColumnRef
+	relids RelSet
+}
+
+// memoizeKeyColumns are the columns of the cache keys: estimate_num_groups takes the
+// Vars of an expression that has no statistics (pull_var_clause).
+func memoizeKeyColumns(s *searchCtx, keys []memoizeKey) []memoizeKeyColumn {
+	var out []memoizeKeyColumn
+	for _, k := range keys {
+		walkExprRefs(k.expr, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
+			if cr, ok := n.(*ColumnRef); ok {
+				out = append(out, memoizeKeyColumn{cr, s.columnRelids(cr, k.relids)})
+			}
+			return true
+		}})
+	}
+	return out
+}
+
 // memoizeKeyWidths is PG's `get_expr_width` (costsize.c:6404) summed over
 // `mpath->param_exprs` (costsize.c:2574-2575) — M0139-0007c's port. Every key
 // `memoizeCacheKeys` admits is a bare `*ColumnRef` (the type assertion at its
@@ -512,14 +652,16 @@ func memoizeKeyNDistinct(s *searchCtx, innerPath *Path, outerRelids RelSet) (flo
 // back to the type's average width (`get_typavgwidth`, `typeWidth` — already
 // shared by every other width consumer in this package) only when there is no
 // statistic or it is non-positive, exactly PG's own fallback order.
-func memoizeKeyWidths(s *searchCtx, innerPath *Path, outerRelids RelSet) float64 {
+func memoizeKeyWidths(s *searchCtx, keys []memoizeKey) float64 {
 	var sum float64
-	for _, c := range innerPath.IndexClauses {
-		cr, ok := c.key.(*ColumnRef)
+	for _, k := range keys {
+		cr, ok := k.expr.(*ColumnRef)
 		if !ok {
+			// get_expr_width's last arm: the width of the type.
+			sum += float64(typeWidth(exprType(k.expr)))
 			continue
 		}
-		if v := s.examineJoinVar(c.key, memoizeKeyRelids(c, outerRelids)); v.stats != nil && v.stats.AvgWidth > 0 {
+		if v := s.examineJoinVar(k.expr, k.relids); v.stats != nil && v.stats.AvgWidth > 0 {
 			sum += v.stats.AvgWidth
 			continue
 		}
@@ -580,7 +722,7 @@ func pathRescanCost(p *Path, cp costParams) (startup, total float64) {
 		// `cpu_operator_cost` per tuple, no startup, plus a re-read charge
 		// when the buffer spilled. materialRescanCost holds the expression so
 		// the two kinds cannot drift.
-		return 0, materialRescanCost(cp, p.Rows, pathAvgVarBytes(p), pathNCols(p))
+		return 0, materialRescanCost(cp, p.Rows, pathWidth(p))
 	}
 	switch leaf := pathLeafNode(p); {
 	case isTuplestoreScanNode(leaf):
@@ -589,7 +731,7 @@ func pathRescanCost(p *Path, cp costParams) (startup, total float64) {
 		// cpu_tuple_cost per tuple (not cpu_operator_cost — unlike Material,
 		// the scan still filters and projects), plus a re-read charge when
 		// the store spilled.
-		return 0, tuplestoreRescanCost(cp, p.Rows, pathAvgVarBytes(p), pathNCols(p))
+		return 0, tuplestoreRescanCost(cp, p.Rows, pathWidth(p))
 	case isFunctionScanNode(leaf):
 		// T_FunctionScan (costsize.c:4647-4658): the function runs to
 		// completion into a tuplestore on the first pass, so its eval cost —
@@ -604,25 +746,18 @@ func pathRescanCost(p *Path, cp costParams) (startup, total float64) {
 
 // tuplestoreRescanCost is cost_rescan's T_CteScan/T_WorkTableScan expression
 // (costsize.c:4684-4697) — materialRescanCost's shape at cpu_tuple_cost.
-func tuplestoreRescanCost(cp costParams, rows, avgVarBytes float64, ncols int) float64 {
+func tuplestoreRescanCost(cp costParams, rows float64, width int) float64 {
 	run := cp.cpuTupleCost * rows
-	if nbytes := relationByteSize(rows, avgVarBytes, ncols); nbytes > float64(cp.workMem) {
+	if nbytes := relationByteSize(rows, width); nbytes > float64(cp.sortMem()) {
 		run += cp.seqPageCost * math.Ceil(nbytes/blockSizeBytes)
 	}
 	return run
 }
 
-// relationByteSize is `relation_byte_size` (costsize.c): rows x per-tuple
-// width, the same figure the sort and hash sizing already solve for.
-func relationByteSize(rows, avgVarBytes float64, ncols int) float64 {
-	w := avgVarBytes
-	if w <= 0 {
-		// No width stats: fall back to the column count at the same per-column
-		// figure hashsize.EntryBytes assumes, rather than inventing a second
-		// width model.
-		w = float64(ncols) * 8
-	}
-	return rows * w
+// relationByteSize is `relation_byte_size` (costsize.c) of tuples of the given width.
+func relationByteSize(rows float64, width int) float64 {
+	n, _ := pgRelationByteSize(rows, width)
+	return n
 }
 
 // M0146-0010 retired the two helpers that used to sit here

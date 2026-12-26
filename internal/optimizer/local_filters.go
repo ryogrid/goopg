@@ -68,17 +68,19 @@ func partitionConjunctsForJoinPlanning(
 	conjuncts []Expr,
 	spans []leafSpan,
 ) (joinConjuncts []Expr, locals relationLocalFilters) {
-	return partitionConjunctsForJoinPlanningScoped(conjuncts, spans, false)
+	return partitionConjunctsForJoinPlanningScoped(conjuncts, spans, false, 0)
 }
 
 // partitionConjunctsForJoinPlanningScoped is partitionConjunctsForJoinPlanning
-// with the scope's kind: scalarBody (M0146-0012) admits correlated conjuncts
-// as base-rel restrictions in a multi-relation scalar sublink body too, as PG
-// distributes a qual over a PARAM_EXEC Param to the one relation it reads.
+// with the scope's kind: outerRefs admits correlated conjuncts as base-rel
+// restrictions in a scope with several relations too, as PG distributes a qual
+// over a PARAM_EXEC Param to the one relation it reads. The body of an EXISTS
+// does not admit them.
 func partitionConjunctsForJoinPlanningScoped(
 	conjuncts []Expr,
 	spans []leafSpan,
-	scalarBody bool,
+	outerRefs bool,
+	belowJoin RelSet,
 ) (joinConjuncts []Expr, locals relationLocalFilters) {
 	locals = relationLocalFilters{byBinding: make(map[int][]Expr)}
 	for _, c := range conjuncts {
@@ -93,13 +95,17 @@ func partitionConjunctsForJoinPlanningScoped(
 		// distribute_qual_to_rels, initsplan.c), which is what lets
 		// match_clause_to_indexcol bind it as the SubPlan's index key;
 		// held above the search, a correlated SubPlan scanned its whole
-		// relation per outer row (the regress `subselect` >1 h hang). A
-		// multi-relation scope keeps the decline: the post-planning
-		// EXISTS→ANY and unnest passes read the correlation off the body's
-		// top qual holder, and a qual sunk to a leaf under the body's join
-		// is invisible to them (TPC-DS Q35 lost its hashed ANY to a
-		// per-row SubPlan) — ledgered.
-		if !conjunctLocalEligibility(c, len(spans) == 1 || scalarBody) {
+		// relation per outer row (the regress `subselect` >1 h hang). The
+		// body of an EXISTS with several relations keeps the decline: the
+		// EXISTS→ANY pass reads the correlation off the body's top qual
+		// holder, and a qual sunk to a leaf under the body's join is invisible
+		// to it (TPC-DS Q10 and Q35 lost their hashed ANY to a per-row
+		// SubPlan).
+		//
+		// belowJoin are the leaves of pulled up sublinks, whose columns end at
+		// the semi join, and the nullable sides of outer joins, whose rows a
+		// clause above the join would drop. There is no other place for them.
+		if !conjunctLocalEligibility(c, len(spans) == 1 || outerRefs || relsOverlap(leafBit(tableForCol(c, spans)), belowJoin)) {
 			if b := correlatedScalarSublinkLeaf(c, spans); b >= 0 {
 				locals.byBinding[b] = append(locals.byBinding[b], c)
 				continue
@@ -108,6 +114,11 @@ func partitionConjunctsForJoinPlanningScoped(
 			continue
 		}
 		bidx := tableForCol(c, spans)
+		if bidx < 0 && len(spans) == 1 && readsOwnCtid(c) {
+			if rs, ok := relidsOfExpr(c, spans); ok && rs == 0 {
+				bidx = 0 // ctid is a column of the one relation
+			}
+		}
 		if bidx < 0 {
 			// Multi-binding (or ColumnRef-out-of-range — rare but
 			// possible during error recovery). Treat as join-side.
@@ -121,6 +132,25 @@ func partitionConjunctsForJoinPlanningScoped(
 		locals.byBinding[b] = equivalenceClausesLast(cs, places)
 	}
 	return joinConjuncts, locals
+}
+
+// readsOwnCtid reports an expression with the ctid of the row scanned.
+func readsOwnCtid(e Expr) bool {
+	reads := false
+	walkExprRefs(e, scopeSignal, exprVisitor{Visit: func(x Expr) bool {
+		_, isCtid := x.(*CTIDExpr)
+		reads = reads || isCtid
+		return !reads
+	}})
+	return reads
+}
+
+// leafBit is the set of one leaf, empty for an index below 0.
+func leafBit(i int) RelSet {
+	if i < 0 {
+		return 0
+	}
+	return leafRangeRelSet(i, i+1)
 }
 
 // ecPlace is where generate_base_implied_equalities puts one equality:
@@ -169,11 +199,14 @@ func equivalenceClassPlaces(conjuncts []Expr) map[Expr]ecPlace {
 	member := map[string]*eqClass{}
 	clauseEC := map[Expr]*eqClass{}
 	itemKey := func(e, other Expr) (string, bool) {
+		if isInitPlanValue(e) {
+			return fmt.Sprintf("initplan %p", e), true // each is its own Param
+		}
 		k, ok := exprIdentityKey(e, scopeVeto)
 		if !ok {
 			return "", false
 		}
-		if col, isCol := other.(*ColumnRef); isCol && isPlainConstantBound(e) {
+		if col, isCol := other.(*ColumnRef); isCol && isEquivalenceConst(e) {
 			k += "@" + col.Type.Name
 		}
 		return k, true
@@ -225,10 +258,10 @@ func equivalenceClassPlaces(conjuncts []Expr) map[Expr]ecPlace {
 		}
 		member[k1], member[k2] = ec, ec
 		ec.members[k1], ec.members[k2] = true, true
-		if isPlainConstantBound(b.Left) {
+		if isECConstant(b.Left) {
 			ec.consts[k1] = true
 		}
-		if isPlainConstantBound(b.Right) {
+		if isECConstant(b.Right) {
 			ec.consts[k2] = true
 		}
 		ec.sources++
@@ -279,7 +312,7 @@ func equivalenceClausesLast(cs []Expr, places map[Expr]ecPlace) []Expr {
 	}
 	sort.SliceStable(ec, func(i, j int) bool { return rank(ec[i]) < rank(ec[j]) })
 	for i, c := range ec {
-		if b := c.(*BinaryOp); places[c].regenerated && isPlainConstantBound(b.Left) {
+		if b := c.(*BinaryOp); places[c].regenerated && isECConstant(b.Left) {
 			flipped := *b
 			flipped.Left, flipped.Right = b.Right, b.Left
 			ec[i] = &flipped
@@ -294,6 +327,12 @@ func equivalenceClausesLast(cs []Expr, places map[Expr]ecPlace) []Expr {
 	return orderQualClauses(append(rest, ec...))
 }
 
+// isEquivalenceConst also knows the constants that are kept as the cast of a literal.
+func isEquivalenceConst(e Expr) bool {
+	isNull, ok := isConstForm(e)
+	return ok && !isNull || isPlainConstantBound(e)
+}
+
 // isEquivalenceClause reports whether c is an `=` whose two sides are a
 // column and a constant, or two columns — the shape process_equivalence
 // turns into an EquivalenceClass member pair. Written as type assertions
@@ -303,10 +342,32 @@ func isEquivalenceClause(c Expr) bool {
 	if !ok || b.Op != parser.OpEq {
 		return false
 	}
-	lc, rc := isPlainConstantBound(b.Left), isPlainConstantBound(b.Right)
-	_, lcol := b.Left.(*ColumnRef)
-	_, rcol := b.Right.(*ColumnRef)
+	lc, rc := isECConstant(b.Left), isECConstant(b.Right)
+	_, lcol := BelowComparedCast(b.Left).(*ColumnRef)
+	_, rcol := BelowComparedCast(b.Right).(*ColumnRef)
 	return (lcol && (rc || rcol)) || (rcol && lc)
+}
+
+// isECConstant is em_is_const: a constant, or the Param of an InitPlan.
+func isECConstant(e Expr) bool {
+	return isEquivalenceConst(e) || isInitPlanValue(e) || isParamOrTypedLiteral(e) || typedLiteralText(e) != nil
+}
+
+// isInitPlanValue reports a scalar subquery that reads no outer row.
+func isInitPlanValue(e Expr) bool {
+	x, ok := e.(*SubqueryExpr)
+	return ok && !x.RowCompare && sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam)
+}
+
+// sameInitPlan reports whether a and b are the output of one InitPlan: copies of
+// the expression share the plan.
+func sameInitPlan(a, b Expr) bool {
+	if !isInitPlanValue(a) || !isInitPlanValue(b) {
+		return false
+	}
+	x, _ := a.(*SubqueryExpr)
+	y, _ := b.(*SubqueryExpr)
+	return x.Plan == y.Plan
 }
 
 // conjunctIsLocalEligible reports whether the expression
@@ -382,34 +443,36 @@ func conjunctLocalEligibility(e Expr, admitOuterRefs bool) bool {
 				// `ps_suppkey NOT IN (SELECT s_suppkey …)` is a partsupp
 				// base restriction there. An uncorrelated sublink's only
 				// same-scope columns are its testexpr's, which
-				// localizeExprToLeaf rebases; a correlated one's inner plan
-				// addresses this scope's columns and would need
-				// remapOuterRefsInSubplan, so it keeps the historical
-				// decline (ledgered). A literal IN list (no Plan) is an
+				// localizeExprToLeaf rebases; a lowered one has its Args
+				// too. The inner plan of any other addresses this scope's
+				// columns, so it declines. A literal IN list (no Plan) is an
 				// ordinary same-scope expression.
-				if x.Plan != nil && !sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam) {
+				if x.Plan != nil && !sublinkReadsNoRow(x.Plan, x.Args, x.ParParam) {
 					eligible = false
 					return false
 				}
 				return true
 			case *SubqueryExpr:
 				// Same rule as *InExpr; an unplanned node has no proof.
-				if !sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam) {
+				if !sublinkReadsNoRow(x.Plan, x.Args, x.ParParam) {
 					eligible = false
 					return false
 				}
 				return true
 			case *ExistsExpr:
-				if !sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam) {
+				if !sublinkReadsNoRow(x.Plan, x.Args, x.ParParam) {
 					eligible = false
 					return false
 				}
 				return true
-			case *ArraySubqueryExpr, *MultiAssignSubqRow, *MultiAssignSubqElem:
-				// They carry the same execution-time dependency and were
-				// admitted by accident before design 01 §3.1.3's rule was
-				// completed; no restriction PG distributes takes these forms
-				// in goopg's corpus, so they stay declined.
+			case *ArraySubqueryExpr:
+				if !sublinkReadsNoRow(x.Plan, x.Args, x.ParParam) {
+					eligible = false
+					return false
+				}
+				return true
+			case *MultiAssignSubqRow, *MultiAssignSubqElem:
+				// An UPDATE's SET list only.
 				eligible = false
 				return false
 			}
@@ -428,19 +491,20 @@ func conjunctLocalEligibility(e Expr, admitOuterRefs bool) bool {
 // — `x IN (SELECT …)`, `x op ANY (SELECT …)` — which PG does not keep as a
 // restriction at all: pull_up_sublinks_qual_recurse converts a top-level
 // ANY_SUBLINK into a semi join (convert_ANY_sublink_to_join,
-// prepjointree.c:665, subselect.c:1333), correlated or not. goopg's
-// stand-ins for that conversion are the jointree ANY pull-up and, for the
-// shapes it declines (a CTE or grouped body — TPC-DS Q95, TPC-H Q18), the
-// legacy unnest; both consume the conjunct from the join residual, so it
+// prepjointree.c:665, subselect.c:1333), correlated or not. The jointree
+// ANY pull-up consumes the conjunct from the join residual, so it
 // must stay there (M0146-0002e: admitting Q95's two `IN (… ws_wh)` as leaf
 // filters bypassed the semi join and ran both SubPlans in every parallel
 // worker — an SF1 timeout). `NOT IN` (Negated, `<> ALL`) and `op ALL` are
 // ALL_SUBLINKs, and a sublink under NOT / OR / any other operator is not a
 // top-level conjunct: PG leaves all of those as SubPlans in a distributed
 // restriction, which is what the Visit arm admits.
+//
+// One with Args was lowered because neither of them takes it
+// (lowerClauseSublinks).
 func anySublinkPullupCandidate(e Expr) bool {
 	in, ok := e.(*InExpr)
-	return ok && in.Plan != nil && !in.Negated && !in.AllOp
+	return ok && in.Plan != nil && !in.Negated && !in.AllOp && len(in.Args) == 0
 }
 
 // sublinkIsUncorrelated reports whether a sublink is a planned SubPlan that
@@ -452,6 +516,13 @@ func anySublinkPullupCandidate(e Expr) bool {
 // OuterColumnRef escaping the plan (planHasOuterRef, binder-aware).
 func sublinkIsUncorrelated(plan Node, args []Expr, parParam []int) bool {
 	return plan != nil && len(args) == 0 && len(parParam) == 0 && !planHasOuterRef(plan)
+}
+
+// sublinkReadsNoRow reports whether a sublink's plan reads outer rows only
+// through its Args, if at all. The Args are expressions of this scope, which
+// place and move with the clause.
+func sublinkReadsNoRow(plan Node, args []Expr, parParam []int) bool {
+	return plan != nil && len(args) == len(parParam) && !planHasOuterRef(plan)
 }
 
 // localizeExprToLeaf rewrites every ColumnRef.Index in
@@ -551,7 +622,7 @@ func localizeExprToLeaf(e Expr, binding rangeBinding) Expr {
 // post-planning EXISTS->ANY pass still converts it there, reading its host
 // row off the leaf's Filter.
 func correlatedScalarSublinkLeaf(c Expr, spans []leafSpan) int {
-	if len(spans) < 2 || anySublinkPullupCandidate(c) {
+	if anySublinkPullupCandidate(c) {
 		return -1
 	}
 	if b := correlatedScalarSublinkBinding(c, spans, 0); b == 0 {
@@ -630,9 +701,13 @@ func correlatedScalarSublinkBinding(c Expr, spans []leafSpan, b int) int {
 				}
 				scalar = true
 			case *InExpr:
-				if x.Plan != nil {
+				if x.Plan == nil {
+					break
+				}
+				if len(spans) > 1 || len(x.Args) != len(x.ParParam) || planEscapesBy(x.Plan, 1, outside) {
 					ok = false
 				}
+				scalar = true
 			case *ExistsExpr:
 				// An offset binding admits scalar sublinks only: the
 				// EXISTS→ANY pass rewrites an EXISTS into an InExpr, which

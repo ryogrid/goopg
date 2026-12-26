@@ -54,6 +54,7 @@ package backup
 
 import (
 	"archive/tar"
+	"compress/gzip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -273,6 +274,21 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 				opts.MaxRate, "MAX_RATE", maxRateLower, maxRateUpper))
 	}
 
+	// The end of parse_basebackup_options (target, compression), then the
+	// target sink's own checks (bbsink_server_new) — all before the backup
+	// starts. M0095-0005h.
+	sendToClient, serverDir, compSpec, bbErr := resolveTargetAndCompression(opts)
+	if bbErr == nil && serverDir != "" {
+		bbErr = newServerSink(ctx, serverDir)
+	}
+	if bbErr != nil {
+		var extra []libpq.ErrorField
+		if bbErr.detail != "" {
+			extra = append(extra, libpq.ErrorField{Code: 'D', Value: bbErr.detail})
+		}
+		return s.writeQueryError(w, bbErr.code, bbErr.msg, extra...)
+	}
+
 	// pgstat_progress_start_command(PROGRESS_COMMAND_BASEBACKUP): the row
 	// lives until the command ends, however it ends.
 	progress := activity.StartBaseBackupProgress(pid)
@@ -400,11 +416,9 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 	if err := w.WriteCopyOutResponse(0, nil); err != nil {
 		return err
 	}
-	if err := newArchiveFrame(w, baseBackupArchive, ""); err != nil {
-		return err
-	}
 
-	// --- stream tar bytes through CopyData 'd' frames ---
+	// --- stream tar bytes through CopyData 'd' frames (TARGET 'client'),
+	// into files (TARGET 'server') or nowhere (TARGET 'blackhole') ---
 	segSize := s.cfg.WALSegmentSize
 	if segSize <= 0 {
 		segSize = xlog.WALSegmentSize()
@@ -417,6 +431,13 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 		progress:         progress,
 		maxRateBytes:     opts.MaxRate * 1024,
 		start:            time.Now(),
+		sendToClient:     sendToClient,
+		serverDir:        serverDir,
+		compression:      compSpec,
+	}
+	defer streamer.abort()
+	if err := streamer.beginArchive(baseBackupArchive, ""); err != nil {
+		return s.writeStreamingError(w, errcodes.InternalError, fmt.Sprintf("BASE_BACKUP: %v", err))
 	}
 	progress.SetTablespacesTotal(int64(len(tblspcs) + 1))
 	progress.SetPhase(activity.BaseBackupPhaseStreamBackup)
@@ -472,13 +493,16 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 		return max(walEndSeg, walStartSeg), nil
 	}
 
-	entries, err := emitBaseBackupTar(ctx, streamer, s.cfg.DataDir, opts.Label, baseLSN0, ckptLSN0, startTLI, segSize, mck, opts.IncludeWAL, walStartSeg, walEnd, pgControlImage)
+	entries, err := emitBaseBackupTar(ctx, streamer, s.cfg.DataDir, opts.Label, baseLSN0, ckptLSN0, startTLI, segSize, mck, opts.IncludeWAL, walStartSeg, walEnd, pgControlImage, tblspcs, opts.TablespaceMap)
 	if err != nil {
 		if ctx.Err() != nil {
 			return s.writeStreamingError(w, errcodes.QueryCanceled, "canceling statement due to user request")
 		}
 		return s.writeStreamingError(w, errcodes.InternalError,
 			fmt.Sprintf("BASE_BACKUP: tar: %v", err))
+	}
+	if err := streamer.endArchive(); err != nil {
+		return s.writeStreamingError(w, errcodes.InternalError, fmt.Sprintf("BASE_BACKUP: %v", err))
 	}
 	progress.TablespaceDone()
 
@@ -488,8 +512,8 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 	// by the tablespace's version-dir tar bytes. Manifest entries accumulate
 	// into the same list so the backup manifest covers tablespace files.
 	for _, ts := range tblspcs {
-		if err := newArchiveFrame(w, strconv.FormatUint(uint64(ts.oid), 10)+".tar", ts.relPath); err != nil {
-			return err
+		if err := streamer.beginArchive(strconv.FormatUint(uint64(ts.oid), 10)+".tar", ts.path); err != nil {
+			return s.writeStreamingError(w, errcodes.InternalError, fmt.Sprintf("BASE_BACKUP: %v", err))
 		}
 		tsEntries, err := emitTablespaceTar(ctx, streamer, ts, mck)
 		if err != nil {
@@ -500,6 +524,9 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 				fmt.Sprintf("BASE_BACKUP: tablespace %d: %v", ts.oid, err))
 		}
 		entries = append(entries, tsEntries...)
+		if err := streamer.endArchive(); err != nil {
+			return s.writeStreamingError(w, errcodes.InternalError, fmt.Sprintf("BASE_BACKUP: %v", err))
+		}
 		progress.TablespaceDone()
 	}
 	// do_pg_backup_stop: PROGRESS_BASEBACKUP_PHASE_WAIT_WAL_ARCHIVE, then
@@ -534,7 +561,21 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 			stopLSN0--
 		}
 		manifestBytes := buildBackupManifest(entries, sysID, startTLI, baseLSN0, stopLSN0, opts.Manifest == "force-encode")
-		if err := streamBackupManifest(w, manifestBytes); err != nil {
+		if serverDir != "" {
+			// The copystream sink still announces the manifest; the server
+			// sink writes it (send_to_client is false, so no payload).
+			if err := w.WriteCopyData([]byte{'m'}); err != nil {
+				return err
+			}
+			if err := writeServerManifest(serverDir, manifestBytes); err != nil {
+				return s.writeStreamingError(w, errcodes.InternalError,
+					fmt.Sprintf("BASE_BACKUP: manifest: %v", err))
+			}
+		} else if !sendToClient {
+			if err := w.WriteCopyData([]byte{'m'}); err != nil {
+				return err
+			}
+		} else if err := streamBackupManifest(w, manifestBytes); err != nil {
 			return s.writeStreamingError(w, errcodes.InternalError,
 				fmt.Sprintf("BASE_BACKUP: manifest: %v", err))
 		}
@@ -605,7 +646,7 @@ func writeTablespaceList(w *libpq.FrameWriter, tblspcs []inPlaceTablespace) erro
 	// tar-format clients, so we keep the upstream row order for parity.
 	for _, ts := range tblspcs {
 		oid := []byte(strconv.FormatUint(uint64(ts.oid), 10))
-		loc := []byte(ts.relPath)
+		loc := []byte(ts.path)
 		if err := w.WriteDataRow([][]byte{oid, loc, nil}); err != nil {
 			return err
 		}
@@ -657,6 +698,114 @@ type baseBackupStreamer struct {
 	// backup — even though WriteCopyData writes the bytes out synchronously
 	// and keeps nothing.
 	chunkBuf []byte
+
+	// sendToClient is bbsink_copystream's send_to_client: archive and
+	// manifest bytes go out as CopyData 'd' only for TARGET 'client'.
+	sendToClient bool
+	// serverDir is TARGET 'server''s directory ("" otherwise); file is the
+	// archive being written there (bbsink_server).
+	serverDir string
+	file      *os.File
+	// compression is the server-side compression (bbsink_gzip); gz the
+	// current archive's compressor.
+	compression compressionSpec
+	gz          *gzip.Writer
+	// rawDone counts the bytes below compression — what MAX_RATE throttles
+	// (bbsink_throttle sits under the compression sink).
+	rawDone uint64
+}
+
+// beginArchive is bbsink_begin_archive down the chain: gzip names the
+// archive "<name>.gz", the copystream sink announces it with a CopyData 'n'
+// frame (always, whatever the target), and the server sink creates
+// "<dir>/<name>" with O_EXCL.
+func (s *baseBackupStreamer) beginArchive(name, path string) error {
+	if s.compression.gzip() {
+		name += ".gz"
+	}
+	if s.serverDir != "" {
+		filename := filepath.Join(s.serverDir, name)
+		f, err := os.OpenFile(filename, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return fmt.Errorf("could not create file \"%s\": %w", filename, err)
+		}
+		s.file = f
+	}
+	if s.compression.gzip() {
+		gz, err := gzip.NewWriterLevel(rawArchiveWriter{s}, s.compression.level)
+		if err != nil {
+			return err
+		}
+		s.gz = gz
+	}
+	return newArchiveFrame(s.w, name, path)
+}
+
+// endArchive is bbsink_end_archive: gzip flushes its trailer, the server
+// sink fsyncs and closes the file, and the copystream sink sends a progress
+// report.
+func (s *baseBackupStreamer) endArchive() error {
+	if s.gz != nil {
+		err := s.gz.Close()
+		s.gz = nil
+		if err != nil {
+			return err
+		}
+	}
+	if s.file != nil {
+		f := s.file
+		s.file = nil
+		if err := f.Sync(); err != nil {
+			f.Close()
+			return fmt.Errorf("could not fsync file \"%s\": %w", f.Name(), err)
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+	}
+	return writeProgressFrame(s.w, s.bytesDone)
+}
+
+// abort closes an archive file left open by an error.
+func (s *baseBackupStreamer) abort() {
+	if s.file != nil {
+		s.file.Close()
+		s.file = nil
+	}
+}
+
+// writeRaw is the stage below compression: the throttle, the server sink's
+// file and the copystream sink's 'd' frames.
+func (s *baseBackupStreamer) writeRaw(p []byte) error {
+	if s.file != nil {
+		if _, err := s.file.Write(p); err != nil {
+			return fmt.Errorf("could not write file \"%s\": %w", s.file.Name(), err)
+		}
+	}
+	for len(p) > 0 {
+		n := len(p)
+		if n > baseBackupChunkBytes {
+			n = baseBackupChunkBytes
+		}
+		if s.sendToClient {
+			// Build the CopyData payload: 'd' type byte + chunk.
+			if cap(s.chunkBuf) < 1+n {
+				s.chunkBuf = make([]byte, 1+n)
+			}
+			buf := s.chunkBuf[:1+n]
+			buf[0] = 'd'
+			copy(buf[1:], p[:n])
+			if err := s.w.WriteCopyData(buf); err != nil {
+				return err
+			}
+		}
+		s.rawDone += uint64(n)
+		p = p[n:]
+		if err := s.throttle(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *baseBackupStreamer) Write(p []byte) (int, error) {
@@ -669,23 +818,19 @@ func (s *baseBackupStreamer) Write(p []byte) (int, error) {
 		if n > baseBackupChunkBytes {
 			n = baseBackupChunkBytes
 		}
-		// Build the CopyData payload: 'd' type byte + chunk.
-		if cap(s.chunkBuf) < 1+n {
-			s.chunkBuf = make([]byte, 1+n)
+		var err error
+		if s.gz != nil {
+			_, err = s.gz.Write(p[:n])
+		} else {
+			err = s.writeRaw(p[:n])
 		}
-		buf := s.chunkBuf[:1+n]
-		buf[0] = 'd'
-		copy(buf[1:], p[:n])
-		if err := s.w.WriteCopyData(buf); err != nil {
+		if err != nil {
 			return written, err
 		}
 		s.bytesDone += uint64(n)
 		written += n
 		p = p[n:]
 		s.progress.AddStreamed(int64(n))
-		if err := s.throttle(); err != nil {
-			return written, err
-		}
 		if s.bytesDone >= s.nextProgressMark {
 			if err := writeProgressFrame(s.w, s.bytesDone); err != nil {
 				return written, err
@@ -707,7 +852,7 @@ func (s *baseBackupStreamer) throttle() error {
 	if s.maxRateBytes <= 0 {
 		return nil
 	}
-	due := s.start.Add(time.Duration(float64(s.bytesDone) / float64(s.maxRateBytes) * float64(time.Second)))
+	due := s.start.Add(time.Duration(float64(s.rawDone) / float64(s.maxRateBytes) * float64(time.Second)))
 	wait := time.Until(due)
 	if wait <= 0 {
 		return nil
@@ -847,7 +992,7 @@ type manifestEntry struct {
 // the bytes on disk: BASE_BACKUP patches the checkpoint fields for the backup's
 // consumer only, and must leave the live cluster's control file alone
 // (M0131-S29).
-func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string, startLSN, ckptLSN uint64, tli uint32, segSize int64, mck manifestChecksumKind, includeWAL bool, walStartSeg uint64, walEnd func() (uint64, error), pgControlImage []byte) ([]manifestEntry, error) {
+func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string, startLSN, ckptLSN uint64, tli uint32, segSize int64, mck manifestChecksumKind, includeWAL bool, walStartSeg uint64, walEnd func() (uint64, error), pgControlImage []byte, tblspcs []inPlaceTablespace, sendTblspcMap bool) ([]manifestEntry, error) {
 	tw := tar.NewWriter(out)
 
 	var manifest []manifestEntry
@@ -878,6 +1023,26 @@ func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string
 	}
 	record("backup_label", labelBytes, labelMTime)
 
+	// Then the tablespace_map file, if required (TABLESPACE_MAP, sent by
+	// pg_basebackup for tar format); the pg_tblspc links are then not
+	// shipped, as the map carries them (perform_base_backup's
+	// sendtblspclinks = false). M0095-0005c.
+	if sendTblspcMap {
+		mapBytes := buildTablespaceMap(tblspcs)
+		if err := writeTarFile(tw, "tablespace_map", mapBytes, labelMTime); err != nil {
+			return nil, err
+		}
+		record("tablespace_map", mapBytes, labelMTime)
+	}
+	// sendDir does not descend into a tablespace directory that lies inside
+	// PGDATA (ti->rpath); it is sent as its own archive.
+	skipRpath := make(map[string]bool, len(tblspcs))
+	for _, ts := range tblspcs {
+		if ts.rpath != "" {
+			skipRpath[ts.rpath] = true
+		}
+	}
+
 	// 2. Collect entries up-front so we can defer pg_control to the
 	// end and skip excluded paths. We don't need to sort — tar
 	// readers accept any ordering — but a deterministic walk makes
@@ -888,6 +1053,7 @@ func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string
 		rel    string
 		info   fs.FileInfo
 		isFile bool
+		link   string // symlink target: a pg_tblspc/<oid> link entry
 	}
 	var entries []entry
 	err := filepath.Walk(dataDir, func(path string, info fs.FileInfo, err error) error {
@@ -917,16 +1083,30 @@ func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string
 			entries = append(entries, entry{abs: "", rel: filepath.Join("pg_wal", "summaries"), info: info, isFile: false})
 			return filepath.SkipDir
 		}
-		// pg_tblspc/<oid> in-place tablespace directories: ship the directory
+		// Symbolic links are allowed in pg_tblspc only: each is shipped as a
+		// tar symlink entry to its target (sendDir's S_ISLNK arm); the
+		// tablespace's files follow as its own <oid>.tar. With a
+		// tablespace_map the links are not shipped at all. M0095-0005c.
+		inTblspc := filepath.ToSlash(filepath.Dir(rel)) == "pg_tblspc"
+		if inTblspc && sendTblspcMap {
+			return skipWalkEntry(info)
+		}
+		if inTblspc && info.Mode()&os.ModeSymlink != 0 {
+			target, lerr := os.Readlink(path)
+			if lerr != nil {
+				return fmt.Errorf("could not read symbolic link \"%s\": %w", path, lerr)
+			}
+			entries = append(entries, entry{abs: path, rel: rel, info: info, link: target})
+			return nil
+		}
+		// A directory that is a tablespace inside PGDATA (an in-place
+		// pg_tblspc/<oid>, or a link target under PGDATA): ship the directory
 		// entry into base.tar (so the placeholder exists) but do NOT recurse —
 		// the tablespace's version dir + relfiles are streamed as a separate
-		// <oid>.tar archive. Mirrors basebackup.c sendDir's skip_this_dir for a
-		// tablespace whose rpath lives inside PGDATA.
-		if info.IsDir() && filepath.ToSlash(filepath.Dir(rel)) == "pg_tblspc" {
-			if _, perr := strconv.ParseUint(filepath.Base(rel), 10, 32); perr == nil {
-				entries = append(entries, entry{abs: path, rel: rel, info: info, isFile: false})
-				return filepath.SkipDir
-			}
+		// <oid>.tar archive. Mirrors basebackup.c sendDir's skip_this_dir.
+		if info.IsDir() && skipRpath[filepath.ToSlash(rel)] {
+			entries = append(entries, entry{abs: path, rel: rel, info: info, isFile: false})
+			return filepath.SkipDir
 		}
 		base := filepath.Base(rel)
 		if info.IsDir() {
@@ -952,6 +1132,12 @@ func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if e.link != "" {
+			if err := writeTarSymlink(tw, e.rel, e.link, e.info.ModTime()); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		if e.isFile {
 			data, err := os.ReadFile(e.abs)
@@ -1080,22 +1266,33 @@ func appendWALSegments(tw *tar.Writer, dataDir string, tli uint32, segSize int64
 	return nil
 }
 
-// inPlaceTablespace describes an in-place tablespace discovered under
-// $DataDir/pg_tblspc/<oid>. goopg only supports in-place tablespaces
-// (CREATE TABLESPACE ... LOCATION ” with allow_in_place_tablespaces), so
-// every numeric directory entry under pg_tblspc is one. relPath is the
-// PGDATA-relative location reported to pg_basebackup ("pg_tblspc/<oid>"),
-// matching ti->path/ti->rpath in xlog.c's in-place branch.
+// inPlaceTablespace is one tablespace found under $DataDir/pg_tblspc/<oid>
+// (xlog.c do_pg_backup_start's tablespaceinfo). An external tablespace is a
+// symlink pg_tblspc/<oid> -> LOCATION (CREATE TABLESPACE ... LOCATION '/dir');
+// an in-place one (allow_in_place_tablespaces) is a directory there.
+//   - path is ti->path: the link target for a symlink, "pg_tblspc/<oid>" for
+//     an in-place directory. It is the tablespace list's spclocation and the
+//     path of the <oid>.tar archive's 'n' frame.
+//   - rpath is ti->rpath: the PGDATA-relative directory when the tablespace
+//     lives inside PGDATA ("" otherwise); sendDir does not descend into it.
+//   - dir is the directory read for the tablespace archive.
+//   - relPath is "pg_tblspc/<oid>", the prefix of the manifest paths
+//     (backup_manifest.c AddFileToBackupManifest with a valid spcoid).
 type inPlaceTablespace struct {
 	oid     uint32
-	dir     string // absolute path: $DataDir/pg_tblspc/<oid>
-	relPath string // PGDATA-relative: "pg_tblspc/<oid>"
+	dir     string
+	path    string
+	rpath   string
+	relPath string
+	isLink  bool
 }
 
-// collectInPlaceTablespaces enumerates the in-place tablespaces of a data
-// directory by scanning pg_tblspc for numeric subdirectories. The result is
-// sorted by OID so the archive stream and tablespace-list result-set agree.
-// Mirrors the pg_tblspc scan in do_pg_backup_start (xlog.c:9040-9130).
+// collectInPlaceTablespaces enumerates the tablespaces of a data directory by
+// scanning pg_tblspc as do_pg_backup_start (xlog.c) does: numeric entries
+// only; a symlink is an external tablespace, a directory an in-place one, any
+// other file type is skipped. The result is sorted by OID so the archive
+// stream and the tablespace-list result-set agree. M0095-0005c added the
+// symlink arm.
 func collectInPlaceTablespaces(dataDir string) ([]inPlaceTablespace, error) {
 	tblspcDir := filepath.Join(dataDir, "pg_tblspc")
 	ents, err := os.ReadDir(tblspcDir)
@@ -1107,21 +1304,66 @@ func collectInPlaceTablespaces(dataDir string) ([]inPlaceTablespace, error) {
 	}
 	var out []inPlaceTablespace
 	for _, e := range ents {
-		if !e.IsDir() {
+		name := e.Name()
+		if name == "" || name[0] < '1' || name[0] > '9' {
 			continue
 		}
-		oid, perr := strconv.ParseUint(e.Name(), 10, 32)
+		oid, perr := strconv.ParseUint(name, 10, 32)
 		if perr != nil {
 			continue // non-numeric entry is not a tablespace
 		}
-		out = append(out, inPlaceTablespace{
-			oid:     uint32(oid),
-			dir:     filepath.Join(tblspcDir, e.Name()),
-			relPath: "pg_tblspc/" + e.Name(),
-		})
+		full := filepath.Join(tblspcDir, name)
+		ts := inPlaceTablespace{oid: uint32(oid), relPath: "pg_tblspc/" + name}
+		switch {
+		case e.Type()&os.ModeSymlink != 0:
+			target, lerr := os.Readlink(full)
+			if lerr != nil {
+				continue // PG: WARNING "could not read symbolic link", skipped
+			}
+			ts.isLink = true
+			ts.path = target
+			ts.dir = target
+			if !filepath.IsAbs(target) {
+				ts.dir = filepath.Join(tblspcDir, target)
+			}
+			prefix := filepath.Clean(dataDir) + string(filepath.Separator)
+			if len(target) > len(prefix) && strings.HasPrefix(target, prefix) {
+				ts.rpath = filepath.ToSlash(target[len(prefix):])
+			}
+		case e.IsDir():
+			ts.dir = full
+			ts.path = ts.relPath
+			ts.rpath = ts.relPath
+		default:
+			continue
+		}
+		out = append(out, ts)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].oid < out[j].oid })
 	return out, nil
+}
+
+// buildTablespaceMap is the tablespace_map file do_pg_backup_start builds:
+// one "<oid> <link target>" line per symlinked tablespace, the target
+// backslash-escaped before '\n', '\r' and '\\'. In-place tablespaces are
+// not listed. M0095-0005c.
+func buildTablespaceMap(tblspcs []inPlaceTablespace) []byte {
+	var b strings.Builder
+	for _, ts := range tblspcs {
+		if !ts.isLink {
+			continue
+		}
+		b.WriteString(strconv.FormatUint(uint64(ts.oid), 10))
+		b.WriteByte(' ')
+		for _, c := range []byte(ts.path) {
+			if c == '\n' || c == '\r' || c == '\\' {
+				b.WriteByte('\\')
+			}
+			b.WriteByte(c)
+		}
+		b.WriteByte('\n')
+	}
+	return []byte(b.String())
 }
 
 // emitTablespaceTar streams the contents of one in-place tablespace as a
@@ -1222,6 +1464,28 @@ func writeTarFileWithMode(tw *tar.Writer, name string, content []byte, mtime tim
 	}
 	_, err := tw.Write(content)
 	return err
+}
+
+// writeTarSymlink writes a symbolic-link entry, as _tarWriteHeader does for
+// a pg_tblspc link (tarCreateHeader with a linktarget: type '2', mode 0777).
+func writeTarSymlink(tw *tar.Writer, name, target string, mtime time.Time) error {
+	return tw.WriteHeader(&tar.Header{
+		Name:     filepath.ToSlash(name),
+		Linkname: target,
+		Mode:     0o777,
+		ModTime:  mtime,
+		Typeflag: tar.TypeSymlink,
+		Format:   tar.FormatUSTAR,
+	})
+}
+
+// skipWalkEntry skips a walked entry: the whole subtree of a directory, the
+// entry alone otherwise.
+func skipWalkEntry(info fs.FileInfo) error {
+	if info.IsDir() {
+		return filepath.SkipDir
+	}
+	return nil
 }
 
 func writeTarDir(tw *tar.Writer, name string, mtime time.Time, mode os.FileMode) error {
@@ -1372,6 +1636,15 @@ type baseBackupOptions struct {
 	// is reported with PG's range error.
 	MaxRate    int64
 	MaxRateSet bool
+	// TargetDetail is TARGET_DETAIL (nil when absent); Compression is the
+	// COMPRESSION algorithm ("" when absent) and CompressionDetail its
+	// COMPRESSION_DETAIL (nil when absent). M0095-0005h.
+	TargetDetail      *string
+	Compression       string
+	CompressionDetail *string
+	// TablespaceMap is TABLESPACE_MAP (opt->sendtblspcmapfile): include a
+	// tablespace_map file and omit the pg_tblspc links. M0095-0005c.
+	TablespaceMap bool
 }
 
 // parseBaseBackupOptions parses upstream PG17+ grammar
@@ -1435,9 +1708,23 @@ func parseBaseBackupOptionList(body string) (baseBackupOptions, error) {
 				return opts, fmt.Errorf("MAX_RATE requires an integer value")
 			}
 			opts.MaxRate, opts.MaxRateSet = n, true
-		case "CHECKPOINT", "TABLESPACE_MAP", "VERIFY_CHECKSUMS",
-			"NOVERIFY_CHECKSUMS", "COMPRESSION",
-			"COMPRESSION_DETAIL", "INCREMENTAL":
+		case "TABLESPACE_MAP":
+			opts.TablespaceMap = parseOptionBool(val, true)
+		case "TARGET_DETAIL":
+			d := trimSingleQuotes(val)
+			opts.TargetDetail = &d
+		case "COMPRESSION":
+			name := trimSingleQuotes(val)
+			alg, ok := parseCompressAlgorithm(name)
+			if !ok {
+				return opts, fmt.Errorf("unrecognized compression algorithm: \"%s\"", name)
+			}
+			opts.Compression = alg
+		case "COMPRESSION_DETAIL":
+			d := trimSingleQuotes(val)
+			opts.CompressionDetail = &d
+		case "CHECKPOINT", "VERIFY_CHECKSUMS",
+			"NOVERIFY_CHECKSUMS", "INCREMENTAL":
 			// Accept but ignore — they don't affect what the v0
 			// emitter produces and rejecting them would break
 			// vanilla pg_basebackup invocations.

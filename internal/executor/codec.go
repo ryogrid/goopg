@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -10,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/tsearch"
 	"github.com/goopg/goopg/internal/utils/mmgr"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/adt/array"
@@ -53,7 +55,7 @@ func EncodeRowPGCtx(cols []catalog.Column, row Row, ctx *Context, pos int) ([]by
 	if len(cols) != len(row) {
 		return nil, fmt.Errorf("EncodeRowPG: %d cols vs %d datums", len(cols), len(row))
 	}
-	return encodeRowPGCtx(cols, row, ctx, pos)
+	return appendRowPGCtx(make([]byte, 0, 256), cols, row, ctx, pos)
 }
 
 // NullBitmapPG returns the PG-convention null bitmap for the row, or
@@ -88,11 +90,12 @@ func NullBitmapPG(row Row) []byte {
 // tuple format. NULL columns are skipped (they consume no data bytes
 // in PG's heap tuple); see NullBitmapPG for the null bitmap that must
 // accompany the result whenever the row contains NULL.
-func encodeRowPGCtx(cols []catalog.Column, row Row, ctx *Context, pos int) ([]byte, error) {
-	out := make([]byte, 0, 256)
-	off := 0
-	for i, c := range cols {
-		d := row[i]
+//
+// The data area is appended to out, whose length must be a multiple of 8.
+func appendRowPGCtx(out []byte, cols []catalog.Column, row Row, ctx *Context, pos int) ([]byte, error) {
+	off := len(out)
+	for i := range cols {
+		c, d := &cols[i], &row[i]
 		if d.IsNull() {
 			continue
 		}
@@ -116,20 +119,24 @@ func encodeRowPGCtx(cols []catalog.Column, row Row, ctx *Context, pos int) ([]by
 			off += 13
 			continue
 		}
+		if stored, ok := appendUsualValue(out, c, d); ok {
+			out, off = stored, len(stored)
+			continue
+		}
 		// D-09 att_align_datum: encode first, then place — a
 		// packable short-header varlena skips alignment (PG's
 		// fill_val short arm); everything else aligns as before.
-		buf, err := encodeValuePGCtx(c.Type, d, ctx, pos)
+		buf, err := encodeValuePGCtx(c.Type, *d, ctx, pos)
 		if err != nil {
 			return nil, err
 		}
 		if !packableShortColumn(c, buf) {
 			off = alignPhysicalPGOffset(off, physicalPGTypeAlign(c.Type))
 		}
-		for len(out) < off+len(buf) {
+		for len(out) < off {
 			out = append(out, 0)
 		}
-		copy(out[off:off+len(buf)], buf)
+		out = append(out, buf...)
 		off += len(buf)
 	}
 	return out, nil
@@ -145,7 +152,7 @@ func encodeRowPGCtx(cols []catalog.Column, row Row, ctx *Context, pos int) ([]by
 // storage-blind peek, but a genuinely STORAGE=PLAIN custom type would
 // pack where PG aligns (placement-only divergence, same class as the
 // 'p'-varlena note in the D-09 design).
-func effectiveAttStorage(col catalog.Column) byte {
+func effectiveAttStorage(col *catalog.Column) byte {
 	switch strings.ToLower(col.Storage) {
 	case "plain":
 		return 'p'
@@ -169,14 +176,97 @@ func isShortVarlenaHeader(buf []byte) bool {
 // packableShortColumn is D-09's `att_align_datum`: true iff this value
 // must skip alignment on encode — varlena-kind, packable storage, and
 // actually carrying a short header.
-func packableShortColumn(col catalog.Column, buf []byte) bool {
-	if !pgPhysicalTypeIsVarlena(col.Type) {
-		return false
+func packableShortColumn(col *catalog.Column, buf []byte) bool {
+	if col.Storage == "" && isShortVarlenaHeader(buf) {
+		switch col.Type.Name {
+		case "numeric", "varchar", "bpchar", "text", "bytea":
+			return true
+		}
 	}
-	if effectiveAttStorage(col) == 'p' {
-		return false
+	return isShortVarlenaHeader(buf) && pgPhysicalTypeIsVarlena(col.Type) && effectiveAttStorage(col) != 'p'
+}
+
+// appendUsualValue appends a value of the types most columns have, as the general code of
+// appendRowPGCtx does with encodeValuePGCtx, but without memory for the value. ok is false
+// for all that needs a conversion or a check.
+func appendUsualValue(out []byte, c *catalog.Column, d *Datum) (stored []byte, ok bool) {
+	if c.Type.IsArray || c.Storage != "" {
+		return nil, false
 	}
-	return isShortVarlenaHeader(buf)
+	switch name := c.Type.Name; name {
+	case "int4", "integer":
+		if d.Kind != KindInt || d.Int != int64(int32(d.Int)) {
+			return nil, false
+		}
+		return binary.LittleEndian.AppendUint32(appendPadding(out, 4), uint32(d.Int)), true
+	case "int8", "bigint":
+		if d.Kind != KindInt {
+			return nil, false
+		}
+		return binary.LittleEndian.AppendUint64(appendPadding(out, 8), uint64(d.Int)), true
+	case "date":
+		if d.Kind != KindTime {
+			return nil, false
+		}
+		return binary.LittleEndian.AppendUint32(appendPadding(out, 4), uint32(pgDaysOfDatum(*d))), true
+	case "timestamp", "timestamptz":
+		if d.Kind != KindTime || len(c.Type.Args) > 0 {
+			return nil, false
+		}
+		micros := d.Int
+		switch {
+		case d.IsTimestampPosInf():
+			micros = math.MaxInt64
+		case d.IsTimestampNegInf():
+			micros = math.MinInt64
+		}
+		return binary.LittleEndian.AppendUint64(appendPadding(out, 8), uint64(micros)), true
+	case "numeric":
+		scale := 0
+		switch {
+		case d.Kind == KindNumeric && d.Flags == 0 && d.Scale >= 0:
+			scale = int(d.Scale)
+		case d.Kind != KindInt:
+			return nil, false
+		}
+		start := len(out)
+		out = nodes.AppendNumericBody(append(out, 0), d.Int, scale) // at most 16 bytes
+		out[start] = byte((len(out)-start)<<1) | 1
+		return out, true
+	case "text", "varchar", "bpchar", "char", "character":
+		if d.Kind != KindString || len(c.Type.Args) == 0 && name[0] == 'c' {
+			return nil, false
+		}
+		s := d.StringValue()
+		blanks := 0
+		if len(c.Type.Args) > 0 {
+			n := int(c.Type.Args[0])
+			if len(s) > n || name == "text" {
+				return nil, false
+			}
+			if name != "varchar" {
+				blanks = n - utf8.RuneCountInString(s)
+			}
+		}
+		total := 1 + len(s) + blanks
+		if total > 127 {
+			return nil, false
+		}
+		out = append(append(out, byte(total<<1)|1), s...)
+		for ; blanks > 0; blanks-- {
+			out = append(out, ' ')
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+// appendPadding aligns the end of out.
+func appendPadding(out []byte, align int) []byte {
+	for len(out)&(align-1) != 0 {
+		out = append(out, 0)
+	}
+	return out
 }
 
 func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
@@ -207,7 +297,7 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 		return "", fmt.Errorf("kind %d cannot encode as %s", d.Kind, t.Name)
 	}
 
-	tname := strings.ToLower(t.Name)
+	tname := t.Name
 
 	// jsonb is canonicalised at the input boundary (M0119-0006, 64th slice):
 	// PG stores a parsed tree and re-emits jsonb_out's canonical form on every
@@ -241,15 +331,14 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 		if len(t.Args) > 0 {
 			n := int(t.Args[0])
 			if utf8.RuneCountInString(s) > n {
-				// varchar_input removes excess trailing spaces only when the
-				// assignment value exceeds typmod. In-range trailing spaces are
-				// data and must survive COPY/INSERT/UPDATE unchanged.
-				stripped := bcTrimRight(s)
-				if utf8.RuneCountInString(stripped) > n {
+				// varchar_input cuts the value at n characters if only spaces
+				// follow; the spaces before that are data.
+				cut := len(string([]rune(s)[:n]))
+				if strings.Trim(s[cut:], " ") != "" {
 					return "", &ExecError{Code: "22001",
 						Message: fmt.Sprintf("value too long for type character varying(%d)", n)}
 				}
-				s = stripped
+				s = s[:cut]
 			}
 		}
 	} else if tname == "char" || tname == "bpchar" || tname == "character" {
@@ -365,7 +454,7 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 		hx, hy, lx, ly, ok := parseBoxLiteral(s)
 		if !ok {
 			return "", &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type box: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type box: \"%s\"", s)}
 		}
 		s = boxCanonicalText(hx, hy, lx, ly)
 	} else if tname == "circle" {
@@ -375,7 +464,7 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 		cx, cy, r, ok := parseCircleLiteral(s)
 		if !ok {
 			return "", &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type circle: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type circle: \"%s\"", s)}
 		}
 		s = circleCanonicalText(cx, cy, r)
 	} else if tname == "line" {
@@ -420,6 +509,18 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 			return "", perr
 		}
 		s = pointCanonicalText(px, py)
+	} else if tname == "tsvector" {
+		v, err := tsearch.ParseVector(s)
+		if err != nil {
+			return "", tsError(err, 0)
+		}
+		s = v.String()
+	} else if tname == "tsquery" {
+		q, err := tsearch.ParseQuery(s, nil)
+		if err != nil {
+			return "", tsError(err, 0)
+		}
+		s = q.String()
 	} else if tname == "polygon" {
 		// polygon: validate + canonicalize on assignment, mirroring poly_in
 		// (postgres/src/backend/utils/adt/geo_ops.c), same chokepoint
@@ -524,7 +625,7 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 	if t.IsArray {
 		return encodeArrayValuePGCtx(t, d, ctx, pos)
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "bool", "boolean":
 		var b bool
 		switch d.Kind {
@@ -540,7 +641,7 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 			b, ok = pgBoolIn(d.StringValue())
 			if !ok {
 				return nil, &ExecError{Code: "22P02",
-					Message: fmt.Sprintf("invalid input syntax for type boolean: %q", d.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type boolean: \"%s\"", d.StringValue())}
 			}
 		default:
 			return nil, fmt.Errorf("expected bool, got kind %d", d.Kind)
@@ -649,7 +750,7 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		binary.LittleEndian.PutUint64(buf[:], u)
 		return buf[:], nil
 	case "oid", "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation", "cid":
-		v, err := regIdentifierOIDFromDatum(d, strings.ToLower(t.Name))
+		v, err := regIdentifierOIDFromDatum(d, t.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -951,6 +1052,12 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		// would emit "0" for a KindString (M0111-0002). The text is then the
 		// input to numeric_in's port, so no precision is lost that the Datum
 		// was carrying.
+		if d.Kind == KindInt {
+			return varlenaBytes(nodes.NumericBodyFromInt64(d.Int, 0)), nil
+		}
+		if d.Kind == KindNumeric && d.Flags == 0 && d.Scale >= 0 {
+			return varlenaBytes(nodes.NumericBodyFromInt64(d.Int, int(d.Scale))), nil
+		}
 		s, err := coerceTextLikeDatum(t, d)
 		if err != nil {
 			return nil, err
@@ -958,7 +1065,7 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		body, nerr := nodes.NumericBodyFromText(s)
 		if nerr != nil {
 			return nil, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type numeric: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", s)}
 		}
 		return varlenaBytes(body), nil
 	case "aclitem[]", "_aclitem":
@@ -1083,12 +1190,12 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		s := d.StringValue()
 		if !isValidUUIDStr(s) {
 			return nil, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type uuid: \"%s\"", s)}
 		}
 		raw, ok := uuidBytesFromCanonical(normalizeUUIDStr(s))
 		if !ok {
 			return nil, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type uuid: \"%s\"", s)}
 		}
 		return append([]byte(nil), raw[:]...), nil
 	case "pg_node_tree":
@@ -1100,6 +1207,9 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		// pg_node_tree is varlena-text; PG only reads it conditionally
 		// (e.g. relpartbound when relispartition=true). Empty varlena.
 		s := d.StringValue()
+		if long := nodeTreeDatum(s); long.Kind == KindBytes {
+			return long.BytesValue(), nil
+		}
 		return varlenaTextBytes(s), nil
 	case "pg_ndistinct", "pg_dependencies", "pg_mcv_list", "_pg_statistic":
 		// B-05a: extended-statistics varlena blobs (pg_statistic_ext_data
@@ -1170,7 +1280,7 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 			return nil, err
 		}
 		if catalog.FixedLengthGeoTid() {
-			return fixedgeo.Encode(strings.ToLower(t.Name), s)
+			return fixedgeo.Encode(t.Name, s)
 		}
 		return varlenaTextBytes(s), nil
 	default:
@@ -1358,11 +1468,21 @@ func roundIntervalDatumToTypmod(d Datum, typmod int64) (Datum, error) {
 	if d.IsNull() || typmod < 0 {
 		return d, nil
 	}
+	if d.Kind == KindString {
+		return applyIntervalCastTypmod(nil, d, typmod, 0) // the fields decide what a bare number is
+	}
 	months, days, micros, err := pgIntervalFieldsFromDatum(d)
 	if err != nil {
 		return Datum{}, err
 	}
-	months, days, micros = datetime.AdjustIntervalForTypmod(months, days, micros, int32(typmod))
+	return adjustedInterval(months, days, micros, typmod, 0)
+}
+
+func adjustedInterval(months, days int32, micros, typmod int64, pos int) (Datum, error) {
+	months, days, micros, ok := datetime.AdjustIntervalForTypmod(months, days, micros, int32(typmod))
+	if !ok {
+		return Datum{}, &ExecError{Code: "22008", Pos: pos, Message: "interval out of range"}
+	}
 	return NewIntervalDatumFull(months, days, micros), nil
 }
 
@@ -1539,7 +1659,7 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 		if info != nil {
 			align, tname, isVarlena = info[i].align, info[i].lower, info[i].isVarlena
 		} else {
-			tname = strings.ToLower(c.Type.Name)
+			tname = c.Type.Name
 			align = physicalPGTypeAlignLowered(c.Type, tname)
 			isVarlena = pgPhysicalTypeIsVarlena(c.Type)
 		}
@@ -1613,6 +1733,14 @@ func decodeRowRangeInfo(dst Row, cols []catalog.Column, info []colTypeInfo, data
 // deterministically from the tuple header (natts + null bitmap) rather than
 // guessing from the bytes. This is the header-driven replacement for the bare
 // DecodeRowInto on any read path that holds the storage.HeapTuple. M0111-0002.
+// decodeHeapTupleInfo is DecodeHeapTupleRowInto with the resolved types of
+// cols, for a scan: columns marked skip there are left out.
+func decodeHeapTupleInfo(dst Row, cols []catalog.Column, info []colTypeInfo, tuple storage.HeapTuple, sctx *mmgr.Context) error {
+	natts := int(tuple.Header.Infomask2 & storage.HeapNattsMask)
+	_, err := decodeRowRangeInfo(dst, cols, info, tuple.Data, tuple.Bitmap, natts, sctx, array.DefaultOutputStyle(), 0, len(cols), 0)
+	return err
+}
+
 func DecodeHeapTupleRowInto(dst Row, cols []catalog.Column, tuple storage.HeapTuple, sctx *mmgr.Context) error {
 	natts := int(tuple.Header.Infomask2 & storage.HeapNattsMask)
 	return DecodeRowIntoMctxPGTuple(dst, cols, tuple.Data, tuple.Bitmap, natts, sctx)
@@ -1669,7 +1797,7 @@ func alignPhysicalPGOffset(off, align int) int {
 }
 
 func physicalPGTypeAlign(t catalog.Type) int {
-	return physicalPGTypeAlignLowered(t, strings.ToLower(t.Name))
+	return physicalPGTypeAlignLowered(t, t.Name)
 }
 
 // physicalPGTypeAlignLowered is physicalPGTypeAlign with the lowercased type
@@ -1750,7 +1878,7 @@ func decodePhysicalPGValueMctxStyled(t catalog.Type, data []byte, sctx *mmgr.Con
 	// M0118-0002. The session DateStyle/TimeZone rides along because goopg
 	// renders the element text here, where upstream's array_out would render it
 	// at output time (M0119-0006).
-	return decodePhysicalPGValueLowered(&t, strings.ToLower(t.Name), data, sctx, st)
+	return decodePhysicalPGValueLowered(&t, t.Name, data, sctx, st)
 }
 
 // decodePhysicalPGValueLowered is decodePhysicalPGValueMctxStyled with the
@@ -1775,20 +1903,13 @@ func decodePhysicalPGValueMctxStyled(t catalog.Type, data []byte, sctx *mmgr.Con
 // pointer here would turn a copy into silent aliasing.
 func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sctx *mmgr.Context, st array.OutputStyle) (Datum, int, error) {
 	if t.IsArray {
+		if len(data) >= 13 && data[0] == 0x01 { // a TOAST pointer, as for text below
+			return NewToastPointerDatum(bytes.Clone(data[1:13])), 13, nil
+		}
 		// The array path is rare and not hot; a copy here keeps the change
 		// contained to this signature rather than cascading through the
 		// array decoder.
 		return decodeArrayValuePGStyled(*t, data, st)
-	}
-	// A date-time range is stored as its text, but range_out renders the
-	// bounds through the subtype's output function under the session's
-	// DateStyle / TimeZone, like an array's elements (M0149-0046e).
-	if tname == "tstzrange" || tname == "tsrange" || tname == "daterange" {
-		d, n, err := decodePhysicalPGValueLowered(&catalog.Type{Name: "text"}, "text", data, sctx, st)
-		if err != nil || d.IsNull() {
-			return d, n, err
-		}
-		return NewStringDatum(restyleRangeText(tname, d.StringValue(), st)), n, nil
 	}
 	switch tname {
 	case "bool", "boolean":
@@ -2062,6 +2183,9 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		// for why the two forms are exactly, not heuristically, disjoint.
 		payload, n, err := decodePhysicalPGVarlena(data)
 		if err != nil {
+			if len(data) >= 13 && data[0] == 0x01 { // a TOAST pointer
+				return NewToastPointerDatum(bytes.Clone(data[1:13])), 13, nil
+			}
 			return Datum{}, 0, err
 		}
 		// Decode the NumericData body straight into the mantissa+scale the
@@ -2294,7 +2418,17 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		// types.  M0097-0046.
 		payload, n, err := decodePhysicalPGVarlena(data)
 		if err != nil {
+			if len(data) >= 13 && data[0] == 0x01 { // a TOAST pointer
+				return NewToastPointerDatum(bytes.Clone(data[1:13])), 13, nil
+			}
 			return Datum{}, 0, fmt.Errorf("decode %q as varlena: %w", t.Name, err)
+		}
+		switch tname {
+		case "regnamespace", "regoper", "regoperator", "regconfig", "regdictionary":
+			// The digits of the OID.
+			if oid, digits, oerr := parseRegDashOrOid(string(payload)); digits && oerr == nil {
+				return NewIntDatum(int64(oid)), n, nil
+			}
 		}
 		if sctx != nil {
 			moff, mlen := sctx.AllocBytes(payload)
@@ -2385,7 +2519,7 @@ func parseIntegerInput(raw, typeName string, bitSize int) (int64, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 	}
 
 	// Detect base prefix. PG's scanner accepts a sign in front of it
@@ -2410,7 +2544,7 @@ func parseIntegerInput(raw, typeName string, bitSize int) (int64, error) {
 		// `rest` is already sign-stripped here.
 		if len(rest) > 0 && rest[0] == '_' {
 			return 0, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+				Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 		}
 	} else {
 		// Non-decimal: leading underscore after prefix is OK per PG 16.
@@ -2418,17 +2552,17 @@ func parseIntegerInput(raw, typeName string, bitSize int) (int64, error) {
 	}
 	if len(s) > 0 && s[len(s)-1] == '_' {
 		return 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 	}
 	if strings.Contains(s, "__") {
 		return 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 	}
 
 	// Empty after prefix (e.g., "0b") is a syntax error.
 	if isNonDecimal && (rest == "" || rest == "_") {
 		return 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 	}
 
 	// Strip underscores for parsing.
@@ -2450,7 +2584,7 @@ func parseIntegerInput(raw, typeName string, bitSize int) (int64, error) {
 				Message: fmt.Sprintf("value %q is out of range for type %s", orig, typeName)}
 		}
 		return 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, orig)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, orig)}
 	}
 	return v, nil
 }
@@ -2469,19 +2603,19 @@ func parsePgLSN(s string) (uint64, error) {
 	slash := strings.IndexByte(s, '/')
 	if slash < 1 || slash > 8 {
 		return 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type pg_lsn: %q", s)}
+			Message: fmt.Sprintf("invalid input syntax for type pg_lsn: \"%s\"", s)}
 	}
 	hexHigh := s[:slash]
 	hexLow := s[slash+1:]
 	if len(hexLow) < 1 || len(hexLow) > 8 || len(hexLow)+slash+1 != len(s) {
 		return 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type pg_lsn: %q", s)}
+			Message: fmt.Sprintf("invalid input syntax for type pg_lsn: \"%s\"", s)}
 	}
 	// Validate hex characters only
 	for _, c := range hexHigh + hexLow {
 		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
 			return 0, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type pg_lsn: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type pg_lsn: \"%s\"", s)}
 		}
 	}
 	high, _ := strconv.ParseUint(hexHigh, 16, 32)
@@ -2694,14 +2828,14 @@ func pgUnsignedIDFromDatum(d Datum, typeName string, bits int) (uint64, error) {
 				n, err := parseXid(s)
 				if err != nil {
 					return 0, &ExecError{Code: "22P02",
-						Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, s)}
+						Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, s)}
 				}
 				v = int64(n)
 			} else {
 				n, err := parseXid8(s)
 				if err != nil {
 					return 0, &ExecError{Code: "22P02",
-						Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, s)}
+						Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, s)}
 				}
 				v = int64(n)
 			}
@@ -2813,12 +2947,22 @@ func pgFloatFromDatum(d Datum, bits int) (float64, error) {
 	}
 }
 
+// floatTextDatum is the Datum of a float8 or float4: a number, so that it is
+// compared, sorted and hashed as one. A string would compare as text: 3e-05 is
+// above 1, and 9 above 10. Only NaN and the infinities are strings.
 func floatTextDatum(text string) Datum {
+	if text == "-0" {
+		return negativeZero
+	}
 	if v, scale, ok := parseNumericFast(text); ok {
 		return Datum{Kind: KindNumeric, Int: v, Scale: scale}
 	}
 	if m, s, perr := parseNumeric(text); perr == nil {
-		return newNumeric(m, int(s))
+		d := newNumeric(m, int(s))
+		if strings.ContainsAny(text, "eE") {
+			d.Flags |= flagFloatExp
+		}
+		return d
 	}
 	return NewStringDatum(text)
 }

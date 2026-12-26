@@ -2,10 +2,12 @@ package parser
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 	"fmt"
 	"strings"
 
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/utils/adt/similarto"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -92,7 +94,42 @@ type selectLimit struct {
 	count    Expr // LIMIT n / FETCH n
 	offset   Expr // OFFSET n
 	withTies bool        // FETCH ... WITH TIES
+	tiesPos  int         // of WITH
 	set      bool
+}
+
+// apply is the part of insertSelectOptions (gram.y) for LIMIT, after the sort
+// and the locking clauses of m.
+func (sl *selectLimit) apply(l *lexerState, m *SelectStmt) {
+	if sl == nil {
+		return
+	}
+	m.Limit, m.Offset, m.WithTies = sl.count, sl.offset, sl.withTies
+	if !sl.withTies || l.err != nil {
+		return
+	}
+	if len(m.OrderBy) == 0 {
+		l.err = &SyntaxError{Message: "WITH TIES cannot be specified without ORDER BY clause", Raw: true, Pos: sl.tiesPos}
+		return
+	}
+	for _, lock := range m.Locking {
+		if lock.WaitPolicy == LockWaitSkipLocked {
+			l.err = &SyntaxError{Message: "SKIP LOCKED and WITH TIES options cannot be used together", Raw: true, Pos: sl.tiesPos}
+			return
+		}
+	}
+}
+
+// liftLimit moves the LIMIT and OFFSET of from to the query to that it is the
+// last member of.
+func liftLimit(to, from *SelectStmt) {
+	if to.Limit == nil && from.Limit != nil {
+		to.Limit, to.WithTies = from.Limit, from.WithTies
+		from.Limit, from.WithTies = nil, false
+	}
+	if to.Offset == nil && from.Offset != nil {
+		to.Offset, from.Offset = from.Offset, nil
+	}
 }
 
 // gateSyntaxError records a mid-parse hard error (the LIMIT #,# shape,
@@ -133,12 +170,14 @@ func newJoinSpec(natural bool, kind string) *joinSpec {
 type joinQual struct {
 	on    Expr
 	using []string
+	alias string
 }
 
 // buildJoin assembles one JoinExpr and validates the qualifier combination
 // like parseJoinClause (:1329-1360): NATURAL CROSS JOIN rejected.
 func buildJoin(l *lexerState, spec *joinSpec, right RangeVar, q joinQual) JoinExpr {
 	j := NewJoinExpr(spec.pos, spec.jt, spec.natural, right, q.on, q.using)
+	j.UsingAlias = q.alias
 	if spec.jt == JoinCross && spec.natural {
 		l.err = &SyntaxError{Message: "NATURAL CROSS JOIN is not supported", Raw: true, Pos: spec.pos}
 		return j
@@ -173,7 +212,7 @@ func derivedRangeVar(l *lexerState, pos int, sub *SelectStmt, alias string, cols
 
 func groupedJoinRangeVar(l *lexerState, pos int, sub *SelectStmt, alias string, cols []string, lateral bool) RangeVar {
 	rv := derivedRangeVar(l, pos, sub, alias, cols, lateral)
-	rv.GroupedJoinUnaliased = alias == ""
+	rv.groupedJoin, rv.GroupedJoinUnaliased = true, alias == ""
 	return rv
 }
 
@@ -204,7 +243,34 @@ const (
 type derivedAlias struct {
 	alias   string
 	cols    []string
+	defs    []ColumnDefinition
 	lateral bool
+}
+
+// funcRangeVar is a function in FROM with its alias.
+func funcRangeVar(fn, alias any) RangeVar {
+	ft, _ := fn.(*funcTable)
+	if ft == nil {
+		ft = &funcTable{ref: NewTableFuncRef(0, "__missing__", nil, false, nil)}
+	}
+	da, _ := alias.(*derivedAlias)
+	if da == nil {
+		da = &derivedAlias{}
+	}
+	rv := NewRangeVar(ft.ref.Pos(), ft.schema, "", da.alias)
+	rv.TableFunc = ft.ref
+	rv.TableFunc.ColDefs = da.defs
+	rv.Lateral = da.lateral
+	rv.Columns = da.cols
+	return rv
+}
+
+func columnDefinition(l yyLexer, pos int, name string, typ any, typPos int) ColumnDefinition {
+	tw, _ := typ.(*typeWithArgs)
+	if tw == nil {
+		tw = &typeWithArgs{}
+	}
+	return ColumnDefinition{pos: pos, Name: name, Type: colTypeOf(l, tw, typPos)}
 }
 
 // lerr records a mid-parse hard error (first wins), like gateSyntaxError.
@@ -304,10 +370,46 @@ type groupItem struct {
 	flat      []Expr
 	alts      [][]Expr
 	construct bool
+	set       *GroupingSet
 }
 
 func plainGroupItem(e Expr) *groupItem {
-	return &groupItem{flat: []Expr{e}, alts: [][]Expr{{e}}}
+	return &groupItem{flat: []Expr{e}, alts: [][]Expr{{e}}, set: &GroupingSet{Exprs: []Expr{e}}}
+}
+
+// groupingSetItem is a grouping set over units; a simple one has one at most.
+func groupingSetItem(kind GroupingSetKind, units [][]Expr) *groupItem {
+	it := &groupItem{flat: flattenUnits(units), construct: true, set: &GroupingSet{Kind: kind}}
+	switch kind {
+	case GroupingSetRollup:
+		it.alts = rollupAlternatives(units)
+	case GroupingSetCube:
+		it.alts = cubeAlternatives(units)
+	default:
+		it.alts = [][]Expr{it.flat}
+		it.set.Exprs = it.flat
+		return it
+	}
+	for _, u := range units {
+		it.set.Items = append(it.set.Items, &GroupingSet{Exprs: u})
+	}
+	return it
+}
+
+// groupingSetsItem is GROUPING SETS (items). One in another is part of it, as in
+// flatten_grouping_sets.
+func groupingSetsItem(items []*groupItem) *groupItem {
+	out := &groupItem{construct: true, set: &GroupingSet{Kind: GroupingSetSets}}
+	for _, it := range items {
+		out.flat = append(out.flat, it.flat...)
+		out.alts = append(out.alts, it.alts...)
+		if it.set.Kind == GroupingSetSets {
+			out.set.Items = append(out.set.Items, it.set.Items...)
+		} else {
+			out.set.Items = append(out.set.Items, it.set)
+		}
+	}
+	return out
 }
 
 // groupingUnits reads a ROLLUP / CUBE / GROUPING SETS operand list the way
@@ -367,6 +469,15 @@ func buildGroupClause(pos int, items []*groupItem) *groupClause {
 	}
 	if construct {
 		gc.sets = NewGroupingSetsSpec(pos, cartesianGroupingSets(comps))
+		for _, it := range items {
+			if it.construct && it.set.Kind == GroupingSetSimple { // () adds nothing
+				continue
+			}
+			gc.sets.Items = append(gc.sets.Items, it.set)
+		}
+		if gc.sets.Items == nil {
+			gc.sets.Items = []*GroupingSet{{}}
+		}
 	}
 	return gc
 }
@@ -383,6 +494,9 @@ func joinLegacyTokens(l yyLexer, from, to int) string {
 	render := func(tk Token) string {
 		if tk.Kind == TokenStringLit {
 			return "'" + strings.ReplaceAll(tk.Value, "'", "''") + "'"
+		}
+		if tk.Kind == TokenQuotedIdent {
+			return sqlkeywords.QuoteIdentifier(tk.Value)
 		}
 		return tk.Value
 	}
@@ -509,14 +623,7 @@ func foldSetOps(base *SelectStmt, pairs []setopPair) *SelectStmt {
 				left.OrderBy = right.OrderBy
 				right.OrderBy = nil
 			}
-			if left.Limit == nil && right.Limit != nil {
-				left.Limit = right.Limit
-				right.Limit = nil
-			}
-			if left.Offset == nil && right.Offset != nil {
-				left.Offset = right.Offset
-				right.Offset = nil
-			}
+			liftLimit(left, right)
 		}
 	}
 	return base
@@ -579,6 +686,32 @@ func buildBetween(pos int, left Expr, low, high Expr, negated, symmetric bool) E
 	return tree
 }
 
+
+// overlapsCall is `row OVERLAPS row`.
+func overlapsCall(l yyLexer, pos int, left, right Expr) Expr {
+	ls, _ := l.(*lexerState)
+	var args []Expr
+	for i, e := range []Expr{left, right} {
+		var elems []Expr
+		if r, ok := e.(*RowExpr); ok {
+			elems = r.Elems
+		} else if f, ok := e.(*FuncCall); ok && f.Name.Schema == "" && f.Name.Name == "row" {
+			elems = f.Args
+		} else {
+			if ls != nil && ls.err == nil {
+				ls.err = &SyntaxError{Raw: true, Pos: pos, Message: `syntax error at or near "OVERLAPS"`}
+			}
+			return left
+		}
+		if len(elems) != 2 && ls != nil && ls.err == nil {
+			ls.err = &SyntaxError{Raw: true, Pos: e.Pos(), Message: "wrong number of parameters on " + [2]string{"left", "right"}[i] + " side of OVERLAPS expression"}
+		}
+		args = append(args, elems...)
+	}
+	call := specialFormCall(pos, "overlaps", args)
+	call.Name.Schema = "pg_catalog"
+	return call
+}
 
 // buildSimilarTo ports select.go:4031 constant folding for SIMILAR TO.
 func buildSimilarTo(l yyLexer, left, pattern, escape Expr, pos int, negate bool) Expr {
@@ -661,7 +794,11 @@ func buildIntervalQualified(pos int, body, hi, lo string, prec int) Expr {
 	} else if prec > 6 {
 		prec = 6 // MAX_INTERVAL_PRECISION clamp
 	}
-	return NewIntervalLitQualified(pos, body, unit, hasPrec, prec)
+	typmod := packIntervalTypmod(intervalRangeMask(hi, unit), -1)
+	if hasPrec {
+		typmod = packIntervalTypmod(intervalRangeMask(hi, unit), prec)
+	}
+	return NewIntervalLitQualified(pos, body, unit, hasPrec, prec, typmod)
 }
 
 // castType carries a cast-target type name through the grammar: optional
@@ -673,18 +810,12 @@ func buildIntervalQualified(pos int, body, hi, lo string, prec int) Expr {
 type castType struct {
 	schema, name string
 	args         []int64
-	// ivCol is the COLUMN-position typmod of an interval qualifier. The cast
-	// and column paths pack the same qualifier into different numbers (see
-	// IntervalQualTypmods), and cast_target cannot know which position
-	// it is in, so it fills args with the cast packing — which every cast site
-	// already consumes — and parks the column packing here for col_type_name.
-	ivCol []int64
 }
 
-// withArrays appends n "[]" pairs the way legacy folds them into Name.
+// withArrays makes the name that of an array if n brackets follow it.
 func (c castType) withArrays(n int) castType {
-	for i := 0; i < n; i++ {
-		c.name += "[]"
+	if n > 0 && !strings.HasSuffix(c.name, "[]") {
+		c.name += "[]" // the type of an array does not depend on its dimensions
 	}
 	return c
 }
@@ -696,13 +827,19 @@ func typmodsFor(name string, given []int64, _ int) []int64 {
 	// The array form `char[]` and the CHARACTER spelling are character(1) too:
 	// colTypeOf stamps both after splitting the array tail off, and a cast
 	// must agree (M0149-0001h1a37).
-	if elem, _ := trimArrayTail(name); (elem == "char" || elem == "character") && len(given) == 0 {
+	if elem, _ := trimArrayTail(name); elem == "interval" && len(given) == 1 && given[0] <= intervalFullPrecision {
+		// interval(p); with fields it is packed already.
+		if typmod, ok := IntervalQualTypmod("", "", int(given[0])); ok {
+			return []int64{typmod}
+		}
+	}
+	if elem, _ := trimArrayTail(name); hasLengthOne(elem) && len(given) == 0 {
 		return []int64{1}
 	}
 	return given
 }
 
-// rejectOneByteCharTypmod raises PG's typenameTypeMod error for a type
+// rejectTypeName raises PG's typenameTypeMod error for a type
 // modifier on the one-byte "char" type: the quoted name `"char"` or any
 // pg_catalog-qualified `char`, which name pg_type "char" (typmodin 0), not the
 // CHAR keyword's bpchar. goopg folds both into Name "char" and tells them
@@ -710,21 +847,70 @@ func typmodsFor(name string, given []int64, _ int) []int64 {
 // column or cast into bpchar(n). PG reports TypeNameToString's spelling at the
 // type name (parse_type.c typenameTypeMod, ERRCODE_SYNTAX_ERROR).
 // M0149-0001h1a37.
-func rejectOneByteCharTypmod(l yyLexer, quoted bool, schema, name string, args []int64, pos int) {
-	if len(args) == 0 || (!quoted && schema == "") {
-		return
-	}
-	if schema != "" && !strings.EqualFold(schema, "pg_catalog") {
-		return
-	}
-	if elem, _ := trimArrayTail(name); elem != "char" {
+//
+// Neither is a spelling that only gram.y's keywords have the name of a type.
+func rejectTypeName(l yyLexer, schema, name string, args []int64, pos int) {
+	if schema != "" && schema != "pg_catalog" {
 		return
 	}
 	shown := name
 	if schema != "" {
 		shown = schema + "." + name
 	}
+	elem, _ := trimArrayTail(name)
+	switch elem {
+	case "int", "integer", "smallint", "bigint", "real", "decimal", "dec", "boolean", "character", "nchar":
+		raiseErr(l, &SyntaxError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type \"%s\" does not exist", shown), Raw: true})
+		return
+	}
+	if len(args) == 0 || elem != "char" {
+		checkNumericTypmod(l, elem, args, pos)
+		return
+	}
 	raiseErr(l, &SyntaxError{Pos: pos, Message: fmt.Sprintf("type modifier is not allowed for type %q", shown), Raw: true})
+}
+
+func checkNumericTypmod(l yyLexer, name string, args []int64, pos int) {
+	if err := numericTypmodError(name, args, pos); err != nil {
+		raiseErr(l, err)
+	}
+}
+
+// numericTypmodError is numerictypmodin.
+func numericTypmodError(name string, args []int64, pos int) *SyntaxError {
+	if elem, _ := trimArrayTail(name); elem != "numeric" && elem != "decimal" || len(args) == 0 {
+		return nil
+	}
+	var msg string
+	switch {
+	case len(args) > 2:
+		msg = "invalid NUMERIC type modifier"
+	case args[0] < 1 || args[0] > 1000:
+		msg = fmt.Sprintf("NUMERIC precision %d must be between 1 and 1000", args[0])
+	case len(args) == 2 && (args[1] < -1000 || args[1] > 1000):
+		msg = fmt.Sprintf("NUMERIC scale %d must be between -1000 and 1000", args[1])
+	default:
+		return nil
+	}
+	return &SyntaxError{Code: "22023", Pos: pos, Message: msg, Raw: true}
+}
+
+// rejectSetofArgument is interpret_function_parameter_list's error; the
+// statement's first words say what is created.
+func rejectSetofArgument(l yyLexer, pos int) {
+	ls, ok := l.(*lexerState)
+	if !ok {
+		return
+	}
+	kind := "functions"
+	for _, t := range ls.toks {
+		if w := strings.ToLower(t.Value); w == "procedure" || w == "aggregate" {
+			kind = w + "s"
+		} else if w != "create" && w != "or" && w != "replace" {
+			break
+		}
+	}
+	raiseErr(l, &SyntaxError{Code: "42P13", Pos: pos, Message: kind + " cannot accept set arguments", Raw: true})
 }
 
 // tzJoin appends the tz suffix for cast targets: "time"+"tz" -> "timetz",
@@ -755,6 +941,9 @@ func buildIntervalLit(pos int, body string) Expr {
 	}
 	if val, unit, ok := SplitEmbeddedInterval(body); ok {
 		return NewIntervalLitEmbedded(pos, val, unit)
+	}
+	if SQLStandardIntervalBody(body) != body {
+		return nil // depends on IntervalStyle: interval_in at run time
 	}
 	if m, d, us, ok := ParseIntervalBody(body); ok {
 		return NewIntervalLitPre(pos, m, d, us)
@@ -797,9 +986,12 @@ func typedLitExpr(l yyLexer, raw string, typePos, strPos int) Expr {
 	}
 	if schema == "" && !isQuotedIdentAt(l, typePos) {
 		name, args = floatNormalized(l, name, args)
-	}
-	if name == "character" {
-		name = "bpchar"
+		if name == "character" || name == "nchar" || name == "char" && args != nil {
+			name = "bpchar"
+		}
+		checkNumericTypmod(l, name, args, typePos)
+	} else if args != nil {
+		rejectTypeName(l, schema, name, args, typePos)
 	}
 	if schema != "" && schema != "pg_catalog" && args == nil {
 		// A user schema's type: typenameType checks it exists (M0149-0001h1a85).
@@ -866,42 +1058,14 @@ type updWhere struct {
 // colSpec carries one CREATE TABLE column definition before conversion to
 // ColumnDef (grammar carrier pattern).
 type colSpec struct {
-	checkText string
-	fkInfo    *fkInfo
-	fkNotValid    bool
-	fkNotEnforced bool
-	refTable ObjectName
-	refCols  []string
-	onDel    FKAction
-	onUp     FKAction
-	name     string
-	namePos  int // ColumnDef.pos: the column NAME's offset (ddl.go parseColumnDef)
-	typePos  int // ColumnType.pos: the type name's offset
-	schema   string
-	typ      string
-	args     []int64
-	isArray  bool
-	nullsNotDistinct  bool
-	deferrable        bool
-	initiallyDeferred bool
-	genExpr           string
-	genAlways         bool
-	genVirtual        bool
-	identity          bool
-	identityAlways    bool
-	identitySeq       *identityOpts
-	notNull  bool
-	primary  bool
-	unique   bool
-	defExpr  Expr
-	checkName, nnName, uqName string
-	collation, compression    string
-	nnNoInherit, checkNoInherit bool
-	checkNotEnforced bool
-	storage          string
-	nnOccur          []colNotNullOccurrence
-	fdwOptions       []FDWOptionChange
-	keyPos           int
+	name        string
+	namePos     int // ColumnDef.pos: the column NAME's offset (ddl.go parseColumnDef)
+	typePos     int // ColumnType.pos: the type name's offset
+	schema      string
+	typ         string
+	args        []int64
+	isArray     bool
+	constraints *colConstraints
 }
 
 // tableElem is one element of a CREATE TABLE parens list: a column spec or a
@@ -929,68 +1093,11 @@ type tableElem struct {
 	asSelect   *SelectStmt
 	partition  *PartitionByClause
 	notNull    *tableNotNull
-	// ofCol is a typed table's `col WITH OPTIONS ...` entry: a ColumnDef with
-	// an EMPTY type, which is how legacy records it.
+	// ofCol is an entry `col [WITH OPTIONS] ...` of a typed table or a
+	// partition: a ColumnDef without a type.
 	ofCol      *ColumnDef
 	checkNoInh bool // table-level CHECK ... NO INHERIT
 	checkNotEnf bool // table-level CHECK ... NOT ENFORCED
-}
-
-// colConstraints accumulates a column's constraint suffix in CREATE TABLE.
-type colConstraints struct {
-	// deferrable / initiallyDeferred accumulate the ConstraintAttr items
-	// (gram.y ConstraintAttr), which upstream collects as SIBLING alternatives
-	// of the same col_constraint loop rather than as a trailer on each
-	// constraint — that is what keeps `NOT NULL` and `NOT DEFERRABLE`
-	// LALR(1)-separable. nullsNotDistinct is UNIQUE's opt_unique_null_treatment.
-	deferrable        bool
-	initiallyDeferred bool
-	nullsNotDistinct  bool
-	genExpr           string
-	genAlways         bool
-	genVirtual        bool
-	identity          bool
-	identityAlways    bool
-	identitySeq       *identityOpts
-	notNull    bool
-	primary    bool
-	unique     bool
-	defExpr    Expr
-	checkText  string
-	checkName  string
-	nnName     string
-	uqName     string
-	collation   string
-	compression string
-	nnNoInherit    bool
-	checkNoInherit bool
-	checkNotEnforced bool
-	// nnOccur records every literal column-level NOT NULL clause in written
-	// order, so resolveColumnNotNull can apply PG's conflict algorithm. A
-	// single notNull flag cannot: `CONSTRAINT foo NOT NULL CONSTRAINT bar NOT
-	// NULL` is a 42601 upstream and was silently collapsing to one.
-	nnOccur []colNotNullOccurrence
-	// fdwOptions is OPTIONS (...); sawQual notes that a ColQualList element was
-	// read, after which OPTIONS is a syntax error.
-	fdwOptions []FDWOptionChange
-	sawQual    bool
-	keyPos     int // of the first PRIMARY KEY, UNIQUE or REFERENCES
-	// lastCon / sawEnforced mirror parse_utilcmd.c transformConstraintAttrs'
-	// lastprimarycon and saw_enforced: an ENFORCED attribute binds to the
-	// constraint element it FOLLOWS, is legal only on CHECK and FOREIGN KEY,
-	// and may appear only once per element — the counter resets on each new
-	// element, so `CHECK (x) NOT ENFORCED UNIQUE NOT ENFORCED` fails as
-	// misplaced rather than as a duplicate.
-	lastCon     string
-	sawEnforced bool
-	storage        string
-	fk         *fkInfo
-	// fkNotValid / fkNotEnforced carry `REFERENCES ... NOT VALID` and
-	// `... NOT ENFORCED`. Legacy binds each attribute to the constraint it
-	// FOLLOWS, so lastWasFK says which of the check/fk pair the next one hits.
-	fkNotValid    bool
-	fkNotEnforced bool
-	lastWasFK     bool
 }
 
 // createTail accumulates trailing CREATE TABLE options (WITH/INHERITS/
@@ -1016,23 +1123,14 @@ func (t *createTail) withMap() map[string]string {
 }
 
 
-// colConstraint is one parsed column-constraint keyword group.
-type colConstraint struct {
-	kind string // "nn" | "pk" | "uq" | "def" | "check" | "fk" | ...
-	text string          // check: raw source span; collate/compression: the name
-	fk   *fkInfo         // fk: referenced table/cols + actions
-	expr Expr
-	seq  *identityOpts   // identity_*: the `(START WITH n ...)` option list
-	name string          // `CONSTRAINT name` prefix; legacy keeps it only for NOT NULL / UNIQUE / CHECK
-	notEnforced bool     // check: trailing NOT ENFORCED
-	fdwOptions []FDWOptionChange
-}
-
 // identityOpts carries an identity column's sequence options — legacy's
 // ColumnDef.Identity{Start,Increment,Min,Max,Cache,Cycle}. Start is a plain
 // int64 (0 = unset) and the rest are pointers, exactly as the AST has them.
 type identityOpts struct {
 	start                 int64
+	hasStart              bool
+	name                  ObjectName
+	logged                string
 	inc, min, max, cache *int64
 	cycle                 bool
 }
@@ -1042,7 +1140,8 @@ func applyIdentityOpts(cd *ColumnDef, o *identityOpts) {
 	if o == nil {
 		return
 	}
-	cd.IdentityStart = o.start
+	cd.IdentityStart, cd.IdentityHasStart = o.start, o.hasStart
+	cd.IdentitySequence, cd.IdentityLogged = o.name, o.logged
 	cd.IdentityIncrement, cd.IdentityMin, cd.IdentityMax, cd.IdentityCache = o.inc, o.min, o.max, o.cache
 	cd.IdentityCycle = o.cycle
 }
@@ -1057,7 +1156,10 @@ type typeWithArgs struct {
 	// a user type and must not take the float4/float8 normalisation, exactly
 	// as ddl.go's `first.Kind != TokenQuotedIdent` guard has it.
 	quoted bool
+	column []string // of column%TYPE
 }
+
+func typeOfColumn(names []string) string { return strings.Join(names, ".") + "%TYPE" }
 
 // createPrefix carries CREATE [TEMP|TEMPORARY|UNLOGGED] modifiers.
 type createPrefix struct {
@@ -1129,7 +1231,7 @@ func applyFkAction(a *fkActs, n *namedFkAct) *fkActs {
 // ctTail carries trailing CREATE TABLE options (v2 flat alternatives).
 type ctTail struct {
 	partOf    ObjectName
-	partOfElems []*partOfElem // PARTITION OF ... ( elements )
+	partOfElems []*tableElem // PARTITION OF ... ( elements )
 	onCommit  string // ON COMMIT DELETE ROWS | DROP | PRESERVE ROWS
 	fromVals  []Expr
 	toVals    []Expr
@@ -1138,6 +1240,7 @@ type ctTail struct {
 	modulus   int64
 	remainder int64
 	isHash    bool
+	hashPos   int
 
 	withKv    []string
 	inherits  []ObjectName
@@ -1164,6 +1267,8 @@ type txModes struct {
 	// last one (transaction_read_only is set item by item, so the later item
 	// wins). M0149-0009a.
 	rwSet bool
+	// defSet is the same for DEFERRABLE and NOT DEFERRABLE.
+	defSet bool
 }
 
 // constrAttrs carries a table-level constraint's ConstraintAttributeSpec
@@ -1176,42 +1281,6 @@ type constrAttrs struct {
 	// them on TableForeignKeyDef and on a column's FK flags.
 	notValid    bool
 	notEnforced bool
-}
-
-// noteEnforcedAttr applies parse_utilcmd.c transformConstraintAttrs' two
-// checks for a column-level [NOT] ENFORCED, IN UPSTREAM'S ORDER: misplaced
-// first, then duplicate. Both are 42601 with their own wording, so they go
-// through raiseErr rather than the yyLexer.Error rewriter. It returns false
-// when the attribute is rejected, so the caller leaves the flags alone.
-func noteEnforcedAttr(l yyLexer, cc *colConstraints, isNot bool, pos int) bool {
-	switch cc.lastCon {
-	case "check", "fk":
-	default:
-		msg := "misplaced ENFORCED clause"
-		if isNot {
-			msg = "misplaced NOT ENFORCED clause"
-		}
-		raiseErr(l, &SyntaxError{Pos: pos, Message: msg, Raw: true})
-		return false
-	}
-	if cc.sawEnforced {
-		raiseErr(l, &SyntaxError{
-			Pos:     pos,
-			Message: "multiple ENFORCED/NOT ENFORCED clauses not allowed",
-			Raw:     true,
-		})
-		return false
-	}
-	cc.sawEnforced = true
-	return true
-}
-
-// noteConstraintElem records a non-attribute constraint element as the one a
-// following ENFORCED attribute binds to, resetting the per-element duplicate
-// counter exactly as upstream's `default:` arm does.
-func noteConstraintElem(cc *colConstraints, kind string) {
-	cc.lastCon = kind
-	cc.sawEnforced = false
 }
 
 func mergeConstrAttr(acc *constrAttrs, kind string) *constrAttrs {
@@ -1447,16 +1516,103 @@ func newExclusionConstraint(name, method string, elems []excludeElem, incl []str
 type callArgs struct {
 	exprs    []Expr
 	variadic []bool
+	names    []string // nil without a named argument, else parallel to exprs
+	array    Expr     // see FuncCall.VariadicArray
 }
 
 // callArg is one parsed argument before it joins the list.
 type callArg struct {
 	expr     Expr
 	variadic bool
-	// name/named are used only by CALL's argument list, whose named form
-	// keeps the name (CallStmt.ArgNames) instead of dropping it.
-	name  string
-	named bool
+	name     string
+	named    bool
+	pos      int // of the name
+}
+
+// namedArg is param_name `=>` a_expr. The name comes as an expression, of which
+// only a bare column reference is one.
+func namedArg(l yyLexer, name Expr, arrowPos int, arrow string, value Expr) callArg {
+	cr, ok := name.(*ColumnRef)
+	if !ok || cr.Table != "" || cr.Schema != "" {
+		raiseErr(l, &SyntaxError{Pos: arrowPos, Message: arrow})
+		return callArg{expr: value}
+	}
+	return callArg{expr: value, name: cr.Column, named: true, pos: cr.Pos()}
+}
+
+func variadicArg(l yyLexer, pos int, a callArg) callArg {
+	if a.variadic {
+		raiseErr(l, &SyntaxError{Pos: pos, Message: "variadic"})
+	}
+	a.variadic = true
+	return a
+}
+
+// more is called at the comma before a further argument: the one marked
+// VARIADIC must be the last.
+func (c *callArgs) more(l yyLexer, commaPos int) *callArgs {
+	if c.explicitArray() {
+		raiseErr(l, &SyntaxError{Pos: commaPos, Message: ","})
+	}
+	return c
+}
+
+// addName notes the name of the argument about to be appended, with
+// ParseFuncOrColumn's checks.
+func (c *callArgs) addName(l yyLexer, a callArg) {
+	switch {
+	case !a.named && c.names != nil:
+		raiseErr(l, &SyntaxError{Pos: a.expr.Pos(), Message: "positional argument cannot follow named argument", Raw: true})
+	case a.named:
+		if c.names == nil {
+			c.names = make([]string, len(c.exprs))
+		} else if slices.Contains(c.names, a.name) {
+			raiseErr(l, &SyntaxError{Pos: a.pos, Message: fmt.Sprintf("argument name \"%s\" used more than once", a.name), Raw: true})
+		}
+	default:
+		return
+	}
+	c.names = append(c.names, a.name)
+}
+
+// appendTableArg is appendCallArg for calls in FROM and CALL, which keep a
+// VARIADIC array whole.
+func appendTableArg(l yyLexer, acc *callArgs, a callArg) *callArgs {
+	if acc == nil {
+		acc = &callArgs{}
+	}
+	acc.addName(l, a)
+	acc.exprs = append(acc.exprs, a.expr)
+	acc.variadic = append(acc.variadic, a.variadic)
+	return acc
+}
+
+func tableFuncCall(pos int, name string, ca *callArgs, ord bool) *TableFuncRef {
+	ref := newTableFuncRef(pos, name, nil, ord, nil)
+	if ca != nil {
+		ref.Args, ref.ArgNames, ref.Variadic = ca.exprs, ca.names, ca.explicitArray()
+	}
+	return ref
+}
+
+func rowsFromCall(pos int, name string, ca *callArgs) RowsFromEntry {
+	if ca == nil {
+		return RowsFromEntry{pos: pos, Name: name}
+	}
+	return RowsFromEntry{pos: pos, Name: name, Args: ca.exprs, ArgNames: ca.names, Variadic: ca.explicitArray()}
+}
+
+func callStmt(pos, namePos int, name ObjectName, ca *callArgs) *CallStmt {
+	st := &CallStmt{pos: pos, NamePos: namePos, Name: name, Args: []Expr{}}
+	if ca != nil {
+		st.Args, st.ArgNames, st.Variadic = ca.exprs, ca.names, ca.explicitArray()
+	}
+	return st
+}
+
+// explicitArray reports whether the last argument was marked VARIADIC.
+func (c *callArgs) explicitArray() bool {
+	return len(c.variadic) > 0 && c.variadic[len(c.variadic)-1]
 }
 
 // appendCallArg adds one argument, reproducing legacy's VARIADIC array
@@ -1464,27 +1620,29 @@ type callArg struct {
 // variadic, rather than one array argument (internal/parser/select.go
 // parseFuncCallTail, :4815-4875). Callers that skip the expansion produce a
 // silently different Variadic slice.
-func appendCallArg(acc *callArgs, a callArg) *callArgs {
+func appendCallArg(l yyLexer, acc *callArgs, a callArg) *callArgs {
 	if acc == nil {
 		acc = &callArgs{}
 	}
-	if a.variadic {
+	if a.variadic && !a.named && acc.names == nil {
 		// `VARIADIC array[a,b]::int[]` — legacy strips the array suffix and
 		// pushes the ELEMENT type onto each expanded element as its own cast
 		// (select.go:4846-4860), so the cast has to be unwrapped before the
 		// expansion and re-applied afterwards.
 		elemCast := ""
 		expr := a.expr
-		if ce, ok := expr.(*CastExpr); ok {
+		ce, ok := expr.(*CastExpr)
+		if ok {
 			if _, isArr := ce.Operand.(*ArrayConstructorExpr); isArr {
 				elemCast = strings.TrimSuffix(ce.Type.Name, "[]")
 				expr = ce.Operand
 			}
 		}
 		if arr, ok := expr.(*ArrayConstructorExpr); ok {
+			acc.array = a.expr
 			for _, el := range arr.Elements {
 				if elemCast != "" {
-					el = NewCastExpr(el.Pos(), el, ObjectName{Name: elemCast}, nil)
+					el = NewCastExpr(el.Pos(), el, ObjectName{Schema: ce.Type.Schema, Name: elemCast}, ce.Typmods)
 				}
 				acc.exprs = append(acc.exprs, el)
 				acc.variadic = append(acc.variadic, true)
@@ -1492,9 +1650,7 @@ func appendCallArg(acc *callArgs, a callArg) *callArgs {
 			return acc
 		}
 	}
-	acc.exprs = append(acc.exprs, a.expr)
-	acc.variadic = append(acc.variadic, a.variadic)
-	return acc
+	return appendTableArg(l, acc, a)
 }
 
 // callFuncExpr builds a FuncCall from a callArgs carrier. NewFuncCall fills
@@ -1504,7 +1660,7 @@ func callFuncExpr(pos int, name ObjectName, ca *callArgs) *FuncCall {
 		return NewFuncCall(pos, name, nil, false)
 	}
 	fc := NewFuncCall(pos, name, ca.exprs, false)
-	fc.Variadic = ca.variadic
+	fc.Variadic, fc.ArgNames, fc.VariadicArray = ca.variadic, ca.names, ca.array
 	if name.Schema == "" {
 		switch strings.ToLower(name.Name) {
 		case "substring", "overlay", "position":
@@ -1633,8 +1789,8 @@ func mergeTxModes(acc, next *txModes) *txModes {
 	if next.rwSet {
 		acc.ro, acc.rwSet = next.ro, true
 	}
-	if next.def {
-		acc.def = true
+	if next.defSet {
+		acc.def, acc.defSet = next.def, true
 	}
 	return acc
 }
@@ -1647,6 +1803,7 @@ type partBound struct {
 	// them as a third mutually exclusive shape alongside IN and FROM/TO.
 	modulus, remainder int64
 	isHash             bool
+	hashPos            int // of WITH
 }
 
 // truncTargets carries TRUNCATE's relation list, whose entries each have their
@@ -1729,7 +1886,16 @@ func specialFormCall(pos int, name string, args []Expr) *FuncCall {
 	// canonDump but is a real errposition for a failed argument coercion.
 	fc := NewFuncCall(pos, ObjectName{pos: pos, Name: name}, args, false)
 	fc.Variadic = nil
+	fc.SQLSyntax = true
 	return fc
+}
+
+// plainCall is for the spelling with commas, which is an ordinary function call.
+func plainCall(e Expr) Expr {
+	if fc, ok := e.(*FuncCall); ok {
+		fc.SQLSyntax = false
+	}
+	return e
 }
 
 // tzZone is the zone operand of AT TIME ZONE, unchanged. It used to degrade a
@@ -1830,8 +1996,8 @@ type parenTail struct {
 	op      *opSpec
 	right   *SelectStmt
 	orderBy []SortBy
-	limit   Expr
-	offset  Expr
+	limit   *selectLimit
+	locking any // []*LockingClause
 }
 
 // parenGroup reproduces legacy parseParenthesisedSelectStmt's wrapper
@@ -1840,33 +2006,76 @@ type parenTail struct {
 // node — never into the operand. A bare (unparenthesised) right branch of the
 // set operation gives up its trailing ORDER BY / LIMIT / OFFSET to the wrapper,
 // the same lift foldSetOps applies.
-func parenGroup(pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
-	inner.Parenthesized = true
-	grp := NewSelectStmt(pos)
-	grp.SetOpOperand = inner
+//
+// Around a query without a tail of its own the parentheses mean nothing, as in
+// gram.y, and there is no wrapper that the planner would have to look through.
+func parenGroup(l *lexerState, pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
+	grp := inner
+	if inner.SetOp != nil || inner.SetOpOperand != nil || len(inner.OrderBy) > 0 || inner.Limit != nil || inner.Offset != nil ||
+		inner.WithTies || inner.With != nil || len(inner.Locking) > 0 {
+		inner.Parenthesized = true
+		grp = NewSelectStmt(pos)
+		grp.SetOpOperand = inner
+	} else {
+		inner.Parenthesized = false // t is outside
+	}
 	if t.op != nil {
 		grp.SetOp = NewSetOpClause(t.op.pos, t.op.typ, t.op.all, t.right)
 		if r := t.right; r != nil && !r.Parenthesized {
 			if grp.OrderBy == nil && r.OrderBy != nil {
 				grp.OrderBy, r.OrderBy = r.OrderBy, nil
 			}
-			if grp.Limit == nil && r.Limit != nil {
-				grp.Limit, r.Limit = r.Limit, nil
-			}
-			if grp.Offset == nil && r.Offset != nil {
-				grp.Offset, r.Offset = r.Offset, nil
-			}
+			liftLimit(grp, r)
 		}
 		return grp
 	}
-	grp.OrderBy, grp.Limit, grp.Offset = t.orderBy, t.limit, t.offset
+	grp.OrderBy = t.orderBy
+	grp.Locking, _ = t.locking.([]*LockingClause)
+	t.limit.apply(l, grp)
 	return grp
 }
 
 // insRest carries INSERT's optional column list together with its source.
 type insRest struct {
-	cols []string
-	src  *insSrc
+	cols       []setTarget
+	src        *insSrc
+	overriding OverridingKind
+}
+
+// setTarget is a column that a statement assigns to, or the part of it at path.
+type setTarget struct {
+	name string
+	pos  int
+	path []Indirection
+}
+
+// splitTargets returns the names, positions and paths of the targets; paths is nil
+// if they are all whole columns.
+func splitTargets(ts []setTarget) (names []string, pos []int, paths [][]Indirection) {
+	for i, t := range ts {
+		names, pos = append(names, t.name), append(pos, t.pos)
+		if t.path != nil && paths == nil {
+			paths = make([][]Indirection, len(ts))
+		}
+		if paths != nil {
+			paths[i] = t.path
+		}
+	}
+	return names, pos, paths
+}
+
+func subscriptStep(pos int, slice bool, lower, upper Expr) []Indirection {
+	return []Indirection{{Subscript: NewArraySubscriptExpr(pos, nil, slice, lower, upper)}}
+}
+
+func assignTo(t setTarget, e Expr) UpdateAssign {
+	return UpdateAssign{pos: t.pos, Column: t.name, Path: t.path, Expr: e}
+}
+
+func assignRow(pos int, ts []setTarget, e Expr) UpdateAssign {
+	a := UpdateAssign{pos: pos, Expr: e}
+	a.Columns, a.ColumnPos, a.ColumnPaths = splitTargets(ts)
+	return a
 }
 
 // quantifiedAny builds `x op ANY|SOME (...)` the way legacy does
@@ -1884,11 +2093,11 @@ func quantifiedAny(l yyLexer, pos int, left Expr, op OpCode, sub *SelectStmt, li
 	case OpNe:
 		anyOp, notEq = OpUnknown, true
 	}
-	list, spliced, casts := unwrapAnyArray(l, list, listPos)
+	list, spliced := unwrapAnyArray(l, list, listPos)
 	ie := NewInExpr(pos, left, false, anyOp, false, sub, list)
 	ie.NotEqualAny = notEq
 	ie.Quantified = true
-	ie.SplicedArray, ie.SplicedCasts = spliced, casts
+	ie.SplicedArray = spliced
 	return ie
 }
 
@@ -1899,161 +2108,31 @@ func quantifiedAny(l yyLexer, pos int, left Expr, op OpCode, sub *SelectStmt, li
 // quantifiedAny does, and InExpr.SplicedArray records that so the
 // M0122-0015f array-operand check exempts it.
 func quantifiedAll(l yyLexer, pos int, left Expr, op OpCode, list []Expr, listPos int) Expr {
-	spliced, wasSplice, casts := unwrapAnyArray(l, list, listPos)
+	spliced, wasSplice := unwrapAnyArray(l, list, listPos)
 	ie := NewInExpr(pos, left, false, op, true, nil, spliced)
-	ie.SplicedArray, ie.SplicedCasts = wasSplice, casts
+	ie.SplicedArray = wasSplice
 	return ie
 }
 
-// unwrapAnyArray reproduces parseAnyTail's treatment of `ANY (ARRAY[...])`
-// (select.go:2574-2606): when the right side is a DIRECT array constructor,
-// legacy splices its elements into InExpr.List and DISCARDS any trailing
-// `::type[]` casts. Legacy's test is TOKEN-literal — the two tokens after the
-// '(' are ARRAY and '[' — so `((ARRAY[1]))` stays an ordinary expression
-// there. The AST alone cannot tell those apart (the grammar's `'(' a_expr ')'`
-// leaves no node), which is why the check goes back to the token stream at
-// listPos, the position of the list's first terminal.
-// unwrapAnyArray reproduces parseAnyTail's treatment of `ANY (ARRAY[...])`
-// (select.go:2574-2606): when the right side is a DIRECT array constructor,
-// legacy splices its elements into InExpr.List and DISCARDS any trailing
-// `::type[]` casts. Legacy's test is TOKEN-literal — the two tokens after the
-// '(' are ARRAY and '[' — so `((ARRAY[1]))` stays an ordinary expression
-// there. The AST alone cannot tell those apart (the grammar's `'(' a_expr ')'`
-// leaves no node), which is why the check goes back to the token stream at
-// listPos, the position of the list's first terminal.
+// unwrapAnyArray gives the elements of a direct array constructor, `ANY (ARRAY[...])`,
+// and whether list is one. The test is of tokens, the two after the '(' are ARRAY and
+// '[', so `((ARRAY[1]))` stays an ordinary expression: the grammar's `'(' a_expr ')'`
+// leaves no node, so listPos, the position of the first terminal of the list, is
+// needed. So does a constructor below a cast, which changes the elements.
 //
-// The second result reports whether the splice happened. A spliced list is
-// scalar-element by construction yet is PG's legal `op ANY (ARRAY[...])`
-// (make_scalar_array_op takes the ARRAY syntax), so the caller records it on
-// InExpr.SplicedArray to exempt it from the M0122-0015f non-array rejection. The
-// third result names the discarded casts, outermost first (InExpr.SplicedCasts).
-func unwrapAnyArray(l yyLexer, list []Expr, listPos int) ([]Expr, bool, []string) {
+// The caller records it on InExpr.SplicedArray to exempt the list from the
+// M0122-0015f non-array rejection.
+func unwrapAnyArray(l yyLexer, list []Expr, listPos int) ([]Expr, bool) {
 	if len(list) != 1 {
-		return list, false, nil
+		return list, false
 	}
 	if ls, ok := l.(*lexerState); ok && !ls.directArrayAt(listPos) {
-		return list, false, nil
+		return list, false
 	}
-	e := list[0]
-	var casts []string
-	for {
-		c, ok := e.(*CastExpr)
-		if !ok {
-			break
-		}
-		name := strings.ToLower(c.Type.String())
-		if len(c.Typmods) > 0 {
-			name += "(typmod)" // names no type: the exact cast is not kept
-		}
-		casts = append(casts, name)
-		e = c.Operand
+	if ac, ok := list[0].(*ArrayConstructorExpr); ok && len(ac.Elements) > 0 {
+		return ac.Elements, true
 	}
-	if ac, ok := e.(*ArrayConstructorExpr); ok && len(ac.Elements) > 0 {
-		return ac.Elements, true, casts
-	}
-	return list, false, nil
-}
-
-// copyColConstraints moves the constraint carrier's per-column fields onto a
-// ColumnDef. It is the ONE place both CREATE TABLE and ALTER TABLE ADD COLUMN
-// go through for the fields added since 2026-08-27, so the two siblings cannot
-// drift again the way identity did.
-// applyNotNullOccurrences runs PG's column-level NOT NULL conflict algorithm
-// (parse_utilcmd.c transformColumnDefinition, via ddl.go's
-// resolveColumnNotNull — the SAME function, not a second copy) and records
-// its 42601 if the column's clauses conflict. It must run AFTER Primary /
-// IdentityColumn / the type name are set, because the NO INHERIT prohibition
-// depends on all three.
-func applyNotNullOccurrences(l yyLexer, cd *ColumnDef, occ []colNotNullOccurrence) {
-	if len(occ) == 0 {
-		return
-	}
-	if err := resolveColumnNotNull(cd, occ); err != nil {
-		if se, ok := err.(*SyntaxError); ok {
-			raiseErr(l, se)
-		}
-	}
-}
-
-func copyColConstraints(cd *ColumnDef, collation, compression, nnName, uqName, checkName string, nnNoInherit, checkNoInherit bool, checkNotEnforced bool, storage string) {
-	cd.Collation, cd.Compression = collation, compression
-	cd.NotNullConstraintName, cd.UniqueConstraintName, cd.CheckConstraintName = nnName, uqName, checkName
-	cd.NotNullNoInherit, cd.CheckNoInherit = nnNoInherit, checkNoInherit
-	cd.CheckNotEnforced, cd.Storage = checkNotEnforced, storage
-}
-
-// partOfElem is one entry of `CREATE TABLE c PARTITION OF p ( ... )`. Legacy
-// keeps these on the PartitionOfClause rather than as columns (ddl.go:3290-
-// 3410): a named CHECK, and per-column NOT NULL / UNIQUE / DEFAULT / GENERATED
-// overrides. An anonymous CHECK is accepted and DROPPED there.
-type partOfElem struct {
-	col       string
-	notNull   bool
-	unique    bool
-	def       Expr
-	hasDef    bool
-	genExpr   string
-	hasGen    bool
-	checkName string
-	checkExpr string
-	hasCheck  bool
-}
-
-func applyPartOfElems(poc *PartitionOfClause, elems []*partOfElem) {
-	seen := map[string]bool{}
-	for _, e := range elems {
-		// Legacy flags the FIRST column that is listed twice (DuplicateColumn)
-		// and lets the executor reject it.
-		if !e.hasCheck && e.col != "" {
-			if seen[e.col] && poc.DuplicateColumn == "" {
-				poc.DuplicateColumn = e.col
-			}
-			seen[e.col] = true
-		}
-		switch {
-		case e.hasCheck:
-			if e.checkName != "" {
-				poc.CheckConstraints = append(poc.CheckConstraints, PartitionCheckConstraint{Name: e.checkName, Expr: e.checkExpr})
-			}
-		default:
-			if e.notNull {
-				poc.NotNullColumns = append(poc.NotNullColumns, e.col)
-			}
-			if e.unique {
-				poc.UniqueColumns = append(poc.UniqueColumns, e.col)
-			}
-			if e.hasDef {
-				poc.ColDefaults = append(poc.ColDefaults, PartitionColDefault{ColName: e.col, Expr: e.def})
-			}
-			if e.hasGen {
-				poc.ColGeneratedExprs = append(poc.ColGeneratedExprs, PartitionColGenerated{ColName: e.col, Expr: e.genExpr})
-			}
-		}
-	}
-}
-
-// tokenJoinLower reproduces legacy's token-join expression text
-// (joinGeneratedExprTokens / the PARTITION OF check capture): every token's
-// decoded Value between the two absolute positions, space-separated, keywords
-// and identifiers lower-cased, string literals kept as their content without
-// quotes — `upper ( a ) = X`.
-func tokenJoinLower(l yyLexer, from, to int) string {
-	ls, ok := l.(*lexerState)
-	if !ok {
-		return ""
-	}
-	var parts []string
-	for _, tk := range ls.toks {
-		if tk.Pos < from || tk.Pos >= to {
-			continue
-		}
-		v := tk.Value
-		if tk.Kind != TokenStringLit {
-			v = strings.ToLower(v)
-		}
-		parts = append(parts, v)
-	}
-	return strings.Join(parts, " ")
+	return list, false
 }
 
 // parenExcludeElem reproduces legacy's reading of a PARENTHESISED exclusion
@@ -2076,7 +2155,7 @@ func parenExcludeElem(l yyLexer, from, to int, withOp string) excludeElem {
 		}
 		switch tk.Kind {
 		case TokenIdent, TokenKeyword:
-			el.cols = append(el.cols, strings.ToLower(tk.Value))
+			el.cols = append(el.cols, tk.Value)
 		case TokenOperator:
 			if firstOp == "" {
 				firstOp = tk.Value
@@ -2224,7 +2303,7 @@ func mergeCtTail(dst, src *ctTail) *ctTail {
 	if src.partOf.Name != "" {
 		dst.partOf = src.partOf
 		dst.fromVals, dst.toVals, dst.inVals, dst.bDefault = src.fromVals, src.toVals, src.inVals, src.bDefault
-		dst.modulus, dst.remainder, dst.isHash = src.modulus, src.remainder, src.isHash
+		dst.modulus, dst.remainder, dst.isHash, dst.hashPos = src.modulus, src.remainder, src.isHash, src.hashPos
 		dst.partOfElems = src.partOfElems
 	}
 	if src.onCommit != "" {
@@ -2288,23 +2367,10 @@ func nonNilExprs(e []Expr) []Expr {
 	return e
 }
 
-// insertTarget reproduces a legacy quirk of `INSERT INTO t AS alias (cols)`:
-// with an alias present, the column list is recorded as the RangeVar's
-// alias column list and InsertStmt.Columns stays nil.
-func insertTarget(q qname, alias string, cols []string) (RangeVar, []string) {
-	rv := rangeVarFromName(q, alias)
-	if alias != "" && cols != nil {
-		rv.Columns = cols
-		return rv, nil
-	}
-	return rv, cols
-}
-
 // joinCheckTokens is legacy parseCheckExpr's capture: a PLAIN space join of the
 // tokens between the parens — no spacing rules at all (`( y ) . a > 0`,
 // `a in ( 1 , 2 )`) — with string literals re-quoted. Distinct from the
-// generated-column join (joinLegacyTokens) and from the partition-of check
-// join (tokenJoinLower, which drops the quotes).
+// generated-column join (joinLegacyTokens).
 func joinCheckTokens(l yyLexer, from, to int) string {
 	ls, ok := l.(*lexerState)
 	if !ok {
@@ -2317,6 +2383,8 @@ func joinCheckTokens(l yyLexer, from, to int) string {
 		}
 		if tk.Kind == TokenStringLit {
 			parts = append(parts, "'"+strings.ReplaceAll(tk.Value, "'", "''")+"'")
+		} else if tk.Kind == TokenQuotedIdent {
+			parts = append(parts, sqlkeywords.QuoteIdentifier(tk.Value))
 		} else {
 			parts = append(parts, tk.Value)
 		}
@@ -2326,7 +2394,19 @@ func joinCheckTokens(l yyLexer, from, to int) string {
 
 // tblCheckTail carries a table-level CHECK's trailer words.
 type tblCheckTail struct {
-	noInherit, notEnforced bool
+	noInherit, notEnforced, enforced bool
+}
+
+// enforce records [NOT] ENFORCED (gram.y ConstraintAttributeSpec).
+func (t *tblCheckTail) enforce(l yyLexer, on bool, pos int) {
+	if on {
+		t.enforced = true
+	} else {
+		t.notEnforced = true
+	}
+	if t.enforced && t.notEnforced {
+		raiseErr(l, &SyntaxError{Pos: pos, Raw: true, Message: "conflicting constraint properties"})
+	}
 }
 
 // checkOpt carries CREATE VIEW's WITH ... CHECK OPTION plus the byte position
@@ -2758,10 +2838,13 @@ func colTypeOf(l yyLexer, tw *typeWithArgs, pos int) ColumnType {
 		// qualifier means a user type that merely happens to be called float.
 		name, args = floatNormalized(l, name, args)
 	}
-	rejectOneByteCharTypmod(l, tw.quoted, tw.ct.schema, name, args, pos)
+	if tw.quoted || tw.ct.schema != "" {
+		rejectTypeName(l, tw.ct.schema, name, args, pos)
+	} else {
+		checkNumericTypmod(l, name, args, pos)
+	}
 	elem, isArray := trimArrayTail(name)
-	if !tw.quoted && tw.ct.schema == "" && len(args) == 0 &&
-		(strings.EqualFold(elem, "char") || strings.EqualFold(elem, "character")) {
+	if !tw.quoted && tw.ct.schema == "" && len(args) == 0 && hasLengthOne(elem) {
 		// gram.y CharacterWithoutLength -> bpchar with typmod 1. ddl.go:5195
 		// stamps it AFTER the array tail is split off, so `character[]` gets
 		// it too — the copy in typmodsFor only ever saw the scalar cast form
@@ -2771,7 +2854,7 @@ func colTypeOf(l yyLexer, tw *typeWithArgs, pos int) ColumnType {
 		args = []int64{1}
 	}
 	ct := NewColumnType(tw.ct.schema, elem, args, isArray)
-	ct.pos = pos
+	ct.pos, ct.OfColumn = pos, tw.column
 	return ct
 }
 
@@ -2795,45 +2878,6 @@ func fnDropBehavior(s string) DropBehavior {
 		return DropCascade
 	}
 	return DropDefault
-}
-
-// dropProcNames reduces DROP PROCEDURE's extra targets to bare names:
-// DropProcedureStmt keeps additional names only, without their arg lists.
-func dropProcNames(extras []DropFunctionItem) []ObjectName {
-	if len(extras) == 0 {
-		return nil
-	}
-	out := make([]ObjectName, 0, len(extras))
-	for _, e := range extras {
-		out = append(out, e.Name)
-	}
-	return out
-}
-
-// namedCallArgs accumulates CALL's argument list. Legacy fills ArgNames only
-// when at least one argument was written `name => value`; otherwise the field
-// stays nil even though every position has an (empty) name.
-type namedCallArgs struct {
-	exprs    []Expr
-	argNames []string
-	hasNamed bool
-}
-
-func (c *namedCallArgs) names() []string {
-	if c == nil || !c.hasNamed {
-		return nil
-	}
-	return c.argNames
-}
-
-func appendNamedCallArg(c *namedCallArgs, a callArg) *namedCallArgs {
-	if c == nil {
-		c = &namedCallArgs{exprs: []Expr{}, argNames: []string{}}
-	}
-	c.exprs = append(c.exprs, a.expr)
-	c.argNames = append(c.argNames, a.name)
-	c.hasNamed = c.hasNamed || a.named
-	return c
 }
 
 // joinBodyTokens renders every token from byte position `from` to the end of
@@ -2904,8 +2948,7 @@ func implicitCharLen(l yyLexer, pos int, ct castType) []int64 {
 			}
 		}
 	}
-	if len(ct.args) == 0 && ct.schema == "" &&
-		(strings.EqualFold(ct.name, "char") || strings.EqualFold(ct.name, "character")) {
+	if len(ct.args) == 0 && ct.schema == "" && hasLengthOne(ct.name) {
 		return []int64{1}
 	}
 	return ct.args
@@ -2920,11 +2963,11 @@ type ivQual struct {
 
 // colTypmodArgs applies a trailing `( N )` typmod. Interval is the one type
 // where the number is not stored raw: legacy packs it with the full range mask
-// (packIntervalColumnTypmod), so `interval(3)` and `numeric(3)` differ.
+// (packIntervalTypmod), so `interval(3)` and `numeric(3)` differ.
 func colTypmodArgs(tw *typeWithArgs, n int64) []int64 {
 	if strings.EqualFold(tw.ct.name, "interval") && tw.ct.schema == "" {
-		if _, col, ok := IntervalQualTypmods("", "", int(n)); ok {
-			return []int64{col}
+		if typmod, ok := IntervalQualTypmod("", "", int(n)); ok {
+			return []int64{typmod}
 		}
 	}
 	return []int64{n}
@@ -2976,7 +3019,7 @@ func tzIntervalValue(body string, q ivQual) string {
 	typmod := int64(-1)
 	unit := "second"
 	if q.hi != "" || q.prec >= 0 {
-		_, col, ok := IntervalQualTypmods(q.hi, q.lo, q.prec)
+		col, ok := IntervalQualTypmod(q.hi, q.lo, q.prec)
 		if !ok {
 			return "INTERVAL '" + strings.ReplaceAll(body, "'", "''") + "'"
 		}
@@ -2987,33 +3030,30 @@ func tzIntervalValue(body string, q ivQual) string {
 			unit = q.hi
 		}
 	}
-	months, days, micros, ok := ParseIntervalBodyWithDefault(body, unit)
+	months, days, micros, ok := ParseIntervalBodyWithDefault(body, IntervalBodyUnit(typmod, unit))
 	if !ok {
 		return "INTERVAL '" + strings.ReplaceAll(body, "'", "''") + "'"
 	}
-	months, days, micros = datetime.AdjustIntervalForTypmod(months, days, micros, int32(typmod))
+	months, days, micros, ok = datetime.AdjustIntervalForTypmod(months, days, micros, int32(typmod))
+	if !ok {
+		return "INTERVAL '" + strings.ReplaceAll(body, "'", "''") + "'"
+	}
 	return "INTERVAL '" + datetime.FormatInterval(months, days, micros) + "'"
 }
 
-// fetchSpec carries FETCH/MOVE's direction+count before they collapse into the
-// two fields FetchStmt actually stores.
+// fetchSpec is fetch_args of gram.y.
 type fetchSpec struct {
-	count   int64
-	forward bool
-	name    string
+	direction FetchDirection
+	count     int64
+	name      string
 }
 
-// fetchStmt builds FETCH, or the parsed-and-discarded CompatNoopStmt legacy
-// records for MOVE (which reaches the executor as a no-op with an empty body).
 func fetchStmt(pos int, v any, isMove bool) Stmt {
-	if isMove {
-		return NewCompatNoopStmt(pos, "MOVE")
-	}
 	f, _ := v.(*fetchSpec)
 	if f == nil {
-		f = &fetchSpec{count: 1, forward: true}
+		f = &fetchSpec{count: 1}
 	}
-	return NewFetchStmt(pos, f.name, f.count, f.forward)
+	return &FetchStmt{pos: pos, CursorName: f.name, Direction: f.direction, Count: f.count, Move: isMove}
 }
 
 // vacTarget / vacTargets carry VACUUM's and ANALYZE's `rel [(cols)]` list.
@@ -3022,11 +3062,13 @@ func fetchStmt(pos int, v any, isMove bool) Stmt {
 type vacTarget struct {
 	name ObjectName
 	cols []string
+	only bool
 }
 
 type vacTargets struct {
 	names []ObjectName
 	cols  [][]string
+	only  []bool
 }
 
 func appendVacTarget(t *vacTargets, one *vacTarget) *vacTargets {
@@ -3035,13 +3077,15 @@ func appendVacTarget(t *vacTargets, one *vacTarget) *vacTargets {
 	}
 	t.names = append(t.names, one.name)
 	t.cols = append(t.cols, one.cols)
+	t.only = append(t.only, one.only)
 	return t
 }
 
 // isFalseWord reports whether an option's value word is a FALSE spelling
-// (legacy's defGetBoolean/parse_bool "false"/"off"). Legacy treats anything
-// else — including an absent word — as true.
-func isFalseWord(s string) bool { return strings.EqualFold(s, "false") || strings.EqualFold(s, "off") }
+// (defGetBoolean: "false", "off", 0). Anything else, an absent word too, is true.
+func isFalseWord(s string) bool {
+	return strings.EqualFold(s, "false") || strings.EqualFold(s, "off") || s == "0"
+}
 
 // vacuumNamedOpt handles the VACUUM options whose names are ordinary
 // identifiers rather than keywords (parser.go parseVacuumOptionList). An
@@ -3050,31 +3094,32 @@ func isFalseWord(s string) bool { return strings.EqualFold(s, "false") || string
 // statement simply carries no such flag — the same outcome the executor sees
 // for an option goopg does not implement.
 func vacuumNamedOpt(name, val string) func(*VacuumStmt) {
+	on := !isFalseWord(val)
 	switch strings.ToLower(name) {
 	// The four keyword options are spelled as their own vacuum_opt_name
 	// alternatives (they are type_func_name keywords, not ColIds) but land here
-	// with the rest. Their value word is consumed and IGNORED by legacy.
+	// with the rest.
 	case "verbose":
-		return func(v *VacuumStmt) { v.Verbose = true }
+		return func(v *VacuumStmt) { v.Verbose = on }
 	case "analyze", "analyse":
-		return func(v *VacuumStmt) { v.Analyze = true }
+		return func(v *VacuumStmt) { v.Analyze = on }
 	case "full":
-		return func(v *VacuumStmt) { v.Full = true }
+		return func(v *VacuumStmt) { v.Full = on }
 	case "freeze":
-		return func(v *VacuumStmt) { v.Freeze = true }
+		return func(v *VacuumStmt) { v.Freeze = on }
 	case "truncate":
-		return func(v *VacuumStmt) { v.NoTruncate = isFalseWord(val) }
+		return func(v *VacuumStmt) { v.NoTruncate = isFalseWord(val); v.ForceTruncate = !v.NoTruncate }
 	case "parallel":
 		n := reloptInt(val)
 		return func(v *VacuumStmt) { v.ParallelWorkers = n }
 	case "disable_page_skipping":
-		return func(v *VacuumStmt) { v.DisablePageSkipping = true }
+		return func(v *VacuumStmt) { v.DisablePageSkipping = on }
 	case "skip_database_stats":
-		return func(v *VacuumStmt) { v.SkipDatabaseStats = true }
+		return func(v *VacuumStmt) { v.SkipDatabaseStats = on }
 	case "only_database_stats":
-		return func(v *VacuumStmt) { v.OnlyDatabaseStats = true }
+		return func(v *VacuumStmt) { v.OnlyDatabaseStats = on }
 	case "skip_locked":
-		return func(v *VacuumStmt) { v.SkipLocked = true }
+		return func(v *VacuumStmt) { v.SkipLocked = on }
 	case "index_cleanup":
 		// Three-valued: true forces cleanup, false suppresses it, and the
 		// default "auto" sets neither field.
@@ -3096,7 +3141,7 @@ func vacuumNamedOpt(name, val string) func(*VacuumStmt) {
 }
 
 // typeNameOf renders a PREPARE parameter type back to the plain name legacy
-// stores in ParamTypes (no schema, no typmod).
+// stores in ParamTypes (no typmod).
 func typeNameOf(v any) string {
 	tw, _ := v.(*typeWithArgs)
 	if tw == nil {
@@ -3104,6 +3149,14 @@ func typeNameOf(v any) string {
 	}
 	if tw.ct.schema != "" {
 		return tw.ct.schema + "." + tw.ct.name
+	}
+	// CHAR(n) is bpchar here, a parameter having no typmod; quoted, "char" is
+	// the one-byte type.
+	switch elem, _ := trimArrayTail(tw.ct.name); {
+	case tw.quoted && elem == "char":
+		return `"char"` + tw.ct.name[len(elem):]
+	case !tw.quoted && (elem == "char" || elem == "character"):
+		return "character" + tw.ct.name[len(elem):]
 	}
 	return tw.ct.name
 }
@@ -3132,8 +3185,10 @@ func vacuumAt(pos int, v any) *VacuumStmt {
 type mergeAction struct {
 	kind    MergeActionKind
 	assigns []UpdateAssign
-	cols    []string
+	cols    []setTarget
 	vals    []Expr
+
+	overriding OverridingKind
 }
 
 func applyMergeAction(c *MergeWhenClause, v any) {
@@ -3143,8 +3198,9 @@ func applyMergeAction(c *MergeWhenClause, v any) {
 	}
 	c.Action = a.kind
 	c.UpdateAssigns = a.assigns
-	c.InsertColumns = a.cols
+	c.InsertColumns, c.InsertColumnPos, c.InsertColumnPaths = splitTargets(a.cols)
 	c.InsertValues = a.vals
+	c.Overriding = a.overriding
 }
 
 // mergeNotMatchedBy resolves `WHEN NOT MATCHED BY <word>`. Legacy accepts only
@@ -3162,12 +3218,11 @@ func mergeNotMatchedBy(word string) *MergeWhenClause {
 }
 
 // kvPair carries one `NAME = value` option from CREATE TYPE ... AS RANGE.
-// val is the raw token join legacy stores for SUBTYPE; last is the final
-// dotted component, which is what it stores for the three name-valued options.
+// val is typeSpelling's text, as def_arg of gram.y is a type.
 type kvPair struct {
 	key  string
 	val  string
-	last string
+	pos  int
 }
 
 func appendRangeOpt(list any, one *kvPair) []any {
@@ -3175,22 +3230,41 @@ func appendRangeOpt(list any, one *kvPair) []any {
 	return append(l, any(one))
 }
 
-func applyRangeOpts(st *CreateTypeStmt, v any) {
+func applyRangeOpts(l yyLexer, st *CreateTypeStmt, v any) {
 	opts, _ := v.([]any)
+	seen := map[string]bool{}
 	for _, raw := range opts {
 		o, ok := raw.(*kvPair)
 		if !ok {
 			continue
 		}
+		if seen[o.key] {
+			raiseErr(l, &SyntaxError{Code: "42601", Pos: o.pos, Message: "conflicting or redundant options", Raw: true})
+		}
+		seen[o.key] = true
 		switch o.key {
 		case "subtype":
 			st.RangeSubtype = o.val
+		case "subtype_diff", "canonical":
+			name := ObjectName{Name: o.val}
+			if i := strings.LastIndexByte(o.val, '.'); i >= 0 {
+				name = ObjectName{Schema: o.val[:i], Name: o.val[i+1:]}
+			}
+			if o.key == "canonical" {
+				st.RangeCanonical = name
+			} else {
+				st.RangeSubtypeDiff = name
+			}
 		case "multirange_type_name":
-			st.RangeMultirangeName = o.last
+			st.RangeMultirangeName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		case "subtype_opclass":
-			st.RangeOpclassName = o.last
+			st.RangeOpclassName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		case "collation":
-			st.RangeCollationName = o.last
+			st.RangeCollationName = o.val[strings.LastIndexByte(o.val, '.')+1:]
+		default:
+			if st.RangeUnknownOption == "" {
+				st.RangeUnknownOption = o.key
+			}
 		}
 	}
 }
@@ -3204,6 +3278,31 @@ func qnLastPart(q qname) string {
 	return q.parts[len(q.parts)-1]
 }
 
+
+// typeSpelling is a type as the text that CREATE TYPE keeps for a field: the words of the
+// name, "( 10 , 2 )" and "[ ]", separated by spaces.
+func typeSpelling(l yyLexer, typ any, pos int) string {
+	tw, _ := typ.(*typeWithArgs)
+	if tw == nil {
+		return ""
+	}
+	t := colTypeOf(l, tw, pos)
+	out := t.Name
+	if t.Schema != "" {
+		out = t.Schema + "." + out
+	}
+	if len(t.Args) > 0 {
+		args := make([]string, len(t.Args))
+		for i, a := range t.Args {
+			args[i] = strconv.FormatInt(a, 10)
+		}
+		out += " ( " + strings.Join(args, " , ") + " )"
+	}
+	if t.IsArray {
+		out += " [ ]"
+	}
+	return out
+}
 
 // rawTypeSpan reproduces legacy's inner token scan: from the token at byte
 // position `from`, join raw token values with single spaces until a top-level
@@ -3285,28 +3384,23 @@ func domainDefault(e Expr) domainOp {
 
 func domainNoop() domainOp { return func(*CreateDomainStmt) {} }
 
-// domainCheck rebuilds the two shapes legacy stores for a domain CHECK: the
-// membership list of `CHECK (VALUE IN (...))` (Expr empty, InValues filled) and
-// otherwise the raw token join of the body, with VALUE upper-cased and string
-// literals re-quoted (ddl.go parseDomainCheckExpr / tryParseCheckInValues).
+// domainCheck keeps the raw token join of a domain's CHECK, with VALUE
+// upper-cased and string literals re-quoted (ddl.go parseDomainCheckExpr).
 // The adapter has already folded `CHECK ( ... )` into one terminal whose pos is
 // the '(', so the body is read back out of the token stream here.
 func domainCheck(l yyLexer, name string, openParen int) domainOp {
-	expr, vals := domainCheckParts(l, openParen)
+	expr := domainCheckText(l, openParen)
 	return func(d *CreateDomainStmt) {
-		d.Checks = append(d.Checks, NewDomainCheckClause(name, expr, vals))
+		d.Checks = append(d.Checks, DomainCheckClause{Name: name, Expr: expr})
 	}
 }
 
-// domainCheckParts is the shared reader behind CREATE DOMAIN's check list and
-// ALTER DOMAIN ADD CONSTRAINT: exactly one of (expr, inValues) is populated.
-func domainCheckParts(l yyLexer, openParen int) (string, []string) {
+// domainCheckText is the shared reader behind CREATE DOMAIN's check list and
+// ALTER DOMAIN ADD CONSTRAINT.
+func domainCheckText(l yyLexer, openParen int) string {
 	st, ok := l.(*lexerState)
 	if !ok {
-		return "", nil
-	}
-	if vals, ok := domainCheckInValues(st, openParen); ok {
-		return "", vals
+		return ""
 	}
 	var parts []string
 	depth := 0
@@ -3334,71 +3428,7 @@ func domainCheckParts(l yyLexer, openParen int) (string, []string) {
 			parts = append(parts, t.Value)
 		}
 	}
-	return strings.Join(parts, " "), nil
-}
-
-// domainCheckInValues recognises `( VALUE [::type] IN ( v, ... ) )` and returns
-// the raw literal values. Anything else falls back to the text form.
-func domainCheckInValues(st *lexerState, openParen int) ([]string, bool) {
-	i := 0
-	for ; i < len(st.toks); i++ {
-		if st.toks[i].Pos >= openParen {
-			break
-		}
-	}
-	next := func() Token {
-		if i < len(st.toks) {
-			t := st.toks[i]
-			i++
-			return t
-		}
-		return Token{Kind: TokenEOF}
-	}
-	if t := next(); t.Kind != TokenSymbol || t.Value != "(" {
-		return nil, false
-	}
-	t := next()
-	if !strings.EqualFold(t.Value, "value") {
-		return nil, false
-	}
-	t = next()
-	if t.Kind == TokenOperator && t.Value == "::" {
-		// Skip a cast target of one or two tokens (`::text`, `::character
-		// varying`); anything longer is not a shape legacy recognises either.
-		t = next()
-		if t.Kind == TokenIdent || t.Kind == TokenKeyword {
-			t = next()
-		}
-	}
-	if !strings.EqualFold(t.Value, "in") {
-		return nil, false
-	}
-	if t := next(); t.Kind != TokenSymbol || t.Value != "(" {
-		return nil, false
-	}
-	var vals []string
-	for {
-		t = next()
-		switch t.Kind {
-		case TokenStringLit, TokenIntLit, TokenNumericLit:
-			vals = append(vals, t.Value)
-		case TokenKeyword:
-			if t.Keyword != KwTrue && t.Keyword != KwFalse {
-				return nil, false
-			}
-			vals = append(vals, t.Value)
-		default:
-			return nil, false
-		}
-		t = next()
-		if t.Kind == TokenSymbol && t.Value == "," {
-			continue
-		}
-		if t.Kind == TokenSymbol && t.Value == ")" {
-			return vals, true
-		}
-		return nil, false
-	}
+	return strings.Join(parts, " ")
 }
 
 func applyDomainConstraints(st *CreateDomainStmt, v any) {
@@ -3434,9 +3464,9 @@ func applyDomainConstraints(st *CreateDomainStmt, v any) {
 // seqOp is one CREATE SEQUENCE option, applied in written order.
 type seqOp func(*CreateSequenceStmt)
 
-func seqDataType(name string) seqOp {
+func seqDataType(name string, pos int) seqOp {
 	n := lowerIdent(name)
-	return func(s *CreateSequenceStmt) { s.DataType = n }
+	return func(s *CreateSequenceStmt) { s.DataType, s.typePos = n, pos }
 }
 
 func seqInt(which string, n int64) seqOp {
@@ -3652,7 +3682,7 @@ func commentConstraint(name string, onDomain bool, table ObjectName) *CommentOnS
 
 func commentCast(src, dst string) *CommentOnStmt {
 	cs := NewCommentOnStmt(0, "cast", ObjectName{}, "")
-	cs.CastSource, cs.CastTarget = src, dst
+	cs.CastSource, cs.CastTarget = strings.ReplaceAll(src, " . ", "."), strings.ReplaceAll(dst, " . ", ".")
 	return cs
 }
 
@@ -3732,13 +3762,12 @@ func dropWithArgs(pos int, kind string, ifExists bool, q qname, args []string, b
 	return st
 }
 
-// firstArg keeps only the head of a signature list, which is what a
-// DropCompatStmt records for an aggregate.
-func firstArg(args []string) []string {
-	if len(args) == 0 {
-		return nil
+func orderedSetArgs(l yyLexer, direct, ordered []FunctionArg) []FunctionArg {
+	args, err := joinOrderedSetArgs(direct, ordered)
+	if err != nil {
+		raiseErr(l, err)
 	}
-	return args[:1]
+	return args
 }
 
 // buildView assembles CREATE [OR REPLACE] [TEMP] VIEW. The two grammar
@@ -3866,6 +3895,29 @@ func altSeqInt(which string, n int64) altSeqOp {
 	}
 }
 
+func addIdentityAction(column string, always bool, opts any) *AlterTableAction {
+	a := NewATAction(AlterTableAddIdentity)
+	a.ColumnName = column
+	a.Column.Name, a.Column.IdentityColumn, a.Column.IdentityAlways = column, true, always
+	o, _ := opts.(*identityOpts)
+	applyIdentityOpts(&a.Column, o)
+	return a
+}
+
+// identityChange collects the options of ALTER COLUMN ... SET GENERATED / SET
+// sequence_option / RESTART.
+func identityChange(opts any) *IdentityChange {
+	c := &IdentityChange{Sequence: &AlterSequenceStmt{}}
+	for _, o := range asAnySlice(opts) {
+		if g, ok := o.(string); ok {
+			c.Conflict = c.Conflict || c.Generated != ""
+			c.Generated = g
+		}
+	}
+	applyAlterSeqOpts(c.Sequence, opts)
+	return c
+}
+
 func altSeqRestart() altSeqOp { return func(s *AlterSequenceStmt) { s.Restart = true } }
 
 func altSeqFlag(which string) altSeqOp {
@@ -3949,6 +4001,10 @@ func altTypeOwner(name string) alterTypeOp {
 	return func(a *AlterTypeStmt) { a.NewOwner = n }
 }
 
+func altTypeSchema(name string) alterTypeOp {
+	return func(a *AlterTypeStmt) { a.NewSchema = name }
+}
+
 func altTypeAddAttr(name, typ, collation string) alterTypeOp {
 	n, ty, c := name, typ, collation
 	return func(a *AlterTypeStmt) {
@@ -3967,6 +4023,14 @@ func altDomAction(action string) alterDomainOp {
 	}
 }
 
+func altDomSchema(name string) alterDomainOp {
+	return func(domain string) *AlterDomainStmt {
+		st := NewAlterDomainStmt(0, domain, "schema")
+		st.NewName = name
+		return st
+	}
+}
+
 func altDomDefault(e Expr) alterDomainOp {
 	return func(name string) *AlterDomainStmt {
 		st := NewAlterDomainStmt(0, name, "setdefault")
@@ -3975,13 +4039,15 @@ func altDomDefault(e Expr) alterDomainOp {
 	}
 }
 
-// altDomAddCheck reuses the domain-CHECK reader: the same `VALUE IN (...)`
-// special case and the same raw token join with VALUE upper-cased.
-func altDomAddCheck(l yyLexer, cname string, openParen int) alterDomainOp {
-	expr, vals := domainCheckParts(l, openParen)
+// altDomAddCheck reuses the domain-CHECK reader.
+func altDomAddCheck(l yyLexer, cname string, openParen int, attrs any) alterDomainOp {
+	expr := domainCheckText(l, openParen)
 	return func(name string) *AlterDomainStmt {
 		st := NewAlterDomainStmt(0, name, "addconstraint")
-		st.ConstraintName, st.CheckExpr, st.CheckInValues = cname, expr, vals
+		st.ConstraintName, st.CheckExpr = cname, expr
+		if a, ok := attrs.(*constrAttrs); ok && a != nil {
+			st.NotValid = a.notValid
+		}
 		return st
 	}
 }
@@ -4025,13 +4091,9 @@ func altDomOwner(owner string) alterDomainOp {
 // alterDomainAt re-stamps the statement with its real position: the action
 // rule builds the node before the position is known and pos is unexported.
 func alterDomainAt(pos int, st *AlterDomainStmt) Stmt {
-	out := NewAlterDomainStmt(pos, st.Name, st.Action)
-	out.NewName, out.NewOwner = st.NewName, st.NewOwner
-	out.ConstraintName, out.NewConstraintName = st.ConstraintName, st.NewConstraintName
-	out.CheckExpr, out.CheckInValues = st.CheckExpr, st.CheckInValues
-	out.IfExists, out.DefaultExpr = st.IfExists, st.DefaultExpr
-	out.Schema = st.Schema
-	return out
+	out := *st
+	out.pos = pos
+	return &out
 }
 
 // altTypeAttrCmds records the comma-separated attribute subcommand list and
@@ -4171,64 +4233,6 @@ func altTypeRenameAttr(old, new_ string) alterTypeOp {
 	return func(a *AlterTypeStmt) { a.RenameAttrOld, a.RenameAttrNew = o, n }
 }
 
-// applyOfElements folds a typed table's element list onto the statement. A
-// typed table takes `col WITH OPTIONS ...` entries and TABLE CONSTRAINTS, and
-// nothing else — its columns come from the type — so this handles the
-// constraint kinds and leaves the column-definition ones to the ordinary
-// CREATE TABLE path. The field choices mirror that path exactly: a NAMED
-// primary key or unique goes to NamedConstraints, a named CHECK to
-// TableNamedChecks, and an anonymous CHECK to the parallel slices.
-func applyOfElements(ct *CreateTableStmt, v any) {
-	elems, _ := v.([]*tableElem)
-	for _, e := range elems {
-		if e == nil {
-			continue
-		}
-		// Independent ifs, not a switch: the CREATE TABLE element loop is a
-		// sequence too, and a NAMED primary key populates BOTH the named list
-		// and PrimaryKey.
-		if e.ofCol != nil {
-			ct.OfTypeColumnOptions = append(ct.OfTypeColumnOptions, *e.ofCol)
-		}
-		if e.pk != nil {
-			ct.PrimaryKey = e.pk
-		}
-		if e.namedPk != nil {
-			ct.NamedConstraints = append(ct.NamedConstraints, *e.namedPk)
-		}
-		if e.namedUq != nil {
-			ct.NamedConstraints = append(ct.NamedConstraints, *e.namedUq)
-		}
-		for _, u := range e.uq {
-			// The five unique lists are PARALLEL: every entry needs a slot in
-			// each of them.
-			def, initDef := false, false
-			if e.uqAttrs != nil {
-				def, initDef = e.uqAttrs.deferrable, e.uqAttrs.initiallyDeferred
-			}
-			ct.TableUniques = append(ct.TableUniques, u)
-			ct.TableUniqueIncludes = append(ct.TableUniqueIncludes, e.uqIncl)
-			ct.TableUniqueNullsNotDistinct = append(ct.TableUniqueNullsNotDistinct, e.uqNND)
-			ct.TableUniqueDeferrable = append(ct.TableUniqueDeferrable, def)
-			ct.TableUniqueInitiallyDeferred = append(ct.TableUniqueInitiallyDeferred, initDef)
-		}
-		if e.fkDef != nil {
-			ct.TableForeignKeys = append(ct.TableForeignKeys, *e.fkDef)
-		}
-		if e.check != "" {
-			if e.checkName != "" {
-				ct.TableNamedChecks = append(ct.TableNamedChecks,
-					PartitionCheckConstraint{Name: e.checkName, Expr: e.check, NoInherit: e.checkNoInh, NotEnforced: e.checkNotEnf})
-			} else {
-				ct.TableChecks = append(ct.TableChecks, e.check)
-				ct.TableCheckNoInherit = append(ct.TableCheckNoInherit, e.checkNoInh)
-				ct.TableCheckNotEnforced = append(ct.TableCheckNotEnforced, e.checkNotEnf)
-			}
-		}
-	}
-}
-
-
 // subscriptAfter marks a subscript whose base is a parenthesized expression
 // — the token just before its `[` is `)` — so `(a[1])[2]` stays two
 // separate subscripts while `a[1][2]` folds into one multi-index fetch
@@ -4298,7 +4302,11 @@ func castTo(l yyLexer, operand Expr, ct castType, extra []int64, pos, castPos in
 	if ct.schema == "" && !quoted {
 		name, args = floatNormalized(l, name, args)
 	}
-	rejectOneByteCharTypmod(l, quoted, ct.schema, name, args, pos)
+	if quoted || ct.schema != "" {
+		rejectTypeName(l, ct.schema, name, args, pos)
+	} else {
+		checkNumericTypmod(l, name, args, pos)
+	}
 	if !quoted && ct.schema == "" {
 		// Only the CHAR keyword is bpchar (gram.y CharacterWithoutLength);
 		// a qualified name — pg_catalog.char, pg_catalog."char" — is a
@@ -4324,8 +4332,8 @@ func partBoundValues(l yyLexer, exprs []Expr) []Expr {
 		if !ok || cr.Schema != "" || cr.Table != "" {
 			continue
 		}
-		isMax := strings.EqualFold(cr.Column, "maxvalue")
-		if !isMax && !strings.EqualFold(cr.Column, "minvalue") {
+		isMax := cr.Column == "maxvalue"
+		if !isMax && cr.Column != "minvalue" {
 			continue
 		}
 		if isQuotedIdentAt(l, cr.Pos()) {
@@ -4341,7 +4349,7 @@ func partBoundValues(l yyLexer, exprs []Expr) []Expr {
 // has no definition of its own, and merely an attribute of one when it does.
 func elemsDefineColumn(elems []*tableElem, name string) bool {
 	for _, e := range elems {
-		if e != nil && e.col != nil && strings.EqualFold(e.col.name, name) {
+		if e != nil && e.col != nil && e.col.name == name {
 			return true
 		}
 	}
@@ -4394,9 +4402,8 @@ func topLevelSelect(st Stmt) Stmt {
 	return st
 }
 
-// windowAt stamps an inline window specification with the OVER keyword's
-// offset, which is where select.go anchors it. opt_window_spec reduces before
-// OVER is on the stack, so the position has to be applied by the caller.
+// windowAt stamps a window specification with the offset of its parenthesis, which
+// opt_window_spec does not see.
 func windowAt(v any, pos int) *WindowDef {
 	wd, _ := v.(*WindowDef)
 	if wd != nil {
@@ -4453,4 +4460,33 @@ func mergeReindexOpts(a, b *reindexOpts) *reindexOpts {
 		out.tablespace = b.tablespace
 	}
 	return &out
+}
+
+// lockedRel is a name behind FOR UPDATE OF.
+func lockedRel(n qname) RangeVar {
+	last := len(n.parts) - 1
+	return RangeVar{pos: n.pos, Schema: strings.Join(n.parts[:last], "."), Name: n.parts[last]}
+}
+
+func asRangeVars(v any) []RangeVar {
+	rvs, _ := v.([]RangeVar)
+	return rvs
+}
+
+// isBareValues is the opposite of transformInsertStmt's isGeneralSelect.
+func isBareValues(s *SelectStmt) bool {
+	return s != nil && len(s.ValuesRows) > 0 && len(s.OrderBy) == 0 && s.Limit == nil && s.Offset == nil &&
+		len(s.Locking) == 0 && s.With == nil && s.SetOp == nil && s.SetOpOperand == nil
+}
+
+// box puts v behind a pointer. goyacc copies a whole yySymType at each step, which is the
+// sum of the members of %union in Go, so most structs and slices are pointers there.
+func box[T any](v T) *T { return &v }
+
+// val is what box got, or nothing for a production without an action.
+func val[T any](p *T) (v T) {
+	if p != nil {
+		v = *p
+	}
+	return v
 }

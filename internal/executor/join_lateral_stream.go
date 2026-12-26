@@ -84,7 +84,8 @@ type lateralJoinStream struct {
 	antiEmit  bool // ANTI: emit iff no inner tuple qualified
 
 	// keepRight is set for a foreign scan: opening it again without a Close is
-	// ExecReScanForeignScan, which keeps the wrapper's state.
+	// ExecReScanForeignScan, which keeps the wrapper's state. So is a Memoize,
+	// which keeps its cache.
 	keepRight bool
 
 	phase        int
@@ -98,9 +99,9 @@ type lateralJoinStream struct {
 	// and vice versa. Cleared when a new outer tuple arrives — that clearing is
 	// the whole point (a CTE whose body reads the outer row must recompute).
 	// A body that reads no outer value is not cached here at all: it lives in
-	// ctx.CTEStableCache, which this swap leaves alone (M0146-0049d2).
-	innerCTE map[string][]Row
-	savedCTE map[string][]Row
+	// ctx.startedCTEs, which this swap leaves alone (M0146-0049d2).
+	innerCTE cteCache
+	savedCTE cteCache
 
 	steps int
 }
@@ -117,6 +118,10 @@ type lateralJoinStream struct {
 // inner tuple qualified for ANTI.
 func (o *joinOp) openLateral(ctx *Context) error {
 	o.closeLateralStream()
+	if isMemoize(o.plan.Right) {
+		// Another run: a row further out can be another one.
+		_ = o.right.Close()
+	}
 	if o.plan.NullAware && (o.plan.Type == optimizer.JoinTypeSemi || o.plan.Type == optimizer.JoinTypeAnti) {
 		// Fail-closed: a null-aware anti join's "no inner NULL key anywhere"
 		// rule is a property of the whole inner stream, not of one outer
@@ -136,12 +141,20 @@ func (o *joinOp) openLateral(ctx *Context) error {
 		fillOuter: o.plan.Type == optimizer.JoinTypeLeft,
 		emitOuter: o.plan.Type == optimizer.JoinTypeSemi || o.plan.Type == optimizer.JoinTypeAnti,
 		antiEmit:  o.plan.Type == optimizer.JoinTypeAnti,
-		keepRight: scansForeignTable(o.plan.Right),
+		keepRight: scansForeignTable(o.plan.Right) || isMemoize(o.plan.Right),
 	}
-	if bindable, ok := o.right.(lateralBindable); ok {
+	if bindable, ok := asLateralBindable(o.right); ok {
 		m.bindable = bindable
 		m.outerSlot = SlotFromRow(o.left.Schema(), nil)
 		bindable.BindLateralOuter(m.outerSlot)
+	}
+	if !m.keepRight {
+		if o.latScans == nil {
+			o.latScans = appendForeignScans([]*optimizer.ForeignScan{}, o.plan.Right)
+		}
+		o.latForeign.end()
+		o.latForeign.begin(ctx, o.latScans)
+		keepHashTables(o.right, true)
 	}
 	o.latStream = m
 	return nil
@@ -211,6 +224,7 @@ func (m *lateralJoinStream) next() (Row, error) {
 
 // stepOuter pulls the next outer tuple and re-opens the right subtree under it.
 func (m *lateralJoinStream) stepOuter() (Row, bool, error) {
+	m.closeRight() // still open after the match of an InnerUnique join
 	slot, err := m.o.left.Next()
 	if err == EOF {
 		m.phase = latPhaseDone
@@ -234,6 +248,7 @@ func (m *lateralJoinStream) stepOuter() (Row, bool, error) {
 	m.outerMatched = false
 	// Per-outer-tuple CTE cache: a LATERAL CTE whose body reads the outer row
 	// must be re-materialised, not served from the previous tuple's result.
+	m.innerCTE.close(nil)
 	m.innerCTE = nil
 
 	m.bindOuter()
@@ -286,6 +301,11 @@ func (m *lateralJoinStream) stepInner() (Row, bool, error) {
 		return nil, false, nil
 	}
 	m.outerMatched = true
+	if m.o.plan.NoMatch {
+		m.closeRight()
+		m.phase = latPhaseOuter
+		return nil, false, nil
+	}
 	if m.emitOuter {
 		// Emit-once: a qualifying inner tuple ends this outer row's scan
 		// either way — SEMI emits the outer row, ANTI drops it. The
@@ -293,12 +313,24 @@ func (m *lateralJoinStream) stepInner() (Row, bool, error) {
 		// publishes the left schema, so the concatenated pair would be a
 		// wrong-width row (the fused nestedLoopIndexJoinOp's outerOnly
 		// slot is the same contract).
+		var marked Row
+		if marks := m.o.plan.InnerMarks(); len(marks) > 0 {
+			marked = rowWithMarks(m.outerRow, inner, marks)
+		}
 		m.closeRight()
 		m.phase = latPhaseOuter
 		if m.antiEmit {
 			return nil, false, nil
 		}
+		if marked != nil {
+			return marked, true, nil
+		}
 		return cloneRow(m.outerRow), true, nil
+	}
+	if m.o.plan.InnerUnique {
+		// single_match: the right side is closed when the next outer row comes,
+		// because the row may lie in its buffers.
+		m.phase = latPhaseOuter
 	}
 	if m.o.nlEmitBorrowed {
 		// The consumer is done with this row before the next stepInner

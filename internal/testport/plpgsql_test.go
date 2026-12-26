@@ -50,7 +50,7 @@ func TestPort_PLpgSQLCreateCallProcedure(t *testing.T) {
 	runSQL(t, c, `
 		CREATE PROCEDURE hello() LANGUAGE plpgsql AS $$
 		BEGIN
-			RETURN 1;
+			RETURN;
 		END $$
 	`)
 
@@ -71,7 +71,7 @@ func TestPort_PLpgSQLCreateCallProcedureWithArgs(t *testing.T) {
 	runSQL(t, c, `
 		CREATE PROCEDURE greet(name text) LANGUAGE plpgsql AS $$
 		BEGIN
-			RETURN 1;
+			RETURN;
 		END $$
 	`)
 
@@ -152,9 +152,9 @@ func TestPort_PLpgSQLProcedureWithOutParams(t *testing.T) {
 		END $$
 	`)
 
-	rows := runSQL(t, c, "CALL double_it(21)")
+	rows := runSQL(t, c, "CALL double_it(21, NULL)")
 	if len(rows) != 1 || len(rows[0]) != 1 || rows[0][0] != "42" {
-		t.Fatalf("CALL double_it(21) = %v, want [[42]]", rows)
+		t.Fatalf("CALL double_it(21, NULL) = %v, want [[42]]", rows)
 	}
 
 	runSQL(t, c, "DROP PROCEDURE double_it(int, int)")
@@ -168,12 +168,12 @@ func TestPort_PLpgSQLDuplicateAndMissingProcedure(t *testing.T) {
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
 
 	// Create once — should succeed.
-	runSQL(t, c, "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$")
+	runSQL(t, c, "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$")
 
 	// Duplicate — should fail.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err := c.Query(ctx, "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$")
+	_, err := c.Query(ctx, "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$")
 	if err == nil {
 		t.Fatal("expected duplicate CREATE to fail, but it succeeded")
 	}
@@ -259,7 +259,7 @@ func TestPort_PLpgSQLViaPsql(t *testing.T) {
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
 
 	// CREATE PROCEDURE and CALL via psql.
-	res := runPSQL(t, c, "-Atqc", "CREATE PROCEDURE greet(name text) LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$")
+	res := runPSQL(t, c, "-Atqc", "CREATE PROCEDURE greet(name text) LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$")
 	if res.ExitCode != 0 {
 		t.Fatalf("CREATE PROCEDURE via psql exit=%d stderr=%q", res.ExitCode, res.Stderr)
 	}
@@ -294,12 +294,12 @@ func TestPort_PLpgSQLViaPsql(t *testing.T) {
 		t.Fatalf("CREATE PROCEDURE (OUT) via psql exit=%d stderr=%q", res.ExitCode, res.Stderr)
 	}
 
-	res = runPSQL(t, c, "-Atqc", "CALL double_it(21)")
+	res = runPSQL(t, c, "-Atqc", "CALL double_it(21, NULL)")
 	if res.ExitCode != 0 {
 		t.Fatalf("CALL OUT via psql exit=%d stderr=%q", res.ExitCode, res.Stderr)
 	}
 	if strings.TrimSpace(res.Stdout) != "42" {
-		t.Fatalf("CALL double_it(21) via psql = %q, want 42", res.Stdout)
+		t.Fatalf("CALL double_it(21, NULL) via psql = %q, want 42", res.Stdout)
 	}
 }
 

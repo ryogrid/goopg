@@ -13,8 +13,8 @@ import (
 
 // TestEncodeHeapFreezePGRoundTripAndReplay checks the freeze half of the
 // composite xl_heap_prune: the record decodes back to the same frozen slots (via
-// the freeze plan's trailing offset array), and replay rewrites the tuple's xmin
-// to FrozenTransactionId.
+// the freeze plan's trailing offset array), and replay gives the tuple the
+// header fields of the plan and keeps its xmin.
 func TestEncodeHeapFreezePGRoundTripAndReplay(t *testing.T) {
 	rel := storage.RelFileNode{DBOid: 1, RelOid: 908, Fork: storage.MainFork}
 
@@ -46,7 +46,7 @@ func TestEncodeHeapFreezePGRoundTripAndReplay(t *testing.T) {
 	if len(gotR) != 0 || len(gotU) != 0 {
 		t.Fatalf("unexpected redirect/unused: %v / %v", gotR, gotU)
 	}
-	if !reflect.DeepEqual(gotF, frozen) {
+	if len(gotF) != 1 || !reflect.DeepEqual(gotF[0].Slots, frozen) {
 		t.Fatalf("frozen slots = %v, want %v", gotF, frozen)
 	}
 
@@ -67,7 +67,7 @@ func TestEncodeHeapFreezePGRoundTripAndReplay(t *testing.T) {
 	}
 	applyPGRecord(t, mgr, insFramed, 100)
 
-	frzFramed, err := EncodeHeapFreezePG(rel, 0, freezeTestPage(t, 1, nil), []uint16{1})
+	frzFramed, err := EncodeHeapFreezePG(rel, 0, freezeTestPage(t, 1, map[uint16]uint16{1: storage.HeapXminFrozen | storage.HeapXmaxInvalid}), []uint16{1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,8 +81,21 @@ func TestEncodeHeapFreezePGRoundTripAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if frozenTup.Header.Xmin != storage.FrozenTransactionID {
-		t.Fatalf("frozen t_xmin = %d, want FrozenTransactionID (%d)", frozenTup.Header.Xmin, storage.FrozenTransactionID)
+	if h := frozenTup.Header; h.Xmin != 42 || h.Infomask != storage.HeapXminFrozen|storage.HeapXmaxInvalid {
+		t.Fatalf("frozen tuple: xmin %d, infomask %#x", h.Xmin, h.Infomask)
+	}
+
+	// The columns of the tuple.
+	inplace, err := EncodeHeapInplacePG(rel, 0, 1, []byte("w"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyPGRecord(t, mgr, inplace, 300)
+	if err := mgr.ReadBlock(rel, 0, page); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := storage.PageGetHeapTuple(page, 1); err != nil || string(got.Data) != "w" || got.Header.Xmin != 42 {
+		t.Fatalf("after the in-place update: %+v, %v", got, err)
 	}
 }
 
@@ -191,7 +204,7 @@ func TestDecodeXLogHeapPruneLegacyFreezePlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(gotF, []uint16{4, 7}) {
+	if len(gotF) != 1 || !reflect.DeepEqual(gotF[0].Slots, []uint16{4, 7}) {
 		t.Fatalf("legacy frozen slots = %v, want [4 7]", gotF)
 	}
 }

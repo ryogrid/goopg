@@ -1,9 +1,13 @@
 package parser
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // parseTSObjectNameLoose parses a possibly schema-qualified `[schema.]name`
@@ -228,7 +232,7 @@ func (p *parser) parseCreate() (Stmt, error) {
 	// CREATE AGGREGATE name (sfunc=F, basetype=T, stype=S [, ...]) — validate basetype.
 	// M0097-regress.
 	case p.acceptIdentKeyword("aggregate"):
-		return p.parseCreateAggregateTail(t.Pos)
+		return p.parseCreateAggregateTail(t.Pos, orReplace)
 	// CREATE OPERATOR CLASS name FOR TYPE t USING hash AS … — register hash func. M0097-0027.
 	case p.acceptIdentKeyword("operator"):
 		if p.acceptIdentKeyword("class") {
@@ -274,112 +278,17 @@ func (p *parser) parseCreate() (Stmt, error) {
 			return nil, p.errAtCur("expected CONVERSION after DEFAULT")
 		}
 		return p.parseCreateConversionTail(t.Pos, true)
-	// CREATE TEXT SEARCH DICTIONARY|CONFIGURATION|PARSER|TEMPLATE name — parse name for compat registry. M0097-0071.
 	case p.acceptIdentKeyword("text"):
-		_ = p.acceptIdentKeyword("search") // consume "search"
-		var tsType string
-		switch {
-		case p.acceptIdentKeyword("dictionary"):
-			tsType = "text search dictionary"
-		case p.acceptIdentKeyword("configuration"):
-			tsType = "text search configuration"
-		case p.acceptIdentKeyword("parser"):
-			tsType = "text search parser"
-		case p.acceptIdentKeyword("template"):
-			tsType = "text search template"
+		if !p.acceptIdentKeyword("search") {
+			return nil, p.errSyntaxAtCur()
 		}
-		var tsName ObjectName
-		if tsType != "" {
-			tsName, _ = p.parseObjectName()
-		}
-		// CREATE TEXT SEARCH DICTIONARY name ( TEMPLATE = tmpl [, key = value, ...] )
-		// and CREATE TEXT SEARCH CONFIGURATION name ( PARSER = parser_name ) are
-		// the only TS object kinds whose option list is actually parsed (not
-		// just skipped) — they round-trip through pg_dump (pg_ts_dict →
-		// dumpTSDictionary, pg_ts_config → dumpTSConfig); PARSER/TEMPLATE stay
-		// parsed-and-discarded compat no-ops. DU-002 slices 437, 446.
-		var tmplName, parserName, copySourceName ObjectName
-		var dictOptions []TSDictOption
-		if (tsType == "text search dictionary" || tsType == "text search configuration") &&
-			p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-			p.advance() // consume '('
-			for {
-				c := p.cur()
-				if c.Kind == TokenEOF || (c.Kind == TokenSymbol && c.Value == ")") {
-					break
-				}
-				if c.Kind == TokenSymbol && c.Value == "," {
-					p.advance()
-					continue
-				}
-				if c.Kind != TokenIdent && c.Kind != TokenKeyword {
-					p.advance()
-					continue
-				}
-				key := strings.ToLower(c.Value)
-				p.advance()
-				if !((p.cur().Kind == TokenSymbol || p.cur().Kind == TokenOperator) && p.cur().Value == "=") {
-					continue
-				}
-				p.advance() // consume '='
-				if key == "template" {
-					if fn, ferr := p.parseTSObjectNameLoose(); ferr == nil {
-						tmplName = fn
-					}
-					continue
-				}
-				if key == "parser" {
-					if fn, ferr := p.parseTSObjectNameLoose(); ferr == nil {
-						parserName = fn
-					}
-					continue
-				}
-				if key == "copy" && tsType == "text search configuration" {
-					if fn, ferr := p.parseTSObjectNameLoose(); ferr == nil {
-						copySourceName = fn
-					}
-					continue
-				}
-				v := p.cur()
-				switch v.Kind {
-				case TokenIntLit, TokenNumericLit:
-					dictOptions = append(dictOptions, TSDictOption{Key: key, Value: v.Value, IsNumeric: true})
-					p.advance()
-				case TokenStringLit, TokenIdent, TokenKeyword:
-					dictOptions = append(dictOptions, TSDictOption{Key: key, Value: v.Value})
-					p.advance()
-				}
-			}
-			if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-				p.advance()
-			}
-		}
-		stmt, err := p.parseSkipToSemicolon(t.Pos)
-		if err != nil {
-			return nil, err
-		}
-		if ns, ok := stmt.(*CompatNoopStmt); ok && tsType != "" {
-			ns.Tag = "CREATE " + strings.ToUpper(tsType)
-			ns.ObjType = tsType
-			ns.ObjName = tsName
-			if tsType == "text search dictionary" {
-				ns.TSDictTemplate = tmplName
-				ns.TSDictOptions = dictOptions
-			}
-			if tsType == "text search configuration" {
-				ns.TSConfigParser = parserName
-				ns.TSConfigCopySource = copySourceName
-			}
-		}
-		return stmt, nil
+		return p.parseCreateTextSearch(t.Pos)
 	// CREATE STATISTICS [IF NOT EXISTS] name [(types)] ON ... FROM table. M0097-0023.
 	case p.acceptIdentKeyword("statistics"):
 		return p.parseCreateStatisticsTail(t.Pos)
-	// CREATE RULE name AS ON event TO table [WHERE cond] DO ... — accept as no-op.
-	// Rules are not implemented in goopg v0; CREATE RULE succeeds silently so that
-	// DROP RULE can track rule existence.
+	// Rules are stored, but the server does not apply them.
 	case p.acceptIdentKeyword("rule"):
-		return p.parseCreateRuleTail(t.Pos)
+		return p.parseCreateRuleTail(t.Pos, orReplace)
 	// CREATE POLICY name ON table [AS {PERMISSIVE|RESTRICTIVE}] [FOR cmd]
 	// [TO role[, ...]] [USING (expr)] [WITH CHECK (expr)] — records a
 	// row-security policy so it round-trips through pg_dump (pg_policy →
@@ -836,10 +745,32 @@ func (p *parser) parseAlterTablespaceTail(pos int) (Stmt, error) {
 
 // parseCastTypeName reads a (possibly schema-qualified, possibly multi-word)
 // type name in a CREATE/DROP CAST `(source AS target)` clause, stopping at the
-// AS keyword, a comma, or a closing/opening paren. CREATE CAST type names carry
-// no typmod, so the scan never has to balance parens. DU-002 slice 395.
+// AS keyword, a comma, or a closing paren.
 func (p *parser) parseCastTypeName() string {
-	return p.parseSimpleTypeName(KwAs)
+	name := p.parseSimpleTypeName(KwAs)
+	if name != "" && p.acceptSymbol("(") {
+		// A length or precision has no meaning for a cast.
+		for !p.acceptSymbol(")") && p.cur().Kind != TokenEOF {
+			p.advance()
+		}
+		if rest := p.parseSimpleTypeName(KwAs); rest != "" { // timestamp(3) with time zone
+			name += " " + rest
+		}
+	}
+	array := false
+	for name != "" && p.acceptSymbol("[") {
+		if p.cur().Kind == TokenIntLit {
+			p.advance()
+		}
+		if !p.acceptSymbol("]") {
+			return ""
+		}
+		array = true
+	}
+	if array {
+		name += "[]"
+	}
+	return name
 }
 
 // parseSimpleTypeName reads a (possibly schema-qualified, possibly multi-word)
@@ -852,7 +783,7 @@ func (p *parser) parseSimpleTypeName(stopKeywords ...Keyword) string {
 	var parts []string
 	for {
 		tok := p.cur()
-		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
+		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword && tok.Kind != TokenQuotedIdent {
 			break
 		}
 		// A stop keyword separates the type name from what follows (e.g. AS
@@ -869,11 +800,14 @@ func (p *parser) parseSimpleTypeName(stopKeywords ...Keyword) string {
 			break
 		}
 		word := tok.Value
+		if tok.Kind == TokenQuotedIdent && word == "char" {
+			word = `"char"` // not character
+		}
 		p.advance()
 		// schema-qualified: <schema>.<type>
 		if p.cur().Kind == TokenSymbol && p.cur().Value == "." {
 			p.advance()
-			if nt := p.cur(); nt.Kind == TokenIdent || nt.Kind == TokenKeyword {
+			if nt := p.cur(); nt.Kind == TokenIdent || nt.Kind == TokenKeyword || nt.Kind == TokenQuotedIdent {
 				word = word + "." + nt.Value
 				p.advance()
 			}
@@ -902,9 +836,13 @@ func (p *parser) parseCreateCastTail(pos int) (Stmt, error) {
 		return nil, p.errSyntaxAtCur()
 	}
 	source := p.parseCastTypeName()
-	_ = p.acceptKeyword(KwAs)
+	if source == "" || !p.acceptKeyword(KwAs) {
+		return nil, p.errSyntaxAtCur()
+	}
 	target := p.parseCastTypeName()
-	_ = p.acceptSymbol(")")
+	if target == "" || !p.acceptSymbol(")") {
+		return nil, p.errSyntaxAtCur()
+	}
 	ns.ArgTypes = []string{source, target}
 
 	// Coercion method. Default to binary so a malformed tail still produces a
@@ -929,6 +867,7 @@ func (p *parser) parseCreateCastTail(pos int) (Stmt, error) {
 				ns.CastFuncName = fn
 			}
 			if p.acceptSymbol("(") {
+				ns.CastFuncArgs = []string{}
 				for !(p.cur().Kind == TokenSymbol && p.cur().Value == ")") && p.cur().Kind != TokenEOF {
 					at := p.parseCastTypeName()
 					if at != "" {
@@ -1023,6 +962,7 @@ elements:
 		}
 		var args []string
 		if p.acceptSymbol("(") {
+			args = []string{}
 			for !(p.cur().Kind == TokenSymbol && p.cur().Value == ")") && p.cur().Kind != TokenEOF {
 				if at := p.parseCastTypeName(); at != "" {
 					args = append(args, at)
@@ -1053,8 +993,8 @@ elements:
 // parseCreateAggregateTail picks up after "CREATE AGGREGATE".  It parses just
 // enough of the aggregate definition to determine whether "basetype" is present.
 // Returns a CreateAggregateStmt that the executor validates. M0097-regress.
-func (p *parser) parseCreateAggregateTail(pos int) (Stmt, error) {
-	stmt := &CreateAggregateStmt{pos: pos}
+func (p *parser) parseCreateAggregateTail(pos int, replace bool) (Stmt, error) {
+	stmt := &CreateAggregateStmt{pos: pos, Replace: replace}
 	// Name.
 	name, err := p.parseObjectName()
 	if err != nil {
@@ -1076,57 +1016,13 @@ func (p *parser) parseCreateAggregateTail(pos int) (Stmt, error) {
 	// Peek ahead to detect which style.
 	isNewStyle := p.aggregateIsNewStyle()
 
-	if isNewStyle {
-		// New style: parse "(type1, type2, ...)" as arg types.
-		p.advance() // consume "("
-		var argTypes []string
-		isVariadic := false
-		for p.cur().Kind != TokenSymbol || p.cur().Value != ")" {
-			if p.cur().Kind == TokenEOF {
-				break
-			}
-			// Detect VARIADIC keyword in arg list.
-			if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwVariadic {
-				isVariadic = true
-				p.advance()
-				continue // skip parameter name following VARIADIC
-			}
-			// Skip parameter name (identifier before type).
-			// Pattern: "VARIADIC name type" — skip ident if followed by another ident/keyword.
-			if p.cur().Kind == TokenIdent || p.cur().Kind == TokenKeyword {
-				next := p.peek(1)
-				if (next.Kind == TokenIdent || next.Kind == TokenKeyword) && next.Value != ")" && next.Value != "," {
-					p.advance()
-					continue
-				}
-			}
-			// Collect type tokens until ',' or ')'.
-			tok := p.cur()
-			p.advance()
-			argTypes = append(argTypes, strings.ToLower(tok.Value))
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "," {
-				p.advance()
-			}
-		}
-		if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-			p.advance() // consume ")"
-		}
-		if len(argTypes) > 0 {
-			stmt.HasBaseType = true
-			stmt.BaseType = argTypes[0]
-			stmt.Variadic = isVariadic
-		}
-		// For zero-arg new-style: CREATE AGGREGATE name (*) (...)
-		// The arg list was just "*".
-		if len(argTypes) == 1 && argTypes[0] == "*" {
-			stmt.HasBaseType = true
-			stmt.BaseType = "*"
+	if stmt.NewStyle = isNewStyle; isNewStyle {
+		if stmt.Args, stmt.OrderedSet, stmt.NumDirect, err = p.parseAggregateArgs(); err != nil {
+			return nil, err
 		}
 		// Now parse the options block "(sfunc=F, stype=S, ...)".
-		if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-			if err := p.parseAggregateOptions(stmt); err != nil {
-				return nil, err
-			}
+		if err := p.parseAggregateOptions(stmt); err != nil {
+			return nil, err
 		}
 	} else {
 		// Old style: parse "(basetype=T, sfunc=F, stype=S, ...)".
@@ -1135,6 +1031,120 @@ func (p *parser) parseCreateAggregateTail(pos int) (Stmt, error) {
 		}
 	}
 	return stmt, nil
+}
+
+// parseAlterAggregate reads what follows ALTER AGGREGATE.
+func (p *parser) parseAlterAggregate(pos int) (Stmt, error) {
+	name, err := p.parseObjectName()
+	if err != nil {
+		return nil, err
+	}
+	stmt := &AlterFunctionStmt{pos: pos, Name: name, IsAggregate: true}
+	if stmt.Args, _, _, err = p.parseAggregateArgs(); err != nil {
+		return nil, err
+	}
+	switch {
+	case p.acceptIdentKeyword("rename") && p.acceptKeyword(KwTo):
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.RenameTo = identText(tok)
+	case p.acceptIdentKeyword("owner") && p.acceptKeyword(KwTo):
+		if p.acceptIdentKeyword("current_user") || p.acceptIdentKeyword("session_user") || p.acceptIdentKeyword("current_role") {
+			stmt.NewOwner = "current_user"
+			break
+		}
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.NewOwner = identText(tok)
+	case p.acceptKeyword(KwSet) && p.acceptIdentKeyword("schema"):
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.NewSchema = identText(tok)
+	default:
+		return nil, p.errSyntaxAtCur()
+	}
+	return stmt, nil
+}
+
+// parseAggregateArgs is aggr_args. The list is empty for the star. direct counts
+// the arguments before ORDER BY.
+func (p *parser) parseAggregateArgs() (args []FunctionArg, orderedSet bool, direct int, err error) {
+	if !p.acceptSymbol("(") {
+		return nil, false, 0, p.errSyntaxAtCur()
+	}
+	args = []FunctionArg{}
+	if p.cur().Value == "*" && p.cur().Kind != TokenQuotedIdent {
+		p.advance()
+		if !p.acceptSymbol(")") {
+			return nil, false, 0, p.errSyntaxAtCur()
+		}
+		return args, false, 0, nil
+	}
+	for {
+		if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwOrder {
+			p.advance()
+			if orderedSet || !p.acceptKeyword(KwBy) {
+				return nil, false, 0, p.errSyntaxAtCur()
+			}
+			orderedSet, direct = true, len(args)
+		}
+		if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
+			return nil, false, 0, p.errSyntaxAtCur()
+		}
+		arg, err := p.parseFunctionArg()
+		if err != nil {
+			return nil, false, 0, err
+		}
+		args = append(args, arg)
+		switch {
+		case p.acceptSymbol(","), p.cur().Kind == TokenKeyword && p.cur().Keyword == KwOrder:
+		case p.acceptSymbol(")"):
+			if orderedSet {
+				all, serr := joinOrderedSetArgs(args[:direct], args[direct:])
+				if serr != nil {
+					return nil, false, 0, serr
+				}
+				args = all
+			}
+			return args, orderedSet, direct, nil
+		default:
+			return nil, false, 0, p.errSyntaxAtCur()
+		}
+	}
+}
+
+// hasLengthOne says that a type written without a length means length 1: the
+// keywords CHARACTER and BIT (CharacterWithoutLength, BitWithoutLength).
+func hasLengthOne(name string) bool {
+	return strings.EqualFold(name, "char") || strings.EqualFold(name, "character") || strings.EqualFold(name, "bit")
+}
+
+// joinOrderedSetArgs is makeOrderedSetArgs.
+func joinOrderedSetArgs(direct, ordered []FunctionArg) ([]FunctionArg, *SyntaxError) {
+	if n := len(direct); n > 0 && direct[n-1].Mode == FuncArgVariadic {
+		a, b := direct[n-1].Type, ordered[0].Type
+		if len(ordered) != 1 || ordered[0].Mode != FuncArgVariadic || a.Schema != b.Schema || a.Name != b.Name || a.IsArray != b.IsArray {
+			return nil, &SyntaxError{Pos: b.pos, Raw: true, Code: "0A000", Message: "an ordered-set aggregate with a VARIADIC direct argument must have one VARIADIC aggregated argument of the same data type"}
+		}
+		return direct, nil
+	}
+	return append(slices.Clone(direct), ordered...), nil
+}
+
+// aggregateType is the def_arg of BASETYPE or STYPE.
+func (p *parser) aggregateType() (ColumnType, error) {
+	t := p.cur()
+	if t.Kind == TokenStringLit || t.Kind == TokenKeyword && strings.EqualFold(t.Value, "any") {
+		p.advance()
+		return ColumnType{pos: t.Pos, Name: strings.ToLower(t.Value)}, nil
+	}
+	return p.parseColumnType()
 }
 
 // aggregateIsNewStyle peeks ahead to determine if the current '(' block is
@@ -1163,83 +1173,175 @@ func (p *parser) aggregateIsNewStyle() bool {
 // parseAggregateOptions parses the "(key=value, ...)" option list for a
 // CREATE AGGREGATE statement, consuming the enclosing parentheses.
 func (p *parser) parseAggregateOptions(stmt *CreateAggregateStmt) error {
-	if p.cur().Kind != TokenSymbol || p.cur().Value != "(" {
+	if !p.acceptSymbol("(") {
 		return p.errSyntaxAtCur()
 	}
-	p.advance() // consume "("
-	for p.cur().Kind != TokenSymbol || p.cur().Value != ")" {
-		if p.cur().Kind == TokenEOF {
-			break
+	for {
+		tok := p.cur()
+		if tok.Kind != TokenIdent && tok.Kind != TokenQuotedIdent && tok.Kind != TokenKeyword {
+			return p.errSyntaxAtCur()
 		}
-		// Parse key = value pair.
-		keyTok := p.cur()
 		p.advance()
-		// "=" is TokenOperator in goopg's lexer (not TokenSymbol).
-		if p.cur().Kind == TokenOperator && p.cur().Value == "=" {
-			p.advance() // consume "="
-			valTok := p.cur()
-			if valTok.Kind != TokenEOF {
-				p.advance()
-			}
-			key := strings.ToLower(keyTok.Value)
-			// valStr is the raw value; for string literals the lexer stores
-			// the literal without surrounding quotes already.
-			valStr := valTok.Value
-			switch key {
-			case "basetype":
-				stmt.HasBaseType = true
-				stmt.BaseType = strings.ToLower(valStr)
-			case "stype", "stype1":
-				stmt.SType = strings.ToLower(valStr)
-			case "sfunc", "sfunc1":
-				stmt.SFunc = strings.ToLower(valStr)
-			case "finalfunc":
-				stmt.FinalFunc = strings.ToLower(valStr)
-			case "initcond", "initcond1":
-				stmt.InitCond = valStr
-			case "combinefunc":
-				stmt.CombineFunc = strings.ToLower(valStr)
-			case "finalfunc_modify":
-				stmt.FinalFuncModify = strings.ToLower(valStr)
-			case "parallel":
-				stmt.Parallel = strings.ToLower(valStr)
-			case "serialfunc":
-				stmt.SerialFunc = strings.ToLower(valStr)
-			// Accepted but ignored options.
-			case "sspace", "deserialfunc",
-				"mstype", "msfunc", "minvfunc", "mfinalfunc", "minitcond",
-				"sortop", "hypothetical", "mspace":
-				// ignore
-			}
-			// If the value token is followed by '(', skip the arg list
-			// (e.g. COMBINEFUNC = balkifnull(int8, int8)). M0097-0035.
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				depth := 1
-				p.advance() // consume "("
-				for depth > 0 && p.cur().Kind != TokenEOF {
-					if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-						depth++
-					} else if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-						depth--
-					}
-					if depth > 0 {
-						p.advance()
-					}
-				}
-				if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-					p.advance() // consume final ")"
-				}
-			}
+		key := identText(tok)
+		if tok.Kind == TokenKeyword {
+			key = strings.ToLower(tok.Value)
 		}
-		// Skip optional comma.
-		if p.cur().Kind == TokenSymbol && p.cur().Value == "," {
+		value := ""
+		var typ *ColumnType
+		given := p.cur().Kind == TokenOperator && p.cur().Value == "="
+		valueTok := p.peek(1)
+		if given {
 			p.advance()
+			var err error
+			if key == "basetype" || key == "stype" || key == "stype1" || key == "mstype" {
+				var t ColumnType
+				t, err = p.aggregateType()
+				typ = &t
+			} else if key == "sortop" {
+				var op ObjectName
+				op, err = p.parseOperatorRefName()
+				stmt.SortOp = &OperatorName{Schema: op.Schema, Name: op.Name}
+			} else {
+				value, err = p.aggregateOptionValue()
+			}
+			if err != nil {
+				return err
+			}
+		}
+		fail := func(message string) error {
+			return &SyntaxError{Pos: -1, Raw: true, Message: message}
+		}
+		boolean := func() (bool, error) { // defGetBoolean
+			switch strings.ToLower(value) {
+			case "true", "on", "1":
+				return true, nil
+			case "false", "off", "0":
+				return false, nil
+			}
+			if !given {
+				return true, nil
+			}
+			return false, fail(key + " requires a Boolean value")
+		}
+		integer := func() (int64, error) {
+			n, err := strconv.ParseInt(value, 10, 32)
+			if err != nil || valueTok.Kind == TokenStringLit {
+				return 0, fail(key + " requires an integer value")
+			}
+			return n, nil
+		}
+		modify := func() (string, error) { // extractModify
+			if !slices.Contains([]string{"read_only", "shareable", "read_write"}, value) {
+				return "", fail("parameter \"" + key + "\" must be READ_ONLY, SHAREABLE, or READ_WRITE")
+			}
+			return value, nil
+		}
+		var err error
+		switch key {
+		case "basetype":
+			if typ == nil {
+				return p.errSyntaxAtCur()
+			}
+			if stmt.BaseType = typ; stmt.NewStyle {
+				break // an error later
+			}
+			if stmt.Args = []FunctionArg{}; typ.Name != "any" {
+				stmt.Args = append(stmt.Args, FunctionArg{pos: typ.pos, Type: *typ})
+			}
+		case "stype", "stype1":
+			stmt.SType = typ
+		case "sfunc", "sfunc1":
+			stmt.SFunc = value
+		case "finalfunc":
+			stmt.FinalFunc = value
+		case "initcond", "initcond1":
+			stmt.InitCond = &value
+		case "combinefunc":
+			stmt.CombineFunc = value
+		case "finalfunc_modify":
+			stmt.FinalFuncModify, err = modify()
+		case "parallel":
+			if stmt.Parallel = value; !slices.Contains([]string{"safe", "restricted", "unsafe"}, value) {
+				err = fail("parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE")
+			}
+		case "serialfunc":
+			stmt.SerialFunc = value
+		case "hypothetical":
+			stmt.Hypothetical, err = boolean()
+		case "deserialfunc":
+			stmt.DeserialFunc = value
+		case "finalfunc_extra":
+			stmt.FinalFuncExtra, err = boolean()
+		case "sspace":
+			stmt.SSpace, err = integer()
+		case "sortop":
+			if !given {
+				err = p.errSyntaxAtCur()
+			}
+		case "mstype":
+			stmt.Moving.SType = typ
+		case "msfunc":
+			stmt.Moving.SFunc = value
+		case "minvfunc":
+			stmt.Moving.InvFunc = value
+		case "mfinalfunc":
+			stmt.Moving.FinalFunc = value
+		case "mfinalfunc_extra":
+			stmt.Moving.FinalFuncExtra, err = boolean()
+		case "mfinalfunc_modify":
+			stmt.Moving.FinalFuncModify, err = modify()
+		case "minitcond":
+			stmt.Moving.InitCond = &value
+		case "msspace":
+			stmt.Moving.SSpace, err = integer()
+		default:
+			stmt.Unknown = append(stmt.Unknown, key)
+		}
+		if err != nil {
+			return err
+		}
+		switch {
+		case p.acceptSymbol(","):
+		case p.acceptSymbol(")"):
+			return nil
+		default:
+			return p.errSyntaxAtCur()
 		}
 	}
-	if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-		p.advance() // consume ")"
+}
+
+// aggregateOptionValue is the def_arg of an option that is not a type: a name, a
+// string or a number.
+func (p *parser) aggregateOptionValue() (string, error) {
+	sign := ""
+	if t := p.cur(); t.Kind == TokenOperator && (t.Value == "-" || t.Value == "+") {
+		if p.advance(); t.Value == "-" {
+			sign = "-"
+		}
+		return sign + p.advance().Value, nil
 	}
-	return nil
+	if t := p.cur(); t.Kind == TokenSymbol || t.Kind == TokenEOF {
+		return "", p.errSyntaxAtCur()
+	}
+	value := p.cur().Value
+	p.advance()
+	for p.acceptSymbol(".") { // a name with a schema
+		value += "." + p.cur().Value
+		p.advance()
+	}
+	if p.acceptSymbol("(") { // COMBINEFUNC = f(int8, int8)
+		for depth := 1; depth > 0; p.advance() {
+			switch t := p.cur(); {
+			case t.Kind == TokenEOF:
+				return "", p.errSyntaxAtCur()
+			case t.Kind == TokenSymbol && t.Value == "(":
+				depth++
+			case t.Kind == TokenSymbol && t.Value == ")":
+				depth--
+			}
+		}
+	}
+	return value, nil
 }
 
 // parseCreateOpFamilyTail picks up after "CREATE OPERATOR FAMILY". Grammar:
@@ -1302,8 +1404,7 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 	} else {
 		return parseSkipToSemicolonHelper(p, stmt)
 	}
-	typeObj, _ := p.parseTypeNameAfterCast()
-	stmt.ForType = strings.ToLower(typeObj.String())
+	stmt.ForType = p.operatorArgType()
 	// USING method (USING is a reserved keyword).
 	if !p.acceptKeyword(KwUsing) {
 		return parseSkipToSemicolonHelper(p, stmt)
@@ -1339,8 +1440,7 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 		isStorage := tok.Kind == TokenIdent && strings.EqualFold(tok.Value, "storage")
 		if isStorage {
 			p.advance() // consume "storage"
-			storageType, _ := p.parseTypeNameAfterCast()
-			stmt.StorageType = strings.ToLower(storageType.String())
+			stmt.StorageType = p.operatorArgType()
 		} else if isOperator {
 			p.advance() // consume "operator"
 			strategyNum := 0
@@ -1359,15 +1459,8 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 			// types — resolved from the operator itself at exec time) OR
 			// OPERATOR num operator_with_argtypes opclass_purpose, where
 			// operator_with_argtypes appends an explicit (lefttype, righttype).
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				p.advance()
-				lt, _ := p.parseTypeNameAfterCast()
-				member.LeftType = strings.ToLower(lt.String())
-				if p.acceptSymbol(",") {
-					rt, _ := p.parseTypeNameAfterCast()
-					member.RightType = strings.ToLower(rt.String())
-				}
-				p.acceptSymbol(")")
+			if err := p.opClassMemberTypes(&member); err != nil {
+				return nil, err
 			}
 			// opclass_purpose: FOR SEARCH | FOR ORDER BY any_name | empty.
 			// "search" after FOR is not in goopg's keyword map (ORDER/BY ARE
@@ -1403,15 +1496,8 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 			// which follows the name); FUNCTION num function_with_argtypes
 			// (no leading parens) leaves both unspecified — resolved from
 			// the function's own signature at exec time.
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				p.advance()
-				lt, _ := p.parseTypeNameAfterCast()
-				member.LeftType = strings.ToLower(lt.String())
-				if p.acceptSymbol(",") {
-					rt, _ := p.parseTypeNameAfterCast()
-					member.RightType = strings.ToLower(rt.String())
-				}
-				p.acceptSymbol(")")
+			if err := p.opClassMemberTypes(&member); err != nil {
+				return nil, err
 			}
 			funcName, err := p.parseObjectName()
 			if err != nil {
@@ -1419,10 +1505,7 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 			}
 			member.Schema = funcName.Schema
 			member.Name = funcName.Name
-			// Skip the function's own argument-type list.
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				p.skipBalancedParens()
-			}
+			member.ArgTypes = p.parseOpClassFuncArgs()
 			// FUNCTION 2 is the hash extended support function.
 			if supportNum == 2 {
 				stmt.HashFuncName = strings.ToLower(funcName.String())
@@ -1436,6 +1519,77 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 		}
 	}
 	return stmt, nil
+}
+
+// opClassMemberTypes reads the optional (lefttype [, righttype]) of a member.
+func (p *parser) opClassMemberTypes(m *OpClassMember) error {
+	if !p.acceptSymbol("(") {
+		return nil
+	}
+	m.HasExplicitArgTypes = true
+	if m.LeftType = p.operatorArgType(); m.LeftType == "" {
+		return p.errSyntaxAtCur()
+	}
+	if p.acceptSymbol(",") {
+		if m.RightType = p.operatorArgType(); m.RightType == "" {
+			return p.errSyntaxAtCur()
+		}
+	}
+	if !p.acceptSymbol(")") {
+		return p.errSyntaxAtCur()
+	}
+	return nil
+}
+
+// parseOpClassFuncArgs reads the argument types of a support function, nil if
+// there is no list.
+func (p *parser) parseOpClassFuncArgs() []string {
+	if !p.acceptSymbol("(") {
+		return nil
+	}
+	args := []string{}
+	for !p.acceptSymbol(")") {
+		t := p.operatorArgType()
+		if t == "" {
+			return args
+		}
+		args = append(args, t)
+		p.acceptSymbol(",")
+	}
+	return args
+}
+
+// parseAlterOpClassTail reads what follows ALTER OPERATOR CLASS or FAMILY name
+// USING method.
+func (p *parser) parseAlterOpClassTail(s *AlterOpClassStmt) (Stmt, error) {
+	var into *string
+	switch {
+	case p.acceptIdentKeyword("rename"):
+		into = &s.NewName
+	case p.acceptIdentKeyword("owner"):
+		into = &s.NewOwner
+	case p.acceptKeyword(KwSet):
+		if !p.acceptIdentKeyword("schema") {
+			return nil, p.errAtCur("expected SCHEMA")
+		}
+	default:
+		return nil, p.errAtCur("expected RENAME, OWNER or SET SCHEMA")
+	}
+	if into == nil {
+		into = &s.NewSchema
+	} else if _, err := p.expectKeyword(KwTo); err != nil {
+		return nil, err
+	}
+	if into == &s.NewOwner && (p.acceptIdentKeyword("current_user") || p.acceptIdentKeyword("session_user") || p.acceptIdentKeyword("current_role")) {
+		s.NewOwner = "current_user"
+		return s, nil
+	}
+	tok, err := p.parseIdent()
+	if err != nil {
+		return nil, err
+	}
+	*into = identText(tok)
+	return s, nil
 }
 
 // parseAlterOpFamilyTail picks up after "ALTER OPERATOR FAMILY". Grammar
@@ -1452,8 +1606,8 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 // form is modeled as AlterOpFamilyDropStmt: its opclass_drop production
 // (gram.y) is narrower than opclass_item — a mandatory Iconst strategy/
 // support number and a mandatory parenthesized type list, no operator/
-// function name. Any other tail (RENAME TO, OWNER TO, SET SCHEMA, or any
-// unrecognized form) keeps the pre-existing *AlterTableStmt no-op stub.
+// function name. Any other tail (RENAME TO, OWNER TO, SET SCHEMA, or see
+// AlterOpClassStmt) goes to parseAlterOpClassTail.
 // DU-002 (M0119-0004).
 func (p *parser) parseAlterOpFamilyTail(pos int) (Stmt, error) {
 	noop := func() (Stmt, error) {
@@ -1475,8 +1629,7 @@ func (p *parser) parseAlterOpFamilyTail(pos int) (Stmt, error) {
 		return p.parseAlterOpFamilyDropTail(pos, name, method)
 	}
 	if !p.acceptKeyword(KwAdd) {
-		// RENAME TO / OWNER TO / SET SCHEMA / any unrecognized tail — noop.
-		return noop()
+		return p.parseAlterOpClassTail(&AlterOpClassStmt{pos: pos, Kind: "operator family", Name: name, Method: method})
 	}
 	stmt := &AlterOpFamilyAddStmt{pos: pos, Schema: name.Schema, Name: name.Name, Method: method}
 	for {
@@ -1501,16 +1654,8 @@ func (p *parser) parseAlterOpFamilyTail(pos int) (Stmt, error) {
 				return parseSkipToSemicolonHelper(p, stmt)
 			}
 			member := OpClassMember{Number: strategyNum, Schema: opRef.Schema, Name: opRef.Name}
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				p.advance()
-				lt, _ := p.parseTypeNameAfterCast()
-				member.LeftType = strings.ToLower(lt.String())
-				if p.acceptSymbol(",") {
-					rt, _ := p.parseTypeNameAfterCast()
-					member.RightType = strings.ToLower(rt.String())
-				}
-				p.acceptSymbol(")")
-				member.HasExplicitArgTypes = true
+			if err := p.opClassMemberTypes(&member); err != nil {
+				return nil, err
 			}
 			// opclass_purpose: FOR SEARCH | FOR ORDER BY any_name | empty.
 			if p.acceptKeyword(KwFor) {
@@ -1534,15 +1679,8 @@ func (p *parser) parseAlterOpFamilyTail(pos int) (Stmt, error) {
 				p.advance()
 			}
 			member := OpClassMember{IsFunction: true, Number: supportNum}
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				p.advance()
-				lt, _ := p.parseTypeNameAfterCast()
-				member.LeftType = strings.ToLower(lt.String())
-				if p.acceptSymbol(",") {
-					rt, _ := p.parseTypeNameAfterCast()
-					member.RightType = strings.ToLower(rt.String())
-				}
-				p.acceptSymbol(")")
+			if err := p.opClassMemberTypes(&member); err != nil {
+				return nil, err
 			}
 			funcName, ferr := p.parseObjectName()
 			if ferr != nil {
@@ -1550,10 +1688,7 @@ func (p *parser) parseAlterOpFamilyTail(pos int) (Stmt, error) {
 			}
 			member.Schema = funcName.Schema
 			member.Name = funcName.Name
-			// Skip the function's own argument-type list.
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				p.skipBalancedParens()
-			}
+			member.ArgTypes = p.parseOpClassFuncArgs()
 			stmt.Members = append(stmt.Members, member)
 		} else {
 			// STORAGE (rejected by AlterOpFamilyAdd itself) or any unexpected
@@ -1592,24 +1727,13 @@ func (p *parser) parseAlterOpFamilyDropTail(pos int, name ObjectName, method str
 			member.Number, _ = strconv.Atoi(p.cur().Value)
 			p.advance()
 		}
-		if !p.acceptSymbol("(") {
+		if t := p.cur(); t.Kind != TokenSymbol || t.Value != "(" {
 			return parseSkipToSemicolonHelper(p, stmt)
 		}
-		lt, lterr := p.parseTypeNameAfterCast()
-		if lterr != nil {
-			return parseSkipToSemicolonHelper(p, stmt)
+		if err := p.opClassMemberTypes(&member); err != nil {
+			return nil, err
 		}
-		member.LeftType = strings.ToLower(lt.String())
-		member.RightType = member.LeftType // opclass_drop defaults righttype = lefttype (processTypesSpec)
-		if p.acceptSymbol(",") {
-			rt, rterr := p.parseTypeNameAfterCast()
-			if rterr != nil {
-				return parseSkipToSemicolonHelper(p, stmt)
-			}
-			member.RightType = strings.ToLower(rt.String())
-		}
-		p.acceptSymbol(")")
-		member.HasExplicitArgTypes = true
+		member.RightType = cmp.Or(member.RightType, member.LeftType) // processTypesSpec
 		stmt.Members = append(stmt.Members, member)
 		if !p.acceptSymbol(",") {
 			break
@@ -1638,145 +1762,126 @@ func parseSkipToSemicolonHelper(p *parser, stmt Stmt) (Stmt, error) {
 // ignored (e.g. CREATE OPERATOR, CREATE CAST). M0097-0027. Previously returned
 // DoStmt which failed with "DO block language not supported" and aborted
 // any enclosing transaction; CompatNoopStmt avoids that. M0097-0065.
-// parseCreateRuleTail parses a CREATE RULE statement as a no-op.
-// Rules are not implemented in goopg v0 but CREATE RULE must parse
-// successfully so that DROP RULE can track the existence of created rules.
-// The CREATE RULE syntax can have nested parens in the DO clause, so we
-// use depth tracking rather than a simple scan to semicolon.
-func (p *parser) parseCreateRuleTail(pos int) (Stmt, error) {
-	// Extract rule name (first token after RULE keyword).
-	ns := &CompatNoopStmt{pos: pos, Tag: "CREATE RULE", ObjType: "rule"}
-	if tok := p.cur(); tok.Kind == TokenIdent || tok.Kind == TokenKeyword {
-		ns.ObjName = ObjectName{Name: tok.Value}
-		p.advance()
+// parseCreateRuleTail parses a CREATE RULE statement after the word RULE
+// (RuleStmt, gram.y).
+func (p *parser) parseCreateRuleTail(pos int, orReplace bool) (Stmt, error) {
+	s := &CreateRuleStmt{pos: pos, Replace: orReplace}
+	name, err := p.parseIdent()
+	if err != nil {
+		return nil, err
 	}
-	// Scan for "ON <event>", "TO <tablename>" and detect the rule kind (DO ALSO,
-	// DO INSTEAD NOTHING, multi-statement, conditional, or utility action).
-	// M0097-0140.
-	depth := 0
-	seenDo := false      // passed DO keyword at depth 0
-	seenInstead := false // passed INSTEAD keyword at depth 0 after DO
-	seenAlso := false    // DO ALSO detected
-	hasWhere := false    // WHERE clause present before DO
-	gotKind := false     // rule kind already determined
-	event := ""          // ON <event> captured before TO (DU-002 slice 324)
-	isNothing := false   // a NOTHING action was seen at depth 0 after DO
-	hasAction := false   // a non-NOTHING action token was seen after DO
-	var qual Expr        // WHERE qualification captured before DO (DU-002 slice 359)
+	s.Name = identText(name)
+	if _, err := p.expectKeyword(KwAs); err != nil {
+		return nil, err
+	}
+	if _, err := p.expectKeyword(KwOn); err != nil {
+		return nil, err
+	}
+	switch s.Event = strings.ToUpper(p.cur().Value); s.Event {
+	case "SELECT", "INSERT", "UPDATE", "DELETE":
+		p.advance()
+	default:
+		return nil, p.errSyntaxAtCur()
+	}
+	if _, err := p.expectKeyword(KwTo); err != nil {
+		return nil, err
+	}
+	if s.Table, err = p.parseObjectName(); err != nil {
+		return nil, err
+	}
+	if p.acceptKeyword(KwWhere) {
+		if s.Qual, err = p.parseExpr(); err != nil {
+			return nil, err
+		}
+	}
+	if !p.acceptKeyword(KwDo) {
+		return nil, p.errSyntaxAtCur()
+	}
+	if p.acceptIdentKeyword("instead") {
+		s.Instead = true
+	} else {
+		p.acceptIdentKeyword("also")
+	}
+	if p.acceptKeyword(KwNothing) {
+		return s, nil
+	}
+	start := p.cur().Pos
+	actions, err := p.parseRuleActions()
+	if err != nil {
+		return nil, err
+	}
+	if len(actions) > 0 {
+		s.Action = p.captureSrcSpan(start, p.cur())
+	}
+	return s, nil
+}
 
-	for {
-		tok := p.cur()
-		if tok.Kind == TokenEOF {
+// RuleActions parses CreateRuleStmt.Action.
+func RuleActions(action string) ([]Stmt, error) {
+	if action == "" {
+		return nil, nil
+	}
+	toks, err := Lex(action)
+	if err != nil {
+		return nil, err
+	}
+	p := &parser{tokens: toks, src: action}
+	return p.parseRuleActions()
+}
+
+func (p *parser) parseRuleActions() ([]Stmt, error) {
+	if !p.acceptSymbol("(") {
+		action, err := p.parseRuleAction()
+		if err != nil {
+			return nil, err
+		}
+		return []Stmt{action}, nil
+	}
+	var actions []Stmt
+	for !p.acceptSymbol(")") {
+		if p.acceptSymbol(";") {
+			continue // RuleActionStmtOrEmpty
+		}
+		action, err := p.parseRuleAction()
+		if err != nil {
+			return nil, err
+		}
+		actions = append(actions, action)
+	}
+	return actions, nil
+}
+
+// parseRuleAction parses one RuleActionStmt, up to a semicolon, a parenthesis
+// that closes the list or the end of the input.
+func (p *parser) parseRuleAction() (Stmt, error) {
+	first := p.cur()
+	for depth := 0; p.cur().Kind != TokenEOF; p.advance() {
+		if p.cur().Kind != TokenSymbol {
+			continue
+		}
+		sym := p.cur().Value
+		if depth == 0 && (sym == ";" || sym == ")") {
 			break
 		}
-		if tok.Kind == TokenSymbol && tok.Value == ";" && depth == 0 {
-			break
+		switch sym {
+		case "(", "[":
+			depth++
+		case ")", "]":
+			depth--
 		}
-		if tok.Kind == TokenSymbol {
-			switch tok.Value {
-			case "(", "[":
-				if depth == 0 && seenInstead && !gotKind {
-					ns.RuleKind = "multi-statement DO INSTEAD"
-					gotKind = true
-				}
-				if depth == 0 && seenDo {
-					hasAction = true
-				}
-				depth++
-				p.advance()
-				continue
-			case ")", "]":
-				if depth > 0 {
-					depth--
-				}
-			}
-		}
-		if depth == 0 {
-			kw := strings.ToUpper(tok.Value)
-			switch {
-			case kw == "ON" && event == "" && !seenDo && ns.TableName.Name == "":
-				p.advance()
-				if ev := p.cur(); ev.Kind == TokenKeyword || ev.Kind == TokenIdent {
-					event = strings.ToUpper(ev.Value)
-					p.advance()
-				}
-				continue
-			case kw == "TO" && ns.TableName.Name == "" && !seenDo:
-				p.advance()
-				tname, _ := p.parseObjectName()
-				ns.TableName = tname
-				continue
-			case kw == "WHERE" && !seenDo:
-				hasWhere = true
-				// DU-002 slice 359: capture the WHERE qualification as a real
-				// expression AST so a conditional DO INSTEAD NOTHING rule can
-				// round-trip through pg_get_ruledef. Parse the a_expr directly
-				// rather than letting the flat token scan discard it; parseExpr
-				// consumes the whole balanced expression (including any parens) and
-				// leaves us positioned at DO, so skip the trailing p.advance().
-				p.advance() // consume WHERE
-				q, err := p.parseExpr()
-				if err != nil {
-					return nil, err
-				}
-				qual = q
-				continue
-			case kw == "DO" && !seenDo:
-				seenDo = true
-			case seenDo && !seenInstead && !seenAlso && kw == "INSTEAD":
-				seenInstead = true
-			case seenDo && !seenInstead && !seenAlso && kw == "ALSO":
-				ns.RuleKind = "DO ALSO"
-				seenAlso = true
-				gotKind = true
-			case seenDo && kw == "NOTHING":
-				isNothing = true
-				if seenInstead && !gotKind {
-					ns.RuleKind = "DO INSTEAD NOTHING"
-					gotKind = true
-				}
-			case seenInstead && !gotKind && kw == "NOTIFY":
-				ns.RuleKind = "utility"
-				gotKind = true
-				hasAction = true
-			case seenInstead && !gotKind:
-				// First meaningful token after INSTEAD: not NOTHING, not (, not NOTIFY.
-				if hasWhere {
-					ns.RuleKind = "conditional DO INSTEAD"
-				} else {
-					ns.RuleKind = "DO INSTEAD"
-				}
-				gotKind = true
-				hasAction = true
-			case seenDo && (seenAlso || (!seenInstead && !seenAlso)) && kw != "NOTHING":
-				// A command after DO / DO ALSO (e.g. DO INSERT …) — a real action.
-				hasAction = true
-			}
-		}
-		p.advance()
 	}
-
-	// DU-002 slice 324: the unconditional DO-NOTHING form (no WHERE, no action
-	// command) on an INSERT/UPDATE/DELETE event is modelled as a proper
-	// CreateRuleStmt so it round-trips through pg_dump. DU-002 slice 359 extends
-	// this to the CONDITIONAL DO-NOTHING form (`WHERE (qual) DO [INSTEAD]
-	// NOTHING`): the captured qual rides CreateRuleStmt.Qual and is deparsed at
-	// dump time. Every other form (action commands, DO ALSO with an action,
-	// utility actions) keeps the historical CompatNoopStmt behaviour untouched.
-	if isNothing && !hasAction && ns.ObjName.Name != "" && ns.TableName.Name != "" &&
-		(event == "INSERT" || event == "UPDATE" || event == "DELETE") &&
-		(!hasWhere || qual != nil) {
-		return &CreateRuleStmt{
-			pos:      pos,
-			Name:     ns.ObjName.Name,
-			Event:    event,
-			Table:    ns.TableName,
-			Instead:  seenInstead,
-			Qual:     qual,
-			RuleKind: ns.RuleKind,
-		}, nil
+	// The spaces keep the positions.
+	stmts, err := Parse(strings.Repeat(" ", first.Pos) + p.captureSrcSpan(first.Pos, p.cur()))
+	if err != nil {
+		return nil, err
 	}
-	return ns, nil
+	if len(stmts) == 1 {
+		switch stmts[0].(type) {
+		case *SelectStmt, *InsertStmt, *UpdateStmt, *DeleteStmt, *NotifyStmt:
+			return stmts[0], nil
+		}
+	}
+	return nil, &SyntaxError{Pos: first.Pos, Message: nearTextOf(p.src, first)}
 }
 
 // parseCreateStatisticsTail parses CREATE STATISTICS after the STATISTICS keyword.
@@ -1859,9 +1964,7 @@ func (p *parser) parseCreateStatisticsTail(pos int) (Stmt, error) {
 			if expr, err := p.parseExpr(); err == nil {
 				stmt.Exprs = append(stmt.Exprs, expr)
 			} else {
-				// Tolerant fallback: the expression did not parse. Leave Exprs
-				// empty (the dump path then declines to reconstruct) and skip to
-				// the next comma at paren-depth 0 or to FROM.
+				// Skip to the next comma at paren-depth 0 or to FROM.
 				p.idx = exprStart
 				depth := 0
 				for {
@@ -1882,6 +1985,10 @@ func (p *parser) parseCreateStatisticsTail(pos int) (Stmt, error) {
 						}
 					}
 					p.advance()
+				}
+				// The grammar knows more, such as operators by name.
+				if expr, err := ParseExpr(p.src[p.tokens[exprStart].Pos:p.cur().Pos]); err == nil {
+					stmt.Exprs = append(stmt.Exprs, expr)
 				}
 			}
 		}
@@ -3127,152 +3234,6 @@ func (p *parser) parseCreateTableTail(pos int, unlogged bool) (Stmt, error) {
 			return nil, err
 		}
 		poc := &PartitionOfClause{pos: pos, Parent: parentName}
-		// Optional column definition list: `(col_name UNIQUE [, ...])`.
-		// We extract UNIQUE constraints; other column attributes are ignored.
-		// M0097-0028.
-		if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-			p.advance()
-			if !p.acceptSymbol(")") {
-				// Parse each column entry looking for UNIQUE.
-				// Grammar: col_name [type] [constraint ...] [, ...]
-				// We track depth so nested parens (e.g. DEFAULT values) are skipped.
-				depth := 1
-				var curColName string
-				inTableConstraint := false
-				seenCols := make(map[string]bool)
-				for depth > 0 && p.cur().Kind != TokenEOF {
-					t := p.cur()
-					if t.Kind == TokenSymbol && t.Value == "(" {
-						depth++
-						p.advance()
-					} else if t.Kind == TokenSymbol && t.Value == ")" {
-						depth--
-						if depth > 0 {
-							p.advance()
-						}
-					} else if depth == 1 && t.Kind == TokenSymbol && t.Value == "," {
-						curColName = ""
-						inTableConstraint = false
-						p.advance()
-					} else if depth == 1 && !inTableConstraint && curColName == "" && t.Kind == TokenKeyword &&
-						t.Keyword == KwConstraint {
-						// Table-level CONSTRAINT name CHECK (expr) in PARTITION OF column list.
-						// Parse name + CHECK expression if present; otherwise skip.
-						p.advance() // consume CONSTRAINT
-						var constraintName string
-						if p.cur().Kind == TokenIdent || p.cur().Kind == TokenKeyword {
-							constraintName = p.cur().Value
-							p.advance()
-						}
-						if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwCheck {
-							p.advance() // consume CHECK
-							// Collect the expression text inside the balanced parens.
-							if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-								p.advance() // consume opening (
-								var exprTokens []string
-								exprDepth := 1
-								for exprDepth > 0 && p.cur().Kind != TokenEOF {
-									tok := p.cur()
-									if tok.Kind == TokenSymbol && tok.Value == "(" {
-										exprDepth++
-										exprTokens = append(exprTokens, tok.Value)
-										p.advance()
-									} else if tok.Kind == TokenSymbol && tok.Value == ")" {
-										exprDepth--
-										if exprDepth > 0 {
-											exprTokens = append(exprTokens, tok.Value)
-										}
-										p.advance()
-									} else {
-										exprTokens = append(exprTokens, tok.Value)
-										p.advance()
-									}
-								}
-								if constraintName != "" {
-									poc.CheckConstraints = append(poc.CheckConstraints, PartitionCheckConstraint{
-										Name: constraintName,
-										Expr: strings.Join(exprTokens, " "),
-									})
-								}
-							}
-						}
-						inTableConstraint = true
-					} else if depth == 1 && !inTableConstraint && curColName == "" && t.Kind == TokenKeyword &&
-						(t.Keyword == KwCheck || t.Keyword == KwPrimary || t.Keyword == KwForeign) {
-						// Other table-level constraint (CHECK without CONSTRAINT name, FK, PK) — skip.
-						inTableConstraint = true
-						p.advance()
-					} else if depth == 1 && !inTableConstraint && curColName == "" && (t.Kind == TokenIdent || t.Kind == TokenKeyword) {
-						colLower := strings.ToLower(t.Value)
-						if seenCols[colLower] && poc.DuplicateColumn == "" {
-							poc.DuplicateColumn = t.Value
-						}
-						seenCols[colLower] = true
-						curColName = t.Value
-						p.advance()
-					} else if depth == 1 && !inTableConstraint && t.Kind == TokenKeyword && t.Keyword == KwUnique && curColName != "" {
-						poc.UniqueColumns = append(poc.UniqueColumns, curColName)
-						p.advance()
-					} else if depth == 1 && !inTableConstraint && t.Kind == TokenKeyword && t.Keyword == KwNot && curColName != "" {
-						// NOT NULL constraint in PARTITION OF column override list.
-						p.advance()
-						if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwNull {
-							poc.NotNullColumns = append(poc.NotNullColumns, curColName)
-							p.advance()
-						}
-					} else if depth == 1 && !inTableConstraint && t.Kind == TokenKeyword && t.Keyword == KwDefault && curColName != "" {
-						// DEFAULT expr override in PARTITION OF column override list.
-						p.advance()
-						expr, err := p.parseExpr()
-						if err == nil {
-							poc.ColDefaults = append(poc.ColDefaults, PartitionColDefault{
-								ColName: curColName,
-								Expr:    expr,
-							})
-						}
-					} else if depth == 1 && !inTableConstraint && t.Kind == TokenKeyword && t.Keyword == KwWith && curColName != "" {
-						// WITH OPTIONS GENERATED ALWAYS AS (expr) STORED — child-partition
-						// generated-column expression override. M0100-0010.
-						p.advance() // consume WITH
-						if p.acceptIdentKeyword("options") && p.acceptIdentKeyword("generated") && p.acceptIdentKeyword("always") {
-							if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwAs {
-								p.advance() // consume AS
-								if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-									p.advance() // consume (
-									var exprToks []Token
-									exprDepth := 1
-									for exprDepth > 0 && p.cur().Kind != TokenEOF {
-										tok := p.cur()
-										if tok.Kind == TokenSymbol && tok.Value == "(" {
-											exprDepth++
-											exprToks = append(exprToks, tok)
-										} else if tok.Kind == TokenSymbol && tok.Value == ")" {
-											exprDepth--
-											if exprDepth > 0 {
-												exprToks = append(exprToks, tok)
-											}
-										} else {
-											exprToks = append(exprToks, tok)
-										}
-										p.advance()
-									}
-									_ = p.acceptIdentKeyword("stored")
-									poc.ColGeneratedExprs = append(poc.ColGeneratedExprs, PartitionColGenerated{
-										ColName: curColName,
-										Expr:    joinGeneratedExprTokens(exprToks),
-									})
-								}
-							}
-						}
-					} else {
-						p.advance()
-					}
-				}
-				if !p.acceptSymbol(")") {
-					return nil, p.errAtCur("expected ')'")
-				}
-			}
-		}
 		// FOR VALUES … or bare DEFAULT (both forms accepted by PostgreSQL).
 		// `CREATE TABLE child PARTITION OF parent DEFAULT` is the short form
 		// for the default partition; `FOR VALUES DEFAULT` is also valid.
@@ -3547,7 +3508,7 @@ func (p *parser) parseCreateTableTail(pos int, unlogged bool) (Stmt, error) {
 			// unconditional so the conflict check still runs. M0134-0005k.
 			alreadyRealCol := false
 			for _, existing := range stmt.Columns {
-				if existing.Type.Name != "" && strings.EqualFold(existing.Name, col.Name) {
+				if existing.Type.Name != "" && existing.Name == col.Name {
 					alreadyRealCol = true
 					break
 				}
@@ -4395,6 +4356,9 @@ func joinGeneratedExprTokens(toks []Token) string {
 		if t.Kind == TokenStringLit {
 			return "'" + strings.ReplaceAll(t.Value, "'", "''") + "'"
 		}
+		if t.Kind == TokenQuotedIdent {
+			return sqlkeywords.QuoteIdentifier(t.Value)
+		}
 		return t.Value
 	}
 	var b strings.Builder
@@ -4968,12 +4932,33 @@ func resolveColumnNotNull(col *ColumnDef, occurrences []colNotNullOccurrence) er
 // (parse_utilcmd.c:751-753, disallow_noinherit_notnull = true for is_serial).
 // M0134-0005k.
 func isSerialTypeName(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "serial", "serial4", "bigserial", "serial8", "smallserial", "serial2":
 		return true
 	default:
 		return false
 	}
+}
+
+// ParseTypeName is parseTypeString (parse_type.c): text is the name of a type, with its
+// modifier, and nothing else.
+func ParseTypeName(text string) (ColumnType, error) {
+	toks, err := lexInto(nil, text)
+	if err != nil {
+		return ColumnType{}, err
+	}
+	p := parser{tokens: toks, src: text}
+	t, err := p.parseColumnType()
+	if err == nil && p.cur().Kind != TokenEOF {
+		err = p.errSyntaxAtCur()
+	}
+	if err != nil {
+		return ColumnType{}, err
+	}
+	if e := numericTypmodError(t.Name, t.Args, 0); e != nil {
+		return ColumnType{}, e
+	}
+	return t, nil
 }
 
 // parseColumnType parses the type name plus an optional ( N [, N …] )
@@ -5004,8 +4989,8 @@ func (p *parser) parseColumnType() (ColumnType, error) {
 	// INTERVAL_TYPMOD is stored in Args[0]; it keeps the FULL range mask so
 	// pg_attribute.atttypmod round-trips the declared spelling.
 	// unimplemented_feat #5(d-iv).
-	if ct.Schema == "" && strings.EqualFold(ct.Name, "interval") {
-		if tm, matched, terr := p.parseIntervalColumnQualifier(); terr != nil {
+	if ct.Schema == "" && ct.Name == "interval" {
+		if tm, matched, terr := p.parseIntervalQualifier(); terr != nil {
 			return ColumnType{}, terr
 		} else if matched {
 			ct.Args = []int64{tm}
@@ -5045,8 +5030,7 @@ func (p *parser) parseColumnType() (ColumnType, error) {
 	// M0119-0006 (77th slice): `character` was missing from this default, so
 	// a bare `character`/`nchar` column was character(-1) where PG 18.3
 	// makes it character(1).
-	if first.Kind != TokenQuotedIdent && len(ct.Args) == 0 &&
-		(strings.EqualFold(ct.Name, "char") || strings.EqualFold(ct.Name, "character")) {
+	if first.Kind != TokenQuotedIdent && len(ct.Args) == 0 && hasLengthOne(ct.Name) {
 		ct.Args = []int64{1}
 	}
 	// FLOAT [ (precision) ] → float4/float8 (gram.y opt_float). A quoted
@@ -5839,64 +5823,6 @@ func (p *parser) parseDrop() (Stmt, error) {
 	// DROP AGGREGATE [IF EXISTS] name ( argtype_list ) [CASCADE|RESTRICT]
 	// PG requires the parenthesised argument-type list; without it the grammar
 	// produces a syntax error at the token following the name.
-	if p.acceptIdentKeyword("aggregate") {
-		ifExists := false
-		if p.acceptKeyword(KwIf) {
-			if _, err := p.expectKeyword(KwExists); err != nil {
-				return nil, err
-			}
-			ifExists = true
-		}
-		name, err := p.parseObjectName()
-		if err != nil {
-			return nil, err
-		}
-		// Require "(" — anything else (including ";") is a syntax error.
-		if p.cur().Kind != TokenSymbol || p.cur().Value != "(" {
-			return nil, p.errSyntaxAtCur()
-		}
-		p.advance() // consume "("
-		// Parse the argument type name (e.g. "int4", "*", "nonesuch").
-		var argType string
-		if p.cur().Kind == TokenSymbol && p.cur().Value == "*" {
-			argType = "*"
-			p.advance()
-		} else if tok, err2 := p.parseIdent(); err2 == nil {
-			argType = tok.Value
-			// Read schema-qualified type: schema.type (e.g. no_such_schema.no_such_type).
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "." {
-				p.advance()
-				if tok2, err3 := p.parseIdent(); err3 == nil {
-					argType = argType + "." + tok2.Value
-				}
-			}
-		}
-		// Skip rest of arg list until matching ")".
-		depth := 1
-		for depth > 0 && p.cur().Kind != TokenEOF {
-			switch {
-			case p.cur().Kind == TokenSymbol && p.cur().Value == "(":
-				depth++
-			case p.cur().Kind == TokenSymbol && p.cur().Value == ")":
-				depth--
-				if depth == 0 {
-					continue
-				}
-			}
-			p.advance()
-		}
-		if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-			p.advance() // consume ")"
-		}
-		behavior := DropDefault
-		switch {
-		case p.acceptKeyword(KwCascade):
-			behavior = DropCascade
-		case p.acceptKeyword(KwRestrict):
-		}
-		return &DropCompatStmt{pos: t.Pos, ObjType: "aggregate", IfExists: ifExists,
-			Names: []ObjectName{name}, Behavior: behavior, ArgTypes: []string{argType}}, nil
-	}
 	// DROP OPERATOR [CLASS|FAMILY] [IF EXISTS] ... M0097-0071.
 	// Handles DROP OPERATOR name (type, type), DROP OPERATOR CLASS name USING method,
 	// and DROP OPERATOR FAMILY name USING method.
@@ -6151,11 +6077,11 @@ func (p *parser) parseDrop() (Stmt, error) {
 		var roles []string
 		for {
 			tok := p.cur()
-			if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
+			if tok.Kind != TokenIdent && tok.Kind != TokenKeyword && tok.Kind != TokenQuotedIdent {
 				return nil, p.errAtCur("expected role name")
 			}
 			p.advance()
-			roles = append(roles, strings.ToLower(tok.Value))
+			roles = append(roles, tok.Value)
 			if !p.acceptSymbol(",") {
 				break
 			}
@@ -7030,88 +6956,6 @@ func (p *parser) parseAlterDefaultPrivileges(pos int) (Stmt, error) {
 	return stmt, nil
 }
 
-// parseTSTokenTypeCommaList parses a bare `tok [, tok ...]` comma-separated
-// token-type list (no leading FOR keyword — the caller consumes that,
-// conditionally in ALTER MAPPING's case since its REPLACE form's token-type
-// list is optional). DU-002 slice 446 follow-up (M0119-0004); split out of
-// parseTSMappingTokenTypeList for the replacedict follow-up.
-func parseTSTokenTypeCommaList(p *parser) ([]string, error) {
-	var tokenTypes []string
-	for {
-		tok, err := p.parseIdent()
-		if err != nil {
-			return nil, err
-		}
-		tokenTypes = append(tokenTypes, strings.ToLower(identText(tok)))
-		if !p.acceptSymbol(",") {
-			break
-		}
-	}
-	return tokenTypes, nil
-}
-
-// parseTSMappingTokenTypeList parses the `FOR tok [, tok ...]` token-type
-// list shared by ALTER TEXT SEARCH CONFIGURATION's ADD MAPPING and DROP
-// MAPPING forms. DU-002 slice 446 follow-up (M0119-0004).
-func parseTSMappingTokenTypeList(p *parser) ([]string, error) {
-	if _, err := p.expectKeyword(KwFor); err != nil {
-		return nil, err
-	}
-	return parseTSTokenTypeCommaList(p)
-}
-
-// parseAlterTSDictOptionList parses ALTER TEXT SEARCH DICTIONARY name's
-// `( key [= value] [, ...] )` option list (gram.y's `definition`
-// production), assuming the caller has already confirmed the current token
-// is "(". A bare `key` (no `= value`) sets HasValue=false on its
-// TSDictOption — a delete-only directive, mirroring
-// AlterTSDictionary's `if (defel->arg)` check (tsearchcmds.c). Reuses the
-// same token-scanning shape as CREATE TEXT SEARCH DICTIONARY's option-list
-// parse (ddl.go's `text search dictionary` CREATE-tail), which never
-// records a bare option at all since ALTER is the only form that needs
-// delete-only semantics. DU-002 ALTER TEXT SEARCH DICTIONARY follow-up
-// (M0119-0004).
-func parseAlterTSDictOptionList(p *parser) ([]TSDictOption, error) {
-	p.advance() // consume "("
-	var opts []TSDictOption
-	for {
-		c := p.cur()
-		if c.Kind == TokenEOF || (c.Kind == TokenSymbol && c.Value == ")") {
-			break
-		}
-		if c.Kind == TokenSymbol && c.Value == "," {
-			p.advance()
-			continue
-		}
-		if c.Kind != TokenIdent && c.Kind != TokenKeyword {
-			p.advance()
-			continue
-		}
-		key := strings.ToLower(c.Value)
-		p.advance()
-		if !((p.cur().Kind == TokenSymbol || p.cur().Kind == TokenOperator) && p.cur().Value == "=") {
-			opts = append(opts, TSDictOption{Key: key})
-			continue
-		}
-		p.advance() // consume '='
-		v := p.cur()
-		switch v.Kind {
-		case TokenIntLit, TokenNumericLit:
-			opts = append(opts, TSDictOption{Key: key, Value: v.Value, IsNumeric: true, HasValue: true})
-			p.advance()
-		case TokenStringLit, TokenIdent, TokenKeyword:
-			opts = append(opts, TSDictOption{Key: key, Value: v.Value, HasValue: true})
-			p.advance()
-		default:
-			opts = append(opts, TSDictOption{Key: key})
-		}
-	}
-	if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-		p.advance()
-	}
-	return opts, nil
-}
-
 func (p *parser) parseAlter() (Stmt, error) {
 	t, err := p.expectKeyword(KwAlter)
 	if err != nil {
@@ -7137,210 +6981,11 @@ func (p *parser) parseAlter() (Stmt, error) {
 		strings.EqualFold(p.peek(1).Value, "privileges") {
 		return p.parseAlterDefaultPrivileges(t.Pos)
 	}
-	// ALTER TEXT SEARCH CONFIGURATION name {ADD MAPPING|DROP MAPPING|RENAME
-	// TO|SET SCHEMA|ALTER MAPPING REPLACE} — the ALTER TEXT SEARCH * forms
-	// goopg actually applies (ADD/DROP MAPPING is how a config's
-	// pg_ts_config_map rows get populated/removed, which dumpTSConfig's own
-	// ADD MAPPING re-emission depends on). The ALTER MAPPING FOR tok WITH
-	// dict override form (no REPLACE), OWNER TO, and DICTIONARY/PARSER/
-	// TEMPLATE entirely fall through to the generic skip-to-semicolon compat
-	// no-op below, matching CREATE TEXT SEARCH's existing pattern. DU-002
-	// slice 446 (M0119-0004); RENAME TO/SET SCHEMA/DROP MAPPING added as a
-	// slice 446 follow-up; ALTER MAPPING REPLACE added as a further
-	// follow-up.
 	if p.acceptIdentKeyword("text") {
-		_ = p.acceptIdentKeyword("search") // consume "search"
-		if p.acceptIdentKeyword("configuration") {
-			cfgName, err := p.parseObjectName()
-			if err != nil {
-				return nil, err
-			}
-			if p.acceptKeyword(KwAdd) && p.acceptIdentKeyword("mapping") {
-				tokenTypes, err := parseTSMappingTokenTypeList(p)
-				if err != nil {
-					return nil, err
-				}
-				if _, err := p.expectKeyword(KwWith); err != nil {
-					return nil, err
-				}
-				var dicts []ObjectName
-				for {
-					dn, err := p.parseObjectName()
-					if err != nil {
-						return nil, err
-					}
-					dicts = append(dicts, dn)
-					if !p.acceptSymbol(",") {
-						break
-					}
-				}
-				return &AlterTSConfigStmt{pos: t.Pos, ConfigName: cfgName, Action: "addmapping", TokenTypes: tokenTypes, Dictionaries: dicts}, nil
-			}
-			if p.acceptKeyword(KwDrop) && p.acceptIdentKeyword("mapping") {
-				ifExists := false
-				if p.acceptKeyword(KwIf) {
-					if _, err := p.expectKeyword(KwExists); err != nil {
-						return nil, err
-					}
-					ifExists = true
-				}
-				tokenTypes, err := parseTSMappingTokenTypeList(p)
-				if err != nil {
-					return nil, err
-				}
-				return &AlterTSConfigStmt{pos: t.Pos, ConfigName: cfgName, Action: "dropmapping", TokenTypes: tokenTypes, IfExists: ifExists}, nil
-			}
-			if p.acceptIdentKeyword("rename") {
-				if _, err := p.expectKeyword(KwTo); err != nil {
-					return nil, err
-				}
-				newNameTok, err := p.parseIdent()
-				if err != nil {
-					return nil, err
-				}
-				return &AlterTSConfigStmt{pos: t.Pos, ConfigName: cfgName, Action: "rename", NewName: identText(newNameTok)}, nil
-			}
-			if (p.cur().Kind == TokenKeyword && p.cur().Keyword == KwSet || p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "set")) &&
-				p.peek(1).Kind == TokenIdent && strings.EqualFold(p.peek(1).Value, "schema") {
-				p.advance() // SET
-				p.advance() // SCHEMA
-				schemaTok := p.cur()
-				p.advance()
-				return &AlterTSConfigStmt{pos: t.Pos, ConfigName: cfgName, Action: "setschema", NewSchema: identText(schemaTok)}, nil
-			}
-			if p.acceptKeyword(KwAlter) && p.acceptIdentKeyword("mapping") {
-				// ALTER MAPPING [FOR tok [, ...]] REPLACE olddict WITH
-				// newdict — ALTER_TSCONFIG_REPLACE_DICT(_FOR_TOKEN) in
-				// gram.y. The FOR token-type list is optional (its absence
-				// means "replace across every mapped token type"), which is
-				// why it can't reuse parseTSMappingTokenTypeList directly
-				// (that helper requires FOR). The sibling
-				// ALTER_TSCONFIG_ALTER_MAPPING_FOR_TOKEN form (`FOR tok
-				// WITH dict [, ...]`, no REPLACE) stays an unimplemented
-				// no-op, falling through below.
-				var tokenTypes []string
-				if p.acceptKeyword(KwFor) {
-					tt, err := parseTSTokenTypeCommaList(p)
-					if err != nil {
-						return nil, err
-					}
-					tokenTypes = tt
-				}
-				if p.acceptKeyword(KwReplace) {
-					oldDict, err := p.parseObjectName()
-					if err != nil {
-						return nil, err
-					}
-					if _, err := p.expectKeyword(KwWith); err != nil {
-						return nil, err
-					}
-					newDict, err := p.parseObjectName()
-					if err != nil {
-						return nil, err
-					}
-					return &AlterTSConfigStmt{pos: t.Pos, ConfigName: cfgName, Action: "replacedict", TokenTypes: tokenTypes, OldDict: oldDict, NewDict: newDict}, nil
-				}
-				// ALTER MAPPING FOR tok [, ...] WITH dict [, ...] override
-				// form (ALTER_TSCONFIG_ALTER_MAPPING_FOR_TOKEN) — replaces
-				// each named token type's entire dictionary list. Unlike
-				// REPLACE, gram.y requires the FOR token-type list for this
-				// form (there is no bare "ALTER MAPPING WITH dict" rule), so
-				// only dispatch here when tokenTypes was actually parsed.
-				// DU-002 slice 446 follow-up (M0119-0004).
-				if len(tokenTypes) > 0 && p.acceptKeyword(KwWith) {
-					var dicts []ObjectName
-					for {
-						dn, err := p.parseObjectName()
-						if err != nil {
-							return nil, err
-						}
-						dicts = append(dicts, dn)
-						if !p.acceptSymbol(",") {
-							break
-						}
-					}
-					return &AlterTSConfigStmt{pos: t.Pos, ConfigName: cfgName, Action: "altermapping", TokenTypes: tokenTypes, Dictionaries: dicts}, nil
-				}
-				// OWNER TO (or any other unrecognized trailer) — unimplemented
-				// compat no-op; discard the rest of the statement.
-				stmt, err := p.parseSkipToSemicolon(t.Pos)
-				if err != nil {
-					return nil, err
-				}
-				if ns, ok := stmt.(*CompatNoopStmt); ok {
-					ns.Tag = "ALTER TEXT SEARCH CONFIGURATION"
-					ns.ObjType = "text search configuration"
-					ns.ObjName = cfgName
-				}
-				return stmt, nil
-			}
-			// OWNER TO — unimplemented compat no-op; discard the rest of
-			// the statement.
-			stmt, err := p.parseSkipToSemicolon(t.Pos)
-			if err != nil {
-				return nil, err
-			}
-			if ns, ok := stmt.(*CompatNoopStmt); ok {
-				ns.Tag = "ALTER TEXT SEARCH CONFIGURATION"
-				ns.ObjType = "text search configuration"
-				ns.ObjName = cfgName
-			}
-			return stmt, nil
+		if !p.acceptIdentKeyword("search") {
+			return nil, p.errSyntaxAtCur()
 		}
-		// ALTER TEXT SEARCH DICTIONARY name {RENAME TO|SET SCHEMA|( key
-		// [= value] [, ...] )} — DU-002 ALTER TEXT SEARCH DICTIONARY
-		// follow-up (M0119-0004). OWNER TO and PARSER/TEMPLATE fall through
-		// to the generic skip-to-semicolon compat no-op below, matching the
-		// ALTER TEXT SEARCH CONFIGURATION precedent.
-		if p.acceptIdentKeyword("dictionary") {
-			dictName, err := p.parseObjectName()
-			if err != nil {
-				return nil, err
-			}
-			if p.acceptIdentKeyword("rename") {
-				if _, err := p.expectKeyword(KwTo); err != nil {
-					return nil, err
-				}
-				newNameTok, err := p.parseIdent()
-				if err != nil {
-					return nil, err
-				}
-				return &AlterTSDictStmt{pos: t.Pos, DictName: dictName, Action: "rename", NewName: identText(newNameTok)}, nil
-			}
-			if (p.cur().Kind == TokenKeyword && p.cur().Keyword == KwSet || p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "set")) &&
-				p.peek(1).Kind == TokenIdent && strings.EqualFold(p.peek(1).Value, "schema") {
-				p.advance() // SET
-				p.advance() // SCHEMA
-				schemaTok := p.cur()
-				p.advance()
-				return &AlterTSDictStmt{pos: t.Pos, DictName: dictName, Action: "setschema", NewSchema: identText(schemaTok)}, nil
-			}
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				opts, err := parseAlterTSDictOptionList(p)
-				if err != nil {
-					return nil, err
-				}
-				return &AlterTSDictStmt{pos: t.Pos, DictName: dictName, Action: "options", Options: opts}, nil
-			}
-			// OWNER TO (or any other unrecognized trailer) — unimplemented
-			// compat no-op; discard the rest of the statement.
-			stmt, err := p.parseSkipToSemicolon(t.Pos)
-			if err != nil {
-				return nil, err
-			}
-			if ns, ok := stmt.(*CompatNoopStmt); ok {
-				ns.Tag = "ALTER TEXT SEARCH DICTIONARY"
-				ns.ObjType = "text search dictionary"
-				ns.ObjName = dictName
-			}
-			return stmt, nil
-		}
-		// ALTER TEXT SEARCH PARSER|TEMPLATE — unimplemented compat no-op.
-		stmt, err := p.parseSkipToSemicolon(t.Pos)
-		if err != nil {
-			return nil, err
-		}
-		return stmt, nil
+		return p.parseAlterTextSearch(t.Pos)
 	}
 	// ALTER SEQUENCE — consume options as a compat stub. M0097-0009.
 	if p.acceptIdentKeyword("sequence") {
@@ -7604,70 +7249,8 @@ func (p *parser) parseAlter() (Stmt, error) {
 	if p.acceptIdentKeyword("type") {
 		return p.parseAlterType(t.Pos)
 	}
-	// ALTER AGGREGATE name(argtype_list) RENAME TO newname. M0097-0035.
 	if p.acceptIdentKeyword("aggregate") {
-		name, err := p.parseObjectName()
-		if err != nil {
-			return nil, err
-		}
-		// Skip the argument type list (parenthesised, may contain ORDER BY).
-		if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-			depth := 1
-			p.advance()
-			for depth > 0 && p.cur().Kind != TokenEOF {
-				switch {
-				case p.cur().Kind == TokenSymbol && p.cur().Value == "(":
-					depth++
-				case p.cur().Kind == TokenSymbol && p.cur().Value == ")":
-					depth--
-					if depth == 0 {
-						continue
-					}
-				}
-				p.advance()
-			}
-			if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-				p.advance()
-			}
-		}
-		// Check for RENAME TO newname.
-		if p.acceptIdentKeyword("rename") {
-			if _, err := p.expectKeyword(KwTo); err != nil {
-				return nil, err
-			}
-			newNameTok, err := p.parseIdent()
-			if err != nil {
-				return nil, err
-			}
-			return &AlterAggregateRenameStmt{pos: t.Pos, OldName: name, NewName: newNameTok.Value}, nil
-		}
-		// Check for OWNER TO new_owner. M0119-0004 (DU-002, loop #57 follow-up).
-		if p.acceptIdentKeyword("owner") {
-			if _, err := p.expectKeyword(KwTo); err != nil {
-				return nil, err
-			}
-			stmt := &AlterAggregateOwnerStmt{pos: t.Pos, Name: name}
-			// CURRENT_USER / SESSION_USER / CURRENT_ROLE resolve to the bootstrap
-			// superuser sentinel, mirroring ALTER COLLATION … OWNER TO.
-			if p.acceptIdentKeyword("current_user") ||
-				p.acceptIdentKeyword("session_user") ||
-				p.acceptIdentKeyword("current_role") {
-				stmt.NewOwner = "current_user"
-			} else if tok, err := p.parseIdent(); err == nil {
-				stmt.NewOwner = identText(tok)
-			} else {
-				stmt.NewOwner = "current_user"
-			}
-			return stmt, nil
-		}
-		// Other ALTER AGGREGATE forms: consume as no-op.
-		for p.cur().Kind != TokenEOF {
-			if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-				break
-			}
-			p.advance()
-		}
-		return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER AGGREGATE"}, nil
+		return p.parseAlterAggregate(t.Pos)
 	}
 	// ALTER COLLATION [IF EXISTS] name RENAME TO newname | OWNER TO role |
 	// REFRESH VERSION. M0119-0004 (DU-002, loop #50 ledger follow-up).
@@ -7934,7 +7517,7 @@ func (p *parser) parseAlter() (Stmt, error) {
 			stmt.Actions = append(stmt.Actions, AlterTableAction{
 				Kind:           AlterIndexAttachPartition,
 				ConstraintName: idxName.Name,
-				ChildIndexName: childName.Name,
+				ChildIndex:     childName,
 			})
 			return stmt, nil
 		}
@@ -8118,211 +7701,6 @@ func (p *parser) parseAlter() (Stmt, error) {
 		return stmt, nil
 	}
 
-	// ALTER MATERIALIZED VIEW name SET SCHEMA newschema (M0097-0025).
-	if p.acceptIdentKeyword("materialized") {
-		// VIEW is a KwCatUnreserved keyword — accept either way.
-		_ = p.acceptKeyword(KwView) || p.acceptIdentKeyword("view")
-		// Parse the matview name.
-		mvName, _ := p.parseObjectName()
-		// Check for SET SCHEMA action (SET is KwSet, SCHEMA is an identifier).
-		if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwSet {
-			p.advance() // SET
-			if p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "schema") {
-				p.advance() // SCHEMA
-				schemaNameTok := p.cur()
-				p.advance()
-				schemaName := identText(schemaNameTok)
-				return &AlterTableStmt{pos: t.Pos, Name: mvName, SetSchema: schemaName, TagOverride: "ALTER MATERIALIZED VIEW"}, nil
-			}
-		}
-		// Other ALTER MATERIALIZED VIEW actions — consume until ';'.
-		for p.cur().Kind != TokenEOF {
-			if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-				break
-			}
-			p.advance()
-		}
-		return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER MATERIALIZED VIEW"}, nil
-	}
-	// ALTER VIEW name RENAME TO / OWNER TO / SET SCHEMA — same treatment as
-	// ALTER SEQUENCE (DU-002 slice 439): a view is just a relation
-	// (pg_class.relkind='v'), and real PostgreSQL backs all three with the
-	// same generic commands (RenameRelation/AlterTableOwner/
-	// AlterTableNamespace, postgres/src/backend/commands/tablecmds.c), so
-	// they reuse the generic relation executor (execAlterTable) exactly like
-	// the materialized-view SET SCHEMA case above. Previously ALTER VIEW had
-	// no dedicated case at all here, so it fell into the blanket
-	// "schema/view/collation/..." compat-stub loop below, which silently
-	// consumed and discarded RENAME/OWNER/SET SCHEMA — a functional no-op,
-	// not merely a mistagging bug. DU-002 slice 440.
-	if p.acceptKeyword(KwView) {
-		ifExists := false
-		if p.acceptKeyword(KwIf) {
-			if _, err := p.expectKeyword(KwExists); err != nil {
-				return nil, err
-			}
-			ifExists = true
-		}
-		name, err := p.parseObjectName()
-		if err != nil {
-			return nil, err
-		}
-		if p.acceptIdentKeyword("rename") {
-			if p.acceptKeyword(KwTo) {
-				newNameTok, err := p.parseIdent()
-				if err != nil {
-					return nil, err
-				}
-				renameStmt := &AlterTableStmt{pos: t.Pos, Name: name, IfExists: ifExists, TagOverride: "ALTER VIEW"}
-				renameStmt.Actions = append(renameStmt.Actions, AlterTableAction{
-					pos:     newNameTok.Pos,
-					Kind:    AlterTableRenameTable,
-					NewName: identText(newNameTok),
-				})
-				return renameStmt, nil
-			}
-			// RENAME [COLUMN] old_name TO new_name — COLUMN is optional in PG's
-			// grammar (ATT_VIEW like ATT_TABLE). Previously the `&&
-			// p.acceptKeyword(KwTo)` short-circuit above already consumed the
-			// "rename" token and then fell through to the catch-all no-op loop
-			// below on any non-RENAME-TO form, so this was a silent no-op
-			// exactly like the pre-slice-440 RENAME TO/OWNER TO/SET SCHEMA gap.
-			// DU-002 slice 444 (closes the slice-440 ledger row's resume point).
-			_ = p.acceptKeyword(KwColumn)
-			oldNameTok, err := p.parseIdent()
-			if err != nil {
-				return nil, err
-			}
-			if _, err := p.expectKeyword(KwTo); err != nil {
-				return nil, err
-			}
-			newNameTok, err := p.parseIdent()
-			if err != nil {
-				return nil, err
-			}
-			renameColStmt := &AlterTableStmt{pos: t.Pos, Name: name, IfExists: ifExists, TagOverride: "ALTER VIEW"}
-			renameColStmt.Actions = append(renameColStmt.Actions, AlterTableAction{
-				pos:           oldNameTok.Pos,
-				Kind:          AlterTableRenameColumn,
-				OldColumnName: identText(oldNameTok),
-				NewName:       identText(newNameTok),
-			})
-			return renameColStmt, nil
-		}
-		if p.acceptIdentKeyword("owner") {
-			if _, err := p.expectKeyword(KwTo); err != nil {
-				return nil, err
-			}
-			ownerStmt := &AlterTableStmt{pos: t.Pos, Name: name, IfExists: ifExists, TagOverride: "ALTER VIEW"}
-			// CURRENT_USER / SESSION_USER / CURRENT_ROLE resolve to the
-			// bootstrap superuser in goopg (mirrors ALTER SEQUENCE/TABLE OWNER TO).
-			if p.acceptIdentKeyword("current_user") ||
-				p.acceptIdentKeyword("session_user") ||
-				p.acceptIdentKeyword("current_role") {
-				ownerStmt.OwnerTo = ""
-			} else if tok, err := p.parseIdent(); err == nil {
-				ownerStmt.OwnerTo = identText(tok)
-			}
-			if ownerStmt.OwnerTo == "" {
-				ownerStmt.OwnerTo = "current_user"
-			}
-			return ownerStmt, nil
-		}
-		if (p.cur().Kind == TokenKeyword && p.cur().Keyword == KwSet || p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "set")) &&
-			p.peek(1).Kind == TokenIdent && strings.EqualFold(p.peek(1).Value, "schema") {
-			p.advance() // SET
-			p.advance() // SCHEMA
-			schemaTok := p.cur()
-			p.advance()
-			return &AlterTableStmt{pos: t.Pos, Name: name, IfExists: ifExists, SetSchema: identText(schemaTok), TagOverride: "ALTER VIEW"}, nil
-		}
-		// SET (view_option = value, ...) / RESET (view_option, ...) — view-level
-		// storage-parameter reloptions (e.g. `security_barrier`,
-		// `check_option`). Reuses the same AlterTableSetReloptions/
-		// AlterTableResetReloptions actions ALTER TABLE's own SET/RESET form
-		// produces (both are relations, execAlterTable's dispatch is generic
-		// over tbl.Reloptions). Checked after SET SCHEMA (which matches on the
-		// "schema" identifier, not "(") so the two forms never collide. DU-002
-		// slice 444.
-		if cur := p.cur(); isAlterReloptVerb(cur) && p.peek(1).Kind == TokenSymbol && p.peek(1).Value == "(" {
-			reset := cur.Kind == TokenKeyword && cur.Keyword == KwReset ||
-				cur.Kind == TokenIdent && strings.EqualFold(cur.Value, "reset")
-			p.advance() // SET or RESET
-			opts, err := p.parseWithOptions()
-			if err != nil {
-				return nil, err
-			}
-			kind := AlterTableSetReloptions
-			if reset {
-				kind = AlterTableResetReloptions
-			}
-			stmt := &AlterTableStmt{pos: t.Pos, Name: name, IfExists: ifExists, TagOverride: "ALTER VIEW"}
-			stmt.Actions = append(stmt.Actions, AlterTableAction{pos: t.Pos, Kind: kind, With: opts})
-			return stmt, nil
-		}
-		// ALTER [COLUMN] col SET DEFAULT expr / DROP DEFAULT — PG's
-		// updatable-view column-default form (backs an INSERT/UPDATE through
-		// the view when the target column is omitted). Reuses the identical
-		// AlterTableSetDefault/AlterTableDropDefault actions ALTER TABLE's own
-		// ALTER COLUMN form produces; execAlterTable's dispatch mutates
-		// tbl.Columns[i].DefaultExpr generically regardless of relkind. DU-002
-		// slice 444.
-		if p.acceptKeyword(KwAlter) {
-			_ = p.acceptKeyword(KwColumn)
-			colTok, err := p.parseIdent()
-			if err != nil {
-				return nil, err
-			}
-			colName := identText(colTok)
-			if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwSet {
-				p.advance() // SET
-				if _, err := p.expectKeyword(KwDefault); err != nil {
-					return nil, err
-				}
-				expr, err := p.parseExpr()
-				if err != nil {
-					return nil, err
-				}
-				stmt := &AlterTableStmt{pos: t.Pos, Name: name, IfExists: ifExists, TagOverride: "ALTER VIEW"}
-				stmt.Actions = append(stmt.Actions, AlterTableAction{
-					pos:         colTok.Pos,
-					Kind:        AlterTableSetDefault,
-					ColumnName:  colName,
-					DefaultExpr: expr,
-				})
-				return stmt, nil
-			}
-			if p.acceptKeyword(KwDrop) {
-				if _, err := p.expectKeyword(KwDefault); err != nil {
-					return nil, err
-				}
-				stmt := &AlterTableStmt{pos: t.Pos, Name: name, IfExists: ifExists, TagOverride: "ALTER VIEW"}
-				stmt.Actions = append(stmt.Actions, AlterTableAction{
-					pos:        colTok.Pos,
-					Kind:       AlterTableDropDefault,
-					ColumnName: colName,
-				})
-				return stmt, nil
-			}
-			// Unrecognized ALTER COLUMN form on a view — consume as a no-op.
-			for p.cur().Kind != TokenEOF {
-				if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-					break
-				}
-				p.advance()
-			}
-			return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER VIEW"}, nil
-		}
-		// Other ALTER VIEW forms not yet modeled — consume as a no-op like the
-		// pre-existing compat stub did for everything (see deferral ledger).
-		for p.cur().Kind != TokenEOF {
-			if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-				break
-			}
-			p.advance()
-		}
-		return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER VIEW"}, nil
-	}
 	// ALTER OPERATOR name (left_type, right_type) SET (option = value, ...) —
 	// PG's post-creation attribute-edit form (AlterOperator, operatorcmds.c).
 	// Checked before the generic operator compat-stub loop below (which would
@@ -8330,10 +7708,7 @@ func (p *parser) parseAlter() (Stmt, error) {
 	// COLLATION's dedicated branch above. ALTER OPERATOR CLASS|FAMILY are a
 	// different object type (guarded out below); OWNER TO / SET SCHEMA on a
 	// plain operator, or any other trailing form, fall back to the same
-	// consume-and-succeed no-op the generic stub loop used to give this whole
-	// statement — goopg does not yet track per-operator ownership/namespace
-	// changes at ALTER time (only at CREATE, via UserOperator.Owner/
-	// NamespaceOID) — so only the SET (...) def-list form is modeled here.
+	// AlterOpClassStmt.
 	// M0119-0004 (DU-002), closes the slice-407 ledger follow-up.
 	if p.acceptIdentKeyword("operator") {
 		if p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "family") {
@@ -8341,13 +7716,19 @@ func (p *parser) parseAlter() (Stmt, error) {
 			return p.parseAlterOpFamilyTail(t.Pos)
 		}
 		if tok := p.cur(); tok.Kind == TokenIdent && strings.EqualFold(tok.Value, "class") {
-			for p.cur().Kind != TokenEOF {
-				if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-					break
-				}
-				p.advance()
+			p.advance()
+			name, err := p.parseObjectName()
+			if err != nil {
+				return nil, err
 			}
-			return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER OPERATOR CLASS"}, nil
+			if _, err := p.expectKeyword(KwUsing); err != nil {
+				return nil, err
+			}
+			method, err := p.parseIdent()
+			if err != nil {
+				return nil, err
+			}
+			return p.parseAlterOpClassTail(&AlterOpClassStmt{pos: t.Pos, Kind: "operator class", Name: name, Method: identText(method)})
 		}
 		opName, err := p.parseOperatorName()
 		if err != nil {
@@ -8369,19 +7750,12 @@ func (p *parser) parseAlter() (Stmt, error) {
 				return nil, p.errAtCur("expected ')' after operator argument types")
 			}
 		}
-		// Only `SET ( option = value, ... )` — the def-list form — is modeled.
-		// `SET SCHEMA name`, `OWNER TO role`, or any other/unrecognized tail is
-		// consumed as a no-op, preserving the prior stub's always-succeeds
-		// behaviour for those forms.
 		if !(p.cur().Kind == TokenKeyword && p.cur().Keyword == KwSet &&
 			p.peek(1).Kind == TokenSymbol && p.peek(1).Value == "(") {
-			for p.cur().Kind != TokenEOF {
-				if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-					break
-				}
-				p.advance()
+			if p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "rename") {
+				return nil, p.errSyntaxAtCur()
 			}
-			return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER OPERATOR"}, nil
+			return p.parseAlterOpClassTail(&AlterOpClassStmt{pos: t.Pos, Kind: "operator", Name: opName, ArgTypes: []string{leftType, rightType}})
 		}
 		p.advance() // SET
 		p.advance() // '('
@@ -8857,9 +8231,7 @@ func (p *parser) parseAlter() (Stmt, error) {
 			// ALTER DOMAIN name ADD [CONSTRAINT constraint_name] CHECK (expr)
 			// [NOT VALID] — the only DomainConstraintElem real PG's grammar
 			// allows (CHECK; a domain NOT NULL constraint is set via SET NOT
-			// NULL, not ADD). Reuses tryParseCheckInValues/parseDomainCheckExpr,
-			// the same helpers CREATE DOMAIN's CHECK clause uses, so the stored
-			// Expr/InValues shape matches exactly. M0122-0005 domain follow-up.
+			// NULL, not ADD).
 			var cname string
 			if p.acceptKeyword(KwConstraint) {
 				nameTok, err := p.parseIdent()
@@ -8872,23 +8244,26 @@ func (p *parser) parseAlter() (Stmt, error) {
 				return nil, err
 			}
 			addStmt := &AlterDomainStmt{pos: t.Pos, Name: name.Name, Action: "addconstraint", ConstraintName: cname}
-			if vals := p.tryParseCheckInValues(); vals != nil {
-				addStmt.CheckInValues = vals
-			} else {
-				expr, err := p.parseDomainCheckExpr()
-				if err != nil {
-					return nil, err
-				}
-				addStmt.CheckExpr = expr
+			expr, err := p.parseDomainCheckExpr()
+			if err != nil {
+				return nil, err
 			}
-			// Optional NOT VALID trailer (ConstraintAttributeSpec). Parsed and
-			// discarded: goopg's DomainCheck has no convalidated flag, and
-			// (unlike real PG) never scans existing column data when a CHECK is
-			// added either way, NOT VALID or not — see deferral ledger.
+			addStmt.CheckExpr = expr
 			if p.acceptKeyword(KwNot) {
+				addStmt.NotValid = true
 				p.acceptIdentKeyword("valid")
 			}
 			return addStmt, nil
+		}
+		if p.acceptIdentKeyword("validate") {
+			if _, err := p.expectKeyword(KwConstraint); err != nil {
+				return nil, err
+			}
+			conNameTok, err := p.parseIdent()
+			if err != nil {
+				return nil, err
+			}
+			return &AlterDomainStmt{pos: t.Pos, Name: name.Name, Action: "validateconstraint", ConstraintName: identText(conNameTok)}, nil
 		}
 		if p.acceptKeyword(KwSet) {
 			// ALTER DOMAIN name SET DEFAULT expr / SET NOT NULL — reuses
@@ -9891,10 +9266,16 @@ func (p *parser) parseAlterTableAction() (AlterTableAction, error) {
 		colTok := p.cur()
 		if colTok.Kind == TokenIdent || colTok.Kind == TokenQuotedIdent {
 			p.advance()
-			_ = p.acceptKeyword(KwCascade) || p.acceptKeyword(KwRestrict)
+			behavior := DropDefault
+			if p.acceptKeyword(KwCascade) {
+				behavior = DropCascade
+			} else {
+				p.acceptKeyword(KwRestrict)
+			}
 			return AlterTableAction{
 				pos:        colTok.Pos,
 				Kind:       AlterTableDropColumn,
+				Behavior:   behavior,
 				ColumnName: identText(colTok),
 				IfExists:   ifExists,
 			}, nil
@@ -10471,7 +9852,7 @@ func (p *parser) parseCreateType(pos int) (Stmt, error) {
 				if p.cur().Kind != TokenIdent {
 					break
 				}
-				fname := strings.ToLower(p.advance().Value)
+				fname := p.advance().Value
 				// Collect type tokens until a TOP-LEVEL ',' (next field) or ')'
 				// (end of field list). Track paren depth so a typmod like
 				// numeric(10,2) or varchar(8) — whose inner ',' / ')' would
@@ -10787,10 +10168,11 @@ func (p *parser) parseOneAttrCmd() (AlterTypeAttrCmd, bool, error) {
 	// ADD ATTRIBUTE name type [COLLATE name] [CASCADE|RESTRICT]. DU-002 slice 253/258.
 	if p.acceptKeyword(KwAdd) {
 		if p.acceptIdentKeyword("attribute") {
-			if p.cur().Kind != TokenIdent {
-				return AlterTypeAttrCmd{}, false, p.errAtCur("expected attribute name after ADD ATTRIBUTE")
+			name, err := p.parseIdent()
+			if err != nil {
+				return AlterTypeAttrCmd{}, false, err
 			}
-			cmd := AlterTypeAttrCmd{Kind: "add", Name: strings.ToLower(p.advance().Value)}
+			cmd := AlterTypeAttrCmd{Kind: "add", Name: identText(name)}
 			cmd.Type = p.parseAttrTypeTokens()
 			if p.acceptIdentKeyword("collate") {
 				cmd.Collation, _ = p.parseCollationName()
@@ -10811,10 +10193,11 @@ func (p *parser) parseOneAttrCmd() (AlterTypeAttrCmd, bool, error) {
 				}
 				cmd.IfExists = true
 			}
-			if p.cur().Kind != TokenIdent {
-				return AlterTypeAttrCmd{}, false, p.errAtCur("expected attribute name after DROP ATTRIBUTE")
+			name, err := p.parseIdent()
+			if err != nil {
+				return AlterTypeAttrCmd{}, false, err
 			}
-			cmd.Name = strings.ToLower(p.advance().Value)
+			cmd.Name = identText(name)
 			p.consumeAttrCmdTrailer()
 			return cmd, true, nil
 		}
@@ -10825,10 +10208,11 @@ func (p *parser) parseOneAttrCmd() (AlterTypeAttrCmd, bool, error) {
 	// DU-002 slice 256/259.
 	if p.acceptKeyword(KwAlter) {
 		if p.acceptIdentKeyword("attribute") {
-			if p.cur().Kind != TokenIdent {
-				return AlterTypeAttrCmd{}, false, p.errAtCur("expected attribute name after ALTER ATTRIBUTE")
+			name, err := p.parseIdent()
+			if err != nil {
+				return AlterTypeAttrCmd{}, false, err
 			}
-			cmd := AlterTypeAttrCmd{Kind: "alter", Name: strings.ToLower(p.advance().Value)}
+			cmd := AlterTypeAttrCmd{Kind: "alter", Name: identText(name)}
 			if p.acceptKeyword(KwSet) {
 				if !p.acceptIdentKeyword("data") {
 					return AlterTypeAttrCmd{}, false, p.errAtCur("expected DATA after SET in ALTER ATTRIBUTE")
@@ -11072,35 +10456,20 @@ func (p *parser) parseCreateDomain(pos int) (Stmt, error) {
 				// Fall through to CHECK handling below.
 				if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwCheck {
 					p.advance()
-					if vals := p.tryParseCheckInValues(); vals != nil {
-						// Preserve the explicit CONSTRAINT name so the deparsed
-						// `= ANY (ARRAY[...])` round-trips with the right conname
-						// through pg_dump. DU-002 slice 97.
-						stmt.Checks = append(stmt.Checks, DomainCheckClause{Name: cname.Value, InValues: vals})
-					} else {
-						// Generic CHECK expression: capture the raw predicate text
-						// (e.g. `VALUE > 0`) so it round-trips through pg_dump via
-						// pg_get_constraintdef. DU-002 slice 96.
-						expr, err := p.parseDomainCheckExpr()
-						if err != nil {
-							return nil, err
-						}
-						stmt.Checks = append(stmt.Checks, DomainCheckClause{Name: cname.Value, Expr: expr})
-					}
-				}
-				continue
-			case KwCheck:
-				p.advance()
-				if vals := p.tryParseCheckInValues(); vals != nil {
-					stmt.Checks = append(stmt.Checks, DomainCheckClause{InValues: vals})
-				} else {
-					// Generic CHECK expression (auto-named <domain>_check). DU-002 slice 96.
 					expr, err := p.parseDomainCheckExpr()
 					if err != nil {
 						return nil, err
 					}
-					stmt.Checks = append(stmt.Checks, DomainCheckClause{Expr: expr})
+					stmt.Checks = append(stmt.Checks, DomainCheckClause{Name: cname.Value, Expr: expr})
 				}
+				continue
+			case KwCheck:
+				p.advance()
+				expr, err := p.parseDomainCheckExpr()
+				if err != nil {
+					return nil, err
+				}
+				stmt.Checks = append(stmt.Checks, DomainCheckClause{Expr: expr})
 				continue
 			}
 		}
@@ -11114,82 +10483,6 @@ func (p *parser) parseCreateDomain(pos int) (Stmt, error) {
 		break
 	}
 	return stmt, nil
-}
-
-// tryParseCheckInValues tries to parse a CHECK (VALUE IN ('a','b','c')) pattern.
-// Returns the list of allowed string values if the pattern matches, or nil if
-// the expression does not follow the VALUE IN (...) form (caller should fall back
-// to skipParenExpr). M0097-domain-check.
-func (p *parser) tryParseCheckInValues() []string {
-	// Save position so we can revert if the pattern doesn't match.
-	start := p.idx
-	if !p.acceptSymbol("(") {
-		return nil
-	}
-	// Expect the keyword VALUE (as identifier).
-	if p.cur().Kind != TokenIdent || !strings.EqualFold(p.cur().Value, "value") {
-		p.idx = start
-		return nil
-	}
-	p.advance() // consume VALUE
-	// Optionally accept a cast on the VALUE left-hand side, e.g.
-	// `CHECK (VALUE::text IN (...))`. Types without an equality operator (json)
-	// cannot use the bare `VALUE IN (...)` form, so the domain definition casts
-	// VALUE to a comparable type (text). The cast type itself is not retained —
-	// the deparse shape is decided from the domain's base type — but it must be
-	// consumed here so the pattern still matches. DU-002 slice 105 (json).
-	if p.cur().Kind == TokenOperator && p.cur().Value == "::" {
-		p.advance() // consume "::"
-		if _, err := p.parseTypeNameAfterCast(); err != nil {
-			p.idx = start
-			return nil
-		}
-	}
-	// Expect IN keyword.
-	if !p.acceptKeyword(KwIn) {
-		p.idx = start
-		return nil
-	}
-	// Expect opening paren for the IN list.
-	if !p.acceptSymbol("(") {
-		p.idx = start
-		return nil
-	}
-	// Parse the membership list. Accept string literals (text/varchar/bpchar/date
-	// domains), integer and numeric literals (integer/numeric/bigint domains), and
-	// the boolean keyword literals true/false (boolean domains). The raw token
-	// value is stored verbatim; whether to quote/cast it on deparse is decided
-	// later from the domain's base type. DU-002 slices 99, 100.
-	var vals []string
-	for {
-		switch {
-		case p.cur().Kind == TokenStringLit, p.cur().Kind == TokenIntLit, p.cur().Kind == TokenNumericLit:
-			vals = append(vals, p.cur().Value)
-		case p.cur().Kind == TokenKeyword && (p.cur().Keyword == KwTrue || p.cur().Keyword == KwFalse):
-			// Boolean domain: CHECK (VALUE IN (true, false)). Store the canonical
-			// lowercase literal; deparse renders it verbatim (no quotes/cast).
-			vals = append(vals, string(p.cur().Keyword))
-		default:
-			p.idx = start
-			return nil
-		}
-		p.advance()
-		if p.acceptSymbol(",") {
-			continue
-		}
-		break
-	}
-	// Expect closing paren for IN list.
-	if !p.acceptSymbol(")") {
-		p.idx = start
-		return nil
-	}
-	// Expect closing paren for CHECK(...).
-	if !p.acceptSymbol(")") {
-		p.idx = start
-		return nil
-	}
-	return vals
 }
 
 // parseDropDomain picks up after DROP DOMAIN has been detected.

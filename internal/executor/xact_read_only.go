@@ -36,6 +36,9 @@ func XactReadOnly(ctx *Context) bool {
 	if ctx.Session != nil && ctx.Session.InExplicitTransaction() {
 		return ctx.Session.IsReadOnlyTxn()
 	}
+	if s, ok := ctx.Session.(*BasicSession); ok && s.modes.readOnlySet {
+		return s.modes.readOnly
+	}
 	return DefaultXactReadOnly(ctx)
 }
 
@@ -199,6 +202,9 @@ func checkSetTransactionReadWrite(ctx *Context) error {
 	if sess, ok := ctx.Session.(*BasicSession); ok && sess.InExplicitTransaction() && sess.SavepointDepth() > 0 {
 		return &ExecError{Code: "25001", Message: "cannot set transaction read-write mode inside a read-only transaction"}
 	}
+	if sess, ok := ctx.Session.(*BasicSession); ok && sess.modes.snapshotSet {
+		return &ExecError{Code: "25001", Message: "transaction read-write mode must be set before any query"}
+	}
 	if ctx.IsStandby {
 		return &ExecError{Code: "0A000", Message: "cannot set transaction read-write mode during recovery"}
 	}
@@ -206,16 +212,16 @@ func checkSetTransactionReadWrite(ctx *Context) error {
 }
 
 // setTransactionReadOnly applies a READ ONLY (ro) or READ WRITE change to
-// the current transaction block. Outside a block it has no lasting effect,
-// as PG's implicit transaction ends with the statement.
+// the current transaction.
 func setTransactionReadOnly(ctx *Context, ro bool) error {
 	if !ro {
 		if err := checkSetTransactionReadWrite(ctx); err != nil {
 			return err
 		}
 	}
-	if ctx.Session != nil && ctx.Session.InExplicitTransaction() {
+	if ctx.Session != nil {
 		ctx.Session.SetReadOnlyTxn(ro)
+		ctx.markSerializable()
 	}
 	return nil
 }

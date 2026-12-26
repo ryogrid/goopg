@@ -1,0 +1,148 @@
+-- The rows of set-returning functions and of INSERT ... RETURNING are kept within work_mem.
+set work_mem = '64kB';
+SET
+create table t(i int primary key, v text);
+CREATE TABLE
+create function nxt(n int) returns setof text language plpgsql as $$ begin for i in 1..n loop return next 'row ' || i || repeat('x', 50); end loop; end $$;
+CREATE FUNCTION
+create function nxtnull(n int) returns setof int language plpgsql as $$ begin for i in 1..n loop return next nullif(i % 3, 0); begin if i % 1000 = 0 then raise exception 'x'; end if; exception when raise_exception then null; end; end loop; end $$;
+CREATE FUNCTION
+create function qry(n int) returns setof t language plpgsql as $$ begin return query select g, 'v' || g from generate_series(1, n) g order by md5(g::text); return query select 0, null; end $$;
+CREATE FUNCTION
+create function tab(n int) returns table(a int, b numeric(8,2)) language plpgsql as $$ begin for i in 1..n loop a := i; b := i / 3.0; return next; end loop; end $$;
+CREATE FUNCTION
+create function rec(n int) returns setof record language plpgsql as $$ begin return query select g, g::text from generate_series(1, n) g; end $$;
+CREATE FUNCTION
+create function sqlset(n int) returns setof t language sql volatile as $$ select g, repeat('y', g % 70) from generate_series(1, n) g $$;
+CREATE FUNCTION
+create function sqlrec(n int) returns setof record language sql volatile as $$ select g, g * 0.5 from generate_series(1, n) g $$;
+CREATE FUNCTION
+create function one() returns record language sql volatile as $$ select g, g * 2 from generate_series(5, 9) g $$;
+CREATE FUNCTION
+create function ins(n int) returns setof t language sql as $$ insert into t select g, repeat('z', 40) || g from generate_series(1, n) g returning * $$;
+CREATE FUNCTION
+select count(*), min(x), max(x), sum(length(x)) from nxt(5000) x;
+ count |                            min                             |                           max                           |  sum   
+-------+------------------------------------------------------------+---------------------------------------------------------+--------
+  5000 | row 1000xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | row 9xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | 288893
+(1 row)
+
+select count(*), count(x), sum(x) from nxtnull(5000) x;
+ count | count | sum  
+-------+-------+------
+  5000 |  3334 | 5001
+(1 row)
+
+select count(*), count(v), sum(i), min(v), max(v) from qry(5000);
+ count | count |   sum    | min | max  
+-------+-------+----------+-----+------
+  5001 |  5000 | 12502500 | v1  | v999
+(1 row)
+
+select count(*), sum(a), sum(b) from tab(5000);
+ count |   sum    |             sum              
+-------+----------+------------------------------
+  5000 | 12502500 | 4167500.00000000000000000000
+(1 row)
+
+select count(*), sum(a), max(b) from rec(5000) as x(a int, b text);
+ count |   sum    | max 
+-------+----------+-----
+  5000 | 12502500 | 999
+(1 row)
+
+select count(*), sum(i), sum(length(v)) from sqlset(5000);
+ count |   sum    |  sum   
+-------+----------+--------
+  5000 | 12502500 | 171930
+(1 row)
+
+select count(*), sum(a), sum(b) from sqlrec(5000) as x(a int, b numeric);
+ count |   sum    |    sum    
+-------+----------+-----------
+  5000 | 12502500 | 6251250.0
+(1 row)
+
+select * from one() as x(a int, b int);
+ a | b  
+---+----
+ 5 | 10
+(1 row)
+
+select count(*), count(x), count(y), sum(length(x)), sum(y) from (select nxt(3000) x, nxtnull(5000) y) s;
+ count | count | count |  sum   | sum  
+-------+-------+-------+--------+------
+  5000 |  3000 |  3334 | 172893 | 5001
+(1 row)
+
+select g, count(x), max(x) from (select g, nxt(g) x from generate_series(0, 2000, 500) g) s group by g order by g;
+  g   | count |                           max                           
+------+-------+---------------------------------------------------------
+  500 |   500 | row 9xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+ 1000 |  1000 | row 9xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+ 1500 |  1500 | row 9xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+ 2000 |  2000 | row 9xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+(4 rows)
+
+select * from nxt(2000) with ordinality as x(a, n) where n in (1, 700, 701, 1999, 2000);
+                             a                              |  n   
+------------------------------------------------------------+------
+ row 1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx    |    1
+ row 700xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  |  700
+ row 701xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  |  701
+ row 1999xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | 1999
+ row 2000xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | 2000
+(5 rows)
+
+select g, x from generate_series(1, 3) g, lateral (select max(length(x)) || ' ' || count(*) from nxt(g * 900) x) l(x);
+ g |    x    
+---+---------
+ 1 | 57 900
+ 2 | 58 1800
+ 3 | 58 2700
+(3 rows)
+
+select count(*), sum(i), max(v) from ins(3000);
+ count |   sum   |                     max                     
+-------+---------+---------------------------------------------
+  3000 | 4501500 | zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz999
+(1 row)
+
+select count(*) from t;
+ count 
+-------
+  3000
+(1 row)
+
+create table c(i int references t); create function noop() returns trigger language plpgsql as $$ begin return null; end $$;
+CREATE TABLE
+CREATE FUNCTION
+create trigger c_t after insert on c for each row execute function noop();
+CREATE TRIGGER
+do $$ declare r record; n int := 0; s bigint := 0; begin for r in insert into c select g from generate_series(1, 3000) g returning i, i * 2 as d loop n := n + 1; s := s + r.d; if r.i % 1000 = 0 then raise notice '%', r; end if; end loop; raise notice '% %', n, s; end $$;
+NOTICE:  (1000,2000)
+NOTICE:  (2000,4000)
+NOTICE:  (3000,6000)
+NOTICE:  3000 9003000
+DO
+with x as (insert into c select g from generate_series(1, 3000) g returning i) select count(*), sum(i) from x;
+ count |   sum   
+-------+---------
+  3000 | 4501500
+(1 row)
+
+insert into c select 3000 + g / 3000 from generate_series(1, 3000) g returning i;
+ERROR:  insert or update on table "c" violates foreign key constraint "c_i_fkey"
+DETAIL:  Key (i)=(3001) is not present in table "t".
+select count(*) from c;
+ count 
+-------
+  6000
+(1 row)
+
+drop table c;
+DROP TABLE
+drop function nxt, nxtnull, qry, tab, rec, sqlset, sqlrec, one, ins, noop;
+DROP FUNCTION
+drop table t;
+DROP TABLE

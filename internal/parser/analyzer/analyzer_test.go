@@ -179,7 +179,7 @@ func TestAnalyzeWindowFunctionUnsupportedRejected(t *testing.T) {
 	// case is now a genuine non-aggregate, non-window scalar function.
 	expectAnalyzeCode(t, cat,
 		"SELECT abs(aid) OVER () FROM pgbench_accounts",
-		"0A000")
+		"42809")
 }
 
 // TestAnalyzeSRFInLimitOffsetRejected pins M0134-0180 (tsrf.sql): PG rejects
@@ -348,7 +348,7 @@ func TestAnalyzeWindowAggregateFunctionsRejected(t *testing.T) {
 		"42601")
 	expectAnalyzeCode(t, cat,
 		"SELECT sum() OVER () FROM pgbench_accounts",
-		"42601")
+		"42883")
 }
 
 // TestAnalyzeCreateFunctionPassesThrough pins M0015 Stage A step 3:
@@ -381,7 +381,7 @@ func TestAnalyzeWindowFunctionPlacementRejected(t *testing.T) {
 	cat := analyzerCatalog(t)
 	expectAnalyzeCode(t, cat,
 		"SELECT aid FROM pgbench_accounts WHERE row_number() OVER () > 0",
-		"0A000")
+		"42P20")
 	expectAnalyzeCode(t, cat,
 		"SELECT aid FROM pgbench_accounts GROUP BY row_number() OVER ()",
 		"0A000")
@@ -502,33 +502,6 @@ func TestAnalyzeWindowFrameRowsAccepted(t *testing.T) {
 		"SELECT first_value(abalance) OVER (ORDER BY aid ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) FROM pgbench_accounts",
 	}
 	for _, sql := range queries {
-		if err := Analyze(parseOne(t, sql), cat); err != nil {
-			t.Fatalf("Analyze(%q): %v", sql, err)
-		}
-	}
-}
-
-// TestAnalyzeWindowFrameRangeOffsetOrderByCount pins that a RANGE value
-// offset bound (PRECEDING/FOLLOWING) requires exactly one ORDER BY column
-// (42P20, mirroring parse_clause.c's transformFrameOffset); a single ORDER
-// BY column analyzes cleanly (the executor applies the in_range arithmetic,
-// see docs/design/0122-0004-range-offset-window-frame.md).
-func TestAnalyzeWindowFrameRangeOffsetOrderByCount(t *testing.T) {
-	cat := analyzerCatalog(t)
-	// Zero ORDER BY columns → 42P20.
-	expectAnalyzeCode(t, cat,
-		"SELECT sum(abalance) OVER (RANGE 5 PRECEDING) FROM pgbench_accounts",
-		"42P20")
-	// Two ORDER BY columns → 42P20.
-	expectAnalyzeCode(t, cat,
-		"SELECT sum(abalance) OVER (ORDER BY aid, bid RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) FROM pgbench_accounts",
-		"42P20")
-	// Exactly one ORDER BY column → accepted.
-	accepted := []string{
-		"SELECT sum(abalance) OVER (ORDER BY aid RANGE 5 PRECEDING) FROM pgbench_accounts",
-		"SELECT sum(abalance) OVER (ORDER BY aid RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) FROM pgbench_accounts",
-	}
-	for _, sql := range accepted {
 		if err := Analyze(parseOne(t, sql), cat); err != nil {
 			t.Fatalf("Analyze(%q): %v", sql, err)
 		}

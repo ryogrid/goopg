@@ -1,0 +1,107 @@
+create table f(a text, b text, c text);
+CREATE TABLE
+copy f from stdin (format csv, null 'N', force_null (a), force_not_null (b));
+COPY 1
+copy f from stdin (format csv, null 'N', force_null *, force_not_null *);
+COPY 1
+copy f from stdin (format csv, delimiter E'\t', null '\N');
+COPY 1
+copy f from stdin (format csv, quote '''');
+COPY 1
+copy f(a) from stdin (format csv, force_null (b));
+ERROR:  FORCE_NULL column "b" not referenced by COPY
+copy f(a) from stdin (format csv, force_not_null (b));
+ERROR:  FORCE_NOT_NULL column "b" not referenced by COPY
+copy f(a) to stdout (format csv, force_quote (b));
+ERROR:  FORCE_QUOTE column "b" not referenced by COPY
+copy f(a) from stdin (format csv, force_null (zz));
+ERROR:  column "zz" of relation "f" does not exist
+copy f to stdout (format csv, quote '''');
+,N,
+,N,
+a,'b,c',
+'it''s',x,y
+copy f to stdout (format csv, delimiter E'\t', null '\N');
+\N	N	\N
+\N	N	\N
+a	b,c	\N
+it's	x	y
+copy f from stdin (delimiter '|', null 'nil');
+ERROR:  missing data for column "b"
+CONTEXT:  COPY f, line 2: "x\|y"
+copy f from stdin (delimiter '|', null 'nil');
+COPY 1
+select a, a is null an, b, b is null bn, c, c is null cn from f;
+  a   | an |  b  | bn | c | cn 
+------+----+-----+----+---+----
+      | t  | N   | f  |   | t
+      | t  | N   | f  |   | t
+ a    | f  | b,c | f  |   | t
+ it's | f  | x   | f  | y | f
+ a|b  | f  | N   | f  |   | t
+(5 rows)
+
+copy f to stdout (delimiter '|');
+\N|N|\N
+\N|N|\N
+a|b,c|\N
+it's|x|y
+a\|b|N|\N
+create table g(a text);
+CREATE TABLE
+copy g from stdin;
+COPY 5
+copy g from stdin (null 'nil');
+COPY 2
+copy g from stdin csv;
+COPY 2
+copy g from stdin (delimiter 'ab');
+ERROR:  COPY delimiter must be a single one-byte character
+copy g from stdin (delimiter 'a');
+ERROR:  COPY delimiter cannot be "a"
+copy g from stdin (delimiter E'\n');
+ERROR:  COPY delimiter cannot be newline or carriage return
+copy g from stdin (null E'\n');
+ERROR:  COPY null representation cannot use newline or carriage return
+copy g from stdin (format csv, quote ',');
+ERROR:  COPY delimiter and quote must be different
+copy g from stdin (format csv, quote '||');
+ERROR:  COPY quote must be a single one-byte character
+copy g from stdin (format csv, quote '|', escape 'xy');
+ERROR:  COPY escape must be a single one-byte character
+copy g from stdin (format csv, force_null (a), escape '');
+ERROR:  COPY escape must be a single one-byte character
+copy g to stdout (format csv, force_quote (zz));
+ERROR:  column "zz" of relation "g" does not exist
+copy g (a) to stdout (format csv, delimiter ';', escape '\', quote '"');
+X41
+
+xzz
+xN
+"one
+two"
+N
+
+"a
+b"
+"\\."
+select a, a is null from g;
+  a   | ?column? 
+------+----------
+ X41  | f
+ \x04 | f
+ xzz  | f
+ xN   | f
+ one +| f
+ two  | 
+ N    | f
+      | t
+ a   +| f
+ b    | 
+ \.   | f
+(9 rows)
+
+copy (select 'a"b\c' x) to stdout (format csv, escape '\');
+"a\"b\\c"
+copy (select 'a"b\c' x) to stdout (format csv, quote '\');
+\a"b\\c\

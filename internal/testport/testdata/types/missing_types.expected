@@ -1,0 +1,483 @@
+-- Every definition that names a type looks it up.
+\set VERBOSITY verbose
+create schema d;
+CREATE SCHEMA
+create schema e;
+CREATE SCHEMA
+create table t1(x nosuch);
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: create table t1(x nosuch);
+                          ^
+create table t2(x public.nosuch);
+ERROR:  42704: type "public.nosuch" does not exist
+LINE 1: create table t2(x public.nosuch);
+                          ^
+create table t2a(x d."Q");
+ERROR:  42704: type "d.Q" does not exist
+LINE 1: create table t2a(x d."Q");
+                           ^
+create table t2b(x "Q");
+ERROR:  42704: type "Q" does not exist
+LINE 1: create table t2b(x "Q");
+                           ^
+create table t3(x d.nosuch[]);
+ERROR:  42704: type "d.nosuch[]" does not exist
+LINE 1: create table t3(x d.nosuch[]);
+                          ^
+create table t3(x nosuch[]);
+ERROR:  42704: type "nosuch[]" does not exist
+LINE 1: create table t3(x nosuch[]);
+                          ^
+create table t4(x nos.nosuch);
+ERROR:  3F000: schema "nos" does not exist
+LINE 1: create table t4(x nos.nosuch);
+                          ^
+create table if not exists t5(a int, b serial, c bigserial, d numeric(3,1), e double precision, f timestamp(3) with time zone, g char(3)[], h "char", i interval day to second, j bit varying(3), k national character varying(3), l float, m float(3), o time, p name, q int2vector, r pg_catalog.int4, s information_schema.sql_identifier, u regclass, v pg_class, w pg_catalog.pg_class, x xid8, y int4multirange, z tid);
+CREATE TABLE
+create table if not exists t5(x nosuch);
+NOTICE:  42P07: relation "t5" already exists, skipping
+CREATE TABLE
+create table t5(x nosuch);
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: create table t5(x nosuch);
+                          ^
+create table t6(x serial[]);
+ERROR:  0A000: array of serial is not implemented
+LINE 1: create table t6(x serial[]);
+                          ^
+create table t6(x public.serial);
+ERROR:  42704: type "public.serial" does not exist
+LINE 1: create table t6(x public.serial);
+                          ^
+create table t6 (like t5, x nosuch);
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: create table t6 (like t5, x nosuch);
+                                    ^
+create table t6(x t5, y t5[], z d.t5);
+ERROR:  42704: type "d.t5" does not exist
+LINE 1: create table t6(x t5, y t5[], z d.t5);
+                                        ^
+alter table t5 add x1 d.nosuch;
+ERROR:  42704: type "d.nosuch" does not exist
+LINE 1: alter table t5 add x1 d.nosuch;
+                              ^
+alter table t5 add y1 "Nosuch", add z1 int;
+ERROR:  42704: type "Nosuch" does not exist
+LINE 1: alter table t5 add y1 "Nosuch", add z1 int;
+                              ^
+alter table t5 add a nosuch;
+ERROR:  42701: column "a" of relation "t5" already exists
+alter table t5 alter a type d."N";
+ERROR:  42704: type "d.N" does not exist
+LINE 1: alter table t5 alter a type d."N";
+                                    ^
+alter table t5 add x2 t6;
+ERROR:  42704: type "t6" does not exist
+LINE 1: alter table t5 add x2 t6;
+                              ^
+alter table t5 alter a type bigint;
+ALTER TABLE
+alter table nosuch add x nosuch;
+ERROR:  42P01: relation "nosuch" does not exist
+alter table if exists nosuch add x nosuch;
+NOTICE:  00000: relation "nosuch" does not exist, skipping
+ALTER TABLE
+create foreign data wrapper w;
+CREATE FOREIGN DATA WRAPPER
+create server s foreign data wrapper w;
+CREATE SERVER
+create foreign table f1(x public.c) server s;
+ERROR:  42704: type "public.c" does not exist
+LINE 1: create foreign table f1(x public.c) server s;
+                                  ^
+create foreign table f2(x cc) server s;
+ERROR:  42704: type "cc" does not exist
+LINE 1: create foreign table f2(x cc) server s;
+                                  ^
+create foreign table f3(x int, y t5) server s;
+CREATE FOREIGN TABLE
+create function f(d.q) returns int language sql as 'select 1';
+ERROR:  42704: type d.q does not exist
+LINE 1: create function f(d.q) returns int language sql as 'select 1...
+                          ^
+create function f(x int) returns d.q language sql as 'select 1';
+ERROR:  42704: type "d.q" does not exist
+create function f(x int) returns table (a d.q) language sql as 'select 1';
+ERROR:  42704: type d.q does not exist
+LINE 1: create function f(x int) returns table (a d.q) language sql ...
+                                                  ^
+create function f(q) returns int language sql as 'select 1';
+ERROR:  42704: type q does not exist
+LINE 1: create function f(q) returns int language sql as 'select 1';
+                          ^
+create function f(x int, out y nosuch) language sql as 'select 1';
+ERROR:  42704: type nosuch does not exist
+LINE 1: create function f(x int, out y nosuch) language sql as 'sele...
+                                       ^
+create function f() returns setof nosuch language sql as 'select 1';
+ERROR:  42704: type "nosuch" does not exist
+create function f() returns nosuch[] language plpgsql as 'begin end';
+ERROR:  42704: type "nosuch[]" does not exist
+create procedure f(x nosuch) language sql as '';
+ERROR:  42704: type nosuch does not exist
+LINE 1: create procedure f(x nosuch) language sql as '';
+                             ^
+create function f(x nosc.q) returns int language sql as 'select 1';
+ERROR:  3F000: schema "nosc" does not exist
+LINE 1: create function f(x nosc.q) returns int language sql as 'sel...
+                            ^
+create function f(x int) returns nosc.q language sql as 'select 1';
+ERROR:  3F000: schema "nosc" does not exist
+create function f(x anyelement, y anyarray) returns anyelement language sql as 'select x';
+CREATE FUNCTION
+create function g(x t5) returns setof t5 language sql as 'select * from t5';
+CREATE FUNCTION
+create function tr() returns trigger language plpgsql as 'begin return new; end';
+CREATE FUNCTION
+create function g2(variadic x int[], y nosuch default 1) returns void language sql as 'select 1';
+ERROR:  42704: type nosuch does not exist
+LINE 1: create function g2(variadic x int[], y nosuch default 1) ret...
+                                               ^
+create function g3() returns record language sql as 'select 1,2';
+CREATE FUNCTION
+create function g4(int, text = 'x', double precision = 1) returns character varying language sql as 'select $2';
+CREATE FUNCTION
+create function g5(x refcursor) returns refcursor language plpgsql as 'begin return x; end';
+CREATE FUNCTION
+create domain dq as d.nosuch;
+ERROR:  42704: type "d.nosuch" does not exist
+LINE 1: create domain dq as d.nosuch;
+                            ^
+create domain dq as "Nosuch";
+ERROR:  42704: type "Nosuch" does not exist
+LINE 1: create domain dq as "Nosuch";
+                            ^
+create domain dq as nosuch[];
+ERROR:  42704: type "nosuch[]" does not exist
+LINE 1: create domain dq as nosuch[];
+                            ^
+create domain dq as numeric(3,1)[];
+CREATE DOMAIN
+create domain dq2 as dq;
+CREATE DOMAIN
+create domain dq3 as t5;
+CREATE DOMAIN
+create domain dq4 as character varying(3) check (value <> '');
+CREATE DOMAIN
+create domain dq5 as serial;
+ERROR:  42704: type "serial" does not exist
+LINE 1: create domain dq5 as serial;
+                             ^
+create type ct as (a d.q);
+ERROR:  42704: type "d.q" does not exist
+create type ct as (a int, b qq);
+ERROR:  42704: type "qq" does not exist
+create type ct as (a q[]);
+ERROR:  42704: type "q[]" does not exist
+create type ct as (a double precision, b numeric(3,1)[], c character varying (3), d t5, e dq, f timestamp with time zone);
+CREATE TYPE
+create type ct2 as (a ct, b ct[]);
+CREATE TYPE
+alter type ct add attribute g nosuch;
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: alter type ct add attribute g nosuch;
+                                      ^
+alter type ct alter attribute a type nosuch;
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: alter type ct alter attribute a type nosuch;
+                                             ^
+alter type ct add attribute g int, add attribute h nosuch;
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: alter type ct add attribute g int, add attribute h nosuch;
+                                                           ^
+alter type ct add attribute g d.nosuch cascade;
+ERROR:  42704: type "d.nosuch" does not exist
+LINE 1: alter type ct add attribute g d.nosuch cascade;
+                                      ^
+create type rt as range (subtype = d.q);
+ERROR:  42704: type "d.q" does not exist
+create type rt as range (subtype = nosuch);
+ERROR:  42704: type "nosuch" does not exist
+create type rt as range (subtype = float8);
+CREATE TYPE
+create type rt as range (subtype = nosuch);
+ERROR:  42710: type "rt" already exists
+create table t7(a rt, b rtmultirange, c rt[], d multirange);
+ERROR:  42704: type "rtmultirange" does not exist
+LINE 1: create table t7(a rt, b rtmultirange, c rt[], d multirange);
+                                ^
+create type e.en as enum ('a');
+CREATE TYPE
+create type d.co as (a int);
+CREATE TYPE
+create domain d.dd as int;
+CREATE DOMAIN
+create type d.ra as range (subtype=int);
+CREATE TYPE
+create table d.tt(a int);
+CREATE TABLE
+create table t8 (a en);
+ERROR:  42704: type "en" does not exist
+LINE 1: create table t8 (a en);
+                           ^
+create table t8(a co);
+ERROR:  42704: type "co" does not exist
+LINE 1: create table t8(a co);
+                          ^
+create table t8 (a dd);
+ERROR:  42704: type "dd" does not exist
+LINE 1: create table t8 (a dd);
+                           ^
+create table t8 (a ra);
+ERROR:  42704: type "ra" does not exist
+LINE 1: create table t8 (a ra);
+                           ^
+create table t8 (a tt);
+ERROR:  42704: type "tt" does not exist
+LINE 1: create table t8 (a tt);
+                           ^
+create function h(en) returns int language sql as 'select 1';
+ERROR:  42704: type en does not exist
+LINE 1: create function h(en) returns int language sql as 'select 1'...
+                          ^
+create domain dz as en;
+ERROR:  42704: type "en" does not exist
+LINE 1: create domain dz as en;
+                            ^
+create type cz as (a co);
+ERROR:  42704: type "co" does not exist
+set search_path = public, e, d;
+SET
+create table t8 (a en, b co, c dd, e ra, f tt, g en[]);
+CREATE TABLE
+create function h(en, co[]) returns dd language sql as 'select 1';
+CREATE FUNCTION
+create domain dz as en;
+CREATE DOMAIN
+reset search_path;
+RESET
+select a from t8;
+ a 
+---
+(0 rows)
+
+create temp table tmp1(a int);
+CREATE TABLE
+create temp table tmp2(a tmp1);
+CREATE TABLE
+create temp table tmp3(a pg_temp.tmp1);
+CREATE TABLE
+create temp table tmp3(a tmp9);
+ERROR:  42704: type "tmp9" does not exist
+LINE 1: create temp table tmp3(a tmp9);
+                                 ^
+create table t9 as select 1::int4 as x, null::nosuch;
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: create table t9 as select 1::int4 as x, null::nosuch;
+                                                      ^
+create sequence sq as nosuch;
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: create sequence sq as nosuch;
+                              ^
+create table t9 of nosuch;
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: create table t9 of nosuch;
+                           ^
+create cast (nosuch as int) without function;
+ERROR:  42704: type "nosuch" does not exist
+create cast (int as nosuch) without function;
+ERROR:  42704: type "nosuch" does not exist
+create function csh() returns shl language internal as 'int4in';
+NOTICE:  42704: type "shl" is not yet defined
+DETAIL:  Creating a shell type definition.
+CREATE FUNCTION
+create table t10(a shl);
+ERROR:  42704: type "shl" is only a shell
+LINE 1: create table t10(a shl);
+                           ^
+create type shl2;
+CREATE TYPE
+create table t10(a shl2);
+ERROR:  42704: type "shl2" is only a shell
+LINE 1: create table t10(a shl2);
+                           ^
+create function sh2(shl2) returns int language sql as 'select 1';
+ERROR:  42P13: SQL function cannot accept shell type shl2
+LINE 1: create function sh2(shl2) returns int language sql as 'selec...
+                            ^
+create domain dsh as shl2;
+ERROR:  42704: type "shl2" is only a shell
+LINE 1: create domain dsh as shl2;
+                             ^
+create type csh as (a shl2);
+ERROR:  42704: type "shl2" is only a shell
+create type "Q" as enum ('a');
+CREATE TYPE
+create table a1(x "Q", y public."Q"[]);
+CREATE TABLE
+create schema "S";
+CREATE SCHEMA
+create type "S"."T" as (a int, "B c" text);
+CREATE TYPE
+create table a4 (x "S"."T");
+CREATE TABLE
+create function fq(x "S"."T", y "Q") returns "S"."T"[] language sql as 'select array[$1]';
+CREATE FUNCTION
+create domain dq as "Q";
+ERROR:  42710: type "dq" already exists
+create type cq as (a "Q", b "S"."T");
+CREATE TYPE
+create table "S"."Tb"(i int);
+CREATE TABLE
+create table a5(x "S"."Tb");
+CREATE TABLE
+create schema sn create table t1 (a int) create table t2 (b int);
+CREATE SCHEMA
+create schema authorization postgres;
+CREATE SCHEMA
+create table int4x(a "int4", b "varchar"(3), c "Int4");
+ERROR:  42704: type "Int4" does not exist
+LINE 1: create table int4x(a "int4", b "varchar"(3), c "Int4");
+                                                       ^
+create function ff(a _int4, b _text) returns _int4 language sql as 'select $1';
+CREATE FUNCTION
+create table a6 (x _text, z anyarray);
+ERROR:  42P16: column "z" has pseudo-type anyarray
+create table a6(x unknown);
+ERROR:  42P16: column "x" has pseudo-type unknown
+create table a6 (x record);
+ERROR:  42P16: column "x" has pseudo-type record
+create table a6(x cstring);
+ERROR:  42P16: column "x" has pseudo-type cstring
+create domain dd as anyelement;
+ERROR:  42804: "anyelement" is not a valid base type for a domain
+LINE 1: create domain dd as anyelement;
+                            ^
+set check_function_bodies = off;
+SET
+create aggregate ag(nosuch) (sfunc = int4pl, stype = int4);
+ERROR:  42704: type nosuch does not exist
+LINE 1: create aggregate ag(nosuch) (sfunc = int4pl, stype = int4);
+                            ^
+create aggregate ag(int) (sfunc = int4pl, stype = nosuch);
+ERROR:  42704: type "nosuch" does not exist
+create operator ### (leftarg = nosuch, rightarg = int, function = int4pl);
+ERROR:  42704: type "nosuch" does not exist
+select * from json_to_record('{}') as (a nosuch);
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: select * from json_to_record('{}') as (a nosuch);
+                                                 ^
+select * from unnest(array[1]) x(a nosuch);
+ERROR:  42601: a column definition list is only allowed for functions returning "record"
+LINE 1: select * from unnest(array[1]) x(a nosuch);
+                                         ^
+select null::nosuch, cast(1 as d.nosuch);
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: select null::nosuch, cast(1 as d.nosuch);
+                     ^
+create table a7 as select 1 where false;
+SELECT 0
+create view v7 as select 1::nosuch;
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: create view v7 as select 1::nosuch;
+                                    ^
+begin;
+BEGIN
+create type txt as enum ('x');
+CREATE TYPE
+create table t11(a txt);
+CREATE TABLE
+rollback;
+ROLLBACK
+create table t11(a txt);
+ERROR:  42704: type "txt" does not exist
+LINE 1: create table t11(a txt);
+                           ^
+set search_path = '';
+SET
+create table public.b1(a "Q");
+ERROR:  42704: type "Q" does not exist
+LINE 1: create table public.b1(a "Q");
+                                 ^
+create table public.b1(a public."Q", b int, c text);
+CREATE TABLE
+reset search_path;
+RESET
+create table t9c (x int default 1::nosuch);
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: create table t9c (x int default 1::nosuch);
+                                           ^
+create table t9d (x int);
+CREATE TABLE
+alter table t9d add check (x::nosuch = 1);
+ERROR:  42704: type "nosuch" does not exist
+create index on t9d ((x::nosuch));
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: create index on t9d ((x::nosuch));
+                                 ^
+create view v9 as select x::nosuch from t9d;
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: create view v9 as select x::nosuch from t9d;
+                                    ^
+create cast (nosuch as int) without function;
+ERROR:  42704: type "nosuch" does not exist
+create cast (int as nosuch) without function;
+ERROR:  42704: type "nosuch" does not exist
+create cast (int as d.nosuch) with inout;
+ERROR:  42704: type "d.nosuch" does not exist
+create domain d9 as int check (value::nosuch = 1);
+ERROR:  42704: type "nosuch" does not exist
+create domain d9 as int default 1::nosuch;
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: create domain d9 as int default 1::nosuch;
+                                           ^
+create trigger tg before insert on t9d for each row when (new.x::nosuch = 1) execute function suppress_redundant_updates_trigger();
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: ...tg before insert on t9d for each row when (new.x::nosuch = 1...
+                                                             ^
+create table t9p (x int) partition by range ((x::nosuch));
+ERROR:  42704: type "nosuch" does not exist
+create materialized view m9 as select 1::nosuch;
+ERROR:  42704: type "nosuch" does not exist
+LINE 1: create materialized view m9 as select 1::nosuch;
+                                                 ^
+create operator ### (leftarg = nosuch, rightarg = int, function = int4pl);
+ERROR:  42704: type "nosuch" does not exist
+comment on type nosuch is 'x';
+ERROR:  42704: type "nosuch" does not exist
+alter type nosuch owner to postgres;
+ERROR:  42704: type "nosuch" does not exist
+create materialized view m9 as select nocol from t9d;
+ERROR:  42703: column "nocol" does not exist
+LINE 1: create materialized view m9 as select nocol from t9d;
+                                              ^
+\set VERBOSITY terse
+set client_min_messages = warning;
+SET
+create type mv;
+CREATE TYPE
+CREATE FUNCTION mvin(cstring, oid, integer) RETURNS mv LANGUAGE internal IMMUTABLE PARALLEL SAFE STRICT AS 'varcharin';
+CREATE FUNCTION
+CREATE FUNCTION mvout(mv) RETURNS cstring LANGUAGE internal IMMUTABLE PARALLEL SAFE STRICT AS 'varcharout';
+CREATE FUNCTION
+alter type mv set (storage = extended);
+ERROR:  type "mv" is only a shell
+create type mv (input = mvin, output = mvout, alignment = integer, storage = main);
+CREATE TYPE
+select typisdefined from pg_type where typname='mv';
+ typisdefined 
+--------------
+ t
+(1 row)
+
+create domain mvd as mv; create table mt(a mv);
+CREATE DOMAIN
+CREATE TABLE
+create table partitioned (a int, b int) partition by list ((row(a, b)::partitioned));
+CREATE TABLE
+create table ownrow (a int, b int, check (row(a, b)::ownrow is not null));
+CREATE TABLE
+create table ownrow2 (a int, b int, c ownrow2);
+ERROR:  type "ownrow2" does not exist at character 39
+insert into ownrow values (1,2);
+INSERT 0 1

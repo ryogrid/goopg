@@ -58,6 +58,10 @@ type indexScanInputs struct {
 	relTuples   float64 // baserel->tuples, pre-restriction
 	indexPages  float64 // index->pages
 	indexTuples float64 // index->tuples
+	// predicateInSelectivity: selectivity counts the predicate of a partial index
+	// (withPartialPredicate), so it is a share of the relation's rows. Otherwise it
+	// is taken as one of the index's.
+	predicateInSelectivity bool
 	treeHeight  int     // index->tree_height
 	// selectivity is `indexSelectivity`: the fraction of the heap the index
 	// quals admit. 1.0 for an ordering-only scan, which is the only kind this
@@ -166,23 +170,35 @@ func relQualOpCount(rel *RelOptInfo) float64 {
 	return localQualOpCount(rel.baseLeaf)
 }
 
-// paramIndexQualOpCount is the qpqual count for a PARAMETERISED index path
-// (R1, plan-parity-fix-take2). PG's qpquals are the clauses evaluated on the
-// heap tuple: `baserestrictinfo + ppi_clauses` minus the index quals
-// (costsize.c:806-820). Here that is every local conjunct (none is an index
-// qual on this path — the index quals come from the join clauses) plus the
-// movable join clauses the probe does not bind (`nBound - nIndexQuals`).
-//
-// The two populations are ADDED, never subtracted from one another:
-// `nIndexQuals` is drawn from the `nBound` set, so the second term cannot go
-// negative. The floor is belt-and-braces — a negative count would CREDIT the
-// index path, i.e. re-create the asymmetry R1 exists to remove.
-func paramIndexQualOpCount(leaf Node, nBound, nIndexQuals int) float64 {
-	unbound := nBound - nIndexQuals
-	if unbound < 0 {
-		unbound = 0
+// paramQualOps is the qpqual cost per heap tuple of a scan of rel with the parameters
+// req, in operators: the conditions of rel alone, and the join clauses movable into it
+// (ppi_clauses, one of each equivalence class) that the index does not enforce
+// (extract_nonindex_conditions).
+func (s *searchCtx) paramQualOps(rel *RelOptInfo, req RelSet, index []indexPathClause) float64 {
+	ops := relQualOpCount(rel)
+	if s == nil || s.clauses == nil || rel == nil {
+		return ops
 	}
-	return localQualOpCount(leaf) + float64(unbound)
+	enforced := map[*restrictInfo]bool{}
+	classes := map[int]bool{}
+	for _, c := range index {
+		if c.ri != nil {
+			enforced[c.ri.written()] = true
+			classes[c.ri.ecID] = c.ri.ecID != noEquivClass
+		}
+	}
+	var movable []*restrictInfo
+	for _, ri := range s.clauses.all {
+		if ri != nil && ri.relids != rel.Relids && joinClauseIsMovableInto(ri, rel.Relids, rel.Relids|req) &&
+			!enforced[ri.written()] && !classes[ri.ecID] {
+			movable = append(movable, ri)
+		}
+	}
+	for _, ri := range oneClausePerEquivClass(movable) {
+		_, per := qualEvalOpsPriced(ri.clause, false)
+		ops += per + subPlanJoinQualOps(ri.clause)
+	}
+	return ops
 }
 
 // costIndexScan is `cost_index` (costsize.c:520) for a single, non-parallel,
@@ -349,6 +365,9 @@ func btreeIndexAMCostPages(cp costParams, in indexScanInputs) (startup, total, i
 		boundSel = in.selectivity
 	}
 	numIndexTuples := boundSel * in.indexTuples
+	if in.predicateInSelectivity {
+		numIndexTuples = boundSel * in.relTuples
+	}
 	if numIndexTuples < 0 {
 		numIndexTuples = 0
 	}
@@ -592,7 +611,7 @@ func estimateIndexGeometry(cat catalog.Catalog, idx *catalog.Index, tbl *catalog
 	// coordinates, so no search context is needed here.
 	if idx != nil && idx.HasPredicate && tbl != nil &&
 		tbl.Stats != nil && tbl.Stats.Analyzed && len(tbl.Stats.Columns) > 0 {
-		if rp, err := ResolveIndexPredicateOf(idx, tbl); err == nil && rp != nil {
+		if rp, err := ResolveIndexPredicateOf(cat, idx, tbl); err == nil && rp != nil {
 			if sel := clauseSelectivity(rp, &SeqScan{Table: tbl}); sel > 0 && sel <= 1 {
 				indexTuples = relTuples * sel
 				if indexTuples < 1 {
@@ -630,8 +649,9 @@ func estimateIndexGeometry(cat catalog.Catalog, idx *catalog.Index, tbl *catalog
 	// the index relation it opened (M0146-0178 slice 2): the package-level
 	// lookup put a DBOid-less index in database 1, missed the file in
 	// database 5, and priced the width guess instead.
-	if real, ok := catalog.IndexRealPagesIn(cat, idx); ok && real > 0 {
-		indexPages = float64(real)
+	file := indexFileOf(cat, idx)
+	if file.pages > 0 {
+		indexPages = float64(file.pages)
 		if perPage < indexTuples/indexPages {
 			perPage = math.Ceil(indexTuples / indexPages)
 		}
@@ -644,10 +664,8 @@ func estimateIndexGeometry(cat catalog.Catalog, idx *catalog.Index, tbl *catalog
 	// roots, height 0, where the tuple-count guess below said 1 and priced
 	// every descent 0.125 too high). The estimate stays the fallback for a
 	// catalog with no storage attached.
-	if idx != nil && isBTreeIndex(idx) && idx.HasStorage() {
-		if h, ok := catalog.IndexTreeHeightIn(cat, idx); ok {
-			return indexPages, indexTuples, h
-		}
+	if file.height >= 0 {
+		return indexPages, indexTuples, file.height
 	}
 	// PG's `_bt_getrootheight` reports 0 for a single-page index, which is
 	// what log_fanout(tuples) - 1 gives once the leaf level is discounted.
@@ -659,6 +677,39 @@ func estimateIndexGeometry(cat catalog.Catalog, idx *catalog.Index, tbl *catalog
 		}
 	}
 	return indexPages, indexTuples, treeHeight
+}
+
+// indexFile is what get_relation_info reads of an index's file: its pages, or 0,
+// and the height of its tree, or -1.
+type indexFile struct {
+	pages  int64
+	height int
+}
+
+// indexFileOf reads it once per statement.
+func indexFileOf(cat catalog.Catalog, idx *catalog.Index) indexFile {
+	st := planStateOf(cat)
+	if st != nil {
+		if f, ok := st.indexFiles[idx]; ok {
+			return f
+		}
+	}
+	f := indexFile{height: -1}
+	if real, ok := catalog.IndexRealPagesIn(cat, idx); ok {
+		f.pages = real
+	}
+	if idx != nil && isBTreeIndex(idx) && idx.HasStorage() {
+		if h, ok := catalog.IndexTreeHeightIn(cat, idx); ok {
+			f.height = h
+		}
+	}
+	if st != nil {
+		if st.indexFiles == nil {
+			st.indexFiles = map[*catalog.Index]indexFile{}
+		}
+		st.indexFiles[idx] = f
+	}
+	return f
 }
 
 // indexTupleWidth is the on-page size of one B-tree entry: the key columns'

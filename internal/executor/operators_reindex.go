@@ -16,10 +16,9 @@ package executor
 // section for the remaining single-scan-without-revalidation gap).
 
 import (
-	"context"
-	"encoding/binary"
+	"bytes"
+	"cmp"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -27,13 +26,15 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
-	"github.com/goopg/goopg/internal/utils/activity"
 )
 
 type reindexOp struct {
 	stmt *parser.ReindexStmt
 	ctx  *Context
 	done bool
+	// skipChecks: rows that were in the table before are not checked for
+	// duplicates again (reindex_index's skip_constraint_checks).
+	skipChecks bool
 }
 
 func newReindexOp(s *parser.ReindexStmt) *reindexOp { return &reindexOp{stmt: s} }
@@ -83,6 +84,9 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 	}
 	// REINDEX DATABASE (its name is optional since PG 15) rebuilds the
 	// indexes of every user table of the current database. M0095-0004n2b.
+	if err := o.checkDatabasePermission(); err != nil {
+		return nil, err
+	}
 	if strings.EqualFold(o.stmt.ObjectType, "DATABASE") {
 		return nil, o.reindexDatabase()
 	}
@@ -107,13 +111,16 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 	// both object types here so the synthetic TOAST name resolves before the
 	// real-relation lookups below (which would only see numeric pg_toast names).
 	// M0118-0008 (reindex-concurrently-toast, design 0118-0088).
-	if im, isMem := o.ctx.Catalog.(*catalog.InMemory); isMem && strings.EqualFold(name.Schema, "pg_toast") {
+	if im, isMem := o.ctx.Catalog.(*catalog.InMemory); isMem && name.Schema == "pg_toast" {
 		toastOID, _, ok := im.LookupToastRel(name.Schema, name.Name)
 		if !ok {
 			return nil, &ExecError{
 				Code:    "42P01",
 				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
 			}
+		}
+		if parent, pok := im.ToastParentTable(toastOID); pok && !maintenancePermitted(o.ctx, parent) {
+			return nil, permissionDeniedFor(strings.ToLower(o.stmt.ObjectType), name.Name)
 		}
 		// A TOAST relation is a system relation and cannot be moved to
 		// another tablespace (reindex_index, ReindexRelationConcurrently;
@@ -183,14 +190,16 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		cat := ctxPlanCatalog(o.ctx)
 		idx, ok := cat.LookupIndex(name)
 		if !ok {
-			// Try unqualified.
-			idx, ok = cat.LookupIndex(parser.ObjectName{Name: name.Name})
-		}
-		if !ok {
 			return nil, &ExecError{
 				Code:    "42P01",
 				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
 			}
+		}
+		if idx.Table != nil && !maintenancePermitted(o.ctx, idx.Table) {
+			return nil, permissionDeniedFor("index", idx.Name)
+		}
+		if idx.Table != nil && idx.Table.PartitionMethod != "" {
+			return nil, o.reindexPartitions(idx.Table, idx)
 		}
 		// REINDEX INDEX CONCURRENTLY physically rebuilds via a shadow-file
 		// build-then-swap (rebuildIndexConcurrently) so concurrent readers
@@ -208,15 +217,16 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		cat := ctxPlanCatalog(o.ctx)
 		tbl, ok := cat.LookupTable(name)
 		if !ok {
-			if tbl, ok = cat.LookupTable(parser.ObjectName{Name: name.Name}); !ok {
-				return nil, &ExecError{
-					Code:    "42P01",
-					Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
-				}
+			return nil, &ExecError{
+				Code:    "42P01",
+				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
 			}
 		}
-		if err := checkMaintainsTable(tbl); err != nil {
+		if err := checkMaintainsTable(o.ctx, tbl); err != nil {
 			return nil, err
+		}
+		if tbl.PartitionMethod != "" {
+			return nil, o.reindexPartitions(tbl, nil)
 		}
 		// REINDEX TABLE CONCURRENTLY waits for every transaction that holds a
 		// lock on the table to finish before it can swap in the rebuilt
@@ -241,10 +251,8 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		// on each table for the duration of that table's own rebuild (via
 		// rebuildTableIndexes/rebuildIndex, same as REINDEX TABLE), which
 		// conflicts with a concurrent SHARE UPDATE EXCLUSIVE holder and so
-		// waits there; REINDEX SCHEMA CONCURRENTLY takes no conflicting lock
-		// and instead waits for existing lockers to drain (the CONCURRENTLY
-		// contract), with its physical rebuild staying a no-op, same as
-		// REINDEX TABLE/INDEX CONCURRENTLY. Relations are processed in OID
+		// waits there; REINDEX SCHEMA CONCURRENTLY waits for existing lockers
+		// to drain first. Relations are processed in OID
 		// (creation) order so the stall lands on the earliest-created locked
 		// table first — which lets a concurrent DROP of a later,
 		// not-yet-reached table proceed while the reindex waits. Such a
@@ -258,19 +266,13 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		if name.Schema != "" {
 			schemaName = name.Schema
 		}
-		for _, tn := range o.schemaTableNamesByOID(schemaName) {
-			tbl, ok := o.ctx.Catalog.LookupTable(tn, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if !ok {
-				continue
-			}
-			if o.stmt.Concurrently {
-				if err := o.rebuildTableIndexesConcurrently(tbl, o.stmt.Pos()); err != nil {
-					return nil, err
-				}
-			} else if err := o.rebuildTableIndexes(tbl, o.stmt.Pos()); err != nil {
-				return nil, err
+		if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+			nsDB := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+			if im.SchemaOID(schemaName, nsDB) != 0 && !mayReindexAll(im, o.ctx, im.SchemaOwnerOID(schemaName, nsDB)) {
+				return nil, notOwner("schema", schemaName)
 			}
 		}
+		return nil, o.reindexTables(o.tablesWithStorage(schemaName))
 	case "SYSTEM":
 		// ReindexMultipleTables REINDEX_OBJECT_SYSTEM: every system catalog of
 		// the current database. M0095-0004n2e2. CONCURRENTLY is refused first,
@@ -283,6 +285,29 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		}
 	}
 	return nil, EOF
+}
+
+const rolePgMaintain = 6337
+
+// mayReindexAll is ReindexMultipleTables' check for a schema or a database
+// owned by owner.
+func mayReindexAll(im *catalog.InMemory, ctx *Context, owner uint32) bool {
+	role := currentRoleOID(im, ctx)
+	return im.HasPrivsOfRole(role, aclOwnerOrBootstrap(owner)) || im.HasPrivsOfRole(role, rolePgMaintain)
+}
+
+func (o *reindexOp) checkDatabasePermission() error {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok || !strings.EqualFold(o.stmt.ObjectType, "DATABASE") && !strings.EqualFold(o.stmt.ObjectType, "SYSTEM") {
+		return nil
+	}
+	if o.stmt.Name != "" && o.stmt.Name != o.ctx.CurrentDatabase {
+		return nil // reported by the statement
+	}
+	if !mayReindexAll(im, o.ctx, im.DatabaseOwner(o.ctx.CurrentDatabase)) {
+		return notOwner("database", o.ctx.CurrentDatabase)
+	}
+	return nil
 }
 
 // rebuildIndex physically rebuilds idx's on-disk btree pages from a fresh
@@ -304,6 +329,12 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 // could be mid-read of the very pages TruncateRelation is about to discard —
 // while the rebuild is in flight.
 func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
+	if err := checkForeignDroppedColumn(idx.Table); err != nil {
+		return err
+	}
+	if err := checkIndexNotInUse(o.ctx, idx, "REINDEX INDEX"); err != nil {
+		return err
+	}
 	if idx == nil || idx.Method != "btree" || idx.Table == nil {
 		return nil
 	}
@@ -325,15 +356,19 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	}
 	var predExpr optimizer.Expr
 	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(idx, tbl)
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(storedPlanCatalog(o.ctx), idx, tbl)
 	}
 	idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
 	tblRel := o.ctx.Catalog.RelFileNode(tbl)
-	release, err := o.acquireReindexLocks(idxRel, tblRel)
-	if err != nil {
+	// Held to the end of the transaction: until the swap is committed another
+	// session's row would go only into the new file, and a rollback loses it.
+	if err := o.ctx.acquireRelLockHeld(tblRel, lmgr.ShareLock); err != nil {
 		return err
 	}
-	defer release()
+	if err := o.ctx.lockRelationExclusive(idxRel); err != nil {
+		return err
+	}
+	idxRel = o.ctx.Catalog.IndexRelFileNode(idx)
 	// reindex_index → RelationSetNewRelfilenumber: the index is built into a
 	// new file under a fresh relfilenode (GetNewRelFileNumber draws from the
 	// OID counter); the new file goes if the transaction aborts, the old one
@@ -341,9 +376,11 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	// M0095-0004n2b.
 	newRel := idxRel
 	newRel.RelOid = o.ctx.Catalog.AllocOID()
-	scheduled := createdRelationStorage(o.ctx, newRel, false)
+	scheduled := createdRewriteStorage(o.ctx, newRel, false)
 	dop := &ddlOp{ctx: o.ctx}
-	if err := dop.bulkBuildBTreeFull(idx, newRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
+	skipped := o.skipChecks && (idx.Unique || idx.IsExclusion)
+	unique := idx.Unique && !skipped
+	if err := dop.bulkBuildBTreeFull(idx, newRel, tbl, cols, resolveIndexKeyExprs(storedPlanCatalog(o.ctx), tbl, idx), unique, unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
 		if !scheduled {
 			_ = removeRelationStorage(o.ctx.Pool, o.ctx.FSM, o.ctx.VM, newRel, false)
 		}
@@ -352,7 +389,11 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	if err := o.setIndexRelfilenode(idx, idxRel, newRel, scheduled); err != nil {
 		return err
 	}
-	return o.markRebuiltIndexValid(idx)
+	if skipped {
+		// An invalid index can have duplicates, so it stays invalid.
+		return nil
+	}
+	return o.markRebuiltIndexValid(idx, dop.brokenHotChain)
 }
 
 // setIndexRelfilenode points idx at the file newRel REINDEX just built and
@@ -387,13 +428,41 @@ func (o *reindexOp) setIndexRelfilenode(idx *catalog.Index, oldRel, newRel stora
 // markRebuiltIndexValid is reindex_index's flag repair: an index rebuilt in
 // full is ready and valid again, whatever a failed CREATE INDEX CONCURRENTLY
 // left it as (index_set_state_flags). M0148-0001c3a8a.
-func (o *reindexOp) markRebuiltIndexValid(idx *catalog.Index) error {
-	if !idx.Invalid && !idx.NotReady {
+//
+// An index that was maintained had the same key for all versions in a HOT chain,
+// so brokenChain only matters for one that was not.
+func (o *reindexOp) markRebuiltIndexValid(idx *catalog.Index, brokenChain bool) error {
+	bad := idx.Invalid || idx.NotReady || idx.OutdatedRow
+	if !bad && (idx.CheckXmin == 0 || brokenChain) {
 		return nil
 	}
-	idx.Invalid, idx.NotReady = false, false
-	if catalogHeapSyncAvailable(o.ctx) {
-		return resyncIndexHeapRow(o.ctx, idx)
+	invalid, notReady, outdated, order, checkXmin := idx.Invalid, idx.NotReady, idx.OutdatedRow, idx.Order, idx.CheckXmin
+	recordCatalogUndo(o.ctx, func() {
+		idx.Invalid, idx.NotReady, idx.OutdatedRow, idx.Order, idx.CheckXmin = invalid, notReady, outdated, order, checkXmin
+	})
+	if !brokenChain {
+		idx.CheckXmin = 0
+	} else {
+		if err := o.ctx.MaterializeWriterXID(); err != nil {
+			return err
+		}
+		setIndexCheckXmin(o.ctx, idx, effectiveWriterXID(o.ctx))
+	}
+	idx.Invalid, idx.NotReady, idx.OutdatedRow, idx.Order = false, false, false, nil
+	if !catalogHeapSyncAvailable(o.ctx) {
+		return nil
+	}
+	if err := resyncIndexHeapRow(o.ctx, idx); err != nil {
+		return err
+	}
+	// The start of the server can have found the table's indexes invalid by
+	// the state of this one, so it is the last moment to record the others.
+	for _, other := range o.ctx.Catalog.IndexesOnTable(idx.Table, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+		if other != idx && other.Invalid {
+			if err := resyncIndexHeapRow(o.ctx, other); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -476,28 +545,30 @@ func (o *reindexOp) rotateToastIndexRelfilenode(tbl *catalog.Table) {
 // the shadow build's heap scan never observes an in-flight uncommitted
 // writer as live (isLiveForUniqueCheck, operators_storage.go), which used to
 // raise a spurious 23505 unique-violation when goopg built before waiting.
-// After the build, the copy becomes idx's relfilenode (adoptShadow) under a
-// brief ACCESS EXCLUSIVE hold on the index (acquireReindexLocks — the same
-// locking plain REINDEX INDEX holds for its *entire* rebuild, here held only
-// for the hand-over, which is the whole point of CONCURRENTLY not blocking
-// for the build). pg_class.relfilenode moves to the copy, the old file goes
-// at commit and the copy at abort (M0095-0004n2d1). idx keeps its OID; PG's
-// index_concurrently_swap gives the rebuilt index a new one (M0095-0004n2d2).
-//
-// Known remaining gap (unchanged by this slice, still deferred): PG closes
-// the window between "wait returns" and "build scan completes" with a
-// second wait + validation scan (indexcmds.c, phase 3) that catches rows
-// inserted *during* the build. goopg does not implement that second phase —
-// a write that lands on the table WHILE the shadow build's heap scan is in
-// flight is not guaranteed to appear in the rebuilt index (M0122-0007,
-// design 0122-0007-reindex-physical-rebuild "Deferral").
+// The build itself runs under a SHARE lock on the table, see
+// lockForConcurrentBuild. After it the copy becomes idx's relfilenode
+// (adoptShadow) under an ACCESS EXCLUSIVE lock on the index, which plain
+// REINDEX INDEX holds for its entire rebuild. pg_class.relfilenode moves to
+// the copy, the old file goes at commit and the copy at abort
+// (M0095-0004n2d1), and the index gets a new OID, as with PG's
+// index_concurrently_swap (M0095-0004n2d2).
 func (o *reindexOp) rebuildIndexConcurrently(idx *catalog.Index, pos int) error {
+	// Nobody else sees a temporary table: CONCURRENTLY is ignored (ReindexIndex).
+	if idx != nil && idx.Table != nil && idx.Table.Temp {
+		return o.rebuildIndex(idx, pos)
+	}
+	if err := checkForeignDroppedColumn(idx.Table); err != nil {
+		return err
+	}
 	if idx == nil || idx.Table == nil || idx.Method != "btree" {
 		// Non-btree access method: catalog-only, matches the pre-existing no-op.
 		return nil
 	}
 	tblRel := o.ctx.Catalog.RelFileNode(idx.Table)
 	if err := o.ctx.waitForRelationLockers(tblRel); err != nil {
+		return err
+	}
+	if err := o.lockForConcurrentBuild(tblRel); err != nil {
 		return err
 	}
 	shadow, err := o.buildIndexShadow(idx, pos)
@@ -508,12 +579,10 @@ func (o *reindexOp) rebuildIndexConcurrently(idx *catalog.Index, pos int) error 
 		return nil
 	}
 	idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
-	release, err := o.acquireReindexLocks(idxRel, tblRel)
-	if err != nil {
+	if err := o.ctx.lockRelationExclusive(idxRel); err != nil {
 		o.discardShadow(shadow)
 		return err
 	}
-	defer release()
 	return o.adoptShadow(idx, idxRel, shadow)
 }
 
@@ -533,9 +602,10 @@ func (o *reindexOp) adoptShadow(idx *catalog.Index, idxRel storage.RelFileNode, 
 		if err := o.setIndexRelfilenode(idx, idxRel, shadow.rel, shadow.scheduled); err != nil {
 			return err
 		}
-		return o.markRebuiltIndexValid(idx)
+		return o.markRebuiltIndexValid(idx, shadow.brokenHotChain)
 	}
 	oldOID := idx.OID
+	var constraints []Row
 	if catalogHeapSyncAvailable(o.ctx) {
 		if err := o.ctx.MaterializeWriterXID(); err != nil {
 			return err
@@ -544,7 +614,12 @@ func (o *reindexOp) adoptShadow(idx *catalog.Index, idxRel storage.RelFileNode, 
 		for _, dbOid := range tableCatalogDBOids(o.ctx) {
 			deleteCatalogRowsForOID(o.ctx, dbOid, oldOID, xmax)
 			stampIndexRowsForIndexOID(o.ctx, dbOid, oldOID, xmax)
-			stampConstraintRowsForOID(o.ctx, dbOid, oldOID, xmax)
+			if rows := stampConstraintRowsForIndex(o.ctx, dbOid, oldOID, xmax); constraints == nil {
+				constraints = rows
+			}
+		}
+		if err := dropRelationDepend(o.ctx, oldOID); err != nil {
+			return err
 		}
 	}
 	prevFile := idx.RelFileNodeOID
@@ -568,11 +643,31 @@ func (o *reindexOp) adoptShadow(idx *catalog.Index, idxRel storage.RelFileNode, 
 		if err := syncIndexToCatalogHeap(o.ctx, idx); err != nil {
 			return err
 		}
+		// CopyStatistics, and the old index is dropped.
+		if err := dropIndexStatistics(o.ctx, idx, oldOID); err != nil {
+			return err
+		}
+		if err := writeIndexStatistics(o.ctx, idx); err != nil {
+			return err
+		}
+		if err := writeMovedConstraints(o.ctx, constraints, oldOID, idx.OID); err != nil {
+			return err
+		}
+		for _, class := range []uint32{catalog.RelationRelationId, 2606} {
+			if text, ok := im.GetComment(class, idx.OID, 0, commentDBOid(o.ctx)); ok {
+				if err := storeCommentRow(o.ctx, class, oldOID, 0, ""); err != nil {
+					return err
+				}
+				if err := storeCommentRow(o.ctx, class, idx.OID, 0, text); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	if o.ctx.TxnMgr != nil {
 		o.ctx.TxnMgr.SetRelcacheInvalPending()
 	}
-	return o.markRebuiltIndexValid(idx)
+	return o.markRebuiltIndexValid(idx, shadow.brokenHotChain)
 }
 
 // stampIndexRowsForIndexOID deletes the pg_index heap row of index oid in
@@ -584,16 +679,59 @@ func stampIndexRowsForIndexOID(ctx *Context, dbOid, oid uint32, xmax storage.Tra
 		row, err := catalog.DecodePGIndexPhysicalRow(data, nil)
 		return err == nil && row.IndexRelid == oid
 	})
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		for _, old := range im.SupersededIndexes(oid) {
+			deleteCatalogRowsForOID(ctx, dbOid, old, xmax)
+			stampIndexRowsForIndexOID(ctx, dbOid, old, xmax)
+		}
+	}
 }
 
-// stampConstraintRowsForOID deletes the pg_constraint heap row whose oid is
-// oid: goopg gives a UNIQUE / EXCLUDE constraint its index's OID, so a new
-// index OID means a new constraint row (written by the table resync).
-func stampConstraintRowsForOID(ctx *Context, dbOid, oid uint32, xmax storage.TransactionID) {
+// stampConstraintRowsForIndex deletes the pg_constraint heap rows of the
+// constraints that rely on an index and returns them.
+func stampConstraintRowsForIndex(ctx *Context, dbOid, index uint32, xmax storage.TransactionID) (rows []Row) {
 	rel := storage.RelFileNode{DBOid: dbOid, RelOid: pgConstraintRelOID, Fork: storage.MainFork}
+	cols := PGConstraintColumnsPG18()
 	stampCatalogRowsTuple(ctx, rel, xmax, func(ht storage.HeapTuple) bool {
-		return len(ht.Data) >= 4 && binary.LittleEndian.Uint32(ht.Data[:4]) == oid
+		if !catalogTupleLive(ctx, ht.Header) {
+			return false // of a transaction that was rolled back
+		}
+		row := make(Row, len(cols))
+		if err := DecodeRowIntoMctxPGTuple(row, cols, bytes.Clone(ht.Data), bytes.Clone(ht.Bitmap), int(ht.Header.Infomask2&storage.HeapNattsMask), nil); err != nil ||
+			uint32(row[10].Int) != index {
+			return false
+		}
+		rows = append(rows, row)
+		return true
 	})
+	return rows
+}
+
+// writeMovedConstraints writes the rows back for the index's new OID. goopg gives
+// a constraint the OID of its index.
+func writeMovedConstraints(ctx *Context, rows []Row, oldOID, newOID uint32) error {
+	cols := PGConstraintColumnsPG18()
+	for _, row := range rows {
+		row[10] = NewIntDatum(int64(newOID))
+		if uint32(row[0].Int) == oldOID {
+			row[0] = row[10]
+		}
+		for i, c := range cols {
+			elem, isArray := strings.CutSuffix(c.Type.Name, "[]")
+			if !isArray || row[i].IsNull() {
+				continue
+			}
+			blob, err := encodeArrayValuePGCtx(catalog.Type{Name: elem, IsArray: true}, NewStringDatum(row[i].StringValue()), nil, 0)
+			if err != nil {
+				return err
+			}
+			row[i] = NewBytesDatum(blob)
+		}
+		if _, err := writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), cols, row); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // discardShadow removes a shadow build that will not be adopted (a sibling's
@@ -623,16 +761,21 @@ func (o *reindexOp) discardShadow(shadow indexShadow) {
 // shadow already built for earlier indexes on this table before returning
 // the error. M0122-0007.
 //
-// Known remaining gap (unchanged by this slice, still deferred): PG closes
-// the window between "wait returns" and "build scan completes" with a
-// second wait + validation scan (indexcmds.c, phase 3) that catches rows
-// inserted *during* the build; goopg implements neither CONCURRENTLY form's
-// second phase (design 0122-0007-reindex-physical-rebuild "Deferral").
+// The builds run under a SHARE lock on the table, see lockForConcurrentBuild.
 func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int) error {
+	// Nobody else sees a temporary table: CONCURRENTLY is ignored (ReindexTable).
+	if tbl.Temp {
+		return o.rebuildTableIndexes(tbl, pos)
+	}
 	idxs := o.concurrentlyReindexableIndexes(tbl, true)
 	tblRel := o.ctx.Catalog.RelFileNode(tbl)
 	if err := o.ctx.waitForRelationLockers(tblRel); err != nil {
 		return err
+	}
+	if len(idxs) > 0 {
+		if err := o.lockForConcurrentBuild(tblRel); err != nil {
+			return err
+		}
 	}
 	shadows := make(map[uint32]indexShadow, len(idxs))
 	for _, idx := range idxs {
@@ -653,14 +796,11 @@ func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int)
 			continue
 		}
 		idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
-		release, err := o.acquireReindexLocks(idxRel, tblRel)
-		if err != nil {
+		if err := o.ctx.lockRelationExclusive(idxRel); err != nil {
 			return err
 		}
-		adoptErr := o.adoptShadow(idx, idxRel, shadow)
-		release()
-		if adoptErr != nil {
-			return adoptErr
+		if err := o.adoptShadow(idx, idxRel, shadow); err != nil {
+			return err
 		}
 	}
 	// ReindexRelationConcurrently rebuilds the TOAST table's index with the
@@ -723,14 +863,14 @@ func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (indexShadow, 
 	}
 	var predExpr optimizer.Expr
 	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(idx, tbl)
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(storedPlanCatalog(o.ctx), idx, tbl)
 	}
 	shadowRel := o.ctx.Catalog.IndexRelFileNode(idx)
 	shadowRel.RelOid = o.ctx.Catalog.AllocOID()
 	// RelationCreateStorage's pending delete: an abort removes the copy.
-	scheduled := createdRelationStorage(o.ctx, shadowRel, false)
+	scheduled := createdRewriteStorage(o.ctx, shadowRel, false)
 	dop := &ddlOp{ctx: o.ctx}
-	buildErr := dop.bulkBuildBTreeFull(idx, shadowRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr)
+	buildErr := dop.bulkBuildBTreeFull(idx, shadowRel, tbl, cols, resolveIndexKeyExprs(storedPlanCatalog(o.ctx), tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr)
 	if buildErr != nil {
 		o.removeShadowFile(shadowRel)
 		return indexShadow{}, buildErr
@@ -741,16 +881,17 @@ func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (indexShadow, 
 			return indexShadow{}, &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
 		}
 	}
-	return indexShadow{rel: shadowRel, built: true, scheduled: scheduled}, nil
+	return indexShadow{rel: shadowRel, built: true, scheduled: scheduled, brokenHotChain: dop.brokenHotChain}, nil
 }
 
 // indexShadow is one REINDEX CONCURRENTLY copy: the file it was built into,
 // whether one was built at all (non-btree indexes have no file), and whether
 // its removal at abort is scheduled (createdRelationStorage).
 type indexShadow struct {
-	rel       storage.RelFileNode
-	built     bool
-	scheduled bool
+	rel            storage.RelFileNode
+	built          bool
+	scheduled      bool
+	brokenHotChain bool
 }
 
 // removeShadowFile best-effort removes a shadow file built by
@@ -762,107 +903,13 @@ func (o *reindexOp) removeShadowFile(rel storage.RelFileNode) {
 	dop.removeShadowRelationFile(rel)
 }
 
-// acquireReindexLocks takes and HOLDS — unlike acquireRelLockMaybeTransient's
-// wait-only-then-release pattern used elsewhere in this file — an ACCESS
-// EXCLUSIVE lock on the index plus a SHARE lock on its parent table for the
-// duration of a physical rebuild. The returned func releases both; call it
-// unconditionally (defer) once the rebuild finishes, success or error. A zero
-// backend identity (no live connection, e.g. an embedded/test context) or a
-// system-catalog relation (OID below firstNormalObjectOID) is treated as
-// always available, matching every other lock helper in this file.
-func (o *reindexOp) acquireReindexLocks(idxRel, tblRel storage.RelFileNode) (func(), error) {
-	c := o.ctx
-	if idxRel.RelOid < firstNormalObjectOID || tblRel.RelOid < firstNormalObjectOID {
-		return func() {}, nil
-	}
-	backend := c.BackendID
-	if c.TxnLockBackendID != 0 {
-		backend = c.TxnLockBackendID
-	}
-	if backend == 0 {
-		return func() {}, nil
-	}
-	lockCtx := context.Background()
-	if c.Ctx != nil {
-		lockCtx = c.Ctx
-	}
-	tblTag := lmgr.LockTag{DB: tblRel.DBOid, Rel: tblRel.RelOid}
-	idxTag := lmgr.LockTag{DB: idxRel.DBOid, Rel: idxRel.RelOid}
-	// A blocked relation-lock acquisition shows as Lock:relation (LockRelationOid
-	// → ProcSleep); report only a real wait (M-NIGHTLY AI-20261020-013101-002,
-	// reindex-schema).
-	acquire := func(tag lmgr.LockTag, mode lmgr.Mode) error {
-		if tableLockMgr.TryAcquire(backend, tag, mode) == nil {
-			return nil
-		}
-		if c.Activity != nil {
-			c.Activity.WaitEventStart(c.ProcNum, activity.WaitTypeLock, activity.WaitRelationLock)
-			defer c.Activity.WaitEventEnd(c.ProcNum)
-		}
-		return tableLockMgr.AcquireWithTimeout(lockCtx, backend, tag, mode, c.deadlockTimeout())
-	}
-	if err := acquire(tblTag, lmgr.ShareLock); err != nil {
-		return nil, reindexLockWaitError(err)
-	}
-	if err := acquire(idxTag, lmgr.AccessExclusiveLock); err != nil {
-		tableLockMgr.Release(backend, tblTag, lmgr.ShareLock)
-		return nil, reindexLockWaitError(err)
-	}
-	return func() {
-		tableLockMgr.Release(backend, idxTag, lmgr.AccessExclusiveLock)
-		tableLockMgr.Release(backend, tblTag, lmgr.ShareLock)
-	}, nil
-}
-
-// reindexLockWaitError maps a lockmgr wait failure onto the same ExecError
-// shape acquireRelLockMaybeTransient uses (context.go), so REINDEX's lock
-// wait reports deadlocks/cancellations identically to every other blocking
-// DDL lock acquisition in this codebase.
-func reindexLockWaitError(err error) error {
-	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
-	}
-	if ee := lockWaitCancelError(err); ee != nil {
-		return ee
-	}
-	return &ExecError{Code: "XX000", Message: err.Error()}
-}
-
-// schemaTableNamesByOID returns the qualified names of every non-virtual user
-// table in schemaName, ordered by OID (creation order). REINDEX SCHEMA
-// locks/waits/rebuilds relations in this order so the first stall is on the
-// earliest-created locked table, matching upstream's relation processing
-// order. Returning names (rather than resolved Table pointers or
-// RelFileNodes captured once up front) lets the caller re-resolve each
-// relation via LookupTable immediately before use, so a table concurrently
-// dropped while REINDEX SCHEMA waits on an earlier one is detected and
-// skipped instead of operating on stale catalog state. M0118-0008.
-func (o *reindexOp) schemaTableNamesByOID(schemaName string) []parser.ObjectName {
-	// M0146-0196: enumerate and re-resolve inside the CONNECTION's database
-	// namespace. TablesInSchema is not a SearchPathCatalog override, so the
-	// connection-namespace oid must be passed explicitly here — routing
-	// through ctxPlanCatalog would silently enumerate DefaultDBOid's schema
-	// (the pre-fix silent no-op this fixes).
-	nsOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-	tables := o.ctx.Catalog.TablesInSchema(schemaName, nsOid)
-	type namedOID struct {
-		name parser.ObjectName
-		oid  uint32
-	}
-	named := make([]namedOID, 0, len(tables))
-	for _, tn := range tables {
-		tbl, ok := o.ctx.Catalog.LookupTable(tn, nsOid)
-		if !ok {
-			continue
-		}
-		named = append(named, namedOID{name: tn, oid: tbl.OID})
-	}
-	sort.Slice(named, func(i, j int) bool { return named[i].oid < named[j].oid })
-	out := make([]parser.ObjectName, len(named))
-	for i, n := range named {
-		out[i] = n.name
-	}
-	return out
+// lockForConcurrentBuild keeps writers off the table from the scan of the build
+// to the commit. PG lets them go on, and its index_validate adds the rows that
+// they wrote in the meantime; goopg has no such second scan, and the rows would
+// be missing in the new index. Readers go on. CREATE INDEX CONCURRENTLY does the
+// same (ddlLocks.collect).
+func (o *reindexOp) lockForConcurrentBuild(tblRel storage.RelFileNode) error {
+	return o.ctx.acquireRelLockHeld(tblRel, lmgr.ShareLock)
 }
 
 // indexOfDot returns the index of '.' in s, or -1 if not present.
@@ -919,7 +966,7 @@ func (o *reindexOp) leaveFailedConcurrentCopy(idx *catalog.Index, pos int, build
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	name := idx.Name + "_ccnew"
 	for n := 1; ; n++ {
-		if _, taken := o.ctx.Catalog.LookupIndex(parser.ObjectName{Schema: idx.Schema, Name: name}, dbOid); !taken {
+		if _, taken := o.ctx.Catalog.LookupIndex(catalog.ExplicitName(idx.Schema, name), dbOid); !taken {
 			break
 		}
 		name = fmt.Sprintf("%s_ccnew%d", idx.Name, n)
@@ -935,7 +982,7 @@ func (o *reindexOp) leaveFailedConcurrentCopy(idx *catalog.Index, pos int, build
 	}
 	var predExpr optimizer.Expr
 	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(idx, idx.Table)
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(storedPlanCatalog(o.ctx), idx, idx.Table)
 	}
 	dop := &ddlOp{ctx: o.ctx}
 	copyName := parser.ObjectName{Schema: idx.Schema, Name: name}
@@ -964,34 +1011,49 @@ func (o *reindexOp) leaveFailedConcurrentCopy(idx *catalog.Index, pos int, build
 // them), as are other sessions' temporary tables (RELATION_IS_OTHER_TEMP);
 // a relation dropped meanwhile is skipped. M0095-0004n2b.
 func (o *reindexOp) reindexDatabase() error {
-	if o.stmt.Name != "" && !strings.EqualFold(o.stmt.Name, o.ctx.CurrentDatabase) {
+	if o.stmt.Name != "" && o.stmt.Name != o.ctx.CurrentDatabase {
 		return &ExecError{Code: "0A000", Pos: o.stmt.Pos(), Message: "can only reindex the currently open database"}
 	}
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
+	return o.reindexTables(o.tablesWithStorage(""))
+}
+
+// tablesWithStorage lists the tables of the current database, or of a schema
+// of it, that have rows of their own, oldest first (ReindexMultipleTables).
+func (o *reindexOp) tablesWithStorage(schema string) (oids []uint32) {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
 	if !ok {
 		return nil
 	}
-	nsOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	owner := sessionTempOwner(o.ctx)
-	type named struct {
-		name parser.ObjectName
-		oid  uint32
-	}
-	var rels []named
-	for _, tbl := range im.UserTableHandles(nsOid) {
-		if tbl == nil || tbl.Virtual || tbl.IsSequence || tbl.OID < catalog.FirstUserOID {
+	for _, tbl := range im.UserTableHandles(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+		if tbl == nil || tbl.IsSequence || tbl.OID < catalog.FirstUserOID || tbl.PartitionMethod != "" || tbl.ForeignServerName != "" {
 			continue
 		}
 		if tbl.Temp && tbl.TempOwner != "" && tbl.TempOwner != owner {
 			continue
 		}
-		rels = append(rels, named{parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}, tbl.OID})
+		if schema == "" || cmp.Or(tbl.Schema, "public") == schema {
+			oids = append(oids, tbl.OID)
+		}
 	}
-	sort.Slice(rels, func(i, j int) bool { return rels[i].oid < rels[j].oid })
-	for _, r := range rels {
-		tbl, ok := o.ctx.Catalog.LookupTable(r.name, nsOid)
-		if !ok || tbl.OID != r.oid {
-			continue
+	return oids
+}
+
+// reindexTables is ReindexMultipleInternal for tables: each has its own
+// transaction, so that no lock of one table is held while another waits, and
+// those that are done stay done if a later one fails.
+func (o *reindexOp) reindexTables(oids []uint32) error {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	for _, oid := range oids {
+		if err := o.ctx.commitBetweenRelations(); err != nil {
+			return err
+		}
+		tbl, ok := im.LookupTableByOID(oid, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		if !ok {
+			continue // dropped in the meantime
 		}
 		var err error
 		if o.stmt.Concurrently {
@@ -1000,6 +1062,59 @@ func (o *reindexOp) reindexDatabase() error {
 			err = o.rebuildTableIndexes(tbl, o.stmt.Pos())
 		}
 		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// reindexPartitions is ReindexPartitions: the partitions of tbl that have rows
+// get their indexes rebuilt, all of them or those that belong to root.
+func (o *reindexOp) reindexPartitions(tbl *catalog.Table, root *catalog.Index) error {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	stmtType, kind, rel := "REINDEX TABLE", "table", tbl.Name
+	if root != nil {
+		stmtType, kind, rel = "REINDEX INDEX", "index", root.Name
+	}
+	if err := preventInTransactionBlock(o.ctx, stmtType); err != nil {
+		if ee, ok := err.(*ExecError); ok {
+			ee.Context = fmt.Sprintf("while reindexing partitioned %s \"%s.%s\"", kind, cmp.Or(tbl.Schema, "public"), rel)
+		}
+		return err
+	}
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	if root == nil {
+		var oids []uint32
+		for _, t := range relationTree(o.ctx, tbl) {
+			if t.PartitionMethod == "" && t.ForeignServerName == "" {
+				oids = append(oids, t.OID)
+			}
+		}
+		return o.reindexTables(oids)
+	}
+	var oids []uint32
+	for tree := []*catalog.Index{root}; len(tree) > 0; tree = tree[1:] {
+		if t := tree[0].Table; t != nil && t.PartitionMethod == "" {
+			oids = append(oids, tree[0].OID)
+		}
+		tree = append(tree, im.IndexPartitionChildren(tree[0].OID, dbOid)...)
+	}
+	for _, oid := range oids {
+		if err := o.ctx.commitBetweenRelations(); err != nil {
+			return err
+		}
+		idx, ok := im.LookupIndexByOID(oid, dbOid)
+		if !ok {
+			continue // dropped in the meantime
+		}
+		rebuild := o.rebuildIndex
+		if o.stmt.Concurrently {
+			rebuild = o.rebuildIndexConcurrently
+		}
+		if err := rebuild(idx, o.stmt.Pos()); err != nil {
 			return err
 		}
 	}

@@ -173,7 +173,7 @@ func TestUpdateViewCheckOptionViolation(t *testing.T) {
 
 	// Setting val=1 would remove the row from the view's own qual —
 	// PostgreSQL rejects this exactly like the INSERT case.
-	err := runDDL(t, ctx, "UPDATE v5 SET val = 1 WHERE id = 1")
+	err := runRejected(t, ctx, "UPDATE v5 SET val = 1 WHERE id = 1")
 	ee, ok := err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("UPDATE violating CHECK OPTION: err=%v, want ExecError 44000", err)
@@ -190,20 +190,9 @@ func TestUpdateViewCheckOptionViolation(t *testing.T) {
 	}
 }
 
-// TestUpdatableViewWhereQualEnforcedThroughIndexPath pins the root-0025
-// follow-up fix: updateOp.updateViaIndex (operators_storage.go) previously
-// only evaluated the B-tree index's own equality key on its initial scan
-// pass and never consulted the residual predicate (o.pred) — so a view's own
-// WHERE qual, ANDed onto an IndexScan-eligible `WHERE <pk> = ...` UPDATE, was
-// silently unenforced outside of an EPQ concurrent-update recheck. The
-// original fix worked around this by forcing planUpdate to always fall back
-// to SeqScan+Filter whenever a view qual was present, giving up the index
-// probe. That workaround is gone: planUpdate now takes the index path
-// unconditionally and folds the view qual into the same Filter layer
-// extractScan already merges with the index's synthesised equality
-// predicate, and updateViaIndex evaluates the combined o.pred itself. This
-// test confirms both that the planner actually chooses the index path for
-// this shape and that the view qual is still enforced through it.
+// TestUpdatableViewWhereQualEnforcedThroughIndexPath: the condition of a view
+// holds for the rows that an index finds, too. The change by index used to check
+// the key only.
 func TestUpdatableViewWhereQualEnforcedThroughIndexPath(t *testing.T) {
 	ctx, cat, cleanup := newDDLFixture(t)
 	defer cleanup()
@@ -218,10 +207,7 @@ func TestUpdatableViewWhereQualEnforcedThroughIndexPath(t *testing.T) {
 	must("INSERT INTO t7 VALUES (1, 10), (2, 20)")
 	must("CREATE VIEW v7 AS SELECT id, val FROM t7 WHERE val > 15")
 
-	// Confirm the planner picked the index-driven path (Update.Child is a
-	// Filter wrapping an IndexScan, not a plain SeqScan) for this
-	// `WHERE <pk> = ...` shape — otherwise this test would not actually be
-	// exercising updateViaIndex.
+	// Without an index scan this would not test much.
 	stmts, err := parser.Parse("UPDATE v7 SET val = 999 WHERE id = 1")
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
@@ -234,7 +220,7 @@ func TestUpdatableViewWhereQualEnforcedThroughIndexPath(t *testing.T) {
 	if !ok {
 		t.Fatalf("plan type = %T, want *planner.Update", plan)
 	}
-	filt, ok := upd.Child.(*optimizer.Filter)
+	filt, ok := changedRows(upd.Child).(*optimizer.Filter)
 	if !ok {
 		t.Fatalf("Update.Child type = %T, want *planner.Filter (view qual)", upd.Child)
 	}
@@ -517,8 +503,8 @@ func TestNonUpdatableViewDMLRejected(t *testing.T) {
 	if pe := planErr("DELETE FROM vagg WHERE id = 1"); pe.Code != "55000" {
 		t.Errorf("DELETE FROM aggregate view: code=%q, want 55000", pe.Code)
 	}
-	if pe := planErr("INSERT INTO vexpr VALUES (9, 9)"); pe.Code != "55000" {
-		t.Errorf("INSERT into expression-column view: code=%q, want 55000", pe.Code)
+	if pe := planErr("INSERT INTO vexpr VALUES (9, 9)"); pe.Code != "0A000" {
+		t.Errorf("INSERT into expression-column view: code=%q, want 0A000", pe.Code)
 	}
 
 	// Base table must be untouched by every rejected attempt.
@@ -661,7 +647,7 @@ func TestUpdatableViewUpdateFromDeleteUsing(t *testing.T) {
 	must("CREATE VIEW vc1 AS SELECT id, val FROM tc1 WHERE val > 15 WITH CHECK OPTION")
 	must("CREATE TABLE tc2 (id int primary key, newval int)")
 	must("INSERT INTO tc2 VALUES (1, 1)")
-	err := runDDL(t, ctx, "UPDATE vc1 SET val = tc2.newval FROM tc2 WHERE vc1.id = tc2.id")
+	err := runRejected(t, ctx, "UPDATE vc1 SET val = tc2.newval FROM tc2 WHERE vc1.id = tc2.id")
 	ee, ok := err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("UPDATE view FROM violating CHECK OPTION: err=%v, want ExecError 44000", err)
@@ -702,13 +688,13 @@ func TestUpdatableViewUpdateFromDeleteUsing(t *testing.T) {
 // TestViewCheckOptionEnforcedOnPartitionAndInheritanceChildRows closes
 // root-0025 deferred item 5. A plain (FROM-free) or FROM/USING UPDATE
 // against the parent of a partitioned or plain-inherited table also scans
-// the children (updateScanTables' partition/inheritance branch,
-// updateWithFrom's fromScanTargets) — those rows were previously invisible
+// the children (updateLocal' partition/inheritance branch,
+// updateRow's fromScanTargets) — those rows were previously invisible
 // to WITH CHECK OPTION entirely: the enforcement call was gated to
 // `scanTbl == tbl` / `fst.tbl == o.plan.Table`, so a CHECK OPTION view over
 // a partitioned or inherited base table let an UPDATE silently push a
-// child-routed row outside the view's own qual. Both `updateScanTables`
-// (operators_storage.go, the SeqScan per-row callback) and `updateWithFrom`
+// child-routed row outside the view's own qual. Both `updateLocal`
+// (operators_storage.go, the SeqScan per-row callback) and `updateRow`
 // now check against `parentNewRow` (already in the base table's column
 // ordinal space for every child shape — remapped via
 // buildInheritColMap/remapChildRowToParent for true inheritance children;
@@ -725,12 +711,12 @@ func TestViewCheckOptionEnforcedOnPartitionAndInheritanceChildRows(t *testing.T)
 	}
 
 	// --- Partition-routed row, plain UPDATE (FROM-free). ---
-	must("CREATE TABLE pcp1 (id int primary key, val int) PARTITION BY RANGE (val)")
+	must("CREATE TABLE pcp1 (id int, val int, primary key (id, val)) PARTITION BY RANGE (val)")
 	must("CREATE TABLE pcp1_lo PARTITION OF pcp1 FOR VALUES FROM (0) TO (100)")
 	must("INSERT INTO pcp1 VALUES (1, 20)") // routes to pcp1_lo
 	must("CREATE VIEW vpcp1 AS SELECT id, val FROM pcp1 WHERE val > 15 WITH CHECK OPTION")
 
-	err := runDDL(t, ctx, "UPDATE vpcp1 SET val = 1 WHERE id = 1")
+	err := runRejected(t, ctx, "UPDATE vpcp1 SET val = 1 WHERE id = 1")
 	ee, ok := err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("UPDATE partition-routed row violating CHECK OPTION: err=%v, want ExecError 44000", err)
@@ -754,11 +740,11 @@ func TestViewCheckOptionEnforcedOnPartitionAndInheritanceChildRows(t *testing.T)
 	// No WHERE clause (relying solely on the view's own `val > 15` qual):
 	// `WHERE id = 1` would hit the PK-equality index path (updateViaIndex),
 	// which only scans the exact target table and never reaches
-	// updateScanTables' inheritance-child branch at all — a separate,
+	// updateLocal' inheritance-child branch at all — a separate,
 	// pre-existing limitation (index-based UPDATE doesn't fan out to
 	// inheritance children) outside item 5's scope. This test targets the
-	// SeqScan+Filter path (newUpdateOp/updateScanTables) that item 5 fixes.
-	err = runDDL(t, ctx, "UPDATE vpcp2 SET val = 1")
+	// SeqScan+Filter path (newUpdateOp/updateLocal) that item 5 fixes.
+	err = runRejected(t, ctx, "UPDATE vpcp2 SET val = 1")
 	ee, ok = err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("UPDATE inheritance-child row violating CHECK OPTION: err=%v, want ExecError 44000", err)
@@ -774,14 +760,14 @@ func TestViewCheckOptionEnforcedOnPartitionAndInheritanceChildRows(t *testing.T)
 	}
 
 	// --- Partition-routed row, UPDATE ... FROM. ---
-	must("CREATE TABLE pcp3 (id int primary key, val int) PARTITION BY RANGE (val)")
+	must("CREATE TABLE pcp3 (id int, val int, primary key (id, val)) PARTITION BY RANGE (val)")
 	must("CREATE TABLE pcp3_lo PARTITION OF pcp3 FOR VALUES FROM (0) TO (100)")
 	must("INSERT INTO pcp3 VALUES (1, 20)")
 	must("CREATE VIEW vpcp3 AS SELECT id, val FROM pcp3 WHERE val > 15 WITH CHECK OPTION")
 	must("CREATE TABLE pcp3_src (id int primary key, newval int)")
 	must("INSERT INTO pcp3_src VALUES (1, 1)")
 
-	err = runDDL(t, ctx, "UPDATE vpcp3 SET val = pcp3_src.newval FROM pcp3_src WHERE vpcp3.id = pcp3_src.id")
+	err = runRejected(t, ctx, "UPDATE vpcp3 SET val = pcp3_src.newval FROM pcp3_src WHERE vpcp3.id = pcp3_src.id")
 	ee, ok = err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("UPDATE...FROM partition-routed row violating CHECK OPTION: err=%v, want ExecError 44000", err)

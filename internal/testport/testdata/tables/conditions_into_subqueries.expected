@@ -1,0 +1,552 @@
+-- Conditions on the columns of a subquery, a view or a CTE go into it (subquery_push_qual).
+CREATE TABLE o (k int, v int) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE o_1 PARTITION OF o FOR VALUES IN (1,2);
+CREATE TABLE
+CREATE TABLE o_2 PARTITION OF o FOR VALUES IN (3,4);
+CREATE TABLE
+CREATE TABLE n (k int, v int) PARTITION BY LIST (k);
+CREATE TABLE
+CREATE TABLE n_1 PARTITION OF n FOR VALUES IN (1,2);
+CREATE TABLE
+CREATE TABLE n_2 PARTITION OF n FOR VALUES IN (3,4);
+CREATE TABLE
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT k, count(*) FROM o GROUP BY k) x WHERE k = 1;
+       QUERY PLAN        
+-------------------------
+ GroupAggregate
+   ->  Seq Scan on o_1 o
+         Filter: (k = 1)
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT k, count(*) FROM o GROUP BY k) x JOIN n ON x.k = n.k WHERE x.k = 1;
+          QUERY PLAN           
+-------------------------------
+ Nested Loop
+   ->  GroupAggregate
+         ->  Seq Scan on o_1 o
+               Filter: (k = 1)
+   ->  Seq Scan on n_1 n
+         Filter: (k = 1)
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT k, count(*) FROM o GROUP BY k) x JOIN n ON x.k = n.k WHERE n.k = 1;
+          QUERY PLAN           
+-------------------------------
+ Nested Loop
+   ->  GroupAggregate
+         ->  Seq Scan on o_1 o
+               Filter: (k = 1)
+   ->  Seq Scan on n_1 n
+         Filter: (k = 1)
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT k, count(*) FROM o GROUP BY k) x JOIN n USING (k) WHERE n.k = 1;
+          QUERY PLAN           
+-------------------------------
+ Nested Loop
+   ->  GroupAggregate
+         ->  Seq Scan on o_1 o
+               Filter: (k = 1)
+   ->  Seq Scan on n_1 n
+         Filter: (k = 1)
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT k, count(*) FROM o GROUP BY k) x JOIN n USING (k) WHERE k = 1;
+          QUERY PLAN           
+-------------------------------
+ Nested Loop
+   ->  GroupAggregate
+         ->  Seq Scan on o_1 o
+               Filter: (k = 1)
+   ->  Seq Scan on n_1 n
+         Filter: (k = 1)
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM n LEFT JOIN (SELECT k, count(*) FROM o GROUP BY k) x USING (k) WHERE n.k = 1;
+                QUERY PLAN                 
+-------------------------------------------
+ Nested Loop Left Join
+   ->  Seq Scan on n_1 n
+         Filter: (k = 1)
+   ->  Materialize
+         ->  Subquery Scan on x
+               ->  GroupAggregate
+                     ->  Seq Scan on o_1 o
+                           Filter: (k = 1)
+(8 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT DISTINCT k FROM o) x WHERE k = 1;
+       QUERY PLAN        
+-------------------------
+ Limit
+   ->  Seq Scan on o_1 o
+         Filter: (k = 1)
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT k FROM o UNION SELECT k FROM n) x WHERE k = 1;
+             QUERY PLAN              
+-------------------------------------
+ Unique
+   ->  Sort
+         Sort Key: o.k
+         ->  Append
+               ->  Seq Scan on o_1 o
+                     Filter: (k = 1)
+               ->  Seq Scan on n_1 n
+                     Filter: (k = 1)
+(8 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT k, rank() OVER (ORDER BY v) FROM o) x WHERE k = 1;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Subquery Scan on x
+   Filter: (x.k = 1)
+   ->  WindowAgg
+         Window: w1 AS (ORDER BY o.v ROWS UNBOUNDED PRECEDING)
+         ->  Sort
+               Sort Key: o.v
+               ->  Append
+                     ->  Seq Scan on o_1
+                     ->  Seq Scan on o_2
+(9 rows)
+
+EXPLAIN (COSTS OFF) WITH x AS (SELECT k, count(*) FROM o GROUP BY k) SELECT * FROM x WHERE k = 1;
+       QUERY PLAN        
+-------------------------
+ GroupAggregate
+   ->  Seq Scan on o_1 o
+         Filter: (k = 1)
+(3 rows)
+
+EXPLAIN (COSTS OFF) WITH x AS (SELECT k, count(*) FROM o GROUP BY k) SELECT * FROM x JOIN n USING (k) WHERE k = 1;
+          QUERY PLAN           
+-------------------------------
+ Nested Loop
+   ->  GroupAggregate
+         ->  Seq Scan on o_1 o
+               Filter: (k = 1)
+   ->  Seq Scan on n_1 n
+         Filter: (k = 1)
+(6 rows)
+
+CREATE VIEW vw AS SELECT k, count(*) c FROM o GROUP BY k;
+CREATE VIEW
+EXPLAIN (COSTS OFF) SELECT * FROM vw WHERE k = 1;
+       QUERY PLAN        
+-------------------------
+ GroupAggregate
+   ->  Seq Scan on o_1 o
+         Filter: (k = 1)
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM vw JOIN n USING (k) WHERE k = 1;
+          QUERY PLAN           
+-------------------------------
+ Nested Loop
+   ->  GroupAggregate
+         ->  Seq Scan on o_1 o
+               Filter: (k = 1)
+   ->  Seq Scan on n_1 n
+         Filter: (k = 1)
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM n WHERE k = 1 AND v > (SELECT avg(v) FROM o WHERE o.k = n.k);
+                      QUERY PLAN                      
+------------------------------------------------------
+ Seq Scan on n_1 n
+   Filter: ((k = 1) AND ((v)::numeric > (SubPlan 1)))
+   SubPlan 1
+     ->  Aggregate
+           ->  Append
+                 ->  Seq Scan on o_1
+                       Filter: (k = n.k)
+                 ->  Seq Scan on o_2
+                       Filter: (k = n.k)
+(9 rows)
+
+INSERT INTO o SELECT i%4+1, i%7 FROM generate_series(1,50) i; INSERT INTO n SELECT i%4+1, i%5 FROM generate_series(1,20) i;
+INSERT 0 50
+INSERT 0 20
+CREATE TABLE d (k int, day date, ts timestamp, c char(5), t text, x numeric);
+CREATE TABLE
+INSERT INTO d VALUES (1,'2026-01-01','2026-01-01 10:00','ab','ab',1), (1,'2026-01-01','2026-01-01 00:00','ab','ab ',1.0), (2,'2026-01-02','2026-01-02','cd','cd',2);
+INSERT 0 3
+PREPARE a1 (int) AS SELECT * FROM (SELECT k, count(*) FROM o GROUP BY k) x JOIN n USING (k) WHERE k = $1 AND v = 1;
+PREPARE
+EXECUTE a1 (1);
+ k | count | v 
+---+-------+---
+ 1 |    12 | 1
+(1 row)
+
+SET plan_cache_mode = force_generic_plan;
+SET
+EXECUTE a1 (2);
+ k | count | v 
+---+-------+---
+ 2 |    13 | 1
+(1 row)
+
+RESET plan_cache_mode;
+RESET
+PREPARE a2 AS SELECT * FROM (SELECT DISTINCT k, v FROM o) x WHERE k = $1 ORDER BY v;
+PREPARE
+EXECUTE a2 (3);
+ k | v 
+---+---
+ 3 | 0
+ 3 | 1
+ 3 | 2
+ 3 | 3
+ 3 | 4
+ 3 | 5
+ 3 | 6
+(7 rows)
+
+CREATE VIEW v1 AS SELECT k, v, count(*) AS c FROM o GROUP BY k, v;
+CREATE VIEW
+CREATE VIEW v2 (kk, m) AS SELECT k, max(c) FROM v1 GROUP BY k;
+CREATE VIEW
+EXPLAIN (COSTS OFF) SELECT * FROM v2 WHERE kk = 1;
+             QUERY PLAN              
+-------------------------------------
+ GroupAggregate
+   ->  GroupAggregate
+         Group Key: o.v
+         ->  Sort
+               Sort Key: o.v
+               ->  Seq Scan on o_1 o
+                     Filter: (k = 1)
+(7 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM v2 z (q) WHERE q IN (1, 2) AND m > 0;
+                      QUERY PLAN                      
+------------------------------------------------------
+ HashAggregate
+   Group Key: o.k
+   Filter: (max((count(*))) > 0)
+   ->  HashAggregate
+         Group Key: o.k, o.v
+         ->  Seq Scan on o_1 o
+               Filter: (k = ANY ('{1,2}'::integer[]))
+(7 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM v2 JOIN n ON kk = k WHERE n.k = 3 ;
+                QUERY PLAN                 
+-------------------------------------------
+ Nested Loop
+   ->  GroupAggregate
+         ->  GroupAggregate
+               Group Key: o.v
+               ->  Sort
+                     Sort Key: o.v
+                     ->  Seq Scan on o_2 o
+                           Filter: (k = 3)
+   ->  Seq Scan on n_2 n
+         Filter: (k = 3)
+(10 rows)
+
+SELECT * FROM v2 JOIN n ON kk = k WHERE n.k = 3 ORDER BY v;
+ kk | m | k | v 
+----+---+---+---
+  3 | 2 | 3 | 0
+  3 | 2 | 3 | 1
+  3 | 2 | 3 | 2
+  3 | 2 | 3 | 3
+  3 | 2 | 3 | 4
+(5 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM n LEFT JOIN v2 ON kk = k WHERE n.k = 3 ;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Nested Loop Left Join
+   ->  Seq Scan on n_2 n
+         Filter: (k = 3)
+   ->  Materialize
+         ->  GroupAggregate
+               ->  GroupAggregate
+                     Group Key: o.v
+                     ->  Sort
+                           Sort Key: o.v
+                           ->  Seq Scan on o_2 o
+                                 Filter: (k = 3)
+(11 rows)
+
+SELECT * FROM n LEFT JOIN v2 ON kk = k AND kk = 4 WHERE n.k = 3 ;
+ k | v | kk | m 
+---+---+----+---
+ 3 | 2 |    |  
+ 3 | 1 |    |  
+ 3 | 0 |    |  
+ 3 | 4 |    |  
+ 3 | 3 |    |  
+(5 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM n FULL JOIN v2 ON kk = k WHERE n.k = 3 ;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Nested Loop Left Join
+   ->  Seq Scan on n_2 n
+         Filter: (k = 3)
+   ->  Materialize
+         ->  GroupAggregate
+               ->  GroupAggregate
+                     Group Key: o.v
+                     ->  Sort
+                           Sort Key: o.v
+                           ->  Seq Scan on o_2 o
+                                 Filter: (k = 3)
+(11 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM n RIGHT JOIN v2 ON kk = k WHERE kk = 3 ;
+                QUERY PLAN                 
+-------------------------------------------
+ Nested Loop Left Join
+   ->  GroupAggregate
+         ->  GroupAggregate
+               Group Key: o.v
+               ->  Sort
+                     Sort Key: o.v
+                     ->  Seq Scan on o_2 o
+                           Filter: (k = 3)
+   ->  Seq Scan on n_2 n
+         Filter: (k = 3)
+(10 rows)
+
+SELECT count(*) FROM (SELECT DISTINCT day FROM d) x JOIN (SELECT DISTINCT ts FROM d) y ON x.day = y.ts WHERE y.ts = '2026-01-01 10:00';
+ count 
+-------
+     0
+(1 row)
+
+SELECT count(*) FROM (SELECT DISTINCT day FROM d) x JOIN d y ON x.day = y.ts WHERE y.ts = '2026-01-01 10:00';
+ count 
+-------
+     0
+(1 row)
+
+SELECT count(*) FROM (SELECT DISTINCT ts FROM d) x JOIN d y ON x.ts = y.day WHERE y.day = '2026-01-01 10:00';
+ count 
+-------
+     2
+(1 row)
+
+SELECT count(*) FROM (SELECT DISTINCT t FROM d) x JOIN d y ON x.t = y.c WHERE y.c = 'ab ';
+ count 
+-------
+     2
+(1 row)
+
+SELECT count(*) FROM (SELECT DISTINCT c FROM d) x JOIN d y ON x.c = y.t WHERE y.t = 'ab ';
+ count 
+-------
+     0
+(1 row)
+
+SELECT * FROM (SELECT DISTINCT x FROM d) z WHERE x::text = '1.0';
+  x  
+-----
+ 1.0
+(1 row)
+
+SELECT * FROM (SELECT DISTINCT c FROM d UNION SELECT t FROM d) z WHERE c = 'ab' ORDER BY 1;
+   c   
+-------
+ ab   
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT k FROM o UNION SELECT k FROM d) z WHERE k = 1;
+             QUERY PLAN              
+-------------------------------------
+ Unique
+   ->  Sort
+         Sort Key: o.k
+         ->  Append
+               ->  Seq Scan on o_1 o
+                     Filter: (k = 1)
+               ->  Seq Scan on d
+                     Filter: (k = 1)
+(8 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT k FROM o EXCEPT SELECT k FROM n) z WHERE k = 1;
+            QUERY PLAN             
+-----------------------------------
+ Subquery Scan on z
+   Filter: (z.k = 1)
+   ->  HashSetOp Except
+         ->  Append
+               ->  Seq Scan on o_1
+               ->  Seq Scan on o_2
+         ->  Append
+               ->  Seq Scan on n_1
+               ->  Seq Scan on n_2
+(9 rows)
+
+SELECT * FROM (SELECT k, sum(v) OVER w FROM o WINDOW w AS (PARTITION BY k ORDER BY v)) z WHERE k = 1 ORDER BY 2;
+ k | sum 
+---+-----
+ 1 |   0
+ 1 |   2
+ 1 |   2
+ 1 |   6
+ 1 |   6
+ 1 |   9
+ 1 |  17
+ 1 |  17
+ 1 |  27
+ 1 |  27
+ 1 |  39
+ 1 |  39
+(12 rows)
+
+SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY v) r FROM o) z WHERE k = 1 AND r = 1;
+ k | v | r 
+---+---+---
+ 1 | 0 | 1
+(1 row)
+
+SELECT * FROM (SELECT DISTINCT k FROM o LIMIT 2) z WHERE k = 9;
+ k 
+---
+(0 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT DISTINCT k FROM o) z, (SELECT DISTINCT k FROM n) y WHERE z.k = y.k AND z.k = 1;
+          QUERY PLAN           
+-------------------------------
+ Nested Loop
+   ->  Limit
+         ->  Seq Scan on o_1 o
+               Filter: (k = 1)
+   ->  Limit
+         ->  Seq Scan on n_1 n
+               Filter: (k = 1)
+(7 rows)
+
+SELECT * FROM (SELECT DISTINCT k FROM o) z, (SELECT DISTINCT k FROM n) y WHERE z.k = y.k AND z.k = 1;
+ k | k 
+---+---
+ 1 | 1
+(1 row)
+
+EXPLAIN (COSTS OFF) WITH w AS (SELECT k, count(*) FROM o GROUP BY k) SELECT * FROM w a JOIN w b USING (k) WHERE k = 1;
+             QUERY PLAN              
+-------------------------------------
+ Nested Loop
+   CTE w
+     ->  HashAggregate
+           Group Key: o.k
+           ->  Append
+                 ->  Seq Scan on o_1
+                 ->  Seq Scan on o_2
+   ->  CTE Scan on w a
+         Filter: (k = 1)
+   ->  CTE Scan on w b
+         Filter: (k = 1)
+(11 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT k, count(*) FROM o GROUP BY k) z JOIN n ON z.k = n.k AND n.k = 1;
+          QUERY PLAN           
+-------------------------------
+ Nested Loop
+   ->  GroupAggregate
+         ->  Seq Scan on o_1 o
+               Filter: (k = 1)
+   ->  Seq Scan on n_1 n
+         Filter: (k = 1)
+(6 rows)
+
+UPDATE n SET v = z.c FROM (SELECT k, count(*) c FROM o GROUP BY k) z WHERE n.k = z.k AND n.k = 1 RETURNING *;
+ k | v  | k | c  
+---+----+---+----
+ 1 | 12 | 1 | 12
+ 1 | 12 | 1 | 12
+ 1 | 12 | 1 | 12
+ 1 | 12 | 1 | 12
+ 1 | 12 | 1 | 12
+(5 rows)
+
+UPDATE 5
+-- a condition that has moved must not change the kind of a join
+SELECT count(*) FROM (SELECT k, count(*) c FROM o GROUP BY k) x FULL JOIN (SELECT DISTINCT k + 1 AS k1, k FROM n) y ON x.k = y.k1 WHERE x.k = 1 AND y.k <> 1;
+ count 
+-------
+     0
+(1 row)
+
+SELECT count(*) FROM (SELECT DISTINCT v FROM o) x FULL JOIN (SELECT k, max(v) v FROM n GROUP BY k) y ON x.v = y.v WHERE x.v = 4 AND y.k <> 1;
+ count 
+-------
+     3
+(1 row)
+
+SELECT count(*) FROM (SELECT DISTINCT v FROM o) x LEFT JOIN (SELECT k, max(v) v FROM n GROUP BY k) y ON x.v = y.v WHERE x.v < 3 AND y.k IS NULL;
+ count 
+-------
+     3
+(1 row)
+
+SELECT * FROM (SELECT k, v FROM o UNION ALL SELECT k, count(*) FROM n GROUP BY k) x WHERE k = 1 AND v > 4 ORDER BY v;
+ k | v 
+---+---
+ 1 | 5
+ 1 | 5
+ 1 | 5
+ 1 | 6
+ 1 | 6
+(5 rows)
+
+SELECT * FROM (SELECT k FROM o INTERSECT SELECT k FROM n) x WHERE k = 1;
+ k 
+---
+ 1
+(1 row)
+
+-- a simple subquery of JOIN USING or of an outer join
+CREATE TABLE cs (id int PRIMARY KEY, c int, t text) PARTITION BY RANGE (id);
+CREATE TABLE
+CREATE TABLE cs1 PARTITION OF cs FOR VALUES FROM (0) TO (100);
+CREATE TABLE
+CREATE TABLE cs2 PARTITION OF cs FOR VALUES FROM (100) TO (200);
+CREATE TABLE
+INSERT INTO cs SELECT i, i % 7, 't' || i FROM generate_series(0, 199) i;
+INSERT 0 200
+CREATE VIEW csv AS SELECT * FROM cs;
+CREATE VIEW
+SELECT * FROM csv x JOIN cs y USING (id) WHERE id = 105;
+ id  | c |  t   | c |  t   
+-----+---+------+---+------
+ 105 | 0 | t105 | 0 | t105
+(1 row)
+
+SELECT x.t, y.t FROM (SELECT * FROM cs) x LEFT JOIN csv y ON x.id = y.id AND y.c = 3 WHERE x.id IN (3, 104) ORDER BY 1;
+  t   | t  
+------+----
+ t104 | 
+ t3   | t3
+(2 rows)
+
+SELECT count(*), min(y.t) FROM cs x LEFT JOIN (SELECT * FROM cs WHERE c = 2) y USING (id) WHERE y.id IS NULL AND x.c = 2;
+ count | min 
+-------+-----
+     0 | 
+(1 row)
+
+SELECT count(*) FROM cs x LEFT JOIN (SELECT id, c FROM cs) y USING (id) WHERE y.c = 4 AND id > 150;
+ count 
+-------
+     7
+(1 row)
+
+SELECT x.c, y.c FROM (SELECT * FROM cs) x FULL JOIN (SELECT * FROM cs WHERE id < 5) y USING (id) WHERE x.c = 3 AND id < 20 ORDER BY id;
+ c | c 
+---+---
+ 3 | 3
+ 3 |  
+ 3 |  
+(3 rows)
+
+DROP VIEW csv;
+DROP VIEW
+DROP TABLE cs;
+DROP TABLE

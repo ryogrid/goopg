@@ -1,0 +1,348 @@
+Sort
+  Sort Key: dr.id
+  ->  Hash Right Join
+        Hash Cond: (lb.a = dr.k)
+        Join Filter: (dr.id < 9)
+        ->  GroupAggregate
+              Group Key: lb.a
+              Filter: (count(*) > 1)
+              ->  Index Only Scan using lb_a_idx on lb
+                    Index Cond: (a < 100)
+        ->  Hash
+              ->  Seq Scan on dr
+1|10
+2|10
+3|
+4|
+5|
+6|
+7|
+8|
+9|
+10|
+11|
+12|
+13|
+14|
+15|
+16|
+17|
+18|
+19|
+20|
+Sort
+  Sort Key: dr.id
+  ->  Hash Join
+        Hash Cond: (lb.a = (dr.k % 500))
+        ->  GroupAggregate
+              Group Key: lb.a
+              Filter: (count(*) > 9)
+              ->  Index Only Scan using lb_a_idx on lb
+                    Index Cond: (a < 100)
+        ->  Hash
+              ->  Seq Scan on dr
+1|10
+2|10
+14|10
+15|10
+16|10
+Sort
+  Sort Key: dr.id, lb.a
+  ->  Hash Full Join
+        Hash Cond: (lb.a = dr.id)
+        Join Filter: ((count(*)) > 9)
+        ->  GroupAggregate
+              Group Key: lb.a
+              ->  Index Only Scan using lb_a_idx on lb
+                    Index Cond: (a < 5)
+        ->  Hash
+              ->  Seq Scan on dr
+1|1|10
+2|2|10
+3|3|10
+4|4|10
+5||
+6||
+7||
+8||
+9||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+20||
+Sort
+  Sort Key: dr.id, lb.a
+  ->  Hash Left Join
+        Hash Cond: (lb.a = dr.id)
+        Join Filter: ((count(*)) > 9)
+        ->  GroupAggregate
+              Group Key: lb.a
+              Filter: (count(*) > 5)
+              ->  Index Only Scan using lb_a_idx on lb
+                    Index Cond: (a < 5)
+        ->  Hash
+              ->  Seq Scan on dr
+1|1|10
+2|2|10
+3|3|10
+4|4|10
+1|1|3
+2|2|3
+3|3|3
+4|4|3
+5|5|3
+6|6|3
+7|7|3
+8|8|3
+9|9|3
+10|10|3
+11|11|3
+12|12|3
+13|13|3
+14|14|3
+15|15|3
+16|16|3
+17|17|3
+18|18|3
+19|19|3
+1||
+2|2|4
+3||
+4||
+5||
+6||
+7||
+8||
+9||
+10||
+11||
+12||
+13||
+14||
+15||
+16||
+17||
+18||
+19||
+Sort
+  Sort Key: x.a
+  ->  Subquery Scan on x
+        Filter: (x.n > 100)
+        ->  MixedAggregate
+              Hash Key: lb.a
+              Group Key: ()
+              ->  Seq Scan on lb
+|5000|14997
+1|11
+2|11
+3|11
+4|11
+Subquery Scan on x
+  Filter: (x.w = 1)
+  ->  Unique
+        ->  Sort
+              Sort Key: lb.a, lb.z
+              ->  Bitmap Heap Scan on lb
+                    Recheck Cond: (a < 9)
+                    ->  Bitmap Index Scan on lb_a_idx
+                          Index Cond: (a < 9)
+1|1
+2|1
+3|1
+4|1
+5|1
+6|1
+7|1
+8|1
+Sort
+  Sort Key: x.id
+  ->  Subquery Scan on x
+        Filter: ((x.id < 30) AND (x.v = 3))
+        ->  WindowAgg
+              Window: w1 AS (PARTITION BY la.y)
+              ->  Sort
+                    Sort Key: la.y
+                    ->  Seq Scan on la
+2|2|3
+12|2|3
+22|2|3
+500|k
+1|7
+2|7
+3|7
+1|10
+2|10
+3|10
+0|7,14,21,28
+1|1,8,15,22,29
+4|4,11,18,25
+Aggregate
+  ->  Hash Anti Join
+        Hash Cond: (la.id = x.a)
+        ->  Seq Scan on la
+        ->  Hash
+              ->  Subquery Scan on x
+                    ->  HashAggregate
+                          Group Key: lb.a
+                          Filter: (count(*) = 10)
+                          ->  Seq Scan on lb
+0
+Aggregate
+  Filter: (count(*) = 0)
+  ->  Index Only Scan using lb_a_idx on lb
+        Index Cond: (a = 100000)
+0
+Aggregate
+  Filter: (count(*) = 1)
+  ->  Index Only Scan using lb_a_idx on lb
+        Index Cond: (a = 100000)
+1|
+2|
+3|
+Sort
+  Sort Key: la.id
+  ->  Bitmap Heap Scan on la
+        Recheck Cond: (id < 12)
+        ->  Bitmap Index Scan on la_pkey
+              Index Cond: (id < 12)
+        SubPlan 1
+          ->  Subquery Scan on x
+                ->  GroupAggregate
+                      Filter: (count(*) > la.x)
+                      ->  Index Only Scan using lb_a_idx on lb
+                            Index Cond: (a = la.id)
+1|10
+2|10
+3|10
+4|10
+5|10
+6|10
+7|10
+8|10
+9|10
+10|10
+11|10
+Index Scan using la_pkey on la
+  Index Cond: (id < 12)
+  SubPlan 1
+    ->  Aggregate
+          ->  Hash Join
+                Hash Cond: (lc.id = x.n)
+                ->  Seq Scan on lc
+                ->  Hash
+                      ->  Subquery Scan on x
+                            ->  GroupAggregate
+                                  Filter: ((count(*) + la.x) > 3)
+                                  ->  Index Only Scan using lb_a_idx on lb
+                                        Index Cond: (a = la.id)
+1|10
+2|10
+3|10
+4|10
+5|10
+6|10
+7|10
+8|10
+9|10
+10|10
+11|10
+1|10
+2|10
+3|10
+4|10
+1
+2
+3
+1|1|32
+2|2|26
+3|3|29
+1|2|10
+1|2|10
+1|2|10
+2||
+3||
+4||
+5||
+1||
+2|2|10
+3||
+4||
+5||
+Sort
+  Sort Key: s.a, s.k, s.n
+  ->  Subquery Scan on s
+        Filter: ((s.k IS NULL) OR (s.k = 3))
+        ->  MixedAggregate
+              Hash Key: lb.a
+              Group Key: ()
+              ->  Seq Scan on lb
+2|3|10
+||5000
+3|10
+|5000
+1|5000
+3
+Sort
+  Sort Key: s.a
+  ->  Subquery Scan on s
+        Filter: (s.k = 3)
+        ->  WindowAgg
+              Window: w1 AS (ORDER BY lb.id ROWS UNBOUNDED PRECEDING)
+              ->  Index Scan using lb_pkey on lb
+                    Index Cond: (id < 40)
+3|3
+Aggregate
+  ->  HashAggregate
+        Group Key: lb.a
+        Filter: ((count(*) > 1) AND ((sum(lb.z) / count(*)) = 2))
+        ->  Seq Scan on lb
+215
+|1
+7
+7
+Aggregate
+  Filter: ((sum(lb.z) IS NULL) AND (count(*) = 0))
+  ->  Bitmap Heap Scan on lb
+        Recheck Cond: (a = '-1'::integer)
+        ->  Bitmap Index Scan on lb_a_idx
+              Index Cond: (a = '-1'::integer)
+0|
+1||
+2|2|10
+3|3|10
+4|4|10
+5|5|10
+1|
+2|2
+3|3
+4|4
+5|5
+3
+0
+2|2|10
+3|3|10
+4|4|10
+5|5|10
+2|2|10
+1|
+2|10
+3|10
+4|10
+5|10
+1|
+2|5
+3|5
+4|5
+5|5
+1||
+2|2|10
+3|3|10
+4|4|10
+5|5|10

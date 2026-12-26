@@ -58,6 +58,27 @@ func (c *InMemory) LookupTableByRowTypeOID(oid uint32) (t *Table, array bool, ok
 	return nil, false, false
 }
 
+// StoredRowType is the row type of a relation in pg_type.
+type StoredRowType struct {
+	Type   Type // with IsArray for its array type
+	Schema string
+}
+
+// SetStoredRowTypes keeps the row types of a database while its relations are
+// loaded: a column names its type by OID, and the relation may come later.
+func (c *InMemory) SetStoredRowTypes(types map[uint32]StoredRowType) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.storedRowTypes = types
+}
+
+func (c *InMemory) StoredRowType(oid uint32) (StoredRowType, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	t, ok := c.storedRowTypes[oid]
+	return t, ok
+}
+
 // LookupCompositeTypeByRelOID finds a standalone composite type by the OID of
 // its implicit relation (relkind 'c'). M0149-0001h1a34.
 func (c *InMemory) LookupCompositeTypeByRelOID(oid uint32) (*CompositeType, bool) {

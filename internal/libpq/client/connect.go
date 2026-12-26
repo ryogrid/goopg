@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	unixPathMax = 108 // UNIXSOCK_PATH_BUFLEN: sizeof(sockaddr_un.sun_path)
+	unixPathMax = len(syscall.RawSockaddrUnix{}.Path) // UNIXSOCK_PATH_BUFLEN: 108 on Linux, 104 on macOS
 
 	sqlstateAppnameUnknown   = "42704"
 	sqlstateCannotConnectNow = "57P03"
@@ -543,10 +543,9 @@ func (c *Conn) startSession(ctx context.Context, enc *encryptionChoice, sendAppn
 		return how
 	}
 
-	fr.PayloadBuffer = alloc.payload
 	c.inbox = newInbox()
 	c.batch, c.next, c.readErr = nil, 0, nil
-	go readLoop(fr, c.inbox)
+	go readLoop(fr.Reader(), c.inbox)
 	c.status, c.async = StatusOK, asyncBusy
 
 	r, err := c.getResult(ctx)
@@ -861,6 +860,7 @@ func (c *Conn) ask(ctx context.Context, sql, shown string) (string, outcome) {
 // dropConnection is pqDropConnection: it closes the socket, which ends the
 // reader goroutine. Input that has been taken from the inbox stays available.
 func (c *Conn) dropConnection() {
+	c.class, c.query, c.ahead = queryNone, "", nil // pqFreeCommandQueue
 	if !c.open.Swap(false) {
 		return
 	}

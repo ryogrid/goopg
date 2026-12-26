@@ -1,0 +1,461 @@
+# setup
+CREATE TABLE p (part int, name text) PARTITION BY RANGE (part)
+CREATE FOREIGN TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (1000) SERVER s1 OPTIONS (schema_name 'r', use_remote_estimate 'true')
+CREATE FOREIGN TABLE p2 PARTITION OF p FOR VALUES FROM (1000) TO (2000) SERVER s2 OPTIONS (schema_name 'r', use_remote_estimate 'true')
+CREATE TABLE ps (part int, supp int, qty int) PARTITION BY RANGE (part)
+CREATE FOREIGN TABLE ps1 PARTITION OF ps FOR VALUES FROM (0) TO (1000) SERVER s1 OPTIONS (schema_name 'r', use_remote_estimate 'true')
+CREATE FOREIGN TABLE ps2 (qty int, part int, supp int) SERVER s2 OPTIONS (schema_name 'r', use_remote_estimate 'true')
+ALTER TABLE ps ATTACH PARTITION ps2 FOR VALUES FROM (1000) TO (2000)
+CREATE FOREIGN TABLE guess (part int, supp int, qty int) SERVER s1 OPTIONS (schema_name 'r', table_name 'ps1')
+CREATE TABLE l (part int, supp int, need int)
+INSERT INTO l SELECT g, g % 4 + 1, g % 30 FROM generate_series(1, 1999, 3) g
+INSERT INTO l VALUES (NULL, 1, 3), (5, NULL, 3), (6, 2, NULL)
+ANALYZE l
+ANALYZE p
+  s1: SELECT part, name FROM r.p1
+  s1: SELECT part, name FROM r.p1
+  s2: SELECT part, name FROM r.p2
+  s2: SELECT part, name FROM r.p2
+  s1: SELECT pg_catalog.pg_relation_size('r.p1'::pg_catalog.regclass) / 8192
+  s2: SELECT pg_catalog.pg_relation_size('r.p2'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.p1'::pg_catalog.regclass
+  (10 times)
+  s2: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.p2'::pg_catalog.regclass
+  (11 times)
+  s1: SELECT pg_catalog.pg_relation_size('r.p1'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.p1'::pg_catalog.regclass
+  (10 times)
+  s2: SELECT pg_catalog.pg_relation_size('r.p2'::pg_catalog.regclass) / 8192
+  s2: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.p2'::pg_catalog.regclass
+  (11 times)
+ANALYZE ps
+  s1: SELECT part, supp, qty FROM r.ps1
+  s1: SELECT part, supp, qty FROM r.ps1
+  s2: SELECT qty, part, supp FROM r.ps2
+  s2: SELECT qty, part, supp FROM r.ps2
+  s1: SELECT pg_catalog.pg_relation_size('r.ps1'::pg_catalog.regclass) / 8192
+  s2: SELECT pg_catalog.pg_relation_size('r.ps2'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.ps1'::pg_catalog.regclass
+  (40 times)
+  s2: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.ps2'::pg_catalog.regclass
+  (41 times)
+  s1: SELECT pg_catalog.pg_relation_size('r.ps1'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.ps1'::pg_catalog.regclass
+  (40 times)
+  s2: SELECT pg_catalog.pg_relation_size('r.ps2'::pg_catalog.regclass) / 8192
+  s2: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.ps2'::pg_catalog.regclass
+  (41 times)
+ANALYZE guess
+  s1: SELECT part, supp, qty FROM r.ps1
+  s1: SELECT pg_catalog.pg_relation_size('r.ps1'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.ps1'::pg_catalog.regclass
+  (40 times)
+# the cost of a SubPlan counts for each row
+EXPLAIN SELECT part FROM l WHERE need > (SELECT count(*) FROM l x WHERE x.part < l.part) AND supp + 0 > 1
+  = Seq Scan on l  (cost=0.00..8687.20 rows=74)
+  =   Filter: (((supp + 0) > 1) AND (need > (SubPlan 1)))
+  =   SubPlan 1
+  =     ->  Aggregate  (cost=12.93..12.94 rows=1)
+  =           ->  Seq Scan on l x  (cost=0.00..12.38 rows=223)
+  =                 Filter: (part < l.part)
+EXPLAIN SELECT part FROM l WHERE need NOT IN (SELECT x.need FROM l x WHERE x.part < l.part) AND supp + 0 > 1
+  = Seq Scan on l  (cost=0.00..4348.11 rows=112)
+  =   Filter: (((supp + 0) > 1) AND (NOT (ANY (need = (SubPlan 1).col1))))
+  =   SubPlan 1
+  =     ->  Seq Scan on l x  (cost=0.00..12.38 rows=223)
+  =           Filter: (part < l.part)
+EXPLAIN SELECT supp FROM ps1 WHERE qty > (SELECT sum(need) FROM l WHERE l.part = ps1.part AND l.supp = ps1.supp)
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  = Foreign Scan on ps1  (cost=100.00..57204.86 rows=1332)
+  =   Filter: (qty > (SubPlan 1))
+  =   SubPlan 1
+  =     ->  Aggregate  (cost=14.05..14.06 rows=1)
+  =           ->  Seq Scan on l  (cost=0.00..14.05 rows=1)
+  =                 Filter: ((part = ps1.part) AND (supp = ps1.supp))
+EXPLAIN SELECT supp FROM guess WHERE qty > (SELECT sum(need) FROM l WHERE l.part = guess.part AND l.supp = guess.supp)
+  = Foreign Scan on guess  (cost=100.00..57204.86 rows=1332)
+  =   Filter: (qty > (SubPlan 1))
+  =   SubPlan 1
+  =     ->  Aggregate  (cost=14.05..14.06 rows=1)
+  =           ->  Seq Scan on l  (cost=0.00..14.05 rows=1)
+  =                 Filter: ((part = guess.part) AND (supp = guess.supp))
+EXPLAIN SELECT supp FROM ps1 WHERE supp NOT IN (SELECT supp FROM l WHERE need = 3)
+  s1: EXPLAIN SELECT supp FROM r.ps1
+  = Foreign Scan on ps1  (cost=112.38..1011.11 rows=1998)
+  =   Filter: (NOT (ANY (supp = (hashed SubPlan 1).col1)))
+  =   SubPlan 1
+  =     ->  Seq Scan on l  (cost=0.00..12.38 rows=2)
+  =           Filter: (need = 3)
+EXPLAIN SELECT supp FROM guess WHERE supp NOT IN (SELECT supp FROM l WHERE need = 3)
+  = Foreign Scan on guess  (cost=112.38..1023.49 rows=1998)
+  =   Filter: (NOT (ANY (supp = (hashed SubPlan 1).col1)))
+  =   SubPlan 1
+  =     ->  Seq Scan on l  (cost=0.00..12.38 rows=2)
+  =           Filter: (need = 3)
+SELECT count(*), sum(part) FROM ps1 WHERE qty > (SELECT sum(need) FROM l WHERE l.part = ps1.part AND l.supp = ps1.supp)
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s1: SELECT part, supp, qty FROM r.ps1
+  = 219|110241
+  (40 times)
+# a parameterized scan has the SubPlan too
+EXPLAIN SELECT supp FROM ps1, p1 WHERE p1.part = ps1.part AND name LIKE 'forest%' AND qty > (SELECT sum(need) FROM l WHERE l.part = ps1.part AND l.supp = ps1.supp)
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((((SELECT null::integer)::integer) = part)) AND ((name ~~ 'forest%'))
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((name ~~ 'forest%'))
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((name ~~ 'forest%')) ORDER BY part ASC NULLS LAST
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 ORDER BY part ASC NULLS LAST
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 WHERE ((part = ((SELECT null::integer)::integer)))
+  = Nested Loop  (cost=204.32..3569.89 rows=27)
+  =   ->  Foreign Scan on p1  (cost=100.00..122.69 rows=20)
+  =   ->  Foreign Scan on ps1  (cost=104.32..172.35 rows=1)
+  =         Filter: (qty > (SubPlan 1))
+  =         SubPlan 1
+  =           ->  Aggregate  (cost=14.05..14.06 rows=1)
+  =                 ->  Seq Scan on l  (cost=0.00..14.05 rows=1)
+  =                       Filter: ((part = ps1.part) AND (supp = ps1.supp))
+SELECT ps1.part, supp, qty FROM ps1, p1 WHERE p1.part = ps1.part AND name LIKE 'forest%' AND qty > (SELECT sum(need) FROM l WHERE l.part = ps1.part AND l.supp = ps1.supp) ORDER BY 1, 2
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((((SELECT null::integer)::integer) = part)) AND ((name ~~ 'forest%'))
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((name ~~ 'forest%'))
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((name ~~ 'forest%')) ORDER BY part ASC NULLS LAST
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 ORDER BY part ASC NULLS LAST
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 ORDER BY part ASC NULLS LAST, supp ASC NULLS LAST
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 WHERE ((part = ((SELECT null::integer)::integer)))
+  s1: SELECT part FROM r.p1 WHERE ((name ~~ 'forest%'))
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '120']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '160']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '200']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '240']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '280']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '320']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '360']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '40']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '400']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '440']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '480']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '520']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '560']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '600']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '640']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '680']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '720']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '760']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '80']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '800']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '840']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '880']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '920']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '960']
+  = 40|1|40
+  = 280|1|30
+  = 520|1|20
+  = 640|1|40
+  = 880|1|30
+# every partition gets the condition, with its own columns
+EXPLAIN SELECT supp FROM ps WHERE qty > (SELECT sum(need) FROM l WHERE l.part = ps.part AND l.supp = ps.supp)
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  = Append  (cost=100.00..114480.18 rows=2665)
+  =   ->  Foreign Scan on ps1 ps_1  (cost=100.00..57204.86 rows=1332)
+  =         Filter: (qty > (SubPlan 1))
+  =         SubPlan 1
+  =           ->  Aggregate  (cost=14.05..14.06 rows=1)
+  =                 ->  Seq Scan on l  (cost=0.00..14.05 rows=1)
+  =                       Filter: ((part = ps_1.part) AND (supp = ps_1.supp))
+  =   ->  Foreign Scan on ps2 ps_2  (cost=100.00..57262.00 rows=1333)
+  =         Filter: (qty > (SubPlan 1))
+SELECT count(*), sum(part), sum(supp), sum(qty) FROM ps WHERE qty > (SELECT sum(need) FROM l WHERE l.part = ps.part AND l.supp = ps.supp)
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  s1: SELECT part, supp, qty FROM r.ps1
+  s2: SELECT qty, part, supp FROM r.ps2
+  = 440|442610|1130|13646
+  (40 times)
+  (41 times)
+SELECT count(*), sum(part), sum(supp), sum(qty) FROM ps WHERE qty NOT IN (SELECT need FROM l WHERE l.part = ps.part AND l.supp = ps.supp)
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  s1: SELECT part, supp, qty FROM r.ps1
+  s2: SELECT qty, part, supp FROM r.ps2
+  = 7953|7955044|19932|192798
+  (40 times)
+  (41 times)
+SELECT count(*), sum(part), sum(supp), sum(qty) FROM ps WHERE qty = 3 OR EXISTS (SELECT 1 FROM l WHERE l.part = ps.part AND l.need = ps.qty)
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  s1: SELECT part, supp, qty FROM r.ps1
+  s2: SELECT qty, part, supp FROM r.ps2
+  = 260|257152|449|2922
+  (40 times)
+  (41 times)
+SELECT count(*), sum(part), sum(supp), sum(qty) FROM ps WHERE supp + 1 NOT IN (SELECT need FROM l WHERE need < 4)
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  s1: SELECT part, supp, qty FROM r.ps1
+  s2: SELECT qty, part, supp FROM r.ps2
+  = 5997|5997000|15992|145440
+  (40 times)
+  (41 times)
+SELECT count(*), sum(part), sum(supp), sum(qty) FROM ps WHERE (part, supp) NOT IN (SELECT part, supp FROM l WHERE part IS NOT NULL AND supp IS NOT NULL)
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  s1: SELECT part, supp, qty FROM r.ps1
+  s2: SELECT qty, part, supp FROM r.ps2
+  = 7328|7328994|18321|177476
+  (40 times)
+  (41 times)
+SELECT count(*), sum(part), sum(supp), sum(qty) FROM ps WHERE qty > (SELECT sum(need) FROM l WHERE l.part = ps.part AND l.need > (SELECT min(x.need) FROM l x WHERE x.supp = ps.supp AND x.part >= l.part))
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  s1: SELECT part, supp, qty FROM r.ps1
+  s2: SELECT qty, part, supp FROM r.ps2
+  = 1380|1362518|3564|45664
+  (40 times)
+  (41 times)
+EXPLAIN SELECT supp FROM ps, p WHERE p.part = ps.part AND name LIKE 'forest%' AND qty > (SELECT sum(need) FROM l WHERE l.part = ps.part AND l.supp = ps.supp)
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((name ~~ 'forest%'))
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((name ~~ 'forest%')) ORDER BY part ASC NULLS LAST
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((part = ((SELECT null::integer)::integer))) AND ((name ~~ 'forest%'))
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 ORDER BY part ASC NULLS LAST
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 WHERE ((part = ((SELECT null::integer)::integer)))
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((name ~~ 'forest%'))
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((name ~~ 'forest%')) ORDER BY part ASC NULLS LAST
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((part = ((SELECT null::integer)::integer))) AND ((name ~~ 'forest%'))
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2 ORDER BY part ASC NULLS LAST
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2 WHERE ((part = ((SELECT null::integer)::integer)))
+  = Nested Loop  (cost=204.32..14034.79 rows=53)
+  =   ->  Append  (cost=100.00..245.59 rows=40)
+  =         ->  Foreign Scan on p1 p_1  (cost=100.00..122.69 rows=20)
+  =         ->  Foreign Scan on p2 p_2  (cost=100.00..122.70 rows=20)
+  =   ->  Append  (cost=104.32..344.71 rows=2)
+  =         ->  Foreign Scan on ps1 ps_1  (cost=104.32..172.35 rows=1)
+  (13 lines)
+  =               Filter: (qty > (SubPlan 1))
+SET enable_partitionwise_join = on
+EXPLAIN SELECT supp FROM ps, p WHERE p.part = ps.part AND name LIKE 'forest%' AND qty > (SELECT sum(need) FROM l WHERE l.part = ps.part AND l.supp = ps.supp)
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((name ~~ 'forest%'))
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((name ~~ 'forest%')) ORDER BY part ASC NULLS LAST
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((part = ((SELECT null::integer)::integer))) AND ((name ~~ 'forest%'))
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 ORDER BY part ASC NULLS LAST
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 WHERE ((part = ((SELECT null::integer)::integer)))
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((name ~~ 'forest%'))
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((name ~~ 'forest%')) ORDER BY part ASC NULLS LAST
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((part = ((SELECT null::integer)::integer))) AND ((name ~~ 'forest%'))
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2 ORDER BY part ASC NULLS LAST
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2 WHERE ((part = ((SELECT null::integer)::integer)))
+  = Append  (cost=204.32..7140.06 rows=54)
+  =   ->  Nested Loop  (cost=204.32..3569.89 rows=27)
+  =         ->  Foreign Scan on p1 p_1  (cost=100.00..122.69 rows=20)
+  =         ->  Foreign Scan on ps1 ps_1  (cost=104.32..172.35 rows=1)
+  =               Filter: (qty > (SubPlan 1))
+  =               SubPlan 1
+  (13 lines)
+  =               Filter: (qty > (SubPlan 1))
+SELECT ps.part, supp, qty FROM ps, p WHERE p.part = ps.part AND name LIKE 'forest%' AND qty > (SELECT sum(need) FROM l WHERE l.part = ps.part AND l.supp = ps.supp) ORDER BY 1, 2
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((name ~~ 'forest%'))
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((name ~~ 'forest%')) ORDER BY part ASC NULLS LAST
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((part = ((SELECT null::integer)::integer))) AND ((name ~~ 'forest%'))
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 ORDER BY part ASC NULLS LAST
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 ORDER BY part ASC NULLS LAST, supp ASC NULLS LAST
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 WHERE ((part = ((SELECT null::integer)::integer)))
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((name ~~ 'forest%'))
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((name ~~ 'forest%')) ORDER BY part ASC NULLS LAST
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((part = ((SELECT null::integer)::integer))) AND ((name ~~ 'forest%'))
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2 ORDER BY part ASC NULLS LAST
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2 ORDER BY part ASC NULLS LAST, supp ASC NULLS LAST
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2 WHERE ((part = ((SELECT null::integer)::integer)))
+  s1: SELECT part FROM r.p1 WHERE ((name ~~ 'forest%'))
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '120']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '160']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '200']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '240']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '280']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '320']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '360']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '40']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '400']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '440']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '480']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '520']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '560']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '600']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '640']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '680']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '720']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '760']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '80']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '800']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '840']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '880']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '920']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '960']
+  s2: SELECT part FROM r.p2 WHERE ((name ~~ 'forest%'))
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1000']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1040']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1080']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1120']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1160']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1200']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1240']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1280']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1320']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1360']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1400']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1440']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1480']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1520']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1560']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1600']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1640']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1680']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1720']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1760']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1800']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1840']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1880']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1920']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1960']
+  = 40|1|40
+  = 280|1|30
+  = 520|1|20
+  = 640|1|40
+  = 880|1|30
+  = 1120|1|20
+  = 1240|1|40
+  = 1480|1|30
+  = 1720|1|20
+  = 1840|1|40
+EXPLAIN SELECT supp FROM ps WHERE part IN (SELECT part FROM p WHERE name LIKE 'forest%') AND qty > (SELECT sum(need) FROM l WHERE l.part = ps.part AND l.supp = ps.supp)
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((name ~~ 'forest%'))
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((name ~~ 'forest%')) ORDER BY part ASC NULLS LAST
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((part = ((SELECT null::integer)::integer))) AND ((name ~~ 'forest%'))
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 ORDER BY part ASC NULLS LAST
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 WHERE ((part = ((SELECT null::integer)::integer)))
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((name ~~ 'forest%'))
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((name ~~ 'forest%')) ORDER BY part ASC NULLS LAST
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((part = ((SELECT null::integer)::integer))) AND ((name ~~ 'forest%'))
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2 ORDER BY part ASC NULLS LAST
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2 WHERE ((part = ((SELECT null::integer)::integer)))
+  = Append  (cost=227.06..7140.56 rows=54)
+  =   ->  Nested Loop  (cost=227.06..3570.14 rows=27)
+  =         ->  HashAggregate  (cost=122.74..122.94 rows=20)
+  =               Group Key: p_1.part
+  =               ->  Foreign Scan on p1 p_1  (cost=100.00..122.69 rows=20)
+  =         ->  Foreign Scan on ps1 ps_1  (cost=104.32..172.35 rows=1)
+  (17 lines)
+  =               Filter: (qty > (SubPlan 1))
+SELECT part, supp, qty FROM ps WHERE part IN (SELECT part FROM p WHERE name LIKE 'forest%') AND qty > (SELECT sum(need) FROM l WHERE l.part = ps.part AND l.supp = ps.supp) ORDER BY 1, 2
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((name ~~ 'forest%'))
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((name ~~ 'forest%')) ORDER BY part ASC NULLS LAST
+  s1: EXPLAIN SELECT part FROM r.p1 WHERE ((part = ((SELECT null::integer)::integer))) AND ((name ~~ 'forest%'))
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 ORDER BY part ASC NULLS LAST
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 ORDER BY part ASC NULLS LAST, supp ASC NULLS LAST
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1 WHERE ((part = ((SELECT null::integer)::integer)))
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((name ~~ 'forest%'))
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((name ~~ 'forest%')) ORDER BY part ASC NULLS LAST
+  s2: EXPLAIN SELECT part FROM r.p2 WHERE ((part = ((SELECT null::integer)::integer))) AND ((name ~~ 'forest%'))
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2 ORDER BY part ASC NULLS LAST
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2 ORDER BY part ASC NULLS LAST, supp ASC NULLS LAST
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2 WHERE ((part = ((SELECT null::integer)::integer)))
+  s1: SELECT part FROM r.p1 WHERE ((name ~~ 'forest%'))
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '120']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '160']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '200']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '240']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '280']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '320']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '360']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '40']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '400']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '440']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '480']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '520']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '560']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '600']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '640']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '680']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '720']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '760']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '80']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '800']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '840']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '880']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '920']
+  s1: SELECT part, supp, qty FROM r.ps1 WHERE ((part = $1::integer)) [$1 = '960']
+  s2: SELECT part FROM r.p2 WHERE ((name ~~ 'forest%'))
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1000']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1040']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1080']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1120']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1160']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1200']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1240']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1280']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1320']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1360']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1400']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1440']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1480']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1520']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1560']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1600']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1640']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1680']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1720']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1760']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1800']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1840']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1880']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1920']
+  s2: SELECT qty, part, supp FROM r.ps2 WHERE ((part = $1::integer)) [$1 = '1960']
+  = 40|1|40
+  = 280|1|30
+  = 520|1|20
+  = 640|1|40
+  = 880|1|30
+  = 1120|1|20
+  = 1240|1|40
+  = 1480|1|30
+  = 1720|1|20
+  = 1840|1|40
+EXPLAIN (VERBOSE, COSTS OFF) SELECT supp FROM ps WHERE supp > (SELECT count(*) FROM l WHERE l.need = ps.supp)
+  s1: EXPLAIN SELECT supp FROM r.ps1
+  s2: EXPLAIN SELECT supp FROM r.ps2
+  = Append
+  =   ->  Foreign Scan on public.ps1 ps_1
+  =         Output: ps_1.supp
+  =         Filter: (ps_1.supp > (SubPlan 1))
+  =         Remote SQL: SELECT supp FROM r.ps1
+  =         SubPlan 1
+  (15 lines)
+  =         Remote SQL: SELECT supp FROM r.ps2
+# one hash table for the partitions
+EXPLAIN (COSTS OFF) SELECT count(*) FROM ps WHERE qty = 7 OR NOT EXISTS (SELECT 1 FROM l WHERE l.part = ps.part AND l.supp = ps.supp)
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  = Aggregate
+  =   ->  Append
+  =         ->  Foreign Scan on ps1 ps_1
+  =               Filter: ((qty = 7) OR (NOT (ANY ((part = (hashed SubPlan 2).col1) AND (supp = (hashed SubPlan 2).col2)))))
+  =               SubPlan 2
+  =                 ->  Seq Scan on l
+  =         ->  Foreign Scan on ps2 ps_2
+  =               Filter: ((qty = 7) OR (NOT (ANY ((part = (hashed SubPlan 2).col1) AND (supp = (hashed SubPlan 2).col2)))))
+SELECT count(*) FROM ps WHERE qty = 7 OR NOT EXISTS (SELECT 1 FROM l WHERE l.part = ps.part AND l.supp = ps.supp)
+  s1: EXPLAIN SELECT part, supp, qty FROM r.ps1
+  s2: EXPLAIN SELECT qty, part, supp FROM r.ps2
+  s1: SELECT part, supp, qty FROM r.ps1
+  s2: SELECT qty, part, supp FROM r.ps2
+  = 7328
+  (40 times)
+  (41 times)

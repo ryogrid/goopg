@@ -38,6 +38,7 @@ type memberObject struct {
 	fdw     *catalog.ForeignDataWrapper
 	server  *catalog.ForeignServer
 	table   *catalog.Table
+	cast    *catalog.Cast
 }
 
 func (d *foreignDDL) typeAddresses(oids ...uint32) (out []catalog.ObjectAddress) {
@@ -49,11 +50,59 @@ func (d *foreignDDL) typeAddresses(oids ...uint32) (out []catalog.ObjectAddress)
 	return out
 }
 
+// visibleName adds the schema to a name, which is quoted if it has to be, unless the
+// search path has it.
 func (d *foreignDDL) visibleName(schema, name string) string {
-	if RegObjectSchemaVisible(d.ctx, schema) {
+	if own, _ := d.im.TempVisibility(schema, name); own || RegObjectSchemaVisible(d.ctx, schema) {
 		return name
 	}
 	return sqlkeywords.QuoteIdentifier(schema) + "." + name
+}
+
+// visibleRoutine is visibleName for a routine, which is never found in the
+// temporary schema.
+func (d *foreignDDL) visibleRoutine(r *catalog.Routine) string {
+	desc := routineDescription(r, func(i int) string {
+		if i < len(r.ArgTypeOIDs) {
+			return d.argumentType(r.ArgTypeOIDs[i], r.ArgTypes[i].Name, r.ArgTypes[i].IsArray)
+		}
+		return dependencyTypeName(r.ArgTypes[i].Name, r.ArgTypes[i].IsArray)
+	})
+	if RegObjectSchemaVisible(d.ctx, r.Schema) {
+		return desc
+	}
+	return sqlkeywords.QuoteIdentifier(r.Schema) + "." + desc
+}
+
+// argumentType is format_type_be of the type oid, or of the type name if oid is
+// not known.
+func (d *foreignDDL) argumentType(oid uint32, name string, isArray bool) string {
+	base, suffixed := strings.CutSuffix(name, "[]")
+	isArray = isArray || suffixed
+	if oid == 0 {
+		oid = RoutineTypeOID(d.ctx.Catalog, name)
+		if isArray && !suffixed {
+			oid = RoutineTypeOID(d.ctx.Catalog, name+"[]")
+		}
+	}
+	switch oid {
+	case 0, catalog.OIDBpChar, catalog.OIDArrayBpChar, catalog.OIDBit, catalog.OIDArrayBit: // "bpchar" is the type with a modifier of -1
+	default:
+		if t := formatTypeWithTypmod(d.ctx, oid, -1); t != "???" {
+			return t
+		}
+	}
+	return dependencyTypeName(base, isArray)
+}
+
+// aggregateSignature is the name of an aggregate, without its schema, and its
+// arguments.
+func (d *foreignDDL) aggregateSignature(a *catalog.UserAggregate) string {
+	parts := make([]string, len(a.ArgTypes))
+	for i, t := range a.ArgTypes {
+		parts[i] = d.argumentType(0, t, false)
+	}
+	return sqlkeywords.QuoteIdentifier(a.Name) + "(" + strings.Join(parts, ",") + ")"
 }
 
 func quotedName(schema, name string) string {
@@ -66,13 +115,13 @@ func (d *foreignDDL) routineMember(r *catalog.Routine) *memberObject {
 		kind = "procedure"
 	}
 	return &memberObject{addr: catalog.ObjectAddress{Class: pgProcRelOID, OID: r.OID}, name: r.Name, schema: r.Schema, owner: r.OwnerOrDefault(),
-		kind: kind, desc: "function " + d.visibleName(r.Schema, routineDependencyDesc(r)), routine: r}
+		kind: kind, desc: "function " + d.visibleRoutine(r), routine: r}
 }
 
 func (d *foreignDDL) aggregateMember(a *catalog.UserAggregate) *memberObject {
 	schema := d.im.SchemaNameForOID(a.NamespaceOIDOrDefault())
 	return &memberObject{addr: catalog.ObjectAddress{Class: pgProcRelOID, OID: a.OID}, name: a.Name, schema: schema, owner: a.OwnerOrDefault(),
-		kind: "aggregate", desc: "function " + d.visibleName(schema, aggregateDependencyDesc(a)),
+		kind: "aggregate", desc: "function " + d.visibleName(schema, d.aggregateSignature(a)),
 		sql: "AGGREGATE " + quotedName(schema, a.Name) + "(" + strings.Join(a.ArgTypes, ", ") + ")"}
 }
 
@@ -89,9 +138,8 @@ func (d *foreignDDL) tableMember(t *catalog.Table) *memberObject {
 		kind = "foreign table"
 	}
 	schema := cmpOrPublic(t.Schema)
-	owner, _ := d.im.RoleOID(t.Owner)
-	m := &memberObject{addr: catalog.ObjectAddress{Class: describeClassRelation, OID: t.OID}, name: t.Name, schema: schema, owner: owner,
-		kind: kind, desc: kind + " " + d.visibleName(schema, t.Name), sql: strings.ToUpper(kind) + " " + quotedName(schema, t.Name), table: t}
+	m := &memberObject{addr: catalog.ObjectAddress{Class: describeClassRelation, OID: t.OID}, name: t.Name, schema: schema, owner: t.OwnerOID(),
+		kind: kind, desc: kind + " " + d.visibleName(schema, sqlkeywords.QuoteIdentifier(t.Name)), sql: strings.ToUpper(kind) + " " + quotedName(schema, t.Name), table: t}
 	if t.RowTypeOID != 0 && !t.IsSequence {
 		m.types = d.typeAddresses(t.RowTypeOID, t.RowTypeOID-1)
 	}
@@ -109,7 +157,7 @@ func (d *foreignDDL) typeMember(kind, name string, namespace, owner uint32, oids
 	schema := cmpOrPublic(d.im.SchemaNameForOID(namespace))
 	addrs := d.typeAddresses(oids...)
 	return &memberObject{addr: addrs[0], types: addrs[1:], name: name, schema: schema, owner: owner,
-		kind: "type", desc: "type " + d.visibleName(schema, name), sql: strings.ToUpper(kind) + " " + quotedName(schema, name)}
+		kind: "type", desc: "type " + d.visibleName(schema, sqlkeywords.QuoteIdentifier(name)), sql: strings.ToUpper(kind) + " " + quotedName(schema, name)}
 }
 
 func (d *foreignDDL) namedType(name string) *memberObject {
@@ -155,6 +203,8 @@ func (d *foreignDDL) languageMember(name string) *memberObject {
 		m.addr.OID, m.owner = l.OID, l.Owner
 	} else if name == "plpgsql" {
 		m.addr.OID = plpgsqlLanguageRowID
+	} else if oid := catalog.LanguageNameToOID(name); oid != 0 {
+		m.addr.OID, m.owner = oid, catalog.BootstrapSuperuserOID
 	} else {
 		return nil
 	}
@@ -178,14 +228,26 @@ func (d *foreignDDL) opMember(kind string, class, oid uint32, name string, names
 	schema := cmpOrPublic(d.im.SchemaNameForOID(namespace))
 	am, _ := catalog.AccessMethodNameByOID(method)
 	return &memberObject{addr: catalog.ObjectAddress{Class: class, OID: oid}, name: name, schema: schema, owner: cmp.Or(owner, catalog.BootstrapSuperuserOID),
-		kind: kind, desc: kind + " " + d.visibleName(schema, name) + " for access method " + am,
+		kind: kind, desc: kind + " " + d.visibleName(schema, sqlkeywords.QuoteIdentifier(name)) + " for access method " + am,
 		sql: strings.ToUpper(kind) + " " + quotedName(schema, name) + " USING " + sqlkeywords.QuoteIdentifier(am)}
 }
 
 func (d *foreignDDL) textSearchMember(kind string, class, oid uint32, name string, namespace, owner uint32) *memberObject {
 	schema := cmpOrPublic(d.im.SchemaNameForOID(namespace))
 	return &memberObject{addr: catalog.ObjectAddress{Class: class, OID: oid}, name: name, schema: schema, owner: cmp.Or(owner, catalog.BootstrapSuperuserOID),
-		kind: kind, desc: kind + " " + d.visibleName(schema, name), sql: strings.ToUpper(kind) + " " + quotedName(schema, name)}
+		kind: kind, desc: d.textSearchDescription(kind, schema, name, oid), sql: strings.ToUpper(kind) + " " + quotedName(schema, name)}
+}
+
+// textSearchDescription is getObjectDescription for a configuration or a dictionary.
+func (d *foreignDDL) textSearchDescription(kind, schema, name string, oid uint32) string {
+	regType := "regconfig"
+	if kind == tsDictKind {
+		regType = "regdictionary"
+	}
+	if visible, _ := textSearchVisible(d.ctx, regType, oid); visible {
+		return kind + " " + sqlkeywords.QuoteIdentifier(name)
+	}
+	return kind + " " + quotedName(schema, name)
 }
 
 // matchingMembers returns the user objects of one of these kinds that match
@@ -250,6 +312,12 @@ func (d *foreignDDL) memberByAddress(a catalog.ObjectAddress) *memberObject {
 	switch a.Class {
 	case pgOperatorRelOID:
 		return d.operatorMember(a.OID)
+	case pgCastRelOID:
+		for _, c := range d.im.ListCasts(d.dbOid) {
+			if c.OID == a.OID {
+				return &memberObject{addr: a, kind: "cast", desc: castDependencyDesc(d.ctx, c), cast: c, owner: catalog.BootstrapSuperuserOID}
+			}
+		}
 	case pgOpclassRelOID, pgOpfamilyRelOID, pgTSConfigRelOID, pgTSDictRelOID:
 		for _, m := range d.matchingMembers(memberKindOfClass[a.Class], func(_ string, oid, _ uint32) bool { return oid == a.OID }) {
 			return m
@@ -328,6 +396,13 @@ func dropKind(stmt parser.Stmt) string {
 	return ""
 }
 
+func castTypesOf(stmt parser.Stmt) []string {
+	if s, ok := stmt.(*parser.DropCompatStmt); ok {
+		return s.CastTypes
+	}
+	return nil
+}
+
 // namedMembers finds the objects a DROP statement names, and whether it can
 // find objects of that kind at all. A missing object is an error if must is
 // set and left out otherwise.
@@ -341,31 +416,24 @@ func (o *ddlOp) namedMembers(d *foreignDDL, stmt parser.Stmt, must bool) (out []
 		}
 		return nil
 	}
+	addRoutines := func(items []parser.DropFunctionItem) error {
+		for _, t := range items {
+			m, err := o.namedRoutine(d, kind, t.Name, t.Args, must)
+			if err != nil {
+				return err
+			}
+			_ = add(m, nil)
+		}
+		return nil
+	}
 	var names []parser.ObjectName
 	switch s := stmt.(type) {
 	case *parser.DropFunctionStmt:
-		targets := append([]parser.DropFunctionItem{{Name: s.Name, Args: s.Args}}, s.Extras...)
-		for _, t := range targets {
-			m, err := o.namedRoutine(d, kind, t.Name, t.Args, must)
-			if err != nil {
-				return nil, true, err
-			}
-			_ = add(m, nil)
-		}
-		return out, true, nil
+		err := addRoutines(append([]parser.DropFunctionItem{{Name: s.Name, Args: s.Args}}, s.Extras...))
+		return out, true, err
 	case *parser.DropProcedureStmt:
-		for i, n := range append([]parser.ObjectName{s.Name}, s.Names...) {
-			args := s.Args
-			if i > 0 {
-				args = nil
-			}
-			m, err := o.namedRoutine(d, kind, n, args, must)
-			if err != nil {
-				return nil, true, err
-			}
-			_ = add(m, nil)
-		}
-		return out, true, nil
+		err := addRoutines(append([]parser.DropFunctionItem{{Name: s.Name, Args: s.Args}}, s.Extras...))
+		return out, true, err
 	case *parser.DropTableStmt:
 		names = s.Names
 	case *parser.DropViewStmt:
@@ -378,6 +446,14 @@ func (o *ddlOp) namedMembers(d *foreignDDL, stmt parser.Stmt, must bool) (out []
 		names = s.Names
 	default:
 		return nil, false, nil
+	}
+	if types := castTypesOf(stmt); kind == "cast" && len(types) == 2 {
+		var m *memberObject
+		if c := d.im.CastByTypes(types[0], types[1], o.ctx.CurrentDatabaseOid); c != nil {
+			m = d.memberByAddress(catalog.ObjectAddress{Class: pgCastRelOID, OID: c.OID})
+		}
+		err := add(m, undefinedObject("cast from type %s to type %s does not exist", types[0], types[1]))
+		return out, true, err
 	}
 	for _, n := range names {
 		var m *memberObject
@@ -416,11 +492,6 @@ func (o *ddlOp) namedMembers(d *foreignDDL, stmt parser.Stmt, must bool) (out []
 			}
 		case "language":
 			m = d.languageMember(n.Name)
-		case "aggregate":
-			missing = &ExecError{Code: "42883", Message: fmt.Sprintf("aggregate %s(%s) does not exist", n.String(), dropArgList(stmt))}
-			if a, ok := d.im.LookupUserAggregateByName(n.Name); ok {
-				m = d.aggregateMember(a)
-			}
 		case "operator":
 			var left, right uint32
 			if args := stmt.(*parser.DropCompatStmt).ArgTypes; len(args) == 2 {
@@ -489,46 +560,21 @@ func dropArgList(stmt parser.Stmt) string {
 	return strings.Join(args, ", ")
 }
 
-// namedRoutine is LookupFuncWithArgs.
+// namedRoutine is LookupFuncWithArgs. It returns nil for a built-in function, and
+// for a missing one or another kind of object unless must is set.
 func (o *ddlOp) namedRoutine(d *foreignDDL, kind string, name parser.ObjectName, args []parser.FunctionArg, must bool) (*memberObject, error) {
-	rs := routineRegistry(o.ctx)
-	if rs == nil {
+	f, err := o.lookupFuncWithArgs(kind, name, args, !must)
+	switch {
+	case err != nil && must:
+		return nil, err
+	case err != nil || f == nil:
 		return nil, nil
+	case f.r != nil:
+		return d.routineMember(f.r), nil
+	case f.agg != nil:
+		return d.aggregateMember(f.agg), nil
 	}
-	var r *catalog.Routine
-	var err error
-	sig := ""
-	if args == nil {
-		r, err = rs.ResolveByName(name, d.dbOid)
-	} else {
-		argTypes := make([]catalog.Type, len(args))
-		var shown []string
-		for i, a := range args {
-			argTypes[i] = catalog.Type{Name: routineArgTypeName(a.Type), Args: slices.Clone(a.Type.Args)}
-			if a.Mode != parser.FuncArgOut {
-				shown = append(shown, dependencyTypeName(a.Type.Name, a.Type.IsArray))
-			}
-		}
-		sig = "(" + strings.Join(shown, ", ") + ")"
-		r, err = rs.ResolveBySigWithArgModes(name, argTypes, funcArgModes(args), d.dbOid)
-	}
-	if err == nil && r != nil {
-		if must && kind != "routine" && r.IsProcedure != (kind == "procedure") {
-			return nil, &ExecError{Code: "42809", Message: fmt.Sprintf("%s is not a %s", name.String()+sig, kind)}
-		}
-		return d.routineMember(r), nil
-	}
-	if !must {
-		return nil, nil
-	}
-	if errors.Is(err, catalog.ErrRoutineAmbiguous) {
-		return nil, &ExecError{Code: "42725", Message: fmt.Sprintf("%s name \"%s\" is not unique", kind, name.String()),
-			Hint: fmt.Sprintf("Specify the argument list to select the %s unambiguously.", kind)}
-	}
-	if args == nil {
-		return nil, &ExecError{Code: "42883", Message: fmt.Sprintf("could not find a %s named \"%s\"", kind, name.String())}
-	}
-	return nil, &ExecError{Code: "42883", Message: fmt.Sprintf("%s %s does not exist", kind, name.String()+sig)}
+	return nil, nil
 }
 
 // checkDropsNoMember refuses a DROP statement that names a member of an
@@ -570,10 +616,16 @@ func requiredByExtension(desc, extension string) error {
 }
 
 // moveMember is AlterObjectNamespace_oid.
-func (o *ddlOp) moveMember(m *memberObject, schema string) error {
+func (o *ddlOp) moveMember(d *foreignDDL, m *memberObject, schema string) error {
 	switch {
-	case m.addr.Class == pgTypeRelOID, m.addr.Class == pgOperatorRelOID, m.addr.Class == pgOpclassRelOID,
-		m.addr.Class == pgOpfamilyRelOID, m.addr.Class == pgProcRelOID && m.routine == nil:
+	case m.addr.Class == pgTypeRelOID:
+		im, _ := underlyingInMemory(o.ctx.Catalog)
+		return o.renameType(im, typeRenamer{refs: o.typesNamed(im, m.name)}, func() error {
+			return o.setTypeSchema(im, parser.ObjectName{Schema: m.schema, Name: m.name}, schema)
+		})
+	case m.addr.Class == pgOperatorRelOID:
+		return o.alterOperator(d, m, schema, 0)
+	case m.addr.Class == pgProcRelOID && m.routine == nil:
 		// goopg accepts ALTER ... SET SCHEMA for these without effect.
 		return unsupported("SET SCHEMA is not supported for %s", m.desc)
 	}
@@ -604,6 +656,15 @@ func (d *foreignDDL) memberDropObject(o *ddlOp, m *memberObject, behavior parser
 		obj = d.dropWrapperObject(o, m.fdw)
 	case m.server != nil:
 		obj = d.dropServerObject(o, m.server)
+	case m.cast != nil:
+		obj = &dropObject{class: m.addr.Class, oid: m.addr.OID, desc: m.desc, drop: func() error { return dropCast(o.ctx, d.im, m.cast) }}
+	case m.addr.Class == pgTypeRelOID:
+		types := d.userTypes()
+		i := slices.IndexFunc(types, func(t userType) bool { return t.oid == m.addr.OID })
+		if i < 0 {
+			return nil
+		}
+		obj = d.dropTypeObject(o, types[i])
 	case m.table != nil && !m.table.IsSequence:
 		obj = d.dropTableObject(o, m.table)
 	default:
@@ -624,7 +685,9 @@ func (d *foreignDDL) dropExtensionObject(o *ddlOp, e catalog.Extension, behavior
 		deps: func() (out []*dropObject) {
 			for _, a := range d.im.ExtensionMembers(d.dbOid, e.OID) {
 				if m := d.memberByAddress(a); m != nil {
-					out = append(out, d.memberDropObject(o, m, behavior))
+					if obj := d.memberDropObject(o, m, behavior); obj != nil {
+						out = append(out, obj)
+					}
 				}
 			}
 			for _, dep := range d.dependentExtensions(e) {
@@ -642,7 +705,9 @@ func (d *foreignDDL) dropExtensionObject(o *ddlOp, e catalog.Extension, behavior
 			if !d.im.DropExtension(e.OID, d.ctx.CurrentDatabase) {
 				return concurrentUpdate()
 			}
-			d.forget(pgExtensionRelOID, e.OID)
+			if err := d.forget(pgExtensionRelOID, e.OID); err != nil {
+				return err
+			}
 			return deleteExtensionRows(d.ctx, e.OID)
 		}}
 }
@@ -676,25 +741,6 @@ func (o *ddlOp) execDropExtension(s *parser.DropCompatStmt) error {
 		}
 	}
 	return o.performDeletions(roots, s.Behavior)
-}
-
-// dropSchemaExtensions is the part of DROP SCHEMA for the extensions in it.
-func (o *ddlOp) dropSchemaExtensions(schema string, behavior parser.DropBehavior) error {
-	d, err := o.foreignDDL()
-	if err != nil {
-		return nil
-	}
-	oid := d.im.SchemaOID(schema, d.dbOid)
-	root := &dropObject{class: describeClassNamespace, oid: oid, desc: "schema " + schema,
-		deps: func() (out []*dropObject) {
-			for _, e := range d.im.ListExtensions(d.ctx.CurrentDatabase) {
-				if e.NamespaceOID == oid {
-					out = append(out, d.dropExtensionObject(o, e, behavior))
-				}
-			}
-			return out
-		}}
-	return o.performDeletions([]*dropObject{root}, behavior)
 }
 
 // owningExtension is the extension obj belongs to, unless its own script is

@@ -43,7 +43,15 @@ beforehand. The framework itself is core functionality, as upstream.
 | [07-expressions-and-deparse.md](07-expressions-and-deparse.md) | Resolved expression IR, shippability, remote SQL generation |
 | [08-utility-commands.md](08-utility-commands.md) | EXPLAIN, ANALYZE, TRUNCATE, COPY, IMPORT, partitions, async append |
 | [09-testing-and-rollout.md](09-testing-and-rollout.md) | Oracle setup, differential tests, gates, phase order |
-| [appendix/](appendix/) | Survey of goopg at 63f27f2eb with `file:line` references (inputs to this design) |
+| [10-core-durability-ddl-triggers.md](10-core-durability-ddl-triggers.md) | Part two: restart and crash safety of DDL, triggers, locks, exact names (P14) |
+| [11-core-types-functions-expressions.md](11-core-types-functions-expressions.md) | Part two: function resolution, domains, folding, inlining, text search, messages (P15) |
+| [12-planner-joins-and-upper.md](12-planner-joins-and-upper.md) | Part two: sublinks, outer joins, UPDATE and DELETE as joins, aggregates (P16) |
+| [13-planner-partitions-and-appends.md](13-planner-partitions-and-appends.md) | Part two: routing, pruning, constraint exclusion, partitionwise plans (P17) |
+| [14-target-lists-and-explain.md](14-target-lists-and-explain.md) | Part two: evaluation order, target lists, Inner Unique, EXPLAIN (P18) |
+| [15-roadmap-part-two.md](15-roadmap-part-two.md) | Order, owners, coupling and data of old clusters for P14 to P18 |
+| [16-sharding.md](16-sharding.md) | Tables divided over several servers: what the original plans and sends, its limits, the acceptance test (S) |
+| [17-expression-indexes.md](17-expression-indexes.md) | Indexes on expressions: statistics, conditions, join clauses, and what they are worth on a shard (P16-60) |
+| [appendix/](appendix/) | Survey of goopg at 63f27f2eb with `file:line` references (inputs to this design); [a5](appendix/a5-postgresql-pruned-foreign-modify.md), [a6](appendix/a6-postgresql-limit-over-one-time-filter.md) is a defect of PostgreSQL 18.3 that goopg does not have |
 
 Line numbers of goopg files are as of commit 63f27f2eb and will drift; function
 names are the stable reference. `CONTRIB` below means
@@ -81,10 +89,8 @@ cmd/goopg`; the plan-side and exec-side interfaces are separate because
    evaluated locally, so the failure mode is a slower plan, never a wrong one.
    This only holds if type information survives until then; today constant
    folding erases it, so preserving it is a prerequisite (07 §2).
-2. **Foreign UPDATE/DELETE are planned as an internal SELECT (06).** goopg's
-   local UPDATE/DELETE operators scan the heap themselves and have no child
-   plan. A foreign target takes a separate path that produces the PostgreSQL
-   shape (scan with `ctid` + modify) and leaves the local operators untouched.
+2. **Foreign UPDATE/DELETE are planned as an internal SELECT (06).** Local
+   targets are planned the same way since P16-11 (12 §6).
 3. **Transaction hooks fire from one object on the connection state (04)**,
    not from `CommitTransaction`, because aborts and some commits bypass it.
 4. **No local storage behind a foreign table.** Until a code path supports
@@ -98,7 +104,7 @@ cmd/goopg`; the plan-side and exec-side interfaces are separate because
 
 | Area | PostgreSQL | goopg | Reason |
 |---|---|---|---|
-| EvalPlanQual | re-runs the plan for the new row, a foreign join through its outer path | done for `SELECT … FOR UPDATE/SHARE` (06 §7), not for UPDATE and DELETE with FROM/USING, nor for the plans 06 §7 names; there the local join subtree under the `Foreign Scan` is missing in EXPLAIN too | goopg's UPDATE and DELETE check a changed row with their own code |
+| EvalPlanQual | re-runs the plan for the new row, a foreign join through its outer path | done (06 §7), but not for the plans 06 §7 names; there the local join subtree under the `Foreign Scan` is missing in EXPLAIN too | goopg's UPDATE and DELETE check a changed row with their own code |
 | Partitionwise aggregate over foreign partitions | supported | not produced | goopg has no partitionwise aggregate at all |
 | GSSAPI connections | supported | refused with a clear error | the oracle build has no GSS either |
 

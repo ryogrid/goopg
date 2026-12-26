@@ -50,216 +50,6 @@ func colIndex(e Expr) (int, bool) {
 	return 0, false
 }
 
-// M0142-0008a-3i-route-a step 2 (design doc §step-2): decomposeFlatBodyTree
-// decomposes a simple planned sublink body into real scan leaves + pooled
-// conjuncts rebased into the body's global leaf-concat coordinates.
-func TestDecomposeFlatBodyTreeShapes(t *testing.T) {
-	t.Run("bare scan", func(t *testing.T) {
-		s := flatScan("y", "z")
-		leaves, quals, _, body, ok := decomposeFlatBodyTree(s, false)
-		if !ok || len(leaves) != 1 || leaves[0] != Node(s) || len(quals) != 0 || body != Node(s) {
-			t.Fatalf("leaves=%v quals=%v body=%T ok=%v", leaves, quals, body, ok)
-		}
-	})
-
-	t.Run("leaf-local filter pools shifted qual", func(t *testing.T) {
-		s := flatScan("y", "z")
-		f := &Filter{Child: s, Predicate: flatGt(0, 5), LeafLocal: true}
-		leaves, quals, _, _, ok := decomposeFlatBodyTree(f, false)
-		if !ok || len(leaves) != 1 || len(quals) != 1 {
-			t.Fatalf("leaves=%d quals=%d ok=%v", len(leaves), len(quals), ok)
-		}
-		// base=0: the leaf-local index survives unchanged.
-		if i, _ := colIndex(quals[0]); i != 0 {
-			t.Errorf("qual ref index=%d, want 0", i)
-		}
-	})
-
-	t.Run("two-leaf join shifts right subtree quals", func(t *testing.T) {
-		t2 := flatScan("y", "z")
-		t3 := flatScan("a", "b")
-		body := flatJoin(
-			&Filter{Child: t2, Predicate: flatGt(0, 5), LeafLocal: true},
-			&Filter{Child: t3, Predicate: flatGt(0, 7), LeafLocal: true},
-			flatEq(0, 2),
-		)
-		leaves, quals, _, bodyOut, ok := decomposeFlatBodyTree(body, false)
-		if !ok {
-			t.Fatalf("decompose declined: leaves=%v", leaves)
-		}
-		if len(leaves) != 2 || leaves[0] != Node(t2) || leaves[1] != Node(t3) {
-			t.Fatalf("leaves=%v", leaves)
-		}
-		if bodyOut != Node(body) {
-			t.Fatalf("body=%T, want the join itself", bodyOut)
-		}
-		if len(quals) != 3 {
-			t.Fatalf("quals=%d, want 3 (leaf t2, leaf t3, join pred)", len(quals))
-		}
-		// t3's leaf-local qual must be shifted by t2's width (2).
-		var t3QualSeen bool
-		for _, q := range quals {
-			if i, ok := colIndex(q); ok && i == 2 {
-				if bo, isBin := q.(*BinaryOp); isBin && bo.Op == parser.OpGt {
-					t3QualSeen = true
-				}
-			}
-		}
-		if !t3QualSeen {
-			t.Errorf("no pooled qual references leaf-concat index 2 (t3's shifted qual)")
-		}
-	})
-
-	t.Run("root project peeled for wantTarget", func(t *testing.T) {
-		s := flatScan("y", "z")
-		tgt := &ColumnRef{Index: 0, Name: "y"}
-		p := &Project{
-			Child:   s,
-			Targets: []Expr{tgt},
-			schema:  Schema{{Name: "y"}},
-		}
-		leaves, _, gotTgt, body, ok := decomposeFlatBodyTree(p, true)
-		if !ok || len(leaves) != 1 || gotTgt != tgt || body != Node(s) {
-			t.Fatalf("ok=%v leaves=%v tgt=%v body=%T", ok, leaves, gotTgt, body)
-		}
-	})
-
-	t.Run("wantTarget single-column bare body recovers target", func(t *testing.T) {
-		s := flatScan("y")
-		_, _, tgt, _, ok := decomposeFlatBodyTree(s, true)
-		if !ok || tgt == nil {
-			t.Fatalf("ok=%v tgt=%v", ok, tgt)
-		}
-		cr, isRef := tgt.(*ColumnRef)
-		if !isRef || cr.Index != 0 {
-			t.Fatalf("tgt=%T %v, want ColumnRef{Index:0}", tgt, tgt)
-		}
-	})
-}
-
-func TestDecomposeFlatBodyTreeDeclines(t *testing.T) {
-	t2 := flatScan("y", "z")
-	t3 := flatScan("a", "b")
-
-	cases := map[string]Node{
-		"index scan":   &IndexScan{schema: Schema{{Name: "y"}}},
-		"gather":       &Gather{Child: t2},
-		"lateral join": &Join{Type: JoinTypeInner, Left: t2, Right: t3, Lateral: true},
-		"outer join":   &Join{Type: JoinTypeLeft, Left: t2, Right: t3},
-		"leaf-local over non-scan": &Filter{
-			Child:     flatJoin(t2, t3, nil),
-			Predicate: flatGt(0, 1),
-			LeafLocal: true,
-		},
-		"nested non-identity project": &Filter{
-			Child: &Project{
-				Child:   t2,
-				Targets: []Expr{&IntegerConst{Value: 1}, &IntegerConst{Value: 2}},
-				schema:  t2.Output(),
-			},
-			Predicate: flatGt(0, 1),
-		},
-		"sublink qual": &Filter{
-			Child:     t2,
-			Predicate: &ExistsExpr{Plan: flatScan("q")},
-		},
-		"non-identity root project": &Project{
-			Child:   flatJoin(t2, t3, nil),
-			Targets: []Expr{&IntegerConst{Value: 1}},
-			schema:  Schema{{Name: "one"}},
-		},
-		"output not leaf-concat": &Join{
-			Type: JoinTypeInner, Left: t2, Right: t3,
-			schema: Schema{{Name: "y"}}, // narrowed: 1 col vs leaf-concat 4
-		},
-	}
-	for name, n := range cases {
-		t.Run(name, func(t *testing.T) {
-			if _, _, _, _, ok := decomposeFlatBodyTree(n, false); ok {
-				t.Errorf("decompose accepted %s", name)
-			}
-		})
-	}
-
-	// wantTarget with a root Project that does not carry exactly one
-	// target, or a non-Project root wider than one column, cannot recover
-	// the IN comparison column.
-	t.Run("wantTarget multi-target project", func(t *testing.T) {
-		s := flatScan("y", "z")
-		p := &Project{
-			Child:   s,
-			Targets: []Expr{&ColumnRef{Index: 0}, &ColumnRef{Index: 1}},
-			schema:  s.Output(),
-		}
-		if _, _, _, _, ok := decomposeFlatBodyTree(p, true); ok {
-			t.Error("accepted a two-target root project")
-		}
-	})
-	t.Run("wantTarget multi-column bare body", func(t *testing.T) {
-		if _, _, _, _, ok := decomposeFlatBodyTree(flatScan("y", "z"), true); ok {
-			t.Error("accepted a two-column bare body")
-		}
-	})
-}
-
-// flatBodyScopeProject rebuilds a stripped IN/NOT-IN body as an
-// IsolatedScope positional-identity Project — restoring the executor's
-// leaf-concat row contract and the NLI/pushdown protection the body's
-// original root project carried.
-func TestFlatBodyScopeProjectRoundTrip(t *testing.T) {
-	t2 := flatScan("y", "z")
-	t3 := flatScan("a", "b")
-	body := flatJoin(
-		&Filter{Child: t2, Predicate: flatGt(0, 5), LeafLocal: true},
-		&Filter{Child: t3, Predicate: flatGt(0, 7), LeafLocal: true},
-		flatEq(0, 2),
-	)
-	p := flatBodyScopeProject(body)
-	if !p.IsolatedScope {
-		t.Error("IsolatedScope not set — the NLI/pushdown protection is lost")
-	}
-	if len(p.Output()) != len(body.Output()) {
-		t.Fatalf("output width=%d, want leaf-concat %d", len(p.Output()), len(body.Output()))
-	}
-	if !projectIsPositionalIdentityAnyScope(p) {
-		t.Error("wrapper is not a positional-identity project")
-	}
-	if projectIsPositionalIdentity(p) {
-		t.Error("strict identity check should reject the IsolatedScope wrapper")
-	}
-	// The wrapped body still decomposes: the identity project preserves the
-	// leaf-concat output the seam's inner-operand convention requires.
-	leaves, quals, _, back, ok := decomposeFlatBodyTree(p, false)
-	if !ok || len(leaves) != 2 || len(quals) != 3 {
-		t.Fatalf("decompose(wrapped): ok=%v leaves=%d quals=%d", ok, len(leaves), len(quals))
-	}
-	if back != Node(p) {
-		t.Errorf("body=%T, want the wrapper itself (wantTarget=false peels nothing)", back)
-	}
-}
-
-func TestSchemaIsLeafConcat(t *testing.T) {
-	t2 := flatScan("y", "z")
-	t3 := flatScan("a", "b")
-	concat := append(append(Schema(nil), t2.Output()...), t3.Output()...)
-	if !schemaIsLeafConcat(concat, []Node{t2, t3}) {
-		t.Error("concat declined")
-	}
-	if schemaIsLeafConcat(concat[:3], []Node{t2, t3}) {
-		t.Error("narrowed schema accepted")
-	}
-	widened := append(append(Schema(nil), concat...), SchemaColumn{Name: "extra"})
-	if schemaIsLeafConcat(widened, []Node{t2, t3}) {
-		t.Error("widened schema accepted")
-	}
-	// Column identity is Name + SourceTableIdx.
-	mismatch := append(Schema(nil), concat...)
-	mismatch[0] = SchemaColumn{Name: "other"}
-	if schemaIsLeafConcat(mismatch, []Node{t2, t3}) {
-		t.Error("renamed column accepted")
-	}
-}
-
 func TestLeafSpanWindow(t *testing.T) {
 	spans := []leafSpan{{0, 1}, {1, 3}, {3, 5}}
 	check := func(lo, hi int, want leafSpan, wantOK bool) {
@@ -286,54 +76,46 @@ func TestLeafSpanWindow(t *testing.T) {
 	}
 }
 
-// A body whose planned inner projections narrow the leaf-concat schema is
-// not flattenable — it stays one opaque RHS leaf, the pre-step-2 behaviour.
-func TestFlattenedRHSDeclinesPrunedBody(t *testing.T) {
-	cat := analyzedUniqueThreeTablesCatalog(t)
-	node, err := Plan(parseOne(t,
-		"SELECT x FROM t1 WHERE t1.x IN (SELECT y FROM t2, t3 WHERE t2.z = t3.a)"), cat)
+// An outer join under IS NULL inside the FROM chain is an anti join of the search,
+// which returns the columns of its nullable side.
+func TestAntiJoinOfOuterJoinInsideChain(t *testing.T) {
+	cat := analyzedThreeTablesCatalog(t)
+	for _, sql := range []string{
+		"SELECT x, t2.y FROM t1 LEFT JOIN t2 ON t2.z = t1.x JOIN t3 ON t3.a = t1.x WHERE t2.z IS NULL",
+		"SELECT x, t2.y FROM t2 RIGHT JOIN t1 ON t2.z = t1.x JOIN t3 ON t3.a = t1.x WHERE t2.z IS NULL",
+		"SELECT x, t2.y FROM t2 FULL JOIN t1 ON t2.z = t1.x JOIN t3 ON t3.a = t1.x WHERE t2.z IS NULL",
+		"SELECT x, t2.y FROM t1 LEFT JOIN (t2 JOIN t3 ON t3.a = t2.y) ON t2.z = t1.x WHERE t2.z IS NULL",
+	} {
+		node, err := Plan(parseOne(t, sql), cat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j := findNoMatchJoin(node)
+		if j == nil || !treeHasSearched(node) {
+			t.Fatalf("%s: no anti join of the search: %s", sql, planString(node))
+		}
+		if got, want := len(j.Output()), len(j.Left.Output())+len(j.Right.Output()); got != want {
+			t.Errorf("%s: the anti join returns %d columns, want %d", sql, got, want)
+		}
+	}
+	// Another column than that of the join condition says nothing about a match.
+	node, err := Plan(parseOne(t, "SELECT x FROM t1 LEFT JOIN t2 ON t2.z = t1.x WHERE t2.y IS NULL"), cat)
 	if err != nil {
 		t.Fatal(err)
 	}
-	j := findFirstJoinByType(node, JoinTypeSemi)
-	if j == nil {
-		t.Fatalf("no semi join: %s", planString(node))
-	}
-	if j.FlattenedRHS {
-		t.Fatalf("pruned body flattened anyway: %s", planString(node))
-	}
-	// The opaque RHS still extracts as one synthetic leaf.
-	scans, _, _, _, links, ok := extractSearchLeaves(j)
-	if !ok || len(scans) != 2 || len(links) != 1 || links[0].flattened {
-		t.Fatalf("ok=%v scans=%d links=%v", ok, len(scans), links)
+	if findNoMatchJoin(node) != nil {
+		t.Errorf("an anti join: %s", planString(node))
 	}
 }
 
-// A demoted LEFT->ANTI link sits INSIDE the FROM chain, so a real leaf
-// (date_dim/t3) can follow its synthetic RHS leaf in walk order — the
-// mid-chain shape c2's tail-slot construction contract cannot express
-// (`scans[nprefix:]` must BE the synthetic set). The seam declines it and
-// the chain stays on the marker-join fallback; Q78 (TPC-DS) pinned this
-// when a spurious offset-check pass let construction proceed and a join
-// clause reached createPlan on a real-only layout. Unnest-produced
-// Semi/Anti links are always chain-top, so their synthetic leaves are
-// always the tail and this declines nothing the splice emits.
-func TestSeamDeclinesRealLeafAfterSyntheticLeaf(t *testing.T) {
-	cat := analyzedThreeTablesCatalog(t)
-	sql := "SELECT x FROM t1 LEFT JOIN t2 ON t2.z = t1.x " +
-		"JOIN t3 ON t3.a = t1.x WHERE t2.z IS NULL"
-	node, err := Plan(parseOne(t, sql), cat)
-	if err != nil {
-		t.Fatal(err)
+func findNoMatchJoin(n Node) *Join {
+	if j, ok := n.(*Join); ok && j.NoMatch {
+		return j
 	}
-	// The fallback keeps the anti join nested under the trailing inner
-	// join — no searched splice of the synthetic leaf.
-	j := findFirstJoinByType(node, JoinTypeAnti)
-	if j == nil {
-		t.Fatalf("no anti join (the LEFT+IS NULL demote is missing): %s", planString(node))
+	for _, c := range PlanChildren(n) {
+		if j := findNoMatchJoin(c); j != nil {
+			return j
+		}
 	}
-	inner := findFirstJoinByType(node, JoinTypeInner)
-	if inner == nil {
-		t.Fatalf("no inner join over the anti: %s", planString(node))
-	}
+	return nil
 }

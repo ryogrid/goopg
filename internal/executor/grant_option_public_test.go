@@ -9,6 +9,7 @@ import "testing"
 func TestGrantOptionToPublicIsRejectedOnEveryTypedPath(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
+	ctx.GetSetting = sessionGetSetting()
 	for _, s := range []string{
 		"CREATE TABLE t (a int)",
 		"CREATE TYPE ty AS (x int)",

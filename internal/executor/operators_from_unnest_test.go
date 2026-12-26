@@ -34,9 +34,9 @@ func TestCoerceUnnestElem_JoinKeyParity(t *testing.T) {
 				t.Fatalf("precondition failed: raw string already keys equal to the "+
 					"catalog int value for %s — coercion would be a no-op", tc.typeName)
 			}
-			got := coerceUnnestElem(elem, tc.typeName)
+			got := coerceUnnestElem(nil, elem, tc.typeName)
 			if k := datumKey(got); k != catalogKey {
-				t.Fatalf("coerceUnnestElem(%q, %q) key=%q, want catalog key %q (kind=%d)",
+				t.Fatalf("coerceUnnestElem(nil, %q, %q) key=%q, want catalog key %q (kind=%d)",
 					"16403", tc.typeName, k, catalogKey, got.Kind)
 			}
 		})
@@ -48,17 +48,17 @@ func TestCoerceUnnestElem_TextUnchanged(t *testing.T) {
 	// and casting must not perturb a text value.
 	for _, typeName := range []string{"text", "name", "varchar", "bpchar"} {
 		elem := NewStringDatum("public")
-		got := coerceUnnestElem(elem, typeName)
+		got := coerceUnnestElem(nil, elem, typeName)
 		if got.Kind != KindString || got.StringValue() != "public" {
-			t.Fatalf("coerceUnnestElem(%q, %q) = kind %d/%q, want unchanged string",
+			t.Fatalf("coerceUnnestElem(nil, %q, %q) = kind %d/%q, want unchanged string",
 				"public", typeName, got.Kind, got.StringValue())
 		}
 	}
 }
 
 func TestCoerceUnnestElem_NullPassthrough(t *testing.T) {
-	if got := coerceUnnestElem(NullDatum, "oid"); !got.IsNull() {
-		t.Fatalf("coerceUnnestElem(NULL, oid) = %v, want NULL", got)
+	if got := coerceUnnestElem(nil, NullDatum, "oid"); !got.IsNull() {
+		t.Fatalf("coerceUnnestElem(nil, NULL, oid) = %v, want NULL", got)
 	}
 }
 
@@ -66,7 +66,7 @@ func TestCoerceUnnestElem_BadValueFallsBack(t *testing.T) {
 	// A non-numeric element targeted at a numeric type must fall back to the raw
 	// element rather than abort the scan.
 	elem := NewStringDatum("not-a-number")
-	got := coerceUnnestElem(elem, "oid")
+	got := coerceUnnestElem(nil, elem, "oid")
 	if got.Kind != KindString || got.StringValue() != "not-a-number" {
 		t.Fatalf("coerceUnnestElem bad value = kind %d/%q, want raw string fallback",
 			got.Kind, got.StringValue())

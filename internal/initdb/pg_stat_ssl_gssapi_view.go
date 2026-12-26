@@ -3,6 +3,7 @@ package initdb
 import (
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/executor"
 )
 
 // registerPgStatSslView registers the pg_catalog.pg_stat_ssl virtual view
@@ -38,29 +39,7 @@ func registerPgStatSslView(cat *catalog.InMemory, reg *activity.Registry) error 
 			{Name: "issuer_dn", Type: catalog.Type{Name: "text"}},
 		},
 	}
-	tbl.VirtualRows = func() [][]string {
-		if reg == nil {
-			return nil
-		}
-		snap := reg.Snapshot()
-		rows := make([][]string, 0, len(snap))
-		for _, b := range snap {
-			if b.ClientPort == "" { // client_port IS NOT NULL filter
-				continue
-			}
-			rows = append(rows, []string{
-				numericPIDOrNull(b.PID),
-				boolText(false), // ssl: goopg has no TLS
-				"",              // version: NULL
-				"",              // cipher: NULL
-				"",              // bits: NULL
-				"",              // client_dn: NULL
-				"",              // client_serial: NULL
-				"",              // issuer_dn: NULL
-			})
-		}
-		return rows
-	}
+	tbl.VirtualRows = func() [][]string { return executor.ActivityViewRows(tbl.Name, reg, cat, 0) }
 	return cat.RegisterVirtualTable(tbl)
 }
 
@@ -89,25 +68,6 @@ func registerPgStatGssapiView(cat *catalog.InMemory, reg *activity.Registry) err
 			{Name: "credentials_delegated", Type: catalog.Type{Name: "bool"}},
 		},
 	}
-	tbl.VirtualRows = func() [][]string {
-		if reg == nil {
-			return nil
-		}
-		snap := reg.Snapshot()
-		rows := make([][]string, 0, len(snap))
-		for _, b := range snap {
-			if b.ClientPort == "" { // client_port IS NOT NULL filter
-				continue
-			}
-			rows = append(rows, []string{
-				numericPIDOrNull(b.PID),
-				boolText(false), // gss_authenticated
-				"",              // principal: NULL
-				boolText(false), // encrypted
-				boolText(false), // credentials_delegated
-			})
-		}
-		return rows
-	}
+	tbl.VirtualRows = func() [][]string { return executor.ActivityViewRows(tbl.Name, reg, cat, 0) }
 	return cat.RegisterVirtualTable(tbl)
 }

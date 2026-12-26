@@ -7,7 +7,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 )
 
@@ -214,21 +213,37 @@ var (
 // runtime via NewPubSub. A handle from WithUndo records how to reverse its
 // changes, as InMemory.WithUndo.
 type PubSub struct {
-	*pubSubState
-	mu catalogLock
+	*pubSubState // the live state, or what viewer sees of it
+	*pubSubCommon
+	mu     catalogLock
+	viewer string // see InMemory.viewer
 }
 
-// pubSubState is the registry every handle shares.
-type pubSubState struct {
-	rw            sync.RWMutex // taken through PubSub.mu
-	publications  map[string]*Publication
-	subscriptions map[string]*Subscription
+// pubSubCommon is what every handle shares.
+type pubSubCommon struct {
+	sharedState[pubSubState]
 
 	// pubGen counts publication changes (create, drop, rename, table list,
 	// options, owner). A logical walsender re-resolves its
 	// publication_names when it moves, as pgoutput's
 	// publication_invalidation_cb does. M0149-0043b.
 	pubGen atomic.Uint64
+	// pubHistory has the replaced states of the publications, oldest first
+	// (pubhistory.go).
+	pubHistory []PublicationVersion
+	histSource func(pubs map[string]*Publication) (v PublicationVersion, oldest uint64, keep, ok bool)
+
+	// subRelHook journals pg_subscription_rel changes (M0149-0061m): it
+	// is called — outside the registry lock — after every row is added,
+	// advanced or removed (sr.RelOID == 0 with deleted: every row of the
+	// subscription). nil (tests, recovery) journals nothing.
+	subRelHook func(sub Subscription, sr SubscriptionRel, deleted bool)
+}
+
+// pubSubState is the content of the registry.
+type pubSubState struct {
+	publications  map[string]*Publication
+	subscriptions map[string]*Subscription
 
 	// subRels is the tablesync state-machine store, keyed like
 	// pg_subscription_rel: subscription OID (srsubid) → RelOID →
@@ -238,11 +253,6 @@ type pubSubState struct {
 	// would lose data. M0149-0080e.
 	subRels map[uint32]map[uint32]*SubscriptionRel
 
-	// subRelHook journals pg_subscription_rel changes (M0149-0061m): it
-	// is called — outside the registry lock — after every row is added,
-	// advanced or removed (sr.RelOID == 0 with deleted: every row of the
-	// subscription). nil (tests, recovery) journals nothing.
-	subRelHook func(sub Subscription, sr SubscriptionRel, deleted bool)
 	// nextOID is local to the registry. PubSub OIDs share the
 	// same numeric space upstream uses (anything ≥ FirstUserOID),
 	// but they don't collide with user-table OIDs because the
@@ -260,20 +270,43 @@ func NewPubSub() *PubSub {
 		subRels:       map[uint32]map[uint32]*SubscriptionRel{},
 		nextOID:       FirstUserOID,
 	}
-	return &PubSub{pubSubState: st, mu: catalogLock{rw: &st.rw}}
+	cm := &pubSubCommon{}
+	cm.live = st
+	return &PubSub{pubSubState: st, pubSubCommon: cm, mu: catalogLock{rw: &cm.rw, version: &cm.version}}
+}
+
+// ForSession returns a handle that does not see the changes of transactions in
+// progress other than those of the session (uncommitted.go).
+func (p *PubSub) ForSession(viewer string) *PubSub {
+	if p == nil || viewer == "" {
+		return p
+	}
+	v := &PubSub{pubSubState: p.live, pubSubCommon: p.pubSubCommon, viewer: viewer}
+	v.mu = catalogLock{rw: &p.rw, version: &p.version, reader: p.reads(&v.pubSubState, viewer)}
+	return v
+}
+
+// Uncommitted is InMemory.Uncommitted; the conflicts are reported by im.
+func (p *PubSub) Uncommitted(im *InMemory) {
+	if p.mu.record != nil && im.atEnd != nil {
+		p.mu.writer = &changeHider[pubSubState]{&p.sharedState, im.viewer, im.atEnd, &im.touched.conflict}
+	}
 }
 
 // WithUndo returns a handle on the same registry whose changes are handed to
 // record as undo functions.
 func (p *PubSub) WithUndo(record func(undo func())) *PubSub {
-	v := &PubSub{pubSubState: p.pubSubState}
+	v := &PubSub{pubSubState: p.live, pubSubCommon: p.pubSubCommon, viewer: p.viewer}
 	v.mu = catalogLock{
-		rw: &p.rw,
+		rw: &p.rw, version: &p.version, reader: p.reads(&v.pubSubState, p.viewer),
 		captures: func() []undoCapture {
-			return []undoCapture{captureObjects(&v.publications), captureObjects(&v.subscriptions), captureValues(&v.subRels)}
+			return []undoCapture{captureObjects(&p.live.publications), captureObjects(&p.live.subscriptions), captureValues(&p.live.subRels)}
 		},
 		record: func(undo func()) {
 			record(func() {
+				v.rw.Lock()
+				v.keepPublicationVersion()
+				v.rw.Unlock()
 				undo()
 				v.pubGen.Add(1)
 			})
@@ -351,9 +384,7 @@ func (p *PubSub) CreatePublication(name string, tables []string, opts Publicatio
 // matching pre-DU-002 single-DB behavior. M0119-0004 (DU-002 per-DB
 // publication scoping).
 func (p *PubSub) CreatePublicationAsOwner(name string, tables []string, opts PublicationOptions, owner uint32, dbOid ...uint32) (*Publication, error) {
-	defer p.pubGen.Add(1)
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.changePublications()()
 	oid := resolveDBOid(dbOid)
 	key := pubMapKey(oid, name)
 	if _, ok := p.publications[key]; ok {
@@ -391,9 +422,7 @@ func (p *PubSub) CreatePublicationAsOwner(name string, tables []string, opts Pub
 // dbOid is variadic (mirrors LookupPublication); omitted defaults to
 // DefaultDBOid. M0119-0004.
 func (p *PubSub) SetPublicationOwner(name string, owner uint32, dbOid ...uint32) error {
-	defer p.pubGen.Add(1)
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.changePublications()()
 	oid := resolveDBOid(dbOid)
 	pub, ok := p.publications[pubMapKey(oid, name)]
 	if !ok {
@@ -408,9 +437,7 @@ func (p *PubSub) SetPublicationOwner(name string, owner uint32, dbOid ...uint32)
 // dbOid is variadic (mirrors LookupPublication); omitted defaults to
 // DefaultDBOid. M0119-0004 (DU-002 per-DB publication scoping).
 func (p *PubSub) DropPublication(name string, dbOid ...uint32) error {
-	defer p.pubGen.Add(1)
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.changePublications()()
 	oid := resolveDBOid(dbOid)
 	key := pubMapKey(oid, name)
 	if _, ok := p.publications[key]; !ok {
@@ -429,9 +456,7 @@ func (p *PubSub) PublicationGeneration() uint64 { return p.pubGen.Load() }
 // when name is missing, ErrPublicationExists when newname is taken in the
 // same database. M0149-0043b.
 func (p *PubSub) RenamePublication(name, newName string, dbOid ...uint32) (*Publication, error) {
-	defer p.pubGen.Add(1)
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.changePublications()()
 	oid := resolveDBOid(dbOid)
 	key := pubMapKey(oid, name)
 	pub, ok := p.publications[key]
@@ -472,9 +497,7 @@ func (p *PubSub) LookupPublication(name string, dbOid ...uint32) (*Publication, 
 // (ALTER PUBLICATION ... ADD / SET / DROP TABLE; the caller computes the new
 // list). It returns the updated publication.
 func (p *PubSub) SetPublicationTables(name string, tables []string, dbOid ...uint32) (*Publication, error) {
-	defer p.pubGen.Add(1)
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.changePublications()()
 	pub, ok := p.publications[pubMapKey(resolveDBOid(dbOid), name)]
 	if !ok {
 		return nil, fmt.Errorf("publication %q does not exist", name)
@@ -507,9 +530,7 @@ func (p *PubSub) SetPublicationTables(name string, tables []string, dbOid ...uin
 // members (CREATE PUBLICATION ... TABLES IN SCHEMA, ALTER PUBLICATION ...
 // ADD / SET / DROP TABLES IN SCHEMA; the caller computes the new list).
 func (p *PubSub) SetPublicationSchemas(name string, schemas []string, dbOid ...uint32) (*Publication, error) {
-	defer p.pubGen.Add(1)
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.changePublications()()
 	pub, ok := p.publications[pubMapKey(resolveDBOid(dbOid), name)]
 	if !ok {
 		return nil, fmt.Errorf("publication %q does not exist", name)
@@ -524,9 +545,7 @@ func (p *PubSub) SetPublicationSchemas(name string, schemas []string, dbOid ...u
 // tables (FOR TABLE t (cols)); a table not in cols keeps its list, and one
 // mapped to nil loses it (publishes every column).
 func (p *PubSub) SetPublicationColumnLists(name string, cols map[string][]string, dbOid ...uint32) error {
-	defer p.pubGen.Add(1)
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.changePublications()()
 	pub, ok := p.publications[pubMapKey(resolveDBOid(dbOid), name)]
 	if !ok {
 		return fmt.Errorf("publication %q does not exist", name)
@@ -561,7 +580,7 @@ func PublicationRowFilter(pub *Publication, schema, name string) (string, bool) 
 		nsp = "public"
 	}
 	for _, sch := range pub.Schemas {
-		if strings.EqualFold(sch, nsp) {
+		if sch == nsp {
 			return "", false
 		}
 	}
@@ -577,9 +596,7 @@ func PublicationRowFilter(pub *Publication, schema, name string) (string, bool) 
 // tables: a table mapped to "" loses its filter, a table absent from
 // filters keeps the one it has. M0149-0059c.
 func (p *PubSub) SetPublicationRowFilters(name string, filters map[string]string, dbOid ...uint32) error {
-	defer p.pubGen.Add(1)
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.changePublications()()
 	pub, ok := p.publications[pubMapKey(resolveDBOid(dbOid), name)]
 	if !ok {
 		return fmt.Errorf("publication %q does not exist", name)
@@ -628,9 +645,7 @@ func (p *PubSub) AddPublicationMemberRowOIDs(name string, tables, schemas map[st
 // PUBLICATION ... SET ( ... )). AllTables is not changed. It returns the
 // updated publication.
 func (p *PubSub) SetPublicationOptions(name string, opts PublicationOptions, dbOid ...uint32) (*Publication, error) {
-	defer p.pubGen.Add(1)
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.changePublications()()
 	pub, ok := p.publications[pubMapKey(resolveDBOid(dbOid), name)]
 	if !ok {
 		return nil, fmt.Errorf("publication %q does not exist", name)
@@ -673,9 +688,7 @@ func (p *PubSub) PublicationsForDBOid(dbOid uint32) []*Publication {
 // Mirrors catalog.InMemory.CreateCollationDuringRecovery. DU-002
 // restart-persistence follow-up (M0119-0004, loop #67 ledger resume point).
 func (p *PubSub) CreatePublicationDuringRecovery(pub *Publication) {
-	defer p.pubGen.Add(1)
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer p.changePublications()()
 	out := *pub
 	out.Tables = append([]string(nil), pub.Tables...)
 	p.publications[pubMapKey(pub.DBOid, pub.Name)] = &out
@@ -690,7 +703,6 @@ func (p *PubSub) CreatePublicationDuringRecovery(pub *Publication) {
 // publication was still present. DU-002 restart-persistence follow-up
 // (M0119-0004, loop #67 ledger resume point).
 func (p *PubSub) DropPublicationDuringRecovery(name string, dbOid ...uint32) {
-	defer p.pubGen.Add(1)
 	_ = p.DropPublication(name, dbOid...)
 }
 
@@ -699,7 +711,6 @@ func (p *PubSub) DropPublicationDuringRecovery(name string, dbOid ...uint32) {
 // DropPublicationDuringRecovery. DU-002 restart-persistence follow-up
 // (M0119-0004, loop #67 ledger resume point).
 func (p *PubSub) SetPublicationOwnerDuringRecovery(name string, owner uint32, dbOid ...uint32) {
-	defer p.pubGen.Add(1)
 	_ = p.SetPublicationOwner(name, owner, dbOid...)
 }
 

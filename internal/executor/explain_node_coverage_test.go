@@ -297,7 +297,9 @@ var childWalkExempt = map[string]string{
 // describePlan arm, with the reason. Empty: every type the optimizer can build
 // is renderable, and a node that cannot reach EXPLAIN should be argued for here
 // rather than left to the fallthrough.
-var explainCoverageExempt = map[string]string{}
+var explainCoverageExempt = map[string]string{
+	"CTEDMLPrefix": "PostgreSQL has no such node: walkPlanFiltered prints its queries as CTEs of the statement",
+}
 
 // TestSchemaQualificationFollowsVerbosity pins PG's rule that a scanned
 // relation carries its schema in VERBOSE mode only, and that an index NEVER

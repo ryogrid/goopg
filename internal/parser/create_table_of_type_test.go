@@ -121,11 +121,17 @@ func TestCreateTableOfTypeMixedColumnAndTableConstraint(t *testing.T) {
 	}
 }
 
-// TestCreateTableOfTypeUnknownColumnRequiresWithOptions verifies a bare
-// column name without a trailing WITH OPTIONS is a syntax error (the OF-type
-// column list has no form for a column reference without it).
-func TestCreateTableOfTypeUnknownColumnRequiresWithOptions(t *testing.T) {
-	if _, err := Parse(`CREATE TABLE employees OF employee_type (name NOT NULL)`); err == nil {
-		t.Error("expected error for column entry missing WITH OPTIONS")
+// TestCreateTableOfTypeColumnWithoutWithOptions: WITH OPTIONS is optional
+// (gram.y columnOptions), and a type is not allowed.
+func TestCreateTableOfTypeColumnWithoutWithOptions(t *testing.T) {
+	stmts, err := Parse(`CREATE TABLE employees OF employee_type (name NOT NULL)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := stmts[0].(*CreateTableStmt).OfTypeColumnOptions; len(o) != 1 || o[0].Name != "name" || !o[0].NotNull {
+		t.Errorf("OfTypeColumnOptions = %+v, want name NOT NULL", o)
+	}
+	if _, err := Parse(`CREATE TABLE employees OF employee_type (name text NOT NULL)`); err == nil {
+		t.Error("expected error for a column with a type")
 	}
 }

@@ -281,7 +281,7 @@ func keepPreservesSortKeyList(keys []SortKey, km keepMap) ([]SortKey, bool) {
 		if !ok {
 			return nil, false
 		}
-		out = append(out, SortKey{Expr: nk, Desc: k.Desc, NullsFirst: k.NullsFirst})
+		out = append(out, SortKey{Expr: nk, Desc: k.Desc, NullsFirst: k.NullsFirst, TargetRef: k.TargetRef})
 	}
 	if len(out) != len(keys) {
 		return nil, false

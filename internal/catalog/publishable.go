@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"sort"
-	"strings"
 )
 
 // FirstNormalObjectId is the first OID assigned to user objects
@@ -13,9 +12,8 @@ const FirstNormalObjectId = 16384
 // FOR ALL TABLES publication — and pg_publication_tables /
 // pg_get_publication_tables, which a subscriber's table sync reads — covers
 // only ordinary and partitioned tables that are permanent, outside the
-// system catalogs (IsCatalogRelationOid: pg_catalog, plus the
-// information_schema and TOAST relations initdb creates below
-// FirstNormalObjectId), and user-created (OID >= FirstNormalObjectId).
+// system catalogs, and user-created (OID >= FirstNormalObjectId). The schema
+// does not matter: a user's table moved to pg_catalog is publishable.
 // Views, materialized views, foreign tables, sequences and goopg's virtual
 // relations are not publishable. M0149-0041b.
 func IsPublishableTable(t *Table) bool {
@@ -25,8 +23,7 @@ func IsPublishableTable(t *Table) bool {
 	if t.Temp || t.Unlogged {
 		return false
 	}
-	switch strings.ToLower(t.Schema) {
-	case "pg_catalog", "information_schema", "pg_toast":
+	if t.Schema == "pg_toast" {
 		return false
 	}
 	return t.OID >= FirstNormalObjectId
@@ -82,7 +79,7 @@ func PublicationSchemaTablesMode(c *InMemory, schemas []string, dbOid uint32, vi
 	}
 	want := map[string]bool{}
 	for _, s := range schemas {
-		want[strings.ToLower(s)] = true
+		want[s] = true
 	}
 	seen := map[uint32]bool{}
 	var out []*Table
@@ -105,7 +102,7 @@ func PublicationSchemaTablesMode(c *InMemory, schemas []string, dbOid uint32, vi
 		}
 	}
 	for _, t := range c.AllTables(dbOid) {
-		if want[strings.ToLower(t.Schema)] {
+		if want[t.Schema] {
 			addLeaves(t, 0)
 		}
 	}

@@ -1,0 +1,66 @@
+create schema w; set search_path=w;
+CREATE SCHEMA
+SET
+create table t(a int, b int) partition by list(a);
+CREATE TABLE
+create table t1 partition of t for values in (1);
+CREATE TABLE
+create table t2 partition of t for values in (2);
+CREATE TABLE
+insert into t values (1,1),(2,2);
+INSERT 0 2
+alter table t detach partition t1;
+ALTER TABLE
+select tableoid::regclass,* from t order by 1;
+ tableoid | a | b 
+----------+---+---
+ t2       | 2 | 2
+(1 row)
+
+alter table t attach partition t1 for values in (1);
+ALTER TABLE
+select tableoid::regclass,* from t order by 1;
+ tableoid | a | b 
+----------+---+---
+ t1       | 1 | 1
+ t2       | 2 | 2
+(2 rows)
+
+alter table t detach partition nosuch;
+ERROR:  relation "nosuch" does not exist
+alter table t detach partition w.t2;
+ALTER TABLE
+select tableoid::regclass,* from t order by 1;
+ tableoid | a | b 
+----------+---+---
+ t1       | 1 | 1
+(1 row)
+
+alter table t detach partition t2;
+ERROR:  relation "t2" is not a partition of relation "t"
+create table x(a int);
+CREATE TABLE
+alter table t detach partition x;
+ERROR:  relation "x" is not a partition of relation "t"
+alter table t detach partition nosch.x;
+ERROR:  schema "nosch" does not exist
+alter table t attach partition nosuch for values in (3);
+ERROR:  relation "nosuch" does not exist
+alter table t detach partition t1 concurrently;
+ALTER TABLE
+select tableoid::regclass,* from t order by 1;
+ tableoid | a | b 
+----------+---+---
+(0 rows)
+
+alter table t detach partition t1 finalize;
+ERROR:  relation "t1" is not a partition of relation "t"
+alter table x detach partition t1;
+ERROR:  ALTER action DETACH PARTITION cannot be performed on relation "x"
+DETAIL:  This operation is not supported for tables.
+create index i on t(a); create index i1 on t1(a);
+CREATE INDEX
+CREATE INDEX
+alter index i attach partition i1;
+ERROR:  cannot attach index "i1" as a partition of index "i"
+DETAIL:  Index "i1" is not an index on any partition of table "t".

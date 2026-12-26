@@ -45,6 +45,14 @@ func computeIndexReadSets(root optimizer.Node) indexReadSets {
 	return w.sets
 }
 
+// UseIndexReadSets gives the scans of root, which Build made, their read sets until
+// the function it returns is called. An OpIterator does it itself.
+func UseIndexReadSets(ctx *Context, root optimizer.Node) func() {
+	prev := ctx.indexReadSets
+	ctx.indexReadSets = computeIndexReadSets(root)
+	return func() { ctx.indexReadSets = prev }
+}
+
 type indexReadSetWalk struct {
 	sets indexReadSets
 }
@@ -162,8 +170,11 @@ func (w *indexReadSetWalk) walk(n optimizer.Node, need []bool) {
 		w.walk(p.Left, left)
 		w.walk(p.Right, right)
 	case *optimizer.NestedLoopIndexJoin:
-		// The inner probe is not modelled: it decodes in full.
-		w.walk(p.Outer, nil)
+		outer, inner := nliReadSets(p, need)
+		w.walk(p.Outer, outer)
+		if probe, ok := p.Inner.(*optimizer.IndexScan); ok && inner != nil {
+			w.record(probe, inner)
+		}
 	}
 	// Any other node stops the walk: the IndexScans below it get no entry.
 }
@@ -182,7 +193,7 @@ func (w *indexReadSetWalk) joinSides(p *optimizer.Join, need []bool) (left, righ
 	default:
 		return nil, nil
 	}
-	if p.NullAware || len(p.UsingLeftCols) > 0 || len(p.UsingRightCols) > 0 {
+	if p.NullAware {
 		return nil, nil
 	}
 	leftW, rightW := deformSideWidth(p.Left), deformSideWidth(p.Right)
@@ -294,6 +305,8 @@ func lateralOuterReadSet(right optimizer.Node) []bool {
 				}
 			case *optimizer.MergeWholeRowRef, *optimizer.CTIDExpr, *optimizer.TableOidExpr:
 				known = false
+			default:
+				known = known && !readsWholeRow(x)
 			}
 		})
 		return ok && known
@@ -322,7 +335,7 @@ func (w *indexReadSetWalk) record(p *optimizer.IndexScan, need []bool) {
 	width := len(p.Table.Columns)
 	set := readSetAdd(need, p.Cond)
 	if set != nil && p.Index != nil {
-		for _, kc := range p.Index.Columns {
+		for _, kc := range append(indexExpressionColumns(p.Index, p.Table), p.Index.Columns...) {
 			for j, tc := range p.Table.Columns {
 				if tc.Name == kc {
 					set = readSetUnion(set, readSetMark(j))
@@ -366,6 +379,8 @@ func exprReadSet(exprs []optimizer.Expr) []bool {
 				}
 			case *optimizer.MergeWholeRowRef, *optimizer.CTIDExpr, *optimizer.TableOidExpr:
 				known = false
+			default:
+				known = known && !readsWholeRow(x)
 			}
 		})
 		if !ok || !known {

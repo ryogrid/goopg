@@ -243,8 +243,8 @@ func NewArraySubscriptExpr(pos int, base Expr, isSlice bool, index, upper Expr) 
 
 // NewIntervalLitQualified builds the Form-1 `interval '<body>' <qualifier>`
 // literal: Unit carries the LOW field of an optional `<hi> TO <lo>` range.
-func NewIntervalLitQualified(pos int, body, unit string, hasPrec bool, prec int) *IntervalLit {
-	return &IntervalLit{pos: pos, Value: body, Unit: unit, Qualified: true, HasPrec: hasPrec, Prec: prec}
+func NewIntervalLitQualified(pos int, body, unit string, hasPrec bool, prec int, typmod int64) *IntervalLit {
+	return &IntervalLit{pos: pos, Value: body, Unit: unit, Qualified: true, HasPrec: hasPrec, Prec: prec, Typmod: typmod}
 }
 
 // NewInsertStmt builds the v0 INSERT shape (VALUES rows; SELECT/DEFAULTS via
@@ -267,21 +267,25 @@ func SetInsertDefaultValues(is *InsertStmt) *InsertStmt {
 	return is
 }
 
-// NewInsertReturning attaches a RETURNING target list to an INSERT.
-func NewInsertReturning(is *InsertStmt, ret []ResTarget) *InsertStmt {
-	is.Returning = ret
-	return is
+// setReturning attaches a RETURNING clause to a statement that changes data.
+func setReturning(s Stmt, r returningClause) Stmt {
+	switch s := s.(type) {
+	case *InsertStmt:
+		s.Returning, s.ReturningOptions = r.targets, r.options
+	case *UpdateStmt:
+		s.Returning, s.ReturningOptions = r.targets, r.options
+	case *DeleteStmt:
+		s.Returning, s.ReturningOptions = r.targets, r.options
+	case *MergeStmt:
+		s.Returning, s.ReturningOptions = r.targets, r.options
+	}
+	return s
 }
 
 // NewOnConflictTarget builds the conflict arbiter (columns form, constraint
 // form, or index-inference WHERE).
 func NewOnConflictTarget(columns []string, constraint string, where Expr) *OnConflictTarget {
 	return &OnConflictTarget{pos: 0, Columns: columns, Constraint: constraint, Where: where}
-}
-
-// NewUpdateAssign builds one DO UPDATE SET entry.
-func NewUpdateAssign(column, tableQualifier string, columns []string, expr Expr) *UpdateAssign {
-	return &UpdateAssign{pos: 0, Column: column, TableQualifier: tableQualifier, Columns: columns, Expr: expr}
 }
 
 // NewOnConflictClause assembles the ON CONFLICT tail for an INSERT.
@@ -380,8 +384,8 @@ func NewDropIndexStmt(pos int, concurrent, ifExists bool, names []ObjectName, be
 // NewBeginStmt / NewCommitStmt / NewRollbackStmt build the P6.1 v0
 // transaction shapes (bare forms; ISOLATION LEVEL etc. arrive later).
 func NewBeginStmt(pos int) *BeginStmt  { return &BeginStmt{pos: pos} }
-func NewCommitStmt(pos int) *CommitStmt { return &CommitStmt{pos: pos} }
-func NewRollbackStmt(pos int) *RollbackStmt { return &RollbackStmt{pos: pos} }
+func NewCommitStmt(pos int, chain bool) *CommitStmt { return &CommitStmt{pos: pos, Chain: chain} }
+func NewRollbackStmt(pos int, chain bool) *RollbackStmt { return &RollbackStmt{pos: pos, Chain: chain} }
 
 // NewSetStmt builds the P6.2 SET shape (raw textual value).
 func NewSetStmt(pos int, local bool, name, value string, def bool) *SetStmt {
@@ -483,14 +487,16 @@ func NewDropCompatStmt(pos int, objType string, ifExists bool, names []ObjectNam
 // NewLockingClause builds one `FOR { UPDATE | NO KEY UPDATE | SHARE |
 // KEY SHARE } [OF rel, ...] [NOWAIT | SKIP LOCKED]` clause (gram.y
 // for_locking_item). Mirrors parseLockingClause (select.go:576).
-func NewLockingClause(pos int, strength LockStrength, targets []string, wait LockWaitPolicy) *LockingClause {
-	return &LockingClause{pos: pos, Strength: strength, Targets: targets, WaitPolicy: wait}
+func NewLockingClause(pos int, strength LockStrength, names []RangeVar, wait LockWaitPolicy) *LockingClause {
+	lc := &LockingClause{pos: pos, Strength: strength, WaitPolicy: wait, names: names}
+	for _, n := range names {
+		lc.Targets = append(lc.Targets, n.Name)
+	}
+	return lc
 }
 
 // NewSetTransactionStmt builds `SET [LOCAL] TRANSACTION <modes>` (gram.y
-// TransactionStmt's SET TRANSACTION arm). Only the isolation level reaches the
-// AST; READ ONLY/WRITE and DEFERRABLE are accepted and discarded, matching
-// legacy parseSetTransaction.
+// TransactionStmt's SET TRANSACTION arm).
 func NewSetTransactionStmt(pos int, isolation string, local bool) *SetTransactionStmt {
 	return &SetTransactionStmt{pos: pos, IsolationLevel: isolation, Local: local}
 }
@@ -519,11 +525,11 @@ func NewRowExpr(pos int, elems []Expr) *RowExpr { return &RowExpr{pos: pos, Elem
 
 // SetPartitionOfHashBound applies a HASH partition bound
 // (`FOR VALUES WITH (modulus m, remainder r)`) to an already-built clause.
-func SetPartitionOfHashBound(c *PartitionOfClause, modulus, remainder int64, isHash bool) {
+func SetPartitionOfHashBound(c *PartitionOfClause, modulus, remainder int64, isHash bool, pos int) {
 	if !isHash {
 		return
 	}
-	c.Modulus, c.Remainder, c.IsHash = modulus, remainder, true
+	c.Modulus, c.Remainder, c.IsHash, c.pos = modulus, remainder, true, pos
 }
 
 // NewSetConstraintsStmt builds `SET CONSTRAINTS { ALL | name [, ...] }
@@ -587,12 +593,8 @@ func NewDropFunctionStmt(pos int, ifExists bool, name ObjectName, args []Functio
 	return &DropFunctionStmt{pos: pos, IfExists: ifExists, Name: name, Args: args, Behavior: behavior, Extras: extras}
 }
 
-func NewDropProcedureStmt(pos int, ifExists bool, name ObjectName, names []ObjectName, args []FunctionArg, behavior DropBehavior, objKind string) *DropProcedureStmt {
-	return &DropProcedureStmt{pos: pos, IfExists: ifExists, Name: name, Names: names, Args: args, Behavior: behavior, ObjKind: objKind}
-}
-
-func NewCallStmt(pos int, name ObjectName, args []Expr, argNames []string) *CallStmt {
-	return &CallStmt{pos: pos, Name: name, Args: args, ArgNames: argNames}
+func NewDropProcedureStmt(pos int, ifExists bool, name ObjectName, extras []DropFunctionItem, args []FunctionArg, behavior DropBehavior, objKind string) *DropProcedureStmt {
+	return &DropProcedureStmt{pos: pos, IfExists: ifExists, Name: name, Extras: extras, Args: args, Behavior: behavior, ObjKind: objKind}
 }
 
 func NewFunctionConfigOp(reset, resetAll bool, name, value string) FunctionConfigOp {
@@ -603,32 +605,26 @@ func NewFunctionConfigOp(reset, resetAll bool, name, value string) FunctionConfi
 // reconstructs `RETURN expr` function bodies with the identical rendering.
 func TokenBodySQL(t Token) string { return tokenBodySQL(t) }
 
-// IntervalQualTypmods packs an interval type qualifier (`INTERVAL <hi> [TO
-// <lo>] [(p)]`) into the two typmods legacy stores for it — which are NOT the
-// same number. The CAST path keeps only the LOW field's bit
-// (packIntervalCastTypmod) while the COLUMN path stores the full range mask
-// (packIntervalColumnTypmod), so both are computed here and the caller picks
-// the one its position needs. ok is false for a field pair PostgreSQL's
-// opt_interval grammar does not permit (e.g. MONTH TO DAY).
-//
-// prec < 0 means no `(p)` was written. hi == "" means precision-only
-// (`interval(3)`), which is the full range at that precision.
-func IntervalQualTypmods(hi, lo string, prec int) (castTypmod, colTypmod int64, ok bool) {
+// IntervalQualTypmod is intervaltypmodin for the qualifier `INTERVAL <hi> [TO
+// <lo>] [(p)]`. ok is false for a pair of fields that opt_interval does not
+// permit (e.g. MONTH TO DAY). prec < 0 means that no `(p)` was written, hi == ""
+// that nothing else was.
+func IntervalQualTypmod(hi, lo string, prec int) (typmod int64, ok bool) {
 	if hi == "" {
-		return packIntervalCastTypmod("", prec), packIntervalColumnTypmod(intervalFullRange, prec), true
+		return packIntervalTypmod(intervalFullRange, prec), true
 	}
 	if !intervalTypmodField[hi] {
-		return 0, 0, false
+		return 0, false
 	}
 	low := hi
 	if lo != "" && lo != hi {
 		l, valid := intervalRangeLowField(hi, lo)
 		if !valid {
-			return 0, 0, false
+			return 0, false
 		}
 		low = l
 	}
-	return packIntervalCastTypmod(low, prec), packIntervalColumnTypmod(intervalRangeMask(hi, low), prec), true
+	return packIntervalTypmod(intervalRangeMask(hi, low), prec), true
 }
 
 // ParseReloptionBool exposes parseReloptionBool to the goyacc parser package,
@@ -682,17 +678,12 @@ func NewCloseStmt(pos int, name string) *CloseStmt {
 	return &CloseStmt{pos: pos, Name: name}
 }
 
-func NewDeclareCursorStmt(pos int, name string, query Stmt) *DeclareCursorStmt {
-	return &DeclareCursorStmt{pos: pos, Name: name, Query: query}
+func NewDeclareCursorStmt(pos int, name string, options CursorOptions, query Stmt) *DeclareCursorStmt {
+	return &DeclareCursorStmt{pos: pos, Name: name, Options: options, Query: query}
 }
 
-// NewFetchStmt — Count < 0 means ALL; Forward false means BACKWARD.
-func NewFetchStmt(pos int, name string, count int64, forward bool) *FetchStmt {
-	return &FetchStmt{pos: pos, CursorName: name, Count: count, Forward: forward}
-}
-
-func NewAnalyzeStmt(pos int, verbose, skipLocked bool, targets []ObjectName, cols [][]string) *AnalyzeStmt {
-	return &AnalyzeStmt{pos: pos, Verbose: verbose, SkipLocked: skipLocked, Targets: targets, TargetCols: cols}
+func NewAnalyzeStmt(pos int, verbose, skipLocked bool, targets []ObjectName, cols [][]string, only []bool) *AnalyzeStmt {
+	return &AnalyzeStmt{pos: pos, Verbose: verbose, SkipLocked: skipLocked, Targets: targets, TargetCols: cols, TargetOnly: only}
 }
 
 // NewVacuumStmt starts from the defaults parseVacuum uses (ParallelWorkers -1
@@ -713,8 +704,8 @@ func NewClusterStmt(pos int, verbose bool, target *ObjectName, indexName string)
 	return c
 }
 
-func NewLockTableRelation(schema, name string) LockTableRelation {
-	return LockTableRelation{Schema: schema, Name: name}
+func NewLockTableRelation(schema, name string, only bool) LockTableRelation {
+	return LockTableRelation{Schema: schema, Name: name, Only: only}
 }
 
 func NewLockTableStmt(pos int, rels []LockTableRelation, mode string, noWait bool) *LockTableStmt {
@@ -766,8 +757,8 @@ func NewPrepareTransactionStmt(pos int, gid string) *PrepareTransactionStmt {
 // P5.4 MERGE
 // ---------------------------------------------------------------------------
 
-func NewMergeStmt(pos int, target, source RangeVar, on Expr, clauses []*MergeWhenClause, returning []ResTarget) *MergeStmt {
-	return &MergeStmt{pos: pos, Target: target, Source: source, On: on, Clauses: clauses, Returning: returning}
+func NewMergeStmt(pos int, target, source RangeVar, on Expr, clauses []*MergeWhenClause) *MergeStmt {
+	return &MergeStmt{pos: pos, Target: target, Source: source, On: on, Clauses: clauses}
 }
 
 func NewMergeWhenClause(pos int, matched, bySource, byTarget bool) *MergeWhenClause {
@@ -794,10 +785,6 @@ func NewCreateDomainStmt(pos int, name ObjectName, baseType string, args []int64
 	return &CreateDomainStmt{pos: pos, Name: name.Name, Schema: name.Schema, BaseType: baseType, BaseTypeArgs: args}
 }
 
-func NewDomainCheckClause(name, expr string, inValues []string) DomainCheckClause {
-	return DomainCheckClause{Name: name, Expr: expr, InValues: inValues}
-}
-
 func NewDropDomainStmt(pos int, names []ObjectName, ifExists, cascade bool) *DropDomainStmt {
 	return &DropDomainStmt{pos: pos, Names: names, IfExists: ifExists, Cascade: cascade}
 }
@@ -816,6 +803,10 @@ func NewDoStmt(pos int, language, body string) *DoStmt {
 
 func NewCreateTriggerStmt(pos int, name string, table ObjectName, isConstraint bool) *CreateTriggerStmt {
 	return &CreateTriggerStmt{pos: pos, Name: name, Table: table, IsConstraint: isConstraint}
+}
+
+func NewAlterTriggerRenameStmt(pos int, name string, table ObjectName, newName string) *AlterTriggerRenameStmt {
+	return &AlterTriggerRenameStmt{pos: pos, Name: name, Table: table, NewName: newName}
 }
 
 func NewDropTriggerStmt(pos int, name string, table ObjectName, ifExists bool) *DropTriggerStmt {
@@ -918,8 +909,8 @@ func NewAlterDomainStmt(pos int, name, action string) *AlterDomainStmt {
 	return &AlterDomainStmt{pos: pos, Name: name, Action: action}
 }
 
-func NewAlterTypeAttrCmd(kind, name, typ, collation string, ifExists bool) AlterTypeAttrCmd {
-	return AlterTypeAttrCmd{Kind: kind, Name: name, Type: typ, Collation: collation, IfExists: ifExists}
+func NewAlterTypeAttrCmd(kind, name, typ string, typePos int, collation string, ifExists bool) AlterTypeAttrCmd {
+	return AlterTypeAttrCmd{typePos: typePos, Kind: kind, Name: name, Type: typ, Collation: collation, IfExists: ifExists}
 }
 
 // MirrorFirstAttrCmd copies AttrCmds[0] into AlterTypeStmt's legacy scalar
@@ -1048,15 +1039,6 @@ func NewAlterEventTriggerStmt(pos int, name, action, newName, newOwner string) *
 // amType is pg_am.amtype's one-byte code: "i" for INDEX, "t" for TABLE.
 func NewCreateAccessMethodStmt(pos int, name, amType string, handler ObjectName) *CreateAccessMethodStmt {
 	return &CreateAccessMethodStmt{pos: pos, Name: name, AMType: amType, HandlerName: handler}
-}
-
-// NewUpdateAssignAt is NewUpdateAssign with the assignment's own byte offset —
-// the COLUMN name (or the opening paren of the multi-column form), which is
-// where dml.go anchors it. UpdateAssign.pos is the errposition for a bad SET.
-func NewUpdateAssignAt(pos int, column, tableQualifier string, columns []string, expr Expr) *UpdateAssign {
-	a := NewUpdateAssign(column, tableQualifier, columns, expr)
-	a.pos = pos
-	return a
 }
 
 // NewOnConflictClauseAt is NewOnConflictClause with the ON keyword's offset,

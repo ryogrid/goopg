@@ -125,11 +125,7 @@ func sizingJointype(sjinfo *SpecialJoinInfo) parser.JoinType {
 // child, `({a,c},{b})` carries cols(a,c) via a SEMI pair, `({a},{b,c})` is
 // illegal.
 func joinPublishesInner(sjinfo *SpecialJoinInfo) bool {
-	switch sizingJointype(sjinfo) {
-	case parser.JoinSemi, parser.JoinAnti:
-		return false
-	}
-	return true
+	return !sjinfo.dropsInner()
 }
 
 // pushedDownSelectivity is `calc_joinrel_size_estimate`'s `pselec`
@@ -195,10 +191,6 @@ func (s *searchCtx) pushedDownSelectivity(clauses []*restrictInfo, joinrelids Re
 // `fkselec` in exactly that order. (M0126-0010's all-default `max(l,r)` cap
 // was retired by M0146-0005k: PG has no such clamp.) SEMI and
 // ANTI never form the product: their bound (`rows ≤ outer`) is in the formula.
-//
-// FULL is sized although `jointypeForDirection` declines both of its
-// directions at path generation (C-03c): the rel is built before any path is
-// tried, and an honest size for a rel whose pathlist stays empty costs nothing.
 //
 // The width follows `joinPublishesInner`: the sum of the input widths, or the
 // LHS width alone for SEMI/ANTI. PG's `build_joinrel_tlist` instead sums only
@@ -852,7 +844,7 @@ func (s *searchCtx) fkParentRel(fk catalog.ForeignKey, pairs []joinKeyPair, remo
 				continue
 			}
 			tbl := s.relInfos[other].table
-			if tbl == nil || tbl.Name != fk.RefTable {
+			if tbl == nil || !fk.References(tbl) {
 				continue
 			}
 			return other, float64(s.relInfos[other].baseRows), true

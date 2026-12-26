@@ -33,7 +33,7 @@ type FdwSession interface {
 	FdwSetting(name string) (string, bool)
 	// FdwUserOID is the role that accesses a relation: checkAsUser if a view
 	// set one, or else the current user.
-	FdwUserOID(checkAsUser string, set bool) uint32
+	FdwUserOID(checkAsUser uint32, set bool) uint32
 }
 
 // FdwEnv is what planning callbacks can use besides the relation.
@@ -41,6 +41,10 @@ type FdwEnv struct {
 	Cat      catalog.Catalog
 	Session  FdwSession
 	Settings PlannerSettings
+	// Draft is set while a subquery is planned that is likely to become a join, for which
+	// this plan is not used. A wrapper estimates then without its server and sets *Draft, so
+	// that the subquery is planned again if it stays one.
+	Draft *bool
 	// Memo is the wrapper's for as long as the statement is being planned.
 	Memo map[any]any
 }
@@ -54,7 +58,8 @@ type FdwRelContext struct {
 	Env *FdwEnv
 	Rel *RelOptInfo
 	// Scan is the leaf: table, server, alias, range-table index, row mark and
-	// user. Its output is the columns of the table, then ctid if Scan.CtidColumn.
+	// user. Its output is the columns of the table, then ctid if Scan.CtidColumn,
+	// then tableoid if Scan.TableoidColumn.
 	Scan *ForeignScan
 	// Offset is what the search's coordinates (QueryPathkeys) add to a column
 	// index of the relation. Restrict is in the relation's own coordinates.
@@ -65,6 +70,16 @@ type FdwRelContext struct {
 	// reads. As upstream, the wrapper adds what the quals it leaves to goopg
 	// read (AddColumns); other columns may be returned as NULL.
 	Needed []bool
+	// read is Needed without the columns that are fetched only as a part of the
+	// row's copy, or nil if that is the same.
+	read []bool
+	// joined are the columns that conditions of the join search on this and other
+	// relations read. They are not all in the statement.
+	joined []int
+	// costing is set while the paths of a join are made: only later the target of
+	// the whole query's join becomes the select list
+	// (apply_scanjoin_target_to_paths).
+	costing bool
 	// QueryPathkeys is root->query_pathkeys.
 	QueryPathkeys []PathKey
 	// Pages and Tuples are relpages and reltuples; Tuples is -1 for a table
@@ -87,8 +102,9 @@ type FdwRelContext struct {
 	joinNumber int
 	// localPath computes a join here, for EvalPlanQual.
 	localPath *Path
-	// tookPushed says that the join has the delayed conditions of WHERE.
-	tookPushed bool
+	// joinPath is localPath with the conditions that are also checked above it: they
+	// stay below a Sort (postgresGetForeignPlan).
+	joinPath *Path
 }
 
 // ForeignPlan is what GetForeignPlan decides about a ForeignScan.
@@ -112,11 +128,10 @@ type ForeignPlan struct {
 // be planned again with a catalog from WithFdwSession.
 var ErrFdwSessionRequired = errors.New("a foreign table can only be planned in a session")
 
-// WithFdwSession returns cat for planning on behalf of sess. Without a foreign
-// server in the catalog it is cat itself.
+// WithFdwSession returns cat for planning on behalf of sess, which the functions of
+// users need too: they are inlined or evaluated with its rights and settings.
 func WithFdwSession(cat catalog.Catalog, sess FdwSession) catalog.Catalog {
-	im := inMemoryCat(cat)
-	if im == nil || sess == nil || !im.HasForeignServers() || fdwSessionOf(cat) == sess {
+	if inMemoryCat(cat) == nil || sess == nil || fdwSessionOf(cat) == sess {
 		return cat
 	}
 	if sp, ok := cat.(*catalog.SearchPathCatalog); ok {
@@ -194,14 +209,25 @@ func (c *FdwRelContext) NewPath(rows, startup, total float64, pathkeys []PathKey
 // Selectivity is clauselist_selectivity for conjuncts in the relation's
 // coordinates, or for a join in those of the join search.
 func (c *FdwRelContext) Selectivity(clauses []Expr) float64 {
-	if c.Join != nil {
-		moved, err := c.allToOutput(clauses)
-		if err != nil {
-			return 1
-		}
-		clauses = moved
+	if c.Join == nil {
+		return clauseSelectivity(combineAnd(clauses), c.Scan)
 	}
-	return clauseSelectivity(combineAnd(clauses), c.Scan)
+	sel := 1.0
+	var single []Expr
+	for _, e := range clauses {
+		if c.search != nil { // a join of UPDATE or DELETE has none
+			if joins := buildRestrictInfos([]Expr{e}, 0, c.search.itemSpans).all; len(joins) == 1 {
+				sel *= c.search.joinClauseSelectivity(joins[0])
+				continue
+			}
+		}
+		single = append(single, e)
+	}
+	moved, err := c.allToOutput(single)
+	if err != nil || len(moved) == 0 {
+		return sel
+	}
+	return sel * clauseSelectivity(combineAnd(moved), c.Scan)
 }
 
 // QualCost is cost_qual_eval.
@@ -215,19 +241,39 @@ func (c *FdwRelContext) QualCost(clauses []Expr) (startup, perTuple float64) {
 // Tuples and the selectivity of Restrict.
 func (c *FdwRelContext) SetBaserelSizeEstimates() {
 	c.Rel.Rows = clampRowEst(c.Tuples * c.Selectivity(c.Restrict))
-	c.Rel.Width = c.NeededWidth()
+	c.Rel.Width = max(c.NeededWidth(), 1)
 }
 
 // AddColumns marks the columns that exprs, in the relation's coordinates, read
-// (pull_varattnos).
+// (pull_varattnos), those that a sublink reads too.
 func AddColumns(exprs []Expr, columns []bool) {
+	mark := func(i int) {
+		if i >= 0 && i < len(columns) {
+			columns[i] = true
+		}
+	}
 	for _, e := range exprs {
-		if exprHasSublinkPlan(e) || !WalkExprHostScope(e, func(x Expr) {
-			if cr, ok := x.(*ColumnRef); ok && cr.Index >= 0 && cr.Index < len(columns) {
-				columns[cr.Index] = true
+		known := WalkExprHostScope(e, func(x Expr) {
+			if cr, ok := x.(*ColumnRef); ok {
+				mark(cr.Index)
 			}
-		}) {
-			// The outer references of a sublink are not looked for one by one.
+		})
+		if known && exprHasSublinkPlan(e) {
+			known = !sublinkReadsParams(e)
+			walkSameScopeExprs(e, func(x Expr) {
+				pad := 0
+				if h := handleFor(x); h != nil {
+					pad = h.pad // its references count from the first table of the join
+				}
+				outerRefEscapes(x, 0, func(o *OuterColumnRef, depth int) bool {
+					if o.Level == depth {
+						mark(o.Index - pad)
+					}
+					return false
+				})
+			})
+		}
+		if !known {
 			for i := range columns {
 				columns[i] = true
 			}
@@ -236,10 +282,61 @@ func AddColumns(exprs []Expr, columns []bool) {
 	}
 }
 
-// NeededWidth is the width of the needed columns (set_rel_width).
-func (c *FdwRelContext) NeededWidth() int {
+// sublinkReadsParams reports a sublink in e that reads parameters and does not say
+// what they stand for. A lowered one does: its arguments are expressions of e.
+func sublinkReadsParams(e Expr) (found bool) {
+	walkForeignExpr(e, func(sub Expr) {
+		if h := handleFor(sub); h != nil && len(h.params()) > 0 {
+			return
+		}
+		var buf [4]exprSlot
+		slots, _ := exprChildSlots(buf[:0], sub)
+		for _, sl := range slots {
+			switch {
+			case sl.kind == slotInnerPlan && sl.plan != nil && *sl.plan != nil:
+				found = found || planReadsParams(*sl.plan)
+			case sl.kind == slotSubqRow && sl.row != nil && *sl.row != nil && (*sl.row).Plan != nil:
+				found = found || planReadsParams((*sl.row).Plan)
+			}
+		}
+	})
+	return found
+}
+
+// rowHeaderWidth is MAXALIGN(SizeofHeapTupleHeader).
+const rowHeaderWidth = 24
+
+// identityWidth is the width of the rows that are read as one value and of the
+// columns that only identify rows, besides a ctid that is a needed column.
+func (c *FdwRelContext) identityWidth() int {
+	switch {
+	case c.Upper != nil:
+		return 0
+	case c.Join != nil:
+		return c.Join.Outer.identityWidth() + c.Join.Inner.identityWidth()
+	}
 	width := 0
-	for i, n := range c.Needed {
+	copied, member := c.Scan.copiesRow(), c.Scan.member || c.Scan.tree != nil
+	if copied && member && c.Scan.tree == nil {
+		width = varlenaDefaultWidth // converted to the parent's row type
+	} else if _, named := c.Scan.need.rowValue(c.Scan); copied || named {
+		width = rowHeaderWidth + tableDataWidth(c.Scan.Table)
+	}
+	if member && (copied || c.Scan.tree != nil) {
+		width += 4 + 6 // tableoid and ctid
+	}
+	return width
+}
+
+// NeededWidth is the width of the needed columns and of the copies of rows
+// (set_rel_width).
+func (c *FdwRelContext) NeededWidth() int {
+	width := c.identityWidth()
+	needed := c.Needed
+	if c.read != nil {
+		needed = c.read
+	}
+	for i, n := range needed {
 		if !n {
 			continue
 		}
@@ -252,7 +349,7 @@ func (c *FdwRelContext) NeededWidth() int {
 		}
 		width += w
 	}
-	return max(width, 1)
+	return width
 }
 
 // foreignRelStats is what get_relation_info leaves in rel->pages and
@@ -272,13 +369,4 @@ func foreignRowsGuess(tbl *catalog.Table) int64 {
 		return int64(tuples)
 	}
 	return int64(math.Trunc(float64(10*blockSizeBytes) / float64(tableDataWidth(tbl)+24)))
-}
-
-// DeclaredParamType is the type of $n in the statement planned with cat; its
-// name is "unknown" if none was declared.
-func DeclaredParamType(cat catalog.Catalog, n int) catalog.Type {
-	if t, ok := paramDeclaredType(cat, n); ok {
-		return t
-	}
-	return catalog.Type{Name: UnknownTypeName}
 }

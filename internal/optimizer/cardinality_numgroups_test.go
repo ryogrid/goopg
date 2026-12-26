@@ -238,3 +238,24 @@ func TestRelFilteredRowsDeclinesIndexOnlyProbe(t *testing.T) {
 		t.Fatalf("a constant-keyed index-only scan is restriction evidence and must be found")
 	}
 }
+
+// A grouping column of a relation that is read through a bitmap has the
+// statistics of its table, and the bitmap's quals restrict the relation; a
+// parameterised bitmap probe says nothing about it.
+func TestNumGroupsOverBitmapHeapScan(t *testing.T) {
+	base := numGroupsScan("orders", 1000, 1000, 100)
+	scan := func(key Expr) *BitmapHeapScan {
+		return &BitmapHeapScan{Table: base.Table, schema: base.Output(),
+			Outer: &BitmapIndexScan{Table: base.Table, Key: key,
+				Index: &catalog.Index{Table: base.Table, Columns: []string{"b"}}}}
+	}
+	restricted := scan(&IntegerConst{Value: 3})
+	// 1000 rows / 100 values of b leave 10 of the 1000 values of a.
+	if got, want := estimateNumGroups([]Expr{jrCol(0)}, restricted, 5000), int64(10); got != want {
+		t.Errorf("groups = %d, want %d", got, want)
+	}
+	probe := scan(&OuterColumnRef{Level: 1, Name: "k", Type: catalog.Type{Name: "int4"}})
+	if got, want := estimateNumGroups([]Expr{jrCol(0)}, probe, 5000), int64(1000); got != want {
+		t.Errorf("groups over a parameterised probe = %d, want %d", got, want)
+	}
+}

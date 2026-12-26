@@ -1,12 +1,7 @@
 package optimizer
 
 // C-03c (docs/design/planner-c03-jointype-search/DESIGN.md §4) — the
-// `createPlanNode` jointype arms, landed INERT.
-//
-// These arms are UNREACHABLE from the live search: nothing files a non-INNER
-// path today (C-03 DESIGN §3 — LEFT/RIGHT are peeled by `splitOuterSpine`,
-// SEMI/ANTI declined at the seam gate, FULL declines the whole search), and
-// C-04 is what changes that. "An unwinnable path is an untested path" has fired
+// `createPlanNode` jointype arms. "An unwinnable path is an untested path" has fired
 // three times in this workstream — most recently C-19f, where letting a Gather
 // win at a search root exposed two `createPlan` bugs that had been sitting in
 // an arm nothing could reach. So every arm here is forced through with a
@@ -62,10 +57,8 @@ func TestPlanJoinTypeForMapsEveryGeneratedJointype(t *testing.T) {
 	if got := planJoinTypeFor(nil, "test"); got != JoinTypeInner {
 		t.Errorf("planJoinTypeFor(nil) = %v, want JoinTypeInner", got)
 	}
-	// FULL has no arm. It is declined at path generation, so arriving here is
-	// a producer bug and must be loud rather than silently planned as an inner
-	// join that drops the rows a full join exists to keep.
-	for _, bad := range []parser.JoinType{parser.JoinFull, parser.JoinCross} {
+	// CROSS has no arm: the search makes INNER of it.
+	for _, bad := range []parser.JoinType{parser.JoinCross} {
 		func() {
 			defer func() {
 				if recover() == nil {

@@ -180,7 +180,7 @@ func TestParseAlterRoleConfig(t *testing.T) {
 			ok:   true,
 		},
 
-		// negatives: forms handled elsewhere in tryHandleRoleDDL, or
+		// negatives: forms handled elsewhere in runRoleDDL, or
 		// unmodelled ALTER ROLE forms, must fall through unrecognised.
 		{sql: "ALTER ROLE foo RENAME TO bar", ok: false},
 		{sql: "ALTER ROLE foo LOGIN", ok: false},
@@ -207,8 +207,8 @@ func TestParseAlterRoleConfig(t *testing.T) {
 
 func TestTryHandleRoleDDLAlterRoleConfig(t *testing.T) {
 	s := newTestRoleServer()
-	if handled, err := s.tryHandleRoleDDL("CREATE ROLE foo LOGIN", "postgres", nil); !handled || err != nil {
-		t.Fatalf("CREATE ROLE foo: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("CREATE ROLE foo LOGIN", "postgres", nil); err != nil {
+		t.Fatalf("CREATE ROLE foo: %v", err)
 	}
 	im := s.cfg.Catalog.(*catalog.InMemory)
 	roleOid, ok := im.RoleOID("foo")
@@ -217,8 +217,8 @@ func TestTryHandleRoleDDLAlterRoleConfig(t *testing.T) {
 	}
 
 	// Cluster-wide SET (no IN DATABASE): dbOid=0.
-	if handled, err := s.tryHandleRoleDDL("ALTER ROLE foo SET work_mem = '64MB'", "postgres", nil); !handled || err != nil {
-		t.Fatalf("ALTER ROLE foo SET work_mem: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("ALTER ROLE foo SET work_mem = '64MB'", "postgres", nil); err != nil {
+		t.Fatalf("ALTER ROLE foo SET work_mem: %v", err)
 	}
 	if got := im.RoleConfigEntries(roleOid, 0); len(got) != 1 || got[0] != "work_mem=64MB" {
 		t.Errorf("RoleConfigEntries(foo, 0) = %v, want [work_mem=64MB]", got)
@@ -226,8 +226,8 @@ func TestTryHandleRoleDDLAlterRoleConfig(t *testing.T) {
 
 	// IN DATABASE matching the connection's own live database: recorded
 	// under PostgresDBOid.
-	if handled, err := s.tryHandleRoleDDL("ALTER ROLE foo IN DATABASE postgres SET search_path TO public", "postgres", nil); !handled || err != nil {
-		t.Fatalf("ALTER ROLE foo IN DATABASE postgres SET: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("ALTER ROLE foo IN DATABASE postgres SET search_path TO public", "postgres", nil); err != nil {
+		t.Fatalf("ALTER ROLE foo IN DATABASE postgres SET: %v", err)
 	}
 	if got := im.RoleConfigEntries(roleOid, catalog.PostgresDBOid); len(got) != 1 || got[0] != "search_path=public" {
 		t.Errorf("RoleConfigEntries(foo, PostgresDBOid) = %v, want [search_path=public]", got)
@@ -236,14 +236,14 @@ func TestTryHandleRoleDDLAlterRoleConfig(t *testing.T) {
 	// IN DATABASE naming another database records the row under that
 	// database's own oid, as PG does; a missing database is an error.
 	// M0122-0008a.
-	if handled, err := s.tryHandleRoleDDL("ALTER ROLE foo IN DATABASE nosuchdb SET work_mem = '1MB'", "postgres", nil); !handled || err == nil {
-		t.Fatalf("ALTER ROLE foo IN DATABASE nosuchdb SET: handled=%v err=%v, want an error", handled, err)
+	if err := s.runRoleDDL("ALTER ROLE foo IN DATABASE nosuchdb SET work_mem = '1MB'", "postgres", nil); err == nil {
+		t.Fatalf("ALTER ROLE foo IN DATABASE nosuchdb SET: %v, want an error", err)
 	}
 	if _, cerr := im.CreateDatabase("otherdb", catalog.BootstrapSuperuserOID); cerr != nil {
 		t.Fatalf("CreateDatabase(otherdb): %v", cerr)
 	}
-	if handled, err := s.tryHandleRoleDDL("ALTER ROLE foo IN DATABASE otherdb SET work_mem = '1MB'", "postgres", nil); !handled || err != nil {
-		t.Fatalf("ALTER ROLE foo IN DATABASE otherdb SET: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("ALTER ROLE foo IN DATABASE otherdb SET work_mem = '1MB'", "postgres", nil); err != nil {
+		t.Fatalf("ALTER ROLE foo IN DATABASE otherdb SET: %v", err)
 	}
 	otherOid, _ := im.DatabaseDisplayOIDByName("otherdb")
 	if got := im.RoleConfigEntries(roleOid, otherOid); len(got) != 1 || got[0] != "work_mem=1MB" {
@@ -254,8 +254,8 @@ func TestTryHandleRoleDDLAlterRoleConfig(t *testing.T) {
 	}
 
 	// RESET removes only the named entry.
-	if handled, err := s.tryHandleRoleDDL("ALTER ROLE foo RESET work_mem", "postgres", nil); !handled || err != nil {
-		t.Fatalf("ALTER ROLE foo RESET work_mem: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("ALTER ROLE foo RESET work_mem", "postgres", nil); err != nil {
+		t.Fatalf("ALTER ROLE foo RESET work_mem: %v", err)
 	}
 	if got := im.RoleConfigEntries(roleOid, 0); len(got) != 0 {
 		t.Errorf("RoleConfigEntries(foo, 0) after RESET = %v, want empty", got)
@@ -265,8 +265,8 @@ func TestTryHandleRoleDDLAlterRoleConfig(t *testing.T) {
 	}
 
 	// RESET ALL clears the IN DATABASE scope too.
-	if handled, err := s.tryHandleRoleDDL("ALTER ROLE foo IN DATABASE postgres RESET ALL", "postgres", nil); !handled || err != nil {
-		t.Fatalf("ALTER ROLE foo IN DATABASE postgres RESET ALL: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("ALTER ROLE foo IN DATABASE postgres RESET ALL", "postgres", nil); err != nil {
+		t.Fatalf("ALTER ROLE foo IN DATABASE postgres RESET ALL: %v", err)
 	}
 	if got := im.RoleConfigEntries(roleOid, catalog.PostgresDBOid); len(got) != 0 {
 		t.Errorf("RoleConfigEntries(foo, PostgresDBOid) after RESET ALL = %v, want empty", got)
@@ -274,10 +274,7 @@ func TestTryHandleRoleDDLAlterRoleConfig(t *testing.T) {
 
 	// A nonexistent role errors 42704 (undefined_object), matching
 	// roleDoesNotExistErr's use elsewhere in this file.
-	handled, err := s.tryHandleRoleDDL("ALTER ROLE nosuchrole SET work_mem = '1MB'", "postgres", nil)
-	if !handled {
-		t.Fatal("ALTER ROLE nosuchrole SET: expected handled=true")
-	}
+	err := s.runRoleDDL("ALTER ROLE nosuchrole SET work_mem = '1MB'", "postgres", nil)
 	if err == nil {
 		t.Fatal("ALTER ROLE nosuchrole SET: expected an error")
 	}
@@ -293,8 +290,8 @@ func TestTryHandleRoleDDLAlterRoleConfig(t *testing.T) {
 // VAR_SET_CURRENT case (GetConfigOptionByName).
 func TestTryHandleRoleDDLAlterRoleConfigFromCurrent(t *testing.T) {
 	s := newTestRoleServer()
-	if handled, err := s.tryHandleRoleDDL("CREATE ROLE foo LOGIN", "postgres", nil); !handled || err != nil {
-		t.Fatalf("CREATE ROLE foo: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("CREATE ROLE foo LOGIN", "postgres", nil); err != nil {
+		t.Fatalf("CREATE ROLE foo: %v", err)
 	}
 	im := s.cfg.Catalog.(*catalog.InMemory)
 	roleOid, _ := im.RoleOID("foo")
@@ -305,8 +302,8 @@ func TestTryHandleRoleDDLAlterRoleConfigFromCurrent(t *testing.T) {
 		return v, ok
 	})
 
-	if handled, err := s.tryHandleRoleDDL("ALTER ROLE foo SET work_mem FROM CURRENT", "postgres", resolver); !handled || err != nil {
-		t.Fatalf("ALTER ROLE foo SET work_mem FROM CURRENT: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("ALTER ROLE foo SET work_mem FROM CURRENT", "postgres", resolver); err != nil {
+		t.Fatalf("ALTER ROLE foo SET work_mem FROM CURRENT: %v", err)
 	}
 	if got := im.RoleConfigEntries(roleOid, 0); len(got) != 1 || got[0] != "work_mem=128MB" {
 		t.Errorf("RoleConfigEntries(foo, 0) = %v, want [work_mem=128MB]", got)
@@ -315,10 +312,7 @@ func TestTryHandleRoleDDLAlterRoleConfigFromCurrent(t *testing.T) {
 	// An unrecognised GUC name (resolver reports ok=false) errors 42704,
 	// matching GetConfigOptionByName's "unrecognized configuration
 	// parameter" ereport.
-	handled, err := s.tryHandleRoleDDL("ALTER ROLE foo SET no_such_guc FROM CURRENT", "postgres", resolver)
-	if !handled {
-		t.Fatal("ALTER ROLE foo SET no_such_guc FROM CURRENT: expected handled=true")
-	}
+	err := s.runRoleDDL("ALTER ROLE foo SET no_such_guc FROM CURRENT", "postgres", resolver)
 	if err == nil {
 		t.Fatal("ALTER ROLE foo SET no_such_guc FROM CURRENT: expected an error")
 	}
@@ -327,9 +321,9 @@ func TestTryHandleRoleDDLAlterRoleConfigFromCurrent(t *testing.T) {
 	}
 
 	// A nil resolver (no live session) behaves the same as ok=false.
-	handled, err = s.tryHandleRoleDDL("ALTER ROLE foo SET work_mem FROM CURRENT", "postgres", nil)
-	if !handled || err == nil {
-		t.Fatalf("ALTER ROLE foo SET work_mem FROM CURRENT (nil resolver): handled=%v err=%v", handled, err)
+	err = s.runRoleDDL("ALTER ROLE foo SET work_mem FROM CURRENT", "postgres", nil)
+	if err == nil {
+		t.Fatalf("ALTER ROLE foo SET work_mem FROM CURRENT (nil resolver): %v", err)
 	}
 }
 
@@ -343,8 +337,8 @@ func TestTryHandleRoleDDLAlterRoleAll(t *testing.T) {
 	s := newTestRoleServer()
 	im := s.cfg.Catalog.(*catalog.InMemory)
 
-	if handled, err := s.tryHandleRoleDDL("ALTER ROLE ALL SET work_mem = '64MB'", "postgres", nil); !handled || err != nil {
-		t.Fatalf("ALTER ROLE ALL SET work_mem: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("ALTER ROLE ALL SET work_mem = '64MB'", "postgres", nil); err != nil {
+		t.Fatalf("ALTER ROLE ALL SET work_mem: %v", err)
 	}
 	if got := im.RoleConfigEntries(0, 0); len(got) != 1 || got[0] != "work_mem=64MB" {
 		t.Errorf("RoleConfigEntries(0, 0) = %v, want [work_mem=64MB]", got)
@@ -353,8 +347,8 @@ func TestTryHandleRoleDDLAlterRoleAll(t *testing.T) {
 	// IN DATABASE matching the connection's own live database: recorded
 	// under (roleOid=0, PostgresDBOid) — the "setdatabase=<db>, setrole=0"
 	// row, distinct from the plain cluster-wide (0,0) row above.
-	if handled, err := s.tryHandleRoleDDL("ALTER ROLE ALL IN DATABASE postgres SET search_path TO public", "postgres", nil); !handled || err != nil {
-		t.Fatalf("ALTER ROLE ALL IN DATABASE postgres SET: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("ALTER ROLE ALL IN DATABASE postgres SET search_path TO public", "postgres", nil); err != nil {
+		t.Fatalf("ALTER ROLE ALL IN DATABASE postgres SET: %v", err)
 	}
 	if got := im.RoleConfigEntries(0, catalog.PostgresDBOid); len(got) != 1 || got[0] != "search_path=public" {
 		t.Errorf("RoleConfigEntries(0, PostgresDBOid) = %v, want [search_path=public]", got)
@@ -364,8 +358,8 @@ func TestTryHandleRoleDDLAlterRoleAll(t *testing.T) {
 	}
 
 	// RESET removes only the named entry from the (0,0) row.
-	if handled, err := s.tryHandleRoleDDL("ALTER ROLE ALL RESET work_mem", "postgres", nil); !handled || err != nil {
-		t.Fatalf("ALTER ROLE ALL RESET work_mem: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("ALTER ROLE ALL RESET work_mem", "postgres", nil); err != nil {
+		t.Fatalf("ALTER ROLE ALL RESET work_mem: %v", err)
 	}
 	if got := im.RoleConfigEntries(0, 0); len(got) != 0 {
 		t.Errorf("RoleConfigEntries(0, 0) after RESET = %v, want empty", got)
@@ -373,10 +367,7 @@ func TestTryHandleRoleDDLAlterRoleAll(t *testing.T) {
 
 	// A quoted "ALL" role name is a real (nonexistent here) role, not the
 	// ALL keyword — must still error like any other undefined role.
-	handled, err := s.tryHandleRoleDDL(`ALTER ROLE "ALL" SET work_mem = '1MB'`, "postgres", nil)
-	if !handled {
-		t.Fatal(`ALTER ROLE "ALL" SET: expected handled=true`)
-	}
+	err := s.runRoleDDL(`ALTER ROLE "ALL" SET work_mem = '1MB'`, "postgres", nil)
 	if err == nil {
 		t.Fatal(`ALTER ROLE "ALL" SET: expected an error (no role literally named ALL)`)
 	}

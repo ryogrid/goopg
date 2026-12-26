@@ -1,6 +1,8 @@
 package optimizer
 
 import (
+	"slices"
+
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -132,15 +134,11 @@ func allowStarSchemaJoin(outerRelids, innerParam RelSet) bool {
 //   - every relation it references must be available there — the rel itself
 //     plus whatever the parameterisation supplies.
 //
-// PG's other two tests are about outer joins (`rinfo->outer_relids`, and
-// `required_relids` exceeding `clause_relids` when an OJ must be below the
-// clause). Both are vacuous while 03 §4.4 pins every outer join outside the
-// search: goopg's `restrictInfo.relids` IS `required_relids`, and it equals the
-// clause's own relids because no clause in the searched shape has an
-// outer-join delay. They become expressible with the same event that relaxes
-// the pin.
+// A clause above an outer join that reads its nullable side has the join among PG's
+// clause_relids, which no scan below has; one of an ON clause that reads the preserved
+// side alone is kept from that side by outer_relids.
 func joinClauseIsMovableInto(ri *restrictInfo, currentRelids, currentAndOuter RelSet) bool {
-	if ri == nil {
+	if ri == nil || ri.delayed || ri.ojHeld {
 		return false
 	}
 	if !relsOverlap(currentRelids, ri.relids) {
@@ -197,20 +195,30 @@ func joinClauseIsMovableInto(ri *restrictInfo, currentRelids, currentAndOuter Re
 // inventory-parameterised scan (cheaper per probe) with
 // `cs_item_sk = i_item_sk` as its filter, where PG's catalog_sales probe
 // enforces the class's equality and carries none.
-func nestloopResidualClauses(clauses []*restrictInfo, innerPath *Path, innerRelids, innerParam RelSet) []*restrictInfo {
+//
+// A class is reduced only where its members on each side are equal already
+// (oneClausePerEquatedClass).
+func (l *restrictInfoList) nestloopResidualClauses(clauses []*restrictInfo, innerPath *Path, outerRelids, innerRelids, innerParam RelSet) []*restrictInfo {
 	innerAndOuter := innerRelids | innerParam
 	enforced := probeEnforcedClauses(innerPath)
 	var residual []*restrictInfo
-	for _, ri := range oneClausePerEquivClass(clauses) {
+	for _, ri := range l.oneClausePerEquatedClass(clauses, outerRelids, innerRelids) {
 		if ri == nil {
 			continue
 		}
-		if joinClauseIsMovableInto(ri, innerRelids, innerAndOuter) && enforced[ri] {
+		if joinClauseIsMovableInto(ri, innerRelids, innerAndOuter) && enforced[ri.written()] {
 			continue
 		}
 		residual = append(residual, ri)
 	}
 	return residual
+}
+
+func (s *searchCtx) clauseList() *restrictInfoList {
+	if s == nil {
+		return nil
+	}
+	return s.clauses
 }
 
 // probeEnforcedClauses is `is_redundant_with_indexclauses` (createplan.c:3075)
@@ -220,7 +228,13 @@ func nestloopResidualClauses(clauses []*restrictInfo, innerPath *Path, innerReli
 // turns into `IndexScan.Keys` — so "what the probe enforces" has ONE definition
 // shared by the costing side and the building side, rather than two that could
 // drift into a clause charged twice or enforced never (rule #2).
+//
+// The join's list can have a clause of a class written the other way round
+// (restrictInfoList.flipped), so the members of the set are written() clauses.
 func probeEnforcedClauses(p *Path) map[*restrictInfo]bool {
+	if p != nil && p.Kind == PathAppendMember {
+		return probeEnforcedClauses(p.Children[0])
+	}
 	if p != nil && p.Kind == PathParamAppend {
 		// M0146-0049: a clause is enforced by the Append when EVERY member
 		// probe enforces it — each member's clauses keep the leaf's
@@ -240,8 +254,8 @@ func probeEnforcedClauses(p *Path) map[*restrictInfo]bool {
 		}
 		return out
 	}
-	if p != nil && p.Kind == PathHashJoin && p.RequiredOuter != 0 {
-		// M0146-0049d3: a parameterised hash join enforces what its
+	if p != nil && (p.Kind == PathHashJoin || p.Kind == PathMergeJoin || p.Kind == PathSort) && p.RequiredOuter != 0 {
+		// M0146-0049d3: a parameterised hash or merge join enforces what its
 		// parameterised probes enforce.
 		out := map[*restrictInfo]bool{}
 		for _, c := range p.Children {
@@ -254,7 +268,7 @@ func probeEnforcedClauses(p *Path) map[*restrictInfo]bool {
 	if p != nil && p.fdwParam != nil {
 		out := make(map[*restrictInfo]bool, len(p.fdwParam.Clauses))
 		for _, c := range p.fdwParam.Clauses {
-			out[c.ri] = true
+			out[c.ri.written()] = true
 		}
 		return out
 	}
@@ -264,7 +278,7 @@ func probeEnforcedClauses(p *Path) map[*restrictInfo]bool {
 	enforced := make(map[*restrictInfo]bool, len(p.IndexClauses))
 	for _, c := range p.IndexClauses {
 		if c.ri != nil {
-			enforced[c.ri] = true
+			enforced[c.ri.written()] = true
 		}
 	}
 	return enforced
@@ -325,13 +339,14 @@ func addNLIPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
 	// parameterized probe — unmatched preserved rows surface from no probe
 	// execution, so no driver (fused NLI, decomposed lateral, bitmap) can
 	// emit them (Q13 dropped its 50,000 zero-order customers, 34→33 rows).
-	// The admitted set mirrors partialHashJoinTypeOK (Inner/Left/Semi/Anti);
-	// FULL never reaches here (jointypeForDirection declines it). The Right
-	// direction itself stays legal for hash/merge/plain-NL — only this arm
-	// declines, and addNestLoopPath must keep admitting Right (a complete
-	// inner is sweepable by the generic driver).
-	if jt == parser.JoinRight {
+	if !nestJoinOK(jt) {
 		noteNLIPathGate(jt, "jointype-right")
+		return
+	}
+	// A probe of the inner side finds a row once for every duplicate; upstream
+	// joins with the unique-ified cheapest path only (match_unsorted_outer).
+	if uniq == uniqueSideInner {
+		noteNLIPathGate(jt, "unique-inner")
 		return
 	}
 	// match_unsorted_outer (joinpath.c) builds nested loops over EVERY path
@@ -389,7 +404,7 @@ func addNLIPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
 			if req != 0 {
 				continue
 			}
-			residual := nestloopResidualClauses(clauses, i, inner.Relids, i.RequiredOuter)
+			residual := s.clauseList().nestloopResidualClauses(clauses, i, outer.Relids, inner.Relids, i.RequiredOuter)
 			// PG offers the bare inner AND, when `get_memoize_path` returns one,
 			// the cache-wrapped inner — both to the same `try_nestloop_path`
 			// (joinpath.c:1965-1986), so `add_path` decides whether the cache pays.
@@ -397,7 +412,7 @@ func addNLIPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
 			// changes nothing about which clauses the probe below it enforces, and
 			// re-deriving it per candidate would invite the two to disagree.
 			// M0127-P5.4b-ii-b-2.
-			for _, in := range []*Path{i, nliMemoizeCandidate(s, outer, o, i, cp, innerUnique, residual)} {
+			for _, in := range []*Path{i, nliMemoizeCandidate(s, outer, o, i, cp, jt, innerUnique, residual)} {
 				if in == nil {
 					continue
 				}
@@ -424,12 +439,13 @@ func addNLIPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
 				cost := nliNestLoopCost(cp, o, in, residual, semi)
 				filed = true
 				addPath(joinrel, &Path{
-					Kind:     PathNestLoop,
-					Jointype: jt, // C-03b; see addHashJoinPath.
-					Rel:      joinrel,
-					Rows:     joinrel.Rows,
-					Cost:     cost,
-					Children: []*Path{o, in},
+					Kind:        PathNestLoop,
+					InnerUnique: cp.innerUnique,
+					Jointype:    jt, // C-03b; see addHashJoinPath.
+					Rel:         joinrel,
+					Rows:        joinrel.Rows,
+					Cost:        cost,
+					Children:    []*Path{o, in},
 					// R53 slice 1: the partition, in Children order.
 					OuterRelids: outer.Relids,
 					InnerRelids: inner.Relids,
@@ -606,13 +622,13 @@ func addPartialNestLoopPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 			if !s.paramOuterKeepsRHS(o, i.RequiredOuter) {
 				continue
 			}
-			residual := nestloopResidualClauses(clauses, i, inner.Relids, i.RequiredOuter)
+			residual := s.clauseList().nestloopResidualClauses(clauses, i, outer.Relids, inner.Relids, i.RequiredOuter)
 			// The reparameterizability check
 			// (`path_is_reparameterizable_by_child`) has no goopg
 			// machinery to mirror — and nothing to check: with `req == 0`
 			// and an unparameterised outer there is no parameterisation
 			// left to translate. Stated, not skipped silently.
-			for _, in := range []*Path{i, nliMemoizeCandidate(s, outer, o, i, cp, innerUnique, residual)} {
+			for _, in := range []*Path{i, nliMemoizeCandidate(s, outer, o, i, cp, jt, innerUnique, residual)} {
 				if in == nil {
 					continue
 				}
@@ -639,12 +655,13 @@ func addPartialNestLoopPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 				// here and undone by `computeGatherRows` — not two.
 				divisor := getParallelDivisor(o.ParallelWorkers, cp.parallelLeaderParticipation)
 				addPartialPath(joinrel, &Path{
-					Kind:     PathNestLoop,
-					Jointype: jt, // C-03b; see addHashJoinPath.
-					Rel:      joinrel,
-					Rows:     clampRowEst(joinrel.Rows / divisor),
-					Cost:     cost,
-					Children: []*Path{o, in},
+					Kind:        PathNestLoop,
+					InnerUnique: cp.innerUnique,
+					Jointype:    jt, // C-03b; see addHashJoinPath.
+					Rel:         joinrel,
+					Rows:        clampRowEst(joinrel.Rows / divisor),
+					Cost:        cost,
+					Children:    []*Path{o, in},
 					// R53 slice 1: the partition, in Children order.
 					OuterRelids: outer.Relids,
 					InnerRelids: inner.Relids,
@@ -686,7 +703,7 @@ func addPartialNestLoopPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 			if req != 0 {
 				continue
 			}
-			residual := nestloopResidualClauses(clauses, in, inner.Relids, in.RequiredOuter)
+			residual := s.clauseList().nestloopResidualClauses(clauses, in, outer.Relids, inner.Relids, in.RequiredOuter)
 			if !addPartialPathPrecheck(joinrel, disabledNodesFor(!cp.enableNestLoop, o, in),
 				nliNestLoopInitialCost(cp, o, in, semi).Total, buildJoinPathkeysFor(joinrel, jt, o.Pathkeys)) {
 				continue
@@ -695,6 +712,7 @@ func addPartialNestLoopPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 			divisor := getParallelDivisor(o.ParallelWorkers, cp.parallelLeaderParticipation)
 			addPartialPath(joinrel, &Path{
 				Kind:            PathNestLoop,
+				InnerUnique:     cp.innerUnique,
 				Jointype:        jt,
 				Rel:             joinrel,
 				Rows:            clampRowEst(joinrel.Rows / divisor),
@@ -735,18 +753,35 @@ func nliNestLoopCost(cp costParams, o, in *Path, residual []*restrictInfo, semi 
 	// arm). No materialisation build is added on top: a PathMaterial path
 	// already carries cost_material inside its own Cost.
 	rsStart, rsTot := pathRescanCost(in, cp)
+	joinQuals := withoutScanQuals(residual, in)
 	var cost Cost
 	if semi.apply {
 		// M0145-0008l: final_cost_nestloop's SEMI/ANTI branch. A
 		// parameterised index probe that enforces every join clause makes an
 		// unmatched outer row an empty probe (has_indexed_join_quals).
 		cost = nestloopCostSemiAntiQual(cp, o.Cost, in.Cost, o.Rows, in.Rows, rsStart, rsTot,
-			semi, hasIndexedJoinQuals(in, residual), joinQualPerTuple(cp, residual))
+			semi, hasIndexedJoinQuals(in, residual), joinQualPerTuple(cp, joinQuals))
 	} else {
 		cost = nestloopCost(cp, o.Cost, in.Cost, o.Rows, in.Rows, rsStart, rsTot)
-		cost.Total += joinQualEvalCost(cp, residual, o.Rows*in.Rows)
+		cost.Total += joinQualEvalCost(cp, joinQuals, o.Rows*in.Rows)
 	}
 	return cost
+}
+
+// withoutScanQuals is residual without the clauses that the parameterised scan in has
+// in its own cost (paramQualOps): the plan has them as its filter (moveBelowParamLoop).
+func withoutScanQuals(residual []*restrictInfo, in *Path) []*restrictInfo {
+	scan := in
+	if scan.Kind == PathMemoize && len(scan.Children) == 1 {
+		scan = scan.Children[0]
+	}
+	if len(residual) == 0 || scan.RequiredOuter == 0 || scan.Rel == nil || scan.Kind != PathIndexScan && scan.Kind != PathBitmapHeapScan {
+		return residual
+	}
+	relids := scan.Rel.Relids
+	return slices.DeleteFunc(slices.Clone(residual), func(ri *restrictInfo) bool {
+		return ri != nil && joinClauseIsMovableInto(ri, relids, relids|scan.RequiredOuter)
+	})
 }
 
 // nliNestLoopInitialCost is initial_cost_nestloop (costsize.c) for the
@@ -804,12 +839,20 @@ func nestLoopOuterPaths(outer *RelOptInfo, uniq uniqueSide, sjinfo *SpecialJoinI
 // restrict clause is left as a join filter, PG builds no Memoize at all. TPC-DS
 // Q72's date_dim d2 probe is the case: d_date_sk is unique, and
 // d1.d_week_seq = d2.d_week_seq stays a join filter.
-func nliMemoizeCandidate(s *searchCtx, outer *RelOptInfo, o, i *Path, cp costParams, innerUnique bool, residual []*restrictInfo) *Path {
+func nliMemoizeCandidate(s *searchCtx, outer *RelOptInfo, o, i *Path, cp costParams, jt parser.JoinType, innerUnique bool, residual []*restrictInfo) *Path {
+	// A semi or anti join leaves after the first match, with the entry incomplete.
+	if jt == parser.JoinSemi || jt == parser.JoinAnti {
+		return nil
+	}
 	if i != nil && i.Kind == PathHashJoin {
 		return nil
+	}
+	var leafQuals []*restrictInfo
+	if i != nil && i.Kind == PathPrebuilt {
+		leafQuals, residual = residual, nil
 	}
 	if innerUnique && (i == nil || i.RequiredOuter == 0 || len(residual) > 0) {
 		return nil
 	}
-	return getMemoizePath(s, outer, o, i, cp)
+	return getMemoizePath(s, outer, o, i, leafQuals, cp)
 }

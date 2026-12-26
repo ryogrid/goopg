@@ -32,7 +32,6 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
-	"github.com/goopg/goopg/internal/optimizer"
 )
 
 func newNLIResidualFixture(t *testing.T) (*Context, func()) {
@@ -190,12 +189,7 @@ func TestNLISemiResidualMatchesSubPlanPath(t *testing.T) {
 	want := []string{"3"}
 
 	nliGot := nliResidualRows(t, ctx, sql)
-	// The SubPlan path: pull-up off (the test-only switch), which is what the
-	// retired GOOPG_INDEXKEY_HARVEST=off arm amounted to here (M0147-0049).
-	optimizer.SetSubqueryUnnestEnabled(false)
-	t.Cleanup(func() { optimizer.SetSubqueryUnnestEnabled(true) })
-	subplanGot := nliResidualRows(t, ctx, sql)
-	optimizer.SetSubqueryUnnestEnabled(true)
+	subplanGot := nliResidualRows(t, ctx, withOffsetZero(sql))
 
 	if len(nliGot) != 1 || nliGot[0] != want[0] {
 		t.Fatalf("NLI path: got %v want %v", nliGot, want)
@@ -205,11 +199,9 @@ func TestNLISemiResidualMatchesSubPlanPath(t *testing.T) {
 	}
 }
 
-// TestScalarProbeCheapPolicyResultsAgree pins the S6 scalar policy from
-// the results side: an index-probe-cheap scalar stays a SubPlan with the
-// harvest (planner test asserts the shape); here we require the answer to
-// be identical on the decorrelated and the SubPlan path.
-func TestScalarProbeCheapPolicyResultsAgree(t *testing.T) {
+// TestScalarProbeSubPlan: a correlated scalar subquery whose body reads by the
+// index.
+func TestScalarProbeSubPlan(t *testing.T) {
 	ctx, cleanup := newNLIResidualFixture(t)
 	defer cleanup()
 
@@ -218,22 +210,8 @@ func TestScalarProbeCheapPolicyResultsAgree(t *testing.T) {
 	// 1<2 ✓, 4<5 ✓, 5<9 ✓, 7<NULL → NULL → excluded.
 	want := []string{"1", "2", "3"}
 
-	onGot := nliResidualRows(t, ctx, sql)
-	// The SubPlan path: pull-up off (the test-only switch), which is what the
-	// retired GOOPG_INDEXKEY_HARVEST=off arm amounted to here (M0147-0049).
-	optimizer.SetSubqueryUnnestEnabled(false)
-	t.Cleanup(func() { optimizer.SetSubqueryUnnestEnabled(true) })
-	offGot := nliResidualRows(t, ctx, sql)
-	optimizer.SetSubqueryUnnestEnabled(true)
-
-	for name, got := range map[string][]string{"decorrelated": onGot, "subplan": offGot} {
-		if len(got) != len(want) {
-			t.Fatalf("%s: got %v want %v", name, got, want)
-		}
-		for i := range want {
-			if got[i] != want[i] {
-				t.Fatalf("%s: got %v want %v", name, got, want)
-			}
-		}
+	got := nliResidualRows(t, ctx, sql)
+	if !equalStrings(got, want) {
+		t.Fatalf("got %v want %v", got, want)
 	}
 }

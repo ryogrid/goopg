@@ -29,7 +29,6 @@ func TestRightLinkSurvivesCollapseSplit(t *testing.T) {
 		node, ctx := seamChainFromSQL(t, names, rows, from)
 		pred := seamLocal(names, 0) // on the nullable prefix
 		out, residual, used := tryPGShapedJoinSearch(node, pred, ctx, nil)
-		out, residual = unwrapPricedPushedDown(out, residual)
 		if !used {
 			t.Errorf("n=%d: seam declined the RIGHT-topped chain", n)
 			continue
@@ -69,7 +68,7 @@ func TestRightLinkSurvivesCollapseSplit(t *testing.T) {
 			t.Errorf("n=%d: %v join preserves %d leaves and null-extends %d, want 1 and %d",
 				n, outer.Type, nl, nr, n-1)
 		}
-		if residual != pred {
+		if residual != nil || !heldAboveOuterJoin(out, pred) {
 			t.Errorf("n=%d: nullable-side WHERE was not delayed above the tree (residual=%v)", n, residual)
 		}
 		if k := len(seamLeafLocalFilters(out)); k != 0 {

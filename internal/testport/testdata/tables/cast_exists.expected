@@ -1,0 +1,160 @@
+-- A cast that does not exist is an error of parse analysis (transformTypeCast).
+select 1::date;
+ERROR:  cannot cast type integer to date
+LINE 1: select 1::date;
+                ^
+select 1.5::date;
+ERROR:  cannot cast type numeric to date
+LINE 1: select 1.5::date;
+                  ^
+select date '2020-01-01'::int;
+ERROR:  cannot cast type date to integer
+LINE 1: select date '2020-01-01'::int;
+                                ^
+select array[1,'2020-01-01']::date[];
+ERROR:  cannot cast type integer to date
+LINE 1: select array[1,'2020-01-01']::date[];
+                     ^
+select '{1}'::int[]::date[];
+ERROR:  cannot cast type integer[] to date[]
+LINE 1: select '{1}'::int[]::date[];
+                           ^
+select '{1}'::int[]::int;
+ERROR:  cannot cast type integer[] to integer
+LINE 1: select '{1}'::int[]::int;
+                           ^
+select now()::int4;
+ERROR:  cannot cast type timestamp with time zone to integer
+LINE 1: select now()::int4;
+                    ^
+select 1::char(3), 'a'::"char"::int, 5::bit(4), true::int, '1'::text::int;
+ bpchar | int4 | bit  | int4 | int4 
+--------+------+------+------+------
+ 1      |   97 | 0101 |    1 |    1
+(1 row)
+
+create function cf(n int) returns date language plpgsql as $$ begin return n::date; end $$;
+CREATE FUNCTION
+select cf(1);
+ERROR:  cannot cast type integer to date
+LINE 1: n::date
+         ^
+QUERY:  n::date
+CONTEXT:  PL/pgSQL function cf(integer) line 1 at RETURN
+-- every pair of built-in types: the types to which a type can be cast
+create table pairs(a text, b text, ok bool);
+CREATE TABLE
+do $$
+declare p record;
+begin
+	for p in with t as (select format_type(oid, null) n from pg_type where typnamespace = 'pg_catalog'::regnamespace
+			and typtype in ('b','r','m') and typelem = 0 and typisdefined and typname not like 'pg\_%')
+		select a.n a, b.n b from t a, t b loop
+		begin
+			execute format('select null::%s::%s', p.a, p.b);
+			insert into pairs values (p.a, p.b, true);
+		exception when cannot_coerce then
+			insert into pairs values (p.a, p.b, false);
+		end;
+	end loop;
+end $$;
+DO
+select a, string_agg(b, ', ' order by b collate "C") from pairs where ok and a <> b group by a order by a collate "C";
+              a              |                                                                                                                                                                                                                                                                                                                                                                 string_agg                                                                                                                                                                                                                                                                                                                                                                  
+-----------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ "char"                      | character, character varying, integer, text
+ aclitem                     | character, character varying, text
+ bigint                      | bit, bytea, character, character varying, double precision, integer, money, numeric, oid, real, regclass, regcollation, regconfig, regdictionary, regnamespace, regoper, regoperator, regproc, regprocedure, regrole, regtype, smallint, text
+ bit                         | bigint, bit varying, character, character varying, integer, text
+ bit varying                 | bit, character, character varying, text
+ boolean                     | character, character varying, integer, text
+ bytea                       | bigint, character, character varying, integer, smallint, text
+ character                   | "char", aclitem, bigint, bit, bit varying, boolean, bytea, character varying, cid, cidr, circle, date, datemultirange, daterange, double precision, gtsvector, inet, int4multirange, int4range, int8multirange, int8range, integer, interval, json, jsonb, jsonpath, macaddr, macaddr8, money, numeric, nummultirange, numrange, oid, path, polygon, real, refcursor, regclass, regcollation, regconfig, regdictionary, regnamespace, regoper, regoperator, regproc, regprocedure, regrole, regtype, smallint, text, tid, time with time zone, time without time zone, timestamp with time zone, timestamp without time zone, tsmultirange, tsquery, tsrange, tstzmultirange, tstzrange, tsvector, txid_snapshot, uuid, xid, xid8, xml
+ character varying           | "char", aclitem, bigint, bit, bit varying, boolean, bytea, character, cid, cidr, circle, date, datemultirange, daterange, double precision, gtsvector, inet, int4multirange, int4range, int8multirange, int8range, integer, interval, json, jsonb, jsonpath, macaddr, macaddr8, money, numeric, nummultirange, numrange, oid, path, polygon, real, refcursor, regclass, regcollation, regconfig, regdictionary, regnamespace, regoper, regoperator, regproc, regprocedure, regrole, regtype, smallint, text, tid, time with time zone, time without time zone, timestamp with time zone, timestamp without time zone, tsmultirange, tsquery, tsrange, tstzmultirange, tstzrange, tsvector, txid_snapshot, uuid, xid, xid8, xml
+ cid                         | character, character varying, text
+ cidr                        | character, character varying, inet, text
+ circle                      | character, character varying, polygon, text
+ date                        | character, character varying, text, timestamp with time zone, timestamp without time zone
+ datemultirange              | character, character varying, text
+ daterange                   | character, character varying, datemultirange, text
+ double precision            | bigint, character, character varying, integer, numeric, real, smallint, text
+ gtsvector                   | character, character varying, text
+ inet                        | character, character varying, cidr, text
+ int4multirange              | character, character varying, text
+ int4range                   | character, character varying, int4multirange, text
+ int8multirange              | character, character varying, text
+ int8range                   | character, character varying, int8multirange, text
+ integer                     | "char", bigint, bit, boolean, bytea, character, character varying, double precision, money, numeric, oid, real, regclass, regcollation, regconfig, regdictionary, regnamespace, regoper, regoperator, regproc, regprocedure, regrole, regtype, smallint, text
+ interval                    | character, character varying, text, time without time zone
+ json                        | character, character varying, jsonb, text
+ jsonb                       | bigint, boolean, character, character varying, double precision, integer, json, numeric, real, smallint, text
+ jsonpath                    | character, character varying, text
+ macaddr                     | character, character varying, macaddr8, text
+ macaddr8                    | character, character varying, macaddr, text
+ money                       | character, character varying, numeric, text
+ numeric                     | bigint, character, character varying, double precision, integer, money, real, smallint, text
+ nummultirange               | character, character varying, text
+ numrange                    | character, character varying, nummultirange, text
+ oid                         | bigint, character, character varying, integer, regclass, regcollation, regconfig, regdictionary, regnamespace, regoper, regoperator, regproc, regprocedure, regrole, regtype, text
+ path                        | character, character varying, polygon, text
+ polygon                     | character, character varying, circle, path, text
+ real                        | bigint, character, character varying, double precision, integer, numeric, smallint, text
+ refcursor                   | character, character varying, text
+ regclass                    | bigint, character, character varying, integer, oid, text
+ regcollation                | bigint, character, character varying, integer, oid, text
+ regconfig                   | bigint, character, character varying, integer, oid, text
+ regdictionary               | bigint, character, character varying, integer, oid, text
+ regnamespace                | bigint, character, character varying, integer, oid, text
+ regoper                     | bigint, character, character varying, integer, oid, regoperator, text
+ regoperator                 | bigint, character, character varying, integer, oid, regoper, text
+ regproc                     | bigint, character, character varying, integer, oid, regprocedure, text
+ regprocedure                | bigint, character, character varying, integer, oid, regproc, text
+ regrole                     | bigint, character, character varying, integer, oid, text
+ regtype                     | bigint, character, character varying, integer, oid, text
+ smallint                    | bigint, bytea, character, character varying, double precision, integer, numeric, oid, real, regclass, regcollation, regconfig, regdictionary, regnamespace, regoper, regoperator, regproc, regprocedure, regrole, regtype, text
+ text                        | "char", aclitem, bigint, bit, bit varying, boolean, bytea, character, character varying, cid, cidr, circle, date, datemultirange, daterange, double precision, gtsvector, inet, int4multirange, int4range, int8multirange, int8range, integer, interval, json, jsonb, jsonpath, macaddr, macaddr8, money, numeric, nummultirange, numrange, oid, path, polygon, real, refcursor, regclass, regcollation, regconfig, regdictionary, regnamespace, regoper, regoperator, regproc, regprocedure, regrole, regtype, smallint, tid, time with time zone, time without time zone, timestamp with time zone, timestamp without time zone, tsmultirange, tsquery, tsrange, tstzmultirange, tstzrange, tsvector, txid_snapshot, uuid, xid, xid8, xml
+ tid                         | character, character varying, text
+ time with time zone         | character, character varying, text, time without time zone
+ time without time zone      | character, character varying, interval, text, time with time zone
+ timestamp with time zone    | character, character varying, date, text, time with time zone, time without time zone, timestamp without time zone
+ timestamp without time zone | character, character varying, date, text, time without time zone, timestamp with time zone
+ tsmultirange                | character, character varying, text
+ tsquery                     | character, character varying, text
+ tsrange                     | character, character varying, text, tsmultirange
+ tstzmultirange              | character, character varying, text
+ tstzrange                   | character, character varying, text, tstzmultirange
+ tsvector                    | character, character varying, text
+ txid_snapshot               | character, character varying, text
+ uuid                        | character, character varying, text
+ xid                         | character, character varying, text
+ xid8                        | character, character varying, text, xid
+ xml                         | character, character varying, text
+(67 rows)
+
+select count(*) from pairs;
+ count 
+-------
+  4489
+(1 row)
+
+-- an index on varchar serves an array of text, whatever its elements need as quotes
+create table vx(i int, v varchar(3));
+CREATE TABLE
+insert into vx select g, 'z'||(g%90) from generate_series(1,5000) g;
+INSERT 0 5000
+create index vx_v on vx(v);
+CREATE INDEX
+analyze vx;
+ANALYZE
+select count(*) from vx where v = any('{z1,"z 2",NULL,z3}'::text[]);
+ count 
+-------
+   112
+(1 row)
+
+select count(*) from vx where v = any('{}'::text[]);
+ count 
+-------
+     0
+(1 row)
+

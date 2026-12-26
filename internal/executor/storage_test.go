@@ -42,6 +42,7 @@ func newStorageFixture(t testing.TB) (*Context, catalog.Catalog, func()) {
 	ctx.Pool = pool
 	ctx.Catalog = cat
 	ctx.TxnMgr = mgrMVCC
+	ctx.CurrentDatabaseOid = catalog.DefaultDBOid
 	ctx.Tx = tx
 	ctx.Snap = snap
 
@@ -524,6 +525,11 @@ func TestInsertFillsMissingColumnDefaultNextval(t *testing.T) {
 	defer DropSequence(seqName)
 
 	cim := cat.(*catalog.InMemory)
+	seq, err := cim.CreateTable(parser.ObjectName{Name: seqName}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq.IsSequence = true
 	defExpr := &parser.FuncCall{
 		Name: parser.ObjectName{Name: "nextval"},
 		Args: []parser.Expr{&parser.StringConst{Value: seqName}},
@@ -587,22 +593,13 @@ func TestInsertFillsMissingColumnDefaultNextval(t *testing.T) {
 	}
 }
 
-// TestInsertFillsMissingColumnDefaultNextvalAutoCreates pins rung-19
-// auto-create behaviour: an UNregistered sequence name in DEFAULT
-// nextval() is auto-registered with the PG-default shape (start=1,
-// increment=1) and the first INSERT returns 1. Without auto-create,
-// the slow path would have returned NullDatum and the test row would
-// land with id=NULL.
-func TestInsertFillsMissingColumnDefaultNextvalAutoCreates(t *testing.T) {
+// TestInsertWithDefaultOfMissingSequenceFails: nextval of a sequence that does
+// not exist is an error, in a DEFAULT too.
+func TestInsertWithDefaultOfMissingSequenceFails(t *testing.T) {
 	ctx, cat, cleanup := newStorageFixture(t)
 	defer cleanup()
 
-	const seqName = "test_default_nextval_autocreate_seq"
-	// Defensive: clear any prior state if a previous test left it
-	// behind. We do NOT pre-register — the point of this test is
-	// the auto-create path.
-	DropSequence(seqName)
-	defer DropSequence(seqName)
+	const seqName = "test_default_nextval_missing_seq"
 
 	cim := cat.(*catalog.InMemory)
 	defExpr := &parser.FuncCall{
@@ -633,29 +630,10 @@ func TestInsertFillsMissingColumnDefaultNextvalAutoCreates(t *testing.T) {
 	if err := op.Open(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := op.Next(); err != EOF {
-		t.Fatalf("Insert.Next: %v", err)
-	}
-	_ = op.Close()
-
-	scan := newSeqScanOp(&optimizer.SeqScan{Table: tbl})
-	if err := scan.Open(ctx); err != nil {
-		t.Fatal(err)
-	}
-	defer scan.Close()
-	rows, err := drainScan(scan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("scan returned %d rows want 1", len(rows))
-	}
-	got := rows[0][0]
-	if got.IsNull() {
-		t.Fatalf("id: got NULL — auto-create did not register sequence")
-	}
-	if got.Kind != KindInt || got.Int != 1 {
-		t.Errorf("id: got %v want KindInt 1", got)
+	defer op.Close()
+	_, err = op.Next()
+	if e, ok := err.(*ExecError); !ok || e.Code != "42P01" {
+		t.Fatalf("Insert.Next: %v, want 42P01", err)
 	}
 }
 

@@ -1723,3 +1723,129 @@
 \where c1 = 1 OR f_local(c1) = 1
   local
   = 1|2
+\where o = 'pg_class'::regclass
+  ((o = 1259::oid))
+  
+\where o = 'pg_catalog.pg_class'::regclass::oid
+  ((o = 1259::oid))
+  
+\where o = 1259::regclass
+  ((o = 1259::oid))
+  
+\where o = 0::regclass
+  ((o = 0::oid))
+  = -1|1
+\where o = 'int4'::regtype
+  ((o = 23::oid))
+  
+\where o = 'pg_typeof'::regproc
+  ((o = 1619::oid))
+  
+\where o = '=(int,int)'::regoperator
+  ((o = 96::oid))
+  
+\where o = '"C"'::regcollation
+  ((o = 950::oid))
+  
+\where o = ANY ('{1259,1}'::oid[])
+  ((o = ANY ('{1259,1}'::oid[])))
+  = 1|2
+\where rc = 1259::oid
+  ((rc = 1259::oid))
+  
+\where rc = '1259'
+  ((rc = 1259::oid))
+  
+\where rc > 'pg_class'::regclass
+  ((rc > 1259::oid))
+  
+\where f_regclass_ext('pg_class', c1)
+  (public.f_regclass_ext('pg_class'::regclass, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regclass_ext('ft', c1)
+  local
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regclass_ext('1259', c1)
+  (public.f_regclass_ext('pg_class'::regclass, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regclass_ext('-', c1)
+  (public.f_regclass_ext('-'::regclass, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regclass_ext('4000000000', c1)
+  local
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regtype_ext('int4', c1)
+  (public.f_regtype_ext('integer'::regtype, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regtype_ext('user_enum', c1)
+  local
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regtype_ext('character varying', c1)
+  (public.f_regtype_ext('character varying'::regtype, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regtype_ext('int4[]', c1)
+  (public.f_regtype_ext('integer[]'::regtype, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regprocedure_ext('f_ext(int)', c1)
+  (public.f_regprocedure_ext('public.f_ext(integer)'::regprocedure, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regprocedure_ext('f_local(int)', c1)
+  local
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regprocedure_ext('s2.f_ext(bigint)', c1)
+  (public.f_regprocedure_ext('s2.f_ext(bigint)'::regprocedure, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regprocedure_ext('abs(int)', c1)
+  (public.f_regprocedure_ext('abs(integer)'::regprocedure, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regproc_ext('pg_typeof', c1)
+  (public.f_regproc_ext('pg_typeof'::regproc, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regproc_ext('f_text_ext', c1)
+  (public.f_regproc_ext('public.f_text_ext'::regproc, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regoperator_ext('=(int,int)', c1)
+  (public.f_regoperator_ext('=(integer,integer)'::regoperator, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regoperator_ext('===(int,int)', c1)
+  (public.f_regoperator_ext('public.===(integer,integer)'::regoperator, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regoperator_ext('====(int,int)', c1)
+  local
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regoper_ext('===', c1)
+  (public.f_regoper_ext('public.==='::regoper, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regoper_ext('!~~*', c1)
+  no scan
+  ERROR 42725 more than one operator named !~~*
+\where f_regnamespace_ext('pg_catalog', c1)
+  (public.f_regnamespace_ext('pg_catalog'::regnamespace, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regnamespace_ext('s2', c1)
+  local
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regconfig_ext('english', c1)
+  (public.f_regconfig_ext('english'::regconfig, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regdictionary_ext('simple', c1)
+  (public.f_regdictionary_ext('simple'::regdictionary, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regrole_ext('postgres', c1)
+  (public.f_regrole_ext('postgres'::regrole, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regcollation_ext('"C"', c1)
+  (public.f_regcollation_ext('"C"'::regcollation, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regclass_ext(1259, c1)
+  (public.f_regclass_ext('pg_class'::regclass, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regclass_ext('pg_class'::regclass::oid, c1)
+  (public.f_regclass_ext('pg_class'::regclass, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regclass_ext(o, c1)
+  (public.f_regclass_ext(o, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_regclass_ext(NULL, c1)
+  (public.f_regclass_ext(NULL::regclass, c1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL

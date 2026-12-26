@@ -1,0 +1,27 @@
+-- sum, avg and the like over float4 and float8 are calculated with doubles
+create table t (g int, i int, f float8, r float4, n numeric, k int); insert into t select i % 3, i, i / 7.0, i / 7.0, i / 7.0, (i * 7919) % 1009 from generate_series(1, 1000) i;
+set max_parallel_workers_per_gather = 0;
+select sum(f), avg(f), sum(r), avg(r), sum(n), avg(n) from t; select g, sum(f), avg(f), sum(r), avg(r) from t group by g order by g;
+select var_pop(f), var_samp(f), stddev(f), stddev_pop(f), variance(r), stddev(r), stddev_pop(r), var_pop(r), stddev(n), stddev(i) from t;
+select regr_count(f,i), regr_sxx(f,i), regr_syy(f,i), regr_sxy(f,i), regr_avgx(f,i), regr_avgy(f,i), regr_r2(f,i), regr_slope(f,i), regr_intercept(f,i), corr(f,i), covar_pop(f,i), covar_samp(f,i) from t where i < 100;
+select corr(r,k), regr_slope(r,k), regr_intercept(r,k), regr_r2(k,r), covar_pop(k,n) from t;
+select percentile_cont(0.3) within group (order by f), percentile_cont(0.31) within group (order by r), percentile_cont(array[0.1,0.55]) within group (order by f), percentile_disc(0.3) within group (order by r), percentile_cont(0.5) within group (order by i) from t;
+select i, sum(f) over w, avg(r) over w, sum(r) over w, stddev(f) over w, sum(f) over (order by i) from t where i < 12 window w as (order by i rows between 2 preceding and current row) order by i;
+select sum(f) over (partition by g) from t where i < 5; select percent_rank() over (order by i), cume_dist() over (order by i) from t where i < 8;
+select sum(x) from (values (1e308::float8), (1e308)) v(x);
+select avg(x) from (values (1e308::float8), (1e308)) v(x);
+select avg(x) from (values (1e200::float8), (-1e200)) v(x); select stddev(x) from (values (1e200::float8), (-1e200)) v(x);
+select sum(x::float4) from (values (3e38), (3e38)) v(x); select avg(x::float4) from (values (3e38), (3e38)) v(x);
+select sum(x), avg(x), stddev(x), var_pop(x), regr_sxx(x,x), regr_avgx(x,x), corr(x, 1.0) from (values ('inf'::float8), (1)) v(x); select sum(x), avg(x), stddev(x) from (values ('inf'::float8), ('-inf')) v(x); select sum(x), avg(x), var_pop(x) from (values ('nan'::float8)) v(x);
+select sum(x), avg(x), stddev(x), var_pop(x) from (values ('inf'::numeric), (1)) v(x); select sum(x), avg(x), stddev(x), var_pop(x) from (values ('nan'::numeric), (1)) v(x);
+select sum(x), avg(x), stddev(x), var_pop(x), corr(x,x), regr_r2(x,x) from (values (null::float8)) v(x); select stddev(x), var_pop(x), corr(x,x), regr_r2(x, x), covar_samp(x,x) from (values (1.5::float8)) v(x); select regr_r2(1.0, x), regr_r2(x, 1.0), corr(1.0,x) from (values (1.5::float8),(2)) v(x);
+select sum(x), sum(-x), sum(x) = -0.0 from (values ('-0'::float8)) v(x); select sum(0.1::float8), avg(x) from (values (0.1::float8), (0.2)) v(x);
+select sum(distinct f) , avg(distinct r) from t; select sum(f order by k), sum(f order by k desc), avg(r order by k) from t; select sum(distinct x) from (values (1e16::float8), (1), (-1e16), (1)) v(x); select sum(x order by x), sum(x order by x desc) from (values (1e16::float8), (1), (-1e16), (1)) v(x);
+select sum(f) filter (where i < 5) from t; select sum(f::float4), sum(i::float8), sum(i::float4) from t; select sum(f) > 71000, sum(f) + 0.1 from t; select sum(f) from t having avg(f) > 1; select g, sum(f) from t group by rollup(g) order by g; select max(f), min(r) from t;
+create table a as select sum(f) s, sum(r) sr, avg(f) a from t; select * from a; select s = 71500, a - 71.5 from a;
+select array_agg(s) from (select sum(f) s from t group by g order by g) q; select sum(f)::text, sum(r)::float8, sum(f)::float4 from t;
+create table big as select i % 7 g, (i % 1000)::float8 f from generate_series(1, 200000) i;
+analyze big;
+set max_parallel_workers_per_gather = 2; set parallel_setup_cost = 0; set parallel_tuple_cost = 0; set min_parallel_table_scan_size = 0;
+select sum(f), avg(f), regr_count(f, f), regr_avgx(f, f), round(corr(f, f)::numeric, 10), round(stddev(f)::numeric, 6) from big;
+select g, sum(f::float4), avg(f) from big group by g order by g;

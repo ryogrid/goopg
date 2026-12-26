@@ -88,11 +88,20 @@ func typeBaseName(s string) string {
 	return unquoteIdent(strings.TrimSpace(s))
 }
 
+// inputTypeName is goopg's name for a type written as text, for pg_input_is_valid
+// and pg_input_error_info.
+func inputTypeName(s string) string {
+	if s = strings.TrimSpace(s); strings.HasPrefix(s, `"`) && s != `"char"` {
+		return unquoteIdent(s)
+	}
+	return strings.ToLower(s)
+}
+
 // unquoteIdent is the ColId rule for one identifier: a double-quoted one
-// keeps its spelling ("" collapsing to "), anything else is lower-cased.
+// keeps its spelling ("" collapsing to "), and the lexer has folded anything else.
 func unquoteIdent(s string) string {
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
 		return strings.ReplaceAll(s[1:len(s)-1], `""`, `"`)
 	}
-	return strings.ToLower(s)
+	return s
 }

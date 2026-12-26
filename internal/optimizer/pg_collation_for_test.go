@@ -42,20 +42,20 @@ func TestPgCollationForFolds(t *testing.T) {
 		// merge that must NOT happen. M0134-0001 S20.
 		wantDeclined bool
 	}{
-		{name: "explicit cast to text", sql: `SELECT pg_collation_for('x'::text)`, wantValue: "default"},
+		{name: "explicit cast to text", sql: `SELECT pg_collation_for('x'::text)`, wantValue: `"default"`},
 		{name: "bare untyped literal has no collation", sql: `SELECT pg_collation_for('x')`, wantNull: true},
 		{name: "explicit COLLATE POSIX is quoted", sql: `SELECT pg_collation_for('x' COLLATE "POSIX")`, wantValue: `"POSIX"`},
 		{name: "explicit COLLATE simple lowercase name is bare", sql: `SELECT pg_collation_for('x' COLLATE "ucs_basic")`, wantValue: "ucs_basic"},
-		{name: "domain over text is collatable like its base", sql: `SELECT pg_collation_for('x'::text_domain)`, wantValue: "default"},
+		{name: "domain over text is collatable like its base", sql: `SELECT pg_collation_for('x'::text_domain)`, wantValue: `"default"`},
 		{name: "non-collatable type errors 42804", sql: `SELECT pg_collation_for(aid) FROM pgbench_accounts`, wantErr: "42804"},
-		{name: "array of text is collatable like its element", sql: `SELECT pg_collation_for('{a,b}'::text[])`, wantValue: "default"},
+		{name: "array of text is collatable like its element", sql: `SELECT pg_collation_for('{a,b}'::text[])`, wantValue: `"default"`},
 		{name: "array of name follows name's C collation", sql: `SELECT pg_collation_for(ARRAY['a','b']::name[])`, wantValue: "C"},
 		{name: "array of non-collatable element type errors 42804", sql: `SELECT pg_collation_for('{1,2}'::int4[])`, wantErr: "42804"},
 		// Column-level explicit COLLATE clauses are reflected verbatim (quoted
 		// per generate_collation_name) instead of the text default.
 		{name: "column with explicit lowercase COLLATE is bare", sql: `SELECT pg_collation_for(c_ub) FROM collated_tbl`, wantValue: "ucs_basic"},
 		{name: "column with explicit COLLATE C is quoted", sql: `SELECT pg_collation_for(c_c) FROM collated_tbl`, wantValue: `"C"`},
-		{name: "collatable column without explicit COLLATE is default", sql: `SELECT pg_collation_for(c_plain) FROM collated_tbl`, wantValue: "default"},
+		{name: "collatable column without explicit COLLATE is default", sql: `SELECT pg_collation_for(c_plain) FROM collated_tbl`, wantValue: `"default"`},
 		{name: "qualified column with explicit COLLATE", sql: `SELECT pg_collation_for(collated_tbl.c_ub) FROM collated_tbl`, wantValue: "ucs_basic"},
 		// Ordered-set aggregate (WITHIN GROUP) collation propagation. M0134-0001
 		// S20. See docs/design/0134-0001-p8-ordered-set-agg-collation.md — PG's
@@ -71,7 +71,7 @@ func TestPgCollationForFolds(t *testing.T) {
 			wantValue: `"POSIX"`},
 		{name: "ordered-set agg with single WITHIN GROUP key, no explicit collate, folds to type default",
 			sql:       `SELECT pg_collation_for(percentile_disc(1) within group (order by x)) from (values ('fred'),('jim')) v(x)`,
-			wantValue: "default"},
+			wantValue: `"default"`},
 		{name: "ordered-set agg with two differing-collate WITHIN GROUP keys does NOT merge (declines, no error)",
 			sql:          `SELECT pg_collation_for(mode() within group (order by c_ub collate "POSIX", c_c collate "C")) FROM collated_tbl`,
 			wantDeclined: true},

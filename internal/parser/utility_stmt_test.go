@@ -7,15 +7,12 @@ import "testing"
 // unrouted regress fragments (fetch 139, analyze 130, declare 80, execute 45,
 // reindex 43, vacuum 33, savepoint 33, prepare 30, close 29 ...).
 //
-// Legacy is NARROWER than gram.y in five places and this grammar follows
+// Legacy is NARROWER than gram.y in three places and this grammar follows
 // legacy, not upstream:
 //
 //   - DISCARD ALL is accepted, as gram.y does (it was rejected for legacy
 //     parity until 2026-09-24).
-//   - a cursor takes [NO] SCROLL only; BINARY / INSENSITIVE / ASENSITIVE are
-//     rejected before CURSOR.
 //   - CLUSTER has no parenthesised option list, only the bare VERBOSE word.
-//   - MOVE is parsed and DISCARDED as an empty CompatNoopStmt{Tag:"MOVE"}.
 //   - VACUUM's bare-keyword prefix admits only VERBOSE/ANALYZE/FULL/FREEZE;
 //     the longer option names exist inside the parens only.
 func TestUtilityStatements(t *testing.T) {
@@ -58,12 +55,10 @@ func TestUtilityStatements(t *testing.T) {
 	// DISCARD ALL is gram.y's DiscardStmt target DISCARD_ALL; goopg now
 	// implements it (M-NIGHTLY command-tag sweep).
 	assertParity(t, "DISCARD ALL")
-	// Both parsers must keep rejecting these: the cursor sensitivity words
-	// are gram.y forms legacy does not implement, and accepting them here
-	// would silently widen the language.
-	assertBothReject(t, "DECLARE c BINARY CURSOR FOR SELECT 1")
-	assertBothReject(t, "DECLARE c INSENSITIVE CURSOR FOR SELECT 1")
-	assertBothReject(t, "DECLARE c ASENSITIVE CURSOR FOR SELECT 1")
+	assertParity(t, "DECLARE c BINARY CURSOR FOR SELECT 1")
+	assertParity(t, "DECLARE c INSENSITIVE CURSOR FOR SELECT 1")
+	assertParity(t, "DECLARE c ASENSITIVE CURSOR FOR SELECT 1")
+	assertBothReject(t, "DECLARE c CURSOR SCROLL FOR SELECT 1")
 	assertBothReject(t, "CLUSTER (VERBOSE) t USING i")
 	assertBothReject(t, "EXPLAIN ANALYZE ANALYZE t")
 	// ANALYZE's own option words are keywords, not a relation name.

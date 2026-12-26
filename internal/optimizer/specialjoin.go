@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -22,6 +21,9 @@ type SpecialJoinInfo struct {
 	SynLefthand  RelSet // base+OJ relids syntactically within LHS
 	SynRighthand RelSet // base+OJ relids syntactically within RHS
 	Jointype     parser.JoinType
+	// grownFrom is the entry that this one stands for since a sublink of its ON
+	// clause has been pulled up (growSides).
+	grownFrom *SpecialJoinInfo
 	Ojrelid      int // outer join's RT index; 0 if none (SEMI/ANTI, or no RT entry yet)
 
 	// commute_above_l/r and commute_below_l/r replace PG≤15's delay_upper_joins
@@ -34,12 +36,17 @@ type SpecialJoinInfo struct {
 	CommuteBelowR RelSet // commuting OJs in this one's RHS
 
 	LhsStrict bool // join clause is strict for some LHS rel
+	// Exchanged marks a RIGHT JOIN as written: its sides are the exchanged ones.
+	Exchanged bool
 	// NullAware marks an ANTI link built from `x NOT IN (subquery)`
 	// (inUnnestSJInfo): its three-valued NULL semantics live in the
 	// executor's probe-side short-circuits (Join.NullAware), so the link may
 	// only be performed with the LHS probing — never as JOIN_RIGHT_ANTI
 	// (M0146-0005dj).
 	NullAware bool
+	// NullsInner says that the anti join was an outer join as written: the columns of
+	// the right side can be read above it and are NULL there (Join.NoMatch).
+	NullsInner bool
 
 	// Semi/anti fields — meaningful only for JOIN_SEMI; populated later (P1.4).
 	SemiCanBtree bool        // true if semi_operators are all btree
@@ -47,9 +54,12 @@ type SpecialJoinInfo struct {
 	SemiOperators []uint32   // OIDs of equality join operators
 	SemiRhsExprs  []Expr     // righthand-side expressions of these ops
 
+	// UniqueExprs are those of SemiRhsExprs that make the RHS unique, nil for all
+	// (dropEqualUniqueExprs).
+	UniqueExprs []Expr
 	// SemiRhsProblemSpace marks SemiRhsExprs written in the join problem's
 	// column space (a pulled sublink body, jointreepullup.go) rather than in
-	// the RHS node's own output (the legacy unnest's atomic RHS).
+	// the RHS node's own output (an atomic RHS).
 	// createUniquePath maps them through the RHS rel's baseOffset.
 	SemiRhsProblemSpace bool
 	// SemiRhsDistinct records that the RHS is a pulled ANY_subquery whose
@@ -59,6 +69,11 @@ type SpecialJoinInfo struct {
 	// pathnode.c:1955-1975); goopg's rel carries no parse tree, so the
 	// pull-up answers it and records it here.
 	SemiRhsDistinct bool
+}
+
+// dropsInner reports whether nothing above the join sees its right side.
+func (sj *SpecialJoinInfo) dropsInner() bool {
+	return sj != nil && (sj.Jointype == parser.JoinSemi || sj.Jointype == parser.JoinAnti && !sj.NullsInner)
 }
 
 // makeSpecialJoinInfo builds a SpecialJoinInfo for an outer/semi/anti join
@@ -74,7 +89,7 @@ type SpecialJoinInfo struct {
 // left/right are the joinlists for the two sides, and joinQual is the ON/USING
 // clause (nil for NATURAL and comma joins — never called for those).
 func makeSpecialJoinInfo(jointype parser.JoinType, left, right joinlist, joinQual parser.Expr) *SpecialJoinInfo {
-	return makeSpecialJoinInfoScoped(jointype, left, right, joinQual, nil, 0, nil)
+	return makeSpecialJoinInfoScoped(jointype, left, right, 0, joinQual, nil, nil, 0, nil)
 }
 
 // C-01 P3-01: name → relid resolution for SpecialJoinInfo population.
@@ -125,7 +140,8 @@ func makeSpecialJoinInfo(jointype parser.JoinType, left, right joinlist, joinQua
 //     from SQL (select.go:1246); SEMI/ANTI are planner-internal, and only
 //     ANTI arrives here (via reduceOuterJoins LEFT→ANTI demotion, which runs
 //     before deconstruction in planFromClause).
-//   - PlaceHolderVar handling is vacuous: goopg has no placeholder machinery.
+//   - PlaceHolderVars need nothing here: a CaseExpr.PlaceHolder is computed where
+//     it is read, and has the same value in every order of the joins.
 //   - PG's FOR UPDATE-on-nullable-side error is not replicated: goopg plans
 //     row marks without that check (planner.go:1874+) — a pre-existing,
 //     orthogonal gap, not SJI population.
@@ -143,56 +159,17 @@ func reduceRightLink(left, right RelSet) (jointype parser.JoinType, preserved, n
 	return parser.JoinLeft, right, left
 }
 
-// demotedAntiSJInfo builds an inert placeholder *SpecialJoinInfo for a
-// reduce_outer_joins-demoted ANTI join, at the ONE call site (planFromItem,
-// planner.go) that constructs its plan-tree *Join node — the SAME
-// self-contained bit0/bit1 numbering `existsUnnestSJInfo` (unnest.go:4390-
-// 4397) uses for the EXISTS/IN unnesting producer's own SEMI/ANTI joins,
-// for the identical reason: neither producer has the search's real
-// per-call leaf numbering available at construction time.
-//
-// M0142-0008a-3i-plumbing-c18 (design doc §54) found this producer left
-// `.SJInfo` nil, unlike `existsUnnestSJInfo` — the ONE thing that made
-// `semiAntiLinksHaveSJInfos` decline every Q78-shaped ANTI join
-// (design doc §55, c19). `ctx.joinInfoList`'s deconstruction-time entries
-// (`makeSpecialJoinInfoScoped`) are NOT a usable fallback here: a leading
-// SEMI/ANTI link is deliberately excluded from that numbering by
-// `antiCollapsedJoins` (collapse.go, R41/K74) because it gets no
-// `rangeBinding`/leaf index there at all, so no relids in that space could
-// ever match `extractSearchLeaves`'s own — a fresh placeholder, renumbered
-// in place exactly as `existsUnnestSJInfo`'s is, is the only representation
-// that lines up.
-//
-// `extractSearchLeaves` (joinsearchseam.go) overwrites SynLefthand/
-// SynRighthand/MinLefthand/MinRighthand with real leaf-index bits once it
-// walks this node (mirroring `existsUnnestSJInfo`'s placeholder exactly),
-// and `LhsStrict` is left at its zero value: SEMI/ANTI never reads it
-// (`LhsStrict` gates only `Jointype == parser.JoinLeft`, joinsearchlevel.go
-// :288), so there is nothing to compute here that any reader would consult.
-func demotedAntiSJInfo(jt JoinType) *SpecialJoinInfo {
-	const synL, synR RelSet = 1, 2
-	pjt := parser.JoinSemi
-	if jt == JoinTypeAnti {
-		pjt = parser.JoinAnti
-	}
-	return &SpecialJoinInfo{
-		Jointype:     pjt,
-		SynLefthand:  synL,
-		SynRighthand: synR,
-		MinLefthand:  synL,
-		MinRighthand: synR,
-	}
-}
-
-func makeSpecialJoinInfoScoped(jointype parser.JoinType, left, right joinlist, joinQual parser.Expr, sc *sjiScope, item int, lower []*SpecialJoinInfo) *SpecialJoinInfo {
-	return makeSpecialJoinInfoForSets(jointype, joinlistRelSet(left), joinlistRelSet(right), joinQual, sc, item, lower)
+func makeSpecialJoinInfoScoped(jointype parser.JoinType, left, right joinlist, innerRels RelSet, joinQual parser.Expr, using *usingRelids, sc *sjiScope, item int, lower []*SpecialJoinInfo) *SpecialJoinInfo {
+	return makeSpecialJoinInfoForSets(jointype, joinlistRelSet(left), joinlistRelSet(right), innerRels, joinQual, using, sc, item, lower)
 }
 
 // makeSpecialJoinInfoForSets is makeSpecialJoinInfoScoped with the syntactic
 // sides given as relsets directly — the deferred-SEMI/ANTI leaf's right
 // side is not a contiguous member of the item's sub-joinlist (it is appended
 // at the whole problem's tail), so its caller computes the set itself.
-func makeSpecialJoinInfoForSets(jointype parser.JoinType, synL, synR RelSet, joinQual parser.Expr, sc *sjiScope, item int, lower []*SpecialJoinInfo) *SpecialJoinInfo {
+//
+// innerRels are the relations of the inner joins below (inner_join_rels).
+func makeSpecialJoinInfoForSets(jointype parser.JoinType, synL, synR, innerRels RelSet, joinQual parser.Expr, using *usingRelids, sc *sjiScope, item int, lower []*SpecialJoinInfo) *SpecialJoinInfo {
 	sj := &SpecialJoinInfo{
 		SynLefthand:  synL,
 		SynRighthand: synR,
@@ -208,33 +185,14 @@ func makeSpecialJoinInfoForSets(jointype parser.JoinType, synL, synR RelSet, joi
 		return sj
 	}
 
-	// RIGHT: PG never builds one. `reduce_outer_joins` rewrites JOIN_RIGHT as
-	// JOIN_LEFT by swapping the JoinExpr's arms before deconstruction
-	// (prepjointree.c:3360-3376), `deconstruct_recurse` has no JOIN_RIGHT arm
-	// (initsplan.c:1403) and `make_outerjoininfo` asserts it never sees one
-	// (initsplan.c:1728). goopg's S9.4 flip can swap only the FIRST link of a
-	// chain — `parser.FromExpr` is a flat left-deep list and cannot spell a
-	// nested right arm — so a deeper RIGHT reaches here as itself, and C-04b
-	// performs the same reduction on the SJI's HANDS instead of on the tree:
-	// the link's syntactic left side is its nullable side, which is a LEFT
-	// join's SynRighthand. Everything downstream (`join_is_legal`'s LEFT-only
-	// association rule, `jointypeForDirection`, the executor's LEFT arms) then
-	// sees exactly the SJI PG would have built. The reduction is spelled once,
-	// in `reduceRightLink`, because the seam has to apply it to the plan-side
-	// link in the same way for `outerLinksHaveSJInfos` to match the two.
-	//
-	// min = syn, deliberately. The reduced RHS is the whole left prefix, which
-	// may contain inner joins, and PG's min_righthand includes
-	// inner_join_rels precisely so the outer join cannot commute with any of
-	// them (initsplan.c:1804-1805); the LEFT narrowing below assumes an
-	// inner-join-free RHS (see the note there) and does not apply. The LHS is
-	// a single leaf, so min = syn is exact for it. LhsStrict stays false
-	// (declines LHS-strict association = safe).
-	if jointype == parser.JoinRight {
-		sj.Jointype, sj.SynLefthand, sj.SynRighthand = reduceRightLink(sj.SynLefthand, sj.SynRighthand)
-		sj.MinLefthand = sj.SynLefthand
-		sj.MinRighthand = sj.SynRighthand
-		return sj
+	// RIGHT: reduce_outer_joins has exchanged the sides in PostgreSQL.
+	if jointype == parser.JoinRight || jointype == parser.JoinRightAnti {
+		anti := jointype == parser.JoinRightAnti
+		jointype, sj.SynLefthand, sj.SynRighthand = reduceRightLink(sj.SynLefthand, sj.SynRighthand)
+		if anti {
+			jointype = parser.JoinAnti
+		}
+		sj.Jointype, sj.Exchanged = jointype, true
 	}
 
 	// LEFT/SEMI/ANTI general path. Without a scope there is no resolver, so
@@ -242,15 +200,12 @@ func makeSpecialJoinInfoForSets(jointype parser.JoinType, synL, synR RelSet, joi
 	if sc == nil {
 		sj.MinLefthand = sj.SynLefthand
 		sj.MinRighthand = sj.SynRighthand
-	} else if clause, strict, ok := sjiClauseRelids(joinQual, sc, item); ok {
+	} else if clause, strict, ok := sjiClauseRelids(joinQual, using, sc, item); ok {
 		sj.LhsStrict = relsOverlap(strict, sj.SynLefthand)
 		minL := clause & sj.SynLefthand
-		// inner_join_rels (PG's third min_righthand input) is provably empty
-		// here: goopg's chain is strictly left-deep with a single fresh base
-		// leaf on the right (collapse.go deconstructFromItem), and a fresh
-		// leaf cannot participate in an inner join below. Subquery-internal
-		// joins live in that subquery's own deconstruction.
-		minR := clause & sj.SynRighthand
+		// An inner join in the RHS must be done first: it can remove rows
+		// (initsplan.c:1804).
+		minR := (clause | innerRels) & sj.SynRighthand
 		// Lower-outer-join ordering scan (initsplan.c:1823-1958), grow steps
 		// only: FULL barrier expansion and the LHS/RHS preserve-ordering
 		// adds. Identity-3 removal is skipped (shrink = unsafe direction to
@@ -371,17 +326,25 @@ func newSjiScope(from []parser.FromExpr, cat catalog.Catalog) *sjiScope {
 	emitNext, deferred := 0, emitTotal
 	for i := range from {
 		start := len(sc.leaves)
-		sc.addLeaf(from[i].Base, cat, emitNext)
-		emitNext++
-		for _, j := range from[i].Joins {
-			if j.Type == parser.JoinSemi || j.Type == parser.JoinAnti {
-				sc.addLeaf(j.Right, cat, deferred)
-				deferred++
-				continue
-			}
-			sc.addLeaf(j.Right, cat, emitNext)
+		var add func(item parser.FromExpr)
+		add = func(item parser.FromExpr) {
+			sc.addLeaf(item.Base, cat, emitNext)
 			emitNext++
+			for _, j := range item.Joins {
+				if inner, ok := j.Right.GroupedJoin(); ok {
+					add(inner)
+					continue
+				}
+				if j.Type == parser.JoinSemi {
+					sc.addLeaf(j.Right, cat, deferred)
+					deferred++
+					continue
+				}
+				sc.addLeaf(j.Right, cat, emitNext)
+				emitNext++
+			}
 		}
+		add(from[i])
 		sc.items = append(sc.items, [2]int{start, len(sc.leaves)})
 	}
 	return sc
@@ -400,12 +363,23 @@ func (sc *sjiScope) addLeaf(rv parser.RangeVar, cat catalog.Catalog, leafIdx int
 		if rv.Schema == "" && lookupPlannedCTE(cat, rv.Name) != nil {
 			// CTE-owned name: structural (alias) matching only.
 		} else if tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}); ok {
-			lf.table = tbl
+			lf.table = aliasedTable(rv, tbl)
 			lf.schema = tbl.Schema
 		}
 	}
 	if lf.table == nil {
 		lf.cols, lf.colsKnown = derivedLeafColumns(rv, cat)
+	}
+	if lf.table != nil && len(rv.Columns) > 0 {
+		// `t AS a (c1, c2)`: the remaining columns keep their names.
+		for i, c := range lf.table.Columns {
+			name := c.Name
+			if i < len(rv.Columns) {
+				name = rv.Columns[i]
+			}
+			lf.cols = append(lf.cols, name)
+		}
+		lf.colsKnown = true
 	}
 	if lf.table != nil {
 		key := lf.alias
@@ -448,7 +422,7 @@ func derivedLeafColumns(rv parser.RangeVar, cat catalog.Catalog) ([]string, bool
 		}
 		for _, c := range cte.schema {
 			if !c.Resjunk {
-				names = append(names, strings.ToLower(c.Name))
+				names = append(names, c.Name)
 			}
 		}
 	default:
@@ -458,7 +432,7 @@ func derivedLeafColumns(rv parser.RangeVar, cat catalog.Catalog) ([]string, bool
 		return nil, false
 	}
 	for i, a := range rv.Columns {
-		names[i] = strings.ToLower(a)
+		names[i] = a
 	}
 	return names, true
 }
@@ -467,19 +441,19 @@ func derivedLeafColumns(rv parser.RangeVar, cat catalog.Catalog) ([]string, bool
 // of: an AS alias, a bare column reference and a plain function call.
 func certainTargetName(tg parser.ResTarget) (string, bool) {
 	if tg.Alias != "" {
-		return strings.ToLower(tg.Alias), true
+		return tg.Alias, true
 	}
 	switch e := tg.Expr.(type) {
 	case *parser.ColumnRef:
 		if e.Column == "" || e.Column == "*" {
 			return "", false
 		}
-		return strings.ToLower(e.Column), true
+		return e.Column, true
 	case *parser.FuncCall:
 		if e.Name.Name == "" {
 			return "", false
 		}
-		return strings.ToLower(e.Name.Name), true
+		return e.Name.Name, true
 	}
 	return "", false
 }
@@ -488,13 +462,13 @@ func certainTargetName(tg parser.ResTarget) (string, bool) {
 // an aliased relation is referenceable ONLY by its alias (EqualFold);
 // otherwise by its relation name; a written schema must match the leaf's.
 func sjiLeafMatchesQualifier(lf sjiLeaf, table, schema string) bool {
-	if schema != "" && !strings.EqualFold(schema, lf.schema) {
+	if schema != "" && schema != lf.schema {
 		return false
 	}
 	if lf.alias != "" {
-		return strings.EqualFold(table, lf.alias)
+		return table == lf.alias
 	}
-	return strings.EqualFold(table, lf.name)
+	return table == lf.name
 }
 
 // resolveSjiColumn maps one ON-clause ColumnRef to its leaf bit, mirroring
@@ -561,7 +535,7 @@ func resolveSjiColumn(ref *parser.ColumnRef, sc *sjiScope, item int) (int, bool)
 		if name == "" {
 			name = sc.leaves[i].name
 		}
-		if strings.EqualFold(ref.Column, name) {
+		if ref.Column == name {
 			if match != -1 {
 				return 0, false
 			}
@@ -577,11 +551,11 @@ func resolveSjiColumn(ref *parser.ColumnRef, sc *sjiScope, item int) (int, bool)
 // sjiLeafHasColumn reports whether the leaf exposes the column: through the
 // catalog for a table, through its certain output names otherwise.
 func sjiLeafHasColumn(sc *sjiScope, lf sjiLeaf, column string) bool {
-	if lf.table != nil {
+	if lf.table != nil && !lf.colsKnown {
 		_, ok := sc.cat.LookupColumn(lf.table, column)
 		return ok
 	}
-	col := strings.ToLower(column)
+	col := column
 	for _, c := range lf.cols {
 		if c == col {
 			return true
@@ -716,9 +690,13 @@ func sjiQualRelids(e parser.Expr, sc *sjiScope, item int) (RelSet, bool) {
 		return rs, true
 	case *parser.IntegerConst, *parser.StringConst, *parser.NumericConst,
 		*parser.NullConst, *parser.BooleanConst, *parser.ParamRef,
-		*parser.TypedStringLit, *parser.IntervalLit, *parser.DefaultMarker,
-		*parser.StarExpr:
+		*parser.TypedStringLit, *parser.IntervalLit, *parser.DefaultMarker:
 		return 0, true
+	case *parser.StarExpr:
+		if x.Table == "" {
+			return 0, true // count(*)
+		}
+		return sjiQualRelids(&parser.ColumnRef{Schema: x.Schema, Table: x.Table, Column: "*"}, sc, item)
 	default:
 		return 0, false
 	}
@@ -735,7 +713,10 @@ func sjiQualRelids(e parser.Expr, sc *sjiScope, item int) (RelSet, bool) {
 // direction: LhsStrict false and the preserve-ordering arms firing are what
 // withhold reorderings, never what permit them. Unqualified refs owned by
 // exactly one scope table resolve through the catalog (unique ownership).
-func sjiClauseRelids(qual parser.Expr, sc *sjiScope, item int) (clause, strict RelSet, ok bool) {
+func sjiClauseRelids(qual parser.Expr, using *usingRelids, sc *sjiScope, item int) (clause, strict RelSet, ok bool) {
+	if using != nil {
+		return using.clause, using.strict, using.ok
+	}
 	clause, ok = sjiQualRelids(qual, sc, item)
 	if !ok {
 		return 0, 0, false
@@ -749,7 +730,7 @@ func sjiClauseRelids(qual parser.Expr, sc *sjiScope, item int) (clause, strict R
 			if key == "" {
 				key = lf.name
 			}
-			if strings.EqualFold(name, key) {
+			if name == key {
 				if match != -1 {
 					match = -2
 					break
@@ -758,10 +739,10 @@ func sjiClauseRelids(qual parser.Expr, sc *sjiScope, item int) (clause, strict R
 			}
 		}
 		if match >= 0 {
-			if match >= maxSearchRels {
+			if sc.leaves[match].leafIdx >= maxSearchRels {
 				continue // same producer ceiling as the clause arm
 			}
-			strict |= 1 << match
+			strict |= 1 << sc.leaves[match].leafIdx
 		}
 		// match -1 (outer-scope name) or -2 (ambiguous duplicate
 		// alias/name keys across comma items): ignored — both are

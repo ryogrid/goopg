@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"sync"
 	"syscall"
 	"time"
 
@@ -52,8 +53,9 @@ import (
 // expose a syscall.RawConn (e.g. net.Pipe in tests) simply do not get a
 // watcher.
 type clientEOFWatch struct {
-	stop chan struct{}
-	done chan struct{}
+	mu      sync.Mutex // held while the client is checked
+	timer   *time.Timer
+	stopped bool
 }
 
 const eofWatchInterval = 500 * time.Millisecond
@@ -71,52 +73,46 @@ func startClientEOFWatch(conn net.Conn, cancel context.CancelFunc, logger *slog.
 	if err != nil {
 		return nil
 	}
-	w := &clientEOFWatch{
-		stop: make(chan struct{}),
-		done: make(chan struct{}),
-	}
-	go func() {
-		defer close(w.done)
-		ticker := time.NewTicker(eofWatchInterval)
-		defer ticker.Stop()
-		var peek [1]byte
-		for {
-			select {
-			case <-w.stop:
-				return
-			case <-ticker.C:
-			}
-			dead := false
-			ctrlErr := rc.Control(func(fd uintptr) {
-				for {
-					n, _, rerr := unix.Recvfrom(int(fd), peek[:], unix.MSG_PEEK|unix.MSG_DONTWAIT)
-					if rerr == unix.EINTR {
-						continue
-					}
-					if rerr == unix.EAGAIN || rerr == unix.EWOULDBLOCK {
-						return // no pending bytes; peer alive
-					}
-					if rerr != nil || n == 0 {
-						dead = true // reset/error, or n==0: orderly EOF
-					}
-					return // n > 0: pending bytes; peer alive
-				}
-			})
-			if ctrlErr != nil {
-				// The fd was closed underneath us (connection teardown
-				// racing the watcher): treat as gone. Cancelling here is
-				// a no-op if the query already finished.
-				dead = true
-			}
-			if dead {
-				if logger != nil {
-					logger.Info("client connection lost mid-query; cancelling statement")
-				}
-				cancel()
-				return
-			}
+	w := &clientEOFWatch{}
+	check := func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.stopped {
+			return
 		}
-	}()
+		dead := false
+		var peek [1]byte
+		ctrlErr := rc.Control(func(fd uintptr) {
+			for {
+				n, _, rerr := unix.Recvfrom(int(fd), peek[:], unix.MSG_PEEK|unix.MSG_DONTWAIT)
+				if rerr == unix.EINTR {
+					continue
+				}
+				if rerr == unix.EAGAIN || rerr == unix.EWOULDBLOCK {
+					return // no pending bytes; peer alive
+				}
+				if rerr != nil || n == 0 {
+					dead = true // reset/error, or n==0: orderly EOF
+				}
+				return // n > 0: pending bytes; peer alive
+			}
+		})
+		// With an error the fd was closed underneath us (connection teardown
+		// racing the watcher): treat as gone. Cancelling here is a no-op if
+		// the query already finished.
+		if !dead && ctrlErr == nil {
+			w.timer.Reset(eofWatchInterval)
+			return
+		}
+		if logger != nil {
+			logger.Info("client connection lost mid-query; cancelling statement")
+		}
+		cancel()
+	}
+	// A timer and no goroutine: most statements end before the first check.
+	w.mu.Lock()
+	w.timer = time.AfterFunc(eofWatchInterval, check)
+	w.mu.Unlock()
 	return w
 }
 
@@ -128,6 +124,8 @@ func (w *clientEOFWatch) Stop() {
 	if w == nil {
 		return
 	}
-	close(w.stop)
-	<-w.done
+	w.mu.Lock()
+	w.stopped = true
+	w.timer.Stop()
+	w.mu.Unlock()
 }

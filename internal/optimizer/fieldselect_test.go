@@ -20,8 +20,8 @@ func TestCompositeFieldTypeStripsSchema(t *testing.T) {
 		"numeric ( 10 , 2 )":            {Name: "numeric"},
 		"pg_catalog . int4":             {Name: "int4"},
 	} {
-		if got := compositeFieldType(in); got.Name != want.Name || got.IsArray != want.IsArray {
-			t.Errorf("compositeFieldType(%q) = %+v, want %+v", in, got, want)
+		if got := catalog.CompositeFieldType(in); got.Name != want.Name || got.IsArray != want.IsArray {
+			t.Errorf("CompositeFieldType(%q) = %+v, want %+v", in, got, want)
 		}
 	}
 }

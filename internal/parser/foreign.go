@@ -156,17 +156,16 @@ func newAlterTable(foreign bool, name ObjectName) *AlterTableStmt {
 }
 
 // partitionOfTail is the ct_tail_item of `PARTITION OF parent [(elems)] bound`.
-func partitionOfTail(parent ObjectName, b *partBound, elems []*partOfElem) *ctTail {
+func partitionOfTail(parent ObjectName, b *partBound, elems []*tableElem) *ctTail {
 	return &ctTail{
 		partOf: parent, partOfElems: elems,
 		fromVals: b.from, toVals: b.to, inVals: b.inVals, bDefault: b.isDefault,
-		modulus: b.modulus, remainder: b.remainder, isHash: b.isHash,
+		modulus: b.modulus, remainder: b.remainder, isHash: b.isHash, hashPos: b.hashPos,
 	}
 }
 
-func partitionOfFromTail(t *ctTail) *PartitionOfClause {
-	p := NewPartitionOfClause(t.partOf, t.fromVals, t.toVals, t.inVals, t.bDefault)
-	SetPartitionOfHashBound(p, t.modulus, t.remainder, t.isHash)
-	applyPartOfElems(p, t.partOfElems)
-	return p
+func (ct *CreateTableStmt) setPartitionOf(yylex yyLexer, t *ctTail) {
+	ct.PartitionOf = NewPartitionOfClause(t.partOf, t.fromVals, t.toVals, t.inVals, t.bDefault)
+	SetPartitionOfHashBound(ct.PartitionOf, t.modulus, t.remainder, t.isHash, t.hashPos)
+	ct.applyPartitionElements(yylex, t.partOfElems)
 }

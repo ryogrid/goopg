@@ -12,9 +12,7 @@ import (
 const fdwGeneratedFile = "testdata/postgres_fdw_generated.txt"
 
 // fdwGeneratedDiffers is like fdwScanDiffers. What the server stores is the same.
-var fdwGeneratedDiffers = differs(map[string][]string{
-	"a hash join instead of a merge join": {`SELECT x.v, y.w FROM t x JOIN t y ON x.w = y.w + 1 ORDER BY x.w`},
-})
+var fdwGeneratedDiffers = differs(map[string][]string{})
 
 // TestPostgresFdwGenerated runs testdata/postgres_fdw_generated.sql; see
 // TestPostgresFdwScan for how to record it.

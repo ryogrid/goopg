@@ -61,7 +61,7 @@ func TestE2E_NativeOnlyReplicationAndPromotion(t *testing.T) {
 
 	// Before promotion the standby is read-only (M0149-0009a): a write that
 	// succeeded here would prove nothing about the promotion below.
-	if rows, qerr := rc.Standby.Query(context.Background(), "SELECT pg_is_in_recovery(), current_setting('in_hot_standby')"); qerr != nil || len(rows) != 1 || rows[0][0] != "t" {
+	if rows, qerr := rc.Standby.Query(context.Background(), "SELECT pg_is_in_recovery()::text, current_setting('in_hot_standby')"); qerr != nil || len(rows) != 1 || rows[0][0] != "true" {
 		t.Fatalf("standby pg_is_in_recovery: rows=%v err=%v", rows, qerr)
 	}
 	for _, tc := range []struct{ sql, want string }{

@@ -2,8 +2,8 @@ package executor
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
@@ -52,7 +52,7 @@ var typedStatValueTypes = map[string]string{
 // form the pg_statistic row writer and catalog.DecodePGStatisticRow expect.
 func pgStatValuesBytes(colType catalog.Type, vals []string) []byte {
 	if !colType.IsArray {
-		if name, ok := typedStatValueTypes[strings.ToLower(colType.Name)]; ok {
+		if name, ok := typedStatValueTypes[colType.Name]; ok {
 			if blob, ok := pgTypedArrayBytes(catalog.Type{Name: name, IsArray: true}, vals); ok {
 				if back, ok := decodeTypedStatValues(blob); ok && slices.Equal(back, vals) {
 					return blob
@@ -115,8 +115,11 @@ func statValueText(d Datum, colType catalog.Type, ctx *Context) string {
 		// and the optimizer compares them through cash_in. M0149-0001k5.
 		return MoneyText(d)
 	}
+	if d.Kind == KindBytes && isByteaType(colType.Name) && !colType.IsArray {
+		return "\\x" + hex.EncodeToString(d.BytesValue())
+	}
 	if d.Kind == KindTime && !colType.IsArray {
-		switch strings.ToLower(colType.Name) {
+		switch colType.Name {
 		case "time", "time without time zone":
 			return datetime.FormatTime(pgTimeMicros(d.TimeValue()))
 		case "timetz", "time with time zone":

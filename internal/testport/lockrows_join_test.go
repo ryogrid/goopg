@@ -185,3 +185,74 @@ func TestPort_LockRowsNewCtid(t *testing.T) {
 		}
 	}
 }
+
+// TestPort_LockRowsOneTimeFilter locks rows below a one-time filter: the scan
+// under the Result has the position of the row, and an updated row is tested and
+// computed again through the Result. The results are those of PostgreSQL 18.
+func TestPort_LockRowsOneTimeFilter(t *testing.T) {
+	c := newCluster(t, "lockrows_one_time_filter")
+	mustInitStart(t, c)
+	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
+	db, err := sql.Open("postgres", buildDSNForDB(t, c, "postgres"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE p (a int, b int); INSERT INTO p VALUES (1, 1), (2, 2);
+		CREATE TABLE q (a int, b int) PARTITION BY RANGE (a);
+		CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (5); CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (5) TO (9);
+		INSERT INTO q VALUES (1, 1), (6, 6)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ query, want string }{
+		{"SELECT 'x', a, b FROM p WHERE b < 5 AND current_user = session_user FOR UPDATE", "x 2 3;"},
+		{"SELECT a, 'x', b FROM p WHERE b < 5 AND current_user = session_user ORDER BY b FOR UPDATE", "2 x 3;"},
+		{"SELECT 'x', a, b FROM q WHERE b < 9 AND current_user = session_user FOR UPDATE", "x 6 7;"},
+		{"SELECT 'x', a, b FROM q WHERE b < 9 FOR UPDATE", "x 6 7;"},
+		{"SELECT q.a, p.b, 'x' FROM p, (VALUES (1), (2)) q(a) WHERE p.a = q.a AND b < 5 AND current_user = session_user FOR UPDATE OF p", "2 3 x;"},
+	} {
+		update, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := update.ExecContext(ctx, "UPDATE p SET b = CASE a WHEN 1 THEN 9 ELSE 3 END; UPDATE q SET b = CASE a WHEN 1 THEN 9 ELSE 7 END"); err != nil {
+			t.Fatal(err)
+		}
+		got := make(chan string, 1)
+		go func() {
+			rows, err := db.QueryContext(ctx, tc.query)
+			if err != nil {
+				got <- err.Error()
+				return
+			}
+			defer rows.Close()
+			out := ""
+			for rows.Next() {
+				var a, b, c string
+				if err := rows.Scan(&a, &b, &c); err != nil {
+					got <- err.Error()
+					return
+				}
+				out += a + " " + b + " " + c + ";"
+			}
+			got <- out
+		}()
+		select {
+		case r := <-got:
+			t.Errorf("%s: did not wait for the rows: %s", tc.query, r)
+			got <- r
+		case <-time.After(time.Second):
+		}
+		if err := update.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if r := <-got; r != tc.want {
+			t.Errorf("%s: got %s, want %s", tc.query, r, tc.want)
+		}
+		if _, err := db.ExecContext(ctx, "UPDATE p SET b = a; UPDATE q SET b = a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

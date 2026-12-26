@@ -39,7 +39,7 @@ func binaryCopyStream(t *testing.T, cols []catalog.Column, rows []Row) []byte {
 	out := CopyBinaryHeader()
 	for _, r := range rows {
 		var err error
-		out, err = AppendCopyBinaryRow(out, r, cols)
+		out, err = AppendCopyBinaryRow(nil, out, r, cols)
 		if err != nil {
 			t.Fatalf("AppendCopyBinaryRow: %v", err)
 		}
@@ -72,6 +72,9 @@ func TestCopyBinaryAppliesDefaultsAndConstraints(t *testing.T) {
 	}})
 	if _, err := fe.PushBinaryData(stream); err != nil {
 		t.Fatalf("PushBinaryData: %v", err)
+	}
+	if err := fe.Finish(); err != nil {
+		t.Fatal(err)
 	}
 	rows := runQuery(t, ctx, "SELECT a, b, c FROM bc")
 	if len(rows) != 1 {

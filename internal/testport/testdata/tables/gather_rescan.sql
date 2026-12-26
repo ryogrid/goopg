@@ -1,0 +1,24 @@
+create table ga (id int, k int);
+insert into ga select g, g % 20 from generate_series(1, 400) g; analyze ga;
+set min_parallel_table_scan_size = 0; set parallel_setup_cost = 0; set parallel_tuple_cost = 0;
+set enable_material = off; set enable_memoize = off;
+select count(*), sum(n) from (select o.id, s.n from ga o, lateral (select count(*) n from (select k, id from ga offset 0) x where x.k = o.k) s where o.id < 30) z;
+select count(*), sum(n) from (select o.id, s.n from ga o, lateral (select count(*) n from (select k, id from ga order by k, id offset 0) x where x.k = o.k) s where o.id < 30) z;
+select count(*), sum(n) from (select o.id, s.n from ga o, lateral (select count(*) n from (select distinct k, id from ga offset 0) x where x.k = o.k) s where o.id < 30) z;
+select o.id, s.id from ga o, lateral (select k, id from (select k, id from ga order by k, id offset 0) x where x.k = o.k limit 2) s where o.id < 4 order by 1, 2;
+set enable_hashagg = off;
+select count(*), sum(n) from (select o.id, s.n from ga o, lateral (select count(*) n from (select distinct k, id from ga offset 0) x where x.k = o.k) s where o.id < 30) z;
+drop table ga;
+-- The first outer rows do not read the inner side, which is closed before it is opened.
+create table gro (id int);
+insert into gro select generate_series(1, 6);
+create table gri (id int);
+insert into gri select generate_series(1, 1000);
+analyze gro, gri;
+set max_parallel_workers_per_gather = 2;
+set parallel_setup_cost = 0;
+set parallel_tuple_cost = 0;
+set min_parallel_table_scan_size = 0;
+select o.id, x.n from gro o, lateral (select o.id as n from (select id from gri where id < 3 offset 0) i where o.id > 3) x order by 1;
+select o.id, x.id from gro o, lateral (select i.id from (select id from gri where id < 3 order by id offset 0) i where o.id > 3) x order by 1, 2;
+drop table gro, gri;

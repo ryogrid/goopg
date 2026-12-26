@@ -28,7 +28,6 @@ package executor
 import (
 	"testing"
 
-	"github.com/goopg/goopg/internal/optimizer"
 )
 
 func newCompositeExistsFixture(t *testing.T, withCompositeIndex bool) (*Context, func()) {
@@ -119,11 +118,8 @@ func TestCompositeExistsMatchesSubPlanPath(t *testing.T) {
 			ctx, cleanup := newCompositeExistsFixture(t, indexed)
 			defer cleanup()
 			for _, sql := range []string{compositeExistsSQL, compositeNotExistsSQL} {
-				optimizer.SetSubqueryUnnestEnabled(true)
 				unnested := compositeRows(t, ctx, sql)
-				optimizer.SetSubqueryUnnestEnabled(false)
-				subplan := compositeRows(t, ctx, sql)
-				optimizer.SetSubqueryUnnestEnabled(true)
+				subplan := compositeRows(t, ctx, withOffsetZero(sql))
 				assertEqualRows(t, "unnested vs SubPlan ("+sql+")", unnested, subplan)
 			}
 		})

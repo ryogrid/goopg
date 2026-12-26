@@ -29,7 +29,7 @@ package executor
 //
 //   - CREATED EMPTY: every per-statement cache, stats map, arena, and the
 //     notice/warning buffers. Sharing these is what would actually break.
-//     Three of them — CTERowCache, MaterializedCTEs, WorkTableRows — are
+//     Two of them — CTERowCache, workTables — are
 //     written DURING execution, and a concurrent write to a shared Go map is a
 //     fatal runtime throw, not a race-detector report: `go test -race` will not
 //     save you, the process dies.
@@ -42,6 +42,7 @@ package executor
 
 import (
 	"context"
+	"strings"
 
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/utils/mmgr"
@@ -80,10 +81,11 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	w.LockMgr = leader.LockMgr
 	w.BackendID = leader.BackendID
 	w.TxnLockBackendID = leader.TxnLockBackendID
+	w.FastLocks, w.TxnFastLocks = leader.FastLocks, leader.TxnFastLocks
 	w.ProcNum = leader.ProcNum
 	w.Params = leader.Params
 	w.indexReadSets = leader.indexReadSets
-	w.Now = leader.Now
+	w.Now, w.StatementNow = leader.Now, leader.StatementNow
 	w.MaxRows = leader.MaxRows
 	w.WorkMem = leader.WorkMem
 	w.StatsTarget = leader.StatsTarget
@@ -94,10 +96,10 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	w.RecoveryLSNs = leader.RecoveryLSNs
 	w.RecoveryPause = leader.RecoveryPause
 	w.EnableOpportunisticPrune = leader.EnableOpportunisticPrune
-	w.FreezeMinAge = leader.FreezeMinAge
 	w.SyncCommitMode = leader.SyncCommitMode
 	w.AsyncCommit = leader.AsyncCommit
 	w.NonSuperuserRole = leader.NonSuperuserRole
+	w.permsChecked = leader.permsChecked
 	// SessionUser/SetRoleIsActive are NonSuperuserRole's M0134-0009
 	// siblings — PostgreSQL propagates session/current user identity to
 	// parallel workers deliberately (variable.c check_session_authorization's
@@ -151,6 +153,7 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	w.ParamSet = append([]bool(nil), leader.ParamSet...)
 	w.ParamDirty = append([]bool(nil), leader.ParamDirty...)
 	w.OuterRows = append([]Row(nil), leader.OuterRows...)
+	w.outerTIDs = append([]outerTID(nil), leader.outerTIDs...)
 
 	// ── created empty ────────────────────────────────────────────────────
 	// NewContext() already gives fresh maps/slices for the caches, stats,
@@ -158,10 +161,17 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	// Listing the reasoning rather than the assignments keeps this function
 	// from drifting into a second, stale copy of NewContext.
 
+	// ── settings: a copy, as RestoreGUCState gives a worker ──────────────
+	w.GetSetting = workerSettings(leader)
+	if leader.PlannerSettings != nil {
+		ps := leader.PlannerSettings()
+		w.PlannerSettings = func() optimizer.PlannerSettings { return ps }
+	}
+
 	// ── forbidden: connection callbacks stay nil ─────────────────────────
-	// NewContext() leaves every func field nil, so this is also a no-op by
+	// NewContext() leaves every other func field nil, so this is also a no-op by
 	// construction. Stated explicitly because it is a load-bearing property:
-	// a worker calling GetSetting/SetSetting/CancelBackend/QueueNotify/the
+	// a worker calling SetSetting/CancelBackend/QueueNotify/the
 	// Pg*Rows catalog row sources must panic at the call site, not silently
 	// mutate connection state. The planner refuses such plans (P6); this is
 	// the backstop for when it misses one.
@@ -228,6 +238,7 @@ func MergeWorkerContext(leader, worker *Context) {
 		if ws.BuildTimeNs > ls.BuildTimeNs {
 			ls.BuildTimeNs = ws.BuildTimeNs
 		}
+		ls.BuildTempWritten += ws.BuildTempWritten
 	}
 
 	// EX0-03c: fold the worker's sort instrumentation into the leader
@@ -278,10 +289,43 @@ func MergeWorkerContext(leader, worker *Context) {
 // sets Mctx and, per FETCH, Ctx.
 func NewPortalContext(stmt *Context) *Context {
 	p := *stmt
+	p.portal = true
 	p.tempFiles = newTempFileRegistry()
 	p.SubPlanHandles = nil
+	p.scanOwners = nil
+	p.begunScans = nil
+	p.startedCTEs = nil
 	p.Notices = nil
 	p.NoticesWithDetail = nil
 	p.Warnings = nil
 	return &p
+}
+
+// workerSettingNames are the settings that expressions and the memory limits of
+// operators read.
+var workerSettingNames = [...]string{
+	"datestyle", "timezone", "timezone_abbreviations", "intervalstyle", "extra_float_digits",
+	"bytea_output", "lc_monetary", "lc_numeric", "xmloption", "client_encoding", "search_path",
+	"hash_mem_multiplier", "enable_partition_pruning",
+}
+
+// workerSettings copies them, since the session is not the worker's to read while
+// the leader runs. A name that is not in the copy is unknown to the worker.
+func workerSettings(leader *Context) func(string) (string, bool) {
+	if leader.GetSetting == nil {
+		return nil
+	}
+	values := make(map[string]string, len(workerSettingNames))
+	for _, name := range workerSettingNames {
+		if v, ok := leader.GetSetting(name); ok {
+			values[name] = v
+		}
+	}
+	return func(name string) (string, bool) {
+		v, ok := values[name]
+		if !ok {
+			v, ok = values[strings.ToLower(name)]
+		}
+		return v, ok
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -341,7 +342,8 @@ func waitRemote(t *testing.T, c *pgcluster.Cluster, sql, want string) {
 			return
 		}
 		if time.Now().After(end) {
-			t.Fatalf("%s = %q, want %q", sql, got, want)
+			t.Fatalf("%s = %q, want %q; the backends: %s", sql, got, want,
+				remotePG(c, "SELECT string_agg(concat_ws(' ', pid, application_name, state, wait_event, state_change - now(), query), '; ') FROM pg_stat_activity WHERE backend_type = 'client backend'"))
 		}
 	}
 }
@@ -490,11 +492,11 @@ func runFdwSequences(t *testing.T, addr string, remote *pgcluster.Cluster, oracl
 	if oracle {
 		l.must("CREATE ROLE alice")
 	}
-	for name, options := range map[string]string{
-		"s1": "", "gone": "", "k": ", keep_connections 'off'",
-		"p1": ", parallel_commit 'true', parallel_abort 'true'", "p2": ", parallel_commit 'true', parallel_abort 'true'",
-	} {
-		createServer(l, remote.Port(), name, options, oracle)
+	// In this order: connections are committed in the order of their hash table, which
+	// comes from the OIDs of the user mappings, and p1 has to fail before p2 is done.
+	const parallel = ", parallel_commit 'true', parallel_abort 'true'"
+	for _, s := range [][2]string{{"s1"}, {"gone"}, {"k", ", keep_connections 'off'"}, {"p1", parallel}, {"p2", parallel}} {
+		createServer(l, remote.Port(), s[0], s[1], oracle)
 	}
 	createServer(l, remote.Port(), "nodb", "", oracle)
 	l.must("ALTER SERVER nodb OPTIONS (SET dbname 'nosuch')")
@@ -510,10 +512,21 @@ func runFdwSequences(t *testing.T, addr string, remote *pgcluster.Cluster, oracl
 			reply := ""
 			switch cmd, arg, _ := strings.Cut(step, " "); cmd {
 			case `\kill`:
-				if n := remotePG(remote, "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = 'seq_"+arg+"'"); n != "1" {
-					t.Fatalf("%s: %s backends", step, n)
+				got := remotePG(remote, "SELECT pid FROM pg_stat_activity WHERE CASE WHEN application_name = 'seq_"+arg+"' THEN pg_terminate_backend(pid) END")
+				pid, err := strconv.Atoi(got)
+				if err != nil {
+					t.Fatalf("%s: backends %q", step, got)
 				}
-				waitRemote(t, remote, "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'seq_"+arg+"'", "0")
+				// Its row in pg_stat_activity goes before its socket is closed.
+				for end := time.Now().Add(20 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(5 * time.Millisecond) {
+					if time.Now().After(end) {
+						t.Fatalf("%s: process %d stays", step, pid)
+					}
+				}
+				// While its cgroup is short of memory, Linux sends the FIN of a socket whose
+				// last data is not acknowledged only with the retransmission
+				// (tcp_send_fin), 200 ms later; `closed` is false until then.
+				time.Sleep(500 * time.Millisecond)
 			case `\truncate`:
 				remote.Exec(t, "TRUNCATE d")
 			case `\gone`:

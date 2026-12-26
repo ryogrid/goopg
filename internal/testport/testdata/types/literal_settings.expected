@@ -1,0 +1,250 @@
+-- A literal is read under the settings, and at the time, of the statement that
+-- contains it; a prepared statement and a view keep that.
+create table t(a interval, ts timestamp, n int);
+CREATE TABLE
+set intervalstyle = sql_standard;
+SET
+prepare p as select extract(epoch from interval '-1 2:03:04'), extract(epoch from '-1 2:03:04'::interval), '-1 2:03:04'::interval = '-1 +2:03:04';
+PREPARE
+prepare pi as insert into t(a) values ('-1 2:03:04');
+PREPARE
+prepare q as select count(*) from t where a = '-1 2:03:04';
+PREPARE
+create view v as select extract(epoch from interval '-1 2:03:04') e;
+CREATE VIEW
+execute p;
+    extract    |    extract    | ?column? 
+---------------+---------------+----------
+ -93784.000000 | -93784.000000 | f
+(1 row)
+
+set intervalstyle = postgres;
+SET
+execute p;
+    extract    |    extract    | ?column? 
+---------------+---------------+----------
+ -93784.000000 | -93784.000000 | f
+(1 row)
+
+execute pi;
+INSERT 0 1
+execute q;
+ count 
+-------
+     1
+(1 row)
+
+select extract(epoch from a) from t;
+    extract    
+---------------
+ -93784.000000
+(1 row)
+
+select * from v;
+       e       
+---------------
+ -93784.000000
+(1 row)
+
+select extract(epoch from interval '-1 2:03:04'), extract(epoch from '-1 2:03:04'::interval);
+    extract    |    extract    
+---------------+---------------
+ -79016.000000 | -79016.000000
+(1 row)
+
+insert into t(a) values ('-1 2:03:04');
+INSERT 0 1
+select extract(epoch from a) from t;
+    extract    
+---------------
+ -93784.000000
+ -79016.000000
+(2 rows)
+
+select count(*) from t where a = '-1 2:03:04';
+ count 
+-------
+     1
+(1 row)
+
+set intervalstyle = sql_standard;
+SET
+insert into t(a) values ('-1 2:03:04');
+INSERT 0 1
+select extract(epoch from a) from t;
+    extract    
+---------------
+ -93784.000000
+ -79016.000000
+ -93784.000000
+(3 rows)
+
+select count(*) from t where a = '-1 2:03:04';
+ count 
+-------
+     2
+(1 row)
+
+execute q;
+ count 
+-------
+     2
+(1 row)
+
+insert into t(n,ts) values (1,'now');
+INSERT 0 1
+select pg_sleep(0.1);
+ pg_sleep 
+----------
+ 
+(1 row)
+
+insert into t(n,ts) values (1,'now');
+INSERT 0 1
+select count(distinct ts) from t where n = 1;
+ count 
+-------
+     2
+(1 row)
+
+select 'now'::timestamp > (select max(ts) from t);
+ ?column? 
+----------
+ t
+(1 row)
+
+set datestyle = 'ISO, DMY';
+SET
+prepare d as insert into t(n,ts) values (3,'02/03/2020') returning ts;
+PREPARE
+set datestyle = 'ISO, MDY';
+SET
+execute d;
+         ts          
+---------------------
+ 2020-03-02 00:00:00
+(1 row)
+
+INSERT 0 1
+insert into t(n,ts) values (3,'02/03/2020') returning ts;
+         ts          
+---------------------
+ 2020-02-03 00:00:00
+(1 row)
+
+INSERT 0 1
+create table tn(ts timestamp, k int);
+CREATE TABLE
+create table c(x timestamp);
+CREATE TABLE
+prepare ni as insert into tn(ts) values ('now');
+PREPARE
+prepare nu as update tn set ts = 'now' where k = 5;
+PREPARE
+prepare nd as delete from tn where ts < 'now' and k = 6;
+PREPARE
+insert into c values (clock_timestamp());
+INSERT 0 1
+select pg_sleep(0.1);
+ pg_sleep 
+----------
+ 
+(1 row)
+
+execute ni;
+INSERT 0 1
+select ts < x from tn, c;
+ ?column? 
+----------
+ t
+(1 row)
+
+insert into tn values ('2001-01-01', 5), (clock_timestamp(), 6);
+INSERT 0 2
+execute nu;
+UPDATE 1
+execute nd;
+DELETE 0
+select ts < x, k from tn, c;
+ ?column? | k 
+----------+---
+ t        |  
+ f        | 6
+ t        | 5
+(3 rows)
+
+create view nv as select 'now'::timestamp x, 'today'::date d;
+CREATE VIEW
+select pg_sleep(0.01);
+ pg_sleep 
+----------
+ 
+(1 row)
+
+select x < clock_timestamp()::timestamp - interval '5 ms' from nv;
+ ?column? 
+----------
+ t
+(1 row)
+
+-- Statements inside functions read literals under the session's settings.
+reset all; set timezone = 'America/Los_Angeles'; set datestyle = 'SQL, DMY'; set intervalstyle = sql_standard;
+RESET
+SET
+SET
+SET
+create table z(id serial, tz timestamptz default '2006-08-01 12:00', d date default '02/03/2020', i interval);
+CREATE TABLE
+create function f() returns void language plpgsql as $$ begin insert into z(tz,d,i) values ('02/03/2006 12:34','01/02/2020','-1 2:03'); update z set tz = '03/04/2007 1:00' where d = '02/03/2020'; execute 'insert into z(tz,i) values (''05/06/2008 7:00'', ''-1 1:00'')'; end $$;
+CREATE FUNCTION
+create function g() returns void language sql as $$ insert into z(tz,d,i) values ('02/03/2016 12:34','01/02/2020','-1 2:03') $$;
+CREATE FUNCTION
+create table src(a int); create function tf() returns trigger language plpgsql as $$ begin insert into z(tz,d,i) values ('02/03/2018 12:34','01/02/2020','-1 2:03'); return new; end $$;
+CREATE TABLE
+CREATE FUNCTION
+create trigger t after insert on src for each row execute function tf();
+CREATE TRIGGER
+insert into z default values; insert into z(d) values ('04/05/2020');
+INSERT 0 1
+INSERT 0 1
+select f(); select g(); insert into src values (1);
+ f 
+---
+ 
+(1 row)
+
+ g 
+---
+ 
+(1 row)
+
+INSERT 0 1
+-- One text under other settings, in this and in another session.
+insert into z(tz, d, i) values ('02/03/2010 12:00', '02/03/2010', '-1 2:03');
+INSERT 0 1
+\set QUIET on
+\c -
+\set QUIET off
+set timezone = 'America/New_York';
+SET
+insert into z(tz, d, i) values ('02/03/2010 12:00', '02/03/2010', '-1 2:03');
+INSERT 0 1
+set timezone = 'Asia/Tokyo';
+SET
+insert into z(tz, d, i) values ('02/03/2010 12:00', '02/03/2010', '-1 2:03');
+INSERT 0 1
+set timezone = 'UTC'; select * from z order by id;
+SET
+ id |           tz           |     d      |         i         
+----+------------------------+------------+-------------------
+  1 | 2007-04-03 08:00:00+00 | 2020-03-02 | 
+  2 | 2006-08-01 19:00:00+00 | 2020-05-04 | 
+  3 | 2006-03-02 20:34:00+00 | 2020-02-01 | -1 days -02:03:00
+  4 | 2008-06-05 14:00:00+00 | 2020-03-02 | -1 days -01:00:00
+  5 | 2016-03-02 20:34:00+00 | 2020-02-01 | -1 days -02:03:00
+  6 | 2018-03-02 20:34:00+00 | 2020-02-01 | -1 days -02:03:00
+  7 | 2010-03-02 20:00:00+00 | 2010-03-02 | -1 days -02:03:00
+  8 | 2010-02-03 17:00:00+00 | 2010-02-03 | -1 days +02:03:00
+  9 | 2010-02-03 03:00:00+00 | 2010-02-03 | -1 days +02:03:00
+(9 rows)
+

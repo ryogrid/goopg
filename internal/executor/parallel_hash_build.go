@@ -26,7 +26,6 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
-	"time"
 
 	"github.com/goopg/goopg/internal/utils/mmgr"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -107,6 +106,9 @@ func (o *joinOp) captureSharedBuild(probeIsLeft bool) (*sharedHashBuild, error) 
 		buildRowsCounted:  o.buildRowsCounted,
 	}
 	if o.batches != nil {
+		if err := o.batches.joinBatches(o); err != nil {
+			return nil, err
+		}
 		d, err := o.batches.freezeForSharing()
 		if err != nil {
 			return nil, err
@@ -276,78 +278,6 @@ func prebuildSharedHashJoins(ctx *Context, plan optimizer.Node, buildChild func(
 	return out, nil
 }
 
-// collectShareableJoins finds the hash joins in a tree whose build side can be
-// shared.
-//
-// The walk descends the PROBE side only. A hash join nested on another join's
-// build side is built as part of that build, serially, and must not be
-// pre-built separately — doing so would run its build twice.
-func collectShareableJoins(op Operator, out *[]*joinOp) {
-	switch x := op.(type) {
-	case *joinOp:
-		// R95 (plan-parity-fix-take2): descend the outer (left) of an
-		// approved nested loop — ordinary (R94) or lateral probe — so
-		// hashes below it are leader-prebuilt exactly as standalone
-		// hashes are. Without this, `HasShareableHashJoin` (which does
-		// descend) promises a prebuild the collection never performs,
-		// and every worker builds a PARTIAL hash table from its scan
-		// partition — silently dropped matches. The probe/lateral inner
-		// itself is never descended: it is re-opened per outer row, not
-		// prebuilt.
-		if x.plan != nil && x.plan.Algo == optimizer.JoinAlgoNestedLoop {
-			if ordinaryInnerNestedLoopPartial(x.plan) || lateralProbeJoinPartial(x.plan, x.right) {
-				collectShareableJoins(x.left, out)
-			}
-			return
-		}
-		if x.plan == nil || x.plan.Algo != optimizer.JoinAlgoHash || x.plan.Lateral {
-			return
-		}
-		// M0146-0002: a Parallel Hash join is built by the participants
-		// behind a barrier, never prebuilt — the plan-side twin
-		// (HasShareableHashJoin) skips it the same way. Its probe side is
-		// still walked: hash joins below it are prebuilt as usual.
-		if !x.plan.ParallelHash {
-			*out = append(*out, x)
-		}
-		if probeSideIsLeft(x.plan) {
-			collectShareableJoins(x.left, out)
-		} else {
-			collectShareableJoins(x.right, out)
-		}
-	case *filterOp:
-		collectShareableJoins(x.child, out)
-	case *projectOp:
-		collectShareableJoins(x.child, out)
-	case *sortOp:
-		collectShareableJoins(x.child, out)
-	case *incrementalSortOp:
-		collectShareableJoins(x.child, out)
-	case *aggregateOp:
-		collectShareableJoins(x.child, out)
-	case *instrumentedOp:
-		collectShareableJoins(x.inner, out)
-	case *nestedLoopIndexJoinOp:
-		// M0142-0005a: mirror of HasShareableHashJoin's fused-NLI arm —
-		// hashes under the outer of an approved NLI are leader-prebuilt.
-		// The probe inner is never descended (re-opened per outer row,
-		// not prebuilt); a non-approved shape collects nothing, matching
-		// the plan-side promise of false.
-		if optimizer.NestedLoopIndexJoinIsPartialCapable(x.plan) {
-			collectShareableJoins(x.outer, out)
-		}
-		return
-	case *setOp:
-		// M0140-0006c-2: a partial SetOp streams BOTH branches to
-		// completion, so a hash join driving either branch needs its
-		// build side leader-prebuilt exactly like a top-level partial
-		// join does. Descend both sides — unlike the join arm's
-		// probe-side-only rule, a SetOp has no build side to exclude.
-		collectShareableJoins(x.left, out)
-		collectShareableJoins(x.right, out)
-	}
-}
-
 // ── M0129-S4.1: cooperative parallel hash build ──────────────────────────
 //
 // Design: docs/design/parallel-query/13-cooperative-parallel-hash-build.md.
@@ -357,6 +287,7 @@ func collectShareableJoins(op Operator, out *[]*joinOp) {
 // EXACT same buildLoopRight/buildLoopLeft code the serial build uses — the
 // only difference is the row source (channel vs. child operator tree).
 type channelSource struct {
+	ctx    *Context
 	ch     <-chan coopBatch
 	schema optimizer.Schema
 	batch  []Row
@@ -380,13 +311,10 @@ type coopBatch struct {
 	cells []Datum
 }
 
-func (s *channelSource) Open(_ *Context) error { return nil }
-func (s *channelSource) Close() error {
-	// Drain remaining batches so producers don't block on send.
-	for range s.ch {
-	}
-	return nil
-}
+func (s *channelSource) Open(ctx *Context) error { s.ctx = ctx; return nil }
+
+// Close leaves the producers to the group's Shutdown.
+func (s *channelSource) Close() error { return nil }
 func (s *channelSource) Schema() optimizer.Schema { return s.schema }
 
 func (s *channelSource) Next() (TupleSlot, error) {
@@ -398,7 +326,10 @@ func (s *channelSource) Next() (TupleSlot, error) {
 			}
 		}
 		s.cells = nil
-		b, ok := <-s.ch
+		b, ok, err := receiveRow(s.ctx, s.ch)
+		if err != nil {
+			return nil, err
+		}
 		if !ok {
 			return nil, EOF
 		}
@@ -501,7 +432,11 @@ func coopDrivingScan(node optimizer.Node) *optimizer.SeqScan {
 		case *optimizer.Project:
 			node = n.Child
 		case *optimizer.Join:
-			if n.Algo != optimizer.JoinAlgoHash || n.Lateral {
+			// No producer knows what the others matched: a join that emits the
+			// rows of its hashed side by themselves (RIGHT, FULL, right semi and
+			// anti, LEFT with the left side hashed) would return them once for
+			// each producer.
+			if n.ParallelHash || !optimizer.HashJoinIsPartialCapable(n) {
 				return nil
 			}
 			if probeSideIsLeft(n) {
@@ -722,6 +657,9 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 	if nestedScope != nil {
 		// The nested builds ran once, in the leader (M0122-0021 slice 4).
 		foldCoopBuildStats(ctx.explainScope, []nodeStatsTable{nestedScope.table})
+		for node, st := range nestedScope.table {
+			scopeStats(node, ctx.explainScope).addUsage(st)
+		}
 	}
 	defer func() {
 		for _, sb := range nested {
@@ -772,6 +710,11 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 		siteTables = make([]nodeStatsTable, maxProducers)
 	}
 
+	var produced nodeStats
+	if mainScope != nil {
+		produced.startUsage(ctx.Pool, nil)
+	}
+
 	// Launch producers.
 	for i := 0; i < maxProducers; i++ {
 		wctx := workerCtxs[i]
@@ -806,6 +749,7 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 			// copy takes the scan's own deform prefix — the cells past it are
 			// the borrowed row's stale tail, which no consumer reads and the
 			// clone left NULL; behind a Project it takes every output column.
+			// The junk columns behind the table's are not a part of the tail.
 			scanRoot, bareScan := coopBorrowScan(tree)
 			if scanRoot != nil {
 				markScanBorrowChain(tree)
@@ -817,7 +761,7 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 			defer tree.Close()
 
 			var b coopBatch
-			w, cb := -1, 0
+			w, cb, junk := -1, 0, 0
 			for {
 				slot, err := tree.Next()
 				if err == EOF {
@@ -828,9 +772,10 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 				}
 				if w < 0 {
 					w = slot.Width()
-					cb = w
+					cb, junk = w, w
 					if bareScan {
 						cb = seqScanSurvivorWidth(scanRoot.deformBound, w)
+						junk = max(cb, len(scanRoot.cols))
 					}
 				}
 				if b.rows == nil {
@@ -843,6 +788,9 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 					k := len(b.rows) * w
 					dst := b.cells[k : k+w : k+w]
 					for i := 0; i < cb; i++ {
+						dst[i] = slot.Get(i).MaterializeArena()
+					}
+					for i := junk; i < w; i++ {
 						dst[i] = slot.Get(i).MaterializeArena()
 					}
 					b.rows = append(b.rows, dst)
@@ -879,7 +827,7 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 	source := &channelSource{ch: ch, schema: buildSchema, free: free}
 
 	// Run the SAME build loop as the serial path, but from the channel.
-	buildStart := time.Now()
+	buildStart := startHashBuild()
 	var loopErr error
 	var probeIsLeft bool
 	if buildLeft {
@@ -910,24 +858,14 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 		probeIsLeft = true
 	}
 
-	// Cleanup: same discipline as gatherOp.Close — cancel before draining
-	// so no producer is stuck on send, then drain, then join.
-	//
-	// In the normal path (loopErr == nil) the channel is already closed by
-	// the closer goroutine, so the drain is instant. In the error path the
-	// channel may still be open; Cancel unblocks producers, they exit, the
-	// closer closes the channel, and the drain completes.
-	group.Cancel()
-	for range ch {
-	}
 	// A producer that fails mid-stream must fail the build, not truncate
 	// it: the channelSource sees a closed channel either way, so without
 	// this the hash table is built from a partial row set and the join
 	// silently drops matches — the exact wrong-results signature TPC-H Q20
 	// showed (85-99 of 101 suppliers, plan stable, worker-count dependent).
 	// On the loopErr path a producer error is a CONSEQUENCE of the build's
-	// own failure (Cancel unblocks senders), so the first error wins.
-	if werr := group.Wait(); werr != nil && loopErr == nil {
+	// own failure (Shutdown unblocks senders), so the first error wins.
+	if werr := group.Shutdown(); werr != nil && loopErr == nil {
 		loopErr = werr
 	}
 
@@ -937,6 +875,12 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 		arenas[i].Release()
 	}
 	foldCoopBuildStats(mainScope, siteTables)
+	if mainScope != nil {
+		produced.stopUsage(ctx.Pool, nil)
+		// The consumer wrote the temporary blocks, for the Hash node.
+		produced.tempRead, produced.tempWritten = 0, 0
+		addCoopBuildUsage(mainScope, buildPlan, produced)
+	}
 
 	if loopErr != nil {
 		o.releaseBatches()
@@ -951,6 +895,31 @@ func (o *joinOp) parallelBuildLazyHashTable(ctx *Context, buildLeft bool) (bool,
 	}
 	o.recordBuildTime(ctx, buildStart)
 	return probeIsLeft, nil
+}
+
+// addCoopBuildUsage gives the blocks that all producers of a cooperative build used to
+// the nodes from the scan up, whose own counts overlap: the counters are the pool's.
+// A join on the way has those of its hashed side, too. It returns the sum.
+func addCoopBuildUsage(scope *instrumenter, node optimizer.Node, produced nodeStats) nodeStats {
+	switch n := node.(type) {
+	case *optimizer.Filter:
+		produced = addCoopBuildUsage(scope, n.Child, produced)
+	case *optimizer.Project:
+		produced = addCoopBuildUsage(scope, n.Child, produced)
+	case *optimizer.Join:
+		probe, build := n.Left, n.Right
+		if !probeSideIsLeft(n) {
+			probe, build = build, probe
+		}
+		produced = addCoopBuildUsage(scope, probe, produced)
+		if s := hashInputStats(build, scope.table); s != nil {
+			produced.addUsage(s)
+		}
+	}
+	if s := scope.table[node]; s != nil {
+		s.addUsage(&produced)
+	}
+	return produced
 }
 
 // coopBatchCells returns a block of n cells for a producer batch of rows of
@@ -1021,7 +990,7 @@ func foldCoopBuildStats(scope *instrumenter, sites []nodeStatsTable) {
 		return
 	}
 	type agg struct {
-		rows, filtered, joinFiltered, probeFiltered, heap int64
+		rows, filtered, joinFiltered, probeFiltered, heap, searches int64
 		exactPages, lossyPages, recheck                   int64
 		startup, total                                    int64
 		looped                                            bool
@@ -1042,6 +1011,7 @@ func foldCoopBuildStats(scope *instrumenter, sites []nodeStatsTable) {
 			a.joinFiltered += st.joinFilterRejected
 			a.probeFiltered += st.probeFilterRejected
 			a.heap += st.heapFetches
+			a.searches += st.indexSearches
 			a.exactPages += st.exactPages
 			a.lossyPages += st.lossyPages
 			a.recheck += st.recheckRejected
@@ -1063,6 +1033,7 @@ func foldCoopBuildStats(scope *instrumenter, sites []nodeStatsTable) {
 		s.joinFilterRejected += a.joinFiltered
 		s.probeFilterRejected += a.probeFiltered
 		s.heapFetches += a.heap
+		s.indexSearches += a.searches
 		s.exactPages += a.exactPages
 		s.lossyPages += a.lossyPages
 		s.recheckRejected += a.recheck

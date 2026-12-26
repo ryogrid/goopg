@@ -1,0 +1,102 @@
+-- The rows of pg_depend for types, by which pg_dump orders its objects.
+create schema d;
+CREATE SCHEMA
+create domain zipcode as text;
+CREATE DOMAIN
+create domain d.dom as zipcode;
+CREATE DOMAIN
+create type zcolor as enum ('a');
+CREATE TYPE
+create type zcomp as (x int);
+CREATE TYPE
+create type zr as range (subtype = int4);
+CREATE TYPE
+create type acomp as (a zipcode[], b zcolor[], c zcomp[], d zr[], e zipcode, f zcolor, g zcomp, h zr, i int[], j d.dom);
+CREATE TYPE
+create domain adom as zipcode[];
+CREATE DOMAIN
+create domain adom2 as zcolor[];
+CREATE DOMAIN
+create table atab (a zipcode[], b zcolor[], c zcomp[], d zr[], e acomp[], f d.dom, g int);
+CREATE TABLE
+create view av as select a, g from atab;
+CREATE VIEW
+create function af(zipcode[], zcolor[], zcomp[], atab, int, out d.dom, out zr[]) language sql as 'select null::d.dom, null::zr[]';
+CREATE FUNCTION
+create function af2(zcolor) returns setof atab language sql as 'select * from atab';
+CREATE FUNCTION
+create function af3(int, zcomp) returns int language sql as 'select 1';
+CREATE FUNCTION
+create type bt;
+CREATE TYPE
+create function zcast(zcomp) returns zcolor language sql as $$select 'a'::zcolor$$;
+CREATE FUNCTION
+create cast (zcomp as zcolor) with function zcast(zcomp);
+CREATE CAST
+set client_min_messages = warning;
+SET
+create function btin(cstring) returns bt language internal immutable strict as 'textin';
+CREATE FUNCTION
+create function btout(bt) returns cstring language internal immutable strict as 'textout';
+CREATE FUNCTION
+create type bt (input = btin, output = btout);
+CREATE TYPE
+select o, r, deptype from (select pg_describe_object(classid, objid, objsubid) o, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype
+  from pg_depend where classid in (1247, 1259, 1255, 2605) and refclassid in (1247, 1255) and objid >= 16384) x
+  where o !~ '^(function|cast from) zr|pg_toast' order by o collate "C", r collate "C", deptype;
+                          o                           |           r            | deptype 
+------------------------------------------------------+------------------------+---------
+ cast from zcomp to zcolor                            | function zcast(zcomp)  | n
+ cast from zcomp to zcolor                            | type zcolor            | n
+ cast from zcomp to zcolor                            | type zcomp             | n
+ column a of composite type acomp                     | type zipcode[]         | n
+ column a of table atab                               | type zipcode[]         | n
+ column a of view av                                  | type zipcode[]         | n
+ column b of composite type acomp                     | type zcolor[]          | n
+ column b of table atab                               | type zcolor[]          | n
+ column c of composite type acomp                     | type zcomp[]           | n
+ column c of table atab                               | type zcomp[]           | n
+ column d of composite type acomp                     | type zr[]              | n
+ column d of table atab                               | type zr[]              | n
+ column e of composite type acomp                     | type zipcode           | n
+ column e of table atab                               | type acomp[]           | n
+ column f of composite type acomp                     | type zcolor            | n
+ column f of table atab                               | type d.dom             | n
+ column g of composite type acomp                     | type zcomp             | n
+ column h of composite type acomp                     | type zr                | n
+ column j of composite type acomp                     | type d.dom             | n
+ composite type acomp                                 | type acomp             | i
+ composite type zcomp                                 | type zcomp             | i
+ function af(zipcode[],zcolor[],zcomp[],atab,integer) | type atab              | n
+ function af(zipcode[],zcolor[],zcomp[],atab,integer) | type d.dom             | n
+ function af(zipcode[],zcolor[],zcomp[],atab,integer) | type zcolor[]          | n
+ function af(zipcode[],zcolor[],zcomp[],atab,integer) | type zcomp[]           | n
+ function af(zipcode[],zcolor[],zcomp[],atab,integer) | type zipcode[]         | n
+ function af(zipcode[],zcolor[],zcomp[],atab,integer) | type zr[]              | n
+ function af2(zcolor)                                 | type atab              | n
+ function af2(zcolor)                                 | type zcolor            | n
+ function af3(integer,zcomp)                          | type zcomp             | n
+ function btin(cstring)                               | type bt                | n
+ function btout(bt)                                   | type bt                | n
+ function zcast(zcomp)                                | type zcolor            | n
+ function zcast(zcomp)                                | type zcomp             | n
+ type acomp[]                                         | type acomp             | i
+ type adom                                            | type zipcode[]         | n
+ type adom2                                           | type zcolor[]          | n
+ type adom2[]                                         | type adom2             | i
+ type adom[]                                          | type adom              | i
+ type atab[]                                          | type atab              | i
+ type av[]                                            | type av                | i
+ type bt                                              | function btin(cstring) | n
+ type bt                                              | function btout(bt)     | n
+ type bt[]                                            | type bt                | i
+ type d.dom                                           | type zipcode           | n
+ type d.dom[]                                         | type d.dom             | i
+ type zcolor[]                                        | type zcolor            | i
+ type zcomp[]                                         | type zcomp             | i
+ type zipcode[]                                       | type zipcode           | i
+ type zr[]                                            | type zr                | i
+ type zr_multirange                                   | type zr                | i
+ type zr_multirange[]                                 | type zr_multirange     | i
+(52 rows)
+

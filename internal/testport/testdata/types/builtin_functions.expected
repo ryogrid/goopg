@@ -1,0 +1,198 @@
+-- built-in functions called by their OID: inet, point, jsonb, OVERLAPS, make_interval
+set timezone = 'UTC';
+SET
+select int4eq(1,2), btint4cmp(1,2), texteq('a','a'), int4pl(1,2), text_lt('a','b'), numeric_add(1.5,2), timestamp_pl_interval('2020-01-01','1 day'), int4_numeric(5);
+ERROR:  function int4_numeric(integer) does not exist
+LINE 1: ...,2), timestamp_pl_interval('2020-01-01','1 day'), int4_numer...
+                                                             ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select date_eq('2020-01-01','2020-01-01'), booleq(true,false), int8um(5::int8), textcat('a','b'), float8mul(2,3), interval_mul('1 day',2);
+ date_eq | booleq | int8um | textcat | float8mul | interval_mul 
+---------+--------+--------+---------+-----------+--------------
+ t       | f      |     -5 | ab      |         6 | 2 days
+(1 row)
+
+select make_interval(1,2), make_interval(days => 3, hours => 4), make_interval(secs => 1.5);
+ make_interval |  make_interval  | make_interval 
+---------------+-----------------+---------------
+ 1 year 2 mons | 3 days 04:00:00 | 00:00:01.5
+(1 row)
+
+select (date '2020-01-01', date '2020-01-05') overlaps (date '2020-01-04', date '2020-01-06');
+ overlaps 
+----------
+ t
+(1 row)
+
+select (time '10:00', interval '1 hour') overlaps (time '10:30', interval '1 hour');
+ overlaps 
+----------
+ t
+(1 row)
+
+select (timestamp '2020-01-01', interval '1 hour') overlaps (timestamp '2020-01-01 01:00', timestamp '2020-01-02'), overlaps(time '10:00', time '11:00', time '10:30', time '12:00');
+ overlaps | overlaps 
+----------+----------
+ f        | t
+(1 row)
+
+select (timestamptz '2020-01-01', null) overlaps (timestamptz '2020-01-01 01:00', timestamptz '2020-01-02');
+ overlaps 
+----------
+ 
+(1 row)
+
+select (1,2,3) overlaps (1,2); select (1,2) overlaps (1,2,3);
+ERROR:  wrong number of parameters on left side of OVERLAPS expression
+LINE 1: select (1,2,3) overlaps (1,2);
+               ^
+ERROR:  wrong number of parameters on right side of OVERLAPS expression
+LINE 1: select (1,2) overlaps (1,2,3);
+                              ^
+select jsonb_typeof('{"a":1}'), json_typeof('[1]'), jsonb_typeof('null'), jsonb_typeof('1'), jsonb_typeof('"x"'), jsonb_typeof('true'), json_typeof(null);
+ jsonb_typeof | json_typeof | jsonb_typeof | jsonb_typeof | jsonb_typeof | jsonb_typeof | json_typeof 
+--------------+-------------+--------------+--------------+--------------+--------------+-------------
+ object       | array       | null         | number       | string       | boolean      | 
+(1 row)
+
+select host(inet '1.2.3.4/24'), text(inet '1.2.3.4'), abbrev(cidr '10.1.0.0/16'), abbrev(inet '10.1.0.0/16'), family(inet '::1'), masklen(inet '1.2.3.4/24'), netmask(inet '1.2.3.4/24'), network(inet '1.2.3.4/24'), broadcast(inet '1.2.3.4/24'), hostmask(inet '1.2.3.4/24'), set_masklen(inet '1.2.3.4/24', 16), set_masklen(cidr '1.2.3.0/24', 16), inet_same_family('1.2.3.4','::1'), inet_merge('1.2.3.4','1.2.9.4');
+  host   |    text    | abbrev  |   abbrev    | family | masklen |    netmask    |  network   |  broadcast   | hostmask  | set_masklen | set_masklen | inet_same_family | inet_merge 
+---------+------------+---------+-------------+--------+---------+---------------+------------+--------------+-----------+-------------+-------------+------------------+------------
+ 1.2.3.4 | 1.2.3.4/32 | 10.1/16 | 10.1.0.0/16 |      6 |      24 | 255.255.255.0 | 1.2.3.0/24 | 1.2.3.255/24 | 0.0.0.255 | 1.2.3.4/16  | 1.2.0.0/16  | f                | 1.2.0.0/20
+(1 row)
+
+select inet '1.2.3.4' && inet '1.2.3.0/24', inet '1.2.3.4' << inet '1.2.3.0/24', inet '1.2.3.0/24' >>= inet '1.2.3.4', inet '1.2.3.4' + 5, inet '1.2.3.9' - inet '1.2.3.4', ~ inet '1.2.3.4', inet '1.2.3.4' & inet '255.0.0.0', inet '1.2.3.4' | inet '0.0.0.255', inet '1.2.3.4' - 3;
+ ?column? | ?column? | ?column? | ?column? | ?column? |    ?column?     | ?column? | ?column?  | ?column? 
+----------+----------+----------+----------+----------+-----------------+----------+-----------+----------
+ t        | t        | t        | 1.2.3.9  |        5 | 254.253.252.251 | 1.0.0.0  | 1.2.3.255 | 1.2.3.1
+(1 row)
+
+select point '(1,2)' ~= point '(1,2)', point '(1,2)' <-> point '(4,6)', point '(1,1)' <@ box '((0,0),(2,2))', point '(1,2)' + point '(1,1)', point '(1,2)' << point '(3,3)', box '((0,0),(2,2))' && box '((1,1),(3,3))', circle '<(0,0),1>' @> point '(0,0)';
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+----------
+ t        |        5 | t        | (2,3)    | t        | t        | t
+(1 row)
+
+select point '(1,2)' = point '(1,2)';
+ERROR:  operator does not exist: point = point
+LINE 1: select point '(1,2)' = point '(1,2)';
+                             ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select '{"a":1,"b":[1,2]}'::jsonb ? 'a', '{"a":1}'::jsonb ?| array['b','a'], '{"a":1}'::jsonb ?& array['b','a'], '{"a":1}'::jsonb @> '{"a":1}', '{"a":1,"b":2}'::jsonb - 'a', '{"a":1}'::jsonb || '{"c":2}', '{"a":{"b":1}}'::jsonb #- '{a,b}', '{"a":1,"b":2}'::jsonb - array['a','b'], '[1,2,3]'::jsonb - 1;
+ ?column? | ?column? | ?column? | ?column? | ?column? |     ?column?     | ?column?  | ?column? | ?column? 
+----------+----------+----------+----------+----------+------------------+-----------+----------+----------
+ t        | t        | f        | t        | {"b": 2} | {"a": 1, "c": 2} | {"a": {}} | {}       | [1, 3]
+(1 row)
+
+\pset tuples_only on
+select 'ab  '::char(4) ~<~ 'ab b'::char(4), 'ab  '::char(4) ~>=~ 'ab'::char(4), 'ab  '::char(6) ~<~ 'ab'::char(3), 'a' ~<~ 'B', 'abc' ^@ 'ab', starts_with('abc','bc');
+ t        | t        | f        | f        | t        | f
+
+select time '10:00' + date '2020-01-02', timedate_pl(time '10:00', date '2020-01-02'), '0/10'::pg_lsn + 2, pg_lsn_pli('0/10',2), 2+'0/10'::pg_lsn, numeric_pl_pg_lsn(2,'0/10');
+ 2020-01-02 10:00:00 | 2020-01-02 10:00:00 | 0/12     | 0/12       | 0/12     | 0/12
+
+select '0/10'::pg_lsn + 2.5; select '1 day 02:00'::interval + '09:00+02'::timetz;
+ 0/13
+
+ 11:00:00+02
+
+select '6.5'::double precision * '3 hours'::interval, mul_d_interval('6.5'::double precision, '3 hours'::interval);
+ 19:30:00 | 19:30:00
+
+select box '(1,1),(0,0)' + point '(1,1)', box '(1,1),(0,0)' * point '(0,1)', path '[(0,0),(1,1)]' - point '(1,1)', circle '<(1,1),2>' / point '(0,2)', circle '<(1,1),2>' * point '(3,4)', point '(1,1)' / point '(0,0)';
+ERROR:  division by zero
+select point '(1e300,1e300)' * point '(1e300,1)';
+ERROR:  value out of range: overflow
+select '(1,2)'::point + '(1,1)', '{"a":1}'::jsonb - 'a', '[1,2]'::jsonb - 1, '[1,"a"]'::jsonb - 'a'; select '1'::jsonb - 'a'; select '{"a":1}'::jsonb - 1; select '[1]' #- '{x}';
+ (2,3)    | {}       | [1]      | [1]
+
+ERROR:  cannot delete from scalar
+ERROR:  cannot delete from object using integer index
+ERROR:  path element at position 1 is not an integer: "x"
+select '{"a":[1,{"b":2}]}'::jsonb #- '{a,-1,b}', '{"a":[1,{"b":2}]}'::jsonb #- '{a,x}'; select '{"a":[1,{"b":2}]}'::jsonb #- '{a,null}';select '{"a":[1,{"b":2}]}'::jsonb #- '{a, 1}', jsonb_delete_path('{"a":1}','{b}'), jsonb_delete('{"a":1}',variadic '{a}'), jsonb_delete('{"a":1,"b":2}','a','b');
+ERROR:  path element at position 2 is not an integer: "x"
+ERROR:  path element at position 2 is null
+ {"a": [1]} | {"a": 1}          | {"a": 1}     | {}
+
+select abbrev(cidr '10.0.0.0/9'), abbrev(cidr '::/0'), abbrev(cidr '0.0.0.0/0'), abbrev(cidr '2001:db8::/32'), abbrev(cidr '2001:db8:0:1::/64'), abbrev(cidr '::1/128'), abbrev(cidr '::ffff:1.2.3.0/120'), abbrev(cidr '::1.2.3.4/128'), abbrev(cidr '1::/20'), abbrev(cidr '2001:db8:0:0:1:0:0:0/80');
+ 10.0/9 | ::/0   | 0/0    | 2001:db8/32 | 2001:db8::1/64 | ::1/128 | ::ffff:1.2.3/120 | ::1.2.3.4/128 | 1::/20 | 2001:db8::1/80
+
+select broadcast(inet '2001:db8::1/64'), hostmask(inet '2001:db8::1/63'), netmask(inet '::/10'), inet '::1' - 5; select inet '::ffff' - inet '::1', inet '::1' - inet '::ffff', inet '255.255.255.255' - inet '0.0.0.0', inet '0.0.0.0' - inet '255.255.255.255'; select inet '::' - inet 'ffff::'; select set_masklen(inet '1.2.3.4', 40); select set_masklen(inet '1.2.3.4', -1), set_masklen(inet '1.2.3.4', -2); select inet '1.2.3.4' & '::1'; select 5 + inet '1.2.3.4'; select inet_merge('1.2.3.4','::1');
+ERROR:  result is out of range
+    65534 |   -65534 | 4294967295 | -4294967295
+
+ERROR:  result is out of range
+ERROR:  invalid mask length: 40
+ERROR:  invalid mask length: -2
+ERROR:  cannot AND inet values of different sizes
+ 1.2.3.9
+
+ERROR:  cannot merge addresses from different families
+select make_interval(years => 1000000000); select make_interval(secs => 'inf'); select make_interval(null), make_interval(1,2,3,4,5,6,7.8), make_interval(hours := 1); select make_interval(foo => 1); select make_interval(secs=>1e300);
+ERROR:  interval out of range
+ERROR:  interval out of range
+               | 1 year 2 mons 25 days 05:06:07.8 | 01:00:00
+
+ERROR:  function make_interval(foo => integer) does not exist
+LINE 1: select make_interval(foo => 1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  interval out of range
+create table t(ip inet, p point, j jsonb, d date, ts timestamp, c cidr); insert into t values ('1.2.3.4','(1,2)','{"a":1}','2020-01-01','2020-01-01 10:00','1.2.0.0/16');
+CREATE TABLE
+INSERT 0 1
+explain (verbose, costs off) select ip + 1, host(ip), p + p, j ? 'a', p <-> '(0,0)', (d,d) overlaps (d,d), (ts, interval '1 h') overlaps (ts,ts), ~ ip from t where ip << c and ip <<= '1.2.3.0/24' and j ? 'a' order by p <-> '(0,0)';
+ Sort
+   Output: ((ip + '1'::bigint)), (host(ip)), ((p + p)), ((j ? 'a'::text)), ((p <-> '(0,0)'::point)), (((d, d) OVERLAPS (d, d))), (((ts, (ts + '01:00:00'::interval)) OVERLAPS (ts, ts))), ((~ ip))
+   Sort Key: ((t.p <-> '(0,0)'::point))
+   ->  Seq Scan on public.t
+         Output: (ip + '1'::bigint), host(ip), (p + p), (j ? 'a'::text), (p <-> '(0,0)'::point), ((d, d) OVERLAPS (d, d)), ((ts, (ts + '01:00:00'::interval)) OVERLAPS (ts, ts)), (~ ip)
+         Filter: ((t.ip << (t.c)::inet) AND (t.ip <<= '1.2.3.0/24'::inet) AND (t.j ? 'a'::text))
+
+select ip = c, ip > c, c = '1.2/16', ip = '1.2.3.4' from t where ip << c;
+ f        | t        | t        | t
+
+create view v as select ip + 1 as a, (ts,ts) overlaps (ts,interval '1 h') as o, j ? 'a' as e, make_interval(days=>1) as i, date_eq(d,d) as q from t; \d+ v
+CREATE VIEW
+ a      | inet     |           |          |         | main    | 
+ o      | boolean  |           |          |         | plain   | 
+ e      | boolean  |           |          |         | plain   | 
+ i      | interval |           |          |         | plain   | 
+ q      | boolean  |           |          |         | plain   | 
+
+select * from v; create index on t (host(ip)); create index on t using gin (j); create index on t (date_eq(d,d)); \d t
+ 1.2.3.5 | t | t | 1 day | t
+
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+ ip     | inet                        |           |          | 
+ p      | point                       |           |          | 
+ j      | jsonb                       |           |          | 
+ d      | date                        |           |          | 
+ ts     | timestamp without time zone |           |          | 
+ c      | cidr                        |           |          | 
+
+select ip+1, ip-ip, host(ip), p+p, p<->p, j-'a', json_typeof('1'), family(ip), network(ip), to_number('1','9'), date_eq(d,d) from t \gdesc
+ ?column?    | inet
+ ?column?    | bigint
+ host        | text
+ ?column?    | point
+ ?column?    | double precision
+ ?column?    | jsonb
+ json_typeof | text
+ family      | integer
+ network     | cidr
+ to_number   | numeric
+ date_eq     | boolean
+
+prepare q as select $1 + inet '1.2.3.4', inet '1.2.3.4' - $2, $3 ? 'a'; execute q(1,'1.2.3.3','{"a":1}');
+PREPARE
+ 1.2.3.5  |        1 | t
+
+select jsonb_delete('{"a":1}', variadic '{a}'), jsonb_delete('{"a":1}', variadic '{a}'::text[]), jsonb_delete('{"a":1,"b":2}', 'a', 'b');
+ {"a": 1}     | {}           | {}
+
+select ip = c, ip > c, c = '1.2/16', ip = '1.2.3.4' from t where ip << c;
+ f        | t        | t        | t
+

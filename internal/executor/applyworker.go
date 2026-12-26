@@ -26,9 +26,11 @@
 package executor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -39,6 +41,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // ApplyWorker drives one subscription's apply loop. Construct
@@ -53,7 +56,14 @@ type ApplyWorker struct {
 	streams   map[storage.TransactionID][]spooledChange
 	// Parallel apply (applyworker_parallel.go, M0149-0063c): streaming =
 	// onParallelStart is SetParallelWorkerHook's function.
-	onParallelStart func() func()
+	onParallelStart func() (*ApplyProc, func())
+	// The worker's locks and waits (applyworker_locks.go). heldRels are the
+	// relations that the open transaction has locked, by OID.
+	proc     *ApplyProc
+	// tracksFlush: see SetFlushTracking.
+	tracksFlush bool
+	ctx      context.Context
+	heldRels map[uint32]lmgr.Mode
 	// parallel hands streamed transactions to paWorkers.
 	parallel  bool
 	setting   func(name string) (string, bool)
@@ -150,6 +160,9 @@ type applyRel struct {
 	// local DDL can change the other, which columnMapValid checks.
 	localIdx []int
 	claimed  []bool
+	close    func()
+	// newContext makes the context for receive functions that read the catalog.
+	newContext func() *Context
 }
 
 // NewApplyWorker wires an apply worker to local storage handles.
@@ -163,7 +176,7 @@ func NewApplyWorker(cat catalog.Catalog, pool *storage.Pool, txnMgr *transam.Man
 }
 
 // dbOid returns the subscription's own database oid so sequence-registry
-// calls (autoGenerateSerialValues, applyDefaultsForMissing's nextval())
+// calls (autoGenerateSerialValues, fillMissingDefaults's nextval())
 // resolve the subscribing database's own sequences instead of always
 // DefaultDBOid's — mirrors w.cat's SearchPathCatalog wrapping
 // (server.applyWorkerCatalog, M0122-0007 4d-ii-part-2b item 1). w.cat is
@@ -203,6 +216,46 @@ func (w *ApplyWorker) CheckSubscription() error {
 		return nil
 	}
 	return w.applyCheckOwnerSuperuser()
+}
+
+// SetFlushTracking says that the feedback to the publisher waits for the local
+// flush of a commit (LocalCommitLSN, LocalFlushLSN), so that the worker may
+// commit as the subscription's synchronous_commit says. Without it a commit
+// always waits for its flush.
+func (w *ApplyWorker) SetFlushTracking(on bool) { w.tracksFlush = on }
+
+// asyncCommit is whether subsynccommit, which PG's worker sets as its
+// synchronous_commit, is off, the default.
+func (w *ApplyWorker) asyncCommit() bool {
+	if !w.tracksFlush || w.proc == nil || w.proc.WAL == nil || w.pubsub == nil {
+		return false
+	}
+	sub, ok := w.pubsub.LookupSubscriptionByOID(w.subOID)
+	if !ok || sub == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(sub.SubSyncCommit())) {
+	case "off", "false", "no", "0":
+		return true
+	}
+	return false
+}
+
+// LocalCommitLSN is the end of the commit record of the last remote transaction
+// applied (XactLastCommitEnd).
+func (w *ApplyWorker) LocalCommitLSN() uint64 {
+	if w == nil || w.txnMgr == nil || w.subOID == 0 {
+		return 0
+	}
+	return w.txnMgr.ReplOriginLocalLSN(ReplOriginID(w.subOID))
+}
+
+// LocalFlushLSN is GetFlushRecPtr; without WAL nothing is ever pending.
+func (w *ApplyWorker) LocalFlushLSN() uint64 {
+	if w == nil || w.proc == nil || w.proc.WAL == nil {
+		return math.MaxUint64
+	}
+	return w.proc.WAL.FlushedLSN()
 }
 
 // SetStatHandle attaches a pg_stat_subscription handle to this
@@ -329,6 +382,7 @@ func (w *ApplyWorker) ApplyMessage(m *xlog.DecodedMessage) (uint64, error) {
 	default:
 		err = fmt.Errorf("applyworker: unsupported pgoutput kind %q", m.Kind)
 	}
+	err = w.stopped(err)
 	var ee *ExecError
 	if errors.As(err, &ee) && ee.Context == "" {
 		// apply_error_callback: the CONTEXT naming the remote transaction
@@ -355,9 +409,7 @@ func (w *ApplyWorker) applyBegin(m *xlog.DecodedMessage) error {
 		// Defensive: a B inside an open xact means the previous
 		// transaction was never finalised. Roll it back to keep
 		// state consistent before opening the new one.
-		_ = w.txnMgr.Rollback(w.currentTx)
-		w.inXact = false
-		w.leaderHandle.Store(0)
+		w.rollbackTx()
 	}
 	if err := w.applyCheckOwnerSuperuser(); err != nil {
 		return err
@@ -369,6 +421,7 @@ func (w *ApplyWorker) applyBegin(m *xlog.DecodedMessage) error {
 	w.currentTx = tx
 	w.leaderHandle.Store(uint64(tx.Handle))
 	w.inXact = true
+	w.reportState("active")
 	// replorigin_session_origin: the apply worker's transactions carry
 	// its subscription's replication origin into their commit
 	// timestamps (track_commit_timestamp), so a later change can tell a
@@ -396,7 +449,7 @@ func (w *ApplyWorker) applyRelation(m *xlog.DecodedMessage) error {
 	// empty in v0's pgoutput emit path; treat empty as "default
 	// schema" (LookupTable handles unqualified lookup itself).
 	local, _ := w.cat.LookupTable(parser.ObjectName{Schema: rel.Schema, Name: rel.Name})
-	w.relations[rel.OID] = &applyRel{remote: rel, local: local}
+	w.relations[rel.OID] = &applyRel{remote: rel, local: local, newContext: w.newContext}
 	return nil
 }
 
@@ -406,15 +459,23 @@ func (w *ApplyWorker) applyRelation(m *xlog.DecodedMessage) error {
 // so it looks the name up for every change (one map lookup). A table that
 // was dropped and re-created, or renamed, is then no longer written through
 // the old catalog entry, which lost the rows. columnMap checks the column
-// map the same way. PG also holds a table lock from here to the end of the
-// transaction; the apply worker takes none, so DDL running concurrently
-// with a change is not covered (M0149-0110). M0149-0080c.
-func (w *ApplyWorker) openRel(verb string, remoteOID uint32) (*applyRel, error) {
+// map the same way. M0149-0080c.
+//
+// The table is locked in mode to the end of the transaction. r.close releases
+// the lock early, for a relation that is not to be applied.
+func (w *ApplyWorker) openRel(verb string, remoteOID uint32, mode lmgr.Mode) (*applyRel, error) {
 	r, ok := w.relations[remoteOID]
 	if !ok {
 		return nil, fmt.Errorf("applyworker: %s for unknown rel_oid %d (no R message seen)", verb, remoteOID)
 	}
-	local, _ := w.cat.LookupTable(parser.ObjectName{Schema: r.remote.Schema, Name: r.remote.Name})
+	local, release, err := w.lockedRel(mode, func() *catalog.Table {
+		t, _ := w.cat.LookupTable(parser.ObjectName{Schema: r.remote.Schema, Name: r.remote.Name})
+		return t
+	})
+	if err != nil {
+		return nil, err
+	}
+	r.close = release
 	if local != r.local {
 		r.local, r.localIdx, r.claimed = local, nil, nil
 	}
@@ -439,7 +500,7 @@ func (w *ApplyWorker) shouldApplyChangesForRel(r *applyRel) bool {
 	}
 	// Resolve the local rel's OID from the catalog so the gate keys off
 	// the same identifier the tablesync transport used to seed the row.
-	localOID := w.cat.RelFileNode(r.local).RelOid
+	localOID := r.local.OID
 	sr, tracked := w.pubsub.LookupSubscriptionRel(w.subOID, localOID)
 	if !tracked {
 		return false
@@ -462,7 +523,7 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	if !w.inXact {
 		return errors.New("applyworker: INSERT outside transaction")
 	}
-	r, err := w.openRel("INSERT", m.RelOID)
+	r, err := w.openRel("INSERT", m.RelOID, lmgr.RowExclusiveLock)
 	if err != nil {
 		return err
 	}
@@ -474,6 +535,7 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	// the local table via the tablesync worker. State 'r'
 	// (ready) is the only state where streaming applies.
 	if !w.shouldApplyChangesForRel(r) {
+		r.close()
 		return nil
 	}
 	row, unchanged, missing, err := r.decodeTuple(m.NewTuple)
@@ -489,6 +551,17 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 				r.local.Name, i)
 		}
 	}
+	// writeHeapRow expects a Context carrying Pool / Tx. Build
+	// a minimal one — the apply worker doesn't have a session
+	// or planner state.
+	ctx := w.newContext()
+	// The conflict search (applyFindConflicts) reads under the apply
+	// transaction's snapshot.
+	if w.txnMgr != nil {
+		if snap, serr := w.txnMgr.SnapshotFor(w.currentTx); serr == nil {
+			ctx.Snap = snap
+		}
+	}
 	// Subscriber-extra columns (missing[i]=true): evaluate the column's
 	// DEFAULT clause so logical replication preserves CREATE TABLE
 	// DEFAULT semantics across schema-extended subscribers. Mirrors
@@ -497,28 +570,15 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	// stay NullDatum (matches PG's behaviour when NOT NULL is absent;
 	// a NOT NULL column without DEFAULT will fail the heap write).
 	// M0103-0007 rung 13 — see docs/design/0103-0036.
-	applyDefaultsForMissing(r.local.Columns, row, missing, w.dbOid())
-
-	// writeHeapRow expects a Context carrying Pool / Tx. Build
-	// a minimal one — the apply worker doesn't have a session
-	// or planner state.
-	ctx := NewContext()
-	ctx.Pool = w.pool
-	ctx.Catalog = w.cat
-	ctx.TxnMgr = w.txnMgr
-	ctx.Tx = w.currentTx
-	ctx.CurrentDatabaseOid = w.dbOid()
-	// The conflict search (applyFindConflicts) reads under the apply
-	// transaction's snapshot.
-	if w.txnMgr != nil {
-		if snap, serr := w.txnMgr.SnapshotFor(w.currentTx); serr == nil {
-			ctx.Snap = snap
-		}
+	if err := fillMissingDefaults(ctx, r.local, row, missing); err != nil {
+		return err
 	}
 	// A subscriber-only serial or identity column takes its sequence's
 	// next value, as slot_fill_defaults' nextval() default does in PG
 	// (goopg keeps that nextval out of DefaultExpr). M0149-0044a.
-	autoGenerateSerialValues(ctx, r.local.Name, r.local.Columns, row, missing)
+	if err := autoGenerateSerialValues(ctx, r.local, r.local.Columns, row, missing); err != nil {
+		return err
+	}
 
 	// apply_handle_tuple_routing: a partitioned local table takes the row
 	// into the leaf partition it routes to (ExecFindPartition), whose
@@ -526,11 +586,7 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	// M0149-0056b.
 	tgt := r.local
 	if len(r.local.PartitionKey) > 0 {
-		im, ok := underlyingInMemory(w.cat)
-		if !ok {
-			return fmt.Errorf("applyworker: INSERT into partitioned %q needs an in-memory catalog", r.local.Name)
-		}
-		leaf, rerr := routeToPartition(r.local, row, im, ctx)
+		leaf, rerr := w.routeAndLock(ctx, r.local, row)
 		if rerr != nil {
 			return rerr
 		}
@@ -558,7 +614,9 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	// ExecComputeStoredGenerated after the BEFORE ROW triggers: the
 	// subscriber computes its own generated columns (a published column
 	// never maps onto one — columnMap rejects that).
-	_ = computeGeneratedColumns(tgt.Columns, row)
+	if err := computeStoredGenerated(ctx, tgt, tgt.Columns, row); err != nil {
+		return err
+	}
 
 	rel := w.cat.RelFileNode(tgt)
 	// insert_exists / multiple_unique_conflicts (CheckAndReportConflict).
@@ -603,11 +661,8 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 // triggers fire (TriggerEnabled). M0149-0040c.
 func (w *ApplyWorker) triggerContext(ctx *Context) *Context {
 	ctx.CurrentDatabaseOid = w.dbOid()
-	ctx.GetSetting = func(name string) (string, bool) {
-		if strings.EqualFold(name, "session_replication_role") {
-			return "replica", true
-		}
-		return "", false
+	if w.proc == nil || w.proc.Settings == nil {
+		ctx.GetSetting = ApplySetting(w.setting)
 	}
 	return ctx
 }
@@ -622,7 +677,7 @@ func remoteUpdatedColumns(cols []catalog.Column, unchanged, missing []bool) map[
 		if (i < len(unchanged) && unchanged[i]) || (i < len(missing) && missing[i]) {
 			continue
 		}
-		out[strings.ToLower(c.Name)] = true
+		out[c.Name] = true
 	}
 	return out
 }
@@ -631,18 +686,19 @@ func (w *ApplyWorker) applyDelete(m *xlog.DecodedMessage) error {
 	if !w.inXact {
 		return errors.New("applyworker: DELETE outside transaction")
 	}
-	r, err := w.openRel("DELETE", m.RelOID)
+	r, err := w.openRel("DELETE", m.RelOID, lmgr.RowExclusiveLock)
 	if err != nil {
 		return err
 	}
 	if !w.shouldApplyChangesForRel(r) {
+		r.close()
 		return nil
 	}
 	// Empty old-tuple means we have no key to find the row — skip.
 	if len(m.OldTuple) == 0 {
 		return nil
 	}
-	keyRow, _, _, err := r.decodeTuple(m.OldTuple)
+	keyRow, err := r.decodeOldTuple(m.OldTuple)
 	if err != nil {
 		return fmt.Errorf("applyworker: decode delete old-tuple for %q: %w", r.local.Name, err)
 	}
@@ -693,11 +749,12 @@ func (w *ApplyWorker) applyUpdate(m *xlog.DecodedMessage) error {
 	if !w.inXact {
 		return errors.New("applyworker: UPDATE outside transaction")
 	}
-	r, err := w.openRel("UPDATE", m.RelOID)
+	r, err := w.openRel("UPDATE", m.RelOID, lmgr.RowExclusiveLock)
 	if err != nil {
 		return err
 	}
 	if !w.shouldApplyChangesForRel(r) {
+		r.close()
 		return nil
 	}
 	newRow, newUnchanged, newMissing, err := r.decodeTuple(m.NewTuple)
@@ -722,7 +779,7 @@ func (w *ApplyWorker) applyUpdate(m *xlog.DecodedMessage) error {
 		// become NullDatum wildcards in the key — those columns
 		// never exist on the publisher side so they can't
 		// participate in row-locator matching.
-		oldKeyRow, _, _, err = r.decodeTuple(m.OldTuple)
+		oldKeyRow, err = r.decodeOldTuple(m.OldTuple)
 		if err != nil {
 			return fmt.Errorf("applyworker: decode update old-tuple for %q: %w", r.local.Name, err)
 		}
@@ -841,9 +898,14 @@ func (w *ApplyWorker) applyTruncate(m *xlog.DecodedMessage) error {
 	if !w.inXact {
 		return errors.New("applyworker: TRUNCATE outside transaction")
 	}
-	ctx := w.applyContext()
+	im, _ := underlyingInMemory(w.cat)
+	dbOid := catalog.NamespaceDBOid(w.dbOid())
+	// Every relation is locked before the first is truncated, and before the
+	// snapshot that says which rows there are.
+	var named, targets []*catalog.Table
+	seen := map[uint32]bool{}
 	for _, oid := range m.TruncateRels {
-		r, err := w.openRel("TRUNCATE", oid)
+		r, err := w.openRel("TRUNCATE", oid, lmgr.AccessExclusiveLock)
 		if err != nil {
 			return err
 		}
@@ -853,28 +915,51 @@ func (w *ApplyWorker) applyTruncate(m *xlog.DecodedMessage) error {
 		// partitioned table has no storage of its own, so truncating only
 		// its relfilenode left every row in place. M0149-0061d.
 		if !w.shouldApplyChangesForRel(r) {
+			r.close()
 			continue
 		}
-		targets := []*catalog.Table{r.local}
-		if im, ok := underlyingInMemory(w.cat); ok && (r.local.PartitionMethod != "" || len(r.local.PartitionKey) > 0) {
-			for i := 0; i < len(targets); i++ {
-				targets = append(targets, im.PartitionChildren(targets[i].OID, catalog.NamespaceDBOid(w.dbOid()))...)
+		named = append(named, r.local)
+		tree := []*catalog.Table{r.local}
+		for i := 0; i < len(tree); i++ {
+			if t := tree[i]; !seen[t.OID] {
+				seen[t.OID] = true
+				targets = append(targets, t)
 			}
-		}
-		for _, t := range targets {
-			if t == nil {
+			if im == nil || tree[i].PartitionMethod == "" && len(tree[i].PartitionKey) == 0 {
 				continue
 			}
-			if err := truncateRelation(ctx, w.cat.RelFileNode(t)); err != nil {
-				return fmt.Errorf("applyworker: truncate %q: %w", t.Name, err)
+			for _, c := range im.PartitionChildren(tree[i].OID, dbOid) {
+				if c == nil {
+					continue
+				}
+				child, _, err := w.lockedRel(lmgr.AccessExclusiveLock, func() *catalog.Table {
+					t, _ := im.LookupTableByOID(c.OID, dbOid)
+					return t
+				})
+				if err != nil {
+					return err
+				}
+				if child != nil { // dropped during the wait
+					tree = append(tree, child)
+				}
 			}
 		}
-		// TRUNCATE_RESTART_SEQS (logicalrep_write_truncate's option bit
-		// 2): apply_handle_truncate passes restart_seqs to
-		// ExecuteTruncateGuts, which resets the table's owned sequences.
-		// M0149-0047.
-		if m.TruncateOption&truncateOptRestartSeqs != 0 {
-			restartTruncatedSequences(ctx, r.local, w.dbOid(), nil)
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	ctx := w.applyContext()
+	for _, t := range targets {
+		if err := truncateRelation(ctx, w.cat.RelFileNode(t)); err != nil {
+			return fmt.Errorf("applyworker: truncate %q: %w", t.Name, err)
+		}
+	}
+	// TRUNCATE_RESTART_SEQS (logicalrep_write_truncate's option bit 2):
+	// apply_handle_truncate passes restart_seqs to ExecuteTruncateGuts, which
+	// resets the tables' owned sequences. M0149-0047.
+	if m.TruncateOption&truncateOptRestartSeqs != 0 {
+		for _, t := range named {
+			restartTruncatedSequences(ctx, t, w.dbOid(), false)
 		}
 	}
 	return nil
@@ -891,11 +976,7 @@ const truncateOptRestartSeqs = 2
 // as InvalidTransactionID (0) — which would be invisible to future
 // readers because Xmax=0 means "no deleter".
 func (w *ApplyWorker) applyContext() *Context {
-	ctx := NewContext()
-	ctx.Pool = w.pool
-	ctx.Catalog = w.cat
-	ctx.TxnMgr = w.txnMgr
-	ctx.Tx = w.currentTx
+	ctx := w.newContext()
 	if err := ctx.MaterializeWriterXID(); err == nil && ctx.Tx.XID != w.currentTx.XID {
 		// Sync the newly materialized XID back to the apply worker's
 		// transaction so subsequent Commit calls use the right XID state.
@@ -928,7 +1009,9 @@ func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 	// The subscriber's generated columns are recomputed from the new row
 	// (ExecComputeStoredGenerated in ExecSimpleRelationUpdate), after any
 	// BEFORE ROW trigger has run.
-	_ = computeGeneratedColumns(cols, newRow)
+	if err := computeStoredGenerated(ctx, tbl, cols, newRow); err != nil {
+		return err
+	}
 	if found != nil {
 		if err := applyDeleteTuple(ctx, rel, found.ptr); err != nil {
 			return err
@@ -1067,14 +1150,36 @@ func rowMatchesKey(row, keyRow Row) bool {
 		if i >= len(row) {
 			return false
 		}
-		if k.IsNull() {
-			continue
-		}
-		if !applyDatumEqual(row[i], k) {
+		if !applyColumnMatches(row[i], k) {
 			return false
 		}
 	}
 	return true
+}
+
+// keyNull is a NULL that the row has to have too: that of a REPLICA IDENTITY FULL
+// old row. Other NULLs of a key row stand for columns that it does not have.
+var keyNull = Datum{Kind: KindNull, Int: 1}
+
+func applyColumnMatches(d, key Datum) bool {
+	if key.IsNull() {
+		return key.Int == 0 || d.IsNull()
+	}
+	return applyDatumEqual(d, key)
+}
+
+// decodeOldTuple is decodeTuple for an old row, by which the local row is found.
+func (r *applyRel) decodeOldTuple(tup []xlog.DecodedColumn) (Row, error) {
+	row, _, _, err := r.decodeTuple(tup)
+	if err != nil || r.remote.Replident != 'f' {
+		return row, err
+	}
+	for i, col := range tup {
+		if col.Status == 'n' {
+			row[r.localIdx[i]] = keyNull
+		}
+	}
+	return row, nil
 }
 
 // applyDatumEqual compares two Datums for equality by kind and value.
@@ -1096,8 +1201,11 @@ func applyDatumEqual(a, b Datum) bool {
 		return a.BoolValue() == b.BoolValue()
 	case KindString:
 		return a.StringValue() == b.StringValue()
+	case KindToastPointer:
+		return false
 	}
-	return false
+	c, err := compareDatum(a, b, 0)
+	return err == nil && c == 0
 }
 
 func (w *ApplyWorker) applyCommit(m *xlog.DecodedMessage) error {
@@ -1111,9 +1219,14 @@ func (w *ApplyWorker) applyCommit(m *xlog.DecodedMessage) error {
 		}
 		w.txnMgr.SetTxnOriginProgress(w.currentTx, remoteEnd, int64(m.CommitTime))
 		w.stopSkipping()
-		if err := w.txnMgr.Commit(w.currentTx); err != nil {
+		commit := w.txnMgr.Commit
+		if w.asyncCommit() {
+			commit = w.txnMgr.CommitAsync
+		}
+		if err := commit(w.currentTx); err != nil {
 			return fmt.Errorf("applyworker: commit (commit_lsn=%d): %w", m.CommitLSN, err)
 		}
+		w.releaseLocks()
 		w.inXact = false
 		w.leaderHandle.Store(0)
 		w.currentTx = transam.Transaction{}
@@ -1243,7 +1356,7 @@ func (r *applyRel) decodeTuple(tup []xlog.DecodedColumn) (Row, []bool, []bool, e
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return decodePgoutputTupleAsRowWith(localIdx, claimed, r.remote.Columns, r.local.Columns, tup)
+	return decodePgoutputTupleAsRowWith(r.newContext, localIdx, claimed, r.remote.Columns, r.local.Columns, tup)
 }
 
 // columnMapValid reports that the cached column map still describes the
@@ -1293,12 +1406,12 @@ func decodePgoutputTupleAsRow(remoteCols []xlog.DecodedAttr, localCols []catalog
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return decodePgoutputTupleAsRowWith(localIdx, claimed, remoteCols, localCols, tup)
+	return decodePgoutputTupleAsRowWith(nil, localIdx, claimed, remoteCols, localCols, tup)
 }
 
 // decodePgoutputTupleAsRowWith is decodePgoutputTupleAsRow over a PRE-RESOLVED
 // column map (review/260831 EC-3).
-func decodePgoutputTupleAsRowWith(localIdx []int, claimed []bool, remoteCols []xlog.DecodedAttr, localCols []catalog.Column, tup []xlog.DecodedColumn) (Row, []bool, []bool, error) {
+func decodePgoutputTupleAsRowWith(newContext func() *Context, localIdx []int, claimed []bool, remoteCols []xlog.DecodedAttr, localCols []catalog.Column, tup []xlog.DecodedColumn) (Row, []bool, []bool, error) {
 	if len(tup) != len(remoteCols) {
 		return nil, nil, nil, fmt.Errorf("tuple has %d cols, R message described %d", len(tup), len(remoteCols))
 	}
@@ -1319,6 +1432,7 @@ func decodePgoutputTupleAsRowWith(localIdx []int, claimed []bool, remoteCols []x
 			missing[j] = true
 		}
 	}
+	var ctx *Context
 	for i, col := range tup {
 		j := localIdx[i]
 		local := localCols[j]
@@ -1334,7 +1448,10 @@ func decodePgoutputTupleAsRowWith(localIdx []int, claimed []bool, remoteCols []x
 		case 'b':
 			// LOGICALREP_COLUMN_BINARY: the value in the type's binary send
 			// format, read with its receive function (slot_store_data).
-			d, err := copyBinaryToDatum(local.Type, col.Bytes)
+			if ctx == nil && newContext != nil && (local.DeclaredTypeName != "" || !receivedWithoutCatalog(local.Type)) {
+				ctx = newContext()
+			}
+			d, err := recvValue(ctx, columnDeclaredType(ctx, local), col.Bytes)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -1396,10 +1513,7 @@ func parsePgoutputText(t catalog.Type, data []byte) (Datum, error) {
 func (w *ApplyWorker) SafeRollback() {
 	w.ResetStreams()
 	if w.inXact {
-		_ = w.txnMgr.Rollback(w.currentTx)
-		w.inXact = false
-		w.leaderHandle.Store(0)
-		w.currentTx = transam.Transaction{}
+		w.rollbackTx()
 	}
 }
 
@@ -1443,7 +1557,7 @@ func BinaryInputUnavailable(cat catalog.Catalog, cols []catalog.Column, dbOid ui
 			continue
 		}
 		ct := im.LookupCompositeType(c.Type.Name, dbOid)
-		if ct == nil || len(ct.Fields) > 0 || ct.ReceiveFunc != "" {
+		if ct == nil || ct.Base == nil || ct.Base.Receive != 0 {
 			continue
 		}
 		name := ct.Name

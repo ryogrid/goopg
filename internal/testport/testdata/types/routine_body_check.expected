@@ -1,0 +1,291 @@
+-- CREATE FUNCTION, DO and CREATE RULE analyze the bodies; errors point into the statement.
+create table t(a int);
+CREATE TABLE
+create function f1() returns int language sql as $$ select 1; select nocol from t $$;
+ERROR:  column "nocol" does not exist
+LINE 1: ...) returns int language sql as $$ select 1; select nocol from...
+                                                             ^
+set check_function_bodies = off;
+SET
+create function f1() returns int language sql as $$ select 1; select nocol from t $$;
+CREATE FUNCTION
+create function f2() returns int language sql as $$ select 1/0 $$;
+CREATE FUNCTION
+create function f3(x int) returns int language sql as $$ select notab.x from t $$;
+CREATE FUNCTION
+create function f4() returns int language sql as $$ selec 1 $$;
+CREATE FUNCTION
+set check_function_bodies = on;
+SET
+select f1();
+ERROR:  column "nocol" does not exist
+LINE 1:  select 1; select nocol from t 
+                          ^
+QUERY:   select 1; select nocol from t 
+CONTEXT:  SQL function "f1" statement 2
+select f2();
+ERROR:  division by zero
+CONTEXT:  SQL function "f2" during inlining
+create function p1() returns int language plpgsql as $$
+begin
+  return nocol;
+end $$;
+CREATE FUNCTION
+select p1();
+ERROR:  column "nocol" does not exist
+LINE 1: nocol
+        ^
+QUERY:  nocol
+CONTEXT:  PL/pgSQL function p1() line 3 at RETURN
+create function p2() returns int language plpgsql as $$
+declare x int;
+begin
+  select nocol into x from t;
+  return x;
+end $$;
+CREATE FUNCTION
+select p2();
+ERROR:  column "nocol" does not exist
+LINE 1: select nocol        from t
+               ^
+QUERY:  select nocol        from t
+CONTEXT:  PL/pgSQL function p2() line 4 at SQL statement
+create function p3() returns int language plpgsql as $$
+declare x int := nofn(1);
+begin
+  x := x + 'a'::int;
+  return x;
+end $$;
+CREATE FUNCTION
+select p3();
+ERROR:  function nofn(integer) does not exist
+LINE 1: nofn(1)
+        ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  nofn(1)
+CONTEXT:  PL/pgSQL function p3() line 2 during statement block local variable initialization
+create function p4() returns int language plpgsql as $$
+declare x int;
+begin
+  x := 1 + nocol;
+  return x;
+end $$;
+CREATE FUNCTION
+select p4();
+ERROR:  column "nocol" does not exist
+LINE 1: x := 1 + nocol
+                 ^
+QUERY:  x := 1 + nocol
+CONTEXT:  PL/pgSQL function p4() line 4 at assignment
+create function p5() returns int language plpgsql as $$
+begin
+  if nocol > 1 then return 1; end if;
+  return 2;
+end $$;
+CREATE FUNCTION
+select p5();
+ERROR:  column "nocol" does not exist
+LINE 1: nocol > 1
+        ^
+QUERY:  nocol > 1
+CONTEXT:  PL/pgSQL function p5() line 3 at IF
+create function p6() returns int language plpgsql as $$
+begin
+  insert into t values ('x');
+  return 2;
+end $$;
+CREATE FUNCTION
+select p6();
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: insert into t values ('x')
+                              ^
+QUERY:  insert into t values ('x')
+CONTEXT:  PL/pgSQL function p6() line 3 at SQL statement
+create function p7() returns int language plpgsql as $$
+begin
+  perform nofn(1);
+  return 2;
+end $$;
+CREATE FUNCTION
+select p7();
+ERROR:  function nofn(integer) does not exist
+LINE 1: SELECT nofn(1)
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  SELECT nofn(1)
+CONTEXT:  PL/pgSQL function p7() line 3 at PERFORM
+create function p8() returns int language plpgsql as $$
+begin
+  execute 'select nocol from t';
+  return 2;
+end $$;
+CREATE FUNCTION
+select p8();
+ERROR:  column "nocol" does not exist
+LINE 1: select nocol from t
+               ^
+QUERY:  select nocol from t
+CONTEXT:  PL/pgSQL function p8() line 3 at EXECUTE
+create function p9() returns int language plpgsql as $$
+declare r record;
+begin
+  for r in select nocol from t loop null; end loop;
+  return 2;
+end $$;
+CREATE FUNCTION
+select p9();
+ERROR:  column "nocol" does not exist
+LINE 1: select nocol from t
+               ^
+QUERY:  select nocol from t
+CONTEXT:  PL/pgSQL function p9() line 4 at FOR over SELECT rows
+create function p10() returns int language plpgsql as $$
+begin
+  retrun 2;
+end $$;
+ERROR:  syntax error at or near "retrun"
+LINE 3:   retrun 2;
+          ^
+create function p11() returns int language plpgsql as $$
+begin
+  x := 2;
+end $$;
+ERROR:  "x" is not a known variable
+LINE 3:   x := 2;
+          ^
+create function p12() returns int language plpgsql as $$
+begin
+  select 1 frm t t t;
+end $$;
+ERROR:  syntax error at or near "t"
+LINE 3:   select 1 frm t t t;
+                       ^
+do $$ begin perform nocol; end $$;
+ERROR:  column "nocol" does not exist
+LINE 1: SELECT nocol
+               ^
+QUERY:  SELECT nocol
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at PERFORM
+do $$ begin insert into nota values (1); end $$;
+ERROR:  relation "nota" does not exist
+LINE 1: insert into nota values (1)
+                    ^
+QUERY:  insert into nota values (1)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ begin raise notice '%', nocol; end $$;
+ERROR:  column "nocol" does not exist
+LINE 1: nocol
+        ^
+QUERY:  nocol
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+do $$ declare x int; begin x := 'a'; end $$;
+ERROR:  invalid input syntax for type integer: "a"
+LINE 1: x := 'a'
+             ^
+QUERY:  x := 'a'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; begin x := 1/0; end $$;
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL assignment "x := 1/0"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare x int; begin update t set nocol = 1; end $$;
+ERROR:  column "nocol" of relation "t" does not exist
+LINE 1: update t set nocol = 1
+                     ^
+QUERY:  update t set nocol = 1
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ begin return 1; end $$;
+ERROR:  RETURN cannot have a parameter in function returning void
+LINE 1: do $$ begin return 1; end $$;
+                           ^
+do $$ begin foo; end $$;
+ERROR:  syntax error at or near "foo"
+LINE 1: do $$ begin foo; end $$;
+                    ^
+create rule r1 as on insert to t do also select nocol from t;
+ERROR:  column "nocol" does not exist
+LINE 1: create rule r1 as on insert to t do also select nocol from t...
+                                                        ^
+create rule r1 as on insert to t do also insert into nota values (1);
+ERROR:  relation "nota" does not exist
+LINE 1: ...ate rule r1 as on insert to t do also insert into nota value...
+                                                             ^
+create rule r1 as on insert to t where new.nocol > 1 do instead nothing;
+ERROR:  column new.nocol does not exist
+LINE 1: create rule r1 as on insert to t where new.nocol > 1 do inst...
+                                               ^
+create rule r1 as on insert to t do also (select 1; select nofn(2));
+ERROR:  function nofn(integer) does not exist
+LINE 1: ...ule r1 as on insert to t do also (select 1; select nofn(2));
+                                                              ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+create view v1 as select nocol from t;
+ERROR:  column "nocol" does not exist
+LINE 1: create view v1 as select nocol from t;
+                                 ^
+create function fa() returns int begin atomic select nocol from t; end;
+ERROR:  column "nocol" does not exist
+LINE 1: ...ate function fa() returns int begin atomic select nocol from...
+                                                             ^
+create function fr() returns int return nocol;
+ERROR:  column "nocol" does not exist
+LINE 1: create function fr() returns int return nocol;
+                                                ^
+create table q("B" text, b text);
+CREATE TABLE
+insert into q values ('big', 'small');
+INSERT 0 1
+create function a1() returns text begin atomic select "B" from q; end;
+CREATE FUNCTION
+create function a2() returns bit(3) return b'101';
+CREATE FUNCTION
+select a1(), a2();
+ a1  | a2  
+-----+-----
+ big | 101
+(1 row)
+
+create function a3(x int, out y int) language sql as $$ select $1 + x + a4.x from q $$;
+ERROR:  missing FROM-clause entry for table "a4"
+LINE 1: ...nt, out y int) language sql as $$ select $1 + x + a4.x from ...
+                                                             ^
+create function a5(anyelement) returns int language sql as $$ select nocol from q $$;
+CREATE FUNCTION
+create function a6(anymultirange) returns anyelement language sql as $$ select lower($1) + upper($1) $$;
+CREATE FUNCTION
+create function a7(anyenum) returns int language sql as $$ select nocol from q $$;
+CREATE FUNCTION
+create procedure a6() language sql as $$ insert into q values (1, 2, 3) $$;
+ERROR:  INSERT has more expressions than target columns
+LINE 1: ...e a6() language sql as $$ insert into q values (1, 2, 3) $$;
+                                                                 ^
+create function a7(x int) returns int language sql as 'select ''a'' || nofn(x)';
+ERROR:  function nofn(integer) does not exist
+LINE 1: ... int) returns int language sql as 'select ''a'' || nofn(x)';
+                                                              ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+create function a8() returns int language plpgsql as $$
+declare r record;
+begin
+  select 1 into nov;
+end $$;
+ERROR:  "nov" is not a known variable
+LINE 4:   select 1 into nov;
+                        ^
+create function a9(p int) returns int language plpgsql as $$
+declare x int;
+begin
+  p := 1; x := 2;
+  for nov in select 1 loop null; end loop;
+end $$;
+ERROR:  loop variable of loop over rows must be a record variable or list of scalar variables
+LINE 5:   for nov in select 1 loop null; end loop;
+              ^
+create function a10() returns trigger language plpgsql as $$
+begin
+  new := old; tg_op := 'a';
+  if 1 + then null; end if;
+end $$;
+ERROR:  syntax error at end of input
+LINE 4:   if 1 + then null; end if;
+                ^

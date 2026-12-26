@@ -55,10 +55,17 @@ type gmSource struct {
 
 // gatherMergeOp implements planner.GatherMerge.
 type gatherMergeOp struct {
+	scripted bool // a test: the children are not plans and have no scan
+
 	plan       *optimizer.GatherMerge
 	ctx        *Context
 	schema     optimizer.Schema
 	buildChild func(scope *instrumenter) (Operator, error)
+
+	// bound, when hasBound is set, is how many rows the reader takes at most:
+	// no participant has to return more (setTupleBound).
+	bound    int64
+	hasBound bool
 
 	group   *ParallelGroup
 	chans   []chan rowBatch
@@ -79,6 +86,7 @@ type gatherMergeOp struct {
 	// keyText marks the character-string keys (sortKeyTextFlags) for
 	// mergeKeysLess's string arm.
 	keyText []bool
+	records recordKeys
 	sortErr  error
 	slot     MaterializedSlot
 	launched int
@@ -139,7 +147,11 @@ func (o *gatherMergeOp) setInstrumentScope(s *instrumenter) { o.scope = s }
 // handoff, no mutex (M-NIGHTLY-instrumentscope-race-fix).
 func (o *gatherMergeOp) buildChildForSlot(slot int, wctx *Context) (Operator, error) {
 	if o.scope == nil {
-		return o.buildChild(nil)
+		op, err := o.buildChild(nil)
+		if err == nil && o.hasBound {
+			setTupleBound(op, o.bound)
+		}
+		return op, err
 	}
 	fresh := &instrumenter{timing: o.scope.timing, table: make(nodeStatsTable)}
 	op, err := o.buildChild(fresh)
@@ -155,6 +167,9 @@ func (o *gatherMergeOp) buildChildForSlot(slot int, wctx *Context) (Operator, er
 	if slot >= 0 && slot < len(o.workerTables) {
 		o.workerTables[slot] = fresh.table
 	}
+	if o.hasBound {
+		setTupleBound(op, o.bound)
+	}
 	return op, nil
 }
 
@@ -167,7 +182,23 @@ func (o *gatherMergeOp) Schema() optimizer.Schema { return o.schema }
 // WorkersLaunched reports the worker count for EXPLAIN ANALYZE.
 func (o *gatherMergeOp) WorkersLaunched() int { return o.launched }
 
+// reset takes back what the last run left, for a Gather Merge that is opened
+// again (ExecReScanGatherMerge, see gatherOp.reset): the workers of the second
+// run closed the channels of the first.
+func (o *gatherMergeOp) reset() {
+	if o.group == nil {
+		o.closed = false // by a Close without an Open
+		return
+	}
+	_ = o.Close()
+	o.group, o.chans, o.parallelClaimSet = nil, nil, nil
+	o.sources, o.h = nil, nil
+	o.closed, o.selfCancelled = false, false
+	o.sortErr, o.workerTables = nil, nil
+}
+
 func (o *gatherMergeOp) Open(ctx *Context) error {
+	o.reset()
 	o.ctx = ctx
 	o.slot = MaterializedSlot{schema: o.schema}
 	o.keySlot = MaterializedSlot{schema: o.schema}
@@ -273,7 +304,9 @@ func (o *gatherMergeOp) Open(ctx *Context) error {
 		if o.wantCTIDs {
 			markSortWantCTIDs(child)
 		}
-		o.attachAll(child)
+		if err := o.divide(child); err != nil && n > 0 && !o.scripted {
+			return err
+		}
 		if err := child.Open(ctx); err != nil {
 			_ = child.Close()
 			return parallelLeaderOpenError(o.group, err)
@@ -331,13 +364,7 @@ func (h *gmHeap) Pop() any {
 
 func (o *gatherMergeOp) runWorker(idx int, wctx *Context) error {
 	// EX0-03b: worker instrumented site — fresh table into slot idx.
-	// The channel MUST be closed on EVERY exit path, and therefore before the
-	// first `return`: Close drains with `for range ch`, which ends only when
-	// someone closes it. With the close deferred after the build and Open
-	// below, a failure in either left a live channel with no closer and the
-	// statement parked forever inside Close at 0% CPU with the real error
-	// never reaching the client. That is exactly M0127-P5.9's Q17 "hang",
-	// which gatherOp fixed (startChannelCloser) and this sibling did not.
+	// Closed on every exit path: the leader waits for rows of this worker.
 	defer close(o.chans[idx])
 	child, err := o.buildChildForSlot(idx, wctx)
 	if err != nil {
@@ -346,7 +373,9 @@ func (o *gatherMergeOp) runWorker(idx int, wctx *Context) error {
 	if o.wantCTIDs {
 		markSortWantCTIDs(child)
 	}
-	o.attachAll(child)
+	if err := o.divide(child); err != nil && !o.scripted {
+		return err
+	}
 	defer func() { _ = child.Close() }()
 	if err := child.Open(wctx); err != nil {
 		return err
@@ -430,7 +459,7 @@ func (o *gatherMergeOp) advance(src *gmSource) (bool, error) {
 		keyView = &o.keySlot
 	}
 	for i, k := range o.keys {
-		v, err := evalSortKeyValueSlot(k.Expr, keyView, o.ctx)
+		v, err := evalSortKeyValueSlot(k.Source(), keyView, o.ctx)
 		if err != nil {
 			return false, err
 		}
@@ -469,7 +498,10 @@ func (o *gatherMergeOp) advanceRow(src *gmSource) (bool, error) {
 		return true, nil
 	}
 	for len(src.pending) == 0 {
-		batch, ok := <-src.ch
+		batch, ok, err := receiveRow(o.ctx, src.ch)
+		if err != nil {
+			return false, err
+		}
 		if !ok {
 			src.live = false
 			return false, nil
@@ -489,7 +521,7 @@ func (o *gatherMergeOp) advanceRow(src *gmSource) (bool, error) {
 // advance). Comparison errors are captured rather than returned so the
 // comparator stays a strict weak ordering, matching sortOp's own discipline.
 func (o *gatherMergeOp) lessKeys(a, b []Datum) bool {
-	return mergeKeysLess(o.keys, o.keyText, a, b, &o.sortErr)
+	return mergeRecordKeysLess(o.ctx, &o.records, o.keys, o.keyText, a, b, &o.sortErr)
 }
 
 // mergeKeysLess orders two rows by their PRECOMPUTED sort-key values. It is
@@ -506,6 +538,10 @@ func (o *gatherMergeOp) lessKeys(a, b []Datum) bool {
 // (heap_compare_slots → ApplySortComparator). The merge comparator had kept
 // the copying, compareDatumTyped form (M0122-0012 C30).
 func mergeKeysLess(keys []optimizer.SortKey, keyText []bool, a, b []Datum, errp *error) bool {
+	return mergeRecordKeysLess(nil, &recordKeys{}, keys, keyText, a, b, errp)
+}
+
+func mergeRecordKeysLess(ctx *Context, records *recordKeys, keys []optimizer.SortKey, keyText []bool, a, b []Datum, errp *error) bool {
 	for i := range keys {
 		pa, pb := &a[i], &b[i]
 		// NULL placement is `NullsFirst`, NOT `Desc`. The two coincide
@@ -538,10 +574,14 @@ func mergeKeysLess(keys []optimizer.SortKey, keyText []bool, a, b []Datum, errp 
 		if pa.Kind == KindString && pb.Kind == KindString && i < len(keyText) && keyText[i] {
 			cmp = strings.Compare(datumStringInPlace(pa), datumStringInPlace(pb))
 		} else {
-			var ok bool
-			if cmp, ok = fastCompareDatum(pa, pb); !ok {
+			_, using := keys[i].Expr.(*optimizer.SortUsing)
+			ok := false
+			if !using {
+				cmp, ok = fastCompareDatum(pa, pb)
+			}
+			if !ok {
 				var err error
-				if cmp, err = compareDatumTyped(*pa, *pb, 0, keys[i].Expr); err != nil {
+				if cmp, err = records.compare(ctx, keys, i, *pa, *pb); err != nil {
 					if *errp == nil {
 						*errp = err
 					}
@@ -609,9 +649,7 @@ func (o *gatherMergeOp) Close() error {
 		}
 	}
 
-	// Same ordering as gatherOp.Close, and for the same reason: cancel, then
-	// DRAIN so a worker blocked mid-send can observe it, then join. The
-	// group==nil guard is gatherOp.Close's: a Merge that was never Opened
+	// As in gatherOp.Close: a Merge that was never Opened
 	// (e.g. a child of a shared hash build's build side, Closed but never
 	// Opened by a cooperative producer) launched nothing, and cancelling a
 	// nil group is a nil-pointer panic that then cancels sibling producers
@@ -620,12 +658,7 @@ func (o *gatherMergeOp) Close() error {
 		return nil
 	}
 	o.selfCancelled = true
-	o.group.Cancel()
-	for _, ch := range o.chans {
-		for range ch { //nolint:revive // draining for shutdown
-		}
-	}
-	err := o.group.Wait()
+	err := o.group.Shutdown()
 
 	// EX0-03b (new): fold the per-site fresh tables post-join (the Wait
 	// above supplies the happens-before edge) into the Context-keyed

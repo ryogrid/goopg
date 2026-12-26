@@ -1,0 +1,218 @@
+-- The literals of a stored expression are read when the object is made.
+create table a (id int);
+CREATE TABLE
+create table u (a int default 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create table u (a int default 'zz');
+                                      ^
+create table u1 (a int default '5', d date default '2020-1-2', n numeric(3,1) default '1.25', v varchar(2) default 'abc');
+CREATE TABLE
+\d u1
+                                Table "public.u1"
+ Column |         Type         | Collation | Nullable |         Default          
+--------+----------------------+-----------+----------+--------------------------
+ a      | integer              |           |          | 5
+ d      | date                 |           |          | '2020-01-02'::date
+ n      | numeric(3,1)         |           |          | 1.25
+ v      | character varying(2) |           |          | 'abc'::character varying
+
+do $$ begin execute $q$create table u2 (a int check (a > 'zz'))$q$; exception when others then raise notice '%', sqlerrm; end $$;
+NOTICE:  invalid input syntax for type integer: "zz"
+DO
+create table u3 (a int, constraint c check (a > '3'));
+CREATE TABLE
+\d u3
+                 Table "public.u3"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           |          | 
+Check constraints:
+    "c" CHECK (a > 3)
+
+alter table a alter id set default 'zz';
+ERROR:  invalid input syntax for type integer: "zz"
+alter table a alter id set default '7';
+ALTER TABLE
+alter table a add column d date default 'zz';
+ERROR:  invalid input syntax for type date: "zz"
+alter table a add column e date default '2020-01-01';
+ALTER TABLE
+alter table a add check (id > 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+alter table a add constraint q check (e > '2020-01-01');
+ALTER TABLE
+\d a
+                       Table "public.a"
+ Column |  Type   | Collation | Nullable |      Default       
+--------+---------+-----------+----------+--------------------
+ id     | integer |           |          | 7
+ e      | date    |           |          | '2020-01-01'::date
+Check constraints:
+    "q" CHECK (e > '2020-01-01'::date)
+
+insert into a default values;
+ERROR:  new row for relation "a" violates check constraint "q"
+DETAIL:  Failing row contains (7, 2020-01-01).
+select * from a;
+ id | e 
+----+---
+(0 rows)
+
+do $$ begin execute $q$create table g (a int, b int generated always as (a + 'zz') stored)$q$; exception when others then raise notice '%', sqlerrm; end $$;
+NOTICE:  invalid input syntax for type integer: "zz"
+DO
+create table g (a int, b int generated always as (a + '1') stored);
+CREATE TABLE
+\d g
+                               Table "public.g"
+ Column |  Type   | Collation | Nullable |              Default               
+--------+---------+-----------+----------+------------------------------------
+ a      | integer |           |          | 
+ b      | integer |           |          | generated always as (a + 1) stored
+
+create domain dd as int default 'zz';
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create domain dd as int default 'zz';
+                                        ^
+create domain dd as int check (value > 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+create domain dd as int default '3' check (value > '1');
+CREATE DOMAIN
+\dD dd
+                               List of domains
+ Schema | Name |  Type   | Collation | Nullable | Default |       Check       
+--------+------+---------+-----------+----------+---------+-------------------
+ public | dd   | integer |           |          | 3       | CHECK (VALUE > 1)
+(1 row)
+
+create table p (a int, b int) partition by range (a);
+CREATE TABLE
+create table p1 partition of p (b default 'zz') for values from (1) to (2);
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create table p1 partition of p (b default 'zz') for values f...
+                                                  ^
+create table p1 partition of p for values from ('zz') to (2);
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create table p1 partition of p for values from ('zz') to (2)...
+                                                        ^
+create table u4 (a int[] default '{a}');
+ERROR:  invalid input syntax for type integer: "a"
+LINE 1: create table u4 (a int[] default '{a}');
+                                         ^
+create table u5 (a int default 1.7, b text default 5, c int default 'a'::text);
+ERROR:  column "c" is of type integer but default expression is of type text
+HINT:  You will need to rewrite or cast the expression.
+create table u6 (a boolean default 'zz');
+ERROR:  invalid input syntax for type boolean: "zz"
+LINE 1: create table u6 (a boolean default 'zz');
+                                           ^
+create table u7 (a jsonb default '{x');
+ERROR:  invalid input syntax for type json
+LINE 1: create table u7 (a jsonb default '{x');
+                                         ^
+DETAIL:  Token "x" is invalid.
+CONTEXT:  JSON data, line 1: {x
+create type en as enum ('a', 'b');
+CREATE TYPE
+create table u8 (a en default 'c');
+ERROR:  invalid input value for enum en: "c"
+LINE 1: create table u8 (a en default 'c');
+                                      ^
+do $$ begin execute $q$create table u9 (a en default 'b' check (a <> 'c'))$q$; exception when others then raise notice '%', sqlerrm; end $$;
+NOTICE:  invalid input value for enum en: "c"
+DO
+create table u9 (a en default 'b' check (a <> 'a'));
+CREATE TABLE
+insert into u9 default values returning *;
+ a 
+---
+ b
+(1 row)
+
+INSERT 0 1
+create foreign data wrapper w; create server sv foreign data wrapper w;
+CREATE FOREIGN DATA WRAPPER
+CREATE SERVER
+create foreign table ft (a int default 'zz') server sv;
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create foreign table ft (a int default 'zz') server sv;
+                                               ^
+create index on a (id) where id > 'zz';
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create index on a (id) where id > 'zz';
+                                          ^
+create policy pp on a using (id = 'zz');
+ERROR:  invalid input syntax for type integer: "zz"
+create rule rr as on insert to a where new.id > 'zz' do nothing;
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create rule rr as on insert to a where new.id > 'zz' do noth...
+                                                        ^
+create function f(a int default 'zz') returns int language sql as 'select 1';
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: create function f(a int default 'zz') returns int language s...
+                                        ^
+create trigger tt before insert on a for each row when (new.id > 'zz') execute function suppress_redundant_updates_trigger();
+ERROR:  invalid input syntax for type integer: "zz"
+LINE 1: ...tt before insert on a for each row when (new.id > 'zz') exec...
+                                                             ^
+-- the fields of an interval type say how its default is read
+create domain dv1 as interval day to hour default '3 4';
+CREATE DOMAIN
+create table ivd(a interval day to hour default '3 4', b interval default interval '3 4' day to hour, c interval default '3 4:5', d interval(2) default '1.236', e interval hour default interval '1:2:3' hour to minute, f interval minute to second default '1:2');
+CREATE TABLE
+insert into ivd default values; select * from ivd;
+INSERT 0 1
+        a        |        b        |        c        |      d      |    e     |    f     
+-----------------+-----------------+-----------------+-------------+----------+----------
+ 3 days 04:00:00 | 3 days 04:00:00 | 3 days 04:05:00 | 00:00:01.24 | 01:00:00 | 00:01:02
+(1 row)
+
+alter table ivd alter a set default '5 6';
+ALTER TABLE
+insert into ivd default values; select a from ivd;
+INSERT 0 1
+        a        
+-----------------
+ 3 days 04:00:00
+ 5 days 06:00:00
+(2 rows)
+
+select '3 4'::interval day to hour;
+    interval     
+-----------------
+ 3 days 04:00:00
+(1 row)
+
+create table ivx(a interval day to hour default 'x');
+ERROR:  invalid input syntax for type interval: "x"
+LINE 1: create table ivx(a interval day to hour default 'x');
+                                                        ^
+create table ivx(a interval hour default '3 4 5');
+ERROR:  invalid input syntax for type interval: "3 4 5"
+LINE 1: create table ivx(a interval hour default '3 4 5');
+                                                 ^
+create table ivx(a interval[] default '{1 day}', b interval day to hour[] default '{3 4}', c interval(1) default 'now');
+ERROR:  invalid input syntax for type interval: "3 4"
+LINE 1: ...fault '{1 day}', b interval day to hour[] default '{3 4}', c...
+                                                             ^
+create domain dvx as interval minute default 'y';
+ERROR:  invalid input syntax for type interval: "y"
+LINE 1: create domain dvx as interval minute default 'y';
+                                                     ^
+create function fi(a interval day to hour default '3 4') returns interval language sql as 'select a'; select fi();
+ERROR:  invalid input syntax for type interval: "3 4"
+LINE 1: create function fi(a interval day to hour default '3 4') ret...
+                                                          ^
+ERROR:  function fi() does not exist
+LINE 1: select fi();
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+alter table ivd alter a set default 'z';
+ERROR:  invalid input syntax for type interval: "z"
+create table icp(a interval day to hour, b interval(1)); select '("3 4","1.26")'::icp;
+CREATE TABLE
+              icp               
+--------------------------------
+ ("3 days 04:00:00",00:00:01.3)
+(1 row)
+

@@ -1,0 +1,43 @@
+-- RETURNING WITH (OLD AS ..., NEW AS ...), and the source of MERGE in RETURNING.
+\set VERBOSITY verbose
+CREATE TABLE t (a int PRIMARY KEY, b text, c int DEFAULT 7);
+INSERT INTO t VALUES (1, 'one'), (2, 'two');
+INSERT INTO t VALUES (3, 'three') RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a, o.*, n.*, o, n;
+INSERT INTO t VALUES (1, 'uno') ON CONFLICT (a) DO UPDATE SET b = excluded.b RETURNING WITH (OLD AS o) o.b, new.b, b;
+UPDATE t SET b = b || '!' WHERE a = 2 RETURNING WITH (NEW AS n) old.b, n.b, n.*, *;
+UPDATE t SET b = b || '?' WHERE a = 2 RETURNING WITH (OLD AS before, NEW AS after) before.b AS x, after.b, (SELECT before.a + after.a);
+DELETE FROM t WHERE a = 3 RETURNING WITH (OLD AS o, NEW AS n) o.*, n.*, o.ctid IS NULL, n.ctid IS NULL;
+UPDATE t SET b = b RETURNING WITH (OLD AS o) old.b;
+UPDATE t SET b = b RETURNING WITH (NEW AS n) new.b;
+UPDATE t SET b = b RETURNING WITH (OLD AS o, OLD AS p) o.b;
+UPDATE t SET b = b RETURNING WITH (NEW AS o, OLD AS p, NEW AS q) o.b;
+UPDATE t SET b = b RETURNING WITH (OLD AS t) t.b;
+UPDATE t AS x SET b = x.b RETURNING WITH (OLD AS t) t.b, x.b;
+UPDATE t SET b = b RETURNING WITH (OLD AS o, NEW AS o) o.b;
+UPDATE t SET b = b WHERE a = 1 RETURNING WITH (OLD AS new) new.b, old.b;
+UPDATE t SET b = b || '1' WHERE a = 1 RETURNING WITH (OLD AS new) new.b;
+UPDATE t SET b = b || '1' WHERE a = 1 RETURNING WITH (OLD AS new, NEW AS old) new.b, old.b;
+UPDATE t SET b = b RETURNING WITH () b;
+UPDATE t SET b = b RETURNING WITH (OLD o) b;
+UPDATE t AS old SET b = old.b || '#' WHERE a = 1 RETURNING old.b, new.b;
+UPDATE t AS old SET b = old.b || '#' WHERE a = 1 RETURNING WITH (OLD AS o) o.b, old.b, new.b;
+UPDATE t SET b = u.b FROM t u WHERE t.a = u.a AND t.a = 1 RETURNING WITH (OLD AS u) u.b;
+DELETE FROM t USING t u WHERE t.a = u.a AND t.a = 1 AND false RETURNING WITH (OLD AS o, NEW AS u) u.b;
+DELETE FROM t WHERE false RETURNING WITH (OLD AS o) o.zz;
+DELETE FROM t WHERE false RETURNING WITH (OLD AS o) count(o.a);
+INSERT INTO t VALUES (9, 'x') RETURNING WITH (OLD AS t) t.a;
+INSERT INTO t VALUES (9, 'x') ON CONFLICT DO NOTHING RETURNING WITH (NEW AS excluded) excluded.a;
+WITH u AS (UPDATE t SET c = c + 1 RETURNING WITH (OLD AS o, NEW AS n) a, o.c AS oc, n.c AS nc) SELECT * FROM u ORDER BY 1;
+MERGE INTO t USING (VALUES (1, 'm'), (20, 'new')) s(k, v) ON t.a = s.k WHEN MATCHED THEN UPDATE SET b = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v)
+ RETURNING merge_action(), old.b, new.b, s.*, t.*;
+MERGE INTO t USING (VALUES (1, 'm2'), (20, 'new2')) s(k, v) ON t.a = s.k WHEN MATCHED THEN UPDATE SET b = s.v RETURNING WITH (OLD AS o, NEW AS n) merge_action(), o, n, *;
+MERGE INTO t USING (VALUES (1), (20)) s(k) ON t.a = s.k WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING WITH (OLD AS o) merge_action(), o.b, new.b, *;
+MERGE INTO t USING (VALUES (1, 'm2')) s(k, v) ON t.a = s.k WHEN MATCHED THEN UPDATE SET b = s.v RETURNING WITH (OLD AS s) s.b;
+MERGE INTO t USING (VALUES (1, 'm2')) s(k, v) ON t.a = s.k WHEN MATCHED THEN UPDATE SET b = s.v RETURNING WITH (OLD AS o) old.b;
+MERGE INTO t USING t s ON t.a = s.a AND s.a = 1 WHEN MATCHED THEN UPDATE SET b = s.b || 'z' RETURNING a;
+MERGE INTO t USING t s ON t.a = s.a AND s.a = 1 WHEN MATCHED THEN UPDATE SET b = s.b || 'z' RETURNING s.b, t.b, s, t;
+MERGE INTO t USING t s ON t.a = s.a AND s.a = 1 WHEN MATCHED THEN DELETE RETURNING *;
+SELECT * FROM t ORDER BY a;
+CREATE VIEW v AS SELECT a AS va, b AS vb FROM t;
+INSERT INTO v VALUES (30, 'v') RETURNING WITH (OLD AS o, NEW AS n) o.va, n.va, n;
+UPDATE v SET vb = 'w' WHERE va = 30 RETURNING WITH (OLD AS o, NEW AS n) o.vb, n.vb, n.*;

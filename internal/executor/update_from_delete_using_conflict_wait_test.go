@@ -13,7 +13,7 @@ import (
 // TestUpdateBlocksOnForeignTupleLock (operators_lockrows_test.go): the plain
 // updateViaIndex/updateOp.Next(seqscan)/deleteOp.Next paths already waited
 // for a still-active foreign conflicting row lock before stamping
-// (waitForConflictingRowLock, M0118-0003), but updateWithFrom/deleteWithUsing
+// (waitForConflictingRowLock, M0118-0003), but updateRow/deleteRow
 // never got the same wait wired in — a gap surfaced while closing M0119-0009
 // (see the ledger row and docs/design/0118-0011-update-multixact-locker-preserving-producer.md).
 

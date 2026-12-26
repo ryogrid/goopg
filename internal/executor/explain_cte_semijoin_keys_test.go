@@ -58,6 +58,12 @@ func TestExplainSemiJoinOverKeptCTEKeys(t *testing.T) {
 			t.Errorf("want PG's `Hash Cond: (m107s.k = c.k)`:\n%s", semi)
 		}
 	}
+	// The build side is the outer table and the CTE comes first.
+	right := strings.Join(renderRows(runSQLWith(t, ctx,
+		"EXPLAIN (COSTS OFF) WITH c AS MATERIALIZED (SELECT v AS k FROM m107a) SELECT * FROM m107s WHERE m107s.k IN (SELECT k FROM c)", ps)), "\n")
+	if !strings.Contains(right, "Hash Right Semi Join") || !strings.Contains(right, "Hash Cond: (c.k = m107s.k)") {
+		t.Errorf("want `Hash Right Semi Join` with `Hash Cond: (c.k = m107s.k)`:\n%s", right)
+	}
 	ps.EnableHashJoin, ps.EnableMergeJoin = false, false
 	nl := strings.Join(renderRows(runSQLWith(t, ctx, q, ps)), "\n")
 	for _, want := range []string{"Group Key: c.k", "Index Cond: (k = c.k)"} {

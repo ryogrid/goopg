@@ -159,12 +159,11 @@ func outerExtra2() *OuterColumnRef {
 	return &OuterColumnRef{pos: 0, Level: 1, Index: 1, Name: "p_size", Type: catalog.Type{Name: "int8"}}
 }
 
-// TestNotInResidualStaysSubPlan pins the deliberate S4a non-goal: a
+// TestNotInResidualStaysSubPlan verifies that a
 // correlated NOT IN with a lifted residual must stay a SubPlan. NOT IN
 // carries three-valued NULL semantics (one NULL in the inner set makes
-// every non-matching outer row UNKNOWN, i.e. filtered), which the anti
-// join produced by residual lifting does not model. canUnnestInExprDepth
-// bails on Negated+residuals; this test keeps that gate honest.
+// every non-matching outer row UNKNOWN, i.e. filtered), which an anti
+// join does not model.
 func TestNotInResidualStaysSubPlan(t *testing.T) {
 	cat := twoTablesCatalog(t)
 	sql := "SELECT x FROM t1 WHERE x NOT IN (SELECT y FROM t2 WHERE z > t1.x)"

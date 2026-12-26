@@ -35,7 +35,7 @@ func TestParseAlterExtension(t *testing.T) {
 		{"MATERIALIZED VIEW m", "materialized view m"},
 		{"PROCEDURAL LANGUAGE l", "language l"},
 		{"DATABASE d", "database d"},
-		{"AGGREGATE a(int4)", "aggregate a"},
+		{"AGGREGATE a(int4)", "aggregate a 1"},
 		{"CAST (int4 AS text)", "cast [int4 text]"},
 		{"OPERATOR === (int4, text)", "operator ==="},
 		{"OPERATOR CLASS oc USING btree", "operator class oc"},

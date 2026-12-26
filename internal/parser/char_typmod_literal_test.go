@@ -1,61 +1,45 @@
 package parser
 
 import (
+	"fmt"
 	"testing"
 )
 
-// TestParseCharTypmodLiteral pins the `typename ( typmod ) 'string'`
-// typed-literal grammar for the single-int-typmod character types (M0134-0070):
-// char(N), varchar(N), bpchar(N) parse to a TypedStringLit holding the raw
-// string — the typmod is deliberately ignored (no bpchar blank-padding or
-// truncation; the only fixture lines this matters for, strings.sql:550/552,
-// concatenate, where PG's expected output is unpadded). Mirrors the
-// `interval ( p ) 'lit'` arm; PG grammar `character '(' Iconst ')' Sconst` →
-// makeStringConstCast (gram.y), padding applied later at coercion.
+// TestParseCharTypmodLiteral: a literal with modifiers before the string is a cast
+// with them, for every spelling that gram.y has.
 func TestParseCharTypmodLiteral(t *testing.T) {
-	cases := []struct {
-		sql, wantType, wantValue string
-	}{
-		{"SELECT char(20) 'characters' FROM t", "char", "characters"},
-		{"SELECT varchar(10) 'foo' FROM t", "varchar", "foo"},
-		{"SELECT bpchar(5) 'x' FROM t", "bpchar", "x"},
-	}
-	for _, tc := range cases {
-		stmts, err := Parse(tc.sql)
+	for sql, want := range map[string]string{
+		"char(20) 'x'":                  "bpchar[20]",
+		"varchar(10) 'x'":               "varchar[10]",
+		"bpchar(5) 'x'":                 "bpchar[5]",
+		"nchar(5) 'x'":                  "bpchar[5]",
+		"national character(5) 'x'":     "bpchar[5]",
+		"national char varying(5) 'x'":  "varchar[5]",
+		"character varying(5) 'x'":      "varchar[5]",
+		"bit varying(5) '1'":            "varbit[5]",
+		"numeric(3,-1) '1'":             "numeric[3 -1]",
+		"pg_catalog.numeric(3,1) '1'":   "numeric[3 1]",
+		`"numeric"(3,1) '1'`:            "numeric[3 1]",
+		"timestamp(2) with time zone '1'": "timestamptz[2]",
+		"time(2) without time zone '1'": "time[2]",
+	} {
+		stmts, err := Parse("SELECT " + sql)
 		if err != nil {
-			t.Errorf("Parse(%q): %v", tc.sql, err)
+			t.Errorf("%s: %v", sql, err)
 			continue
 		}
-		expr := stmts[0].(*SelectStmt).Targets[0].Expr
-		tsl, ok := expr.(*TypedStringLit)
+		c, ok := stmts[0].(*SelectStmt).Targets[0].Expr.(*CastExpr)
 		if !ok {
-			t.Errorf("%q: expr=%T, want *TypedStringLit", tc.sql, expr)
-			continue
-		}
-		if tsl.Type != tc.wantType || tsl.Value != tc.wantValue {
-			t.Errorf("%q: typed=%+v want Type=%q Value=%q", tc.sql, tsl, tc.wantType, tc.wantValue)
+			t.Errorf("%s: %T, want a cast", sql, stmts[0].(*SelectStmt).Targets[0].Expr)
+		} else if got := fmt.Sprintf("%s%v", c.Type.Name, c.Typmods); got != want {
+			t.Errorf("%s: %s, want %s", sql, got, want)
 		}
 	}
-}
-
-// Negative guard: the paren-typmod form is restricted to char/bpchar/varchar
-// and to a single integer literal between the parens. text(5) / numeric(5,2) /
-// char(x) must fall through to the normal parse (function call or a parse
-// error) and never mis-consume tokens as a TypedStringLit.
-func TestParseCharTypmodLiteralNegative(t *testing.T) {
-	sqls := []string{
-		"SELECT text(5) 'foo' FROM t",      // text must NOT take the paren form
-		"SELECT numeric(5,2) 'foo' FROM t", // multi-arg numeric typmod
-		"SELECT char(x) 'foo' FROM t",      // non-int typmod
-	}
-	for _, sql := range sqls {
-		stmts, err := Parse(sql)
-		if err != nil {
-			continue // fell through to normal parse and errored — acceptable
-		}
-		expr := stmts[0].(*SelectStmt).Targets[0].Expr
-		if _, ok := expr.(*TypedStringLit); ok {
-			t.Errorf("%q: parsed as TypedStringLit %+v, want fall-through", sql, expr)
+	for _, sql := range []string{"text(5) 'foo'", "char(x) 'foo'", `"char"(3) 'x'`, "numeric(3,1001) '1'", "numeric(3,1)"} {
+		if stmts, err := Parse("SELECT " + sql); err == nil {
+			if _, ok := stmts[0].(*SelectStmt).Targets[0].Expr.(*CastExpr); ok {
+				t.Errorf("%s: a cast", sql)
+			}
 		}
 	}
 }

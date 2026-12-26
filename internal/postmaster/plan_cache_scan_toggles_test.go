@@ -17,7 +17,7 @@ func TestSessionPlannerFingerprintDetectsEveryScanToggle(t *testing.T) {
 	base := sessionPlannerFingerprint(fresh)
 
 	for _, name := range []string{"enable_seqscan", "enable_indexscan",
-		"enable_bitmapscan", "enable_indexonlyscan"} {
+		"enable_bitmapscan", "enable_indexonlyscan", "enable_tidscan"} {
 		sess := misc.NewSessionRegistry(misc.BuildDefaultRegistry())
 		if err := sess.Set(name, "off", false); err != nil {
 			t.Fatalf("SET %s = off: %v", name, err)

@@ -46,6 +46,41 @@ func qualifiedGroupKey(e parser.Expr) string {
 	return b.String()
 }
 
+// boundGroupKey is parserExprKey plus the column of ctx that each ColumnRef in
+// the expression is: two expressions with the same key compute the same.
+func boundGroupKey(e parser.Expr, ctx *resolveContext) string {
+	var b strings.Builder
+	b.WriteString(parserExprKey(e))
+	collectParserColumns(e, func(cr *parser.ColumnRef) {
+		b.WriteByte('|')
+		if r, err := resolveColumnRef(cr, ctx); err == nil {
+			if k, ok := exprIdentityKey(r, scopeIgnore); ok {
+				b.WriteString(k)
+				return
+			}
+		}
+		b.WriteString(cr.Schema + "." + cr.Table)
+	})
+	return b.String()
+}
+
+// boundSublinkKey is boundGroupKey for an expression with a subquery, whose columns
+// have the names that they are written with.
+func boundSublinkKey(e parser.Expr, ctx *resolveContext) string {
+	return boundGroupKey(e, ctx) + qualifiedGroupKey(e)
+}
+
+// groupSlot is the output column of the aggregation that has e as its key.
+func (agg *aggregateSurface) groupSlot(e parser.Expr) (int, bool) {
+	if hasParserSublink(e) {
+		if idx, ok := agg.groupByBound[boundSublinkKey(e, agg.input)]; ok {
+			return idx, true
+		}
+	}
+	idx, ok := agg.groupByBound[boundGroupKey(e, agg.input)]
+	return idx, ok
+}
+
 // qualifiedAggregateCallKey is aggregateCallKey plus the table/schema
 // qualifiers of every ColumnRef inside the call — arguments, FILTER, the
 // in-argument ORDER BY — in walk order. aggregateCallKey builds its argument
@@ -78,9 +113,9 @@ func appendRefQualifiers(b *strings.Builder, v reflect.Value, depth int) {
 		}
 		if cr, ok := v.Interface().(*parser.ColumnRef); ok {
 			b.WriteByte('|')
-			b.WriteString(strings.ToLower(cr.Schema))
+			b.WriteString(cr.Schema)
 			b.WriteByte('.')
-			b.WriteString(strings.ToLower(cr.Table))
+			b.WriteString(cr.Table)
 			return
 		}
 		appendRefQualifiers(b, v.Elem(), depth+1)

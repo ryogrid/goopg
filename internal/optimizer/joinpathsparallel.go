@@ -82,7 +82,7 @@ import (
 )
 
 func addPartialHashJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
-	jt parser.JoinType, keys, residual []*restrictInfo, bucket float64, final hashJoinFinalCostInput,
+	jt parser.JoinType, keys, residual []*restrictInfo, bucket hashKeyBuckets, final hashJoinFinalCostInput,
 	uniq uniqueSide, sjinfo *SpecialJoinInfo) {
 
 	// M0142-0008c-3c: PG's own `save_jointype != JOIN_UNIQUE_OUTER` gate
@@ -238,14 +238,14 @@ func addPartialHashJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp 
 		// PG derives hashjointuples independently via approx_tuple_count over
 		// the already-divided outer_path_rows; `final.hashClauseSel` carries
 		// that selectivity (M0146-0005e), and outputRows is only its fallback.
-		outputRows:      rows,
-		numHashClauses:  len(keys),
-		hashQualCost:    hashClausesPerTuple(cp, keys),
-		innerBucketSize: bucket,
-		final:           final,
-		outerWidth:      pathWidth(o),
-		innerWidth:      pathWidth(i),
-		outerCols:       pathNCols(o), innerCols: pathNCols(i),
+		outputRows:     rows,
+		numHashClauses: len(keys),
+		hashQualCost:   hashClausesPerTuple(cp, keys),
+		innerBuckets:   bucket,
+		final:          final,
+		outerWidth:     pathWidth(o),
+		innerWidth:     pathWidth(i),
+		outerCols:      pathNCols(o), innerCols: pathNCols(i),
 		outerAvgVarBytes: pathAvgVarBytes(o), innerAvgVarBytes: pathAvgVarBytes(i),
 	}
 	// try_partial_hashjoin_path's add_partial_path_precheck on the initial
@@ -261,6 +261,7 @@ func addPartialHashJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp 
 
 	addPartialPath(joinrel, &Path{
 		Kind:          PathHashJoin,
+		InnerUnique:   cp.innerUnique,
 		Jointype:      jt, // C-03b; see addHashJoinPath.
 		Rel:           joinrel,
 		Rows:          rows,
@@ -304,7 +305,7 @@ func addPartialHashJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp 
 // the outer's full ordering at site 2.
 func addPartialMergeJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
 	jt parser.JoinType, innerUnique bool, resultKeys, outerSortKeys, innerSortKeys []PathKey,
-	mergeClauses, residual []*restrictInfo, mergeTuplesFor func([]*restrictInfo) float64,
+	mergeClauses []*restrictInfo, mergeOrder []MergeKeyOrder, residual []*restrictInfo, mergeTuplesFor func([]*restrictInfo) float64,
 	scanSelFor func([]*restrictInfo) mergeScanSel, paramSrc RelSet, innerOverride *Path) {
 
 	// `joinrel->consider_parallel` (joinpath.c:2418, via the hash block's
@@ -373,7 +374,7 @@ func addPartialMergeJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 		return
 	}
 	tryPartialMergeJoinPath(s, joinrel, o, i, outer.Relids, inner.Relids, cp, jt, innerUnique, "merge", resultKeys, outerSortKeys, innerSortKeys,
-		mergeClauses, nil, residual, mergeTuplesFor, scanSelFor, paramSrc)
+		mergeClauses, mergeOrder, residual, mergeTuplesFor, scanSelFor, paramSrc)
 }
 
 // tryPartialMergeJoinPath is `try_partial_mergejoin_path` proper over two
@@ -398,7 +399,7 @@ func addPartialMergeJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp
 // route, not just the refusal (R54 Step-1 H5).
 func tryPartialMergeJoinPath(s *searchCtx, joinrel *RelOptInfo, o, i *Path, outerRelids, innerRelids RelSet, cp costParams, jt parser.JoinType, innerUnique bool,
 	site string,
-	resultKeys, outerSortKeys, innerSortKeys []PathKey, mergeClauses []*restrictInfo, mergeDesc []bool, residual []*restrictInfo,
+	resultKeys, outerSortKeys, innerSortKeys []PathKey, mergeClauses []*restrictInfo, mergeOrder []MergeKeyOrder, residual []*restrictInfo,
 	mergeTuplesFor func([]*restrictInfo) float64, scanSelFor func([]*restrictInfo) mergeScanSel,
 	paramSrc RelSet) {
 
@@ -503,6 +504,7 @@ func tryPartialMergeJoinPath(s *searchCtx, joinrel *RelOptInfo, o, i *Path, oute
 
 	addPartialPath(joinrel, &Path{
 		Kind:          PathMergeJoin,
+		InnerUnique:   cp.innerUnique,
 		Jointype:      jt,
 		Rel:           joinrel,
 		Rows:          rows,
@@ -514,7 +516,7 @@ func tryPartialMergeJoinPath(s *searchCtx, joinrel *RelOptInfo, o, i *Path, oute
 		OuterRelids: outerRelids,
 		InnerRelids: innerRelids,
 		HashKeys:    mergeClauses,
-		MergeDesc:   mergeDesc,
+		MergeOrder:   mergeOrder,
 		Residual:    residual,
 		// `build_join_pathkeys` of the delivered ordering (joinpath.c:1932
 		// at the unsorted site; the loop's own ordering at site 1) — NOT
@@ -584,7 +586,7 @@ func cheapestParallelSafeTotalInner(paths []*Path) *Path {
 // (PH4), is gone (M0146-0096): the executor batches a spilled share for
 // every join type (M0146-0090, M0146-0095).
 func addParallelHashJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, o, i *Path, cp costParams,
-	jt parser.JoinType, keys, residual []*restrictInfo, bucket float64, final hashJoinFinalCostInput) {
+	jt parser.JoinType, keys, residual []*restrictInfo, bucket hashKeyBuckets, final hashJoinFinalCostInput) {
 	veto := func(code string) {
 		tracePVetoCtx(s, "hash", traceRelids(joinrel), traceRelids(outer), traceRelids(inner), code, "phash jt="+traceJoinTypeName(jt))
 	}
@@ -614,18 +616,18 @@ func addParallelHashJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, o,
 		qualPerTuple: joinQualPerTuple(cp, residual),
 		outer:        o.Cost, inner: i.Cost,
 		outerRows: o.Rows, innerRows: i.Rows,
-		outputRows:      rows,
-		numHashClauses:  len(keys),
-		hashQualCost:    hashClausesPerTuple(cp, keys),
-		innerBucketSize: bucket,
-		final:           final,
-		outerWidth:      pathWidth(o),
-		innerWidth:      pathWidth(i),
-		outerCols:       pathNCols(o), innerCols: pathNCols(i),
+		outputRows:     rows,
+		numHashClauses: len(keys),
+		hashQualCost:   hashClausesPerTuple(cp, keys),
+		innerBuckets:   bucket,
+		final:          final,
+		outerWidth:     pathWidth(o),
+		innerWidth:     pathWidth(i),
+		outerCols:      pathNCols(o), innerCols: pathNCols(i),
 		outerAvgVarBytes: pathAvgVarBytes(o), innerAvgVarBytes: pathAvgVarBytes(i),
-		parallelHash:     true,
-		innerRowsTotal:   innerTotal,
-		parallelWorkers:  o.ParallelWorkers,
+		parallelHash:    true,
+		innerRowsTotal:  innerTotal,
+		parallelWorkers: o.ParallelWorkers,
 	}
 	// try_partial_hashjoin_path's add_partial_path_precheck (M0146-0231).
 	if !addPartialPathPrecheck(joinrel, disabledNodesFor(!cp.enableHashJoin, o, i), hashJoinInitialCost(cp, hin).Total, nil) {
@@ -636,6 +638,7 @@ func addParallelHashJoinPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, o,
 
 	addPartialPath(joinrel, &Path{
 		Kind:          PathHashJoin,
+		InnerUnique:   cp.innerUnique,
 		Jointype:      jt,
 		Rel:           joinrel,
 		Rows:          rows,

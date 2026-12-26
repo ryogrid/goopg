@@ -1,0 +1,417 @@
+create table t(id int, i8 bigint, f8 float8, n numeric, f4 float4, i4 int);
+CREATE TABLE
+insert into t values (1, 9007199254740993, 9007199254740992, 9007199254740993, 16777216, 16777217), (2, 9007199254740992, 9007199254740992, 0.1, 0.1, 5),
+ (3, 9223372036854775807, 9223372036854775808, 9223372036854775807.4, 9223372036854775807, 2147483647), (4, 5, 5.5, 5.5, 5.5, 5), (5, null, 'NaN', 'NaN', 'NaN', null), (6, 7, 'Infinity', 'Infinity', '-Infinity', 7),
+ (7, 1, 1e-320, 1e-320, 1e-40, 0), (8, 0, '-0', 0, '-0', 0), (9, 3, 0.1, 0.1000000000000000055511151231257827, 0.1, 1);
+INSERT 0 9
+select 9007199254740993::bigint = 9007199254740992::float8 a, 9007199254740993::bigint > 9007199254740992::float8 b, 9007199254740992::float8 < 9007199254740993::bigint c, 9007199254740993::numeric = 9007199254740992::float8 d, 16777217::int = 16777216::float4 e, 16777217::bigint = 16777216::float4 f, 0.1::float4 = 0.1::float8 g, 0.1::numeric = 0.1::float4 h, 0.1::numeric = 0.1::float8 i;
+ a | b | c | d | e | f | g | h | i 
+---+---+---+---+---+---+---+---+---
+ t | f | f | t | f | f | f | f | t
+(1 row)
+
+select id, i8 = f8 a, i8 > f8 b, i8 < f8 c, i8 <> f8 d, i8 >= f8 e, i8 <= f8 f, f8 = i8 g, f8 < i8 h, n = f8 i, n > f8 j, n < f8 k, f8 = n l, f8 > n m from t order by id;
+ id | a | b | c | d | e | f | g | h | i | j | k | l | m 
+----+---+---+---+---+---+---+---+---+---+---+---+---+---
+  1 | t | f | f | f | t | t | t | f | t | f | f | t | f
+  2 | t | f | f | f | t | t | t | f | f | f | t | f | t
+  3 | t | f | f | f | t | t | t | f | t | f | f | t | f
+  4 | f | f | t | t | f | t | f | f | t | f | f | t | f
+  5 |   |   |   |   |   |   |   |   | t | f | f | t | f
+  6 | f | f | t | t | f | t | f | f | t | f | f | t | f
+  7 | f | t | f | t | t | f | f | t | t | f | f | t | f
+  8 | t | f | f | f | t | t | t | f | t | f | f | t | f
+  9 | f | t | f | t | t | f | f | t | t | f | f | t | f
+(9 rows)
+
+select id, i8 = f4 a, i8 > f4 b, i4 = f4 c, i4 > f4 d, f4 = i4 e, n = f4 f, n > f4 g, f4 = f8 h, f4 > f8 i, f4 < f8 j, i4 = f8 k, i4 < f8 l from t order by id;
+ id | a | b | c | d | e | f | g | h | i | j | k | l 
+----+---+---+---+---+---+---+---+---+---+---+---+---
+  1 | f | t | f | t | f | f | t | f | f | t | f | t
+  2 | f | t | f | t | f | f | f | f | f | t | f | t
+  3 | t | f | f | f | f | t | f | t | f | f | f | t
+  4 | f | f | f | f | f | t | f | t | f | f | f | t
+  5 |   |   |   |   |   | t | f | t | f | f |   | 
+  6 | f | t | f | t | f | f | t | f | f | t | f | t
+  7 | f | t | f | f | f | f | f | f | t | f | f | t
+  8 | t | f | t | f | t | t | f | t | f | f | t | f
+  9 | f | t | f | t | f | f | f | f | t | f | f | f
+(9 rows)
+
+select a.id, b.id from t a, t b where a.i8 = b.f8 order by 1,2;
+ id | id 
+----+----
+  1 |  1
+  1 |  2
+  2 |  1
+  2 |  2
+  3 |  3
+  8 |  8
+(6 rows)
+
+select a.id, b.id from t a, t b where a.n = b.f8 order by 1,2;
+ id | id 
+----+----
+  1 |  1
+  1 |  2
+  2 |  9
+  3 |  3
+  4 |  4
+  5 |  5
+  6 |  6
+  7 |  7
+  8 |  8
+  9 |  9
+(10 rows)
+
+select a.id, b.id from t a, t b where a.i4 = b.f4 order by 1,2;
+ id | id 
+----+----
+  7 |  8
+  8 |  8
+(2 rows)
+
+select a.id, b.id from t a, t b where a.f4 = b.f8 order by 1,2;
+ id | id 
+----+----
+  3 |  3
+  4 |  4
+  5 |  5
+  8 |  8
+(4 rows)
+
+set enable_hashjoin = off; set enable_nestloop = off;
+SET
+SET
+select a.id, b.id from t a, t b where a.i8 = b.f8 order by 1,2;
+ id | id 
+----+----
+  1 |  1
+  1 |  2
+  2 |  1
+  2 |  2
+  3 |  3
+  8 |  8
+(6 rows)
+
+select a.id, b.id from t a, t b where a.n = b.f8 order by 1,2;
+ id | id 
+----+----
+  1 |  1
+  1 |  2
+  2 |  9
+  3 |  3
+  4 |  4
+  5 |  5
+  6 |  6
+  7 |  7
+  8 |  8
+  9 |  9
+(10 rows)
+
+select a.id, b.id from t a, t b where a.f4 = b.f8 order by 1,2;
+ id | id 
+----+----
+  3 |  3
+  4 |  4
+  5 |  5
+  8 |  8
+(4 rows)
+
+set enable_mergejoin = off; reset enable_nestloop;
+SET
+RESET
+select a.id, b.id from t a, t b where a.i8 = b.f8 order by 1,2;
+ id | id 
+----+----
+  1 |  1
+  1 |  2
+  2 |  1
+  2 |  2
+  3 |  3
+  8 |  8
+(6 rows)
+
+select a.id, b.id from t a, t b where a.n = b.f8 order by 1,2;
+ id | id 
+----+----
+  1 |  1
+  1 |  2
+  2 |  9
+  3 |  3
+  4 |  4
+  5 |  5
+  6 |  6
+  7 |  7
+  8 |  8
+  9 |  9
+(10 rows)
+
+reset all;
+RESET
+select id from t where i8 in (9007199254740992::float8, 5) order by 1;
+ id 
+----
+  1
+  2
+  4
+(3 rows)
+
+select id from t where f8 in (9007199254740993, 5) order by 1;
+ id 
+----
+  1
+  2
+(2 rows)
+
+select id from t where f8 in (9007199254740993, 5, 0.1) order by 1;
+ id 
+----
+  1
+  2
+  9
+(3 rows)
+
+select id from t where i8 in (select f8 from t) order by 1;
+ id 
+----
+  1
+  2
+  3
+  8
+(4 rows)
+
+select id from t where i8 not in (select f8 from t where f8 is not null) order by 1;
+ id 
+----
+  4
+  6
+  7
+  9
+(4 rows)
+
+select id from t where f8 in (select i8 from t) order by 1;
+ id 
+----
+  1
+  2
+  3
+  8
+(4 rows)
+
+select id from t a where exists (select 1 from t b where a.i8 = b.f8) order by 1;
+ id 
+----
+  1
+  2
+  3
+  8
+(4 rows)
+
+select id from t where i8 = any (array[9007199254740992::float8]) order by 1;
+ id 
+----
+  1
+  2
+(2 rows)
+
+select id from t where f8 = any (array[9007199254740993, 5]) order by 1;
+ id 
+----
+  1
+  2
+(2 rows)
+
+select id from t where i8 between 9007199254740992::float8 and 9007199254740992::float8 order by 1;
+ id 
+----
+  1
+  2
+(2 rows)
+
+create index on t(i8); create index on t(f8); create index on t(n); create index on t(f4);
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+analyze t; set enable_seqscan = off;
+ANALYZE
+SET
+select id from t where i8 = 9007199254740992::float8 order by 1;
+ id 
+----
+  1
+  2
+(2 rows)
+
+select id from t where f8 = 9007199254740993 order by 1;
+ id 
+----
+  1
+  2
+(2 rows)
+
+select id from t where f8 = 9007199254740993::bigint order by 1;
+ id 
+----
+  1
+  2
+(2 rows)
+
+select id from t where f8 >= 9007199254740993::numeric order by 1;
+ id 
+----
+  1
+  2
+  3
+  5
+  6
+(5 rows)
+
+select id from t where n = 9007199254740992::float8 order by 1;
+ id 
+----
+  1
+(1 row)
+
+select id from t where f4 = 0.1 order by 1;
+ id 
+----
+(0 rows)
+
+select id from t where f4 = 0.1::float4 order by 1;
+ id 
+----
+  2
+  9
+(2 rows)
+
+select id from t where f4 = 0.1::float8 order by 1;
+ id 
+----
+(0 rows)
+
+select id from t where f4 > 16777216 order by 1;
+ id 
+----
+  3
+  5
+(2 rows)
+
+select id from t where f4 = 16777217 order by 1;
+ id 
+----
+(0 rows)
+
+set enable_seqscan = on;
+SET
+prepare p1(float8) as select id from t where i8 = $1 order by 1; execute p1(9007199254740992);
+PREPARE
+ id 
+----
+  1
+  2
+(2 rows)
+
+prepare p2(bigint) as select id from t where f8 = $1 order by 1; execute p2(9007199254740993);
+PREPARE
+ id 
+----
+  1
+  2
+(2 rows)
+
+prepare p3(numeric) as select id from t where f8 = $1 order by 1; execute p3(9007199254740993);
+PREPARE
+ id 
+----
+  1
+  2
+(2 rows)
+
+select greatest(9007199254740993::bigint, 9007199254740992::float8), least(9007199254740993::bigint, 9007199254740992::float8), greatest(0.1::numeric, 0.1::float4);
+       greatest        |         least         | greatest 
+-----------------------+-----------------------+----------
+ 9.007199254740992e+15 | 9.007199254740992e+15 |      0.1
+(1 row)
+
+select case 9007199254740993::bigint when 9007199254740992::float8 then 'eq' else 'ne' end, nullif(9007199254740993::bigint, 9007199254740992::float8), 9007199254740993::bigint is distinct from 9007199254740992::float8;
+ case | nullif | ?column? 
+------+--------+----------
+ eq   |        | f
+(1 row)
+
+select max(x), min(x), count(distinct x) from (select i8::float8 x from t union all select f8 from t) s;
+ max | min | count 
+-----+-----+-------
+ NaN |   0 |    12
+(1 row)
+
+select i8 from t intersect select f8 from t order by 1;
+          i8           
+-----------------------
+                     0
+ 9.007199254740992e+15
+ 9.223372036854776e+18
+(3 rows)
+
+select x, count(*) from (values (9007199254740993::bigint::float8), (9007199254740992::float8), (9007199254740993::numeric::float8)) v(x) group by x;
+           x           | count 
+-----------------------+-------
+ 9.007199254740992e+15 |     3
+(1 row)
+
+select (9007199254740993::bigint, 1) = (9007199254740992::float8, 1), (9007199254740993::bigint, 1) < (9007199254740992::float8, 2);
+ ?column? | ?column? 
+----------+----------
+ t        | t
+(1 row)
+
+select 9007199254740993::bigint + 0::float8, 9007199254740993::bigint - 9007199254740992::float8, 9007199254740993::numeric - 9007199254740992::float8, 16777217::int + 0::float4, 16777217::int * 1::float8;
+       ?column?        | ?column? | ?column? | ?column? | ?column? 
+-----------------------+----------+----------+----------+----------
+ 9.007199254740992e+15 |        0 |        0 | 16777217 | 16777217
+(1 row)
+
+do $$ declare b bigint := 9007199254740993; f float8 := 9007199254740992; r float4 := 16777216; i int := 16777217; begin raise notice '% % % % %', b = f, b > f, i = r, f = b, 9007199254740993::numeric = f; end $$;
+NOTICE:  t f f t t
+DO
+create table u(i8 bigint check (i8 <= 9007199254740992::float8)); insert into u values (9007199254740993), (9007199254740994);
+CREATE TABLE
+ERROR:  new row for relation "u" violates check constraint "u_i8_check"
+DETAIL:  Failing row contains (9007199254740994).
+select 1 from t where i8 = 'NaN'::float8 or i4 > 'NaN'::float4;
+ ?column? 
+----------
+(0 rows)
+
+select id, i8 < 'NaN'::float8, n = 'NaN'::float8, n > 'Infinity'::float8 from t order by id;
+ id | ?column? | ?column? | ?column? 
+----+----------+----------+----------
+  1 | t        | f        | f
+  2 | t        | f        | f
+  3 | t        | f        | f
+  4 | t        | f        | f
+  5 |          | t        | t
+  6 | t        | f        | f
+  7 | t        | f        | f
+  8 | t        | f        | f
+  9 | t        | f        | f
+(9 rows)
+
+create function fp(b bigint) returns float8 language plpgsql as 'begin return b; end';
+CREATE FUNCTION
+create function fv(b bigint, n numeric) returns text language plpgsql as 'declare f float8 := b; g float8 := n; r float4 := b; begin return format(''%s %s %s %s'', f = g, f::bigint, g::bigint, r::float8::bigint); end';
+CREATE FUNCTION
+select fp(9007199254740993)::bigint, fv(9007199254740993, 9007199254740993);
+        fp        |                          fv                          
+------------------+------------------------------------------------------
+ 9007199254740992 | t 9007199254740992 9007199254740992 9007199254740992
+(1 row)
+
+select 9007199254740993::bigint::float8::bigint, (-9007199254740993::bigint)::float8::bigint, 9223372036854775807::float8 = 9223372036854775808::numeric::float8;
+       int8       |       int8        | ?column? 
+------------------+-------------------+----------
+ 9007199254740992 | -9007199254740992 | t
+(1 row)
+

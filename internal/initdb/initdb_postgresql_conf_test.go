@@ -26,7 +26,9 @@ func TestInitWritesEmbeddedSampleAsPostgresqlConf(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read postgresql.conf: %v", err)
 	}
-	want := misc.SampleConfig()
+	// initdb.c writes the text search configuration of lc_ctype always.
+	want := bytes.Replace(misc.SampleConfig(), []byte("#default_text_search_config = 'pg_catalog.simple'"),
+		[]byte("default_text_search_config = 'pg_catalog.english'"), 1)
 	if !bytes.Equal(got, want) {
 		t.Fatalf("postgresql.conf bytes differ from config.SampleConfig(): got %d bytes, want %d bytes",
 			len(got), len(want))

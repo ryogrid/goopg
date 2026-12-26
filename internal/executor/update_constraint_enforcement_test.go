@@ -90,7 +90,7 @@ func TestUpdateViaIndexEnforcesNotNull(t *testing.T) {
 	wantExecError23502(t, runDDL(t, ctx, `UPDATE t_upd_idx_nn SET v = NULL WHERE id = 1`))
 }
 
-// TestUpdateFromEnforcesNotNull covers updateOp.updateWithFrom (UPDATE ...
+// TestUpdateFromEnforcesNotNull covers updateOp.updateRow (UPDATE ...
 // FROM).
 func TestUpdateFromEnforcesNotNull(t *testing.T) {
 	ctx, cleanup := newVMFixture(t)

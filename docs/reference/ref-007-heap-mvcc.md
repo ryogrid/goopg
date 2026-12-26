@@ -137,13 +137,12 @@ goopg does not have a VM.
 ### Tuple Freezing
 
 PostgreSQL's XID space is 32-bit (about 4 billion transactions).
-To prevent XID wraparound, `FREEZE` replaces `xmin` with
-`FrozenTransactionId` (2) for tuples whose xmin is older than
-`vacuum_freeze_min_age` (default 50 million). Frozen tuples are
-considered visible regardless of their original xmin.
+To prevent XID wraparound, VACUUM sets `HEAP_XMIN_FROZEN` on tuples
+whose xmin is older than `vacuum_freeze_min_age` (default 50 million).
+Frozen tuples are visible regardless of their xmin.
 
-goopg does not freeze tuples. For long-running deployments, this
-will eventually cause XID wraparound issues.
+goopg does the same (`internal/commands/vacuum/freeze.go`), also for
+MultiXactIds.
 
 ### TOAST (The Oversized-Attribute Storage Technique)
 
@@ -192,14 +191,6 @@ on any INSERT/UPDATE on the page.
 
 **Impact:** Enables index-only scans and reduces VACUUM I/O for
 read-heavy workloads.
-
-### P2: Tuple Freezing
-
-Add `freezePage` that scans a page and replaces `xmin` with
-`FrozenTransactionId` for tuples older than the freeze horizon.
-Call it during VACUUM on pages that haven't been frozen recently.
-
-**Impact:** Prevents XID wraparound on long-running deployments.
 
 ## References
 

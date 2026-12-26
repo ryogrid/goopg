@@ -1,6 +1,10 @@
 package optimizer
 
-import "github.com/goopg/goopg/internal/parser"
+import (
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
+)
 
 // JoinKeyPair is one equi-join clause of a hash or merge join, already
 // oriented: `Left` references only the join's left input, `Right` only
@@ -35,6 +39,8 @@ import "github.com/goopg/goopg/internal/parser"
 type JoinKeyPair struct {
 	Left  Expr
 	Right Expr
+	// Enum says that both sides are of one enum type.
+	Enum bool
 }
 
 // forEachEqualityForHash calls fn for every AND-conjunct of pred that is
@@ -48,10 +54,13 @@ type JoinKeyPair struct {
 // extracted core of `splitEqualityForHash` (which keeps its exact former
 // behaviour by stopping at the first pair) so that the single-pair and
 // full-list views can never disagree about what counts as a hash key.
-func forEachEqualityForHash(pred Expr, leftWidth int, fn func(l, r Expr) bool) {
+func forEachEqualityForHash(pred Expr, leftWidth int, algo JoinAlgo, cat catalog.Catalog, fn func(l, r Expr) bool) {
 	for _, conjunct := range splitAnd(pred) {
 		bin, ok := conjunct.(*BinaryOp)
-		if !ok || bin.Op != parser.OpEq {
+		if !ok || bin.Op != parser.OpEq || exprListHasVolatileBuiltin([]Expr{bin}, cat) {
+			continue // volatile: see dropVolatileKeys
+		}
+		if unusableKey(bin, algo == JoinAlgoHash) {
 			continue
 		}
 		lSide := hashKeyExprSide(bin.Left, leftWidth)
@@ -84,9 +93,9 @@ func hashKeyExprSide(e Expr, leftWidth int) joinSide {
 
 // splitAllEqualitiesForHash returns EVERY usable equi-pair of pred, in
 // conjunct order. `splitEqualityForHash` returns only the first.
-func splitAllEqualitiesForHash(pred Expr, leftWidth int) []JoinKeyPair {
+func splitAllEqualitiesForHash(pred Expr, leftWidth int, cat catalog.Catalog) []JoinKeyPair {
 	var pairs []JoinKeyPair
-	forEachEqualityForHash(pred, leftWidth, func(l, r Expr) bool {
+	forEachEqualityForHash(pred, leftWidth, JoinAlgoHash, cat, func(l, r Expr) bool {
 		pairs = append(pairs, JoinKeyPair{Left: l, Right: r})
 		return true
 	})
@@ -98,9 +107,9 @@ func splitAllEqualitiesForHash(pred Expr, leftWidth int) []JoinKeyPair {
 //
 // WHY IT RUNS AS ONE LATE PASS RATHER THAN AT EACH CONSTRUCTION SITE.
 // Nine sites assign `LeftKey`/`RightKey` (planner.go, pushdown.go,
-// bushy.go, unnest.go ×5, inner_join_qual_pushdown.go) and at least six
+// bushy.go, planwalk.go ×5, inner_join_qual_pushdown.go) and at least six
 // later passes REWRITE the key or predicate expressions in place —
-// `reresolveJoinByName`'s predRebind, bushy's subRemap, FoldConstants,
+// bushy's subRemap, FoldConstants,
 // `lowerSubPlanParams`, the qual-placement passes, and (until P2.2
 // retired it) `reselectDegenerateHashKeys`, which re-picked the pair
 // outright. A field filled early is a field those passes must all be taught to
@@ -116,8 +125,8 @@ func splitAllEqualitiesForHash(pred Expr, leftWidth int) []JoinKeyPair {
 // condition. `(*Join).Residual` is the non-equijoin projection; since P2.2
 // the executor takes its own narrower split from `ExecHashKeyPlan`
 // (join_exec_keys.go), which is what the hash table is keyed on.
-func fillJoinHashKeys(root Node) {
-	fillJoinHashKeysNodes(root)
+func fillJoinHashKeys(root Node, cat catalog.Catalog) {
+	fillJoinHashKeysNodes(root, cat)
 	// Sublink bodies are plans of their own hanging off expressions, not
 	// off planChildren, so the node walk cannot reach them. `scopeDescend`
 	// is exactly the exprwalk policy for "hand me the inner Node and I
@@ -129,7 +138,7 @@ func fillJoinHashKeys(root Node) {
 	// idempotent, so overlapping visits are harmless.
 	walkPlanExprs(root, func(e Expr) {
 		walkExprRefs(e, scopeDescend, exprVisitor{
-			OnScope: func(inner Node) { fillJoinHashKeys(inner) },
+			OnScope: func(inner Node) { fillJoinHashKeys(inner, cat) },
 		})
 	})
 }
@@ -138,58 +147,58 @@ func fillJoinHashKeys(root Node) {
 // arms were mirrored from `reselectDegenerateHashKeys` — the other late
 // pass over join keys, retired by P2.2 — so this pass reaches exactly the
 // subtrees key rewriting always did.
-func fillJoinHashKeysNodes(n Node) {
+func fillJoinHashKeysNodes(n Node, cat catalog.Catalog) {
 	if n == nil {
 		return
 	}
 	switch x := n.(type) {
 	case *Explain:
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	case *Filter:
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	case *Join:
-		fillOneJoinHashKeys(x)
-		fillJoinHashKeysNodes(x.Left)
-		fillJoinHashKeysNodes(x.Right)
+		fillOneJoinHashKeys(x, cat)
+		fillJoinHashKeysNodes(x.Left, cat)
+		fillJoinHashKeysNodes(x.Right, cat)
 	case *NestedLoopIndexJoin:
-		fillJoinHashKeysNodes(x.Outer)
-		fillJoinHashKeysNodes(x.Inner)
+		fillJoinHashKeysNodes(x.Outer, cat)
+		fillJoinHashKeysNodes(x.Inner, cat)
 	case *CTEScan:
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	case *SubqueryScan:
 		// M0146-0005w: labelling pass-through.
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	case *Materialize:
 		// M0146-0010: transparent wrapper — descend.
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	case *CTEDMLPrefix:
-		fillJoinHashKeysNodes(x.Body)
+		fillJoinHashKeysNodes(x.Body, cat)
 	case *Project:
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	case *Sort:
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	case *Limit:
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	case *Aggregate:
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	case *WindowAgg:
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	case *Distinct:
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	case *DistinctOn:
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	case *SetOp:
-		fillJoinHashKeysNodes(x.Left)
-		fillJoinHashKeysNodes(x.Right)
+		fillJoinHashKeysNodes(x.Left, cat)
+		fillJoinHashKeysNodes(x.Right, cat)
 	case *RecursiveUnion:
-		fillJoinHashKeysNodes(x.Anchor)
-		fillJoinHashKeysNodes(x.Recursive)
+		fillJoinHashKeysNodes(x.Anchor, cat)
+		fillJoinHashKeysNodes(x.Recursive, cat)
 	case *Gather:
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	case *GatherMerge:
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	case *LockRows:
-		fillJoinHashKeysNodes(x.Child)
+		fillJoinHashKeysNodes(x.Child, cat)
 	}
 }
 
@@ -206,7 +215,7 @@ func fillJoinHashKeysNodes(n Node) {
 // The extra pairs are CLONED when they are ColumnRefs (the M0097-0060
 // lesson): they otherwise alias the `Predicate` nodes, and a future pass
 // that rebinds an index in the predicate would silently move a key.
-func fillOneJoinHashKeys(j *Join) {
+func fillOneJoinHashKeys(j *Join, cat catalog.Catalog) {
 	j.HashKeys = nil
 	if j.Algo != JoinAlgoHash && j.Algo != JoinAlgoMerge {
 		return
@@ -216,7 +225,7 @@ func fillOneJoinHashKeys(j *Join) {
 	}
 	pairs := []JoinKeyPair{{Left: j.LeftKey, Right: j.RightKey}}
 	leftWidth := len(j.Left.Output())
-	forEachEqualityForHash(j.Predicate, leftWidth, func(l, r Expr) bool {
+	forEachEqualityForHash(j.Predicate, leftWidth, j.Algo, cat, func(l, r Expr) bool {
 		for _, have := range pairs {
 			if exprEqual(have.Left, l) && exprEqual(have.Right, r) {
 				return true
@@ -230,6 +239,13 @@ func fillOneJoinHashKeys(j *Join) {
 	// `pairs`, and every later equality is joinqual.
 	if j.Algo == JoinAlgoMerge && j.MergeKeyCount > 0 && len(pairs) > j.MergeKeyCount {
 		pairs = pairs[:j.MergeKeyCount]
+	}
+	for i := range pairs {
+		lt, lok := j.keyExprType(pairs[i].Left)
+		rt, rok := j.keyExprType(pairs[i].Right)
+		if cat != nil && lok && rok && !lt.IsArray && !rt.IsArray && lt.Name == rt.Name && !parsefunc.IsBuiltinType(lt.Name) {
+			_, pairs[i].Enum = cat.LookupEnum(lt.Name)
+		}
 	}
 	j.HashKeys = pairs
 }

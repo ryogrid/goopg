@@ -3,7 +3,6 @@ package executor
 import (
 	"fmt"
 	"net"
-	"strings"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
@@ -55,7 +54,7 @@ import (
 // `serial2` are the sequence-backed spellings of int2, matching how isInt4Type
 // folds in `serial`.
 func isInt2Type(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "smallint", "smallserial", "serial2":
 		return true
 	default:
@@ -70,7 +69,7 @@ func isInt2Type(name string) bool {
 // resolves NAME→OID on encode through regIdentifierInput exactly like its five
 // siblings, rather than failing a name probe with 22P02.
 func isOidType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "oid":
 		return true
 	default:
@@ -78,25 +77,17 @@ func isOidType(name string) bool {
 	}
 }
 
-// isRegType returns true for the six reg* types (regproc, regprocedure,
-// regclass, regtype, regrole, regcollation). Their DEFAULT btree opclass is
+// isRegType returns true for the reg* types. Their DEFAULT btree opclass is
 // oid_ops, so the KEY is the same 8-byte unsigned oidcmp form the oid arm
 // produces — but unlike oid they must resolve NAME→OID on encode
 // (regIdentifierInput, regproc.c:882 regclassin et al.) and render OID→name on
 // decode, which is why they get their own arm in encodeBTreeKeyForColumn /
 // arrayKeyElemRenderer rather than riding the numeric-only oid arm.
-func isRegType(name string) bool {
-	switch strings.ToLower(name) {
-	case "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation":
-		return true
-	default:
-		return false
-	}
-}
+func isRegType(name string) bool { return isRegIdentifierTypeName(name) }
 
 // isBoolType returns true for the boolean type.
 func isBoolType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "bool", "boolean":
 		return true
 	default:
@@ -106,14 +97,14 @@ func isBoolType(name string) bool {
 
 // isByteaType returns true for the binary-string type.
 func isByteaType(name string) bool {
-	return strings.ToLower(name) == "bytea"
+	return name == "bytea"
 }
 
 // isTimeOfDayType returns true for `time without time zone` ONLY. It must not
 // answer for `timetz`, which is a DIFFERENT key encoding (12 bytes, not 8 —
 // see isTimeTzType), nor for `timestamp`, which has its own predicate.
 func isTimeOfDayType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "time", "time without time zone":
 		return true
 	default:
@@ -123,7 +114,7 @@ func isTimeOfDayType(name string) bool {
 
 // isTimeTzType returns true for `time with time zone`.
 func isTimeTzType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "timetz", "time with time zone":
 		return true
 	default:
@@ -181,7 +172,7 @@ func coerceScalarKeyStringDatum(v Datum, col *catalog.Column, pos int) (Datum, *
 			typ = "oid"
 		}
 		return v, &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typ, s)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typ, s)}
 	case isBoolType(col.Type.Name):
 		// evalCast owns the accepted boolean spellings ("t"/"yes"/"on"/…);
 		// duplicating that list here is exactly the sibling-drift this file's
@@ -189,7 +180,7 @@ func coerceScalarKeyStringDatum(v Datum, col *catalog.Column, pos int) (Datum, *
 		d, err := evalCast(v, "bool", pos, nil)
 		if err != nil {
 			return v, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type boolean: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type boolean: \"%s\"", s)}
 		}
 		return d, nil
 	case isByteaType(col.Type.Name):
@@ -199,7 +190,7 @@ func coerceScalarKeyStringDatum(v Datum, col *catalog.Column, pos int) (Datum, *
 				return v, ee
 			}
 			return v, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type bytea: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type bytea: \"%s\"", s)}
 		}
 		return NewBytesDatum(b), nil
 	case isTimeTzType(col.Type.Name):
@@ -209,7 +200,7 @@ func coerceScalarKeyStringDatum(v Datum, col *catalog.Column, pos int) (Datum, *
 				return v, ee
 			}
 			return v, &ExecError{Code: "22007", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type time with time zone: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type time with time zone: \"%s\"", s)}
 		}
 		return NewTimeTZDatum(t, offsetSecs), nil
 	case isTimeOfDayType(col.Type.Name):
@@ -219,7 +210,7 @@ func coerceScalarKeyStringDatum(v Datum, col *catalog.Column, pos int) (Datum, *
 				return v, ee
 			}
 			return v, &ExecError{Code: "22007", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type time: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type time: \"%s\"", s)}
 		}
 		return NewTimeOfDayDatum(t), nil
 	}
@@ -279,6 +270,16 @@ func encodeScalarBTreeKey(v Datum, col *catalog.Column, pos int) (key []byte, ha
 		// key is lossy on purpose.
 		k, encErr := encodeIntervalBTreeKey(v, col.Name, pos)
 		return k, true, encErr
+	case col.Type.Name == "jsonb":
+		k, encErr := encodeJSONBBTreeKey(v, col, pos)
+		return k, true, encErr
+	case catalog.IsBuiltinRangeType(col.Type.Name) && !col.Type.IsArray:
+		ctx := &Context{}
+		k, err := newKeyEncoder(ctx, catalog.Type{Name: col.Type.Name})(ctx, nil, v)
+		if err != nil {
+			return nil, true, keyExecError(err, pos)
+		}
+		return k, true, nil
 	case isTimeOfDayType(col.Type.Name):
 		if v.Kind != KindTime {
 			return nil, true, &ExecError{Code: "42804", Pos: pos,
@@ -362,6 +363,8 @@ func decodeScalarBTreeKey(key []byte, typeName string) (d Datum, n int, handled 
 		// Refused by construction, not unimplemented — see
 		// intervalKeyNotDecodable.
 		return NullDatum, 0, true, intervalKeyNotDecodable()
+	case typeName == "jsonb", catalog.IsBuiltinRangeType(typeName):
+		return NullDatum, 0, true, fmt.Errorf("btree: a %s key does not hold the value", typeName)
 	case isTimeOfDayType(typeName):
 		if len(key) < 8 {
 			return NullDatum, 0, true, fmt.Errorf("btree: time key truncated, got %d bytes", len(key))

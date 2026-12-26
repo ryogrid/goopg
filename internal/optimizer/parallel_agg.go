@@ -48,7 +48,7 @@ func AggregateIsDecomposable(call AggregateCall) bool {
 		if ua.CombineFunc == "" || ua.Parallel != "safe" {
 			return false
 		}
-		if strings.EqualFold(ua.SType, "internal") && ua.SerialFunc == "" {
+		if ua.SType == "internal" && ua.SerialFunc == "" {
 			return false
 		}
 		return true
@@ -58,7 +58,7 @@ func AggregateIsDecomposable(call AggregateCall) bool {
 	case "count", "sum", "avg", "min", "max",
 		"bool_and", "every", "bool_or",
 		"bit_and", "bit_or", "bit_xor",
-		"any_value",
+		"any_value", "range_intersect_agg",
 		"var_pop", "var_samp", "variance", "stddev_pop", "stddev_samp", "stddev",
 		"regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy",
 		"covar_pop", "covar_samp", "regr_r2", "regr_slope", "regr_intercept", "corr":
@@ -69,7 +69,7 @@ func AggregateIsDecomposable(call AggregateCall) bool {
 		// agg_args_support_sendreceive: record_recv needs the anonymous
 		// record's typmod) — so an anonymous-record argument keeps the
 		// aggregate whole (aggregates.sql: array_agg over a subquery row).
-		if strings.EqualFold(call.InputType.Name, "record") {
+		if call.InputType.Name == "record" {
 			return false
 		}
 		return true
@@ -122,11 +122,11 @@ func AggregateIsOrderSensitive(call AggregateCall) bool {
 		return false
 	}
 	switch normalizeAggName(call.Name) {
-	case "array_agg", "string_agg", "json_agg", "jsonb_agg", "xmlagg",
-		"json_object_agg", "jsonb_object_agg":
+	case "array_agg", "string_agg", "xmlagg":
 		return true
 	}
-	return false
+	_, ok := JSONAggregate(normalizeAggName(call.Name))
+	return ok
 }
 
 // aggregateSplitIsSafe reports whether a whole Aggregate node may be split.

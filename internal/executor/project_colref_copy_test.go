@@ -28,6 +28,7 @@ func TestProjectColumnRefCopyMatchesEval(t *testing.T) {
 	}
 	targets := []optimizer.Expr{
 		col(2), col(0), &optimizer.BinaryOp{Op: parser.OpAdd, Left: col(0), Right: col(1)}, col(0), col(1),
+		&optimizer.IntegerConst{Value: 5}, &optimizer.NullConst{},
 	}
 	p := &projectOp{child: &stubRowsOp{schema: schema, rows: rows}, targets: targets, schema: schema}
 	ctx := NewContext()

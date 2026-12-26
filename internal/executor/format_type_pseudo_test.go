@@ -18,3 +18,28 @@ func TestFormatTypeOIDInternalPseudoType(t *testing.T) {
 		t.Errorf("formatTypeOID(2281, -1) = %q, want %q", got, "internal")
 	}
 }
+
+// TestFormatTypeOIDTimePrecision pins format_type for the time and
+// timestamp types and their arrays: the fractional-seconds precision is
+// rendered as timestamptypmodout / timetypmodout do, between the base name
+// and the zone words. Expected values are PG 18.3's. M0149-0001h1a41.
+func TestFormatTypeOIDTimePrecision(t *testing.T) {
+	for _, tc := range []struct {
+		oid, typmod int64
+		want        string
+	}{
+		{1114, 2, "timestamp(2) without time zone"},
+		{1114, -1, "timestamp without time zone"},
+		{1184, 0, "timestamp(0) with time zone"},
+		{1083, 3, "time(3) without time zone"},
+		{1266, 6, "time(6) with time zone"},
+		{1115, 2, "timestamp(2) without time zone[]"},
+		{1185, -1, "timestamp with time zone[]"},
+		{1183, 1, "time(1) without time zone[]"},
+		{1270, 4, "time(4) with time zone[]"},
+	} {
+		if got := formatTypeOID(tc.oid, tc.typmod); got != tc.want {
+			t.Errorf("formatTypeOID(%d, %d) = %q, want %q", tc.oid, tc.typmod, got, tc.want)
+		}
+	}
+}

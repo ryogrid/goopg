@@ -56,7 +56,7 @@ func TestAlterColumnResetOptionsClearsNamedEntriesOnly(t *testing.T) {
 	// re-deriving a full heap query harness here.
 	attoptionsIdx := pgAttributeColIdxForTest(t, "attoptions")
 	row := buildUserPGAttributeRow(nil, tbl, col)
-	if got := row[attoptionsIdx].StringValue(); got != "{n_distinct_inherited=-0.1}" {
+	if got := textArrayForTest(t, row[attoptionsIdx]); got != "{n_distinct_inherited=-0.1}" {
 		t.Errorf("attoptions after RESET (n_distinct) = %q, want {n_distinct_inherited=-0.1}", got)
 	}
 }

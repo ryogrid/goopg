@@ -267,12 +267,14 @@ const (
 	// FieldInternalPosition is an offset into FieldInternalQuery.
 	FieldInternalPosition byte = 'p'
 	FieldInternalQuery    byte = 'q'
-	FieldSchema   byte = 's'
-	FieldTable    byte = 't'
-	FieldColumn   byte = 'c'
-	FieldFile     byte = 'F'
-	FieldLine     byte = 'L'
-	FieldRoutine  byte = 'R'
+	FieldSchema           byte = 's'
+	FieldTable            byte = 't'
+	FieldColumn           byte = 'c'
+	FieldDataType         byte = 'd'
+	FieldConstraint       byte = 'n'
+	FieldFile             byte = 'F'
+	FieldLine             byte = 'L'
+	FieldRoutine          byte = 'R'
 )
 
 // WriteErrorResponse emits 'E' / [code,value\0]+ / \0, drops a held
@@ -281,6 +283,11 @@ func (fw *FrameWriter) WriteErrorResponse(fields []ErrorField) error {
 	fw.holdTag, fw.hasTag, fw.heldTag = false, false, ""
 	err := fw.writeFieldedMessage(MsgErrorResponse, fields)
 	if fw.OnErrorSent != nil {
+		// As send_message_to_frontend does. The abort can take a while, and clients
+		// show warnings that arrive together with the error before it.
+		if ferr := fw.Flush(); err == nil {
+			err = ferr
+		}
 		fw.OnErrorSent()
 	}
 	return err

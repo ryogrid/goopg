@@ -3,6 +3,7 @@ package postmaster
 import (
 	"testing"
 
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -61,8 +62,8 @@ func TestStmtRequiresSnapshot(t *testing.T) {
 		if err != nil || len(stmts) != 1 {
 			t.Fatalf("parse %q: %v", q, err)
 		}
-		if got := stmtRequiresSnapshot(stmts[0]); got != want {
-			t.Errorf("stmtRequiresSnapshot(%q) = %v, want %v", q, got, want)
+		if got := executor.StmtRequiresSnapshot(stmts[0]); got != want {
+			t.Errorf("executor.StmtRequiresSnapshot(%q) = %v, want %v", q, got, want)
 		}
 	}
 }

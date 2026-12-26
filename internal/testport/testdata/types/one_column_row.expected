@@ -1,0 +1,310 @@
+-- functions that return a row with one column
+create table c1(c text); insert into c1 values('x'),(null);
+CREATE TABLE
+INSERT 0 2
+create type ct as (n int);
+CREATE TYPE
+create function f1() returns setof c1 stable language sql as $$ select * from c1 $$;
+CREATE FUNCTION
+create function f3() returns c1 stable language sql as $$ select c from c1 $$;
+CREATE FUNCTION
+create function f5() returns setof c1 language plpgsql as $$ begin return query select * from c1; end $$;
+CREATE FUNCTION
+create function f6() returns setof c1 language plpgsql as $$ declare r c1; begin for r in select * from c1 loop return next r; end loop; end $$;
+CREATE FUNCTION
+create function f7() returns c1 language plpgsql as $$ declare r c1; begin select * into r from c1 limit 1; return r; end $$;
+CREATE FUNCTION
+create function f8() returns ct language sql as $$ select 7 $$;
+CREATE FUNCTION
+create function f9(out n int) language sql as $$ select 7 $$;
+CREATE FUNCTION
+create function f10(out r c1) language sql as $$ select c1 from c1 limit 1 $$;
+CREATE FUNCTION
+create function f11() returns setof c1 language sql as $$ select c1 from c1 $$;
+CREATE FUNCTION
+create function f12() returns table(q int) language sql as $$ select 3 $$;
+CREATE FUNCTION
+create function f13() returns table(q c1) language sql as $$ select c1 from c1 $$;
+CREATE FUNCTION
+create function f14() returns ct language sql as $$ select null::int $$;
+CREATE FUNCTION
+create function f15() returns ct language sql as $$ select null::ct $$;
+CREATE FUNCTION
+create function f16() returns setof int language sql as $$ select 3 $$;
+CREATE FUNCTION
+select * from f1(); select f1(); select (f1()).c; select * from f3(); select f3(); select (f3()).c; select c from f3();
+ c 
+---
+ x
+ 
+(2 rows)
+
+ f1  
+-----
+ (x)
+ ()
+(2 rows)
+
+ c 
+---
+ x
+ 
+(2 rows)
+
+ c 
+---
+ x
+(1 row)
+
+ f3  
+-----
+ (x)
+(1 row)
+
+ c 
+---
+ x
+(1 row)
+
+ c 
+---
+ x
+(1 row)
+
+select * from f5(); select f5(); select * from f6(); select f6(); select * from f7(); select f7();
+ c 
+---
+ x
+ 
+(2 rows)
+
+ f5  
+-----
+ (x)
+ ()
+(2 rows)
+
+ c 
+---
+ x
+ 
+(2 rows)
+
+ f6  
+-----
+ (x)
+ ()
+(2 rows)
+
+ c 
+---
+ x
+(1 row)
+
+ f7  
+-----
+ (x)
+(1 row)
+
+select * from f8(); select f8(); select n+1 from f8(); select * from f9(); select f9(); select * from f10(); select f10();
+ n 
+---
+ 7
+(1 row)
+
+ f8  
+-----
+ (7)
+(1 row)
+
+ ?column? 
+----------
+        8
+(1 row)
+
+ n 
+---
+ 7
+(1 row)
+
+ f9 
+----
+  7
+(1 row)
+
+ c 
+---
+ x
+(1 row)
+
+ f10 
+-----
+ (x)
+(1 row)
+
+select * from f11(); select f11(); select * from f13(); select f13(); select * from f14(); select f14(); select * from f15(); select f15(); select * from f16();
+ c 
+---
+ x
+ 
+(2 rows)
+
+ f11 
+-----
+ (x)
+ ()
+(2 rows)
+
+ c 
+---
+ x
+ 
+(2 rows)
+
+ f13 
+-----
+ (x)
+ ()
+(2 rows)
+
+ n 
+---
+  
+(1 row)
+
+ f14 
+-----
+ ()
+(1 row)
+
+ n 
+---
+  
+(1 row)
+
+ f15 
+-----
+ 
+(1 row)
+
+ f16 
+-----
+   3
+(1 row)
+
+select f3() is null, (select z is null from f15() z);
+ ?column? | ?column? 
+----------+----------
+ f        | t
+(1 row)
+
+-- a field that looks like a row, or has a comma
+create type ct2 as (c text);
+CREATE TYPE
+create function g5() returns setof ct2 language plpgsql as $$ begin return query select 'a,b'::text union all select '(q)' union all select null; end $$;
+CREATE FUNCTION
+create function g6() returns setof ct2 language plpgsql as $$ declare r ct2; begin r.c := 'a,b'; return next r; r := row('(z)'); return next r; for r in select 'l,m' loop return next r; end loop; end $$;
+CREATE FUNCTION
+create function g7() returns ct2 language plpgsql as $$ declare r ct2; begin r.c := 'a,b'; return r; end $$;
+CREATE FUNCTION
+create function g9() returns ct2 language plpgsql as $$ declare r record; begin select 'a,b' as c into r; return r; end $$;
+CREATE FUNCTION
+create function g10() returns ct2 language plpgsql as $$ begin return null; end $$;
+CREATE FUNCTION
+create function g13() returns ct2 language plpgsql as $$ declare r ct2; begin return r; end $$;
+CREATE FUNCTION
+create function g14() returns ct2 language plpgsql as $$ begin return (select row('u')::ct2); end $$;
+CREATE FUNCTION
+select g5(); select * from g5();
+   g5    
+---------
+ ("a,b")
+ ("(q)")
+ ()
+(3 rows)
+
+  c  
+-----
+ a,b
+ (q)
+ 
+(3 rows)
+
+select g6(); select * from g6();
+   g6    
+---------
+ ("a,b")
+ ("(z)")
+ ("l,m")
+(3 rows)
+
+  c  
+-----
+ a,b
+ (z)
+ l,m
+(3 rows)
+
+select g7(); select * from g7();
+   g7    
+---------
+ ("a,b")
+(1 row)
+
+  c  
+-----
+ a,b
+(1 row)
+
+select g9(); select * from g9();
+   g9    
+---------
+ ("a,b")
+(1 row)
+
+  c  
+-----
+ a,b
+(1 row)
+
+select g10(); select * from g10();
+ g10 
+-----
+ 
+(1 row)
+
+ c 
+---
+ 
+(1 row)
+
+select g13(); select * from g13();
+ g13 
+-----
+ 
+(1 row)
+
+ c 
+---
+ 
+(1 row)
+
+select g14(); select * from g14();
+ g14 
+-----
+ (u)
+(1 row)
+
+ c 
+---
+ u
+(1 row)
+
+select (g7()).c, (g5()).c;
+  c  |  c  
+-----+-----
+ a,b | a,b
+ a,b | (q)
+ a,b | 
+(3 rows)
+

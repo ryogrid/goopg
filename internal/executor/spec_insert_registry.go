@@ -95,7 +95,10 @@ func (r *specInsertRegistry) WaitForSpecToken(ctx context.Context, targetXID sto
 	go func() {
 		select {
 		case <-ctx.Done():
+			// Under the lock, or a waiter about to park misses it.
+			r.mu.Lock()
 			r.cond.Broadcast()
+			r.mu.Unlock()
 		case <-done:
 		}
 	}()

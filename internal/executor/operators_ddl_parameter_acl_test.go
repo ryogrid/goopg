@@ -3,6 +3,7 @@ package executor
 import (
 	"testing"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -67,7 +68,7 @@ func TestExecParameterACLChangeRejectsUnknownName(t *testing.T) {
 	if !ok || execErr.Code != "42704" {
 		t.Fatalf("expected 42704 for unrecognized parameter name, got %#v", err)
 	}
-	if got := cat.ParameterACLEntries(); len(got) != 0 {
+	if got := cat.ParameterACLs(); len(got) != 0 {
 		t.Fatalf("a rejected GRANT must not materialize a pg_parameter_acl row, got %+v", got)
 	}
 }
@@ -87,9 +88,9 @@ func TestExecParameterACLChangeAcceptsKnownAndCustomNames(t *testing.T) {
 	if err := op.execParameterACLChange(pc); err != nil {
 		t.Fatalf("expected GRANT to succeed, got %v", err)
 	}
-	got := cat.ParameterACLEntries()
+	got := cat.ParameterACLs()
 	if len(got) != 2 {
-		t.Fatalf("ParameterACLEntries len = %d, want 2: %+v", len(got), got)
+		t.Fatalf("ParameterACLs len = %d, want 2: %+v", len(got), got)
 	}
 }
 
@@ -112,7 +113,7 @@ func TestExecParameterACLChangeRevokeOnUnknownNameIsNoop(t *testing.T) {
 	if err := op.execParameterACLChange(pc); err != nil {
 		t.Fatalf("REVOKE on a never-granted parameter should be a no-op, got error %v", err)
 	}
-	if got := cat.ParameterACLEntries(); len(got) != 0 {
+	if got := cat.ParameterACLs(); len(got) != 0 {
 		t.Fatalf("REVOKE on a never-granted parameter must not materialize a row, got %+v", got)
 	}
 }
@@ -126,7 +127,7 @@ func TestExecParameterACLChangeRevokeOnUnknownNameIsNoop(t *testing.T) {
 // never runs again.
 func TestExecParameterACLChangeSecondGrantSkipsRevalidation(t *testing.T) {
 	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
-	cat.ParameterACLOID("already_materialized") // simulate a prior successful GRANT
+	cat.SetParameterACL(catalog.ParameterACL{Name: "already_materialized"}) // simulate a prior successful GRANT
 
 	unknownGetSetting := func(name string) (string, bool) { return "", false }
 	op := &ddlOp{ctx: &Context{Catalog: cat, GetSetting: unknownGetSetting}}

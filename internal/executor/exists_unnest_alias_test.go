@@ -21,7 +21,7 @@ import (
 // scans in ONE tree; whichever scan registers first under the raw
 // SourceTableIdx key wins the printed name for every ColumnRef carrying
 // that value, including the ones that meant the OTHER table.
-// remapSourceTableIdx (unnest.go) fixes this by shifting the entire inner
+// remapSourceTableIdx (planwalk.go) fixes this by shifting the entire inner
 // plan's SourceTableIdx numbering (schema columns and embedded ColumnRefs
 // alike) past anything the outer side uses, so the two scopes can never
 // collide once merged into one EXPLAIN tree.

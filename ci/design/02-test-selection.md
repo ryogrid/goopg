@@ -74,13 +74,26 @@ timeout it replaced.
 ### Lane H step 1 — oracle-port suite (`stage-testport.sh`)
 
 ```bash
+# three sequential shards, each appended to "$RUN_DIR/testport/go-test.log"
 GOOPG_CG_UNIT=goopg-nightly-testport GOOPG_MEM_HIGH=6G GOOPG_MEM_MAX=8G \
   scripts/goopg-test-run.sh \
-  go test -v -timeout 120m ./internal/testport/ \
-  2>&1 | tee "$RUN_DIR/testport/go-test.log"
+  go test -v -timeout 120m -run '^TestPort_Recovery' ./internal/testport/
+#   ... -run '^TestPort_Subscription' ...
+#   ... -skip '^TestPort_(Recovery|Subscription)' ...
 ```
 
-**No `-run` filter — deliberate.** 56 of the 60 must-pass rows name
+**Sharded since 2026-12-23** (AI-20261223-011648-001). The single 120 m
+invocation timed out every night from 2026-12-12 on: the M0149 recovery and
+subscription TAP ports grew to ~80 min and ~30 min, so the package passed
+2 h and 161 of 663 tests, `TestPort_RegressSuite` among them, never
+started. Each shard now has its own budget (`TESTPORT_SHARD_TIMEOUT`,
+default 120m). The stage takes about 3 h instead of being cut off at 2 h.
+The third shard is a `-skip` complement, not a `-run` filter, so the rule
+below still holds: every test in the package runs. `summarize.py` names a
+shard's `-timeout` panic as `testport/timeout`, with the test that was
+running, instead of the generic "no parseable cause" stage item.
+
+**No `-run` filter on the package as a whole — deliberate.** 56 of the 60 must-pass rows name
 `TestPort_*` functions, but 4 (`e2e-failover-pg-to-goopg-async/sync`,
 `e2e-failover-goopg-to-pg-async/sync`) are pinned by
 `TestE2E_FailoverPGtoGoopg` / `TestE2E_FailoverGoopgToPG`

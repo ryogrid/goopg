@@ -274,21 +274,10 @@ func pgCanMakeShort(b []byte) bool {
 // uint16 halves in struct order (bi_hi, bi_lo), so block 3 is {0,0,3,0} and
 // not {3,0,0,0}. Getting this backwards makes PG read block 196608 — the trap
 // already documented at internal/initdb/btree_index_bootstrap.go.
-func PutPGItemPointer(dst []byte, tid storage.ItemPointer) {
-	binary.LittleEndian.PutUint16(dst[0:2], uint16(uint32(tid.Block)>>16))
-	binary.LittleEndian.PutUint16(dst[2:4], uint16(uint32(tid.Block)&0xFFFF))
-	binary.LittleEndian.PutUint16(dst[4:6], tid.Offset)
-}
+func PutPGItemPointer(dst []byte, tid storage.ItemPointer) { storage.PutItemPointer(dst, tid) }
 
 // PGItemPointerAt reads the ItemPointerData at src[0:6].
-func PGItemPointerAt(src []byte) storage.ItemPointer {
-	hi := uint32(binary.LittleEndian.Uint16(src[0:2]))
-	lo := uint32(binary.LittleEndian.Uint16(src[2:4]))
-	return storage.ItemPointer{
-		Block:  storage.BlockNumber(hi<<16 | lo),
-		Offset: binary.LittleEndian.Uint16(src[4:6]),
-	}
-}
+func PGItemPointerAt(src []byte) storage.ItemPointer { return storage.ItemPointerAt(src) }
 
 func pgTInfo(raw []byte) uint16 { return binary.LittleEndian.Uint16(raw[6:8]) }
 

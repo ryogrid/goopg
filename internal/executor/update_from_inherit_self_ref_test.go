@@ -3,10 +3,10 @@ package executor
 import "testing"
 
 // TestUpdateFromSelfReferentialAggregateInheritedTarget guards against a
-// self-deadlock in updateOp.updateWithFrom's non-HOT write path
+// self-deadlock in updateOp.updateRow's non-HOT write path
 // (M-NIGHTLY with-regress hang triage, 2026-07-14): a row sourced from an
 // inheritance child (puSrcRel != rel) always takes the "!used" branch,
-// which Pin+Lock'd the block once, then — when isConcurrentlyUpdated was
+// which Pin+Lock'd the block once, then — when heapTupleUpdateStatus was
 // false (the common case) — fell through to an unconditional second
 // Pin+Lock on the same block without releasing the first, deadlocking the
 // connection's own goroutine against itself. Reproduces

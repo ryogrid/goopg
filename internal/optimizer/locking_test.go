@@ -136,22 +136,22 @@ func TestPlanSkipLockedLiftsLimitAboveLockRows(t *testing.T) {
 	}
 }
 
-// TestPlanForUpdateLimitNoSkipKeepsLimitBelow — guardrail: a plain
-// FOR UPDATE ... LIMIT (no SKIP LOCKED) keeps the default plan shape
-// (LockRows at the top, Limit below it). The lift is scoped to SKIP LOCKED
-// so existing FOR UPDATE plans (incl. TPC-H) are byte-for-byte unchanged.
-func TestPlanForUpdateLimitNoSkipKeepsLimitBelow(t *testing.T) {
+// TestPlanForUpdateLimitAboveLockRows — grouping_planner puts Limit above
+// LockRows for every wait policy, so that a row whose recheck fails is replaced
+// by the next one.
+func TestPlanForUpdateLimitAboveLockRows(t *testing.T) {
 	cat := pgbenchCatalog(t)
 	stmt := parseOne(t, "SELECT aid FROM pgbench_accounts ORDER BY aid FOR UPDATE LIMIT 1")
 	node, err := Plan(stmt, cat)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
-	if _, ok := node.(*Limit); ok {
-		t.Fatalf("root node = *Limit; plain FOR UPDATE LIMIT should keep LockRows on top (no lift)")
+	lim, ok := node.(*Limit)
+	if !ok {
+		t.Fatalf("root node = %T, want *Limit", node)
 	}
-	if _, ok := node.(*LockRows); !ok {
-		t.Fatalf("root node = %T, want *LockRows", node)
+	if _, ok := lim.Child.(*LockRows); !ok {
+		t.Fatalf("below the Limit is %T, want *LockRows", lim.Child)
 	}
 }
 
@@ -542,5 +542,38 @@ func TestPlanCtidRowMarkAbsentColumnKeepsNegativeColPos(t *testing.T) {
 		t.Errorf("ColPos[1] = %d, want -1 — `value` is not in the output and a "+
 			"position for it would merge a re-fetched value into an unrelated slot",
 			got[1])
+	}
+}
+
+// TestForUpdateLeavesSublinkTablesAlone: the tables of a sublink that becomes a
+// join are not locked.
+func TestForUpdateLeavesSublinkTablesAlone(t *testing.T) {
+	cat := jtpCatalog(t)
+	for _, sql := range []string{
+		"select tag from jtp_o where k in (select j from jtp_i) for update",
+		"select tag from jtp_o where k in (select max(j) from jtp_i group by v) for update",
+		"select tag from jtp_o where exists (select 1 from (select j from jtp_i limit 5) d where j = k) for update",
+	} {
+		node, err := Plan(parseOne(t, sql), cat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lr, ok := node.(*LockRows)
+		if !ok {
+			t.Fatalf("%s: root is %T, want *LockRows", sql, node)
+		}
+		if len(lr.Locks) != 1 {
+			t.Errorf("%s: %d locks, want that of jtp_o", sql, len(lr.Locks))
+		}
+		var walk func(Node)
+		walk = func(n Node) {
+			if _, ok := n.(*LockRows); ok {
+				t.Errorf("%s: a second LockRows", sql)
+			}
+			for _, c := range legacyDisplayChildren(n) {
+				walk(c)
+			}
+		}
+		walk(lr.Child)
 	}
 }

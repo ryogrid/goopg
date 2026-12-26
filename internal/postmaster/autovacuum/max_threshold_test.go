@@ -3,24 +3,28 @@ package autovacuum
 import (
 	"testing"
 
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
-// TestAutovacuumVacuumMaxThresholdFollowsPG pins M0122-0008 slice 6 against
-// PG 18.3 (guc_tables.c; autovacuum.c relation_needs_vacanalyze):
-// autovacuum_vacuum_max_threshold defaults to 100000000. Any value >= 0 caps
-// the vacuum threshold, so 0 makes every dead tuple count; -1 disables the
-// cap. goopg defaulted to 200000000 and read the setting only when it was
-// positive, so 0 and -1 both silently fell back to the default.
+// autovacuum_vacuum_max_threshold in the configuration file reaches
+// relation_needs_vacanalyze: 100000000 by default, any value from 0 on is the
+// limit, and -1 is none (M0122-0008).
 func TestAutovacuumVacuumMaxThresholdFollowsPG(t *testing.T) {
+	tbl := &catalog.Table{OID: 501, Stats: &catalog.TableStats{RowCount: 1_000_000_000, Pages: 1, Analyzed: true}}
 	for _, tc := range []struct {
 		set  string // "" = default
-		want int64
+		dead int64
+		want bool
 	}{
-		{"", 100_000_000},
-		{"0", 0},
-		{"-1", -1},
-		{"5000", 5000},
+		{"", 100_000_000, false},
+		{"", 100_000_128, true},
+		{"0", 1, true},
+		{"-1", 100_000_128, false},
+		{"5000", 5000, false},
+		{"5000", 5001, true},
 	} {
 		r := misc.BuildDefaultRegistry()
 		if tc.set != "" {
@@ -28,13 +32,12 @@ func TestAutovacuumVacuumMaxThresholdFollowsPG(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		l := &Launcher{GUCs: r}
-		if got := l.params().maxThreshold; got != tc.want {
-			t.Errorf("autovacuum_vacuum_max_threshold=%q: launcher cap %d, want %d", tc.set, got, tc.want)
+		l := NewLauncher(nil, nil, catalog.NewInMemory())
+		l.GUCs = r
+		ctx := l.newContext()
+		executor.SetDeadRowsForTest(ctx, tbl.OID, tc.dead)
+		if got := executor.AutovacuumNeeds(ctx, tbl, executor.FrozenIDs{XID: storage.InvalidTransactionID}).Vacuum; got != tc.want {
+			t.Errorf("autovacuum_vacuum_max_threshold=%q with %d dead rows: %v", tc.set, tc.dead, got)
 		}
-	}
-	// Without a registry the launcher uses PG's boot value too.
-	if got := (&Launcher{}).params().maxThreshold; got != 100_000_000 {
-		t.Errorf("no registry: launcher cap %d, want 100000000", got)
 	}
 }

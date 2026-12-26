@@ -2,8 +2,11 @@ package optimizer
 
 import (
 	"sort"
+	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // M0075-0001: equivalence-class inference for transitive
@@ -152,6 +155,7 @@ func inferEqualitiesClosure(conjuncts []Expr, emitTransitive bool) []Expr {
 	}
 
 	ec := newEquivClasses()
+	order := memberOrder{}
 	seenPairs := make(map[[2]columnIdent]bool)
 	columnRefByIdent := make(map[columnIdent]Expr)
 	// take2 P1-20: constants seen against a class member, and the members a
@@ -174,6 +178,7 @@ func inferEqualitiesClosure(conjuncts []Expr, emitTransitive bool) []Expr {
 			continue
 		}
 		ec.union(ia, ib)
+		order.equate(ia, ib)
 		seenPairs[orderedPair(ia, ib)] = true
 		columnRefByIdent[ia] = la
 		columnRefByIdent[ib] = lb
@@ -232,10 +237,13 @@ func inferEqualitiesClosure(conjuncts []Expr, emitTransitive bool) []Expr {
 	})
 	for _, root := range roots {
 		members := classMap[root]
+		if emitTransitive {
+			added = append(added, scanEqualities(order[members[0]].members, columnIdent.relation, seenPairs, columnRefByIdent)...)
+		}
 		for i := 0; emitTransitive && i < len(members); i++ {
 			for j := i + 1; j < len(members); j++ {
 				p := orderedPair(members[i], members[j])
-				if seenPairs[p] {
+				if r := members[i].relation(); seenPairs[p] || r != 0 && r == members[j].relation() {
 					continue
 				}
 				a := columnRefByIdent[members[i]]
@@ -286,26 +294,89 @@ func inferEqualitiesClosure(conjuncts []Expr, emitTransitive bool) []Expr {
 	return added
 }
 
+// relation tells the member's relation, or is 0.
+func (id columnIdent) relation() int { return int(id.sourceTableIdx) }
+
+// memberOrder has for each member its equivalence class.
+type memberOrder map[columnIdent]*orderedClass
+
+// orderedClass is a class with ec_members in PostgreSQL's order: as
+// process_equivalence adds them while it walks the equalities.
+type orderedClass struct{ members []columnIdent }
+
+func (o memberOrder) equate(l, r columnIdent) {
+	lc, rc := o[l], o[r]
+	switch {
+	case lc == nil && rc == nil:
+		lc = &orderedClass{[]columnIdent{l, r}}
+		o[l], o[r] = lc, lc
+	case rc == nil:
+		lc.members = append(lc.members, r)
+		o[r] = lc
+	case lc == nil:
+		rc.members = append(rc.members, l)
+		o[l] = rc
+	case lc != rc:
+		lc.members = append(lc.members, rc.members...)
+		for _, m := range rc.members {
+			o[m] = lc
+		}
+	}
+}
+
+// scanEqualities are generate_base_implied_equalities_no_const for one class: each
+// member is equal to the one before it of the same relation. Those that are equal by
+// the pairs in stated already get no condition. The new pairs go into stated.
+func scanEqualities(members []columnIdent, relation func(columnIdent) int, stated map[[2]columnIdent]bool, exprs map[columnIdent]Expr) []Expr {
+	var out []Expr
+	group := map[columnIdent]int{} // members that are equal have the same number
+	for i, m := range members {
+		group[m] = i
+		for _, o := range members[:i] {
+			if relation(m) != 0 && relation(m) == relation(o) && stated[orderedPair(m, o)] {
+				mergeGroups(group, group[o], group[m])
+			}
+		}
+	}
+	prev := map[int]columnIdent{}
+	for _, m := range members {
+		r := relation(m)
+		if r == 0 || exprs[m] == nil {
+			continue
+		}
+		if p, ok := prev[r]; ok && group[p] != group[m] {
+			out = append(out, &BinaryOp{Op: parser.OpEq, Left: exprs[p], Right: exprs[m]})
+			stated[orderedPair(p, m)] = true
+			mergeGroups(group, group[p], group[m])
+		}
+		prev[r] = m
+	}
+	return out
+}
+
+func mergeGroups(group map[columnIdent]int, to, from int) {
+	for m, g := range group {
+		if g == from {
+			group[m] = to
+		}
+	}
+}
+
 // isColumnRefConstEquality recognises `col = const` and `const = col`, the
 // shape that makes an equivalence class `ec_has_const` upstream.
 //
-// Constant-ness is `isConstExpr` (selectivity.go), reused rather than
-// re-written: it already means "a literal the planner may reason about", and a
-// second hand-written Expr switch is the defect class
-// TestExprSwitchInventoryIsPinned exists to catch — it caught this one.
-//
-// The narrowness matters. Only a literal is propagated, so a volatile or
-// parameterised expression is never duplicated onto another relation where it
-// would be evaluated a second time and might not agree with itself.
+// Only a literal or a parameter of the statement is propagated: a volatile
+// expression must not be evaluated a second time for another relation, where it
+// might not agree with itself.
 func isColumnRefConstEquality(e Expr) (*ColumnRef, Expr, bool) {
 	bo, ok := e.(*BinaryOp)
 	if !ok || bo.Op != parser.OpEq {
 		return nil, nil, false
 	}
-	if cr, isCol := bo.Left.(*ColumnRef); isCol && isConstExpr(bo.Right) {
+	if cr, isCol := bo.Left.(*ColumnRef); isCol && isEquivalenceConst(bo.Right) {
 		return cr, bo.Right, true
 	}
-	if cr, isCol := bo.Right.(*ColumnRef); isCol && isConstExpr(bo.Left) {
+	if cr, isCol := bo.Right.(*ColumnRef); isCol && isEquivalenceConst(bo.Left) {
 		return cr, bo.Left, true
 	}
 	return nil, nil, false
@@ -486,16 +557,11 @@ func inferAnchoredEqualities(conjuncts []Expr, rels []baseRelInfo) []Expr {
 }
 
 // isColumnRefEquality returns the (left, right) ColumnRefs
-// when expr is `ColRef = ColRef` with matching types.
-// Otherwise (_, _, false).
-//
-// Type-matching is enforced here so the caller doesn't
-// have to re-check; cross-type equality predicates are
-// excluded from equivalence-class inference (they may
-// involve implicit casts that change semantics).
+// when expr is `ColRef = ColRef` with types of one operator
+// family (sameEqualityFamily). Otherwise (_, _, false).
 func isColumnRefEquality(e Expr) (*ColumnRef, *ColumnRef, bool) {
 	bo, ok := e.(*BinaryOp)
-	if !ok || bo.Op != parser.OpEq {
+	if !ok || bo.Op != parser.OpEq || bo.NoMerge {
 		return nil, nil, false
 	}
 	l, lok := bo.Left.(*ColumnRef)
@@ -503,15 +569,29 @@ func isColumnRefEquality(e Expr) (*ColumnRef, *ColumnRef, bool) {
 	if !lok || !rok {
 		return nil, nil, false
 	}
-	// Type-aware: only merge classes when both sides have
-	// the same SQL type. Cross-type equality (e.g.
-	// int4 = int8 via implicit cast) stays as a literal
-	// predicate; the join graph still picks it up via the
-	// existing edge-building path.
-	if l.Type.Name != r.Type.Name {
+	if !sameEqualityFamily(l.Type.Name, r.Type.Name) {
 		return nil, nil, false
 	}
 	return l, r, true
+}
+
+// equalityType is commonTypeCanonical, with text for varchar: PostgreSQL has no
+// other = for it than that of text.
+func equalityType(name string) string {
+	if t := commonTypeCanonical(name); t != "varchar" {
+		return t
+	}
+	return "text"
+}
+
+// sameEqualityFamily reports whether = between the two types, and between each of
+// them and a third of the kind, is of one btree family without a cast: then
+// process_equivalence takes both sides into one class.
+func sameEqualityFamily(l, r string) bool {
+	if equalityType(l) == equalityType(r) {
+		return true
+	}
+	return isIntegerLikeType(l) && isIntegerLikeType(r)
 }
 
 // ecEquality is isColumnRefEquality widened to the members PG's
@@ -523,12 +603,11 @@ func isColumnRefEquality(e Expr) (*ColumnRef, *ColumnRef, bool) {
 // generate_join_implied_equalities derives
 // `(wss_1.d_week_seq - 52) = d.d_week_seq` from it.
 //
-// A side is a member when ecMemberIdent accepts it. Both sides have the
-// same type, or — with an expression member — two integer types of one
+// A side is a member when ecMemberIdent accepts it and both sides are of one
 // btree family.
 func ecEquality(e Expr) (Expr, Expr, bool) {
 	bo, ok := e.(*BinaryOp)
-	if !ok || bo.Op != parser.OpEq {
+	if !ok || bo.Op != parser.OpEq || bo.NoMerge {
 		return nil, nil, false
 	}
 	if _, ok := ecMemberIdent(bo.Left); !ok {
@@ -538,22 +617,8 @@ func ecEquality(e Expr) (Expr, Expr, bool) {
 		return nil, nil, false
 	}
 	lt, rt := ecMemberType(bo.Left), ecMemberType(bo.Right)
-	if lt == "" || rt == "" {
+	if lt == "" || rt == "" || !sameEqualityFamily(lt, rt) {
 		return nil, nil, false
-	}
-	if lt != rt {
-		// process_equivalence takes members of different types when the
-		// operator belongs to one btree family: int2/int4/int8 share
-		// integer_ops. goopg types an integer literal int8, so Q59's
-		// `wss.d_week_seq = wss_1.d_week_seq - 52` is int4 = int8 here
-		// (int4 = int4 in PG); the family rule admits it either way. Only
-		// for an expression member: a cross-type COLUMN pair stays out,
-		// as isColumnRefEquality keeps it (ledgered).
-		_, lcol := bo.Left.(*ColumnRef)
-		_, rcol := bo.Right.(*ColumnRef)
-		if (lcol && rcol) || !isIntegerLikeType(lt) || !isIntegerLikeType(rt) {
-			return nil, nil, false
-		}
 	}
 	return bo.Left, bo.Right, true
 }
@@ -579,12 +644,18 @@ func ecEqualityIdents(e Expr) (columnIdent, columnIdent, bool) {
 	return li, ri, true
 }
 
+// exprMemberPrefix starts the name of a member that is not a column.
+const exprMemberPrefix = "\x00expr\x00"
+
+// isExpr reports whether the member is not a column.
+func (id columnIdent) isExpr() bool { return strings.HasPrefix(id.name, exprMemberPrefix) }
+
 // ecMemberIdent keys an equivalence-class member. A ColumnRef keys as
 // identOf does. Any other expression is a member only when it is built
-// from this level's columns of ONE relation, constants, operators and
-// casts — no function call (whose volatility the planner cannot always
-// resolve), no sublink, no outer reference — and reads at least one
-// column (a column-free expression is a constant, which the class takes
+// from this level's columns of ONE relation, constants, operators, casts
+// and built-in functions that are not volatile — no user's function (which
+// needs a catalog to tell), no sublink, no outer reference — and reads at
+// least one column (a column-free expression is a constant, which the class takes
 // through its const arm instead). It keys on its identity key.
 func ecMemberIdent(e Expr) (columnIdent, bool) {
 	if cr, ok := e.(*ColumnRef); ok {
@@ -608,7 +679,13 @@ func ecMemberIdent(e Expr) (columnIdent, bool) {
 				}
 				src = v.SourceTableIdx
 				cols++
-			case *BinaryOp, *UnaryOp, *CastExpr:
+			case *BinaryOp, *UnaryOp, *CastExpr, *ExtractExpr:
+			case *FuncCall:
+				// ReturnType marks a user's function.
+				if v.ReturnType != "" || v.Op != nil || v.Star || catalog.FuncNameIsVolatile(strings.ToLower(v.Name)) || !parsefunc.IsBuiltinFunction(v.Name) {
+					ok = false
+					return false
+				}
 			default:
 				if !isConstExpr(x) {
 					ok = false
@@ -627,7 +704,7 @@ func ecMemberIdent(e Expr) (columnIdent, bool) {
 		return columnIdent{}, false
 	}
 	return columnIdent{
-		name:           "\x00expr\x00" + key,
+		name:           exprMemberPrefix + key,
 		sourceTableIdx: src,
 		schemaIndex:    -1,
 		typeName:       ecMemberType(e),

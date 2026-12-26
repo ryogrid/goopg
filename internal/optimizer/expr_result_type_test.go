@@ -34,7 +34,7 @@ func resolveForTest(t *testing.T, sql string) Expr {
 	if err != nil {
 		t.Fatalf("parse %q: %v", sql, err)
 	}
-	e, err := ResolveIndexPredicate(pe, exprTypeFixture())
+	e, err := ResolveIndexPredicate(nil, pe, exprTypeFixture())
 	if err != nil || e == nil {
 		t.Fatalf("resolve %q: %v", sql, err)
 	}
@@ -114,7 +114,7 @@ func TestExprTypeArrayConcat(t *testing.T) {
 // TestExprResultTypeDeclinesUnknown is the half that protects callers: a key
 // decoder handed a confidently wrong type misreads key bytes, so anything not
 // resolvable through the seed must come back ok=false instead of defaulting to
-// text the way inferExprType does. The `m` column is a user-defined enum, whose
+// text the way exprType does. The `m` column is a user-defined enum, whose
 // name catalog.TypeNameToOID silently maps to text(25) — the exact fallback
 // exactTypeOID exists to distrust.
 func TestExprResultTypeDeclinesUnknown(t *testing.T) {

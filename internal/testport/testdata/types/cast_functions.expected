@@ -1,0 +1,429 @@
+-- casts written as calls, and the functions of pg_cast
+\pset tuples_only on
+set timezone='UTC';
+SET
+select '"char"(integer)', "char"('7'::integer);
+ "char"(integer) | \x07
+
+select '"char"(text)', "char"('abc'::text);
+ "char"(text) | a
+
+select '"interval"(time without time zone)', "interval"('10:00'::time without time zone);
+ "interval"(time without time zone) | 10:00:00
+
+select '"numeric"(bigint)', "numeric"('9'::bigint);
+ "numeric"(bigint) |       9
+
+select '"numeric"(double precision)', "numeric"('6.5'::double precision);
+ "numeric"(double precision) |     6.5
+
+select '"numeric"(integer)', "numeric"('7'::integer);
+ "numeric"(integer) |       7
+
+select '"numeric"(jsonb)', "numeric"('2'::jsonb);
+ "numeric"(jsonb) |       2
+
+select '"numeric"(money)', "numeric"('$5.00'::money);
+ "numeric"(money) |    5.00
+
+select '"numeric"(real)', "numeric"('1.5'::real);
+ "numeric"(real) |     1.5
+
+select '"numeric"(smallint)', "numeric"('5'::smallint);
+ "numeric"(smallint) |       5
+
+select '"time"(interval)', "time"('1 day 02:00'::interval);
+ "time"(interval) | 02:00:00
+
+select '"time"(time with time zone)', "time"('10:00+01'::time with time zone);
+ "time"(time with time zone) | 10:00:00
+
+select '"time"(timestamp with time zone)', "time"('2020-01-05 10:00+00'::timestamp with time zone);
+ "time"(timestamp with time zone) | 10:00:00
+
+select '"time"(timestamp without time zone)', "time"('2020-01-05 10:00'::timestamp without time zone);
+ "time"(timestamp without time zone) | 10:00:00
+
+select '"timestamp"(date)', "timestamp"('2020-01-05'::date);
+ "timestamp"(date) | 2020-01-05 00:00:00
+
+select '"timestamp"(timestamp with time zone)', "timestamp"('2020-01-05 10:00+00'::timestamp with time zone);
+ "timestamp"(timestamp with time zone) | 2020-01-05 10:00:00
+
+select '"varchar"(name)', "varchar"('abc'::name);
+ "varchar"(name) | abc
+
+select 'bool(integer)', bool('7'::integer);
+ bool(integer) | t
+
+select 'bool(jsonb)', bool('2'::jsonb);
+ERROR:  cannot cast jsonb numeric to type boolean
+select 'box(circle)', box('<(1,1),2>'::circle);
+ box(circle) | (2.414213562373095,2.414213562373095),(-0.4142135623730949,-0.4142135623730949)
+
+select 'box(point)', box('(1,2)'::point);
+ box(point) | (1,2),(1,2)
+
+select 'box(polygon)', box('((0,0),(1,1),(2,0))'::polygon);
+ box(polygon) | (2,1),(0,0)
+
+select 'bpchar(name)', bpchar('abc'::name);
+ bpchar(name) | abc
+
+select 'bytea(bigint)', bytea('9'::bigint);
+ bytea(bigint) | \x0000000000000009
+
+select 'bytea(integer)', bytea('7'::integer);
+ bytea(integer) | \x00000007
+
+select 'bytea(smallint)', bytea('5'::smallint);
+ bytea(smallint) | \x0005
+
+select 'cidr(inet)', cidr('1.2.3.4/24'::inet);
+ cidr(inet) | 1.2.3.0/24
+
+select 'circle(box)', circle('(3,3),(1,1)'::box);
+ circle(box) | <(2,2),1.4142135623730951>
+
+select 'circle(polygon)', circle('((0,0),(1,1),(2,0))'::polygon);
+ circle(polygon) | <(1,0.3333333333333333),0.9249505911485288>
+
+select 'date(timestamp with time zone)', date('2020-01-05 10:00+00'::timestamp with time zone);
+ date(timestamp with time zone) | 2020-01-05
+
+select 'date(timestamp without time zone)', date('2020-01-05 10:00'::timestamp without time zone);
+ date(timestamp without time zone) | 2020-01-05
+
+select 'float4(bigint)', float4('9'::bigint);
+ float4(bigint) |      9
+
+select 'float4(double precision)', float4('6.5'::double precision);
+ float4(double precision) |    6.5
+
+select 'float4(integer)', float4('7'::integer);
+ float4(integer) |      7
+
+select 'float4(jsonb)', float4('2'::jsonb);
+ float4(jsonb) |      2
+
+select 'float4(numeric)', float4('7.5'::numeric);
+ float4(numeric) |    7.5
+
+select 'float4(smallint)', float4('5'::smallint);
+ float4(smallint) |      5
+
+select 'float8(bigint)', float8('9'::bigint);
+ float8(bigint) |      9
+
+select 'float8(integer)', float8('7'::integer);
+ float8(integer) |      7
+
+select 'float8(jsonb)', float8('2'::jsonb);
+ float8(jsonb) |      2
+
+select 'float8(numeric)', float8('7.5'::numeric);
+ float8(numeric) |    7.5
+
+select 'float8(real)', float8('1.5'::real);
+ float8(real) |    1.5
+
+select 'float8(smallint)', float8('5'::smallint);
+ float8(smallint) |      5
+
+select 'int2(bigint)', int2('9'::bigint);
+ int2(bigint) |    9
+
+select 'int2(bytea)', int2(E'\\x0102'::bytea);
+ int2(bytea) |  258
+
+select 'int2(double precision)', int2('6.5'::double precision);
+ int2(double precision) |    6
+
+select 'int2(integer)', int2('7'::integer);
+ int2(integer) |    7
+
+select 'int2(jsonb)', int2('2'::jsonb);
+ int2(jsonb) |    2
+
+select 'int2(numeric)', int2('7.5'::numeric);
+ int2(numeric) |    8
+
+select 'int2(real)', int2('1.5'::real);
+ int2(real) |    2
+
+select 'int4(bigint)', int4('9'::bigint);
+ int4(bigint) |    9
+
+select 'int4(bit)', int4('101'::bit);
+ int4(bit) |    1
+
+select 'int4(boolean)', int4('t'::boolean);
+ int4(boolean) |    1
+
+select 'int4(bytea)', int4(E'\\x0102'::bytea);
+ int4(bytea) |  258
+
+select 'int4(double precision)', int4('6.5'::double precision);
+ int4(double precision) |    6
+
+select 'int4(jsonb)', int4('2'::jsonb);
+ int4(jsonb) |    2
+
+select 'int4(numeric)', int4('7.5'::numeric);
+ int4(numeric) |    8
+
+select 'int4(real)', int4('1.5'::real);
+ int4(real) |    2
+
+select 'int4(smallint)', int4('5'::smallint);
+ int4(smallint) |    5
+
+select 'int4multirange(int4range)', int4multirange('[1,5)'::int4range);
+ int4multirange(int4range) | {[1,5)}
+
+select 'int8(bit)', int8('101'::bit);
+ int8(bit) |    1
+
+select 'int8(bytea)', int8(E'\\x0102'::bytea);
+ int8(bytea) |  258
+
+select 'int8(double precision)', int8('6.5'::double precision);
+ int8(double precision) |    6
+
+select 'int8(integer)', int8('7'::integer);
+ int8(integer) |    7
+
+select 'int8(jsonb)', int8('2'::jsonb);
+ int8(jsonb) |    2
+
+select 'int8(numeric)', int8('7.5'::numeric);
+ int8(numeric) |    8
+
+select 'int8(oid)', int8('5'::oid);
+ int8(oid) |    5
+
+select 'int8(real)', int8('1.5'::real);
+ int8(real) |    2
+
+select 'int8(smallint)', int8('5'::smallint);
+ int8(smallint) |    5
+
+select 'lseg(box)', lseg('(3,3),(1,1)'::box);
+ lseg(box) | [(3,3),(1,1)]
+
+select 'macaddr(macaddr8)', macaddr('08:00:2b:ff:fe:03:04:05'::macaddr8);
+ macaddr(macaddr8) | 08:00:2b:03:04:05
+
+select 'macaddr8(macaddr)', macaddr8('08:00:2b:01:02:03'::macaddr);
+ macaddr8(macaddr) | 08:00:2b:ff:fe:01:02:03
+
+select 'money(bigint)', money('9'::bigint);
+ money(bigint) | $9.00
+
+select 'money(integer)', money('7'::integer);
+ money(integer) | $7.00
+
+select 'money(numeric)', money('7.5'::numeric);
+ money(numeric) | $7.50
+
+select 'name(character varying)', name('abc'::character varying);
+ name(character varying) | abc
+
+select 'name(character)', name('a'::character);
+ name(character) | a
+
+select 'name(character)', name('ab '::character);
+ name(character) | a
+
+select 'name(text)', name('abc'::text);
+ name(text) | abc
+
+select 'nummultirange(numrange)', nummultirange('[1,5)'::numrange);
+ nummultirange(numrange) | {[1,5)}
+
+select 'oid(bigint)', oid('9'::bigint);
+ oid(bigint) |   9
+
+select 'path(polygon)', path('((0,0),(1,1),(2,0))'::polygon);
+ path(polygon) | ((0,0),(1,1),(2,0))
+
+select 'point(box)', point('(3,3),(1,1)'::box);
+ point(box) | (2,2)
+
+select 'point(circle)', point('<(1,1),2>'::circle);
+ point(circle) | (1,1)
+
+select 'point(lseg)', point('[(0,0),(2,2)]'::lseg);
+ point(lseg) | (1,1)
+
+select 'point(polygon)', point('((0,0),(1,1),(2,0))'::polygon);
+ point(polygon) | (1,0.3333333333333333)
+
+select 'polygon(box)', polygon('(3,3),(1,1)'::box);
+ polygon(box) | ((1,1),(1,3),(3,3),(3,1))
+
+select 'polygon(path)', polygon('((0,0),(1,1),(2,0))'::path);
+ polygon(path) | ((0,0),(1,1),(2,0))
+
+select 'text(boolean)', text('t'::boolean);
+ text(boolean) | true
+
+select 'text(character)', text('a'::character);
+ text(character) | a
+
+select 'text(character)', text('ab '::character);
+ text(character) | a
+
+select 'text(inet)', text('1.2.3.4/24'::inet);
+ text(inet) | 1.2.3.4/24
+
+select 'text(name)', text('abc'::name);
+ text(name) | abc
+
+select 'timestamptz(date)', timestamptz('2020-01-05'::date);
+ timestamptz(date) | 2020-01-05 00:00:00+00
+
+select 'timestamptz(timestamp without time zone)', timestamptz('2020-01-05 10:00'::timestamp without time zone);
+ timestamptz(timestamp without time zone) | 2020-01-05 10:00:00+00
+
+select 'timetz(time without time zone)', timetz('10:00'::time without time zone);
+ timetz(time without time zone) | 10:00:00+00
+
+select 'timetz(timestamp with time zone)', timetz('2020-01-05 10:00+00'::timestamp with time zone);
+ timetz(timestamp with time zone) | 10:00:00+00
+
+select 'xid(xid8)', xid('5'::xid8);
+ xid(xid8) |   5
+
+\pset tuples_only off
+select 7::"char", 65::"char", "char"(65), (-1)::"char", 200::"char";
+ERROR:  "char" out of range
+select 'a'::"char"::int, i::"char" from (values (66)) v(i);
+ int4 | i 
+------+---
+   97 | B
+(1 row)
+
+select '1 day 02:00'::interval::time, i::time, "time"(i) from (values (interval '-1 day -02:00'),('infinity')) v(i);
+ERROR:  cannot convert infinite interval to time
+select '2'::jsonb::bool; select 'true'::jsonb::bool, '"a"'::jsonb::int; select '[1]'::jsonb::int; select '{}'::jsonb::numeric; select 'null'::jsonb::int; select 'true'::jsonb::int;
+ERROR:  cannot cast jsonb numeric to type boolean
+ERROR:  cannot cast jsonb string to type integer
+ERROR:  cannot cast jsonb array to type integer
+ERROR:  cannot cast jsonb object to type numeric
+ int4 
+------
+     
+(1 row)
+
+ERROR:  cannot cast jsonb boolean to type integer
+select v::int, v::numeric, v::float8, v::int8, v::int2 from (values ('2.5'::jsonb),('3')) t(v);
+ v |  v  |  v  | v | v 
+---+-----+-----+---+---
+ 3 | 2.5 | 2.5 | 3 | 3
+ 3 |   3 |   3 | 3 | 3
+(2 rows)
+
+select '100000'::jsonb::int2; select '1e400'::jsonb::float8;
+ERROR:  smallint out of range
+ERROR:  "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" is out of range for type double precision
+select chr(7)::"char", 'a'::"char"::int, '8'::char::int, '\377'::"char"::int, ''::"char"::int, int4('a'::"char");
+ chr  | int4 | int4 | int4 | int4 | int4 
+------+------+------+------+------+------
+ \x07 |   97 |    8 |   -1 |    0 |   97
+(1 row)
+
+create table t(j jsonb, c "char", ch char(3), i interval, ts timestamp); insert into t values ('{"a":5,"b":true}','x','12','25:00:00','2020-01-01 10:00');
+CREATE TABLE
+INSERT 0 1
+select (j->'a')::int + 1, (j->'b')::bool, c::int, ch::int, i::time, date(ts), int4(ch), text(c) from t;
+ ?column? | bool |  c  | ch |    i     |    date    | int4 | text 
+----------+------+-----+----+----------+------------+------+------
+        6 | t    | 120 | 12 | 01:00:00 | 2020-01-01 |   12 | x
+(1 row)
+
+explain (verbose, costs off) select date(ts), "time"(i), int4(c), (j->'a')::int from t; explain (verbose, costs off) select * from t where date(ts) = '2020-01-01';
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Seq Scan on public.t
+   Output: date(ts), "time"(i), int4(c), ((j -> 'a'::text))::integer
+(2 rows)
+
+                 QUERY PLAN                  
+---------------------------------------------
+ Seq Scan on public.t
+   Output: j, c, ch, i, ts
+   Filter: (date(t.ts) = '2020-01-01'::date)
+(3 rows)
+
+create index on t(date(ts)); create view v as select date(ts), "time"(i) from t; select * from v; \d+ v
+CREATE INDEX
+CREATE VIEW
+    date    |   time   
+------------+----------
+ 2020-01-01 | 01:00:00
+(1 row)
+
+                                     View "public.v"
+ Column |          Type          | Collation | Nullable | Default | Storage | Description 
+--------+------------------------+-----------+----------+---------+---------+-------------
+ date   | date                   |           |          |         | plain   | 
+ time   | time without time zone |           |          |         | plain   | 
+View definition:
+ SELECT date(ts) AS date,
+    "time"(i) AS "time"
+   FROM t;
+
+\d t
+                           Table "public.t"
+ Column |            Type             | Collation | Nullable | Default 
+--------+-----------------------------+-----------+----------+---------
+ j      | jsonb                       |           |          | 
+ c      | "char"                      |           |          | 
+ ch     | character(3)                |           |          | 
+ i      | interval                    |           |          | 
+ ts     | timestamp without time zone |           |          | 
+Indexes:
+    "t_date_idx" btree (date(ts))
+
+drop view v;
+DROP VIEW
+drop table t;
+DROP TABLE
+create table t(a varchar(5), b text, j jsonb, d date, i int, ch char(3)); insert into t values ('12','7','5','2020-01-01',3,'9');
+CREATE TABLE
+INSERT 0 1
+select int4('x'::text); select date(5); select bool(b) from t; select int4(1,2); select text(row(1,2)), text(array[1,2]);
+ERROR:  invalid input syntax for type integer: "x"
+ERROR:  function date(integer) does not exist
+LINE 1: select date(5);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  invalid input syntax for type boolean: "7"
+ERROR:  function int4(integer, integer) does not exist
+LINE 1: select int4(1,2);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  function text(record) does not exist
+LINE 1: select text(row(1,2)), text(array[1,2]);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select int4(a), float8(b), text(d), "numeric"(a), "numeric"(j), int4(ch), name(i), date(b || '-01-01') from t;
+ int4 | float8 |    text    | numeric | numeric | int4 | name |    date    
+------+--------+------------+---------+---------+------+------+------------
+   12 |      7 | 2020-01-01 |      12 |       5 |    9 | 3    | 2001-07-01
+(1 row)
+
+select int4(b) from t where int4(b) = 7;
+ int4 
+------
+    7
+(1 row)
+
+explain (verbose, costs off) select int4(a), float8(b), text(d), int4(ch), text(5), text(i) from t;
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Seq Scan on public.t
+   Output: (a)::integer, (b)::double precision, (d)::text, (ch)::integer, '5'::text, (i)::text
+(2 rows)
+

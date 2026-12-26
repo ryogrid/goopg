@@ -39,7 +39,7 @@ func declaredParamType(spelled string) catalog.Type {
 		}
 		s = strings.TrimSpace(s[:i]) + rest
 	}
-	s = strings.ToLower(strings.Join(strings.Fields(s), " "))
+	s = strings.Join(strings.Fields(s), " ")
 	if s == "char" || s == "character" {
 		s = "bpchar"
 	}
@@ -111,12 +111,20 @@ func withParamTypes(cat catalog.Catalog, types []catalog.Type) catalog.Catalog {
 	}
 	if sp, ok := cat.(*catalog.SearchPathCatalog); ok {
 		cp := *sp
-		cp.ParamTypes = types
+		cp.ParamTypes, cp.ParamValueOf = types, nil
 		return &cp
 	}
 	w := catalog.WithSearchPath(cat, nil)
 	w.ParamTypes = types
 	return w
+}
+
+// paramValuesOf returns the values a planning catalog carries.
+func paramValuesOf(cat catalog.Catalog) func(int) *catalog.ParamValue {
+	if sp, ok := cat.(*catalog.SearchPathCatalog); ok {
+		return sp.ParamValueOf
+	}
+	return nil
 }
 
 // paramTypesOf returns the declared types a planning catalog carries.
@@ -157,7 +165,7 @@ func extendedPlanFingerprint(sess *misc.SessionRegistry, declared []catalog.Type
 	b.WriteString(fp)
 	b.WriteString("\x01")
 	for _, t := range declared {
-		b.WriteString(strconv.Quote(t.Name))
+		b.WriteString(strconv.Itoa(len(t.Name)) + ":" + t.Name)
 		if t.IsArray {
 			b.WriteString("[]")
 		}

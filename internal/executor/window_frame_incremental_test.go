@@ -8,7 +8,7 @@ import (
 )
 
 // TestWindowFrameIncrementalMatchesRecompute pins M0122-0012 slice 62:
-// evalExplicitFrameAggFuncs keeps a frame aggregate's running state while the
+// evalAggregates keeps a frame aggregate's running state while the
 // frame head stays put (PG's eval_windowaggregates) instead of re-aggregating
 // every row's frame from its start. Every query here must return exactly
 // what the from-scratch path (frameAggIncremental off) returns, for sum /
@@ -57,26 +57,30 @@ func TestWindowFrameIncrementalMatchesRecompute(t *testing.T) {
 		"RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
 		"RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING",
 		"ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW",
+		"RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+		"GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES",
 	}
 	aggs := []string{"sum(i)", "sum(n)", "sum(f)", "count(*)", "count(n)", "avg(i)", "avg(n)", "min(f)", "max(n)",
-		"sum(n) FILTER (WHERE i > 0)"}
+		"sum(n) FILTER (WHERE i > 0)", "array_agg(i)", "string_agg(n::text, ',')", "jsonb_agg(i)"}
 	for _, fr := range frames {
 		var cols []string
 		for _, a := range aggs {
 			cols = append(cols, fmt.Sprintf("%s OVER (PARTITION BY grp ORDER BY ord %s)", a, fr))
 		}
 		q := "SELECT grp, ord, " + strings.Join(cols, ", ") + " FROM wf ORDER BY grp, ord, i, n, f"
-		frameAggIncremental = false
-		want := runQuery(t, ctx, q)
-		frameAggIncremental = true
-		got := runQuery(t, ctx, q)
-		if len(got) != len(want) || len(got) != 100 {
-			t.Fatalf("%s: %d rows incremental, %d recomputed", fr, len(got), len(want))
-		}
-		for r := range want {
-			for c := range want[r] {
-				if g, w := got[r][c].Format(), want[r][c].Format(); g != w {
-					t.Fatalf("%s row %d col %d: incremental %s, recomputed %s", fr, r, c, g, w)
+		for _, ctx.WorkMem = range []int64{600, 0} { // on disk, in memory
+			frameAggIncremental = false
+			want := runQuery(t, ctx, q)
+			frameAggIncremental = true
+			got := runQuery(t, ctx, q)
+			if len(got) != len(want) || len(got) != 100 {
+				t.Fatalf("%s: %d rows incremental, %d recomputed", fr, len(got), len(want))
+			}
+			for r := range want {
+				for c := range want[r] {
+					if g, w := got[r][c].Format(), want[r][c].Format(); g != w {
+						t.Fatalf("%s row %d col %d: incremental %s, recomputed %s", fr, r, c, g, w)
+					}
 				}
 			}
 		}

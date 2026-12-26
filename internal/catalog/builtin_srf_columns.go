@@ -16,6 +16,8 @@ type BuiltinSRFColumns struct {
 var builtinSRFColumns = map[string]BuiltinSRFColumns{
 	// genfile.c pg_ls_dir: SETOF text.
 	"pg_ls_dir": {Types: []string{"text"}},
+
+	"generate_subscripts": {Types: []string{"int4"}},
 	// genfile.c pg_stat_file: record (size, access, modification, change,
 	// creation, isdir).
 	// logicalfuncs.c pg_logical_slot_{get,peek}_binary_changes: SETOF
@@ -47,6 +49,16 @@ var builtinSRFColumns = map[string]BuiltinSRFColumns{
 	"pg_extension_update_paths": {
 		Names: []string{"source", "target", "path"},
 		Types: []string{"text", "text", "text"},
+	},
+	"pg_stat_get_activity": {
+		Names: []string{"datid", "pid", "usesysid", "application_name", "state", "query", "wait_event_type", "wait_event",
+			"xact_start", "query_start", "backend_start", "state_change", "client_addr", "client_hostname", "client_port",
+			"backend_xid", "backend_xmin", "backend_type", "ssl", "sslversion", "sslcipher", "sslbits", "ssl_client_dn",
+			"ssl_client_serial", "ssl_issuer_dn", "gss_auth", "gss_princ", "gss_enc", "gss_delegation", "leader_pid", "query_id"},
+		Types: []string{"oid", "int4", "oid", "text", "text", "text", "text", "text",
+			"timestamptz", "timestamptz", "timestamptz", "timestamptz", "inet", "text", "int4",
+			"xid", "xid", "text", "bool", "text", "text", "int4", "text",
+			"numeric", "text", "bool", "text", "bool", "bool", "int4", "int8"},
 	},
 	"pg_stat_file": {
 		Names: []string{"size", "access", "modification", "change", "creation", "isdir"},

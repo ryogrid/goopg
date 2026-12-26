@@ -1,0 +1,273 @@
+create table b (id int, x bytea);
+CREATE TABLE
+insert into b values (1,'\\\\'),(2,'\\'),(3,'a');
+INSERT 0 3
+select id from b where x = '\x5c5c';
+ id 
+----
+  1
+(1 row)
+
+select id from b where x = '\\';
+ id 
+----
+  2
+(1 row)
+
+select id from b where x in ('\\', 'a') order by id;
+ id 
+----
+  2
+  3
+(2 rows)
+
+select id from b where x = any('{"\\\\x5c",a}') order by id;
+ id 
+----
+  3
+(1 row)
+
+select id, x = '\\'::bytea, x = '\\', x > '\\' from b order by id;
+ id | ?column? | ?column? | ?column? 
+----+----------+----------+----------
+  1 | f        | f        | t
+  2 | t        | t        | f
+  3 | f        | f        | t
+(3 rows)
+
+prepare p(bytea) as select * from b where x = $1;
+PREPARE
+execute p('\\');
+ id |  x   
+----+------
+  2 | \x5c
+(1 row)
+
+select id from b where x = '\x5';
+ERROR:  invalid hexadecimal data: odd number of digits
+LINE 1: select id from b where x = '\x5';
+                                   ^
+drop table b;
+DROP TABLE
+create table t(id int, x bytea);insert into t values (1,'\\\\'),(2,'\\'),(3,'a'),(4,null);
+CREATE TABLE
+INSERT 0 4
+select id, position('\\' in x) from t order by id;
+ id | position 
+----+----------
+  1 |        1
+  2 |        1
+  3 |        0
+  4 |         
+(4 rows)
+
+select id, '\\'||x, x||'\\' from t order by id;
+ id | ?column? | ?column? 
+----+----------+----------
+  1 | \x5c5c5c | \x5c5c5c
+  2 | \x5c5c   | \x5c5c
+  3 | \x5c61   | \x615c
+  4 |          | 
+(4 rows)
+
+select id, coalesce(x,'\\') from t order by id;
+ id | coalesce 
+----+----------
+  1 | \x5c5c
+  2 | \x5c
+  3 | \x61
+  4 | \x5c
+(4 rows)
+
+select id, case when id=1 then '\\' else x end, nullif(x, '\\'), greatest(x,'\\') from t order by id;
+ id |  x   | nullif | greatest 
+----+------+--------+----------
+  1 | \x5c | \x5c5c | \x5c5c
+  2 | \x5c |        | \x5c
+  3 | \x61 | \x61   | \x61
+  4 |      |        | \x5c
+(4 rows)
+
+select x from t union all select '\\' order by 1;
+   x    
+--------
+ \x5c
+ \x5c
+ \x5c5c
+ \x61
+ 
+(5 rows)
+
+select distinct x from t where x in (select x from t) order by 1;
+   x    
+--------
+ \x5c
+ \x5c5c
+ \x61
+(3 rows)
+
+select * from t a join (values ('\\'::bytea)) v(y) on a.x = v.y;
+ id |  x   |  y   
+----+------+------
+  2 | \x5c | \x5c
+(1 row)
+
+update t set x = x || '\\' where x <> '\\'; select * from t order by id;
+UPDATE 2
+ id |    x     
+----+----------
+  1 | \x5c5c5c
+  2 | \x5c
+  3 | \x615c
+  4 | 
+(4 rows)
+
+update t set x = coalesce(x, 'a\\b'); select * from t order by id;
+UPDATE 4
+ id |    x     
+----+----------
+  1 | \x5c5c5c
+  2 | \x5c
+  3 | \x615c
+  4 | \x615c62
+(4 rows)
+
+select pg_typeof(x||'\\'), pg_typeof(coalesce(x,'\\')) from t limit 1;
+ pg_typeof | pg_typeof 
+-----------+-----------
+ bytea     | bytea
+(1 row)
+
+drop table t;
+DROP TABLE
+create table t(id int, x bytea, s text);insert into t values (1,'\\\\','ab'),(2,'\\','\'),(3,'\x00ff61','a');
+CREATE TABLE
+INSERT 0 3
+select id, position('\\' in x), position(x in '\x6100ff61'::bytea), strpos(s,'a'), position('\xff' in x), position('' in x), position('\x' in 'a\x'),position('é' in 'aé'), position('b' in 'éb') from t order by id;
+ id | position | position | strpos | position | position | position | position | position 
+----+----------+----------+--------+----------+----------+----------+----------+----------
+  1 |        1 |        0 |      1 |        0 |        1 |        2 |        2 |        2
+  2 |        1 |        0 |      0 |        0 |        1 |        2 |        2 |        2
+  3 |        0 |        2 |      1 |        2 |        1 |        2 |        2 |        2
+(3 rows)
+
+select x || s from t; select s || x from t;
+ ?column?  
+-----------
+ \x5c5cab
+ \x5c\
+ \x00ff61a
+(3 rows)
+
+ ?column?  
+-----------
+ ab\x5c5c
+ \\x5c
+ a\x00ff61
+(3 rows)
+
+select x || 'x'::text from t;
+ ?column?  
+-----------
+ \x5c5cx
+ \x5cx
+ \x00ff61x
+(3 rows)
+
+select x || '\x1' from t;
+ERROR:  invalid hexadecimal data: odd number of digits
+LINE 1: select x || '\x1' from t;
+                    ^
+select '\\' || '\\'::bytea;
+ ?column? 
+----------
+ \x5c5c
+(1 row)
+
+select overlay(x placing '\xaabb' from 1 for 1), substring(x from 1 for 1), btrim(x,'\\'), ltrim(x,'\\'), rtrim(x,'a'), trim(both '\\' from x) from t;
+  overlay   | substring |  btrim   |  ltrim   | rtrim  |  btrim   
+------------+-----------+----------+----------+--------+----------
+ \xaabb5c   | \x5c      | \x       | \x       | \x5c5c | \x
+ \xaabb     | \x5c      | \x       | \x       | \x5c   | \x
+ \xaabbff61 | \x00      | \x00ff61 | \x00ff61 | \x00ff | \x00ff61
+(3 rows)
+
+select x like '\\\\' , x not like 'a' from t;
+ ?column? | ?column? 
+----------+----------
+ f        | t
+ t        | t
+ f        | t
+(3 rows)
+
+select md5(x), encode(x,'hex'), length(x), get_byte(x,0), set_byte(x,0,65), bit_count(x), sha256(x)=sha256('\\') from t;
+               md5                | encode | length | get_byte | set_byte | bit_count | ?column? 
+----------------------------------+--------+--------+----------+----------+-----------+----------
+ 7f8137798425a7fed2b8c5703b70d078 | 5c5c   |      2 |       92 | \x415c   |         8 | f
+ 28d397e87306b8631f3ed80d858d35f0 | 5c     |      1 |       92 | \x41     |         4 | t
+ 1687359964b1f18e7f019eee9d5f5465 | 00ff61 |      3 |        0 | \x41ff61 |        11 | f
+(3 rows)
+
+select string_agg(x,'\x2c' order by id), string_agg(x,'\\' order by id), min(x), max(x) from t;
+     string_agg     |     string_agg     |   min    |  max   
+--------------------+--------------------+----------+--------
+ \x5c5c2c5c2c00ff61 | \x5c5c5c5c5c00ff61 | \x00ff61 | \x5c5c
+(1 row)
+
+drop table t;
+DROP TABLE
+create table t(id int, x bytea, s text);insert into t values (1,'\\\\','ab'),(2,'\\','\'),(3,'\x00ff61','a');
+CREATE TABLE
+INSERT 0 3
+select id from t where x like '\\\\' and id > 0 order by id; select id from t where x like 'a%' order by id; select id from t where x like '\\\\%' order by id;
+ id 
+----
+  2
+(1 row)
+
+ id 
+----
+(0 rows)
+
+ id 
+----
+  1
+  2
+(2 rows)
+
+create index on t(x); set enable_seqscan=off; analyze t;
+CREATE INDEX
+SET
+ANALYZE
+select id from t where x like '\\\\' order by id; select id from t where x like 'a%' order by id; select id from t where x like '\\\\%' order by id; select id from t where x like '%a' order by id;select id from t where x like '\x5c%' order by id;select id from t where x like '\x5c5c' order by id;
+ id 
+----
+  2
+(1 row)
+
+ id 
+----
+(0 rows)
+
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id 
+----
+  3
+(1 row)
+
+ERROR:  invalid hexadecimal digit: "%"
+LINE 1: select id from t where x like '\x5c%' order by id;
+                                      ^
+ id 
+----
+  2
+(1 row)
+
+insert into t select 10+i, ('a'||i)::bytea, '' from generate_series(1,2000) i; analyze t;
+INSERT 0 2000
+ANALYZE

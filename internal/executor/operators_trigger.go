@@ -7,6 +7,8 @@ package executor
 // M0096-0012.
 
 import (
+	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -40,6 +42,12 @@ func fireTriggers(ctx *Context, tbl *catalog.Table, timing, event string, oldRow
 // known: a column-specific `UPDATE OF` trigger is skipped unless updCols
 // names one of its columns (TriggerEnabled, trigger.c; M0146-0076).
 func fireTriggersCols(ctx *Context, tbl *catalog.Table, timing, event string, oldRow, newRow Row, updCols map[string]bool) (Row, bool, error) {
+	return fireTriggersNamed(ctx, tbl, timing, event, oldRow, newRow, updCols, nil)
+}
+
+// fireTriggersNamed is fireTriggersCols for the triggers whose name pick admits;
+// nil admits all.
+func fireTriggersNamed(ctx *Context, tbl *catalog.Table, timing, event string, oldRow, newRow Row, updCols map[string]bool, pick func(string) bool) (Row, bool, error) {
 	rs := routineRegistry(ctx)
 	if rs == nil {
 		return newRow, true, nil
@@ -52,11 +60,29 @@ func fireTriggersCols(ctx *Context, tbl *catalog.Table, timing, event string, ol
 		if !trig.ForEachRow {
 			continue // row-level only; statement-level handled by fireStatementTriggers
 		}
+		if pick != nil && !pick(trig.Name) {
+			continue
+		}
 		if !triggerMatchesEvent(trig, timingLow, eventLow) || !triggerColumnsMatch(trig, eventLow, updCols) {
 			continue
 		}
 		if !triggerModeFires(ctx, trig.Enabled) {
 			continue
+		}
+		if timingLow == "before" {
+			if err := execPendingInserts(ctx); err != nil {
+				return nil, false, err
+			}
+		}
+		if needsDetoast(oldRow) || needsDetoast(newRow) {
+			rel := ctx.Catalog.RelFileNode(tbl)
+			var err error
+			if oldRow, err = DetoastRow(ctx, rel, tbl.Columns, oldRow); err != nil {
+				return nil, false, err
+			}
+			if newRow, err = DetoastRow(ctx, rel, tbl.Columns, newRow); err != nil {
+				return nil, false, err
+			}
 		}
 		if pass, err := triggerWhenPasses(ctx, tbl, trig, oldRow, newRow); err != nil {
 			return nil, false, err
@@ -71,7 +97,7 @@ func fireTriggersCols(ctx *Context, tbl *catalog.Table, timing, event string, ol
 		}
 		r := lookupTriggerRoutine(ctx, trig)
 		if r == nil {
-			continue // trigger function not found — skip
+			return nil, false, missingTriggerFunction(trig)
 		}
 		trigCtx := &plpgsqlTrigCtx{
 			OldRow:  oldRow,
@@ -93,15 +119,22 @@ func fireTriggersCols(ctx *Context, tbl *catalog.Table, timing, event string, ol
 		if !ok {
 			continue
 		}
-		if timingLow == "before" {
+		if timingLow != "after" {
 			if retRow == nil {
 				return nil, false, nil // RETURN NULL suppresses the row
 			}
-			// BEFORE INSERT/UPDATE: use the returned row.
+			// INSERT/UPDATE: use the returned row.
+			// A row that did not fit before, of an INSERT into the partition itself, is
+			// an error of ExecPartitionCheck later.
+			if eventLow == "insert" && trig.ParentOID != 0 && (trigCtx.changed || !reflect.DeepEqual(newRow, retRow)) {
+				if err := stillInPartition(ctx, trig.Name, tbl, retRow); err != nil {
+					return nil, false, err
+				}
+			}
 			if eventLow == "insert" || eventLow == "update" {
 				newRow = retRow
 			}
-			// BEFORE DELETE: if trigger returned OLD (non-nil), proceed.
+			// DELETE: if trigger returned OLD (non-nil), proceed.
 		}
 	}
 	return newRow, true, nil
@@ -134,21 +167,18 @@ func fireStatementTriggersCols(ctx *Context, tbl *catalog.Table, timing, event s
 		if !triggerModeFires(ctx, trig.Enabled) {
 			continue
 		}
-		// goopg does not materialise transition tables (REFERENCING OLD /
-		// NEW TABLE), so a body reading one would fail and abort the DML.
-		// Such a trigger stays unfired, as every statement trigger was
-		// before M0146-0076 (deferral ledger 2026-10-06).
-		if trig.OldTransitionTable != "" || trig.NewTransitionTable != "" {
-			continue
-		}
 		if pass, err := triggerWhenPasses(ctx, tbl, trig, nil, nil); err != nil {
 			return err
 		} else if !pass {
 			continue
 		}
+		if trig.OldTransitionTable != "" || trig.NewTransitionTable != "" {
+			return &ExecError{Code: "0A000", Message: "transition tables of a trigger are not supported",
+				Detail: fmt.Sprintf("Trigger \"%s\" on table \"%s\" has a REFERENCING clause.", trig.Name, tbl.Name)}
+		}
 		r := lookupTriggerRoutine(ctx, trig)
 		if r == nil {
-			continue
+			return missingTriggerFunction(trig)
 		}
 		trigCtx := &plpgsqlTrigCtx{
 			OldRow:  nil,
@@ -169,6 +199,27 @@ func fireStatementTriggersCols(ctx *Context, tbl *catalog.Table, timing, event s
 	return nil
 }
 
+// checkTriggerWhenSystemColumns refuses the system columns that WHEN cannot read:
+// those of NEW before the row is stored (CreateTriggerFiringOn), and here also
+// those of the tuple header, which the rows of a trigger do not carry.
+func checkTriggerWhenSystemColumns(s *parser.CreateTriggerStmt) error {
+	var refused error
+	rewriteParserExpr(s.WhenExpr, func(x parser.Expr) (parser.Expr, bool) {
+		ref, ok := x.(*parser.ColumnRef)
+		if !ok || refused != nil || !isSystemColumn(ref.Column) {
+			return nil, false
+		}
+		switch {
+		case ref.Table == "new" && s.Timing == parser.TriggerBefore:
+			refused = &ExecError{Code: "0A000", Pos: ref.Pos(), Message: "BEFORE trigger's WHEN condition cannot reference NEW system columns"}
+		case ref.Column != "tableoid":
+			refused = &ExecError{Code: "0A000", Pos: ref.Pos(), Message: fmt.Sprintf("system column \"%s\" in the WHEN condition of a trigger is not supported", ref.Column)}
+		}
+		return nil, false
+	})
+	return refused
+}
+
 // triggerWhenPasses evaluates trig's WHEN condition against the event's
 // OLD and NEW rows (TriggerEnabled, trigger.c; M0146-0077). A trigger
 // without one always passes; a NULL result does not pass. OLD.col / NEW.col
@@ -185,8 +236,12 @@ func fireStatementTriggersCols(ctx *Context, tbl *catalog.Table, timing, event s
 // function inside WHEN differs (deferral ledger 2026-10-07).
 func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, oldRow, newRow Row) (bool, error) {
 	if trig.WhenExpr == nil {
+		if trig.StoredWhen != "" {
+			return false, &ExecError{Code: "0A000", Message: fmt.Sprintf("the WHEN condition of trigger \"%s\" is not supported", trig.Name)}
+		}
 		return true, nil
 	}
+	cat := ctxPlanCatalog(ctx)
 	rowOf := func(name string) (Row, bool) {
 		switch strings.ToLower(name) {
 		case "old":
@@ -206,7 +261,7 @@ func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, 
 			if i < len(row) {
 				d = row[i]
 			}
-			elems = append(elems, typedDatumLiteral(pos, d, col.Type))
+			elems = append(elems, typedDatumLiteral(pos, d, col.Type, cat))
 		}
 		return parser.NewRowExpr(pos, elems)
 	}
@@ -233,16 +288,16 @@ func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, 
 			// PG also exposes ctid / xmin / … of OLD (and of NEW in an
 			// AFTER trigger), which goopg's rows do not carry; such a
 			// reference is left unbound and fails to plan (ledgered).
-			if strings.EqualFold(r.Column, "tableoid") {
-				return typedDatumLiteral(r.Pos(), NewIntDatum(int64(tbl.OID)), catalog.Type{Name: "oid"}), true
+			if r.Column == "tableoid" {
+				return typedDatumLiteral(r.Pos(), NewIntDatum(int64(tbl.OID)), catalog.Type{Name: "oid"}, cat), true
 			}
 			for i, col := range tbl.Columns {
-				if !col.Dropped && strings.EqualFold(col.Name, r.Column) {
+				if !col.Dropped && col.Name == r.Column {
 					d := NullDatum
 					if i < len(row) {
 						d = row[i]
 					}
-					return typedDatumLiteral(r.Pos(), d, col.Type), true
+					return typedDatumLiteral(r.Pos(), d, col.Type, cat), true
 				}
 			}
 		case *parser.StarExpr:
@@ -254,7 +309,7 @@ func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, 
 		}
 		return nil, false
 	})
-	d, err := evalExprViaSQL(bound, ctx)
+	d, _, err := evalExprWithCatalog(bound, ctx, storedPlanCatalog(ctx), nil)
 	if err != nil {
 		return false, err
 	}
@@ -309,6 +364,10 @@ func triggerMatchesEvent(trig *catalog.Trigger, timing, event string) bool {
 		if trig.Timing != catalog.TriggerAfter {
 			return false
 		}
+	case "instead of":
+		if trig.Timing != catalog.TriggerInsteadOf {
+			return false
+		}
 	default:
 		return false
 	}
@@ -331,8 +390,20 @@ func lookupTriggerRoutine(ctx *Context, trig *catalog.Trigger) *catalog.Routine 
 		name.Schema = trig.FuncSchema
 	}
 	candidates := rs.LookupByName(name)
-	if len(candidates) == 0 {
-		return nil
+	if trig.FuncOID != 0 {
+		// By name first: that is a map access, and right but for a function
+		// that was renamed since.
+		for _, r := range candidates {
+			if r.OID == trig.FuncOID {
+				return r
+			}
+		}
+		return rs.LookupByOID(trig.FuncOID)
 	}
-	return candidates[0]
+	for _, r := range candidates {
+		if len(r.ArgTypes) == 0 {
+			return r
+		}
+	}
+	return nil
 }

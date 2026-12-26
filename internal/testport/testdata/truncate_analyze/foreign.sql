@@ -1,0 +1,17 @@
+create table r1(a int, b int); insert into r1 select i, i%3 from generate_series(1,100) i;
+create foreign table f1(a int, b int) server lb options(table_name 'r1');
+create foreign table f2(a int) server lb options(table_name 'nosuch');
+create table l1(a int); insert into l1 select generate_series(1,10);
+create table l2(a int); insert into l2 select generate_series(1,10);
+analyze f1(b); select tablename, attname, n_distinct from pg_stats where tablename in ('f1','f2','l1','l2') order by 1,2;
+analyze l1, f1, f2, l2;
+select tablename, attname, n_distinct from pg_stats where tablename in ('f1','f2','l1','l2') order by 1,2;
+analyze f1(nosuch); analyze f1(a,a); analyze f2(nosuch);
+truncate f2, l1; select count(*) from l1;
+truncate l1, f2; select count(*) from l1; select count(*) from l2;
+truncate f1, l2; select count(*) from r1; select count(*) from l2;
+insert into r1 values (1,1); insert into l2 values (1); begin; truncate f1, l2; rollback; select count(*) from r1; select count(*) from l2;
+create function tf() returns trigger language plpgsql as $$begin raise notice '% %', tg_when, tg_table_name; return null; end$$;
+create trigger b before truncate on f1 execute function tf(); create trigger a after truncate on f1 execute function tf();
+truncate f1; truncate f1, f1, f2;
+drop foreign table f1, f2; drop table r1, l1, l2; drop function tf;

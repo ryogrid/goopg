@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/goopg/goopg/internal/access/common/pglz"
 	"github.com/goopg/goopg/internal/access/nbtree"
@@ -96,8 +95,9 @@ func pgIndexTupleKey(desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, vals [
 	}
 
 	phys := desc.Physical()[:len(vals)]
-	values := make([][]byte, len(vals))
-	isnull := make([]bool, len(vals))
+	var valueBuf [4][]byte
+	var nullBuf [4]bool
+	values, isnull := append(valueBuf[:0], make([][]byte, len(vals))...), append(nullBuf[:0], make([]bool, len(vals))...)
 	for i, d := range vals {
 		if d.IsNull() {
 			isnull[i] = true
@@ -203,7 +203,7 @@ func (ctx *Context) detoastIndexRow(idx *catalog.Index, cols []catalog.Column, r
 	out := row
 	for _, name := range idx.Columns {
 		for i := range cols {
-			if i >= len(row) || row[i].Kind != KindToastPointer || !strings.EqualFold(cols[i].Name, name) {
+			if i >= len(row) || row[i].Kind != KindToastPointer || cols[i].Name != name {
 				continue
 			}
 			v, err := DetoastAttr(ctx, rel, cols[i], row[i])

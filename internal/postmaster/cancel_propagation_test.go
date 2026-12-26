@@ -2,6 +2,7 @@ package postmaster
 
 import (
 	"net"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -139,6 +140,23 @@ func ioReadFull(c net.Conn, buf []byte) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// TestEOFWatchStartsNoGoroutine: a statement that ends before the first check
+// costs a timer only.
+func TestEOFWatchStartsNoGoroutine(t *testing.T) {
+	srv, _ := tcpPair(t)
+	before := runtime.NumGoroutine()
+	var ws []*clientEOFWatch
+	for range 100 {
+		ws = append(ws, startClientEOFWatch(srv, func() {}, nil))
+	}
+	if n := runtime.NumGoroutine() - before; n > 50 {
+		t.Errorf("%d goroutines for 100 watches", n)
+	}
+	for _, w := range ws {
+		w.Stop()
+	}
 }
 
 // A connection type without syscall access (net.Pipe) yields a nil watcher,

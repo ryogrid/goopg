@@ -1,0 +1,162 @@
+-- The subtype of a range type: types of users, names of more than one word, and the
+-- operators of such ranges.
+create schema d;
+CREATE SCHEMA
+create domain d.dom as int;
+CREATE DOMAIN
+create type color as enum ('c', 'b', 'a');
+CREATE TYPE
+create type comp as (x int);
+CREATE TYPE
+create domain ts as timestamp;
+CREATE DOMAIN
+create type r1 as range (subtype = d.dom);
+CREATE TYPE
+create type r2 as range (subtype = color);
+CREATE TYPE
+create type r3 as range (subtype = double precision);
+CREATE TYPE
+create type r4 as range (subtype = timestamp with time zone);
+CREATE TYPE
+create type r5 as range (subtype = timestamp(3) with time zone);
+CREATE TYPE
+create type r6 as range (subtype = d.nosuch);
+ERROR:  type "d.nosuch" does not exist
+create type r7 as range (subtype = character varying);
+CREATE TYPE
+create type r9 as range (subtype = comp);
+CREATE TYPE
+create type r10 as range (subtype = int4[]);
+CREATE TYPE
+create type r11 as range (subtype = _int4);
+CREATE TYPE
+create type r12 as range (subtype = box);
+ERROR:  data type box has no default operator class for access method "btree"
+HINT:  You must specify an operator class for the range type or define a default operator class for the subtype.
+create type r13 as range (subtype = r1);
+CREATE TYPE
+create type r14 as range (subtype = ts);
+CREATE TYPE
+create type r15 as range (subtype = national character varying, collation = "C");
+CREATE TYPE
+create type r16 as range (subtype = int, subtype_opclass = int4_ops);
+CREATE TYPE
+create type r17 as range (subtype = d.dom, multirange_type_name = r17m);
+CREATE TYPE
+create type r18 as range (subtype = dec(3,1));
+CREATE TYPE
+create type r19 as range (subtype = int, collation = "C");
+ERROR:  range collation specified but subtype does not support collation
+create type r20 as range (subtype = int, subtype_opclass = text_ops);
+ERROR:  operator class "text_ops" does not accept data type integer
+select rngtypid::regtype, rngsubtype::regtype, rngmultitypid::regtype, rngcollation::regcollation,
+  (select opcname from pg_opclass where oid = rngsubopc), typalign
+  from pg_range join pg_type t on t.oid = rngtypid where rngtypid >= 16384 order by rngtypid;
+ rngtypid |        rngsubtype        | rngmultitypid  | rngcollation |     opcname     | typalign 
+----------+--------------------------+----------------+--------------+-----------------+----------
+ r1       | d.dom                    | r1_multirange  | -            | int4_ops        | i
+ r2       | color                    | r2_multirange  | -            | enum_ops        | i
+ r3       | double precision         | r3_multirange  | -            | float8_ops      | d
+ r4       | timestamp with time zone | r4_multirange  | -            | timestamptz_ops | d
+ r5       | timestamp with time zone | r5_multirange  | -            | timestamptz_ops | d
+ r7       | character varying        | r7_multirange  | "default"    | text_ops        | i
+ r9       | comp                     | r9_multirange  | -            | record_ops      | d
+ r10      | integer[]                | r10_multirange | -            | array_ops       | i
+ r11      | integer[]                | r11_multirange | -            | array_ops       | i
+ r13      | r1                       | r13_multirange | -            | range_ops       | i
+ r14      | ts                       | r14_multirange | -            | timestamp_ops   | d
+ r15      | character varying        | r15_multirange | "C"          | text_ops        | i
+ r16      | integer                  | r16_multirange | -            | int4_ops        | i
+ r17      | d.dom                    | r17m           | -            | int4_ops        | i
+ r18      | numeric                  | r18_multirange | -            | numeric_ops     | i
+(15 rows)
+
+select '[1,3)'::r1, '[c,a]'::r2, pg_typeof(lower('[1,3)'::r1)), pg_typeof(upper('[c,b]'::r2)), '[1.5,2.5]'::r3;
+  r1   |  r2   | pg_typeof | pg_typeof |    r3     
+-------+-------+-----------+-----------+-----------
+ [1,3) | [c,a] | d.dom     | color     | [1.5,2.5]
+(1 row)
+
+select '[a,b]'::r2;
+ERROR:  range lower bound must be less than or equal to range upper bound
+LINE 1: select '[a,b]'::r2;
+               ^
+select '[a,x]'::r2;
+ERROR:  invalid input value for enum color: "x"
+LINE 1: select '[a,x]'::r2;
+               ^
+select '[1,x]'::r1;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: select '[1,x]'::r1;
+               ^
+create table t (r r2, i int, k int4range, e r1);
+CREATE TABLE
+insert into t values ('[c,b]', 1, '[1,4]', '[1,3)'), ('[b,a]', 2), ('[c,a]', 3), ('(,b)', 4), ('[b,b)', 5), ('[a,]', 6), ('[b,b]', 7);
+ERROR:  VALUES lists must all be the same length
+LINE 1: ...rt into t values ('[c,b]', 1, '[1,4]', '[1,3)'), ('[b,a]', 2...
+                                                             ^
+\d t
+                  Table "public.t"
+ Column |   Type    | Collation | Nullable | Default 
+--------+-----------+-----------+----------+---------
+ r      | r2        |           |          | 
+ i      | integer   |           |          | 
+ k      | int4range |           |          | 
+ e      | r1        |           |          | 
+
+select i, r, lower(r), upper(r) from t order by r, i;
+ i | r | lower | upper 
+---+---+-------+-------
+(0 rows)
+
+select i from t where r @> 'b'::color order by i;
+ i 
+---
+(0 rows)
+
+select i from t where r && '[a,a]' order by i;
+ i 
+---
+(0 rows)
+
+select i from t where 'b'::color <@ r order by i;
+ i 
+---
+(0 rows)
+
+select i, r * '[b,)', r - '[b,)' from t where i <> 6 order by i;
+ i | ?column? | ?column? 
+---+----------+----------
+(0 rows)
+
+select i from t where r = '[c,a]' or r > '[b,b]' order by i;
+ i 
+---
+(0 rows)
+
+select r, count(*) from t group by r order by r;
+ r | count 
+---+-------
+(0 rows)
+
+select k * '[2,3]', k + '[5,6]', '[0,9]' * k, e + '[3,4)', lower(e) + 1 from t where i = 1;
+ ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------
+(0 rows)
+
+select k + r from t;
+ERROR:  operator does not exist: int4range + r2
+LINE 1: select k + r from t;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select k + 1 from t;
+ERROR:  operator does not exist: int4range + integer
+LINE 1: select k + 1 from t;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select pg_typeof(1::d.dom), pg_typeof(array[1::d.dom]);
+ pg_typeof | pg_typeof 
+-----------+-----------
+ d.dom     | d.dom[]
+(1 row)
+

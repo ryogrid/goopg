@@ -22,6 +22,7 @@ package executor
 // Column layout: postgres/src/include/catalog/pg_rewrite.h (8 cols).
 
 import (
+	"cmp"
 	"encoding/binary"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -237,4 +238,46 @@ func stampViewRewriteRows(ctx *Context, dbOid uint32, relOID uint32, xmax storag
 		return len(data) >= pgRewriteEvClassOffset+4 &&
 			binary.LittleEndian.Uint32(data[pgRewriteEvClassOffset:pgRewriteEvClassOffset+4]) == relOID
 	})
+}
+
+// writeRuleRow writes a rule of tbl other than the query of a view.
+func writeRuleRow(ctx *Context, tbl *catalog.Table, r *catalog.RuleInfo) error {
+	if !catalogHeapSyncAvailable(ctx) {
+		return nil
+	}
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	// "<>" is an empty node tree.
+	tid, err := writeHeapRowCanonical(ctx, pgRewriteRel(ctx), PGRewriteColumnsPG18(), Row{
+		NewIntDatum(int64(r.OID)),
+		NewStringDatum(r.Name),
+		NewIntDatum(int64(tbl.OID)),
+		NewStringDatum(r.EvType()),
+		NewStringDatum(string(r.EvEnabled())),
+		NewBoolDatum(r.Instead),
+		nodeTreeDatum(cmp.Or(r.Qual, "<>")),
+		nodeTreeDatum(cmp.Or(r.Action, "<>")),
+	})
+	if err != nil {
+		return err
+	}
+	if err := insertPgRewriteRelRulenameIndexEntry(ctx, tbl.OID, r.Name, tid); err != nil {
+		return err
+	}
+	return insertPgRewriteOidIndexEntry(ctx, r.OID, tid)
+}
+
+// deleteRuleRow deletes the row of the rule with this OID, if there is one.
+func deleteRuleRow(ctx *Context, oid uint32) error {
+	if !catalogHeapSyncAvailable(ctx) {
+		return nil
+	}
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	stampCatalogRows(ctx, pgRewriteRel(ctx), ctx.Tx.XID, func(data []byte) bool {
+		return len(data) >= 4 && binary.LittleEndian.Uint32(data) == oid
+	})
+	return nil
 }

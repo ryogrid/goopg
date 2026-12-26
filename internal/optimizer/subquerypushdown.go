@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -136,7 +135,7 @@ func subqueryLeafRebase(e Expr, leafSchema Schema, top Node) (Expr, bool) {
 			// position is trusted.
 			if cr.Index < 0 || cr.Index >= len(sch) ||
 				(cr.Name != "" && sch[cr.Index].Name != "" &&
-					!strings.EqualFold(sch[cr.Index].Name, cr.Name)) {
+					sch[cr.Index].Name != cr.Name) {
 				bad = true
 				return n
 			}

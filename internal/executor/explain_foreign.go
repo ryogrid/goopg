@@ -21,6 +21,8 @@ func foreignGroupingBelow(n optimizer.Node) *optimizer.ForeignScan {
 			return nil
 		case *optimizer.Sort:
 			n = x.Child
+		case *optimizer.IncrementalSort:
+			n = x.Child
 		case *optimizer.Limit:
 			n = x.Child
 		case *optimizer.Filter:
@@ -106,7 +108,19 @@ func lockedOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bo
 	if nm == nil {
 		return nil, false
 	}
+	// A Limit passes the rows of LockRows on.
+	if lim, ok := n.(*optimizer.Limit); ok {
+		if lr, ok := lim.Child.(*optimizer.LockRows); ok {
+			n = lr
+		}
+	}
 	for at := n; at != nil; at = nm.parent[nodePtr(at)] {
+		if t := treeOf(at); t != nil && at != n {
+			if !t.Recheck {
+				return nil, false
+			}
+			return lockRowsOutput(t.Locked(planChildren(at)[0]), n, reg, qualify)
+		}
 		if lr, ok := at.(*optimizer.LockRows); ok {
 			if !lr.Recheck {
 				return nil, false
@@ -122,6 +136,72 @@ func lockedOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bo
 	return nil, false
 }
 
+// treeResultOutput is the target list of the Result that PostgreSQL has above
+// child, the plan of the UPDATE or DELETE n of an inheritance tree.
+func treeResultOutput(n, child optimizer.Node, reg *subPlanReg) ([]string, bool) {
+	t := treeOf(n)
+	if t == nil || reg.names() == nil {
+		return nil, false
+	}
+	proj, first := t.Result(child)
+	if proj == nil {
+		return nil, false
+	}
+	if so, ok := optimizer.PrintedNode(proj).(*optimizer.SetOp); ok {
+		reg.noteAppendResult(so)
+	}
+	if _, ok := reg.targetList(proj, true); ok {
+		return reg.listText(reg.targets[proj], first, true), true
+	}
+	if !t.Recheck {
+		return nil, false
+	}
+	return lockRowsOutput(t.Locked(child), first, reg, true)
+}
+
+// treeReturningOutput is the RETURNING list of n, whose target has members: they
+// are shown as columns of the first one.
+func treeReturningOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bool) {
+	t := treeOf(n)
+	if t == nil || len(t.List) == 0 || reg.names() == nil {
+		return nil, false
+	}
+	var list []optimizer.Expr
+	switch x := n.(type) {
+	case *optimizer.Update:
+		list = x.Returning
+	case *optimizer.Delete:
+		list = x.Returning
+	}
+	rel := explainIdent(treeMemberName(t.List[0], reg.names()))
+	defer func(old string) { reg.target = old }(reg.target)
+	reg.target = rel
+	width := len(t.Root().Columns)
+	out := make([]string, len(list))
+	for i, e := range list {
+		named, ok := optimizer.CloneExprReplacingColumnRefs(e, func(c *optimizer.ColumnRef) optimizer.Expr {
+			if c.Index >= width && c.Index != t.TableoidColumn {
+				return c
+			}
+			cp := *c
+			if reg.boundaryKeyName == nil {
+				reg.boundaryKeyName = map[*optimizer.ColumnRef]string{}
+			}
+			name := explainIdent(c.Name)
+			if qualify {
+				name = rel + "." + name
+			}
+			reg.boundaryKeyName[&cp] = name
+			return &cp
+		})
+		if !ok {
+			named = e
+		}
+		out[i] = formatExprQual(named, reg, qualify)
+	}
+	return out, true
+}
+
 func lockRowsOutput(lr *optimizer.LockRows, n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bool) {
 	// The nodes above first pass its rows on.
 	passing := map[optimizer.Node]bool{lr: true}
@@ -133,7 +213,7 @@ func lockRowsOutput(lr *optimizer.LockRows, n optimizer.Node, reg *subPlanReg, q
 		case *optimizer.Project:
 			if proj == nil {
 				proj = x
-			} else if !onlyColumns(x.Targets) {
+			} else if !x.Placed() && !onlyColumns(x.Targets) {
 				return nil, false
 			}
 			first = x.Child
@@ -142,7 +222,15 @@ func lockRowsOutput(lr *optimizer.LockRows, n optimizer.Node, reg *subPlanReg, q
 		case *optimizer.Sort:
 			if proj != nil {
 				for _, k := range x.Keys {
-					keys = append(keys, optimizer.TargetExpr{Expr: k.Expr, Over: x.Child})
+					keys = append(keys, optimizer.TargetExpr{Expr: k.Expr, Over: optimizer.UnplacedInput(x.Child)})
+				}
+			}
+			passing[x] = true
+			first = x.Child
+		case *optimizer.IncrementalSort:
+			if proj != nil {
+				for _, k := range x.Keys {
+					keys = append(keys, optimizer.TargetExpr{Expr: k.Expr, Over: optimizer.UnplacedInput(x.Child)})
 				}
 			}
 			passing[x] = true
@@ -172,48 +260,82 @@ func lockRowsOutput(lr *optimizer.LockRows, n optimizer.Node, reg *subPlanReg, q
 			reg.passed = nil
 		}
 	}()
-	var top []optimizer.TargetExpr
+	targets := lr.PlanTargets(proj, sortKeysNotIn(proj, keys, reg, qualify))
+	leaves := optimizer.RecheckLeaves(first)
+	atScan := n == first && len(leaves) == 1 && leaves[0] == first
+	if n != first && !passing[n] {
+		if own, ok := lr.MemberTargets(first, n, targets); ok {
+			targets, atScan = own, true
+		} else {
+			out, ok := lr.NodeOutputs(first, targets)[n]
+			leaves := optimizer.RecheckLeaves(n)
+			return lockedOutputNames(lr, out, reg.names(), len(leaves) == 1 && leaves[0] == n), ok
+		}
+	}
 	var text []string
-	schema := proj.Output()
-	for i, t := range proj.Targets {
-		if i < len(schema) && schema[i].Resjunk {
+	for _, t := range targets {
+		if t.Mark != nil {
+			m := lockedOutputNames(lr, []optimizer.RelOutput{*t.Mark}, reg.names(), atScan)[0]
+			if !qualify && t.Mark.Column != "*" {
+				_, m, _ = strings.Cut(m, ".")
+			}
+			text = append(text, m)
 			continue
 		}
-		e := optimizer.TargetExpr{Expr: t, Over: proj.Child}
-		top, text = append(top, e), append(text, originText(e, reg, qualify))
-	}
-	for _, k := range keys {
-		if s := originText(k, reg, qualify); !slices.Contains(text, s) {
-			top, text = append(top, k), append(text, s)
-		}
-	}
-	marks := optimizer.RowMarkOutputs(lr.Child, lr.Locks)
-	if n != first && !passing[n] {
-		out, ok := optimizer.NodeOutputs(first, top, marks)[n]
-		return relOutputNames(out, reg.names()), ok
-	}
-	if n != first {
-		for i, t := range top {
+		s := originText(t, reg, qualify)
+		if passing[n] {
 			switch t.Expr.(type) {
 			case *optimizer.ColumnRef, *optimizer.IntegerConst, *optimizer.NumericConst, *optimizer.StringConst, *optimizer.BooleanConst, *optimizer.NullConst:
 			default:
-				text[i] = "(" + text[i] + ")"
+				s = "(" + s + ")"
 			}
 		}
-	}
-	for _, m := range relOutputNames(marks, reg.names()) {
-		if !qualify && !strings.HasSuffix(m, ".*") {
-			_, m, _ = strings.Cut(m, ".")
-		}
-		text = append(text, m)
+		text = append(text, s)
 	}
 	return text, true
 }
 
+// sortKeysNotIn leaves out the keys that the select list has.
+func sortKeysNotIn(proj *optimizer.Project, keys []optimizer.TargetExpr, reg *subPlanReg, qualify bool) []optimizer.TargetExpr {
+	if len(keys) == 0 {
+		return nil
+	}
+	var text []string
+	for i, c := range proj.Output() {
+		if !c.Resjunk {
+			var e optimizer.TargetExpr
+			e.Expr, e.Over = optimizer.PlacedTarget(proj, i)
+			text = append(text, originText(e, reg, qualify))
+		}
+	}
+	var out []optimizer.TargetExpr
+	for _, k := range keys {
+		if s := originText(k, reg, qualify); !slices.Contains(text, s) {
+			out, text = append(out, k), append(text, s)
+		}
+	}
+	return out
+}
+
+// lockedOutputNames is relOutputNames for the plan of lr.
+func lockedOutputNames(lr *optimizer.LockRows, list []optimizer.RelOutput, nm *explainNames, atScan bool) []string {
+	out := relOutputNames(list, nm)
+	for i, c := range list {
+		if rel, ok := strings.CutSuffix(out[i], ".*"); ok && c.Column == "*" {
+			out[i] = lr.RowText(c, rel, atScan)
+		}
+	}
+	return out
+}
+
+// onlyColumns also allows the NULLs that stand for the inner side of a semi join.
 func onlyColumns(list []optimizer.Expr) bool {
 	return !slices.ContainsFunc(list, func(e optimizer.Expr) bool {
-		_, ok := e.(*optimizer.ColumnRef)
-		return !ok
+		switch e.(type) {
+		case *optimizer.ColumnRef, *optimizer.NullConst:
+			return false
+		}
+		return true
 	})
 }
 
@@ -221,7 +343,24 @@ func relOutputNames(list []optimizer.RelOutput, nm *explainNames) []string {
 	out := make([]string, len(list))
 	for i, c := range list {
 		out[i] = c.Column
-		if rel := nm.bySource[c.RTID]; rel != "" {
+		rel := nm.bySource[c.RTID]
+		if c.Rel != nil {
+			rel = nm.nodeLabels[nodePtr(c.Rel)]
+			if rel == "" {
+				switch x := c.Rel.(type) {
+				case *optimizer.Values:
+					rel = "*VALUES*"
+				case *optimizer.SubqueryScan:
+					rel = x.Alias
+				default:
+					rel, _ = explainRelBaseName(x)
+				}
+			}
+			if rel != "" {
+				rel = pgQuoteIdent(rel)
+			}
+		}
+		if rel != "" {
 			out[i] = rel + "." + c.Column
 		}
 	}

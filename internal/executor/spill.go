@@ -7,9 +7,11 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/executor/hashsize"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/optimizer"
 )
@@ -38,6 +40,26 @@ type spillWriter struct {
 	lenBuf [4]byte
 }
 
+// tempBlocks counts the blocks of temporary files, as temp_blks_read and
+// temp_blks_written of pgBufferUsage (buffile.c), but for all sessions.
+var tempBlocks struct{ read, written atomic.Int64 }
+
+type countTempWrites struct{ f *os.File }
+
+func (c countTempWrites) Write(p []byte) (int, error) {
+	n, err := c.f.Write(p)
+	tempBlocks.written.Add(int64(n+storage.BlockSize-1) / storage.BlockSize)
+	return n, err
+}
+
+type countTempReads struct{ f *os.File }
+
+func (c countTempReads) Read(p []byte) (int, error) {
+	n, err := c.f.Read(p)
+	tempBlocks.read.Add(int64(n+storage.BlockSize-1) / storage.BlockSize)
+	return n, err
+}
+
 // newSpillWriter creates one spill file for ctx's statement.
 //
 // M0127-P3.3: the directory and the file name both come from PG's convention
@@ -55,7 +77,7 @@ func newSpillWriter(ctx *Context) (*spillWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx.registerSpillFile(w.path)
+	ctx.registerSpillFile(w.path, w.f)
 	return w, nil
 }
 
@@ -73,7 +95,7 @@ func newSpillWriterInDir(dir string) (*spillWriter, error) {
 	// deferral row noted the buffer did not exist yet); sizing the buffer at
 	// exactly that constant makes the assumption true instead of aspirational.
 	// It also collapses the two write syscalls WriteRow used to make per row.
-	w := &spillWriter{f: f, path: f.Name(), bw: bufio.NewWriterSize(f, hashsize.FileBufferBytes)}
+	w := &spillWriter{f: f, path: f.Name(), bw: bufio.NewWriterSize(countTempWrites{f}, hashsize.FileBufferBytes)}
 	// Cache the registry reference once at construction time instead
 	// of calling LookupCurrentGoroutine (→ runtime.Stack) on every
 	// spilled row.  See docs/design/tpch-round5-fixes/01.
@@ -240,21 +262,39 @@ func decodeSpillRowKey(data []byte) (spillRowKey, int, error) {
 // appendRowPayload encodes one Row (column count + datums) onto buf.
 func appendRowPayload(buf []byte, row Row) []byte {
 	buf = binary.AppendUvarint(buf, uint64(len(row)))
-	for _, d := range row {
-		buf = encodeDatum(d, buf)
+	for i := 0; i < len(row); {
+		n := i
+		for n < len(row) && row[n].Kind == KindNull {
+			n++
+		}
+		if n > i {
+			// A joined row has a cell for each column of its tables, and most are not read.
+			buf = binary.AppendUvarint(append(buf, spillNulls), uint64(n-i))
+			i = n
+			continue
+		}
+		buf = encodeDatum(row[i], buf)
+		i++
 	}
 	return buf
 }
 
+// These follow the kinds of Datum as the first byte of a value.
+const (
+	spillNulls        = 0xff // and their number
+	spillSmallNumeric = 0xfe // the mantissa in 8 bytes, the scale in 2
+)
+
 // writeFrame emits w.buf prefixed by its little-endian 4-byte length.
 func (w *spillWriter) writeFrame() error {
 	binary.LittleEndian.PutUint32(w.lenBuf[:], uint32(len(w.buf)))
-	if w.hasReg {
+	waits := w.hasReg && w.bw.Available() < len(w.lenBuf)+len(w.buf)
+	if waits {
 		w.reg.WaitEventStart(w.procNum, activity.WaitTypeIO, activity.WaitBuffileWrite)
 	}
 	_, err1 := w.bw.Write(w.lenBuf[:])
 	_, err2 := w.bw.Write(w.buf)
-	if w.hasReg {
+	if waits {
 		w.reg.WaitEventEnd(w.procNum)
 	}
 	if err1 != nil {
@@ -307,7 +347,7 @@ func newSpillReader(path string) (*spillReader, error) {
 	if err != nil {
 		return nil, fmt.Errorf("spillReader: open %s: %w", path, err)
 	}
-	r := &spillReader{f: f, path: path, br: bufio.NewReaderSize(f, hashsize.FileBufferBytes)}
+	r := &spillReader{f: f, path: path, br: bufio.NewReaderSize(countTempReads{f}, hashsize.FileBufferBytes)}
 	if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok {
 		r.reg = reg
 		r.procNum = procNum
@@ -367,11 +407,12 @@ func (r *spillReader) ReadRowHashedInto(dst Row) (uint32, Row, error) {
 // The returned slice is only valid until the next readFrame call.
 func (r *spillReader) readFrame() ([]byte, error) {
 	var lenBuf [4]byte
-	if r.hasReg {
+	waits := r.hasReg && r.br.Buffered() < len(lenBuf)
+	if waits {
 		r.reg.WaitEventStart(r.procNum, activity.WaitTypeIO, activity.WaitBuffileRead)
 	}
 	_, errLen := io.ReadFull(r.br, lenBuf[:])
-	if r.hasReg {
+	if waits {
 		r.reg.WaitEventEnd(r.procNum)
 	}
 	if errLen != nil {
@@ -386,11 +427,12 @@ func (r *spillReader) readFrame() ([]byte, error) {
 		r.dataBuf = r.dataBuf[:dataLen]
 	}
 	data := r.dataBuf
-	if r.hasReg {
+	waits = r.hasReg && r.br.Buffered() < len(data)
+	if waits {
 		r.reg.WaitEventStart(r.procNum, activity.WaitTypeIO, activity.WaitBuffileRead)
 	}
 	_, errData := io.ReadFull(r.br, data)
-	if r.hasReg {
+	if waits {
 		r.reg.WaitEventEnd(r.procNum)
 	}
 	if errData != nil {
@@ -418,6 +460,16 @@ func decodeRowPayload(data []byte, dst Row) (Row, error) {
 	}
 	pos := n
 	for i := uint64(0); i < nCols; i++ {
+		if pos < len(data) && data[pos] == spillNulls {
+			nulls, n2 := binary.Uvarint(data[pos+1:])
+			if n2 <= 0 || nulls == 0 || nulls > nCols-i {
+				return nil, fmt.Errorf("spillReader: invalid number of nulls at col %d", i)
+			}
+			clear(row[i : i+nulls])
+			pos += 1 + n2
+			i += nulls - 1
+			continue
+		}
 		d, n2, err := decodeDatum(data[pos:])
 		if err != nil {
 			return nil, fmt.Errorf("spillReader: decode col %d: %w", i, err)
@@ -445,7 +497,7 @@ func (r *spillReader) rewind() error {
 	}
 	// The buffered reader may hold prefetched bytes from before the seek;
 	// discard them so the replay starts at frame zero.
-	r.br.Reset(r.f)
+	r.br.Reset(countTempReads{r.f})
 	return nil
 }
 
@@ -459,6 +511,10 @@ func (r *spillReader) closeKeepFile() error { return r.f.Close() }
 
 // encodeDatum serialises one Datum into buf, returning the extended slice.
 func encodeDatum(d Datum, buf []byte) []byte {
+	if d.Kind == KindNumeric && d.Flags == 0 {
+		buf = binary.LittleEndian.AppendUint64(append(buf, spillSmallNumeric), uint64(d.Int))
+		return binary.LittleEndian.AppendUint16(buf, uint16(d.Scale))
+	}
 	// Kind byte.
 	buf = append(buf, byte(d.Kind))
 	switch d.Kind {
@@ -522,8 +578,11 @@ func encodeDatum(d Datum, buf []byte) []byte {
 		buf = binary.LittleEndian.AppendUint16(buf, uint16(d.Scale))
 		mant := numericMant(d)
 		signByte := byte(0)
-		if mant.Sign() < 0 {
+		if mant.Sign() < 0 || d.Flags&flagNegativeZero != 0 {
 			signByte = 1
+		}
+		if d.Flags&flagFloatExp != 0 {
+			signByte |= 2
 		}
 		mag := new(big.Int).Abs(mant).Bytes()
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(mag)))
@@ -559,6 +618,12 @@ func decodeDatum(data []byte) (Datum, int, error) {
 	kind := DatumKind(data[0])
 	pos := 1
 	switch kind {
+	case spillSmallNumeric:
+		if len(data) < 11 {
+			return Datum{}, 0, fmt.Errorf("truncated numeric at %d", pos)
+		}
+		return Datum{Kind: KindNumeric, Int: int64(binary.LittleEndian.Uint64(data[1:])),
+			Scale: int16(binary.LittleEndian.Uint16(data[9:]))}, 11, nil
 	case KindNull:
 		return NullDatum, pos, nil
 	case KindBool:
@@ -635,11 +700,18 @@ func decodeDatum(data []byte) (Datum, int, error) {
 		signByte := data[pos]
 		pos++
 		mag := new(big.Int).SetBytes(data[pos : pos+mlen])
-		if signByte != 0 {
+		if signByte&1 != 0 {
 			mag.Neg(mag)
 		}
 		pos += mlen
-		return newNumeric(mag, int(s)), pos, nil
+		if signByte&1 != 0 && mlen == 0 {
+			return negativeZero, pos, nil
+		}
+		d := newNumeric(mag, int(s))
+		if signByte&2 != 0 {
+			d.Flags |= flagFloatExp
+		}
+		return d, pos, nil
 	case KindEnum:
 		if pos+12 > len(data) {
 			return Datum{}, 0, fmt.Errorf("truncated enum at %d", pos)

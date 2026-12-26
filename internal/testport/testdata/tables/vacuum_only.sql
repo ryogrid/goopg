@@ -1,0 +1,34 @@
+-- ONLY leaves the partitions and children of a table out.
+create table pa (k int, v int) partition by range (k);
+create table pa1 partition of pa for values from (0) to (100);
+create table pa2 partition of pa for values from (100) to (200);
+insert into pa select g, g from generate_series(0,199) g;
+create table ih (a int); create table ih1 () inherits (ih);
+insert into ih select g from generate_series(1,50) g; insert into ih1 select g from generate_series(1,70) g;
+analyze only pa;
+select relname, reltuples from pg_class where relname in ('pa','pa1','pa2','ih','ih1') order by 1;
+select tablename, attname, inherited from pg_stats where tablename in ('pa','pa1','pa2','ih','ih1') order by 1,2,3;
+analyze only ih;
+select relname, reltuples from pg_class where relname in ('pa','pa1','pa2','ih','ih1') order by 1;
+select tablename, attname, inherited from pg_stats where tablename in ('pa','pa1','pa2','ih','ih1') order by 1,2,3;
+vacuum only pa;
+vacuum only ih;
+vacuum (analyze) only pa;
+vacuum (analyze) only ih, only pa1;
+select relname, reltuples from pg_class where relname in ('pa','pa1','pa2','ih','ih1') order by 1;
+analyze only pa (k), ih;
+select tablename, attname, inherited from pg_stats where tablename in ('pa','pa1','pa2','ih','ih1') order by 1,2,3;
+analyze pa;
+select relname, reltuples from pg_class where relname in ('pa','pa1','pa2','ih','ih1') order by 1;
+truncate pa; insert into pa select 5, 5 from generate_series(1,10) g;
+analyze only (pa) (v), ih1 *;
+select relname, reltuples from pg_class where relname in ('pa','pa1','pa2') order by 1;
+vacuum (verbose false, analyze) only (pa);
+analyze only nosuch;
+-- An option can be switched off.
+create table op (a int); insert into op select g from generate_series(1, 100) g;
+vacuum (analyze 0, verbose off, full false) op;
+select count(*) from pg_stats where tablename = 'op';
+vacuum (analyze on, verbose false) op;
+select count(*) from pg_stats where tablename = 'op';
+analyze (verbose off) op;

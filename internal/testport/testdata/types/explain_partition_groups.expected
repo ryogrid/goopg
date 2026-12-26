@@ -1,0 +1,383 @@
+create table o(id int, k int, amount numeric) partition by hash(id);
+CREATE TABLE
+create table o0 partition of o for values with (modulus 2, remainder 0); create table o1 partition of o for values with (modulus 2, remainder 1);
+CREATE TABLE
+CREATE TABLE
+insert into o select g, g%5, g from generate_series(1,20000) g; analyze o; create table r(id int);
+INSERT 0 20000
+ANALYZE
+CREATE TABLE
+insert into r select generate_series(1,100); analyze r; 
+INSERT 0 100
+ANALYZE
+set enable_partitionwise_aggregate = on; 
+SET
+set max_parallel_workers_per_gather = 0;
+SET
+explain (costs off, verbose) select k, max(amount), k+1 from o group by k;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Finalize GroupAggregate
+   Output: o.k, max(o.amount), (o.k + 1)
+   Group Key: o.k
+   ->  Sort
+         Output: o.k, (PARTIAL max(o.amount))
+         Sort Key: o.k
+         ->  Append
+               ->  Partial HashAggregate
+                     Output: o.k, PARTIAL max(o.amount)
+                     Group Key: o.k
+                     ->  Seq Scan on public.o0 o
+                           Output: o.k, o.amount
+               ->  Partial HashAggregate
+                     Output: o_1.k, PARTIAL max(o_1.amount)
+                     Group Key: o_1.k
+                     ->  Seq Scan on public.o1 o_1
+                           Output: o_1.k, o_1.amount
+(17 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF) SELECT r.id, s.* FROM r, LATERAL (SELECT count(*) n, max(amount) m FROM o WHERE o.k = r.id) s WHERE r.id < 4 ORDER BY 1;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort
+   Output: r.id, (count(*)), (max(o.amount))
+   Sort Key: r.id
+   ->  Nested Loop
+         Output: r.id, (count(*)), (max(o.amount))
+         ->  Seq Scan on public.r
+               Output: r.id
+               Filter: (r.id < 4)
+         ->  Finalize Aggregate
+               Output: count(*), max(o.amount)
+               ->  Append
+                     ->  Partial Aggregate
+                           Output: PARTIAL count(*), PARTIAL max(o.amount)
+                           ->  Seq Scan on public.o0 o
+                                 Output: o.amount
+                                 Filter: (o.k = r.id)
+                     ->  Partial Aggregate
+                           Output: PARTIAL count(*), PARTIAL max(o_1.amount)
+                           ->  Seq Scan on public.o1 o_1
+                                 Output: o_1.amount
+                                 Filter: (o_1.k = r.id)
+(21 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF) SELECT r.id, s.* FROM r, LATERAL (SELECT count(*) n, max(amount) m FROM o x WHERE x.k = r.id) s WHERE r.id < 4 ORDER BY 1;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort
+   Output: r.id, (count(*)), (max(x.amount))
+   Sort Key: r.id
+   ->  Nested Loop
+         Output: r.id, (count(*)), (max(x.amount))
+         ->  Seq Scan on public.r
+               Output: r.id
+               Filter: (r.id < 4)
+         ->  Finalize Aggregate
+               Output: count(*), max(x.amount)
+               ->  Append
+                     ->  Partial Aggregate
+                           Output: PARTIAL count(*), PARTIAL max(x.amount)
+                           ->  Seq Scan on public.o0 x
+                                 Output: x.amount
+                                 Filter: (x.k = r.id)
+                     ->  Partial Aggregate
+                           Output: PARTIAL count(*), PARTIAL max(x_1.amount)
+                           ->  Seq Scan on public.o1 x_1
+                                 Output: x_1.amount
+                                 Filter: (x_1.k = r.id)
+(21 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF) SELECT r.id, (SELECT max(amount) m FROM o x WHERE x.k = r.id) s FROM r;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Seq Scan on public.r
+   Output: r.id, (SubPlan 1)
+   SubPlan 1
+     ->  Finalize Aggregate
+           Output: max(x.amount)
+           ->  Append
+                 ->  Partial Aggregate
+                       Output: PARTIAL max(x.amount)
+                       ->  Seq Scan on public.o0 x
+                             Output: x.amount
+                             Filter: (x.k = r.id)
+                 ->  Partial Aggregate
+                       Output: PARTIAL max(x_1.amount)
+                       ->  Seq Scan on public.o1 x_1
+                             Output: x_1.amount
+                             Filter: (x_1.k = r.id)
+(16 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF) SELECT * from r join (SELECT k, max(amount) m FROM o x group by k) x on x.k = r.id;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Hash Join
+   Output: r.id, x.k, (max(x.amount))
+   Inner Unique: true
+   Hash Cond: (r.id = x.k)
+   ->  Seq Scan on public.r
+         Output: r.id
+   ->  Hash
+         Output: x.k, (max(x.amount))
+         ->  Finalize GroupAggregate
+               Output: x.k, max(x.amount)
+               Group Key: x.k
+               ->  Sort
+                     Output: x.k, (PARTIAL max(x.amount))
+                     Sort Key: x.k
+                     ->  Append
+                           ->  Partial HashAggregate
+                                 Output: x.k, PARTIAL max(x.amount)
+                                 Group Key: x.k
+                                 ->  Seq Scan on public.o0 x
+                                       Output: x.k, x.amount
+                           ->  Partial HashAggregate
+                                 Output: x_1.k, PARTIAL max(x_1.amount)
+                                 Group Key: x_1.k
+                                 ->  Seq Scan on public.o1 x_1
+                                       Output: x_1.k, x_1.amount
+(25 rows)
+
+drop table o, r;
+DROP TABLE
+create table o(id int, k int, amount numeric) partition by hash(id); create table o0 partition of o for values with (modulus 2, remainder 0); create table o1 partition of o for values with (modulus 2, remainder 1); create table r(id int);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+set enable_partitionwise_aggregate = off; 
+SET
+EXPLAIN (VERBOSE, COSTS OFF) SELECT * from r join (SELECT k, max(amount) m FROM o x group by k) x on x.k = r.id;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Hash Join
+   Output: r.id, x.k, (max(x.amount))
+   Inner Unique: true
+   Hash Cond: (r.id = x.k)
+   ->  Seq Scan on public.r
+         Output: r.id
+   ->  Hash
+         Output: x.k, (max(x.amount))
+         ->  HashAggregate
+               Output: x.k, max(x.amount)
+               Group Key: x.k
+               ->  Append
+                     ->  Seq Scan on public.o0 x_1
+                           Output: x_1.k, x_1.amount
+                     ->  Seq Scan on public.o1 x_2
+                           Output: x_2.k, x_2.amount
+(16 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF) SELECT r.id, s.* FROM r, LATERAL (SELECT count(*) n, max(amount) m FROM o x WHERE x.k = r.id) s WHERE r.id < 4 ORDER BY 1;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Sort
+   Output: r.id, (count(*)), (max(x.amount))
+   Sort Key: r.id
+   ->  Nested Loop
+         Output: r.id, (count(*)), (max(x.amount))
+         ->  Seq Scan on public.r
+               Output: r.id
+               Filter: (r.id < 4)
+         ->  Aggregate
+               Output: count(*), max(x.amount)
+               ->  Append
+                     ->  Seq Scan on public.o0 x_1
+                           Output: x_1.amount
+                           Filter: (x_1.k = r.id)
+                     ->  Seq Scan on public.o1 x_2
+                           Output: x_2.amount
+                           Filter: (x_2.k = r.id)
+(17 rows)
+
+drop table o, r;
+DROP TABLE
+create table ev(tenant int, day int, v int) partition by list(tenant);
+CREATE TABLE
+create table ev1 partition of ev for values in (1) partition by list(day);
+CREATE TABLE
+create table ev2 partition of ev for values in (2) partition by list(day);
+CREATE TABLE
+create table ev11 partition of ev1 for values in (1); create table ev12 partition of ev1 for values in (2);
+CREATE TABLE
+CREATE TABLE
+create table ev21 partition of ev2 for values in (1); create table ev22 partition of ev2 for values in (2);
+CREATE TABLE
+CREATE TABLE
+insert into ev select 1+g%2, 1+(g/2)%2, g from generate_series(1,2000) g; analyze ev;
+INSERT 0 2000
+ANALYZE
+set enable_partitionwise_aggregate=on; set max_parallel_workers_per_gather=0;
+SET
+SET
+explain (verbose, costs off) select tenant, sum(v) from ev group by tenant order by 1;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort
+   Output: ev_1.tenant, (sum(ev_1.v))
+   Sort Key: ev_1.tenant
+   ->  Append
+         ->  Finalize GroupAggregate
+               Output: ev_1.tenant, sum(ev_1.v)
+               Group Key: ev_1.tenant
+               ->  Sort
+                     Output: ev_1.tenant, (PARTIAL sum(ev_1.v))
+                     Sort Key: ev_1.tenant
+                     ->  Append
+                           ->  Partial HashAggregate
+                                 Output: ev_1.tenant, PARTIAL sum(ev_1.v)
+                                 Group Key: ev_1.tenant
+                                 ->  Seq Scan on public.ev11 ev_1
+                                       Output: ev_1.tenant, ev_1.v
+                           ->  Partial HashAggregate
+                                 Output: ev_2.tenant, PARTIAL sum(ev_2.v)
+                                 Group Key: ev_2.tenant
+                                 ->  Seq Scan on public.ev12 ev_2
+                                       Output: ev_2.tenant, ev_2.v
+         ->  Finalize GroupAggregate
+               Output: ev_4.tenant, sum(ev_4.v)
+               Group Key: ev_4.tenant
+               ->  Sort
+                     Output: ev_4.tenant, (PARTIAL sum(ev_4.v))
+                     Sort Key: ev_4.tenant
+                     ->  Append
+                           ->  Partial HashAggregate
+                                 Output: ev_4.tenant, PARTIAL sum(ev_4.v)
+                                 Group Key: ev_4.tenant
+                                 ->  Seq Scan on public.ev21 ev_4
+                                       Output: ev_4.tenant, ev_4.v
+                           ->  Partial HashAggregate
+                                 Output: ev_5.tenant, PARTIAL sum(ev_5.v)
+                                 Group Key: ev_5.tenant
+                                 ->  Seq Scan on public.ev22 ev_5
+                                       Output: ev_5.tenant, ev_5.v
+(38 rows)
+
+explain (verbose, costs off) select sum(v), tenant from ev group by tenant order by 2;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort
+   Output: (sum(ev_1.v)), ev_1.tenant
+   Sort Key: ev_1.tenant
+   ->  Append
+         ->  Finalize GroupAggregate
+               Output: sum(ev_1.v), ev_1.tenant
+               Group Key: ev_1.tenant
+               ->  Sort
+                     Output: ev_1.tenant, (PARTIAL sum(ev_1.v))
+                     Sort Key: ev_1.tenant
+                     ->  Append
+                           ->  Partial HashAggregate
+                                 Output: ev_1.tenant, PARTIAL sum(ev_1.v)
+                                 Group Key: ev_1.tenant
+                                 ->  Seq Scan on public.ev11 ev_1
+                                       Output: ev_1.tenant, ev_1.v
+                           ->  Partial HashAggregate
+                                 Output: ev_2.tenant, PARTIAL sum(ev_2.v)
+                                 Group Key: ev_2.tenant
+                                 ->  Seq Scan on public.ev12 ev_2
+                                       Output: ev_2.tenant, ev_2.v
+         ->  Finalize GroupAggregate
+               Output: sum(ev_4.v), ev_4.tenant
+               Group Key: ev_4.tenant
+               ->  Sort
+                     Output: ev_4.tenant, (PARTIAL sum(ev_4.v))
+                     Sort Key: ev_4.tenant
+                     ->  Append
+                           ->  Partial HashAggregate
+                                 Output: ev_4.tenant, PARTIAL sum(ev_4.v)
+                                 Group Key: ev_4.tenant
+                                 ->  Seq Scan on public.ev21 ev_4
+                                       Output: ev_4.tenant, ev_4.v
+                           ->  Partial HashAggregate
+                                 Output: ev_5.tenant, PARTIAL sum(ev_5.v)
+                                 Group Key: ev_5.tenant
+                                 ->  Seq Scan on public.ev22 ev_5
+                                       Output: ev_5.tenant, ev_5.v
+(38 rows)
+
+explain (verbose, costs off) select tenant, sum(v) from ev group by tenant order by 2;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Sort
+   Output: ev_1.tenant, (sum(ev_1.v))
+   Sort Key: (sum(ev_1.v))
+   ->  Append
+         ->  Finalize GroupAggregate
+               Output: ev_1.tenant, sum(ev_1.v)
+               Group Key: ev_1.tenant
+               ->  Sort
+                     Output: ev_1.tenant, (PARTIAL sum(ev_1.v))
+                     Sort Key: ev_1.tenant
+                     ->  Append
+                           ->  Partial HashAggregate
+                                 Output: ev_1.tenant, PARTIAL sum(ev_1.v)
+                                 Group Key: ev_1.tenant
+                                 ->  Seq Scan on public.ev11 ev_1
+                                       Output: ev_1.tenant, ev_1.v
+                           ->  Partial HashAggregate
+                                 Output: ev_2.tenant, PARTIAL sum(ev_2.v)
+                                 Group Key: ev_2.tenant
+                                 ->  Seq Scan on public.ev12 ev_2
+                                       Output: ev_2.tenant, ev_2.v
+         ->  Finalize GroupAggregate
+               Output: ev_4.tenant, sum(ev_4.v)
+               Group Key: ev_4.tenant
+               ->  Sort
+                     Output: ev_4.tenant, (PARTIAL sum(ev_4.v))
+                     Sort Key: ev_4.tenant
+                     ->  Append
+                           ->  Partial HashAggregate
+                                 Output: ev_4.tenant, PARTIAL sum(ev_4.v)
+                                 Group Key: ev_4.tenant
+                                 ->  Seq Scan on public.ev21 ev_4
+                                       Output: ev_4.tenant, ev_4.v
+                           ->  Partial HashAggregate
+                                 Output: ev_5.tenant, PARTIAL sum(ev_5.v)
+                                 Group Key: ev_5.tenant
+                                 ->  Seq Scan on public.ev22 ev_5
+                                       Output: ev_5.tenant, ev_5.v
+(38 rows)
+
+explain (verbose, costs off) select day, sum(v) from ev group by day order by 1;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Finalize GroupAggregate
+   Output: ev.day, sum(ev.v)
+   Group Key: ev.day
+   ->  Sort
+         Output: ev.day, (PARTIAL sum(ev.v))
+         Sort Key: ev.day
+         ->  Append
+               ->  Partial HashAggregate
+                     Output: ev.day, PARTIAL sum(ev.v)
+                     Group Key: ev.day
+                     ->  Seq Scan on public.ev11 ev
+                           Output: ev.day, ev.v
+               ->  Partial HashAggregate
+                     Output: ev_1.day, PARTIAL sum(ev_1.v)
+                     Group Key: ev_1.day
+                     ->  Seq Scan on public.ev12 ev_1
+                           Output: ev_1.day, ev_1.v
+               ->  Partial HashAggregate
+                     Output: ev_2.day, PARTIAL sum(ev_2.v)
+                     Group Key: ev_2.day
+                     ->  Seq Scan on public.ev21 ev_2
+                           Output: ev_2.day, ev_2.v
+               ->  Partial HashAggregate
+                     Output: ev_3.day, PARTIAL sum(ev_3.v)
+                     Group Key: ev_3.day
+                     ->  Seq Scan on public.ev22 ev_3
+                           Output: ev_3.day, ev_3.v
+(27 rows)
+
+select tenant, sum(v) from ev group by tenant order by 1;
+ tenant |   sum   
+--------+---------
+      1 | 1001000
+      2 | 1000000
+(2 rows)
+
+drop table ev;
+DROP TABLE

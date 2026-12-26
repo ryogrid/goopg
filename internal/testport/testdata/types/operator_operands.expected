@@ -1,0 +1,173 @@
+create table tt(a int, b text, d date);
+CREATE TABLE
+select 'a'::text + 'b'::text;
+ERROR:  operator does not exist: text + text
+LINE 1: select 'a'::text + 'b'::text;
+                         ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select '2020-01-01'::date + '2020-01-01'::date;
+ERROR:  operator does not exist: date + date
+LINE 1: select '2020-01-01'::date + '2020-01-01'::date;
+                                  ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select b * 2 from tt;
+ERROR:  operator does not exist: text * integer
+LINE 1: select b * 2 from tt;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select a || a from tt;
+ERROR:  operator does not exist: integer || integer
+LINE 1: select a || a from tt;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select - 'a'::text; select @ b from tt; select b = 1 from tt; select 1 = b from tt; select d = 1 from tt; select row(1) + 1; select true + 1; select a = any(b) from tt;
+ERROR:  operator does not exist: - text
+LINE 1: select - 'a'::text;
+               ^
+HINT:  No operator matches the given name and argument type. You might need to add an explicit type cast.
+ERROR:  operator does not exist: @ text
+LINE 1: select @ b from tt;
+               ^
+HINT:  No operator matches the given name and argument type. You might need to add an explicit type cast.
+ERROR:  operator does not exist: text = integer
+LINE 1: select b = 1 from tt;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: integer = text
+LINE 1: select 1 = b from tt;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: date = integer
+LINE 1: select d = 1 from tt;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: record + integer
+LINE 1: select row(1) + 1;
+                      ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: boolean + integer
+LINE 1: select true + 1;
+                    ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  op ANY/ALL (array) requires array on right side
+LINE 1: select a = any(b) from tt;
+                 ^
+select '1' + 'x'; select 1 # 'a'; select 1 <-> 2; select array[1] + array[2]; select '{}'::jsonb + 1;
+ERROR:  operator is not unique: unknown + unknown
+LINE 1: select '1' + 'x';
+                   ^
+HINT:  Could not choose a best candidate operator. You might need to add explicit type casts.
+ERROR:  invalid input syntax for type integer: "a"
+LINE 1: select 1 # 'a';
+                   ^
+ERROR:  operator does not exist: integer <-> integer
+LINE 1: select 1 <-> 2;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: integer[] + integer[]
+LINE 1: select array[1] + array[2];
+                        ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: jsonb + integer
+LINE 1: select '{}'::jsonb + 1;
+                           ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select pg_typeof(-'5'), pg_typeof(+'5'), - '7', + 'x';
+ERROR:  operator is not unique: - unknown
+LINE 1: select pg_typeof(-'5'), pg_typeof(+'5'), - '7', + 'x';
+                         ^
+HINT:  Could not choose a best candidate operator. You might need to add explicit type casts.
+select ~ '1';
+ERROR:  operator is not unique: ~ unknown
+LINE 1: select ~ '1';
+               ^
+HINT:  Could not choose a best candidate operator. You might need to add explicit type casts.
+select '7' - '2'; select '7' / 2, '7' * 2.5, '2020-01-05'::date - '2020-01-01', 5 + null, null * null;
+ERROR:  operator is not unique: unknown - unknown
+LINE 1: select '7' - '2';
+                   ^
+HINT:  Could not choose a best candidate operator. You might need to add explicit type casts.
+ERROR:  operator is not unique: unknown * unknown
+LINE 1: ...5, '2020-01-05'::date - '2020-01-01', 5 + null, null * null;
+                                                                ^
+HINT:  Could not choose a best candidate operator. You might need to add explicit type casts.
+select null + null;
+ERROR:  operator is not unique: unknown + unknown
+LINE 1: select null + null;
+                    ^
+HINT:  Could not choose a best candidate operator. You might need to add explicit type casts.
+select -null, - null::text;
+ERROR:  operator is not unique: - unknown
+LINE 1: select -null, - null::text;
+               ^
+HINT:  Could not choose a best candidate operator. You might need to add explicit type casts.
+create type mo as enum('a'); select 'a'::mo + 1; select 1 - 'a'::mo; select -'a'::mo; select 'a'::mo + 'a';
+CREATE TYPE
+ERROR:  operator does not exist: mo + integer
+LINE 1: select 'a'::mo + 1;
+                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: integer - mo
+LINE 1: select 1 - 'a'::mo;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: - mo
+LINE 1: select -'a'::mo;
+               ^
+HINT:  No operator matches the given name and argument type. You might need to add an explicit type cast.
+ERROR:  operator does not exist: mo + unknown
+LINE 1: select 'a'::mo + 'a';
+                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+do $$ declare s text := '4'; i int; begin i := s + 1; end $$;
+ERROR:  operator does not exist: text + integer
+LINE 1: i := s + 1
+               ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  i := s + 1
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+select '2 days' * 2; select interval '1 day' * '2', '1 day' + now() is null;
+ERROR:  invalid input syntax for type integer: "2 days"
+LINE 1: select '2 days' * 2;
+               ^
+ ?column? | ?column? 
+----------+----------
+ 2 days   | f
+(1 row)
+
+select sum(-'5'), - max('3') from pg_class limit 1; select sum(+'5') over () from generate_series(1,2);
+ERROR:  operator is not unique: - unknown
+LINE 1: select sum(-'5'), - max('3') from pg_class limit 1;
+                   ^
+HINT:  Could not choose a best candidate operator. You might need to add explicit type casts.
+ sum 
+-----
+  10
+  10
+(2 rows)
+
+drop type mo;
+DROP TYPE
+drop table if exists tt;
+DROP TABLE
+do $$ declare s text := '4'; i int; begin if s = 4 then raise notice 'eq'; end if; end $$;
+ERROR:  operator does not exist: text = integer
+LINE 1: s = 4
+          ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  s = 4
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at IF
+do $$ declare s date := '2020-01-01'; i int; begin if s < 5 then raise notice 'eq'; end if; end $$;
+ERROR:  operator does not exist: date < integer
+LINE 1: s < 5
+          ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  s < 5
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at IF
+do $$ declare s bool := true; i int = 1; begin if s = i then raise notice 'eq'; end if; end $$;
+ERROR:  operator does not exist: boolean = integer
+LINE 1: s = i
+          ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  s = i
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at IF

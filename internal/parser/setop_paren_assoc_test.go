@@ -68,8 +68,8 @@ func nodeAt(t *testing.T, s *SelectStmt, path ...string) *SelectStmt {
 
 // TestGroupingNodeWrapsParenthesisedOperand pins the tree shape for every form
 // the planner has to distinguish. A node is a GROUPING node when text followed
-// its ')' (that text lives on the grouping node, the branch lives below it);
-// it is Parenthesized when the ')' closed with nothing after it, which is the
+// the ')' of a branch with a tail of its own (that text lives on the grouping
+// node, the branch lives below it); it is Parenthesized when the ')' closed with nothing after it, which is the
 // planner's signal that the operand is atomic.
 func TestGroupingNodeWrapsParenthesisedOperand(t *testing.T) {
 	type node struct {
@@ -82,31 +82,30 @@ func TestGroupingNodeWrapsParenthesisedOperand(t *testing.T) {
 		want []node // one entry per chain node, walking SetOp.Right
 	}{
 		{
-			// The M0125-0006 headline form. Nodes 0 and 1 absorbed an EXCEPT
-			// written after their ')', so each is a grouping node holding one
-			// branch; node 2's ')' closed the statement, so it stays a plain
-			// parenthesised leaf.
+			// The M0125-0006 headline form. Parentheses around one plain
+			// branch mean nothing, as in gram.y, so nodes 0 and 1 carry the
+			// EXCEPT themselves; node 2's ')' closed the statement, so it
+			// stays a parenthesised leaf.
 			name: "leaf_parens_then_trailing_op",
 			sql:  "(SELECT 1) EXCEPT (SELECT 2) EXCEPT (SELECT 3)",
-			want: []node{{group: true}, {group: true}, {paren: true}},
+			want: []node{{}, {}, {paren: true}},
 		},
 		{
 			name: "except_all_variant",
 			sql:  "(SELECT 1) EXCEPT ALL (SELECT 2) EXCEPT ALL (SELECT 3)",
-			want: []node{{group: true}, {group: true}, {paren: true}},
+			want: []node{{}, {}, {paren: true}},
 		},
 		{
 			name: "mixed_union_then_except",
 			sql:  "(SELECT 1) UNION (SELECT 2) EXCEPT (SELECT 3)",
-			want: []node{{group: true}, {group: true}, {paren: true}},
+			want: []node{{}, {}, {paren: true}},
 		},
 		{
-			// Bare leftmost branch: the head is neither parenthesised nor a
-			// grouping node, but the right operand still absorbed a trailing
-			// operator and so got one.
+			// Bare leftmost branch, and a right operand that absorbed a
+			// trailing operator: both are plain chain nodes.
 			name: "bare_first_branch",
 			sql:  "SELECT 1 EXCEPT (SELECT 2) EXCEPT (SELECT 3)",
-			want: []node{{}, {group: true}, {paren: true}},
+			want: []node{{}, {}, {paren: true}},
 		},
 		{
 			// A parenthesised COMPOUND that then absorbs a trailing operator:
@@ -118,11 +117,11 @@ func TestGroupingNodeWrapsParenthesisedOperand(t *testing.T) {
 		},
 		{
 			// Nothing follows the ')', so the parentheses cover the whole
-			// chain: no grouping node, and Parenthesized marks the operand
-			// atomic for the planner.
+			// chain, and Parenthesized marks the operand atomic for the
+			// planner.
 			name: "fully_parenthesised_right_operand",
 			sql:  "SELECT 1 EXCEPT ((SELECT 2) EXCEPT (SELECT 3))",
-			want: []node{{}, {group: true, paren: true}, {paren: true}},
+			want: []node{{}, {paren: true}, {paren: true}},
 		},
 		{
 			// The outer ')' of `((B) EXCEPT (C))` really does cover the EXCEPT
@@ -131,19 +130,18 @@ func TestGroupingNodeWrapsParenthesisedOperand(t *testing.T) {
 			// linked list this needed an explicit ParenBranches reset.
 			name: "nested_parens_cover_inner_op",
 			sql:  "(SELECT 1) EXCEPT ((SELECT 2) EXCEPT (SELECT 3))",
-			want: []node{{group: true}, {group: true, paren: true}, {paren: true}},
+			want: []node{{}, {paren: true}, {paren: true}},
 		},
 		{
-			// Redundant wrapping adds no grouping node: only the outermost ')'
-			// has text after it.
+			// Redundant wrapping adds no grouping node.
 			name: "triple_nested_leading_parens",
 			sql:  "(((SELECT 1))) EXCEPT (SELECT 2) EXCEPT (SELECT 3)",
-			want: []node{{group: true}, {group: true}, {paren: true}},
+			want: []node{{}, {}, {paren: true}},
 		},
 		{
 			name: "four_way_chain",
 			sql:  "(SELECT 1) EXCEPT (SELECT 2) EXCEPT (SELECT 3) EXCEPT (SELECT 4)",
-			want: []node{{group: true}, {group: true}, {group: true}, {paren: true}},
+			want: []node{{}, {}, {}, {paren: true}},
 		},
 	}
 	for _, c := range cases {
@@ -266,8 +264,9 @@ func TestSortLimitLandsOnItsOwnNode(t *testing.T) {
 		},
 		{
 			why:       "written after the ')': belongs to the whole chain",
-			sql:       "(SELECT x FROM a) UNION ALL (SELECT x FROM h) ORDER BY 1 LIMIT 2",
+			sql:       "(SELECT x FROM a ORDER BY 1) UNION ALL (SELECT x FROM h) ORDER BY 1 LIMIT 2",
 			innerPath: []string{"operand"},
+			wantOrder: true,
 			rootOrder: true, rootLimit: true,
 		},
 		{

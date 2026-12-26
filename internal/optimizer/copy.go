@@ -2,11 +2,14 @@ package optimizer
 
 import (
 	"fmt"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/analyzer"
 )
 
 // planCopy maps a parser.CopyStmt to a planner.Copy node.
@@ -125,12 +128,22 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 				Hint:    "Try the COPY (SELECT ...) TO variant.",
 			}
 		}
-		return nil, &PlanError{
-			Pos:     s.Pos(),
-			Code:    "42809",
-			Message: fmt.Sprintf("cannot copy to view %q", tbl.Name),
-			Hint:    "To enable inserting into the view, provide an INSTEAD OF INSERT trigger.",
+		if !hasInsteadOf(tbl, viewCmdInsert) {
+			return nil, &PlanError{
+				Code:    "42809",
+				Message: fmt.Sprintf("cannot copy to view %q", tbl.Name),
+				Hint:    "To enable copying to a view, provide an INSTEAD OF INSERT trigger.",
+			}
 		}
+	}
+
+	if tbl.PartitionMethod != "" && s.Direction == parser.CopyTo {
+		return nil, &PlanError{Code: "42809", Message: fmt.Sprintf("cannot copy from partitioned table \"%s\"", tbl.Name),
+			Hint: "Try the COPY (SELECT ...) TO variant."}
+	}
+
+	if tbl.IsMatView && s.Direction != parser.CopyTo {
+		return nil, &PlanError{Code: "42809", Message: fmt.Sprintf("cannot copy to materialized view \"%s\"", tbl.Name)}
 	}
 
 	if tbl.ForeignServerName != "" {
@@ -138,12 +151,8 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 			return nil, &PlanError{Code: "42809", Message: fmt.Sprintf("cannot copy from foreign table \"%s\"", tbl.Name),
 				Hint: "Try the COPY (SELECT ...) TO variant."}
 		}
-		for _, o := range s.Options {
-			if strings.EqualFold(o.Name, "freeze") && (o.Bool || copyOptionBoolValue(o.Value)) {
-				return nil, &PlanError{Code: "0A000", Message: "cannot perform COPY FREEZE on a foreign table"}
-			}
-		}
-		if err := RequireForeignRoutine(cat, tbl); err != nil {
+		// With FREEZE the executor refuses it first.
+		if err := RequireForeignRoutine(cat, tbl); err != nil && !CopyFreeze(s.Options) {
 			return nil, err
 		}
 	}
@@ -154,8 +163,7 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 	if len(s.Columns) == 0 {
 		colIndex = make([]int, 0, len(tbl.Columns))
 		for i, c := range tbl.Columns {
-			// CopyGetAttnums also leaves these out for a local table.
-			if tbl.ForeignServerName != "" && (c.GeneratedAlways || c.Dropped) {
+			if c.GeneratedExpr != "" || c.Dropped { // CopyGetAttnums
 				continue
 			}
 			colIndex = append(colIndex, i)
@@ -172,6 +180,11 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 					Message: fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name),
 				}
 			}
+			if col.GeneratedExpr != "" {
+				return nil, &PlanError{Pos: s.Pos(), Code: "42P10",
+					Message: fmt.Sprintf("column \"%s\" is a generated column", col.Name),
+					Detail:  "Generated columns cannot be used in COPY."}
+			}
 			if _, dup := seen[col.Ordinal]; dup {
 				return nil, &PlanError{
 					Pos:     s.Pos(),
@@ -187,6 +200,14 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 	if err := validateCopyOptions(s); err != nil {
 		return nil, err
 	}
+	if err := checkForcedColumns(s, tbl, cat, colIndex); err != nil {
+		return nil, err
+	}
+
+	where, volatile, err := copyWhere(s.Where, tbl, cat)
+	if err != nil {
+		return nil, err
+	}
 
 	dir := CopyFrom
 	if s.Direction == parser.CopyTo {
@@ -200,15 +221,71 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 	}
 
 	return &Copy{
-		pos:         s.Pos(),
-		Direction:   dir,
-		Table:       tbl,
-		ColumnIndex: colIndex,
-		Endpoint:    toPlannerEndpoint(s.Endpoint),
-		Filename:    s.Filename,
-		Options:     s.Options,
-		schema:      schema,
+		pos:           s.Pos(),
+		Direction:     dir,
+		Table:         tbl,
+		ColumnIndex:   colIndex,
+		Endpoint:      toPlannerEndpoint(s.Endpoint),
+		Filename:      s.Filename,
+		Options:       s.Options,
+		Where:         where,
+		WhereVolatile: volatile,
+		schema:        schema,
 	}, nil
+}
+
+// copyWhere resolves the WHERE of COPY FROM: EXPR_KIND_COPY_WHERE and what
+// DoCopy checks.
+func copyWhere(e parser.Expr, tbl *catalog.Table, cat catalog.Catalog) (Expr, bool, error) {
+	if e == nil {
+		return nil, false, nil
+	}
+	var refused *PlanError
+	refuse := func(x parser.Expr, code, message string) bool {
+		refused = &PlanError{Code: code, Pos: x.Pos(), Message: message}
+		return true
+	}
+	generated := ""
+	parserExprHasNode(reflect.ValueOf(&e), 0, func(x any) bool {
+		switch x := x.(type) {
+		case *parser.SelectStmt:
+			return refuse(e, "0A000", "cannot use subquery in COPY FROM WHERE condition")
+		case *parser.SubqueryExpr, *parser.ExistsExpr, *parser.ArraySubqueryExpr:
+			return refuse(x.(parser.Expr), "0A000", "cannot use subquery in COPY FROM WHERE condition")
+		case *parser.GroupingCall:
+			return refuse(x, "42803", "grouping operations are not allowed in COPY FROM WHERE conditions")
+		case *parser.FuncCall:
+			switch {
+			case x.Over != nil:
+				return refuse(x, "42P20", "window functions are not allowed in COPY FROM WHERE conditions")
+			case isAggCall(x, cat):
+				return refuse(x, "42803", "aggregate functions are not allowed in COPY FROM WHERE conditions")
+			case analyzer.IsSRFCall(x, cat):
+				return refuse(x, "0A000", "set-returning functions are not allowed in COPY FROM WHERE conditions")
+			}
+		case *parser.ColumnRef:
+			_, isColumn := cat.LookupColumn(tbl, x.Column)
+			for _, c := range tbl.Columns {
+				if c.GeneratedExpr != "" && generated == "" &&
+					(c.Name == x.Column || !isColumn && x.Column == tbl.Name) {
+					generated = c.Name
+				}
+			}
+		}
+		return false
+	})
+	if refused != nil {
+		return nil, false, refused
+	}
+	where, err := ResolveExprOver(e, cat, "WHERE", []*catalog.Table{tbl}, []string{""})
+	if err != nil {
+		return nil, false, err
+	}
+	if generated != "" {
+		return nil, false, &PlanError{Code: "42P10", Message: "generated columns are not supported in COPY FROM WHERE conditions",
+			Detail: fmt.Sprintf("Column \"%s\" is a generated column.", generated)}
+	}
+	return where, exprListHasVolatileBuiltin([]Expr{where}, cat), nil
 }
 
 // returningSchemaOf returns the RETURNING output schema of a
@@ -228,42 +305,51 @@ func returningSchemaOf(n Node) Schema {
 	return nil
 }
 
-// copyDMLRuleError checks whether the DML statement's target table has any
-// registered rule and returns the appropriate rule-specific COPY error message.
-// Returns "" when no rule is registered, in which case the generic "must have
-// a RETURNING clause" error applies. M0097-0140.
+// copyDMLRuleError is what BeginCopyTo (copyto.c) says of a statement that a
+// rule changes, "" without one.
 func copyDMLRuleError(dml parser.Stmt, cat catalog.Catalog) string {
-	im := inMemoryCat(cat)
-	if im == nil {
-		return ""
-	}
-	// Extract target table name from INSERT/UPDATE/DELETE.
-	var tableName string
+	var target parser.RangeVar
+	var event string
 	switch s := dml.(type) {
 	case *parser.InsertStmt:
-		tableName = s.Target.Name
+		target, event = s.Target, "INSERT"
 	case *parser.UpdateStmt:
-		tableName = s.Target.Name
+		target, event = s.Target, "UPDATE"
 	case *parser.DeleteStmt:
-		tableName = s.Target.Name
-	}
-	if tableName == "" {
+		target, event = s.Target, "DELETE"
+	default:
 		return ""
 	}
-	kind := im.TableRuleKind(tableName)
-	switch kind {
-	case "DO ALSO":
-		return "DO ALSO rules are not supported for COPY"
-	case "DO INSTEAD NOTHING":
+	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: target.Schema, Name: target.Name})
+	if !ok || tbl == nil {
+		return ""
+	}
+	nothing := false
+	for _, r := range tbl.Rules {
+		actions, _ := parser.RuleActions(r.Action)
+		switch {
+		case r.Event != event || r.EvEnabled() == 'D' || r.EvEnabled() == 'R':
+		case len(actions) == 0:
+			nothing = nothing || r.Instead && r.Qual == ""
+		case !r.Instead:
+			return "DO ALSO rules are not supported for COPY"
+		case isNotify(actions[0]):
+			return "COPY query must not be a utility command"
+		case r.Qual != "":
+			return "conditional DO INSTEAD rules are not supported for COPY"
+		case len(actions) > 1:
+			return "multi-statement DO INSTEAD rules are not supported for COPY"
+		}
+	}
+	if nothing {
 		return "DO INSTEAD NOTHING rules are not supported for COPY"
-	case "conditional DO INSTEAD":
-		return "conditional DO INSTEAD rules are not supported for COPY"
-	case "multi-statement DO INSTEAD":
-		return "multi-statement DO INSTEAD rules are not supported for COPY"
-	case "utility":
-		return "COPY query must not be a utility command"
 	}
 	return ""
+}
+
+func isNotify(s parser.Stmt) bool {
+	_, ok := s.(*parser.NotifyStmt)
+	return ok
 }
 
 func toPlannerEndpoint(e parser.CopyEndpoint) CopyEndpoint {
@@ -309,7 +395,7 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 		logVerbositySpecified                                  bool
 		rejectLimitSpecified                                   bool
 		haveDefault                                            bool
-		defaultVal, delimVal, quoteVal, nullVal                string
+		defaultVal, delimVal, quoteVal, nullVal, escapeVal     string
 	)
 
 	conflict := func(o parser.CopyOption) error {
@@ -404,6 +490,7 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 				return conflict(o)
 			}
 			haveEscape = true
+			escapeVal = o.Value
 		case "force_quote":
 			if haveForceQuote {
 				return conflict(o)
@@ -494,6 +581,17 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 	if haveDefault && strings.ContainsAny(defaultVal, "\r\n") {
 		return &PlanError{Pos: s.Pos(), Code: "22023", Message: "COPY default representation cannot use newline or carriage return"}
 	}
+	if !binary {
+		given := func(have bool, value *string) *string {
+			if have {
+				return value
+			}
+			return nil
+		}
+		if err := checkCopyCharacters(csvMode, given(haveDelim, &delimVal), given(haveNull, &nullVal), given(haveQuote, &quoteVal), given(haveEscape, &escapeVal)); err != nil {
+			return err
+		}
+	}
 	if binary && haveHeader {
 		return &PlanError{Pos: s.Pos(), Code: "0A000", Message: "cannot specify HEADER in BINARY mode"}
 	}
@@ -520,6 +618,27 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 	}
 	if haveForceNull && !isFrom {
 		return &PlanError{Pos: s.Pos(), Code: "22023", Message: "COPY FORCE_NULL cannot be used with COPY TO"}
+	}
+	if !binary {
+		delim, null, quote := "\t", `\N`, ""
+		if csvMode {
+			delim, null, quote = ",", "", `"`
+		}
+		if haveDelim {
+			delim = delimVal
+		}
+		if haveNull {
+			null = nullVal
+		}
+		if haveQuote {
+			quote = quoteVal
+		}
+		if strings.Contains(null, delim) {
+			return &PlanError{Pos: s.Pos(), Code: "22023", Message: "COPY delimiter character must not appear in the NULL specification"}
+		}
+		if csvMode && strings.Contains(null, quote) {
+			return &PlanError{Pos: s.Pos(), Code: "22023", Message: "CSV quote character must not appear in the NULL specification"}
+		}
 	}
 	if freezeVal && !isFrom {
 		return &PlanError{Pos: s.Pos(), Code: "22023", Message: "COPY FREEZE cannot be used with COPY TO"}
@@ -565,6 +684,72 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 	// where the limit is then silently ignored. (review/260831-2 OP1-1)
 	if rejectLimitSpecified && (!onErrorSpecified || onErrorIsStop) {
 		return &PlanError{Pos: s.Pos(), Code: "22023", Message: "COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE"}
+	}
+	return nil
+}
+
+// CopyFreeze is true if the options turn FREEZE on.
+func CopyFreeze(options []parser.CopyOption) bool {
+	return slices.ContainsFunc(options, func(o parser.CopyOption) bool {
+		return strings.EqualFold(o.Name, "freeze") && (o.Bool || copyOptionBoolValue(o.Value))
+	})
+}
+
+// checkForcedColumns is the check of the lists of FORCE_QUOTE, FORCE_NOT_NULL and
+// FORCE_NULL in BeginCopyTo and BeginCopyFrom.
+func checkForcedColumns(s *parser.CopyStmt, tbl *catalog.Table, cat catalog.Catalog, columns []int) error {
+	for _, option := range []string{"force_quote", "force_not_null", "force_null"} {
+		for _, o := range s.Options {
+			if !strings.EqualFold(o.Name, option) {
+				continue
+			}
+			for _, name := range o.Cols {
+				col, ok := cat.LookupColumn(tbl, name)
+				if !ok {
+					return &PlanError{Code: "42703", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", name, tbl.Name)}
+				}
+				if !slices.Contains(columns, col.Ordinal) {
+					return &PlanError{Code: "42P10", Message: fmt.Sprintf("%s column \"%s\" not referenced by COPY", strings.ToUpper(option), name)}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// checkCopyCharacters has the checks of ProcessCopyOptions for the delimiter, the
+// quote and the escape character, which are not nil if given.
+func checkCopyCharacters(csv bool, delim, null, quote, escape *string) error {
+	d := "\t"
+	if csv {
+		d = ","
+	}
+	if delim != nil {
+		d = *delim
+	}
+	switch {
+	case len(d) != 1:
+		return &PlanError{Code: "0A000", Message: "COPY delimiter must be a single one-byte character"}
+	case strings.ContainsAny(d, "\r\n"):
+		return &PlanError{Code: "22023", Message: "COPY delimiter cannot be newline or carriage return"}
+	case null != nil && strings.ContainsAny(*null, "\r\n"):
+		return &PlanError{Code: "22023", Message: "COPY null representation cannot use newline or carriage return"}
+	case !csv && strings.Contains("\\.abcdefghijklmnopqrstuvwxyz0123456789", d):
+		return &PlanError{Code: "22023", Message: fmt.Sprintf("COPY delimiter cannot be \"%s\"", d)}
+	case !csv:
+		return nil
+	}
+	q := `"`
+	if quote != nil {
+		q = *quote
+	}
+	switch {
+	case len(q) != 1:
+		return &PlanError{Code: "0A000", Message: "COPY quote must be a single one-byte character"}
+	case d == q:
+		return &PlanError{Code: "22023", Message: "COPY delimiter and quote must be different"}
+	case escape != nil && len(*escape) != 1:
+		return &PlanError{Code: "0A000", Message: "COPY escape must be a single one-byte character"}
 	}
 	return nil
 }

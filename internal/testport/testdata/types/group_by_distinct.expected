@@ -1,0 +1,174 @@
+-- GROUP BY DISTINCT and GROUP BY ALL.
+create table gd (a int, b int, v int);
+CREATE TABLE
+insert into gd select i % 2, i % 3, i from generate_series(1, 12) i;
+INSERT 0 12
+select a, b, sum(v), grouping(a, b) from gd group by distinct rollup (a, b), rollup (a, b) order by 1, 2, 4;
+ a | b | sum | grouping 
+---+---+-----+----------
+ 0 | 0 |  18 |        0
+ 0 | 1 |  14 |        0
+ 0 | 2 |  10 |        0
+ 0 |   |  42 |        1
+ 1 | 0 |  12 |        0
+ 1 | 1 |   8 |        0
+ 1 | 2 |  16 |        0
+ 1 |   |  36 |        1
+   |   |  78 |        3
+(9 rows)
+
+select a, b, sum(v), grouping(a, b) from gd group by all rollup (a, b), rollup (a) order by 1, 2, 4;
+ a | b | sum | grouping 
+---+---+-----+----------
+ 0 | 0 |  18 |        0
+ 0 | 0 |  18 |        0
+ 0 | 1 |  14 |        0
+ 0 | 1 |  14 |        0
+ 0 | 2 |  10 |        0
+ 0 | 2 |  10 |        0
+ 0 |   |  42 |        1
+ 0 |   |  42 |        1
+ 0 |   |  42 |        1
+ 1 | 0 |  12 |        0
+ 1 | 0 |  12 |        0
+ 1 | 1 |   8 |        0
+ 1 | 1 |   8 |        0
+ 1 | 2 |  16 |        0
+ 1 | 2 |  16 |        0
+ 1 |   |  36 |        1
+ 1 |   |  36 |        1
+ 1 |   |  36 |        1
+   |   |  78 |        3
+(19 rows)
+
+select a, sum(v) from gd group by distinct a, rollup (a) order by 1;
+ a | sum 
+---+-----
+ 0 |  42
+ 1 |  36
+(2 rows)
+
+select a, sum(v) from gd group by distinct a order by 1;
+ a | sum 
+---+-----
+ 0 |  42
+ 1 |  36
+(2 rows)
+
+select b, a, sum(v) from gd group by distinct grouping sets ((a, b), (b, a), (), ()) order by 1, 2, 3;
+ b | a | sum 
+---+---+-----
+ 0 | 0 |  18
+ 0 | 1 |  12
+ 1 | 0 |  14
+ 1 | 1 |   8
+ 2 | 0 |  10
+ 2 | 1 |  16
+   |   |  78
+(7 rows)
+
+select sum(v) from gd group by distinct grouping sets ((), ());
+ sum 
+-----
+  78
+(1 row)
+
+select distinct a, sum(v) from gd group by distinct cube (a, a) order by 1;
+ a | sum 
+---+-----
+ 0 |  42
+ 1 |  36
+   |  78
+(3 rows)
+
+explain (costs off) select a, b, sum(v) from gd group by distinct cube (a, b), cube (a);
+      QUERY PLAN      
+----------------------
+ MixedAggregate
+   Hash Key: a, b
+   Hash Key: a
+   Hash Key: b
+   Group Key: ()
+   ->  Seq Scan on gd
+(6 rows)
+
+select a from gd group by distinct;
+ERROR:  syntax error at or near ";"
+LINE 1: select a from gd group by distinct;
+                                          ^
+create view gv as select a, count(*) from gd group by distinct rollup (a), rollup (a);
+CREATE VIEW
+select * from gv order by 1;
+ a | count 
+---+-------
+ 0 |     6
+ 1 |     6
+   |    12
+(3 rows)
+
+select pg_get_viewdef('gv');
+              pg_get_viewdef               
+-------------------------------------------
+  SELECT a,                               +
+     count(*) AS count                    +
+    FROM gd                               +
+   GROUP BY DISTINCT ROLLUP(a), ROLLUP(a);
+(1 row)
+
+create view gv2 as select a, b + 1 as c, grouping(a) as g, sum(v) from gd group by a, rollup ((a, b), v), cube (b, a), grouping sets ((a), (a, b), (), a, rollup (b, v), grouping sets (b, (v)));
+CREATE VIEW
+select count(*), sum(sum) from gv2;
+ count | sum  
+-------+------
+   928 | 8424
+(1 row)
+
+select pg_get_viewdef('gv2');
+                                               pg_get_viewdef                                               
+------------------------------------------------------------------------------------------------------------
+  SELECT a,                                                                                                +
+     (b + 1) AS c,                                                                                         +
+     GROUPING(a) AS g,                                                                                     +
+     sum(v) AS sum                                                                                         +
+    FROM gd                                                                                                +
+   GROUP BY a, ROLLUP((a, b), v), CUBE(b, a), GROUPING SETS ((a), (a, b), (), (a), ROLLUP(b, v), (b), (v));
+(1 row)
+
+create view gv3 as select count(*) from gd group by ();
+CREATE VIEW
+select pg_get_viewdef('gv3');
+      pg_get_viewdef       
+---------------------------
+  SELECT count(*) AS count+
+    FROM gd               +
+   GROUP BY ();
+(1 row)
+
+create view gv4 as select a + 1 as x, count(*) from gd group by grouping sets (a + 1, ());
+CREATE VIEW
+select pg_get_viewdef('gv4');
+              pg_get_viewdef               
+-------------------------------------------
+  SELECT (a + 1) AS x,                    +
+     count(*) AS count                    +
+    FROM gd                               +
+   GROUP BY GROUPING SETS (((a + 1)), ());
+(1 row)
+
+select pg_get_viewdef('gv4', true);
+              pg_get_viewdef               
+-------------------------------------------
+  SELECT a + 1 AS x,                      +
+     count(*) AS count                    +
+    FROM gd                               +
+   GROUP BY GROUPING SETS (((a + 1)), ());
+(1 row)
+
+create view gv5 as select a, (select 1 limit 1) as one, b + 1 as c from gd;
+CREATE VIEW
+select pg_get_viewdef('gv5') ilike '%select a%b + 1%' as whole;
+ whole 
+-------
+ t
+(1 row)
+

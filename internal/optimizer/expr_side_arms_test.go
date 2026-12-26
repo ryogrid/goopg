@@ -259,7 +259,7 @@ func TestSplitEqualityForHash_NewlyClassifiedOperandSplits(t *testing.T) {
 	rKey := &ColumnRef{Index: 7, Name: "r"}
 	pred := &BinaryOp{Op: parser.OpEq, Left: lKey, Right: rKey}
 
-	gotL, gotR, ok := splitEqualityForHash(pred, leftWidth)
+	gotL, gotR, ok := splitEqualityForHash(pred, leftWidth, nil)
 	if !ok {
 		t.Fatal("splitEqualityForHash declined `(l IS NULL) = r`; the old " +
 			"fall-through is back and the conjunct is stranded on the NL path")
@@ -277,7 +277,7 @@ func TestSplitEqualityForHash_OuterRefOperandStillDeclines(t *testing.T) {
 			Left:  &ColumnRef{Index: 2, Name: "l"},
 			Right: &OuterColumnRef{Level: 1, Index: 3, Name: "o"}},
 		Right: &ColumnRef{Index: 7, Name: "r"}}
-	if _, _, ok := splitEqualityForHash(pred, leftWidth); ok {
+	if _, _, ok := splitEqualityForHash(pred, leftWidth, nil); ok {
 		t.Error("splitEqualityForHash admitted a key containing an *OuterColumnRef; " +
 			"a cached hash table would go stale across outer bindings")
 	}

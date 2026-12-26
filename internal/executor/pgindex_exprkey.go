@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -30,7 +31,7 @@ func pgIndexExprKey(idx *catalog.Index, i int) (*catalog.Column, optimizer.Expr,
 		i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
 		return nil, nil, false
 	}
-	e, err := optimizer.ResolveIndexPredicate(*idx.ColExprs[i], idx.Table)
+	e, err := optimizer.ResolveIndexPredicate(nil, *idx.ColExprs[i], idx.Table)
 	if err != nil || e == nil {
 		return nil, nil, false
 	}
@@ -97,11 +98,11 @@ func (ctx *Context) indexRowKeyValuesWithExprs(idx *catalog.Index, cols []catalo
 // prints and the expression's value for row (nullText when it is NULL or
 // cannot be evaluated). It does not depend on the key storage format.
 func expressionKeyDetail(ctx *Context, idx *catalog.Index, k int, row Row, nullText string) (string, string) {
-	name := prettyIndexColumn(catalog.BuildIndexDefColumn(idx, k+1))
+	name := displayOperators(ctx, indexColumnText(ctx, idx, k+1, true))
 	if k >= len(idx.ColExprs) || idx.ColExprs[k] == nil || idx.Table == nil {
 		return name, nullText
 	}
-	e, err := optimizer.ResolveIndexPredicate(*idx.ColExprs[k], idx.Table)
+	e, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(ctx), *idx.ColExprs[k], idx.Table)
 	if err != nil || e == nil {
 		return name, nullText
 	}
@@ -116,6 +117,31 @@ func expressionKeyDetail(ctx *Context, idx *catalog.Index, k int, row Row, nullT
 	return name, detailValueText(ctx, t, v)
 }
 
+// expressionBuildKeyDescription is "Key (names)=(values)" for a row that CREATE
+// INDEX refuses. index_build runs under RestrictSearchPath, so that the names of
+// users' functions get their schema.
+func expressionBuildKeyDescription(ctx *Context, idx *catalog.Index, row Row, nullText string) string {
+	restricted := *ctx
+	restricted.GetSetting = func(name string) (string, bool) {
+		if name == "search_path" {
+			return "pg_catalog, pg_temp", true
+		}
+		return ctx.FdwSetting(name)
+	}
+	names, vals := make([]string, len(idx.Columns)), make([]string, len(idx.Columns))
+	for i, column := range idx.Columns {
+		if column == "" {
+			names[i], vals[i] = expressionKeyDetail(&restricted, idx, i, row, nullText)
+			continue
+		}
+		names[i], vals[i] = pgQuoteIdent(column), nullText
+		if at := columnNumber(idx.Table, column); at >= 0 && at < len(row) && !row[at].IsNull() {
+			vals[i] = detailValueText(ctx, idx.Table.Columns[at].Type, row[at])
+		}
+	}
+	return "Key (" + strings.Join(names, ", ") + ")=(" + strings.Join(vals, ", ") + ")"
+}
+
 // IndexExprKey is one expression key restored from pg_index.indexprs.
 type IndexExprKey struct {
 	Expr     *parser.Expr
@@ -128,6 +154,9 @@ type IndexExprKey struct {
 // over tbl, so restart can restore an expression index's keys instead of
 // dropping them. M0148-0001c3a8.
 func ParseIndexExprsText(text string, tbl *catalog.Table) ([]IndexExprKey, error) {
+	if strings.HasPrefix(text, "({") {
+		return storedIndexKeys(text, tbl)
+	}
 	stmts, err := parser.Parse("SELECT " + text)
 	if err != nil {
 		return nil, err
@@ -141,16 +170,7 @@ func ParseIndexExprsText(text string, tbl *catalog.Table) ([]IndexExprKey, error
 	}
 	out := make([]IndexExprKey, 0, len(sel.Targets))
 	for _, t := range sel.Targets {
-		e := t.Expr
-		k := IndexExprKey{Expr: &e, Text: defaultExprToSQL(e)}
-		if tbl != nil {
-			if pe, err := optimizer.ResolveIndexPredicate(e, tbl); err == nil && pe != nil {
-				if rt, ok := optimizer.ExprResultType(pe); ok {
-					k.TypeName = rt.Name
-				}
-			}
-		}
-		out = append(out, k)
+		out = append(out, indexExprKeyOf(t.Expr, tbl))
 	}
 	return out, nil
 }

@@ -272,6 +272,8 @@ func tracePathKind(p *Path) string {
 		return "idx"
 	case PathBitmapHeapScan:
 		return "bitmap"
+	case PathTidScan:
+		return "tid"
 	case PathGather:
 		return "gather"
 	case PathGatherMerge:
@@ -456,6 +458,8 @@ func traceLeafKind(leaf Node) string {
 		return "idxonly"
 	case *BitmapHeapScan:
 		return "bitmap"
+	case *TidScan:
+		return "tid"
 	case *CTEScan, *MaterializedCTEScan:
 		return "cte"
 	case *Values:

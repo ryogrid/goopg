@@ -91,6 +91,10 @@ type PGKeyAttr struct {
 	// compareFixedPrefix may compare the bytes inline (M0122-0012 C37). The
 	// descriptor builder stamps it beside Compare; 0 means "call Compare".
 	IntWidth uint8
+	// Abbrev, when set, gives the start of a value as a number that is ordered
+	// as Compare orders the values, where it differs (the abbreviated keys of
+	// SortSupport). A sort asks it before Compare.
+	Abbrev func([]byte) uint64
 }
 
 // PGIndexKeyDesc is the per-index key descriptor: the first nkeyatts
@@ -102,6 +106,14 @@ type PGIndexKeyDesc struct {
 	// describes just its key prefix here, matching
 	// IndexRelationGetNumberOfKeyAttributes.
 	Attrs []PGKeyAttr
+	phys  []PGIndexAttr // what Physical returns, if it is known
+}
+
+// NewPGIndexKeyDesc describes an index with the key attributes attrs.
+func NewPGIndexKeyDesc(attrs []PGKeyAttr) *PGIndexKeyDesc {
+	d := &PGIndexKeyDesc{Attrs: attrs}
+	d.phys = d.Physical()
+	return d
 }
 
 // NKeyAtts is IndexRelationGetNumberOfKeyAttributes.
@@ -117,6 +129,9 @@ func (d *PGIndexKeyDesc) NKeyAtts() int {
 func (d *PGIndexKeyDesc) Physical() []PGIndexAttr {
 	if d == nil {
 		return nil
+	}
+	if d.phys != nil {
+		return d.phys
 	}
 	out := make([]PGIndexAttr, len(d.Attrs))
 	for i, a := range d.Attrs {

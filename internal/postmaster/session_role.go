@@ -84,7 +84,38 @@ func (s *Server) nonSuperuserRole(c *connTxState) string {
 // superuser() looks the role up on every call, so an ALTER ROLE ...
 // [NO]SUPERUSER by another session takes effect in sessions already running.
 func (s *Server) refreshSessionRole(c *connTxState) {
+	if im := s.roleCatalog(); im != nil && im.Version() != c.rolesVersion {
+		c.rolesVersion = im.Version()
+		for _, name := range []*string{&c.LoginUser, &c.SessionUser, &c.ActiveRole} {
+			*name = c.currentRoleName(im, *name)
+		}
+	}
 	c.NonSuperuserRole = s.nonSuperuserRole(c)
+}
+
+// noteRole remembers which role name stands for.
+func (c *connTxState) noteRole(im *catalog.InMemory, name string) {
+	if oid, ok := im.RoleOID(name); ok {
+		if c.roleOIDs == nil {
+			c.roleOIDs = map[string]uint32{}
+		}
+		c.roleOIDs[name] = oid
+	}
+}
+
+// currentRoleName is the present name of the role that the session knows as
+// name. The name of a dropped role stays, unless a new role has it.
+func (c *connTxState) currentRoleName(im *catalog.InMemory, name string) string {
+	oid, known := c.roleOIDs[name]
+	if now, found := im.RoleOID(name); !known || found && now == oid || oid == catalog.BootstrapSuperuserOID {
+		return name
+	} else if renamed, ok := im.RoleNameAtOID(oid); ok {
+		c.roleOIDs[renamed] = oid
+		return renamed
+	} else if found {
+		return im.RoleNameForOIDOrUnknown(oid)
+	}
+	return name
 }
 
 // syncRoleTo copies the connection's role state into a statement's context.
@@ -118,6 +149,9 @@ func (s *Server) setSessionAuthorization(sess *misc.SessionRegistry, c *connTxSt
 		}
 	}
 	c.SnapshotLocalRoleIfNeeded(local)
+	if im := s.roleCatalog(); im != nil {
+		c.noteRole(im, role)
+	}
 	c.SessionUser = role
 	c.SetRoleIsActive, c.ActiveRole = false, ""
 	c.NonSuperuserRole = s.nonSuperuserRole(c)
@@ -147,6 +181,9 @@ func (s *Server) setRole(sess *misc.SessionRegistry, c *connTxState, role string
 		}
 	}
 	c.SnapshotLocalRoleIfNeeded(local)
+	if im := s.roleCatalog(); im != nil && active {
+		c.noteRole(im, role)
+	}
 	c.SetRoleIsActive, c.ActiveRole = active, role
 	c.NonSuperuserRole = s.nonSuperuserRole(c)
 	setIsSuperuserGUC(sess, c.NonSuperuserRole == "")

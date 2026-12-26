@@ -1,12 +1,8 @@
 package optimizer
 
 // C-03b (docs/design/planner-c03-jointype-search/DESIGN.md §4) — jointype-aware
-// `addPaths`, landed INERT. The slice's gate is DPPATH OFFERED/ACCEPTED
-// adjudication on HAND-BUILT outer/semi/anti problems, because no such pairing
-// reaches `makeJoinRel` in production yet (§3: LEFT/RIGHT are peeled by
-// `splitOuterSpine`, SEMI/ANTI are declined at the seam gate, FULL declines the
-// whole search). C-04 deletes that gate; until then the search is the only
-// place these arms can be exercised, and it must be driven directly.
+// `addPaths`: DPPATH OFFERED/ACCEPTED adjudication on HAND-BUILT outer, semi,
+// anti and full problems.
 //
 // The traps this file is written against, both with a history in this area:
 //
@@ -106,14 +102,11 @@ func TestJointypeForDirection_OrientationDecidesLegality(t *testing.T) {
 		t.Errorf("LEFT disjoint-neither = (%v, %v), want (JoinLeft, false)", jt, ok)
 	}
 
-	// FULL: neither direction. C-03c — the executor has no FULL hash semantics,
-	// so there is no `createPlanNode` arm to emit one and a path would be a
-	// plan that silently drops the rows a full join exists to keep.
+	// FULL: both directions (joinrels.c, JOIN_FULL).
 	sjFull := mkSJ(parser.JoinFull, a, b)
 	for _, dir := range [][2]*RelOptInfo{{relA, relB}, {relB, relA}} {
-		if _, _, ok := jointypeForDirection(sjFull, dir[0], dir[1], cp); ok {
-			t.Errorf("FULL (%#b as outer) = legal; want declined in BOTH directions",
-				dir[0].Relids)
+		if jt, _, ok := jointypeForDirection(sjFull, dir[0], dir[1], cp); !ok || jt != parser.JoinFull {
+			t.Errorf("FULL (%#b as outer) = (%v, %v), want (JoinFull, true)", dir[0].Relids, jt, ok)
 		}
 	}
 }
@@ -165,23 +158,33 @@ func TestJointypeForDirection_UniqueIfyFallback(t *testing.T) {
 	}
 }
 
-// TestAddPaths_FullGeneratesNothing states the FULL decline where it bites: a
-// FULL joinrel comes out of `addPathsToJoinrel` with an EMPTY pathlist, which
-// `joinSearch` turns into an error (joinsearchlevel.go:305) and the planner
-// answers by falling back to the syntactic join shape. That is the same outcome
-// the pre-C-03 tree reaches by declining the whole search for FULL, which is
-// why the decline is inert rather than a regression.
-func TestAddPaths_FullGeneratesNothing(t *testing.T) {
-	a, b, outer, inner, joinrel, clauses := jointypeProblem(t)
-	sj := mkSJ(parser.JoinFull, a, b)
-	for _, dir := range []struct{ o, i *RelOptInfo }{{outer, inner}, {inner, outer}} {
-		if err := addPathsToJoinrel(nil, joinrel, dir.o, dir.i, clauses, defaultCostParams(), sj); err != nil {
-			t.Fatalf("addPathsToJoinrel: %v", err)
+// TestAddPaths_FullNeedsMergeOrHash: a full join is a merge or hash join, and with
+// a condition that is neither there is no path (select_mergejoin_clauses,
+// hash_inner_and_outer).
+func TestAddPaths_FullNeedsMergeOrHash(t *testing.T) {
+	a, b := relsetOf(0), relsetOf(1)
+	for _, tc := range []struct {
+		clauses []*restrictInfo
+		want    bool
+	}{
+		{[]*restrictInfo{equiClause(a, b)}, true},
+		{[]*restrictInfo{plainClause(a | b)}, false},
+	} {
+		outer, inner, joinrel := scanRel(a, 500, 5), scanRel(b, 10000, 100), newRelOptInfo(a|b, 5000, 64)
+		sj := mkSJ(parser.JoinFull, a, b)
+		for _, dir := range [][2]*RelOptInfo{{outer, inner}, {inner, outer}} {
+			if err := addPathsToJoinrel(nil, joinrel, dir[0], dir[1], tc.clauses, defaultCostParams(), sj); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	if len(joinrel.Pathlist)+len(joinrel.PartialPathlist) != 0 {
-		t.Errorf("FULL generated %d serial + %d partial paths; want none",
-			len(joinrel.Pathlist), len(joinrel.PartialPathlist))
+		if got := len(joinrel.Pathlist) > 0; got != tc.want {
+			t.Errorf("%d paths, want some: %v", len(joinrel.Pathlist), tc.want)
+		}
+		for _, p := range joinrel.Pathlist {
+			if p.Jointype != parser.JoinFull || p.Kind == PathNestLoop {
+				t.Errorf("path of kind %v, type %v", p.Kind, p.Jointype)
+			}
+		}
 	}
 }
 
@@ -292,7 +295,8 @@ func TestAddPaths_LeftReversedGeneratesTheRightFamily(t *testing.T) {
 	outer := scanRel(a, 500, 5)
 	inner := scanRel(b, 10000, 100)
 	joinrel := newRelOptInfo(a|b, 5000, 64)
-	clauses := []*restrictInfo{equiClause(a, b), plainClause(a | b)}
+	// A condition that cannot be merged would rule out a merge right join.
+	clauses := []*restrictInfo{equiClause(a, b)}
 	sj := mkSJ(parser.JoinLeft, a, b)
 
 	lines := captureTrace(t, func() {
@@ -329,12 +333,9 @@ func TestAddPaths_LeftReversedGeneratesTheRightFamily(t *testing.T) {
 	}
 }
 
-// TestAddPaths_SemiAntiNestloopOnly: the keyed operators decline for SEMI/ANTI,
-// the nested loops do not. Both halves are asserted — a decline is only
-// evidence if the same fixture produces the declined operator for a jointype
-// that allows it, which `TestAddPaths_InnerUnchanged` and the LEFT subtest
-// above establish on this exact problem.
-func TestAddPaths_SemiAntiNestloopOnly(t *testing.T) {
+// TestAddPaths_SemiAnti: a semi or anti join gets a merge join, except for NOT IN,
+// whose NULL semantics that does not have.
+func TestAddPaths_SemiAnti(t *testing.T) {
 	for _, jtype := range []parser.JoinType{parser.JoinSemi, parser.JoinAnti} {
 		t.Run(joinTypeName(jtype), func(t *testing.T) {
 			a, b, outer, inner, joinrel, clauses := jointypeProblem(t)
@@ -348,16 +349,19 @@ func TestAddPaths_SemiAntiNestloopOnly(t *testing.T) {
 				t.Fatalf("%v generated %v; want at least a nested loop or a hash join — a "+
 					"joinrel with an empty pathlist is a hard search failure", jtype, kinds)
 			}
-			// M0142-0008a-3(iii): hash is no longer declined for SEMI/ANTI —
-			// the design doc's §5 trace-through confirmed the executor
-			// (join_batch.go) already implements Semi/Anti hash semantics
-			// natively, proven in production via unnestExistsExpr's
-			// hand-built Hash Semi/Anti nodes. MERGE remains declined: the
-			// merge-join executor has no equivalent, traced dedup handling.
-			if kinds[PathMergeJoin] != 0 {
-				t.Errorf("%v generated %v; want no merge join — goopg's merge-join executor "+
-					"has no early-exit/dedup handling for SEMI/ANTI and a keyed merge would "+
-					"multiply rows", jtype, kinds)
+			if kinds[PathMergeJoin] == 0 {
+				t.Errorf("%v generated %v; want a merge join", jtype, kinds)
+			}
+			if jtype == parser.JoinAnti {
+				_, _, outer, inner, notIn, clauses := jointypeProblem(t)
+				sj := mkSJ(jtype, a, b)
+				sj.NullAware = true
+				if err := addPathsToJoinrel(nil, notIn, outer, inner, clauses, defaultCostParams(), sj); err != nil {
+					t.Fatal(err)
+				}
+				if kinds := kindsOf(notIn.Pathlist); kinds[PathMergeJoin] != 0 {
+					t.Errorf("NOT IN generated %v; want no merge join", kinds)
+				}
 			}
 			for _, p := range joinrel.Pathlist {
 				if p.Jointype != jtype {
@@ -423,11 +427,8 @@ func TestDPPATHAdjudicatesOfferedAndAccepted(t *testing.T) {
 		bannedKind   string // a producer that must NOT
 	}{
 		{parser.JoinLeft, "join.hash", ""},
-		// M0142-0008a-3(iii): hash is no longer declined for SEMI/ANTI (see
-		// mergeDeclined in joinpaths.go) — only mergejoin still is, since
-		// goopg's merge-join executor has no traced Semi/Anti dedup handling.
-		{parser.JoinSemi, "join.nestloop", "mergejoin"},
-		{parser.JoinAnti, "join.nestloop", "mergejoin"},
+		{parser.JoinSemi, "mergejoin", ""},
+		{parser.JoinAnti, "mergejoin", ""},
 	} {
 		t.Run(joinTypeName(tc.jtype), func(t *testing.T) {
 			a, b, outer, inner, joinrel, clauses := jointypeProblem(t)

@@ -44,12 +44,14 @@ const (
 	pgClassOffRelRowSecurity = 127 // relrowsecurity, then relforcerowsecurity (M0149-0122)
 	pgClassOffRelIsPopulated = 129 // relispopulated (02e item A)
 	pgClassOffRelReplIdent   = 130 // relreplident (M0149-0080h)
+	pgClassOffRelFrozenXID   = 136 // relfrozenxid, relminmxid
 	pgAttributeOffRelID      = 0
 	pgAttributeOffName       = 4
 	pgAttributeOffTypID      = 68
 	pgAttributeOffNum        = 74
 	pgAttributeOffTypMod     = 76
 	pgAttributeOffNotNull    = 86
+	pgAttributeOffHasDef     = 87
 	pgAttributeOffHasMissing = 88
 	pgAttributeOffIdentity   = 89
 	pgAttributeOffGenerated  = 90
@@ -623,6 +625,8 @@ type PGClassRow struct {
 	// (byte 129 of the fixed part); the legacy DecodePGClassRow leaves it false,
 	// so callers must guard reload use on the physical path. 02e item A.
 	RelIsPopulated bool
+	// RelFrozenXID and RelMinMXID: DecodePGClassPhysicalRow only.
+	RelFrozenXID, RelMinMXID uint32
 	// RelReplIdent holds pg_class.relreplident ('d', 'f', 'n' or 'i'). Only
 	// DecodePGClassPhysicalRow populates it. M0149-0080h.
 	RelReplIdent string
@@ -683,6 +687,7 @@ type PGAttributeRow struct {
 	AttTypMod int32
 	// AttHasMissing is atthasmissing, decoded by the PG-physical decoder only.
 	AttHasMissing bool
+	AttHasDef     bool // atthasdef, likewise
 	// MissingVal is the attmissingval array's bytes, "" for none; filled by
 	// loadUserTablesFromHeap's full decode. P0-E32.
 	MissingVal string
@@ -774,8 +779,8 @@ func PGAttributeColumns() []Column {
 		// Declaring it text made the physical decoder hand the raw blob back as a
 		// KindString, which pg_dump could not parse. M0119-0004-ACLHEAP.
 		{Name: "attacl", Type: Type{Name: "aclitem[]"}},
-		{Name: "attoptions", Type: Type{Name: "text"}},
-		{Name: "attfdwoptions", Type: Type{Name: "text"}},
+		{Name: "attoptions", Type: Type{Name: "text[]"}},
+		{Name: "attfdwoptions", Type: Type{Name: "text[]"}},
 		// attmissingval is PG's `anyarray` (OID 2277) — a one-element
 		// ArrayType written by StoreAttrMissingVal, not a text varlena.
 		// Sibling of executor.pgAttributeColumnsPG18 and initdb.pgAttrColDefs;
@@ -975,6 +980,8 @@ func DecodePGClassPhysicalRow(data []byte) (PGClassRow, error) {
 		RelIsShared:    relIsShared,
 		RelIsPopulated: relIsPopulated,
 		RelReplIdent:   string([]byte{data[pgClassOffRelReplIdent]}),
+		RelFrozenXID:   binary.LittleEndian.Uint32(data[pgClassOffRelFrozenXID:]),
+		RelMinMXID:     binary.LittleEndian.Uint32(data[pgClassOffRelFrozenXID+4:]),
 
 		RelRowSecurity:      data[pgClassOffRelRowSecurity] != 0,
 		RelForceRowSecurity: data[pgClassOffRelRowSecurity+1] != 0,
@@ -1057,6 +1064,7 @@ func DecodePGAttributePhysicalRow(data []byte) (PGAttributeRow, error) {
 	}
 	r = PGAttributeRow{
 		AttHasMissing: attHasMissing,
+		AttHasDef:     data[pgAttributeOffHasDef] != 0,
 
 		AttRelID:     binary.LittleEndian.Uint32(data[pgAttributeOffRelID : pgAttributeOffRelID+4]),
 		AttName:      attName,
@@ -1262,6 +1270,7 @@ type PGIndexRow struct {
 	IndIsReplIdent      bool     // indisreplident (M0149-0080h)
 	IndIsClustered      bool     // indisclustered (M0149-0122)
 	IndIsValid          bool     // indisvalid (M0148-0001c3a8a)
+	IndCheckXmin        bool     // indcheckxmin
 	IndIsReady          bool     // indisready (M0148-0001c3a8a)
 	IndCollation        []uint32 // per-key-column indcollation OIDs (M0122-0006 follow-up 3)
 	IndClass            []uint32 // per-key-column indclass (opclass) OIDs (M0122-0006 follow-up 3)
@@ -1287,6 +1296,7 @@ const (
 	pgIndexOffIndIsPrimary        = 14
 	pgIndexOffIndIsClustered      = 17
 	pgIndexOffIndIsValid          = 18
+	pgIndexOffIndCheckXmin        = 19
 	pgIndexOffIndIsReady          = 20
 	pgIndexOffIndIsReplIdent      = 22
 	// indkey int2vector starts at offset 24 after the 1-byte alignment pad.
@@ -1311,6 +1321,7 @@ func DecodePGIndexPhysicalRow(data, bitmap []byte) (PGIndexRow, error) {
 	r.IndIsReplIdent = data[pgIndexOffIndIsReplIdent] != 0
 	r.IndIsClustered = data[pgIndexOffIndIsClustered] != 0
 	r.IndIsValid = data[pgIndexOffIndIsValid] != 0
+	r.IndCheckXmin = data[pgIndexOffIndCheckXmin] != 0
 	r.IndIsReady = data[pgIndexOffIndIsReady] != 0
 
 	// Decode indkey int2vector (ArrayType varlena) at fixed offset 24.
@@ -1830,7 +1841,7 @@ func decodeTextArray(blob []byte) []string {
 // resolution (M0030-0005). Returns OIDText as a safe fallback for unknown
 // types.
 func TypeNameToOID(typName string) uint32 {
-	switch strings.ToLower(typName) {
+	switch typName {
 	case "int4", "int", "integer":
 		return OIDInt4
 	case "int8", "bigint":
@@ -2010,7 +2021,7 @@ func TypeNameToOID(typName string) uint32 {
 		// `foo[]`) keep the OIDText(25) fallback — no OID is fabricated.
 		return 2287
 	default:
-		if o, ok := rangeTypeOID(strings.ToLower(typName)); ok {
+		if o, ok := rangeTypeOID(typName); ok {
 			return o // M0149-0099
 		}
 		return OIDText // safe fallback

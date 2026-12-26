@@ -287,7 +287,7 @@ func TestAlignBackwardViaBitmap(t *testing.T) {
 
 func TestEffectiveAttStorage(t *testing.T) {
 	text := catalog.Column{Name: "b", Type: catalog.Type{Name: "text"}}
-	if got := effectiveAttStorage(text); got != 'x' {
+	if got := effectiveAttStorage(&text); got != 'x' {
 		t.Errorf("text default storage = %c, want x", got)
 	}
 	for col, want := range map[string]byte{
@@ -295,13 +295,13 @@ func TestEffectiveAttStorage(t *testing.T) {
 		"PLAIN": 'p',
 	} {
 		text.Storage = col
-		if got := effectiveAttStorage(text); got != want {
+		if got := effectiveAttStorage(&text); got != want {
 			t.Errorf("override %q = %c, want %c", col, got, want)
 		}
 	}
 	text.Storage = ""
 	arr := catalog.Column{Name: "a", Type: catalog.Type{Name: "int4", IsArray: true}}
-	if got := effectiveAttStorage(arr); got != 'x' {
+	if got := effectiveAttStorage(&arr); got != 'x' {
 		t.Errorf("array storage = %c, want x", got)
 	}
 }

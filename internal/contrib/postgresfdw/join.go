@@ -4,10 +4,11 @@ import (
 	"math"
 	"slices"
 
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // Port of the parts of postgres_fdw.c that push joins down.
@@ -82,7 +83,7 @@ func foreignJoinOK(c *optimizer.FdwRelContext) *relPrivate {
 		return nil
 	}
 	p := &relPrivate{scanSettings: outer.scanSettings, ctx: outer.ctx, cat: outer.cat, userID: outer.userID,
-		conn: outer.conn, relStartup: -1, relTotal: -1, retrievedRows: -1, remoteSel: 1}
+		conn: outer.conn, relStartup: -1, relTotal: -1, retrievedRows: -1}
 	p.useRemoteEstimate = outer.useRemoteEstimate || inner.useRemoteEstimate
 	p.fetchSize = max(outer.fetchSize, inner.fetchSize)
 	p.asyncCapable = outer.asyncCapable || inner.asyncCapable
@@ -103,6 +104,9 @@ func foreignJoinOK(c *optimizer.FdwRelContext) *relPrivate {
 		for rt, lock := range in.RowMarks {
 			r.RowMarks[rt] = lock
 		}
+	}
+	if jointype == JoinSemi && j.Inner.CopiesRows() {
+		return nil // semijoin_target_ok: EXISTS returns nothing of the inner side
 	}
 	shippable := func(e optimizer.Expr) []rexpr.Node {
 		nodes, reason := scope.ResolveQual(e)
@@ -130,11 +134,7 @@ func foreignJoinOK(c *optimizer.FdwRelContext) *relPrivate {
 			// A row that has several partners must not come more than once.
 			return nil
 		default:
-			p.localConds = append(p.localConds, e)
-			if unit := c.Env.Settings.CPUOperatorCost; unit > 0 {
-				_, cost := c.QualCost([]optimizer.Expr{e})
-				p.localOps += cost / unit
-			}
+			p.addLocalCond(c, e)
 		}
 	}
 
@@ -204,7 +204,6 @@ func foreignJoinOK(c *optimizer.FdwRelContext) *relPrivate {
 	}
 	r.RelationIndex = c.RelationIndex()
 	p.relName = &relName{joined: true, jointype: jointype, outer: outer.relName, inner: inner.relName}
-	p.remoteSel = c.JoinRowsEstimate() * outer.remoteSel * inner.remoteSel
 	return p
 }
 
@@ -224,7 +223,7 @@ func (p *relPrivate) targetVars(c *optimizer.FdwRelContext, cols []int, base boo
 		if reason != "" {
 			return nil, false
 		}
-		if v, ok := n.(*rexpr.Var); !ok || v.AttNo < 0 && v.AttNo != ctidAttNo {
+		if v, ok := n.(*rexpr.Var); !ok || v.AttNo < 0 && v.AttNo != ctidAttNo && v.AttNo != tableOidAttNo {
 			return nil, false
 		}
 		out = append(out, n)
@@ -240,7 +239,7 @@ func (p *relPrivate) targetVars(c *optimizer.FdwRelContext, cols []int, base boo
 }
 
 func wholeRow(rtindex int) *rexpr.Var {
-	return &rexpr.Var{Base: rexpr.Base{TypeOID: rexpr.RecordOID, TypeMod: -1}, RTIndex: rtindex}
+	return &rexpr.Var{Base: rexpr.Base{TypeOID: parsefunc.RecordOID, TypeMod: -1}, RTIndex: rtindex}
 }
 
 // joinTarget is build_tlist_to_deparse for a join: the columns needed above it,
@@ -294,10 +293,14 @@ func (p *relPrivate) joinCosts(c *optimizer.FdwRelContext, ps *optimizer.Planner
 		}
 		return cost
 	}
-	p.relStartup = outer.relStartup + inner.relStartup
+	p.relStartup = outer.relStartup + inner.relStartup + p.localStart
 	run := outer.relTotal - outer.relStartup + inner.relTotal - inner.relStartup
 	run += nrows * perTuple(p.rel.JoinClauses)
-	run += clampRowEst(nrows*p.remoteSel) * perTuple(p.rel.RemoteConds)
+	joinSel := c.Join.OnSel
+	if t := c.Join.Inner.Tuples; p.rel.JoinType != JoinInner && c.Join.Inner.Join == nil && len(inner.rel.RemoteConds) > 0 && t > 0 {
+		joinSel *= math.Min(1, c.Join.Inner.Rel.Rows/t) // foreign_join_ok added them to the join's
+	}
+	run += clampRowEst(nrows*joinSel) * perTuple(p.rel.RemoteConds)
 	run += p.localOps * ps.CPUOperatorCost * p.retrievedRows
 	p.relTotal = p.relStartup + run
 }

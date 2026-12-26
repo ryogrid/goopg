@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"math"
 	"testing"
 
 	"github.com/goopg/goopg/internal/parser"
@@ -30,8 +31,8 @@ func TestHashQualCostChargesExpressionKeys(t *testing.T) {
 		outer: Cost{Total: 200}, inner: Cost{Total: 1400},
 		outerRows: 10000, innerRows: 360,
 		outputRows: 360, numHashClauses: 1,
-		innerBucketSize: 0.02,
-		outerCols:       2, innerCols: 2,
+		innerBuckets: fixedBucket(0.02),
+		outerCols:    2, innerCols: 2,
 	}
 	base := hashJoinCost(cp, in)
 	in.hashQualCost = hashClausesPerTuple(cp, []*restrictInfo{shifted})
@@ -75,5 +76,39 @@ func TestJoinQualPerTupleCountsOperators(t *testing.T) {
 		if got, want := joinQualPerTuple(cp, ris), tc.ops*cp.cpuOperatorCost; !approx(got, want) {
 			t.Errorf("%s: %v, want %v", tc.name, got, want)
 		}
+	}
+}
+
+// fixedBucket is a key that puts the share frac of the rows into every bucket; 0 is
+// no key.
+func fixedBucket(frac float64) hashKeyBuckets {
+	if frac == 0 {
+		return nil
+	}
+	return hashKeyBuckets{{distinct: 1, skew: frac}}
+}
+
+// TestHashKeyBuckets: estimate_hash_bucket_stats for some numbers of buckets.
+func TestHashKeyBuckets(t *testing.T) {
+	unknown := hashKeyBucket{mcvFreq: 0.05}
+	skewed := hashKeyBucket{distinct: 100000, skew: 20, mcvFreq: 0.0002}
+	for _, c := range []struct {
+		keys     hashKeyBuckets
+		nbuckets float64
+		want     float64
+	}{
+		{nil, 1024, 0},
+		{hashKeyBuckets{unknown}, 1024, 0.1},
+		{hashKeyBuckets{skewed}, 1024, 20.0 / 1024},
+		{hashKeyBuckets{skewed}, 1 << 20, 20.0 / 100000},
+		{hashKeyBuckets{skewed}, 1, 1},
+		{hashKeyBuckets{unknown, skewed}, 1024, 20.0 / 1024},
+	} {
+		if got := c.keys.fraction(c.nbuckets); math.Abs(got-c.want) > 1e-12 {
+			t.Errorf("%v in %v buckets: %v, want %v", c.keys, c.nbuckets, got, c.want)
+		}
+	}
+	if got := (hashKeyBuckets{unknown, skewed}).mcvFreq(); got != 0.0002 {
+		t.Errorf("mcvFreq %v", got)
 	}
 }

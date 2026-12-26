@@ -8,6 +8,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // `||` by static operand type (M0146-0074).
@@ -42,6 +43,8 @@ const (
 	concatArrayCat
 	concatArrayAppend
 	concatArrayPrepend
+	// concatTSVector: tsvector_concat.
+	concatTSVector
 )
 
 // concatModeOf is the `||` operator PG resolves for operands l and r. An
@@ -51,6 +54,12 @@ const (
 func concatModeOf(l, r optimizer.Expr) concatMode {
 	lt, lok := optimizer.ExprResultType(l)
 	rt, rok := optimizer.ExprResultType(r)
+	if _, row := rowCtorElems(l); row && !lok {
+		lt, lok = catalog.Type{Name: "record"}, true
+	}
+	if _, row := rowCtorElems(r); row && !rok {
+		rt, rok = catalog.Type{Name: "record"}, true
+	}
 	// Array operands (M0146-0125). An untyped NULL or string literal beside
 	// an array adopts the array type, so it is array_cat (a literal that is
 	// not an array is then malformed array input); a typed non-array operand
@@ -71,6 +80,10 @@ func concatModeOf(l, r optimizer.Expr) concatMode {
 	if (lj && (rj || isBareStringLit(r))) || (rj && isBareStringLit(l)) {
 		return concatJSONB
 	}
+	lv, rv := lok && lt.Name == "tsvector", rok && rt.Name == "tsvector"
+	if lv && (rv || isBareStringLit(r)) || rv && isBareStringLit(l) {
+		return concatTSVector
+	}
 	if !lok || !rok || isArrayOrPolymorphicType(lt) || isArrayOrPolymorphicType(rt) {
 		return concatGuess
 	}
@@ -81,6 +94,144 @@ func concatModeOf(l, r optimizer.Expr) concatMode {
 	return concatText
 }
 
+// concatNeedsTypes reports a `||` with an operand whose text depends on its type,
+// which evalConcat does not know.
+func concatNeedsTypes(ctx *Context, x *optimizer.BinaryOp) bool {
+	needs := func(e optimizer.Expr) bool {
+		t, ok := optimizer.ExprResultType(e)
+		if !ok || t.IsArray {
+			return false
+		}
+		return castNeedsType(ctx, t)
+	}
+	switch concatModeOf(x.Left, x.Right) {
+	case concatText, concatGuess:
+		return needs(x.Left) || needs(x.Right)
+	case concatArrayAppend:
+		return needs(x.Right)
+	case concatArrayPrepend:
+		return needs(x.Left)
+	}
+	return false
+}
+
+// concatOp is what the types of the operands of a `||` decide.
+type concatOp struct {
+	mode                    concatMode
+	left, right             catalog.Type
+	leftKnown, rightKnown   bool
+	leftAsText, rightAsText bool // in a concatText, the other one is a character string
+}
+
+func newConcatOp(x *optimizer.BinaryOp) *concatOp {
+	op := &concatOp{mode: concatModeOf(x.Left, x.Right)}
+	op.left, op.leftKnown = optimizer.ExprResultType(x.Left)
+	op.right, op.rightKnown = optimizer.ExprResultType(x.Right)
+	if op.leftKnown && op.rightKnown {
+		ls, rs := isCharacterStringType(op.left), isCharacterStringType(op.right)
+		op.leftAsText, op.rightAsText = rs && !ls, ls && !rs
+	}
+	return op
+}
+
+// concatOpOf is newConcatOp, found once and not for each row.
+func (ctx *Context) concatOpOf(x *optimizer.BinaryOp) *concatOp {
+	if ctx == nil {
+		return newConcatOp(x)
+	}
+	op := ctx.concatOps[x]
+	if op == nil {
+		op = newConcatOp(x)
+		if len(ctx.concatOps) >= 256 {
+			return op // expressions made anew at each evaluation
+		}
+		if ctx.concatOps == nil {
+			ctx.concatOps = make(map[*optimizer.BinaryOp]*concatOp)
+		}
+		ctx.concatOps[x] = op
+	}
+	return op
+}
+
+// operands replaces such operands: anytextcat and textanycat are
+// `$1::text || $2`, and an array holds the text of its elements.
+func (op *concatOp) operands(ctx *Context, x *optimizer.BinaryOp, left, right Datum) (Datum, Datum) {
+	switch op.mode {
+	case concatText:
+		if op.leftAsText && !left.IsNull() && left.Kind != KindBytes {
+			left = NewStringDatum(castText(ctx, op.left, left))
+		}
+		if op.rightAsText && !right.IsNull() && right.Kind != KindBytes {
+			right = NewStringDatum(castText(ctx, op.right, right))
+		}
+	case concatArrayAppend:
+		right = concatElement(ctx, x.Left, x.Right, right)
+	case concatArrayPrepend:
+		left = concatElement(ctx, x.Right, x.Left, left)
+	case concatGuess:
+		text := func(t catalog.Type, ok bool, d Datum) Datum {
+			if !ok || t.IsArray || d.IsNull() || d.Kind == KindBytes {
+				return d
+			}
+			if s, ok := typedCastText(ctx, t, d); ok {
+				return NewStringDatum(s)
+			}
+			return d
+		}
+		if left.Kind == KindString || right.Kind == KindString {
+			return text(op.left, op.leftKnown, left), text(op.right, op.rightKnown, right)
+		}
+	}
+	return left, right
+}
+
+// concatOfUserType tells whether an operand could be of a domain or a row type,
+// which cannot be looked up without a Context.
+func concatOfUserType(x *optimizer.BinaryOp) bool {
+	for _, e := range []optimizer.Expr{x.Left, x.Right} {
+		if t, ok := optimizer.ExprResultType(e); ok && !t.IsArray && outputFuncFor(nil, t).kind == outputByDatum {
+			return true
+		}
+	}
+	return false
+}
+
+// concatOperandNodes is concatOp.operands for compiled operands of a concatText.
+func (s *exprTreeSlab) concatOperandNodes(ctx *Context, x *optimizer.BinaryOp, left, right int32) (int32, int32) {
+	if concatModeOf(x.Left, x.Right) != concatText {
+		return left, right
+	}
+	lt, _ := optimizer.ExprResultType(x.Left)
+	rt, _ := optimizer.ExprResultType(x.Right)
+	asText := func(child int32, t catalog.Type) int32 {
+		if child == noExpr || !castNeedsType(ctx, t) {
+			return child
+		}
+		child = s.textOutputNode(child, newTextOutput(ctx, t))
+		(*s)[child].payload[0] = 1 // evalConcat has its own rule for bytea
+		return child
+	}
+	switch ls, rs := isCharacterStringType(lt), isCharacterStringType(rt); {
+	case rs && !ls:
+		left = asText(left, lt)
+	case ls && !rs:
+		right = asText(right, rt)
+	}
+	return left, right
+}
+
+// concatElement is a value as evalArrayConcat adds it to an array.
+func concatElement(ctx *Context, arr, e optimizer.Expr, d Datum) Datum {
+	if d.IsNull() {
+		return d
+	}
+	t := optimizer.ExprType(e)
+	if a := elemType(optimizer.ExprType(arr)); isFloatSourceType(a.Name) {
+		t = a // the element can be a literal of another number type
+	}
+	return NewStringDatum(fieldText(ctx, t, d))
+}
+
 func isJSONBType(t catalog.Type) bool {
 	return !t.IsArray && strings.EqualFold(t.Name, "jsonb")
 }
@@ -89,7 +240,7 @@ func isJSONBType(t catalog.Type) bool {
 // type can carry (IsArray, `text[]` from a cast, `_text`), or a polymorphic
 // pseudo-type whose concrete type is decided per call.
 func isArrayOrPolymorphicType(t catalog.Type) bool {
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	if t.IsArray || strings.HasSuffix(name, "]") || strings.HasPrefix(name, "_") {
 		return true
 	}
@@ -149,26 +300,13 @@ func parseJSONBText(s string) (jsonbValue, error) {
 // isConcreteArrayType is an array type that is not a polymorphic
 // pseudo-type (anyarray, anycompatiblearray).
 func isConcreteArrayType(t catalog.Type) bool {
-	return isArrayOrPolymorphicType(t) && !strings.HasPrefix(strings.ToLower(t.Name), "any")
+	return isArrayOrPolymorphicType(t) && !strings.HasPrefix(t.Name, "any")
 }
 
 // isBareNullExpr is an untyped NULL literal.
 func isBareNullExpr(e optimizer.Expr) bool {
 	_, ok := e.(*optimizer.NullConst)
 	return ok
-}
-
-// arrayTextDims is an array literal's dimension count: its leading braces.
-// "{}" has none.
-func arrayTextDims(s string) int {
-	if s == "{}" {
-		return 0
-	}
-	n := 0
-	for n < len(s) && s[n] == '{' {
-		n++
-	}
-	return n
 }
 
 // isArrayText reports a value in array-literal form.
@@ -221,6 +359,9 @@ func evalArrayConcat(left, right Datum, mode concatMode, ctx *Context) (Datum, e
 		inner := ""
 		if !arr.IsNull() {
 			s := formatDatumDateStyle(arr, ctx)
+			if arrayTextIsMultiDim(s) {
+				return arrayWithElement(s, elem, mode == concatArrayPrepend, ctx)
+			}
 			if isArrayText(s) {
 				inner = s[1 : len(s)-1]
 			}
@@ -245,26 +386,55 @@ func evalArrayConcat(left, right Datum, mode concatMode, ctx *Context) (Datum, e
 		return left, nil
 	}
 	ls, rs := formatDatumDateStyle(left, ctx), formatDatumDateStyle(right, ctx)
+	if arrayTextIsMultiDim(ls) || arrayTextIsMultiDim(rs) {
+		return concatArrayTexts(ls, rs)
+	}
 	for _, v := range []string{ls, rs} {
 		if !isArrayText(v) {
 			// array_in on an untyped literal that is not an array.
-			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed array literal: %q", v),
+			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed array literal: \"%s\"", v),
 				Detail: `Array value must start with "{" or dimension information.`}
 		}
 	}
-	ld, rd := arrayTextDims(ls), arrayTextDims(rs)
 	switch {
-	case ld == 0:
+	case ls == "{}":
 		return right, nil
-	case rd == 0:
+	case rs == "{}":
 		return left, nil
-	case ld == rd:
-		return NewStringDatum("{" + ls[1:len(ls)-1] + "," + rs[1:len(rs)-1] + "}"), nil
-	case ld+1 == rd:
-		return NewStringDatum("{" + ls + "," + rs[1:len(rs)-1] + "}"), nil
-	case ld == rd+1:
-		return NewStringDatum("{" + ls[1:len(ls)-1] + "," + rs + "}"), nil
 	}
-	return Datum{}, &ExecError{Code: "2202E", Message: "cannot concatenate incompatible arrays",
-		Detail: fmt.Sprintf("Arrays of %d and %d dimensions are not compatible for concatenation.", ld, rd)}
+	return NewStringDatum("{" + ls[1:len(ls)-1] + "," + rs[1:len(rs)-1] + "}"), nil
+}
+
+// concatArrayTexts is array_cat for arrays that can have several dimensions or other
+// lower bounds.
+func concatArrayTexts(ls, rs string) (Datum, error) {
+	l, perr := array.Parse(ls, ',')
+	if perr != nil {
+		return NullDatum, arrayInputError(perr, 0)
+	}
+	r, perr := array.Parse(rs, ',')
+	if perr != nil {
+		return NullDatum, arrayInputError(perr, 0)
+	}
+	out, perr := array.Concat(l, r)
+	if perr != nil {
+		return NullDatum, arrayInputError(perr, 0)
+	}
+	return NewStringDatum(out.Text(',')), nil
+}
+
+// arrayWithElement is array_append, or array_prepend, for such an array.
+func arrayWithElement(text string, elem Datum, before bool, ctx *Context) (Datum, error) {
+	v, perr := array.Parse(text, ',')
+	if perr != nil {
+		return NullDatum, arrayInputError(perr, 0)
+	}
+	e := array.Elem{Null: elem.IsNull()}
+	if !e.Null {
+		e.Text = formatDatumDateStyle(elem, ctx)
+	}
+	if v, perr = v.Add(e, before); perr != nil {
+		return NullDatum, arrayInputError(perr, 0)
+	}
+	return NewStringDatum(v.Text(',')), nil
 }

@@ -18,7 +18,15 @@ func TestPGStatTablesRowsBasicShape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tbl.Stats = &TableStats{RowCount: 42, Pages: 3}
+	tbl.Stats = &TableStats{RowCount: 7, Pages: 3}
+	old := TableStatsFunc
+	defer func() { TableStatsFunc = old }()
+	TableStatsFunc = func(db, oid uint32) (st TableActivity) {
+		if db == DefaultDBOid && oid == tbl.OID {
+			st.Live = 42
+		}
+		return st
+	}
 
 	rows := c.PGStatTablesRowsForDBOid(DefaultDBOid, StatScopeAll)
 	var got []string
@@ -38,7 +46,7 @@ func TestPGStatTablesRowsBasicShape(t *testing.T) {
 	if got[1] != "public" {
 		t.Errorf("schemaname = %q, want public", got[1])
 	}
-	// n_live_tup(14) is the reltuples estimate.
+	// n_live_tup(14) is the count of the statistics, not reltuples.
 	if got[14] != "42" {
 		t.Errorf("n_live_tup = %q, want 42", got[14])
 	}

@@ -19,8 +19,8 @@ func TestAttachPartitionBounds(t *testing.T) {
 // TestPartitionOfElementList pins `CREATE TABLE c PARTITION OF p ( ... )`.
 // Legacy keeps the elements on the PartitionOfClause, not as columns: a NAMED
 // check becomes CheckConstraints with its expression stored as a TOKEN JOIN
-// (lower-cased, string literals unquoted — `upper ( a ) = X`), an anonymous
-// check is accepted and dropped, and NOT NULL / UNIQUE / DEFAULT / GENERATED
+// (identifiers lower-cased — `upper ( a ) = 'X'`), an anonymous
+// check has no name there (the executor chooses one), and NOT NULL / UNIQUE / DEFAULT / GENERATED
 // become per-column overrides.
 func TestPartitionOfElementList(t *testing.T) {
 	for _, q := range []string{
@@ -75,10 +75,10 @@ func TestTableCheckNoInherit(t *testing.T) {
 		"CREATE TABLE t (a int, CONSTRAINT c CHECK (a > 0) NO INHERIT)",
 		"CREATE TABLE t (a int, CHECK (a > 0))",
 		"CREATE TABLE t (a int, CONSTRAINT c CHECK (a > 0))",
+		"CREATE TABLE t (a int, CHECK (a > 0) NOT VALID)",
 	} {
 		assertParity(t, q)
 	}
-	assertBothReject(t, "CREATE TABLE t (a int, CHECK (a > 0) NOT VALID)")
 }
 
 // TestCreateTableTrailers pins the trailing clauses: TABLESPACE (kept, on

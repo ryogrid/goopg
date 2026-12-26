@@ -90,12 +90,7 @@ func queryIsDistinctForFirstColumn(s *parser.SelectStmt, cat catalog.Catalog) bo
 	if s.Having != nil {
 		return true
 	}
-	for _, t := range s.Targets {
-		if t.Expr != nil && exprHasAggregate(t.Expr) {
-			return true
-		}
-	}
-	return false
+	return selectHasOwnAgg(s, cat)
 }
 
 // isFirstTargetExpr reports whether a DISTINCT ON / GROUP BY item names the

@@ -3,6 +3,7 @@ package executor
 import (
 	"sync"
 
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -10,31 +11,39 @@ import (
 // recordCatalogChanges makes the statement run on a view of the catalog and
 // of the publication registry that records how to reverse each change, for
 // ROLLBACK and ROLLBACK TO (catalog/undo_journal.go). The returned function
-// ends that. inPlace says the statement changes the tables and indexes it
+// ends that, and fails if a transaction in progress has changed the same. inPlace says the statement changes the tables and indexes it
 // looks up in place (altersRelationsInPlace). M0149-0001h1a25.
-func recordCatalogChanges(ctx *Context, inPlace bool) func() {
+func recordCatalogChanges(ctx *Context, inPlace bool) func() error {
 	sess, ok := ctx.Session.(*BasicSession)
 	if !ok || !sess.TracksDDLUndo() {
-		return func() {}
+		return func() error { return nil }
 	}
 	baseCatalog, basePubSub := ctx.Catalog, ctx.PubSub
 	im, ok := baseCatalog.(*catalog.InMemory)
 	if !ok {
-		return func() {}
+		return func() error { return nil }
 	}
 	view := im.WithUndo(sess.RecordSavepointUndo)
+	if tm, tx := ctx.TxnMgr, ctx.Tx; tm != nil && tx.Handle != 0 {
+		view.Uncommitted(func(end func()) { tm.AtEnd(tx.Handle, func(transam.XactMarker) { end() }) })
+	}
 	if inPlace {
 		view.TrackRelations()
 	}
 	ctx.Catalog = view
 	if basePubSub != nil {
 		ctx.PubSub = basePubSub.WithUndo(sess.RecordSavepointUndo)
+		ctx.PubSub.Uncommitted(view)
 	}
-	return func() {
+	return func() error {
 		ctx.Catalog, ctx.PubSub = baseCatalog, basePubSub
 		if undo := view.TrackedUndo(); undo != nil {
 			sess.RecordSavepointUndo(undo)
 		}
+		if view.ConflictingChange() {
+			return &ExecError{Code: "XX000", Message: "tuple concurrently updated"}
+		}
+		return nil
 	}
 }
 
@@ -45,7 +54,7 @@ func recordCatalogChanges(ctx *Context, inPlace bool) func() {
 func altersRelationsInPlace(stmt parser.Stmt) bool {
 	switch stmt.(type) {
 	case *parser.AlterTableStmt,
-		*parser.CreateTriggerStmt, *parser.DropTriggerStmt,
+		*parser.CreateTriggerStmt, *parser.DropTriggerStmt, *parser.AlterTriggerRenameStmt,
 		*parser.CreatePolicyStmt, *parser.DropPolicyStmt, *parser.DropOwnedStmt,
 		*parser.CreateRuleStmt, *parser.DropRuleStmt, *parser.AlterRuleRenameStmt,
 		*parser.AlterTypeStmt, *parser.AlterDomainStmt, *parser.DropCompatStmt,
@@ -144,7 +153,7 @@ func (s *seqState) save(counter bool) func() {
 	defer s.mu.Unlock()
 	old := seqState{
 		start: s.start, increment: s.increment, min: s.min, max: s.max, cache: s.cache, cycle: s.cycle,
-		ownedBy: s.ownedBy, schema: s.schema, seqName: s.seqName, dataType: s.dataType, temporary: s.temporary,
+		owner: s.owner, schema: s.schema, seqName: s.seqName, dataType: s.dataType, temporary: s.temporary,
 		colSpelling: s.colSpelling, identityKind: s.identityKind,
 	}
 	current, called := s.current.Load(), s.called.Load()
@@ -153,7 +162,7 @@ func (s *seqState) save(counter bool) func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.start, s.increment, s.min, s.max, s.cache, s.cycle = old.start, old.increment, old.min, old.max, old.cache, old.cycle
-		s.ownedBy, s.schema, s.seqName, s.dataType, s.temporary = old.ownedBy, old.schema, old.seqName, old.dataType, old.temporary
+		s.owner, s.schema, s.seqName, s.dataType, s.temporary = old.owner, old.schema, old.seqName, old.dataType, old.temporary
 		s.colSpelling, s.identityKind = old.colSpelling, old.identityKind
 		if counter {
 			s.current.Store(current)

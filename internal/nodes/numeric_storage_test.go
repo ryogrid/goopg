@@ -2,6 +2,9 @@ package nodes
 
 import (
 	"bytes"
+	"math"
+	"math/big"
+	"math/rand"
 	"strings"
 	"testing"
 )
@@ -123,5 +126,35 @@ func TestNumericStoredFormsCannotCollide(t *testing.T) {
 	if _, err := NumericTextFromStoredPayload([]byte{0x00, 0x00}); err == nil ||
 		!strings.Contains(err.Error(), "numeric") {
 		t.Errorf("corrupt payload: err = %v, want a numeric decode error", err)
+	}
+}
+
+func TestNumericBodyFromInt64(t *testing.T) {
+	rnd := rand.New(rand.NewSource(1))
+	check := func(mant int64, scale int) {
+		t.Helper()
+		digits := new(big.Int).Abs(big.NewInt(mant)).String()
+		if n := scale + 1 - len(digits); n > 0 {
+			digits = strings.Repeat("0", n) + digits
+		}
+		text := digits[:len(digits)-scale] + "." + digits[len(digits)-scale:]
+		if mant < 0 {
+			text = "-" + text
+		}
+		want, err := NumericBodyFromText(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := NumericBodyFromInt64(mant, scale); !bytes.Equal(got, want) {
+			t.Errorf("%d / 10^%d: %x, want %x (%s)", mant, scale, got, want, text)
+		}
+	}
+	for scale := range 80 {
+		for _, m := range []int64{0, 1, -1, 9999, 10000, -10000, 120000, math.MaxInt64, math.MinInt64} {
+			check(m, scale)
+		}
+		for range 200 {
+			check(rnd.Int63()>>rnd.Intn(63)-rnd.Int63()>>rnd.Intn(63), scale)
+		}
 	}
 }

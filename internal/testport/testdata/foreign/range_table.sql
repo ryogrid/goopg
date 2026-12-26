@@ -1,0 +1,44 @@
+-- relations have the range table numbers of PostgreSQL, which are in remote queries and in the names of EXPLAIN,
+-- and the join search starts with them in its order
+set client_min_messages=warning;
+create extension postgres_fdw;
+DO $$ BEGIN
+  EXECUTE format('CREATE SERVER lb FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', port %L, dbname %L)', current_setting('port'), current_database());
+  EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER lb OPTIONS (user %L, password_required ''false'')', current_user);
+END $$;
+create table l1(a int primary key, b int); insert into l1 select i, i%50 from generate_series(1,1000) i;
+create table l2(a int primary key, b int); insert into l2 select i, i%50 from generate_series(1,1000) i;
+create table l3(a int primary key, b int); insert into l3 select i, i%50 from generate_series(500,1500) i;
+create table l4(a int primary key, b int); insert into l4 select i, i%50 from generate_series(1,1000) i;
+create foreign table f1(a int, b int) server lb options (table_name 'l1');
+create foreign table f2(a int, b int) server lb options (table_name 'l2');
+create foreign table f3(a int, b int) server lb options (table_name 'l3');
+create foreign table f4(a int, b int) server lb options (table_name 'l4');
+alter server lb options (add fdw_startup_cost '3000');
+analyze l1; analyze l2; analyze l3; analyze l4; analyze f1; analyze f2; analyze f3; analyze f4;
+create view vw as select * from l1;
+create table p(a int, b int) partition by list (a); create table p1 partition of p for values in (1); create table p2 partition of p for values in (2);
+explain (verbose, costs off) select f1.a from f1 where exists (select 1 from f3 where f3.a = f1.a) and exists (select 1 from f4 where f4.b = f1.b);
+explain (verbose, costs off) select f1.a from f1 where f1.a in (select a from f3) and f1.b in (select b from f4);
+explain (verbose, costs off) select f1.a from (select * from f1 where exists (select 1 from f4 where f4.b = f1.b)) f1 join f2 on f1.a = f2.a;
+explain (verbose, costs off) select f1.a from (select * from f1 where b in (select b from f4)) f1 join f2 on f1.a = f2.a where f2.b in (select b from f3);
+explain (verbose, costs off) select f1.b, count(*) from (select * from f1) f1 join f2 on f1.a = f2.a group by f1.b;
+explain (verbose, costs off) select f1.b, count(*) from (select * from f1 where exists (select 1 from f4 where f4.b = f1.b)) f1 join f2 on f1.a = f2.a group by f1.b;
+explain (verbose, costs off) select f1.b, count(*) from f1 where exists (select 1 from f4 where f4.b = f1.b) group by f1.b;
+explain (verbose, costs off) insert into f1 select f2.* from f2 where exists (select 1 from f3 where f3.b = f2.b);
+explain (verbose, costs off) SELECT f1.*, f4.* FROM f1 INNER JOIN (SELECT * FROM f4 WHERE EXISTS (SELECT 1 FROM f2 WHERE f2.b = f4.b)) f4 ON f1.b = f4.a INNER JOIN (SELECT * FROM f2 WHERE EXISTS (SELECT 1 FROM f3 WHERE f2.b = f3.b)) f21 ON f1.b = f21.b WHERE f1.a > 900 ORDER BY f1.a LIMIT 10;
+explain (verbose, costs off) select f1.a from (select * from f1 where not exists (select 1 from f3 where f3.a = f1.a)) f1, f2 where f1.a = f2.a and exists (select 1 from f4 where f4.a = f2.a);
+explain (costs off) select l1.a from (select * from l1 where not exists (select 1 from l3 where l3.a = l1.a)) l1, l2 where l1.a = l2.a and exists (select 1 from l4 where l4.a = l2.a);
+explain (costs off) select l1.a from (select * from l1 where exists (select 1 from l3 where l3.b = l1.b)) l1, l2 where l1.a = l2.a and exists (select 1 from l4 where l4.b = l2.b);
+explain (costs off) select l1.a from l2, (select * from l1 where exists (select 1 from l4 where l4.a = l1.b)) l1 where l1.a = l2.a and l2.b in (select b from l3);
+explain (costs off) select * from (select * from l1) s, l1 where s.b = l1.b;
+explain (costs off) select * from (select * from l1) s, l1, (select * from l1) t where s.b = l1.a and t.a = l1.b;
+explain (costs off) select * from (select l1.a from l1, (select * from l1) x where x.a = l1.b) s, l1 where s.a = l1.b;
+explain (costs off) select * from vw, l1 where vw.a = l1.b;
+explain (costs off) select * from vw, l1 where vw.a = l1.b and l1.b in (select vw.b from vw);
+explain (costs off) with c as (select * from l1) select * from c, l1 where c.b = l1.a;
+explain (costs off) select * from (select * from p) s, p where s.b = p.b;
+explain (costs off) update l1 set b = 0 from (select * from l1) s where s.a = l1.b and exists (select 1 from l1 x where x.a = s.b);
+explain (costs off) select * from (select * from l1 where exists (select 1 from l4 where l4.b = l1.b)) l1, l2 where l1.a = l2.a and exists (select 1 from l4 where l4.b = l2.b);
+explain (costs off) select * from (select * from l2) x, l1 where x.a = l1.a and exists (select 1 from l2 where l2.b = l1.b);
+explain (costs off) select * from (select * from l2) x, l1 where x.a = l1.a and l1.b in (select b from l2);

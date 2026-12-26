@@ -2,7 +2,6 @@ package executor
 
 import (
 	"encoding/binary"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/adt/array"
@@ -27,7 +26,7 @@ import (
 // (an operator's Open), never cached against a table across DDL. An ALTER TABLE
 // that changes a column's type re-resolves the column list, and therefore this.
 type colTypeInfo struct {
-	// lower is strings.ToLower(Type.Name). Note for an array column
+	// lower is Type.Name. Note for an array column
 	// catalog.Type.Name is the ELEMENT type name and IsArray carries the
 	// array-ness, so `lower` alone never decides array handling — every
 	// consumer checks t.IsArray first, exactly as before.
@@ -239,7 +238,7 @@ func resolveColTypeInfo(cols []catalog.Column) []colTypeInfo {
 	info := make([]colTypeInfo, len(cols))
 	for i := range cols {
 		t := cols[i].Type
-		lower := strings.ToLower(t.Name)
+		lower := t.Name
 		ta := colTypeDescriptor(t)
 		info[i] = colTypeInfo{
 			lower:      lower,
@@ -331,7 +330,7 @@ func colInfoMatches(cols []catalog.Column, info []colTypeInfo) bool {
 		return false
 	}
 	for i := range cols {
-		if info[i].lower != strings.ToLower(cols[i].Type.Name) {
+		if info[i].lower != cols[i].Type.Name {
 			return false
 		}
 	}

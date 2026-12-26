@@ -869,6 +869,9 @@ func DecodeTimestamp(b []byte) (int64, error) { return DecodeInt8(b) }
 // under unsigned comparison), flip all bits for negatives (so more-negative
 // values sort smaller). NaN sorts above +Inf, which is acceptable.
 func EncodeFloat8(key float64) []byte {
+	if key == 0 {
+		key = 0 // -0 equals 0
+	}
 	bits := math.Float64bits(key)
 	if bits>>63 != 0 {
 		bits = ^bits
@@ -990,6 +993,7 @@ type BTree struct {
 	pool     *storage.Pool
 	rel      storage.RelFileNode
 	logSplit LogSplitFunc
+	searches *int64 // see CountSearches
 
 	// deadTIDs, when non-nil, lets the split path reclaim index entries whose
 	// heap tuple is dead to all (dead_purge.go). nil = disabled, no behaviour
@@ -1234,7 +1238,7 @@ type fastPathItemIdent struct {
 // pageItems()-snapshot check described by FastPathViolation. A no-op
 // wrapper (falls straight through to insertItemSorted) when
 // DebugVerifyFastPathInserts is false.
-func (bt *BTree) insertItemSortedVerified(site string, blk storage.BlockNumber, p storage.Page, it item) (int, error) {
+func (bt *BTree) insertItemSortedVerified(site string, blk storage.BlockNumber, p storage.Page, it item) (insertedAt, error) {
 	if !bt.DebugVerifyFastPathInserts {
 		return insertItemSorted(bt.format(), p, it)
 	}
@@ -1243,16 +1247,16 @@ func (bt *BTree) insertItemSortedVerified(site string, blk storage.BlockNumber, 
 		panic(err)
 	}
 	preSnap := append([]item(nil), pre...)
-	lineIdx, err := insertItemSorted(bt.format(), p, it)
+	at, err := insertItemSorted(bt.format(), p, it)
 	if err != nil {
-		return 0, err
+		return insertedAt{}, err
 	}
 	post, err := bt.format().pageItems(p)
 	if err != nil {
 		panic(err)
 	}
 	bt.checkFastPathSurvivors(site, blk, it, preSnap, post)
-	return lineIdx, nil
+	return at, nil
 }
 
 // checkFastPathSurvivors is the pre/post survivor-set comparison behind
@@ -1934,7 +1938,7 @@ func (bt *BTree) ResetStats() {
 // the record can describe the left half incrementally — "the pre-split items up
 // to here, with this one spliced in" — instead of shipping a page image. Both
 // nil is legal and means "log the image".
-type LogSplitFunc func(rel storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, sibPage storage.Page, childBlk storage.BlockNumber) (storage.LSN, error)
+type LogSplitFunc func(rel storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, sibPage storage.Page, childBlk storage.BlockNumber, images ...storage.Page) (storage.LSN, error)
 
 // Options carries optional dependencies for Open/Create. The zero
 // value works for tests and callers that don't need WAL-backed
@@ -1954,10 +1958,16 @@ type Options struct {
 	// Supplying one switches the tree to `_bt_compare` over PG binary
 	// datums and REQUIRES the tuple-shaped key operands 3b-2c-ii writes.
 	KeyDesc *PGIndexKeyDesc
+	// NoDedup makes an index without posting lists. Only for making one: an
+	// existing index says so in its metapage.
+	NoDedup bool
 	// DeadTIDs, when non-nil, enables the split-path dead-entry purge
 	// (dead_purge.go). The executor supplies a heap-verified filter; leaving
 	// it nil keeps the pre-existing behaviour exactly.
 	DeadTIDs DeadTIDFilter
+	// Distinct says that the entries of a bulk build come from SortBulkEntries
+	// and that no two of them have the same key.
+	Distinct bool
 }
 
 // Open returns a handle to an existing B-tree on rel. Validates the
@@ -1984,6 +1994,7 @@ func OpenWithOptions(pool *storage.Pool, rel storage.RelFileNode, opts Options) 
 	if meta.Magic != BTreeMagicPG || meta.Version < BTreeMinVersionPG || meta.Version > BTreeVersionPG {
 		return nil, ErrNotABTree
 	}
+	bt.keyFmt.noDedup = !meta.AllEqualImage
 	return bt, nil
 }
 
@@ -2015,14 +2026,14 @@ func adaptPoolLogSplit(pool *storage.Pool) LogSplitFunc {
 	if hook == nil {
 		return nil
 	}
-	return func(rel storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, sibPage storage.Page, childBlk storage.BlockNumber) (storage.LSN, error) {
-		return hook(rel, leftBlk, rightBlk, prePage, leftPage, rightPage, newItem, sibBlk, sibPage, childBlk)
+	return func(rel storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, sibPage storage.Page, childBlk storage.BlockNumber, images ...storage.Page) (storage.LSN, error) {
+		return hook(rel, leftBlk, rightBlk, prePage, leftPage, rightPage, newItem, sibBlk, sibPage, childBlk, images...)
 	}
 }
 
 // CreateWithOptions is the wired-up Create variant.
 func CreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, opts Options) (*BTree, error) {
-	bt := &BTree{pool: pool, rel: rel, logSplit: opts.LogSplit, keyFmt: indexFormat{desc: opts.KeyDesc}, deadTIDs: opts.DeadTIDs}
+	bt := &BTree{pool: pool, rel: rel, logSplit: opts.LogSplit, keyFmt: indexFormat{desc: opts.KeyDesc, noDedup: opts.NoDedup}, deadTIDs: opts.DeadTIDs}
 
 	// Ensure the relation file starts at block 0 (see
 	// BulkCreateWithOptions for rationale).
@@ -2074,7 +2085,7 @@ func CreateWithOptions(pool *storage.Pool, rel storage.RelFileNode, opts Options
 	// Initialise the metapage (_bt_initmetapage: BTP_META opaque, the
 	// 48-byte BTMetaPageData at PageGetContents, pd_lower advanced past it).
 	metaSlot.Lock()
-	if err := initMetaPage(metaSlot.Page(), rootBlk, 0); err != nil {
+	if err := bt.initMetaPage(metaSlot.Page(), rootBlk, 0); err != nil {
 		metaSlot.Unlock()
 		pool.Unpin(rootSlot)
 		pool.Unpin(metaSlot)
@@ -2174,26 +2185,14 @@ func (bt *BTree) unpinW(s *storage.Slot) {
 // opening the tree. See ParseOpaque for the single-source-of-truth rationale.
 func ParseMeta(p storage.Page) PGBTMetaPage { return ReadPGMetaPage(p) }
 
-// initMetaPage builds block 0 from scratch: upstream's _bt_initmetapage with
-// the one goopg-specific decision baked in, namely allequalimage.
-//
-// goopg deduplicates unconditionally at build time (deduplicateToRawItems in
-// bulkload.go) and on insert, so the metapage MUST advertise allequalimage —
-// upstream's amcheck errors with "index %s has posting list tuples but
-// metapage indicates !allequalimage" otherwise, and a real PG would refuse to
-// add to an existing posting list. The faithful computation is per-opclass
-// (_bt_allequalimage in nbtutils.c, opclass support function 4, false for e.g.
-// numeric and nondeterministic collations); goopg has no equalimage support
-// functions yet, so the flag is unconditional here and the per-opclass
-// computation is a deferral-ledger row (M0130-S11.3).
-func initMetaPage(p storage.Page, root storage.BlockNumber, level uint32) error {
-	return InitPGMetaPage(p, root, level, true /* allequalimage */)
+// initMetaPage is _bt_initmetapage. allequalimage is what _bt_allequalimage
+// answered when the index was made (Options.NoDedup); later opens read it here.
+func (bt *BTree) initMetaPage(p storage.Page, root storage.BlockNumber, level uint32) error {
+	return InitPGMetaPage(p, root, level, !bt.keyFmt.noDedup)
 }
 
-// markDirtyWithPageRecord routes metadata-page mutations through
-// MarkDirtyChangeRecord when a page-image WAL hook is available.
-// This keeps metapage/root-flag/root-create updates crash-safe once
-// MarkDirty returns to once-per-checkpoint FPI behaviour.
+// markDirtyWithPageRecord logs a metadata-page change (metapage, root flag,
+// root creation) as an image of the page.
 func (bt *BTree) markDirtyWithPageRecord(slot *storage.Slot, blk storage.BlockNumber) error {
 	if logPage := bt.pool.LogPageImage(); logPage != nil {
 		return bt.pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
@@ -2534,7 +2533,12 @@ func findChildBlock(f indexFormat, items []item, key []byte) storage.BlockNumber
 // child block to descend into for `key`, without decoding all items
 // first.  Replaces the pageItems + findChildBlock pair (which allocated
 // a slice of all items on every descent).  M0027-0001.
-func findChildBlockDirect(f indexFormat, p storage.Page, key []byte, nextKey bool) (storage.BlockNumber, error) {
+//
+// firstEqual takes the last item below key instead, for a scan that starts at
+// the first of the entries equal to key. Several items can equal it: the keys of
+// the blob format have no heap TID, so each page that a group of duplicates fills
+// has the same separator. In the tuple format the search key's TID is below all.
+func findChildBlockDirect(f indexFormat, p storage.Page, key []byte, nextKey, firstEqual bool) (storage.BlockNumber, error) {
 	count, err := PGDataItemCount(p)
 	if err != nil {
 		return 0, err
@@ -2578,6 +2582,9 @@ func findChildBlockDirect(f indexFormat, p storage.Page, key []byte, nextKey boo
 			// bound names (compareHigh), so an exclusive bound descends to
 			// the END of its equal-prefix group, not its start.
 			return f.compareHigh(k, key) > 0
+		}
+		if firstEqual {
+			return f.compare(k, key) >= 0
 		}
 		return f.compare(k, key) > 0
 	})
@@ -2666,7 +2673,8 @@ func (bt *BTree) descendToLowerBound(lo []byte, loExclusive bool) (storage.Block
 
 // stopAboveLeaf returns the leaf a level-1 page's downlink names without
 // pinning it; the caller owns the leaf-level steps (see descendToLowerBound).
-// A root that is itself a leaf is still visited and returned.
+// A root that is itself a leaf is still visited and returned. Only a scan needs
+// no path.
 func (bt *BTree) descendMode(key []byte, forUpdate, nextKey, needPath, stopAboveLeaf bool) (leafBlk storage.BlockNumber, path []storage.BlockNumber, err error) {
 	cur, rootLevel, fromCache := bt.cachedRoot()
 	if !fromCache {
@@ -2753,7 +2761,7 @@ func (bt *BTree) descendMode(key []byte, forUpdate, nextKey, needPath, stopAbove
 
 		// Binary-search the internal page directly, without decoding
 		// all items (avoids allocation & linear decode — M0027-0001).
-		child, err := findChildBlockDirect(bt.format(), slot.Page(), key, nextKey)
+		child, err := findChildBlockDirect(bt.format(), slot.Page(), key, nextKey, !needPath)
 		bt.unpinR(slot)
 		if err != nil {
 			return 0, nil, fmt.Errorf("%w (blk=%d rel=%+v)", err, cur, bt.rel)
@@ -2890,20 +2898,28 @@ func (bt *BTree) tryInsertNoSplit(it item) error {
 		return errNeedsSplit
 	}
 
-	lineIdx, err := bt.insertItemSortedVerified("tryInsertNoSplit", leafBlk, slot.Page(), it)
+	at, err := bt.insertItemSortedVerified("tryInsertNoSplit", leafBlk, slot.Page(), it)
 	if err != nil {
 		return errNeedsSplit
 	}
-	bt.traceInsert(leafBlk, lineIdx, it)
-	if logIns := bt.pool.LogBtreeInsert(); logIns != nil {
-		itemBytes := bt.format().marshal(it)
-		offnum := pgPhysOffnum(slot.Page(), lineIdx)
-		return bt.pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-			return logIns(bt.rel, leafBlk, offnum, itemBytes)
-		})
+	return bt.logInsert(slot, leafBlk, at, it)
+}
+
+// logInsert marks the page changed by insertItemSorted and writes the record of
+// the insertion. Without a WAL hook (test helpers) the page is only marked.
+func (bt *BTree) logInsert(slot *storage.Slot, blk storage.BlockNumber, at insertedAt, it item) error {
+	bt.traceInsert(blk, at.slotOfTID(), it)
+	logIns := bt.pool.LogBtreeInsert()
+	if logIns == nil {
+		bt.pool.MarkDirty(slot)
+		return nil
 	}
-	bt.pool.MarkDirty(slot)
-	return nil
+	// The item as it was before a posting list split: redo repeats the split.
+	itemBytes := bt.format().marshal(it)
+	offnum := pgPhysOffnum(slot.Page(), at.lineIdx)
+	return bt.pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logIns(bt.rel, blk, offnum, at.postingOff, itemBytes, image)
+	})
 }
 
 // insertIntoBlock inserts `it` into the page at blk. If the page
@@ -3012,40 +3028,25 @@ func (bt *BTree) insertIntoBlock(blk storage.BlockNumber, path []storage.BlockNu
 	}
 
 	if bt.format().pageHasSpaceFor(slot.Page(), it) {
-		lineIdx, err := bt.insertItemSortedVerified("insertIntoBlock-nosplit", blk, slot.Page(), it)
+		at, err := bt.insertItemSortedVerified("insertIntoBlock-nosplit", blk, slot.Page(), it)
 		if err != nil {
 			// pageHasSpaceFor and PageInsertItemRawAt disagreed
-			// (root-0040). Fall through to the split path instead
+			// (root-0040), or the page has to be rewritten
+			// (errPostingNeedsRewrite). Fall through to the split path instead
 			// of panicking — the space budget is restated from a
 			// single source (itemEncodedSize), but a residual
 			// disagreement must not strand the latch.
 		} else {
-			bt.traceInsert(blk, lineIdx, it)
 			if childBlk != storage.InvalidBlockNumber && !op.IsLeaf() {
 				// A downlink into an internal page finishes the child's
 				// split: clear its flag in the same record
 				// (_bt_insertonpg, XLOG_BTREE_INSERT_UPPER).
-				derr := bt.insertUpperFinishChild(slot, blk, lineIdx, it, childBlk, child.take())
+				bt.traceInsert(blk, at.lineIdx, it)
+				derr := bt.insertUpperFinishChild(slot, blk, at.lineIdx, it, childBlk, child.take())
 				held.release()
 				return derr
 			}
-			// Logical-record path (M0002 redo-records): if the pool
-			// has a btree-insert hook configured, emit a small
-			// change record on subsequent dirties of this page in
-			// the same checkpoint epoch instead of a full FPI. The
-			// first dirty in an epoch still emits the FPI baseline.
-			// Falls back to plain MarkDirty when the hook isn't
-			// wired (test helpers, pre-runtime callers).
-			var derr error
-			if logIns := bt.pool.LogBtreeInsert(); logIns != nil {
-				itemBytes := bt.format().marshal(it)
-				offnum := pgPhysOffnum(slot.Page(), lineIdx)
-				derr = bt.pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-					return logIns(bt.rel, blk, offnum, itemBytes)
-				})
-			} else {
-				bt.pool.MarkDirty(slot)
-			}
+			derr := bt.logInsert(slot, blk, at, it)
 			held.release()
 			return derr
 		}
@@ -3152,8 +3153,8 @@ func (bt *BTree) insertIntoBlock(blk storage.BlockNumber, path []storage.BlockNu
 			// deletion — items merged into posting tuples, so no set of
 			// deleted offset numbers describes it. Pass none and let the
 			// encoder log the page as a full-page image.
-			if err := bt.pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-				return logVac(bt.rel, blk, nil, slot.Page(), nil, nil)
+			if err := bt.pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+				return logVac(bt.rel, blk, nil, slot.Page(), nil, nil, image)
 			}); err != nil {
 				held.release()
 				return err
@@ -3465,7 +3466,14 @@ func (bt *BTree) insertIntoBlock(blk storage.BlockNumber, path []storage.BlockNu
 		if sibSlot != nil {
 			sibPage = sibSlot.Page()
 		}
-		lsn, lerr := bt.logSplit(bt.rel, blk, rightBlk, prePage, slot.Page(), rightSlot.Page(), newItemRaw, sibBlk, sibPage, childBlk)
+		// Redo rebuilds only the right page from the record alone. The left
+		// page is described by the change, the sibling and the child by a bare
+		// block reference, so on their first change since the checkpoint the
+		// record carries their images (_bt_split registers them STANDARD).
+		lerr := bt.pool.LogChange(func(images []storage.Page) (storage.LSN, error) {
+			return bt.logSplit(bt.rel, blk, rightBlk, prePage, slot.Page(), rightSlot.Page(), newItemRaw, sibBlk, sibPage, childBlk, images...)
+		}, storage.ChangeBlock{Slot: slot}, storage.ChangeBlock{Slot: rightSlot, WillInit: true},
+			storage.ChangeBlock{Slot: sibSlot}, storage.ChangeBlock{Slot: childSlot})
 		if lerr != nil {
 			if childSlot != nil {
 				bt.unpinW(childSlot)
@@ -3477,34 +3485,6 @@ func (bt *BTree) insertIntoBlock(blk storage.BlockNumber, path []storage.BlockNu
 			bt.pool.Unpin(rightSlot)
 			held.release()
 			return fmt.Errorf("btree: log split: %w", lerr)
-		}
-		// M0131-S26b: which stamp is legal per page depends on what the
-		// record carries FOR THAT PAGE. MarkDirtyWithLSNLocked advances the
-		// slot's native-image watermark, i.e. asserts that an image of the
-		// page exists in WAL at this LSN, which suppresses its first-touch
-		// FPI for the rest of the checkpoint epoch. That holds for the RIGHT
-		// page (registered WILL_INIT with the full item list: redo rebuilds
-		// it wholesale from the record, so a torn on-disk copy is irrelevant)
-		// and for the LEFT page only in the image form. The sibling (block 2)
-		// and the incomplete-split child (block 3) are registered as bare
-		// block references — no image, no data, redo re-derives their one
-		// mutation from the page it finds — exactly like upstream's ordinary
-		// buffer registration, which takes an FPI when it is the first
-		// modification since the checkpoint. Those pages therefore still owe
-		// their first-touch image: MarkDirtyCoveredByRecordLocked emits it
-		// when needed, raises pd_lsn to the record, and leaves the watermark
-		// to maybeEmitFPI.
-		if _, incremental := SplitLeftIsIncremental(prePage, slot.Page(), rightSlot.Page(), newItemRaw, op.Level, rightBlk); incremental {
-			bt.pool.MarkDirtyCoveredByRecordLocked(slot, lsn)
-		} else {
-			bt.pool.MarkDirtyWithLSNLocked(slot, lsn)
-		}
-		bt.pool.MarkDirtyWithLSNLocked(rightSlot, lsn)
-		if sibSlot != nil {
-			bt.pool.MarkDirtyCoveredByRecordLocked(sibSlot, lsn)
-		}
-		if childSlot != nil {
-			bt.pool.MarkDirtyCoveredByRecordLocked(childSlot, lsn)
 		}
 	} else {
 		bt.pool.MarkDirty(slot)
@@ -3582,9 +3562,7 @@ func (bt *BTree) insertIntoBlock(blk storage.BlockNumber, path []storage.BlockNu
 //
 // childSlot is the child already latched by the caller (the split one level
 // down keeps it latched, child before parent, as PG does), or nil to latch it
-// here. It is released on return. Both pages are registered without an image, so each
-// still owes its first-touch full-page image: MarkDirtyCoveredByRecordLocked
-// emits it when needed and raises pd_lsn to the record.
+// here. It is released on return.
 func (bt *BTree) insertUpperFinishChild(parentSlot *storage.Slot, blk storage.BlockNumber, lineIdx int, it item, childBlk storage.BlockNumber, childSlot *storage.Slot) error {
 	if childSlot == nil {
 		var err error
@@ -3603,12 +3581,12 @@ func (bt *BTree) insertUpperFinishChild(parentSlot *storage.Slot, blk storage.Bl
 		bt.pool.MarkDirty(childSlot)
 		return nil
 	}
-	lsn, err := logUpper(bt.rel, blk, pgPhysOffnum(parentSlot.Page(), lineIdx), bt.format().marshal(it), childBlk)
+	err := bt.pool.LogChange(func(images []storage.Page) (storage.LSN, error) {
+		return logUpper(bt.rel, blk, pgPhysOffnum(parentSlot.Page(), lineIdx), bt.format().marshal(it), childBlk, images...)
+	}, storage.ChangeBlock{Slot: parentSlot}, storage.ChangeBlock{Slot: childSlot})
 	if err != nil {
 		return fmt.Errorf("btree: log internal insert: %w", err)
 	}
-	bt.pool.MarkDirtyCoveredByRecordLocked(parentSlot, lsn)
-	bt.pool.MarkDirtyCoveredByRecordLocked(childSlot, lsn)
 	return nil
 }
 
@@ -3880,8 +3858,7 @@ func (bt *BTree) createNewRoot(leftSlot *storage.Slot, leftBlk, rightBlk storage
 // a new root page with downlinks to leftBlk and rightBlk, the metapage pointed
 // at it, and leftSlot's INCOMPLETE_SPLIT cleared, all under one
 // XLOG_BTREE_NEWROOT record (block 0 the root, block 1 the left half, block 2
-// the metapage). The left half is registered without an image, so it still
-// owes its first-touch full-page image (MarkDirtyCoveredByRecordLocked).
+// the metapage).
 func (bt *BTree) newRootLocked(leftSlot *storage.Slot, leftBlk, rightBlk storage.BlockNumber, rightKey []byte, level uint32) error {
 	meta, err := bt.readMeta()
 	if err != nil {
@@ -3931,14 +3908,10 @@ func (bt *BTree) newRootLocked(leftSlot *storage.Slot, leftBlk, rightBlk storage
 	m.FastRoot = rootBlk
 	m.FastLevel = level
 	WritePGMetaPage(metaSlot.Page(), m)
-	lsn, err := emitter(bt.rel, rootBlk, rootSlot.Page(), leftBlk, MetaBlock, metaSlot.Page())
-	if err != nil {
-		return err
-	}
-	bt.pool.MarkDirtyWithLSNLocked(rootSlot, lsn)
-	bt.pool.MarkDirtyWithLSNLocked(metaSlot, lsn)
-	bt.pool.MarkDirtyCoveredByRecordLocked(leftSlot, lsn)
-	return nil
+	return bt.pool.LogChange(func(images []storage.Page) (storage.LSN, error) {
+		return emitter(bt.rel, rootBlk, rootSlot.Page(), leftBlk, MetaBlock, metaSlot.Page(), images...)
+	}, storage.ChangeBlock{Slot: rootSlot, WillInit: true}, storage.ChangeBlock{Slot: leftSlot},
+		storage.ChangeBlock{Slot: metaSlot, WillInit: true})
 }
 
 // itemEncodedSize / pageHasSpaceFor moved onto indexFormat in M0130-S11.4
@@ -3958,12 +3931,14 @@ func (bt *BTree) newRootLocked(leftSlot *storage.Slot, leftBlk, rightBlk storage
 // hotspot per the M0055 baseline pprof (analysis/btree-baseline-
 // 2026-05-06.md) — this rewrite eliminates the O(n) re-encode.
 //
-// Returns the 0-based line-pointer index (used by BTree.traceInsert) and
-// any error from PageInsertItemRawAt. Callers that have pre-verified space
+// A heap TID inside the TIDs of a posting list with the same key splits that
+// list (_bt_swap_posting): it takes the new TID, and the new item its last one.
+//
+// Returns where the item went and any error from PageInsertItemRawAt. Callers that have pre-verified space
 // via pageHasSpaceFor should use mustInsertItemSorted; callers on the
 // no-split fast path should route storage.ErrNoSpaceInPage to the split
 // path instead of panicking (root-0040).
-func insertItemSorted(f indexFormat, p storage.Page, it item) (int, error) {
+func insertItemSorted(f indexFormat, p storage.Page, it item) (insertedAt, error) {
 	count, err := PGDataItemCount(p)
 	if err != nil {
 		panic(err)
@@ -3992,10 +3967,90 @@ func insertItemSorted(f indexFormat, p storage.Page, it item) (int, error) {
 	raw := f.marshal(it)
 	// PageInsertItemRawAt is 1-based, line-pointer index lo is
 	// 0-based; convert.
-	if _, err := pgInsertItemRawAt(p, uint16(lo+1), raw); err != nil {
-		return 0, err
+	at := insertedAt{lineIdx: lo}
+	var nposting []byte
+	if lo > 0 && f.tupleKeys() && !it.pivot {
+		var err error
+		if nposting, raw, at.postingOff, err = f.splitPostingBefore(p, lo, it, raw); err != nil {
+			return insertedAt{}, err
+		}
 	}
-	return lo, nil
+	if _, err := pgInsertItemRawAt(p, uint16(lo+1), raw); err != nil {
+		return insertedAt{}, err
+	}
+	if nposting != nil {
+		if err := pgReplaceItemRaw(p, uint16(lo), nposting); err != nil {
+			panic(err) // it has the size of the list it replaces
+		}
+	}
+	return at, nil
+}
+
+// insertedAt says where insertItemSorted put an item: its 0-based line pointer,
+// and the offset in the posting list before it that the item split, or 0
+// (insertstate.postingoff).
+type insertedAt struct {
+	lineIdx    int
+	postingOff uint16
+}
+
+// slotOfTID is the line pointer that has the heap TID of the item now.
+func (at insertedAt) slotOfTID() int {
+	if at.postingOff != 0 {
+		return at.lineIdx - 1
+	}
+	return at.lineIdx
+}
+
+// errPostingNeedsRewrite says that the posting list the new item belongs in
+// cannot be split where it is. The page is rewritten without its dead items then.
+var errPostingNeedsRewrite = errors.New("btree: posting list cannot be split in place")
+
+// splitPostingBefore splits the posting list at line pointer lo-1 if the heap TID
+// of the new item belongs inside it (_bt_binsrch_posting). It returns the list that
+// replaces it, or nil, the item to insert at lo, and the offset of the split.
+func (f indexFormat) splitPostingBefore(p storage.Page, lo int, it item, raw []byte) ([]byte, []byte, uint16, error) {
+	prev, err := pgGetItemRawAllowDeadNoCopy(p, uint16(lo))
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if !isPostingRaw(prev) {
+		return nil, raw, 0, nil
+	}
+	off, found, err := PostingListOffset(prev, it.ptr)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if off == 0 && !found {
+		return nil, raw, 0, nil
+	}
+	key, _, err := f.parsePostingRaw(prev)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if f.compareKeyAttrs(key, it.key) != 0 {
+		return nil, raw, 0, nil
+	}
+	// A dead list is deleted first (postingoff -1), and one with this TID or another
+	// image of the key is no list the item can be in.
+	if dead, err := pgItemIsDead(p, uint16(lo)); err != nil {
+		return nil, nil, 0, err
+	} else if dead || found || !samePostingKey(key, raw) {
+		return nil, nil, 0, errPostingNeedsRewrite
+	}
+	nposting, raw, err := SwapPosting(raw, prev, off)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return nposting, raw, uint16(off), nil
+}
+
+// samePostingKey compares the attributes of two leaf tuples byte by byte. The key
+// of a posting list is padded.
+func samePostingKey(posting, plain []byte) bool {
+	return len(posting) == MaxAlign(len(plain)) &&
+		bytes.Equal(posting[SizeOfIndexTupleData:len(plain)], plain[SizeOfIndexTupleData:]) &&
+		(pgTInfo(posting)^pgTInfo(plain))&^IndexSizeMask == 0
 }
 
 // refillDeduplicated writes `items` — sorted, and in the EXPANDED one-entry-
@@ -4043,7 +4098,7 @@ func mustInsertItemSorted(f indexFormat, p storage.Page, it item) int {
 	if err != nil {
 		panic(err)
 	}
-	return idx
+	return idx.lineIdx
 }
 
 // tryInsertOnCachedRightmost (M0055-0002-followup-rightmost-cache)
@@ -4114,24 +4169,14 @@ func (bt *BTree) tryInsertOnCachedRightmost(blk storage.BlockNumber, it item) (b
 		bt.unpinW(slot)
 		return false, nil
 	}
-	lineIdx, err := bt.insertItemSortedVerified("tryInsertOnCachedRightmost", blk, slot.Page(), it)
+	at, err := bt.insertItemSortedVerified("tryInsertOnCachedRightmost", blk, slot.Page(), it)
 	if err != nil {
 		bt.unpinW(slot)
 		return false, nil
 	}
-	bt.traceInsert(blk, lineIdx, it)
-	if logIns := bt.pool.LogBtreeInsert(); logIns != nil {
-		itemBytes := bt.format().marshal(it)
-		offnum := pgPhysOffnum(slot.Page(), lineIdx)
-		err := bt.pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-			return logIns(bt.rel, blk, offnum, itemBytes)
-		})
-		bt.unpinW(slot)
-		return true, err
-	}
-	bt.pool.MarkDirty(slot)
+	err = bt.logInsert(slot, blk, at, it)
 	bt.unpinW(slot)
-	return true, nil
+	return true, err
 }
 
 // dedupConsolidate (M0055-0003 Phase B) walks a sorted item list
@@ -4704,6 +4749,16 @@ type ScanPos struct {
 	PageLSN storage.LSN
 }
 
+// CountSearches lets the scans of this handle add their descents to n, as _bt_first
+// does to IndexScanInstrumentation.nsearches.
+func (bt *BTree) CountSearches(n *int64) { bt.searches = n }
+
+func (bt *BTree) countSearch() {
+	if bt.searches != nil {
+		*bt.searches++
+	}
+}
+
 // RangeScanWithPos is RangeScan carrying a ScanPos per callback (C3-S2,
 // additive — the plain RangeScan signature and its callers are untouched;
 // both share one implementation).
@@ -4751,28 +4806,7 @@ func (bt *BTree) RangeScan(lo, hi []byte, fn func(key []byte, ptr storage.ItemPo
 // reached via descendToLeaf (which already handles right-link
 // recovery); subsequent leaves are walked rightward via op.Next.
 func (bt *BTree) rangeScanPos(lo, hi []byte, loExclusive, hiExclusive bool, fn func(key []byte, ptr storage.ItemPointer, pos ScanPos) (bool, error)) error {
-	return bt.rangeScanPosLeaf(lo, hi, loExclusive, hiExclusive, nil, fn)
-}
-
-// RangeScanWithPosLeafFilter is RangeScanWithPos with a per-LEAF admission
-// test. When leafFilter is non-nil it is consulted once per leaf page, before
-// any entry on that page is parsed, and a false answer skips the page whole.
-//
-// It exists for the parallel index-only scan (M0134-0189), where every worker
-// walks the same leaf chain and must process a disjoint share of it. Filtering
-// per ENTRY instead — the obvious shape, and the one measured first — leaves
-// each worker parsing all 800k entries of TPC-H's partsupp_pk and made the
-// parallel scan SLOWER than the serial one (1.6s -> 4.5s): skipped work has to
-// be skipped before it is done, not after. With the page-level test a worker
-// still pins every leaf (cheap, buffer-cached) but parses only its own.
-//
-// leafFilter must be a pure function of the block number: it is called once per
-// leaf per scan, and the scan does not revisit a page it declined.
-func (bt *BTree) RangeScanWithPosLeafFilter(lo, hi []byte, loExclusive, hiExclusive bool, leafFilter func(storage.BlockNumber) bool, fn func(key []byte, ptr storage.ItemPointer, pos ScanPos) (bool, error)) error {
-	return bt.rangeScanPosLeaf(lo, hi, loExclusive, hiExclusive, leafFilter, fn)
-}
-
-func (bt *BTree) rangeScanPosLeaf(lo, hi []byte, loExclusive, hiExclusive bool, leafFilter func(storage.BlockNumber) bool, fn func(key []byte, ptr storage.ItemPointer, pos ScanPos) (bool, error)) error {
+	bt.countSearch()
 	cur, err := bt.descendToLowerBound(lo, loExclusive)
 	if err != nil {
 		return err
@@ -4803,15 +4837,6 @@ func (bt *BTree) rangeScanPosLeaf(lo, hi []byte, loExclusive, hiExclusive bool, 
 			cur = next
 			continue
 		}
-		// Per-leaf admission (M0134-0189). AFTER the high-key recovery skip so
-		// a declined page is one this scan would really have read, and BEFORE
-		// PGDataItemCount so declining costs the pin and nothing else.
-		if leafFilter != nil && !leafFilter(cur) {
-			next := op.Next
-			bt.unpinR(slot)
-			cur = next
-			continue
-		}
 		// M0091-0002: parse + invoke fn WHILE the pin is held.
 		// Pre-fix this loop copied every slot's raw bytes to a
 		// per-slot []byte ("append([]byte(nil), r...)") so the
@@ -4834,10 +4859,23 @@ func (bt *BTree) rangeScanPosLeaf(lo, hi []byte, loExclusive, hiExclusive bool, 
 	return nil
 }
 
+// RangeScanShared is RangeScanWithPos for a participant of a parallel scan: it
+// reads the pages that it gets from shared. A nil shared is no parallel scan.
+func (bt *BTree) RangeScanShared(lo, hi []byte, loExclusive, hiExclusive bool, shared *ParallelScan, fn func(key []byte, ptr storage.ItemPointer, pos ScanPos) (bool, error)) error {
+	if shared == nil {
+		return bt.rangeScanPos(lo, hi, loExclusive, hiExclusive, fn)
+	}
+	c, err := bt.NewScanCursor(lo, hi, loExclusive, hiExclusive, shared)
+	for more := err == nil; more; {
+		more, err = c.Next(fn)
+	}
+	return err
+}
+
 // scanLeafItems invokes fn for every in-range entry on the already-pinned
 // leaf `slot` (physical block `cur`), in leaf order, applying the lo/hi
 // bounds with the rules the range scans document above. Shared by the
-// eager rangeScanPosLeaf walk and the resumable ScanCursor (M0142-0005b)
+// eager rangeScanPos walk and the resumable ScanCursor (M0142-0005b)
 // so both apply byte-identical bound semantics. The fn contract is the
 // RangeScan one: `key` aliases the still-pinned page and must not be
 // retained, fn must not re-enter this btree.
@@ -5050,7 +5088,7 @@ func (bt *BTree) leafScanStart(p storage.Page, count int, lo []byte, loExclusive
 }
 
 // ScanCursor is a resumable, leaf-grain range scan (M0142-0005b): where
-// RangeScanWithPosLeafFilter walks the entire matching leaf chain inside
+// RangeScanWithPos walks the entire matching leaf chain inside
 // one call, a cursor delivers one leaf page's in-range entries per Next
 // call, so a consumer that stops early never pays to walk leaves it never
 // needed — the laziness PG's index_getnext_tid gives nodeIndexscan.c
@@ -5067,8 +5105,11 @@ type ScanCursor struct {
 	// scan) for the per-item bound checks on every leaf.
 	lo, hi                   []byte
 	loExclusive, hiExclusive bool
-	leafFilter               func(storage.BlockNumber) bool
 	next                     storage.BlockNumber // InvalidBlockNumber once exhausted
+	read                     storage.BlockNumber // the leaf read last, 0 = none
+	// shared has the position instead of next if this is a participant of a
+	// parallel scan.
+	shared *ParallelScan
 	// page is the leaf Next is walking, set only while fn runs (LeafLastKey).
 	page storage.Page
 	// skip is the within-page jump fn requested (SkipTo); 0 = none.
@@ -5133,12 +5174,12 @@ func (c *ScanCursor) LeafKeyAt(slot uint16) (key []byte, ok bool) {
 }
 
 // NewScanCursor descends once to the leaf that could contain lo — the
-// same descent rangeScanPosLeaf performs — and returns a cursor ready to
+// same descent rangeScanPos performs — and returns a cursor ready to
 // walk rightward from it. A nil lo means "scan from the leftmost leaf",
 // matching the eager scans.
-func (bt *BTree) NewScanCursor(lo, hi []byte, loExclusive, hiExclusive bool, leafFilter func(storage.BlockNumber) bool) (*ScanCursor, error) {
+func (bt *BTree) NewScanCursor(lo, hi []byte, loExclusive, hiExclusive bool, shared *ParallelScan) (*ScanCursor, error) {
 	c := &ScanCursor{}
-	if err := bt.ResetScanCursor(c, lo, hi, loExclusive, hiExclusive, leafFilter); err != nil {
+	if err := bt.ResetScanCursor(c, lo, hi, loExclusive, hiExclusive, shared); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -5152,10 +5193,14 @@ func (bt *BTree) NewScanCursor(lo, hi []byte, loExclusive, hiExclusive bool, lea
 // descent was over half of Q72's per-run allocation (M0122-0012 slice 77).
 // c must not be in use: a Next call on it has returned. On an error c is left
 // unchanged.
-func (bt *BTree) ResetScanCursor(c *ScanCursor, lo, hi []byte, loExclusive, hiExclusive bool, leafFilter func(storage.BlockNumber) bool) error {
-	cur, err := bt.descendToLowerBound(lo, loExclusive)
-	if err != nil {
-		return err
+func (bt *BTree) ResetScanCursor(c *ScanCursor, lo, hi []byte, loExclusive, hiExclusive bool, shared *ParallelScan) error {
+	cur := storage.InvalidBlockNumber
+	if shared == nil { // else the first participant descends (seize)
+		bt.countSearch()
+		var err error
+		if cur, err = bt.descendToLowerBound(lo, loExclusive); err != nil {
+			return err
+		}
 	}
 	*c = ScanCursor{
 		bt:          bt,
@@ -5163,18 +5208,68 @@ func (bt *BTree) ResetScanCursor(c *ScanCursor, lo, hi []byte, loExclusive, hiEx
 		hi:          hi,
 		loExclusive: loExclusive,
 		hiExclusive: hiExclusive,
-		leafFilter:  leafFilter,
+		shared:      shared,
 		next:        cur,
 	}
 	return nil
 }
 
-// Next reads exactly one admitted leaf page: every in-range entry on it
+// NextWindow aims c at another range, as ResetScanCursor does, but goes on with the
+// leaf that c read last if the range begins on it: _bt_advance_array_keys starts a new
+// primitive scan only if the next array key is not on the current page.
+func (bt *BTree) NextWindow(c *ScanCursor, lo, hi []byte, loExclusive, hiExclusive bool, shared *ParallelScan) error {
+	stays := false
+	if c.bt == bt && shared == nil && c.shared == nil {
+		var err error
+		if stays, err = bt.beginsOn(c.read, lo, loExclusive); err != nil {
+			return err
+		}
+	}
+	if !stays {
+		return bt.ResetScanCursor(c, lo, hi, loExclusive, hiExclusive, shared)
+	}
+	*c = ScanCursor{bt: bt, lo: lo, hi: hi, loExclusive: loExclusive, hiExclusive: hiExclusive, next: c.read, read: c.read}
+	return nil
+}
+
+// beginsOn says that the first entry from lo on, if there is one, is on the leaf blk
+// or on a page split off it since: an entry before lo is there, and lo is not behind
+// the high key.
+func (bt *BTree) beginsOn(blk storage.BlockNumber, lo []byte, loExclusive bool) (bool, error) {
+	if blk == 0 || lo == nil {
+		return false, nil
+	}
+	slot, err := bt.pinR(blk)
+	if err != nil {
+		return false, err
+	}
+	defer bt.unpinR(slot)
+	op := readOpaque(slot.Page())
+	if op.isUnlinked() || !op.IsLeaf() || lowerBoundPastPage(bt.format(), slot.Page(), lo, loExclusive) {
+		return false, nil
+	}
+	c := ScanCursor{bt: bt, page: slot.Page()}
+	first, ok := c.LeafKeyAt(1)
+	return ok && bt.CompareLowBound(first, lo) < 0, nil
+}
+
+// ScanWindow is RangeScanShared for the next of several ranges.
+func (bt *BTree) ScanWindow(c *ScanCursor, lo, hi []byte, loExclusive, hiExclusive bool, shared *ParallelScan, fn func(key []byte, ptr storage.ItemPointer, pos ScanPos) (bool, error)) error {
+	if err := bt.NextWindow(c, lo, hi, loExclusive, hiExclusive, shared); err != nil {
+		return err
+	}
+	for {
+		if ok, err := c.Next(fn); err != nil || !ok {
+			return err
+		}
+	}
+}
+
+// Next reads exactly one leaf page: every in-range entry on it
 // is delivered to fn in leaf order under the same bound rules and the
 // same fn contract as RangeScanWithPos (the key argument aliases the
-// pinned page; do not retain it). Leaves declined by leafFilter — and the
-// descendToLeaf high-key recovery skips — are walked internally, so one
-// call can legitimately run fn zero times.
+// pinned page; do not retain it). The descendToLeaf high-key recovery skips are
+// walked internally, so one call can legitimately run fn zero times.
 //
 // Next returns ok=true when it processed a leaf (entries delivered or
 // not) and ok=false once the leaf chain is exhausted. If fn returns
@@ -5183,6 +5278,9 @@ func (bt *BTree) ResetScanCursor(c *ScanCursor, lo, hi []byte, loExclusive, hiEx
 // leaf grain is what keeps the split/correctness envelope identical to
 // the eager walk's.
 func (c *ScanCursor) Next(fn func(key []byte, ptr storage.ItemPointer, pos ScanPos) (bool, error)) (bool, error) {
+	if c.shared != nil {
+		return c.nextShared(fn)
+	}
 	for c.next != storage.InvalidBlockNumber {
 		cur := c.next
 		slot, err := c.bt.pinR(cur)
@@ -5205,12 +5303,8 @@ func (c *ScanCursor) Next(fn func(key []byte, ptr storage.ItemPointer, pos ScanP
 			c.bt.unpinR(slot)
 			continue
 		}
-		if c.leafFilter != nil && !c.leafFilter(cur) {
-			c.next = op.Next
-			c.bt.unpinR(slot)
-			continue
-		}
 		nextBlk := op.Next
+		c.read = cur
 		c.page = slot.Page()
 		c.skip = 0
 		stop, ferr := c.bt.scanLeafItems(slot, cur, c.lo, c.hi, c.loExclusive, c.hiExclusive, &c.skip, fn)

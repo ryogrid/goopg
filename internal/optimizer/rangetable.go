@@ -58,8 +58,7 @@ package optimizer
 //   - `lay` is composed structurally — the join arm concatenates its children's
 //     layouts — while `n.Output()` is whatever schema the built node actually
 //     carries, and a `*Join`'s schema is a CACHED field that a later pass can
-//     leave stale (`reresolveJoinByName` refreshes it for exactly that reason,
-//     and deliberately does not for SEMI/ANTI);
+//     leave stale;
 //   - the narrowing arms (`narrowBuildInput`, `narrowMergeInput`,
 //     `IndexOnlyCovered`) rewrite node and layout in tandem, and "in tandem" is
 //     an invariant, not a fact;
@@ -69,8 +68,7 @@ package optimizer
 //
 // # Abstention discipline
 //
-// Transcribed from `assertSearchedTreeNeedsNoReconcile` (searchedtree.go),
-// which is the model: a check that agrees where it can see and says nothing
+// A check that agrees where it can see and says nothing
 // where it cannot is worth more than one that guesses. This one abstains on
 //
 //   - an empty `Name` on either side — plan.go:429 calls Name "for diagnostics"
@@ -148,6 +146,11 @@ func rangeTableFromPath(p *Path) boundaryRangeTable {
 				rt.cols[coord] = col
 			}
 		}
+		if p.Rel != nil && p.Rel.baseLeaf != nil {
+			// The scans of this relation. Those of the members of an appendrel
+			// count their columns from another start.
+			return
+		}
 		for _, c := range p.Children {
 			walk(c)
 		}
@@ -170,9 +173,7 @@ func sameBoundaryColumn(a, b SchemaColumn) bool {
 // is the column the range table says belongs at the binding coordinate the
 // layout assigns it.
 //
-// It runs on the join tree the arms built, BELOW the boundary `Project` — the
-// same scoping as `assertSearchedTreeNeedsNoReconcile`, and for the same
-// reason: the Project's target list is the coordinate map itself, not a
+// It runs on the join tree the arms built, BELOW the boundary `Project`: the Project's target list is the coordinate map itself, not a
 // reference into it, so an assertion about references should not be asked
 // about it.
 //

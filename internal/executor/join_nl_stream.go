@@ -143,8 +143,24 @@ type nlJoinStream struct {
 // the general join path (which is what lockRowsOp sits above) and off for the
 // keyless semi/anti path, matching which of the two old drains captured TIDs.
 func (o *joinOp) openNestedLoop(ctx *Context, captureCTID bool) error {
+	var scanLeaf currentTIDProvider
+	if captureCTID {
+		// The ctid side-channel is an optimisation for LockRows;
+		// if an unrecognised operator sits between the join and its
+		// scan leaf, skip the capture rather than failing the join.
+		// LockRows will diagnose the unsupported shape through its
+		// own findScanLeaf walker at Open time.
+		if sl, err := findScanLeaf(o.left); err == nil {
+			scanLeaf = sl
+		}
+	}
 	if err := o.left.Open(ctx); err != nil {
 		return err
+	}
+	// RIGHT and FULL need the rows in the same order in every pass.
+	runsAgain := rescansItself(o.right) && o.plan.Type != optimizer.JoinTypeRight && o.plan.Type != optimizer.JoinTypeFull
+	if runsAgain {
+		borrowForeignRows(o.right)
 	}
 	if err := o.right.Open(ctx); err != nil {
 		_ = o.left.Close()
@@ -186,6 +202,8 @@ func (o *joinOp) openNestedLoop(ctx *Context, captureCTID bool) error {
 		// store_sales (M0146-0010b, design doc m0146-0010-materialize-node.md
 		// §7).
 		inner = rs
+	} else if runsAgain {
+		inner = &rescanByReexec{op: o.right, ctx: ctx, reopen: true}
 	} else if nlBareReexec {
 		// The strict bare-inner arm: no Materialize node means PG's cost
 		// model priced (and chose) a rescan that RE-EXECUTES the inner —
@@ -209,24 +227,13 @@ func (o *joinOp) openNestedLoop(ctx *Context, captureCTID bool) error {
 		o:         o,
 		inner:     inner,
 		mat:       mat,
+		scanLeaf:  scanLeaf,
 		lw:        len(o.left.Schema()),
 		rw:        len(o.right.Schema()),
 		semiAnti:  o.plan.Type == optimizer.JoinTypeSemi || o.plan.Type == optimizer.JoinTypeAnti,
 		anti:      o.plan.Type == optimizer.JoinTypeAnti,
 		fillOuter: o.plan.Type == optimizer.JoinTypeLeft || o.plan.Type == optimizer.JoinTypeFull,
 		fillInner: o.plan.Type == optimizer.JoinTypeRight || o.plan.Type == optimizer.JoinTypeFull,
-	}
-	if captureCTID {
-		// The ctid side-channel is an optimisation for LockRows;
-		// if an unrecognised operator sits between the join and its
-		// scan leaf, skip the capture rather than failing the join.
-		// LockRows will diagnose the unsupported shape through its
-		// own findScanLeaf walker at Open time.
-		if sl, err := findScanLeaf(o.left); err == nil {
-			m.scanLeaf = sl
-			// The capture reads sl.currentTID after each outer row.
-			disableFilterReadAhead(o.left)
-		}
 	}
 	m.armOuterDefer()
 	o.nlStream = m
@@ -488,6 +495,14 @@ func (m *nlJoinStream) stepInner() (Row, bool, error) {
 		return nil, false, nil
 	}
 	m.outerMatched = true
+	if m.o.plan.NoMatch {
+		if m.fillInner {
+			m.markInner(j)
+		} else {
+			m.phase = nlPhaseOuter
+		}
+		return nil, false, nil
+	}
 	if !m.semiAnti {
 		// C38: the pair is used beyond the predicate.
 		if err := m.finishOuterRow(); err != nil {
@@ -502,10 +517,20 @@ func (m *nlJoinStream) stepInner() (Row, bool, error) {
 		// S4a (D3.2): one qualifying inner tuple decides this outer tuple.
 		// Never emit the joined row (the join's schema is outer-only) and
 		// never scan further inner tuples.
+		if marks := m.o.plan.InnerMarks(); len(marks) > 0 && !m.anti {
+			if err := m.finishOuterRow(); err != nil {
+				return nil, false, err
+			}
+			m.phase = nlPhaseOuter
+			return rowWithMarks(m.outerRow, inner, marks), true, nil
+		}
 		return m.finishOuter()
 	}
 	if m.fillInner {
 		m.markInner(j)
+	}
+	if m.o.plan.InnerUnique {
+		m.phase = nlPhaseOuter // single_match
 	}
 	if m.o.nlEmitBorrowed {
 		// The lateral stream's sibling (stepInner): the consumer is done
@@ -564,13 +589,7 @@ func (m *nlJoinStream) stepSweep() (Row, bool, error) {
 		m.rw = len(inner)
 	}
 	m.ensurePads()
-	merged := concatRows(m.nullLeft, inner)
-	// M0097-0060: FULL JOIN USING coalescing. For an unmatched inner tuple the
-	// outer side is all NULL, so each USING column value is copied from the
-	// right position to the left one, making `SELECT *` see
-	// COALESCE(left.col, right.col) = right.col.
-	m.o.coalesceUsingRow(merged)
-	return merged, true, nil
+	return concatRows(m.nullLeft, inner), true, nil
 }
 
 // drainInner reads the inner side to completion. Only the sweep needs this:

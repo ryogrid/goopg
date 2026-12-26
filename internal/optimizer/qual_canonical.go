@@ -1,6 +1,10 @@
 package optimizer
 
-import "github.com/goopg/goopg/internal/parser"
+import (
+	"slices"
+
+	"github.com/goopg/goopg/internal/parser"
+)
 
 // PG's qual canonicalisation — `canonicalize_qual` / `find_duplicate_ors` /
 // `process_duplicate_ors` (postgres/src/backend/optimizer/prep/prepqual.c),
@@ -104,8 +108,7 @@ func canonicalizeQual(e parser.Expr) parser.Expr {
 //
 // The reference list is the SHORTEST arm's conjunct set — "obviously, any
 // subclause not in this clause isn't in all the clauses" — and an arm that is
-// not an AND at all is a one-element set, which necessarily wins as shortest
-// and short-circuits the scan.
+// not an AND at all is a one-element set, which necessarily wins as shortest.
 func processDuplicateOrs(branches []parser.Expr) parser.Expr {
 	if len(branches) == 0 {
 		return nil
@@ -115,44 +118,29 @@ func processDuplicateOrs(branches []parser.Expr) parser.Expr {
 	}
 
 	arms := make([][]parser.Expr, len(branches))
-	armKeys := make([]map[string]bool, len(branches))
-	reference := -1
+	reference := 0
 	for i, br := range branches {
 		arms[i] = flattenAndBranches(br)
-		armKeys[i] = make(map[string]bool, len(arms[i]))
-		for _, c := range arms[i] {
-			armKeys[i][strictParserExprKey(c)] = true
-		}
-		if len(arms[i]) == 1 {
-			// A non-AND arm: nothing outside it can be common, and upstream
-			// breaks out of the reference scan here for the same reason.
-			reference = i
-			break
-		}
-		if reference < 0 || len(arms[i]) < len(arms[reference]) {
+		if len(arms[i]) < len(arms[reference]) {
 			reference = i
 		}
+	}
+	member := func(list []parser.Expr, e parser.Expr) bool {
+		return slices.ContainsFunc(list, func(c parser.Expr) bool { return equalParserExprs(c, e) })
 	}
 
 	// Winners, in the reference arm's order (upstream builds the list the same
 	// way, and the order decides the rebuilt AND's shape). Duplicates within
 	// the reference arm are eliminated as `list_union` does upstream.
 	var winners []parser.Expr
-	seen := make(map[string]bool, len(arms[reference]))
 	for _, ref := range arms[reference] {
-		key := strictParserExprKey(ref)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
 		win := true
 		for i := range arms {
-			if !armKeys[i][key] {
-				win = false
+			if win = i == reference || member(arms[i], ref); !win {
 				break
 			}
 		}
-		if win {
+		if win && !member(winners, ref) {
 			winners = append(winners, ref)
 		}
 	}
@@ -167,16 +155,12 @@ func processDuplicateOrs(branches []parser.Expr) parser.Expr {
 	// is upstream's degenerate case — `(A ∧ B) ∨ A` is just `A` — and it
 	// discards the OR entirely rather than leaving an empty disjunct, which
 	// would be FALSE and would wrongly reject every row.
-	winnerKeys := make(map[string]bool, len(winners))
-	for _, w := range winners {
-		winnerKeys[strictParserExprKey(w)] = true
-	}
 	var neworlist []parser.Expr
 	degenerate := false
 	for i := range arms {
 		var rest []parser.Expr
 		for _, c := range arms[i] {
-			if !winnerKeys[strictParserExprKey(c)] {
+			if !member(winners, c) {
 				rest = append(rest, c)
 			}
 		}

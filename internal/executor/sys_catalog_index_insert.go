@@ -482,11 +482,18 @@ func insertCanonicalSysBtreeLeafInDB(ctx *Context, dbOid, indexOID uint32, index
 	// it (M0149-0015f, AI-20261209-094030-005).
 	var conv sysKeyConv
 	lay, ok := sysBtreeAttrLayouts(indexOID)
-	if ok && layoutHasName(lay) &&
-		sysBtreeUsesCstringKeys(ctx, rel, lay, rootBlk, level) {
-		if cs, ok := nameDataTupleToCstring(lay, indexTuple); ok {
-			indexTuple = cs
-			conv = cstringKeyConv(lay)
+	if ok && layoutHasName(lay) {
+		// An error must not read as "goopg's layout": the tuple would go into
+		// PostgreSQL's index in the wrong form.
+		cstr, err := sysBtreeUsesCstringKeys(ctx, rel, lay, rootBlk, level)
+		if err != nil {
+			return fmt.Errorf("key layout of sys btree %d: %w", indexOID, err)
+		}
+		if cstr {
+			if cs, ok := nameDataTupleToCstring(lay, indexTuple); ok {
+				indexTuple = cs
+				conv = cstringKeyConv(lay)
+			}
 		}
 	}
 
@@ -584,10 +591,9 @@ func insertIntoSingleLeafRoot(ctx *Context, indexOID uint32, rel storage.RelFile
 		ctx.Pool.Unpin(slot)
 		return fmt.Errorf("line pointer count sys btree %d: %w", indexOID, err)
 	}
-	newKey := indexTuple[sysIndexTupleHoff:]
 	insertSlot := uint16(count + 1)
 	for i := 1; i <= count; i++ {
-		raw, err := storage.PageGetItemRawNoCopy(page, uint16(i))
+		raw, err := storage.PageGetItemRawAllowDeadNoCopy(page, uint16(i))
 		if err != nil {
 			slot.Unlock()
 			ctx.Pool.Unpin(slot)
@@ -596,14 +602,13 @@ func insertIntoSingleLeafRoot(ctx *Context, indexOID uint32, rel storage.RelFile
 		if len(raw) <= sysIndexTupleHoff {
 			continue
 		}
-		existingKey := raw[sysIndexTupleHoff:]
-		if cmp(newKey, existingKey) < 0 {
+		if cmpSysBtreeLeaf(indexTuple, raw, cmp) < 0 {
 			insertSlot = uint16(i)
 			break
 		}
 	}
 
-	if _, err := storage.PageInsertItemRawAt(page, insertSlot, indexTuple); err != nil {
+	if err := insertSysTupleAt(page, 1, insertSlot, indexTuple, cmp); err != nil {
 		if errors.Is(err, storage.ErrNoSpaceInPage) {
 			// Bootstrap leaf-root is packed near full (notably 2663). Split
 			// the leaf-root into two leaves + a new internal root in place.
@@ -611,6 +616,9 @@ func insertIntoSingleLeafRoot(ctx *Context, indexOID uint32, rel storage.RelFile
 			if splitErr := splitLeafRootAndInsert(ctx, indexOID, rel, slot, indexTuple, cmp); splitErr != nil {
 				slot.Unlock()
 				ctx.Pool.Unpin(slot)
+				if meta, ok := keyMetaForSysBtree(indexOID); ok && errors.Is(splitErr, errPGBuiltLeaf) {
+					return splitSysBtreeLeafAndInsert(ctx, rel, uint32(sysBtreeRootBlock), nil, 0, indexTuple, cmp, meta.nkeyatts)
+				}
 				return fmt.Errorf("split sys btree %d: %w", indexOID, splitErr)
 			}
 			slot.Unlock()

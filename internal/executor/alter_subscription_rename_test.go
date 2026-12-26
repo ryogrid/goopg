@@ -180,7 +180,7 @@ func TestAlterSubscriptionRenamePermission(t *testing.T) {
 	allowed("sub_member", "ALTER SUBSCRIPTION s CONNECTION 'host=h3 password=x'")
 
 	dbOid, _ := im.ResolveDatabaseOid("postgres")
-	im.GrantTablePrivilege(dbOid, "sub_owner", "CREATE")
+	grantCreateOnDatabase(im, dbOid, "sub_owner")
 	allowed("sub_owner", "ALTER SUBSCRIPTION s RENAME TO s2")
 	allowed("sub_member", "ALTER SUBSCRIPTION s2 RENAME TO s")
 	refused("sub_dummy", "ALTER SUBSCRIPTION s RENAME TO s2", notOwner)

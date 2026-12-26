@@ -62,7 +62,10 @@ package optimizer
 // file makes the seam carry ordering; it does not open that gate. See the
 // ledger row `c07-single-rel-never-reaches-ordered-index-producer`.
 
-import "github.com/goopg/goopg/internal/catalog"
+import (
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
 
 // validatedSearchPathkeys is rule 1 above: the prefix of `keys` that `out`
 // provably supports, in `out`'s own coordinates.
@@ -281,6 +284,11 @@ func inputNodePathkeys(input Node) []PathKey {
 				return nil
 			}
 			n = t.Child
+		case *Result: // a one-time filter
+			if t.Child == nil || !passesColumnsThrough(t) || !agrees(t.Child.Output()) {
+				return nil
+			}
+			n = t.Child
 		case *Limit:
 			if t.Child == nil || !agrees(t.Child.Output()) {
 				return nil
@@ -411,6 +419,13 @@ func inputNodePathkeys(input Node) []PathKey {
 			}
 			renamed = true
 			n = t.Child
+		case *SetOp:
+			// The sorted form of INTERSECT and EXCEPT emits its groups in the
+			// order of its input (create_setop_path).
+			if (t.Op != parser.SetOpIntersect && t.Op != parser.SetOpExcept) || !agrees(t.Output()) {
+				return nil
+			}
+			return deliver(pathkeysForSortKeys(t.MergeKeys))
 		case *DistinctOn:
 			// M0146-0133: a Unique keeps its input's order —
 			// create_upper_unique_path (pathnode.c) sets `pathkeys =
@@ -807,7 +822,7 @@ func relabelPathkeysTo(keys []PathKey, out Schema) []PathKey {
 	}
 	kept := make([]PathKey, 0, len(keys))
 	for _, pk := range keys {
-		cr, ok := pk.Expr.(*ColumnRef)
+		cr, ok := SortOperand(pk.Expr).(*ColumnRef)
 		if !ok {
 			break
 		}
@@ -819,12 +834,12 @@ func relabelPathkeysTo(keys []PathKey, out Schema) []PathKey {
 			break
 		}
 		kept = append(kept, PathKey{
-			Expr: &ColumnRef{
+			Expr: withSortOperand(pk.Expr, &ColumnRef{
 				Index:          cr.Index,
 				Name:           col.Name,
 				Type:           col.Type,
 				SourceTableIdx: col.SourceTableIdx,
-			},
+			}),
 			SortAsc:    pk.SortAsc,
 			NullsFirst: pk.NullsFirst,
 		})
@@ -855,7 +870,7 @@ func projectEmissionPathkeys(p *Project) []PathKey {
 		}
 		pos := -1
 		for j, t := range p.Targets {
-			if j < len(out) && exprEqual(t, bk.Expr) {
+			if j < len(out) && exprEqual(t, SortOperand(bk.Expr)) {
 				pos = j
 				break
 			}
@@ -865,7 +880,7 @@ func projectEmissionPathkeys(p *Project) []PathKey {
 		}
 		c := out[pos]
 		keys = append(keys, PathKey{
-			Expr:       &ColumnRef{Index: pos, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx},
+			Expr:       withSortOperand(bk.Expr, &ColumnRef{Index: pos, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx}),
 			SortAsc:    bk.SortAsc,
 			NullsFirst: bk.NullsFirst,
 		})
@@ -884,13 +899,13 @@ func orderPreservingExpr(e Expr) bool {
 		switch f := x.(type) {
 		case *ColumnRef, *IntegerConst, *StringConst, *NumericConst, *BooleanConst,
 			*NullConst, *TypedStringLit, *CaseExpr, *IsNullExpr, *IsBoolExpr,
-			*IsDistinctFromExpr, *CastExpr, *CollateExpr, *BinaryOp, *UnaryOp:
+			*IsDistinctFromExpr, *CastExpr, *CollateExpr, *SortUsing, *BinaryOp, *UnaryOp:
 		case *FuncCall:
 			// A built-in whose every overload is non-volatile and returns
 			// a scalar (`abs(b)`, `lower(k)`); a user-defined routine's
 			// volatility is not visible here. M0148-0001c3a8.
 			if f.ReturnType != "" || !catalog.IsBuiltinProcName(f.Name) ||
-				catalog.BuiltinProcIsVolatile(f.Name) || catalog.BuiltinProcReturnsSet(f.Name) {
+				catalog.FuncNameIsVolatile(f.Name) || catalog.BuiltinProcReturnsSet(f.Name) {
 				ok = false
 			}
 		default:

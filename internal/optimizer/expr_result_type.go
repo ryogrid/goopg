@@ -28,8 +28,8 @@ import (
 // the same overload, including for overloads goopg's evaluator implements
 // loosely.
 //
-// This is deliberately a separate, stricter entry point from inferExprType,
-// which answers "what type should lag()/lead() report" and defaults to text for
+// This is deliberately a separate, stricter entry point from exprType,
+// which defaults to text for
 // everything it does not recognize. A text default is exactly what a key
 // decoder must NOT be handed, so the two must not be merged.
 func ExprResultType(e Expr) (catalog.Type, bool) {
@@ -44,14 +44,20 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 			return catalog.Type{}, false
 		}
 		return x.Type, true
+	case *CTIDExpr:
+		return catalog.Type{Name: "tid"}, true
+	case *ParamRef:
+		return x.Type, x.Type.Name != "" && x.Type.Name != UnknownTypeName
 	case *CastExpr:
 		if x.TargetType == "" {
 			return catalog.Type{}, false
 		}
-		return catalog.Type{Name: strings.ToLower(x.TargetType)}, true
+		return catalog.Type{Name: x.TargetType}, true
 	case *CollateExpr:
 		// COLLATE changes the collation, never the type (exprType() recurses
 		// into CollateExpr's arg the same way).
+		return ExprResultType(x.Operand)
+	case *SortUsing:
 		return ExprResultType(x.Operand)
 	case *IntegerConst:
 		// PG's make_const: an integer literal that fits in int32 is int4,
@@ -61,6 +67,8 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 			return catalog.Type{Name: "int4"}, true
 		}
 		return catalog.Type{Name: "int8"}, true
+	case *TableOidExpr:
+		return catalog.Type{Name: "oid"}, true
 	case *NumericConst:
 		return catalog.Type{Name: "numeric"}, true
 	case *StringConst:
@@ -73,9 +81,9 @@ func ExprResultType(e Expr) (catalog.Type, bool) {
 		if x.Type == "" {
 			return catalog.Type{}, false
 		}
-		return catalog.Type{Name: strings.ToLower(x.Type)}, true
+		return catalog.Type{Name: x.Type}, true
 	case *IntervalLit:
-		return catalog.Type{Name: "interval"}, true
+		return x.resultType(), true
 	case *SubqueryExpr:
 		// A scalar sublink's value is its subplan's single output column
 		// (exprType of a SubLink / Param is the first target's type), e.g.
@@ -153,15 +161,29 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 		lOID, lresolved := exactTypeOID(lt)
 		rOID, rresolved := exactTypeOID(rt)
 		if lresolved && rresolved {
-			if entry, ok := catalog.LookupOperatorForNode(x.Op.String(), lOID, rOID); ok {
+			entry, ok := catalog.LookupOperatorForNode(x.Op.String(), lOID, rOID)
+			if !ok {
+				entry, ok = catalog.LookupOperatorForNode(x.Op.String(), textForVarchar(lOID), textForVarchar(rOID))
+			}
+			if ok {
 				if name := catalog.OIDToTypeName(entry.ResultType); name != "" {
 					return catalog.Type{Name: name}, true
 				}
 			}
 		}
 	}
+	if x.Op == parser.OpConcat && lok && rok {
+		switch { // the polymorphic ones: array_cat and its kin, textanycat, anytextcat
+		case lt.IsArray:
+			return lt, true
+		case rt.IsArray:
+			return rt, true
+		case typedText(x.Left), typedText(x.Right):
+			return catalog.Type{Name: "text"}, true
+		}
+	}
 	if x.ResultType != "" {
-		return catalog.Type{Name: strings.ToLower(x.ResultType)}, true
+		return catalog.Type{Name: x.ResultType}, true
 	}
 	return catalog.Type{}, false
 }
@@ -171,8 +193,11 @@ func binaryOpResultType(x *BinaryOp) (catalog.Type, bool) {
 // node already (FuncCall.ReturnType), which takes precedence — it is not in the
 // built-in seed.
 func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
+	if strings.EqualFold(x.Name, "pg_typeof") {
+		return catalog.Type{Name: "regtype"}, true
+	}
 	if x.ReturnType != "" {
-		return catalog.Type{Name: strings.ToLower(x.ReturnType)}, true
+		return catalog.Type{Name: x.ReturnType}, true
 	}
 	// Functions whose result type pg_proc cannot key from the argument
 	// list (M0146-0074, for `||` resolution):
@@ -205,19 +230,34 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 		}
 	case "concat", "concat_ws", "format":
 		return catalog.Type{Name: "text"}, true
+	// SQLValueFunction, which is not in pg_proc.
+	case "current_date":
+		return catalog.Type{Name: "date"}, true
+	case "current_time":
+		return catalog.Type{Name: "timetz"}, true
+	case "current_timestamp":
+		return catalog.Type{Name: "timestamptz"}, true
+	case "localtime":
+		return catalog.Type{Name: "time"}, true
+	case "localtimestamp":
+		return catalog.Type{Name: "timestamp"}, true
+	case "current_user", "current_role", "user", "session_user", "current_catalog":
+		if len(x.Args) == 0 {
+			return catalog.Type{Name: "name"}, true
+		}
 	case "array_construct":
-		// ARRAY[e1, ...]: an array of its first element's type (a nested
+		// ARRAY[e1, ...]: its elements have one type already (a nested
 		// constructor is already an array). `||` picks array_cat /
 		// array_append / array_prepend from it (M0146-0125).
 		if len(x.Args) > 0 {
-			et, ok := ExprResultType(x.Args[0])
+			et, ok := ExprResultType(typedElement(x.Args))
 			if !ok {
 				return catalog.Type{}, false
 			}
 			if et.IsArray {
 				return et, true
 			}
-			name := strings.ToLower(et.Name)
+			name := et.Name
 			if strings.HasSuffix(name, "]") {
 				return catalog.Type{Name: strings.TrimSuffix(name, "[]"), IsArray: true}, true
 			}
@@ -244,7 +284,12 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 	}
 	funcid, ok := catalog.LookupProcForNode(strings.ToLower(x.Name), argOIDs)
 	if !ok {
-		return catalog.Type{}, false
+		for i := range argOIDs {
+			argOIDs[i] = textForVarchar(argOIDs[i])
+		}
+		if funcid, ok = catalog.LookupProcForNode(strings.ToLower(x.Name), argOIDs); !ok {
+			return catalog.Type{}, false
+		}
 	}
 	retOID, ok := catalog.ProcResultType(funcid)
 	if !ok {
@@ -255,6 +300,15 @@ func funcCallResultType(x *FuncCall) (catalog.Type, bool) {
 		return catalog.Type{}, false
 	}
 	return catalog.Type{Name: name}, true
+}
+
+// textForVarchar is the type that a function or operator without a variant for
+// varchar or char takes it as.
+func textForVarchar(oid uint32) uint32 {
+	if oid == catalog.OIDVarChar || oid == catalog.OIDBpChar {
+		return catalog.OIDText
+	}
+	return oid
 }
 
 // exactTypeOID maps a type name to its OID, accepting only an EXACT
@@ -270,7 +324,7 @@ func exactTypeOID(t catalog.Type) (uint32, bool) {
 	if t.IsArray || t.Name == "" {
 		return 0, false
 	}
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	oid := catalog.TypeNameToOID(name)
 	if oid == 0 {
 		return 0, false
@@ -279,4 +333,22 @@ func exactTypeOID(t catalog.Type) (uint32, bool) {
 		return 0, false // the fallback fired, not a real resolution
 	}
 	return oid, true
+}
+
+// typedElement is the element of an array constructor that has the type of all.
+func typedElement(args []Expr) Expr {
+	for _, a := range args {
+		if n, ok := a.(*NullConst); !ok || n.Type.Name != "" && n.Type.Name != "unknown" {
+			return a
+		}
+	}
+	return args[0]
+}
+
+func (e *IntervalLit) resultType() catalog.Type {
+	t := catalog.Type{Name: "interval"}
+	if e.Typmod != 0 {
+		t.Args = []int64{e.Typmod}
+	}
+	return t
 }

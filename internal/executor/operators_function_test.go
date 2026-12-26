@@ -24,6 +24,7 @@ func runRoutineDDL(t *testing.T, sql string, cat catalog.Catalog) error {
 	}
 	ctx := NewContext()
 	ctx.Catalog = cat
+	ctx.CurrentDatabaseOid = catalog.DefaultDBOid
 	if err := op.Open(ctx); err != nil {
 		return err
 	}
@@ -70,6 +71,10 @@ func TestExecCreateFunctionRegistersInCatalog(t *testing.T) {
 
 func TestCreateFunctionCapturesArgTypeCase(t *testing.T) {
 	cat := catalog.NewInMemory()
+	cat.RegisterSchema("offpath")
+	if err := runRoutineDDL(t, `CREATE TYPE offpath."MyType" AS ENUM ('a')`, cat); err != nil {
+		t.Fatalf("CREATE TYPE: %v", err)
+	}
 	if err := runRoutineDDL(t,
 		`CREATE FUNCTION f_captured(offpath."MyType") RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$`,
 		cat); err != nil {
@@ -93,12 +98,11 @@ func TestCreateFunctionCapturesArgTypeCase(t *testing.T) {
 	if len(r.ArgTypeSchemas) != 1 || r.ArgTypeSchemas[0] != "offpath" {
 		t.Errorf("ArgTypeSchemas[0] = %q, want %q", r.ArgTypeSchemas[0], "offpath")
 	}
-	// Lowercase DROP still resolves the "MyType" routine (Signature() re-folds).
-	if err := runRoutineDDL(t, `DROP FUNCTION f_captured(mytype)`, cat); err != nil {
-		t.Fatalf("DROP FUNCTION f_captured(mytype): %v", err)
+	if err := runRoutineDDL(t, `DROP FUNCTION f_captured`, cat); err != nil {
+		t.Fatalf("DROP FUNCTION f_captured: %v", err)
 	}
 	if _, ok := cat.Routines().Lookup(parser.ObjectName{Name: "f_captured"}, []catalog.Type{{Name: "MyType"}}); ok {
-		t.Error("Lookup after lowercase DROP must miss")
+		t.Error("Lookup after DROP must miss")
 	}
 }
 
@@ -122,20 +126,20 @@ func TestExecCreateFunctionDuplicateRejected(t *testing.T) {
 func TestExecCreateOrReplaceFunctionUpdatesBody(t *testing.T) {
 	cat := catalog.NewInMemory()
 	if err := runRoutineDDL(t,
-		`CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ v1 $$`, cat); err != nil {
+		`CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ begin return 1; end $$`, cat); err != nil {
 		t.Fatal(err)
 	}
 	v1, _ := cat.Routines().Lookup(parser.ObjectName{Name: "f"}, nil)
 	if err := runRoutineDDL(t,
-		`CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ v2 $$`, cat); err != nil {
+		`CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ begin return 2; end $$`, cat); err != nil {
 		t.Fatal(err)
 	}
 	v2, _ := cat.Routines().Lookup(parser.ObjectName{Name: "f"}, nil)
 	if v2.OID != v1.OID {
 		t.Errorf("OID changed across OR REPLACE: %d -> %d", v1.OID, v2.OID)
 	}
-	if !strings.Contains(v2.Body, "v2") {
-		t.Errorf("Body = %q, want v2", v2.Body)
+	if !strings.Contains(v2.Body, "return 2") {
+		t.Errorf("Body = %q, want return 2", v2.Body)
 	}
 }
 
@@ -311,69 +315,32 @@ func runRoutineDDLInSession(t *testing.T, ctx *Context, sql string, cat catalog.
 	}
 }
 
-// TestExecDropProcedureDeferredToCommit pins the loop #74 unification: DROP
-// PROCEDURE inside an explicit transaction defers its registry removal to
-// COMMIT exactly like DROP FUNCTION (M0118-0009 `stats`) — the procedure
-// stays resolvable until ApplyDeferredRoutineDrops runs, which is the single
-// chokepoint that also WAL-logs the removal (never invoked on ROLLBACK).
-func TestExecDropProcedureDeferredToCommit(t *testing.T) {
+// DROP PROCEDURE in a transaction block takes the procedure away at once from
+// its own transaction, and ROLLBACK brings it back. (That other sessions keep
+// it until the commit is in TestPort_UncommittedDDLIsHidden.)
+func TestExecDropProcedureInTransaction(t *testing.T) {
 	cat := catalog.NewInMemory()
-	if err := runRoutineDDL(t,
-		`CREATE PROCEDURE p(int) LANGUAGE plpgsql AS $$ BEGIN END $$`,
-		cat); err != nil {
+	if err := runRoutineDDL(t, `CREATE PROCEDURE p(int) LANGUAGE plpgsql AS $$ BEGIN END $$`, cat); err != nil {
 		t.Fatal(err)
 	}
-
 	sess := NewBasicSession()
 	sess.BeginExplicitTransaction(transam.Transaction{}, transam.Snapshot{})
 	ctx := NewContext()
 	ctx.Catalog = cat
 	ctx.Session = sess
-
 	if err := runRoutineDDLInSession(t, ctx, `DROP PROCEDURE p(int)`, cat); err != nil {
-		t.Fatalf("DROP PROCEDURE (deferred): %v", err)
-	}
-
-	if _, ok := cat.Routines().Lookup(parser.ObjectName{Name: "p"}, []catalog.Type{{Name: "int"}}); !ok {
-		t.Fatal("procedure must remain resolvable/callable until COMMIT")
-	}
-
-	ApplyDeferredRoutineDrops(ctx, sess)
-	if _, ok := cat.Routines().Lookup(parser.ObjectName{Name: "p"}, []catalog.Type{{Name: "int"}}); ok {
-		t.Fatal("procedure must be removed after ApplyDeferredRoutineDrops (COMMIT)")
-	}
-}
-
-// TestExecDropProcedureRollbackLeavesEntry confirms the ROLLBACK side of the
-// same unification: discarding the deferred entry (TakeDeferredRoutineDrops,
-// as done by operators_tx.go execRollback / dispatch.go's simple-query
-// TxRollback / EndExplicitTransaction) never touches the registry, so the
-// procedure survives — unlike the pre-loop-#74 immediate-mutation design,
-// which needed a separate rollback-undo (AddPendingRoutineDrop/Create) to
-// achieve the same outcome.
-func TestExecDropProcedureRollbackLeavesEntry(t *testing.T) {
-	cat := catalog.NewInMemory()
-	if err := runRoutineDDL(t,
-		`CREATE PROCEDURE p(int) LANGUAGE plpgsql AS $$ BEGIN END $$`,
-		cat); err != nil {
 		t.Fatal(err)
 	}
-
-	sess := NewBasicSession()
-	sess.BeginExplicitTransaction(transam.Transaction{}, transam.Snapshot{})
-	ctx := NewContext()
-	ctx.Catalog = cat
-	ctx.Session = sess
-
-	if err := runRoutineDDLInSession(t, ctx, `DROP PROCEDURE p(int)`, cat); err != nil {
-		t.Fatalf("DROP PROCEDURE (deferred): %v", err)
+	has := func() bool {
+		_, ok := cat.Routines().Lookup(parser.ObjectName{Name: "p"}, []catalog.Type{{Name: "int"}})
+		return ok
 	}
-
-	sess.TakeDeferredRoutineDrops() // ROLLBACK: discard without applying
-	sess.EndExplicitTransaction()
-
-	if _, ok := cat.Routines().Lookup(parser.ObjectName{Name: "p"}, []catalog.Type{{Name: "int"}}); !ok {
-		t.Fatal("procedure must survive ROLLBACK — the registry was never mutated")
+	if has() {
+		t.Error("the procedure is there after DROP PROCEDURE")
+	}
+	ProcessRollbackUndos(ctx, sess)
+	if !has() {
+		t.Error("the procedure is gone after ROLLBACK")
 	}
 }
 

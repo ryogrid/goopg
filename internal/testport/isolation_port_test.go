@@ -152,6 +152,29 @@ func TestPort_IsolationMixedProtocolBlock(t *testing.T) {
 	runIsoSpecStrict(t, root, c, "internal/testport/specs/mixed-protocol-block.spec")
 }
 
+// TestPort_IsolationDMLJoinConflict runs a spec of goopg's own, whose expected
+// output PostgreSQL 18.3's isolationtester printed.
+func TestPort_IsolationDMLJoinConflict(t *testing.T) {
+	root := repoRoot(t)
+	c := newCluster(t, "iso_dml_join_conflict")
+	mustInitStart(t, c)
+	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
+	runIsoSpecStrict(t, root, c, "internal/testport/specs/dml-join-conflict.spec")
+}
+
+// TestPort_IsolationLockedRows runs specs of goopg's own, whose expected output
+// PostgreSQL 18.3's isolationtester printed: what FOR UPDATE makes of rows that
+// were changed concurrently, by the kind of plan and for partitioned tables.
+func TestPort_IsolationLockedRows(t *testing.T) {
+	root := repoRoot(t)
+	c := newCluster(t, "iso_locked_rows")
+	mustInitStart(t, c)
+	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
+	for _, spec := range []string{"locked_plan_nodes", "locked_partitions", "locked_semi_join", "locked_anti_join", "locked_lateral"} {
+		runIsoSpecStrict(t, root, c, "internal/testport/testdata/isolation/specs/"+spec+".spec")
+	}
+}
+
 // TestPort_IsolationReadWriteUnique2 exercises read-write-unique-2: two SSI
 // transactions both probe for i=42 then INSERT; one must see a 40001 SSI
 // failure (overlapping) or a 23505 unique violation (serialized).
@@ -1065,10 +1088,7 @@ func TestPort_IsolationVacuumNoCleanupLock(t *testing.T) {
 // (a) block on the partition-tree AccessExclusiveLock acquired top-down and
 // (b) keep the dropped index's pg_class row + the dropper's lock visible to a
 // third observing session's `pg_locks JOIN pg_class` until the dropping
-// transaction commits. The latter is the transactional-DDL visibility piece:
-// execDropIndex defers the catalog/relfile/WAL removal of a non-CONCURRENTLY
-// DROP INDEX issued inside an explicit transaction to COMMIT
-// (ApplyPendingIndexDrops), so the index stays in the shared catalog meanwhile.
+// transaction commits.
 // Byte-identical to PG 18.3 (design 0118-0074).
 func TestPort_IsolationPartitionDropIndexLocking(t *testing.T) {
 	root := repoRoot(t)
@@ -1582,7 +1602,7 @@ func TestPort_IsolationFkPartitioned1(t *testing.T) {
 //     key constraint \"pfk_a_fkey_1\" on table \"pfk\"".
 //
 // Promoted M0118-0005 (design 0118-0121): scanTableForMatchFKWait raises 40001
-// on a committed key-changing parent updater under RR/SSI, and enforceFKOnDelete
+// on a committed key-changing parent updater under RR/SSI, and fkEvent.act
 // routes a partitioned-parent delete to its leaf so the referenced-side
 // violation names the per-partition clone.
 func TestPort_IsolationFkPartitioned2(t *testing.T) {

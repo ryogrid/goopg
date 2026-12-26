@@ -28,17 +28,15 @@ type DeferredTriggerEvent struct {
 
 // triggerDeferredToCommit reports whether an AFTER ROW constraint trigger's
 // event is queued for COMMIT instead of firing now: the trigger is DEFERRABLE,
-// deferred by its INITIALLY DEFERRED default or a SET CONSTRAINTS override,
-// and the statement runs in a transaction block (outside one the statement's
-// end is its COMMIT, so firing now is firing at COMMIT).
+// deferred by its INITIALLY DEFERRED default or a SET CONSTRAINTS override.
 func triggerDeferredToCommit(ctx *Context, trig *catalog.Trigger) bool {
 	if !trig.IsConstraint || !trig.Deferrable || ctx == nil {
 		return false
 	}
-	sess, ok := ctx.Session.(*BasicSession)
-	if !ok || !sess.InExplicitTransaction() {
+	if !ctx.defersChecks() {
 		return false
 	}
+	sess := ctx.Session.(*BasicSession)
 	return sess.constraintDeferredByName(trig.Name, trig.InitDeferred)
 }
 
@@ -75,7 +73,7 @@ func (s *BasicSession) TakeDeferredTriggerEventsMatching(all bool, names []strin
 	for _, e := range s.deferredTrigEvents {
 		match := false
 		for _, n := range names {
-			if strings.EqualFold(n, e.TrigName) {
+			if n == e.TrigName {
 				match = true
 				break
 			}
@@ -119,7 +117,7 @@ func fireDeferredTriggerEvents(ctx *Context, events []DeferredTriggerEvent) erro
 		return nil
 	}
 	for _, e := range events {
-		tbl, found := im.LookupTableByOID(e.TableOID)
+		tbl, found := im.LookupTableByOID(e.TableOID, ctxSeqDBOid(ctx))
 		if !found || tbl == nil {
 			continue
 		}
@@ -135,7 +133,7 @@ func fireDeferredTriggerEvents(ctx *Context, events []DeferredTriggerEvent) erro
 		}
 		r := lookupTriggerRoutine(ctx, trig)
 		if r == nil {
-			continue
+			return missingTriggerFunction(trig)
 		}
 		trigCtx := &plpgsqlTrigCtx{
 			OldRow:  e.OldRow,

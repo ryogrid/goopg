@@ -288,22 +288,15 @@ func TestRegCopyFromFilterLeavesNonRegTypesUntouched(t *testing.T) {
 
 // The family predicate: exactly the six reg* types with a name→OID seam. oid
 // and cid are numeric-only and must be excluded (the encode/align arms keep
-// their own wider list because they also cover those two). Matching is
-// case-insensitive (the pervasive strings.ToLower idiom), and the reg* family
-// are fixed builtin type names, so mixed case is admitted the same way every
-// other type-name switch in the codebase admits it.
+// their own wider list because they also cover those two). "RegClass" is a type
+// of a user.
 func TestIsRegIdentifierTypeName(t *testing.T) {
 	for _, name := range []string{"regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation"} {
 		if !isRegIdentifierTypeName(name) {
 			t.Errorf("isRegIdentifierTypeName(%q) = false, want true", name)
 		}
 	}
-	for _, name := range []string{"RegClass", "REGROLE", "RegProcedure"} {
-		if !isRegIdentifierTypeName(name) {
-			t.Errorf("isRegIdentifierTypeName(%q) = false, want true (case-insensitive)", name)
-		}
-	}
-	for _, name := range []string{"oid", "cid", "int4", "text", ""} {
+	for _, name := range []string{"oid", "cid", "int4", "text", "", "RegClass"} {
 		if isRegIdentifierTypeName(name) {
 			t.Errorf("isRegIdentifierTypeName(%q) = true, want false", name)
 		}

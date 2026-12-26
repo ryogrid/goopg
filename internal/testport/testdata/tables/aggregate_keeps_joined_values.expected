@@ -1,0 +1,71 @@
+-- The members of a partitionwise join are closed one after the other. What an
+-- aggregate keeps of their rows must outlive them.
+create table kj1 (b int, c text) partition by list (c);
+CREATE TABLE
+create table kj1_a partition of kj1 for values in ('0000');
+CREATE TABLE
+create table kj1_b partition of kj1 default;
+CREATE TABLE
+create table kj2 (b int, c text) partition by list (c);
+CREATE TABLE
+create table kj2_a partition of kj2 for values in ('0000');
+CREATE TABLE
+create table kj2_b partition of kj2 default;
+CREATE TABLE
+insert into kj1 select i, to_char(i % 12, 'FM0000') from generate_series(0, 599, 2) i;
+INSERT 0 300
+insert into kj2 select i, to_char(i % 12, 'FM0000') from generate_series(0, 599, 3) i;
+INSERT 0 200
+analyze kj1;
+ANALYZE
+analyze kj2;
+ANALYZE
+create function kj_keep(text, text) returns text language sql immutable as 'select coalesce($1, $2)';
+CREATE FUNCTION
+create aggregate kj_first(text) (sfunc = kj_keep, stype = text);
+CREATE AGGREGATE
+set max_parallel_workers_per_gather = 0;
+SET
+set enable_partitionwise_join = on;
+SET
+-- a grouping column that is equal to another one
+select t2.c, count(*) from kj1 t1, kj2 t2 where t1.b = t2.b and t1.c = t2.c group by t1.c, t2.c order by 1;
+  c   | count 
+------+-------
+ 0000 |    50
+ 0006 |    50
+(2 rows)
+
+set enable_hashagg = off;
+SET
+select t2.c, count(*) from kj1 t1, kj2 t2 where t1.b = t2.b and t1.c = t2.c group by t1.c, t2.c order by 1;
+  c   | count 
+------+-------
+ 0000 |    50
+ 0006 |    50
+(2 rows)
+
+reset enable_hashagg;
+RESET
+-- the inputs of ordered-set aggregates and the states of user-defined ones
+select mode() within group (order by t2.c), percentile_disc(0) within group (order by t2.c),
+       percentile_disc(1) within group (order by t1.c)
+  from kj1 t1, kj2 t2 where t1.b = t2.b and t1.c = t2.c;
+ mode | percentile_disc | percentile_disc 
+------+-----------------+-----------------
+ 0000 | 0000            | 0006
+(1 row)
+
+select kj_first(t1.c) is not null, length(kj_first(t1.c)), length(kj_first(t2.c))
+  from kj1 t1, kj2 t2 where t1.b = t2.b and t1.c = t2.c;
+ ?column? | length | length 
+----------+--------+--------
+ t        |      4 |      4
+(1 row)
+
+drop aggregate kj_first(text);
+DROP AGGREGATE
+drop function kj_keep(text, text);
+DROP FUNCTION
+drop table kj1, kj2;
+DROP TABLE

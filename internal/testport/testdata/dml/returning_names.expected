@@ -1,0 +1,221 @@
+-- RETURNING WITH (OLD AS ..., NEW AS ...), and the source of MERGE in RETURNING.
+\set VERBOSITY verbose
+CREATE TABLE t (a int PRIMARY KEY, b text, c int DEFAULT 7);
+CREATE TABLE
+INSERT INTO t VALUES (1, 'one'), (2, 'two');
+INSERT 0 2
+INSERT INTO t VALUES (3, 'three') RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a, o.*, n.*, o, n;
+ a | a | a | b | c | a |   b   | c | o |      n      
+---+---+---+---+---+---+-------+---+---+-------------
+   | 3 |   |   |   | 3 | three | 7 |   | (3,three,7)
+(1 row)
+
+INSERT 0 1
+INSERT INTO t VALUES (1, 'uno') ON CONFLICT (a) DO UPDATE SET b = excluded.b RETURNING WITH (OLD AS o) o.b, new.b, b;
+  b  |  b  |  b  
+-----+-----+-----
+ one | uno | uno
+(1 row)
+
+INSERT 0 1
+UPDATE t SET b = b || '!' WHERE a = 2 RETURNING WITH (NEW AS n) old.b, n.b, n.*, *;
+  b  |  b   | a |  b   | c | a |  b   | c 
+-----+------+---+------+---+---+------+---
+ two | two! | 2 | two! | 7 | 2 | two! | 7
+(1 row)
+
+UPDATE 1
+UPDATE t SET b = b || '?' WHERE a = 2 RETURNING WITH (OLD AS before, NEW AS after) before.b AS x, after.b, (SELECT before.a + after.a);
+  x   |   b   | ?column? 
+------+-------+----------
+ two! | two!? |        4
+(1 row)
+
+UPDATE 1
+DELETE FROM t WHERE a = 3 RETURNING WITH (OLD AS o, NEW AS n) o.*, n.*, o.ctid IS NULL, n.ctid IS NULL;
+ a |   b   | c | a | b | c | ?column? | ?column? 
+---+-------+---+---+---+---+----------+----------
+ 3 | three | 7 |   |   |   | f        | t
+(1 row)
+
+DELETE 1
+UPDATE t SET b = b RETURNING WITH (OLD AS o) old.b;
+ERROR:  42P01: missing FROM-clause entry for table "old"
+LINE 1: UPDATE t SET b = b RETURNING WITH (OLD AS o) old.b;
+                                                     ^
+UPDATE t SET b = b RETURNING WITH (NEW AS n) new.b;
+ERROR:  42P01: missing FROM-clause entry for table "new"
+LINE 1: UPDATE t SET b = b RETURNING WITH (NEW AS n) new.b;
+                                                     ^
+UPDATE t SET b = b RETURNING WITH (OLD AS o, OLD AS p) o.b;
+ERROR:  42601: OLD cannot be specified multiple times
+LINE 1: UPDATE t SET b = b RETURNING WITH (OLD AS o, OLD AS p) o.b;
+                                                     ^
+UPDATE t SET b = b RETURNING WITH (NEW AS o, OLD AS p, NEW AS q) o.b;
+ERROR:  42601: NEW cannot be specified multiple times
+LINE 1: ...E t SET b = b RETURNING WITH (NEW AS o, OLD AS p, NEW AS q) ...
+                                                             ^
+UPDATE t SET b = b RETURNING WITH (OLD AS t) t.b;
+ERROR:  42712: table name "t" specified more than once
+LINE 1: UPDATE t SET b = b RETURNING WITH (OLD AS t) t.b;
+                                           ^
+UPDATE t AS x SET b = x.b RETURNING WITH (OLD AS t) t.b, x.b;
+   b   |   b   
+-------+-------
+ uno   | uno
+ two!? | two!?
+(2 rows)
+
+UPDATE 2
+UPDATE t SET b = b RETURNING WITH (OLD AS o, NEW AS o) o.b;
+ERROR:  42712: table name "o" specified more than once
+LINE 1: UPDATE t SET b = b RETURNING WITH (OLD AS o, NEW AS o) o.b;
+                                                     ^
+UPDATE t SET b = b WHERE a = 1 RETURNING WITH (OLD AS new) new.b, old.b;
+ERROR:  42P01: missing FROM-clause entry for table "old"
+LINE 1: ... b = b WHERE a = 1 RETURNING WITH (OLD AS new) new.b, old.b;
+                                                                 ^
+UPDATE t SET b = b || '1' WHERE a = 1 RETURNING WITH (OLD AS new) new.b;
+  b  
+-----
+ uno
+(1 row)
+
+UPDATE 1
+UPDATE t SET b = b || '1' WHERE a = 1 RETURNING WITH (OLD AS new, NEW AS old) new.b, old.b;
+  b   |   b   
+------+-------
+ uno1 | uno11
+(1 row)
+
+UPDATE 1
+UPDATE t SET b = b RETURNING WITH () b;
+ERROR:  42601: syntax error at or near ")"
+LINE 1: UPDATE t SET b = b RETURNING WITH () b;
+                                           ^
+UPDATE t SET b = b RETURNING WITH (OLD o) b;
+ERROR:  42601: syntax error at or near "o"
+LINE 1: UPDATE t SET b = b RETURNING WITH (OLD o) b;
+                                               ^
+UPDATE t AS old SET b = old.b || '#' WHERE a = 1 RETURNING old.b, new.b;
+   b    |   b    
+--------+--------
+ uno11# | uno11#
+(1 row)
+
+UPDATE 1
+UPDATE t AS old SET b = old.b || '#' WHERE a = 1 RETURNING WITH (OLD AS o) o.b, old.b, new.b;
+   b    |    b    |    b    
+--------+---------+---------
+ uno11# | uno11## | uno11##
+(1 row)
+
+UPDATE 1
+UPDATE t SET b = u.b FROM t u WHERE t.a = u.a AND t.a = 1 RETURNING WITH (OLD AS u) u.b;
+ERROR:  42712: table name "u" specified more than once
+LINE 1: ...M t u WHERE t.a = u.a AND t.a = 1 RETURNING WITH (OLD AS u) ...
+                                                             ^
+DELETE FROM t USING t u WHERE t.a = u.a AND t.a = 1 AND false RETURNING WITH (OLD AS o, NEW AS u) u.b;
+ERROR:  42712: table name "u" specified more than once
+LINE 1: ...a AND t.a = 1 AND false RETURNING WITH (OLD AS o, NEW AS u) ...
+                                                             ^
+DELETE FROM t WHERE false RETURNING WITH (OLD AS o) o.zz;
+ERROR:  42703: column o.zz does not exist
+LINE 1: DELETE FROM t WHERE false RETURNING WITH (OLD AS o) o.zz;
+                                                            ^
+DELETE FROM t WHERE false RETURNING WITH (OLD AS o) count(o.a);
+ERROR:  42803: aggregate functions are not allowed in RETURNING
+LINE 1: ...LETE FROM t WHERE false RETURNING WITH (OLD AS o) count(o.a)...
+                                                             ^
+INSERT INTO t VALUES (9, 'x') RETURNING WITH (OLD AS t) t.a;
+ERROR:  42712: table name "t" specified more than once
+LINE 1: INSERT INTO t VALUES (9, 'x') RETURNING WITH (OLD AS t) t.a;
+                                                      ^
+INSERT INTO t VALUES (9, 'x') ON CONFLICT DO NOTHING RETURNING WITH (NEW AS excluded) excluded.a;
+ a 
+---
+ 9
+(1 row)
+
+INSERT 0 1
+WITH u AS (UPDATE t SET c = c + 1 RETURNING WITH (OLD AS o, NEW AS n) a, o.c AS oc, n.c AS nc) SELECT * FROM u ORDER BY 1;
+ a | oc | nc 
+---+----+----
+ 1 |  7 |  8
+ 2 |  7 |  8
+ 9 |  7 |  8
+(3 rows)
+
+MERGE INTO t USING (VALUES (1, 'm'), (20, 'new')) s(k, v) ON t.a = s.k WHEN MATCHED THEN UPDATE SET b = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v)
+ RETURNING merge_action(), old.b, new.b, s.*, t.*;
+ merge_action |    b    |  b  | k  |  v  | a  |  b  | c 
+--------------+---------+-----+----+-----+----+-----+---
+ UPDATE       | uno11## | m   |  1 | m   |  1 | m   | 8
+ INSERT       |         | new | 20 | new | 20 | new | 7
+(2 rows)
+
+MERGE 2
+MERGE INTO t USING (VALUES (1, 'm2'), (20, 'new2')) s(k, v) ON t.a = s.k WHEN MATCHED THEN UPDATE SET b = s.v RETURNING WITH (OLD AS o, NEW AS n) merge_action(), o, n, *;
+ merge_action |     o      |      n      | k  |  v   | a  |  b   | c 
+--------------+------------+-------------+----+------+----+------+---
+ UPDATE       | (1,m,8)    | (1,m2,8)    |  1 | m2   |  1 | m2   | 8
+ UPDATE       | (20,new,7) | (20,new2,7) | 20 | new2 | 20 | new2 | 7
+(2 rows)
+
+MERGE 2
+MERGE INTO t USING (VALUES (1), (20)) s(k) ON t.a = s.k WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING WITH (OLD AS o) merge_action(), o.b, new.b, *;
+ merge_action |   b   | b | k | a |   b   | c 
+--------------+-------+---+---+---+-------+---
+ DELETE       | two!? |   |   | 2 | two!? | 8
+ DELETE       | x     |   |   | 9 | x     | 8
+(2 rows)
+
+MERGE 2
+MERGE INTO t USING (VALUES (1, 'm2')) s(k, v) ON t.a = s.k WHEN MATCHED THEN UPDATE SET b = s.v RETURNING WITH (OLD AS s) s.b;
+ERROR:  42712: table name "s" specified more than once
+LINE 1: ...N MATCHED THEN UPDATE SET b = s.v RETURNING WITH (OLD AS s) ...
+                                                             ^
+MERGE INTO t USING (VALUES (1, 'm2')) s(k, v) ON t.a = s.k WHEN MATCHED THEN UPDATE SET b = s.v RETURNING WITH (OLD AS o) old.b;
+ERROR:  42P01: missing FROM-clause entry for table "old"
+LINE 1: ...HED THEN UPDATE SET b = s.v RETURNING WITH (OLD AS o) old.b;
+                                                                 ^
+MERGE INTO t USING t s ON t.a = s.a AND s.a = 1 WHEN MATCHED THEN UPDATE SET b = s.b || 'z' RETURNING a;
+ERROR:  42702: column reference "a" is ambiguous
+LINE 1: ...= 1 WHEN MATCHED THEN UPDATE SET b = s.b || 'z' RETURNING a;
+                                                                     ^
+MERGE INTO t USING t s ON t.a = s.a AND s.a = 1 WHEN MATCHED THEN UPDATE SET b = s.b || 'z' RETURNING s.b, t.b, s, t;
+ b  |  b  |    s     |     t     
+----+-----+----------+-----------
+ m2 | m2z | (1,m2,8) | (1,m2z,8)
+(1 row)
+
+MERGE 1
+MERGE INTO t USING t s ON t.a = s.a AND s.a = 1 WHEN MATCHED THEN DELETE RETURNING *;
+ a |  b  | c | a |  b  | c 
+---+-----+---+---+-----+---
+ 1 | m2z | 8 | 1 | m2z | 8
+(1 row)
+
+MERGE 1
+SELECT * FROM t ORDER BY a;
+ a  |  b   | c 
+----+------+---
+ 20 | new2 | 7
+(1 row)
+
+CREATE VIEW v AS SELECT a AS va, b AS vb FROM t;
+CREATE VIEW
+INSERT INTO v VALUES (30, 'v') RETURNING WITH (OLD AS o, NEW AS n) o.va, n.va, n;
+ va | va |   n    
+----+----+--------
+    | 30 | (30,v)
+(1 row)
+
+INSERT 0 1
+UPDATE v SET vb = 'w' WHERE va = 30 RETURNING WITH (OLD AS o, NEW AS n) o.vb, n.vb, n.*;
+ vb | vb | va | vb 
+----+----+----+----
+ v  | w  | 30 | w
+(1 row)
+
+UPDATE 1

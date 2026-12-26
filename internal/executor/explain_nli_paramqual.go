@@ -319,6 +319,11 @@ func renderedParamQual(n optimizer.Node) (probe, join optimizer.Expr, applies bo
 	}
 	_, outer, _, _, _ := paramJoinParts(n)
 	outerW := len(outer.Output())
+	if j, isJoin := n.(*optimizer.Join); isJoin && j.Lateral {
+		if q, applies = optimizer.RaiseHostOuterRefs(q); !applies {
+			return nil, nil, false
+		}
+	}
 	d, ok := optimizer.CloneExprReplacingColumnRefs(q, func(cr *optimizer.ColumnRef) optimizer.Expr {
 		if cr.Index >= outerW {
 			return nil

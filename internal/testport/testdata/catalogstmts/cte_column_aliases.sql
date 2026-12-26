@@ -1,0 +1,12 @@
+create table ct(a int, b int, c text); insert into ct select g, g%5, 'c'||g from generate_series(1,2000) g; create index on ct(a); analyze ct;
+explain (costs off) with q(x,y) as (select a, count(*) from ct group by a) select * from q where x = 3;
+with q(x,y) as (select a, count(*) from ct group by a) select * from q where x = 3;
+explain (costs off) with q(x) as (select a, b from ct group by a, b) select * from q r where r.x = 3 and b = 3;
+with q(x) as (select a, b from ct group by a, b) select * from q r where r.x = 3 and b = 3;
+explain (costs off) with q(b,a) as (select a, b from ct group by a, b) select * from q where b = 3 and a = 3;
+with q(b,a) as (select a, b from ct group by a, b) select * from q where b = 3 and a = 3;
+explain (costs off) with q(x,y) as (select a,b from ct union all select b,a from ct) select * from q where x = 3 and y > 1 order by y;
+with q(x,y) as (select a,b from ct union all select b,a from ct) select count(*), sum(y) from q where x = 3 and y > 1;
+with q(x,y) as (select distinct on (a) a, c from ct order by a, c) select q.y, q from q where q.x = 7;
+with q(x,y) as (select a, case when a > 3 then c end from ct) select * from q where x < 6 order by x;
+drop table ct;

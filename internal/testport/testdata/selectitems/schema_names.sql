@@ -1,0 +1,22 @@
+-- schema.table.column, for tables and views created with and without a schema.
+create table sn1(id int, s text); insert into sn1 values(1,'x'),(2,'y');
+create table public.sn2(id int); insert into sn2 values(2);
+create temp table sn3(id int); insert into sn3 values(7);
+create schema "Sn"; create table "Sn".sn1(id int); insert into "Sn".sn1 values(9);
+select public.sn1.id from public.sn1 order by public.sn1.id desc;
+select public.sn1.id from sn1 where public.sn1.id=2;
+select public.sn1.* from public.sn1;
+select public.sn1 from sn1;
+select public.sn1.id, public.sn2.id, "Sn".sn1.id from sn1 join sn2 on public.sn1.id=public.sn2.id, "Sn".sn1;
+select pg_temp.sn3.id from sn3;
+select (select public.sn1.id from sn2 where public.sn2.id=public.sn1.id) from sn1;
+select public.sn1.id, count(*) from sn1 group by public.sn1.id order by 1;
+update sn1 set s='z' where public.sn1.id=1 returning public.sn1.s;
+delete from sn1 where public.sn1.id=1 returning public.sn1.*;
+insert into sn1 values(5,'q') returning public.sn1.id;
+create view sv1 as select public.sn1.id from public.sn1 where public.sn1.id>1;
+select public.sv1.id from sv1 where public.sv1.id=5;
+select public.sv1.* from public.sv1 order by public.sv1.id;
+select pg_catalog.pg_class.relname from pg_class where pg_catalog.pg_class.relname='sn1';
+drop view sv1; drop table sn1, sn2;
+drop schema "Sn" cascade;

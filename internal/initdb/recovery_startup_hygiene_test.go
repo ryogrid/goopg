@@ -129,10 +129,6 @@ func TestOpenRemovesPreexistingRelcacheInitFile(t *testing.T) {
 // run had already stamped into tuple xmax fields — those stamps are on disk and
 // outlive the process, which is exactly why upstream seeds the counter from
 // checkPointCopy.nextMulti.
-//
-// The assertion is on Runtime.NextMultiXact (Open's half of the wiring);
-// cmd/goopg/main.go turns it into multixact.NewStoreAt. Splitting there is
-// deliberate: the store is process-shared and constructed after Open.
 func TestOpenSeedsMultiXactFromPgControl(t *testing.T) {
 	dir := freshDataDir(t)
 
@@ -149,17 +145,14 @@ func TestOpenSeedsMultiXactFromPgControl(t *testing.T) {
 	}
 	defer func() { _ = rt.Close() }()
 
-	if rt.NextMultiXact != seeded {
-		t.Fatalf("Runtime.NextMultiXact = %d, want %d — the restarted cluster "+
-			"would hand out MultiXactIds the previous run already stamped into "+
-			"tuple xmax fields", rt.NextMultiXact, seeded)
+	if next := rt.MultiXact.Next(); next != seeded {
+		t.Fatalf("next MultiXactId = %d, want %d", next, seeded)
 	}
 }
 
 // TestOpenWithoutControlFileLeavesMultiXactUnseeded is the other direction of
-// S20.4: a hand-assembled directory with no readable pg_control must degrade to
-// the pre-S20.4 behaviour (0, which multixact.NewStoreAt clamps up to
-// FirstMultiXactId) rather than propagating garbage into the allocator.
+// S20.4: a hand-assembled directory with no readable pg_control starts at
+// FirstMultiXactId.
 func TestOpenWithoutControlFileLeavesMultiXactUnseeded(t *testing.T) {
 	dir := freshDataDir(t)
 	if err := os.Remove(filepath.Join(dir, "global", "pg_control")); err != nil {
@@ -172,8 +165,8 @@ func TestOpenWithoutControlFileLeavesMultiXactUnseeded(t *testing.T) {
 	}
 	defer func() { _ = rt.Close() }()
 
-	if rt.NextMultiXact != 0 {
-		t.Fatalf("Runtime.NextMultiXact = %d with no control file, want 0", rt.NextMultiXact)
+	if next := rt.MultiXact.Next(); next != 1 {
+		t.Fatalf("next MultiXactId = %d with no control file, want 1", next)
 	}
 }
 

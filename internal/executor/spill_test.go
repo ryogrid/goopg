@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"math"
+	"math/big"
 	"os"
 	"testing"
 	"time"
@@ -240,6 +242,38 @@ func TestEstimatedRowBytesCountsEnumAndBigNumeric(t *testing.T) {
 	for i, d := range []Datum{enumDatum, NewStringDatum("abc"), NewBytesDatum([]byte("abcd"))} {
 		if got, want := estimatedRowBytes(Row{d}), int64(48+datumVariablePayloadWidth(d)); got != want {
 			t.Errorf("case %d (%v): estimatedRowBytes = %d, ruler says %d", i, d.Kind, got, want)
+		}
+	}
+}
+
+// Nulls are written as their number, a numeric that fits in int64 without big.Int.
+func TestSpillRowWithNullsAndNumerics(t *testing.T) {
+	big1, _ := new(big.Int).SetString("-123456789012345678901234567890", 10)
+	num := func(mant int64, scale int) Datum { return newNumeric(big.NewInt(mant), scale) }
+	rows := []Row{
+		{},
+		{NullDatum},
+		{NullDatum, NullDatum, NullDatum},
+		{num(-5, 2), NullDatum, NullDatum, num(math.MaxInt64, 0), num(math.MinInt64, 20)},
+		{NewIntDatum(1), NullDatum, newNumeric(big1, 3), negativeZero, NewStringDatum(""), NullDatum},
+		append(make(Row, 300), num(700, 2)),
+	}
+	var dst Row
+	for i, want := range rows {
+		got, err := decodeRowPayload(appendRowPayload(nil, want), dst)
+		if err != nil || len(got) != len(want) {
+			t.Fatalf("row %d: %v, %v", i, got, err)
+		}
+		for j := range want {
+			if got[j].Kind != want[j].Kind || got[j].Scale != want[j].Scale || got[j].Format() != want[j].Format() {
+				t.Errorf("row %d column %d: %v, want %v", i, j, got[j].Format(), want[j].Format())
+			}
+		}
+		dst = got // with values that the next row must not keep
+	}
+	for _, bad := range [][]byte{{3, spillNulls}, {3, spillNulls, 0}, {3, spillNulls, 4}, {1, spillSmallNumeric, 1, 2}} {
+		if _, err := decodeRowPayload(bad, nil); err == nil {
+			t.Errorf("% x is accepted", bad)
 		}
 	}
 }

@@ -1,0 +1,109 @@
+5|4|45|-10
+1|2|21|-2
+5|4|45|-10
+1|12
+5|54
+1|12
+5|14
+1
+1
+1
+1
+CREATE INDEX gi ON sy.g USING btree (((a OPERATOR(os.|+|) b)))
+CREATE UNIQUE INDEX gu ON sy.g USING btree (((OPERATOR(os.~~!) a)), b) WHERE (a OPERATOR(os.>>>) 0)
+8|8|88|-16|18
+8|9|98|-16|19
+CREATE INDEX gi ON sy.g USING btree (((a |+| b)))
+CREATE UNIQUE INDEX gu ON sy.g USING btree (((~~! a)), b) WHERE (a >>> 0)
+p1|1|2
+p2|1|6
+p2|1|7
+RANGE (((a |+| b)))
+Seq Scan on p1 p
+  Filter: ((a |+| b) = 21)
+1|7
+1
+CREATE STATISTICS sy.st ON a, (a |+| b) FROM g
+1|1|11|-2
+a|integer|||
+b|integer|||
+c|integer|||generated always as (a |+| b) stored
+d|integer|||generated always as (~~! a) stored
+9|9|99|-18
+9
+20
+20|3
+1|21|-2
+1|21|-2
+5|45|-10
+6|16|-12
+7|17|-14
+8|98|-16
+9|99|-18
+20|50|-40
+1|2|-2
+1|2|-2
+9|21
+9|19
+CHECK ((a >>> 1))
+9|19
+10|20
+ SELECT a,
+    (a |+| 1) AS x
+   FROM ck
+  WHERE (a >>> 0);
+0
+--
+ERROR:  generation expression is not immutable
+ERROR:  duplicate key value violates unique constraint "gu"
+DETAIL:  Key ((~~! a), b)=(-12, 1) already exists.
+ERROR:  functions in index expression must be marked IMMUTABLE
+ERROR:  functions in index predicate must be marked IMMUTABLE
+ERROR:  duplicate key value violates unique constraint "gu"
+DETAIL:  Key ((OPERATOR(os.~~!) a), b)=(-12, 1) already exists.
+ERROR:  no partition of relation "p" found for row
+DETAIL:  Partition key of the failing row contains ((a |+| b)) = (201).
+ERROR:  no partition of relation "l" found for row
+DETAIL:  Partition key of the failing row contains ((a |+| b)) = (21).
+ERROR:  functions in partition key expression must be marked IMMUTABLE
+ERROR:  cannot drop operator |+|(integer,integer) because other objects depend on it
+DETAIL:  column c of table g depends on operator |+|(integer,integer)
+constraint gz_a_check on table gz depends on operator |+|(integer,integer)
+index gi depends on operator |+|(integer,integer)
+table p depends on operator |+|(integer,integer)
+table l depends on operator |+|(integer,integer)
+statistics object st depends on operator |+|(integer,integer)
+column c of table lk depends on operator |+|(integer,integer)
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+ERROR:  cannot drop operator ~~!(NONE,integer) because other objects depend on it
+DETAIL:  column d of table g depends on operator ~~!(NONE,integer)
+index gu depends on operator ~~!(NONE,integer)
+table h depends on operator ~~!(NONE,integer)
+column d of table lk depends on operator ~~!(NONE,integer)
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+ERROR:  cannot drop function gtx(integer,integer) because other objects depend on it
+DETAIL:  operator >>>(integer,integer) depends on function gtx(integer,integer)
+index gu depends on operator >>>(integer,integer)
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+ERROR:  cannot alter type of a column used by a generated column
+DETAIL:  Column "a" is used by generated column "c".
+ERROR:  cannot alter column "a" because it is part of the partition key of relation "p"
+LINE 1: alter table p alter a type bigint;
+                            ^
+NOTICE:  drop cascades to 7 other objects
+DETAIL:  drop cascades to column c of table g
+drop cascades to constraint gz_a_check on table gz
+drop cascades to index gi
+drop cascades to table p
+drop cascades to table l
+drop cascades to statistics object st
+drop cascades to column c of table lk
+ERROR:  new row for relation "ck" violates check constraint "ck_a_check"
+DETAIL:  Failing row contains (3, 21).
+ERROR:  new row for relation "ck" violates check constraint "ck_a_check"
+DETAIL:  Failing row contains (2, 21).
+ERROR:  cannot drop operator >>>(integer,integer) because other objects depend on it
+DETAIL:  index gu depends on operator >>>(integer,integer)
+constraint ck_a_check on table ck depends on operator >>>(integer,integer)
+view v depends on operator >>>(integer,integer)
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.

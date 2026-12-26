@@ -51,9 +51,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/common/fileperm"
@@ -207,27 +207,6 @@ func parseAlterDatabaseConfig(sql string) (alterDatabaseConfigOp, bool) {
 		return alterDatabaseConfigOp{dbName: dbName, configName: configName, reset: true}, true
 	}
 	return alterDatabaseConfigOp{}, false
-}
-
-// configArrayItem runs AlterSetting's GUCArrayAdd / GUCArrayDelete
-// validation and name normalisation (misc.ConfigArrayItem) for one ALTER
-// DATABASE / ROLE ... SET or RESET entry. It returns the name to store, or a
-// non-empty SQLSTATE and message (plus the check hook's DETAIL, if any) when
-// PostgreSQL would reject the entry.
-func configArrayItem(name, value string, reset bool) (string, errcodes.Code, string, string) {
-	var v *string
-	if !reset {
-		v = &value
-	}
-	canon, err := misc.ConfigArrayItem(name, v)
-	if err == nil {
-		return canon, "", "", ""
-	}
-	var aerr *misc.AlterSystemError
-	if errors.As(err, &aerr) {
-		return "", errcodes.Code(aerr.Code), aerr.Msg, aerr.Detail
-	}
-	return "", errcodes.InvalidParameterValue, err.Error(), ""
 }
 
 // splitLeadingConfigName reads the configuration parameter name of a SET /
@@ -536,18 +515,21 @@ func databaseRenameFromAlter(norm string) (name, newName string, ok bool) {
 // new-name-already-exists (42710) checks, then re-keys the catalog database
 // registry (preserving the oid). liveDBName is the calling connection's own
 // database (tryHandleDatabaseDDL's parameter of the same name), needed for
-// the currently-open-database check. Not modelled here (see the deferral
-// ledger): the superuser/CREATEDB-and-owner privilege check PG runs before
-// the rename (like every other database-DDL privilege check in this
-// handler, accept-and-ignore today). The shared pg_database heap row gets the
+// the currently-open-database check. The shared pg_database heap row gets the
 // new name too (M0149-0128). M0134-0117.
-func (s *Server) renameDatabase(name, newName, liveDBName string) error {
+func (s *Server) renameDatabase(name, newName, liveDBName, actingRole string) error {
 	im, isInMem := s.cfg.Catalog.(*catalog.InMemory)
 	if !isInMem || im == nil {
 		return &databaseDDLError{code: errcodes.SystemError, msg: "database rename requires an in-memory catalog"}
 	}
 	if !im.HasDatabase(name) {
 		return &databaseDDLError{code: errcodes.UndefinedObject, msg: fmt.Sprintf("database %q does not exist", name)}
+	}
+	if err := s.checkDatabaseOwner(name, actingRole); err != nil {
+		return err
+	}
+	if !s.mayCreateDatabases(actingRole) {
+		return &databaseDDLError{code: errcodes.InsufficientPrivilege, msg: "permission denied to rename database"}
 	}
 	if strings.EqualFold(name, liveDBName) {
 		return &databaseDDLError{code: errcodes.FeatureNotSupported, msg: "current database cannot be renamed"}
@@ -774,13 +756,7 @@ func extractFirstIdentifierSpan(s string) (name string, end int) {
 // for a CREATE/DROP/ALTER(SET/RESET) DATABASE statement. Mirrors
 // upstream's tag.
 func databaseDDLCommandTag(sql string) string {
-	if _, _, ok := parseAlterDatabaseTablespace(sql); ok {
-		return "ALTER DATABASE"
-	}
-	if _, ok := parseAlterDatabaseConfig(sql); ok {
-		return "ALTER DATABASE"
-	}
-	if _, _, ok := databaseRenameFromAlter(normalizeCompatSQL(sql)); ok {
+	if strings.HasPrefix(normalizeCompatSQL(sql), "alter database ") {
 		return "ALTER DATABASE"
 	}
 	kind, _ := classifyDatabaseDDL(sql)
@@ -796,10 +772,8 @@ func databaseDDLCommandTag(sql string) string {
 
 // resolveActingRoleOID resolves actingRole (the connTx.NonSuperuserRole
 // convention: "" means the bootstrap superuser) to a role OID, for recording
-// as pg_database.datdba / checking DROP DATABASE ownership. Falls back to
-// catalog.BootstrapSuperuserOID when the catalog doesn't expose RoleOID or
-// the name isn't registered — defensive; a live session's own effective role
-// is always registered in practice.
+// as pg_database.datdba and for the permission checks. Falls back to
+// catalog.BootstrapSuperuserOID only when the catalog has no roles.
 func (s *Server) resolveActingRoleOID(actingRole string) uint32 {
 	if actingRole == "" {
 		return catalog.BootstrapSuperuserOID
@@ -808,10 +782,10 @@ func (s *Server) resolveActingRoleOID(actingRole string) uint32 {
 	if !ok {
 		return catalog.BootstrapSuperuserOID
 	}
-	if oid, found := im.RoleOID(actingRole); found {
-		return oid
-	}
-	return catalog.BootstrapSuperuserOID
+	// 0, no role at all, when the role was dropped under the session: it must
+	// not act as the bootstrap superuser.
+	oid, _ := im.RoleOID(actingRole)
+	return oid
 }
 
 // resolveCreateDatabaseTemplate resolves templateName to the real dbOid
@@ -822,8 +796,7 @@ func (s *Server) resolveActingRoleOID(actingRole string) uint32 {
 // (mirrors dbcommands.c createdb()'s get_db_info ERRCODE_UNDEFINED_DATABASE
 // check). Beyond that, three shapes are distinguished:
 //
-//   - templateName resolves to catalog.DefaultDBOid ("postgres",
-//     see the dual-mirror note below), or genuinely has zero user content:
+//   - the template has no user content:
 //     returns (0, nil, nil, nil, nil) — "nothing to copy", the caller
 //     proceeds exactly like a plain CREATE DATABASE (unchanged pre-existing
 //     behavior, relied on by TestTryHandleDatabaseDDLCreateEmptyTemplateSucceeds).
@@ -847,23 +820,8 @@ func (s *Server) resolveActingRoleOID(actingRole string) uint32 {
 //     radius bounded, without also having to invent index-file cloning or
 //     typed-table cloning in the same pass.
 //
-// The emptiness/kind checks are skipped entirely when templateName resolves
-// to catalog.DefaultDBOid: "template1" and "postgres" both alias that one
-// shared oid in goopg's current architecture (the pre-existing postgres/
-// DefaultDBOid dual-mirror, design 0122-0018-per-database-catalog-
-// namespace.md) — a legacy namespace that predates per-database storage
-// isolation and that every fixture and pre-4c code path still writes real
-// user tables into. There is no way to tell "template1's own content" apart
-// from "postgres's own content" at that shared oid, so any check there would
-// misfire on every server that has ever created a table (the overwhelmingly
-// common case) — skip it and keep the exact pre-existing behavior (silently
-// produce an empty new database) there, same as before this loop. Only a
-// template that resolves to its OWN distinct, CreateDatabase-allocated dbOid
-// (any other registered database, or template0's fixed, never-aliased oid 4)
-// gets the new checks, since only there are they reliable/meaningful
-// questions. A catalog that doesn't expose databaseTemplateRegistry (some
-// test/embedded paths) skips every check, matching every other soft-typed-
-// interface fallback in this file.
+// A catalog that doesn't expose databaseTemplateRegistry (some test/embedded
+// paths) skips every check.
 func (s *Server) resolveCreateDatabaseTemplate(templateName string) (srcOid uint32, tables []*catalog.Table, sequences []executor.SeqInfo, views []*catalog.Table, matViews []*catalog.Table, err error) {
 	tmpl, ok := s.cfg.Catalog.(databaseTemplateRegistry)
 	if !ok {
@@ -884,9 +842,6 @@ func (s *Server) resolveCreateDatabaseTemplate(templateName string) (srcOid uint
 			msg:  fmt.Sprintf("cannot use invalid database \"%s\" as template", templateName),
 			hint: "Use DROP DATABASE to drop invalid databases.",
 		}
-	}
-	if oid == catalog.DefaultDBOid {
-		return 0, nil, nil, nil, nil, nil
 	}
 	// Indexes on plain user tables are copied with their tables
 	// (copyTemplateTables, M0149-0029a). An index on anything else — a
@@ -1018,7 +973,12 @@ func (s *Server) createDatabaseByFileCopy(oid, srcDB, srcSpc, dstSpc uint32) err
 			return err
 		}
 	}
-	return initdb.CopyDatabaseDirectory(s.cfg.Pool.Manager().DataDir(), srcDB, srcSpc, oid, dstSpc)
+	if err := initdb.CopyDatabaseDirectory(s.cfg.Pool.Manager().DataDir(), srcDB, srcSpc, oid, dstSpc); err != nil {
+		return err
+	}
+	s.cfg.VM.CopyDatabase(srcDB, oid)
+	s.cfg.FSM.CopyDatabase(srcDB, oid)
+	return nil
 }
 
 // registerSystemCatalogsForNewDB registers pg_type/pg_attribute (M0143-0002e,
@@ -1180,6 +1140,8 @@ func (s *Server) removeDatabasePhysicalDirectory(oid uint32) {
 	if dataDir == "" {
 		return
 	}
+	s.cfg.VM.DropDatabase(oid) // the next checkpoint must not write forks there
+	s.cfg.FSM.DropDatabase(oid)
 	_ = initdb.RemovePerDatabaseScaffolding(dataDir, oid)
 }
 
@@ -1204,7 +1166,7 @@ func (s *Server) removeDatabasePhysicalDirectory(oid uint32) {
 // whole new database registration/directory, but rollbackTemplateCopy keeps
 // the in-memory catalog's per-oid namespace map from carrying a half-copied
 // table set even for that brief window.
-func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Table) error {
+func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Table, objects *catalog.TemplateObjects, numbers executor.StoredNumbers) error {
 	im, ok := s.cfg.Catalog.(*catalog.InMemory)
 	if !ok {
 		// No concrete InMemory catalog to clone into (some test/embedded
@@ -1231,16 +1193,25 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 		// copied, as PG copies the template's catalogs verbatim: owner,
 		// NOT NULL and CHECK constraints, relfilenode, reloptions
 		// (M0149-0029a; before, only the name and columns were carried).
-		newTbl := cloneTemplateTable(srcTbl, newOid)
+		newTbl := cloneTemplateTable(srcTbl, newOid, objects)
+		if err := numbers.Table(newTbl); err != nil {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("cloning table %q: %w", srcTbl.Name, err)
+		}
+		im.CopyObjectACL(catalog.ObjectACLKey(srcOid, srcTbl.OID), catalog.ObjectACLKey(newOid, newTbl.OID))
 		if err := im.TryRegisterUserTable(newTbl, newOid); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("cloning table %q: %w", srcTbl.Name, err)
 		}
-		oldRel := storage.RelFileNode{TblOid: srcTbl.Tablespace, DBOid: srcOid, RelOid: tableFileOID(srcTbl), Fork: storage.MainFork}
-		newRel := storage.RelFileNode{TblOid: newTbl.Tablespace, DBOid: newOid, RelOid: tableFileOID(newTbl), Fork: storage.MainFork}
+		oldRel := storage.RelFileNode{TblOid: srcTbl.Tablespace, DBOid: srcOid, RelOid: srcTbl.FileOID(), Fork: storage.MainFork}
+		newRel := storage.RelFileNode{TblOid: newTbl.Tablespace, DBOid: newOid, RelOid: newTbl.FileOID(), Fork: storage.MainFork}
 		if err := s.copyTemplateRelationFile(oldRel, newRel); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("copying relation file for table %q: %w", srcTbl.Name, err)
+		}
+		if err := s.copyTemplateToast(oldRel, newRel); err != nil {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("copying the TOAST data of table %q: %w", srcTbl.Name, err)
 		}
 		if err := s.syncCopiedTableCatalogHeap(newOid, newTbl); err != nil {
 			s.rollbackTemplateCopy(newOid)
@@ -1252,6 +1223,10 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 		// dbcommands.c), indexes included. M0149-0029a.
 		for _, srcIdx := range indexesByTable[srcTbl.OID] {
 			newIdx := cloneTemplateIndex(srcIdx, newTbl, newOid)
+			if err := numbers.Index(newIdx); err != nil {
+				s.rollbackTemplateCopy(newOid)
+				return fmt.Errorf("cloning index %q: %w", srcIdx.Name, err)
+			}
 			if err := im.RegisterClonedIndex(newIdx, newOid); err != nil {
 				s.rollbackTemplateCopy(newOid)
 				return fmt.Errorf("cloning index %q: %w", srcIdx.Name, err)
@@ -1273,21 +1248,12 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 	return nil
 }
 
-// tableFileOID is the relation-file OID of a table: its relfilenode when a
-// rewrite gave it one, else its OID.
-func tableFileOID(t *catalog.Table) uint32 {
-	if t.RelFileNodeOID != 0 {
-		return t.RelFileNodeOID
-	}
-	return t.OID
-}
-
 // cloneTemplateTable copies a template table into database newOid: every
 // field, with the slices copied so the clone shares no backing array with
 // the template, and the planner statistics dropped (the new database has
 // its own pg_statistic, empty until ANALYZE — PG copies pg_statistic too,
 // ledgered).
-func cloneTemplateTable(src *catalog.Table, newOid uint32) *catalog.Table {
+func cloneTemplateTable(src *catalog.Table, newOid uint32, objects *catalog.TemplateObjects) *catalog.Table {
 	t := *src
 	t.DBOid = newOid
 	t.Stats = nil
@@ -1296,13 +1262,30 @@ func cloneTemplateTable(src *catalog.Table, newOid uint32) *catalog.Table {
 	t.NamedChecks = append([]catalog.NamedCheckConstraint(nil), src.NamedChecks...)
 	t.NotNullConstraints = append([]catalog.NamedNotNullConstraint(nil), src.NotNullConstraints...)
 	t.ForeignKeys = append([]catalog.ForeignKey(nil), src.ForeignKeys...)
-	t.Triggers = append([]catalog.Trigger(nil), src.Triggers...)
+	t.Triggers = cloneTemplateTriggers(src, src.OID, objects)
+	t.InternalTriggers = append([]catalog.Trigger(nil), src.InternalTriggers...)
 	t.Policies = append([]catalog.PolicyInfo(nil), src.Policies...)
+	t.PartitionKeyExprs = append([]parser.Expr(nil), src.PartitionKeyExprs...)
 	t.Rules = append([]catalog.RuleInfo(nil), src.Rules...)
 	t.ForeignOptions = append([]string(nil), src.ForeignOptions...)
 	t.ToastReloptions = append([]string(nil), src.ToastReloptions...)
 	t.InheritsParentOIDs = append([]uint32(nil), src.InheritsParentOIDs...)
 	return &t
+}
+
+func cloneTemplateTriggers(src *catalog.Table, tableOID uint32, objects *catalog.TemplateObjects) []catalog.Trigger {
+	triggers := append([]catalog.Trigger(nil), src.Triggers...)
+	for i := range triggers {
+		trig := &triggers[i]
+		trig.TableOID = tableOID
+		if objects != nil && trig.FuncOID >= catalog.FirstUserOID {
+			trig.FuncOID = objects.OIDs[catalog.ObjectAddress{Class: catalog.ProcedureRelationId, OID: trig.FuncOID}]
+		}
+		if trig.WhenExpr != nil {
+			trig.StoredWhen = "" // it may call functions of the template
+		}
+	}
+	return triggers
 }
 
 // cloneTemplateIndex copies a template index onto newTbl in database newOid,
@@ -1359,19 +1342,16 @@ func (s *Server) copyTemplateSequences(srcOid, newOid uint32, sequences []execut
 		payload.DBOid = newOid
 		executor.RestoreSequenceFromWAL(payload)
 		executor.CreateSequenceCatalogRelation(im, seqObjName, name, newOid)
-		// As CREATE SEQUENCE stores it: the pg_class row, by which a restart
-		// finds the sequence, then its definition.
+		// The pg_class row, by which a restart finds the sequence. For its
+		// definition see storeTemplateSequences.
 		if err := s.runCopiedCatalogHeapTxn(newOid, func(ectx *executor.Context) error {
 			if seqTbl, ok := im.LookupTable(seqObjName, newOid); ok {
 				if srcTbl, ok := im.LookupTable(seqObjName, srcOid); ok {
 					seqTbl.Unlogged = srcTbl.Unlogged
 					copyRelationOwner(im, srcTbl, seqTbl)
 				}
-				if err := executor.SyncTableToCatalogHeap(ectx, seqTbl); err != nil {
-					return err
-				}
+				return executor.SyncTableToCatalogHeap(ectx, seqTbl)
 			}
-			executor.WALLogSequenceState(ectx, name)
 			return nil
 		}); err != nil {
 			s.rollbackTemplateCopy(newOid)
@@ -1379,6 +1359,21 @@ func (s *Server) copyTemplateSequences(srcOid, newOid uint32, sequences []execut
 		}
 	}
 	return nil
+}
+
+// storeTemplateSequences writes the definitions of the copied sequences, and
+// which column owns them: the tables must be there.
+func (s *Server) storeTemplateSequences(newOid uint32, sequences []executor.SeqInfo) error {
+	return s.runCopiedCatalogHeapTxn(newOid, func(ectx *executor.Context) error {
+		for _, si := range sequences {
+			name := si.Name
+			if si.Schema != "" && si.Schema != "public" {
+				name = si.Schema + "." + si.Name
+			}
+			executor.WALLogSequenceState(ectx, name)
+		}
+		return nil
+	})
 }
 
 // copyTemplateViews clones each of the template's plain (non-materialized)
@@ -1396,7 +1391,7 @@ func (s *Server) copyTemplateSequences(srcOid, newOid uint32, sequences []execut
 // catalog.Table entries (source and clone): once created, a view's Query is
 // only ever replaced wholesale by a later CREATE OR REPLACE VIEW on that
 // same name/dbOid, never mutated in place.
-func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table) error {
+func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table, objects *catalog.TemplateObjects) error {
 	im, ok := s.cfg.Catalog.(*catalog.InMemory)
 	if !ok {
 		// No concrete InMemory catalog to clone into (some test/embedded
@@ -1425,7 +1420,30 @@ func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table) error 
 		newTbl.SecurityBarrierSet = srcView.SecurityBarrierSet
 		newTbl.SecurityInvoker = srcView.SecurityInvoker
 		newTbl.SecurityInvokerSet = srcView.SecurityInvokerSet
+		newTbl.Triggers = cloneTemplateTriggers(srcView, newTbl.OID, objects)
+		newTbl.Rules = append([]catalog.RuleInfo(nil), srcView.Rules...)
 		copyRelationOwner(im, srcView, newTbl)
+	}
+	return nil
+}
+
+// storeTemplateViews writes the rows of the views, once all relations of the new
+// database have their OIDs.
+func (s *Server) storeTemplateViews(newOid uint32, views []*catalog.Table, numbers executor.StoredNumbers) error {
+	im, ok := s.cfg.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	for _, srcView := range views {
+		newTbl, ok := im.LookupTable(srcView.ExplicitName(), newOid)
+		if !ok {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("the copy of view %q is lost", srcView.Name)
+		}
+		if err := numbers.Table(newTbl); err != nil {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("cloning view %q: %w", srcView.Name, err)
+		}
 		if err := s.syncCopiedTableCatalogHeap(newOid, newTbl); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("syncing catalog heap for view %q: %w", srcView.Name, err)
@@ -1433,6 +1451,37 @@ func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table) error 
 	}
 	return nil
 }
+// templateNumbers are the OIDs of the objects of the database dst that are copies
+// of those of src, by the latter.
+func (s *Server) templateNumbers(src, dst uint32, objects *catalog.TemplateObjects) executor.StoredNumbers {
+	numbers := executor.StoredNumbers{}
+	if objects != nil {
+		for from, to := range objects.OIDs {
+			if from.Class == catalog.ProcedureRelationId || from.Class == catalog.OperatorRelationId {
+				numbers[from.OID] = to
+			}
+		}
+	}
+	if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+		for _, t := range im.UserRelations(dst) {
+			if from, ok := im.LookupTable(t.ExplicitName(), src); ok {
+				numbers[from.OID] = t.OID
+			}
+		}
+		if rs := im.Routines(); rs != nil {
+			for _, r := range rs.List() {
+				if r.DBOid == dst {
+					r.ArgDefaults = slices.Clone(r.ArgDefaults)
+					for i := range r.ArgDefaults {
+						r.ArgDefaults[i] = numbers.Text(r.ArgDefaults[i])
+					}
+				}
+			}
+		}
+	}
+	return numbers
+}
+
 // copyTemplateMatViews clones each of the template's materialized views into
 // newOid. A materialized view combines both siblings above: like
 // copyTemplateTables, it owns real heap storage (execCreateMatView's
@@ -1447,7 +1496,7 @@ func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table) error 
 // internal/initdb/matview_ddl_recovery.go's replay locates the reloaded
 // table via LookupTableByOIDAllDBs, which is dbOid-agnostic and needs no
 // changes for a copy living under a different dbOid than its source.
-func (s *Server) copyTemplateMatViews(srcOid, newOid uint32, matViews []*catalog.Table) error {
+func (s *Server) copyTemplateMatViews(newOid uint32, matViews []*catalog.Table) error {
 	im, ok := s.cfg.Catalog.(*catalog.InMemory)
 	if !ok {
 		// No concrete InMemory catalog to clone into (some test/embedded
@@ -1478,11 +1527,36 @@ func (s *Server) copyTemplateMatViews(srcOid, newOid uint32, matViews []*catalog
 		newTbl.View = srcMV.View
 		newTbl.ViewDef = srcMV.ViewDef
 		copyRelationOwner(im, srcMV, newTbl)
-		oldRel := storage.RelFileNode{DBOid: srcOid, RelOid: srcMV.OID, Fork: storage.MainFork}
-		newRel := storage.RelFileNode{DBOid: newOid, RelOid: newTbl.OID, Fork: storage.MainFork}
+	}
+	return nil
+}
+
+// storeTemplateMatViews copies their files and writes their rows, as
+// storeTemplateViews does.
+func (s *Server) storeTemplateMatViews(srcOid, newOid uint32, matViews []*catalog.Table, numbers executor.StoredNumbers) error {
+	im, ok := s.cfg.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	for _, srcMV := range matViews {
+		newTbl, ok := im.LookupTable(srcMV.ExplicitName(), newOid)
+		if !ok {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("the copy of materialized view %q is lost", srcMV.Name)
+		}
+		if err := numbers.Table(newTbl); err != nil {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("cloning materialized view %q: %w", srcMV.Name, err)
+		}
+		oldRel := storage.RelFileNode{DBOid: srcOid, RelOid: srcMV.FileOID(), Fork: storage.MainFork}
+		newRel := storage.RelFileNode{DBOid: newOid, RelOid: newTbl.FileOID(), Fork: storage.MainFork}
 		if err := s.copyTemplateRelationFile(oldRel, newRel); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("copying relation file for materialized view %q: %w", srcMV.Name, err)
+		}
+		if err := s.copyTemplateToast(oldRel, newRel); err != nil {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("copying the TOAST data of materialized view %q: %w", srcMV.Name, err)
 		}
 		if err := s.syncCopiedTableCatalogHeap(newOid, newTbl); err != nil {
 			s.rollbackTemplateCopy(newOid)
@@ -1630,9 +1704,7 @@ func (s *Server) runCopiedCatalogHeapTxn(newOid uint32, fn func(*executor.Contex
 		// own nil-Pool fallback.
 		return nil
 	}
-	ectx := executor.NewContext()
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
+	ectx := s.newExecContext()
 	ectx.CurrentDatabaseOid = newOid
 	if !executor.CatalogHeapSyncAvailable(ectx) {
 		// pg_attribute isn't registered as a real heap-backed table in this
@@ -1655,10 +1727,8 @@ func (s *Server) runCopiedCatalogHeapTxn(newOid uint32, fn func(*executor.Contex
 	if err != nil {
 		return fmt.Errorf("snapshot for catalog-heap sync transaction: %w", err)
 	}
-	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.Tx = tx
 	ectx.Snap = snap
-	ectx.WAL = s.cfg.WAL
 	if err := fn(ectx); err != nil {
 		return err
 	}
@@ -1704,9 +1774,7 @@ func (s *Server) runPgDatabaseHeapTxn(fn func(*executor.Context) error) error {
 	if s.cfg.Pool == nil || s.cfg.TxnMgr == nil {
 		return nil
 	}
-	ectx := executor.NewContext()
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
+	ectx := s.newExecContext()
 	ectx.CurrentDatabaseOid = catalog.DefaultDBOid
 	if !executor.CatalogHeapSyncAvailable(ectx) {
 		return nil
@@ -1725,10 +1793,8 @@ func (s *Server) runPgDatabaseHeapTxn(fn func(*executor.Context) error) error {
 	if err != nil {
 		return fmt.Errorf("snapshot for pg_database sync transaction: %w", err)
 	}
-	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.Tx = tx
 	ectx.Snap = snap
-	ectx.WAL = s.cfg.WAL
 	if err := fn(ectx); err != nil {
 		return err
 	}
@@ -1750,9 +1816,7 @@ func (s *Server) syncDbRoleSettingHeap(setDatabase, setRole uint32, entries []st
 	if s.cfg.Pool == nil || s.cfg.TxnMgr == nil {
 		return nil
 	}
-	ectx := executor.NewContext()
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
+	ectx := s.newExecContext()
 	ectx.CurrentDatabaseOid = catalog.DefaultDBOid // resolve pg_attribute for the heap-sync guard
 	if !executor.CatalogHeapSyncAvailable(ectx) {
 		return nil
@@ -1771,10 +1835,8 @@ func (s *Server) syncDbRoleSettingHeap(setDatabase, setRole uint32, entries []st
 	if err != nil {
 		return fmt.Errorf("snapshot for pg_db_role_setting sync transaction: %w", err)
 	}
-	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.Tx = tx
 	ectx.Snap = snap
-	ectx.WAL = s.cfg.WAL
 	if err := executor.SyncDbRoleSettingRow(ectx, setDatabase, setRole, entries); err != nil {
 		return err
 	}
@@ -1783,18 +1845,6 @@ func (s *Server) syncDbRoleSettingHeap(setDatabase, setRole uint32, entries []st
 	}
 	committed = true
 	return nil
-}
-
-// actingRoleIsSuperuser reports whether actingRole (see resolveActingRoleOID)
-// currently holds the SUPERUSER attribute — the escape hatch dropdb()'s
-// object_ownercheck grants a superuser regardless of database ownership.
-func (s *Server) actingRoleIsSuperuser(actingRole string) bool {
-	oid := s.resolveActingRoleOID(actingRole)
-	im, ok := s.cfg.Catalog.(*catalog.InMemory)
-	if !ok {
-		return oid == catalog.BootstrapSuperuserOID
-	}
-	return im.IsSuperuser(oid)
 }
 
 // tryHandleDatabaseDDL returns (handled, notice, err). When handled is true
@@ -1840,14 +1890,30 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		return true, "", s.alterDatabaseSetTablespace(db, spc, liveDBName, actingRole)
 	}
 	if op, ok := parseAlterDatabaseConfig(sql); ok {
-		return s.applyAlterDatabaseConfig(op, liveDBName, resolveCurrent)
+		if err := s.checkDatabaseOwner(s.settingDatabaseName(op.dbName), actingRole); err != nil {
+			return true, "", err
+		}
+		return s.applyAlterDatabaseConfig(st, op, resolveCurrent)
 	}
 	if oldName, newName, ok := databaseRenameFromAlter(normalizeCompatSQL(sql)); ok {
-		return true, "", s.renameDatabase(oldName, newName, liveDBName)
+		return true, "", s.renameDatabase(oldName, newName, liveDBName, actingRole)
+	}
+	if db, owner, ok := parseAlterDatabaseOwner(sql); ok {
+		return true, "", s.alterDatabaseOwner(db, owner, roleActor{acting: actingRole, session: st.sessionUser()})
+	}
+	if m := alterDatabaseNameRe.FindStringSubmatch(sql); m != nil {
+		// The option list and REFRESH COLLATION VERSION, which the
+		// compatibility tier accepts without effect.
+		err := s.checkDatabaseOwner(sqlIdentName(m[1]), actingRole)
+		return err != nil, "", err
 	}
 	kind, name := classifyDatabaseDDL(sql)
 	if kind == databaseDDLNone {
 		return false, "", nil
+	}
+	if st != nil && st.inBlock {
+		return true, "", &databaseDDLError{code: errcodes.ActiveSQLTransaction,
+			msg: databaseDDLCommandTag(sql) + " cannot run inside a transaction block"}
 	}
 	if name == "" {
 		return true, "", &databaseDDLError{code: errcodes.SyntaxError, msg: "missing database name"}
@@ -1872,8 +1938,18 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		if err != nil {
 			return true, "", err
 		}
+		owner, err := s.checkCreateDatabase(sql, actingRole)
+		if err != nil {
+			return true, "", err
+		}
 		srcOid, tmplTables, tmplSequences, tmplViews, tmplMatViews, err := s.resolveCreateDatabaseTemplate(templateName)
 		if err != nil {
+			return true, "", err
+		}
+		if err := s.checkCopyDatabase(templateName, actingRole); err != nil {
+			return true, "", err
+		}
+		if err := s.checkTemplateObjects(templateName); err != nil {
 			return true, "", err
 		}
 		// M0122-0008: validate ENCODING option before creating the
@@ -1941,26 +2017,16 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 				}
 			}
 		}
-		if srcOid != 0 {
-			// PG: dbcommands.c createdb(), CountOtherDBBackends(src_dboid)
-			// (ERRCODE_OBJECT_IN_USE) — real PostgreSQL refuses to copy a
-			// template while another backend is connected to it (mirrors the
-			// DROP DATABASE busy guard further below). Only meaningful once
-			// there is real template content to copy: the pre-existing
-			// empty-template path (tmplTables/tmplSequences/tmplViews == nil,
-			// whether the template genuinely has none or aliases DefaultDBOid)
-			// needs no such guard, preserving
-			// TestTryHandleDatabaseDDLCreateEmptyTemplateSucceeds's behavior.
-			if s.cfg.Activity != nil {
-				if s.otherBackendsStay(templateName, liveDBName) {
-					return true, "", &databaseDDLError{
-						code: errcodes.ObjectInUse,
-						msg:  fmt.Sprintf("source database %q is being accessed by other users", templateName),
-					}
+		// createdb: CountOtherDBBackends(src_dboid), ERRCODE_OBJECT_IN_USE.
+		if s.cfg.Activity != nil && templateName != "" {
+			if n := s.otherBackendsStay(templateName, liveDBName); n > 0 {
+				return true, "", &databaseDDLError{
+					code:   errcodes.ObjectInUse,
+					msg:    fmt.Sprintf("source database \"%s\" is being accessed by other users", templateName),
+					detail: busyDatabaseDetail(n),
 				}
 			}
 		}
-		owner := s.resolveActingRoleOID(actingRole)
 		oid, err := cat.CreateDatabase(name, owner)
 		if err != nil {
 			if errors.Is(err, catalog.ErrDatabaseExists) {
@@ -2058,9 +2124,8 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// SCHEMA writes them — before the relation copy, whose tables may
 		// live in those schemas. M0119-0006.
 		//
-		// srcOid 0 is a template without user objects, or postgres, whose
-		// other objects are not copied (resolveCreateDatabaseTemplate).
-		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && (srcOid != 0 || templateName == "postgres") {
+		// srcOid 0 is a template without user objects.
+		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && srcOid != 0 {
 			for _, schema := range im.CopyUserSchemas(srcOid, oid) {
 				if s.cfg.Pool == nil {
 					continue
@@ -2081,51 +2146,37 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 			s.removeDatabasePhysicalDirectory(oid)
 			return true, "", cerr
 		}
-		if len(tmplTables) > 0 {
-			// M0122-0007 4e (last item): copy the template's relation files +
-			// register fresh catalog.Table entries under the new dbOid BEFORE
-			// the WAL append below makes the CREATE durable — same physical-
-			// artifact-before-commit ordering as createDatabasePhysicalDirectory.
-			if cerr := s.copyTemplateTables(srcOid, oid, tmplTables); cerr != nil {
-				s.rollbackTemplateCopy(oid)
-				_ = cat.DropDatabase(name)
-				s.removeDatabasePhysicalDirectory(oid)
-				return true, "", cerr
-			}
+		// The relations with an OID of their own come first: the expressions of
+		// the tables and views hold the OIDs of what they name.
+		cerr = s.copyTemplateSequences(srcOid, oid, tmplSequences)
+		if cerr == nil {
+			cerr = s.copyTemplateViews(oid, tmplViews, tmplObjects)
 		}
-		if len(tmplSequences) > 0 {
-			// M0122-0007 4e follow-up 41: sequences have no relation file, so
-			// this runs independently of the table-copy branch above (a
-			// template can contain either, both, or neither).
-			if cerr := s.copyTemplateSequences(srcOid, oid, tmplSequences); cerr != nil {
-				s.rollbackTemplateCopy(oid)
-				_ = cat.DropDatabase(name)
-				s.removeDatabasePhysicalDirectory(oid)
-				return true, "", cerr
-			}
+		if cerr == nil {
+			cerr = s.copyTemplateMatViews(oid, tmplMatViews)
 		}
-		if len(tmplViews) > 0 {
-			// M0122-0007 4e follow-up 42: plain views have no relation file
-			// either, so this runs independently of the table/sequence-copy
-			// branches above (a template can contain any combination).
-			if cerr := s.copyTemplateViews(oid, tmplViews); cerr != nil {
-				s.rollbackTemplateCopy(oid)
-				_ = cat.DropDatabase(name)
-				s.removeDatabasePhysicalDirectory(oid)
-				return true, "", cerr
-			}
+		numbers := s.templateNumbers(srcOid, oid, tmplObjects)
+		// M0122-0007 4e (last item): copy the template's relation files +
+		// register fresh catalog.Table entries under the new dbOid BEFORE
+		// the WAL append below makes the CREATE durable — same physical-
+		// artifact-before-commit ordering as createDatabasePhysicalDirectory.
+		if cerr == nil {
+			cerr = s.copyTemplateTables(srcOid, oid, tmplTables, tmplObjects, numbers)
 		}
-		if len(tmplMatViews) > 0 {
-			// M0122-0007 4e follow-up 43: a materialized view needs its
-			// relation file physically copied like a plain table, so this
-			// runs independently of (but after) the table-copy branch above
-			// — same physical-artifact-before-commit ordering.
-			if cerr := s.copyTemplateMatViews(srcOid, oid, tmplMatViews); cerr != nil {
-				s.rollbackTemplateCopy(oid)
-				_ = cat.DropDatabase(name)
-				s.removeDatabasePhysicalDirectory(oid)
-				return true, "", cerr
-			}
+		if cerr == nil && len(tmplSequences) > 0 {
+			cerr = s.storeTemplateSequences(oid, tmplSequences)
+		}
+		if cerr == nil {
+			cerr = s.storeTemplateViews(oid, tmplViews, numbers)
+		}
+		if cerr == nil {
+			cerr = s.storeTemplateMatViews(srcOid, oid, tmplMatViews, numbers)
+		}
+		if cerr != nil {
+			s.rollbackTemplateCopy(oid)
+			_ = cat.DropDatabase(name)
+			s.removeDatabasePhysicalDirectory(oid)
+			return true, "", cerr
 		}
 		if cerr := s.storeTemplateObjects(srcOid, oid, name, tmplObjects); cerr != nil {
 			s.rollbackTemplateCopy(oid)
@@ -2190,11 +2241,8 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// aclchk.c's "must be owner of database %s"). Checked immediately
 		// after the existence lookup, before every other guard below —
 		// matches dbcommands.c's real ordering.
-		if owner := cat.DatabaseOwner(name); owner != s.resolveActingRoleOID(actingRole) && !s.actingRoleIsSuperuser(actingRole) {
-			return true, "", &databaseDDLError{
-				code: errcodes.InsufficientPrivilege,
-				msg:  fmt.Sprintf("must be owner of database %s", name),
-			}
+		if err := s.checkDatabaseOwner(name, actingRole); err != nil {
+			return true, "", err
 		}
 		// PG: dropdb(), "Disallow dropping a DB that is marked istemplate"
 		// (ERRCODE_WRONG_OBJECT_TYPE). goopg has no ALTER DATABASE ...
@@ -2234,20 +2282,17 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		}
 		// PG: dropdb(), "Attempt to terminate all existing connections to
 		// the target database if the user has requested to do so"
-		// (dbcommands.c, `if (force) TerminateOtherDBBackends(db_id)`). Only
-		// WITH (FORCE) exercises this path; a plain DROP DATABASE keeps the
-		// pre-existing single immediate busy check below unchanged — out of
-		// scope here (see waitForDatabaseBackendsToDrain's doc comment).
+		// (dbcommands.c, `if (force) TerminateOtherDBBackends(db_id)`).
 		if dropDatabaseHasForce(sql) {
 			s.terminateOtherDBBackends(name)
-			s.waitForDatabaseBackendsToDrain(name)
 		}
 		// PG: dropdb(), CountOtherDBBackends() (ERRCODE_OBJECT_IN_USE).
 		if s.cfg.Activity != nil {
-			if n := s.cfg.Activity.CountByDatName(name); n > 0 {
+			if n := s.otherBackendsStay(name, liveDBName); n > 0 {
 				return true, "", &databaseDDLError{
-					code: errcodes.ObjectInUse,
-					msg:  fmt.Sprintf("database %q is being accessed by other users", name),
+					code:   errcodes.ObjectInUse,
+					msg:    fmt.Sprintf("database \"%s\" is being accessed by other users", name),
+					detail: busyDatabaseDetail(n),
 				}
 			}
 		}
@@ -2362,25 +2407,6 @@ func (s *Server) terminateOtherDBBackends(name string) {
 			continue
 		}
 		s.cancelReg.terminateByPID(uint32(pid))
-	}
-}
-
-// waitForDatabaseBackendsToDrain polls CountByDatName(name) for up to 5
-// seconds (50 tries * 100ms), mirroring CountOtherDBBackends' own retry loop
-// (procarray.c) — the window a just-terminated backend needs to actually
-// unregister itself before tryHandleDatabaseDDL's busy check (immediately
-// following the caller of this function) runs. Unlike upstream, this is
-// only invoked from the WITH (FORCE) path: a plain DROP DATABASE keeps its
-// pre-existing single immediate check (no wait), since CountOtherDBBackends'
-// unconditional 5s retry-wait is a separate, not-yet-ported behaviour change
-// that isn't needed to make FORCE itself work — see M0122-0007 remaining
-// items in fix_plan.md.
-func (s *Server) waitForDatabaseBackendsToDrain(name string) {
-	for tries := 0; tries < 50; tries++ {
-		if s.cfg.Activity.CountByDatName(name) == 0 {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 
@@ -2506,10 +2532,7 @@ type databaseTemplateRegistry interface {
 
 // applyAlterDatabaseConfig applies a parsed ALTER DATABASE ... SET/RESET
 // operation, mirroring tryHandleDatabaseDDL's (handled, notice, err) shape.
-// Naming any database other than the connection's own liveDBName is a
-// silent no-op (handled=true, err=nil) — see tryHandleDatabaseDDL's doc
-// comment for why.
-func (s *Server) applyAlterDatabaseConfig(op alterDatabaseConfigOp, liveDBName string, resolveCurrent currentGUCResolver) (bool, string, error) {
+func (s *Server) applyAlterDatabaseConfig(st *ddlCallState, op alterDatabaseConfigOp, resolveCurrent currentGUCResolver) (bool, string, error) {
 	if s.cfg.Catalog == nil {
 		return false, "", nil
 	}
@@ -2553,20 +2576,12 @@ func (s *Server) applyAlterDatabaseConfig(op alterDatabaseConfigOp, liveDBName s
 	if op.valueErr != nil {
 		return true, "", &databaseDDLError{code: errcodes.InvalidParameterValue, msg: op.valueErr.Error()}
 	}
-	if !op.resetAll {
-		name, code, msg, detail := configArrayItem(op.configName, op.configValue, op.reset)
-		if code != "" {
-			return true, "", &databaseDDLError{code: code, msg: msg, detail: detail}
-		}
-		op.configName = name
-	}
-	switch {
-	case op.resetAll:
-		cat.ResetAllDatabaseConfig(dbOid)
-	case op.reset:
-		cat.ResetDatabaseConfig(dbOid, op.configName)
-	default:
-		cat.SetDatabaseConfig(dbOid, op.configName, op.configValue)
+	if err := alterSetting(cat.DatabaseConfigEntries(dbOid), op.configName, op.configValue, op.reset, op.resetAll, st.settingChecks(), settingStore{
+		set:      func(name, value string) { cat.SetDatabaseConfig(dbOid, name, value) },
+		reset:    func(name string) { cat.ResetDatabaseConfig(dbOid, name) },
+		resetAll: func() { cat.ResetAllDatabaseConfig(dbOid) },
+	}); err != nil {
+		return true, "", &databaseDDLError{code: err.Code, msg: err.Message, detail: err.Detail, hint: err.Hint}
 	}
 	// B4.2: re-sync the (dbOid, setrole=0) pg_db_role_setting heap row from the
 	// current registry state — replaces RecordKindAlterDatabaseSetConfig(73)/
@@ -2640,6 +2655,23 @@ func (s *Server) markDatabaseInvalid(name string, oid uint32) bool {
 type ddlCallState struct {
 	ctx         context.Context
 	lockBackend lmgr.BackendID
+	session     string // session user
+	inBlock     bool   // inside a transaction block
+	checks      settingChecks
+}
+
+func (st *ddlCallState) settingChecks() settingChecks {
+	if st == nil {
+		return settingChecks{}
+	}
+	return st.checks
+}
+
+func (st *ddlCallState) sessionUser() string {
+	if st == nil {
+		return ""
+	}
+	return st.session
 }
 
 func (st *ddlCallState) context() context.Context {

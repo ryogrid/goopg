@@ -1,0 +1,86 @@
+create table t(id int, k int, amount numeric);
+CREATE TABLE
+insert into t select g, g%5, g from generate_series(1,20000) g; analyze t;
+INSERT 0 20000
+ANALYZE
+create table o(id int, k int, amount numeric) partition by hash(id);
+CREATE TABLE
+create table o0 partition of o for values with (modulus 2, remainder 0); create table o1 partition of o for values with (modulus 2, remainder 1);
+CREATE TABLE
+CREATE TABLE
+insert into o select g, g%5, g from generate_series(1,20000) g; analyze o;
+INSERT 0 20000
+ANALYZE
+set parallel_setup_cost=0; set parallel_tuple_cost=0; set min_parallel_table_scan_size=0;
+SET
+SET
+SET
+select 't', k, max(amount) from t group by k having max(amount) > 19998 order by max(amount);
+ ?column? | k |  max  
+----------+---+-------
+ t        | 4 | 19999
+ t        | 0 | 20000
+(2 rows)
+
+select 'o', k, max(amount) from o group by k having max(amount) > 19998 order by max(amount);
+ ?column? | k |  max  
+----------+---+-------
+ o        | 4 | 19999
+ o        | 0 | 20000
+(2 rows)
+
+select 'o2', k, max(amount) from o group by k having max(amount) > 19998;
+ ?column? | k |  max  
+----------+---+-------
+ o2       | 0 | 20000
+ o2       | 4 | 19999
+(2 rows)
+
+set enable_partitionwise_aggregate = on; 
+SET
+select 't', k, max(amount) from t group by k having max(amount) > 19998 order by max(amount);
+ ?column? | k |  max  
+----------+---+-------
+ t        | 4 | 19999
+ t        | 0 | 20000
+(2 rows)
+
+select 'o', k, max(amount) from o group by k having max(amount) > 19998 order by max(amount);
+ ?column? | k |  max  
+----------+---+-------
+ o        | 4 | 19999
+ o        | 0 | 20000
+(2 rows)
+
+select 'o2', k, max(amount) from o group by k having max(amount) > 19998;
+ ?column? | k |  max  
+----------+---+-------
+ o2       | 0 | 20000
+ o2       | 4 | 19999
+(2 rows)
+
+select 'o3', k, sum(amount) from o group by k having max(amount) > 19998;
+ ?column? | k |   sum    
+----------+---+----------
+ o3       | 0 | 40010000
+ o3       | 4 | 40006000
+(2 rows)
+
+set max_parallel_workers_per_gather=0;
+SET
+select 'o4', k, max(amount) from o group by k having max(amount) > 19998 order by max(amount);
+ ?column? | k |  max  
+----------+---+-------
+ o4       | 4 | 19999
+ o4       | 0 | 20000
+(2 rows)
+
+select 'o5', max(amount) from o having max(amount) > 29998 ;
+ ?column? | max 
+----------+-----
+(0 rows)
+
+drop table o;
+DROP TABLE
+drop table t;
+DROP TABLE

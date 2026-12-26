@@ -3,6 +3,7 @@ package storage
 import (
 	"log/slog"
 	"sync"
+	"sync/atomic"
 )
 
 // vmKey identifies a heap relation (without fork) for Visibility Map lookups.
@@ -35,11 +36,11 @@ func vmKeyFor(rel RelFileNode) vmKey { return vmKey{StorageDBOid(rel.DBOid), rel
 type VisibilityMap struct {
 	mu    sync.RWMutex
 	pages map[vmKey][]uint8 // indexed by BlockNumber; bitmask of VM* flags
-	// dropped holds relations DropRelation forgot since the last
-	// VMSaveForks; the save removes their fork files (a TRUNCATE keeps the
-	// relfilenode, so a fork left on disk would hand the new rows the old
-	// bits on the next start). M0146-0063.
-	dropped map[vmKey]bool
+	// dirty holds the relations whose fork file VMSaveForks has to write, or to
+	// remove if they are no longer in pages. A TRUNCATE keeps the relfilenode.
+	dirty map[vmKey]bool
+	// noSync mirrors fsync = off.
+	noSync atomic.Bool
 	// walHook, when set, WAL-logs every change of the map (M0146-0063): PG's
 	// visibilitymap_set / visibilitymap_clear are WAL-logged, which is what
 	// makes the map trustworthy after a crash. Called under mu, so the WAL
@@ -97,6 +98,20 @@ func (v *VisibilityMap) logChange(rel RelFileNode, blk BlockNumber, flags uint8)
 	}
 }
 
+func (v *VisibilityMap) touchLocked(key vmKey) {
+	if v.dirty == nil {
+		v.dirty = make(map[vmKey]bool)
+	}
+	v.dirty[key] = true
+}
+
+// SetFsyncDisabled mirrors fsync = off.
+func (v *VisibilityMap) SetFsyncDisabled(off bool) {
+	if v != nil {
+		v.noSync.Store(off)
+	}
+}
+
 func (v *VisibilityMap) bitsFor(key vmKey, blk BlockNumber) uint8 {
 	blocks := v.pages[key]
 	if int(blk) >= len(blocks) {
@@ -112,12 +127,14 @@ func (v *VisibilityMap) setBits(key vmKey, blk BlockNumber, mask uint8) {
 	}
 	blocks[blk] |= mask
 	v.pages[key] = blocks
+	v.touchLocked(key)
 }
 
 func (v *VisibilityMap) clearBits(key vmKey, blk BlockNumber, mask uint8) {
 	blocks := v.pages[key]
 	if int(blk) < len(blocks) {
 		blocks[blk] &^= mask
+		v.touchLocked(key)
 	}
 }
 
@@ -217,6 +234,16 @@ func (v *VisibilityMap) ClearBlockNoWAL(rel RelFileNode, blk BlockNumber) {
 // all: heap_lock_tuple clears VISIBILITYMAP_ALL_FROZEN alone (heapam.c).
 // M0146-0063b.
 func (v *VisibilityMap) ClearAllFrozen(rel RelFileNode, blk BlockNumber) {
+	v.clearAllFrozen(rel, blk, true)
+}
+
+// ClearAllFrozenNoWAL is ClearAllFrozen for a lock whose record says it
+// (XLH_LOCK_ALL_FROZEN_CLEARED).
+func (v *VisibilityMap) ClearAllFrozenNoWAL(rel RelFileNode, blk BlockNumber) {
+	v.clearAllFrozen(rel, blk, false)
+}
+
+func (v *VisibilityMap) clearAllFrozen(rel RelFileNode, blk BlockNumber, logIt bool) {
 	if v == nil {
 		return
 	}
@@ -227,7 +254,9 @@ func (v *VisibilityMap) ClearAllFrozen(rel RelFileNode, blk BlockNumber) {
 		return
 	}
 	v.clearBits(key, blk, VMAllFrozen)
-	v.logChange(rel, blk, VMWALClearFrozenOnly)
+	if logIt {
+		v.logChange(rel, blk, VMWALClearFrozenOnly)
+	}
 }
 
 // TruncateRel forgets the bits for blocks at or beyond nblocks, as
@@ -249,6 +278,7 @@ func (v *VisibilityMap) TruncateRel(rel RelFileNode, nblocks BlockNumber) {
 		return
 	}
 	v.pages[key] = pages[:nblocks]
+	v.touchLocked(key)
 }
 
 // DropRelation removes all VM entries for rel. Called on DROP TABLE / TRUNCATE
@@ -278,12 +308,49 @@ func (v *VisibilityMap) dropRelation(rel RelFileNode, logIt bool) {
 		return
 	}
 	delete(v.pages, key)
-	if v.dropped == nil {
-		v.dropped = make(map[vmKey]bool)
-	}
-	v.dropped[key] = true
+	v.touchLocked(key)
 	if logIt {
 		v.logChange(rel, 0, VMWALDropRelation)
+	}
+}
+
+// DropDatabase forgets the relations of a database whose directory is removed.
+func (v *VisibilityMap) DropDatabase(dbOid uint32) {
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for key := range v.pages {
+		if key.DBOid == dbOid {
+			delete(v.pages, key)
+		}
+	}
+	for key := range v.dirty {
+		if key.DBOid == dbOid {
+			delete(v.dirty, key)
+		}
+	}
+}
+
+// CopyDatabase gives the relations of database dst, a copy of the files of src,
+// the bits of the originals: without them no change in dst would clear a bit of
+// the copied fork, and the next start would read it.
+func (v *VisibilityMap) CopyDatabase(src, dst uint32) {
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	pages := make(map[vmKey][]uint8)
+	for key, p := range v.pages {
+		if key.DBOid == src {
+			pages[vmKey{dst, key.RelOid}] = append([]uint8(nil), p...)
+		}
+	}
+	for key, p := range pages {
+		v.pages[key] = p
+		v.touchLocked(key)
 	}
 }
 
@@ -346,14 +413,10 @@ func PageAllVisible(p Page, horizon TransactionID) bool {
 	return true
 }
 
-// PageAllFrozen reports whether every LP_NORMAL tuple on page p carries an
-// xmin strictly below freezeBelow (already frozen or older than this pass's
-// cutoff) and no unresolved xmax — i.e., after this pass the page can carry
-// the ALL_FROZEN bit. A page with zero live tuples qualifies vacuously.
-func PageAllFrozen(p Page, freezeBelow TransactionID) bool {
-	if freezeBelow == InvalidTransactionID || freezeBelow == 0 {
-		return false
-	}
+// PageAllFrozen reports whether no tuple on p has a transaction id or
+// MultiXactId that is not frozen, so that the page can carry the ALL_FROZEN bit:
+// a VACUUM that skips it may still advance relfrozenxid and relminmxid.
+func PageAllFrozen(p Page) bool {
 	count, err := PageLinePointerCount(p)
 	if err != nil {
 		return false
@@ -382,11 +445,7 @@ func PageAllFrozen(p Page, freezeBelow TransactionID) bool {
 		if err != nil {
 			return false
 		}
-		// review/260831-2 ST-7: circular comparison, as in PageAllVisible.
-		if !xminVisibleToAll(t.Header, freezeBelow) {
-			return false
-		}
-		if t.Header.Xmax != InvalidTransactionID && !IsHeapTupleLockOnly(t.Header.Infomask) {
+		if h := t.Header; h.Xmin >= FirstNormalTransactionID && !HeapXminIsFrozen(h.Infomask) || h.Xmin == InvalidTransactionID || h.Xmax != InvalidTransactionID {
 			return false
 		}
 	}
@@ -396,6 +455,15 @@ func PageAllFrozen(p Page, freezeBelow TransactionID) bool {
 // CountAllVisible returns the number of blocks with the ALL_VISIBLE bit set
 // for rel (pg_class.relallvisible). 0 for nil receiver.
 func (v *VisibilityMap) CountAllVisible(rel RelFileNode) int32 {
+	return v.count(rel, VMAllVisible)
+}
+
+// CountAllFrozen is the same for pg_class.relallfrozen.
+func (v *VisibilityMap) CountAllFrozen(rel RelFileNode) int32 {
+	return v.count(rel, VMAllFrozen)
+}
+
+func (v *VisibilityMap) count(rel RelFileNode, flag uint8) int32 {
 	if v == nil {
 		return 0
 	}
@@ -404,7 +472,7 @@ func (v *VisibilityMap) CountAllVisible(rel RelFileNode) int32 {
 	defer v.mu.RUnlock()
 	n := int32(0)
 	for _, mask := range v.pages[key] {
-		if mask&VMAllVisible != 0 {
+		if mask&flag != 0 {
 			n++
 		}
 	}

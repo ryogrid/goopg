@@ -215,6 +215,9 @@ WITH w(i) AS (VALUES (1), (2)) SELECT (SELECT sum(i) FROM w) FROM (VALUES (2), (
   = 3
 SELECT (SELECT sum(o) FROM generate_series(1, 1) g) FROM (VALUES (2), (3)) u(o)
   = 5
+SELECT nm.* FROM nm, nm x JOIN nm y ON (x.b = (SELECT b FROM nm z WHERE z.b = y.b)) WHERE nm.b = x.b ORDER BY 1 FOR UPDATE OF nm
+  = 1|2
+  = 2|3
 UPDATE nm SET b = nm.b + 10 FROM nm x JOIN nm y ON (x.b = (SELECT b FROM nm z WHERE z.b = y.b)) WHERE nm.b = x.b RETURNING nm.*
   = 1|12
   = 2|13

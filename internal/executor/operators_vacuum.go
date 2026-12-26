@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/commands/vacuum"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -67,8 +66,7 @@ func (o *vacuumOp) Open(ctx *Context) error {
 
 func (o *vacuumOp) Close() error { return nil }
 
-// Next runs the VACUUM as a one-shot side effect. Errors are suppressed:
-// a VACUUM failure should not abort the client session.
+// Next runs the VACUUM as a one-shot side effect.
 func (o *vacuumOp) Next() (TupleSlot, error) {
 	if o.done {
 		return nil, EOF
@@ -89,91 +87,16 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 	// XID recorded by the ACL change until it commits/aborts. Design 0118-0098
 	// (intra-grant-inplace-db).
 	if len(vs.Targets) == 0 {
-		o.waitForDatabaseACLChange()
+		if err := o.waitForDatabaseACLChange(); err != nil {
+			return nil, err
+		}
 	}
 
-	// Freeze cutoffs (M0046-0005 + parity bundle 03-design F2/F3):
-	// FreezeLimit = nextXID − min(freeze_min_age, autovacuum_freeze_max_age/2),
-	// clamped ≤ OldestXmin ALWAYS (an unclamped age-0 FREEZE limit would be
-	// nextXID itself and would freeze in-flight xmins — upstream clamps at
-	// vacuum.c:1213–1215). VACUUM (FREEZE) zeroes the effective min_age.
-	nextXID := o.ctx.TxnMgr.NextXID()
-	freezeMaxAge := int64(defaultAutovacuumFreezeMaxAge)
-	if v, ok := o.lookupGUCInt("autovacuum_freeze_max_age"); ok && v > 0 {
-		freezeMaxAge = v
-	}
-	freezeMinAge := o.ctx.FreezeMinAge // session vacuum_freeze_min_age (0 = off)
-	freezeForced := vs.Freeze
-	if freezeForced {
-		freezeMinAge = 1 // any positive value + Aggressive ⇒ everything eligible freezes
-	}
-	var freezeBelow storage.TransactionID
-	if freezeMinAge > 0 {
-		freezeBelow = vacuum.FreezeCutoff(nextXID, o.ctx.TxnMgr.OldestXmin(), freezeMinAge, freezeMaxAge)
+	if vs.Full && vs.NoProcessToast {
+		return nil, &ExecError{Code: "0A000", Message: "PROCESS_TOAST required with VACUUM FULL"}
 	}
 
-	// Aggressive determination is PER TABLE (depends on each relation's
-	// relfrozenxid age) and happens inside the target loop via the closure
-	// below. Base semantics (vacuum.c:1244–1273): full scan, no VM skips;
-	// relfrozenxid age treats InvalidTransactionID/0 as INFINITE — upstream
-	// creates heaps with relfrozenxid = InvalidTransactionId (heap.c:325) and
-	// the unsigned compare makes a never-vacuumed table's first VACUUM
-	// aggressive.
-	freezeTableAge := freezeMaxAge * 95 / 100 // vacuum.c:1246 cap
-	if v, ok := o.lookupGUCInt("vacuum_freeze_table_age"); ok && v > 0 {
-		fta := int64(v)
-		if fta > freezeTableAge {
-			fta = freezeTableAge
-		}
-		freezeTableAge = fta
-	}
-	aggressiveFor := func(tbl *catalog.Table) bool {
-		if freezeForced || vs.Full || vs.DisablePageSkipping || freezeTableAge <= 0 {
-			return true
-		}
-		var tableAge int64
-		switch {
-		case tbl.RelFrozenXID == storage.InvalidTransactionID || tbl.RelFrozenXID == 0:
-			tableAge = int64(nextXID) // maximal
-		default:
-			if nextXID > tbl.RelFrozenXID {
-				tableAge = int64(nextXID - tbl.RelFrozenXID)
-			}
-		}
-		return tableAge >= freezeTableAge
-	}
-	// vacuum_truncate is a BOOL GUC ("on"/"off"); default on like upstream.
-	truncate := true
-	if o.ctx != nil && o.ctx.GetSetting != nil {
-		if raw, ok := o.ctx.GetSetting("vacuum_truncate"); ok {
-			switch strings.ToLower(strings.TrimSpace(raw)) {
-			case "off", "false", "0", "no":
-				truncate = false
-			}
-		}
-	}
-	if vs.NoTruncate {
-		truncate = false
-	}
-	failsafeAge, _ := o.lookupGUCInt("vacuum_failsafe_age")
-
-	opts := vacuum.VacuumOptions{
-		FSM:         o.ctx.FSM,
-		VM:          o.ctx.VM,
-		FreezeBelow: freezeBelow,
-		Truncate:    truncate,
-		FailsafeAge: failsafeAge,
-	}
-	if d, ok := o.lookupGUCInt("vacuum_cost_delay"); ok && d > 0 {
-		opts.CostDelayMS = d
-		opts.CostLimit = 200
-		opts.CostPageHit, _ = o.lookupGUCInt("vacuum_cost_page_hit")
-		opts.CostPageMiss, _ = o.lookupGUCInt("vacuum_cost_page_miss")
-		opts.CostPageDirty, _ = o.lookupGUCInt("vacuum_cost_page_dirty")
-		if l, ok := o.lookupGUCInt("vacuum_cost_limit"); ok && l > 0 {
-			opts.CostLimit = l
-		}
-	}
+	o.ctx.VacuumDelay = commandDelay(o.ctx)
 
 	// SKIP_LOCKED governs the per-relation lock taken to begin vacuuming.
 	// PostgreSQL takes AccessExclusiveLock for VACUUM FULL and
@@ -184,12 +107,17 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 	if vs.Full {
 		lmMode = lmgr.AccessExclusiveLock
 	}
-	targets, parents, terr := o.expandVacuumTargets(vs)
+	targets, terr := o.expandVacuumTargets(vs)
 	if terr != nil {
 		// A bad column list aborts the whole VACUUM ANALYZE (not suppressed).
 		return nil, terr
 	}
-	for _, vt := range targets {
+	for i, vt := range targets {
+		if i > 0 {
+			if err := o.ctx.commitBetweenRelations(); err != nil {
+				return nil, err
+			}
+		}
 		tbl := vt.tbl
 		// Maintenance-privilege check (vacuum_is_permitted_to_vacuum), performed
 		// here — in the main per-target execution loop over the FLATTENED target
@@ -210,7 +138,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		// ledgered asymmetry this case does not touch (design doc "Scope
 		// explicitly excluded"). goopg's database-wide arm does no filtering at
 		// all yet; this check must not change that.
-		if len(vs.Targets) > 0 && !maintenancePermitted(o.ctx, tbl) {
+		if len(vs.Targets) > 0 && !vacuumPermitted(o.ctx, tbl) {
 			o.ctx.AddWarning(fmt.Sprintf("permission denied to vacuum %q, skipping it", tbl.Name))
 			continue
 		}
@@ -225,25 +153,24 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 				// skipped silently (vacuum.c get_all_vacuum_rels / expand_vacuum_rel
 				// passes a log-skip flag only for explicitly listed relations).
 				if vt.explicit {
-					o.ctx.AddWarning(fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name))
+					o.ctx.AddWarningWithHint("55P03", fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name), "")
 				}
 				continue
 			}
 		} else if err := o.ctx.acquireRelLockMaybeTransient(rel, lmMode); err != nil {
 			// Without SKIP_LOCKED the per-relation lock is acquired blocking
 			// (vacuum.c vacuum_open_relation → LockRelationOid), so VACUUM waits
-			// behind a conflicting holder such as LOCK ... IN SHARE MODE. A
-			// failed acquire (deadlock / cancel) skips just this relation.
-			continue
+			// behind a conflicting holder such as LOCK ... IN SHARE MODE.
+			return nil, err
 		}
 		// After taking the lock the relation may have been dropped by a
 		// transaction that committed while we waited (PG re-checks via
 		// try_relation_open in vacuum_open_relation, logging "skipping ... ---
 		// relation no longer exists" for an explicitly named target, silently
 		// for an expanded partition child). M0118-0008 (vacuum-concurrent-drop).
-		if !relationStillExists(o.ctx, tbl) {
+		if !vt.idsOnly && !relationStillExists(o.ctx, tbl) {
 			if vt.explicit {
-				o.ctx.AddWarning(fmt.Sprintf("skipping vacuum of %q --- relation no longer exists", tbl.Name))
+				o.ctx.AddWarningWithHint("42P01", fmt.Sprintf("skipping vacuum of %q --- relation no longer exists", tbl.Name), "")
 			}
 			continue
 		}
@@ -251,119 +178,64 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			o.ctx.AddWarningFields("01000", fmt.Sprintf("skipping \"%s\" --- cannot vacuum non-tables or special system tables", tbl.Name), "", "", "")
 			continue
 		}
-		// A TEMPORARY relation is private to its owning backend, so reclamation
-		// uses the session-local horizon (PG's GlobalVisTempRels) — a concurrent
-		// session's older snapshot must NOT pin temp-row reclamation it can never
-		// observe. Permanent relations keep the global OldestXmin (opts.Horizon
-		// left 0 → vacuumCore derives it). horizons.spec (M0118-0009).
-		relOpts := opts
-		relOpts.Aggressive = aggressiveFor(tbl)
-		if tbl.Temp {
-			relOpts.Horizon = o.ctx.TxnMgr.OldestXminForProc(int32(o.ctx.Tx.Handle) - 1)
+		if tbl.PartitionMethod != "" {
+			// It has no storage. ANALYZE takes the statistics of the tree.
+			if vs.Analyze {
+				if err := analyzeRel(o.ctx, tbl, vt.cols, vs.Verbose); err != nil {
+					return nil, analyzeError(err, vs.Pos())
+				}
+			}
+			continue
+		}
+		// The catalogs that goopg reads are not rewritten: they get a VACUUM. So does
+		// a table whose TOAST relation alone is to be written: its file has a
+		// number that follows from the table's.
+		if vs.Full && !vs.NoProcessMain && vt.heapRel == nil && tbl.OID >= firstNormalObjectOID {
+			if err := o.ctx.lockForRewrite(tbl); err != nil {
+				return nil, err
+			}
+			if !vt.idsOnly && !relationStillExists(o.ctx, tbl) {
+				continue
+			}
+			if err := clusterRel(o.ctx, tbl, nil, vs.Verbose); err != nil {
+				return nil, err
+			}
+			if vs.Analyze {
+				if err := analyzeRel(o.ctx, tbl, vt.cols, vs.Verbose); err != nil {
+					return nil, analyzeError(err, vs.Pos())
+				}
+			}
+			continue
 		}
 		// One VACUUM per relation from the first heap pass through the second
 		// (PG holds ShareUpdateExclusiveLock for the whole run; goopg's lock
 		// above is only waited for). SKIP_LOCKED skips a relation another
 		// VACUUM or autovacuum is processing.
 		var releaseVacuum func()
-		if vs.SkipLocked {
+		if vt.heapRel != nil {
+			releaseVacuum = vacuum.LockRelationForVacuum(rel)
+		} else {
 			var ok bool
-			if releaseVacuum, ok = vacuum.TryLockRelationForVacuum(rel); !ok {
+			var err error
+			if rel, releaseVacuum, ok, err = o.ctx.gateRelation(tbl, lmMode, vs.SkipLocked); err != nil {
+				return nil, err
+			} else if !ok {
 				if vt.explicit {
-					o.ctx.AddWarning(fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name))
+					o.ctx.AddWarningWithHint("55P03", fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name), "")
 				}
 				continue
 			}
-		} else {
-			releaseVacuum = vacuum.LockRelationForVacuum(rel)
+			if !vt.idsOnly && !relationStillExists(o.ctx, tbl) {
+				releaseVacuum()
+				continue
+			}
 		}
-		// The deferred release keeps a panic in either pass from leaving the
-		// relation's VACUUM gate held.
-		vacuumed := false
-		func() {
+		if err := func() error {
 			defer releaseVacuum()
-			// pg_stat_progress_vacuum and the dead-item budget
-			// (maintenance_work_mem) with its mid-scan index/heap passes
-			// (lazy_vacuum). M0149-0033d.
-			prog := &vacuum.Progress{}
-			defer o.startVacuumProgress(tbl, prog)()
-			relOpts.Progress = prog
-			relOpts.MaxDeadItemBytes = o.maintenanceWorkMemBytes()
-			vis := vacuum.Visibility{VM: relOpts.VM, OldestXmin: relOpts.Horizon, FreezeBelow: relOpts.FreezeBelow}
-			if vis.OldestXmin == storage.InvalidTransactionID {
-				vis.OldestXmin = o.ctx.TxnMgr.OldestXmin()
-			}
-			relOpts.FlushDeadItems = func(tids []storage.ItemPointer) error {
-				o.vacuumDeadItemsPass(tbl, rel, tids, prog, vis)
-				return nil
-			}
-			stats, err := vacuum.VacuumWithOptions(o.ctx.Pool, o.ctx.TxnMgr, rel, relOpts)
-			vacuumed = err == nil
-			// Index vacuum (M0047-0002): remove stale B-tree entries pointing
-			// to dead heap tuples and delete any empty leaf pages. Then, only if
-			// every index is now free of those entries, the second heap pass
-			// turns the LP_DEAD items LP_UNUSED (lazy_vacuum_heap_rel,
-			// M0145-0008v).
-			if err == nil && len(stats.DeadTIDs) > 0 && o.ctx.Pool != nil {
-				o.vacuumDeadItemsPass(tbl, rel, stats.DeadTIDs, prog, vis)
-			}
-			if err == nil {
-				// Publish reltuples / relpages to pg_class (vac_update_relstats).
-				// reltuples is the count of tuples visible to a FRESH snapshot — the
-				// "currently live" definition upstream uses — NOT the prune's
-				// surviving-line-pointer count: a recently-dead tuple (deleted and
-				// committed, but not yet removable because a concurrent backend holds
-				// OldestXmin back) survives the prune yet must be excluded from
-				// reltuples, exactly as the vacuum-no-cleanup-lock spec requires.
-				// Preserves any per-column pg_statistic from a prior ANALYZE.
-				// M0118-0008 (vacuum-no-cleanup-lock).
-				if as, aerr := vacuum.Analyze(o.ctx.Pool, o.ctx.TxnMgr, rel, o.ctx.MultiXact); aerr == nil {
-					o.ctx.Catalog.UpdateRelStats(tbl, as.Pages, int64(as.Rows))
-					// heap_vacuum_rel: new_rel_allvisible from
-					// visibilitymap_count, stored by vac_update_relstats.
-					snapshotRelAllVisible(o.ctx, tbl, as.Pages)
-					// take2 P1-03: and PERSIST it. UpdateRelStats writes memory
-					// only, so before this an autovacuum-maintained cluster planned
-					// from stale sizes after every restart and only an explicit SQL
-					// ANALYZE ever reached disk. Upstream has no such split —
-					// vac_update_relstats writes pg_class for both paths.
-					//
-					// Non-fatal: a failed size write must not fail the VACUUM,
-					// which has already done its real work. The same convention
-					// persistStatsToPGStatistic uses for a column it cannot fit.
-					_ = persistRelSize(o.ctx, tbl, int64(as.Rows), as.Pages)
-				}
-			}
-			if err == nil {
-				// Successful VACUUM resets n_dead_tup / n_ins_since_vacuum
-				// (pgstat_relation_vacuum_rel). OID 0 (not yet nailed) skips.
-				relStats.resetVacuumTriggers(tbl.OID)
-				// The shared stats entry gets the same report (pgstat_report_vacuum):
-				// live/dead overwritten with the pass's measured values,
-				// ins_since_vacuum zeroed, vacuum_count++. A successful reclaim
-				// pass leaves ~0 dead tuples behind.
-				relStats.reportVacuum(tbl.OID, int64(stats.Live), 0)
-			}
-			// relfrozenxid skip-guard (vacuumlazy.c skippedallvis): a
-			// non-aggressive pass that SKIPPED all-visible-but-not-all-frozen
-			// pages cannot know their oldest unfrozen xmin and must not advance.
-			guardedSkip := stats.RelfrozenxidGuarded(relOpts.Aggressive)
-			if err == nil && freezeBelow > 0 && !guardedSkip && stats.NewFrozenXID != 0 {
-				// Advance relfrozenxid to the lowest unfrozen xmin found.
-				tbl.RelFrozenXID = stats.NewFrozenXID
-			} else if err == nil && freezeBelow > 0 && !guardedSkip && stats.NewFrozenXID == 0 && stats.Frozen > 0 {
-				// All tuples frozen — relfrozenxid advances to freezeBelow.
-				tbl.RelFrozenXID = freezeBelow
-			}
-		}()
-
-		// If we vacuumed a nailed catalog relation (pg_class, pg_attribute,
-		// pg_proc, or pg_type), signal that the relcache init files need
-		// invalidation. This mirrors PG's in-place update path which calls
-		// RegisterInvalidationMessage with the nailed OID, causing both
-		// pg_internal.init files to be unlinked at commit. M0106-0010 batched-31.
-		if isNailedCatalogOID(tbl.OID) {
-			o.ctx.TxnMgr.SetRelcacheInvalPending()
+			_, err := o.vacuumRelation(vs, vt, rel, o.freezeAges(vs))
+			return err
+		}(); err != nil {
+			return nil, err
 		}
 
 		// VACUUM (ANALYZE): vacuum() runs analyze_rel on each target right
@@ -371,43 +243,18 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		// its per-column statistics, not only the size pass above. It used
 		// to stop at reltuples/relpages, leaving pg_stats empty after
 		// regress test_setup.sql's VACUUM ANALYZE. M0146-0009j.
-		if vs.Analyze && vacuumed {
-			if err := analyzeRel(o.ctx, tbl, vs.Verbose); err != nil {
+		if vs.Analyze && !vt.idsOnly {
+			if err := analyzeRel(o.ctx, tbl, vt.cols, vs.Verbose); err != nil {
 				return nil, analyzeError(err, vs.Pos())
 			}
 		}
 	}
 
-	// VACUUM (ANALYZE) of a partitioned table also gathers inheritance-tree
-	// statistics for the parent, which reads every leaf partition under an
-	// AccessShareLock acquired unconditionally — SKIP_LOCKED does NOT cover this
-	// inheritance scan (analyze.c acquire_inherited_sample_rows). So a child held
-	// under a conflicting lock by another session makes ANALYZE wait here even
-	// though the per-relation SKIP_LOCKED pass above skipped it. Plain VACUUM
-	// (no ANALYZE) does no such scan and never blocks. M0118-0008.
-	if vs.Analyze {
-		var local []*catalog.Table
-		for _, parent := range parents {
-			if treeHasForeignMember(o.ctx, parent) {
-				if err := analyzeRel(o.ctx, parent, vs.Verbose); err != nil {
-					return nil, analyzeError(err, vs.Pos())
-				}
-				continue
-			}
-			analyzeInheritanceWait(o.ctx, parent)
-			local = append(local, parent)
+	if o.ctx.TxnMgr != nil {
+		if err := UpdateDatabaseFrozenIDs(o.ctx.Pool, o.ctx.TxnMgr, o.ctx.MultiXact, o.ctx.Catalog, tableCatalogHeapDBOid(o.ctx)); err != nil {
+			return nil, err
 		}
-		rollupPartitionedParentStats(o.ctx, local)
 	}
-
-	// Advance pg_database.datfrozenxid on disk to the freshly recomputed
-	// cluster horizon (vac_update_datfrozenxid; M0117-0008 Part B). Runs
-	// unconditionally — like PG, whose VACOPT_VACUUM call site is
-	// unconditional regardless of an explicit target list — but a failure
-	// here must never fail the client's VACUUM: goopg's own CLOG truncation
-	// already reads the horizon from catalog.InMemory.DatFrozenXID()
-	// directly, so this step is pure external (standby/tooling) parity.
-	_ = persistDatFrozenXID(o.ctx)
 	return nil, EOF
 }
 
@@ -418,20 +265,23 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 // recorded by execCompatNoop when it processes the ACL change. WaitForXID
 // returns immediately when the recorded XID has already finished (or none was
 // recorded), so this is a no-op in the common case. Design 0118-0098.
-func (o *vacuumOp) waitForDatabaseACLChange() {
+func (o *vacuumOp) waitForDatabaseACLChange() error {
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok || o.ctx.TxnMgr == nil {
-		return
+		return nil
 	}
 	xid := im.DatabaseACLChangeXID()
 	if xid == storage.InvalidTransactionID || xid == o.ctx.Tx.XID {
-		return
+		return nil
 	}
 	qctx := o.ctx.Ctx
 	if qctx == nil {
 		qctx = context.Background()
 	}
-	_ = o.ctx.TxnMgr.WaitForXID(qctx, xid)
+	if werr := o.ctx.TxnMgr.WaitForXID(qctx, xid); werr != nil {
+		return statementCanceled(werr)
+	}
+	return nil
 }
 
 // vacuumTarget is one relation to vacuum, tagged with whether the user named it
@@ -439,19 +289,43 @@ func (o *vacuumOp) waitForDatabaseACLChange() {
 // was reached by expanding a partitioned table (explicit=false ⇒ silent skip).
 type vacuumTarget struct {
 	tbl      *catalog.Table
+	cols     []string // to analyze, nil for all
 	explicit bool
 	// heapRel, when set, is the on-disk heap of a virtual catalog
 	// (virtualCatalogHeap): Catalog.RelFileNode cannot name a shared
 	// catalog's global/ file. M0149-0039.
 	heapRel *storage.RelFileNode
+	// idsOnly is for a catalog that a VACUUM of the database takes along: its
+	// statistics stay.
+	idsOnly bool
+	ids     FrozenIDs
 }
 
-// expandVacuumTargets resolves the VACUUM target list into the concrete heap
-// relations to process, expanding any partitioned table into its leaf
-// partitions (the parent itself has no storage). It returns the flat target
-// list plus the partitioned parents encountered, which the caller uses to drive
-// the inheritance-statistics AccessShare scan when ANALYZE is requested.
-func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, []*catalog.Table, *ExecError) {
+func (c *Context) commitBetweenRelations() error {
+	if c.CommitBetweenRelations == nil {
+		return nil
+	}
+	return c.CommitBetweenRelations(c)
+}
+
+// childTargets are the partitions or inheritance children of tbl, as
+// expand_vacuum_rel lists them, whoever owns tbl or them: each is checked when
+// it is its turn (vacuum.c:1003-1005; regress vacuum.out, "Only one partition
+// owned by other user"). ONLY leaves them out.
+func childTargets(ctx *Context, tbl *catalog.Table, cols []string, only bool) []vacuumTarget {
+	if only {
+		return nil
+	}
+	var out []vacuumTarget
+	for _, child := range relationTree(ctx, tbl)[1:] {
+		out = append(out, vacuumTarget{tbl: child, cols: cols})
+	}
+	return out
+}
+
+// expandVacuumTargets resolves the VACUUM target list into relations: each
+// named one and its partitions or inheritance children.
+func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, *ExecError) {
 	// Named targets resolve through ctxPlanCatalog — the per-connection,
 	// DB-scoped catalog SELECT plans against — mirroring expandAnalyzeTargets
 	// (sibling paths change together): a raw ctx.Catalog.LookupTable keys off
@@ -462,29 +336,7 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 	im, _ := o.ctx.Catalog.(*catalog.InMemory)
 	nsOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	var out []vacuumTarget
-	var parents []*catalog.Table
-	var add func(tbl *catalog.Table, explicit bool)
-	// expandChildren records tbl as a partitioned parent (for the inheritance
-	// ANALYZE pass) and recurses into its leaf partitions, WITHOUT adding tbl
-	// itself to `out` (it has no storage). Deliberately independent of
-	// whether tbl passed its own permission check below: PG's
-	// expand_vacuum_rel() appends partition children to the target list
-	// unconditionally, regardless of the named relation's own ownership
-	// result (vacuum.c:1003-1005 — "we do not yet check the ownership of the
-	// partitions/tables ... Ownership will be checked later on anyway"), so a
-	// denied parent still yields independent per-child WARNINGs for any
-	// denied child (postgres/src/test/regress/expected/vacuum.out:646-648,
-	// "Only one partition owned by other user").
-	expandChildren := func(tbl *catalog.Table) {
-		if im == nil {
-			return
-		}
-		parents = append(parents, tbl)
-		for _, child := range im.PartitionChildren(tbl.OID, nsOid) {
-			add(child, false)
-		}
-	}
-	add = func(tbl *catalog.Table, explicit bool) {
+	add := func(tbl *catalog.Table, cols []string, only bool) {
 		if tbl == nil {
 			return
 		}
@@ -502,26 +354,31 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 			}
 			tbl, heapRel = &cp, &rel
 		}
-		if tbl.PartitionMethod != "" && im != nil {
-			expandChildren(tbl)
-			return
+		out = append(out, vacuumTarget{tbl: tbl, cols: cols, explicit: true, heapRel: heapRel})
+		if heapRel == nil {
+			out = append(out, childTargets(o.ctx, tbl, cols, only)...)
 		}
-		out = append(out, vacuumTarget{tbl: tbl, explicit: explicit, heapRel: heapRel})
 	}
 	if len(vs.Targets) > 0 {
 		for i, name := range vs.Targets {
 			tbl, ok := cat.LookupTable(name)
 			if !ok {
-				continue
+				return nil, &ExecError{Code: "42P01", Pos: vs.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
 			}
-			// VACUUM ANALYZE with a per-relation column list (VACUUM ANALYZE
-			// tab (col, ...)): validate the names — PG aborts the whole
-			// statement on a bad column (42703/42701, analyze.c:372-400).
-			// Plain VACUUM ignores va_cols (analyze_rel is never reached), so
-			// only the ANALYZE verb validates.
-			if vs.Analyze && i < len(vs.TargetCols) && vs.TargetCols[i] != nil {
-				if cerr := resolveAnalyzeColumns(tbl, vs.TargetCols[i], vs.Pos()); cerr != nil {
-					return nil, nil, cerr
+			var cols []string
+			if i < len(vs.TargetCols) {
+				cols = vs.TargetCols[i]
+			}
+			only := i < len(vs.TargetOnly) && vs.TargetOnly[i]
+			warnOnly := func() {
+				if only && len(tbl.PartitionKey) > 0 {
+					o.ctx.AddWarning(fmt.Sprintf("VACUUM ONLY of partitioned table \"%s\" has no effect", name.Name))
+				}
+			}
+			if vs.Analyze && tbl.Virtual {
+				// It is not analyzed, but the names are checked, as analyzeRel does.
+				if cerr := resolveAnalyzeColumns(tbl, cols, vs.Pos()); cerr != nil {
+					return nil, cerr
 				}
 			}
 			// Maintenance-privilege check (vacuum_is_permitted_to_vacuum) on the
@@ -531,20 +388,20 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 			// relation's own permission (a denial here excludes it from the
 			// flattened target list entirely, so vacuum_rel()'s per-target
 			// check — the main loop's maintenancePermitted call in Next() — is
-			// never reached for it). A partitioned table's children are still
+			// never reached for it). The children of the relation are still
 			// expanded and independently checked regardless of this result.
 			// M0118-0008 (vacuum-conflict); design doc
 			// docs/design/m0134-0021-vacuum-partition-child-permission.md.
-			if !maintenancePermitted(o.ctx, tbl) {
+			if !vacuumPermitted(o.ctx, tbl) {
 				o.ctx.AddWarning(fmt.Sprintf("permission denied to vacuum %q, skipping it", tbl.Name))
-				if tbl.PartitionMethod != "" && im != nil {
-					expandChildren(tbl)
-				}
+				out = append(out, childTargets(o.ctx, tbl, cols, only)...)
+				warnOnly()
 				continue
 			}
-			add(tbl, true)
+			add(tbl, cols, only)
+			warnOnly()
 		}
-		return out, parents, nil
+		return out, nil
 	}
 	// Database-wide VACUUM: every user table of the CURRENT database
 	// (get_all_vacuum_rels, vacuum.c), none "explicitly" named, so a
@@ -559,29 +416,54 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 			}
 		}
 	}
-	return out, parents, nil
+	if o.ctx.Pool.Exists(classHeap(nsOid)) {
+		more, err := o.catalogTargets(nsOid, out)
+		if err != nil {
+			return nil, &ExecError{Code: "XX000", Message: err.Error()}
+		}
+		out = append(out, more...)
+	}
+	return out, nil
 }
 
-// analyzeInheritanceWait reproduces the AccessShareLock that ANALYZE of a
-// partitioned table takes on each leaf partition to read inheritance-tree
-// sample rows. The lock is acquired (blocking, so a conflicting holder makes
-// ANALYZE wait) and released immediately — goopg does not yet compute inherited
-// statistics, but the lock interaction is what the vacuum-skip-locked isolation
-// spec observes (ANALYZE of a partitioned parent waits on a child locked in
-// ACCESS EXCLUSIVE, but not one locked in SHARE). M0118-0008.
-func analyzeInheritanceWait(ctx *Context, parent *catalog.Table) {
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return
+// catalogTargets are the relations of a database that a VACUUM without a target
+// list takes too (get_all_vacuum_rels) and that are not in known: the catalogs
+// that goopg keeps in memory, their TOAST tables and its own table of sizes.
+func (o *vacuumOp) catalogTargets(dbOid uint32, known []vacuumTarget) (out []vacuumTarget, err error) {
+	have := map[uint32]bool{}
+	for _, t := range known {
+		have[t.tbl.OID] = true
 	}
-	for _, child := range im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if child.PartitionMethod != "" {
-			analyzeInheritanceWait(ctx, child) // sub-partitioned: recurse
-			continue
+	add := func(rel storage.RelFileNode, oid uint32, name string, ids FrozenIDs) {
+		if !have[oid] && o.ctx.Pool.Exists(rel) {
+			have[oid] = true
+			out = append(out, vacuumTarget{tbl: &catalog.Table{OID: oid, Schema: "pg_catalog", Name: name, DBOid: dbOid}, heapRel: &rel, idsOnly: true, ids: ids})
 		}
-		rel := ctx.Catalog.RelFileNode(child)
-		_ = ctx.acquireRelLockMaybeTransient(rel, lmgr.AccessShareLock)
 	}
+	store := frozenStore{pool: o.ctx.Pool, mgr: o.ctx.TxnMgr}
+	err = store.forEach(classHeap(dbOid), false, func(_ *storage.Slot, _ uint16, cols []byte) (bool, error) {
+		row, err := catalog.DecodePGClassPhysicalRow(cols)
+		if err != nil || !strings.Contains("rmt", row.RelKind) || row.OID >= firstNormalObjectOID {
+			return false, err
+		}
+		rel := storage.RelFileNode{DBOid: dbOid, RelOid: row.RelFileNode, Fork: storage.MainFork}
+		if row.RelIsShared {
+			rel.DBOid = 0
+		}
+		if rel.RelOid == 0 { // a mapped relation
+			rel.RelOid = row.OID
+		}
+		_, ids, _ := ClassFrozenIDs(cols)
+		add(rel, row.OID, row.RelName, ids)
+		return false, nil
+	})
+	// It has no horizons of its own, but those of the database are not newer.
+	add(relSizeHeap(dbOid), catalog.GoopgRelStatsRelationId, "goopg_relstats", DatabaseFrozenIDs(o.ctx.Pool, o.ctx.TxnMgr, dbOid))
+	return out, err
+}
+
+func relSizeHeap(dbOid uint32) storage.RelFileNode {
+	return storage.RelFileNode{DBOid: dbOid, RelOid: catalog.GoopgRelStatsRelationId, Fork: storage.MainFork}
 }
 
 // maintenancePermitted reports whether the session's effective role may run a
@@ -598,10 +480,22 @@ func maintenancePermitted(ctx *Context, tbl *catalog.Table) bool {
 	if role == "" {
 		return true // bootstrap superuser: full privileges
 	}
-	if tbl.Owner != "" && strings.EqualFold(tbl.Owner, role) {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return false
+	}
+	oid, ok := im.RoleOID(role)
+	return ok && aclAnyHeld(im, oid, relationACLObject(im, tbl, tbl.OID), []privWant{{letter: 'm'}})
+}
+
+// vacuumPermitted is vacuum_is_permitted_for_relation: MAINTAIN, or the
+// ownership of the database for a relation that is not shared.
+func vacuumPermitted(ctx *Context, tbl *catalog.Table) bool {
+	if maintenancePermitted(ctx, tbl) {
 		return true
 	}
-	return ctx.Catalog.HasTablePrivilege(tbl.OID, role, "MAINTAIN")
+	im, ok := underlyingInMemory(ctx.Catalog)
+	return ok && tbl.OID >= catalog.FirstUserOID && im.HasPrivsOfRole(currentRoleOID(im, ctx), im.DatabaseOwner(ctx.CurrentDatabase))
 }
 
 // relationStillExists reports whether tbl is still present in the catalog,
@@ -623,67 +517,6 @@ func relationStillExists(ctx *Context, tbl *catalog.Table) bool {
 	// was silently skipped right after taking its lock. M0125-0028.
 	_, _, exists := im.LookupTableByOIDAllDBs(tbl.OID)
 	return exists
-}
-
-// vacuumIndexes removes stale B-tree index entries that point to dead heap
-// tuples collected during the heap vacuum pass. Empty index leaf pages are
-// deleted and the tree is compacted if fully empty (M0047-0002).
-//
-// It reports whether EVERY index of tbl is now free of entries for deadTIDs,
-// which is the precondition for the second heap pass: an LP_UNUSED item may
-// be reused, so no index may still point at it. A non-btree index (goopg's
-// index vacuum covers btree only), an index that cannot be opened, or a
-// failed page vacuum answers false, and the LP_DEAD items stay dead.
-func vacuumIndexes(ctx *Context, tbl *catalog.Table, deadTIDs []storage.ItemPointer) bool {
-	return vacuumIndexesImpl(ctx, tbl, deadTIDs)
-}
-
-// VacuumRelationIndexes is vacuumIndexes for a caller without a session
-// (autovacuum, M0145-0008v): it builds the context the btree open needs from
-// the pool, transaction manager and catalog. The index list must come from the
-// catalog namespace that actually holds tbl: an empty list reads as "every
-// index clean" and would let the second heap pass free items that indexes
-// still reference. So the namespace is found by tbl's OID and confirmed by
-// identity; if it cannot be, the answer is false and the LP_DEAD items stay.
-func VacuumRelationIndexes(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catalog, tbl *catalog.Table, deadTIDs []storage.ItemPointer) bool {
-	im, ok := cat.(*catalog.InMemory)
-	if !ok || tbl == nil {
-		return false
-	}
-	found, nsOid, ok := im.LookupTableByOIDAllDBs(tbl.OID)
-	if !ok || found != tbl {
-		return false
-	}
-	ctx := &Context{Pool: pool, TxnMgr: mgr, Catalog: cat, CurrentDatabaseOid: nsOid}
-	if len(im.IndexesOnTable(tbl, catalog.NamespaceDBOid(nsOid))) != len(im.IndexesOnTable(tbl, nsOid)) {
-		return false
-	}
-	return vacuumIndexesImpl(ctx, tbl, deadTIDs)
-}
-
-func vacuumIndexesImpl(ctx *Context, tbl *catalog.Table, deadTIDs []storage.ItemPointer) bool {
-	// System catalogs and TOAST relations can carry on-disk indexes that the
-	// catalog's IndexesOnTable does not list (the PG-format catalog indexes
-	// goopg writes for a PG reader), and an unlisted index reads as clean.
-	// Their LP_DEAD items therefore never become reusable (M0145-0008v).
-	clean := tbl != nil && tbl.OID >= firstNormalObjectOID && tbl.Schema != "pg_toast"
-	indexes := ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
-	for _, idx := range indexes {
-		if idx.Method != "btree" {
-			clean = false
-			continue
-		}
-		idxRel := ctx.Catalog.IndexRelFileNode(idx)
-		tree, err := openIndexBTree(ctx, idx, idxRel)
-		if err != nil {
-			clean = false
-			continue // index may not exist yet (e.g. freshly created)
-		}
-		if _, err := tree.VacuumIndexPages(deadTIDs); err != nil {
-			clean = false
-		}
-	}
-	return clean
 }
 
 // isNailedCatalogOID returns true if oid is one of the four nailed local
@@ -743,48 +576,6 @@ func (o *vacuumOp) vacuumTargets(vs *parser.VacuumStmt) []storage.RelFileNode {
 		out = append(out, o.ctx.Catalog.RelFileNode(t))
 	}
 	return out
-}
-
-// vacuumDeadItemsPass is lazy_vacuum: the index pass over tids, then — only
-// if every index is now free of those entries — the second heap pass that
-// turns the LP_DEAD items LP_UNUSED (lazy_vacuum_heap_rel, M0145-0008v).
-// Each pass counts in pg_stat_progress_vacuum.index_vacuum_count.
-func (o *vacuumOp) vacuumDeadItemsPass(tbl *catalog.Table, rel storage.RelFileNode, tids []storage.ItemPointer, prog *vacuum.Progress, vis vacuum.Visibility) {
-	if o.ctx.Pool == nil || len(tids) == 0 {
-		return
-	}
-	prog.Phase.Store(vacuum.PhaseVacuumIndex)
-	ok := vacuumIndexes(o.ctx, tbl, tids)
-	prog.IndexVacuumCount.Add(1)
-	if ok {
-		prog.Phase.Store(vacuum.PhaseVacuumHeap)
-		if _, err := vacuum.VacuumDeadItems(o.ctx.Pool, rel, tids, vis); err == nil {
-			blocks := int64(0)
-			for i, t := range tids {
-				if i == 0 || t.Block != tids[i-1].Block {
-					blocks++
-				}
-			}
-			prog.HeapBlksVacuumed.Add(blocks)
-		}
-	}
-}
-
-// maintenanceWorkMemBytes is maintenance_work_mem in bytes (the GUC's
-// effective value is kB); 0 when unset.
-func (o *vacuumOp) maintenanceWorkMemBytes() int64 {
-	if o.ctx.GetSetting == nil {
-		return 0
-	}
-	v, ok := o.ctx.GetSetting("maintenance_work_mem")
-	if !ok {
-		return 0
-	}
-	kb, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-	if err != nil || kb <= 0 {
-		return 0
-	}
-	return kb * 1024
 }
 
 // startVacuumProgress registers this backend's pg_stat_progress_vacuum row

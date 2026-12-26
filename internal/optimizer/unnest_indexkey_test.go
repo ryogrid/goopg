@@ -12,8 +12,7 @@ import (
 // correlation equijoin into an IndexScan probe key instead of a Filter
 // conjunct. Before the fix these shapes bailed to a SubPlan on any
 // indexed inner table, which is why decorrelation never fired on the
-// TPC-H schema (bundle W1). See harvestIndexKeyParams + the IndexScan
-// arm of clonePlanReplacingOuter in unnest.go.
+// TPC-H schema (bundle W1).
 //
 // These tests build a catalog WITH an index on the inner correlation
 // column so the inner planner produces the `IndexScan.Key =
@@ -324,16 +323,11 @@ func TestIndexKeyCorrelatedExistsDecorrelates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !hasAnySemiOrAnti(node) {
-		t.Fatalf("correlated EXISTS on an indexed inner did not decorrelate to a semi/anti join")
-	}
-	if !hasSemiOrAntiOfType(node, JoinTypeSemi) {
-		t.Fatalf("EXISTS should decorrelate to a SEMI join specifically")
-	}
+	// A semi join, or a join to the distinct keys of the inner side.
 	if planHasSubqueryExpr(node) {
-		t.Fatalf("an ExistsExpr survived after decorrelation")
+		t.Fatalf("correlated EXISTS on an indexed inner did not decorrelate")
 	}
-	if planHasOuterRefRemaining(node) {
+	if planHasOuterRef(node) {
 		t.Fatalf("an OuterColumnRef survived the rewrite")
 	}
 	if is := selfProbeIndexScan(node); is != nil {
@@ -357,7 +351,7 @@ func TestIndexKeyCorrelatedNotExistsDecorrelatesToAnti(t *testing.T) {
 	if planHasSubqueryExpr(node) {
 		t.Fatalf("an ExistsExpr survived after decorrelation")
 	}
-	if planHasOuterRefRemaining(node) {
+	if planHasOuterRef(node) {
 		t.Fatalf("an OuterColumnRef survived the rewrite")
 	}
 }
@@ -384,7 +378,7 @@ func TestIndexKeyExistsWithInnerResidualDecorrelates(t *testing.T) {
 	if !exprTreeMentions(node, "i_a") || !exprTreeMentions(node, "i_b") {
 		t.Fatalf("the inner residual i_a < i_b did not survive the rewrite")
 	}
-	if planHasOuterRefRemaining(node) {
+	if planHasOuterRef(node) {
 		t.Fatalf("an OuterColumnRef survived the rewrite")
 	}
 }
@@ -429,7 +423,7 @@ func TestIndexKeyToggleDeterminism(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !hasAnySemiOrAnti(withIdx) {
+	if planHasSubqueryExpr(withIdx) {
 		t.Fatalf("indexed inner did not decorrelate")
 	}
 	if !hasAnySemiOrAnti(noIdx) {

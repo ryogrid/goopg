@@ -10,7 +10,7 @@
 // property that makes `REPEATABLE (n)` reproduce byte-identical row sets
 // across machines — and the reason this port can match the oracle exactly
 // rather than approximately. goopg already carries the same Jenkins hash as
-// pgHashBytesExtended (hash_partition.go), whose low 32 bits are hash_any's
+// hashBytesExtended (hash_partition.go), whose low 32 bits are hash_any's
 // result, so no new hash primitive is needed.
 package executor
 
@@ -64,7 +64,7 @@ func tsmHashAny(words []uint32) uint32 {
 	for i, w := range words {
 		binary.LittleEndian.PutUint32(buf[4*i:], w)
 	}
-	return uint32(pgHashBytesExtended(buf, 0))
+	return uint32(hashBytesExtended(buf, 0))
 }
 
 // systemSampler is SYSTEM — block-level sampling. Every tuple of an accepted
@@ -168,7 +168,7 @@ func tsmSeedFromRepeatable(f float64) uint32 {
 	}
 	var buf [8]byte
 	binary.LittleEndian.PutUint64(buf[:], math.Float64bits(f))
-	return uint32(pgHashBytesExtended(buf[:], 0))
+	return uint32(hashBytesExtended(buf[:], 0))
 }
 
 // buildSamplerFromSpec evaluates a resolved TABLESAMPLE clause and returns its

@@ -197,7 +197,7 @@ func TestCopyBinaryIntervalRowFraming(t *testing.T) {
 	cols := []catalog.Column{{Name: "i", Type: catalog.Type{Name: "interval"}}}
 	in := Row{NewIntervalDatumFull(3, 4, math.MaxInt32)}
 
-	buf, err := AppendCopyBinaryRow(nil, in, cols)
+	buf, err := AppendCopyBinaryRow(nil, nil, in, cols)
 	if err != nil {
 		t.Fatalf("AppendCopyBinaryRow: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestCopyBinaryIntervalRowFraming(t *testing.T) {
 	}
 	buf = AppendCopyBinaryTrailer(buf)
 
-	rows, trailer, _, err := ParseCopyBinaryRows(buf, cols)
+	rows, trailer, _, err := ParseCopyBinaryRows(nil, buf, cols)
 	if err != nil {
 		t.Fatalf("ParseCopyBinaryRows: %v", err)
 	}

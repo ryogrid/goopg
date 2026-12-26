@@ -1,0 +1,642 @@
+bo	b = 11	bof,bon,bot	7|271eebd00a69a753f0af46ee9802f06e
+li	not ((b <> any ('{9,15}'::int[]) and (b not in (5, 7) or -1 > abs(b))))	lia,lib,lic,lid1,lin	12|b59820725c7161651903dac5526efafb
+rd	a not in (5)	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	112|401f04c64bc448df923fbc4ca0d5c938
+mc	a <= 1	mc0,mc1,mcd	21|8bec028dac6868a4dd29c3830ac77317
+ri	abs(b) not in (-3, 19, 23)	ri1,ri2,ri3,ri4	83|59d39ec7c24de0e264d08e8f19a09df6
+bo	(a in (true, false, null, null) or (('27'::int8 = b or b is null) and abs(b) > 23))	bof,bon,bot	72|e3a316971404a7374686ece61bc9c9c9
+ri	(a not in (25, 25, 13) or not ((a is not distinct from 1 or abs(b) <= 29)))	ri1,ri2,ri3,ri4	94|88d1a3e28fa3f6469b888bd1c404e775
+tz	(b > 29 and abs(b) >= any ('{13,-3}'::int[]))	tz1,tz2,tz3	9|927e58d937fbc92b2bcf5a44034d499e
+bo	a in (false)	bof	42|3773f4f803ad5c253d363960db5b85bd
+ri	(((b is not distinct from 27 and abs(b) = 17) or ('-3'::int8 > abs(b) and a > all ('{13,1,17}'::int[]))) and ((a in (null) or a > all ('{-1,7}'::int[])) or not (b < 11)))	ri1,ri2,ri3,ri4	0|
+bo	(((a in (false, null) and b = 11) or a is unknown) and not (a is true))	bof,bon	51|00385a911d38767c5b8874d9d67b9001
+h1	b <= '17'::float8	h1_0,h1_1,h1_3	72|435d023cce1833fdec42580682a27927
+ln	((27 = b and (a is null or a in ('NaN'))) and '10'::float8 < a)	ln3	0|
+hi	(a is not distinct from 7 and (a is not distinct from -1 and (b is not null and b is not distinct from null::text)))	hi0,hi1,hi2,hi3	0|
+tz	a not in ('2000-01-05 00:30')	tz1,tz2,tz3	110|5868663946f4fa75dc5fa7a81ea4a8a6
+h1	a in (null, -4.25, 3.0, null)	h1_0,h1_1	26|f9e5d0e79efbeba611824c1b4dc5d3ee
+ri	(((abs(b) >= 15 and a = '27'::float8) and a is null) or not (b <> all ('{3,1}'::int[])))	ri1,ri2,ri3,ri4	9|5e843ebbef21f1aa32c90646efd4dfe4
+fl	abs(b) is null	fl1,fl2,fl3,fl4	4|52670bb9a7b681f682e79291c5ff78ea
+ln	((abs(b) <= 7 and (a in ('NaN') and abs(b) is not null)) or (not (a is null) and (b = 25 or a >= 1)))	ln1,ln2,ln3,ln4	94|4655fa8907e666de2d23a11efebbdf18
+tt	(not (b not in (31, 31, 1)) or 1 = abs(b))	tt1,tt2,tt3	21|5da04f5be7c683e7885f10c0c8f75300
+li	not (((abs(b) >= '25'::int8 and a > '') or b = 21))	lia,lib,lic,lid0,lid1,lin	81|587ae703d20784211d2c7245e8a6960f
+tz	abs(b) <= 19	tz1,tz2,tz3	76|24129a112e79a7ada2337f38cd3f95b1
+h1	(((a < 2.50 and b in (31)) and (a in (2) and a not in (3.0, -4.25, -4.25, 1))) or a = 1)	h1_1,h1_3	12|b03f4a2c706dca890ea8d91496ddd16b
+hi	a = '9'::numeric	hi0,hi1,hi2,hi3	5|8df2bfc092e33d41139f383868e22191
+h1	a = any ('{1}'::numeric[])	h1_1	12|b03f4a2c706dca890ea8d91496ddd16b
+tz	b <> any ('{9,31}'::int[])	tz1,tz2,tz3	114|367a14bad4ffbaaec5b2c11781b6d85e
+tt	a between '2000-01-10 12:30' and '2000-01-01 00:30'		0|
+li	abs(b) < 25	lia,lib,lic,lid0,lid1,lin	89|25772eabeb0bfc6228b0271ef3d09809
+dt	(b = 9 or a in ('2000-01-25', null))	dt1,dt2,dt3,dt4	15|6ade1e9f6ac2d447b8eac0a057cc3b8f
+f4	((a not in (2.25, 'NaN') and abs(b) > '13'::int8) and b in (25, 15))	f41,f42,f43	8|c1ff6099db5f5f4433f812edd6777dfa
+hi	not (((a not in (19) or a <> -1) and (a between '1'::float8 and null and a = -1)))	hi0,hi1,hi2,hi3	113|51c2441667e1dde5702b5dae97ab7592
+bo	((b is not null or (abs(b) = '11'::int8 or a is not false)) and ((b in (27, 27, 25, 7) and not (a is true)) or not (abs(b) between 1 and 19)))	bof,bon,bot	42|926c670f195bab081ac3d35252e59e53
+bo	(((a is not false and a in (null, false, null)) or (a = true or a is not false)) or a = true)	bon,bot	78|b5ab632c2afc806c25b94ca5d6b18b13
+mc	a >= '29'::numeric	mc0,mc1,mc2,mc3,mc4,mc5,mcd	15|0ea5d0a9619fb2e2cfb718c5a7eeb8cd
+hi	b is distinct from 'a'	hi0,hi1,hi2,hi3	106|5ae26c7635a3b3afbec316e3e8748e78
+dt	(((a <= '2000-01-19'::timestamp or b <> all ('{27}'::int[])) and (abs(b) is distinct from '27'::int8 or a = '2000-01-10')) or (a = '2000-01-16' or (a > all ('{2000-01-19}'::date[]) or b is not distinct from '31'::float8)))	dt1,dt2,dt3,dt4	118|66c269390ce501843487ba06ba341413
+dt	b is not null	dt1,dt2,dt3,dt4	113|52db4df0b2ff8848afbfff692f3007f0
+mc	(not (a = 15) and (b between 27 and 15 or (c <= 11 or abs(b) >= 3)))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	97|cb228782f4236c375f60145d1e09eda5
+oi	(((abs(b) < 25 and a between 19 and 31) or (a is not null and a <> 23)) or (not (a = 5) and (19 <= b and a >= 9)))	oi1,oi2a,oi2b,oi3	111|9fd9792d8dc4f887a5cc61b59b2b223b
+mc	c = any ('{31,3,29}'::int[])	mc0,mc1,mc2,mc3,mc4,mc5,mcd	21|654849d8ed9d11fa05dc1cdeb1e2a483
+ln	(a >= 1.5 and ((a is distinct from 'NaN' and b is null) or (a = 'NaN' or abs(b) <= 17)))	ln1,ln2,ln3,ln4	52|009552ab3b16851718b9d366054f5eb3
+h1	(((b in (-3) or abs(b) between 25 and 31) and a in (1.5, 2, null)) or ((15 <> b and a is not null) or (b <= 17 and b = '5'::int2)))	h1_0,h1_1,h1_3	99|2dc9a0b5e0291b6a2fbb62971ac019b5
+tz	not (((a in ('2000-01-10 03:30', '2000-01-10 03:30', '2000-01-05 00:30') or a is distinct from '2000-01-01 12:30'::date) and a in ('2000-01-10 12:30', '2000-01-10 00:30', '2000-01-15 12:30', null)))	tz1,tz2,tz3	0|
+ln	(((abs(b) not in (31, 3) and a < -4.25) or b in (31, 27, null)) or a in (10, 2))	ln1,ln2,ln3,ln4	36|12b0187d15be3ac203b328f2b9571941
+dt	a <= 'infinity'	dt1,dt2,dt3,dt4	108|21de3defa50ed04c978df9ce1e945bc5
+oi	(((a is null and a <= 7) or (abs(b) >= 29 and a = null)) or (not (a is null) or a < 23))	oi1,oi2a,oi2b,oi3	111|9fd9792d8dc4f887a5cc61b59b2b223b
+hi	(a in (3) or ((b = 'm' or b <= '') and not (a between 11 and 9)))	hi0,hi1,hi2,hi3	27|ab2f8d0314316c5fb20827f2bf371153
+hi	a <> any ('{5,5}'::int[])	hi0,hi1,hi2,hi3	104|75f5beae7165af6358ba55c3175e2977
+h1	not (not ((a < 1.5 or a <> '1'::float8)))	h1_0,h1_1,h1_3	110|4dbf6ac00a83e374b16a3a7fcd007243
+oi	a is distinct from 5	oi1,oi2a,oi2b,oi3	110|84423e72178b12fcbec79b39d9ba7b0e
+bo	not (a is true)	bof,bon	90|76fc1a186e870406930ed9ef5dac3620
+dt	a = '2000-01-13'	dt3	9|8030e6f17a91bcc143a9d7b49a66cdf3
+f4	not ((a in (null, 0, 1, 1.5) or (abs(b) < 27 and a > 'infinity')))		0|
+h1	not (b in (-1, 17))	h1_0,h1_1,h1_3	101|c30874cbfec03e740267b9585824ce92
+h1	not ((b > '31'::float8 or (9 = b and a is not null)))	h1_0,h1_1,h1_3	106|ed1b2a647385a7449b4815966c319769
+fl	(((b <> 21 or a = 'NaN'::float4) or a = 1) and b < any ('{-1,31}'::int[]))	fl1,fl2,fl3,fl4	104|60ab83a6dea902916c56673daf0bf554
+f4	a is not null	f41,f42,f43	107|7b028552453559fa188bf90c1c16950c
+hi	23 = a	hi0,hi1,hi2,hi3	9|97ffd40ae575511c2ddcd9e457154b1b
+mc	'25'::float8 >= b	mc0,mc1,mc2,mc3,mc4,mc5,mcd	94|fd212f1cc3f9e9b30120ceb356441b13
+dt	(b <= '23'::numeric and abs(b) is not null)	dt1,dt2,dt3,dt4	89|920361e12dacf54ea7735fc3ffc5251d
+hi	((a < 13 and (a <> '23'::int8 and a < '5'::float8)) and ((a = '9'::numeric or a is not null) and (b is not null or a >= 5)))	hi0,hi1,hi2,hi3	18|f00bacd9a38323ca0ab7122b4a9870e8
+dt	abs(b) in (3, 27)	dt1,dt2,dt3,dt4	15|089ff19b4a26c324e8297e3878030a17
+h1	(((a <= 2.50 and a = 'NaN') and ('19'::int2 = b and a > 'NaN')) or ((2 >= a and a = 'NaN') or (a = -4.25 or b >= 31)))	h1_0,h1_1,h1_3	25|3b1b9d9de6b5ffc8574fd5847189cbc2
+li	(((a >= 'a' or 9 <= abs(b)) or a <> any ('{cc,d,today}'::text[])) or b not in (5, 11))	lia,lib,lic,lid0,lid1,lin	119|3b0514b62ceef5f27c9420ca1d2d0754
+tz	(((a = '2000-01-15 00:30' or a > all ('{2000-01-05 00:30,2000-01-01 00:30,2000-01-15 12:30}'::timestamptz[])) or (abs(b) < any ('{21}'::int[]) or abs(b) = '21'::numeric)) or a is not distinct from '2000-01-10 12:30')	tz1,tz2,tz3	85|ce5782d69493ceaec320edc3e861284b
+f4	not (((a > 'NaN' or a = '2.25'::numeric) or (b is null and a between 'NaN' and 'NaN')))	f41,f42,f43	90|1d36763ab420b7b8f245f1c5fb5b4cd5
+oi	(((a is null and a > '23'::numeric) or (abs(b) is null and a <= 9)) or ((b in (15, 3, 9) or a in (17, 21)) and b < 7))	oi1,oi2a,oi2b,oi3	17|5e105ec6e23d8824e5707fcc2b057b9e
+ri	b <> 19	ri1,ri2,ri3,ri4	87|39741ba344c38b5a31c1851f5369096a
+li	((not (abs(b) >= 31) or (abs(b) <> all ('{11}'::int[]) and abs(b) between '-1'::int8 and -3)) or abs(b) <> 19)	lia,lib,lic,lid0,lid1,lin	113|e52a9158cd3277012454ebcbea92973e
+mc	not ((not (c < '7'::numeric) or not (a = 29)))	mc5,mcd	3|f78ed4122e869561c2b23b71ec7e1314
+bp	a = ''	bp1,bp3	10|20ab1fbde6f5160dcb080e124eb3f49a
+h1	a = 'NaN'	h1_0	14|a46028fa06bdab421cceeef81587a820
+li	(((a = 'z'::text and abs(b) <= 1) or (a >= 'm' and abs(b) >= 13)) and (b = '-1'::float8 or (a <> any ('{"",ab,""}'::text[]) and a in ('cc', '', '', 'm'))))	lib,lid0,lid1	4|0e38d38c2def3cb2ec04f65f5f832784
+li	(((a in ('b', 'z', '', null) and null::text <= a) and a in ('d', '', 'a')) or not ((abs(b) = 9 or a <= 'z'::varchar)))	lid0,lid1	0|
+h1	b not in (9, 25)	h1_0,h1_1,h1_3	104|c34873bb9f1e030e6ac5446f2d5fd370
+ln	(((-3 <= b or a is null) or abs(b) = '29'::numeric) or (a = 'NaN' or a between -4.25 and 10))	ln1,ln2,ln3,ln4	120|d044c465cab77f0da179b6dbfe7b7224
+bo	13 > abs(b)	bof,bon,bot	53|7c0755c9673627b25b1eae5857d9f728
+hi	((a <> all ('{17,25}'::int[]) or (b = any ('{null,m}'::text[]) and '7'::int8 <= a)) or a not in (null, 23))	hi0,hi1,hi2,hi3	98|9ff064f8834188cfe1fd8338aa1c3ac1
+hi	(b = 'c' and (a is not null or not (a <> 1)))	hi0,hi1,hi2,hi3	13|521f9eac8f65f0be7a17851a5ce98d4a
+f4	not (abs(b) >= '23'::int8)	f41,f42,f43	84|cfc77e80305e3d1589fe6389a1398276
+ln	a is not null	ln1,ln2,ln3,ln4	109|0c80b6f594237cdcfe70d1e2e2613415
+ln	a in (3.0)	ln4	8|dc5ec39b37ded5fc4f4bb0413c3d41be
+oi	(((abs(b) <= 13 or b < '1'::int8) or a = 11) and ((a between 3 and 17 or a not in (-3, 31)) or (abs(b) not in (29, 15, null, 5) or abs(b) in (27, -1))))	oi1,oi2a,oi2b,oi3	43|29967cac1c010673ad402c28e22a2164
+bo	(((b <> 25 and b > 23) and not (not (a is true))) and ((not (a is true) and a is false) and (a in (true, false, true) or a)))		0|
+tt	((a = '2000-01-05 00:30' or b = 27) and b in (23, 3, 25))	tt1,tt2,tt3	1|c22ff0cfceea830cf2bd16b8430448f5
+tz	(a is not null and not ((abs(b) >= any ('{25,23}'::int[]) and abs(b) < '5'::int8)))	tz1,tz2,tz3	110|6da613a939f355058b9169d49b7bacee
+ln	(((a = 1.5 and a not in (2, 2, null, 'NaN')) and a <> null) and ((a = 1.5 or a = 10) or (abs(b) <> all ('{-1,25,7}'::int[]) or a = 'NaN'::float8)))		0|
+mc	(((a <> all ('{11,-1}'::int[]) or c between '3'::numeric and 3) and (c >= 21 and abs(b) between 1 and 1)) or ((c = any ('{null,23,21}'::int[]) and abs(b) is not null) and abs(b) = 21))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	4|25355f8f82434062085ababe1c5a98a6
+mc	(((a is not distinct from '13'::int8 or a <> all ('{21,1}'::int[])) and (c >= 13 or b < 17)) and (not (a is null) and (a >= any ('{31,1,-3}'::int[]) and '25'::int2 = abs(b))))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	1|61916a86a41e1e28a197f6e7c11a2135
+ri	abs(b) is not distinct from 5	ri1,ri2,ri3,ri4	2|ee88527f228a8a32e89268568792c7c2
+li	abs(b) in (23, 21, 5)	lia,lib,lic,lid0,lid1,lin	23|478afff4ad20beacc2ccf72c7c47ac0c
+oi	(a < 9 or (not (abs(b) is null) or b in (1)))	oi1,oi2a,oi2b,oi3	116|be40233e5c96f8f62b4859109f7c396c
+rd	b in (null, 'c', 'a')	rd1,rd2a,rd2n,rd3,rd4a,rd4b,rd4d	16|f53bae0f91afd06dd35bae02f4499c6c
+h1	a < 2.50	h1_0,h1_1,h1_3	61|8926602d2ce15f002dff59f5a949fe9f
+tz	'2000-01-15 03:30' < a	tz3	8|ff87682f260cd7892156112e00d90c22
+oi	((not (b between null and '3'::int2) and (a is not null and abs(b) = any ('{17,13}'::int[]))) and abs(b) = '25'::float8)	oi1,oi2a,oi2b,oi3	0|
+oi	((b >= 23 and (abs(b) = -1 and a is null)) or a < 9)	oi1,oi3	32|a5e3a9575eef3992142c27d35084372a
+mc	(((21 = c or b = -3) and a is null) or (c = 1 or (abs(b) < any ('{9,1,25}'::int[]) or c = 27)))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	91|e83c2d2065b8963f4f79913963baf0f2
+bp	a in ('z', 'b', 'z')	bp1,bp2,bp3	25|36a799ff3c379cde190879ac7a7e9c62
+h1	(b in (7, 9) or not (a >= 3.0))	h1_0,h1_1,h1_3	76|8655aef4f6afba4c3262d0c4ef689f46
+h1	abs(b) in (25, 31, 1, null)	h1_0,h1_1,h1_3	24|f5fed4cea8b159ad9294a296af464d83
+tz	(((abs(b) > 29 and a in ('2000-01-05 00:30')) or (abs(b) >= any ('{25}'::int[]) and a <> '2000-01-15 00:30')) or b is null)	tz1,tz2,tz3	32|aa0a0db36f6865977e8339d63131e202
+bo	a in (true, null)	bot	30|b2fce5193c3556a71234ca854c99f23d
+f4	(((abs(b) in (27, 17, 23, 11) or a = 0) or a <= null) and ((abs(b) <> all ('{31}'::int[]) and a < 1.5) or b is not null))	f41,f42,f43	32|1fb63bfdb292e7ff31ab2aaf44ca8efe
+bp	a <> 'today'	bp1,bp2,bp3	104|6fac75c95aaabd4fc4d4209ce80c6198
+dt	(((a > all ('{2000-01-16,2000-01-22}'::date[]) or b in (25, 31, 27)) or a between '2000-01-13'::timestamp and '2000-01-16') and a not in ('2000-01-04', '2000-01-01', '2000-01-22', '2000-01-13'))	dt1,dt2,dt3,dt4	41|1318c271db1ac4ff7926bec2454cef87
+hi	b = 'z'	hi0,hi1,hi2,hi3	13|56092dde5e5279eadfe838cbb595d268
+li	not (b is null)	lia,lib,lic,lid0,lid1,lin	113|e52a9158cd3277012454ebcbea92973e
+f4	b <= 25	f41,f42,f43	93|102e91ca0e72849afcb87cc38297ac11
+dt	a >= '2000-01-19'	dt3,dt4	44|d678fa0b56c1291bab67da587c8b031e
+tt	((b in (1, 19, 3) and (a is null or b > 31)) or ((a in ('2000-01-15 03:30') and a <> '2000-01-10 12:30') and (b in (7) and a is not null)))	tt1,tt2,tt3	3|d483f180a8332a74b327744fb3113f7a
+oi	(29 <= a or abs(b) in (3))	oi1,oi2a,oi2b,oi3	24|f1b4776597ef2857b9af552228a648a8
+tt	abs(b) not in (19)	tt1,tt2,tt3	108|5b86859fbe8b4ba651f1eae10d64e8d2
+ln	((a > -4.25 or (b between '17'::numeric and 25 and a in (1.5, -4.25, 2, -4.25))) and ((a = 'NaN' and a < 2.50) or (a not in (null, 'NaN', 1.5, 10) or a is distinct from 3.0)))	ln1,ln2,ln3,ln4	90|571fba36ecf1808b3e05c87fd14cde5b
+fl	a < 'NaN'	fl1,fl2,fl3,fl4	89|555d9cbb1df345508436ba33489f6d8f
+oi	((23 <= a and (a between 7 and 27 and 21 = abs(b))) and a between 11 and 5)		0|
+li	(('m'::text <> a or (-1 < b or a is not distinct from 'm')) or ((abs(b) between -3 and '9'::float8 and b = 17) and a < 'z'))	lia,lib,lic,lid0,lid1,lin	117|d02e387a1919c68c5caaa4511c52d72e
+oi	(a in (-1, 11, 29, 27) and ((abs(b) = any ('{19,21,25}'::int[]) and abs(b) >= 9) and (abs(b) is not null or abs(b) = any ('{17,23}'::int[]))))	oi2a,oi2b,oi3	6|ed64c219edf0f6cfd0c1cc323870aa2c
+rd	(b is not null or b not in ('m', 'today'))	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	111|52aa65653e2bc6f90887574b471f73df
+li	a in ('', 'z', 'b', 'ab')	lib,lid0,lid1	50|5a92f8fe45c1184e35783fda7c25dae5
+ri	abs(b) is not null	ri1,ri2,ri3,ri4	94|454f22d8a8bb7b0fde4cb4c07e72907a
+li	a < 'cc'	lia,lib,lic,lid0,lid1	56|e5968bc9b1e6cb3f57850e69c5cf9751
+dt	(b <> 21 and a = '2000-01-22')	dt4	10|7e15857f3922c63028e0b1532fcefaa1
+bo	a = true	bot	30|b2fce5193c3556a71234ca854c99f23d
+oi	(abs(b) is not null or (b in (29, 15, 1, 15) or not (21 < a)))	oi1,oi2a,oi2b,oi3	120|b5c640987044a662ef5593251f2a4367
+hi	b in ('d', 'd', 'm')	hi0,hi1,hi2,hi3	20|fefe55eb90a17053a2bbd159c61269a0
+mc	c <> -1	mc0,mc1,mc2,mc3,mc4,mc5,mcd	101|18257ac84294376df42303bca9430ea8
+dt	(((b <= null and a between '2000-01-13' and '2000-01-16') and (a < '2000-01-22' and '2000-01-07' = a)) and b <> 23)		0|
+rd	b > 'cc'	rd1,rd2d,rd3,rd4a,rd4b,rd4d	47|1a27471799b95fbcc806a9288080a3d5
+li	(((a <= 'm' or b > 3) or (a <= 'ab' and b = '29'::int2)) and abs(b) is not null)	lia,lib,lic,lid0,lid1,lin	106|a9505218d0761e352835cb8056adf4f3
+tt	abs(b) < '25'::int2	tt1,tt2,tt3	87|86cc23e4b69711e8193862b3a58a145c
+bp	not (((b <= '' and b <> all ('{b,cc,c}'::varchar[])) or (a is not null and a = 'b')))	bp1,bp2,bp3	83|728a1099ad1678c45d2304b886f35eb0
+oi	a = 5	oi1	10|8768cf3eac60f9acf1163fe8fe46d689
+tt	(b in (27) or a not in ('2000-01-01 12:30'))	tt1,tt2,tt3	100|85c573d74acb4fdc7d91424dee3728f2
+mc	(((c is not null and a = 3) and (b between 31 and 1 or a >= 17)) and not ((abs(b) <> '1'::int8 and c < '13'::int2)))	mc1,mcd	0|
+tz	not (b < any ('{31,31,29}'::int[]))	tz1,tz2,tz3	9|927e58d937fbc92b2bcf5a44034d499e
+f4	a = 1	f41	17|792981579d55f85b4fec298dbc4c1d5b
+tz	(a = '2000-01-05 03:30' or not (abs(b) > 15))	tz1,tz2,tz3	63|1dd2d0e048f4426091b4b5dde048e8b4
+ln	(((a = null and a not in (-4.25)) and a in (1.5, 2.50, null, 'NaN')) and ((a <> 3.0 and a > 2) or (a <> 10 and a is not null)))		0|
+f4	not (a is not null)	f43	13|eb07bedbbd3efb619e07f893dff2d46b
+bp	((b >= 'cc' and not (b is distinct from null)) or ((b < any ('{"",""}'::varchar[]) or b <> 'cc') and (b >= 'a'::varchar or a is not null)))	bp1,bp2,bp3	85|b568f532b2990ad51eceed9f79423b9c
+oi	(abs(b) < any ('{11,-3,15}'::int[]) or ((a in (15, 1, null, 5) or a < 21) and (b not in (21, 17, 15, -3) and a >= 5)))	oi1,oi2a,oi2b,oi3	64|cf62d631a6ef3fcac4a3c8284f13c3ef
+li	(((a < 'cc' and b <> 15) or 'd' = a) and not ('m' = a))	lia,lib,lic,lid0,lid1	63|2070a57a097cd9fcc853bc12ac7b556a
+li	(((13 = abs(b) or abs(b) = 17) or (b > all ('{19,31}'::int[]) and b >= '27'::float8)) and (not (a is not null) or a > all ('{m}'::text[])))	lib,lid0,lid1,lin	5|1f9f4c5136a63baec1589cff38e1fafa
+hi	(a >= any ('{17}'::int[]) or not ((b = 'b' or b is distinct from 'ab')))	hi0,hi1,hi2,hi3	55|983c99848b6d3caefeea47da77a84a8f
+ln	(a >= 3.0 or a = 1.5)	ln1,ln2,ln3,ln4	44|44365f383e24735c1729818294c41262
+rd	a is not null	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	116|0992808300b676fe6f35efb1a6c5dffa
+ln	((a between '2'::float8 and 1 or (1.5 <> a and b in (3, 21))) or 17 >= abs(b))	ln1,ln2,ln3,ln4	74|8d65d7d16647777fd6b59cd70a37761b
+hi	((a not in (13, 11) and ('ab'::varchar < b and b = any ('{z}'::text[]))) or not ((b < 'today' and b <> 'z')))	hi0,hi1,hi2,hi3	24|dc6decc3aac2808dcca2cd533792cc7a
+dt	(not (b > 27) and (not (a is not null) and ('2000-01-13' = a or '2000-01-16' <= a)))		0|
+ln	(a in (1, 'NaN', 2.50, 2.50) or not (b is distinct from 23))	ln1,ln2,ln3,ln4	51|9fa631b4a9f48685fa74ff176d772da9
+dt	(((a in ('2000-01-22') or b in (1, 3, 13)) or (abs(b) < 27 and abs(b) >= 19)) or ((a > '2000-01-19' and abs(b) in (null)) or (a is not distinct from '2000-01-25' and b <= 13)))	dt1,dt2,dt3,dt4	51|ca6d629f058826f5d31c4cc9bf7594b0
+ri	(not ((abs(b) < 29 or abs(b) < '21'::float8)) and ((abs(b) is distinct from 23 and b = 9) and (b > '1'::int2 and a not in (-1, 13, 9, -1))))	ri1,ri2,ri3,ri4	0|
+bo	abs(b) is not null	bof,bon,bot	117|543136e9b08487b1e797bbb90fc9ccdd
+h1	(a in (-4.25, 2.50, 1.5) or ((a in (null, 1, 3.0, 1) and a > 3.0) or b in (null, 5)))	h1_0,h1_1,h1_3	50|5cc6e1856dd5f8d61c58abe15a773f92
+dt	(not (a is null) or (b = 19 or ('2000-01-07'::timestamptz >= a or 29 >= b)))	dt1,dt2,dt3,dt4	118|aab334320434b7e8f0c806a3842f4fb6
+ln	abs(b) = 25	ln1,ln2,ln3,ln4	4|32f725ef213644f8699247ced4273c56
+bo	((a and (a is not true and abs(b) >= 17)) or (abs(b) between 25 and 17 and a not in (null, null, true, true)))		0|
+bp	b = any ('{c}'::varchar[])	bp1,bp2,bp3	9|a1e465e996ce263a9ea13477f691ee15
+f4	not ((a = null and (a is not null and a in (1.1, 1.1))))	f41,f42,f43	102|adcdb7dd0224aed9aa161bc24dd39e8e
+fl	((('infinity' <= a or a is distinct from 'NaN') or (23 <= abs(b) or b = '21'::numeric)) and ((a = 0 and a = 0) and not (2.25 <> a)))		0|
+dt	(a in ('2000-01-25', '2000-01-01') and ((a >= any ('{2000-01-01,2000-01-01}'::date[]) and a in ('2000-01-28')) or (a = '-infinity'::date or b >= 21)))	dt1,dt4	6|464786ab210dc2da843f73ccb416cf72
+bp	b = 'm'	bp1,bp2,bp3	6|2c256d592bf44e734ca0f0db6306bd0b
+hi	(((b between ''::bpchar and 'z' or b < any ('{ab,d}'::text[])) and a <> 25) or ((b is null or a not in (17)) or (b = 'today'::text or b = 'm'::name)))	hi0,hi1,hi2,hi3	115|417bf1ed205899284401d09235a4c894
+ln	(a = null and ((abs(b) = 7 and b in (-1)) or (abs(b) >= '11'::float8 or a <= 3.0)))		0|
+hi	a < any ('{7}'::int[])	hi0,hi1,hi2,hi3	28|ccfd516c7d73d51071d1e8f72dc9b655
+hi	a in (15, 27, 7, 19)	hi0,hi1,hi2,hi3	25|70adf92a6793f8de82bb08cc7dd1d212
+f4	abs(b) = '-1'::float8	f41,f42,f43	0|
+fl	(b is null or abs(b) <> 31)	fl1,fl2,fl3,fl4	118|0ffb76adb5f4933b765a15162953418e
+tt	(b = 19 and (abs(b) < 29 or a in (null, '2000-01-10 03:30', '2000-01-01 03:30')))	tt1,tt2,tt3	5|e6f5975c0e6ec1bd96d6fefced2f6e3c
+tz	a > '2000-01-05 03:30'	tz2,tz3	76|69bd9f75711612d21c63d9881e33671c
+ri	not ((abs(b) <> 29 and abs(b) = 29))	ri1,ri2,ri3,ri4	94|454f22d8a8bb7b0fde4cb4c07e72907a
+mc	(abs(b) <= 23 and (c = 27 or (c = '13'::int8 and a = -3)))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	2|939bbc13837c52fd8358a68efb36bd08
+bp	not (((a is null and b in ('m', 'a')) or (b < 'd' or a is not distinct from 'cc')))	bp1,bp2,bp3	38|8ef8a87898800eb6d0a94275a667eda7
+bo	b = any ('{-1,15}'::int[])	bof,bon,bot	15|34c3271cf4d3208ae1b5bd9310a3aa43
+ri	b <= '3'::int2	ri1,ri2,ri3,ri4	16|691c6669e8e85a974b21b4156a917a88
+li	a <= ''	lid0,lid1	15|0426bbf8f9d05cfe7e71b8e86d35c753
+dt	(a in (null, '2000-01-22', '2000-01-19', '2000-01-13') or not ((a > 'infinity'::date and a not in ('2000-01-10', '2000-01-07', '2000-01-01', '2000-01-07'))))	dt1,dt2,dt3,dt4	108|21de3defa50ed04c978df9ce1e945bc5
+ri	b = -3	ri1,ri2,ri3,ri4	3|65100d8010a2ce70bc5ab338224b44f6
+ri	b < any ('{13}'::int[])	ri1,ri2,ri3,ri4	40|18585beb6fd5bfe06a90ba20e97c06ce
+f4	((b = 31 and (b between 31 and '11'::numeric or abs(b) not in (5, 19))) and ((a <= 0 and '1'::numeric > a) and (b between '7'::float8 and 23 or b = '23'::numeric)))	f42,f43	0|
+oi	(((b <> '9'::int8 and -1 >= a) and (abs(b) = 9 and b = -1)) and (a > 19 or a is null))		0|
+oi	not (((a not in (3, 3, -3, 13) and a = 5) or abs(b) > 27))	oi1,oi2a,oi2b,oi3	86|50ae4059160d19f736dd3521857185cc
+bo	(((a in (false, null, false) and 23 = b) and b in (11, 17)) or b >= 7)	bof,bon,bot	85|432c0866c891b3d5a15c063ac120a303
+bo	((9 > b or not (b in (27))) or ((b = 3 and a in (true, false, null, null)) and (b > all ('{19}'::int[]) or abs(b) is not null)))	bof,bon,bot	112|5c681ed6fad3639d7e1a7b489b7a662c
+f4	abs(b) is not null	f41,f42,f43	112|57033673acd24e171282904585faae1a
+tz	((b <> -1 and abs(b) is not distinct from 9) or ((abs(b) <> 1 or a <> any ('{2000-01-10 12:30,2000-01-15 12:30,2000-01-10 03:30}'::timestamptz[])) and a in ('2000-01-10 12:30', '2000-01-05 03:30', '2000-01-01 00:30', '2000-01-05 12:30')))	tz1,tz2,tz3	39|10c9444a9e0fae6211e94e9bb59dd54f
+hi	((not (b in ('b')) or b is not distinct from 'm') or (not (b > 'z'::text) or b > 'b'))	hi0,hi1,hi2,hi3	109|7601918bb198e1987013adb9e92731cc
+tz	b > 7	tz1,tz2,tz3	82|34a5ade3cb5c90b9e8b8568ef91b86af
+tt	(b = any ('{3}'::int[]) or ((19 >= b and '29'::float8 = abs(b)) or (a not in ('2000-01-10 12:30') and a > all ('{2000-01-01 12:30,2000-01-15 00:30}'::timestamp[]))))	tt1,tt2,tt3	19|36e132c112ee8dc7769cfa69a5e2e889
+tz	((5 <= abs(b) or null::float8 <= abs(b)) and not ((b >= 11 and abs(b) = 25)))	tz1,tz2,tz3	85|9d0a6ad3d5d6414cd83fcc8580cea686
+f4	(b in (27, null) and a is null)	f43	1|a2871e2b91129c4bbc4ce764d62bb2b3
+bp	not (a in ('cc', 'b', 'm', 'm'))	bp1,bp2,bp3	73|325ad8c590f4986f3800012ea51b0ce1
+rd	b < 'cc'	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	51|b09f035054553b59688628f08a1ed19b
+mc	(((b is not distinct from -1 or abs(b) = 17) and (c <> 21 and c > 29)) and ((a = '25'::int8 or a < '19'::numeric) or not (a >= 19)))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	0|
+li	(a is null and a <> 'z')		0|
+ln	b <> 1	ln1,ln2,ln3,ln4	110|bb00a3120867d30a70f259e7c1bf999a
+bp	b = 'c'	bp1,bp2,bp3	9|a1e465e996ce263a9ea13477f691ee15
+ri	a >= '21'::float8	ri1,ri2,ri3,ri4	25|d90e95c99ff8377e934bdd634935528b
+dt	(((b >= 3 or b between 21 and 19) and a >= '-infinity'::timestamp) and ((abs(b) is not null and a > '2000-01-01'::timestamptz) and abs(b) <= 17))	dt1,dt2,dt3,dt4	41|b965551926e27f7bad3e21031375fcab
+bo	a in (null)		0|
+tz	a <> '2000-01-01 12:30'	tz1,tz2,tz3	110|672d17770f4f483100fdf39f84e27eab
+rd	a >= any ('{7,13}'::int8[])	rd2a,rd2d,rd2n,rd3,rd4b,rd4d	86|4ec5d7a8835a73fdc10e5fa042d01241
+h1	not (((abs(b) not in (11) and b = '31'::int8) and not (a in ('NaN'))))	h1_0,h1_1,h1_3	102|8ba52a885beedaa01011ca79352fb7b8
+bo	(a is not false or (not (b in (21, 7, -1)) and (abs(b) <> all ('{-1,null,17}'::int[]) and a in (null))))	bon,bot	78|b5ab632c2afc806c25b94ca5d6b18b13
+h1	a < any ('{1,3.0}'::numeric[])	h1_0,h1_1,h1_3	72|1bc93f181d5ec1c82d529f5c793d67a8
+hi	not (a in (25))	hi0,hi1,hi2,hi3	103|701b38edab30c6a45097d17e0432f1c8
+li	((a not in ('today', 'cc', 'd', 'd') and (abs(b) = 7 or a not in ('z'))) and b = '19'::numeric)	lia,lib,lic,lid0,lid1	4|45e0130d2c34fc72c8cf110f1a033e6b
+ln	(a between '10'::int8 and 'NaN'::float8 and ((abs(b) <= -1 or a > -4.25) and abs(b) is not distinct from 17))	ln2,ln3	2|1d52237d5519052cd68b943359c36aee
+fl	not (b = 31)	fl1,fl2,fl3,fl4	114|d86693af7004a7042db72c95aa4d9666
+rd	b is not distinct from 'c'	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	10|4da1cdc7a850bb6c092d7736c251381b
+tz	abs(b) = any ('{-3,15,1}'::int[])	tz1,tz2,tz3	24|65416d53a8f3f4532cbe20f50763aa9f
+tt	a between '2000-01-01 00:30' and '2000-01-01 03:30'	tt1	16|a2f5df009cb7103d862e467367a16fca
+li	b <= 27	lia,lib,lic,lid0,lid1,lin	103|7177603cc0eb07a39aab80276dd51922
+tt	(((b >= 23 or abs(b) not in (3, 15)) and (a >= '2000-01-10 12:30' or a in ('2000-01-01 00:30', '2000-01-10 03:30', '2000-01-01 03:30', null))) or ((b <= 3 and b <= 9) or (a = '2000-01-10 00:30' and b between null::float8 and 3)))	tt1,tt2,tt3	66|3b6d93bbd28a478a89cb1862597b257f
+bp	b is not null	bp1,bp2,bp3	96|ef504517aca7a92132fbc10fbbfdd92b
+li	b is null	lia,lib,lic,lid0,lin	7|f45630c293b5e39403a1d7ab22d29476
+tz	not ((a not in ('2000-01-05 00:30', '2000-01-05 03:30', '2000-01-10 03:30') and (a in (null, '2000-01-10 03:30') and a is not null)))	tz1,tz2,tz3	30|f288ca3d292cf0bb39218bdc04907a04
+mc	(((b is not distinct from -1 and c > 17) and (b > '-1'::numeric and c not in (11, 29, 3, -1))) and ((b in (3, 31, 17, 27) and c <> '17'::float8) or (a is not null and c = '3'::float8)))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	0|
+li	abs(b) is null	lia,lib,lic,lid0,lid1,lin	7|f45630c293b5e39403a1d7ab22d29476
+f4	(not ((b not in (19) or a = 1.5)) or not (a = 1.5))	f41,f42,f43	94|99daff3a2475d1022d92c9049ed50cec
+li	a is distinct from 'm'	lia,lib,lic,lid0,lid1,lin	110|379b04a8d5f09780606558ca97c27b8a
+ln	((abs(b) is not distinct from 7 and abs(b) is distinct from 1) and ((31 = b and b in (-1, 25, 11)) or (a not in (-4.25, 1.5, 10, 1.5) and a <> '10'::int8)))	ln1,ln2,ln3,ln4	4|dbe51a44938494ab81deb65e772a6b71
+bo	a is null	bon	48|8f4723677dcf4e7d2a3348487d2dd44f
+li	(((abs(b) <> -1 and b = -1) and '17'::int8 <> abs(b)) or a <> any ('{""}'::text[]))	lia,lib,lic,lid0,lid1,lin	99|d85dbf5e87ff1dcf43232bdba0fd9c23
+fl	a < 0	fl1	0|
+ri	not (abs(b) is distinct from '9'::numeric)	ri1,ri2,ri3,ri4	12|ffc065174e04e1ce1edb49ac0aefaf74
+tt	not (((a <> all ('{2000-01-05 00:30}'::timestamp[]) or a = '2000-01-01 00:30'::timestamptz) or a = '2000-01-15 00:30'::date))	tt1	10|75cd5ab2f6b93c9244b501aa8272bf0e
+mc	(a <= -3 and b <> 27)	mc0,mcd	7|22a91797ee752ecbf169bc2363122f9c
+ln	not ((b = 9 or (a = '10'::float8 and abs(b) = 19)))	ln1,ln2,ln3,ln4	106|817b3e95eb58c62d9bb6255979a2a8c2
+bo	(((b <> -1 and b <> 25) and (b is not null and abs(b) <> '-3'::int8)) and (not (a in (true, false)) and not (b < 7)))	bon	0|
+bo	(b not in (5) or (not (b = '25'::float8) and b >= 27))	bof,bon,bot	112|2162a8cd9872812c03179773791b7a18
+ri	((a = '29'::int2 and a = 1) or a in (5))	ri2	11|95d80e0bfb20e3b42bea7d005d94678b
+tz	(((abs(b) not in (null, null, 7, -3) or 23 <= abs(b)) or (abs(b) in (-3) and a > '2000-01-01 03:30'::date)) or (('2000-01-05 12:30' = a or b in (27, 25)) or (b in (29, 17, 11, 7) and a = null)))	tz1,tz2,tz3	48|49b19f0d82455606ffe4c443e443a2c8
+tz	(((b between 23 and '21'::int8 or b < 21) or (a < '2000-01-10 12:30' and a is distinct from '2000-01-01 12:30')) or a = '2000-01-15 00:30')	tz1,tz2,tz3	105|24ef00e58c5b667a2b75279d804ae6f0
+bp	b <> 'd'	bp1,bp2,bp3	81|4fe4a37ac2b6898e6b74df49305bccc7
+ln	not ((b in (17, 11, 17, -1) and (a in (null, -4.25, null, 2) and b in (7, 7, 5, 9))))	ln1,ln2,ln3,ln4	115|1db2fa6b65f12ad51a67abb7daf05d68
+dt	abs(b) <= 5	dt1,dt2,dt3,dt4	31|5f22502ec70f54ec412e9eaa4e01d8c9
+bp	(((b = 'd' and b > 'ab') and (a in ('z', 'ab') or 'd' = b)) or ((a in ('today') or b = 'a') and a in ('b', 'b')))	bp1,bp2,bp3	15|a39148aa443f4b94cfc9e36aef9465ef
+hi	a not in (1, 17)	hi0,hi1,hi2,hi3	102|2665c03606488e9649561280a1120554
+bp	(b in ('ab', 'a') or b < 'today')	bp1,bp2,bp3	76|f36f10c0153e928ae1196d26f4779fa0
+h1	(not (abs(b) not in (9, 7, 29)) and (not (a <= 3.0) or not (abs(b) < '23'::float8)))	h1_0,h1_1,h1_3	9|f234a2b1389cc4b1accef61c0b1aa588
+ri	(abs(b) not in (27, 23, 13) and a < any ('{13,13,-1}'::int[]))	ri1,ri2	40|853e84dda3b87cdba088c956c33b1a17
+tt	(((15 >= b or abs(b) < 25) and a is not null) or abs(b) = 11)	tt1,tt2,tt3	81|c3076971e0fa54c33f6da8ba32d1e8a6
+ln	10 > a	ln1,ln2,ln4	86|73e4735544ac8e752705bfc0fd84e65a
+fl	a > 'NaN'	fl4	0|
+bo	(((abs(b) < 29 and a is not false) and (a is false or not (a is true))) or a is true)	bon,bot	73|28e5aea511404dadf533de2e74901860
+oi	abs(b) = 21	oi1,oi2a,oi2b,oi3	7|2f361d111fd89e9efe95086c2a07e55a
+ln	((b < 9 and (a = -4.25 and abs(b) > all ('{9,-3}'::int[]))) and ((a = '10'::int8 and abs(b) = 19) and (a in (1, -4.25, 'NaN', 2.50) and a is null)))		0|
+rd	a = 5	rd2a,rd2d,rd2n	4|7f09da1a6bcab33631203ebe09b88f09
+mc	a > 5	mc1,mc2,mc3,mc4,mc5,mcd	83|caf563fbe7e9181097fa3b260f099d67
+mc	(not ((b < 15 and c is distinct from null)) or (a not in (21, 17, 15, 27) or (17 = c and b <> 17)))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	102|e58c7e8f5a48a0674c9cf2f0d484e2fd
+bo	(a in (false, null) and a in (false, null, null))	bof	42|3773f4f803ad5c253d363960db5b85bd
+tt	b >= any ('{7,27}'::int[])	tt1,tt2,tt3	77|62566adc403de6b84666f0a9e903c0bf
+tt	b is not null	tt1,tt2,tt3	113|b84199495438cd5b36fd9c4270f32ce5
+dt	abs(b) <> 27	dt1,dt2,dt3,dt4	109|07fe5878dd7b8465648b7b2cdfa657d7
+oi	(((b >= 29 or a between 31 and 11) or (abs(b) not in (29, 5, 7) and b not in (11, 29, 23, 21))) and not ((a = 23 and abs(b) = '-1'::int2)))	oi1,oi2a,oi2b,oi3	85|f5169dc662fe70a27eda74b3bf3c0ef0
+hi	a is null	hi0,hi1,hi2,hi3	7|99cfa94c55375e3dac1923239ded8506
+bp	(a <= null::text or ((b <> 'ab' or b not in ('b', null, 'today')) or (b < '' and a <= 'cc'::bpchar)))	bp1,bp2,bp3	90|e0727cab763460ab613fab4d0deb9647
+ln	((not (a >= 1.5) and a between 1.5 and 10) or a <= -4.25)	ln4	15|8c37604825d7121b55547eedd64e8811
+h1	(b >= 31 or (abs(b) = '13'::float8 or abs(b) between 23 and '15'::float8))	h1_0,h1_1,h1_3	20|d9426073d9c4b466f840143113c97800
+li	(a <> 'today' and (a <= 'c' or abs(b) <= 3))	lia,lib,lic,lid0,lid1	63|df3eec6c9aa6df17ad01b18731ea8c3a
+li	not ((a not in ('ab', 'cc', '') and b <= '1'::int2))	lia,lib,lic,lid0,lid1,lin	96|02e54b5e97d79def4112f7b805207286
+oi	abs(b) <= '5'::int2	oi1,oi2a,oi2b,oi3	33|29f0d1226b81ff2fad8e0be9a783648a
+rd	(a < -3 and not ((a = 9 or a <= 7)))		0|
+oi	21 > a	oi1,oi2a,oi2b,oi3	65|52118e3d8e46956fb93201c664a5beef
+h1	a is null	h1_0	10|0da605d8639f95d03f55a5ec16939021
+fl	(((a = 2.25 and 2.25 = a) and abs(b) in (-3, 19)) and (not (abs(b) is distinct from 3) or (a = null::numeric or a = 1)))	fl3	0|
+ln	(a < -4.25 or ((b in (25) and a is distinct from '1'::float8) and (abs(b) = any ('{17,19}'::int[]) and a < 2.50)))	ln1,ln4	0|
+li	a > 'z'	lid0,lid1	0|
+tz	(((abs(b) <> '31'::float8 or b between 23 and '11'::int8) and ('2000-01-05 00:30' <= a or '2000-01-01 03:30' <> a)) and ((a = '2000-01-15 00:30' or abs(b) = 1) and abs(b) = 23))	tz1,tz2,tz3	0|
+bo	(not (abs(b) <= 9) or abs(b) <= 17)	bof,bon,bot	117|543136e9b08487b1e797bbb90fc9ccdd
+tz	((a <= '2000-01-10 12:30' and abs(b) in (3, 3, -3)) or ((a not in ('2000-01-15 12:30') or a = '2000-01-05 12:30'::date) and b >= 29))	tz1,tz2,tz3	28|b51d57bf85d72b551cb132ae956bd061
+tz	(7 = abs(b) and b = '-1'::float8)	tz1,tz2,tz3	0|
+bo	(not (a is true) and (not (not a) or not (abs(b) >= 23)))	bof,bon	66|577891cf9f8fe1a7ceb110fcbc73e74f
+tz	((a <= '2000-01-10 03:30' or not (b = -1)) or ((abs(b) > 27 and a = '2000-01-05 00:30') and a = '2000-01-15 00:30'))	tz1,tz2,tz3	114|390eddd35edf305bb2fa0bcdb78c9f9c
+li	(((a = 'c' or a >= 'today') or abs(b) <> 21) or ((abs(b) in (-1) or '7'::numeric <= abs(b)) or not (a is not null)))	lia,lib,lic,lid0,lid1,lin	116|62357def64017741bec61c51a914b30b
+ln	abs(b) >= any ('{3}'::int[])	ln1,ln2,ln3,ln4	105|0e8293dfc9d31256be03e0d9a8f8e962
+ln	(((abs(b) is not null and a is not null) and (abs(b) in (-3, 7, 11) and a > all ('{10}'::numeric[]))) and (not (b = 17) or not (abs(b) is distinct from '-3'::numeric)))	ln3	1|d7bbd5d83fc6fb1a62c974b4e0ebe785
+bo	(((a is not true or a is not null) or (a is not false and b = 9)) and (abs(b) is null and b <= 17))	bof,bon,bot	0|
+rd	b is distinct from 'm'	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	113|0e2be611064296752fa91d07c251fa9d
+tt	(((b = 23 and abs(b) not in (3)) or (abs(b) = 11 and a >= '2000-01-15 00:30')) or (('2000-01-01 12:30'::timestamptz = a and a = '2000-01-05 03:30'::date) and a between '2000-01-15 00:30' and '2000-01-01 03:30'))	tt1,tt2,tt3	5|fca832aa7141e79e05eb0f1d6cdebbef
+rd	(b >= 'm' and b in ('z'))	rd1,rd2d,rd3,rd4a,rd4b,rd4d	15|48c3908b1c436b80d2d2a18c9700c586
+dt	a >= '2000-01-01'::date	dt1,dt2,dt3,dt4	100|f09b53a89fbaff080d9d9308ad6b9732
+bo	(a not in (false, null, false) and not ((b <> -1 or a in (true, true, false, false))))		0|
+dt	(not ((a is not distinct from '2000-01-19' and b in (11, 11))) or a is not null)	dt1,dt2,dt3,dt4	120|3b732fb55be8baf2cff11b15d329e8c2
+ri	(a <= 25 or (a is null or (abs(b) = 7 and b = 15)))	ri1,ri2,ri3,ri4	88|3bcb09ac47e89b996a85cad294b414c9
+bp	b = 'cc'	bp1,bp2,bp3	11|a912df0552dee6792f3dda80f0176420
+fl	abs(b) = 1	fl1,fl2,fl3,fl4	10|65e03937633f1433188262c9ab4bc748
+tt	((a is null and (a <> '2000-01-15 03:30' or abs(b) in (31))) and ((a = any ('{2000-01-15 12:30,2000-01-10 00:30,2000-01-01 00:30}'::timestamp[]) and b <> 25) or (b < 23 and a is null)))	tt3	0|
+mc	(not (a >= 25) or (a = 5 or (b <> any ('{5,7,15}'::int[]) and a between 3 and 1)))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	82|b653837a7531004d2744d14024706e2c
+bp	(a not in ('', 'ab') and (a is distinct from 'd'::bpchar or (b not in ('m') or a in ('today'))))	bp1,bp2,bp3	82|2220ef8d5a6a9d0dd2b1a2f2a7adc059
+bp	(b <= 'today' or ((a in ('c', 'today', 'a') and a <= 'm'::text) and b is not distinct from 'cc'::text))	bp1,bp2,bp3	84|b8cf90c487c9c821bec155b34a665350
+hi	a <= 13	hi0,hi1,hi2,hi3	53|33eed15a0079042de1255bec85859b31
+f4	abs(b) <> '27'::float8	f41,f42,f43	103|35003fe4e4138e58b676f7e7a97e7ce6
+ri	not (((a > 19 and abs(b) is not distinct from 21) and b = '-1'::int8))	ri1,ri2,ri3,ri4	98|e993fb536a573b187ade55e1cf23e368
+f4	(not ((a < 2.25 and b in (19, 23, 19, 1))) and a < any ('{NaN}'::float4[]))	f41,f42,f43	80|477bf333d697fde08f05a35b85b3cf52
+mc	c is not null	mc0,mc1,mc2,mc3,mc4,mc5,mcd	111|cfbe3713c5c22a71f6438a79e6bfc0ba
+ln	(((b is not distinct from 1 and b >= 1) or (a <> 1.5 and a not in (-4.25, 1, 10))) and abs(b) = '7'::float8)	ln1,ln2,ln3,ln4	3|e510141c035a3ca0e616f7c320183059
+ln	not ((b in (19, 27, 23) and a in (10, 2)))	ln1,ln2,ln3,ln4	110|0d10bd41cf7830a45b58f89b4f2ac52d
+f4	(not ((a not in (null, 1.1, 'NaN', 0) and b <> all ('{15}'::int[]))) and ((b >= 29 and abs(b) > 31) or a <> 1.5))	f41,f42,f43	46|907497721d2af3bfc90ed731f63986f6
+ri	(((a is not null or b > '21'::numeric) or (a = -3 and b in (11, 21))) or ((abs(b) < 25 and a > 27) and (a > '31'::int8 and a in (5, 31, 21, 5))))	ri1,ri2,ri3,ri4	98|e993fb536a573b187ade55e1cf23e368
+tz	(abs(b) <= 11 and b <> all ('{29,23,27}'::int[]))	tz1,tz2,tz3	44|a404cedc6399e2ac36bc9320c57a6d10
+dt	(((a <> all ('{2000-01-07}'::date[]) and b = -1) or (b is null and abs(b) = 29)) and (b is not distinct from 17 or b in (31, 11, -1, 7)))	dt1,dt2,dt3,dt4	4|e757cc4b638bf744c7f1bac4ffe7e335
+mc	((not (a is not distinct from '27'::int8) or (c <= '19'::numeric or c > 13)) and (null = a or (c = 29 and b <= 15)))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	2|90d8c8ea3f9f58c5a4e22b199c015caa
+li	a in ('', 'today', 'b', 'a')	lia,lib,lid0,lid1	54|57a78677e3936dd9bdaa87bf18c255ef
+bp	(b <= '' or a in ('d', '', '', 'cc'))	bp1,bp2,bp3	37|44c2cec9a29ea55df87f907c667c0c7b
+bo	(abs(b) <> 31 or not ((abs(b) is not null and abs(b) = '9'::int2)))	bof,bon,bot	120|7d0196bd62b19b82fe2cac1951d6b916
+rd	((a is distinct from '31'::numeric or (a in (11, 29, null) or b <= 'cc'::name)) or ((b >= 'cc' or a = 27) and (a = 11 or a in (23))))	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	119|2d1573c46c443482737e691a1cc5f763
+ri	(((abs(b) = -1 or abs(b) < 23) and a is not distinct from '11'::float8) or a = any ('{5,21,11}'::int[]))	ri1,ri2,ri3,ri4	19|72e3e4807a5657a9a34cb1a899f63fa9
+oi	(((a > 11 and abs(b) <= 15) or (a not in (7) and a between '23'::numeric and 9)) or (a > '7'::float8 or (b < 25 or a = -1)))	oi1,oi2a,oi2b,oi3	107|ee3d129ee41d04eabb1591e6369eec0a
+tz	not ((a < '2000-01-01 00:30' and abs(b) in (13, 29, 11)))	tz1,tz2,tz3	119|644b80b0d027e829345ec4f98c273238
+dt	7 <= b	dt1,dt2,dt3,dt4	82|0f846740f12cf2e0b6ec28c23755b28b
+fl	not (not (a <= 'NaN'::numeric))	fl1,fl2,fl3,fl4	100|2fe255b4ab5b3f46e896b1767e788ab6
+dt	abs(b) <> '17'::float8	dt1,dt2,dt3,dt4	103|4741ed6c80327e15072666d6a576c73f
+fl	not (abs(b) is not distinct from 9)	fl1,fl2,fl3,fl4	110|e4ec7ab7855a2caebc9364caad8b648a
+bp	b = 'a'::text	bp1,bp2,bp3	11|d78dad40d3c56db48304b58f5bf8e4a5
+dt	not ((a = '2000-01-07' or b = 23))	dt1,dt2,dt3,dt4	84|39adef951b26fe6de9ca69a7afb0d0ed
+dt	abs(b) > 23	dt1,dt2,dt3,dt4	24|f99a35cb21ed8b32092174edea60d3a5
+ri	(((a between 7 and '27'::int8 and a > -1) or not (abs(b) <= 15)) and b = 17)	ri1,ri2,ri3,ri4	4|0fe663731bc3bc9ce883da83ca4811ae
+dt	(b <= '3'::numeric or ('2000-01-22'::timestamp <= a and (abs(b) = any ('{31}'::int[]) and abs(b) not in (27, 21, 21))))	dt1,dt2,dt3,dt4	22|3f22d95d19985f735672f6a8f4bcf8e4
+ri	(abs(b) = 5 and ((a <> '11'::float8 or b > 9) or (23 = abs(b) or abs(b) <= -1)))	ri1,ri2,ri3,ri4	2|ee88527f228a8a32e89268568792c7c2
+ri	(((a in (-3, 1, 19) or a is null) or b <> 9) or not ((a is not null and abs(b) < 21)))	ri1,ri2,ri3,ri4	83|09acdf862c9fbd965457621d98813949
+bo	a is true	bot	30|b2fce5193c3556a71234ca854c99f23d
+li	(a is null or (abs(b) = 27 and b >= '5'::int8))	lia,lib,lic,lid0,lid1,lin	11|e961bc0e99de53e4806748969c37532e
+hi	(((b between 'b' and 'z' or b is not distinct from 'd') or (b <> 'd' and b is not distinct from 'cc'::bpchar)) and a >= any ('{-3}'::int[]))	hi0,hi1,hi2,hi3	71|75e583c5d7db3e1100d0a9fd7a6f13a5
+hi	(not ((a in (7, 29, 9) or 'ab' = b)) or (a between 23 and '13'::float8 and a in (31, 7)))	hi0,hi1,hi2,hi3	84|164b8ac9678cf300869b3ab8da7f4e60
+h1	not ('1'::int8 >= a)	h1_0,h1_1,h1_3	83|9868d7204e3f8b1269ee384cebdc61df
+f4	((1.1 = a and abs(b) >= '13'::numeric) and a >= any ('{NaN}'::float4[]))		0|
+hi	b >= any ('{null,cc,b}'::text[])	hi0,hi1,hi2,hi3	75|6f3f90a0ba9889f6e9e57641842c16ba
+hi	b is null	hi0,hi1,hi2,hi3	11|952bc2c6eb80ef2627a4b9acb19e3be9
+ri	(((b is not null or a = 11) or not (a = 13)) and (b in (27, 23, 7) or (b between 27 and 9 and abs(b) is not null)))	ri1,ri2,ri3,ri4	18|fb21b295c0cfccd5cd827df0833cb86b
+mc	a >= 31	mc5,mcd	9|a396ec99f4ee340eb906e76db0c131cc
+mc	(c is not null and a in (23, 9, -3, 23))	mc0,mc1,mc5,mcd	13|5ad0aa9f682c5b7802f16eb607dcd9fb
+ln	(b = '5'::numeric and ((a is not null or a >= 1) or b = 5))	ln1,ln2,ln3,ln4	9|22385f5e84bd9f22256a658c8c0690f2
+tz	(((a is not null or a in ('2000-01-05 00:30')) and (a > '2000-01-10 03:30'::timestamp or b > 21)) or 21 > b)	tz1,tz2,tz3	115|8edc742c4e869bcdc461d2975efb515b
+rd	not (a = 11)	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	109|e74ebeef76ece715a9b67f7875eb339c
+ri	((5 <> a and b in (29, 7, 15, 17)) and not (a < 15))	ri3,ri4	10|c9d41a8888da1ef32710b1d93e97f55e
+rd	(not (b is not null) or ((b <> 'a' and b = any ('{a,m}'::text[])) and a = 3))	rd1,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	9|d4828fa59c9368cc8217e2544b95b056
+h1	not (((abs(b) <= 23 or abs(b) in (13, 11)) and (b in (29, -1) and b >= '23'::numeric)))	h1_0,h1_1,h1_3	113|86b0db621a8a50b7b606812c170669a2
+bp	(b = 'm' and not (('d' = a and a <> null::bpchar)))	bp1,bp2,bp3	6|2c256d592bf44e734ca0f0db6306bd0b
+tz	b in (3, 23)	tz1,tz2,tz3	9|51d6656a9fe3ac207fdfd9218fac856b
+oi	b < '27'::float8	oi1,oi2a,oi2b,oi3	96|ec88ae917ccdf4d8d84a73d874f4e04a
+bo	a in (false, false, false)	bof	42|3773f4f803ad5c253d363960db5b85bd
+rd	(3 = a or ((b = 'a' or b is not null) or not (a = '23'::int4)))	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	119|217c529a2e96fd9e1d47d67e7e7c9239
+dt	(not ((a is not null and b not in (13, null, 15))) and (abs(b) >= any ('{-1,31}'::int[]) and abs(b) = 13))	dt1,dt2,dt3,dt4	7|59366f37752501f046a5d10c4210cabb
+bp	(((a = 'd' and a = any ('{d,"",c}'::bpchar[])) or a < 'c') or a in ('d', 'today', 'ab'))	bp1,bp2,bp3	52|9128fa4e45d15de18072967fdbec86cd
+li	b >= 3	lia,lib,lic,lid0,lid1,lin	91|40892d15ad9f543b72a94a3148f4b504
+f4	a = 1	f41	17|792981579d55f85b4fec298dbc4c1d5b
+f4	((b is null or (a not in ('infinity') or a >= any ('{infinity,1}'::float4[]))) or ((a = 1 and a <= '2.25'::float8) or abs(b) > 19))	f41,f42,f43	110|11c210d28d584bf04d9b28844127417b
+bo	(abs(b) not in (31, 17) and (a is true and (a in (false, true, false, null) or a not in (true, false))))	bot	28|04bf191150861b5066e92557d2beca9f
+ri	abs(b) is null	ri1,ri2,ri3,ri4	4|b73a29d691bcb562cca8a8a1baf03db8
+rd	a < 5	rd1,rd2a,rd2d,rd2n,rd4a,rd4d	26|7944f6725a699323f6cbf83307359759
+fl	(((a = null or b between 25 and '21'::int8) and 'infinity' >= a) or (not (b is not distinct from 9) and (a > 2.25 or a in (2.25, null))))	fl1,fl2,fl3,fl4	30|f439e79dc63d4f3a366c9f7d9198a5b8
+mc	((not (c is null) and (c = 15 and abs(b) in (5, null, 1, 23))) or (a is not distinct from null::numeric and abs(b) <= 29))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	4|d0906ea09ca133eaa58decf1c84a2c2d
+oi	a not in (13, 25, 15)	oi1,oi2a,oi2b,oi3	96|d801b4f1dea80e3a2e5c00ec892f4fae
+bo	(((b = 25 and a is unknown) and (b <= 9 or abs(b) = 7)) or a not in (null, false))	bon	0|
+dt	(a = '2000-01-19' or (a > all ('{2000-01-25,2000-01-13}'::date[]) or (b > 5 and a > '2000-01-28'::timestamp)))	dt3,dt4	22|3c06a8cb7160da0e4bbf52d48e096f4f
+rd	(b is not distinct from 'b' or ((a is not distinct from '17'::numeric and a <= 11) and a <> -1))	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	17|c4cd2f8cda4730145ff3daf20e20b16d
+tt	not ((abs(b) <= -1 and ('2000-01-15 12:30' = a and abs(b) <> 29)))	tt1,tt2,tt3	119|4d35fde3e15532f196b68672c2f16d01
+dt	b <= '29'::int8	dt1,dt2,dt3,dt4	106|ce4b2c85de39df06d6dae5b8d10cb248
+mc	(c = 15 or (b > '3'::float8 or (abs(b) >= '9'::numeric or b > all ('{29,null,3}'::int[]))))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	92|b2e8373dd1ea12fdd419f3a7d6751202
+oi	not (b is null)	oi1,oi2a,oi2b,oi3	114|83a809464aa25c547b069b8fc8f81a50
+f4	a not in ('NaN', 1.1)	f41,f42,f43	72|14c46f3cf35df843c8f108b68b0a9943
+bp	(b not in ('z', '', 'ab') or ((a < 'b' or a in ('', 'd')) or (b > 'b'::varchar or b not in ('cc', 'c'))))	bp1,bp2,bp3	99|6fa4dd76a4711e1189afcac27d1ab509
+mc	a = 9	mc1,mcd	4|aa7b955be412cef853de15760d598bde
+ln	(((abs(b) <> 3 and a >= 10) and abs(b) in (17, 27, 15)) and ((b = 29 or b is null) and (10 <= a and a not in (2, 3.0, 1, 2.50))))	ln2,ln3	0|
+fl	(a is not distinct from '1.1'::float4 or abs(b) is not null)	fl1,fl2,fl3,fl4	116|12e47d2ec294d74d636187249764c337
+f4	abs(b) <= 25	f41,f42,f43	93|102e91ca0e72849afcb87cc38297ac11
+f4	(abs(b) is not null or (a is not distinct from 0 or a = 1))	f41,f42,f43	114|cf97d76b465ebe50ebb04225bf9eddde
+bo	not (abs(b) <= 19)	bof,bon,bot	37|f8635b76cd7ef09164422ecd26d2cd21
+bo	not ((a in (false, null, true) or (b not in (13, 9, 25, 27) and abs(b) > all ('{21,25,13}'::int[]))))		0|
+oi	abs(b) = '17'::float8	oi1,oi2a,oi2b,oi3	9|f7278c1bb2951b44cf7b01101389fa27
+rd	(((a is not null and 23 > a) and a > 7) or not ((b is not distinct from 'ab'::bpchar and a between -3 and '-1'::int4)))	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	120|e2f6b1259bf47bc15211e990eb57b495
+mc	(((b = 31 and c <> 19) and (abs(b) not in (9, -1, 13, -1) and 21 = abs(b))) or ((c is not distinct from 9 or abs(b) = 27) or c > -3))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	108|14fd7d2333de9c565a471e27342596de
+rd	a <> 13	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	111|d4be5fed44df3d339b0a67d202e4cbfb
+f4	((a is null or (a > all ('{0,1.5,infinity}'::float4[]) and a in (1.5, null, 1.1))) and b = 31)	f43	0|
+li	(not ((abs(b) is distinct from 21 and a in ('today', 'a', 'cc'))) or a is null)	lia,lib,lic,lid0,lid1,lin	89|557f4a1a48a69c31e8a83df9eeb18dfc
+bo	not ((-3 >= abs(b) and abs(b) > all ('{1,25,9}'::int[])))	bof,bon,bot	117|543136e9b08487b1e797bbb90fc9ccdd
+h1	(a is not null or a <= -4.25)	h1_0,h1_1,h1_3	110|4dbf6ac00a83e374b16a3a7fcd007243
+h1	abs(b) > 17	h1_0,h1_1,h1_3	41|f3d4370e32484f8d7f639c1642bbb712
+tz	abs(b) is distinct from 31	tz1,tz2,tz3	111|ad5b18d042f54f7f8c65aaa8f7b06bbe
+mc	b >= any ('{13}'::int[])	mc0,mc1,mc2,mc3,mc4,mc5,mcd	69|a42039ab068c2bdbbe2b8eeb2d27ebc1
+tt	a is not null	tt1,tt2,tt3	111|c58b08d57fd5cd444679272430152a23
+fl	(((b > 19 or a = 0) and (abs(b) <> '1'::float8 or abs(b) <> 31)) and ((b in (15, -3) or b between 1 and 29) or a is null))	fl1,fl2,fl3,fl4	43|0cdab4c809ef979ed86deb477797d968
+hi	(((a in (27, 11, -3, 3) and b in ('d', '', 'c')) and not (a = 1)) or not ((b = '' and b in ('m'))))	hi0,hi1,hi2,hi3	109|7601918bb198e1987013adb9e92731cc
+ri	a = -1	ri1	9|0c5293defa572e8188dcdb3ac49e3794
+h1	not (a between -4.25 and 2.50)	h1_0,h1_1,h1_3	38|7c1c76860c1ac9f1b6b8c2c9272c016b
+f4	(not (b >= 19) and ((a > 1 or a between 2.25 and 0) or 'NaN' = a))	f41,f42,f43	47|ad149a236c5982874bac7ef753298237
+oi	(3 > a or b <> 27)	oi1,oi2a,oi2b,oi3	110|9800b822e2403f0c0945d54e7bb8603b
+h1	((('NaN' < a and b between 19 and 7) or (abs(b) > 7 or a <> -4.25)) or ((abs(b) between -1 and 29 or b <= 29) and a is not null))	h1_0,h1_1,h1_3	113|5dccbae0b54cfc56a85473909a4110e4
+ri	b in (25)	ri1,ri2,ri3,ri4	4|b986919bc76d10349efc5c72c082f2f2
+bp	((b >= 'ab' or (a is distinct from 'd'::text or a is not distinct from 'z')) or ((b = 'today' and a = '') and b <> 'd'))	bp1,bp2,bp3	109|48d2bd38cee309df3ec11c9f043de036
+h1	'2.50'::float8 = a	h1_0,h1_1,h1_3	11|c32597d43d93cfceedd8fbd697052447
+bp	((b = '' or (a = 'cc' and b = 'd')) or b in ('d', 'today', 'z'))	bp1,bp2,bp3	43|9e885b0774cad977db84afe965967a7d
+rd	b > 'd'::varchar	rd1,rd2d,rd3,rd4a,rd4b,rd4d	33|b3b7730e2f19ebec093334b185816d57
+ln	a >= any ('{-4.25}'::numeric[])	ln1,ln2,ln3,ln4	109|0c80b6f594237cdcfe70d1e2e2613415
+oi	abs(b) <= 31	oi1,oi2a,oi2b,oi3	114|83a809464aa25c547b069b8fc8f81a50
+ln	a = '10'::int	ln2	7|25f936fe9813c8b6baa1bcb34d422005
+hi	a >= 5	hi0,hi1,hi2,hi3	94|bda170f1437ef7db87d715271f40ad31
+ln	(((b in (null, 17, 7) and a in (-4.25)) or a >= any ('{10,2,10}'::numeric[])) and (abs(b) <> all ('{19,31}'::int[]) or (a is not null or b = '19'::float8)))	ln2,ln3,ln4	62|a714de7ca10ffd63a0566d5fc939b308
+bo	(a in (null, true) or not ((a is false or a is not false)))	bot	30|b2fce5193c3556a71234ca854c99f23d
+oi	((1 >= a or (a <= '3'::numeric and a <> all ('{1,31}'::int[]))) or not ((a is not distinct from 31 or b = 3)))	oi1,oi2a,oi2b,oi3	106|8a157633c15dd66a41efce52aa20eee1
+hi	a <> '13'::int8	hi0,hi1,hi2,hi3	107|908d1836b327f8a9dd59ef0c76181784
+ri	(((b <> 7 or b > '11'::int2) and (b <= '13'::int2 or abs(b) not in (31, -1))) or (b is not null or (a <= 9 or abs(b) is distinct from -3)))	ri1,ri2,ri3,ri4	98|e993fb536a573b187ade55e1cf23e368
+ln	a = '2'::int	ln4	18|0d149d6cbb6bab170916e452072f9909
+bp	a is not null	bp1,bp2,bp3	104|6fac75c95aaabd4fc4d4209ce80c6198
+mc	(((a is not distinct from 9 and c = 19) or c in (1, 23, 7, 17)) or c <> 5)	mc0,mc1,mc2,mc3,mc4,mc5,mcd	104|c549397854ef520844975e524d8e5c07
+rd	a = '29'::numeric	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	5|d81ec063983f3e499b5533929300f951
+bp	a is distinct from 'd'	bp1,bp2,bp3	100|a41dbbace74982df33280cec98ed7395
+dt	abs(b) is not distinct from 21	dt1,dt2,dt3,dt4	4|83bad5f9e5ad767f330f0c35bcc14ec7
+bp	b >= 'd'	bp1,bp2,bp3	41|7cf30741bb65161ce0242b55c5ea46c8
+ln	(not ((a <> 10 and a = 2.50)) and ((b = '15'::float8 or b <= 17) and not (a is not null)))		0|
+ln	abs(b) = 19	ln1,ln2,ln3,ln4	8|13ff894f27970ebebcae71c795551513
+ri	b = 11	ri1,ri2,ri3,ri4	7|2fb81feec7c443d540fc92d7c405c962
+ri	b in (31, 29, 9)	ri1,ri2,ri3,ri4	19|4b0f6511e86b704d42fc992a47a2eb44
+fl	a <> any ('{null,0}'::float8[])	fl1,fl2,fl3,fl4	86|ab89522faddff9824f0afb80097cd041
+tt	not ((not (b = 11) or ('2000-01-05 12:30'::date = a and abs(b) is not distinct from 7)))	tt1,tt2,tt3	9|c44ee5c18fa636fc5aba056daf3c2109
+bp	(a < 'm' or b < ''::varchar)	bp1,bp2,bp3	73|18726f408be3af9707b619dc29cd4435
+rd	a < 17	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	60|44a1992be9d84e1454d77a059beed5c2
+dt	(not ((a < 'infinity' or abs(b) between -3 and 31)) and ((a = '2000-01-22'::timestamptz or a < any ('{2000-01-04}'::date[])) and b in (25, 17, 15)))	dt4	0|
+ri	b is null	ri1,ri2,ri3,ri4	4|b73a29d691bcb562cca8a8a1baf03db8
+mc	(((a is not null or c = 25) and not (abs(b) >= 1)) and ((c >= '1'::int2 and abs(b) in (23, 13)) or not (a > 17)))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	0|
+tz	(a < '2000-01-05 03:30' or ((a in (null) and a is null) or (abs(b) < any ('{13,7}'::int[]) and b <> any ('{-1,23,23}'::int[]))))	tz1,tz2,tz3	63|2afc9b8b14abccbb33ad9d310abe2aa6
+h1	a not in ('NaN', 'NaN', -4.25, 2)	h1_0,h1_1,h1_3	66|e0ce6284b80cef885839ec58f6c1eeb5
+mc	(((abs(b) in (-1) or a in (-3, 15, -3)) and a in (21)) or (a is distinct from null or 29 = a))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	115|658a8b572f8a687eb2045c96b4307398
+ri	not (abs(b) > 1)	ri1,ri2,ri3,ri4	6|6ce8feda5bf0a9e6f497fe4e1e2c42af
+mc	((c >= 23 and b = -3) and abs(b) = '11'::float8)	mc0,mc1,mc2,mc3,mc4,mc5,mcd	0|
+ri	a <= -1	ri1	15|1a8849388fd6d89c2eb6c100957b5e4f
+li	not ('z' <= a)	lia,lib,lic,lid0,lid1	97|cad60dc94b0d660d24b6985878f39311
+f4	b in (15, 21)	f41,f42,f43	10|5afb0da5cbb1dd1ce5bad87e7f4a0c87
+li	(((b = 29 and b >= 7) or (a = 'c' and abs(b) = '25'::float8)) and (a < 'a' or b is distinct from 27))	lia,lib,lic,lid0,lid1,lin	4|3f13efaf40cf29909dd5a00179e69b7f
+tz	a <= '2000-01-05 12:30'	tz1,tz2	53|e7ca97a3e222c55ed44afbcf4acf36aa
+mc	a between 1 and 23	mc0,mc1,mc2,mc3,mc4,mc5,mcd	68|47722e6f84d11facd93276876d26e335
+tt	(b >= any ('{17,19,25}'::int[]) or (13 < b or abs(b) = 21))	tt1,tt2,tt3	48|648e3b85407584db541ce27d8f775e25
+mc	b is not null	mc0,mc1,mc2,mc3,mc4,mc5,mcd	111|5fa0cff3c831459169e507e347b55fed
+ln	(abs(b) in (-3) or (a between 1 and -4.25 and (a is not null or b = 7)))	ln1,ln2,ln3,ln4	0|
+h1	((not (1 = a) or b = '17'::float8) or not ((b is not distinct from 1 or abs(b) <= '17'::int8)))	h1_0,h1_1,h1_3	108|59f7c126b4550dc2a5618c41191af60d
+fl	not (abs(b) in (11, -1, 1, 7))	fl1,fl2,fl3,fl4	99|691d7770b94642ca4ee676962063f1e9
+dt	not ('17'::numeric = b)	dt1,dt2,dt3,dt4	103|4741ed6c80327e15072666d6a576c73f
+bo	not (((a is not true or abs(b) = any ('{11,13,31}'::int[])) or (b <= 3 and a is not false)))	bot	18|d59214775fad13b508b364f5094b8971
+bo	((not (a is not true) and (a in (true, true) and abs(b) <= '15'::numeric)) or b >= '7'::int2)	bof,bon,bot	93|bfeae91fbad6f474b2db6ee56c6de305
+f4	(((a = 0 and abs(b) in (9, 23, 29)) and abs(b) >= 27) and not (not (a <= 2.25)))	f42	1|390f062bc87aa1ca2c844d4f37f7034c
+oi	b is distinct from 27	oi1,oi2a,oi2b,oi3	114|7af9e5e4ef60114bd7709610c964d534
+mc	a = 13	mc3,mcd	11|947c47512ac76d43b5d4039166bfd19e
+f4	((not (a = '1'::float8) and '31'::int8 = b) and ((a = 1.1 and abs(b) between 1 and 21) or (b in (-3) and a is not distinct from 1.1)))	f41,f42,f43	0|
+tz	abs(b) in (5)	tz1,tz2,tz3	4|61e0fc63d111614c8013937dd69a26b0
+hi	(a > '5'::int8 or 19 = a)	hi0,hi1,hi2,hi3	85|c9ce155c241b677373323a2f4550632f
+fl	(((3 <> b and a is distinct from 1.5) or (abs(b) = 29 or abs(b) between 7 and '25'::int8)) or ((b between 9 and 17 or b not in (-3, 7, null)) or (a = 1.5 and a in (2.25, 'NaN', 2.25))))	fl1,fl2,fl3,fl4	108|bbcd8fd162305c6cce8882c73d384004
+tt	(((a < '2000-01-15 00:30' and a in ('2000-01-10 00:30')) and (a < '2000-01-01 03:30' and abs(b) < any ('{-1,11,3}'::int[]))) and ((a <= '2000-01-05 03:30' or b < -3) or not (b >= any ('{7,3,null}'::int[]))))		0|
+ri	not (b in (23, 13, 3))	ri1,ri2,ri3,ri4	78|85b6a0c402e24d469cf581fc70fcfee8
+ri	a in (29, 21, 9, 13)	ri2,ri4	25|0895f5f3e6eb910098ace865750c931b
+ri	((b >= 7 or b not in (3, 29, 19, 23)) or ((abs(b) >= -3 or abs(b) = 7) and a <= 1))	ri1,ri2,ri3,ri4	90|0d43ce6dd8988af965407d6c09f15f95
+h1	((a between null and 3.0 and (a is distinct from 1.5 or b = null::float8)) and not ((a = null and abs(b) > 31)))		0|
+mc	a = any ('{null}'::int[])	mc0,mc1,mc2,mc3,mc4,mc5,mcd	0|
+fl	abs(b) is distinct from -3	fl1,fl2,fl3,fl4	120|1c0966b1a038d5a59875947c722b9ae7
+bp	b <= 'd'	bp1,bp2,bp3	70|6822c83d839a55784d6e5b741a627101
+ln	(not ((abs(b) <> '17'::int2 and a <> null::int)) or ((a is not null and a <= 3.0) or not (a = 1)))	ln1,ln2,ln3,ln4	110|327e477e6a002261982e1973abacedb4
+tt	(a <= '2000-01-01 12:30' or (a = '2000-01-10 00:30' or (a < '2000-01-10 00:30' or a is null)))	tt1,tt2,tt3	78|d47d61533db047e0de13cad047504f3a
+bo	(((a is null or a in (true, false, null, false)) or (not a or b in (-3, 27))) or not ((abs(b) >= 17 and abs(b) = -1)))	bof,bon,bot	120|7d0196bd62b19b82fe2cac1951d6b916
+mc	(((abs(b) is not null or b >= any ('{-3,19,null}'::int[])) and (c is null and c not in (1, null, 11))) or not ((27 <= a or abs(b) in (9))))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	79|79ea8d4cb3f01e726141e63e70e8ba45
+ln	abs(b) <> all ('{13,-3,7}'::int[])	ln1,ln2,ln3,ln4	107|df125d5a91c03cd1916183cf4aa6a323
+tt	(((-3 = b or a > all ('{2000-01-15 00:30}'::timestamp[])) and (a is distinct from '2000-01-01 00:30' or a in ('2000-01-05 03:30', '2000-01-15 03:30', '2000-01-10 12:30'))) and abs(b) = 31)	tt1,tt2,tt3	0|
+hi	((not (a > all ('{3,31,5}'::int[])) and a <> 1) or (b <> 'ab'::bpchar and b in ('today', 'ab', 'd')))	hi0,hi1,hi2,hi3	111|bb614d83ac3d767fb44feecfe39bbf59
+bo	not (a is not unknown)	bon	48|8f4723677dcf4e7d2a3348487d2dd44f
+ri	not (((a <> any ('{17,17}'::int[]) or abs(b) = 23) and abs(b) = '11'::int8))	ri1,ri2,ri3,ri4	87|e60f1e0cfd434262fb84dbc109fa3ee8
+h1	(abs(b) in (1, 11, -3, 7) or (not (a = 2) and (a <= 1 and b in (15))))	h1_0,h1_1,h1_3	24|d8a3e98c38ccd0cc66449e65832b0b65
+fl	(a is not distinct from '1'::int and a in (1, 1, 1.5))	fl2,fl3	14|8975ea893c29e668df237dba42312680
+bp	b > ''	bp1,bp2,bp3	88|036f1d3caee2ebc51abf672a4344e306
+tt	(1 < abs(b) and abs(b) <> 19)	tt1,tt2,tt3	91|262835e50e627902581f30c65cf2ecf8
+ri	a >= any ('{15,5,21}'::int[])	ri2,ri3,ri4	71|7230225a91e56deb8b5848c6ca08a084
+mc	(not ((abs(b) < 25 and c > -1)) or not (b <> 15))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	35|8ae0f8a5fe2547953bfe329eb8a416c7
+dt	(not ((-3 < b and b > 29)) or ((b in (-3, 25, 31) or abs(b) in (9, 5, 7)) and (abs(b) = 27 or b in (27))))	dt1,dt2,dt3,dt4	106|ce4b2c85de39df06d6dae5b8d10cb248
+rd	a = any ('{15,25}'::int8[])	rd3	11|48fe3d8e1994fe58a49ab74007c0fa74
+tt	(a < '2000-01-15 12:30' and ((b > -1 and a <> '2000-01-10 12:30') or b in (5)))	tt1,tt2,tt3	80|1912034c35674019b4789d69c285a672
+dt	(not (a not in (null, '2000-01-28', '2000-01-04', '2000-01-04')) and (b > 15 and a not in ('2000-01-13', '2000-01-04', '2000-01-07', '2000-01-13')))	dt1,dt4	3|bc9588e8e5e7ec91130ec873b41a275f
+mc	(((b = 11 or a = -3) or c > '5'::float8) and c in (29, 17))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	13|bc8d22a1238eb2e0bfe05b809e196d62
+rd	(b < any ('{b,cc}'::text[]) or a in (19))	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	52|dfa29e3ecac68822ec7f3cc3d28c982e
+ln	a = 1.5	ln1	13|556cc52763085ad866c0abb49de4f1aa
+ln	(((b <> 3 or a is null) or a in (-4.25, 1.5, 10, 10)) or abs(b) < 5)	ln1,ln2,ln3,ln4	117|2d52d37e8aedb5784a584c4abd3b5e95
+ln	(((a = 2.50 and a is null) and (a < 2 and abs(b) < 7)) and not ((a is not null or b <= '1'::int8)))		0|
+mc	(c in (-3, 7, 15) and ((b = 3 or c = '9'::float8) and (abs(b) not in (21) or 21 <= c)))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	0|
+fl	a > 1.1	fl2,fl3,fl4	52|c5e60758afc5219421327e08fe6edbba
+hi	(a = 15 or (3 <= a or (b = 'z'::name and a in (1, 5, 7))))	hi0,hi1,hi2,hi3	99|b944232ef8ea05d2d8d5b19429f48cbd
+ri	(not ((a <> 27 and b is not null)) or a between 11 and '3'::numeric)	ri1,ri2,ri3,ri4	9|94d6e64e355641efad1f716fc3b648ab
+h1	a in (-4.25)	h1_0	15|f44a099a48854136481ac3b58a9ee241
+ln	(a in (2.50, 1.5, 1.5, 3.0) or abs(b) < any ('{31}'::int[]))	ln1,ln2,ln3,ln4	114|1bd5f4c939d71eef10d3de273332a0bb
+ri	a in (9)	ri2	12|e9b00ecf9af5533eeae48cdc3e13745d
+bp	(b = '' or not ((a in ('b', null, 'd', 'b') and a not in (null))))	bp1,bp2,bp3	8|9dced127352d66ba25f50a86f62e0e0d
+bp	(b < 'm' and (a < 'm' and b in ('c', 'm')))	bp1,bp2,bp3	5|a15b2e4e7a22eebcdcfadd9121f31172
+h1	((abs(b) in (21, 3, 17) or (a = any ('{2,2.50,-4.25}'::numeric[]) or a is not distinct from '1'::float8)) or (abs(b) between '1'::int8 and 13 or a = 1))	h1_0,h1_1,h1_3	92|fb7ab254ca5dd972db26c0c00fe466b3
+li	((b is distinct from 15 or (a > all ('{a,d,a}'::text[]) and a <= 'b')) or not (a in ('b', 'cc', 'b')))	lia,lib,lic,lid0,lid1,lin	120|4179f512ca3e12fd542a973f26f728cf
+bo	(a in (null, true, true) and b = -3)	bot	1|b560ef3abcfe60c561216c13e72c7290
+h1	not (a <= 1)	h1_0,h1_1,h1_3	83|9868d7204e3f8b1269ee384cebdc61df
+mc	((c in (23, null, 21) and (c is null and a <= '29'::int2)) or ((17 = c and a <> 7) and not (b in (29, -1))))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	3|a332b85af5210c7a2043fe40ffe59823
+bp	b >= any ('{a}'::varchar[])	bp1,bp2,bp3	88|036f1d3caee2ebc51abf672a4344e306
+bo	not (abs(b) <= 29)	bof,bon,bot	5|39d46ee98c18b5560027352fdb8ccd64
+tz	(b in (13, 1, 19) or ((b < 15 and a is not distinct from '2000-01-10 12:30'::date) or (abs(b) < '17'::numeric and abs(b) is null)))	tz1,tz2,tz3	22|af0564f50ed6703d8d52abd18d8d8893
+fl	(not ((b in (7, 19, 31) and a <= '2.25'::numeric)) or ((abs(b) is null and b <> all ('{-1,31}'::int[])) and (a > all ('{infinity,0,infinity}'::float8[]) and abs(b) > 9)))	fl1,fl2,fl3,fl4	104|ab951cf9a52e616a74ee8cfee7fc3a6f
+rd	a >= any ('{-3}'::int8[])	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	116|0992808300b676fe6f35efb1a6c5dffa
+rd	(b = 'today'::name or b <> null)	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	11|a58bbec1b8af0d830ea448a7846f41d3
+li	((abs(b) <= 9 and '13'::int8 <> b) or a = 'today')	lia,lib,lic,lid0,lid1,lin	50|a26488317286334ed19682cd39019a25
+f4	a > all ('{1.5,infinity,0}'::float4[])	f43	17|b2e19a8b97a86bdd8ee1479a167f2d43
+rd	(((null <= b and b >= any ('{null}'::text[])) and (13 <> a or b <> 'cc')) or '-1'::numeric = a)	rd1,rd2a,rd2d,rd2n,rd3,rd4a,rd4b,rd4d	10|adb5b34898ee2e5699736bc827dbea66
+li	a is distinct from 'today'	lia,lib,lic,lid0,lid1,lin	108|b3141a12625349db7e57b36a4505f2d2
+ln	not (abs(b) is null)	ln1,ln2,ln3,ln4	115|1db2fa6b65f12ad51a67abb7daf05d68
+tz	(((a = '2000-01-15 03:30' or a >= '2000-01-01 03:30') and (abs(b) in (1, 27) or abs(b) <= 5)) or b = 31)	tz1,tz2,tz3	36|3ad9b236766b1873ed761c3718009b93
+f4	((1.5 <= a or b in (15, 25, 3)) and b <> 31)	f41,f42,f43	69|48bd02ab8b238e4c4b752f3f78b4a996
+dt	(b <= 17 and a in ('2000-01-19', '2000-01-25', '2000-01-01'))	dt1,dt3,dt4	16|038fc8859b673233e62a77b9a96b8a5c
+h1	a in (1, 'NaN')	h1_0,h1_1	26|e20cf5226b6713282b3ef4a421bc701b
+ln	a >= 2	ln2,ln3,ln4	61|5338e46b09c479e882a771f1d88d4e1f
+bp	(((b >= 'z' or a = 'today') or (b is not null or 'd'::text > b)) or (a <> '' and (b is distinct from 'a' or 'ab'::text = b)))	bp1,bp2,bp3	108|e89f718013f8dd3e4ca5e7235edd739f
+h1	(a > 3.0 and ((abs(b) = 11 or abs(b) < 17) or a < any ('{2}'::numeric[])))	h1_0,h1_1,h1_3	13|612955e0fa410bae5f3239a7fb6a93aa
+tt	(b is not distinct from 29 and a > '2000-01-01 03:30')	tt1,tt2,tt3	7|87cf361e3797f2c60bfec83f46b528da
+tt	b <= 29	tt1,tt2,tt3	109|f86ee0834c2dfbb07a96289ab7d6faee
+rd	b is null	rd1,rd2n,rd3,rd4a,rd4b,rd4d	9|d4828fa59c9368cc8217e2544b95b056
+hi	(b = 'cc' and a not in (9, 7, -1))	hi0,hi1,hi2,hi3	9|c1d06e96b7a8a78cdf749e3b4ab13559
+h1	(((a > 10 or b = any ('{null,21,27}'::int[])) and (abs(b) is null or a not in (2, 3.0, 'NaN'))) or abs(b) = '7'::float8)	h1_0,h1_1,h1_3	10|3d2a025840196087360a43d2b74c43c4
+hi	b between 'b' and 'z'::name	hi0,hi1,hi2,hi3	75|6f3f90a0ba9889f6e9e57641842c16ba
+fl	abs(b) = -1	fl1,fl2,fl3,fl4	0|
+tt	(a <> '2000-01-01 03:30'::date or a >= '2000-01-01 00:30'::timestamptz)	tt1,tt2,tt3	111|c58b08d57fd5cd444679272430152a23
+hi	b in ('b', 'a', null)	hi0,hi1,hi2,hi3	19|f7c5f2190ddf4579ea48f02aa5d6ee53
+bo	null = b		0|
+bo	1 <> b	bof,bon,bot	107|10f6824e506424dd85c505a96f401b0f
+bo	((abs(b) in (5, 9, 25) or (not (a is true) or a is unknown)) or ((a is not true and a is unknown) and (b >= 19 and a in (null, false, null, false))))	bof,bon,bot	94|eb8702385710f86316069a59dfc9dcd2
+ri	(abs(b) is not distinct from 1 and (b between 15 and '-1'::float8 or (a > null and b not in (23, 19, 1))))	ri1,ri2,ri3,ri4	0|
+rd	a > 1	rd2a,rd2d,rd2n,rd3,rd4b,rd4d	94|975d42a7eac3596c4d1d9224b387c670
+f4	(a in (null, 2.25, 0, 'NaN') and abs(b) <> all ('{1}'::int[]))	f42,f43	35|63f8a0c2aa9db68fabed49cab7081769
+fl	((b is not distinct from 15 or abs(b) is not distinct from 23) and not ((a not in ('NaN', 1.1, 1.1, 1.5) and abs(b) >= 1)))	fl1,fl2,fl3,fl4	6|6a2123ba3d729782a08dcb0b08568820
+tz	((not (b between '31'::float8 and -1) and a >= any ('{2000-01-15 03:30}'::timestamptz[])) or ((abs(b) = '7'::float8 or a = '2000-01-15 12:30'::date) or (a = '2000-01-01 12:30' or b not in (5))))	tz1,tz2,tz3	112|c61bbe6a513e9dbc0109bb3ff1f5e8c2
+h1	(a > all ('{2.50}'::numeric[]) or 2 <> a)	h1_0,h1_1,h1_3	95|2352e3f24f5743ff621ce9dfc93b902e
+oi	not (a between '17'::int2 and 19)	oi1,oi2a,oi2b,oi3	97|a3007f0ae4371da480bd560aee414bda
+tt	(((a < '2000-01-10 03:30' and a not in ('2000-01-10 12:30', '2000-01-15 12:30', '2000-01-10 00:30', '2000-01-15 03:30')) or a = '2000-01-15 12:30') or (abs(b) is null or ('2000-01-01 00:30' >= a or a = '2000-01-15 00:30')))	tt1,tt2,tt3	73|44df0c4cf5e8d0608e27b797e7295c98
+dt	((not (b not in (9, 7, 17, 31)) and (abs(b) >= any ('{21,5}'::int[]) and b between 21 and '5'::float8)) or a = '2000-01-07')	dt1,dt2,dt3,dt4	11|70afd496814787d414b7ab088a9bd181
+rd	(((a in (11, 15, 15) or b > 'today') and (a <= '29'::numeric and a = 27)) and (a is not null or b between 'cc' and null))	rd3	3|f331e582d8024257679a1e9910055f7a
+tt	(((a in (null, '2000-01-15 12:30') or a between '2000-01-10 12:30'::date and '2000-01-05 12:30') and (a = null and b is null)) or b <= '17'::int2)	tt1,tt2,tt3	74|c72a54f485706e742576f402d9334382
+ri	a >= any ('{11,1}'::int[])	ri2,ri3,ri4	83|fc681e8718ee56ec3749e1850988e689
+ri	((b between -1 and 27 and not (abs(b) in (27, null, 31, 17))) or not (abs(b) > all ('{23}'::int[])))	ri1,ri2,ri3,ri4	72|859846eb7c68d203ba6ad79f1056f9c0
+ln	((a = -4.25 and abs(b) = null) and (a between -4.25 and 2 and (null::float8 >= abs(b) and abs(b) not in (7, 29, 19, 31))))		0|
+fl	not ((a is null and (b <= 1 or 17 >= abs(b))))	fl1,fl2,fl3,fl4	108|3287bb7130d29085240324b0d3957831
+li	(a in ('cc', 'd', 'm', '') or ((a >= 'b' and b = null::numeric) or (a not in ('d') or abs(b) = any ('{17,19}'::int[]))))	lia,lib,lic,lid0,lid1,lin	113|f1f6dc8768d824508e35f035b266c1a6
+dt	(b between 19 and '23'::int8 or 23 = abs(b))	dt1,dt2,dt3,dt4	19|e273977d7988122dd99a839a3e71ec63
+bo	not a	bof	42|3773f4f803ad5c253d363960db5b85bd
+li	(a is distinct from 'ab'::name and ((a = 'b' or a is not null) and (a <= 'a' or abs(b) <> '21'::int2)))	lia,lib,lic,lid0,lid1	95|3a1c5c9f03dba48703d8cdf763a1dd63
+ri	b >= '15'::int2	ri1,ri2,ri3,ri4	49|505a9d53356ac0e19f03aa8ac50174de
+ri	(a in (1, 11) or (a between 1 and 31 or b is distinct from 25))	ri1,ri2,ri3,ri4	97|d030e9933246456fa7c4a67be7de5c06
+rd	((a = '3'::numeric or (a = 11 or b in ('a', null, 'b'))) and '7'::int4 <= a)	rd2a,rd2d,rd2n,rd3,rd4b,rd4d	23|a275d25214d6b283415d058a8cc50895
+tz	a >= '2000-01-01 00:30'::date	tz1,tz2,tz3	116|f936cf18fc4700dcb4d473aa2cea7c6e
+mc	b >= 5	mc0,mc1,mc2,mc3,mc4,mc5,mcd	91|12335ef67cf6ec93d7a5e53461315b99
+ln	(((b <> 5 and a >= 10) and (a = any ('{1.5,2.50,null}'::numeric[]) or a in (1.5))) and ((a > all ('{1}'::numeric[]) and 23 <> b) or (b <= 3 and b > 7)))		0|
+mc	c = 11	mc0,mc1,mc2,mc3,mc4,mc5,mcd	5|a6be4c83d345893519cbd438c85e5e04
+li	(abs(b) < 27 or b is distinct from 3)	lia,lib,lic,lid0,lid1,lin	120|4179f512ca3e12fd542a973f26f728cf
+hi	a < 13	hi0,hi1,hi2,hi3	47|c9922794119303added49879455583ca
+h1	((a >= '2'::float8 and -4.25 >= a) or ((abs(b) = '23'::int8 and b = 29) or abs(b) is not null))	h1_0,h1_1,h1_3	113|86b0db621a8a50b7b606812c170669a2
+f4	((not (abs(b) in (-1, 25, -1, 29)) or (b < 23 or a > 2.25)) or a is distinct from 1.5)	f41,f42,f43	118|df37f923cb10265d4ed8dabb237a7f00
+li	a > 'today'	lid0,lid1	15|8fe221530104157d6de8f1027c46eabd
+bo	a not in (false, true, null)		0|
+h1	(a in ('NaN', 1.5, 1.5, 3.0) or not (abs(b) in (15, 5, 11)))	h1_0,h1_1,h1_3	105|dc6f69cda55e7653a6b50857003a0b71
+dt	(('2000-01-28' = a and (a < '2000-01-10' or a is null)) and not ((abs(b) = 25 and b > '9'::int8)))		0|
+mc	((c = 19 and a >= '1'::float8) or ((c = -3 and a not in (11, 3)) and a in (15)))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	8|81415aa44e7455137dea21777eea9667
+mc	(((a in (null, -3, 31) and abs(b) is distinct from 13) and b = null) or a = 9)	mc1,mcd	4|aa7b955be412cef853de15760d598bde
+ln	b = '-3'::float8	ln1,ln2,ln3,ln4	9|4974b6bf60c3f255ed0e7d58a381f248
+mc	(((c is not null or b = any ('{9}'::int[])) and (c < '5'::int8 or c <= 5)) and 31 = b)	mc0,mc1,mc2,mc3,mc4,mc5,mcd	3|8f2f0daa2db5bdf5acd1dddc4fd1971a
+oi	(not ((abs(b) is distinct from 25 or a = -3)) or abs(b) = 1)	oi1,oi2a,oi2b,oi3	20|cc26be14f7af4463bb20359916d85b67
+mc	(c = -1 or b >= any ('{5,null}'::int[]))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	95|440ef7252e48cf3187b5c7fa0c3a7db3
+bo	b >= any ('{9}'::int[])	bof,bon,bot	80|377c82a2930fa6931c8ddc81cca0484f
+dt	b = 9	dt1,dt2,dt3,dt4	4|526fdfc13cfb3688daffdde22b0eb1ab
+fl	((abs(b) between 9 and '21'::numeric or '13'::numeric >= b) or ((b between -3 and 5 or 2.25 <= a) or (a <> 2.25 or a = 1.1)))	fl1,fl2,fl3,fl4	112|e52fd6f1bd3de8da2e546f719f9bbc27
+h1	(b between 13 and 29 or (a = any ('{2.50,2.50,-4.25}'::numeric[]) and (a in (2, 2.50, 3.0) and abs(b) <> 1)))	h1_0,h1_1,h1_3	52|86f6459b87f06561f04e1008c3c1eb72
+mc	((a > all ('{-3,null}'::int[]) and abs(b) in (31, 1)) and ((abs(b) > '15'::float8 or a not in (23, 11)) and abs(b) <> 3))		0|
+f4	a = 'NaN'	f43	17|b2e19a8b97a86bdd8ee1479a167f2d43
+ri	a is distinct from '27'::int2	ri1,ri2,ri3,ri4	93|42a6a5cd299bc574cc0dd3ce1299ab2e
+fl	(b is null or abs(b) > '25'::numeric)	fl1,fl2,fl3,fl4	17|59d13e4976e1cf3555b344b9b2985958
+h1	(b in (17, 21, -3) or (abs(b) = 27 and (a not in (2.50, 1) and 17 = abs(b))))	h1_0,h1_1,h1_3	19|f950f906db08d121cffdbe1f157f841b
+bp	not (a <= 'm')	bp3	17|bbe3292ccf8848d1f2464d0b16f0d178
+tz	a < '2000-01-01 12:30'	tz1	20|025cb91addc0bc9ce8473e419b507e4e
+rd	(b <= '' and b <= 'today')	rd1,rd2d,rd3,rd4a,rd4b,rd4d	9|3e700aac5ae4229f4f01ba29afd00d79
+f4	(a is null and a >= 'NaN')		0|
+bp	a > 'm'	bp3	17|bbe3292ccf8848d1f2464d0b16f0d178
+mc	(abs(b) > 21 or abs(b) = 23)	mc0,mc1,mc2,mc3,mc4,mc5,mcd	27|3c5c81c589876258718998ba411de86e
+bp	'ab'::text > b	bp1,bp2,bp3	19|8b347c89137131653e89cdb26f887083
+bp	b < ''::text	bp1,bp2,bp3	0|
+fl	(((a = 1.5 or b is null) and (a is null and abs(b) < any ('{21,23,25}'::int[]))) or ((a >= any ('{1.5}'::float8[]) or b = any ('{7}'::int[])) and (a not in (2.25, 'NaN') or '1.1'::float4 <> a)))	fl1,fl2,fl3,fl4	52|c5e60758afc5219421327e08fe6edbba
+tt	(a is not null or (a = '2000-01-01 00:30' and (abs(b) <= '11'::float8 or abs(b) in (19, 19))))	tt1,tt2,tt3	111|c58b08d57fd5cd444679272430152a23
+tt	(a in ('2000-01-05 00:30', '2000-01-01 00:30', '2000-01-10 00:30') and ((a <> any ('{2000-01-15 12:30}'::timestamp[]) or a = '2000-01-05 03:30') and a <> '2000-01-15 03:30'::date))	tt1,tt3	25|536b23deb3d66acc76b71c8041ba1773
+f4	(((1.5 < a or 25 = abs(b)) or abs(b) is null) and abs(b) = 19)	f41,f42,f43	4|a2c748fe674e3aeedce7091d667f09d9
+tt	((not (abs(b) = 29) and a >= '2000-01-05 03:30') or ((a > '2000-01-05 03:30' and a <= '2000-01-05 03:30') and (a is null and abs(b) = 7)))	tt2,tt3	65|273ef7ecfccc373df35daf0425d13cc3
+dt	(a = '2000-01-13' and (a > all ('{2000-01-10}'::date[]) and a > '2000-01-25'))		0|
+bp	(((a = 'd' and a >= null) or 'b' = a) or not ((a is not null and b not in ('ab', ''))))	bp1,bp2,bp3	26|346d65e50e7170291430612d4e017e8c
+hi	not ((not ('today'::name < b) and ('ab' > b and 'c'::text = b)))	hi0,hi1,hi2,hi3	109|7601918bb198e1987013adb9e92731cc
+ri	(((-1 < b and a = 31) or abs(b) = 13) and a <= 23)	ri1,ri2,ri3,ri4	3|081deeff1ca196b08479ce4ceacd4738
+ln	((not (a <= 1.5) and (b = 1 or a is null)) or b = 31)	ln1,ln2,ln3,ln4	7|10ce9c7161d844bae7289814b52a0838
+ri	b <> 3	ri1,ri2,ri3,ri4	87|1636e6d1534198ad30366e382f5d4293
+bp	((not (a between 'd' and 'c') and a in (null)) or ((a <> any ('{today,c}'::bpchar[]) or b < 'm'::text) or (a = 'm'::bpchar and b < ''::text)))	bp1,bp2,bp3	108|abab0f467f36d238242cf75c8cf0f3a3
+oi	a is not null	oi1,oi2a,oi2b,oi3	111|9fd9792d8dc4f887a5cc61b59b2b223b
+bo	(a is not true or (abs(b) in (-1, 27) or abs(b) <> any ('{15,-1,17}'::int[])))	bof,bon,bot	119|343da5e6fdc01a6a94ac54cad0380131
+oi	((not (abs(b) in (31, 13)) or b is null) or not ((a > 9 and a not in (3, -3, 17, 1))))	oi1,oi2a,oi2b,oi3	119|d762785d068ca678754cfa710085b002
+ln	((a is not null or (a = any ('{2,1}'::numeric[]) and a <> -4.25)) and ((a is null and a > 1) and (a not in (10) and a in (1.5, 2.50, 2.50))))		0|
+mc	not (b is not null)	mc0,mc1,mc2,mc3,mc4,mc5,mcd	9|9c2a34ba07a19173c512bdee8f9019e8
+fl	((not (b is null) or (a in ('NaN') and b is not null)) or b <> 13)	fl1,fl2,fl3,fl4	116|12e47d2ec294d74d636187249764c337
+dt	(a is not null and (abs(b) <= '5'::numeric and (abs(b) is not null and b > -1)))	dt1,dt2,dt3,dt4	21|fab899167a77bb2e8a0b88a555d5d504
+hi	a <> 13	hi0,hi1,hi2,hi3	107|908d1836b327f8a9dd59ef0c76181784
+ln	(((a is not null or abs(b) <> all ('{9,3,11}'::int[])) and abs(b) >= '-1'::int8) or b in (3, 31))	ln1,ln2,ln3,ln4	115|1db2fa6b65f12ad51a67abb7daf05d68
+tt	(((abs(b) <= 5 or abs(b) is null) or (abs(b) is distinct from 1 and a = '2000-01-05 12:30')) or (b >= 13 and (abs(b) <> '3'::float8 or a >= '2000-01-01 00:30')))	tt1,tt2,tt3	102|281ec01364b0d74acae235a65e5dc22d
+oi	((b not in (17, -3, 9) and a <> 9) or (5 = a or (31 <> a or a not in (17, 31, 17))))	oi1,oi2a,oi2b,oi3	111|9fd9792d8dc4f887a5cc61b59b2b223b
+ln	(((a in (10, 1) or b < any ('{19}'::int[])) and not (b = 29)) or ((a = 3.0 and a <= 1.5) and not (abs(b) is null)))	ln1,ln2,ln3,ln4	79|18dd10ba4bf05d9434ee88f8ad3c7450
+hi	((a <> -1 or (b <> 'd' or a <= null::int2)) or ((a is not distinct from 9 or 'ab'::bpchar = b) and (b < 'ab'::bpchar or a between 13 and 1)))	hi0,hi1,hi2,hi3	116|3bce270809f3ad3f44a90e787e800a22
+mc	(not ((c is null and abs(b) = any ('{19,3}'::int[]))) or not (c >= '1'::int8))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	119|6019f04e9d962090ba7073d0d2b67e4b
+dt	23 <> abs(b)	dt1,dt2,dt3,dt4	105|b7d257f5b253b853cb1607230fef5624
+bp	(((b > 'ab' or a not in ('c', 'today')) and (b <= 'c' and a < 'a')) or b = 'm')	bp1,bp2,bp3	10|42ac7b0726937d94ee9f3c7623e1ff6a
+oi	13 <> a	oi1,oi2a,oi2b,oi3	105|6fabfdc79fafc60700b38c41ff1a0994
+ln	((abs(b) = '21'::float8 and (abs(b) <> 31 and b in (7, 23))) or (b between 15 and 9 or a = 1.5))	ln1,ln2,ln3,ln4	13|556cc52763085ad866c0abb49de4f1aa
+bo	abs(b) in (-1, 11, -1, -1)	bof,bon,bot	7|271eebd00a69a753f0af46ee9802f06e
+tz	(((b in (13, -3, 1) and a is not null) and a in ('2000-01-10 00:30')) and ((a <> '2000-01-05 00:30'::timestamp or a in ('2000-01-10 00:30', '2000-01-15 12:30', '2000-01-10 12:30', '2000-01-01 03:30')) and a < any ('{2000-01-01 00:30}'::timestamptz[])))		0|
+bp	(not ((a = 'ab'::text and b in ('m'))) or ((b not in ('ab') and b = null::varchar) and (b <= '' and b is null)))	bp1,bp2,bp3	107|81bd0e953b2497261406de64c997ffd4
+f4	((abs(b) < 21 and abs(b) < any ('{21}'::int[])) or (a in (1.1, 1.1, 1.1, 2.25) or (b < '19'::numeric or abs(b) is not distinct from 23)))	f41,f42,f43	94|bb823151eeea73c691455d275943c5f3
+dt	(((b <= 31 and 'infinity' <= a) and (abs(b) > 23 or a = 'infinity')) or ((b is not distinct from 11 and '2000-01-16' >= a) and (abs(b) = '9'::int8 and a > all ('{2000-01-28,2000-01-16}'::date[]))))	dt4	7|bf841e15686f2f2aee6e6876ef48b770
+oi	(b = -3 and (27 = abs(b) or a = null))	oi1,oi2b,oi3	0|
+tt	b = 5	tt1,tt2,tt3	7|c3fb09685263f575b438bc685d778645
+bo	(((a in (false) and b = 9) and (a in (false, false) and a not in (true, false))) and ((b <> 23 and abs(b) = 31) or (b <= 21 and a not in (false, false, null))))		0|
+tz	a = '2000-01-15 03:30'	tz3	12|1c88040932cd0f88ec64c0a2e9d01dc5
+bp	b in ('b')	bp1,bp2,bp3	10|ed56a9ae83db97e73208d46bc1194147
+bo	(((a is not unknown or abs(b) = '17'::float8) and (19 <> b and abs(b) = 1)) and (15 = b or abs(b) = '31'::int2))	bof,bon,bot	0|
+dt	((a in ('2000-01-19', '2000-01-28', '-infinity') and (abs(b) = 17 or a in ('infinity', 'infinity', '-infinity', '2000-01-07'))) and ((b in (5, 7, 13) or a >= null::date) or (b is not null or a in (null, '2000-01-01', null))))	dt1,dt3,dt4	10|f18dfe1dfe7367c543aee60292ceae7f
+ln	((a <> all ('{1.5,10,-4.25}'::numeric[]) and (a < null or abs(b) is not distinct from '11'::int2)) and a = 3.0)	ln4	0|
+bp	b = null		0|
+li	(((a is distinct from 'b' and a between 'b' and 'z') or (b in (13, 17) or abs(b) <> 11)) and ((b is not null and 13 > abs(b)) and (b not in (21, 31) and a > '')))	lia,lib,lic,lid0,lid1	31|a0061b2e3b147d4d06b84cb4c2fe95d3
+tz	(b is distinct from null::int8 or ((a >= '2000-01-15 12:30' and a is null) or (a = '2000-01-01 03:30'::date and abs(b) is distinct from 29)))	tz1,tz2,tz3	114|367a14bad4ffbaaec5b2c11781b6d85e
+f4	(((b is not null and abs(b) = 5) and not (1 < a)) or ((25 = b and b is not null) and (a > all ('{1.1}'::float4[]) and a is null)))	f41,f42,f43	2|275ec113c9394f14568b68b5afbd654b
+tt	((not (a between '2000-01-01 03:30' and '2000-01-01 03:30') or (b is not distinct from 5 or b <= -3)) and a = '2000-01-10 03:30'::date)	tt3	0|
+ri	a between 19 and '19'::int8	ri3	5|6df3caaf17bd2a1069201260521609a2
+dt	a in ('2000-01-13')	dt3	9|8030e6f17a91bcc143a9d7b49a66cdf3
+tz	abs(b) = -3	tz1,tz2,tz3	0|
+tt	(((b >= null and a = null) or (a <> '2000-01-10 12:30'::date or abs(b) is not null)) or ((abs(b) = '3'::numeric or abs(b) >= 11) and a >= '2000-01-10 12:30'))	tt1,tt2,tt3	120|56ac55feecaf925e3c6def8039b5c2b1
+ln	(((b not in (9, 1, -1, 15) and abs(b) is not null) or (11 <= b or a = 2)) or b <> any ('{17,5}'::int[]))	ln1,ln2,ln3,ln4	115|1db2fa6b65f12ad51a67abb7daf05d68
+bo	((not (abs(b) = '11'::int8) or (abs(b) = 3 or b < any ('{27}'::int[]))) or (a in (true, null, true) or (a in (false) or not a)))	bof,bon,bot	119|50a2fbb104157a4dc7671c8d1cb4583d
+ln	not (((b is not distinct from 21 or abs(b) < 23) and (15 = b and abs(b) = 29)))	ln1,ln2,ln3,ln4	115|1db2fa6b65f12ad51a67abb7daf05d68
+tt	(not ((b <> 31 or a <> all ('{2000-01-10 03:30,2000-01-05 00:30,2000-01-01 12:30}'::timestamp[]))) or ((a in ('2000-01-15 12:30', '2000-01-10 00:30', '2000-01-15 00:30') or a is not null) and not (a between '2000-01-10 03:30' and '2000-01-15 03:30'::timestamptz)))	tt1,tt2,tt3	74|deaf4bcb7f60f8e7576b1c3d0ca04043
+mc	((a = 5 and (a = 13 and c = '29'::float8)) or ((b in (25, 17, 11) or c < 25) and (abs(b) in (27, -3) or b = '29'::numeric)))	mc0,mc1,mc2,mc3,mc4,mc5,mcd	9|2a42da068ed8341663d7c9a4ff48313d
+tt	(a <> any ('{2000-01-10 12:30,2000-01-10 12:30}'::timestamp[]) and a is not distinct from '2000-01-15 03:30')	tt1,tt2,tt3	7|56b89b8e7e3a23346742d89240dd19e5
+ln	(abs(b) >= 27 and a = 'NaN')	ln3	2|26443c2b441693d17523b9bd6dfb2744
+bp	b < ''	bp1,bp2,bp3	0|

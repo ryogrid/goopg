@@ -19,6 +19,8 @@ func TestPgGetViewdefDeparse(t *testing.T) {
 	t.Cleanup(cleanup)
 	for _, q := range []string{
 		"create view vd_values as values(1,2)",
+		"create function vd_f(a int, b int default 1, c int default 2) returns int language sql as 'select a + b + c'",
+		"create view vd_named as select vd_f(1, c => 5) as x, vd_f(b := 2, a := 1) as y from (values (1)) v(a)",
 		"create view vd_renamed(x) as values(1,2)",
 		"create view vd_agg as select count(distinct a), max(b) from (values (1,3,'foo'),(0,null,null)) v(a,b,c), generate_series(1,3) i",
 		"create view vd_single as select max(a order by b + 1) from (values (1,3),(2,4)) v(a,b)",
@@ -35,6 +37,7 @@ func TestPgGetViewdefDeparse(t *testing.T) {
 	get := func(q string) string { return strings.Join(renderRows(runSQLWith(t, ctx, q, ps)), "\n") }
 	for _, tc := range []struct{ view, want string }{
 		{"vd_values", " VALUES (1,2);"},
+		{"vd_named", " SELECT vd_f(1, c => 5) AS x,\n    vd_f(b => 2, a => 1) AS y\n   FROM ( VALUES (1)) v(a);"},
 		{"vd_renamed", " SELECT column1 AS x,\n    column2\n   FROM (VALUES (1,2)) \"*VALUES*\";"},
 		{"vd_agg", " SELECT count(DISTINCT v.a) AS count,\n    max(v.b) AS max\n   FROM ( VALUES (1,3,'foo'::text), (0,NULL::integer,NULL::text)) v(a, b, c),\n    generate_series(1, 3) i(i);"},
 		{"vd_single", " SELECT max(a ORDER BY (b + 1)) AS max\n   FROM ( VALUES (1,3), (2,4)) v(a, b);"},

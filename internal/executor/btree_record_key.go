@@ -54,8 +54,7 @@ func compositeKeyFields(ctx *Context, typeName string) ([]catalog.Column, bool) 
 	}
 	cols := make([]catalog.Column, len(fields))
 	for i, f := range fields {
-		_, _, base, isArray := parseCompositeFieldType(f.ColType)
-		cols[i] = catalog.Column{Name: f.Name, Type: catalog.Type{Name: compositeFieldBaseTypeName(base), IsArray: isArray}}
+		cols[i] = catalog.Column{Name: f.Name, Type: declaredFieldType(ctx, f)}
 	}
 	return cols, true
 }
@@ -91,7 +90,7 @@ func compositeFieldBaseTypeName(base string) string {
 	if i := strings.LastIndexByte(base, '.'); i >= 0 {
 		base = base[i+1:]
 	}
-	return strings.ToLower(strings.TrimSpace(base))
+	return strings.TrimSpace(base)
 }
 
 // encodeRecordBTreeKey builds the stored/probe key of a composite key column
@@ -104,11 +103,11 @@ func encodeRecordBTreeKey(ctx *Context, v Datum, col *catalog.Column, fields []c
 	vals, nulls, err := parseRecordText(v.StringValue())
 	if err != nil {
 		return nil, &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("malformed record literal: %q", v.StringValue()), Detail: err.Error()}
+			Message: fmt.Sprintf("malformed record literal: \"%s\"", v.StringValue()), Detail: err.Error()}
 	}
 	if len(vals) != len(fields) {
 		return nil, &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("malformed record literal: %q", v.StringValue()),
+			Message: fmt.Sprintf("malformed record literal: \"%s\"", v.StringValue()),
 			Detail:  fmt.Sprintf("record has %d fields, type %s has %d", len(vals), col.Type.Name, len(fields))}
 	}
 	out := make([]byte, 0, 16)

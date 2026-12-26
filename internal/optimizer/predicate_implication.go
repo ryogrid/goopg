@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -140,7 +139,7 @@ func sameNamedColumn(a, b Expr) bool {
 		return false
 	}
 	bc, ok := b.(*ColumnRef)
-	return ok && strings.EqualFold(ac.Name, bc.Name)
+	return ok && ac.Name == bc.Name
 }
 
 // nullStrictFor is clause_is_strict_for (predtest.c): clause yields NULL (or,

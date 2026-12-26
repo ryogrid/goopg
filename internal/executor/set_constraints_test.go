@@ -60,9 +60,9 @@ func TestTakeDeferredFKChecksMatching(t *testing.T) {
 	mk := func() *BasicSession {
 		s := NewBasicSession()
 		s.deferredFKChecks = []DeferredFKCheck{
-			{ChildTableName: "c1", FK: catalog.ForeignKey{Name: "fk1"}},
-			{ChildTableName: "c2", FK: catalog.ForeignKey{Name: "fk2"}},
-			{ChildTableName: "c3", FK: catalog.ForeignKey{Name: "fk3"}},
+			{ChildOID: 1, FK: catalog.ForeignKey{Name: "fk1"}},
+			{ChildOID: 2, FK: catalog.ForeignKey{Name: "fk2"}},
+			{ChildOID: 3, FK: catalog.ForeignKey{Name: "fk3"}},
 		}
 		return s
 	}

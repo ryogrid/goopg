@@ -1,0 +1,44 @@
+-- user casts in inlined functions and in the columns of a row
+\set VERBOSITY verbose
+create type en as enum ('a','b','c');
+CREATE TYPE
+create function e2i(en) returns int language plpgsql as $$ begin return 3; end $$;
+CREATE FUNCTION
+create cast (en as int) with function e2i(en) as assignment;
+CREATE CAST
+create function sret(en) returns int language sql as $$ select $1 $$;
+CREATE FUNCTION
+select sret('c');
+ sret 
+------
+    3
+(1 row)
+
+create table te (e en); explain (costs off, verbose) select sret(e) from te;
+CREATE TABLE
+      QUERY PLAN       
+-----------------------
+ Seq Scan on public.te
+   Output: e
+(2 rows)
+
+create type ci as (a int, b text);
+CREATE TYPE
+select row('c'::en, 'x')::ci, row('c'::en, 1.50)::ci; select row('c'::en)::ci;
+  row  |   row    
+-------+----------
+ (3,x) | (3,1.50)
+(1 row)
+
+ERROR:  42846: cannot cast type record to ci
+LINE 1: select row('c'::en)::ci;
+                           ^
+DETAIL:  Input has too few columns.
+create table tc (c ci, i int); insert into tc values (row('b'::en, 'y')::ci, 'b'::en); select * from tc;
+CREATE TABLE
+INSERT 0 1
+   c   | i 
+-------+---
+ (3,y) | 3
+(1 row)
+

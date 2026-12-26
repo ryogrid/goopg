@@ -990,7 +990,7 @@ func funcCallGuard(f *parser.FuncCall) error {
 		return ErrUnsupported
 	}
 	if f.Star || f.Distinct || f.Over != nil || f.Filter != nil ||
-		len(f.OrderBy) != 0 || len(f.WithinGroup) != 0 {
+		len(f.OrderBy) != 0 || len(f.WithinGroup) != 0 || f.ArgNames != nil {
 		return ErrUnsupported
 	}
 	for _, isVariadic := range f.Variadic {

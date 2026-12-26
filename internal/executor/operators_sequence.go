@@ -14,6 +14,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -34,7 +35,7 @@ type seqState struct {
 	cache     int64 // CACHE n (preallocation size); PG default 1
 	cycle     bool
 	called    atomic.Bool // true after first nextval or setval
-	ownedBy   string      // "table.column" set by ALTER SEQUENCE ... OWNED BY
+	owner     seqOwner    // the column it belongs to
 	schema    string      // schema name (default "public")
 	seqName   string      // bare sequence name (no schema prefix)
 	dataType  string      // "smallint", "integer", or "bigint" (default)
@@ -56,6 +57,10 @@ type seqState struct {
 	logHorizon   int64
 	hasLogged    bool
 
+	// logMu is held while the counter is written to the WAL, so that a value
+	// counts as covered only after its record is there. Taken before mu.
+	logMu sync.Mutex
+
 	// pageLogCnt is the on-page log_cnt, valid while hasPageLogCnt: after
 	// the counter was restored from the sequence page (startup reload, or
 	// a standby replaying XLOG_SEQ_LOG) SELECT * FROM seq shows the page
@@ -63,6 +68,11 @@ type seqState struct {
 	// sequence itself. Guarded by mu. M0149-0077a.
 	pageLogCnt    int64
 	hasPageLogCnt bool
+
+	// fromColumn: the counter is not known and starts after the largest value
+	// of the column (AdoptColumnSequences). adopt serialises that.
+	fromColumn atomic.Bool
+	adopt      sync.Mutex
 }
 
 // nextVal atomically advances the sequence and returns the new value.
@@ -94,6 +104,7 @@ func (s *seqState) nextVal() (int64, error) {
 		if overflowed || next > s.max {
 			if s.cycle {
 				next = s.min
+				s.hasLogged = false // the horizon was for the last round
 			} else {
 				return 0, fmt.Errorf("nextval: reached maximum value of sequence %q (%d)", seqName, s.max)
 			}
@@ -102,6 +113,7 @@ func (s *seqState) nextVal() (int64, error) {
 		if overflowed || next < s.min {
 			if s.cycle {
 				next = s.max
+				s.hasLogged = false
 			} else {
 				return 0, fmt.Errorf("nextval: reached minimum value of sequence %q (%d)", seqName, s.min)
 			}
@@ -120,7 +132,12 @@ var seqRegistry sync.Map // map[string]*seqState
 
 // seqKey normalises a sequence name and dbOid to a registry key.
 func seqKey(name string, dbOid uint32) string {
-	return fmt.Sprintf("%d:%s", dbOid, strings.ToLower(strings.TrimSpace(name)))
+	return fmt.Sprintf("%d:%s", dbOid, localSeqName(name))
+}
+
+// localSeqName is the name of a sequence without the schema public.
+func localSeqName(name string) string {
+	return strings.TrimPrefix(strings.TrimSpace(name), "public.")
 }
 
 // resolveSeqDBOid returns the target dbOid for a seqRegistry entry point: the
@@ -139,7 +156,7 @@ func resolveSeqDBOid(dbOid []uint32) uint32 {
 // Called by CREATE SEQUENCE and by SERIAL column initialisation.
 func RegisterSequence(name string, start, increment, min, max int64, cycle bool, dbOid ...uint32) {
 	oid := resolveSeqDBOid(dbOid)
-	schema, bare := splitSeqName(strings.ToLower(strings.TrimSpace(name)))
+	schema, bare := splitSeqName(localSeqName(name))
 	s := &seqState{
 		start:     start,
 		increment: increment,
@@ -167,7 +184,7 @@ func SetSequenceDataType(name, dataType string, dbOid ...uint32) {
 	}
 	s := v.(*seqState)
 	s.mu.Lock()
-	s.dataType = strings.ToLower(dataType)
+	s.dataType = dataType
 	s.mu.Unlock()
 }
 
@@ -224,55 +241,14 @@ func splitSeqName(name string) (schema, bare string) {
 }
 
 // LookupSequence returns the seqState for name, or nil if not found.
-// Tries both the bare name and the "public.<name>" qualified form to handle
-// sequences registered with or without schema prefix.
 func LookupSequence(name string, dbOid ...uint32) *seqState {
-	oid := resolveSeqDBOid(dbOid)
-	nameKey := strings.ToLower(strings.TrimSpace(name))
-	if v, ok := seqRegistry.Load(seqKey(nameKey, oid)); ok {
-		return v.(*seqState)
-	}
-	// Try "public.<bare>" if input has no schema, or bare if input has "public." prefix.
-	if strings.Contains(nameKey, ".") {
-		// Strip schema prefix and retry with bare name.
-		if _, bare, ok2 := strings.Cut(nameKey, "."); ok2 {
-			if v, ok := seqRegistry.Load(seqKey(bare, oid)); ok {
-				return v.(*seqState)
-			}
-		}
-	} else {
-		// Try with "public." prefix.
-		if v, ok := seqRegistry.Load(seqKey("public."+nameKey, oid)); ok {
-			return v.(*seqState)
-		}
-	}
-	return nil
+	return loadSequence(name, resolveSeqDBOid(dbOid))
 }
 
 // DropSequence removes a sequence from the registry. M0097-0038.
 func DropSequence(name string, dbOid ...uint32) bool {
 	_, loaded := seqRegistry.LoadAndDelete(seqKey(name, resolveSeqDBOid(dbOid)))
 	return loaded
-}
-
-// registeredSequenceName is name as the registry has it: a sequence of public
-// is registered as its CREATE SEQUENCE wrote it, with or without the schema.
-func registeredSequenceName(name parser.ObjectName, dbOid uint32) parser.ObjectName {
-	other := name
-	switch {
-	case name.Schema == "":
-		other.Schema = "public"
-	case strings.EqualFold(name.Schema, "public"):
-		other.Schema = ""
-	default:
-		return name
-	}
-	if _, ok := seqRegistry.Load(seqKey(name.String(), dbOid)); !ok {
-		if _, ok := seqRegistry.Load(seqKey(other.String(), dbOid)); ok {
-			return other
-		}
-	}
-	return name
 }
 
 // RenameSequence moves a sequence from oldName to newName in the registry.
@@ -286,7 +262,7 @@ func RenameSequence(oldName, newName string, dbOid ...uint32) bool {
 	}
 	s := v.(*seqState)
 	s.mu.Lock()
-	schema, bare := splitSeqName(strings.ToLower(strings.TrimSpace(newName)))
+	schema, bare := splitSeqName(localSeqName(newName))
 	s.schema = schema
 	s.seqName = bare
 	s.mu.Unlock()
@@ -299,7 +275,7 @@ func RenameSequence(oldName, newName string, dbOid ...uint32) bool {
 // the value the next nextval will return (start for a fresh sequence, or N
 // after setval(N,false) / RESTART WITH N) — i.e. the on-disk last_value pg_dump
 // reads from the sequence relation.
-// logCnt is 32 when called (mirrors PG's write-ahead log cache size), 0 otherwise.
+// logCnt is the number of values that the WAL already covers after lastValue.
 // Returns ok=false if the sequence does not exist. M0097-0024.
 func SequenceRowData(name string, dbOid ...uint32) (lastValue int64, logCnt int64, isCalled bool, ok bool) {
 	v, exists := seqRegistry.Load(seqKey(name, resolveSeqDBOid(dbOid)))
@@ -313,99 +289,25 @@ func SequenceRowData(name string, dbOid ...uint32) (lastValue int64, logCnt int6
 	// not yet called it is the value the next nextval returns (start, or N
 	// after setval(N, false) / RESTART WITH N), as pg_dump reads it.
 	lastValue = s.current.Load()
-	if isCalled {
-		logCnt = 32
-	}
-	if s.hasPageLogCnt {
-		logCnt = s.pageLogCnt
-	}
+	logCnt = s.logCntLocked()
 	s.mu.Unlock()
 	return lastValue, logCnt, isCalled, true
 }
 
-// SequenceOwnedBy returns the "table.column" owner string for a sequence (empty if unowned).
-func SequenceOwnedBy(name string, dbOid ...uint32) string {
-	v, ok := seqRegistry.Load(seqKey(name, resolveSeqDBOid(dbOid)))
-	if !ok {
-		return ""
+// logCntLocked is log_cnt of the sequence page. Caller must hold s.mu.
+func (s *seqState) logCntLocked() int64 {
+	switch {
+	case s.hasPageLogCnt:
+		return s.pageLogCnt
+	case !s.called.Load():
+		return 0
+	case !s.hasLogged || s.increment == 0:
+		return seqLogVals
 	}
-	s := v.(*seqState)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.ownedBy
-}
-
-// FindSequenceOwnedBy searches seqRegistry for a sequence in dbOid's database
-// whose ownedBy field matches owner ("table.column"). Returns the sequence
-// name, or "" if not found.
-func FindSequenceOwnedBy(owner string, dbOid ...uint32) string {
-	oid := resolveSeqDBOid(dbOid)
-	owner = strings.ToLower(owner)
-	var found string
-	seqRegistry.Range(func(k, v any) bool {
-		s := v.(*seqState)
-		if s.dbOid != oid {
-			return true
-		}
-		s.mu.Lock()
-		ob := s.ownedBy
-		nm := s.seqName
-		s.mu.Unlock()
-		if ob == owner {
-			found = nm
-			return false
-		}
-		return true
-	})
-	return found
-}
-
-// SetSequenceOwnedBy records that the sequence with the given name is owned by
-// "table.column" (as produced by ALTER SEQUENCE ... OWNED BY). Pass "" to clear.
-func SetSequenceOwnedBy(name, owner string, dbOid ...uint32) {
-	v, ok := seqRegistry.Load(seqKey(name, resolveSeqDBOid(dbOid)))
-	if !ok {
-		return
+	if n := (s.logHorizon - s.current.Load()) / s.increment; n >= 0 {
+		return n
 	}
-	s := v.(*seqState)
-	s.mu.Lock()
-	s.ownedBy = strings.ToLower(owner)
-	s.mu.Unlock()
-}
-
-// DropSequencesOwnedByTable drops all sequences in dbOid's database whose
-// ownedBy field starts with "tableName." (case-insensitive). Called by DROP
-// TABLE to cascade-drop owned sequences.
-func DropSequencesOwnedByTable(tableName string, dbOid ...uint32) []string {
-	return dropSequencesOwnedByTable(nil, tableName, dbOid...)
-}
-
-// dropSequencesOwnedByTable is DropSequencesOwnedByTable calling before with
-// each sequence's name ahead of its removal.
-func dropSequencesOwnedByTable(before func(name string), tableName string, dbOid ...uint32) []string {
-	oid := resolveSeqDBOid(dbOid)
-	prefix := strings.ToLower(tableName) + "."
-	oidPrefix := fmt.Sprintf("%d:", oid)
-	var dropped []string
-	seqRegistry.Range(func(k, v any) bool {
-		s := v.(*seqState)
-		if s.dbOid != oid {
-			return true
-		}
-		s.mu.Lock()
-		owned := s.ownedBy
-		s.mu.Unlock()
-		if strings.HasPrefix(owned, prefix) {
-			name := strings.TrimPrefix(k.(string), oidPrefix)
-			if before != nil {
-				before(name)
-			}
-			seqRegistry.Delete(k)
-			dropped = append(dropped, name)
-		}
-		return true
-	})
-	return dropped
+	return seqLogVals // nextval is about to log
 }
 
 // ResetSequence resets a sequence to its start value (equivalent to TRUNCATE ... RESTART IDENTITY).
@@ -419,6 +321,7 @@ func ResetSequence(name string, dbOid ...uint32) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// ResetSequence: last_value = start, is_called = false.
+	s.fromColumn.Store(false)
 	s.current.Store(s.start)
 	s.called.Store(false)
 	return true
@@ -480,7 +383,8 @@ func (s *seqState) payloadLocked(current int64, called bool) xlog.SequenceStateP
 		Cycle:        s.cycle,
 		Called:       called,
 		DataType:     s.dataType,
-		OwnedBy:      s.ownedBy,
+		OwnerTable:   s.owner.table,
+		OwnerColumn:  s.owner.column,
 		ColSpelling:  s.colSpelling,
 		IdentityKind: s.identityKind,
 		DBOid:        s.dbOid,
@@ -522,6 +426,8 @@ func writeSequenceCounter(ctx *Context, name string, rewriteInit bool) (p xlog.S
 	if s == nil {
 		return p, false
 	}
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
 	s.mu.Lock()
 	if s.temporary {
 		s.mu.Unlock()
@@ -583,6 +489,9 @@ func assignXIDForSequenceWAL(ctx *Context, name string, dbOid uint32) {
 	}
 }
 
+// seqLogVals is SEQ_LOG_VALS (sequence.c).
+const seqLogVals = 32
+
 // maybePreLogNextval WAL-logs the sequence state with the counter advanced
 // SEQ_LOG_VALS (32) values ahead of the just-fetched v, when v has crossed the
 // previously logged horizon. Mirrors upstream sequence.c: replaying the
@@ -593,18 +502,15 @@ func (s *seqState) maybePreLogNextval(ctx *Context, v int64) {
 	if ctx == nil || ctx.WAL == nil {
 		return
 	}
+	if s.coversValue(v) {
+		return
+	}
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	if s.coversValue(v) {
+		return
+	}
 	s.mu.Lock()
-	if s.temporary {
-		s.mu.Unlock()
-		return
-	}
-	covered := s.hasLogged &&
-		((s.increment > 0 && v <= s.logHorizon) || (s.increment < 0 && v >= s.logHorizon))
-	if covered {
-		s.mu.Unlock()
-		return
-	}
-	const seqLogVals = 32 // SEQ_LOG_VALS, postgres/src/backend/commands/sequence.c
 	horizon := v + seqLogVals*s.increment
 	if s.increment > 0 && (horizon > s.max || horizon < v) {
 		horizon = s.max
@@ -612,13 +518,53 @@ func (s *seqState) maybePreLogNextval(ctx *Context, v int64) {
 		horizon = s.min
 	}
 	p := s.payloadLocked(horizon, true)
-	s.logHorizon = horizon
-	s.hasLogged = true
 	s.mu.Unlock()
 	assignXIDForSequenceWAL(ctx, p.Name, p.DBOid)
 	// B1.3b: the pre-log horizon rides XLOG_SEQ_LOG (crash restarts at the
 	// horizon, skipping ≤ SEQ_LOG_VALS values — PG-identical).
 	WriteSequencePageAndLog(ctx, p.Name, p.DBOid, p.Current, 0, p.Called)
+	s.mu.Lock()
+	s.logHorizon = horizon
+	s.hasLogged = true
+	s.mu.Unlock()
+}
+
+// coversValue reports whether v needs no WAL record: a temporary sequence is
+// not logged, and the WAL may already hold a later value.
+func (s *seqState) coversValue(v int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.temporary || s.hasLogged &&
+		((s.increment > 0 && v <= s.logHorizon) || (s.increment < 0 && v >= s.logHorizon))
+}
+
+// WriteSequenceCounters gives the pages of all sequences their true counters
+// before the shutdown checkpoint. While the server runs, a page holds the
+// value logged ahead, for a crash; PostgreSQL's page always holds the true
+// one, so its sequences go on without a gap after a clean stop. The change is
+// logged because the page may be torn if the machine fails before the
+// checkpoint. ctx needs the pool, the catalog and the WAL; no session may use
+// a sequence any more.
+func WriteSequenceCounters(ctx *Context) {
+	seqRegistry.Range(func(_, v any) bool {
+		s := v.(*seqState)
+		s.logMu.Lock()
+		defer s.logMu.Unlock()
+		s.mu.Lock()
+		cur, called := s.current.Load(), s.called.Load()
+		if s.temporary || !s.hasLogged || !called || s.fromColumn.Load() || s.logHorizon == cur {
+			s.mu.Unlock()
+			return true
+		}
+		p, logCnt := s.payloadLocked(cur, called), s.logCntLocked()
+		s.logHorizon = cur
+		s.pageLogCnt, s.hasPageLogCnt = logCnt, true
+		s.mu.Unlock()
+		c := *ctx
+		c.CurrentDatabaseOid = p.DBOid
+		WriteSequencePageAndLog(&c, p.Name, p.DBOid, p.Current, logCnt, p.Called)
+		return true
+	})
 }
 
 // autoGenerateSerialValues fills nextval() values for SERIAL/BIGSERIAL/
@@ -630,34 +576,25 @@ func (s *seqState) maybePreLogNextval(ctx *Context, v int64) {
 // auto-generation entirely, leaving NULL bigserial ids (surfaced by
 // WordPress's option upserts writing 34 NULL wp_options.option_id rows).
 // M0097-0009 / root-0020.
-func autoGenerateSerialValues(ctx *Context, tableName string, cols []catalog.Column, row Row, missing []bool) {
+func autoGenerateSerialValues(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, missing []bool) error {
 	for i, col := range cols {
 		if !row[i].IsNull() || !missing[i] {
 			continue
 		}
-		seqName := ""
-		switch strings.ToLower(col.Type.Name) {
-		case "serial", "serial4", "bigserial", "serial8", "smallserial", "serial2":
-			seqName = strings.ToLower(tableName) + "_" + strings.ToLower(col.Name) + "_seq"
-			// If the standard tablename_colname_seq was renamed, look up by ownership.
-			if LookupSequence(seqName, ctxSeqDBOid(ctx)) == nil {
-				if owned := FindSequenceOwnedBy(strings.ToLower(tableName)+"."+strings.ToLower(col.Name), ctxSeqDBOid(ctx)); owned != "" {
-					seqName = owned
-				}
-			}
-		default:
-			if col.IdentityColumn {
-				seqName = strings.ToLower(tableName) + "_" + strings.ToLower(col.Name) + "_seq"
-			}
-		}
-		if seqName == "" {
+		if !col.IdentityColumn && !catalog.IsSerialTypeName(col.Type.Name) {
 			continue
 		}
-		v, err := evalNextval([]Datum{NewStringDatum(seqName)}, ctx)
-		if err == nil && !v.IsNull() {
-			row[i] = v
+		seq := columnSequence(ctx.Catalog, tbl, col.Name, ctxSeqDBOid(ctx))
+		if seq == "" {
+			continue
 		}
+		v, err := nextSequenceValue(ctx, seq, !col.IdentityColumn)
+		if err != nil {
+			return err
+		}
+		row[i] = v
 	}
+	return nil
 }
 
 // RestoreSequenceFromWAL re-registers a sequence from a replayed
@@ -673,9 +610,7 @@ func RestoreSequenceFromWAL(p xlog.SequenceStatePayload) {
 	if p.DataType != "" {
 		SetSequenceDataType(p.Name, p.DataType, dbOid)
 	}
-	if p.OwnedBy != "" {
-		SetSequenceOwnedBy(p.Name, p.OwnedBy, dbOid)
-	}
+	SetSequenceOwner(p.Name, p.OwnerTable, p.OwnerColumn, dbOid)
 	SetSequenceColumnMarker(p.Name, p.ColSpelling, p.IdentityKind, dbOid)
 	s := LookupSequence(p.Name, dbOid)
 	if s == nil {
@@ -687,6 +622,36 @@ func RestoreSequenceFromWAL(p xlog.SequenceStatePayload) {
 	s.logHorizon = s.loggedHorizonLocked(p.Current, p.Called)
 	s.hasLogged = true
 	s.mu.Unlock()
+}
+
+// HasSequence reports whether the registry has the sequence of p, with the same
+// definition; the counter may differ.
+func HasSequence(p xlog.SequenceStatePayload) bool {
+	s := LookupSequence(p.Name, p.DBOid)
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	have := s.payloadLocked(p.Current, p.Called)
+	p.Cache = max(p.Cache, 1)
+	p.DBOid = have.DBOid
+	return have == p
+}
+
+// RetainSequences drops the sequences of all databases that are not in keep, by
+// database and name.
+func RetainSequences(keep map[uint32]map[string]bool) {
+	seqRegistry.Range(func(key, v any) bool {
+		s := v.(*seqState)
+		s.mu.Lock()
+		name := s.payloadLocked(0, false).Name
+		s.mu.Unlock()
+		if !keep[s.dbOid][name] {
+			seqRegistry.CompareAndDelete(key, v)
+		}
+		return true
+	})
 }
 
 // loggedHorizonLocked is the last value a logged page state covers. A page
@@ -737,22 +702,34 @@ func SetSequencePageState(name string, lastValue, logCnt int64, called bool, dbO
 	return true
 }
 
-// evalNextval implements nextval(sequence_name text) → int8.
-// Advances the sequence and returns the new value. Also stores the
-// value in ctx.LastSeqVal and ctx.CurrSeqVals for currval/lastval.
+// sequenceName is the name under which the registry knows a sequence relation.
+func sequenceName(tbl *catalog.Table) string {
+	if tbl.Schema == "" || tbl.Schema == "public" {
+		return tbl.Name
+	}
+	return tbl.Schema + "." + tbl.Name
+}
+
 // seqNameFromDatum resolves a sequence name from a Datum argument.
 // When the caller uses 'seqname'::regclass, the cast produces a KindInt OID;
 // we resolve it back to a name via the catalog. Plain text args go through
 // StringValue as before.
 func seqNameFromDatum(d Datum, ctx *Context) string {
 	if d.Kind == KindInt && ctx != nil && ctx.Catalog != nil {
-		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if tbl, found := im.LookupTableByOID(uint32(d.Int)); found && tbl != nil {
-				return tbl.Name
+		if im, ok := underlyingInMemory(ctx.Catalog); ok {
+			if tbl, found := im.LookupTableByOID(uint32(d.Int), ctxSeqDBOid(ctx)); found && tbl != nil {
+				return sequenceName(tbl)
 			}
 		}
 	}
-	return d.StringValue()
+	name := d.StringValue()
+	// As regclassin reads it. A name it does not find stays for the message.
+	if schema, bare, ok := splitRegQualifiedName(name); ok {
+		if tbl, found := lookupTableOnSearchPath(ctx, parser.ObjectName{Schema: schema, Name: bare}, ctxSeqDBOid(ctx)); found && tbl.IsSequence {
+			return sequenceName(tbl)
+		}
+	}
+	return name
 }
 
 // ctxSeqDBOid resolves the seqRegistry dbOid for a Context, defaulting to
@@ -776,11 +753,11 @@ func resolveSeqCatalogTable(ctx *Context, name string, dbOid uint32) *catalog.Ta
 	if ctx == nil || ctx.Catalog == nil {
 		return nil
 	}
-	on := parser.ObjectName{Name: name}
-	if i := strings.LastIndex(name, "."); i >= 0 {
-		on = parser.ObjectName{Schema: name[:i], Name: name[i+1:]}
+	schema, bare := splitSeqName(name) // as the registry has it
+	if tbl, ok := ctx.Catalog.LookupTable(parser.ObjectName{Schema: schema, Name: bare}, dbOid); ok {
+		return tbl
 	}
-	if tbl, ok := ctx.Catalog.LookupTable(on, dbOid); ok {
+	if tbl, ok := ctx.Catalog.LookupTable(parser.ObjectName{Name: name}, dbOid); ok {
 		return tbl
 	}
 	return nil
@@ -809,6 +786,9 @@ func seqWrongRelkindError(ctx *Context, name string, dbOid uint32) *ExecError {
 	}
 }
 
+// evalNextval implements nextval(sequence_name text) → int8.
+// Advances the sequence and returns the new value. Also stores the
+// value in ctx.LastSeqVal and ctx.CurrSeqVals for currval/lastval.
 func evalNextval(args []Datum, ctx *Context) (Datum, error) {
 	if len(args) == 0 {
 		return NullDatum, nil
@@ -816,31 +796,53 @@ func evalNextval(args []Datum, ctx *Context) (Datum, error) {
 	if args[0].IsNull() {
 		return NullDatum, nil
 	}
-	name := seqNameFromDatum(args[0], ctx)
+	return nextSequenceValue(ctx, seqNameFromDatum(args[0], ctx), true)
+}
+
+// openSequence is init_sequence. Its lock waits for a transaction that has
+// altered or dropped the sequence, which may have another name after that.
+// Without a catalog (tests) tbl is nil and there is no lock.
+func openSequence(ctx *Context, name string, dbOid uint32) (s *seqState, tbl *catalog.Table, newName string, err error) {
+	if tbl = resolveSeqCatalogTable(ctx, name, dbOid); tbl != nil && tbl.IsSequence {
+		if err := ctx.acquireSequenceLockTxn(ctx.Catalog.RelFileNode(tbl)); err != nil {
+			return nil, nil, "", err
+		}
+		if im, ok := underlyingInMemory(ctx.Catalog); ok {
+			locked, ok := im.LookupTableByOID(tbl.OID, dbOid)
+			if !ok {
+				return nil, nil, "", &ExecError{Code: "XX000", Message: fmt.Sprintf("could not open relation with OID %d", tbl.OID)}
+			}
+			tbl, name = locked, sequenceName(locked)
+		}
+	}
+	if tbl != nil || ctx == nil || ctx.Catalog == nil {
+		if s = LookupSequence(name, dbOid); s != nil {
+			return s, tbl, name, nil
+		}
+	}
+	if err := seqWrongRelkindError(ctx, name, dbOid); err != nil {
+		return nil, nil, "", err
+	}
+	return nil, nil, "", &ExecError{Code: "42P01", Message: fmt.Sprintf("relation %q does not exist", name)}
+}
+
+// nextSequenceValue is nextval_internal; checkACL is check_permissions.
+func nextSequenceValue(ctx *Context, name string, checkACL bool) (Datum, error) {
 	dbOid := ctxSeqDBOid(ctx)
 	// Read-only transaction guard: non-temp sequences cannot be advanced.
 	if XactReadOnly(ctx) && !IsSequenceTemporary(name, dbOid) {
 		return Datum{}, &ExecError{Code: "25006", Message: "cannot execute nextval() in a read-only transaction"}
 	}
-	s := LookupSequence(name, dbOid)
-	if s == nil {
-		if rkErr := seqWrongRelkindError(ctx, name, dbOid); rkErr != nil {
-			return Datum{}, rkErr
-		}
-		return Datum{}, &ExecError{Code: "42P01", Message: fmt.Sprintf("relation %q does not exist", name)}
+	s, tbl, name, err := openSequence(ctx, name, dbOid)
+	if err != nil {
+		return Datum{}, err
 	}
-	// nextval holds a RowExclusiveLock on the sequence relation (mirrors
-	// PostgreSQL's lock_and_open_sequence), so it waits while another session is
-	// mid-ALTER SEQUENCE (AccessExclusiveLock) and a later ALTER SEQUENCE waits
-	// for an in-progress nextval. M0118-0008 (sequence-ddl isolation spec).
-	if tbl := resolveSeqCatalogTable(ctx, name, dbOid); tbl != nil {
-		// nextval requires USAGE or UPDATE (sequence.c nextval_internal ~649-655).
-		if !dmlPrivilegePermittedAsAny(ctx, tbl, ctx.NonSuperuserRole, "USAGE", "UPDATE") {
-			return Datum{}, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for sequence %s", tbl.Name)}
-		}
-		if err := ctx.acquireSequenceLockTxn(ctx.Catalog.RelFileNode(tbl)); err != nil {
-			return Datum{}, err
-		}
+	// nextval requires USAGE or UPDATE (sequence.c nextval_internal ~649-655).
+	if tbl != nil && checkACL && !dmlPrivilegePermittedAsAny(ctx, tbl, privilegeRole(ctx), "USAGE", "UPDATE") {
+		return Datum{}, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for sequence %s", tbl.Name)}
+	}
+	if err := s.startAfterColumn(ctx); err != nil {
+		return Datum{}, err
 	}
 	v, err := s.nextVal()
 	if err != nil {
@@ -879,7 +881,7 @@ func evalCurrval(args []Datum, ctx *Context) (Datum, error) {
 	}
 	if tbl := resolveSeqCatalogTable(ctx, name, dbOid); tbl != nil {
 		// currval requires SELECT or USAGE (sequence.c currval_oid ~876-881).
-		if !dmlPrivilegePermittedAsAny(ctx, tbl, ctx.NonSuperuserRole, "SELECT", "USAGE") {
+		if !dmlPrivilegePermittedAsAny(ctx, tbl, privilegeRole(ctx), "SELECT", "USAGE") {
 			return Datum{}, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for sequence %s", tbl.Name)}
 		}
 	}
@@ -915,20 +917,13 @@ func evalSetval(args []Datum, ctx *Context) (Datum, error) {
 		isCalled = args[2].BoolValue()
 	}
 
-	if rkErr := seqWrongRelkindError(ctx, name, dbOid); rkErr != nil {
-		return Datum{}, rkErr
+	s, tbl, name, err := openSequence(ctx, name, dbOid)
+	if err != nil {
+		return Datum{}, err
 	}
-	if tbl := resolveSeqCatalogTable(ctx, name, dbOid); tbl != nil {
-		// setval requires UPDATE only (sequence.c do_setval ~960-964).
-		if !dmlPrivilegePermittedAs(ctx, tbl, "UPDATE", ctx.NonSuperuserRole) {
-			return Datum{}, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for sequence %s", tbl.Name)}
-		}
-	}
-
-	s := LookupSequence(name, dbOid)
-	if s == nil {
-		RegisterSequence(name, 1, 1, 1, 9223372036854775807, false, dbOid)
-		s = LookupSequence(name, dbOid)
+	// setval requires UPDATE only (sequence.c do_setval ~960-964).
+	if tbl != nil && !dmlPrivilegePermittedAs(ctx, tbl, "UPDATE", privilegeRole(ctx)) {
+		return Datum{}, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for sequence %s", tbl.Name)}
 	}
 	// Validate value is within sequence bounds.
 	s.mu.Lock()
@@ -940,6 +935,7 @@ func evalSetval(args []Datum, ctx *Context) (Datum, error) {
 	}
 	// do_setval: last_value = value, is_called as given; the next nextval
 	// returns value+increment when called, value itself otherwise.
+	s.fromColumn.Store(false)
 	s.current.Store(value)
 	s.called.Store(isCalled)
 	// Restart persistence: setval is a definition-level counter change —
@@ -974,59 +970,11 @@ func evalLastval(ctx *Context) (Datum, error) {
 	// session" (sequence.c lastval ~918-923) — the ACL check (SELECT or
 	// USAGE) still applies to that resolved sequence.
 	if tbl := resolveSeqCatalogTable(ctx, ctx.LastSeqName, dbOid); tbl != nil {
-		if !dmlPrivilegePermittedAsAny(ctx, tbl, ctx.NonSuperuserRole, "SELECT", "USAGE") {
+		if !dmlPrivilegePermittedAsAny(ctx, tbl, privilegeRole(ctx), "SELECT", "USAGE") {
 			return Datum{}, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for sequence %s", tbl.Name)}
 		}
 	}
 	return Datum{Kind: KindInt, Int: ctx.LastSeqVal}, nil
-}
-
-// UpdateSequenceParams applies ALTER SEQUENCE parameter changes to a sequence.
-// All pointer fields: nil means "leave unchanged". restart=true resets current
-// to start-increment (honoring newStart if also supplied). restartWith, if not
-// nil, overrides the restart target. M0097-0068.
-func UpdateSequenceParams(name string, increment, minVal, maxVal, startWith, restartWith, cache *int64,
-	restart, cycle, noCycle bool, dbOid ...uint32) error {
-	s := LookupSequence(name, resolveSeqDBOid(dbOid))
-	if s == nil {
-		return fmt.Errorf("sequence %q does not exist", name)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if increment != nil {
-		s.increment = *increment
-	}
-	if cache != nil {
-		c := *cache
-		if c < 1 {
-			c = 1
-		}
-		s.cache = c
-	}
-	if minVal != nil {
-		s.min = *minVal
-	}
-	if maxVal != nil {
-		s.max = *maxVal
-	}
-	if cycle {
-		s.cycle = true
-	} else if noCycle {
-		s.cycle = false
-	}
-	if startWith != nil {
-		s.start = *startWith
-	}
-	if restartWith != nil {
-		// RESTART WITH n: last_value = n, not called, so nextval returns n.
-		s.current.Store(*restartWith)
-		s.called.Store(false)
-	} else if restart {
-		// RESTART: last_value = start, not called.
-		s.current.Store(s.start)
-		s.called.Store(false)
-	}
-	return nil
 }
 
 // SeqInfo is a snapshot of a single sequence's state, used by pg_sequences.
@@ -1077,8 +1025,16 @@ func AllSequenceInfos(dbOid ...uint32) []SeqInfo {
 	return out
 }
 
-func sortedSequenceInfos(dbOid uint32) []SeqInfo {
+// sortedSequenceInfos leaves out the sequences that a session of seenBy does
+// not see.
+func sortedSequenceInfos(dbOid uint32, seenBy []catalog.Catalog) []SeqInfo {
 	infos := AllSequenceInfos(dbOid)
+	for _, cat := range seenBy {
+		infos = slices.DeleteFunc(infos, func(i SeqInfo) bool {
+			_, ok := cat.LookupTable(parser.ObjectName{Schema: i.Schema, Name: i.Name}, dbOid)
+			return !ok
+		})
+	}
 	sort.Slice(infos, func(i, j int) bool {
 		if infos[i].Schema != infos[j].Schema {
 			return infos[i].Schema < infos[j].Schema
@@ -1099,8 +1055,8 @@ func sortedSequenceInfos(dbOid uint32) []SeqInfo {
 // straight from this package's own seqRegistry via AllSequenceInfos, so no
 // catalog indirection is needed. M0122-0007 4e follow-up 35 (deferred by
 // follow-up 34).
-func PGSequencesRows(dbOid uint32) [][]string {
-	infos := sortedSequenceInfos(dbOid)
+func PGSequencesRows(dbOid uint32, seenBy ...catalog.Catalog) [][]string {
+	infos := sortedSequenceInfos(dbOid, seenBy)
 	rows := make([][]string, len(infos))
 	for i, seq := range infos {
 		base := []string{
@@ -1128,8 +1084,8 @@ func PGSequencesRows(dbOid uint32) [][]string {
 // information_schema.sequences virtual view (registered by
 // internal/initdb's registerInformationSchemaSequencesView). Mirrors
 // PGSequencesRows above. M0122-0007 4e follow-up 35.
-func InformationSchemaSequencesRows(dbOid uint32) [][]string {
-	infos := sortedSequenceInfos(dbOid)
+func InformationSchemaSequencesRows(dbOid uint32, seenBy ...catalog.Catalog) [][]string {
+	infos := sortedSequenceInfos(dbOid, seenBy)
 	rows := make([][]string, len(infos))
 	for i, seq := range infos {
 		dt, prec := seqDataTypePrecision(seq.DataType)
@@ -1185,29 +1141,10 @@ func boolTextSeq(b bool) string {
 // owns the per-sequence parameters. M0110-0001 (DU-002 slice 115).
 func init() {
 	catalog.SequenceParamsFunc = sequenceParamsForCatalog
-	catalog.FindSequenceOwnedByFunc = findSequenceOwnedByForCatalog
-}
-
-// findSequenceOwnedByForCatalog resolves owner ("table.column")'s CURRENT
-// sequence name, mirroring autoGenerateSerialValues's two-step lookup above:
-// try the naming-convention name first, then fall back to a
-// FindSequenceOwnedBy scan (handles ALTER SEQUENCE ... RENAME on an
-// implicit SERIAL/IDENTITY column's sequence). Wired to
-// catalog.FindSequenceOwnedByFunc so the planner can resolve the renamed
-// sequence without importing internal/executor. M0134-0069 bucket 4.
-func findSequenceOwnedByForCatalog(owner string, dbOid uint32) (string, bool) {
-	tbl, col, ok := strings.Cut(owner, ".")
-	if !ok {
-		return "", false
+	catalog.ColumnSequenceFunc = func(c *catalog.InMemory, tbl *catalog.Table, column string, dbOid uint32) *catalog.Table {
+		dbOid = catalog.NamespaceDBOid(dbOid) // 0 in a table loaded at start
+		return sequenceRelation(c, columnSequence(c, tbl, column, dbOid), dbOid)
 	}
-	namingConventionName := strings.ToLower(tbl) + "_" + strings.ToLower(col) + "_seq"
-	if LookupSequence(namingConventionName, dbOid) != nil {
-		return namingConventionName, true
-	}
-	if renamed := FindSequenceOwnedBy(owner, dbOid); renamed != "" {
-		return renamed, true
-	}
-	return "", false
 }
 
 // sequenceParamsForCatalog returns the pg_sequence parameter row for the named
@@ -1239,7 +1176,9 @@ func sequenceParamsForCatalog(qualifiedName string, dbOid uint32) (catalog.SeqPa
 		Min:       s.min,
 		Cache:     cache,
 		Cycle:     s.cycle,
-		OwnedBy:   s.ownedBy, // "table.column" for OWNED BY sequences; "" otherwise
+		OwnerTable:  s.owner.table,
+		OwnerColumn: s.owner.column,
+		Implicit:    s.colSpelling != "" || s.identityKind != 0,
 	}, true
 }
 
@@ -1261,11 +1200,7 @@ func sequenceIsUnlogged(ctx *Context, name string, dbOid uint32) bool {
 	if ctx == nil || ctx.Catalog == nil {
 		return false
 	}
-	tbl, ok := ctx.Catalog.LookupTable(parser.ObjectName{Name: name}, dbOid)
-	if !ok || tbl == nil {
-		if i := strings.LastIndexByte(name, '.'); i > 0 {
-			tbl, ok = ctx.Catalog.LookupTable(parser.ObjectName{Schema: name[:i], Name: name[i+1:]}, dbOid)
-		}
-	}
+	schema, bare := splitSeqName(name)
+	tbl, ok := ctx.Catalog.LookupTable(parser.ObjectName{Schema: schema, Name: bare}, dbOid)
 	return ok && tbl != nil && tbl.Unlogged
 }

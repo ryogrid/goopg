@@ -92,7 +92,17 @@ const (
 	// makes NULL, while a real row whose fields happen to be NULL stays a
 	// composite of NULLs. P0-E28.
 	flagNullExtended uint8 = 1 << 2
+
+	// flagNegativeZero marks the numeric 0 that stands for the float -0, which
+	// equals 0 and differs in its text and its stored bytes.
+	flagNegativeZero uint8 = 1 << 3
+
+	// flagFloatExp marks the number that stands for a float whose text has an
+	// exponent: 3e-05, not 0.00003. Only the text differs.
+	flagFloatExp uint8 = 1 << 4
 )
+
+var negativeZero = Datum{Kind: KindNumeric, Flags: flagNegativeZero}
 
 // nullExtendedDatum is the NULL an outer join pads a missing side with.
 var nullExtendedDatum = Datum{Kind: KindNull, Flags: flagNullExtended}
@@ -989,7 +999,10 @@ func (d Datum) AppendValueText(dst []byte) []byte {
 		}
 		return t.AppendFormat(dst, "2006-01-02 15:04:05.000000")
 	}
-	// Fallback for KindInterval / KindNumeric / unknown kinds.
+	if d.Kind == KindNumeric && d.Flags&(flagFloatExp|flagBigNumeric|flagNegativeZero) == 0 {
+		return appendFormatNumeric(dst, d.Int, d.Scale)
+	}
+	// Fallback for KindInterval / the other KindNumeric / unknown kinds.
 	return append(dst, d.Format()...)
 }
 
@@ -1096,10 +1109,7 @@ func (d Datum) Format() string {
 	case KindInterval:
 		return formatInterval(d.IntervalMonthsValue(), d.IntervalDaysValue(), d.IntervalMicrosValue())
 	case KindNumeric:
-		if d.Flags&flagBigNumeric != 0 {
-			return formatNumericBig(d.NumericBigValue(), d.Scale)
-		}
-		return formatNumeric(d.Int, d.Scale)
+		return numericText(d)
 	}
 	return fmt.Sprintf("?datum kind=%d?", d.Kind)
 }
@@ -1182,8 +1192,17 @@ func appendFormatNumeric(buf []byte, mantissa int64, scale int16) []byte {
 // transparently dispatching to formatNumericBig for the *big.Int
 // lane and formatNumeric for the int64 fast path.
 func numericText(d Datum) string {
+	if d.Flags&flagFloatExp != 0 {
+		d.Flags &^= flagFloatExp
+		if f, err := strconv.ParseFloat(numericText(d), 64); err == nil {
+			return PGFloatOut(f, 64)
+		}
+	}
 	if d.Flags&flagBigNumeric != 0 {
 		return formatNumericBig(d.NumericBigValue(), d.Scale)
+	}
+	if d.Flags&flagNegativeZero != 0 {
+		return "-0"
 	}
 	return formatNumeric(d.Int, d.Scale)
 }

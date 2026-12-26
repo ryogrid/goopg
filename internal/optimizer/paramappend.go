@@ -2,9 +2,10 @@ package optimizer
 
 import (
 	"fmt"
-	"strings"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // M0146-0049b/c — a parameterised Append over a flattened UNION ALL leaf.
@@ -34,12 +35,15 @@ import (
 // Join whose right child is the leaf's own UNION ALL with every member scan
 // replaced by its probe, keys bound as level-1 OuterColumnRefs.
 
+// Partitions, inheritance children and foreign tables are such members too, and
+// one without a usable index is scanned with the join clause as a filter
+// (reparameterize_path).
+
 // paramAppendInfo is a PathParamAppend's carrier: the leaf's UNION ALL node
 // and, per member in Children order, the member's projection (nil for a bare
 // scan).
 type paramAppendInfo struct {
 	carrier  *SetOp
-	members  []Node // the original member roots, in carrier order
 	projects []*Project
 }
 
@@ -50,6 +54,13 @@ func paramAppendMember(m Node, width int) (base Node, proj *Project, cols []stri
 	base = m
 	if p, isProj := m.(*Project); isProj {
 		proj, base = p, p.Child
+		if _, more := base.(*Project); more {
+			var am *appendMember
+			if base, am = splitAppendMember(m); am == nil {
+				return nil, nil, nil, false
+			}
+			proj = &Project{pos: p.pos, Targets: am.targets, schema: am.schema}
+		}
 	}
 	id, _, leafOK := scanLeafFor(base)
 	if !leafOK || id == nil || id.table == nil {
@@ -99,19 +110,19 @@ func (s *searchCtx) addParameterizedAppendPaths(cat catalog.Catalog) {
 		if i >= len(s.relInfos) {
 			break
 		}
-		if !s.relInfos[i].appendrel {
+		so, f := appendRelLeaf(rel)
+		if so == nil || s.relInfos[i].lateral != 0 {
 			continue
 		}
-		so, isSetOp := rel.baseLeaf.(*SetOp)
-		if !isSetOp {
+		if !s.relInfos[i].appendrel && (s.cp.keepAppendRelsWhole || !isInheritanceAppendRel(so)) {
 			continue
 		}
 		// The serial appendrel shape only (orderedappend.go's predicate:
 		// plain UNION ALL links, no merge, no parallel-aware link, no
 		// type-coerced branch).
-		members := unionAllMembers(so)
-		if len(members) < 2 {
-			continue
+		members, _ := childMembers(so)
+		if len(members) < 2 || slices.ContainsFunc(members, isForeignMember) {
+			continue // foreign members: addAppendRelChildPaths
 		}
 		// M0146-0098: a member PG cannot pull into the appendrel (a join, any
 		// WHERE — is_safe_append_member, stamped by the set-op fold) stays a
@@ -122,22 +133,60 @@ func (s *searchCtx) addParameterizedAppendPaths(cat catalog.Catalog) {
 		if unionAllHasSubqueryMember(so) {
 			continue
 		}
-		cands := indexableJoinClausesFor(rel.Relids, s.clauses.all)
-		if len(cands) == 0 {
-			continue
-		}
-		leafOut := so.Output()
-		added := false
-		for _, req := range consideredParameterizations(cands) {
-			if p := s.paramAppendPathFor(rel, so, members, leafOut, cands, req, cat, totalPages); p != nil {
-				addPath(rel, p, "param-append")
-				added = true
-			}
-		}
-		if added {
+		if s.addParamAppends(rel, so, restrictMembers(members, f, so.Output()), nil, cat, totalPages) {
 			setCheapest(rel)
 		}
 	}
+}
+
+// addParamAppends files an Append for each set of relations that can supply
+// parameters. foreign has the paths of the foreign members, by member.
+func (s *searchCtx) addParamAppends(rel *RelOptInfo, so *SetOp, members []Node, foreign []*RelOptInfo, cat catalog.Catalog, totalPages float64) bool {
+	if s.clauses == nil {
+		return false
+	}
+	// A clause is taken if some member has an index for it.
+	cands := indexableJoinClausesFor(rel.Relids, s.clauses.all, func(e Expr) *exprKey {
+		for _, m := range members {
+			if base, _, cols, ok := paramAppendMember(m, len(so.Output())); ok {
+				if k := memberExprKey(base, e, so.Output(), cols); k != nil {
+					return k
+				}
+			}
+		}
+		return nil
+	})
+	reqs := consideredParameterizations(cands)
+	for _, f := range foreign {
+		if f == nil {
+			continue
+		}
+		for _, p := range f.Pathlist {
+			if p.RequiredOuter != 0 && !slices.Contains(reqs, p.RequiredOuter) {
+				reqs = append(reqs, p.RequiredOuter)
+			}
+		}
+	}
+	added := false
+	for _, req := range reqs {
+		if p := s.paramAppendPathFor(rel, so, members, foreign, so.Output(), cands, req, cat, totalPages); p != nil {
+			addPath(rel, p, "param-append")
+			added = true
+		}
+	}
+	return added
+}
+
+// restrictMembers gives every member its copy of the appendrel's condition.
+func restrictMembers(members []Node, f *Filter, out Schema) []Node {
+	if f == nil || f.Predicate == nil {
+		return members
+	}
+	own := make([]Node, len(members))
+	for i, m := range members {
+		own[i] = restrictMember(m, f, out)
+	}
+	return own
 }
 
 // unionAllHasSubqueryMember reports whether any link of the appendrel's
@@ -162,10 +211,27 @@ func unionAllHasSubqueryMember(so *SetOp) bool {
 // some member has no parameterised path under it (PG's
 // get_cheapest_parameterized_child_path returning NULL abandons that
 // parameterisation for the whole appendrel).
-func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Node, leafOut Schema, cands []paramIndexClause, req RelSet, cat catalog.Catalog, totalPages float64) *Path {
-	info := &paramAppendInfo{carrier: so, members: members}
+func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Node, foreign []*RelOptInfo, leafOut Schema, cands []paramIndexClause, req RelSet, cat catalog.Catalog, totalPages float64) *Path {
+	info := &paramAppendInfo{carrier: so}
 	children := make([]*Path, 0, len(members))
-	for _, m := range members {
+	probes := 0
+	for i, m := range members {
+		if i < len(foreign) && foreign[i] != nil {
+			var best *Path
+			for _, p := range foreign[i].Pathlist {
+				if p.RequiredOuter == req && (best == nil || p.Cost.Total < best.Cost.Total) {
+					best = p
+				}
+			}
+			if best == nil {
+				return nil
+			}
+			am := best.member
+			children = append(children, best.Children[0])
+			info.projects = append(info.projects, &Project{pos: m.Pos(), Targets: am.targets, schema: am.schema})
+			probes++
+			continue
+		}
 		base, proj, cols, ok := paramAppendMember(m, len(leafOut))
 		if !ok {
 			return nil
@@ -177,19 +243,26 @@ func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Nod
 		for _, c := range cands {
 			lc, isCol := c.innerKey.(*ColumnRef)
 			if !isCol {
+				if k := memberExprKey(base, c.innerKey, leafOut, cols); k != nil {
+					mc := c
+					mc.innerCol = k.name
+					mcands = append(mcands, mc)
+				}
 				continue
 			}
-			pos := -1
-			for j, sc := range leafOut {
-				if strings.EqualFold(sc.Name, lc.Name) {
-					if pos >= 0 {
-						pos = -2 // ambiguous output name
-						break
-					}
-					pos = j
-				}
+			pos := outputNamed(leafOut, lc.Name)
+			if pos < 0 {
+				continue
 			}
-			if pos < 0 || cols[pos] == "" {
+			if cols[pos] == "" { // computed by the member
+				if keyOf := leafExprKeyOf(base); keyOf != nil {
+					if k := keyOf(proj.Targets[pos]); k != nil && sameBtreeFamily(k.typ, lc.Type) {
+						mc := c
+						mc.innerCol = k.name
+						mc.innerKey = proj.Targets[pos]
+						mcands = append(mcands, mc)
+					}
+				}
 				continue
 			}
 			mc := c
@@ -220,14 +293,11 @@ func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Nod
 		// (allpaths.c:589), bounded by the parent's: the member probes are
 		// then parallel-safe exactly when PG's would be (M0146-0049e).
 		member.ConsiderParallel = rel.ConsiderParallel && relConsiderParallel(base, tbl, cat)
-		// A member's needed columns are its projection's, not the
-		// statement's: the statement-wide set cannot attribute them, so the
-		// index-only arm is kept out of member probes (ledgered).
-		saved := s.neededColsKnown
-		s.neededColsKnown = false
+		saved, savedKnown := s.neededCols, s.neededColsKnown
+		s.neededCols, s.neededColsKnown = s.memberNeededNames(so, base, proj, cols, leafOut)
 		relPages := baseRelPages(tbl, relTuples)
 		s.addOneParameterizedIndexPath(member, tbl, cat, mcands, req, relPages, relTuples, totalPages)
-		s.neededColsKnown = saved
+		s.neededCols, s.neededColsKnown = saved, savedKnown
 		// And the parameterised bitmap heap path, as create_index_paths
 		// builds both for a child rel (PG's Q54 probes catalog_sales by
 		// bitmap): the base-rel bitmap producer's per-index builder.
@@ -236,12 +306,13 @@ func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Nod
 			T = 1
 		}
 		maxEntries := bitmapMaxEntries(s.cp.workMem)
-		for _, idx := range plannerIndexes(cat, tbl) {
+		seenTbl, idxs := probeIndexes(cat, tbl, base, mcands)
+		for _, idx := range idxs {
 			// A catalog-only index (gist/spgist/gin/brin) has nothing to scan (M0146-0069).
-			if !idx.HasStorage() {
+			if !idx.of.HasStorage() {
 				continue
 			}
-			if pth := s.buildOneParameterizedBitmapPath(member, tbl, idx, mcands, req,
+			if pth := s.buildOneParameterizedBitmapPath(member, seenTbl, idx.seen, idx.of, mcands, req,
 				relPages, relTuples, T, totalPages, maxEntries); pth != nil {
 				addPath(member, pth, "param-append.bitmap")
 			}
@@ -255,11 +326,23 @@ func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Nod
 				best = p
 			}
 		}
+		if best != nil {
+			probes++
+		}
+		if p := s.filteredMemberPath(member, tbl, mcands, req); p != nil && (best == nil || p.DisabledNodes <= best.DisabledNodes && p.Cost.Total < best.Cost.Total) {
+			best = p
+		}
 		if best == nil {
 			return nil
 		}
+		if best.IndexOnly {
+			proj = projectCovered(proj, base, best.IndexOnlyCovered)
+		}
 		children = append(children, best)
 		info.projects = append(info.projects, proj)
+	}
+	if probes == 0 {
+		return nil
 	}
 	p := &Path{
 		Kind:          PathParamAppend,
@@ -283,16 +366,152 @@ func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Nod
 	return p
 }
 
+// memberNeededNames is check_index_only's attrs_used for a member: the columns of its
+// table behind the columns of the appendrel that the statement reads. Not known: the
+// statement's are not, or a computed column reads something that has no name here.
+func (s *searchCtx) memberNeededNames(so *SetOp, base Node, proj *Project, cols []string, leafOut Schema) (map[string]bool, bool) {
+	if !s.neededColsKnown || !scanLeafIsBare(base) {
+		return nil, false
+	}
+	qual := ""
+	if setOpExpandsTableHierarchy(so) {
+		qual = so.AppendRelName
+	}
+	names, known := map[string]bool{}, true
+	for j, sc := range leafOut {
+		if !neededColumnNamedFor(s.neededCols, qual, sc.Name) {
+			continue
+		}
+		if cols[j] != "" {
+			names[cols[j]] = true
+			continue
+		}
+		if _, isConst := isConstForm(proj.Targets[j]); !isConst {
+			known = false
+		}
+	}
+	for _, sys := range heapSystemColumnNames {
+		if neededColumnNamedFor(s.neededCols, qual, sys) {
+			names[sys] = true // of no index
+		}
+	}
+	return names, known
+}
+
+// projectCovered puts proj, or the bare output of the scan base, over an index-only scan,
+// which has the covered columns only. The others are not read.
+func projectCovered(proj *Project, base Node, covered []catalog.Column) *Project {
+	out := base.Output()
+	p := &Project{pos: base.Pos(), schema: out}
+	if proj != nil {
+		cp := *proj
+		cp.Targets = slices.Clone(proj.Targets)
+		p = &cp
+	} else {
+		for i, sc := range out {
+			p.Targets = append(p.Targets, &ColumnRef{Index: i, Name: sc.Name, Type: sc.Type, SourceTableIdx: sc.SourceTableIdx})
+		}
+	}
+	for j, t := range p.Targets {
+		if _, isConst := isConstForm(t); isConst {
+			continue
+		}
+		c, isCol := t.(*ColumnRef)
+		at := -1
+		if isCol {
+			at = slices.IndexFunc(covered, func(k catalog.Column) bool { return k.Name == out[c.Index].Name })
+		}
+		if at < 0 {
+			p.Targets[j] = &NullConst{pos: t.Pos()}
+			continue
+		}
+		cp := *c
+		cp.Index = at
+		p.Targets[j] = &cp
+	}
+	return p
+}
+
+// outputNamed is the position of the only column of out with the name, or below 0.
+func outputNamed(out Schema, name string) int {
+	pos := -1
+	for j, sc := range out {
+		if sc.Name == name {
+			if pos >= 0 {
+				return -2
+			}
+			pos = j
+		}
+	}
+	return pos
+}
+
+// memberExprKey finds the key of an index of the member that base scans which e, an
+// expression over the output of the appendrel, is. cols are the member's columns
+// behind that output.
+func memberExprKey(base Node, e Expr, out Schema, cols []string) *exprKey {
+	leaf := belowFilters(base)
+	keys := scanExprKeys(leaf)
+	if len(keys) == 0 {
+		return nil
+	}
+	return findExprKey(keys, withoutRelabel(BelowComparedCast(e)), scanTable(leaf), func(cr *ColumnRef) string {
+		if pos := outputNamed(out, cr.Name); pos >= 0 {
+			return cols[pos]
+		}
+		return ""
+	})
+}
+
+// filteredMemberPath is reparameterize_path for a member no index path of which
+// takes the parameters: a sequential scan that checks the clauses.
+func (s *searchCtx) filteredMemberPath(member *RelOptInfo, tbl *catalog.Table, cands []paramIndexClause, req RelSet) *Path {
+	scan, ok := leafBaseScan(member.baseLeaf).(*SeqScan)
+	if !ok {
+		return nil
+	}
+	p := &Path{Kind: PathPrebuilt, Rel: member, node: member.baseLeaf, RequiredOuter: req, Rows: member.Rows}
+	for _, c := range cands {
+		if !relsSubset(c.outerRels, req) {
+			continue
+		}
+		at := slices.IndexFunc(scan.Output(), func(sc SchemaColumn) bool { return sc.Name == c.innerCol })
+		if at < 0 {
+			return nil
+		}
+		// The equality of a class is written by the first who needs it: an index
+		// of the member with the member first, else the join with the outer side
+		// first (create_join_clause). Any other clause stays as it is.
+		first := c.ri.leftRelids == member.Relids
+		if c.ri.ecID != noEquivClass {
+			first = slices.ContainsFunc(plannerIndexes(s.cat, tbl), func(idx *catalog.Index) bool {
+				return slices.ContainsFunc(idx.Columns, func(col string) bool { return col == c.innerCol })
+			})
+		}
+		p.IndexClauses = append(p.IndexClauses, indexPathClause{ri: c.ri, indexCol: at, key: c.outerKey, memberFirst: first})
+		p.Rows *= s.joinClauseSelectivity(c.ri)
+	}
+	if len(p.IndexClauses) == 0 {
+		return nil
+	}
+	p.Rows = clampRowEst(p.Rows)
+	_, qualOps := conjunctsEvalOps(splitConjuncts(memberLocalFilter(member.baseLeaf), nil))
+	pages, tuples := memberSeqScanSize(member.baseLeaf, tbl, s.hasInheritors(tbl))
+	p.Cost = costSeqscan(s.cp, pages, tuples, qualOps+float64(len(p.IndexClauses)))
+	p.DisabledNodes = prebuiltLeafDisabledNodes(s.cp, member.baseLeaf)
+	return p
+}
+
 // createParamAppendNode is the plan for a PathParamAppend: the leaf's UNION
 // ALL with every member scan replaced by its probe, under the member's own
 // projection. The probe keys are left in binding coordinates; the nested-loop
 // arm that binds them (createNestLoopParamAppendPlan) re-roots them.
 func createParamAppendNode(p *Path) Node {
 	info := p.paramAppend
-	if info == nil || len(info.members) != len(p.Children) {
+	if info == nil || len(info.projects) != len(p.Children) {
 		panic("createPlan: PathParamAppend without its member carrier")
 	}
-	repl := make(map[Node]Node, len(info.members))
+	members := make([]Node, len(p.Children))
 	for i, child := range p.Children {
 		var probe Node
 		switch child.Kind {
@@ -302,6 +521,14 @@ func createParamAppendNode(p *Path) Node {
 				panic("createPlan: PathParamAppend bitmap member: " + err.Error())
 			}
 			probe = n
+		case PathForeign:
+			probe = createForeignScanPlan(child)
+		case PathPrebuilt:
+			f := &Filter{pos: child.node.Pos(), Child: child.node, LeafLocal: true}
+			if own, ok := child.node.(*Filter); ok {
+				f.Child, f.Predicate = own.Child, own.Predicate
+			}
+			probe = f
 		default:
 			probe = createIndexScanPlan(child)
 		}
@@ -312,27 +539,39 @@ func createParamAppendNode(p *Path) Node {
 			cp.Child = probe
 			memberRoot = &cp
 		}
-		repl[info.members[i]] = memberRoot
+		members[i] = memberRoot
 	}
-	return cloneUnionAllWith(info.carrier, repl)
+	return appendWithMembers(info.carrier, members)
 }
 
-// cloneUnionAllWith copies the UNION ALL chain, replacing its member roots.
-func cloneUnionAllWith(so *SetOp, repl map[Node]Node) *SetOp {
-	cp := *so
-	cp.PlanCost = PlanCost{}
-	cp.InitPlanCharge = InitPlanCharge{}
-	sub := func(n Node) Node {
-		if r, ok := repl[n]; ok {
-			return r
+// appendWithMembers copies the UNION ALL chain with other members, which are
+// more if members of the chain were appendrels (flatAppendMembers).
+func appendWithMembers(so *SetOp, members []Node) *SetOp {
+	if len(unionAllMembers(so)) == len(members) {
+		next := 0
+		var walk func(so *SetOp) *SetOp
+		side := func(n Node) Node {
+			if inner, ok := n.(*SetOp); ok {
+				return walk(inner)
+			}
+			next++
+			return members[next-1]
 		}
-		if inner, ok := n.(*SetOp); ok {
-			return cloneUnionAllWith(inner, repl)
+		walk = func(so *SetOp) *SetOp {
+			cp := *so
+			cp.PlanCost = PlanCost{}
+			cp.InitPlanCharge = InitPlanCharge{}
+			cp.Left = side(so.Left)
+			cp.Right = side(so.Right)
+			return &cp
 		}
-		panic(fmt.Sprintf("createPlan: PathParamAppend member %T was not replaced", n))
+		return walk(so)
 	}
-	cp.Left, cp.Right = sub(so.Left), sub(so.Right)
-	return &cp
+	chain := members[0]
+	for _, m := range members[1:] {
+		chain = &SetOp{pos: so.pos, Left: chain, Right: m, Op: so.Op, All: true, appendRel: so.appendRel}
+	}
+	return chain.(*SetOp)
 }
 
 // paramAppendProbes returns the member probes of a createParamAppendNode
@@ -348,7 +587,12 @@ func paramAppendProbes(n Node) []Node {
 		case *Project:
 			walk(x.Child)
 		case *Filter:
-			walk(x.Child)
+			switch x.Child.(type) {
+			case *ForeignScan, *SeqScan:
+				out = append(out, x) // has parameters itself
+			default:
+				walk(x.Child)
+			}
 		default:
 			out = append(out, n)
 		}
@@ -382,6 +626,31 @@ func createNestLoopParamAppendPlan(p *Path, innerPath *Path) (Node, outputLayout
 		panic(fmt.Sprintf("createPlan: param-append built %d probes for %d member paths", len(probes), len(innerPath.Children)))
 	}
 	for i, child := range innerPath.Children {
+		switch child.Kind {
+		case PathForeign:
+			bindForeignParams(probes[i], child.Rel, outerLay, nestLoopParamLevel)
+			continue
+		case PathPrebuilt:
+			f := probes[i].(*Filter)
+			out := f.Child.Output()
+			conds := []Expr{}
+			if f.Predicate != nil {
+				conds = append(conds, f.Predicate)
+			}
+			for _, c := range child.IndexClauses {
+				col := out[c.indexCol]
+				eq := &BinaryOp{pos: f.pos, Op: parser.OpEq,
+					Left:  outerParamKey("param-append filter", c.key, outerLay, outerIndex),
+					Right: &ColumnRef{Index: c.indexCol, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}}
+				if c.memberFirst {
+					eq.Left, eq.Right = eq.Right, eq.Left
+				}
+				eq.Left, eq.Right = coerceMixedOperands(eq.Left, eq.Right) // key is below the column's cast
+				conds = append(conds, eq)
+			}
+			f.Predicate = combineAnd(conds)
+			continue
+		}
 		idxPath := child
 		if child.Kind == PathBitmapHeapScan {
 			if len(child.Children) != 1 || child.Children[0] == nil {
@@ -392,14 +661,16 @@ func createNestLoopParamAppendPlan(p *Path, innerPath *Path) (Node, outputLayout
 		bindParamProbe("param-append", probes[i], idxPath, outerLay, outerIndex)
 	}
 	j := &Join{
-		pos:       in.outer.Pos(),
-		Type:      jt,
-		Algo:      JoinAlgoNestedLoop,
-		Lateral:   true,
-		Left:      in.outer,
-		Right:     in.inner,
-		Predicate: in.joinPredicate(kind, nil, p.Residual, p.ecClausesLast()),
-		schema:    in.publishedSchema(jt),
+		pos:         in.outer.Pos(),
+		Type:        jt,
+		Algo:        JoinAlgoNestedLoop,
+		Lateral:     true,
+		Left:        in.outer,
+		Right:       moveBelowParamLoop(kind, in.inner),
+		Predicate:   in.joinPredicate(kind, nil, p.Residual, p.Jointype),
+		InnerUnique: p.InnerUnique,
+		NoMatch:     p.noMatch(),
+		schema:      in.publishedSchema(jt),
 	}
 	return j, in.publishedLayout(jt)
 }

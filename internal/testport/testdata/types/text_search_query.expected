@@ -1,0 +1,212 @@
+set default_text_search_config='english';
+SET
+select tsquery 'a & (b | !c)', '''foo bar'':AB & x:*'::tsquery;
+       tsquery        |       tsquery        
+----------------------+----------------------
+ 'a' & ( 'b' | !'c' ) | 'foo bar':AB & 'x':*
+(1 row)
+
+create table q(id int, v tsvector, q tsquery, t text);
+CREATE TABLE
+insert into q values (1, to_tsvector('The quick brown foxes jumped'), 'fox & jump', 'The quick brown foxes'), (2, 'a:1 b:2', 'a <-> b', 'a b'), (3, null, null, null), (4,'cat:3A','cat:A|dog','cats');
+INSERT 0 4
+select id, v @@ q, q @@ v, t @@ q, t @@ 'fox', v @@ 'fox'::tsquery, v @@ to_tsquery('foxes | cats'), t @@ t from q order by id;
+ id | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----+----------+----------+----------+----------+----------+----------+----------
+  1 | t        | t        | f        | t        | t        | t        | t
+  2 | t        | t        | f        | f        | f        | f        | t
+  3 |          |          |          |          |          |          | 
+  4 | t        | t        | f        | f        | f        | t        | t
+(4 rows)
+
+select id from q where v @@ to_tsquery('english','jumping') order by 1;
+ id 
+----
+  1
+(1 row)
+
+select q && 'x', q || 'x', !!q, q <-> 'x', tsquery_phrase(q,'x',3), numnode(q), querytree(q), querytree('!a'::tsquery), numnode('a & b & c') from q order by id;
+         ?column?          |       ?column?        |       ?column?       |          ?column?           |       tsquery_phrase        | numnode |    querytree    | querytree | numnode 
+---------------------------+-----------------------+----------------------+-----------------------------+-----------------------------+---------+-----------------+-----------+---------
+ 'fox' & 'jump' & 'x'      | 'fox' & 'jump' | 'x'  | !( 'fox' & 'jump' )  | ( 'fox' & 'jump' ) <-> 'x'  | ( 'fox' & 'jump' ) <3> 'x'  |       3 | 'fox' & 'jump'  | T         |       5
+ 'a' <-> 'b' & 'x'         | 'a' <-> 'b' | 'x'     | !( 'a' <-> 'b' )     | 'a' <-> 'b' <-> 'x'         | 'a' <-> 'b' <3> 'x'         |       3 | 'a' <-> 'b'     | T         |       5
+                           |                       |                      |                             |                             |         |                 | T         |       5
+ ( 'cat':A | 'dog' ) & 'x' | 'cat':A | 'dog' | 'x' | !( 'cat':A | 'dog' ) | ( 'cat':A | 'dog' ) <-> 'x' | ( 'cat':A | 'dog' ) <3> 'x' |       3 | 'cat':A | 'dog' | T         |       5
+(4 rows)
+
+select 'a & b'::tsquery @> 'a', 'a'::tsquery <@ 'a & b', 'a & b'::tsquery <@ 'a';
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ t        | t        | f
+(1 row)
+
+select 'a'::tsquery < 'b'::tsquery, 'a'::tsquery = 'a', 'a & b'::tsquery > 'a', 'a'::tsquery <> 'b', 'a'::tsquery <= 'a', 'a'::tsvector < 'b'::tsvector, 'a:1'::tsvector >= 'b'::tsvector, tsquery_cmp('a','b'), tsvector_cmp('a','b:1');
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | tsquery_cmp | tsvector_cmp 
+----------+----------+----------+----------+----------+----------+----------+-------------+--------------
+ t        | t        | t        | t        | t        | t        | t        |          -1 |           -1
+(1 row)
+
+select to_tsquery('the'), plainto_tsquery('The Fat Rats'), phraseto_tsquery('english','The Fat Rats'), websearch_to_tsquery('"fat rats" -cat or dog');
+NOTICE:  text-search query contains only stop words or doesn't contain lexemes, ignored
+ to_tsquery | plainto_tsquery | phraseto_tsquery |       websearch_to_tsquery       
+------------+-----------------+------------------+----------------------------------
+            | 'fat' & 'rat'   | 'fat' <-> 'rat'  | 'fat' <-> 'rat' & !'cat' | 'dog'
+(1 row)
+
+select to_tsquery('english', 'fat rats');
+ERROR:  syntax error in tsquery: "fat rats"
+select 'a' @@ 'a', 'cats' @@ 'cat'; select 1 @@ 2; select 'a'::tsquery || 1; select !!'a'; select !! 'a & b'::tsquery; select 'a'::tsquery & 'b'::tsquery;
+NOTICE:  text-search query contains only stop words or doesn't contain lexemes, ignored
+ ?column? | ?column? 
+----------+----------
+ f        | t
+(1 row)
+
+ERROR:  operator does not exist: integer @@ integer
+LINE 1: select 1 @@ 2;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: tsquery || integer
+LINE 1: select 'a'::tsquery || 1;
+                            ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ ?column? 
+----------
+ !'a'
+(1 row)
+
+    ?column?    
+----------------
+ !( 'a' & 'b' )
+(1 row)
+
+ERROR:  operator does not exist: tsquery & tsquery
+LINE 1: select 'a'::tsquery & 'b'::tsquery;
+                            ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select to_tsvector('a fat cat') @@@ to_tsquery('cat');
+ ?column? 
+----------
+ t
+(1 row)
+
+select to_tsvector('simple','a b') @@ any(array['a'::tsquery,'c']), to_tsvector('simple','a b') @@ all(array['a'::tsquery,'c']);
+ ?column? | ?column? 
+----------+----------
+ t        | f
+(1 row)
+
+prepare s(tsquery) as select id from q where v @@ $1; execute s('cat'); 
+PREPARE
+ id 
+----
+  4
+(1 row)
+
+create view vq as select v @@ q as m, !!q as n, q && 'x'::tsquery as o from q; select * from vq;
+CREATE VIEW
+ m |          n           |             o             
+---+----------------------+---------------------------
+ t | !( 'fox' & 'jump' )  | 'fox' & 'jump' & 'x'
+ t | !( 'a' <-> 'b' )     | 'a' <-> 'b' & 'x'
+   |                      | 
+ t | !( 'cat':A | 'dog' ) | ( 'cat':A | 'dog' ) & 'x'
+(4 rows)
+
+select pg_input_is_valid('a b','tsquery'); select * from pg_input_error_info('a b','tsquery');
+ pg_input_is_valid 
+-------------------
+ f
+(1 row)
+
+            message             | detail | hint | sql_error_code 
+--------------------------------+--------+------+----------------
+ syntax error in tsquery: "a b" |        |      | 42601
+(1 row)
+
+insert into q(q) values ('a b'); insert into q(id,q) values (9,'a&b&!c<2>d'); select q from q where id=9; select q::text, q::text::tsquery = q from q where id = 9;
+ERROR:  syntax error in tsquery: "a b"
+LINE 1: insert into q(q) values ('a b');
+                                 ^
+INSERT 0 1
+            q             
+--------------------------
+ 'a' & 'b' & !'c' <2> 'd'
+(1 row)
+
+            q             | ?column? 
+--------------------------+----------
+ 'a' & 'b' & !'c' <2> 'd' | t
+(1 row)
+
+select id,q from q order by v @@ 'fox', id; select count(*) from q a join q b on a.v @@ b.q;
+ id |            q             
+----+--------------------------
+  2 | 'a' <-> 'b'
+  4 | 'cat':A | 'dog'
+  1 | 'fox' & 'jump'
+  3 | 
+  9 | 'a' & 'b' & !'c' <2> 'd'
+(5 rows)
+
+ count 
+-------
+     3
+(1 row)
+
+create function mt(tsvector, tsquery) returns bool language sql immutable as 'select $1 @@ $2'; select mt('a b','b'), mt('a b','c'); explain (costs off) select mt(v,q) from q where mt(v,'a');
+CREATE FUNCTION
+ mt | mt 
+----+----
+ t  | f
+(1 row)
+
+            QUERY PLAN             
+-----------------------------------
+ Seq Scan on q
+   Filter: (v @@ '''a'''::tsquery)
+(2 rows)
+
+do $$ declare a tsquery := 'a & b'; r bool; begin r := 'a b'::tsvector @@ a; raise notice '% % %', r, a && 'c', numnode(a); end $$;
+NOTICE:  t 'a' & 'b' & 'c' 3
+DO
+explain (verbose, costs off) select * from q where v @@ 'fox | cat:*' and to_tsvector('english',t) @@ to_tsquery('english','cats');
+                                                       QUERY PLAN                                                       
+------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.q
+   Output: id, v, q, t
+   Filter: ((q.v @@ '''fox'' | ''cat'':*'::tsquery) AND (to_tsvector('english'::regconfig, q.t) @@ '''cat'''::tsquery))
+(3 rows)
+
+explain select * from q where v @@ 'fox | cat:*' and to_tsvector('english',t) @@ to_tsquery('english','cats');
+                                                     QUERY PLAN                                                     
+--------------------------------------------------------------------------------------------------------------------
+ Seq Scan on q  (cost=0.00..176.95 rows=1 width=100)
+   Filter: ((v @@ '''fox'' | ''cat'':*'::tsquery) AND (to_tsvector('english'::regconfig, t) @@ '''cat'''::tsquery))
+(2 rows)
+
+select 'a'::tsquery is null, coalesce(null, 'b'::tsquery), pg_typeof(numnode('a')), pg_typeof(to_tsquery('x')), pg_typeof(strip('a'));
+ ?column? | coalesce | pg_typeof | pg_typeof | pg_typeof 
+----------+----------+-----------+-----------+-----------
+ f        | 'b'      | integer   | tsquery   | tsvector
+(1 row)
+
+select v @@ $1, $2 @@ q from q order by id \bind 'a & b' 'a b' \g
+ ?column? | ?column? 
+----------+----------
+ f        | f
+ t        | f
+          | 
+ f        | f
+          | f
+(5 rows)
+
+create table e(q tsquery); insert into e select plainto_tsquery('simple', ''); select *, q && 'x' as a, numnode(q) from e;
+CREATE TABLE
+NOTICE:  text-search query doesn't contain lexemes: ""
+INSERT 0 1
+ q |  a  | numnode 
+---+-----+---------
+   | 'x' |       0
+(1 row)
+

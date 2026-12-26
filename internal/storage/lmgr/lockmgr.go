@@ -242,8 +242,8 @@ func (s *lockState) grantedExcept(b BackendID) Mask {
 // canGrantImmediately reports whether a request for mode `m` by backend
 // `b` can be satisfied without blocking. It captures two upstream cases:
 //
-//  1. No conflict with other backends' holdings and no waiter queued —
-//     the plain immediate grant in LockAcquireExtended (lock.c).
+//  1. No conflict with other backends' holdings nor with the request of a
+//     waiter — the plain immediate grant in LockAcquireExtended (lock.c).
 //  2. `b` already holds a lock on the tag and would be inserted ahead of
 //     a waiter whose requested mode conflicts with what `b` holds, and
 //     the new request conflicts neither with the requests ahead of that
@@ -260,7 +260,11 @@ func (s *lockState) grantedExcept(b BackendID) Mask {
 // simply decline and let the normal wait path / deadlock detector run.
 func (s *lockState) canGrantImmediately(b BackendID, m Mode) bool {
 	others := s.grantedExcept(b)
-	if len(s.waiters) == 0 {
+	var waitMask Mask
+	for _, w := range s.waiters {
+		waitMask |= bit(w.Mode)
+	}
+	if !ConflictsWith(m, waitMask) {
 		return !ConflictsWith(m, others)
 	}
 	// Early-grant special case only applies when b already holds a lock
@@ -330,6 +334,13 @@ type LockManager struct {
 	// strongCounts is the FastPathStrongRelationLocks->count[] analogue; see
 	// fastpath.go. Read without lm.mu, mutated only under it.
 	strongCounts [fastPathStrongBuckets]atomic.Int32
+
+	// fastPaths are the connections' fast-path slots (fastpath_held.go),
+	// guarded by mu.
+	fastPaths map[*FastPathLocks]struct{}
+
+	// exclusiveEpoch backs ExclusiveEpoch.
+	exclusiveEpoch atomic.Uint64
 }
 
 // New returns an empty lock manager with the default deadlock
@@ -371,11 +382,11 @@ var ErrLockNotAvailable = errors.New("lockmgr: could not obtain lock immediately
 
 // TryAcquire is the non-blocking variant of Acquire used by SELECT
 // FOR UPDATE NOWAIT (M0021-0003 follow-up). On grant it returns
-// nil; on contention (or any queued waiter ahead) it returns
+// nil; on contention (or a queued waiter with a conflicting request) it returns
 // ErrLockNotAvailable instead of waiting. The fast path is
 // otherwise byte-identical to Acquire's first branch — same
-// idempotency, same FIFO fairness rule (don't grant past queued
-// waiters even when there's no current holder conflict). Locks
+// idempotency, same FIFO fairness rule (don't grant past a waiter
+// that wants a conflicting mode). Locks
 // granted via TryAcquire are tracked in the same state and
 // released identically by Release / ReleaseAll.
 func (lm *LockManager) TryAcquire(b BackendID, t LockTag, m Mode) error {
@@ -393,9 +404,12 @@ func (lm *LockManager) TryAcquire(b BackendID, t LockTag, m Mode) error {
 	if st.holders[b]&bit(m) != 0 {
 		return nil
 	}
+	defer lm.beginStrongLocked(t, st, m)()
+	defer lm.gcLocked(t, st)
 	if st.canGrantImmediately(b, m) {
 		st.holders[b] |= bit(m)
 		st.granted |= bit(m)
+		lm.noteExclusiveLocked(bit(m))
 		lm.syncStrongLocked(t, st)
 		return nil
 	}
@@ -441,8 +455,9 @@ func (lm *LockManager) acquire(ctx context.Context, b BackendID, t LockTag, m Mo
 		lm.mu.Unlock()
 		return nil
 	}
-	// Grant immediately when there's no conflict and no waiter to fall
-	// in behind, or when this backend already holds a lock here and may
+	endStrong := lm.beginStrongLocked(t, st, m)
+	// Grant immediately when there's no conflict, also not with a waiter's
+	// request, or when this backend already holds a lock here and may
 	// jump ahead of a conflicting waiter (canGrantImmediately captures
 	// both upstream cases). Otherwise queueing behind waiters preserves
 	// FIFO fairness so a strong waiter doesn't get starved by a stream
@@ -450,10 +465,19 @@ func (lm *LockManager) acquire(ctx context.Context, b BackendID, t LockTag, m Mo
 	if st.canGrantImmediately(b, m) {
 		st.holders[b] |= bit(m)
 		st.granted |= bit(m)
+		lm.noteExclusiveLocked(bit(m))
 		lm.syncStrongLocked(t, st)
+		endStrong()
 		lm.mu.Unlock()
 		return nil
 	}
+	// Until the wait ends, newcomers queue behind this request instead of
+	// taking the fast path past it.
+	defer func() {
+		lm.mu.Lock()
+		endStrong()
+		lm.mu.Unlock()
+	}()
 	// Simple deadlock: `b` already holds a lock here and would queue behind a
 	// conflicting waiter that itself conflicts with `b`'s held locks. Upstream
 	// (JoinWaitQueue) resolves this synchronously rather than parking and
@@ -531,8 +555,8 @@ func (lm *LockManager) acquire(ctx context.Context, b BackendID, t LockTag, m Mo
 // tag t) from the wait queue after the wait was abandoned (ctx cancellation
 // or lock_timeout). It is splice-and-repair: if a racing Release promoted us
 // to holder between the wakeup and our taking lm.mu, the momentarily-set
-// holder bit is dropped and the queue re-pumped so the abandoned grant does
-// not strand the next waiter.
+// holder bit is dropped. Those behind it may have waited only for its request,
+// so the queue is looked at in any case (RemoveFromWaitQueue, CleanUpLock).
 func (lm *LockManager) unparkWaiter(t LockTag, w *Waiter, b BackendID, m Mode) {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
@@ -553,8 +577,8 @@ func (lm *LockManager) unparkWaiter(t LockTag, w *Waiter, b BackendID, m Mode) {
 		}
 		st.recomputeGranted()
 		lm.syncStrongLocked(t, st)
-		lm.wakePassLocked(t, st)
 	}
+	lm.wakePassLocked(t, st)
 	lm.gcLocked(t, st)
 }
 
@@ -581,6 +605,7 @@ func (lm *LockManager) Release(b BackendID, t LockTag, m Mode) {
 		delete(st.holders, b)
 	}
 	st.recomputeGranted()
+	lm.noteExclusiveLocked(bit(m))
 	lm.syncStrongLocked(t, st)
 	lm.wakePassLocked(t, st)
 	lm.gcLocked(t, st)
@@ -593,35 +618,37 @@ func (lm *LockManager) ReleaseAll(b BackendID) {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
 	for t, st := range lm.states {
-		if _, ok := st.holders[b]; !ok {
+		held, ok := st.holders[b]
+		if !ok {
 			continue
 		}
 		delete(st.holders, b)
 		st.recomputeGranted()
+		lm.noteExclusiveLocked(held)
 		lm.syncStrongLocked(t, st)
 		lm.wakePassLocked(t, st)
 		lm.gcLocked(t, st)
 	}
 }
 
-// wakePassLocked walks the waiter queue head-first; promotes each
-// waiter whose mode no longer conflicts with the rest of the
-// granted mask. Stops at the first head that can't be promoted —
-// strict head-of-line FIFO is the simplest starvation-safe wake
-// rule for v0.
+// wakePassLocked is ProcLockWakeup: it grants the lock to each waiter whose mode
+// conflicts neither with the locks of others nor with the request of a waiter
+// before it.
 //
 // Caller must hold lm.mu.
 func (lm *LockManager) wakePassLocked(_ LockTag, st *lockState) {
-	for len(st.waiters) > 0 {
-		w := st.waiters[0]
-		others := st.grantedExcept(w.Backend)
-		if ConflictsWith(w.Mode, others) {
-			return
+	var aheadRequests Mask
+	stay := make([]*Waiter, 0, len(st.waiters))
+	for _, w := range st.waiters {
+		if ConflictsWith(w.Mode, aheadRequests) || ConflictsWith(w.Mode, st.grantedExcept(w.Backend)) {
+			aheadRequests |= bit(w.Mode)
+			stay = append(stay, w)
+			continue
 		}
 		st.holders[w.Backend] |= bit(w.Mode)
 		st.granted |= bit(w.Mode)
+		lm.noteExclusiveLocked(bit(w.Mode))
 		lm.syncStrongLocked(w.tag, st)
-		st.waiters = st.waiters[1:]
 		// Buffered chan of size 1 so the send is non-blocking even
 		// if the waiter goroutine hasn't reached its select yet.
 		select {
@@ -629,6 +656,7 @@ func (lm *LockManager) wakePassLocked(_ LockTag, st *lockState) {
 		default:
 		}
 	}
+	st.waiters = stay
 }
 
 // gcLocked deletes empty lockState entries so the table doesn't
@@ -647,13 +675,51 @@ func (lm *LockManager) gcLocked(t LockTag, st *lockState) {
 func (lm *LockManager) Holders(t LockTag) map[BackendID]Mask {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
+	var out map[BackendID]Mask
+	if st := lm.states[t]; st != nil {
+		out = make(map[BackendID]Mask, len(st.holders))
+		for k, v := range st.holders {
+			out[k] = v
+		}
+	}
+	for fp := range lm.fastPaths {
+		fp.mu.Lock()
+		for _, h := range fp.held {
+			if h.tag == t {
+				if out == nil {
+					out = make(map[BackendID]Mask)
+				}
+				out[fp.backend] |= h.modes
+			}
+		}
+		fp.mu.Unlock()
+	}
+	return out
+}
+
+// Blockers returns the backends that keep b from getting mode m on t: those that
+// hold a conflicting mode, and those that wait for one before b, or before a
+// request that b has yet to make.
+func (lm *LockManager) Blockers(b BackendID, t LockTag, m Mode) []BackendID {
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
 	st := lm.states[t]
 	if st == nil {
 		return nil
 	}
-	out := make(map[BackendID]Mask, len(st.holders))
-	for k, v := range st.holders {
-		out[k] = v
+	var out []BackendID
+	for h, held := range st.holders {
+		if h != b && ConflictsWith(m, held) {
+			out = append(out, h)
+		}
+	}
+	for _, w := range st.waiters {
+		if w.Backend == b {
+			break
+		}
+		if ConflictsWith(m, bit(w.Mode)) {
+			out = append(out, w.Backend)
+		}
 	}
 	return out
 }
@@ -685,6 +751,8 @@ type LockHolding struct {
 	Backend BackendID
 	Mode    Mode
 	Granted bool
+	// FastPath says the lock is in its backend's fast-path slots.
+	FastPath bool
 }
 
 // AllLocks returns every currently-tracked lock holding and waiter across
@@ -715,6 +783,17 @@ func (lm *LockManager) AllLocks() []LockHolding {
 		for _, w := range st.waiters {
 			out = append(out, LockHolding{Tag: tag, Backend: w.Backend, Mode: w.Mode, Granted: false})
 		}
+	}
+	for fp := range lm.fastPaths {
+		fp.mu.Lock()
+		for _, h := range fp.held {
+			for m := AccessShareLock; m <= maxMode; m++ {
+				if h.modes&bit(m) != 0 {
+					out = append(out, LockHolding{Tag: h.tag, Backend: fp.backend, Mode: m, Granted: true, FastPath: true})
+				}
+			}
+		}
+		fp.mu.Unlock()
 	}
 	return out
 }

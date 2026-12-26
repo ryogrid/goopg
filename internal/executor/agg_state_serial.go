@@ -46,6 +46,8 @@ func aggStateFieldBelt(st *aggRuntime) error {
 		return fmt.Errorf("internal error: cannot serialise a WITHIN GROUP state")
 	case st.userStateSet:
 		return fmt.Errorf("internal error: cannot serialise a user-aggregate state")
+	case st.floatInput != nil:
+		return fmt.Errorf("internal error: cannot serialise an aggregate state with sorted input")
 	case len(st.distinctUserAggRows) > 0:
 		return fmt.Errorf("internal error: cannot serialise a DISTINCT user-aggregate state")
 	}
@@ -99,8 +101,10 @@ func serializeAggRuntime(name string, st *aggRuntime) (Datum, error) {
 		buf = binary.LittleEndian.AppendUint64(buf, uint64(st.sum))
 		buf = binary.LittleEndian.AppendUint64(buf, uint64(st.count))
 		buf = encodeDatum(st.numericSum, buf)
+		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(st.floatSx))
+		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(st.floatM2))
 
-	case "min", "max", "any_value":
+	case "min", "max", "any_value", "range_intersect_agg":
 		buf = append(buf, boolByte(st.hasValue))
 		buf = encodeDatum(st.value, buf)
 
@@ -127,11 +131,11 @@ func serializeAggRuntime(name string, st *aggRuntime) (Datum, error) {
 	case "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy",
 		"covar_pop", "covar_samp", "regr_r2", "regr_slope", "regr_intercept", "corr":
 		buf = binary.LittleEndian.AppendUint64(buf, uint64(st.regrN))
-		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(st.regrSumX))
-		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(st.regrSumY))
-		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(st.regrSumXX))
-		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(st.regrSumXY))
-		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(st.regrSumYY))
+		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(st.regrSx))
+		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(st.regrSy))
+		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(st.regrSxx))
+		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(st.regrSxy))
+		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(st.regrSyy))
 
 	default:
 		return Datum{}, fmt.Errorf("internal error: no serialise rule for aggregate %q; "+
@@ -183,8 +187,10 @@ func deserializeAggRuntime(name string, data []byte) (aggRuntime, error) {
 		st.sum = int64(rd.u64())
 		st.count = int64(rd.u64())
 		st.numericSum = rd.datum()
+		st.floatSx = math.Float64frombits(rd.u64())
+		st.floatM2 = math.Float64frombits(rd.u64())
 
-	case "min", "max", "any_value":
+	case "min", "max", "any_value", "range_intersect_agg":
 		st.hasValue = rd.bool()
 		st.value = rd.datum()
 
@@ -213,11 +219,11 @@ func deserializeAggRuntime(name string, data []byte) (aggRuntime, error) {
 	case "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy",
 		"covar_pop", "covar_samp", "regr_r2", "regr_slope", "regr_intercept", "corr":
 		st.regrN = int64(rd.u64())
-		st.regrSumX = math.Float64frombits(rd.u64())
-		st.regrSumY = math.Float64frombits(rd.u64())
-		st.regrSumXX = math.Float64frombits(rd.u64())
-		st.regrSumXY = math.Float64frombits(rd.u64())
-		st.regrSumYY = math.Float64frombits(rd.u64())
+		st.regrSx = math.Float64frombits(rd.u64())
+		st.regrSy = math.Float64frombits(rd.u64())
+		st.regrSxx = math.Float64frombits(rd.u64())
+		st.regrSxy = math.Float64frombits(rd.u64())
+		st.regrSyy = math.Float64frombits(rd.u64())
 
 	default:
 		return st, fmt.Errorf("internal error: no deserialise rule for aggregate %q", name)

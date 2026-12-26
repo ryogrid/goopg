@@ -74,6 +74,9 @@ func byteaExprErr(t *testing.T, ctx *Context, sql string) *ExecError {
 	}
 	plan, err := optimizer.Plan(stmts[0], ctx.Catalog)
 	if err != nil {
+		if ee, ok := evalErrorOf(err).(*ExecError); ok {
+			return ee
+		}
 		t.Fatalf("Plan(%q): %v", sql, err)
 	}
 	op, err := Build(plan)

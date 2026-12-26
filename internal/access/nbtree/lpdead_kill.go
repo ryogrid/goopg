@@ -90,7 +90,8 @@ func (bt *BTree) KillItems(kills []KillItem) {
 				op.Flags |= BTHasGarbage
 				writeOpaque(p, op)
 			}
-			// Unlogged hint: dirty WITHOUT FPI/pd_lsn (D2/D7).
+			// A hint: no record, and pd_lsn moves only with the full-page
+			// image that checksums need (D2/D7).
 			bt.pool.MarkDirtyHint(slot)
 		}
 		bt.unpinW(slot)

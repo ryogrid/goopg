@@ -89,7 +89,7 @@ func TestHashJoinJSONPrintsHashNode(t *testing.T) {
 	got := strings.Join(explainLines(t, ctx, ps,
 		"EXPLAIN (FORMAT JSON, COSTS OFF) SELECT count(*) FROM h1 JOIN h2 ON h1.a = h2.a"), "\n")
 	i := strings.Index(got, `"Node Type": "Hash"`)
-	j := strings.Index(got, `"Node Type": "Seq Scan on h2"`)
+	j := strings.Index(got, `"Relation Name": "h2"`)
 	if i < 0 || j < i {
 		t.Fatalf("want a Hash object wrapping the h2 scan:\n%s", got)
 	}

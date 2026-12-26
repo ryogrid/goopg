@@ -73,6 +73,7 @@ func (s *SessionRegistry) PushSaveLevel(config []string) (level int, err error) 
 			}
 		}
 		s.local[key] = canon
+		noteChange()
 		_, eff, _ := s.Get(name)
 		s.global.invokeOnChange(v.Name, eff)
 	}
@@ -101,8 +102,10 @@ func (s *SessionRegistry) PopSaveLevel(level int) {
 			}
 			if p := lvl.prior[key]; p != nil {
 				s.local[key] = *p
+				noteChange()
 			} else {
 				delete(s.local, key)
+				noteChange()
 			}
 			_, eff, _ := s.Get(key)
 			// The client saw a value set inside the routine (SET LOCAL on

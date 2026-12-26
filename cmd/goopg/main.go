@@ -35,7 +35,6 @@ import (
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/initdb"
-	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/postmaster"
 	"github.com/goopg/goopg/internal/postmaster/autovacuum"
 	"github.com/goopg/goopg/internal/postmaster/syslogger"
@@ -60,6 +59,9 @@ Commands:
   checkpoint Trigger a synchronous IMMEDIATE-speed checkpoint.
   promote    Promote a running standby to primary.
   status     Report whether a server is running and its high-level state.
+  check-partitions
+             Find, and with --move and --convert repair, what older versions
+             did wrong in partitioned tables. The server must be stopped.
   version    Print the goopg version and exit.
 
 Use "goopg <command> -h" for command-specific flags.
@@ -78,6 +80,7 @@ var subcommands = []subcommand{
 	{"reload", runReload},
 	{"checkpoint", runCheckpoint},
 	{"promote", runPromote},
+	{"check-partitions", runCheckPartitions},
 	{"status", runStatus},
 	{"version", runVersion},
 }
@@ -323,6 +326,13 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			runtime.SetBlockProfileRate(r)
 			logger.Info("block profiling enabled", "rate", r)
 		}
+	}
+
+	// The runtime takes a sample of the heap profile, with a stack, each 512 kB: 2 % of
+	// the instructions of a small query, which allocates 200 kB. GODEBUG=memprofilerate=N
+	// sets another rate.
+	if runtime.MemProfileRate == 512<<10 {
+		runtime.MemProfileRate = 8 << 20
 	}
 
 	// M0098-0007: GC tuning knobs for OLTP workloads.
@@ -647,7 +657,8 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		xlog.SetArchiveRecoveryRequested(fileExists(filepath.Join(*dataDir, "standby.signal")) ||
 			fileExists(filepath.Join(*dataDir, "recovery.signal")))
 		rt, err = initdb.Open(initdb.OpenOptions{
-			DataDir: *dataDir,
+			DataDir:  *dataDir,
+			TimeZone: stringGUC(registry, "TimeZone", ""),
 			// A shutdown request (SIGTERM/SIGINT/SIGQUIT cancel ctx) stops
 			// crash replay at its next record.
 			Interrupted:           func() bool { return ctx.Err() != nil },
@@ -739,19 +750,12 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			if err := rt.SaveCatalog(); err != nil {
 				logger.Warn("save catalog snapshot failed", "err", err)
 			}
-			// M0080-0003: persist the Visibility Map's in-memory
-			// state so index-only scans don't lose their VM
-			// bits across a clean restart. A failure here only
-			// degrades performance (next VACUUM rebuilds the
-			// bits), so we log a warning rather than aborting
-			// shutdown.
+			// M0080-0003, M0080-0004: the shutdown checkpoint has
+			// written what changed in the visibility and free space
+			// maps; this is for a server without a checkpointer.
 			if err := rt.SaveVM(); err != nil {
 				logger.Warn("save vm state failed", "err", err)
 			}
-			// M0080-0004: persist the Free-Space Map's in-memory
-			// state so INSERTs after a clean restart don't always
-			// extend the relation just because the FSM is empty.
-			// Same warn-and-continue posture as SaveVM.
 			if err := rt.SaveFSM(); err != nil {
 				logger.Warn("save fsm state failed", "err", err)
 			}
@@ -760,29 +764,12 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		cfg.Catalog = rt.Catalog
 		cfg.Pool = rt.Pool
 		cfg.TxnMgr = rt.TxnMgr
-		// Process-shared MultiXact member store (M0118-0003). One per server
-		// process; the dispatch path plumbs it into every executor.Context so
-		// concurrent row-lock holders combine into a MultiXactId.
-		//
-		// M0131-S20.4: the allocator is SEEDED from pg_control's
-		// checkPointCopy.nextMulti (Runtime.NextMultiXact, read by
-		// beginRecovery) instead of always restarting at
-		// FirstMultiXactId. The NewStoreAt seam has existed since
-		// M0118-0003 and had no caller, so every restart rewound the
-		// counter and began re-issuing MultiXactIds that the previous
-		// run had already stamped into tuple xmax fields — upstream
-		// keeps the counter monotonic across restarts precisely because
-		// those stamps outlive the process (MultiXactShmemInit /
-		// StartupMultiXact seed from the same checkpoint field).
-		// Membership itself is still in-memory and transient (the SLRU
-		// is M0131-S24), so a seeded id resolves to an unknown member
-		// set rather than a wrong one — which is the same answer a
-		// truncated-away multixact gives upstream.
-		cfg.MultiXact = multixact.NewStoreAt(multixact.MultiXactId(rt.NextMultiXact))
+		cfg.MultiXact = rt.MultiXact
 
 		// XLogLogicalInfoActive for the heap emitters: at wal_level logical a
 		// catalog's prune / visible records carry isCatalogRel. M0149-0039a.
 		xlog.SetWALLevelLogical(stringGUC(registry, "wal_level", "replica") == "logical")
+		rt.Pool.SetWALLogHints(boolGUC(registry, "wal_log_hints", false))
 		if im, ok := rt.Catalog.(*catalog.InMemory); ok && im != nil {
 			// RelationIsUsedAsCatalogTable for user relations: a table with
 			// user_catalog_table, found by its heap's relfilenode. M0149-0039.
@@ -798,49 +785,11 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 
-		// Autovacuum launcher (vacuum parity bundle): started when the
-		// `autovacuum` GUC is on (upstream default), sweeping every
-		// autovacuum_naptime seconds and reading its trigger thresholds from
-		// the same registry so SET/postgresql.conf take effect.
-		if boolGUC(registry, "autovacuum", true) {
-			napSec := intGUC(registry, "autovacuum_naptime", 60)
-			l := autovacuum.NewLauncher(rt.Pool, rt.TxnMgr, rt.Catalog)
-			l.FSM = rt.FSM
-			l.VM = rt.VM
-			l.MultiXact = cfg.MultiXact
-			l.GUCs = registry
-			l.NapInterval = time.Duration(napSec) * time.Second
-			cfg.AutovacuumLauncher = l
-			logger.Info("autovacuum launcher enabled",
-				"event", "autovacuum_launcher_enabled", "naptime_s", napSec)
-		}
-		// M0131-S18.4: publish the allocator's next-to-assign MultiXactId
-		// into every checkpoint (record + pg_control). Before this the
-		// encoder wrote a literal 1, so a cluster that had combined row
-		// locks still reported nextMulti = 1 and a PG resuming from that
-		// checkpoint would re-hand-out MultiXactIds goopg already used.
-		// oldest stays FirstMultiXactId: the store never truncates.
-		if rt.Checkpointer != nil {
-			mx := cfg.MultiXact
-			rt.Checkpointer.SetNextMultiXactFn(func() (uint32, uint32, uint32) {
-				return uint32(mx.Next()), 0, uint32(multixact.FirstMultiXactId)
-			})
-		}
-		// Wire the storage-package vacuum/freeze/prune read paths to the
-		// process-shared member store so they can resolve an updater-bearing
-		// multixact xmax (a MultiXactId, not an xid) to its updater before
-		// treating it as a deleter. storage cannot import internal/multixact
-		// (cycle), hence this callback. Mirrors how mvcc.TupleVisible /
-		// executor.isConcurrentlyUpdated take the Store directly. (M0118-0003.)
-		mxStore := cfg.MultiXact
-		storage.ResolveMultiUpdater = func(xmax storage.TransactionID) (storage.TransactionID, bool, bool) {
-			members, ok := mxStore.Members(multixact.MultiXactId(xmax))
-			if !ok {
-				return storage.InvalidTransactionID, false, false
-			}
-			upd, hasUpdater := multixact.GetUpdateXid(members)
-			return upd, hasUpdater, true
-		}
+		// The launcher runs also with autovacuum off: a database at risk of
+		// wraparound is vacuumed anyway.
+		l := autovacuum.NewLauncher(rt.Pool, rt.TxnMgr, rt.Catalog)
+		l.FSM, l.VM, l.MultiXact, l.GUCs = rt.FSM, rt.VM, cfg.MultiXact, registry
+		cfg.AutovacuumLauncher = l
 		cfg.FSM = rt.FSM
 		cfg.VM = rt.VM
 		cfg.Checkpointer = rt.Checkpointer
@@ -1259,7 +1208,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		}
 		// Relations created after the backup started live only in the
 		// replayed catalog heaps (M0149-0021).
-		if rerr := rt.RefreshAllCatalogsAfterReplay(); rerr != nil {
+		if rerr := rt.RefreshCatalogAfterReplay(); rerr != nil {
 			logger.Warn("archive recovery: catalog refresh failed", "err", rerr)
 		}
 		// backup_label has done its job: it is renamed so a later start
@@ -1380,6 +1329,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		// restartpoint in Close, after its replay has stopped.
 		cfg.ShutdownCheckpoint = func() {
 			if !rt.Standby {
+				rt.WriteSequenceCounters() // before the last segment is rotated
 				// ShutdownXLOG: with archiving active the last segment is
 				// rotated first, so all the remaining records are archived;
 				// the shutdown checkpoint goes to the next segment
@@ -1494,6 +1444,8 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 	// catalogs refreshes the standby's catalog (PG's relcache invalidation),
 	// so relations the primary creates become visible while it streams.
 	sr.SetSequenceReplayHook(rt.RefreshSequenceAfterReplay)
+	sr.SetInplaceReplayHook(rt.RefreshFrozenIDsAfterReplay)
+	sr.SetDecodingHistory(rt.WAL.DecodingHistory())
 	// M0149-0032c: a replayed commit/abort's dropped-stats items drop the
 	// standby's stats entries (pgstat_execute_transactional_drops).
 	sr.SetStatsDropReplayHook(executor.ExecuteTransactionalStatsDrops)
@@ -1504,9 +1456,9 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 		rt.Pool.SetHotStandby(true)
 		sr.SetAppliedHook(rt.Pool.RefreshStaleBlocks)
 	}
-	sr.SetCatalogReplayHook(func(dbOid uint32) {
-		if err := rt.RefreshCatalogAfterReplay(dbOid); err != nil {
-			logger.Warn("standby replay: catalog refresh failed", "db", dbOid, "err", err)
+	sr.SetCatalogReplayHook(rt.TxnMgr.NextXID(), func() {
+		if err := rt.RefreshCatalogAfterReplay(); err != nil {
+			logger.Warn("standby replay: catalog refresh failed", "err", err)
 		}
 	})
 	for _, o := range opts {
@@ -1525,6 +1477,17 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 		iter.SetEndOfWALAtInvalidRecord()
 		logger.Info("standby mode: starting continuous WAL replay",
 			"start_lsn", iterStartLSN)
+		if rt.Activity != nil {
+			pid := strconv.Itoa(os.Getpid())
+			activity.SetCurrentGoroutine(rt.Activity, rt.Activity.RegisterBackground(activity.StartupIdx, &activity.Backend{
+				PID:          pid,
+				BackendStart: time.Now().UTC().Format(time.RFC3339Nano),
+				State:        activity.StateUndefined,
+				BackendType:  "startup",
+			}))
+			defer rt.Activity.ReleaseBackground(activity.StartupIdx, pid)
+			defer activity.ClearCurrentGoroutine()
+		}
 		if err := sr.Run(ctx, iter); err != nil {
 			// A FATAL during replay stops the server, as the postmaster
 			// shuts down when the startup process fails (M0149-0020).

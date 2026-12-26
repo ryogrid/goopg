@@ -18,37 +18,54 @@ import (
 // of the element results, and the ordering operators let the first unequal
 // pair decide. P0-E16.
 func evalRowCompareSublink(op parser.OpCode, leftElems []optimizer.Expr, sq *optimizer.SubqueryExpr, slot SlotView, ctx *Context) (Datum, error) {
-	right, found, err := evalRowSublinkRow(sq, slotToRow(slot), ctx)
+	right, found, err := evalRowSublinkRow(sq, slot, ctx)
 	if err != nil {
 		return Datum{}, err
 	}
 	if !found {
 		return NullDatum, nil
 	}
-	n := len(leftElems)
-	if len(right) < n {
-		n = len(right)
-	}
-	sawNull := false
-	for i := 0; i < n; i++ {
-		lDat, err := evalExprSlot(leftElems[i], slot, ctx)
-		if err != nil {
+	left := make([]Datum, len(leftElems))
+	for i, e := range leftElems {
+		if left[i], err = evalExprSlot(e, slot, ctx); err != nil {
 			return Datum{}, err
 		}
-		rDat := right[i]
-		if lDat.IsNull() || rDat.IsNull() {
+	}
+	return compareRowValues(op, left, right, func(i int) (Datum, Datum) {
+		l, r := comparisonOperandsAsBpchar(parser.OpEq, left[i], right[i],
+			declaredBpcharTypmod(leftElems[i]), 0, isUnknownOperand(leftElems[i]), false)
+		if t, ok := keyImageType(leftElems[i], nil); ok {
+			l, r = keyImage(ctx, t, l), keyImage(ctx, t, r)
+		}
+		return l, r
+	}, leftElems, recordPairs(ctx, leftElems, sq.Plan))
+}
+
+// compareRowValues compares two rows column by column: `=` is the AND and `<>`
+// the OR of the results, and with an ordering operator the first unequal pair
+// decides. pair gives the operands of a pair without a NULL, records (nil for none)
+// compares those that are records.
+func compareRowValues(op parser.OpCode, left, right []Datum, pair func(int) (Datum, Datum), leftElems []optimizer.Expr, records []*recordComparer) (Datum, error) {
+	sawNull := false
+	for i := 0; i < min(len(left), len(right)); i++ {
+		if left[i].IsNull() || right[i].IsNull() {
 			if op == parser.OpEq || op == parser.OpNe {
 				sawNull = true
 				continue
 			}
 			return NullDatum, nil
 		}
-		lDat, rDat = comparisonOperandsAsBpchar(parser.OpEq, lDat, rDat,
-			declaredBpcharTypmod(leftElems[i]), 0, isBareStringLit(leftElems[i]), false)
+		lDat, rDat := pair(i)
 		// PG resolves each pair to one operator, so a character-string left
 		// element makes the pair a string comparison.
-		cmp, err := compareDatumPlain(lDat, rDat, 0, textShapeAmbiguous(lDat, rDat) &&
-			exprIsCharacterString(leftElems[i]))
+		var cmp int
+		var err error
+		if i < len(records) && records[i] != nil {
+			cmp, err = records[i].compare(lDat, rDat, op == parser.OpEq || op == parser.OpNe)
+		} else {
+			cmp, err = compareDatumPlain(lDat, rDat, 0, textShapeAmbiguous(lDat, rDat) &&
+				exprIsCharacterString(leftElems[i]))
+		}
 		if err != nil {
 			return Datum{}, err
 		}
@@ -69,7 +86,7 @@ func evalRowCompareSublink(op parser.OpCode, leftElems []optimizer.Expr, sq *opt
 // is evalSubquery's row twin: the same PARAM_EXEC binding for a lowered
 // correlated sublink, the same outer-row push otherwise, and the same result
 // cache, holding the whole row (an empty slice for "no row").
-func evalRowSublinkRow(x *optimizer.SubqueryExpr, row Row, ctx *Context) ([]Datum, bool, error) {
+func evalRowSublinkRow(x *optimizer.SubqueryExpr, slot SlotView, ctx *Context) ([]Datum, bool, error) {
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
 			return nil, false, statementCanceled(err)
@@ -78,7 +95,7 @@ func evalRowSublinkRow(x *optimizer.SubqueryExpr, row Row, ctx *Context) ([]Datu
 	lowered := len(x.ParParam) > 0
 	var cacheKey string
 	if lowered {
-		k, err := bindSubPlanParams(x, x.ParParam, x.Args, row, ctx)
+		k, err := bindSubPlanParams(x, x.ParParam, x.Args, slot, ctx)
 		if err != nil {
 			return nil, false, err
 		}
@@ -89,9 +106,9 @@ func evalRowSublinkRow(x *optimizer.SubqueryExpr, row Row, ctx *Context) ([]Datu
 	switch {
 	case lowered:
 	case x.IsNonCorrelated:
-		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
+		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x, x.Plan))
 	default:
-		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, fmt.Sprintf("%p|%s", x, subqueryCacheKey(row)))
+		cacheKey = ctx.scopedSublinkKey(stat, x.Plan, fmt.Sprintf("%p|%s", x, outerRowKey(slot)))
 	}
 	cacheable := x.IsNonCorrelated || subPlanResultCacheable(ctx, x, x.Plan, false)
 	scoped := !lowered
@@ -102,7 +119,7 @@ func evalRowSublinkRow(x *optimizer.SubqueryExpr, row Row, ctx *Context) ([]Datu
 		}
 	}
 	stat.CacheMisses++
-	vals, err := rowSublinkReadRow(x, row, ctx, lowered)
+	vals, err := rowSublinkReadRow(x, slot, ctx, lowered)
 	if err != nil {
 		return nil, false, err
 	}
@@ -114,10 +131,9 @@ func evalRowSublinkRow(x *optimizer.SubqueryExpr, row Row, ctx *Context) ([]Datu
 
 // rowSublinkReadRow executes the sub-SELECT and reads at most one row, with
 // the outer row pushed for an unlowered correlated sublink.
-func rowSublinkReadRow(x *optimizer.SubqueryExpr, row Row, ctx *Context, lowered bool) ([]Datum, error) {
+func rowSublinkReadRow(x *optimizer.SubqueryExpr, slot SlotView, ctx *Context, lowered bool) ([]Datum, error) {
 	if !lowered {
-		ctx.OuterRows = append(ctx.OuterRows, padOuterRow(row, x.OuterRowPad))
-		defer func() { ctx.OuterRows = ctx.OuterRows[:len(ctx.OuterRows)-1] }()
+		defer ctx.pushOuterRow(slot, x.OuterRowPad)()
 	}
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 	op, done, err := acquireSubPlanOp(ctx, x, x.Plan, false)
@@ -125,14 +141,14 @@ func rowSublinkReadRow(x *optimizer.SubqueryExpr, row Row, ctx *Context, lowered
 		return nil, err
 	}
 	defer done()
-	slot, err := op.Next()
+	res, err := op.Next()
 	if err == EOF {
 		return []Datum{}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	src := slotRow(slot)
+	src := slotRow(res)
 	width := optimizer.RowCompareSublinkWidth(x)
 	if width > len(src) {
 		width = len(src)
@@ -164,7 +180,7 @@ func formatRowCompareSublink(x *optimizer.BinaryOp, reg *subPlanReg, qualify boo
 	if !ok || !sq.RowCompare {
 		return "", false
 	}
-	elems, ok := rowCtorElems(x.Left)
+	elems, ok := rowConstructor(x.Left)
 	if !ok || len(elems) == 0 {
 		return "", false
 	}

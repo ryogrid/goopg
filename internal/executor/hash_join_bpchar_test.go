@@ -158,7 +158,7 @@ func TestHashJoinBpcharValues(t *testing.T) {
 // byte-distinct in storage (octet_length 3 vs 2), but PG's bpchareq
 // compares under bcTruelen — trailing blanks ignored — so the scalar
 // `=` is TRUE and the join must emit the match too. The join keys are
-// normalised by buildKeyTrim/probeKeyTrim (hash) and keyTrims (merge),
+// normalised by buildKeyForm/probeKeyForm (hash) and forms (merge),
 // the same normalisation upstream's hashbpchar opclass applies, so keys
 // and `=` agree — both hit — and folding the conjunct stays exact.
 // Pre-M0146 this test pinned the byte-exact miss (scalar `f`, join 0);

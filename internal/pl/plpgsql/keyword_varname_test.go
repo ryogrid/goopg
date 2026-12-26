@@ -29,7 +29,7 @@ END`)
 	if as, ok := blk.Statements[1].(*AssignStmt); !ok || as.Target != "exists" {
 		t.Errorf("statement 1 = %#v, want assignment to exists", blk.Statements[1])
 	}
-	if ex, ok := blk.Statements[2].(*ExecuteStmt); !ok || ex.IntoVar != "value" {
+	if ex, ok := blk.Statements[2].(*ExecuteStmt); !ok || len(ex.Into) != 1 || ex.Into[0] != "value" {
 		t.Errorf("statement 2 = %#v, want EXECUTE ... INTO value", blk.Statements[2])
 	}
 

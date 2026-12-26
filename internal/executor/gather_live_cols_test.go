@@ -25,9 +25,31 @@ func TestConsumerLiveColumns(t *testing.T) {
 		"sublink":   &optimizer.SubqueryExpr{},
 		"whole-row": &optimizer.ColumnRef{Index: -1, Name: "t", Type: catalog.Type{Name: "record"}},
 		"ctid":      &optimizer.CTIDExpr{},
+		// Without parameters these get the whole row.
+		"in":         &optimizer.InExpr{Operand: deformCol(0), Plan: &optimizer.Values{}},
+		"exists":     &optimizer.ExistsExpr{Plan: &optimizer.Values{}},
+		"array":      &optimizer.ArraySubqueryExpr{Plan: &optimizer.Values{}},
+		"assignment": &optimizer.MultiAssignSubqElem{Row: &optimizer.MultiAssignSubqRow{Plan: &optimizer.Values{}}},
 	} {
+		if live := exprReadSet([]optimizer.Expr{deformCol(1), e}); live != nil {
+			t.Fatalf("%s: read set = %v, want nil (every column)", name, liveIndexes(live))
+		}
 		if live := consumerLiveColumns([]optimizer.Expr{deformCol(1), e}); live != nil {
 			t.Fatalf("%s: live = %v, want nil (every column)", name, liveIndexes(live))
+		}
+	}
+}
+
+// With parameters, or without outer references, only the expressions of the sublink
+// read the row.
+func TestSublinkReadsItsArguments(t *testing.T) {
+	for name, e := range map[string]optimizer.Expr{
+		"in":           &optimizer.InExpr{Operand: deformCol(0), Plan: &optimizer.Values{}, ParParam: []int{0}, Args: []optimizer.Expr{deformCol(3)}},
+		"exists":       &optimizer.RowExpr{Elems: []optimizer.Expr{deformCol(0), &optimizer.ExistsExpr{Plan: &optimizer.Values{}, ParParam: []int{0}, Args: []optimizer.Expr{deformCol(3)}}}},
+		"uncorrelated": &optimizer.RowExpr{Elems: []optimizer.Expr{deformCol(0), deformCol(3), &optimizer.ArraySubqueryExpr{Plan: &optimizer.Values{}, IsNonCorrelated: true}}},
+	} {
+		if got := liveIndexes(consumerLiveColumns([]optimizer.Expr{e})); len(got) != 2 || got[0] != 0 || got[1] != 3 {
+			t.Fatalf("%s: live = %v, want [0 3]", name, got)
 		}
 	}
 }

@@ -41,7 +41,7 @@ func (p *PgOutput) applyRowFilter(rel *RelationDef, c Change) (rowFilterOutcome,
 	if !has {
 		return rowFilterPublish, nil
 	}
-	ext := p.newTupleExternal(c)
+	ext := p.newTupleExternal(rel, c, true)
 	match := func(raw []byte, old bool) (bool, error) {
 		vals, err := p.rowFilterValues(rel, raw, old, ext)
 		if err != nil {

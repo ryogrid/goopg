@@ -66,6 +66,28 @@ SET enable_hashjoin TO false
 INSERT INTO join_tbl SELECT * FROM async_p1 t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0
 SELECT * FROM join_tbl ORDER BY a1
 DELETE FROM join_tbl
+# the inner side is read again for each outer row
+SET enable_mergejoin TO false
+SET enable_material TO false
+CREATE SEQUENCE sq
+CREATE TABLE outer_tbl (x int)
+INSERT INTO outer_tbl VALUES (1), (2), (3)
+SELECT x, count(n), count(DISTINCT n), sum(b), max(c) FROM outer_tbl LEFT JOIN (SELECT a, b, c, nextval('sq') n FROM async_pt WHERE b < 10) s ON a > x GROUP BY x ORDER BY x
+SELECT last_value FROM sq
+\plan SELECT * FROM outer_tbl LEFT JOIN async_pt ON b + x = 7
+SELECT * FROM outer_tbl LEFT JOIN async_pt ON b + x = 7 ORDER BY x, a
+\plan SELECT * FROM outer_tbl LEFT JOIN async_p1 ON b + x = 7
+SELECT * FROM outer_tbl LEFT JOIN async_p1 ON b + x = 7 ORDER BY x, a
+\plan SELECT x FROM outer_tbl WHERE NOT EXISTS (SELECT 1 FROM async_p1 WHERE a + b < x + 1000 AND b < 900)
+SELECT x FROM outer_tbl WHERE NOT EXISTS (SELECT 1 FROM async_p1 WHERE a + b < x + 1000 AND b < 900)
+SELECT * FROM async_pt RIGHT JOIN outer_tbl ON b + x = 7 WHERE x < 3 ORDER BY x, a
+EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT * FROM outer_tbl LEFT JOIN async_pt ON b + x = 7
+EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT * FROM outer_tbl LEFT JOIN async_p1 ON b + x = 7
+RESET enable_material
+EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT * FROM outer_tbl LEFT JOIN async_p1 ON b + x = 7
+DROP TABLE outer_tbl
+DROP SEQUENCE sq
+RESET enable_mergejoin
 RESET enable_hashjoin
 # pruning
 \plan SELECT * FROM async_pt WHERE a < 3000

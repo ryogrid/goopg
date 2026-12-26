@@ -689,7 +689,7 @@ func numericParts(d Datum) (*big.Int, int, string, error) {
 	mantissa, scale, err := parseNumeric(text)
 	if err != nil {
 		return nil, 0, "", &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type numeric: %q", text)}
+			Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", text)}
 	}
 	return mantissa, int(scale), "", nil
 }
@@ -872,7 +872,7 @@ func toCharNumberLocale(d Datum, typeName, format string, conv misc.LocaleConv) 
 		value, err := strconv.ParseFloat(text, bits)
 		if err != nil && !math.IsInf(value, 0) {
 			return 0, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type double precision: %q", text)}
+				Message: fmt.Sprintf("invalid input syntax for type double precision: \"%s\"", text)}
 		}
 		return value, nil
 	}

@@ -50,6 +50,13 @@ func dropSubscriptionStats(subOID uint32) {
 	subStats.mu.Unlock()
 }
 
+// restoreSubscriptionStats is for a DROP SUBSCRIPTION that is rolled back.
+func restoreSubscriptionStats(subOID uint32, st SubscriptionStats) {
+	subStats.mu.Lock()
+	subStats.entries[subOID] = &st
+	subStats.mu.Unlock()
+}
+
 // SubscriptionStatsFor is pgstat_fetch_stat_subscription. A subscription
 // without an entry has zero statistics and ok = false.
 func SubscriptionStatsFor(subOID uint32) (st SubscriptionStats, ok bool) {

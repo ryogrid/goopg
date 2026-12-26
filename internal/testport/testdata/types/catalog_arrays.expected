@@ -1,0 +1,72 @@
+-- text[] columns of catalogs, and ORDER BY with a pattern operator
+create table dd(a int); alter table dd alter a set (n_distinct = 5, n_distinct_inherited = 3);
+CREATE TABLE
+ALTER TABLE
+select array_to_string(attoptions, ', '), pg_typeof(attoptions), attoptions[1] from pg_attribute where attrelid = 'dd'::regclass and attnum = 1;
+           array_to_string            | pg_typeof |  attoptions  
+--------------------------------------+-----------+--------------
+ n_distinct=5, n_distinct_inherited=3 | text[]    | n_distinct=5
+(1 row)
+
+select enumvals, pg_typeof(enumvals) from pg_settings where name = 'wal_level';
+         enumvals          | pg_typeof 
+---------------------------+-----------
+ {minimal,replica,logical} | text[]
+(1 row)
+
+select array_agg(x order by x using ~<~), array_agg(x order by x using ~>~) from (values ('b'), ('a'), ('C')) v(x);
+ array_agg | array_agg 
+-----------+-----------
+ {C,a,b}   | {b,a,C}
+(1 row)
+
+select x from (values ('b'), ('a'), ('C')) v(x) order by x using ~>~;
+ x 
+---
+ b
+ a
+ C
+(3 rows)
+
+prepare q as select $1::int, 'a'::text; select parameter_types, pg_typeof(result_types) from pg_prepared_statements;
+PREPARE
+ parameter_types | pg_typeof 
+-----------------+-----------
+ {integer}       | regtype[]
+(1 row)
+
+alter table dd alter a set (n_distinct = 6);
+ALTER TABLE
+select attoptions from pg_attribute where attrelid = 'dd'::regclass and attnum = 1;
+              attoptions               
+---------------------------------------
+ {n_distinct_inherited=3,n_distinct=6}
+(1 row)
+
+alter table dd alter a reset (n_distinct);
+ALTER TABLE
+select attoptions from pg_attribute where attrelid = 'dd'::regclass and attnum = 1;
+        attoptions        
+--------------------------
+ {n_distinct_inherited=3}
+(1 row)
+
+create extension postgres_fdw;
+CREATE EXTENSION
+create server s foreign data wrapper postgres_fdw;
+CREATE SERVER
+create foreign table ft (a int options (column_name 'x "y", \{z'), b int) server s;
+CREATE FOREIGN TABLE
+select attname, attfdwoptions, attfdwoptions[1] from pg_attribute where attrelid = 'ft'::regclass and attnum > 0 order by attnum;
+ attname |         attfdwoptions         |     attfdwoptions      
+---------+-------------------------------+------------------------
+ a       | {"column_name=x \"y\", \\{z"} | column_name=x "y", \{z
+ b       |                               | 
+(2 rows)
+
+select * from pg_options_to_table((select attfdwoptions from pg_attribute where attrelid = 'ft'::regclass and attnum = 1));
+ option_name | option_value 
+-------------+--------------
+ column_name | x "y", \{z
+(1 row)
+

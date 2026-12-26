@@ -112,7 +112,7 @@ func TestAlterSubscriptionOwnerPermission(t *testing.T) {
 		t.Errorf("OWNER TO the present owner: %v, %d wakes", err, wakes)
 	}
 	dbOid, _ := im.ResolveDatabaseOid("postgres")
-	im.GrantTablePrivilege(dbOid, "sub_member", "CREATE")
+	grantCreateOnDatabase(im, dbOid, "sub_member")
 	if err := as("sub_member", "ALTER SUBSCRIPTION s OWNER TO CURRENT_USER"); err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestCreateSubscriptionPermission(t *testing.T) {
 	im.GrantRoleMembership(rolePgCreateSubscription, oids["sub_creator"], catalog.BootstrapSuperuserOID, nil, nil, nil)
 	wantSubError(t, "no CREATE", as("sub_creator", noPassword), "42501", "permission denied for database postgres")
 	dbOid, _ := im.ResolveDatabaseOid("postgres")
-	im.GrantTablePrivilege(dbOid, "sub_creator", "CREATE")
+	grantCreateOnDatabase(im, dbOid, "sub_creator")
 	wantSubError(t, "no password", as("sub_creator", noPassword), "2F003", "password is required")
 	wantSubError(t, "exempt", as("sub_creator", exempt), "42501", superOnly)
 	if err := as("sub_creator", "CREATE SUBSCRIPTION c CONNECTION 'dbname=d password=x' PUBLICATION p WITH (connect = false)"); err != nil {

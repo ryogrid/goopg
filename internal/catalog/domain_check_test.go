@@ -15,13 +15,13 @@ func TestAddDomainCheckNaming(t *testing.T) {
 	}
 
 	// Two unnamed checks → multichk_check, multichk_check1.
-	c.AddDomainCheck(d, "", "VALUE > 0", nil)
-	c.AddDomainCheck(d, "", "VALUE < 100", nil)
+	c.AddDomainCheck(d, "", "VALUE > 0")
+	c.AddDomainCheck(d, "", "VALUE < 100")
 	// An explicitly named check keeps its name.
-	c.AddDomainCheck(d, "mix_pos", "VALUE <> 50", nil)
+	c.AddDomainCheck(d, "mix_pos", "VALUE <> 50")
 	// A further unnamed check skips the already-taken base and lands on _check2
 	// (it must not collide with the explicit name either).
-	c.AddDomainCheck(d, "", "VALUE < 200", nil)
+	c.AddDomainCheck(d, "", "VALUE < 200")
 
 	if len(d.Checks) != 4 {
 		t.Fatalf("len(Checks) = %d, want 4", len(d.Checks))
@@ -47,18 +47,8 @@ func TestAddDomainCheckNaming(t *testing.T) {
 	}
 
 	// Empty expr is a no-op (mirrors the legacy SetDomainCheck guard).
-	c.AddDomainCheck(d, "ignored", "", nil)
+	c.AddDomainCheck(d, "ignored", "")
 	if len(d.Checks) != 4 {
 		t.Errorf("empty-expr AddDomainCheck mutated Checks: len = %d, want 4", len(d.Checks))
-	}
-
-	// InValues round-trips onto the check for the cast-enforcement path.
-	c.AddDomainCheck(d, "", "VALUE = ANY (ARRAY[1, 2])", []string{"1", "2"})
-	last := d.Checks[len(d.Checks)-1]
-	if last.Name != "multichk_check3" {
-		t.Errorf("IN-values check name = %q, want multichk_check3", last.Name)
-	}
-	if len(last.InValues) != 2 {
-		t.Errorf("IN-values check lost InValues: %v", last.InValues)
 	}
 }

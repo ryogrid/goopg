@@ -70,27 +70,37 @@ func TestParseCreateRuleNothing(t *testing.T) {
 	}
 }
 
-// TestParseCreateRuleNonNothingStaysNoop verifies the modelling never captures
-// rules it cannot faithfully round-trip: action commands and ON SELECT view
-// rules stay CompatNoopStmt. (The conditional WHERE DO-NOTHING form IS captured
-// — see TestParseCreateRuleConditional — but an action command WITH a WHERE
-// still falls back.)
-func TestParseCreateRuleNonNothingStaysNoop(t *testing.T) {
-	sqls := []string{
-		// Action command (not NOTHING).
-		"CREATE RULE r1 AS ON INSERT TO t DO INSTEAD INSERT INTO log VALUES (1)",
-		// Conditional WHERE WITH an action command (not NOTHING).
-		"CREATE RULE r1b AS ON UPDATE TO t WHERE (a > 0) DO INSTEAD UPDATE t SET a = 1",
-		// ON SELECT (view rule).
-		"CREATE RULE r3 AS ON SELECT TO t DO INSTEAD NOTHING",
-	}
-	for _, sql := range sqls {
-		stmts, err := Parse(sql)
+// TestParseCreateRuleActions: the actions are kept as written, and anything but
+// SELECT, INSERT, UPDATE, DELETE and NOTIFY is a syntax error.
+func TestParseCreateRuleActions(t *testing.T) {
+	for _, tc := range []struct {
+		sql, action string
+		actions     int
+	}{
+		{"INSTEAD INSERT INTO log VALUES (1)", "INSERT INTO log VALUES (1)", 1},
+		{"INSTEAD (UPDATE t SET a = 1;; NOTIFY \"X\";)", "(UPDATE t SET a = 1;; NOTIFY \"X\";)", 2},
+		{"SELECT (1), ';)' ", "SELECT (1), ';)'", 1},
+		{"ALSO ()", "", 0},
+		{"INSTEAD NOTHING", "", 0},
+	} {
+		stmts, err := Parse(`CREATE OR REPLACE RULE "R 1" AS ON INSERT TO s."T 1" WHERE new.a > 1 DO ` + tc.sql + "; SELECT 1")
 		if err != nil {
-			t.Fatalf("Parse(%q) error: %v", sql, err)
+			t.Fatalf("%s: %v", tc.sql, err)
 		}
-		if _, ok := stmts[0].(*CompatNoopStmt); !ok {
-			t.Errorf("Parse(%q): expected *CompatNoopStmt, got %T", sql, stmts[0])
+		r, ok := stmts[0].(*CreateRuleStmt)
+		if !ok || len(stmts) != 2 {
+			t.Fatalf("%s: %d statements, the first is %T", tc.sql, len(stmts), stmts[0])
+		}
+		if r.Name != "R 1" || r.Table.Name != "T 1" || r.Qual == nil || !r.Replace || r.Action != tc.action {
+			t.Errorf("%s: %+v", tc.sql, *r)
+		}
+		if actions, err := RuleActions(r.Action); err != nil || len(actions) != tc.actions {
+			t.Errorf("%s: %d actions, %v", tc.sql, len(actions), err)
+		}
+	}
+	for _, bad := range []string{"garbage", "INSTEAD CREATE TABLE x (a int)", "(SELECT 1", "INSTEAD (SELECT 1; garbage)", ""} {
+		if _, err := Parse("CREATE RULE r AS ON INSERT TO t DO " + bad); err == nil {
+			t.Errorf("DO %s: no error", bad)
 		}
 	}
 }

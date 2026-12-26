@@ -25,7 +25,7 @@ import "fmt"
 //     collector shared with collectJoinQualNames / mergeSortKeyNames) per
 //     PartitionBy expression, per OrderBy key Expr, per func Arg, per func
 //     Filter, and per frame offset Expr — the same per-expression
-//     enumeration walkPlanExprs' WindowAgg arm performs (unnest.go,
+//     enumeration walkPlanExprs' WindowAgg arm performs (planwalk.go,
 //     B-01c third-cut step 1) and enclosingNodeScopeOf's WindowAgg arm
 //     performs (enclosingtree.go:154-165). Unlike the group cut there is no
 //     field-level decline rule: every expression field on this node is

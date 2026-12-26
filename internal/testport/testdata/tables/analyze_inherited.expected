@@ -1,0 +1,332 @@
+-- ANALYZE takes the statistics of a tree from the rows of all its members, and
+-- a scan of the tree is estimated with them.
+create table pt (a int, b text, c int) partition by range (a);
+CREATE TABLE
+create table pt1 partition of pt for values from (0) to (1000);
+CREATE TABLE
+create table pt2 (c int, b text, a int);
+CREATE TABLE
+alter table pt attach partition pt2 for values from (1000) to (2000);
+ALTER TABLE
+create table pt3 partition of pt for values from (2000) to (3000) partition by list (c);
+CREATE TABLE
+create table pt3a partition of pt3 for values in (0, 1, 2);
+CREATE TABLE
+create table pt3b partition of pt3 default;
+CREATE TABLE
+insert into pt select i, 'v' || i % 4, i % 10 from generate_series(0, 2999) i;
+INSERT 0 3000
+create table par (x int, y text);
+CREATE TABLE
+create table kid (z int) inherits (par);
+CREATE TABLE
+create table grandkid () inherits (kid);
+CREATE TABLE
+insert into par select i, 'par' from generate_series(1, 100) i;
+INSERT 0 100
+insert into kid select i, 'kid', i from generate_series(101, 400) i;
+INSERT 0 300
+insert into grandkid select i, 'grandkid', i from generate_series(401, 500) i;
+INSERT 0 100
+create view s as
+  select tablename, attname, inherited, null_frac, avg_width, n_distinct,
+         left(most_common_vals::text, 40) as mcv
+    from pg_stats where schemaname = 'public';
+CREATE VIEW
+create view r as
+  select relname, relkind, reltuples, sign(relpages) as pages from pg_class
+   where relname in ('pt', 'pt1', 'pt2', 'pt3', 'pt3a', 'pt3b', 'par', 'kid', 'grandkid');
+CREATE VIEW
+analyze pt;
+ANALYZE
+select * from s order by 1, 2, 3;
+ tablename | attname | inherited | null_frac | avg_width | n_distinct |          mcv          
+-----------+---------+-----------+-----------+-----------+------------+-----------------------
+ pt        | a       | t         |         0 |         4 |         -1 | 
+ pt        | b       | t         |         0 |         3 |          4 | {v0,v1,v2,v3}
+ pt        | c       | t         |         0 |         4 |         10 | {0,1,2,3,4,5,6,7,8,9}
+ pt1       | a       | f         |         0 |         4 |         -1 | 
+ pt1       | b       | f         |         0 |         3 |          4 | {v0,v1,v2,v3}
+ pt1       | c       | f         |         0 |         4 |         10 | {0,1,2,3,4,5,6,7,8,9}
+ pt2       | a       | f         |         0 |         4 |         -1 | 
+ pt2       | b       | f         |         0 |         3 |          4 | {v0,v1,v2,v3}
+ pt2       | c       | f         |         0 |         4 |         10 | {0,1,2,3,4,5,6,7,8,9}
+ pt3       | a       | t         |         0 |         4 |         -1 | 
+ pt3       | b       | t         |         0 |         3 |          4 | {v0,v1,v2,v3}
+ pt3       | c       | t         |         0 |         4 |         10 | {0,1,2,3,4,5,6,7,8,9}
+ pt3a      | a       | f         |         0 |         4 |         -1 | 
+ pt3a      | b       | f         |         0 |         3 |          4 | {v0,v2,v1,v3}
+ pt3a      | c       | f         |         0 |         4 |          3 | {0,1,2}
+ pt3b      | a       | f         |         0 |         4 |         -1 | 
+ pt3b      | b       | f         |         0 |         3 |          4 | {v1,v3,v0,v2}
+ pt3b      | c       | f         |         0 |         4 |          7 | {3,4,5,6,7,8,9}
+(18 rows)
+
+select * from r order by 1;
+ relname  | relkind | reltuples | pages 
+----------+---------+-----------+-------
+ grandkid | r       |        -1 |     0
+ kid      | r       |        -1 |     0
+ par      | r       |        -1 |     0
+ pt       | p       |      3000 |    -1
+ pt1      | r       |      1000 |     1
+ pt2      | r       |      1000 |     1
+ pt3      | p       |      1000 |    -1
+ pt3a     | r       |       300 |     1
+ pt3b     | r       |       700 |     1
+(9 rows)
+
+analyze par;
+ANALYZE
+select * from s where tablename in ('par', 'kid', 'grandkid') order by 1, 2, 3;
+ tablename | attname | inherited | null_frac | avg_width | n_distinct |        mcv         
+-----------+---------+-----------+-----------+-----------+------------+--------------------
+ grandkid  | x       | f         |         0 |         4 |         -1 | 
+ grandkid  | y       | f         |         0 |         9 |          1 | {grandkid}
+ grandkid  | z       | f         |         0 |         4 |         -1 | 
+ kid       | x       | f         |         0 |         4 |         -1 | 
+ kid       | x       | t         |         0 |         4 |         -1 | 
+ kid       | y       | f         |         0 |         4 |          1 | {kid}
+ kid       | y       | t         |         0 |         5 |          2 | {kid,grandkid}
+ kid       | z       | f         |         0 |         4 |         -1 | 
+ kid       | z       | t         |         0 |         4 |         -1 | 
+ par       | x       | f         |         0 |         4 |         -1 | 
+ par       | x       | t         |         0 |         4 |         -1 | 
+ par       | y       | f         |         0 |         4 |          1 | {par}
+ par       | y       | t         |         0 |         5 |          3 | {kid,grandkid,par}
+(13 rows)
+
+select * from r order by 1;
+ relname  | relkind | reltuples | pages 
+----------+---------+-----------+-------
+ grandkid | r       |       100 |     1
+ kid      | r       |       300 |     1
+ par      | r       |       100 |     1
+ pt       | p       |      3000 |    -1
+ pt1      | r       |      1000 |     1
+ pt2      | r       |      1000 |     1
+ pt3      | p       |      1000 |    -1
+ pt3a     | r       |       300 |     1
+ pt3b     | r       |       700 |     1
+(9 rows)
+
+-- only the rows of a plan
+create function est(q text) returns setof text language plpgsql as $$
+declare l text;
+begin
+  for l in execute 'explain ' || q loop
+    return next regexp_replace(l, 'cost=.* (rows=\d+) width=\d+', '\1');
+  end loop;
+end $$;
+CREATE FUNCTION
+create table one (a int, x int);
+CREATE TABLE
+insert into one select i, i from generate_series(1, 300) i;
+INSERT 0 300
+analyze one;
+ANALYZE
+select * from est('select * from pt join one using (a)');
+                      est                      
+-----------------------------------------------
+ Hash Join  (rows=300)
+   Hash Cond: (pt.a = one.a)
+   ->  Append  (rows=3000)
+         ->  Seq Scan on pt1 pt_1  (rows=1000)
+         ->  Seq Scan on pt2 pt_2  (rows=1000)
+         ->  Seq Scan on pt3a pt_3  (rows=300)
+         ->  Seq Scan on pt3b pt_4  (rows=700)
+   ->  Hash  (rows=300)
+         ->  Seq Scan on one  (rows=300)
+(9 rows)
+
+select * from est('select * from par join one using (x)');
+                        est                         
+----------------------------------------------------
+ Hash Join  (rows=300)
+   Hash Cond: (par.x = one.x)
+   ->  Append  (rows=500)
+         ->  Seq Scan on par par_1  (rows=100)
+         ->  Seq Scan on kid par_2  (rows=300)
+         ->  Seq Scan on grandkid par_3  (rows=100)
+   ->  Hash  (rows=300)
+         ->  Seq Scan on one  (rows=300)
+(8 rows)
+
+select * from est('select c, count(*) from pt group by c');
+                      est                      
+-----------------------------------------------
+ HashAggregate  (rows=10)
+   Group Key: pt.c
+   ->  Append  (rows=3000)
+         ->  Seq Scan on pt1 pt_1  (rows=1000)
+         ->  Seq Scan on pt2 pt_2  (rows=1000)
+         ->  Seq Scan on pt3a pt_3  (rows=300)
+         ->  Seq Scan on pt3b pt_4  (rows=700)
+(7 rows)
+
+select * from est('select b, c, count(*) from pt group by b, c');
+                      est                      
+-----------------------------------------------
+ HashAggregate  (rows=40)
+   Group Key: pt.b, pt.c
+   ->  Append  (rows=3000)
+         ->  Seq Scan on pt1 pt_1  (rows=1000)
+         ->  Seq Scan on pt2 pt_2  (rows=1000)
+         ->  Seq Scan on pt3a pt_3  (rows=300)
+         ->  Seq Scan on pt3b pt_4  (rows=700)
+(7 rows)
+
+select * from est('select * from pt where c = 3');
+                   est                   
+-----------------------------------------
+ Append  (rows=300)
+   ->  Seq Scan on pt1 pt_1  (rows=100)
+         Filter: (c = 3)
+   ->  Seq Scan on pt2 pt_2  (rows=100)
+         Filter: (c = 3)
+   ->  Seq Scan on pt3b pt_3  (rows=100)
+         Filter: (c = 3)
+(7 rows)
+
+select * from est('select y, count(*) from par group by y');
+                        est                         
+----------------------------------------------------
+ HashAggregate  (rows=3)
+   Group Key: par.y
+   ->  Append  (rows=500)
+         ->  Seq Scan on par par_1  (rows=100)
+         ->  Seq Scan on kid par_2  (rows=300)
+         ->  Seq Scan on grandkid par_3  (rows=100)
+(6 rows)
+
+-- one member is left: the statistics are still those of the tree
+select * from est('select * from pt join one using (a) where pt.a < 1000');
+                   est                   
+-----------------------------------------
+ Hash Join  (rows=300)
+   Hash Cond: (pt.a = one.a)
+   ->  Seq Scan on pt1 pt  (rows=1000)
+         Filter: (a < 1000)
+   ->  Hash  (rows=300)
+         ->  Seq Scan on one  (rows=300)
+(6 rows)
+
+-- the parent itself is not vacuumed, its tree is analyzed
+insert into pt select i, null, 77 from generate_series(0, 2999) i;
+INSERT 0 3000
+vacuum (analyze) pt;
+VACUUM
+select * from s where tablename = 'pt' order by 1, 2, 3;
+ tablename | attname | inherited | null_frac | avg_width | n_distinct |                   mcv                    
+-----------+---------+-----------+-----------+-----------+------------+------------------------------------------
+ pt        | a       | t         |         0 |         4 |       -0.5 | {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,1
+ pt        | b       | t         |       0.5 |         3 |          4 | {v0,v1,v2,v3}
+ pt        | c       | t         |         0 |         4 |         11 | {77,0,1,2,3,4,5,6,7,8,9}
+(3 rows)
+
+select * from r where relname like 'pt%' order by 1;
+ relname | relkind | reltuples | pages 
+---------+---------+-----------+-------
+ pt      | p       |      6000 |    -1
+ pt1     | r       |      2000 |     1
+ pt2     | r       |      2000 |     1
+ pt3     | p       |      2000 |    -1
+ pt3a    | r       |       300 |     1
+ pt3b    | r       |      1700 |     1
+(6 rows)
+
+-- its statistics stay if there are no rows any more
+truncate pt;
+TRUNCATE TABLE
+analyze pt;
+ANALYZE
+select * from s where tablename = 'pt' order by 1, 2, 3;
+ tablename | attname | inherited | null_frac | avg_width | n_distinct |                   mcv                    
+-----------+---------+-----------+-----------+-----------+------------+------------------------------------------
+ pt        | a       | t         |         0 |         4 |       -0.5 | {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,1
+ pt        | b       | t         |       0.5 |         3 |          4 | {v0,v1,v2,v3}
+ pt        | c       | t         |         0 |         4 |         11 | {77,0,1,2,3,4,5,6,7,8,9}
+(3 rows)
+
+select * from r where relname like 'pt%' order by 1;
+ relname | relkind | reltuples | pages 
+---------+---------+-----------+-------
+ pt      | p       |         0 |    -1
+ pt1     | r       |         0 |     0
+ pt2     | r       |         0 |     0
+ pt3     | p       |         0 |    -1
+ pt3a    | r       |         0 |     0
+ pt3b    | r       |         0 |     0
+(6 rows)
+
+-- a parent without children
+create table lone (a int) partition by list (a);
+CREATE TABLE
+analyze lone;
+ANALYZE
+analyze verbose lone;
+ANALYZE
+alter table one alter a set (n_distinct = 5, n_distinct_inherited = 7);
+ALTER TABLE
+create table onekid () inherits (one);
+CREATE TABLE
+analyze one;
+ANALYZE
+select * from s where tablename like 'one%' order by 1, 2, 3;
+ tablename | attname | inherited | null_frac | avg_width | n_distinct | mcv 
+-----------+---------+-----------+-----------+-----------+------------+-----
+ one       | a       | f         |         0 |         4 |          5 | 
+ one       | a       | t         |         0 |         4 |          7 | 
+ one       | x       | f         |         0 |         4 |         -1 | 
+ one       | x       | t         |         0 |         4 |         -1 | 
+(4 rows)
+
+-- a join of partitions is estimated with their statistics
+create table j1 (a int, b int) partition by range (a);
+CREATE TABLE
+create table j1a partition of j1 for values from (0) to (250);
+CREATE TABLE
+create table j1b partition of j1 for values from (250) to (600);
+CREATE TABLE
+create table j2 (a int, b int) partition by range (b);
+CREATE TABLE
+create table j2a partition of j2 for values from (0) to (250);
+CREATE TABLE
+create table j2b partition of j2 for values from (250) to (600);
+CREATE TABLE
+insert into j1 select i, i % 25 from generate_series(0, 599, 2) i;
+INSERT 0 300
+insert into j2 select i % 25, i from generate_series(0, 599, 3) i;
+INSERT 0 200
+analyze j1, j2;
+ANALYZE
+set enable_partitionwise_join = on;
+SET
+select * from est('select * from j1 join j2 on j1.a = j2.b where j1.b = 0');
+                       est                        
+--------------------------------------------------
+ Append  (rows=8)
+   ->  Hash Join  (rows=3)
+         Hash Cond: (j2_1.b = j1_1.a)
+         ->  Seq Scan on j2a j2_1  (rows=84)
+         ->  Hash  (rows=5)
+               ->  Seq Scan on j1a j1_1  (rows=5)
+                     Filter: (b = 0)
+   ->  Hash Join  (rows=5)
+         Hash Cond: (j2_2.b = j1_2.a)
+         ->  Seq Scan on j2b j2_2  (rows=116)
+         ->  Hash  (rows=7)
+               ->  Seq Scan on j1b j1_2  (rows=7)
+                     Filter: (b = 0)
+(13 rows)
+
+select * from est('select * from j2 where a = b');
+                 est                  
+--------------------------------------
+ Append  (rows=2)
+   ->  Seq Scan on j2a j2_1  (rows=1)
+         Filter: (a = b)
+   ->  Seq Scan on j2b j2_2  (rows=1)
+         Filter: (a = b)
+(5 rows)
+

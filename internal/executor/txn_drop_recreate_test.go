@@ -146,10 +146,7 @@ func TestTxnDropRecreate_RollbackAfterNoCommit(t *testing.T) {
 
 // TestTxnDropRecreate_CommitLandmine is acceptance criterion 2: a
 // same-transaction DROP + recreate that COMMITs. The replacement table must
-// survive with its NEW shape. Without piece 3a (cancelling the matching
-// pending drop), ApplyPendingTableDrops deletes the freshly created
-// replacement by name at COMMIT — a silent data-loss bug write_parallel.sql
-// itself can never catch, since it always ends in ROLLBACK.
+// survive with its NEW shape; write_parallel.sql always ends in ROLLBACK.
 func TestTxnDropRecreate_CommitLandmine(t *testing.T) {
 	ctx, cat, _, cleanup := newTxnDropRecreateFixture(t)
 	defer cleanup()
