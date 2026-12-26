@@ -224,9 +224,13 @@ func (c *Cluster) initDataDir() error {
 		args = append(args, "--no-sync")
 	}
 	args = append(args, c.initArgs...)
+	c.compile()
 	res, err := c.runGoopg(args...)
 	if err != nil {
 		return err
+	}
+	if res.TimedOut {
+		return fmt.Errorf("init did not finish in %s: %s", res.Duration.Round(time.Second), strings.TrimSpace(res.Stderr))
 	}
 	if res.ExitCode != 0 {
 		// The exit status tells a kill (cgroup cap, signal) from an init
@@ -946,6 +950,18 @@ func (c *Cluster) WaitForLogContains(needle string, timeout time.Duration) error
 // TruncateLog emulates pg_ctl logrotate for a single-file log target.
 func (c *Cluster) TruncateLog() error {
 	return os.WriteFile(c.logPath, nil, 0o644)
+}
+
+var compileOnce sync.Once
+
+// compile lets "go run" compile goopg before the first command that has a time
+// limit: with an empty build cache, or on a busy host, that takes longer than the
+// command may. An error is left to that command, which reports it.
+func (c *Cluster) compile() {
+	if len(c.goopgCommand) < 2 || c.goopgCommand[0] != "go" || c.goopgCommand[1] != "run" {
+		return
+	}
+	compileOnce.Do(func() { _, _ = c.runGoopgTimeout(15*time.Minute, "version") })
 }
 
 func (c *Cluster) runGoopg(args ...string) (util.CommandResult, error) {
