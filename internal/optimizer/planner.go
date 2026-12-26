@@ -234,7 +234,10 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	if outermost && !st.schemaOnly { // before anything rewrites the statement
 		sp := searchPathOf(cat)
 		if sp == nil || !sp.Resolved {
-			schemas = parser.SchemaRefs(stmt)
+			var locks bool
+			if schemas, locks = parser.SchemaRefsAndLocks(stmt); !locks {
+				st.unlocked = stmt
+			}
 		}
 		if sp != nil && sp.Usage != nil {
 			defer func(was func(string) bool) { sp.Written = was }(sp.Written)
@@ -364,7 +367,7 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 		// The one shape that keeps the flag, unless it locks rows on any level
 		// (max_parallel_hazard_walker: rowMarks) or has a WITH that changes data
 		// (standard_planner). A Gather would also lose the ctid that LockRows needs.
-		if selectTreeHasLocking(s) || hasModifyingCTE(s.With) {
+		if st.unlocked != stmt && selectTreeHasLocking(s) || hasModifyingCTE(s.With) {
 			plannerSet.ParallelStatementOK, plannerSet.MaxParallelWorkersPerGather = false, 0
 		}
 	case *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt, *parser.MergeStmt:
@@ -514,6 +517,11 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 }
 
 // isPlainPlan says that n reads one table, without sublinks.
+func indexesHaveSublinks(bitmap Node) bool {
+	kids, _ := planChildNodes(bitmap)
+	return slices.ContainsFunc(kids, func(n Node) bool { return len(NodeSublinks(n)) > 0 || indexesHaveSublinks(n) })
+}
+
 func isPlainPlan(n Node) bool {
 	for {
 		if len(NodeSublinks(n)) > 0 {
@@ -547,6 +555,8 @@ func isPlainPlan(n Node) bool {
 			n = x.Child
 		case *SeqScan, *IndexScan, *IndexOnlyScan, *TidScan:
 			return true
+		case *BitmapHeapScan:
+			return !indexesHaveSublinks(x)
 		default:
 			return false
 		}
@@ -722,9 +732,9 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 	case *parser.BeginStmt:
 		return &Transaction{pos: s.Pos(), Verb: TxBegin, IsolationLevel: s.IsolationLevel, ReadOnly: s.ReadOnly, ReadWrite: s.ReadWrite, Deferrable: s.Deferrable}, nil
 	case *parser.CommitStmt:
-		return &Transaction{pos: s.Pos(), Verb: TxCommit}, nil
+		return &Transaction{pos: s.Pos(), Verb: TxCommit, Chain: s.Chain}, nil
 	case *parser.RollbackStmt:
-		return &Transaction{pos: s.Pos(), Verb: TxRollback}, nil
+		return &Transaction{pos: s.Pos(), Verb: TxRollback, Chain: s.Chain}, nil
 	case *parser.SavepointStmt:
 		return &Transaction{pos: s.Pos(), Verb: TxSavepoint, Name: s.Name}, nil
 	case *parser.ReleaseSavepointStmt:
@@ -1088,6 +1098,9 @@ type rangeBinding struct {
 	// base, if set, is the table that table shows under other names. Plans use
 	// the names of base.
 	base *catalog.Table
+	// rowNames is the view under column aliases, whose plan has the aliases: they do not
+	// rename the fields of its rows.
+	rowNames *catalog.Table
 	// star, if set, lists the columns of `*` and of the whole row, which are
 	// in another order than table's.
 	star []int
@@ -1130,6 +1143,7 @@ type rangeBinding struct {
 	joined      *joinedBindings // of the first binding of a FROM item
 	usingAs     []usingAlias    // the aliases that joins from here on give to USING
 	usingReads  []usingRead     // of all joins of a FROM item, at its first binding
+	item        Node            // the plan of an item that is no table (storedColumn)
 	// sourceIdx is a per-FROM-clause monotonic identifier
 	// (M0071-0009) propagated into SchemaColumn.SourceTableIdx
 	// for every column produced by this binding. Distinct values
@@ -4853,19 +4867,24 @@ func rebaseExprRefsSeen(e Expr, remap []int, seen *rebased) {
 		}
 		return
 	}
-	slots, _ := exprChildSlots(e)
+	var buf [4]exprSlot
+	slots, _ := exprChildSlots(buf[:0], e)
 	for _, s := range slots {
 		if s.kind == slotSameScope && s.expr != nil {
 			rebaseExprRefsSeen(*s.expr, remap, seen)
 		}
-		if s.kind == slotInnerPlan && s.plan != nil && *s.plan != nil && !seen.plans[s.plan] {
+		plan := s.plan
+		if s.kind == slotSubqRow && s.row != nil && *s.row != nil {
+			plan = &(*s.row).Plan // which the columns of the assignment share
+		}
+		if plan != nil && *plan != nil && !seen.plans[plan] {
 			// The references of a sublink that has no parameters yet.
-			seen.plans[s.plan] = true
-			inner, ok := rebaseLateralRefs(*s.plan, remap)
+			seen.plans[plan] = true
+			inner, ok := rebaseLateralRefs(*plan, remap)
 			if !ok {
 				seen.failed = true
 			}
-			*s.plan = inner
+			*plan = inner
 		}
 	}
 }
@@ -5932,7 +5951,7 @@ func partitionedBetween(im *catalog.InMemory, tbl, leaf *catalog.Table) (chain [
 	return chain
 }
 
-func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, rangeBinding, error) {
+func planRangeItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, rangeBinding, error) {
 	// A-01(ii): consume one RTID for this RTE up front (F6 — every RTE
 	// counts, including VALUES / table-function / subquery / view
 	// entries, even though only the §4 minimal-set scans below stamp it;
@@ -6182,6 +6201,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		restoreOwner()
 		if err != nil {
 			return nil, rangeBinding{}, err
+		}
+		if len(rv.Columns) > 0 {
+			vb.rowNames = tbl
 		}
 		// PostgreSQL runs a view's underlying-table reads as the view owner
 		// (security-definer-like), not the querying role, unless the view
@@ -8076,7 +8098,8 @@ func findFirstNestedSRFWith(e Expr, isSRF func(*FuncCall) bool) *FuncCall {
 	if fc, ok := e.(*FuncCall); ok && isSRF(fc) {
 		return fc
 	}
-	slots, _ := exprChildSlots(e)
+	var buf [4]exprSlot
+	slots, _ := exprChildSlots(buf[:0], e)
 	for _, sl := range slots {
 		if sl.kind == slotSameScope && *sl.expr != nil {
 			if f := findFirstNestedSRFWith(*sl.expr, isSRF); f != nil {
@@ -8093,14 +8116,15 @@ func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
 	if e == target {
 		return repl
 	}
-	if slots, ok := exprChildSlots(e); !ok || len(slots) == 0 {
+	if slots, ok := exprChildSlots(nil, e); !ok || len(slots) == 0 {
 		return e
 	}
 	out, ok := shallowCloneExpr(e)
 	if !ok {
 		return e
 	}
-	slots, _ := exprChildSlots(out)
+	var buf [4]exprSlot
+	slots, _ := exprChildSlots(buf[:0], out)
 	for _, sl := range slots {
 		if sl.kind == slotSameScope && *sl.expr != nil {
 			*sl.expr = replaceExprNode(*sl.expr, target, repl)
@@ -17008,6 +17032,8 @@ func (b *rangeBinding) wholeRow(pos int, ctx *resolveContext, level int) (Expr, 
 		if b.base != nil {
 			row.Aliases = append(row.Aliases, c.Name)
 			name = b.base.Columns[i].Name // a composite type keeps its names
+		} else if b.rowNames != nil {
+			name = b.rowNames.Columns[i].Name
 		}
 		row.FieldNames = append(row.FieldNames, name)
 	}
@@ -17292,7 +17318,11 @@ func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	if called || callsRoutine(t.Expr) { // e may be its body
 		return cmp.Or(parser.FigureIndexColname(t.Expr), "?column?"), exprType(e)
 	}
-	switch t.Expr.(type) {
+	switch x := t.Expr.(type) {
+	case *parser.FuncCall: // a user's function with the name of a built-in one: e can be its body
+		if _, same := e.(*FuncCall); !same && x.Operator == nil && x.Name.Name != "" {
+			return parser.FigureIndexColname(t.Expr), exprType(e)
+		}
 	case *parser.ParamRef: // e is its value in a custom plan
 		return "?column?", exprType(e)
 	case *parser.CaseExpr, *parser.CollateExpr:
@@ -19626,7 +19656,8 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 		return nil, err
 	}
 	ps := parent.settings
-	ps.existsSublinkBody = true
+	ps.existsSublinkBody = readsPlannedCTE(sub, parent.cat)
+	ps.TupleFraction = 1 // make_subplan: just like a LIMIT 1
 	draft := false
 	if st := planStateOf(parent.cat); st != nil && st.draft == nil && slices.Contains(parent.draftExists, x) {
 		st.draft = &draft
@@ -19679,7 +19710,8 @@ func (ctx *resolveContext) planDraftsAgain(pred Expr) error {
 			continue
 		}
 		ps := ctx.settings
-		ps.existsSublinkBody = true
+		ps.existsSublinkBody = readsPlannedCTE(ex.Subquery, ctx.cat)
+		ps.TupleFraction = 1 // make_subplan: just like a LIMIT 1
 		inner, err := planSelectWithParent(ex.Subquery, ctx.cat, ctx, ps, rtableScopeFrom(ctx))
 		if err != nil {
 			return err
@@ -20466,13 +20498,8 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			l, r = coerceArrayLiterals(moneyConcatOperand(l), moneyConcatOperand(r))
 		}
 		l, r = coerceArithmeticOperands(x.Op, l, r)
-		node := &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}
-		switch x.Op {
-		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod,
-			parser.OpBitAnd, parser.OpBitOr, parser.OpBitXor, parser.OpBitShiftLeft, parser.OpBitShiftRight:
-			// Set ResultType for overflow checking in the executor. M0097-0003.
-			node.ResultType = exprType(node).Name
-		}
+		node := NewArithmetic(x.Op, l, r)
+		node.pos = x.Pos()
 		return node, nil
 	case *parser.UnaryOp:
 		op, err := resolveExpr(x.Operand, ctx)

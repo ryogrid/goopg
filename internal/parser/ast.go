@@ -62,8 +62,6 @@ func (s *BeginStmt) Pos() int  { return s.pos }
 func (s *BeginStmt) stmtNode() {}
 
 // SetTransactionStmt — `SET [LOCAL] TRANSACTION transaction_mode ...`.
-// ISOLATION LEVEL and READ ONLY / READ WRITE reach the AST; DEFERRABLE is
-// accepted syntactically but ignored.  M0096-0002, M0149-0009a.
 type SetTransactionStmt struct {
 	pos            int
 	IsolationLevel string // "" = not specified; set isolation level on session
@@ -72,19 +70,28 @@ type SetTransactionStmt struct {
 	// wins); neither when the statement names no access mode. M0149-0009a.
 	ReadOnly  bool
 	ReadWrite bool
+	// Deferrable / NotDeferrable: likewise.
+	Deferrable    bool
+	NotDeferrable bool
 }
 
 func (s *SetTransactionStmt) Pos() int  { return s.pos }
 func (s *SetTransactionStmt) stmtNode() {}
 
-// CommitStmt — `COMMIT [WORK | TRANSACTION]`. Aliased by `END`.
-type CommitStmt struct{ pos int }
+// CommitStmt — `COMMIT [WORK | TRANSACTION] [AND [NO] CHAIN]`. Aliased by `END`.
+type CommitStmt struct {
+	pos   int
+	Chain bool
+}
 
 func (s *CommitStmt) Pos() int  { return s.pos }
 func (s *CommitStmt) stmtNode() {}
 
-// RollbackStmt — `ROLLBACK [WORK | TRANSACTION]`. Aliased by `ABORT`.
-type RollbackStmt struct{ pos int }
+// RollbackStmt — `ROLLBACK [WORK | TRANSACTION] [AND [NO] CHAIN]`. Aliased by `ABORT`.
+type RollbackStmt struct {
+	pos   int
+	Chain bool
+}
 
 func (s *RollbackStmt) Pos() int  { return s.pos }
 func (s *RollbackStmt) stmtNode() {}

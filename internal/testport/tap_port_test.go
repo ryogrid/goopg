@@ -70,6 +70,9 @@ func mustInitStart(t *testing.T, c *cluster.Cluster) {
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
+	// For a test that forgets Stop: its server would run on without its data directory.
+	// After Stop this does nothing.
+	t.Cleanup(func() { _ = c.Kill() })
 }
 
 func repoRoot(t *testing.T) string {

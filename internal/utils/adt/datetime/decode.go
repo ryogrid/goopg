@@ -86,14 +86,15 @@ const (
 )
 
 // Decoded is the result of DecodeDateTime. Year is astronomical, so 1 BC is 0.
-// UsedSession reports that the value depends on session settings (time zone or
-// DateStyle), so it must not be cached with the statement.
+// UsedSession reports that the fields depend on session settings (time zone or
+// DateStyle), so they must not be cached with the statement. UsedZone reports that
+// TZWest is the session zone's because the text has none.
 type Decoded struct {
 	Type                            DecodeType
 	Year, Mon, Mday, Hour, Min, Sec int
 	Usec                            int
 	TZWest                          int
-	UsedSession                     bool
+	UsedSession, UsedZone           bool
 }
 
 // Wall is the fields as a UTC-tagged time. Hour 24 and second 60 carry over, as
@@ -1172,7 +1173,7 @@ func (x *decoder) run(fields []dateField) (Decoded, error) {
 		if fmask&dtkM(tokDTZMod) != 0 {
 			return *d, ErrBadFormat
 		}
-		d.UsedSession = true
+		d.UsedZone = true
 		d.TZWest = x.westOffsetOf(x.location())
 	}
 	return *d, nil

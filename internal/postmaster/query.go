@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/parser"
@@ -109,6 +110,7 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 			if _, err := s.cfg.TxnMgr.SnapshotFor(connTx.Tx()); err != nil {
 				return s.writeQueryError(w, errcodes.SystemError, err.Error())
 			}
+			connTx.Session().NoteSnapshot()
 		}
 		return s.respondSelectOne(w)
 	}
@@ -746,9 +748,9 @@ func extractCString(buf []byte) (string, error) {
 	return "", errors.New("missing NUL terminator")
 }
 
-// isTransactionReadOnlyGUCStmt reports a SHOW or SET [SESSION | LOCAL] of
-// transaction_read_only, or a SHOW of transaction_isolation (upper-cased
-// statement text): both read live transaction state only the executor has. A SET of
+// isTransactionReadOnlyGUCStmt reports a SHOW, SET [SESSION | LOCAL] or RESET of a
+// parameter that is a characteristic of the transaction (upper-cased
+// statement text): only the executor has its state. A SET of
 // default_text_search_config looks into the catalog.
 // M0149-0009a, M0095-0004i12.
 func isTransactionReadOnlyGUCStmt(upper string) bool {
@@ -762,12 +764,14 @@ func isTransactionReadOnlyGUCStmt(upper string) bool {
 		// SHOW TRANSACTION ISOLATION LEVEL (gram.y VariableShowStmt).
 		// M0095-0004i12.
 		switch strings.Trim(f[1], `"`) {
-		case "TRANSACTION_READ_ONLY", "TRANSACTION_ISOLATION":
+		case "TRANSACTION_READ_ONLY", "TRANSACTION_ISOLATION", "TRANSACTION_DEFERRABLE":
 			return true
 		case "TRANSACTION":
 			return len(f) >= 4 && f[2] == "ISOLATION" && f[3] == "LEVEL"
 		}
 		return false
+	case "RESET":
+		return executor.IsXactSetting(strings.Trim(f[1], `"`))
 	case "SET":
 		i := 1
 		if f[1] == "SESSION" || f[1] == "LOCAL" {
@@ -777,7 +781,7 @@ func isTransactionReadOnlyGUCStmt(upper string) bool {
 			return false
 		}
 		switch strings.Trim(f[i], `"`) {
-		case "TRANSACTION_READ_ONLY", "DEFAULT_TEXT_SEARCH_CONFIG":
+		case "TRANSACTION_READ_ONLY", "TRANSACTION_ISOLATION", "TRANSACTION_DEFERRABLE", "DEFAULT_TEXT_SEARCH_CONFIG":
 			return true
 		}
 		return false

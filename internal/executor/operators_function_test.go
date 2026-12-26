@@ -126,20 +126,20 @@ func TestExecCreateFunctionDuplicateRejected(t *testing.T) {
 func TestExecCreateOrReplaceFunctionUpdatesBody(t *testing.T) {
 	cat := catalog.NewInMemory()
 	if err := runRoutineDDL(t,
-		`CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ v1 $$`, cat); err != nil {
+		`CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ begin return 1; end $$`, cat); err != nil {
 		t.Fatal(err)
 	}
 	v1, _ := cat.Routines().Lookup(parser.ObjectName{Name: "f"}, nil)
 	if err := runRoutineDDL(t,
-		`CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ v2 $$`, cat); err != nil {
+		`CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ begin return 2; end $$`, cat); err != nil {
 		t.Fatal(err)
 	}
 	v2, _ := cat.Routines().Lookup(parser.ObjectName{Name: "f"}, nil)
 	if v2.OID != v1.OID {
 		t.Errorf("OID changed across OR REPLACE: %d -> %d", v1.OID, v2.OID)
 	}
-	if !strings.Contains(v2.Body, "v2") {
-		t.Errorf("Body = %q, want v2", v2.Body)
+	if !strings.Contains(v2.Body, "return 2") {
+		t.Errorf("Body = %q, want return 2", v2.Body)
 	}
 }
 

@@ -1,0 +1,208 @@
+-- Rows of records and composite types as arguments and results of functions
+create type two4 as (f1 int4, f2 int4);
+CREATE TYPE
+create type nest as (a int, b two4);
+CREATE TYPE
+do $$ declare d nest; r record; begin d := row(1, row(2,3)); raise notice '% %', (d).b.f2, (d.b).f2; select d as x, 1 as y into r; raise notice '%', (r.x).b; raise notice '%', (r.x).b.f1; raise notice '%', r.x.a; end $$;
+NOTICE:  3 3
+NOTICE:  (2,3)
+NOTICE:  2
+ERROR:  missing FROM-clause entry for table "x"
+LINE 1: r.x.a
+        ^
+QUERY:  r.x.a
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+create function getf1(x record) returns int language plpgsql as $$ begin return x.f1; end $$;
+CREATE FUNCTION
+select getf1(1);
+ERROR:  function getf1(integer) does not exist
+LINE 1: select getf1(1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+select getf1(row(1,2)), getf1(row(3,4)::two4), getf1(t) from (values (7,8)) t(f1,f2);
+ getf1 | getf1 | getf1 
+-------+-------+-------
+     1 |     3 |     7
+(1 row)
+
+create table tt4(f1 int, f2 text); insert into tt4 values (5,'x');
+CREATE TABLE
+INSERT 0 1
+select getf1(tt4) from tt4;
+ getf1 
+-------
+     5
+(1 row)
+
+create function getf2(record) returns int language plpgsql as $$ begin return $1.f2; end $$;
+CREATE FUNCTION
+select getf2(row(1,2)); select getf2(row(1,2)::two4);
+ERROR:  could not identify column "f2" in record data type
+LINE 1: $1.f2
+        ^
+QUERY:  $1.f2
+CONTEXT:  PL/pgSQL function getf2(record) line 1 at RETURN
+ getf2 
+-------
+     2
+(1 row)
+
+create function ret4(int) returns two4 language plpgsql as $$ declare r record; begin
+ case $1 when 1 then return row(1,2); when 2 then return row(1,2::int8); when 3 then return row(1); when 4 then select 1 as a, 2 as b into r; return r; when 5 then select 1 as a, 2.5 as b into r; return r; when 6 then return null; when 7 then return row(1,2)::two4; when 8 then return ret4(1); when 9 then return (select row(1,2)); when 10 then return 5; when 11 then return row('1', 2); when 12 then return r; else return '(1,2)'; end case; end $$;
+CREATE FUNCTION
+select ret4(1); select ret4(2); select ret4(3); select ret4(4); select ret4(5); select ret4(6); select ret4(7); select ret4(8); select ret4(9); select ret4(10); select ret4(11); select ret4(12); select ret4(13);
+ ret4  
+-------
+ (1,2)
+(1 row)
+
+ERROR:  returned record type does not match expected record type
+DETAIL:  Returned type bigint does not match expected type integer in column "f2" (position 2).
+CONTEXT:  PL/pgSQL function ret4(integer) while casting return value to function's return type
+ERROR:  returned record type does not match expected record type
+DETAIL:  Number of returned columns (1) does not match expected column count (2).
+CONTEXT:  PL/pgSQL function ret4(integer) while casting return value to function's return type
+ ret4  
+-------
+ (1,2)
+(1 row)
+
+ERROR:  returned record type does not match expected record type
+DETAIL:  Returned type numeric does not match expected type integer in column "f2" (position 2).
+CONTEXT:  PL/pgSQL function ret4(integer) while casting return value to function's return type
+ ret4 
+------
+ 
+(1 row)
+
+ ret4  
+-------
+ (1,2)
+(1 row)
+
+ ret4  
+-------
+ (1,2)
+(1 row)
+
+ ret4  
+-------
+ (1,2)
+(1 row)
+
+ERROR:  cannot return non-composite value from function returning composite type
+CONTEXT:  PL/pgSQL function ret4(integer) line 2 at RETURN
+ERROR:  returned record type does not match expected record type
+DETAIL:  Returned type unknown does not match expected type integer in column "f1" (position 1).
+CONTEXT:  PL/pgSQL function ret4(integer) while casting return value to function's return type
+ ret4 
+------
+ 
+(1 row)
+
+ERROR:  cannot return non-composite value from function returning composite type
+CONTEXT:  PL/pgSQL function ret4(integer) line 2 at RETURN
+create function rs4(int) returns setof two4 language plpgsql as $$ declare r record; v two4; t tt4; begin
+ case $1 when 1 then return next row(1,2); when 2 then return next row(1,2::int8); when 3 then return next v; when 4 then return next r; when 5 then return next t; when 6 then return next null; when 7 then return next 4; else for r in select 1, 2 loop return next r; end loop; end case; end $$;
+CREATE FUNCTION
+select rs4(1); select rs4(2); select rs4(3); select rs4(4); select rs4(5); select rs4(6); select rs4(7); select rs4(8);
+  rs4  
+-------
+ (1,2)
+(1 row)
+
+ERROR:  returned record type does not match expected record type
+DETAIL:  Returned type bigint does not match expected type integer in column "f2" (position 2).
+CONTEXT:  PL/pgSQL function rs4(integer) line 2 at RETURN NEXT
+ rs4 
+-----
+ (,)
+(1 row)
+
+ERROR:  record "r" is not assigned yet
+DETAIL:  The tuple structure of a not-yet-assigned record is indeterminate.
+CONTEXT:  PL/pgSQL function rs4(integer) line 2 at RETURN NEXT
+ERROR:  wrong record type supplied in RETURN NEXT
+DETAIL:  Returned type text does not match expected type integer in column "f2" (position 2).
+CONTEXT:  PL/pgSQL function rs4(integer) line 2 at RETURN NEXT
+ rs4 
+-----
+ (,)
+(1 row)
+
+ERROR:  cannot return non-composite value from function returning composite type
+CONTEXT:  PL/pgSQL function rs4(integer) line 2 at RETURN NEXT
+  rs4  
+-------
+ (1,2)
+(1 row)
+
+create function rt4(int) returns tt4 language plpgsql as $$ declare r tt4; begin select * into r from tt4 limit 1; if $1 = 1 then return r; end if; return row(1,'b'::text); end $$;
+CREATE FUNCTION
+select rt4(1), rt4(2); alter table tt4 drop column f1; select rt4(1); select rt4(2);
+  rt4  |  rt4  
+-------+-------
+ (5,x) | (1,b)
+(1 row)
+
+ALTER TABLE
+ rt4 
+-----
+ (x)
+(1 row)
+
+ERROR:  returned record type does not match expected record type
+DETAIL:  Returned type integer does not match expected type text in column "f2" (position 1).
+CONTEXT:  PL/pgSQL function rt4(integer) while casting return value to function's return type
+do $$ declare r record; x record; begin r := ret4(1); raise notice '% %', r, r.f2; r := (select t from (select 1 as q) t); raise notice '%', r; end $$;
+NOTICE:  (1,2) 2
+NOTICE:  (1)
+DO
+drop function getf1, getf2, ret4, rs4, rt4; drop table tt4; drop type nest, two4;
+DROP FUNCTION
+DROP TABLE
+DROP TYPE
+create function getf1(x record) returns int language plpgsql as $$ begin return x.f1; end $$;
+CREATE FUNCTION
+select getf1(row(1,2));
+ getf1 
+-------
+     1
+(1 row)
+
+select getf1(1);
+ERROR:  function getf1(integer) does not exist
+LINE 1: select getf1(1);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+drop function getf1;
+DROP FUNCTION
+create type two4 as (f1 int4, f2 int4);
+CREATE TYPE
+create type nest as (a int, b two4);
+CREATE TYPE
+do $$ declare d nest; begin d := row(1, row(2,3)); raise notice '%', (d).b.f2; end $$;
+NOTICE:  3
+DO
+do $$ declare d nest; begin d := row(1, row(2,3)); raise notice '%', (d.b).f2; end $$;
+NOTICE:  3
+DO
+do $$ declare d nest; begin d := row(1, row(2,3)); raise notice '%', d.b; end $$;
+NOTICE:  (2,3)
+DO
+do $$ declare d nest; begin d.b := row(2,3); raise notice '%', (d.b).f1; end $$;
+NOTICE:  2
+DO
+do $$ declare d nest; begin d.b.f1 := 7; raise notice '%', (d.b).f1; raise notice '%', (d.b).f1 + 1; raise notice '%', (d.b) = row(7,null)::two4; end $$;
+NOTICE:  7
+NOTICE:  8
+NOTICE:  t
+DO
+do $$ declare d nest; begin raise notice '%', (d.b).f1; end $$;
+NOTICE:  <NULL>
+DO
+do $$ declare r record; begin select row(1,2)::two4 as x, 1 as y into r; raise notice '%', (r.x).f2; end $$;
+NOTICE:  2
+DO
+drop type nest, two4;
+DROP TYPE

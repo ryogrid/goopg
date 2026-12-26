@@ -187,6 +187,7 @@ func (o *gatherMergeOp) WorkersLaunched() int { return o.launched }
 // run closed the channels of the first.
 func (o *gatherMergeOp) reset() {
 	if o.group == nil {
+		o.closed = false // by a Close without an Open
 		return
 	}
 	_ = o.Close()

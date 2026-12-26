@@ -282,7 +282,8 @@ func (r *planRewriter) expr(e Expr, depth int) Expr {
 			done, ch = r.sublink(n, depth)
 			changed = changed || ch
 		}
-		slots, _ := exprChildSlots(n)
+		var buf [4]exprSlot
+		slots, _ := exprChildSlots(buf[:0], n)
 		for _, s := range slots {
 			if done {
 				break

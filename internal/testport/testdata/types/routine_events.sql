@@ -184,5 +184,6 @@ create function f(int) returns int language plpgsql as $$ begin perform nextval(
 do $$ declare x int; begin select f(g) into x from generate_series(1,5) g; raise notice '% %', x, currval('q'); x := (select f(g) from generate_series(11,15) g limit 1); raise notice '% %', x, currval('q'); end $$;
 create function s() returns int language sql as $$ select f(g) from generate_series(21,25) g $$;
 select s(), currval('q');
+do $$ declare c cursor for select f(g) from generate_series(31,35) g; r record; begin open c; fetch c into r; raise notice '% %', r, currval('q'); end $$;
 select count(*) from du;
 drop table du; drop sequence q; drop function f, s;

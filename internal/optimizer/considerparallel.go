@@ -527,7 +527,7 @@ func isParallelSafeExpr(e Expr, cat catalog.Catalog) bool {
 			// A multi-assignment row subquery stays restricted: only the
 			// plain SubPlan forms are judged by their plan (OnScope below).
 			if safe {
-				if slots, ok := exprChildSlots(x); ok {
+				if slots, ok := exprChildSlots(nil, x); ok {
 					for _, sl := range slots {
 						if sl.kind == slotSubqRow {
 							safe = false

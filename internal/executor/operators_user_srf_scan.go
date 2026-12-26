@@ -14,9 +14,9 @@ type userSrfScanOp struct {
 	plan      *optimizer.UserSrfScan
 	ctx       *Context
 	outerSlot SlotView
-	rows      []Datum
-	records   []Row // a C function's result, in place of rows
-	idx       int
+	rows      materialBuffer
+	records   bool // the rows of rows have the columns of the output
+	n, idx    int
 }
 
 func newUserSrfScanOp(p *optimizer.UserSrfScan) *userSrfScanOp {
@@ -47,45 +47,49 @@ func (o *userSrfScanOp) Open(ctx *Context) error {
 		}
 		args[i] = d
 	}
-	o.rows, o.records, o.idx = nil, nil, 0
-	if o.plan.RecordColumns != nil {
-		var err error
-		o.records, err = callRecordFunction(ctx, r, args, o.plan.RecordColumns, o.plan.Pos())
-		return err
-	}
-	if r.Language == "c" {
-		var err error
-		o.records, err = evalCFunctionSetof(r, args, ctx)
-		return err
-	}
-	var rows []Datum
+	o.rows.refill(ctx)
+	o.records, o.n, o.idx = o.plan.RecordColumns != nil || r.Language == "c", 0, 0
 	var err error
-	if r.Language == "plpgsql" {
-		rows, err = evalPLpgSQLFunctionSetof(r, args, ctx, o.plan.Pos())
-	} else {
-		rows, err = evalSQLFunctionSetof(r, args, ctx, o.plan.Pos())
-	}
-	if err != nil {
+	switch {
+	case o.plan.RecordColumns != nil:
+		o.n, err = callRecordFunction(ctx, r, args, o.plan.RecordColumns, o.plan.Pos(), &o.rows.tupleStore)
 		return err
+	case r.Language == "c":
+		var rows []Row
+		rows, err = evalCFunctionSetof(r, args, ctx)
+		for _, row := range rows {
+			if err == nil {
+				err = o.rows.append(row)
+			}
+		}
+	case r.Language == "plpgsql":
+		err = evalPLpgSQLFunctionSetof(r, args, ctx, o.plan.Pos(), &o.rows.tupleStore)
+	default:
+		err = evalSQLFunctionSetof(r, args, ctx, o.plan.Pos(), &o.rows.tupleStore)
 	}
-	o.rows = rows
-	o.idx = 0
+	o.n = o.rows.count
+	return err
+}
+
+func (o *userSrfScanOp) Close() error {
+	o.rows.close()
 	return nil
 }
 
-func (o *userSrfScanOp) Close() error { return nil }
-
 func (o *userSrfScanOp) Next() (TupleSlot, error) {
-	if o.idx < len(o.records) {
-		o.idx++
-		return asSlot(o.Schema(), o.records[o.idx-1]), nil
-	}
-	if o.idx >= len(o.rows) {
+	if o.idx >= o.n {
 		return nil, EOF
 	}
-	d := o.rows[o.idx]
+	stored, err := o.rows.rowAt(o.idx)
+	if err != nil {
+		return nil, err
+	}
 	o.idx++
 	sch := o.Schema()
+	if o.records {
+		return asSlot(sch, stored), nil
+	}
+	d := stored[0]
 	// The datum of a row is a composite text "(v1,v2,...)" — decompose it into
 	// individual column values.
 	if o.plan.Row && d.Kind == KindNull {
@@ -98,7 +102,7 @@ func (o *userSrfScanOp) Next() (TupleSlot, error) {
 		}
 		return asSlot(sch, row), nil
 	}
-	return asSlot(sch, Row{d}), nil
+	return asSlot(sch, stored), nil
 }
 
 // functionResultRow is the columns of a function's record, as values of their

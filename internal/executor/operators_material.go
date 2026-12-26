@@ -56,6 +56,15 @@ type materialBuffer struct {
 
 func (b *materialBuffer) reset(ctx *Context) { b.tupleStore.reset(ctx, nil) }
 
+// refill is reset for a buffer that is filled again and again.
+func (b *materialBuffer) refill(ctx *Context) {
+	if b.ctx == ctx && ctx != nil {
+		b.clear()
+	} else {
+		b.reset(ctx)
+	}
+}
+
 // rowAt returns the i-th appended row. i must be < count.
 func (b *materialBuffer) rowAt(i int) (Row, error) { return b.at(&b.r, i) }
 

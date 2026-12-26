@@ -121,7 +121,8 @@ func deduceNode(t ParamTyper, n Expr) {
 			return
 		}
 	}
-	slots, ok := exprChildSlots(n)
+	var buf [4]exprSlot
+	slots, ok := exprChildSlots(buf[:0], n)
 	if !ok {
 		return
 	}
@@ -138,7 +139,7 @@ func deduceNode(t ParamTyper, n Expr) {
 	if !ok {
 		return
 	}
-	cs, _ := exprChildSlots(c)
+	cs, _ := exprChildSlots(buf[:0], c)
 	for i, s := range cs {
 		if s.expr == nil {
 			continue

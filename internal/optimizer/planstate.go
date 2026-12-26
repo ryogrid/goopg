@@ -58,6 +58,7 @@ type planState struct {
 	depth int
 	// permsTaken says that statementPermissions ran for the statement.
 	permsTaken bool
+	unlocked   parser.Stmt // has no FOR UPDATE at any level, if set
 	// params numbers the PARAM_EXEC slots of the statement.
 	params paramAlloc
 	// schemaOnly says the plan is made for its row type only (WithSchemaOnly).

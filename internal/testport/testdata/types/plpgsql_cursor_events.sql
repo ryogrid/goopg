@@ -1,0 +1,20 @@
+-- Foreign keys and triggers of statements that change rows, run by a PL/pgSQL cursor
+create table p(a int primary key); create table c(a int references p); insert into p values (1);
+create table u(i int unique deferrable);
+create table t(i int); create table log(m text); create function tf() returns trigger language plpgsql as $$ begin insert into log values ('t'||new.i); if new.i < 0 then raise exception 'neg'; end if; return null; end $$; create trigger x after insert on t for each row execute function tf();
+do $$ declare c1 refcursor; x int; begin open c1 for insert into c values (5) returning a; raise notice 'opened'; fetch c1 into x; raise notice 'got %', x; close c1; end $$;
+do $$ declare c1 refcursor; x int; begin open c1 for insert into c values (5) returning a; raise notice 'opened'; close c1; end $$;
+select * from c;
+do $$ declare c1 refcursor; x int; begin open c1 for insert into t values (1),(2),(3) returning i; raise notice 'opened %', (select count(*) from t); fetch c1 into x; raise notice 'got % % %', x, (select count(*) from t), (select count(*) from log); close c1; end $$;
+select * from t; select * from log; truncate t, log;
+do $$ declare c1 refcursor; x int; begin open c1 for insert into t values (1),(-2),(3) returning i; fetch c1 into x; raise notice 'got %', x; exception when raise_exception then raise notice 'caught %', sqlerrm; end $$;
+do $$ declare c1 cursor for insert into t values (1),(-2),(3) returning i; begin for r in c1 loop raise notice 'got %', r; end loop; end $$;
+do $$ declare c1 cursor for insert into u values (1),(1) returning i; begin for r in c1 loop raise notice 'got %', r; end loop; end $$;
+do $$ declare c1 cursor for with w as (insert into c values (6) returning a) select * from w; begin for r in c1 loop raise notice 'got %', r; end loop; end $$;
+do $$ declare c1 refcursor; x int; begin open c1 for execute 'insert into c values (7) returning a'; fetch c1 into x; raise notice 'got %', x; end $$;
+select * from t; select * from log; select * from c; select * from u;
+create function rc() returns refcursor language plpgsql as $$ declare c1 refcursor := 'cc'; begin open c1 for insert into c values (8) returning a; return c1; end $$;
+begin; select rc(); fetch cc; commit;
+begin; select rc(); commit;
+select * from c;
+drop function rc; drop table c, p, t, u, log; drop function tf;

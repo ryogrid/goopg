@@ -678,8 +678,8 @@ type OuterColumnRef struct {
 	Name           string
 	Type           catalog.Type
 	SourceTableIdx int16
-	// Column is the table column the reference names, nil if it names something
-	// else or is not known to be one. A foreign-data wrapper takes the
+	// Column is the table column the reference names, or a stand-in for one of a
+	// subquery (storedColumn); nil if its collation is not known. A foreign-data wrapper takes the
 	// collation of the value from it.
 	Column *catalog.Column
 	// DomainTypeOID / DomainElemOID as on ColumnRef. M0149-0001h1a41.
@@ -2938,7 +2938,7 @@ func (n *Values) plain() bool {
 			if c, ok := e.(*CastExpr); ok && c.Elem == nil {
 				e = c.Operand
 			}
-			if slots, ok := exprChildSlots(e); !ok || len(slots) > 0 {
+			if slots, ok := exprChildSlots(nil, e); !ok || len(slots) > 0 {
 				return false
 			}
 		}
@@ -3917,6 +3917,7 @@ type Transaction struct {
 	ReadOnly       bool   // for TxBegin: true when BEGIN/START TRANSACTION READ ONLY
 	ReadWrite      bool   // for TxBegin: true when BEGIN/START TRANSACTION READ WRITE (M0149-0009a)
 	Deferrable     bool   // for TxBegin: true when BEGIN/START TRANSACTION DEFERRABLE
+	Chain          bool   // for TxCommit, TxRollback: AND CHAIN
 }
 
 func (n *Transaction) Pos() int       { return n.pos }

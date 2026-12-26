@@ -1,0 +1,46 @@
+-- the result of || with one text operand is text, also as an operand of the next ||
+create table z as select 'x'::text s, '{1}'::int[] a, 1.5::numeric n, 2 i; select s || n || (a||1)::text, s || 1.5 || (a||1)::text, s || i || a::text, s || (n*2) || a::text, s || (i+1) || a::text, i || s || a::text, 1.5 || s || a::text from z;
+SELECT 1
+ ?column?  | ?column?  | ?column? | ?column? | ?column? | ?column? | ?column? 
+-----------+-----------+----------+----------+----------+----------+----------
+ x1.5{1,1} | x1.5{1,1} | x2{1}    | x3.0{1}  | x3{1}    | 2x{1}    | 1.5x{1}
+(1 row)
+
+do $$ declare s text := 'x'; a int[] := '{1}'; i int := 2; n numeric := 1.5; begin raise notice '% % % % % % %',  s || n || (a||1)::text, s || 1.5 || (a||1)::text, s || i || a::text, s || (n*2) || a::text, s || (i+1) || a::text, i || s || a::text, 1.5 || s || a::text; end $$;
+NOTICE:  x1.5{1,1} x1.5{1,1} x2{1} x3.0{1} x3{1} 2x{1} 1.5x{1}
+DO
+select a || 1 || 2, 0 || a || 5, a || 1 || a, a || '{4}' || s::int from (select a, '7' s from z) q; select s || a || a, s || (a || a), s || true || a::text, s || date '2020-1-1' || a::text, s || row(1,2) || a::text, 'l' || i || a::text, ('l' || i) || '{5}' from z;
+ ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------
+ {1,1,2}  | {0,1,5}  | {1,1,1}  | {1,4,7}
+(1 row)
+
+ERROR:  operator does not exist: text || integer[]
+LINE 1: select s || a || a, s || (a || a), s || true || a::text, s |...
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select jsonb '[1]' || '[2]' || '[3]', jsonb '{"a":1}' || s || i from z; select pg_typeof(s || i || 'a'), pg_typeof(a || i), pg_typeof(i || s), pg_typeof(a || '{1}' || 3) from z; explain (verbose, costs off) select s || i || a::text || 'c' from z where s || i || a::text = 'x2{1}'; select array_agg(s || i) || 'k'::text from z;
+ ?column?  |  ?column?  
+-----------+------------
+ [1, 2, 3] | {"a": 1}x2
+(1 row)
+
+ pg_typeof | pg_typeof | pg_typeof | pg_typeof 
+-----------+-----------+-----------+-----------
+ text      | integer[] | text      | integer[]
+(1 row)
+
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Seq Scan on public.z
+   Output: (((s || (i)::text) || (a)::text) || 'c'::text)
+   Filter: (((z.s || (z.i)::text) || (z.a)::text) = 'x2{1}'::text)
+(3 rows)
+
+ ?column? 
+----------
+ {x2,k}
+(1 row)
+
+drop table z;
+DROP TABLE

@@ -29,10 +29,10 @@ func compositeCastTarget(ctx *Context, targetType string) ([]catalog.Column, boo
 	base := compositeFieldBaseTypeName(targetType)
 	// TypeNameToOID falls back to text for a name it does not know, so a
 	// built-in is a name mapping elsewhere (or text itself).
-	if oid := catalog.TypeNameToOID(base); oid != catalog.OIDText || base == "text" {
+	if oid := catalog.TypeNameToOID(base); oid != catalog.OIDText || base == "text" || base == "record" {
 		return nil, false
 	}
-	return catalog.CompositeColumns(ctxPlanCatalogBase(ctx), catalog.Type{Name: targetType})
+	return catalog.OwnCompositeColumns(ctxPlanCatalogBase(ctx), catalog.Type{Name: targetType})
 }
 
 // columnTypeName is the name by which the functions here find the type of a column. The
@@ -137,6 +137,9 @@ func typedFieldInput(ctx *Context, typ catalog.Type, text string, pos int) (Datu
 	name := typ.Name
 	if strings.EqualFold(name, "char") && len(typ.Args) > 0 {
 		name = "bpchar" // char(n); "char" alone is the type of one byte
+	}
+	if name == "interval" && len(typ.Args) > 0 { // the fields say how '3 4' is read
+		return applyIntervalCastTypmod(ctx, NewStringDatum(text), typ.Args[0], pos)
 	}
 	return evalCast(NewStringDatum(text), name, pos, ctx)
 }

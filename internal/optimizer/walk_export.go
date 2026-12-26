@@ -1,5 +1,7 @@
 package optimizer
 
+import "slices"
+
 // WalkPlanExprs invokes fn on every expression (recursively, via
 // WalkExprTree) attached to every plan node walkPlanExprs models.
 // Exported for the executor's SubPlan cacheability classifier
@@ -93,7 +95,8 @@ func CloneExprReplacingColumnRefs(e Expr, replace func(*ColumnRef) Expr) (Expr, 
 // qualifier). This is what keeps the walker-inventory gate
 // (exprwalk_inventory_test.go) from counting a new RC-1a site here.
 func ExprSubplans(e Expr) []Node {
-	slots, ok := exprChildSlots(e)
+	var buf [4]exprSlot
+	slots, ok := exprChildSlots(buf[:0], e)
 	if !ok {
 		return nil
 	}
@@ -155,28 +158,22 @@ func NodeSublinks(n Node) []SublinkRef {
 		return nil
 	}
 	var out []SublinkRef
-	seen := map[Node]struct{}{}
-	collect := func(sub Expr) {
-		for _, sp := range ExprSubplans(sub) {
-			if sp == nil {
-				continue
-			}
-			if _, ok := seen[sp]; ok {
-				continue
-			}
-			seen[sp] = struct{}{}
-			out = append(out, SublinkRef{Expr: sub, Plan: sp})
+	collect := func(sub Expr, plan Node) {
+		if !slices.ContainsFunc(out, func(r SublinkRef) bool { return r.Plan == plan }) {
+			out = append(out, SublinkRef{Expr: sub, Plan: plan})
 		}
 	}
 	for _, e := range exprs {
-		if e == nil {
-			continue
+		// Not walkExprTree first: its hand list stops at an IN list / `= ANY (…)`
+		// operand, which hid `k = ANY (ARRAY(SELECT …))`'s initplan from initplan
+		// placement, charging and plan_id numbering (M0122-0021).
+		if e != nil && !visitSublinks(e, collect) {
+			walkExprTree(e, func(sub Expr) {
+				for _, plan := range ExprSubplans(sub) {
+					collect(sub, plan)
+				}
+			})
 		}
-		// walkSameScopeExprs, not walkExprTree: the latter's hand list
-		// stops at an IN list / `= ANY (…)` operand, which hid
-		// `k = ANY (ARRAY(SELECT …))`'s initplan from initplan placement,
-		// charging and plan_id numbering (M0122-0021). seen de-duplicates.
-		walkSameScopeExprs(e, collect)
 	}
 	return out
 }

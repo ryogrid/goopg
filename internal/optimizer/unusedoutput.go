@@ -188,7 +188,8 @@ func replacesOnly(n, by Node, read []bool) bool {
 
 // isPlainOutput reports a column, a constant or a parameter: nothing to compute.
 func isPlainOutput(t Expr) bool {
-	slots, known := exprChildSlots(t)
+	var buf [4]exprSlot
+	slots, known := exprChildSlots(buf[:0], t)
 	return known && len(slots) == 0
 }
 

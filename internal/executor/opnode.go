@@ -316,6 +316,7 @@ type filterState struct {
 	// the sort TID side-channel, so opOpen enables it on the spine below
 	// (markSlabSorts) before the child opens. EX3-05 Cut A.
 	needsCTID bool
+	early     *indexEarlyQual // as filterOp.early
 }
 
 // projectState is the per-node state for OpProject.
@@ -332,6 +333,8 @@ type projectState struct {
 	needsCTID bool
 	// copyComputed is projectOp.copyComputed.
 	copyComputed bool
+	// ownCells is projectOp.ownCells.
+	ownCells bool
 	// ownNulls is optimizer.Project.OwnNulls.
 	ownNulls bool
 }
@@ -901,6 +904,9 @@ func filterOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 		if !dst.HasRow {
 			return nil
 		}
+		if s.early != nil && s.early.judged {
+			return nil
+		}
 		v, err := evalFastExpr(s.exprs, s.predIdx, dst, s.ctx)
 		if err != nil {
 			return err
@@ -945,6 +951,9 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 		if predIdx != noExpr && !s.ownNulls && !seqScanDeformPoison {
 			if c := s.exprs[predIdx].column(); c >= 0 && c < len(s.srcSlot.Cells) {
 				s.outCells[i] = s.srcSlot.Cells[c]
+				if s.ownCells {
+					s.outCells[i] = ownComputedValue(s.outCells[i])
+				}
 				continue
 			}
 		}
@@ -952,7 +961,7 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 		if err != nil {
 			return err
 		}
-		if s.copyComputed && s.exprs[predIdx].Kind != ExprColumnRef {
+		if s.ownCells || s.copyComputed && s.exprs[predIdx].Kind != ExprColumnRef {
 			v = ownComputedValue(v)
 		}
 		if s.ownNulls && v.IsNullExtended() {

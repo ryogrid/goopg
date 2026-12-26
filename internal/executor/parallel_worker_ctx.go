@@ -85,7 +85,7 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	w.ProcNum = leader.ProcNum
 	w.Params = leader.Params
 	w.indexReadSets = leader.indexReadSets
-	w.Now = leader.Now
+	w.Now, w.StatementNow = leader.Now, leader.StatementNow
 	w.MaxRows = leader.MaxRows
 	w.WorkMem = leader.WorkMem
 	w.StatsTarget = leader.StatsTarget
@@ -238,6 +238,7 @@ func MergeWorkerContext(leader, worker *Context) {
 		if ws.BuildTimeNs > ls.BuildTimeNs {
 			ls.BuildTimeNs = ws.BuildTimeNs
 		}
+		ls.BuildTempWritten += ws.BuildTempWritten
 	}
 
 	// EX0-03c: fold the worker's sort instrumentation into the leader

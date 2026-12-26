@@ -300,14 +300,6 @@ func HasForeignCtid(root Node) bool {
 	return found
 }
 
-// storedColumn is column i of the binding if the binding is a table.
-func (b *rangeBinding) storedColumn(i int) *catalog.Column {
-	if b.table == nil || b.table.OID == 0 || b.table.View != nil {
-		return nil
-	}
-	return &b.relation().Columns[i]
-}
-
 // viewAsDerivedItem returns `it` as the subquery the rewriter makes of a view
 // reference, if the view can be pulled up. The statement's conditions then reach
 // the scans, the partitions and the remote queries of its tables, and a foreign

@@ -32,11 +32,11 @@ type endedXIDs struct {
 }
 
 // end clears the slot s, whose transaction xid has ended (ProcArrayEndTransaction).
-func (e *endedXIDs) end(s *procSlot, xid storage.TransactionID) {
+func (e *endedXIDs) end(a *ProcArray, s *procSlot, xid storage.TransactionID) {
 	e.mu.Lock()
 	n := e.count.Add(1) - 1
 	e.ring[n%uint64(len(e.ring))].Store(uint64(uint32(n))<<32 | uint64(uint32(xid)))
-	s.xid.Store(0)
+	a.clearXID(s)
 	e.mu.Unlock()
 }
 
@@ -65,7 +65,7 @@ func (m *Manager) assignXID(s *procSlot) storage.TransactionID {
 		if mxs := m.multis.Load(); mxs != nil {
 			s.oldestMulti.Store(uint32(mxs.Next()))
 		}
-		s.xid.Store(uint64(next))
+		m.procArray.setXID(s, uint64(next))
 	}
 	return m.xidgen.Allocate()
 }
@@ -84,11 +84,11 @@ func (m *Manager) runningXIDs() (next storage.TransactionID, running []storage.T
 		start := m.ended.count.Load()
 		next = m.xidgen.Peek()
 		running = running[:0]
-		for i := range m.procArray.slots {
-			if xid := storage.TransactionID(m.procArray.slots[i].xid.Load()); xid != 0 && xid < next {
+		m.procArray.writers(func(xid storage.TransactionID) {
+			if xid < next {
 				running = append(running, xid)
 			}
-		}
+		})
 		if m.ended.since(start, func(xid storage.TransactionID) {
 			if xid < next && !slices.Contains(running, xid) {
 				running = append(running, xid)

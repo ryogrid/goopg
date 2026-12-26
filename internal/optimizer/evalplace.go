@@ -94,7 +94,8 @@ func (w *targetPlacer) place(n Node, partly bool) Node {
 
 func (w *targetPlacer) placeSublinks(e Expr) {
 	walkExprTree(e, func(sub Expr) {
-		slots, ok := exprChildSlots(sub)
+		var buf [4]exprSlot
+		slots, ok := exprChildSlots(buf[:0], sub)
 		if !ok {
 			return
 		}

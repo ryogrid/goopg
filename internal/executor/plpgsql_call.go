@@ -101,9 +101,15 @@ func (f *plpgsqlFrame) callTargets(op *callOp, call *parser.CallStmt) ([]string,
 				arg = e
 			}
 		}
-		if ref, ok := arg.(*parser.ColumnRef); ok && ref.Schema == "" && (ref.Table == "" || ref.Table == f.function) {
-			if _, known := f.lookup(ref.Column); known {
-				out = append(out, ref.Column)
+		if ref, ok := arg.(*parser.ColumnRef); ok {
+			if name, field, ok := f.resolveColumn(ref); ok {
+				if v := f.variable(name); v.constant {
+					return nil, &ExecError{Code: "22005", Message: fmt.Sprintf("variable \"%s\" is declared CONSTANT", ref.Column)}
+				}
+				if field != "" {
+					name += "." + field
+				}
+				out = append(out, name)
 				continue
 			}
 		}

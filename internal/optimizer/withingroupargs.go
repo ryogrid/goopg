@@ -26,7 +26,8 @@ func OverGroupKeys(e Expr, groupKeys []Expr) (Expr, bool) {
 		if !ok {
 			return nil, false
 		}
-		slots, ok := exprChildSlots(out)
+		var buf [4]exprSlot
+		slots, ok := exprChildSlots(buf[:0], out)
 		if !ok {
 			return nil, false
 		}

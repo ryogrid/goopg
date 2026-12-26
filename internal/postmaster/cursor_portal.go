@@ -101,9 +101,11 @@ func (c *portalOpenContext) follow(stmt context.Context) (stop func() bool) {
 // memory go. In an abort the plan is not shut down in order (AtAbort_Portals):
 // a plan that sees its context cancelled leaves its foreign cursors to the
 // remote transaction's end.
-func (p *cursorPortal) close(abort bool) {
+//
+// The error is that of the triggers of a statement that changes rows.
+func (p *cursorPortal) close(abort bool) error {
 	if p == nil {
-		return
+		return nil
 	}
 	ctx := p.ectx.Ctx // that of the last FETCH, which is over
 	if ctx == nil {
@@ -115,8 +117,9 @@ func (p *cursorPortal) close(abort bool) {
 		cancel()
 	}
 	p.ectx.Ctx = ctx
+	var err error
 	if p.cancel != nil {
-		_ = p.op.Close()
+		err = p.op.Close()
 	}
 	p.ectx.EndForeignScans()
 	p.ectx.CloseSubPlans()
@@ -127,6 +130,7 @@ func (p *cursorPortal) close(abort bool) {
 	if p.cancel != nil {
 		p.cancel()
 	}
+	return err
 }
 
 // fillCursor pulls rows from the cursor's portal until it holds want rows
@@ -144,7 +148,12 @@ func fillCursor(ctx context.Context, stmt *executor.Context, cur *cursorEntry, w
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if cur.whole && want != 0 {
+		want = -1
+	}
+	p.ectx.CalledFrom(stmt)
 	defer forwardPortalNotices(p.ectx, stmt)
+	unique := p.ectx.QueuedUniqueChecks()
 	if p.cancel == nil && (want < 0 || cur.pulled() < want) {
 		if err := p.open(ctx); err != nil {
 			p.close(true)
@@ -156,9 +165,12 @@ func fillCursor(ctx context.Context, stmt *executor.Context, cur *cursorEntry, w
 	for want < 0 || cur.pulled() < want {
 		slot, err := p.op.Next()
 		if err == executor.EOF {
-			p.close(false)
+			err := p.close(false)
 			cur.portal = nil
-			return nil
+			if err == nil && cur.whole {
+				err = p.ectx.CheckQueuedUnique(unique)
+			}
+			return err
 		}
 		if err != nil {
 			p.close(true)
@@ -420,6 +432,9 @@ func (c *connTxState) cursorUses(oid uint32) bool {
 // closeCursorPortals drops the portals of the given cursors.
 func closeCursorPortals(entries []*cursorEntry, abort bool) {
 	for _, e := range entries {
+		if e.forget != nil {
+			e.forget()
+		}
 		if e.portal != nil {
 			e.portal.close(abort)
 			e.portal = nil

@@ -1,0 +1,347 @@
+-- Cursors of PL/pgSQL: OPEN, FETCH, MOVE, CLOSE, loops over bound cursors, WHERE CURRENT OF.
+create table ct(a int, b text); insert into ct select g, 'r'||g from generate_series(1,10) g;
+CREATE TABLE
+INSERT 0 10
+create function c1(n int) returns text language plpgsql as $$ declare c cursor (lo int, hi int) for select * from ct where a between lo and hi and a <> n order by a; r record; o text := ''; begin
+ open c(2, 5); loop fetch c into r; exit when not found; o := o || r.b || ','; end loop; close c;
+ open c(hi := 3, lo := 1); fetch c into r; o := o || r.a; close c;
+ for r in c(8, 9) loop o := o || '/' || r.b; end loop; return o || coalesce(c::text, ' null'); end $$;
+CREATE FUNCTION
+select c1(3);
+                 c1                 
+------------------------------------
+ r2,r4,r5,1/r8/r9<unnamed portal 1>
+(1 row)
+
+do $$ declare c refcursor; x int; y text; r ct; begin
+ open c for select * from ct order by a; raise notice 'name %', c;
+ fetch c into x, y; raise notice '% % %', x, y, found;
+ fetch last from c into r; raise notice '%', r; fetch prior from c into r; raise notice '%', r;
+ fetch first from c into r; raise notice '%', r; fetch absolute 5 from c into r; raise notice '%', r;
+ fetch relative -2 in c into r; raise notice '%', r; fetch absolute -1 from c into r; raise notice '%', r;
+ fetch next from c into r; raise notice '% %', r, found; 
+ fetch c into x; raise notice '% %', x, found; fetch backward from c into x; raise notice '%', x;
+ move backward 3 from c; get diagnostics x = row_count; raise notice 'moved %', x; fetch c into x; raise notice '%', x;
+ move forward all in c; get diagnostics x = row_count; raise notice 'moved %', x;
+ move absolute 0 from c; fetch c into x; raise notice '%', x; move 2 from c; fetch c into x; raise notice '%', x;
+ close c; close c; end $$;
+NOTICE:  name <unnamed portal 2>
+NOTICE:  1 r1 t
+NOTICE:  (10,r10)
+NOTICE:  (9,r9)
+NOTICE:  (1,r1)
+NOTICE:  (5,r5)
+NOTICE:  (3,r3)
+NOTICE:  (10,r10)
+NOTICE:  (,) f
+NOTICE:  <NULL> f
+NOTICE:  10
+NOTICE:  moved 3
+NOTICE:  8
+NOTICE:  moved 2
+NOTICE:  1
+NOTICE:  4
+ERROR:  cursor "<unnamed portal 2>" does not exist
+CONTEXT:  PL/pgSQL function inline_code_block line 12 at CLOSE
+create function c2(refcursor) returns refcursor language plpgsql as $$ begin open $1 for select * from ct where a < 4; return $1; end $$;
+CREATE FUNCTION
+begin; select c2('mine'); fetch all from mine; select name, statement, is_scrollable from pg_cursors; commit;
+BEGIN
+  c2  
+------
+ mine
+(1 row)
+
+ a | b  
+---+----
+ 1 | r1
+ 2 | r2
+ 3 | r3
+(3 rows)
+
+ name |          statement           | is_scrollable 
+------+------------------------------+---------------
+ mine | select * from ct where a < 4 | t
+(1 row)
+
+COMMIT
+begin; select c2(null); fetch 1 from "<unnamed portal 3>"; rollback;
+BEGIN
+         c2         
+--------------------
+ <unnamed portal 3>
+(1 row)
+
+ a | b  
+---+----
+ 1 | r1
+(1 row)
+
+ROLLBACK
+select c2('mine'); 
+  c2  
+------
+ mine
+(1 row)
+
+fetch all from mine;
+ERROR:  cursor "mine" does not exist
+create function c3() returns void language plpgsql as $$ declare c cursor for select * from ct where a > 8 for update; begin
+ for r in c loop update ct set b = b || '!' where current of c; if r.a = 10 then delete from ct where current of c; end if; end loop; end $$;
+CREATE FUNCTION
+select c3(); select * from ct where a > 7 order by 1;
+ c3 
+----
+ 
+(1 row)
+
+ a |  b  
+---+-----
+ 8 | r8
+ 9 | r9!
+(2 rows)
+
+do $$ declare c refcursor; q text := 'select a from ct where a > $1 order by a'; x int; begin open c for execute q using 5; fetch c into x; raise notice '%', x; close c; open c scroll for execute 'select 7'; fetch c into x; raise notice '%', x; end $$;
+NOTICE:  6
+NOTICE:  7
+DO
+do $$ declare c refcursor; begin fetch c into c; end $$;
+ERROR:  cursor variable "c" is null
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FETCH
+do $$ declare c refcursor := 'zz'; x int; begin fetch c into x; end $$;
+ERROR:  cursor "zz" does not exist
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FETCH
+do $$ declare c refcursor := 'zz'; x int; begin close c; end $$;
+ERROR:  cursor "zz" does not exist
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at CLOSE
+do $$ declare c refcursor := 'zz'; x int; begin open c for select 1; open c for select 2; end $$;
+ERROR:  cursor "zz" already in use
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at OPEN
+do $$ declare c refcursor; x int; begin open c no scroll for select a from ct order by a; fetch c into x; fetch c into x; fetch prior from c into x; end $$;
+ERROR:  cursor can only scan forward
+HINT:  Declare it with SCROLL option to enable backward scan.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FETCH
+do $$ declare c refcursor; begin open c for insert into ct values (99); end $$;
+ERROR:  cannot open INSERT query as cursor
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at OPEN
+do $$ declare c refcursor; x int; begin open c for insert into ct values (99), (98) returning a; fetch c into x; raise notice '%', x; close c; end $$;
+NOTICE:  99
+DO
+select count(*) from ct where a > 90;
+ count 
+-------
+     2
+(1 row)
+
+do $$ declare c refcursor; x int; begin open c for select 1/(a - 1) from ct; fetch c into x; end $$;
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FETCH
+do $$ declare c refcursor; begin open c for select nocol from ct; end $$;
+ERROR:  column "nocol" does not exist
+LINE 1: select nocol from ct
+               ^
+QUERY:  select nocol from ct
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at OPEN
+do $$ declare c refcursor; begin open c for execute null; end $$;
+ERROR:  query string argument of EXECUTE is null
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at OPEN
+do $$ declare c refcursor; begin open c for execute 'select 1; select 2'; end $$;
+ERROR:  cannot open multi-query plan as cursor
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at OPEN
+do $$ declare c constant refcursor := 'k'; x int; begin open c for select 5; fetch c into x; raise notice '%', x; end $$;
+NOTICE:  5
+DO
+do $$ declare c constant refcursor := null; x int; begin open c for select 5; end $$;
+ERROR:  variable "c" is declared CONSTANT
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at OPEN
+do $$ declare c cursor for select 1; begin close c; end $$;
+ERROR:  cursor variable "c" is null
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at CLOSE
+do $$ declare c cursor (a int) for select a; begin open c; end $$;
+ERROR:  cursor "c" has arguments
+LINE 1: ...declare c cursor (a int) for select a; begin open c; end $$;
+                                                              ^
+do $$ declare c cursor (a int) for select a; begin open c(1, 2); end $$;
+ERROR:  too many arguments for cursor "c"
+LINE 1: ...lare c cursor (a int) for select a; begin open c(1, 2); end ...
+                                                             ^
+do $$ declare c cursor (a int, b int) for select a; begin open c(1); end $$;
+ERROR:  not enough arguments for cursor "c"
+LINE 1: ...cursor (a int, b int) for select a; begin open c(1); end $$;
+                                                             ^
+do $$ declare c cursor (a int, b int) for select a; begin open c(a := 1, a := 2); end $$;
+ERROR:  value for parameter "a" of cursor "c" specified more than once
+LINE 1: ...(a int, b int) for select a; begin open c(a := 1, a := 2); e...
+                                                             ^
+do $$ declare c cursor (a int, b int) for select a; begin open c(a := 1, x := 2); end $$;
+ERROR:  cursor "c" has no argument named "x"
+LINE 1: ...(a int, b int) for select a; begin open c(a := 1, x := 2); e...
+                                                             ^
+do $$ declare c cursor (a int, b int) for select a; begin open c(b := 1, 2); end $$;
+ERROR:  value for parameter "b" of cursor "c" specified more than once
+LINE 1: ...(a int, b int) for select a; begin open c(b := 1, 2); end $$...
+                                                             ^
+do $$ declare c cursor for select 1; begin open c(1); end $$;
+ERROR:  cursor "c" has no arguments
+LINE 1: do $$ declare c cursor for select 1; begin open c(1); end $$...
+                                                         ^
+do $$ declare c cursor (a int, a int) for select a; begin null; end $$;
+ERROR:  duplicate declaration at or near "a"
+LINE 1: do $$ declare c cursor (a int, a int) for select a; begin nu...
+                                       ^
+do $$ declare c refcursor; begin for r in c loop null; end loop; end $$;
+ERROR:  cursor FOR loop must use a bound cursor variable
+LINE 1: do $$ declare c refcursor; begin for r in c loop null; end l...
+                                                  ^
+do $$ declare c cursor for select 1; x int; begin for x, r in c loop null; end loop; end $$;
+ERROR:  "r" is not a known variable
+LINE 1: ...eclare c cursor for select 1; x int; begin for x, r in c loo...
+                                                             ^
+do $$ declare c int; begin open c for select 1; end $$;
+ERROR:  variable "c" must be of type cursor or refcursor
+LINE 1: do $$ declare c int; begin open c for select 1; end $$;
+                                        ^
+do $$ declare c record; begin open c for select 1; end $$;
+ERROR:  cursor variable must be a simple variable
+LINE 1: do $$ declare c record; begin open c for select 1; end $$;
+                                           ^
+do $$ begin open c for select 1; end $$;
+ERROR:  "c" is not a known variable
+LINE 1: do $$ begin open c for select 1; end $$;
+                         ^
+do $$ begin close nosuch.c; end $$;
+ERROR:  "nosuch.c" is not a known variable
+LINE 1: do $$ begin close nosuch.c; end $$;
+                          ^
+do $$ declare c refcursor; begin open c select 1; end $$;
+ERROR:  syntax error, expected "FOR" at or near "select"
+LINE 1: do $$ declare c refcursor; begin open c select 1; end $$;
+                                                ^
+do $$ declare c refcursor; begin open c for; end $$;
+ERROR:  missing SQL statement at or near ";"
+LINE 1: do $$ declare c refcursor; begin open c for; end $$;
+                                                   ^
+do $$ declare c refcursor; x int; begin fetch 2 from c into x; end $$;
+ERROR:  FETCH statement cannot return multiple rows
+LINE 1: do $$ declare c refcursor; x int; begin fetch 2 from c into ...
+                                                ^
+do $$ declare c refcursor; x int; begin fetch all from c into x; end $$;
+ERROR:  FETCH statement cannot return multiple rows
+LINE 1: do $$ declare c refcursor; x int; begin fetch all from c int...
+                                                ^
+do $$ declare c refcursor; x int; begin fetch next c into x; end $$;
+ERROR:  expected FROM or IN at or near "c"
+LINE 1: ...o $$ declare c refcursor; x int; begin fetch next c into x; ...
+                                                             ^
+do $$ declare c refcursor; x int; begin fetch c; end $$;
+ERROR:  syntax error at or near ";"
+LINE 1: do $$ declare c refcursor; x int; begin fetch c; end $$;
+                                                       ^
+do $$ declare c refcursor; x int; begin fetch c into nosuch; end $$;
+ERROR:  "nosuch" is not a known variable
+LINE 1: ...$$ declare c refcursor; x int; begin fetch c into nosuch; en...
+                                                             ^
+do $$ declare c cursor (a int) for select 10 / a; x int; begin open c('q'); fetch c into x; end $$;
+ERROR:  invalid input syntax for type integer: "q"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at OPEN
+do $$ declare c cursor (a int, b text) for select 10 / a; x int; begin open c(1, 1/0); fetch c into x; end $$;
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL expression "1, 1/0"
+PL/pgSQL function inline_code_block line 1 at OPEN
+do $$ declare c cursor (a int, b text) for select 10 / a; x int; begin open c(b := nocol, a := 5); fetch c into x; end $$;
+ERROR:  column "nocol" does not exist
+LINE 1: 5 AS a, nocol AS b
+                ^
+QUERY:  5 AS a, nocol AS b
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at OPEN
+do $$ declare c refcursor; x int; begin open c for select 1; fetch absolute null from c into x; end $$;
+ERROR:  relative or absolute cursor position is null
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FETCH
+do $$ declare c cursor for select a from ct order by a; begin for r in c loop close c; end loop; end $$;
+ERROR:  cannot drop pinned portal "<unnamed portal 11>"
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at CLOSE
+do $$ declare c cursor for select a from ct order by a; x int; begin for r in c loop fetch c into x; raise notice '% %', r.a, x; end loop; raise notice '% %', c, found; end $$;
+NOTICE:  1 2
+NOTICE:  3 4
+NOTICE:  5 6
+NOTICE:  7 8
+NOTICE:  9 98
+NOTICE:  99 <NULL>
+NOTICE:  <NULL> t
+DO
+do $$ declare c cursor for select a from ct where false; begin for r in c loop null; end loop; raise notice '%', found; end $$;
+NOTICE:  f
+DO
+do $$ declare v int := 1; c cursor for select v; x int; begin v := 2; declare v int := 3; begin open c; end; v := 5; fetch c into x; raise notice '%', x; end $$;
+NOTICE:  2
+DO
+do $$ <<b>> declare c cursor (v int) for select v, c.v + 1 as w; x int; y int; begin open b.c(4); fetch b.c into x, y; raise notice '% %', x, y; end $$;
+NOTICE:  4 5
+DO
+do $$ declare c refcursor; x int; begin begin open c for select 1; raise exception 'x'; exception when others then raise notice '%', c; end; fetch c into x; end $$;
+NOTICE:  <unnamed portal 16>
+ERROR:  cursor "<unnamed portal 16>" does not exist
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FETCH
+do $$ declare c refcursor; x int; begin begin open c for select 1; exception when others then null; end; fetch c into x; raise notice '%', x; end $$;
+NOTICE:  1
+DO
+create procedure cp() language plpgsql as $$ declare c cursor for select a from ct where a < 4 order by a; begin for r in c loop insert into ct values (r.a + 100); commit; end loop; for r in c loop rollback; raise notice '%', r.a; end loop; end $$;
+CREATE PROCEDURE
+call cp(); select count(*) from ct where a > 100;
+NOTICE:  1
+NOTICE:  2
+NOTICE:  3
+CALL
+ count 
+-------
+     3
+(1 row)
+
+create or replace procedure cp() language plpgsql as $$ declare c cursor for select a from ct where a < 4 order by a; x int; begin open c; commit; fetch c into x; end $$;
+CREATE PROCEDURE
+call cp();
+ERROR:  cursor "<unnamed portal 20>" does not exist
+CONTEXT:  PL/pgSQL function cp() line 1 at FETCH
+do $$ declare c cursor for update ct set b = b where a < 3 returning a; begin for r in c loop raise notice '%', r.a; commit; end loop; end $$;
+NOTICE:  1
+ERROR:  cannot perform transaction commands inside a cursor loop that is not read-only
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at COMMIT
+do $$ begin for r in update ct set b = b where a < 3 returning a loop commit; end loop; end $$;
+ERROR:  loop variable of loop over rows must be a record variable or list of scalar variables
+LINE 1: do $$ begin for r in update ct set b = b where a < 3 returni...
+                        ^
+do $$ declare c refcursor; r record; begin open c for show work_mem; fetch c into r; raise notice '%', r is null; end $$;
+NOTICE:  f
+DO
+do $$ declare c refcursor; n name; begin open c for select 1; for n in select name from pg_cursors loop raise notice '%', n; end loop; end $$;
+NOTICE:  <unnamed portal 23>
+NOTICE:  <unnamed portal 24>
+DO
+do $$ declare c cursor for select 1; begin open c for select 2; end $$;
+ERROR:  syntax error at or near "for"
+LINE 1: do $$ declare c cursor for select 1; begin open c for select...
+                                                          ^
+do $$ declare c no scroll cursor for select 1; d scroll cursor is select 2; x int; begin open c; open d; fetch d into x; fetch prior from d into x; raise notice '%', x; fetch prior from c into x; end $$;
+NOTICE:  <NULL>
+ERROR:  cursor can only scan forward
+HINT:  Declare it with SCROLL option to enable backward scan.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at FETCH
+do $$ declare c refcursor; begin open c scroll for select * from ct for update; end $$;
+ERROR:  DECLARE SCROLL CURSOR ... FOR UPDATE/SHARE is not supported
+DETAIL:  Scrollable cursors must be READ ONLY.
+CONTEXT:  SQL statement "select * from ct for update"
+PL/pgSQL function inline_code_block line 1 at OPEN
+drop table ct cascade; drop function c1; drop function c2; drop function c3; drop procedure cp;
+DROP TABLE
+DROP FUNCTION
+DROP FUNCTION
+DROP FUNCTION
+DROP PROCEDURE
+do $$ declare c refcursor; begin open c for select 1/0; end $$;
+ERROR:  division by zero
+CONTEXT:  SQL statement "select 1/0"
+PL/pgSQL function inline_code_block line 1 at OPEN
+do $$ declare c cursor (a int) for select 10 / a; x int; begin open c(0); fetch c into x; end $$;
+ERROR:  division by zero
+CONTEXT:  SQL statement "select 10 / a"
+PL/pgSQL function inline_code_block line 1 at OPEN
