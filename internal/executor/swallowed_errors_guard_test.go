@@ -23,6 +23,7 @@ var evalCallees = regexp.MustCompile(`^(evalExpr\w*|evalFastExpr\w*|aggEvalList\
 var allowedSwallows = map[string]string{
 	"fold_func.go:constOf":                        "a value without a literal stays an expression",
 	"exprnode.go:foldConstant":                    "an expression that fails is not folded and fails when it runs",
+	"index_early_qual.go:rejects":                 "the Filter above evaluates the condition again and reports it",
 	"operators_explain.go:explicitCastText":       "text of a constant in EXPLAIN; the statement reports it",
 	"explain_targets.go:regclassText":             "text of a constant in EXPLAIN; the call reports it",
 	"operators.go:evalSortKeyValueSlot":           "the whole key is evaluated next and reports it",

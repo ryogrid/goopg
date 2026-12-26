@@ -1,0 +1,102 @@
+-- Numbers are checked against the type of a variable, a result and an operator; rows need a destination.
+do $$ declare a smallint; b int := 100000; begin a := b; raise notice '%', a; end $$;
+ERROR:  smallint out of range
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a smallint; begin a := 100000; raise notice '%', a; end $$;
+ERROR:  smallint out of range
+CONTEXT:  PL/pgSQL assignment "a := 100000"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a int; begin a := 10000000000; raise notice '%', a; end $$;
+ERROR:  integer out of range
+CONTEXT:  PL/pgSQL assignment "a := 10000000000"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a int; b bigint := 10000000000; begin a := b; raise notice '%', a; end $$;
+ERROR:  integer out of range
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a smallint; b int := 100000; begin select b into a; raise notice '%', a; end $$;
+ERROR:  smallint out of range
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ declare a smallint := 1; begin a := a + 100000; raise notice '%', a; end $$;
+ERROR:  smallint out of range
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a int := 2147483647; begin a := a + 1; raise notice '%', a; end $$;
+ERROR:  integer out of range
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a smallint := 32767; b smallint := 1; begin raise notice '%', a + b; end $$;
+ERROR:  smallint out of range
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+do $$ declare a int := 2147483647; begin raise notice '%', a * 2; end $$;
+ERROR:  integer out of range
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+do $$ declare a int := 2147483647; b bigint; begin b := a + 1; raise notice '%', b; end $$;
+ERROR:  integer out of range
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a real; b float8 := 1e300; begin a := b; raise notice '%', a; end $$;
+ERROR:  value out of range: overflow
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+create function r2(int) returns smallint language plpgsql as $$ begin return $1; end $$;
+CREATE FUNCTION
+select r2(100000);
+ERROR:  smallint out of range
+CONTEXT:  PL/pgSQL function r2(integer) while casting return value to function's return type
+create function r3(int) returns setof smallint language plpgsql as $$ begin return next $1; end $$;
+CREATE FUNCTION
+select * from r3(100000);
+ERROR:  smallint out of range
+CONTEXT:  PL/pgSQL function r3(integer) line 1 at RETURN NEXT
+create function r4(int, out a smallint) language plpgsql as $$ begin a := $1; end $$;
+CREATE FUNCTION
+select r4(100000);
+ERROR:  smallint out of range
+CONTEXT:  PL/pgSQL function r4(integer) line 1 at assignment
+drop function r2; drop function r3; drop function r4;
+DROP FUNCTION
+DROP FUNCTION
+DROP FUNCTION
+do $$ begin select 1; end $$;
+ERROR:  query has no destination for result data
+HINT:  If you want to discard the results of a SELECT, use PERFORM instead.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ begin table pg_class; end $$;
+ERROR:  syntax error at or near "table"
+LINE 1: do $$ begin table pg_class; end $$;
+                    ^
+do $$ declare c "char"; begin c := 'abc'; raise notice '%', c; end $$;
+NOTICE:  a
+DO
+do $$ declare c oid; begin c := -1; raise notice '%', c; c := 4294967296; end $$;
+NOTICE:  4294967295
+ERROR:  OID out of range
+CONTEXT:  PL/pgSQL assignment "c := 4294967296"
+PL/pgSQL function inline_code_block line 1 at assignment
+select 1e300::float8::real;
+ERROR:  value out of range: overflow
+create table fr(a real, f float8); insert into fr values (1, 1e300);
+CREATE TABLE
+INSERT 0 1
+do $$ declare a real := 1e38; begin a := a * a; raise notice '%', a; end $$;
+ERROR:  value out of range: overflow
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a real; b float8 := 1e300; begin a := b; raise notice '%', a; end $$;
+ERROR:  value out of range: overflow
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+drop table fr;
+DROP TABLE
+do $$ begin show work_mem; end $$;
+ERROR:  query has no destination for result data
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ begin explain select 1; end $$;
+ERROR:  query has no destination for result data
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ begin with a as (select 1) select * from a; end $$;
+ERROR:  query has no destination for result data
+HINT:  If you want to discard the results of a SELECT, use PERFORM instead.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ begin values (1); end $$;
+ERROR:  query has no destination for result data
+HINT:  If you want to discard the results of a SELECT, use PERFORM instead.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at SQL statement
+do $$ declare a "char"; begin a := 65; raise notice '%', a; a := 'xyz'::text; raise notice '%', a; end $$;
+NOTICE:  6
+NOTICE:  x
+DO

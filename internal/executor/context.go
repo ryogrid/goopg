@@ -51,10 +51,11 @@ type Context struct {
 	// PREPARE whose statement is being executed: PG reads its literals at
 	// PREPARE, so planning at EXECUTE must read them the same way.
 	PreparedLiterals *PreparedLiteralSettings
-	// Now is the wall-clock value `current_timestamp` and friends
-	// resolve to. Captured once at statement start so retries see
-	// consistent values, matching upstream.
+	// Now is the start of the transaction, the value of `current_timestamp` and
+	// friends. A transaction starts at the time of the message that begins it.
 	Now time.Time
+	// StatementNow is when the client's message came.
+	StatementNow time.Time
 	// MaxRows caps the number of rows the executor produces. Zero
 	// means unlimited. The extended-query protocol's Execute message
 	// passes through here.
@@ -83,6 +84,9 @@ type Context struct {
 	// recordResult is set for the call of a function that returns record. The
 	// function takes it and puts its rows there.
 	recordResult *recordResult
+	// recordArgs are the fields of the arguments that the parameters of type record
+	// of the called function take.
+	recordArgs []recordArg
 
 	// Mctx is the statement-level memory context (M0107-0001).
 	// Operators acquire child ExprContexts from it for per-row
@@ -712,7 +716,8 @@ type Context struct {
 	InTransactionBlock func() bool
 
 	// PLpgSQLCommitChain commits (rollback=false) or rolls back (rollback=true)
-	// the current transaction and immediately begins a fresh one, updating
+	// the current transaction and immediately begins a fresh one (with the
+	// same characteristics if keepModes), updating
 	// Tx and Snap of ctx, the context the statement runs in, and of the
 	// client's statement. It backs PL/pgSQL `COMMIT;` / `ROLLBACK;`
 	// transaction-control statements in a non-atomic execution context (a
@@ -720,9 +725,10 @@ type Context struct {
 	// installed by the dispatch ONLY when the statement runs in auto-commit
 	// mode; inside an explicit BEGIN block and in a routine that a query calls
 	// it is nil, so the runtime raises SQLSTATE 2D000 (invalid transaction termination). M0118-0008.
-	PLpgSQLCommitChain func(ctx *Context, rollback bool) error
+	PLpgSQLCommitChain func(ctx *Context, rollback, keepModes bool) error
 
-	queryLoops []*queryLoop // the FOR loops of PL/pgSQL that ctx is in
+	// IsolationChanged tells the owner of the transaction its new level.
+	IsolationChanged func(transam.IsolationLevel)
 
 	// CommitBetweenRelations commits and begins the next transaction, for a
 	// VACUUM or ANALYZE outside a transaction block, which handles each
@@ -795,6 +801,9 @@ type Context struct {
 	// Cursor gives the position of an open cursor of the session, for WHERE
 	// CURRENT OF; nil if there is no such cursor.
 	Cursor func(name string) (*CursorPosition, error)
+
+	// Portals are the cursors of the session, nil if it has none.
+	Portals Portals
 
 	// CursorRows returns the rows of pg_cursors.
 	CursorRows func() [][]string
@@ -1079,149 +1088,11 @@ type Context struct {
 	// isolation slice 4; see docs/design/0122-0018-per-database-catalog-namespace.md).
 	CurrentDatabaseOid uint32
 
-	// ExtensionRows, when non-nil, is called by the valuesOp that backs
-	// pg_extension to return the rows visible in CurrentDatabase. pg_extension is
-	// per-database in PostgreSQL but goopg shares one in-memory catalog, so the
-	// server wires this to catalog.ExtensionRowsForDB(CurrentDatabase) to filter
-	// the global registry per connecting database. M0110-0003 (AC-002 gap #7c).
-	ExtensionRows func() [][]string
-
-	// PgClassRows, when non-nil, is called by the valuesOp that backs pg_class
-	// to return the rows visible to this connection: CurrentDatabaseOid's own
-	// tables/indexes rather than always DefaultDBOid's (catalog.InMemory's
-	// PGClassRowsForDBOid, mirroring ExtensionRows above). Wired by the server
-	// to close over CurrentDatabaseOid. M0122-0007 4e.
-	PgClassRows func() [][]string
-
-	// PgIndexesRows / PgTablesRows mirror PgClassRows above for the pg_indexes
-	// and pg_tables views: each lists CurrentDatabaseOid's own tables/indexes
-	// rather than always DefaultDBOid's (catalog.InMemory's
-	// PGIndexesRowsForDBOid / PGTablesRowsForDBOid). Wired by the server to
-	// close over CurrentDatabaseOid. M0122-0007 4e follow-up 24.
-	PgIndexesRows func() [][]string
-	PgTablesRows  func() [][]string
-
-	// PgConstraintRows mirrors PgClassRows above for the pg_constraint table:
-	// it lists CurrentDatabaseOid's own tables'/indexes' constraints rather
-	// than always DefaultDBOid's (catalog.InMemory's
-	// PGConstraintRowsForDBOid). Wired by the server to close over
-	// CurrentDatabaseOid. M0122-0007 4e follow-up 25.
-	PgConstraintRows func() [][]string
-
-	// PgIndexRows mirrors PgConstraintRows above for the pg_index catalog
-	// table: it lists CurrentDatabaseOid's own indexes rather than always
-	// DefaultDBOid's (catalog.InMemory's PGIndexRowsForDBOid). Wired by the
-	// server to close over CurrentDatabaseOid. M0122-0007 4e follow-up 26.
-	PgIndexRows func() [][]string
-
-	// PgAttrdefRows / PgDependRows mirror PgIndexRows above for the pg_attrdef
-	// and pg_depend catalog tables: each lists CurrentDatabaseOid's own column
-	// defaults / dependency rows rather than always DefaultDBOid's
-	// (catalog.InMemory's PGAttrdefRowsForDBOid / PGDependRowsForDBOid). Both
-	// must be wired with the SAME dbOid so their oid numbering stays in
-	// lockstep (see PGAttrdefRowsForDBOid's doc comment). Wired by the server
-	// to close over CurrentDatabaseOid. M0122-0007 4e follow-up 27.
-	PgAttrdefRows func() [][]string
-	PgDependRows  func() [][]string
-
-	// PgInheritsRows mirrors PgIndexRows above for the pg_inherits catalog
-	// table: it lists CurrentDatabaseOid's own inheritance/partition
-	// parent-child rows rather than always DefaultDBOid's (catalog.InMemory's
-	// PGInheritsRowsForDBOid). Wired by the server to close over
-	// CurrentDatabaseOid. M0122-0007 4e follow-up 28.
-	PgInheritsRows func() [][]string
-
-	// PgPolicyRows mirrors PgInheritsRows above for the pg_policy catalog
-	// table: it lists CurrentDatabaseOid's own tables' row-level-security
-	// policies rather than always DefaultDBOid's (catalog.InMemory's
-	// PGPolicyRowsForDBOid). Wired by the server to close over
-	// CurrentDatabaseOid. M0122-0007 4e follow-up 29.
-	PgPolicyRows func() [][]string
-
-	// PgTriggerRows mirrors PgPolicyRows above for the pg_trigger catalog
-	// table: it lists CurrentDatabaseOid's own tables' triggers rather than
-	// always DefaultDBOid's (catalog.InMemory's PGTriggerRowsForDBOid). Wired
-	// by the server to close over CurrentDatabaseOid. M0122-0007 4e
-	// follow-up 30.
-	PgTriggerRows func() [][]string
-
-	// PgRewriteRows mirrors PgTriggerRows above for the pg_rewrite catalog
-	// table: it lists CurrentDatabaseOid's own tables' CREATE RULE DO-NOTHING
-	// rules rather than always DefaultDBOid's (catalog.InMemory's
-	// PGRewriteRowsForDBOid). Wired by the server to close over
-	// CurrentDatabaseOid. M0122-0007 4e follow-up 31.
-	PgRewriteRows func() [][]string
-
-	// PgForeignTableRows mirrors PgRewriteRows above for the pg_foreign_table
-	// catalog table: it lists CurrentDatabaseOid's own foreign tables rather
-	// than always DefaultDBOid's (catalog.InMemory's
-	// PGForeignTableRowsForDBOid). Wired by the server to close over
-	// CurrentDatabaseOid. M0122-0007 4e follow-up 32.
-	PgForeignTableRows func() [][]string
-
-	// PgSequenceRows mirrors PgForeignTableRows above for the pg_sequence
-	// catalog table: it lists CurrentDatabaseOid's own sequences rather than
-	// always DefaultDBOid's (catalog.InMemory's PGSequenceRowsForDBOid).
-	// Wired by the server to close over CurrentDatabaseOid. M0122-0007 4e
-	// follow-up 34.
-	PgSequenceRows func() [][]string
-
-	// PgForeignServerRows mirrors PgForeignTableRows above for the
-	// pg_foreign_server catalog table: it lists CurrentDatabaseOid's own
-	// CREATE SERVER'd servers rather than always DefaultDBOid's
-	// (catalog.InMemory's PGForeignServerRowsForDBOid). Wired by the server
-	// to close over CurrentDatabaseOid. M0122-0007 4e follow-up 36.
-	PgForeignServerRows func() [][]string
-
-	// PgCollationRows mirrors PgForeignServerRows above for the pg_collation
-	// catalog table: it lists CurrentDatabaseOid's own CREATE COLLATION'd
-	// collations (plus the shared BKI-pinned builtins) rather than always
-	// DefaultDBOid's (catalog.InMemory's PGCollationRowsForDBOid). Wired by
-	// the server to close over CurrentDatabaseOid. M0122-0007 4e follow-up
-	// (DU-002 round-trip probe unblock).
-	PgCollationRows func() [][]string
-
-	// PgConversionRows mirrors PgCollationRows above for the pg_conversion
-	// catalog table: it lists CurrentDatabaseOid's own CREATE [DEFAULT]
-	// CONVERSION'd conversions rather than always DefaultDBOid's
-	// (catalog.InMemory's PGConversionRowsForDBOid). Wired by the server to
-	// close over CurrentDatabaseOid. M0122-0007 4e follow-up (DU-002
-	// round-trip probe unblock).
-	PgConversionRows func() [][]string
-
-	// PgTSDictRows mirrors PgConversionRows above for the pg_ts_dict catalog
-	// table: it lists CurrentDatabaseOid's own CREATE TEXT SEARCH
-	// DICTIONARY'd dictionaries (plus the shared BKI-pinned "simple" builtin)
-	// rather than always DefaultDBOid's (catalog.InMemory's
-	// PGTSDictRowsForDBOid). Wired by the server to close over
-	// CurrentDatabaseOid. M0122-0007 4e follow-up (DU-002 round-trip probe
-	// unblock).
-	PgTSDictRows func() [][]string
-
-	// PgTSConfigRows mirrors PgTSDictRows above for the pg_ts_config catalog
-	// table: it lists CurrentDatabaseOid's own CREATE TEXT SEARCH
-	// CONFIGURATION'd configurations rather than always DefaultDBOid's
-	// (catalog.InMemory's PGTSConfigRowsForDBOid). Wired by the server to
-	// close over CurrentDatabaseOid. M0122-0007 4e follow-up (DU-002
-	// round-trip probe unblock).
-	PgTSConfigRows func() [][]string
-
-	// PgTSConfigMapRows is the same for pg_ts_config_map.
-	PgTSConfigMapRows func() [][]string
-
-	// PgPublicationRows mirrors PgTSDictRows above for the pg_publication
-	// catalog table: it lists CurrentDatabaseOid's own CREATE PUBLICATION'd
-	// publications rather than always DefaultDBOid's (catalog.PubSub's
-	// PublicationsForDBOid). Wired by the server to close over
-	// CurrentDatabaseOid. M0119-0004 (DU-002 per-DB publication scoping).
-	PgPublicationRows func() [][]string
-
-	// PgSubscriptionRows mirrors PgPublicationRows above for the
-	// pg_subscription catalog table: it lists CurrentDatabaseOid's own CREATE
-	// SUBSCRIPTION'd subscriptions rather than always DefaultDBOid's
-	// (catalog.PubSub's SubscriptionsForDBOid). Wired by the server to close
-	// over CurrentDatabaseOid. M0119-0004 (DU-002 per-DB subscription scoping).
-	PgSubscriptionRows func() [][]string
+	// DatabaseRows, when non-nil, returns the rows that a system catalog has in
+	// CurrentDatabaseOid. The databases share one in-memory catalog, and VirtualRows
+	// gives the rows of the default database. ok is false for a catalog without rows
+	// of its own for each database.
+	DatabaseRows func(table string) (rows [][]string, ok bool)
 
 	// NonSuperuserRole, when non-empty, means the session is currently running
 	// under a non-superuser role (set via SET SESSION AUTHORIZATION or SET
@@ -2535,7 +2406,8 @@ func NewContext() *Context {
 	// registry from birth. Allocating here rather than lazily is what makes
 	// it safe to share with parallel workers — a lazily-installed registry
 	// would be a write to a field those workers read concurrently.
-	c := &Context{Now: time.Now(), tempFiles: newTempFileRegistry(), CmdID: storage.InvalidCommandId}
+	now := time.Now()
+	c := &Context{Now: now, StatementNow: now, tempFiles: newTempFileRegistry(), CmdID: storage.InvalidCommandId}
 	c.comboCIDs = &c.comboCIDStore
 	// Child contexts are copies; the pointer makes the counter one for the
 	// statement and the functions it calls, as currentCommandId is.

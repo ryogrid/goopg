@@ -363,6 +363,11 @@ func planNested(ctx *Context, stmt parser.Stmt) (optimizer.Node, error) {
 
 // planNestedIn is planNested with the names looked up in the catalog that names returns.
 func planNestedIn(ctx *Context, stmt parser.Stmt, names func() catalog.Catalog) (optimizer.Node, error) {
+	if StmtRequiresSnapshot(stmt) {
+		if err := ctx.takeSnapshot(); err != nil {
+			return nil, err
+		}
+	}
 	return planLocked(ctx, func() (optimizer.Node, error) {
 		cat := names()
 		// Each call makes its plan, so it makes a custom one.

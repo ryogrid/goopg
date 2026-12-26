@@ -384,8 +384,8 @@ func NewDropIndexStmt(pos int, concurrent, ifExists bool, names []ObjectName, be
 // NewBeginStmt / NewCommitStmt / NewRollbackStmt build the P6.1 v0
 // transaction shapes (bare forms; ISOLATION LEVEL etc. arrive later).
 func NewBeginStmt(pos int) *BeginStmt  { return &BeginStmt{pos: pos} }
-func NewCommitStmt(pos int) *CommitStmt { return &CommitStmt{pos: pos} }
-func NewRollbackStmt(pos int) *RollbackStmt { return &RollbackStmt{pos: pos} }
+func NewCommitStmt(pos int, chain bool) *CommitStmt { return &CommitStmt{pos: pos, Chain: chain} }
+func NewRollbackStmt(pos int, chain bool) *RollbackStmt { return &RollbackStmt{pos: pos, Chain: chain} }
 
 // NewSetStmt builds the P6.2 SET shape (raw textual value).
 func NewSetStmt(pos int, local bool, name, value string, def bool) *SetStmt {
@@ -496,9 +496,7 @@ func NewLockingClause(pos int, strength LockStrength, names []RangeVar, wait Loc
 }
 
 // NewSetTransactionStmt builds `SET [LOCAL] TRANSACTION <modes>` (gram.y
-// TransactionStmt's SET TRANSACTION arm). Only the isolation level reaches the
-// AST; READ ONLY/WRITE and DEFERRABLE are accepted and discarded, matching
-// legacy parseSetTransaction.
+// TransactionStmt's SET TRANSACTION arm).
 func NewSetTransactionStmt(pos int, isolation string, local bool) *SetTransactionStmt {
 	return &SetTransactionStmt{pos: pos, IsolationLevel: isolation, Local: local}
 }

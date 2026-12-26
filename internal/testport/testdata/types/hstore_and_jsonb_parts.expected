@@ -1,0 +1,141 @@
+-- Subscripts of hstore, jsonb and arrays in one statement, and what is read when a function is created.
+create extension hstore with schema public;
+CREATE EXTENSION
+create table t(h hstore, j jsonb, a int[]);
+CREATE TABLE
+insert into t values('a=>1','{"x":1}','{1,2}');
+INSERT 0 1
+do $$ declare h hstore := 'a=>1'; j jsonb := '{}'; a int[]; r t; begin h['b'] := 5; j['k'] := '7'; j['l']['m'] := '8'; a[2] := 4; r.h['z'] := 'q'; r.j['w'] := '1'; r.a[3] := 9; raise notice '% % % % %', h, j, a, r, h['b']; end $$;
+NOTICE:  "a"=>"1", "b"=>"5" {"k": 7, "l": {"m": 8}} [2:2]={4} ("""z""=>""q""","{""w"": 1}",[3:3]={9}) 5
+DO
+do $$ declare h hstore := 'a=>1'; begin h['a']['b'] := 5; end $$;
+ERROR:  hstore allows only one subscript
+CONTEXT:  PL/pgSQL assignment "h['a']['b'] := 5"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare h hstore := 'a=>1'; begin h[1] := 5; raise notice '%', h; end $$;
+NOTICE:  "1"=>"5", "a"=>"1"
+DO
+do $$ declare h hstore := 'a=>1'; begin h[1:2] := 5; end $$;
+ERROR:  hstore allows only one subscript
+CONTEXT:  PL/pgSQL assignment "h[1:2] := 5"
+PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare j jsonb := '{}'; begin j[1.5] := '5'; end $$;
+ERROR:  subscript type numeric is not supported
+LINE 1: j[1.5] := '5'
+          ^
+HINT:  jsonb subscript must be coercible to either integer or text.
+QUERY:  j[1.5] := '5'
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+explain (verbose, costs off) update t set h['b'] = 'c', j['x'] = '3', a[1] = 5;
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Update on public.t
+   ->  Seq Scan on public.t
+         Output: h['b'::text] := 'c'::text, j['x'::text] := '3'::jsonb, a[1] := 5, ctid
+(3 rows)
+
+explain (verbose, costs off) select h['b'], a[1], (h||h)['x'] from t;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Seq Scan on public.t
+   Output: h['b'::text], a[1], ((h || h))['x'::text]
+(2 rows)
+
+update t set h['b'] = 'c', j['x'] = '3', a[1] = 5 returning *;
+         h          |    j     |   a   
+--------------------+----------+-------
+ "a"=>"1", "b"=>"c" | {"x": 3} | {5,2}
+(1 row)
+
+UPDATE 1
+create function f() returns void language plpgsql as $$ begin selec 1; end $$;
+ERROR:  syntax error at or near "selec"
+LINE 1: ...ion f() returns void language plpgsql as $$ begin selec 1; e...
+                                                             ^
+create function f() returns void language plpgsql as $$ begin perform 1 from; end $$;
+ERROR:  syntax error at end of input
+LINE 1: ...ns void language plpgsql as $$ begin perform 1 from; end $$;
+                                                              ^
+create function f() returns void language plpgsql as $$ declare c cursor for select from where; begin end $$;
+ERROR:  syntax error at or near "where"
+LINE 1: ...ge plpgsql as $$ declare c cursor for select from where; beg...
+                                                             ^
+create function f() returns void language plpgsql as $$ declare c refcursor; begin open c for select 1 +; end $$;
+ERROR:  syntax error at end of input
+LINE 1: ...$$ declare c refcursor; begin open c for select 1 +; end $$;
+                                                              ^
+create function f() returns void language plpgsql as $$ begin for x in select 1 loop end loop; end $$;
+ERROR:  loop variable of loop over rows must be a record variable or list of scalar variables
+LINE 1: ...f() returns void language plpgsql as $$ begin for x in selec...
+                                                             ^
+create function f() returns void language plpgsql as $$ begin x := 1; end $$;
+ERROR:  "x" is not a known variable
+LINE 1: ...ion f() returns void language plpgsql as $$ begin x := 1; en...
+                                                             ^
+create function f() returns void language plpgsql as $$ declare a int; begin a := 1 +; end $$;
+ERROR:  syntax error at end of input
+LINE 1: ...anguage plpgsql as $$ declare a int; begin a := 1 +; end $$;
+                                                              ^
+create function f() returns void language plpgsql as $$ declare a int; begin a := 1 ) 2; end $$;
+ERROR:  mismatched parentheses at or near ")"
+LINE 1: ...anguage plpgsql as $$ declare a int; begin a := 1 ) 2; end $...
+                                                             ^
+create function f() returns void language plpgsql as $$ declare a int; begin if a b c then end if; end $$;
+ERROR:  syntax error at or near "c"
+LINE 1: ...anguage plpgsql as $$ declare a int; begin if a b c then end...
+                                                             ^
+do $$ begin return 1; end $$;
+ERROR:  RETURN cannot have a parameter in function returning void
+LINE 1: do $$ begin return 1; end $$;
+                           ^
+do $$ begin insert into t valuse (1); end $$;
+ERROR:  syntax error at or near "valuse"
+LINE 1: do $$ begin insert into t valuse (1); end $$;
+                                  ^
+do $$ declare a nosuch; begin selec 1; end $$;
+ERROR:  type "nosuch" does not exist
+LINE 1: do $$ declare a nosuch; begin selec 1; end $$;
+                        ^
+create function g() returns setof int language plpgsql as $$ begin return query select 1 form t; end $$;
+ERROR:  syntax error at or near "t"
+LINE 1: ...ge plpgsql as $$ begin return query select 1 form t; end $$;
+                                                             ^
+set check_function_bodies = off;
+SET
+create function f() returns void language plpgsql as $$ begin selec 1; end $$;
+CREATE FUNCTION
+select f();
+ERROR:  syntax error at or near "selec"
+LINE 1: selec 1
+        ^
+QUERY:  selec 1
+CONTEXT:  PL/pgSQL function f() line 1 at SQL statement
+begin isolation level serializable; select 1; set transaction isolation level read committed; rollback;
+BEGIN
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  SET TRANSACTION ISOLATION LEVEL must be called before any query
+ROLLBACK
+select 1\; begin isolation level serializable;
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  SET TRANSACTION ISOLATION LEVEL must be called before any query
+rollback;
+WARNING:  there is no transaction in progress
+ROLLBACK
+set default_transaction_isolation='serializable'\; begin isolation level read committed;
+SET
+BEGIN
+show transaction_isolation; rollback;
+ transaction_isolation 
+-----------------------
+ read committed
+(1 row)
+
+ROLLBACK

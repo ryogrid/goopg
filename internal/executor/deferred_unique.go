@@ -215,17 +215,17 @@ func RunStmtEndDeferredUniqueChecks(ctx *Context, sess *BasicSession) error {
 	return runAllDeferredUniqueChecks(ctx, checks)
 }
 
-// queuedUniqueChecks is the number of unique checks that wait.
-func (ctx *Context) queuedUniqueChecks() int {
+// QueuedUniqueChecks is the number of unique checks that wait.
+func (ctx *Context) QueuedUniqueChecks() int {
 	if s, ok := ctx.Session.(*BasicSession); ok {
 		return len(s.deferredUniqChecks)
 	}
 	return 0
 }
 
-// checkQueuedUnique is RunStmtEndDeferredUniqueChecks for a statement inside a function,
+// CheckQueuedUnique is RunStmtEndDeferredUniqueChecks for a statement inside a function,
 // which found the first from checks in the queue.
-func (ctx *Context) checkQueuedUnique(from int) error {
+func (ctx *Context) CheckQueuedUnique(from int) error {
 	s, ok := ctx.Session.(*BasicSession)
 	if !ok || !ctx.hasStmtEndUnique(&from) || ctx.Pool == nil {
 		return nil

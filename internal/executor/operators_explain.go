@@ -6436,21 +6436,15 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			}
 			return strings.ToUpper(x.Name) + "(" + formatExprQual(x.Args[0], reg, qualify) + ")"
 		}
+		if text, ok := formatPartAssign(x, reg, qualify); ok {
+			return text
+		}
 		if x.Name == "array_slice" && len(x.Args) >= 3 {
 			base := formatExprQual(x.Args[0], reg, qualify)
 			if _, isVar := x.Args[0].(*optimizer.ColumnRef); !isVar {
 				base = "(" + base + ")"
 			}
-			bound := func(e optimizer.Expr) string {
-				if c, ok := e.(*optimizer.NullConst); ok && c.Type.Name == "" {
-					return ""
-				}
-				return formatExprQual(e, reg, qualify)
-			}
-			for i := 1; i+1 < len(x.Args); i += 2 {
-				base += "[" + bound(x.Args[i]) + ":" + bound(x.Args[i+1]) + "]"
-			}
-			return base
+			return base + formatSubscripts(x.Args[1:], true, reg, qualify)
 		}
 		if len(x.Args) > 0 && reg != nil && reg.constant != nil {
 			switch x.Name {
@@ -6466,21 +6460,6 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				}
 			}
 		}
-		if (x.Name == "array_assign_subscript" || x.Name == optimizer.HstoreAssignFunc) && len(x.Args) > 2 && !readsCaseTest(x.Args[1]) {
-			ref := &optimizer.FuncCall{Name: "array_subscript", Args: append([]optimizer.Expr{x.Args[0]}, x.Args[2:]...)}
-			if x.Name == optimizer.HstoreAssignFunc {
-				ref.Name = optimizer.HstoreFetchFunc
-			}
-			val := x.Args[1]
-			if lit, ok := val.(*optimizer.StringConst); ok {
-				typ := strings.TrimSuffix(x.ReturnType, "[]")
-				if x.Name == optimizer.HstoreAssignFunc {
-					typ = "text"
-				}
-				val = &optimizer.TypedStringLit{Type: typ, Value: lit.Value}
-			}
-			return formatExprQual(ref, reg, qualify) + " := " + formatExprQual(val, reg, qualify)
-		}
 		if (x.Name == "array_subscript" || x.Name == optimizer.HstoreFetchFunc) && len(x.Args) >= 2 {
 			// A SubscriptingRef: the container is parenthesised unless it is
 			// a plain column reference (ruleutils printSubscripts).
@@ -6489,14 +6468,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			if _, isVar := x.Args[0].(*optimizer.ColumnRef); !isVar {
 				base = "(" + base + ")"
 			}
-			for _, a := range x.Args[1:] {
-				sub := formatExprQual(a, reg, qualify)
-				if _, ok := a.(*optimizer.StringConst); ok && x.Name == optimizer.HstoreFetchFunc {
-					sub += "::text"
-				}
-				base += "[" + sub + "]"
-			}
-			return base
+			return base + formatSubscripts(x.Args[1:], false, reg, qualify)
 		}
 		if name, ok := optimizer.HeaderColumn(x); ok {
 			// Qualified as the ctid or tableoid is.

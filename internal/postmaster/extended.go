@@ -249,8 +249,11 @@ func (s *Server) analyzeAtParse(ctx context.Context, query string, sess *misc.Se
 	if !s.cfg.hasStorage() {
 		return a, nil
 	}
-	if _, _, _, empty := normalizeSimpleQuery(query); empty {
+	if strings.TrimSpace(query) == "" {
 		return a, nil
+	}
+	if kw := leadingKeyword(query); kw != "DECLARE" && kw != "PREPARE" && isTransactionOrCursorKeyword(kw) {
+		return a, nil // nothing to analyze
 	}
 	connDBOid := resolveConnDBOid(s.cfg.Catalog, dbName)
 	open := openParams(declared, nparams)
@@ -617,7 +620,7 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 	// ReadyForQuery — the client's Sync does. psql refuses COPY in a
 	// pipeline once it sees the copy response (psql 001_basic). M0095-0004c4.
 	if portal.Result == nil && s.cfg.hasStorage() {
-		if _, _, upper, empty := normalizeSimpleQuery(portal.Statement.Query); !empty && strings.HasPrefix(upper, "COPY ") {
+		if leadingKeyword(portal.Statement.Query) == "COPY" {
 			ext := &copyExt{}
 			st, cerr := s.dispatchCopyViaExecutor(ctx, w, portal.Statement.Query, connTx, sess, ext)
 			if cerr != nil && !errors.Is(cerr, errQueryErrorSent) {
@@ -1047,6 +1050,9 @@ func (s *Server) describeExtendedQuery(ctx context.Context, query string, sess *
 		}
 		return nil
 	}
+	if isTransactionOrCursorKeyword(leadingKeyword(query)) {
+		return nil
+	}
 	if s.cfg.hasStorage() {
 		// Plan the statement to learn its output schema. Errors here
 		// are non-fatal — we just fall back to NoData and let the
@@ -1174,7 +1180,7 @@ func normalizeSimpleQuery(query string) (trimmed string, matchable string, upper
 	}
 	matchable = strings.TrimSpace(strings.TrimRight(trimmed, ";"))
 	// Only the first words are looked at, or all of a short text.
-	upper = strings.ToUpper(matchable[:min(len(matchable), 1024)])
+	upper = strings.ToUpper(matchable[:min(len(matchable), 100)])
 	return trimmed, matchable, upper, false
 }
 

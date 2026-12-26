@@ -508,6 +508,7 @@
                                         # read uncommitted | read committed |
                                         # repeatable read | serializable
 #default_transaction_read_only = off
+#default_transaction_deferrable = off
 #session_replication_role = 'origin'   # origin | replica | local
 #default_table_access_method = 'heap'   # accepted; goopg only implements heap
 #default_tablespace = ''                # accepted; goopg has no real tablespaces

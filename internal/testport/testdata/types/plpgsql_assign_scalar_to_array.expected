@@ -1,0 +1,41 @@
+-- a number has no cast to an array
+do $$ declare a int[]; begin a := 4; end $$;
+ERROR:  malformed array literal: "4"
+DETAIL:  Array value must start with "{" or dimension information.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a int[]; i int := 5; begin a := i; end $$;
+ERROR:  malformed array literal: "5"
+DETAIL:  Array value must start with "{" or dimension information.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a text[]; begin a := true; end $$;
+ERROR:  malformed array literal: "t"
+DETAIL:  Array value must start with "{" or dimension information.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a text[]; d date := '2020-1-2'; begin a := d; end $$;
+ERROR:  malformed array literal: "2020-01-02"
+DETAIL:  Array value must start with "{" or dimension information.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a int[]; begin a[1:2] := 4; end $$;
+ERROR:  malformed array literal: "4"
+DETAIL:  Array value must start with "{" or dimension information.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a int[]; begin a := 1.5::numeric; end $$;
+ERROR:  malformed array literal: "1.5"
+DETAIL:  Array value must start with "{" or dimension information.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a int[]; begin a := 1.5::float8; end $$;
+ERROR:  malformed array literal: "1.5"
+DETAIL:  Array value must start with "{" or dimension information.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at assignment
+do $$ declare a int[] := null; begin a := null; a[2] := 1.7; raise notice '%', a; a := '{1,2}'::text; raise notice '%', a; a := array[1.5,2]; raise notice '%', a; end $$;
+NOTICE:  [2:2]={2}
+NOTICE:  {1,2}
+NOTICE:  {2,2}
+DO
+do $$ declare v pg_class%rowtype; v1 v%type[]; x int[]; x1 x%type[]; begin raise notice '%', pg_typeof(x1); end $$;
+NOTICE:  integer[]
+DO
+do $$ declare a int; begin a := from pg_class; end $$;
+ERROR:  assignment source returned 0 columns
+CONTEXT:  PL/pgSQL assignment "a := from pg_class"
+PL/pgSQL function inline_code_block line 1 at assignment
