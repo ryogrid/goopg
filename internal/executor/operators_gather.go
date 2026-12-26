@@ -233,6 +233,7 @@ func (o *gatherOp) prebuildHashJoins(ctx *Context) error {
 // row. Without it the new channel had no closer and the statement hung.
 func (o *gatherOp) reset() {
 	if o.group == nil {
+		o.closed = false // by a Close without an Open
 		return
 	}
 	_ = o.Close()
