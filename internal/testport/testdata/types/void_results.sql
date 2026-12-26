@@ -1,0 +1,28 @@
+-- void is not NULL, but for a function in SQL; a set of void has no rows
+select pg_sleep(0) is null, pg_typeof(pg_sleep(0)), pg_sleep(0)::text = '', length(pg_sleep(0)::text);
+create table t(i int);
+create function v1() returns void language sql as 'insert into t values (1)';
+create function v2() returns void language plpgsql as $$ begin insert into t values (2); end $$;
+create function v3() returns void language plpgsql as $$ begin return; end $$;
+create function v4() returns void language sql as 'select null::int';
+create function v5() returns void language sql as 'select 1 where false';
+create function v6() returns void language sql as '';
+create function v7() returns setof void language sql as 'select v2()';
+create function v8() returns void strict language plpgsql as $$ begin end $$;
+create function v9(int) returns void strict language plpgsql as $$ begin end $$;
+create function v10() returns void language sql as 'select v2()';
+create function v11() returns void language sql stable as 'select v3()';
+create procedure p1() language plpgsql as $$ begin end $$;
+select v1() is null as v1, v2() is null as v2, v3() is null as v3, v4() is null as v4, v5() is null as v5, v6() is null as v6, v8() is null as v8, v9(1) is null as v9, v9(null) is null as v9n, v10() is null as v10, v11() is null as v11;
+select v7() is null; select * from v7(); select * from v2(); select v2(), v1(), v4(); select v2()::text = '';
+select count(v1()), count(v2()), count(v4()), count(pg_sleep(0));
+select row(v2(), v1(), 1); select x, x is null from v2() x; select array_agg(x::text) from v2() x;
+select coalesce(v2()::text, 'null'), case when v2() is null then 1 else 2 end;
+do $$ declare x text; r record; begin x := v2(); raise notice '[%] %', x, x is null; select v2() as a into r; raise notice '% %', r, r.a is null; perform v2(); raise notice '%', found; execute 'select v1()' into x; raise notice '%', x is null; end $$;
+select pg_advisory_unlock_all() is null, pg_advisory_lock(1) is null, setseed(0.5) is null, pg_notify('a','b') is null, pg_advisory_xact_lock(2) is null, pg_stat_reset() is null, pg_stat_clear_snapshot() is null, pg_stat_reset_shared('io') is null, pg_stat_force_next_flush() is null;
+begin; select txid_current() > 0; select pg_advisory_lock_shared(3) is null, pg_advisory_xact_lock_shared(4) is null; commit;
+select pg_sleep_for('0 s') is null, pg_sleep_until(now()) is null;
+create view vv as select v2() as a; select a is null from vv; select v2() is not null and true from t limit 1; table t; 
+drop view vv; drop procedure p1; drop function v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11; drop table t;
+select pg_sleep_for('0.02 s') is null, pg_sleep_until(clock_timestamp()+'0.02 s') is null, pg_sleep_for(null) is null; select clock_timestamp() - now() > '0.03 s'\; select 1; select extract(year from date '2020-1-1'); select pg_sleep_for('0.01 s'::interval), pg_sleep_until('2000-1-1');
+begin; select pg_sleep_for('30 milliseconds'); select statement_timestamp() - now() between '25 ms' and '1 s'; commit;

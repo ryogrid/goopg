@@ -176,7 +176,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// the snapshot. Later statements pin through the stmtTakesSnapshot branch
 	// below. M0095-0004i12.
 	lockEpoch := executor.ExclusiveLockEpoch() // before the snapshot
-	snap, err := s.statementSnapshot(own.tx, len(stmts) > 0 && stmtRequiresSnapshot(stmts[0]))
+	snap, err := s.statementSnapshot(own.tx, len(stmts) > 0 && executor.StmtRequiresSnapshot(stmts[0]))
 	if err != nil {
 		return s.writeQueryError(w, errcodes.SystemError, err.Error())
 	}
@@ -477,6 +477,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// advisory locks survive (only xact-scoped locks are released), matching PG.
 	// M0118-0008 (plpgsql-toast). The implicit block of a multi-statement message
 	// rejects it as well.
+	ectx.IsolationChanged = own.isolationChanged
 	if own.open && len(stmts) == 1 {
 		ectx.PLpgSQLCommitChain = own.chain
 		ectx.CommitBetweenRelations = own.betweenRelations(stmts[0])
@@ -803,18 +804,13 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			continue
 		}
 
-		if bs, ok := ectx.Session.(*executor.BasicSession); ok {
-			switch stmt.(type) {
-			case *parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt, *parser.SetStmt, *parser.ShowStmt:
-			default:
-				bs.NoteSnapshot()
-			}
-		}
-
 		// PG-parity: RC refreshes snapshot per statement; RR/SSI hold the
 		// BEGIN-time snapshot for the whole transaction (M0100-0001).
 		// Use ectx.Tx.Isolation (not the outer tx) so execBegin's
 		// promotion of the implicit RC tx to an explicit RR tx is visible.
+		if bs, ok := ectx.Session.(*executor.BasicSession); ok && executor.StmtRequiresSnapshot(stmt) {
+			bs.NoteSnapshot()
+		}
 		if ectx.Tx.Isolation == transam.IsolationReadCommitted {
 			// The pre-loop SnapshotFor(tx) already captured a fresh RC snapshot
 			// (and CAS-lowered the proc-array xmin) into ectx.Snap for this
@@ -1014,7 +1010,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			}
 			ectx.Session = next
 			ectx.UseCommandIDs(next)
-			if err := own.beginNext(ectx); err != nil {
+			ectx.Now = ectx.StatementNow
+			if err := own.beginNext(ectx, sessionDefaultIsolation(sess)); err != nil {
 				return s.writeQueryError(w, errcodes.SystemError, err.Error())
 			}
 		}
@@ -3861,6 +3858,11 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 		code, msg := planErrorFields(planErr)
 		return &executor.ExecError{Code: string(code), Message: msg}
 	}
+	return startPortal(ectx, cur, node, query, sessMctx)
+}
+
+// startPortal opens the plan node of query as the cursor's portal (PortalStart).
+func startPortal(ectx *executor.Context, cur *cursorEntry, node optimizer.Node, query parser.Stmt, sessMctx *mmgr.Context) error {
 	op, buildErr := executor.BuildFastIterator(node)
 	if buildErr != nil {
 		return buildErr
@@ -3882,7 +3884,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 		cur.portal = &cursorPortal{op: op, ectx: newCursorContext(declared, mctx), mctx: mctx}
 	}
 	start(op)
-	if cur.options&parser.CursorNoScroll == 0 && optimizer.RepeatsRows(node, ctxPlanCatalog(ectx, s.cfg.Catalog)) {
+	if cur.options&parser.CursorNoScroll == 0 && !cur.whole && optimizer.RepeatsRows(node, ctxPlanCatalog(ectx, ectx.Catalog)) {
 		cur.again = func() error {
 			op, err := executor.BuildFastIterator(node)
 			if err == nil {

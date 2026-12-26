@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -33,6 +34,10 @@ func planErrorAsExec(err error) error {
 	var ae *analyzer.AnalyzeError
 	if errors.As(err, &ae) {
 		return &ExecError{Code: ae.Code, Message: ae.Message, Detail: ae.Detail, Hint: ae.Hint, Pos: ae.Pos}
+	}
+	var ee *ExecError
+	if !errors.As(err, &ee) && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) { // of the statement
+		return statementCanceled(err)
 	}
 	return err
 }

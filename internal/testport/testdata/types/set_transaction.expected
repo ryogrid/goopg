@@ -1,0 +1,328 @@
+-- SET TRANSACTION and COMMIT / ROLLBACK AND CHAIN.
+begin; set transaction isolation level repeatable read; show transaction_isolation; select 1; set transaction isolation level serializable; rollback;
+BEGIN
+SET
+ transaction_isolation 
+-----------------------
+ repeatable read
+(1 row)
+
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  SET TRANSACTION ISOLATION LEVEL must be called before any query
+ROLLBACK
+begin; select 1; set transaction isolation level repeatable read; rollback;
+BEGIN
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  SET TRANSACTION ISOLATION LEVEL must be called before any query
+ROLLBACK
+begin; select 1; set transaction isolation level read committed; show transaction_isolation; commit;
+BEGIN
+ ?column? 
+----------
+        1
+(1 row)
+
+SET
+ transaction_isolation 
+-----------------------
+ read committed
+(1 row)
+
+COMMIT
+begin; savepoint a; set transaction isolation level repeatable read; rollback;
+BEGIN
+SAVEPOINT
+ERROR:  SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction
+ROLLBACK
+begin; set transaction isolation level repeatable read; show transaction_isolation; commit; begin; show transaction_isolation; commit;
+BEGIN
+SET
+ transaction_isolation 
+-----------------------
+ repeatable read
+(1 row)
+
+COMMIT
+BEGIN
+ transaction_isolation 
+-----------------------
+ read committed
+(1 row)
+
+COMMIT
+begin read only; select 1; set transaction read write; rollback;
+BEGIN
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  transaction read-write mode must be set before any query
+ROLLBACK
+begin; set transaction read only; set transaction read write; create table zz(a int); rollback;
+BEGIN
+SET
+SET
+CREATE TABLE
+ROLLBACK
+begin; set transaction read only; create table zz(a int); rollback;
+BEGIN
+SET
+ERROR:  cannot execute CREATE TABLE in a read-only transaction
+ROLLBACK
+set transaction isolation level repeatable read; show transaction_isolation;
+WARNING:  SET TRANSACTION can only be used in transaction blocks
+SET
+ transaction_isolation 
+-----------------------
+ read committed
+(1 row)
+
+begin isolation level serializable read only; show transaction_isolation; show transaction_read_only; show transaction_deferrable; commit;
+BEGIN
+ transaction_isolation 
+-----------------------
+ serializable
+(1 row)
+
+ transaction_read_only 
+-----------------------
+ on
+(1 row)
+
+ transaction_deferrable 
+------------------------
+ off
+(1 row)
+
+COMMIT
+begin isolation level serializable read only deferrable; show transaction_deferrable; commit;
+BEGIN
+ transaction_deferrable 
+------------------------
+ on
+(1 row)
+
+COMMIT
+begin; set transaction_isolation = 'serializable'; show transaction_isolation; commit;
+BEGIN
+SET
+ transaction_isolation 
+-----------------------
+ serializable
+(1 row)
+
+COMMIT
+begin; set local transaction_isolation = 'repeatable read'; show transaction_isolation; select 1; set transaction_isolation = 'serializable';  commit;
+BEGIN
+SET
+ transaction_isolation 
+-----------------------
+ repeatable read
+(1 row)
+
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  SET TRANSACTION ISOLATION LEVEL must be called before any query
+ROLLBACK
+set transaction_isolation = 'bogus';
+ERROR:  invalid value for parameter "transaction_isolation": "bogus"
+HINT:  Available values: serializable, repeatable read, read committed, read uncommitted.
+begin; reset transaction_isolation; commit;
+BEGIN
+ERROR:  parameter "transaction_isolation" cannot be reset
+ROLLBACK
+begin; select set_config('transaction_isolation', 'serializable', true); rollback;
+BEGIN
+ERROR:  SET TRANSACTION ISOLATION LEVEL must be called before any query
+ROLLBACK
+do $$ begin commit; perform set_config('transaction_isolation', 'serializable', true); end $$;
+ERROR:  SET TRANSACTION ISOLATION LEVEL must be called before any query
+CONTEXT:  SQL statement "SELECT set_config('transaction_isolation', 'serializable', true)"
+PL/pgSQL function inline_code_block line 1 at PERFORM
+create table zt(a int);
+CREATE TABLE
+begin; set transaction isolation level repeatable read; insert into zt values (1); commit; table zt; drop table zt;
+BEGIN
+SET
+INSERT 0 1
+COMMIT
+ a 
+---
+ 1
+(1 row)
+
+DROP TABLE
+begin; commit and chain; select 1; rollback and chain; commit;
+BEGIN
+COMMIT
+ ?column? 
+----------
+        1
+(1 row)
+
+ROLLBACK
+COMMIT
+begin isolation level repeatable read; commit and chain; show transaction_isolation; commit;
+BEGIN
+COMMIT
+ transaction_isolation 
+-----------------------
+ repeatable read
+(1 row)
+
+COMMIT
+commit and chain; rollback and chain; end and chain; abort and no chain; commit and no chain;
+ERROR:  COMMIT AND CHAIN can only be used in transaction blocks
+ERROR:  ROLLBACK AND CHAIN can only be used in transaction blocks
+ERROR:  COMMIT AND CHAIN can only be used in transaction blocks
+WARNING:  there is no transaction in progress
+ROLLBACK
+WARNING:  there is no transaction in progress
+COMMIT
+begin isolation level serializable read only deferrable; select 1; commit and chain; show transaction_isolation; show transaction_read_only; show transaction_deferrable; rollback and chain; show transaction_isolation; commit and no chain; show transaction_isolation;
+BEGIN
+ ?column? 
+----------
+        1
+(1 row)
+
+COMMIT
+ transaction_isolation 
+-----------------------
+ serializable
+(1 row)
+
+ transaction_read_only 
+-----------------------
+ on
+(1 row)
+
+ transaction_deferrable 
+------------------------
+ on
+(1 row)
+
+ROLLBACK
+ transaction_isolation 
+-----------------------
+ serializable
+(1 row)
+
+COMMIT
+ transaction_isolation 
+-----------------------
+ read committed
+(1 row)
+
+create table ch(a int); begin isolation level repeatable read; insert into ch values (1); select nope; commit and chain; show transaction_isolation; insert into ch values (2); commit; table ch;
+CREATE TABLE
+BEGIN
+INSERT 0 1
+ERROR:  column "nope" does not exist
+LINE 1: select nope;
+               ^
+ROLLBACK
+ transaction_isolation 
+-----------------------
+ read committed
+(1 row)
+
+INSERT 0 1
+COMMIT
+ a 
+---
+ 2
+(1 row)
+
+begin; insert into ch values (3); rollback and chain; insert into ch values (4); commit work and chain; insert into ch values (5); rollback; table ch;
+BEGIN
+INSERT 0 1
+ROLLBACK
+INSERT 0 1
+COMMIT
+INSERT 0 1
+ROLLBACK
+ a 
+---
+ 2
+ 4
+(2 rows)
+
+select 1\; commit and chain;
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  COMMIT AND CHAIN can only be used in transaction blocks
+begin\; insert into ch values (6)\; commit and chain\; insert into ch values (7)\; rollback\; insert into ch values (8);
+BEGIN
+INSERT 0 1
+COMMIT
+INSERT 0 1
+ROLLBACK
+INSERT 0 1
+table ch; 
+ a 
+---
+ 2
+ 4
+ 6
+ 8
+(4 rows)
+
+begin; savepoint a; insert into ch values (9); commit and chain; insert into ch values (10); commit; table ch; drop table ch;
+BEGIN
+SAVEPOINT
+INSERT 0 1
+COMMIT
+INSERT 0 1
+COMMIT
+ a  
+----
+  2
+  4
+  6
+  8
+  9
+ 10
+(6 rows)
+
+DROP TABLE
+begin; set transaction isolation level serializable, read only, deferrable; show transaction_deferrable; select 1; set transaction not deferrable; rollback;
+BEGIN
+SET
+ transaction_deferrable 
+------------------------
+ on
+(1 row)
+
+ ?column? 
+----------
+        1
+(1 row)
+
+ERROR:  SET TRANSACTION [NOT] DEFERRABLE must be called before any query
+ROLLBACK
+set default_transaction_deferrable = on; begin; show transaction_deferrable; rollback; reset default_transaction_deferrable;
+SET
+BEGIN
+ transaction_deferrable 
+------------------------
+ on
+(1 row)
+
+ROLLBACK
+RESET

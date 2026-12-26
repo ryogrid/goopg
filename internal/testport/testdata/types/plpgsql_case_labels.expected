@@ -1,0 +1,432 @@
+-- CASE, ASSERT, labels, ALIAS, numbered parameters and the errors of the grammar.
+do $$ declare x int := 3; begin case x when 1, 2 then raise notice 'a'; when 3 then raise notice 'b'; else raise notice 'c'; end case; case when x > 5 then raise notice '1'; when x > 2 then raise notice '2'; end case; end $$;
+NOTICE:  b
+NOTICE:  2
+DO
+do $$ declare x text := 'q'; begin case x when 'a' then null; when 'q', 'r' then raise notice 'hit %', x; end case; case x when 'z' then null; else end case; end $$;
+NOTICE:  hit q
+DO
+do $$ begin case 5 when 1 then null; end case; end $$;
+ERROR:  case not found
+HINT:  CASE statement is missing ELSE part.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at CASE
+do $$ begin case null when 1 then null; else raise notice 'else'; end case; end $$;
+ERROR:  operator does not exist: text = integer
+LINE 1: "__Case__Variable_1__" IN (1)
+                               ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  "__Case__Variable_1__" IN (1)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at CASE
+do $$ begin case 'a' when 1 then null; end case; end $$;
+ERROR:  operator does not exist: text = integer
+LINE 1: "__Case__Variable_1__" IN (1)
+                               ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+QUERY:  "__Case__Variable_1__" IN (1)
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at CASE
+do $$ begin case 1 when 1/0 then null; end case; end $$;
+ERROR:  division by zero
+CONTEXT:  PL/pgSQL expression ""__Case__Variable_1__" IN (1/0)"
+PL/pgSQL function inline_code_block line 1 at CASE
+do $$ begin case row(1,2) when row(1,2) then raise notice 'row'; end case; end $$;
+NOTICE:  row
+DO
+do $$ begin case 1.5::numeric when 2 then null; when 1.50 then raise notice 'num'; end case; end $$;
+NOTICE:  num
+DO
+do $$ begin case when false then null; end case; end $$;
+ERROR:  case not found
+HINT:  CASE statement is missing ELSE part.
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at CASE
+do $$ begin case 1 end case; end $$;
+ERROR:  missing "WHEN" at end of SQL expression
+LINE 1: do $$ begin case 1 end case; end $$;
+                                   ^
+do $$ begin assert 1=1; assert 1=0; end $$;
+ERROR:  assertion failed
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at ASSERT
+do $$ begin assert null, 'my ' || 'msg'; end $$;
+ERROR:  my msg
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at ASSERT
+do $$ begin assert false, 42; end $$;
+ERROR:  42
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at ASSERT
+do $$ begin assert false, null; end $$;
+ERROR:  assertion failed
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at ASSERT
+do $$ begin assert false; exception when others then raise notice 'no'; end $$;
+ERROR:  assertion failed
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at ASSERT
+do $$ begin assert false, 'x'; exception when assert_failure then raise notice 'yes % %', sqlstate, sqlerrm; end $$;
+NOTICE:  yes P0004 x
+DO
+set plpgsql.check_asserts = off;
+SET
+do $$ begin assert 1=0; end $$;
+DO
+reset plpgsql.check_asserts;
+RESET
+do $$ declare assert int; begin assert := 4; raise notice '%', assert; end $$;
+NOTICE:  4
+DO
+do $$ <<outr>> declare x int := 1; begin <<l1>> for i in 1..3 loop <<l2>> for j in 1..3 loop continue l1 when j = 2; raise notice '% % %', i, j, l1.i; exit l1 when i = 2; end loop l2; end loop l1; declare x int := 2; begin raise notice '% %', x, outr.x; outr.x := 7; select 9 into outr.x; raise notice '% %', x, outr.x; end; exit outr; raise notice 'never'; end outr $$;
+NOTICE:  1 1 1
+NOTICE:  2 1 2
+NOTICE:  2 1
+NOTICE:  2 9
+DO
+do $$ begin <<b>> begin raise notice '1'; exit b; raise notice '2'; end b; raise notice '3'; loop <<c>> begin exit; end; end loop; raise notice '4'; end $$;
+NOTICE:  1
+NOTICE:  3
+NOTICE:  4
+DO
+do $$ begin <<b>> begin continue b; end; end $$;
+ERROR:  block label "b" cannot be used in CONTINUE
+LINE 1: do $$ begin <<b>> begin continue b; end; end $$;
+                                         ^
+do $$ begin <<b>> begin exit c; end; end $$;
+ERROR:  there is no label "c" attached to any block or loop enclosing this statement
+LINE 1: do $$ begin <<b>> begin exit c; end; end $$;
+                                     ^
+do $$ begin <<b>> loop exit b; end loop c; end $$;
+ERROR:  end label "c" differs from block's label "b"
+LINE 1: do $$ begin <<b>> loop exit b; end loop c; end $$;
+                                                ^
+do $$ begin loop exit; end loop c; end $$;
+ERROR:  end label "c" specified for unlabeled block
+LINE 1: do $$ begin loop exit; end loop c; end $$;
+                                        ^
+do $$ begin exit; end $$;
+ERROR:  EXIT cannot be used outside a loop, unless it has a label
+LINE 1: do $$ begin exit; end $$;
+                    ^
+do $$ begin continue; end $$;
+ERROR:  CONTINUE cannot be used outside a loop
+LINE 1: do $$ begin continue; end $$;
+                    ^
+do $$ declare <<x>> a int; begin end $$;
+ERROR:  block label must be placed before DECLARE, not after
+LINE 1: do $$ declare <<x>> a int; begin end $$;
+                      ^
+do $$ declare declare a int := 1; declare begin raise notice '%', a; end $$;
+NOTICE:  1
+DO
+do $$ <<b>> declare r record; begin select 1 as f, 'q' as g into b.r; raise notice '% % % %', b.r.f, r.g, b.r, (b.r).f; b.r.f := 5; raise notice '% %', b.r.f, row(b.r.*); perform b.r.f; end $$;
+ERROR:  could not identify column "f" in record data type
+LINE 1: (b.r).f
+         ^
+QUERY:  (b.r).f
+CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE
+create function f1(a int, b text, out c int) language plpgsql as $$ <<bl>> declare p alias for $1; q alias for b; r alias for f1.a; a int := 100; begin raise notice '% % % % %', p, q, r, f1.a, bl.a; p := 50; c := f1.a + a; q := 'zz'; raise notice '% %', b, f1.b; f1.c := f1.c + 1; end $$;
+CREATE FUNCTION
+select f1(1, 'x');
+NOTICE:  1 x 1 1 100
+NOTICE:  zz zz
+ f1  
+-----
+ 151
+(1 row)
+
+create function f2(int, text) returns int language plpgsql as $$ declare p alias for $1; q alias for $2; s p%type := 5; begin p := p + s; q := q || '!'; raise notice '% % %', p, q, $1; return $1; end $$;
+CREATE FUNCTION
+select f2(1, 'x');
+NOTICE:  6 x! 6
+ f2 
+----
+  6
+(1 row)
+
+create function f3() returns int language plpgsql as $$ declare p alias for nosuch; begin return 1; end $$;
+ERROR:  variable "nosuch" does not exist
+LINE 1: ...ns int language plpgsql as $$ declare p alias for nosuch; be...
+                                                             ^
+create function f3() returns int language plpgsql as $$ begin y := 1; return 1; end $$;
+ERROR:  "y" is not a known variable
+LINE 1: ...ion f3() returns int language plpgsql as $$ begin y := 1; re...
+                                                             ^
+create function f3() returns int language plpgsql as $$ declare x int; begin y.a.b.c := 1; return 1; end $$;
+ERROR:  "y.a.b" is not a known variable
+LINE 1: ...s int language plpgsql as $$ declare x int; begin y.a.b.c :=...
+                                                             ^
+create function f3() returns int language plpgsql as $$ begin select 1 into y; return 1; end $$;
+ERROR:  "y" is not a known variable
+LINE 1: ...ns int language plpgsql as $$ begin select 1 into y; return ...
+                                                             ^
+create function f3() returns int language plpgsql as $$ begin for r in select 1 loop end loop; return 1; end $$;
+ERROR:  loop variable of loop over rows must be a record variable or list of scalar variables
+LINE 1: ...f3() returns int language plpgsql as $$ begin for r in selec...
+                                                             ^
+create function f3() returns int language plpgsql as $$ begin for r, s in select 1, 2 loop end loop; return 1; end $$;
+ERROR:  "r" is not a known variable
+LINE 1: ...f3() returns int language plpgsql as $$ begin for r, s in se...
+                                                             ^
+create function f3() returns int language plpgsql as $$ begin foreach r in array '{1}'::int[] loop end loop; return 1; end $$;
+ERROR:  loop variable of FOREACH must be a known variable or list of variables
+LINE 1: ... returns int language plpgsql as $$ begin foreach r in array...
+                                                             ^
+do $$ begin sqlstate := 'x'; exception when others then raise notice '%', sqlstate; end $$;
+ERROR:  syntax error at or near "sqlstate"
+LINE 1: do $$ begin sqlstate := 'x'; exception when others then rais...
+                    ^
+do $$ begin perform 1/0; exception when others then raise notice '%', sqlstate; sqlstate := 'x'; end $$;
+ERROR:  variable "sqlstate" is declared CONSTANT
+LINE 1: ...tion when others then raise notice '%', sqlstate; sqlstate :...
+                                                             ^
+do $$ begin perform; end $$;
+DO
+create table lt(a int, b int); insert into lt values (1,2);
+CREATE TABLE
+INSERT 0 1
+do $$ <<z>> declare a int := 1; r lt; begin perform 1 from lt where lt.a = z.a; raise notice '%', found; select * into z.r from lt; raise notice '%', z.r; update lt set b = z.r.b + 5 where lt.a = z.a; insert into lt values (z.r.*); insert into lt values (z.a, z.r.b); end $$;
+NOTICE:  t
+NOTICE:  (1,2)
+DO
+select * from lt order by 1,2;
+ a | b 
+---+---
+ 1 | 2
+ 1 | 2
+ 1 | 7
+(3 rows)
+
+do $$ #variable_conflict use_variable
+declare a int := 77; begin raise notice '%', (select a from lt limit 1); end $$;
+NOTICE:  77
+DO
+drop table lt; drop function f1; drop function f2;
+DROP TABLE
+DROP FUNCTION
+DROP FUNCTION
+do $$ declare outer int; begin raise notice '%', outer.x; end $$;
+ERROR:  syntax error at or near "."
+LINE 1: ...$ declare outer int; begin raise notice '%', outer.x; end $$...
+                                                             ^
+do $$ begin if 1 = 1 raise notice 'a'; end if; end $$;
+ERROR:  missing "THEN" at end of SQL expression
+LINE 1: do $$ begin if 1 = 1 raise notice 'a'; end if; end $$;
+                                             ^
+do $$ begin if (1 = 1 then raise notice 'a'; end if; end $$;
+ERROR:  mismatched parentheses at or near ";"
+LINE 1: do $$ begin if (1 = 1 then raise notice 'a'; end if; end $$;
+                                                   ^
+do $$ begin if 1 = 1) then raise notice 'a'; end if; end $$;
+ERROR:  mismatched parentheses at or near ")"
+LINE 1: do $$ begin if 1 = 1) then raise notice 'a'; end if; end $$;
+                            ^
+do $$ begin if then raise notice 'a'; end if; end $$;
+ERROR:  missing expression at or near "then"
+LINE 1: do $$ begin if then raise notice 'a'; end if; end $$;
+                       ^
+do $$ begin while 1 loop end; end $$;
+ERROR:  syntax error at or near ";"
+LINE 1: do $$ begin while 1 loop end; end $$;
+                                    ^
+do $$ begin for i in 1..2 loop null; end loop end $$;
+ERROR:  syntax error at or near "end"
+LINE 1: do $$ begin for i in 1..2 loop null; end loop end $$;
+                                                      ^
+do $$ begin for i in 1.. loop null; end loop; end $$;
+ERROR:  missing expression at or near "loop"
+LINE 1: do $$ begin for i in 1.. loop null; end loop; end $$;
+                                 ^
+do $$ begin for 1 in 1..2 loop null; end loop; end $$;
+ERROR:  syntax error at or near "1"
+LINE 1: do $$ begin for 1 in 1..2 loop null; end loop; end $$;
+                        ^
+do $$ begin perform 1 end $$;
+ERROR:  syntax error at end of input
+LINE 1: do $$ begin perform 1 end $$;
+                                  ^
+do $$ begin select 1 end $$;
+ERROR:  unexpected end of function definition at end of input
+LINE 1: do $$ begin select 1 end $$;
+                                 ^
+do $$ begin execute 'select 1' end $$;
+ERROR:  missing "INTO or USING or ;" at end of SQL expression
+LINE 1: do $$ begin execute 'select 1' end $$;
+                                           ^
+do $$ begin execute 'select 1' into y; end $$;
+ERROR:  "y" is not a known variable
+LINE 1: do $$ begin execute 'select 1' into y; end $$;
+                                            ^
+do $$ begin execute 'select 1' using ; end $$;
+ERROR:  missing expression at or near ";"
+LINE 1: do $$ begin execute 'select 1' using ; end $$;
+                                             ^
+do $$ declare x; begin end $$;
+ERROR:  missing data type declaration at or near ";"
+LINE 1: do $$ declare x; begin end $$;
+                       ^
+do $$ declare x int begin end $$;
+ERROR:  incomplete data type declaration at end of input
+LINE 1: do $$ declare x int begin end $$;
+                                      ^
+do $$ declare x numeric(1; begin end $$;
+ERROR:  syntax error at end of input
+LINE 1: do $$ declare x numeric(1; begin end $$;
+                                 ^
+CONTEXT:  invalid type name "numeric(1"
+do $$ declare x int; x text; begin end $$;
+ERROR:  duplicate declaration at or near "x"
+LINE 1: do $$ declare x int; x text; begin end $$;
+                             ^
+do $$ declare x int := ; begin end $$;
+ERROR:  missing expression at or near ";"
+LINE 1: do $$ declare x int := ; begin end $$;
+                               ^
+do $$ declare x int not null; begin end $$;
+ERROR:  variable "x" must have a default value, since it's declared NOT NULL
+LINE 1: do $$ declare x int not null; begin end $$;
+                            ^
+do $$ declare 5 int; begin end $$;
+ERROR:  syntax error at or near "5"
+LINE 1: do $$ declare 5 int; begin end $$;
+                      ^
+do $$ declare x interval minute[]; y text[] := '{a}'; z numeric(4,1)[]; w character varying(3) array[2]; v timestamp with time zone; begin z := array[1.26]; w := '{abc}'; raise notice '% % % %', x, y, z, w; end $$;
+NOTICE:  <NULL> {a} {1.3} {abc}
+DO
+do $$ declare x int$$;
+ERROR:  incomplete data type declaration at end of input
+LINE 1: do $$ declare x int$$;
+                           ^
+do $$ begin $$;
+ERROR:  syntax error at end of input
+LINE 1: do $$ begin $$;
+                    ^
+do $$ begin null $$;
+ERROR:  syntax error at end of input
+LINE 1: do $$ begin null $$;
+                         ^
+do $$ begin null; end; null; $$;
+ERROR:  syntax error at or near "null"
+LINE 1: do $$ begin null; end; null; $$;
+                               ^
+do $$ null; $$;
+ERROR:  syntax error at or near "null"
+LINE 1: do $$ null; $$;
+              ^
+do $$ $$;
+ERROR:  syntax error at end of input
+LINE 1: do $$ $$;
+              ^
+do $$ begin return $$;
+ERROR:  unexpected end of function definition at end of input
+LINE 1: do $$ begin return $$;
+                           ^
+do $$ begin get diagnostics x = row_count; end $$;
+ERROR:  "x" is not a known variable
+LINE 1: do $$ begin get diagnostics x = row_count; end $$;
+                                    ^
+do $$ declare x int; begin get diagnostics x = nonsense; end $$;
+ERROR:  unrecognized GET DIAGNOSTICS item at or near "nonsense"
+LINE 1: do $$ declare x int; begin get diagnostics x = nonsense; end...
+                                                       ^
+do $$ declare x int; begin get diagnostics x = message_text; end $$;
+ERROR:  diagnostics item MESSAGE_TEXT is not allowed in GET CURRENT DIAGNOSTICS
+LINE 1: do $$ declare x int; begin get diagnostics x = message_text;...
+                                   ^
+do $$ declare x int; begin get stacked diagnostics x = row_count; end $$;
+ERROR:  diagnostics item ROW_COUNT is not allowed in GET STACKED DIAGNOSTICS
+LINE 1: do $$ declare x int; begin get stacked diagnostics x = row_c...
+                                   ^
+do $$ declare x int; begin get diagnostics x row_count; end $$;
+ERROR:  syntax error at or near "row_count"
+LINE 1: do $$ declare x int; begin get diagnostics x row_count; end ...
+                                                     ^
+do $$ begin begin null; exception when sqlstate 'abc' then null; end; end $$;
+ERROR:  invalid SQLSTATE code at or near "'abc'"
+LINE 1: do $$ begin begin null; exception when sqlstate 'abc' then n...
+                                                        ^
+do $$ begin begin null; exception when nosuch then null; end; end $$;
+ERROR:  unrecognized exception condition "nosuch"
+CONTEXT:  compilation of PL/pgSQL function "inline_code_block" near line 1
+do $$ begin begin null; exception when others the null; end; end $$;
+ERROR:  syntax error at or near "the"
+LINE 1: do $$ begin begin null; exception when others the null; end;...
+                                                      ^
+do $$ begin if true then null; end; end $$;
+ERROR:  syntax error at or near ";"
+LINE 1: do $$ begin if true then null; end; end $$;
+                                          ^
+do $$ declare x constant int := 1; begin x := 2; end $$;
+ERROR:  variable "x" is declared CONSTANT
+LINE 1: do $$ declare x constant int := 1; begin x := 2; end $$;
+                                                 ^
+do $$ declare x int; begin x := (select 'BeGin); end $$;
+ERROR:  unterminated quoted string at or near "'BeGin); end "
+LINE 1: do $$ declare x int; begin x := (select 'BeGin); end $$;
+                                                ^
+do $$ BEGIN x := 1 +; END $$;
+ERROR:  "x" is not a known variable
+LINE 1: do $$ BEGIN x := 1 +; END $$;
+                    ^
+do $$ declare x int; BEGIN x := 1 +; END $$;
+ERROR:  syntax error at end of input
+LINE 1: do $$ declare x int; BEGIN x := 1 +; END $$;
+                                           ^
+do $$ declare x int; BEGIN x := 1 select; END $$;
+DO
+do $$ declare x int; BEGIN foreach x in ary '{1}' loop end loop; END $$;
+ERROR:  syntax error at or near "ary"
+LINE 1: do $$ declare x int; BEGIN foreach x in ary '{1}' loop end l...
+                                                ^
+do $$ declare x int; BEGIN foreach x slice y in array '{1}' loop end loop; END $$;
+ERROR:  syntax error at or near "y"
+LINE 1: do $$ declare x int; BEGIN foreach x slice y in array '{1}' ...
+                                                   ^
+do $$ BEGIN commit work; END $$;
+ERROR:  syntax error at or near "work"
+LINE 1: do $$ BEGIN commit work; END $$;
+                           ^
+do $$ BEGIN "Foo" := 1; END $$;
+ERROR:  "Foo" is not a known variable
+LINE 1: do $$ BEGIN "Foo" := 1; END $$;
+                    ^
+do $$ BEGIN <<a>> null; END $$;
+ERROR:  syntax error at or near "null"
+LINE 1: do $$ BEGIN <<a>> null; END $$;
+                          ^
+do $$ BEGIN <<a> begin end; END $$;
+ERROR:  syntax error at or near ">"
+LINE 1: do $$ BEGIN <<a> begin end; END $$;
+                       ^
+do $$ BEGIN <<a.b>> begin end; END $$;
+ERROR:  syntax error at or near "a.b"
+LINE 1: do $$ BEGIN <<a.b>> begin end; END $$;
+                      ^
+create table pt(a int, b text); insert into pt values (1,'one'),(2,'two');
+CREATE TABLE
+INSERT 0 2
+create function f4(int, out o text, int) language plpgsql as $$ begin select b into o from pt where a = $1; o := o || $3 || $1; $1 := 5; end $$;
+CREATE FUNCTION
+drop function f4; create function f4(int, out o text, int) language plpgsql as $$ declare p alias for $1; begin p := p + 1; select b into o from pt where a = $1; o := o || $3 || $1 || p; return; end $$;
+DROP FUNCTION
+CREATE FUNCTION
+select f4(1, 7);
+   f4   
+--------
+ two722
+(1 row)
+
+create function f5(pt) returns text language plpgsql as $$ begin return $1.a || $1.b; end $$;
+CREATE FUNCTION
+select f5(pt) from pt order by 1;
+  f5  
+------
+ 1one
+ 2two
+(2 rows)
+
+drop function f4; drop function f5; drop table pt;
+DROP FUNCTION
+DROP FUNCTION
+DROP TABLE
+create function f6(x anyelement, y anyelement) returns text language plpgsql as $$ begin return pg_typeof($1) || ' ' || ($1 + $2); end $$;
+CREATE FUNCTION
+select f6(1, 2), f6(1.5, 2);
+ERROR:  function f6(numeric, integer) does not exist
+LINE 1: select f6(1, 2), f6(1.5, 2);
+                         ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+drop function f6;
+DROP FUNCTION

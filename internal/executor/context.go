@@ -51,10 +51,11 @@ type Context struct {
 	// PREPARE whose statement is being executed: PG reads its literals at
 	// PREPARE, so planning at EXECUTE must read them the same way.
 	PreparedLiterals *PreparedLiteralSettings
-	// Now is the wall-clock value `current_timestamp` and friends
-	// resolve to. Captured once at statement start so retries see
-	// consistent values, matching upstream.
+	// Now is the start of the transaction, the value of `current_timestamp` and
+	// friends. A transaction starts at the time of the message that begins it.
 	Now time.Time
+	// StatementNow is when the client's message came.
+	StatementNow time.Time
 	// MaxRows caps the number of rows the executor produces. Zero
 	// means unlimited. The extended-query protocol's Execute message
 	// passes through here.
@@ -83,6 +84,9 @@ type Context struct {
 	// recordResult is set for the call of a function that returns record. The
 	// function takes it and puts its rows there.
 	recordResult *recordResult
+	// recordArgs are the fields of the arguments that the parameters of type record
+	// of the called function take.
+	recordArgs []recordArg
 
 	// Mctx is the statement-level memory context (M0107-0001).
 	// Operators acquire child ExprContexts from it for per-row
@@ -712,7 +716,8 @@ type Context struct {
 	InTransactionBlock func() bool
 
 	// PLpgSQLCommitChain commits (rollback=false) or rolls back (rollback=true)
-	// the current transaction and immediately begins a fresh one, updating
+	// the current transaction and immediately begins a fresh one (with the
+	// same characteristics if keepModes), updating
 	// Tx and Snap of ctx, the context the statement runs in, and of the
 	// client's statement. It backs PL/pgSQL `COMMIT;` / `ROLLBACK;`
 	// transaction-control statements in a non-atomic execution context (a
@@ -720,9 +725,10 @@ type Context struct {
 	// installed by the dispatch ONLY when the statement runs in auto-commit
 	// mode; inside an explicit BEGIN block and in a routine that a query calls
 	// it is nil, so the runtime raises SQLSTATE 2D000 (invalid transaction termination). M0118-0008.
-	PLpgSQLCommitChain func(ctx *Context, rollback bool) error
+	PLpgSQLCommitChain func(ctx *Context, rollback, keepModes bool) error
 
-	queryLoops []*queryLoop // the FOR loops of PL/pgSQL that ctx is in
+	// IsolationChanged tells the owner of the transaction its new level.
+	IsolationChanged func(transam.IsolationLevel)
 
 	// CommitBetweenRelations commits and begins the next transaction, for a
 	// VACUUM or ANALYZE outside a transaction block, which handles each
@@ -795,6 +801,9 @@ type Context struct {
 	// Cursor gives the position of an open cursor of the session, for WHERE
 	// CURRENT OF; nil if there is no such cursor.
 	Cursor func(name string) (*CursorPosition, error)
+
+	// Portals are the cursors of the session, nil if it has none.
+	Portals Portals
 
 	// CursorRows returns the rows of pg_cursors.
 	CursorRows func() [][]string
@@ -2535,7 +2544,8 @@ func NewContext() *Context {
 	// registry from birth. Allocating here rather than lazily is what makes
 	// it safe to share with parallel workers — a lazily-installed registry
 	// would be a write to a field those workers read concurrently.
-	c := &Context{Now: time.Now(), tempFiles: newTempFileRegistry(), CmdID: storage.InvalidCommandId}
+	now := time.Now()
+	c := &Context{Now: now, StatementNow: now, tempFiles: newTempFileRegistry(), CmdID: storage.InvalidCommandId}
 	c.comboCIDs = &c.comboCIDStore
 	// Child contexts are copies; the pointer makes the counter one for the
 	// statement and the functions it calls, as currentCommandId is.

@@ -186,28 +186,6 @@ func isNotifyStmt(stmt parser.Stmt) bool {
 // of the data-reading statement kinds: a statement not listed simply falls back
 // to the historical lazy pin (at the next separate-message statement), so a
 // miss is conservative, never an SSI/RR correctness hazard. Design 0118-0105.
-// stmtRequiresSnapshot is pquery.c PlannedStmtRequiresSnapshot: every
-// statement takes a snapshot except transaction control, LOCK, SET / RESET /
-// SET TRANSACTION, SHOW, SET CONSTRAINTS and the efficiency exemptions
-// (FETCH / MOVE, LISTEN, NOTIFY, UNLISTEN, CHECKPOINT). It decides whether a
-// REPEATABLE READ / SERIALIZABLE transaction's snapshot is pinned before the
-// statement runs: those statements "need to be executable at the start of a
-// transaction-snapshot-mode transaction without freezing a snapshot".
-// M0095-0004i12.
-func stmtRequiresSnapshot(stmt parser.Stmt) bool {
-	switch stmt.(type) {
-	case *parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt,
-		*parser.SavepointStmt, *parser.ReleaseSavepointStmt, *parser.RollbackToSavepointStmt,
-		*parser.PrepareTransactionStmt, *parser.CommitPreparedStmt, *parser.RollbackPreparedStmt,
-		*parser.LockTableStmt,
-		*parser.SetStmt, *parser.ResetStmt, *parser.SetTransactionStmt,
-		*parser.ShowStmt, *parser.SetConstraintsStmt,
-		*parser.FetchStmt, *parser.ListenStmt, *parser.NotifyStmt, *parser.UnlistenStmt,
-		*parser.CheckpointStmt:
-		return false
-	}
-	return true
-}
 
 func stmtTakesSnapshot(stmt parser.Stmt) bool {
 	switch stmt.(type) {

@@ -3352,12 +3352,10 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 			Message: fmt.Sprintf("DO block language %q is not supported in v0", s.Language)}
 	}
 	o.ctx.loadPLpgSQL()
-	block, err := plpgsql.Parse(s.Body)
+	r := &catalog.Routine{Name: "inline_code_block", Language: s.Language, Body: s.Body, ReturnType: catalog.Type{Name: "void"}}
+	block, err := plpgsql.ParseFunction(s.Body, outerNames(r))
 	if err == nil {
-		err = checkCompiled(&catalog.Routine{ReturnType: catalog.Type{Name: "void"}}, block)
-	}
-	if err == nil && checkFunctionBodies(o.ctx) {
-		err = checkQueries(block)
+		err = checkReturns(r, block)
 	}
 	if err != nil {
 		if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" {
@@ -3365,10 +3363,14 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 		}
 		return &ExecError{Code: "P0000", Pos: s.Pos(), Message: "invalid PL/pgSQL DO body: " + err.Error()}
 	}
-	if err := checkDeclaredTypes(o.ctx, block, &catalog.Routine{Name: "inline_code_block", Body: s.Body}); err != nil {
+	if err := checkDeclaredTypes(o.ctx, block, r); err != nil {
 		return err
 	}
-	r := &catalog.Routine{Name: "(anonymous)", Language: s.Language, Body: s.Body}
+	if checkFunctionBodies(o.ctx) {
+		if err := checkQueries(o.ctx, block, r); err != nil {
+			return err
+		}
+	}
 	frame := newPLpgSQLFrame()
 	outer := o.ctx.errContexts
 	defer func() { o.ctx.errContexts = outer }()
@@ -6460,8 +6462,11 @@ func checkAttributeNamesTypes(cols []catalog.Column, view bool) error {
 		return &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", name)}
 	}
 	for _, c := range cols {
-		if c.Type.Name == "record" {
-			return &ExecError{Code: "42P16", Message: fmt.Sprintf("column \"%s\" has pseudo-type %s", c.Name, map[bool]string{false: "record", true: "record[]"}[c.Type.IsArray])}
+		if name := c.Type.Name; name == "record" || name == "void" {
+			if c.Type.IsArray {
+				name += "[]"
+			}
+			return &ExecError{Code: "42P16", Message: fmt.Sprintf("column \"%s\" has pseudo-type %s", c.Name, name)}
 		}
 	}
 	return nil
@@ -17030,7 +17035,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			return err
 		}
 	}
-	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, ReturnType: catalog.Type{Name: s.ReturnType.Name}, ReturnsSet: s.ReturnsSet, ArgModes: argModes, ArgNames: functionArgNames(s.Args)}); err != nil {
+	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, ReturnType: catalog.Type{Name: s.ReturnType.Name}, ReturnsSet: s.ReturnsSet, ArgTypes: argTypes, ArgModes: argModes, ArgNames: functionArgNames(s.Args)}); err != nil {
 		return err
 	}
 	retType, retTypeOID := routineType(o.ctx, s.ReturnType)
@@ -17168,16 +17173,16 @@ func checkFunctionBodies(ctx *Context) bool {
 
 // checkPLpgSQLBody raises at CREATE the errors that PostgreSQL's compiler has too.
 func (o *ddlOp) checkPLpgSQLBody(lang, body string, r *catalog.Routine) error {
-	if lang != "plpgsql" || !checkFunctionBodies(o.ctx) {
+	if lang != "plpgsql" {
 		return nil
 	}
-	r.Body = body
-	b, err := parsePLpgSQLBody(body)
-	if err == nil {
-		err = checkCompiled(r, b)
+	if err := checkPLpgSQLSignature(o.ctx, r); err != nil || !checkFunctionBodies(o.ctx) {
+		return err
 	}
+	r.Body = body
+	b, err := parsePLpgSQLBody(r)
 	if err == nil {
-		err = checkQueries(b)
+		err = checkReturns(r, b)
 	}
 	if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" {
 		return compileErrorAtCreate(o.ctx, se, r.Name, body)
@@ -17185,7 +17190,10 @@ func (o *ddlOp) checkPLpgSQLBody(lang, body string, r *catalog.Routine) error {
 	if err != nil {
 		return nil
 	}
-	return checkDeclaredTypes(o.ctx, b, r)
+	if err := checkDeclaredTypes(o.ctx, b, r); err != nil {
+		return err
+	}
+	return checkQueries(o.ctx, b, r)
 }
 
 // validateSQLFunctionBody validates the body of a SQL-language function at
@@ -17282,8 +17290,14 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 		case *parser.SelectStmt:
 			// A record or composite result takes several columns
 			// (check_sql_fn_retval); only a scalar result is checked here.
-			rowResult := o.ctx.Catalog != nil && isRowType(o.ctx, catalog.Type{Name: retTypeRaw})
-			if !s.ReturnsSet && !rowResult {
+			rowResult := strings.EqualFold(retTypeRaw, "record")
+			if o.ctx.Catalog != nil && !rowResult {
+				_, rowResult = catalog.OwnCompositeColumns(ctxPlanCatalogBase(o.ctx), catalog.Type{Name: retTypeRaw})
+			}
+			for _, a := range s.Args {
+				rowResult = rowResult || s.ReturnsSet && (a.Mode == parser.FuncArgOut || a.Mode == parser.FuncArgInout)
+			}
+			if !rowResult {
 				// Check column count for scalar returns.
 				nTargets := len(l.Targets)
 				if l.ValuesRows != nil && len(l.Targets) == 0 {
@@ -17302,7 +17316,13 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 				}
 				// Check if the SELECT target type is incompatible with return type.
 				if nTargets == 1 {
-					if err := checkSQLFuncReturnTypeBasic(l.Targets[0].Expr, retTypeName, funcName, s.Pos()); err != nil {
+					first := func() parser.Expr {
+						if len(l.Targets) == 0 {
+							return l.ValuesRows[0][0]
+						}
+						return l.Targets[0].Expr
+					}
+					if err := checkSQLFuncReturnTypeBasic(first(), retTypeName, funcName, s.Pos()); err != nil {
 						return err
 					}
 				}
@@ -17906,7 +17926,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 			}
 		}
 	}
-	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, IsProcedure: true, ArgModes: argModes, ArgNames: functionArgNames(s.Args)}); err != nil {
+	if err := o.checkPLpgSQLBody(lang, s.Body, &catalog.Routine{Name: s.Name.Name, IsProcedure: true, ArgTypes: argTypes, ArgModes: argModes, ArgNames: functionArgNames(s.Args)}); err != nil {
 		return err
 	}
 	r := &catalog.Routine{

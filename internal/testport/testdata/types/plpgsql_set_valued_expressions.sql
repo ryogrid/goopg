@@ -1,0 +1,20 @@
+-- Functions that return a set in the expressions of PL/pgSQL, which are then no simple ones.
+create function s(n int) returns setof int language plpgsql as $$ begin for i in 1..n loop return next i; end loop; end $$;
+do $$ declare x int; begin x := s(3); raise notice '%', x; end $$;
+do $$ declare x int; begin x := s(1); raise notice '%', x; end $$;
+do $$ begin if s(1) = 1 then raise notice 'y'; end if; end $$;
+select case when s(2) > 1 then 1 end;
+select 1 where s(2) > 1;
+select coalesce(s(2), 1);
+create function s2(n int) returns setof int language sql as $$ select g from generate_series(1,n) g $$;
+do $$ declare x int; begin x := s2(0); raise notice '%', x; x := 1 + s2(1); raise notice '%', x; x := s2(2) + 1; end $$;
+do $$ begin if s2(2) > 0 then raise notice 'y'; end if; end $$;
+do $$ begin raise notice '%', s2(2); end $$;
+do $$ begin perform s2(2); raise notice 'ok'; end $$;
+do $$ begin perform s2(0); raise notice '%', found; perform s2(3); raise notice '%', found; perform nosuch(); end $$;
+do $$ declare x int; begin perform generate_series(1,3); raise notice '%', found; perform generate_series(1,0); raise notice '%', found; x := generate_series(4,4); raise notice '%', x; x := generate_series(4,5); end $$;
+do $$ declare x int; begin perform 1 + s2(2); raise notice '%', found; x := unnest('{1,2}'::int[]); end $$;
+do $$ declare x int; begin x := unnest('{1}'::int[]); raise notice '%', x; if generate_series(1,2) = 1 then raise notice 'y'; end if; end $$;
+do $$ declare x int; begin for x in 1..s2(1) loop raise notice 'l %', x; end loop; while s2(0) loop null; end loop; return; end $$;
+create function r3() returns int language plpgsql as $$ begin return s2(3); end $$; select r3();
+create function r1() returns int language plpgsql as $$ begin return s2(1); end $$; select r1();

@@ -115,7 +115,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			return nil, &extendedQueryError{Code: errcodes.SyntaxError, Message: "extended query may contain only one statement"}
 		}
 		stmt = stmts[0]
-		takesSnapshot = stmtRequiresSnapshot(stmt)
+		takesSnapshot = executor.StmtRequiresSnapshot(stmt)
 		// LISTEN / NOTIFY / UNLISTEN are handled at the server layer (the planner
 		// has no node for them). The simple path intercepts them before planning
 		// (dispatch.go:2671); the extended path must too, or they fail at
@@ -293,6 +293,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}
 	// A CALL or DO outside a block and a pipeline may end the transaction, as on
 	// the simple path.
+	ectx.IsolationChanged = own.isolationChanged
 	if own.open && !sess.InTransactionBlock() {
 		ectx.PLpgSQLCommitChain = own.chain
 		ectx.CommitBetweenRelations = own.betweenRelations(stmt)
@@ -417,6 +418,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// by an earlier message reaches the explicit COMMIT of a later one.
 	// M0134-0072.
 	if bs, ok := ectx.Session.(*executor.BasicSession); ok {
+		if takesSnapshot {
+			bs.NoteSnapshot()
+		}
 		bs.SetOnCommitActions(connTx.OnCommitActions)
 	}
 	// Wire session-authorization/role tracking so a SET SESSION AUTHORIZATION

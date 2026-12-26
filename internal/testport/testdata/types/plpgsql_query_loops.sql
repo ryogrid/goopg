@@ -1,0 +1,24 @@
+-- A loop over a query reads its rows through a portal, a few at a time.
+create table lt(a int primary key, b text); insert into lt select g, 'r'||g from generate_series(1,200) g;
+do $$ declare r record; n int := 0; begin for r in select * from lt order by a loop n := n + 1; update lt set b = b || 'x' where a = r.a; exit when n = 60; end loop; raise notice '%', n; end $$;
+select count(*) from lt where b like '%x';
+do $$ declare r record; begin for r in select 12 / (12 - a) as q from lt order by a loop raise notice '%', r.q; end loop; end $$;
+do $$ declare r record; begin for r in select 11 / (15 - a) as q from lt order by a loop raise notice '%', r.q; end loop; end $$;
+do $$ declare r record; begin for r in select a from lt where a > 900 loop null; end loop; raise notice '% %', r, found; end $$;
+do $$ declare r record; begin for r in select a from lt order by a loop delete from lt where a = r.a; commit; end loop; end $$;
+select count(*) from lt; insert into lt select g, 'r'||g from generate_series(1,20) g;
+do $$ declare r record; begin for r in select a from lt order by a loop truncate lt; end loop; end $$;
+do $$ declare r record; begin for r in select a from lt order by a loop begin insert into lt values (r.a); exception when unique_violation then null; end; end loop; raise notice '%', r.a; end $$;
+do $$ declare r record; s record; n int := 0; begin for r in select a from lt order by a loop for s in execute 'select a from lt where a < $1' using r.a loop n := n + s.a; continue when s.a % 2 = 0; end loop; end loop; raise notice '%', n; end $$;
+create function lf(n int) returns setof int language plpgsql as $$ declare r record; begin for r in select a from lt where a <= n order by a loop return next r.a; return query select x from generate_series(1, 2) x; end loop; end $$;
+select sum(x) from lf(5) x; do $$ declare r record; begin for r in select * from lf(2) loop raise notice '%', r; end loop; end $$;
+create function lb(int) returns int language plpgsql as $$ begin return 1 / (3 - $1); end $$;
+do $$ declare r record; begin for r in select lb(a) from lt loop null; end loop; end $$;
+do $$ declare c refcursor; r record; begin open c for select lb(a) from lt; loop fetch c into r; exit when not found; end loop; end $$;
+do $$ declare r record; begin for r in insert into lt values (31), (32) returning a loop raise notice '%', r.a; exit; end loop; end $$;
+select count(*) from lt where a > 30;
+do $$ declare r record; begin for r in insert into lt values (31) loop raise notice '%', r.a; exit; end loop; end $$;
+do $$ declare r record; begin for r in execute 'create table zz(a int)' loop raise notice '%', r.a; exit; end loop; end $$;
+do $$ declare r record; begin for r in explain (costs off) select 1 loop raise notice '%', r; end loop; end $$;
+do $$ declare c refcursor; n name; begin open c for select 1; for n in select statement from pg_cursors order by 1 loop raise notice '%', n; end loop; end $$;
+drop table lt; drop function lf; drop function lb;

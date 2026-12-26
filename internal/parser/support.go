@@ -1267,6 +1267,8 @@ type txModes struct {
 	// last one (transaction_read_only is set item by item, so the later item
 	// wins). M0149-0009a.
 	rwSet bool
+	// defSet is the same for DEFERRABLE and NOT DEFERRABLE.
+	defSet bool
 }
 
 // constrAttrs carries a table-level constraint's ConstraintAttributeSpec
@@ -1787,8 +1789,8 @@ func mergeTxModes(acc, next *txModes) *txModes {
 	if next.rwSet {
 		acc.ro, acc.rwSet = next.ro, true
 	}
-	if next.def {
-		acc.def = true
+	if next.defSet {
+		acc.def, acc.defSet = next.def, true
 	}
 	return acc
 }

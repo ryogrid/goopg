@@ -202,7 +202,7 @@ func usesDomain(ctx *Context, t catalog.Type) (bool, error) { return usesDomainD
 
 func usesDomainDepth(ctx *Context, t catalog.Type, depth int) (bool, error) {
 	name := strings.TrimSuffix(t.Name, "[]")
-	if ctx == nil || catalog.TypeNameToOID(name) != catalog.OIDText || name == "text" || depth > 16 {
+	if ctx == nil || catalog.TypeNameToOID(name) != catalog.OIDText || name == "text" || name == "record" || depth > 16 {
 		return false, nil
 	}
 	if c, err := domainOfType(ctx, name); c != nil || err != nil {
