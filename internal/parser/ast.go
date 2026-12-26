@@ -4711,9 +4711,9 @@ type CreateDomainStmt struct {
 	// NotNullName is the explicit `CONSTRAINT name NOT NULL` name ("" for a
 	// bare NOT NULL: the executor generates `<domain>_not_null`). M0110-0001e.
 	NotNullName string
-	// NullClauseError is DefineDomain's conflicting / redundant NULL-ness
+	// ClauseErr is DefineDomain's second DEFAULT or conflicting / redundant NULL-ness
 	// clause error, raised by the executor (nil when the clauses agree).
-	NullClauseError *DomainNullError
+	ClauseErr *DomainClauseError
 	// Collation is the COLLATE clause (nil when absent: the domain takes the
 	// base type's collation). M0110-0001e1.
 	Collation *ObjectName
@@ -4724,9 +4724,9 @@ type CreateDomainStmt struct {
 // TypePos is the base type name's byte offset. M0110-0001e1.
 func (s *CreateDomainStmt) TypePos() int { return s.typePos }
 
-// DomainNullError is a CREATE DOMAIN NULL / NOT NULL clause conflict:
+// DomainClauseError is a CREATE DOMAIN DEFAULT / NULL / NOT NULL clause conflict:
 // SQLSTATE, message and the offending clause's byte offset. M0110-0001e.
-type DomainNullError struct {
+type DomainClauseError struct {
 	Code    string
 	Message string
 	Pos     int

@@ -24638,9 +24638,6 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if err := o.checkTypeFor(isTempSchemaName(s.Schema), s.BaseType); err != nil {
 		return err
 	}
-	if e := s.NullClauseError; e != nil { // M0110-0001e
-		return &ExecError{Code: e.Code, Pos: e.Pos, Message: e.Message}
-	}
 	cat, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return nil
@@ -24656,6 +24653,9 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	}
 	if pseudoTypeOf(o.ctx, parser.ColumnType{Name: s.BaseType}) != "" {
 		return &ExecError{Code: "42804", Pos: s.TypePos(), Message: fmt.Sprintf("\"%s\" is not a valid base type for a domain", s.BaseType)}
+	}
+	if e := s.ClauseErr; e != nil { // M0110-0001e
+		return &ExecError{Code: e.Code, Pos: e.Pos, Message: e.Message}
 	}
 	baseType := catalog.Type{Name: s.BaseType, Args: s.BaseTypeArgs}
 	// Resolve the domain's schema to a namespace OID first: the registry is

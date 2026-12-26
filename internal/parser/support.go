@@ -3384,8 +3384,13 @@ func domainCollate(n ObjectName) domainOp {
 	return func(d *CreateDomainStmt) { d.Collation = &n }
 }
 
-func domainDefault(e Expr) domainOp {
-	return func(d *CreateDomainStmt) { d.Default = e }
+func domainDefault(e Expr, pos int) domainOp {
+	return func(d *CreateDomainStmt) {
+		if d.Default != nil && d.ClauseErr == nil {
+			d.ClauseErr = &DomainClauseError{Code: "42601", Message: "multiple default expressions", Pos: pos}
+		}
+		d.Default = e
+	}
 }
 
 func domainNoop() domainOp { return func(*CreateDomainStmt) {} }
@@ -3448,12 +3453,12 @@ func applyDomainConstraints(st *CreateDomainStmt, v any) {
 			// typecmds.c DefineDomain CONSTR_NOTNULL / CONSTR_NULL: a second
 			// NULL-ness clause is "conflicting" when it flips the setting and
 			// "redundant" for a repeated NOT NULL. M0110-0001e.
-			if nullDefined && st.NullClauseError == nil {
+			if nullDefined && st.ClauseErr == nil {
 				switch {
 				case f.notNull && !st.NotNull, !f.notNull && st.NotNull:
-					st.NullClauseError = &DomainNullError{Code: "42601", Message: "conflicting NULL/NOT NULL constraints", Pos: f.pos}
+					st.ClauseErr = &DomainClauseError{Code: "42601", Message: "conflicting NULL/NOT NULL constraints", Pos: f.pos}
 				case f.notNull:
-					st.NullClauseError = &DomainNullError{Code: "42P17", Message: "redundant NOT NULL constraint definition", Pos: f.pos}
+					st.ClauseErr = &DomainClauseError{Code: "42P17", Message: "redundant NOT NULL constraint definition", Pos: f.pos}
 				}
 			}
 			nullDefined = true
