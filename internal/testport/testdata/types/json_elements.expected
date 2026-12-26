@@ -83,3 +83,27 @@ select '{"a": {"b": 1}}'::jsonb #> array['a', null], '{"NULL": 1}'::json #> arra
           |          | 1        | {"a": {"b": 1}}
 (1 row)
 
+select '5'::jsonb->0, '5'::jsonb->-1, '5'::jsonb->1, '"a"'::jsonb->>0, 'null'::jsonb->0, 'null'::jsonb->>0, '5'::jsonb->'0', '{}'::jsonb->0, ('{"a": 7}'::jsonb->'a')->0, ('{"a": 7}'::json->'a')->0;
+ ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------+----------+----------+----------+----------+----------
+ 5        | 5        |          | a        | null     |          |          |          | 7        | 
+(1 row)
+
+create table s(j jsonb, i int); insert into s values ('5', 0), ('"b"', -1), ('{"a": 7}', 0), (null, 0), ('null', 0);
+CREATE TABLE
+INSERT 0 5
+select j->0, j->i, j->>i, (j->'a')->0 from s; select count(*) from s where j->0 = '5';
+ ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------
+ 5        | 5        | 5        | 
+ "b"      | "b"      | b        | 
+          |          |          | 7
+          |          |          | 
+ null     | null     |          | 
+(5 rows)
+
+ count 
+-------
+     1
+(1 row)
+

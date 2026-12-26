@@ -828,6 +828,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		} else {
 			result, err = evalBinary(x.Op, left, right, x.Pos(), ctx)
 		}
+		if err == nil && result.IsNull() && isJSONArrow(x.Op) && jsonbOperand(x) {
+			result = jsonbScalarElement(x.Op, left, right)
+		}
 		if err != nil {
 			return Datum{}, err
 		}

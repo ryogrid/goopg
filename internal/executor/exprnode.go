@@ -397,6 +397,9 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 				(*s)[idx].payload[16] |= 128
 			}
 		}
+		if isJSONArrow(t.Op) && jsonbOperand(t) {
+			(*s)[idx].payload[16] |= 16
+		}
 		return idx
 
 	case *optimizer.CastExpr:
@@ -927,6 +930,9 @@ func evalFastBinaryApply(n *ExprNode, op parser.OpCode, lp, rp *Datum, ctx *Cont
 		result, err = evalConcat(left, right, pos, ctx, mode)
 	} else {
 		result, err = evalBinary(op, left, right, pos, ctx)
+		if err == nil && result.IsNull() && isJSONArrow(op) && n.payload[16]&16 != 0 {
+			result = jsonbScalarElement(op, left, right)
+		}
 	}
 	if err != nil {
 		return err

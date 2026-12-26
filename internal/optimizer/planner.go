@@ -18248,6 +18248,12 @@ func exprType(e Expr) catalog.Type {
 		case parser.OpBitShiftLeft, parser.OpBitShiftRight:
 			// Shift ops return the type of the left operand.
 			return exprType(x.Left)
+		case parser.OpJSONGet, parser.OpJSONPathGet:
+			if n := exprType(x.Left).Name; n == "json" || n == "jsonb" {
+				return catalog.Type{Name: n}
+			}
+		case parser.OpJSONGetText, parser.OpJSONPathGetText:
+			return catalog.Type{Name: "text"}
 		}
 		return catalog.Type{Name: "unknown"}
 	case *UnaryOp:
