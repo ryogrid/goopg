@@ -4484,8 +4484,8 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				st.numericSum = s
 			}
 		case KindInt:
-			r, ok := addInt64Overflow(st.sum, arg.Int)
-			if !ok {
+			r := st.sum + arg.Int
+			if (st.sum^r)&(arg.Int^r) < 0 { // the sum has a sign that neither has
 				if err := st.spillIntSum(call); err != nil {
 					return err
 				}
