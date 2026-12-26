@@ -1026,6 +1026,21 @@ func (nm *explainNames) resolveLabelInAncestorSrc(anc optimizer.Node, colName st
 		if node == nil || n > 1 {
 			return
 		}
+		if ap, ok := node.(*optimizer.SetOp); ok && len(ap.PartitionwiseParents) > 0 {
+			// Its columns are those of the parents, not of their members.
+			for _, c := range ap.Output() {
+				if c.Name != colName || src != 0 && c.SourceTableIdx != src {
+					continue
+				}
+				for _, par := range ap.PartitionwiseParents {
+					if name := nm.bySource[par.RTID]; name != "" && appendRelSourceIdx(par) == c.SourceTableIdx && name != hit {
+						n++
+						hit = name
+					}
+				}
+			}
+			return
+		}
 		if base, ok := explainRelBaseName(node); ok && (src == 0 || nodeHasSrc(node, src)) {
 			if d := nm.disambiguatedName(node); d != "" {
 				base = d
@@ -1039,6 +1054,9 @@ func (nm *explainNames) resolveLabelInAncestorSrc(anc optimizer.Node, colName st
 					break
 				}
 			}
+		}
+		if ap, ok := node.(*optimizer.SetOp); ok && ap.RTID != 0 && ap.AppendRelName != "" && !ap.IsUnionAllAppendRel() {
+			return // a reference to a member is printed as one to the parent
 		}
 		for _, c := range nameChildren(node) {
 			walk(c)
@@ -1072,6 +1090,9 @@ func (nm *explainNames) resolveInAncestor(anc optimizer.Node, colName string) st
 					break
 				}
 			}
+		}
+		if ap, ok := node.(*optimizer.SetOp); ok && ap.RTID != 0 && ap.AppendRelName != "" && !ap.IsUnionAllAppendRel() {
+			return // a reference to a member is printed as one to the parent
 		}
 		for _, c := range nameChildren(node) {
 			walk(c)

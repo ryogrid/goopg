@@ -19606,7 +19606,8 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 		return nil, err
 	}
 	ps := parent.settings
-	ps.existsSublinkBody = true
+	ps.existsSublinkBody = readsPlannedCTE(sub, parent.cat)
+	ps.TupleFraction = 1 // make_subplan: just like a LIMIT 1
 	draft := false
 	if st := planStateOf(parent.cat); st != nil && st.draft == nil && slices.Contains(parent.draftExists, x) {
 		st.draft = &draft
@@ -19659,7 +19660,8 @@ func (ctx *resolveContext) planDraftsAgain(pred Expr) error {
 			continue
 		}
 		ps := ctx.settings
-		ps.existsSublinkBody = true
+		ps.existsSublinkBody = readsPlannedCTE(ex.Subquery, ctx.cat)
+		ps.TupleFraction = 1 // make_subplan: just like a LIMIT 1
 		inner, err := planSelectWithParent(ex.Subquery, ctx.cat, ctx, ps, rtableScopeFrom(ctx))
 		if err != nil {
 			return err
