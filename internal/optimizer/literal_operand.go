@@ -17,18 +17,19 @@ import (
 // InputLiteral runs the input function of a type for a literal and gives the text
 // of its output function. The error is a *PlanError; ok is false for a type whose
 // literals the executor cannot read. The executor registers it.
-var InputLiteral func(env partition.Env, typ, text string, pos int) (out string, ok bool, err error)
+var InputLiteral func(env partition.Env, typ string, typmod int64, text string, pos int) (out string, ok bool, err error)
 
 // literalTyper gives the untyped literals of a statement their types, as
 // coerce_type (parse_coerce.c) does during parse analysis: a value that the type
 // does not accept is an error there, whether or not a row is ever compared.
 type literalTyper struct {
-	cat catalog.Catalog
+	cat    catalog.Catalog
+	typmod int64 // of an interval, else 0
 	argTyper
 }
 
 func newLiteralTyper(cat catalog.Catalog) literalTyper {
-	return literalTyper{cat, argTyper{parsefunc.NewCatalog(cat)}}
+	return literalTyper{cat: cat, argTyper: argTyper{parsefunc.NewCatalog(cat)}}
 }
 
 // openLiteral is e if it is a quoted literal without a type.
@@ -255,7 +256,7 @@ func (t literalTyper) input(name string, lit *StringConst) (string, bool, error)
 	if st := planStateOf(t.cat); st != nil && st.settings.DateStyle != "" {
 		settings = st.settings
 	}
-	text, ok, err := InputLiteral(PruneEnv(im, settings), name, lit.Value, lit.pos)
+	text, ok, err := InputLiteral(PruneEnv(im, settings), name, t.typmod, lit.Value, lit.pos)
 	if pe, isPlan := err.(*PlanError); isPlan {
 		pe.literal = true
 	}

@@ -15,7 +15,7 @@ func init() { optimizer.InputLiteral = inputLiteral }
 
 // inputLiteral is optimizer.InputLiteral. The text is in the ISO style, which
 // reads the same under every DateStyle.
-func inputLiteral(env partition.Env, typ, text string, pos int) (out string, ok bool, err error) {
+func inputLiteral(env partition.Env, typ string, typmod int64, text string, pos int) (out string, ok bool, err error) {
 	defer func() {
 		if recover() != nil {
 			out, ok, err = "", false, nil // the plan evaluates the literal
@@ -33,7 +33,12 @@ func inputLiteral(env partition.Env, typ, text string, pos int) (out string, ok 
 		}
 		return out, true, nil
 	}
-	d, err := typedFieldInput(env.(*Context), catalog.Type{Name: elem, IsArray: isArray}, text, pos)
+	var d Datum
+	if typmod != 0 {
+		d, err = applyIntervalCastTypmod(env.(*Context), NewStringDatum(text), typmod, pos)
+	} else {
+		d, err = typedFieldInput(env.(*Context), catalog.Type{Name: elem, IsArray: isArray}, text, pos)
+	}
 	if e, isExec := err.(*ExecError); isExec {
 		switch {
 		case strings.HasPrefix(e.Code, "0A"), strings.HasPrefix(e.Code, "XX"), e.Code == "":

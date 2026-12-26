@@ -41,3 +41,13 @@ create policy pp on a using (id = 'zz');
 create rule rr as on insert to a where new.id > 'zz' do nothing;
 create function f(a int default 'zz') returns int language sql as 'select 1';
 create trigger tt before insert on a for each row when (new.id > 'zz') execute function suppress_redundant_updates_trigger();
+-- the fields of an interval decide how it is read
+create domain dv1 as interval day to hour default '3 4';
+create table ivd(a interval day to hour default '3 4');
+create table ive(a interval day to hour default '3 x');
+create table ive(a interval hour default 'zz');
+create domain dve as interval(2) default 'zz';
+create table iv2(a interval(1) default '1.26', b interval year default '3', c interval minute default null); insert into iv2 default values; select * from iv2;
+alter table iv2 alter c set default '1:x', alter b set default '4'; alter table iv2 alter b set default '4'; insert into iv2 default values; table iv2; \d iv2
+insert into ivd default values; table ivd;
+drop table ivd, iv2; drop domain dv1;

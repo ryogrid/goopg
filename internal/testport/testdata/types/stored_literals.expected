@@ -155,3 +155,55 @@ create trigger tt before insert on a for each row when (new.id > 'zz') execute f
 ERROR:  invalid input syntax for type integer: "zz"
 LINE 1: ...tt before insert on a for each row when (new.id > 'zz') exec...
                                                              ^
+-- the fields of an interval decide how it is read
+create domain dv1 as interval day to hour default '3 4';
+CREATE DOMAIN
+create table ivd(a interval day to hour default '3 4');
+CREATE TABLE
+create table ive(a interval day to hour default '3 x');
+ERROR:  invalid input syntax for type interval: "3 x"
+LINE 1: create table ive(a interval day to hour default '3 x');
+                                                        ^
+create table ive(a interval hour default 'zz');
+ERROR:  invalid input syntax for type interval: "zz"
+LINE 1: create table ive(a interval hour default 'zz');
+                                                 ^
+create domain dve as interval(2) default 'zz';
+ERROR:  invalid input syntax for type interval: "zz"
+LINE 1: create domain dve as interval(2) default 'zz';
+                                                 ^
+create table iv2(a interval(1) default '1.26', b interval year default '3', c interval minute default null); insert into iv2 default values; select * from iv2;
+CREATE TABLE
+INSERT 0 1
+     a      |    b    | c 
+------------+---------+---
+ 00:00:01.3 | 3 years | 
+(1 row)
+
+alter table iv2 alter c set default '1:x', alter b set default '4'; alter table iv2 alter b set default '4'; insert into iv2 default values; table iv2; \d iv2
+ERROR:  invalid input syntax for type interval: "1:x"
+ALTER TABLE
+INSERT 0 1
+     a      |    b    | c 
+------------+---------+---
+ 00:00:01.3 | 3 years | 
+ 00:00:01.3 | 4 years | 
+(2 rows)
+
+                             Table "public.iv2"
+ Column |      Type       | Collation | Nullable |          Default          
+--------+-----------------+-----------+----------+---------------------------
+ a      | interval(1)     |           |          | '00:00:01.3'::interval(1)
+ b      | interval year   |           |          | '4 years'::interval year
+ c      | interval minute |           |          | 
+
+insert into ivd default values; table ivd;
+INSERT 0 1
+        a        
+-----------------
+ 3 days 04:00:00
+(1 row)
+
+drop table ivd, iv2; drop domain dv1;
+DROP TABLE
+DROP DOMAIN

@@ -104,6 +104,9 @@ func CheckDefault(cat catalog.Catalog, e Expr, col *catalog.Column) error {
 	}
 	if openLiteral(e) != nil { // the length is applied when the default is used
 		t := newLiteralTyper(cat)
+		if col.Type.Name == "interval" && !col.Type.IsArray && len(col.Type.Args) > 0 { // interval_in reads '3 4' by the fields
+			t.typmod = int64(catalog.AttTypmodForOID(parsefunc.IntervalOID, col.Type.Args))
+		}
 		return t.coerce(&e, t.c.TypeOID(col.Type))
 	}
 	_, err := newAssigner(cat, &catalog.Table{}).assignTo(col, e, 0, true)
