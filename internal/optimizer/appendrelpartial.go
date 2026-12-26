@@ -40,8 +40,14 @@ func (s *searchCtx) addPartitionPartialPaths() {
 		for j, m := range members {
 			c := sized.rels[j]
 			var p *Path
-			if sized.fills[j] != nil { // the member's columns are the table's
+			if sized.fills[j] != nil {
 				p = s.partialMemberScan(c, m, s.relInfos[i])
+			} else if c.memberScan != nil {
+				if p = s.partialMemberScan(c.memberScan, m, s.relInfos[i]); p != nil {
+					p = &Path{Kind: PathAppendMember, Rel: c, Children: []*Path{p}, member: c.memberOf,
+						Cost: p.Cost, Rows: p.Rows, DisabledNodes: p.DisabledNodes, ParallelSafe: true, ParallelWorkers: p.ParallelWorkers}
+					s.baseRelNarrowedWidths(rel).applyTo(p)
+				}
 			}
 			if p == nil {
 				partial = nil
