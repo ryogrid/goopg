@@ -839,8 +839,8 @@ func hasRangeClause(clauses []indexPathClause) bool {
 // clause on index column 0, none of them equality — anything else is a
 // producer bug, like the equality arm's panics.
 func createRangeIndexScanPlan(p *Path, id *scanIdentity, rewrap scanLeafRewrap) Node {
-	if p.IndexOnly || p.RequiredOuter != 0 {
-		panic(fmt.Sprintf("createPlan: range PathIndexScan on %s must be a plain unparameterised scan", p.IndexInfo.Name))
+	if p.IndexOnly || p.RequiredOuter != 0 && len(equalityClauses(p.IndexClauses)) == 0 {
+		panic(fmt.Sprintf("createPlan: range PathIndexScan on %s must be a plain scan, with a key if it has parameters", p.IndexInfo.Name))
 	}
 	is := &IndexScan{
 		pos:                   id.pos,

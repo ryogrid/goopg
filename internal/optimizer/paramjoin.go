@@ -125,8 +125,7 @@ func paramJoinLeafOK(p *Path) bool {
 		return true
 	}
 	ip := paramProbeIndexPath(p)
-	return ip != nil && len(ip.IndexClauses) > 0 &&
-		!hasRangeClause(ip.IndexClauses) && len(ip.IndexClauses[0].saop) == 0
+	return ip != nil && len(ip.IndexClauses) > 0 && len(ip.IndexClauses[0].saop) == 0
 }
 
 // paramProbeIndexPath is the index path whose clauses a parameterised probe
@@ -384,7 +383,8 @@ func bindParamProbe(what string, probe Node, idxPath *Path, outerLay outputLayou
 		panic(fmt.Sprintf("createPlan: %s probe %T has no index path to bind", what, probe))
 	}
 	keys := make([]Expr, 0, len(idxPath.IndexClauses))
-	for _, c := range idxPath.IndexClauses {
+	eq := equalityClauses(idxPath.IndexClauses)
+	for _, c := range eq {
 		if c.key == nil {
 			panic(fmt.Sprintf("createPlan: %s probe clause with no key", what))
 		}
@@ -402,7 +402,7 @@ func bindParamProbe(what string, probe Node, idxPath *Path, outerLay outputLayou
 	if !ok {
 		panic(fmt.Sprintf("createPlan: %s bitmap probe over %T", what, bhs.Outer))
 	}
-	if len(keys) == 1 {
+	if len(keys) == 1 && len(eq) == len(idxPath.IndexClauses) {
 		bis.Key, bis.Keys = keys[0], nil
 	} else {
 		bis.Key, bis.Keys = nil, keys
@@ -415,6 +415,12 @@ func bindParamProbe(what string, probe Node, idxPath *Path, outerLay outputLayou
 	for k, c := range idxPath.IndexClauses {
 		if idxPath.IndexInfo == nil || c.indexCol >= len(idxPath.IndexInfo.Columns) {
 			panic(fmt.Sprintf("createPlan: %s bitmap clause names no index column", what))
+		}
+		if c.ri == nil {
+			if c.local != nil {
+				conds = append(conds, c.local)
+			}
+			continue
 		}
 		name := idxPath.IndexInfo.Columns[c.indexCol]
 		if c.exprKey != nil {
