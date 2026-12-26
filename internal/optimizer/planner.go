@@ -2599,7 +2599,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			if pred, err = expandVirtual(pred, ctx.bindings, neverNullRow, cat); err != nil {
 				return nil, err
 			}
-			if pred, err = foldQualConstants(pred, cat); err != nil {
+			if pred, err = foldWhere(pred, cat); err != nil {
 				return nil, err
 			}
 			// M0145-0005: the NOT NULL-driven reduction PG applies to
@@ -5469,7 +5469,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, pulled *
 				if err != nil {
 					return nil, nil, false, nil
 				}
-				if q, err = foldQualConstants(q, cat); err != nil {
+				if q, err = foldWhere(q, cat); err != nil {
 					return nil, nil, false, nil
 				}
 				rctx.pulledQuals = append(rctx.pulledQuals, q)
@@ -10002,7 +10002,16 @@ func planJoinPredicate(join parser.JoinExpr, item parser.FromExpr, k int, leftCt
 		if onPred, onErr = expandVirtualOn(onPred, onCtx.bindings, item, k, join.Right, cat); onErr != nil {
 			return nil, onErr
 		}
-		return foldQualConstants(onPred, cat)
+		if onPred, onErr = foldQualConstants(onPred, cat); onErr != nil || onPred == nil {
+			return nil, onErr
+		}
+		left := len(leftCtx.schema)
+		return reflexiveToNotNull(onPred, cat, func(c Expr) bool {
+			// Of an outer join, only what is checked on the side that it can miss.
+			reads := true
+			visitColumnRefNodes(c, func(r *ColumnRef) { reads = reads && r.Index >= left }, func() { reads = false })
+			return join.Type == parser.JoinInner || join.Type == parser.JoinLeft && reads
+		}), nil
 	}
 	if join.Natural || len(join.Using) > 0 {
 		return buildUsingPredicate(join.Pos(), join.Using, leftCtx, rightCtx)
@@ -16228,7 +16237,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err = coerceToBoolean(cat, &pred, "WHERE"); err != nil {
 				return nil, err
 			}
-			if pred, err = foldQualConstants(pred, cat); err != nil {
+			if pred, err = foldWhere(pred, cat); err != nil {
 				return nil, err
 			}
 			if pred, err = expandVirtual(pred, ctx.bindings, neverNullRow, cat); err != nil {
@@ -16310,7 +16319,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err = coerceToBoolean(cat, &pred, "WHERE"); err != nil {
 				return nil, err
 			}
-			if pred, err = foldQualConstants(pred, cat); err != nil {
+			if pred, err = foldWhere(pred, cat); err != nil {
 				return nil, err
 			}
 			if pred, err = expandVirtual(pred, ctx.bindings, nil, cat); err != nil {
@@ -16431,7 +16440,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err = coerceToBoolean(cat, &pred, "WHERE"); err != nil {
 				return nil, err
 			}
-			if pred, err = foldQualConstants(pred, cat); err != nil {
+			if pred, err = foldWhere(pred, cat); err != nil {
 				return nil, err
 			}
 			if pred, err = expandVirtual(pred, ctx.bindings, neverNullRow, cat); err != nil {
@@ -16509,7 +16518,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err = coerceToBoolean(cat, &pred, "WHERE"); err != nil {
 				return nil, err
 			}
-			if pred, err = foldQualConstants(pred, cat); err != nil {
+			if pred, err = foldWhere(pred, cat); err != nil {
 				return nil, err
 			}
 			if pred, err = expandVirtual(pred, ctx.bindings, nil, cat); err != nil {
