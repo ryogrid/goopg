@@ -109,13 +109,19 @@ func noSuchFunction(name string, args []Expr, pos int) error {
 		Hint: "No function matches the given name and argument types. You might need to add explicit type casts."}
 }
 
-func checkAnyElement(arg Expr) error {
-	lit, ok := arg.(*StringConst)
-	untyped := ok && !lit.BitString
-	if null, ok := arg.(*NullConst); ok {
-		untyped = null.Type.Name == "" || null.Type.Name == "unknown"
+// untypedLiteral says that e is a string or NULL of type unknown.
+func untypedLiteral(e Expr) bool {
+	typ := "text"
+	if lit, ok := e.(*StringConst); ok && !lit.BitString {
+		typ = lit.Type.Name
+	} else if null, ok := e.(*NullConst); ok {
+		typ = null.Type.Name
 	}
-	if untyped {
+	return typ == "" || typ == UnknownTypeName
+}
+
+func checkAnyElement(arg Expr) error {
+	if untypedLiteral(arg) {
 		return &PlanError{Code: "42804", Message: "could not determine polymorphic type because input has type unknown"}
 	}
 	return nil
