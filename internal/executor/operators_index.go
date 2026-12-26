@@ -290,6 +290,9 @@ func (o *indexScanOp) flushKills() {
 }
 
 type indexScanOp struct {
+	heapPin      *storage.Slot // see unpinHeap
+	heapPinBlock storage.BlockNumber
+
 	// cond is plan.Cond compiled for the per-row filter (C43).
 	cond compiledCond
 	// filterRemoved counts the visible tuples cond rejected — PG's
@@ -416,6 +419,8 @@ type indexScanOp struct {
 	// Gather; nil for a serial scan (parallel_scan.go).
 	pidx *parallelIndexScanState
 
+	searches *int64 // EXPLAIN ANALYZE's count of descents
+
 	// M0054-0006a: state captured at Open() time and reused across
 	// Rescan() calls when the index probe is driven by an outer row
 	// from a parent NestedLoopIndexJoin.
@@ -478,6 +483,8 @@ type indexScanOp struct {
 // setFilterRemoveCounter implements filterRemoveCounter: the probe owns its
 // Cond, so it owns the rejection count, as seqScanOp does for its absorbed
 // qual.
+func (o *indexScanOp) setIndexSearchCounter(n *int64) { o.searches = n }
+
 func (o *indexScanOp) setFilterRemoveCounter(p *int64) { o.filterRemoved = p }
 
 func newIndexScanOp(p *optimizer.IndexScan) *indexScanOp {
@@ -611,6 +618,7 @@ func (o *indexScanOp) openPrep(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
 	o.tree = tree
+	tree.CountSearches(o.searches)
 	return nil
 }
 
@@ -630,6 +638,7 @@ func (o *indexScanOp) BindOuter(slot SlotView, outerWidth int) {
 // Rescan(nil, 0); the M0054-0006 NLI path calls Open once then Rescan
 // per outer row.
 func (o *indexScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
+	o.unpinHeap(true)
 	// M0142-0005b: the SSI gap-lock decision is deferred — the previous
 	// scan's verdict (if any) is recorded before its state is reset.
 	o.finalizeIndexScanSSI()
@@ -1444,11 +1453,13 @@ func (o *indexScanOp) nextLeafBatch() (more bool, err error) {
 			o.saopIdx++
 			// Each element's own exclusivity (indexRangeBounds); an
 			// unbounded element's prefix window is inclusive.
-			cur, cerr := o.tree.NewScanCursor(b[0], b[1], x[0], x[1], o.pidx.scan(b[0], b[1], x[0], x[1]))
-			if cerr != nil {
+			if o.curSpare == nil {
+				o.curSpare = new(nbtree.ScanCursor)
+			}
+			if cerr := o.tree.NextWindow(o.curSpare, b[0], b[1], x[0], x[1], o.pidx.scan(b[0], b[1], x[0], x[1])); cerr != nil {
 				return false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: cerr.Error()}
 			}
-			o.cur = cur
+			o.cur = o.curSpare
 			continue
 		}
 		o.tids = o.tids[:0]
@@ -1467,6 +1478,31 @@ func (o *indexScanOp) nextLeafBatch() (more bool, err error) {
 		}
 		return true, nil
 	}
+}
+
+// pinHeap pins the heap page of the next tuple, or returns the one that is still pinned.
+func (o *indexScanOp) pinHeap(blk storage.BlockNumber) (*storage.Slot, error) {
+	if o.heapPin != nil && o.heapPinBlock == blk {
+		return o.heapPin, nil
+	}
+	o.unpinHeap(true)
+	slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: o.heapRel, Block: blk})
+	if err != nil {
+		return nil, err
+	}
+	o.heapPin, o.heapPinBlock = slot, blk
+	return slot, nil
+}
+
+// unpinHeap keeps the pin, if not forced, for a next tuple on the same page.
+// heapam_index_fetch_tuple keeps the last one until the scan ends. Here a scan that
+// nobody asks again must not hinder VACUUM.
+func (o *indexScanOp) unpinHeap(force bool) {
+	if o.heapPin == nil || !force && o.idx < len(o.tids) && o.tids[o.idx].Block == o.heapPinBlock {
+		return
+	}
+	o.ctx.Pool.Unpin(o.heapPin)
+	o.heapPin = nil
 }
 
 func (o *indexScanOp) Next() (TupleSlot, error) {
@@ -1493,7 +1529,7 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 		}
 		ptr := o.tids[o.idx]
 		o.idx++
-		slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: o.heapRel, Block: ptr.Block})
+		slot, err := o.pinHeap(ptr.Block)
 		if err != nil {
 			return nil, err
 		}
@@ -1541,7 +1577,7 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 				}
 			}
 			slot.RUnlock()
-			o.ctx.Pool.Unpin(slot)
+			o.unpinHeap(false)
 			// Tuple invisible (deleted / not yet committed at snap);
 			// register the SSI conflict-out then skip this TID.
 			if invisXmin != storage.InvalidTransactionID {
@@ -1582,7 +1618,7 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 			decErr = decodeRowIntoInfo(o.scanRow, cols, o.colInfo, tuple.Data, tuple.Bitmap, natts2, nil, o.arrayStyle)
 		}
 		slot.RUnlock()
-		o.ctx.Pool.Unpin(slot)
+		o.unpinHeap(false)
 		if decErr != nil {
 			return nil, unreadableTuple(o.heapRel, storage.ItemPointer{Block: ptr.Block, Offset: actualSlot}, decErr)
 		}
@@ -1713,6 +1749,7 @@ func (o *indexScanOp) ssiRead(xmin, xmax storage.TransactionID, block storage.Bl
 }
 
 func (o *indexScanOp) Close() error {
+	o.unpinHeap(true)
 	o.finalizeIndexScanSSI() // M0142-0005b: record the deferred gap-lock decision
 	o.flushKills()           // C3-S3: mark pending kills before releasing state
 	// Capacity kept for a re-Open (see openPrep).

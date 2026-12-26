@@ -137,8 +137,8 @@ func TestExplainMemoryJSONOmittedWithoutMemoryOption(t *testing.T) {
 }
 
 // TestInstrumentedOpAccountsMemory exercises the mctx.Usage() diffing added
-// for EXPLAIN MEMORY: allocating bytes into the statement mctx between a
-// node's Open and Close must roll into that node's memPeak/memAllocated,
+// for EXPLAIN MEMORY: allocating bytes into the statement mctx in a
+// call of a node must roll into that node's memPeak/memAllocated,
 // and formatMemoryLine must render it.
 func TestInstrumentedOpAccountsMemory(t *testing.T) {
 	// We use a dedicated mctx context rather than relying on the test
@@ -147,16 +147,16 @@ func TestInstrumentedOpAccountsMemory(t *testing.T) {
 	defer sctx.Release()
 
 	stats := &nodeStats{}
-	op := &instrumentedOp{inner: fakeIOTimingOp{}, plan: &optimizer.Values{}, stats: stats}
+	// Allocate some bytes into sctx — emulating what a real operator
+	// does during tuple decoding.
+	op := &instrumentedOp{inner: fakeIOTimingOp{next: func() {
+		_ = sctx.Alloc(4096) // 4 KiB
+		_ = sctx.Alloc(1024) // 1 KiB
+	}}, plan: &optimizer.Values{}, stats: stats}
 
 	if err := op.Open(&Context{Mctx: sctx}); err != nil {
 		t.Fatal(err)
 	}
-
-	// Allocate some bytes into sctx — emulating what a real operator
-	// does during tuple decoding.
-	_ = sctx.Alloc(4096)  // 4 KiB
-	_ = sctx.Alloc(1024)  // 1 KiB
 
 	if _, err := op.Next(); err != EOF {
 		t.Fatalf("Next() err = %v, want EOF", err)
@@ -260,7 +260,7 @@ func TestExplainMemoryWithMctxNil(t *testing.T) {
 	if err := op.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// memSeeded should remain false, so line should be empty.
+	// Nothing is counted, so line should be empty.
 	if line := formatMemoryLine(stats); line != "" {
 		t.Errorf("with nil Mctx, formatMemoryLine = %q, want \"\"", line)
 	}

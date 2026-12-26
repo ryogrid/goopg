@@ -658,6 +658,7 @@ func (reg *subPlanReg) appendResult(n optimizer.Node, indent int, rows *[]Row, o
 	if opts.Verbose && len(list) > 0 {
 		*rows = append(*rows, Row{NewStringDatum(strings.Repeat(" ", detail*2) + "Output: " + strings.Join(reg.listText(list, n, reg.names().qualifyTlist()), ", "))})
 	}
+	appendUsageLines(rows, strings.Repeat(" ", detail*2), opts, reg.takeUsage(s))
 	reg.takePassed(n)
 	leave := reg.enterSublinks(n)
 	deferred := reg.deferSubPlans()

@@ -92,6 +92,7 @@ func TestHashAggregateSpills(t *testing.T) {
 		"SELECT t, a, avg(length(w)) FROM ha GROUP BY t, a",
 		"SELECT t, string_agg(w, ',' ORDER BY a, n, w), count(DISTINCT a) FROM ha GROUP BY t",
 		"SELECT t FROM ha GROUP BY t",
+		"SELECT t, stddev_samp(a), var_pop(n), stddev(a::float8) FROM ha GROUP BY t",
 	} {
 		ctx.WorkMem = 0
 		want, files, _, _ := hashAggRows(t, hashAggFor(t, ctx, query), ctx)
@@ -129,7 +130,7 @@ func spillFiles(ctx *Context) int {
 	return len(files)
 }
 
-// Count, sum, avg, min and max use no field that plainAggState lacks.
+// The plain aggregates and the variances use no field that plainAggState lacks.
 func TestPlainAggStateIsComplete(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	t.Cleanup(cleanup)
@@ -143,6 +144,9 @@ func TestPlainAggStateIsComplete(t *testing.T) {
 		if !slices.Contains([]string{"t", "d", "ts", "b", "m", "a", "r"}, c) {
 			calls = append(calls, "sum("+c+")", "avg("+c+")", "sum("+c+") FILTER (WHERE k > 1)")
 		}
+		if slices.Contains([]string{"i2", "i4", "i8", "n", "f4", "f8"}, c) {
+			calls = append(calls, "stddev_samp("+c+")", "var_pop("+c+")")
+		}
 	}
 	agg := hashAggFor(t, ctx, "SELECT k, "+strings.Join(calls, ", ")+" FROM pa GROUP BY k")
 	if rows, _, _, _ := hashAggRows(t, agg, ctx); len(rows) != 3 {
@@ -152,8 +156,8 @@ func TestPlainAggStateIsComplete(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer agg.Close()
-	var none plainAggState
 	for i := range agg.hashed.scratch {
+		none := plainAggState{variance: &varianceState{}}
 		none.load(&agg.hashed.scratch[i])
 		if !reflect.DeepEqual(agg.hashed.scratch[i], aggRuntime{}) {
 			t.Errorf("%s: %+v", calls[i], agg.hashed.scratch[i])
@@ -179,6 +183,7 @@ func TestHashAggregateMemory(t *testing.T) {
 	for _, query := range []string{
 		"SELECT g, sum(g::numeric) FROM hm GROUP BY g",
 		"SELECT 'key ' || g, count(*), max(g) FROM hm GROUP BY 1",
+		"SELECT g, stddev_samp(g), var_pop(g::numeric) FROM hm GROUP BY g",
 		"SELECT g % 20000, array_agg(repeat('x', 200)) FROM hm GROUP BY 1",
 	} {
 		t.Run(query, func(t *testing.T) {
