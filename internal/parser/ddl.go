@@ -9796,7 +9796,7 @@ func (p *parser) parseCreateType(pos int) (Stmt, error) {
 					if err != nil {
 						return nil, err
 					}
-					stmt.RangeMultirangeName = mrName.Name
+					stmt.RangeMultirangeSchema, stmt.RangeMultirangeName = mrName.Schema, mrName.Name
 				case "subtype_opclass":
 					ocName, err := p.parseObjectName()
 					if err != nil {
@@ -10022,7 +10022,7 @@ func (p *parser) parseAlterType(pos int) (Stmt, error) {
 		if p.cur().Kind != TokenStringLit {
 			return nil, p.errAtCur("expected string literal for new enum value")
 		}
-		stmt.AddValue = p.cur().Value
+		stmt.AddsValue, stmt.AddValue = true, p.cur().Value
 		p.advance()
 		// Optional BEFORE 'ref' or AFTER 'ref'.
 		switch {
@@ -10070,7 +10070,7 @@ func (p *parser) parseAlterType(pos int) (Stmt, error) {
 			if p.cur().Kind != TokenStringLit {
 				return nil, p.errAtCur("expected string literal for old enum value")
 			}
-			stmt.RenameOldValue = p.cur().Value
+			stmt.RenamesValue, stmt.RenameOldValue = true, p.cur().Value
 			p.advance()
 			if _, err := p.expectKeyword(KwTo); err != nil {
 				return nil, err

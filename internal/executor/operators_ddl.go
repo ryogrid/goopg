@@ -20862,7 +20862,10 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		// it from the registry so it stops round-tripping through pg_dump. An
 		// unregistered cast falls through to the PG-style "does not exist" error.
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			if c := im.CastByTypes(fromType, toType, o.ctx.CurrentDatabaseOid); c != nil {
+			if c := castOf(o.ctx, im, fromType, toType); c != nil {
+				if isRangeCast(im, c) {
+					return refuseRangeCast(o.ctx, c)
+				}
 				if err := viewsKeepCast(o.ctx, im, c); err != nil {
 					return err
 				}
@@ -22290,7 +22293,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 					return err
 				}
 			}
-			if im.CastByTypes(s.ArgTypes[0], s.ArgTypes[1], o.ctx.CurrentDatabaseOid) != nil || catalog.BuiltinCastOID(source, target) != 0 {
+			if castOf(o.ctx, im, s.ArgTypes[0], s.ArgTypes[1]) != nil || catalog.BuiltinCastOID(source, target) != 0 {
 				return &ExecError{Code: "42710", Message: fmt.Sprintf("cast from type %s to type %s already exists",
 					formatTypeWithTypmod(o.ctx, source, -1), formatTypeWithTypmod(o.ctx, target, -1))}
 			}
@@ -22884,7 +22887,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// objsubid 0, then re-emits `COMMENT ON CAST (<source> AS <target>)
 		// IS '...'`. Resolve the user cast's OID by its (source, target) type
 		// pair via the same registry getCasts dumps from. DU-002 slice 396.
-		cst := im.CastByTypes(s.CastSource, s.CastTarget, o.ctx.CurrentDatabaseOid)
+		cst := castOf(o.ctx, im, s.CastSource, s.CastTarget)
 		if cst == nil || cst.OID == 0 {
 			fromCanon := dropCompatCanonicalType(s.CastSource)
 			if fromCanon == "" {
@@ -23906,14 +23909,21 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if ns == 0 {
 				return &ExecError{Code: "3F000", Message: fmt.Sprintf("schema %q does not exist", schema)}
 			}
-			if err := o.checkRangeTypeNames(s, ns); err != nil {
+			multirangeNs, err := o.multirangeNamespace(s, ns)
+			if err != nil {
+				return err
+			}
+			if err := o.checkRangeTypeNames(s, ns, multirangeNs); err != nil {
+				return err
+			}
+			if err := o.refuseSecondRangeType(cat, s.Name, ns); err != nil {
 				return err
 			}
 			def, err := rangeDefinition(o.ctx, cat, s, ns)
 			if err != nil {
 				return err
 			}
-			def.NamespaceOID = ns
+			def.NamespaceOID, def.MultirangeNamespaceOID = ns, multirangeNs
 			rt := cat.RegisterRange(def, o.ctx.CurrentDatabaseOid)
 			rt.Owner = o.currentDDLOwnerOID()
 			if err := applyTypeDefaultACL(o.ctx, rt.OID, rt.Owner, rt.NamespaceOID); err != nil {
@@ -23997,15 +24007,15 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 	if owner := sessionTempOwner(o.ctx); owner != "" && isTempSchemaName(s.Schema) {
 		et, err := cat.RegisterTempEnum(s.Name, s.EnumValues, owner, cat.EnsureTempNamespace(owner), o.ctx.CurrentDatabaseOid)
 		if err != nil {
-			return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
+			return enumLabelError(err)
 		}
-		et.Owner = o.currentDDLOwnerOID()
-		if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
-			if o.ctx.PendingCreatedEnums == nil {
-				o.ctx.PendingCreatedEnums = make(map[string]bool)
-			}
-			o.ctx.PendingCreatedEnums[s.Name] = true
+		if et, err = cat.ChangeEnum(s.Name, func(et *catalog.EnumType) error {
+			et.Owner = o.currentDDLOwnerOID()
+			return nil
+		}, o.ctx.CurrentDatabaseOid); err != nil {
+			return err
 		}
+		o.ctx.noteCreatedEnum(et.OID)
 		return nil
 	}
 	// Resolve the type's schema to a namespace OID so pg_type typnamespace is
@@ -24025,25 +24035,21 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 	}
 	et, err := cat.RegisterEnum(s.Name, s.EnumValues, o.ctx.CurrentDatabaseOid)
 	if err != nil {
-		return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
+		return enumLabelError(err)
 	}
-	et.Owner = o.currentDDLOwnerOID()
-	et.NamespaceOID = nsOID
+	if et, err = cat.ChangeEnum(s.Name, func(et *catalog.EnumType) error {
+		et.Owner, et.NamespaceOID = o.currentDDLOwnerOID(), nsOID
+		return nil
+	}, o.ctx.CurrentDatabaseOid); err != nil {
+		return err
+	}
 	// Write a pg_type heap row so `SELECT 1 FROM pg_type WHERE oid = enumtypid`
 	// returns a match for the new type. M0097-0022.
 	if err := applyTypeDefaultACL(o.ctx, et.OID, et.Owner, et.NamespaceOID); err != nil {
 		return err
 	}
 	syncEnumTypeToCatalogHeap(o.ctx, et)
-	// An enum created in this transaction may use the labels it adds. M0097-0022. TracksDDLUndo()
-	// so a message-scoped autocommit batch also tracks this (root-0024 residual,
-	// M0110-0001).
-	if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
-		if o.ctx.PendingCreatedEnums == nil {
-			o.ctx.PendingCreatedEnums = make(map[string]bool)
-		}
-		o.ctx.PendingCreatedEnums[s.Name] = true
-	}
+	o.ctx.noteCreatedEnum(et.OID)
 	return nil
 }
 
@@ -24237,36 +24243,8 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 		return nil
 	}
-	// RENAME VALUE 'old' TO 'new' — M0097-0022.
-	if s.RenameOldValue != "" {
-		err := cat.RenameEnumValue(s.Name, s.RenameOldValue, s.RenameNewValue, o.ctx.CurrentDatabaseOid)
-		if err == nil {
-			// B2.1d: re-journal the renamed label's pg_enum row (delete +
-			// insert — the label OID is stable, only enumlabel changed).
-			if et, ok := cat.LookupEnum(s.Name, o.ctx.CurrentDatabaseOid); ok && catalogHeapSyncAvailable(o.ctx) {
-				for _, ev := range et.Values {
-					if ev.Label != s.RenameNewValue {
-						continue
-					}
-					if o.ctx.MaterializeWriterXID() == nil {
-						deleteEnumLabelRowByOID(o.ctx, ev.OID, o.ctx.Tx.XID)
-						if writeEnumLabelRow(o.ctx, et, ev) == nil {
-							mirrorEnumCatalogFiles(o.ctx)
-						}
-					}
-					break
-				}
-			}
-			return nil
-		}
-		switch e := err.(type) {
-		case *catalog.EnumLabelNotFound:
-			return &ExecError{Code: "42710", Pos: s.Pos(), Message: e.Error()}
-		case *catalog.EnumLabelAlreadyExists:
-			return &ExecError{Code: "42710", Pos: s.Pos(), Message: e.Error()}
-		default:
-			return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
-		}
+	if s.RenamesValue {
+		return o.renameEnumLabel(cat, s)
 	}
 	if s.NewSchema != "" {
 		return o.renameType(cat, typeRenamer{refs: o.typesNamed(cat, s.Name)}, func() error {
@@ -24305,21 +24283,17 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 				o.resyncRangeHeapAfterAlter(cat, s.RenameTo)
 				return nil
 			}
+			if rt, ok := cat.LookupRangeTypeByMultirangeName(s.Name, o.ctx.CurrentDatabaseOid); ok {
+				catalog.Track(cat, rt)
+				rt.MultirangeName = s.RenameTo
+				o.resyncRangeHeapAfterAlter(cat, rt.Name)
+				return nil
+			}
 			err := cat.RenameEnum(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid)
 			if err != nil {
 				return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
 			}
 			o.resyncEnumHeapAfterAlter(cat, s.RenameTo)
-			if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
-				oldK := s.Name
-				newK := strings.ToLower(s.RenameTo)
-				// Update PendingCreatedEnums to track the current name so that
-				// isUnsafeEnumValue uses the right key.
-				if o.ctx.PendingCreatedEnums[oldK] {
-					delete(o.ctx.PendingCreatedEnums, oldK)
-					o.ctx.PendingCreatedEnums[newK] = true
-				}
-			}
 			return nil
 		})
 	}
@@ -24347,65 +24321,20 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 			o.resyncRangeHeapAfterAlter(cat, s.Name)
 			return nil
 		}
+		if rt, ok := cat.LookupRangeTypeByMultirangeName(s.Name, o.ctx.CurrentDatabaseOid); ok {
+			return &ExecError{Code: "42809", Message: "cannot alter multirange type " + formatTypeWithTypmod(o.ctx, rt.MultirangeOID, -1),
+				Hint: "You can alter type " + formatTypeWithTypmod(o.ctx, rt.OID, -1) + ", which will alter the multirange type as well."}
+		}
 		if !cat.SetEnumOwner(s.Name, ownerOID, o.ctx.CurrentDatabaseOid) {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
 		o.resyncEnumHeapAfterAlter(cat, s.Name)
 		return nil
 	}
-	if s.AddValue == "" {
-		return nil // unmodelled ALTER TYPE variant — no-op
+	if s.AddsValue {
+		return o.addEnumLabel(cat, s)
 	}
-	skipped, err := cat.AddEnumValueResult(s.Name, s.AddValue, s.IfNotExists, s.Before, s.After, o.ctx.CurrentDatabaseOid)
-	if err == nil {
-		// B2.1d: journal the new label as a pg_enum heap INSERT.
-		if !skipped && catalogHeapSyncAvailable(o.ctx) {
-			if et, ok := cat.LookupEnum(s.Name, o.ctx.CurrentDatabaseOid); ok && et.TempOwner == "" {
-				for _, ev := range et.Values {
-					if ev.Label == s.AddValue {
-						if writeEnumLabelRow(o.ctx, et, ev) == nil {
-							mirrorEnumCatalogFiles(o.ctx)
-						}
-						break
-					}
-				}
-			}
-		}
-		if skipped {
-			// IF NOT EXISTS with existing label: emit NOTICE, continue.
-			o.ctx.AddNotice(fmt.Sprintf("enum label %q already exists, skipping", s.AddValue))
-		} else if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
-			// Value added inside an uncommitted transaction: mark as "unsafe" ONLY if
-			// the type was NOT created in the same transaction (newly-created enum values
-			// are immediately safe — only pre-existing-type additions need the guard).
-			// M0097-0022.
-			typeName := s.Name
-			if !o.ctx.PendingCreatedEnums[typeName] {
-				if o.ctx.PendingEnumValues == nil {
-					o.ctx.PendingEnumValues = make(map[string]map[string]bool)
-				}
-				if o.ctx.PendingEnumValues[typeName] == nil {
-					o.ctx.PendingEnumValues[typeName] = make(map[string]bool)
-				}
-				o.ctx.PendingEnumValues[typeName][s.AddValue] = true
-			}
-		}
-		return nil
-	}
-	switch e := err.(type) {
-	case *catalog.EnumLabelTooLong:
-		// PostgreSQL: "invalid enum label %q" DETAIL "Labels must be 63 bytes or less."
-		return &ExecError{
-			Code:    "22023",
-			Pos:     s.Pos(),
-			Message: fmt.Sprintf("invalid enum label %q", e.Label),
-			Detail:  "Labels must be 63 bytes or less.",
-		}
-	case *catalog.EnumLabelNotFound:
-		return &ExecError{Code: "42704", Pos: s.Pos(), Message: e.Error()}
-	default:
-		return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
-	}
+	return nil // unmodelled ALTER TYPE variant — no-op
 }
 
 // execAlterTypeAttrCmds applies a comma-combined list of ALTER TYPE attribute
@@ -24647,9 +24576,6 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if err := o.checkTypeFor(isTempSchemaName(s.Schema), s.BaseType); err != nil {
 		return err
 	}
-	if e := s.NullClauseError; e != nil { // M0110-0001e
-		return &ExecError{Code: e.Code, Pos: e.Pos, Message: e.Message}
-	}
 	cat, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return nil
@@ -24665,6 +24591,9 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	}
 	if pseudoTypeOf(o.ctx, parser.ColumnType{Name: s.BaseType}) != "" {
 		return &ExecError{Code: "42804", Pos: s.TypePos(), Message: fmt.Sprintf("\"%s\" is not a valid base type for a domain", s.BaseType)}
+	}
+	if e := s.ClauseErr; e != nil { // M0110-0001e
+		return &ExecError{Code: e.Code, Pos: e.Pos, Message: e.Message}
 	}
 	baseType := catalog.Type{Name: s.BaseType, Args: s.BaseTypeArgs}
 	// Resolve the domain's schema to a namespace OID first: the registry is

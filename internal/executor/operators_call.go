@@ -348,7 +348,7 @@ func argTypeSchema(t parser.ColumnType, cat catalog.Catalog, dbOid uint32) strin
 		return cat.SchemaNameForOID(rt.NamespaceOID)
 	}
 	if rt, ok := cat.LookupRangeTypeByMultirangeName(name); ok {
-		return cat.SchemaNameForOID(rt.NamespaceOID)
+		return cat.SchemaNameForOID(rt.MultirangeNamespaceOID)
 	}
 	return ""
 }

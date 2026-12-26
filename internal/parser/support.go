@@ -3189,7 +3189,8 @@ func applyRangeOpts(l yyLexer, st *CreateTypeStmt, v any) {
 				st.RangeSubtypeDiff = name
 			}
 		case "multirange_type_name":
-			st.RangeMultirangeName = o.val[strings.LastIndexByte(o.val, '.')+1:]
+			i := strings.LastIndexByte(o.val, '.')
+			st.RangeMultirangeSchema, st.RangeMultirangeName = o.val[:max(i, 0)], o.val[i+1:]
 		case "subtype_opclass":
 			st.RangeOpclassName = o.val[strings.LastIndexByte(o.val, '.')+1:]
 		case "collation":
@@ -3311,8 +3312,13 @@ func domainCollate(n ObjectName) domainOp {
 	return func(d *CreateDomainStmt) { d.Collation = &n }
 }
 
-func domainDefault(e Expr) domainOp {
-	return func(d *CreateDomainStmt) { d.Default = e }
+func domainDefault(e Expr, pos int) domainOp {
+	return func(d *CreateDomainStmt) {
+		if d.Default != nil && d.ClauseErr == nil {
+			d.ClauseErr = &DomainClauseError{Code: "42601", Message: "multiple default expressions", Pos: pos}
+		}
+		d.Default = e
+	}
 }
 
 func domainNoop() domainOp { return func(*CreateDomainStmt) {} }
@@ -3375,12 +3381,12 @@ func applyDomainConstraints(st *CreateDomainStmt, v any) {
 			// typecmds.c DefineDomain CONSTR_NOTNULL / CONSTR_NULL: a second
 			// NULL-ness clause is "conflicting" when it flips the setting and
 			// "redundant" for a repeated NOT NULL. M0110-0001e.
-			if nullDefined && st.NullClauseError == nil {
+			if nullDefined && st.ClauseErr == nil {
 				switch {
 				case f.notNull && !st.NotNull, !f.notNull && st.NotNull:
-					st.NullClauseError = &DomainNullError{Code: "42601", Message: "conflicting NULL/NOT NULL constraints", Pos: f.pos}
+					st.ClauseErr = &DomainClauseError{Code: "42601", Message: "conflicting NULL/NOT NULL constraints", Pos: f.pos}
 				case f.notNull:
-					st.NullClauseError = &DomainNullError{Code: "42P17", Message: "redundant NOT NULL constraint definition", Pos: f.pos}
+					st.ClauseErr = &DomainClauseError{Code: "42P17", Message: "redundant NOT NULL constraint definition", Pos: f.pos}
 				}
 			}
 			nullDefined = true
@@ -3904,14 +3910,14 @@ type alterTypeOp func(*AlterTypeStmt)
 
 func altTypeAddValue(ifNotExists bool, label string, pos *enumPos) alterTypeOp {
 	return func(a *AlterTypeStmt) {
-		a.AddValue, a.IfNotExists = label, ifNotExists
+		a.AddsValue, a.AddValue, a.IfNotExists = true, label, ifNotExists
 		a.Before, a.After = pos.before, pos.after
 	}
 }
 
 func altTypeRenameValue(old, new_ string) alterTypeOp {
 	o, n := old, new_
-	return func(a *AlterTypeStmt) { a.RenameOldValue, a.RenameNewValue = o, n }
+	return func(a *AlterTypeStmt) { a.RenamesValue, a.RenameOldValue, a.RenameNewValue = true, o, n }
 }
 
 func altTypeRenameTo(name string) alterTypeOp {

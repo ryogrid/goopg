@@ -43,8 +43,10 @@ func (o *ddlOp) setTypeSchema(im *catalog.InMemory, name parser.ObjectName, sche
 		return nil
 	}
 	if et, ok := im.LookupEnum(name.Name, db); ok {
-		catalog.Track(im, et)
-		if err := move(&et.NamespaceOID, et.Name); err != nil {
+		_, err := im.ChangeEnum(name.Name, func(et *catalog.EnumType) error {
+			return move(&et.NamespaceOID, et.Name)
+		}, db)
+		if err != nil {
 			return err
 		}
 		o.resyncEnumHeapAfterAlter(im, et.Name)
@@ -61,6 +63,14 @@ func (o *ddlOp) setTypeSchema(im *catalog.InMemory, name parser.ObjectName, sche
 	if rt, ok := im.LookupRangeType(name.Name, db); ok {
 		catalog.Track(im, rt)
 		if err := move(&rt.NamespaceOID, rt.Name); err != nil {
+			return err
+		}
+		o.resyncRangeHeapAfterAlter(im, rt.Name)
+		return nil
+	}
+	if rt, ok := im.LookupRangeTypeByMultirangeName(name.Name, db); ok {
+		catalog.Track(im, rt)
+		if err := move(&rt.MultirangeNamespaceOID, rt.MultirangeName); err != nil {
 			return err
 		}
 		o.resyncRangeHeapAfterAlter(im, rt.Name)
@@ -83,6 +93,9 @@ func userTypeNamespace(im *catalog.InMemory, name string, db uint32) uint32 {
 	}
 	if rt, ok := im.LookupRangeType(name, db); ok {
 		return rt.NamespaceOID
+	}
+	if rt, ok := im.LookupRangeTypeByMultirangeName(name, db); ok {
+		return rt.MultirangeNamespaceOID
 	}
 	return 0
 }

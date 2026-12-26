@@ -124,8 +124,7 @@ func (s *Server) endExplicitBlock(ctx *executor.Context, connTx *connTxState, ab
 	if ctx.EndLocalTransaction != nil {
 		ctx.EndLocalTransaction(!aborted)
 	}
-	ctx.PendingEnumValues = nil
-	ctx.PendingCreatedEnums = nil
+	ctx.UncommittedEnums = nil
 }
 
 // abortExplicitBlock rolls the open block back: what it changed outside its
@@ -258,8 +257,7 @@ func (s *Server) writeBackConnTxState(ctx *executor.Context, connTx *connTxState
 	// transaction is open — see dispatch.go's identical guard for why an
 	// autocommit statement must not leak its pending set onto the connection.
 	if connTx.InExplicit() {
-		connTx.PendingEnumValues = ctx.PendingEnumValues
-		connTx.PendingCreatedEnums = ctx.PendingCreatedEnums
+		connTx.UncommittedEnums = ctx.UncommittedEnums
 	}
 }
 

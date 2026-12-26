@@ -48,10 +48,9 @@ func (c *InMemory) RegisterTempEnum(name string, values []string, owner string, 
 		et.TempBackend = id
 	}
 	c.nextOID += 2
-	et.Values = make([]EnumValue, len(values))
-	for i, v := range values {
-		et.Values[i] = EnumValue{Label: v, SortOrder: float64(i + 1), OID: c.nextOID}
-		c.nextOID++
+	var err error
+	if et.Values, err = c.newEnumLabelsLocked(et.OID, values); err != nil {
+		return nil, err
 	}
 	c.enumTypes[key] = et
 	c.tempEnumCount++
